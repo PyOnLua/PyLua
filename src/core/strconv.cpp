@@ -37,7 +37,8 @@ Str* dbl_repr(VM& vm, double d) {
   if (d == (1.0 / 0.0)) return pyl_str_new(vm, "inf", 3, false);
   if (d == -(1.0 / 0.0)) return pyl_str_new(vm, "-inf", 4, false);
   char buf[64];
-  if (d == (double)(int64_t)d && fabs(d) < 1e16)
+  // 先界检后转换：对超大 double 直接 (int64_t) 转换是 UB
+  if (fabs(d) < 1e16 && d == (double)(int64_t)d)
     return fmt_buf(vm, buf, sizeof(buf), "%lld.0", (long long)(int64_t)d);
   for (int prec = 1; prec <= 17; prec++) {
     snprintf(buf, sizeof(buf), "%.*g", prec, d);
@@ -129,23 +130,25 @@ Str* format_value(VM& vm, Value v, Str* spec) {
     case 'x': case 'X': case 'o': case 'b': {
       if (!is_int) pyl_error(vm, EXC_VALUE, "Unknown format code '%c' for object of type '%s'", type, pyl_type_name(vm, v));
       char b[80];
-      uint64_t u = (uint64_t)iv;
+      // Python 语义：负数先取符号再格式化绝对值（如 format(-5,'b') == '-101'）
+      bool neg = iv < 0;
+      uint64_t u = neg ? (uint64_t)(-(iv + 1)) + 1 : (uint64_t)iv;
+      uint32_t m = 0;
+      if (neg) b[m++] = '-';
       if (type == 'b') {
         char t[65];
         uint32_t t2 = 0;
         if (u == 0) t[t2++] = '0';
         while (u && t2 < 64) { t[t2++] = (char)('0' + (u & 1)); u >>= 1; }
-        uint32_t m = 0;
         while (t2 > 0 && m + 1 < sizeof(b)) b[m++] = t[--t2];
-        b[m] = 0;
-        body = pyl_str_new(vm, b, m, false);
       } else if (type == 'x') {
-        body = fmt_buf(vm, b, sizeof(b), "%llx", (unsigned long long)u);
+        m += (uint32_t)snprintf(b + m, sizeof(b) - m, "%llx", (unsigned long long)u);
       } else if (type == 'X') {
-        body = fmt_buf(vm, b, sizeof(b), "%llX", (unsigned long long)u);
+        m += (uint32_t)snprintf(b + m, sizeof(b) - m, "%llX", (unsigned long long)u);
       } else {
-        body = fmt_buf(vm, b, sizeof(b), "%llo", (unsigned long long)u);
+        m += (uint32_t)snprintf(b + m, sizeof(b) - m, "%llo", (unsigned long long)u);
       }
+      body = pyl_str_new(vm, b, m, false);
       break;
     }
     case 'f': case 'F': case 'g': case 'e': {

@@ -32,7 +32,9 @@ static void mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {
   dict_set(vm, m->globals, v_ptrv(n->name), v_ptrv(n));
 }
 static void mod_num(VM& vm, Module* m, const char* name, double v) {
-  Value val = v == (int64_t)v ? pyl_int(vm, (int64_t)v) : v_dblv(v);
+  // 先界检后转换：inf/nan 直接 (int64_t) 是 UB（math.inf 常量会走到这里）
+  bool as_int = v >= -9.2e18 && v <= 9.2e18 && v == (double)(int64_t)v;
+  Value val = as_int ? pyl_int(vm, (int64_t)v) : v_dblv(v);
   dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, name)), val);
 }
 
@@ -89,6 +91,7 @@ static double now_sec() {
 #ifdef _WIN32
   static LARGE_INTEGER freq = {};
   static BOOL ok = QueryPerformanceFrequency(&freq);
+  (void)ok;  // 初始化即完成，返回值无需检查（QPF 在 Vista+ 恒成功）
   LARGE_INTEGER c;
   QueryPerformanceCounter(&c);
   return (double)c.QuadPart / (double)freq.QuadPart;
@@ -370,7 +373,8 @@ struct JsonParser {
     double d = strtod(p, &e);
     if (e == p) pyl_error(vm, EXC_VALUE, "json: invalid number");
     p = e;
-    if (d == (double)(int64_t)d && fabs(d) < 9.2e18) return pyl_int(vm, (int64_t)d);
+    // 先界检后转换（超大值直接 (int64_t) 是 UB）
+    if (fabs(d) < 9.2e18 && d == (double)(int64_t)d) return pyl_int(vm, (int64_t)d);
     return v_dblv(d);
   }
   Value parse_arr() {

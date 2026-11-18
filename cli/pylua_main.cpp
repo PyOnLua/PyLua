@@ -104,7 +104,7 @@ static int run_suite(const char* dir) {
 // ---------------- REPL ----------------
 static int repl() {
   VM* vm = vm_create();
-  printf("PyLua %s (PyOnLua project) — REPL. Ctrl+Z + Enter to exit.\n", "0.1");
+  printf("PyLua %s (PyOnLua project) — REPL. Ctrl+Z + Enter to exit.\n", "0.2");
   Dict* env = pyl_new_dict(*vm);  // 持久全局环境（跨轮共享）
   std::string buf;
   while (true) {

@@ -392,10 +392,15 @@ static Upvalue* find_open_upval(VM& vm, Value* slot) {
 }
 
 static void close_upvals_from(VM& vm, Value* from) {
+  // open_upvals 是全局单链，可能挂着其他（挂起生成器）协程的 upvalue；
+  // 不同栈块的指针无序可比，必须限定在当前协程栈区间内判定
+  Coroutine* co = vm.co;
+  Value* lo = co->stack;
+  Value* hi = co->stack + co->stacksize;
   Upvalue** link = &vm.open_upvals;
   while (*link) {
     Upvalue* u = *link;
-    if (u->slot >= from) {
+    if (u->slot >= from && u->slot >= lo && u->slot < hi) {
       u->closed = *u->slot;
       u->slot = &u->closed;
       gc_barrier(vm, (GCObject*)u, u->closed);
@@ -1068,12 +1073,13 @@ enter_loop:;
       VM_BREAK();
     }
 
+    // pyl_cmp 返回 2 = NaN 无序：四个有序比较一律 False（Python 语义；==/!= 走 pyl_eq）
     VM_CASE(ISEQ) R(i_a(inst)) = pyl_eq(vm, R(i_b(inst)), R(i_c(inst))) ? VAL_TRUE : VAL_FALSE; VM_BREAK();
     VM_CASE(ISNE) R(i_a(inst)) = pyl_eq(vm, R(i_b(inst)), R(i_c(inst))) ? VAL_FALSE : VAL_TRUE; VM_BREAK();
-    VM_CASE(ISLT) R(i_a(inst)) = pyl_cmp(vm, R(i_b(inst)), R(i_c(inst))) < 0 ? VAL_TRUE : VAL_FALSE; VM_BREAK();
-    VM_CASE(ISLE) R(i_a(inst)) = pyl_cmp(vm, R(i_b(inst)), R(i_c(inst))) <= 0 ? VAL_TRUE : VAL_FALSE; VM_BREAK();
-    VM_CASE(ISGT) R(i_a(inst)) = pyl_cmp(vm, R(i_b(inst)), R(i_c(inst))) > 0 ? VAL_TRUE : VAL_FALSE; VM_BREAK();
-    VM_CASE(ISGE) R(i_a(inst)) = pyl_cmp(vm, R(i_b(inst)), R(i_c(inst))) >= 0 ? VAL_TRUE : VAL_FALSE; VM_BREAK();
+    VM_CASE(ISLT) { int c = pyl_cmp(vm, R(i_b(inst)), R(i_c(inst))); R(i_a(inst)) = (c >= 0) ? VAL_FALSE : VAL_TRUE; VM_BREAK(); }
+    VM_CASE(ISLE) { int c = pyl_cmp(vm, R(i_b(inst)), R(i_c(inst))); R(i_a(inst)) = (c <= 0 && c != 2) ? VAL_TRUE : VAL_FALSE; VM_BREAK(); }
+    VM_CASE(ISGT) { int c = pyl_cmp(vm, R(i_b(inst)), R(i_c(inst))); R(i_a(inst)) = (c > 0 && c != 2) ? VAL_TRUE : VAL_FALSE; VM_BREAK(); }
+    VM_CASE(ISGE) { int c = pyl_cmp(vm, R(i_b(inst)), R(i_c(inst))); R(i_a(inst)) = (c >= 0 && c != 2) ? VAL_TRUE : VAL_FALSE; VM_BREAK(); }
     VM_CASE(ISID) R(i_a(inst)) = R(i_b(inst)) == R(i_c(inst)) ? VAL_TRUE : VAL_FALSE; VM_BREAK();
 
     VM_CASE(JMP) pc += i_sj(inst); continue;
@@ -1310,6 +1316,7 @@ static Value make_module_fn(VM& vm, Proto* p, Dict* env) {
 
 Value pyl_call_string(VM& vm, const char* src, uint32_t len, const char* chunkname) {
   Proto* p = pyl_compile(vm, src, len, chunkname, "__main__");
+  if (!p) pyl_error(vm, EXC_VALUE, "compilation failed: %s", chunkname ? chunkname : "<string>");
   Dict* env = pyl_new_dict(vm);
   dict_set(vm, env, v_ptrv(pyl_str_c(vm, "__name__")), v_ptrv(pyl_str_c(vm, "__main__")));
   return pyl_call(vm, make_module_fn(vm, p, env), nullptr, 0);
