@@ -34,7 +34,10 @@ static void test_value() {
     CHECK(v_is_double(v));
     CHECK(v_dbl(v) == d);
   }
-  CHECK(v_is_double(v_dblv(0.0 / 0.0)) == false);
+  // 规范 NaN（tag 0x7FF8）必须留在 double 域：否则 float('nan') 会成为
+  // 既非数也非指针的幽灵值（v_is_tagged 仅认 0x7FF9..0x7FFF）
+  CHECK(v_is_double(v_dblv(0.0 / 0.0)) == true);
+  CHECK(v_is_tagged(v_dblv(0.0 / 0.0)) == false);
   CHECK(v_dblv(0.0 / 0.0) == (0x7FF8ull << 48));
   mark("[v] double OK\n");
   CHECK(VAL_NONE != VAL_TRUE && VAL_TRUE != VAL_FALSE);

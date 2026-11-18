@@ -263,12 +263,21 @@ static Value n_format(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value n_slice(VM& vm, uint32_t args_base, int nargs, Dict*) {
   int64_t v[3] = {0, 0, 1};
   uint8_t flags = 0;
-  int idx[3] = {0, 1, 2};
+  // Python 位置约定：slice(stop) / slice(start, stop[, step])；
+  // 下标路径（gen_slice_sub）恒传 3 参（缺省为 None），不受影响
+  if (nargs == 1) {
+    if (ARG(0) != VAL_NONE) {
+      flags |= 2;  // 单参 = stop
+      if (!v_as_int64(vm, ARG(0), &v[1]))
+        pyl_error(vm, EXC_TYPE, "slice indices must be integers or None");
+    }
+    return v_ptrv(pyl_new_slice(vm, flags, v[0], v[1], v[2]));
+  }
   int n = nargs < 3 ? nargs : 3;
   for (int i = 0; i < n; i++) {
-    if (ARG(idx[i]) == VAL_NONE) continue;
+    if (ARG(i) == VAL_NONE) continue;
     flags |= (uint8_t)(1 << i);
-    if (!v_as_int64(vm, ARG(idx[i]), &v[i]))
+    if (!v_as_int64(vm, ARG(i), &v[i]))
       pyl_error(vm, EXC_TYPE, "slice indices must be integers or None");
   }
   return v_ptrv(pyl_new_slice(vm, flags, v[0], v[1], v[2]));
@@ -368,10 +377,17 @@ static Type** c3_merge(VM& vm, Type*** mros, uint32_t* mro_lens, uint32_t nmros,
       done = 0;
       break;
     }
-    if (done && rn == 0) {  // 无进展
-      vm.alloc_fn(vm.alloc_ud, result, 0, 0);
-      *out_n = 0;
-      return nullptr;
+    if (done) {  // 一轮无进展：要么全部并入，要么剩余候选互相阻塞（MRO 不一致）
+      bool leftover = false;
+      for (uint32_t i = 0; i <= nmros && !leftover; i++) {
+        uint32_t len = i == nmros ? nbases : mro_lens[i];
+        if (heads[i] < len) leftover = true;
+      }
+      if (leftover || rn == 0) {  // 部分/完全失败都不允许静默截断 MRO
+        vm.alloc_fn(vm.alloc_ud, result, 0, 0);
+        *out_n = 0;
+        return nullptr;
+      }
     }
   }
   *out_n = rn;
@@ -469,6 +485,23 @@ static Value n_delitem(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 
+// __delglobal__(name)：删除当前模块 env 中的绑定（codegen NK_Del 全局路径）
+// 调用帧 ci->func 即调用方 Function（native 不压帧），其 upvals[0] 为模块 env
+static Value n_delglobal(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
+    pyl_error(vm, EXC_TYPE, "__delglobal__ expects str");
+  CallInfo* ci = vm.co->ci;
+  if (!ci || !ci->func || !v_is_ptr(*ci->func) || v_ptr(*ci->func)->tt != T_FUNCTION)
+    return VAL_NONE;
+  Function* fn = (Function*)v_ptr(*ci->func);
+  if (fn->nupvals < 1) return VAL_NONE;
+  Value envv = *fn->upvals[0]->slot;
+  if (v_is_ptr(envv) && v_ptr(envv)->tt == T_DICT)
+    dict_del(vm, (Dict*)v_ptr(envv), ARG(0));
+  return VAL_NONE;
+}
+
 // ---------------- 迭代类内置 ----------------
 static Value n_sorted(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   NARGC(nargs, 1);
@@ -484,10 +517,12 @@ static Value n_reversed(VM& vm, uint32_t args_base, int nargs, Dict*) {
   List* l = pyl_new_list(vm);
   Value it = pyl_getiter(vm, ARG(0)), out;
   while (pyl_iternext(vm, it, &out)) list_push(vm, l, out);
-  for (uint32_t i = 0, j = l->size - 1; i < j; i++, j--) {
-    Value t = l->items[i];
-    l->items[i] = l->items[j];
-    l->items[j] = t;
+  if (l->size > 1) {  // 空表 j=size-1 会无符号下溢
+    for (uint32_t i = 0, j = l->size - 1; i < j; i++, j--) {
+      Value t = l->items[i];
+      l->items[i] = l->items[j];
+      l->items[j] = t;
+    }
   }
   return v_ptrv(l);
 }
@@ -651,6 +686,7 @@ void rt_register_core(VM& vm) {
   reg_native(vm, "__merge", n_merge);
   reg_native(vm, "__unpack", n_unpack);
   reg_native(vm, "__delitem__", n_delitem);
+  reg_native(vm, "__delglobal__", n_delglobal);
   reg_native(vm, "sorted", n_sorted);
   reg_native(vm, "reversed", n_reversed);
   reg_native(vm, "enumerate", n_enumerate);

@@ -234,6 +234,14 @@ static Proto* deser_proto(VM& vm, Reader& r) {
   uint8_t maxstack = r.r8();
   uint32_t flags = r.r32();
   if (r.bad) return nullptr;
+  // 结构校验（CRC 只保证完整、不保证合法；畸形 .plc 会让 VM 跳飞）
+  if (numparams > 250 || maxstack > 250 ||
+      (uint32_t)numparams + is_vararg + has_kwargs + 2 > maxstack)
+    return nullptr;
+  for (uint32_t i = 0; i < ntry; i++) {
+    if (tbs[i].start > tbs[i].end || tbs[i].end > ncode || tbs[i].handler > ncode)
+      return nullptr;
+  }
   // 组装
   Proto* p = alloc_proto(vm, ncode, nk, nprotos, nup, npn, ntry);
   p->name = name;

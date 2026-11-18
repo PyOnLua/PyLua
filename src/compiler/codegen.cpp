@@ -526,7 +526,8 @@ struct Codegen {
     size_t ki = 0;
     for (size_t ai = 0; ai < e->kids.size(); ai++) {
       Node* a = e->kids[ai];
-      if (a->star) {
+      // NK_Comp.star 是"生成器实参"标志（f(x for x in y)），不是 * 展开语义
+      if (a->star && a->kind != NK_Comp) {
         int r = exp(fs, a);
         if (err.msg.size()) return 0;
         int f = fs->reg();
@@ -590,6 +591,14 @@ struct Codegen {
       err = {line, "invalid f-string expression: " + ps.err.msg};
       return nullptr;
     }
+    if (n) {
+      bool has_yield = false;
+      scan_yield(n, has_yield);
+      if (has_yield) {
+        err = {line, "f-string expression part cannot include 'yield'"};
+        return nullptr;
+      }
+    }
     return n;
   }
 
@@ -615,8 +624,9 @@ struct Codegen {
           fs->emit(mk_iABC(OP_CALL, f, 2, 0));
           v = f;
           fs->nregs = f + 1;
-        } else if (part.conv == 's' || (part.conv == 0 && part.spec.empty())) {
-          // 无转换且无规格 → str()；有规格时直接 format(v, spec)（v 保持原类型）
+        } else if (part.conv == 's' || part.conv == 'a' ||
+                   (part.conv == 0 && part.spec.empty())) {
+          // 无转换且无规格 → str()；'!a'（ascii）v1 等同 str；有规格时直接 format(v, spec)（v 保持原类型）
           int f = fs->reg();
           fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("str"))));
           fs->emit(mk_iABC(OP_MOVE, f + 1, v, 0));
@@ -1306,7 +1316,14 @@ struct Codegen {
         if (n->a->kind == NK_Name) {
           Res r = resolve(fs, n->a->str);
           if (r.k == Res::LOCAL) fs->emit(mk_iABC(OP_LOADNIL, r.idx, 0, 0));
-          else if (r.k == Res::GLOBAL) fs->emit(mk_iABx(OP_SETGLOBAL, fs->reg(), fs->kstr(n->a->str)));  // del global 不支持
+          else if (r.k == Res::GLOBAL) {
+            // 真删除：__delglobal__(name) 经调用帧 env 删除模块绑定（原先误发 SETGLOBAL 写垃圾值）
+            int f = fs->reg();
+            fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__delglobal__"))));
+            fs->emit(mk_iABx(OP_LOADK, f + 1, fs->kstr(n->a->str)));
+            fs->emit(mk_iABC(OP_CALL, f, 2, 0));
+            fs->nregs = f + 1;
+          }
           else *fs->err = {n->line, "cannot delete this name"};
         } else if (n->a->kind == NK_Attribute) {
           int obj = exp(fs, n->a->a);
@@ -1493,7 +1510,6 @@ struct Codegen {
   }
 
   void gen_with(FnState* fs, Node* n) {
-    uint8_t depth = (uint8_t)fs->locals.size();
     std::vector<int> mgr_locals;
     for (Node* item : n->kids) {
       int mgr = exp(fs, item->a);
@@ -1518,6 +1534,10 @@ struct Codegen {
       }
       fs->nregs = f + 1;
     }
+    // 异常值寄存器：必须高于全部 @w 隐藏局部——unwind 会把 R[depth..maxstack)
+    // 清空并写入异常，若与 mgr 局部重合，handler 将在异常对象上找 __exit__
+    uint8_t depth = (uint8_t)fs->locals.size();
+    if (fs->nregs < depth + 1) fs->nregs = depth + 1;
     // body 在 try 表内
     fs->tryb.push_back({fs->here(), 0, 0, depth});
     size_t tb_idx = fs->tryb.size() - 1;
@@ -1529,18 +1549,24 @@ struct Codegen {
     uint32_t j_after = fs->emit(mk_iJ(OP_JMP, 0));
     uint32_t handler = fs->here();
     fs->tryb[tb_idx].handler = handler;
-    // handler: 对每个 mgr（逆序）调 __exit__(exc)；任一真值 → 吞掉
-    // v1：单 mgr 简化；多 mgr 逆序链
+    // handler（Python 语义）：逆序对每个 mgr 调 __exit__(exc)——全部调用；
+    // 任一真值 → 抑制。R[depth]=异常，R[depth+1]=抑制标志（unwind 已清空本帧）
+    int sup = depth + 1;
+    fs->emit(mk_iABC(OP_LOADFALSE, sup, 0, 0));
+    fs->nregs = sup + 1;  // 工作寄存器必须高于抑制标志（body 编译后水位已回落）
     for (int i = (int)mgr_locals.size() - 1; i >= 0; i--) {
       int f = fs->reg();
       fs->emit(mk_iABC(OP_GETFIELD, f, mgr_locals[i], fs->kstr(fs->intern_c("__exit__"))));
       fs->emit(mk_iABC(OP_MOVE, f + 1, depth, 0));
       fs->emit(mk_iABC(OP_CALL, f, 2, 0));
-      uint32_t j_sup = fs->emit(mk_iAsBx(OP_JMPT, f, 0));
-      fs->emit(mk_iABC(OP_RERAISE, depth, 0, 0));  // 不吞 → 重抛（多 mgr 简化）
-      fs->code[j_sup] = mk_iAsBx(OP_JMPT, f, (int32_t)(fs->here() - j_sup - 1));
+      uint32_t j_sup = fs->emit(mk_iAsBx(OP_JMPF, f, 0));
+      fs->emit(mk_iABC(OP_LOADTRUE, sup, 0, 0));  // 该 mgr 抑制 → 置标志，仍继续外层
+      fs->code[j_sup] = mk_iAsBx(OP_JMPF, f, (int32_t)(fs->here() - j_sup - 1));
       fs->nregs = f + 1;
     }
+    if (fs->nregs < sup + 1) fs->nregs = sup + 1;
+    uint32_t j_ok = fs->emit(mk_iAsBx(OP_JMPT, sup, 0));  // 抑制 → 跳过重抛与正常 exit 链
+    fs->emit(mk_iABC(OP_RERAISE, depth, 0, 0));  // 无任何 mgr 抑制 → 重抛
     fs->code[j_after] = mk_iJ(OP_JMP, (int32_t)(fs->here() - j_after - 1));
     // 正常路径 exit(None)：由 finally 链统一发射（return/break 内联同样走链）
     for (int i = (int)mgr_locals.size() - 1; i >= 0; i--) {
@@ -1549,9 +1575,10 @@ struct Codegen {
     emit_finally_chain(fs);
     if (err.msg.size()) return;
     for (size_t i = 0; i < mgr_locals.size(); i++) fs->finallies.pop_back();
+    // 抑制路径汇合点：正常 exit 链之后（__exit__ 已在 handler 以异常调用过，不得重复）
+    fs->code[j_ok] = mk_iAsBx(OP_JMPT, sup, (int32_t)(fs->here() - j_ok - 1));
     flush_deferred_breaks(fs);  // break 落点越过本 with
   }
-
   // ============ 顶层 ============
   Proto* compile_toplevel(Node* mod, const char* modname) {
     FnState fs(vm);

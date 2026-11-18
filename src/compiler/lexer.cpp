@@ -10,6 +10,9 @@ namespace pyl {
 Lexer::Lexer(VM& v, const char* s, uint32_t n, const char* name)
     : vm(v), src(s), len(n), chunkname(name ? name : "<string>") {
   indent_stack.push_back(0);
+  // UTF-8 BOM（Windows 记事本默认）：跳过，否则会被当作标识符起始字节
+  if (n >= 3 && (unsigned char)s[0] == 0xEF && (unsigned char)s[1] == 0xBB && (unsigned char)s[2] == 0xBF)
+    pos = 3;
 }
 
 int Lexer::peekc(int off) { return pos + off < len ? (unsigned char)src[pos + off] : -1; }
@@ -306,7 +309,6 @@ bool Lexer::lex_string(Token& t, bool raw, bool fstr) {
       case '\\': buf.push_back('\\'); break;
       case '\'': buf.push_back('\''); break;
       case '"': buf.push_back('"'); break;
-      case '0': buf.push_back('\0'); break;
       case 'a': buf.push_back('\a'); break;
       case 'b': buf.push_back('\b'); break;
       case 'f': buf.push_back('\f'); break;
@@ -343,7 +345,7 @@ bool Lexer::lex_string(Token& t, bool raw, bool fstr) {
         break;
       }
       default:
-        if (e >= '0' && e <= '7') {  // 八进制 \NNN
+        if (e >= '0' && e <= '7') {  // 八进制 \NNN（至多 3 位；'\0' 同路径，"\070"=chr(0o70)）
           int v = e - '0', n = 1;
           while (n < 3 && peekc() >= '0' && peekc() <= '7') { v = v * 8 + (getc_() - '0'); n++; }
           buf.push_back((char)v);
@@ -383,13 +385,6 @@ bool Lexer::lex_string(Token& t, bool raw, bool fstr) {
 // f-string 内部：字面量 {expr[:spec][!conv]} 字面量 ...
 bool Lexer::lex_fstring_inner(std::vector<FStrPart>& parts, char quote, bool triple) {
   std::string lit;
-  auto flush_lit = [&](Lexer* lx) {
-    FStrPart p{};
-    p.lit = pyl_str_new(lx->vm, lit.data(), (uint32_t)lit.size(), false);
-    p.conv = 0;
-    parts.push_back(p);
-    lit.clear();
-  };
   while (true) {
     int c = peekc();
     if (c == -1 || (!triple && c == '\n')) {
@@ -423,6 +418,13 @@ bool Lexer::lex_fstring_inner(std::vector<FStrPart>& parts, char quote, bool tri
         if (e == '\'' || e == '"') { instr = (char)e; expr.push_back((char)e); pos++; continue; }
         if (e == '(' || e == '[' || e == '{') { depth++; expr.push_back((char)e); pos++; continue; }
         if (e == ')' || e == ']') { depth--; expr.push_back((char)e); pos++; continue; }
+        // depth 0 的 "!r/s/a" 紧跟 ':' 或 '}' → 转换分隔符，表达式到此为止
+        //（"!=" 后随 '='，不受影响）
+        if (e == '!' && depth == 0) {
+          int c1 = peekc(1), c2 = peekc(2);
+          if ((c1 == 'r' || c1 == 's' || c1 == 'a') && (c2 == ':' || c2 == '}' || c2 == -1))
+            break;
+        }
         if (e == '}' && depth == 0) break;
         if (e == ':' && depth == 0) break;
         expr.push_back((char)e);
@@ -433,7 +435,16 @@ bool Lexer::lex_fstring_inner(std::vector<FStrPart>& parts, char quote, bool tri
       lit.clear();
       p.expr = expr;
       p.conv = 0;
-      // 规格 / 转换
+      // 转换 / 规格（Python 语法次序：{expr!conv:spec}，转换在前）
+      if (peekc() == '!') {
+        pos++;
+        int cv = getc_();
+        if (cv != 's' && cv != 'r' && cv != 'a') {
+          err = {line, "invalid f-string conversion"};
+          return false;
+        }
+        p.conv = (char)cv;
+      }
       if (peekc() == ':') {
         pos++;
         std::string spec;
@@ -455,15 +466,6 @@ bool Lexer::lex_fstring_inner(std::vector<FStrPart>& parts, char quote, bool tri
           pos++;
         }
         p.spec = spec;
-      }
-      if (peekc() == '!') {
-        pos++;
-        int cv = getc_();
-        if (cv != 's' && cv != 'r' && cv != 'a') {
-          err = {line, "invalid f-string conversion"};
-          return false;
-        }
-        p.conv = (char)cv;
       }
       if (peekc() != '}') { err = {line, "expected '}' in f-string"}; return false; }
       pos++;

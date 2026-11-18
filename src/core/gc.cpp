@@ -522,6 +522,23 @@ void gc_free_payload(VM& vm, GCObject* o) {
     case T_TYPE: break;      // mro 数组内联于对象尾部，不单独释放
     case T_COROUTINE: {
       Coroutine* co = (Coroutine*)o;
+      // 先关闭指向本协程栈的所有 open upvalue：栈即将释放，若闭包仍存活
+      // （Upvalue 对象被引用），其 slot 会变成悬挂指针——后续 GC 遍历即 UAF
+      if (co->stack) {
+        Value* lo = co->stack;
+        Value* hi = co->stack + co->stacksize;
+        Upvalue** link = &vm.open_upvals;
+        while (*link) {
+          Upvalue* u = *link;
+          if (u->slot && u->slot >= lo && u->slot < hi) {
+            u->closed = *u->slot;
+            u->slot = &u->closed;
+            *link = u->next_open;
+          } else {
+            link = &u->next_open;
+          }
+        }
+      }
       free1(co->stack);
       free1(co->gen_args);
       CallInfo* ci = co->base_ci.next;

@@ -40,7 +40,9 @@ static void reg_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {
 static Value m_str_upper(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Str* s = as_str(vm, MSELF, "upper");
+  if (s->len == 0) return v_ptrv(pyl_str_new(vm, "", 0, false));
   char* buf = (char*)malloc(s->len);
+  if (!buf) pyl_error(vm, EXC_RUNTIME, "out of memory");
   for (uint32_t i = 0; i < s->len; i++) {
     char c = s->data[i];
     buf[i] = (c >= 'a' && c <= 'z') ? c - 32 : c;
@@ -52,7 +54,9 @@ static Value m_str_upper(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value m_str_lower(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Str* s = as_str(vm, MSELF, "lower");
+  if (s->len == 0) return v_ptrv(pyl_str_new(vm, "", 0, false));
   char* buf = (char*)malloc(s->len);
+  if (!buf) pyl_error(vm, EXC_RUNTIME, "out of memory");
   for (uint32_t i = 0; i < s->len; i++) {
     char c = s->data[i];
     buf[i] = (c >= 'A' && c <= 'Z') ? c + 32 : c;
@@ -74,12 +78,12 @@ static Value m_str_split(VM& vm, uint32_t args_base, int nargs, Dict*) {
   List* out = pyl_new_list(vm);
   Str* sep = nullptr;
   if (MNARG(1) && MARG(1) != VAL_NONE) sep = as_str(vm, MARG(1), "split");
-  if (!sep || sep->len == 0) {  // 按空白切分
+  if (!sep || sep->len == 0) {  // 按空白切分（含 \r，与 CPython 空白集一致）
     uint32_t i = 0;
     while (i < s->len) {
-      while (i < s->len && (s->data[i] == ' ' || s->data[i] == '\t' || s->data[i] == '\n')) i++;
+      while (i < s->len && (s->data[i] == ' ' || s->data[i] == '\t' || s->data[i] == '\n' || s->data[i] == '\r')) i++;
       uint32_t st = i;
-      while (i < s->len && !(s->data[i] == ' ' || s->data[i] == '\t' || s->data[i] == '\n')) i++;
+      while (i < s->len && !(s->data[i] == ' ' || s->data[i] == '\t' || s->data[i] == '\n' || s->data[i] == '\r')) i++;
       if (i > st) list_push(vm, out, v_ptrv(pyl_str_new(vm, s->data + st, i - st, false)));
     }
     return v_ptrv(out);
@@ -288,10 +292,12 @@ static Value m_list_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value m_list_reverse(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   List* l = as_list(vm, MSELF, "reverse");
-  for (uint32_t i = 0, j = l->size - 1; i + 1 <= j && i < j; i++, j--) {
-    Value t = l->items[i];
-    l->items[i] = l->items[j];
-    l->items[j] = t;
+  if (l->size > 1) {  // 空表 j=size-1 会无符号下溢
+    for (uint32_t i = 0, j = l->size - 1; i < j; i++, j--) {
+      Value t = l->items[i];
+      l->items[i] = l->items[j];
+      l->items[j] = t;
+    }
   }
   return VAL_NONE;
 }
@@ -312,35 +318,48 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Value* keys = (Value*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, sz * sizeof(Value));
   Value* titem = (Value*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, sz * sizeof(Value));
   Value* tkey = (Value*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, sz * sizeof(Value));
-  for (uint32_t i = 0; i < sz; i++) keys[i] = keyf == VAL_NONE ? items[i] : pyl_call(vm, keyf, &items[i], 1);
-  Value* src_i = items;
-  Value* src_k = keys;
-  Value* dst_i = titem;
-  Value* dst_k = tkey;
-  for (uint32_t width = 1; width < sz; width *= 2) {
-    for (uint32_t lo = 0; lo < sz; lo += width * 2) {
-      uint32_t mid = lo + width < sz ? lo + width : sz;
-      uint32_t hi = lo + width * 2 < sz ? lo + width * 2 : sz;
-      uint32_t i = lo, j = mid, k = lo;
-      while (i < mid && j < hi) {
-        int c = pyl_cmp(vm, src_k[i], src_k[j]);
-        bool take_left = reverse ? c > 0 : c <= 0;
-        dst_i[k] = take_left ? src_i[i] : src_i[j];
-        dst_k[k] = take_left ? src_k[i] : src_k[j];
-        k++;
-        if (take_left) i++; else j++;
+  // key 函数/比较器可能抛异常（longjmp）：裸缓冲需保护区，防止每次失败泄漏 3 块内存。
+  // 缓冲指针在 setjmp 前定型，longjmp 后仍可安全释放。
+  jmp_buf sort_jb;
+  jmp_buf* volatile saved_recover = vm.recover;
+  Value pending_exc = VAL_NONE;
+  if (setjmp(sort_jb)) {
+    vm.recover = saved_recover;
+    pending_exc = vm.err;  // volatile 语义经结构成员/参数规避：此值仅在 longjmp 后写一次
+  } else {
+    vm.recover = &sort_jb;
+    for (uint32_t i = 0; i < sz; i++) keys[i] = keyf == VAL_NONE ? items[i] : pyl_call(vm, keyf, &items[i], 1);
+    Value* src_i = items;
+    Value* src_k = keys;
+    Value* dst_i = titem;
+    Value* dst_k = tkey;
+    for (uint32_t width = 1; width < sz; width *= 2) {
+      for (uint32_t lo = 0; lo < sz; lo += width * 2) {
+        uint32_t mid = lo + width < sz ? lo + width : sz;
+        uint32_t hi = lo + width * 2 < sz ? lo + width * 2 : sz;
+        uint32_t i = lo, j = mid, k = lo;
+        while (i < mid && j < hi) {
+          int c = pyl_cmp(vm, src_k[i], src_k[j]);
+          bool take_left = (c == 2) || (reverse ? c > 0 : c <= 0);  // NaN 无序按相等：取左保稳定
+          dst_i[k] = take_left ? src_i[i] : src_i[j];
+          dst_k[k] = take_left ? src_k[i] : src_k[j];
+          k++;
+          if (take_left) i++; else j++;
+        }
+        while (i < mid) { dst_i[k] = src_i[i]; dst_k[k] = src_k[i]; k++; i++; }
+        while (j < hi) { dst_i[k] = src_i[j]; dst_k[k] = src_k[j]; k++; j++; }
       }
-      while (i < mid) { dst_i[k] = src_i[i]; dst_k[k] = src_k[i]; k++; i++; }
-      while (j < hi) { dst_i[k] = src_i[j]; dst_k[k] = src_k[j]; k++; j++; }
+      Value* sw;
+      sw = src_i; src_i = dst_i; dst_i = sw;
+      sw = src_k; src_k = dst_k; dst_k = sw;
     }
-    Value* sw;
-    sw = src_i; src_i = dst_i; dst_i = sw;
-    sw = src_k; src_k = dst_k; dst_k = sw;
+    if (src_i != items) memcpy(items, src_i, sz * sizeof(Value));
+    vm.recover = saved_recover;
   }
-  if (src_i != items) memcpy(items, src_i, sz * sizeof(Value));
   vm.alloc_fn(vm.alloc_ud, titem, sz * sizeof(Value), 0);
   vm.alloc_fn(vm.alloc_ud, tkey, sz * sizeof(Value), 0);
   vm.alloc_fn(vm.alloc_ud, keys, sz * sizeof(Value), 0);
+  if (pending_exc != VAL_NONE) pyl_throw(vm, pending_exc);
   return VAL_NONE;
 }
 static Value m_list_clear(VM& vm, uint32_t args_base, int nargs, Dict*) {

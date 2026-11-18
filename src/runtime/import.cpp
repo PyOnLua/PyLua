@@ -40,8 +40,9 @@ Module* pyl_import_module(VM& vm, Str* name) {
       v_is_ptr(cached) && v_ptr(cached)->tt == T_MODULE)
     return (Module*)v_ptr(cached);
 
-  // 查找路径：脚本目录（chunkname 所在目录）→ PYLUAPATH → 当前目录
+  // 查找路径：脚本目录（chunkname 所在目录，sys.path[0] 语义）→ PYLUAPATH → 当前目录 → lib
   std::vector<std::string> roots;
+  if (!g_script_dir.empty()) roots.push_back(g_script_dir);
   const char* env = getenv("PYLUAPATH");
   if (env) {
     std::string p = env;
@@ -59,7 +60,6 @@ Module* pyl_import_module(VM& vm, Str* name) {
     }
   }
   roots.push_back(".");
-  if (!g_script_dir.empty()) roots.push_back(g_script_dir);
   roots.push_back("lib");
 
   char* src = nullptr;

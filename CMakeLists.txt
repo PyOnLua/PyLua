@@ -18,7 +18,7 @@ endif()
 
 add_executable(pylua cli/pylua_main.cpp)
 add_executable(pyluac cli/pyluac_main.cpp)
-add_executable(pyltests cli/test_all.cpp)
+add_executable(pyltests tests/test_all.cpp)
 foreach(tgt pylua pyluac pyltests)
   target_link_libraries(${tgt} PRIVATE pylua)
 endforeach()

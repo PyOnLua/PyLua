@@ -39,10 +39,28 @@ static Str* strtab_find(VM& vm, uint32_t hash, const char* p, uint32_t n) {
 
 void strtab_remove(VM& vm, Str* s) {
   if (!vm.strtab_cap) return;
+  uint32_t mask = vm.strtab_cap - 1;
   uint32_t j = strtab_probe(vm, s->hash);
   while (vm.strtab[j]) {
-    if (vm.strtab[j] == s) { vm.strtab[j] = nullptr; vm.strtab_used--; return; }
-    j = (j + 1) & (vm.strtab_cap - 1);
+    if (vm.strtab[j] == s) {
+      vm.strtab[j] = nullptr;
+      vm.strtab_used--;
+      // 反向迁移（Knuth Alg R）：把探测路径穿过空洞的后续项前移，
+      // 否则清洞会截断探测链 → 同名串重复驻留 → 指针比较优化全部失效
+      uint32_t k = (j + 1) & mask;
+      while (vm.strtab[k]) {
+        Str* m = vm.strtab[k];
+        uint32_t home = strtab_probe(vm, m->hash);
+        if (((j - home) & mask) < ((k - home) & mask)) {  // j 在 home→k 的探测路径上
+          vm.strtab[j] = m;
+          j = k;
+          vm.strtab[k] = nullptr;
+        }
+        k = (k + 1) & mask;
+      }
+      return;
+    }
+    j = (j + 1) & mask;
   }
 }
 

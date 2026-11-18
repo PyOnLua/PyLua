@@ -38,7 +38,10 @@ constexpr Value VAL_STOPITER  = (0x7FFEull << 48) | 3;  // 迭代耗尽内部哨
 constexpr Value VAL_UNDEF     = (0x7FFEull << 48) | 4;  // 未初始化寄存器/已删槽位
 
 inline uint64_t vtag(Value v) { return v >> 48; }
-inline bool v_is_tagged(Value v) { uint64_t t = vtag(v); return t >= 0x7FF8 && t <= 0x7FFF; }
+// 0x7FF8 高位 = 规范化 double NaN（v_dblv 产物）——必须留在 double 域；
+// tagged 域为 0x7FF9..0x7FFF（实际使用的指针/整数/单例 tag 均在此区间）。
+// 若把 0x7FF8 算作 tagged，float('nan')/sqrt(-1) 会变成既非数也非指针的幽灵值。
+inline bool v_is_tagged(Value v) { uint64_t t = vtag(v); return t >= 0x7FF9 && t <= 0x7FFF; }
 inline bool v_is_double(Value v) { return !v_is_tagged(v); }
 inline bool v_is_int(Value v)    { return vtag(v) == 0x7FFD; }
 inline int64_t v_int(Value v)    { return (int64_t)(v << 16) >> 16; }

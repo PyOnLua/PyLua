@@ -200,6 +200,7 @@ void dict_set(VM& vm, Dict* d, Value k, Value v) {
   d->entries[d->esize] = {k, v};
   d->index[j] = d->esize + 1;
   d->esize++; d->elive++;
+  d->gen++;    // 新键 = 尺寸变化：进行中的迭代器失效（Python RuntimeError 语义）
   d->version++;
   gc_barrier(vm, (GCObject*)d, k);
   gc_barrier(vm, (GCObject*)d, v);
@@ -242,7 +243,8 @@ uint64_t pyl_hash(VM& vm, Value v) {
     double d = v_dbl(v);
     if (d != d) return mix64(0x7FF8ull);
     if (d == 0.0) d = 0.0;  // -0.0 归一
-    if (d == (double)(int64_t)d && fabs(d) < 4e18) return mix64((uint64_t)(int64_t)d);  // 与 int 键一致
+    // 注意次序：先界检后 (int64_t) 转换——对超大值直接转换是 UB
+    if (fabs(d) < 4e18 && d == (double)(int64_t)d) return mix64((uint64_t)(int64_t)d);  // 与 int 键一致
     return mix64(__builtin_bit_cast(uint64_t, d) & ~0x8000000000000000ull);
   }
   if (!v_is_ptr(v)) return mix64(v);
@@ -367,11 +369,12 @@ bool pyl_eq(VM& vm, Value a, Value b) {
 }
 
 int pyl_cmp(VM& vm, Value a, Value b) {
+  // 返回值约定：-1/0/1；2 = NaN 无序（调用方需将一切有序比较视为 False，Python 语义）
   bool an = v_is_num(a), bn = v_is_num(b);
   if (an && bn) {
     if (v_is_double(a) && v_is_double(b)) {
       double da = v_dbl(a), db = v_dbl(b);
-      if (da != da || db != db) pyl_error(vm, EXC_TYPE, "'<' not supported between float and float (NaN)");
+      if (da != da || db != db) return 2;  // NaN 与任何数无序：</<=/>/>= 均为 False
       return da < db ? -1 : da > db ? 1 : 0;
     }
     double da = v_as_double(vm, a), db = v_as_double(vm, b);
@@ -593,8 +596,8 @@ static Value super_getattr(VM& vm, Super* sp, Str* name) {
       for (uint32_t j = i + 1; j < t->nmro; j++) {
         Dict* d = t->mro[j]->dict;
         if (d && dict_get(vm, d, v_ptrv(name), &out)) {
-          // 绑定 self（方法）或原值
-          if (v_is_ptr(out) && v_ptr(out)->tt == T_FUNCTION) {
+          // 绑定 self（脚本/native 方法）或原值
+          if (v_is_ptr(out) && (v_ptr(out)->tt == T_FUNCTION || v_ptr(out)->tt == T_NATIVE)) {
             Bound* b = (Bound*)gc_alloc(vm, T_BOUND, sizeof(Bound));
             b->self = sp->obj;
             b->func = out;
@@ -767,9 +770,10 @@ static Value slice_container(VM& vm, Value obj, Slice* sl) {
     uint32_t cplen = str_cplen(s);
     int64_t lo, hi, st;
     slice_bounds(vm, (int64_t)cplen, sl, &lo, &hi, &st);
-    // 码点偏移表（按步长方向遍历）
-    const char** offs = (const char**)alloca((cplen ? cplen : 1) * sizeof(const char*));
-    uint32_t* advs = (uint32_t*)alloca((cplen ? cplen : 1) * sizeof(uint32_t));
+    // 码点偏移表（按步长方向遍历）——长度不可控，用堆分配（alloca 长串会打爆 C 栈）
+    uint32_t cnt = cplen ? cplen : 1;
+    const char** offs = (const char**)vm.alloc_fn(vm.alloc_ud, nullptr, 0, cnt * sizeof(const char*));
+    uint32_t* advs = (uint32_t*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, cnt * sizeof(uint32_t));
     const char* p = s->data, * e = s->data + s->len;
     for (uint32_t i = 0; i < cplen; i++) {
       offs[i] = p;
@@ -784,7 +788,10 @@ static Value slice_container(VM& vm, Value obj, Slice* sl) {
       if (i < 0 || i >= (int64_t)cplen) break;
       sb.put(vm, offs[i], advs[i]);
     }
-    return v_ptrv(sb.finish(vm, false));
+    Value r = v_ptrv(sb.finish(vm, false));
+    vm.alloc_fn(vm.alloc_ud, offs, cnt * sizeof(const char*), 0);
+    vm.alloc_fn(vm.alloc_ud, advs, cnt * sizeof(uint32_t), 0);
+    return r;
   }
   Value* items; uint32_t n;
   if (v_is_ptr(obj) && v_ptr(obj)->tt == T_LIST) {
