@@ -71,6 +71,16 @@ Str* pyl_str_new(VM& vm, const char* p, uint32_t n, bool intern) {
   return s;
 }
 
+// 运行期临时串（拼接/format 产物）：不驻留、不查池——直建（≤40B 强制驻留会撑爆驻留池）
+Str* pyl_str_raw(VM& vm, const char* p, uint32_t n) {
+  Str* s = (Str*)gc_alloc(vm, T_STR, sizeof(Str) + n + 1);
+  s->hash = str_hash(p, n);
+  s->len = n;
+  memcpy(s->data, p, n);
+  s->data[n] = 0;
+  return s;
+}
+
 Str* pyl_str_fmt(VM& vm, const char* fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
@@ -108,7 +118,8 @@ void StrBuf::printfmt(VM& vm, const char* fmt, ...) {
   if (n > 0) put(vm, buf, (uint32_t)(n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1));
 }
 Str* StrBuf::finish(VM& vm, bool intern) {
-  Str* s = pyl_str_new(vm, p ? p : "", len, intern);
+  Str* s = intern ? pyl_str_new(vm, p ? p : "", len, true)
+                  : pyl_str_raw(vm, p ? p : "", len);
   free_buf(vm);
   return s;
 }

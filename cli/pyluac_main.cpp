@@ -8,13 +8,15 @@ using namespace pyl;
 
 int main(int argc, char** argv) {
   const char* file = nullptr;
+  const char* out = nullptr;
   bool dump = false;
   for (int i = 1; i < argc; i++) {
-    if (strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--dump") == 0) dump = true;
+    if ((strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--dump") == 0)) dump = true;
+    else if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--output") == 0) && i + 1 < argc) out = argv[++i];
     else file = argv[i];
   }
   if (!file) {
-    fprintf(stderr, "usage: pyluac [-d] file.pyl\n");
+    fprintf(stderr, "usage: pyluac [-d] [-o out.plc] file.pyl\n");
     return 2;
   }
   FILE* f = fopen(file, "rb");
@@ -38,8 +40,17 @@ int main(int argc, char** argv) {
   }
   if (dump) {
     pyl_dump_proto(p, stdout, 0);
-  } else {
-    printf("compiled OK: %s (use -d to dump bytecode)\n", file);
+  }
+  if (out) {
+    if (!pyl_serialize(*vm, p, out)) {
+      fprintf(stderr, "pyluac: cannot write %s\n", out);
+      vm_destroy(vm);
+      return 1;
+    }
+    printf("compiled -> %s\n", out);
+  }
+  if (!dump && !out) {
+    printf("compiled OK: %s (use -d to dump bytecode, -o file.plc to emit)\n", file);
   }
   vm_destroy(vm);
   free(buf);

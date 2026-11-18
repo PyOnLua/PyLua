@@ -506,15 +506,14 @@ struct Codegen {
     int callee = exp(fs, e->a);
     if (err.msg.size()) return 0;
     if (!has_kw && !has_star && e->kids.size() <= 250) {
-      std::vector<int> ar;
-      for (Node* a : e->kids) {
-        ar.push_back(exp(fs, a));
+      // 快路径：参数直写到 callee+1..（省去临时寄存器中转）
+      for (size_t i = 0; i < e->kids.size(); i++) {
+        fs->nregs = callee + 2 + (int)i;
+        exp_to(fs, e->kids[i], callee + 1 + (int)i);
         if (err.msg.size()) return 0;
       }
-      for (size_t i = 0; i < ar.size(); i++)
-        fs->emit(mk_iABC(OP_MOVE, callee + 1 + (int)i, ar[i], 0));
-      fs->nregs = callee + 1 + (int)ar.size();
-      fs->emit(mk_iABC(OP_CALL, callee, (int)ar.size() + 1, 0));
+      fs->nregs = callee + 1 + (int)e->kids.size();
+      fs->emit(mk_iABC(OP_CALL, callee, (int)e->kids.size() + 1, 0));
       fs->nregs = callee + 1;
       return callee;
     }
@@ -1585,6 +1584,43 @@ struct Codegen {
 };
 
 // ============ 入口 ============
+// REPL 判定：buf 是否为"单个表达式"（顶层仅一条 ExprStmt，非赋值/语句块）
+bool pyl_repl_is_expr(VM& vm, const char* src, uint32_t len, const char* chunkname) {
+  vm.gc.freeze++;
+  Lexer lex(vm, src, len, chunkname ? chunkname : "<string>");
+  std::vector<Token> toks = lex.run();
+  bool ok = !toks.empty() && lex.err.msg.empty();
+  if (ok) {
+    NodeArena arena;
+    Parser ps(vm, std::move(toks), arena, chunkname);
+    Node* mod = ps.parse_module();
+    ok = mod != nullptr && ps.err.msg.empty() &&
+         mod->kids.size() == 1 && mod->kids[0]->kind == NK_ExprStmt;
+  }
+  vm.gc.freeze--;
+  return ok;
+}
+
+bool pyl_check_syntax(VM& vm, const char* src, uint32_t len, const char* chunkname) {
+  vm.gc.freeze++;
+  Lexer lex(vm, src, len, chunkname ? chunkname : "<string>");
+  std::vector<Token> toks = lex.run();
+  bool ok = toks.size() > 0 && lex.err.msg.empty();
+  if (ok) {
+    NodeArena arena;
+    Parser ps(vm, std::move(toks), arena, chunkname);
+    Node* mod = ps.parse_module();
+    ok = mod != nullptr && ps.err.msg.empty();
+    if (ok) {
+      Codegen cg(vm, arena, chunkname ? chunkname : "<string>");
+      Proto* p = cg.compile_toplevel(mod, "__check__");
+      ok = p != nullptr && cg.err.msg.empty();
+    }
+  }
+  vm.gc.freeze--;
+  return ok;
+}
+
 Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname, const char* modname) {
   vm.gc.freeze++;
   Lexer lex(vm, src, len, chunkname ? chunkname : "<string>");

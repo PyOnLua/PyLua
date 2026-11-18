@@ -112,6 +112,7 @@ void rt_register_import(VM& vm) {
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
   n->name = pyl_str_c(vm, "__import__");
   n->fn = n_import;
+  n->user = nullptr;
   dict_set(vm, vm.builtins, v_ptrv(n->name), v_ptrv(n));
 }
 

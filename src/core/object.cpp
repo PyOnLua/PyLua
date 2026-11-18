@@ -73,10 +73,24 @@ static uint32_t utf8_encode(char* buf, uint32_t cp) {
   return 4;
 }
 static uint32_t str_cplen(Str* s) {
-  uint32_t cnt = 0;
-  const char* p = s->data, * e = s->data + s->len;
-  while (p < e) { uint32_t adv; utf8_decode(p, e, &adv); p += adv; cnt++; }
-  return cnt;
+  // ASCII 快路径：无高位字节时字节数即码点数（常见热点）
+  uint32_t n = s->len;
+  const char* p = s->data;
+  for (uint32_t i = 0; i < n; i++)
+    if ((unsigned char)p[i] >= 0x80) goto slow;
+  return n;
+slow:
+  {
+    uint32_t cnt = 0;
+    const char* q = s->data, * e = s->data + s->len;
+    while (q < e) {
+      uint32_t adv;
+      utf8_decode(q, e, &adv);
+      q += adv;
+      cnt++;
+    }
+    return cnt;
+  }
 }
 
 // ---------------- 容器构造 ----------------
@@ -171,6 +185,7 @@ void dict_set(VM& vm, Dict* d, Value k, Value v) {
       Entry& e = d->entries[d->index[j] - 1];
       if (e.k != VAL_UNDEF && pyl_eq(vm, e.k, k)) {
         e.v = v;
+        d->version++;  // 内容变更：IC 失效
         gc_barrier(vm, (GCObject*)d, v);
         return;
       }
@@ -185,6 +200,7 @@ void dict_set(VM& vm, Dict* d, Value k, Value v) {
   d->entries[d->esize] = {k, v};
   d->index[j] = d->esize + 1;
   d->esize++; d->elive++;
+  d->version++;
   gc_barrier(vm, (GCObject*)d, k);
   gc_barrier(vm, (GCObject*)d, v);
 }
@@ -201,6 +217,7 @@ bool dict_del(VM& vm, Dict* d, Value k) {
         d->index[j] = DICT_TOMB;
         d->elive--; d->dead++;
         d->gen++;
+        d->version++;
         if (d->dead > d->elive && d->dead > 8) dict_rehash(vm, d, d->ecap);
         return true;
       }
@@ -505,7 +522,104 @@ static Value bind_method(VM& vm, Value self, Value func) {
   return v_ptrv(b);
 }
 
+// 属性解析产物（内联缓存消费，技术方案 §5.3）：
+// 返回 kind：1=METHOD（raw 未绑定函数/native，需现场 bind self）
+//           2=VALUE（raw 为最终值）
+//           3=SLOW（property/classmethod/type/module 等低频路径，走 pyl_getattr）
+int pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw) {
+  if (v_is_ptr(obj)) {
+    GCObject* o = v_ptr(obj);
+    if (o->tt == T_INSTANCE) {
+      Instance* in = (Instance*)o;
+      Value cv = type_find_attr(vm, in->type, name);
+      if (cv != VAL_UNDEF) {
+        if (v_is_ptr(cv) && (v_ptr(cv)->tt == T_FUNCTION || v_ptr(cv)->tt == T_NATIVE)) {
+          *raw = cv;
+          return 1;  // 方法（脚本函数或 native，含宿主绑定）：bind self
+        }
+        if (v_is_ptr(cv) && v_ptr(cv)->tt == T_WRAPPER) return 3;  // property/class/static
+        // 普通值：实例 attrs 优先（CPython 语义）
+        if (in->attrs) {
+          Value out;
+          if (dict_get(vm, in->attrs, v_ptrv(name), &out)) {
+            *raw = out;
+            return 2;
+          }
+        }
+        *raw = cv;
+        return 2;
+      }
+      if (in->attrs) {
+        Value out;
+        if (dict_get(vm, in->attrs, v_ptrv(name), &out)) {
+          *raw = out;
+          return 2;
+        }
+      }
+      return 3;  // __getattr__ / AttributeError 慢路径
+    }
+    if (o->tt == T_TYPE || o->tt == T_MODULE) return 3;
+    PrimKind k = prim_kind(vm, obj);
+    if (vm.method_tables[k]) {
+      Value out;
+      if (dict_get(vm, vm.method_tables[k], v_ptrv(name), &out)) {
+        *raw = out;
+        return 1;  // bind self=obj
+      }
+    }
+    return 3;
+  }
+  return 3;
+}
+
+// super 代理属性查找：沿 obj 实际类型 MRO 中 cls 之后的区间
+static Value super_getattr(VM& vm, Super* sp, Str* name) {
+  Type* start = nullptr;
+  if (v_is_ptr(sp->obj) && v_ptr(sp->obj)->tt == T_INSTANCE) {
+    Type* t = ((Instance*)v_ptr(sp->obj))->type;
+    for (uint32_t i = 0; i < t->nmro; i++) {
+      if (t->mro[i] == sp->cls) {
+        start = t;  // 从 cls 之后继续
+        break;
+      }
+    }
+  }
+  if (!start)
+    pyl_error(vm, EXC_TYPE, "super(cls, obj): obj is not an instance of cls");
+  Value out = VAL_UNDEF;
+  Type* t = ((Instance*)v_ptr(sp->obj))->type;
+  for (uint32_t i = 0; i < t->nmro; i++) {
+    if (t->mro[i] == sp->cls) {
+      for (uint32_t j = i + 1; j < t->nmro; j++) {
+        Dict* d = t->mro[j]->dict;
+        if (d && dict_get(vm, d, v_ptrv(name), &out)) {
+          // 绑定 self（方法）或原值
+          if (v_is_ptr(out) && v_ptr(out)->tt == T_FUNCTION) {
+            Bound* b = (Bound*)gc_alloc(vm, T_BOUND, sizeof(Bound));
+            b->self = sp->obj;
+            b->func = out;
+            return v_ptrv(b);
+          }
+          if (v_is_ptr(out) && v_ptr(out)->tt == T_WRAPPER) {
+            Wrapper* w = (Wrapper*)v_ptr(out);
+            if (w->kind == W_PROPERTY) {
+              Value args[1] = {sp->obj};
+              return pyl_call(vm, w->a, args, 1);
+            }
+          }
+          return out;
+        }
+      }
+      break;
+    }
+  }
+  pyl_error(vm, EXC_ATTRIBUTE, "super() has no attribute '%s'", name->data);
+}
+
 Value pyl_getattr(VM& vm, Value obj, Str* name) {
+  // super 代理
+  if (v_is_ptr(obj) && v_ptr(obj)->tt == T_SUPER)
+    return super_getattr(vm, (Super*)v_ptr(obj), name);
   if (v_is_ptr(obj)) {
     GCObject* o = v_ptr(obj);
     if (o->tt == T_INSTANCE) {
@@ -522,7 +636,13 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
           if (w->kind == W_CLASSMETHOD) return bind_method(vm, v_ptrv(in->type), w->a);
           return w->a;  // staticmethod
         }
-        if (v_is_ptr(cv) && v_ptr(cv)->tt == T_FUNCTION) return bind_method(vm, obj, cv);
+        if (v_is_ptr(cv) && (v_ptr(cv)->tt == T_FUNCTION || v_ptr(cv)->tt == T_NATIVE))
+          return bind_method(vm, obj, cv);
+        // 普通值：实例 attrs 优先（CPython 语义）
+        if (in->attrs) {
+          Value out;
+          if (dict_get(vm, in->attrs, v_ptrv(name), &out)) return out;
+        }
         return cv;
       }
       if (in->attrs) {
@@ -600,6 +720,7 @@ void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
       }
       if (!in->attrs) in->attrs = pyl_new_dict(vm);
       dict_set(vm, in->attrs, v_ptrv(name), v);
+      in->attrs_version++;  // 实例属性集变更：值级 IC 失效
       return;
     }
     if (o->tt == T_MODULE) {

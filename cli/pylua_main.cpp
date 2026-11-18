@@ -105,6 +105,7 @@ static int run_suite(const char* dir) {
 static int repl() {
   VM* vm = vm_create();
   printf("PyLua %s (PyOnLua project) — REPL. Ctrl+Z + Enter to exit.\n", "0.1");
+  Dict* env = pyl_new_dict(*vm);  // 持久全局环境（跨轮共享）
   std::string buf;
   while (true) {
     fputs(buf.empty() ? ">>> " : "... ", stdout);
@@ -117,27 +118,28 @@ static int repl() {
       if (c == '(' || c == '[' || c == '{') parens++;
       if (c == ')' || c == ']' || c == '}') parens--;
     }
-    bool need_more = parens > 0 || (!buf.empty() && (buf.back() == ':' || buf.back() == '\\'));
+    // 续行判定看"剥去尾换行"后的末字符（fgets 保留 \n）
+    size_t end = buf.size();
+    while (end > 0 && (buf[end - 1] == '\n' || buf[end - 1] == '\r')) end--;
+    char last = end > 0 ? buf[end - 1] : 0;
+    bool need_more = parens > 0 || last == ':' || last == '\\';
     if (need_more) continue;
-    // 先执行原文并捕获输出；若报错且无输出，尝试 print(repr(expr)) 回显
-    FILE* cap = tmpfile();
-    FILE* saved_out = vm->out;
-    FILE* saved_err = vm->errout;
-    vm->out = cap;
-    vm->errout = cap;
-    int rc1 = pyl_run_source(*vm, buf.data(), (uint32_t)buf.size(), "<repl>");
-    fflush(cap);
-    std::string got = read_capped(cap, 1024 * 1024);
-    fclose(cap);
-    vm->out = saved_out;
-    vm->errout = saved_err;
-    if (rc1 != 0 && got.empty()) {
-      std::string wrapped = "print(repr(" + buf + "))\n";
-      pyl_run_source(*vm, wrapped.data(), (uint32_t)wrapped.size(), "<repl>");
-    } else {
-      fputs(got.c_str(), stdout);
-      fflush(stdout);
+    // 表达式自动回显：顶层为单表达式时执行 print(repr(buf))（AST 级判定，
+    // 排除赋值/def/class 等语句；副作用仅在 wrapped 中发生一次）
+    bool is_expr;
+    {
+      FILE* cap_syn = tmpfile();
+      FILE* saved_err = vm->errout;
+      vm->errout = cap_syn;
+      is_expr = pyl_repl_is_expr(*vm, buf.data(), (uint32_t)buf.size(), "<repl-echo>");
+      vm->errout = saved_err;
+      fclose(cap_syn);
     }
+    std::string wrapped = "print(repr(" + buf + "))\n";
+    const std::string& run = is_expr ? wrapped : buf;
+    if (getenv("PYLUA_REPL_DEBUG"))
+      fprintf(stderr, "[repl] buf=[%s] is_expr=%d\n", buf.c_str(), (int)is_expr);
+    pyl_run_source_env(*vm, run.data(), (uint32_t)run.size(), "<repl>", env);
     buf.clear();
   }
   vm_destroy(vm);
@@ -161,22 +163,35 @@ int main(int argc, char** argv) {
     return rc;
   }
   if (script) {
-    uint32_t len = 0;
-    char* src = read_file(script, &len);
-    if (!src) {
-      fprintf(stderr, "pylua: cannot open %s\n", script);
-      return 2;
-    }
-    // 脚本目录入 import 查找序（sys.path[0]）
-    {
-      std::error_code ec;
-      fs::path dir = fs::path(script).parent_path();
-      if (!dir.empty()) pyl_set_script_dir(dir.string().c_str());
-    }
+    size_t nlen = strlen(script);
+    bool is_plc = nlen >= 4 && strcmp(script + nlen - 4, ".plc") == 0;
     VM* vm = vm_create();
-    int rc = pyl_run_source(*vm, src, len, script);
+    int rc;
+    if (is_plc) {
+      Proto* p = pyl_deserialize(*vm, script);
+      if (!p) {
+        fprintf(stderr, "pylua: cannot load bytecode %s\n", script);
+        vm_destroy(vm);
+        return 2;
+      }
+      rc = pyl_run_proto(*vm, p, nullptr);
+    } else {
+      uint32_t len = 0;
+      char* src = read_file(script, &len);
+      if (!src) {
+        fprintf(stderr, "pylua: cannot open %s\n", script);
+        vm_destroy(vm);
+        return 2;
+      }
+      // 脚本目录入 import 查找序（sys.path[0]）
+      {
+        fs::path dir = fs::path(script).parent_path();
+        if (!dir.empty()) pyl_set_script_dir(dir.string().c_str());
+      }
+      rc = pyl_run_source(*vm, src, len, script);
+      free(src);
+    }
     vm_destroy(vm);
-    free(src);
     return rc;
   }
   return repl();

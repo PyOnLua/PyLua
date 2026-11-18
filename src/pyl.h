@@ -120,7 +120,7 @@ const char* op_name(Op op);
 enum TypeTag : uint8_t {
   T_STR, T_LIST, T_DICT, T_TUPLE, T_INT64, T_RANGE, T_SLICE,
   T_PROTO, T_FUNCTION, T_NATIVE, T_BOUND, T_WRAPPER, T_UPVAL,
-  T_TYPE, T_INSTANCE, T_MODULE, T_COROUTINE, T_ITER,
+  T_TYPE, T_INSTANCE, T_MODULE, T_COROUTINE, T_ITER, T_SUPER,
   T_COUNT
 };
 
@@ -131,13 +131,26 @@ struct Int64     { GCObject h; int64_t v; };
 struct List      { GCObject h; Value* items; uint32_t size; uint32_t cap; };
 struct Entry     { Value k; Value v; };
 struct Dict      { GCObject h; Entry* entries; uint32_t ecap; uint32_t esize; uint32_t elive;
-                   uint32_t* index; uint32_t icap; uint32_t dead; uint64_t gen; };
+                   uint32_t* index; uint32_t icap; uint32_t dead; uint64_t gen; uint32_t version; };
+// version：内容版本（set/del ++），内联缓存失效依据
 struct Tuple     { GCObject h; uint32_t len; uint32_t hash; uint8_t hash_ok; Value items[]; };
 struct Range     { GCObject h; int64_t start, stop, step; };
 struct Slice     { GCObject h; uint8_t flags; int64_t lo, hi, st; };  // flags: 1 has_lo 2 has_hi 4 has_st
 struct Upvalue   { GCObject h; Value* slot; Value closed; Upvalue* next_open; };
 struct UpvalDesc { Str* name; uint8_t instack; uint8_t idx; };
 struct TryBlock  { uint32_t start, end, handler; uint8_t depth; };
+
+// 内联缓存槽（按指令 PC 侧表索引；技术方案 §5.3）
+// FIELD: key1=类型指纹(instance→Type* / 原生→tt<<8)  key2=name*  ver1=dict->version
+// GLOBAL: key1=env Dict*  key2=name*  ver1=env->version  ver2=builtins->version
+struct ICSlot {
+  uintptr_t key1, key2;
+  Value val;
+  uint32_t ver1, ver2;
+  uint8_t kind;   // 0 空 1 FIELD_METHOD(需现场 bind) 2 FIELD_VALUE 3 GLOBAL
+  uint8_t valid;
+};
+
 struct Proto {
   GCObject h; Str* name; Str* source; Str* module_name;
   Instruction* code; uint32_t ncode; uint32_t* lines;
@@ -146,20 +159,22 @@ struct Proto {
   UpvalDesc* upvals; uint8_t nupvals;
   Str** param_names; uint8_t nparam_names;
   TryBlock* tryb; uint16_t ntry;
+  ICSlot* ics;                    // 内联缓存侧表（懒分配，长度 ncode）
   uint8_t numparams; uint8_t ndefaults; uint8_t is_vararg; uint8_t has_kwargs;
   uint8_t maxstack; uint32_t flags;
 };
 enum ProtoFlags : uint32_t { PF_GENERATOR = 1, PF_CLASSBODY = 2, PF_VARARGS = 4 };
 struct Function { GCObject h; Proto* p; Upvalue** upvals; uint8_t nupvals; List* defaults; };
 using NativeFn = Value (*)(VM& vm, uint32_t args_base, int nargs, Dict* kw);  // 索引式栈参数 + 关键字参数
-struct Native   { GCObject h; Str* name; NativeFn fn; };
+struct Native   { GCObject h; Str* name; NativeFn fn; void* user; };  // user：宿主绑定层桥接载荷
 struct Bound    { GCObject h; Value self; Value func; };
 enum WrapKind : uint8_t { W_PROPERTY, W_CLASSMETHOD, W_STATICMETHOD };
 struct Wrapper  { GCObject h; uint8_t kind; Value a, b; };  // property: a=fget b=fset; class/static: a=fn
 struct Type     { GCObject h; Str* name; Dict* dict; Type** mro; uint16_t nmro; uint8_t prim_kind; };
-struct Instance { GCObject h; Type* type; Dict* attrs; };
+struct Instance { GCObject h; Type* type; Dict* attrs; uint32_t attrs_version; };
 struct Module   { GCObject h; Str* name; Dict* globals; };
 struct Iter     { GCObject h; Value src; int64_t pos; uint64_t gen; };
+struct Super    { GCObject h; Type* cls; Value obj; };  // super() 代理：从 cls 之后沿 MRO 查找
 
 // 基础类型种类（type(x) / 方法表 / isinstance）
 enum PrimKind : uint8_t {
@@ -198,6 +213,7 @@ struct Coroutine {
   CoStatus status;
   Value yield_value;                  // resume 的返回值 / 错误值
   Value resume_arg;                   // 传入的 send 值（RESUMEVAL 读取）
+  Value pending_exc;                  // throw/close 注入：恢复点抛出
   uint8_t err_flag;                   // 1: yield_value 是异常
   Coroutine* prev;                    // 恢复者
   // 生成器懒启动
@@ -220,6 +236,7 @@ struct GC {
   GCObject** gray; uint32_t gray_n, gray_cap;
   GCObject** remembered; uint32_t rem_n, rem_cap;
   uint8_t current_white;         // bit0
+  uint8_t in_minor;              // 分代 minor 进行中：mark 层跳过 OLD 对象
   size_t total_bytes;            // 活动字节估算
   size_t live_bytes_last_major;
   size_t young_bytes;
@@ -262,6 +279,7 @@ struct VM {
   // 错误通道
   Value err; uint8_t err_pending;
   jmp_buf* recover;              // pylD_throw 目标（execute 内）
+  jmp_buf* recover_saved;        // execute 外层 recover（YIELD 弹帧时恢复用——防悬空）
   // 世界
   Dict* builtins;
   Dict* modules;
@@ -277,6 +295,7 @@ struct VM {
   uint8_t gc_stress_default;
   char scratch[2][96];           // 类型名等临时缓冲
   uint8_t scratch_i;
+  Str* small_int_strs[8208];     // str(i) 整数缓存（-16..8191，驻留串为 GC 根）
   StrBuf tb;                     // traceback 收集缓冲
 };
 
@@ -294,6 +313,7 @@ void  gc_minor(VM& vm);
 void  gc_free_payload(VM& vm, GCObject* o);    // 释放子结构
 
 Str*  pyl_str_new(VM& vm, const char* p, uint32_t n, bool intern = false);
+Str*  pyl_str_raw(VM& vm, const char* p, uint32_t n);  // 运行期临时串：不驻留
 void  strtab_remove(VM& vm, Str* s);          // GC sweep 时摘除驻留串
 inline Str* pyl_str_c(VM& vm, const char* s) { return pyl_str_new(vm, s, (uint32_t)strlen(s), true); }
 Str*  pyl_str_fmt(VM& vm, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -330,6 +350,7 @@ bool     pyl_eq(VM& vm, Value a, Value b);      // Python ==
 int      pyl_cmp(VM& vm, Value a, Value b);     // -1/0/1，不可比较时 throw
 PrimKind pyl_prim_kind(VM& vm, Value v);
 Value    type_find_attr(VM& vm, Type* t, Str* name);   // mro 顺序类属性查找，未命中 VAL_UNDEF
+int      pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw);  // IC 消费：1=方法 2=值 3=慢路径
 int      pyl_pcall(VM& vm, Value f, Value* args, uint32_t nargs, Value* out);  // 0 ok / 1 err(out=exc)
 bool     exc_is(VM& vm, Value exc, ExcKind kind);       // 异常实例是否属于该内建类别
 bool     pyl_contains(VM& vm, Value item, Value container);  // item in container
@@ -364,9 +385,13 @@ Module* pyl_import_module(VM& vm, Str* name);
 void   pyl_set_script_dir(const char* dir);   // import 查找序中的脚本目录（sys.path[0]）
 Value   pyl_call_string(VM& vm, const char* src, uint32_t len, const char* chunkname);
 int     pyl_run_source(VM& vm, const char* src, uint32_t len, const char* chunkname);
+int     pyl_run_source_env(VM& vm, const char* src, uint32_t len, const char* chunkname, Dict* env);  // REPL 持久 env
+int     pyl_run_proto(VM& vm, Proto* p, Dict* env);  // 执行已编译 Proto（.plc）
 
 // 编译 API（compiler/）
 Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname, const char* modname);
+bool   pyl_check_syntax(VM& vm, const char* src, uint32_t len, const char* chunkname);  // 仅编译探测（错误输出由调用方重定向 errout 静默）
+bool   pyl_repl_is_expr(VM& vm, const char* src, uint32_t len, const char* chunkname);  // REPL：顶层单表达式判定
 void   pyl_dump_proto(Proto* p, FILE* f, int indent);      // 反汇编
 
 // .plc 序列化（cli/serial.cpp）
