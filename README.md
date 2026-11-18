@@ -81,8 +81,9 @@ print(sum(g))                             # 14
 | `benchmarks/` | 基准脚本 |
 | `docs/` | 技术方案、编码规范、语言规范、已知问题 |
 
-## 状态
+## 状态（v0.2，2026-11-19）
 
-- 一致性套件 7/7，C++ 单测 120/120
-- 基准：fib(32) ≈ 0.62× CPython 3.12（无内联缓存的 v1 水平）
+- 一致性套件 7/7，C++ 单测 120/120，stress GC 全套件通过
+- 基准（best-of-3，vs CPython 3.12）：fib(32) **0.64×** · 方法+属性 **0.39×** · 字符串+dict **0.23×** · 纯算术循环 **1.2×（反超）**
+- v0.2 新增：GC 压测缺陷修复 + 分代 GC 恢复、GETFIELD/GETGLOBAL 内联缓存、`super()`、`.plc` 字节码序列化（`pyluac -o` / `pylua x.plc`）、生成器 `throw()/close()` GeneratorExit 语义、**C++ 宿主绑定层**（`src/host/pylua_api.h`，pybind11 式）
 - 已知限制见 [docs/已知问题.md](docs/已知问题.md)
