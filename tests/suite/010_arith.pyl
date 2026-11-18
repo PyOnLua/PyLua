@@ -1,0 +1,12 @@
+# 010: 算术与数值语义（/ 恒 float、// 地板除、% 符号随除数）
+print(1 + 2, 10 - 3, 4 * 5, 7 / 2, 7 // 2, 7 % 3, 2 ** 10)
+print(-7 // 2, -7 % 2, 7 // -2, 7 % -2)
+print(10 / 5)
+print(0.1 + 0.2)
+print(True + True, True * 3)
+print(5 & 3, 5 | 3, 5 ^ 3, 1 << 4, 256 >> 4, ~5)
+print(abs(-3.5), abs(7))
+print(divmod(17, 5))
+print(int('42'), int(3.9), float(2), str(3.5), bool(0), bool('x'))
+print(1 < 2 < 3, 3 > 2 > 1, 1 < 2 > 5)
+print(1 == 1.0, 2 != 3, None is None, [] is [])

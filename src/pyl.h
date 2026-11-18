@@ -1,0 +1,395 @@
+// pyl.h — PyLua 内部统一头：值表示(NaN-Boxing)、指令集、对象模型、GC、VM、运行时 API。
+// 见 docs/技术方案.md。内核风格：无 C++ 异常/RTTI；调度循环内禁非平凡析构局部对象。
+#pragma once
+
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstring>
+#include <cstdlib>
+#include <csetjmp>
+#include <cstdarg>
+#include <cmath>
+
+namespace pyl {
+
+class VM;
+
+// ============================================================
+// §3 值与内存表示：NaN-Boxing（技术方案 §3.1）
+// ============================================================
+using Value = uint64_t;
+struct GCObject;
+
+namespace box {
+constexpr Value PAYLOAD = 0x0000FFFFFFFFFFFFull;
+constexpr uint64_t TAG_NAN    = 0x7FF8;  // 规范化 double NaN
+constexpr uint64_t TAG_PTR    = 0x7FFC;  // 堆对象指针(低48位)
+constexpr uint64_t TAG_INT    = 0x7FFD;  // int48
+constexpr uint64_t TAG_SINGLE = 0x7FFE;  // 单例(低16位枚举)
+constexpr uint64_t TAG_MISC   = 0x7FFF;  // 预留
+}
+
+// 单例
+constexpr Value VAL_NONE      = (0x7FFEull << 48) | 0;
+constexpr Value VAL_TRUE      = (0x7FFEull << 48) | 1;
+constexpr Value VAL_FALSE     = (0x7FFEull << 48) | 2;
+constexpr Value VAL_STOPITER  = (0x7FFEull << 48) | 3;  // 迭代耗尽内部哨兵
+constexpr Value VAL_UNDEF     = (0x7FFEull << 48) | 4;  // 未初始化寄存器/已删槽位
+
+inline uint64_t vtag(Value v) { return v >> 48; }
+inline bool v_is_tagged(Value v) { uint64_t t = vtag(v); return t >= 0x7FF8 && t <= 0x7FFF; }
+inline bool v_is_double(Value v) { return !v_is_tagged(v); }
+inline bool v_is_int(Value v)    { return vtag(v) == 0x7FFD; }
+inline int64_t v_int(Value v)    { return (int64_t)(v << 16) >> 16; }
+inline bool i_fits48(int64_t i)  { return i >= -(1ll << 47) && i < (1ll << 47); }
+inline Value v_int48(int64_t i)  { return (0x7FFDull << 48) | ((uint64_t)i & box::PAYLOAD); }
+inline bool v_is_ptr(Value v)    { return vtag(v) == 0x7FFC; }
+inline GCObject* v_ptr(Value v)  { return (GCObject*)(v & box::PAYLOAD); }
+inline Value v_ptrv(const void* p) {
+  uintptr_t a = (uintptr_t)p;
+  return (0x7FFCull << 48) | (Value)a;
+}
+inline double v_dbl(Value v)     { return __builtin_bit_cast(double, v); }
+inline Value v_dblv(double d) {
+  uint64_t b = __builtin_bit_cast(uint64_t, d);
+  if (((b >> 52) & 0x7FF) == 0x7FF && (b & 0xFFFFFFFFFFFFFull) != 0)
+    return 0x7FF8ull << 48;  // NaN 规范化
+  return b;
+}
+inline bool v_is_none(Value v) { return v == VAL_NONE; }
+inline bool v_is_bool(Value v) { return v == VAL_TRUE || v == VAL_FALSE; }
+// 原始真值（不含容器 __len__/__bool__，实例由 VM 层补全）
+inline bool v_truthy_raw(Value v) {
+  if (v == VAL_TRUE) return true;
+  if (v == VAL_NONE || v == VAL_FALSE) return false;
+  if (v_is_int(v)) return v_int(v) != 0;
+  if (v_is_double(v)) { return v_dbl(v) != 0.0; }  // NaN 为真，与 Python 一致
+  return true;
+}
+
+// ============================================================
+// §6.1 指令编码：op(7) A(8) k(1) B(8) C(8)，Lua 5.4 同型
+// ============================================================
+using Instruction = uint32_t;
+
+enum Op : uint8_t {
+  OP_MOVE, OP_LOADK, OP_LOADI, OP_LOADNIL, OP_LOADTRUE, OP_LOADFALSE,
+  OP_GETGLOBAL, OP_SETGLOBAL, OP_GETUPVAL, OP_SETUPVAL,
+  OP_GETFIELD, OP_SETFIELD, OP_GETTABLE, OP_SETTABLE, OP_SELF,
+  OP_NEWLIST, OP_LIST_APPEND, OP_NEWTUPLE, OP_NEWDICT, OP_DICT_INSERT, OP_SETDEF,
+  OP_CLOSURE, OP_CALL, OP_CALL_LIST, OP_RETURN, OP_CLOSE,
+  OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_IDIV, OP_MOD, OP_POW, OP_NEG,
+  OP_BAND, OP_BOR, OP_BXOR, OP_SHL, OP_SHR, OP_BNOT, OP_NOT, OP_LEN,
+  OP_CONCAT, OP_IN,
+  OP_ISEQ, OP_ISNE, OP_ISLT, OP_ISLE, OP_ISGT, OP_ISGE, OP_ISID,
+  OP_JMP, OP_JMPF, OP_JMPT,
+  OP_GETITER, OP_FORITER,
+  OP_RAISE, OP_RERAISE,
+  OP_YIELD, OP_RESUMEVAL,
+  OP_COUNT
+};
+
+inline uint8_t  i_op(Instruction i)   { return i & 0x7F; }
+inline uint8_t  i_a(Instruction i)    { return (i >> 7) & 0xFF; }
+inline uint8_t  i_k(Instruction i)    { return (i >> 15) & 1; }
+inline uint8_t  i_c(Instruction i)    { return (i >> 16) & 0xFF; }
+inline uint8_t  i_b(Instruction i)    { return (i >> 24) & 0xFF; }
+inline uint32_t i_bx(Instruction i)   { return (i >> 15) & 0x1FFFF; }
+inline int32_t  i_sbx(Instruction i)  { return (int32_t)i_bx(i) - 0xFFFF; }
+inline int32_t  i_sj(Instruction i)   { return ((int32_t)i) >> 7; }
+constexpr int   SBX_BIAS = 0xFFFF;
+
+constexpr Instruction mk_iABC(Op op, int a, int b, int c) {
+  return (Instruction)op | ((a & 0xFF) << 7) | ((c & 0xFF) << 16) | ((b & 0xFF) << 24);
+}
+constexpr Instruction mk_iABx(Op op, int a, uint32_t bx) {
+  return (Instruction)op | ((a & 0xFF) << 7) | ((bx & 0x1FFFF) << 15);  // Bx 与 A 不重叠（bit15 起）
+}
+constexpr Instruction mk_iAsBx(Op op, int a, int32_t sbx) {
+  return mk_iABx(op, a, (uint32_t)(sbx + SBX_BIAS));
+}
+constexpr Instruction mk_iJ(Op op, int32_t off) {
+  return (Instruction)op | (((Instruction)off << 7) & 0xFFFFFF80u);
+}
+const char* op_name(Op op);
+
+// ============================================================
+// §4 堆对象模型
+// ============================================================
+enum TypeTag : uint8_t {
+  T_STR, T_LIST, T_DICT, T_TUPLE, T_INT64, T_RANGE, T_SLICE,
+  T_PROTO, T_FUNCTION, T_NATIVE, T_BOUND, T_WRAPPER, T_UPVAL,
+  T_TYPE, T_INSTANCE, T_MODULE, T_COROUTINE, T_ITER,
+  T_COUNT
+};
+
+struct GCObject { GCObject* next; uint32_t size; uint8_t tt; uint8_t marked; };
+
+struct Str       { GCObject h; uint32_t hash; uint32_t len; char data[]; };
+struct Int64     { GCObject h; int64_t v; };
+struct List      { GCObject h; Value* items; uint32_t size; uint32_t cap; };
+struct Entry     { Value k; Value v; };
+struct Dict      { GCObject h; Entry* entries; uint32_t ecap; uint32_t esize; uint32_t elive;
+                   uint32_t* index; uint32_t icap; uint32_t dead; uint64_t gen; };
+struct Tuple     { GCObject h; uint32_t len; uint32_t hash; uint8_t hash_ok; Value items[]; };
+struct Range     { GCObject h; int64_t start, stop, step; };
+struct Slice     { GCObject h; uint8_t flags; int64_t lo, hi, st; };  // flags: 1 has_lo 2 has_hi 4 has_st
+struct Upvalue   { GCObject h; Value* slot; Value closed; Upvalue* next_open; };
+struct UpvalDesc { Str* name; uint8_t instack; uint8_t idx; };
+struct TryBlock  { uint32_t start, end, handler; uint8_t depth; };
+struct Proto {
+  GCObject h; Str* name; Str* source; Str* module_name;
+  Instruction* code; uint32_t ncode; uint32_t* lines;
+  Value* k; uint32_t nk;
+  Proto** protos; uint16_t nprotos;
+  UpvalDesc* upvals; uint8_t nupvals;
+  Str** param_names; uint8_t nparam_names;
+  TryBlock* tryb; uint16_t ntry;
+  uint8_t numparams; uint8_t ndefaults; uint8_t is_vararg; uint8_t has_kwargs;
+  uint8_t maxstack; uint32_t flags;
+};
+enum ProtoFlags : uint32_t { PF_GENERATOR = 1, PF_CLASSBODY = 2, PF_VARARGS = 4 };
+struct Function { GCObject h; Proto* p; Upvalue** upvals; uint8_t nupvals; List* defaults; };
+using NativeFn = Value (*)(VM& vm, uint32_t args_base, int nargs, Dict* kw);  // 索引式栈参数 + 关键字参数
+struct Native   { GCObject h; Str* name; NativeFn fn; };
+struct Bound    { GCObject h; Value self; Value func; };
+enum WrapKind : uint8_t { W_PROPERTY, W_CLASSMETHOD, W_STATICMETHOD };
+struct Wrapper  { GCObject h; uint8_t kind; Value a, b; };  // property: a=fget b=fset; class/static: a=fn
+struct Type     { GCObject h; Str* name; Dict* dict; Type** mro; uint16_t nmro; uint8_t prim_kind; };
+struct Instance { GCObject h; Type* type; Dict* attrs; };
+struct Module   { GCObject h; Str* name; Dict* globals; };
+struct Iter     { GCObject h; Value src; int64_t pos; uint64_t gen; };
+
+// 基础类型种类（type(x) / 方法表 / isinstance）
+enum PrimKind : uint8_t {
+  PK_NONE = 0, PK_BOOL, PK_INT, PK_FLOAT, PK_STR, PK_LIST, PK_DICT, PK_TUPLE,
+  PK_RANGE, PK_FUNCTION, PK_NATIVEFN, PK_BOUND, PK_GENERATOR, PK_TYPE, PK_MODULE,
+  PK_ITER, PK_MAX
+};
+
+// 内建异常类别 → prelude 类缓存索引
+enum ExcKind : uint8_t {
+  EXC_BASE = 0, EXC_EXCEPTION, EXC_TYPE, EXC_VALUE, EXC_NAME, EXC_ATTRIBUTE,
+  EXC_KEY, EXC_INDEX, EXC_ZERODIV, EXC_OVERFLOW, EXC_ARITH, EXC_STOPITER,
+  EXC_RUNTIME, EXC_ASSERT, EXC_IO, EXC_IMPORT, EXC_KIND_COUNT
+};
+
+// ============================================================
+// 协程与调用帧
+// ============================================================
+struct CallInfo {
+  Value* func;             // 被调函数槽（base-1）
+  Value* base;             // 帧寄存器基址
+  Instruction* saved_pc;   // 帧未运行时：下一条指令地址
+  CallInfo *prev, *next;
+  Proto* proto;
+  uint32_t frame_top;      // 本帧占用栈顶（func下标+1+maxstack）
+};
+
+enum CoStatus : uint8_t { CO_NEW = 0, CO_SUSPENDED, CO_RUNNING, CO_NORMAL, CO_DEAD };
+
+struct Coroutine {
+  GCObject h;
+  Value* stack; uint32_t stacksize;   // Values 容量
+  uint32_t stack_top;                 // 已用 Values 数（GC 根扫描边界）
+  CallInfo base_ci; CallInfo* ci;
+  Instruction* pc;                    // 挂起时恢复点
+  CoStatus status;
+  Value yield_value;                  // resume 的返回值 / 错误值
+  Value resume_arg;                   // 传入的 send 值（RESUMEVAL 读取）
+  uint8_t err_flag;                   // 1: yield_value 是异常
+  Coroutine* prev;                    // 恢复者
+  // 生成器懒启动
+  Value gen_func; List* gen_args;
+};
+
+// ============================================================
+// GC（技术方案 §4.3：三色 + 分代，分代默认）
+// ============================================================
+enum : uint8_t {
+  GC_WHITE0 = 0, GC_WHITE1 = 1, GC_GRAY = 2, GC_BLACK = 3,  // marked 低2位
+  GC_OLD = 1 << 2,        // 分代：老年代
+  GC_REMEMBERED = 1 << 3, // 老对象含幼年引用（写屏障登记）
+  GC_SEEN = 1 << 4,       // 调试/压测用
+  GC_INTERNED = 1 << 5,   // 字符串在驻留池中（sweep 时需摘除）
+};
+
+struct GC {
+  GCObject* objects;             // 全部对象链
+  GCObject** gray; uint32_t gray_n, gray_cap;
+  GCObject** remembered; uint32_t rem_n, rem_cap;
+  uint8_t current_white;         // bit0
+  size_t total_bytes;            // 活动字节估算
+  size_t live_bytes_last_major;
+  size_t young_bytes;
+  uint32_t freeze;               // >0: 冻结（编译期）
+  uint8_t stress;                // 每次分配做完整回收（压测）
+  uint32_t minor_count;
+};
+
+// ============================================================
+// VM
+// ============================================================
+// 字符串构建器（先于 VM 声明；VM 持有 traceback 缓冲）
+struct StrBuf {
+  char* p; uint32_t len, cap;
+  void init() { p = nullptr; len = cap = 0; }
+  void need(VM& vm, uint32_t n);
+  void put(VM& vm, const char* s, uint32_t n);
+  void putc1(VM& vm, char c);
+  void printfmt(VM& vm, const char* fmt, ...);
+  Str* finish(VM& vm, bool intern = false);
+  void free_buf(VM& vm);
+};
+
+struct ResumeFrame {
+  jmp_buf jb; ResumeFrame* prev; uint32_t native_depth;
+  Coroutine* co; Coroutine* caller;   // setjmp 语义要求：跨 longjmp 读取的局部放内存
+};
+
+struct VM {
+  // 分配器
+  void* (*alloc_fn)(void* ud, void* ptr, size_t osize, size_t nsize);
+  void* alloc_ud;
+  GC gc;
+  // 字符串驻留池
+  Str** strtab; uint32_t strtab_cap, strtab_used;
+  // 执行状态
+  Coroutine main_co; Coroutine* co;
+  CallInfo* free_cis;
+  Upvalue* open_upvals;
+  // 错误通道
+  Value err; uint8_t err_pending;
+  jmp_buf* recover;              // pylD_throw 目标（execute 内）
+  // 世界
+  Dict* builtins;
+  Dict* modules;
+  Type* prim_types[PK_MAX];
+  Dict* method_tables[PK_MAX];   // str/list/dict/tuple/range... 方法表
+  Type* exc_types[EXC_KIND_COUNT];
+  FILE* out, *errout;
+  // 协程机制
+  ResumeFrame* resume_top;
+  uint32_t native_depth;         // pyl_call 嵌套深度（跨 native yield 守卫）
+  uint32_t call_depth_max;
+  // 杂项
+  uint8_t gc_stress_default;
+  char scratch[2][96];           // 类型名等临时缓冲
+  uint8_t scratch_i;
+  StrBuf tb;                     // traceback 收集缓冲
+};
+
+// ============================================================
+// 核心 API（对象构造 / 值语义）
+// ============================================================
+VM*   vm_create(void* (*alloc_fn)(void*, void*, size_t, size_t) = nullptr, void* alloc_ud = nullptr);
+void  vm_destroy(VM* vm);
+void  vm_bootstrap(VM& vm);                    // 方法表 + 标准库 + prelude（runtime.cpp）
+void* gc_alloc(VM& vm, TypeTag tt, size_t size);
+void  gc_barrier(VM& vm, GCObject* holder, Value v);      // 容器写入屏障
+void  gc_check(VM& vm);                        // 分配点后触发（压测/分代/步进）
+void  gc_full(VM& vm);                         // 完整 STW 回收
+void  gc_minor(VM& vm);
+void  gc_free_payload(VM& vm, GCObject* o);    // 释放子结构
+
+Str*  pyl_str_new(VM& vm, const char* p, uint32_t n, bool intern = false);
+void  strtab_remove(VM& vm, Str* s);          // GC sweep 时摘除驻留串
+inline Str* pyl_str_c(VM& vm, const char* s) { return pyl_str_new(vm, s, (uint32_t)strlen(s), true); }
+Str*  pyl_str_fmt(VM& vm, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+inline uint32_t str_hash(const char* p, uint32_t n) {
+  uint64_t h = 1469598103934665603ull;
+  for (uint32_t i = 0; i < n; i++) { h ^= (uint8_t)p[i]; h *= 1099511628211ull; }
+  return (uint32_t)(h ^ (h >> 32));
+}
+inline bool str_eq(Str* a, Str* b) {
+  if (a == b) return true;
+  if (a->len != b->len) return false;
+  return memcmp(a->data, b->data, a->len) == 0;
+}
+
+Value pyl_int(VM& vm, int64_t i);              // int48 快路径，溢出走堆 Int64
+Value pyl_float(VM& vm, double d);
+bool  v_as_int64(VM& vm, Value v, int64_t* out);   // int48 / bool / Int64对象
+double v_as_double(VM& vm, Value v);           // 数值统一转 double
+bool  v_is_int_kind(VM& vm, Value v);          // int48/bool/Int64
+
+List*   pyl_new_list(VM& vm);
+void    list_push(VM& vm, List* l, Value v);
+Tuple*  pyl_new_tuple(VM& vm, const Value* items, uint32_t n);
+Dict*   pyl_new_dict(VM& vm);
+bool    dict_get(VM& vm, Dict* d, Value k, Value* out);
+void    dict_set(VM& vm, Dict* d, Value k, Value v);   // 覆盖或插入（保序）
+bool    dict_del(VM& vm, Dict* d, Value k);
+Value   dict_or_none(VM& vm, Dict* d, Value k);
+Range*  pyl_new_range(VM& vm, int64_t a, int64_t b, int64_t step);
+Slice*  pyl_new_slice(VM& vm, uint8_t flags, int64_t lo, int64_t hi, int64_t st);
+
+uint64_t pyl_hash(VM& vm, Value v);
+bool     pyl_eq(VM& vm, Value a, Value b);      // Python ==
+int      pyl_cmp(VM& vm, Value a, Value b);     // -1/0/1，不可比较时 throw
+PrimKind pyl_prim_kind(VM& vm, Value v);
+Value    type_find_attr(VM& vm, Type* t, Str* name);   // mro 顺序类属性查找，未命中 VAL_UNDEF
+int      pyl_pcall(VM& vm, Value f, Value* args, uint32_t nargs, Value* out);  // 0 ok / 1 err(out=exc)
+bool     exc_is(VM& vm, Value exc, ExcKind kind);       // 异常实例是否属于该内建类别
+bool     pyl_contains(VM& vm, Value item, Value container);  // item in container
+bool     pyl_truthy(VM& vm, Value v);
+uint64_t pyl_len(VM& vm, Value v);
+
+Value pyl_getattr(VM& vm, Value obj, Str* name);          // 含方法绑定/property
+void  pyl_setattr(VM& vm, Value obj, Str* name, Value v);
+Value pyl_getitem(VM& vm, Value obj, Value key);
+void  pyl_setitem(VM& vm, Value obj, Value key, Value v);
+void  pyl_delitem(VM& vm, Value obj, Value key);
+
+Value pyl_getiter(VM& vm, Value v);                        // 迭代器/可迭代对象
+bool  pyl_iternext(VM& vm, Value iter, Value* out);        // false=耗尽；实例 __next__ 经此调用
+
+Str*  pyl_repr(VM& vm, Value v);
+Str*  pyl_strvalue(VM& vm, Value v);                       // str()
+const char* pyl_type_name(VM& vm, Value v);                // 临时缓冲，立即使用
+
+Value pyl_call(VM& vm, Value f, Value* args, uint32_t nargs);      // 通用调用（native/脚本）
+Value pyl_call_kw(VM& vm, Value f, Value* args, uint32_t nargs, Dict* kw);
+[[noreturn]] void pyl_throw(VM& vm, Value exc);
+[[noreturn]] void pyl_error(VM& vm, ExcKind kind, const char* fmt, ...) __attribute__((format(printf, 3, 4)));
+Value pyl_make_exc(VM& vm, ExcKind kind, const char* msg);
+Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored);
+Coroutine* pyl_new_coroutine(VM& vm, Value func, List* args);
+Value pyl_arith(VM& vm, Op op, Value a, Value b);
+Value pyl_unary(VM& vm, Op op, Value a);
+int   pyl_run_function(VM& vm, Value f);          // 0 ok / 1 未捕获（已打印 traceback）
+
+Module* pyl_import_module(VM& vm, Str* name);
+void   pyl_set_script_dir(const char* dir);   // import 查找序中的脚本目录（sys.path[0]）
+Value   pyl_call_string(VM& vm, const char* src, uint32_t len, const char* chunkname);
+int     pyl_run_source(VM& vm, const char* src, uint32_t len, const char* chunkname);
+
+// 编译 API（compiler/）
+Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname, const char* modname);
+void   pyl_dump_proto(Proto* p, FILE* f, int indent);      // 反汇编
+
+// .plc 序列化（cli/serial.cpp）
+bool pyl_serialize(VM& vm, Proto* p, const char* path);
+Proto* pyl_deserialize(VM& vm, const char* path);
+
+// 运行时内置注册（runtime/）
+void rt_register_core(VM& vm);
+void rt_register_methods(VM& vm);
+void rt_register_stdlib(VM& vm);
+void rt_run_prelude(VM& vm);
+Value native_register_module(VM& vm, const char* modname);   // 返回 Module，往其 globals 塞函数
+
+// number↔string（core/strconv.cpp）
+Str*  int_to_str(VM& vm, int64_t i);
+Str*  dbl_repr(VM& vm, double d);
+bool  str_to_int64(const char* s, uint32_t n, int64_t* out);   // 十进制整数
+bool  str_to_double(const char* s, uint32_t n, double* out);
+
+// format 精简规格（core/strconv.cpp）：[[fill]align][width][.prec][type]
+Str*  format_value(VM& vm, Value v, Str* spec);
+
+// 测试钩子
+int pyl_run_suite(VM& vm, const char* dir, bool stress);
+
+}  // namespace pyl

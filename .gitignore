@@ -1,0 +1,16 @@
+# PyOnLua build artifacts
+build/
+build-/
+*.o
+*.obj
+*.exe
+*.dll
+*.a
+*.lib
+*.plc
+# editors
+.vscode/
+.idea/
+.cache/
+.mimosa/
+

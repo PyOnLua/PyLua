@@ -1,0 +1,718 @@
+// runtime.cpp — VM 生命周期与核心内置函数（print/len/type/...）、
+// 方法表注册、__create_class__（C3 MRO）。prelude/stdlib/import 见各独立文件。
+// （M1 阶段先保证 vm_create 可用；prelude 在编译器就绪后接入。）
+
+#include "../pyl.h"
+
+namespace pyl {
+
+// native 便捷访问宏：索引式读栈参数（防扩容搬移）
+#define ARG(i) (vm.co->stack[args_base + (i)])
+#define NARGC(n, lo) do { if (nargs < (lo)) pyl_error(vm, EXC_TYPE, "%s() takes at least %d argument%s (%d given)", __func__, (lo), (lo) == 1 ? "" : "s", nargs); } while (0)
+
+static void* default_alloc(void* ud, void* ptr, size_t osize, size_t nsize) {
+  (void)ud; (void)osize;
+  if (nsize == 0) { free(ptr); return nullptr; }
+  return realloc(ptr, nsize);
+}
+
+// ---------------- 基础类型对象 ----------------
+static Type* new_prim_type(VM& vm, const char* name, PrimKind kind) {
+  Type* t = (Type*)gc_alloc(vm, T_TYPE, sizeof(Type) + sizeof(Type*));
+  t->name = pyl_str_c(vm, name);
+  t->dict = pyl_new_dict(vm);
+  t->prim_kind = (uint8_t)kind;
+  t->mro = (Type**)((char*)t + sizeof(Type));
+  t->mro[0] = t;
+  t->nmro = 1;
+  return t;
+}
+
+static Type* new_prim_type_with_base(VM& vm, const char* name, PrimKind kind, Type* base) {
+  Type* t = (Type*)gc_alloc(vm, T_TYPE, sizeof(Type) + 2 * sizeof(Type*));
+  t->name = pyl_str_c(vm, name);
+  t->dict = pyl_new_dict(vm);
+  t->prim_kind = (uint8_t)kind;
+  t->mro = (Type**)((char*)t + sizeof(Type));
+  t->mro[0] = t;
+  t->mro[1] = base;
+  t->nmro = 2;
+  return t;
+}
+
+// ---------------- 内置函数 ----------------
+static Value n_print(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  Str* sep = pyl_str_new(vm, " ", 1, true);
+  Str* end = pyl_str_new(vm, "\n", 1, true);
+  if (kw) {
+    Value v;
+    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "sep")), &v) && v_is_ptr(v) && v_ptr(v)->tt == T_STR) sep = (Str*)v_ptr(v);
+    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "end")), &v) && v_is_ptr(v) && v_ptr(v)->tt == T_STR) end = (Str*)v_ptr(v);
+  }
+  for (int i = 0; i < nargs; i++) {
+    if (i) fwrite(sep->data, 1, sep->len, vm.out);
+    Str* s = pyl_strvalue(vm, ARG(i));
+    fwrite(s->data, 1, s->len, vm.out);
+  }
+  fwrite(end->data, 1, end->len, vm.out);
+  return VAL_NONE;
+}
+
+static Value n_len(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  return pyl_int(vm, (int64_t)pyl_len(vm, ARG(0)));
+}
+
+static Value n_type(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  if (v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_TYPE) return v_ptrv(vm.prim_types[PK_TYPE]);
+  PrimKind k = pyl_prim_kind(vm, ARG(0));
+  if (k == PK_NONE && v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_INSTANCE)
+    return v_ptrv(((Instance*)v_ptr(ARG(0)))->type);
+  return v_ptrv(vm.prim_types[k]);
+}
+
+static Value n_repr(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  return v_ptrv(pyl_repr(vm, ARG(0)));
+}
+
+static Value n_str(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  return v_ptrv(pyl_strvalue(vm, ARG(0)));
+}
+
+static bool is_subtype_of(VM& vm, Type* t, Type* base) {
+  for (uint32_t i = 0; i < t->nmro; i++)
+    if (t->mro[i] == base) return true;
+  return false;
+}
+
+static bool isinstance_impl(VM& vm, Value obj, Value cls) {
+  Type* t = nullptr;
+  if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE) t = ((Instance*)v_ptr(obj))->type;
+  else t = vm.prim_types[pyl_prim_kind(vm, obj)];
+  if (!t) return false;
+  if (v_is_ptr(cls) && v_ptr(cls)->tt == T_TYPE) return is_subtype_of(vm, t, (Type*)v_ptr(cls));
+  return false;
+}
+
+static Value n_isinstance(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 2);
+  Value cls = ARG(1);
+  if (v_is_ptr(cls) && v_ptr(cls)->tt == T_TUPLE) {  // isinstance(x, (A, B))
+    Tuple* tp = (Tuple*)v_ptr(cls);
+    for (uint32_t i = 0; i < tp->len; i++)
+      if (isinstance_impl(vm, ARG(0), tp->items[i])) return VAL_TRUE;
+    return VAL_FALSE;
+  }
+  return isinstance_impl(vm, ARG(0), cls) ? VAL_TRUE : VAL_FALSE;
+}
+
+static Value n_issubclass(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 2);
+  Value a = ARG(0), b = ARG(1);
+  if (!(v_is_ptr(a) && v_ptr(a)->tt == T_TYPE) || !(v_is_ptr(b) && v_ptr(b)->tt == T_TYPE))
+    pyl_error(vm, EXC_TYPE, "issubclass() args must be classes");
+  return is_subtype_of(vm, (Type*)v_ptr(a), (Type*)v_ptr(b)) ? VAL_TRUE : VAL_FALSE;
+}
+
+static Value n_getattr(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 2);
+  if (!(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_STR))
+    pyl_error(vm, EXC_TYPE, "attribute name must be string");
+  return pyl_getattr(vm, ARG(0), (Str*)v_ptr(ARG(1)));
+}
+static Value n_setattr(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 3);
+  if (!(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_STR))
+    pyl_error(vm, EXC_TYPE, "attribute name must be string");
+  pyl_setattr(vm, ARG(0), (Str*)v_ptr(ARG(1)), ARG(2));
+  return VAL_NONE;
+}
+static Value n_hasattr(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 2);
+  if (!(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_STR))
+    pyl_error(vm, EXC_TYPE, "attribute name must be string");
+  Value f;
+  if (!dict_get(vm, vm.builtins, v_ptrv(pyl_str_c(vm, "getattr")), &f))
+    pyl_error(vm, EXC_NAME, "getattr is not defined");
+  Value args2[2] = {ARG(0), ARG(1)};
+  Value r;
+  if (pyl_pcall(vm, f, args2, 2, &r) == 0) return VAL_TRUE;
+  if (exc_is(vm, r, EXC_ATTRIBUTE)) return VAL_FALSE;
+  pyl_throw(vm, r);
+}
+static Value n_delattr(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 2);
+  if (!(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_STR))
+    pyl_error(vm, EXC_TYPE, "attribute name must be string");
+  // 实例字典 / 模块 globals 删除
+  Value obj = ARG(0);
+  if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && ((Instance*)v_ptr(obj))->attrs) {
+    dict_del(vm, ((Instance*)v_ptr(obj))->attrs, ARG(1));
+    return VAL_NONE;
+  }
+  if (v_is_ptr(obj) && v_ptr(obj)->tt == T_MODULE && ((Module*)v_ptr(obj))->globals) {
+    dict_del(vm, ((Module*)v_ptr(obj))->globals, ARG(1));
+    return VAL_NONE;
+  }
+  pyl_error(vm, EXC_ATTRIBUTE, "cannot delete attribute");
+}
+
+static Value n_range(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  int64_t a[3] = {0, 0, 1};
+  if (nargs > 3) pyl_error(vm, EXC_TYPE, "range() takes at most 3 arguments");
+  for (int i = 0; i < nargs; i++) {
+    if (!v_as_int64(vm, ARG(i), &a[i]))
+      pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer", pyl_type_name(vm, ARG(i)));
+  }
+  if (nargs == 1) return v_ptrv(pyl_new_range(vm, 0, a[0], 1));
+  return v_ptrv(pyl_new_range(vm, a[0], a[1], nargs >= 3 ? a[2] : 1));
+}
+
+static Value n_abs(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  if (v_is_double(ARG(0))) return v_dblv(fabs(v_dbl(ARG(0))));
+  int64_t i;
+  if (v_as_int64(vm, ARG(0), &i)) {
+    if (i == INT64_MIN) pyl_error(vm, EXC_OVERFLOW, "abs() result too large");
+    return pyl_int(vm, i < 0 ? -i : i);
+  }
+  pyl_error(vm, EXC_TYPE, "bad operand type for abs(): '%s'", pyl_type_name(vm, ARG(0)));
+}
+
+static Value n_chr(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  int64_t i;
+  if (!v_as_int64(vm, ARG(0), &i) || i < 0 || i > 0x10FFFF)
+    pyl_error(vm, EXC_VALUE, "chr() arg not in range(0x110000)");
+  char buf[5];
+  uint32_t n = 0;
+  if (i < 0x80) buf[n++] = (char)i;
+  else if (i < 0x800) { buf[n++] = (char)(0xC0 | (i >> 6)); buf[n++] = (char)(0x80 | (i & 0x3F)); }
+  else if (i < 0x10000) {
+    buf[n++] = (char)(0xE0 | (i >> 12)); buf[n++] = (char)(0x80 | ((i >> 6) & 0x3F)); buf[n++] = (char)(0x80 | (i & 0x3F));
+  } else {
+    buf[n++] = (char)(0xF0 | (i >> 18)); buf[n++] = (char)(0x80 | ((i >> 12) & 0x3F));
+    buf[n++] = (char)(0x80 | ((i >> 6) & 0x3F)); buf[n++] = (char)(0x80 | (i & 0x3F));
+  }
+  return v_ptrv(pyl_str_new(vm, buf, n, false));
+}
+
+static Value n_ord(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR) || ((Str*)v_ptr(ARG(0)))->len == 0)
+    pyl_error(vm, EXC_TYPE, "ord() expected a character");
+  Str* s = (Str*)v_ptr(ARG(0));
+  const char* p = s->data, * e = s->data + s->len;
+  uint32_t adv;
+  unsigned char c = (unsigned char)*p;
+  uint32_t cp;
+  if (c < 0x80) cp = c;
+  else {
+    uint32_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2;
+    if (p + need > e) pyl_error(vm, EXC_VALUE, "ord() invalid character");
+    cp = c & (0xFF >> (need + 1));
+    for (uint32_t i = 1; i < need; i++) cp = (cp << 6) | ((unsigned char)p[i] & 0x3F);
+    adv = need;
+  }
+  (void)adv;
+  return pyl_int(vm, cp);
+}
+
+static Value n_divmod(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 2);
+  Value r[2] = {pyl_arith(vm, OP_IDIV, ARG(0), ARG(1)), pyl_arith(vm, OP_MOD, ARG(0), ARG(1))};
+  return v_ptrv(pyl_new_tuple(vm, r, 2));
+}
+
+static Value n_round(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  if (v_is_double(ARG(0))) {
+    double d = v_dbl(ARG(0));
+    if (nargs >= 2) {
+      int64_t nd;
+      if (v_as_int64(vm, ARG(1), &nd)) {
+        double m = pow(10.0, (double)nd);
+        return v_dblv((d >= 0 ? floor(d * m + 0.5) : ceil(d * m - 0.5)) / m);
+      }
+    }
+    return v_dblv(d >= 0 ? floor(d + 0.5) : ceil(d - 0.5));  // Python 银行家舍入的简化版
+  }
+  int64_t i;
+  if (v_as_int64(vm, ARG(0), &i)) return pyl_int(vm, i);
+  pyl_error(vm, EXC_TYPE, "round() argument must be a number");
+}
+
+static Value n_hash(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  return pyl_int(vm, (int64_t)pyl_hash(vm, ARG(0)));
+}
+static Value n_id(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  if (v_is_ptr(ARG(0))) return pyl_int(vm, (int64_t)(uintptr_t)v_ptr(ARG(0)));
+  return pyl_int(vm, (int64_t)ARG(0));
+}
+static Value n_format(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  Str* spec = nargs >= 2 && v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_STR ? (Str*)v_ptr(ARG(1)) : pyl_str_new(vm, "", 0, false);
+  return v_ptrv(format_value(vm, ARG(0), spec));
+}
+static Value n_slice(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  int64_t v[3] = {0, 0, 1};
+  uint8_t flags = 0;
+  int idx[3] = {0, 1, 2};
+  int n = nargs < 3 ? nargs : 3;
+  for (int i = 0; i < n; i++) {
+    if (ARG(idx[i]) == VAL_NONE) continue;
+    flags |= (uint8_t)(1 << i);
+    if (!v_as_int64(vm, ARG(idx[i]), &v[i]))
+      pyl_error(vm, EXC_TYPE, "slice indices must be integers or None");
+  }
+  return v_ptrv(pyl_new_slice(vm, flags, v[0], v[1], v[2]));
+}
+
+static Value n_iter(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  return pyl_getiter(vm, ARG(0));
+}
+
+static Value n_next(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  Value out;
+  if (pyl_iternext(vm, ARG(0), &out)) return out;
+  if (nargs >= 2) return ARG(1);  // next(it, default)
+  pyl_throw(vm, pyl_make_exc(vm, EXC_STOPITER, ""));
+}
+
+static Value n_callable(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  Value v = ARG(0);
+  if (!v_is_ptr(v)) return VAL_FALSE;
+  switch (v_ptr(v)->tt) {
+    case T_NATIVE: case T_FUNCTION: case T_BOUND: case T_TYPE: case T_WRAPPER:
+      return VAL_TRUE;
+    case T_INSTANCE: {
+      Instance* in = (Instance*)v_ptr(v);
+      return type_find_attr(vm, in->type, pyl_str_c(vm, "__call__")) != VAL_UNDEF ? VAL_TRUE : VAL_FALSE;
+    }
+    default: return VAL_FALSE;
+  }
+}
+
+static Value n_input(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs >= 1) {
+    Str* s = pyl_strvalue(vm, ARG(0));
+    fwrite(s->data, 1, s->len, vm.out);
+    fflush(vm.out);
+  }
+  StrBuf sb;
+  sb.init();
+  int c;
+  while ((c = fgetc(stdin)) != EOF && c != '\n') sb.putc1(vm, (char)c);
+  return v_ptrv(sb.finish(vm, false));
+}
+
+// __exc_match__(cls_or_tuple, exc)：except 子句匹配
+static Value n_exc_match(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 2);
+  Value cls = ARG(0), exc = ARG(1);
+  if (v_is_ptr(cls) && v_ptr(cls)->tt == T_TUPLE) {
+    Tuple* tp = (Tuple*)v_ptr(cls);
+    for (uint32_t i = 0; i < tp->len; i++)
+      if (isinstance_impl(vm, exc, tp->items[i])) return VAL_TRUE;
+    return VAL_FALSE;
+  }
+  return isinstance_impl(vm, exc, cls) ? VAL_TRUE : VAL_FALSE;
+}
+
+// ---------------- C3 MRO 与 __create_class__ ----------------
+static bool list_contains(Type** list, uint32_t n, Type* t) {
+  for (uint32_t i = 0; i < n; i++)
+    if (list[i] == t) return true;
+  return false;
+}
+
+// C3 线性化：merge(seq_of_mros, bases)
+static Type** c3_merge(VM& vm, Type*** mros, uint32_t* mro_lens, uint32_t nmros,
+                       Type** bases, uint32_t nbases, uint32_t* out_n) {
+  uint32_t total = nbases;
+  for (uint32_t i = 0; i < nmros; i++) total += mro_lens[i];
+  Type** result = (Type**)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (total + 1) * sizeof(Type*));
+  uint32_t rn = 0;
+  uint32_t* heads = (uint32_t*)alloca(sizeof(uint32_t) * (nmros + 1));
+  memset(heads, 0, sizeof(uint32_t) * (nmros + 1));
+  uint32_t done = 0;
+  while (done == 0) {
+    done = 1;
+    for (uint32_t i = 0; i <= nmros; i++) {
+      uint32_t len = i == nmros ? nbases : mro_lens[i];
+      Type** arr = i == nmros ? bases : mros[i];
+      uint32_t h = heads[i];
+      while (h < len && list_contains(result, rn, arr[h])) h++;
+      heads[i] = h;
+      if (h >= len) continue;
+      Type* cand = arr[h];
+      // 候选不得出现在其他列表的尾部
+      bool in_tail = false;
+      for (uint32_t j = 0; j <= nmros && !in_tail; j++) {
+        uint32_t l2 = j == nmros ? nbases : mro_lens[j];
+        Type** a2 = j == nmros ? bases : mros[j];
+        for (uint32_t k = heads[j]; k < l2; k++)
+          if (a2[k] == cand) { if (k > heads[j]) in_tail = true; break; }
+      }
+      if (in_tail) continue;
+      result[rn++] = cand;
+      done = 0;
+      break;
+    }
+    if (done && rn == 0) {  // 无进展
+      vm.alloc_fn(vm.alloc_ud, result, 0, 0);
+      *out_n = 0;
+      return nullptr;
+    }
+  }
+  *out_n = rn;
+  return result;
+}
+
+// __create_class__(name, bases_tuple, dict) → Type
+static Value n_create_class(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 3);
+  if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR)) pyl_error(vm, EXC_TYPE, "class name must be str");
+  if (!(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_TUPLE)) pyl_error(vm, EXC_TYPE, "bases must be tuple");
+  if (!(v_is_ptr(ARG(2)) && v_ptr(ARG(2))->tt == T_DICT)) pyl_error(vm, EXC_TYPE, "class body must be dict");
+  Str* name = (Str*)v_ptr(ARG(0));
+  Tuple* bases = (Tuple*)v_ptr(ARG(1));
+  Dict* dict = (Dict*)v_ptr(ARG(2));
+  for (uint32_t i = 0; i < bases->len; i++) {
+    if (!(v_is_ptr(bases->items[i]) && v_ptr(bases->items[i])->tt == T_TYPE))
+      pyl_error(vm, EXC_TYPE, "class base must be a class, got '%s'",
+                pyl_type_name(vm, bases->items[i]));
+    Type* b = (Type*)v_ptr(bases->items[i]);
+    if (b->prim_kind != 0xFF)
+      pyl_error(vm, EXC_TYPE, "cannot inherit from builtin type '%s'", b->name ? b->name->data : "?");
+  }
+  uint32_t nmros = bases->len;
+  Type*** mros = nmros ? (Type***)alloca(sizeof(Type**) * nmros) : nullptr;
+  uint32_t* mro_lens = nmros ? (uint32_t*)alloca(sizeof(uint32_t) * nmros) : nullptr;
+  Type** base_arr = nmros ? (Type**)alloca(sizeof(Type*) * nmros) : nullptr;
+  for (uint32_t i = 0; i < nmros; i++) {
+    Type* b = (Type*)v_ptr(bases->items[i]);
+    mros[i] = b->mro;
+    mro_lens[i] = b->nmro;
+    base_arr[i] = b;  // 基类 Value 需解包后再入 C3
+  }
+  uint32_t merged_n = 0;
+  Type** merged = c3_merge(vm, mros, mro_lens, nmros, base_arr, bases->len, &merged_n);
+  if (!merged && nmros + bases->len > 0)
+    pyl_error(vm, EXC_TYPE, "Cannot create a consistent method resolution order (MRO) for class '%s'", name->data);
+  Type* t = (Type*)gc_alloc(vm, T_TYPE, sizeof(Type) + (merged_n + 1) * sizeof(Type*));
+  t->name = name;
+  t->dict = dict;
+  t->prim_kind = 0xFF;
+  t->mro = (Type**)((char*)t + sizeof(Type));
+  t->mro[0] = t;
+  t->nmro = 1;
+  for (uint32_t i = 0; i < merged_n; i++) {
+    if (merged[i] == t) continue;  // 防重复
+    t->mro[t->nmro++] = merged[i];
+  }
+  if (merged) vm.alloc_fn(vm.alloc_ud, merged, 0, 0);
+  gc_check(vm);
+  return v_ptrv(t);
+}
+
+// 编译器辅助 natives：__extend(list, iter) / __merge(dict, dict) / __unpack(iter, n) → tuple
+static Value n_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 2);
+  if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_LIST))
+    pyl_error(vm, EXC_TYPE, "__extend expects list");
+  List* l = (List*)v_ptr(ARG(0));
+  Value it = pyl_getiter(vm, ARG(1)), out;
+  while (pyl_iternext(vm, it, &out)) list_push(vm, l, out);
+  return VAL_NONE;
+}
+static Value n_merge(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 2);
+  if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_DICT) ||
+      !(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_DICT))
+    pyl_error(vm, EXC_TYPE, "__merge expects dicts");
+  Dict* dst = (Dict*)v_ptr(ARG(0)), * src = (Dict*)v_ptr(ARG(1));
+  for (uint32_t i = 0; i < src->esize; i++) {
+    if (src->entries[i].k == VAL_UNDEF) continue;
+    dict_set(vm, dst, src->entries[i].k, src->entries[i].v);
+  }
+  return VAL_NONE;
+}
+static Value n_unpack(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 2);
+  int64_t n;
+  if (!v_as_int64(vm, ARG(1), &n) || n < 0 || n > 255)
+    pyl_error(vm, EXC_TYPE, "invalid unpack count");
+  List* l = pyl_new_list(vm);
+  Value it = pyl_getiter(vm, ARG(0)), out;
+  while (pyl_iternext(vm, it, &out) && l->size <= (uint32_t)n + 1) list_push(vm, l, out);
+  if ((int64_t)l->size != n) {
+    if ((int64_t)l->size > n) pyl_error(vm, EXC_VALUE, "too many values to unpack (expected %lld)", (long long)n);
+    pyl_error(vm, EXC_VALUE, "not enough values to unpack (expected %lld, got %u)", (long long)n, l->size);
+  }
+  return v_ptrv(pyl_new_tuple(vm, l->items, l->size));
+}
+
+static Value n_delitem(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 2);
+  pyl_delitem(vm, ARG(0), ARG(1));
+  return VAL_NONE;
+}
+
+// ---------------- 迭代类内置 ----------------
+static Value n_sorted(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  NARGC(nargs, 1);
+  List* l = pyl_new_list(vm);
+  Value it = pyl_getiter(vm, ARG(0)), out;
+  while (pyl_iternext(vm, it, &out)) list_push(vm, l, out);
+  Value sortm = pyl_getattr(vm, v_ptrv(l), pyl_str_c(vm, "sort"));
+  pyl_call_kw(vm, sortm, nullptr, 0, kw);
+  return v_ptrv(l);
+}
+static Value n_reversed(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  List* l = pyl_new_list(vm);
+  Value it = pyl_getiter(vm, ARG(0)), out;
+  while (pyl_iternext(vm, it, &out)) list_push(vm, l, out);
+  for (uint32_t i = 0, j = l->size - 1; i < j; i++, j--) {
+    Value t = l->items[i];
+    l->items[i] = l->items[j];
+    l->items[j] = t;
+  }
+  return v_ptrv(l);
+}
+static Value n_enumerate(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  int64_t start = 0;
+  if (nargs >= 2 && !v_as_int64(vm, ARG(1), &start)) start = 0;
+  List* out = pyl_new_list(vm);
+  Value it = pyl_getiter(vm, ARG(0)), v;
+  while (pyl_iternext(vm, it, &v)) {
+    Value kv[2] = {pyl_int(vm, start++), v};
+    list_push(vm, out, v_ptrv(pyl_new_tuple(vm, kv, 2)));
+  }
+  return v_ptrv(out);
+}
+static Value n_min(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs == 0) pyl_error(vm, EXC_TYPE, "min expected at least 1 argument");
+  if (nargs == 1) {  // 单可迭代参数
+    Value best = VAL_NONE, v;
+    Value it = pyl_getiter(vm, ARG(0));
+    if (!pyl_iternext(vm, it, &best)) pyl_error(vm, EXC_VALUE, "min() arg is an empty sequence");
+    while (pyl_iternext(vm, it, &v))
+      if (pyl_cmp(vm, v, best) < 0) best = v;
+    return best;
+  }
+  Value best = ARG(0);
+  for (int i = 1; i < nargs; i++)
+    if (pyl_cmp(vm, ARG(i), best) < 0) best = ARG(i);
+  return best;
+}
+static Value n_max(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs == 0) pyl_error(vm, EXC_TYPE, "max expected at least 1 argument");
+  if (nargs == 1) {
+    Value best = VAL_NONE, v;
+    Value it = pyl_getiter(vm, ARG(0));
+    if (!pyl_iternext(vm, it, &best)) pyl_error(vm, EXC_VALUE, "max() arg is an empty sequence");
+    while (pyl_iternext(vm, it, &v))
+      if (pyl_cmp(vm, v, best) > 0) best = v;
+    return best;
+  }
+  Value best = ARG(0);
+  for (int i = 1; i < nargs; i++)
+    if (pyl_cmp(vm, ARG(i), best) > 0) best = ARG(i);
+  return best;
+}
+static Value n_sum(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  Value acc = nargs >= 2 ? ARG(1) : pyl_int(vm, 0);
+  Value it = pyl_getiter(vm, ARG(0)), v;
+  while (pyl_iternext(vm, it, &v)) acc = pyl_arith(vm, OP_ADD, acc, v);
+  return acc;
+}
+static Value n_any(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  Value it = pyl_getiter(vm, ARG(0)), v;
+  while (pyl_iternext(vm, it, &v))
+    if (pyl_truthy(vm, v)) return VAL_TRUE;
+  return VAL_FALSE;
+}
+static Value n_all(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  Value it = pyl_getiter(vm, ARG(0)), v;
+  while (pyl_iternext(vm, it, &v))
+    if (!pyl_truthy(vm, v)) return VAL_FALSE;
+  return VAL_TRUE;
+}
+static Value n_zip(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs == 0) return v_ptrv(pyl_new_list(vm));
+  Value* iters = (Value*)alloca(nargs * sizeof(Value));
+  for (int i = 0; i < nargs; i++) iters[i] = pyl_getiter(vm, ARG(i));
+  List* out = pyl_new_list(vm);
+  Value* vals = (Value*)alloca(nargs * sizeof(Value));
+  while (true) {
+    bool done = false;
+    for (int i = 0; i < nargs; i++) {
+      if (!pyl_iternext(vm, iters[i], &vals[i])) { done = true; break; }
+    }
+    if (done) break;
+    list_push(vm, out, v_ptrv(pyl_new_tuple(vm, vals, (uint32_t)nargs)));
+  }
+  return v_ptrv(out);
+}
+
+// ---------------- 注册 ----------------
+static Native* reg_native(VM& vm, const char* name, NativeFn fn) {
+  Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
+  n->name = pyl_str_c(vm, name);
+  n->fn = fn;
+  dict_set(vm, vm.builtins, v_ptrv(n->name), v_ptrv(n));
+  return n;
+}
+
+void rt_register_core(VM& vm) {
+  reg_native(vm, "print", n_print);
+  reg_native(vm, "len", n_len);
+  reg_native(vm, "type", n_type);
+  reg_native(vm, "repr", n_repr);
+  reg_native(vm, "str", n_str);
+  reg_native(vm, "isinstance", n_isinstance);
+  reg_native(vm, "issubclass", n_issubclass);
+  reg_native(vm, "getattr", n_getattr);
+  reg_native(vm, "setattr", n_setattr);
+  reg_native(vm, "delattr", n_delattr);
+  reg_native(vm, "range", n_range);
+  reg_native(vm, "abs", n_abs);
+  reg_native(vm, "chr", n_chr);
+  reg_native(vm, "ord", n_ord);
+  reg_native(vm, "divmod", n_divmod);
+  reg_native(vm, "round", n_round);
+  reg_native(vm, "hash", n_hash);
+  reg_native(vm, "id", n_id);
+  reg_native(vm, "format", n_format);
+  reg_native(vm, "slice", n_slice);
+  reg_native(vm, "iter", n_iter);
+  reg_native(vm, "next", n_next);
+  reg_native(vm, "callable", n_callable);
+  reg_native(vm, "input", n_input);
+  reg_native(vm, "__create_class__", n_create_class);
+  reg_native(vm, "__exc_match__", n_exc_match);
+  reg_native(vm, "__extend", n_extend);
+  reg_native(vm, "__merge", n_merge);
+  reg_native(vm, "__unpack", n_unpack);
+  reg_native(vm, "__delitem__", n_delitem);
+  reg_native(vm, "sorted", n_sorted);
+  reg_native(vm, "reversed", n_reversed);
+  reg_native(vm, "enumerate", n_enumerate);
+  reg_native(vm, "min", n_min);
+  reg_native(vm, "max", n_max);
+  reg_native(vm, "sum", n_sum);
+  reg_native(vm, "any", n_any);
+  reg_native(vm, "all", n_all);
+  reg_native(vm, "zip", n_zip);
+}
+
+// ---------------- 生命周期 ----------------
+VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc_ud_param) {
+  VM* vm = (VM*)calloc(1, sizeof(VM));
+  vm->alloc_fn = alloc_fn_param ? alloc_fn_param : default_alloc;
+  vm->alloc_ud = alloc_ud_param;
+  vm->out = stdout;
+  vm->errout = stderr;
+  vm->tb.init();
+  vm->gc.freeze = 0;
+  const char* stress = getenv("PYLUA_GC_STRESS");
+  vm->gc.stress = (stress && stress[0] == '1') ? 1 : 0;
+#ifdef PYL_GC_STRESS_DEFAULT
+  vm->gc.stress = 1;
+#endif
+  vm->main_co.stacksize = 4096;
+  vm->main_co.stack = (Value*)vm->alloc_fn(vm->alloc_ud, nullptr, 0, 4096 * sizeof(Value));
+  vm->main_co.stack_top = 0;
+  vm->main_co.base_ci = CallInfo{};
+  vm->main_co.ci = &vm->main_co.base_ci;
+  vm->main_co.status = CO_RUNNING;
+  vm->main_co.prev = nullptr;
+  vm->co = &vm->main_co;
+
+  vm->gc.freeze++;
+  vm->builtins = pyl_new_dict(*vm);
+  vm->modules = pyl_new_dict(*vm);
+  // 基础类型对象
+  vm->prim_types[PK_NONE] = new_prim_type(*vm, "NoneType", PK_NONE);
+  vm->prim_types[PK_BOOL] = new_prim_type(*vm, "bool", PK_BOOL);
+  vm->prim_types[PK_INT] = new_prim_type(*vm, "int", PK_INT);
+  vm->prim_types[PK_FLOAT] = new_prim_type(*vm, "float", PK_FLOAT);
+  vm->prim_types[PK_STR] = new_prim_type(*vm, "str", PK_STR);
+  vm->prim_types[PK_LIST] = new_prim_type(*vm, "list", PK_LIST);
+  vm->prim_types[PK_DICT] = new_prim_type(*vm, "dict", PK_DICT);
+  vm->prim_types[PK_TUPLE] = new_prim_type(*vm, "tuple", PK_TUPLE);
+  vm->prim_types[PK_RANGE] = new_prim_type(*vm, "range", PK_RANGE);
+  vm->prim_types[PK_FUNCTION] = new_prim_type(*vm, "function", PK_FUNCTION);
+  vm->prim_types[PK_NATIVEFN] = new_prim_type(*vm, "builtin_function_or_method", PK_NATIVEFN);
+  vm->prim_types[PK_BOUND] = vm->prim_types[PK_NATIVEFN];
+  vm->prim_types[PK_GENERATOR] = new_prim_type(*vm, "generator", PK_GENERATOR);
+  vm->prim_types[PK_TYPE] = new_prim_type(*vm, "type", PK_TYPE);
+  vm->prim_types[PK_MODULE] = new_prim_type(*vm, "module", PK_MODULE);
+  vm->prim_types[PK_ITER] = new_prim_type(*vm, "iterator", PK_ITER);
+  // bool <: int
+  vm->prim_types[PK_BOOL] = new_prim_type_with_base(*vm, "bool", PK_BOOL, vm->prim_types[PK_INT]);
+  // 基础类型作为可调用对象暴露到 builtins（list()/int()/str()...）
+  {
+    static const struct { PrimKind k; const char* name; } PT[] = {
+      {PK_INT, "int"}, {PK_FLOAT, "float"}, {PK_STR, "str"}, {PK_BOOL, "bool"},
+      {PK_LIST, "list"}, {PK_DICT, "dict"}, {PK_TUPLE, "tuple"}, {PK_RANGE, "range"},
+    };
+    for (auto& e : PT)
+      dict_set(*vm, vm->builtins, v_ptrv(pyl_str_c(*vm, e.name)), v_ptrv(vm->prim_types[e.k]));
+  }
+  // 方法表（内容在各 methods/stdlib 文件填充）
+  for (int k = 0; k < PK_MAX; k++) vm->method_tables[k] = pyl_new_dict(*vm);
+  rt_register_core(*vm);
+  vm->gc.freeze--;
+  vm_bootstrap(*vm);  // 方法表 + 标准库 + prelude（异常类层级）
+  return vm;
+}
+
+void vm_destroy(VM* vm) {
+  if (!vm) return;
+  // 先释放所有 GC 对象（含子结构）
+  GCObject* o = vm->gc.objects;
+  while (o) {
+    GCObject* n = o->next;
+    gc_free_payload(*vm, o);
+    vm->alloc_fn(vm->alloc_ud, o, o->size, 0);
+    o = n;
+  }
+  vm->alloc_fn(vm->alloc_ud, vm->main_co.stack, vm->main_co.stacksize * sizeof(Value), 0);
+  free(vm->strtab);
+  free(vm->gc.gray);
+  free(vm->gc.remembered);
+  while (vm->free_cis) {
+    CallInfo* c = vm->free_cis;
+    vm->free_cis = c->next;
+    free(c);
+  }
+  vm->tb.free_buf(*vm);
+  free(vm);
+}
+
+void rt_register_import(VM& vm);  // import.cpp
+
+void vm_bootstrap(VM& vm) {
+  rt_register_methods(vm);
+  rt_register_stdlib(vm);
+  rt_register_import(vm);
+  rt_run_prelude(vm);
+}
+
+}  // namespace pyl

@@ -1,0 +1,38 @@
+# 070: 生成器 / 切片 / 成员 / 内置
+def gen(n):
+    for i in range(n):
+        yield i * i
+g = gen(3)
+print(next(g), next(g))
+for v in g:
+    print(v)
+def counter_from(start):
+    n = start
+    while True:
+        yield n
+        n += 1
+it = counter_from(10)
+print(next(it), next(it), next(it))
+squares = (x * x for x in range(4))
+print(sum(squares))
+def chain(a, b):
+    for x in a:
+        yield x
+    for y in b:
+        yield y
+print(list(chain([1], [2, 3])))
+total = 0
+for i in range(1000):
+    total += i
+print(total)
+xs = list(range(10))
+print(xs[2:5], xs[:3], xs[7:], xs[-3:])
+print(xs[::2], xs[::-1], xs[1:7:2], xs[5:2:-1])
+s = 'abcdef'
+print(s[1:4], s[::-1], s[::3])
+print(3 in xs, 99 in xs, 'cd' in s, 'x' in s)
+print(1 in {1: 'a'}, 2 in {1: 'a'})
+print(list(enumerate('ab')), list(zip([1, 2], 'xy')))
+print(any([]), all([]), any([0]), all([1]))
+print(min([3, 1, 2]), max([3, 1, 2]), sum([1, 2, 3]), sum([1, 2], 10))
+print(reversed([1, 2, 3]) is not None)

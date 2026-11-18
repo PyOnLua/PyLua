@@ -1,0 +1,1214 @@
+// vm.cpp — 寄存器 VM：调度循环（computed goto / switch 双路径）、调用协议、
+// 算术分发、协程 resume/yield、零开销异常表回溯、traceback。
+// 铁律：调度循环内不得创建非平凡析构局部对象（longjmp 穿越）。
+
+#include "../pyl.h"
+#include <io.h>
+
+namespace pyl {
+
+// ============================================================
+// 指令名（反汇编用）
+// ============================================================
+static const char* opnames[OP_COUNT] = {
+  "MOVE","LOADK","LOADI","LOADNIL","LOADTRUE","LOADFALSE",
+  "GETGLOBAL","SETGLOBAL","GETUPVAL","SETUPVAL",
+  "GETFIELD","SETFIELD","GETTABLE","SETTABLE","SELF",
+  "NEWLIST","LIST_APPEND","NEWTUPLE","NEWDICT","DICT_INSERT","SETDEF",
+  "CLOSURE","CALL","CALL_LIST","RETURN","CLOSE",
+  "ADD","SUB","MUL","DIV","IDIV","MOD","POW","NEG",
+  "BAND","BOR","BXOR","SHL","SHR","BNOT","NOT","LEN",
+  "CONCAT","IN",
+  "ISEQ","ISNE","ISLT","ISLE","ISGT","ISGE","ISID",
+  "JMP","JMPF","JMPT",
+  "GETITER","FORITER",
+  "RAISE","RERAISE",
+  "YIELD","RESUMEVAL",
+};
+const char* op_name(Op op) { return op < OP_COUNT ? opnames[op] : "?"; }
+
+// ============================================================
+// 错误通道
+// ============================================================
+[[noreturn]] void pyl_throw(VM& vm, Value exc) {
+  vm.err = exc;
+  vm.err_pending = 1;
+#ifdef PYL_VM_TRACE
+  {
+    char tb[96];
+    int tn = snprintf(tb, sizeof(tb), "[throw] recover=%p err_pending=%d\n", (void*)vm.recover, (int)vm.err_pending);
+    if (tn > 0) _write(2, tb, (unsigned)tn);
+  }
+#endif
+  if (vm.recover) longjmp(*vm.recover, 1);
+  fprintf(vm.errout, "pylua internal: throw outside execution\n");
+  fflush(vm.errout);
+  abort();
+}
+
+Value pyl_make_exc(VM& vm, ExcKind kind, const char* msg) {
+  Type* t = vm.exc_types[kind];
+  if (!t) {
+    fprintf(stderr, "pylua internal: exception class #%d not initialized\n%s\n", (int)kind, msg);
+    fflush(stderr);
+    abort();
+  }
+  Instance* in = (Instance*)gc_alloc(vm, T_INSTANCE, sizeof(Instance));
+  in->type = t;
+  in->attrs = pyl_new_dict(vm);
+  Value m = v_ptrv(pyl_str_new(vm, msg, (uint32_t)strlen(msg), false));
+  Value at = v_ptrv(pyl_new_tuple(vm, &m, 1));
+  dict_set(vm, in->attrs, v_ptrv(pyl_str_c(vm, "args")), at);
+  return v_ptrv(in);
+}
+
+[[noreturn]] void pyl_error(VM& vm, ExcKind kind, const char* fmt, ...) {
+  char buf[512];
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  if (n < 0) n = 0;
+  if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
+  pyl_throw(vm, pyl_make_exc(vm, kind, buf));
+}
+
+static void chk_def(VM& vm, Value v) {
+  if (v == VAL_UNDEF) pyl_error(vm, EXC_NAME, "local variable referenced before assignment");
+}
+
+// ============================================================
+// 算术（Python 语义：/ 恒 float、// 地板除、% 符号随除数）
+// ============================================================
+static const char* arith_name(Op op) {
+  switch (op) {
+    case OP_ADD: return "+"; case OP_SUB: return "-"; case OP_MUL: return "*";
+    case OP_DIV: return "/"; case OP_IDIV: return "//"; case OP_MOD: return "%";
+    case OP_POW: return "**";
+    case OP_BAND: return "&"; case OP_BOR: return "|"; case OP_BXOR: return "^";
+    case OP_SHL: return "<<"; case OP_SHR: return ">>";
+    default: return "?";
+  }
+}
+
+static Value wrap_int(VM& vm, __int128 r) {
+  if (r > (__int128)INT64_MAX || r < (__int128)INT64_MIN)
+    pyl_error(vm, EXC_OVERFLOW, "integer arithmetic result too large (bignum is not supported)");
+  return pyl_int(vm, (int64_t)r);
+}
+
+static Value dunder_arith(VM& vm, Op op, Value a, Value b) {
+  static const char* lnames[] = {"__add__","__sub__","__mul__","__truediv__","__floordiv__",
+                                 "__mod__","__pow__"};
+  static const char* rnames[] = {"__radd__","__rsub__","__rmul__","__rtruediv__","__rfloordiv__",
+                                 "__rmod__","__rpow__"};
+  int idx = -1;
+  switch (op) {
+    case OP_ADD: idx = 0; break; case OP_SUB: idx = 1; break; case OP_MUL: idx = 2; break;
+    case OP_DIV: idx = 3; break; case OP_IDIV: idx = 4; break; case OP_MOD: idx = 5; break;
+    case OP_POW: idx = 6; break; default: break;
+  }
+  if (idx < 0) return VAL_UNDEF;
+  Value args[2] = {a, b};
+  if (v_is_ptr(a) && v_ptr(a)->tt == T_INSTANCE) {
+    Value f = type_find_attr(vm, ((Instance*)v_ptr(a))->type, pyl_str_c(vm, lnames[idx]));
+    if (f != VAL_UNDEF) return pyl_call(vm, f, args, 2);
+  }
+  if (v_is_ptr(b) && v_ptr(b)->tt == T_INSTANCE) {
+    Value f = type_find_attr(vm, ((Instance*)v_ptr(b))->type, pyl_str_c(vm, rnames[idx]));
+    if (f != VAL_UNDEF) { Value rargs[2] = {b, a}; return pyl_call(vm, f, rargs, 2); }
+  }
+  return VAL_UNDEF;
+}
+
+Value pyl_arith(VM& vm, Op op, Value a, Value b) {
+  chk_def(vm, a); chk_def(vm, b);
+  // 序列语义：str+str / list+list / tuple+tuple / 序列*int
+  if (op == OP_ADD && v_is_ptr(a) && v_is_ptr(b) && v_ptr(a)->tt == v_ptr(b)->tt) {
+    switch (v_ptr(a)->tt) {
+      case T_STR: {
+        Str* x = (Str*)v_ptr(a), * y = (Str*)v_ptr(b);
+        StrBuf sb;
+        sb.init();
+        sb.put(vm, x->data, x->len);
+        sb.put(vm, y->data, y->len);
+        return v_ptrv(sb.finish(vm, false));
+      }
+      case T_LIST: {
+        List* x = (List*)v_ptr(a), * y = (List*)v_ptr(b);
+        List* out = pyl_new_list(vm);
+        for (uint32_t i = 0; i < x->size; i++) list_push(vm, out, x->items[i]);
+        for (uint32_t i = 0; i < y->size; i++) list_push(vm, out, y->items[i]);
+        return v_ptrv(out);
+      }
+      case T_TUPLE: {
+        Tuple* x = (Tuple*)v_ptr(a), * y = (Tuple*)v_ptr(b);
+        List* tmp = pyl_new_list(vm);
+        for (uint32_t i = 0; i < x->len; i++) list_push(vm, tmp, x->items[i]);
+        for (uint32_t i = 0; i < y->len; i++) list_push(vm, tmp, y->items[i]);
+        return v_ptrv(pyl_new_tuple(vm, tmp->items, tmp->size));
+      }
+      default: break;
+    }
+  }
+  if (op == OP_MUL) {
+    int64_t n;
+    if (v_is_ptr(a) && v_as_int64(vm, b, &n) && n >= 0) {
+      List* tmp = pyl_new_list(vm);
+      if (v_ptr(a)->tt == T_STR) {
+        Str* s = (Str*)v_ptr(a);
+        StrBuf sb;
+        sb.init();
+        for (int64_t i = 0; i < n; i++) sb.put(vm, s->data, s->len);
+        return v_ptrv(sb.finish(vm, false));
+      }
+      if (v_ptr(a)->tt == T_LIST) {
+        List* l = (List*)v_ptr(a);
+        for (int64_t k = 0; k < n; k++)
+          for (uint32_t i = 0; i < l->size; i++) list_push(vm, tmp, l->items[i]);
+        return v_ptrv(tmp);
+      }
+      if (v_ptr(a)->tt == T_TUPLE) {
+        Tuple* t = (Tuple*)v_ptr(a);
+        for (int64_t k = 0; k < n; k++)
+          for (uint32_t i = 0; i < t->len; i++) list_push(vm, tmp, t->items[i]);
+        return v_ptrv(pyl_new_tuple(vm, tmp->items, tmp->size));
+      }
+    }
+    if (v_is_ptr(b) && v_as_int64(vm, a, &n) && n >= 0) {
+      if (v_ptr(b)->tt == T_STR) {
+        Str* s = (Str*)v_ptr(b);
+        StrBuf sb;
+        sb.init();
+        for (int64_t i = 0; i < n; i++) sb.put(vm, s->data, s->len);
+        return v_ptrv(sb.finish(vm, false));
+      }
+      if (v_ptr(b)->tt == T_LIST) {
+        List* l = (List*)v_ptr(b);
+        List* tmp = pyl_new_list(vm);
+        for (int64_t k = 0; k < n; k++)
+          for (uint32_t i = 0; i < l->size; i++) list_push(vm, tmp, l->items[i]);
+        return v_ptrv(tmp);
+      }
+    }
+  }
+  if (op >= OP_BAND && op <= OP_SHR) {  // 位运算仅整数
+    int64_t ia, ib;
+    if (v_as_int64(vm, a, &ia) && v_as_int64(vm, b, &ib)) {
+      switch (op) {
+        case OP_BAND: return pyl_int(vm, ia & ib);
+        case OP_BOR: return pyl_int(vm, ia | ib);
+        case OP_BXOR: return pyl_int(vm, ia ^ ib);
+        case OP_SHL: {
+          if (ib < 0) pyl_error(vm, EXC_VALUE, "negative shift count");
+          if (ib >= 63) pyl_error(vm, EXC_OVERFLOW, "shift result too large");
+          return wrap_int(vm, (__int128)ia << ib);
+        }
+        case OP_SHR: {
+          if (ib < 0) pyl_error(vm, EXC_VALUE, "negative shift count");
+          if (ib >= 64) return pyl_int(vm, ia < 0 ? -1 : 0);
+          return pyl_int(vm, ia >> ib);
+        }
+        default: break;
+      }
+    }
+    pyl_error(vm, EXC_TYPE, "unsupported operand type(s) for %s: '%s' and '%s'",
+              arith_name(op), pyl_type_name(vm, a), pyl_type_name(vm, b));
+  }
+
+  // int48 + int48 的加减快路径（不可能溢出 i64）
+  if (v_is_int(a) && v_is_int(b) && (op == OP_ADD || op == OP_SUB)) {
+    int64_t r = op == OP_ADD ? v_int(a) + v_int(b) : v_int(a) - v_int(b);
+    return pyl_int(vm, r);
+  }
+
+  if (v_is_double(a) || v_is_double(b)) {
+    double x = v_as_double(vm, a), y = v_as_double(vm, b);
+    switch (op) {
+      case OP_ADD: return v_dblv(x + y);
+      case OP_SUB: return v_dblv(x - y);
+      case OP_MUL: return v_dblv(x * y);
+      case OP_DIV:
+        if (y == 0.0) pyl_error(vm, EXC_ZERODIV, "float division by zero");
+        return v_dblv(x / y);
+      case OP_IDIV:
+        if (y == 0.0) pyl_error(vm, EXC_ZERODIV, "float floor division by zero");
+        return v_dblv(floor(x / y));
+      case OP_MOD: {
+        if (y == 0.0) pyl_error(vm, EXC_ZERODIV, "float modulo");
+        double r = fmod(x, y);
+        if (r != 0.0 && ((r < 0) != (y < 0))) r += y;
+        return v_dblv(r);
+      }
+      case OP_POW: return v_dblv(pow(x, y));
+      default: break;
+    }
+  }
+
+  int64_t ia, ib;
+  if (v_as_int64(vm, a, &ia) && v_as_int64(vm, b, &ib)) {
+    switch (op) {
+      case OP_ADD: return wrap_int(vm, (__int128)ia + ib);
+      case OP_SUB: return wrap_int(vm, (__int128)ia - ib);
+      case OP_MUL: return wrap_int(vm, (__int128)ia * ib);
+      case OP_DIV:
+        if (ib == 0) pyl_error(vm, EXC_ZERODIV, "division by zero");
+        return v_dblv((double)ia / (double)ib);
+      case OP_IDIV: {
+        if (ib == 0) pyl_error(vm, EXC_ZERODIV, "integer division or modulo by zero");
+        if (ia == INT64_MIN && ib == -1) pyl_error(vm, EXC_OVERFLOW, "integer division result too large");
+        int64_t q = ia / ib;
+        if ((ia % ib != 0) && ((ia < 0) != (ib < 0))) q--;
+        return pyl_int(vm, q);
+      }
+      case OP_MOD: {
+        if (ib == 0) pyl_error(vm, EXC_ZERODIV, "integer division or modulo by zero");
+        if (ia == INT64_MIN && ib == -1) return pyl_int(vm, 0);
+        int64_t r = ia % ib;
+        if (r != 0 && ((r < 0) != (ib < 0))) r += ib;
+        return pyl_int(vm, r);
+      }
+      case OP_POW: {
+        if (ib < 0) {
+          if (ia == 0) pyl_error(vm, EXC_ZERODIV, "zero to a negative power");
+          return v_dblv(pow((double)ia, (double)ib));
+        }
+        __int128 r = 1, b128 = ia;
+        int64_t e = ib;
+        while (e > 0) {
+          if (e & 1) {
+            r *= b128;
+            if (r > (__int128)INT64_MAX || r < (__int128)INT64_MIN)
+              pyl_error(vm, EXC_OVERFLOW, "integer exponentiation result too large");
+          }
+          e >>= 1;
+          if (e) {
+            b128 *= b128;
+            // 平方基超界且仍有位待乘：结果必然溢出（ia∈{-1,0,1} 时 b128 永不超界）
+            if (b128 > (__int128)INT64_MAX * 4 || b128 < (__int128)INT64_MIN * 4)
+              pyl_error(vm, EXC_OVERFLOW, "integer exponentiation result too large");
+          }
+        }
+        return pyl_int(vm, (int64_t)r);
+      }
+      default: break;
+    }
+  }
+
+  Value r = dunder_arith(vm, op, a, b);
+  if (r != VAL_UNDEF) return r;
+  pyl_error(vm, EXC_TYPE, "unsupported operand type(s) for %s: '%s' and '%s'",
+            arith_name(op), pyl_type_name(vm, a), pyl_type_name(vm, b));
+}
+
+Value pyl_unary(VM& vm, Op op, Value a) {
+  chk_def(vm, a);
+  if (op == OP_NEG) {
+    if (v_is_int(a)) return pyl_int(vm, -v_int(a));
+    int64_t i;
+    if (v_as_int64(vm, a, &i)) {
+      if (i == INT64_MIN) pyl_error(vm, EXC_OVERFLOW, "integer negation result too large");
+      return pyl_int(vm, -i);
+    }
+    if (v_is_double(a)) return v_dblv(-v_dbl(a));
+    pyl_error(vm, EXC_TYPE, "bad operand type for unary -: '%s'", pyl_type_name(vm, a));
+  }
+  if (op == OP_BNOT) {
+    int64_t i;
+    if (v_as_int64(vm, a, &i)) return pyl_int(vm, ~i);
+    pyl_error(vm, EXC_TYPE, "bad operand type for unary ~: '%s'", pyl_type_name(vm, a));
+  }
+  pyl_error(vm, EXC_TYPE, "bad operand type for unary operator");
+}
+
+// ============================================================
+// 栈与调用帧
+// ============================================================
+#define PYL_MAX_STACK (1024u * 1024u)
+
+static void stack_grow(VM& vm, Coroutine* co, uint32_t need) {
+  if (need <= co->stacksize) return;
+  if (need > PYL_MAX_STACK)
+    pyl_error(vm, EXC_RUNTIME, "maximum recursion depth exceeded (stack overflow)");
+  uint32_t nsz = co->stacksize;
+  while (nsz < need) nsz *= 2;
+  if (nsz > PYL_MAX_STACK) nsz = PYL_MAX_STACK;
+  Value* ns = (Value*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, nsz * sizeof(Value));
+  uint32_t used = co->stack_top < co->stacksize ? co->stack_top : co->stacksize;
+  if (used) memcpy(ns, co->stack, used * sizeof(Value));
+  intptr_t delta = (intptr_t)(ns - co->stack);
+  for (CallInfo* c = &co->base_ci; c; c = c->next) {
+    if (c->func) c->func += delta;
+    if (c->base) c->base += delta;
+  }
+  for (Upvalue* u = vm.open_upvals; u; u = u->next_open) {
+    if (u->slot && u->slot >= co->stack && u->slot < co->stack + co->stacksize)
+      u->slot += delta;
+  }
+  vm.alloc_fn(vm.alloc_ud, co->stack, co->stacksize * sizeof(Value), 0);
+  co->stack = ns;
+  co->stacksize = nsz;
+}
+
+static CallInfo* ci_alloc(VM& vm) {
+  if (vm.free_cis) {
+    CallInfo* ci = vm.free_cis;
+    vm.free_cis = ci->next;
+    return ci;
+  }
+  return (CallInfo*)malloc(sizeof(CallInfo));
+}
+static void ci_free(VM& vm, CallInfo* ci) {
+  ci->next = vm.free_cis;
+  vm.free_cis = ci;
+}
+
+static Upvalue* find_open_upval(VM& vm, Value* slot) {
+  for (Upvalue* u = vm.open_upvals; u; u = u->next_open)
+    if (u->slot == slot) return u;
+  Upvalue* u = (Upvalue*)gc_alloc(vm, T_UPVAL, sizeof(Upvalue));
+  u->slot = slot;
+  u->closed = VAL_NONE;
+  u->next_open = vm.open_upvals;
+  vm.open_upvals = u;
+  return u;
+}
+
+static void close_upvals_from(VM& vm, Value* from) {
+  Upvalue** link = &vm.open_upvals;
+  while (*link) {
+    Upvalue* u = *link;
+    if (u->slot >= from) {
+      u->closed = *u->slot;
+      u->slot = &u->closed;
+      gc_barrier(vm, (GCObject*)u, u->closed);
+      *link = u->next_open;
+    } else {
+      link = &u->next_open;
+    }
+  }
+}
+
+enum { PRE_NATIVE_DONE = 0, PRE_PY_FRAME = 1 };
+static int push_pyframe(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, Dict* kw);
+
+// 参数绑定：params/defaults/*args/**kwargs（Python 语义）
+static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, Dict* kw) {
+  Coroutine* co = vm.co;
+  Proto* p = fn->p;
+  Value* base = co->stack + func_idx + 1;
+  uint32_t params = p->numparams;
+
+  if (nargs > params && !p->is_vararg)
+    pyl_error(vm, EXC_TYPE, "%s() takes %u positional argument%s but %u %s given",
+              p->name ? p->name->data : "<function>", params, params == 1 ? "" : "s",
+              nargs, nargs == 1 ? "was" : "were");
+
+  uint32_t np = nargs < params ? nargs : params;
+  uint32_t firstfree;
+  if (p->is_vararg) {
+    uint32_t extra = nargs > params ? nargs - params : 0;
+    Tuple* t = pyl_new_tuple(vm, co->stack + func_idx + 1 + params, extra);
+    for (uint32_t i = 0; i < np; i++) base[i] = co->stack[func_idx + 1 + i];
+    base[params] = v_ptrv(t);
+    firstfree = params + 1;
+  } else {
+    for (uint32_t i = 0; i < np; i++) base[i] = co->stack[func_idx + 1 + i];
+    firstfree = params;
+  }
+  uint32_t ndef = fn->defaults ? fn->defaults->size : 0;
+  for (uint32_t i = np; i < params; i++) {
+    if (ndef > 0 && i >= params - ndef) {
+      base[i] = fn->defaults->items[i - (params - ndef)];
+    } else {
+      const char* pname = "?";
+      if (p->param_names && i < p->nparam_names && p->param_names[i]) pname = p->param_names[i]->data;
+      pyl_error(vm, EXC_TYPE, "%s() missing required positional argument: '%s'",
+                p->name ? p->name->data : "<function>", pname);
+    }
+  }
+  if (p->has_kwargs) {
+    base[firstfree] = v_ptrv(pyl_new_dict(vm));
+    firstfree++;
+  }
+  if (kw && kw->elive) {
+    for (uint32_t i = 0; i < kw->esize; i++) {
+      if (kw->entries[i].k == VAL_UNDEF) continue;
+      Value kk = kw->entries[i].k, vv = kw->entries[i].v;
+      if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
+        pyl_error(vm, EXC_TYPE, "keywords must be strings");
+      Str* name = (Str*)v_ptr(kk);
+      bool matched = false;
+      if (p->param_names) {
+        for (uint32_t j = 0; j < params && j < p->nparam_names; j++) {
+          if (p->param_names[j] == name || str_eq(p->param_names[j], name)) {
+            base[j] = vv;
+            matched = true;
+            break;
+          }
+        }
+      }
+      if (!matched) {
+        if (p->has_kwargs) {
+          dict_set(vm, (Dict*)v_ptr(base[firstfree - 1]), kk, vv);
+        } else {
+          pyl_error(vm, EXC_TYPE, "%s() got an unexpected keyword argument '%s'",
+                    p->name ? p->name->data : "<function>", name->data);
+        }
+      }
+    }
+  }
+  for (uint32_t i = firstfree; i < p->maxstack; i++) base[i] = VAL_UNDEF;
+}
+
+static int push_pyframe(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, Dict* kw) {
+  Coroutine* co = vm.co;
+  Proto* p = fn->p;
+  stack_grow(vm, co, func_idx + 1 + p->maxstack);
+  CallInfo* ci = ci_alloc(vm);
+  ci->func = co->stack + func_idx;
+  ci->base = co->stack + func_idx + 1;
+  ci->proto = p;
+  ci->saved_pc = p->code;
+  ci->next = nullptr;
+  ci->prev = co->ci;
+  co->ci->next = ci;
+  co->ci = ci;
+  ci->frame_top = func_idx + 1 + p->maxstack;
+  if (co->stack_top < ci->frame_top) co->stack_top = ci->frame_top;
+  bind_args(vm, func_idx, fn, nargs, kw);
+  return PRE_PY_FRAME;
+}
+
+static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs) {
+  Value a0 = nargs > 0 ? vm.co->stack[args_base] : VAL_NONE;
+  switch (t->prim_kind) {
+    case PK_INT: {
+      if (nargs == 0) return pyl_int(vm, 0);
+      if (v_is_int(a0)) return a0;
+      int64_t i;
+      if (v_as_int64(vm, a0, &i)) return pyl_int(vm, i);
+      if (v_is_double(a0)) {
+        double d = v_dbl(a0);
+        if (d != d || d >= 9.2e18 || d <= -9.2e18)
+          pyl_error(vm, EXC_OVERFLOW, "cannot convert float to int");
+        return pyl_int(vm, (int64_t)d);  // 截断向零（CPython 语义）
+      }
+      if (v_is_ptr(a0) && v_ptr(a0)->tt == T_STR) {
+        Str* s = (Str*)v_ptr(a0);
+        int64_t i2;
+        if (str_to_int64(s->data, s->len, &i2)) return pyl_int(vm, i2);
+        pyl_error(vm, EXC_VALUE, "invalid literal for int() with base 10: '%s'", s->data);
+      }
+      pyl_error(vm, EXC_TYPE, "int() argument must be a number or a string, not '%s'", pyl_type_name(vm, a0));
+    }
+    case PK_FLOAT: {
+      if (nargs == 0) return v_dblv(0.0);
+      if (v_is_double(a0)) return a0;
+      if (v_is_ptr(a0) && v_ptr(a0)->tt == T_STR) {
+        Str* s = (Str*)v_ptr(a0);
+        double d;
+        if (str_to_double(s->data, s->len, &d)) return v_dblv(d);
+        pyl_error(vm, EXC_VALUE, "could not convert string to float: '%s'", s->data);
+      }
+      int64_t i;
+      if (v_as_int64(vm, a0, &i)) return v_dblv((double)i);
+      pyl_error(vm, EXC_TYPE, "float() argument must be a number or a string, not '%s'", pyl_type_name(vm, a0));
+    }
+    case PK_STR:
+      if (nargs == 0) return v_ptrv(pyl_str_new(vm, "", 0, false));
+      return v_ptrv(pyl_strvalue(vm, a0));
+    case PK_BOOL:
+      if (nargs == 0) return VAL_FALSE;
+      return pyl_truthy(vm, a0) ? VAL_TRUE : VAL_FALSE;
+    case PK_LIST: {
+      if (nargs == 0) return v_ptrv(pyl_new_list(vm));
+      List* l = pyl_new_list(vm);
+      Value it = pyl_getiter(vm, a0), out;
+      while (pyl_iternext(vm, it, &out)) list_push(vm, l, out);
+      return v_ptrv(l);
+    }
+    case PK_DICT: {
+      if (nargs == 0) return v_ptrv(pyl_new_dict(vm));
+      if (v_is_ptr(a0) && v_ptr(a0)->tt == T_DICT) return a0;
+      pyl_error(vm, EXC_TYPE, "dict() argument must be a dict, not '%s'", pyl_type_name(vm, a0));
+    }
+    case PK_TUPLE: {
+      if (nargs == 0) return v_ptrv(pyl_new_tuple(vm, nullptr, 0));
+      List* l = pyl_new_list(vm);
+      Value it = pyl_getiter(vm, a0), out;
+      while (pyl_iternext(vm, it, &out)) list_push(vm, l, out);
+      return v_ptrv(pyl_new_tuple(vm, l->items, l->size));
+    }
+    default: break;
+  }
+  return VAL_UNDEF;
+}
+
+static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw) {
+  Coroutine* co = vm.co;
+  stack_grow(vm, co, func_idx + nargs + 2 + 64);
+  Value f = co->stack[func_idx];
+  if (f == VAL_UNDEF) pyl_error(vm, EXC_NAME, "local variable referenced before assignment");
+  if (!v_is_ptr(f)) pyl_error(vm, EXC_TYPE, "'%s' object is not callable", pyl_type_name(vm, f));
+  GCObject* o = v_ptr(f);
+  switch (o->tt) {
+    case T_NATIVE: {
+      Value r = ((Native*)o)->fn(vm, func_idx + 1, (int)nargs, kw);
+      co->stack[func_idx] = r;
+      return PRE_NATIVE_DONE;
+    }
+    case T_BOUND: {
+      Bound* b = (Bound*)o;
+      for (uint32_t i = nargs; i >= 1; i--)
+        co->stack[func_idx + 1 + i] = co->stack[func_idx + i];
+      co->stack[func_idx + 1] = b->self;
+      co->stack[func_idx] = b->func;
+      return precall(vm, func_idx, nargs + 1, kw);
+    }
+    case T_FUNCTION: {
+      Function* fn = (Function*)o;
+      if (fn->p->flags & PF_GENERATOR) {  // 生成器：创建即挂起，不执行
+        List* la = pyl_new_list(vm);
+        for (uint32_t i = 0; i < nargs; i++) list_push(vm, la, co->stack[func_idx + 1 + i]);
+        Coroutine* g = pyl_new_coroutine(vm, f, la);
+        co->stack[func_idx] = v_ptrv(g);
+        gc_check(vm);
+        return PRE_NATIVE_DONE;
+      }
+      return push_pyframe(vm, func_idx, fn, nargs, kw);
+    }
+    case T_WRAPPER: {
+      Wrapper* w = (Wrapper*)o;
+      if (w->kind == W_CLASSMETHOD || w->kind == W_STATICMETHOD) {
+        co->stack[func_idx] = w->a;
+        return precall(vm, func_idx, nargs, kw);
+      }
+      pyl_error(vm, EXC_TYPE, "'property' object is not callable");
+    }
+    case T_TYPE: {
+      Type* t = (Type*)o;
+      if (t->prim_kind != 0xFF) {
+        co->stack[func_idx] = prim_type_call(vm, t, func_idx + 1, (int)nargs);
+        return PRE_NATIVE_DONE;
+      }
+      Instance* in = (Instance*)gc_alloc(vm, T_INSTANCE, sizeof(Instance));
+      in->type = t;
+      in->attrs = nullptr;
+      Value instv = v_ptrv(in);
+      co->stack[func_idx] = instv;
+      Value init = type_find_attr(vm, t, pyl_str_c(vm, "__init__"));
+      if (init != VAL_UNDEF) {
+        // __init__(self, ...)：实例作为首参
+        stack_grow(vm, co, func_idx + nargs + 3);
+        for (uint32_t i = nargs; i >= 1; i--)
+          co->stack[func_idx + 1 + i] = co->stack[func_idx + i];
+        co->stack[func_idx + 1] = instv;
+        if (kw) pyl_call_kw(vm, init, co->stack + func_idx + 1, nargs + 1, kw);
+        else pyl_call(vm, init, co->stack + func_idx + 1, nargs + 1);
+      } else if (nargs > 0) {
+        pyl_error(vm, EXC_TYPE, "%s() takes no arguments", t->name ? t->name->data : "type");
+      }
+      gc_check(vm);
+      return PRE_NATIVE_DONE;
+    }
+    case T_INSTANCE: {
+      Instance* in = (Instance*)o;
+      Value c = type_find_attr(vm, in->type, pyl_str_c(vm, "__call__"));
+      if (c == VAL_UNDEF)
+        pyl_error(vm, EXC_TYPE, "'%s' object is not callable", pyl_type_name(vm, f));
+      Value self = f;
+      co->stack[func_idx] = c;
+      for (uint32_t i = nargs; i >= 1; i--)
+        co->stack[func_idx + 1 + i] = co->stack[func_idx + i];
+      co->stack[func_idx + 1] = self;
+      return precall(vm, func_idx, nargs + 1, kw);
+    }
+    default:
+      pyl_error(vm, EXC_TYPE, "'%s' object is not callable", pyl_type_name(vm, f));
+  }
+}
+
+// ============================================================
+// 异常回溯：查零开销异常表；命中返回 true 并设置入口状态
+// ============================================================
+static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** base_io,
+                        Proto** proto_io, Instruction** pc_io) {
+  for (;;) {
+    CallInfo* ci = vm.co->ci;
+    if (ci == entry_ci) return false;  // 本层 execute 责任边界
+    Proto* p = ci->proto;
+    if (p) {
+      uint32_t fault = (uint32_t)(ci->saved_pc - p->code) - 1;
+      for (int t = (int)p->ntry - 1; t >= 0; t--) {
+        TryBlock* tb = &p->tryb[t];
+        if (fault >= tb->start && fault < tb->end) {
+          close_upvals_from(vm, ci->base);
+          vm.co->stack_top = ci->frame_top;
+          Value* base = ci->base;
+          for (uint32_t i = tb->depth; i < p->maxstack; i++) base[i] = VAL_UNDEF;
+          base[tb->depth] = vm.err;
+          *ci_io = ci; *base_io = base; *proto_io = p; *pc_io = p->code + tb->handler;
+          vm.err_pending = 0;
+          vm.tb.len = 0;  // 被捕获：丢弃已收集回溯
+          return true;
+        }
+      }
+      if (vm.tb.len < 32000 && p->lines) {
+        uint32_t line = fault < p->ncode ? p->lines[fault] : 0;
+        const char* where = p->name ? p->name->data : "<module>";
+        vm.tb.printfmt(vm, "  File \"%s\", line %u, in %s\n",
+                       p->source ? p->source->data : "?", line, where);
+      }
+    }
+    close_upvals_from(vm, ci->base);
+    vm.co->ci = ci->prev;
+    vm.co->ci->next = nullptr;
+    vm.co->stack_top = (vm.co->ci == &vm.co->base_ci)
+                           ? (uint32_t)(ci->func - vm.co->stack)
+                           : vm.co->ci->frame_top;
+    ci_free(vm, ci);
+  }
+}
+
+// ============================================================
+// 执行循环
+// ============================================================
+#if !defined(PYL_NO_COMPUTED_GOTO) && (defined(__GNUC__) || defined(__clang__))
+#define PYL_COMPUTED_GOTO 1
+#endif
+
+static Value pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
+  CallInfo* ci = vm.co->ci;
+  Proto* proto = ci->proto;
+  Value* base = ci->base;
+  Instruction* pc = pc0;
+  jmp_buf rec;
+  jmp_buf* saved_recover = vm.recover;
+
+  if (setjmp(rec)) {
+    if (unwind_find(vm, entry_ci, &ci, &base, &proto, &pc)) goto enter_loop;
+    vm.recover = saved_recover;
+    vm.err_pending = 1;
+    return vm.err;  // 上抛给 pyl_call / pyl_resume
+  }
+  vm.recover = &rec;
+
+enter_loop:;
+
+#ifdef PYL_COMPUTED_GOTO
+#define VM_DISPATCH(op) goto *disp[op]
+#define VM_CASE(name) L_##name:
+#define VM_BREAK() { ci = vm.co->ci; base = ci->base; proto = ci->proto; continue; }
+#else
+#define VM_DISPATCH(op) goto switch_dispatch
+#define VM_CASE(name) case OP_##name:
+#define VM_BREAK() { ci = vm.co->ci; base = ci->base; proto = ci->proto; break; }
+#endif
+
+#ifdef PYL_COMPUTED_GOTO
+  static void* disp[OP_COUNT] = {
+    &&L_MOVE, &&L_LOADK, &&L_LOADI, &&L_LOADNIL, &&L_LOADTRUE, &&L_LOADFALSE,
+    &&L_GETGLOBAL, &&L_SETGLOBAL, &&L_GETUPVAL, &&L_SETUPVAL,
+    &&L_GETFIELD, &&L_SETFIELD, &&L_GETTABLE, &&L_SETTABLE, &&L_SELF,
+    &&L_NEWLIST, &&L_LIST_APPEND, &&L_NEWTUPLE, &&L_NEWDICT, &&L_DICT_INSERT, &&L_SETDEF,
+    &&L_CLOSURE, &&L_CALL, &&L_CALL_LIST, &&L_RETURN, &&L_CLOSE,
+    &&L_ADD, &&L_SUB, &&L_MUL, &&L_DIV, &&L_IDIV, &&L_MOD, &&L_POW, &&L_NEG,
+    &&L_BAND, &&L_BOR, &&L_BXOR, &&L_SHL, &&L_SHR, &&L_BNOT, &&L_NOT, &&L_LEN,
+    &&L_CONCAT, &&L_IN,
+    &&L_ISEQ, &&L_ISNE, &&L_ISLT, &&L_ISLE, &&L_ISGT, &&L_ISGE, &&L_ISID,
+    &&L_JMP, &&L_JMPF, &&L_JMPT,
+    &&L_GETITER, &&L_FORITER,
+    &&L_RAISE, &&L_RERAISE,
+    &&L_YIELD, &&L_RESUMEVAL,
+  };
+#endif
+
+#define R(i) base[i]
+#define SYNC() do { ci = vm.co->ci; base = ci->base; proto = ci->proto; } while (0)
+
+  for (;;) {
+    Instruction inst = *pc;
+    ci->saved_pc = pc + 1;
+    Op op = (Op)(inst & 0x7F);
+#ifdef PYL_VM_TRACE
+    {
+      char tb[128];
+      int tn = snprintf(tb, sizeof(tb), "[vm] pc=%u op=%s A=%d B=%d C=%d\n",
+                        (uint32_t)(pc - proto->code), op_name(op), (int)i_a(inst), (int)i_b(inst), (int)i_c(inst));
+      if (tn > 0) { if (tn > (int)sizeof(tb) - 1) tn = (int)sizeof(tb) - 1; _write(2, tb, (unsigned)tn); }
+    }
+#endif
+    pc++;
+#ifdef PYL_COMPUTED_GOTO
+    goto *disp[op];  // 线程化分发
+#else
+    goto switch_dispatch;
+  switch_dispatch:
+    switch (op) {
+#endif
+    VM_CASE(MOVE) R(i_a(inst)) = R(i_b(inst)); VM_BREAK();
+    VM_CASE(LOADK) R(i_a(inst)) = proto->k[i_bx(inst)]; VM_BREAK();
+    VM_CASE(LOADI) R(i_a(inst)) = v_int48(i_sbx(inst)); VM_BREAK();
+    VM_CASE(LOADNIL) R(i_a(inst)) = VAL_NONE; VM_BREAK();
+    VM_CASE(LOADTRUE) R(i_a(inst)) = VAL_TRUE; VM_BREAK();
+    VM_CASE(LOADFALSE) R(i_a(inst)) = VAL_FALSE; VM_BREAK();
+
+    VM_CASE(GETGLOBAL) {
+      Function* fn = (Function*)v_ptr(*ci->func);
+      Dict* env = (Dict*)v_ptr(*fn->upvals[0]->slot);
+      Str* name = (Str*)v_ptr(proto->k[i_bx(inst)]);
+      Value out;
+      if (env && dict_get(vm, env, v_ptrv(name), &out)) {
+        R(i_a(inst)) = out;
+      } else {
+        if (dict_get(vm, vm.builtins, v_ptrv(name), &out)) R(i_a(inst)) = out;
+        else pyl_error(vm, EXC_NAME, "name '%s' is not defined", name->data);
+      }
+      VM_BREAK();
+    }
+    VM_CASE(SETGLOBAL) {
+      Function* fn = (Function*)v_ptr(*ci->func);
+      Dict* env = (Dict*)v_ptr(*fn->upvals[0]->slot);
+      dict_set(vm, env, proto->k[i_bx(inst)], R(i_a(inst)));
+      VM_BREAK();
+    }
+    VM_CASE(GETUPVAL) {
+      Function* fn = (Function*)v_ptr(*ci->func);
+      R(i_a(inst)) = *fn->upvals[i_b(inst)]->slot;
+      VM_BREAK();
+    }
+    VM_CASE(SETUPVAL) {
+      Function* fn = (Function*)v_ptr(*ci->func);
+      Upvalue* u = fn->upvals[i_b(inst)];
+      *u->slot = R(i_a(inst));
+      gc_barrier(vm, (GCObject*)u, R(i_a(inst)));
+      VM_BREAK();
+    }
+
+    VM_CASE(GETFIELD) {
+      chk_def(vm, R(i_b(inst)));
+      R(i_a(inst)) = pyl_getattr(vm, R(i_b(inst)), (Str*)v_ptr(proto->k[i_c(inst)]));
+      VM_BREAK();
+    }
+    VM_CASE(SETFIELD) {
+      chk_def(vm, R(i_b(inst)));
+      pyl_setattr(vm, R(i_b(inst)), (Str*)v_ptr(proto->k[i_c(inst)]), R(i_a(inst)));
+      VM_BREAK();
+    }
+    VM_CASE(GETTABLE) {
+      chk_def(vm, R(i_b(inst)));
+      chk_def(vm, R(i_c(inst)));
+      R(i_a(inst)) = pyl_getitem(vm, R(i_b(inst)), R(i_c(inst)));
+      VM_BREAK();
+    }
+    VM_CASE(SETTABLE) {
+      chk_def(vm, R(i_a(inst)));
+      chk_def(vm, R(i_b(inst)));
+      pyl_setitem(vm, R(i_a(inst)), R(i_b(inst)), R(i_c(inst)));
+      VM_BREAK();
+    }
+    VM_CASE(SELF) {
+      chk_def(vm, R(i_b(inst)));
+      R(i_a(inst) + 1) = R(i_b(inst));
+      R(i_a(inst)) = pyl_getattr(vm, R(i_b(inst)), (Str*)v_ptr(proto->k[i_c(inst)]));
+      VM_BREAK();
+    }
+
+    VM_CASE(NEWLIST) {
+      List* l = pyl_new_list(vm);
+      uint32_t n = i_b(inst);
+      for (uint32_t i = 0; i < n; i++) list_push(vm, l, R(i_a(inst) + 1 + i));
+      R(i_a(inst)) = v_ptrv(l);
+      gc_check(vm);
+      VM_BREAK();
+    }
+    VM_CASE(LIST_APPEND) list_push(vm, (List*)v_ptr(R(i_a(inst))), R(i_b(inst))); VM_BREAK();
+    VM_CASE(NEWTUPLE) {
+      uint32_t n = i_b(inst);
+      Tuple* t = pyl_new_tuple(vm, base + i_a(inst) + 1, n);
+      R(i_a(inst)) = v_ptrv(t);
+      gc_check(vm);
+      VM_BREAK();
+    }
+    VM_CASE(NEWDICT) {
+      Dict* d = pyl_new_dict(vm);
+      uint32_t n = i_b(inst);
+      for (uint32_t i = 0; i < n; i++)
+        dict_set(vm, d, R(i_a(inst) + 1 + i * 2), R(i_a(inst) + 2 + i * 2));
+      R(i_a(inst)) = v_ptrv(d);
+      gc_check(vm);
+      VM_BREAK();
+    }
+    VM_CASE(DICT_INSERT) dict_set(vm, (Dict*)v_ptr(R(i_a(inst))), R(i_b(inst)), R(i_c(inst))); VM_BREAK();
+    VM_CASE(SETDEF) {
+      Function* fn = (Function*)v_ptr(R(i_a(inst)));
+      fn->defaults = (List*)v_ptr(R(i_b(inst)));
+      gc_barrier(vm, (GCObject*)fn, R(i_b(inst)));
+      VM_BREAK();
+    }
+
+    VM_CASE(CLOSURE) {
+      Proto* child = proto->protos[i_bx(inst)];
+      Function* fn = (Function*)gc_alloc(vm, T_FUNCTION, sizeof(Function) + child->nupvals * sizeof(Upvalue*));
+      fn->p = child;
+      fn->nupvals = child->nupvals;
+      fn->defaults = nullptr;
+      fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));
+      Function* parent = (Function*)v_ptr(*ci->func);
+      for (uint32_t i = 0; i < child->nupvals; i++) {
+        UpvalDesc* d = &child->upvals[i];
+        if (d->instack) fn->upvals[i] = find_open_upval(vm, base + d->idx);
+        else fn->upvals[i] = parent->upvals[d->idx];
+      }
+      R(i_a(inst)) = v_ptrv(fn);
+      gc_check(vm);
+      VM_BREAK();
+    }
+    VM_CASE(CALL) {
+      uint32_t fi = (uint32_t)(base - vm.co->stack) + i_a(inst);  // 相对→绝对
+      chk_def(vm, vm.co->stack[fi]);
+      if (precall(vm, fi, i_b(inst) - 1, nullptr) == PRE_PY_FRAME) {
+        ci = vm.co->ci;
+        base = ci->base;
+        proto = ci->proto;
+        pc = proto->code;
+        continue;
+      }
+      gc_check(vm);
+      VM_BREAK();
+    }
+    VM_CASE(CALL_LIST) {
+      uint32_t fi = (uint32_t)(base - vm.co->stack) + i_a(inst);
+      chk_def(vm, vm.co->stack[fi]);
+      List* la = (List*)v_ptr(R(i_b(inst)));
+      Dict* kw = nullptr;
+      if (i_c(inst) != 0 && R(i_c(inst) - 1) != VAL_NONE) kw = (Dict*)v_ptr(R(i_c(inst) - 1));
+      stack_grow(vm, vm.co, fi + la->size + 4);
+      for (uint32_t i = 0; i < la->size; i++) vm.co->stack[fi + 1 + i] = la->items[i];
+      if (precall(vm, fi, la->size, kw) == PRE_PY_FRAME) {
+        ci = vm.co->ci;
+        base = ci->base;
+        proto = ci->proto;
+        pc = proto->code;
+        continue;
+      }
+      gc_check(vm);
+      VM_BREAK();
+    }
+    VM_CASE(RETURN) {
+      Value result = R(i_a(inst));
+      if (result == VAL_UNDEF) result = VAL_NONE;
+      close_upvals_from(vm, base);
+      CallInfo* done = ci;
+      Coroutine* co = vm.co;
+      *done->func = result;  // 先写回（归还节点前）
+      co->ci = done->prev;
+      co->ci->next = nullptr;
+      co->stack_top = (co->ci == &co->base_ci)
+                          ? (uint32_t)(done->func - co->stack)
+                          : co->ci->frame_top;
+      ci_free(vm, done);
+#ifdef PYL_VM_TRACE
+      {
+        char tb[160];
+        int tn = snprintf(tb, sizeof(tb), "[vm] RETURN pop: ci=%p entry=%p base=%p match=%d\n",
+                          (void*)co->ci, (void*)entry_ci, (void*)&co->base_ci,
+                          (int)(co->ci == entry_ci || co->ci == &co->base_ci));
+        if (tn > 0) { if (tn > (int)sizeof(tb) - 1) tn = (int)sizeof(tb) - 1; _write(2, tb, (unsigned)tn); }
+      }
+#endif
+      if (co->ci == entry_ci || co->ci == &co->base_ci) {
+        vm.recover = saved_recover;
+        return result;
+      }
+      SYNC();
+      pc = ci->saved_pc;
+      continue;
+    }
+    VM_CASE(CLOSE) close_upvals_from(vm, base + i_a(inst)); VM_BREAK();
+
+    VM_CASE(ADD) R(i_a(inst)) = pyl_arith(vm, OP_ADD, R(i_b(inst)), R(i_c(inst))); VM_BREAK();
+    VM_CASE(SUB) R(i_a(inst)) = pyl_arith(vm, OP_SUB, R(i_b(inst)), R(i_c(inst))); VM_BREAK();
+    VM_CASE(MUL) R(i_a(inst)) = pyl_arith(vm, OP_MUL, R(i_b(inst)), R(i_c(inst))); VM_BREAK();
+    VM_CASE(DIV) R(i_a(inst)) = pyl_arith(vm, OP_DIV, R(i_b(inst)), R(i_c(inst))); VM_BREAK();
+    VM_CASE(IDIV) R(i_a(inst)) = pyl_arith(vm, OP_IDIV, R(i_b(inst)), R(i_c(inst))); VM_BREAK();
+    VM_CASE(MOD) R(i_a(inst)) = pyl_arith(vm, OP_MOD, R(i_b(inst)), R(i_c(inst))); VM_BREAK();
+    VM_CASE(POW) R(i_a(inst)) = pyl_arith(vm, OP_POW, R(i_b(inst)), R(i_c(inst))); VM_BREAK();
+    VM_CASE(NEG) R(i_a(inst)) = pyl_unary(vm, OP_NEG, R(i_b(inst))); VM_BREAK();
+    VM_CASE(BAND) R(i_a(inst)) = pyl_arith(vm, OP_BAND, R(i_b(inst)), R(i_c(inst))); VM_BREAK();
+    VM_CASE(BOR) R(i_a(inst)) = pyl_arith(vm, OP_BOR, R(i_b(inst)), R(i_c(inst))); VM_BREAK();
+    VM_CASE(BXOR) R(i_a(inst)) = pyl_arith(vm, OP_BXOR, R(i_b(inst)), R(i_c(inst))); VM_BREAK();
+    VM_CASE(SHL) R(i_a(inst)) = pyl_arith(vm, OP_SHL, R(i_b(inst)), R(i_c(inst))); VM_BREAK();
+    VM_CASE(SHR) R(i_a(inst)) = pyl_arith(vm, OP_SHR, R(i_b(inst)), R(i_c(inst))); VM_BREAK();
+    VM_CASE(BNOT) R(i_a(inst)) = pyl_unary(vm, OP_BNOT, R(i_b(inst))); VM_BREAK();
+    VM_CASE(NOT) R(i_a(inst)) = pyl_truthy(vm, R(i_b(inst))) ? VAL_FALSE : VAL_TRUE; VM_BREAK();
+    VM_CASE(LEN) R(i_a(inst)) = pyl_int(vm, (int64_t)pyl_len(vm, R(i_b(inst)))); VM_BREAK();
+
+    VM_CASE(CONCAT) {
+      StrBuf sb;
+      sb.init();
+      for (uint32_t r = i_b(inst); r <= i_c(inst); r++) {
+        chk_def(vm, base[r]);
+        Str* s = pyl_strvalue(vm, base[r]);
+        sb.put(vm, s->data, s->len);
+      }
+      R(i_a(inst)) = v_ptrv(sb.finish(vm, false));
+      gc_check(vm);
+      VM_BREAK();
+    }
+    VM_CASE(IN) {
+      chk_def(vm, R(i_b(inst)));
+      chk_def(vm, R(i_c(inst)));
+      R(i_a(inst)) = pyl_contains(vm, R(i_b(inst)), R(i_c(inst))) ? VAL_TRUE : VAL_FALSE;
+      VM_BREAK();
+    }
+
+    VM_CASE(ISEQ) R(i_a(inst)) = pyl_eq(vm, R(i_b(inst)), R(i_c(inst))) ? VAL_TRUE : VAL_FALSE; VM_BREAK();
+    VM_CASE(ISNE) R(i_a(inst)) = pyl_eq(vm, R(i_b(inst)), R(i_c(inst))) ? VAL_FALSE : VAL_TRUE; VM_BREAK();
+    VM_CASE(ISLT) R(i_a(inst)) = pyl_cmp(vm, R(i_b(inst)), R(i_c(inst))) < 0 ? VAL_TRUE : VAL_FALSE; VM_BREAK();
+    VM_CASE(ISLE) R(i_a(inst)) = pyl_cmp(vm, R(i_b(inst)), R(i_c(inst))) <= 0 ? VAL_TRUE : VAL_FALSE; VM_BREAK();
+    VM_CASE(ISGT) R(i_a(inst)) = pyl_cmp(vm, R(i_b(inst)), R(i_c(inst))) > 0 ? VAL_TRUE : VAL_FALSE; VM_BREAK();
+    VM_CASE(ISGE) R(i_a(inst)) = pyl_cmp(vm, R(i_b(inst)), R(i_c(inst))) >= 0 ? VAL_TRUE : VAL_FALSE; VM_BREAK();
+    VM_CASE(ISID) R(i_a(inst)) = R(i_b(inst)) == R(i_c(inst)) ? VAL_TRUE : VAL_FALSE; VM_BREAK();
+
+    VM_CASE(JMP) pc += i_sj(inst); continue;
+    VM_CASE(JMPF) {  // iAsBx：A=条件寄存器，sBx=偏移
+      chk_def(vm, R(i_a(inst)));
+      if (!pyl_truthy(vm, R(i_a(inst)))) pc += i_sbx(inst);
+      VM_BREAK();
+    }
+    VM_CASE(JMPT) {
+      chk_def(vm, R(i_a(inst)));
+      if (pyl_truthy(vm, R(i_a(inst)))) pc += i_sbx(inst);
+      VM_BREAK();
+    }
+
+    VM_CASE(GETITER) {
+      chk_def(vm, R(i_b(inst)));
+      R(i_a(inst)) = pyl_getiter(vm, R(i_b(inst)));
+      VM_BREAK();
+    }
+    VM_CASE(FORITER) {  // 编码约定：iABC {A=迭代器, B=取值寄存器}；后随一条 JMP exit
+      Value out;
+      if (pyl_iternext(vm, R(i_a(inst)), &out)) {
+        R(i_b(inst)) = out;
+        pc += 1;  // 有值：跳过随后的 JMP，进入循环体
+      }
+      VM_BREAK();  // 耗尽：落入下一条 JMP（exit）
+    }
+
+    VM_CASE(RAISE) {
+      Value v = R(i_a(inst));
+      chk_def(vm, v);
+      if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) pyl_throw(vm, v);
+      if (v_is_ptr(v) && v_ptr(v)->tt == T_TYPE) {
+        Value inst = pyl_call(vm, v, nullptr, 0);
+        pyl_throw(vm, inst);
+      }
+      pyl_error(vm, EXC_TYPE, "exceptions must derive from BaseException");
+    }
+    VM_CASE(RERAISE) pyl_throw(vm, R(i_a(inst)));
+
+    VM_CASE(YIELD) {
+      Coroutine* co = vm.co;
+      if (vm.resume_top && vm.native_depth > vm.resume_top->native_depth)
+        pyl_error(vm, EXC_RUNTIME, "cannot yield across a native call boundary");
+      co->pc = pc;
+      co->ci = ci;
+      co->status = CO_SUSPENDED;
+      co->yield_value = R(i_a(inst));
+      co->err_flag = 0;
+      Coroutine* caller = co->prev;
+      caller->status = CO_RUNNING;
+      vm.co = caller;
+      longjmp(vm.resume_top->jb, 1);
+    }
+    VM_CASE(RESUMEVAL) R(i_a(inst)) = vm.co->resume_arg; VM_BREAK();
+
+#ifndef PYL_COMPUTED_GOTO
+    default:
+      pyl_error(vm, EXC_RUNTIME, "invalid opcode %d", (int)op);
+    }  // switch
+#endif
+  }  // for
+#undef R
+#undef SYNC
+#undef VM_DISPATCH
+#undef VM_CASE
+#undef VM_BREAK
+}
+
+// ============================================================
+// 通用调用入口
+// ============================================================
+Value pyl_call(VM& vm, Value f, Value* args, uint32_t nargs) {
+  return pyl_call_kw(vm, f, args, nargs, nullptr);
+}
+
+Value pyl_call_kw(VM& vm, Value f, Value* args, uint32_t nargs, Dict* kw) {
+  Coroutine* co = vm.co;
+  uint32_t top = co->stack_top;
+  stack_grow(vm, co, top + nargs + 2 + 64);
+  co->stack[top] = f;
+  for (uint32_t i = 0; i < nargs; i++) co->stack[top + 1 + i] = args[i];
+  co->stack_top = top + 1 + nargs;
+  CallInfo* entry = co->ci;
+  Value r;
+  if (precall(vm, top, nargs, kw) == PRE_PY_FRAME) {
+    vm.native_depth++;
+    r = pylV_execute(vm, co->ci->proto->code, entry);
+    vm.native_depth--;
+  } else {
+    r = co->stack[top];
+  }
+  co->stack_top = top;
+  if (vm.err_pending) pyl_throw(vm, vm.err);  // 上抛到外层
+  return r;
+}
+
+int pyl_pcall(VM& vm, Value f, Value* args, uint32_t nargs, Value* out) {
+  jmp_buf jb;
+  jmp_buf* volatile saved = vm.recover;
+  if (setjmp(jb)) {
+    vm.recover = saved;
+    *out = vm.err;
+    vm.err_pending = 0;  // 错误已被本层消费，防止残留污染后续调用
+    return 1;
+  }
+  vm.recover = &jb;
+  *out = pyl_call_kw(vm, f, args, nargs, nullptr);
+  vm.recover = saved;
+  vm.err_pending = 0;
+  return 0;
+}
+
+// ============================================================
+// 协程 / 生成器
+// ============================================================
+Coroutine* pyl_new_coroutine(VM& vm, Value func, List* args) {
+  Coroutine* co = (Coroutine*)gc_alloc(vm, T_COROUTINE, sizeof(Coroutine));
+  co->stacksize = 64;
+  co->stack = (Value*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, 64 * sizeof(Value));
+  co->stack_top = 0;
+  co->base_ci = CallInfo{};
+  co->ci = &co->base_ci;
+  co->pc = nullptr;
+  co->status = CO_NEW;
+  co->gen_func = func;
+  co->gen_args = args;
+  co->prev = nullptr;
+  co->resume_arg = VAL_NONE;
+  co->yield_value = VAL_NONE;
+  co->err_flag = 0;
+  return co;
+}
+
+Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
+  if (co->status == CO_RUNNING)
+    pyl_error(vm, EXC_VALUE, "generator already executing");
+  if (co->status == CO_DEAD) {
+    *errored = true;
+    return pyl_make_exc(vm, EXC_STOPITER, "");
+  }
+  ResumeFrame rf;
+  rf.prev = vm.resume_top;
+  rf.native_depth = vm.native_depth;
+  rf.co = co;
+  rf.caller = vm.co;
+  vm.resume_top = &rf;
+  co->prev = vm.co;
+  vm.co->status = CO_NORMAL;
+  co->status = CO_RUNNING;
+  vm.co = co;
+  co->resume_arg = arg;
+
+  if (setjmp(rf.jb)) {  // YIELD 已切回调用方
+    vm.resume_top = rf.prev;
+    *errored = co->err_flag != 0;
+    return co->yield_value;
+  }
+
+  Value r;
+  if (co->gen_func != VAL_NONE) {  // 惰性首帧
+    List* la = co->gen_args;
+    uint32_t n = la ? la->size : 0;
+    stack_grow(vm, co, n + 2 + 64);
+    co->stack[0] = co->gen_func;
+    for (uint32_t i = 0; i < n; i++) co->stack[1 + i] = la->items[i];
+    co->stack_top = 1 + n;
+    Function* fn = (Function*)v_ptr(co->gen_func);
+    co->gen_func = VAL_NONE;
+    co->gen_args = nullptr;
+    push_pyframe(vm, 0, fn, n, nullptr);
+    r = pylV_execute(vm, co->ci->proto->code, &co->base_ci);
+  } else {
+    r = pylV_execute(vm, co->pc, &co->base_ci);
+  }
+  if (vm.err_pending) {  // 未捕获错误经生成器边界向恢复者传播
+    co->status = CO_DEAD;
+    co->yield_value = vm.err;
+    co->err_flag = 1;
+    vm.err_pending = 0;
+    vm.co = rf.caller;
+    vm.co->status = CO_RUNNING;
+    vm.resume_top = rf.prev;
+    *errored = true;
+    return co->yield_value;
+  }
+  // 正常 return：生成器耗尽
+  co->status = CO_DEAD;
+  co->yield_value = r;
+  co->err_flag = 0;
+  vm.co = rf.caller;
+  vm.co->status = CO_RUNNING;
+  vm.resume_top = rf.prev;
+  *errored = false;
+  return r;
+}
+
+// ============================================================
+// 顶层运行
+// ============================================================
+int pyl_run_function(VM& vm, Value f) {
+  Value out;
+  vm.tb.len = 0;
+  if (pyl_pcall(vm, f, nullptr, 0, &out) == 0) return 0;
+  Str* msg = pyl_strvalue(vm, out);
+  fprintf(vm.errout, "Traceback (most recent call last):\n%s%s: %s\n",
+          vm.tb.p ? vm.tb.p : "", pyl_type_name(vm, out), msg->data);
+  return 1;
+}
+
+// 编译并构造模块顶层闭包（env 为模块全局字典）
+static Value make_module_fn(VM& vm, Proto* p, Dict* env) {
+  Function* fn = (Function*)gc_alloc(vm, T_FUNCTION, sizeof(Function) + sizeof(Upvalue*));
+  fn->p = p;
+  fn->nupvals = 1;
+  fn->defaults = nullptr;
+  fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));
+  Upvalue* u = (Upvalue*)gc_alloc(vm, T_UPVAL, sizeof(Upvalue));
+  u->closed = v_ptrv(env);
+  u->slot = &u->closed;
+  u->next_open = nullptr;
+  fn->upvals[0] = u;
+  return v_ptrv(fn);
+}
+
+Value pyl_call_string(VM& vm, const char* src, uint32_t len, const char* chunkname) {
+  Proto* p = pyl_compile(vm, src, len, chunkname, "__main__");
+  Dict* env = pyl_new_dict(vm);
+  dict_set(vm, env, v_ptrv(pyl_str_c(vm, "__name__")), v_ptrv(pyl_str_c(vm, "__main__")));
+  return pyl_call(vm, make_module_fn(vm, p, env), nullptr, 0);
+}
+
+// 受保护的顶层运行（traceback + 退出码）；返回 0 成功
+int pyl_run_source(VM& vm, const char* src, uint32_t len, const char* chunkname) {
+  Proto* p = pyl_compile(vm, src, len, chunkname, "__main__");
+  if (!p) return 2;
+  Dict* env = pyl_new_dict(vm);
+  dict_set(vm, env, v_ptrv(pyl_str_c(vm, "__name__")), v_ptrv(pyl_str_c(vm, "__main__")));
+  return pyl_run_function(vm, make_module_fn(vm, p, env));
+}
+
+}  // namespace pyl

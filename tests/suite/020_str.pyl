@@ -1,0 +1,14 @@
+# 020: 字符串
+s = 'Hello World'
+print(s.upper(), s.lower())
+print(s.split(), 'a,b,c'.split(','))
+print('-'.join(['x', 'y', 'z']), ''.join(['a', 'b']))
+print(s.find('World'), s.find('zz'), s.replace('l', 'L'))
+print(s.startswith('Hello'), s.startswith('world'), s.endswith('rld'))
+print('  pad  '.strip(), s.count('l'))
+print(len(s), s[0], s[-1], s[2:5], s[::-1])
+print('abc' < 'abd', 'abc' == 'abc', 'b' > 'a')
+print('na' * 2 + ' batman', 'a' in 'abc', 'z' not in 'abc')
+print(ord('A'), chr(66))
+print(f'{1 + 2} items', f'pi={3.14159:.2f}')
+print('{} {} {}'.format(1, 'two', 3.0), '{1}{0}'.format('a', 'b'))

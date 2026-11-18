@@ -1,0 +1,83 @@
+// ast.h — AST 节点（编译器侧，不进 GC；arena 分配）。
+#pragma once
+#include "lexer.h"
+#include <vector>
+#include <memory>
+#include <new>
+
+namespace pyl {
+
+enum NK : uint8_t {
+  // 表达式
+  NK_Num, NK_Str, NK_FStr, NK_True, NK_False, NK_None, NK_Name,
+  NK_BinOp, NK_UnaryOp, NK_BoolOp,        // op: 运算符（Pop 或 KW_AND/KW_OR/KW_NOT）
+  NK_Compare,                              // 链式：a<b<c，kids=[a,b,c,...], ops=[op1,op2]
+  NK_Call,                                 // a=callee; kids=args; kwnames/kwvals; star/dstar
+  NK_Attribute,                            // a=obj; str=name
+  NK_Subscript,                            // a=obj; b=index（可为 NK_Slice）
+  NK_Slice,                                // a/b/c = lo/hi/st（可 null）
+  NK_TupleE, NK_ListE, NK_DictE,           // kids / kids / pairs(a=key,b=val)
+  NK_Lambda,                               // params 同 NK_Def；b=body(单表达式)
+  NK_IfExp,                                // a=cond b=then c=else
+  NK_Yield,                                // a=value(可null)
+  NK_Comp,                                 // 推导式：a=expr; clauses: NK_CompFor/NK_CompIf
+  NK_CompFor, NK_CompIf,                   // 推导式子句：for(target=a, iter=b)/if(a=cond)
+  // 语句
+  NK_ExprStmt,                             // a=expr
+  NK_Assign,                               // targets(kids) + a=value（链式 a=b=c：kids=[a,b], a=c）
+  NK_AugAssign,                            // a=target, b=value, op
+  NK_If,                                   // 链表：a=cond kids=body orelse(c)
+  NK_While, NK_For,                        // a=cond/target/iter; kids=body; c=orelse
+  NK_Def,                                  // str=name; params; kids=body; flags
+  NK_Class,                                // str=name; kids=bases; body(c: NK_Block)
+  NK_Block,                                // kids=语句
+  NK_Return, NK_Break, NK_Continue, NK_Pass,
+  NK_Global, NK_Nonlocal,                  // names(kids 持 NK_Name)
+  NK_Import, NK_ImportFrom,
+  NK_Raise,                                // a=exc(可null=重抛), b=from
+  NK_Try,                                  // kids=body; handlers(NK_Handler); c=orelse; d=finalbody
+  NK_Handler,                              // a=type(可null=裸except) str=name kids=body
+  NK_Assert,                               // a=test b=msg
+  NK_With,                                 // kids=[ctx...] vars: a=单项 NK_WithItem; body=c
+  NK_WithItem,                             // a=ctxexpr b=var(可null)
+  NK_Del,                                  // a=target
+  NK_Pair,                                 // dict 字面量键值对 a=k b=v
+  NK_ArgDef,                               // 参数定义：str=name; b=默认值(可null); flags bit0 vararg bit1 kwarg
+};
+
+struct Node {
+  NK kind;
+  uint32_t line = 0;
+  int op = 0;          // Pop id / 增强赋值 op / BoolOp 关键字
+  int64_t ival = 0;
+  double dval = 0;
+  Str* str = nullptr;  // 名称/字符串
+  Node* a = nullptr;
+  Node* b = nullptr;
+  Node* c = nullptr;
+  Node* d = nullptr;
+  std::vector<Node*> kids;
+  std::vector<Str*> names;   // kwargs 名 / global 名
+  std::vector<int> ops;      // Compare 运算符序列
+  std::vector<FStrPart> fparts;  // NK_FStr 部件
+  bool star = false, dstar = false;  // 调用 */** 或参数 */
+  bool paren_tuple = false;  // 显式括号 tuple（单元素 (x,)）
+};
+
+struct NodeArena {
+  std::vector<std::unique_ptr<Node[]>> blocks;
+  size_t used = 0;
+  static const size_t BLOCK = 512;
+  Node* alloc() {
+    if (blocks.empty() || used == BLOCK) {
+      blocks.push_back(std::make_unique<Node[]>(BLOCK));
+      used = 0;
+    }
+    Node* n = &blocks.back()[used++];
+    new (n) Node();
+    return n;
+  }
+  void reset() { blocks.clear(); used = 0; }
+};
+
+}  // namespace pyl

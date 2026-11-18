@@ -1,0 +1,519 @@
+// lexer.cpp — 缩进敏感词法分析实现。
+// 规则：Tab = 前进到 8 的倍数列；同文件混用空格/Tab 宽容处理（按列宽计算）；
+// 括号内换行与反斜杠续行不产生 NEWLINE；f-string 解析为 字面量+表达式源码+规格。
+
+#include "lexer.h"
+#include <algorithm>
+
+namespace pyl {
+
+Lexer::Lexer(VM& v, const char* s, uint32_t n, const char* name)
+    : vm(v), src(s), len(n), chunkname(name ? name : "<string>") {
+  indent_stack.push_back(0);
+}
+
+int Lexer::peekc(int off) { return pos + off < len ? (unsigned char)src[pos + off] : -1; }
+int Lexer::getc_() { return pos < len ? (unsigned char)src[pos++] : -1; }
+
+static bool is_name_start(int c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80;
+}
+static bool is_name_char(int c) {
+  return is_name_start(c) || (c >= '0' && c <= '9');
+}
+
+void Lexer::handle_indentation(std::vector<Token>& out) {
+  // 跳过空行与注释行，计算缩进
+  while (true) {
+    uint32_t save = pos;
+    int col = 0;
+    while (true) {
+      int c = peekc();
+      if (c == ' ') { col += 1; pos++; }
+      else if (c == '\t') { col += 8 - (col % 8); pos++; }
+      else break;
+    }
+    int c = peekc();
+    if (c == -1) { pos = save; break; }
+    if (c == '\r') { pos++; continue; }
+    if (c == '\n') { pos++; line++; continue; }  // 空行
+    if (c == '#') {
+      while (peekc() != -1 && peekc() != '\n') pos++;
+      continue;  // 注释行 → 视为空行重来（pos 已推进）
+    }
+    // 实内容行
+    if (col > indent_stack.back()) {
+      indent_stack.push_back(col);
+      Token t{};
+      t.kind = TK_INDENT;
+      t.line = line;
+      out.push_back(t);
+    } else if (col < indent_stack.back()) {
+      while (indent_stack.size() > 1 && col < indent_stack.back()) {
+        indent_stack.pop_back();
+        Token t{};
+        t.kind = TK_DEDENT;
+        t.line = line;
+        out.push_back(t);
+      }
+      if (col != indent_stack.back()) {
+        err = {line, "unindent does not match any outer indentation level"};
+      }
+    }
+    break;
+  }
+}
+
+std::vector<Token> Lexer::run() {
+  std::vector<Token> out;
+  at_line_start = true;
+  last_was_newline = true;
+  while (true) {
+    if (at_line_start && paren_depth == 0) {
+      uint32_t before = pos;
+      handle_indentation(out);
+      if (err.msg.size()) return {};
+      if (pos == before && peekc() == -1) {
+        // EOF：补齐
+        if (!last_was_newline) {
+          Token t{}; t.kind = TK_NEWLINE; t.line = line; out.push_back(t);
+          last_was_newline = true;
+        }
+        while (indent_stack.size() > 1) {
+          indent_stack.pop_back();
+          Token t{}; t.kind = TK_DEDENT; t.line = line; out.push_back(t);
+        }
+        Token t{}; t.kind = TK_EOF; t.line = line; out.push_back(t);
+        return out;
+      }
+      at_line_start = false;
+    }
+    int c = peekc();
+    if (c == -1) { at_line_start = true; continue; }
+    if (c == ' ' || c == '\t') { pos++; continue; }
+    if (c == '\r') { pos++; continue; }
+    if (c == '\\') {  // 续行
+      pos++;
+      if (peekc() == '\r') pos++;
+      if (peekc() == '\n') { pos++; line++; continue; }
+      err = {line, "unexpected character after line continuation character"};
+      return {};
+    }
+    if (c == '#') {
+      while (peekc() != -1 && peekc() != '\n') pos++;
+      continue;
+    }
+    if (c == '\n') {
+      pos++;
+      line++;
+      if (paren_depth > 0) continue;  // 括号内
+      if (!last_was_newline) {
+        Token t{}; t.kind = TK_NEWLINE; t.line = line - 1; out.push_back(t);
+        last_was_newline = true;
+      }
+      at_line_start = true;
+      continue;
+    }
+    Token t{};
+    t.line = line;
+    // 字符串前缀（r/f/rf/fr）
+    bool raw = false, fstr = false;
+    if ((c == 'r' || c == 'f' || c == 'R' || c == 'F') &&
+        (peekc(1) == '"' || peekc(1) == '\'' ||
+         ((peekc(1) == 'r' || peekc(1) == 'f' || peekc(1) == 'R' || peekc(1) == 'F') &&
+          (peekc(2) == '"' || peekc(2) == '\'')))) {
+      int p1 = peekc(1);
+      char lo = (char)tolower(c);
+      char lo1 = (char)tolower((char)p1);
+      if (p1 == '"' || p1 == '\'') {
+        raw = lo == 'r';
+        fstr = lo == 'f';
+        pos++;
+      } else {
+        raw = lo == 'r' || lo1 == 'r';
+        fstr = lo == 'f' || lo1 == 'f';
+        pos += 2;
+      }
+    }
+    if (peekc() == '"' || peekc() == '\'') {
+      if (!lex_string(t, raw, fstr)) return {};
+      if (fstr) t.kind = TK_FSTRING;
+      last_was_newline = false;
+      out.push_back(t);
+      continue;
+    }
+    if (c >= '0' && c <= '9') {
+      if (!lex_number(t)) return {};
+      last_was_newline = false;
+      out.push_back(t);
+      continue;
+    }
+    if (is_name_start(c)) {
+      if (!lex_name(t)) return {};
+      last_was_newline = false;
+      out.push_back(t);
+      continue;
+    }
+    if (!lex_op(t)) return {};
+    if (t.kind == TK_OP) {
+      if (t.op == P_LP || t.op == P_LB || t.op == P_LC) paren_depth++;
+      if (t.op == P_RP || t.op == P_RB || t.op == P_RC) {
+        if (paren_depth) paren_depth--;
+      }
+    }
+    last_was_newline = false;
+    out.push_back(t);
+  }
+}
+
+bool Lexer::lex_name(Token& t) {
+  uint32_t start = pos;
+  while (is_name_char(peekc())) pos++;
+  std::string s(src + start, pos - start);
+  // 关键字表
+  static const struct { const char* name; Pkw kw; } KW_TABLE[] = {
+    {"False", KW_FALSE}, {"None", KW_NONE}, {"True", KW_TRUE}, {"and", KW_AND},
+    {"as", KW_AS}, {"assert", KW_ASSERT}, {"async", KW_ASYNC}, {"await", KW_AWAIT},
+    {"break", KW_BREAK}, {"class", KW_CLASS}, {"continue", KW_CONTINUE}, {"def", KW_DEF},
+    {"del", KW_DEL}, {"elif", KW_ELIF}, {"else", KW_ELSE}, {"except", KW_EXCEPT},
+    {"finally", KW_FINALLY}, {"for", KW_FOR}, {"from", KW_FROM}, {"global", KW_GLOBAL},
+    {"if", KW_IF}, {"import", KW_IMPORT}, {"in", KW_IN}, {"is", KW_IS},
+    {"lambda", KW_LAMBDA}, {"nonlocal", KW_NONLOCAL}, {"not", KW_NOT}, {"or", KW_OR},
+    {"pass", KW_PASS}, {"raise", KW_RAISE}, {"return", KW_RETURN}, {"try", KW_TRY},
+    {"while", KW_WHILE}, {"with", KW_WITH}, {"yield", KW_YIELD},
+  };
+  for (auto& e : KW_TABLE) {
+    if (s == e.name) {
+      t.kind = TK_KEYWORD;
+      t.kw = (uint8_t)e.kw;
+      t.str = pyl_str_c(vm, e.name);
+      return true;
+    }
+  }
+  t.kind = TK_NAME;
+  t.str = pyl_str_new(vm, s.data(), (uint32_t)s.size(), true);
+  return true;
+}
+
+bool Lexer::lex_number(Token& t) {
+  uint32_t start = pos;
+  bool is_float = false;
+  // 进制前缀
+  if (peekc() == '0' && (peekc(1) == 'x' || peekc(1) == 'X' ||
+                         peekc(1) == 'o' || peekc(1) == 'O' ||
+                         peekc(1) == 'b' || peekc(1) == 'B')) {
+    int base = peekc(1) == 'x' || peekc(1) == 'X' ? 16 : (peekc(1) == 'o' || peekc(1) == 'O' ? 8 : 2);
+    pos += 2;
+    uint64_t v = 0;
+    bool any = false;
+    while (true) {
+      int c = peekc();
+      if (c == '_') { pos++; continue; }
+      int d;
+      if (c >= '0' && c <= '9') d = c - '0';
+      else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+      else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+      else break;
+      if (d >= base) break;
+      if (v > (UINT64_MAX - (uint64_t)d) / (uint64_t)base) {
+        err = {line, "int literal too large"};
+        return false;
+      }
+      v = v * (uint64_t)base + (uint64_t)d;
+      any = true;
+      pos++;
+    }
+    if (!any) {
+      err = {line, "invalid number literal"};
+      return false;
+    }
+    if (v > (uint64_t)INT64_MAX) {
+      err = {line, "int literal too large (bignum not supported)"};
+      return false;
+    }
+    t.kind = TK_INT;
+    t.ival = (int64_t)v;
+    return true;
+  }
+  while (true) {
+    int c = peekc();
+    if ((c >= '0' && c <= '9') || c == '_') { pos++; continue; }
+    break;
+  }
+  if (peekc() == '.' && peekc(1) != '.') {  // 排除 "1.."
+    is_float = true;
+    pos++;
+    while (true) {
+      int c = peekc();
+      if ((c >= '0' && c <= '9') || c == '_') { pos++; continue; }
+      break;
+    }
+  }
+  if (peekc() == 'e' || peekc() == 'E') {
+    int off = 1;
+    if (peekc(1) == '+' || peekc(1) == '-') off = 2;
+    if (peekc(off) >= '0' && peekc(off) <= '9') {
+      is_float = true;
+      pos += off;
+      while ((peekc() >= '0' && peekc() <= '9') || peekc() == '_') pos++;
+    }
+  }
+  std::string s(src + start, pos - start);
+  s.erase(std::remove(s.begin(), s.end(), '_'), s.end());
+  if (is_float) {
+    t.kind = TK_FLOAT;
+    t.dval = strtod(s.c_str(), nullptr);
+    return true;
+  }
+  int64_t v = 0;
+  if (!str_to_int64(s.data(), (uint32_t)s.size(), &v) || v < 0) {
+    // 超出 i64：按 float 兜底（Python 语义近似；bignum 未支持）
+    t.kind = TK_FLOAT;
+    t.dval = strtod(s.c_str(), nullptr);
+    return true;
+  }
+  t.kind = TK_INT;
+  t.ival = v;
+  return true;
+}
+
+static int hexval(int c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+bool Lexer::lex_string(Token& t, bool raw, bool fstr) {
+  char quote = (char)getc_();
+  bool triple = false;
+  if (peekc() == quote) {
+    pos++;
+    if (peekc() == quote) { pos++; triple = true; }
+    else {  // 空字符串
+      t.kind = TK_STRING;
+      t.str = pyl_str_new(vm, "", 0, true);
+      return true;
+    }
+  }
+  std::string buf;
+  auto read_escape = [&]() -> bool {
+    int e = getc_();
+    switch (e) {
+      case 'n': buf.push_back('\n'); break;
+      case 't': buf.push_back('\t'); break;
+      case 'r': buf.push_back('\r'); break;
+      case '\\': buf.push_back('\\'); break;
+      case '\'': buf.push_back('\''); break;
+      case '"': buf.push_back('"'); break;
+      case '0': buf.push_back('\0'); break;
+      case 'a': buf.push_back('\a'); break;
+      case 'b': buf.push_back('\b'); break;
+      case 'f': buf.push_back('\f'); break;
+      case 'v': buf.push_back('\v'); break;
+      case '\n': line++; break;
+      case 'x': {
+        int h1 = hexval(getc_()), h2 = hexval(getc_());
+        if (h1 < 0 || h2 < 0) { err = {line, "invalid \\x escape"}; return false; }
+        buf.push_back((char)(h1 * 16 + h2));
+        break;
+      }
+      case 'u': case 'U': {
+        int n = e == 'u' ? 4 : 8;
+        uint32_t cp = 0;
+        for (int i = 0; i < n; i++) {
+          int h = hexval(getc_());
+          if (h < 0) { err = {line, "invalid unicode escape"}; return false; }
+          cp = cp * 16 + (uint32_t)h;
+        }
+        char ub[4];
+        if (cp < 0x80) ub[0] = (char)cp, buf.append(ub, 1);
+        else if (cp < 0x800) {
+          ub[0] = (char)(0xC0 | (cp >> 6)); ub[1] = (char)(0x80 | (cp & 0x3F));
+          buf.append(ub, 2);
+        } else if (cp < 0x10000) {
+          ub[0] = (char)(0xE0 | (cp >> 12)); ub[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+          ub[2] = (char)(0x80 | (cp & 0x3F));
+          buf.append(ub, 3);
+        } else {
+          ub[0] = (char)(0xF0 | (cp >> 18)); ub[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+          ub[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); ub[3] = (char)(0x80 | (cp & 0x3F));
+          buf.append(ub, 4);
+        }
+        break;
+      }
+      default:
+        if (e >= '0' && e <= '7') {  // 八进制 \NNN
+          int v = e - '0', n = 1;
+          while (n < 3 && peekc() >= '0' && peekc() <= '7') { v = v * 8 + (getc_() - '0'); n++; }
+          buf.push_back((char)v);
+        } else {
+          err = {line, "unknown escape sequence"};
+          return false;
+        }
+    }
+    return true;
+  };
+  if (fstr) return lex_fstring_inner(t.fparts, quote, triple);
+  while (true) {
+    int c = getc_();
+    if (c == -1 || (!triple && c == '\n')) {
+      err = {line, "unterminated string literal"};
+      return false;
+    }
+    if (c == quote) {
+      if (!triple) break;
+      if (peekc() == quote && peekc(1) == quote) { pos += 2; break; }
+      buf.push_back((char)c);
+      continue;
+    }
+    if (c == '\n') line++;
+    if (c == '\\' && !raw) {
+      if (!read_escape()) return false;
+      continue;
+    }
+    if (c == '\\' && raw) { buf.push_back('\\'); continue; }
+    buf.push_back((char)c);
+  }
+  t.kind = TK_STRING;
+  t.str = pyl_str_new(vm, buf.data(), (uint32_t)buf.size(), false);
+  return true;
+}
+
+// f-string 内部：字面量 {expr[:spec][!conv]} 字面量 ...
+bool Lexer::lex_fstring_inner(std::vector<FStrPart>& parts, char quote, bool triple) {
+  std::string lit;
+  auto flush_lit = [&](Lexer* lx) {
+    FStrPart p{};
+    p.lit = pyl_str_new(lx->vm, lit.data(), (uint32_t)lit.size(), false);
+    p.conv = 0;
+    parts.push_back(p);
+    lit.clear();
+  };
+  while (true) {
+    int c = peekc();
+    if (c == -1 || (!triple && c == '\n')) {
+      err = {line, "unterminated f-string"};
+      return false;
+    }
+    if (c == quote) {
+      pos++;
+      if (!triple) break;
+      if (peekc() == quote && peekc(1) == quote) { pos += 2; break; }
+      lit.push_back((char)quote);
+      continue;
+    }
+    if (c == '\n') { line++; lit.push_back('\n'); pos++; continue; }
+    if (c == '{') {
+      if (peekc(1) == '{') { lit.push_back('{'); lit.push_back('{'); pos += 2; continue; }
+      pos++;  // 进入表达式
+      // 读表达式源码到深度0的 '}' 或 ':'；支持嵌套括号与字符串中的 ':'/'}'
+      std::string expr;
+      int depth = 0;
+      char instr = 0;
+      while (true) {
+        int e = peekc();
+        if (e == -1 || e == '\n') { err = {line, "unterminated f-string expression"}; return false; }
+        if (instr) {
+          expr.push_back((char)e);
+          if (e == instr && peekc(-1) != '\\') instr = 0;
+          pos++;
+          continue;
+        }
+        if (e == '\'' || e == '"') { instr = (char)e; expr.push_back((char)e); pos++; continue; }
+        if (e == '(' || e == '[' || e == '{') { depth++; expr.push_back((char)e); pos++; continue; }
+        if (e == ')' || e == ']') { depth--; expr.push_back((char)e); pos++; continue; }
+        if (e == '}' && depth == 0) break;
+        if (e == ':' && depth == 0) break;
+        expr.push_back((char)e);
+        pos++;
+      }
+      FStrPart p{};
+      p.lit = pyl_str_new(vm, lit.data(), (uint32_t)lit.size(), false);
+      lit.clear();
+      p.expr = expr;
+      p.conv = 0;
+      // 规格 / 转换
+      if (peekc() == ':') {
+        pos++;
+        std::string spec;
+        int sdepth = 0;
+        while (true) {
+          int e = peekc();
+          if (e == -1 || e == '\n') { err = {line, "unterminated f-string spec"}; return false; }
+          if (e == '{') {  // 嵌套 {expr} 规格：整体透传（v1 不展开嵌套表达式）
+            sdepth++;
+            spec.push_back((char)e);
+            pos++;
+            continue;
+          }
+          if (e == '}') {
+            if (sdepth > 0) { sdepth--; spec.push_back((char)e); pos++; continue; }
+            break;
+          }
+          spec.push_back((char)e);
+          pos++;
+        }
+        p.spec = spec;
+      }
+      if (peekc() == '!') {
+        pos++;
+        int cv = getc_();
+        if (cv != 's' && cv != 'r' && cv != 'a') {
+          err = {line, "invalid f-string conversion"};
+          return false;
+        }
+        p.conv = (char)cv;
+      }
+      if (peekc() != '}') { err = {line, "expected '}' in f-string"}; return false; }
+      pos++;
+      parts.push_back(p);
+      continue;
+    }
+    if (c == '}' && peekc(1) == '}') { lit.push_back('}'); lit.push_back('}'); pos += 2; continue; }
+    if (c == '\\') {
+      err = {line, "backslash not allowed in f-string literal part"};
+      return false;
+    }
+    lit.push_back((char)c);
+    pos++;
+  }
+  if (lit.size() || parts.empty()) {
+    FStrPart p{};
+    p.lit = pyl_str_new(vm, lit.data(), (uint32_t)lit.size(), false);
+    p.conv = 0;
+    parts.push_back(p);
+  }
+  return true;
+}
+
+bool Lexer::lex_op(Token& t) {
+  struct OpEntry { const char* s; Pop p; };
+  static const OpEntry OPS[] = {
+    {"...", P_DOT3}, {"->", P_ARROW},
+    {"**=", P_AUG_POW}, {"//=", P_AUG_DSLASH}, {"<<=", P_AUG_SHL}, {">>=", P_AUG_SHR},
+    {"**", P_DSTAR}, {"//", P_DSLASH}, {"<<", P_SHL}, {">>", P_SHR},
+    {"<=", P_LE}, {">=", P_GE}, {"==", P_EQ}, {"!=", P_NE},
+    {"+=", P_AUG_PLUS}, {"-=", P_AUG_MINUS}, {"*=", P_AUG_STAR}, {"/=", P_AUG_DIV},
+    {"%=", P_AUG_MOD}, {"&=", P_AUG_AND}, {"|=", P_AUG_OR}, {"^=", P_AUG_XOR},
+    {"@", P_AT}, {"@=", P_AUG_AT},
+    {"(", P_LP}, {")", P_RP}, {"[", P_LB}, {"]", P_RB}, {"{", P_LC}, {"}", P_RC},
+    {",", P_COMMA}, {":", P_COLON}, {";", P_SEMI}, {".", P_DOT},
+    {"+", P_PLUS}, {"-", P_MINUS}, {"*", P_STAR}, {"/", P_SLASH}, {"%", P_MOD},
+    {"<", P_LT}, {">", P_GT}, {"=", P_ASSIGN},
+    {"&", P_BAND}, {"|", P_BOR}, {"^", P_BXOR}, {"~", P_BNOT},
+  };
+  for (auto& e : OPS) {
+    size_t n = strlen(e.s);
+    if (pos + n <= len && memcmp(src + pos, e.s, n) == 0) {
+      pos += (uint32_t)n;
+      t.kind = TK_OP;
+      t.op = (uint8_t)e.p;
+      return true;
+    }
+  }
+  err = {line, "unexpected character"};
+  return false;
+}
+
+}  // namespace pyl

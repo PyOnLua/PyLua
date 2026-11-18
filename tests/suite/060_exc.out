@@ -1,0 +1,9 @@
+caught: division by zero
+idx
+ve: negative: -5
+['try', 'except', 'finally']
+cleanup
+from-try
+[1, 2, 3]
+['enter', 'body', 'exit']
+[0, 'fin']
