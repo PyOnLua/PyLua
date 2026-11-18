@@ -1,0 +1,1078 @@
+// object.cpp — 对象构造器与值语义：容器、hash/eq/cmp、属性/下标/迭代协议。
+
+#include "../pyl.h"
+#include <io.h>
+
+namespace pyl {
+
+static uint64_t mix64(uint64_t x) {  // splitmix64 finalizer
+  x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ull;
+  x ^= x >> 27; x *= 0x94D049BB133111EBull;
+  x ^= x >> 31;
+  return x;
+}
+
+// ---------------- 数值 ----------------
+Value pyl_int(VM& vm, int64_t i) {
+  if (i_fits48(i)) return v_int48(i);
+  Int64* o = (Int64*)gc_alloc(vm, T_INT64, sizeof(Int64));
+  o->v = i;
+  return v_ptrv(o);
+}
+Value pyl_float(VM& vm, double d) { (void)vm; return v_dblv(d); }
+
+bool v_as_int64(VM& vm, Value v, int64_t* out) {
+  (void)vm;
+  if (v_is_int(v)) { *out = v_int(v); return true; }
+  if (v == VAL_TRUE) { *out = 1; return true; }
+  if (v == VAL_FALSE) { *out = 0; return true; }
+  if (v_is_ptr(v) && v_ptr(v)->tt == T_INT64) { *out = ((Int64*)v_ptr(v))->v; return true; }
+  return false;
+}
+bool v_is_int_kind(VM& vm, Value v) {
+  int64_t t;
+  return v_as_int64(vm, v, &t);
+}
+double v_as_double(VM& vm, Value v) {
+  if (v_is_double(v)) return v_dbl(v);
+  int64_t i;
+  if (v_as_int64(vm, v, &i)) return (double)i;
+  return 0.0;
+}
+static bool v_is_num(Value v) {
+  if (v_is_double(v) || v_is_int(v) || v == VAL_TRUE || v == VAL_FALSE) return true;
+  return v_is_ptr(v) && v_ptr(v)->tt == T_INT64;
+}
+
+// ---------------- UTF-8 ----------------
+static uint32_t utf8_decode(const char* p, const char* end, uint32_t* adv) {
+  unsigned char c = (unsigned char)*p;
+  if (c < 0x80) { *adv = 1; return c; }
+  uint32_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+  if (need == 1 || p + need > end) { *adv = 1; return 0xFFFD; }
+  uint32_t cp = c & (0xFF >> (need + 1));
+  for (uint32_t i = 1; i < need; i++) {
+    unsigned char cc = (unsigned char)p[i];
+    if ((cc & 0xC0) != 0x80) { *adv = 1; return 0xFFFD; }
+    cp = (cp << 6) | (cc & 0x3F);
+  }
+  *adv = need;
+  return cp;
+}
+static uint32_t utf8_encode(char* buf, uint32_t cp) {
+  if (cp < 0x80) { buf[0] = (char)cp; return 1; }
+  if (cp < 0x800) {
+    buf[0] = (char)(0xC0 | (cp >> 6)); buf[1] = (char)(0x80 | (cp & 0x3F)); return 2;
+  }
+  if (cp < 0x10000) {
+    buf[0] = (char)(0xE0 | (cp >> 12)); buf[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    buf[2] = (char)(0x80 | (cp & 0x3F)); return 3;
+  }
+  buf[0] = (char)(0xF0 | (cp >> 18)); buf[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+  buf[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); buf[3] = (char)(0x80 | (cp & 0x3F));
+  return 4;
+}
+static uint32_t str_cplen(Str* s) {
+  uint32_t cnt = 0;
+  const char* p = s->data, * e = s->data + s->len;
+  while (p < e) { uint32_t adv; utf8_decode(p, e, &adv); p += adv; cnt++; }
+  return cnt;
+}
+
+// ---------------- 容器构造 ----------------
+List* pyl_new_list(VM& vm) {
+  List* l = (List*)gc_alloc(vm, T_LIST, sizeof(List));
+  l->items = nullptr; l->size = l->cap = 0;
+  return l;
+}
+void list_push(VM& vm, List* l, Value v) {
+  if (l->size == l->cap) {
+    uint32_t nc = l->cap ? l->cap * 2 : 8;
+    l->items = (Value*)vm.alloc_fn(vm.alloc_ud, l->items, l->cap * sizeof(Value), nc * sizeof(Value));
+    l->cap = nc;
+  }
+  l->items[l->size++] = v;
+  gc_barrier(vm, (GCObject*)l, v);
+}
+Tuple* pyl_new_tuple(VM& vm, const Value* items, uint32_t n) {
+  Tuple* t = (Tuple*)gc_alloc(vm, T_TUPLE, sizeof(Tuple) + n * sizeof(Value));
+  t->len = n; t->hash_ok = 0; t->hash = 0;
+  if (n) memcpy(t->items, items, n * sizeof(Value));
+  return t;
+}
+Dict* pyl_new_dict(VM& vm) {
+  Dict* d = (Dict*)gc_alloc(vm, T_DICT, sizeof(Dict));
+  d->entries = nullptr; d->index = nullptr;
+  d->ecap = d->esize = d->elive = d->icap = d->dead = 0;
+  d->gen = 0;
+  return d;
+}
+Range* pyl_new_range(VM& vm, int64_t a, int64_t b, int64_t step) {
+  if (step == 0) pyl_error(vm, EXC_VALUE, "range() arg 3 must not be zero");
+  Range* r = (Range*)gc_alloc(vm, T_RANGE, sizeof(Range));
+  r->start = a; r->stop = b; r->step = step;
+  return r;
+}
+static uint64_t range_count(Range* r) {
+  if (r->step > 0) return r->stop > r->start ? (uint64_t)((r->stop - r->start + r->step - 1) / r->step) : 0;
+  return r->start > r->stop ? (uint64_t)((r->start - r->stop - r->step - 1) / -r->step) : 0;
+}
+Slice* pyl_new_slice(VM& vm, uint8_t flags, int64_t lo, int64_t hi, int64_t st) {
+  Slice* s = (Slice*)gc_alloc(vm, T_SLICE, sizeof(Slice));
+  s->flags = flags; s->lo = lo; s->hi = hi; s->st = st;
+  return s;
+}
+
+// ---------------- Dict：紧凑条目 + 开放寻址索引（保插入序） ----------------
+constexpr uint32_t DICT_TOMB = 0xFFFFFFFF;  // 索引表墓碑
+
+static void dict_rehash(VM& vm, Dict* d, uint32_t new_ecap) {
+  Entry* ne = (Entry*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, new_ecap * sizeof(Entry));
+  uint32_t nicap = 8;
+  while (nicap < new_ecap * 2) nicap <<= 1;
+  uint32_t* ni = (uint32_t*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, nicap * sizeof(uint32_t));
+  memset(ni, 0, nicap * sizeof(uint32_t));
+  uint32_t n = 0;
+  for (uint32_t i = 0; i < d->esize; i++) {
+    if (d->entries[i].k == VAL_UNDEF) continue;
+    ne[n] = d->entries[i];
+    uint32_t h = (uint32_t)pyl_hash(vm, d->entries[i].k);
+    uint32_t j = h & (nicap - 1);
+    while (ni[j]) j = (j + 1) & (nicap - 1);
+    ni[j] = n + 1;
+    n++;
+  }
+  if (d->entries) vm.alloc_fn(vm.alloc_ud, d->entries, d->ecap * sizeof(Entry), 0);
+  if (d->index) vm.alloc_fn(vm.alloc_ud, d->index, d->icap * sizeof(uint32_t), 0);
+  d->entries = ne; d->ecap = new_ecap; d->esize = n; d->elive = n;
+  d->index = ni; d->icap = nicap; d->dead = 0;
+  d->gen++;
+}
+
+bool dict_get(VM& vm, Dict* d, Value k, Value* out) {
+  if (d->elive == 0) return false;
+  uint64_t h = pyl_hash(vm, k);
+  uint32_t j = (uint32_t)h & (d->icap - 1);
+  while (d->index[j]) {
+    if (d->index[j] != DICT_TOMB) {
+      Entry& e = d->entries[d->index[j] - 1];
+      if (e.k != VAL_UNDEF && pyl_eq(vm, e.k, k)) { *out = e.v; return true; }
+    }
+    j = (j + 1) & (d->icap - 1);
+  }
+  return false;
+}
+void dict_set(VM& vm, Dict* d, Value k, Value v) {
+  if (d->ecap == 0) dict_rehash(vm, d, 8);
+  uint64_t h = pyl_hash(vm, k);
+  uint32_t j = (uint32_t)h & (d->icap - 1);
+  while (d->index[j]) {
+    if (d->index[j] != DICT_TOMB) {
+      Entry& e = d->entries[d->index[j] - 1];
+      if (e.k != VAL_UNDEF && pyl_eq(vm, e.k, k)) {
+        e.v = v;
+        gc_barrier(vm, (GCObject*)d, v);
+        return;
+      }
+    }
+    j = (j + 1) & (d->icap - 1);
+  }
+  if (d->esize == d->ecap) {
+    dict_rehash(vm, d, d->ecap * 2);
+    j = (uint32_t)h & (d->icap - 1);
+    while (d->index[j]) j = (j + 1) & (d->icap - 1);
+  }
+  d->entries[d->esize] = {k, v};
+  d->index[j] = d->esize + 1;
+  d->esize++; d->elive++;
+  gc_barrier(vm, (GCObject*)d, k);
+  gc_barrier(vm, (GCObject*)d, v);
+}
+bool dict_del(VM& vm, Dict* d, Value k) {
+  if (d->elive == 0) return false;
+  uint64_t h = pyl_hash(vm, k);
+  uint32_t j = (uint32_t)h & (d->icap - 1);
+  while (d->index[j]) {
+    if (d->index[j] != DICT_TOMB) {
+      uint32_t ei = d->index[j] - 1;
+      Entry& e = d->entries[ei];
+      if (e.k != VAL_UNDEF && pyl_eq(vm, e.k, k)) {
+        e.k = VAL_UNDEF;  // 死槽（迭代时跳过；rehash 时压缩）
+        d->index[j] = DICT_TOMB;
+        d->elive--; d->dead++;
+        d->gen++;
+        if (d->dead > d->elive && d->dead > 8) dict_rehash(vm, d, d->ecap);
+        return true;
+      }
+    }
+    j = (j + 1) & (d->icap - 1);
+  }
+  return false;
+}
+Value dict_or_none(VM& vm, Dict* d, Value k) {
+  Value out;
+  if (dict_get(vm, d, k, &out)) return out;
+  return VAL_NONE;
+}
+
+// ---------------- hash / eq / cmp ----------------
+uint64_t pyl_hash(VM& vm, Value v) {
+  if (v_is_int(v)) return mix64((uint64_t)v_int(v));
+  if (v == VAL_TRUE) return mix64(1);
+  if (v == VAL_FALSE) return mix64(0);
+  if (v == VAL_NONE) return mix64(0x9E3779B97F4A7C15ull);
+  if (v_is_double(v)) {
+    double d = v_dbl(v);
+    if (d != d) return mix64(0x7FF8ull);
+    if (d == 0.0) d = 0.0;  // -0.0 归一
+    if (d == (double)(int64_t)d && fabs(d) < 4e18) return mix64((uint64_t)(int64_t)d);  // 与 int 键一致
+    return mix64(__builtin_bit_cast(uint64_t, d) & ~0x8000000000000000ull);
+  }
+  if (!v_is_ptr(v)) return mix64(v);
+  GCObject* o = v_ptr(v);
+  switch (o->tt) {
+    case T_STR: return ((Str*)o)->hash;
+    case T_INT64: return mix64((uint64_t)((Int64*)o)->v);
+    case T_TUPLE: {
+      Tuple* t = (Tuple*)o;
+      if (!t->hash_ok) {
+        uint64_t h = 1469598103934665603ull;
+        for (uint32_t i = 0; i < t->len; i++) {
+          h ^= pyl_hash(vm, t->items[i]);
+          h *= 1099511628211ull;
+        }
+        t->hash = (uint32_t)(h ^ (h >> 32));
+        t->hash_ok = 1;
+      }
+      return t->hash;
+    }
+    case T_INSTANCE: {
+      Instance* in = (Instance*)o;
+      Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__hash__"));
+      if (v_is_ptr(f) && v_ptr(f)->tt != T_WRAPPER) {
+        Value r = pyl_call(vm, f, &v, 1);
+        int64_t i;
+        if (v_as_int64(vm, r, &i)) return mix64((uint64_t)i);
+      }
+      return mix64((uintptr_t)o);  // 默认 identity hash
+    }
+    default: return mix64((uintptr_t)o);
+  }
+}
+
+// int64 与 double 的精确比较（x86 下 long double 有 64 位尾数，i64 精确）
+static int cmp_i64_dbl(int64_t i, double d) {
+  if (d != d) return 2;  // NaN 无序
+  if (d >= 9223372036854775808.0) return -1;
+  if (d < -9223372036854775808.0) return 1;
+  long double li = (long double)i, ld = (long double)d;
+  if (li < ld) return -1;
+  if (li > ld) return 1;
+  return 0;
+}
+
+bool pyl_eq(VM& vm, Value a, Value b) {
+  if (a == b) {
+    if (v_is_double(a)) return v_dbl(a) == v_dbl(b);  // NaN!=NaN；0.0==-0.0 由位模式不同进入数值比较
+    return true;
+  }
+  bool an = v_is_num(a), bn = v_is_num(b);
+  if (an && bn) {
+    int64_t ia, ib;
+    if (v_is_double(a) && v_is_double(b)) return v_dbl(a) == v_dbl(b);
+    if (v_is_double(a)) { v_as_int64(vm, b, &ib); return cmp_i64_dbl(ib, v_dbl(a)) == 0; }
+    if (v_is_double(b)) { v_as_int64(vm, a, &ia); return cmp_i64_dbl(ia, v_dbl(b)) == 0; }
+    v_as_int64(vm, a, &ia); v_as_int64(vm, b, &ib);
+    return ia == ib;
+  }
+  if (!v_is_ptr(a) || !v_is_ptr(b)) {
+    // instance 与其他：调用 __eq__（左侧优先）
+    if (v_is_ptr(a) && v_ptr(a)->tt == T_INSTANCE) {
+      Instance* in = (Instance*)v_ptr(a);
+      Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__eq__"));
+      if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
+        Value args[2] = {a, b};
+        return v_truthy_raw(pyl_call(vm, f, args, 2));
+      }
+    }
+    return false;
+  }
+  GCObject* oa = v_ptr(a), * ob = v_ptr(b);
+  if (oa->tt != ob->tt) {
+    if (oa->tt == T_INSTANCE) {
+      Instance* in = (Instance*)oa;
+      Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__eq__"));
+      if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
+        Value args[2] = {a, b};
+        return v_truthy_raw(pyl_call(vm, f, args, 2));
+      }
+    }
+    return false;
+  }
+  switch (oa->tt) {
+    case T_STR: return str_eq((Str*)oa, (Str*)ob);
+    case T_LIST: {
+      List* la = (List*)oa, * lb = (List*)ob;
+      if (la->size != lb->size) return false;
+      for (uint32_t i = 0; i < la->size; i++)
+        if (!pyl_eq(vm, la->items[i], lb->items[i])) return false;
+      return true;
+    }
+    case T_TUPLE: {
+      Tuple* ta = (Tuple*)oa, * tb = (Tuple*)ob;
+      if (ta->len != tb->len) return false;
+      for (uint32_t i = 0; i < ta->len; i++)
+        if (!pyl_eq(vm, ta->items[i], tb->items[i])) return false;
+      return true;
+    }
+    case T_DICT: {
+      Dict* da = (Dict*)oa, * db = (Dict*)ob;
+      if (da->elive != db->elive) return false;
+      for (uint32_t i = 0; i < da->esize; i++) {
+        if (da->entries[i].k == VAL_UNDEF) continue;
+        Value out;
+        if (!dict_get(vm, db, da->entries[i].k, &out)) return false;
+        if (!pyl_eq(vm, da->entries[i].v, out)) return false;
+      }
+      return true;
+    }
+    case T_INSTANCE: {
+      Instance* in = (Instance*)oa;
+      Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__eq__"));
+      if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
+        Value args[2] = {a, b};
+        return v_truthy_raw(pyl_call(vm, f, args, 2));
+      }
+      return false;
+    }
+    default: return false;  // 其余按 identity（a==b 已处理）
+  }
+}
+
+int pyl_cmp(VM& vm, Value a, Value b) {
+  bool an = v_is_num(a), bn = v_is_num(b);
+  if (an && bn) {
+    if (v_is_double(a) && v_is_double(b)) {
+      double da = v_dbl(a), db = v_dbl(b);
+      if (da != da || db != db) pyl_error(vm, EXC_TYPE, "'<' not supported between float and float (NaN)");
+      return da < db ? -1 : da > db ? 1 : 0;
+    }
+    double da = v_as_double(vm, a), db = v_as_double(vm, b);
+    int64_t ia, ib;
+    if (v_is_double(a)) {  // a=float, b=int：比较 (double)a 与 (int)b
+      v_as_int64(vm, b, &ib);
+      int r = cmp_i64_dbl(ib, da);
+      return r == 2 ? 2 : -r;  // cmp_i64_dbl 以 int 为左，方向取反
+    }
+    if (v_is_double(b)) {  // a=int, b=float
+      v_as_int64(vm, a, &ia);
+      int r = cmp_i64_dbl(ia, db);
+      return r == 2 ? 2 : r;
+    }
+    v_as_int64(vm, a, &ia); v_as_int64(vm, b, &ib);
+    return ia < ib ? -1 : ia > ib ? 1 : 0;
+  }
+  if (v_is_ptr(a) && v_is_ptr(b) && v_ptr(a)->tt == v_ptr(b)->tt) {
+    switch (v_ptr(a)->tt) {
+      case T_STR: {
+        Str* sa = (Str*)v_ptr(a), * sb = (Str*)v_ptr(b);
+        uint32_t mn = sa->len < sb->len ? sa->len : sb->len;
+        int c = memcmp(sa->data, sb->data, mn);
+        if (c) return c < 0 ? -1 : 1;
+        return sa->len < sb->len ? -1 : sa->len > sb->len ? 1 : 0;
+      }
+      case T_LIST: case T_TUPLE: {
+        uint32_t na, nb; Value* pa; Value* pb;
+        if (v_ptr(a)->tt == T_LIST) {
+          List* la = (List*)v_ptr(a), * lb = (List*)v_ptr(b);
+          na = la->size; nb = lb->size; pa = la->items; pb = lb->items;
+        } else {
+          Tuple* ta = (Tuple*)v_ptr(a), * tb = (Tuple*)v_ptr(b);
+          na = ta->len; nb = tb->len; pa = ta->items; pb = tb->items;
+        }
+        uint32_t mn = na < nb ? na : nb;
+        for (uint32_t i = 0; i < mn; i++) {
+          if (!pyl_eq(vm, pa[i], pb[i])) return pyl_cmp(vm, pa[i], pb[i]);
+        }
+        return na < nb ? -1 : na > nb ? 1 : 0;
+      }
+      case T_INSTANCE: {
+        Instance* in = (Instance*)v_ptr(a);
+        Value lt = type_find_attr(vm, in->type, pyl_str_c(vm, "__lt__"));
+        if (v_is_ptr(lt) && v_ptr(lt)->tt == T_FUNCTION) {
+          Value args[2] = {a, b};
+          if (v_truthy_raw(pyl_call(vm, lt, args, 2))) return -1;
+          Value gt = type_find_attr(vm, in->type, pyl_str_c(vm, "__gt__"));
+          if (v_is_ptr(gt) && v_ptr(gt)->tt == T_FUNCTION) {
+            if (v_truthy_raw(pyl_call(vm, gt, args, 2))) return 1;
+          }
+          return 0;
+        }
+        break;
+      }
+      default: break;
+    }
+  }
+  pyl_error(vm, EXC_TYPE, "'<' not supported between instances of '%s' and '%s'",
+            pyl_type_name(vm, a), pyl_type_name(vm, b));
+}
+
+// ---------------- 类型名 ----------------
+static PrimKind prim_kind(VM& vm, Value v) {
+  (void)vm;
+  if (v == VAL_NONE) return PK_NONE;
+  if (v_is_bool(v)) return PK_BOOL;
+  if (v_is_int(v)) return PK_INT;
+  if (v_is_double(v)) return PK_FLOAT;
+  if (!v_is_ptr(v)) return PK_NONE;
+  switch (v_ptr(v)->tt) {
+    case T_STR: return PK_STR;
+    case T_LIST: return PK_LIST;
+    case T_DICT: return PK_DICT;
+    case T_TUPLE: return PK_TUPLE;
+    case T_RANGE: return PK_RANGE;
+    case T_INT64: return PK_INT;
+    case T_FUNCTION: return PK_FUNCTION;
+    case T_NATIVE: return PK_NATIVEFN;
+    case T_BOUND: return PK_BOUND;
+    case T_COROUTINE: return PK_GENERATOR;
+    case T_TYPE: return PK_TYPE;
+    case T_MODULE: return PK_MODULE;
+    case T_ITER: return PK_ITER;
+    default: return PK_NONE;
+  }
+}
+PrimKind pyl_prim_kind(VM& vm, Value v) { return prim_kind(vm, v); }
+
+const char* pyl_type_name(VM& vm, Value v) {
+  if (!v_is_ptr(v)) {
+    PrimKind k = prim_kind(vm, v);
+    switch (k) {
+      case PK_NONE: return "NoneType";
+      case PK_BOOL: return "bool";
+      case PK_INT: return "int";
+      case PK_FLOAT: return "float";
+      default: return "?";
+    }
+  }
+  GCObject* o = v_ptr(v);
+  char* buf = vm.scratch[vm.scratch_i];
+  vm.scratch_i ^= 1;
+  switch (o->tt) {
+    case T_STR: return "str";
+    case T_LIST: return "list";
+    case T_DICT: return "dict";
+    case T_TUPLE: return "tuple";
+    case T_RANGE: return "range";
+    case T_INT64: return "int";
+    case T_FUNCTION: return "function";
+    case T_NATIVE: return "builtin_function_or_method";
+    case T_BOUND: return "builtin_function_or_method";
+    case T_COROUTINE: return "generator";
+    case T_TYPE: return ((Type*)o)->name ? ((Type*)o)->name->data : "type";
+    case T_MODULE: {
+      Module* m = (Module*)o;
+      snprintf(buf, 96, "module '%s'", m->name ? m->name->data : "?");
+      return buf;
+    }
+    case T_INSTANCE: {
+      Instance* in = (Instance*)o;
+      snprintf(buf, 96, "%s", in->type && in->type->name ? in->type->name->data : "object");
+      return buf;
+    }
+    case T_ITER: return "iterator";
+    case T_WRAPPER: return "property";
+    case T_SLICE: return "slice";
+    default: return "object";
+  }
+}
+
+// ---------------- 类属性查找 ----------------
+Value type_find_attr(VM& vm, Type* t, Str* name) {
+  for (uint32_t i = 0; i < t->nmro; i++) {
+    Dict* d = t->mro[i]->dict;
+    if (!d) continue;
+    Value out;
+    if (dict_get(vm, d, v_ptrv(name), &out)) return out;
+  }
+  return VAL_UNDEF;
+}
+
+// ---------------- 属性协议 ----------------
+static Value bind_method(VM& vm, Value self, Value func) {
+  Bound* b = (Bound*)gc_alloc(vm, T_BOUND, sizeof(Bound));
+  b->self = self; b->func = func;
+  return v_ptrv(b);
+}
+
+Value pyl_getattr(VM& vm, Value obj, Str* name) {
+  if (v_is_ptr(obj)) {
+    GCObject* o = v_ptr(obj);
+    if (o->tt == T_INSTANCE) {
+      Instance* in = (Instance*)o;
+      Value cv = type_find_attr(vm, in->type, name);
+      if (cv != VAL_UNDEF) {
+        if (v_is_ptr(cv) && v_ptr(cv)->tt == T_WRAPPER) {
+          Wrapper* w = (Wrapper*)v_ptr(cv);
+          if (w->kind == W_PROPERTY) {
+            if (w->a == VAL_NONE) pyl_error(vm, EXC_ATTRIBUTE, "unreadable attribute '%s'", name->data);
+            Value args[1] = {obj};
+            return pyl_call(vm, w->a, args, 1);
+          }
+          if (w->kind == W_CLASSMETHOD) return bind_method(vm, v_ptrv(in->type), w->a);
+          return w->a;  // staticmethod
+        }
+        if (v_is_ptr(cv) && v_ptr(cv)->tt == T_FUNCTION) return bind_method(vm, obj, cv);
+        return cv;
+      }
+      if (in->attrs) {
+        Value out;
+        if (dict_get(vm, in->attrs, v_ptrv(name), &out)) return out;
+      }
+      Value ga = type_find_attr(vm, in->type, pyl_str_c(vm, "__getattr__"));
+      if (ga != VAL_UNDEF) {
+        Value args[1] = {v_ptrv(name)};
+        return pyl_call(vm, ga, args, 1);
+      }
+#ifdef PYL_VM_TRACE
+      {
+        char tb[160];
+        int tn = snprintf(tb, sizeof(tb),
+                          "[attr] miss: gc#%u inst=%p type=%p(%s) dict=%p elive=%u name=%s\n",
+                          vm.gc.minor_count, (void*)in, (void*)in->type,
+                          in->type && in->type->name ? in->type->name->data : "?",
+                          (void*)in->type->dict,
+                          in->type->dict ? in->type->dict->elive : 0u, name->data);
+        if (tn > 0) _write(2, tb, (unsigned)tn);
+      }
+#endif
+      pyl_error(vm, EXC_ATTRIBUTE, "'%s' object has no attribute '%s'",
+                pyl_type_name(vm, obj), name->data);
+    }
+    if (o->tt == T_TYPE) {
+      Type* t = (Type*)o;
+      if (name == pyl_str_c(vm, "__name__") || str_eq(name, pyl_str_c(vm, "__name__"))) {
+        if (t->name) return v_ptrv(t->name);
+      }
+      Value cv = type_find_attr(vm, t, name);
+      if (cv != VAL_UNDEF) {
+        if (v_is_ptr(cv) && v_ptr(cv)->tt == T_WRAPPER) {
+          Wrapper* w = (Wrapper*)v_ptr(cv);
+          if (w->kind == W_CLASSMETHOD) return bind_method(vm, obj, w->a);
+          if (w->kind == W_STATICMETHOD) return w->a;
+          return cv;  // property 对象本身
+        }
+        return cv;
+      }
+      pyl_error(vm, EXC_ATTRIBUTE, "type object '%s' has no attribute '%s'",
+                t->name ? t->name->data : "?", name->data);
+    }
+    if (o->tt == T_MODULE) {
+      Module* m = (Module*)o;
+      Value out;
+      if (m->globals && dict_get(vm, m->globals, v_ptrv(name), &out)) return out;
+      pyl_error(vm, EXC_ATTRIBUTE, "module '%s' has no attribute '%s'",
+                m->name ? m->name->data : "?", name->data);
+    }
+  }
+  // 原生类型方法表
+  PrimKind k = prim_kind(vm, obj);
+  if (vm.method_tables[k]) {
+    Value out;
+    if (dict_get(vm, vm.method_tables[k], v_ptrv(name), &out)) return bind_method(vm, obj, out);
+  }
+  pyl_error(vm, EXC_ATTRIBUTE, "'%s' object has no attribute '%s'",
+            pyl_type_name(vm, obj), name->data);
+}
+
+void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
+  if (v_is_ptr(obj)) {
+    GCObject* o = v_ptr(obj);
+    if (o->tt == T_INSTANCE) {
+      Instance* in = (Instance*)o;
+      Value cv = type_find_attr(vm, in->type, name);
+      if (v_is_ptr(cv) && v_ptr(cv)->tt == T_WRAPPER && ((Wrapper*)v_ptr(cv))->kind == W_PROPERTY) {
+        Wrapper* w = (Wrapper*)v_ptr(cv);
+        if (w->b == VAL_NONE) pyl_error(vm, EXC_ATTRIBUTE, "attribute '%s' has no setter", name->data);
+        Value args[2] = {obj, v};
+        pyl_call(vm, w->b, args, 2);
+        return;
+      }
+      if (!in->attrs) in->attrs = pyl_new_dict(vm);
+      dict_set(vm, in->attrs, v_ptrv(name), v);
+      return;
+    }
+    if (o->tt == T_MODULE) {
+      Module* m = (Module*)o;
+      if (!m->globals) m->globals = pyl_new_dict(vm);
+      dict_set(vm, m->globals, v_ptrv(name), v);
+      return;
+    }
+    if (o->tt == T_TYPE) {
+      Type* t = (Type*)o;
+      if (!t->dict) t->dict = pyl_new_dict(vm);
+      dict_set(vm, t->dict, v_ptrv(name), v);
+      return;
+    }
+  }
+  pyl_error(vm, EXC_ATTRIBUTE, "'%s' object has no attribute '%s'",
+            pyl_type_name(vm, obj), name->data);
+}
+
+// ---------------- 切片规约 ----------------
+static void slice_bounds(VM& vm, int64_t len, Slice* s, int64_t* out_lo, int64_t* out_hi, int64_t* out_st) {
+  int64_t step = (s->flags & 4) ? s->st : 1;
+  if (step == 0) pyl_error(vm, EXC_VALUE, "slice step cannot be zero");
+  int64_t lo, hi;
+  if (s->flags & 1) { lo = s->lo; if (lo < 0) lo += len; } else lo = (step > 0) ? 0 : len - 1;
+  if (s->flags & 2) { hi = s->hi; if (hi < 0) hi += len; } else hi = (step > 0) ? len : -1;
+  if (step > 0) {
+    if (lo < 0) lo = 0;
+    if (lo > len) lo = len;
+    if (hi < 0) hi = 0;
+    if (hi > len) hi = len;
+  } else {
+    if (lo < -1) lo = -1;
+    if (lo > len - 1) lo = len - 1;
+    if (hi < -1) hi = -1;
+    if (hi > len - 1) hi = len - 1;
+  }
+  *out_lo = lo; *out_hi = hi; *out_st = step;
+}
+
+static Value slice_container(VM& vm, Value obj, Slice* sl) {
+  if (v_is_ptr(obj) && v_ptr(obj)->tt == T_STR) {
+    Str* s = (Str*)v_ptr(obj);
+    uint32_t cplen = str_cplen(s);
+    int64_t lo, hi, st;
+    slice_bounds(vm, (int64_t)cplen, sl, &lo, &hi, &st);
+    // 码点偏移表（按步长方向遍历）
+    const char** offs = (const char**)alloca((cplen ? cplen : 1) * sizeof(const char*));
+    uint32_t* advs = (uint32_t*)alloca((cplen ? cplen : 1) * sizeof(uint32_t));
+    const char* p = s->data, * e = s->data + s->len;
+    for (uint32_t i = 0; i < cplen; i++) {
+      offs[i] = p;
+      uint32_t adv;
+      utf8_decode(p, e, &adv);
+      advs[i] = adv;
+      p += adv;
+    }
+    StrBuf sb;
+    sb.init();
+    for (int64_t i = lo; (st > 0) ? i < hi : i > hi; i += st) {
+      if (i < 0 || i >= (int64_t)cplen) break;
+      sb.put(vm, offs[i], advs[i]);
+    }
+    return v_ptrv(sb.finish(vm, false));
+  }
+  Value* items; uint32_t n;
+  if (v_is_ptr(obj) && v_ptr(obj)->tt == T_LIST) {
+    List* l = (List*)v_ptr(obj); items = l->items; n = l->size;
+  } else if (v_is_ptr(obj) && v_ptr(obj)->tt == T_TUPLE) {
+    Tuple* t = (Tuple*)v_ptr(obj); items = t->items; n = t->len;
+  } else {
+    pyl_error(vm, EXC_TYPE, "'%s' object is not sliceable", pyl_type_name(vm, obj));
+  }
+  int64_t lo, hi, st;
+  slice_bounds(vm, (int64_t)n, sl, &lo, &hi, &st);
+  List* out = pyl_new_list(vm);
+  for (int64_t i = lo; (st > 0) ? i < hi : i > hi; i += st) {
+    if (i < 0 || i >= (int64_t)n) break;
+    list_push(vm, out, items[i]);
+  }
+  if (v_is_ptr(obj) && v_ptr(obj)->tt == T_TUPLE) return v_ptrv(pyl_new_tuple(vm, out->items, out->size));
+  return v_ptrv(out);
+}
+
+// ---------------- 下标协议 ----------------
+Value pyl_getitem(VM& vm, Value obj, Value key) {
+  int64_t idx;
+  if (v_is_ptr(obj)) {
+    GCObject* o = v_ptr(obj);
+    switch (o->tt) {
+      case T_LIST: {
+        List* l = (List*)o;
+        if (v_as_int64(vm, key, &idx)) {
+          if (idx < 0) idx += l->size;
+          if (idx < 0 || idx >= (int64_t)l->size)
+            pyl_error(vm, EXC_INDEX, "list index out of range");
+          return l->items[idx];
+        }
+        if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE)
+          return slice_container(vm, obj, (Slice*)v_ptr(key));
+        pyl_error(vm, EXC_TYPE, "list indices must be integers or slices, not %s", pyl_type_name(vm, key));
+      }
+      case T_TUPLE: {
+        Tuple* t = (Tuple*)o;
+        if (v_as_int64(vm, key, &idx)) {
+          if (idx < 0) idx += t->len;
+          if (idx < 0 || idx >= (int64_t)t->len)
+            pyl_error(vm, EXC_INDEX, "tuple index out of range");
+          return t->items[idx];
+        }
+        if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE)
+          return slice_container(vm, obj, (Slice*)v_ptr(key));
+        pyl_error(vm, EXC_TYPE, "tuple indices must be integers or slices, not %s", pyl_type_name(vm, key));
+      }
+      case T_DICT: {
+        Value out;
+        if (dict_get(vm, (Dict*)o, key, &out)) return out;
+        Str* r = pyl_repr(vm, key);
+        pyl_error(vm, EXC_KEY, "%s", r->data);
+      }
+      case T_STR: {
+        Str* s = (Str*)o;
+        if (v_as_int64(vm, key, &idx)) {
+          uint32_t cplen = str_cplen(s);
+          if (idx < 0) idx += cplen;
+          if (idx < 0 || idx >= (int64_t)cplen)
+            pyl_error(vm, EXC_INDEX, "string index out of range");
+          const char* p = s->data, * e = s->data + s->len;
+          int64_t i = 0;
+          while (p < e) {
+            uint32_t adv; utf8_decode(p, e, &adv);
+            if (i == idx) return v_ptrv(pyl_str_new(vm, p, adv, false));
+            p += adv; i++;
+          }
+          pyl_error(vm, EXC_INDEX, "string index out of range");
+        }
+        if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE)
+          return slice_container(vm, obj, (Slice*)v_ptr(key));
+        pyl_error(vm, EXC_TYPE, "string indices must be integers, not %s", pyl_type_name(vm, key));
+      }
+      case T_RANGE: {
+        Range* r = (Range*)o;
+        if (v_as_int64(vm, key, &idx)) {
+          uint64_t cnt = range_count(r);
+          if (idx < 0) idx += (int64_t)cnt;
+          if (idx < 0 || idx >= (int64_t)cnt)
+            pyl_error(vm, EXC_INDEX, "range object index out of range");
+          return pyl_int(vm, r->start + idx * r->step);
+        }
+        pyl_error(vm, EXC_TYPE, "range indices must be integers, not %s", pyl_type_name(vm, key));
+      }
+      case T_INSTANCE: {
+        Instance* in = (Instance*)o;
+        Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__getitem__"));
+        if (f == VAL_UNDEF)
+          pyl_error(vm, EXC_TYPE, "'%s' object is not subscriptable", pyl_type_name(vm, obj));
+        Value args[2] = {obj, key};
+        return pyl_call(vm, f, args, 2);
+      }
+      default:
+        pyl_error(vm, EXC_TYPE, "'%s' object is not subscriptable", pyl_type_name(vm, obj));
+    }
+  }
+  pyl_error(vm, EXC_TYPE, "'%s' object is not subscriptable", pyl_type_name(vm, obj));
+}
+
+void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
+  if (v_is_ptr(obj)) {
+    GCObject* o = v_ptr(obj);
+    int64_t idx;
+    if (o->tt == T_LIST) {
+      List* l = (List*)o;
+      if (v_as_int64(vm, key, &idx)) {
+        if (idx < 0) idx += l->size;
+        if (idx < 0 || idx >= (int64_t)l->size)
+          pyl_error(vm, EXC_INDEX, "list assignment index out of range");
+        l->items[idx] = v;
+        gc_barrier(vm, o, v);
+        return;
+      }
+      pyl_error(vm, EXC_TYPE, "list indices must be integers, not %s", pyl_type_name(vm, key));
+    }
+    if (o->tt == T_DICT) {
+      dict_set(vm, (Dict*)o, key, v);
+      return;
+    }
+    if (o->tt == T_INSTANCE) {
+      Instance* in = (Instance*)o;
+      Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__setitem__"));
+      if (f == VAL_UNDEF)
+        pyl_error(vm, EXC_TYPE, "'%s' object does not support item assignment", pyl_type_name(vm, obj));
+      Value args[3] = {obj, key, v};
+      pyl_call(vm, f, args, 3);
+      return;
+    }
+  }
+  pyl_error(vm, EXC_TYPE, "'%s' object does not support item assignment", pyl_type_name(vm, obj));
+}
+
+void pyl_delitem(VM& vm, Value obj, Value key) {
+  if (v_is_ptr(obj)) {
+    GCObject* o = v_ptr(obj);
+    if (o->tt == T_LIST) {
+      List* l = (List*)o;
+      int64_t idx;
+      if (v_as_int64(vm, key, &idx)) {
+        if (idx < 0) idx += l->size;
+        if (idx < 0 || idx >= (int64_t)l->size)
+          pyl_error(vm, EXC_INDEX, "list assignment index out of range");
+        memmove(l->items + idx, l->items + idx + 1, (l->size - (uint32_t)idx - 1) * sizeof(Value));
+        l->size--;
+        return;
+      }
+      pyl_error(vm, EXC_TYPE, "list indices must be integers, not %s", pyl_type_name(vm, key));
+    }
+    if (o->tt == T_DICT) {
+      if (dict_del(vm, (Dict*)o, key)) return;
+      Str* r = pyl_repr(vm, key);
+      pyl_error(vm, EXC_KEY, "%s", r->data);
+    }
+    if (o->tt == T_INSTANCE) {
+      Instance* in = (Instance*)o;
+      Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__delitem__"));
+      if (f != VAL_UNDEF) {
+        Value args[2] = {obj, key};
+        pyl_call(vm, f, args, 2);
+        return;
+      }
+    }
+  }
+  pyl_error(vm, EXC_TYPE, "'%s' object doesn't support item deletion", pyl_type_name(vm, obj));
+}
+
+// ---------------- truthy / len / contains ----------------
+bool pyl_truthy(VM& vm, Value v) {
+  if (!v_is_ptr(v)) return v_truthy_raw(v);
+  GCObject* o = v_ptr(v);
+  switch (o->tt) {
+    case T_LIST: return ((List*)o)->size != 0;
+    case T_DICT: return ((Dict*)o)->elive != 0;
+    case T_TUPLE: return ((Tuple*)o)->len != 0;
+    case T_STR: return ((Str*)o)->len != 0;
+    case T_INSTANCE: {
+      Instance* in = (Instance*)o;
+      Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__bool__"));
+      if (f != VAL_UNDEF) {
+        Value r = pyl_call(vm, f, &v, 1);
+        return v_truthy_raw(r);
+      }
+      f = type_find_attr(vm, in->type, pyl_str_c(vm, "__len__"));
+      if (f != VAL_UNDEF) {
+        Value r = pyl_call(vm, f, &v, 1);
+        int64_t n;
+        if (v_as_int64(vm, r, &n)) return n != 0;
+        return true;
+      }
+      return true;
+    }
+    default: return true;
+  }
+}
+
+uint64_t pyl_len(VM& vm, Value v) {
+  if (v_is_ptr(v)) {
+    GCObject* o = v_ptr(v);
+    switch (o->tt) {
+      case T_STR: return str_cplen((Str*)o);
+      case T_LIST: return ((List*)o)->size;
+      case T_DICT: return ((Dict*)o)->elive;
+      case T_TUPLE: return ((Tuple*)o)->len;
+      case T_RANGE: return range_count((Range*)o);
+      case T_INSTANCE: {
+        Instance* in = (Instance*)o;
+        Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__len__"));
+        if (f != VAL_UNDEF) {
+          Value r = pyl_call(vm, f, &v, 1);
+          int64_t n;
+          if (v_as_int64(vm, r, &n)) return (uint64_t)n;
+        }
+        break;
+      }
+      default: break;
+    }
+  }
+  pyl_error(vm, EXC_TYPE, "object of type '%s' has no len()", pyl_type_name(vm, v));
+}
+
+bool pyl_contains(VM& vm, Value item, Value container) {
+  if (v_is_ptr(container)) {
+    GCObject* o = v_ptr(container);
+    switch (o->tt) {
+      case T_DICT: {
+        Value out;
+        return dict_get(vm, (Dict*)o, item, &out);
+      }
+      case T_LIST: {
+        List* l = (List*)o;
+        for (uint32_t i = 0; i < l->size; i++)
+          if (pyl_eq(vm, l->items[i], item)) return true;
+        return false;
+      }
+      case T_TUPLE: {
+        Tuple* t = (Tuple*)o;
+        for (uint32_t i = 0; i < t->len; i++)
+          if (pyl_eq(vm, t->items[i], item)) return true;
+        return false;
+      }
+      case T_STR: {
+        if (!(v_is_ptr(item) && v_ptr(item)->tt == T_STR))
+          pyl_error(vm, EXC_TYPE, "'in <string>' requires string as left operand, not %s", pyl_type_name(vm, item));
+        Str* hay = (Str*)o, * ne = (Str*)v_ptr(item);
+        if (ne->len == 0) return true;
+        if (ne->len > hay->len) return false;
+        // Windows 无 memmem：朴素搜索（短模式，可接受）
+        for (uint32_t i = 0; i + ne->len <= hay->len; i++)
+          if (hay->data[i] == ne->data[0] && memcmp(hay->data + i, ne->data, ne->len) == 0) return true;
+        return false;
+      }
+      case T_RANGE: {
+        Range* r = (Range*)o;
+        int64_t i;
+        if (!v_as_int64(vm, item, &i))
+          pyl_error(vm, EXC_TYPE, "'in <range>' requires integer as left operand, not %s", pyl_type_name(vm, item));
+        if (r->step > 0) {
+          if (i < r->start || i >= r->stop) return false;
+          return (i - r->start) % r->step == 0;
+        }
+        if (i > r->start || i <= r->stop) return false;
+        return (r->start - i) % (-r->step) == 0;
+      }
+      case T_INSTANCE: {
+        Instance* in = (Instance*)o;
+        Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__contains__"));
+        if (f != VAL_UNDEF) {
+          Value args[2] = {container, item};
+          return v_truthy_raw(pyl_call(vm, f, args, 2));
+        }
+        break;  // 回退到迭代
+      }
+      default: break;
+    }
+  }
+  // 回退：迭代逐个比较
+  Value it = pyl_getiter(vm, container);
+  Value out;
+  while (pyl_iternext(vm, it, &out))
+    if (pyl_eq(vm, out, item)) return true;
+  return false;
+}
+
+// ---------------- 迭代协议 ----------------
+Value pyl_getiter(VM& vm, Value v) {
+  if (v_is_ptr(v)) {
+    GCObject* o = v_ptr(v);
+    switch (o->tt) {
+      case T_LIST: case T_TUPLE: case T_DICT: case T_STR: case T_RANGE: case T_ITER: {
+        Iter* it = (Iter*)gc_alloc(vm, T_ITER, sizeof(Iter));
+        it->src = v; it->pos = 0;
+        it->gen = (o->tt == T_DICT) ? ((Dict*)o)->gen : 0;
+        return v_ptrv(it);
+      }
+      case T_COROUTINE: return v;  // 生成器即迭代器
+      case T_INSTANCE: {
+        Instance* in = (Instance*)o;
+        Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__iter__"));
+        if (f != VAL_UNDEF) {
+          Value r = pyl_call(vm, f, &v, 1);
+          if (v_is_ptr(r) && (v_ptr(r)->tt == T_ITER || v_ptr(r)->tt == T_COROUTINE ||
+              (v_ptr(r)->tt == T_INSTANCE))) return r;
+          pyl_error(vm, EXC_TYPE, "__iter__ returned non-iterator of type '%s'", pyl_type_name(vm, r));
+        }
+        // 无 __iter__ 但有 __next__：自身即迭代器（宽松处理）
+        Value n = type_find_attr(vm, in->type, pyl_str_c(vm, "__next__"));
+        if (n != VAL_UNDEF) return v;
+        break;
+      }
+      default: break;
+    }
+  }
+  pyl_error(vm, EXC_TYPE, "'%s' object is not iterable", pyl_type_name(vm, v));
+}
+
+// 内建迭代器前进（list/tuple/str/dict/range）
+static bool iter_builtin_next(VM& vm, Iter* it, Value* out) {
+  if (!v_is_ptr(it->src)) return false;
+  GCObject* o = v_ptr(it->src);
+  switch (o->tt) {
+    case T_LIST: {
+      List* l = (List*)o;
+      if (it->pos >= (int64_t)l->size) return false;
+      *out = l->items[it->pos++];
+      return true;
+    }
+    case T_TUPLE: {
+      Tuple* t = (Tuple*)o;
+      if (it->pos >= (int64_t)t->len) return false;
+      *out = t->items[it->pos++];
+      return true;
+    }
+    case T_STR: {
+      Str* s = (Str*)o;
+      if (it->pos >= (int64_t)s->len) return false;
+      const char* p = s->data + it->pos, * e = s->data + s->len;
+      uint32_t adv;
+      utf8_decode(p, e, &adv);
+      *out = v_ptrv(pyl_str_new(vm, p, adv, false));
+      it->pos += adv;
+      return true;
+    }
+    case T_DICT: {
+      Dict* d = (Dict*)o;
+      if (d->gen != it->gen)
+        pyl_error(vm, EXC_RUNTIME, "dictionary changed size during iteration");
+      while (it->pos < (int64_t)d->esize) {
+        Entry& e = d->entries[it->pos++];
+        if (e.k != VAL_UNDEF) { *out = e.k; return true; }
+      }
+      return false;
+    }
+    case T_RANGE: {
+      Range* r = (Range*)o;
+      if (r->step > 0 ? it->pos >= r->stop : it->pos <= r->stop) return false;
+      *out = pyl_int(vm, it->pos);
+      it->pos += r->step;
+      return true;
+    }
+    default: return false;
+  }
+}
+
+bool pyl_iternext(VM& vm, Value iter, Value* out) {
+  if (!v_is_ptr(iter)) pyl_error(vm, EXC_TYPE, "'%s' object is not an iterator", pyl_type_name(vm, iter));
+  GCObject* o = v_ptr(iter);
+  if (o->tt == T_ITER) return iter_builtin_next(vm, (Iter*)o, out);
+  if (o->tt == T_COROUTINE) {
+    Coroutine* co = (Coroutine*)o;
+    if (co->status == CO_DEAD) return false;
+    bool errored = false;
+    Value r = pyl_resume(vm, co, VAL_NONE, &errored);
+    if (errored) {
+      if (exc_is(vm, r, EXC_STOPITER)) return false;  // StopIteration → 耗尽
+      pyl_throw(vm, r);
+    }
+    if (co->status == CO_DEAD) return false;  // 正常 return → 耗尽
+    *out = r;
+    return true;
+  }
+  if (o->tt == T_INSTANCE) {
+    Instance* in = (Instance*)o;
+    Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__next__"));
+    if (f == VAL_UNDEF) pyl_error(vm, EXC_TYPE, "'%s' object is not an iterator", pyl_type_name(vm, iter));
+    Value r;
+    if (pyl_pcall(vm, f, &iter, 1, &r) == 0) { *out = r; return true; }
+    if (exc_is(vm, r, EXC_STOPITER)) return false;
+    pyl_throw(vm, r);
+  }
+  if (o->tt == T_STR || o->tt == T_LIST || o->tt == T_TUPLE || o->tt == T_DICT || o->tt == T_RANGE) {
+    // 可迭代对象本身重复迭代：每次从头（宽松；for 循环已由 GETITER 包裹）
+    Iter tmp;
+    tmp.h.tt = T_ITER;
+    tmp.src = iter; tmp.pos = 0;
+    return iter_builtin_next(vm, &tmp, out);
+  }
+  pyl_error(vm, EXC_TYPE, "'%s' object is not an iterator", pyl_type_name(vm, iter));
+}
+
+bool exc_is(VM& vm, Value exc, ExcKind kind) {
+  Type* t = vm.exc_types[kind];
+  if (!t || !v_is_ptr(exc) || v_ptr(exc)->tt != T_INSTANCE) return false;
+  Instance* in = (Instance*)v_ptr(exc);
+  for (uint32_t i = 0; i < in->type->nmro; i++)
+    if (in->type->mro[i] == t) return true;
+  return false;
+}
+
+}  // namespace pyl

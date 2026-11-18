@@ -1,0 +1,9 @@
+import mymod
+from mymod import double, Greeter
+
+print(mymod.CONST)
+print(double(21))
+g = Greeter('PyLua')
+print(g.greet())
+import mymod as m
+print(m.double(m.CONST) == 84)

@@ -1,0 +1,10 @@
+# bench_fib.pyl — 递归调用/算术基准
+def fib(n):
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+import time
+t0 = time.time()
+r = fib(32)
+t1 = time.time()
+print('fib(32) =', r, 'in', round(t1 - t0, 3), 's')

@@ -1,0 +1,54 @@
+# 050: 类 / 继承 / 魔术方法
+class Shape:
+    kind = 'shape'
+    def __init__(self, name):
+        self.name = name
+    def describe(self):
+        return self.kind + ':' + self.name
+    def area(self):
+        return 0
+class Circle(Shape):
+    def __init__(self, r):
+        self.name = 'circle'
+        self.r = r
+    def area(self):
+        return 3 * self.r * self.r
+c = Circle(2)
+print(c.describe(), c.area())
+print(isinstance(c, Circle), isinstance(c, Shape), issubclass(Circle, Shape))
+class Meter:
+    def __init__(self):
+        self.val = 0
+    def __add__(self, n):
+        self.val += n
+        return self
+    def __repr__(self):
+        return 'M' + str(self.val)
+m = Meter()
+print(m + 5 + 3, str(m))
+class D1:
+    def who(self):
+        return 'D1'
+class D2:
+    def who(self):
+        return 'D2'
+class MC(D1, D2):
+    pass
+print(MC().who())
+class Vec:
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+    def __eq__(self, o):
+        return self.x == o.x and self.y == o.y
+    def __len__(self):
+        return 2
+print(Vec(1, 2) == Vec(1, 2), Vec(1, 2) == Vec(3, 4), len(Vec(0, 0)))
+class Count:
+    calls = 0
+    def bump(self):
+        Count.calls += 1
+        return Count.calls
+a = Count()
+b = Count()
+print(a.bump(), b.bump(), Count.calls)

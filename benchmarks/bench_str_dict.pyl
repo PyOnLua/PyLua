@@ -1,0 +1,17 @@
+# bench_str_dict.pyl — 字符串拼接 + dict 压测
+import time
+t0 = time.time()
+total = 0
+for i in range(20000):
+    s = 'item-' + str(i)
+    d = {'k': i, 'v': s}
+    total += len(s) + d['k']
+t1 = time.time()
+print('str+dict 20k:', total, 'in', round(t1 - t0, 3), 's')
+t0 = time.time()
+acc = []
+for i in range(2000):
+    acc.append('x' + str(i))
+joined = '-'.join(acc)
+t1 = time.time()
+print('join 2k:', len(joined), 'in', round(t1 - t0, 3), 's')

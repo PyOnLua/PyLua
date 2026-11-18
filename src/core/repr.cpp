@@ -1,0 +1,155 @@
+// repr.cpp — repr()/str() 值字符串化（Python 风格）。
+
+#include "../pyl.h"
+
+namespace pyl {
+
+static Str* repr_impl(VM& vm, Value v, int depth);
+
+static Str* str_escape(VM& vm, Str* s) {
+  char q = '\'';
+  bool has_sq = false, has_dq = false;
+  for (uint32_t i = 0; i < s->len; i++) {
+    if (s->data[i] == '\'') has_sq = true;
+    if (s->data[i] == '"') has_dq = true;
+  }
+  if (has_sq && !has_dq) q = '"';
+  StrBuf sb;
+  sb.init();
+  sb.putc1(vm, q);
+  for (uint32_t i = 0; i < s->len; i++) {
+    unsigned char c = (unsigned char)s->data[i];
+    switch (c) {
+      case '\n': sb.put(vm, "\\n", 2); break;
+      case '\t': sb.put(vm, "\\t", 2); break;
+      case '\r': sb.put(vm, "\\r", 2); break;
+      case '\\': sb.put(vm, "\\\\", 2); break;
+      default:
+        if (c == (unsigned char)q) { sb.putc1(vm, '\\'); sb.putc1(vm, (char)c); }
+        else if (c < 0x20 || c == 0x7F) sb.printfmt(vm, "\\x%02x", c);
+        else sb.putc1(vm, (char)c);
+    }
+  }
+  sb.putc1(vm, q);
+  return sb.finish(vm, false);
+}
+
+static Str* repr_impl(VM& vm, Value v, int depth) {
+  if (depth > 20) return pyl_str_new(vm, "...", 3, false);
+  if (v == VAL_NONE) return pyl_str_new(vm, "None", 4, true);
+  if (v == VAL_TRUE) return pyl_str_new(vm, "True", 4, true);
+  if (v == VAL_FALSE) return pyl_str_new(vm, "False", 5, true);
+  if (v == VAL_UNDEF) return pyl_str_new(vm, "<undef>", 7, false);
+  if (v_is_int(v)) return int_to_str(vm, v_int(v));
+  if (v_is_double(v)) return dbl_repr(vm, v_dbl(v));
+  if (!v_is_ptr(v)) return pyl_str_new(vm, "?", 1, false);
+  GCObject* o = v_ptr(v);
+  switch (o->tt) {
+    case T_INT64: return int_to_str(vm, ((Int64*)o)->v);
+    case T_STR: return str_escape(vm, (Str*)o);
+    case T_LIST: {
+      List* l = (List*)o;
+      StrBuf sb;
+      sb.init();
+      sb.putc1(vm, '[');
+      for (uint32_t i = 0; i < l->size; i++) {
+        if (i) sb.put(vm, ", ", 2);
+        Str* s = repr_impl(vm, l->items[i], depth + 1);
+        sb.put(vm, s->data, s->len);
+      }
+      sb.putc1(vm, ']');
+      return sb.finish(vm, false);
+    }
+    case T_TUPLE: {
+      Tuple* t = (Tuple*)o;
+      StrBuf sb;
+      sb.init();
+      sb.putc1(vm, '(');
+      for (uint32_t i = 0; i < t->len; i++) {
+        if (i) sb.put(vm, ", ", 2);
+        Str* s = repr_impl(vm, t->items[i], depth + 1);
+        sb.put(vm, s->data, s->len);
+      }
+      if (t->len == 1) sb.putc1(vm, ',');
+      sb.putc1(vm, ')');
+      return sb.finish(vm, false);
+    }
+    case T_DICT: {
+      Dict* d = (Dict*)o;
+      StrBuf sb;
+      sb.init();
+      sb.putc1(vm, '{');
+      bool first = true;
+      for (uint32_t i = 0; i < d->esize; i++) {
+        if (d->entries[i].k == VAL_UNDEF) continue;
+        if (!first) sb.put(vm, ", ", 2);
+        first = false;
+        Str* k = repr_impl(vm, d->entries[i].k, depth + 1);
+        sb.put(vm, k->data, k->len);
+        sb.put(vm, ": ", 2);
+        Str* val = repr_impl(vm, d->entries[i].v, depth + 1);
+        sb.put(vm, val->data, val->len);
+      }
+      sb.putc1(vm, '}');
+      return sb.finish(vm, false);
+    }
+    case T_RANGE: {
+      Range* r = (Range*)o;
+      if (r->start == 0 && r->step == 1) return pyl_str_fmt(vm, "range(%lld)", (long long)r->stop);
+      if (r->step == 1) return pyl_str_fmt(vm, "range(%lld, %lld)", (long long)r->start, (long long)r->stop);
+      return pyl_str_fmt(vm, "range(%lld, %lld, %lld)", (long long)r->start, (long long)r->stop, (long long)r->step);
+    }
+    case T_SLICE: {
+      Slice* s = (Slice*)o;
+      return pyl_str_fmt(vm, "slice(%lld, %lld, %lld)", (long long)s->lo, (long long)s->hi, (long long)s->st);
+    }
+    case T_FUNCTION: {
+      Function* f = (Function*)o;
+      return pyl_str_fmt(vm, "<function %s at %p>", f->p->name ? f->p->name->data : "<lambda>", (void*)o);
+    }
+    case T_NATIVE: return pyl_str_fmt(vm, "<built-in function %s>", ((Native*)o)->name ? ((Native*)o)->name->data : "?");
+    case T_BOUND: {
+      Bound* b = (Bound*)o;
+      const char* inner = "<fn>";
+      if (v_is_ptr(b->func)) {
+        if (v_ptr(b->func)->tt == T_NATIVE) inner = ((Native*)v_ptr(b->func))->name ? ((Native*)v_ptr(b->func))->name->data : "?";
+        else if (v_ptr(b->func)->tt == T_FUNCTION) inner = ((Function*)v_ptr(b->func))->p->name ? ((Function*)v_ptr(b->func))->p->name->data : "<lambda>";
+      }
+      return pyl_str_fmt(vm, "<bound method %s>", inner);
+    }
+    case T_TYPE: return pyl_str_fmt(vm, "<class '%s'>", ((Type*)o)->name ? ((Type*)o)->name->data : "?");
+    case T_MODULE: return pyl_str_fmt(vm, "<module '%s'>", ((Module*)o)->name ? ((Module*)o)->name->data : "?");
+    case T_COROUTINE: return pyl_str_new(vm, "<generator object>", 19, false);
+    case T_ITER: return pyl_str_new(vm, "<iterator>", 10, false);
+    case T_WRAPPER: return pyl_str_new(vm, "<property>", 10, false);
+    case T_INSTANCE: {
+      Instance* in = (Instance*)o;
+      Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__repr__"));
+      if (f != VAL_UNDEF) {
+        Str* r = pyl_strvalue(vm, pyl_call(vm, f, &v, 1));
+        return r;
+      }
+      return pyl_str_fmt(vm, "<%s object at %p>", pyl_type_name(vm, v), (void*)o);
+    }
+    default: return pyl_str_new(vm, "<object>", 8, false);
+  }
+}
+
+Str* pyl_repr(VM& vm, Value v) { return repr_impl(vm, v, 0); }
+
+Str* pyl_strvalue(VM& vm, Value v) {
+  if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) return (Str*)v_ptr(v);
+  if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) {
+    Instance* in = (Instance*)v_ptr(v);
+    Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__str__"));
+    if (f == VAL_UNDEF) f = type_find_attr(vm, in->type, pyl_str_c(vm, "__repr__"));
+    if (f != VAL_UNDEF) {
+      Value r = pyl_call(vm, f, &v, 1);
+      if (v_is_ptr(r) && v_ptr(r)->tt == T_STR) return (Str*)v_ptr(r);
+      return pyl_strvalue(vm, r);
+    }
+  }
+  return repr_impl(vm, v, 0);
+}
+
+}  // namespace pyl

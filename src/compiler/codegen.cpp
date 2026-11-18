@@ -1,0 +1,1643 @@
+// codegen.cpp — AST → 寄存器字节码：两遍扫描（绑定名预收集，函数级作用域）、
+// LEGB/upvalue 捕获（class body 为捕获屏障）、零开销异常表、finally 内联复制、
+// 推导式/with/装饰器脱糖。寄存器分配：Lua 式水位法（locals 低寄存器，临时高水位）。
+
+#include "../pyl.h"
+#include "ast.h"
+#include "parser.h"
+#include <set>
+#include <algorithm>
+
+namespace pyl {
+
+struct CGError {
+  uint32_t line = 0;
+  std::string msg;
+};
+
+struct UpvalGen { Str* name; uint8_t instack; uint8_t idx; };
+struct LocalVar { Str* name; uint8_t reg; bool captured; };
+struct TryGen { uint32_t start, end, handler; uint8_t depth; };
+struct LoopCtx {
+  uint32_t cont_pc;
+  std::vector<uint32_t> break_pcs;
+};
+struct FinallyCtx {
+  Node* body = nullptr;   // finally 块（内联副本）
+  int with_local = -1;    // with：管理器所在隐藏局部寄存器（exit 调用）
+};
+
+// 寄存器水位：v 当前值，peak 历史高点（maxstack 依据——语句间复位不丢失高点）
+struct RegWater {
+  int v = 0, peak = 0;
+  operator int() const { return v; }
+  RegWater& operator=(int x) { v = x; if (x > peak) peak = x; return *this; }
+  int operator++(int) { int r = v++; if (v > peak) peak = v; return r; }
+};
+
+struct FnState {
+  VM& vm;
+  FnState* prev = nullptr;
+  std::vector<Instruction> code;
+  std::vector<uint32_t> lines;
+  std::vector<TryGen> tryb;
+  std::vector<Value> k;
+  std::vector<Proto*> protos;
+  std::vector<UpvalGen> upvals;   // env 固定 0 号
+  std::vector<LocalVar> locals;
+  std::set<Str*> bound;
+  std::set<Str*> global_decl, nonlocal_decl;
+  bool is_class_body = false;
+  Str* name = nullptr;
+  RegWater nregs;
+  uint32_t cur_line = 1;
+  uint32_t flags = 0;
+  std::vector<LoopCtx> loops;
+  std::vector<FinallyCtx> finallies;
+  // 延迟回填：循环嵌套于 try/with 内时，break 需跳过包裹语句的 finally 正常副本
+  std::vector<std::pair<uint32_t, int>> deferred_breaks;  // (jmp_pc, 压栈深度)
+  std::vector<int> exc_regs;      // 当前异常值寄存器栈（bare raise 用）
+  CGError* err = nullptr;
+  const char* chunkname = "";
+  Str* source = nullptr;
+
+  FnState(VM& v) : vm(v) {}
+
+  uint32_t emit(Instruction i) {
+    code.push_back(i);
+    lines.push_back(cur_line);
+    return (uint32_t)code.size() - 1;
+  }
+  uint32_t here() const { return (uint32_t)code.size(); }
+  int reg() {
+    if (nregs >= 250) { *err = {cur_line, "too many registers"}; return 249; }
+    return nregs++;
+  }
+  int kconst(Value v) {
+    for (uint32_t i = 0; i < k.size(); i++) {
+      if (v_is_ptr(v)) { if (k[i] == v) return (int)i; }
+      else if (k[i] == v) return (int)i;
+    }
+    if (k.size() >= 0x1FFFF) { *err = {cur_line, "too many constants"}; return 0; }
+    k.push_back(v);
+    return (int)k.size() - 1;
+  }
+  int kstr(Str* s) { return kconst(v_ptrv(s)); }
+  int kint(int64_t i) { return kconst(pyl_int(vm, i)); }
+  LocalVar* find_local(Str* name) {
+    for (int i = (int)locals.size() - 1; i >= 0; i--)
+      if (locals[i].name == name) return &locals[i];
+    return nullptr;
+  }
+  Str* intern_c(const char* s) { return pyl_str_c(vm, s); }
+};
+
+struct Codegen {
+  VM& vm;
+  NodeArena& arena;
+  const char* chunkname;
+  CGError err;
+  int compr_counter = 0;
+  int with_counter = 0;
+  int inline_depth = 0;  // finally 内联递归保护
+
+  Codegen(VM& v, NodeArena& ar, const char* name) : vm(v), arena(ar), chunkname(name) {}
+
+  // ============ 绑定名预扫描 ============
+  static void bind_name_into(Node* t, std::set<Str*>& bound, std::vector<Str*>& order) {
+    if (!t) return;
+    if (t->kind == NK_Name) {
+      if (!bound.count(t->str)) { bound.insert(t->str); order.push_back(t->str); }
+    } else if (t->kind == NK_TupleE || t->kind == NK_ListE) {
+      for (Node* k : t->kids) bind_name_into(k, bound, order);
+    }
+  }
+  void collect_bound(Node* n, std::set<Str*>& bound, std::set<Str*>& gdecl,
+                     std::set<Str*>& nldecl, std::vector<Str*>& order) {
+    if (!n) return;
+    auto bind_name = [&](Node* t) { bind_name_into(t, bound, order); };
+    switch (n->kind) {
+      case NK_Block:
+        for (Node* s : n->kids) collect_bound(s, bound, gdecl, nldecl, order);
+        return;
+      case NK_Assign:
+        for (Node* t : n->kids) bind_name(t);
+        collect_bound(n->a, bound, gdecl, nldecl, order);
+        return;
+      case NK_AugAssign:
+        bind_name(n->a);
+        collect_bound(n->b, bound, gdecl, nldecl, order);
+        return;
+      case NK_ExprStmt: case NK_Return: case NK_Assert: case NK_Raise:
+        collect_bound(n->a, bound, gdecl, nldecl, order);
+        collect_bound(n->b, bound, gdecl, nldecl, order);
+        return;
+      case NK_If:
+        collect_bound(n->a, bound, gdecl, nldecl, order);
+        for (Node* s : n->kids) collect_bound(s, bound, gdecl, nldecl, order);
+        collect_bound(n->c, bound, gdecl, nldecl, order);
+        return;
+      case NK_While:
+        collect_bound(n->a, bound, gdecl, nldecl, order);
+        for (Node* s : n->kids) collect_bound(s, bound, gdecl, nldecl, order);
+        collect_bound(n->c, bound, gdecl, nldecl, order);
+        return;
+      case NK_For:
+        bind_name(n->a);
+        collect_bound(n->b, bound, gdecl, nldecl, order);
+        for (Node* s : n->kids) collect_bound(s, bound, gdecl, nldecl, order);
+        collect_bound(n->c, bound, gdecl, nldecl, order);
+        return;
+      case NK_Def: case NK_Class:
+        if (!bound.count(n->str)) { bound.insert(n->str); order.push_back(n->str); }
+        return;  // 不进入嵌套作用域
+      case NK_Global:
+        for (Node* s : n->kids) gdecl.insert(s->str);
+        return;
+      case NK_Nonlocal:
+        for (Node* s : n->kids) nldecl.insert(s->str);
+        return;
+      case NK_Import:
+        for (Node* im : n->kids) {
+          Str* bindto = !im->names.empty() ? im->names[0] : im->str;
+          if (!bound.count(bindto)) { bound.insert(bindto); order.push_back(bindto); }
+        }
+        return;
+      case NK_ImportFrom:
+        if (n->star) return;
+        for (size_t i = 0; i + 1 < n->names.size(); i += 2) {
+          Str* bindto = n->names[i + 1] ? n->names[i + 1] : n->names[i];
+          if (!bound.count(bindto)) { bound.insert(bindto); order.push_back(bindto); }
+        }
+        return;
+      case NK_With:
+        for (Node* it : n->kids) {
+          collect_bound(it->a, bound, gdecl, nldecl, order);
+          if (it->str && !bound.count(it->str)) { bound.insert(it->str); order.push_back(it->str); }
+        }
+        if (n->c) collect_bound(n->c, bound, gdecl, nldecl, order);
+        return;
+      case NK_Try:
+        for (Node* s : n->kids) collect_bound(s, bound, gdecl, nldecl, order);
+        for (Node* h = n->a; h; h = h->d) {
+          if (h->str && !bound.count(h->str)) { bound.insert(h->str); order.push_back(h->str); }
+          for (Node* s : h->kids) collect_bound(s, bound, gdecl, nldecl, order);
+        }
+        if (n->c) collect_bound(n->c, bound, gdecl, nldecl, order);
+        if (n->b) collect_bound(n->b, bound, gdecl, nldecl, order);
+        return;
+      case NK_Del:
+        bind_name(n->a);
+        return;
+      default:
+        return;
+    }
+  }
+
+  // ============ upvalue 捕获 ============
+  // fs = 捕获者。instack=1 仅出现在直接捕获父帧局部时（idx=父帧寄存器号）；
+  // 间接捕获为透传 {instack=0, idx=父 proto upval 槽位（含 env 偏移 +1）}。
+  int capture_upval(FnState* fs, Str* name) {
+    for (uint32_t i = 0; i < fs->upvals.size(); i++)
+      if (fs->upvals[i].name == name) return (int)i;
+    FnState* p = fs->prev;
+    if (!p || p->is_class_body) return -1;
+    LocalVar* lv = p->find_local(name);
+    if (lv) {
+      lv->captured = true;
+      fs->upvals.push_back({name, 1, lv->reg});
+      return (int)fs->upvals.size() - 1;
+    }
+    int ui = capture_upval(p, name);  // 父级以捕获者身份暴露 name
+    if (ui < 0) return -1;
+    fs->upvals.push_back({name, 0, (uint8_t)(ui + 1)});
+    return (int)fs->upvals.size() - 1;
+  }
+
+  struct Res { enum K { LOCAL, UPVAL, GLOBAL } k; int idx; };
+  Res resolve(FnState* fs, Str* name) {
+    if (fs->global_decl.count(name)) return {Res::GLOBAL, 0};
+    LocalVar* lv = fs->find_local(name);
+    if (lv) return {Res::LOCAL, lv->reg};
+    if (fs->prev) {
+      int ui = capture_upval(fs, name);
+      if (ui >= 0) return {Res::UPVAL, ui};
+    }
+    if (fs->nonlocal_decl.count(name))
+      *fs->err = {fs->cur_line, "no binding found for nonlocal declaration"};
+    return {Res::GLOBAL, 0};
+  }
+
+  // ============ 表达式 ============
+  int exp(FnState* fs, Node* e) {
+    if (!e) { *fs->err = {fs->cur_line, "internal: null expr"}; return 0; }
+    fs->cur_line = e->line;
+    switch (e->kind) {
+      case NK_Num: {
+        int dst = fs->reg();
+        if (e->op == 0) {
+          if (e->ival >= -65535 && e->ival <= 65535) fs->emit(mk_iAsBx(OP_LOADI, dst, (int32_t)e->ival));
+          else fs->emit(mk_iABx(OP_LOADK, dst, fs->kint(e->ival)));
+        } else {
+          fs->emit(mk_iABx(OP_LOADK, dst, fs->kconst(v_dblv(e->dval))));
+        }
+        return dst;
+      }
+      case NK_Str: {
+        int dst = fs->reg();
+        fs->emit(mk_iABx(OP_LOADK, dst, fs->kstr(e->str)));
+        return dst;
+      }
+      case NK_True: { int d = fs->reg(); fs->emit(mk_iABC(OP_LOADTRUE, d, 0, 0)); return d; }
+      case NK_False: { int d = fs->reg(); fs->emit(mk_iABC(OP_LOADFALSE, d, 0, 0)); return d; }
+      case NK_None: { int d = fs->reg(); fs->emit(mk_iABC(OP_LOADNIL, d, 0, 0)); return d; }
+      case NK_Name: {
+        Res r = resolve(fs, e->str);
+        int dst = fs->reg();
+        switch (r.k) {
+          case Res::LOCAL: fs->emit(mk_iABC(OP_MOVE, dst, r.idx, 0)); break;
+          case Res::UPVAL: fs->emit(mk_iABC(OP_GETUPVAL, dst, r.idx + 1, 0)); break;
+          case Res::GLOBAL: fs->emit(mk_iABx(OP_GETGLOBAL, dst, fs->kstr(e->str))); break;
+        }
+        return dst;
+      }
+      case NK_BinOp: {
+        if (e->op == P_AT) { *fs->err = {e->line, "'@' operator is not supported"}; return 0; }
+        int a = exp(fs, e->a);
+        if (err.msg.size()) return 0;
+        int b = exp(fs, e->b);
+        if (err.msg.size()) return 0;
+        fs->emit(mk_iABC(pop_to_op(e->op), a, a, b));
+        fs->nregs = b + 1;
+        return a;
+      }
+      case NK_UnaryOp: {
+        int a = exp(fs, e->a);
+        if (err.msg.size()) return 0;
+        if (e->op == P_PLUS) return a;
+        Op op = e->op == P_MINUS ? OP_NEG : e->op == P_BNOT ? OP_BNOT : OP_NOT;
+        fs->emit(mk_iABC(op, a, a, 0));
+        return a;
+      }
+      case NK_BoolOp: {
+        int r = exp(fs, e->a);
+        if (err.msg.size()) return 0;
+        int save = fs->nregs;
+        if (e->op == KW_AND) {
+          uint32_t j = fs->emit(mk_iAsBx(OP_JMPF, r, 0));
+          exp_to(fs, e->b, r);
+          if (err.msg.size()) return 0;
+          fs->code[j] = mk_iAsBx(OP_JMPF, r, (int32_t)(fs->here() - j - 1));
+        } else {
+          uint32_t j = fs->emit(mk_iAsBx(OP_JMPT, r, 0));
+          exp_to(fs, e->b, r);
+          if (err.msg.size()) return 0;
+          fs->code[j] = mk_iAsBx(OP_JMPT, r, (int32_t)(fs->here() - j - 1));
+        }
+        fs->nregs = save > r + 1 ? save : r + 1;
+        return r;
+      }
+      case NK_Compare: {
+        int left = exp(fs, e->a);
+        if (err.msg.size()) return 0;
+        if (e->ops.size() == 1) {
+          int dst = fs->reg();
+          int right = exp(fs, e->kids[0]);
+          if (err.msg.size()) return 0;
+          emit_cmp(fs, e->ops[0], dst, left, right);
+          fs->nregs = dst + 1;
+          return dst;
+        }
+        int dst = fs->reg();
+        std::vector<uint32_t> false_js;
+        for (size_t i = 0; i < e->ops.size(); i++) {
+          int right = exp(fs, e->kids[i]);
+          if (err.msg.size()) return 0;
+          int t = fs->reg();
+          emit_cmp(fs, e->ops[i], t, left, right);
+          if (i + 1 < e->ops.size()) {
+            false_js.push_back(fs->emit(mk_iAsBx(OP_JMPF, t, 0)));
+            left = right;
+            fs->nregs = t + 1;
+          } else {
+            fs->emit(mk_iABC(OP_MOVE, dst, t, 0));
+            uint32_t j2 = fs->emit(mk_iJ(OP_JMP, 0));
+            for (uint32_t fj : false_js)  // 只改偏移，保留原条件寄存器
+              fs->code[fj] = mk_iAsBx(OP_JMPF, i_a(fs->code[fj]), (int32_t)(fs->here() - fj - 1));
+            fs->emit(mk_iABC(OP_LOADFALSE, dst, 0, 0));
+            fs->code[j2] = mk_iJ(OP_JMP, (int32_t)(fs->here() - j2 - 1));
+          }
+        }
+        fs->nregs = dst + 1;
+        return dst;
+      }
+      case NK_Call:
+        return gen_call(fs, e);
+      case NK_Attribute: {
+        int obj = exp(fs, e->a);
+        if (err.msg.size()) return 0;
+        fs->emit(mk_iABC(OP_GETFIELD, obj, obj, fs->kstr(e->str)));
+        return obj;
+      }
+      case NK_Subscript: {
+        if (e->b->kind == NK_Slice) return gen_slice_sub(fs, e);
+        int obj = exp(fs, e->a);
+        if (err.msg.size()) return 0;
+        int key = exp(fs, e->b);
+        if (err.msg.size()) return 0;
+        fs->emit(mk_iABC(OP_GETTABLE, obj, obj, key));
+        fs->nregs = obj + 1;
+        return obj;
+      }
+      case NK_ListE: {
+        int dst = fs->reg();
+        return emit_seq(fs, e, dst, false);
+      }
+      case NK_TupleE: {
+        int dst = fs->reg();
+        return emit_seq(fs, e, dst, true);
+      }
+      case NK_DictE: {
+        int dst = fs->reg();
+        if (e->kids.size() > 127) { *fs->err = {e->line, "dict literal too long"}; return 0; }
+        fs->emit(mk_iABC(OP_NEWDICT, dst, 0, 0));
+        for (Node* pr : e->kids) {
+          exp_to(fs, pr->a, dst + 1);
+          if (err.msg.size()) return 0;
+          exp_to(fs, pr->b, dst + 2);
+          if (err.msg.size()) return 0;
+          fs->emit(mk_iABC(OP_DICT_INSERT, dst, dst + 1, dst + 2));
+          fs->nregs = dst + 3;
+        }
+        return dst;
+      }
+      case NK_Lambda:
+      case NK_Def:
+        return gen_def(fs, e, false);
+      case NK_Class:
+        return gen_class(fs, e, false);
+      case NK_IfExp: {
+        int c = exp(fs, e->a);
+        if (err.msg.size()) return 0;
+        int dst = fs->reg();
+        uint32_t jf = fs->emit(mk_iAsBx(OP_JMPF, c, 0));
+        exp_to(fs, e->b, dst);
+        if (err.msg.size()) return 0;
+        uint32_t jend = fs->emit(mk_iJ(OP_JMP, 0));
+        fs->code[jf] = mk_iAsBx(OP_JMPF, c, (int32_t)(fs->here() - jf - 1));
+        exp_to(fs, e->c, dst);
+        if (err.msg.size()) return 0;
+        fs->code[jend] = mk_iJ(OP_JMP, (int32_t)(fs->here() - jend - 1));
+        return dst;
+      }
+      case NK_Yield: {
+        fs->flags |= PF_GENERATOR;
+        int dst = fs->reg();
+        if (e->a) {
+          exp_to(fs, e->a, dst);
+          if (err.msg.size()) return 0;
+        } else {
+          fs->emit(mk_iABC(OP_LOADNIL, dst, 0, 0));
+        }
+        fs->emit(mk_iABC(OP_YIELD, dst, 0, 0));
+        fs->emit(mk_iABC(OP_RESUMEVAL, dst, 0, 0));
+        return dst;
+      }
+      case NK_Comp:
+        return gen_compr(fs, e);
+      case NK_FStr:
+        return gen_fstr(fs, e);
+      default:
+        *fs->err = {e->line, "internal: bad expr node"};
+        return 0;
+    }
+  }
+
+  void exp_to(FnState* fs, Node* e, int want) {
+    int r = exp(fs, e);
+    if (err.msg.size()) return;
+    if (r != want) fs->emit(mk_iABC(OP_MOVE, want, r, 0));
+    if (fs->nregs <= want) fs->nregs = want + 1;
+  }
+
+  static Op pop_to_op(int op) {
+    switch (op) {
+      case P_PLUS: return OP_ADD;
+      case P_MINUS: return OP_SUB;
+      case P_STAR: return OP_MUL;
+      case P_SLASH: return OP_DIV;
+      case P_DSLASH: return OP_IDIV;
+      case P_MOD: return OP_MOD;
+      case P_DSTAR: return OP_POW;
+      case P_BAND: return OP_BAND;
+      case P_BOR: return OP_BOR;
+      case P_BXOR: return OP_BXOR;
+      case P_SHL: return OP_SHL;
+      case P_SHR: return OP_SHR;
+      default: return OP_ADD;
+    }
+  }
+
+  void emit_cmp(FnState* fs, int op, int dst, int a, int b) {
+    Op o;
+    bool negate = false;
+    switch (op) {
+      case P_LT: o = OP_ISLT; break;
+      case P_GT: o = OP_ISGT; break;
+      case P_LE: o = OP_ISLE; break;
+      case P_GE: o = OP_ISGE; break;
+      case P_EQ: o = OP_ISEQ; break;
+      case P_NE: o = OP_ISNE; break;
+      case 100: o = OP_IN; break;                 // in
+      case 102: o = OP_IN; negate = true; break;  // not in
+      case 101: o = OP_ISID; break;               // is
+      case 103: o = OP_ISID; negate = true; break;
+      default: o = OP_ISEQ; break;
+    }
+    fs->emit(mk_iABC(o, dst, a, b));
+    if (negate) fs->emit(mk_iABC(OP_NOT, dst, dst, 0));
+  }
+
+  int emit_seq(FnState* fs, Node* e, int dst, bool is_tuple) {
+    if (e->kids.size() > 250) { *fs->err = {e->line, "literal too long"}; return 0; }
+    int save = fs->nregs;
+    for (size_t i = 0; i < e->kids.size(); i++) {
+      exp_to(fs, e->kids[i], dst + 1 + (int)i);
+      if (err.msg.size()) return 0;
+      fs->nregs = dst + 2 + (int)i;
+    }
+    fs->emit(is_tuple ? mk_iABC(OP_NEWTUPLE, dst, (int)e->kids.size(), 0)
+                      : mk_iABC(OP_NEWLIST, dst, (int)e->kids.size(), 0));
+    fs->nregs = save > dst + 1 ? save : dst + 1;
+    return dst;
+  }
+
+  int gen_slice_sub(FnState* fs, Node* e) {
+    int obj = exp(fs, e->a);
+    if (err.msg.size()) return 0;
+    Node* s = e->b;
+    int f = fs->reg();
+    fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("slice"))));
+    int base = f + 1;
+    for (int i = 0; i < 3; i++) {
+      Node* part = i == 0 ? s->a : i == 1 ? s->b : s->c;
+      if (part) {
+        exp_to(fs, part, base + i);
+        if (err.msg.size()) return 0;
+      } else {
+        fs->emit(mk_iABC(OP_LOADNIL, base + i, 0, 0));
+        fs->nregs = base + i + 1;
+      }
+    }
+    fs->emit(mk_iABC(OP_CALL, f, 4, 0));
+    fs->emit(mk_iABC(OP_GETTABLE, obj, obj, f));
+    fs->nregs = obj + 1;
+    return obj;
+  }
+
+  // ============ 调用 ============
+  int gen_call(FnState* fs, Node* e) {
+    bool has_star = false, has_dstar = false;
+    for (Node* a : e->kids) {
+      if (a->star && a->kind != NK_Comp) has_star = true;   // NK_Comp.star 是"生成器"标志，非 * 展开
+      if (a->dstar) has_dstar = true;
+    }
+    bool has_kw = !e->names.empty() || has_dstar;
+    int callee = exp(fs, e->a);
+    if (err.msg.size()) return 0;
+    if (!has_kw && !has_star && e->kids.size() <= 250) {
+      std::vector<int> ar;
+      for (Node* a : e->kids) {
+        ar.push_back(exp(fs, a));
+        if (err.msg.size()) return 0;
+      }
+      for (size_t i = 0; i < ar.size(); i++)
+        fs->emit(mk_iABC(OP_MOVE, callee + 1 + (int)i, ar[i], 0));
+      fs->nregs = callee + 1 + (int)ar.size();
+      fs->emit(mk_iABC(OP_CALL, callee, (int)ar.size() + 1, 0));
+      fs->nregs = callee + 1;
+      return callee;
+    }
+    // 慢路径：参数 List + kwargs Dict（关键字参数固定位于 kids 尾部 names.size() 个）
+    int lreg = fs->reg();
+    fs->emit(mk_iABC(OP_NEWLIST, lreg, 0, 0));
+    int kreg = 0;
+    bool kw_made = false;
+    size_t kw_offset = e->kids.size() - e->names.size();
+    size_t ki = 0;
+    for (size_t ai = 0; ai < e->kids.size(); ai++) {
+      Node* a = e->kids[ai];
+      if (a->star) {
+        int r = exp(fs, a);
+        if (err.msg.size()) return 0;
+        int f = fs->reg();
+        fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__extend"))));
+        fs->emit(mk_iABC(OP_MOVE, f + 1, lreg, 0));
+        fs->emit(mk_iABC(OP_MOVE, f + 2, r, 0));
+        fs->emit(mk_iABC(OP_CALL, f, 3, 0));
+        fs->nregs = f;
+      } else if (a->dstar) {
+        if (!kw_made) {
+          kreg = fs->reg();
+          fs->emit(mk_iABC(OP_NEWDICT, kreg, 0, 0));
+          kw_made = true;
+        }
+        int r = exp(fs, a);
+        if (err.msg.size()) return 0;
+        int f = fs->reg();
+        fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__merge"))));
+        fs->emit(mk_iABC(OP_MOVE, f + 1, kreg, 0));
+        fs->emit(mk_iABC(OP_MOVE, f + 2, r, 0));
+        fs->emit(mk_iABC(OP_CALL, f, 3, 0));
+        fs->nregs = f;
+      } else if (ai >= kw_offset) {
+        if (!kw_made) {
+          kreg = fs->reg();
+          fs->emit(mk_iABC(OP_NEWDICT, kreg, 0, 0));
+          kw_made = true;
+        }
+        // 键先就位并预留寄存器，再求值（防值覆盖键槽）
+        fs->emit(mk_iABx(OP_LOADK, kreg + 1, fs->kstr(e->names[ki])));
+        fs->nregs = kreg + 2;
+        int r = exp(fs, a);
+        if (err.msg.size()) return 0;
+        fs->emit(mk_iABC(OP_MOVE, kreg + 2, r, 0));
+        fs->emit(mk_iABC(OP_DICT_INSERT, kreg, kreg + 1, kreg + 2));
+        fs->nregs = kreg + 1;
+        ki++;
+      } else {
+        int r = exp(fs, a);
+        if (err.msg.size()) return 0;
+        fs->emit(mk_iABC(OP_LIST_APPEND, lreg, r, 0));
+      }
+    }
+    fs->emit(mk_iABC(OP_CALL_LIST, callee, lreg, kw_made ? kreg + 1 : 0));
+    fs->nregs = callee + 1;
+    return callee;
+  }
+
+  // ============ f-string ============
+  Node* parse_subexpr(const std::string& src, uint32_t line) {
+    Lexer lex(vm, src.data(), (uint32_t)src.size(), chunkname);
+    std::vector<Token> toks = lex.run();
+    if (lex.err.msg.size()) {
+      err = {line, "invalid f-string expression: " + lex.err.msg};
+      return nullptr;
+    }
+    static thread_local NodeArena sub_arena;
+    Parser ps(vm, std::move(toks), sub_arena, chunkname);
+    Node* n = ps.parse_expr();
+    if (ps.err.msg.size()) {
+      err = {line, "invalid f-string expression: " + ps.err.msg};
+      return nullptr;
+    }
+    return n;
+  }
+
+  int gen_fstr(FnState* fs, Node* e) {
+    int dst = fs->reg();
+    int start = dst + 1;
+    int cnt = 0;
+    for (FStrPart& part : e->fparts) {
+      if (part.lit && part.lit->len) {
+        fs->emit(mk_iABx(OP_LOADK, start + cnt, fs->kstr(part.lit)));
+        fs->nregs = start + cnt + 1;  // 占位后推进水位，防表达式求值覆盖
+        cnt++;
+      }
+      if (part.expr.size()) {
+        Node* sub = parse_subexpr(part.expr, e->line);
+        if (!sub) return 0;
+        int v = exp(fs, sub);
+        if (err.msg.size()) return 0;
+        if (part.conv == 'r') {
+          int f = fs->reg();
+          fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("repr"))));
+          fs->emit(mk_iABC(OP_MOVE, f + 1, v, 0));
+          fs->emit(mk_iABC(OP_CALL, f, 2, 0));
+          v = f;
+          fs->nregs = f + 1;
+        } else if (part.conv == 's' || (part.conv == 0 && part.spec.empty())) {
+          // 无转换且无规格 → str()；有规格时直接 format(v, spec)（v 保持原类型）
+          int f = fs->reg();
+          fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("str"))));
+          fs->emit(mk_iABC(OP_MOVE, f + 1, v, 0));
+          fs->emit(mk_iABC(OP_CALL, f, 2, 0));
+          v = f;
+          fs->nregs = f + 1;
+        }
+        if (part.spec.size()) {
+          int f = fs->reg();
+          fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("format"))));
+          fs->emit(mk_iABC(OP_MOVE, f + 1, v, 0));
+          fs->emit(mk_iABx(OP_LOADK, f + 2, fs->kstr(pyl_str_new(vm, part.spec.data(), (uint32_t)part.spec.size(), false))));
+          fs->emit(mk_iABC(OP_CALL, f, 3, 0));
+          v = f;
+          fs->nregs = f + 1;
+        }
+        fs->emit(mk_iABC(OP_MOVE, start + cnt, v, 0));
+        cnt++;
+      }
+      if (cnt > 250) { *fs->err = {e->line, "f-string too long"}; return 0; }
+    }
+    if (cnt == 0) {
+      fs->emit(mk_iABx(OP_LOADK, dst, fs->kstr(fs->intern_c(""))));
+      return dst;
+    }
+    fs->emit(mk_iABC(OP_CONCAT, dst, start, start + cnt - 1));
+    fs->nregs = start + cnt;
+    return dst;
+  }
+
+  // ============ def / lambda ============
+  void scan_yield(Node* n, bool& found) {
+    if (!n || found) return;
+    if (n->kind == NK_Def || n->kind == NK_Class || n->kind == NK_Lambda) return;
+    if (n->kind == NK_Yield) { found = true; return; }
+    scan_yield(n->a, found);
+    scan_yield(n->b, found);
+    scan_yield(n->c, found);
+    scan_yield(n->d, found);
+    for (Node* k : n->kids) scan_yield(k, found);
+  }
+
+  Proto* finish_proto(FnState* fs, const char* name_c, int npos, Node* vararg, Node* kwarg,
+                      std::vector<Str*>& param_names) {
+    Proto* p = (Proto*)gc_alloc(fs->vm, T_PROTO, sizeof(Proto));
+    memset((char*)p + sizeof(GCObject), 0, sizeof(Proto) - sizeof(GCObject));
+    p->name = name_c ? pyl_str_c(fs->vm, name_c) : nullptr;
+    p->source = fs->source;
+    p->module_name = nullptr;
+    p->ncode = (uint32_t)fs->code.size();
+    p->code = (Instruction*)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->code.size() + 1) * sizeof(Instruction));
+    memcpy(p->code, fs->code.data(), fs->code.size() * sizeof(Instruction));
+    p->lines = (uint32_t*)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->lines.size() + 1) * sizeof(uint32_t));
+    memcpy(p->lines, fs->lines.data(), fs->lines.size() * sizeof(uint32_t));
+    p->nk = (uint32_t)fs->k.size();
+    p->k = (Value*)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->k.size() + 1) * sizeof(Value));
+    memcpy(p->k, fs->k.data(), fs->k.size() * sizeof(Value));
+    p->nprotos = (uint16_t)fs->protos.size();
+    p->protos = (Proto**)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->protos.size() + 1) * sizeof(Proto*));
+    memcpy(p->protos, fs->protos.data(), fs->protos.size() * sizeof(Proto*));
+    p->nupvals = (uint8_t)(fs->upvals.size() + 1);  // env 0 号
+    p->upvals = (UpvalDesc*)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->upvals.size() + 1) * sizeof(UpvalDesc));
+    p->upvals[0] = {fs->intern_c("<env>"), 0, 0};
+    for (size_t i = 0; i < fs->upvals.size(); i++) {
+      p->upvals[i + 1].name = fs->upvals[i].name;
+      p->upvals[i + 1].instack = fs->upvals[i].instack;
+      p->upvals[i + 1].idx = fs->upvals[i].idx;
+    }
+    p->nparam_names = (uint8_t)param_names.size();
+    p->param_names = (Str**)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (param_names.size() + 1) * sizeof(Str*));
+    memcpy(p->param_names, param_names.data(), param_names.size() * sizeof(Str*));
+    p->ntry = (uint16_t)fs->tryb.size();
+    p->tryb = (TryBlock*)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->tryb.size() + 1) * sizeof(TryBlock));
+    for (size_t i = 0; i < fs->tryb.size(); i++) {
+      p->tryb[i].start = fs->tryb[i].start;
+      p->tryb[i].end = fs->tryb[i].end;
+      p->tryb[i].handler = fs->tryb[i].handler;
+      p->tryb[i].depth = fs->tryb[i].depth;
+    }
+    p->numparams = (uint8_t)npos;
+    p->is_vararg = vararg ? 1 : 0;
+    p->has_kwargs = kwarg ? 1 : 0;
+    int extra = (vararg ? 1 : 0) + (kwarg ? 1 : 0);
+    int ms = fs->nregs.peak > npos + extra ? fs->nregs.peak : npos + extra + 2;
+    if (ms < 4) ms = 4;
+    p->maxstack = (uint8_t)(ms > 250 ? 250 : ms);
+    p->flags = fs->flags;
+    return p;
+  }
+
+  int gen_def(FnState* fs, Node* e, bool bind_name) {
+    int nparams_total = (int)e->ival;
+    Node* vararg = nullptr, * kwarg = nullptr;
+    int npos = 0;
+    for (int i = 0; i < nparams_total; i++) {
+      Node* pa = e->kids[i];
+      if (pa->star) vararg = pa;
+      else if (pa->dstar) kwarg = pa;
+      else npos++;
+    }
+    FnState child(fs->vm);
+    child.prev = fs;
+    child.err = &err;
+    child.chunkname = fs->chunkname;
+    child.source = fs->source;
+    child.name = e->kind == NK_Lambda ? fs->intern_c("<lambda>") : e->str;
+    child.cur_line = e->line;
+
+    std::set<Str*> bound, gdecl, nldecl;
+    std::vector<Str*> order;
+    for (int i = nparams_total; i < (int)e->kids.size(); i++)
+      collect_bound(e->kids[i], bound, gdecl, nldecl, order);
+
+    std::vector<Str*> param_names;
+    for (int i = 0; i < nparams_total; i++) {
+      Node* pa = e->kids[i];
+      if (!pa->star && !pa->dstar) {
+        child.locals.push_back({pa->str, (uint8_t)child.locals.size(), false});
+        param_names.push_back(pa->str);
+        bound.erase(pa->str);
+      }
+    }
+    order.erase(std::remove_if(order.begin(), order.end(), [&](Str* s) {
+      for (auto& lv : child.locals)
+        if (lv.name == s) return true;
+      return false;
+    }), order.end());
+    if (vararg) {
+      child.locals.push_back({vararg->str, (uint8_t)child.locals.size(), false});
+      bound.erase(vararg->str);
+    }
+    if (kwarg) {
+      child.locals.push_back({kwarg->str, (uint8_t)child.locals.size(), false});
+      bound.erase(kwarg->str);
+    }
+    child.bound = bound;
+    child.global_decl = gdecl;
+    child.nonlocal_decl = nldecl;
+    // global/nonlocal 声明名不得成为局部寄存器（仍为全局/外层捕获）
+    for (Str* s : order) {
+      if (gdecl.count(s) || nldecl.count(s)) continue;
+      child.locals.push_back({s, (uint8_t)child.locals.size(), false});
+    }
+    child.nregs = (int)child.locals.size();
+
+    if (e->kind == NK_Lambda) {
+      int r = exp(&child, e->b);
+      if (err.msg.size()) return 0;
+      child.emit(mk_iABC(OP_RETURN, r, 0, 0));
+    } else {
+      for (int i = nparams_total; i < (int)e->kids.size(); i++) {
+        stmt(&child, e->kids[i]);
+        if (err.msg.size()) return 0;
+        child.nregs = (int)child.locals.size();
+      }
+      int nr = child.reg();
+      child.emit(mk_iABC(OP_LOADNIL, nr, 0, 0));
+      child.emit(mk_iABC(OP_RETURN, nr, 0, 0));
+    }
+    bool has_yield = false;
+    for (int i = nparams_total; i < (int)e->kids.size(); i++) scan_yield(e->kids[i], has_yield);
+    if (has_yield) child.flags |= PF_GENERATOR;
+
+    Proto* p = finish_proto(&child, e->kind == NK_Lambda ? "<lambda>" : (e->str ? e->str->data : "<fn>"),
+                            npos, vararg, kwarg, param_names);
+    fs->protos.push_back(p);
+    int pi = (int)fs->protos.size() - 1;
+    int dst = fs->reg();
+    fs->emit(mk_iABx(OP_CLOSURE, dst, pi));
+    int ndef = 0;
+    for (int i = 0; i < nparams_total; i++) {
+      Node* pa = e->kids[i];
+      if (pa->star || pa->dstar) break;
+      if (pa->b) ndef++;
+    }
+    if (ndef) {
+      int dl = fs->reg();
+      fs->emit(mk_iABC(OP_NEWLIST, dl, 0, 0));
+      for (int i = 0; i < nparams_total; i++) {
+        Node* pa = e->kids[i];
+        if (pa->star || pa->dstar) break;
+        if (pa->b) {
+          int r = exp(fs, pa->b);
+          if (err.msg.size()) return 0;
+          fs->emit(mk_iABC(OP_LIST_APPEND, dl, r, 0));
+        }
+      }
+      fs->emit(mk_iABC(OP_SETDEF, dst, dl, 0));
+      fs->nregs = dl + 1;
+    }
+    if (bind_name && e->kind == NK_Def && e->str) {
+      Node nm{};
+      nm.kind = NK_Name;
+      nm.str = e->str;
+      nm.line = e->line;
+      store_name(fs, &nm, dst);
+    }
+    return dst;
+  }
+
+  // ============ class ============
+  int gen_class(FnState* fs, Node* e, bool bind_name) {
+    // 类体 proto
+    FnState child(fs->vm);
+    child.prev = fs;
+    child.err = &err;
+    child.chunkname = fs->chunkname;
+    child.source = fs->source;
+    child.name = e->str;
+    child.cur_line = e->line;
+    child.is_class_body = true;
+    std::set<Str*> bound, gdecl, nldecl;
+    std::vector<Str*> order;
+    if (e->c) collect_bound(e->c, bound, gdecl, nldecl, order);
+    child.bound = bound;
+    child.global_decl = gdecl;
+    child.nonlocal_decl = nldecl;
+    for (Str* s : order) child.locals.push_back({s, (uint8_t)child.locals.size(), false});
+    child.nregs = (int)child.locals.size() + 1;
+    if (e->c) {
+      for (Node* s : e->c->kids) {
+        stmt(&child, s);
+        if (err.msg.size()) return 0;
+        child.nregs = (int)child.locals.size() + 1;
+      }
+    }
+    // 构造属性字典并返回
+    int dd = child.reg();
+    child.nregs = dd + 3;  // 预留 dd+1/dd+2 工作寄存器（防越界）
+    child.emit(mk_iABC(OP_NEWDICT, dd, 0, 0));
+    for (size_t i = 0; i < child.locals.size(); i++) {
+      child.emit(mk_iABx(OP_LOADK, dd + 1, child.kstr(child.locals[i].name)));
+      child.emit(mk_iABC(OP_MOVE, dd + 2, child.locals[i].reg, 0));
+      child.emit(mk_iABC(OP_DICT_INSERT, dd, dd + 1, dd + 2));
+    }
+    child.emit(mk_iABC(OP_RETURN, dd, 0, 0));
+    std::vector<Str*> no_params;
+    Proto* body_proto = finish_proto(&child, e->str ? e->str->data : "<class>", 0, nullptr, nullptr, no_params);
+    body_proto->flags |= PF_CLASSBODY;
+
+    // 父层：闭包执行 → 字典；组装 __create_class__
+    fs->protos.push_back(body_proto);
+    int bp = (int)fs->protos.size() - 1;
+    int dst = fs->reg();
+    fs->emit(mk_iABx(OP_CLOSURE, dst, bp));
+    fs->emit(mk_iABC(OP_CALL, dst, 1, 0));  // 执行类体 → dict
+    // bases tuple：值放 dst+2..，NEWTUPLE 结果在 dst+1
+    if (e->kids.size() > 250) { *fs->err = {e->line, "too many bases"}; return 0; }
+    for (size_t i = 0; i < e->kids.size(); i++) {
+      exp_to(fs, e->kids[i], dst + 2 + (int)i);
+      if (err.msg.size()) return 0;
+      fs->nregs = dst + 3 + (int)i;
+    }
+    fs->emit(mk_iABC(OP_NEWTUPLE, dst + 1, (int)e->kids.size(), 0));
+    if (fs->nregs < dst + 2) fs->nregs = dst + 2;
+    // call __create_class__(name, bases, dict)
+    int f = fs->reg();
+    fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__create_class__"))));
+    fs->emit(mk_iABx(OP_LOADK, f + 1, fs->kstr(e->str)));
+    fs->emit(mk_iABC(OP_MOVE, f + 2, dst + 1, 0));
+    fs->emit(mk_iABC(OP_MOVE, f + 3, dst, 0));
+    fs->emit(mk_iABC(OP_CALL, f, 4, 0));
+    fs->emit(mk_iABC(OP_MOVE, dst, f, 0));
+    fs->nregs = f + 1;
+    if (bind_name) {
+      Node nm{};
+      nm.kind = NK_Name;
+      nm.str = e->str;
+      nm.line = e->line;
+      store_name(fs, &nm, dst);
+    }
+    return dst;
+  }
+
+  // ============ 推导式 ============
+  int gen_compr(FnState* fs, Node* e) {
+    bool is_gen = e->star;
+    bool is_dict = e->paren_tuple;
+    char nm[32];
+    snprintf(nm, sizeof(nm), "<compr%d>", compr_counter++);
+    FnState child(fs->vm);
+    child.prev = fs;
+    child.err = &err;
+    child.chunkname = fs->chunkname;
+    child.source = fs->source;
+    child.name = fs->intern_c(nm);
+    child.cur_line = e->line;
+    // 局部：@acc + 各 for 目标
+    child.locals.push_back({fs->intern_c("@acc"), 0, false});
+    std::vector<Node*> targets;
+    for (Node* cl : e->kids)
+      if (cl->kind == NK_CompFor) collect_targets(cl->a, targets);
+    for (Node* t : targets) {
+      std::set<Str*> b1;
+      std::vector<Str*> o1;
+      bind_name_into(t, b1, o1);  // 目标名直接收集（collect_bound 不处理表达式节点）
+      for (Str* s : o1) child.locals.push_back({s, (uint8_t)child.locals.size(), false});
+    }
+    child.bound.insert(fs->intern_c("@acc"));
+    child.nregs = (int)child.locals.size();
+    int acc = 0;
+    if (is_dict) child.emit(mk_iABC(OP_NEWDICT, acc, 0, 0));
+    else child.emit(mk_iABC(OP_NEWLIST, acc, 0, 0));
+    compr_loops(&child, e, 0, acc);
+    if (err.msg.size()) return 0;
+    child.emit(mk_iABC(OP_RETURN, acc, 0, 0));
+    if (is_gen) child.flags |= PF_GENERATOR;
+    std::vector<Str*> no_params;
+    Proto* p = finish_proto(&child, nm, 0, nullptr, nullptr, no_params);
+    fs->protos.push_back(p);
+    int dst = fs->reg();
+    fs->emit(mk_iABx(OP_CLOSURE, dst, (int)fs->protos.size() - 1));
+    fs->emit(mk_iABC(OP_CALL, dst, 1, 0));
+    return dst;
+  }
+  void collect_targets(Node* t, std::vector<Node*>& out) {
+    if (!t) return;
+    if (t->kind == NK_TupleE || t->kind == NK_ListE)
+      for (Node* k : t->kids) collect_targets(k, out);
+    else out.push_back(t);
+  }
+  void compr_loops(FnState* fs, Node* e, size_t ci, int acc) {
+    if (err.msg.size()) return;
+    if (ci >= e->kids.size()) {
+      // 核心：产出元素
+      fs->cur_line = e->a->line;
+      if (e->star) {  // 生成器：yield 元素
+        int r = exp(fs, e->a);
+        if (err.msg.size()) return;
+        fs->emit(mk_iABC(OP_YIELD, r, 0, 0));
+        fs->emit(mk_iABC(OP_RESUMEVAL, r, 0, 0));
+        fs->flags |= PF_GENERATOR;
+      } else if (e->paren_tuple) {  // dict comp
+        Node* pr = e->a;
+        exp_to(fs, pr->a, acc + 1);
+        if (err.msg.size()) return;
+        exp_to(fs, pr->b, acc + 2);
+        if (err.msg.size()) return;
+        fs->emit(mk_iABC(OP_DICT_INSERT, acc, acc + 1, acc + 2));
+        fs->nregs = acc + 3;
+      } else {
+        int r = exp(fs, e->a);
+        if (err.msg.size()) return;
+        fs->emit(mk_iABC(OP_LIST_APPEND, acc, r, 0));
+      }
+      return;
+    }
+    Node* cl = e->kids[ci];
+    if (cl->kind == NK_CompFor) {
+      fs->cur_line = cl->line;
+      int src = exp(fs, cl->b);
+      if (err.msg.size()) return;
+      int it = fs->reg();
+      int val = fs->reg();
+      fs->emit(mk_iABC(OP_GETITER, it, src, 0));
+      uint32_t head = fs->here();
+      fs->emit(mk_iABC(OP_FORITER, it, val, 0));
+      uint32_t jexit = fs->emit(mk_iJ(OP_JMP, 0));
+      store_target(fs, cl->a, val);
+      if (err.msg.size()) return;
+      compr_loops(fs, e, ci + 1, acc);
+      fs->emit(mk_iJ(OP_JMP, (int32_t)(head - fs->here() - 1)));
+      fs->code[jexit] = mk_iJ(OP_JMP, (int32_t)(fs->here() - jexit - 1));
+      fs->nregs = it;
+    } else if (cl->kind == NK_CompIf) {
+      fs->cur_line = cl->line;
+      int c = exp(fs, cl->a);
+      if (err.msg.size()) return;
+      uint32_t j = fs->emit(mk_iAsBx(OP_JMPF, c, 0));
+      compr_loops(fs, e, ci + 1, acc);
+      fs->code[j] = mk_iAsBx(OP_JMPF, c, (int32_t)(fs->here() - j - 1));
+    }
+  }
+
+  // ============ 赋值目标 ============
+  void store_name(FnState* fs, Node* e, int val_reg) {
+    Res r = resolve(fs, e->str);
+    switch (r.k) {
+      case Res::LOCAL: fs->emit(mk_iABC(OP_MOVE, r.idx, val_reg, 0)); break;
+      case Res::UPVAL: fs->emit(mk_iABC(OP_SETUPVAL, val_reg, r.idx + 1, 0)); break;
+      case Res::GLOBAL: fs->emit(mk_iABx(OP_SETGLOBAL, val_reg, fs->kstr(e->str))); break;
+    }
+  }
+
+  void store_target(FnState* fs, Node* t, int val_reg) {
+    if (!t) return;
+    switch (t->kind) {
+      case NK_Name:
+        store_name(fs, t, val_reg);
+        return;
+      case NK_Attribute: {
+        int obj = exp(fs, t->a);
+        if (err.msg.size()) return;
+        fs->emit(mk_iABC(OP_SETFIELD, val_reg, obj, fs->kstr(t->str)));
+        fs->nregs = obj + 1;
+        return;
+      }
+      case NK_Subscript: {
+        int obj = exp(fs, t->a);
+        if (err.msg.size()) return;
+        int key = exp(fs, t->b);
+        if (err.msg.size()) return;
+        fs->emit(mk_iABC(OP_SETTABLE, obj, key, val_reg));
+        fs->nregs = obj + 1;
+        return;
+      }
+      case NK_TupleE: case NK_ListE: {
+        // __unpack(val, n) → tuple，然后逐个存
+        int f = fs->reg();
+        fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__unpack"))));
+        fs->emit(mk_iABC(OP_MOVE, f + 1, val_reg, 0));
+        fs->emit(mk_iAsBx(OP_LOADI, f + 2, (int32_t)t->kids.size()));
+        fs->emit(mk_iABC(OP_CALL, f, 3, 0));
+        int tmp = fs->reg();
+        for (size_t i = 0; i < t->kids.size(); i++) {
+          fs->emit(mk_iAsBx(OP_LOADI, f + 2, (int32_t)i));
+          fs->emit(mk_iABC(OP_GETTABLE, tmp, f, f + 2));
+          store_target(fs, t->kids[i], tmp);
+          if (err.msg.size()) return;
+        }
+        fs->nregs = f;
+        return;
+      }
+      default:
+        *fs->err = {t->line, "cannot assign to this expression"};
+        return;
+    }
+  }
+
+  // ============ finally 内联 ============
+  void emit_finally_chain(FnState* fs) {
+    if (++inline_depth > 16) {
+      --inline_depth;
+      *fs->err = {fs->cur_line, "finally blocks nested too deeply"};
+      return;
+    }
+    for (FinallyCtx& fc : fs->finallies) {
+      if (fc.body) {
+        for (Node* s : fc.body->kids) {
+          stmt(fs, s);
+          if (err.msg.size()) { --inline_depth; return; }
+        }
+      }
+      if (fc.with_local >= 0) {
+        // mgr.__exit__(None)：GETFIELD 已绑定 self，仅传 exc 参数
+        int f = fs->reg();
+        fs->emit(mk_iABC(OP_GETFIELD, f, fc.with_local, fs->kstr(fs->intern_c("__exit__"))));
+        fs->emit(mk_iABC(OP_LOADNIL, f + 1, 0, 0));
+        fs->emit(mk_iABC(OP_CALL, f, 2, 0));
+        fs->nregs = f;
+      }
+    }
+    --inline_depth;
+  }
+
+  // ============ 语句 ============
+  void stmt(FnState* fs, Node* n) {
+    if (!n || err.msg.size()) return;
+    fs->cur_line = n->line;
+    int base_nregs = fs->nregs;
+    switch (n->kind) {
+      case NK_Block:
+        for (Node* s : n->kids) {
+          stmt(fs, s);
+          if (err.msg.size()) return;
+          fs->nregs = base_nregs;
+        }
+        return;
+      case NK_Pass:
+        return;
+      case NK_ExprStmt:
+        exp(fs, n->a);
+        fs->nregs = base_nregs;
+        return;
+      case NK_Assign: {
+        int v = exp(fs, n->a);
+        if (err.msg.size()) return;
+        for (Node* t : n->kids) {
+          store_target(fs, t, v);
+          if (err.msg.size()) return;
+        }
+        fs->nregs = base_nregs;
+        return;
+      }
+      case NK_AugAssign: {
+        gen_augassign(fs, n);
+        fs->nregs = base_nregs;
+        return;
+      }
+      case NK_If: {
+        int c = exp(fs, n->a);
+        if (err.msg.size()) return;
+        uint32_t jf = fs->emit(mk_iAsBx(OP_JMPF, c, 0));
+        for (Node* s : n->kids) {
+          stmt(fs, s);
+          if (err.msg.size()) return;
+          fs->nregs = base_nregs;
+        }
+        uint32_t jend = fs->emit(mk_iJ(OP_JMP, 0));
+        fs->code[jf] = mk_iAsBx(OP_JMPF, c, (int32_t)(fs->here() - jf - 1));
+        if (n->c) {
+          if (n->c->kind == NK_Block) {
+            for (Node* s : n->c->kids) {
+              stmt(fs, s);
+              if (err.msg.size()) return;
+              fs->nregs = base_nregs;
+            }
+          } else {
+            stmt(fs, n->c);  // elif 链
+            if (err.msg.size()) return;
+          }
+        }
+        fs->code[jend] = mk_iJ(OP_JMP, (int32_t)(fs->here() - jend - 1));
+        fs->nregs = base_nregs;
+        return;
+      }
+      case NK_While: {
+        uint32_t head = fs->here();
+        int c = exp(fs, n->a);
+        if (err.msg.size()) return;
+        uint32_t jexit = fs->emit(mk_iAsBx(OP_JMPF, c, 0));
+        fs->loops.push_back({head, {}});
+        for (Node* s : n->kids) {
+          stmt(fs, s);
+          if (err.msg.size()) return;
+          fs->nregs = base_nregs;
+        }
+        fs->emit(mk_iJ(OP_JMP, (int32_t)(head - fs->here() - 1)));
+        fs->code[jexit] = mk_iAsBx(OP_JMPF, c, (int32_t)(fs->here() - jexit - 1));
+        if (n->c) {  // else：正常耗尽路径
+          for (Node* s : n->c->kids) {
+            stmt(fs, s);
+            if (err.msg.size()) return;
+            fs->nregs = base_nregs;
+          }
+        }
+        patch_breaks(fs);
+        fs->loops.pop_back();
+        fs->nregs = base_nregs;
+        return;
+      }
+      case NK_For: {
+        int src = exp(fs, n->b);
+        if (err.msg.size()) return;
+        int it = fs->reg();
+        int val = fs->reg();
+        fs->emit(mk_iABC(OP_GETITER, it, src, 0));
+        uint32_t head = fs->here();
+        fs->emit(mk_iABC(OP_FORITER, it, val, 0));
+        uint32_t jexit = fs->emit(mk_iJ(OP_JMP, 0));
+        store_target(fs, n->a, val);
+        if (err.msg.size()) return;
+        fs->loops.push_back({head, {}});
+        for (Node* s : n->kids) {
+          stmt(fs, s);
+          if (err.msg.size()) return;
+          fs->nregs = val + 1;
+        }
+        fs->emit(mk_iJ(OP_JMP, (int32_t)(head - fs->here() - 1)));
+        fs->code[jexit] = mk_iJ(OP_JMP, (int32_t)(fs->here() - jexit - 1));
+        if (n->c) {
+          for (Node* s : n->c->kids) {
+            stmt(fs, s);
+            if (err.msg.size()) return;
+            fs->nregs = val + 1;
+          }
+        }
+        patch_breaks(fs);
+        fs->loops.pop_back();
+        fs->nregs = base_nregs;
+        return;
+      }
+      case NK_Def:
+        gen_def(fs, n, true);
+        fs->nregs = base_nregs;
+        return;
+      case NK_Class:
+        gen_class(fs, n, true);
+        fs->nregs = base_nregs;
+        return;
+      case NK_Return: {
+        int r;
+        if (n->a) {
+          r = exp(fs, n->a);
+          if (err.msg.size()) return;
+        } else {
+          r = fs->reg();
+          fs->emit(mk_iABC(OP_LOADNIL, r, 0, 0));
+        }
+        emit_finally_chain(fs);
+        if (err.msg.size()) return;
+        fs->emit(mk_iABC(OP_RETURN, r, 0, 0));
+        fs->nregs = base_nregs;
+        return;
+      }
+      case NK_Break: {
+        if (fs->loops.empty()) { *fs->err = {n->line, "'break' outside loop"}; return; }
+        emit_finally_chain(fs);
+        if (err.msg.size()) return;
+        fs->loops.back().break_pcs.push_back(fs->emit(mk_iJ(OP_JMP, 0)));
+        return;
+      }
+      case NK_Continue: {
+        if (fs->loops.empty()) { *fs->err = {n->line, "'continue' outside loop"}; return; }
+        emit_finally_chain(fs);
+        if (err.msg.size()) return;
+        fs->emit(mk_iJ(OP_JMP, (int32_t)(fs->loops.back().cont_pc - fs->here() - 1)));
+        return;
+      }
+      case NK_Global: case NK_Nonlocal:
+        return;  // 预扫描已处理
+      case NK_Import: {
+        for (Node* im : n->kids) {
+          int f = fs->reg();
+          fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__import__"))));
+          fs->emit(mk_iABx(OP_LOADK, f + 1, fs->kstr(im->str)));
+          fs->emit(mk_iABC(OP_CALL, f, 2, 0));
+          Node nm{};
+          nm.kind = NK_Name;
+          nm.str = !im->names.empty() ? im->names[0] : im->str;
+          nm.line = n->line;
+          store_name(fs, &nm, f);
+          fs->nregs = f + 1;
+        }
+        fs->nregs = base_nregs;
+        return;
+      }
+      case NK_ImportFrom: {
+        if (n->star) { *fs->err = {n->line, "'from x import *' is not supported"}; return; }
+        int mod = fs->reg();
+        fs->emit(mk_iABx(OP_GETGLOBAL, mod, fs->kstr(fs->intern_c("__import__"))));
+        fs->emit(mk_iABx(OP_LOADK, mod + 1, fs->kstr(n->str)));
+        fs->emit(mk_iABC(OP_CALL, mod, 2, 0));
+        for (size_t i = 0; i + 1 < n->names.size(); i += 2) {
+          Str* nm = n->names[i];
+          Str* asname = n->names[i + 1];
+          int f = fs->reg();
+          fs->emit(mk_iABC(OP_GETFIELD, f, mod, fs->kstr(nm)));
+          Node tgt{};
+          tgt.kind = NK_Name;
+          tgt.str = asname ? asname : nm;
+          tgt.line = n->line;
+          store_name(fs, &tgt, f);
+          fs->nregs = f + 1;
+        }
+        fs->nregs = base_nregs;
+        return;
+      }
+      case NK_Raise: {
+        if (!n->a) {
+          if (fs->exc_regs.empty()) { *fs->err = {n->line, "'raise' outside except block"}; return; }
+          fs->emit(mk_iABC(OP_RERAISE, fs->exc_regs.back(), 0, 0));
+          return;
+        }
+        int r = exp(fs, n->a);
+        if (err.msg.size()) return;
+        fs->emit(mk_iABC(OP_RAISE, r, 0, 0));
+        fs->nregs = base_nregs;
+        return;
+      }
+      case NK_Try:
+        gen_try(fs, n);
+        fs->nregs = base_nregs;
+        return;
+      case NK_Assert: {
+        int c = exp(fs, n->a);
+        if (err.msg.size()) return;
+        uint32_t jok = fs->emit(mk_iAsBx(OP_JMPT, c, 0));
+        int f = fs->reg();
+        fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("AssertionError"))));
+        if (n->b) {
+          int m = exp(fs, n->b);
+          if (err.msg.size()) return;
+          fs->emit(mk_iABC(OP_MOVE, f + 1, m, 0));
+          fs->emit(mk_iABC(OP_CALL, f, 2, 0));
+        }
+        fs->emit(mk_iABC(OP_RAISE, f, 0, 0));
+        fs->code[jok] = mk_iAsBx(OP_JMPT, c, (int32_t)(fs->here() - jok - 1));
+        fs->nregs = base_nregs;
+        return;
+      }
+      case NK_With:
+        gen_with(fs, n);
+        fs->nregs = base_nregs;
+        return;
+      case NK_Del: {
+        if (n->a->kind == NK_Name) {
+          Res r = resolve(fs, n->a->str);
+          if (r.k == Res::LOCAL) fs->emit(mk_iABC(OP_LOADNIL, r.idx, 0, 0));
+          else if (r.k == Res::GLOBAL) fs->emit(mk_iABx(OP_SETGLOBAL, fs->reg(), fs->kstr(n->a->str)));  // del global 不支持
+          else *fs->err = {n->line, "cannot delete this name"};
+        } else if (n->a->kind == NK_Attribute) {
+          int obj = exp(fs, n->a->a);
+          if (err.msg.size()) return;
+          int f = fs->reg();
+          fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("delattr"))));
+          fs->emit(mk_iABC(OP_MOVE, f + 1, obj, 0));
+          fs->emit(mk_iABx(OP_LOADK, f + 2, fs->kstr(n->a->str)));
+          fs->emit(mk_iABC(OP_CALL, f, 3, 0));
+        } else if (n->a->kind == NK_Subscript) {
+          int obj = exp(fs, n->a->a);
+          if (err.msg.size()) return;
+          int key = exp(fs, n->a->b);
+          if (err.msg.size()) return;
+          int f = fs->reg();
+          fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__delitem__"))));
+          fs->emit(mk_iABC(OP_MOVE, f + 1, obj, 0));
+          fs->emit(mk_iABC(OP_MOVE, f + 2, key, 0));
+          fs->emit(mk_iABC(OP_CALL, f, 3, 0));
+          fs->nregs = f + 1;
+        } else {
+          *fs->err = {n->line, "cannot delete this target"};
+        }
+        return;
+      }
+      default:
+        *fs->err = {n->line, "internal: bad stmt node"};
+        return;
+    }
+  }
+
+  void patch_breaks(FnState* fs) {
+    LoopCtx& lp = fs->loops.back();
+    if (fs->finallies.empty()) {
+      for (uint32_t pc : lp.break_pcs)
+        fs->code[pc] = mk_iJ(OP_JMP, (int32_t)(fs->here() - pc - 1));
+    } else {
+      // break 落点必须越过包裹循环的 finally 语句 → 交给 finally 弹栈时回填
+      for (uint32_t pc : lp.break_pcs)
+        fs->deferred_breaks.push_back({pc, (int)fs->finallies.size()});
+    }
+    lp.break_pcs.clear();
+  }
+
+  void flush_deferred_breaks(FnState* fs) {
+    std::vector<std::pair<uint32_t, int>> keep;
+    for (auto& d : fs->deferred_breaks) {
+      if (d.second > (int)fs->finallies.size())
+        fs->code[d.first] = mk_iJ(OP_JMP, (int32_t)(fs->here() - d.first - 1));
+      else
+        keep.push_back(d);
+    }
+    fs->deferred_breaks = std::move(keep);
+  }
+
+  void gen_augassign(FnState* fs, Node* n) {
+    Node* t = n->a;
+    if (t->kind == NK_Name) {
+      // 装载 → 运算 → 存回
+      Res r = resolve(fs, t->str);
+      int cur = fs->reg();
+      switch (r.k) {
+        case Res::LOCAL: fs->emit(mk_iABC(OP_MOVE, cur, r.idx, 0)); break;
+        case Res::UPVAL: fs->emit(mk_iABC(OP_GETUPVAL, cur, r.idx + 1, 0)); break;
+        case Res::GLOBAL: fs->emit(mk_iABx(OP_GETGLOBAL, cur, fs->kstr(t->str))); break;
+      }
+      int rhs = exp(fs, n->b);
+      if (err.msg.size()) return;
+      fs->emit(mk_iABC(pop_to_op(n->op), cur, cur, rhs));
+      store_name(fs, t, cur);
+      fs->nregs = cur + 1;
+      return;
+    }
+    if (t->kind == NK_Attribute) {
+      int obj = exp(fs, t->a);
+      if (err.msg.size()) return;
+      int cur = fs->reg();
+      fs->emit(mk_iABC(OP_GETFIELD, cur, obj, fs->kstr(t->str)));
+      int rhs = exp(fs, n->b);
+      if (err.msg.size()) return;
+      fs->emit(mk_iABC(pop_to_op(n->op), cur, cur, rhs));
+      fs->emit(mk_iABC(OP_SETFIELD, cur, obj, fs->kstr(t->str)));
+      fs->nregs = obj + 1;
+      return;
+    }
+    if (t->kind == NK_Subscript) {
+      int obj = exp(fs, t->a);
+      if (err.msg.size()) return;
+      int key = exp(fs, t->b);
+      if (err.msg.size()) return;
+      int cur = fs->reg();
+      fs->emit(mk_iABC(OP_GETTABLE, cur, obj, key));
+      int rhs = exp(fs, n->b);
+      if (err.msg.size()) return;
+      fs->emit(mk_iABC(pop_to_op(n->op), cur, cur, rhs));
+      fs->emit(mk_iABC(OP_SETTABLE, obj, key, cur));
+      fs->nregs = obj + 1;
+      return;
+    }
+    *fs->err = {n->line, "invalid augmented assignment target"};
+  }
+
+  void gen_try(FnState* fs, Node* n) {
+    uint8_t depth = (uint8_t)fs->locals.size();
+    bool has_finally = n->b != nullptr;
+    if (has_finally) fs->finallies.push_back({n->b, -1});  // 先压栈：try 体/子句编译期内联可见
+    fs->tryb.push_back({fs->here(), 0, 0, depth});
+    size_t tb_idx = fs->tryb.size() - 1;
+    for (Node* s : n->kids) {
+      stmt(fs, s);
+      if (err.msg.size()) return;
+    }
+    fs->tryb[tb_idx].end = fs->here();
+    uint32_t j_after = fs->emit(mk_iJ(OP_JMP, 0));
+    uint32_t handler = fs->here();
+    fs->tryb[tb_idx].handler = handler;
+    // 依次匹配 handler（临时寄存器从 depth+1 起，异常值常驻 R[depth]）
+    fs->exc_regs.push_back(depth);
+    fs->nregs = depth + 1;
+    std::vector<uint32_t> clause_exits;
+    for (Node* h = n->a; h; h = h->d) {
+      fs->cur_line = h->line;
+      uint32_t j_body = 0xFFFFFFFF;
+      int j_reg = 0;
+      if (h->a) {  // except 类型
+        int t = exp(fs, h->a);
+        if (err.msg.size()) return;
+        int f = fs->reg();
+        fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__exc_match__"))));
+        fs->emit(mk_iABC(OP_MOVE, f + 1, t, 0));
+        fs->emit(mk_iABC(OP_MOVE, f + 2, depth, 0));
+        fs->emit(mk_iABC(OP_CALL, f, 3, 0));
+        j_body = fs->emit(mk_iAsBx(OP_JMPT, f, 0));
+        j_reg = f;
+        fs->nregs = f + 1;
+      }
+      uint32_t body_at = fs->here();
+      if (h->str) {  // except ... as e
+        Node nm{};
+        nm.kind = NK_Name;
+        nm.str = h->str;
+        nm.line = h->line;
+        store_name(fs, &nm, depth);
+      }
+      fs->nregs = depth + 1;
+      for (Node* s : h->kids) {
+        stmt(fs, s);
+        if (err.msg.size()) return;
+        fs->nregs = depth + 1;
+      }
+      if (has_finally) {
+        emit_finally_chain(fs);
+        if (err.msg.size()) return;
+        fs->nregs = depth + 1;
+      }
+      clause_exits.push_back(fs->emit(mk_iJ(OP_JMP, 0)));
+      if (j_body != 0xFFFFFFFF)
+        fs->code[j_body] = mk_iAsBx(OP_JMPT, (uint8_t)j_reg, (int32_t)(body_at - j_body - 1));
+    }
+    // 无匹配：finally 后重抛（try/finally 无 except 时同样必须重抛）
+    if (has_finally) {
+      emit_finally_chain(fs);
+      if (err.msg.size()) return;
+      fs->nregs = depth + 1;
+    }
+    fs->emit(mk_iABC(OP_RERAISE, depth, 0, 0));
+    fs->exc_regs.pop_back();
+    // 正常路径
+    fs->code[j_after] = mk_iJ(OP_JMP, (int32_t)(fs->here() - j_after - 1));
+    if (n->c) {  // try-else
+      for (Node* s : n->c->kids) {
+        stmt(fs, s);
+        if (err.msg.size()) return;
+      }
+    }
+    if (has_finally) {
+      emit_finally_chain(fs);  // 正常路径 finally 副本
+      if (err.msg.size()) return;
+      fs->finallies.pop_back();
+      flush_deferred_breaks(fs);  // break 落点越过本 try
+    }
+    for (uint32_t ce : clause_exits)
+      fs->code[ce] = mk_iJ(OP_JMP, (int32_t)(fs->here() - ce - 1));
+  }
+
+  void gen_with(FnState* fs, Node* n) {
+    uint8_t depth = (uint8_t)fs->locals.size();
+    std::vector<int> mgr_locals;
+    for (Node* item : n->kids) {
+      int mgr = exp(fs, item->a);
+      if (err.msg.size()) return;
+      // mgr 存隐藏局部
+      char wname[16];
+      snprintf(wname, sizeof(wname), "@w%d", with_counter++);
+      fs->locals.push_back({fs->intern_c(wname), (uint8_t)fs->locals.size(), false});
+      int wl = (int)fs->locals.size() - 1;
+      fs->emit(mk_iABC(OP_MOVE, wl, mgr, 0));
+      mgr_locals.push_back(wl);
+      // val = mgr.__enter__()：GETFIELD 绑定 self，无参调用
+      int f = fs->reg();
+      fs->emit(mk_iABC(OP_GETFIELD, f, wl, fs->kstr(fs->intern_c("__enter__"))));
+      fs->emit(mk_iABC(OP_CALL, f, 1, 0));
+      if (item->str) {
+        Node nm{};
+        nm.kind = NK_Name;
+        nm.str = item->str;
+        nm.line = item->line;
+        store_name(fs, &nm, f);
+      }
+      fs->nregs = f + 1;
+    }
+    // body 在 try 表内
+    fs->tryb.push_back({fs->here(), 0, 0, depth});
+    size_t tb_idx = fs->tryb.size() - 1;
+    for (Node* s : n->c->kids) {
+      stmt(fs, s);
+      if (err.msg.size()) return;
+    }
+    fs->tryb[tb_idx].end = fs->here();
+    uint32_t j_after = fs->emit(mk_iJ(OP_JMP, 0));
+    uint32_t handler = fs->here();
+    fs->tryb[tb_idx].handler = handler;
+    // handler: 对每个 mgr（逆序）调 __exit__(exc)；任一真值 → 吞掉
+    // v1：单 mgr 简化；多 mgr 逆序链
+    for (int i = (int)mgr_locals.size() - 1; i >= 0; i--) {
+      int f = fs->reg();
+      fs->emit(mk_iABC(OP_GETFIELD, f, mgr_locals[i], fs->kstr(fs->intern_c("__exit__"))));
+      fs->emit(mk_iABC(OP_MOVE, f + 1, depth, 0));
+      fs->emit(mk_iABC(OP_CALL, f, 2, 0));
+      uint32_t j_sup = fs->emit(mk_iAsBx(OP_JMPT, f, 0));
+      fs->emit(mk_iABC(OP_RERAISE, depth, 0, 0));  // 不吞 → 重抛（多 mgr 简化）
+      fs->code[j_sup] = mk_iAsBx(OP_JMPT, f, (int32_t)(fs->here() - j_sup - 1));
+      fs->nregs = f + 1;
+    }
+    fs->code[j_after] = mk_iJ(OP_JMP, (int32_t)(fs->here() - j_after - 1));
+    // 正常路径 exit(None)：由 finally 链统一发射（return/break 内联同样走链）
+    for (int i = (int)mgr_locals.size() - 1; i >= 0; i--) {
+      fs->finallies.push_back({nullptr, mgr_locals[i]});
+    }
+    emit_finally_chain(fs);
+    if (err.msg.size()) return;
+    for (size_t i = 0; i < mgr_locals.size(); i++) fs->finallies.pop_back();
+    flush_deferred_breaks(fs);  // break 落点越过本 with
+  }
+
+  // ============ 顶层 ============
+  Proto* compile_toplevel(Node* mod, const char* modname) {
+    FnState fs(vm);
+    fs.err = &err;
+    fs.chunkname = chunkname;
+    fs.source = pyl_str_c(vm, chunkname);
+    fs.name = nullptr;
+    fs.is_class_body = false;
+    std::set<Str*> bound, gdecl, nldecl;
+    std::vector<Str*> order;
+    collect_bound(mod, bound, gdecl, nldecl, order);
+    fs.bound = bound;
+    // 模块顶层：一切绑定即全局（无局部寄存器）；全局声明并入
+    for (Str* s : order) fs.global_decl.insert(s);
+    for (Str* s : gdecl) fs.global_decl.insert(s);
+    fs.nregs = 0;
+    for (Node* s : mod->kids) {
+      stmt(&fs, s);
+      if (err.msg.size()) return nullptr;
+      fs.nregs = (int)fs.locals.size();
+    }
+    int nr = fs.reg();
+    fs.emit(mk_iABC(OP_LOADNIL, nr, 0, 0));
+    fs.emit(mk_iABC(OP_RETURN, nr, 0, 0));
+    std::vector<Str*> no_params;
+    Proto* p = finish_proto(&fs, "<module>", 0, nullptr, nullptr, no_params);
+    p->module_name = pyl_str_c(vm, modname);
+    return p;
+  }
+};
+
+// ============ 入口 ============
+Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname, const char* modname) {
+  vm.gc.freeze++;
+  Lexer lex(vm, src, len, chunkname ? chunkname : "<string>");
+  std::vector<Token> toks = lex.run();
+  if (lex.err.msg.size()) {
+    vm.gc.freeze--;
+    fprintf(vm.errout, "  File \"%s\", line %u\n    SyntaxError: %s\n",
+            chunkname ? chunkname : "<string>", lex.err.line, lex.err.msg.c_str());
+    return nullptr;
+  }
+  NodeArena arena;
+  Parser ps(vm, std::move(toks), arena, chunkname);
+  Node* mod = ps.parse_module();
+  if (!mod) {
+    vm.gc.freeze--;
+    fprintf(vm.errout, "  File \"%s\", line %u\n    SyntaxError: %s\n",
+            chunkname ? chunkname : "<string>", ps.err.line, ps.err.msg.c_str());
+    return nullptr;
+  }
+  Codegen cg(vm, arena, chunkname ? chunkname : "<string>");
+  Proto* p = cg.compile_toplevel(mod, modname ? modname : "__main__");
+  if (!p || cg.err.msg.size()) {
+    vm.gc.freeze--;
+    fprintf(vm.errout, "  File \"%s\", line %u\n    SyntaxError: %s\n",
+            chunkname ? chunkname : "<string>", cg.err.line, cg.err.msg.c_str());
+    return nullptr;
+  }
+  vm.gc.freeze--;
+  return p;
+}
+
+// ============ 反汇编 ============
+void pyl_dump_proto(Proto* p, FILE* f, int indent) {
+  for (int i = 0; i < indent; i++) fputc(' ', f);
+  fprintf(f, "%s params=%d vararg=%d kwargs=%d upvals=%d maxstack=%d flags=0x%x code=%u\n",
+          p->name ? p->name->data : "<module>", p->numparams, p->is_vararg, p->has_kwargs,
+          p->nupvals, p->maxstack, p->flags, p->ncode);
+  for (uint32_t i = 0; i < p->nk; i++) {
+    for (int q = 0; q < indent + 2; q++) fputc(' ', f);
+    Value v = p->k[i];
+    if (v_is_int(v)) fprintf(f, "k[%u] = %lld\n", i, (long long)v_int(v));
+    else if (v_is_double(v)) fprintf(f, "k[%u] = %g\n", i, v_dbl(v));
+    else if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) fprintf(f, "k[%u] = \"%s\"\n", i, ((Str*)v_ptr(v))->data);
+    else fprintf(f, "k[%u] = <obj>\n", i);
+  }
+  for (uint32_t i = 0; i < p->ncode; i++) {
+    Instruction inst = p->code[i];
+    for (int q = 0; q < indent + 2; q++) fputc(' ', f);
+    fprintf(f, "%4u  L%-4u %-12s A=%-3d B=%-3d C=%-3d\n", i,
+            p->lines ? p->lines[i] : 0, op_name((Op)i_op(inst)),
+            (int)i_a(inst), (int)i_b(inst), (int)i_c(inst));
+  }
+  for (uint32_t i = 0; i < p->nprotos; i++) pyl_dump_proto(p->protos[i], f, indent + 4);
+}
+
+}  // namespace pyl

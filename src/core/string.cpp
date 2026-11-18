@@ -1,0 +1,120 @@
+// string.cpp — 字符串驻留池（技术方案 §4.3.3）与 StrBuf。
+// ≤40 字节与标识符/属性名强制驻留：比较退化为指针比较；hash 创建时预算。
+
+#include "../pyl.h"
+
+namespace pyl {
+
+// 开放寻址，key = (hash, len, memcmp)；槽空 = nullptr
+static uint32_t strtab_probe(VM& vm, uint32_t hash) { return hash & (vm.strtab_cap - 1); }
+
+static void strtab_grow(VM& vm) {
+  uint32_t ncap = vm.strtab_cap ? vm.strtab_cap * 2 : 1024;
+  Str** nt = (Str**)calloc(ncap, sizeof(Str*));
+  uint32_t nused = 0;
+  for (uint32_t i = 0; i < vm.strtab_cap; i++) {
+    Str* s = vm.strtab[i];
+    if (!s) continue;
+    uint32_t j = strtab_probe(vm, s->hash);
+    while (nt[j]) j = (j + 1) & (ncap - 1);
+    nt[j] = s;
+    nused++;
+  }
+  free(vm.strtab);
+  vm.strtab = nt;
+  vm.strtab_cap = ncap;
+  vm.strtab_used = nused;
+}
+
+static Str* strtab_find(VM& vm, uint32_t hash, const char* p, uint32_t n) {
+  if (!vm.strtab_cap) return nullptr;
+  uint32_t j = strtab_probe(vm, hash);
+  while (vm.strtab[j]) {
+    Str* s = vm.strtab[j];
+    if (s->hash == hash && s->len == n && memcmp(s->data, p, n) == 0) return s;
+    j = (j + 1) & (vm.strtab_cap - 1);
+  }
+  return nullptr;
+}
+
+void strtab_remove(VM& vm, Str* s) {
+  if (!vm.strtab_cap) return;
+  uint32_t j = strtab_probe(vm, s->hash);
+  while (vm.strtab[j]) {
+    if (vm.strtab[j] == s) { vm.strtab[j] = nullptr; vm.strtab_used--; return; }
+    j = (j + 1) & (vm.strtab_cap - 1);
+  }
+}
+
+Str* pyl_str_new(VM& vm, const char* p, uint32_t n, bool intern) {
+  uint32_t hash = str_hash(p, n);
+  if (intern || n <= 40) {
+    if (Str* s = strtab_find(vm, hash, p, n)) return s;
+    if (vm.strtab_cap == 0 || vm.strtab_used * 4 >= vm.strtab_cap * 3) strtab_grow(vm);
+    Str* s = (Str*)gc_alloc(vm, T_STR, sizeof(Str) + n + 1);
+    s->hash = hash;
+    s->len = n;
+    memcpy(s->data, p, n);
+    s->data[n] = 0;
+    s->h.marked |= GC_INTERNED;
+    uint32_t j = strtab_probe(vm, hash);
+    while (vm.strtab[j]) j = (j + 1) & (vm.strtab_cap - 1);
+    vm.strtab[j] = s;
+    vm.strtab_used++;
+    return s;
+  }
+  Str* s = (Str*)gc_alloc(vm, T_STR, sizeof(Str) + n + 1);
+  s->hash = hash;
+  s->len = n;
+  memcpy(s->data, p, n);
+  s->data[n] = 0;
+  return s;
+}
+
+Str* pyl_str_fmt(VM& vm, const char* fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  char buf[1024];
+  int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  if (n < 0) n = 0;
+  if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
+  return pyl_str_new(vm, buf, (uint32_t)n, false);
+}
+
+// ---------------- StrBuf ----------------
+void StrBuf::need(VM& vm, uint32_t n) {
+  if (len + n <= cap) return;
+  uint32_t nc = cap ? cap : 64;
+  while (nc < len + n) nc *= 2;
+  p = (char*)vm.alloc_fn(vm.alloc_ud, p, cap, nc);
+  cap = nc;
+}
+void StrBuf::put(VM& vm, const char* s, uint32_t n) {
+  need(vm, n);
+  memcpy(p + len, s, n);
+  len += n;
+}
+void StrBuf::putc1(VM& vm, char c) {
+  need(vm, 1);
+  p[len++] = c;
+}
+void StrBuf::printfmt(VM& vm, const char* fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  char buf[1024];
+  int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  if (n > 0) put(vm, buf, (uint32_t)(n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1));
+}
+Str* StrBuf::finish(VM& vm, bool intern) {
+  Str* s = pyl_str_new(vm, p ? p : "", len, intern);
+  free_buf(vm);
+  return s;
+}
+void StrBuf::free_buf(VM& vm) {
+  if (p) vm.alloc_fn(vm.alloc_ud, p, cap, 0);
+  p = nullptr; len = cap = 0;
+}
+
+}  // namespace pyl

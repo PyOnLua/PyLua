@@ -1,0 +1,11 @@
+# mymod.pyl — 跨文件 import 测试模块
+CONST = 42
+
+def double(x):
+    return x * 2
+
+class Greeter:
+    def __init__(self, who):
+        self.who = who
+    def greet(self):
+        return 'Hello, ' + self.who + '!'

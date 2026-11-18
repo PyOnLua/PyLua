@@ -1,0 +1,59 @@
+# 040: 控制流与函数
+total = 0
+for i in range(5):
+    if i == 3:
+        continue
+    total += i
+print(total)
+n = 0
+while n < 10:
+    n += 3
+print(n)
+found = -1
+for x in [4, 8, 15]:
+    if x > 10:
+        found = x
+        break
+else:
+    found = -1
+print(found)
+if total < 5:
+    print('small')
+elif total < 100:
+    print('medium')
+else:
+    print('big')
+print('yes' if 1 < 2 else 'no')
+def add(a, b):
+    return a + b
+print(add(2, 3))
+def greet(name='World', punct='!'):
+    return 'Hello ' + name + punct
+print(greet(), greet('X', '?'))
+def varargs(a, *rest, **kw):
+    return (a, rest, kw)
+print(varargs(1))
+print(varargs(1, 2, 3, k=9))
+print(varargs(*[1, 2, 3], **{'z': 8}))
+def fib(n):
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+print(fib(20))
+f = lambda x: x * x
+print(f(7), (lambda a, b: a if a > b else b)(3, 9))
+def outer():
+    x = 5
+    def inner():
+        return x
+    return inner()
+print(outer())
+def counter():
+    n = 0
+    def bump():
+        nonlocal n
+        n += 1
+        return n
+    return bump, bump
+b1, b2 = counter()
+print(b1(), b1(), b2())

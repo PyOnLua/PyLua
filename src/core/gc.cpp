@@ -1,0 +1,421 @@
+// gc.cpp — 三色标记 + 分代 GC（技术方案 §4.3）。
+// 白位协议（Lua 同型）：分配即 current-white；回收开始时翻转 current_white，
+// 幸存对象在 sweep 末重置为 current-white → 下一轮自动成为 other-white（可回收候选）。
+// sweep 释放 other-white（本轮未被标记的旧对象）。
+// v1 策略：minor STW（幼年分代 + 写屏障记忆集），major STW 全量；
+// 压测模式每次分配做完整回收。M5+ 预留 major 增量化。
+
+#include "../pyl.h"
+#include <io.h>
+
+namespace pyl {
+void gc_debug_validate(VM& vm);  // 压测调试：堆引用完整性检查
+}
+
+namespace pyl {
+
+// 白位直接用色值 0/1（GC_WHITE0/GC_WHITE1）——不得用位掩码（会与 GC_GRAY=2 撞色）
+static uint8_t g_white(VM& vm) { return vm.gc.current_white & 1; }
+static uint8_t g_other(VM& vm) { return (vm.gc.current_white ^ 1) & 1; }
+
+static void gray_push(VM& vm, GCObject* o) {
+  GC& g = vm.gc;
+  if (g.gray_n == g.gray_cap) {
+    g.gray_cap = g.gray_cap ? g.gray_cap * 2 : 256;
+    g.gray = (GCObject**)realloc(g.gray, g.gray_cap * sizeof(GCObject*));
+  }
+  g.gray[g.gray_n++] = o;
+}
+
+static void gc_mark_value(VM& vm, Value v);
+static void traverse_obj(VM& vm, GCObject* o, bool minor_skip_old);
+
+static void mark_obj_gray(VM& vm, GCObject* o) {
+  uint8_t c = o->marked & 0x3;
+  if (c == GC_GRAY || c == GC_BLACK) {
+#ifdef PYL_VM_TRACE
+    if (c == GC_BLACK && o->tt == T_TYPE) {
+      char tb[80];
+      int tn = snprintf(tb, sizeof(tb), "[gc] early-black type o=%p\n", (void*)o);
+      if (tn > 0) _write(2, tb, (unsigned)tn);
+    }
+#endif
+    return;
+  }
+  o->marked = (o->marked & ~0x3) | GC_GRAY;
+  gray_push(vm, o);
+}
+static void gc_mark_value(VM& vm, Value v) {
+  if (v_is_ptr(v)) mark_obj_gray(vm, v_ptr(v));
+}
+
+// 遍历对象子引用；minor 模式 skip_old：OLD 对象子代不追（记忆集路径另行处理）
+static void traverse_obj(VM& vm, GCObject* o, bool minor_skip_old) {
+  if (minor_skip_old && (o->marked & GC_OLD)) return;
+  switch (o->tt) {
+    case T_LIST: {
+      List* l = (List*)o;
+      for (uint32_t i = 0; i < l->size; i++) gc_mark_value(vm, l->items[i]);
+      break;
+    }
+    case T_DICT: {
+      Dict* d = (Dict*)o;
+      for (uint32_t i = 0; i < d->esize; i++) {
+        if (d->entries[i].k == VAL_UNDEF) continue;
+        gc_mark_value(vm, d->entries[i].k);
+        gc_mark_value(vm, d->entries[i].v);
+      }
+      break;
+    }
+    case T_TUPLE: {
+      Tuple* t = (Tuple*)o;
+      for (uint32_t i = 0; i < t->len; i++) gc_mark_value(vm, t->items[i]);
+      break;
+    }
+    case T_PROTO: {
+      Proto* p = (Proto*)o;
+      if (p->name) gc_mark_value(vm, v_ptrv(p->name));
+      if (p->source) gc_mark_value(vm, v_ptrv(p->source));
+      if (p->module_name) gc_mark_value(vm, v_ptrv(p->module_name));
+      for (uint32_t i = 0; i < p->nk; i++) gc_mark_value(vm, p->k[i]);
+      for (uint32_t i = 0; i < p->nprotos; i++) gc_mark_value(vm, v_ptrv(p->protos[i]));
+      for (uint32_t i = 0; i < p->nupvals; i++)
+        if (p->upvals[i].name) gc_mark_value(vm, v_ptrv(p->upvals[i].name));
+      break;
+    }
+    case T_FUNCTION: {
+      Function* f = (Function*)o;
+      gc_mark_value(vm, v_ptrv(f->p));
+      for (uint32_t i = 0; i < f->nupvals; i++) gc_mark_value(vm, v_ptrv(f->upvals[i]));
+      if (f->defaults) gc_mark_value(vm, v_ptrv(f->defaults));
+      break;
+    }
+    case T_NATIVE: gc_mark_value(vm, v_ptrv(((Native*)o)->name)); break;
+    case T_BOUND: {
+      Bound* b = (Bound*)o; gc_mark_value(vm, b->self); gc_mark_value(vm, b->func); break;
+    }
+    case T_WRAPPER: {
+      Wrapper* w = (Wrapper*)o; gc_mark_value(vm, w->a); gc_mark_value(vm, w->b); break;
+    }
+    case T_UPVAL: {
+      Upvalue* u = (Upvalue*)o;
+      gc_mark_value(vm, u->closed);
+      if (u->slot) gc_mark_value(vm, *u->slot);  // open 值在栈上（栈同为根）
+      break;
+    }
+    case T_TYPE: {
+      Type* t = (Type*)o;
+      gc_mark_value(vm, v_ptrv(t->name));
+      if (t->dict) gc_mark_value(vm, v_ptrv(t->dict));
+      for (uint32_t i = 0; i < t->nmro; i++) gc_mark_value(vm, v_ptrv(t->mro[i]));
+      break;
+    }
+    case T_INSTANCE: {
+      Instance* in = (Instance*)o;
+      gc_mark_value(vm, v_ptrv(in->type));
+      if (in->attrs) gc_mark_value(vm, v_ptrv(in->attrs));
+      break;
+    }
+    case T_MODULE: {
+      Module* m = (Module*)o;
+      gc_mark_value(vm, v_ptrv(m->name));
+      if (m->globals) gc_mark_value(vm, v_ptrv(m->globals));
+      break;
+    }
+    case T_COROUTINE: {
+      Coroutine* co = (Coroutine*)o;
+      for (uint32_t i = 0; i < co->stack_top && i < co->stacksize; i++)
+        gc_mark_value(vm, co->stack[i]);
+      if (co->gen_func) gc_mark_value(vm, co->gen_func);
+      if (co->gen_args) gc_mark_value(vm, v_ptrv(co->gen_args));
+      gc_mark_value(vm, co->resume_arg);
+      gc_mark_value(vm, co->yield_value);
+      break;
+    }
+    case T_ITER: gc_mark_value(vm, ((Iter*)o)->src); break;
+    default: break;  // T_STR/T_INT64/T_RANGE/T_SLICE 无子引用
+  }
+}
+
+// ---------------- 根枚举 ----------------
+static void gc_mark_roots(VM& vm, bool minor) {
+#ifdef PYL_VM_TRACE
+  {
+    char tb[160];
+    int tn = snprintf(tb, sizeof(tb),
+                      "[gc] roots: co=%p(main=%d) top=%u s0=%llx s1=%llx s2=%llx\n",
+                      (void*)vm.co, (int)(vm.co == &vm.main_co), vm.main_co.stack_top,
+                      vm.main_co.stack_top > 0 ? (unsigned long long)vm.main_co.stack[0] : 0ull,
+                      vm.main_co.stack_top > 1 ? (unsigned long long)vm.main_co.stack[1] : 0ull,
+                      vm.main_co.stack_top > 2 ? (unsigned long long)vm.main_co.stack[2] : 0ull);
+    if (tn > 0) _write(2, tb, (unsigned)tn);
+  }
+#endif
+  for (uint32_t i = 0; i < vm.main_co.stack_top && i < vm.main_co.stacksize; i++)
+    gc_mark_value(vm, vm.main_co.stack[i]);
+  if (minor) {
+    for (Coroutine* c = vm.co; c && c != &vm.main_co; c = c->prev)
+      mark_obj_gray(vm, (GCObject*)c);
+  } else {
+    // major：全部协程对象保守作根（含挂起生成器；避免 C 栈裸引用的误回收）
+    for (GCObject* o = vm.gc.objects; o; o = o->next)
+      if (o->tt == T_COROUTINE) mark_obj_gray(vm, o);
+  }
+  if (vm.builtins) gc_mark_value(vm, v_ptrv(vm.builtins));
+  if (vm.modules) gc_mark_value(vm, v_ptrv(vm.modules));
+  for (int i = 0; i < PK_MAX; i++) {
+    if (vm.prim_types[i]) gc_mark_value(vm, v_ptrv(vm.prim_types[i]));
+    if (vm.method_tables[i]) gc_mark_value(vm, v_ptrv(vm.method_tables[i]));
+  }
+  for (int i = 0; i < EXC_KIND_COUNT; i++)
+    if (vm.exc_types[i]) gc_mark_value(vm, v_ptrv(vm.exc_types[i]));
+  for (Upvalue* u = vm.open_upvals; u; u = u->next_open) mark_obj_gray(vm, (GCObject*)u);
+  for (uint32_t i = 0; i < vm.strtab_cap; i++)
+    if (vm.strtab[i]) mark_obj_gray(vm, (GCObject*)vm.strtab[i]);
+  gc_mark_value(vm, vm.err);
+#ifdef PYL_VM_TRACE
+  {
+    char tb[200];
+    int off = snprintf(tb, sizeof(tb), "[gc] frames(main top=%u):", vm.main_co.stack_top);
+    for (CallInfo* c = vm.main_co.ci; c && c != &vm.main_co.base_ci && off < 180; c = c->prev)
+      off += snprintf(tb + off, sizeof(tb) - (size_t)off, " p=%p", (void*)c->proto);
+    snprintf(tb + off, sizeof(tb) - (size_t)off, "\n");
+    _write(2, tb, (unsigned)strlen(tb));
+  }
+#endif
+}
+
+static void propagate_all(VM& vm, bool minor) {
+  GC& g = vm.gc;
+  while (g.gray_n > 0) {
+    GCObject* o = g.gray[--g.gray_n];
+#ifdef PYL_VM_TRACE
+    {
+      char tb[64];
+      int tn = snprintf(tb, sizeof(tb), "[gc] pop tt=%u o=%p\n", (unsigned)o->tt, (void*)o);
+      if (tn > 0) _write(2, tb, (unsigned)tn);
+    }
+#endif
+    o->marked = (o->marked & ~0x3) | GC_BLACK;
+    traverse_obj(vm, o, minor);
+  }
+}
+
+// ---------------- 回收 ----------------
+// v1 策略（技术方案 §4.3 允许）：STW 全量三色 Mark-Sweep，无白位翻转协议
+//（翻转是增量 GC 的机制，STW 下徒增边角复杂度）；分代/增量列为 M5 优化项。
+static void sweep_full(VM& vm) {
+  GC& g = vm.gc;
+  GCObject** link = &g.objects;
+  g.total_bytes = 0;
+  while (*link) {
+    GCObject* o = *link;
+    bool dead = (o->marked & 0x3) == GC_WHITE0;  // 仅纯白判死；灰色残留（如中断痕迹）存活至下轮
+    if (dead) {
+      if (o->tt == T_STR && (o->marked & GC_INTERNED)) strtab_remove(vm, (Str*)o);
+      if (o->tt == T_UPVAL) {
+        // 开放 upvalue 链摘除（防 find_open_upval 走到悬空节点造成错误共享）
+        Upvalue** ul = &vm.open_upvals;
+        while (*ul) {
+          if (*ul == (Upvalue*)o) {
+            *ul = (*ul)->next_open;
+            break;
+          }
+          ul = &(*ul)->next_open;
+        }
+      }
+      *link = o->next;
+      gc_free_payload(vm, o);
+      vm.alloc_fn(vm.alloc_ud, o, o->size, 0);
+    } else {
+      g.total_bytes += o->size;
+      link = &o->next;
+    }
+  }
+}
+
+void gc_full(VM& vm) {
+  GC& g = vm.gc;
+  if (g.freeze) return;
+#ifdef PYL_VM_TRACE
+  {
+    char tb[64];
+    int tn = snprintf(tb, sizeof(tb), "[gc#%u] full begin\n", g.minor_count + 1);
+    if (tn > 0) _write(2, tb, (unsigned)tn);
+  }
+#endif
+  // 1) 全对象清白
+  for (GCObject* o = g.objects; o; o = o->next) o->marked &= (uint8_t)~0x3u;
+#ifdef PYL_VM_TRACE
+  for (GCObject* o = g.objects; o; o = o->next) {
+    if ((o->marked & 0x3) != GC_WHITE0) {
+      char tb[80];
+      int tn = snprintf(tb, sizeof(tb), "[gc] PRECLEAR FAIL tt=%u o=%p c=%u\n",
+                        (unsigned)o->tt, (void*)o, (unsigned)(o->marked & 0x3));
+      if (tn > 0) _write(2, tb, (unsigned)tn);
+    }
+  }
+#endif
+  // 2) 根标记 + 传播（灰→黑）
+  g.gray_n = 0;
+  gc_mark_roots(vm, false);
+  propagate_all(vm, false);
+  // 3) 清扫
+  sweep_full(vm);
+#ifdef PYL_VM_TRACE
+  gc_debug_validate(vm);
+#endif
+  g.young_bytes = 0;
+  g.minor_count++;
+  g.live_bytes_last_major = g.total_bytes;
+}
+
+void gc_minor(VM& vm) { gc_full(vm); }  // v1：分代并入全量（M5 拆分）
+
+void gc_check(VM& vm) {
+  GC& g = vm.gc;
+  if (g.freeze) return;
+  if (g.stress) {
+    gc_full(vm);  // 压测：安全点做完整回收
+    return;
+  }
+  size_t young_threshold = g.total_bytes / 4;
+  if (young_threshold < 256 * 1024) young_threshold = 256 * 1024;
+  if (g.young_bytes > young_threshold) gc_full(vm);
+}
+
+void gc_barrier(VM& vm, GCObject* holder, Value v) {
+  if (!v_is_ptr(v)) return;
+  GC& g = vm.gc;
+  GCObject* child = v_ptr(v);
+  if ((holder->marked & GC_OLD) && !(child->marked & GC_OLD)) {
+    if (!(holder->marked & GC_REMEMBERED)) {
+      holder->marked |= GC_REMEMBERED;
+      if (g.rem_n == g.rem_cap) {
+        g.rem_cap = g.rem_cap ? g.rem_cap * 2 : 64;
+        g.remembered = (GCObject**)realloc(g.remembered, g.rem_cap * sizeof(GCObject*));
+      }
+      g.remembered[g.rem_n++] = holder;
+    }
+  }
+}
+
+// 压测调 试：验证堆内引用完整性（对象字段指向的对象仍在对象链上）
+void gc_debug_validate(VM& vm) {
+  auto in_list = [&](GCObject* o) {
+    for (GCObject* x = vm.gc.objects; x; x = x->next)
+      if (x == o) return true;
+    return false;
+  };
+  char tb[160];
+  for (GCObject* o = vm.gc.objects; o; o = o->next) {
+    bool bad = false;
+    const char* why = "";
+    if (o->tt == T_FUNCTION) {
+      Function* f = (Function*)o;
+      bad = !in_list((GCObject*)f->p);
+      why = "fn->p dangling";
+      for (uint32_t i = 0; i < f->nupvals && !bad; i++) {
+        bad = !in_list((GCObject*)f->upvals[i]);
+        why = "fn->upvals dangling";
+      }
+    } else if (o->tt == T_UPVAL) {
+      Upvalue* u = (Upvalue*)o;
+      if (v_is_ptr(u->closed)) {
+        bad = !in_list(v_ptr(u->closed));
+        why = "upval->closed dangling";
+      }
+    } else if (o->tt == T_INSTANCE) {
+      Instance* in = (Instance*)o;
+      bad = !in_list((GCObject*)in->type);
+      why = "instance->type dangling";
+      if (bad) {
+        int tn2 = snprintf(tb, sizeof(tb), "[gc]   detail: inst=%p type=%p type->tt=%u\n",
+                           (void*)in, (void*)in->type,
+                           in->type ? (unsigned)((GCObject*)in->type)->tt : 999u);
+        if (tn2 > 0) _write(2, tb, (unsigned)tn2);
+      }
+    } else if (o->tt == T_TYPE) {
+      Type* t = (Type*)o;
+      for (uint32_t i = 0; i < t->nmro && !bad; i++)
+        bad = !in_list((GCObject*)t->mro[i]);
+      why = "type->mro dangling";
+    } else if (o->tt == T_DICT) {
+      Dict* d = (Dict*)o;
+      for (uint32_t i = 0; i < d->esize && !bad; i++) {
+        if (d->entries[i].k == VAL_UNDEF) continue;
+        if (v_is_ptr(d->entries[i].k)) bad = !in_list(v_ptr(d->entries[i].k));
+        if (!bad && v_is_ptr(d->entries[i].v)) bad = !in_list(v_ptr(d->entries[i].v));
+      }
+      why = "dict entry dangling";
+    }
+    if (bad) {
+      int tn = snprintf(tb, sizeof(tb), "[gc] VALIDATE FAIL: tt=%u o=%p %s\n",
+                        (unsigned)o->tt, (void*)o, why);
+      if (tn > 0) _write(2, tb, (unsigned)tn);
+      return;
+    }
+  }
+}
+
+// ---------------- 分配 ----------------
+void* gc_alloc(VM& vm, TypeTag tt, size_t size) {
+  // 注意：stress 回收不在此处触发——gc_alloc 处于"对象构造中"的不一致窗口，
+  // 回收一律经 gc_check() 在指令安全点执行（Lua luaC_checkGC 同型）。
+  GC& g = vm.gc;
+  GCObject* o = (GCObject*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, size);
+  if (!o) { fprintf(stderr, "pylua: out of memory\n"); abort(); }
+  uintptr_t a = (uintptr_t)o;
+  if (a >= (1ull << 48)) {  // LA57 防线（技术方案 §14）
+    fprintf(stderr, "pylua: allocator returned >48-bit address, NaN-Boxing invariant broken\n");
+    abort();
+  }
+  o->next = g.objects;
+  g.objects = o;
+  o->size = (uint32_t)size;
+  o->tt = (uint8_t)tt;
+  o->marked = g_white(vm);
+  g.total_bytes += size;
+  g.young_bytes += size;
+  return o;
+}
+
+void gc_free_all(VM& vm) {
+  GCObject* o = vm.gc.objects;
+  while (o) {
+    GCObject* n = o->next;
+    gc_free_payload(vm, o);
+    vm.alloc_fn(vm.alloc_ud, o, o->size, 0);
+    o = n;
+  }
+  vm.gc.objects = nullptr;
+}
+
+void gc_free_payload(VM& vm, GCObject* o) {
+  auto free1 = [&](void* p) { if (p) vm.alloc_fn(vm.alloc_ud, p, 0, 0); };
+  switch (o->tt) {
+    case T_LIST: free1(((List*)o)->items); break;
+    case T_DICT: {
+      Dict* d = (Dict*)o; free1(d->entries); free1(d->index); break;
+    }
+    case T_PROTO: {
+      Proto* p = (Proto*)o;
+      free1(p->code); free1(p->lines); free1(p->k); free1(p->protos);
+      free1(p->upvals); free1(p->param_names); free1(p->tryb);
+      break;
+    }
+    case T_FUNCTION: break;  // upvals 数组内联于对象尾部，不单独释放
+    case T_TYPE: break;      // mro 数组内联于对象尾部，不单独释放
+    case T_COROUTINE: {
+      Coroutine* co = (Coroutine*)o;
+      free1(co->stack);
+      free1(co->gen_args);
+      CallInfo* ci = co->base_ci.next;
+      while (ci) { CallInfo* n = ci->next; ci->next = vm.free_cis; vm.free_cis = ci; ci = n; }
+      break;
+    }
+    default: break;
+  }
+}
+
+}  // namespace pyl

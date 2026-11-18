@@ -1,0 +1,69 @@
+# 060: 异常 / finally / with 语义
+try:
+    1 / 0
+except ZeroDivisionError as e:
+    print('caught:', e)
+try:
+    [1][5]
+except IndexError:
+    print('idx')
+except Exception:
+    print('other')
+def risky(n):
+    if n < 0:
+        raise ValueError('negative: ' + str(n))
+    return n
+try:
+    risky(-5)
+except ValueError as e:
+    print('ve:', e)
+log = []
+try:
+    log.append('try')
+    raise TypeError('boom')
+except TypeError:
+    log.append('except')
+finally:
+    log.append('finally')
+print(log)
+def finally_ret():
+    try:
+        return 'from-try'
+    finally:
+        print('cleanup')
+print(finally_ret())
+def nested_finally():
+    out = []
+    try:
+        out.append(1)
+        try:
+            raise KeyError('k')
+        finally:
+            out.append(2)
+    except KeyError:
+        out.append(3)
+    return out
+print(nested_finally())
+class Ctx:
+    def __init__(self):
+        self.log = []
+    def __enter__(self):
+        self.log.append('enter')
+        return self
+    def __exit__(self, exc):
+        self.log.append('exit')
+        return False
+with Ctx() as c:
+    c.log.append('body')
+print(c.log)
+def loopy():
+    out = []
+    try:
+        for i in range(3):
+            if i == 1:
+                break
+            out.append(i)
+    finally:
+        out.append('fin')
+    return out
+print(loopy())
