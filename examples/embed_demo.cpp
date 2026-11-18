@@ -49,7 +49,6 @@ int main() {
       "result = 'embed-ok'\n";
   int rc = eng.run_source(SRC);
   if (rc != 0) return rc;
-  printf("[4] done\n");
 
   // 宿主读取脚本全局
   Value g = eng.global("result");
