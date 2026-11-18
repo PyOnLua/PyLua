@@ -1,0 +1,449 @@
+// pylua_api.h — C++ 宿主嵌入 API（header-only，技术方案 §10）。
+// 兼容内核约束（-fno-exceptions -fno-rtti）。
+//
+//   pylua::Engine eng;
+//   eng.def("add", &add_impl);                       // 全局函数（函数指针）
+//   eng.def_fn("mul", [](int a, int b) { return a * b; });  // lambda（有捕获亦可，引擎保活）
+//   eng.def_class<Vec2>("Vec2")
+//       .ctor<double, double>()
+//       .def("length", &Vec2::length)
+//       .def_readonly("x", &Vec2::x);
+//   eng.run_file("app.pyl");
+//   double r = eng.call<double>("__main__", "compute", 3, 4);
+//
+// 机制：Native.user 携带目标载荷；Thunk<Sig>::call 经 stack[args_base-1]（恒为被调
+// Native 本体）取回 self。对象生命周期由 Engine 持有，脚本侧仅持 __ptr 句柄。
+
+#pragma once
+#include "../pyl.h"
+#include <io.h>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+#include <utility>
+
+namespace pylua {
+
+using namespace pyl;
+
+// ---------------- 值转换 ----------------
+template <typename T>
+struct Conv;
+
+template <> struct Conv<int64_t> {
+  static Value to(VM& vm, int64_t v) { return pyl_int(vm, v); }
+  static int64_t from(VM& vm, Value v) {
+    int64_t i;
+    if (!v_as_int64(vm, v, &i)) pyl_error(vm, EXC_TYPE, "expected int");
+    return i;
+  }
+};
+template <> struct Conv<int> {
+  static Value to(VM& vm, int v) { return pyl_int(vm, v); }
+  static int from(VM& vm, Value v) { return (int)Conv<int64_t>::from(vm, v); }
+};
+template <> struct Conv<double> {
+  static Value to(VM&, double v) { return v_dblv(v); }
+  static double from(VM& vm, Value v) { return v_as_double(vm, v); }
+};
+template <> struct Conv<bool> {
+  static Value to(VM&, bool v) { return v ? VAL_TRUE : VAL_FALSE; }
+  static bool from(VM& vm, Value v) { return pyl_truthy(vm, v); }
+};
+template <> struct Conv<std::string> {
+  static Value to(VM& vm, const std::string& v) {
+    return v_ptrv(pyl_str_new(vm, v.data(), (uint32_t)v.size(), false));
+  }
+  static std::string from(VM& vm, Value v) {
+    Str* s = pyl_strvalue(vm, v);
+    return std::string(s->data, s->len);
+  }
+};
+template <> struct Conv<const char*> {
+  static Value to(VM& vm, const char* v) {
+    return v_ptrv(pyl_str_new(vm, v, (uint32_t)strlen(v), false));
+  }
+  static const char* from(VM& vm, Value v) { return pyl_strvalue(vm, v)->data; }
+};
+
+// ---------------- 参数打包 / 调用 ----------------
+template <typename... Args, size_t... I>
+static void pack_args(VM& vm, uint32_t ab, std::tuple<Args...>& tup,
+                      std::index_sequence<I...>) {
+  int dummy[] = {0, ((std::get<I>(tup) = Conv<Args>::from(vm, vm.co->stack[ab + I])), 0)...};
+  (void)dummy;
+}
+
+template <typename Ret, typename... Args, size_t... I>
+static Value invoke_free(VM& vm, uint32_t ab, Ret (*f)(Args...),
+                         std::index_sequence<I...>) {
+  // 求值所有实参后调用（int 列表展开保证顺序）
+  Value av[] = {vm.co->stack[ab + I]...};
+  (void)av;
+  return Conv<Ret>::to(vm, f(Conv<Args>::from(vm, av[I])...));
+}
+template <typename... Args, size_t... I>
+static Value invoke_free_void(VM& vm, uint32_t ab, void (*f)(Args...),
+                              std::index_sequence<I...>) {
+  Value av[] = {vm.co->stack[ab + I]...};
+  (void)av;
+  f(Conv<Args>::from(vm, av[I])...);
+  return VAL_NONE;
+}
+
+// 成员函数：self=ARG0（__ptr 句柄），实参 ARG1..N
+template <typename T>
+static T* self_ptr(VM& vm, uint32_t ab) {
+  Instance* in = (Instance*)v_ptr(vm.co->stack[ab]);
+  Value h;
+  if (!in->attrs || !dict_get(vm, in->attrs, v_ptrv(pyl_str_c(vm, "__ptr")), &h))
+    pyl_error(vm, EXC_TYPE, "missing native object handle");
+  int64_t p;
+  v_as_int64(vm, h, &p);
+  return (T*)(uintptr_t)p;
+}
+
+template <typename T, typename Ret, typename... Args, size_t... I>
+static Value invoke_member(VM& vm, uint32_t ab, T* self, Ret (T::*f)(Args...),
+                           std::index_sequence<I...>) {
+  Value av[] = {vm.co->stack[ab + 1 + I]...};
+  (void)av;
+  return Conv<Ret>::to(vm, (self->*f)(Conv<Args>::from(vm, av[I])...));
+}
+template <typename T, typename... Args, size_t... I>
+static Value invoke_member_void(VM& vm, uint32_t ab, T* self, void (T::*f)(Args...),
+                                std::index_sequence<I...>) {
+  Value av[] = {vm.co->stack[ab + 1 + I]...};
+  (void)av;
+  (self->*f)(Conv<Args>::from(vm, av[I])...);
+  return VAL_NONE;
+}
+template <typename T, typename Ret, typename... Args, size_t... I>
+static Value invoke_member_c(VM& vm, uint32_t ab, T* self, Ret (T::*f)(Args...) const,
+                             std::index_sequence<I...>) {
+  Value av[] = {vm.co->stack[ab + 1 + I]...};
+  (void)av;
+  return Conv<Ret>::to(vm, (self->*f)(Conv<Args>::from(vm, av[I])...));
+}
+
+template <typename T, typename... Args, size_t... I>
+static T* construct_at(VM& vm, uint32_t ab, std::index_sequence<I...>) {
+  Value av[] = {vm.co->stack[ab + 1 + I]...};  // __init__(self, *a)：self=ARG0
+  (void)av;
+  return new T(Conv<Args>::from(vm, av[I])...);
+}
+
+// ---------------- 静态桥 ----------------
+template <typename Sig>
+struct Thunk;
+
+template <typename Ret, typename... Args>
+struct Thunk<Ret(Args...)> {
+  static Value call(VM& vm, uint32_t ab, int nargs, Dict*) {
+    (void)nargs;
+    Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
+    return invoke_free<Ret, Args...>(vm, ab, (Ret (*)(Args...))self->user,
+                                     std::index_sequence_for<Args...>{});
+  }
+};
+template <typename... Args>
+struct Thunk<void(Args...)> {
+  static Value call(VM& vm, uint32_t ab, int nargs, Dict*) {
+    (void)nargs;
+    Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
+    invoke_free_void<Args...>(vm, ab, (void (*)(Args...))self->user,
+                              std::index_sequence_for<Args...>{});
+    return VAL_NONE;
+  }
+};
+
+// 有捕获 lambda/std::function：user 指向堆上盒（Engine 保活）
+template <typename Ret, typename... Args>
+struct Thunk<std::function<Ret(Args...)>> {
+  using Fn = std::function<Ret(Args...)>;
+  static Value call(VM& vm, uint32_t ab, int nargs, Dict*) {
+    (void)nargs;
+    Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
+    Fn* f = (Fn*)self->user;
+    Value av[] = {vm.co->stack[ab + 0]};  // 仅占位防空——下方真实展开
+    (void)av;
+    return call_impl(vm, ab, *f, std::index_sequence_for<Args...>{});
+  }
+  template <size_t... I>
+  static Value call_impl(VM& vm, uint32_t ab, Fn& f, std::index_sequence<I...>) {
+    Value av[] = {vm.co->stack[ab + I]...};
+    (void)av;
+    return Conv<Ret>::to(vm, f(Conv<Args>::from(vm, av[I])...));
+  }
+};
+
+// 成员/字段指针载荷：Itanium ABI 下 sizeof(成员指针)=16，经堆盒存储（user 指向盒）
+template <typename M>
+struct MemberBox {
+  M m;
+  explicit MemberBox(M p) : m(p) {}
+};
+template <typename M>
+static void* member_box(M m) {
+  return new MemberBox<M>(m);
+}
+
+// 成员函数桥
+template <typename T, typename Ret, typename... Args>
+struct MemberThunk {
+  static Value call(VM& vm, uint32_t ab, int nargs, Dict*) {
+    (void)nargs;
+    Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
+    auto fp = ((MemberBox<Ret (T::*)(Args...)>*)self->user)->m;
+    return invoke_member<T, Ret, Args...>(vm, ab, self_ptr<T>(vm, ab), fp,
+                                          std::index_sequence_for<Args...>{});
+  }
+};
+template <typename T, typename... Args>
+struct MemberThunk<T, void, Args...> {
+  static Value call(VM& vm, uint32_t ab, int nargs, Dict*) {
+    (void)nargs;
+    Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
+    auto fp = ((MemberBox<void (T::*)(Args...)>*)self->user)->m;
+    invoke_member_void<T, Args...>(vm, ab, self_ptr<T>(vm, ab), fp,
+                                   std::index_sequence_for<Args...>{});
+    return VAL_NONE;
+  }
+};
+template <typename T, typename Ret, typename... Args>
+struct MemberThunkC {
+  static Value call(VM& vm, uint32_t ab, int nargs, Dict*) {
+    (void)nargs;
+    Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
+    auto fp = ((MemberBox<Ret (T::*)(Args...) const>*)self->user)->m;
+    return invoke_member_c<T, Ret, Args...>(vm, ab, self_ptr<T>(vm, ab), fp,
+                                            std::index_sequence_for<Args...>{});
+  }
+};
+
+// 字段 getter 桥
+template <typename T, typename F>
+struct FieldThunk {
+  static Value call(VM& vm, uint32_t ab, int nargs, Dict*) {
+    (void)nargs;
+    Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
+    F T::*field = ((MemberBox<F T::*>*)self->user)->m;
+    return Conv<F>::to(vm, self_ptr<T>(vm, ab)->*field);
+  }
+};
+
+// ---------------- Engine ----------------
+class Engine {
+ public:
+  Engine() : vm_(vm_create()), env_(nullptr) {}
+  ~Engine() {
+    release_raw();
+    vm_destroy(vm_);
+  }
+  Engine(const Engine&) = delete;
+  Engine& operator=(const Engine&) = delete;
+
+  VM& raw() { return *vm_; }
+  Dict* env() {
+    if (!env_) {
+      env_ = pyl_new_dict(*vm_);
+      dict_set(*vm_, env_, v_ptrv(pyl_str_c(*vm_, "__name__")),
+               v_ptrv(pyl_str_c(*vm_, "__main__")));
+    }
+    return env_;
+  }
+  void set_stdout(FILE* f) { vm_->out = f; }
+  void set_stderr(FILE* f) { vm_->errout = f; }
+
+  // ---------------- 脚本执行 ----------------
+  int run_file(const char* path) {
+    FILE* f = fopen(path, "rb");
+    if (!f) {
+      fprintf(stderr, "pylua: cannot open %s\n", path);
+      return 2;
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    std::string src((size_t)sz, 0);
+    size_t rd = fread(src.data(), 1, (size_t)sz, f);
+    fclose(f);
+    src.resize(rd);
+    return pyl_run_source_env(*vm_, src.data(), (uint32_t)src.size(), path, env());
+  }
+  int run_source(const char* src) {
+    return pyl_run_source_env(*vm_, src, (uint32_t)strlen(src), "<embed>", env());
+  }
+
+  Value global(const char* name) { return global_of("__main__", name); }
+  Value global_of(const char* module, const char* name) {
+    Dict* d = nullptr;
+    if (strcmp(module, "__main__") == 0) d = env();
+    else {
+      Value m;
+      if (!dict_get(*vm_, vm_->modules, v_ptrv(pyl_str_c(*vm_, module)), &m)) return VAL_NONE;
+      if (!(v_is_ptr(m) && v_ptr(m)->tt == T_MODULE)) return VAL_NONE;
+      d = ((Module*)v_ptr(m))->globals;
+    }
+    Value out;
+    if (!dict_get(*vm_, d, v_ptrv(pyl_str_c(*vm_, name)), &out)) return VAL_NONE;
+    return out;
+  }
+
+  template <typename Ret, typename... Args>
+  Ret call(const char* fn, Args... args) {
+    return call_of<Ret>("__main__", fn, args...);
+  }
+  template <typename Ret, typename... Args>
+  Ret call_of(const char* module, const char* fn, Args... args) {
+    Value f = global_of(module, fn);
+    if (f == VAL_NONE) pyl_error(*vm_, EXC_NAME, "function '%s.%s' not found", module, fn);
+    Value vals[sizeof...(Args) + 1] = {Conv<Args>::to(*vm_, args)..., VAL_NONE};
+    Value r = pyl_call(*vm_, f, vals, (uint32_t)sizeof...(Args));
+    return Conv<Ret>::from(*vm_, r);
+  }
+
+  // ---------------- 函数注册 ----------------
+  template <typename Ret, typename... Args>
+  Engine& def(const char* name, Ret (*fn)(Args...)) {
+    reg_builtin(name, Thunk<Ret(Args...)>::call, (void*)fn);
+    return *this;
+  }
+  // lambda / std::function（可捕获；载荷由引擎保活）
+  template <typename F>
+  Engine& def_fn(const char* name, F fn) {
+    using Sig = decltype(&F::operator());
+    return def_fn_sig(name, std::function<deduce_t<Sig>>(std::move(fn)));
+  }
+  template <typename Ret, typename... Args>
+  Engine& def_fn_sig(const char* name, std::function<Ret(Args...)> fn) {
+    using FnT = std::function<Ret(Args...)>;
+    auto* box = new FnT(std::move(fn));
+    keep_.push_back(std::shared_ptr<void>(box, [](void* p) { delete (FnT*)p; }));
+    reg_builtin(name, Thunk<FnT>::call, (void*)box);
+    return *this;
+  }
+
+  // ---------------- 类注册 ----------------
+  template <typename T>
+  class ClassBinder {
+   public:
+    ClassBinder(Engine& e, const char* name) : eng_(e) {
+      Value cc;
+      if (!dict_get(*e.vm_, e.vm_->builtins, v_ptrv(pyl_str_c(*e.vm_, "__create_class__")), &cc))
+        pyl_error(*e.vm_, EXC_RUNTIME, "__create_class__ missing");
+      Value args[3] = {v_ptrv(pyl_str_c(*e.vm_, name)),
+                       v_ptrv(pyl_new_tuple(*e.vm_, nullptr, 0)),
+                       v_ptrv(pyl_new_dict(*e.vm_))};
+      cls_ = pyl_call(*e.vm_, cc, args, 3);
+      cls_dict_ = ((Type*)v_ptr(cls_))->dict;
+      // 注册进 builtins：脚本按全局名可见（嵌入早期无模块全局可挂）
+      dict_set(*e.vm_, e.vm_->builtins, v_ptrv(pyl_str_c(*e.vm_, name)), cls_);
+    }
+    Type* type() const { return (Type*)v_ptr(cls_); }
+
+    template <typename... Args>
+    ClassBinder& ctor() {
+      auto thunk = +[](VM& vm, uint32_t ab, int nargs, Dict*) -> Value {
+        (void)nargs;
+        Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
+        Engine* eng = (Engine*)self->user;
+        T* obj = construct_at<T, Args...>(vm, ab, std::index_sequence_for<Args...>{});
+        eng->own_obj<T>(obj);
+        Instance* in = (Instance*)v_ptr(vm.co->stack[ab]);  // self（__init__ 首参）
+        if (!in->attrs) in->attrs = pyl_new_dict(vm);
+        dict_set(vm, in->attrs, v_ptrv(pyl_str_c(vm, "__ptr")),
+                 pyl_int(vm, (int64_t)(uintptr_t)obj));
+        return VAL_NONE;
+      };
+      eng_.reg_on(cls_dict_, "__init__", thunk, (void*)&eng_);
+      return *this;
+    }
+
+    template <typename Ret, typename... Args>
+    ClassBinder& def(const char* mname, Ret (T::*fn)(Args...)) {
+      void* box = member_box(fn);
+      eng_.reg_on(cls_dict_, mname, MemberThunk<T, Ret, Args...>::call, box);
+      eng_.keep_member_box(box);
+      return *this;
+    }
+    template <typename Ret, typename... Args>
+    ClassBinder& def(const char* mname, Ret (T::*fn)(Args...) const) {
+      void* box = member_box(fn);
+      eng_.reg_on(cls_dict_, mname, MemberThunkC<T, Ret, Args...>::call, box);
+      eng_.keep_member_box(box);
+      return *this;
+    }
+
+    template <typename F>
+    ClassBinder& def_readonly(const char* fname, F T::*field) {
+      // property 语义：fget native（调用约定：pyl_call(fget, [obj])，thunk 内 self_ptr 读 stack[ab]）
+      auto* box = member_box(field);
+      eng_.keep_member_box(box);
+      Native* n = (Native*)gc_alloc(*eng_.vm_, T_NATIVE, sizeof(Native));
+      n->name = pyl_str_c(*eng_.vm_, fname);
+      n->fn = FieldThunk<T, F>::call;
+      n->user = box;
+      Wrapper* w = (Wrapper*)gc_alloc(*eng_.vm_, T_WRAPPER, sizeof(Wrapper));
+      w->kind = W_PROPERTY;
+      w->a = v_ptrv(n);   // fget
+      w->b = VAL_NONE;    // 无 setter
+      dict_set(*eng_.vm_, cls_dict_, v_ptrv(pyl_str_c(*eng_.vm_, fname)), v_ptrv(w));
+      return *this;
+    }
+
+   private:
+    Engine& eng_;
+    Value cls_;
+    Dict* cls_dict_;
+  };
+
+  template <typename T>
+  ClassBinder<T> def_class(const char* name) {
+    return ClassBinder<T>(*this, name);
+  }
+
+  // 内部：对象保活
+  template <typename T>
+  void own_obj(T* p) {
+    objects_.push_back(std::shared_ptr<void>(p, [](void* q) { delete (T*)q; }));
+  }
+  void reg_on(Dict* d, const char* name, NativeFn fn, void* user) {
+    Native* n = (Native*)gc_alloc(*vm_, T_NATIVE, sizeof(Native));
+    n->name = pyl_str_c(*vm_, name);
+    n->fn = fn;
+    n->user = user;
+    dict_set(*vm_, d, v_ptrv(n->name), v_ptrv(n));
+  }
+  // 成员盒（平凡析构）登记：Engine 析构统一 operator delete
+  void keep_member_box(void* p) { keep_raw_.push_back(p); }
+
+ private:
+  VM* vm_;
+  Dict* env_;  // 持久 __main__ 环境（跨 run_source 共享）
+  std::vector<std::shared_ptr<void>> objects_;
+  std::vector<std::shared_ptr<void>> keep_;
+  std::vector<void*> keep_raw_;
+
+  void release_raw() {
+    // MemberBox 均为 new 分配、平凡析构；按 operator new 匹配的 operator delete 释放。
+    // def_fn 的 std::function 盒经 keep_（shared_ptr）释放，不在此列——以注册类型区分：
+    // member_box 与 std::function 盒统一改为进入 keep_ 的裸 new 记录，析构走 delete p。
+    for (void* p : keep_raw_) ::operator delete(p);
+    keep_raw_.clear();
+  }
+
+  void reg_builtin(const char* name, NativeFn fn, void* user) {
+    reg_on(vm_->builtins, name, fn, user);
+  }
+
+  template <typename Sig>
+  struct Deduce;
+  template <typename R, typename C, typename... A>
+  struct Deduce<R (C::*)(A...) const> { using type = R(A...); };
+  template <typename Sig>
+  using deduce_t = typename Deduce<Sig>::type;
+};
+
+}  // namespace pylua

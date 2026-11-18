@@ -421,7 +421,8 @@ static Value n_create_class(VM& vm, uint32_t args_base, int nargs, Dict*) {
     t->mro[t->nmro++] = merged[i];
   }
   if (merged) vm.alloc_fn(vm.alloc_ud, merged, 0, 0);
-  gc_check(vm);
+  // 注意：此处不得 gc_check——Type 尚未挂根（仅存在于 C 栈局部 t），
+  // 回收会释放它（安全点不变量：分配后先挂根，回收交给 CALL handler 的 gc_check）
   return v_ptrv(t);
 }
 
@@ -570,11 +571,50 @@ static Value n_zip(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(out);
 }
 
+// super([cls, obj])：两参精确；零参取当前帧首参 self（约定：方法定义类 == self 类时正确，
+// 多继承/孙类未覆写方法时建议用两参形式）
+static Value n_super(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  Type* cls = nullptr;
+  Value obj = VAL_NONE;
+  if (nargs >= 2) {
+    if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_TYPE))
+      pyl_error(vm, EXC_TYPE, "super() argument 1 must be a class");
+    cls = (Type*)v_ptr(ARG(0));
+    obj = ARG(1);
+  } else {
+    // 零参：当前帧首参 self；定义类 = self 的 MRO 中"持有当前执行函数"的类
+    CallInfo* ci = vm.co->ci;
+    Value self = ci->base ? ci->base[0] : VAL_NONE;
+    if (!(v_is_ptr(self) && v_ptr(self)->tt == T_INSTANCE))
+      pyl_error(vm, EXC_RUNTIME, "super(): no self in current frame (use super(Cls, obj))");
+    obj = self;
+    Type* t = ((Instance*)v_ptr(self))->type;
+    Value curfn = ci->func ? *ci->func : VAL_NONE;  // 当前执行 Function
+    Str* mname = (ci->proto && ci->proto->name) ? ci->proto->name : nullptr;
+    cls = t;  // 回退
+    if (mname && v_is_ptr(curfn) && v_ptr(curfn)->tt == T_FUNCTION) {
+      for (uint32_t i = 0; i < t->nmro; i++) {
+        Dict* d = t->mro[i]->dict;
+        Value v;
+        if (d && dict_get(vm, d, v_ptrv(mname), &v) && v == curfn) {
+          cls = t->mro[i];
+          break;
+        }
+      }
+    }
+  }
+  Super* sp = (Super*)gc_alloc(vm, T_SUPER, sizeof(Super));
+  sp->cls = cls;
+  sp->obj = obj;
+  return v_ptrv(sp);
+}
+
 // ---------------- 注册 ----------------
 static Native* reg_native(VM& vm, const char* name, NativeFn fn) {
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
   n->name = pyl_str_c(vm, name);
   n->fn = fn;
+  n->user = nullptr;
   dict_set(vm, vm.builtins, v_ptrv(n->name), v_ptrv(n));
   return n;
 }
@@ -604,6 +644,7 @@ void rt_register_core(VM& vm) {
   reg_native(vm, "next", n_next);
   reg_native(vm, "callable", n_callable);
   reg_native(vm, "input", n_input);
+  reg_native(vm, "super", n_super);
   reg_native(vm, "__create_class__", n_create_class);
   reg_native(vm, "__exc_match__", n_exc_match);
   reg_native(vm, "__extend", n_extend);

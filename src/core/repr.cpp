@@ -121,6 +121,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
     case T_MODULE: return pyl_str_fmt(vm, "<module '%s'>", ((Module*)o)->name ? ((Module*)o)->name->data : "?");
     case T_COROUTINE: return pyl_str_new(vm, "<generator object>", 19, false);
     case T_ITER: return pyl_str_new(vm, "<iterator>", 10, false);
+    case T_SUPER: return pyl_str_new(vm, "<super>", 7, false);
     case T_WRAPPER: return pyl_str_new(vm, "<property>", 10, false);
     case T_INSTANCE: {
       Instance* in = (Instance*)o;

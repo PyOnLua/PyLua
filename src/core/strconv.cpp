@@ -16,6 +16,17 @@ static Str* fmt_buf(VM& vm, char* buf, size_t bufsz, const char* fmt, ...) {
 }
 
 Str* int_to_str(VM& vm, int64_t i) {
+  // 整数缓存（str(i) 热点；-16..8191）。驻留串是 GC 根，缓存随 VM 生命周期安全。
+  if (i >= -16 && i <= 8191) {
+    uint32_t idx = (uint32_t)(i + 16);
+    Str* s = vm.small_int_strs[idx];
+    if (s) return s;
+    char buf[24];
+    int n = snprintf(buf, sizeof(buf), "%lld", (long long)i);
+    s = pyl_str_new(vm, buf, (uint32_t)n, true);
+    vm.small_int_strs[idx] = s;
+    return s;
+  }
   char buf[24];
   return fmt_buf(vm, buf, sizeof(buf), "%lld", (long long)i);
 }

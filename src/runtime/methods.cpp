@@ -32,6 +32,7 @@ static void reg_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
   n->name = pyl_str_c(vm, name);
   n->fn = fn;
+  n->user = nullptr;
   dict_set(vm, vm.method_tables[k], v_ptrv(n->name), v_ptrv(n));
 }
 
@@ -480,6 +481,23 @@ static Value m_tuple_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
     if (pyl_eq(vm, t->items[i], MARG(1))) c++;
   return pyl_int(vm, c);
 }
+// 生成器辅助：从 builtins 取 GeneratorExit 类并构造实例
+static Value make_genexit(VM& vm) {
+  Value cls;
+  if (!dict_get(vm, vm.builtins, v_ptrv(pyl_str_c(vm, "GeneratorExit")), &cls) ||
+      !(v_is_ptr(cls) && v_ptr(cls)->tt == T_TYPE))
+    pyl_error(vm, EXC_RUNTIME, "GeneratorExit class missing");
+  return pyl_call(vm, cls, nullptr, 0);
+}
+static bool exc_is_genexit(VM& vm, Value exc) {
+  if (!(v_is_ptr(exc) && v_ptr(exc)->tt == T_INSTANCE)) return false;
+  Value cls;
+  if (!dict_get(vm, vm.builtins, v_ptrv(pyl_str_c(vm, "GeneratorExit")), &cls)) return false;
+  Instance* in = (Instance*)v_ptr(exc);
+  for (uint32_t i = 0; i < in->type->nmro; i++)
+    if (in->type->mro[i] == (Type*)v_ptr(cls)) return true;
+  return false;
+}
 static Value m_gen_send(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!(v_is_ptr(MSELF) && v_ptr(MSELF)->tt == T_COROUTINE))
     pyl_error(vm, EXC_TYPE, "send: expected generator");
@@ -487,14 +505,44 @@ static Value m_gen_send(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return pyl_resume(vm, (Coroutine*)v_ptr(MSELF), MNARG(1) ? MARG(1) : VAL_NONE, &err);
 }
 static Value m_gen_close(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  (void)nargs;
   if (!(v_is_ptr(MSELF) && v_ptr(MSELF)->tt == T_COROUTINE))
     pyl_error(vm, EXC_TYPE, "close: expected generator");
   Coroutine* co = (Coroutine*)v_ptr(MSELF);
-  if (co->status == CO_SUSPENDED || co->status == CO_NEW) {
-    co->status = CO_DEAD;  // v1 简化：不注入 GeneratorExit
+  if (co->status == CO_SUSPENDED) {
+    co->pending_exc = make_genexit(vm);
+    gc_barrier(vm, (GCObject*)co, co->pending_exc);
+    bool errored;
+    Value r = pyl_resume(vm, co, VAL_NONE, &errored);
+    if (errored) {
+      if (exc_is_genexit(vm, r)) return VAL_NONE;  // 未捕获的正常退出
+      pyl_throw(vm, r);  // finally 抛出的其他异常传播
+    }
+    if (co->status == CO_SUSPENDED)
+      pyl_error(vm, EXC_RUNTIME, "generator ignored GeneratorExit");
+  } else if (co->status == CO_NEW) {
+    co->status = CO_DEAD;
   }
   return VAL_NONE;
+}
+static Value m_gen_throw(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (!(v_is_ptr(MSELF) && v_ptr(MSELF)->tt == T_COROUTINE))
+    pyl_error(vm, EXC_TYPE, "throw: expected generator");
+  Coroutine* co = (Coroutine*)v_ptr(MSELF);
+  if (co->status == CO_DEAD) {
+    Value e = MARG(1);
+    if (v_is_ptr(e) && v_ptr(e)->tt == T_TYPE) e = pyl_call(vm, e, nullptr, 0);
+    pyl_throw(vm, e);
+  }
+  Value e = MARG(1);
+  if (v_is_ptr(e) && v_ptr(e)->tt == T_TYPE) e = pyl_call(vm, e, nullptr, 0);
+  if (!(v_is_ptr(e) && v_ptr(e)->tt == T_INSTANCE))
+    pyl_error(vm, EXC_TYPE, "throw() expects an exception instance");
+  co->pending_exc = e;
+  gc_barrier(vm, (GCObject*)co, e);
+  bool errored;
+  Value r = pyl_resume(vm, co, VAL_NONE, &errored);
+  if (errored) pyl_throw(vm, r);
+  return r;
 }
 
 void rt_register_methods(VM& vm) {
@@ -538,6 +586,7 @@ void rt_register_methods(VM& vm) {
 
   reg_method(vm, PK_GENERATOR, "send", m_gen_send);
   reg_method(vm, PK_GENERATOR, "close", m_gen_close);
+  reg_method(vm, PK_GENERATOR, "throw", m_gen_throw);
 }
 
 }  // namespace pyl

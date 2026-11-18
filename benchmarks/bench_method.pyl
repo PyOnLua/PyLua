@@ -1,0 +1,28 @@
+# bench_method.pyl — 方法调用与属性访问密集（GETFIELD IC 目标场景）
+import time
+class Point:
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+    def dist2(self):
+        return self.x * self.x + self.y * self.y
+    def move(self, dx, dy):
+        self.x += dx
+        self.y += dy
+        return self
+
+t0 = time.time()
+p = Point(1, 2)
+total = 0
+for i in range(100000):
+    p.move(1, 1)
+    total += p.dist2()
+t1 = time.time()
+print('method+attr 100k:', total % 1000003, 'in', round(t1 - t0, 3), 's')
+
+t0 = time.time()
+s = 0
+for i in range(100000):
+    s += i * 2
+t1 = time.time()
+print('loop arith 100k:', s, 'in', round(t1 - t0, 3), 's')

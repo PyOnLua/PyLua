@@ -30,6 +30,16 @@ const char* op_name(Op op) { return op < OP_COUNT ? opnames[op] : "?"; }
 // ============================================================
 // 错误通道
 // ============================================================
+// ---------------- 内联缓存（技术方案 §5.3）----------------
+// 侧表懒分配（Proto.ics，长 ncode）；val 是 GC 引用：写入走 barrier，遍历在 gc.cpp T_PROTO
+static ICSlot* ics_at(VM& vm, Proto* p, uint32_t pcidx) {
+  if (!p->ics) {
+    p->ics = (ICSlot*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, p->ncode * sizeof(ICSlot));
+    memset(p->ics, 0, p->ncode * sizeof(ICSlot));
+  }
+  return &p->ics[pcidx];
+}
+
 [[noreturn]] void pyl_throw(VM& vm, Value exc) {
   vm.err = exc;
   vm.err_pending = 1;
@@ -128,6 +138,13 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
     switch (v_ptr(a)->tt) {
       case T_STR: {
         Str* x = (Str*)v_ptr(a), * y = (Str*)v_ptr(b);
+        uint32_t total = x->len + y->len;
+        if (total <= 96) {  // 小拼接：栈缓冲免分配（热点路径）
+          char buf[96];
+          memcpy(buf, x->data, x->len);
+          memcpy(buf + x->len, y->data, y->len);
+          return v_ptrv(pyl_str_raw(vm, buf, total));
+        }
         StrBuf sb;
         sb.init();
         sb.put(vm, x->data, x->len);
@@ -548,6 +565,9 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs) {
 static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw) {
   Coroutine* co = vm.co;
   stack_grow(vm, co, func_idx + nargs + 2 + 64);
+  // 参数区必须计入 stack_top：native 内部再调 pyl_call 时以 stack_top 为起点，
+  // 否则写入错位区（覆盖上层帧寄存器——表现依赖残留值，极不稳定）
+  if (co->stack_top < func_idx + nargs + 2) co->stack_top = func_idx + nargs + 2;
   Value f = co->stack[func_idx];
   if (f == VAL_UNDEF) pyl_error(vm, EXC_NAME, "local variable referenced before assignment");
   if (!v_is_ptr(f)) pyl_error(vm, EXC_TYPE, "'%s' object is not callable", pyl_type_name(vm, f));
@@ -693,6 +713,13 @@ static Value pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
     return vm.err;  // 上抛给 pyl_call / pyl_resume
   }
   vm.recover = &rec;
+  if (vm.err_pending) {
+    // 生成器 throw/close 注入：恢复点即异常点（直接回溯，不经 longjmp——
+    // 避免 setjmp 变量快照语义在 O1 下的不确定行为）
+    if (unwind_find(vm, entry_ci, &ci, &base, &proto, &pc)) goto enter_loop;
+    vm.recover = saved_recover;
+    return vm.err;
+  }
 
 enter_loop:;
 
@@ -758,12 +785,37 @@ enter_loop:;
       Function* fn = (Function*)v_ptr(*ci->func);
       Dict* env = (Dict*)v_ptr(*fn->upvals[0]->slot);
       Str* name = (Str*)v_ptr(proto->k[i_bx(inst)]);
+      // IC：env+name+双版本 命中直取
+      ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
+      if (ic->valid && ic->kind == 3 && ic->key1 == (uintptr_t)env &&
+          ic->key2 == (uintptr_t)name && ic->ver1 == env->version &&
+          ic->ver2 == vm.builtins->version) {
+        R(i_a(inst)) = ic->val;
+        VM_BREAK();
+      }
       Value out;
       if (env && dict_get(vm, env, v_ptrv(name), &out)) {
+        ic->key1 = (uintptr_t)env;
+        ic->key2 = (uintptr_t)name;
+        ic->ver1 = env->version;
+        ic->ver2 = vm.builtins->version;
+        ic->val = out;
+        ic->kind = 3;
+        ic->valid = 1;
+        gc_barrier(vm, (GCObject*)proto, out);
+        R(i_a(inst)) = out;
+      } else if (dict_get(vm, vm.builtins, v_ptrv(name), &out)) {
+        ic->key1 = (uintptr_t)env;
+        ic->key2 = (uintptr_t)name;
+        ic->ver1 = env->version;
+        ic->ver2 = vm.builtins->version;
+        ic->val = out;
+        ic->kind = 3;
+        ic->valid = 1;
+        gc_barrier(vm, (GCObject*)proto, out);
         R(i_a(inst)) = out;
       } else {
-        if (dict_get(vm, vm.builtins, v_ptrv(name), &out)) R(i_a(inst)) = out;
-        else pyl_error(vm, EXC_NAME, "name '%s' is not defined", name->data);
+        pyl_error(vm, EXC_NAME, "name '%s' is not defined", name->data);
       }
       VM_BREAK();
     }
@@ -787,8 +839,60 @@ enter_loop:;
     }
 
     VM_CASE(GETFIELD) {
-      chk_def(vm, R(i_b(inst)));
-      R(i_a(inst)) = pyl_getattr(vm, R(i_b(inst)), (Str*)v_ptr(proto->k[i_c(inst)]));
+      Value obj = R(i_b(inst));
+      chk_def(vm, obj);
+      Str* name = (Str*)v_ptr(proto->k[i_c(inst)]);
+      // 指纹：kind1(方法)=类型级（与实例无关）；kind2(值)=实例级（值随实例/时间变化）
+      uintptr_t fp_m, fp_v;
+      uint32_t ver_type = 0, ver_attrs = 0;
+      if (v_is_ptr(obj)) {
+        GCObject* o = v_ptr(obj);
+        if (o->tt == T_INSTANCE) {
+          Instance* in = (Instance*)o;
+          Type* t = in->type;
+          fp_m = (uintptr_t)t;
+          fp_v = (uintptr_t)in;
+          ver_type = t->dict ? t->dict->version : 0;
+          ver_attrs = in->attrs_version;
+        } else {
+          fp_m = fp_v = (uintptr_t)o->tt << 8;  // 原生类型方法表/属性运行期不变
+        }
+      } else {
+        fp_m = fp_v = (uintptr_t)vtag(obj) << 40;
+      }
+      ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
+      if (ic->valid && ic->kind == 1 && ic->key1 == fp_m &&
+          ic->key2 == (uintptr_t)name && ic->ver1 == ver_type) {
+        Bound* b = (Bound*)gc_alloc(vm, T_BOUND, sizeof(Bound));
+        b->self = obj;
+        b->func = ic->val;
+        R(i_a(inst)) = v_ptrv(b);
+        VM_BREAK();
+      }
+      if (ic->valid && ic->kind == 2 && ic->key1 == fp_v &&
+          ic->key2 == (uintptr_t)name && ic->ver1 == ver_type && ic->ver2 == ver_attrs) {
+        R(i_a(inst)) = ic->val;
+        VM_BREAK();
+      }
+      Value raw;
+      int kind = pyl_lookup_attr(vm, obj, name, &raw);
+      if (kind == 1) {
+        Bound* b = (Bound*)gc_alloc(vm, T_BOUND, sizeof(Bound));
+        b->self = obj;
+        b->func = raw;
+        R(i_a(inst)) = v_ptrv(b);
+        ic->key1 = fp_m; ic->key2 = (uintptr_t)name; ic->ver1 = ver_type;
+        ic->val = raw; ic->kind = 1; ic->valid = 1;
+        gc_barrier(vm, (GCObject*)proto, raw);
+      } else if (kind == 2) {
+        R(i_a(inst)) = raw;
+        ic->key1 = fp_v; ic->key2 = (uintptr_t)name;
+        ic->ver1 = ver_type; ic->ver2 = ver_attrs;
+        ic->val = raw; ic->kind = 2; ic->valid = 1;
+        gc_barrier(vm, (GCObject*)proto, raw);
+      } else {
+        R(i_a(inst)) = pyl_getattr(vm, obj, name);  // 慢路径（含异常），不缓存
+      }
       VM_BREAK();
     }
     VM_CASE(SETFIELD) {
@@ -1022,6 +1126,7 @@ enter_loop:;
       Coroutine* caller = co->prev;
       caller->status = CO_RUNNING;
       vm.co = caller;
+      vm.recover = saved_recover;  // 本 execute 帧即将被 rf.jb 弹出（局部 saved，勿用会被嵌套覆盖的全局槽）
       longjmp(vm.resume_top->jb, 1);
     }
     VM_CASE(RESUMEVAL) R(i_a(inst)) = vm.co->resume_arg; VM_BREAK();
@@ -1100,6 +1205,7 @@ Coroutine* pyl_new_coroutine(VM& vm, Value func, List* args) {
   co->prev = nullptr;
   co->resume_arg = VAL_NONE;
   co->yield_value = VAL_NONE;
+  co->pending_exc = VAL_NONE;
   co->err_flag = 0;
   return co;
 }
@@ -1127,6 +1233,13 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
     vm.resume_top = rf.prev;
     *errored = co->err_flag != 0;
     return co->yield_value;
+  }
+
+  // throw/close 注入：恢复点即异常点（execute 入口的 err_pending 检查接管）
+  if (co->pending_exc != VAL_NONE) {
+    vm.err = co->pending_exc;
+    vm.err_pending = 1;
+    co->pending_exc = VAL_NONE;
   }
 
   Value r;
@@ -1200,6 +1313,25 @@ Value pyl_call_string(VM& vm, const char* src, uint32_t len, const char* chunkna
   Dict* env = pyl_new_dict(vm);
   dict_set(vm, env, v_ptrv(pyl_str_c(vm, "__name__")), v_ptrv(pyl_str_c(vm, "__main__")));
   return pyl_call(vm, make_module_fn(vm, p, env), nullptr, 0);
+}
+
+// 执行已编译 Proto（.plc 加载路径；env 为 NULL 时新建模块环境）
+int pyl_run_proto(VM& vm, Proto* p, Dict* env) {
+  if (!env) {
+    env = pyl_new_dict(vm);
+    dict_set(vm, env, v_ptrv(pyl_str_c(vm, "__name__")), v_ptrv(pyl_str_c(vm, "__main__")));
+  }
+  return pyl_run_function(vm, make_module_fn(vm, p, env));
+}
+
+// 受保护的顶层运行（traceback + 退出码）；env 版供 REPL 持久化全局
+int pyl_run_source_env(VM& vm, const char* src, uint32_t len, const char* chunkname, Dict* env) {
+  Proto* p = pyl_compile(vm, src, len, chunkname, "__main__");
+  if (!p) return 2;
+  Value have;
+  if (!dict_get(vm, env, v_ptrv(pyl_str_c(vm, "__name__")), &have))
+    dict_set(vm, env, v_ptrv(pyl_str_c(vm, "__name__")), v_ptrv(pyl_str_c(vm, "__main__")));
+  return pyl_run_function(vm, make_module_fn(vm, p, env));
 }
 
 // 受保护的顶层运行（traceback + 退出码）；返回 0 成功

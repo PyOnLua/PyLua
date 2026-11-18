@@ -52,6 +52,8 @@ static const char* PRELUDE_SRC =
     "class ValueError(Exception):\n"
     "    pass\n"
     "class ZeroDivisionError(ArithmeticError):\n"
+    "    pass\n"
+    "class GeneratorExit(BaseException):\n"
     "    pass\n";
 
 void rt_run_prelude(VM& vm) {

@@ -31,17 +31,9 @@ static void gc_mark_value(VM& vm, Value v);
 static void traverse_obj(VM& vm, GCObject* o, bool minor_skip_old);
 
 static void mark_obj_gray(VM& vm, GCObject* o) {
+  if (vm.gc.in_minor && (o->marked & GC_OLD)) return;  // 分代 minor：OLD 子图不追（记忆集另行）
   uint8_t c = o->marked & 0x3;
-  if (c == GC_GRAY || c == GC_BLACK) {
-#ifdef PYL_VM_TRACE
-    if (c == GC_BLACK && o->tt == T_TYPE) {
-      char tb[80];
-      int tn = snprintf(tb, sizeof(tb), "[gc] early-black type o=%p\n", (void*)o);
-      if (tn > 0) _write(2, tb, (unsigned)tn);
-    }
-#endif
-    return;
-  }
+  if (c == GC_GRAY || c == GC_BLACK) return;
   o->marked = (o->marked & ~0x3) | GC_GRAY;
   gray_push(vm, o);
 }
@@ -81,6 +73,9 @@ static void traverse_obj(VM& vm, GCObject* o, bool minor_skip_old) {
       for (uint32_t i = 0; i < p->nprotos; i++) gc_mark_value(vm, v_ptrv(p->protos[i]));
       for (uint32_t i = 0; i < p->nupvals; i++)
         if (p->upvals[i].name) gc_mark_value(vm, v_ptrv(p->upvals[i].name));
+      if (p->ics)  // 内联缓存槽的 val 是 GC 引用
+        for (uint32_t i = 0; i < p->ncode; i++)
+          if (p->ics[i].valid) gc_mark_value(vm, p->ics[i].val);
       break;
     }
     case T_FUNCTION: {
@@ -130,9 +125,16 @@ static void traverse_obj(VM& vm, GCObject* o, bool minor_skip_old) {
       if (co->gen_args) gc_mark_value(vm, v_ptrv(co->gen_args));
       gc_mark_value(vm, co->resume_arg);
       gc_mark_value(vm, co->yield_value);
+      gc_mark_value(vm, co->pending_exc);
       break;
     }
     case T_ITER: gc_mark_value(vm, ((Iter*)o)->src); break;
+    case T_SUPER: {
+      Super* sp = (Super*)o;
+      gc_mark_value(vm, v_ptrv(sp->cls));
+      gc_mark_value(vm, sp->obj);
+      break;
+    }
     default: break;  // T_STR/T_INT64/T_RANGE/T_SLICE 无子引用
   }
 }
@@ -154,8 +156,13 @@ static void gc_mark_roots(VM& vm, bool minor) {
   for (uint32_t i = 0; i < vm.main_co.stack_top && i < vm.main_co.stacksize; i++)
     gc_mark_value(vm, vm.main_co.stack[i]);
   if (minor) {
+    // 分代 minor：执行链协程强制 traverse（OLD 协程栈上的幼年对象仍活）
     for (Coroutine* c = vm.co; c && c != &vm.main_co; c = c->prev)
-      mark_obj_gray(vm, (GCObject*)c);
+      traverse_obj(vm, (GCObject*)c, false);
+    // 其余协程（挂起生成器）同理：OLD 协程的幼年栈对象活
+    for (GCObject* o = vm.gc.objects; o; o = o->next)
+      if (o->tt == T_COROUTINE && !(o->marked & GC_OLD))
+        mark_obj_gray(vm, o);
   } else {
     // major：全部协程对象保守作根（含挂起生成器；避免 C 栈裸引用的误回收）
     for (GCObject* o = vm.gc.objects; o; o = o->next)
@@ -189,13 +196,6 @@ static void propagate_all(VM& vm, bool minor) {
   GC& g = vm.gc;
   while (g.gray_n > 0) {
     GCObject* o = g.gray[--g.gray_n];
-#ifdef PYL_VM_TRACE
-    {
-      char tb[64];
-      int tn = snprintf(tb, sizeof(tb), "[gc] pop tt=%u o=%p\n", (unsigned)o->tt, (void*)o);
-      if (tn > 0) _write(2, tb, (unsigned)tn);
-    }
-#endif
     o->marked = (o->marked & ~0x3) | GC_BLACK;
     traverse_obj(vm, o, minor);
   }
@@ -204,14 +204,90 @@ static void propagate_all(VM& vm, bool minor) {
 // ---------------- 回收 ----------------
 // v1 策略（技术方案 §4.3 允许）：STW 全量三色 Mark-Sweep，无白位翻转协议
 //（翻转是增量 GC 的机制，STW 下徒增边角复杂度）；分代/增量列为 M5 优化项。
-static void sweep_full(VM& vm) {
+// [实验 B] 释放前反向扫描：谁还引用着待死对象？（直接指认漏标链条）
+static void report_still_referenced(VM& vm, GCObject* victim) {
+  auto refs_value = [&](Value v) -> bool {
+    return v_is_ptr(v) && v_ptr(v) == victim;
+  };
+  for (GCObject* o = vm.gc.objects; o; o = o->next) {
+    if (o == victim) continue;
+    bool hit = false;
+    switch (o->tt) {
+      case T_LIST: {
+        List* l = (List*)o;
+        for (uint32_t i = 0; i < l->size && !hit; i++) hit = refs_value(l->items[i]);
+        break;
+      }
+      case T_DICT: {
+        Dict* d = (Dict*)o;
+        for (uint32_t i = 0; i < d->esize && !hit; i++) {
+          if (d->entries[i].k == VAL_UNDEF) continue;
+          hit = refs_value(d->entries[i].k) || refs_value(d->entries[i].v);
+        }
+        break;
+      }
+      case T_TUPLE: {
+        Tuple* t = (Tuple*)o;
+        for (uint32_t i = 0; i < t->len && !hit; i++) hit = refs_value(t->items[i]);
+        break;
+      }
+      case T_INSTANCE: hit = refs_value(v_ptrv(((Instance*)o)->type)); break;
+      case T_TYPE: {
+        Type* t = (Type*)o;
+        for (uint32_t i = 0; i < t->nmro && !hit; i++) hit = refs_value(v_ptrv(t->mro[i]));
+        break;
+      }
+      case T_FUNCTION: {
+        Function* f = (Function*)o;
+        hit = refs_value(v_ptrv(f->p));
+        break;
+      }
+      case T_BOUND: {
+        Bound* b = (Bound*)o;
+        hit = refs_value(b->self) || refs_value(b->func);
+        break;
+      }
+      case T_UPVAL: {
+        Upvalue* u = (Upvalue*)o;
+        hit = refs_value(u->closed) || (u->slot && refs_value(*u->slot));
+        break;
+      }
+      default: break;
+    }
+    if (hit) {
+      char tb[128];
+      int tn = snprintf(tb, sizeof(tb),
+                        "[gc] LEAK-PATH: victim(tt=%u,o=%p) referenced by live tt=%u o=%p marked=%u\n",
+                        (unsigned)victim->tt, (void*)victim, (unsigned)o->tt, (void*)o,
+                        (unsigned)(o->marked & 3));
+      if (tn > 0) _write(2, tb, (unsigned)tn);
+    }
+  }
+}
+
+static void sweep_full(VM& vm, bool minor) {
   GC& g = vm.gc;
   GCObject** link = &g.objects;
   g.total_bytes = 0;
   while (*link) {
     GCObject* o = *link;
-    bool dead = (o->marked & 0x3) == GC_WHITE0;  // 仅纯白判死；灰色残留（如中断痕迹）存活至下轮
+    bool is_old = (o->marked & GC_OLD) != 0;
+    bool dead = (o->marked & 0x3) == GC_WHITE0;  // 仅纯白判死
+    if (minor && is_old) dead = false;           // 分代：OLD 只交 major
     if (dead) {
+#ifdef PYL_VM_TRACE
+      if (o->tt == T_TYPE || o->tt == T_INSTANCE || o->tt == T_FUNCTION) {
+        report_still_referenced(vm, o);
+        const char* nm = "?";
+        if (o->tt == T_TYPE && ((Type*)o)->name) nm = ((Type*)o)->name->data;
+        if (o->tt == T_FUNCTION && ((Function*)o)->p && ((Function*)o)->p->name)
+          nm = ((Function*)o)->p->name->data;
+        char tb[96];
+        int tn = snprintf(tb, sizeof(tb), "[gc#%u] FREE tt=%u o=%p name=%s\n",
+                          vm.gc.minor_count + 1, (unsigned)o->tt, (void*)o, nm);
+        if (tn > 0) _write(2, tb, (unsigned)tn);
+      }
+#endif
       if (o->tt == T_STR && (o->marked & GC_INTERNED)) strtab_remove(vm, (Str*)o);
       if (o->tt == T_UPVAL) {
         // 开放 upvalue 链摘除（防 find_open_upval 走到悬空节点造成错误共享）
@@ -228,6 +304,10 @@ static void sweep_full(VM& vm) {
       gc_free_payload(vm, o);
       vm.alloc_fn(vm.alloc_ud, o, o->size, 0);
     } else {
+      if (minor && !is_old) {
+        o->marked |= GC_OLD;             // 幼年幸存 → 晋升
+        o->marked &= (uint8_t)~0x3u;     // 色位复位白（full 轮自行重标）
+      }
       g.total_bytes += o->size;
       link = &o->next;
     }
@@ -261,7 +341,7 @@ void gc_full(VM& vm) {
   gc_mark_roots(vm, false);
   propagate_all(vm, false);
   // 3) 清扫
-  sweep_full(vm);
+  sweep_full(vm, false);
 #ifdef PYL_VM_TRACE
   gc_debug_validate(vm);
 #endif
@@ -270,7 +350,30 @@ void gc_full(VM& vm) {
   g.live_bytes_last_major = g.total_bytes;
 }
 
-void gc_minor(VM& vm) { gc_full(vm); }  // v1：分代并入全量（M5 拆分）
+// 分代 minor：只回收幼年代。OLD 子图经记忆集（写屏障登记的 OLD→幼年边）保持存活。
+void gc_minor(VM& vm) {
+  GC& g = vm.gc;
+  if (g.freeze) return;
+  g.in_minor = 1;
+  // 1) 清白（&3 全 0；OLD 判定靠 GC_OLD 位，不受影响）
+  for (GCObject* o = g.objects; o; o = o->next) o->marked &= (uint8_t)~0x3u;
+  // 2) 幼年根标记 + 记忆集（OLD 容器的幼年子代）
+  g.gray_n = 0;
+  gc_mark_roots(vm, true);
+  for (uint32_t i = 0; i < g.rem_n; i++)
+    traverse_obj(vm, g.remembered[i], false);
+  propagate_all(vm, true);
+  // 3) 清扫幼年代（幸存晋升 OLD）
+  sweep_full(vm, true);
+  g.in_minor = 0;
+#ifdef PYL_VM_TRACE
+  gc_debug_validate(vm);
+#endif
+  g.rem_n = 0;
+  for (GCObject* o = g.objects; o; o = o->next) o->marked &= (uint8_t)~GC_REMEMBERED;
+  g.young_bytes = 0;
+  g.minor_count++;
+}
 
 void gc_check(VM& vm) {
   GC& g = vm.gc;
@@ -281,7 +384,14 @@ void gc_check(VM& vm) {
   }
   size_t young_threshold = g.total_bytes / 4;
   if (young_threshold < 256 * 1024) young_threshold = 256 * 1024;
-  if (g.young_bytes > young_threshold) gc_full(vm);
+  if (g.young_bytes > young_threshold) {
+    gc_minor(vm);
+    // major 触发：存活量翻倍或 minor 累计达阈值
+    if (g.total_bytes > g.live_bytes_last_major * 2 ||
+        (g.minor_count >= 16 && g.total_bytes > 1024 * 1024)) {
+      gc_full(vm);
+    }
+  }
 }
 
 void gc_barrier(VM& vm, GCObject* holder, Value v) {
@@ -330,9 +440,13 @@ void gc_debug_validate(VM& vm) {
       bad = !in_list((GCObject*)in->type);
       why = "instance->type dangling";
       if (bad) {
-        int tn2 = snprintf(tb, sizeof(tb), "[gc]   detail: inst=%p type=%p type->tt=%u\n",
+        int tn2 = snprintf(tb, sizeof(tb),
+                           "[gc]   detail: inst=%p type=%p type->tt=%u name=%s marked=%u\n",
                            (void*)in, (void*)in->type,
-                           in->type ? (unsigned)((GCObject*)in->type)->tt : 999u);
+                           in->type ? (unsigned)((GCObject*)in->type)->tt : 999u,
+                           (in->type && in->type->name && in->type->name->len < 40)
+                               ? in->type->name->data : "?",
+                           (unsigned)(o->marked & 3));
         if (tn2 > 0) _write(2, tb, (unsigned)tn2);
       }
     } else if (o->tt == T_TYPE) {
@@ -401,7 +515,7 @@ void gc_free_payload(VM& vm, GCObject* o) {
     case T_PROTO: {
       Proto* p = (Proto*)o;
       free1(p->code); free1(p->lines); free1(p->k); free1(p->protos);
-      free1(p->upvals); free1(p->param_names); free1(p->tryb);
+      free1(p->upvals); free1(p->param_names); free1(p->tryb); free1(p->ics);
       break;
     }
     case T_FUNCTION: break;  // upvals 数组内联于对象尾部，不单独释放

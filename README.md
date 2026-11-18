@@ -2,6 +2,8 @@
 
 **语法像 Python、内核像 Lua 的轻量脚本语言**——Lua 5.5 风格的寄存器虚拟机，承载一套精简的 Python 语义。C++20 实现（`-fno-exceptions -fno-rtti`），单库 + CLI。
 
+> 📖 **[使用说明](docs/使用说明.md)**（构建/CLI/REPL/import/标准库/FAQ）　|　[语言规范](docs/语言规范.md)　|　[实施报告](docs/实施报告.md)　|　[已知问题](docs/已知问题.md)
+
 ## 快速开始
 
 ```bash

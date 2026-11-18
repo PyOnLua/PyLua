@@ -28,6 +28,7 @@ static void mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
   n->name = pyl_str_c(vm, name);
   n->fn = fn;
+  n->user = nullptr;
   dict_set(vm, m->globals, v_ptrv(n->name), v_ptrv(n));
 }
 static void mod_num(VM& vm, Module* m, const char* name, double v) {

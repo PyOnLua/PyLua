@@ -1,0 +1,13 @@
+class Greeter:
+    def __init__(self, name):
+        self.name = name
+    def greet(self):
+        return f'Hello, {self.name}!'
+
+def fib(n):
+    return n if n < 2 else fib(n - 1) + fib(n - 2)
+
+g = Greeter('World')
+print(g.greet())
+print('fib(20) =', fib(20))
+print([x * x for x in range(6) if x % 2 == 0])
