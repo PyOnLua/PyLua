@@ -1248,6 +1248,8 @@ struct Parser {
       case TK_INT: {
         Node* n = nd(NK_Num);
         n->ival = t.ival;
+        n->op = (t.op == 2) ? 2 : 0;  // v0.5：op=2 大整数字面量（str=数字串，ival=进制）
+        if (t.op == 2) n->str = t.str;
         advance();
         return n;
       }

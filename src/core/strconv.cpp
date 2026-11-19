@@ -312,6 +312,18 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
     char buf[512];
     int n;
     if (type == 'd' || type == 'i' || type == 'u' || type == 'x' || type == 'X' || type == 'o') {
+      if (v_is_bigint(av)) {  // v0.5：大整数 %d/%i/%u（十进制右对齐；hex/oct 不支持）
+        if (type == 'x' || type == 'X' || type == 'o')
+          pyl_error(vm, EXC_TYPE,
+                    "%%%c format of big integers is not supported in this version", type);
+        Str* s = bi_to_str(vm, (BigInt*)v_ptr(av));
+        uint32_t pin2 = gc_pin(vm, v_ptrv(s));
+        int64_t pad = width - (int64_t)s->len;
+        while (pad-- > 0) sb.putc1(vm, ' ');
+        sb.put(vm, s->data, s->len);
+        gc_unpin(vm, pin2);
+        continue;
+      }
       int64_t iv;
       if (!v_as_int64(vm, av, &iv))
         pyl_error(vm, EXC_TYPE, "%%%c format: an integer is required", type);

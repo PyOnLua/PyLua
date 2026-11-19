@@ -241,7 +241,8 @@ bool Lexer::lex_number(Token& t) {
     int base = peekc(1) == 'x' || peekc(1) == 'X' ? 16 : (peekc(1) == 'o' || peekc(1) == 'O' ? 8 : 2);
     pos += 2;
     uint64_t v = 0;
-    bool any = false;
+    bool any = false, over = false;
+    std::string digits;
     while (true) {
       int c = peekc();
       if (c == '_') { pos++; continue; }
@@ -251,11 +252,11 @@ bool Lexer::lex_number(Token& t) {
       else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
       else break;
       if (d >= base) break;
-      if (v > (UINT64_MAX - (uint64_t)d) / (uint64_t)base) {
-        err = {line, "int literal too large"};
-        return false;
+      digits.push_back((char)c);
+      if (!over) {
+        if (v > (UINT64_MAX - (uint64_t)d) / (uint64_t)base) over = true;  // 超 u64：仍收数字
+        else v = v * (uint64_t)base + (uint64_t)d;
       }
-      v = v * (uint64_t)base + (uint64_t)d;
       any = true;
       pos++;
     }
@@ -263,12 +264,16 @@ bool Lexer::lex_number(Token& t) {
       err = {line, "invalid number literal"};
       return false;
     }
-    if (v > (uint64_t)INT64_MAX) {
-      err = {line, "int literal too large (bignum not supported)"};
-      return false;
+    if (!over && v <= (uint64_t)INT64_MAX) {
+      t.kind = TK_INT;
+      t.ival = (int64_t)v;
+      return true;
     }
+    // 超 i64 界：大整数字面量（v0.5；op=2 标记 + 数字串 + 进制，codegen 解析为常量）
     t.kind = TK_INT;
-    t.ival = (int64_t)v;
+    t.op = 2;
+    t.ival = base;
+    t.str = pyl_str_new(vm, digits.data(), (uint32_t)digits.size(), false);
     return true;
   }
   while (true) {
@@ -303,9 +308,11 @@ bool Lexer::lex_number(Token& t) {
   }
   int64_t v = 0;
   if (!str_to_int64(s.data(), (uint32_t)s.size(), &v) || v < 0) {
-    // 超出 i64：按 float 兜底（Python 语义近似；bignum 未支持）
-    t.kind = TK_FLOAT;
-    t.dval = strtod(s.c_str(), nullptr);
+    // 超 i64 界：大整数字面量（v0.5；原按 float 兜底静默丢精度）
+    t.kind = TK_INT;
+    t.op = 2;
+    t.ival = 10;
+    t.str = pyl_str_new(vm, s.data(), (uint32_t)s.size(), false);
     return true;
   }
   t.kind = TK_INT;

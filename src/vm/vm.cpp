@@ -122,12 +122,6 @@ static const char* arith_name(Op op) {
   }
 }
 
-static Value wrap_int(VM& vm, __int128 r) {
-  if (r > (__int128)INT64_MAX || r < (__int128)INT64_MIN)
-    pyl_error(vm, EXC_OVERFLOW, "integer arithmetic result too large (bignum is not supported)");
-  return pyl_int(vm, (int64_t)r);
-}
-
 static Value dunder_arith(VM& vm, Op op, Value a, Value b) {
   static const char* lnames[] = {"__add__","__sub__","__mul__","__truediv__","__floordiv__",
                                  "__mod__","__pow__"};
@@ -308,6 +302,18 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
     }
   }
   if (op >= OP_BAND && op <= OP_SHR) {  // 位运算仅整数
+    if (v_is_bigint(a) || v_is_bigint(b)) {  // v0.5：移位走 bigint；位与/或/异或暂不支持
+      if (op == OP_SHL || op == OP_SHR) {
+        Value big = v_is_bigint(a) ? a : b;
+        Value cnt = v_is_bigint(a) ? b : a;
+        int64_t n;
+        if (!v_as_int64(vm, cnt, &n))
+          pyl_error(vm, EXC_TYPE, "shift count must be int");
+        return big_shift(vm, bi_of_value(vm, big), n, op == OP_SHL);
+      }
+      pyl_error(vm, EXC_TYPE,
+                "bitwise operations on big integers are not supported in this version");
+    }
     int64_t ia, ib;
     if (v_as_int64(vm, a, &ia) && v_as_int64(vm, b, &ib)) {
       switch (op) {
@@ -316,8 +322,11 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
         case OP_BXOR: return pyl_int(vm, ia ^ ib);
         case OP_SHL: {
           if (ib < 0) pyl_error(vm, EXC_VALUE, "negative shift count");
-          if (ib >= 63) pyl_error(vm, EXC_OVERFLOW, "shift result too large");
-          return wrap_int(vm, (__int128)ia << ib);
+          if (ib >= 62) return big_shift(vm, bi_from_i64(vm, ia), ib, true);
+          __int128 r = (__int128)ia << ib;
+          if (r > (__int128)INT64_MAX || r < (__int128)INT64_MIN)
+            return big_shift(vm, bi_from_i64(vm, ia), ib, true);
+          return pyl_int(vm, (int64_t)r);
         }
         case OP_SHR: {
           if (ib < 0) pyl_error(vm, EXC_VALUE, "negative shift count");
@@ -360,18 +369,31 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
     }
   }
 
+  // v0.5：bigint 参与（另一侧为 float 时已在上方 double 分支处理）→ 大整数路径
+  if ((v_is_bigint(a) || v_is_bigint(b)) &&
+      (op == OP_ADD || op == OP_SUB || op == OP_MUL || op == OP_DIV ||
+       op == OP_IDIV || op == OP_MOD || op == OP_POW))
+    return big_arith(vm, op, bi_of_value(vm, a), bi_of_value(vm, b));
+
   int64_t ia, ib;
   if (v_as_int64(vm, a, &ia) && v_as_int64(vm, b, &ib)) {
+    // i64 溢出 → 晋升 bigint（v0.5；原为 OverflowError）
+    auto wrap128 = [&](__int128 r) -> Value {
+      if (r > (__int128)INT64_MAX || r < (__int128)INT64_MIN)
+        return big_arith(vm, op, bi_from_i64(vm, ia), bi_from_i64(vm, ib));
+      return pyl_int(vm, (int64_t)r);
+    };
     switch (op) {
-      case OP_ADD: return wrap_int(vm, (__int128)ia + ib);
-      case OP_SUB: return wrap_int(vm, (__int128)ia - ib);
-      case OP_MUL: return wrap_int(vm, (__int128)ia * ib);
+      case OP_ADD: return wrap128((__int128)ia + ib);
+      case OP_SUB: return wrap128((__int128)ia - ib);
+      case OP_MUL: return wrap128((__int128)ia * ib);
       case OP_DIV:
         if (ib == 0) pyl_error(vm, EXC_ZERODIV, "division by zero");
         return v_dblv((double)ia / (double)ib);
       case OP_IDIV: {
         if (ib == 0) pyl_error(vm, EXC_ZERODIV, "integer division or modulo by zero");
-        if (ia == INT64_MIN && ib == -1) pyl_error(vm, EXC_OVERFLOW, "integer division result too large");
+        if (ia == INT64_MIN && ib == -1)  // |q| = 2^63 超 i64 → bigint
+          return big_arith(vm, OP_IDIV, bi_from_i64(vm, ia), bi_from_i64(vm, ib));
         int64_t q = ia / ib;
         if ((ia % ib != 0) && ((ia < 0) != (ib < 0))) q--;
         return pyl_int(vm, q);
@@ -388,20 +410,24 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
           if (ia == 0) pyl_error(vm, EXC_ZERODIV, "zero to a negative power");
           return v_dblv(pow((double)ia, (double)ib));
         }
+        if (ia == 0) return pyl_int(vm, ib == 0 ? 1 : 0);
+        if (ia == 1) return pyl_int(vm, 1);
+        if (ia == -1) return pyl_int(vm, (ib & 1) ? -1 : 1);
         __int128 r = 1, b128 = ia;
         int64_t e = ib;
         while (e > 0) {
           if (e & 1) {
             r *= b128;
             if (r > (__int128)INT64_MAX || r < (__int128)INT64_MIN)
-              pyl_error(vm, EXC_OVERFLOW, "integer exponentiation result too large");
+              return big_pow_i(vm, ia, ib);  // 晋升：以原值精确重算
           }
           e >>= 1;
           if (e) {
+            // 平方前界检：|b128|>2^62 则平方溢出 int128（回绕可伪装小值——
+            // 2^128 回绕恰为 0 曾绕过事后检测）；界内 r×b128 ≤ 2^125 永不回绕
+            if (b128 > ((__int128)1 << 62) || b128 < -((__int128)1 << 62))
+              return big_pow_i(vm, ia, ib);
             b128 *= b128;
-            // 平方基超界且仍有位待乘：结果必然溢出（ia∈{-1,0,1} 时 b128 永不超界）
-            if (b128 > (__int128)INT64_MAX * 4 || b128 < (__int128)INT64_MIN * 4)
-              pyl_error(vm, EXC_OVERFLOW, "integer exponentiation result too large");
           }
         }
         return pyl_int(vm, (int64_t)r);
@@ -422,9 +448,12 @@ Value pyl_unary(VM& vm, Op op, Value a) {
     if (v_is_int(a)) return pyl_int(vm, -v_int(a));
     int64_t i;
     if (v_as_int64(vm, a, &i)) {
-      if (i == INT64_MIN) pyl_error(vm, EXC_OVERFLOW, "integer negation result too large");
+      if (i == INT64_MIN)  // -2^63 超 i64 界 → bigint（v0.5）
+        return big_arith(vm, OP_MUL, bi_from_i64(vm, i), bi_from_i64(vm, -1));
       return pyl_int(vm, -i);
     }
+    if (v_is_bigint(a))  // 符号翻转（canonical：可能降回 i64）
+      return big_arith(vm, OP_MUL, bi_of_value(vm, a), bi_from_i64(vm, -1));
     if (v_is_double(a)) return v_dblv(-v_dbl(a));
     pyl_error(vm, EXC_TYPE, "bad operand type for unary -: '%s'", pyl_type_name(vm, a));
   }
@@ -650,6 +679,7 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs) {
     case PK_INT: {
       if (nargs == 0) return pyl_int(vm, 0);
       if (v_is_int(a0)) return a0;
+      if (v_is_bigint(a0)) return a0;  // int(bigint) → 原值（v0.5）
       int64_t i;
       if (v_as_int64(vm, a0, &i)) return pyl_int(vm, i);
       if (v_is_double(a0)) {
@@ -662,6 +692,9 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs) {
         Str* s = (Str*)v_ptr(a0);
         int64_t i2;
         if (str_to_int64(s->data, s->len, &i2)) return pyl_int(vm, i2);
+        bool ok = false;  // 超 i64 界十进制 → bigint（v0.5）
+        BigInt* b = bi_from_dec(vm, s->data, s->len, &ok);
+        if (ok) return bi_canonical(vm, b);
         pyl_error(vm, EXC_VALUE, "invalid literal for int() with base 10: '%s'", s->data);
       }
       pyl_error(vm, EXC_TYPE, "int() argument must be a number or a string, not '%s'", pyl_type_name(vm, a0));
@@ -675,6 +708,8 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs) {
         if (str_to_double(s->data, s->len, &d)) return v_dblv(d);
         pyl_error(vm, EXC_VALUE, "could not convert string to float: '%s'", s->data);
       }
+      if (v_is_bigint(a0))  // 超 1.8e308 抛 OverflowError（bi_to_double）
+        return v_dblv(bi_to_double(vm, (BigInt*)v_ptr(a0)));
       int64_t i;
       if (v_as_int64(vm, a0, &i)) return v_dblv((double)i);
       pyl_error(vm, EXC_TYPE, "float() argument must be a number or a string, not '%s'", pyl_type_name(vm, a0));

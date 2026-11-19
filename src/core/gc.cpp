@@ -148,7 +148,7 @@ static void traverse_obj(VM& vm, GCObject* o, bool minor_skip_old) {
       gc_mark_value(vm, sp->obj);
       break;
     }
-    default: break;  // T_STR/T_INT64/T_RANGE/T_SLICE 无子引用
+    default: break;  // T_STR/T_INT64/T_BIGINT/T_RANGE/T_SLICE 无子引用
   }
 }
 

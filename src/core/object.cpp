@@ -30,6 +30,7 @@ bool v_as_int64(VM& vm, Value v, int64_t* out) {
   return false;
 }
 bool v_is_int_kind(VM& vm, Value v) {
+  if (v_is_bigint(v)) return true;  // 语义上是 int（v0.5；i64 取值见 v_as_int64 注）
   int64_t t;
   return v_as_int64(vm, v, &t);
 }
@@ -37,11 +38,13 @@ double v_as_double(VM& vm, Value v) {
   if (v_is_double(v)) return v_dbl(v);
   int64_t i;
   if (v_as_int64(vm, v, &i)) return (double)i;
+  if (v_is_bigint(v)) return bi_to_double(vm, (BigInt*)v_ptr(v));  // 超界抛 OverflowError
   return 0.0;
 }
 static bool v_is_num(Value v) {
   if (v_is_double(v) || v_is_int(v) || v == VAL_TRUE || v == VAL_FALSE) return true;
-  return v_is_ptr(v) && v_ptr(v)->tt == T_INT64;
+  if (!v_is_ptr(v)) return false;
+  return v_ptr(v)->tt == T_INT64 || v_ptr(v)->tt == T_BIGINT;
 }
 
 // ---------------- UTF-8 ----------------
@@ -304,6 +307,16 @@ uint64_t pyl_hash(VM& vm, Value v) {
   switch (o->tt) {
     case T_STR: return ((Str*)o)->hash;
     case T_INT64: return mix64((uint64_t)((Int64*)o)->v);
+    case T_BIGINT: {  // 肢字节 FNV-1a + 符号（表示域互斥 → 无跨表示一致哈希要求）
+      BigInt* b = (BigInt*)o;
+      uint64_t h = 1469598103934665603ull ^ (uint64_t)b->neg;
+      for (uint32_t i = 0; i < b->len; i++)
+        for (int q = 0; q < 4; q++) {
+          h ^= (b->limbs[i] >> (q * 8)) & 0xFF;
+          h *= 1099511628211ull;
+        }
+      return (uint32_t)(h ^ (h >> 32));
+    }
     case T_TUPLE: {
       Tuple* t = (Tuple*)o;
       if (!t->hash_ok) {
@@ -383,6 +396,21 @@ bool pyl_eq(VM& vm, Value a, Value b) {
   if (an && bn) {
     int64_t ia, ib;
     if (v_is_double(a) && v_is_double(b)) return v_dbl(a) == v_dbl(b);
+    if (v_is_bigint(a) || v_is_bigint(b)) {
+      // 表示域互斥：bigint 与 i64 值永不相等；bigint 与 float 经 double（精度受限）
+      if (v_is_bigint(a) && v_is_bigint(b)) {
+        BigInt* x = (BigInt*)v_ptr(a);
+        BigInt* y = (BigInt*)v_ptr(b);
+        return x->neg == y->neg && x->len == y->len &&
+               memcmp(x->limbs, y->limbs, x->len * sizeof(uint32_t)) == 0;
+      }
+      if (v_is_bigint(a)) {  // bigint vs int48/Int64
+        if (v_is_double(b)) return bi_to_double(vm, (BigInt*)v_ptr(a)) == v_dbl(b);
+        return false;  // 域互斥
+      }
+      if (v_is_double(a)) return v_dbl(a) == bi_to_double(vm, (BigInt*)v_ptr(b));
+      return false;
+    }
     if (v_is_double(a)) { v_as_int64(vm, b, &ib); return cmp_i64_dbl(ib, v_dbl(a)) == 0; }
     if (v_is_double(b)) { v_as_int64(vm, a, &ia); return cmp_i64_dbl(ia, v_dbl(b)) == 0; }
     v_as_int64(vm, a, &ia); v_as_int64(vm, b, &ib);
@@ -523,6 +551,41 @@ int pyl_cmp(VM& vm, Value a, Value b) {
       if (da != da || db != db) return 2;  // NaN 与任何数无序：</<=/>/>= 均为 False
       return da < db ? -1 : da > db ? 1 : 0;
     }
+    if (v_is_bigint(a) || v_is_bigint(b)) {  // bigint 混合比较（v0.5）
+      if (v_is_bigint(a) && v_is_bigint(b)) {
+        BigInt* x = (BigInt*)v_ptr(a);
+        BigInt* y = (BigInt*)v_ptr(b);
+        if (x->neg != y->neg) return x->neg ? -1 : 1;
+        int c = 0;
+        if (x->len != y->len) c = x->len < y->len ? -1 : 1;
+        else
+          for (uint32_t i = x->len; i-- > 0;)
+            if (x->limbs[i] != y->limbs[i]) { c = x->limbs[i] < y->limbs[i] ? -1 : 1; break; }
+        return x->neg ? -c : c;
+      }
+      if (v_is_bigint(a)) {
+        BigInt* x = (BigInt*)v_ptr(a);
+        if (v_is_double(b)) {
+          double db = v_dbl(b);
+          if (db != db) return 2;
+          double da = bi_to_double(vm, x);
+          return da < db ? -1 : da > db ? 1 : 0;  // 精度受限（v1 文档化）
+        }
+        int64_t ib;
+        v_as_int64(vm, b, &ib);
+        return bi_cmp_i64(x, ib);
+      }
+      BigInt* y = (BigInt*)v_ptr(b);
+      if (v_is_double(a)) {
+        double da = v_dbl(a);
+        if (da != da) return 2;
+        double db = bi_to_double(vm, y);
+        return da < db ? -1 : da > db ? 1 : 0;
+      }
+      int64_t ia;
+      v_as_int64(vm, a, &ia);
+      return -bi_cmp_i64(y, ia);
+    }
     double da = v_as_double(vm, a), db = v_as_double(vm, b);
     int64_t ia, ib;
     if (v_is_double(a)) {  // a=float, b=int：比较 (double)a 与 (int)b
@@ -617,6 +680,7 @@ static PrimKind prim_kind(VM& vm, Value v) {
     case T_TUPLE: return PK_TUPLE;
     case T_RANGE: return PK_RANGE;
     case T_INT64: return PK_INT;
+    case T_BIGINT: return PK_INT;  // 语义上是 int（type()/isinstance 报 int）
     case T_FUNCTION: return PK_FUNCTION;
     case T_NATIVE: return PK_NATIVEFN;
     case T_BOUND: return PK_BOUND;
@@ -655,6 +719,7 @@ const char* pyl_type_name(VM& vm, Value v) {
     case T_TUPLE: return "tuple";
     case T_RANGE: return "range";
     case T_INT64: return "int";
+    case T_BIGINT: return "int";
     case T_FUNCTION: return "function";
     case T_NATIVE: return "builtin_function_or_method";
     case T_BOUND: return "builtin_function_or_method";

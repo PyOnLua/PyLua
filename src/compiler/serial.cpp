@@ -144,6 +144,17 @@ static void ser_proto(Writer& w, Proto* p, bool strip) {
       Str* s = (Str*)v_ptr(v);
       w.w8(3);
       w.wstr(s->data, s->len);
+    } else if (v_is_ptr(v) && v_ptr(v)->tt == T_INT64) {
+      // v0.5 tag5：全域 i64 常量（原落 tag0 占位 → .plc 往返丢真，附带修复）
+      w.w8(5);
+      w.w64((uint64_t)((Int64*)v_ptr(v))->v);
+    } else if (v_is_bigint(v)) {
+      // v0.5 tag4：大整数常量（符号 + 肢；base 10^9）
+      BigInt* b = (BigInt*)v_ptr(v);
+      w.w8(4);
+      w.w8(b->neg);
+      w.w32(b->len);
+      for (uint32_t q = 0; q < b->len; q++) w.w32(b->limbs[q]);
     } else {
       w.w8(0);  // 未知类型占位（不应出现）
     }
@@ -265,15 +276,22 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body) {
   for (uint32_t i = 0; i < ncode && !r.bad; i++) lines[i] = r.r32();
   uint32_t nk = r.r32();
   if (r.bad || nk > 0x1FFFF) return nullptr;
-  struct KEnt { uint8_t tag; uint64_t u; std::string s; };
+  struct KEnt { uint8_t tag; uint64_t u; std::string s; std::vector<uint32_t> bi; };
   std::vector<KEnt> ks(nk);
   for (uint32_t i = 0; i < nk && !r.bad; i++) {
     ks[i].tag = r.r8();
-    if (ks[i].tag == 1 || ks[i].tag == 2) ks[i].u = r.r64();
+    if (ks[i].tag == 1 || ks[i].tag == 2 || ks[i].tag == 5) ks[i].u = r.r64();
     else if (ks[i].tag == 3) {
       char* kp; uint32_t kl;
       if (!r.rstr(&kp, &kl)) break;
       ks[i].s.assign(kp, kl);
+    } else if (ks[i].tag == 4) {  // v0.5 大整数：符号 + 肢数 + 肢
+      uint8_t neg = r.r8();
+      uint32_t nl = r.r32();
+      if (r.bad || nl > 65536) { r.bad = true; break; }
+      ks[i].bi.resize(nl);
+      ks[i].u = neg;  // 复用 u 存符号
+      for (uint32_t q = 0; q < nl && !r.bad; q++) ks[i].bi[q] = r.r32();
     }
   }
   // 嵌套 Proto（流式顺序：先于 upvals）
@@ -358,6 +376,14 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body) {
     if (ks[i].tag == 1) p->k[i] = pyl_int(vm, (int64_t)ks[i].u);
     else if (ks[i].tag == 2) p->k[i] = v_dblv(__builtin_bit_cast(double, ks[i].u));
     else if (ks[i].tag == 3) p->k[i] = v_ptrv(pyl_str_new(vm, ks[i].s.data(), (uint32_t)ks[i].s.size(), true));
+    else if (ks[i].tag == 5) p->k[i] = pyl_int(vm, (int64_t)ks[i].u);  // v0.5 全域 i64
+    else if (ks[i].tag == 4) {  // v0.5 大整数
+      BigInt* b = (BigInt*)gc_alloc(vm, T_BIGINT, sizeof(BigInt) + ks[i].bi.size() * sizeof(uint32_t));
+      b->neg = (uint8_t)ks[i].u;
+      b->len = (uint32_t)ks[i].bi.size();
+      for (uint32_t q = 0; q < b->len; q++) b->limbs[q] = ks[i].bi[q];
+      p->k[i] = v_ptrv(b);  // 常量已是 canonical（写侧保证）
+    }
     else p->k[i] = VAL_NONE;
   }
   for (uint32_t i = 0; i < nprotos; i++) p->protos[i] = children[i];
