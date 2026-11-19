@@ -233,9 +233,18 @@ static Value n_range(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value n_abs(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
   if (v_is_double(ARG(0))) return v_dblv(fabs(v_dbl(ARG(0))));
+  if (v_is_bigint(ARG(0))) {  // v0.5：|bigint|（去符号；可能降回 i64）
+    BigInt* b = (BigInt*)v_ptr(ARG(0));
+    if (!b->neg) return ARG(0);
+    return big_arith(vm, OP_MUL, b, bi_from_i64(vm, -1));
+  }
   int64_t i;
   if (v_as_int64(vm, ARG(0), &i)) {
-    if (i == INT64_MIN) pyl_error(vm, EXC_OVERFLOW, "abs() result too large");
+    if (i == INT64_MIN) {  // |−2^63| 超 i64 界 → bigint（v0.5）
+      BigInt* b = bi_from_i64(vm, INT64_MIN);
+      b->neg = 0;  // from_i64 随源置负 → 取绝对值清符号
+      return bi_canonical(vm, b);
+    }
     return pyl_int(vm, i < 0 ? -i : i);
   }
   pyl_error(vm, EXC_TYPE, "bad operand type for abs(): '%s'", pyl_type_name(vm, ARG(0)));

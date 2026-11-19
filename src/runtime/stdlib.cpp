@@ -1,7 +1,8 @@
 // stdlib.cpp — 标准库模块（native 实现）：math / time / random / sys / os / json / gc
 //   + v0.4：datetime / os.path（依赖平台时间/文件系统 API）。
 // 纯文本/纯计算模块（toml/csv/hashutil/itertools/functools/collections）走脚本库
-// ——prelude.cpp 内嵌源码（"非核心功能走语言库"原则）。
+// ——prelude.cpp 内嵌源码（"非核心功能走语言库"原则，技术方案 D9）。
+// json 例外：效率优先裁定保留内置实现（数据交换热路径，不迁语言库——D9）。
 // 各模块构造为 Module 对象并预填 vm.modules（import 命中缓存）。
 
 #include "../pyl.h"

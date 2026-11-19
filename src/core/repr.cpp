@@ -46,6 +46,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
   GCObject* o = v_ptr(v);
   switch (o->tt) {
     case T_INT64: return int_to_str(vm, ((Int64*)o)->v);
+    case T_BIGINT: return bi_to_str(vm, (BigInt*)o);
     case T_STR: return str_escape(vm, (Str*)o);
     case T_LIST: {
       List* l = (List*)o;

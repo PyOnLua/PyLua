@@ -273,6 +273,11 @@ struct Codegen {
     switch (e->kind) {
       case NK_Num: {
         int dst = fs->reg();
+        if (e->op == 2) {  // v0.5 大整数字面量（str=数字串，ival=进制）→ 常量
+          BigInt* b = bi_from_base(vm, (int)e->ival, e->str->data, e->str->len);
+          fs->emit(mk_iABx(OP_LOADK, dst, fs->kconst(bi_canonical(vm, b))));
+          return dst;
+        }
         if (e->op == 0) {
           if (e->ival >= -65535 && e->ival <= 65535) fs->emit(mk_iAsBx(OP_LOADI, dst, (int32_t)e->ival));
           else fs->emit(mk_iABx(OP_LOADK, dst, fs->kint(e->ival)));

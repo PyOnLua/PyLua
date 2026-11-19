@@ -130,6 +130,7 @@ enum TypeTag : uint8_t {
   T_PROTO, T_FUNCTION, T_NATIVE, T_BOUND, T_WRAPPER, T_UPVAL,
   T_TYPE, T_INSTANCE, T_MODULE, T_COROUTINE, T_ITER, T_SUPER,
   T_SET, T_FILE, T_REGEX, T_REMATCH, T_DICTVIEW,
+  T_BIGINT,  // 任意精度整数（尾部追加；.plc 不序列化 TypeTag 本身）
   T_COUNT
 };
 
@@ -137,6 +138,11 @@ struct GCObject { GCObject* next; uint32_t size; uint8_t tt; uint8_t marked; };
 
 struct Str       { GCObject h; uint32_t hash; uint32_t len; char data[]; };
 struct Int64     { GCObject h; int64_t v; };
+// 任意精度整数（v0.5，D8 bignum 落地）：base 10^9 小端肢 + 独立符号；
+// 规范化（无前导零肢；零 = len 0, neg 0）。不变量：|v| 在 i64 界内的整数
+// 永不以 BigInt 存在（构造统一经 bi_canonical 降级为 int48/Int64）→
+// 三种整数表示的取值域互斥（eq/hash/序列化据此简化）
+struct BigInt    { GCObject h; uint32_t len; uint8_t neg; uint32_t limbs[]; };
 struct List      { GCObject h; Value* items; uint32_t size; uint32_t cap; };
 struct Entry     { Value k; Value v; };
 struct Dict      { GCObject h; Entry* entries; uint32_t ecap; uint32_t esize; uint32_t elive;
@@ -357,9 +363,25 @@ inline bool str_eq(Str* a, Str* b) {
 
 Value pyl_int(VM& vm, int64_t i);              // int48 快路径，溢出走堆 Int64
 Value pyl_float(VM& vm, double d);
-bool  v_as_int64(VM& vm, Value v, int64_t* out);   // int48 / bool / Int64对象
-double v_as_double(VM& vm, Value v);           // 数值统一转 double
+bool  v_as_int64(VM& vm, Value v, int64_t* out);   // int48 / bool / Int64对象（BigInt 恒 false）
+double v_as_double(VM& vm, Value v);           // 数值统一转 double（BigInt 超界抛 OverflowError）
 bool  v_is_int_kind(VM& vm, Value v);          // int48/bool/Int64
+
+// ---------------- 任意精度整数（core/bigint.cpp，v0.5）----------------
+inline bool v_is_bigint(Value v) {
+  return v_is_ptr(v) && ((BigInt*)v_ptr(v))->h.tt == T_BIGINT;
+}
+BigInt* bi_of_value(VM& vm, Value v);          // int48/Int64/BigInt → BigInt（借用指针）
+BigInt* bi_from_i64(VM& vm, int64_t v);        // |v| 可超 i64 界（如 INT64_MIN 取幅度）
+BigInt* bi_from_dec(VM& vm, const char* s, uint32_t n, bool* ok);   // 十进制（含 ± 与 _）
+BigInt* bi_from_base(VM& vm, int base, const char* digits, uint32_t n);  // 2/8/10/16 无符号数字串
+Str*    bi_to_str(VM& vm, BigInt* b);
+double  bi_to_double(VM& vm, BigInt* b);       // |v|≥1.8e308 抛 OverflowError
+Value   bi_canonical(VM& vm, BigInt* b);       // fits i64 → pyl_int；否则 BigInt 值
+Value   big_arith(VM& vm, Op op, BigInt* a, BigInt* b);  // + - * / // % **（Python 语义）
+Value   big_pow_i(VM& vm, int64_t base, int64_t exp);    // 整幂（exp ≥ 0）
+Value   big_shift(VM& vm, BigInt* a, int64_t n, bool left);  // a<<n / a>>n（n ≥ 0）
+int     bi_cmp_i64(BigInt* b, int64_t v);      // -1/0/1（精确）
 
 List*   pyl_new_list(VM& vm);
 void    list_push(VM& vm, List* l, Value v);
