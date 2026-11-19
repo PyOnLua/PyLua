@@ -25,6 +25,7 @@ struct Token {
   uint8_t kw;        // TK_KEYWORD: 关键字 id（KW_*）
   uint8_t op;        // TK_OP: OP_* 运算符 id（复用解析器自定义枚举 P_*）
   uint32_t line;
+  uint16_t col = 0;  // 1 基列号（token 起始；诊断用，v0.4）
   int64_t ival;
   double dval;
   Str* str;          // TK_STRING / TK_NAME / TK_KEYWORD 名
@@ -71,13 +72,19 @@ struct Lexer {
   int indent = 0;                 // 当前缩进列
   std::vector<int> indent_stack;  // 栈：{0}
   uint32_t paren_depth = 0;       // 括号内不产生 NEWLINE/INDENT
+  uint8_t outermost_open = 0;     // 最外层未闭合开括号（0=( 1=[ 2={；EOF 报错用）
+  uint32_t outermost_open_line = 1;  // 该开括号所在行（诊断指向）
+  uint16_t outermost_open_col = 1;   // 该开括号列（诊断指向）
+  uint32_t col_origin = 0;        // 行 1 列号起点（BOM 长度，诊断用）
   bool at_line_start = true;
   bool last_was_newline = true;   // 逻辑行是否已结束
   std::string chunkname;
   LexError err;
+  uint16_t err_col = 0;  // err 的列（0=未知；'(' 未闭合等场景填）
 
   Lexer(VM& v, const char* s, uint32_t n, const char* name);
   std::vector<Token> run();       // 失败时 err 有效，返回空
+  uint16_t tok_col();  // pos 处的 1 基列号（诊断）
 
 private:
   int peekc(int off = 0);

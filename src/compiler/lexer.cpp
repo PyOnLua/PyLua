@@ -11,8 +11,21 @@ Lexer::Lexer(VM& v, const char* s, uint32_t n, const char* name)
     : vm(v), src(s), len(n), chunkname(name ? name : "<string>") {
   indent_stack.push_back(0);
   // UTF-8 BOM（Windows 记事本默认）：跳过，否则会被当作标识符起始字节
-  if (n >= 3 && (unsigned char)s[0] == 0xEF && (unsigned char)s[1] == 0xBB && (unsigned char)s[2] == 0xBF)
+  if (n >= 3 && (unsigned char)s[0] == 0xEF && (unsigned char)s[1] == 0xBB && (unsigned char)s[2] == 0xBF) {
     pos = 3;
+    col_origin = 3;  // 行 1 列号起点偏移（BOM 不计列）
+  }
+}
+
+// 当前列号（1 基）：自 pos 回扫至行首（\n 或 col_origin）；O(行长)，仅诊断路径
+uint16_t Lexer::tok_col() {
+  uint32_t p = pos;
+  uint32_t c = 1;
+  while (p > col_origin && src[p - 1] != '\n') {
+    p--;
+    c++;
+  }
+  return (uint16_t)(c > 0xFFFF ? 0xFFFF : c);
 }
 
 int Lexer::peekc(int off) { return pos + off < len ? (unsigned char)src[pos + off] : -1; }
@@ -92,7 +105,19 @@ std::vector<Token> Lexer::run() {
       at_line_start = false;
     }
     int c = peekc();
-    if (c == -1) { at_line_start = true; continue; }
+    if (c == -1) {
+      // EOF 且括号未闭合：88 行守卫（paren_depth==0）不满足 →
+      // 必须在此报错，否则 at_line_start 循环死转（预存在缺陷，v0.4 修复）
+      if (paren_depth > 0) {
+        static const char* OPEN_PAREN[3] = {"'(' was never closed",
+                                            "'[' was never closed",
+                                            "'{' was never closed"};
+        err = {outermost_open_line, OPEN_PAREN[outermost_open]};
+        err_col = outermost_open_col;
+        return {};
+      }
+      at_line_start = true; continue;
+    }
     if (c == ' ' || c == '\t') { pos++; continue; }
     if (c == '\r') { pos++; continue; }
     if (c == '\\') {  // 续行
@@ -111,7 +136,7 @@ std::vector<Token> Lexer::run() {
       line++;
       if (paren_depth > 0) continue;  // 括号内
       if (!last_was_newline) {
-        Token t{}; t.kind = TK_NEWLINE; t.line = line - 1; out.push_back(t);
+        Token t{}; t.kind = TK_NEWLINE; t.line = line - 1; t.col = 1; out.push_back(t);
         last_was_newline = true;
       }
       at_line_start = true;
@@ -119,6 +144,7 @@ std::vector<Token> Lexer::run() {
     }
     Token t{};
     t.line = line;
+    t.col = tok_col();  // token 起始列（诊断）
     // 字符串前缀（r/f/rf/fr）
     bool raw = false, fstr = false;
     if ((c == 'r' || c == 'f' || c == 'R' || c == 'F') &&
@@ -159,7 +185,14 @@ std::vector<Token> Lexer::run() {
     }
     if (!lex_op(t)) return {};
     if (t.kind == TK_OP) {
-      if (t.op == P_LP || t.op == P_LB || t.op == P_LC) paren_depth++;
+      if (t.op == P_LP || t.op == P_LB || t.op == P_LC) {
+        if (paren_depth == 0) {  // 最外层未闭合开括号（EOF 报错用）
+          outermost_open = t.op == P_LP ? 0 : (t.op == P_LB ? 1 : 2);
+          outermost_open_line = t.line;
+          outermost_open_col = t.col;
+        }
+        paren_depth++;
+      }
       if (t.op == P_RP || t.op == P_RB || t.op == P_RC) {
         if (paren_depth) paren_depth--;
       }

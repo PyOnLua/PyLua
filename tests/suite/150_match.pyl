@@ -1,0 +1,163 @@
+# 150: match/case 模式匹配（v0.4）——软关键字 + 模式子集语义
+# 期望输出由 CPython 3.12 生成（语言子集与 CPython 对齐：序列/映射/类模式/守卫/或模式）
+# PyLua 特有 quirk（见 docs/语言规范）：重复捕获名不报错（后绑定覆盖）；无 __match_args__
+
+def kind(v):
+    match v:
+        case 0:
+            return 'zero'
+        case 1 | 2:
+            return 'one-or-two'
+        case 'x':
+            return 'str-x'
+        case -5:
+            return 'minus5'
+        case None:
+            return 'none'
+        case [1, 2]:
+            return 'list-12'
+        case [1, *rest]:
+            return 'head1 rest=' + str(rest)
+        case (a, b):
+            return 'pair ' + str(a) + ',' + str(b)
+        case {"k": 0}:
+            return 'map-k0'
+        case {"k": v2, "j": 9}:
+            return 'map2 ' + str(v2)
+        case _:
+            return 'other'
+
+print(kind(0), kind(1), kind(2), kind('x'), kind(-5), kind(None))
+print(kind([1, 2]))
+print(kind([1, 3, 4]))
+print(kind((1, 2, 3)))          # 序列模式匹配 tuple：星号吃中段
+print(kind((7, 8)))
+print(kind({'k': 0, 'z': 1}))   # 映射部分匹配：多出的键不影响
+print(kind({'k': 5, 'j': 9}))
+print(kind(99), kind('abc'))
+
+# 软关键字不干扰：match 作普通名
+match = 1
+print(match)
+def match_fn(match):
+    return match + 1
+print(match_fn(41))
+
+# 守卫
+def guard_seq(v):
+    match v:
+        case [x, y] if x < y:
+            return 'lt'
+        case [x, y]:
+            return 'ge'
+        case int() if False:
+            return 'never'
+        case _:
+            return 'noseq'
+print(guard_seq([1, 2]), guard_seq([2, 1]), guard_seq(5), guard_seq('ss'))
+
+# 值模式（点分名 → 求值 ==）
+class Color:
+    RED = 1
+def val_pat(v):
+    match v:
+        case Color.RED:
+            return 'red'
+        case _:
+            return 'not'
+print(val_pat(1), val_pat(2))
+
+# 类模式（isinstance + 关键字模式对属性）
+class Point:
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+def where(p):
+    match p:
+        case Point(x=0, y=0):
+            return 'origin'
+        case Point(x=0, y=b):
+            return 'on-y at ' + str(b)
+        case Point(x=a, y=0):
+            return 'on-x at ' + str(a)
+        case Point(x=a, y=b):
+            return '(' + str(a) + ',' + str(b) + ')'
+        case _:
+            return 'not a point'
+print(where(Point(0, 0)), where(Point(0, 5)), where(Point(3, 0)),
+      where(Point(1, 2)), where(3))
+
+# 嵌套模式 + 主体求值一次 + 无贯穿
+calls = []
+def subject():
+    calls.append(1)
+    return [1, [2, 3], {'a': 9}]
+match subject():
+    case [1, [2, x], {'a': a}] if a == 9:
+        print('nested', x, a)
+    case _:
+        print('no')
+print('subject-evals:', len(calls))
+
+# 守卫失败后绑定泄漏（CPython 同型：部分绑定保留）
+def leaky(v):
+    out = 'unset'
+    match v:
+        case [n] if n > 100:
+            out = 'big'
+        case [n]:
+            out = 'small:' + str(n)
+    return out, n if v else 'none'
+print(leaky([5]))
+print(leaky([500]))
+
+# match 不引入新作用域：绑定外层可见
+def scope_test(v):
+    match v:
+        case {'a': av}:
+            pass
+    return av
+print(scope_test({'a': 42}))
+
+# 空序列 / 空映射 / 单元素 tuple 模式
+match []:
+    case []:
+        print('empty-list')
+    case _:
+        print('nope')
+match ():
+    case ():
+        print('empty-tuple')
+match {}:
+    case {}:
+        print('empty-dict')
+match [9]:
+    case ():
+        print('bad')
+    case (x,):
+        print('one-tuple', x)
+    case _:
+        print('nope')
+
+# case 体内 return / 循环内 break / continue
+def classify(items):
+    out = []
+    for it in items:
+        match it:
+            case 0:
+                break
+            case [n] if n < 0:
+                continue
+            case [n]:
+                out.append(n)
+            case str() if len(it) > 2:
+                out.append(it)
+    return out
+print(classify([[1], [-2], [3], 'abcd', 'ab', 0, [5]]))
+
+# 同行体（simple statement suite）
+def same_line(v):
+    match v:
+        case 1: return 'inline'
+        case _: return 'other'
+print(same_line(1), same_line(2))

@@ -17,7 +17,8 @@ void pyl_set_script_dir(const char* dir) {
   if (dir) g_script_dir = dir;
 }
 
-static char* read_file(const char* path, uint32_t* out_len) {
+// 读整个文件（malloc；调用方负责 free）——import 加载与诊断回显共用（pyl.h 导出）
+char* pyl_read_file(const char* path, uint32_t* out_len) {
   FILE* f = fopen(path, "rb");
   if (!f) return nullptr;
   fseek(f, 0, SEEK_END);
@@ -31,6 +32,10 @@ static char* read_file(const char* path, uint32_t* out_len) {
   fclose(f);
   *out_len = (uint32_t)rd;
   return buf;
+}
+
+static char* read_file(const char* path, uint32_t* out_len) {
+  return pyl_read_file(path, out_len);
 }
 
 // 取或建空包 Module（点分父段："a"、"a.b"）
@@ -54,6 +59,25 @@ Module* pyl_import_module(VM& vm, Str* name) {
   if (dict_get(vm, vm.modules, v_ptrv(name), &cached) &&
       v_is_ptr(cached) && v_ptr(cached)->tt == T_MODULE)
     return (Module*)v_ptr(cached);
+
+  // 点分名：父段为已缓存模块且其属性即子模块（native 子模块，如 os.path）→ 直接返回
+  {
+    std::string full(name->data, name->len);
+    size_t dot = full.rfind('.');
+    if (dot != std::string::npos && dot > 0 && dot + 1 < full.size()) {
+      Str* parent = pyl_str_new(vm, full.data(), (uint32_t)dot, false);
+      Value pv;
+      if (dict_get(vm, vm.modules, v_ptrv(parent), &pv) &&
+          v_is_ptr(pv) && v_ptr(pv)->tt == T_MODULE) {
+        Str* seg = pyl_str_new(vm, full.c_str() + dot + 1,
+                               (uint32_t)(full.size() - dot - 1), false);
+        Value sub;
+        if (dict_get(vm, ((Module*)v_ptr(pv))->globals, v_ptrv(seg), &sub) &&
+            v_is_ptr(sub) && v_ptr(sub)->tt == T_MODULE)
+          return (Module*)v_ptr(sub);
+      }
+    }
+  }
 
   // 查找路径：脚本目录（chunkname 所在目录，sys.path[0] 语义）→ PYLUAPATH → 当前目录 → lib
   // 点分名 a.b → a/b.pyl（子目录模块）

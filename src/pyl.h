@@ -163,6 +163,7 @@ struct ICSlot {
 struct Proto {
   GCObject h; Str* name; Str* source; Str* module_name;
   Instruction* code; uint32_t ncode; uint32_t* lines;
+  uint16_t* cols;   // 指令起始列（诊断；仅源码编译路径，.plc 加载恒 null）
   Value* k; uint32_t nk;
   Proto** protos; uint16_t nprotos;
   UpvalDesc* upvals; uint8_t nupvals;
@@ -319,6 +320,10 @@ struct VM {
   uint8_t scratch_i;
   Str* small_int_strs[8208];     // str(i) 整数缓存（-16..8191，驻留串为 GC 根）
   StrBuf tb;                     // traceback 收集缓冲
+  // 诊断回显缓存（unwind 首帧源码行；同文件反复报错免重复 IO——vm_destroy 释放）
+  Str* diag_cache_path;
+  char* diag_cache_buf;
+  uint32_t diag_cache_len;
 };
 
 // ============================================================
@@ -417,6 +422,10 @@ int   pyl_run_function(VM& vm, Value f);          // 0 ok / 1 未捕获（已打
 
 Module* pyl_import_module(VM& vm, Str* name);
 void   pyl_set_script_dir(const char* dir);   // import 查找序中的脚本目录（sys.path[0]）
+char*  pyl_read_file(const char* path, uint32_t* out_len);  // 整文件读入（malloc；诊断回显共用）
+// 诊断：从文件缓冲提取 1 基第 line 行（去 \r\n，截断至 outcap-1）；成功返回 true
+bool   pyl_diag_extract_line(const char* buf, uint32_t len, uint32_t line,
+                             char* out, uint32_t outcap);
 Value   pyl_call_string(VM& vm, const char* src, uint32_t len, const char* chunkname);
 int     pyl_run_source(VM& vm, const char* src, uint32_t len, const char* chunkname);
 int     pyl_run_source_env(VM& vm, const char* src, uint32_t len, const char* chunkname, Dict* env);  // REPL 持久 env
@@ -428,8 +437,9 @@ bool   pyl_check_syntax(VM& vm, const char* src, uint32_t len, const char* chunk
 bool   pyl_repl_is_expr(VM& vm, const char* src, uint32_t len, const char* chunkname);  // REPL：顶层单表达式判定
 void   pyl_dump_proto(Proto* p, FILE* f, int indent);      // 反汇编
 
-// .plc 序列化（compiler/serial.cpp）；plain=true 输出 v2 明文（调试），默认 v3 M6 加密
-bool pyl_serialize(VM& vm, Proto* p, const char* path, bool plain = false);
+// .plc 序列化（compiler/serial.cpp）；plain=true 输出 v2 明文（调试），默认 v3 M6 加密；
+// strip=true 脱敏（source/module_name 泛化、行号清零——防诊断信息泄露，推荐搭配 v3）
+bool pyl_serialize(VM& vm, Proto* p, const char* path, bool plain = false, bool strip = false);
 Proto* pyl_deserialize(VM& vm, const char* path);
 
 // 运行时内置注册（runtime/）

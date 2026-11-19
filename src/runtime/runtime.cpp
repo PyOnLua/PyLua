@@ -118,6 +118,63 @@ static Value n_issubclass(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return is_subtype_of(vm, (Type*)v_ptr(a), (Type*)v_ptr(b)) ? VAL_TRUE : VAL_FALSE;
 }
 
+// ---------------- match/case 支撑 natives（v0.4；compiler/codegen.cpp gen_pattern 消费）----------------
+// 序列模式：list/tuple 且 nmin ≤ len ≤ (nmax<0 ? ∞ : nmax) → 原序列 | None
+static Value mn_match_seq(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 3);
+  Value v = ARG(0);
+  if (!v_is_ptr(v)) return VAL_NONE;
+  uint8_t tt = v_ptr(v)->tt;
+  if (tt != T_LIST && tt != T_TUPLE) return VAL_NONE;  // 序列模式仅匹配 list/tuple（str 不参与）
+  uint64_t len = tt == T_LIST ? ((List*)v_ptr(v))->size : ((Tuple*)v_ptr(v))->len;
+  int64_t nmin, nmax;
+  if (!v_as_int64(vm, ARG(1), &nmin) || !v_as_int64(vm, ARG(2), &nmax))
+    pyl_error(vm, EXC_TYPE, "__match_seq expects ints");
+  if ((int64_t)len < nmin) return VAL_NONE;
+  if (nmax >= 0 && (int64_t)len > nmax) return VAL_NONE;
+  return v;
+}
+// 映射模式：dict → 原 dict | None（键存在性由 codegen 逐键 IN 检查 → 部分匹配）
+static Value mn_match_map(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  Value v = ARG(0);
+  return (v_is_ptr(v) && v_ptr(v)->tt == T_DICT) ? v : VAL_NONE;
+}
+// 类模式属性取值：命中 → 值；缺失（AttributeError/KeyError/IndexError 等"缺失"类）→
+// 驻留哨兵串（codegen LOADK 同一驻留串后 ISID 比对）；其他异常照常上抛（窗口原则）
+static Value mn_match_attr(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 2);
+  if (!(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_STR))
+    pyl_error(vm, EXC_TYPE, "__match_attr expects (obj, str)");
+  Value out;
+  if (pyl_trygetattr(vm, ARG(0), (Str*)v_ptr(ARG(1)), &out)) return out;
+  return v_ptrv(pyl_str_c(vm, "@__match_missing__"));
+}
+// 序列星号中段：seq[before : len-after] → list
+static Value mn_match_star(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 3);
+  Value v = ARG(0);
+  if (!v_is_ptr(v) || (v_ptr(v)->tt != T_LIST && v_ptr(v)->tt != T_TUPLE))
+    pyl_error(vm, EXC_TYPE, "__match_star expects sequence");
+  uint64_t len = v_ptr(v)->tt == T_LIST ? ((List*)v_ptr(v))->size : ((Tuple*)v_ptr(v))->len;
+  int64_t before, after;
+  if (!v_as_int64(vm, ARG(1), &before) || !v_as_int64(vm, ARG(2), &after))
+    pyl_error(vm, EXC_TYPE, "__match_star expects ints");
+  if (before < 0) before = 0;
+  if (before > (int64_t)len) before = (int64_t)len;
+  int64_t hi = (int64_t)len - after;
+  if (hi < before) hi = before;
+  List* out = pyl_new_list(vm);
+  uint32_t pin = gc_pin(vm, v_ptrv(out));
+  for (int64_t i = before; i < hi; i++) {
+    Value e = v_ptr(v)->tt == T_LIST ? ((List*)v_ptr(v))->items[i]
+                                     : ((Tuple*)v_ptr(v))->items[i];
+    list_push(vm, out, e);
+  }
+  gc_unpin(vm, pin);
+  return v_ptrv(out);
+}
+
 static Value n_getattr(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 2);
   if (!(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_STR))
@@ -870,6 +927,10 @@ void rt_register_core(VM& vm) {
   reg_native(vm, "type", n_type);
   reg_native(vm, "repr", n_repr);
   reg_native(vm, "isinstance", n_isinstance);
+  reg_native(vm, "__match_seq", mn_match_seq);    // match 序列模式（v0.4）
+  reg_native(vm, "__match_map", mn_match_map);
+  reg_native(vm, "__match_attr", mn_match_attr);
+  reg_native(vm, "__match_star", mn_match_star);
   reg_native(vm, "issubclass", n_issubclass);
   reg_native(vm, "getattr", n_getattr);
   reg_native(vm, "setattr", n_setattr);
@@ -997,6 +1058,7 @@ void vm_destroy(VM* vm) {
   free(vm->strtab);
   free(vm->gc.gray);
   free(vm->gc.remembered);
+  free(vm->diag_cache_buf);  // 诊断回显缓存（malloc 缓冲）
   while (vm->free_cis) {
     CallInfo* c = vm->free_cis;
     vm->free_cis = c->next;

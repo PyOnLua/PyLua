@@ -1650,9 +1650,13 @@ static bool iter_builtin_next(VM& vm, Iter* it, Value* out) {
     }
     case T_RANGE: {
       Range* r = (Range*)o;
-      if (r->step > 0 ? it->pos >= r->stop : it->pos <= r->stop) return false;
-      *out = pyl_int(vm, it->pos);
-      it->pos += r->step;
+      // pos 为 0 基计数（Iter 构造恒 pos=0），值 = start + pos*step。
+      // 旧实现直接产出 pos 且按值比较 stop——start≠0 的 range 迭代错位
+      // （自 v0.1；单参 range(N) 因 start=0 掩盖，v0.4 脚本库 sha256 移植暴露）
+      uint64_t cnt = range_count(r);
+      if ((uint64_t)it->pos >= cnt) return false;
+      *out = pyl_int(vm, r->start + it->pos * r->step);
+      it->pos += 1;
       return true;
     }
     default: return false;

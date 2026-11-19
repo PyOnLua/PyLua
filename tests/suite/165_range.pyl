@@ -1,0 +1,47 @@
+# 165: range(start, stop[, step]) 修复回归（v0.4）
+# 预存在缺陷：T_RANGE 迭代忽略 start（pos 当值产出）——单参 range(N) 因 start=0
+# 掩盖自 v0.1；脚本库 sha256（range(16, 64) 消息调度）暴露。期望由 CPython 3.12 生成。
+
+print(list(range(2, 5)))
+print(list(range(5, 2)))            # 空区间
+print(list(range(2, 2)))
+print(list(range(-3, 3)))
+print(list(range(3, 0, -1)))        # 负步长
+print(list(range(0, 10, 3)))
+print(list(range(10, 0, -3)))
+print(list(range(2, 10, 2)))
+print(len(range(2, 10, 2)))
+print(list(range(2, 5, -1)))        # 负步长空区间
+
+t = 0
+for i in range(2, 6):
+    t = t * 10 + i
+print(t)
+
+s = 0
+for i in range(1, 101, 2):
+    s = s + i
+print(s)
+
+print(sum(range(1, 11)))
+print(3 in range(2, 5), 5 in range(2, 5))
+print(list(enumerate(range(7, 10))))
+print(list(zip(range(2, 5), range(1, 4))))
+print(range(2, 5)[1])               # 下标取值
+print(list(range(2, 10, 2))[1:3])   # 切片
+print(min(range(4, 9)), max(range(4, 9)))
+print(sorted(range(9, 3, -1)))
+print([x * x for x in range(3, 6)])
+
+# 与 match/生成器组合
+def evens(a, b):
+    for x in range(a, b):
+        if x % 2 == 0:
+            yield x
+print(list(evens(3, 10)))
+
+match list(range(2, 4)):
+    case [2, 3]:
+        print('match-range-ok')
+    case _:
+        print('no')
