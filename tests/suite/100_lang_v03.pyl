@@ -1,0 +1,137 @@
+# 100: v0.3 语言特性——仅关键字参数 / 星号解包 / yield from / 切片赋值 /
+#      str % / 比较 dunder / from x import * / 脚本标准库三件套
+
+# ---------------- 仅关键字参数 ----------------
+def kwf(a, *, b=10, c):
+    return (a, b, c)
+print(kwf(1, c=9))
+print(kwf(1, b=2, c=3), kwf(5, c=0))
+def varkw(*args, k=5):
+    return (args, k)
+print(varkw(), varkw(1, 2), varkw(1, k=7))
+def bare_star(x, *, y):
+    return x * y
+print(bare_star(3, y=4))
+try:
+    kwf(1, 2, c=3)
+    print('BAD')
+except TypeError as e:
+    print('pos rejected:', e)
+try:
+    kwf(1)
+    print('BAD')
+except TypeError as e:
+    print('missing:', e)
+
+# ---------------- 星号解包 ----------------
+a, *rest = [1, 2, 3, 4]
+print(a, rest)
+*x, y = 'abc'
+print(x, y)
+p, *q, r = range(6)
+print(p, q, r)
+m, *n = [9]
+print(m, n)
+for first, *others in [(1, 2, 3), (4, 5)]:
+    print(first, others)
+try:
+    u, *v, w = [1]
+    print('BAD')
+except ValueError as e:
+    print('unpack ValueError')
+
+# ---------------- yield from ----------------
+def inner(n):
+    for i in range(n):
+        yield i * i
+def outer(n):
+    yield 100
+    yield from inner(n)
+    yield from inner(2)
+print(list(outer(3)))
+
+# ---------------- 切片赋值 / 删除 ----------------
+l = [0, 1, 2, 3, 4]
+l[1:3] = [10, 20, 30, 40]
+print(l)
+l[1:3] = []
+print(l)
+l[::2] = ['a', 'b', 'c']
+print(l)
+del l[1:4]
+print(l)
+del l[::2]
+print(l)
+try:
+    l = [1, 2, 3, 4]
+    l[::2] = [1, 2, 3]
+    print('BAD')
+except ValueError as e:
+    print('slice len mismatch')
+
+# ---------------- str % ----------------
+print('%s=%d' % ('x', 42))
+print('%05.1f|%-6s|%r' % (3.14159, 'ab', [1]))
+print('%x %X %o %c' % (255, 255, 8, 65))
+print('100%% of %s' % 'it')
+try:
+    '%s %s' % 'one'
+    print('BAD')
+except TypeError:
+    print('not enough args')
+
+# ---------------- 比较 dunder（含反射与假值路径）----------------
+class V:
+    def __init__(self, n):
+        self.n = n
+    def __lt__(self, o):
+        return self.n < o.n
+    def __eq__(self, o):
+        return self.n == o.n
+va, vb = V(1), V(2)
+print(va < vb, vb < va, va == vb, va != vb)
+class W:
+    def __init__(self, n):
+        self.n = n
+    def __le__(self, o):
+        return self.n <= o.n
+    def __eq__(self, o):
+        return self.n == o.n
+print(W(1) <= W(1), W(2) <= W(1), W(1) < W(2), W(2) > W(1))
+print(sorted([V(3), V(1), V(2)], key=lambda v: v.n)[0].n)
+
+# ---------------- 脚本标准库 ----------------
+import itertools
+print(list(itertools.takewhile(lambda x: x < 4, itertools.count())))
+print(list(itertools.zip_longest('ab', 'xyz')))
+print(list(itertools.chain([1], (2,), 'ab')))
+print(list(itertools.product('ab', range(2))))
+print(list(itertools.islice(itertools.count(10, 5), 3)))
+print(list(itertools.accumulate([1, 2, 3])), list(itertools.starmap(lambda a, b: a * b, [(2, 3), (4, 5)])))
+print(list(itertools.dropwhile(lambda x: x < 2, [1, 2, 3, 1])), list(itertools.repeat(9, 2)))
+
+import functools
+print(functools.reduce(lambda a, b: a * b, [1, 2, 3, 4], 1))
+mul2 = functools.partial(lambda x, k=2: x * k, 10)
+print(mul2(), mul2(k=5))
+@functools.lru_cache
+def slowfib(n):
+    return n if n < 2 else slowfib(n - 1) + slowfib(n - 2)
+print(slowfib(25))
+
+import collections
+c = collections.Counter('abracadabra')
+print(c['a'], c.most_common(2))
+dd = collections.defaultdict(list)
+dd['k'].append(1)
+dd['k'].append(2)
+print(dd['k'], dd['missing'] == [])
+P = collections.namedtuple('P', 'x y')
+pt = P(3, 4)
+print(pt, pt.x + pt.y, pt._asdict(), pt._fields)
+dq = collections.deque([1, 2])
+dq.appendleft(0)
+print(list(dq), dq.popleft(), len(dq))
+
+# ---------------- from x import * ----------------
+# （依赖 tests/mod/expmod.pyl：PUBLIC/_private/pf）

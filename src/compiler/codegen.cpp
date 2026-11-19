@@ -160,6 +160,12 @@ struct Codegen {
       case NK_Import:
         for (Node* im : n->kids) {
           Str* bindto = !im->names.empty() ? im->names[0] : im->str;
+          if (im->names.empty()) {  // import a.b → 绑定顶层包 a（与 stmt 生成一致）
+            uint32_t dl = 0;
+            while (dl < im->str->len && im->str->data[dl] != '.') dl++;
+            if (dl < im->str->len)
+              bindto = pyl_str_new(vm, im->str->data, dl, true);
+          }
           if (!bound.count(bindto)) { bound.insert(bindto); order.push_back(bindto); }
         }
         return;
@@ -404,6 +410,24 @@ struct Codegen {
       }
       case NK_Yield: {
         fs->flags |= PF_GENERATOR;
+        if (e->op == 1) {  // yield from X：脱糖为 取迭代器→循环逐项 yield
+          int dst = fs->reg();
+          int src = exp(fs, e->a);
+          if (err.msg.size()) return 0;
+          int it = fs->reg();
+          int val = fs->reg();
+          fs->emit(mk_iABC(OP_GETITER, it, src, 0));
+          uint32_t head = fs->here();
+          fs->emit(mk_iABC(OP_FORITER, it, val, 0));
+          uint32_t jexit = fs->emit(mk_iJ(OP_JMP, 0));
+          fs->emit(mk_iABC(OP_YIELD, val, 0, 0));
+          fs->emit(mk_iABC(OP_RESUMEVAL, val, 0, 0));  // send 值不透传（v1 偏差）
+          fs->emit(mk_iJ(OP_JMP, (int32_t)(head - fs->here() - 1)));
+          fs->code[jexit] = mk_iJ(OP_JMP, (int32_t)(fs->here() - jexit - 1));
+          fs->emit(mk_iABC(OP_LOADNIL, dst, 0, 0));  // 表达式值 = None（子生成器返回值不捕获）
+          fs->nregs = val + 1;
+          return dst;
+        }
         int dst = fs->reg();
         if (e->a) {
           exp_to(fs, e->a, dst);
@@ -472,6 +496,9 @@ struct Codegen {
 
   int emit_seq(FnState* fs, Node* e, int dst, bool is_tuple) {
     if (e->kids.size() > 250) { *fs->err = {e->line, "literal too long"}; return 0; }
+    for (Node* k : e->kids) {
+      if (k->star) { *fs->err = {k->line, "starred unpacking is only valid in assignment targets"}; return 0; }
+    }
     int save = fs->nregs;
     for (size_t i = 0; i < e->kids.size(); i++) {
       exp_to(fs, e->kids[i], dst + 1 + (int)i);
@@ -505,6 +532,25 @@ struct Codegen {
     fs->emit(mk_iABC(OP_GETTABLE, obj, obj, f));
     fs->nregs = obj + 1;
     return obj;
+  }
+
+  // 目标语境的 slice 构造（l[1:3] = x / del l[1:3]）：返回 slice 对象寄存器
+  int gen_slice_value(FnState* fs, Node* s) {
+    int f = fs->reg();
+    fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("slice"))));
+    int base = f + 1;
+    for (int i = 0; i < 3; i++) {
+      Node* part = i == 0 ? s->a : i == 1 ? s->b : s->c;
+      if (part) {
+        exp_to(fs, part, base + i);
+        if (err.msg.size()) return 0;
+      } else {
+        fs->emit(mk_iABC(OP_LOADNIL, base + i, 0, 0));
+        fs->nregs = base + i + 1;
+      }
+    }
+    fs->emit(mk_iABC(OP_CALL, f, 4, 0));
+    return f;
   }
 
   // ============ 调用 ============
@@ -682,7 +728,7 @@ struct Codegen {
   }
 
   Proto* finish_proto(FnState* fs, const char* name_c, int npos, Node* vararg, Node* kwarg,
-                      std::vector<Str*>& param_names) {
+                      std::vector<Str*>& param_names, std::vector<Str*>& kwonly_names) {
     Proto* p = (Proto*)gc_alloc(fs->vm, T_PROTO, sizeof(Proto));
     memset((char*)p + sizeof(GCObject), 0, sizeof(Proto) - sizeof(GCObject));
     p->name = name_c ? pyl_str_c(fs->vm, name_c) : nullptr;
@@ -710,6 +756,9 @@ struct Codegen {
     p->nparam_names = (uint8_t)param_names.size();
     p->param_names = (Str**)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (param_names.size() + 1) * sizeof(Str*));
     memcpy(p->param_names, param_names.data(), param_names.size() * sizeof(Str*));
+    p->nkwonly = (uint8_t)kwonly_names.size();
+    p->kwonly_names = (Str**)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (kwonly_names.size() + 1) * sizeof(Str*));
+    memcpy(p->kwonly_names, kwonly_names.data(), kwonly_names.size() * sizeof(Str*));
     p->ntry = (uint16_t)fs->tryb.size();
     p->tryb = (TryBlock*)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->tryb.size() + 1) * sizeof(TryBlock));
     for (size_t i = 0; i < fs->tryb.size(); i++) {
@@ -721,7 +770,7 @@ struct Codegen {
     p->numparams = (uint8_t)npos;
     p->is_vararg = vararg ? 1 : 0;
     p->has_kwargs = kwarg ? 1 : 0;
-    int extra = (vararg ? 1 : 0) + (kwarg ? 1 : 0);
+    int extra = (vararg ? 1 : 0) + (kwarg ? 1 : 0) + (int)kwonly_names.size();
     int ms = fs->nregs.peak > npos + extra ? fs->nregs.peak : npos + extra + 2;
     if (ms < 4) ms = 4;
     p->maxstack = (uint8_t)(ms > 250 ? 250 : ms);
@@ -733,12 +782,15 @@ struct Codegen {
     int nparams_total = (int)e->ival;
     Node* vararg = nullptr, * kwarg = nullptr;
     int npos = 0;
+    std::vector<Node*> kwonlys;  // 仅关键字形参（帧布局：pos → *args → **kw → kwonly）
     for (int i = 0; i < nparams_total; i++) {
       Node* pa = e->kids[i];
       if (pa->star) vararg = pa;
       else if (pa->dstar) kwarg = pa;
+      else if (pa->op == 1) kwonlys.push_back(pa);
       else npos++;
     }
+    if ((int)kwonlys.size() > 250 - npos) { *fs->err = {e->line, "too many parameters"}; return 0; }
     FnState child(fs->vm);
     child.prev = fs;
     child.err = &err;
@@ -755,17 +807,13 @@ struct Codegen {
     std::vector<Str*> param_names;
     for (int i = 0; i < nparams_total; i++) {
       Node* pa = e->kids[i];
-      if (!pa->star && !pa->dstar) {
+      if (!pa->star && !pa->dstar && pa->op != 1) {
         child.locals.push_back({pa->str, (uint8_t)child.locals.size(), false});
         param_names.push_back(pa->str);
         bound.erase(pa->str);
       }
     }
-    order.erase(std::remove_if(order.begin(), order.end(), [&](Str* s) {
-      for (auto& lv : child.locals)
-        if (lv.name == s) return true;
-      return false;
-    }), order.end());
+    std::vector<Str*> kwonly_names;
     if (vararg) {
       child.locals.push_back({vararg->str, (uint8_t)child.locals.size(), false});
       bound.erase(vararg->str);
@@ -774,6 +822,16 @@ struct Codegen {
       child.locals.push_back({kwarg->str, (uint8_t)child.locals.size(), false});
       bound.erase(kwarg->str);
     }
+    for (Node* pa : kwonlys) {
+      child.locals.push_back({pa->str, (uint8_t)child.locals.size(), false});
+      kwonly_names.push_back(pa->str);
+      bound.erase(pa->str);
+    }
+    order.erase(std::remove_if(order.begin(), order.end(), [&](Str* s) {
+      for (auto& lv : child.locals)
+        if (lv.name == s) return true;
+      return false;
+    }), order.end());
     child.bound = bound;
     child.global_decl = gdecl;
     child.nonlocal_decl = nldecl;
@@ -803,7 +861,7 @@ struct Codegen {
     if (has_yield) child.flags |= PF_GENERATOR;
 
     Proto* p = finish_proto(&child, e->kind == NK_Lambda ? "<lambda>" : (e->str ? e->str->data : "<fn>"),
-                            npos, vararg, kwarg, param_names);
+                            npos, vararg, kwarg, param_names, kwonly_names);
     fs->protos.push_back(p);
     int pi = (int)fs->protos.size() - 1;
     int dst = fs->reg();
@@ -812,6 +870,7 @@ struct Codegen {
     for (int i = 0; i < nparams_total; i++) {
       Node* pa = e->kids[i];
       if (pa->star || pa->dstar) break;
+      if (pa->op == 1) break;
       if (pa->b) ndef++;
     }
     if (ndef) {
@@ -820,6 +879,7 @@ struct Codegen {
       for (int i = 0; i < nparams_total; i++) {
         Node* pa = e->kids[i];
         if (pa->star || pa->dstar) break;
+        if (pa->op == 1) break;
         if (pa->b) {
           int r = exp(fs, pa->b);
           if (err.msg.size()) return 0;
@@ -827,6 +887,25 @@ struct Codegen {
         }
       }
       fs->emit(mk_iABC(OP_SETDEF, dst, dl, 0));
+      fs->nregs = dl + 1;
+    }
+    if (!kwonlys.empty()) {  // 仅关键字默认值：list[0]=位掩码(位j=第j个形参有默认)，其后按序为默认值
+      uint32_t kwmask = 0;
+      for (size_t j = 0; j < kwonlys.size(); j++)
+        if (kwonlys[j]->b) kwmask |= (1u << j);
+      if (kwonlys.size() > 31) { *fs->err = {e->line, "too many keyword-only parameters"}; return 0; }
+      int dl = fs->reg();
+      fs->emit(mk_iABC(OP_NEWLIST, dl, 0, 0));
+      int mr = fs->reg();
+      fs->emit(mk_iAsBx(OP_LOADI, mr, (int32_t)kwmask));
+      fs->emit(mk_iABC(OP_LIST_APPEND, dl, mr, 0));
+      for (Node* pa : kwonlys) {
+        if (!pa->b) continue;
+        int r = exp(fs, pa->b);
+        if (err.msg.size()) return 0;
+        fs->emit(mk_iABC(OP_LIST_APPEND, dl, r, 0));
+      }
+      fs->emit(mk_iABC(OP_SETKWDEF, dst, dl, 0));
       fs->nregs = dl + 1;
     }
     if (bind_name && e->kind == NK_Def && e->str) {
@@ -876,7 +955,9 @@ struct Codegen {
     }
     child.emit(mk_iABC(OP_RETURN, dd, 0, 0));
     std::vector<Str*> no_params;
-    Proto* body_proto = finish_proto(&child, e->str ? e->str->data : "<class>", 0, nullptr, nullptr, no_params);
+    std::vector<Str*> no_kwonly;
+    Proto* body_proto = finish_proto(&child, e->str ? e->str->data : "<class>", 0, nullptr, nullptr,
+                                     no_params, no_kwonly);
     body_proto->flags |= PF_CLASSBODY;
 
     // 父层：闭包执行 → 字典；组装 __create_class__
@@ -948,7 +1029,8 @@ struct Codegen {
     child.emit(mk_iABC(OP_RETURN, acc, 0, 0));
     if (is_gen) child.flags |= PF_GENERATOR;
     std::vector<Str*> no_params;
-    Proto* p = finish_proto(&child, nm, 0, nullptr, nullptr, no_params);
+    std::vector<Str*> no_kwonly;
+    Proto* p = finish_proto(&child, nm, 0, nullptr, nullptr, no_params, no_kwonly);
     fs->protos.push_back(p);
     int dst = fs->reg();
     fs->emit(mk_iABx(OP_CLOSURE, dst, (int)fs->protos.size() - 1));
@@ -1033,6 +1115,10 @@ struct Codegen {
     if (!t) return;
     switch (t->kind) {
       case NK_Name:
+        if (t->star) {  // 单独 *a = x：非法（须在元组/列表目标内）
+          *fs->err = {t->line, "starred assignment target must be inside a tuple or list"};
+          return;
+        }
         store_name(fs, t, val_reg);
         return;
       case NK_Attribute: {
@@ -1045,24 +1131,73 @@ struct Codegen {
       case NK_Subscript: {
         int obj = exp(fs, t->a);
         if (err.msg.size()) return;
-        int key = exp(fs, t->b);
-        if (err.msg.size()) return;
+        int key;
+        if (t->b->kind == NK_Slice) {  // 切片赋值：l[1:3] = iterable
+          key = gen_slice_value(fs, t->b);
+          if (err.msg.size()) return;
+        } else {
+          key = exp(fs, t->b);
+          if (err.msg.size()) return;
+        }
         fs->emit(mk_iABC(OP_SETTABLE, obj, key, val_reg));
         fs->nregs = obj + 1;
         return;
       }
       case NK_TupleE: case NK_ListE: {
-        // __unpack(val, n) → tuple，然后逐个存
+        // 星号解包：__unpack_ex(val, before, after) → (head_tuple, mid_list, tail_tuple)
+        int star_i = -1;
+        for (size_t i = 0; i < t->kids.size(); i++)
+          if (t->kids[i]->star) {
+            if (star_i >= 0) { *fs->err = {t->line, "multiple starred assignment targets"}; return; }
+            star_i = (int)i;
+          }
+        if (star_i < 0) {
+          // 常规：__unpack(val, n) → tuple，逐个存
+          int f = fs->reg();
+          fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__unpack"))));
+          fs->emit(mk_iABC(OP_MOVE, f + 1, val_reg, 0));
+          fs->emit(mk_iAsBx(OP_LOADI, f + 2, (int32_t)t->kids.size()));
+          fs->emit(mk_iABC(OP_CALL, f, 3, 0));
+          int tmp = fs->reg();
+          for (size_t i = 0; i < t->kids.size(); i++) {
+            fs->emit(mk_iAsBx(OP_LOADI, f + 2, (int32_t)i));
+            fs->emit(mk_iABC(OP_GETTABLE, tmp, f, f + 2));
+            store_target(fs, t->kids[i], tmp);
+            if (err.msg.size()) return;
+          }
+          fs->nregs = f;
+          return;
+        }
+        int nbefore = star_i;
+        int nafter = (int)t->kids.size() - star_i - 1;
         int f = fs->reg();
-        fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__unpack"))));
+        fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__unpack_ex"))));
         fs->emit(mk_iABC(OP_MOVE, f + 1, val_reg, 0));
-        fs->emit(mk_iAsBx(OP_LOADI, f + 2, (int32_t)t->kids.size()));
-        fs->emit(mk_iABC(OP_CALL, f, 3, 0));
+        fs->emit(mk_iAsBx(OP_LOADI, f + 2, (int32_t)nbefore));
+        fs->emit(mk_iAsBx(OP_LOADI, f + 3, (int32_t)nafter));
+        fs->emit(mk_iABC(OP_CALL, f, 4, 0));
         int tmp = fs->reg();
-        for (size_t i = 0; i < t->kids.size(); i++) {
-          fs->emit(mk_iAsBx(OP_LOADI, f + 2, (int32_t)i));
-          fs->emit(mk_iABC(OP_GETTABLE, tmp, f, f + 2));
+        int idx = fs->reg();
+        auto part_get = [&](int part) {
+          fs->emit(mk_iAsBx(OP_LOADI, idx, part));
+          fs->emit(mk_iABC(OP_GETTABLE, tmp, f, idx));
+        };
+        for (int i = 0; i < nbefore; i++) {  // 前缀元组逐个存
+          fs->emit(mk_iAsBx(OP_LOADI, idx, 0));
+          fs->emit(mk_iABC(OP_GETTABLE, tmp, f, idx));
+          fs->emit(mk_iAsBx(OP_LOADI, idx, i));
+          fs->emit(mk_iABC(OP_GETTABLE, tmp, tmp, idx));
           store_target(fs, t->kids[i], tmp);
+          if (err.msg.size()) return;
+        }
+        part_get(1);  // 中段列表 → 星号目标（必为 Name；直接 store_name 绕过单星守卫）
+        store_name(fs, t->kids[star_i], tmp);
+        for (int j = 0; j < nafter; j++) {  // 后缀元组
+          fs->emit(mk_iAsBx(OP_LOADI, idx, 2));
+          fs->emit(mk_iABC(OP_GETTABLE, tmp, f, idx));
+          fs->emit(mk_iAsBx(OP_LOADI, idx, j));
+          fs->emit(mk_iABC(OP_GETTABLE, tmp, tmp, idx));
+          store_target(fs, t->kids[star_i + 1 + j], tmp);
           if (err.msg.size()) return;
         }
         fs->nregs = f;
@@ -1262,9 +1397,21 @@ struct Codegen {
           fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__import__"))));
           fs->emit(mk_iABx(OP_LOADK, f + 1, fs->kstr(im->str)));
           fs->emit(mk_iABC(OP_CALL, f, 2, 0));
+          // import a.b：__import__ 返回完整模块 a.b；无别名时再导入顶层包 a 绑定之
+          Str* bindto = !im->names.empty() ? im->names[0] : im->str;
+          if (im->names.empty()) {
+            uint32_t dl = 0;
+            while (dl < im->str->len && im->str->data[dl] != '.') dl++;
+            if (dl < im->str->len) {
+              bindto = pyl_str_new(vm, im->str->data, dl, true);
+              fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__import__"))));
+              fs->emit(mk_iABx(OP_LOADK, f + 1, fs->kstr(bindto)));
+              fs->emit(mk_iABC(OP_CALL, f, 2, 0));
+            }
+          }
           Node nm{};
           nm.kind = NK_Name;
-          nm.str = !im->names.empty() ? im->names[0] : im->str;
+          nm.str = bindto;
           nm.line = n->line;
           store_name(fs, &nm, f);
           fs->nregs = f + 1;
@@ -1273,7 +1420,15 @@ struct Codegen {
         return;
       }
       case NK_ImportFrom: {
-        if (n->star) { *fs->err = {n->line, "'from x import *' is not supported"}; return; }
+        if (n->star) {  // from x import *：导入并整表并入当前 env（跳过 '_' 前缀）
+          int f = fs->reg();
+          fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__import_star__"))));
+          fs->emit(mk_iABx(OP_LOADK, f + 1, fs->kstr(n->str)));
+          fs->emit(mk_iABC(OP_CALL, f, 2, 0));
+          fs->nregs = f + 1;
+          fs->nregs = base_nregs;
+          return;
+        }
         int mod = fs->reg();
         fs->emit(mk_iABx(OP_GETGLOBAL, mod, fs->kstr(fs->intern_c("__import__"))));
         fs->emit(mk_iABx(OP_LOADK, mod + 1, fs->kstr(n->str)));
@@ -1354,8 +1509,14 @@ struct Codegen {
         } else if (n->a->kind == NK_Subscript) {
           int obj = exp(fs, n->a->a);
           if (err.msg.size()) return;
-          int key = exp(fs, n->a->b);
-          if (err.msg.size()) return;
+          int key;
+          if (n->a->b->kind == NK_Slice) {  // del l[1:3]
+            key = gen_slice_value(fs, n->a->b);
+            if (err.msg.size()) return;
+          } else {
+            key = exp(fs, n->a->b);
+            if (err.msg.size()) return;
+          }
           int f = fs->reg();
           fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__delitem__"))));
           fs->emit(mk_iABC(OP_MOVE, f + 1, obj, 0));
@@ -1622,7 +1783,8 @@ struct Codegen {
     fs.emit(mk_iABC(OP_LOADNIL, nr, 0, 0));
     fs.emit(mk_iABC(OP_RETURN, nr, 0, 0));
     std::vector<Str*> no_params;
-    Proto* p = finish_proto(&fs, "<module>", 0, nullptr, nullptr, no_params);
+    std::vector<Str*> no_kwonly;
+    Proto* p = finish_proto(&fs, "<module>", 0, nullptr, nullptr, no_params, no_kwonly);
     p->module_name = pyl_str_c(vm, modname);
     return p;
   }

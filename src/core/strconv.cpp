@@ -192,4 +192,142 @@ Str* format_value(VM& vm, Value v, Str* spec) {
   return sb.finish(vm, false);
 }
 
+// ---------------- "fmt % ..."（printf 风格）----------------
+// 支持 %s %r %d %i %u? no—：%s %r %d %i %f %F %g %G %e %E %x %X %o %c %%，
+// 标志 [-+ 0<space>#]、宽度、.精度；参数为 tuple 时逐项匹配，否则单值
+Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
+  // 参数展开：tuple → 多参；其余 → 单参
+  const Value* argv;
+  uint32_t argc;
+  Value single[1];
+  if (v_is_ptr(rhs) && v_ptr(rhs)->tt == T_TUPLE) {
+    Tuple* t = (Tuple*)v_ptr(rhs);
+    argv = t->items;
+    argc = t->len;
+  } else {
+    single[0] = rhs;
+    argv = single;
+    argc = 1;
+  }
+  StrBuf sb;
+  sb.init();
+  uint32_t ai = 0;
+  uint32_t pin = gc_pin(vm, rhs);  // 参数源跨 pyl_strvalue/repr（可能执行脚本）挂根
+  auto next_arg = [&](Value* out) -> bool {
+    if (ai >= argc) return false;
+    *out = argv[ai++];
+    return true;
+  };
+  for (uint32_t i = 0; i < fmt->len; i++) {
+    char c = fmt->data[i];
+    if (c != '%') { sb.putc1(vm, c); continue; }
+    i++;
+    if (i >= fmt->len) pyl_error(vm, EXC_VALUE, "incomplete format");
+    if (fmt->data[i] == '%') { sb.putc1(vm, '%'); continue; }
+    // 解析 [[flags]width[.prec]]type
+    bool left = false, plus = false, space = false, zero = false;
+    for (; i < fmt->len; i++) {
+      char f = fmt->data[i];
+      if (f == '-') left = true;
+      else if (f == '+') plus = true;
+      else if (f == ' ') space = true;
+      else if (f == '0') zero = true;
+      else break;
+    }
+    int64_t width = 0;
+    while (i < fmt->len && fmt->data[i] >= '0' && fmt->data[i] <= '9')
+      width = width * 10 + (fmt->data[i++] - '0');
+    int64_t prec = -1;
+    if (i < fmt->len && fmt->data[i] == '.') {
+      i++;
+      prec = 0;
+      while (i < fmt->len && fmt->data[i] >= '0' && fmt->data[i] <= '9')
+        prec = prec * 10 + (fmt->data[i++] - '0');
+    }
+    if (i >= fmt->len) pyl_error(vm, EXC_VALUE, "incomplete format");
+    char type = fmt->data[i];
+    Value av;
+    if (type == 's' || type == 'r') {
+      if (!next_arg(&av))
+        pyl_error(vm, EXC_TYPE, "not enough arguments for format string");
+      Str* s = type == 's' ? pyl_strvalue(vm, av) : pyl_repr(vm, av);
+      if (prec >= 0 && (uint32_t)prec < s->len) s = pyl_str_new(vm, s->data, (uint32_t)prec, false);
+      // 宽度填充（无 0 填充语义差异：字符串左侧 0 填充仅当 zero 且 !left，Python 同）
+      int64_t pad = width - (int64_t)s->len;
+      if (pad > 0) {
+        if (left) { sb.put(vm, s->data, s->len); for (int64_t q = 0; q < pad; q++) sb.putc1(vm, ' '); }
+        else { char fill = zero ? '0' : ' '; for (int64_t q = 0; q < pad; q++) sb.putc1(vm, fill);
+               sb.put(vm, s->data, s->len); }
+      } else {
+        sb.put(vm, s->data, s->len);
+      }
+      continue;
+    }
+    if (type == 'c') {
+      if (!next_arg(&av))
+        pyl_error(vm, EXC_TYPE, "not enough arguments for format string");
+      if (v_is_ptr(av) && v_ptr(av)->tt == T_STR && ((Str*)v_ptr(av))->len >= 1) {
+        sb.putc1(vm, ((Str*)v_ptr(av))->data[0]);
+      } else {
+        int64_t cp;
+        if (!v_as_int64(vm, av, &cp) || cp < 0 || cp > 0x10FFFF)
+          pyl_error(vm, EXC_TYPE, "%%c requires int or single-char str");
+        char ub[4];
+        uint32_t n = 0;
+        if (cp < 0x80) ub[n++] = (char)cp;
+        else if (cp < 0x800) { ub[n++] = (char)(0xC0 | (cp >> 6)); ub[n++] = (char)(0x80 | (cp & 0x3F)); }
+        else if (cp < 0x10000) { ub[n++] = (char)(0xE0 | (cp >> 12)); ub[n++] = (char)(0x80 | ((cp >> 6) & 0x3F)); ub[n++] = (char)(0x80 | (cp & 0x3F)); }
+        else { ub[n++] = (char)(0xF0 | (cp >> 18)); ub[n++] = (char)(0x80 | ((cp >> 12) & 0x3F)); ub[n++] = (char)(0x80 | ((cp >> 6) & 0x3F)); ub[n++] = (char)(0x80 | (cp & 0x3F)); }
+        sb.put(vm, ub, n);
+      }
+      continue;
+    }
+    // 数值类
+    if (!next_arg(&av))
+      pyl_error(vm, EXC_TYPE, "not enough arguments for format string");
+    char spec[48];
+    char* sp = spec;
+    *sp++ = '%';
+    if (left) *sp++ = '-';
+    if (plus) *sp++ = '+';
+    if (space) *sp++ = ' ';
+    if (zero) *sp++ = '0';
+    const char* ctype;
+    switch (type) {
+      case 'd': case 'i': case 'u': ctype = "lld"; break;
+      case 'x': ctype = "llx"; break;
+      case 'X': ctype = "llX"; break;
+      case 'o': ctype = "llo"; break;
+      case 'f': case 'F': ctype = "lf"; break;
+      case 'e': ctype = "le"; break;
+      case 'E': ctype = "lE"; break;
+      case 'g': ctype = "lg"; break;
+      case 'G': ctype = "lG"; break;
+      default: pyl_error(vm, EXC_VALUE, "unsupported format character '%c'", type);
+    }
+    if (width > 0) sp += snprintf(sp, sizeof(spec) - (size_t)(sp - spec), "%lld", (long long)width);
+    if (prec >= 0) sp += snprintf(sp, sizeof(spec) - (size_t)(sp - spec), ".%lld", (long long)prec);
+    for (const char* q = ctype; *q; q++) *sp++ = *q;
+    *sp = 0;
+    char buf[512];
+    int n;
+    if (type == 'd' || type == 'i' || type == 'u' || type == 'x' || type == 'X' || type == 'o') {
+      int64_t iv;
+      if (!v_as_int64(vm, av, &iv))
+        pyl_error(vm, EXC_TYPE, "%%%c format: an integer is required", type);
+      n = snprintf(buf, sizeof(buf), spec, (long long)iv);
+    } else {
+      double d = v_as_double(vm, av);
+      n = snprintf(buf, sizeof(buf), spec, d);
+    }
+    if (n < 0) n = 0;
+    if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
+    sb.put(vm, buf, (uint32_t)n);
+  }
+  if (ai < argc)
+    pyl_error(vm, EXC_TYPE, "not all arguments converted during string formatting");
+  gc_unpin(vm, pin);
+  return sb.finish(vm, false);
+}
+
 }  // namespace pyl

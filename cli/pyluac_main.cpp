@@ -10,13 +10,15 @@ int main(int argc, char** argv) {
   const char* file = nullptr;
   const char* out = nullptr;
   bool dump = false;
+  bool plain = false;
   for (int i = 1; i < argc; i++) {
     if ((strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--dump") == 0)) dump = true;
+    else if (strcmp(argv[i], "--plain") == 0) plain = true;  // 输出 v2 明文（调试）
     else if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--output") == 0) && i + 1 < argc) out = argv[++i];
     else file = argv[i];
   }
   if (!file) {
-    fprintf(stderr, "usage: pyluac [-d] [-o out.plc] file.pyl\n");
+    fprintf(stderr, "usage: pyluac [-d] [--plain] [-o out.plc] file.pyl\n");
     return 2;
   }
   FILE* f = fopen(file, "rb");
@@ -42,12 +44,12 @@ int main(int argc, char** argv) {
     pyl_dump_proto(p, stdout, 0);
   }
   if (out) {
-    if (!pyl_serialize(*vm, p, out)) {
+    if (!pyl_serialize(*vm, p, out, plain)) {
       fprintf(stderr, "pyluac: cannot write %s\n", out);
       vm_destroy(vm);
       return 1;
     }
-    printf("compiled -> %s\n", out);
+    printf("compiled -> %s (%s)\n", out, plain ? "plain v2" : "encrypted v3");
   }
   if (!dump && !out) {
     printf("compiled OK: %s (use -d to dump bytecode, -o file.plc to emit)\n", file);

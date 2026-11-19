@@ -1,0 +1,6 @@
+from expmod import *
+print(PUBLIC, pf())
+try:
+    print(_private)
+except NameError:
+    print("underscore skipped")

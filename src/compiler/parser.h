@@ -327,13 +327,16 @@ struct Parser {
     advance();
     if (!expect_op(P_LP, "'('")) return nullptr;
     bool defaults_done = false;
-    bool vararg_seen = false;
+    bool vararg_seen = false;      // 已见 *args 或裸 *：其后普通参数为仅关键字
+    bool kwonly_mode = false;
     while (!at_op(P_RP)) {
       if (at_op(P_STAR)) {
         advance();
-        if (at_op(P_COMMA) || at_op(P_RP)) {
-          err = {cur().line, "bare '*' keyword-only syntax is not supported"};
-          return nullptr;
+        if (at_op(P_COMMA) || at_op(P_RP)) {  // 裸 '*'：仅关键字分隔符
+          if (vararg_seen || kwonly_mode) { err = {cur().line, "multiple '*' in parameters"}; return nullptr; }
+          kwonly_mode = true;
+          if (at_op(P_COMMA)) { advance(); continue; }
+          break;
         }
         if (!at(TK_NAME)) { err = {cur().line, "expected name after '*'"}; return nullptr; }
         Node* pa = nd(NK_ArgDef);
@@ -342,6 +345,7 @@ struct Parser {
         advance();
         n->kids.push_back(pa);
         vararg_seen = true;
+        kwonly_mode = true;  // *args 之后同样进入仅关键字区
         if (at_op(P_COMMA)) { advance(); continue; }
         break;
       }
@@ -357,19 +361,16 @@ struct Parser {
         break;
       }
       if (!at(TK_NAME)) { err = {cur().line, "expected parameter name"}; return nullptr; }
-      if (vararg_seen) {
-        err = {cur().line, "positional parameter after *args is not supported"};
-        return nullptr;
-      }
       Node* pa = nd(NK_ArgDef);
       pa->str = cur().str;
+      if (kwonly_mode) pa->op = 1;  // 仅关键字形参标记（codegen/绑定按此分流）
       advance();
       if (at_op(P_ASSIGN)) {
         advance();
         pa->b = parse_expr();
         if (!pa->b) return nullptr;
         defaults_done = true;
-      } else if (defaults_done) {
+      } else if (defaults_done && !kwonly_mode) {
         err = {cur().line, "non-default argument follows default argument"};
         return nullptr;
       }
@@ -492,6 +493,16 @@ struct Parser {
       Node* im = nd(NK_Import);
       im->str = cur().str;
       advance();
+      while (at_op(P_DOT) && peek().kind == TK_NAME) {  // 点分模块名：import a.b.c
+        advance();  // .
+        if (!at(TK_NAME)) { err = {cur().line, "expected module name after '.'"}; return nullptr; }
+        Str* seg = cur().str;
+        advance();
+        std::string dotted(im->str->data, im->str->len);
+        dotted.push_back('.');
+        dotted.append(seg->data, seg->len);
+        im->str = pyl_str_new(vm, dotted.data(), (uint32_t)dotted.size(), true);
+      }
       if (at_kw(KW_AS)) {
         advance();
         if (!at(TK_NAME)) { err = {cur().line, "expected name"}; return nullptr; }
@@ -512,6 +523,14 @@ struct Parser {
     std::string mod = cur().str->data;
     advance();
     while (at_op(P_DOT)) {
+      if (peek().kind == TK_NAME) {  // 点分：from a.b import ...
+        advance();  // .
+        if (!at(TK_NAME)) { err = {cur().line, "expected module name after '.'"}; return nullptr; }
+        mod.push_back('.');
+        mod.append(cur().str->data, cur().str->len);
+        advance();
+        continue;
+      }
       err = {cur().line, "relative imports are not supported"};
       return nullptr;
     }
@@ -552,7 +571,7 @@ struct Parser {
   }
 
   Node* parse_target_list() {
-    Node* first = parse_postfix_expr();
+    Node* first = parse_star_or_postfix();
     if (!first) return nullptr;
     if (!at_op(P_COMMA)) return first;
     Node* t = nd(NK_TupleE);
@@ -560,15 +579,28 @@ struct Parser {
     while (at_op(P_COMMA)) {
       advance();
       if (at_kw(KW_IN) || at_op(P_ASSIGN) || at(TK_NEWLINE) || at(TK_EOF) || at_op(P_COLON)) break;
-      Node* e = parse_postfix_expr();
+      Node* e = parse_star_or_postfix();
       if (!e) return nullptr;
       t->kids.push_back(e);
     }
     return t;
   }
 
+  // 目标元素：'*name' 星号解包目标（star 标记；至多一个，codegen 校验）
+  Node* parse_star_or_postfix() {
+    if (at_op(P_STAR)) {
+      advance();
+      Node* e = parse_postfix_expr();
+      if (!e) return nullptr;
+      if (e->kind != NK_Name) { err = {e->line, "starred assignment target must be a name"}; return nullptr; }
+      e->star = true;
+      return e;
+    }
+    return parse_postfix_expr();
+  }
+
   Node* parse_exprlist() {
-    Node* first = parse_expr();
+    Node* first = parse_star_or_postfix_expr();
     if (!first) return nullptr;
     if (!at_op(P_COMMA)) return first;
     Node* t = nd(NK_TupleE);
@@ -578,11 +610,23 @@ struct Parser {
       if (at(TK_NEWLINE) || at(TK_EOF) || at_op(P_ASSIGN) || at_op(P_SEMI) ||
           at_op(P_RP) || at_op(P_RB) || at_op(P_RC) || at_kw(KW_IN) || at_kw(KW_FOR))
         break;
-      Node* e = parse_expr();
+      Node* e = parse_star_or_postfix_expr();
       if (!e) return nullptr;
       t->kids.push_back(e);
     }
     return t;
+  }
+
+  Node* parse_star_or_postfix_expr() {
+    if (at_op(P_STAR)) {
+      advance();
+      Node* e = parse_postfix_expr();
+      if (!e) return nullptr;
+      if (e->kind != NK_Name) { err = {e->line, "starred assignment target must be a name"}; return nullptr; }
+      e->star = true;
+      return e;
+    }
+    return parse_expr();
   }
 
   Node* parse_expr() { return parse_ternary(); }
@@ -914,6 +958,13 @@ struct Parser {
           case KW_YIELD: {
             advance();
             Node* n = nd(NK_Yield);
+            if (at_kw(KW_FROM)) {  // yield from expr：op=1 标记
+              advance();
+              n->op = 1;
+              n->a = parse_expr();
+              if (!n->a) return nullptr;
+              return n;
+            }
             if (!at(TK_NEWLINE) && !at(TK_EOF) && !at_op(P_RP) && !at_op(P_RB) && !at_op(P_RC) &&
                 !at_op(P_COMMA) && !at_op(P_COLON) && !at_kw(KW_FOR) && !at_kw(KW_IF) &&
                 !at_kw(KW_ELSE) && !at_kw(KW_IN))

@@ -1,10 +1,14 @@
-// serial.cpp — .plc 字节码序列化/反序列化（技术方案 §6.4）。
-// 格式：magic "PyL\0" | version | Proto 树（code/常量/嵌套/描述符/行号/异常表）| CRC32。
-// 常量池 Value：int48 / double / Str（字节串，加载时重新驻留）；嵌套 Proto 以索引引用。
+// serial.cpp — .plc 字节码序列化/反序列化（技术方案 §6.4，M6 加密）。
+// 格式版本：
+//   v1 = 明文，旧 Proto 布局（历史文件兼容读取）
+//   v2 = 明文，新 Proto 布局（含 kwonly 段）；调试/可读用途
+//   v3 = M6 加密：magic|ver|plain_len(u32)|salt(u64)|XTEA(body)|tag(u32)
+//        body 即 v2 布局流；tag = crc32(body) ^ crc32(密钥盐化串)（带密完整性）
 
 #include "../pyl.h"
 #include <vector>
 #include <string>
+#include <ctime>
 
 namespace pyl {
 
@@ -17,6 +21,53 @@ static uint32_t crc32_buf(const uint8_t* p, size_t n) {
       c = (c >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(c & 1)));
   }
   return c ^ 0xFFFFFFFFu;
+}
+
+// ---------------- XTEA-32 与内嵌密钥（M6）----------------
+// 威胁模型：抬高逆向门槛（防随手提取/篡改字节码），非对抗确定性逆向工程。
+static const uint32_t M6_KEY[4] = {0x5C1A9E77u, 0x3B64F0D2u, 0x8E27AD51u, 0x6F09C4B3u};
+
+static void xtea_crypt_block(uint32_t* v, const uint32_t* k, bool decrypt) {
+  const uint32_t delta = 0x9E3779B9u;
+  uint32_t v0 = v[0], v1 = v[1];
+  if (!decrypt) {
+    uint32_t sum = 0;
+    for (int i = 0; i < 32; i++) {
+      v0 += (((v1 << 4) ^ (v1 >> 5)) + v1) ^ (sum + k[sum & 3]);
+      sum += delta;
+      v1 += (((v0 << 4) ^ (v0 >> 5)) + v0) ^ (sum + k[(sum >> 11) & 3]);
+    }
+  } else {
+    uint32_t sum = delta * 32;
+    for (int i = 0; i < 32; i++) {  // 与加密严格互逆：v1 用减量前的 sum
+      v1 -= (((v0 << 4) ^ (v0 >> 5)) + v0) ^ (sum + k[(sum >> 11) & 3]);
+      sum -= delta;
+      v0 -= (((v1 << 4) ^ (v1 >> 5)) + v1) ^ (sum + k[sum & 3]);
+    }
+  }
+  v[0] = v0;
+  v[1] = v1;
+}
+
+// salt（8 字节）与内嵌密钥混合出本次文件密钥
+static void m6_derive(const uint64_t salt, uint32_t k[4]) {
+  k[0] = M6_KEY[0] ^ (uint32_t)(salt & 0xFFFFFFFFu) ^ 0xA5A5A5A5u;
+  k[1] = M6_KEY[1] ^ (uint32_t)(salt >> 32) ^ 0x5A5A5A5Au;
+  k[2] = (M6_KEY[2] ^ (uint32_t)(salt & 0xFFFFFFFFu)) * 3u + 0x13572468u;
+  k[3] = (M6_KEY[3] ^ (uint32_t)(salt >> 32)) * 5u + 0x2468ACE0u;
+}
+
+static uint64_t m6_make_salt() {
+  uint64_t t = (uint64_t)time(nullptr) * 0x9E3779B97F4A7C15ull;
+  uint64_t a = (uintptr_t)&t;
+  return (t ^ a ^ (t >> 17)) | 1ull;  // 恒非零
+}
+
+// 就地加/解密（零填充至 8 字节倍数）
+static void m6_crypt(uint8_t* buf, size_t n, uint32_t k[4], bool decrypt) {
+  size_t blocks = n / 8;
+  for (size_t b = 0; b < blocks; b++)
+    xtea_crypt_block((uint32_t*)(buf + b * 8), k, decrypt);
 }
 
 struct Writer {
@@ -116,28 +167,56 @@ static void ser_proto(Writer& w, Proto* p) {
   w.w8(p->has_kwargs);
   w.w8(p->maxstack);
   w.w32(p->flags);
+  // v2+ 追加：仅关键字形参名（尾部，v1 布局兼容）
+  w.w32(p->nkwonly);
+  for (uint32_t i = 0; i < p->nkwonly; i++) {
+    Str* s = p->kwonly_names ? p->kwonly_names[i] : nullptr;
+    if (s) { w.w8(1); w.wstr(s->data, s->len); } else w.w8(0);
+  }
 }
 
-bool pyl_serialize(VM& vm, Proto* p, const char* path) {
+bool pyl_serialize(VM& vm, Proto* p, const char* path, bool plain) {
   (void)vm;
   Writer w;
   w.b.push_back('P'); w.b.push_back('y'); w.b.push_back('L'); w.b.push_back(0);
-  w.w32(1);  // format version
+  w.w32(plain ? 2 : 3);  // 版本：2=明文（调试），3=M6 加密（默认）
+  size_t body_off = w.b.size();  // body 起点（proto 流）
   ser_proto(w, p);
-  uint32_t crc = crc32_buf(w.b.data(), w.b.size());
-  w.w32(crc);
+  std::vector<uint8_t> out;
+  out.insert(out.end(), w.b.begin(), w.b.begin() + body_off);  // 头部直拷
+  if (plain) {
+    out.insert(out.end(), w.b.begin() + body_off, w.b.end());
+    uint32_t crc = crc32_buf(w.b.data() + body_off, w.b.size() - body_off);
+    for (int i = 0; i < 4; i++) out.push_back((uint8_t)(crc >> (i * 8)));
+  } else {
+    uint32_t plain_len = (uint32_t)(w.b.size() - body_off);
+    uint64_t salt = m6_make_salt();
+    uint32_t k[4];
+    m6_derive(salt, k);
+    size_t pad_len = (plain_len + 7) & ~(size_t)7;
+    std::vector<uint8_t> body(pad_len, 0);
+    memcpy(body.data(), w.b.data() + body_off, plain_len);
+    m6_crypt(body.data(), pad_len, k, false);
+    for (int i = 0; i < 4; i++) out.push_back((uint8_t)(plain_len >> (i * 8)));
+    for (int i = 0; i < 8; i++) out.push_back((uint8_t)(salt >> (i * 8)));
+    out.insert(out.end(), body.begin(), body.end());
+    uint32_t crc = crc32_buf(w.b.data() + body_off, plain_len);
+    uint32_t keytag = crc32_buf((const uint8_t*)k, sizeof(k));
+    uint32_t tag = crc ^ keytag;
+    for (int i = 0; i < 4; i++) out.push_back((uint8_t)(tag >> (i * 8)));
+  }
   FILE* f = fopen(path, "wb");
   if (!f) return false;
-  size_t wr = fwrite(w.b.data(), 1, w.b.size(), f);
+  size_t wr = fwrite(out.data(), 1, out.size(), f);
   fclose(f);
-  return wr == w.b.size();
+  return wr == out.size();
 }
 
 // ---------------- 反序列化 ----------------
-static Proto* deser_proto(VM& vm, Reader& r);
+static Proto* deser_proto(VM& vm, Reader& r, bool v2body);
 
 static Proto* alloc_proto(VM& vm, uint32_t ncode, uint32_t nk, uint32_t nprotos,
-                          uint32_t nupvals, uint32_t nparams, uint32_t ntry) {
+                          uint32_t nupvals, uint32_t nparams, uint32_t ntry, uint32_t nkwo) {
   Proto* p = (Proto*)gc_alloc(vm, T_PROTO, sizeof(Proto));
   memset((char*)p + sizeof(GCObject), 0, sizeof(Proto) - sizeof(GCObject));
   p->ncode = ncode;
@@ -153,10 +232,12 @@ static Proto* alloc_proto(VM& vm, uint32_t ncode, uint32_t nk, uint32_t nprotos,
   p->param_names = (Str**)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (nparams + 1) * sizeof(Str*));
   p->ntry = (uint16_t)ntry;
   p->tryb = (TryBlock*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (ntry + 1) * sizeof(TryBlock));
+  p->nkwonly = (uint8_t)nkwo;
+  p->kwonly_names = (Str**)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (nkwo + 1) * sizeof(Str*));
   return p;
 }
 
-static Proto* deser_proto(VM& vm, Reader& r) {
+static Proto* deser_proto(VM& vm, Reader& r, bool v2body) {
   char* s;
   uint32_t sl;
   Str* name = nullptr;
@@ -189,7 +270,7 @@ static Proto* deser_proto(VM& vm, Reader& r) {
   if (r.bad || nprotos > 4096) return nullptr;
   std::vector<Proto*> children;
   for (uint32_t i = 0; i < nprotos && !r.bad; i++) {
-    Proto* c = deser_proto(vm, r);
+    Proto* c = deser_proto(vm, r, v2body);
     if (!c) return nullptr;
     children.push_back(c);
   }
@@ -233,17 +314,30 @@ static Proto* deser_proto(VM& vm, Reader& r) {
   uint8_t has_kwargs = r.r8();
   uint8_t maxstack = r.r8();
   uint32_t flags = r.r32();
+  uint32_t nkwo = 0;
+  std::vector<Str*> kwos;
+  if (v2body && !r.bad) {  // v2+ 追加段：仅关键字形参名
+    nkwo = r.r32();
+    if (r.bad || nkwo > 250) return nullptr;
+    kwos.resize(nkwo, nullptr);
+    for (uint32_t i = 0; i < nkwo && !r.bad; i++) {
+      if (r.r8()) {
+        if (!r.rstr(&s, &sl)) break;
+        kwos[i] = pyl_str_new(vm, s, sl, true);
+      }
+    }
+  }
   if (r.bad) return nullptr;
   // 结构校验（CRC 只保证完整、不保证合法；畸形 .plc 会让 VM 跳飞）
   if (numparams > 250 || maxstack > 250 ||
-      (uint32_t)numparams + is_vararg + has_kwargs + 2 > maxstack)
+      (uint32_t)numparams + is_vararg + has_kwargs + nkwo + 2 > maxstack)
     return nullptr;
   for (uint32_t i = 0; i < ntry; i++) {
     if (tbs[i].start > tbs[i].end || tbs[i].end > ncode || tbs[i].handler > ncode)
       return nullptr;
   }
   // 组装
-  Proto* p = alloc_proto(vm, ncode, nk, nprotos, nup, npn, ntry);
+  Proto* p = alloc_proto(vm, ncode, nk, nprotos, nup, npn, ntry, nkwo);
   p->name = name;
   p->source = source;
   p->module_name = modname;
@@ -262,6 +356,7 @@ static Proto* deser_proto(VM& vm, Reader& r) {
     p->upvals[i].idx = us[i].idx;
   }
   for (uint32_t i = 0; i < npn; i++) p->param_names[i] = pns[i];
+  for (uint32_t i = 0; i < nkwo; i++) p->kwonly_names[i] = kwos[i];
   for (uint32_t i = 0; i < ntry; i++) p->tryb[i] = tbs[i];
   p->numparams = numparams;
   p->is_vararg = is_vararg;
@@ -284,18 +379,57 @@ Proto* pyl_deserialize(VM& vm, const char* path) {
   fclose(f);
   if (rd != (size_t)sz) { free(buf); return nullptr; }
   if (memcmp(buf, "PyL\0", 4) != 0) { free(buf); return nullptr; }
-  uint32_t crc_stored = 0;
-  memcpy(&crc_stored, buf + sz - 4, 4);
-  if (crc_stored != crc32_buf(buf, (size_t)sz - 4)) {
+  uint32_t ver = 0;
+  memcpy(&ver, buf + 4, 4);
+
+  std::vector<uint8_t> body;  // 明文 proto 流
+  if (ver == 3) {  // M6 加密：头 12 + 尾 tag 4；plain_len|salt|cipher
+    if ((size_t)sz < 12 + 4) { free(buf); return nullptr; }
+    uint32_t plain_len = 0;
+    memcpy(&plain_len, buf + 8, 4);
+    uint64_t salt = 0;
+    memcpy(&salt, buf + 12, 8);
+    size_t cipher_off = 20;
+    if (plain_len == 0 || plain_len > 64 * 1024 * 1024 ||
+        cipher_off + ((size_t)plain_len + 7) / 8 * 8 + 4 > (size_t)sz) {
+      free(buf);
+      return nullptr;
+    }
+    uint32_t tag_stored = 0;
+    memcpy(&tag_stored, buf + sz - 4, 4);
+    size_t pad_len = ((size_t)plain_len + 7) & ~(size_t)7;
+    uint32_t k[4];
+    m6_derive(salt, k);
+    uint8_t* plain = (uint8_t*)malloc(pad_len);
+    if (!plain) { free(buf); return nullptr; }
+    memcpy(plain, buf + cipher_off, pad_len);
+    m6_crypt(plain, pad_len, k, true);
+    uint32_t crc = crc32_buf(plain, plain_len);
+    uint32_t keytag = crc32_buf((const uint8_t*)k, sizeof(k));
+    if ((crc ^ keytag) != tag_stored) {
+      free(plain);
+      free(buf);
+      fprintf(stderr, "pylua: %s: bytecode integrity check failed (corrupted or tampered)\n", path);
+      return nullptr;
+    }
+    body.assign(plain, plain + plain_len);
+    free(plain);
+  } else if (ver == 1 || ver == 2) {  // 明文：proto 流 + 尾 4 字节 CRC
+    uint32_t crc_stored = 0;
+    memcpy(&crc_stored, buf + sz - 4, 4);
+    if (crc_stored != crc32_buf(buf + 8, (size_t)sz - 12)) {
+      free(buf);
+      fprintf(stderr, "pylua: %s: bytecode CRC mismatch (corrupted or tampered)\n", path);
+      return nullptr;
+    }
+    body.assign(buf + 8, buf + sz - 4);
+  } else {
     free(buf);
-    fprintf(stderr, "pylua: %s: bytecode CRC mismatch (corrupted or tampered)\n", path);
     return nullptr;
   }
-  Reader r{buf + 4, (size_t)sz - 8, 0, false};  // 偏移 4：version(u32)，其后 proto 流；尾 4 字节 CRC 不入流
-  uint32_t ver = r.r32();
-  if (r.bad || ver != 1) { free(buf); return nullptr; }
-  Proto* p = deser_proto(vm, r);
   free(buf);
+  Reader r{body.data(), body.size(), 0, false};
+  Proto* p = deser_proto(vm, r, ver >= 2);
   return p;
 }
 

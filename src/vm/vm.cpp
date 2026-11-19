@@ -25,6 +25,7 @@ static const char* opnames[OP_COUNT] = {
   "RAISE","RERAISE",
   "YIELD","RESUMEVAL",
   "NEWSET","SET_INSERT",
+  "SETKWDEF",
 };
 const char* op_name(Op op) { return op < OP_COUNT ? opnames[op] : "?"; }
 
@@ -134,6 +135,9 @@ static Value dunder_arith(VM& vm, Op op, Value a, Value b) {
 
 Value pyl_arith(VM& vm, Op op, Value a, Value b) {
   chk_def(vm, a); chk_def(vm, b);
+  // "fmt % args"：printf 风格格式化（Python % 运算符）
+  if (op == OP_MOD && v_is_ptr(a) && v_ptr(a)->tt == T_STR)
+    return v_ptrv(str_percent_format(vm, (Str*)v_ptr(a), b));
   // 序列语义：str+str / list+list / tuple+tuple / 序列*int
   if (op == OP_ADD && v_is_ptr(a) && v_is_ptr(b) && v_ptr(a)->tt == v_ptr(b)->tt) {
     switch (v_ptr(a)->tt) {
@@ -457,7 +461,8 @@ static void close_upvals_from(VM& vm, Value* from) {
 enum { PRE_NATIVE_DONE = 0, PRE_PY_FRAME = 1 };
 static int push_pyframe(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, Dict* kw);
 
-// 参数绑定：params/defaults/*args/**kwargs（Python 语义）
+// 参数绑定：positional/defaults/*args/**kwargs/仅关键字（Python 语义）
+// 帧布局契约：base[0..params) 位置形参 | [params] *args | [params+vararg] **kw | 其后 kwonly 形参
 static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, Dict* kw) {
   Coroutine* co = vm.co;
   Proto* p = fn->p;
@@ -496,6 +501,22 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
     base[firstfree] = v_ptrv(pyl_new_dict(vm));
     firstfree++;
   }
+  // 仅关键字形参：kw_defaults = [位掩码, 默认值…]（位 j=第 j 个形参有默认；VAL_UNDEF=必填待填）
+  uint32_t nkw = p->nkwonly;
+  uint32_t kwmask = 0;
+  if (fn->kw_defaults && fn->kw_defaults->size > 0) {
+    int64_t m;
+    if (v_as_int64(vm, fn->kw_defaults->items[0], &m)) kwmask = (uint32_t)m;
+  }
+  uint32_t dpos = 1;
+  for (uint32_t j = 0; j < nkw; j++) {
+    if ((kwmask >> j) & 1u) {
+      base[firstfree + j] = dpos < fn->kw_defaults->size ? fn->kw_defaults->items[dpos] : VAL_NONE;
+      dpos++;
+    } else {
+      base[firstfree + j] = VAL_UNDEF;  // 必填：由下方匹配/校验填充
+    }
+  }
   if (kw && kw->elive) {
     for (uint32_t i = 0; i < kw->esize; i++) {
       if (kw->entries[i].k == VAL_UNDEF) continue;
@@ -513,9 +534,18 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
           }
         }
       }
+      if (!matched && p->kwonly_names) {
+        for (uint32_t j = 0; j < nkw && j < p->nkwonly; j++) {
+          if (p->kwonly_names[j] == name || str_eq(p->kwonly_names[j], name)) {
+            base[firstfree + j] = vv;
+            matched = true;
+            break;
+          }
+        }
+      }
       if (!matched) {
         if (p->has_kwargs) {
-          dict_set(vm, (Dict*)v_ptr(base[firstfree - 1]), kk, vv);
+          dict_set(vm, (Dict*)v_ptr(base[params + (p->is_vararg ? 1 : 0)]), kk, vv);
         } else {
           pyl_error(vm, EXC_TYPE, "%s() got an unexpected keyword argument '%s'",
                     p->name ? p->name->data : "<function>", name->data);
@@ -523,7 +553,15 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
       }
     }
   }
-  for (uint32_t i = firstfree; i < p->maxstack; i++) base[i] = VAL_UNDEF;
+  for (uint32_t j = 0; j < nkw; j++) {
+    if (base[firstfree + j] == VAL_UNDEF) {  // 必填哨兵 = VAL_UNDEF（VAL_NONE 是合法默认值 None）
+      const char* kname = "?";
+      if (p->kwonly_names && j < p->nkwonly && p->kwonly_names[j]) kname = p->kwonly_names[j]->data;
+      pyl_error(vm, EXC_TYPE, "%s() missing required keyword-only argument: '%s'",
+                p->name ? p->name->data : "<function>", kname);
+    }
+  }
+  for (uint32_t i = firstfree + nkw; i < p->maxstack; i++) base[i] = VAL_UNDEF;
 }
 
 static int push_pyframe(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, Dict* kw) {
@@ -585,8 +623,7 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs) {
       return v_ptrv(pyl_strvalue(vm, a0));
     case PK_BOOL:
       if (nargs == 0) return VAL_FALSE;
-      return pyl_truthy(vm, a0) ? VAL_TRUE : VAL_FALSE;
-    case PK_LIST: {
+      return pyl_truthy(vm, a0) ? VAL_TRUE : VAL_FALSE;case PK_LIST: {
       if (nargs == 0) return v_ptrv(pyl_new_list(vm));
       List* l = pyl_new_list(vm);
       uint32_t pin = gc_pin(vm, v_ptrv(l));  // 迭代源可为生成器/实例：跨 resume 必须挂根
@@ -598,7 +635,22 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs) {
     case PK_DICT: {
       if (nargs == 0) return v_ptrv(pyl_new_dict(vm));
       if (v_is_ptr(a0) && v_ptr(a0)->tt == T_DICT) return a0;
-      pyl_error(vm, EXC_TYPE, "dict() argument must be a dict, not '%s'", pyl_type_name(vm, a0));
+      // dict(iterable_of_pairs)：键值对序列构造（含生成器）
+      {
+        Dict* d = pyl_new_dict(vm);
+        uint32_t pin = gc_pin(vm, v_ptrv(d));
+        Value it = pyl_getiter(vm, a0), kv;
+        while (pyl_iternext(vm, it, &kv)) {
+          if (!(v_is_ptr(kv) && (v_ptr(kv)->tt == T_TUPLE || v_ptr(kv)->tt == T_LIST) &&
+                ((v_ptr(kv)->tt == T_TUPLE) ? ((Tuple*)v_ptr(kv))->len : ((List*)v_ptr(kv))->size) == 2))
+            pyl_error(vm, EXC_TYPE, "dict() expects a dict or an iterable of (k, v) pairs");
+          Value k2 = v_ptr(kv)->tt == T_TUPLE ? ((Tuple*)v_ptr(kv))->items[0] : ((List*)v_ptr(kv))->items[0];
+          Value v2 = v_ptr(kv)->tt == T_TUPLE ? ((Tuple*)v_ptr(kv))->items[1] : ((List*)v_ptr(kv))->items[1];
+          dict_set(vm, d, k2, v2);
+        }
+        gc_unpin(vm, pin);
+        return v_ptrv(d);
+      }
     }
     case PK_TUPLE: {
       if (nargs == 0) return v_ptrv(pyl_new_tuple(vm, nullptr, 0));
@@ -812,6 +864,7 @@ enter_loop:;
     &&L_RAISE, &&L_RERAISE,
     &&L_YIELD, &&L_RESUMEVAL,
     &&L_NEWSET, &&L_SET_INSERT,
+    &&L_SETKWDEF,
   };
 #endif
 
@@ -1022,6 +1075,12 @@ enter_loop:;
       gc_barrier(vm, (GCObject*)fn, R(i_b(inst)));
       VM_BREAK();
     }
+    VM_CASE(SETKWDEF) {
+      Function* fn = (Function*)v_ptr(R(i_a(inst)));
+      fn->kw_defaults = (List*)v_ptr(R(i_b(inst)));
+      gc_barrier(vm, (GCObject*)fn, R(i_b(inst)));
+      VM_BREAK();
+    }
 
     VM_CASE(CLOSURE) {
       Proto* child = proto->protos[i_bx(inst)];
@@ -1029,6 +1088,7 @@ enter_loop:;
       fn->p = child;
       fn->nupvals = child->nupvals;
       fn->defaults = nullptr;
+      fn->kw_defaults = nullptr;
       fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));
       Function* parent = (Function*)v_ptr(*ci->func);
       for (uint32_t i = 0; i < child->nupvals; i++) {
@@ -1372,6 +1432,7 @@ static Value make_module_fn(VM& vm, Proto* p, Dict* env) {
   fn->p = p;
   fn->nupvals = 1;
   fn->defaults = nullptr;
+  fn->kw_defaults = nullptr;
   fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));
   Upvalue* u = (Upvalue*)gc_alloc(vm, T_UPVAL, sizeof(Upvalue));
   u->closed = v_ptrv(env);

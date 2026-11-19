@@ -1,0 +1,3 @@
+def hello():
+    return "pkg-sub"
+X = 42

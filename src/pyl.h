@@ -92,6 +92,7 @@ enum Op : uint8_t {
   OP_YIELD, OP_RESUMEVAL,
   // v0.2.2 追加（置于尾部：指令编码即 op 下标，保证既有 .plc 兼容）
   OP_NEWSET, OP_SET_INSERT,
+  OP_SETKWDEF,
   OP_COUNT
 };
 
@@ -164,13 +165,15 @@ struct Proto {
   Proto** protos; uint16_t nprotos;
   UpvalDesc* upvals; uint8_t nupvals;
   Str** param_names; uint8_t nparam_names;
+  Str** kwonly_names; uint8_t nkwonly;   // 仅关键字形参名（帧内位于 **kwargs 之后）
   TryBlock* tryb; uint16_t ntry;
   ICSlot* ics;                    // 内联缓存侧表（懒分配，长度 ncode）
   uint8_t numparams; uint8_t ndefaults; uint8_t is_vararg; uint8_t has_kwargs;
   uint8_t maxstack; uint32_t flags;
 };
 enum ProtoFlags : uint32_t { PF_GENERATOR = 1, PF_CLASSBODY = 2, PF_VARARGS = 4 };
-struct Function { GCObject h; Proto* p; Upvalue** upvals; uint8_t nupvals; List* defaults; };
+struct Function { GCObject h; Proto* p; Upvalue** upvals; uint8_t nupvals; List* defaults;
+                  List* kw_defaults; };  // kw_defaults：仅关键字形参默认值（VAL_NONE=必填）
 using NativeFn = Value (*)(VM& vm, uint32_t args_base, int nargs, Dict* kw);  // 索引式栈参数 + 关键字参数
 struct Native   { GCObject h; Str* name; NativeFn fn; void* user; };  // user：宿主绑定层桥接载荷
 struct Bound    { GCObject h; Value self; Value func; };
@@ -410,8 +413,8 @@ bool   pyl_check_syntax(VM& vm, const char* src, uint32_t len, const char* chunk
 bool   pyl_repl_is_expr(VM& vm, const char* src, uint32_t len, const char* chunkname);  // REPL：顶层单表达式判定
 void   pyl_dump_proto(Proto* p, FILE* f, int indent);      // 反汇编
 
-// .plc 序列化（cli/serial.cpp）
-bool pyl_serialize(VM& vm, Proto* p, const char* path);
+// .plc 序列化（compiler/serial.cpp）；plain=true 输出 v2 明文（调试），默认 v3 M6 加密
+bool pyl_serialize(VM& vm, Proto* p, const char* path, bool plain = false);
 Proto* pyl_deserialize(VM& vm, const char* path);
 
 // 运行时内置注册（runtime/）
@@ -429,6 +432,8 @@ bool  str_to_double(const char* s, uint32_t n, double* out);
 
 // format 精简规格（core/strconv.cpp）：[[fill]align][width][.prec][type]
 Str*  format_value(VM& vm, Value v, Str* spec);
+// printf 风格 "fmt % ..."（%s %r %d %i %f %g %e %x %X %o %c %%，含宽/精度/对齐）
+Str*  str_percent_format(VM& vm, Str* fmt, Value rhs);
 
 // 测试钩子
 int pyl_run_suite(VM& vm, const char* dir, bool stress);

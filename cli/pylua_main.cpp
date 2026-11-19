@@ -147,6 +147,7 @@ static int repl() {
 }
 
 int main(int argc, char** argv) {
+  setvbuf(stderr, nullptr, _IONBF, 0);  // 崩溃前诊断不因缓冲丢失
   const char* suite_dir = nullptr;
   const char* inline_code = nullptr;
   const char* script = nullptr;
