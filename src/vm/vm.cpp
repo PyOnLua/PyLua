@@ -27,6 +27,7 @@ static const char* opnames[OP_COUNT] = {
   "NEWSET","SET_INSERT",
   "SETKWDEF",
   "ISNONE",
+  "TRYGETFIELD","TRYGETTABLE",
 };
 const char* op_name(Op op) { return op < OP_COUNT ? opnames[op] : "?"; }
 
@@ -908,6 +909,7 @@ enter_loop:;
     &&L_NEWSET, &&L_SET_INSERT,
     &&L_SETKWDEF,
     &&L_ISNONE,
+    &&L_TRYGETFIELD, &&L_TRYGETTABLE,
   };
 #endif
 
@@ -1307,6 +1309,17 @@ enter_loop:;
     VM_CASE(BNOT) R(i_a(inst)) = pyl_unary(vm, OP_BNOT, R(i_b(inst))); VM_BREAK();
     VM_CASE(NOT) R(i_a(inst)) = pyl_truthy(vm, R(i_b(inst))) ? VAL_FALSE : VAL_TRUE; VM_BREAK();
     VM_CASE(ISNONE) R(i_a(inst)) = R(i_b(inst)) == VAL_NONE ? VAL_TRUE : VAL_FALSE; VM_BREAK();
+    VM_CASE(TRYGETFIELD) {  // ??. 全吞取属性：None/缺失 → None；其他异常照常上抛
+      Str* name = (Str*)v_ptr(proto->k[i_c(inst)]);
+      Value out;
+      R(i_a(inst)) = pyl_trygetattr(vm, R(i_b(inst)), name, &out) ? out : VAL_NONE;
+      VM_BREAK();
+    }
+    VM_CASE(TRYGETTABLE) {  // ??. 全吞取下标：缺键/越界/不可下标 → None
+      Value out;
+      R(i_a(inst)) = pyl_trygetitem(vm, R(i_b(inst)), R(i_c(inst)), &out) ? out : VAL_NONE;
+      VM_BREAK();
+    }
     VM_CASE(LEN) R(i_a(inst)) = pyl_int(vm, (int64_t)pyl_len(vm, R(i_b(inst)))); VM_BREAK();
 
     VM_CASE(CONCAT) {
