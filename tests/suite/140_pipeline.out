@@ -1,0 +1,25 @@
+['hello', 'world', ' pylua']
+[1, 2, 3]
+3
+15
+30
+3
+6
+13
+HEY!
+HEY!!
+(1, (2, 3), 9)
+(7, 1, 2)
+7
+7
+(10, [1, 2, 3])
+[1, 2, 3]
+6
+['piped', 'arg']
+D-piped
+11
+v!
+9
+1
+x!
+TypeError kept: 'int' object is not callable

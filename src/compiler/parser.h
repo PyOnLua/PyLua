@@ -631,15 +631,16 @@ struct Parser {
 
   Node* parse_expr() { return parse_ternary(); }
 
-  // a ?? b：空值合并（仅 None 触发；优先级介于 or 与三元之间，PyLua 扩展）
+  // x |> f(args) ⟺ f(x, args...)：管道值注入为右侧调用首个位置实参（PyLua 扩展）。
+  // 优先级：介于 ?? 与三元之间（比算术/比较/or/?? 更松——与算术混用需括号）
   Node* parse_ternary() {
-    Node* val = parse_qq();
+    Node* val = parse_pipe();
     if (!val) return nullptr;
     if (at_kw(KW_IF)) {
       advance();
       Node* n = nd(NK_IfExp);
       n->b = val;
-      n->a = parse_qq();
+      n->a = parse_pipe();
       if (!n->a) return nullptr;
       if (!at_kw(KW_ELSE)) { err = {cur().line, "expected 'else'"}; return nullptr; }
       advance();
@@ -649,6 +650,23 @@ struct Parser {
     return val;
   }
 
+  Node* parse_pipe() {
+    Node* left = parse_qq();
+    if (!left) return nullptr;
+    while (at_op(P_PIPE)) {
+      Node* n = nd(NK_BinOp);
+      n->op = (int)P_PIPE;
+      n->a = left;
+      n->line = cur().line;
+      advance();
+      n->b = parse_qq();
+      if (!n->b) return nullptr;
+      left = n;
+    }
+    return left;
+  }
+
+  // a ?? b：空值合并（仅 None 触发；优先级介于 or 与管道之间，PyLua 扩展）
   Node* parse_qq() {
     Node* left = parse_or();
     if (!left) return nullptr;

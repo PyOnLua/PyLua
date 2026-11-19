@@ -43,7 +43,8 @@ enum Pop : uint8_t {
   P_ARROW,  // ->
   P_OPTDOT, // ?.（空安全属性访问，PyLua 扩展）
   P_QQ,     // ??（空值合并，PyLua 扩展）
-  P_QQDOT   // ??.（全吞可选链：缺键/缺属性亦得 None，PyLua 扩展）
+  P_QQDOT,  // ??.（全吞可选链：缺键/缺属性亦得 None，PyLua 扩展）
+  P_PIPE    // |>（管道：值注入为右侧调用首个实参，PyLua 扩展）
 };
 
 // 关键字 id

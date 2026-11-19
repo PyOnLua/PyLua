@@ -1,0 +1,87 @@
+# 140: 管道操作符 |>（PyLua 扩展）——x |> f(args) ⟺ f(x, args...)
+# 期望输出手工逐项核验（CPython 无此语法）
+
+def trim(s):
+    return s.strip()
+def lower(s):
+    return s.lower()
+def split(s, sep):
+    return s.split(sep)
+def add(a, b, c=0):
+    return a + b + c
+
+# --- 用户场景：流式数据清洗 ---
+raw = '  Hello,World, PyLua  '
+print(raw |> trim() |> lower() |> split(','))
+
+# --- 裸名 / 内置 / lambda 右操作数 ---
+print([3, 1, 2] |> sorted)
+print('abc' |> len)
+print(5 |> (lambda v: v * 3))
+print(2 |> (lambda v: v + 1) |> (lambda v: v * 10))
+
+# --- 附加实参 / 关键字 / 默认参 ---
+print(1 |> add(2))
+print(1 |> add(2, 3))
+print(1 |> add(2, c=10))
+
+# --- 方法调用形态（self 之后的实参照常）---
+class Greeter:
+    def shout(self, s, mark='!'):
+        return s.upper() + mark
+g = Greeter()
+print('hey' |> g.shout)
+print('hey' |> g.shout('!!'))
+
+# --- *args / **kwargs 附加 ---
+def w(a, *rest, k=0):
+    return (a, rest, k)
+print(1 |> w(*[2, 3], k=9))
+def kwf(a, x=0, y=0):
+    return (a, x, y)
+print(7 |> kwf(**{'x': 1, 'y': 2}))
+
+# --- 语义等价对照：x |> f(a) ≡ f(x, a) ---
+def twice(f, v):
+    return f(f(v))
+print(twice((lambda x: x + 1), 5))
+print(((lambda x: x + 1)) |> (lambda f: twice(f, 5)))
+
+# --- 生成器（附加实参 / 管道值；NK_Comp.star 非展开）---
+def take2(a, it):
+    return (a, list(it))
+print(10 |> take2((v for v in [1, 2, 3])))
+def take(it):
+    return list(it)
+print(((v for v in [1, 2, 3])) |> take)
+
+# --- 求值顺序：管道值先于被调表达式、先于附加实参 ---
+order = []
+def note(tag, v):
+    order.append(tag)
+    return v
+def use3(a, b, c2):
+    return a + b + c2
+print(1 |> use3(note('piped', 2), note('arg', 3)))
+print(order)
+
+# --- 优先级：比 ?? 更松（(a ?? b) |> f）；三元分支内可用 ---
+d = None
+print((d ?? 'D') |> (lambda v: v + '-piped'))
+print((None |> (lambda v: 9)) if False else 11)
+print('v' |> (lambda s: s + '!') if True else 'no')
+
+# --- 与空安全家族组合 ---
+class P:
+    def __init__(s, v):
+        s.v = v
+print((9 |> (lambda v: P(v)))??.v)
+print((None |> (lambda v: P(1)))??.v)
+print('  x ' |> (lambda s: s.strip()) |> (lambda s: s + '!'))
+
+# --- 不可调用报错 ---
+try:
+    print(5 |> (3))
+    print('BAD')
+except TypeError as e:
+    print('TypeError kept:', e)
