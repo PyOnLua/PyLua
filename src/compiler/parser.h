@@ -107,6 +107,7 @@ struct Parser {
         return nullptr;
       }
       if (!target) return nullptr;
+      Str* tname = target->str;  // 包装前捕获 def/class 名
       for (int i = (int)decos.size() - 1; i >= 0; i--) {
         Node* call = nd(NK_Call);
         call->a = decos[i];
@@ -114,7 +115,16 @@ struct Parser {
         call->line = decos[i]->line;
         target = call;
       }
-      return target;
+      // 脱糖为赋值：name = deco(...)(def/class)。原实现直接返回 Call 当语句，
+      // codegen 无对应分支（"bad stmt node"），且 def/class 名从未绑定——装饰器从未生效
+      Node* nm = nd(NK_Name);
+      nm->str = tname;
+      nm->line = target->line;
+      Node* assign = nd(NK_Assign);
+      assign->kids.push_back(nm);
+      assign->a = target;
+      assign->line = target->line;
+      return assign;
     }
     if (cur().kind == TK_KEYWORD) {
       switch (cur().kw) {
@@ -1013,46 +1023,63 @@ struct Parser {
     advance();
     if (at_op(P_RC)) {
       advance();
-      return nd(NK_DictE);
+      return nd(NK_DictE);  // {} = 空 dict（与 Python 一致）
     }
     Node* k = parse_expr();
     if (!k) return nullptr;
-    if (!expect_op(P_COLON, "':'")) return nullptr;
-    Node* v = parse_expr();
-    if (!v) return nullptr;
-    if (at_kw(KW_FOR)) {
-      Node* pair = nd(NK_Pair);
-      pair->a = k;
-      pair->b = v;
-      return parse_compr(pair, false, true);
+    if (at_op(P_COLON)) {  // dict 路径
+      advance();
+      Node* v = parse_expr();
+      if (!v) return nullptr;
+      if (at_kw(KW_FOR)) {
+        Node* pair = nd(NK_Pair);
+        pair->a = k;
+        pair->b = v;
+        return parse_compr(pair, false, true);
+      }
+      Node* n = nd(NK_DictE);
+      Node* p0 = nd(NK_Pair);
+      p0->a = k;
+      p0->b = v;
+      n->kids.push_back(p0);
+      while (at_op(P_COMMA)) {
+        advance();
+        if (at_op(P_RC)) break;
+        Node* k2 = parse_expr();
+        if (!k2) return nullptr;
+        if (!expect_op(P_COLON, "':'")) return nullptr;
+        Node* v2 = parse_expr();
+        if (!v2) return nullptr;
+        Node* pair = nd(NK_Pair);
+        pair->a = k2;
+        pair->b = v2;
+        n->kids.push_back(pair);
+      }
+      if (!expect_op(P_RC, "'}'")) return nullptr;
+      return n;
     }
-    Node* n = nd(NK_DictE);
-    Node* p0 = nd(NK_Pair);
-    p0->a = k;
-    p0->b = v;
-    n->kids.push_back(p0);
+    // set 路径：{expr, ...} / {expr for ...}
+    if (at_kw(KW_FOR)) return parse_compr(k, false, false, true, true);
+    Node* n = nd(NK_SetE);
+    n->kids.push_back(k);
     while (at_op(P_COMMA)) {
       advance();
       if (at_op(P_RC)) break;
-      Node* k2 = parse_expr();
-      if (!k2) return nullptr;
-      if (!expect_op(P_COLON, "':'")) return nullptr;
-      Node* v2 = parse_expr();
-      if (!v2) return nullptr;
-      Node* pair = nd(NK_Pair);
-      pair->a = k2;
-      pair->b = v2;
-      n->kids.push_back(pair);
+      Node* e2 = parse_expr();
+      if (!e2) return nullptr;
+      n->kids.push_back(e2);
     }
     if (!expect_op(P_RC, "'}'")) return nullptr;
     return n;
   }
 
-  Node* parse_compr(Node* first, bool generator, bool is_dict = false, bool need_close = true) {
+  Node* parse_compr(Node* first, bool generator, bool is_dict = false, bool need_close = true,
+                    bool is_set = false) {
     Node* n = nd(NK_Comp);
     n->a = first;
     n->star = generator;
     n->paren_tuple = is_dict;
+    n->setlike = is_set;
     while (at_kw(KW_FOR)) {
       advance();
       Node* cf = nd(NK_CompFor);
@@ -1073,6 +1100,8 @@ struct Parser {
     }
     if (generator) {
       if (need_close && !expect_op(P_RP, "')'")) return nullptr;  // 实参语境：')' 属外层调用
+    } else if (is_set) {
+      if (!expect_op(P_RC, "'}'")) return nullptr;
     } else if (is_dict) {
       if (!expect_op(P_RC, "'}'")) return nullptr;
     } else {

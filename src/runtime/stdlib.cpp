@@ -202,6 +202,16 @@ static Value os_system(VM& vm, uint32_t args_base, int nargs, Dict*) {
   // 受限执行：仅允许白名单命令形态（echo/dir/ls 等）→ v1 直接禁止，避免命令注入
   pyl_error(vm, EXC_RUNTIME, "os.system is disabled in this build");
 }
+static Value os_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)nargs;
+  NA1();
+  if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
+    pyl_error(vm, EXC_TYPE, "remove expects str");
+  Str* p = (Str*)v_ptr(ARG(0));
+  if (remove(p->data) != 0)
+    pyl_error(vm, EXC_IO, "cannot remove '%s'", p->data);
+  return VAL_NONE;
+}
 
 // ---------------- json（encode/decode） ----------------
 static void json_encode_val(VM& vm, Value v, StrBuf& sb, int depth);
@@ -239,8 +249,14 @@ static void json_encode_val(VM& vm, Value v, StrBuf& sb, int depth) {
   }
   if (!v_is_ptr(v)) { sb.put(vm, "null", 4); return; }
   GCObject* o = v_ptr(v);
+  // 元素可为自定义实例：pyl_strvalue 触发脚本 __str__ → GC 安全线；
+  // 容器在递归编码期间挂根（C 局部链不受根集保护）
+  uint32_t pin = gc_pin(vm, v);
   switch (o->tt) {
-    case T_STR: json_encode_str(vm, (Str*)o, sb); return;
+    case T_STR: {
+      json_encode_str(vm, (Str*)o, sb);
+      break;
+    }
     case T_LIST: {
       List* l = (List*)o;
       sb.putc1(vm, '[');
@@ -249,7 +265,7 @@ static void json_encode_val(VM& vm, Value v, StrBuf& sb, int depth) {
         json_encode_val(vm, l->items[i], sb, depth + 1);
       }
       sb.putc1(vm, ']');
-      return;
+      break;
     }
     case T_TUPLE: {
       Tuple* t = (Tuple*)o;
@@ -259,7 +275,7 @@ static void json_encode_val(VM& vm, Value v, StrBuf& sb, int depth) {
         json_encode_val(vm, t->items[i], sb, depth + 1);
       }
       sb.putc1(vm, ']');
-      return;
+      break;
     }
     case T_DICT: {
       Dict* d = (Dict*)o;
@@ -275,14 +291,15 @@ static void json_encode_val(VM& vm, Value v, StrBuf& sb, int depth) {
         json_encode_val(vm, d->entries[i].v, sb, depth + 1);
       }
       sb.putc1(vm, '}');
-      return;
+      break;
     }
     default: {
       Str* r = pyl_strvalue(vm, v);
       json_encode_str(vm, r, sb);
-      return;
+      break;
     }
   }
+  gc_unpin(vm, pin);
 }
 
 struct JsonParser {
@@ -510,6 +527,7 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, os, "getenv", os_getenv);
   mod_fn(vm, os, "sep", os_sep);
   mod_fn(vm, os, "system", os_system);
+  mod_fn(vm, os, "remove", os_remove);
 
   Module* json = new_module(vm, "json");
   mod_fn(vm, json, "dumps", js_dumps);

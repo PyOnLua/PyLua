@@ -137,6 +137,51 @@ Slice* pyl_new_slice(VM& vm, uint8_t flags, int64_t lo, int64_t hi, int64_t st) 
   return s;
 }
 
+// ---------------- set / frozenset ----------------
+// 条目复用 Dict 键空间（值恒 None）：保插入序、迭代失效语义与 dict 一致
+Set* pyl_new_set(VM& vm, bool frozen) {
+  Set* s = (Set*)gc_alloc(vm, T_SET, sizeof(Set));
+  s->items = pyl_new_dict(vm);
+  s->frozen = frozen ? 1 : 0;
+  return s;
+}
+bool set_add(VM& vm, Set* s, Value v) {
+  if (s->frozen)
+    pyl_error(vm, EXC_ATTRIBUTE, "'frozenset' object has no attribute 'add'");
+  Value out;
+  if (dict_get(vm, s->items, v, &out)) return false;
+  dict_set(vm, s->items, v, VAL_NONE);
+  return true;
+}
+bool set_has(VM& vm, Set* s, Value v) {
+  Value out;
+  return dict_get(vm, s->items, v, &out);
+}
+File* pyl_new_file(VM& vm, FILE* fp, bool writable) {
+  File* f = (File*)gc_alloc(vm, T_FILE, sizeof(File));
+  f->fp = fp;
+  f->writable = writable ? 1 : 0;
+  f->closed = 0;
+  return f;
+}
+
+// 逐字符读行（文本模式 CRT 已把 CRLF 归一为 \n；\r 单独成行也按行界）
+Str* file_readline(VM& vm, File* f) {
+  if (f->closed || !f->fp) return nullptr;
+  StrBuf sb;
+  sb.init();
+  int c;
+  while ((c = fgetc(f->fp)) != EOF) {
+    sb.putc1(vm, (char)c);
+    if (c == '\n') break;
+  }
+  if (sb.len == 0) {
+    sb.free_buf(vm);
+    return nullptr;  // EOF 且无内容
+  }
+  return sb.finish(vm, false);
+}
+
 // ---------------- Dict：紧凑条目 + 开放寻址索引（保插入序） ----------------
 constexpr uint32_t DICT_TOMB = 0xFFFFFFFF;  // 索引表墓碑
 
@@ -275,6 +320,17 @@ uint64_t pyl_hash(VM& vm, Value v) {
       }
       return mix64((uintptr_t)o);  // 默认 identity hash
     }
+    case T_SET: {
+      Set* s = (Set*)o;
+      if (!s->frozen)
+        pyl_error(vm, EXC_TYPE, "unhashable type: 'set'");  // frozenset 可哈希（元素无序和）
+      uint64_t h = 0;
+      for (uint32_t i = 0; i < s->items->esize; i++) {
+        if (s->items->entries[i].k == VAL_UNDEF) continue;
+        h += pyl_hash(vm, s->items->entries[i].k);  // 加法交换群：与迭代次序无关
+      }
+      return mix64(h);
+    }
     default: return mix64((uintptr_t)o);
   }
 }
@@ -363,6 +419,16 @@ bool pyl_eq(VM& vm, Value a, Value b) {
         return v_truthy_raw(pyl_call(vm, f, args, 2));
       }
       return false;
+    }
+    case T_SET: {  // set/frozenset 混比相等（与 Python 一致，frozen 不参与）
+      Set* sa = (Set*)oa, * sb = (Set*)ob;
+      if (sa->items->elive != sb->items->elive) return false;
+      Value out;
+      for (uint32_t i = 0; i < sa->items->esize; i++) {
+        if (sa->items->entries[i].k == VAL_UNDEF) continue;
+        if (!dict_get(vm, sb->items, sa->items->entries[i].k, &out)) return false;
+      }
+      return true;
     }
     default: return false;  // 其余按 identity（a==b 已处理）
   }
@@ -459,6 +525,8 @@ static PrimKind prim_kind(VM& vm, Value v) {
     case T_TYPE: return PK_TYPE;
     case T_MODULE: return PK_MODULE;
     case T_ITER: return PK_ITER;
+    case T_SET: return PK_SET;
+    case T_FILE: return PK_FILE;
     default: return PK_NONE;
   }
 }
@@ -503,6 +571,8 @@ const char* pyl_type_name(VM& vm, Value v) {
     case T_ITER: return "iterator";
     case T_WRAPPER: return "property";
     case T_SLICE: return "slice";
+    case T_SET: return ((Set*)o)->frozen ? "frozenset" : "set";
+    case T_FILE: return "file";
     default: return "object";
   }
 }
@@ -696,6 +766,21 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       if (m->globals && dict_get(vm, m->globals, v_ptrv(name), &out)) return out;
       pyl_error(vm, EXC_ATTRIBUTE, "module '%s' has no attribute '%s'",
                 m->name ? m->name->data : "?", name->data);
+    }
+    if (o->tt == T_WRAPPER) {
+      // 脚本级 property：@x.setter / @x.getter 经绑定原生返回新 Wrapper
+      Wrapper* w = (Wrapper*)o;
+      if (w->kind == W_PROPERTY) {
+        const char* slot = nullptr;
+        if (str_eq(name, pyl_str_c(vm, "setter"))) slot = "__prop_setter__";
+        else if (str_eq(name, pyl_str_c(vm, "getter"))) slot = "__prop_getter__";
+        if (slot) {
+          Value fn;
+          if (dict_get(vm, vm.builtins, v_ptrv(pyl_str_c(vm, slot)), &fn))
+            return bind_method(vm, obj, fn);
+        }
+      }
+      pyl_error(vm, EXC_ATTRIBUTE, "'property' object has no attribute '%s'", name->data);
     }
   }
   // 原生类型方法表
@@ -999,6 +1084,7 @@ uint64_t pyl_len(VM& vm, Value v) {
       case T_DICT: return ((Dict*)o)->elive;
       case T_TUPLE: return ((Tuple*)o)->len;
       case T_RANGE: return range_count((Range*)o);
+      case T_SET: return ((Set*)o)->items->elive;
       case T_INSTANCE: {
         Instance* in = (Instance*)o;
         Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__len__"));
@@ -1023,6 +1109,8 @@ bool pyl_contains(VM& vm, Value item, Value container) {
         Value out;
         return dict_get(vm, (Dict*)o, item, &out);
       }
+      case T_SET:
+        return set_has(vm, (Set*)o, item);
       case T_LIST: {
         List* l = (List*)o;
         for (uint32_t i = 0; i < l->size; i++)
@@ -1070,12 +1158,19 @@ bool pyl_contains(VM& vm, Value item, Value container) {
       default: break;
     }
   }
-  // 回退：迭代逐个比较
+  // 回退：迭代逐个比较（迭代器与元素跨 pyl_eq/__eq__ 脚本调用，挂根防回收）
   Value it = pyl_getiter(vm, container);
   Value out;
-  while (pyl_iternext(vm, it, &out))
-    if (pyl_eq(vm, out, item)) return true;
-  return false;
+  uint32_t pin_it = gc_pin(vm, it);
+  uint32_t pin_v = gc_pin(vm, VAL_NONE);
+  bool found = false;
+  while (pyl_iternext(vm, it, &out)) {
+    vm.co->stack[pin_v] = out;
+    if (pyl_eq(vm, out, item)) { found = true; break; }
+  }
+  gc_unpin(vm, pin_v);
+  gc_unpin(vm, pin_it);
+  return found;
 }
 
 // ---------------- 迭代协议 ----------------
@@ -1089,6 +1184,15 @@ Value pyl_getiter(VM& vm, Value v) {
         it->gen = (o->tt == T_DICT) ? ((Dict*)o)->gen : 0;
         return v_ptrv(it);
       }
+      case T_SET: {  // 直接迭代内部键表：与 dict 迭代失效语义一致（增删即失效）
+        Set* s = (Set*)o;
+        Iter* it = (Iter*)gc_alloc(vm, T_ITER, sizeof(Iter));
+        it->src = v_ptrv(s->items);
+        it->pos = 0;
+        it->gen = s->items->gen;
+        return v_ptrv(it);
+      }
+      case T_FILE:    // 文件即自身迭代器（耗尽语义同 Python）
       case T_COROUTINE: return v;  // 生成器即迭代器
       case T_INSTANCE: {
         Instance* in = (Instance*)o;
@@ -1162,6 +1266,12 @@ bool pyl_iternext(VM& vm, Value iter, Value* out) {
   if (!v_is_ptr(iter)) pyl_error(vm, EXC_TYPE, "'%s' object is not an iterator", pyl_type_name(vm, iter));
   GCObject* o = v_ptr(iter);
   if (o->tt == T_ITER) return iter_builtin_next(vm, (Iter*)o, out);
+  if (o->tt == T_FILE) {  // for line in f：行迭代（耗尽后不再复位）
+    Str* line = file_readline(vm, (File*)o);
+    if (!line) return false;
+    *out = v_ptrv(line);
+    return true;
+  }
   if (o->tt == T_COROUTINE) {
     Coroutine* co = (Coroutine*)o;
     if (co->status == CO_DEAD) return false;

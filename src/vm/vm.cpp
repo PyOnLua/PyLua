@@ -24,6 +24,7 @@ static const char* opnames[OP_COUNT] = {
   "GETITER","FORITER",
   "RAISE","RERAISE",
   "YIELD","RESUMEVAL",
+  "NEWSET","SET_INSERT",
 };
 const char* op_name(Op op) { return op < OP_COUNT ? opnames[op] : "?"; }
 
@@ -167,6 +168,45 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
       }
       default: break;
     }
+  }
+  // set 运算：| & - ^（结果 frozen 随左操作数，与 Python 类型规则一致）
+  if (v_is_ptr(a) && v_is_ptr(b) && v_ptr(a)->tt == T_SET && v_ptr(b)->tt == T_SET &&
+      (op == OP_BOR || op == OP_BAND || op == OP_SUB || op == OP_BXOR)) {
+    Set* x = (Set*)v_ptr(a), * y = (Set*)v_ptr(b);
+    Set* out = pyl_new_set(vm, x->frozen != 0);
+    Value vo;
+    switch (op) {
+      case OP_BOR:
+        for (uint32_t i = 0; i < x->items->esize; i++)
+          if (x->items->entries[i].k != VAL_UNDEF) dict_set(vm, out->items, x->items->entries[i].k, VAL_NONE);
+        for (uint32_t i = 0; i < y->items->esize; i++)
+          if (y->items->entries[i].k != VAL_UNDEF) dict_set(vm, out->items, y->items->entries[i].k, VAL_NONE);
+        break;
+      case OP_BAND:
+        for (uint32_t i = 0; i < x->items->esize; i++) {
+          Value k = x->items->entries[i].k;
+          if (k != VAL_UNDEF && dict_get(vm, y->items, k, &vo)) dict_set(vm, out->items, k, VAL_NONE);
+        }
+        break;
+      case OP_SUB:
+        for (uint32_t i = 0; i < x->items->esize; i++) {
+          Value k = x->items->entries[i].k;
+          if (k != VAL_UNDEF && !dict_get(vm, y->items, k, &vo)) dict_set(vm, out->items, k, VAL_NONE);
+        }
+        break;
+      case OP_BXOR:
+        for (uint32_t i = 0; i < x->items->esize; i++) {
+          Value k = x->items->entries[i].k;
+          if (k != VAL_UNDEF && !dict_get(vm, y->items, k, &vo)) dict_set(vm, out->items, k, VAL_NONE);
+        }
+        for (uint32_t i = 0; i < y->items->esize; i++) {
+          Value k = y->items->entries[i].k;
+          if (k != VAL_UNDEF && !dict_get(vm, x->items, k, &vo)) dict_set(vm, out->items, k, VAL_NONE);
+        }
+        break;
+      default: break;
+    }
+    return v_ptrv(out);
   }
   if (op == OP_MUL) {
     int64_t n;
@@ -367,6 +407,9 @@ static void stack_grow(VM& vm, Coroutine* co, uint32_t need) {
   co->stacksize = nsz;
 }
 
+// pyl.h gc_pin 的扩容后端（stack_grow 对外薄封装）
+void stack_ensure(VM& vm, Coroutine* co, uint32_t need) { stack_grow(vm, co, need); }
+
 static CallInfo* ci_alloc(VM& vm) {
   if (vm.free_cis) {
     CallInfo* ci = vm.free_cis;
@@ -546,8 +589,10 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs) {
     case PK_LIST: {
       if (nargs == 0) return v_ptrv(pyl_new_list(vm));
       List* l = pyl_new_list(vm);
+      uint32_t pin = gc_pin(vm, v_ptrv(l));  // 迭代源可为生成器/实例：跨 resume 必须挂根
       Value it = pyl_getiter(vm, a0), out;
       while (pyl_iternext(vm, it, &out)) list_push(vm, l, out);
+      gc_unpin(vm, pin);
       return v_ptrv(l);
     }
     case PK_DICT: {
@@ -558,9 +603,22 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs) {
     case PK_TUPLE: {
       if (nargs == 0) return v_ptrv(pyl_new_tuple(vm, nullptr, 0));
       List* l = pyl_new_list(vm);
+      uint32_t pin = gc_pin(vm, v_ptrv(l));
       Value it = pyl_getiter(vm, a0), out;
       while (pyl_iternext(vm, it, &out)) list_push(vm, l, out);
+      gc_unpin(vm, pin);
       return v_ptrv(pyl_new_tuple(vm, l->items, l->size));
+    }
+    case PK_SET: {  // set() / frozenset()：类型对象区分 frozen
+      bool frozen = t == vm.frozenset_type;
+      Set* s = pyl_new_set(vm, frozen);
+      if (nargs > 0) {  // 构造期直接写键表（绕过 frozen 写保护）
+        uint32_t pin = gc_pin(vm, v_ptrv(s));
+        Value it = pyl_getiter(vm, a0), out;
+        while (pyl_iternext(vm, it, &out)) dict_set(vm, s->items, out, VAL_NONE);
+        gc_unpin(vm, pin);
+      }
+      return v_ptrv(s);
     }
     default: break;
   }
@@ -753,6 +811,7 @@ enter_loop:;
     &&L_GETITER, &&L_FORITER,
     &&L_RAISE, &&L_RERAISE,
     &&L_YIELD, &&L_RESUMEVAL,
+    &&L_NEWSET, &&L_SET_INSERT,
   };
 #endif
 
@@ -949,7 +1008,14 @@ enter_loop:;
       gc_check(vm);
       VM_BREAK();
     }
+    VM_CASE(NEWSET) {
+      Set* s = pyl_new_set(vm, false);
+      R(i_a(inst)) = v_ptrv(s);
+      gc_check(vm);
+      VM_BREAK();
+    }
     VM_CASE(DICT_INSERT) dict_set(vm, (Dict*)v_ptr(R(i_a(inst))), R(i_b(inst)), R(i_c(inst))); VM_BREAK();
+    VM_CASE(SET_INSERT) set_add(vm, (Set*)v_ptr(R(i_a(inst))), R(i_b(inst))); VM_BREAK();
     VM_CASE(SETDEF) {
       Function* fn = (Function*)v_ptr(R(i_a(inst)));
       fn->defaults = (List*)v_ptr(R(i_b(inst)));
@@ -1293,6 +1359,7 @@ int pyl_run_function(VM& vm, Value f) {
   Value out;
   vm.tb.len = 0;
   if (pyl_pcall(vm, f, nullptr, 0, &out) == 0) return 0;
+  if (vm.tb.p) vm.tb.putc1(vm, '\0');  // StrBuf 不自带终止符，%s 打印前必须补
   Str* msg = pyl_strvalue(vm, out);
   fprintf(vm.errout, "Traceback (most recent call last):\n%s%s: %s\n",
           vm.tb.p ? vm.tb.p : "", pyl_type_name(vm, out), msg->data);

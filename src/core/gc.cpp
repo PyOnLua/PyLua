@@ -129,6 +129,7 @@ static void traverse_obj(VM& vm, GCObject* o, bool minor_skip_old) {
       break;
     }
     case T_ITER: gc_mark_value(vm, ((Iter*)o)->src); break;
+    case T_SET: gc_mark_value(vm, v_ptrv(((Set*)o)->items)); break;
     case T_SUPER: {
       Super* sp = (Super*)o;
       gc_mark_value(vm, v_ptrv(sp->cls));
@@ -545,6 +546,13 @@ void gc_free_payload(VM& vm, GCObject* o) {
       while (ci) { CallInfo* n = ci->next; ci->next = vm.free_cis; vm.free_cis = ci; ci = n; }
       break;
     }
+    case T_FILE:
+      // 文件对象回收兜底：未显式 close 则关闭（防句柄泄漏）
+      if (((File*)o)->fp && !((File*)o)->closed) {
+        fclose(((File*)o)->fp);
+        ((File*)o)->fp = nullptr;
+      }
+      break;
     default: break;
   }
 }

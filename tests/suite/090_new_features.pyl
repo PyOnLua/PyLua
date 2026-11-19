@@ -1,0 +1,127 @@
+# 090: v0.2.2 新功能——open 文件 I/O / set 与 frozenset / str 方法批 / 脚本级装饰器
+
+import os
+
+# ---------------- set / frozenset ----------------
+s = {3, 1, 2, 1}
+print(s, len(s), type(s).__name__)
+print(sorted(s | {5}), sorted(s & {1, 2, 9}), sorted({1, 2, 3} - {2}), sorted({1, 2} ^ {2, 3}))
+print(2 in s, 9 in s, 2 not in s)
+fs = frozenset(s)
+print(fs, type(fs).__name__)
+print(isinstance(fs, set), isinstance(fs, frozenset), s == fs, fs == frozenset({1, 2, 3}))
+d = {fs: 'as-key'}
+print(d[fs], {frozenset(['a', 'b']): 1}[frozenset('ab')])
+try:
+    bad = {s: 1}
+    print('BAD: set as key')
+except TypeError as e:
+    print('unhashable:', e)
+sc = {x * 2 for x in range(5) if x != 3}
+print(sorted(sc), type(sc).__name__, len(sc))
+s.add(9)
+s.discard(3)
+print(sorted(s))
+print(s.pop() in {1, 2, 9}, sorted(s))
+s.update([100], (200,))
+s.intersection_update({100, 200, 1, 2, 9})
+print(sorted(s))
+s2 = {1, 2, 3}
+s2.difference_update({2})
+s2.symmetric_difference_update({3, 30})
+print(sorted(s2))
+print({1, 2}.issubset({1, 2, 3}), {1, 2, 3}.issuperset({2}), {1}.isdisjoint({5, 6}))
+print(sorted({1, 2}.union([3])), sorted({1, 2}.intersection([2, 3])), sorted({1, 2}.difference([2])))
+print(sorted({1, 2}.symmetric_difference({2, 3})))
+try:
+    fs.add(1)
+    print('BAD: frozen add')
+except AttributeError as e:
+    print('frozen:', e)
+print(frozenset(), set('ab') == {'a', 'b'}, len(set()))
+
+# ---------------- str 方法批 ----------------
+t = '  Hello World  '
+print(repr(t.strip()), repr(t.lstrip()), repr(t.rstrip()), repr('xxhixx'.strip('x')))
+print('a b  c'.split(None, 1), 'a,b,c'.split(',', 1), 'a,b,c'.rsplit(',', 1))
+print('a\nb\r\nc'.splitlines(), 'a\nb'.splitlines(True))
+print('foobar'.rfind('bar'), 'foo'.rfind('x'))
+try:
+    'abc'.rindex('z')
+except ValueError:
+    print('rindex ValueError')
+print('a-b-c'.partition('-'), 'a-b-c'.rpartition('-'), 'abc'.partition('-'))
+print('abc'.zfill(5), '-42'.zfill(6), 'ab'.center(5, '*'), 'ab'.ljust(5, '.'), 'ab'.rjust(5, '.'))
+print('hello wORLD'.title(), 'hELLO'.capitalize(), 'AbC'.swapcase())
+print('42'.isdigit(), ''.isdigit(), 'a1'.isalnum(), ' '.isspace(), 'AB1'.isupper(), 'ab'.islower(), 'ab1'.isalpha())
+print('a-b-c'.replace('-', '+', 2), 'aaaa'.replace('a', 'b', 3))
+print('test.py'.startswith(('x', 'test')), 'a.png'.endswith(('.png', '.jpg')))
+print('v1.0'.removeprefix('v'), 'log.txt'.removesuffix('.txt'))
+
+# ---------------- 装饰器 / property / classmethod / staticmethod ----------------
+def wrap(f):
+    def inner(*a):
+        return f(*a) + 100
+    return inner
+@wrap
+def plain(x):
+    return x * 2
+print(plain(3))
+
+class Temp:
+    def __init__(self, v):
+        self._v = v
+    @property
+    def value(self):
+        return self._v
+    @value.setter
+    def value(self, nv):
+        self._v = nv * 10
+    @classmethod
+    def make(cls, v):
+        return cls(v)
+    @staticmethod
+    def kind():
+        return 'temp'
+tp = Temp(5)
+print(tp.value)
+tp.value = 7
+print(tp.value, Temp.make(3).value, Temp.kind())
+try:
+    tp.value = 1
+    print('setter ok')
+except Exception as e:
+    print('BAD setter:', e)
+
+# ---------------- open() 文件 I/O ----------------
+fn = '__pyl_090_io.tmp'
+with open(fn, 'w') as f:
+    n = f.write('alpha\n')
+    f.write('beta\n')
+    f.writelines(['g', 'a'])
+    print('write ret:', n)
+with open(fn, 'r') as f:
+    print(repr(f.readline()))
+    print(repr(f.read()))
+f2 = open(fn, 'r')
+lines = []
+for line in f2:
+    lines.append(line.rstrip('\n'))
+f2.close()
+f2.close()
+print(lines)
+f3 = open(fn, 'r')
+print(f3.read(2), f3.tell(), repr(f3.read()))
+f3.seek(0)
+print(repr(f3.read(1)))
+f3.close()
+try:
+    f3.read()
+except ValueError as e:
+    print('closed:', e)
+try:
+    open('__definitely_missing__.tmp', 'r')
+except IOError:
+    print('open missing IOError')
+os.remove(fn)
+print('io done')

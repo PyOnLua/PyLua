@@ -123,6 +123,32 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
     case T_ITER: return pyl_str_new(vm, "<iterator>", 10, false);
     case T_SUPER: return pyl_str_new(vm, "<super>", 7, false);
     case T_WRAPPER: return pyl_str_new(vm, "<property>", 10, false);
+    case T_FILE: {
+      File* f = (File*)o;
+      if (f->closed) return pyl_str_new(vm, "<closed file>", 13, false);
+      return pyl_str_fmt(vm, "<file %s%s>", f->writable ? "w" : "r", f->writable ? "" : "");
+    }
+    case T_SET: {
+      Set* s = (Set*)o;
+      bool frozen = s->frozen != 0;
+      if (s->items->elive == 0)
+        return pyl_str_new(vm, frozen ? "frozenset()" : "set()", frozen ? 11 : 5, false);
+      StrBuf sb;
+      sb.init();
+      if (frozen) sb.put(vm, "frozenset(", 10);
+      sb.putc1(vm, '{');
+      bool first = true;
+      for (uint32_t i = 0; i < s->items->esize; i++) {
+        if (s->items->entries[i].k == VAL_UNDEF) continue;
+        if (!first) sb.put(vm, ", ", 2);
+        first = false;
+        Str* es = repr_impl(vm, s->items->entries[i].k, depth + 1);
+        sb.put(vm, es->data, es->len);
+      }
+      sb.putc1(vm, '}');
+      if (frozen) sb.putc1(vm, ')');
+      return sb.finish(vm, false);
+    }
     case T_INSTANCE: {
       Instance* in = (Instance*)o;
       Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__repr__"));

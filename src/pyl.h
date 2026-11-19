@@ -90,6 +90,8 @@ enum Op : uint8_t {
   OP_GETITER, OP_FORITER,
   OP_RAISE, OP_RERAISE,
   OP_YIELD, OP_RESUMEVAL,
+  // v0.2.2 追加（置于尾部：指令编码即 op 下标，保证既有 .plc 兼容）
+  OP_NEWSET, OP_SET_INSERT,
   OP_COUNT
 };
 
@@ -124,6 +126,7 @@ enum TypeTag : uint8_t {
   T_STR, T_LIST, T_DICT, T_TUPLE, T_INT64, T_RANGE, T_SLICE,
   T_PROTO, T_FUNCTION, T_NATIVE, T_BOUND, T_WRAPPER, T_UPVAL,
   T_TYPE, T_INSTANCE, T_MODULE, T_COROUTINE, T_ITER, T_SUPER,
+  T_SET, T_FILE,
   T_COUNT
 };
 
@@ -178,12 +181,16 @@ struct Instance { GCObject h; Type* type; Dict* attrs; uint32_t attrs_version; }
 struct Module   { GCObject h; Str* name; Dict* globals; };
 struct Iter     { GCObject h; Value src; int64_t pos; uint64_t gen; };
 struct Super    { GCObject h; Type* cls; Value obj; };  // super() 代理：从 cls 之后沿 MRO 查找
+// set / frozenset：条目复用 Dict 键空间（值恒 None）；frozen=1 → frozenset（可哈希、禁改）
+struct Set      { GCObject h; Dict* items; uint8_t frozen; };
+// 文件对象（open()）：fp 归属本对象；GC 兜底 close（gc_free_payload）
+struct File     { GCObject h; FILE* fp; uint8_t writable; uint8_t closed; };
 
 // 基础类型种类（type(x) / 方法表 / isinstance）
 enum PrimKind : uint8_t {
   PK_NONE = 0, PK_BOOL, PK_INT, PK_FLOAT, PK_STR, PK_LIST, PK_DICT, PK_TUPLE,
   PK_RANGE, PK_FUNCTION, PK_NATIVEFN, PK_BOUND, PK_GENERATOR, PK_TYPE, PK_MODULE,
-  PK_ITER, PK_MAX
+  PK_ITER, PK_SET, PK_FILE, PK_MAX
 };
 
 // 内建异常类别 → prelude 类缓存索引
@@ -289,6 +296,7 @@ struct VM {
   Type* prim_types[PK_MAX];
   Dict* method_tables[PK_MAX];   // str/list/dict/tuple/range... 方法表
   Type* exc_types[EXC_KIND_COUNT];
+  Type* frozenset_type;             // frozenset 的 Type 对象（与 set 同 PK_SET）
   FILE* out, *errout;
   // 协程机制
   ResumeFrame* resume_top;
@@ -347,6 +355,11 @@ bool    dict_del(VM& vm, Dict* d, Value k);
 Value   dict_or_none(VM& vm, Dict* d, Value k);
 Range*  pyl_new_range(VM& vm, int64_t a, int64_t b, int64_t step);
 Slice*  pyl_new_slice(VM& vm, uint8_t flags, int64_t lo, int64_t hi, int64_t st);
+Set*    pyl_new_set(VM& vm, bool frozen);
+bool    set_add(VM& vm, Set* s, Value v);      // 已存在返回 false
+bool    set_has(VM& vm, Set* s, Value v);
+File*   pyl_new_file(VM& vm, FILE* fp, bool writable);
+Str*    file_readline(VM& vm, File* f);        // 含换行；EOF 立即到达返回 nullptr
 
 uint64_t pyl_hash(VM& vm, Value v);
 bool     pyl_eq(VM& vm, Value a, Value b);      // Python ==
@@ -419,5 +432,25 @@ Str*  format_value(VM& vm, Value v, Str* spec);
 
 // 测试钩子
 int pyl_run_suite(VM& vm, const char* dir, bool stress);
+
+// ---------------- GC pin：native 内新建对象的临时根 ----------------
+// native（构造器/内置函数）在 C 局部新建容器后，若随后跨脚本执行点
+// （pyl_call / 生成器 resume / 实例 __eq__ 等），该对象不在任何根集内，
+// 安全点 GC 会回收它（GC stress 必现，常规阈值下偶发）。
+// 约定：把对象挂到 stack_top 顶端槽位（嵌套调用自 top 起帧，互不冲突），
+// 用毕 unpin。异常 longjmp 穿越 pin 区时槽位残留仅致一帧多保留，自愈。
+void stack_ensure(VM& vm, Coroutine* co, uint32_t need);
+inline uint32_t gc_pin(VM& vm, Value v) {
+  Coroutine* co = vm.co;
+  stack_ensure(vm, co, co->stack_top + 1);
+  uint32_t slot = co->stack_top++;
+  co->stack[slot] = v;
+  return slot;
+}
+inline void gc_unpin(VM& vm, uint32_t slot) {
+  Coroutine* co = vm.co;
+  co->stack[slot] = VAL_NONE;
+  if (co->stack_top == slot + 1) co->stack_top = slot;
+}
 
 }  // namespace pyl
