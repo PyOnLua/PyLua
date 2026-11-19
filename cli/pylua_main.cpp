@@ -8,6 +8,11 @@
 #include <vector>
 #include <algorithm>
 #include <filesystem>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -148,6 +153,27 @@ static int repl() {
 
 int main(int argc, char** argv) {
   setvbuf(stderr, nullptr, _IONBF, 0);  // 崩溃前诊断不因缓冲丢失
+#ifdef _WIN32
+  // 崩溃地址捕获（调试辅助）：segfault 时打印异常码+地址（配合 addr2line 定位）
+  SetUnhandledExceptionFilter(+[](EXCEPTION_POINTERS* ep) -> LONG {
+    HMODULE h = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       (LPCWSTR)ep->ExceptionRecord->ExceptionAddress, &h);
+    fprintf(stderr, "CRASH code=0x%lx addr=%p base=%p rva=%lx\n",
+            (unsigned long)ep->ExceptionRecord->ExceptionCode,
+            ep->ExceptionRecord->ExceptionAddress, (void*)h,
+            (unsigned long)((char*)ep->ExceptionRecord->ExceptionAddress - (char*)h));
+    void* frames[24];
+    USHORT n = CaptureStackBackTrace(0, 24, frames, nullptr);
+    fprintf(stderr, "BACKTRACE %u frames (rva):\n", (unsigned)n);
+    for (USHORT i = 0; i < n; i++)
+      fprintf(stderr, "  #%u %p rva=%lx\n", (unsigned)i, frames[i],
+              (unsigned long)((char*)frames[i] - (char*)h));
+    fflush(stderr);
+    return EXCEPTION_CONTINUE_SEARCH;
+  });
+#endif
   const char* suite_dir = nullptr;
   const char* inline_code = nullptr;
   const char* script = nullptr;

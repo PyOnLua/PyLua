@@ -1178,18 +1178,41 @@ def loads(s, classes):
 )PYL";
 
 static const char* ASYNCIO_SRC = R"PYL(
-# asyncio 核心（v0.8 脚本实现——无 I/O；libuv 为后置 I/O 段，桥契约：
-# 一切异步 API 返回本模块 Future，宿主回调经 set_result/set_exception 注入，
-# 脚本层零改动可换后端）。
-# 语义对齐 CPython 子集：Future/Task/事件循环(run_until_complete)/run/
-# create_task/gather/sleep；对拍验收见 tests/suite/230。
+# asyncio 核心（v0.8.1）——**无栈 async/await 协程模型**：
+# async 函数编译为生成器（帧即状态机，await=yield 挂起点，协程间以 send 值传递），
+# 无独立执行栈；Task 为驱动器，事件循环为纯调度器。
+# 分层重构对齐 CPython 3.12 asyncio 底层结构（Lib/asyncio/{events,futures,tasks,
+# base_events}.py 映射）：Handle/TimerHandle → loop-attached Future（get_loop/
+# _schedule_callbacks）→ Task.__step/__wakeup → call_soon/call_at/_run_once →
+# Runner 语义 run()。无 I/O（无 libuv 依赖——曾引入、v0.8.1 移除）；
+# 对拍验收见 tests/suite/230（与 CPython 3.12 asyncio 同脚本逐行一致）。
 
+import time
+
+# ---------- events.py：Handle / TimerHandle（回调抽象；cancel 后静默跳过）----------
+class Handle:
+    def __init__(self, callback, args, loop):
+        self._callback = callback
+        self._args = args
+        self._loop = loop
+        self._cancelled = False
+        self._when = None          # TimerHandle 置到期时刻（epoch 秒）
+    def cancel(self):
+        self._cancelled = True
+    def _run(self):
+        if not self._cancelled:
+            self._callback(*self._args)
+
+# ---------- futures.py：Future（loop-attached；完成回调经 loop.call_soon 派发）----------
 class Future:
-    def __init__(self):
+    def __init__(self, *, loop=None):
+        self._loop = loop if loop is not None else get_event_loop()
         self._done = False
         self._result = None
         self._exc = None
         self._callbacks = []
+    def get_loop(self):
+        return self._loop
     def done(self):
         return self._done
     def set_result(self, v):
@@ -1197,13 +1220,13 @@ class Future:
             raise RuntimeError('future already done')
         self._result = v
         self._done = True
-        self._schedule()
+        self._schedule_callbacks()
     def set_exception(self, e):
         if self._done:
             raise RuntimeError('future already done')
         self._exc = e
         self._done = True
-        self._schedule()
+        self._schedule_callbacks()
     def result(self):
         if not self._done:
             raise RuntimeError('future not done')
@@ -1216,15 +1239,15 @@ class Future:
         return self._exc
     def add_done_callback(self, fn):
         if self._done:
-            get_event_loop().call_soon(fn, self)
+            self._loop.call_soon(fn, self)
         else:
             self._callbacks.append(fn)
-    def _schedule(self):  # 完成即派发回调（经 loop.call_soon 保持顺序语义）
+    def _schedule_callbacks(self):
         while len(self._callbacks) > 0:
             fn = self._callbacks.pop(0)
-            get_event_loop().call_soon(fn, self)
+            self._loop.call_soon(fn, self)
     def __await__(self):
-        yield self                    # 挂起：Task 收到本 Future
+        yield self                    # 挂起：Task.__step 收到本 Future
         return self.result()          # 恢复：await 表达式值（异常在此抛出）
     def __str__(self):
         if self._exc is not None:
@@ -1233,141 +1256,175 @@ class Future:
             return '<Future done result=' + repr(self._result) + '>'
         return '<Future pending>'
 
+# 3.12 futures._set_result_unless_cancelled：timer/loop 完成路径共用
+#（本子集无 Future.cancel——unless_cancelled 退化为 not done 防御）
+def _set_result_unless_cancelled(fut, res):
+    if not fut.done():
+        fut.set_result(res)
+
+# ---------- tasks.py：Task（无栈协程驱动器；__step/__wakeup）----------
 class Task(Future):
-    def __init__(self, coro):
-        Future.__init__(self)
-        self.coro = coro
-        get_event_loop().call_soon(self._step, None)
-    def _step(self, v):
+    def __init__(self, coro, *, loop=None):
+        Future.__init__(self, loop=loop)
+        self._coro = coro
+        self._loop.call_soon(self.__step, None)
+    def __step(self, v):
         if self._done:
             return
         try:
-            r = self.coro.send(v)
+            r = self._coro.send(v)
         except Exception as e:        # 协程终结于异常 → Task 失败
             self.set_exception(e)
             return
         self._post(r)
     def _post(self, r):
         # 驱动后三态（send/throw 共用）：alive → r 为挂起 Future；!alive → r 为 return 值
-        if __co_alive(self.coro):
+        if __co_alive(self._coro):
             if not (isinstance(r, Future)):
                 self.set_exception(RuntimeError(
                     'coroutine yielded non-Future: ' + type(r).__name__))
                 return
-            r.add_done_callback(self._wakeup)
+            r.add_done_callback(self.__wakeup)
         else:
             self.set_result(r)
-    def _wakeup(self, fut):
+    def __wakeup(self, fut):
         e = fut.exception()
         if e is not None:
             try:
-                r = self.coro.throw(e)  # 注入 await 点（异常穿透）
+                r = self._coro.throw(e)  # 注入 await 点（异常穿透）
             except Exception as e2:
                 self.set_exception(e2)
                 return
             self._post(r)               # 三态同 send：捕获后续跑 / 挂新 Future / return
             return
-        self._step(fut.result())
+        self.__step(fut.result())
 
-class _Loop:
+# ---------- base_events.py：事件循环（_ready FIFO + _scheduled 定时器堆语义）----------
+class _EventLoop:
     def __init__(self):
-        self._ready = []              # FIFO: [fn, args...]
-        self._timed = []              # [(when_epoch, fn, args)]
-        self._stopped = False
-    def call_soon(self, fn, *args):
-        item = [fn]
-        for a in args:
-            item.append(a)
-        self._ready.append(item)
-    def call_later(self, delay, fn, *args):
-        import time
-        item = [time.time() + delay, fn]
-        for a in args:
-            item.append(a)
-        self._timed.append(item)
-    def _expire(self):
-        if len(self._timed) == 0:
-            return
-        import time
-        now = time.time()
-        rest = []
-        for t in self._timed:
-            if t[0] <= now:
-                if len(t) == 2:
-                    self._ready.append([t[1]])
-                else:
-                    self._ready.append([t[1], t[2]])
-            else:
-                rest.append(t)
-        self._timed = rest
+        self._ready = []              # Handle FIFO（deque 语义：pop(0)）
+        self._scheduled = []          # TimerHandle 列表（heap 语义：每次取 _when 最小）
+        self._stopping = False
+        self._running = False
+    def time(self):
+        return time.time()
+    def create_future(self):
+        return Future(loop=self)
+    def _call_soon(self, callback, args):
+        self._ready.append(Handle(callback, args, self))
+    def call_soon(self, callback, *args):
+        self._call_soon(callback, args)
+    def call_later(self, delay, callback, *args):
+        return self.call_at(self.time() + delay, callback, *args)
+    def call_at(self, when, callback, *args):
+        h = Handle(callback, args, self)
+        h._when = when
+        self._scheduled.append(h)
+        return h
     def _run_once(self):
-        self._expire()
+        now = self.time()
+        rest = []
+        for h in self._scheduled:
+            if h._cancelled:
+                continue
+            if h._when <= now:
+                self._ready.append(h)
+            else:
+                rest.append(h)
+        self._scheduled = rest
         if len(self._ready) == 0:
-            if len(self._timed) > 0:
-                import time
-                nearest = self._timed[0][0]
-                for t in self._timed:
-                    if t[0] < nearest:
-                        nearest = t[0]
-                d = nearest - time.time()
-                if d > 0:
-                    time.sleep(d)     # 纯脚本段：无定时器句柄，阻塞至最近到期
+            # 空转点（v0.9）：有挂起的 async socket 操作 → 底层 poll（平台最优
+            # 后端：Win=IOCP / Linux=epoll / macOS,BSD,iOS=kqueue / 其余 select）
+            # 阻塞至最早 timer 到期或首个完成；事件即刻注入回调队列
+            timeout_ms = -1
+            if len(self._scheduled) > 0:
+                d = (self._scheduled[0]._when - now) * 1000
+                for h in self._scheduled:
+                    d2 = (h._when - now) * 1000
+                    if d2 < d:
+                        d = d2
+                timeout_ms = int(d) if d > 0 else 0
+            if __aio_pending() > 0:
+                for ev in __aio_poll_take(timeout_ms):
+                    _aio_dispatch(ev)
                 return
-            raise RuntimeError('Event loop is empty (deadlock: no ready/timer)')
-        item = self._ready.pop(0)
-        fn = item[0]
-        n = len(item)
-        if n == 1:
-            fn()
-        elif n == 2:
-            fn(item[1])
-        elif n == 3:
-            fn(item[1], item[2])
-        else:
-            fn(*item[1:])
+            if len(self._scheduled) > 0:
+                nearest = self._scheduled[0]._when
+                for h in self._scheduled:
+                    if h._when < nearest:
+                        nearest = h._when
+                d = nearest - self.time()
+                if d > 0:
+                    time.sleep(d)     # 纯脚本段：空转至最近到期（无 I/O 句柄）
+                return
+            raise RuntimeError('Event loop is empty (deadlock: no ready/timer callbacks)')
+        self._ready.pop(0)._run()
+    def is_running(self):
+        return self._running
+    def run_forever(self):
+        self._running = True
+        try:
+            while not self._stopping:
+                self._run_once()
+        finally:
+            self._running = False
+            self._stopping = False
+    def stop(self):
+        self._stopping = True
     def run_until_complete(self, aw):
         if not isinstance(aw, Future):
-            aw = Task(aw)              # 协程 → Task
-        while not aw.done():
-            self._run_once()
+            aw = Task(aw, loop=self)  # 协程 → Task（挂本循环）
+        self._running = True
+        try:
+            while not aw.done():
+                self._run_once()
+        finally:
+            self._running = False
         return aw.result()
-    def stop(self):
-        self._stopped = True
 
+# ---------- runners.py：get_event_loop/get_running_loop/run（Runner 语义）----------
 _loop = None
+_running_loop = None
+
 def get_event_loop():
     global _loop
     if _loop is None:
-        _loop = _Loop()
+        _loop = _EventLoop()
     return _loop
 
+def get_running_loop():
+    if _running_loop is None:
+        raise RuntimeError('no running event loop')
+    return _running_loop
+
 def run(coro):
-    global _loop
-    _loop = _Loop()                    # run 每次新 loop（CPython 语义）
-    t = Task(coro)
-    while not t.done():
-        _loop._run_once()
-    r = t.result()
-    _loop = None
+    # 3.12 Runner：每次新循环；running 标记供 get_running_loop（体内 Task 挂此循环）
+    global _loop, _running_loop
+    loop = _EventLoop()
+    _loop = loop
+    _running_loop = loop
+    try:
+        r = loop.run_until_complete(coro)
+    finally:
+        _running_loop = None
+        _loop = None
     return r
 
 def create_task(coro):
     return Task(coro)
 
+# ---------- tasks.sleep（3.12 同构：timer → _set_result_unless_cancelled）----------
 async def sleep(delay, result=None):
     loop = get_event_loop()
+    future = loop.create_future()
     if delay <= 0:
-        f = Future()
-        loop.call_soon(f.set_result, result)
-        await f
-        return result
-    f = Future()
-    def _done():
-        f.set_result(result)
-    loop.call_later(delay, _done)
-    await f
+        loop.call_soon(_set_result_unless_cancelled, future, result)
+    else:
+        loop.call_later(delay, _set_result_unless_cancelled, future, result)
+    await future
     return result
 
+# ---------- tasks.gather（返回值列表；首异常传播）----------
 def gather(*aws):
     fs = []
     for a in aws:
@@ -1384,7 +1441,7 @@ def gather(*aws):
             e = fut.exception()
             if e is not None:
                 state['err'] = e
-                gf.set_exception(e)   # 首异常传播（CPython 默认）
+                gf.set_exception(e)
                 return
             state['results'][i] = fut.result()
             state['left'] = state['left'] - 1
@@ -1401,6 +1458,68 @@ def ensure_future(aw):
     if isinstance(aw, Future):
         return aw
     return Task(aw)
+
+# ---------- async socket（v0.9：core/aio.cpp 平台最优后端桥）----------
+# token 表：完成事件 (token, status, payload) → Future 注入。
+# status：0=ok / 1=eof / 2=err；close 后的 ABORTED 事件因 token 已摘除而静默丢弃
+_AIO_REG = {}
+
+def _aio_dispatch(ev):
+    tok, st, payload = ev[0], ev[1], ev[2]
+    ent = _AIO_REG.pop(tok, None)
+    if ent is None:
+        return                                # close 触发的取消完成：丢弃
+    fut, kind = ent[0], ent[1]
+    if st == 2:
+        fut.set_exception(OSError(payload))
+    elif st == 1:
+        fut.set_result('')                    # recv EOF：空串（CPython 语义）
+    elif kind == 'accept':
+        fut.set_result(int(payload))
+    elif kind == 'send':
+        fut.set_result(int(payload))
+    else:
+        fut.set_result(payload)               # connect:'' / recv:数据
+
+def sock_close(fd):
+    __net_close(fd)
+
+async def open_connection(host, port):
+    """TCP 连接（底层 ConnectEx/非阻塞 connect）；返回 sock（int fd）"""
+    sfd = __net_socket()
+    tok = __net_connect(sfd, host, port)
+    fut = get_event_loop().create_future()
+    _AIO_REG[tok] = (fut, 'connect')
+    await fut
+    return sfd
+
+async def sock_recv(fd, maxlen=65536):
+    """接收一次（完成时返回数据；EOF 返回 ''）"""
+    tok = __net_recv(fd, maxlen)
+    fut = get_event_loop().create_future()
+    _AIO_REG[tok] = (fut, 'recv')
+    return await fut
+
+async def sock_sendall(fd, data):
+    """全部发出（IOCP WSASend 全量重叠 / POSIX 先同步试发+残余 watch）"""
+    tok = __net_send(fd, data)
+    fut = get_event_loop().create_future()
+    _AIO_REG[tok] = (fut, 'send')
+    return await fut
+
+def start_server(port=0):
+    """环回监听（安全默认：仅 127.0.0.1）；返回 (listener_fd, 实际端口)"""
+    lfd = __net_listen(port)
+    if lfd < 0:
+        raise OSError('cannot listen on port ' + str(port))
+    return lfd, __net_port(lfd)
+
+async def sock_accept(lfd):
+    """接受一个连接；返回 conn fd"""
+    tok = __net_accept(lfd)
+    fut = get_event_loop().create_future()
+    _AIO_REG[tok] = (fut, 'accept')
+    return await fut
 )PYL";
 
 // 以独立模块 env 编译执行内嵌源码；产物注册进 vm.modules（import 直接命中）

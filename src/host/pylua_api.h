@@ -329,6 +329,76 @@ class Engine {
   }
   const std::string& last_error() const { return last_error_; }
 
+  // ---------------- 异步调用（v0.9：内置 aio 后端，宿主零 I/O）----------------
+  // 调用脚本 async 函数并阻塞驱动至完成 = asyncio.run(fn(args...))。事件循环
+  // 空转点自动 poll 内置 aio（Win=IOCP / POSIX=epoll/kqueue/select）——
+  // async socket（open_connection/sock_*/start_server）与 timer 开箱即用，
+  // 宿主无需提供事件源；自有事件模型仍可走 Future 注入契约（asyncio_host_demo）。
+  template <typename Ret, typename... Args>
+  Ret call_async(const char* fn, Args... args) {
+    return call_async_of<Ret>("__main__", fn, args...);
+  }
+  template <typename Ret, typename... Args>
+  Ret call_async_of(const char* module, const char* fn, Args... args) {
+    Value runf = asyncio_run_fn();
+    if (runf == VAL_NONE)
+      pyl_error(*vm_, EXC_IMPORT, "asyncio module unavailable (call_async)");
+    Value f = global_of(module, fn);
+    if (f == VAL_NONE)
+      pyl_error(*vm_, EXC_NAME, "function '%s.%s' not found", module, fn);
+    Value vals[sizeof...(Args) + 1] = {Conv<Args>::to(*vm_, args)..., VAL_NONE};
+    Value coro = pyl_call(*vm_, f, vals, (uint32_t)sizeof...(Args));
+    if (!v_is_ptr(coro) || v_ptr(coro)->tt != T_COROUTINE)
+      pyl_error(*vm_, EXC_TYPE, "'%s.%s' is not an async function", module, fn);
+    uint32_t pin = gc_pin(*vm_, coro);  // 协程挂临时根：跨 asyncio.run 调用点防 GC
+    Value r = pyl_call(*vm_, runf, &coro, 1);
+    gc_unpin(*vm_, pin);
+    return Conv<Ret>::from(*vm_, r);
+  }
+  // 受保护版本：协程异常/非 async 函数/无 asyncio 返回 false（last_error 带回描述）
+  template <typename Ret, typename... Args>
+  bool try_call_async(Ret* out, const char* fn, Args... args) {
+    return try_call_async_of<Ret>("__main__", fn, out, args...);
+  }
+  template <typename Ret, typename... Args>
+  bool try_call_async_of(const char* module, const char* fn, Ret* out, Args... args) {
+    Value runf = asyncio_run_fn();
+    if (runf == VAL_NONE) {
+      last_error_ = "asyncio module unavailable";
+      return false;
+    }
+    Value f = global_of(module, fn);
+    if (f == VAL_NONE) {
+      last_error_ = "function not found: " + std::string(module) + "." + fn;
+      return false;
+    }
+    Value vals[sizeof...(Args) + 1] = {Conv<Args>::to(*vm_, args)..., VAL_NONE};
+    Value coro;
+    if (pyl_pcall(*vm_, f, vals, (uint32_t)sizeof...(Args), &coro) != 0) {
+      Str* msg = pyl_strvalue(*vm_, coro);
+      last_error_ = std::string(pyl_type_name(*vm_, coro)) + ": " +
+                    (msg ? msg->data : "");
+      return false;
+    }
+    if (!v_is_ptr(coro) || v_ptr(coro)->tt != T_COROUTINE) {
+      last_error_ = std::string(fn) + " is not an async function";
+      return false;
+    }
+    Value run_args[1] = {coro};
+    uint32_t pin = gc_pin(*vm_, coro);
+    Value r;
+    bool ok = pyl_pcall(*vm_, runf, run_args, 1, &r) == 0;
+    gc_unpin(*vm_, pin);
+    if (!ok) {
+      Str* msg = pyl_strvalue(*vm_, r);
+      last_error_ = std::string(pyl_type_name(*vm_, r)) + ": " +
+                    (msg ? msg->data : "");
+      return false;
+    }
+    *out = Conv<Ret>::from(*vm_, r);
+    return true;
+  }
+
   // ---------------- 函数注册 ----------------
   template <typename Ret, typename... Args>
   Engine& def(const char* name, Ret (*fn)(Args...)) {
@@ -462,6 +532,21 @@ class Engine {
 
   void reg_builtin(const char* name, NativeFn fn, void* user) {
     reg_on(vm_->builtins, name, fn, user);
+  }
+
+  // 取 asyncio.run（vm_create → vm_bootstrap 已装载 prelude）；缺位返回 VAL_NONE
+  //（如 PYLUA_NO_PRELUDE）——调用方按受保护与否决定报错方式。须在创建协程前
+  // 解析：pyl_str_c 有分配点，不可置于未挂根的协程值之后。
+  Value asyncio_run_fn() {
+    Value m;
+    if (!dict_get(*vm_, vm_->modules, v_ptrv(pyl_str_c(*vm_, "asyncio")), &m) ||
+        !(v_is_ptr(m) && v_ptr(m)->tt == T_MODULE))
+      return VAL_NONE;
+    Value fn;
+    if (!dict_get(*vm_, ((Module*)v_ptr(m))->globals,
+                  v_ptrv(pyl_str_c(*vm_, "run")), &fn))
+      return VAL_NONE;
+    return fn;
   }
 
   template <typename Sig>
