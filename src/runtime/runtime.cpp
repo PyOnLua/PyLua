@@ -874,6 +874,7 @@ void rt_register_core(VM& vm) {
   reg_native(vm, "getattr", n_getattr);
   reg_native(vm, "setattr", n_setattr);
   reg_native(vm, "delattr", n_delattr);
+  reg_native(vm, "hasattr", n_hasattr);
   reg_native(vm, "range", n_range);
   reg_native(vm, "abs", n_abs);
   reg_native(vm, "chr", n_chr);

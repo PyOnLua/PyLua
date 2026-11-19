@@ -50,7 +50,7 @@ class Ctx:
     def __enter__(self):
         self.log.append('enter')
         return self
-    def __exit__(self, exc):
+    def __exit__(self, et, ev, tb):
         self.log.append('exit')
         return False
 with Ctx() as c:

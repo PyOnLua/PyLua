@@ -1,0 +1,28 @@
+dict_keys(['a', 'b']) dict_values([1, 2]) dict_items([('a', 1), ('b', 2)])
+2 2 2
+dict_keys(['b', 'c']) dict_items([('b', 2), ('c', 3)]) 2
+True False True False True False
+['b', 'c'] [2, 3] [('b', 2), ('c', 3)]
+True True False
+True
+['b', 'c', 'z'] ['b'] ['c'] ['c', 'z']
+{'b': 2, 'c': 3} True
+False
+False
+True True
+iter b
+iter c
+dict_keys([]) dict_values([]) dict_items([]) 0
+['c']
+['in:A', 'in:B', "out:B:'k'", 'out:A:None']
+caught: enter-fail:B ['in:A', 'in:B', 'out:A:enter-fail:B']
+exit-raise wins: exit-raise:bad ['in:outer', 'in:bad', "out:bad:'orig'", 'out:outer:exit-raise:bad']
+['in:w0', 'body0', 'out:w0:None', 'in:w1', 'out:w1:None']
+(['in:r', 'out:r:None'], 42)
+['in:c0', 'out:c0:None', 'in:c1', 'body1', 'out:c1:None', 'in:c2', 'body2', 'out:c2:None']
+after-with reached
+['in:A', 'in:B', "out:B:'x'", 'out:A:None']
+not suppressed propagates: 'y'
+['in:A', 'in:B', "out:B:'y'", "out:A:'y'"]
+nested-separate ok
+['in:A', 'in:B', 'out:B:deep', 'out:A:None']

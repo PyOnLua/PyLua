@@ -11,8 +11,8 @@ class M:
     def __enter__(self):
         self.log.append('enter:' + self.name)
         return self
-    def __exit__(self, exc):
-        self.log.append('exit:' + self.name + ':' + str(exc))
+    def __exit__(self, et, ev, tb):
+        self.log.append('exit:' + self.name + ':' + str(ev))
         return self.suppress
 
 # --- with + 异常：__exit__ 收到异常对象，真值抑制 ---

@@ -1,6 +1,6 @@
 ['enter:a', 'exit:a:boom']
-['enter:o2', 'exit:o2:k']
-['enter:i2', 'exit:i2:k']
+['enter:o2', "exit:o2:'k'"]
+['enter:i2', "exit:i2:'k'"]
 reraised: v
 ['enter:o3', 'exit:o3:v']
 []

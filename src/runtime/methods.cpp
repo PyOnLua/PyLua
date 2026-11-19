@@ -760,29 +760,17 @@ static Value m_dict_get(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value m_dict_keys(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Dict* d = as_dict(vm, MSELF, "keys");
-  List* out = pyl_new_list(vm);
-  for (uint32_t i = 0; i < d->esize; i++)
-    if (d->entries[i].k != VAL_UNDEF) list_push(vm, out, d->entries[i].k);
-  return v_ptrv(out);
+  return v_ptrv(pyl_new_dictview(vm, d, 0));
 }
 static Value m_dict_values(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Dict* d = as_dict(vm, MSELF, "values");
-  List* out = pyl_new_list(vm);
-  for (uint32_t i = 0; i < d->esize; i++)
-    if (d->entries[i].k != VAL_UNDEF) list_push(vm, out, d->entries[i].v);
-  return v_ptrv(out);
+  return v_ptrv(pyl_new_dictview(vm, d, 1));
 }
 static Value m_dict_items(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Dict* d = as_dict(vm, MSELF, "items");
-  List* out = pyl_new_list(vm);
-  for (uint32_t i = 0; i < d->esize; i++) {
-    if (d->entries[i].k == VAL_UNDEF) continue;
-    Value kv[2] = {d->entries[i].k, d->entries[i].v};
-    list_push(vm, out, v_ptrv(pyl_new_tuple(vm, kv, 2)));
-  }
-  return v_ptrv(out);
+  return v_ptrv(pyl_new_dictview(vm, d, 2));
 }
 static Value m_dict_setdefault(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;

@@ -269,6 +269,22 @@ struct Codegen {
       }
       case NK_BinOp: {
         if (e->op == P_AT) { *fs->err = {e->line, "'@' operator is not supported"}; return 0; }
+        if (e->op == P_QQ) {  // a ?? b：仅 None 取 b（0/''/[]/False 原样保留）
+          int t = exp(fs, e->a);
+          if (err.msg.size()) return 0;
+          int isn = fs->reg();
+          fs->emit(mk_iABC(OP_ISNONE, isn, t, 0));
+          int dst = fs->reg();
+          uint32_t jb = fs->emit(mk_iAsBx(OP_JMPT, isn, 0));
+          fs->emit(mk_iABC(OP_MOVE, dst, t, 0));
+          uint32_t jend = fs->emit(mk_iJ(OP_JMP, 0));
+          fs->code[jb] = mk_iAsBx(OP_JMPT, isn, (int32_t)(fs->here() - jb - 1));
+          exp_to(fs, e->b, dst);
+          if (err.msg.size()) return 0;
+          fs->code[jend] = mk_iJ(OP_JMP, (int32_t)(fs->here() - jend - 1));
+          fs->nregs = dst + 1;
+          return dst;
+        }
         int a = exp(fs, e->a);
         if (err.msg.size()) return 0;
         int b = exp(fs, e->b);
@@ -344,6 +360,39 @@ struct Codegen {
         if (err.msg.size()) return 0;
         fs->emit(mk_iABC(OP_GETFIELD, obj, obj, fs->kstr(e->str)));
         return obj;
+      }
+      case NK_OptAttr: {  // a?.b：a 为 None → None（逐链短路；非 None 照常取属性）
+        int obj = exp(fs, e->a);
+        if (err.msg.size()) return 0;
+        int dst = fs->reg();
+        int isn = fs->reg();
+        fs->emit(mk_iABC(OP_ISNONE, isn, obj, 0));
+        uint32_t jget = fs->emit(mk_iAsBx(OP_JMPF, isn, 0));
+        fs->emit(mk_iABC(OP_LOADNIL, dst, 0, 0));
+        uint32_t jend = fs->emit(mk_iJ(OP_JMP, 0));
+        fs->code[jget] = mk_iAsBx(OP_JMPF, isn, (int32_t)(fs->here() - jget - 1));
+        fs->emit(mk_iABC(OP_GETFIELD, dst, obj, fs->kstr(e->str)));
+        fs->code[jend] = mk_iJ(OP_JMP, (int32_t)(fs->here() - jend - 1));
+        fs->nregs = dst + 1;
+        return dst;
+      }
+      case NK_OptSub: {  // a?.[i]
+        if (e->b->kind == NK_Slice) { *fs->err = {e->line, "optional slice is not supported"}; return 0; }
+        int obj = exp(fs, e->a);
+        if (err.msg.size()) return 0;
+        int key = exp(fs, e->b);
+        if (err.msg.size()) return 0;
+        int dst = fs->reg();
+        int isn = fs->reg();
+        fs->emit(mk_iABC(OP_ISNONE, isn, obj, 0));
+        uint32_t jget = fs->emit(mk_iAsBx(OP_JMPF, isn, 0));
+        fs->emit(mk_iABC(OP_LOADNIL, dst, 0, 0));
+        uint32_t jend = fs->emit(mk_iJ(OP_JMP, 0));
+        fs->code[jget] = mk_iAsBx(OP_JMPF, isn, (int32_t)(fs->here() - jget - 1));
+        fs->emit(mk_iABC(OP_GETTABLE, dst, obj, key));
+        fs->code[jend] = mk_iJ(OP_JMP, (int32_t)(fs->here() - jend - 1));
+        fs->nregs = dst + 1;
+        return dst;
       }
       case NK_Subscript: {
         if (e->b->kind == NK_Slice) return gen_slice_sub(fs, e);
@@ -555,6 +604,31 @@ struct Codegen {
 
   // ============ 调用 ============
   int gen_call(FnState* fs, Node* e) {
+    // a?.m(args)：receiver 为 None → 整体 None 且不求值实参（方法调用形态短路）
+    if (e->a->kind == NK_OptAttr) {
+      Node* oa = e->a;
+      int obj = exp(fs, oa->a);
+      if (err.msg.size()) return 0;
+      int callee = fs->reg();
+      int isn = fs->reg();
+      fs->emit(mk_iABC(OP_ISNONE, isn, obj, 0));
+      uint32_t jcall = fs->emit(mk_iAsBx(OP_JMPF, isn, 0));
+      fs->emit(mk_iABC(OP_LOADNIL, callee, 0, 0));
+      uint32_t jend = fs->emit(mk_iJ(OP_JMP, 0));
+      fs->code[jcall] = mk_iAsBx(OP_JMPF, isn, (int32_t)(fs->here() - jcall - 1));
+      fs->emit(mk_iABC(OP_GETFIELD, callee, obj, fs->kstr(oa->str)));
+      // 实参直写（与快路径同构；?.* 展开形态不与可选链混用）
+      for (size_t i = 0; i < e->kids.size(); i++) {
+        fs->nregs = callee + 2 + (int)i;
+        exp_to(fs, e->kids[i], callee + 1 + (int)i);
+        if (err.msg.size()) return 0;
+      }
+      fs->nregs = callee + 1 + (int)e->kids.size();
+      fs->emit(mk_iABC(OP_CALL, callee, (int)e->kids.size() + 1, 0));
+      fs->code[jend] = mk_iJ(OP_JMP, (int32_t)(fs->here() - jend - 1));
+      fs->nregs = callee + 1;
+      return callee;
+    }
     bool has_star = false, has_dstar = false;
     for (Node* a : e->kids) {
       if (a->star && a->kind != NK_Comp) has_star = true;   // NK_Comp.star 是"生成器"标志，非 * 展开
@@ -1224,11 +1298,13 @@ struct Codegen {
         }
       }
       if (fc.with_local >= 0) {
-        // mgr.__exit__(None)：GETFIELD 已绑定 self，仅传 exc 参数
+        // mgr.__exit__(None, None, None)：GETFIELD 已绑定 self，三 None 参数
         int f = fs->reg();
         fs->emit(mk_iABC(OP_GETFIELD, f, fc.with_local, fs->kstr(fs->intern_c("__exit__"))));
         fs->emit(mk_iABC(OP_LOADNIL, f + 1, 0, 0));
-        fs->emit(mk_iABC(OP_CALL, f, 2, 0));
+        fs->emit(mk_iABC(OP_LOADNIL, f + 2, 0, 0));
+        fs->emit(mk_iABC(OP_LOADNIL, f + 3, 0, 0));
+        fs->emit(mk_iABC(OP_CALL, f, 4, 0));
         fs->nregs = f;
       }
     }
@@ -1688,75 +1764,90 @@ struct Codegen {
       fs->code[ce] = mk_iJ(OP_JMP, (int32_t)(fs->here() - ce - 1));
   }
 
+  // with A, B: body ≡ with A: with B: body（CPython 语义）——逐管理器递归嵌套：
+  // ① 后续 __enter__ 失败时已入管理器以异常调用 __exit__；
+  // ② 内层管理器抑制异常后，外层以 exit(None) 收尾（非透传异常）。
   void gen_with(FnState* fs, Node* n) {
-    std::vector<int> mgr_locals;
-    for (Node* item : n->kids) {
-      int mgr = exp(fs, item->a);
-      if (err.msg.size()) return;
-      // mgr 存隐藏局部
-      char wname[16];
-      snprintf(wname, sizeof(wname), "@w%d", with_counter++);
-      fs->locals.push_back({fs->intern_c(wname), (uint8_t)fs->locals.size(), false});
-      int wl = (int)fs->locals.size() - 1;
-      fs->emit(mk_iABC(OP_MOVE, wl, mgr, 0));
-      mgr_locals.push_back(wl);
-      // val = mgr.__enter__()：GETFIELD 绑定 self，无参调用
-      int f = fs->reg();
-      fs->emit(mk_iABC(OP_GETFIELD, f, wl, fs->kstr(fs->intern_c("__enter__"))));
-      fs->emit(mk_iABC(OP_CALL, f, 1, 0));
-      if (item->str) {
-        Node nm{};
-        nm.kind = NK_Name;
-        nm.str = item->str;
-        nm.line = item->line;
-        store_name(fs, &nm, f);
-      }
-      fs->nregs = f + 1;
+    with_item(fs, n, 0);
+  }
+
+  void with_item(FnState* fs, Node* n, size_t idx) {
+    Node* item = n->kids[idx];
+    int mgr = exp(fs, item->a);
+    if (err.msg.size()) return;
+    // mgr 存隐藏局部
+    char wname[16];
+    snprintf(wname, sizeof(wname), "@w%d", with_counter++);
+    fs->locals.push_back({fs->intern_c(wname), (uint8_t)fs->locals.size(), false});
+    int wl = (int)fs->locals.size() - 1;
+    fs->emit(mk_iABC(OP_MOVE, wl, mgr, 0));
+    // finally 上下文先压栈再编译 body：break/continue/return 内联 exit(None)
+    // （此前压栈晚于 body，体内控制流跳转时链为空 → __exit__ 从不被调用）
+    fs->finallies.push_back({nullptr, wl});
+    // val = mgr.__enter__()：GETFIELD 绑定 self，无参调用
+    int f = fs->reg();
+    fs->emit(mk_iABC(OP_GETFIELD, f, wl, fs->kstr(fs->intern_c("__enter__"))));
+    fs->emit(mk_iABC(OP_CALL, f, 1, 0));
+    if (item->str) {
+      Node nm{};
+      nm.kind = NK_Name;
+      nm.str = item->str;
+      nm.line = item->line;
+      store_name(fs, &nm, f);
     }
-    // 异常值寄存器：必须高于全部 @w 隐藏局部——unwind 会把 R[depth..maxstack)
-    // 清空并写入异常，若与 mgr 局部重合，handler 将在异常对象上找 __exit__
+    fs->nregs = f + 1;
+    // 异常值寄存器必须高于本 @w 隐藏局部（unwind 清空 R[depth..maxstack) 后写入异常）
     uint8_t depth = (uint8_t)fs->locals.size();
     if (fs->nregs < depth + 1) fs->nregs = depth + 1;
-    // body 在 try 表内
+    // body（或嵌套的内层管理器）在本管理器 try 区内
     fs->tryb.push_back({fs->here(), 0, 0, depth});
     size_t tb_idx = fs->tryb.size() - 1;
-    for (Node* s : n->c->kids) {
-      stmt(fs, s);
+    if (idx + 1 < n->kids.size()) {
+      with_item(fs, n, idx + 1);
       if (err.msg.size()) return;
+    } else {
+      for (Node* s : n->c->kids) {
+        stmt(fs, s);
+        if (err.msg.size()) return;
+        fs->nregs = depth + 1;
+      }
     }
     fs->tryb[tb_idx].end = fs->here();
     uint32_t j_after = fs->emit(mk_iJ(OP_JMP, 0));
     uint32_t handler = fs->here();
     fs->tryb[tb_idx].handler = handler;
-    // handler（Python 语义）：逆序对每个 mgr 调 __exit__(exc)——全部调用；
-    // 任一真值 → 抑制。R[depth]=异常，R[depth+1]=抑制标志（unwind 已清空本帧）
+    // handler：__exit__(exc_type, exc_val, None)；真值 → 抑制（本管理器吞掉，外层不再见异常）
     int sup = depth + 1;
     fs->emit(mk_iABC(OP_LOADFALSE, sup, 0, 0));
-    fs->nregs = sup + 1;  // 工作寄存器必须高于抑制标志（body 编译后水位已回落）
-    for (int i = (int)mgr_locals.size() - 1; i >= 0; i--) {
-      int f = fs->reg();
-      fs->emit(mk_iABC(OP_GETFIELD, f, mgr_locals[i], fs->kstr(fs->intern_c("__exit__"))));
-      fs->emit(mk_iABC(OP_MOVE, f + 1, depth, 0));
-      fs->emit(mk_iABC(OP_CALL, f, 2, 0));
-      uint32_t j_sup = fs->emit(mk_iAsBx(OP_JMPF, f, 0));
-      fs->emit(mk_iABC(OP_LOADTRUE, sup, 0, 0));  // 该 mgr 抑制 → 置标志，仍继续外层
-      fs->code[j_sup] = mk_iAsBx(OP_JMPF, f, (int32_t)(fs->here() - j_sup - 1));
-      fs->nregs = f + 1;
+    fs->nregs = sup + 1;
+    {
+      int f2 = fs->reg();
+      fs->emit(mk_iABC(OP_GETFIELD, f2, wl, fs->kstr(fs->intern_c("__exit__"))));
+      // exc_type = type(exc)（经 builtin type() 取类型对象）
+      int t = fs->reg();
+      fs->emit(mk_iABx(OP_GETGLOBAL, t, fs->kstr(fs->intern_c("type"))));
+      fs->emit(mk_iABC(OP_MOVE, t + 1, depth, 0));
+      fs->emit(mk_iABC(OP_CALL, t, 2, 0));
+      fs->emit(mk_iABC(OP_MOVE, f2 + 1, t, 0));       // exc_type
+      fs->emit(mk_iABC(OP_MOVE, f2 + 2, depth, 0));   // exc_val
+      fs->emit(mk_iABC(OP_LOADNIL, f2 + 3, 0, 0));    // traceback（未实现，恒 None）
+      fs->emit(mk_iABC(OP_CALL, f2, 4, 0));
+      uint32_t j_sup = fs->emit(mk_iAsBx(OP_JMPF, f2, 0));
+      fs->emit(mk_iABC(OP_LOADTRUE, sup, 0, 0));
+      fs->code[j_sup] = mk_iAsBx(OP_JMPF, f2, (int32_t)(fs->here() - j_sup - 1));
+      fs->nregs = f2 + 1;
     }
     if (fs->nregs < sup + 1) fs->nregs = sup + 1;
-    uint32_t j_ok = fs->emit(mk_iAsBx(OP_JMPT, sup, 0));  // 抑制 → 跳过重抛与正常 exit 链
-    fs->emit(mk_iABC(OP_RERAISE, depth, 0, 0));  // 无任何 mgr 抑制 → 重抛
+    uint32_t j_ok = fs->emit(mk_iAsBx(OP_JMPT, sup, 0));  // 抑制 → 跳过重抛与正常 exit
+    fs->emit(mk_iABC(OP_RERAISE, depth, 0, 0));           // 不抑制 → 原异常上抛
     fs->code[j_after] = mk_iJ(OP_JMP, (int32_t)(fs->here() - j_after - 1));
-    // 正常路径 exit(None)：由 finally 链统一发射（return/break 内联同样走链）
-    for (int i = (int)mgr_locals.size() - 1; i >= 0; i--) {
-      fs->finallies.push_back({nullptr, mgr_locals[i]});
-    }
+    // 正常路径 exit(None)：本管理器的 finally 项已压栈 → 链式发射
     emit_finally_chain(fs);
     if (err.msg.size()) return;
-    for (size_t i = 0; i < mgr_locals.size(); i++) fs->finallies.pop_back();
-    // 抑制路径汇合点：正常 exit 链之后（__exit__ 已在 handler 以异常调用过，不得重复）
+    fs->finallies.pop_back();
+    // 抑制路径汇合点（__exit__ 已按异常调用过，不再走正常 exit）
     fs->code[j_ok] = mk_iAsBx(OP_JMPT, sup, (int32_t)(fs->here() - j_ok - 1));
-    flush_deferred_breaks(fs);  // break 落点越过本 with
+    flush_deferred_breaks(fs);  // 本层 break 落点越过本管理器（外层 exit 已在 break 处内联）
   }
   // ============ 顶层 ============
   Proto* compile_toplevel(Node* mod, const char* modname) {

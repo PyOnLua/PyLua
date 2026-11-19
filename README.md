@@ -100,6 +100,9 @@ print(sum(g))                                # 14
 
 - 一致性套件 11/11（含 GC stress 门禁；110 号期望由 CPython 生成），C++ 单测 122/122
 - 基准（best-of，vs CPython 3.12）：fib(32) **0.68×** · 方法+属性 **~19×** · 字符串+dict **~1×** · 纯算术循环 **~1.4×** · **re 扫描 1.36×（反超）**
+- v0.3.4 新增：**空值安全操作符**（`?.` 可选链三形态 + `??` 空值合并，PyLua 扩展）
+- v0.3.3 新增：**dict 动态视图**（keys/values/items 随源变动、集合运算）、with 语义对齐 CPython（逐管理器嵌套抑制、`__exit__` 三参、修复体内跳转不调用 exit）
+- v0.3.2 新增：re 四项补全——**反向引用/命名组/前后顾/内联标志**（对拍 CPython 3.12 全一致）
 - v0.3.1 新增：**re 正则模块**（自研回溯引擎，输出与 CPython 逐行对拍一致）、CALL 点单态 IC + bind_args 快路径（fib +5%）
 - v0.3 新增：**M6 加密字节码**（.plc v3，XTEA + 盐 + 防篡改）、仅关键字参数、星号解包、`yield from`、切片赋值/删除、`str %`、比较 dunder 补全、点分导入与 `import *`、itertools/functools/collections、宿主 `try_call`
 - v0.2.2 新增：`open()` 文件 I/O、set/frozenset、str 方法批（23 个）、脚本级装饰器（`@property`/`@classmethod`/`@staticmethod`）
