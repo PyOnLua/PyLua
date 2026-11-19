@@ -1,6 +1,6 @@
 # PyOnLua / PyLua
 
-**语法像 Python、内核像 Lua 的轻量脚本语言**——Lua 5.5 风格的寄存器虚拟机，承载一套精简的 Python 语义。C++20 实现（`-fno-exceptions -fno-rtti`），单库 + CLI。
+**语法像 Python、内核像 Lua 的轻量脚本语言**——Lua 5.5 风格的寄存器虚拟机，承载一套精简的 Python 语义。C++20 实现（`-fno-exceptions -fno-rtti`），单库 + CLI；唯一第三方依赖为 yyjson 0.13.0（json 底座，vendored 见 [third_party/yyjson](third_party/yyjson/README.md)）。
 
 > 📖 **[使用说明](docs/使用说明.md)**（构建/CLI/REPL/import/标准库/FAQ）　|　[语言规范](docs/语言规范.md)　|　[实施报告](docs/实施报告.md)　|　[已知问题](docs/已知问题.md)
 
@@ -96,10 +96,11 @@ print(sum(g))                                # 14
 | `benchmarks/` | 基准脚本 |
 | `docs/` | 技术方案、编码规范、语言规范、已知问题 |
 
-## 状态（v0.5，2026-11-19）
+## 状态（v0.5.1，2026-11-19）
 
-- 一致性套件 **22/22**（含 GC stress 门禁；110/150/165/175 号期望由 CPython 生成），C++ 单测 122/122
+- 一致性套件 **23/23**（含 GC stress 门禁；110/150/165/175 号期望由 CPython 生成），C++ 单测 122/122
 - 基准（best-of，vs CPython 3.12）：fib(32) **0.68×** · 方法+属性 **~19×** · 字符串+dict **~1×** · 纯算术循环 **~1.4×** · **re 扫描 1.36×（反超）**
+- v0.5.1 新增：**json 底座引入 yyjson 0.13.0**（vendored SHA256 锁定；整数超 i64 精确 bigint）
 - v0.5 新增：**任意精度整数**（i64 溢出自动晋升 bigint，自研 base 10^9 肢实现零依赖；四进制字面量/hash 字典键/幂/位移/Knuth D 除法；对拍 CPython 逐字节一致）
 - v0.4 新增：**match/case 模式匹配**（软关键字；序列/映射/类模式+守卫，对拍 CPython 3.12 逐字节一致）、**诊断升级**（line:col + 源码回显 + 脱字符）、**`pyluac --strip` 脱敏**（M6 防逆向配套）、类型注解兼容、datetime/os.path（native）+ **toml/csv/hashutil 脚本库**（非核心功能走语言库）
 - v0.3.6 新增：**管道操作符 `|>`**（`x |> f(args)` ⟺ `f(x, args...)`，流式数据清洗，PyLua 扩展）

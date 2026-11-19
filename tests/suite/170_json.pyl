@@ -1,0 +1,77 @@
+# 170: json（yyjson 0.13.0 桥；D9 效率优先）
+# 数据行语义与 CPython 对齐（紧凑分隔符/浮点 repr/int 精确/UTF-16 转义）；
+# 错误消息（yyjson 英文口径）、深度 64 截断、实例 __str__ 降级为 PyLua 特有行为——期望手冻
+
+import json
+
+# ---- 基础往返 ----
+s = '{"a": [1, 2.5, true, false, null, "s"], "b": {"c": -7}}'
+v = json.loads(s)
+print(v)
+print(json.dumps(v))
+print(json.loads(json.dumps(v)) == v)
+print(json.dumps([]), json.dumps({}), json.dumps([[], {}]))
+
+# ---- 字符串转义 / unicode ----
+print(json.loads('"a\\"b\\\\c\\nd\\te"'))
+print(json.loads('"\\u4e2d\\u6587"'))
+print(json.loads('"\\u00e9"'))
+k = 'k"ey'
+val = 'va\\l' + chr(10) + 'ue'
+print(json.dumps({k: val}))
+rt = json.loads(json.dumps({'u': '中文é'}))
+print(rt['u'] == '中文é')
+
+# ---- 整数精确性（v0.5 bigint 联动）----
+big = json.loads('123456789012345678901234567890')
+print(big, type(big).__name__)
+print(json.dumps({'n': big}))
+print(json.loads('9223372036854775807'), json.loads('-9223372036854775808'))
+print(json.loads('18446744073709551615'))          # u64 上界（i64 外、u64 内）
+print(json.loads('18446744073709551616'))          # 2^64 → bigint
+print(json.dumps(2 ** 100))
+print(json.loads(json.dumps({'deep_int': 2 ** 90}))['deep_int'] == 2 ** 90)
+
+# ---- 浮点（dbl_repr 口径）----
+print(json.dumps({'f': 2.5, 'g': 0.1, 'h': -3.0, 'i': 1e21, 'j': 1.5e-7, 'k': -0.0}))
+print(json.loads('[1.5, 2.25, -0.5, 1e-3]'))
+print(json.loads('1e999'))
+
+# ---- PyLua 语义（tuple/非str键/实例/None）----
+print(json.dumps((1, 2)))
+print(json.dumps({1: 'a', 2.5: 'b'}))
+class P:
+    def __str__(self):
+        return 'P!'
+print(json.dumps([P(), 1]))
+print(json.dumps(None), json.dumps(True), json.dumps(False))
+
+# ---- 错误路径（yyjson 消息口径，手冻）----
+def e(src):
+    try:
+        json.loads(src)
+        return 'NO-ERR'
+    except ValueError as ex:
+        return 'VE:' + str(ex).split(' at ')[0]
+    except Exception as ex:
+        return type(ex).__name__
+print(e('{'))
+print(e('[1,'))
+print(e('nul'))
+print(e('{"a":1} trailing'))
+print(e(''))
+print(e('[1 2]'))
+print(e('{"a" 1}'))
+
+# ---- 深度 64 截断（PyLua 特有，手冻）----
+deep = [1]
+for _ in range(80):
+    deep = [deep]
+out = json.dumps(deep)
+print(out[:20])
+print(out.count('[') - out.count('null'))  # 64 层后截断为 null
+
+# ---- 大文档应力（千元素数组往返）----
+arr = [i * i for i in range(1000)]
+big_doc = json.dumps(arr)
+print(len(big_doc), json.loads(big_doc) == arr)

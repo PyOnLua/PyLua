@@ -1,0 +1,34 @@
+{'a': [1, 2.5, True, False, None, 's'], 'b': {'c': -7}}
+{"a":[1,2.5,true,false,null,"s"],"b":{"c":-7}}
+True
+[] {} [[],{}]
+a"b\c
+d	e
+中文
+é
+{"k\"ey":"va\\l\nue"}
+True
+123456789012345678901234567890 int
+{"n":123456789012345678901234567890}
+9223372036854775807 -9223372036854775808
+18446744073709551615
+18446744073709551616
+1267650600228229401496703205376
+True
+{"f":2.5,"g":0.1,"h":-3.0,"i":1e+21,"j":1.5e-07,"k":0.0}
+[1.5, 2.25, -0.5, 0.001]
+inf
+[1,2]
+{"1":"a","2.5":"b"}
+["P!",1]
+null true false
+VE:json: unexpected end of data
+VE:json: unexpected end of data
+VE:json: unexpected end of data
+VE:json: unexpected content after document
+VE:json: input length is 0
+VE:json: unexpected character, expected ',' or ']'
+VE:json: unexpected character, expected ':' after key
+[[[[[[[[[[[[[[[[[[[[
+64
+6538 True
