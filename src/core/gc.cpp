@@ -527,7 +527,7 @@ void gc_free_payload(VM& vm, GCObject* o) {
     }
     case T_PROTO: {
       Proto* p = (Proto*)o;
-      free1(p->code); free1(p->lines); free1(p->k); free1(p->protos);
+      free1(p->code); free1(p->lines); free1(p->cols); free1(p->k); free1(p->protos);
       free1(p->upvals); free1(p->param_names); free1(p->kwonly_names); free1(p->tryb); free1(p->ics);
       break;
     }

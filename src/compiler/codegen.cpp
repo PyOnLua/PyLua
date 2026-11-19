@@ -51,6 +51,8 @@ struct FnState {
   Str* name = nullptr;
   RegWater nregs;
   uint32_t cur_line = 1;
+  uint16_t cur_col = 1;   // 诊断列（与 lines 平行压 cols；见 Proto.cols）
+  std::vector<uint16_t> cols;
   uint32_t flags = 0;
   std::vector<LoopCtx> loops;
   std::vector<FinallyCtx> finallies;
@@ -66,6 +68,7 @@ struct FnState {
   uint32_t emit(Instruction i) {
     code.push_back(i);
     lines.push_back(cur_line);
+    cols.push_back(cur_col);
     return (uint32_t)code.size() - 1;
   }
   uint32_t here() const { return (uint32_t)code.size(); }
@@ -195,8 +198,36 @@ struct Codegen {
       case NK_Del:
         bind_name(n->a);
         return;
+      case NK_Match:  // 主体是普通表达式；模式捕获名 + 守卫/体内赋值均入本函数绑定集
+        collect_bound(n->a, bound, gdecl, nldecl, order);
+        for (Node* cs : n->kids) {
+          collect_pat_captures(cs->a, bound, order);
+          if (cs->b) collect_bound(cs->b, bound, gdecl, nldecl, order);
+          for (Node* s : cs->kids) collect_bound(s, bound, gdecl, nldecl, order);
+        }
+        return;
       default:
         return;
+    }
+  }
+  // 模式捕获名（_ 通配除外；与 gen_pattern 的 store_name 集合一致）
+  static void collect_pat_captures(Node* p, std::set<Str*>& bound, std::vector<Str*>& order) {
+    if (!p) return;
+    switch (p->kind) {
+      case NK_Name:
+        if (p->str && p->str->len == 1 && p->str->data[0] == '_') return;  // 通配不绑定
+        if (bound.count(p->str)) return;
+        bound.insert(p->str);
+        order.push_back(p->str);
+        return;
+      case NK_PatOr: case NK_PatSeq: case NK_PatMap:
+        for (Node* k : p->kids) collect_pat_captures(k, bound, order);
+        return;
+      case NK_ClassPat:
+        for (Node* k : p->kids) collect_pat_captures(k, bound, order);
+        return;  // 类名表达式只读取不绑定
+      default:
+        return;  // 字面量/值模式
     }
   }
 
@@ -238,6 +269,7 @@ struct Codegen {
   int exp(FnState* fs, Node* e) {
     if (!e) { *fs->err = {fs->cur_line, "internal: null expr"}; return 0; }
     fs->cur_line = e->line;
+    fs->cur_col = e->col;
     switch (e->kind) {
       case NK_Num: {
         int dst = fs->reg();
@@ -957,6 +989,11 @@ struct Codegen {
     memcpy(p->code, fs->code.data(), fs->code.size() * sizeof(Instruction));
     p->lines = (uint32_t*)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->lines.size() + 1) * sizeof(uint32_t));
     memcpy(p->lines, fs->lines.data(), fs->lines.size() * sizeof(uint32_t));
+    // 列号表（诊断；仅源码编译路径存在——.plc 反序列化侧恒 nullptr，运行时须判空）
+    if (!fs->cols.empty()) {
+      p->cols = (uint16_t*)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->cols.size() + 1) * sizeof(uint16_t));
+      memcpy(p->cols, fs->cols.data(), fs->cols.size() * sizeof(uint16_t));
+    }
     p->nk = (uint32_t)fs->k.size();
     p->k = (Value*)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->k.size() + 1) * sizeof(Value));
     memcpy(p->k, fs->k.data(), fs->k.size() * sizeof(Value));
@@ -1016,6 +1053,7 @@ struct Codegen {
     child.source = fs->source;
     child.name = e->kind == NK_Lambda ? fs->intern_c("<lambda>") : e->str;
     child.cur_line = e->line;
+    child.cur_col = e->col;
 
     std::set<Str*> bound, gdecl, nldecl;
     std::vector<Str*> order;
@@ -1146,6 +1184,7 @@ struct Codegen {
     child.source = fs->source;
     child.name = e->str;
     child.cur_line = e->line;
+    child.cur_col = e->col;
     child.is_class_body = true;
     std::set<Str*> bound, gdecl, nldecl;
     std::vector<Str*> order;
@@ -1225,6 +1264,7 @@ struct Codegen {
     child.source = fs->source;
     child.name = fs->intern_c(nm);
     child.cur_line = e->line;
+    child.cur_col = e->col;
     // 局部：@acc + 各 for 目标
     child.locals.push_back({fs->intern_c("@acc"), 0, false});
     std::vector<Node*> targets;
@@ -1266,6 +1306,7 @@ struct Codegen {
     if (ci >= e->kids.size()) {
       // 核心：产出元素
       fs->cur_line = e->a->line;
+      fs->cur_col = e->a->col;
       if (e->star) {  // 生成器：yield 元素
         int r = exp(fs, e->a);
         if (err.msg.size()) return;
@@ -1295,6 +1336,7 @@ struct Codegen {
     Node* cl = e->kids[ci];
     if (cl->kind == NK_CompFor) {
       fs->cur_line = cl->line;
+      fs->cur_col = cl->col;
       int src = exp(fs, cl->b);
       if (err.msg.size()) return;
       int it = fs->reg();
@@ -1311,6 +1353,7 @@ struct Codegen {
       fs->nregs = it;
     } else if (cl->kind == NK_CompIf) {
       fs->cur_line = cl->line;
+      fs->cur_col = cl->col;
       int c = exp(fs, cl->a);
       if (err.msg.size()) return;
       uint32_t j = fs->emit(mk_iAsBx(OP_JMPF, c, 0));
@@ -1459,6 +1502,7 @@ struct Codegen {
   void stmt(FnState* fs, Node* n) {
     if (!n || err.msg.size()) return;
     fs->cur_line = n->line;
+    fs->cur_col = n->col;
     int base_nregs = fs->nregs;
     switch (n->kind) {
       case NK_Block:
@@ -1680,6 +1724,10 @@ struct Codegen {
         fs->nregs = base_nregs;
         return;
       }
+      case NK_Match:
+        gen_match(fs, n);
+        fs->nregs = base_nregs;
+        return;
       case NK_Try:
         gen_try(fs, n);
         fs->nregs = base_nregs;
@@ -1825,6 +1873,182 @@ struct Codegen {
     *fs->err = {n->line, "invalid augmented assignment target"};
   }
 
+  // ============ 模式匹配（v0.4）============
+  // 主体求值一次存寄存器 vreg（整个 match 存活：nregs 恒 ≥ vreg+1，case 体后
+  // 不复位到 vreg 以下）。模式失败 → 跳到下一 case（fails 列表收集 JMPF/JMPT
+  // 占位，case 结束统一回填）。绑定走 store_name（match 不引入新作用域；
+  // 部分匹配后守卫失败，已绑定名保留——CPython 同型泄漏语义）。
+  void gen_pattern(FnState* fs, Node* pat, int vreg, std::vector<uint32_t>* fails) {
+    if (err.msg.size()) return;
+    fs->cur_line = pat->line;
+    fs->cur_col = pat->col;
+    switch (pat->kind) {
+      case NK_Name:
+        if (pat->str == fs->intern_c("_")) return;  // 通配
+        store_name(fs, pat, vreg);                  // 捕获
+        return;
+      case NK_Num: case NK_Str: case NK_None: case NK_True: case NK_False:
+      case NK_UnaryOp: case NK_Attribute: {         // 字面量 / 点分值模式：求值 ==
+        int t = exp(fs, pat);
+        if (err.msg.size()) return;
+        int r = fs->reg();
+        fs->emit(mk_iABC(OP_ISEQ, r, vreg, t));
+        fails->push_back(fs->emit(mk_iAsBx(OP_JMPF, r, 0)));
+        fs->nregs = vreg + 1;
+        return;
+      }
+      case NK_PatOr: {  // 备选逐个试；非末位失败跳下一备选，成功跳末位之后
+        std::vector<uint32_t> oks;
+        for (size_t i = 0; i + 1 < pat->kids.size(); i++) {
+          std::vector<uint32_t> local;
+          gen_pattern(fs, pat->kids[i], vreg, &local);
+          if (err.msg.size()) return;
+          oks.push_back(fs->emit(mk_iJ(OP_JMP, 0)));
+          uint32_t next_alt = fs->here();
+          for (uint32_t j : local)  // 本备选失败 → 下一备选
+            fs->code[j] = mk_iAsBx((Op)i_op(fs->code[j]), i_a(fs->code[j]),
+                                   (int32_t)(next_alt - j - 1));
+        }
+        gen_pattern(fs, pat->kids.back(), vreg, fails);
+        if (err.msg.size()) return;
+        uint32_t after = fs->here();
+        for (uint32_t j : oks)
+          fs->code[j] = mk_iJ(OP_JMP, (int32_t)(after - j - 1));
+        return;
+      }
+      case NK_PatSeq: {  // __match_seq(v, nmin, nmax) → 序列|None；nmax=-1 任意上界
+        int nmin = 0, star_i = -1;
+        for (size_t i = 0; i < pat->kids.size(); i++) {
+          if (pat->kids[i]->star) star_i = (int)i;
+          else nmin++;
+        }
+        int nmax = star_i >= 0 ? -1 : nmin;
+        int f = fs->reg();
+        fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__match_seq"))));
+        fs->emit(mk_iABC(OP_MOVE, f + 1, vreg, 0));
+        fs->emit(mk_iAsBx(OP_LOADI, f + 2, nmin));
+        fs->emit(mk_iAsBx(OP_LOADI, f + 3, nmax));
+        fs->emit(mk_iABC(OP_CALL, f, 4, 0));
+        int isn = fs->reg();
+        fs->emit(mk_iABC(OP_ISNONE, isn, f, 0));
+        fails->push_back(fs->emit(mk_iAsBx(OP_JMPT, isn, 0)));
+        int idx = fs->reg();
+        int pos = 0;
+        int nafter = star_i >= 0 ? (int)pat->kids.size() - star_i - 1 : 0;
+        for (size_t i = 0; i < pat->kids.size(); i++) {
+          Node* el = pat->kids[i];
+          if (el->star) {  // 中段捕获：__match_star(seq, before, after)
+            if (el->str != fs->intern_c("_")) {
+              int g = fs->reg();
+              fs->emit(mk_iABx(OP_GETGLOBAL, g, fs->kstr(fs->intern_c("__match_star"))));
+              fs->emit(mk_iABC(OP_MOVE, g + 1, f, 0));
+              fs->emit(mk_iAsBx(OP_LOADI, g + 2, pos));
+              fs->emit(mk_iAsBx(OP_LOADI, g + 3, nafter));
+              fs->emit(mk_iABC(OP_CALL, g, 4, 0));
+              store_name(fs, el, g);
+              fs->nregs = g + 1;
+            }
+            continue;  // 星号自身必匹配（长度检查已过）
+          }
+          fs->emit(mk_iAsBx(OP_LOADI, idx, pos));
+          fs->emit(mk_iABC(OP_GETTABLE, idx, f, idx));
+          gen_pattern(fs, el, idx, fails);
+          if (err.msg.size()) return;
+          pos++;
+          fs->nregs = idx + 1;
+        }
+        fs->nregs = vreg + 1;
+        return;
+      }
+      case NK_PatMap: {  // __match_map(v) → dict|None；键存在才递归（部分匹配）
+        int f = fs->reg();
+        fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__match_map"))));
+        fs->emit(mk_iABC(OP_MOVE, f + 1, vreg, 0));
+        fs->emit(mk_iABC(OP_CALL, f, 2, 0));
+        int isn = fs->reg();
+        fs->emit(mk_iABC(OP_ISNONE, isn, f, 0));
+        fails->push_back(fs->emit(mk_iAsBx(OP_JMPT, isn, 0)));
+        for (size_t i = 0; i < pat->names.size(); i++) {
+          int k = fs->reg();
+          fs->emit(mk_iABx(OP_LOADK, k, fs->kstr(pat->names[i])));
+          int r = fs->reg();
+          fs->emit(mk_iABC(OP_IN, r, k, f));
+          fails->push_back(fs->emit(mk_iAsBx(OP_JMPF, r, 0)));
+          int v = fs->reg();
+          fs->emit(mk_iABC(OP_GETTABLE, v, f, k));
+          gen_pattern(fs, pat->kids[i], v, fails);
+          if (err.msg.size()) return;
+          fs->nregs = v + 1;
+        }
+        fs->nregs = vreg + 1;
+        return;
+      }
+      case NK_ClassPat: {  // isinstance 过滤 + 逐属性 __match_attr（缺失→哨兵→fail）
+        int cls = exp(fs, pat->a);
+        if (err.msg.size()) return;
+        int f = fs->reg();
+        fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("isinstance"))));
+        fs->emit(mk_iABC(OP_MOVE, f + 1, vreg, 0));
+        fs->emit(mk_iABC(OP_MOVE, f + 2, cls, 0));
+        fs->emit(mk_iABC(OP_CALL, f, 3, 0));
+        fails->push_back(fs->emit(mk_iAsBx(OP_JMPF, f, 0)));
+        for (size_t i = 0; i < pat->names.size(); i++) {
+          int a = fs->reg();
+          fs->emit(mk_iABx(OP_GETGLOBAL, a, fs->kstr(fs->intern_c("__match_attr"))));
+          fs->emit(mk_iABC(OP_MOVE, a + 1, vreg, 0));
+          fs->emit(mk_iABx(OP_LOADK, a + 2, fs->kstr(pat->names[i])));
+          fs->emit(mk_iABC(OP_CALL, a, 3, 0));
+          int s = fs->reg();
+          fs->emit(mk_iABx(OP_LOADK, s, fs->kstr(fs->intern_c("@__match_missing__"))));
+          int r = fs->reg();
+          fs->emit(mk_iABC(OP_ISID, r, a, s));
+          fails->push_back(fs->emit(mk_iAsBx(OP_JMPT, r, 0)));
+          gen_pattern(fs, pat->kids[i], a, fails);
+          if (err.msg.size()) return;
+          fs->nregs = r + 1;
+        }
+        fs->nregs = vreg + 1;
+        return;
+      }
+      default:
+        *fs->err = {pat->line, "invalid pattern"};
+    }
+  }
+
+  void gen_match(FnState* fs, Node* n) {
+    int vreg = fs->reg();  // 主体槽
+    exp_to(fs, n->a, vreg);
+    if (err.msg.size()) return;
+    std::vector<uint32_t> exits;
+    for (size_t ci = 0; ci < n->kids.size(); ci++) {
+      Node* cs = n->kids[ci];
+      std::vector<uint32_t> fails;
+      gen_pattern(fs, cs->a, vreg, &fails);
+      if (err.msg.size()) return;
+      if (cs->b) {  // 守卫：失败 → 下一 case
+        fs->cur_line = cs->b->line;
+        fs->cur_col = cs->b->col;
+        int g = exp(fs, cs->b);
+        if (err.msg.size()) return;
+        fails.push_back(fs->emit(mk_iAsBx(OP_JMPF, g, 0)));
+        fs->nregs = vreg + 1;
+      }
+      for (Node* s : cs->kids) {
+        stmt(fs, s);
+        if (err.msg.size()) return;
+        fs->nregs = vreg + 1;
+      }
+      if (ci + 1 < n->kids.size())
+        exits.push_back(fs->emit(mk_iJ(OP_JMP, 0)));  // 体完 → match 出口（无贯穿）
+      uint32_t ftgt = fs->here();
+      for (uint32_t j : fails)  // 本 case 全部失败点 → 下一 case
+        fs->code[j] = mk_iAsBx((Op)i_op(fs->code[j]), i_a(fs->code[j]),
+                               (int32_t)(ftgt - j - 1));
+    }
+    uint32_t end = fs->here();
+    for (uint32_t j : exits) fs->code[j] = mk_iJ(OP_JMP, (int32_t)(end - j - 1));
+  }
+
   void gen_try(FnState* fs, Node* n) {
     uint8_t depth = (uint8_t)fs->locals.size();
     bool has_finally = n->b != nullptr;
@@ -1845,6 +2069,7 @@ struct Codegen {
     std::vector<uint32_t> clause_exits;
     for (Node* h = n->a; h; h = h->d) {
       fs->cur_line = h->line;
+      fs->cur_col = h->col;
       uint32_t j_body = 0xFFFFFFFF;
       int j_reg = 0;
       if (h->a) {  // except 类型
@@ -2063,14 +2288,31 @@ bool pyl_check_syntax(VM& vm, const char* src, uint32_t len, const char* chunkna
   return ok;
 }
 
+// 语法错误诊断（v0.4）：line[:col] + 源码行回显 + 脱字符（col=0 时只出行号）
+static void syn_diag(VM& vm, const char* src, uint32_t srclen, const char* chunk,
+                     uint32_t line, uint32_t col, const std::string& msg) {
+  if (col)
+    fprintf(vm.errout, "  File \"%s\", line %u, col %u\n", chunk, line, col);
+  else
+    fprintf(vm.errout, "  File \"%s\", line %u\n", chunk, line);
+  char lbuf[220];
+  if (line > 0 && pyl_diag_extract_line(src, srclen, line, lbuf, sizeof(lbuf))) {
+    uint32_t pad = col ? col - 1 : 0;
+    if (pad > 199) pad = 199;
+    fprintf(vm.errout, "    %s\n    %*s^\n", lbuf, (int)pad, "");
+  }
+  fprintf(vm.errout, "    SyntaxError: %s\n", msg.c_str());
+}
+
 Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname, const char* modname) {
+  const char* chunk = chunkname ? chunkname : "<string>";
   vm.gc.freeze++;
-  Lexer lex(vm, src, len, chunkname ? chunkname : "<string>");
+  Lexer lex(vm, src, len, chunk);
   std::vector<Token> toks = lex.run();
   if (lex.err.msg.size()) {
     vm.gc.freeze--;
-    fprintf(vm.errout, "  File \"%s\", line %u\n    SyntaxError: %s\n",
-            chunkname ? chunkname : "<string>", lex.err.line, lex.err.msg.c_str());
+    syn_diag(vm, src, len, chunk, lex.err.line,
+             lex.err_col ? lex.err_col : lex.tok_col(), lex.err.msg);
     return nullptr;
   }
   NodeArena arena;
@@ -2078,16 +2320,18 @@ Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname,
   Node* mod = ps.parse_module();
   if (!mod) {
     vm.gc.freeze--;
-    fprintf(vm.errout, "  File \"%s\", line %u\n    SyntaxError: %s\n",
-            chunkname ? chunkname : "<string>", ps.err.line, ps.err.msg.c_str());
+    // 列取失败点 token（错误路径即时返回，ps.p 即停在该 token）
+    uint32_t pcol = 0;
+    if (!ps.toks.empty())
+      pcol = ps.toks[ps.p < ps.toks.size() ? ps.p : ps.toks.size() - 1].col;
+    syn_diag(vm, src, len, chunk, ps.err.line, pcol, ps.err.msg);
     return nullptr;
   }
-  Codegen cg(vm, arena, chunkname ? chunkname : "<string>");
+  Codegen cg(vm, arena, chunk);
   Proto* p = cg.compile_toplevel(mod, modname ? modname : "__main__");
   if (!p || cg.err.msg.size()) {
     vm.gc.freeze--;
-    fprintf(vm.errout, "  File \"%s\", line %u\n    SyntaxError: %s\n",
-            chunkname ? chunkname : "<string>", cg.err.line, cg.err.msg.c_str());
+    syn_diag(vm, src, len, chunk, cg.err.line, 0, cg.err.msg);  // codegen 错误仅行号
     return nullptr;
   }
   vm.gc.freeze--;

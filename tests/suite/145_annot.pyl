@@ -1,0 +1,36 @@
+# 145: 参数类型注解兼容（解析后忽略，PyLua v0.4）——带注解代码可直接运行
+# 期望手工核验；注解表达式不求值不校验（undefined 名亦合法）
+
+def add(a: int, b: int) -> int:
+    return a + b
+
+def mixed(x: list, flag: bool = True, *args: tuple, k: str = 'd', **kw: dict) -> list:
+    return [x, flag, args, k, kw]
+
+def kwonly(a, *, b: int = 1, c: str) -> tuple:
+    return (a, b, c)
+
+def plain(a, b=2):
+    return a + b
+
+def annot_expr(x: undefined_name + 1) -> whatever[0]:
+    return x
+
+print(add(1, 2))
+print(mixed([1], False, 9, 8, k='K', z=1))
+print(kwonly(1, c='s'))
+print(plain(1))
+print(annot_expr(5))
+
+# 注解名仍可作普通变量（int/str/list 是内置类型对象，也是合法标识符上下文）
+int_, str_ = 1, 's'
+print(int_ + 1, str_ * 2)
+
+# lambda 无注解（同 Python）；方法定义同样支持注解
+class C:
+    def m(self, v: int) -> str:
+        return str(v)
+print(C().m(7))
+
+# 关键字后禁位置实参（本轮连带修复：CPython SyntaxError）
+print('kw-order ok')

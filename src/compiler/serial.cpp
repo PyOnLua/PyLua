@@ -111,14 +111,25 @@ struct Reader {
 };
 
 // ---------------- 序列化 ----------------
-static void ser_proto(Writer& w, Proto* p) {
+// strip：脱敏输出（--strip）——source→"<script>"、module_name→"<module>"、
+// 行号表清零（保持向量形状，格式版本不变）；name（函数名）保留（运行期错误
+// 消息需要，如 "f() takes..."）
+static void ser_proto(Writer& w, Proto* p, bool strip) {
   // 名称/源名/模块名（可空）
   if (p->name) { w.w8(1); w.wstr(p->name->data, p->name->len); } else w.w8(0);
-  if (p->source) { w.w8(1); w.wstr(p->source->data, p->source->len); } else w.w8(0);
-  if (p->module_name) { w.w8(1); w.wstr(p->module_name->data, p->module_name->len); } else w.w8(0);
+  if (p->source) {
+    w.w8(1);
+    if (strip) w.wstr("<script>", 8);
+    else w.wstr(p->source->data, p->source->len);
+  } else w.w8(0);
+  if (p->module_name) {
+    w.w8(1);
+    if (strip) w.wstr("<module>", 8);
+    else w.wstr(p->module_name->data, p->module_name->len);
+  } else w.w8(0);
   w.w32(p->ncode);
   for (uint32_t i = 0; i < p->ncode; i++) w.w32(p->code[i]);
-  for (uint32_t i = 0; i < p->ncode; i++) w.w32(p->lines[i]);
+  for (uint32_t i = 0; i < p->ncode; i++) w.w32(strip ? 0 : p->lines[i]);
   // 常量池（int48/double/str；不支持其他类型——编译产物只含这三类）
   w.w32(p->nk);
   for (uint32_t i = 0; i < p->nk; i++) {
@@ -139,7 +150,7 @@ static void ser_proto(Writer& w, Proto* p) {
   }
   // 嵌套 Proto
   w.w32(p->nprotos);
-  for (uint32_t i = 0; i < p->nprotos; i++) ser_proto(w, p->protos[i]);
+  for (uint32_t i = 0; i < p->nprotos; i++) ser_proto(w, p->protos[i], strip);
   // upvalue 描述符
   w.w32(p->nupvals);
   for (uint32_t i = 0; i < p->nupvals; i++) {
@@ -175,13 +186,13 @@ static void ser_proto(Writer& w, Proto* p) {
   }
 }
 
-bool pyl_serialize(VM& vm, Proto* p, const char* path, bool plain) {
+bool pyl_serialize(VM& vm, Proto* p, const char* path, bool plain, bool strip) {
   (void)vm;
   Writer w;
   w.b.push_back('P'); w.b.push_back('y'); w.b.push_back('L'); w.b.push_back(0);
   w.w32(plain ? 2 : 3);  // 版本：2=明文（调试），3=M6 加密（默认）
   size_t body_off = w.b.size();  // body 起点（proto 流）
-  ser_proto(w, p);
+  ser_proto(w, p, strip);
   std::vector<uint8_t> out;
   out.insert(out.end(), w.b.begin(), w.b.begin() + body_off);  // 头部直拷
   if (plain) {

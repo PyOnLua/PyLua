@@ -1,0 +1,24 @@
+zero one-or-two one-or-two str-x minus5 none
+list-12
+head1 rest=[3, 4]
+head1 rest=[2, 3]
+pair 7,8
+map-k0
+map2 5
+other other
+1
+42
+lt ge noseq noseq
+red not
+origin on-y at 5 on-x at 3 (1,2) not a point
+nested 3 9
+subject-evals: 1
+('small:5', 5)
+('big', 500)
+42
+empty-list
+empty-tuple
+empty-dict
+one-tuple 9
+[1, 3, 'abcd']
+inline other

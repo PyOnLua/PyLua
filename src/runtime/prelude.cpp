@@ -314,6 +314,651 @@ static const char* COLLECTIONS_SRC =
     "    ns = {'__init__': __init__, '__repr__': __repr__, '_fields': tuple(fl), '_asdict': _asdict}\n"
     "    return __create_class__(name, (), ns)\n";
 
+// ============================================================
+// v0.4 脚本库：csv / toml / hashutil
+// 纯文本处理与纯计算——按"非核心功能走语言库"原则以 PyLua 源实现
+// （datetime/os.path 依赖平台时间与文件系统 API，保留 native）。
+// raw string literal（R"PYL(...)PYL"）承载源码：免数百行引号转义。
+// 行为契约：错误消息与 tests/suite/155 冻结期望逐字一致。
+// ============================================================
+
+static const char* CSV_SRC = R"PYL(
+def parse(text):
+    rows = []
+    row = []
+    field = []
+    in_quotes = False
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if in_quotes:
+            if c == '"':
+                if i + 1 < n and text[i + 1] == '"':
+                    field.append('"')
+                    i = i + 2
+                else:
+                    in_quotes = False
+                    i = i + 1
+            else:
+                field.append(c)
+                i = i + 1
+        elif c == '"':
+            in_quotes = True
+            i = i + 1
+        elif c == ',':
+            row.append(''.join(field))
+            field = []
+            i = i + 1
+        elif c == '\n' or c == '\r':
+            if c == '\r' and i + 1 < n and text[i + 1] == '\n':
+                i = i + 1
+            row.append(''.join(field))
+            field = []
+            rows.append(row)
+            row = []
+            i = i + 1
+        else:
+            field.append(c)
+            i = i + 1
+    if field or row:
+        row.append(''.join(field))
+        rows.append(row)
+    return rows
+
+def format(rows):
+    out = []
+    first_row = True
+    for row in rows:
+        if not first_row:
+            out.append('\r\n')
+        first_row = False
+        first_col = True
+        for item in row:
+            if not first_col:
+                out.append(',')
+            first_col = False
+            f = str(item)
+            need_q = False
+            for c in f:
+                if c == ',' or c == '"' or c == '\n' or c == '\r':
+                    need_q = True
+                    break
+            if need_q:
+                out.append('"' + f.replace('"', '""') + '"')
+            else:
+                out.append(f)
+    return ''.join(out)
+)PYL";
+
+static const char* TOML_SRC = R"PYL(
+class _P:
+    def __init__(self, src):
+        self.s = src
+        self.i = 0
+        self.n = len(src)
+    def fail(self, msg):
+        raise ValueError('toml: ' + msg)
+    def ws(self):
+        while self.i < self.n and (self.s[self.i] == ' ' or self.s[self.i] == '\t'):
+            self.i = self.i + 1
+    def comment(self):
+        if self.i < self.n and self.s[self.i] == '#':
+            while self.i < self.n and self.s[self.i] != '\n':
+                self.i = self.i + 1
+    def wsnl(self):
+        while True:
+            self.ws()
+            self.comment()
+            if self.i < self.n and (self.s[self.i] == '\n' or self.s[self.i] == '\r'):
+                self.i = self.i + 1
+                continue
+            break
+    def _bare(self, c):
+        return (c >= '0' and c <= '9') or (c >= 'a' and c <= 'z') or \
+               (c >= 'A' and c <= 'Z') or c == '_' or c == '-'
+    def string(self):
+        q = self.s[self.i]
+        self.i = self.i + 1
+        if q == "'":
+            j = self.i
+            while self.i < self.n and self.s[self.i] != "'":
+                self.i = self.i + 1
+            if self.i >= self.n:
+                self.fail('unterminated literal string')
+            r = self.s[j:self.i]
+            self.i = self.i + 1
+            return r
+        out = []
+        while self.i < self.n and self.s[self.i] != '"':
+            c = self.s[self.i]
+            if c == '\n':
+                self.fail('newline in basic string')
+            if c == '\\':
+                self.i = self.i + 1
+                if self.i >= self.n:
+                    self.fail('bad escape')
+                e = self.s[self.i]
+                if e == 'n':
+                    out.append('\n')
+                elif e == 't':
+                    out.append('\t')
+                elif e == 'r':
+                    out.append('\r')
+                elif e == '"':
+                    out.append('"')
+                elif e == '\\':
+                    out.append('\\')
+                elif e == 'u':
+                    if self.n - self.i < 5:
+                        self.fail('bad \\u')
+                    cp = 0
+                    for k in range(1, 5):
+                        h = self.s[self.i + k]
+                        if h >= '0' and h <= '9':
+                            d = ord(h) - 48
+                        elif h >= 'a' and h <= 'f':
+                            d = ord(h) - 87
+                        elif h >= 'A' and h <= 'F':
+                            d = ord(h) - 55
+                        else:
+                            self.fail('bad \\u')
+                        cp = cp * 16 + d
+                    self.i = self.i + 4
+                    out.append(chr(cp))
+                else:
+                    self.fail('bad escape')
+                self.i = self.i + 1
+            else:
+                out.append(c)
+                self.i = self.i + 1
+        if self.i >= self.n:
+            self.fail('unterminated string')
+        self.i = self.i + 1
+        return ''.join(out)
+    def key_part(self):
+        if self.i < self.n and (self.s[self.i] == '"' or self.s[self.i] == "'"):
+            return self.string()
+        j = self.i
+        while self.i < self.n and self._bare(self.s[self.i]):
+            self.i = self.i + 1
+        if j == self.i:
+            self.fail('expected key')
+        return self.s[j:self.i]
+    def value(self):
+        self.ws()
+        if self.i >= self.n:
+            self.fail('expected value')
+        c = self.s[self.i]
+        if c == '"' or c == "'":
+            return self.string()
+        if c == '[':
+            return self.array()
+        if c == '{':
+            return self.inline()
+        if c == 't' and self.n - self.i >= 4 and self.s[self.i:self.i + 4] == 'true':
+            self.i = self.i + 4
+            return True
+        if c == 'f' and self.n - self.i >= 5 and self.s[self.i:self.i + 5] == 'false':
+            self.i = self.i + 5
+            return False
+        return self.number()
+    def _digits(self):
+        got = False
+        while self.i < self.n:
+            c = self.s[self.i]
+            if (c >= '0' and c <= '9') or c == '_':
+                self.i = self.i + 1
+                got = True
+            else:
+                break
+        return got
+    def number(self):
+        j = self.i
+        if self.i < self.n and (self.s[self.i] == '+' or self.s[self.i] == '-'):
+            self.i = self.i + 1
+        got = self._digits()
+        isf = False
+        if self.i < self.n and self.s[self.i] == '.':
+            isf = True
+            self.i = self.i + 1
+            if self._digits():
+                got = True
+        if self.i < self.n and (self.s[self.i] == 'e' or self.s[self.i] == 'E'):
+            isf = True
+            self.i = self.i + 1
+            if self.i < self.n and (self.s[self.i] == '+' or self.s[self.i] == '-'):
+                self.i = self.i + 1
+            self._digits()
+        if not got:
+            self.fail('invalid value')
+        if self.i < self.n and self.s[self.i] == '-':
+            self.fail('datetime values not supported')
+        t = self.s[j:self.i].replace('_', '')
+        if t[0] == '+':
+            t = t[1:]
+        if isf:
+            return float(t)
+        return int(t)
+    def array(self):
+        self.i = self.i + 1
+        l = []
+        self.wsnl()
+        if self.i < self.n and self.s[self.i] == ']':
+            self.i = self.i + 1
+            return l
+        while True:
+            l.append(self.value())
+            self.wsnl()
+            if self.i < self.n and self.s[self.i] == ',':
+                self.i = self.i + 1
+                self.wsnl()
+                if self.i < self.n and self.s[self.i] == ']':
+                    break
+                continue
+            break
+        if self.i >= self.n or self.s[self.i] != ']':
+            self.fail("expected ']'")
+        self.i = self.i + 1
+        return l
+    def inline(self):
+        self.i = self.i + 1
+        d = {}
+        self.ws()
+        if self.i < self.n and self.s[self.i] == '}':
+            self.i = self.i + 1
+            return d
+        while True:
+            self.entry(d)
+            self.ws()
+            if self.i < self.n and self.s[self.i] == ',':
+                self.i = self.i + 1
+                self.ws()
+                continue
+            break
+        if self.i >= self.n or self.s[self.i] != '}':
+            self.fail("expected '}'")
+        self.i = self.i + 1
+        return d
+    def entry(self, d):
+        keys = [self.key_part()]
+        self.ws()
+        while self.i < self.n and self.s[self.i] == '.':
+            self.i = self.i + 1
+            self.ws()
+            keys.append(self.key_part())
+            self.ws()
+        if self.i >= self.n or self.s[self.i] != '=':
+            self.fail("expected '='")
+        self.i = self.i + 1
+        v = self.value()
+        t = d
+        for k in keys[:-1]:
+            sub = t.get(k)
+            if not isinstance(sub, dict):
+                sub = {}
+                t[k] = sub
+            t = sub
+        last = keys[-1]
+        if last in t:
+            self.fail('duplicate key')
+        t[last] = v
+    def parse(self):
+        root = {}
+        cur = root
+        while True:
+            self.ws()
+            self.comment()
+            while self.i < self.n and (self.s[self.i] == '\n' or self.s[self.i] == '\r'):
+                self.i = self.i + 1
+            if self.i >= self.n:
+                break
+            if self.s[self.i] == '[':
+                arr = False
+                self.i = self.i + 1
+                if self.i < self.n and self.s[self.i] == '[':
+                    arr = True
+                    self.i = self.i + 1
+                self.ws()
+                path = [self.key_part()]
+                self.ws()
+                while self.i < self.n and self.s[self.i] == '.':
+                    self.i = self.i + 1
+                    self.ws()
+                    path.append(self.key_part())
+                    self.ws()
+                if self.i >= self.n or self.s[self.i] != ']':
+                    self.fail("expected ']'")
+                self.i = self.i + 1
+                if arr:
+                    if self.i >= self.n or self.s[self.i] != ']':
+                        self.fail("expected ']]'")
+                    self.i = self.i + 1
+                t = root
+                for k in path[:-1]:
+                    sub = t.get(k)
+                    if not isinstance(sub, dict):
+                        sub = {}
+                        t[k] = sub
+                    t = sub
+                last = path[-1]
+                leaf = t.get(last)
+                if arr:
+                    if leaf is None:
+                        arrl = []
+                        t[last] = arrl
+                    elif isinstance(leaf, list):
+                        arrl = leaf
+                    else:
+                        self.fail('conflicting table definition')
+                    cur = {}
+                    arrl.append(cur)
+                else:
+                    if leaf is not None:
+                        self.fail('duplicate table definition')
+                    cur = {}
+                    t[last] = cur
+            else:
+                self.entry(cur)
+                self.ws()
+                self.comment()
+        return root
+
+def _enc_str(s):
+    out = ['"']
+    for c in s:
+        if c == '"':
+            out.append('\\"')
+        elif c == '\\':
+            out.append('\\\\')
+        elif c == '\n':
+            out.append('\\n')
+        elif c == '\t':
+            out.append('\\t')
+        elif c == '\r':
+            out.append('\\r')
+        else:
+            out.append(c)
+    out.append('"')
+    return ''.join(out)
+
+def _enc_key(k):
+    bare = len(k) > 0
+    for c in k:
+        if not ((c >= '0' and c <= '9') or (c >= 'a' and c <= 'z') or \
+                (c >= 'A' and c <= 'Z') or c == '_' or c == '-'):
+            bare = False
+            break
+    if bare:
+        return k
+    return _enc_str(k)
+
+def _enc_val(v, depth):
+    if depth > 32:
+        raise ValueError('toml: too deep')
+    if v is None:
+        raise ValueError('toml: cannot dump None')
+    if v is True:
+        return 'true'
+    if v is False:
+        return 'false'
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        return str(v)
+    if isinstance(v, str):
+        return _enc_str(v)
+    if isinstance(v, list):
+        parts = []
+        for x in v:
+            parts.append(_enc_val(x, depth + 1))
+        return '[' + ', '.join(parts) + ']'
+    if isinstance(v, dict):
+        parts = []
+        for k in v:
+            if not isinstance(k, str):
+                raise ValueError('toml: keys must be str')
+            parts.append(_enc_key(k) + ' = ' + _enc_val(v[k], depth + 1))
+        return '{' + ', '.join(parts) + '}'
+    raise ValueError("toml: unsupported value '" + type(v).__name__ + "'")
+
+def _is_table_array(v):
+    if not isinstance(v, list) or len(v) == 0:
+        return False
+    for x in v:
+        if not isinstance(x, dict):
+            return False
+    return True
+
+def _dump_table(d, out, path, depth):
+    if depth > 32:
+        raise ValueError('toml: too deep')
+    for k in d:
+        if not isinstance(k, str):
+            raise ValueError('toml: keys must be str')
+        v = d[k]
+        if isinstance(v, dict) or _is_table_array(v):
+            continue
+        out.append(_enc_key(k) + ' = ' + _enc_val(v, 0) + '\n')
+    for k in d:
+        v = d[k]
+        if isinstance(v, dict):
+            path.append(_enc_key(k))
+            out.append('\n[' + '.'.join(path) + ']\n')
+            _dump_table(v, out, path, depth + 1)
+            path.pop()
+        elif _is_table_array(v):
+            path.append(_enc_key(k))
+            for t in v:
+                out.append('\n[[' + '.'.join(path) + ']]\n')
+                _dump_table(t, out, path, depth + 1)
+            path.pop()
+
+def loads(s):
+    return _P(str(s)).parse()
+
+def loads_file(path):
+    fp = open(path, 'r')
+    try:
+        return loads(fp.read())
+    finally:
+        fp.close()
+
+def dumps(d):
+    if not isinstance(d, dict):
+        raise TypeError('dumps expects dict')
+    out = []
+    _dump_table(d, out, [], 0)
+    r = ''.join(out)
+    if r and r[-1] == '\n':
+        r = r[:-1]
+    return r
+)PYL";
+
+static const char* HASHUTIL_SRC = R"PYL(
+_B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+
+# 字符串 → UTF-8 字节序列（PyLua str 为字符级语义：len/下标/迭代均按字符；
+# 哈希/编码按 UTF-8 字节流——与 CPython bytes(s, 'utf-8') 对齐）
+def _utf8bytes(s):
+    out = []
+    for ch in s:
+        c = ord(ch)
+        if c < 0x80:
+            out.append(c)
+        elif c < 0x800:
+            out.append(0xC0 | (c >> 6))
+            out.append(0x80 | (c & 0x3F))
+        elif c < 0x10000:
+            out.append(0xE0 | (c >> 12))
+            out.append(0x80 | ((c >> 6) & 0x3F))
+            out.append(0x80 | (c & 0x3F))
+        else:
+            out.append(0xF0 | (c >> 18))
+            out.append(0x80 | ((c >> 12) & 0x3F))
+            out.append(0x80 | ((c >> 6) & 0x3F))
+            out.append(0x80 | (c & 0x3F))
+    return out
+
+def b64encode(s):
+    b = _utf8bytes(str(s))
+    out = []
+    n = len(b)
+    i = 0
+    while i + 3 <= n:
+        v = (b[i] << 16) | (b[i + 1] << 8) | b[i + 2]
+        out.append(_B64[(v >> 18) & 63])
+        out.append(_B64[(v >> 12) & 63])
+        out.append(_B64[(v >> 6) & 63])
+        out.append(_B64[v & 63])
+        i = i + 3
+    if n - i == 1:
+        v = b[i] << 16
+        out.append(_B64[(v >> 18) & 63])
+        out.append(_B64[(v >> 12) & 63])
+        out.append('==')
+    elif n - i == 2:
+        v = (b[i] << 16) | (b[i + 1] << 8)
+        out.append(_B64[(v >> 18) & 63])
+        out.append(_B64[(v >> 12) & 63])
+        out.append(_B64[(v >> 6) & 63])
+        out.append('=')
+    return ''.join(out)
+
+def b64decode(s):
+    s = str(s)
+    n = len(s)
+    while n > 0 and s[n - 1] == '=':
+        n = n - 1
+    out = []
+    acc = 0
+    bits = 0
+    for i in range(n):
+        c = s[i]
+        if c >= 'A' and c <= 'Z':
+            d = ord(c) - 65
+        elif c >= 'a' and c <= 'z':
+            d = ord(c) - 71
+        elif c >= '0' and c <= '9':
+            d = ord(c) + 4
+        elif c == '+':
+            d = 62
+        elif c == '/':
+            d = 63
+        elif c == '\n' or c == '\r' or c == ' ':
+            continue
+        else:
+            raise ValueError('b64decode: invalid character')
+        acc = (acc << 6) | d
+        bits = bits + 6
+        if bits >= 8:
+            bits = bits - 8
+            out.append(chr((acc >> bits) & 0xFF))
+    return ''.join(out)
+
+def _make_crc_table():
+    t = []
+    for i in range(256):
+        c = i
+        for _ in range(8):
+            if c & 1:
+                c = (c >> 1) ^ 0xEDB88320
+            else:
+                c = c >> 1
+        t.append(c)
+    return t
+
+_CRC_TABLE = _make_crc_table()
+
+def crc32(s):
+    b = _utf8bytes(str(s))
+    c = 0xFFFFFFFF
+    for x in b:
+        c = _CRC_TABLE[(c ^ x) & 0xFF] ^ (c >> 8)
+    return c ^ 0xFFFFFFFF
+
+_SHA_K = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
+          0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+          0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+          0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+          0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+          0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+          0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+          0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+          0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+          0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+          0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]
+
+def _rotr32(x, n):
+    return ((x >> n) | (x << (32 - n))) & 0xFFFFFFFF
+
+def sha256_hex(s):
+    b = _utf8bytes(str(s))
+    n = len(b)
+    bits = n * 8
+    total = n + 1
+    while total % 64 != 56:
+        total = total + 1
+    total = total + 8
+    def byteat(i):
+        if i < n:
+            return b[i]
+        if i == n:
+            return 0x80
+        if i >= total - 8:
+            return (bits >> ((total - 1 - i) * 8)) & 0xFF
+        return 0
+    h = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+         0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+    K = _SHA_K
+    off = 0
+    while off < total:
+        w = [0 for _ in range(64)]
+        for i in range(16):
+            w[i] = (byteat(off + i * 4) << 24) | (byteat(off + i * 4 + 1) << 16) | \
+                   (byteat(off + i * 4 + 2) << 8) | byteat(off + i * 4 + 3)
+        for i in range(16, 64):
+            s0 = _rotr32(w[i - 15], 7) ^ _rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3)
+            s1 = _rotr32(w[i - 2], 17) ^ _rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10)
+            w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & 0xFFFFFFFF
+        a = h[0]
+        b2 = h[1]
+        c = h[2]
+        d = h[3]
+        e = h[4]
+        f = h[5]
+        g = h[6]
+        hh = h[7]
+        for i in range(64):
+            S1 = _rotr32(e, 6) ^ _rotr32(e, 11) ^ _rotr32(e, 25)
+            ch = (e & f) ^ ((~e) & g)
+            t1 = (hh + S1 + ch + K[i] + w[i]) & 0xFFFFFFFF
+            S0 = _rotr32(a, 2) ^ _rotr32(a, 13) ^ _rotr32(a, 22)
+            maj = (a & b2) ^ (a & c) ^ (b2 & c)
+            t2 = S0 + maj
+            hh = g
+            g = f
+            f = e
+            e = (d + t1) & 0xFFFFFFFF
+            d = c
+            c = b2
+            b2 = a
+            a = (t1 + t2) & 0xFFFFFFFF
+        h[0] = (h[0] + a) & 0xFFFFFFFF
+        h[1] = (h[1] + b2) & 0xFFFFFFFF
+        h[2] = (h[2] + c) & 0xFFFFFFFF
+        h[3] = (h[3] + d) & 0xFFFFFFFF
+        h[4] = (h[4] + e) & 0xFFFFFFFF
+        h[5] = (h[5] + f) & 0xFFFFFFFF
+        h[6] = (h[6] + g) & 0xFFFFFFFF
+        h[7] = (h[7] + hh) & 0xFFFFFFFF
+        off = off + 64
+    out = []
+    for x in h:
+        out.append('%08x' % x)
+    return ''.join(out)
+)PYL";
+
 // 以独立模块 env 编译执行内嵌源码；产物注册进 vm.modules（import 直接命中）
 static void run_script_module(VM& vm, const char* name, const char* src) {
   Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
@@ -349,6 +994,9 @@ void rt_run_script_modules(VM& vm) {
   run_script_module(vm, "itertools", ITERTOOLS_SRC);
   run_script_module(vm, "functools", FUNCTOOLS_SRC);
   run_script_module(vm, "collections", COLLECTIONS_SRC);
+  run_script_module(vm, "csv", CSV_SRC);          // v0.4：纯文本/纯计算走脚本库
+  run_script_module(vm, "toml", TOML_SRC);
+  run_script_module(vm, "hashutil", HASHUTIL_SRC);
   // reduce 为 native（性能 + 语义精确）：注入 functools 模块
   {
     Value mv;

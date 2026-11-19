@@ -34,6 +34,23 @@ const char* op_name(Op op) { return op < OP_COUNT ? opnames[op] : "?"; }
 // ============================================================
 // 错误通道
 // ============================================================
+// 诊断：1 基第 line 行提取（去 \r\n；超长截断到 outcap-1）
+bool pyl_diag_extract_line(const char* buf, uint32_t len, uint32_t line,
+                           char* out, uint32_t outcap) {
+  if (!buf || line == 0 || outcap == 0) return false;
+  uint32_t cur = 1, i = 0;
+  while (i < len && cur < line)
+    if (buf[i++] == '\n') cur++;
+  if (cur != line) return false;
+  uint32_t w = 0;
+  while (i < len && buf[i] != '\n' && buf[i] != '\r') {
+    if (w + 1 < outcap) out[w++] = buf[i];
+    i++;
+  }
+  out[w] = 0;
+  return true;
+}
+
 // ---------------- 内联缓存（技术方案 §5.3）----------------
 // 侧表懒分配（Proto.ics，长 ncode）；val 是 GC 引用：写入走 barrier，遍历在 gc.cpp T_PROTO
 static ICSlot* ics_at(VM& vm, Proto* p, uint32_t pcidx) {
@@ -812,6 +829,7 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw) {
 // ============================================================
 static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** base_io,
                         Proto** proto_io, Instruction** pc_io) {
+  bool tb_echoed = false;  // 仅最内帧回显源码行（错误点）
   for (;;) {
     CallInfo* ci = vm.co->ci;
     if (ci == entry_ci) return false;  // 本层 execute 责任边界
@@ -834,9 +852,43 @@ static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** ba
       }
       if (vm.tb.len < 32000 && p->lines) {
         uint32_t line = fault < p->ncode ? p->lines[fault] : 0;
+        uint32_t col = (p->cols && fault < p->ncode) ? p->cols[fault] : 0;
         const char* where = p->name ? p->name->data : "<module>";
-        vm.tb.printfmt(vm, "  File \"%s\", line %u, in %s\n",
-                       p->source ? p->source->data : "?", line, where);
+        if (line == 0)  // --strip 脱敏产物
+          vm.tb.printfmt(vm, "  File \"%s\", line ?, in %s\n",
+                         p->source ? p->source->data : "?", where);
+        else if (col)
+          vm.tb.printfmt(vm, "  File \"%s\", line %u, col %u, in %s\n",
+                         p->source ? p->source->data : "?", line, col, where);
+        else
+          vm.tb.printfmt(vm, "  File \"%s\", line %u, in %s\n",
+                         p->source ? p->source->data : "?", line, where);
+        // 首帧（错误点）源码回显 + 脱字符：chunkname 为可读文件时；
+        // .plc/strip 无有效行号或文件不可读则静默跳过。缓存按路径复用（同文件免重复 IO）
+        if (!tb_echoed && line > 0 && p->source) {
+          tb_echoed = true;
+          if (!vm.diag_cache_buf ||
+              !vm.diag_cache_path || !str_eq(vm.diag_cache_path, p->source)) {
+            if (vm.diag_cache_buf) { free(vm.diag_cache_buf); vm.diag_cache_buf = nullptr; }
+            vm.diag_cache_len = 0;
+            vm.diag_cache_buf = pyl_read_file(p->source->data, &vm.diag_cache_len);
+            vm.diag_cache_path = p->source;
+          }
+          char lbuf[220];
+          if (vm.diag_cache_buf &&
+              pyl_diag_extract_line(vm.diag_cache_buf, vm.diag_cache_len, line, lbuf, sizeof(lbuf))) {
+            uint32_t ll = (uint32_t)strlen(lbuf);
+            vm.tb.put(vm, "    ", 4);
+            vm.tb.put(vm, lbuf, ll);
+            vm.tb.putc1(vm, '\n');
+            if (col > 0) {  // .plc/strip 无列号：只回显源码行，不打脱字符（避免误导性 ^ 落第 1 列）
+              vm.tb.put(vm, "    ", 4);
+              for (uint32_t q = 1; q < col && q < 200; q++) vm.tb.putc1(vm, ' ');
+              vm.tb.putc1(vm, '^');
+              vm.tb.putc1(vm, '\n');
+            }
+          }
+        }
       }
     }
     close_upvals_from(vm, ci->base);

@@ -46,11 +46,19 @@ enum NK : uint8_t {
   NK_Del,                                  // a=target
   NK_Pair,                                 // dict 字面量键值对 a=k b=v
   NK_ArgDef,                               // 参数定义：str=name; b=默认值(可null); flags bit0 vararg bit1 kwarg
+  // 模式匹配（v0.4；match/case 为软关键字——lexer 仍出 NAME，parser 语境判定）
+  NK_Match,                                // a=主体(求值一次)；kids=NK_Case
+  NK_Case,                                 // a=模式 b=守卫(可null) kids=体
+  NK_PatOr,                                // p1|p2：kids=备选模式（主体绑定仅最后位置模式）
+  NK_PatSeq,                               // 序列 [p,*rest]：kids=元素（星号元素 NK_Name.star）
+  NK_PatMap,                               // 映射 {"k":p}：names=字面量键 kids=值模式（部分匹配）
+  NK_ClassPat,                             // 类模式 Point(x=0)：a=类名(点分)；names=属性 kids=模式
 };
 
 struct Node {
   NK kind;
   uint32_t line = 0;
+  uint16_t col = 0;    // 起始列（诊断链路：Node→FnState.cur_col→Proto.cols，v0.4）
   int op = 0;          // Pop id / 增强赋值 op / BoolOp 关键字
   int64_t ival = 0;
   double dval = 0;
