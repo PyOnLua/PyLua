@@ -32,10 +32,11 @@ static bool bm_has(const Bitmap& b, uint8_t c) { return (b[c >> 3] >> (c & 7)) &
 
 // ---------------- AST ----------------
 struct RNode {
-  enum K : uint8_t { CHAR, CLASS, ANY, SEQ, ALT, GROUP, REPEAT, BOL, EOL, BOI, EOI, WB, NWB } k;
-  uint32_t a = 0;                       // CHAR: 字节；GROUP: 组号
+  enum K : uint8_t { CHAR, CLASS, ANY, SEQ, ALT, GROUP, REPEAT, BOL, EOL, BOI, EOI, WB, NWB,
+                     BACKREF, LOOK } k;
+  uint32_t a = 0;                       // CHAR: 字节；GROUP/BACKREF: 组号；LOOK: 种类位（1负向 2后顾）
   Bitmap bm{};                          // CLASS
-  std::vector<RNode> kids;              // SEQ: 串联；ALT: 分支；GROUP/REPEAT: 单子
+  std::vector<RNode> kids;              // SEQ: 串联；ALT: 分支；GROUP/REPEAT/LOOK: 单子
   uint32_t mn = 0, mx = 0xFFFFFFFFu;    // REPEAT
   bool lazy = false;
   RNode() = default;
@@ -46,32 +47,100 @@ struct RegexProg {
   std::vector<uint8_t> code_op;
   std::vector<uint32_t> code_x, code_y;
   std::vector<Bitmap> classes;
+  std::vector<RegexProg> subs;          // 前后顾子程序（共享组编号空间与 caps）
+  std::vector<std::pair<std::string, uint32_t>> names;  // 命名组 名→组号
   uint32_t ngroups = 0;
   uint32_t flags = 0;
 };
 
 enum ROp : uint8_t {
   R_CHAR, R_CLASS, R_ANY, R_SPLIT, R_JMP, R_SAVE,
-  R_BOL, R_EOL, R_BOI, R_EOI, R_WB, R_NWB, R_MATCH,
+  R_BOL, R_EOL, R_BOI, R_EOI, R_WB, R_NWB,
+  R_BACKREF, R_LOOK, R_ANYALL, R_MATCH,
 };
 
 // ---------------- 解析 ----------------
+// 内联标志预扫描：(?ims) 为全局，须位于模式开头（CPython 3.12 语义；
+// 连续多个全局组允许）。跳过字符类与转义。作用域 (?ims:…) 不在此处理。
+static uint32_t prescan_inline_flags(const char* p, uint32_t n, uint32_t base,
+                                     bool* err, std::string* errmsg) {
+  uint32_t f = base;
+  uint32_t i = 0;
+  bool at_start = true;  // 迄今仅出现全局标志组
+  while (i < n) {
+    char c = p[i];
+    if (c == '\\') { i += 2; at_start = false; continue; }
+    if (c == '[') {  // 跳过字符类
+      i++;
+      if (i < n && p[i] == '^') i++;
+      if (i < n && p[i] == ']') i++;
+      while (i < n && p[i] != ']') { if (p[i] == '\\') i++; i++; }
+      i++;
+      at_start = false;
+      continue;
+    }
+    if (c == '(' && i + 2 < n && p[i + 1] == '?') {
+      uint32_t j = i + 2;
+      uint32_t lf = 0;
+      bool any = false;
+      while (j < n && (p[j] == 'i' || p[j] == 'm' || p[j] == 's')) {
+        lf |= p[j] == 'i' ? RE_I : p[j] == 'm' ? RE_M : RE_S;
+        any = true;
+        j++;
+      }
+      if (any && j < n && p[j] == ')') {
+        if (!at_start) {
+          *err = true;
+          *errmsg = "global flags not at the start of the expression";
+          return f;
+        }
+        f |= lf;
+        i = j + 1;
+        continue;  // 连续全局组仍视为开头
+      }
+      at_start = false;
+      i++;
+      continue;
+    }
+    at_start = false;
+    i++;
+  }
+  return f;
+}
+
 struct RParser {
   const char* p;
   uint32_t n, pos = 0;
   uint32_t ngroups = 0;
-  uint32_t flags;
+  uint32_t flags;        // 外部 flags 参数
+  uint32_t cur_flags;    // 当前作用域生效 flags（全局内联并入；(?i:...) 压栈切换）
   bool ok = true;
   std::string err;
+  std::vector<std::pair<std::string, uint32_t>> names;  // 命名组
   Bitmap pre_d{}, pre_w{}, pre_s{};
 
   RParser(const char* pat, uint32_t len, uint32_t fl) : p(pat), n(len), flags(fl) {
+    bool ps_err = false;
+    std::string ps_msg;
+    cur_flags = prescan_inline_flags(pat, len, fl, &ps_err, &ps_msg);
+    if (ps_err) { ok = false; err = ps_msg; }
     for (int c = '0'; c <= '9'; c++) bm_add(pre_d, (uint8_t)c);
     for (int c = 0; c < 256; c++)
       if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')
         bm_add(pre_w, (uint8_t)c);
     bm_add(pre_s, ' '); bm_add(pre_s, '\t'); bm_add(pre_s, '\n');
     bm_add(pre_s, '\r'); bm_add(pre_s, '\f'); bm_add(pre_s, '\v');
+  }
+
+  // 作用域 flags 下 CHAR 的 ASCII 折叠（解析期烘焙，发射器不再折）
+  void fold_char_node(RNode& nd) {
+    if (!(cur_flags & RE_I)) return;
+    Bitmap bm{};
+    bm_add(bm, (uint8_t)nd.a);
+    bm_add(bm, (uint8_t)tolower((unsigned char)nd.a));
+    bm_add(bm, (uint8_t)toupper((unsigned char)nd.a));
+    nd.k = RNode::CLASS;
+    nd.bm = bm;
   }
 
   bool fail(const std::string& m) {
@@ -119,13 +188,14 @@ struct RParser {
 
   static bool node_consumes(const RNode& nd) {  // 量词作用对象须可能消费输入
     switch (nd.k) {
-      case RNode::CHAR: case RNode::CLASS: case RNode::ANY: return true;
+      case RNode::CHAR: case RNode::CLASS: case RNode::ANY:
+      case RNode::BACKREF: return true;  // 反向引用消费（组参与时）
       case RNode::SEQ: case RNode::ALT:
         for (auto& k : nd.kids) if (node_consumes(k)) return true;
         return false;
       case RNode::GROUP: return !nd.kids.empty() && node_consumes(nd.kids[0]);
       case RNode::REPEAT: return nd.mx != 0;
-      default: return false;
+      default: return false;  // 锚点/前后顾零宽（量词作用其上按不支持报错）
     }
   }
 
@@ -180,33 +250,135 @@ struct RParser {
     int c = peekc();
     if (c == '(') {
       pos++;
-      bool capture = true;
-      if (peekc() == '?' && peekc(1) == ':') { pos += 2; capture = false; }
-      uint32_t gidx = 0;
-      if (capture) gidx = ++ngroups;
-      RNode body(RNode::SEQ);
-      if (!alt(body)) return false;
-      if (!eat(')')) return fail("missing ), unterminated subpattern");
-      if (capture) {
-        out.k = RNode::GROUP;
-        out.a = gidx;
-        out.kids.push_back(std::move(body));
-      } else {
-        out = std::move(body);
+      int c1 = peekc();
+      if (c1 == '?') {
+        int c2 = peekc(1);
+        // (?:...) 非捕获
+        if (c2 == ':') { pos += 2; return group_body(out, 0, false); }
+        // (?=…) (?!…) 前瞻
+        if (c2 == '=' || c2 == '!') {
+          pos += 2;
+          return look_body(out, c2 == '!' ? 1 : 0);
+        }
+        // (?<=…) (?<!…) 后顾
+        if (c2 == '<' && (peekc(2) == '=' || peekc(2) == '!')) {
+          pos += 3;
+          return look_body(out, peekc(-1) == '!' ? 3 : 2);
+        }
+        // (?P<name>…) / (?P=name)
+        if (c2 == 'P') {
+          int c3 = peekc(2);
+          if (c3 == '<') {
+            pos += 3;
+            return named_group(out);
+          }
+          if (c3 == '=') {
+            pos += 3;
+            return named_backref(out);
+          }
+          return fail("unknown extension ?P…");
+        }
+        // (?ims:…) 作用域标志 / (?ims) 全局内联（预扫描已并入，此处跳过）
+        {
+          uint32_t save = pos;
+          pos += 1;  // 消费 '?'（'(' 已由外层消费）
+          uint32_t lf = 0;
+          bool anyf = false;
+          while (peekc() == 'i' || peekc() == 'm' || peekc() == 's') {
+            int fc = p[pos++];
+            lf |= fc == 'i' ? RE_I : fc == 'm' ? RE_M : RE_S;
+            anyf = true;
+          }
+          if (anyf && peekc() == ':') {  // 作用域：压栈
+            pos++;
+            uint32_t saved = cur_flags;
+            cur_flags |= lf;
+            bool r = group_body(out, 0, false);
+            cur_flags = saved;
+            return r;
+          }
+          if (anyf && peekc() == ')') {  // 全局：零宽真（flags 已预扫描并入）
+            pos++;
+            out.k = RNode::SEQ;  // 空序列 = 恒真零宽
+            return true;
+          }
+          pos = save;  // 非标志形式，回退按错误处理
+          return fail("unknown extension (?…");
+        }
       }
-      return true;
+      return group_body(out, ++ngroups, true);  // 普通捕获组
     }
     if (c == '[') { pos++; return parse_class(out); }
-    if (c == '.') { pos++; out.k = RNode::ANY; return true; }
-    if (c == '^') { pos++; out.k = (flags & RE_M) ? RNode::BOL : RNode::BOI; return true; }
-    if (c == '$') { pos++; out.k = (flags & RE_M) ? RNode::EOL : RNode::EOI; return true; }
+    if (c == '.') {
+      pos++;
+      out.k = (cur_flags & RE_S) ? RNode::ANY : RNode::ANY;  // DOTALL 在发射器按 flags 分流
+      out.a = (cur_flags & RE_S) ? 1 : 0;
+      return true;
+    }
+    if (c == '^') { pos++; out.k = (cur_flags & RE_M) ? RNode::BOL : RNode::BOI; return true; }
+    if (c == '$') { pos++; out.k = (cur_flags & RE_M) ? RNode::EOL : RNode::EOI; return true; }
     if (c == '\\') { pos++; return parse_escape(out, false); }
     if (c == '*' || c == '+' || c == '?')
       return fail(std::string("nothing to repeat at '") + (char)c + "'");
     pos++;
     out.k = RNode::CHAR;
     out.a = (uint32_t)c;
+    fold_char_node(out);  // I 作用域下烘焙为三形类
     return true;
+  }
+
+  // 组体（gidx=0 为非捕获）；')' 由调用方已消费 "(?" 形式后在此收尾
+  bool group_body(RNode& out, uint32_t gidx, bool capture) {
+    RNode body(RNode::SEQ);
+    if (!alt(body)) return false;
+    if (!eat(')')) return fail("missing ), unterminated subpattern");
+    if (capture) {
+      out.k = RNode::GROUP;
+      out.a = gidx;
+      out.kids.push_back(std::move(body));
+    } else {
+      out = std::move(body);
+    }
+    return true;
+  }
+
+  // 前后顾体：kind 0(?=) 1(?!) 2(?<=) 3(?<!)（"(?" 前缀已消费至种类符后）
+  bool look_body(RNode& out, uint32_t kind) {
+    RNode body(RNode::SEQ);
+    if (!alt(body)) return false;
+    if (!eat(')')) return fail("missing ), unterminated subpattern");
+    out.k = RNode::LOOK;
+    out.a = kind;
+    out.kids.push_back(std::move(body));
+    return true;
+  }
+
+  bool named_group(RNode& out) {  // "(?P<" 已消费
+    std::string name;
+    while (peekc() != '>' && peekc() != -1) name.push_back((char)p[pos++]);
+    if (!eat('>') || name.empty())
+      return fail("bad character in group name");
+    for (char ch : name)
+      if (!(isalnum((unsigned char)ch) || ch == '_'))
+        return fail("bad character in group name");
+    for (auto& np : names)
+      if (np.first == name) return fail("redefinition of group name '" + name + "'");
+    uint32_t gidx = ++ngroups;
+    names.push_back({name, gidx});
+    return group_body(out, gidx, true);
+  }
+
+  bool named_backref(RNode& out) {  // "(?P=" 已消费
+    std::string name;
+    while (peekc() != ')' && peekc() != -1) name.push_back((char)p[pos++]);
+    if (!eat(')') || name.empty()) return fail("bad group name in (?P=…)");
+    for (auto& np : names)
+      if (np.first == name) {
+        out.k = RNode::BACKREF;
+        out.a = np.second;
+        return true;
+      }
+    return fail("unknown group name '" + name + "'");
   }
 
   bool parse_escape(RNode& out, bool in_class) {
@@ -245,6 +417,15 @@ struct RParser {
       case 'f': out.k = RNode::CHAR; out.a = '\f'; return true;
       case 'v': out.k = RNode::CHAR; out.a = '\v'; return true;
       case '0': out.k = RNode::CHAR; out.a = 0; return true;
+      case '1': case '2': case '3': case '4':
+      case '5': case '6': case '7': case '8': case '9': {
+        if (in_class) return fail("backreference not allowed in character set");
+        uint32_t g = (uint32_t)(e - '0');
+        if (g > ngroups) return fail("invalid group reference");  // 仅可引用已定义组（CPython 同）
+        out.k = RNode::BACKREF;
+        out.a = g;
+        return true;
+      }
       case 'x': {
         int h1 = hexval(peekc()), h2 = hexval(peekc(1));
         if (h1 < 0 || h2 < 0) return fail("invalid \\x escape");
@@ -323,7 +504,7 @@ struct RParser {
       }
     }
     if (!any) return fail("empty character set");
-    if (flags & RE_I) {
+    if (cur_flags & RE_I) {  // 作用域 I：类位图折叠（解析期烘焙）
       Bitmap fb = bm;
       for (int c = 0; c < 128; c++)
         if (bm_has(bm, (uint8_t)c)) {
@@ -356,24 +537,30 @@ struct REmitter {
   }
   void node(const RNode& nd) {
     switch (nd.k) {
-      case RNode::CHAR: {
-        if (prog.flags & RE_I) {  // 不敏感 → 三形位图
-          Bitmap bm{};
-          bm_add(bm, (uint8_t)nd.a);
-          bm_add(bm, (uint8_t)tolower((unsigned char)nd.a));
-          bm_add(bm, (uint8_t)toupper((unsigned char)nd.a));
-          prog.classes.push_back(bm);
-          emit(R_CLASS, (uint32_t)prog.classes.size() - 1);
-        } else {
-          emit(R_CHAR, nd.a);
-        }
+      case RNode::CHAR:  // I 折叠已在解析期烘焙为 CLASS
+        emit(R_CHAR, nd.a);
         return;
-      }
       case RNode::CLASS:
         prog.classes.push_back(nd.bm);
         emit(R_CLASS, (uint32_t)prog.classes.size() - 1);
         return;
-      case RNode::ANY: emit(R_ANY); return;
+      case RNode::ANY:
+        emit(nd.a ? R_ANYALL : R_ANY);  // a=1: 作用域 DOTALL（解析期判定）
+        return;
+      case RNode::BACKREF:
+        emit(R_BACKREF, nd.a);
+        return;
+      case RNode::LOOK: {  // 前后顾 → 独立子程序（共享组编号/caps）
+        RegexProg sub;
+        sub.flags = prog.flags;
+        sub.ngroups = prog.ngroups;
+        REmitter se(sub);
+        se.node(nd.kids[0]);
+        se.emit(R_MATCH);
+        prog.subs.push_back(std::move(sub));
+        emit(R_LOOK, (uint32_t)prog.subs.size() - 1, nd.a);
+        return;
+      }
       case RNode::BOL: emit(R_BOL); return;
       case RNode::EOL: emit(R_EOL); return;
       case RNode::BOI: emit(R_BOI); return;
@@ -473,9 +660,60 @@ static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {
         pc++; sp++;
         continue;
       case R_ANY:
-        if (sp >= c.n || (!(prog.flags & RE_S) && c.s[sp] == '\n')) { c.depth--; return false; }
+        if (sp >= c.n) { c.depth--; return false; }
+        if (c.s[sp] == '\n') { c.depth--; return false; }  // S 由解析期分流 R_ANYALL
         pc++; sp++;
         continue;
+      case R_ANYALL:
+        if (sp >= c.n) { c.depth--; return false; }
+        pc++; sp++;
+        continue;
+      case R_BACKREF: {
+        int32_t a = c.caps[2 * prog.code_x[pc]], b = c.caps[2 * prog.code_x[pc] + 1];
+        if (a < 0) { c.depth--; return false; }  // 组未参与：失败（CPython 语义）
+        uint32_t len = (uint32_t)(b - a);
+        if (sp + len > c.n || (len > 0 && memcmp(c.s + sp, c.s + a, len) != 0)) {
+          c.depth--;
+          return false;
+        }
+        pc++; sp += len;
+        continue;
+      }
+      case R_LOOK: {
+        // 前后顾：子程序独立执行；正向前顾成功的组捕获保留，失败/负向回滚（CPython 语义）
+        const RegexProg& sub = c.prog->subs[prog.code_x[pc]];
+        bool neg = prog.code_y[pc] & 1, behind = prog.code_y[pc] & 2;
+        uint32_t ncap = 2 * (c.prog->ngroups + 1);
+        int32_t snap[512];
+        for (uint32_t i = 0; i < ncap && i < 512; i++) snap[i] = c.caps[i];
+        bool m = false;
+        RexCtx sc = c;  // 共享 caps/subject；步数预算累计
+        sc.prog = &sub;
+        if (!behind) {
+          sc.steps = c.steps; sc.depth = c.depth;
+          m = rex_exec(sc, 0, sp);
+          c.steps = sc.steps;
+        } else {
+          // 后顾：任意起点尝试，要求子匹配恰在 sp 结束（变宽后顾为本引擎扩展）
+          for (uint32_t st = 0; st <= sp && !m; st++) {
+            int32_t snap2[512];
+            for (uint32_t i = 0; i < ncap && i < 512; i++) snap2[i] = c.caps[i];
+            sc.steps = c.steps; sc.depth = c.depth;
+            if (rex_exec(sc, 0, st) && sc.caps[1] == (int32_t)sp) {
+              m = true;
+              c.steps = sc.steps;
+            } else {
+              for (uint32_t i = 0; i < ncap && i < 512; i++) c.caps[i] = snap2[i];
+              // sc.caps 与 c.caps 同一数组：恢复即同步
+            }
+          }
+        }
+        if (!m || neg)
+          for (uint32_t i = 0; i < ncap && i < 512; i++) c.caps[i] = snap[i];
+        if (m != neg) { pc++; continue; }  // 前顾结果符合预期 → 零宽通过
+        c.depth--;
+        return false;
+      }
       case R_SPLIT:
         if (rex_exec(c, prog.code_x[pc], sp)) { c.depth--; return true; }
         pc = prog.code_y[pc];
@@ -594,6 +832,25 @@ static Str* match_group_str(VM& vm, ReMatch* m, uint32_t g) {
   int32_t a = m->spans[2 * g], b = m->spans[2 * g + 1];
   if (a < 0) return nullptr;
   return pyl_str_new(vm, m->subject->data + a, (uint32_t)(b - a), false);
+}
+
+// 组索引解析：int 直用；str 查命名组表（Pattern.names）
+static bool match_group_index(VM& vm, ReMatch* m, Value v, uint32_t* out) {
+  if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
+    Str* name = (Str*)v_ptr(v);
+    const RegexProg* prog = (const RegexProg*)m->re->prog;
+    for (auto& np : prog->names)
+      if (np.first.size() == name->len && memcmp(np.first.data(), name->data, name->len) == 0) {
+        *out = np.second;
+        return true;
+      }
+    pyl_error(vm, EXC_INDEX, "no such group");
+  }
+  int64_t g;
+  if (!v_as_int64(vm, v, &g) || g < 0 || (uint32_t)g > m->ngrp)
+    pyl_error(vm, EXC_INDEX, "no such group");
+  *out = (uint32_t)g;
+  return true;
 }
 
 // ---------------- re 模块 natives ----------------
@@ -807,26 +1064,37 @@ static Value rm_sub(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value rm_split(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return rn_split(vm, args_base, nargs, nullptr);
 }
+// Pattern.groupindex() → {名: 组号}（方法形——CPython 为属性，见语言规范 §9a）
+static Value rm_groupindex(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  Regex* re = as_regex(vm, MSELF);
+  const RegexProg* prog = (const RegexProg*)re->prog;
+  Dict* d = pyl_new_dict(vm);
+  uint32_t pin = gc_pin(vm, v_ptrv(d));
+  for (auto& np : prog->names) {
+    Str* name = pyl_str_new(vm, np.first.data(), (uint32_t)np.first.size(), true);
+    dict_set(vm, d, v_ptrv(name), pyl_int(vm, (int64_t)np.second));
+    vm.co->stack[pin] = v_ptrv(d);
+  }
+  gc_unpin(vm, pin);
+  return v_ptrv(d);
+}
 
 // ---- Match 方法 ----
 static Value mm_group(VM& vm, uint32_t args_base, int nargs, Dict*) {
   ReMatch* m = as_match(vm, MSELF);
-  if (nargs <= 2) {  // 无索引（=0）或单索引 → 字符串
-    int64_t g = 0;
-    if (nargs == 2 && !v_as_int64(vm, ARG(1), &g))
-      pyl_error(vm, EXC_TYPE, "group index must be int");
-    if (g < 0 || (uint32_t)g > m->ngrp) pyl_error(vm, EXC_INDEX, "no such group");
-    Str* gs = match_group_str(vm, m, (uint32_t)g);
+  if (nargs <= 2) {  // 无索引（=0）或单索引（int/命名）→ 字符串
+    uint32_t g = 0;
+    if (nargs == 2 && !match_group_index(vm, m, ARG(1), &g)) return VAL_NONE;
+    Str* gs = match_group_str(vm, m, g);
     return gs ? v_ptrv(gs) : VAL_NONE;
   }
   // 多索引 → tuple
   List* t = pyl_new_list(vm);
   uint32_t pin = gc_pin(vm, v_ptrv(t));
   for (int i = 1; i < nargs; i++) {
-    int64_t gi;
-    if (!v_as_int64(vm, ARG(i), &gi) || gi < 0 || (uint32_t)gi > m->ngrp)
-      pyl_error(vm, EXC_INDEX, "no such group");
-    Str* gs = match_group_str(vm, m, (uint32_t)gi);
+    uint32_t gi;
+    if (!match_group_index(vm, m, ARG(i), &gi)) return VAL_NONE;
+    Str* gs = match_group_str(vm, m, gi);
     Value gv = gs ? v_ptrv(gs) : VAL_NONE;
     list_push(vm, t, gv);
     vm.co->stack[pin] = v_ptrv(t);
@@ -834,6 +1102,20 @@ static Value mm_group(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Value r = v_ptrv(pyl_new_tuple(vm, t->items, t->size));
   gc_unpin(vm, pin);
   return r;
+}
+static Value mm_groupdict(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  ReMatch* m = as_match(vm, MSELF);
+  const RegexProg* prog = (const RegexProg*)m->re->prog;
+  Dict* d = pyl_new_dict(vm);
+  uint32_t pin = gc_pin(vm, v_ptrv(d));
+  for (auto& np : prog->names) {
+    Str* name = pyl_str_new(vm, np.first.data(), (uint32_t)np.first.size(), true);
+    Str* gs = match_group_str(vm, m, np.second);
+    dict_set(vm, d, v_ptrv(name), gs ? v_ptrv(gs) : VAL_NONE);
+    vm.co->stack[pin] = v_ptrv(d);
+  }
+  gc_unpin(vm, pin);
+  return v_ptrv(d);
 }
 static Value mm_groups(VM& vm, uint32_t args_base, int nargs, Dict*) {
   ReMatch* m = as_match(vm, MSELF);
@@ -911,8 +1193,9 @@ Value re_compile_wrapped(VM& vm, Str* pat, uint32_t flags) {
     pyl_error(vm, EXC_VALUE, "invalid regex: %s", parser.err.c_str());
   }
   RegexProg* prog = new RegexProg();
-  prog->flags = flags;
+  prog->flags = parser.cur_flags;  // 含内联全局标志
   prog->ngroups = parser.ngroups;
+  prog->names = parser.names;
   REmitter em(*prog);
   em.node(ast);
   em.emit(R_MATCH);
@@ -967,7 +1250,9 @@ void rt_register_re(VM& vm) {
   re_method(vm, PK_REGEX, "finditer", rm_finditer);
   re_method(vm, PK_REGEX, "sub", rm_sub);
   re_method(vm, PK_REGEX, "split", rm_split);
+  re_method(vm, PK_REGEX, "groupindex", rm_groupindex);
   re_method(vm, PK_REMATCH, "group", mm_group);
+  re_method(vm, PK_REMATCH, "groupdict", mm_groupdict);
   re_method(vm, PK_REMATCH, "groups", mm_groups);
   re_method(vm, PK_REMATCH, "start", mm_start);
   re_method(vm, PK_REMATCH, "end", mm_end);

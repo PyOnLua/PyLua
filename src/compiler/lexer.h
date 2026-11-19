@@ -40,7 +40,9 @@ enum Pop : uint8_t {
   P_AUG_PLUS, P_AUG_MINUS, P_AUG_STAR, P_AUG_DIV, P_AUG_DSLASH, P_AUG_MOD,
   P_AUG_AND, P_AUG_OR, P_AUG_XOR, P_AUG_SHL, P_AUG_SHR, P_AUG_POW, P_AUG_AT,
   P_BAND, P_BOR, P_BXOR, P_SHL, P_SHR, P_BNOT,
-  P_ARROW  // ->
+  P_ARROW,  // ->
+  P_OPTDOT, // ?.（空安全属性访问，PyLua 扩展）
+  P_QQ      // ??（空值合并，PyLua 扩展）
 };
 
 // 关键字 id

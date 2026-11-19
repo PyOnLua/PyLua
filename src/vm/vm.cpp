@@ -26,6 +26,7 @@ static const char* opnames[OP_COUNT] = {
   "YIELD","RESUMEVAL",
   "NEWSET","SET_INSERT",
   "SETKWDEF",
+  "ISNONE",
 };
 const char* op_name(Op op) { return op < OP_COUNT ? opnames[op] : "?"; }
 
@@ -138,6 +139,41 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
   // "fmt % args"：printf 风格格式化（Python % 运算符）
   if (op == OP_MOD && v_is_ptr(a) && v_ptr(a)->tt == T_STR)
     return v_ptrv(str_percent_format(vm, (Str*)v_ptr(a), b));
+  // dict 视图集合运算（仅 keys/items；values 报错）→ 物化 set 后按 set 运算
+  if ((op == OP_BOR || op == OP_BAND || op == OP_SUB || op == OP_BXOR) &&
+      v_is_ptr(a) && v_ptr(a)->tt == T_DICTVIEW) {
+    DictView* va = (DictView*)v_ptr(a);
+    if (va->kind == 1)
+      pyl_error(vm, EXC_TYPE, "unsupported operand type(s) for %s: 'dict_values'",
+                op == OP_BOR ? "|" : op == OP_BAND ? "&" : op == OP_SUB ? "-" : "^");
+    uint32_t pa = gc_pin(vm, a);
+    uint32_t pb = gc_pin(vm, b);
+    Set* sa = pyl_dictview_as_set(vm, va);
+    vm.co->stack[pa] = v_ptrv(sa);
+    Set* sb = nullptr;
+    if (v_is_ptr(b) && v_ptr(b)->tt == T_SET) {
+      sb = (Set*)v_ptr(b);
+    } else if (v_is_ptr(b) && v_ptr(b)->tt == T_DICTVIEW) {
+      DictView* vb = (DictView*)v_ptr(b);
+      if (vb->kind == 1)
+        pyl_error(vm, EXC_TYPE, "unsupported operand type(s) for %s: 'dict_values'",
+                  op == OP_BOR ? "|" : op == OP_BAND ? "&" : op == OP_SUB ? "-" : "^");
+      sb = pyl_dictview_as_set(vm, vb);
+      vm.co->stack[pb] = v_ptrv(sb);
+    }
+    Value r;
+    if (sb) {
+      r = pyl_arith(vm, op, v_ptrv(sa), v_ptrv(sb));
+    } else {
+      pyl_error(vm, EXC_TYPE, "unsupported operand type(s) for %s: 'dict_keys' and '%s'",
+                op == OP_BOR ? "|" : op == OP_BAND ? "&" : op == OP_SUB ? "-" : "^",
+                pyl_type_name(vm, b));
+      r = VAL_NONE;
+    }
+    gc_unpin(vm, pb);
+    gc_unpin(vm, pa);
+    return r;
+  }
   // 序列语义：str+str / list+list / tuple+tuple / 序列*int
   if (op == OP_ADD && v_is_ptr(a) && v_is_ptr(b) && v_ptr(a)->tt == v_ptr(b)->tt) {
     switch (v_ptr(a)->tt) {
@@ -871,6 +907,7 @@ enter_loop:;
     &&L_YIELD, &&L_RESUMEVAL,
     &&L_NEWSET, &&L_SET_INSERT,
     &&L_SETKWDEF,
+    &&L_ISNONE,
   };
 #endif
 
@@ -1269,6 +1306,7 @@ enter_loop:;
     VM_CASE(SHR) R(i_a(inst)) = pyl_arith(vm, OP_SHR, R(i_b(inst)), R(i_c(inst))); VM_BREAK();
     VM_CASE(BNOT) R(i_a(inst)) = pyl_unary(vm, OP_BNOT, R(i_b(inst))); VM_BREAK();
     VM_CASE(NOT) R(i_a(inst)) = pyl_truthy(vm, R(i_b(inst))) ? VAL_FALSE : VAL_TRUE; VM_BREAK();
+    VM_CASE(ISNONE) R(i_a(inst)) = R(i_b(inst)) == VAL_NONE ? VAL_TRUE : VAL_FALSE; VM_BREAK();
     VM_CASE(LEN) R(i_a(inst)) = pyl_int(vm, (int64_t)pyl_len(vm, R(i_b(inst)))); VM_BREAK();
 
     VM_CASE(CONCAT) {

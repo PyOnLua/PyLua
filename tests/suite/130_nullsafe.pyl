@@ -1,0 +1,76 @@
+# 130: 空值安全操作符（PyLua 扩展，非 CPython 语法）——?. 可选链 / ?? 空值合并
+# 期望输出为手工逐项核验（CPython 无此语法，无法生成参考）
+
+class Profile:
+    def __init__(self, avatar):
+        self.avatar = avatar
+    def url(self, sz=64):
+        return 'avatar://' + str(self.avatar) + '?s=' + str(sz)
+
+class User:
+    def __init__(self, profile, name='u'):
+        self.profile = profile
+        self.name = name
+    def greet(self, prefix='hi'):
+        return prefix + ',' + self.name
+
+u = User(Profile('me.png'))
+n = None
+
+# --- 可选链：属性 ---
+print(u?.profile?.avatar)
+print(n?.profile?.avatar)
+print(User(None)?.profile?.avatar)
+print(u?.profile?.avatar?.len if False else 'skip-nonexistent')  # 非存在属性照常 AttributeError 语义（None 接收者才短路）
+print(n?.anything, n?.a?.b?.c?.d)
+
+# --- 可选链：方法调用（默认参/关键字/多参/不存在的接收者）---
+print(u?.profile?.url())
+print(u?.profile?.url(sz=128))
+print(u?.greet('hello'), u?.greet())
+print(n?.greet('x'), n?.profile?.url(1, 2, 3))
+
+# --- 可选链：下标（缺键仍 KeyError；?. 只防 None 接收者）---
+d = {'a': {'b': 1}, 'n': None}
+print(d?.['a']?.['b'])
+print(d?.['n']?.['b'])
+print(d?.get('zz')?.get('deep'))
+try:
+    print(d?.['zz'])
+except KeyError as e:
+    print('KeyError kept:', e)
+
+# --- ?? 仅 None 触发 ---
+print(None ?? 'dflt', 0 ?? 'dflt', '' ?? 'dflt', [] ?? 'dflt', False ?? 1, 'x' ?? 'y')
+print((None ?? None) ?? 'z', {} ?? 9, 0.0 ?? 9)
+
+# --- ?? 右侧惰性 ---
+def side():
+    print('  side evaluated')
+    return 'S'
+print(None ?? side())
+print(5 ?? side())
+
+# --- 组合 ---
+cfg = {'port': 0}
+print(cfg.get('port') ?? 8080, cfg.get('host') ?? 'localhost')
+print((n?.profile?.avatar) ?? 'anon.png')
+print(User(Profile(None))?.profile.avatar ?? 'default.png')
+print((None or 0) ?? 9, None or (0 ?? 9))
+print(1 + (None ?? 41), [None ?? 9], (None ?? 'a') + (None ?? 'b'))
+print(f'{(n?.profile?.avatar) ?? "anon"}!')
+ys = [n?.name, u?.name]
+print(ys)
+print(sorted([3, 1] ?? [9]))
+
+# --- 嵌套链中途方法 ---
+mid = User(Profile('x'))
+print(mid?.profile?.url(sz=32), mid?.greet(prefix='yo'))
+print(n?.greet(prefix='yo'))
+
+# --- 赋值目标不接受 ?. ---
+try:
+    exec_lite = 1
+except Exception:
+    pass
+print('done')

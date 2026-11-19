@@ -93,6 +93,7 @@ enum Op : uint8_t {
   // v0.2.2 追加（置于尾部：指令编码即 op 下标，保证既有 .plc 兼容）
   OP_NEWSET, OP_SET_INSERT,
   OP_SETKWDEF,
+  OP_ISNONE,  // R[A] = (R[B] is None)（空安全操作符支撑，v0.3.4）
   OP_COUNT
 };
 
@@ -127,7 +128,7 @@ enum TypeTag : uint8_t {
   T_STR, T_LIST, T_DICT, T_TUPLE, T_INT64, T_RANGE, T_SLICE,
   T_PROTO, T_FUNCTION, T_NATIVE, T_BOUND, T_WRAPPER, T_UPVAL,
   T_TYPE, T_INSTANCE, T_MODULE, T_COROUTINE, T_ITER, T_SUPER,
-  T_SET, T_FILE, T_REGEX, T_REMATCH,
+  T_SET, T_FILE, T_REGEX, T_REMATCH, T_DICTVIEW,
   T_COUNT
 };
 
@@ -192,12 +193,14 @@ struct File     { GCObject h; FILE* fp; uint8_t writable; uint8_t closed; };
 struct Regex    { GCObject h; Str* pattern; uint32_t flags; void* prog; };
 // 正则匹配结果：spans[2i..2i+1] = 组 i 的 [start,end)（组 0 = 整体）
 struct ReMatch  { GCObject h; Str* subject; Regex* re; uint32_t ngrp; int32_t spans[]; };
+// dict 动态视图：kind 0=keys 1=values 2=items（随源字典变动）
+struct DictView { GCObject h; Dict* d; uint8_t kind; };
 
 // 基础类型种类（type(x) / 方法表 / isinstance）
 enum PrimKind : uint8_t {
   PK_NONE = 0, PK_BOOL, PK_INT, PK_FLOAT, PK_STR, PK_LIST, PK_DICT, PK_TUPLE,
   PK_RANGE, PK_FUNCTION, PK_NATIVEFN, PK_BOUND, PK_GENERATOR, PK_TYPE, PK_MODULE,
-  PK_ITER, PK_SET, PK_FILE, PK_REGEX, PK_REMATCH, PK_MAX
+  PK_ITER, PK_SET, PK_FILE, PK_REGEX, PK_REMATCH, PK_DICTVIEW, PK_MAX
 };
 
 // 内建异常类别 → prelude 类缓存索引
@@ -367,6 +370,8 @@ bool    set_add(VM& vm, Set* s, Value v);      // 已存在返回 false
 bool    set_has(VM& vm, Set* s, Value v);
 File*   pyl_new_file(VM& vm, FILE* fp, bool writable);
 Str*    file_readline(VM& vm, File* f);        // 含换行；EOF 立即到达返回 nullptr
+DictView* pyl_new_dictview(VM& vm, Dict* d, uint8_t kind);  // 0 keys/1 values/2 items
+Set*    pyl_dictview_as_set(VM& vm, DictView* v);           // keys/items 物化（调用方挂根）
 
 uint64_t pyl_hash(VM& vm, Value v);
 bool     pyl_eq(VM& vm, Value a, Value b);      // Python ==

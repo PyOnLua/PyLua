@@ -165,6 +165,13 @@ File* pyl_new_file(VM& vm, FILE* fp, bool writable) {
   return f;
 }
 
+DictView* pyl_new_dictview(VM& vm, Dict* d, uint8_t kind) {
+  DictView* v = (DictView*)gc_alloc(vm, T_DICTVIEW, sizeof(DictView));
+  v->d = d;
+  v->kind = kind;
+  return v;
+}
+
 // 逐字符读行（文本模式 CRT 已把 CRLF 归一为 \n；\r 单独成行也按行界）
 Str* file_readline(VM& vm, File* f) {
   if (f->closed || !f->fp) return nullptr;
@@ -346,6 +353,27 @@ static int cmp_i64_dbl(int64_t i, double d) {
   return 0;
 }
 
+// 视图物化为临时 set（keys/items 的集合运算与相等比较用；挂根由调用方负责）
+Set* pyl_dictview_as_set(VM& vm, DictView* v) {
+  Set* s = pyl_new_set(vm, false);
+  uint32_t pin = gc_pin(vm, v_ptrv(s));
+  for (uint32_t i = 0; i < v->d->esize; i++) {
+    if (v->d->entries[i].k == VAL_UNDEF) continue;
+    Value elem;
+    if (v->kind == 0) {
+      elem = v->d->entries[i].k;
+    } else {
+      Value kv[2] = {v->d->entries[i].k, v->d->entries[i].v};
+      elem = v_ptrv(pyl_new_tuple(vm, kv, 2));
+      vm.co->stack[pin] = elem;  // 元组建中临时根
+    }
+    dict_set(vm, s->items, elem, VAL_NONE);
+    vm.co->stack[pin] = v_ptrv(s);
+  }
+  gc_unpin(vm, pin);
+  return s;
+}
+
 bool pyl_eq(VM& vm, Value a, Value b) {
   if (a == b) {
     if (v_is_double(a)) return v_dbl(a) == v_dbl(b);  // NaN!=NaN；0.0==-0.0 由位模式不同进入数值比较
@@ -393,6 +421,25 @@ bool pyl_eq(VM& vm, Value a, Value b) {
       return false;
     };
     if (try_eq_one(a, b)) return true;
+    // dict keys/items 视图与 set/frozenset 跨类型相等（集合语义）
+    if (oa->tt == T_DICTVIEW && ((DictView*)oa)->kind != 1 &&
+        v_is_ptr(b) && v_ptr(b)->tt == T_SET) {
+      uint32_t pa = gc_pin(vm, a);
+      Set* sa = pyl_dictview_as_set(vm, (DictView*)oa);
+      vm.co->stack[pa] = v_ptrv(sa);
+      bool r = pyl_eq(vm, v_ptrv(sa), b);
+      gc_unpin(vm, pa);
+      return r;
+    }
+    if (ob->tt == T_DICTVIEW && ((DictView*)ob)->kind != 1 &&
+        v_is_ptr(a) && v_ptr(a)->tt == T_SET) {
+      uint32_t pb = gc_pin(vm, b);
+      Set* sb = pyl_dictview_as_set(vm, (DictView*)ob);
+      vm.co->stack[pb] = v_ptrv(sb);
+      bool r = pyl_eq(vm, a, v_ptrv(sb));
+      gc_unpin(vm, pb);
+      return r;
+    }
     return try_eq_one(b, a);
   }
   switch (oa->tt) {
@@ -444,6 +491,24 @@ bool pyl_eq(VM& vm, Value a, Value b) {
         if (!dict_get(vm, sb->items, sa->items->entries[i].k, &out)) return false;
       }
       return true;
+    }
+    case T_DICTVIEW: {  // keys/items 与集合类比相等；values 按 CPython 恒等（无 __eq__）
+      DictView* va = (DictView*)oa;
+      if (va->kind == 1) return a == b;  // CPython：dict_values 不定义 __eq__ → 恒等
+      if (!(v_is_ptr(b) && (v_ptr(b)->tt == T_SET || v_ptr(b)->tt == T_DICTVIEW)))
+        return false;
+      uint32_t pa = gc_pin(vm, a);
+      uint32_t pb = gc_pin(vm, b);
+      Set* sa = pyl_dictview_as_set(vm, va);
+      vm.co->stack[pa] = v_ptrv(sa);
+      Set* sb;
+      if (v_ptr(b)->tt == T_SET) sb = (Set*)ob;
+      else sb = pyl_dictview_as_set(vm, (DictView*)ob);
+      vm.co->stack[pb] = v_ptrv(sb);
+      bool r = pyl_eq(vm, v_ptrv(sa), v_ptrv(sb));
+      gc_unpin(vm, pb);
+      gc_unpin(vm, pa);
+      return r;
     }
     default: return false;  // 其余按 identity（a==b 已处理）
   }
@@ -563,6 +628,7 @@ static PrimKind prim_kind(VM& vm, Value v) {
     case T_FILE: return PK_FILE;
     case T_REGEX: return PK_REGEX;
     case T_REMATCH: return PK_REMATCH;
+    case T_DICTVIEW: return PK_DICTVIEW;
     default: return PK_NONE;
   }
 }
@@ -611,6 +677,9 @@ const char* pyl_type_name(VM& vm, Value v) {
     case T_FILE: return "file";
     case T_REGEX: return "re.Pattern";
     case T_REMATCH: return "re.Match";
+    case T_DICTVIEW:
+      return ((DictView*)o)->kind == 0 ? "dict_keys"
+                                       : ((DictView*)o)->kind == 1 ? "dict_values" : "dict_items";
     default: return "object";
   }
 }
@@ -1199,6 +1268,7 @@ uint64_t pyl_len(VM& vm, Value v) {
       case T_TUPLE: return ((Tuple*)o)->len;
       case T_RANGE: return range_count((Range*)o);
       case T_SET: return ((Set*)o)->items->elive;
+      case T_DICTVIEW: return ((DictView*)o)->d->elive;
       case T_INSTANCE: {
         Instance* in = (Instance*)o;
         Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__len__"));
@@ -1225,6 +1295,34 @@ bool pyl_contains(VM& vm, Value item, Value container) {
       }
       case T_SET:
         return set_has(vm, (Set*)o, item);
+      case T_DICTVIEW: {
+        // keys: 键含；values/items: 值/对 相等线性扫
+        DictView* v = (DictView*)o;
+        if (v->kind == 0) {
+          Value out;
+          return dict_get(vm, v->d, item, &out);
+        }
+        if (v->kind == 1) {
+          for (uint32_t i = 0; i < v->d->esize; i++) {
+            if (v->d->entries[i].k == VAL_UNDEF) continue;
+            if (pyl_eq(vm, v->d->entries[i].v, item)) return true;
+          }
+          return false;
+        }
+        // items：item 需为 (k, v) 二元组
+        if (!(v_is_ptr(item) && v_ptr(item)->tt == T_TUPLE && ((Tuple*)v_ptr(item))->len == 2))
+          return false;
+        Tuple* t = (Tuple*)v_ptr(item);
+        Value out;
+        for (uint32_t i = 0; i < v->d->esize; i++) {
+          if (v->d->entries[i].k == VAL_UNDEF) continue;
+          if (pyl_eq(vm, v->d->entries[i].k, t->items[0]) &&
+              dict_get(vm, v->d, t->items[0], &out) &&
+              pyl_eq(vm, v->d->entries[i].v, t->items[1]))
+            return true;
+        }
+        return false;
+      }
       case T_LIST: {
         List* l = (List*)o;
         for (uint32_t i = 0; i < l->size; i++)
@@ -1306,6 +1404,14 @@ Value pyl_getiter(VM& vm, Value v) {
         it->gen = s->items->gen;
         return v_ptrv(it);
       }
+      case T_DICTVIEW: {  // 视图迭代：持视图（GC 经视图标记源字典）
+        DictView* v = (DictView*)o;
+        Iter* it = (Iter*)gc_alloc(vm, T_ITER, sizeof(Iter));
+        it->src = v_ptrv(v);
+        it->pos = 0;
+        it->gen = v->d->gen;
+        return v_ptrv(it);
+      }
       case T_FILE:    // 文件即自身迭代器（耗尽语义同 Python）
       case T_COROUTINE: return v;  // 生成器即迭代器
       case T_INSTANCE: {
@@ -1362,6 +1468,26 @@ static bool iter_builtin_next(VM& vm, Iter* it, Value* out) {
       while (it->pos < (int64_t)d->esize) {
         Entry& e = d->entries[it->pos++];
         if (e.k != VAL_UNDEF) { *out = e.k; return true; }
+      }
+      return false;
+    }
+    case T_DICTVIEW: {  // 视图迭代（keys/values/items）；src 即视图对象
+      DictView* v = (DictView*)v_ptr(it->src);
+      Dict* d = v->d;
+      if (d->gen != it->gen)
+        pyl_error(vm, EXC_RUNTIME, "dictionary changed size during iteration");
+      while (it->pos < (int64_t)d->esize) {
+        Entry& e = d->entries[it->pos++];
+        if (e.k == VAL_UNDEF) continue;
+        if (v->kind == 0) {
+          *out = e.k;
+        } else if (v->kind == 1) {
+          *out = e.v;
+        } else {
+          Value kv[2] = {e.k, e.v};
+          *out = v_ptrv(pyl_new_tuple(vm, kv, 2));
+        }
+        return true;
       }
       return false;
     }

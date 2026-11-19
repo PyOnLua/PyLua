@@ -15,6 +15,8 @@ enum NK : uint8_t {
   NK_Call,                                 // a=callee; kids=args; kwnames/kwvals; star/dstar
   NK_Attribute,                            // a=obj; str=name
   NK_Subscript,                            // a=obj; b=index（可为 NK_Slice）
+  NK_OptAttr,                              // a?.b：a 为 None 短路得 None（PyLua 扩展）
+  NK_OptSub,                               // a?.[i]：同上（下标形态）
   NK_Slice,                                // a/b/c = lo/hi/st（可 null）
   NK_TupleE, NK_ListE, NK_DictE, NK_SetE,   // kids / kids / pairs(a=key,b=val) / kids
   NK_Lambda,                               // params 同 NK_Def；b=body(单表达式)

@@ -1,0 +1,32 @@
+['go', 'stop']
+go stop
+abba
+aaaa
+True
+2026 11 2026-11
+{'year': '2026', 'mo': '11'}
+('2026', '11')
+aa
+[('a', 1), ('b', 2)]
+hello world {'w': 'hello', 'w2': 'world'}
+['a', 'b']
+[]
+['5', '10']
+['10']
+50
+foo
+foo
+['abc']
+['go']
+123
+ABC
+mid-pattern global rejected
+xABCy
+xabcy
+a
+b
+['b']
+in-group global rejected
+AbC
+['Cat', 'CAT', 'cat']
+chained global accepted

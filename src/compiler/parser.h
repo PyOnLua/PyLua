@@ -631,14 +631,15 @@ struct Parser {
 
   Node* parse_expr() { return parse_ternary(); }
 
+  // a ?? b：空值合并（仅 None 触发；优先级介于 or 与三元之间，PyLua 扩展）
   Node* parse_ternary() {
-    Node* val = parse_or();
+    Node* val = parse_qq();
     if (!val) return nullptr;
     if (at_kw(KW_IF)) {
       advance();
       Node* n = nd(NK_IfExp);
       n->b = val;
-      n->a = parse_or();
+      n->a = parse_qq();
       if (!n->a) return nullptr;
       if (!at_kw(KW_ELSE)) { err = {cur().line, "expected 'else'"}; return nullptr; }
       advance();
@@ -646,6 +647,22 @@ struct Parser {
       return n;
     }
     return val;
+  }
+
+  Node* parse_qq() {
+    Node* left = parse_or();
+    if (!left) return nullptr;
+    while (at_op(P_QQ)) {
+      Node* n = nd(NK_BinOp);
+      n->op = (int)P_QQ;
+      n->a = left;
+      n->line = cur().line;
+      advance();
+      n->b = parse_or();
+      if (!n->b) return nullptr;
+      left = n;
+    }
+    return left;
   }
 
   Node* parse_or() {
@@ -805,6 +822,26 @@ struct Parser {
         advance();
         if (!at(TK_NAME)) { err = {cur().line, "expected attribute name"}; return nullptr; }
         Node* n = nd(NK_Attribute);
+        n->a = e;
+        n->str = cur().str;
+        advance();
+        e = n;
+        continue;
+      }
+      if (at_op(P_OPTDOT)) {  // a?.b / a?.[i]（空安全，PyLua 扩展）
+        advance();
+        if (at_op(P_LB)) {  // a?.[i]
+          advance();
+          Node* n = nd(NK_OptSub);
+          n->a = e;
+          n->b = at_op(P_COLON) ? parse_slice(nullptr) : parse_subscript_list();
+          if (!n->b) return nullptr;
+          if (!expect_op(P_RB, "']'")) return nullptr;
+          e = n;
+          continue;
+        }
+        if (!at(TK_NAME)) { err = {cur().line, "expected attribute name after '?.'"}; return nullptr; }
+        Node* n = nd(NK_OptAttr);
         n->a = e;
         n->str = cur().str;
         advance();

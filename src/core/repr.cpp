@@ -93,6 +93,32 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       sb.putc1(vm, '}');
       return sb.finish(vm, false);
     }
+    case T_DICTVIEW: {  // dict_keys([...]) / dict_values([...]) / dict_items([...])（CPython 同形）
+      DictView* v = (DictView*)o;
+      Dict* d = v->d;
+      const char* head = v->kind == 0 ? "dict_keys([" : v->kind == 1 ? "dict_values([" : "dict_items([";
+      StrBuf sb;
+      sb.init();
+      sb.put(vm, head, (uint32_t)strlen(head));
+      bool first = true;
+      for (uint32_t i = 0; i < d->esize; i++) {
+        if (d->entries[i].k == VAL_UNDEF) continue;
+        if (!first) sb.put(vm, ", ", 2);
+        first = false;
+        Str* es;
+        if (v->kind == 0) {
+          es = repr_impl(vm, d->entries[i].k, depth + 1);
+        } else if (v->kind == 1) {
+          es = repr_impl(vm, d->entries[i].v, depth + 1);
+        } else {
+          Value kv[2] = {d->entries[i].k, d->entries[i].v};
+          es = repr_impl(vm, v_ptrv(pyl_new_tuple(vm, kv, 2)), depth + 1);
+        }
+        sb.put(vm, es->data, es->len);
+      }
+      sb.put(vm, "])", 2);
+      return sb.finish(vm, false);
+    }
     case T_RANGE: {
       Range* r = (Range*)o;
       if (r->start == 0 && r->step == 1) return pyl_str_fmt(vm, "range(%lld)", (long long)r->stop);
