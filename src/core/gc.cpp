@@ -337,15 +337,18 @@ static void report_still_referenced(VM& vm, GCObject* victim) {
   }
 }
 
-static void sweep_full(VM& vm, bool minor) {
-  GC& g = vm.gc;
-  GCObject** link = &g.objects;
-  g.total_bytes = 0;
-  while (*link) {
-    GCObject* o = *link;
-    bool is_old = (o->marked & GC_OLD) != 0;
-    bool dead = (o->marked & 0x3) == GC_WHITE0;  // 仅纯白判死
-    if (minor && is_old) dead = false;           // 分代：OLD 只交 major
+// ---------------- 清扫（单对象核；整程与增量分片共用）----------------
+// 判死（白位协议，v0.10）：
+//   major：色 == 旧白（翻转前已在堆上的未标对象）；当前白=周期内新分配、黑=已标
+//   minor：非 OLD 且非黑即死（minor 不翻白；PAUSE 态全堆当前白，标黑即活）
+// 幸存者统一重置为当前白（下一轮死候选）并顺带清 GC_REMEMBERED 位
+//（记忆集在本轮标记中已消费；增量 major 期间条目可能被释放——rem_n 于收尾清零）
+static bool sweep_one(VM& vm, GCObject** link, bool minor) {
+  GCObject* o = *link;
+  bool is_old = (o->marked & GC_OLD) != 0;
+  bool dead = minor ? ((o->marked & 0x3) != GC_BLACK)
+                    : ((o->marked & 0x3) == g_other(vm));
+  if (minor && is_old) dead = false;  // 分代：OLD 只交 major
     if (dead) {
 #ifdef PYL_VM_TRACE
       {  // [实验 C] 死对象 × VM 栈反扫：实锤漏标并指认栈槽位（含 top 之上）
@@ -408,17 +411,72 @@ static void sweep_full(VM& vm, bool minor) {
 #endif
       gc_free_payload(vm, o);
       vm.alloc_fn(vm.alloc_ud, o, o->size, 0);
-    } else {
-      if (minor && !is_old) {
-        o->marked |= GC_OLD;             // 幼年幸存 → 晋升
-        o->marked &= (uint8_t)~0x3u;     // 色位复位白（full 轮自行重标）
-      }
-      g.total_bytes += o->size;
-      link = &o->next;
+      return true;  // 已摘除（*link 现指后继）
     }
+    if (minor && !is_old) o->marked |= GC_OLD;  // 幼年幸存 → 晋升
+    o->marked = (uint8_t)((o->marked & ~(uint8_t)(0x3u | GC_REMEMBERED)) |
+                          g_white(vm));
+    vm.gc.total_bytes += o->size;
+    return false;
+}
+
+static void sweep_full(VM& vm, bool minor) {
+  GC& g = vm.gc;
+  GCObject** link = &g.objects;
+  g.total_bytes = 0;
+  while (*link) {
+    if (sweep_one(vm, link, minor)) continue;  // 摘除：link 已指后继
+    link = &(*link)->next;
   }
 }
 
+// ---------------- 增量 major 状态机（v0.10）----------------
+// PAUSE →（触发）major_start：翻白 + 根入灰 → PROPAGATE 分片掏灰栈（gc_check
+// 按分配债步进）→ 灰空 → major_atomic（原子收尾，短 STW）：重扫根（收敛增量窗口
+// 内栈/根变更——栈无屏障）+ 掏空灰栈 + 整程清扫 + 收尾。v1 交错策略：周期进行中
+// 不嵌 minor（色彩互斥）；清扫不分片（增量清扫需完整跨游标写屏障纪律，实测
+// 前向屏障仍漏边——单趟清扫无遍历、代价线性小，原子收尾可接受）
+static void major_finish(VM& vm);
+
+static void major_start(VM& vm) {
+  GC& g = vm.gc;
+  g.current_white ^= 1;  // 白位翻转：堆上全部对象（旧白）成为本轮死候选
+  g.gray_n = 0;
+  gc_mark_roots(vm, false);
+  g.phase = GCS_PROPAGATE;
+}
+
+static void major_atomic(VM& vm) {
+  GC& g = vm.gc;
+  gc_mark_roots(vm, false);  // 重扫根：增量窗口内被栈新引用的对象补灰
+  propagate_all(vm, false);
+  sweep_full(vm, false);
+  major_finish(vm);
+}
+
+static void major_finish(VM& vm) {
+  GC& g = vm.gc;
+  g.phase = GCS_PAUSE;
+  g.rem_n = 0;  // REMEMBERED 位已随 sweep 幸存路径清除；条目对象可能已释放
+  g.young_bytes = 0;
+  g.young_seen = 0;
+  g.step_debt = 0;
+  g.minor_count++;
+  g.live_bytes_last_major = g.total_bytes;
+}
+
+static void major_step(VM& vm, size_t budget) {
+  GC& g = vm.gc;
+  if (g.phase != GCS_PROPAGATE) return;
+  while (g.gray_n && budget--) {
+    GCObject* o = g.gray[--g.gray_n];
+    o->marked = (uint8_t)((o->marked & ~0x3u) | GC_BLACK);
+    traverse_obj(vm, o, false);
+  }
+  if (!g.gray_n) major_atomic(vm);  // 灰空 → 原子收尾（含整程清扫）
+}
+
+// 完整 major 周期（一步到位）：stress / gc.collect() 语义
 void gc_full(VM& vm) {
   GC& g = vm.gc;
   if (g.freeze) return;
@@ -429,54 +487,30 @@ void gc_full(VM& vm) {
     if (tn > 0) _write(2, tb, (unsigned)tn);
   }
 #endif
-  // 1) 全对象清白
-  for (GCObject* o = g.objects; o; o = o->next) o->marked &= (uint8_t)~0x3u;
-#ifdef PYL_VM_TRACE
-  for (GCObject* o = g.objects; o; o = o->next) {
-    if ((o->marked & 0x3) != GC_WHITE0) {
-      char tb[80];
-      int tn = snprintf(tb, sizeof(tb), "[gc] PRECLEAR FAIL tt=%u o=%p c=%u\n",
-                        (unsigned)o->tt, (void*)o, (unsigned)(o->marked & 0x3));
-      if (tn > 0) _write(2, tb, (unsigned)tn);
-    }
-  }
-#endif
-  // 2) 根标记 + 传播（灰→黑）
-  g.gray_n = 0;
-  gc_mark_roots(vm, false);
+  major_start(vm);
   propagate_all(vm, false);
-  // 3) 清扫
-  sweep_full(vm, false);
-#ifdef PYL_VM_TRACE
-  gc_debug_validate(vm);
-#endif
-  g.young_bytes = 0;
-  g.minor_count++;
-  g.live_bytes_last_major = g.total_bytes;
+  major_atomic(vm);  // 根重扫 + 掏灰 + 整程清扫 + 收尾（一步到位）
 }
 
-// 分代 minor：只回收幼年代。OLD 子图经记忆集（写屏障登记的 OLD→幼年边）保持存活。
+// 分代 minor（STW）：只回收幼年代。白位协议下无需清色——PAUSE 态全堆当前白，
+// 标黑即活；OLD 子图经记忆集（写屏障登记的 OLD→幼年边）保持存活。
 void gc_minor(VM& vm) {
   GC& g = vm.gc;
   if (g.freeze) return;
   g.in_minor = 1;
-  // 1) 清白（&3 全 0；OLD 判定靠 GC_OLD 位，不受影响）
-  for (GCObject* o = g.objects; o; o = o->next) o->marked &= (uint8_t)~0x3u;
-  // 2) 幼年根标记 + 记忆集（OLD 容器的幼年子代）
   g.gray_n = 0;
   gc_mark_roots(vm, true);
   for (uint32_t i = 0; i < g.rem_n; i++)
     traverse_obj(vm, g.remembered[i], false);
   propagate_all(vm, true);
-  // 3) 清扫幼年代（幸存晋升 OLD）
-  sweep_full(vm, true);
+  sweep_full(vm, true);  // 幸存晋升 OLD + 重置当前白 + 清 REMEMBERED 位
   g.in_minor = 0;
 #ifdef PYL_VM_TRACE
   gc_debug_validate(vm);
 #endif
   g.rem_n = 0;
-  for (GCObject* o = g.objects; o; o = o->next) o->marked &= (uint8_t)~GC_REMEMBERED;
   g.young_bytes = 0;
+  g.young_seen = 0;
   g.minor_count++;
 }
 
@@ -487,14 +521,29 @@ void gc_check(VM& vm) {
     gc_full(vm);  // 压测：安全点做完整回收
     return;
   }
+  if (g.phase != GCS_PAUSE) {
+    // 周期进行中：按分配债步进（债 = 自上次步进的分配字节 + 基线；
+    // 预算=债/2 —— 分配越快步进越多，周期长度自限）
+    g.step_debt += (g.young_bytes - g.young_seen) + 1024;
+    g.young_seen = g.young_bytes;
+    size_t budget = g.step_debt / 2 + 16;
+    g.step_debt = 0;
+    major_step(vm, budget);
+    if (g.phase == GCS_PAUSE) {  // 周期刚完成：补跑被推迟的 minor（若有）
+      size_t th = g.total_bytes / 4;
+      if (th < 256 * 1024) th = 256 * 1024;
+      if (g.young_bytes > th) gc_minor(vm);
+    }
+    return;
+  }
   size_t young_threshold = g.total_bytes / 4;
   if (young_threshold < 256 * 1024) young_threshold = 256 * 1024;
   if (g.young_bytes > young_threshold) {
     gc_minor(vm);
-    // major 触发：存活量翻倍或 minor 累计达阈值
+    // major 触发：存活量翻倍或 minor 累计达阈值 → 启动增量周期（非整程 STW）
     if (g.total_bytes > g.live_bytes_last_major * 2 ||
         (g.minor_count >= 16 && g.total_bytes > 1024 * 1024)) {
-      gc_full(vm);
+      major_start(vm);
     }
   }
 }
@@ -503,6 +552,15 @@ void gc_barrier(VM& vm, GCObject* holder, Value v) {
   if (!v_is_ptr(v)) return;
   GC& g = vm.gc;
   GCObject* child = v_ptr(v);
+  // 三色不变量（增量 major 进行中）：
+  //   PROPAGATE：黑持当前白 → holder 重灰（重遍历补标）
+  //   SWEEP：标记已收敛——前向屏障：黑容器写入旧白（候选）子 → 子涂当前白
+  //   （本周期清扫不再判死；成下轮候选。覆盖跨相位边界写入的窗口）
+  if (g.phase == GCS_PROPAGATE && (holder->marked & 0x3) == GC_BLACK &&
+      (child->marked & 0x3) == g_white(vm)) {
+    holder->marked = (uint8_t)((holder->marked & ~0x3u) | GC_GRAY);
+    gray_push(vm, holder);
+}
   if ((holder->marked & GC_OLD) && !(child->marked & GC_OLD)) {
     if (!(holder->marked & GC_REMEMBERED)) {
       holder->marked |= GC_REMEMBERED;

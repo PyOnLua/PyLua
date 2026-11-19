@@ -1104,6 +1104,44 @@ struct Codegen {
     return p;
   }
 
+  // 默认值 thunk（v0.11 语义：默认值**每次调用时求值**——通常语言语义，不做
+  // CPython 定义期一次求值兼容）：默认表达式编译为闭包，形参 = **更早的位置
+  // 形参前缀**（JS/Ruby 同型：默认值可引用先绑定的形参；bind_args 以 base[0..i)
+  // 实调），外层变量经捕获读**当前**绑定。不可变默认行为不变；可变默认
+  // （b=[]）每调用得新对象（经典可变默认陷阱不复存在）。
+  // 旧 .plc 兼容：defaults 元素为裸值（非 T_FUNCTION）时直取
+  int gen_dflt_thunk(FnState* fs, Node* body, const std::vector<Str*>& prefix) {
+    FnState child(fs->vm);
+    child.prev = fs;
+    child.err = &err;
+    child.chunkname = fs->chunkname;
+    child.source = fs->source;
+    child.name = fs->intern_c("<dflt>");
+    child.cur_line = body->line;
+    child.cur_col = body->col;
+    std::set<Str*> bound, gdecl, nldecl;
+    std::vector<Str*> order;
+    collect_bound(body, bound, gdecl, nldecl, order);
+    for (Str* s : prefix) bound.erase(s);  // 前缀形参在 thunk 内为局部（先于捕获）
+    child.bound = bound;
+    child.global_decl = gdecl;
+    child.nonlocal_decl = nldecl;
+    for (Str* s : prefix)
+      child.locals.push_back({s, (uint8_t)child.locals.size(), false});
+    for (Str* s : order) child.locals.push_back({s, (uint8_t)child.locals.size(), false});
+    child.nregs = (int)child.locals.size();
+    int r = exp(&child, body);
+    if (err.msg.size()) return 0;
+    child.emit(mk_iABC(OP_RETURN, r, 0, 0));
+    std::vector<Str*> no_kwonly;
+    Proto* p = finish_proto(&child, "<dflt>", (int)prefix.size(), nullptr, nullptr,
+                            const_cast<std::vector<Str*>&>(prefix), no_kwonly);
+    fs->protos.push_back(p);
+    int dst = fs->reg();
+    fs->emit(mk_iABx(OP_CLOSURE, dst, (int)fs->protos.size() - 1));
+    return dst;
+  }
+
   int gen_def(FnState* fs, Node* e, bool bind_name) {
     int nparams_total = (int)e->ival;
     Node* vararg = nullptr, * kwarg = nullptr;
@@ -1210,7 +1248,9 @@ struct Codegen {
         if (pa->star || pa->dstar) break;
         if (pa->op == 1) break;
         if (pa->b) {
-          int r = exp(fs, pa->b);
+          // v0.11：默认值调用期求值 thunk（前缀 = 更早的位置形参，可被引用）
+          std::vector<Str*> prefix(param_names.begin(), param_names.begin() + i);
+          int r = gen_dflt_thunk(fs, pa->b, prefix);
           if (err.msg.size()) return 0;
           fs->emit(mk_iABC(OP_LIST_APPEND, dl, r, 0));
         }
@@ -1230,7 +1270,8 @@ struct Codegen {
       fs->emit(mk_iABC(OP_LIST_APPEND, dl, mr, 0));
       for (Node* pa : kwonlys) {
         if (!pa->b) continue;
-        int r = exp(fs, pa->b);
+        // v0.11：kwonly 默认值 thunk（前缀 = 全部位置形参——此时均已绑定）
+        int r = gen_dflt_thunk(fs, pa->b, param_names);
         if (err.msg.size()) return 0;
         fs->emit(mk_iABC(OP_LIST_APPEND, dl, r, 0));
       }

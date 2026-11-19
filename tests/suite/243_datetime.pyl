@@ -1,0 +1,96 @@
+# 243: datetime 完整集（v0.10 脚本库：timedelta/timezone/datetime——构造/算术/时区/比较）
+# 期望由 CPython 3.12 生成；本地时区冻结（naive timestamp 按本地解释，两侧一致）
+import datetime
+td = datetime.timedelta
+dtc = datetime.datetime
+
+# ---- timedelta：构造归一/字符串/派生量 ----
+print(td(days=1, hours=2, minutes=3), td(0), td(hours=-5), td(weeks=2, days=1))
+print(td(milliseconds=1500), td(microseconds=1500000))
+print(td(days=1, seconds=2).total_seconds(), td(hours=-1).total_seconds())
+print(td(days=1, hours=2, minutes=3).days, td(days=1, hours=2, minutes=3).seconds)
+print(repr(td(days=1, seconds=2)))
+# 算术
+print(td(hours=1) + td(minutes=30), td(hours=1) - td(minutes=30))
+print(-td(hours=1), abs(td(hours=-1)))
+print(td(minutes=90) * 2, 2 * td(minutes=90), td(hours=1) * 0.5)
+print(td(hours=1) // 4, td(hours=2) // td(minutes=30))
+print(td(days=1) == td(hours=24), td(days=1) < td(hours=25), td(hours=25) > td(days=1))
+print(sorted([td(days=2), td(hours=1), td(0)]))
+try:
+    td(hours=1) < 5
+except TypeError:
+    print('TypeError')
+
+# ---- timezone ----
+tz8 = datetime.timezone(td(hours=8))
+tz53 = datetime.timezone(td(hours=5, minutes=30))
+print(tz8, tz53, datetime.timezone.utc, str(datetime.timezone(td(hours=-7))))
+print(tz8.utcoffset(None), tz8.utcoffset(None) == td(hours=8))
+try:
+    datetime.timezone(td(hours=24))
+except ValueError:
+    print('ValueError')
+try:
+    datetime.timezone(3600)
+except TypeError:
+    print('TypeError')
+
+# ---- datetime：构造/属性/weekday/str/repr ----
+a = dtc(2023, 11, 15, 6, 13, 20)
+print(a, a.year, a.month, a.day, a.hour, a.minute, a.second, a.microsecond, a.tzinfo)
+print(a.weekday(), dtc(2024, 2, 29).weekday(), dtc(1970, 1, 1).weekday())
+print(repr(a), repr(dtc(2023, 1, 2, 3, 4, 5, 678901)))
+print(dtc(2023, 1, 2))
+try:
+    dtc(2023, 13, 1)
+except ValueError:
+    print('ValueError')
+try:
+    dtc(2023, 2, 29)
+except ValueError:
+    print('ValueError')
+
+# ---- 冻结时间戳：fromtimestamp / timestamp（本地时区）----
+f = dtc.fromtimestamp(1700000000)
+print(f, f.timestamp())
+print(dtc.fromtimestamp(86400).timestamp())   # 86400：Windows CPython 对前纪元
+                                             # 本地时戳抛 OSError——取纪元后首日
+n = dtc.now()
+print(type(n).__name__, n.timestamp() > 1700000000)
+
+# ---- 算术与差 ----
+b = a + td(days=1)
+print(b, b - a)
+print(a - td(hours=6), (a - td(hours=6, minutes=13, seconds=20)).day == 15)
+print(a + td(days=0, microseconds=1500000))
+c = dtc(2024, 3, 1) - dtc(2024, 2, 28)
+print(c)
+print(a == dtc(2023, 11, 15, 6, 13, 20), a < b, b >= a, a != b)
+print(sorted([dtc(2024, 1, 2), dtc(2023, 5, 5), a])[0])
+
+# ---- aware：固定偏移时区 ----
+u = dtc.fromtimestamp(1700000000, datetime.timezone.utc)
+print(u, u.utcoffset(), u.timestamp())
+k = dtc(2023, 11, 15, 6, 13, 20, tzinfo=tz8)
+print(k, k.utcoffset(), k.timestamp())
+z = dtc(2023, 11, 14, 22, 13, 20, tzinfo=datetime.timezone.utc)
+print(k == z, k - z)
+try:
+    a < u
+except TypeError:
+    print('TypeError')
+try:
+    a - u
+except TypeError:
+    print('TypeError')
+
+# ---- fromisoformat ----
+print(dtc.fromisoformat('2023-11-15'))
+print(dtc.fromisoformat('2023-11-15 06:13'))
+print(dtc.fromisoformat('2023-11-15 06:13:20'))
+print(dtc.fromisoformat('2023-11-15T06:13:20.123456'))
+try:
+    dtc.fromisoformat('2023-11-15T06:13:2')
+except ValueError:
+    print('ValueError')

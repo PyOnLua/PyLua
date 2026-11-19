@@ -397,7 +397,11 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
     return pyl_int(vm, r);
   }
 
-  if (v_is_double(a) || v_is_double(b)) {
+  // 实例操作数不进数值强转——否则实例被 v_as_double 静默转 0（td * 0.5 得 0.0：
+  // v0.10 定位），应落至尾部 dunder_arith；数值指针（Int64/BigInt）照常参与
+  if ((v_is_double(a) || v_is_double(b)) &&
+      !((v_is_ptr(a) && v_ptr(a)->tt == T_INSTANCE) ||
+        (v_is_ptr(b) && v_ptr(b)->tt == T_INSTANCE))) {
     double x = v_as_double(vm, a), y = v_as_double(vm, b);
     switch (op) {
       case OP_ADD: return v_dblv(x + y);
@@ -506,6 +510,12 @@ Value pyl_unary(VM& vm, Op op, Value a) {
     if (v_is_bigint(a))  // 符号翻转（canonical：可能降回 i64）
       return big_arith(vm, OP_MUL, bi_of_value(vm, a), bi_from_i64(vm, -1));
     if (v_is_double(a)) return v_dblv(-v_dbl(a));
+    if (v_is_ptr(a) && v_ptr(a)->tt == T_INSTANCE) {  // __neg__ 派发（v0.10）
+      Instance* in = (Instance*)v_ptr(a);
+      Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__neg__"));
+      if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION)
+        return pyl_call(vm, f, &a, 1);
+    }
     pyl_error(vm, EXC_TYPE, "bad operand type for unary -: '%s'", pyl_type_name(vm, a));
   }
   if (op == OP_BNOT) {
@@ -631,7 +641,12 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
   uint32_t ndef = fn->defaults ? fn->defaults->size : 0;
   for (uint32_t i = np; i < params; i++) {
     if (ndef > 0 && i >= params - ndef) {
-      base[i] = fn->defaults->items[i - (params - ndef)];
+      Value dv = fn->defaults->items[i - (params - ndef)];
+      // v0.11 语义：默认值每次调用时求值——thunk 形参 = base[0..i) 前缀
+      //（默认值可引用更早的位置形参，JS/Ruby 同型）；旧 .plc 内联值直取
+      if (v_is_ptr(dv) && v_ptr(dv)->tt == T_FUNCTION)
+        dv = pyl_call(vm, dv, base, i);
+      base[i] = dv;
     } else {
       const char* pname = "?";
       if (p->param_names && i < p->nparam_names && p->param_names[i]) pname = p->param_names[i]->data;
@@ -653,7 +668,10 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
   uint32_t dpos = 1;
   for (uint32_t j = 0; j < nkw; j++) {
     if ((kwmask >> j) & 1u) {
-      base[firstfree + j] = dpos < fn->kw_defaults->size ? fn->kw_defaults->items[dpos] : VAL_NONE;
+      Value dv = dpos < fn->kw_defaults->size ? fn->kw_defaults->items[dpos] : VAL_NONE;
+      if (v_is_ptr(dv) && v_ptr(dv)->tt == T_FUNCTION)  // v0.11：调用期求值
+        dv = pyl_call(vm, dv, base, params);  // 前缀 = 全部位置形参（已绑定）
+      base[firstfree + j] = dv;
       dpos++;
     } else {
       base[firstfree + j] = VAL_UNDEF;  // 必填：由下方匹配/校验填充
@@ -1677,6 +1695,7 @@ enter_loop:;
       co->ci = ci;
       co->status = CO_SUSPENDED;
       co->yield_value = R(i_a(inst));
+      gc_barrier(vm, (GCObject*)co, co->yield_value);  // OLD 挂起协程持幼年值（v0.10）
       co->err_flag = 0;
       Coroutine* caller = co->prev;
       caller->status = CO_RUNNING;
@@ -1783,6 +1802,7 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
   co->status = CO_RUNNING;
   vm.co = co;
   co->resume_arg = arg;
+  gc_barrier(vm, (GCObject*)co, arg);  // OLD 协程收幼年 send 值（v0.10）
 
   if (setjmp(rf.jb)) {  // YIELD 已切回调用方
     vm.resume_top = rf.prev;
@@ -1816,6 +1836,7 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
   if (vm.err_pending) {  // 未捕获错误经生成器边界向恢复者传播
     co->status = CO_DEAD;
     co->yield_value = vm.err;
+    gc_barrier(vm, (GCObject*)co, co->yield_value);  // v0.10
     co->err_flag = 1;
     vm.err_pending = 0;
     vm.co = rf.caller;
@@ -1827,6 +1848,7 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
   // 正常 return：生成器耗尽
   co->status = CO_DEAD;
   co->yield_value = r;
+  gc_barrier(vm, (GCObject*)co, r);  // v0.10
   co->err_flag = 0;
   vm.co = rf.caller;
   vm.co->status = CO_RUNNING;

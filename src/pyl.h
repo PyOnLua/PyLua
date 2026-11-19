@@ -281,11 +281,16 @@ enum : uint8_t {
   GC_INTERNED = 1 << 5,   // 字符串在驻留池中（sweep 时需摘除）
 };
 
+// 增量 major 状态机（v0.10；D7 单线程——安全点交错步进，非并发）：
+// PAUSE 空闲 →（触发）PROPAGATE 分片掏灰栈 → ATOMIC 重扫根+清灰（短 STW）
+// → SWEEP 带游标分片 → PAUSE。周期进行中不嵌 minor（色彩互斥；v1 交错策略）
+enum GCPhase : uint8_t { GCS_PAUSE = 0, GCS_PROPAGATE, GCS_ATOMIC, GCS_SWEEP };
+
 struct GC {
   GCObject* objects;             // 全部对象链
   GCObject** gray; uint32_t gray_n, gray_cap;
   GCObject** remembered; uint32_t rem_n, rem_cap;
-  uint8_t current_white;         // bit0
+  uint8_t current_white;         // bit0：major 周期开始翻转（白位协议）
   uint8_t in_minor;              // 分代 minor 进行中：mark 层跳过 OLD 对象
   size_t total_bytes;            // 活动字节估算
   size_t live_bytes_last_major;
@@ -293,6 +298,12 @@ struct GC {
   uint32_t freeze;               // >0: 冻结（编译期）
   uint8_t stress;                // 每次分配做完整回收（压测）
   uint32_t minor_count;
+  // 增量 major（v0.10）
+  uint8_t phase;                 // GCPhase：PAUSE=空闲
+  GCObject* sweep_cur;           // SWEEP 游标（null=完）
+  GCObject** sweep_link;         // 游标前驱链指针（摘链）
+  size_t step_debt;              // 分配债：步进预算来源（分配字节×步率）
+  size_t young_seen;             // 上次 gc_check 的 young 快照（债增量）
 };
 
 // ============================================================

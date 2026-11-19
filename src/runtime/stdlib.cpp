@@ -96,12 +96,15 @@ static Value mm_isinf(VM& vm, uint32_t args_base, int nargs, Dict*) {
 // ---------------- time ----------------
 static double now_sec() {
 #ifdef _WIN32
-  static LARGE_INTEGER freq = {};
-  static BOOL ok = QueryPerformanceFrequency(&freq);
-  (void)ok;  // 初始化即完成，返回值无需检查（QPF 在 Vista+ 恒成功）
-  LARGE_INTEGER c;
-  QueryPerformanceCounter(&c);
-  return (double)c.QuadPart / (double)freq.QuadPart;
+  // epoch 挂钟（CPython time.time 语义）。v0.9 误用 QPC（开机单调钟）——相对
+  // 计时（asyncio sleep/timer）不受影响故未暴露；datetime 脚本库（v0.10）按
+  // 纪元解释时间戳即得 1970 域错误，实测定位。QPC 语义应为 monotonic（未提供）
+  FILETIME ft;
+  GetSystemTimeAsFileTime(&ft);
+  ULARGE_INTEGER u;
+  u.LowPart = ft.dwLowDateTime;
+  u.HighPart = ft.dwHighDateTime;
+  return (double)(u.QuadPart - 116444736000000000ull) / 1e7;
 #else
   struct timeval tv;
   gettimeofday(&tv, nullptr);
@@ -448,6 +451,9 @@ static Value gc_stats(VM& vm, uint32_t args_base, int nargs, Dict*) {
   uint32_t cnt = 0;
   for (GCObject* o = vm.gc.objects; o; o = o->next) cnt++;
   dict_set(vm, d, v_ptrv(pyl_str_c(vm, "objects")), pyl_int(vm, cnt));
+  dict_set(vm, d, v_ptrv(pyl_str_c(vm, "phase")),  // 增量状态机（v0.10）：0=空闲
+           pyl_int(vm, vm.gc.phase));
+  dict_set(vm, d, v_ptrv(pyl_str_c(vm, "gray")), pyl_int(vm, vm.gc.gray_n));
   return v_ptrv(d);
 }
 static Value gc_stress_on(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -463,74 +469,55 @@ static Value gc_stress_off(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 // ============================================================
 // v0.4 模块：datetime / os.path / toml / csv / hashutil
+// v0.10：datetime 迁脚本库（prelude DATETIME_SRC——D9 纯计算走语言库）；
+//   native 仅留 datetime 所需的三个平台函数（time.localtime/gmtime/mktime）
 // ============================================================
 
-// ---------------- datetime ----------------
-// 实例 = Type "datetime"（注册期 __create_class__ 建，仿 re.error）+ attrs：
-// year..second（int）与 _ts（构造时间戳，timestamp()/weekday() 据此重算）
-static Value dt_class(VM& vm) {
-  Value mv, cls;
-  if (dict_get(vm, vm.modules, v_ptrv(pyl_str_c(vm, "datetime")), &mv) &&
-      v_is_ptr(mv) && v_ptr(mv)->tt == T_MODULE &&
-      dict_get(vm, ((Module*)v_ptr(mv))->globals, v_ptrv(pyl_str_c(vm, "datetime")), &cls) &&
-      v_is_ptr(cls) && v_ptr(cls)->tt == T_TYPE)
-    return cls;
-  pyl_error(vm, EXC_RUNTIME, "datetime class missing");
-}
-static Instance* dt_make(VM& vm, int64_t ts) {
-  Instance* in = (Instance*)gc_alloc(vm, T_INSTANCE, sizeof(Instance));
-  in->type = (Type*)v_ptr(dt_class(vm));
-  in->attrs = pyl_new_dict(vm);
-  in->attrs_version = 0;
-  time_t tt = (time_t)ts;
-  struct tm* lt = localtime(&tt);
-  if (!lt) pyl_error(vm, EXC_VALUE, "timestamp out of range");
+// ---------------- time 平台扩展（datetime 脚本库底座，v0.10）----------------
+static Value tm_dict(VM& vm, const struct tm* t) {
+  Dict* d = pyl_new_dict(vm);
   struct { const char* k; int v; } F[] = {
-      {"year", lt->tm_year + 1900}, {"month", lt->tm_mon + 1},  {"day", lt->tm_mday},
-      {"hour", lt->tm_hour},         {"minute", lt->tm_min},     {"second", lt->tm_sec},
+      {"year", t->tm_year + 1900}, {"month", t->tm_mon + 1},  {"day", t->tm_mday},
+      {"hour", t->tm_hour},         {"minute", t->tm_min},     {"second", t->tm_sec},
+      {"wday", (t->tm_wday + 6) % 7},  // Monday=0
   };
-  for (auto& f : F) dict_set(vm, in->attrs, v_ptrv(pyl_str_c(vm, f.k)), pyl_int(vm, f.v));
-  dict_set(vm, in->attrs, v_ptrv(pyl_str_c(vm, "_ts")), pyl_int(vm, ts));
-  return in;
+  for (auto& f : F) dict_set(vm, d, v_ptrv(pyl_str_c(vm, f.k)), pyl_int(vm, f.v));
+  return v_ptrv(d);
 }
-static int64_t dt_int_attr(VM& vm, Instance* in, const char* k) {
-  Value v;
-  if (!in->attrs || !dict_get(vm, in->attrs, v_ptrv(pyl_str_c(vm, k)), &v)) {
-    pyl_error(vm, EXC_ATTRIBUTE, "datetime object missing '%s'", k);
-  }
-  int64_t out;
-  if (!v_as_int64(vm, v, &out)) pyl_error(vm, EXC_TYPE, "datetime '%s' must be int", k);
-  return out;
-}
-static Value dtm_str(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value tm_localtime(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
-  Instance* in = (Instance*)v_ptr(ARG(0));
-  return v_ptrv(pyl_str_fmt(vm, "%04d-%02d-%02d %02d:%02d:%02d",
-                            (int)dt_int_attr(vm, in, "year"), (int)dt_int_attr(vm, in, "month"),
-                            (int)dt_int_attr(vm, in, "day"), (int)dt_int_attr(vm, in, "hour"),
-                            (int)dt_int_attr(vm, in, "minute"), (int)dt_int_attr(vm, in, "second")));
-}
-static Value dtm_timestamp(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  (void)nargs;
-  return pyl_int(vm, dt_int_attr(vm, (Instance*)v_ptr(ARG(0)), "_ts"));
-}
-static Value dtm_weekday(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  (void)nargs;
-  int64_t ts = dt_int_attr(vm, (Instance*)v_ptr(ARG(0)), "_ts");
+  int64_t ts;
+  if (!v_as_int64(vm, ARG(0), &ts)) pyl_error(vm, EXC_TYPE, "localtime expects int");
   time_t tt = (time_t)ts;
   struct tm* lt = localtime(&tt);
   if (!lt) pyl_error(vm, EXC_VALUE, "timestamp out of range");
-  return pyl_int(vm, (lt->tm_wday + 6) % 7);  // tm_wday: 0=周日 → Monday=0
+  return tm_dict(vm, lt);
 }
-static Value dt_now(VM& vm, uint32_t, int, Dict*) {
-  return v_ptrv(dt_make(vm, (int64_t)time(nullptr)));
-}
-static Value dt_fromtimestamp(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value tm_gmtime(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
-  NA1();
   int64_t ts;
-  if (!v_as_int64(vm, ARG(0), &ts)) pyl_error(vm, EXC_TYPE, "fromtimestamp expects int");
-  return v_ptrv(dt_make(vm, ts));
+  if (!v_as_int64(vm, ARG(0), &ts)) pyl_error(vm, EXC_TYPE, "gmtime expects int");
+  time_t tt = (time_t)ts;
+  struct tm* gt = gmtime(&tt);
+  if (!gt) pyl_error(vm, EXC_VALUE, "timestamp out of range");
+  return tm_dict(vm, gt);
+}
+static Value tm_mktime(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)nargs;
+  int64_t a[6];
+  for (int i = 0; i < 6; i++)
+    if (!(nargs > i && v_as_int64(vm, ARG(i), &a[i])))
+      pyl_error(vm, EXC_TYPE, "mktime expects (y, mo, d, h, mi, s)");
+  struct tm t;
+  memset(&t, 0, sizeof(t));
+  t.tm_year = (int)a[0] - 1900;
+  t.tm_mon = (int)a[1] - 1;
+  t.tm_mday = (int)a[2];
+  t.tm_hour = (int)a[3];
+  t.tm_min = (int)a[4];
+  t.tm_sec = (int)a[5];
+  t.tm_isdst = -1;  // DST 未知 → libc 按本地规则判定
+  return pyl_int(vm, (int64_t)mktime(&t));
 }
 
 // ---------------- os 扩容 + os.path（std::filesystem，error_code 重载防异常） ----------------
@@ -716,6 +703,9 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, time, "time", tm_time);
   mod_fn(vm, time, "clock", tm_clock);
   mod_fn(vm, time, "sleep", tm_sleep);
+  mod_fn(vm, time, "localtime", tm_localtime);  // datetime 脚本库底座（v0.10）
+  mod_fn(vm, time, "gmtime", tm_gmtime);
+  mod_fn(vm, time, "mktime", tm_mktime);
 
   Module* random = new_module(vm, "random");
   mod_fn(vm, random, "random", rd_random);
@@ -762,33 +752,8 @@ void rt_register_stdlib(VM& vm) {
     dict_set(vm, os->globals, v_ptrv(pyl_str_c(vm, "path")), v_ptrv(osp));
   }
 
-  {  // datetime 模块 + datetime 类（注册期 __create_class__ 建，仿 re.error）
-    Module* dt = new_module(vm, "datetime");
-    Value cc;
-    if (dict_get(vm, vm.builtins, v_ptrv(pyl_str_c(vm, "__create_class__")), &cc)) {
-      Dict* body = pyl_new_dict(vm);
-      auto put_native = [&](const char* name, NativeFn fn) {
-        Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-        n->name = pyl_str_c(vm, name);
-        n->fn = fn;
-        n->user = nullptr;
-        dict_set(vm, body, v_ptrv(n->name), v_ptrv(n));
-      };
-      put_native("__str__", dtm_str);
-      put_native("__repr__", dtm_str);
-      put_native("timestamp", dtm_timestamp);
-      put_native("weekday", dtm_weekday);
-      Value args[3] = {v_ptrv(pyl_str_c(vm, "datetime")),
-                       v_ptrv(pyl_new_tuple(vm, nullptr, 0)),
-                       v_ptrv(body)};
-      // 类体建类（类体元素已入 body；pyl_call 参数经栈复制有根；
-      // 调用返回后至 dict_set 间无脚本重入点 → 无需额外 pin）
-      Value cls = pyl_call(vm, cc, args, 3);
-      dict_set(vm, dt->globals, v_ptrv(pyl_str_c(vm, "datetime")), cls);
-    }
-    mod_fn(vm, dt, "now", dt_now);
-    mod_fn(vm, dt, "fromtimestamp", dt_fromtimestamp);
-  }
+  // datetime 模块已迁脚本库（prelude DATETIME_SRC，v0.10——D9 纯计算走语言库；
+  // native 底座为 time.localtime/gmtime/mktime 三平台函数）
 
   Module* json = new_module(vm, "json");
   mod_fn(vm, json, "dumps", js_dumps);

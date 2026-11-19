@@ -1541,6 +1541,296 @@ async def sock_accept(lfd):
     return await fut
 )PYL";
 
+// datetime 模块（v0.10，D9 纯计算走语言库）：timedelta/timezone/datetime 全集——
+// 构造/算术/比较/时区（固定偏移）/ISO 解析。native 底座仅 time.localtime/gmtime/
+// mktime 三平台函数。兼容 v0.4 native 最小集：now/fromtimestamp 属性 year..second、
+// timestamp()/weekday()/__str__（160 套件原样通过）
+static const char* DATETIME_SRC = R"PYL(
+import time
+
+_US_DAY = 86400000000  # 一日微秒数（int48 界外→堆 Int64，精确）
+
+def _days_from_civil(y, m, d):
+    # proleptic Gregorian：日序（1970-01-01 = 0；Howard Hinnant 算法）
+    y2 = y - (1 if m <= 2 else 0)
+    era = (y2 if y2 >= 0 else y2 - 399) // 400
+    yoe = y2 - era * 400
+    doy = (153 * (m + (-3 if m > 2 else 9)) + 2) // 5 + d - 1
+    doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
+    return era * 146097 + doe - 719468
+
+def _civil_from_days(z):
+    z2 = z + 719468
+    era = (z2 if z2 >= 0 else z2 - 146096) // 146097
+    doe = z2 - era * 146097
+    yoe = (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365
+    y = yoe + era * 400
+    doy = doe - (365 * yoe + yoe // 4 - yoe // 100)
+    mp = (5 * doy + 2) // 153
+    d = doy - (153 * mp + 2) // 5 + 1
+    m = mp + (3 if mp < 10 else -9)
+    return (y + (1 if m <= 2 else 0), m, d)
+
+class timedelta:
+    """时间差：内部 _us 总微秒（int）。days/seconds/microseconds 构造期物化
+    （只读约定——@property 类体内触编译缺陷，规避）"""
+    def __init__(self, days=0, seconds=0, microseconds=0, milliseconds=0,
+                 minutes=0, hours=0, weeks=0):
+        us = ((weeks * 604800 + days * 86400 + hours * 3600 +
+               minutes * 60 + seconds) * 1000000 +
+              milliseconds * 1000 + microseconds)
+        self._us = us
+        self.days = us // _US_DAY
+        self.seconds = (us // 1000000) % 86400
+        self.microseconds = us % 1000000
+    def total_seconds(self):
+        return self._us / 1000000
+    def _mk(us):
+        return timedelta(microseconds=us)
+    def __add__(self, other):
+        if isinstance(other, timedelta):
+            return timedelta._mk(self._us + other._us)
+        return NotImplemented
+    def __sub__(self, other):
+        if isinstance(other, timedelta):
+            return timedelta._mk(self._us - other._us)
+        return NotImplemented
+    def __neg__(self):
+        return timedelta._mk(-self._us)
+    def __abs__(self):
+        return timedelta._mk(self._us if self._us >= 0 else -self._us)
+    def __mul__(self, n):
+        if isinstance(n, int):
+            return timedelta._mk(self._us * n)
+        return timedelta._mk(int(self._us * n))
+    def __rmul__(self, n):
+        return self.__mul__(n)
+    def __floordiv__(self, other):
+        if isinstance(other, timedelta):
+            return self._us // other._us
+        return timedelta._mk(self._us // other)
+    def __eq__(self, other):
+        return isinstance(other, timedelta) and self._us == other._us
+    def _ck(self, other, op):
+        if not isinstance(other, timedelta):
+            raise TypeError("'" + op + "' not supported between instances of 'timedelta' and '" + type(other).__name__ + "'")
+        return other._us
+    def __lt__(self, other):
+        return self._us < self._ck(other, '<')
+    def __le__(self, other):
+        return self._us <= self._ck(other, '<=')
+    def __gt__(self, other):
+        return self._us > self._ck(other, '>')
+    def __ge__(self, other):
+        return self._us >= self._ck(other, '>=')
+    def __str__(self):
+        us = self._us
+        if us == 0:
+            return '0:00:00'
+        # 地板分解（CPython 形态）：负差 = 负天数 + 正余量（-5h → -1 day, 19:00:00；
+        # us<0 ⇒ days≤-1，符号由天数携带）；微秒恒 6 位（3.12 不去尾零）
+        days = us // _US_DAY
+        rem = us - days * _US_DAY
+        secs, mus = divmod(rem, 1000000)
+        h, r = divmod(secs, 3600)
+        mi, s = divmod(r, 60)
+        head = ''
+        if days:
+            head = str(days) + ' day' + ('s' if days != 1 and days != -1 else '') + ', '
+        if mus:
+            return head + '%d:%02d:%02d.%06d' % (h, mi, s, mus)
+        return head + '%d:%02d:%02d' % (h, mi, s)
+    def __repr__(self):
+        # 零分量省略（CPython 形态）；全零 → datetime.timedelta(0)
+        parts = []
+        if self.days:
+            parts.append('days=%d' % self.days)
+        if self.seconds:
+            parts.append('seconds=%d' % self.seconds)
+        if self.microseconds:
+            parts.append('microseconds=%d' % self.microseconds)
+        if not parts:
+            return 'datetime.timedelta(0)'
+        return 'datetime.timedelta(' + ', '.join(parts) + ')'
+
+class timezone:
+    """固定偏移时区（|offset| < 24h）；timezone.utc 即零偏移"""
+    def __init__(self, offset):
+        if not isinstance(offset, timedelta):
+            raise TypeError('offset must be a timedelta')
+        if offset._us <= -_US_DAY or offset._us >= _US_DAY:
+            raise ValueError('offset must be strictly between -timedelta(hours=24) and timedelta(hours=24)')
+        self._offset = offset._us
+    def utcoffset(self, dt=None):
+        return timedelta(microseconds=self._offset)
+    def tzname(self, dt=None):
+        return str(self)
+    def __str__(self):
+        us = self._offset
+        if us == 0:
+            return 'UTC'  # 零偏移特例（CPython）
+        sign = '+' if us >= 0 else '-'
+        if us < 0:
+            us = -us
+        secs, mus = divmod(us, 1000000)
+        h = secs // 3600
+        mi = (secs // 60) % 60
+        if mus:
+            return 'UTC%s%02d:%02d:%06d' % (sign, h, mi, mus)
+        return 'UTC%s%02d:%02d' % (sign, h, mi)
+    def __repr__(self):
+        return 'datetime.timezone(timedelta(seconds=%d))' % (self._offset // 1000000)
+
+timezone.utc = timezone(timedelta(0))
+
+# 模块级便捷入口（v0.4 native 最小集兼容层：datetime.fromtimestamp/now 原为
+# 模块函数；CPython 对应为 datetime.datetime.*——两形态并存）
+def now(tz=None):
+    return datetime.now(tz)
+
+def fromtimestamp(ts, tz=None):
+    return datetime.fromtimestamp(ts, tz)
+
+class datetime:
+    """naive（tz=None，墙钟本地系）或 aware（固定偏移 tz）。内部字段即公历分量"""
+    def __init__(self, year, month, day, hour=0, minute=0, second=0,
+                 microsecond=0, tzinfo=None):
+        if not (1 <= month <= 12 and 1 <= day <= 31):
+            raise ValueError('invalid date')
+        if _civil_from_days(_days_from_civil(year, month, day)) != (year, month, day):
+            raise ValueError('day is out of range for month')  # 如 2 月 29 日平年
+        self.year = year
+        self.month = month
+        self.day = day
+        self.hour = hour
+        self.minute = minute
+        self.second = second
+        self.microsecond = microsecond
+        self.tzinfo = tzinfo
+    # ---------- 换算核心 ----------
+    def _total_us(self):
+        # naive：墙钟微秒；aware：绝对 UTC 微秒
+        days = _days_from_civil(self.year, self.month, self.day)
+        us = (days * 86400 + self.hour * 3600 + self.minute * 60 +
+              self.second) * 1000000 + self.microsecond
+        if self.tzinfo is not None:
+            us = us - self.tzinfo._offset
+        return us
+    @staticmethod
+    def _from_total_us(us, tz):
+        days, rem = divmod(us, _US_DAY)
+        y, m, d = _civil_from_days(days)
+        secs, mus = divmod(rem, 1000000)
+        return datetime(y, m, d, secs // 3600, (secs // 60) % 60, secs % 60,
+                        mus, tz)
+    # ---------- 类方法构造 ----------
+    @classmethod
+    def now(cls, tz=None):
+        ts = time.time()
+        return cls.fromtimestamp(ts, tz)
+    @classmethod
+    def fromtimestamp(cls, ts, tz=None):
+        whole = int(ts)
+        mus = int((ts - whole) * 1000000 + (0.5 if ts >= 0 else -0.5))
+        if tz is None:
+            lt = time.localtime(whole)
+            return cls(lt['year'], lt['month'], lt['day'], lt['hour'],
+                       lt['minute'], lt['second'], mus, None)
+        gt = time.gmtime(whole)
+        return cls(gt['year'], gt['month'], gt['day'], gt['hour'],
+                   gt['minute'], gt['second'], mus, tz)
+    @classmethod
+    def fromisoformat(cls, s):
+        if type(s).__name__ != 'str' or len(s) < 10:
+            raise ValueError('Invalid isoformat string: ' + str(s))
+        y = int(s[0:4])
+        mo = int(s[5:7])
+        d = int(s[8:10])
+        h = mi = sec = us = 0
+        if len(s) > 10:
+            if len(s) < 16 or s[10] not in (' ', 'T') or s[13] != ':':
+                raise ValueError('Invalid isoformat string: ' + str(s))
+            h = int(s[11:13])
+            mi = int(s[14:16])
+            if len(s) >= 19:
+                if s[16] != ':':
+                    raise ValueError('Invalid isoformat string: ' + str(s))
+                sec = int(s[17:19])
+                if len(s) > 19:
+                    if s[19] != '.' or len(s) < 21:
+                        raise ValueError('Invalid isoformat string: ' + str(s))
+                    fp = (s[20:] + '000000')[:6]
+                    us = int(fp)
+            elif len(s) != 16:
+                raise ValueError('Invalid isoformat string: ' + str(s))
+        return cls(y, mo, d, h, mi, sec, us)
+    # ---------- 实例协议 ----------
+    def utcoffset(self):
+        if self.tzinfo is None:
+            return None
+        return timedelta(microseconds=self.tzinfo._offset)
+    def timestamp(self):
+        if self.tzinfo is None:
+            return time.mktime(self.year, self.month, self.day, self.hour,
+                               self.minute, self.second) + self.microsecond / 1000000
+        return self._total_us() / 1000000
+    def weekday(self):
+        return (_days_from_civil(self.year, self.month, self.day) + 3) % 7
+    def __add__(self, other):
+        if isinstance(other, timedelta):
+            return datetime._from_total_us(self._total_us() + other._us,
+                                           self.tzinfo)
+        return NotImplemented
+    def __sub__(self, other):
+        if isinstance(other, timedelta):
+            return datetime._from_total_us(self._total_us() - other._us,
+                                           self.tzinfo)
+        if isinstance(other, datetime):
+            if (self.tzinfo is None) != (other.tzinfo is None):
+                raise TypeError("can't subtract offset-naive and offset-aware datetimes")
+            return timedelta._mk(self._total_us() - other._total_us())
+        return NotImplemented
+    def __eq__(self, other):
+        if not isinstance(other, datetime):
+            return False
+        if (self.tzinfo is None) != (other.tzinfo is None):
+            return False
+        return self._total_us() == other._total_us()
+    def _ck(self, other, op):
+        if not isinstance(other, datetime):
+            raise TypeError("'" + op + "' not supported between instances of 'datetime' and '" + type(other).__name__ + "'")
+        if (self.tzinfo is None) != (other.tzinfo is None):
+            raise TypeError("can't compare offset-naive and offset-aware datetimes")
+        return other._total_us()
+    def __lt__(self, other):
+        return self._total_us() < self._ck(other, '<')
+    def __le__(self, other):
+        return self._total_us() <= self._ck(other, '<=')
+    def __gt__(self, other):
+        return self._total_us() > self._ck(other, '>')
+    def __ge__(self, other):
+        return self._total_us() >= self._ck(other, '>=')
+    def __str__(self):
+        head = '%04d-%02d-%02d %02d:%02d:%02d' % (
+            self.year, self.month, self.day, self.hour, self.minute, self.second)
+        if self.microsecond:
+            head = head + '.' + '%06d' % self.microsecond  # 恒 6 位（3.12 不去尾零）
+        if self.tzinfo is not None:
+            us = self.tzinfo._offset
+            sign = '+' if us >= 0 else '-'
+            if us < 0:
+                us = -us
+            h = us // 3600000000
+            mi = (us // 60000000) % 60
+            head = head + '%s%02d:%02d' % (sign, h, mi)
+        return head
+    def __repr__(self):
+        return ('datetime.datetime(%d, %d, %d, %d, %d, %d' %
+                (self.year, self.month, self.day, self.hour, self.minute,
+                 self.second)) + (', %d' % self.microsecond if self.microsecond else '') + ')'
+
+)PYL";
+
 // threads 模块（v0.10）：Lua 式单线程多 universe 并发（native 底座 core/channel.cpp，
 // rt_register_threads 注入 __th_* natives；PYLUA_NO_PRELUDE 时模块不建、natives 跳过）
 static const char* THREADS_SRC = R"PYL(
@@ -1733,6 +2023,7 @@ void rt_run_script_modules(VM& vm) {
   run_script_module(vm, "hashutil", HASHUTIL_SRC);
   run_script_module(vm, "serialize", SERIALIZE_SRC);  // v0.6：对象序列化（实例/循环引用）
   run_script_module(vm, "asyncio", ASYNCIO_SRC);      // v0.8：async/await 核心（无 I/O；libuv 后置段）
+  run_script_module(vm, "datetime", DATETIME_SRC);    // v0.10：timedelta/timezone/datetime（D9 迁语言库）
   // threads 模块懒加载（v0.10）：首次 import threads 时经 import.cpp 内建脚本模块
   // 挂点编译注入（pyl_run_threads_module）——不 import 的程序保持 bootstrap 基线
   // 编译足迹（规避存量 codegen 跨编译单元寄存器基址泄漏，tests/await_regs_bug_repro.pyl）
