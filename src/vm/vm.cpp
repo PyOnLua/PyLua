@@ -221,6 +221,18 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
       default: break;
     }
   }
+  // bytes 族拼接（v0.10）：跨型可拼，结果类型随左操作数（CPython 一致）
+  if (op == OP_ADD && v_is_byteslike(a) && v_is_byteslike(b)) {
+    if (v_ptr(a)->tt == T_BYTES)
+      return v_ptrv(pyl_bytes_concat(vm, v_bl_data(a), v_bl_len(a),
+                                     v_bl_data(b), v_bl_len(b)));
+    uint32_t an = v_bl_len(a), bn = v_bl_len(b);
+    ByteArray* out = pyl_new_bytearray(vm, v_bl_data(a), an);
+    bytearray_reserve(vm, out, an + bn);
+    if (bn) memcpy(out->data + an, v_bl_data(b), bn);
+    out->size = an + bn;
+    return v_ptrv(out);
+  }
   // set 运算：| & - ^（结果 frozen 随左操作数，与 Python 类型规则一致）
   if (v_is_ptr(a) && v_is_ptr(b) && v_ptr(a)->tt == T_SET && v_ptr(b)->tt == T_SET &&
       (op == OP_BOR || op == OP_BAND || op == OP_SUB || op == OP_BXOR)) {
@@ -264,6 +276,25 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
     int64_t n;
     if (v_is_ptr(a) && v_as_int64(vm, b, &n) && n >= 0) {
       List* tmp = pyl_new_list(vm);
+      if (v_is_byteslike(a)) {  // bytes 族重复（v0.10；同型返回）
+        uint32_t ln = v_bl_len(a);
+        uint64_t total = (uint64_t)ln * (uint64_t)n;
+        if (total > 0x3FFFFFFF) pyl_error(vm, EXC_OVERFLOW, "bytes repeat too large");
+        if (v_ptr(a)->tt == T_BYTES) {
+          Bytes* out = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + (size_t)total);
+          for (uint64_t off = 0; off < total; off += ln)
+            memcpy(out->data + off, v_bl_data(a), ln);
+          out->len = (uint32_t)total;
+          out->hash = str_hash(out->data, out->len);
+          return v_ptrv(out);
+        }
+        ByteArray* out = pyl_new_bytearray(vm, nullptr, 0);
+        bytearray_reserve(vm, out, (uint32_t)total ? (uint32_t)total : 1);
+        for (uint64_t off = 0; off < total; off += ln)
+          memcpy(out->data + off, v_bl_data(a), ln);
+        out->size = (uint32_t)total;
+        return v_ptrv(out);
+      }
       if (v_ptr(a)->tt == T_STR) {
         Str* s = (Str*)v_ptr(a);
         StrBuf sb;
@@ -285,6 +316,26 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
       }
     }
     if (v_is_ptr(b) && v_as_int64(vm, a, &n) && n >= 0) {
+      if (v_is_byteslike(b)) {  // int * bytes 族（对称）
+        Value sv = b;
+        uint32_t ln = v_bl_len(sv);
+        uint64_t total = (uint64_t)ln * (uint64_t)n;
+        if (total > 0x3FFFFFFF) pyl_error(vm, EXC_OVERFLOW, "bytes repeat too large");
+        if (v_ptr(sv)->tt == T_BYTES) {
+          Bytes* out = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + (size_t)total);
+          for (uint64_t off = 0; off < total; off += ln)
+            memcpy(out->data + off, v_bl_data(sv), ln);
+          out->len = (uint32_t)total;
+          out->hash = str_hash(out->data, out->len);
+          return v_ptrv(out);
+        }
+        ByteArray* out = pyl_new_bytearray(vm, nullptr, 0);
+        bytearray_reserve(vm, out, (uint32_t)total ? (uint32_t)total : 1);
+        for (uint64_t off = 0; off < total; off += ln)
+          memcpy(out->data + off, v_bl_data(sv), ln);
+        out->size = (uint32_t)total;
+        return v_ptrv(out);
+      }
       if (v_ptr(b)->tt == T_STR) {
         Str* s = (Str*)v_ptr(b);
         StrBuf sb;
@@ -669,9 +720,59 @@ static int push_pyframe(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs,
   co->ci->next = ci;
   co->ci = ci;
   ci->frame_top = func_idx + 1 + p->maxstack;
+  ci->entry_top = co->stack_top;  // 压帧前顶（precall 已保证 ≥ func+nargs+2：调用区完整入根）
   if (co->stack_top < ci->frame_top) co->stack_top = ci->frame_top;
   bind_args(vm, func_idx, fn, nargs, kw);
   return PRE_PY_FRAME;
+}
+
+// bytes()/bytearray() 共体（v0.10）：无参→空 / str→UTF-8 字节 / bytes 族→拷贝 /
+// int n→n 零字节（CPython 语义）/ int 迭代（元素须 0..255）→组装
+static Value bytes_ctor(VM& vm, bool mut, Value a0, int nargs) {
+  if (nargs == 0)
+    return mut ? v_ptrv(pyl_new_bytearray(vm, nullptr, 0))
+               : v_ptrv(pyl_new_bytes(vm, "", 0));
+  if (v_is_ptr(a0) && v_ptr(a0)->tt == T_STR) {
+    Str* s = (Str*)v_ptr(a0);
+    return mut ? v_ptrv(pyl_new_bytearray(vm, s->data, s->len))
+               : v_ptrv(pyl_new_bytes(vm, s->data, s->len));
+  }
+  if (v_is_byteslike(a0))
+    return mut ? v_ptrv(pyl_new_bytearray(vm, v_bl_data(a0), v_bl_len(a0)))
+               : v_ptrv(pyl_new_bytes(vm, v_bl_data(a0), v_bl_len(a0)));
+  int64_t n;
+  if (v_as_int64(vm, a0, &n)) {
+    if (n < 0) pyl_error(vm, EXC_VALUE, "negative count");
+    if (n > 0x3FFFFFFF) pyl_error(vm, EXC_OVERFLOW, "bytes too large");
+    if (mut) {
+      ByteArray* b = pyl_new_bytearray(vm, nullptr, 0);
+      bytearray_reserve(vm, b, (uint32_t)(n ? n : 1));
+      if (n) memset(b->data, 0, (size_t)n);
+      b->size = (uint32_t)n;
+      return v_ptrv(b);
+    }
+    Bytes* b = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + (size_t)n);
+    if (n) memset(b->data, 0, (size_t)n);
+    b->len = (uint32_t)n;
+    b->hash = str_hash(b->data, b->len);
+    return v_ptrv(b);
+  }
+  // 迭代组装：先入 bytearray（跨迭代挂根），immutable 收尾一次转 Bytes
+  ByteArray* b = pyl_new_bytearray(vm, nullptr, 0);
+  uint32_t pin = gc_pin(vm, v_ptrv(b));
+  {
+    Value it = pyl_getiter(vm, a0), out;
+    while (pyl_iternext(vm, it, &out)) {
+      int64_t bv;
+      if (!v_as_int64(vm, out, &bv) || bv < 0 || bv > 255)
+        pyl_error(vm, EXC_VALUE, "bytes must be in range(0, 256)");
+      bytearray_push(vm, b, (uint8_t)bv);
+      vm.co->stack[pin] = v_ptrv(b);
+    }
+  }
+  Value r = mut ? v_ptrv(b) : v_ptrv(pyl_new_bytes(vm, b->data, b->size));
+  gc_unpin(vm, pin);
+  return r;
 }
 
 static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs) {
@@ -769,6 +870,8 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs) {
       }
       return v_ptrv(s);
     }
+    case PK_BYTES: case PK_BYTEARRAY:  // bytes()/bytearray()（v0.10）
+      return bytes_ctor(vm, t->prim_kind == PK_BYTEARRAY, a0, nargs);
     default: break;
   }
   return VAL_UNDEF;
@@ -876,7 +979,7 @@ static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** ba
         TryBlock* tb = &p->tryb[t];
         if (fault >= tb->start && fault < tb->end) {
           close_upvals_from(vm, ci->base);
-          vm.co->stack_top = ci->frame_top;
+          stack_shrink_top(vm.co, ci->frame_top);
           Value* base = ci->base;
           for (uint32_t i = tb->depth; i < p->maxstack; i++) base[i] = VAL_UNDEF;
           base[tb->depth] = vm.err;
@@ -930,9 +1033,9 @@ static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** ba
     close_upvals_from(vm, ci->base);
     vm.co->ci = ci->prev;
     vm.co->ci->next = nullptr;
-    vm.co->stack_top = (vm.co->ci == &vm.co->base_ci)
-                           ? (uint32_t)(ci->func - vm.co->stack)
-                           : vm.co->ci->frame_top;
+    stack_shrink_top(vm.co, (vm.co->ci == &vm.co->base_ci)
+                                ? (uint32_t)(ci->func - vm.co->stack)
+                                : ci->entry_top);
     ci_free(vm, ci);
   }
 }
@@ -1014,6 +1117,28 @@ enter_loop:;
       int tn = snprintf(tb, sizeof(tb), "[vm] pc=%u op=%s A=%d B=%d C=%d\n",
                         (uint32_t)(pc - proto->code), op_name(op), (int)i_a(inst), (int)i_b(inst), (int)i_c(inst));
       if (tn > 0) { if (tn > (int)sizeof(tb) - 1) tn = (int)sizeof(tb) - 1; _write(2, tb, (unsigned)tn); }
+    }
+    {  // [实验 D] 哨兵：栈槽引用 T_DICT 尸体 → 打印（定位写入者）
+      extern uintptr_t pyl_dbg_dead_ptrs[512];
+      extern unsigned pyl_dbg_dead_n;
+      if (pyl_dbg_dead_n) {
+        char tb2[192];
+        unsigned cnt = pyl_dbg_dead_n < 512 ? pyl_dbg_dead_n : 512;
+        Coroutine* c0 = vm.co;
+        for (uint32_t si = 0; si < c0->stacksize; si++) {
+          Value sv = c0->stack[si];
+          if (!v_is_ptr(sv)) continue;
+          uintptr_t sp = (uintptr_t)v_ptr(sv);
+          for (unsigned di = 0; di < cnt; di++)
+            if (pyl_dbg_dead_ptrs[di] == sp) {
+              int tn2 = snprintf(tb2, sizeof(tb2),
+                  "[vm] SENTINEL-HIT: dead-dict %p referenced by stack[%u]%s top=%u (before op above)\n",
+                  (void*)sp, si, (si >= c0->stack_top) ? " (ABOVE TOP)" : "", c0->stack_top);
+              if (tn2 > 0) _write(2, tb2, (unsigned)tn2);
+              break;
+            }
+        }
+      }
     }
 #endif
     pc++;
@@ -1417,12 +1542,18 @@ enter_loop:;
       close_upvals_from(vm, base);
       CallInfo* done = ci;
       Coroutine* co = vm.co;
-      *done->func = result;  // 先写回（归还节点前）
       co->ci = done->prev;
       co->ci->next = nullptr;
-      co->stack_top = (co->ci == &co->base_ci)
-                          ? (uint32_t)(done->func - co->stack)
-                          : co->ci->frame_top;
+      // 先收缩清死区（result 已提入局部；func 槽在清区内），后写回返回值——
+      // 若先写后清会把刚落位的返回值清成 None（pyl_call 读回 None）。
+      // 收缩目标 = 本帧 entry_top（压帧前顶）：native 调用链下调用区位于 caller
+      // frame_top 之上，按 frame_top 收缩会清掉 native 活动区（v0.9 修复回归点：
+      // re.error 实例槽被清 → pyl_call(cls) 得 None → 抛 None）。
+      // 返回值暂居 top 之上（非根）：消费者（pyl_call_kw/pyl_resume）紧随读取，中间无分配点
+      stack_shrink_top(co, (co->ci == &co->base_ci)
+                                ? (uint32_t)(done->func - co->stack)
+                                : done->entry_top);
+      *done->func = result;  // 写回 func 槽（归还节点前）
       ci_free(vm, done);
 #ifdef PYL_VM_TRACE
       {
@@ -1591,7 +1722,7 @@ Value pyl_call_kw(VM& vm, Value f, Value* args, uint32_t nargs, Dict* kw) {
   } else {
     r = co->stack[top];
   }
-  co->stack_top = top;
+  stack_shrink_top(co, top);
   if (vm.err_pending) pyl_throw(vm, vm.err);  // 上抛到外层
   return r;
 }

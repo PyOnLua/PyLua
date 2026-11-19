@@ -80,6 +80,12 @@ static int run_suite(const char* dir) {
     uint32_t outlen = 0;
     char* expect = read_file(outpath.c_str(), &outlen);
     VM* vm = vm_create();
+    // 脚本目录入 import 查找序（与 CLI 脚本路径一致；threads spawn 的子 VM 经
+    // script_dir 继承找到套件内辅助模块，v0.10）
+    {
+      fs::path dir = fs::path(f).parent_path();
+      if (!dir.empty()) pyl_set_script_dir(*vm, dir.string().c_str());
+    }
     FILE* cap = tmpfile();
     vm->out = cap;
     vm->errout = cap;
@@ -101,6 +107,7 @@ static int run_suite(const char* dir) {
     free(src);
     free(expect);
     vm_destroy(vm);
+    pyl_threads_shutdown(true);  // threads（v0.10）：join 未收尾线程，防输出串扰后续用例
   }
   printf("== suite: %d passed, %d failed ==\n", pass, fail);
   return fail ? 1 : 0;
@@ -187,6 +194,7 @@ int main(int argc, char** argv) {
     VM* vm = vm_create();
     int rc = pyl_run_source(*vm, inline_code, (uint32_t)strlen(inline_code), "<cmd>");
     vm_destroy(vm);
+    pyl_threads_shutdown(true);  // 非守护线程 join（CPython 退出语义）
     return rc;
   }
   if (script) {
@@ -210,15 +218,16 @@ int main(int argc, char** argv) {
         vm_destroy(vm);
         return 2;
       }
-      // 脚本目录入 import 查找序（sys.path[0]）
+      // 脚本目录入 import 查找序（sys.path[0]；per-VM）
       {
         fs::path dir = fs::path(script).parent_path();
-        if (!dir.empty()) pyl_set_script_dir(dir.string().c_str());
+        if (!dir.empty()) pyl_set_script_dir(*vm, dir.string().c_str());
       }
       rc = pyl_run_source(*vm, src, len, script);
       free(src);
     }
     vm_destroy(vm);
+    pyl_threads_shutdown(true);  // 非守护线程 join（CPython 退出语义）
     return rc;
   }
   return repl();

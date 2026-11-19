@@ -1,0 +1,58 @@
+# threads × asyncio（v0.10）：arecv/ajoin 跨线程唤醒闭环——事件循环空转点 poll 被发送方
+# PQCS/self-pipe 唤醒提前返回，_run_once 顶部 drain 收割 Future。
+# 注：分节小函数结构——async def 内局部变量+await 超过 ~15 个会触发存量 codegen
+# 寄存器缺陷（tests/await_regs_bug_repro.pyl，待专项修复）
+import asyncio
+import threads
+
+async def sec1():
+    ch = threads.channel()
+    t = threads.spawn('236_thmod.echo', args=('ok',), channels=(ch,))
+    v = await threads.arecv(ch)
+    r = await threads.ajoin(t)
+    print('sec1:', v, r)
+
+async def sec2():
+    chs = []
+    ts = []
+    for i in range(3):
+        chs.append(threads.channel())
+    for i in range(3):
+        ts.append(threads.spawn('236_thmod.sum_n', args=(5,), channels=(chs[i],)))
+    aws = []
+    for c in chs:
+        aws.append(threads.arecv(c))
+    vs = await asyncio.gather(*aws)
+    aws2 = []
+    for tt in ts:
+        aws2.append(threads.ajoin(tt))
+    rs = await asyncio.gather(*aws2)
+    print('sec2:', vs, rs)
+
+async def sec3():
+    # arecv EOF：已关闭且空 → threads.Closed
+    ch3 = threads.channel()
+    threads.close(ch3)
+    try:
+        await threads.arecv(ch3)
+        print('sec3: no-eof')
+    except Exception as e:
+        print('sec3:', type(e).__name__)
+
+async def sec4():
+    # 线程唤醒与 asyncio.sleep 定时器并存（事件循环混合等待源不死锁）
+    ch4 = threads.channel()
+    t4 = threads.spawn('236_thmod.echo', args=('wake',), channels=(ch4,))
+    v4 = await threads.arecv(ch4)
+    await asyncio.sleep(0.01)
+    r4 = await threads.ajoin(t4)
+    print('sec4:', v4, r4)
+
+async def main():
+    await sec1()
+    await sec2()
+    await sec3()
+    await sec4()
+
+asyncio.run(main())
+print('done')

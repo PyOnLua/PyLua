@@ -1,0 +1,60 @@
+# threads（v0.10）：Lua 式多 universe——spawn/join/is_alive + channel 同步收发/有界/关闭
+import threads
+
+
+# spawn/join/is_alive + 返回值（serialize 拷贝往返）
+t = threads.spawn('236_thmod.add', args=(19, 23))
+print(threads.is_alive(t))
+print(threads.join(t))
+print(threads.is_alive(t))
+
+# channel 前置接线：子线程以 f(*(channels + args)) 调用
+ch = threads.channel()
+t2 = threads.spawn('236_thmod.echo', args=('hi',), channels=(ch,))
+print(threads.recv(ch))
+print(threads.join(t2))
+
+# 多线程并发计算 + channel 聚合
+ch2 = threads.channel()
+ts = []
+for i in range(4):
+    ts.append(threads.spawn('236_thmod.sum_n', args=(i + 1,), channels=(ch2,)))
+total = 0
+for i in range(4):
+    total = total + threads.recv(ch2)
+for i in range(4):
+    threads.join(ts[i])
+print('sum:', total)
+
+# 子线程异常 → join 抛 RuntimeError（跨 VM 异常降级文本）
+ch3 = threads.channel()
+t3 = threads.spawn('236_thmod.fail', channels=(ch3,))
+print(threads.recv(ch3))
+try:
+    threads.join(t3)
+    print('no-exc')
+except Exception as e:
+    print('exc:', type(e).__name__)
+
+# 有界满 + 超时；关闭后语义（send 拒绝 / recv 排空后 Closed）
+b = threads.channel(cap=1)
+threads.send(b, 1)
+try:
+    threads.send(b, 2, timeout=0.03)
+    print('full: none')
+except Exception as e:
+    print('full:', type(e).__name__)
+print(threads.try_recv(b))
+threads.close(b)
+print(threads.try_recv(b))
+try:
+    threads.send(b, 3)
+    print('closed-send: none')
+except Exception as e:
+    print('closed-send:', type(e).__name__)
+try:
+    threads.recv(b)
+    print('closed-recv: none')
+except Exception as e:
+    print('closed-recv:', type(e).__name__)
+print('done')

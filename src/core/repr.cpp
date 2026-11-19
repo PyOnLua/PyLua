@@ -34,6 +34,36 @@ static Str* str_escape(VM& vm, Str* s) {
   return sb.finish(vm, false);
 }
 
+// bytes repr：b'..'（可打印 ASCII 直书；非打印/非 ASCII → \xHH；CPython 风格）
+static Str* bytes_escape(VM& vm, const uint8_t* p, uint32_t n) {
+  char q = '\'';
+  bool has_sq = false, has_dq = false;
+  for (uint32_t i = 0; i < n; i++) {
+    if (p[i] == '\'') has_sq = true;
+    if (p[i] == '"') has_dq = true;
+  }
+  if (has_sq && !has_dq) q = '"';
+  StrBuf sb;
+  sb.init();
+  sb.put(vm, "b", 1);
+  sb.putc1(vm, q);
+  for (uint32_t i = 0; i < n; i++) {
+    uint8_t c = p[i];
+    switch (c) {
+      case '\n': sb.put(vm, "\\n", 2); break;
+      case '\t': sb.put(vm, "\\t", 2); break;
+      case '\r': sb.put(vm, "\\r", 2); break;
+      case '\\': sb.put(vm, "\\\\", 2); break;
+      default:
+        if (c == (uint8_t)q) { sb.putc1(vm, '\\'); sb.putc1(vm, (char)c); }
+        else if (c < 0x20 || c >= 0x7F) sb.printfmt(vm, "\\x%02x", c);
+        else sb.putc1(vm, (char)c);
+    }
+  }
+  sb.putc1(vm, q);
+  return sb.finish(vm, false);
+}
+
 static Str* repr_impl(VM& vm, Value v, int depth) {
   if (depth > 20) return pyl_str_new(vm, "...", 3, false);
   if (v == VAL_NONE) return pyl_str_new(vm, "None", 4, true);
@@ -48,6 +78,17 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
     case T_INT64: return int_to_str(vm, ((Int64*)o)->v);
     case T_BIGINT: return bi_to_str(vm, (BigInt*)o);
     case T_STR: return str_escape(vm, (Str*)o);
+    case T_BYTES:
+      return bytes_escape(vm, (const uint8_t*)((Bytes*)o)->data, ((Bytes*)o)->len);
+    case T_BYTEARRAY: {  // bytearray(b'..') 包裹形态（CPython 一致）
+      Str* inner = bytes_escape(vm, ((ByteArray*)o)->data, ((ByteArray*)o)->size);
+      StrBuf sb;
+      sb.init();
+      sb.put(vm, "bytearray(", 10);
+      sb.put(vm, inner->data, inner->len);
+      sb.putc1(vm, ')');
+      return sb.finish(vm, false);
+    }
     case T_LIST: {
       List* l = (List*)o;
       StrBuf sb;
@@ -159,6 +200,10 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       Regex* re = (Regex*)o;
       return pyl_str_fmt(vm, "re.compile('%s')", re->pattern ? re->pattern->data : "");
     }
+    case T_CHANNEL:  // threads（v0.10）：句柄式
+      return pyl_str_fmt(vm, "<Channel id=%d>", ((Channel*)o)->cid);
+    case T_THREAD:
+      return pyl_str_fmt(vm, "<Thread id=%d>", ((ThreadH*)o)->tid);
     case T_REMATCH: {
       ReMatch* m = (ReMatch*)o;
       return pyl_str_fmt(vm, "<re.Match object; span=(%d, %d), match='%.*s'>",

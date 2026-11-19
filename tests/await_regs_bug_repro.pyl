@@ -1,0 +1,20 @@
+# 存量 codegen 缺陷复现（v0.10 threads 交付中发现；与 threads 无关——纯 asyncio）：
+# async def 内局部变量 + await 超过约 15 个时，低位寄存器被 await 脱糖临时量清写，
+# 首个局部变量读回 NameError（疑似 4-bit 寄存器域/脱糖槽位分配问题）。
+# 复现：pylua tests/await_regs_bug_repro.pyl → NameError: name 'p1' is not defined
+# 12 个局部不触发、16 个触发（_t12/_t16 二分）。修复前规避：协程内控制局部数
+# （拆小函数），或 await 后再使用变量前重新赋值。
+import asyncio
+
+def pad():
+    return 1
+
+async def main():
+    p1 = pad(); p2 = pad(); p3 = pad(); p4 = pad(); p5 = pad()
+    p6 = pad(); p7 = pad(); p8 = pad(); p9 = pad(); p10 = pad()
+    p11 = pad(); p12 = pad(); p13 = pad(); p14 = pad(); p15 = pad()
+    p16 = pad(); p17 = pad(); p18 = pad(); p19 = pad(); p20 = pad()
+    await asyncio.sleep(0.01)
+    print('p1 + p20 =', p1 + p20)
+
+asyncio.run(main())

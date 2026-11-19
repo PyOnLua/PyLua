@@ -25,6 +25,7 @@ struct Token {
   Tk kind;
   uint8_t kw;        // TK_KEYWORD: 关键字 id（KW_*）
   uint8_t op;        // TK_OP: OP_* 运算符 id（复用解析器自定义枚举 P_*）
+  uint8_t byts = 0;   // TK_STRING: b'' 前缀（v0.10）
   uint32_t line;
   uint16_t col = 0;  // 1 基列号（token 起始；诊断用，v0.4）
   int64_t ival;

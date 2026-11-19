@@ -145,11 +145,12 @@ std::vector<Token> Lexer::run() {
     Token t{};
     t.line = line;
     t.col = tok_col();  // token 起始列（诊断）
-    // 字符串前缀（r/f/rf/fr）
-    bool raw = false, fstr = false;
-    if ((c == 'r' || c == 'f' || c == 'R' || c == 'F') &&
+    // 字符串前缀（r/f/rf/fr/b/rb/br）
+    bool raw = false, fstr = false, byts = false;
+    if ((c == 'r' || c == 'f' || c == 'b' || c == 'R' || c == 'F' || c == 'B') &&
         (peekc(1) == '"' || peekc(1) == '\'' ||
-         ((peekc(1) == 'r' || peekc(1) == 'f' || peekc(1) == 'R' || peekc(1) == 'F') &&
+         ((peekc(1) == 'r' || peekc(1) == 'f' || peekc(1) == 'b' ||
+           peekc(1) == 'R' || peekc(1) == 'F' || peekc(1) == 'B') &&
           (peekc(2) == '"' || peekc(2) == '\'')))) {
       int p1 = peekc(1);
       char lo = (char)tolower(c);
@@ -157,16 +158,23 @@ std::vector<Token> Lexer::run() {
       if (p1 == '"' || p1 == '\'') {
         raw = lo == 'r';
         fstr = lo == 'f';
+        byts = lo == 'b';
         pos++;
       } else {
         raw = lo == 'r' || lo1 == 'r';
         fstr = lo == 'f' || lo1 == 'f';
+        byts = lo == 'b' || lo1 == 'b';
         pos += 2;
+      }
+      if (fstr && byts) {
+        err = {line, "bytes literal cannot have 'f' prefix"};
+        return {};
       }
     }
     if (peekc() == '"' || peekc() == '\'') {
       if (!lex_string(t, raw, fstr)) return {};
       if (fstr) t.kind = TK_FSTRING;
+      t.byts = byts ? 1 : 0;
       last_was_newline = false;
       out.push_back(t);
       continue;

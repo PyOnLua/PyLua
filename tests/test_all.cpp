@@ -238,6 +238,33 @@ static void test_fib_bytecode() {
   vm_destroy(vm);
 }
 
+// threads（v0.10）：spawn/join + channel 端到端（worker 为临时模块文件——spawn 的
+// "模块.函数" 引用语义；结果不对则以异常路径退出 rc=1 → CHECK 失败）
+static void test_threads_spawn() {
+  FILE* f = fopen("_thtest_mod.pyl", "w");
+  if (!f) { CHECK(false); return; }
+  fputs("import threads\n\ndef dbl(n):\n    return n * 2\n\n"
+        "def echo(ch, s):\n    threads.send(ch, s + '!')\n    return len(s)\n", f);
+  fclose(f);
+  VM* vm = vm_create();
+  const char* src =
+      "import threads\n"
+      "t = threads.spawn('_thtest_mod.dbl', args=(21,))\n"
+      "r = threads.join(t)\n"
+      "if r != 42:\n    raise ValueError('bad join result')\n"
+      "ch = threads.channel()\n"
+      "t2 = threads.spawn('_thtest_mod.echo', args=('go',), channels=(ch,))\n"
+      "v = threads.recv(ch)\n"
+      "r2 = threads.join(t2)\n"
+      "if v != 'go!' or r2 != 2:\n    raise ValueError('bad channel result')\n"
+      "print('thread-ok')\n";
+  int rc = pyl_run_source(*vm, src, (uint32_t)strlen(src), "<thtest>");
+  CHECK(rc == 0);
+  vm_destroy(vm);
+  pyl_threads_shutdown(true);
+  remove("_thtest_mod.pyl");
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   mark("[t] main entered\n");
@@ -251,6 +278,8 @@ int main() {
   test_containers();
   fprintf(stderr, "[t] fib...\n");
   test_fib_bytecode();
+  fprintf(stderr, "[t] threads...\n");
+  test_threads_spawn();
   printf("== tests: %d passed, %d failed ==\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

@@ -1465,15 +1465,21 @@ struct Parser {
         return n;
       }
       case TK_STRING: {
+        bool byts = t.byts != 0;
         Str* s = t.str;
         advance();
-        while (at(TK_STRING)) {
+        while (at(TK_STRING) && (cur().byts != 0) == byts) {  // 隐式拼接须同族
           StrBuf sb;
           sb.init();
           sb.put(vm, s->data, s->len);
           sb.put(vm, cur().str->data, cur().str->len);
           s = sb.finish(vm, false);
           advance();
+        }
+        if (byts) {  // b'..'：lexer 已解码转义，字节序列即 str 载荷（v0.10）
+          Node* n = nd(NK_Bytes);
+          n->str = s;
+          return n;
         }
         Node* n = nd(NK_Str);
         n->str = s;
