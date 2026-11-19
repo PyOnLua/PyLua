@@ -224,240 +224,212 @@ static Value os_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 
-// ---------------- json（encode/decode） ----------------
-static void json_encode_val(VM& vm, Value v, StrBuf& sb, int depth);
+// ---------------- json（yyjson 0.13.0 桥；D9 效率优先裁定保留 native） ----------------
+// 桥职责：PyLua 值 ↔ yyjson 树互转；yyjson 负责结构解析/转义/数字读写。
+// PyLua 语义保留：dict 键 str() 化（可重入脚本 → pin 纪律）、实例 __str__ 降级为
+// 字符串、深度 64 截断为 null、浮点打印沿用 dbl_repr 口径（经 raw 写出）。
+// v0.5 增益：loads 整数超 i64 界 → bigint 精确解析（BIGNUM_AS_RAW + bi_from_dec）；
+// dumps 对 Int64/bigint 精确输出（原 Int64 曾降级 str() 文本）。
+#include "yyjson.h"  // third_party/yyjson（构建期解压；build.sh -Ibuild/yyjson/src）
 
-static void json_encode_str(VM& vm, Str* s, StrBuf& sb) {
-  sb.putc1(vm, '"');
-  for (uint32_t i = 0; i < s->len; i++) {
-    unsigned char c = (unsigned char)s->data[i];
-    switch (c) {
-      case '"': sb.put(vm, "\\\"", 2); break;
-      case '\\': sb.put(vm, "\\\\", 2); break;
-      case '\n': sb.put(vm, "\\n", 2); break;
-      case '\t': sb.put(vm, "\\t", 2); break;
-      case '\r': sb.put(vm, "\\r", 2); break;
-      default:
-        if (c < 0x20) sb.printfmt(vm, "\\u%04x", c);
-        else sb.putc1(vm, (char)c);
-    }
-  }
-  sb.putc1(vm, '"');
+// VM 统一分配器 ↔ yyjson 自定义分配器（json 内存进 VM 记账；宿主自定义分配器同样生效）
+static void* yy_alc_malloc(void* ctx, size_t size) {
+  VM* vm = (VM*)ctx;
+  return vm->alloc_fn(vm->alloc_ud, nullptr, 0, size);
+}
+static void yy_alc_free(void* ctx, void* ptr) {
+  VM* vm = (VM*)ctx;
+  vm->alloc_fn(vm->alloc_ud, ptr, 0, 0);
+}
+static void* yy_alc_realloc(void* ctx, void* ptr, size_t old, size_t size) {
+  VM* vm = (VM*)ctx;
+  return vm->alloc_fn(vm->alloc_ud, ptr, old, size);
+}
+static yyjson_alc yy_alc_of(VM& vm) {
+  yyjson_alc alc;
+  alc.malloc = yy_alc_malloc;
+  alc.realloc = yy_alc_realloc;
+  alc.free = yy_alc_free;
+  alc.ctx = &vm;
+  return alc;
 }
 
-static void json_encode_val(VM& vm, Value v, StrBuf& sb, int depth) {
-  if (depth > 64) { sb.put(vm, "null", 4); return; }
-  if (v == VAL_NONE) { sb.put(vm, "null", 4); return; }
-  if (v == VAL_TRUE) { sb.put(vm, "true", 4); return; }
-  if (v == VAL_FALSE) { sb.put(vm, "false", 5); return; }
-  if (v_is_int(v)) { sb.printfmt(vm, "%lld", (long long)v_int(v)); return; }
+// yyjson 树 → PyLua 值（递归；容器跨子树分配挂根；深度上限防 C 栈溢出）
+static Value json_from_yy(VM& vm, yyjson_val* node, int depth) {
+  if (depth > 1024) pyl_error(vm, EXC_VALUE, "json: too deeply nested");
+  switch (yyjson_get_type(node)) {
+    case YYJSON_TYPE_NULL: return VAL_NONE;
+    case YYJSON_TYPE_BOOL: return yyjson_get_bool(node) ? VAL_TRUE : VAL_FALSE;
+    case YYJSON_TYPE_RAW: {  // BIGNUM_AS_RAW：超界数（v0.5：整数走 bigint 精确）
+      const char* r = yyjson_get_raw(node);
+      size_t rl = yyjson_get_len(node);
+      bool ok;
+      BigInt* b = bi_from_dec(vm, r, (uint32_t)rl, &ok);
+      if (ok) return bi_canonical(vm, b);
+      double d;  // 超界浮点（如 1e999）→ double（inf；CPython 同型）
+      if (str_to_double(r, (uint32_t)rl, &d)) return v_dblv(d);
+      pyl_error(vm, EXC_VALUE, "json: invalid number");
+    }
+    case YYJSON_TYPE_NUM: {
+      switch (yyjson_get_subtype(node)) {
+        case YYJSON_SUBTYPE_UINT: {
+          uint64_t u = yyjson_get_uint(node);
+          if (u <= (uint64_t)INT64_MAX) return pyl_int(vm, (int64_t)u);
+          char buf[24];  // > i64max 的 u64 → bigint
+          snprintf(buf, sizeof(buf), "%llu", (unsigned long long)u);
+          bool ok;
+          BigInt* b = bi_from_dec(vm, buf, (uint32_t)strlen(buf), &ok);
+          return bi_canonical(vm, b);
+        }
+        case YYJSON_SUBTYPE_SINT: return pyl_int(vm, yyjson_get_sint(node));
+        default: return v_dblv(yyjson_get_real(node));
+      }
+    }
+    case YYJSON_TYPE_STR:
+      return v_ptrv(pyl_str_new(vm, yyjson_get_str(node), yyjson_get_len(node), false));
+    case YYJSON_TYPE_ARR: {
+      List* l = pyl_new_list(vm);
+      uint32_t pin = gc_pin(vm, v_ptrv(l));
+      size_t n = yyjson_arr_size(node);
+      yyjson_val* it = yyjson_arr_get_first(node);
+      for (size_t k = 0; k < n && it; k++) {
+        list_push(vm, l, json_from_yy(vm, it, depth + 1));
+        it = unsafe_yyjson_get_next(it);
+      }
+      gc_unpin(vm, pin);
+      return v_ptrv(l);
+    }
+    case YYJSON_TYPE_OBJ: {
+      Dict* d = pyl_new_dict(vm);
+      uint32_t pin = gc_pin(vm, v_ptrv(d));
+      yyjson_obj_iter it;
+      yyjson_obj_iter_init(node, &it);
+      yyjson_val* key;
+      while ((key = yyjson_obj_iter_next(&it))) {
+        uint32_t kpin =
+            gc_pin(vm, v_ptrv(pyl_str_new(vm, yyjson_get_str(key), yyjson_get_len(key), false)));
+        Value v = json_from_yy(vm, yyjson_obj_iter_get_val(key), depth + 1);
+        dict_set(vm, d, vm.co->stack[kpin], v);
+        gc_unpin(vm, kpin);
+      }
+      gc_unpin(vm, pin);
+      return v_ptrv(d);
+    }
+    default:
+      pyl_error(vm, EXC_VALUE, "json: invalid value");
+  }
+}
+
+// PyLua 值 → yyjson mut 树（全部经拷贝构造：strncpy/rawncpy——doc 为 C 内存，
+// GC 不可见，不得零拷贝引用 GC Str；strvalue/迭代可重入脚本 → 每层 pin）
+static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int depth) {
+  if (depth > 64) return yyjson_mut_null(doc);  // 旧行为保留：深度截断为 null
+  if (v == VAL_NONE) return yyjson_mut_null(doc);
+  if (v == VAL_TRUE) return yyjson_mut_true(doc);
+  if (v == VAL_FALSE) return yyjson_mut_false(doc);
   if (v_is_double(v)) {
     double d = v_dbl(v);
-    if (d != d || d == HUGE_VAL || d == -HUGE_VAL) { sb.put(vm, "null", 4); return; }
-    Str* r = dbl_repr(vm, d);
-    sb.put(vm, r->data, r->len);
-    return;
+    if (d != d || d == HUGE_VAL || d == -HUGE_VAL) return yyjson_mut_null(doc);
+    Str* r = dbl_repr(vm, d);  // 沿用既有浮点口径（非 yyjson dtoa）
+    uint32_t pin = gc_pin(vm, v_ptrv(r));
+    yyjson_mut_val* out = yyjson_mut_rawncpy(doc, r->data, r->len);
+    gc_unpin(vm, pin);
+    return out;
   }
-  if (!v_is_ptr(v)) { sb.put(vm, "null", 4); return; }
-  GCObject* o = v_ptr(v);
-  // 元素可为自定义实例：pyl_strvalue 触发脚本 __str__ → GC 安全线；
-  // 容器在递归编码期间挂根（C 局部链不受根集保护）
+  int64_t i;
+  if (v_as_int64(vm, v, &i)) return yyjson_mut_int(doc, i);  // int48 + Int64 全域
+  if (v_is_bigint(v)) {  // v0.5：大整数精确数字输出
+    Str* r = bi_to_str(vm, (BigInt*)v_ptr(v));
+    uint32_t pin = gc_pin(vm, v_ptrv(r));
+    yyjson_mut_val* out = yyjson_mut_rawncpy(doc, r->data, r->len);
+    gc_unpin(vm, pin);
+    return out;
+  }
+  if (!v_is_ptr(v)) return yyjson_mut_null(doc);
   uint32_t pin = gc_pin(vm, v);
+  GCObject* o = v_ptr(v);
+  yyjson_mut_val* out = nullptr;
   switch (o->tt) {
     case T_STR: {
-      json_encode_str(vm, (Str*)o, sb);
+      Str* s = (Str*)o;
+      out = yyjson_mut_strncpy(doc, s->data, s->len);
       break;
     }
-    case T_LIST: {
-      List* l = (List*)o;
-      sb.putc1(vm, '[');
-      for (uint32_t i = 0; i < l->size; i++) {
-        if (i) sb.putc1(vm, ',');
-        json_encode_val(vm, l->items[i], sb, depth + 1);
+    case T_LIST: case T_TUPLE: {
+      Value* items;
+      uint32_t n;
+      if (o->tt == T_LIST) {
+        items = ((List*)o)->items;
+        n = ((List*)o)->size;
+      } else {
+        items = ((Tuple*)o)->items;
+        n = ((Tuple*)o)->len;
       }
-      sb.putc1(vm, ']');
-      break;
-    }
-    case T_TUPLE: {
-      Tuple* t = (Tuple*)o;
-      sb.putc1(vm, '[');
-      for (uint32_t i = 0; i < t->len; i++) {
-        if (i) sb.putc1(vm, ',');
-        json_encode_val(vm, t->items[i], sb, depth + 1);
-      }
-      sb.putc1(vm, ']');
+      out = yyjson_mut_arr(doc);
+      for (uint32_t k = 0; k < n; k++)
+        yyjson_mut_arr_add_val(out, json_to_yy(vm, doc, items[k], depth + 1));
       break;
     }
     case T_DICT: {
       Dict* d = (Dict*)o;
-      sb.putc1(vm, '{');
-      bool first = true;
-      for (uint32_t i = 0; i < d->esize; i++) {
-        if (d->entries[i].k == VAL_UNDEF) continue;
-        if (!first) sb.putc1(vm, ',');
-        first = false;
-        Str* k = pyl_strvalue(vm, d->entries[i].k);
-        json_encode_str(vm, k, sb);
-        sb.putc1(vm, ':');
-        json_encode_val(vm, d->entries[i].v, sb, depth + 1);
+      out = yyjson_mut_obj(doc);
+      for (uint32_t k = 0; k < d->esize; k++) {
+        if (d->entries[k].k == VAL_UNDEF) continue;
+        uint32_t kpin = gc_pin(vm, d->entries[k].k);
+        Str* ks = pyl_strvalue(vm, d->entries[k].k);  // 键 str() 化（可重入脚本）
+        uint32_t spin = gc_pin(vm, v_ptrv(ks));
+        yyjson_mut_val* kv = yyjson_mut_strncpy(doc, ks->data, ks->len);
+        gc_unpin(vm, spin);
+        yyjson_mut_val* vv = json_to_yy(vm, doc, d->entries[k].v, depth + 1);
+        gc_unpin(vm, kpin);
+        yyjson_mut_obj_add(out, kv, vv);
       }
-      sb.putc1(vm, '}');
       break;
     }
-    default: {
-      Str* r = pyl_strvalue(vm, v);
-      json_encode_str(vm, r, sb);
+    default: {  // 实例等 → __str__ 文本（旧行为保留）
+      Str* s = pyl_strvalue(vm, v);
+      uint32_t spin = gc_pin(vm, v_ptrv(s));
+      out = yyjson_mut_strncpy(doc, s->data, s->len);
+      gc_unpin(vm, spin);
       break;
     }
   }
   gc_unpin(vm, pin);
+  return out;
 }
-
-struct JsonParser {
-  VM& vm;
-  const char* p;
-  const char* end;
-  JsonParser(VM& v, const char* s, const char* e) : vm(v), p(s), end(e) {}
-  void ws() { while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++; }
-  Value parse() {
-    ws();
-    if (p >= end) pyl_error(vm, EXC_VALUE, "json: empty input");
-    switch (*p) {
-      case '{': return parse_obj();
-      case '[': return parse_arr();
-      case '"': return v_ptrv(parse_str());
-      case 't':
-        expect("true");
-        return VAL_TRUE;
-      case 'f':
-        expect("false");
-        return VAL_FALSE;
-      case 'n':
-        expect("null");
-        return VAL_NONE;
-      default: return parse_num();
-    }
-  }
-  void expect(const char* lit) {
-    size_t n = strlen(lit);
-    if ((size_t)(end - p) < n || memcmp(p, lit, n) != 0)
-      pyl_error(vm, EXC_VALUE, "json: invalid literal");
-    p += n;
-  }
-  Str* parse_str() {
-    p++;  // "
-    StrBuf sb;
-    sb.init();
-    while (p < end && *p != '"') {
-      if (*p == '\\') {
-        p++;
-        if (p >= end) break;
-        switch (*p) {
-          case 'n': sb.putc1(vm, '\n'); break;
-          case 't': sb.putc1(vm, '\t'); break;
-          case 'r': sb.putc1(vm, '\r'); break;
-          case '"': sb.putc1(vm, '"'); break;
-          case '\\': sb.putc1(vm, '\\'); break;
-          case '/': sb.putc1(vm, '/'); break;
-          case 'u': {
-            if (end - p < 5) pyl_error(vm, EXC_VALUE, "json: bad \\u");
-            uint32_t cp = 0;
-            for (int i = 1; i <= 4; i++) {
-              char h = p[i];
-              int d = h >= '0' && h <= '9' ? h - '0' : h >= 'a' && h <= 'f' ? h - 'a' + 10
-                                                : h >= 'A' && h <= 'F' ? h - 'A' + 10 : -1;
-              if (d < 0) pyl_error(vm, EXC_VALUE, "json: bad \\u");
-              cp = cp * 16 + (uint32_t)d;
-            }
-            p += 4;
-            char ub[4];
-            uint32_t un = 0;
-            if (cp < 0x80) ub[un++] = (char)cp;
-            else if (cp < 0x800) {
-              ub[un++] = (char)(0xC0 | (cp >> 6));
-              ub[un++] = (char)(0x80 | (cp & 0x3F));
-            } else {
-              ub[un++] = (char)(0xE0 | (cp >> 12));
-              ub[un++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-              ub[un++] = (char)(0x80 | (cp & 0x3F));
-            }
-            sb.put(vm, ub, un);
-            break;
-          }
-          default: pyl_error(vm, EXC_VALUE, "json: bad escape");
-        }
-        p++;
-      } else {
-        sb.putc1(vm, *p);
-        p++;
-      }
-    }
-    if (p >= end) pyl_error(vm, EXC_VALUE, "json: unterminated string");
-    p++;  // "
-    return sb.finish(vm, false);
-  }
-  Value parse_num() {
-    char* e = nullptr;
-    double d = strtod(p, &e);
-    if (e == p) pyl_error(vm, EXC_VALUE, "json: invalid number");
-    p = e;
-    // 先界检后转换（超大值直接 (int64_t) 是 UB）
-    if (fabs(d) < 9.2e18 && d == (double)(int64_t)d) return pyl_int(vm, (int64_t)d);
-    return v_dblv(d);
-  }
-  Value parse_arr() {
-    p++;  // [
-    List* l = pyl_new_list(vm);
-    ws();
-    if (p < end && *p == ']') { p++; return v_ptrv(l); }
-    while (p < end) {
-      list_push(vm, l, parse());
-      ws();
-      if (p < end && *p == ',') { p++; ws(); continue; }
-      break;
-    }
-    if (p >= end || *p != ']') pyl_error(vm, EXC_VALUE, "json: expected ']'");
-    p++;
-    return v_ptrv(l);
-  }
-  Value parse_obj() {
-    p++;  // {
-    Dict* d = pyl_new_dict(vm);
-    ws();
-    if (p < end && *p == '}') { p++; return v_ptrv(d); }
-    while (p < end) {
-      ws();
-      if (p >= end || *p != '"') pyl_error(vm, EXC_VALUE, "json: expected key");
-      Str* k = parse_str();
-      ws();
-      if (p >= end || *p != ':') pyl_error(vm, EXC_VALUE, "json: expected ':'");
-      p++;
-      Value v = parse();
-      dict_set(vm, d, v_ptrv(k), v);
-      ws();
-      if (p < end && *p == ',') { p++; continue; }
-      break;
-    }
-    if (p >= end || *p != '}') pyl_error(vm, EXC_VALUE, "json: expected '}'");
-    p++;
-    return v_ptrv(d);
-  }
-};
 
 static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   NA1();
-  StrBuf sb;
-  sb.init();
-  json_encode_val(vm, ARG(0), sb, 0);
-  return v_ptrv(sb.finish(vm, false));
+  yyjson_alc alc = yy_alc_of(vm);
+  yyjson_mut_doc* doc = yyjson_mut_doc_new(&alc);
+  uint32_t pin = gc_pin(vm, ARG(0));
+  yyjson_mut_val* root = json_to_yy(vm, doc, ARG(0), 0);
+  gc_unpin(vm, pin);
+  yyjson_mut_doc_set_root(doc, root);
+  size_t len = 0;
+  char* txt = yyjson_mut_write_opts(doc, 0, &alc, &len, nullptr);
+  yyjson_mut_doc_free(doc);
+  if (!txt) pyl_error(vm, EXC_VALUE, "json: dumps failed");
+  Str* out = pyl_str_raw(vm, txt, (uint32_t)len);
+  alc.free(alc.ctx, txt);
+  return v_ptrv(out);
 }
+
 static Value js_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   NA1();
   Str* s = pyl_strvalue(vm, ARG(0));
-  JsonParser jp(vm, s->data, s->data + s->len);
-  return jp.parse();
+  yyjson_alc alc = yy_alc_of(vm);
+  yyjson_read_err err;
+  // BIGNUM_AS_RAW：超 i64/u64 的整数与超 double 的浮点保留原文（桥层分流）
+  yyjson_doc* doc = yyjson_read_opts(s->data, s->len, YYJSON_READ_BIGNUM_AS_RAW, &alc, &err);
+  if (!doc) pyl_error(vm, EXC_VALUE, "json: %s at position %u", err.msg, (unsigned)err.pos);
+  uint32_t pin = gc_pin(vm, v_ptrv(s));  // 零拷贝串引用输入缓冲，doc 存活期保活
+  Value r = json_from_yy(vm, yyjson_doc_get_root(doc), 0);
+  gc_unpin(vm, pin);
+  yyjson_doc_free(doc);
+  return r;
 }
 
 // ---------------- gc 模块 ----------------
