@@ -302,7 +302,9 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
     }
   }
   if (op >= OP_BAND && op <= OP_SHR) {  // 位运算仅整数
-    if (v_is_bigint(a) || v_is_bigint(b)) {  // v0.5：移位走 bigint；位与/或/异或暂不支持
+    if (v_is_bigint(a) || v_is_bigint(b)) {  // v0.7：& | ^ 走 bigint 补码位运算；移位既有路径
+      if (op == OP_BAND || op == OP_BOR || op == OP_BXOR)
+        return big_bitwise_op(vm, op, bi_of_value(vm, a), bi_of_value(vm, b));
       if (op == OP_SHL || op == OP_SHR) {
         Value big = v_is_bigint(a) ? a : b;
         Value cnt = v_is_bigint(a) ? b : a;
@@ -311,8 +313,6 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
           pyl_error(vm, EXC_TYPE, "shift count must be int");
         return big_shift(vm, bi_of_value(vm, big), n, op == OP_SHL);
       }
-      pyl_error(vm, EXC_TYPE,
-                "bitwise operations on big integers are not supported in this version");
     }
     int64_t ia, ib;
     if (v_as_int64(vm, a, &ia) && v_as_int64(vm, b, &ib)) {
@@ -458,6 +458,7 @@ Value pyl_unary(VM& vm, Op op, Value a) {
     pyl_error(vm, EXC_TYPE, "bad operand type for unary -: '%s'", pyl_type_name(vm, a));
   }
   if (op == OP_BNOT) {
+    if (v_is_bigint(a)) return big_bnot(vm, (BigInt*)v_ptr(a));  // v0.7
     int64_t i;
     if (v_as_int64(vm, a, &i)) return pyl_int(vm, ~i);
     pyl_error(vm, EXC_TYPE, "bad operand type for unary ~: '%s'", pyl_type_name(vm, a));
@@ -1102,7 +1103,8 @@ enter_loop:;
           fp_m = (uintptr_t)t;
           fp_v = (uintptr_t)in;
           ver_type = t->dict ? t->dict->version : 0;
-          ver_attrs = in->attrs_version;
+          // v0.6：实例值 IC 失效依据 attrs->gen（形状代）——覆写不失效，读写交替不再抖动
+          ver_attrs = in->attrs ? in->attrs->gen : 0;
         } else {
           fp_m = fp_v = (uintptr_t)o->tt << 8;  // 原生类型方法表/属性运行期不变
         }
@@ -1117,6 +1119,16 @@ enter_loop:;
         b->func = ic->val;
         R(i_a(inst)) = v_ptrv(b);
         VM_BREAK();
+      }
+      // kind4：entry-index（属性 inline slots，v0.6）——直访 entries[下标]，天然反映覆写
+      if (ic->valid && ic->kind == 4 && (ic->key1 & 0x0000FFFFFFFFFFFFull) == fp_v &&
+          ic->key2 == (uintptr_t)name && ic->ver1 == ver_type && ic->ver2 == ver_attrs) {
+        Instance* in = (Instance*)v_ptr(obj);
+        Entry& e = in->attrs->entries[(uint32_t)(ic->key1 >> 48)];
+        if (e.k == v_ptrv(name)) {  // 廉价复核（gen 同 ⇔ 下标稳定；防御性）
+          R(i_a(inst)) = e.v;
+          VM_BREAK();
+        }
       }
       if (ic->valid && ic->kind == 2 && ic->key1 == fp_v &&
           ic->key2 == (uintptr_t)name && ic->ver1 == ver_type && ic->ver2 == ver_attrs) {
@@ -1135,6 +1147,21 @@ enter_loop:;
         gc_barrier(vm, (GCObject*)proto, raw);
       } else if (kind == 2) {
         R(i_a(inst)) = raw;
+        // 实例 attrs 命中 → kind4（下标缓存；>65535 键或类属性命中落 kind2）
+        if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && ((Instance*)v_ptr(obj))->attrs &&
+            ((Instance*)v_ptr(obj))->attrs->esize <= 0xFFFF) {
+          int32_t ei = dict_find_index(vm, ((Instance*)v_ptr(obj))->attrs, v_ptrv(name));
+          if (ei >= 0) {
+            ic->key1 = fp_v | ((uintptr_t)(uint32_t)ei << 48);
+            ic->key2 = (uintptr_t)name;
+            ic->ver1 = ver_type;
+            ic->ver2 = ver_attrs;
+            ic->val = VAL_NONE;  // kind4 不持 GC 引用
+            ic->kind = 4;
+            ic->valid = 1;
+            VM_BREAK();
+          }
+        }
         ic->key1 = fp_v; ic->key2 = (uintptr_t)name;
         ic->ver1 = ver_type; ic->ver2 = ver_attrs;
         ic->val = raw; ic->kind = 2; ic->valid = 1;
@@ -1145,8 +1172,44 @@ enter_loop:;
       VM_BREAK();
     }
     VM_CASE(SETFIELD) {
-      chk_def(vm, R(i_b(inst)));
-      pyl_setattr(vm, R(i_b(inst)), (Str*)v_ptr(proto->k[i_c(inst)]), R(i_a(inst)));
+      Value obj = R(i_b(inst));
+      chk_def(vm, obj);
+      Str* name = (Str*)v_ptr(proto->k[i_c(inst)]);
+      Value val = R(i_a(inst));
+      // v0.6：实例属性写 IC（kind4，与 GETFIELD 同型）——命中直写 entries[下标]
+      //（覆写语义：不 bump version/gen；新键/删除 → gen 失效回落慢路径）
+      if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE) {
+        Instance* in = (Instance*)v_ptr(obj);
+        Type* t = in->type;
+        uint32_t ver_type = t->dict ? t->dict->version : 0;
+        ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
+        uint32_t ver_gen = in->attrs ? in->attrs->gen : 0;
+        if (ic->valid && ic->kind == 4 &&
+            (ic->key1 & 0x0000FFFFFFFFFFFFull) == (uintptr_t)in &&
+            ic->key2 == (uintptr_t)name && ic->ver1 == ver_type && ic->ver2 == ver_gen) {
+          Entry& e = in->attrs->entries[(uint32_t)(ic->key1 >> 48)];
+          if (e.k == v_ptrv(name)) {  // 已存在键（property 情形 attrs 无此键 → 复核失败走慢路径）
+            e.v = val;
+            gc_barrier(vm, (GCObject*)in, val);
+            VM_BREAK();
+          }
+        }
+        pyl_setattr(vm, obj, name, val);  // 慢路径（property setter / 新键插入）
+        if (in->attrs && in->attrs->esize <= 0xFFFF) {
+          int32_t ei = dict_find_index(vm, in->attrs, v_ptrv(name));
+          if (ei >= 0) {
+            ic->key1 = (uintptr_t)in | ((uintptr_t)(uint32_t)ei << 48);
+            ic->key2 = (uintptr_t)name;
+            ic->ver1 = ver_type;
+            ic->ver2 = in->attrs->gen;
+            ic->val = VAL_NONE;
+            ic->kind = 4;
+            ic->valid = 1;
+          }
+        }
+        VM_BREAK();
+      }
+      pyl_setattr(vm, obj, name, val);
       VM_BREAK();
     }
     VM_CASE(GETTABLE) {

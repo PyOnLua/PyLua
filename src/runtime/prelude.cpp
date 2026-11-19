@@ -959,6 +959,450 @@ def sha256_hex(s):
     return ''.join(out)
 )PYL";
 
+static const char* SERIALIZE_SRC = R"PYL(
+# 对象序列化（v0.6 脚本库——"非核心走语言库"）
+# 格式（文本，类 bencode 扩展；无 eval，纯结构化）：
+#   N None · T/F bool · i<十进制>e int(任意精度) · f<len>:<repr>e float(repr 往返)
+#   s<len>:<utf8> str · l..e list · u..e tuple · d<k><v>...e dict · S..e set · Z..e frozenset
+#   C<类名> <state>e 实例（__getstate__ 产 state；loads 经 classes 注册表还原）
+#   r<idx>e 回引（memo：list/dict/set/实例；循环引用支持）
+# 限制：tuple/frozenset 不可变不作 memo 根（经其成环不支持）；函数/生成器不可序列化。
+
+def _enc(v, out, memo):
+    t = type(v).__name__
+    if v is None:
+        out.append('N')
+        return
+    if v is True:
+        out.append('T')
+        return
+    if v is False:
+        out.append('F')
+        return
+    if t == 'int':
+        out.append('i' + str(v) + 'e')
+        return
+    if t == 'float':
+        r = repr(v)
+        out.append('f' + str(len(r)) + ':' + r)
+        return
+    if t == 'str':
+        out.append('s' + str(len(v)) + ':' + v)
+        return
+    vid = id(v)
+    if vid in memo:
+        out.append('r' + str(memo[vid]) + 'e')
+        return
+    if t == 'list' or t == 'dict' or t == 'set':
+        memo[vid] = len(memo)
+    if t == 'list':
+        out.append('l')
+        for x in v:
+            _enc(x, out, memo)
+        out.append('e')
+        return
+    if t == 'tuple':
+        out.append('u')
+        for x in v:
+            _enc(x, out, memo)
+        out.append('e')
+        return
+    if t == 'dict':
+        out.append('d')
+        for k in v:
+            _enc(k, out, memo)
+            _enc(v[k], out, memo)
+        out.append('e')
+        return
+    if t == 'set':
+        out.append('S')
+        items = list(v)
+        for x in items:
+            _enc(x, out, memo)
+        out.append('e')
+        return
+    if t == 'frozenset':
+        out.append('Z')
+        for x in v:
+            _enc(x, out, memo)
+        out.append('e')
+        return
+    if t == 'instance' or hasattr(v, '__getstate__'):
+        state = v.__getstate__()
+        memo[vid] = len(memo)
+        out.append('C' + type(v).__name__ + ' ')
+        _enc(state, out, memo)
+        out.append('e')
+        return
+    raise TypeError('cannot serialize ' + t)
+
+def dumps(v):
+    out = []
+    _enc(v, out, {})
+    return ''.join(out)
+
+class _P:
+    def __init__(self, s):
+        self.s = s
+        self.i = 0
+        self.n = len(s)
+        self.refs = []
+    def fail(self, msg):
+        raise ValueError('serialize: ' + msg + ' at ' + str(self.i))
+    def take(self, ch):
+        if self.i >= self.n or self.s[self.i] != ch:
+            self.fail('expected ' + "'" + ch + "'")
+        self.i = self.i + 1
+    def num(self):
+        j = self.i
+        while j < self.n and self.s[j] >= '0' and self.s[j] <= '9':
+            j = j + 1
+        if j == self.i:
+            self.fail('expected number')
+        r = int(self.s[self.i:j])
+        self.i = j
+        return r
+
+def _dec(p, classes):
+    if p.i >= p.n:
+        p.fail('unexpected end')
+    c = p.s[p.i]
+    if c == 'N':
+        p.i = p.i + 1
+        return None
+    if c == 'T':
+        p.i = p.i + 1
+        return True
+    if c == 'F':
+        p.i = p.i + 1
+        return False
+    if c == 'i':
+        p.i = p.i + 1
+        j = p.i
+        if j < p.n and (p.s[j] == '-' or p.s[j] == '+'):
+            j = j + 1
+        while j < p.n and p.s[j] >= '0' and p.s[j] <= '9':
+            j = j + 1
+        if j == p.i:
+            p.fail('bad int')
+        r = int(p.s[p.i:j])
+        p.i = j
+        p.take('e')
+        return r
+    if c == 'f':
+        p.i = p.i + 1
+        ln = p.num()
+        p.take(':')
+        r = float(p.s[p.i:p.i + ln])
+        p.i = p.i + ln
+        return r
+    if c == 's':
+        p.i = p.i + 1
+        ln = p.num()
+        p.take(':')
+        r = p.s[p.i:p.i + ln]
+        p.i = p.i + ln
+        return r
+    if c == 'r':
+        p.i = p.i + 1
+        idx = p.num()
+        p.take('e')
+        if idx >= len(p.refs):
+            p.fail('bad reference')
+        return p.refs[idx]
+    if c == 'l':
+        p.i = p.i + 1
+        obj = []
+        p.refs.append(obj)
+        while p.s[p.i] != 'e':
+            obj.append(_dec(p, classes))
+        p.i = p.i + 1
+        return obj
+    if c == 'u':
+        p.i = p.i + 1
+        items = []
+        while p.s[p.i] != 'e':
+            items.append(_dec(p, classes))
+        p.i = p.i + 1
+        return tuple(items)
+    if c == 'd':
+        p.i = p.i + 1
+        obj = {}
+        p.refs.append(obj)
+        while p.s[p.i] != 'e':
+            k = _dec(p, classes)
+            obj[k] = _dec(p, classes)
+        p.i = p.i + 1
+        return obj
+    if c == 'S':
+        p.i = p.i + 1
+        obj = set()
+        p.refs.append(obj)
+        while p.s[p.i] != 'e':
+            obj.add(_dec(p, classes))
+        p.i = p.i + 1
+        return obj
+    if c == 'Z':
+        p.i = p.i + 1
+        items = []
+        while p.s[p.i] != 'e':
+            items.append(_dec(p, classes))
+        p.i = p.i + 1
+        return frozenset(items)
+    if c == 'C':
+        p.i = p.i + 1
+        j = p.i
+        while j < p.n and p.s[j] != ' ':
+            j = j + 1
+        cname = p.s[p.i:j]
+        p.i = j + 1
+        if cname not in classes:
+            p.fail('unknown class ' + cname)
+        cls = classes[cname]
+        obj = cls()
+        p.refs.append(obj)
+        state = _dec(p, classes)
+        obj.__setstate__(state)
+        p.take('e')
+        return obj
+    p.fail('bad tag')
+
+def loads(s, classes):
+    if type(s).__name__ != 'str':
+        raise TypeError('loads expects str')
+    p = _P(s)
+    r = _dec(p, classes)
+    if p.i != p.n:
+        p.fail('trailing data')
+    return r
+)PYL";
+
+static const char* ASYNCIO_SRC = R"PYL(
+# asyncio 核心（v0.8 脚本实现——无 I/O；libuv 为后置 I/O 段，桥契约：
+# 一切异步 API 返回本模块 Future，宿主回调经 set_result/set_exception 注入，
+# 脚本层零改动可换后端）。
+# 语义对齐 CPython 子集：Future/Task/事件循环(run_until_complete)/run/
+# create_task/gather/sleep；对拍验收见 tests/suite/230。
+
+class Future:
+    def __init__(self):
+        self._done = False
+        self._result = None
+        self._exc = None
+        self._callbacks = []
+    def done(self):
+        return self._done
+    def set_result(self, v):
+        if self._done:
+            raise RuntimeError('future already done')
+        self._result = v
+        self._done = True
+        self._schedule()
+    def set_exception(self, e):
+        if self._done:
+            raise RuntimeError('future already done')
+        self._exc = e
+        self._done = True
+        self._schedule()
+    def result(self):
+        if not self._done:
+            raise RuntimeError('future not done')
+        if self._exc is not None:
+            raise self._exc
+        return self._result
+    def exception(self):
+        if not self._done:
+            raise RuntimeError('future not done')
+        return self._exc
+    def add_done_callback(self, fn):
+        if self._done:
+            get_event_loop().call_soon(fn, self)
+        else:
+            self._callbacks.append(fn)
+    def _schedule(self):  # 完成即派发回调（经 loop.call_soon 保持顺序语义）
+        while len(self._callbacks) > 0:
+            fn = self._callbacks.pop(0)
+            get_event_loop().call_soon(fn, self)
+    def __await__(self):
+        yield self                    # 挂起：Task 收到本 Future
+        return self.result()          # 恢复：await 表达式值（异常在此抛出）
+    def __str__(self):
+        if self._exc is not None:
+            return '<Future done exception=' + type(self._exc).__name__ + '>'
+        if self._done:
+            return '<Future done result=' + repr(self._result) + '>'
+        return '<Future pending>'
+
+class Task(Future):
+    def __init__(self, coro):
+        Future.__init__(self)
+        self.coro = coro
+        get_event_loop().call_soon(self._step, None)
+    def _step(self, v):
+        if self._done:
+            return
+        try:
+            r = self.coro.send(v)
+        except Exception as e:        # 协程终结于异常 → Task 失败
+            self.set_exception(e)
+            return
+        self._post(r)
+    def _post(self, r):
+        # 驱动后三态（send/throw 共用）：alive → r 为挂起 Future；!alive → r 为 return 值
+        if __co_alive(self.coro):
+            if not (isinstance(r, Future)):
+                self.set_exception(RuntimeError(
+                    'coroutine yielded non-Future: ' + type(r).__name__))
+                return
+            r.add_done_callback(self._wakeup)
+        else:
+            self.set_result(r)
+    def _wakeup(self, fut):
+        e = fut.exception()
+        if e is not None:
+            try:
+                r = self.coro.throw(e)  # 注入 await 点（异常穿透）
+            except Exception as e2:
+                self.set_exception(e2)
+                return
+            self._post(r)               # 三态同 send：捕获后续跑 / 挂新 Future / return
+            return
+        self._step(fut.result())
+
+class _Loop:
+    def __init__(self):
+        self._ready = []              # FIFO: [fn, args...]
+        self._timed = []              # [(when_epoch, fn, args)]
+        self._stopped = False
+    def call_soon(self, fn, *args):
+        item = [fn]
+        for a in args:
+            item.append(a)
+        self._ready.append(item)
+    def call_later(self, delay, fn, *args):
+        import time
+        item = [time.time() + delay, fn]
+        for a in args:
+            item.append(a)
+        self._timed.append(item)
+    def _expire(self):
+        if len(self._timed) == 0:
+            return
+        import time
+        now = time.time()
+        rest = []
+        for t in self._timed:
+            if t[0] <= now:
+                if len(t) == 2:
+                    self._ready.append([t[1]])
+                else:
+                    self._ready.append([t[1], t[2]])
+            else:
+                rest.append(t)
+        self._timed = rest
+    def _run_once(self):
+        self._expire()
+        if len(self._ready) == 0:
+            if len(self._timed) > 0:
+                import time
+                nearest = self._timed[0][0]
+                for t in self._timed:
+                    if t[0] < nearest:
+                        nearest = t[0]
+                d = nearest - time.time()
+                if d > 0:
+                    time.sleep(d)     # 纯脚本段：无定时器句柄，阻塞至最近到期
+                return
+            raise RuntimeError('Event loop is empty (deadlock: no ready/timer)')
+        item = self._ready.pop(0)
+        fn = item[0]
+        n = len(item)
+        if n == 1:
+            fn()
+        elif n == 2:
+            fn(item[1])
+        elif n == 3:
+            fn(item[1], item[2])
+        else:
+            fn(*item[1:])
+    def run_until_complete(self, aw):
+        if not isinstance(aw, Future):
+            aw = Task(aw)              # 协程 → Task
+        while not aw.done():
+            self._run_once()
+        return aw.result()
+    def stop(self):
+        self._stopped = True
+
+_loop = None
+def get_event_loop():
+    global _loop
+    if _loop is None:
+        _loop = _Loop()
+    return _loop
+
+def run(coro):
+    global _loop
+    _loop = _Loop()                    # run 每次新 loop（CPython 语义）
+    t = Task(coro)
+    while not t.done():
+        _loop._run_once()
+    r = t.result()
+    _loop = None
+    return r
+
+def create_task(coro):
+    return Task(coro)
+
+async def sleep(delay, result=None):
+    loop = get_event_loop()
+    if delay <= 0:
+        f = Future()
+        loop.call_soon(f.set_result, result)
+        await f
+        return result
+    f = Future()
+    def _done():
+        f.set_result(result)
+    loop.call_later(delay, _done)
+    await f
+    return result
+
+def gather(*aws):
+    fs = []
+    for a in aws:
+        if isinstance(a, Future):
+            fs.append(a)
+        else:
+            fs.append(Task(a))
+    gf = Future()
+    state = {'left': len(fs), 'results': [None] * len(fs), 'err': None}
+    def _mk(i):
+        def _cb(fut):
+            if state['err'] is not None:
+                return
+            e = fut.exception()
+            if e is not None:
+                state['err'] = e
+                gf.set_exception(e)   # 首异常传播（CPython 默认）
+                return
+            state['results'][i] = fut.result()
+            state['left'] = state['left'] - 1
+            if state['left'] == 0:
+                gf.set_result(state['results'])
+        return _cb
+    for i in range(len(fs)):
+        fs[i].add_done_callback(_mk(i))
+    if len(fs) == 0:
+        gf.set_result([])
+    return gf
+
+def ensure_future(aw):
+    if isinstance(aw, Future):
+        return aw
+    return Task(aw)
+)PYL";
+
 // 以独立模块 env 编译执行内嵌源码；产物注册进 vm.modules（import 直接命中）
 static void run_script_module(VM& vm, const char* name, const char* src) {
   Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
@@ -997,6 +1441,8 @@ void rt_run_script_modules(VM& vm) {
   run_script_module(vm, "csv", CSV_SRC);          // v0.4：纯文本/纯计算走脚本库
   run_script_module(vm, "toml", TOML_SRC);
   run_script_module(vm, "hashutil", HASHUTIL_SRC);
+  run_script_module(vm, "serialize", SERIALIZE_SRC);  // v0.6：对象序列化（实例/循环引用）
+  run_script_module(vm, "asyncio", ASYNCIO_SRC);      // v0.8：async/await 核心（无 I/O；libuv 后置段）
   // reduce 为 native（性能 + 语义精确）：注入 functools 模块
   {
     Value mv;

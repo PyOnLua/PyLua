@@ -882,7 +882,9 @@ static Value m_gen_send(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!(v_is_ptr(MSELF) && v_ptr(MSELF)->tt == T_COROUTINE))
     pyl_error(vm, EXC_TYPE, "send: expected generator");
   bool err;
-  return pyl_resume(vm, (Coroutine*)v_ptr(MSELF), MNARG(1) ? MARG(1) : VAL_NONE, &err);
+  Value r = pyl_resume(vm, (Coroutine*)v_ptr(MSELF), MNARG(1) ? MARG(1) : VAL_NONE, &err);
+  if (err) pyl_throw(vm, r);  // v0.8 修复：异常穿透（原吞错为返回值——await 链依赖）
+  return r;
 }
 static Value m_gen_close(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!(v_is_ptr(MSELF) && v_ptr(MSELF)->tt == T_COROUTINE))

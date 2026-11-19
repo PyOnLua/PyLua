@@ -7,6 +7,8 @@
 // 乘法 O(n²) 教科书（Karatsuba 列远期）。纯 C 路径无 GC 安全点 → 借用指针全程有效。
 
 #include "../pyl.h"
+#include <vector>
+#include <string>
 
 namespace pyl {
 
@@ -459,4 +461,157 @@ Value big_shift(VM& vm, BigInt* a, int64_t n, bool left) {
   return bi_canonical(vm, q);
 }
 
+// ---------------- 位运算（v0.7：& | ^ ~ 与 %x/%o）----------------
+// base 10^9 肢无法直接按位运算 → 转 base 2^32 肢计算后转回（转换 O(n²)，可接受）。
+// 负数按 Python 无限二补码语义，用恒等式归一到无符号位运算（m = -n-1 ≥ 0）：
+//   p&n = p - uand(p, m)   p|n = -(m - uand(m, p) + 1)   p^n = -(uxor(p, m) + 1)
+//   n&n = -(uand(ma, mb) + 1)   n|n 同式   n^n = uxor(ma, mb)
+namespace {
+// 幅度 → base 2^32 小端肢。 limbs 为 base-1e9 小端 → 自高位肢起
+// value = value*1e9 + limb（MSB-first 竖式；低位先做会把低位肢推高——曾错）
+std::vector<uint32_t> bi_to_bits(const BigInt* b) {
+  std::vector<uint32_t> out;
+  for (uint32_t i = b->len; i-- > 0;) {
+    uint64_t carry = b->limbs[i];
+    for (uint32_t j = 0; j < out.size(); j++) {
+      uint64_t cur = (uint64_t)out[j] * 1000000000ull + carry;
+      out[j] = (uint32_t)(cur & 0xFFFFFFFFull);
+      carry = cur >> 32;
+    }
+    while (carry) {
+      out.push_back((uint32_t)(carry & 0xFFFFFFFFull));
+      carry >>= 32;
+    }
+  }
+  return out;
+}
+
+// base 2^32 小端肢（幅度）→ BigInt：自高位起 value = value*2^32 + limb
+BigInt* bits_to_bi(VM& vm, const std::vector<uint32_t>& v) {
+  BigInt* r = bi_alloc(vm, 2, false);
+  r->len = 0;
+  for (uint32_t k = v.size(); k-- > 0;) {
+    uint64_t carry = v[k];
+    for (uint32_t j = 0; j < r->len; j++) {
+      uint64_t cur = (uint64_t)r->limbs[j] * 4294967296ull + carry;
+      r->limbs[j] = (uint32_t)(cur % BI_BASE);
+      carry = cur / BI_BASE;
+    }
+    while (carry) {
+      BigInt* nr = bi_alloc(vm, r->len + 1, false);
+      memcpy(nr->limbs, r->limbs, r->len * sizeof(uint32_t));
+      nr->limbs[r->len] = (uint32_t)(carry % BI_BASE);
+      carry /= BI_BASE;
+      r = nr;
+    }
+  }
+  bi_trim(r);
+  return r;
+}
+
+std::vector<uint32_t> u_bits(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b,
+                             int op) {  // 0=and 1=or 2=xor
+  size_t n = op == 0 ? (a.size() < b.size() ? a.size() : b.size())
+                     : (a.size() > b.size() ? a.size() : b.size());
+  std::vector<uint32_t> out(n);
+  for (size_t i = 0; i < n; i++) {
+    uint32_t x = i < a.size() ? a[i] : 0;
+    uint32_t y = i < b.size() ? b[i] : 0;
+    out[i] = op == 0 ? (x & y) : op == 1 ? (x | y) : (x ^ y);
+  }
+  return out;
+}
+}  // namespace
+
+static Value big_bitwise(VM& vm, Op op, BigInt* a, BigInt* b) {
+  // 恒等式辅助：m = -x-1 ≥ 0（前置 x<0，即 |x|-1）
+  auto m_of = [&](BigInt* x) {
+    BigInt* ax = bi_alloc(vm, x->len, false);
+    memcpy(ax->limbs, x->limbs, x->len * sizeof(uint32_t));
+    bi_trim(ax);
+    return usub(vm, ax, bi_from_i64(vm, 1));  // |x|-1（|x|≥1）
+  };
+  // -(x)-1 其中 x 为值（big_arith 已 canonical；返回同为值）
+  auto neg_dec = [&](Value x) {
+    Value s1 = big_arith(vm, OP_ADD, bi_of_value(vm, x), bi_from_i64(vm, 1));
+    return big_arith(vm, OP_MUL, bi_of_value(vm, s1), bi_from_i64(vm, -1));
+  };
+  bool an = a->neg, bn = b->neg;
+  BigInt *ma = nullptr, *mb = nullptr;
+  if (an) ma = m_of(a);
+  if (bn) mb = m_of(b);
+  if (!an && !bn) {
+    std::vector<uint32_t> res = u_bits(bi_to_bits(a), bi_to_bits(b),
+                                       op == OP_BAND ? 0 : op == OP_BOR ? 1 : 2);
+    return bi_canonical(vm, bits_to_bi(vm, res));
+  }
+  if (an && bn) {
+    // 实证恒等式（CPython 对拍）：x&y = -(ma|mb)-1；x|y = -(ma&mb)-1；x^y = ma^mb
+    //（ma=-x-1, mb=-y-1；由 x&y = ~(~x|~y)、x|y = ~(~x&~y) 推得）
+    int sel = op == OP_BAND ? 1 : op == OP_BOR ? 0 : 2;  // AND 用 or-bits、OR 用 and-bits
+    std::vector<uint32_t> u = u_bits(bi_to_bits(ma), bi_to_bits(mb), sel);
+    if (op == OP_BXOR) return bi_canonical(vm, bits_to_bi(vm, u));
+    return neg_dec(bi_canonical(vm, bits_to_bi(vm, u)));  // -(u)-1
+  }
+  BigInt* pos = an ? b : a;
+  BigInt* m = an ? ma : mb;
+  std::vector<uint32_t> pb = bi_to_bits(pos);
+  std::vector<uint32_t> mbits = bi_to_bits(m);
+  if (op == OP_BAND)  // pos & neg = pos - uand(pos, m)
+    return big_arith(vm, OP_SUB, pos, bits_to_bi(vm, u_bits(pb, mbits, 0)));
+  if (op == OP_BOR)   // pos | neg = -(m - uand(m, pos)) - 1
+    return neg_dec(big_arith(vm, OP_SUB, m, bits_to_bi(vm, u_bits(mbits, pb, 0))));
+  // pos ^ neg = -(uxor(pos, m)) - 1
+  return neg_dec(bi_canonical(vm, bits_to_bi(vm, u_bits(pb, mbits, 2))));
+}
+
+// ~bigint = -x-1
+Value big_bitwise_op(VM& vm, Op op, BigInt* a, BigInt* b) {  // pyl.h 导出
+  return big_bitwise(vm, op, a, b);
+}
+
+Value big_bnot(VM& vm, BigInt* a) {
+  Value s1 = big_arith(vm, OP_ADD, a, bi_from_i64(vm, 1));
+  return big_arith(vm, OP_MUL, bi_of_value(vm, s1), bi_from_i64(vm, -1));
+}
+
+// bigint → hex/oct 字符串（无符号部分；符号前缀 '-'; v0.7 供 %x/%o）
+Str* bi_to_base_str(VM& vm, BigInt* b, int base) {  // base 16 或 8
+  if (b->len == 0) return pyl_str_c(vm, "0");
+  static const char* HEX = "0123456789abcdef";
+  std::vector<uint32_t> bits = bi_to_bits(b);
+  std::string out;
+  if (base == 16) {
+    bool started = false;
+    for (uint32_t i = bits.size(); i-- > 0;) {
+      uint32_t w = bits[i];
+      for (int s = 28; s >= 0; s -= 4) {
+        int d = (w >> s) & 0xF;
+        if (!started && !d) continue;  // 顶肢前导零
+        started = true;
+        out.push_back(HEX[d]);
+      }
+    }
+    if (out.empty()) out.push_back('0');
+  } else {  // oct：3 位一组，从最高有效位起
+    // 收集全部位串
+    std::string bits_s;
+    for (uint32_t i = bits.size(); i-- > 0;)
+      for (int s = 31; s >= 0; s--) bits_s.push_back((bits[i] >> s) & 1 ? '1' : '0');
+    size_t first1 = bits_s.find('1');
+    if (first1 == std::string::npos) return pyl_str_c(vm, "0");
+    bits_s = bits_s.substr(first1);
+    size_t pad = (3 - bits_s.size() % 3) % 3;
+    if (pad) bits_s = std::string(pad, '0') + bits_s;
+    for (size_t i = 0; i < bits_s.size(); i += 3)
+      out.push_back((char)('0' + ((bits_s[i]-'0')*4 + (bits_s[i+1]-'0')*2 + (bits_s[i+2]-'0'))));
+  }
+  StrBuf sb;
+  sb.init();
+  if (b->neg) sb.putc1(vm, '-');
+  sb.put(vm, out.data(), (uint32_t)out.size());
+  return sb.finish(vm, false);
+}
+
 }  // namespace pyl
+

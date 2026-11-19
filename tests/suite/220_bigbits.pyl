@@ -1,0 +1,30 @@
+# bigint 位运算 & | ^ ~ 与 %x %o（#8）
+x = 2 ** 100
+y = 2 ** 64 + 12345
+print(x & y, x | y, x ^ y)
+print(~x, ~~x)
+print(x & 0xFFFFFFFF if False else (2 ** 70 & (2 ** 68 + 3)))
+# 负数（Python 无限补码）
+print(-x & y, -x | y, -x ^ y)
+print(-x & -y, -x | -y, -x ^ -y)
+print(~(-x))
+# 小中混大（i64 与 bigint 混合）
+print((2 ** 62) & 0xF, 0xF | (2 ** 70), 0xFF ^ (2 ** 70))
+# 已知向量核对（(2^64-1) 与 0xFFFF…）
+m = 2 ** 64 - 1
+print(m & 0xFF, m | 0x100, m ^ 0xFFFFFFFFFFFFFFFF if False else m ^ (2 ** 64 - 1))
+print(-1 & x, -1 | x, -1 ^ x)   # -1 全 1：& = x；| = -1；^ = ~x
+# 位模式抽查（手算向量）
+a = 0b1100 * 2 ** 64 + 0b1010
+b = 0b1010 * 2 ** 64 + 0b0110
+print(a & b, a | b, a ^ b)
+# %x %X %o
+print('%x' % x)
+print('%X' % x)
+print('%o' % (2 ** 100))
+print('%x' % (-2 ** 70))
+print('%x' % 123456789012345678901234567890)
+print('%x %o %d' % (255, 64, 2 ** 70))
+# hex()/oct() 不做（无内建），%x 路径即用
+# 位移回归
+print(1 << 200, x >> 37, -x >> 37)

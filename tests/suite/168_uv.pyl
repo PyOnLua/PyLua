@@ -1,0 +1,13 @@
+# 168: uv 模块（libuv 1.53.0 桥，v0.7）——最小面：版本/循环基础查询
+# 期望手冻（version 为构建期常量；now/alive 以断言形态保持确定性）
+import uv
+
+print(uv.version())
+v = uv.version_int()
+print(v // 0x10000, (v // 0x100) % 0x100, v % 0x100)
+print(v == 0x13500)                 # 1.53.0
+print(uv.now() > 0)                 # 单调时钟非零（只断言布尔）
+print(uv.loop_alive())              # 空循环：无活跃句柄
+n1 = uv.now()
+n2 = uv.now()
+print(n2 >= n1)                     # 单调不回退

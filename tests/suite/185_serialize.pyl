@@ -1,0 +1,110 @@
+import serialize
+
+# 基础类型往返
+v = [1, -2, 0, 2 ** 100, 0.5, -0.25, 1e300, 'txt 中文', True, False, None,
+     (1, 'a'), {'k': [1, [2, [3]]]}, {1, 9}, frozenset(['x'])]
+s = serialize.dumps(v)
+print(s[:60])
+v2 = serialize.loads(s, {})
+print(v2 == v)
+print(type(v2[11]).__name__, type(v2[12]).__name__, type(v2[13]).__name__)
+
+# 任意精度 int
+big = 123456789012345678901234567890
+print(serialize.loads(serialize.dumps(big), {}) == big)
+print(serialize.loads(serialize.dumps(-2 ** 70), {}) == -(2 ** 70))
+
+# float 往返（repr 最短往返）
+for f in [0.1, 2.5, 1e-7, -3.0, 1e21]:
+    print(serialize.loads(serialize.dumps(f), {}) == f, end=' ')
+print()
+
+# 实例协议
+class Point:
+    def __init__(self, x=0, y=0):
+        self.x = x
+        self.y = y
+    def __getstate__(self):
+        return {'x': self.x, 'y': self.y}
+    def __setstate__(self, st):
+        self.x = st['x']
+        self.y = st['y']
+    def __eq__(self, other):
+        return type(other).__name__ == 'Point' and other.x == self.x and other.y == self.y
+
+classes = {'Point': Point}
+p = Point(3, 9)
+s = serialize.dumps(p)
+print(s)
+p2 = serialize.loads(s, classes)
+print(p2.x, p2.y, p2 == p)
+
+# 循环引用
+a = [1, 2]
+a.append(a)
+s = serialize.dumps(a)
+b = serialize.loads(s, {})
+print(b[0], b[1], b[2] is b)
+
+# 共享（同对象多处引用 → 回引）
+shared = {'s': 1}
+doc = [shared, shared, shared]
+d2 = serialize.loads(serialize.dumps(doc), {})
+print(d2[0] is d2[1], d2[1] is d2[2], d2[0]['s'])
+
+# 自引用实例
+class Node:
+    def __init__(self, v=0):
+        self.v = v
+        self.next = None
+    def __getstate__(self):
+        return [self.v, self.next]
+    def __setstate__(self, st):
+        self.v = st[0]
+        self.next = st[1]
+
+n1 = Node(1)
+n2 = Node(2)
+n1.next = n2
+n2.next = n1
+r = serialize.loads(serialize.dumps(n1), {'Node': Node})
+print(r.v, r.next.v, r.next.next is r)
+
+# 嵌套实例 + 循环容器混合
+class Wrap:
+    def __init__(self):
+        self.items = []
+    def __getstate__(self):
+        return self.items
+    def __setstate__(self, st):
+        self.items = st
+
+w = Wrap()
+w.items.append(w)
+w.items.append([w, 5])
+r = serialize.loads(serialize.dumps(w), {'Wrap': Wrap})
+print(r.items[0] is r, r.items[1][0] is r, r.items[1][1])
+
+# dict 任意键类型
+d = {(1, 2): 'tuple-key', 42: 'int-key', 's': 9}
+print(serialize.loads(serialize.dumps(d), {}) == d)
+
+# 错误路径
+def e(fn, *args):
+    try:
+        fn(*args)
+        return 'NO-ERR'
+    except Exception as ex:
+        return type(ex).__name__
+class NoState:
+    pass
+print(e(serialize.dumps, NoState()))
+print(e(serialize.dumps, len))
+print(e(serialize.dumps, [1, len]))
+print(e(serialize.loads, 'CNope dNe', {'X': Point}))
+print(e(serialize.loads, 'i12', {}))            # 尾部缺 e
+print(e(serialize.loads, 'x', {}))              # 坏 tag
+print(e(serialize.loads, 'l1', {}))             # 截断
+print(e(serialize.loads, 'r5e', {}))            # 坏回引
+# 未知类
+print(e(serialize.loads, serialize.dumps(Point(1, 1)), {}))

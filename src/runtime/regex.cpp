@@ -33,8 +33,8 @@ static bool bm_has(const Bitmap& b, uint8_t c) { return (b[c >> 3] >> (c & 7)) &
 // ---------------- AST ----------------
 struct RNode {
   enum K : uint8_t { CHAR, CLASS, ANY, SEQ, ALT, GROUP, REPEAT, BOL, EOL, BOI, EOI, WB, NWB,
-                     BACKREF, LOOK } k;
-  uint32_t a = 0;                       // CHAR: 字节；GROUP/BACKREF: 组号；LOOK: 种类位（1负向 2后顾）
+                     BACKREF, LOOK, COND } k;
+  uint32_t a = 0;                       // CHAR: 字节；GROUP/BACKREF/COND: 组号；LOOK: 种类位（1负向 2后顾）
   Bitmap bm{};                          // CLASS
   std::vector<RNode> kids;              // SEQ: 串联；ALT: 分支；GROUP/REPEAT/LOOK: 单子
   uint32_t mn = 0, mx = 0xFFFFFFFFu;    // REPEAT
@@ -56,7 +56,7 @@ struct RegexProg {
 enum ROp : uint8_t {
   R_CHAR, R_CLASS, R_ANY, R_SPLIT, R_JMP, R_SAVE,
   R_BOL, R_EOL, R_BOI, R_EOI, R_WB, R_NWB,
-  R_BACKREF, R_LOOK, R_ANYALL, R_MATCH,
+  R_BACKREF, R_LOOK, R_ANYALL, R_MATCH, R_COND,  // R_COND(v0.7)：条件组 x=组号 y=no 起点
 };
 
 // ---------------- 解析 ----------------
@@ -278,6 +278,47 @@ struct RParser {
           }
           return fail("unknown extension ?P…");
         }
+        // (?(id)yes|no) 条件组（v0.7）：组参与（曾匹配）→ yes，否则 no
+        if (c2 == '(') {
+          pos += 2;  // ?(
+          uint32_t gid = 0;
+          if (peekc() >= '1' && peekc() <= '9') {
+            while (peekc() >= '0' && peekc() <= '9') gid = gid * 10 + (uint32_t)(p[pos++] - '0');
+            if (gid > ngroups) return fail("invalid group reference in conditional");
+          } else {  // 命名组（须已定义——CPython 语义）
+            std::string nm;
+            while (peekc() != -1 && peekc() != ')' && nm.size() < 64)
+              nm.push_back((char)p[pos++]);
+            bool found = false;
+            for (auto& np : names)
+              if (np.first == nm) { gid = np.second; found = true; break; }
+            if (!found) return fail("unknown group name in conditional (?(name)…)");
+          }
+          if (!eat(')')) return fail("missing ) after group reference");
+          out.k = RNode::COND;
+          out.a = gid;
+          RNode yes(RNode::SEQ), no(RNode::SEQ);
+          if (!seq(yes)) return false;  // yes 分支（顶层 '|' 属 no 分隔——CPython 语法）
+          if (eat('|')) {
+            if (!seq(no)) return false;
+          }
+          if (!eat(')')) return fail("missing ), unterminated conditional");
+          out.kids.push_back(std::move(yes));
+          out.kids.push_back(std::move(no));
+          return true;
+        }
+        // (?#…) 注释：跳过至 ')'，零宽不参与匹配（v0.6，D10 裁剪后增补）
+        if (c2 == '#') {
+          pos += 2;  // ?#
+          while (peekc() != -1 && peekc() != ')') pos++;
+          if (peekc() != ')') return fail("missing ), unterminated comment");
+          pos++;  // ')'
+          if (peekc() == -1) {  // 注释耗尽模式：零宽真
+            out.k = RNode::SEQ;
+            return true;
+          }
+          return parse_atom(out);  // 继续取后续原子
+        }
         // (?ims:…) 作用域标志 / (?ims) 全局内联（预扫描已并入，此处跳过）
         {
           uint32_t save = pos;
@@ -449,6 +490,45 @@ struct RParser {
     return -1;
   }
 
+  // POSIX 字符类 [:name:]（C locale；word 为 Python 扩展）→ 位图（v0.6）
+  static bool posix_bitmap(const std::string& name, Bitmap& bm) {
+    auto add_range = [&bm](int lo, int hi) {
+      for (int c = lo; c <= hi; c++) bm_add(bm, (uint8_t)c);
+    };
+    if (name == "alpha") { add_range('A', 'Z'); add_range('a', 'z'); }
+    else if (name == "digit") add_range('0', '9');
+    else if (name == "alnum") { add_range('0', '9'); add_range('A', 'Z'); add_range('a', 'z'); }
+    else if (name == "upper") add_range('A', 'Z');
+    else if (name == "lower") add_range('a', 'z');
+    else if (name == "space") {
+      const char* sp = " \t\n\r\v\f";
+      for (int i = 0; sp[i]; i++) bm_add(bm, (uint8_t)sp[i]);
+    } else if (name == "blank") {
+      bm_add(bm, ' ');
+      bm_add(bm, '\t');
+    } else if (name == "punct") {  // 可打印且非字母数字非空格
+      add_range(33, 47);
+      add_range(58, 64);
+      add_range(91, 96);
+      add_range(123, 126);
+    } else if (name == "xdigit") {
+      add_range('0', '9');
+      add_range('A', 'F');
+      add_range('a', 'f');
+    } else if (name == "word") {  // Python 扩展：alnum + '_'
+      add_range('0', '9');
+      add_range('A', 'Z');
+      add_range('a', 'z');
+      bm_add(bm, '_');
+    } else if (name == "graph") add_range(33, 126);
+    else if (name == "print") add_range(32, 126);
+    else if (name == "cntrl") {
+      add_range(0, 31);
+      bm_add(bm, 127);
+    } else return false;
+    return true;
+  }
+
   bool parse_class(RNode& out) {  // '[' 已消费
     out.k = RNode::CLASS;
     Bitmap bm{};
@@ -466,6 +546,31 @@ struct RParser {
         }
         pos++;
         break;
+      }
+      // POSIX 类 [:name:] / [:^name:]（类内局部取补）；非法形式回退按 '[' 字面
+      if (c == '[' && peekc(1) == ':') {
+        uint32_t save = pos;
+        pos += 2;
+        bool pneg = eat('^');
+        std::string name;
+        while (peekc() != -1 && peekc() != ':' && name.size() < 10)
+          name.push_back((char)p[pos++]);
+        if (peekc() == ':' && peekc(1) == ']' && !name.empty()) {
+          pos += 2;
+          Bitmap pb{};
+          if (!posix_bitmap(name, pb)) return fail("unknown POSIX class [:name:]");
+          if (pneg) {
+            Bitmap nb{};
+            for (int x = 0; x < 256; x++)
+              if (!bm_has(pb, (uint8_t)x)) bm_add(nb, (uint8_t)x);
+            pb = nb;
+          }
+          for (int x = 0; x < 256; x++)
+            if (bm_has(pb, (uint8_t)x)) bm_add(bm, (uint8_t)x);
+          any = true;
+          continue;
+        }
+        pos = save;  // 非 [:name:] 形态：'[' 作普通字符
       }
       uint8_t lo;
       RNode tmp;
@@ -585,6 +690,15 @@ struct REmitter {
         uint32_t end = (uint32_t)prog.code_op.size();
         for (uint32_t j : pending_jmps) prog.code_x[j] = end;
         pending_jmps.clear();
+        return;
+      }
+      case RNode::COND: {  // 组参与过 → yes 直落；否则跳 no（v0.7）
+        uint32_t cp = emit(R_COND, nd.a);
+        node(nd.kids[0]);
+        uint32_t j = emit(R_JMP);
+        prog.code_y[cp] = (uint32_t)prog.code_op.size();
+        node(nd.kids[1]);  // 无 no 时空 SEQ（零指令）
+        prog.code_x[j] = (uint32_t)prog.code_op.size();
         return;
       }
       case RNode::GROUP:
@@ -719,6 +833,10 @@ static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {
         pc = prog.code_y[pc];
         continue;
       case R_JMP: pc = prog.code_x[pc]; continue;
+      case R_COND:  // 组参与（caps 起点非 -1）→ yes 直落；否则 no（v0.7）
+        if (c.caps[2 * prog.code_x[pc]] >= 0) { pc++; continue; }
+        pc = prog.code_y[pc];
+        continue;
       case R_SAVE: {
         int32_t old = c.caps[prog.code_x[pc]];
         c.caps[prog.code_x[pc]] = (int32_t)sp;

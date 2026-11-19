@@ -110,6 +110,35 @@ static Value n_isinstance(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return isinstance_impl(vm, ARG(0), cls) ? VAL_TRUE : VAL_FALSE;
 }
 
+// ---------------- await 支撑（v0.8：async/await）----------------
+// __await_iter(v)：await 目标归一为可 send 的协程——
+// coroutine → 自身；实例有 __await__ → 调用其结果（须再为 coroutine）；否则 TypeError
+static Value n_await_iter(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  Value v = ARG(0);
+  if (v_is_ptr(v) && v_ptr(v)->tt == T_COROUTINE) return v;
+  if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) {
+    Instance* in = (Instance*)v_ptr(v);
+    Value aw = type_find_attr(vm, in->type, pyl_str_c(vm, "__await__"));
+    if (aw != VAL_UNDEF) {
+      Value args[1] = {v};
+      Value r = pyl_call(vm, aw, args, 1);
+      if (v_is_ptr(r) && v_ptr(r)->tt == T_COROUTINE) return r;
+      pyl_error(vm, EXC_TYPE, "__await__() should return a coroutine");
+    }
+  }
+  pyl_error(vm, EXC_TYPE, "object %s can't be awaited", pyl_type_name(vm, v));
+}
+// __co_alive(co)：协程是否未终结（send 三态判定：返回值 + alive → yield 值；
+// 返回值 + !alive → return 值——现有 send 通道不区分两者，await 脱糖依赖此判别）
+static Value n_co_alive(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  Value v = ARG(0);
+  if (!(v_is_ptr(v) && v_ptr(v)->tt == T_COROUTINE))
+    pyl_error(vm, EXC_TYPE, "__co_alive expects a coroutine");
+  return ((Coroutine*)v_ptr(v))->status != CO_DEAD ? VAL_TRUE : VAL_FALSE;
+}
+
 static Value n_issubclass(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 2);
   Value a = ARG(0), b = ARG(1);
@@ -149,6 +178,43 @@ static Value mn_match_attr(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Value out;
   if (pyl_trygetattr(vm, ARG(0), (Str*)v_ptr(ARG(1)), &out)) return out;
   return v_ptrv(pyl_str_c(vm, "@__match_missing__"));
+}
+// 映射 **rest：d 去除排除键后的子 dict（v0.7；排除键不在 d 中时忽略）
+static Value mn_match_rest(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 2);
+  Value dv = ARG(0);
+  if (!(v_is_ptr(dv) && v_ptr(dv)->tt == T_DICT) ||
+      !(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_LIST))
+    pyl_error(vm, EXC_TYPE, "__match_rest expects (dict, list)");
+  Dict* d = (Dict*)v_ptr(dv);
+  List* ex = (List*)v_ptr(ARG(1));
+  Dict* out = pyl_new_dict(vm);
+  uint32_t pin = gc_pin(vm, v_ptrv(out));
+  for (uint32_t i = 0; i < d->esize; i++) {
+    if (d->entries[i].k == VAL_UNDEF) continue;
+    bool skip = false;
+    for (uint32_t j = 0; j < ex->size; j++)
+      if (pyl_eq(vm, d->entries[i].k, ex->items[j])) { skip = true; break; }
+    if (!skip) dict_set(vm, out, d->entries[i].k, d->entries[i].v);
+  }
+  gc_unpin(vm, pin);
+  return v_ptrv(out);
+}
+// 位置类模式：__match_args__[i]；越界 → TypeError（CPython 同消息形态，v0.7）
+// args: (cls, tuple, i, npos)——npos = 位置模式总数（消息中的 given）
+static Value mn_match_posattr(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs != 4 || !(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_TUPLE))
+    pyl_error(vm, EXC_TYPE, "__match_posattr expects (cls, tuple, int, int)");
+  Type* t = v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_TYPE ? (Type*)v_ptr(ARG(0)) : nullptr;
+  Tuple* ma = (Tuple*)v_ptr(ARG(1));
+  int64_t i, npos;
+  if (!v_as_int64(vm, ARG(2), &i) || !v_as_int64(vm, ARG(3), &npos))
+    pyl_error(vm, EXC_TYPE, "index must be int");
+  if (i < 0 || (uint64_t)i >= ma->len)
+    pyl_error(vm, EXC_TYPE, "%s() accepts %u positional sub-pattern%s (%lld given)",
+              t && t->name ? t->name->data : "class", ma->len, ma->len == 1 ? "" : "s",
+              (long long)npos);
+  return ma->items[i];
 }
 // 序列星号中段：seq[before : len-after] → list
 static Value mn_match_star(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -208,7 +274,9 @@ static Value n_delattr(VM& vm, uint32_t args_base, int nargs, Dict*) {
   // 实例字典 / 模块 globals 删除
   Value obj = ARG(0);
   if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && ((Instance*)v_ptr(obj))->attrs) {
-    dict_del(vm, ((Instance*)v_ptr(obj))->attrs, ARG(1));
+    Instance* in = (Instance*)v_ptr(obj);
+    if (dict_del(vm, in->attrs, ARG(1)))
+      in->attrs_version++;  // 形状变化：IC 失效（v0.6 补——原漏 bump，删后旧值 IC 可命中）
     return VAL_NONE;
   }
   if (v_is_ptr(obj) && v_ptr(obj)->tt == T_MODULE && ((Module*)v_ptr(obj))->globals) {
@@ -633,7 +701,8 @@ static Value n_import_star(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "__import_star__ expects module name");
-  Module* m = pyl_import_module(vm, (Str*)v_ptr(ARG(0)));
+  Str* rname = pyl_resolve_import(vm, (Str*)v_ptr(ARG(0)));  // v0.7 相对名
+  Module* m = pyl_import_module(vm, rname);
   CallInfo* ci = vm.co->ci;
   if (!ci || !ci->func || !v_is_ptr(*ci->func) || v_ptr(*ci->func)->tt != T_FUNCTION)
     return VAL_NONE;
@@ -938,7 +1007,11 @@ void rt_register_core(VM& vm) {
   reg_native(vm, "isinstance", n_isinstance);
   reg_native(vm, "__match_seq", mn_match_seq);    // match 序列模式（v0.4）
   reg_native(vm, "__match_map", mn_match_map);
+  reg_native(vm, "__match_rest", mn_match_rest);  // match 映射 **rest（v0.7）
   reg_native(vm, "__match_attr", mn_match_attr);
+  reg_native(vm, "__match_posattr", mn_match_posattr);  // match 位置类模式（v0.7）
+  reg_native(vm, "__await_iter", n_await_iter);  // await 目标归一（v0.8）
+  reg_native(vm, "__co_alive", n_co_alive);      // send 三态判定（v0.8）
   reg_native(vm, "__match_star", mn_match_star);
   reg_native(vm, "issubclass", n_issubclass);
   reg_native(vm, "getattr", n_getattr);

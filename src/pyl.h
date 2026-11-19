@@ -158,11 +158,14 @@ struct TryBlock  { uint32_t start, end, handler; uint8_t depth; };
 // 内联缓存槽（按指令 PC 侧表索引；技术方案 §5.3）
 // FIELD: key1=类型指纹(instance→Type* / 原生→tt<<8)  key2=name*  ver1=dict->version
 // GLOBAL: key1=env Dict*  key2=name*  ver1=env->version  ver2=builtins->version
+// SLOT(v0.6 属性 inline slots): key1=实例指针(低48位)|entry下标(高16位)  key2=name*
+//   ver1=type->dict->version  ver2=attrs->gen——读写共用；命中直访 entries[下标]
+//   （覆写不 bump gen → 读写交替不失效；新键/删除/rehash → gen 失效重验）
 struct ICSlot {
   uintptr_t key1, key2;
   Value val;
   uint32_t ver1, ver2;
-  uint8_t kind;   // 0 空 1 FIELD_METHOD(需现场 bind) 2 FIELD_VALUE 3 GLOBAL
+  uint8_t kind;   // 0 空 1 FIELD_METHOD(需现场 bind) 2 FIELD_VALUE 3 GLOBAL 4 FIELD_SLOT(entry-index)
   uint8_t valid;
 };
 
@@ -382,12 +385,16 @@ Value   big_arith(VM& vm, Op op, BigInt* a, BigInt* b);  // + - * / // % **（Py
 Value   big_pow_i(VM& vm, int64_t base, int64_t exp);    // 整幂（exp ≥ 0）
 Value   big_shift(VM& vm, BigInt* a, int64_t n, bool left);  // a<<n / a>>n（n ≥ 0）
 int     bi_cmp_i64(BigInt* b, int64_t v);      // -1/0/1（精确）
+Value   big_bitwise_op(VM& vm, Op op, BigInt* a, BigInt* b);  // & | ^（Python 无限补码，v0.7）
+Value   big_bnot(VM& vm, BigInt* a);           // ~bigint = -x-1
+Str*    bi_to_base_str(VM& vm, BigInt* b, int base);  // hex(16)/oct(8) 字符串（%x/%o）
 
 List*   pyl_new_list(VM& vm);
 void    list_push(VM& vm, List* l, Value v);
 Tuple*  pyl_new_tuple(VM& vm, const Value* items, uint32_t n);
 Dict*   pyl_new_dict(VM& vm);
 bool    dict_get(VM& vm, Dict* d, Value k, Value* out);
+int32_t dict_find_index(VM& vm, Dict* d, Value k);  // entries 下标；-1 未命中（v0.6；gen 不变期间有效）
 void    dict_set(VM& vm, Dict* d, Value k, Value v);   // 覆盖或插入（保序）
 bool    dict_del(VM& vm, Dict* d, Value k);
 Value   dict_or_none(VM& vm, Dict* d, Value k);
@@ -443,6 +450,7 @@ Value pyl_unary(VM& vm, Op op, Value a);
 int   pyl_run_function(VM& vm, Value f);          // 0 ok / 1 未捕获（已打印 traceback）
 
 Module* pyl_import_module(VM& vm, Str* name);
+Str*   pyl_resolve_import(VM& vm, Str* name);  // 相对导入名解析（'.' 开头按当前模块定基；v0.7）
 void   pyl_set_script_dir(const char* dir);   // import 查找序中的脚本目录（sys.path[0]）
 char*  pyl_read_file(const char* path, uint32_t* out_len);  // 整文件读入（malloc；诊断回显共用）
 // 诊断：从文件缓冲提取 1 基第 line 行（去 \r\n，截断至 outcap-1）；成功返回 true

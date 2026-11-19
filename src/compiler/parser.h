@@ -140,6 +140,17 @@ struct Parser {
         case KW_CLASS: return parse_class();
         case KW_TRY: return parse_try();
         case KW_WITH: return parse_with();
+        case KW_ASYNC: {  // v0.8：async def（async with/for 暂不支持——报错指明）
+          advance();
+          if (!at_kw(KW_DEF)) {
+            err = {cur().line, "only 'async def' is supported (async with/for not yet)"};
+            return nullptr;
+          }
+          Node* d = parse_def();
+          if (!d) return nullptr;
+          d->async_fn = true;
+          return d;
+        }
         default: break;
       }
     }
@@ -157,6 +168,34 @@ struct Parser {
     if (!expect_newline()) return nullptr;
     if (b->kids.size() == 1) return b->kids[0];
     return b;
+  }
+
+  // LHS 语境判定（v0.7）：本逻辑行深度 0 处有 '=' / 增强赋值 → 目标语境
+  //（parse_target_list 支持嵌套星号解包目标）；否则表达式语句（全运算符）。
+  // '=' 恒为独立 P_ASSIGN（==/!=/<=/>= 为别 op）；括号内（默认参/字典/切片/lambda）
+  // depth>0 跳过；';' 后属下一语句
+  bool stmt_is_assignment() {
+    int depth = 0;
+    for (size_t i = p; i < toks.size(); i++) {
+      const Token& t = toks[i];
+      if (t.kind == TK_NEWLINE || t.kind == TK_EOF || t.kind == TK_DEDENT) break;
+      if (t.kind != TK_OP) continue;
+      if (t.op == P_LP || t.op == P_LB || t.op == P_LC) depth++;
+      else if (t.op == P_RP || t.op == P_RB || t.op == P_RC) {
+        if (depth) depth--;
+      } else if (depth == 0) {
+        if (t.op == P_ASSIGN) return true;
+        if (t.op == P_SEMI) break;
+        switch (t.op) {
+          case P_AUG_PLUS: case P_AUG_MINUS: case P_AUG_STAR: case P_AUG_DIV:
+          case P_AUG_DSLASH: case P_AUG_MOD: case P_AUG_POW: case P_AUG_AND:
+          case P_AUG_OR: case P_AUG_XOR: case P_AUG_SHL: case P_AUG_SHR:
+            return true;
+          default: break;
+        }
+      }
+    }
+    return false;
   }
 
   Node* parse_simple_statement() {
@@ -214,11 +253,8 @@ struct Parser {
       if (at_op(P_COMMA)) { advance(); n->b = parse_expr(); }
       return n;
     }
-    if (at_kw(KW_ASYNC) || at_kw(KW_AWAIT)) {
-      err = {cur().line, "async/await is not supported in this version"};
-      return nullptr;
-    }
-    Node* lhs = parse_exprlist();
+    // v0.8：async/await 已实现——原报错移除（async def 走语句分支，await 走表达式层）
+    Node* lhs = stmt_is_assignment() ? parse_target_list() : parse_exprlist();
     if (!lhs) return nullptr;
     if (at_op(P_ASSIGN)) {
       Node* n = nd(NK_Assign);
@@ -263,7 +299,7 @@ struct Parser {
   Node* parse_if() {
     advance();
     Node* n = nd(NK_If);
-    n->a = parse_expr();
+    n->a = at_walrus() ? parse_walrus() : parse_expr();  // v0.7：if n := f():
     if (!n->a) return nullptr;
     Node* blk = parse_block();
     if (!blk) return nullptr;
@@ -292,7 +328,7 @@ struct Parser {
   Node* parse_while() {
     advance();
     Node* n = nd(NK_While);
-    n->a = parse_expr();
+    n->a = at_walrus() ? parse_walrus() : parse_expr();  // v0.7：while chunk := f():
     if (!n->a) return nullptr;
     Node* blk = parse_block();
     if (!blk) return nullptr;
@@ -562,51 +598,79 @@ struct Parser {
     return n;
   }
 
-  // 模式：或 p1|p2（最低优先级）
+  // 模式：或 p1|p2（最低优先级）。
+  // 捕获名集合按「顶层 | 的每一支」独立（CPython 语义）：支内一切嵌套（含嵌套 |、
+  // 类模式实参、映射值、*rest）共享该支集合；同支重复捕获 → SyntaxError（v0.7）
   Node* parse_pattern() {
-    Node* first = parse_pattern_term();
+    std::vector<Str*> caps;
+    Node* first = parse_pattern_term(&caps);
     if (!first) return nullptr;
     if (!at_op(P_BOR)) return first;
     Node* n = nd(NK_PatOr);
     n->kids.push_back(first);
     while (at_op(P_BOR)) {
       advance();
-      Node* alt = parse_pattern_term();
+      caps.clear();  // 新备选：独立捕获集合
+      Node* alt = parse_pattern_term(&caps);
       if (!alt) return nullptr;
       n->kids.push_back(alt);
     }
     return n;
   }
+  // 嵌套模式（序列元素/分组/类实参/映射值）：支持 |，共享外层集合
+  Node* parse_pattern_nested(std::vector<Str*>* caps) {
+    Node* first = parse_pattern_term(caps);
+    if (!first) return nullptr;
+    if (!at_op(P_BOR)) return first;
+    Node* n = nd(NK_PatOr);
+    n->kids.push_back(first);
+    while (at_op(P_BOR)) {
+      advance();
+      Node* alt = parse_pattern_term(caps);
+      if (!alt) return nullptr;
+      n->kids.push_back(alt);
+    }
+    return n;
+  }
+  void pat_capture(std::vector<Str*>* caps, Str* name) {
+    if (!name || (name->len == 1 && name->data[0] == '_')) return;  // _ 通配可重复
+    for (Str* s : *caps)
+      if (s == name) {
+        err = {cur().line, "multiple assignments to name '" + std::string(name->data, name->len) + "' in pattern"};
+        return;
+      }
+    caps->push_back(name);
+  }
 
-  Node* parse_pattern_term() {
-    if (at_op(P_LB)) return parse_pattern_seq('[');
+  Node* parse_pattern_term(std::vector<Str*>* caps) {
+    if (at_op(P_LB)) return parse_pattern_seq(caps, '[');
     if (at_op(P_LP)) {
       advance();
       if (at_op(P_RP)) {  // ()：空序列模式
         advance();
         return nd(NK_PatSeq);
       }
-      Node* first = parse_pattern();
+      Node* first = parse_pattern_nested(caps);
       if (!first) return nullptr;
-      if (at_op(P_COMMA)) return parse_pattern_seq_tail(first, ')');
+      if (at_op(P_COMMA)) return parse_pattern_seq_tail(first, ')', caps);
       if (!expect_op(P_RP, "')'")) return nullptr;  // (p)：分组
       return first;
     }
-    return parse_pattern_atom();
+    return parse_pattern_atom(caps);
   }
 
-  Node* parse_pattern_seq(char open) {
+  Node* parse_pattern_seq(std::vector<Str*>* caps, char open) {
     advance();  // [ 或 (
     if (open == '[' && at_op(P_RB)) {
       advance();
       return nd(NK_PatSeq);  // []：空序列
     }
-    Node* first = at_op(P_STAR) ? parse_pattern_star_elem() : parse_pattern();
+    Node* first = at_op(P_STAR) ? parse_pattern_star_elem(caps) : parse_pattern_nested(caps);
     if (!first) return nullptr;
-    return parse_pattern_seq_tail(first, open == '[' ? ']' : ')');
+    return parse_pattern_seq_tail(first, open == '[' ? ']' : ')', caps);
   }
   // first 已解析；循环到闭括号。close = ']' 或 ')'
-  Node* parse_pattern_seq_tail(Node* first, char close) {
+  Node* parse_pattern_seq_tail(Node* first, char close, std::vector<Str*>* caps) {
     Pop closeop = close == ']' ? P_RB : P_RP;
     Node* n = nd(NK_PatSeq);
     n->kids.push_back(first);
@@ -614,7 +678,7 @@ struct Parser {
       advance();
       while (true) {
         if (cur().kind == TK_OP && cur().op == closeop) break;
-        Node* el = at_op(P_STAR) ? parse_pattern_star_elem() : parse_pattern();
+        Node* el = at_op(P_STAR) ? parse_pattern_star_elem(caps) : parse_pattern_nested(caps);
         if (!el) return nullptr;
         n->kids.push_back(el);
         if (at_op(P_COMMA)) { advance(); continue; }
@@ -629,17 +693,19 @@ struct Parser {
     return n;
   }
   // *rest（序列中段捕获；rest 为 NAME 或 _）
-  Node* parse_pattern_star_elem() {
+  Node* parse_pattern_star_elem(std::vector<Str*>* caps) {
     advance();  // *
     if (!at(TK_NAME)) { err = {cur().line, "expected name after '*' in pattern"}; return nullptr; }
     Node* nm = nd(NK_Name);
     nm->str = cur().str;
     nm->star = true;
+    pat_capture(caps, nm->str);
+    if (err.msg.size()) return nullptr;
     advance();
     return nm;
   }
 
-  Node* parse_pattern_atom() {
+  Node* parse_pattern_atom(std::vector<Str*>* caps) {
     if (at(TK_INT) || at(TK_FLOAT)) return parse_atom();
     if (at(TK_STRING)) return parse_atom();
     if (at_kw(KW_NONE)) { advance(); return nd(NK_None); }
@@ -658,7 +724,7 @@ struct Parser {
       }
       return num;
     }
-    if (at_op(P_LC)) return parse_pattern_map();
+    if (at_op(P_LC)) return parse_pattern_map(caps);
     if (at(TK_NAME)) {
       Node* e = nd(NK_Name);
       e->str = cur().str;
@@ -671,49 +737,94 @@ struct Parser {
         advance();
         e = at;
       }
-      if (at_op(P_LP)) {  // 类模式：仅关键字模式实参（位置模式实参报错）
+      if (at_op(P_LP)) {  // 类模式：位置实参（按 __match_args__ 映射）+ 关键字实参（v0.7 扩展位置）
         advance();
         Node* cp = nd(NK_ClassPat);
         cp->a = e;
+        cp->ival = 0;  // 前缀位置模式个数
         while (!at_op(P_RP)) {
-          if (!at(TK_NAME)) { err = {cur().line, "expected attribute name in class pattern"}; return nullptr; }
-          Str* attr = cur().str;
-          advance();
-          if (!at_op(P_ASSIGN)) {
-            err = {cur().line, "positional patterns are not supported in class patterns (use name=pattern)"};
-            return nullptr;
+          if (at_op(P_STAR)) { err = {cur().line, "starred sub-patterns are not supported"}; return nullptr; }
+          if (at(TK_NAME) && peek().kind == TK_OP && peek().op == P_ASSIGN) {
+            Str* attr = cur().str;
+            advance();
+            advance();  // '='
+            Node* sub = parse_pattern_nested(caps);
+            if (!sub) return nullptr;
+            cp->names.push_back(attr);
+            cp->kids.push_back(sub);
+          } else {  // 位置：模式（__match_args__ 映射；须先于关键字——CPython 语法序）
+            if (cp->names.size()) { err = {cur().line, "positional sub-pattern follows keyword sub-pattern"}; return nullptr; }
+            Node* sub = parse_pattern_nested(caps);
+            if (!sub) return nullptr;
+            cp->kids.push_back(sub);
+            cp->ival++;
           }
-          advance();
-          Node* sub = parse_pattern();
-          if (!sub) return nullptr;
-          cp->names.push_back(attr);
-          cp->kids.push_back(sub);
           if (at_op(P_COMMA)) { advance(); continue; }
           break;
         }
         if (!expect_op(P_RP, "')'")) return nullptr;
         return cp;
       }
+      if (e->kind == NK_Name) pat_capture(caps, e->str);  // 裸名捕获（点分值模式不捕获）
+      if (err.msg.size()) return nullptr;
       return e;  // 捕获名 / _（codegen 区分）/ 值模式（点分）
     }
     err = {cur().line, "invalid pattern"};
     return nullptr;
   }
 
-  // {"k": p, ...}：字面量字符串键（部分匹配——多出的键不影响）
-  Node* parse_pattern_map() {
+  // 映射模式键：字面量（str/int[大整数]/-int/None/True/False）→ 常量节点（v0.7 扩展）
+  Node* parse_map_key() {
+    if (at(TK_STRING)) return parse_atom();
+    if (at(TK_INT)) return parse_atom();
+    if (at_kw(KW_NONE)) { advance(); return nd(NK_None); }
+    if (at_kw(KW_TRUE)) { advance(); return nd(NK_True); }
+    if (at_kw(KW_FALSE)) { advance(); return nd(NK_False); }
+    if (at_op(P_MINUS) && peek().kind == TK_INT) {
+      Node* u = nd(NK_UnaryOp);
+      u->op = P_MINUS;
+      advance();
+      u->a = parse_atom();
+      return u;
+    }
+    err = {cur().line, "mapping pattern keys must be literals (str/int/bool/None)"};
+    return nullptr;
+  }
+
+  // {"k": p, 1: q, **rest}：字面量键（部分匹配）；**rest 捕获剩余键子 dict（v0.7）
+  // 表示：kids = NK_Pair{a=键常量节点, b=值模式}；b = rest 目标 NK_Name（可 null；_ 不绑定）
+  Node* parse_pattern_map(std::vector<Str*>* caps) {
     advance();  // {
     Node* n = nd(NK_PatMap);
     if (!at_op(P_RC)) {
       while (true) {
-        if (!at(TK_STRING)) { err = {cur().line, "expected literal string key in mapping pattern"}; return nullptr; }
-        Str* key = cur().str;
-        advance();
+        if (at_op(P_DSTAR)) {  // **rest（至多一个，置尾；CPython 拒绝 **_ —— 对齐）
+          if (n->b) { err = {cur().line, "multiple ** patterns in mapping pattern"}; return nullptr; }
+          advance();
+          if (!at(TK_NAME)) { err = {cur().line, "expected name after '**' in mapping pattern"}; return nullptr; }
+          Node* rest = nd(NK_Name);
+          rest->str = cur().str;
+          if (rest->str->len == 1 && rest->str->data[0] == '_') {
+            err = {cur().line, "cannot use '_' as a mapping rest pattern (use a name)"};
+            return nullptr;
+          }
+          rest->dstar = true;
+          pat_capture(caps, rest->str);
+          if (err.msg.size()) return nullptr;
+          advance();
+          n->b = rest;
+          if (at_op(P_COMMA)) { advance(); if (at_op(P_RC)) break; continue; }
+          break;
+        }
+        Node* key = parse_map_key();
+        if (!key) return nullptr;
         if (!expect_op(P_COLON, "':'")) return nullptr;
-        Node* sub = parse_pattern();
+        Node* sub = parse_pattern_nested(caps);
         if (!sub) return nullptr;
-        n->names.push_back(key);
-        n->kids.push_back(sub);
+        Node* pair = nd(NK_Pair);
+        pair->a = key;
+        pair->b = sub;
+        n->kids.push_back(pair);
         if (at_op(P_COMMA)) { advance(); if (at_op(P_RC)) break; continue; }
         break;
       }
@@ -756,22 +867,34 @@ struct Parser {
   Node* parse_import_from() {
     advance();
     Node* n = nd(NK_ImportFrom);
-    if (!at(TK_NAME)) { err = {cur().line, "expected module name"}; return nullptr; }
-    std::string mod = cur().str->data;
-    advance();
-    while (at_op(P_DOT)) {
-      if (peek().kind == TK_NAME) {  // 点分：from a.b import ...
-        advance();  // .
+    // v0.7 相对导入：from . / .. / .mod import ...（点数 = level；rest 可空）
+    int level = 0;
+    while (at_op(P_DOT)) level++, advance();
+    n->op = level;  // 相对层级（0 = 绝对）
+    std::string mod;
+    if (at(TK_NAME)) {
+      mod = cur().str->data;
+      advance();
+      while (at_op(P_DOT) && peek().kind == TK_NAME) {  // 点分：from a.b import ...
+        advance();
         if (!at(TK_NAME)) { err = {cur().line, "expected module name after '.'"}; return nullptr; }
         mod.push_back('.');
         mod.append(cur().str->data, cur().str->len);
         advance();
         continue;
       }
-      err = {cur().line, "relative imports are not supported"};
+    } else if (level == 0) {
+      err = {cur().line, "expected module name"};
       return nullptr;
     }
-    n->str = pyl_str_new(vm, mod.data(), (uint32_t)mod.size(), true);
+    // n->str：相对 → "."×level + rest；绝对 → 原名
+    if (level) {
+      std::string rel(level, '.');
+      rel += mod;
+      n->str = pyl_str_new(vm, rel.data(), (uint32_t)rel.size(), true);
+    } else {
+      n->str = pyl_str_new(vm, mod.data(), (uint32_t)mod.size(), true);
+    }
     if (!at_kw(KW_IMPORT)) { err = {cur().line, "expected 'import'"}; return nullptr; }
     advance();
     if (at_op(P_STAR)) {
@@ -823,7 +946,9 @@ struct Parser {
     return t;
   }
 
-  // 目标元素：'*name' 星号解包目标（star 标记；至多一个，codegen 校验）
+  // 目标元素：'*name' 星号解包目标（star 标记；至多一个，codegen 校验）。
+  // v0.7：'[...]'/'(...)' 在目标语境按嵌套解包目标解析（元素可含 *name），
+  // 不再走表达式列表解析（其不容 '*'）
   Node* parse_star_or_postfix() {
     if (at_op(P_STAR)) {
       advance();
@@ -833,7 +958,48 @@ struct Parser {
       e->star = true;
       return e;
     }
+    if (at_op(P_LB)) return parse_target_bracket();
+    if (at_op(P_LP)) return parse_target_paren();
     return parse_postfix_expr();
+  }
+
+  // 目标语境 [...]：元素 = parse_star_or_postfix（无推导式语义）
+  Node* parse_target_bracket() {
+    advance();  // [
+    Node* t = nd(NK_ListE);
+    if (at_op(P_RB)) { advance(); return t; }
+    while (true) {
+      Node* e = parse_star_or_postfix();
+      if (!e) return nullptr;
+      t->kids.push_back(e);
+      if (at_op(P_COMMA)) { advance(); if (at_op(P_RB)) break; continue; }
+      break;
+    }
+    if (!expect_op(P_RB, "']'")) return nullptr;
+    return t;
+  }
+
+  // 目标语境 (...)：单元素 = 分组；含逗号 = 元组（元素可含 *name）
+  Node* parse_target_paren() {
+    advance();  // (
+    if (at_op(P_RP)) { advance(); return nd(NK_TupleE); }  // () 空元组目标（= 必须丢弃 0 值）
+    Node* first = parse_star_or_postfix();
+    if (!first) return nullptr;
+    if (!at_op(P_COMMA)) {
+      if (!expect_op(P_RP, "')'")) return nullptr;
+      return first;
+    }
+    Node* t = nd(NK_TupleE);
+    t->kids.push_back(first);
+    while (at_op(P_COMMA)) {
+      advance();
+      if (at_op(P_RP)) break;
+      Node* e = parse_star_or_postfix();
+      if (!e) return nullptr;
+      t->kids.push_back(e);
+    }
+    if (!expect_op(P_RP, "')'")) return nullptr;
+    return t;
   }
 
   Node* parse_exprlist() {
@@ -866,11 +1032,36 @@ struct Parser {
     return parse_expr();
   }
 
+  // := 海象前视：NAME ':' '='（lexer 出两个独立 token；v0.7）
+  bool at_walrus() {
+    return cur().kind == TK_NAME && peek().kind == TK_OP && peek().op == P_COLON &&
+           peek(2).kind == TK_OP && peek(2).op == P_ASSIGN;
+  }
+  // 解析一个海象（已由 at_walrus 确认；值取右侧三元表达式）
+  Node* parse_walrus() {
+    Node* n = nd(NK_Walrus);
+    Node* tgt = nd(NK_Name);
+    tgt->str = cur().str;
+    tgt->line = cur().line;
+    n->a = tgt;
+    advance();  // name
+    advance();  // :
+    advance();  // =
+    n->b = parse_ternary();
+    if (!n->b) return nullptr;
+    n->line = tgt->line;
+    return n;
+  }
+
   Node* parse_expr() { return parse_ternary(); }
 
   // x |> f(args) ⟺ f(x, args...)：管道值注入为右侧调用首个位置实参（PyLua 扩展）。
   // 优先级：介于 ?? 与三元之间（比算术/比较/or/?? 更松——与算术混用需括号）
+  // v0.7：入口先探海象（NAME ':' '=' 三连 token 在表达式语境无他解）——
+  // 列表/实参/推导式条件等裸海象随之合法；语句级裸 x := 5 亦被接受（CPython 拒绝，
+  // PyLua 扩展，文档化）
   Node* parse_ternary() {
+    if (at_walrus()) return parse_walrus();
     Node* val = parse_pipe();
     if (!val) return nullptr;
     if (at_kw(KW_IF)) {
@@ -950,6 +1141,19 @@ struct Parser {
     }
     return left;
   }
+  // await 层（v0.8）：'await x' 优先级低于 not（not await x 合法）、高于比较；
+  // 仅在 async def 体内语义正确——非协程函数中出现为运行期错误（无挂起点则
+  // 生成器化后 yield 到顶层；v1 以文档口径约束，不做跨函数校验）
+  Node* parse_await() {
+    if (at_kw(KW_AWAIT)) {
+      advance();
+      Node* n = nd(NK_Yield);
+      n->op = 2;  // await 专用脱糖（codegen）
+      n->a = parse_await();  // await await x 合法（右结合）
+      return n;
+    }
+    return parse_comparison();
+  }
   Node* parse_not() {
     if (at_kw(KW_NOT)) {
       Node* n = nd(NK_UnaryOp);
@@ -958,7 +1162,7 @@ struct Parser {
       n->a = parse_not();
       return n;
     }
-    return parse_comparison();
+    return parse_await();
   }
 
   enum { OP_IN_S = 100, OP_IS_S = 101, OP_NOT_IN_S = 102, OP_IS_NOT_S = 103 };
@@ -1320,6 +1524,12 @@ struct Parser {
         switch (t.op) {
           case P_LP: {
             advance();
+            if (at_walrus()) {  // (x := expr)（v0.7）
+              Node* w = parse_walrus();
+              if (!w) return nullptr;
+              if (!expect_op(P_RP, "')'")) return nullptr;
+              return w;
+            }
             if (at_op(P_RP)) {
               advance();
               Node* n = nd(NK_TupleE);

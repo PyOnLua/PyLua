@@ -1,0 +1,21 @@
+x = 42
+y = 'hi'
+d = {'k': 9}
+n = 3.5
+print(f'{x=}')
+print(f'{x = }')
+print(f'{x=}, {y=}')
+print(f'{x=!r}')
+print(f'{d["k"]=}')
+print(f'{x + 1=}')
+print(f'{n=:.2f}')
+print(f'{x=:>6}')
+print(f'pre {y=} post')
+print(f'{x=}{y=}')
+w = 100
+if f'{w=}'.startswith('w='):
+    print('ok')
+print(f'{d["k"]=!r}')
+lst = [1, 2]
+print(f'{lst=}')
+print(f'{x==42=}')

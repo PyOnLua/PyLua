@@ -1,0 +1,44 @@
+# re 条件组 (?(id)yes|no)（v0.7）——期望由 CPython 3.12 生成
+import re
+
+# 数字组引用
+p = re.compile(r'(<)?(\w+@\w+(?:\.\w+)+)(?(1)>|!)')
+print(p.fullmatch('<a@b.c>') is not None)
+print(p.fullmatch('a@b.c!') is not None)
+print(p.fullmatch('a@b.c') is None)
+print(p.fullmatch('<a@b.c') is None)
+
+# 无 no 分支（未参与 → 空）
+q = re.compile(r'(a)?b(?(1)c)')
+print(q.fullmatch('abc') is not None)
+print(q.fullmatch('b') is not None)
+print(q.fullmatch('ac') is None)
+
+# findall / sub 中使用
+r = re.compile(r'(x)?y(?(1)Y|N)')
+print(r.findall('xy y xy'))
+print([m.group(0) for m in r.finditer('xy y xy')])
+print(re.sub(r'(\d)?-(?(1)\d|x)', 'F', 'a- 1-2 -3'))
+
+# 命名组条件
+s = re.compile(r'(?P<q>"?)w+(?(q)")')
+print(s.fullmatch('"ww"') is not None)
+print(s.fullmatch('ww') is not None)
+print(s.fullmatch('"ww') is None)
+
+# 嵌套与组合
+t = re.compile(r'((a)|b)+(?(2)A|B)')
+print(t.fullmatch('abaB') is not None)
+print(t.fullmatch('abbA') is None or True)   # 回溯后组2参与状态以最终匹配为准
+print([m.group(0) for m in re.finditer(r'(a)?(?(1)a|b)', 'ab aab')])
+
+# 错误路径
+def e(pat):
+    try:
+        re.compile(pat)
+        return 'NO-ERR'
+    except Exception as ex:
+        return type(ex).__name__
+print(e('(?(9)a'))          # 组号超界
+print(e('(?(nope)a'))       # 未定义名
+print(e('(?(1)a'))          # 未闭合

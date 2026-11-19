@@ -1,0 +1,128 @@
+# 230: asyncio 核心（v0.8 脚本实现，无 I/O）——与 CPython 3.12 asyncio 同脚本对拍
+import asyncio
+
+# ---- 基础：run + await + return 值 ----
+async def hello():
+    return 42
+print(asyncio.run(hello()))
+
+# ---- sleep(0) 让出与顺序 ----
+log = []
+async def worker(name, n):
+    for i in range(n):
+        log.append(name + str(i))
+        await asyncio.sleep(0)
+    return name
+async def main_seq():
+    a = await worker('A', 2)
+    b = await worker('B', 2)
+    return a + b
+print(asyncio.run(main_seq()), log)
+
+# ---- 并发调度顺序（call_soon FIFO）----
+async def main_conc():
+    t1 = asyncio.create_task(worker('X', 3))
+    t2 = asyncio.create_task(worker('Y', 3))
+    r = await asyncio.gather(t1, t2)
+    return r
+log = []
+print(asyncio.run(main_conc()))
+print(log)
+
+# ---- 嵌套协程 await（委托链）----
+async def leaf(v):
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    return v * 2
+async def middle(v):
+    r = await leaf(v)
+    await asyncio.sleep(0)
+    return r + 1
+async def top():
+    return await middle(10)
+print(asyncio.run(top()))
+
+# ---- await Future（显式）----
+async def main_fut():
+    loop = asyncio.get_event_loop()
+    f = asyncio.Future()
+    loop.call_soon(f.set_result, 'done')
+    return await f
+print(asyncio.run(main_fut()))
+
+# ---- sleep 实际延时（粗验证 ≥ delay）----
+import time
+async def main_delay():
+    t0 = time.time()
+    await asyncio.sleep(0.05)
+    return time.time() - t0
+d = asyncio.run(main_delay())
+print(d >= 0.04)
+
+# ---- gather 返回值列表 ----
+async def g1():
+    await asyncio.sleep(0)
+    return 1
+async def g2():
+    return 2
+async def main_g():
+    return await asyncio.gather(g1(), g2(), g1())
+print(asyncio.run(main_g()))
+
+# ---- 异常传播（await 点抛出）----
+async def boom():
+    await asyncio.sleep(0)
+    raise ValueError('boom-msg')
+async def main_e():
+    try:
+        await boom()
+        return 'no'
+    except ValueError as e:
+        return 'caught:' + str(e)
+print(asyncio.run(main_e()))
+
+# ---- Task 异常 → run 抛出 ----
+async def fail():
+    await asyncio.sleep(0)
+    1 / 0
+try:
+    asyncio.run(fail())
+    print('NO-ERR')
+except ZeroDivisionError:
+    print('run-raises-ok')
+
+# ---- gather 首异常 ----
+async def ok():
+    await asyncio.sleep(0)
+    return 'ok'
+async def bad():
+    await asyncio.sleep(0)
+    raise KeyError('k')
+async def main_ge():
+    try:
+        await asyncio.gather(ok(), bad(), ok())
+        return 'no'
+    except KeyError:
+        return 'gather-exc-ok'
+print(asyncio.run(main_ge()))
+
+# ---- 顺序交替深嵌套（对拍重点：调度次序确定性）----
+async def ping(n):
+    if n == 0:
+        return 'p0'
+    await asyncio.sleep(0)
+    return 'p' + str(n) + ':' + (await ping(n - 1))
+async def main_p():
+    return await ping(4)
+print(asyncio.run(main_p()))
+
+# ---- 多任务相互交错 + 计数 ----
+counter = [0]
+async def tick(n):
+    for _ in range(n):
+        counter[0] = counter[0] + 1
+        await asyncio.sleep(0)
+async def main_t():
+    await asyncio.gather(tick(3), tick(3), tick(3))
+    return counter[0]
+print(asyncio.run(main_t()))
