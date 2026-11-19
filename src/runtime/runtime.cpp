@@ -388,6 +388,14 @@ static Value n_range(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 static Value n_abs(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
+  if (v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_INSTANCE) {  // __abs__ 派发（v0.10）
+    Instance* in = (Instance*)v_ptr(ARG(0));
+    Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__abs__"));
+    if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
+      Value self = ARG(0);
+      return pyl_call(vm, f, &self, 1);
+    }
+  }
   if (v_is_double(ARG(0))) return v_dblv(fabs(v_dbl(ARG(0))));
   if (v_is_bigint(ARG(0))) {  // v0.5：|bigint|（去符号；可能降回 i64）
     BigInt* b = (BigInt*)v_ptr(ARG(0));

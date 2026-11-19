@@ -15,7 +15,10 @@ static void strtab_grow(VM& vm) {
   for (uint32_t i = 0; i < vm.strtab_cap; i++) {
     Str* s = vm.strtab[i];
     if (!s) continue;
-    uint32_t j = strtab_probe(vm, s->hash);
+    // home 槽按【新】cap 掩码计算（修复：旧掩码会让约半数条目迁入错误位置——
+    // 扩容后 strtab_find 按新掩码探测永远走不到 → 同名重复驻留 → 指针身份
+    // 失效 → 编译器局部绑定错乱（参数被编译成 GETGLOBAL；v0.10 datetime 轮定位）
+    uint32_t j = s->hash & (ncap - 1);
     while (nt[j]) j = (j + 1) & (ncap - 1);
     nt[j] = s;
     nused++;
