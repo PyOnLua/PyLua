@@ -78,11 +78,8 @@ static Value n_repr(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
   return v_ptrv(pyl_repr(vm, ARG(0)));
 }
-
-static Value n_str(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  NARGC(nargs, 1);
-  return v_ptrv(pyl_strvalue(vm, ARG(0)));
-}
+// "str" 不再注册 native：builtins["str"] 保持类型对象（isinstance/str() 两用；
+// 构造语义由 prim_type_call PK_STR 承担，与原 n_str 等价）
 
 static bool is_subtype_of(VM& vm, Type* t, Type* base) {
   for (uint32_t i = 0; i < t->nmro; i++)
@@ -539,6 +536,79 @@ static Value n_unpack(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(pyl_new_tuple(vm, l->items, l->size));
 }
 
+// __unpack_ex__(src, before, after) → (head_tuple, mid_list, tail_tuple)：a, *b, c = ...
+static Value n_unpack_ex(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 3);
+  int64_t before, after;
+  if (!v_as_int64(vm, ARG(1), &before) || !v_as_int64(vm, ARG(2), &after) ||
+      before < 0 || after < 0 || before + after > 255)
+    pyl_error(vm, EXC_TYPE, "invalid unpack counts");
+  List* l = pyl_new_list(vm);
+  uint32_t pin_l = gc_pin(vm, v_ptrv(l));
+  Value it = pyl_getiter(vm, ARG(0)), out;
+  while (pyl_iternext(vm, it, &out)) list_push(vm, l, out);
+  gc_unpin(vm, pin_l);
+  if ((int64_t)l->size < before + after)
+    pyl_error(vm, EXC_VALUE, "not enough values to unpack (expected at least %lld, got %u)",
+              (long long)(before + after), l->size);
+  List* mid = pyl_new_list(vm);
+  uint32_t pin_m = gc_pin(vm, v_ptrv(mid));
+  for (int64_t i = before; i < (int64_t)l->size - after; i++)
+    list_push(vm, mid, l->items[i]);
+  gc_unpin(vm, pin_m);
+  Tuple* head = pyl_new_tuple(vm, l->items, (uint32_t)before);
+  Tuple* tail = pyl_new_tuple(vm, l->items + l->size - after, (uint32_t)after);
+  Value parts[3] = {v_ptrv(head), v_ptrv(mid), v_ptrv(tail)};
+  return v_ptrv(pyl_new_tuple(vm, parts, 3));
+}
+
+// __import_star__(name)：from x import * —— 模块 globals 并入调用方 env（跳过 '_' 前缀）
+static Value n_import_star(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
+    pyl_error(vm, EXC_TYPE, "__import_star__ expects module name");
+  Module* m = pyl_import_module(vm, (Str*)v_ptr(ARG(0)));
+  CallInfo* ci = vm.co->ci;
+  if (!ci || !ci->func || !v_is_ptr(*ci->func) || v_ptr(*ci->func)->tt != T_FUNCTION)
+    return VAL_NONE;
+  Function* fn = (Function*)v_ptr(*ci->func);
+  if (fn->nupvals < 1) return VAL_NONE;
+  Value envv = *fn->upvals[0]->slot;
+  if (!(v_is_ptr(envv) && v_ptr(envv)->tt == T_DICT)) return VAL_NONE;
+  Dict* env = (Dict*)v_ptr(envv);
+  Dict* src = m->globals;
+  uint32_t pin = gc_pin(vm, v_ptrv(m));
+  for (uint32_t i = 0; i < src->esize; i++) {
+    Str* k = (Str*)v_ptr(src->entries[i].k);
+    if (src->entries[i].k == VAL_UNDEF || !k || k->len == 0 || k->data[0] == '_') continue;
+    dict_set(vm, env, src->entries[i].k, src->entries[i].v);
+  }
+  gc_unpin(vm, pin);
+  return VAL_NONE;
+}
+
+// functools.reduce：f, iterable[, initializer]（prelude.cpp 注入 functools 模块，故非 static）
+Value n_reduce(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 2);
+  Value f = ARG(0);
+  Value acc = VAL_NONE;
+  bool has_acc = false;
+  if (nargs >= 3) { acc = ARG(2); has_acc = true; }
+  Value it = pyl_getiter(vm, ARG(1)), v;
+  uint32_t pin_it = gc_pin(vm, it);
+  uint32_t pin_acc = gc_pin(vm, VAL_NONE);
+  while (pyl_iternext(vm, it, &v)) {
+    if (!has_acc) { acc = v; has_acc = true; vm.co->stack[pin_acc] = acc; continue; }
+    Value args2[2] = {acc, v};
+    acc = pyl_call(vm, f, args2, 2);
+    vm.co->stack[pin_acc] = acc;
+  }
+  gc_unpin(vm, pin_acc);
+  gc_unpin(vm, pin_it);
+  if (!has_acc) pyl_error(vm, EXC_TYPE, "reduce() of empty iterable with no initial value");
+  return acc;
+}
+
 static Value n_delitem(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 2);
   pyl_delitem(vm, ARG(0), ARG(1));
@@ -799,7 +869,6 @@ void rt_register_core(VM& vm) {
   reg_native(vm, "len", n_len);
   reg_native(vm, "type", n_type);
   reg_native(vm, "repr", n_repr);
-  reg_native(vm, "str", n_str);
   reg_native(vm, "isinstance", n_isinstance);
   reg_native(vm, "issubclass", n_issubclass);
   reg_native(vm, "getattr", n_getattr);
@@ -831,6 +900,8 @@ void rt_register_core(VM& vm) {
   reg_native(vm, "__extend", n_extend);
   reg_native(vm, "__merge", n_merge);
   reg_native(vm, "__unpack", n_unpack);
+  reg_native(vm, "__unpack_ex", n_unpack_ex);
+  reg_native(vm, "__import_star__", n_import_star);
   reg_native(vm, "__delitem__", n_delitem);
   reg_native(vm, "__delglobal__", n_delglobal);
   reg_native(vm, "sorted", n_sorted);
@@ -935,12 +1006,14 @@ void vm_destroy(VM* vm) {
 }
 
 void rt_register_import(VM& vm);  // import.cpp
+void rt_run_script_modules(VM& vm);  // prelude.cpp：collections/itertools/functools
 
 void vm_bootstrap(VM& vm) {
   rt_register_methods(vm);
   rt_register_stdlib(vm);
   rt_register_import(vm);
   rt_run_prelude(vm);
+  rt_run_script_modules(vm);
 }
 
 }  // namespace pyl

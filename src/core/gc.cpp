@@ -73,6 +73,8 @@ static void traverse_obj(VM& vm, GCObject* o, bool minor_skip_old) {
       for (uint32_t i = 0; i < p->nprotos; i++) gc_mark_value(vm, v_ptrv(p->protos[i]));
       for (uint32_t i = 0; i < p->nupvals; i++)
         if (p->upvals[i].name) gc_mark_value(vm, v_ptrv(p->upvals[i].name));
+      for (uint32_t i = 0; i < p->nkwonly; i++)
+        if (p->kwonly_names[i]) gc_mark_value(vm, v_ptrv(p->kwonly_names[i]));
       if (p->ics)  // 内联缓存槽的 val 是 GC 引用
         for (uint32_t i = 0; i < p->ncode; i++)
           if (p->ics[i].valid) gc_mark_value(vm, p->ics[i].val);
@@ -83,6 +85,7 @@ static void traverse_obj(VM& vm, GCObject* o, bool minor_skip_old) {
       gc_mark_value(vm, v_ptrv(f->p));
       for (uint32_t i = 0; i < f->nupvals; i++) gc_mark_value(vm, v_ptrv(f->upvals[i]));
       if (f->defaults) gc_mark_value(vm, v_ptrv(f->defaults));
+      if (f->kw_defaults) gc_mark_value(vm, v_ptrv(f->kw_defaults));
       break;
     }
     case T_NATIVE: gc_mark_value(vm, v_ptrv(((Native*)o)->name)); break;
@@ -516,7 +519,7 @@ void gc_free_payload(VM& vm, GCObject* o) {
     case T_PROTO: {
       Proto* p = (Proto*)o;
       free1(p->code); free1(p->lines); free1(p->k); free1(p->protos);
-      free1(p->upvals); free1(p->param_names); free1(p->tryb); free1(p->ics);
+      free1(p->upvals); free1(p->param_names); free1(p->kwonly_names); free1(p->tryb); free1(p->ics);
       break;
     }
     case T_FUNCTION: break;  // upvals 数组内联于对象尾部，不单独释放

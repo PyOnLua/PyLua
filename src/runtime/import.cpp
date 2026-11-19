@@ -33,6 +33,21 @@ static char* read_file(const char* path, uint32_t* out_len) {
   return buf;
 }
 
+// 取或建空包 Module（点分父段："a"、"a.b"）
+static Module* ensure_package(VM& vm, const char* pkgname) {
+  Str* key = pyl_str_c(vm, pkgname);
+  Value cached;
+  if (dict_get(vm, vm.modules, v_ptrv(key), &cached) &&
+      v_is_ptr(cached) && v_ptr(cached)->tt == T_MODULE)
+    return (Module*)v_ptr(cached);
+  Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
+  m->name = key;
+  m->globals = pyl_new_dict(vm);
+  dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, "__name__")), v_ptrv(key));
+  dict_set(vm, vm.modules, v_ptrv(key), v_ptrv(m));
+  return m;
+}
+
 Module* pyl_import_module(VM& vm, Str* name) {
   // 缓存命中
   Value cached;
@@ -41,6 +56,10 @@ Module* pyl_import_module(VM& vm, Str* name) {
     return (Module*)v_ptr(cached);
 
   // 查找路径：脚本目录（chunkname 所在目录，sys.path[0] 语义）→ PYLUAPATH → 当前目录 → lib
+  // 点分名 a.b → a/b.pyl（子目录模块）
+  std::string rel;
+  for (uint32_t i = 0; i < name->len; i++)
+    rel.push_back(name->data[i] == '.' ? '/' : name->data[i]);
   std::vector<std::string> roots;
   if (!g_script_dir.empty()) roots.push_back(g_script_dir);
   const char* env = getenv("PYLUAPATH");
@@ -66,7 +85,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
   uint32_t len = 0;
   std::string found;
   for (auto& r : roots) {
-    std::string cand = r + "/" + name->data + ".pyl";
+    std::string cand = r + "/" + rel + ".pyl";
     src = read_file(cand.c_str(), &len);
     if (src) { found = cand; break; }
   }
@@ -79,6 +98,17 @@ Module* pyl_import_module(VM& vm, Str* name) {
   m->globals = pyl_new_dict(vm);
   dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, "__name__")), v_ptrv(name));
   dict_set(vm, vm.modules, v_ptrv(name), v_ptrv(m));
+  {
+    // 父包挂接：a.b 加载后，包 a 获得 attr b（import a.b 绑定 a 的语义基础）
+    std::string full(name->data, name->len);
+    size_t dot = full.rfind('.');
+    if (dot != std::string::npos) {
+      std::string parent = full.substr(0, dot);
+      std::string seg = full.substr(dot + 1);
+      Module* pm = ensure_package(vm, parent.c_str());
+      pyl_setattr(vm, v_ptrv(pm), pyl_str_c(vm, seg.c_str()), v_ptrv(m));
+    }
+  }
 
   // 编译执行
   Proto* p = pyl_compile(vm, src, len, found.c_str(), name->data);
@@ -91,6 +121,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
   fn->p = p;
   fn->nupvals = 1;
   fn->defaults = nullptr;
+  fn->kw_defaults = nullptr;
   fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));
   Upvalue* u = (Upvalue*)gc_alloc(vm, T_UPVAL, sizeof(Upvalue));
   u->closed = v_ptrv(m->globals);

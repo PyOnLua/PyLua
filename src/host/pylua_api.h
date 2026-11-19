@@ -304,6 +304,31 @@ class Engine {
     return Conv<Ret>::from(*vm_, r);
   }
 
+  // 受保护调用：脚本函数抛错时返回 false 并带出异常描述（不 abort、不打印）
+  // Ret 需可默认构造；无错误时写入 *out
+  template <typename Ret, typename... Args>
+  bool try_call(Ret* out, const char* fn, Args... args) {
+    return try_call_of<Ret>("__main__", fn, out, args...);
+  }
+  template <typename Ret, typename... Args>
+  bool try_call_of(const char* module, const char* fn, Ret* out, Args... args) {
+    Value f = global_of(module, fn);
+    if (f == VAL_NONE) {
+      last_error_ = "function not found: " + std::string(module) + "." + fn;
+      return false;
+    }
+    Value vals[sizeof...(Args) + 1] = {Conv<Args>::to(*vm_, args)..., VAL_NONE};
+    Value r;
+    if (pyl_pcall(*vm_, f, vals, (uint32_t)sizeof...(Args), &r) != 0) {
+      Str* msg = pyl_strvalue(*vm_, r);
+      last_error_ = std::string(pyl_type_name(*vm_, r)) + ": " + (msg ? msg->data : "");
+      return false;
+    }
+    *out = Conv<Ret>::from(*vm_, r);
+    return true;
+  }
+  const std::string& last_error() const { return last_error_; }
+
   // ---------------- 函数注册 ----------------
   template <typename Ret, typename... Args>
   Engine& def(const char* name, Ret (*fn)(Args...)) {
@@ -422,6 +447,7 @@ class Engine {
  private:
   VM* vm_;
   Dict* env_;  // 持久 __main__ 环境（跨 run_source 共享）
+  std::string last_error_;
   std::vector<std::shared_ptr<void>> objects_;
   std::vector<std::shared_ptr<void>> keep_;
   std::vector<void*> keep_raw_;

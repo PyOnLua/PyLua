@@ -361,28 +361,39 @@ bool pyl_eq(VM& vm, Value a, Value b) {
     return ia == ib;
   }
   if (!v_is_ptr(a) || !v_is_ptr(b)) {
-    // instance 与其他：调用 __eq__（左侧优先）
-    if (v_is_ptr(a) && v_ptr(a)->tt == T_INSTANCE) {
-      Instance* in = (Instance*)v_ptr(a);
-      Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__eq__"));
-      if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
-        Value args[2] = {a, b};
-        return v_truthy_raw(pyl_call(vm, f, args, 2));
+    // 实例与其他：调用 __eq__（左侧优先，右侧反射兜底）
+    auto try_eq = [&](Value lhs, Value rhs) -> bool {
+      if (v_is_ptr(lhs) && v_ptr(lhs)->tt == T_INSTANCE) {
+        Instance* in = (Instance*)v_ptr(lhs);
+        Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__eq__"));
+        if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
+          Value args[2] = {lhs, rhs};
+          return v_truthy_raw(pyl_call(vm, f, args, 2));
+        }
       }
-    }
+      return false;
+    };
+    if (try_eq(a, b)) return true;
+    if (v_is_ptr(b) && v_ptr(b)->tt == T_INSTANCE && (!v_is_ptr(a) || v_ptr(a)->tt != T_INSTANCE))
+      return try_eq(b, a);  // 右侧实例反射
     return false;
   }
   GCObject* oa = v_ptr(a), * ob = v_ptr(b);
   if (oa->tt != ob->tt) {
-    if (oa->tt == T_INSTANCE) {
-      Instance* in = (Instance*)oa;
-      Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__eq__"));
-      if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
-        Value args[2] = {a, b};
-        return v_truthy_raw(pyl_call(vm, f, args, 2));
+    // 左侧实例 __eq__ 优先，失败后右侧实例反射（Python 反射协议近似）
+    auto try_eq_one = [&](Value lhs, Value rhs) -> bool {
+      if (v_is_ptr(lhs) && v_ptr(lhs)->tt == T_INSTANCE) {
+        Instance* in = (Instance*)v_ptr(lhs);
+        Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__eq__"));
+        if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
+          Value args[2] = {lhs, rhs};
+          return v_truthy_raw(pyl_call(vm, f, args, 2));
+        }
       }
-    }
-    return false;
+      return false;
+    };
+    if (try_eq_one(a, b)) return true;
+    return try_eq_one(b, a);
   }
   switch (oa->tt) {
     case T_STR: return str_eq((Str*)oa, (Str*)ob);
@@ -412,13 +423,17 @@ bool pyl_eq(VM& vm, Value a, Value b) {
       return true;
     }
     case T_INSTANCE: {
-      Instance* in = (Instance*)oa;
-      Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__eq__"));
-      if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
-        Value args[2] = {a, b};
-        return v_truthy_raw(pyl_call(vm, f, args, 2));
-      }
-      return false;
+      auto try_eq_inst = [&](Value lhs, Value rhs) -> bool {
+        Instance* in = (Instance*)v_ptr(lhs);
+        Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__eq__"));
+        if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
+          Value args[2] = {lhs, rhs};
+          return v_truthy_raw(pyl_call(vm, f, args, 2));
+        }
+        return false;
+      };
+      if (try_eq_inst(a, b)) return true;
+      return try_eq_inst(b, a);  // 右侧反射（同类不同类均可定义 __eq__）
     }
     case T_SET: {  // set/frozenset 混比相等（与 Python 一致，frozen 不参与）
       Set* sa = (Set*)oa, * sb = (Set*)ob;
@@ -484,17 +499,36 @@ int pyl_cmp(VM& vm, Value a, Value b) {
       }
       case T_INSTANCE: {
         Instance* in = (Instance*)v_ptr(a);
-        Value lt = type_find_attr(vm, in->type, pyl_str_c(vm, "__lt__"));
-        if (v_is_ptr(lt) && v_ptr(lt)->tt == T_FUNCTION) {
-          Value args[2] = {a, b};
-          if (v_truthy_raw(pyl_call(vm, lt, args, 2))) return -1;
-          Value gt = type_find_attr(vm, in->type, pyl_str_c(vm, "__gt__"));
-          if (v_is_ptr(gt) && v_ptr(gt)->tt == T_FUNCTION) {
-            if (v_truthy_raw(pyl_call(vm, gt, args, 2))) return 1;
+        // 返回：VAL_UNDEF=未定义该 dunder；否则调用结果。
+        // 全序推导：__lt__/> 真值定向；__le__/__ge__ 真值经 __eq__ 分辨相等，
+        // 假值则反向（a<=b 不成立 ⇒ a>b）；全部缺失按相等序（两向比较均为假）
+        auto try_dunder = [&](const char* name, Value* rv) -> bool {
+          Value f = type_find_attr(vm, in->type, pyl_str_c(vm, name));
+          if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
+            Value args[2] = {a, b};
+            *rv = pyl_call(vm, f, args, 2);
+            return true;
           }
-          return 0;
+          return false;
+        };
+        Value r, e;
+        bool has = try_dunder("__lt__", &r);
+        if (has && v_truthy_raw(r)) return -1;
+        has = try_dunder("__gt__", &r);
+        if (has && v_truthy_raw(r)) return 1;
+        has = try_dunder("__le__", &r);
+        if (has) {
+          if (!v_truthy_raw(r)) return 1;  // a<=b 假 ⇒ a>b
+          bool he = try_dunder("__eq__", &e);
+          return (he && v_truthy_raw(e)) ? 0 : -1;
         }
-        break;
+        has = try_dunder("__ge__", &r);
+        if (has) {
+          if (!v_truthy_raw(r)) return -1;
+          bool he = try_dunder("__eq__", &e);
+          return (he && v_truthy_raw(e)) ? 0 : 1;
+        }
+        return 0;
       }
       default: break;
     }
@@ -897,6 +931,74 @@ static Value slice_container(VM& vm, Value obj, Slice* sl) {
   return v_ptrv(out);
 }
 
+// ---------------- 切片赋值/删除（list） ----------------
+static void list_assign_slice(VM& vm, List* l, Slice* sl, Value val) {
+  int64_t lo, hi, st;
+  slice_bounds(vm, (int64_t)l->size, sl, &lo, &hi, &st);
+  // 值物化为列表（可迭代；跨迭代挂根）
+  List* vals = pyl_new_list(vm);
+  uint32_t pin = gc_pin(vm, v_ptrv(vals));
+  {
+    Value it = pyl_getiter(vm, val), out;
+    while (pyl_iternext(vm, it, &out)) list_push(vm, vals, out);
+  }
+  gc_unpin(vm, pin);
+  uint32_t n = l->size;
+  if (st == 1) {  // 连续区间替换：长度可变
+    uint64_t keep_tail = n > (uint64_t)hi ? n - (uint64_t)hi : 0;
+    uint64_t new_size = (uint64_t)lo + vals->size + keep_tail;
+    if (new_size > 0x7FFFFFFFu) pyl_error(vm, EXC_OVERFLOW, "list too large");
+    uint32_t need = (uint32_t)new_size;
+    if (need > l->cap) {  // 扩容（与 list_push 同倍增策略）
+      uint32_t nc = l->cap ? l->cap : 8;
+      while (nc < need) nc *= 2;
+      l->items = (Value*)vm.alloc_fn(vm.alloc_ud, l->items, l->cap * sizeof(Value), nc * sizeof(Value));
+      l->cap = nc;
+    }
+    if (keep_tail)  // 尾段左/右移到新位置
+      memmove(l->items + lo + vals->size, l->items + hi, keep_tail * sizeof(Value));
+    for (uint32_t i = 0; i < vals->size; i++) {
+      l->items[lo + i] = vals->items[i];
+      gc_barrier(vm, (GCObject*)l, vals->items[i]);
+    }
+    l->size = need;
+    return;
+  }
+  // 步长切片：被替换槽位数必须与值数一致（Python 语义）
+  uint64_t slots = st > 0 ? (uint64_t)((hi - lo + st - 1) / st) : (uint64_t)((lo - hi - st - 1) / -st);
+  if (slots != vals->size)
+    pyl_error(vm, EXC_VALUE, "attempt to assign sequence of size %u to extended slice of size %llu",
+              vals->size, (unsigned long long)slots);
+  for (uint64_t k = 0; k < slots; k++) {
+    uint64_t idx = (uint64_t)(lo + (int64_t)k * st);
+    l->items[idx] = vals->items[k];
+    gc_barrier(vm, (GCObject*)l, vals->items[k]);
+  }
+}
+
+static void list_del_slice(VM& vm, List* l, Slice* sl) {
+  int64_t lo, hi, st;
+  slice_bounds(vm, (int64_t)l->size, sl, &lo, &hi, &st);
+  uint32_t n = l->size;
+  if (st == 1) {  // 连续区间删除
+    if (lo >= hi) return;
+    memmove(l->items + lo, l->items + hi, (n - (uint32_t)hi) * sizeof(Value));
+    l->size = (uint32_t)(n - (uint32_t)(hi - lo));
+    return;
+  }
+  // 步长删除：标记后压缩
+  bool* drop = (bool*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, n ? n : 1);
+  memset(drop, 0, n ? n : 1);
+  for (int64_t i = lo; (st > 0) ? i < hi : i > hi; i += st)
+    if (i >= 0 && i < (int64_t)n) drop[i] = true;
+  uint32_t w = 0;
+  for (uint32_t i = 0; i < n; i++) {
+    if (!drop[i]) l->items[w++] = l->items[i];
+  }
+  l->size = w;
+  vm.alloc_fn(vm.alloc_ud, drop, n ? n : 1, 0);
+}
+
 // ---------------- 下标协议 ----------------
 Value pyl_getitem(VM& vm, Value obj, Value key) {
   int64_t idx;
@@ -993,6 +1095,10 @@ void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
         gc_barrier(vm, o, v);
         return;
       }
+      if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE) {
+        list_assign_slice(vm, l, (Slice*)v_ptr(key), v);
+        return;
+      }
       pyl_error(vm, EXC_TYPE, "list indices must be integers, not %s", pyl_type_name(vm, key));
     }
     if (o->tt == T_DICT) {
@@ -1024,6 +1130,10 @@ void pyl_delitem(VM& vm, Value obj, Value key) {
           pyl_error(vm, EXC_INDEX, "list assignment index out of range");
         memmove(l->items + idx, l->items + idx + 1, (l->size - (uint32_t)idx - 1) * sizeof(Value));
         l->size--;
+        return;
+      }
+      if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE) {
+        list_del_slice(vm, l, (Slice*)v_ptr(key));
         return;
       }
       pyl_error(vm, EXC_TYPE, "list indices must be integers, not %s", pyl_type_name(vm, key));
