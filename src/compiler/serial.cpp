@@ -155,6 +155,11 @@ static void ser_proto(Writer& w, Proto* p, bool strip) {
       w.w8(b->neg);
       w.w32(b->len);
       for (uint32_t q = 0; q < b->len; q++) w.w32(b->limbs[q]);
+    } else if (v_is_ptr(v) && v_ptr(v)->tt == T_BYTES) {
+      // v0.10 tag6：bytes 常量（b'' 字面量；裸字节同 str tag3 形态）
+      Bytes* b = (Bytes*)v_ptr(v);
+      w.w8(6);
+      w.wstr(b->data, b->len);
     } else {
       w.w8(0);  // 未知类型占位（不应出现）
     }
@@ -285,6 +290,10 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body) {
       char* kp; uint32_t kl;
       if (!r.rstr(&kp, &kl)) break;
       ks[i].s.assign(kp, kl);
+    } else if (ks[i].tag == 6) {  // v0.10 bytes：裸字节（复用 s 载体）
+      char* kp; uint32_t kl;
+      if (!r.rstr(&kp, &kl)) break;
+      ks[i].s.assign(kp, kl);
     } else if (ks[i].tag == 4) {  // v0.5 大整数：符号 + 肢数 + 肢
       uint8_t neg = r.r8();
       uint32_t nl = r.r32();
@@ -376,6 +385,8 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body) {
     if (ks[i].tag == 1) p->k[i] = pyl_int(vm, (int64_t)ks[i].u);
     else if (ks[i].tag == 2) p->k[i] = v_dblv(__builtin_bit_cast(double, ks[i].u));
     else if (ks[i].tag == 3) p->k[i] = v_ptrv(pyl_str_new(vm, ks[i].s.data(), (uint32_t)ks[i].s.size(), true));
+    else if (ks[i].tag == 6)  // v0.10 bytes 常量
+      p->k[i] = v_ptrv(pyl_new_bytes(vm, ks[i].s.data(), (uint32_t)ks[i].s.size()));
     else if (ks[i].tag == 5) p->k[i] = pyl_int(vm, (int64_t)ks[i].u);  // v0.5 全域 i64
     else if (ks[i].tag == 4) {  // v0.5 大整数
       BigInt* b = (BigInt*)gc_alloc(vm, T_BIGINT, sizeof(BigInt) + ks[i].bi.size() * sizeof(uint32_t));

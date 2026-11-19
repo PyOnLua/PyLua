@@ -10,6 +10,10 @@
 
 namespace pyl {
 void gc_debug_validate(VM& vm);  // 压测调试：堆引用完整性检查
+#ifdef PYL_VM_TRACE
+uintptr_t pyl_dbg_dead_ptrs[512];  // [实验 D] 最近 free 的 T_DICT 尸体（环形）
+unsigned pyl_dbg_dead_n = 0;
+#endif
 void re_free_prog(void* prog);   // regex.cpp：释放编译产物
 }
 
@@ -32,6 +36,61 @@ static void gc_mark_value(VM& vm, Value v);
 static void traverse_obj(VM& vm, GCObject* o, bool minor_skip_old);
 
 static void mark_obj_gray(VM& vm, GCObject* o) {
+#ifdef PYL_VM_TRACE
+  {  // [实验 C] 捕获"指向 objects 链外"的引用（尸体/野指针）——写 marked 前拦截 + 全面反扫引用者
+    bool onlist = false;
+    for (GCObject* x = vm.gc.objects; x; x = x->next)
+      if (x == o) { onlist = true; break; }
+    if (!onlist) {
+      char tb[220];
+      int tn = snprintf(tb, sizeof(tb),
+          "[gc] MARK-DEAD-PTR: o=%p tt=%u(graying) — NOT in objects list!\n",
+          (void*)o, (unsigned)o->tt);
+      if (tn > 0) _write(2, tb, (unsigned)tn);
+      // 反扫：谁引用这具尸体？（全类型全字段 + 栈槽）
+      for (GCObject* h = vm.gc.objects; h; h = h->next) {
+        const char* fld = nullptr;
+        Value vs[8]; int nv = 0;
+        switch (h->tt) {
+          case T_LIST: { List* l = (List*)h; for (uint32_t i2 = 0; i2 < l->size; i2++) if (v_is_ptr(l->items[i2]) && v_ptr(l->items[i2]) == o) { fld = "items"; break; } break; }
+          case T_TUPLE: { Tuple* t2 = (Tuple*)h; for (uint32_t i2 = 0; i2 < t2->len; i2++) if (v_is_ptr(t2->items[i2]) && v_ptr(t2->items[i2]) == o) { fld = "items"; break; } break; }
+          case T_DICT: { Dict* d2 = (Dict*)h; for (uint32_t i2 = 0; i2 < d2->esize; i2++) { if (d2->entries[i2].k == VAL_UNDEF) continue; if (v_is_ptr(d2->entries[i2].k) && v_ptr(d2->entries[i2].k) == o) { fld = "entry.k"; break; } if (v_is_ptr(d2->entries[i2].v) && v_ptr(d2->entries[i2].v) == o) { fld = "entry.v"; break; } } break; }
+          case T_INSTANCE: { Instance* in2 = (Instance*)h; if (v_is_ptr(v_ptrv(in2->type)) && v_ptr(v_ptrv(in2->type)) == o) fld = "type"; else if (in2->attrs == (Dict*)o) fld = "attrs"; break; }
+          case T_MODULE: { Module* m2 = (Module*)h; if (m2->globals == (Dict*)o) fld = "globals"; break; }
+          case T_ITER: { Iter* it2 = (Iter*)h; if (v_is_ptr(it2->src) && v_ptr(it2->src) == o) fld = "src"; break; }
+          case T_DICTVIEW: { DictView* dv = (DictView*)h; if (v_ptr(v_ptrv(dv->d)) == o) fld = "d"; break; }
+          case T_PROTO: { Proto* p2 = (Proto*)h; for (uint32_t i2 = 0; i2 < p2->nk && !fld; i2++) if (v_is_ptr(p2->k[i2]) && v_ptr(p2->k[i2]) == o) fld = "k"; if (!fld && p2->ics) for (uint32_t i2 = 0; i2 < p2->ncode && !fld; i2++) if (p2->ics[i2].valid && v_is_ptr(p2->ics[i2].val) && v_ptr(p2->ics[i2].val) == o) fld = "ic.val"; if (!fld) for (uint32_t i2 = 0; i2 < p2->nprotos && !fld; i2++) if ((GCObject*)p2->protos[i2] == o) fld = "protos"; break; }
+          case T_FUNCTION: { Function* f2 = (Function*)h; if ((GCObject*)f2->p == o) fld = "p"; else if (f2->defaults && (GCObject*)f2->defaults == o) fld = "defaults"; else if (f2->kw_defaults && (GCObject*)f2->kw_defaults == o) fld = "kw_defaults"; else for (uint32_t i2 = 0; i2 < f2->nupvals && !fld; i2++) if ((GCObject*)f2->upvals[i2] == o) fld = "upvals"; break; }
+          case T_BOUND: { Bound* b2 = (Bound*)h; if (v_is_ptr(b2->self) && v_ptr(b2->self) == o) fld = "self"; else if (v_is_ptr(b2->func) && v_ptr(b2->func) == o) fld = "func"; break; }
+          case T_WRAPPER: { Wrapper* w2 = (Wrapper*)h; if (v_is_ptr(w2->a) && v_ptr(w2->a) == o) fld = "a"; else if (v_is_ptr(w2->b) && v_ptr(w2->b) == o) fld = "b"; break; }
+          case T_UPVAL: { Upvalue* u2 = (Upvalue*)h; if (v_is_ptr(u2->closed) && v_ptr(u2->closed) == o) fld = "closed"; else if (u2->slot && v_is_ptr(*u2->slot) && v_ptr(*u2->slot) == o) fld = "slot*"; break; }
+          case T_COROUTINE: { Coroutine* c2 = (Coroutine*)h; for (uint32_t i2 = 0; i2 < c2->stack_top && i2 < c2->stacksize; i2++) if (v_is_ptr(c2->stack[i2]) && v_ptr(c2->stack[i2]) == o) { fld = "costack"; break; } break; }
+          default: break;
+        }
+        (void)vs; (void)nv;
+        if (fld) {
+          tn = snprintf(tb, sizeof(tb), "[gc]   REF-BY: holder tt=%u o=%p marked=%u via %s\n",
+                        (unsigned)h->tt, (void*)h, (unsigned)(h->marked & 3), fld);
+          if (tn > 0) _write(2, tb, (unsigned)tn);
+        }
+      }
+      Coroutine* cm = vm.co;
+      for (uint32_t i2 = 0; cm && i2 < cm->stacksize; i2++)
+        if (v_is_ptr(cm->stack[i2]) && v_ptr(cm->stack[i2]) == o) {
+          tn = snprintf(tb, sizeof(tb), "[gc]   REF-BY: stack[%u]%s top=%u\n", i2,
+                        (i2 >= cm->stack_top) ? " (ABOVE TOP)" : "", cm->stack_top);
+          if (tn > 0) _write(2, tb, (unsigned)tn);
+        }
+      Coroutine* c1 = vm.co;
+      if (c1 && c1->ci && c1->ci->proto && c1->pc >= c1->ci->proto->code) {
+        const char* nm = c1->ci->proto->name ? c1->ci->proto->name->data : "?";
+        tn = snprintf(tb, sizeof(tb), "[gc]   at fn=%s pc#%u top=%u\n", nm,
+                      (uint32_t)(c1->pc - c1->ci->proto->code), c1->stack_top);
+        if (tn > 0) _write(2, tb, (unsigned)tn);
+      }
+    }
+  }
+#endif
   if (vm.gc.in_minor && (o->marked & GC_OLD)) return;  // 分代 minor：OLD 子图不追（记忆集另行）
   uint8_t c = o->marked & 0x3;
   if (c == GC_GRAY || c == GC_BLACK) return;
@@ -148,7 +207,7 @@ static void traverse_obj(VM& vm, GCObject* o, bool minor_skip_old) {
       gc_mark_value(vm, sp->obj);
       break;
     }
-    default: break;  // T_STR/T_INT64/T_BIGINT/T_RANGE/T_SLICE 无子引用
+    default: break;  // T_STR/T_BYTES/T_BYTEARRAY(裸缓冲)/T_INT64/T_BIGINT/T_RANGE/T_SLICE 无子引用
   }
 }
 
@@ -267,7 +326,7 @@ static void report_still_referenced(VM& vm, GCObject* victim) {
       }
       default: break;
     }
-    if (hit) {
+    if (hit && (o->marked & 3) != GC_WHITE0) {  // 活 holder（黑/灰）引用白 victim = 真漏标；死→死级联不报
       char tb[128];
       int tn = snprintf(tb, sizeof(tb),
                         "[gc] LEAK-PATH: victim(tt=%u,o=%p) referenced by live tt=%u o=%p marked=%u\n",
@@ -289,8 +348,33 @@ static void sweep_full(VM& vm, bool minor) {
     if (minor && is_old) dead = false;           // 分代：OLD 只交 major
     if (dead) {
 #ifdef PYL_VM_TRACE
-      if (o->tt == T_TYPE || o->tt == T_INSTANCE || o->tt == T_FUNCTION) {
-        report_still_referenced(vm, o);
+      {  // [实验 C] 死对象 × VM 栈反扫：实锤漏标并指认栈槽位（含 top 之上）
+        Coroutine* co = vm.co;
+        for (uint32_t i = 0; i < co->stacksize; i++) {
+          if (i >= co->stack_top && !v_is_ptr(co->stack[i])) continue;
+          if (co->stack[i] == v_ptrv(o)) {
+            char tb[200];
+            int tn = snprintf(tb, sizeof(tb),
+                "[gc] LEAK-STACK: victim tt=%u o=%p still in stack[%u]%s top=%u\n",
+                (unsigned)o->tt, (void*)o, i,
+                (i >= co->stack_top) ? " (ABOVE TOP!)" : "", co->stack_top);
+            if (tn > 0) _write(2, tb, (unsigned)tn);
+            CallInfo* lci = co->ci;
+            if (lci && lci->proto)
+              tn = snprintf(tb, sizeof(tb),
+                  "[gc]   cur frame: p=%p maxstack=%u frame_top=%u slot_rel_base=%d\n",
+                  (void*)lci->proto, (unsigned)lci->proto->maxstack, lci->frame_top,
+                  (int)(lci->base ? (long)(co->stack + i - lci->base) : -999));
+            else
+              tn = snprintf(tb, sizeof(tb),
+                  "[gc]   cur frame: base_ci? frame_top=%u slot_abs=%u\n",
+                  lci ? lci->frame_top : 0u, i);
+            if (tn > 0) _write(2, tb, (unsigned)tn);
+          }
+        }
+      }
+      report_still_referenced(vm, o);  // [实验 C] 全类型反扫：活容器引用判死对象 = 漏标实锤
+      {
         const char* nm = "?";
         if (o->tt == T_TYPE && ((Type*)o)->name) nm = ((Type*)o)->name->data;
         if (o->tt == T_FUNCTION && ((Function*)o)->p && ((Function*)o)->p->name)
@@ -314,6 +398,14 @@ static void sweep_full(VM& vm, bool minor) {
         }
       }
       *link = o->next;
+#ifdef PYL_VM_TRACE
+      if (o->tt == T_DICT) {  // [实验 D] 指令级哨兵：记录 T_DICT 尸体，vm 每指令查栈引用
+        extern uintptr_t pyl_dbg_dead_ptrs[512];
+        extern unsigned pyl_dbg_dead_n;
+        pyl_dbg_dead_ptrs[pyl_dbg_dead_n % 512] = (uintptr_t)o;
+        pyl_dbg_dead_n++;
+      }
+#endif
       gc_free_payload(vm, o);
       vm.alloc_fn(vm.alloc_ud, o, o->size, 0);
     } else {
@@ -543,6 +635,14 @@ void* gc_alloc(VM& vm, TypeTag tt, size_t size) {
   GC& g = vm.gc;
   GCObject* o = (GCObject*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, size);
   if (!o) { fprintf(stderr, "pylua: out of memory\n"); abort(); }
+#ifdef PYL_VM_TRACE
+  {  // [实验 D] 地址复用：新对象落在哨兵集合的尸体地址上 → 摘除（防误报）
+    extern uintptr_t pyl_dbg_dead_ptrs[512];
+    extern unsigned pyl_dbg_dead_n;
+    for (unsigned di = 0; di < 512 && pyl_dbg_dead_n; di++)
+      if (pyl_dbg_dead_ptrs[di] == (uintptr_t)o) pyl_dbg_dead_ptrs[di] = 0;
+  }
+#endif
   uintptr_t a = (uintptr_t)o;
   if (a >= (1ull << 48)) {  // LA57 防线（技术方案 §14）
     fprintf(stderr, "pylua: allocator returned >48-bit address, NaN-Boxing invariant broken\n");
@@ -618,6 +718,15 @@ void gc_free_payload(VM& vm, GCObject* o) {
       break;
     case T_REGEX:
       re_free_prog(((Regex*)o)->prog);  // C++ 编译产物（regex.cpp 导出，类型不外泄）
+      break;
+    case T_BYTEARRAY:  // 可变字节缓冲（v0.10；Bytes 为内联柔性数组无需释放）
+      free1(((ByteArray*)o)->data);
+      break;
+    case T_CHANNEL:  // threads（v0.10）：句柄式——实体在 native 注册表，减引用
+      pyl_channel_unref(((Channel*)o)->cid);
+      break;
+    case T_THREAD:
+      pyl_thread_unref(((ThreadH*)o)->tid);
       break;
     default: break;
   }

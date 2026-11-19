@@ -139,21 +139,21 @@ static Value n_co_alive(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return ((Coroutine*)v_ptr(v))->status != CO_DEAD ? VAL_TRUE : VAL_FALSE;
 }
 
-// ---------------- async socket 底座 natives（v0.9：core/aio.cpp 桥）----------------
+// ---------------- async socket 底座 natives（v0.9：core/aio.cpp 桥；v0.10 per-VM）----------------
 static Value aio_socket(VM& vm, uint32_t, int, Dict*) {
-  return pyl_int(vm, pyl_aio_socket());
+  return pyl_int(vm, pyl_aio_socket(vm));
 }
 static Value aio_listen(VM& vm, uint32_t ab, int nargs, Dict*) {
   (void)nargs;
   int64_t p;
   if (!v_as_int64(vm, vm.co->stack[ab], &p)) pyl_error(vm, EXC_TYPE, "port must be int");
-  return pyl_int(vm, pyl_aio_listen((int)p));
+  return pyl_int(vm, pyl_aio_listen(vm, (int)p));
 }
 static Value aio_port(VM& vm, uint32_t ab, int nargs, Dict*) {
   (void)nargs;
   int64_t fd;
   if (!v_as_int64(vm, vm.co->stack[ab], &fd)) pyl_error(vm, EXC_TYPE, "fd must be int");
-  return pyl_int(vm, pyl_aio_local_port((int)fd));
+  return pyl_int(vm, pyl_aio_local_port(vm, (int)fd));
 }
 static Value aio_connect(VM& vm, uint32_t ab, int nargs, Dict*) {
   (void)nargs;
@@ -162,7 +162,7 @@ static Value aio_connect(VM& vm, uint32_t ab, int nargs, Dict*) {
       !v_as_int64(vm, vm.co->stack[ab + 2], &port))
     pyl_error(vm, EXC_TYPE, "connect expects (fd, str, port)");
   Str* host = pyl_strvalue(vm, vm.co->stack[ab + 1]);
-  int tok = pyl_aio_connect((int)fd, host->data, (int)port);
+  int tok = pyl_aio_connect(vm, (int)fd, host->data, (int)port);
   if (tok < 0) pyl_error(vm, EXC_IO, "cannot start connect");
   return pyl_int(vm, tok);
 }
@@ -172,7 +172,7 @@ static Value aio_recv(VM& vm, uint32_t ab, int nargs, Dict*) {
   if (!v_as_int64(vm, vm.co->stack[ab], &fd) ||
       !v_as_int64(vm, vm.co->stack[ab + 1], &n))
     pyl_error(vm, EXC_TYPE, "recv expects (fd, int)");
-  int tok = pyl_aio_recv((int)fd, (int)n);
+  int tok = pyl_aio_recv(vm, (int)fd, (int)n);
   if (tok < 0) pyl_error(vm, EXC_IO, "cannot start recv");
   return pyl_int(vm, tok);
 }
@@ -180,18 +180,27 @@ static Value aio_send(VM& vm, uint32_t ab, int nargs, Dict*) {
   (void)nargs;
   int64_t fd;
   if (!v_as_int64(vm, vm.co->stack[ab], &fd))
-    pyl_error(vm, EXC_TYPE, "send expects (fd, str)");
-  Str* d = pyl_strvalue(vm, vm.co->stack[ab + 1]);
-  int tok = pyl_aio_send((int)fd, d->data, d->len);
-  if (tok < 0) pyl_error(vm, EXC_IO, "cannot start send");
-  return pyl_int(vm, tok);
+    pyl_error(vm, EXC_TYPE, "send expects (fd, str|bytes)");
+  Value dv = vm.co->stack[ab + 1];
+  if (v_is_ptr(dv) && v_ptr(dv)->tt == T_STR) {  // str → UTF-8 字节原样（历史行为）
+    Str* d = (Str*)v_ptr(dv);
+    int tok = pyl_aio_send(vm, (int)fd, d->data, d->len);
+    if (tok < 0) pyl_error(vm, EXC_IO, "cannot start send");
+    return pyl_int(vm, tok);
+  }
+  if (v_is_byteslike(dv)) {  // bytes 族（v0.10）
+    int tok = pyl_aio_send(vm, (int)fd, (const char*)v_bl_data(dv), v_bl_len(dv));
+    if (tok < 0) pyl_error(vm, EXC_IO, "cannot start send");
+    return pyl_int(vm, tok);
+  }
+  pyl_error(vm, EXC_TYPE, "send expects (fd, str|bytes)");
 }
 static Value aio_accept(VM& vm, uint32_t ab, int nargs, Dict*) {
   (void)nargs;
   int64_t fd;
   if (!v_as_int64(vm, vm.co->stack[ab], &fd))
     pyl_error(vm, EXC_TYPE, "accept expects fd");
-  int tok = pyl_aio_accept((int)fd);
+  int tok = pyl_aio_accept(vm, (int)fd);
   if (tok < 0) pyl_error(vm, EXC_IO, "cannot start accept");
   return pyl_int(vm, tok);
 }
@@ -200,11 +209,11 @@ static Value aio_close(VM& vm, uint32_t ab, int nargs, Dict*) {
   int64_t fd;
   if (!v_as_int64(vm, vm.co->stack[ab], &fd))
     pyl_error(vm, EXC_TYPE, "close expects fd");
-  pyl_aio_close((int)fd);
+  pyl_aio_close(vm, (int)fd);
   return VAL_NONE;
 }
 static Value aio_pending(VM& vm, uint32_t, int, Dict*) {
-  return pyl_int(vm, (int64_t)pyl_aio_pending());
+  return pyl_int(vm, (int64_t)pyl_aio_pending(vm));
 }
 static Value aio_poll_take(VM& vm, uint32_t ab, int nargs, Dict*) {
   (void)nargs;
@@ -1065,7 +1074,8 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     pyl_error(vm, EXC_IO, "cannot open '%s' (mode '%s')", path->data, mode_c);
   bool writable = strchr(mode_c, 'w') != nullptr || strchr(mode_c, 'a') != nullptr ||
                   strchr(mode_c, '+') != nullptr;
-  return v_ptrv(pyl_new_file(vm, fp, writable));
+  bool binary = strchr(mode_c, 'b') != nullptr;
+  return v_ptrv(pyl_new_file(vm, fp, writable, binary));
 }
 
 // ---------------- 注册 ----------------
@@ -1193,6 +1203,10 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->prim_types[PK_ITER] = new_prim_type(*vm, "iterator", PK_ITER);
   vm->prim_types[PK_SET] = new_prim_type(*vm, "set", PK_SET);
   vm->prim_types[PK_FILE] = new_prim_type(*vm, "file", PK_FILE);
+  vm->prim_types[PK_BYTES] = new_prim_type(*vm, "bytes", PK_BYTES);          // v0.10
+  vm->prim_types[PK_BYTEARRAY] = new_prim_type(*vm, "bytearray", PK_BYTEARRAY);
+  vm->prim_types[PK_CHANNEL] = new_prim_type(*vm, "Channel", PK_CHANNEL);      // threads（v0.10）
+  vm->prim_types[PK_THREAD] = new_prim_type(*vm, "Thread", PK_THREAD);
   vm->frozenset_type = new_prim_type(*vm, "frozenset", PK_SET);
   // bool <: int
   vm->prim_types[PK_BOOL] = new_prim_type_with_base(*vm, "bool", PK_BOOL, vm->prim_types[PK_INT]);
@@ -1201,7 +1215,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
     static const struct { PrimKind k; const char* name; } PT[] = {
       {PK_INT, "int"}, {PK_FLOAT, "float"}, {PK_STR, "str"}, {PK_BOOL, "bool"},
       {PK_LIST, "list"}, {PK_DICT, "dict"}, {PK_TUPLE, "tuple"}, {PK_RANGE, "range"},
-      {PK_SET, "set"},
+      {PK_SET, "set"}, {PK_BYTES, "bytes"}, {PK_BYTEARRAY, "bytearray"},
     };
     for (auto& e : PT)
       dict_set(*vm, vm->builtins, v_ptrv(pyl_str_c(*vm, e.name)), v_ptrv(vm->prim_types[e.k]));
@@ -1217,6 +1231,9 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
 
 void vm_destroy(VM* vm) {
   if (!vm) return;
+  pyl_threads_note_vm_destroy(*vm);  // threads：清除指向本 VM 的等待登记（先于 aio 释放）
+  pyl_aio_destroy(*vm);  // aio 底座（per-VM；登记过跨线程唤醒的保留句柄）
+  free(vm->script_dir);  // import 查找根（spawn 子 VM 继承时 malloc）
   // 先释放所有 GC 对象（含子结构）
   GCObject* o = vm->gc.objects;
   while (o) {

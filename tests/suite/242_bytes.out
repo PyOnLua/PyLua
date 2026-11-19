@@ -1,0 +1,22 @@
+b'hello' bytes 5
+104 111 b'el' b'olleh' b''
+b'hello world' b'hellohello' b'abab' 00ff
+True True False True
+True True True
+[104, 105] True False True False
+TypeError
+TypeError
+TypeError
+1 2
+unhashable
+b'' b'\x00\x00\x00' b'AB\xff' b'abc'
+b'xy' bytearray(b'') bytearray(b'\x00\x00') bytearray(b'\x01\x02') bytearray(b'ab')
+bytearray(b'Abcdefgh') Abcdefgh 8
+ValueError
+IndexError
+414242 b'abc' b'ab'
+ValueError
+fffe
+bytearray(b'12') bytearray 122 219 [97, 98, 99]
+b'a\\nb' b'a\tbA' b'xy' b'' 4
+True bytes

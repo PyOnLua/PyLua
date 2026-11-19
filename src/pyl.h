@@ -131,12 +131,18 @@ enum TypeTag : uint8_t {
   T_TYPE, T_INSTANCE, T_MODULE, T_COROUTINE, T_ITER, T_SUPER,
   T_SET, T_FILE, T_REGEX, T_REMATCH, T_DICTVIEW,
   T_BIGINT,  // 任意精度整数（尾部追加；.plc 不序列化 TypeTag 本身）
+  T_BYTES, T_BYTEARRAY,  // 字节串/可变字节数组（尾部追加，v0.10；b'' 常量池走 serial tag6）
+  T_CHANNEL, T_THREAD,   // threads 模块（v0.10）：句柄式——实体在 native 注册表（channel.cpp）
   T_COUNT
 };
 
 struct GCObject { GCObject* next; uint32_t size; uint8_t tt; uint8_t marked; };
 
 struct Str       { GCObject h; uint32_t hash; uint32_t len; char data[]; };
+// 字节串（v0.10）：Str 同型布局（无 NUL 终止）。len 恒字节数；索引/切片/len/in 全按
+// 字节（str 为 UTF-8 码点级——语义域分离）。hash 与同内容 str 一致（同 FNV 函数）；
+// eq/cmp 跨 bytes/bytearray 按内容（CPython 一致），跨 str 恒不相等
+struct Bytes     { GCObject h; uint32_t hash; uint32_t len; char data[]; };
 struct Int64     { GCObject h; int64_t v; };
 // 任意精度整数（v0.5，D8 bignum 落地）：base 10^9 小端肢 + 独立符号；
 // 规范化（无前导零肢；零 = len 0, neg 0）。不变量：|v| 在 i64 界内的整数
@@ -198,20 +204,31 @@ struct Iter     { GCObject h; Value src; int64_t pos; uint64_t gen; };
 struct Super    { GCObject h; Type* cls; Value obj; };  // super() 代理：从 cls 之后沿 MRO 查找
 // set / frozenset：条目复用 Dict 键空间（值恒 None）；frozen=1 → frozenset（可哈希、禁改）
 struct Set      { GCObject h; Dict* items; uint8_t frozen; };
-// 文件对象（open()）：fp 归属本对象；GC 兜底 close（gc_free_payload）
-struct File     { GCObject h; FILE* fp; uint8_t writable; uint8_t closed; };
+// 可变字节数组（v0.10）：data 由 alloc_fn 管理（gc_free_payload 释放；倍增同 list）
+struct ByteArray { GCObject h; uint8_t* data; uint32_t size; uint32_t cap; };
+// 文件对象（open()）：fp 归属本对象；GC 兜底 close（gc_free_payload）；
+// binary=1（'b' 模式）→ read/readline 产 bytes、write 收 str|bytes（v0.10）
+struct File     { GCObject h; FILE* fp; uint8_t writable; uint8_t closed; uint8_t binary; };
 // 正则（re 模块）：prog → C++ RegexProg（编译产物；GC 回收时 delete）
 struct Regex    { GCObject h; Str* pattern; uint32_t flags; void* prog; };
 // 正则匹配结果：spans[2i..2i+1] = 组 i 的 [start,end)（组 0 = 整体）
 struct ReMatch  { GCObject h; Str* subject; Regex* re; uint32_t ngrp; int32_t spans[]; };
 // dict 动态视图：kind 0=keys 1=values 2=items（随源字典变动）
 struct DictView { GCObject h; Dict* d; uint8_t kind; };
+// threads 模块（v0.10）：句柄式 GC 对象——实体（队列/线程）在进程级 native 注册表
+//（core/channel.cpp），GC 对象只持 int id，回收时减引用。队列内容为 serialize 编码
+// 字节（GC 不可见 → 零 GC 协调）；跨 VM 传递 = spawn 时按 id 注入子 VM
+struct Channel { GCObject h; int32_t cid; };
+struct ThreadH { GCObject h; int32_t tid; };
 
 // 基础类型种类（type(x) / 方法表 / isinstance）
 enum PrimKind : uint8_t {
   PK_NONE = 0, PK_BOOL, PK_INT, PK_FLOAT, PK_STR, PK_LIST, PK_DICT, PK_TUPLE,
   PK_RANGE, PK_FUNCTION, PK_NATIVEFN, PK_BOUND, PK_GENERATOR, PK_TYPE, PK_MODULE,
-  PK_ITER, PK_SET, PK_FILE, PK_REGEX, PK_REMATCH, PK_DICTVIEW, PK_MAX
+  PK_ITER, PK_SET, PK_FILE, PK_REGEX, PK_REMATCH, PK_DICTVIEW,
+  PK_BYTES, PK_BYTEARRAY,  // 尾部追加（v0.10）；bytearray 独立 PK（方法表含 append/extend）
+  PK_CHANNEL, PK_THREAD,   // threads 模块（v0.10，尾部追加）
+  PK_MAX
 };
 
 // 内建异常类别 → prelude 类缓存索引
@@ -231,6 +248,8 @@ struct CallInfo {
   CallInfo *prev, *next;
   Proto* proto;
   uint32_t frame_top;      // 本帧占用栈顶（func下标+1+maxstack）
+  uint32_t entry_top;      // 压帧前 stack_top（RETURN/unwind 收缩目标——native 调用区
+                           // 合法位于 caller frame_top 之上，不可按 frame_top 收缩）
 };
 
 enum CoStatus : uint8_t { CO_NEW = 0, CO_SUSPENDED, CO_RUNNING, CO_NORMAL, CO_DEAD };
@@ -319,6 +338,8 @@ struct VM {
   Type* exc_types[EXC_KIND_COUNT];
   Type* frozenset_type;             // frozenset 的 Type 对象（与 set 同 PK_SET）
   FILE* out, *errout;
+  void* aio_state;                  // 异步 socket 底座（core/aio.cpp pimpl；per-VM 懒建；vm_destroy 释放）
+  char* script_dir;                 // import 查找序根（sys.path[0] 语义；malloc；spawn 时子 VM 继承）
   // 协程机制
   ResumeFrame* resume_top;
   uint32_t native_depth;         // pyl_call 嵌套深度（跨 native yield 守卫）
@@ -403,8 +424,27 @@ Slice*  pyl_new_slice(VM& vm, uint8_t flags, int64_t lo, int64_t hi, int64_t st)
 Set*    pyl_new_set(VM& vm, bool frozen);
 bool    set_add(VM& vm, Set* s, Value v);      // 已存在返回 false
 bool    set_has(VM& vm, Set* s, Value v);
-File*   pyl_new_file(VM& vm, FILE* fp, bool writable);
+File*   pyl_new_file(VM& vm, FILE* fp, bool writable, bool binary = false);
 Str*    file_readline(VM& vm, File* f);        // 含换行；EOF 立即到达返回 nullptr
+Value   file_readline_value(VM& vm, File* f);  // binary 模式产 bytes；EOF 返回 VAL_UNDEF
+// ---------------- bytes / bytearray（v0.10）----------------
+Bytes*     pyl_new_bytes(VM& vm, const void* p, uint32_t n);
+Bytes*     pyl_bytes_concat(VM& vm, const void* a, uint32_t an,
+                            const void* b, uint32_t bn);
+ByteArray* pyl_new_bytearray(VM& vm, const void* p, uint32_t n);
+void    bytearray_reserve(VM& vm, ByteArray* b, uint32_t need);
+void    bytearray_push(VM& vm, ByteArray* b, uint8_t c);
+inline bool v_is_byteslike(Value v) {  // bytes | bytearray（承载层等价）
+  return v_is_ptr(v) && (v_ptr(v)->tt == T_BYTES || v_ptr(v)->tt == T_BYTEARRAY);
+}
+inline const uint8_t* v_bl_data(Value v) {  // 内容访问（两型统一）
+  return v_ptr(v)->tt == T_BYTES ? (const uint8_t*)((Bytes*)v_ptr(v))->data
+                                 : ((ByteArray*)v_ptr(v))->data;
+}
+inline uint32_t v_bl_len(Value v) {
+  return v_ptr(v)->tt == T_BYTES ? ((Bytes*)v_ptr(v))->len
+                                 : ((ByteArray*)v_ptr(v))->size;
+}
 DictView* pyl_new_dictview(VM& vm, Dict* d, uint8_t kind);  // 0 keys/1 values/2 items
 Set*    pyl_dictview_as_set(VM& vm, DictView* v);           // keys/items 物化（调用方挂根）
 
@@ -451,7 +491,7 @@ int   pyl_run_function(VM& vm, Value f);          // 0 ok / 1 未捕获（已打
 
 Module* pyl_import_module(VM& vm, Str* name);
 Str*   pyl_resolve_import(VM& vm, Str* name);  // 相对导入名解析（'.' 开头按当前模块定基；v0.7）
-void   pyl_set_script_dir(const char* dir);   // import 查找序中的脚本目录（sys.path[0]）
+void   pyl_set_script_dir(VM& vm, const char* dir);  // import 查找序中的脚本目录（sys.path[0]；per-VM）
 char*  pyl_read_file(const char* path, uint32_t* out_len);  // 整文件读入（malloc；诊断回显共用）
 // 诊断：从文件缓冲提取 1 基第 line 行（去 \r\n，截断至 outcap-1）；成功返回 true
 bool   pyl_diag_extract_line(const char* buf, uint32_t len, uint32_t line,
@@ -473,18 +513,36 @@ bool pyl_serialize(VM& vm, Proto* p, const char* path, bool plain = false, bool 
 Proto* pyl_deserialize(VM& vm, const char* path);
 
 // 运行时内置注册（runtime/）
-// 异步 socket 底座（core/aio.cpp，v0.9）：平台最优后端（Win=IOCP / Linux,Android=epoll /
-// macOS,iOS,BSD=kqueue / 其余 POSIX=select）；完成事件统一 {token,status,payload}
-int    pyl_aio_socket();
-int    pyl_aio_listen(int port);              // 仅环回监听（安全默认）；-1 失败
-int    pyl_aio_local_port(int fd);
-int    pyl_aio_connect(int fd, const char* host, int port);  // → token；-1 失败
-int    pyl_aio_recv(int fd, int maxlen);                      // → token
-int    pyl_aio_send(int fd, const char* data, uint32_t len); // → token
-int    pyl_aio_accept(int lfd);                               // → token
-void   pyl_aio_close(int fd);
-size_t pyl_aio_pending();
+// 异步 socket 底座（core/aio.cpp，v0.9；v0.10 per-VM 化）：平台最优后端（Win=IOCP /
+// Linux,Android=epoll / macOS,iOS,BSD=kqueue / 其余 POSIX=select）；状态 per-VM
+// （多 VM 各自独立句柄与事件队列，零锁）；完成事件统一 {token,status,payload}
+int    pyl_aio_socket(VM& vm);
+int    pyl_aio_listen(VM& vm, int port);      // 仅环回监听（安全默认）；-1 失败
+int    pyl_aio_local_port(VM& vm, int fd);
+int    pyl_aio_connect(VM& vm, int fd, const char* host, int port);  // → token；-1 失败
+int    pyl_aio_recv(VM& vm, int fd, int maxlen);                     // → token
+int    pyl_aio_send(VM& vm, int fd, const char* data, uint32_t len); // → token
+int    pyl_aio_accept(VM& vm, int lfd);                              // → token
+void   pyl_aio_close(VM& vm, int fd);
+size_t pyl_aio_pending(VM& vm);
 void   pyl_aio_poll_take(VM& vm, int timeout_ms, List* out);  // poll+取事件（tuple 列表）
+// 跨线程唤醒（threads 模块，v0.10）：warm=登记等待前置（owner 线程，保证唤醒通道
+// 就绪）；wake=任意线程唤醒目标 VM 阻塞中的 poll（Win=PQCS 哨兵 / POSIX=self-pipe）；
+// destroy=vm_destroy 释放（登记过唤醒的 VM 保留句柄防在途竞态）
+void   pyl_aio_warm(VM& vm);
+bool   pyl_aio_wake(VM& vm);
+void   pyl_aio_destroy(VM& vm);
+
+// threads 模块底座（core/channel.cpp，v0.10）：Lua 式多 universe——每线程独立 VM
+//（vm_create 全隔离），消息传递拷贝语义（serialize 编码字节）。注册表进程级（mutex
+// 合法域）；VM/GC 单线程纪律不变
+int  pyl_channel_create(int cap);          // → cid（注册表登记）
+void pyl_channel_unref(int cid);           // T_CHANNEL GC 回收（refs--；0 → 删除实体）
+void pyl_thread_unref(int tid);            // T_THREAD GC 回收（done 且无人 join → 清理）
+void pyl_threads_note_vm_destroy(VM& vm);  // vm_destroy 前：清除指向该 VM 的等待登记
+void pyl_threads_shutdown(bool join_all);  // 进程退出：join 非守护线程 / detach 守护线程
+void rt_register_threads(VM& vm);          // natives 注入 threads 模块（模块由 prelude 建立）
+void pyl_run_threads_module(VM& vm);       // threads 懒加载（首次 import 时编译+注入；prelude.cpp）
 
 void rt_register_core(VM& vm);
 void rt_register_methods(VM& vm);
@@ -514,6 +572,18 @@ int pyl_run_suite(VM& vm, const char* dir, bool stress);
 // 约定：把对象挂到 stack_top 顶端槽位（嵌套调用自 top 起帧，互不冲突），
 // 用毕 unpin。异常 longjmp 穿越 pin 区时槽位残留仅致一帧多保留，自愈。
 void stack_ensure(VM& vm, Coroutine* co, uint32_t need);
+// 栈顶收缩：[new_top, old_top) 槽清 VAL_NONE。
+// 栈收缩=槽死亡契约：不清则帧间残留死值在后续深调用把 top 推回时落入根扫描区，
+// mark 已回收对象 → UAF 写（stress 必现、常规阈值下偶发——v0.9 T_LIST 悬挂真因）。
+inline void stack_shrink_top(Coroutine* co, uint32_t new_top) {
+  uint32_t old = co->stack_top;
+  if (new_top < old) {
+    co->stack_top = new_top;
+    for (uint32_t i = new_top; i < old; i++) co->stack[i] = VAL_NONE;
+  } else if (new_top > old) {
+    co->stack_top = new_top;  // 语义完整性：入帧 bump 仍允许（不常用）
+  }
+}
 inline uint32_t gc_pin(VM& vm, Value v) {
   Coroutine* co = vm.co;
   stack_ensure(vm, co, co->stack_top + 1);

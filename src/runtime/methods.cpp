@@ -1182,22 +1182,31 @@ static Value m_file_read(VM& vm, uint32_t args_base, int nargs, Dict*) {
       n -= (int64_t)r;
     }
   }
+  if (f->binary) {  // 'b' 模式 → bytes（v0.10；文本模式 CRT 已转译 CRLF）
+    Bytes* b = pyl_new_bytes(vm, sb.p, sb.len);
+    sb.free_buf(vm);
+    return v_ptrv(b);
+  }
   return v_ptrv(sb.finish(vm, false));
 }
 static Value m_file_readline(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   File* f = as_file(vm, MSELF);
-  Str* line = file_readline(vm, f);
-  if (!line) return v_ptrv(pyl_str_new(vm, "", 0, false));
-  return v_ptrv(line);
+  Value line = file_readline_value(vm, f);  // binary → bytes / EOF → UNDEF
+  if (line == VAL_UNDEF) {
+    if (f->binary) return v_ptrv(pyl_new_bytes(vm, "", 0));
+    return v_ptrv(pyl_str_new(vm, "", 0, false));
+  }
+  return line;
 }
 static Value m_file_readlines(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
   List* out = pyl_new_list(vm);
-  Str* line;
-  while ((line = file_readline(vm, f))) list_push(vm, out, v_ptrv(line));
+  Value line;
+  while ((line = file_readline_value(vm, f)) != VAL_UNDEF)
+    list_push(vm, out, line);
   return v_ptrv(out);
 }
 static Value m_file_write(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -1205,7 +1214,12 @@ static Value m_file_write(VM& vm, uint32_t args_base, int nargs, Dict*) {
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
   if (!f->writable) pyl_error(vm, EXC_IO, "file not writable");
-  Str* s = pyl_strvalue(vm, MARG(1));
+  Value dv = MARG(1);
+  if (v_is_byteslike(dv)) {  // bytes 族（v0.10；'b' 模式典型）
+    size_t w = fwrite(v_bl_data(dv), 1, v_bl_len(dv), f->fp);
+    return pyl_int(vm, (int64_t)w);
+  }
+  Str* s = pyl_strvalue(vm, dv);
   size_t w = fwrite(s->data, 1, s->len, f->fp);
   return pyl_int(vm, (int64_t)w);
 }
@@ -1264,6 +1278,112 @@ static Value m_file_enter(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 static Value m_file_exit(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return m_file_close(vm, args_base, nargs, nullptr);
+}
+
+// ---------------- bytes / bytearray（v0.10）----------------
+// encoding 实参校验：仅 utf-8（与 open() 口径一致）
+static void check_utf8_kw(VM& vm, Dict* kw) {
+  if (!kw) return;
+  Value v;
+  if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "encoding")), &v) && v_is_ptr(v) &&
+      v_ptr(v)->tt == T_STR) {
+    Str* e = (Str*)v_ptr(v);
+    if (!(e->len == 5 && memcmp(e->data, "utf-8", 5) == 0))
+      pyl_error(vm, EXC_VALUE, "only 'utf-8' encoding is supported");
+  }
+}
+static Value m_str_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  (void)nargs;
+  check_utf8_kw(vm, kw);
+  Str* s = as_str(vm, MSELF, "encode");
+  return v_ptrv(pyl_new_bytes(vm, s->data, s->len));  // str 内部即 UTF-8 字节
+}
+static Value m_bl_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  (void)nargs;
+  check_utf8_kw(vm, kw);
+  Value self = MSELF;  // bytes|bytearray（方法表分发已保证）
+  return v_ptrv(pyl_str_new(vm, (const char*)v_bl_data(self), v_bl_len(self), false));
+}
+static Value m_bl_hex(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)nargs;
+  Value self = MSELF;
+  static const char* H = "0123456789abcdef";
+  StrBuf sb;
+  sb.init();
+  for (uint32_t i = 0; i < v_bl_len(self); i++) {
+    uint8_t d = v_bl_data(self)[i];
+    sb.putc1(vm, H[d >> 4]);
+    sb.putc1(vm, H[d & 15]);
+  }
+  return v_ptrv(sb.finish(vm, false));
+}
+// bytes.fromhex('6162') → b'ab'（注册进 bytes 类型 dict——类方法形态）
+static Value m_bytes_fromhex(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs != 1) pyl_error(vm, EXC_TYPE, "fromhex() takes exactly one argument");
+  Str* s = as_str(vm, ARG(0), "fromhex");
+  ByteArray* b = pyl_new_bytearray(vm, nullptr, 0);
+  uint32_t pin = gc_pin(vm, v_ptrv(b));
+  auto hexv = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  uint32_t i = 0;
+  int hi = -1;  // 半字节累积（空格分隔字节：CPython 允许 ASCII 空白作字节界）
+  while (i < s->len) {
+    char c = s->data[i++];
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+      if (hi >= 0) pyl_error(vm, EXC_VALUE, "non-hexadecimal number found in fromhex() arg at position %u", i - 1);
+      continue;
+    }
+    int v = hexv(c);
+    if (v < 0)
+      pyl_error(vm, EXC_VALUE, "non-hexadecimal number found in fromhex() arg at position %u", i - 1);
+    if (hi < 0) hi = v;
+    else {
+      bytearray_push(vm, b, (uint8_t)((hi << 4) | v));
+      vm.co->stack[pin] = v_ptrv(b);
+      hi = -1;
+    }
+  }
+  if (hi >= 0)
+    pyl_error(vm, EXC_VALUE, "non-hexadecimal number found in fromhex() arg at position %u", s->len - 1);
+  Bytes* r = pyl_new_bytes(vm, b->data, b->size);
+  gc_unpin(vm, pin);
+  return v_ptrv(r);
+}
+static Value m_ba_append(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)nargs;  // 绑定方法：self=ARG(0)、值=ARG(1)（按索引取参，同 zfill 约定）
+  ByteArray* b = (ByteArray*)v_ptr(MSELF);
+  int64_t v;
+  if (!v_as_int64(vm, ARG(1), &v) || v < 0 || v > 255)
+    pyl_error(vm, EXC_VALUE, "byte must be in range(0, 256)");
+  bytearray_push(vm, b, (uint8_t)v);
+  return VAL_NONE;
+}
+static Value m_ba_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)nargs;
+  ByteArray* b = (ByteArray*)v_ptr(MSELF);
+  Value src = ARG(1);
+  if (v_is_byteslike(src)) {  // 快路径：整段拷贝
+    uint32_t n = v_bl_len(src);
+    bytearray_reserve(vm, b, b->size + n);
+    if (n) memcpy(b->data + b->size, v_bl_data(src), n);
+    b->size += n;
+    return VAL_NONE;
+  }
+  uint32_t pin = gc_pin(vm, MSELF);  // 迭代源可为生成器：跨 resume 挂根
+  Value it = pyl_getiter(vm, src), out;
+  while (pyl_iternext(vm, it, &out)) {
+    int64_t v;
+    if (!v_as_int64(vm, out, &v) || v < 0 || v > 255)
+      pyl_error(vm, EXC_VALUE, "byte must be in range(0, 256)");
+    bytearray_push(vm, b, (uint8_t)v);
+    vm.co->stack[pin] = MSELF;
+  }
+  gc_unpin(vm, pin);
+  return VAL_NONE;
 }
 
 void rt_register_methods(VM& vm) {
@@ -1351,6 +1471,21 @@ void rt_register_methods(VM& vm) {
   reg_method(vm, PK_SET, "issuperset", m_set_issuperset);
   reg_method(vm, PK_SET, "isdisjoint", m_set_isdisjoint);
 
+  reg_method(vm, PK_STR, "encode", m_str_encode);        // v0.10：→ bytes
+  reg_method(vm, PK_BYTES, "decode", m_bl_decode);
+  reg_method(vm, PK_BYTES, "hex", m_bl_hex);
+  reg_method(vm, PK_BYTEARRAY, "decode", m_bl_decode);
+  reg_method(vm, PK_BYTEARRAY, "hex", m_bl_hex);
+  reg_method(vm, PK_BYTEARRAY, "append", m_ba_append);
+  reg_method(vm, PK_BYTEARRAY, "extend", m_ba_extend);
+  // bytes.fromhex：类方法形态（挂类型 dict，非实例方法表）
+  {
+    Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
+    n->name = pyl_str_c(vm, "fromhex");
+    n->fn = m_bytes_fromhex;
+    n->user = nullptr;
+    dict_set(vm, vm.prim_types[PK_BYTES]->dict, v_ptrv(n->name), v_ptrv(n));
+  }
   reg_method(vm, PK_FILE, "read", m_file_read);
   reg_method(vm, PK_FILE, "readline", m_file_readline);
   reg_method(vm, PK_FILE, "readlines", m_file_readlines);

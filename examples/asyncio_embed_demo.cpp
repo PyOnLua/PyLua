@@ -27,12 +27,12 @@ async def echo_once(lfd, port, msg):
     afd = await asyncio.sock_accept(lfd)
     cfd = await ct
     await asyncio.sock_sendall(cfd, msg)
-    d = await asyncio.sock_recv(afd, 100)
-    await asyncio.sock_sendall(afd, d.upper())
+    d = await asyncio.sock_recv(afd, 100)              # bytes（v0.10 载荷切换）
+    await asyncio.sock_sendall(afd, d.decode().upper().encode())
     r = await asyncio.sock_recv(cfd, 100)
     asyncio.sock_close(afd)
     asyncio.sock_close(cfd)
-    return r
+    return r.decode()
 
 async def main():
     await asyncio.sleep(0.01)                # timer：纯脚本段空转推进（无 I/O 句柄）

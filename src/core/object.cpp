@@ -160,11 +160,12 @@ bool set_has(VM& vm, Set* s, Value v) {
   Value out;
   return dict_get(vm, s->items, v, &out);
 }
-File* pyl_new_file(VM& vm, FILE* fp, bool writable) {
+File* pyl_new_file(VM& vm, FILE* fp, bool writable, bool binary) {
   File* f = (File*)gc_alloc(vm, T_FILE, sizeof(File));
   f->fp = fp;
   f->writable = writable ? 1 : 0;
   f->closed = 0;
+  f->binary = binary ? 1 : 0;
   return f;
 }
 
@@ -190,6 +191,88 @@ Str* file_readline(VM& vm, File* f) {
     return nullptr;  // EOF 且无内容
   }
   return sb.finish(vm, false);
+}
+
+// 按模式产 str|bytes 的统一读行（'b' 模式 → bytes；EOF → VAL_UNDEF）
+Value file_readline_value(VM& vm, File* f) {
+  if (f->closed || !f->fp) return VAL_UNDEF;
+  StrBuf sb;
+  sb.init();
+  int c;
+  while ((c = fgetc(f->fp)) != EOF) {
+    sb.putc1(vm, (char)c);
+    if (c == '\n') break;
+  }
+  if (sb.len == 0) {
+    sb.free_buf(vm);
+    return VAL_UNDEF;
+  }
+  if (f->binary) {
+    Bytes* b = pyl_new_bytes(vm, sb.p, sb.len);
+    sb.free_buf(vm);
+    return v_ptrv(b);
+  }
+  Value r = v_ptrv(sb.finish(vm, false));
+  return r;
+}
+
+// ---------------- bytes / bytearray（v0.10）----------------
+Bytes* pyl_new_bytes(VM& vm, const void* p, uint32_t n) {
+  Bytes* b = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + n);
+  b->hash = str_hash((const char*)p, n);
+  b->len = n;
+  if (n) memcpy(b->data, p, n);
+  return b;
+}
+
+Bytes* pyl_bytes_concat(VM& vm, const void* a, uint32_t an,
+                        const void* b, uint32_t bn) {
+  uint32_t n = an + bn;
+  char* tmp = (char*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, n ? n : 1);
+  if (an) memcpy(tmp, a, an);
+  if (bn) memcpy(tmp + an, b, bn);
+  Bytes* r = pyl_new_bytes(vm, tmp, n);
+  vm.alloc_fn(vm.alloc_ud, tmp, n ? n : 1, 0);
+  return r;
+}
+
+void bytearray_reserve(VM& vm, ByteArray* b, uint32_t need) {
+  if (need <= b->cap) return;
+  uint32_t nc = b->cap ? b->cap : 8;
+  while (nc < need) nc *= 2;
+  b->data = (uint8_t*)vm.alloc_fn(vm.alloc_ud, b->data, b->cap, nc);
+  b->cap = nc;
+}
+
+void bytearray_push(VM& vm, ByteArray* b, uint8_t c) {
+  bytearray_reserve(vm, b, b->size + 1);
+  b->data[b->size++] = c;
+}
+
+ByteArray* pyl_new_bytearray(VM& vm, const void* p, uint32_t n) {
+  ByteArray* b = (ByteArray*)gc_alloc(vm, T_BYTEARRAY, sizeof(ByteArray));
+  b->data = nullptr;
+  b->size = b->cap = 0;
+  if (n) {
+    bytearray_reserve(vm, b, n);
+    memcpy(b->data, p, n);
+    b->size = n;
+  }
+  return b;
+}
+
+// 内容访问统一走 pyl.h 的 v_bl_data/v_bl_len
+static bool bytes_content_eq(Value a, Value b) {
+  uint32_t an = v_bl_len(a), bn = v_bl_len(b);
+  if (an != bn) return false;
+  return an == 0 || memcmp(v_bl_data(a), v_bl_data(b), an) == 0;
+}
+static int bytes_content_cmp(Value a, Value b) {
+  uint32_t an = v_bl_len(a), bn = v_bl_len(b);
+  uint32_t mn = an < bn ? an : bn;
+  int c = mn ? memcmp(v_bl_data(a), v_bl_data(b), mn) : 0;
+  if (c) return c < 0 ? -1 : 1;
+  return an < bn ? -1 : an > bn ? 1 : 0;
 }
 
 // ---------------- Dict：紧凑条目 + 开放寻址索引（保插入序） ----------------
@@ -369,6 +452,9 @@ uint64_t pyl_hash(VM& vm, Value v) {
       }
       return mix64(h);
     }
+    case T_BYTES: return ((Bytes*)o)->hash;
+    case T_BYTEARRAY:
+      pyl_error(vm, EXC_TYPE, "unhashable type: 'bytearray'");  // 可变容器（同 list/set）
     default: return mix64((uintptr_t)o);
   }
 }
@@ -467,6 +553,8 @@ bool pyl_eq(VM& vm, Value a, Value b) {
       return false;
     };
     if (try_eq_one(a, b)) return true;
+    // bytes/bytearray 跨类型按内容相等（CPython：b'a' == bytearray(b'a') 为 True）
+    if (v_is_byteslike(a) && v_is_byteslike(b)) return bytes_content_eq(a, b);
     // dict keys/items 视图与 set/frozenset 跨类型相等（集合语义）
     if (oa->tt == T_DICTVIEW && ((DictView*)oa)->kind != 1 &&
         v_is_ptr(b) && v_ptr(b)->tt == T_SET) {
@@ -490,6 +578,8 @@ bool pyl_eq(VM& vm, Value a, Value b) {
   }
   switch (oa->tt) {
     case T_STR: return str_eq((Str*)oa, (Str*)ob);
+    case T_BYTES:
+      return bytes_content_eq(a, b);  // 同 tt=T_BYTES（跨型已在上文处理）
     case T_LIST: {
       List* la = (List*)oa, * lb = (List*)ob;
       if (la->size != lb->size) return false;
@@ -619,6 +709,8 @@ int pyl_cmp(VM& vm, Value a, Value b) {
     v_as_int64(vm, a, &ia); v_as_int64(vm, b, &ib);
     return ia < ib ? -1 : ia > ib ? 1 : 0;
   }
+  // bytes/bytearray 全序（跨类型可比，CPython 一致）；与 str 不可比 → 落到下方 TypeError
+  if (v_is_byteslike(a) && v_is_byteslike(b)) return bytes_content_cmp(a, b);
   if (v_is_ptr(a) && v_is_ptr(b) && v_ptr(a)->tt == v_ptr(b)->tt) {
     switch (v_ptr(a)->tt) {
       case T_STR: {
@@ -711,6 +803,10 @@ static PrimKind prim_kind(VM& vm, Value v) {
     case T_REGEX: return PK_REGEX;
     case T_REMATCH: return PK_REMATCH;
     case T_DICTVIEW: return PK_DICTVIEW;
+    case T_BYTES: return PK_BYTES;
+    case T_BYTEARRAY: return PK_BYTEARRAY;
+    case T_CHANNEL: return PK_CHANNEL;   // threads（v0.10）
+    case T_THREAD: return PK_THREAD;
     default: return PK_NONE;
   }
 }
@@ -758,6 +854,10 @@ const char* pyl_type_name(VM& vm, Value v) {
     case T_SLICE: return "slice";
     case T_SET: return ((Set*)o)->frozen ? "frozenset" : "set";
     case T_FILE: return "file";
+    case T_BYTES: return "bytes";
+    case T_BYTEARRAY: return "bytearray";
+    case T_CHANNEL: return "threads.Channel";   // threads（v0.10）
+    case T_THREAD: return "threads.Thread";
     case T_REGEX: return "re.Pattern";
     case T_REMATCH: return "re.Match";
     case T_DICTVIEW:
@@ -1014,6 +1114,14 @@ bool pyl_trygetitem(VM& vm, Value obj, Value key, Value* out) {
       }
       return false;
     }
+    case T_BYTES: case T_BYTEARRAY: {  // 字节索引（全吞：非整/越界 → false）
+      uint32_t n = v_bl_len(obj);
+      if (!v_as_int64(vm, key, &idx)) return false;
+      if (idx < 0) idx += (int64_t)n;
+      if (idx < 0 || idx >= (int64_t)n) return false;
+      *out = pyl_int(vm, v_bl_data(obj)[idx]);
+      return true;
+    }
     case T_RANGE: {
       Range* r = (Range*)o;
       if (!v_as_int64(vm, key, &idx)) return false;
@@ -1207,6 +1315,29 @@ static void slice_bounds(VM& vm, int64_t len, Slice* s, int64_t* out_lo, int64_t
 }
 
 static Value slice_container(VM& vm, Value obj, Slice* sl) {
+  if (v_is_byteslike(obj)) {  // 字节级切片（无码点表）→ 同型返回；先计数一次分配
+    uint32_t n = v_bl_len(obj);
+    int64_t lo, hi, st;
+    slice_bounds(vm, (int64_t)n, sl, &lo, &hi, &st);
+    uint32_t cnt = 0;
+    for (int64_t i = lo; (st > 0) ? i < hi : i > hi; i += st)
+      if (i >= 0 && i < (int64_t)n) cnt++;
+    const uint8_t* src = v_bl_data(obj);
+    if (v_ptr(obj)->tt == T_BYTES) {
+      Bytes* out = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + cnt);
+      uint32_t w = 0;
+      for (int64_t i = lo; (st > 0) ? i < hi : i > hi; i += st)
+        if (i >= 0 && i < (int64_t)n) out->data[w++] = (char)src[i];
+      out->len = cnt;
+      out->hash = str_hash(out->data, cnt);
+      return v_ptrv(out);
+    }
+    ByteArray* out = pyl_new_bytearray(vm, nullptr, 0);
+    bytearray_reserve(vm, out, cnt ? cnt : 1);
+    for (int64_t i = lo; (st > 0) ? i < hi : i > hi; i += st)
+      if (i >= 0 && i < (int64_t)n) out->data[out->size++] = src[i];
+    return v_ptrv(out);
+  }
   if (v_is_ptr(obj) && v_ptr(obj)->tt == T_STR) {
     Str* s = (Str*)v_ptr(obj);
     uint32_t cplen = str_cplen(s);
@@ -1389,6 +1520,19 @@ Value pyl_getitem(VM& vm, Value obj, Value key) {
         }
         pyl_error(vm, EXC_TYPE, "range indices must be integers, not %s", pyl_type_name(vm, key));
       }
+      case T_BYTES: case T_BYTEARRAY: {  // 字节级索引：int → 0..255；slice → 同型
+        if (v_as_int64(vm, key, &idx)) {
+          uint32_t n = v_bl_len(obj);
+          if (idx < 0) idx += (int64_t)n;
+          if (idx < 0 || idx >= (int64_t)n)
+            pyl_error(vm, EXC_INDEX, "index out of range");
+          return pyl_int(vm, v_bl_data(obj)[idx]);
+        }
+        if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE)
+          return slice_container(vm, obj, (Slice*)v_ptr(key));
+        pyl_error(vm, EXC_TYPE, "%s indices must be integers or slices, not %s",
+                  pyl_type_name(vm, obj), pyl_type_name(vm, key));
+      }
       case T_INSTANCE: {
         Instance* in = (Instance*)o;
         Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__getitem__"));
@@ -1427,6 +1571,21 @@ void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
     if (o->tt == T_DICT) {
       dict_set(vm, (Dict*)o, key, v);
       return;
+    }
+    if (o->tt == T_BYTEARRAY) {  // int 下标写：值须 0..255（CPython 语义）
+      ByteArray* b = (ByteArray*)o;
+      int64_t idx, val;
+      if (v_as_int64(vm, key, &idx) && v_as_int64(vm, v, &val)) {
+        if (idx < 0) idx += b->size;
+        if (idx < 0 || idx >= (int64_t)b->size)
+          pyl_error(vm, EXC_INDEX, "bytearray index out of range");
+        if (val < 0 || val > 255)
+          pyl_error(vm, EXC_VALUE, "byte must be in range(0, 256)");
+        b->data[idx] = (uint8_t)val;
+        return;
+      }
+      pyl_error(vm, EXC_TYPE, "'%s' object does not support item assignment",
+                pyl_type_name(vm, obj));
     }
     if (o->tt == T_INSTANCE) {
       Instance* in = (Instance*)o;
@@ -1488,6 +1647,8 @@ bool pyl_truthy(VM& vm, Value v) {
     case T_DICT: return ((Dict*)o)->elive != 0;
     case T_TUPLE: return ((Tuple*)o)->len != 0;
     case T_STR: return ((Str*)o)->len != 0;
+    case T_BYTES: return ((Bytes*)o)->len != 0;
+    case T_BYTEARRAY: return ((ByteArray*)o)->size != 0;
     case T_INSTANCE: {
       Instance* in = (Instance*)o;
       Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__bool__"));
@@ -1513,6 +1674,8 @@ uint64_t pyl_len(VM& vm, Value v) {
     GCObject* o = v_ptr(v);
     switch (o->tt) {
       case T_STR: return str_cplen((Str*)o);
+      case T_BYTES: return ((Bytes*)o)->len;      // 字节数（str 为码点数——语义域分离）
+      case T_BYTEARRAY: return ((ByteArray*)o)->size;
       case T_LIST: return ((List*)o)->size;
       case T_DICT: return ((Dict*)o)->elive;
       case T_TUPLE: return ((Tuple*)o)->len;
@@ -1596,6 +1759,30 @@ bool pyl_contains(VM& vm, Value item, Value container) {
           if (hay->data[i] == ne->data[0] && memcmp(hay->data + i, ne->data, ne->len) == 0) return true;
         return false;
       }
+      case T_BYTES: case T_BYTEARRAY: {  // bytes 族：int=字节值成员 / bytes 族=子序列
+        if (v_is_int_kind(vm, item)) {
+          int64_t bv;
+          v_as_int64(vm, item, &bv);
+          uint8_t needle = (uint8_t)bv;
+          const uint8_t* d = v_bl_data(container);
+          uint32_t n = v_bl_len(container);
+          for (uint32_t i = 0; i < n; i++)
+            if (d[i] == needle) return true;
+          return false;
+        }
+        if (!v_is_byteslike(item))
+          pyl_error(vm, EXC_TYPE, "'in <bytes>' requires bytes-like object as left operand, not %s",
+                    pyl_type_name(vm, item));
+        const uint8_t* hay = v_bl_data(container);
+        uint32_t hn = v_bl_len(container);
+        const uint8_t* ne = v_bl_data(item);
+        uint32_t nn = v_bl_len(item);
+        if (nn == 0) return true;
+        if (nn > hn) return false;
+        for (uint32_t i = 0; i + nn <= hn; i++)
+          if (hay[i] == ne[0] && memcmp(hay + i, ne, nn) == 0) return true;
+        return false;
+      }
       case T_RANGE: {
         Range* r = (Range*)o;
         int64_t i;
@@ -1640,7 +1827,8 @@ Value pyl_getiter(VM& vm, Value v) {
   if (v_is_ptr(v)) {
     GCObject* o = v_ptr(v);
     switch (o->tt) {
-      case T_LIST: case T_TUPLE: case T_DICT: case T_STR: case T_RANGE: case T_ITER: {
+      case T_LIST: case T_TUPLE: case T_DICT: case T_STR: case T_RANGE: case T_ITER:
+      case T_BYTES: case T_BYTEARRAY: {  // bytes 族迭代产 int（0..255，CPython 语义）
         Iter* it = (Iter*)gc_alloc(vm, T_ITER, sizeof(Iter));
         it->src = v; it->pos = 0;
         it->gen = (o->tt == T_DICT) ? ((Dict*)o)->gen : 0;
@@ -1709,6 +1897,12 @@ static bool iter_builtin_next(VM& vm, Iter* it, Value* out) {
       utf8_decode(p, e, &adv);
       *out = v_ptrv(pyl_str_new(vm, p, adv, false));
       it->pos += adv;
+      return true;
+    }
+    case T_BYTES: case T_BYTEARRAY: {  // 逐字节产 int
+      uint32_t n = v_bl_len(it->src);
+      if (it->pos >= (int64_t)n) return false;
+      *out = pyl_int(vm, v_bl_data(it->src)[it->pos++]);
       return true;
     }
     case T_DICT: {

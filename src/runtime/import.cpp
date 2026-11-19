@@ -10,11 +10,16 @@ namespace fs = std::filesystem;
 
 namespace pyl {
 
-// 主脚本所在目录（sys.path[0] 等价；由 CLI 在运行脚本前设置）
-static std::string g_script_dir;
-
-void pyl_set_script_dir(const char* dir) {
-  if (dir) g_script_dir = dir;
+// 主脚本所在目录（sys.path[0] 等价；per-VM——由 CLI 在运行脚本前设置；threads
+// spawn 的子 VM 继承主 VM 值，保证子线程 import 用户模块可达，v0.10）
+void pyl_set_script_dir(VM& vm, const char* dir) {
+  if (!dir) return;
+  free(vm.script_dir);
+  size_t n = strlen(dir);
+  char* d = (char*)malloc(n + 1);
+  if (!d) return;
+  memcpy(d, dir, n + 1);
+  vm.script_dir = d;
 }
 
 // 读整个文件（malloc；调用方负责 free）——import 加载与诊断回显共用（pyl.h 导出）
@@ -79,13 +84,23 @@ Module* pyl_import_module(VM& vm, Str* name) {
     }
   }
 
+  // 内建脚本模块（懒编译，v0.10）：threads——bootstrap 不加载（控制默认编译足迹，
+  // 规避存量 codegen 跨编译单元寄存器基址泄漏），首次 import 时编译+注入 natives
+  if (name->len == 7 && memcmp(name->data, "threads", 7) == 0) {
+    pyl_run_threads_module(vm);
+    Value tv;
+    if (dict_get(vm, vm.modules, v_ptrv(name), &tv) &&
+        v_is_ptr(tv) && v_ptr(tv)->tt == T_MODULE)
+      return (Module*)v_ptr(tv);
+  }
+
   // 查找路径：脚本目录（chunkname 所在目录，sys.path[0] 语义）→ PYLUAPATH → 当前目录 → lib
   // 点分名 a.b → a/b.pyl（子目录模块）
   std::string rel;
   for (uint32_t i = 0; i < name->len; i++)
     rel.push_back(name->data[i] == '.' ? '/' : name->data[i]);
   std::vector<std::string> roots;
-  if (!g_script_dir.empty()) roots.push_back(g_script_dir);
+  if (vm.script_dir && *vm.script_dir) roots.push_back(vm.script_dir);
   const char* env = getenv("PYLUAPATH");
   if (env) {
     std::string p = env;

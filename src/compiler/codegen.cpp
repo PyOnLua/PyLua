@@ -303,6 +303,12 @@ struct Codegen {
         fs->emit(mk_iABx(OP_LOADK, dst, fs->kstr(e->str)));
         return dst;
       }
+      case NK_Bytes: {  // b'..' 常量（v0.10；转义已在词法层解码为字节序列）
+        int dst = fs->reg();
+        Bytes* b = pyl_new_bytes(vm, e->str->data, e->str->len);
+        fs->emit(mk_iABx(OP_LOADK, dst, fs->kconst(v_ptrv(b))));
+        return dst;
+      }
       case NK_True: { int d = fs->reg(); fs->emit(mk_iABC(OP_LOADTRUE, d, 0, 0)); return d; }
       case NK_False: { int d = fs->reg(); fs->emit(mk_iABC(OP_LOADFALSE, d, 0, 0)); return d; }
       case NK_None: { int d = fs->reg(); fs->emit(mk_iABC(OP_LOADNIL, d, 0, 0)); return d; }

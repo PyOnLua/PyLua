@@ -989,6 +989,9 @@ def _enc(v, out, memo):
     if t == 'str':
         out.append('s' + str(len(v)) + ':' + v)
         return
+    if t == 'bytes' or t == 'bytearray':  # v0.10：字节数 + hex（bytearray 还原为 bytes）
+        out.append('B' + str(len(v)) + ':' + v.hex())
+        return
     vid = id(v)
     if vid in memo:
         out.append('r' + str(memo[vid]) + 'e')
@@ -1102,6 +1105,13 @@ def _dec(p, classes):
         p.take(':')
         r = p.s[p.i:p.i + ln]
         p.i = p.i + ln
+        return r
+    if c == 'B':  # v0.10：bytes（字节数 + ':' + hex——定界免歧义）
+        p.i = p.i + 1
+        ln = p.num()
+        p.take(':')
+        r = bytes.fromhex(p.s[p.i:p.i + ln * 2])
+        p.i = p.i + ln * 2
         return r
     if c == 'r':
         p.i = p.i + 1
@@ -1322,6 +1332,8 @@ class _EventLoop:
         self._scheduled.append(h)
         return h
     def _run_once(self):
+        if _threads_drain is not None:
+            _threads_drain()   # threads（v0.10）：收割就绪的线程/channel 等待（非阻塞）
         now = self.time()
         rest = []
         for h in self._scheduled:
@@ -1344,7 +1356,9 @@ class _EventLoop:
                     if d2 < d:
                         d = d2
                 timeout_ms = int(d) if d > 0 else 0
-            if __aio_pending() > 0:
+            if __aio_pending() > 0 or (_threads_waiting is not None and _threads_waiting()):
+                # threads 挂起等待时同样走 poll：跨线程唤醒（Win=PQCS / POSIX=self-pipe）
+                # 使其提前返回，回到本方法顶部的 drain 收割
                 for ev in __aio_poll_take(timeout_ms):
                     _aio_dispatch(ev)
                 return
@@ -1385,6 +1399,10 @@ class _EventLoop:
 # ---------- runners.py：get_event_loop/get_running_loop/run（Runner 语义）----------
 _loop = None
 _running_loop = None
+# threads 模块注入（v0.10）：每轮 _run_once 收割就绪等待（非阻塞）/ 是否有挂起的
+# 线程·channel 等待（空转判定——有等待时走 poll 由跨线程唤醒提前返回）
+_threads_drain = None
+_threads_waiting = None
 
 def get_event_loop():
     global _loop
@@ -1473,13 +1491,13 @@ def _aio_dispatch(ev):
     if st == 2:
         fut.set_exception(OSError(payload))
     elif st == 1:
-        fut.set_result('')                    # recv EOF：空串（CPython 语义）
+        fut.set_result(b'')                   # recv EOF：空 bytes（CPython 语义）
     elif kind == 'accept':
-        fut.set_result(int(payload))
+        fut.set_result(int(payload.decode()))
     elif kind == 'send':
-        fut.set_result(int(payload))
+        fut.set_result(int(payload.decode()))
     else:
-        fut.set_result(payload)               # connect:'' / recv:数据
+        fut.set_result(payload)               # connect:b'' / recv:bytes（v0.10）
 
 def sock_close(fd):
     __net_close(fd)
@@ -1494,14 +1512,15 @@ async def open_connection(host, port):
     return sfd
 
 async def sock_recv(fd, maxlen=65536):
-    """接收一次（完成时返回数据；EOF 返回 ''）"""
+    """接收一次（完成时返回 bytes；EOF 返回 b''）"""
     tok = __net_recv(fd, maxlen)
     fut = get_event_loop().create_future()
     _AIO_REG[tok] = (fut, 'recv')
     return await fut
 
 async def sock_sendall(fd, data):
-    """全部发出（IOCP WSASend 全量重叠 / POSIX 先同步试发+残余 watch）"""
+    """全部发出（IOCP WSASend 全量重叠 / POSIX 先同步试发+残余 watch）；
+    data: str|bytes（str 按 UTF-8 字节原样发）"""
     tok = __net_send(fd, data)
     fut = get_event_loop().create_future()
     _AIO_REG[tok] = (fut, 'send')
@@ -1520,6 +1539,158 @@ async def sock_accept(lfd):
     fut = get_event_loop().create_future()
     _AIO_REG[tok] = (fut, 'accept')
     return await fut
+)PYL";
+
+// threads 模块（v0.10）：Lua 式单线程多 universe 并发（native 底座 core/channel.cpp，
+// rt_register_threads 注入 __th_* natives；PYLUA_NO_PRELUDE 时模块不建、natives 跳过）
+static const char* THREADS_SRC = R"PYL(
+import serialize
+import asyncio
+
+class Closed(Exception):
+    'channel 已关闭且已排空（recv 侧 EOF）'
+
+def channel(cap=0):
+    '创建 channel（cap>0 有界：满则 send 等待至腾位/超时）'
+    return __th_channel(cap)
+
+def send(ch, v, timeout=None):
+    ms = -1 if timeout is None else int(timeout * 1000)
+    if not __th_send(ch, serialize.dumps(v), ms):
+        raise ValueError('send on closed channel')
+
+def recv(ch, timeout=None):
+    ms = -1 if timeout is None else int(timeout * 1000)
+    r = __th_recv(ch, ms)
+    if r is None:
+        raise Closed('channel closed')
+    if r is False:
+        raise RuntimeError('recv timeout')
+    return serialize.loads(r, {})
+
+def try_recv(ch):
+    r = __th_recv(ch, 0)
+    if r is None or r is False:
+        return None
+    return serialize.loads(r, {})
+
+def close(ch):
+    __th_close(ch)
+
+def spawn(ref, args=(), channels=(), daemon=False):
+    i = ref.rfind('.')
+    if i <= 0 or i == len(ref) - 1:
+        raise ValueError("spawn expects 'module.func' reference")
+    if not isinstance(args, tuple):
+        args = tuple(args)
+    return __th_spawn(ref[:i], ref[i + 1:], serialize.dumps(args),
+                      list(channels), daemon)
+
+def join(t, timeout=None):
+    ms = -1 if timeout is None else int(timeout * 1000)
+    if not __th_join(t, ms):
+        raise RuntimeError('join timeout')
+    r = __th_result(t)
+    if r is None:
+        raise RuntimeError('thread has no result')
+    ok, payload = r
+    if not ok:
+        raise RuntimeError('thread failed: ' + payload)
+    return serialize.loads(payload, {})
+
+def is_alive(t):
+    return __th_alive(t)
+
+_WATCH = {}
+
+def _drain():
+    for obj in list(_WATCH.keys()):
+        r = __th_watch(obj)
+        if r is not None:
+            fut = _WATCH.pop(obj)
+            if not fut.done():
+                fut.set_result(r)
+
+def _waiting():
+    return len(_WATCH) > 0
+
+asyncio._threads_drain = _drain
+asyncio._threads_waiting = _waiting
+
+async def ajoin(t):
+    r = __th_watch(t)
+    if r is None:
+        fut = asyncio.get_event_loop().create_future()
+        _WATCH[t] = fut
+        r = await fut
+    if not r[0]:
+        raise RuntimeError('thread failed: ' + r[1])
+    return serialize.loads(r[1], {})
+# 设计：本模块**零 async def**——arecv/ajoin 为纯同步函数，直接返回（可能已完成
+# 的）Future：就绪路径立即 set_result/set_exception（await 一拍后恢复）；挂起路径
+# 登记 _WATCH[obj] = (fut, kind)，由 _drain 在事件循环轮首做结果变换并完成 Future。
+# 目标函数调用经 native __th_call 展开、接线经 __th_wrap_list——均为压缩 bootstrap
+# 末模块的编译足迹（规避存量 codegen 跨编译单元寄存器基址泄漏缺陷，
+# 见 tests/await_regs_bug_repro.pyl；模块内 async def/星号调用/推导式会把泄漏
+# 基址推过阈值，污染本 VM 后续所有编译单元）
+_WATCH = {}
+
+def _drain():
+    for obj in list(_WATCH.keys()):
+        ent = _WATCH.pop(obj)
+        fut, kind = ent[0], ent[1]
+        if fut.done():
+            continue
+        r = __th_watch(obj)
+        if r is None:
+            _WATCH[obj] = ent
+            continue
+        if kind == 'c':
+            if r is False:
+                fut.set_exception(Closed('channel closed'))
+            else:
+                fut.set_result(serialize.loads(r, {}))
+        else:
+            if not r[0]:
+                fut.set_exception(RuntimeError('thread failed: ' + r[1]))
+            else:
+                fut.set_result(serialize.loads(r[1], {}))
+
+def _waiting():
+    return len(_WATCH) > 0
+
+asyncio._threads_drain = _drain
+asyncio._threads_waiting = _waiting
+
+def arecv(ch):
+    'await 接收：channel 有消息或关闭（threads.Closed）时恢复（返回 Future）'
+    r = __th_watch(ch)
+    fut = asyncio.get_event_loop().create_future()
+    if r is None:
+        _WATCH[ch] = (fut, 'c')
+    elif r is False:
+        raise Closed('channel closed')
+    else:
+        fut.set_result(serialize.loads(r, {}))
+    return fut
+
+def ajoin(t):
+    'await 等待线程结束并返回其结果（返回 Future；失败以 RuntimeError 传播）'
+    r = __th_watch(t)
+    fut = asyncio.get_event_loop().create_future()
+    if r is None:
+        _WATCH[t] = (fut, 't')
+    elif not r[0]:
+        raise RuntimeError('thread failed: ' + r[1])
+    else:
+        fut.set_result(serialize.loads(r[1], {}))
+    return fut
+
+def __th_main(mod, qual, args_ser, cids):
+    m = __import__(mod)
+    argv = __th_wrap_list(cids)
+    argv.extend(list(serialize.loads(args_ser, {})))
+    return serialize.dumps(__th_call(getattr(m, qual), argv))
 )PYL";
 
 // 以独立模块 env 编译执行内嵌源码；产物注册进 vm.modules（import 直接命中）
@@ -1562,6 +1733,9 @@ void rt_run_script_modules(VM& vm) {
   run_script_module(vm, "hashutil", HASHUTIL_SRC);
   run_script_module(vm, "serialize", SERIALIZE_SRC);  // v0.6：对象序列化（实例/循环引用）
   run_script_module(vm, "asyncio", ASYNCIO_SRC);      // v0.8：async/await 核心（无 I/O；libuv 后置段）
+  // threads 模块懒加载（v0.10）：首次 import threads 时经 import.cpp 内建脚本模块
+  // 挂点编译注入（pyl_run_threads_module）——不 import 的程序保持 bootstrap 基线
+  // 编译足迹（规避存量 codegen 跨编译单元寄存器基址泄漏，tests/await_regs_bug_repro.pyl）
   // reduce 为 native（性能 + 语义精确）：注入 functools 模块
   {
     Value mv;
@@ -1575,6 +1749,16 @@ void rt_run_script_modules(VM& vm) {
       dict_set(vm, fm->globals, v_ptrv(n->name), v_ptrv(n));
     }
   }
+}
+
+// threads 模块懒加载（v0.10）：import.cpp 挂点调用——编译 THREADS_SRC + 注入 natives
+void pyl_run_threads_module(VM& vm) {
+  if (getenv("PYLUA_NO_PRELUDE")) return;
+  Value mv;
+  if (dict_get(vm, vm.modules, v_ptrv(pyl_str_c(vm, "threads")), &mv))
+    return;  // 已加载
+  run_script_module(vm, "threads", THREADS_SRC);
+  rt_register_threads(vm);
 }
 
 }  // namespace pyl

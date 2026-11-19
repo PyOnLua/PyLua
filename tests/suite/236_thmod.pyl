@@ -1,0 +1,25 @@
+# threads 测试辅助模块（240/241 的子 VM 在独立线程中重新 import 本模块；无输出）
+# 约定：子线程不 print（输出会与主线程捕获交错——不确定性）；先 sleep 再 send，
+# 保证主线程的 arecv 真实挂起（确定性 + 规避待排查的 codegen 缺陷触发形态）
+import threads
+import time
+
+def add(a, b):
+    return a + b
+
+def echo(ch, s):
+    time.sleep(0.02)
+    threads.send(ch, s + '!')
+    return 42
+
+def sum_n(ch, n):
+    time.sleep(0.02)
+    total = 0
+    for i in range(n):
+        total = total + i
+    threads.send(ch, total)
+    return total * 2
+
+def fail(ch):
+    threads.send(ch, 'before')
+    raise ValueError('boom')

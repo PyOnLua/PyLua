@@ -1,0 +1,14 @@
+True
+42
+False
+hi!
+42
+sum: 10
+before
+exc: RuntimeError
+full: RuntimeError
+1
+None
+closed-send: ValueError
+closed-recv: Closed
+done

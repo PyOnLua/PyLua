@@ -1,0 +1,62 @@
+# 242: bytes / bytearray（v0.10）——期望由 CPython 3.12 生成（纯确定性）
+# 注：bytes(str) 直译 UTF-8 为 PyLua 简化（CPython 需 encoding 参数）——不入对拍
+b = b'hello'
+print(b, type(b).__name__, len(b))
+print(b[0], b[-1], b[1:3], b[::-1], b[10:99])
+print(b + b' world', b * 2, 2 * b'ab', b'\x00\xff'.hex())
+print(b == b'hello', b == bytearray(b'hello'), b == 'hello', b != b'hell')
+print(b < b'hello!', bytearray(b'a') < b'b', b'ab' < b'b')
+print(list(b'hi'), 104 in b, 99 in b, b'ell' in b, b'llx' in b)
+try:
+    'ell' in b
+except TypeError as e:
+    print('TypeError')
+try:
+    b < 'a'
+except TypeError as e:
+    print('TypeError')
+try:
+    'a' + b
+except TypeError as e:
+    print('TypeError')
+# dict 键（bytes 可哈希；bytearray 不可）
+d = {b'k': 1, b'k2': 2}
+print(d[b'k'], len(d))
+try:
+    {bytearray(b'x'): 1}
+except TypeError as e:
+    print('unhashable')
+# 构造器四形态
+print(bytes(), bytes(3), bytes([65, 66, 255]), bytes('abc'.encode()))
+print(bytes(b'xy'), bytearray(), bytearray(2), bytearray([1, 2]), bytearray(b'ab'))
+# bytearray 变更
+ba = bytearray(b'abc')
+ba.append(100)
+ba.extend(b'ef')
+ba.extend([103, 104])
+ba[0] = 65
+print(ba, ba.decode(), len(ba))
+try:
+    ba[0] = 256
+except ValueError as e:
+    print('ValueError')
+try:
+    ba[99] = 0
+except IndexError as e:
+    print('IndexError')
+# encode/decode/hex/fromhex
+print('ABB'.encode().hex(), bytes.fromhex('616263'), bytes.fromhex('61 62'))
+try:
+    bytes.fromhex('6x')
+except ValueError as e:
+    print('ValueError')
+print(b'\xff\xfe'.hex())
+# 切片同型 + 迭代产物
+print(bytearray(b'123')[0:2], type(bytearray(b'x')[0:1]).__name__, max(b'az'), sum(b'az'), sorted(b'cab'))
+# 字面量边界：raw 前缀 / 转义 / 隐式拼接 / 空
+print(rb'a\nb', b'a\tb\x41', b'x' b'y', b'', len(rb'\x41'))
+# serialize 往返（hex 承载）
+import serialize
+payload = {'name': b'\x01\x02', 'tags': [b'a', bytearray(b'b')], 'n': 7}
+r = serialize.loads(serialize.dumps(payload), {})
+print(r == {'name': b'\x01\x02', 'tags': [b'a', b'b'], 'n': 7}, type(r['tags'][1]).__name__)
