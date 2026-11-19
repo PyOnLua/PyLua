@@ -505,7 +505,7 @@ bool Lexer::lex_op(Token& t) {
     {",", P_COMMA}, {":", P_COLON}, {";", P_SEMI}, {".", P_DOT},
     {"+", P_PLUS}, {"-", P_MINUS}, {"*", P_STAR}, {"/", P_SLASH}, {"%", P_MOD},
     {"<", P_LT}, {">", P_GT}, {"=", P_ASSIGN},
-    {"&", P_BAND}, {"|", P_BOR}, {"^", P_BXOR}, {"~", P_BNOT},
+    {"&", P_BAND}, {"|>", P_PIPE}, {"|", P_BOR}, {"^", P_BXOR}, {"~", P_BNOT},
   };
   for (auto& e : OPS) {
     size_t n = strlen(e.s);

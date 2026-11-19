@@ -285,6 +285,108 @@ struct Codegen {
           fs->nregs = dst + 1;
           return dst;
         }
+        if (e->op == P_PIPE) {  // a |> f(args) ⟺ f(a, args...)：管道值为首个位置实参
+          Node* right = e->b;
+          Node* callee_ast = right;
+          bool is_call = right->kind == NK_Call;
+          if (is_call) {
+            callee_ast = right->a;
+            if (callee_ast->kind == NK_OptAttr || callee_ast->kind == NK_OptCall) {
+              *fs->err = {e->line, "pipeline into optional call is not supported (use parentheses)"};
+              return 0;
+            }
+          }
+          bool has_star = false, has_dstar = false;
+          if (is_call)
+            for (Node* a : right->kids) {
+              if (a->star && a->kind != NK_Comp) has_star = true;
+              if (a->dstar) has_dstar = true;
+            }
+          bool has_kw = is_call && !right->names.empty();
+          int piped = exp(fs, e->a);  // 管道值先求值（F# 惯例；先于被调表达式）
+          if (err.msg.size()) return 0;
+          if (!is_call) {  // x |> f：f(x)
+            int callee = exp(fs, callee_ast);
+            if (err.msg.size()) return 0;
+            fs->emit(mk_iABC(OP_MOVE, callee + 1, piped, 0));
+            fs->emit(mk_iABC(OP_CALL, callee, 2, 0));
+            fs->nregs = callee + 1;
+            return callee;
+          }
+          if (!has_kw && !has_star && !has_dstar && right->kids.size() + 1 <= 250) {
+            // 快路径：管道值 + 附加实参直写 callee+1..
+            int callee = exp(fs, callee_ast);
+            if (err.msg.size()) return 0;
+            fs->emit(mk_iABC(OP_MOVE, callee + 1, piped, 0));
+            for (size_t i = 0; i < right->kids.size(); i++) {
+              fs->nregs = callee + 3 + (int)i;
+              exp_to(fs, right->kids[i], callee + 2 + (int)i);
+              if (err.msg.size()) return 0;
+            }
+            fs->nregs = callee + 2 + (int)right->kids.size();
+            fs->emit(mk_iABC(OP_CALL, callee, (int)right->kids.size() + 2, 0));
+            fs->nregs = callee + 1;
+            return callee;
+          }
+          // 慢路径：List 首元素 = 管道值；其余镜像 gen_call 慢路径（kw 尾部/star/dstar）
+          int callee = exp(fs, callee_ast);
+          if (err.msg.size()) return 0;
+          int lreg = fs->reg();
+          fs->emit(mk_iABC(OP_NEWLIST, lreg, 0, 0));
+          fs->emit(mk_iABC(OP_LIST_APPEND, lreg, piped, 0));
+          int kreg = 0;
+          bool kw_made = false;
+          size_t kw_offset = right->kids.size() - right->names.size();
+          size_t ki = 0;
+          for (size_t ai = 0; ai < right->kids.size(); ai++) {
+            Node* a = right->kids[ai];
+            if (a->star && a->kind != NK_Comp) {
+              int r = exp(fs, a);
+              if (err.msg.size()) return 0;
+              int f2 = fs->reg();
+              fs->emit(mk_iABx(OP_GETGLOBAL, f2, fs->kstr(fs->intern_c("__extend"))));
+              fs->emit(mk_iABC(OP_MOVE, f2 + 1, lreg, 0));
+              fs->emit(mk_iABC(OP_MOVE, f2 + 2, r, 0));
+              fs->emit(mk_iABC(OP_CALL, f2, 3, 0));
+              fs->nregs = f2;
+            } else if (a->dstar) {
+              if (!kw_made) {
+                kreg = fs->reg();
+                fs->emit(mk_iABC(OP_NEWDICT, kreg, 0, 0));
+                kw_made = true;
+              }
+              int r = exp(fs, a);
+              if (err.msg.size()) return 0;
+              int f2 = fs->reg();
+              fs->emit(mk_iABx(OP_GETGLOBAL, f2, fs->kstr(fs->intern_c("__merge"))));
+              fs->emit(mk_iABC(OP_MOVE, f2 + 1, kreg, 0));
+              fs->emit(mk_iABC(OP_MOVE, f2 + 2, r, 0));
+              fs->emit(mk_iABC(OP_CALL, f2, 3, 0));
+              fs->nregs = f2;
+            } else if (ai >= kw_offset) {
+              if (!kw_made) {
+                kreg = fs->reg();
+                fs->emit(mk_iABC(OP_NEWDICT, kreg, 0, 0));
+                kw_made = true;
+              }
+              fs->emit(mk_iABx(OP_LOADK, kreg + 1, fs->kstr(right->names[ki])));
+              fs->nregs = kreg + 2;
+              int r = exp(fs, a);
+              if (err.msg.size()) return 0;
+              fs->emit(mk_iABC(OP_MOVE, kreg + 2, r, 0));
+              fs->emit(mk_iABC(OP_DICT_INSERT, kreg, kreg + 1, kreg + 2));
+              fs->nregs = kreg + 1;
+              ki++;
+            } else {
+              int r = exp(fs, a);
+              if (err.msg.size()) return 0;
+              fs->emit(mk_iABC(OP_LIST_APPEND, lreg, r, 0));
+            }
+          }
+          fs->emit(mk_iABC(OP_CALL_LIST, callee, lreg, kw_made ? kreg + 1 : 0));
+          fs->nregs = callee + 1;
+          return callee;
+        }
         int a = exp(fs, e->a);
         if (err.msg.size()) return 0;
         int b = exp(fs, e->b);
