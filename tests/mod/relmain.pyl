@@ -1,0 +1,14 @@
+# relmain.pyl — 相对导入主脚本门禁（__main__ → 基包为脚本目录顶层，PyLua 扩展）
+import pkg.other
+from . import mymod
+from . import mymod as m2
+from .mymod import double as d2
+from .pkg.sub import hello as h2
+
+print(pkg.other.SUB_X)
+print(pkg.other.M_CONST)
+print(pkg.other.DBL)
+print(pkg.other.HELLO)
+print(mymod.CONST)
+print(m2 is mymod)
+print(d2(5), h2())

@@ -8,6 +8,9 @@ build-/
 *.a
 *.lib
 *.plc
+*.tar.gz
+*.zip
+*.7z
 # editors
 .vscode/
 .idea/

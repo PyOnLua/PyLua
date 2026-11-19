@@ -1,0 +1,11 @@
+origin y=5 x=3 (1,2) no
+lucky7 seven id3
+sum10
+('right-nested', 2, 3)
+axis axis off
+(9, 2)
+None
+(10, 'sum')
+TypeError OnlyOne() accepts 1 positional sub-pattern (2 given)
+kwargs-still-ok
+bare-class-ok

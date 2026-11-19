@@ -46,6 +46,7 @@ enum NK : uint8_t {
   NK_Del,                                  // a=target
   NK_Pair,                                 // dict 字面量键值对 a=k b=v
   NK_ArgDef,                               // 参数定义：str=name; b=默认值(可null); flags bit0 vararg bit1 kwarg
+  NK_Walrus,                               // (x := expr)：赋值表达式（v0.7）；a=目标名 b=值，值为表达式结果
   // 模式匹配（v0.4；match/case 为软关键字——lexer 仍出 NAME，parser 语境判定）
   NK_Match,                                // a=主体(求值一次)；kids=NK_Case
   NK_Case,                                 // a=模式 b=守卫(可null) kids=体
@@ -74,6 +75,7 @@ struct Node {
   bool star = false, dstar = false;  // 调用 */** 或参数 */
   bool paren_tuple = false;  // 显式括号 tuple（单元素 (x,)）；NK_Comp 上复用为 dict comp 标志
   bool setlike = false;      // NK_Comp：集合推导式标志
+  bool async_fn = false;     // NK_Def：async def（v0.8——协程函数，调用产 coroutine；await 语法仅其体内合法）
 };
 
 struct NodeArena {

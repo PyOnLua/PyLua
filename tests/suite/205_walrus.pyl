@@ -1,0 +1,49 @@
+# := 海象赋值（v0.7）：括号形式 + if/while 条件裸形式
+import sys
+
+# 括号形式：值为表达式结果
+y = (x := 10) * 2
+print(x, y)
+print((s := 'abc').upper(), s)
+
+# if 条件（裸形式）
+data = [1, 2, 3]
+if n := len(data):
+    print('len', n)
+if z := 0:
+    print('never')
+
+# while 读循环（裸形式）
+chunks = ['a', 'b', '', None]
+i = 0
+while c := chunks[i]:
+    print('chunk', c)
+    i += 1
+
+# 推导式中（泄漏为当前函数绑定——PyLua quirk，同函数可见）
+vals = [y2 := 5, y2 + 1, (y3 := y2 * 2)]
+print(vals, y2, y3)
+sq = [v * v for v in range(4) if (m := v % 2) == 0]
+print(sq, m)
+
+# 嵌套调用实参
+def add(a, b):
+    return a + b
+print(add((p := 3), (q := 4)), p, q)
+
+# match 守卫内
+match [1, 20]:
+    case [a, b] if (t := a + b) > 15:
+        print('big', t)
+    case _:
+        print('small')
+
+# 链式取值场景：正则分组
+import re
+mt = re.search(r'(\d+)-(\d+)', 'ab 12-34 cd')
+if mt and (g := mt.groups()):
+    print(g[0], g[1])
+print(g)
+
+# f-string 内（括号）
+print(f'res={(w := 7)}={w}')

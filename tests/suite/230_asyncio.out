@@ -1,0 +1,13 @@
+42
+AB ['A0', 'A1', 'B0', 'B1']
+['X', 'Y']
+['X0', 'Y0', 'X1', 'Y1', 'X2', 'Y2']
+21
+done
+True
+[1, 2, 1]
+caught:boom-msg
+run-raises-ok
+gather-exc-ok
+p4:p3:p2:p1:p0
+9

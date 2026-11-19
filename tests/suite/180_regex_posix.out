@@ -1,0 +1,31 @@
+ab
+xxx
+12-34
+['hi,', 'yo']
+error
+x
+['ab', 'XY', 'hi']
+['01', '99']
+['ab01', 'XY', 'hi99']
+['XY']
+['ab', 'hi']
+[' ', ' \t']
+[' ', ' \t']
+['_!-', ';']
+['0', '9fF', 'A']
+['ab01', 'XY_', 'hi99']
+['ab01', 'XY_!-', ';hi99']
+['ab01 XY_!- ', ';hi99']
+['ab', 'cd']
+['a', 'b', 'c']
+['1x2']
+['abc123']
+False
+a_b_c_d
+['one', 'two', 'three', 'four']
+['a1', 'b', 'b22', 'c']
+['..']
+ABC
+['foo_bar', 'baz']
+a?True
+error

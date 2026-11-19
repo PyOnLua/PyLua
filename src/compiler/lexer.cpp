@@ -475,6 +475,25 @@ bool Lexer::lex_fstring_inner(std::vector<FStrPart>& parts, char quote, bool tri
       lit.clear();
       p.expr = expr;
       p.conv = 0;
+      // v0.7 自文档 {expr=}：expr 尾（跳空白）为 '=' 且其前为表达式字符
+      //（名/数字/右括号/引号——排除 ==/<=/>=/!= 等比较尾），则 '=' 及其后空格
+      // 全部转为回显文本（CPython 语义：f'{x = }' → "x = " + str(x)）
+      {
+        size_t el = expr.size(), eqp = el;
+        while (eqp > 0 && (expr[eqp - 1] == ' ' || expr[eqp - 1] == '\t')) eqp--;
+        if (eqp > 0 && expr[eqp - 1] == '=' && eqp >= 2) {
+          size_t pv = eqp - 1;
+          while (pv > 0 && (expr[pv - 1] == ' ' || expr[pv - 1] == '\t')) pv--;  // 名与 = 间空格
+          char prev = pv > 0 ? expr[pv - 1] : 0;
+          bool exprish = (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') ||
+                         (prev >= '0' && prev <= '9') || prev == '_' || prev >= (char)0x80 ||
+                         prev == ')' || prev == ']' || prev == '\'' || prev == '"';
+          if (exprish) {
+            p.eq = expr.substr(0, el);          // 原文整体（含 '=' 与尾空格）
+            p.expr = expr.substr(0, pv);        // 真表达式（去空白/=: 保留原文其余部分）
+          }
+        }
+      }
       // 转换 / 规格（Python 语法次序：{expr!conv:spec}，转换在前）
       if (peekc() == '!') {
         pos++;

@@ -1,0 +1,34 @@
+# 嵌套星号解包目标（#5）
+a, [b, *c] = 1, [2, 3, 4]
+print(a, b, c)
+
+[d, (e, *f)] = [5, (6, 7, 8)]
+print(d, e, f)
+
+*g, [h, i] = [1, 2, [3, 4]]
+print(g, h, i)
+
+[j, *k], l = [9, 10, 11], 12
+print(j, k, l)
+
+# 深层嵌套
+(m, [(n, *o), p]) = (1, [(2, 3, 4), 5])
+print(m, n, o, p)
+
+# for 目标
+pairs = [(1, [2, 3, 4]), (5, [6, 7, 8])]
+for x, [y, *rest] in pairs:
+    print(x, y, rest)
+
+# 不规则长度（不足 → ValueError）
+try:
+    q, [*r] = [1]
+    print('bad')
+except ValueError:
+    print('short-ok')
+[s, *t] = [1, 2, 3, 4, 5]
+print(s, t)
+
+# 字符串源
+[u, [*v]] = (1, 'ab')
+print(u, v)

@@ -1,0 +1,115 @@
+# match 位置类模式 __match_args__（#6）
+class Point:
+    __match_args__ = ('x', 'y')
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+
+def where(p):
+    match p:
+        case Point(0, 0):
+            return 'origin'
+        case Point(0, b):
+            return 'y=' + str(b)
+        case Point(a, 0):
+            return 'x=' + str(a)
+        case Point(a, b):
+            return f'({a},{b})'
+        case _:
+            return 'no'
+
+print(where(Point(0, 0)), where(Point(0, 5)), where(Point(3, 0)), where(Point(1, 2)), where(9))
+
+# 单位置 + 关键字混合（位置在前）
+class Named:
+    __match_args__ = ('id',)
+    def __init__(self, id, tag='none'):
+        self.id = id
+        self.tag = tag
+
+def nd(n):
+    match n:
+        case Named(7, tag='luck'):
+            return 'lucky7'
+        case Named(7):
+            return 'seven'
+        case Named(i):
+            return 'id' + str(i)
+    return '?'
+print(nd(Named(7, 'luck')), nd(Named(7)), nd(Named(3)))
+
+# 捕获 + 守卫 + 嵌套
+def deep(v):
+    match v:
+        case Point(Point(a, b), c) if a + b + c == 10:
+            return 'sum10'
+        case Point(x, Point(a, b)):
+            return 'right-nested', a, b
+        case _:
+            return 'no'
+class Pt2:
+    __match_args__ = ('x', 'y')
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+# 用 Point 复用（同类）
+print(deep(Point(Point(1, 4), 5)))
+print(deep(Point(0, Point(2, 3))))
+
+# 或模式嵌套位置
+def alt(v):
+    match v:
+        case Point(0, _) | Point(_, 0):
+            return 'axis'
+        case _:
+            return 'off'
+print(alt(Point(0, 9)), alt(Point(9, 0)), alt(Point(1, 1)))
+
+# 序列内类模式
+def seqcls(items):
+    match items:
+        case [Point(1, y), *rest]:
+            return y, len(rest)
+        case _:
+            return None
+print(seqcls([Point(1, 9), Point(2, 2), Point(3, 3)]))
+print(seqcls([Point(2, 9)]))
+
+# __match_args__ 与映射组合
+def combo(v):
+    match v:
+        case {'pt': Point(x, y), 'tag': t}:
+            return x + y, t
+        case _:
+            return None
+print(combo({'pt': Point(4, 6), 'tag': 'sum'}))
+
+# 位置超界（match_args 短）→ TypeError（CPython 消息形态）
+class OnlyOne:
+    __match_args__ = ('a',)
+    def __init__(self, a):
+        self.a = a
+try:
+    match OnlyOne(1):
+        case OnlyOne(q, r):
+            print('bad')
+        case _:
+            print('no')
+except TypeError as e:
+    print(type(e).__name__, e)
+
+# 无位置参数类模式（旧行为不回归）
+class NoArgs:
+    def __init__(self):
+        self.v = 1
+match NoArgs():
+    case NoArgs(v=1):
+        print('kwargs-still-ok')
+    case _:
+        print('no')
+case_zero = lambda v: (v if isinstance(v, int) else None)
+match 5:
+    case int():
+        print('bare-class-ok')
+    case _:
+        print('no')

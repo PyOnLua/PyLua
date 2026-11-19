@@ -1,0 +1,67 @@
+# 180: re 增补——(?#…) 注释 + POSIX 字符类（v0.6，D10 裁剪后实施）
+# 期望口径：(?#…) 行与 CPython 3.12 对拍一致；POSIX 类 **CPython sre 不支持**（[[:alpha:]]
+# 被按字面字符集解释，无该语义可对拍）——期望为 PyLua 冻结，正确性依据 C locale
+# 标准定义逐项核对（脚本内 eq() 等价断言输出即展开证据，PyLua 侧应恒为真值列表）。
+# re 保持 native（效率优先，D9/D10）；未实现（D10）：条件组 (?(id)…
+
+import re
+
+# ---- (?#…) 注释：零宽不参与匹配（CPython 对拍）----
+print(re.match(r'a(?#comment)b', 'ab').group())
+print(re.match(r'(?#lead)x+', 'xxx').group())
+print(re.match(r'\d+(?#digits)-\d+', '12-34').group())
+print(re.findall(r'\w+(?# words !),?', 'hi, yo'))
+try:
+    re.match(r'a(?#unclosed', 'a')
+    print('NO-ERR')
+except Exception as e:
+    print(type(e).__name__)
+# 注释耗尽模式：零宽真
+print(re.match(r'x(?#tail)', 'x').group())
+
+# ---- POSIX 类等价断言（C locale 展开；双侧运行比对）----
+def eq(pposix, pplain, s):
+    a = re.findall(pposix, s)
+    b = re.findall(pplain, s)
+    return a == b and a
+
+SAMPLE = 'ab01 XY_!- \t;hi99'
+print(eq(r'[[:alpha:]]+', r'[A-Za-z]+', SAMPLE))
+print(eq(r'[[:digit:]]+', r'[0-9]+', SAMPLE))
+print(eq(r'[[:alnum:]]+', r'[0-9A-Za-z]+', SAMPLE))
+print(eq(r'[[:upper:]]+', r'[A-Z]+', SAMPLE))
+print(eq(r'[[:lower:]]+', r'[a-z]+', SAMPLE))
+print(eq(r'[[:space:]]+', r'[ \t\n\r\v\f]+', SAMPLE))
+print(eq(r'[[:blank:]]+', r'[ \t]+', SAMPLE))
+print(eq(r'[[:punct:]]+', r'[!-/:-@\[-`{-~]+', SAMPLE))
+print(eq(r'[[:xdigit:]]+', r'[0-9A-Fa-f]+', '0z9fFxA'))
+print(eq(r'[[:word:]]+', r'[0-9A-Za-z_]+', SAMPLE))
+print(eq(r'[[:graph:]]+', r'[!-~]+', SAMPLE))
+print(eq(r'[[:print:]]+', r'[ -~]+', SAMPLE))
+
+# 取补（类内局部）
+print(eq(r'[[:^digit:]]+', r'[^0-9]+', 'ab12cd'))
+print(eq(r'[[:^space:]]+', r'[^ \t\n\r\v\f]+', 'a b\tc'))
+# 与其他成员组合 / 嵌套预置类
+print(eq(r'[[:digit:]x]+', r'[0-9x]+', '1x2y'))
+print(eq(r'[a-c[:digit:]]+', r'[a-c0-9]+', 'abc123xyz'))
+print(eq(r'[\\d[:alpha:]]+', r'[0-9A-Za-z]+', '9a8b!'))
+# 运算行为（sub/split/findall）
+print(re.sub(r'[[:space:]]+', '_', 'a b\tc  d'))
+print(re.split(r'[[:punct:]]+', 'one,two;three:four'))
+print(re.findall(r'[[:alpha:]][[:digit:]]*', 'a1 bb22 c'))
+# 整体否定 + POSIX
+print(eq(r'[^[:alnum:]]+', r'[^0-9A-Za-z]+', '..ab'))
+# 大小写折叠 I 与 POSIX
+print(re.match(r'[[:lower:]]+', 'ABC', re.I).group())
+# word 边界
+print(re.findall(r'[[:word:]]+', 'foo_bar baz!'))
+# 非法形态回退为字面 '['（CPython 同型：[[:alpha] 无 ':]' 收尾 → 字面）
+print(re.match(r'[[:alpha]', 'a') and 'a?', end='')
+print(re.match(r'[[:alpha]', '[') is not None)
+# 未闭合注释 → 编译错误（CPython 同消息）
+try:
+    re.compile(r'(?# no close')
+    print('compiled?!')
+except Exception as e:
+    print(type(e).__name__)

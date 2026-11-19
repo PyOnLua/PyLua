@@ -1,0 +1,49 @@
+# #7 match 映射模式扩展：int/bool/None/大整数键 + **rest
+def kind(command):
+    match command:
+        case {'op': 'add', 'id': 1}:
+            return 'add-1'
+        case {'op': 'add', 'id': big_id}:
+            return 'add-' + str(big_id)
+        case {'op': 'mul', 'id': 99999999999999999999999}:
+            return 'mul-big'
+        case {'flag': True}:
+            return 'flag-on'
+        case {'flag': False}:
+            return 'flag-off'
+        case {'val': None}:
+            return 'null'
+        case {'x': px, 'y': py, **rest}:
+            return (px, py, rest)
+        case _:
+            return 'other'
+
+print(kind({'op': 'add', 'id': 1}))
+print(kind({'op': 'add', 'id': 7}))
+print(kind({'op': 'mul', 'id': 99999999999999999999999}))
+print(kind({'op': 'mul', 'id': 5}))
+print(kind({'flag': True}))
+print(kind({'flag': False}))
+print(kind({'flag': 1}))          # 1 == True → flag-on（Python 语义）
+print(kind({'val': None}))
+print(kind({'x': 1, 'y': 2}))
+print(kind({'x': 1, 'y': 2, 'z': 3, 'w': [4]}))
+print(kind('nope'))
+
+# **rest 通配不适用（CPython 3.12 拒绝 **_ —— PyLua 对齐报错，见套件外验证）
+
+# 空 rest 收尾
+match {'k': 1}:
+    case {'k': kv, **r}:
+        print(kv, r)
+
+# 嵌套映射键模式 + 序列组合
+def deep(v):
+    match v:
+        case {'pts': [{'x': x0, 'y': y0}, *more], 'tag': 3}:
+            return (x0, y0, len(more))
+        case _:
+            return None
+print(deep({'pts': [{'x': 1, 'y': 2}, {'x': 3, 'y': 4}, {'x': 5, 'y': 6}], 'tag': 3}))
+print(deep({'pts': [{'x': 1, 'y': 2}], 'tag': 3}))
+print(deep({'pts': [], 'tag': 3}))

@@ -1,0 +1,10 @@
+# pkg/other.pyl — 包内相对导入测试模块（module: pkg.other）
+from . import sub            # 同包子模块（pkg.sub）
+from .sub import X           # from .sub import（相对 rest 形态）
+from .. import mymod         # 上溯一级 → 顶层 mymod（tests/mod 目录）
+from ..mymod import double   # 相对 rest 带点分
+
+SUB_X = sub.X
+M_CONST = mymod.CONST
+DBL = double(21)
+HELLO = sub.hello()

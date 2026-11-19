@@ -156,10 +156,92 @@ Module* pyl_import_module(VM& vm, Str* name) {
   return m;
 }
 
+// 相对导入解析（v0.7）：name 以 '.' 开头 → 按当前执行 Proto 的 module_name 定基包。
+// level 1 = 自身所在包（module 去末段）；level n 再上溯 n-1 级。__main__/空 → 顶层
+//（脚本目录语义，PyLua 扩展：CPython 在 __main__ 报 "no known parent package"）。
+// 非相对名原样返回（指针透传，调用方无需释放）。
+Str* pyl_resolve_import(VM& vm, Str* name) {
+  if (!name->len || name->data[0] != '.') return name;
+  int level = 0;
+  while (level < (int)name->len && name->data[level] == '.') level++;
+  const char* mod = "__main__";
+  CallInfo* ci = vm.co->ci;
+  if (ci && ci->proto && ci->proto->module_name) mod = ci->proto->module_name->data;
+  std::string base;
+  std::string m(mod ? mod : "");
+  if (!m.empty() && m != "__main__") {
+    size_t last = m.rfind('.');
+    base = last == std::string::npos ? "" : m.substr(0, last);
+    for (int i = 1; i < level; i++) {
+      size_t l2 = base.rfind('.');
+      base = l2 == std::string::npos ? "" : base.substr(0, l2);
+    }
+  }
+  std::string rest(name->data + level, name->len - level);
+  std::string full;
+  if (base.empty()) full = rest;
+  else full = rest.empty() ? base : base + "." + rest;
+  if (full.empty())
+    pyl_error(vm, EXC_IMPORT, "attempted relative import beyond top-level package");
+  return pyl_str_new(vm, full.data(), (uint32_t)full.size(), false);
+}
+
+// 相对 from . import x（rest 空）：先试导入子模块 base.x；不存在则回落包属性 x
+static Value n_import_rel(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs != 2 || !(v_is_ptr(vm.co->stack[args_base]) && v_ptr(vm.co->stack[args_base])->tt == T_STR) ||
+      !(v_is_ptr(vm.co->stack[args_base + 1]) && v_ptr(vm.co->stack[args_base + 1])->tt == T_STR))
+    pyl_error(vm, EXC_TYPE, "__import_rel__ expects (str, str)");
+  Str* dots = (Str*)v_ptr(vm.co->stack[args_base]);        // "." × level
+  Str* item = (Str*)v_ptr(vm.co->stack[args_base + 1]);
+  uint32_t pin = gc_pin(vm, v_ptrv(item));
+  // full = dots + item → 绝对名
+  std::string di(dots->data, dots->len);
+  di.append(item->data, item->len);
+  Str* rel = pyl_str_new(vm, di.data(), (uint32_t)di.size(), false);
+  Str* full = pyl_resolve_import(vm, rel);
+  uint32_t fpin = gc_pin(vm, v_ptrv(full));
+  // 尝试一：full 作模块导入（失败/非模块 → 回落）
+  Value fnv;
+  if (dict_get(vm, vm.builtins, v_ptrv(pyl_str_c(vm, "__import__")), &fnv)) {
+    Value args[1] = {v_ptrv(full)};
+    Value out;
+    if (pyl_pcall(vm, fnv, args, 1, &out) == 0 &&
+        v_is_ptr(out) && v_ptr(out)->tt == T_MODULE) {
+      gc_unpin(vm, fpin);
+      gc_unpin(vm, pin);
+      return out;
+    }
+  }
+  gc_unpin(vm, fpin);
+  // 尝试二：dots → 基包；getattr item（缺失 → AttributeError）。
+  // 基包先试真实导入（pkg.pyl），失败回落空包 Module（目录包无自身文件）
+  Str* base = pyl_resolve_import(vm, pyl_str_new(vm, dots->data, dots->len, false));
+  uint32_t bpin = gc_pin(vm, v_ptrv(base));
+  Module* bm = nullptr;
+  Value bmv;
+  if (dict_get(vm, vm.modules, v_ptrv(base), &bmv) && v_is_ptr(bmv) && v_ptr(bmv)->tt == T_MODULE) {
+    bm = (Module*)v_ptr(bmv);
+  } else {
+    Value fnv2;
+    if (dict_get(vm, vm.builtins, v_ptrv(pyl_str_c(vm, "__import__")), &fnv2)) {
+      Value bargs[1] = {v_ptrv(base)};
+      if (pyl_pcall(vm, fnv2, bargs, 1, &bmv) == 0 &&
+          v_is_ptr(bmv) && v_ptr(bmv)->tt == T_MODULE)
+        bm = (Module*)v_ptr(bmv);
+    }
+    if (!bm) bm = ensure_package(vm, base->data);  // 目录包（无自身 .pyl）
+  }
+  gc_unpin(vm, bpin);
+  Value attr = pyl_getattr(vm, v_ptrv(bm), item);
+  gc_unpin(vm, pin);
+  return attr;
+}
+
 static Value n_import(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs < 1 || !(v_is_ptr(vm.co->stack[args_base]) && v_ptr(vm.co->stack[args_base])->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "__import__ expects module name");
-  Module* m = pyl_import_module(vm, (Str*)v_ptr(vm.co->stack[args_base]));
+  Str* name = pyl_resolve_import(vm, (Str*)v_ptr(vm.co->stack[args_base]));  // v0.7 相对名
+  Module* m = pyl_import_module(vm, name);
   return v_ptrv(m);
 }
 
@@ -169,6 +251,11 @@ void rt_register_import(VM& vm) {
   n->fn = n_import;
   n->user = nullptr;
   dict_set(vm, vm.builtins, v_ptrv(n->name), v_ptrv(n));
+  Native* nr = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
+  nr->name = pyl_str_c(vm, "__import_rel__");  // v0.7 相对 from . import x
+  nr->fn = n_import_rel;
+  nr->user = nullptr;
+  dict_set(vm, vm.builtins, v_ptrv(nr->name), v_ptrv(nr));
 }
 
 }  // namespace pyl

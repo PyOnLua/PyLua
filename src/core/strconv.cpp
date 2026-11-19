@@ -312,15 +312,31 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
     char buf[512];
     int n;
     if (type == 'd' || type == 'i' || type == 'u' || type == 'x' || type == 'X' || type == 'o') {
-      if (v_is_bigint(av)) {  // v0.5：大整数 %d/%i/%u（十进制右对齐；hex/oct 不支持）
-        if (type == 'x' || type == 'X' || type == 'o')
-          pyl_error(vm, EXC_TYPE,
-                    "%%%c format of big integers is not supported in this version", type);
-        Str* s = bi_to_str(vm, (BigInt*)v_ptr(av));
-        uint32_t pin2 = gc_pin(vm, v_ptrv(s));
-        int64_t pad = width - (int64_t)s->len;
-        while (pad-- > 0) sb.putc1(vm, ' ');
-        sb.put(vm, s->data, s->len);
+      if (v_is_bigint(av)) {  // v0.7：大整数 %d/%i/%u（十进制右对齐）与 %x/%X/%o（进制串）
+        Str* s;
+        uint32_t pin2;
+        if (type == 'd' || type == 'i' || type == 'u') {
+          s = bi_to_str(vm, (BigInt*)v_ptr(av));
+          pin2 = gc_pin(vm, v_ptrv(s));
+          int64_t pad = width - (int64_t)s->len;
+          while (pad-- > 0) sb.putc1(vm, ' ');
+          sb.put(vm, s->data, s->len);
+          gc_unpin(vm, pin2);
+          continue;
+        }
+        s = bi_to_base_str(vm, (BigInt*)v_ptr(av), type == 'o' ? 8 : 16);
+        pin2 = gc_pin(vm, v_ptrv(s));
+        if (type == 'X')  // 大写化（就地复制到 sb 时转换）
+          for (uint32_t q = 0; q < s->len; q++) {
+            char c = s->data[q];
+            if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+            sb.putc1(vm, c);
+          }
+        else {
+          int64_t pad = width - (int64_t)s->len;
+          while (pad-- > 0) sb.putc1(vm, ' ');
+          sb.put(vm, s->data, s->len);
+        }
         gc_unpin(vm, pin2);
         continue;
       }

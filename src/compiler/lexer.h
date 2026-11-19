@@ -18,6 +18,7 @@ struct FStrPart {
   std::string expr;  // 子表达式源码
   std::string spec;  // 格式规格（':' 后）
   char conv;     // '!s' '!r' '!a' 或 0
+  std::string eq;    // v0.7 自文档 {expr=}：'=' 前的原文回显（含尾空格，CPython 语义）
 };
 
 struct Token {

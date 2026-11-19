@@ -135,6 +135,10 @@ struct Codegen {
         collect_bound(n->a, bound, gdecl, nldecl, order);
         collect_bound(n->b, bound, gdecl, nldecl, order);
         return;
+      case NK_Walrus:  // v0.7：海象在当前函数绑定目标名（推导式内泄漏为 PyLua quirk）
+        bind_name(n->a);
+        collect_bound(n->b, bound, gdecl, nldecl, order);
+        return;
       case NK_If:
         collect_bound(n->a, bound, gdecl, nldecl, order);
         for (Node* s : n->kids) collect_bound(s, bound, gdecl, nldecl, order);
@@ -220,9 +224,17 @@ struct Codegen {
         bound.insert(p->str);
         order.push_back(p->str);
         return;
-      case NK_PatOr: case NK_PatSeq: case NK_PatMap:
+      case NK_PatOr: case NK_PatSeq:
         for (Node* k : p->kids) collect_pat_captures(k, bound, order);
         return;
+      case NK_PatMap: {  // v0.7：kids = NK_Pair{a=键常量, b=值模式}；b = **rest 目标
+        for (Node* k : p->kids) collect_pat_captures(k->b, bound, order);
+        if (p->b && !(p->b->str->len == 1 && p->b->str->data[0] == '_') && !bound.count(p->b->str)) {
+          bound.insert(p->b->str);
+          order.push_back(p->b->str);
+        }
+        return;
+      }
       case NK_ClassPat:
         for (Node* k : p->kids) collect_pat_captures(k, bound, order);
         return;  // 类名表达式只读取不绑定
@@ -629,6 +641,40 @@ struct Codegen {
       }
       case NK_Yield: {
         fs->flags |= PF_GENERATOR;
+        if (e->op == 2) {  // await X（v0.8 专用脱糖——不复用 yield-from 的偏差路径）
+          // it = __await_iter(X); v = None
+          // head: r = it.send(v); a = __co_alive(it)
+          //       JMPF a → done（r = return 值）
+          //       v = (yield r)          // send 透传：挂起点收到的值转投子协程
+          //       JMP head
+          // done: 表达式值 = r
+          int dst = fs->reg();
+          int src = exp(fs, e->a);
+          if (err.msg.size()) return 0;
+          int it = fs->reg();
+          fs->emit(mk_iABx(OP_GETGLOBAL, it, fs->kstr(fs->intern_c("__await_iter"))));
+          fs->emit(mk_iABC(OP_MOVE, it + 1, src, 0));
+          fs->emit(mk_iABC(OP_CALL, it, 2, 0));
+          int v = fs->reg();
+          fs->emit(mk_iABC(OP_LOADNIL, v, 0, 0));
+          int r = fs->reg();
+          int a = fs->reg();
+          uint32_t head = fs->here();
+          fs->emit(mk_iABC(OP_GETFIELD, r, it, fs->kstr(fs->intern_c("send"))));
+          fs->emit(mk_iABC(OP_MOVE, r + 1, v, 0));  // Bound 方法：self 已绑，唯一实参 = v
+          fs->emit(mk_iABC(OP_CALL, r, 2, 0));  // 异常照常穿透（含子协程死亡后的 throw 路径）
+          fs->emit(mk_iABx(OP_GETGLOBAL, a, fs->kstr(fs->intern_c("__co_alive"))));
+          fs->emit(mk_iABC(OP_MOVE, a + 1, it, 0));
+          fs->emit(mk_iABC(OP_CALL, a, 2, 0));
+          uint32_t jdone = fs->emit(mk_iAsBx(OP_JMPF, a, 0));
+          fs->emit(mk_iABC(OP_YIELD, r, 0, 0));      // 挂起值上浮（Future / 嵌套链）
+          fs->emit(mk_iABC(OP_RESUMEVAL, v, 0, 0));  // loop send 回的结果 → 转投子协程
+          fs->emit(mk_iJ(OP_JMP, (int32_t)(head - fs->here() - 1)));
+          fs->code[jdone] = mk_iAsBx(OP_JMPF, a, (int32_t)(fs->here() - jdone - 1));
+          fs->emit(mk_iABC(OP_MOVE, dst, r, 0));     // await 值 = 子协程 return 值
+          fs->nregs = a + 1;
+          return dst;
+        }
         if (e->op == 1) {  // yield from X：脱糖为 取迭代器→循环逐项 yield
           int dst = fs->reg();
           int src = exp(fs, e->a);
@@ -662,6 +708,12 @@ struct Codegen {
         return gen_compr(fs, e);
       case NK_FStr:
         return gen_fstr(fs, e);
+      case NK_Walrus: {  // (x := v)：值为表达式结果；副作用绑定 x（v0.7）
+        int v = exp(fs, e->b);
+        if (err.msg.size()) return 0;
+        store_name(fs, e->a, v);
+        return v;
+      }
       default:
         *fs->err = {e->line, "internal: bad expr node"};
         return 0;
@@ -925,6 +977,12 @@ struct Codegen {
         fs->nregs = start + cnt + 1;  // 占位后推进水位，防表达式求值覆盖
         cnt++;
       }
+      if (part.eq.size()) {  // v0.7 自文档：{expr=} → 'expr=' 原文回显 + 值
+        fs->emit(mk_iABx(OP_LOADK, start + cnt,
+                         fs->kstr(pyl_str_new(vm, part.eq.data(), (uint32_t)part.eq.size(), false))));
+        fs->nregs = start + cnt + 1;
+        cnt++;
+      }
       if (part.expr.size()) {
         Node* sub = parse_subexpr(part.expr, e->line);
         if (!sub) return 0;
@@ -940,8 +998,10 @@ struct Codegen {
         } else if (part.conv == 's' || part.conv == 'a' ||
                    (part.conv == 0 && part.spec.empty())) {
           // 无转换且无规格 → str()；'!a'（ascii）v1 等同 str；有规格时直接 format(v, spec)（v 保持原类型）
+          // v0.7 自文档默认 repr（CPython 语义：f'{y=}' → "y='hi'"；有 spec 时仍 format）
+          const char* fn = (part.conv == 0 && part.eq.size()) ? "repr" : "str";
           int f = fs->reg();
-          fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("str"))));
+          fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c(fn))));
           fs->emit(mk_iABC(OP_MOVE, f + 1, v, 0));
           fs->emit(mk_iABC(OP_CALL, f, 2, 0));
           v = f;
@@ -1059,6 +1119,8 @@ struct Codegen {
     child.name = e->kind == NK_Lambda ? fs->intern_c("<lambda>") : e->str;
     child.cur_line = e->line;
     child.cur_col = e->col;
+    if (e->kind == NK_Def && e->async_fn)
+      child.flags |= PF_GENERATOR;  // async def 恒协程函数（v0.8）：无 await 体也惰性产 coroutine
 
     std::set<Str*> bound, gdecl, nldecl;
     std::vector<Str*> order;
@@ -1698,6 +1760,27 @@ struct Codegen {
           fs->nregs = base_nregs;
           return;
         }
+        // v0.7 相对 from . import x[, y]（n->str 全为点）：逐名 __import_rel__(dots, name)
+        //（先试子模块导入，回落包属性）；from .mod import x 走下方单导入 + GETFIELD
+        if (n->op >= 1 && n->str->len == (uint32_t)n->op) {
+          for (size_t i = 0; i + 1 < n->names.size(); i += 2) {
+            Str* nm = n->names[i];
+            Str* asname = n->names[i + 1];
+            int f = fs->reg();
+            fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__import_rel__"))));
+            fs->emit(mk_iABx(OP_LOADK, f + 1, fs->kstr(n->str)));
+            fs->emit(mk_iABx(OP_LOADK, f + 2, fs->kstr(nm)));
+            fs->emit(mk_iABC(OP_CALL, f, 3, 0));
+            Node tgt{};
+            tgt.kind = NK_Name;
+            tgt.str = asname ? asname : nm;
+            tgt.line = n->line;
+            store_name(fs, &tgt, f);
+            fs->nregs = f + 1;
+          }
+          fs->nregs = base_nregs;
+          return;
+        }
         int mod = fs->reg();
         fs->emit(mk_iABx(OP_GETGLOBAL, mod, fs->kstr(fs->intern_c("__import__"))));
         fs->emit(mk_iABx(OP_LOADK, mod + 1, fs->kstr(n->str)));
@@ -1892,12 +1975,21 @@ struct Codegen {
         if (pat->str == fs->intern_c("_")) return;  // 通配
         store_name(fs, pat, vreg);                  // 捕获
         return;
-      case NK_Num: case NK_Str: case NK_None: case NK_True: case NK_False:
-      case NK_UnaryOp: case NK_Attribute: {         // 字面量 / 点分值模式：求值 ==
+      case NK_Num: case NK_Str: case NK_UnaryOp: case NK_Attribute: {  // 字面量 / 点分值模式：求值 ==
         int t = exp(fs, pat);
         if (err.msg.size()) return;
         int r = fs->reg();
         fs->emit(mk_iABC(OP_ISEQ, r, vreg, t));
+        fails->push_back(fs->emit(mk_iAsBx(OP_JMPF, r, 0)));
+        fs->nregs = vreg + 1;
+        return;
+      }
+      // PEP 634：None/True/False 字面量模式按 identity 比较（1 不匹配 True）
+      case NK_None: case NK_True: case NK_False: {
+        int t = exp(fs, pat);
+        if (err.msg.size()) return;
+        int r = fs->reg();
+        fs->emit(mk_iABC(OP_ISID, r, vreg, t));
         fails->push_back(fs->emit(mk_iAsBx(OP_JMPF, r, 0)));
         fs->nregs = vreg + 1;
         return;
@@ -1965,7 +2057,8 @@ struct Codegen {
         fs->nregs = vreg + 1;
         return;
       }
-      case NK_PatMap: {  // __match_map(v) → dict|None；键存在才递归（部分匹配）
+      case NK_PatMap: {  // __match_map(v) → dict|None；逐键存在性 + 值递归（部分匹配）；
+        // **rest：__match_rest(d, 排除键列表) → 剩余子 dict 绑定（v0.7）
         int f = fs->reg();
         fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__match_map"))));
         fs->emit(mk_iABC(OP_MOVE, f + 1, vreg, 0));
@@ -1973,22 +2066,43 @@ struct Codegen {
         int isn = fs->reg();
         fs->emit(mk_iABC(OP_ISNONE, isn, f, 0));
         fails->push_back(fs->emit(mk_iAsBx(OP_JMPT, isn, 0)));
-        for (size_t i = 0; i < pat->names.size(); i++) {
-          int k = fs->reg();
-          fs->emit(mk_iABx(OP_LOADK, k, fs->kstr(pat->names[i])));
+        bool has_rest = pat->b != nullptr;
+        int keys = 0;  // rest 场景：排除键列表寄存器
+        if (has_rest) {
+          keys = fs->reg();
+          fs->emit(mk_iABC(OP_NEWLIST, keys, 0, 0));
+        }
+        for (size_t i = 0; i < pat->kids.size(); i++) {
+          Node* pair = pat->kids[i];
+          int k = exp(fs, pair->a);  // 键常量（str/int[大整数]/bool/None；-int 一元）
+          if (err.msg.size()) return;
+          if (has_rest) fs->emit(mk_iABC(OP_LIST_APPEND, keys, k, 0));  // A=list B=elem
           int r = fs->reg();
           fs->emit(mk_iABC(OP_IN, r, k, f));
           fails->push_back(fs->emit(mk_iAsBx(OP_JMPF, r, 0)));
           int v = fs->reg();
           fs->emit(mk_iABC(OP_GETTABLE, v, f, k));
-          gen_pattern(fs, pat->kids[i], v, fails);
+          gen_pattern(fs, pair->b, v, fails);
           if (err.msg.size()) return;
           fs->nregs = v + 1;
+        }
+        if (has_rest) {  // rest = __match_rest(源 dict, 排除键)
+          Node* rest = pat->b;  // NK_Name（dstar 标记；_ 不绑定）
+          bool wildcard = rest->str->len == 1 && rest->str->data[0] == '_';
+          if (!wildcard) {
+            int g = fs->reg();
+            fs->emit(mk_iABx(OP_GETGLOBAL, g, fs->kstr(fs->intern_c("__match_rest"))));
+            fs->emit(mk_iABC(OP_MOVE, g + 1, f, 0));
+            fs->emit(mk_iABC(OP_MOVE, g + 2, keys, 0));
+            fs->emit(mk_iABC(OP_CALL, g, 3, 0));
+            store_name(fs, rest, g);
+          }
         }
         fs->nregs = vreg + 1;
         return;
       }
       case NK_ClassPat: {  // isinstance 过滤 + 逐属性 __match_attr（缺失→哨兵→fail）
+        // v0.7 位置实参：前 ival 个属性名 = __match_posattr(cls, __match_args__, i)
         int cls = exp(fs, pat->a);
         if (err.msg.size()) return;
         int f = fs->reg();
@@ -1997,11 +2111,29 @@ struct Codegen {
         fs->emit(mk_iABC(OP_MOVE, f + 2, cls, 0));
         fs->emit(mk_iABC(OP_CALL, f, 3, 0));
         fails->push_back(fs->emit(mk_iAsBx(OP_JMPF, f, 0)));
-        for (size_t i = 0; i < pat->names.size(); i++) {
-          int a = fs->reg();
+        int ma = 0;
+        int npos = (int)pat->ival;
+        if (npos > 0) {  // ma = cls.__match_args__（类型属性）
+          ma = fs->reg();
+          fs->emit(mk_iABC(OP_GETFIELD, ma, cls, fs->kstr(fs->intern_c("__match_args__"))));
+        }
+        size_t total = pat->names.size() + (size_t)npos;
+        for (size_t i = 0; i < total; i++) {
+          int a, g = -1;
+          if (i < (size_t)npos) {  // 属性名经 __match_posattr（越界 TypeError，CPython 形态）
+            g = fs->reg();       // 先占名值槽，再开 __match_attr 帧防重叠
+            fs->emit(mk_iABx(OP_GETGLOBAL, g, fs->kstr(fs->intern_c("__match_posattr"))));
+            fs->emit(mk_iABC(OP_MOVE, g + 1, cls, 0));
+            fs->emit(mk_iABC(OP_MOVE, g + 2, ma, 0));
+            fs->emit(mk_iAsBx(OP_LOADI, g + 3, (int32_t)i));
+            fs->emit(mk_iAsBx(OP_LOADI, g + 4, (int32_t)npos));
+            fs->emit(mk_iABC(OP_CALL, g, 5, 0));
+          }
+          a = fs->reg();
           fs->emit(mk_iABx(OP_GETGLOBAL, a, fs->kstr(fs->intern_c("__match_attr"))));
           fs->emit(mk_iABC(OP_MOVE, a + 1, vreg, 0));
-          fs->emit(mk_iABx(OP_LOADK, a + 2, fs->kstr(pat->names[i])));
+          if (g >= 0) fs->emit(mk_iABC(OP_MOVE, a + 2, g, 0));
+          else fs->emit(mk_iABx(OP_LOADK, a + 2, fs->kstr(pat->names[i - npos])));
           fs->emit(mk_iABC(OP_CALL, a, 3, 0));
           int s = fs->reg();
           fs->emit(mk_iABx(OP_LOADK, s, fs->kstr(fs->intern_c("@__match_missing__"))));

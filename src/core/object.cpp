@@ -260,6 +260,24 @@ void dict_set(VM& vm, Dict* d, Value k, Value v) {
   gc_barrier(vm, (GCObject*)d, k);
   gc_barrier(vm, (GCObject*)d, v);
 }
+// entries 下标定位（v0.6：实例属性 entry-index IC 支撑）。
+// 契约：dict entries 追加式且位置稳定（覆写原地/删除墓碑/扩容仅重建 index 表），
+// 下标在 dict->gen 不变期间有效（gen 由新键插入/删除/引发的 rehash 递增）。
+int32_t dict_find_index(VM& vm, Dict* d, Value k) {
+  if (d->elive == 0) return -1;
+  uint64_t h = pyl_hash(vm, k);
+  uint32_t j = (uint32_t)h & (d->icap - 1);
+  while (d->index[j]) {
+    if (d->index[j] != DICT_TOMB) {
+      uint32_t ei = d->index[j] - 1;
+      Entry& e = d->entries[ei];
+      if (e.k != VAL_UNDEF && pyl_eq(vm, e.k, k)) return (int32_t)ei;
+    }
+    j = (j + 1) & (d->icap - 1);
+  }
+  return -1;
+}
+
 bool dict_del(VM& vm, Dict* d, Value k) {
   if (d->elive == 0) return false;
   uint64_t h = pyl_hash(vm, k);
@@ -1135,9 +1153,19 @@ void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
         pyl_call(vm, w->b, args, 2);
         return;
       }
+      // v0.6：已存在键覆写 = 原地直写（无 version/gen/attrs_version 变更——
+      // 读写交替场景 IC 不失效；entry-index IC 直读 entries 当前值，语义自洽）
+      if (in->attrs) {
+        int32_t ei = dict_find_index(vm, in->attrs, v_ptrv(name));
+        if (ei >= 0) {
+          in->attrs->entries[ei].v = v;
+          gc_barrier(vm, (GCObject*)in, v);
+          return;
+        }
+      }
       if (!in->attrs) in->attrs = pyl_new_dict(vm);
       dict_set(vm, in->attrs, v_ptrv(name), v);
-      in->attrs_version++;  // 实例属性集变更：值级 IC 失效
+      in->attrs_version++;  // 形状变化（新键插入）：IC/迭代器失效
       return;
     }
     if (o->tt == T_MODULE) {
