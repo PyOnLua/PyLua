@@ -492,7 +492,9 @@ bool Lexer::lex_fstring_inner(std::vector<FStrPart>& parts, char quote, bool tri
 bool Lexer::lex_op(Token& t) {
   struct OpEntry { const char* s; Pop p; };
   static const OpEntry OPS[] = {
-    {"...", P_DOT3}, {"->", P_ARROW}, {"?.", P_OPTDOT}, {"??", P_QQ},
+    {"...", P_DOT3}, {"->", P_ARROW},
+    {"??.", P_QQDOT},  // 须先于 "??"（线性首匹配）
+    {"?.", P_OPTDOT}, {"??", P_QQ},
     {"**=", P_AUG_POW}, {"//=", P_AUG_DSLASH}, {"<<=", P_AUG_SHL}, {">>=", P_AUG_SHR},
     {"**", P_DSTAR}, {"//", P_DSLASH}, {"<<", P_SHL}, {">>", P_SHR},
     {"<=", P_LE}, {">=", P_GE}, {"==", P_EQ}, {"!=", P_NE},

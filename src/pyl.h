@@ -94,6 +94,7 @@ enum Op : uint8_t {
   OP_NEWSET, OP_SET_INSERT,
   OP_SETKWDEF,
   OP_ISNONE,  // R[A] = (R[B] is None)（空安全操作符支撑，v0.3.4）
+  OP_TRYGETFIELD, OP_TRYGETTABLE,  // ??. 全吞取值：miss → None（v0.3.5）
   OP_COUNT
 };
 
@@ -386,6 +387,11 @@ bool     pyl_truthy(VM& vm, Value v);
 uint64_t pyl_len(VM& vm, Value v);
 
 Value pyl_getattr(VM& vm, Value obj, Str* name);          // 含方法绑定/property
+// 全吞读取（??. / getattr 三参）：命中返回 true 并写 *out；
+// "缺失"（AttributeError / KeyError / IndexError / 不可下标）返回 false；
+// __getattr__/__getitem__/property 内抛的**其他**异常照常上抛（窗口只在查找步）
+bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out);
+bool pyl_trygetitem(VM& vm, Value obj, Value key, Value* out);
 void  pyl_setattr(VM& vm, Value obj, Str* name, Value v);
 Value pyl_getitem(VM& vm, Value obj, Value key);
 void  pyl_setitem(VM& vm, Value obj, Value key, Value v);

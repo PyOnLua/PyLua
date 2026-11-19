@@ -122,7 +122,13 @@ static Value n_getattr(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 2);
   if (!(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "attribute name must be string");
-  return pyl_getattr(vm, ARG(0), (Str*)v_ptr(ARG(1)));
+  Str* name = (Str*)v_ptr(ARG(1));
+  if (nargs >= 3) {  // getattr(obj, name, default)：缺失返回 default（CPython 三参形式）
+    Value out;
+    if (pyl_trygetattr(vm, ARG(0), name, &out)) return out;
+    return ARG(2);
+  }
+  return pyl_getattr(vm, ARG(0), name);
 }
 static Value n_setattr(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 3);
@@ -135,14 +141,8 @@ static Value n_hasattr(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 2);
   if (!(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "attribute name must be string");
-  Value f;
-  if (!dict_get(vm, vm.builtins, v_ptrv(pyl_str_c(vm, "getattr")), &f))
-    pyl_error(vm, EXC_NAME, "getattr is not defined");
-  Value args2[2] = {ARG(0), ARG(1)};
-  Value r;
-  if (pyl_pcall(vm, f, args2, 2, &r) == 0) return VAL_TRUE;
-  if (exc_is(vm, r, EXC_ATTRIBUTE)) return VAL_FALSE;
-  pyl_throw(vm, r);
+  Value out;
+  return pyl_trygetattr(vm, ARG(0), (Str*)v_ptr(ARG(1)), &out) ? VAL_TRUE : VAL_FALSE;
 }
 static Value n_delattr(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 2);

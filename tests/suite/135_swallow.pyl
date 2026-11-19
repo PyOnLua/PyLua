@@ -1,0 +1,111 @@
+# 135: 全吞可选链 ??. / 可选调用 f?.(args) / getattr 三参（PyLua 扩展）
+# 期望输出手工逐项核验（CPython 无 ?./??. 语法；getattr 三参为 CPython 标准语义）
+
+class P:
+    def __init__(self, v):
+        self.v = v
+
+class Box:
+    def __init__(self):
+        self.inner = P(7)
+        self.empty = None
+    def ping(self, x=1):
+        return 'pong' + str(x)
+
+b = Box()
+n = None
+
+# --- ??. 属性全吞（None 接收者 / 缺属性 / 空属性链）---
+print(b??.inner??.v)
+print(b??.missing??.deep)
+print(n??.a??.b)
+print(b??.empty??.x)
+print(5??.bit_length_x)  # 非对象接收者：原生方法表 miss → None
+
+# --- ??. 方法调用：缺失方法 → None（实参不求值）；方法体异常照抛 ---
+print(b??.ping(), b??.ping(9))
+print(b??.nope(1, 2))
+print(n??.ping())
+
+class Boom:
+    def go(self):
+        raise KeyError('inner-err')
+try:
+    Boom()??.go()
+    print('BAD')
+except KeyError as e:
+    print('method exception propagates:', e)
+
+# --- ??. 下标全吞（缺键 / 越界 / 类型意外）---
+j = {'data': {'users': [{'name': 'li'}, {'name': 'wang'}], 'n': 5}, 'x': None}
+print(j??.['data']??.['users']??.[1]??.['name'])
+print(j??.['data']??.['zzz']??.['deep'])
+print(j??.['x']??.['k'])
+print(j??.['data']??.['n']??.['k'])
+print([1, 2]??.[5], 'abc'??.[9], (7,)??.[-5])
+print(j??.['data']??.['users']??.[9]??.['name'] ?? 'anonymous')
+
+# --- 实例 __getattr__ / __getitem__ 精确捕获 ---
+class Flex:
+    def __getattr__(self, nm):
+        raise AttributeError('no ' + nm)
+    def __getitem__(self, k):
+        if k == 'ok':
+            return 42
+        raise KeyError(k)
+f = Flex()
+print(f??.whatever, f??.['ok'], f??.['no'])
+
+class BadAttr:
+    def __getattr__(self, nm):
+        raise ValueError('bad')
+try:
+    BadAttr()??.x
+    print('BAD')
+except ValueError as e:
+    print('non-attr exception propagates:', e)
+
+# --- ?. 语义不变（只防 None；缺属性照抛）---
+try:
+    b.inner?.v2
+    print('BAD')
+except AttributeError:
+    print('?. attr still raises')
+try:
+    j['data']?.['zzz']
+    print('BAD')
+except KeyError as e:
+    print('?. key still raises:', e)
+
+# --- f?.(args)：可选调用（仅位置实参）---
+def add(a, b2):
+    return a + b2
+g = None
+print(add?.(1, 2), g?.(1, 2))
+def side():
+    print('  BAD evaluated')
+    return 0
+print(g?.(side()))
+print(len?.([1, 2, 3]))
+try:
+    print(5?.(1))
+    print('BAD')
+except TypeError as e:
+    print('non-callable TypeError kept:', e)
+
+# --- getattr 三参（CPython 标准）---
+print(getattr(b, 'inner') is not None)
+print(getattr(b, 'nope', 'DFT'), getattr(None, 'x', 'N'))
+print(getattr('ab', 'upper')())
+try:
+    getattr(b, 'nope2')
+    print('BAD')
+except AttributeError:
+    print('getattr 2-arg raises')
+print(hasattr(b, 'ping'), hasattr(b, 'nope'))
+
+# --- 混合链：. / ?. / ??. 各司其职 ---
+print(b??.inner.v + 1)          # ??. 命中后普通 . 正常
+print(b.inner??.v, b?.inner??.v)
+mixed = {'a': None}
+print(mixed??.['a']??.['b'] ?? 'fallback')

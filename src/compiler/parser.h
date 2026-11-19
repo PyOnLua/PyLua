@@ -828,8 +828,28 @@ struct Parser {
         e = n;
         continue;
       }
-      if (at_op(P_OPTDOT)) {  // a?.b / a?.[i]（空安全，PyLua 扩展）
+      if (at_op(P_OPTDOT)) {  // a?.b / a?.[i] / f?.(args)（空安全，PyLua 扩展）
         advance();
+        if (at_op(P_LP)) {  // f?.(args)：可选调用（None → None 且实参不求值；仅位置实参）
+          advance();
+          Node* n = nd(NK_OptCall);
+          n->a = e;
+          while (!at_op(P_RP)) {
+            if (at_op(P_STAR) || at_op(P_DSTAR) ||
+                (at(TK_NAME) && peek().kind == TK_OP && peek().op == P_ASSIGN)) {
+              err = {cur().line, "optional call supports positional arguments only"};
+              return nullptr;
+            }
+            Node* arg = parse_expr();
+            if (!arg) return nullptr;
+            n->kids.push_back(arg);
+            if (at_op(P_COMMA)) { advance(); continue; }
+            break;
+          }
+          if (!expect_op(P_RP, "')'")) return nullptr;
+          e = n;
+          continue;
+        }
         if (at_op(P_LB)) {  // a?.[i]
           advance();
           Node* n = nd(NK_OptSub);
@@ -842,6 +862,28 @@ struct Parser {
         }
         if (!at(TK_NAME)) { err = {cur().line, "expected attribute name after '?.'"}; return nullptr; }
         Node* n = nd(NK_OptAttr);
+        n->a = e;
+        n->str = cur().str;
+        advance();
+        e = n;
+        continue;
+      }
+      if (at_op(P_QQDOT)) {  // a??.b / a??.[i]（全吞：缺键/缺属性亦得 None，PyLua 扩展）
+        advance();
+        if (at_op(P_LB)) {
+          advance();
+          Node* n = nd(NK_OptSub);
+          n->op = 1;  // 全吞标记
+          n->a = e;
+          n->b = at_op(P_COLON) ? parse_slice(nullptr) : parse_subscript_list();
+          if (!n->b) return nullptr;
+          if (!expect_op(P_RB, "']'")) return nullptr;
+          e = n;
+          continue;
+        }
+        if (!at(TK_NAME)) { err = {cur().line, "expected attribute name after '??.'"}; return nullptr; }
+        Node* n = nd(NK_OptAttr);
+        n->op = 1;  // 全吞标记
         n->a = e;
         n->str = cur().str;
         advance();

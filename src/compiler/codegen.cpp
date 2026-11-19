@@ -361,9 +361,15 @@ struct Codegen {
         fs->emit(mk_iABC(OP_GETFIELD, obj, obj, fs->kstr(e->str)));
         return obj;
       }
-      case NK_OptAttr: {  // a?.b：a 为 None → None（逐链短路；非 None 照常取属性）
+      case NK_OptAttr: {  // a?.b：a 为 None → None；op=1（a??.b）→ 缺属性亦 None
         int obj = exp(fs, e->a);
         if (err.msg.size()) return 0;
+        if (e->op == 1) {  // 全吞：单指令（None 接收者/缺失归一为 None）
+          int dst = fs->reg();
+          fs->emit(mk_iABC(OP_TRYGETFIELD, dst, obj, fs->kstr(e->str)));
+          fs->nregs = dst + 1;
+          return dst;
+        }
         int dst = fs->reg();
         int isn = fs->reg();
         fs->emit(mk_iABC(OP_ISNONE, isn, obj, 0));
@@ -376,13 +382,38 @@ struct Codegen {
         fs->nregs = dst + 1;
         return dst;
       }
-      case NK_OptSub: {  // a?.[i]
+      case NK_OptCall: {  // f?.(args)：f 为 None → None 且实参不求值（仅位置实参）
+        int callee = exp(fs, e->a);
+        if (err.msg.size()) return 0;
+        int isn = fs->reg();
+        fs->emit(mk_iABC(OP_ISNONE, isn, callee, 0));
+        uint32_t jcall = fs->emit(mk_iAsBx(OP_JMPF, isn, 0));
+        fs->emit(mk_iABC(OP_LOADNIL, callee, 0, 0));
+        uint32_t jend = fs->emit(mk_iJ(OP_JMP, 0));
+        fs->code[jcall] = mk_iAsBx(OP_JMPF, isn, (int32_t)(fs->here() - jcall - 1));
+        for (size_t i = 0; i < e->kids.size(); i++) {
+          fs->nregs = callee + 2 + (int)i;
+          exp_to(fs, e->kids[i], callee + 1 + (int)i);
+          if (err.msg.size()) return 0;
+        }
+        fs->nregs = callee + 1 + (int)e->kids.size();
+        fs->emit(mk_iABC(OP_CALL, callee, (int)e->kids.size() + 1, 0));
+        fs->code[jend] = mk_iJ(OP_JMP, (int32_t)(fs->here() - jend - 1));
+        fs->nregs = callee + 1;
+        return callee;
+      }
+      case NK_OptSub: {  // a?.[i]；op=1（a??.[i]）→ 缺键/越界亦 None
         if (e->b->kind == NK_Slice) { *fs->err = {e->line, "optional slice is not supported"}; return 0; }
         int obj = exp(fs, e->a);
         if (err.msg.size()) return 0;
         int key = exp(fs, e->b);
         if (err.msg.size()) return 0;
         int dst = fs->reg();
+        if (e->op == 1) {  // 全吞：单指令
+          fs->emit(mk_iABC(OP_TRYGETTABLE, dst, obj, key));
+          fs->nregs = dst + 1;
+          return dst;
+        }
         int isn = fs->reg();
         fs->emit(mk_iABC(OP_ISNONE, isn, obj, 0));
         uint32_t jget = fs->emit(mk_iAsBx(OP_JMPF, isn, 0));
@@ -604,20 +635,31 @@ struct Codegen {
 
   // ============ 调用 ============
   int gen_call(FnState* fs, Node* e) {
-    // a?.m(args)：receiver 为 None → 整体 None 且不求值实参（方法调用形态短路）
+    // a?.m(args) / a??.m(args)：receiver 为 None（及 ??. 的方法缺失）→ 整体 None 且不求值实参
     if (e->a->kind == NK_OptAttr) {
       Node* oa = e->a;
       int obj = exp(fs, oa->a);
       if (err.msg.size()) return 0;
       int callee = fs->reg();
-      int isn = fs->reg();
-      fs->emit(mk_iABC(OP_ISNONE, isn, obj, 0));
-      uint32_t jcall = fs->emit(mk_iAsBx(OP_JMPF, isn, 0));
-      fs->emit(mk_iABC(OP_LOADNIL, callee, 0, 0));
-      uint32_t jend = fs->emit(mk_iJ(OP_JMP, 0));
-      fs->code[jcall] = mk_iAsBx(OP_JMPF, isn, (int32_t)(fs->here() - jcall - 1));
-      fs->emit(mk_iABC(OP_GETFIELD, callee, obj, fs->kstr(oa->str)));
-      // 实参直写（与快路径同构；?.* 展开形态不与可选链混用）
+      uint32_t jend;
+      if (oa->op == 1) {  // 全吞：TRYGETFIELD 自带 None/缺失归一，仅需对结果判 None 跳过调用
+        fs->emit(mk_iABC(OP_TRYGETFIELD, callee, obj, fs->kstr(oa->str)));
+        int isn = fs->reg();
+        fs->emit(mk_iABC(OP_ISNONE, isn, callee, 0));
+        uint32_t jcall = fs->emit(mk_iAsBx(OP_JMPF, isn, 0));
+        fs->emit(mk_iABC(OP_LOADNIL, callee, 0, 0));
+        jend = fs->emit(mk_iJ(OP_JMP, 0));
+        fs->code[jcall] = mk_iAsBx(OP_JMPF, isn, (int32_t)(fs->here() - jcall - 1));
+      } else {  // 只防 None 接收者：条件 GETFIELD
+        int isn = fs->reg();
+        fs->emit(mk_iABC(OP_ISNONE, isn, obj, 0));
+        uint32_t jcall = fs->emit(mk_iAsBx(OP_JMPF, isn, 0));
+        fs->emit(mk_iABC(OP_LOADNIL, callee, 0, 0));
+        jend = fs->emit(mk_iJ(OP_JMP, 0));
+        fs->code[jcall] = mk_iAsBx(OP_JMPF, isn, (int32_t)(fs->here() - jcall - 1));
+        fs->emit(mk_iABC(OP_GETFIELD, callee, obj, fs->kstr(oa->str)));
+      }
+      // 实参直写（与快路径同构）
       for (size_t i = 0; i < e->kids.size(); i++) {
         fs->nregs = callee + 2 + (int)i;
         exp_to(fs, e->kids[i], callee + 1 + (int)i);

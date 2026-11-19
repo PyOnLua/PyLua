@@ -1,0 +1,31 @@
+7
+None
+None
+None
+None
+pong1 pong9
+None
+None
+method exception propagates: 'inner-err'
+wang
+None
+None
+None
+None None None
+anonymous
+None 42 None
+non-attr exception propagates: bad
+?. attr still raises
+?. key still raises: "'zzz'"
+3 None
+None
+3
+non-callable TypeError kept: 'int' object is not callable
+True
+DFT N
+AB
+getattr 2-arg raises
+True False
+8
+7 7
+fallback

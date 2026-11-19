@@ -796,6 +796,163 @@ static Value super_getattr(VM& vm, Super* sp, Str* name) {
   pyl_error(vm, EXC_ATTRIBUTE, "super() has no attribute '%s'", name->data);
 }
 
+// ---------------- 全吞读取（??. / getattr 三参）----------------
+// pcall 辅助：执行可能抛错的查找回调；目标异常类型（AttributeError /
+// KeyError+IndexError）→ 视为缺失；**其他**异常原样上抛（窗口只在查找步）
+static bool try_call_swallows(VM& vm, Value f, Value* args, uint32_t nargs,
+                              uint32_t n_kinds, const ExcKind* kinds, Value* out) {
+  Value r;
+  if (pyl_pcall(vm, f, args, nargs, &r) == 0) {
+    *out = r;
+    return true;
+  }
+  for (uint32_t i = 0; i < n_kinds; i++)
+    if (exc_is(vm, r, kinds[i])) return false;
+  pyl_throw(vm, r);
+}
+
+bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
+  static const ExcKind ATTR[] = {EXC_ATTRIBUTE};
+  if (v_is_ptr(obj)) {
+    GCObject* o = v_ptr(obj);
+    if (o->tt == T_SUPER) {  // 罕见路径：pcall 包 getattr 精确捕获
+      Value getattr_fn;
+      if (!dict_get(vm, vm.builtins, v_ptrv(pyl_str_c(vm, "getattr")), &getattr_fn))
+        return false;
+      Value gargs[2] = {obj, v_ptrv(name)};
+      return try_call_swallows(vm, getattr_fn, gargs, 2, 1, ATTR, out);
+    }
+    if (o->tt == T_INSTANCE) {
+      Instance* in = (Instance*)o;
+      Value cv = type_find_attr(vm, in->type, name);
+      if (cv != VAL_UNDEF) {
+        if (v_is_ptr(cv) && v_ptr(cv)->tt == T_WRAPPER) {
+          Wrapper* w = (Wrapper*)v_ptr(cv);
+          if (w->kind == W_PROPERTY) {
+            if (w->a == VAL_NONE) return false;  // 无 getter
+            Value gargs[1] = {obj};
+            return try_call_swallows(vm, w->a, gargs, 1, 1, ATTR, out);
+          }
+          if (w->kind == W_CLASSMETHOD) { *out = bind_method(vm, v_ptrv(in->type), w->a); return true; }
+          *out = w->a;  // staticmethod / property 对象本身
+          return true;
+        }
+        if (v_is_ptr(cv) && (v_ptr(cv)->tt == T_FUNCTION || v_ptr(cv)->tt == T_NATIVE)) {
+          *out = bind_method(vm, obj, cv);
+          return true;
+        }
+        if (in->attrs) {
+          Value av;
+          if (dict_get(vm, in->attrs, v_ptrv(name), &av)) { *out = av; return true; }
+        }
+        *out = cv;
+        return true;
+      }
+      if (in->attrs) {
+        Value av;
+        if (dict_get(vm, in->attrs, v_ptrv(name), &av)) { *out = av; return true; }
+      }
+      Value ga = type_find_attr(vm, in->type, pyl_str_c(vm, "__getattr__"));
+      if (ga != VAL_UNDEF) {
+        Value gargs[2] = {obj, v_ptrv(name)};  // 未绑定函数：显式传 self
+        return try_call_swallows(vm, ga, gargs, 2, 1, ATTR, out);
+      }
+      return false;
+    }
+    if (o->tt == T_TYPE) {
+      Type* t = (Type*)o;
+      if (t->name && str_eq(name, pyl_str_c(vm, "__name__"))) { *out = v_ptrv(t->name); return true; }
+      Value cv = type_find_attr(vm, t, name);
+      if (cv == VAL_UNDEF) return false;
+      if (v_is_ptr(cv) && v_ptr(cv)->tt == T_WRAPPER) {
+        Wrapper* w = (Wrapper*)v_ptr(cv);
+        if (w->kind == W_CLASSMETHOD) { *out = bind_method(vm, obj, w->a); return true; }
+        if (w->kind == W_STATICMETHOD) { *out = w->a; return true; }
+        *out = cv;
+        return true;
+      }
+      *out = cv;
+      return true;
+    }
+    if (o->tt == T_MODULE) {
+      Module* m = (Module*)o;
+      return m->globals && dict_get(vm, m->globals, v_ptrv(name), out);
+    }
+  }
+  // 原生方法表（含非对象接收者：int/str/list... 的方法）
+  PrimKind k = prim_kind(vm, obj);
+  if (vm.method_tables[k]) {
+    Value mv;
+    if (dict_get(vm, vm.method_tables[k], v_ptrv(name), &mv)) {
+      *out = bind_method(vm, obj, mv);
+      return true;
+    }
+  }
+  return false;
+}
+
+bool pyl_trygetitem(VM& vm, Value obj, Value key, Value* out) {
+  if (!v_is_ptr(obj)) return false;
+  GCObject* o = v_ptr(obj);
+  int64_t idx;
+  switch (o->tt) {
+    case T_DICT:
+      return dict_get(vm, (Dict*)o, key, out);
+    case T_LIST: {
+      List* l = (List*)o;
+      if (!v_as_int64(vm, key, &idx)) return false;
+      if (idx < 0) idx += l->size;
+      if (idx < 0 || idx >= (int64_t)l->size) return false;
+      *out = l->items[idx];
+      return true;
+    }
+    case T_TUPLE: {
+      Tuple* t = (Tuple*)o;
+      if (!v_as_int64(vm, key, &idx)) return false;
+      if (idx < 0) idx += t->len;
+      if (idx < 0 || idx >= (int64_t)t->len) return false;
+      *out = t->items[idx];
+      return true;
+    }
+    case T_STR: {  // 码点索引
+      Str* s = (Str*)o;
+      if (!v_as_int64(vm, key, &idx)) return false;
+      uint32_t cplen = str_cplen(s);
+      if (idx < 0) idx += cplen;
+      if (idx < 0 || idx >= (int64_t)cplen) return false;
+      const char* p = s->data, * e = s->data + s->len;
+      int64_t i = 0;
+      while (p < e) {
+        uint32_t adv;
+        utf8_decode(p, e, &adv);
+        if (i == idx) { *out = v_ptrv(pyl_str_new(vm, p, adv, false)); return true; }
+        p += adv;
+        i++;
+      }
+      return false;
+    }
+    case T_RANGE: {
+      Range* r = (Range*)o;
+      if (!v_as_int64(vm, key, &idx)) return false;
+      uint64_t cnt = range_count(r);
+      if (idx < 0) idx += (int64_t)cnt;
+      if (idx < 0 || idx >= (int64_t)cnt) return false;
+      *out = pyl_int(vm, r->start + idx * r->step);
+      return true;
+    }
+    case T_INSTANCE: {
+      Instance* in = (Instance*)o;
+      Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__getitem__"));
+      if (f == VAL_UNDEF) return false;
+      static const ExcKind IDX[] = {EXC_KEY, EXC_INDEX};
+      Value gargs[2] = {obj, key};
+      return try_call_swallows(vm, f, gargs, 2, 2, IDX, out);
+    }
+    default:
+      return false;  // 不可下标（全吞语义：深链中的类型意外按缺失处理）
+  }
+}
+
 Value pyl_getattr(VM& vm, Value obj, Str* name) {
   // super 代理
   if (v_is_ptr(obj) && v_ptr(obj)->tt == T_SUPER)
@@ -831,8 +988,8 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       }
       Value ga = type_find_attr(vm, in->type, pyl_str_c(vm, "__getattr__"));
       if (ga != VAL_UNDEF) {
-        Value args[1] = {v_ptrv(name)};
-        return pyl_call(vm, ga, args, 1);
+        Value gargs[2] = {obj, v_ptrv(name)};  // 未绑定函数：显式传 self
+        return pyl_call(vm, ga, gargs, 2);
       }
 #ifdef PYL_VM_TRACE
       {
