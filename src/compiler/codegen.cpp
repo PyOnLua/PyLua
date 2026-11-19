@@ -371,6 +371,18 @@ struct Codegen {
         }
         return dst;
       }
+      case NK_SetE: {
+        int dst = fs->reg();
+        if (e->kids.size() > 250) { *fs->err = {e->line, "set literal too long"}; return 0; }
+        fs->emit(mk_iABC(OP_NEWSET, dst, 0, 0));
+        for (Node* el : e->kids) {
+          exp_to(fs, el, dst + 1);
+          if (err.msg.size()) return 0;
+          fs->emit(mk_iABC(OP_SET_INSERT, dst, dst + 1, 0));
+          fs->nregs = dst + 2;
+        }
+        return dst;
+      }
       case NK_Lambda:
       case NK_Def:
         return gen_def(fs, e, false);
@@ -929,6 +941,7 @@ struct Codegen {
     child.nregs = (int)child.locals.size();
     int acc = 0;
     if (is_dict) child.emit(mk_iABC(OP_NEWDICT, acc, 0, 0));
+    else if (e->setlike) child.emit(mk_iABC(OP_NEWSET, acc, 0, 0));
     else child.emit(mk_iABC(OP_NEWLIST, acc, 0, 0));
     compr_loops(&child, e, 0, acc);
     if (err.msg.size()) return 0;
@@ -967,6 +980,11 @@ struct Codegen {
         if (err.msg.size()) return;
         fs->emit(mk_iABC(OP_DICT_INSERT, acc, acc + 1, acc + 2));
         fs->nregs = acc + 3;
+      } else if (e->setlike) {  // set comp
+        int r = exp(fs, e->a);
+        if (err.msg.size()) return;
+        fs->emit(mk_iABC(OP_SET_INSERT, acc, r, 0));
+        fs->nregs = r + 1;
       } else {
         int r = exp(fs, e->a);
         if (err.msg.size()) return;

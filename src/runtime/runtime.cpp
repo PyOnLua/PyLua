@@ -66,6 +66,8 @@ static Value n_len(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value n_type(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
   if (v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_TYPE) return v_ptrv(vm.prim_types[PK_TYPE]);
+  if (v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_SET && ((Set*)v_ptr(ARG(0)))->frozen)
+    return v_ptrv(vm.frozenset_type);
   PrimKind k = pyl_prim_kind(vm, ARG(0));
   if (k == PK_NONE && v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_INSTANCE)
     return v_ptrv(((Instance*)v_ptr(ARG(0)))->type);
@@ -91,6 +93,8 @@ static bool is_subtype_of(VM& vm, Type* t, Type* base) {
 static bool isinstance_impl(VM& vm, Value obj, Value cls) {
   Type* t = nullptr;
   if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE) t = ((Instance*)v_ptr(obj))->type;
+  else if (v_is_ptr(obj) && v_ptr(obj)->tt == T_SET && ((Set*)v_ptr(obj))->frozen)
+    t = vm.frozenset_type;  // frozenset 不是 set 的实例（与 CPython 一致）
   else t = vm.prim_types[pyl_prim_kind(vm, obj)];
   if (!t) return false;
   if (v_is_ptr(cls) && v_ptr(cls)->tt == T_TYPE) return is_subtype_of(vm, t, (Type*)v_ptr(cls));
@@ -302,6 +306,9 @@ static Value n_callable(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!v_is_ptr(v)) return VAL_FALSE;
   switch (v_ptr(v)->tt) {
     case T_NATIVE: case T_FUNCTION: case T_BOUND: case T_TYPE: case T_WRAPPER:
+      // property 对象不可调用（precall 同判）；classmethod/staticmethod 包装可调用
+      if (v_ptr(v)->tt == T_WRAPPER && ((Wrapper*)v_ptr(v))->kind == W_PROPERTY)
+        return VAL_FALSE;
       return VAL_TRUE;
     case T_INSTANCE: {
       Instance* in = (Instance*)v_ptr(v);
@@ -309,6 +316,57 @@ static Value n_callable(VM& vm, uint32_t args_base, int nargs, Dict*) {
     }
     default: return VAL_FALSE;
   }
+}
+
+// ---------------- 装饰器三件套（脚本级 property/classmethod/staticmethod） ----------------
+static Value n_property(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  Value fget = nargs >= 1 ? ARG(0) : VAL_NONE;
+  Value fset = nargs >= 2 ? ARG(1) : VAL_NONE;
+  Wrapper* w = (Wrapper*)gc_alloc(vm, T_WRAPPER, sizeof(Wrapper));
+  w->kind = W_PROPERTY;
+  w->a = fget;
+  w->b = fset;
+  return v_ptrv(w);
+}
+static Value n_classmethod(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  Wrapper* w = (Wrapper*)gc_alloc(vm, T_WRAPPER, sizeof(Wrapper));
+  w->kind = W_CLASSMETHOD;
+  w->a = ARG(0);
+  w->b = VAL_NONE;
+  return v_ptrv(w);
+}
+static Value n_staticmethod(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  Wrapper* w = (Wrapper*)gc_alloc(vm, T_WRAPPER, sizeof(Wrapper));
+  w->kind = W_STATICMETHOD;
+  w->a = ARG(0);
+  w->b = VAL_NONE;
+  return v_ptrv(w);
+}
+// prop.setter/getter：经 bind_method 绑定（self=property Wrapper，实参=新访问器）
+// 返回**新** Wrapper（property 不可变，与 CPython 语义一致）
+static Value n_prop_setter(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 2);
+  Value self = ARG(0);
+  if (!(v_is_ptr(self) && v_ptr(self)->tt == T_WRAPPER && ((Wrapper*)v_ptr(self))->kind == W_PROPERTY))
+    pyl_error(vm, EXC_TYPE, "setter: expected property object");
+  Wrapper* nw = (Wrapper*)gc_alloc(vm, T_WRAPPER, sizeof(Wrapper));
+  nw->kind = W_PROPERTY;
+  nw->a = ((Wrapper*)v_ptr(self))->a;
+  nw->b = ARG(1);
+  return v_ptrv(nw);
+}
+static Value n_prop_getter(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 2);
+  Value self = ARG(0);
+  if (!(v_is_ptr(self) && v_ptr(self)->tt == T_WRAPPER && ((Wrapper*)v_ptr(self))->kind == W_PROPERTY))
+    pyl_error(vm, EXC_TYPE, "getter: expected property object");
+  Wrapper* nw = (Wrapper*)gc_alloc(vm, T_WRAPPER, sizeof(Wrapper));
+  nw->kind = W_PROPERTY;
+  nw->a = ARG(1);
+  nw->b = ((Wrapper*)v_ptr(self))->b;
+  return v_ptrv(nw);
 }
 
 static Value n_input(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -470,8 +528,10 @@ static Value n_unpack(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!v_as_int64(vm, ARG(1), &n) || n < 0 || n > 255)
     pyl_error(vm, EXC_TYPE, "invalid unpack count");
   List* l = pyl_new_list(vm);
+  uint32_t pin = gc_pin(vm, v_ptrv(l));
   Value it = pyl_getiter(vm, ARG(0)), out;
   while (pyl_iternext(vm, it, &out) && l->size <= (uint32_t)n + 1) list_push(vm, l, out);
+  gc_unpin(vm, pin);
   if ((int64_t)l->size != n) {
     if ((int64_t)l->size > n) pyl_error(vm, EXC_VALUE, "too many values to unpack (expected %lld)", (long long)n);
     pyl_error(vm, EXC_VALUE, "not enough values to unpack (expected %lld, got %u)", (long long)n, l->size);
@@ -506,8 +566,10 @@ static Value n_delglobal(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value n_sorted(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   NARGC(nargs, 1);
   List* l = pyl_new_list(vm);
+  uint32_t pin = gc_pin(vm, v_ptrv(l));  // 迭代源可为生成器：跨 resume 挂根
   Value it = pyl_getiter(vm, ARG(0)), out;
   while (pyl_iternext(vm, it, &out)) list_push(vm, l, out);
+  gc_unpin(vm, pin);
   Value sortm = pyl_getattr(vm, v_ptrv(l), pyl_str_c(vm, "sort"));
   pyl_call_kw(vm, sortm, nullptr, 0, kw);
   return v_ptrv(l);
@@ -515,8 +577,10 @@ static Value n_sorted(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 static Value n_reversed(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
   List* l = pyl_new_list(vm);
+  uint32_t pin = gc_pin(vm, v_ptrv(l));
   Value it = pyl_getiter(vm, ARG(0)), out;
   while (pyl_iternext(vm, it, &out)) list_push(vm, l, out);
+  gc_unpin(vm, pin);
   if (l->size > 1) {  // 空表 j=size-1 会无符号下溢
     for (uint32_t i = 0, j = l->size - 1; i < j; i++, j--) {
       Value t = l->items[i];
@@ -531,11 +595,13 @@ static Value n_enumerate(VM& vm, uint32_t args_base, int nargs, Dict*) {
   int64_t start = 0;
   if (nargs >= 2 && !v_as_int64(vm, ARG(1), &start)) start = 0;
   List* out = pyl_new_list(vm);
+  uint32_t pin = gc_pin(vm, v_ptrv(out));
   Value it = pyl_getiter(vm, ARG(0)), v;
   while (pyl_iternext(vm, it, &v)) {
     Value kv[2] = {pyl_int(vm, start++), v};
     list_push(vm, out, v_ptrv(pyl_new_tuple(vm, kv, 2)));
   }
+  gc_unpin(vm, pin);
   return v_ptrv(out);
 }
 static Value n_min(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -543,9 +609,14 @@ static Value n_min(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs == 1) {  // 单可迭代参数
     Value best = VAL_NONE, v;
     Value it = pyl_getiter(vm, ARG(0));
+    uint32_t pin_it = gc_pin(vm, it);
+    uint32_t pin_best = gc_pin(vm, VAL_NONE);
     if (!pyl_iternext(vm, it, &best)) pyl_error(vm, EXC_VALUE, "min() arg is an empty sequence");
+    vm.co->stack[pin_best] = best;
     while (pyl_iternext(vm, it, &v))
-      if (pyl_cmp(vm, v, best) < 0) best = v;
+      if (pyl_cmp(vm, v, best) < 0) { best = v; vm.co->stack[pin_best] = best; }
+    gc_unpin(vm, pin_best);
+    gc_unpin(vm, pin_it);
     return best;
   }
   Value best = ARG(0);
@@ -558,9 +629,14 @@ static Value n_max(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs == 1) {
     Value best = VAL_NONE, v;
     Value it = pyl_getiter(vm, ARG(0));
+    uint32_t pin_it = gc_pin(vm, it);
+    uint32_t pin_best = gc_pin(vm, VAL_NONE);
     if (!pyl_iternext(vm, it, &best)) pyl_error(vm, EXC_VALUE, "max() arg is an empty sequence");
+    vm.co->stack[pin_best] = best;
     while (pyl_iternext(vm, it, &v))
-      if (pyl_cmp(vm, v, best) > 0) best = v;
+      if (pyl_cmp(vm, v, best) > 0) { best = v; vm.co->stack[pin_best] = best; }
+    gc_unpin(vm, pin_best);
+    gc_unpin(vm, pin_it);
     return best;
   }
   Value best = ARG(0);
@@ -572,21 +648,32 @@ static Value n_sum(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
   Value acc = nargs >= 2 ? ARG(1) : pyl_int(vm, 0);
   Value it = pyl_getiter(vm, ARG(0)), v;
-  while (pyl_iternext(vm, it, &v)) acc = pyl_arith(vm, OP_ADD, acc, v);
+  uint32_t pin_it = gc_pin(vm, it);
+  uint32_t pin_acc = gc_pin(vm, acc);
+  while (pyl_iternext(vm, it, &v)) {
+    acc = pyl_arith(vm, OP_ADD, acc, v);
+    vm.co->stack[pin_acc] = acc;
+  }
+  gc_unpin(vm, pin_acc);
+  gc_unpin(vm, pin_it);
   return acc;
 }
 static Value n_any(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
   Value it = pyl_getiter(vm, ARG(0)), v;
+  uint32_t pin = gc_pin(vm, it);
   while (pyl_iternext(vm, it, &v))
-    if (pyl_truthy(vm, v)) return VAL_TRUE;
+    if (pyl_truthy(vm, v)) { gc_unpin(vm, pin); return VAL_TRUE; }
+  gc_unpin(vm, pin);
   return VAL_FALSE;
 }
 static Value n_all(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
   Value it = pyl_getiter(vm, ARG(0)), v;
+  uint32_t pin = gc_pin(vm, it);
   while (pyl_iternext(vm, it, &v))
-    if (!pyl_truthy(vm, v)) return VAL_FALSE;
+    if (!pyl_truthy(vm, v)) { gc_unpin(vm, pin); return VAL_FALSE; }
+  gc_unpin(vm, pin);
   return VAL_TRUE;
 }
 static Value n_zip(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -594,6 +681,8 @@ static Value n_zip(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Value* iters = (Value*)alloca(nargs * sizeof(Value));
   for (int i = 0; i < nargs; i++) iters[i] = pyl_getiter(vm, ARG(i));
   List* out = pyl_new_list(vm);
+  uint32_t pin_l = gc_pin(vm, v_ptrv(out));
+  uint32_t pin_i = gc_pin(vm, v_ptrv(pyl_new_tuple(vm, iters, (uint32_t)nargs)));  // 迭代器集挂根
   Value* vals = (Value*)alloca(nargs * sizeof(Value));
   while (true) {
     bool done = false;
@@ -603,6 +692,8 @@ static Value n_zip(VM& vm, uint32_t args_base, int nargs, Dict*) {
     if (done) break;
     list_push(vm, out, v_ptrv(pyl_new_tuple(vm, vals, (uint32_t)nargs)));
   }
+  gc_unpin(vm, pin_i);
+  gc_unpin(vm, pin_l);
   return v_ptrv(out);
 }
 
@@ -644,6 +735,55 @@ static Value n_super(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(sp);
 }
 
+// ---------------- open() / 文件构造 ----------------
+// open(path, mode='r')：mode 支持 r/w/a + 可选 b/+（'x' 暂不支持）；
+// encoding 参数接受 utf-8/None（字符串按字节透明存取，UTF-8 天然兼容）
+static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  NARGC(nargs, 1);
+  if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
+    pyl_error(vm, EXC_TYPE, "open() expects file path str");
+  Str* path = (Str*)v_ptr(ARG(0));
+  char mode_c[8] = "r";
+  if (nargs >= 2) {
+    if (!(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_STR))
+      pyl_error(vm, EXC_TYPE, "open() mode must be str");
+    Str* m = (Str*)v_ptr(ARG(1));
+    int has_r = 0, has_w = 0, has_a = 0, has_plus = 0, has_b = 0;
+    for (uint32_t i = 0; i < m->len; i++) {
+      switch (m->data[i]) {
+        case 'r': has_r = 1; break;
+        case 'w': has_w = 1; break;
+        case 'a': has_a = 1; break;
+        case '+': has_plus = 1; break;
+        case 'b': case 't': has_b |= (m->data[i] == 'b'); break;
+        default: pyl_error(vm, EXC_VALUE, "invalid mode: '%c'", m->data[i]);
+      }
+    }
+    if (has_r + has_w + has_a != 1)
+      pyl_error(vm, EXC_VALUE, "must have exactly one of create/read/write/append mode");
+    char* p = mode_c;
+    *p++ = has_r ? 'r' : has_w ? 'w' : 'a';
+    if (has_b) *p++ = 'b';
+    if (has_plus) *p++ = '+';
+    *p = 0;
+  }
+  if (kw) {  // encoding 仅接受 utf-8/None（字节透明，UTF-8 即默认）
+    Value enc;
+    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "encoding")), &enc) &&
+        v_is_ptr(enc) && v_ptr(enc)->tt == T_STR) {
+      Str* e = (Str*)v_ptr(enc);
+      if (!(str_eq(e, pyl_str_c(vm, "utf-8")) || str_eq(e, pyl_str_c(vm, "utf8"))))
+        pyl_error(vm, EXC_VALUE, "only 'utf-8' encoding is supported");
+    }
+  }
+  FILE* fp = fopen(path->data, mode_c);
+  if (!fp)
+    pyl_error(vm, EXC_IO, "cannot open '%s' (mode '%s')", path->data, mode_c);
+  bool writable = strchr(mode_c, 'w') != nullptr || strchr(mode_c, 'a') != nullptr ||
+                  strchr(mode_c, '+') != nullptr;
+  return v_ptrv(pyl_new_file(vm, fp, writable));
+}
+
 // ---------------- 注册 ----------------
 static Native* reg_native(VM& vm, const char* name, NativeFn fn) {
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
@@ -680,6 +820,12 @@ void rt_register_core(VM& vm) {
   reg_native(vm, "callable", n_callable);
   reg_native(vm, "input", n_input);
   reg_native(vm, "super", n_super);
+  reg_native(vm, "open", n_open);
+  reg_native(vm, "property", n_property);
+  reg_native(vm, "classmethod", n_classmethod);
+  reg_native(vm, "staticmethod", n_staticmethod);
+  reg_native(vm, "__prop_setter__", n_prop_setter);
+  reg_native(vm, "__prop_getter__", n_prop_getter);
   reg_native(vm, "__create_class__", n_create_class);
   reg_native(vm, "__exc_match__", n_exc_match);
   reg_native(vm, "__extend", n_extend);
@@ -741,6 +887,9 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->prim_types[PK_TYPE] = new_prim_type(*vm, "type", PK_TYPE);
   vm->prim_types[PK_MODULE] = new_prim_type(*vm, "module", PK_MODULE);
   vm->prim_types[PK_ITER] = new_prim_type(*vm, "iterator", PK_ITER);
+  vm->prim_types[PK_SET] = new_prim_type(*vm, "set", PK_SET);
+  vm->prim_types[PK_FILE] = new_prim_type(*vm, "file", PK_FILE);
+  vm->frozenset_type = new_prim_type(*vm, "frozenset", PK_SET);
   // bool <: int
   vm->prim_types[PK_BOOL] = new_prim_type_with_base(*vm, "bool", PK_BOOL, vm->prim_types[PK_INT]);
   // 基础类型作为可调用对象暴露到 builtins（list()/int()/str()...）
@@ -748,9 +897,11 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
     static const struct { PrimKind k; const char* name; } PT[] = {
       {PK_INT, "int"}, {PK_FLOAT, "float"}, {PK_STR, "str"}, {PK_BOOL, "bool"},
       {PK_LIST, "list"}, {PK_DICT, "dict"}, {PK_TUPLE, "tuple"}, {PK_RANGE, "range"},
+      {PK_SET, "set"},
     };
     for (auto& e : PT)
       dict_set(*vm, vm->builtins, v_ptrv(pyl_str_c(*vm, e.name)), v_ptrv(vm->prim_types[e.k]));
+    dict_set(*vm, vm->builtins, v_ptrv(pyl_str_c(*vm, "frozenset")), v_ptrv(vm->frozenset_type));
   }
   // 方法表（内容在各 methods/stdlib 文件填充）
   for (int k = 0; k < PK_MAX; k++) vm->method_tables[k] = pyl_new_dict(*vm);

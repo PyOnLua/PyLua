@@ -1,0 +1,113 @@
+# 080: 2026-11 代码审核修复回归
+# 覆盖：with 异常路径 / 多 mgr 逆序全调用 / 空容器反转 / slice(stop) /
+#       NaN 语义 / f-string !conv:spec / del global / C3 一致性 /
+#       生成器实参+kwargs / 八进制转义 / 负数进制格式化 / 字典迭代失效 / 长串切片
+
+class M:
+    def __init__(self, name, suppress):
+        self.name = name
+        self.suppress = suppress
+        self.log = []
+    def __enter__(self):
+        self.log.append('enter:' + self.name)
+        return self
+    def __exit__(self, exc):
+        self.log.append('exit:' + self.name + ':' + str(exc))
+        return self.suppress
+
+# --- with + 异常：__exit__ 收到异常对象，真值抑制 ---
+m1 = M('a', True)
+with m1:
+    raise ValueError('boom')
+print(m1.log)
+
+# --- 多 mgr：逆序全部调用，任一抑制即吞掉 ---
+o2 = M('o2', True)
+i2 = M('i2', False)
+with o2, i2:
+    raise KeyError('k')
+print(o2.log)
+print(i2.log)
+
+# --- 全部不抑制 → 原异常重抛 ---
+o3 = M('o3', False)
+try:
+    with o3:
+        raise ValueError('v')
+    print('BAD: suppressed')
+except ValueError as e:
+    print('reraised:', e)
+print(o3.log)
+
+# --- 空容器反转（原为无符号下溢段错误）---
+print(reversed([]))
+l0 = []
+l0.reverse()
+print('empty reverse ok', l0)
+print(''.join(reversed(['a', 'b', 'c'])))
+
+# --- slice(stop) / slice(start, stop) / slice(start, stop, step) ---
+t = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+print(t[slice(5)])
+print(t[slice(2, 8)])
+print(t[slice(0, 10, 3)])
+
+# --- NaN：float 域 / 自不等 / 有序比较全 False ---
+nan = float('nan')
+print(type(nan).__name__, nan != nan, nan < 1.5, nan > 1.5, nan <= nan, 1.5 < nan)
+import math
+print(type(math.sqrt(-1)).__name__)
+try:
+    [1, 'a', 2].sort()
+    print('BAD: no sort error')
+except TypeError:
+    print('sort mixed: TypeError')
+
+# --- f-string：!conv 在 :spec 之前 ---
+x = 3.14159
+print(f"{x!r:>14}")
+print(f"{x!a:>10}")
+
+# --- del 全局名：真删除，后续读为 NameError ---
+gv = 42
+del gv
+try:
+    print(gv)
+    print('BAD: still defined')
+except NameError:
+    print('NameError after del')
+
+# --- C3 线性化不一致应报 TypeError（原为静默截断 MRO）---
+class A2: pass
+class B2: pass
+class E2(A2, B2): pass
+class F2(B2, A2): pass
+try:
+    class G2(E2, F2): pass
+    print('BAD: no MRO error')
+except TypeError:
+    print('MRO TypeError')
+
+# --- 生成器表达式作实参 + 关键字参数（原被误 * 展开）---
+def f2(a, k=0):
+    return (list(a), k)
+print(f2((v * 2 for v in [1, 2, 3]), k=7))
+
+# --- 八进制转义 \0NN ---
+print(len('\070'), '\070' == chr(56))
+
+# --- 负数进制格式化 ---
+print(format(-5, 'b'), format(-255, 'x'), format(255, 'x'))
+
+# --- 字典迭代中插入新键立即失效 ---
+d = {'a': 1}
+try:
+    for kk in d:
+        d['b'] = 2
+    print('BAD: no iter error')
+except RuntimeError:
+    print('iter RuntimeError')
+
+# --- 长字符串切片（原 alloca 栈溢出）---
+s = 'ab' * 50000
+print(len(s[1:99999:3]))

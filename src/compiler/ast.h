@@ -16,7 +16,7 @@ enum NK : uint8_t {
   NK_Attribute,                            // a=obj; str=name
   NK_Subscript,                            // a=obj; b=index（可为 NK_Slice）
   NK_Slice,                                // a/b/c = lo/hi/st（可 null）
-  NK_TupleE, NK_ListE, NK_DictE,           // kids / kids / pairs(a=key,b=val)
+  NK_TupleE, NK_ListE, NK_DictE, NK_SetE,   // kids / kids / pairs(a=key,b=val) / kids
   NK_Lambda,                               // params 同 NK_Def；b=body(单表达式)
   NK_IfExp,                                // a=cond b=then c=else
   NK_Yield,                                // a=value(可null)
@@ -61,7 +61,8 @@ struct Node {
   std::vector<int> ops;      // Compare 运算符序列
   std::vector<FStrPart> fparts;  // NK_FStr 部件
   bool star = false, dstar = false;  // 调用 */** 或参数 */
-  bool paren_tuple = false;  // 显式括号 tuple（单元素 (x,)）
+  bool paren_tuple = false;  // 显式括号 tuple（单元素 (x,)）；NK_Comp 上复用为 dict comp 标志
+  bool setlike = false;      // NK_Comp：集合推导式标志
 };
 
 struct NodeArena {
