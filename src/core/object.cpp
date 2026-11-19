@@ -561,6 +561,8 @@ static PrimKind prim_kind(VM& vm, Value v) {
     case T_ITER: return PK_ITER;
     case T_SET: return PK_SET;
     case T_FILE: return PK_FILE;
+    case T_REGEX: return PK_REGEX;
+    case T_REMATCH: return PK_REMATCH;
     default: return PK_NONE;
   }
 }
@@ -607,6 +609,8 @@ const char* pyl_type_name(VM& vm, Value v) {
     case T_SLICE: return "slice";
     case T_SET: return ((Set*)o)->frozen ? "frozenset" : "set";
     case T_FILE: return "file";
+    case T_REGEX: return "re.Pattern";
+    case T_REMATCH: return "re.Match";
     default: return "object";
   }
 }

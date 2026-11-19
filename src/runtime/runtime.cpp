@@ -1012,7 +1012,8 @@ void vm_bootstrap(VM& vm) {
   rt_register_methods(vm);
   rt_register_stdlib(vm);
   rt_register_import(vm);
-  rt_run_prelude(vm);
+  rt_run_prelude(vm);       // 异常类层级（re.error 的基类在此建立）
+  rt_register_re(vm);       // re 模块
   rt_run_script_modules(vm);
 }
 

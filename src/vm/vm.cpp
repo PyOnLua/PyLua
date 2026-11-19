@@ -475,6 +475,13 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
               nargs, nargs == 1 ? "was" : "were");
 
   uint32_t np = nargs < params ? nargs : params;
+  // 快路径：实参恰等于位置形参，无默认/可变/仅关键字——实参已在槽位，零拷贝
+  if (nargs == params && !p->is_vararg && !p->has_kwargs && p->nkwonly == 0 &&
+      (!fn->defaults || fn->defaults->size == 0)) {
+    Value* base0 = co->stack + func_idx + 1;
+    for (uint32_t i = params; i < p->maxstack; i++) base0[i] = VAL_UNDEF;
+    return;
+  }
   uint32_t firstfree;
   if (p->is_vararg) {
     uint32_t extra = nargs > params ? nargs - params : 0;
@@ -695,10 +702,9 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw) {
     }
     case T_BOUND: {
       Bound* b = (Bound*)o;
-      for (uint32_t i = nargs; i >= 1; i--)
-        co->stack[func_idx + 1 + i] = co->stack[func_idx + i];
-      co->stack[func_idx + 1] = b->self;
-      co->stack[func_idx] = b->func;
+      memmove(vm.co->stack + func_idx + 2, vm.co->stack + func_idx + 1, nargs * sizeof(Value));
+      vm.co->stack[func_idx + 1] = b->self;
+      vm.co->stack[func_idx] = b->func;
       return precall(vm, func_idx, nargs + 1, kw);
     }
     case T_FUNCTION: {
@@ -1102,14 +1108,99 @@ enter_loop:;
     }
     VM_CASE(CALL) {
       uint32_t fi = (uint32_t)(base - vm.co->stack) + i_a(inst);  // 相对→绝对
-      chk_def(vm, vm.co->stack[fi]);
-      if (precall(vm, fi, i_b(inst) - 1, nullptr) == PRE_PY_FRAME) {
+      Value callee = vm.co->stack[fi];
+      chk_def(vm, callee);
+      uint32_t nargs = (uint32_t)i_b(inst) - 1;
+      // CALL 点单态 IC（kind=4）：key1=被调者（BOUND 记内层函数）指针，key2=形状。
+      // 命中校验 tt + 生成器标志（地址复用亦安全：路径行为由对象自身字段决定）
+      ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
+      if (ic->valid && ic->kind == 4 && v_is_ptr(callee)) {
+        GCObject* co_ = v_ptr(callee);
+        if (ic->key2 == 1 && co_->tt == T_FUNCTION) {
+          Function* fn = (Function*)co_;
+          if (!(fn->p->flags & PF_GENERATOR)) {
+            if (push_pyframe(vm, fi, fn, nargs, nullptr) == PRE_PY_FRAME) {
+              ci = vm.co->ci; base = ci->base; proto = ci->proto; pc = proto->code;
+              continue;
+            }
+            gc_check(vm);
+            VM_BREAK();
+          }
+        } else if (ic->key2 == 2 && co_->tt == T_NATIVE) {
+          stack_grow(vm, vm.co, fi + nargs + 2 + 64);
+          if (vm.co->stack_top < fi + nargs + 2) vm.co->stack_top = fi + nargs + 2;
+          Value r = ((Native*)co_)->fn(vm, fi + 1, (int)nargs, nullptr);
+          vm.co->stack[fi] = r;
+          gc_check(vm);
+          VM_BREAK();
+        } else if (co_->tt == T_BOUND) {
+          Bound* b = (Bound*)co_;
+          if (v_is_ptr(b->func) && (uintptr_t)v_ptr(b->func) == ic->key1) {
+            GCObject* f2 = v_ptr(b->func);
+            if (ic->key2 == 3 && f2->tt == T_FUNCTION &&
+                !(((Function*)f2)->p->flags & PF_GENERATOR)) {
+              stack_grow(vm, vm.co, fi + nargs + 3 + 64);
+              memmove(vm.co->stack + fi + 2, vm.co->stack + fi + 1, nargs * sizeof(Value));
+              vm.co->stack[fi + 1] = b->self;
+              vm.co->stack[fi] = b->func;
+              if (push_pyframe(vm, fi, (Function*)f2, nargs + 1, nullptr) == PRE_PY_FRAME) {
+                ci = vm.co->ci; base = ci->base; proto = ci->proto; pc = proto->code;
+                continue;
+              }
+              gc_check(vm);
+              VM_BREAK();
+            }
+            if (ic->key2 == 4 && f2->tt == T_NATIVE) {
+              stack_grow(vm, vm.co, fi + nargs + 3 + 64);
+              if (vm.co->stack_top < fi + nargs + 3) vm.co->stack_top = fi + nargs + 3;
+              memmove(vm.co->stack + fi + 2, vm.co->stack + fi + 1, nargs * sizeof(Value));
+              vm.co->stack[fi + 1] = b->self;
+              Value r = ((Native*)f2)->fn(vm, fi + 1, (int)nargs + 1, nullptr);
+              vm.co->stack[fi] = r;
+              gc_check(vm);
+              VM_BREAK();
+            }
+          }
+        }
+      }
+      // 慢路径：precall 全量分发，随后按形状回填缓存（多形/复杂形状不缓存）
+      if (precall(vm, fi, nargs, nullptr) == PRE_PY_FRAME) {
+        if (v_is_ptr(callee)) {
+          GCObject* co_ = v_ptr(callee);
+          if (co_->tt == T_FUNCTION && !(((Function*)co_)->p->flags & PF_GENERATOR)) {
+            ic->key1 = (uintptr_t)co_; ic->key2 = 1; ic->kind = 4; ic->valid = 1;
+          } else if (co_->tt == T_BOUND && v_is_ptr(((Bound*)co_)->func)) {
+            GCObject* f2 = v_ptr(((Bound*)co_)->func);
+            if (f2->tt == T_FUNCTION && !(((Function*)f2)->p->flags & PF_GENERATOR)) {
+              ic->key1 = (uintptr_t)f2; ic->key2 = 3; ic->kind = 4; ic->valid = 1;
+            } else if (f2->tt == T_NATIVE) {
+              ic->key1 = (uintptr_t)f2; ic->key2 = 4; ic->kind = 4; ic->valid = 1;
+            } else ic->valid = 0;
+          } else ic->valid = 0;
+        } else ic->valid = 0;
         ci = vm.co->ci;
         base = ci->base;
         proto = ci->proto;
         pc = proto->code;
         continue;
       }
+      if (v_is_ptr(callee)) {
+        GCObject* co_ = v_ptr(callee);
+        if (co_->tt == T_NATIVE) {
+          ic->key1 = (uintptr_t)co_; ic->key2 = 2; ic->kind = 4; ic->valid = 1;
+        } else if (co_->tt == T_BOUND && v_is_ptr(((Bound*)co_)->func) &&
+                   v_ptr(((Bound*)co_)->func)->tt == T_NATIVE) {
+          ic->key1 = (uintptr_t)v_ptr(((Bound*)co_)->func);
+          ic->key2 = 4; ic->kind = 4; ic->valid = 1;
+        } else if (co_->tt == T_BOUND && v_is_ptr(((Bound*)co_)->func) &&
+                   v_ptr(((Bound*)co_)->func)->tt == T_FUNCTION &&
+                   !(((Function*)v_ptr(((Bound*)co_)->func))->p->flags & PF_GENERATOR)) {
+          ic->key1 = (uintptr_t)v_ptr(((Bound*)co_)->func);
+          ic->key2 = 3; ic->kind = 4; ic->valid = 1;
+        } else if (co_->tt == T_FUNCTION && !(((Function*)co_)->p->flags & PF_GENERATOR)) {
+          ic->key1 = (uintptr_t)co_; ic->key2 = 1; ic->kind = 4; ic->valid = 1;
+        } else ic->valid = 0;
+      } else ic->valid = 0;
       gc_check(vm);
       VM_BREAK();
     }

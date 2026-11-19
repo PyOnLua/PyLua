@@ -1,0 +1,22 @@
+[('item', '42')] | <item> rest | True
+['1', '22', '333'] | a<1>b<22>c<333> | True
+['aa', 'aaa', 'aaa'] | a <aa> <aaa> <aaa>a | True
+['a', 'a', 'a'] | <a><a><a> | True
+['bcd', 'fgh'] | a<bcd>e<fgh> | True
+['cat'] | <cat> catalog concat | True
+['xx', '', 'x', ''] | <xx><>y<x><> | True
+['a'] | <a> cd | True
+['comment here'] | <comment here> | True
+[('192', '168', '1', '100')] | ip <192> end | True
+['Hello', 'World', 'F', 'O', 'O'] | <Hello> <World> <F><O><O> | True
+['abc', 'axc'] | <abc> a
+c <axc> | True
+['color', 'colour'] | <color> <colour> | True
+[('hello', 'world'), ('foo', 'bar')] | <hello> <foo> | True
+['a', '1', 'b', '2', 'c']
+['a', 'b', 'c', 'd']
+('12', '34')
+('a', None)
+A
+dog catalog concat.
+a\.b\*c

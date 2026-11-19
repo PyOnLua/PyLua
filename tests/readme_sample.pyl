@@ -1,0 +1,48 @@
+class Shape:
+    kind = 'shape'
+    def __init__(self, name):
+        self.name = name
+    def area(self):
+        return 0
+
+class Circle(Shape):
+    def __init__(self, r):
+        self.name = 'circle'
+        self.r = r
+    @property
+    def diameter(self):
+        return 2 * self.r
+    def area(self):
+        return 3 * self.r * self.r
+
+def fib(n):
+    return n if n < 2 else fib(n - 1) + fib(n - 2)
+
+print(Circle(2).area(), Circle(2).diameter)
+print([x * x for x in range(5)])
+print({x % 3 for x in range(6)})
+print(f'{3.14159:.2f} {255:x}', '%s=%d' % ('x', 42))
+
+a, *rest = [1, 2, 3, 4]
+print(a, rest)
+nums = [3, 1, 2]
+nums[0:2] = [9, 9]
+print(nums)
+
+import itertools, functools
+print(sum(itertools.takewhile(lambda x: x < 5, itertools.count())))
+print(functools.reduce(lambda a, b: a + b, nums, 0))
+
+with open('__readme_demo.tmp', 'w') as f:
+    f.write('hello\n')
+print(open('__readme_demo.tmp').readline().strip())
+import os
+os.remove('__readme_demo.tmp')
+
+try:
+    1 / 0
+except ZeroDivisionError as e:
+    print('caught:', e)
+
+g = (x * x for x in range(4))
+print(sum(g))
