@@ -139,6 +139,84 @@ static Value n_co_alive(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return ((Coroutine*)v_ptr(v))->status != CO_DEAD ? VAL_TRUE : VAL_FALSE;
 }
 
+// ---------------- async socket 底座 natives（v0.9：core/aio.cpp 桥）----------------
+static Value aio_socket(VM& vm, uint32_t, int, Dict*) {
+  return pyl_int(vm, pyl_aio_socket());
+}
+static Value aio_listen(VM& vm, uint32_t ab, int nargs, Dict*) {
+  (void)nargs;
+  int64_t p;
+  if (!v_as_int64(vm, vm.co->stack[ab], &p)) pyl_error(vm, EXC_TYPE, "port must be int");
+  return pyl_int(vm, pyl_aio_listen((int)p));
+}
+static Value aio_port(VM& vm, uint32_t ab, int nargs, Dict*) {
+  (void)nargs;
+  int64_t fd;
+  if (!v_as_int64(vm, vm.co->stack[ab], &fd)) pyl_error(vm, EXC_TYPE, "fd must be int");
+  return pyl_int(vm, pyl_aio_local_port((int)fd));
+}
+static Value aio_connect(VM& vm, uint32_t ab, int nargs, Dict*) {
+  (void)nargs;
+  int64_t fd, port;
+  if (!v_as_int64(vm, vm.co->stack[ab], &fd) ||
+      !v_as_int64(vm, vm.co->stack[ab + 2], &port))
+    pyl_error(vm, EXC_TYPE, "connect expects (fd, str, port)");
+  Str* host = pyl_strvalue(vm, vm.co->stack[ab + 1]);
+  int tok = pyl_aio_connect((int)fd, host->data, (int)port);
+  if (tok < 0) pyl_error(vm, EXC_IO, "cannot start connect");
+  return pyl_int(vm, tok);
+}
+static Value aio_recv(VM& vm, uint32_t ab, int nargs, Dict*) {
+  (void)nargs;
+  int64_t fd, n;
+  if (!v_as_int64(vm, vm.co->stack[ab], &fd) ||
+      !v_as_int64(vm, vm.co->stack[ab + 1], &n))
+    pyl_error(vm, EXC_TYPE, "recv expects (fd, int)");
+  int tok = pyl_aio_recv((int)fd, (int)n);
+  if (tok < 0) pyl_error(vm, EXC_IO, "cannot start recv");
+  return pyl_int(vm, tok);
+}
+static Value aio_send(VM& vm, uint32_t ab, int nargs, Dict*) {
+  (void)nargs;
+  int64_t fd;
+  if (!v_as_int64(vm, vm.co->stack[ab], &fd))
+    pyl_error(vm, EXC_TYPE, "send expects (fd, str)");
+  Str* d = pyl_strvalue(vm, vm.co->stack[ab + 1]);
+  int tok = pyl_aio_send((int)fd, d->data, d->len);
+  if (tok < 0) pyl_error(vm, EXC_IO, "cannot start send");
+  return pyl_int(vm, tok);
+}
+static Value aio_accept(VM& vm, uint32_t ab, int nargs, Dict*) {
+  (void)nargs;
+  int64_t fd;
+  if (!v_as_int64(vm, vm.co->stack[ab], &fd))
+    pyl_error(vm, EXC_TYPE, "accept expects fd");
+  int tok = pyl_aio_accept((int)fd);
+  if (tok < 0) pyl_error(vm, EXC_IO, "cannot start accept");
+  return pyl_int(vm, tok);
+}
+static Value aio_close(VM& vm, uint32_t ab, int nargs, Dict*) {
+  (void)nargs;
+  int64_t fd;
+  if (!v_as_int64(vm, vm.co->stack[ab], &fd))
+    pyl_error(vm, EXC_TYPE, "close expects fd");
+  pyl_aio_close((int)fd);
+  return VAL_NONE;
+}
+static Value aio_pending(VM& vm, uint32_t, int, Dict*) {
+  return pyl_int(vm, (int64_t)pyl_aio_pending());
+}
+static Value aio_poll_take(VM& vm, uint32_t ab, int nargs, Dict*) {
+  (void)nargs;
+  int64_t t;
+  if (!v_as_int64(vm, vm.co->stack[ab], &t)) pyl_error(vm, EXC_TYPE, "timeout must be int");
+  List* out = pyl_new_list(vm);
+  uint32_t pin = gc_pin(vm, v_ptrv(out));
+  pyl_aio_poll_take(vm, (int)t, out);
+  gc_unpin(vm, pin);
+  return v_ptrv(out);
+}
+
 static Value n_issubclass(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 2);
   Value a = ARG(0), b = ARG(1);
@@ -146,6 +224,7 @@ static Value n_issubclass(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_error(vm, EXC_TYPE, "issubclass() args must be classes");
   return is_subtype_of(vm, (Type*)v_ptr(a), (Type*)v_ptr(b)) ? VAL_TRUE : VAL_FALSE;
 }
+
 
 // ---------------- match/case 支撑 natives（v0.4；compiler/codegen.cpp gen_pattern 消费）----------------
 // 序列模式：list/tuple 且 nmin ≤ len ≤ (nmax<0 ? ∞ : nmax) → 原序列 | None
@@ -1012,6 +1091,16 @@ void rt_register_core(VM& vm) {
   reg_native(vm, "__match_posattr", mn_match_posattr);  // match 位置类模式（v0.7）
   reg_native(vm, "__await_iter", n_await_iter);  // await 目标归一（v0.8）
   reg_native(vm, "__co_alive", n_co_alive);      // send 三态判定（v0.8）
+  reg_native(vm, "__net_socket", aio_socket);    // async socket 底座（v0.9，aio.cpp）
+  reg_native(vm, "__net_listen", aio_listen);
+  reg_native(vm, "__net_port", aio_port);
+  reg_native(vm, "__net_connect", aio_connect);
+  reg_native(vm, "__net_recv", aio_recv);
+  reg_native(vm, "__net_send", aio_send);
+  reg_native(vm, "__net_accept", aio_accept);
+  reg_native(vm, "__net_close", aio_close);
+  reg_native(vm, "__aio_pending", aio_pending);
+  reg_native(vm, "__aio_poll_take", aio_poll_take);
   reg_native(vm, "__match_star", mn_match_star);
   reg_native(vm, "issubclass", n_issubclass);
   reg_native(vm, "getattr", n_getattr);

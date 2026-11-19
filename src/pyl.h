@@ -473,6 +473,19 @@ bool pyl_serialize(VM& vm, Proto* p, const char* path, bool plain = false, bool 
 Proto* pyl_deserialize(VM& vm, const char* path);
 
 // 运行时内置注册（runtime/）
+// 异步 socket 底座（core/aio.cpp，v0.9）：平台最优后端（Win=IOCP / Linux,Android=epoll /
+// macOS,iOS,BSD=kqueue / 其余 POSIX=select）；完成事件统一 {token,status,payload}
+int    pyl_aio_socket();
+int    pyl_aio_listen(int port);              // 仅环回监听（安全默认）；-1 失败
+int    pyl_aio_local_port(int fd);
+int    pyl_aio_connect(int fd, const char* host, int port);  // → token；-1 失败
+int    pyl_aio_recv(int fd, int maxlen);                      // → token
+int    pyl_aio_send(int fd, const char* data, uint32_t len); // → token
+int    pyl_aio_accept(int lfd);                               // → token
+void   pyl_aio_close(int fd);
+size_t pyl_aio_pending();
+void   pyl_aio_poll_take(VM& vm, int timeout_ms, List* out);  // poll+取事件（tuple 列表）
+
 void rt_register_core(VM& vm);
 void rt_register_methods(VM& vm);
 void rt_register_stdlib(VM& vm);

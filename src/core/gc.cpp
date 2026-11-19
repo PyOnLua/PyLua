@@ -475,11 +475,62 @@ void gc_debug_validate(VM& vm) {
         if (!bad && v_is_ptr(d->entries[i].v)) bad = !in_list(v_ptr(d->entries[i].v));
       }
       why = "dict entry dangling";
+    } else if (o->tt == T_LIST || o->tt == T_TUPLE) {
+      // 法证版：T_LIST(items 指针) / T_TUPLE(内联 items)；报 bad 项原始值 + payload 头
+      List* l = (List*)o;
+      Tuple* tp = (Tuple*)o;
+      Value* items = (o->tt == T_LIST) ? l->items : tp->items;
+      uint32_t n = (o->tt == T_LIST) ? l->size : tp->len;
+      int first_bad = -1;
+      for (uint32_t i = 0; i < n; i++)
+        if (v_is_ptr(items[i]) && !in_list(v_ptr(items[i]))) { first_bad = (int)i; break; }
+      bad = first_bad >= 0;
+      why = (o->tt == T_LIST) ? "list->items dangling" : "tuple->items dangling";
+      if (bad) {
+        int tn2 = snprintf(tb, sizeof(tb),
+            "[gc]   %s detail: o=%p marked=%u items=%p size=%u cap=%u bad_idx=%d\n",
+            (o->tt == T_LIST) ? "list" : "tuple", (void*)o, (unsigned)(o->marked & 0x3f),
+            (void*)items, n, (o->tt == T_LIST) ? l->cap : tp->len, first_bad);
+        if (tn2 > 0) _write(2, tb, (unsigned)tn2);
+        uint32_t lo = (uint32_t)(first_bad > 0 ? first_bad - 1 : 0);
+        for (uint32_t i = lo; i < n && i < (uint32_t)first_bad + 3; i++) {
+          Value v = items[i];
+          int tn3 = snprintf(tb, sizeof(tb), "[gc]     item[%u] = 0x%016llx tag=%04x",
+                             i, (unsigned long long)v, (unsigned)((v >> 48) & 0xffff));
+          if (tn3 > 0) _write(2, tb, (unsigned)tn3);
+          if (v_is_ptr(v)) {  // payload 头 16 字节（next/size/tt/marked + 后 8 字节）
+            unsigned char* pb = (unsigned char*)v_ptr(v);
+            int tn4 = snprintf(tb, sizeof(tb),
+                " payload=%p head=%02x%02x%02x%02x%02x%02x%02x%02x %02x%02x%02x%02x%02x%02x%02x%02x\n",
+                (void*)pb, pb[0],pb[1],pb[2],pb[3],pb[4],pb[5],pb[6],pb[7],
+                pb[8],pb[9],pb[10],pb[11],pb[12],pb[13],pb[14],pb[15]);
+            if (tn4 > 0) _write(2, tb, (unsigned)tn4);
+          } else {
+            _write(2, "\n", 1);
+          }
+        }
+      }
     }
     if (bad) {
       int tn = snprintf(tb, sizeof(tb), "[gc] VALIDATE FAIL: tt=%u o=%p %s\n",
                         (unsigned)o->tt, (void*)o, why);
       if (tn > 0) _write(2, tb, (unsigned)tn);
+      // 写坏时刻执行位置：当前帧函数名 + pc 指针 + 指令偏移
+      if (vm.co && vm.co->ci) {
+        CallInfo* ci = vm.co->ci;
+        const char* fname = "?";
+        uint32_t pc_off = 0;
+        if (ci->func && v_is_ptr(*ci->func) && v_ptr(*ci->func)->tt == T_FUNCTION) {
+          Proto* p = ((Function*)v_ptr(*ci->func))->p;
+          if (p && p->name) fname = p->name->data;
+          if (p && p->code && vm.co->pc >= p->code) {
+            pc_off = (uint32_t)(vm.co->pc - p->code);
+            if (pc_off > p->ncode) pc_off = p->ncode;
+          }
+        }
+        int tn5 = snprintf(tb, sizeof(tb), "[gc]   at fn=%s pc#%u\n", fname, pc_off);
+        if (tn5 > 0) _write(2, tb, (unsigned)tn5);
+      }
       return;
     }
   }

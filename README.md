@@ -1,6 +1,6 @@
 # PyOnLua / PyLua
 
-**语法像 Python、内核像 Lua 的轻量脚本语言**——Lua 5.5 风格的寄存器虚拟机，承载一套精简的 Python 语义。C++20 实现（`-fno-exceptions -fno-rtti`），单库 + CLI；第三方依赖（均 vendored SHA256 锁定）：yyjson 0.13.0（json 底座）、libuv 1.53.0（事件循环底座）。
+**语法像 Python、内核像 Lua 的轻量脚本语言**——Lua 5.5 风格的寄存器虚拟机，承载一套精简的 Python 语义。C++20 实现（`-fno-exceptions -fno-rtti`），单库 + CLI；唯一第三方依赖：yyjson 0.13.0（json 底座，vendored SHA256 锁定）。
 
 > 📖 **[使用说明](docs/使用说明.md)**（构建/CLI/REPL/import/标准库/FAQ）　|　[语言规范](docs/语言规范.md)　|　[实施报告](docs/实施报告.md)　|　[已知问题](docs/已知问题.md)
 
@@ -96,12 +96,12 @@ print(sum(g))                                # 14
 | `benchmarks/` | 基准脚本 |
 | `docs/` | 技术方案、编码规范、语言规范、已知问题 |
 
-## 状态（v0.8，2026-11-19）
+## 状态（v0.9，2026-11-20）
 
-- 一致性套件 **34/34**（含 GC stress 门禁；110/150/165/175/182/190/195/205/210/215/220/230 号期望由 CPython 生成或对拍），C++ 单测 122/122
-- 基准（best-of，vs CPython 3.12）：fib(32) **0.68×** · 方法+属性 **1.63×**（inline slots）· 字符串+dict **~1×** · 纯算术循环 **~1.4×** · **re 扫描 1.36×（反超）**
-- v0.8 新增：**async/await + asyncio 核心**（脚本实现无 I/O，**13 项与 CPython asyncio 同脚本逐行一致**；libuv I/O 段后置，桥契约"一切返回 Future"已冻结）
-- v0.7：语言核心补全（`:=`/相对导入/`f"{x=}"`/嵌套星号/match 位置类模式/bigint 位运算）+ re 条件组 + libuv 1.53.0 底座；v0.6：属性 inline slots（19×→1.63×）+ serialize + re POSIX；v0.5.1：json=yyjson；v0.5：任意精度整数；v0.4：match/case、诊断升级、`--strip`、toml/csv/hashutil 脚本库
+- 一致性套件 **34/34**（非 stress；110/150/165/175/182/190/195/205/210/215/220/230 号期望由 CPython 生成或对拍），C++ 单测 122/122
+- ⚠️ 已知缺陷：GC stress 偶发 T_LIST 悬挂（~1–3%，toml+csv 组合；常规模式不受影响；定位数据与复现脚本见 [已知问题](docs/已知问题.md)）
+- v0.9 新增：**async socket 底座**（路径 A：Windows=**IOCP** / Linux,Android=epoll / macOS,iOS,BSD=kqueue；`asyncio.open_connection/sock_recv/sock_sendall/sock_accept/start_server`——独立与内嵌同源，无需宿主提供）
+- v0.8.1：asyncio 对齐 CPython 3.12 结构（无栈协程模型）；v0.8：async/await + asyncio 核心（CPython 对拍 13 项逐行一致）；v0.7：语言核心补全（`:=`/相对导入/嵌套星号/match 位置类模式/bigint 位运算）+ re 条件组；v0.6：属性 inline slots（19×→1.63×）+ serialize + re POSIX；v0.5.1：json=yyjson；v0.5：任意精度整数；v0.4：match/case、诊断升级、`--strip`、toml/csv/hashutil 脚本库
 - v0.3.6 新增：**管道操作符 `|>`**（`x |> f(args)` ⟺ `f(x, args...)`，流式数据清洗，PyLua 扩展）
 - v0.3.5 新增：**全吞可选链 `??.`**（缺键/缺属性亦得 None，吞窗口只在查找步）、**可选调用 `f?.(args)`**、`getattr` 三参标准形式
 - v0.3.4 新增：**空值安全操作符**（`?.` 可选链三形态 + `??` 空值合并，PyLua 扩展）

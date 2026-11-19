@@ -1,0 +1,66 @@
+# 235: asyncio async socket（v0.9 平台最优后端：Win=IOCP / Linux,Android=epoll /
+# macOS,iOS,BSD=kqueue / 其余 select）——Windows IOCP 实测；期望手冻
+#（自环 listener/connect/send/recv/EOF，内容确定性；CPython 语义等价对照见注释）
+import asyncio
+
+async def main():
+    # 服务端：环回监听（端口自动分配）
+    lfd, port = asyncio.start_server(0)
+    # 客户端连接（与 accept 并发）
+    ct = asyncio.create_task(asyncio.open_connection('127.0.0.1', port))
+    afd = await asyncio.sock_accept(lfd)
+    cfd = await ct
+    # 双向回显
+    await asyncio.sock_sendall(cfd, 'ping')
+    d = await asyncio.sock_recv(afd, 100)
+    await asyncio.sock_sendall(afd, 'pong-' + d)
+    r = await asyncio.sock_recv(cfd, 100)
+    # EOF 路径：关服务端后客户端 recv → ''
+    asyncio.sock_close(afd)
+    asyncio.sock_close(lfd)
+    eof = await asyncio.sock_recv(cfd, 100)
+    asyncio.sock_close(cfd)
+    return r + '|' + str(eof == '')
+
+print(asyncio.run(main()))
+
+# 并发多连接回显（IO 多路复用交接）
+async def echo_once(lfd, msg):
+    ct = asyncio.create_task(asyncio.open_connection('127.0.0.1', lfd[1]))
+    afd = await asyncio.sock_accept(lfd[0])
+    cfd = await ct
+    await asyncio.sock_sendall(cfd, msg)
+    d = await asyncio.sock_recv(afd, 100)
+    await asyncio.sock_sendall(afd, d.upper())
+    r = await asyncio.sock_recv(cfd, 100)
+    asyncio.sock_close(afd)
+    asyncio.sock_close(cfd)
+    return r
+
+async def main2():
+    srv = asyncio.start_server(0)
+    rs = await asyncio.gather(echo_once(srv, 'one'), echo_once(srv, 'two'),
+                              echo_once(srv, 'three'))
+    asyncio.sock_close(srv[0])
+    return rs
+print(asyncio.run(main2()))
+
+# 发送大块（分块推进：IOCP 全量重叠 / POSIX 残余 watch）
+async def main3():
+    srv = asyncio.start_server(0)
+    ct = asyncio.create_task(asyncio.open_connection('127.0.0.1', srv[1]))
+    afd = await asyncio.sock_accept(srv[0])
+    cfd = await ct
+    big = 'x' * 200000
+    await asyncio.sock_sendall(cfd, big)
+    got = ''
+    while len(got) < len(big):
+        chunk = await asyncio.sock_recv(afd, 65536)
+        if chunk == '':
+            break
+        got = got + chunk
+    await asyncio.sock_sendall(afd, 'len:' + str(len(got)))
+    r = await asyncio.sock_recv(cfd, 100)
+    asyncio.sock_close(afd); asyncio.sock_close(cfd); asyncio.sock_close(srv[0])
+    return r
+print(asyncio.run(main3()))

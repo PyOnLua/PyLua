@@ -12,7 +12,6 @@
 #include <vector>
 #include <algorithm>
 #include <filesystem>
-#include "uv.h"  // third_party/libuv（v1.53.0；事件循环底座——uv 模块 + 后续异步能力预留）
 
 #ifdef _WIN32
 #include <windows.h>
@@ -433,29 +432,7 @@ static Value js_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return r;
 }
 
-// ---------------- uv（libuv 1.53.0 桥——最小面；v0.7）----------------
-// 事件循环底座引入（vendored 见 third_party/libuv/）。当前仅暴露版本信息与
-// 默认循环的基础查询：后续 async/定时器/网络能力在此之上扩展（D7 单线程不变，
-// loop 仅宿主侧驱动）。
-static Value uv_version(VM& vm, uint32_t, int, Dict*) {
-  const char* v = uv_version_string();
-  return v_ptrv(pyl_str_new(vm, v, (uint32_t)strlen(v), false));
-}
-static Value uv_version_int(VM& vm, uint32_t, int, Dict*) {
-  return pyl_int(vm, (int64_t)::uv_version());  // :: 限定——避免与本函数同名遮蔽
-}
-static Value uv_backend_fd(VM& vm, uint32_t, int, Dict*) {
-  (void)vm;
-  return pyl_int(vm, (int64_t)uv_backend_fd(uv_default_loop()));
-}
-static Value uv_now(VM& vm, uint32_t, int, Dict*) {
-  (void)vm;
-  return pyl_int(vm, (int64_t)uv_now(uv_default_loop()));  // 毫秒（单调时钟）
-}
-static Value uv_loop_alive_q(VM& vm, uint32_t, int, Dict*) {
-  (void)vm;
-  return uv_loop_alive(uv_default_loop()) ? VAL_TRUE : VAL_FALSE;
-}
+// （uv 模块：libuv 曾于 v0.7 引入、v0.8.1 移除——asyncio 为纯脚本无栈实现）
 
 // ---------------- gc 模块 ----------------
 
@@ -816,13 +793,6 @@ void rt_register_stdlib(VM& vm) {
   Module* json = new_module(vm, "json");
   mod_fn(vm, json, "dumps", js_dumps);
   mod_fn(vm, json, "loads", js_loads);
-
-  Module* uvm = new_module(vm, "uv");  // libuv 1.53.0 桥（v0.7）
-  mod_fn(vm, uvm, "version", uv_version);
-  mod_fn(vm, uvm, "version_int", uv_version_int);
-  mod_fn(vm, uvm, "backend_fd", uv_backend_fd);
-  mod_fn(vm, uvm, "now", uv_now);
-  mod_fn(vm, uvm, "loop_alive", uv_loop_alive_q);
 
   Module* gcm = new_module(vm, "gc");
   mod_fn(vm, gcm, "collect", gc_collect);
