@@ -31,19 +31,33 @@ class Circle(Shape):
     def __init__(self, r):
         self.name = 'circle'
         self.r = r
+    @property
+    def diameter(self):
+        return 2 * self.r
     def area(self):
         return 3 * self.r * self.r
 
 def fib(n):
     return n if n < 2 else fib(n - 1) + fib(n - 2)
 
-print(Circle(2).area(), fib(25))        # 12 75025
-print([x * x for x in range(5)])        # [0, 1, 4, 9, 16]
-print(f'{3.14159:.2f} {255:x}')         # 3.14 ff
+print(Circle(2).area(), Circle(2).diameter)  # 12 4
+print([x * x for x in range(5)])             # [0, 1, 4, 9, 16]
+print({x % 3 for x in range(6)})             # {0, 1, 2}
+print(f'{3.14159:.2f} {255:x}', '%s=%d' % ('x', 42))
 
-import json, math
-print(json.dumps({'a': [1, None, True]}))  # {"a":[1,null,true]}
-print(math.sqrt(16))                       # 4.0
+a, *rest = [1, 2, 3, 4]                      # 星号解包
+nums = [3, 1, 2]
+nums[0:2] = [9, 9]                           # 切片赋值
+
+import itertools, functools                  # 脚本标准库
+print(sum(itertools.takewhile(lambda x: x < 5, itertools.count())))
+print(functools.reduce(lambda a, b: a + b, nums, 0))
+
+with open('demo.txt', 'w') as f:             # 文件 I/O
+    f.write('hello\n')
+print(open('demo.txt').readline().strip())
+import os
+os.remove('demo.txt')
 
 try:
     1 / 0
@@ -51,7 +65,7 @@ except ZeroDivisionError as e:
     print('caught:', e)
 
 g = (x * x for x in range(4))
-print(sum(g))                             # 14
+print(sum(g))                                # 14
 ```
 
 ## 架构（详见 [技术方案.md](技术方案.md)）
@@ -63,10 +77,11 @@ print(sum(g))                             # 14
 ```
 
 - **值表示**：NaN-Boxing 64 位（int48 / double / 指针 / 单例），±2^47 整数零装箱
-- **GC**：三色标记-清除（STW；分代/增量列入后续优化），字符串驻留池
-- **指令集**：`op(7) A(8) k(1) B(8) C(8)`，Lua 5.4 同型；约 60 条指令
-- **对象模型**：C3 多继承、魔术方法子集、@property/@classmethod/@staticmethod、f-string、推导式、生成器/协程
-- **标准库**：math / time / random / sys / os(最小) / json / gc；import 跨文件模块
+- **GC**：三色标记-清除 + 分代（minor/记忆集/OLD 晋升），字符串驻留池；`PYLUA_GC_STRESS=1` 压测模式
+- **指令集**：`op(7) A(8) k(1) B(8) C(8)`，Lua 5.4 同型；63 条指令
+- **对象模型**：C3 多继承、魔术方法子集（比较全序推导/`__eq__` 反射）、@property/@classmethod/@staticmethod、f-string、四种推导式、生成器/协程、`yield from`、仅关键字参数、星号解包、切片赋值
+- **字节码分发**：`pyluac -o` 输出 **XTEA 加密 .plc**（防提取/防篡改；`--plain` 出调试明文）
+- **标准库**：math / time / random / sys / os / json / gc + itertools / functools / collections（脚本实现）+ 文件 I/O（`open`/`with`/行迭代）
 
 ## 目录
 
@@ -81,9 +96,13 @@ print(sum(g))                             # 14
 | `benchmarks/` | 基准脚本 |
 | `docs/` | 技术方案、编码规范、语言规范、已知问题 |
 
-## 状态（v0.2，2026-11-19）
+## 状态（v0.3.1，2026-11-19）
 
-- 一致性套件 7/7，C++ 单测 120/120，stress GC 全套件通过
-- 基准（best-of-3，vs CPython 3.12）：fib(32) **0.64×** · 方法+属性 **0.39×** · 字符串+dict **0.23×** · 纯算术循环 **1.2×（反超）**
-- v0.2 新增：GC 压测缺陷修复 + 分代 GC 恢复、GETFIELD/GETGLOBAL 内联缓存、`super()`、`.plc` 字节码序列化（`pyluac -o` / `pylua x.plc`）、生成器 `throw()/close()` GeneratorExit 语义、**C++ 宿主绑定层**（`src/host/pylua_api.h`，pybind11 式）
+- 一致性套件 11/11（含 GC stress 门禁；110 号期望由 CPython 生成），C++ 单测 122/122
+- 基准（best-of，vs CPython 3.12）：fib(32) **0.68×** · 方法+属性 **~19×** · 字符串+dict **~1×** · 纯算术循环 **~1.4×** · **re 扫描 1.36×（反超）**
+- v0.3.1 新增：**re 正则模块**（自研回溯引擎，输出与 CPython 逐行对拍一致）、CALL 点单态 IC + bind_args 快路径（fib +5%）
+- v0.3 新增：**M6 加密字节码**（.plc v3，XTEA + 盐 + 防篡改）、仅关键字参数、星号解包、`yield from`、切片赋值/删除、`str %`、比较 dunder 补全、点分导入与 `import *`、itertools/functools/collections、宿主 `try_call`
+- v0.2.2 新增：`open()` 文件 I/O、set/frozenset、str 方法批（23 个）、脚本级装饰器（`@property`/`@classmethod`/`@staticmethod`）
+- v0.2.1：全量代码审核，修复 26 项缺陷（NaN-boxing 根缺陷、with 异常路径、跨协程 upvalue 等）
+- v0.2：分代 GC 恢复、内联缓存、`super()`、`.plc` 序列化、生成器完整语义、C++ 宿主绑定层（`src/host/pylua_api.h`）
 - 已知限制见 [docs/已知问题.md](docs/已知问题.md)

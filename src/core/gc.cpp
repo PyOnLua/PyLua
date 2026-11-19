@@ -10,6 +10,7 @@
 
 namespace pyl {
 void gc_debug_validate(VM& vm);  // 压测调试：堆引用完整性检查
+void re_free_prog(void* prog);   // regex.cpp：释放编译产物
 }
 
 namespace pyl {
@@ -133,6 +134,13 @@ static void traverse_obj(VM& vm, GCObject* o, bool minor_skip_old) {
     }
     case T_ITER: gc_mark_value(vm, ((Iter*)o)->src); break;
     case T_SET: gc_mark_value(vm, v_ptrv(((Set*)o)->items)); break;
+    case T_REGEX: gc_mark_value(vm, v_ptrv(((Regex*)o)->pattern)); break;
+    case T_REMATCH: {
+      ReMatch* m = (ReMatch*)o;
+      gc_mark_value(vm, v_ptrv(m->subject));
+      gc_mark_value(vm, v_ptrv(m->re));
+      break;
+    }
     case T_SUPER: {
       Super* sp = (Super*)o;
       gc_mark_value(vm, v_ptrv(sp->cls));
@@ -555,6 +563,9 @@ void gc_free_payload(VM& vm, GCObject* o) {
         fclose(((File*)o)->fp);
         ((File*)o)->fp = nullptr;
       }
+      break;
+    case T_REGEX:
+      re_free_prog(((Regex*)o)->prog);  // C++ 编译产物（regex.cpp 导出，类型不外泄）
       break;
     default: break;
   }

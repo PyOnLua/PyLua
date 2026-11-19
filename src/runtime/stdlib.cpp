@@ -208,6 +208,9 @@ static Value os_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "remove expects str");
   Str* p = (Str*)v_ptr(ARG(0));
+  // Windows：句柄未关闭时删除失败。先做一次全量回收，令已不可达的
+  // File 对象（如 open(...).readline() 临时文件）确定性地 fclose，再删。
+  gc_full(vm);
   if (remove(p->data) != 0)
     pyl_error(vm, EXC_IO, "cannot remove '%s'", p->data);
   return VAL_NONE;

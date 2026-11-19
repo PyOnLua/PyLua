@@ -128,6 +128,16 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       if (f->closed) return pyl_str_new(vm, "<closed file>", 13, false);
       return pyl_str_fmt(vm, "<file %s%s>", f->writable ? "w" : "r", f->writable ? "" : "");
     }
+    case T_REGEX: {
+      Regex* re = (Regex*)o;
+      return pyl_str_fmt(vm, "re.compile('%s')", re->pattern ? re->pattern->data : "");
+    }
+    case T_REMATCH: {
+      ReMatch* m = (ReMatch*)o;
+      return pyl_str_fmt(vm, "<re.Match object; span=(%d, %d), match='%.*s'>",
+                         m->spans[0], m->spans[1],
+                         (int)(m->spans[1] - m->spans[0]), m->subject->data + m->spans[0]);
+    }
     case T_SET: {
       Set* s = (Set*)o;
       bool frozen = s->frozen != 0;

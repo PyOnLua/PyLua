@@ -127,7 +127,7 @@ enum TypeTag : uint8_t {
   T_STR, T_LIST, T_DICT, T_TUPLE, T_INT64, T_RANGE, T_SLICE,
   T_PROTO, T_FUNCTION, T_NATIVE, T_BOUND, T_WRAPPER, T_UPVAL,
   T_TYPE, T_INSTANCE, T_MODULE, T_COROUTINE, T_ITER, T_SUPER,
-  T_SET, T_FILE,
+  T_SET, T_FILE, T_REGEX, T_REMATCH,
   T_COUNT
 };
 
@@ -188,12 +188,16 @@ struct Super    { GCObject h; Type* cls; Value obj; };  // super() 代理：从 
 struct Set      { GCObject h; Dict* items; uint8_t frozen; };
 // 文件对象（open()）：fp 归属本对象；GC 兜底 close（gc_free_payload）
 struct File     { GCObject h; FILE* fp; uint8_t writable; uint8_t closed; };
+// 正则（re 模块）：prog → C++ RegexProg（编译产物；GC 回收时 delete）
+struct Regex    { GCObject h; Str* pattern; uint32_t flags; void* prog; };
+// 正则匹配结果：spans[2i..2i+1] = 组 i 的 [start,end)（组 0 = 整体）
+struct ReMatch  { GCObject h; Str* subject; Regex* re; uint32_t ngrp; int32_t spans[]; };
 
 // 基础类型种类（type(x) / 方法表 / isinstance）
 enum PrimKind : uint8_t {
   PK_NONE = 0, PK_BOOL, PK_INT, PK_FLOAT, PK_STR, PK_LIST, PK_DICT, PK_TUPLE,
   PK_RANGE, PK_FUNCTION, PK_NATIVEFN, PK_BOUND, PK_GENERATOR, PK_TYPE, PK_MODULE,
-  PK_ITER, PK_SET, PK_FILE, PK_MAX
+  PK_ITER, PK_SET, PK_FILE, PK_REGEX, PK_REMATCH, PK_MAX
 };
 
 // 内建异常类别 → prelude 类缓存索引
@@ -421,6 +425,7 @@ Proto* pyl_deserialize(VM& vm, const char* path);
 void rt_register_core(VM& vm);
 void rt_register_methods(VM& vm);
 void rt_register_stdlib(VM& vm);
+void rt_register_re(VM& vm);        // re 模块（regex.cpp）
 void rt_run_prelude(VM& vm);
 Value native_register_module(VM& vm, const char* modname);   // 返回 Module，往其 globals 塞函数
 
