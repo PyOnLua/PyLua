@@ -1,0 +1,44 @@
+# 261_osrand（v0.12）：os 补全（getpid/environ/name/walk/abspath）+
+# random 补全（randrange/uniform/sample/getrandbits/seed() 无参）
+import os
+import random
+
+print('name:', os.name)
+print('sep:', os.sep, 'pathsep:', os.pathsep, 'curdir:', os.curdir, 'pardir:', os.pardir)
+print('getpid int:', isinstance(os.getpid(), int), os.getpid() > 0)
+print('environ:', len(os.environ) > 0, 'PATH' in os.environ)
+print('abspath tail:', os.path.abspath('a/b/../c').replace(os.sep, '/').endswith('a/c'))
+
+# walk：确定性小树
+root = '._w261'
+sub = os.path.join(root, 'sub')
+os.mkdir(root)
+os.mkdir(sub)
+open(os.path.join(root, 'f1.txt'), 'w').write('1')
+open(os.path.join(sub, 'g2.txt'), 'w').write('2')
+rows = []
+for r, dirs, files in os.walk(root):
+    rows.append((r.replace(os.sep, '/'), dirs, files))
+for row in rows:
+    print(row)
+os.remove(os.path.join(root, 'f1.txt'))
+os.remove(os.path.join(sub, 'g2.txt'))
+os.rmdir(sub)
+os.rmdir(root)
+
+# random：seed 后确定性序列（xorshift64* 本源值——非 CPython 序列）
+random.seed(42)
+print(random.randint(1, 100), random.randint(1, 100))
+print(random.randrange(100), random.randrange(10, 99), random.randrange(0, 100, 7))
+print(round(random.uniform(1, 2), 6))
+print(sorted(random.sample(range(10), 3)))
+print(random.getrandbits(16) < 65536, random.getrandbits(1))
+random.seed(42)
+print('reseed repeats:', random.randint(1, 100))
+random.seed()
+print('entropy seed ok:', 0 <= random.random() < 1)
+try:
+    random.randrange(5, 5)
+    print('empty range: no-error')
+except ValueError:
+    print('empty range rejected')

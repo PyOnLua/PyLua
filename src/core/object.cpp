@@ -168,7 +168,16 @@ File* pyl_new_file(VM& vm, FILE* fp, bool writable, bool binary, Str* enc, Str* 
   f->binary = binary ? 1 : 0;
   f->enc = enc;    // v0.11：非 UTF-8 文本 I/O（读经 pyl_codec_decode / 写经 encode）
   f->errs = errs;  // GC 引用（gc.cpp mark T_FILE 挂根）
+  f->std = 0;      // v0.12：open() 恒普通流（1/2 = sys.stdout/stderr 专用）
   return f;
+}
+
+// v0.12：std 流解析——stdout/stderr 对象 fp 恒 nullptr，实流运行时取 vm.out/errout
+//（suite 捕获把两流重指 tmpfile，静态 FILE* 会失联）；普通文件返回 f->fp
+FILE* file_stream(VM& vm, File* f) {
+  if (f->std == 1) return vm.out;
+  if (f->std == 2) return vm.errout;
+  return f->fp;
 }
 
 DictView* pyl_new_dictview(VM& vm, Dict* d, uint8_t kind) {
@@ -180,11 +189,11 @@ DictView* pyl_new_dictview(VM& vm, Dict* d, uint8_t kind) {
 
 // 逐字符读行（文本模式 CRT 已把 CRLF 归一为 \n；\r 单独成行也按行界）
 Str* file_readline(VM& vm, File* f) {
-  if (f->closed || !f->fp) return nullptr;
+  if (f->closed || !file_stream(vm, f)) return nullptr;
   StrBuf sb;
   sb.init();
   int c;
-  while ((c = fgetc(f->fp)) != EOF) {
+  while ((c = fgetc(file_stream(vm, f))) != EOF) {
     sb.putc1(vm, (char)c);
     if (c == '\n') break;
   }

@@ -1,0 +1,56 @@
+# 254_argparse（v0.12）：CLI 参数解析——位置/选项/action 族/type/choices/子命令/
+# 帮助生成/短串聚类。错误路径（exit 2）不在此测（硬退出），format_* 直测
+import argparse
+
+p = argparse.ArgumentParser(prog='demo', description='Demo tool.')
+p.add_argument('src')
+p.add_argument('dst')
+p.add_argument('-v', '--verbose', action='count', help='verbosity')
+p.add_argument('--limit', type=int, default=5)
+p.add_argument('--mode', choices=('fast', 'slow'), default='fast')
+ns = p.parse_args(['a.txt', 'b.txt', '-vvv', '--limit=9', '--mode', 'slow'])
+print(ns.src, ns.dst, ns.verbose, ns.limit, ns.mode)
+print(ns)
+
+# 默认值 + store_true / store_const / append
+q = argparse.ArgumentParser(prog='app')
+q.add_argument('-t', '--tag', action='append', default=['base'])
+q.add_argument('--dry', action='store_true')
+q.add_argument('--keep', action='store_const', const='yes')
+ns2 = q.parse_args(['-t', 'a', '--tag=b', '--dry'])
+print(ns2.tag, ns2.dry, ns2.keep)
+ns3 = q.parse_args([])
+print(ns3.tag, ns3.dry, ns3.keep)
+
+# '--' 之后全位置参数；负数归位置参数
+r = argparse.ArgumentParser(prog='neg')
+r.add_argument('x', type=int)
+r.add_argument('y', type=int)
+ns4 = r.parse_args(['--', '-3', '-5'])
+print(ns4.x + ns4.y)
+
+# 子命令 + set_defaults
+t = argparse.ArgumentParser(prog='tool')
+sub = t.add_subparsers(dest='cmd')
+pc = sub.add_parser('add', description='add a file')
+pc.add_argument('name')
+pc.set_defaults(func='do_add')
+pd = sub.add_parser('rm')
+pd.add_argument('target')
+pd.set_defaults(func='do_rm')
+ns5 = t.parse_args(['add', 'x.py'])
+print(ns5.cmd, ns5.name, ns5.func)
+ns6 = t.parse_args(['rm', 'y.py'])
+print(ns6.cmd, ns6.target, ns6.func)
+print(sorted(k for k in ns6._order))
+
+# 帮助生成
+print(p.format_usage(), end='')
+u = p.format_usage()
+print(u == 'usage: demo [-h] [-v] [--limit LIMIT] [--mode MODE] SRC DST\n')
+print(t.format_usage(), end='')
+
+# Namespace 复用（namespace= 透传）
+base = argparse.Namespace()
+ns7 = q.parse_args(['-t', 'z'], namespace=base)
+print(ns7 is base, ns7.tag)

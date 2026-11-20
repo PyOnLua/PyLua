@@ -1158,7 +1158,7 @@ static File* as_file(VM& vm, Value v) {
   return (File*)v_ptr(v);
 }
 static void file_check_open(VM& vm, File* f) {
-  if (f->closed || !f->fp) pyl_error(vm, EXC_VALUE, "I/O operation on closed file");
+  if (f->closed || !file_stream(vm, f)) pyl_error(vm, EXC_VALUE, "I/O operation on closed file");
 }
 static Value m_file_read(VM& vm, uint32_t args_base, int nargs, Dict*) {
   File* f = as_file(vm, MSELF);
@@ -1170,13 +1170,14 @@ static Value m_file_read(VM& vm, uint32_t args_base, int nargs, Dict*) {
   StrBuf sb;
   sb.init();
   char buf[8192];
+  FILE* fp = file_stream(vm, f);
   if (n < 0) {  // 全量
     size_t r;
-    while ((r = fread(buf, 1, sizeof(buf), f->fp)) > 0) sb.put(vm, buf, (uint32_t)r);
+    while ((r = fread(buf, 1, sizeof(buf), fp)) > 0) sb.put(vm, buf, (uint32_t)r);
   } else {
     while (n > 0) {
       size_t want = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf);
-      size_t r = fread(buf, 1, want, f->fp);
+      size_t r = fread(buf, 1, want, fp);
       if (r == 0) break;
       sb.put(vm, buf, (uint32_t)r);
       n -= (int64_t)r;
@@ -1220,17 +1221,18 @@ static Value m_file_write(VM& vm, uint32_t args_base, int nargs, Dict*) {
   file_check_open(vm, f);
   if (!f->writable) pyl_error(vm, EXC_IO, "file not writable");
   Value dv = MARG(1);
+  FILE* fp = file_stream(vm, f);
   if (v_is_byteslike(dv)) {  // bytes 族（v0.10；'b' 模式典型）
-    size_t w = fwrite(v_bl_data(dv), 1, v_bl_len(dv), f->fp);
+    size_t w = fwrite(v_bl_data(dv), 1, v_bl_len(dv), fp);
     return pyl_int(vm, (int64_t)w);
   }
   Str* s = pyl_strvalue(vm, dv);
   if (f->enc) {  // v0.11 非 UTF-8 文本写：编码后落盘（utf-16/32 每次 write 均带 BOM——
     Bytes* b = pyl_codec_encode(vm, s, f->enc, f->errs);  // 建议整文件单次 write，文档化差异）
-    size_t w2 = fwrite(b->data, 1, b->len, f->fp);
+    size_t w2 = fwrite(b->data, 1, b->len, fp);
     return pyl_int(vm, (int64_t)w2);
   }
-  size_t w = fwrite(s->data, 1, s->len, f->fp);
+  size_t w = fwrite(s->data, 1, s->len, fp);
   return pyl_int(vm, (int64_t)w);
 }
 static Value m_file_writelines(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -1241,13 +1243,14 @@ static Value m_file_writelines(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Value it = pyl_getiter(vm, MARG(1)), out;
   while (pyl_iternext(vm, it, &out)) {
     Str* s = pyl_strvalue(vm, out);
-    fwrite(s->data, 1, s->len, f->fp);
+    fwrite(s->data, 1, s->len, file_stream(vm, f));
   }
   return VAL_NONE;
 }
 static Value m_file_close(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   File* f = as_file(vm, MSELF);
+  if (f->std) return VAL_NONE;  // v0.12：sys.stdout/stderr 恒开（进程生命期）
   if (!f->closed && f->fp) {
     fclose(f->fp);
     f->fp = nullptr;
@@ -1259,7 +1262,7 @@ static Value m_file_flush(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
-  fflush(f->fp);
+  fflush(file_stream(vm, f));
   return VAL_NONE;
 }
 static Value m_file_seek(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -1270,15 +1273,16 @@ static Value m_file_seek(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (MNARG(2) && !v_as_int64(vm, MARG(2), &whence))
     pyl_error(vm, EXC_TYPE, "seek whence must be int");
   if (whence < 0 || whence > 2) pyl_error(vm, EXC_VALUE, "invalid whence");
-  if (fseek(f->fp, (long)off, (int)whence) != 0)
+  FILE* fp = file_stream(vm, f);
+  if (fseek(fp, (long)off, (int)whence) != 0)
     pyl_error(vm, EXC_IO, "seek failed");
-  return pyl_int(vm, (int64_t)ftell(f->fp));
+  return pyl_int(vm, (int64_t)ftell(fp));
 }
 static Value m_file_tell(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
-  return pyl_int(vm, (int64_t)ftell(f->fp));
+  return pyl_int(vm, (int64_t)ftell(file_stream(vm, f)));
 }
 static Value m_file_enter(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;

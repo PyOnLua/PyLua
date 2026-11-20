@@ -1,0 +1,23 @@
+# 258_socket（v0.12）：同步 TCP——threads worker 起回环 server，主线程同步
+# client 收发；with 语句自动关闭；create_connection 便捷形态
+import threads
+import socket
+
+ch = threads.channel(4)
+t = threads.spawn('258_sock_mod.server', channels=[ch])
+port = threads.recv(ch)
+c = socket.create_connection('127.0.0.1', port)
+c.sendall(b'hello sync world')
+print('client got:', c.recv(4096))
+print('fileno int:', isinstance(c.fileno(), int))
+c.close()
+
+# with 形态（__exit__ 自动 close）+ bytes 直发（send 单次）
+t2 = threads.spawn('258_sock_mod.server', channels=[ch])
+port2 = threads.recv(ch)
+with socket.create_connection('127.0.0.1', port2) as c2:
+    c2.sendall(b'ping')
+    print('with-form got:', c2.recv(4096))
+print('server echoed', threads.join(t), 'bytes')
+print('server echoed', threads.join(t2), 'bytes')
+print('done')

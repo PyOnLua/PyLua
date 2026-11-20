@@ -1,0 +1,4 @@
+sampled: True
+top is hot: True
+reset: True
+cProfile: no samples (enable() first, run, then print_stats)

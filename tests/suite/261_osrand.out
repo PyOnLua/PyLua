@@ -1,0 +1,15 @@
+name: nt
+sep: \ pathsep: ; curdir: . pardir: ..
+getpid int: True True
+environ: True True
+abspath tail: True
+('._w261', ['sub'], ['f1.txt'])
+('._w261/sub', [], ['g2.txt'])
+1 99
+46 58 56
+1.83574
+[0, 2, 6]
+True 0
+reseed repeats: 1
+entropy seed ok: True
+empty range rejected

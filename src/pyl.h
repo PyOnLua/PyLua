@@ -133,6 +133,7 @@ enum TypeTag : uint8_t {
   T_BIGINT,  // 任意精度整数（尾部追加；.plc 不序列化 TypeTag 本身）
   T_BYTES, T_BYTEARRAY,  // 字节串/可变字节数组（尾部追加，v0.10；b'' 常量池走 serial tag6）
   T_CHANNEL, T_THREAD,   // threads 模块（v0.10）：句柄式——实体在 native 注册表（channel.cpp）
+  T_WEAKREF,  // weakref 模块（v0.12）：弱引用对象（referent 不入 trav——弱语义本体）
   T_COUNT
 };
 
@@ -209,8 +210,10 @@ struct ByteArray { GCObject h; uint8_t* data; uint32_t size; uint32_t cap; };
 // 文件对象（open()）：fp 归属本对象；GC 兜底 close（gc_free_payload）；
 // binary=1（'b' 模式）→ read/readline 产 bytes、write 收 str|bytes（v0.10）
 // enc/errs：v0.11 多编码文本 I/O（nullptr = utf-8 透明快路径；读经 pyl_codec_decode/写经 encode）
+// std（v0.12）：1=sys.stdout 2=sys.stderr——fp 恒 nullptr，实流运行时解析 vm.out/
+// vm.errout（suite 捕获重定向兼容）；禁显式 close、GC free 钩子跳过 fclose
 struct File     { GCObject h; FILE* fp; uint8_t writable; uint8_t closed; uint8_t binary;
-                  Str* enc; Str* errs; };
+                  Str* enc; Str* errs; uint8_t std; };
 // 正则（re 模块）：prog → C++ RegexProg（编译产物；GC 回收时 delete）
 // pattern 为 Value（str|bytes，v0.11——bytes 模式产 bytes 组；repr/属性原样）
 struct Regex    { GCObject h; Value pattern; uint32_t flags; void* prog; };
@@ -224,6 +227,12 @@ struct DictView { GCObject h; Dict* d; uint8_t kind; };
 // 字节（GC 不可见 → 零 GC 协调）；跨 VM 传递 = spawn 时按 id 注入子 VM
 struct Channel { GCObject h; int32_t cid; };
 struct ThreadH { GCObject h; int32_t tid; };
+// weakref（v0.12）：referent 为弱语义——不入 trav/不参与 barrier（不保活）；
+// callback 正常追（经弱引用可达）。清除点：gc_minor/major_atomic 的 propagate 后
+// sweep 前（gc_clear_weakrefs——谓词与 sweep_one 共享 gc_is_dying）；带回调的
+// referent 复活一轮（mark_obj_gray + 再 propagate），cb(referent) 延迟至
+// gc_check/gc_full 入口 drain（weak_pending 队列——drain 期间 freeze 防重入）
+struct WeakRef  { GCObject h; Value referent; Value callback; WeakRef* next; };
 
 // 基础类型种类（type(x) / 方法表 / isinstance）
 enum PrimKind : uint8_t {
@@ -361,7 +370,12 @@ struct VM {
   Type* frozenset_type;             // frozenset 的 Type 对象（与 set 同 PK_SET）
   FILE* out, *errout;
   void* aio_state;                  // 异步 socket 底座（core/aio.cpp pimpl；per-VM 懒建；vm_destroy 释放）
+  void* prof;                       // cProfile 采样器状态（stdlib.cpp pimpl；v0.12；vm_destroy 释放）
   char* script_dir;                 // import 查找序根（sys.path[0] 语义；malloc；spawn 时子 VM 继承）
+  // weakref（v0.12）：per-VM 弱引用挂链（gc_clear_weakrefs 遍历；free 钩子摘除）
+  WeakRef* weak_head;
+  Value* weak_pending;              // 待 drain 的 (callback, referent) 对（alloc_fn 管理；非 GC 根——
+  uint32_t weak_pending_n, weak_pending_cap;  // drain 前恒无回收窗口（gc_check/gc_full 入口先 drain）
   // 协程机制
   ResumeFrame* resume_top;
   uint32_t native_depth;         // pyl_call 嵌套深度（跨 native yield 守卫）
@@ -391,6 +405,12 @@ void  gc_full(VM& vm);                         // 完整 STW 回收
 void  gc_minor(VM& vm);
 void  gc_free_payload(VM& vm, GCObject* o);    // 释放子结构
 void  gc_free_all(VM& vm);                     // 全清（vm_destroy；内联第三循环已并入）
+// weakref（v0.12）：清除/回调 drain——gc.cpp 内部供 gc_minor/major_atomic/gc_check/gc_full
+void  gc_clear_weakrefs(VM& vm, bool minor);   // propagate 后 sweep 前：死 referent 清空+复活
+void  gc_drain_weak_callbacks(VM& vm);         // gc_check/gc_full 入口：cb(referent)（freeze 守卫）
+// cProfile 采样器（v0.12，stdlib.cpp 实现）：gc_check 安全点采样顶帧 proto 名直方图
+void  prof_sample(VM& vm);                     // gc_check 入口调用（enabled 时轻量）
+void  prof_destroy(VM& vm);                    // vm_destroy：释放 prof 状态
 // TypeTag 注册表（v0.11 ③档）：traverse/free_payload 按类型注册表分派——每个
 // TypeTag 必须显式注册（标量/无资源类型注册共享 no-op）；分派点遇未注册 tag 或
 // tt 越界即 abort 指认（新增类型漏注册从 default 静默吞漏变即时红灯）。表为
@@ -457,7 +477,10 @@ Set*    pyl_new_set(VM& vm, bool frozen);
 bool    set_add(VM& vm, Set* s, Value v);      // 已存在返回 false
 bool    set_has(VM& vm, Set* s, Value v);
 File*   pyl_new_file(VM& vm, FILE* fp, bool writable, bool binary = false,
-                     Str* enc = nullptr, Str* errs = nullptr);
+                    Str* enc = nullptr, Str* errs = nullptr);
+// v0.12：std 流解析——f->std 为 1/2 时返回 vm.out/vm.errout（实流随重定向变），
+// 其余返回 f->fp；stdout/stderr 专用（read/seek 等语义外的写入面）
+FILE*   file_stream(VM& vm, File* f);
 Str*    file_readline(VM& vm, File* f);        // 含换行；EOF 立即到达返回 nullptr
 Value   file_readline_value(VM& vm, File* f);  // binary 模式产 bytes；EOF 返回 VAL_UNDEF
 // ---------------- bytes / bytearray（v0.10）----------------
@@ -575,6 +598,16 @@ void   pyl_aio_warm(VM& vm);
 bool   pyl_aio_wake(VM& vm);
 void   pyl_aio_destroy(VM& vm);
 
+// 同步（阻塞）socket 底座（core/aio.cpp，v0.12：prelude "socket" 脚本模块专用）
+// 与 async 族隔离：不经 AioState/IOCP，fd 恒阻塞；WSAStartup 进程级一次性 ensure。
+// fd 口径同 async 族（int；负值失败哨兵）；仅 IPv4 + SOCK_STREAM
+int    pyl_net_connect(const char* host, int port);           // → fd；-1 失败
+int    pyl_net_send(int fd, const char* data, uint32_t len);  // → 已发字节数；-1 失败
+int    pyl_net_recv(int fd, char* buf, int maxlen);           // >0 数据；0 对端关闭；-1 错误
+void   pyl_net_close(int fd);
+int    pyl_net_listen(const char* host, int port, int* out_port);  // → lfd；host ''=全接口
+int    pyl_net_accept(int lfd);                               // → conn fd；-1 失败
+
 // threads 模块底座（core/channel.cpp，v0.10）：Lua 式多 universe——每线程独立 VM
 //（vm_create 全隔离），消息传递拷贝语义（serialize 编码字节）。注册表进程级（mutex
 // 合法域）；VM/GC 单线程纪律不变
@@ -598,6 +631,8 @@ Value pyl_ser_register(VM& vm, uint32_t args_base, int nargs, Dict* kw);
 Value pyl_ser_registry(VM& vm, uint32_t args_base, int nargs, Dict* kw);
 void rt_register_re(VM& vm);        // re 模块（regex.cpp）
 void rt_run_prelude(VM& vm);
+// v0.12：CLI 填充 sys.argv（改写 sys 模块 argv list；argv[0]=脚本路径或 '-c'）
+void pyl_set_argv(VM& vm, int argc, char** argv);
 Value native_register_module(VM& vm, const char* modname);   // 返回 Module，往其 globals 塞函数
 
 // number↔string（core/strconv.cpp）
@@ -632,6 +667,17 @@ inline void stack_shrink_top(Coroutine* co, uint32_t new_top) {
   } else if (new_top > old) {
     co->stack_top = new_top;  // 语义完整性：入帧 bump 仍允许（不常用）
   }
+}
+// 栈顶抬升契约（v0.12 P0，Lua luaD 同型纪律）：活窗 [0, stack_top) 恒为已初始化
+// 值。cleared_from = 调用方合法写入终点（调用约定实参寄存器位于 maxstack 之外、
+// 先写后抬——[old_top, cleared_from) 是实参不得清）；[max(old_top, cleared_from),
+// new_top) 统一清 VAL_NONE 后抬升。一切抬升点必须经此入口：旧分散 bump 曾把
+// 未写槽圈进活窗 → 根扫描标记旧帧残留 → 滞后 UAF（栈协议洞族，16:500 真身）
+inline void stack_raise_top(Coroutine* co, uint32_t new_top, uint32_t cleared_from) {
+  if (new_top <= co->stack_top) return;
+  uint32_t from = cleared_from > co->stack_top ? cleared_from : co->stack_top;
+  for (uint32_t i = from; i < new_top; i++) co->stack[i] = VAL_NONE;
+  co->stack_top = new_top;
 }
 inline uint32_t gc_pin(VM& vm, Value v) {
   Coroutine* co = vm.co;

@@ -542,6 +542,7 @@ static void stack_grow(VM& vm, Coroutine* co, uint32_t need) {
   Value* ns = (Value*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, nsz * sizeof(Value));
   uint32_t used = co->stack_top < co->stacksize ? co->stack_top : co->stacksize;
   if (used) memcpy(ns, co->stack, used * sizeof(Value));
+  for (uint32_t i = used; i < nsz; i++) ns[i] = VAL_NONE;  // P0：扩容段 nil 填充——未初始化内存禁入可抬升区
   intptr_t delta = (intptr_t)(ns - co->stack);
   for (CallInfo* c = &co->base_ci; c; c = c->next) {
     if (c->func) c->func += delta;
@@ -747,7 +748,9 @@ static int push_pyframe(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs,
   co->ci = ci;
   ci->frame_top = func_idx + 1 + p->maxstack;
   ci->entry_top = co->stack_top;  // 压帧前顶（precall 已保证 ≥ func+nargs+2：调用区完整入根）
-  if (co->stack_top < ci->frame_top) co->stack_top = ci->frame_top;
+  // P0 抬升契约：帧窗 [args_end, frame_top) 即刻清窗——默认值 thunk 嵌套 pyl_call
+  //（含 gc_check 安全点）发生在 bind_args 尾清之前，未写区曾以旧帧残留充当活根
+  stack_raise_top(co, ci->frame_top, func_idx + 1 + nargs);
   bind_args(vm, func_idx, fn, nargs, kw);
   return PRE_PY_FRAME;
 }
@@ -939,13 +942,19 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw) {
   Coroutine* co = vm.co;
   stack_grow(vm, co, func_idx + nargs + 2 + 64);
   // 参数区必须计入 stack_top：native 内部再调 pyl_call 时以 stack_top 为起点，
-  // 否则写入错位区（覆盖上层帧寄存器——表现依赖残留值，极不稳定）
-  if (co->stack_top < func_idx + nargs + 2) co->stack_top = func_idx + nargs + 2;
+  // 否则写入错位区（覆盖上层帧寄存器——表现依赖残留值，极不稳定）。
+  // P0 抬升契约：只清实参区外的 +2 暂存槽（[fi+1+nargs, fi+nargs+2)）——
+  // [old_top, args_end) 是调用方先写的实参（调用约定位于 maxstack 之外），不得清
+  stack_raise_top(co, func_idx + nargs + 2, func_idx + 1 + nargs);
   Value f = co->stack[func_idx];
   if (f == VAL_UNDEF) pyl_error(vm, EXC_NAME, "local variable referenced before assignment");
   if (!v_is_ptr(f)) pyl_error(vm, EXC_TYPE, "'%s' object is not callable", pyl_type_name(vm, f));
   GCObject* o = v_ptr(f);
   switch (o->tt) {
+    case T_WEAKREF: {  // weakref() 调用 = deref（活→referent；清/死→None；v0.12）
+      co->stack[func_idx] = ((WeakRef*)o)->referent;
+      return PRE_NATIVE_DONE;
+    }
     case T_NATIVE: {
       Value r = ((Native*)o)->fn(vm, func_idx + 1, (int)nargs, kw);
       co->stack[func_idx] = r;
@@ -967,8 +976,10 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw) {
         if (kw) {  // v0.11 修 async kw 静默丢弃：kw 暂驻协程栈 [1+n]（栈即根，
           // 首帧 bind_args 消费——曾整体丢掉致 await a2(1, y=2) 的 y 落默认参）
           stack_grow(vm, g, la->size + 3);
+          // P0：初栈/扩容段已 nil 填充（pyl_new_coroutine/stack_grow），占位区
+          // [0..size] 不再是未初始化 malloc——纯抬升即可
           g->stack[1 + la->size] = v_ptrv(kw);
-          g->stack_top = 2 + la->size;
+          stack_raise_top(g, 2 + la->size, 2 + la->size);
         }
         co->stack[func_idx] = v_ptrv(g);
         gc_check(vm);
@@ -1100,6 +1111,11 @@ static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** ba
     stack_shrink_top(vm.co, (vm.co->ci == &vm.co->base_ci)
                                 ? (uint32_t)(ci->func - vm.co->stack)
                                 : ci->entry_top);
+    // v0.12 参数区清槽（与 RETURN 路径同契约）：弹出的中间帧实参+临时即死
+    if (vm.co->ci != &vm.co->base_ci) {
+      for (Value* s = ci->base; s < vm.co->stack + ci->entry_top; s++)
+        *s = VAL_NONE;
+    }
     ci_free(vm, ci);
   }
 }
@@ -1170,6 +1186,14 @@ enter_loop:;
 
 #define R(i) base[i]
 #define SYNC() do { ci = vm.co->ci; base = ci->base; proto = ci->proto; } while (0)
+// v0.12 重入安全写回：pyl_arith/pyl_unary/pyl_eq/pyl_cmp/pyl_len/pyl_contains/
+// pyl_strvalue 可经用户 dunder（__truediv__/__eq__/__str__...）重入 VM，重入内
+// stack_ensure 可 realloc 协程栈——stack_grow 自行平移 CallInfo 链的 func/base，
+// 但本循环缓存的 base Value* 不在修补范围 → 先取操作数、调用后重取 base 再写回。
+// 触发场景：生成器小栈（pyl_resume 首恢复仅 n+2+64 槽）内 `p / 'x'` 走
+// __truediv__ 深链扩栈，结果写往旧缓冲静默丢（R(A) 保持旧值）。CI 节点 malloc
+// 独立分配（ci_alloc），指针恒稳——只需重取 base。
+#define REBASE() do { ci = vm.co->ci; base = ci->base; } while (0)
 
   for (;;) {
     Instruction inst = *pc;
@@ -1506,7 +1530,8 @@ enter_loop:;
           }
         } else if (ic->key2 == 2 && co_->tt == T_NATIVE) {
           stack_grow(vm, vm.co, fi + nargs + 2 + 64);
-          if (vm.co->stack_top < fi + nargs + 2) vm.co->stack_top = fi + nargs + 2;
+          if (vm.co->stack_top < fi + nargs + 2)
+            stack_raise_top(vm.co, fi + nargs + 2, fi + 1 + nargs);  // P0：+2 暂存槽清残留（同 precall）
           Value r = ((Native*)co_)->fn(vm, fi + 1, (int)nargs, nullptr);
           vm.co->stack[fi] = r;
           gc_check(vm);
@@ -1530,7 +1555,8 @@ enter_loop:;
             }
             if (ic->key2 == 4 && f2->tt == T_NATIVE) {
               stack_grow(vm, vm.co, fi + nargs + 3 + 64);
-              if (vm.co->stack_top < fi + nargs + 3) vm.co->stack_top = fi + nargs + 3;
+              if (vm.co->stack_top < fi + nargs + 3)
+                stack_raise_top(vm.co, fi + nargs + 3, fi + nargs + 2);  // P0：+3 暂存槽清残留（实参区已含 self）
               memmove(vm.co->stack + fi + 2, vm.co->stack + fi + 1, nargs * sizeof(Value));
               vm.co->stack[fi + 1] = b->self;
               Value r = ((Native*)f2)->fn(vm, fi + 1, (int)nargs + 1, nullptr);
@@ -1617,6 +1643,14 @@ enter_loop:;
       stack_shrink_top(co, (co->ci == &co->base_ci)
                                 ? (uint32_t)(done->func - co->stack)
                                 : done->entry_top);
+      // v0.12 参数区清槽（槽死亡契约补全）：[base, entry_top) = 本帧实参+调用临时，
+      // 返回即死——不清则残值滞留根扫描区保守保活（weakref 死亡判定受扰：函数内
+      // del 后对象因首参残槽不回收）。func 槽（base-1）即将写回返回值，不在区间。
+      // caller 活跃临时恒低于本帧 func 槽（实参自低向高累积）——区间只含死值
+      if (co->ci != &co->base_ci) {
+        for (Value* s = done->base; s < co->stack + done->entry_top; s++)
+          *s = VAL_NONE;
+      }
       *done->func = result;  // 写回 func 槽（归还节点前）
       ci_free(vm, done);
 #ifdef PYL_VM_TRACE
@@ -1638,20 +1672,20 @@ enter_loop:;
     }
     VM_CASE(CLOSE) close_upvals_from(vm, base + i_a(inst)); VM_BREAK();
 
-    VM_CASE(ADD) R(i_a(inst)) = pyl_arith(vm, OP_ADD, R(i_b(inst)), R(i_c(inst))); VM_BREAK();
-    VM_CASE(SUB) R(i_a(inst)) = pyl_arith(vm, OP_SUB, R(i_b(inst)), R(i_c(inst))); VM_BREAK();
-    VM_CASE(MUL) R(i_a(inst)) = pyl_arith(vm, OP_MUL, R(i_b(inst)), R(i_c(inst))); VM_BREAK();
-    VM_CASE(DIV) R(i_a(inst)) = pyl_arith(vm, OP_DIV, R(i_b(inst)), R(i_c(inst))); VM_BREAK();
-    VM_CASE(IDIV) R(i_a(inst)) = pyl_arith(vm, OP_IDIV, R(i_b(inst)), R(i_c(inst))); VM_BREAK();
-    VM_CASE(MOD) R(i_a(inst)) = pyl_arith(vm, OP_MOD, R(i_b(inst)), R(i_c(inst))); VM_BREAK();
-    VM_CASE(POW) R(i_a(inst)) = pyl_arith(vm, OP_POW, R(i_b(inst)), R(i_c(inst))); VM_BREAK();
-    VM_CASE(NEG) R(i_a(inst)) = pyl_unary(vm, OP_NEG, R(i_b(inst))); VM_BREAK();
-    VM_CASE(BAND) R(i_a(inst)) = pyl_arith(vm, OP_BAND, R(i_b(inst)), R(i_c(inst))); VM_BREAK();
-    VM_CASE(BOR) R(i_a(inst)) = pyl_arith(vm, OP_BOR, R(i_b(inst)), R(i_c(inst))); VM_BREAK();
-    VM_CASE(BXOR) R(i_a(inst)) = pyl_arith(vm, OP_BXOR, R(i_b(inst)), R(i_c(inst))); VM_BREAK();
-    VM_CASE(SHL) R(i_a(inst)) = pyl_arith(vm, OP_SHL, R(i_b(inst)), R(i_c(inst))); VM_BREAK();
-    VM_CASE(SHR) R(i_a(inst)) = pyl_arith(vm, OP_SHR, R(i_b(inst)), R(i_c(inst))); VM_BREAK();
-    VM_CASE(BNOT) R(i_a(inst)) = pyl_unary(vm, OP_BNOT, R(i_b(inst))); VM_BREAK();
+    VM_CASE(ADD) { uint32_t _a = i_a(inst); Value _r = pyl_arith(vm, OP_ADD, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
+    VM_CASE(SUB) { uint32_t _a = i_a(inst); Value _r = pyl_arith(vm, OP_SUB, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
+    VM_CASE(MUL) { uint32_t _a = i_a(inst); Value _r = pyl_arith(vm, OP_MUL, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
+    VM_CASE(DIV) { uint32_t _a = i_a(inst); Value _r = pyl_arith(vm, OP_DIV, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
+    VM_CASE(IDIV) { uint32_t _a = i_a(inst); Value _r = pyl_arith(vm, OP_IDIV, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
+    VM_CASE(MOD) { uint32_t _a = i_a(inst); Value _r = pyl_arith(vm, OP_MOD, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
+    VM_CASE(POW) { uint32_t _a = i_a(inst); Value _r = pyl_arith(vm, OP_POW, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
+    VM_CASE(NEG) { uint32_t _a = i_a(inst); Value _r = pyl_unary(vm, OP_NEG, base[i_b(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
+    VM_CASE(BAND) { uint32_t _a = i_a(inst); Value _r = pyl_arith(vm, OP_BAND, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
+    VM_CASE(BOR) { uint32_t _a = i_a(inst); Value _r = pyl_arith(vm, OP_BOR, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
+    VM_CASE(BXOR) { uint32_t _a = i_a(inst); Value _r = pyl_arith(vm, OP_BXOR, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
+    VM_CASE(SHL) { uint32_t _a = i_a(inst); Value _r = pyl_arith(vm, OP_SHL, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
+    VM_CASE(SHR) { uint32_t _a = i_a(inst); Value _r = pyl_arith(vm, OP_SHR, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
+    VM_CASE(BNOT) { uint32_t _a = i_a(inst); Value _r = pyl_unary(vm, OP_BNOT, base[i_b(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
     VM_CASE(NOT) R(i_a(inst)) = pyl_truthy(vm, R(i_b(inst))) ? VAL_FALSE : VAL_TRUE; VM_BREAK();
     VM_CASE(ISNONE) R(i_a(inst)) = R(i_b(inst)) == VAL_NONE ? VAL_TRUE : VAL_FALSE; VM_BREAK();
     VM_CASE(TRYGETFIELD) {  // ??. 全吞取属性：None/缺失 → None；其他异常照常上抛
@@ -1665,34 +1699,40 @@ enter_loop:;
       R(i_a(inst)) = pyl_trygetitem(vm, R(i_b(inst)), R(i_c(inst)), &out) ? out : VAL_NONE;
       VM_BREAK();
     }
-    VM_CASE(LEN) R(i_a(inst)) = pyl_int(vm, (int64_t)pyl_len(vm, R(i_b(inst)))); VM_BREAK();
+    VM_CASE(LEN) { uint32_t _a = i_a(inst); uint64_t _n = pyl_len(vm, base[i_b(inst)]); REBASE(); base[_a] = pyl_int(vm, (int64_t)_n); } VM_BREAK();
 
     VM_CASE(CONCAT) {
       StrBuf sb;
       sb.init();
       for (uint32_t r = i_b(inst); r <= i_c(inst); r++) {
         chk_def(vm, base[r]);
-        Str* s = pyl_strvalue(vm, base[r]);
+        Str* s = pyl_strvalue(vm, base[r]);  // __str__ 可重入扩栈
+        REBASE();
         sb.put(vm, s->data, s->len);
       }
-      R(i_a(inst)) = v_ptrv(sb.finish(vm, false));
+      Value sv = v_ptrv(sb.finish(vm, false));
+      REBASE();
+      base[i_a(inst)] = sv;
       gc_check(vm);
       VM_BREAK();
     }
     VM_CASE(IN) {
       chk_def(vm, R(i_b(inst)));
       chk_def(vm, R(i_c(inst)));
-      R(i_a(inst)) = pyl_contains(vm, R(i_b(inst)), R(i_c(inst))) ? VAL_TRUE : VAL_FALSE;
+      uint32_t _a = i_a(inst);
+      bool _r = pyl_contains(vm, base[i_b(inst)], base[i_c(inst)]);
+      REBASE();
+      base[_a] = _r ? VAL_TRUE : VAL_FALSE;
       VM_BREAK();
     }
 
     // pyl_cmp 返回 2 = NaN 无序：四个有序比较一律 False（Python 语义；==/!= 走 pyl_eq）
-    VM_CASE(ISEQ) R(i_a(inst)) = pyl_eq(vm, R(i_b(inst)), R(i_c(inst))) ? VAL_TRUE : VAL_FALSE; VM_BREAK();
-    VM_CASE(ISNE) R(i_a(inst)) = pyl_eq(vm, R(i_b(inst)), R(i_c(inst))) ? VAL_FALSE : VAL_TRUE; VM_BREAK();
-    VM_CASE(ISLT) { int c = pyl_cmp(vm, R(i_b(inst)), R(i_c(inst))); R(i_a(inst)) = (c >= 0) ? VAL_FALSE : VAL_TRUE; VM_BREAK(); }
-    VM_CASE(ISLE) { int c = pyl_cmp(vm, R(i_b(inst)), R(i_c(inst))); R(i_a(inst)) = (c <= 0 && c != 2) ? VAL_TRUE : VAL_FALSE; VM_BREAK(); }
-    VM_CASE(ISGT) { int c = pyl_cmp(vm, R(i_b(inst)), R(i_c(inst))); R(i_a(inst)) = (c > 0 && c != 2) ? VAL_TRUE : VAL_FALSE; VM_BREAK(); }
-    VM_CASE(ISGE) { int c = pyl_cmp(vm, R(i_b(inst)), R(i_c(inst))); R(i_a(inst)) = (c >= 0 && c != 2) ? VAL_TRUE : VAL_FALSE; VM_BREAK(); }
+    VM_CASE(ISEQ) { uint32_t _a = i_a(inst); bool _r = pyl_eq(vm, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r ? VAL_TRUE : VAL_FALSE; VM_BREAK(); }
+    VM_CASE(ISNE) { uint32_t _a = i_a(inst); bool _r = pyl_eq(vm, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r ? VAL_FALSE : VAL_TRUE; VM_BREAK(); }
+    VM_CASE(ISLT) { uint32_t _a = i_a(inst); int c = pyl_cmp(vm, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = (c >= 0) ? VAL_FALSE : VAL_TRUE; VM_BREAK(); }
+    VM_CASE(ISLE) { uint32_t _a = i_a(inst); int c = pyl_cmp(vm, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = (c <= 0 && c != 2) ? VAL_TRUE : VAL_FALSE; VM_BREAK(); }
+    VM_CASE(ISGT) { uint32_t _a = i_a(inst); int c = pyl_cmp(vm, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = (c > 0 && c != 2) ? VAL_TRUE : VAL_FALSE; VM_BREAK(); }
+    VM_CASE(ISGE) { uint32_t _a = i_a(inst); int c = pyl_cmp(vm, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = (c >= 0 && c != 2) ? VAL_TRUE : VAL_FALSE; VM_BREAK(); }
     VM_CASE(ISID) R(i_a(inst)) = R(i_b(inst)) == R(i_c(inst)) ? VAL_TRUE : VAL_FALSE; VM_BREAK();
 
     VM_CASE(JMP) pc += i_sj(inst); continue;
@@ -1713,6 +1753,9 @@ enter_loop:;
       VM_BREAK();
     }
     VM_CASE(FORITER) {  // 编码约定：iABC {A=迭代器, B=取值寄存器}；后随一条 JMP exit
+      // v0.12 cProfile：回边采样（无分配热循环 gc_check 不达——回边是唯一安全点；
+      // prof 空时一次可预测分支，纯 C++ 无 GC/无重入）
+      if (vm.prof) prof_sample(vm);
       Value out;
       if (pyl_iternext(vm, R(i_a(inst)), &out)) {
         R(i_b(inst)) = out;
@@ -1777,7 +1820,7 @@ Value pyl_call_kw(VM& vm, Value f, Value* args, uint32_t nargs, Dict* kw) {
   stack_grow(vm, co, top + nargs + 2 + 64);
   co->stack[top] = f;
   for (uint32_t i = 0; i < nargs; i++) co->stack[top + 1 + i] = args[i];
-  co->stack_top = top + 1 + nargs;
+  stack_raise_top(co, top + 1 + nargs, top + 1 + nargs);  // P0：func+args 已全写——纯抬升
   CallInfo* entry = co->ci;
   Value r;
   if (precall(vm, top, nargs, kw) == PRE_PY_FRAME) {
@@ -1815,6 +1858,7 @@ Coroutine* pyl_new_coroutine(VM& vm, Value func, List* args) {
   Coroutine* co = (Coroutine*)gc_alloc(vm, T_COROUTINE, sizeof(Coroutine));
   co->stacksize = 64;
   co->stack = (Value*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, 64 * sizeof(Value));
+  for (uint32_t i = 0; i < 64; i++) co->stack[i] = VAL_NONE;  // P0：初栈 nil 填充——未初始化 malloc 禁入可抬升区（洞①根治）
   co->stack_top = 0;
   co->base_ci = CallInfo{};
   co->ci = &co->base_ci;
@@ -1878,7 +1922,7 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
       kw = (Dict*)v_ptr(co->stack[1 + n]);
       co->stack[1 + n] = VAL_NONE;
     }
-    co->stack_top = 1 + n;
+    stack_shrink_top(co, 1 + n);  // P0：收缩清残留（kw 槽 [1+n] 摘除后的死区）
     Function* fn = (Function*)v_ptr(co->gen_func);
     co->gen_func = VAL_NONE;
     co->gen_args = nullptr;

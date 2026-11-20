@@ -441,12 +441,17 @@ static void report_still_referenced(VM& vm, GCObject* victim) {
 //   minor：非 OLD 且非黑即死（minor 不翻白；PAUSE 态全堆当前白，标黑即活）
 // 幸存者统一重置为当前白（下一轮死候选）并顺带清 GC_REMEMBERED 位
 //（记忆集在本轮标记中已消费；增量 major 期间条目可能被释放——rem_n 于收尾清零）
-static bool sweep_one(VM& vm, GCObject** link, bool minor) {
-  GCObject* o = *link;
-  bool is_old = (o->marked & GC_OLD) != 0;
+// sweep 死亡判定（weakref 清理共用同一谓词——两处独立实现会漂移，v0.12 提取）
+static inline bool gc_is_dying(VM& vm, GCObject* o, bool minor) {
   bool dead = minor ? ((o->marked & 0x3) != GC_BLACK)
                     : ((o->marked & 0x3) == g_other(vm));
-  if (minor && is_old) dead = false;  // 分代：OLD 只交 major
+  if (minor && (o->marked & GC_OLD)) dead = false;  // 分代：OLD 只交 major
+  return dead;
+}
+
+static bool sweep_one(VM& vm, GCObject** link, bool minor) {
+  GCObject* o = *link;
+  bool dead = gc_is_dying(vm, o, minor);
     if (dead) {
 #ifdef PYL_VM_TRACE
       {  // [实验 C] 死对象 × VM 栈反扫：实锤漏标并指认栈槽位（含 top 之上）
@@ -512,7 +517,7 @@ static bool sweep_one(VM& vm, GCObject** link, bool minor) {
       vm.alloc_fn(vm.alloc_ud, o, o->size, 0);
       return true;  // 已摘除（*link 现指后继）
     }
-    if (minor && !is_old) o->marked |= GC_OLD;  // 幼年幸存 → 晋升
+    if (minor && !(o->marked & GC_OLD)) o->marked |= GC_OLD;  // 幼年幸存 → 晋升
     o->marked = (uint8_t)((o->marked & ~(uint8_t)(0x3u | GC_REMEMBERED)) |
                           g_white(vm));
     vm.gc.total_bytes += o->size;
@@ -551,6 +556,7 @@ static void major_atomic(VM& vm) {
   GC& g = vm.gc;
   gc_mark_roots(vm, false);  // 重扫根：增量窗口内被栈新引用的对象补灰
   propagate_all(vm, false);
+  gc_clear_weakrefs(vm, false);  // v0.12 weakref：本轮将死 referent 清空（sweep 前）
   sweep_full(vm, false);
   major_finish(vm);
 }
@@ -581,6 +587,7 @@ static void major_step(VM& vm, size_t budget) {
 void gc_full(VM& vm) {
   GC& g = vm.gc;
   if (g.freeze) return;
+  gc_drain_weak_callbacks(vm);  // v0.12：先 drain（复活 referent 交回调后才允许再回收）
 #ifdef PYL_VM_TRACE
   {
     char tb[64];
@@ -604,6 +611,7 @@ void gc_minor(VM& vm) {
   for (uint32_t i = 0; i < g.rem_n; i++)
     traverse_obj(vm, g.remembered[i], false);
   propagate_all(vm, true);
+  gc_clear_weakrefs(vm, true);  // v0.12 weakref：幼年将死 referent 清空（sweep 前）
   sweep_full(vm, true);  // 幸存晋升 OLD + 重置当前白 + 清 REMEMBERED 位
   g.in_minor = 0;
 #ifdef PYL_VM_TRACE
@@ -618,6 +626,8 @@ void gc_minor(VM& vm) {
 void gc_check(VM& vm) {
   GC& g = vm.gc;
   if (g.freeze) return;
+  gc_drain_weak_callbacks(vm);  // v0.12：待 drain 期间无回收窗口（复活 referent 存活至回调）
+  prof_sample(vm);              // v0.12 cProfile：安全点采样（enabled 时轻量；freeze 期跳过）
   if (g.stress) {
     gc_full(vm);  // 压测：安全点做完整回收
     return;
@@ -938,9 +948,11 @@ static void gc_free_coroutine(VM& vm, GCObject* o) {
 }
 static void gc_free_file(VM&, GCObject* o) {
   // 文件对象回收兜底：未显式 close 则关闭（防句柄泄漏）
-  if (((File*)o)->fp && !((File*)o)->closed) {
-    fclose(((File*)o)->fp);
-    ((File*)o)->fp = nullptr;
+  // v0.12：sys.stdout/stderr（std=1/2）fp 恒 nullptr，实流归进程所有——不在此关
+  File* f = (File*)o;
+  if (f->fp && !f->closed) {
+    fclose(f->fp);
+    f->fp = nullptr;
   }
 }
 static void gc_free_regex(VM&, GCObject* o) {
@@ -954,6 +966,84 @@ static void gc_free_channel(VM&, GCObject* o) {
 }
 static void gc_free_thread(VM&, GCObject* o) {
   pyl_thread_unref(((ThreadH*)o)->tid);
+}
+
+// ---- weakref（v0.12）----
+// 弱语义本体：referent 不追（trav 缺席即不保活——本类型 traverse 只标 callback）
+static void gc_trav_weakref(VM& vm, GCObject* o) {
+  WeakRef* w = (WeakRef*)o;
+  if (w->callback != VAL_NONE) gc_mark_value(vm, w->callback);
+}
+static void gc_free_weakref(VM& vm, GCObject* o) {
+  WeakRef* w = (WeakRef*)o;  // 摘 per-VM 挂链（单链扫除——弱引用量级小）
+  WeakRef** link = &vm.weak_head;
+  while (*link) {
+    if (*link == w) {
+      *link = w->next;
+      return;
+    }
+    link = &(*link)->next;
+  }
+}
+// 待 drain 的 (cb, referent) 对入队（alloc_fn 手工管理——VM 禁 vector 纪律）
+static void weak_pending_push(VM& vm, Value cb, Value ref) {
+  if (vm.weak_pending_n == vm.weak_pending_cap) {
+    uint32_t nc = vm.weak_pending_cap ? vm.weak_pending_cap * 2 : 8;
+    Value* np = (Value*)vm.alloc_fn(vm.alloc_ud, nullptr, 0,
+                                    (size_t)nc * 2 * sizeof(Value));
+    if (vm.weak_pending_n)
+      memcpy(np, vm.weak_pending, (size_t)vm.weak_pending_n * 2 * sizeof(Value));
+    if (vm.weak_pending)
+      vm.alloc_fn(vm.alloc_ud, vm.weak_pending, 0, 0);
+    vm.weak_pending = np;
+    vm.weak_pending_cap = nc;
+  }
+  vm.weak_pending[vm.weak_pending_n * 2] = cb;
+  vm.weak_pending[vm.weak_pending_n * 2 + 1] = ref;
+  vm.weak_pending_n++;
+}
+// 清除点（gc_minor / major_atomic：propagate 后 sweep 前调用）。谓词与 sweep_one
+// 共享 gc_is_dying——本轮将死者清空弱引用；带回调者复活一轮（mark_obj_gray +
+// 末尾再 propagate，子图同活——cb 需活对象），cb(referent) 延迟 drain
+void gc_clear_weakrefs(VM& vm, bool minor) {
+  if (!vm.weak_head) return;
+  bool resurrected = false;
+  for (WeakRef* w = vm.weak_head; w; w = w->next) {
+    Value ref = w->referent;
+    if (!v_is_ptr(ref)) continue;  // 已清/恒 None
+    if (!gc_is_dying(vm, v_ptr(ref), minor)) continue;
+    w->referent = VAL_NONE;
+    if (w->callback != VAL_NONE) {
+      mark_obj_gray(vm, v_ptr(ref));
+      weak_pending_push(vm, w->callback, ref);
+      w->callback = VAL_NONE;  // 单次语义（CPython 同）
+      resurrected = true;
+    }
+  }
+  if (resurrected) propagate_all(vm, minor);
+}
+// drain（gc_check / gc_full 入口）：cb(referent)。freeze 守卫——回调执行期间的
+// 嵌套分配/回收不触发（队中未 drain 的对因此无回收窗口）；pyl_pcall 吞错
+//（CPython 同口径：回调异常不外传）。先清零计数防重入双跑
+void gc_drain_weak_callbacks(VM& vm) {
+  if (!vm.weak_pending_n || vm.gc.freeze) return;
+  vm.gc.freeze++;
+  uint32_t n = vm.weak_pending_n;
+  Value* q = vm.weak_pending;
+  vm.weak_pending_n = 0;
+  vm.weak_pending = nullptr;  // drain 中新入队（不可能——回调内 GC 被 freeze 屏蔽）转下轮
+  vm.weak_pending_cap = 0;
+  for (uint32_t i = 0; i < n; i++) {
+    Value cb = q[i * 2], ref = q[i * 2 + 1];
+    uint32_t p1 = gc_pin(vm, cb);
+    uint32_t p2 = gc_pin(vm, ref);
+    Value out;
+    pyl_pcall(vm, cb, &ref, 1, &out);
+    gc_unpin(vm, p2);
+    gc_unpin(vm, p1);
+  }
+  vm.alloc_fn(vm.alloc_ud, q, 0, 0);
+  vm.gc.freeze--;
 }
 
 void gc_free_payload(VM& vm, GCObject* o) {
@@ -995,6 +1085,7 @@ static void gc_register_builtins() {
   gc_register_type(T_BYTEARRAY, "bytearray", gc_trav_none, gc_free_bytearray);
   gc_register_type(T_CHANNEL,   "channel",   gc_trav_none, gc_free_channel);  // 句柄式：实体在 native 注册表
   gc_register_type(T_THREAD,    "thread",    gc_trav_none, gc_free_thread);
+  gc_register_type(T_WEAKREF,   "weakref",   gc_trav_weakref, gc_free_weakref);  // v0.12
 }
 
 static void gc_ensure_registry() {

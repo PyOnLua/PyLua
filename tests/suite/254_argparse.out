@@ -1,0 +1,12 @@
+a.txt b.txt 3 9 slow
+Namespace(dst='b.txt', help=None, limit=9, mode='slow', src='a.txt', verbose=3)
+['base', 'a', 'b'] True None
+['base'] False None
+-8
+add x.py do_add
+rm y.py do_rm
+['cmd', 'func', 'help', 'target']
+usage: demo [-h] [-v] [--limit LIMIT] [--mode MODE] SRC DST
+True
+usage: tool [-h] {add,rm}
+True ['base', 'z']
