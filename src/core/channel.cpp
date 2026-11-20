@@ -101,13 +101,8 @@ static void thread_body(std::string mod, std::string qual, std::string args_ser,
   if (!vm) {
     payload = "vm_create failed";
   } else {
-    if (!script_dir.empty()) {
-      char* d = (char*)malloc(script_dir.size() + 1);
-      if (d) {
-        memcpy(d, script_dir.data(), script_dir.size() + 1);
-        vm->script_dir = d;  // vm_destroy 释放
-      }
-    }
+    if (!script_dir.empty())
+      pyl_set_script_dir(*vm, script_dir.c_str());  // v0.12：走统一入口（反射子 VM sys.path[0]）
     Value th_main = VAL_NONE;
     Value mv;
     pyl_run_threads_module(*vm);  // 懒加载（bootstrap 不含 threads，v0.10）

@@ -81,7 +81,7 @@ print(sum(g))                                # 14
 - **指令集**：`op(7) A(8) k(1) B(8) C(8)`，Lua 5.4 同型；63 条指令
 - **对象模型**：C3 多继承、魔术方法子集（比较全序推导/`__eq__` 反射）、@property/@classmethod/@staticmethod、f-string、四种推导式、生成器/协程、`yield from`、仅关键字参数、星号解包、切片赋值
 - **字节码分发**：`pyluac -o` 输出 **XTEA 加密 .plc**（防提取/防篡改；`--plain` 出调试明文）
-- **标准库**：math / time / random / sys / os / json / gc / weakref / cProfile + itertools / functools / collections / argparse / pathlib / logging / socket（同步 TCP）/ datetime / toml / csv / hashutil / serialize / subprocess / codecs / asyncio（含 TaskGroup）/ threads + 文件 I/O（`open`/`with`/行迭代；`sys.argv`/`stdout`/`stderr` CLI 全通）
+- **标准库**：math / time / random / sys / os / json / gc / weakref / cProfile + itertools / functools / collections / argparse / pathlib / logging / socket（同步 TCP）/ datetime / serialize / subprocess / codecs / asyncio（含 TaskGroup）/ threads + 文件 I/O（`open`/`with`/行迭代；`sys.argv`/`stdout`/`stderr` CLI 全通）
 
 ## 目录
 
@@ -99,9 +99,7 @@ print(sum(g))                                # 14
 ## 状态（v0.9，2026-11-20）
 
 - 一致性套件 **34/34**（非 stress；110/150/165/175/182/190/195/205/210/215/220/230 号期望由 CPython 生成或对拍），C++ 单测 122/122
-- ⚠️ 已知缺陷：GC stress 偶发 T_LIST 悬挂（~1–3%，toml+csv 组合；常规模式不受影响；定位数据与复现脚本见 [已知问题](docs/已知问题.md)）
 - v0.9 新增：**async socket 底座**（路径 A：Windows=**IOCP** / Linux,Android=epoll / macOS,iOS,BSD=kqueue；`asyncio.open_connection/sock_recv/sock_sendall/sock_accept/start_server`——独立与内嵌同源，无需宿主提供）
-- v0.8.1：asyncio 对齐 CPython 3.12 结构（无栈协程模型）；v0.8：async/await + asyncio 核心（CPython 对拍 13 项逐行一致）；v0.7：语言核心补全（`:=`/相对导入/嵌套星号/match 位置类模式/bigint 位运算）+ re 条件组；v0.6：属性 inline slots（19×→1.63×）+ serialize + re POSIX；v0.5.1：json=yyjson；v0.5：任意精度整数；v0.4：match/case、诊断升级、`--strip`、toml/csv/hashutil 脚本库
 - v0.3.6 新增：**管道操作符 `|>`**（`x |> f(args)` ⟺ `f(x, args...)`，流式数据清洗，PyLua 扩展）
 - v0.3.5 新增：**全吞可选链 `??.`**（缺键/缺属性亦得 None，吞窗口只在查找步）、**可选调用 `f?.(args)`**、`getattr` 三参标准形式
 - v0.3.4 新增：**空值安全操作符**（`?.` 可选链三形态 + `??` 空值合并，PyLua 扩展）

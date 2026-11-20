@@ -3,9 +3,6 @@
 # 无法进一致性套件；其形态在 docs/实施报告.md 冻结（门禁人工核验）。
 # 本文件覆盖：新模块的异常类型与消息形态（稳定字符串）
 
-import toml
-import csv
-import hashutil
 import os
 import os.path
 
@@ -16,24 +13,6 @@ def expect_error(fn, *args):
     except Exception as e:
         return type(e).__name__ + ': ' + str(e)
 
-# ---- toml 解析错误 ----
-print(expect_error(toml.loads, 'a = '))
-print(expect_error(toml.loads, 'a = @'))
-print(expect_error(toml.loads, '[a'))
-print(expect_error(toml.loads, 'a = "x'))
-print(expect_error(toml.loads, '= 1'))
-print(expect_error(toml.loads, 'a = 2023-01-01'))
-print(expect_error(toml.loads, '[a]\n[a]'))          # 重复表
-print(expect_error(toml.loads, 'a = 1\na = 2'))      # 重复键（assign_entry 覆盖检查?）
-
-# ---- toml dumps 错误 ----
-print(expect_error(toml.dumps, [1, 2]))              # 非 dict
-print(expect_error(toml.dumps, {'a': None}))         # None 不可表示
-print(expect_error(toml.dumps, {'a': {1: 2}}))       # 键非 str
-
-# ---- hashutil ----
-print(expect_error(hashutil.b64decode, 'ab@cd'))
-
 # ---- os / os.path ----
 print(expect_error(os.listdir, 'no_such_dir_xyz'))
 print(expect_error(os.path.getsize, 'no_such_file_xyz'))
@@ -42,10 +21,3 @@ os.mkdir('build/tmp/_e1')
 print(expect_error(os.mkdir, 'build/tmp/_e1'))       # 重复建
 os.rmdir('build/tmp/_e1')
 print(os.path.exists('build/tmp/_e1'))
-
-# ---- csv 往返稳定性（无异常路径）----
-src = 'a,"b,\n c",d\r\ne,f,g'
-rows0 = csv.parse(src)
-print(csv.parse(csv.format(rows0)) == rows0)
-print(csv.format(rows0) == 'a,"b,\n c",d\r\ne,f,g')
-print(csv.parse('x,"y"'))

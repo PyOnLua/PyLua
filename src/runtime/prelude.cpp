@@ -65,7 +65,25 @@ static const char* PRELUDE_SRC =
     "class ZeroDivisionError(ArithmeticError):\n"
     "    pass\n"
     "class GeneratorExit(BaseException):\n"
-    "    pass\n";
+    "    pass\n"
+    // v0.12：os.stat 形状层（native __os_stat 产 10 元组底座；类放 builtins 域
+    // 仅供 os.stat 包装——del 名后经 os.stat_result 仍可达）
+    "import os\n"
+    "class stat_result:\n"
+    "    def __init__(self, t):\n"
+    "        (self.st_mode, self.st_ino, self.st_dev, self.st_nlink, self.st_uid,\n"
+    "         self.st_gid, self.st_size, self.st_atime, self.st_mtime, self.st_ctime) = t\n"
+    "    def __getitem__(self, i):\n"
+    "        return (self.st_mode, self.st_ino, self.st_dev, self.st_nlink, self.st_uid,\n"
+    "                self.st_gid, self.st_size, self.st_atime, self.st_mtime, self.st_ctime)[i]\n"
+    "    def __len__(self):\n"
+    "        return 10\n"
+    "os.stat_result = stat_result\n"
+    "def _os_stat(p):\n"
+    "    return os.stat_result(os.__os_stat(p))\n"  // 经模块属性——del builtins 名后仍可达
+    "os.stat = _os_stat\n"
+    "del _os_stat\n"
+    "del stat_result\n";
 
 void rt_run_prelude(VM& vm) {
   if (getenv("PYLUA_NO_PRELUDE")) return;  // 调试开关：跳过 prelude（异常类不可用）
@@ -322,651 +340,6 @@ static const char* COLLECTIONS_SRC =
     "    return __create_class__(name, (), ns)\n";
 
 // ============================================================
-// v0.4 脚本库：csv / toml / hashutil
-// 纯文本处理与纯计算——按"非核心功能走语言库"原则以 PyLua 源实现
-// （datetime/os.path 依赖平台时间与文件系统 API，保留 native）。
-// raw string literal（R"PYL(...)PYL"）承载源码：免数百行引号转义。
-// 行为契约：错误消息与 tests/suite/155 冻结期望逐字一致。
-// ============================================================
-
-static const char* CSV_SRC = R"PYL(
-def parse(text):
-    rows = []
-    row = []
-    field = []
-    in_quotes = False
-    i = 0
-    n = len(text)
-    while i < n:
-        c = text[i]
-        if in_quotes:
-            if c == '"':
-                if i + 1 < n and text[i + 1] == '"':
-                    field.append('"')
-                    i = i + 2
-                else:
-                    in_quotes = False
-                    i = i + 1
-            else:
-                field.append(c)
-                i = i + 1
-        elif c == '"':
-            in_quotes = True
-            i = i + 1
-        elif c == ',':
-            row.append(''.join(field))
-            field = []
-            i = i + 1
-        elif c == '\n' or c == '\r':
-            if c == '\r' and i + 1 < n and text[i + 1] == '\n':
-                i = i + 1
-            row.append(''.join(field))
-            field = []
-            rows.append(row)
-            row = []
-            i = i + 1
-        else:
-            field.append(c)
-            i = i + 1
-    if field or row:
-        row.append(''.join(field))
-        rows.append(row)
-    return rows
-
-def format(rows):
-    out = []
-    first_row = True
-    for row in rows:
-        if not first_row:
-            out.append('\r\n')
-        first_row = False
-        first_col = True
-        for item in row:
-            if not first_col:
-                out.append(',')
-            first_col = False
-            f = str(item)
-            need_q = False
-            for c in f:
-                if c == ',' or c == '"' or c == '\n' or c == '\r':
-                    need_q = True
-                    break
-            if need_q:
-                out.append('"' + f.replace('"', '""') + '"')
-            else:
-                out.append(f)
-    return ''.join(out)
-)PYL";
-
-static const char* TOML_SRC = R"PYL(
-class _P:
-    def __init__(self, src):
-        self.s = src
-        self.i = 0
-        self.n = len(src)
-    def fail(self, msg):
-        raise ValueError('toml: ' + msg)
-    def ws(self):
-        while self.i < self.n and (self.s[self.i] == ' ' or self.s[self.i] == '\t'):
-            self.i = self.i + 1
-    def comment(self):
-        if self.i < self.n and self.s[self.i] == '#':
-            while self.i < self.n and self.s[self.i] != '\n':
-                self.i = self.i + 1
-    def wsnl(self):
-        while True:
-            self.ws()
-            self.comment()
-            if self.i < self.n and (self.s[self.i] == '\n' or self.s[self.i] == '\r'):
-                self.i = self.i + 1
-                continue
-            break
-    def _bare(self, c):
-        return (c >= '0' and c <= '9') or (c >= 'a' and c <= 'z') or \
-               (c >= 'A' and c <= 'Z') or c == '_' or c == '-'
-    def string(self):
-        q = self.s[self.i]
-        self.i = self.i + 1
-        if q == "'":
-            j = self.i
-            while self.i < self.n and self.s[self.i] != "'":
-                self.i = self.i + 1
-            if self.i >= self.n:
-                self.fail('unterminated literal string')
-            r = self.s[j:self.i]
-            self.i = self.i + 1
-            return r
-        out = []
-        while self.i < self.n and self.s[self.i] != '"':
-            c = self.s[self.i]
-            if c == '\n':
-                self.fail('newline in basic string')
-            if c == '\\':
-                self.i = self.i + 1
-                if self.i >= self.n:
-                    self.fail('bad escape')
-                e = self.s[self.i]
-                if e == 'n':
-                    out.append('\n')
-                elif e == 't':
-                    out.append('\t')
-                elif e == 'r':
-                    out.append('\r')
-                elif e == '"':
-                    out.append('"')
-                elif e == '\\':
-                    out.append('\\')
-                elif e == 'u':
-                    if self.n - self.i < 5:
-                        self.fail('bad \\u')
-                    cp = 0
-                    for k in range(1, 5):
-                        h = self.s[self.i + k]
-                        if h >= '0' and h <= '9':
-                            d = ord(h) - 48
-                        elif h >= 'a' and h <= 'f':
-                            d = ord(h) - 87
-                        elif h >= 'A' and h <= 'F':
-                            d = ord(h) - 55
-                        else:
-                            self.fail('bad \\u')
-                        cp = cp * 16 + d
-                    self.i = self.i + 4
-                    out.append(chr(cp))
-                else:
-                    self.fail('bad escape')
-                self.i = self.i + 1
-            else:
-                out.append(c)
-                self.i = self.i + 1
-        if self.i >= self.n:
-            self.fail('unterminated string')
-        self.i = self.i + 1
-        return ''.join(out)
-    def key_part(self):
-        if self.i < self.n and (self.s[self.i] == '"' or self.s[self.i] == "'"):
-            return self.string()
-        j = self.i
-        while self.i < self.n and self._bare(self.s[self.i]):
-            self.i = self.i + 1
-        if j == self.i:
-            self.fail('expected key')
-        return self.s[j:self.i]
-    def value(self):
-        self.ws()
-        if self.i >= self.n:
-            self.fail('expected value')
-        c = self.s[self.i]
-        if c == '"' or c == "'":
-            return self.string()
-        if c == '[':
-            return self.array()
-        if c == '{':
-            return self.inline()
-        if c == 't' and self.n - self.i >= 4 and self.s[self.i:self.i + 4] == 'true':
-            self.i = self.i + 4
-            return True
-        if c == 'f' and self.n - self.i >= 5 and self.s[self.i:self.i + 5] == 'false':
-            self.i = self.i + 5
-            return False
-        return self.number()
-    def _digits(self):
-        got = False
-        while self.i < self.n:
-            c = self.s[self.i]
-            if (c >= '0' and c <= '9') or c == '_':
-                self.i = self.i + 1
-                got = True
-            else:
-                break
-        return got
-    def number(self):
-        j = self.i
-        if self.i < self.n and (self.s[self.i] == '+' or self.s[self.i] == '-'):
-            self.i = self.i + 1
-        got = self._digits()
-        isf = False
-        if self.i < self.n and self.s[self.i] == '.':
-            isf = True
-            self.i = self.i + 1
-            if self._digits():
-                got = True
-        if self.i < self.n and (self.s[self.i] == 'e' or self.s[self.i] == 'E'):
-            isf = True
-            self.i = self.i + 1
-            if self.i < self.n and (self.s[self.i] == '+' or self.s[self.i] == '-'):
-                self.i = self.i + 1
-            self._digits()
-        if not got:
-            self.fail('invalid value')
-        if self.i < self.n and self.s[self.i] == '-':
-            self.fail('datetime values not supported')
-        t = self.s[j:self.i].replace('_', '')
-        if t[0] == '+':
-            t = t[1:]
-        if isf:
-            return float(t)
-        return int(t)
-    def array(self):
-        self.i = self.i + 1
-        l = []
-        self.wsnl()
-        if self.i < self.n and self.s[self.i] == ']':
-            self.i = self.i + 1
-            return l
-        while True:
-            l.append(self.value())
-            self.wsnl()
-            if self.i < self.n and self.s[self.i] == ',':
-                self.i = self.i + 1
-                self.wsnl()
-                if self.i < self.n and self.s[self.i] == ']':
-                    break
-                continue
-            break
-        if self.i >= self.n or self.s[self.i] != ']':
-            self.fail("expected ']'")
-        self.i = self.i + 1
-        return l
-    def inline(self):
-        self.i = self.i + 1
-        d = {}
-        self.ws()
-        if self.i < self.n and self.s[self.i] == '}':
-            self.i = self.i + 1
-            return d
-        while True:
-            self.entry(d)
-            self.ws()
-            if self.i < self.n and self.s[self.i] == ',':
-                self.i = self.i + 1
-                self.ws()
-                continue
-            break
-        if self.i >= self.n or self.s[self.i] != '}':
-            self.fail("expected '}'")
-        self.i = self.i + 1
-        return d
-    def entry(self, d):
-        keys = [self.key_part()]
-        self.ws()
-        while self.i < self.n and self.s[self.i] == '.':
-            self.i = self.i + 1
-            self.ws()
-            keys.append(self.key_part())
-            self.ws()
-        if self.i >= self.n or self.s[self.i] != '=':
-            self.fail("expected '='")
-        self.i = self.i + 1
-        v = self.value()
-        t = d
-        for k in keys[:-1]:
-            sub = t.get(k)
-            if not isinstance(sub, dict):
-                sub = {}
-                t[k] = sub
-            t = sub
-        last = keys[-1]
-        if last in t:
-            self.fail('duplicate key')
-        t[last] = v
-    def parse(self):
-        root = {}
-        cur = root
-        while True:
-            self.ws()
-            self.comment()
-            while self.i < self.n and (self.s[self.i] == '\n' or self.s[self.i] == '\r'):
-                self.i = self.i + 1
-            if self.i >= self.n:
-                break
-            if self.s[self.i] == '[':
-                arr = False
-                self.i = self.i + 1
-                if self.i < self.n and self.s[self.i] == '[':
-                    arr = True
-                    self.i = self.i + 1
-                self.ws()
-                path = [self.key_part()]
-                self.ws()
-                while self.i < self.n and self.s[self.i] == '.':
-                    self.i = self.i + 1
-                    self.ws()
-                    path.append(self.key_part())
-                    self.ws()
-                if self.i >= self.n or self.s[self.i] != ']':
-                    self.fail("expected ']'")
-                self.i = self.i + 1
-                if arr:
-                    if self.i >= self.n or self.s[self.i] != ']':
-                        self.fail("expected ']]'")
-                    self.i = self.i + 1
-                t = root
-                for k in path[:-1]:
-                    sub = t.get(k)
-                    if not isinstance(sub, dict):
-                        sub = {}
-                        t[k] = sub
-                    t = sub
-                last = path[-1]
-                leaf = t.get(last)
-                if arr:
-                    if leaf is None:
-                        arrl = []
-                        t[last] = arrl
-                    elif isinstance(leaf, list):
-                        arrl = leaf
-                    else:
-                        self.fail('conflicting table definition')
-                    cur = {}
-                    arrl.append(cur)
-                else:
-                    if leaf is not None:
-                        self.fail('duplicate table definition')
-                    cur = {}
-                    t[last] = cur
-            else:
-                self.entry(cur)
-                self.ws()
-                self.comment()
-        return root
-
-def _enc_str(s):
-    out = ['"']
-    for c in s:
-        if c == '"':
-            out.append('\\"')
-        elif c == '\\':
-            out.append('\\\\')
-        elif c == '\n':
-            out.append('\\n')
-        elif c == '\t':
-            out.append('\\t')
-        elif c == '\r':
-            out.append('\\r')
-        else:
-            out.append(c)
-    out.append('"')
-    return ''.join(out)
-
-def _enc_key(k):
-    bare = len(k) > 0
-    for c in k:
-        if not ((c >= '0' and c <= '9') or (c >= 'a' and c <= 'z') or \
-                (c >= 'A' and c <= 'Z') or c == '_' or c == '-'):
-            bare = False
-            break
-    if bare:
-        return k
-    return _enc_str(k)
-
-def _enc_val(v, depth):
-    if depth > 32:
-        raise ValueError('toml: too deep')
-    if v is None:
-        raise ValueError('toml: cannot dump None')
-    if v is True:
-        return 'true'
-    if v is False:
-        return 'false'
-    if isinstance(v, int):
-        return str(v)
-    if isinstance(v, float):
-        return str(v)
-    if isinstance(v, str):
-        return _enc_str(v)
-    if isinstance(v, list):
-        parts = []
-        for x in v:
-            parts.append(_enc_val(x, depth + 1))
-        return '[' + ', '.join(parts) + ']'
-    if isinstance(v, dict):
-        parts = []
-        for k in v:
-            if not isinstance(k, str):
-                raise ValueError('toml: keys must be str')
-            parts.append(_enc_key(k) + ' = ' + _enc_val(v[k], depth + 1))
-        return '{' + ', '.join(parts) + '}'
-    raise ValueError("toml: unsupported value '" + type(v).__name__ + "'")
-
-def _is_table_array(v):
-    if not isinstance(v, list) or len(v) == 0:
-        return False
-    for x in v:
-        if not isinstance(x, dict):
-            return False
-    return True
-
-def _dump_table(d, out, path, depth):
-    if depth > 32:
-        raise ValueError('toml: too deep')
-    for k in d:
-        if not isinstance(k, str):
-            raise ValueError('toml: keys must be str')
-        v = d[k]
-        if isinstance(v, dict) or _is_table_array(v):
-            continue
-        out.append(_enc_key(k) + ' = ' + _enc_val(v, 0) + '\n')
-    for k in d:
-        v = d[k]
-        if isinstance(v, dict):
-            path.append(_enc_key(k))
-            out.append('\n[' + '.'.join(path) + ']\n')
-            _dump_table(v, out, path, depth + 1)
-            path.pop()
-        elif _is_table_array(v):
-            path.append(_enc_key(k))
-            for t in v:
-                out.append('\n[[' + '.'.join(path) + ']]\n')
-                _dump_table(t, out, path, depth + 1)
-            path.pop()
-
-def loads(s):
-    return _P(str(s)).parse()
-
-def loads_file(path):
-    fp = open(path, 'r')
-    try:
-        return loads(fp.read())
-    finally:
-        fp.close()
-
-def dumps(d):
-    if not isinstance(d, dict):
-        raise TypeError('dumps expects dict')
-    out = []
-    _dump_table(d, out, [], 0)
-    r = ''.join(out)
-    if r and r[-1] == '\n':
-        r = r[:-1]
-    return r
-)PYL";
-
-static const char* HASHUTIL_SRC = R"PYL(
-_B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
-
-# 字符串 → UTF-8 字节序列（PyLua str 为字符级语义：len/下标/迭代均按字符；
-# 哈希/编码按 UTF-8 字节流——与 CPython bytes(s, 'utf-8') 对齐）
-def _utf8bytes(s):
-    out = []
-    for ch in s:
-        c = ord(ch)
-        if c < 0x80:
-            out.append(c)
-        elif c < 0x800:
-            out.append(0xC0 | (c >> 6))
-            out.append(0x80 | (c & 0x3F))
-        elif c < 0x10000:
-            out.append(0xE0 | (c >> 12))
-            out.append(0x80 | ((c >> 6) & 0x3F))
-            out.append(0x80 | (c & 0x3F))
-        else:
-            out.append(0xF0 | (c >> 18))
-            out.append(0x80 | ((c >> 12) & 0x3F))
-            out.append(0x80 | ((c >> 6) & 0x3F))
-            out.append(0x80 | (c & 0x3F))
-    return out
-
-def b64encode(s):
-    b = _utf8bytes(str(s))
-    out = []
-    n = len(b)
-    i = 0
-    while i + 3 <= n:
-        v = (b[i] << 16) | (b[i + 1] << 8) | b[i + 2]
-        out.append(_B64[(v >> 18) & 63])
-        out.append(_B64[(v >> 12) & 63])
-        out.append(_B64[(v >> 6) & 63])
-        out.append(_B64[v & 63])
-        i = i + 3
-    if n - i == 1:
-        v = b[i] << 16
-        out.append(_B64[(v >> 18) & 63])
-        out.append(_B64[(v >> 12) & 63])
-        out.append('==')
-    elif n - i == 2:
-        v = (b[i] << 16) | (b[i + 1] << 8)
-        out.append(_B64[(v >> 18) & 63])
-        out.append(_B64[(v >> 12) & 63])
-        out.append(_B64[(v >> 6) & 63])
-        out.append('=')
-    return ''.join(out)
-
-def b64decode(s):
-    s = str(s)
-    n = len(s)
-    while n > 0 and s[n - 1] == '=':
-        n = n - 1
-    out = []
-    acc = 0
-    bits = 0
-    for i in range(n):
-        c = s[i]
-        if c >= 'A' and c <= 'Z':
-            d = ord(c) - 65
-        elif c >= 'a' and c <= 'z':
-            d = ord(c) - 71
-        elif c >= '0' and c <= '9':
-            d = ord(c) + 4
-        elif c == '+':
-            d = 62
-        elif c == '/':
-            d = 63
-        elif c == '\n' or c == '\r' or c == ' ':
-            continue
-        else:
-            raise ValueError('b64decode: invalid character')
-        acc = (acc << 6) | d
-        bits = bits + 6
-        if bits >= 8:
-            bits = bits - 8
-            out.append(chr((acc >> bits) & 0xFF))
-    return ''.join(out)
-
-def _make_crc_table():
-    t = []
-    for i in range(256):
-        c = i
-        for _ in range(8):
-            if c & 1:
-                c = (c >> 1) ^ 0xEDB88320
-            else:
-                c = c >> 1
-        t.append(c)
-    return t
-
-_CRC_TABLE = _make_crc_table()
-
-def crc32(s):
-    b = _utf8bytes(str(s))
-    c = 0xFFFFFFFF
-    for x in b:
-        c = _CRC_TABLE[(c ^ x) & 0xFF] ^ (c >> 8)
-    return c ^ 0xFFFFFFFF
-
-_SHA_K = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
-          0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
-          0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
-          0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-          0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
-          0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
-          0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-          0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-          0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
-          0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
-          0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]
-
-def _rotr32(x, n):
-    return ((x >> n) | (x << (32 - n))) & 0xFFFFFFFF
-
-def sha256_hex(s):
-    b = _utf8bytes(str(s))
-    n = len(b)
-    bits = n * 8
-    total = n + 1
-    while total % 64 != 56:
-        total = total + 1
-    total = total + 8
-    def byteat(i):
-        if i < n:
-            return b[i]
-        if i == n:
-            return 0x80
-        if i >= total - 8:
-            return (bits >> ((total - 1 - i) * 8)) & 0xFF
-        return 0
-    h = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-         0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
-    K = _SHA_K
-    off = 0
-    while off < total:
-        w = [0 for _ in range(64)]
-        for i in range(16):
-            w[i] = (byteat(off + i * 4) << 24) | (byteat(off + i * 4 + 1) << 16) | \
-                   (byteat(off + i * 4 + 2) << 8) | byteat(off + i * 4 + 3)
-        for i in range(16, 64):
-            s0 = _rotr32(w[i - 15], 7) ^ _rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3)
-            s1 = _rotr32(w[i - 2], 17) ^ _rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10)
-            w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & 0xFFFFFFFF
-        a = h[0]
-        b2 = h[1]
-        c = h[2]
-        d = h[3]
-        e = h[4]
-        f = h[5]
-        g = h[6]
-        hh = h[7]
-        for i in range(64):
-            S1 = _rotr32(e, 6) ^ _rotr32(e, 11) ^ _rotr32(e, 25)
-            ch = (e & f) ^ ((~e) & g)
-            t1 = (hh + S1 + ch + K[i] + w[i]) & 0xFFFFFFFF
-            S0 = _rotr32(a, 2) ^ _rotr32(a, 13) ^ _rotr32(a, 22)
-            maj = (a & b2) ^ (a & c) ^ (b2 & c)
-            t2 = S0 + maj
-            hh = g
-            g = f
-            f = e
-            e = (d + t1) & 0xFFFFFFFF
-            d = c
-            c = b2
-            b2 = a
-            a = (t1 + t2) & 0xFFFFFFFF
-        h[0] = (h[0] + a) & 0xFFFFFFFF
-        h[1] = (h[1] + b2) & 0xFFFFFFFF
-        h[2] = (h[2] + c) & 0xFFFFFFFF
-        h[3] = (h[3] + d) & 0xFFFFFFFF
-        h[4] = (h[4] + e) & 0xFFFFFFFF
-        h[5] = (h[5] + f) & 0xFFFFFFFF
-        h[6] = (h[6] + g) & 0xFFFFFFFF
-        h[7] = (h[7] + hh) & 0xFFFFFFFF
-        off = off + 64
-    out = []
-    for x in h:
-        out.append('%08x' % x)
-    return ''.join(out)
-)PYL";
-
-
 static const char* ASYNCIO_SRC = R"PYL(
 # asyncio 核心（v0.8.1）——**无栈 async/await 协程模型**：
 # async 函数编译为生成器（帧即状态机，await=yield 挂起点，协程间以 send 值传递），
@@ -2015,6 +1388,356 @@ def __th_main(mod, qual, args_ser, cids):
 // required/dest/metavar、--flag=value、add_subparsers/set_defaults、format_usage/
 // format_help）。不支持：nargs、长选项前缀缩写、互斥组、parse_known_args、-fvalue
 // 连写。error() → stderr + exit(2)（硬退出，CLI 观感一致）；依赖 sys.argv（CLI 填充）
+// v0.12：io 模块——StringIO/BytesIO 内存流（D9 纯内存走语言库）+ IOBase 形状 +
+// open 别名 + SEEK 常量。简化差异（对 CPython）：seek 超尾钳到 [0,len]（CPython
+// 允许越界+填充）、truncate 不补 \0、readlines 的 hint 忽略、脚本层 write 拼接 O(n)
+// v0.12：typing 薄壳 + @typed 运行时校验（全脚本层，D9）。注解为源码串形态
+//（PEP 563 同型）——@typed 解析串做校验：内置名单/Optional/Union/容器外壳（只验
+// 容器类型不验参数化元素）/Callable/Any；**未知类型名恒通过**（宽松——自定义类
+// 校验列后续）；None 接受 NoneType
+static const char* TYPING_SRC = R"PYL(
+class _T:
+    def __init__(self, name):
+        self._n = name
+    def __getitem__(self, arg):
+        return _T(self._n + '[' + (repr(arg) if not isinstance(arg, _T) else arg._n) + ']')
+    def __repr__(self):
+        return self._n
+    def __or__(self, other):
+        return _T(self._n + ' | ' + repr(other))
+Any = _T('Any')
+List = _T('List'); Dict = _T('Dict'); Tuple = _T('Tuple'); Set = _T('Set')
+FrozenSet = _T('FrozenSet'); Optional = _T('Optional'); Union = _T('Union')
+Callable = _T('Callable'); Iterable = _T('Iterable'); Sequence = _T('Sequence')
+Mapping = _T('Mapping')
+
+def _split_top(s):
+    parts = []
+    cur = ''
+    depth = 0
+    for ch in s:
+        if ch == '[':
+            depth += 1
+        elif ch == ']':
+            depth -= 1
+        if ch in ',|' and depth == 0:
+            parts.append(cur)
+            cur = ''
+        else:
+            cur += ch
+    if cur:
+        parts.append(cur)
+    return parts
+
+def _tnames(t):
+    # 类型源码串 → 可接受类型名集合。参数化外壳只验头（元素不校验，文档化简化）；
+    # Optional/Union 展开元素；字面量引号剥壳
+    t = t.strip()
+    if len(t) >= 2 and t[0] == t[-1] and t[0] in (chr(34), chr(39)):
+        t = t[1:-1].strip()
+    if not t:
+        return set()
+    if t in ('Any', 'object', '...'):
+        return {'Any'}
+    i = t.find('[')
+    if i > 0 and t.endswith(']'):
+        head = t[:i].strip()
+        inner = t[i + 1:-1]
+        if head in ('Optional', 'Union'):
+            names = set()
+            for part in _split_top(inner):
+                names |= _tnames(part.strip())
+            if head == 'Optional':
+                names.add('None')
+            return names
+        return {head}
+    if '|' in t:
+        names = set()
+        for part in _split_top(t):
+            names |= _tnames(part.strip())
+        return names
+    return {t}
+
+_KNOWN = {'int', 'str', 'float', 'bool', 'list', 'dict', 'tuple', 'set', 'frozenset',
+          'bytes', 'bytearray', 'None', 'Any', 'object', 'Callable', 'List', 'Dict',
+          'Tuple', 'Set', 'FrozenSet', 'Iterable', 'Sequence', 'Mapping'}
+
+def _base_ok(v, tn):
+    vn = type(v).__name__
+    if tn in ('Any', 'object'):
+        return True
+    if tn == 'None':
+        return v is None
+    if tn in ('Callable',):
+        return callable(v)
+    if tn == 'int' and vn == 'bool':
+        return True
+    if tn in ('List', 'Iterable', 'Sequence') and vn in ('list', 'tuple'):
+        return True
+    if tn in ('Set',) and vn in ('set', 'frozenset'):
+        return True
+    if tn in ('Mapping', 'Dict') and vn == 'dict':
+        return True
+    if tn == 'float' and vn == 'int':
+        return True
+    if tn not in _KNOWN:
+        return True   # 未知/自定义类型名：宽松通过（校验自定义类列后续）
+    return vn == tn
+
+def _check(v, t, who):
+    if not isinstance(t, str):
+        return
+    for tn in _tnames(t):  # 集合语义：任一类型名匹配即通过（Union/Optional 语义）
+        if _base_ok(v, tn):
+            return
+    raise TypeError(who + ': expect ' + t + ', got ' + type(v).__name__)
+
+def typed(fn):
+    ann = fn.__annotations__
+    if not ann:
+        return fn
+    names = [k for k in ann if k != 'return']
+    def wrapper(*a, **kw):
+        for i in range(len(a)):
+            if i < len(names) and names[i] in ann:
+                _check(a[i], ann[names[i]], names[i])
+        for k in kw:
+            if k in ann:
+                _check(kw[k], ann[k], k)
+        r = fn(*a, **kw)
+        if 'return' in ann:
+            _check(r, ann['return'], 'return')
+        return r
+    return wrapper
+)PYL";
+
+static const char* IO_SRC = R"PYL(
+SEEK_SET = 0
+SEEK_CUR = 1
+SEEK_END = 2
+
+class UnsupportedOperation(IOError, ValueError):
+    pass
+
+class IOBase:
+    def __init__(self):
+        self._closed = False
+    @property
+    def closed(self):
+        return self._closed
+    def readable(self):
+        return False
+    def writable(self):
+        return False
+    def seekable(self):
+        return False
+    def flush(self):
+        self._chk()
+    def fileno(self):
+        raise UnsupportedOperation('fileno: not a real file')
+    def close(self):
+        self._closed = True
+    def _chk(self):
+        if self._closed:
+            raise ValueError('I/O operation on closed file')
+    def __enter__(self):
+        return self
+    def __exit__(self, *e):
+        self.close()
+        return False
+
+class StringIO(IOBase):
+    def __init__(self, initial_value=''):
+        IOBase.__init__(self)
+        if initial_value is None:
+            initial_value = ''
+        self._b = str(initial_value)
+        self._p = 0
+    def readable(self):
+        return True
+    def writable(self):
+        return True
+    def seekable(self):
+        return True
+    def getvalue(self):
+        self._chk()
+        return self._b
+    def read(self, size=-1):
+        self._chk()
+        if size is None or size < 0:
+            r = self._b[self._p:]
+            self._p = len(self._b)
+            return r
+        r = self._b[self._p:self._p + size]
+        self._p = self._p + len(r)
+        return r
+    def readline(self, size=-1):
+        self._chk()
+        i = self._p
+        n = len(self._b)
+        while i < n and self._b[i] != '\n':
+            i = i + 1
+        end = i + 1 if i < n else n
+        if size is not None and size >= 0 and end - self._p > size:
+            end = self._p + size
+        r = self._b[self._p:end]
+        self._p = end
+        return r
+    def readlines(self, hint=-1):
+        self._chk()
+        out = []
+        while True:
+            line = self.readline()
+            if line == '':
+                return out
+            out.append(line)
+    def write(self, s):
+        self._chk()
+        s = str(s)
+        if self._p >= len(self._b):
+            self._b = self._b + s
+        else:
+            self._b = self._b[:self._p] + s + self._b[self._p + len(s):]
+        self._p = self._p + len(s)
+        return len(s)
+    def writelines(self, lines):
+        self._chk()
+        for s in lines:
+            self.write(s)
+    def seek(self, pos, whence=0):
+        self._chk()
+        if whence == 0:
+            p = pos
+        elif whence == 1:
+            p = self._p + pos
+        elif whence == 2:
+            p = len(self._b) + pos
+        else:
+            raise ValueError('invalid whence')
+        if p < 0:
+            raise ValueError('negative seek position')
+        n = len(self._b)
+        self._p = p if p < n else n
+        return self._p
+    def tell(self):
+        self._chk()
+        return self._p
+    def truncate(self, size=None):
+        self._chk()
+        n = self._p if size is None else size
+        if n < 0:
+            raise ValueError('negative truncate size')
+        if n < len(self._b):
+            self._b = self._b[:n]
+        return len(self._b)
+    def __iter__(self):
+        self._chk()
+        while True:
+            line = self.readline()
+            if line == '':
+                return
+            yield line
+
+class BytesIO(IOBase):
+    def __init__(self, initial_bytes=None):
+        IOBase.__init__(self)
+        if initial_bytes is None:
+            initial_bytes = b''
+        if not isinstance(initial_bytes, bytes) and not isinstance(initial_bytes, bytearray):
+            raise TypeError('BytesIO expects bytes')
+        self._b = bytes(initial_bytes)
+        self._p = 0
+    def readable(self):
+        return True
+    def writable(self):
+        return True
+    def seekable(self):
+        return True
+    def getvalue(self):
+        self._chk()
+        return self._b
+    def read(self, size=-1):
+        self._chk()
+        if size is None or size < 0:
+            r = self._b[self._p:]
+            self._p = len(self._b)
+            return r
+        r = self._b[self._p:self._p + size]
+        self._p = self._p + len(r)
+        return r
+    def readline(self, size=-1):
+        self._chk()
+        i = self._p
+        n = len(self._b)
+        while i < n and self._b[i:i + 1] != b'\n':
+            i = i + 1
+        end = i + 1 if i < n else n
+        if size is not None and size >= 0 and end - self._p > size:
+            end = self._p + size
+        r = self._b[self._p:end]
+        self._p = end
+        return r
+    def readlines(self, hint=-1):
+        self._chk()
+        out = []
+        while True:
+            line = self.readline()
+            if line == b'':
+                return out
+            out.append(line)
+    def write(self, s):
+        self._chk()
+        if not isinstance(s, bytes) and not isinstance(s, bytearray):
+            raise TypeError('BytesIO.write expects bytes')
+        s = bytes(s)
+        if self._p >= len(self._b):
+            self._b = self._b + s
+        else:
+            self._b = self._b[:self._p] + s + self._b[self._p + len(s):]
+        self._p = self._p + len(s)
+        return len(s)
+    def writelines(self, lines):
+        self._chk()
+        for s in lines:
+            self.write(s)
+    def seek(self, pos, whence=0):
+        self._chk()
+        if whence == 0:
+            p = pos
+        elif whence == 1:
+            p = self._p + pos
+        elif whence == 2:
+            p = len(self._b) + pos
+        else:
+            raise ValueError('invalid whence')
+        if p < 0:
+            raise ValueError('negative seek position')
+        n = len(self._b)
+        self._p = p if p < n else n
+        return self._p
+    def tell(self):
+        self._chk()
+        return self._p
+    def truncate(self, size=None):
+        self._chk()
+        n = self._p if size is None else size
+        if n < 0:
+            raise ValueError('negative truncate size')
+        if n < len(self._b):
+            self._b = self._b[:n]
+        return len(self._b)
+    def __iter__(self):
+        self._chk()
+        while True:
+            line = self.readline()
+            if line == b'':
+                return
+            yield line
+
+# io.open = builtins open（右侧查 builtins；与 CPython io.open 同为 open 的引用）
+open = open
+)PYL";
+
 static const char* ARGPARSE_SRC = R"PYL(
 import sys
 
@@ -2846,14 +2569,13 @@ void rt_run_script_modules(VM& vm) {
   run_script_module(vm, "itertools", ITERTOOLS_SRC);
   run_script_module(vm, "functools", FUNCTOOLS_SRC);
   run_script_module(vm, "collections", COLLECTIONS_SRC);
-  run_script_module(vm, "csv", CSV_SRC);          // v0.4：纯文本/纯计算走脚本库
-  run_script_module(vm, "toml", TOML_SRC);
-  run_script_module(vm, "hashutil", HASHUTIL_SRC);
   run_script_module(vm, "asyncio", ASYNCIO_SRC);      // v0.8：async/await 核心（无 I/O；libuv 后置段）
   run_script_module(vm, "codecs", CODECS_SRC);        // v0.11：encode/decode/lookup/open 形状层（本体在 native codec 底座）
   run_script_module(vm, "datetime", DATETIME_SRC);
   run_script_module(vm, "subprocess", SUBPROCESS_SRC);  // v0.11：os.system 直通 + 捕获/隐藏（Python 兼容形状子集）    // v0.10：timedelta/timezone/datetime（D9 迁语言库）
   run_script_module(vm, "argparse", ARGPARSE_SRC);      // v0.12：CLI 参数解析（CPython 子集）
+  run_script_module(vm, "io", IO_SRC);                  // v0.12：StringIO/BytesIO + IOBase 形状
+  run_script_module(vm, "typing", TYPING_SRC);           // v0.12：薄壳 + @typed 校验
   run_script_module(vm, "pathlib", PATHLIB_SRC);        // v0.12：Path 路径对象
   run_script_module(vm, "logging", LOGGING_SRC);        // v0.12：日志（级别/格式/轮转）
   run_script_module(vm, "socket", SOCKET_SRC);          // v0.12：同步 TCP（底座 __sock_*）

@@ -1,0 +1,18 @@
+a = "hello \z
+     world"
+print(a)
+b = "x\z
+\z
+   y"
+print(b)
+c = b"ab\z
+         cd"
+print(c, len(c))
+d = "aaa\z   bbb"
+print(d)
+print(len(a), len(b), len(d))
+e = "first\z
+        second\z
+        third"
+print(e)
+print('z-ok')

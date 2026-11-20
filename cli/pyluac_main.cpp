@@ -51,7 +51,7 @@ int main(int argc, char** argv) {
       vm_destroy(vm);
       return 1;
     }
-    printf("compiled -> %s (%s%s)\n", out, plain ? "plain v2" : "encrypted v3",
+    printf("compiled -> %s (%s%s)\n", out, plain ? "plain v2" : "encrypted v5",
            strip ? ", stripped" : "");
   }
   if (!dump && !out) {

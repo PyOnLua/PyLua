@@ -1,13 +1,24 @@
-# z10 — GC stress 偶发 T_LIST items 悬挂复现脚本（v0.9 已知缺陷，非套件）
-# 触发条件：toml 往返 + csv.format 组合 + PYLUA_GC_STRESS=1；单项不触发。
+# GC 压测复现（v0.9 原始用例为 toml+csv 组合触发 strtab 悬挂——v0.12 三模块移除后
+# 改写为等强度纯语言负载：嵌套容器 + str 拼接 + 生成器混合，保持该 GC 回归资产
+# 供验证协议使用）
 # 用法：for i in $(seq 1 100); do PYLUA_GC_STRESS=1 ./build/pylua tests/gc_bug_repro.pyl >/dev/null 2>&1 || echo crash; done
-# 已定位数据（详见 docs/已知问题.md v0.9 节）：
-#   崩点 mark_obj_gray(gc.cpp) ← traverse_obj T_LIST 分支；
-#   宿主 size=2 cap=8 的 list（csv.format 输入内层行）；item[1] 单字节 +1 污染
-#   （0x01d9a7bc13d0 → 0x02d9a7bc13d0，bit33 置位）；触发函数=csv.format。
-# 定位辅助：pylua_main.cpp 内置 crash handler（CRASH code/addr/rva + 回溯）；
-# gc_debug_validate 补 T_LIST/TUPLE 校验后可确定性捕获（本轮撤回，PYL_VM_TRACE 守卫）。
-import toml, csv
-d = toml.loads('title = "d"\n[s]\np = [1, 2]\n[[f]]\nn = "a"\n')
-print(toml.loads(toml.dumps(d)) == d)
-print(csv.format([['a', 'b,c'], ['x', '']]))
+def gen(n):
+    for i in range(n):
+        yield 'k' + str(i)
+
+def build(n):
+    d = {}
+    for k in gen(n):
+        d[k] = [k, k * 2, {k: (k, len(k))}]
+    return d
+
+def consume(d):
+    total = 0
+    for k, v in d.items():
+        total += len(v[0]) + v[1].count('k') + len(v[2])
+    return total
+
+acc = 0
+for round in range(30):
+    acc += consume(build(400))
+print('gc-repro-ok', acc > 0)

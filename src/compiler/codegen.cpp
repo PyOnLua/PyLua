@@ -56,6 +56,9 @@ struct FnState {
   uint32_t flags = 0;
   std::vector<LoopCtx> loops;
   std::vector<FinallyCtx> finallies;
+  int try_depth = 0;  // v0.12 TCO
+  Str* annot = nullptr;  // v0.12：def 节点注解串透传（finish_proto 落 Proto）：活跃 try（含 except-only）深度——尾调用识别的排除项
+                       //（tailcall 切 proto 后 pc 不在旧 tryb 区间，except 捕获语义会漂移）
   // 延迟回填：循环嵌套于 try/with 内时，break 需跳过包裹语句的 finally 正常副本
   std::vector<std::pair<uint32_t, int>> deferred_breaks;  // (jmp_pc, 压栈深度)
   std::vector<int> exc_regs;      // 当前异常值寄存器栈（bare raise 用）
@@ -1079,6 +1082,7 @@ struct Codegen {
     p->name = name_c ? pyl_str_c(fs->vm, name_c) : nullptr;
     p->source = fs->source;
     p->module_name = nullptr;
+    p->annot = fs->annot;  // v0.12：注解源码串（GC trav 挂根）
     p->ncode = (uint32_t)fs->code.size();
     p->code = (Instruction*)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->code.size() + 1) * sizeof(Instruction));
     memcpy(p->code, fs->code.data(), fs->code.size() * sizeof(Instruction));
@@ -1226,6 +1230,7 @@ struct Codegen {
     child.bound = bound;
     child.global_decl = gdecl;
     child.nonlocal_decl = nldecl;
+    child.annot = e->annot;  // v0.12：注解串（lambda 恒 null）
     // global/nonlocal 声明名不得成为局部寄存器（仍为全局/外层捕获）
     for (Str* s : order) {
       if (gdecl.count(s) || nldecl.count(s)) continue;
@@ -1764,12 +1769,24 @@ struct Codegen {
         return;
       case NK_Return: {
         int r;
+        // v0.12 TCO 尾位识别：return 的最外层表达式是单次直呼调用（NK_Call）且
+        // 不在 try/finally/with 保护内（tailcall 切 proto 后旧 tryb/finally 语义会
+        // 漂移——保守降级为普通 CALL+RETURN，语义零偏差）。识别法：表达式生成后
+        // 末指令 op==OP_CALL 且 A==返回寄存器 → 原位改写 OP_TAILCALL（其后的
+        // RETURN 作 native/生成器分支的收尾，函数路径永不执行）
+        bool tail_cand = n->a && n->a->kind == NK_Call && fs->finallies.empty() &&
+                         fs->try_depth == 0;
         if (n->a) {
           r = exp(fs, n->a);
           if (err.msg.size()) return;
         } else {
           r = fs->reg();
           fs->emit(mk_iABC(OP_LOADNIL, r, 0, 0));
+        }
+        if (tail_cand && fs->here() > 0) {
+          Instruction li = fs->code[fs->here() - 1];
+          if ((li & 0x7F) == (Instruction)OP_CALL && i_a(li) == (uint8_t)r)
+            fs->code[fs->here() - 1] = (li & ~(Instruction)0x7F) | (Instruction)OP_TAILCALL;
         }
         emit_finally_chain(fs);
         if (err.msg.size()) return;
@@ -2267,6 +2284,7 @@ struct Codegen {
                                                                  : fs->locals.size());
     bool has_finally = n->b != nullptr;
     if (has_finally) fs->finallies.push_back({n->b, -1});  // 先压栈：try 体/子句编译期内联可见
+    fs->try_depth++;  // v0.12 TCO：except-only try 也排除尾调用（finally 已由 finallies 覆盖）
     fs->tryb.push_back({fs->here(), 0, 0, depth});
     size_t tb_idx = fs->tryb.size() - 1;
     for (Node* s : n->kids) {
@@ -2346,6 +2364,7 @@ struct Codegen {
       fs->finallies.pop_back();
       flush_deferred_breaks(fs);  // break 落点越过本 try
     }
+    fs->try_depth--;  // v0.12 TCO：try 语句生成完毕（finally 有无都减）
     for (uint32_t ce : clause_exits)
       fs->code[ce] = mk_iJ(OP_JMP, (int32_t)(fs->here() - ce - 1));
   }
@@ -2370,6 +2389,7 @@ struct Codegen {
     // finally 上下文先压栈再编译 body：break/continue/return 内联 exit(None)
     // （此前压栈晚于 body，体内控制流跳转时链为空 → __exit__ 从不被调用）
     fs->finallies.push_back({nullptr, wl});
+    fs->try_depth++;  // v0.12 TCO：with 体同 try 排除尾调用
     // val = mgr.__enter__()：GETFIELD 绑定 self，无参调用
     int f = fs->reg();
     fs->emit(mk_iABC(OP_GETFIELD, f, wl, fs->kstr(fs->intern_c("__enter__"))));
@@ -2433,6 +2453,7 @@ struct Codegen {
     emit_finally_chain(fs);
     if (err.msg.size()) return;
     fs->finallies.pop_back();
+    fs->try_depth--;  // v0.12 TCO
     // 抑制路径汇合点（__exit__ 已按异常调用过，不再走正常 exit）
     fs->code[j_ok] = mk_iAsBx(OP_JMPT, sup, (int32_t)(fs->here() - j_ok - 1));
     flush_deferred_breaks(fs);  // 本层 break 落点越过本管理器（外层 exit 已在 break 处内联）
@@ -2535,7 +2556,7 @@ Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname,
     return nullptr;
   }
   NodeArena arena;
-  Parser ps(vm, std::move(toks), arena, chunkname);
+  Parser ps(vm, std::move(toks), arena, chunkname, src, len);
   Node* mod = ps.parse_module();
   if (!mod) {
     vm.gc.freeze--;

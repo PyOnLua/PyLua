@@ -95,6 +95,7 @@ enum Op : uint8_t {
   OP_SETKWDEF,
   OP_ISNONE,  // R[A] = (R[B] is None)（空安全操作符支撑，v0.3.4）
   OP_TRYGETFIELD, OP_TRYGETTABLE,  // ??. 全吞取值：miss → None（v0.3.5）
+  OP_TAILCALL,  // v0.12 尾调用（语言级 TCO）：return f(...) 帧复用不压 CallInfo
   OP_COUNT
 };
 
@@ -189,6 +190,7 @@ struct Proto {
   ICSlot* ics;                    // 内联缓存侧表（懒分配，长度 ncode）
   uint8_t numparams; uint8_t ndefaults; uint8_t is_vararg; uint8_t has_kwargs;
   uint8_t maxstack; uint32_t flags;
+  Str* annot;   // v0.12：注解源码串（ 分隔 name/src 对；null=无注解——GC trav 挂根）
 };
 enum ProtoFlags : uint32_t { PF_GENERATOR = 1, PF_CLASSBODY = 2, PF_VARARGS = 4 };
 struct Function { GCObject h; Proto* p; Upvalue** upvals; uint8_t nupvals; List* defaults;
@@ -213,7 +215,7 @@ struct ByteArray { GCObject h; uint8_t* data; uint32_t size; uint32_t cap; };
 // std（v0.12）：1=sys.stdout 2=sys.stderr——fp 恒 nullptr，实流运行时解析 vm.out/
 // vm.errout（suite 捕获重定向兼容）；禁显式 close、GC free 钩子跳过 fclose
 struct File     { GCObject h; FILE* fp; uint8_t writable; uint8_t closed; uint8_t binary;
-                  Str* enc; Str* errs; uint8_t std; };
+                  Str* enc; Str* errs; uint8_t std; Str* name; Str* mode_s; };
 // 正则（re 模块）：prog → C++ RegexProg（编译产物；GC 回收时 delete）
 // pattern 为 Value（str|bytes，v0.11——bytes 模式产 bytes 组；repr/属性原样）
 struct Regex    { GCObject h; Value pattern; uint32_t flags; void* prog; };
@@ -308,7 +310,9 @@ enum GCPhase : uint8_t { GCS_PAUSE = 0, GCS_PROPAGATE, GCS_ATOMIC, GCS_SWEEP };
 struct GC {
   GCObject* objects;             // 全部对象链
   GCObject** gray; uint32_t gray_n, gray_cap;
-  GCObject** remembered; uint32_t rem_n, rem_cap;
+  GCObject** remembered; uint32_t rem_n, rem_cap;   // TOUCHED t1（本轮新触碰）
+  GCObject** remembered2; uint32_t rem2_n, rem2_cap;  // TOUCHED t2（上轮触碰——两轮晋升
+  // 配套：OLD 容器的新 entry 须重扫至子对象晋升 OLD 为止，单轮会令 SURVIVAL 裸奔）
   uint8_t current_white;         // bit0：major 周期开始翻转（白位协议）
   uint8_t in_minor;              // 分代 minor 进行中：mark 层跳过 OLD 对象
   size_t total_bytes;            // 活动字节估算
@@ -385,6 +389,7 @@ struct VM {
   Type* exc_types[EXC_KIND_COUNT];
   Type* frozenset_type;             // frozenset 的 Type 对象（与 set 同 PK_SET）
   FILE* out, *errout;
+  FILE* in;                         // v0.12：sys.stdin 实流（null=真 stdin；file_stream 解析）
   void* aio_state;                  // 异步 socket 底座（core/aio.cpp pimpl；per-VM 懒建；vm_destroy 释放）
   void* prof;                       // cProfile 采样器状态（stdlib.cpp pimpl；v0.12；vm_destroy 释放）
   char* script_dir;                 // import 查找序根（sys.path[0] 语义；malloc；spawn 时子 VM 继承）
@@ -498,7 +503,8 @@ Set*    pyl_new_set(VM& vm, bool frozen);
 bool    set_add(VM& vm, Set* s, Value v);      // 已存在返回 false
 bool    set_has(VM& vm, Set* s, Value v);
 File*   pyl_new_file(VM& vm, FILE* fp, bool writable, bool binary = false,
-                    Str* enc = nullptr, Str* errs = nullptr);
+                    Str* enc = nullptr, Str* errs = nullptr,
+                    Str* name = nullptr, Str* mode_s = nullptr);  // v0.12：name/mode 属性（GC 引用，trav 挂根）
 // v0.12：std 流解析——f->std 为 1/2 时返回 vm.out/vm.errout（实流随重定向变），
 // 其余返回 f->fp；stdout/stderr 专用（read/seek 等语义外的写入面）
 FILE*   file_stream(VM& vm, File* f);

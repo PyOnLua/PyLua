@@ -1,74 +1,10 @@
-# 160: 标准库补齐（v0.4）：datetime / os.path / toml / csv / hashutil
+# 160: 标准库补齐（v0.4）：datetime / os.path / os
 # 期望输出手工核验冻结（sha256/crc32 为公开测试向量；datetime 为固定时间戳本地时区；
 #   os 部分操作在脚本目录下自建自删，保证确定性）
 
 import datetime
-import toml
-import csv
-import hashutil
 import os
 import os.path
-
-# ---- hashutil：公开测试向量 ----
-print(hashutil.sha256_hex(''))
-print(hashutil.sha256_hex('abc'))
-print(hashutil.sha256_hex('The quick brown fox jumps over the lazy dog'))
-print(hashutil.sha256_hex('中文'))          # UTF-8 字节流哈希
-print(hashutil.crc32('hello'))              # 0x3610a686
-print(hashutil.crc32(''))                   # 0
-print(hashutil.b64encode('hello'))
-print(hashutil.b64encode('hi'))
-print(hashutil.b64encode('h'))
-print(hashutil.b64decode('aGVsbG8='))
-print(hashutil.b64decode('aGk='))
-print(hashutil.b64decode('aA=='))
-print(hashutil.b64decode('aGVs\nbG8='))     # 宽松：忽略空白
-
-# ---- toml：loads / dumps / 往返 ----
-doc = toml.loads('''
-title = "demo"          # 行尾注释
-n = 42
-f = 3.5
-ok = true
-lit = 'raw\\nstring'
-
-[server]
-host = "127.0.0.1"
-ports = [80, 443]
-
-[server.auth]
-user = "root"
-
-[[fruits]]
-name = "apple"
-
-[[fruits]]
-name = "banana"
-weight = 0.5
-''')
-print(doc['title'], doc['n'], doc['f'], doc['ok'], repr(doc['lit']))
-print(doc['server']['host'], doc['server']['ports'])
-print(doc['server']['auth']['user'])
-print(doc['fruits'][0]['name'], doc['fruits'][1]['name'], doc['fruits'][1]['weight'])
-rt = toml.loads(toml.dumps(doc))
-print(rt == doc)
-# 行内表 + 点分键 + 多行数组 + 引号键
-doc2 = toml.loads('a.b.c = 1\ninline = {x = 2, y = "z"}\narr = [\n 1, # c\n 2,\n]\n"quoted key" = 9\n')
-print(doc2['a']['b']['c'], doc2['inline']['x'], doc2['inline']['y'], doc2['arr'], doc2['quoted key'])
-print(toml.loads(toml.dumps(doc2)) == doc2)
-# dumps 形态抽查：顶层标量在前，子表分段
-d3 = {'a': 1, 'sub': {'b': 2}, 'ta': [{'i': 0}, {'i': 1}]}
-s3 = toml.dumps(d3)
-print(repr(s3))
-print(toml.loads(s3) == d3)
-
-# ---- csv：parse / format ----
-rows = csv.parse('a,b,c\n1,"2,x",3\n"line\nbreak","q""q",\n')
-print(rows)
-print(csv.parse(''))                 # 空输入 → 空行集
-print(csv.parse('a\n\nb\n'))         # 内部空行 → 空字段行
-print(csv.format([['a', 'b,c', 'q"q'], ['x', '', 'y']]))
-print(csv.format(csv.parse('a,"b\n c",d')))
 
 # ---- datetime：固定时间戳（本地时区冻结）----
 dt = datetime.fromtimestamp(1700000000)

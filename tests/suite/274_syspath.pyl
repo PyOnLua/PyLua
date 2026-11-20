@@ -1,0 +1,24 @@
+import sys, os
+os.mkdir('_sp_test')
+fp = open('_sp_test/spmod.pyl', 'w')
+fp.write('X = 42\n')
+fp.close()
+try:
+    import spmod
+    print('unexpected')
+except ImportError:
+    print('before: not found')
+sys.path.append('_sp_test')
+import spmod
+print('after:', spmod.X)
+sys.path.remove('_sp_test')
+del sys.modules['spmod']
+try:
+    import spmod2
+    print('unexpected2')
+except ImportError:
+    print('removed: not found')
+os.remove('_sp_test/spmod.pyl')
+os.rmdir('_sp_test')
+print(sys.prefix == sys.base_prefix)
+print('lib' in sys.path)

@@ -1,0 +1,13 @@
+from __future__ import annotations
+def f(a: int, b: str = 'x', *args: tuple, **kw: dict) -> List[int]:
+    return [a]
+print(f.__annotations__)
+print(f.__annotations__['a'], f.__annotations__['return'])
+print(f.__name__)
+def g(x):
+    return x
+print(g.__annotations__, g.__name__)
+def h(q: SomeCustom):
+    return q
+print(h.__annotations__)
+print(type(f.__annotations__) == dict, len(f.__annotations__))

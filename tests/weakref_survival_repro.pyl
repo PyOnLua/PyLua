@@ -1,0 +1,61 @@
+# P1 遗留缺口复现（v0.12 io 轮定性）：SURVIVAL 容器 + NEW 子对象某轮漏标
+# 用法：PYLUA_GC_POISON=1 ./build/pylua tests/weakref_survival_repro.pyl
+# 期望（缺口未修）：GC traverse dispatch failed tt=255 + LEAK-PATH(globals 持 WeakRef 尸体)
+# 法证链：victim size=40(WeakRef)/holder=module globals/Barrier 入口 holder age=4(SURVIVAL) child NEW
+# 已补：TOUCHED 双缓冲（t1/t2，理论正确但不充分）
+import weakref, gc
+class Node:
+    def __init__(self, v):
+        self.v = v
+def mk_plain():
+    n = Node(7)
+    w = weakref.ref(n)
+    del n
+    return w
+r = mk_plain()
+print('live:', r() is not None, r().v)
+gc.collect()
+gc.collect()
+x = r()
+print('x is None:', x is None)
+if x is not None:
+    print('x.v:', x.v)
+
+log = []
+def mk_cb():
+    t = Node(9)
+    def cb(obj):
+        log.append(obj.v)
+    w = weakref.ref(t, cb)
+    del t
+    return w
+rc = mk_cb()
+gc.collect()
+gc.collect()
+print('cleared:', rc() is None)
+print('callback:', log)
+cache = {}
+class Heavy:
+    def __init__(self, k):
+        self.k = k
+def get(k):
+    r = cache.get(k)
+    if r is not None and r() is not None:
+        return r()
+    h = Heavy(k)
+    cache[k] = weakref.ref(h)
+    return h
+def put(k):
+    h = Heavy(k)
+    cache[k] = weakref.ref(h)
+put('a')
+print('cache alive:', get('a').k)
+gc.collect()
+gc.collect()
+print('cache dead:', cache['a']() is None)
+print('rebuild:', get('a').k)
+try:
+    weakref.ref(42)
+    print('scalar: no-error')
+except TypeError:
+    print('scalar rejected: TypeError')

@@ -28,6 +28,7 @@ struct Token {
   uint8_t byts = 0;   // TK_STRING: b'' 前缀（v0.10）
   uint32_t line;
   uint16_t col = 0;  // 1 基列号（token 起始；诊断用，v0.4）
+  uint32_t src_pos = 0;  // v0.12：token 起始源码偏移（注解原文回切用）
   int64_t ival;
   double dval;
   Str* str;          // TK_STRING / TK_NAME / TK_KEYWORD 名

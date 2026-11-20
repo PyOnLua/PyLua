@@ -20,6 +20,24 @@ void pyl_set_script_dir(VM& vm, const char* dir) {
   if (!d) return;
   memcpy(d, dir, n + 1);
   vm.script_dir = d;
+  // v0.12：反射进 sys.path[0]（import 数据源；spawn 子 VM 继承同路径生效）
+  Value sv;
+  if (dict_get(vm, vm.modules, v_ptrv(pyl_str_c(vm, "sys")), &sv) &&
+      v_is_ptr(sv) && v_ptr(sv)->tt == T_MODULE) {
+    Module* sm = (Module*)v_ptr(sv);
+    Value pv;
+    if (dict_get(vm, sm->globals, v_ptrv(pyl_str_c(vm, "path")), &pv) &&
+        v_is_ptr(pv) && v_ptr(pv)->tt == T_LIST) {
+      List* path = (List*)v_ptr(pv);
+      Str* ds = pyl_str_new(vm, d, (uint32_t)n, false);
+      if (!(path->size > 0 && v_is_ptr(path->items[0]) &&
+            v_ptr(path->items[0])->tt == T_STR && str_eq((Str*)v_ptr(path->items[0]), ds))) {
+        list_push(vm, path, v_ptrv(ds));  // 先保容量（size 已 +1）
+        memmove(path->items + 1, path->items, (path->size - 1) * sizeof(Value));
+        path->items[0] = v_ptrv(ds);
+      }
+    }
+  }
 }
 
 // 读整个文件（malloc；调用方负责 free）——import 加载与诊断回显共用（pyl.h 导出）
@@ -99,26 +117,31 @@ Module* pyl_import_module(VM& vm, Str* name) {
   std::string rel;
   for (uint32_t i = 0; i < name->len; i++)
     rel.push_back(name->data[i] == '.' ? '/' : name->data[i]);
+  // v0.12：sys.path 真数据源——运行期 sys.path.append/remove 即时生效（脚本目录已
+  // 由 pyl_set_script_dir 反射为 sys.path[0]；PYLUAPATH 拆分项/lib 在 sys 构建期入列）
   std::vector<std::string> roots;
-  if (vm.script_dir && *vm.script_dir) roots.push_back(vm.script_dir);
-  const char* env = getenv("PYLUAPATH");
-  if (env) {
-    std::string p = env;
-    size_t pos = 0;
-    while (pos <= p.size()) {
-#ifdef _WIN32
-      size_t nx = p.find(';', pos);
-#else
-      size_t nx = p.find(':', pos);
-#endif
-      std::string one = p.substr(pos, nx == std::string::npos ? std::string::npos : nx - pos);
-      if (!one.empty()) roots.push_back(one);
-      if (nx == std::string::npos) break;
-      pos = nx + 1;
+  {
+    Value sv;
+    if (dict_get(vm, vm.modules, v_ptrv(pyl_str_c(vm, "sys")), &sv) &&
+        v_is_ptr(sv) && v_ptr(sv)->tt == T_MODULE) {
+      Value pv;
+      Module* sm = (Module*)v_ptr(sv);
+      if (dict_get(vm, sm->globals, v_ptrv(pyl_str_c(vm, "path")), &pv) &&
+          v_is_ptr(pv) && v_ptr(pv)->tt == T_LIST) {
+        List* path = (List*)v_ptr(pv);
+        for (uint32_t i = 0; i < path->size; i++) {
+          Value e = path->items[i];
+          if (v_is_ptr(e) && v_ptr(e)->tt == T_STR && ((Str*)v_ptr(e))->len)
+            roots.push_back(std::string(((Str*)v_ptr(e))->data, ((Str*)v_ptr(e))->len));
+        }
+      }
+    }
+    if (roots.empty()) {  // 兜底（sys.path 异常缺失——bootstrap 保证不发生）
+      if (vm.script_dir && *vm.script_dir) roots.push_back(vm.script_dir);
+      roots.push_back(".");
+      roots.push_back("lib");
     }
   }
-  roots.push_back(".");
-  roots.push_back("lib");
 
   char* src = nullptr;
   uint32_t len = 0;
@@ -256,6 +279,22 @@ static Value n_import(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs < 1 || !(v_is_ptr(vm.co->stack[args_base]) && v_ptr(vm.co->stack[args_base])->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "__import__ expects module name");
   Str* name = pyl_resolve_import(vm, (Str*)v_ptr(vm.co->stack[args_base]));  // v0.7 相对名
+  if (str_eq(name, pyl_str_c(vm, "__future__"))) {  // v0.12：哑模块（注解恒源码串
+    // 已是本语言语义；import 仅为 CPython 脚本兼容，future 特性不逐项区分）
+    Value fv;
+    if (dict_get(vm, vm.modules, v_ptrv(name), &fv)) return fv;  // 缓存同对象
+    Module* fm = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
+    fm->name = name;
+    fm->globals = pyl_new_dict(vm);
+    static const char* FLAGS[] = {  // 常见 future 名（值恒 True——语义已内建或忽略）
+      "annotations", "division", "print_function", "unicode_literals",
+      "generator_stop", "nested_scopes", "generators", "with_statement",
+      "absolute_import", "barry_as_FLUFL" };
+    for (const char* fl : FLAGS)
+      dict_set(vm, fm->globals, v_ptrv(pyl_str_c(vm, fl)), VAL_TRUE);
+    dict_set(vm, vm.modules, v_ptrv(name), v_ptrv(fm));
+    return v_ptrv(fm);
+  }
   Module* m = pyl_import_module(vm, name);
   return v_ptrv(m);
 }

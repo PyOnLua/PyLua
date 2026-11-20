@@ -1,20 +1,5 @@
-ValueError: toml: expected value
-ValueError: toml: invalid value
-ValueError: toml: expected ']'
-ValueError: toml: unterminated string
-ValueError: toml: expected key
-ValueError: toml: datetime values not supported
-ValueError: toml: duplicate table definition
-ValueError: toml: duplicate key
-TypeError: dumps expects dict
-ValueError: toml: cannot dump None
-ValueError: toml: keys must be str
-ValueError: b64decode: invalid character
 IOError: listdir: not a directory 'no_such_dir_xyz'
 IOError: getsize failed
 IOError: mkdir failed
 IOError: mkdir failed
 False
-True
-True
-[['x', 'y']]
