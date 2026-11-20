@@ -1,0 +1,19 @@
+3
+0
+'hello\r\n' '' 0
+'' 'e5 \r\n'
+'m1 \r\nm2\r\n'
+5 ''
+'p1\r\n'
+'' 0
+'h1\r\n'
+'world \r\n'
+(0, 'world \r')
+(9, '')
+'cap\r\n'
+CalledProcessError 7
+CalledProcessError 8
+4 '' '' True
+skip
+check_returncode-raises
+True True

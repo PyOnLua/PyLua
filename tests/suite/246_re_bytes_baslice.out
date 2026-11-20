@@ -1,0 +1,29 @@
+b'hello' bytes
+(4, 9)
+[b'1', b'22', b'333']
+[b'a', b'b', b'c']
+[b'a', b'1', b'b', b'2', b'']
+b'aNbN'
+b'a<1>b<22>'
+b'aXbXc'
+b'a'
+True
+b'a\\.b' a\.b
+[b'x', b'xx']
+b'hi' {'w': b'hi'}
+TypeError
+TypeError
+TypeError
+error
+bytearray(b'HELLO world')
+bytearray(b'aXYdef')
+bytearray(b'aXYdefZZ')
+bytearray(b'A1A3A5A7A9')
+bytearray(b'zyx')
+bytearray(b'\xc8\x03c')
+bytearray(b'') 0
+bytearray(b'123456789')
+bytearray(b'126789')
+bytearray(b'279')
+ValueError
+bytearray(b'')

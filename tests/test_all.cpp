@@ -238,6 +238,34 @@ static void test_fib_bytecode() {
   vm_destroy(vm);
 }
 
+// strtab 扩容迁移回归（v0.10 "await 寄存器泄漏"红灯真因：strtab_grow 旧表迁移曾用
+// 旧 cap 掩码 → 同名串重复驻留 → Str* 身份失效 → find_local 匹配失败 → 局部绑定被
+// 错编 GETGLOBAL。旧掩码 bug 在本测试的指针身份断言上立即红灯）。
+static void test_strtab_grow() {
+  mark("[t] strtab_grow enter\n");
+  VM* vm = vm_create();
+  vm->gc.freeze++;
+  const int N = 3000;                 // 75% 阈值下必跨 1024→2048→4096 多次扩容
+  static Str* ids[N];
+  uint32_t base_used = vm->strtab_used;
+  char buf[32];
+  for (int i = 0; i < N; i++) {
+    snprintf(buf, sizeof buf, "stg_%d", i);
+    ids[i] = pyl_str_new(*vm, buf, (uint32_t)strlen(buf), true);
+  }
+  CHECK(vm->strtab_cap >= 4096);      // 确已扩容过多档
+  int bad = 0;
+  for (int i = 0; i < N; i++) {       // 同内容再驻留：必须返回同一指针（身份）
+    snprintf(buf, sizeof buf, "stg_%d", i);
+    if (pyl_str_new(*vm, buf, (uint32_t)strlen(buf), true) != ids[i]) bad++;
+  }
+  CHECK(bad == 0);                    // 含扩容前驻留的早期串（i 小段）身份稳定
+  CHECK(vm->strtab_used == base_used + (uint32_t)N);  // 无重复驻留
+  vm->gc.freeze--;
+  vm_destroy(vm);
+  mark("[t] strtab_grow OK\n");
+}
+
 // threads（v0.10）：spawn/join + channel 端到端（worker 为临时模块文件——spawn 的
 // "模块.函数" 引用语义；结果不对则以异常路径退出 rc=1 → CHECK 失败）
 static void test_threads_spawn() {
@@ -278,6 +306,8 @@ int main() {
   test_containers();
   fprintf(stderr, "[t] fib...\n");
   test_fib_bytecode();
+  fprintf(stderr, "[t] strtab_grow...\n");
+  test_strtab_grow();
   fprintf(stderr, "[t] threads...\n");
   test_threads_spawn();
   printf("== tests: %d passed, %d failed ==\n", g_pass, g_fail);

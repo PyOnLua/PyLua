@@ -198,7 +198,11 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
     }
     case T_REGEX: {
       Regex* re = (Regex*)o;
-      return pyl_str_fmt(vm, "re.compile('%s')", re->pattern ? re->pattern->data : "");
+      // pattern 为 Value（str|bytes，v0.11）——repr 恒 str 形态（bytes 取其字节）
+      if (v_is_ptr(re->pattern) && v_ptr(re->pattern)->tt == T_STR)
+        return pyl_str_fmt(vm, "re.compile('%s')", ((Str*)v_ptr(re->pattern))->data);
+      return pyl_str_fmt(vm, "re.compile(b'%.*s')",
+                         v_bl_len(re->pattern), (const char*)v_bl_data(re->pattern));
     }
     case T_CHANNEL:  // threads（v0.10）：句柄式
       return pyl_str_fmt(vm, "<Channel id=%d>", ((Channel*)o)->cid);
@@ -206,9 +210,11 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       return pyl_str_fmt(vm, "<Thread id=%d>", ((ThreadH*)o)->tid);
     case T_REMATCH: {
       ReMatch* m = (ReMatch*)o;
+      const char* p = v_is_byteslike(m->subject) ? (const char*)v_bl_data(m->subject)
+                                                 : ((Str*)v_ptr(m->subject))->data;
       return pyl_str_fmt(vm, "<re.Match object; span=(%d, %d), match='%.*s'>",
                          m->spans[0], m->spans[1],
-                         (int)(m->spans[1] - m->spans[0]), m->subject->data + m->spans[0]);
+                         (int)(m->spans[1] - m->spans[0]), p + m->spans[0]);
     }
     case T_SET: {
       Set* s = (Set*)o;

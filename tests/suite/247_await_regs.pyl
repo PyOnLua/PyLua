@@ -1,0 +1,29 @@
+# 246_await_regs — 历史"await 寄存器泄漏"红灯回归（v0.10 定因：strtab_grow 扩容掩码，
+# 非寄存器位宽——指令 A/B/C 均 8-bit）。async def 内 20 个局部 + 多次 await 挂起/恢复
+# + 嵌套协程链，局部绑定须全程稳定：曾因驻留池扩容迁移用旧 cap 掩码→同名串重复驻留→
+# Str* 身份失效→find_local 匹配失败→局部被错编 GETGLOBAL→NameError
+# （"12 个局部不触发、16 个触发"即驻留池 75% 扩容阈值的规模表现）。
+import asyncio
+
+def pad():
+    return 1
+
+async def inner():
+    q1 = pad(); q2 = pad(); q3 = pad()
+    await asyncio.sleep(0.01)
+    return q1 + q2 + q3
+
+async def main():
+    p1 = pad(); p2 = pad(); p3 = pad(); p4 = pad(); p5 = pad()
+    p6 = pad(); p7 = pad(); p8 = pad(); p9 = pad(); p10 = pad()
+    p11 = pad(); p12 = pad(); p13 = pad(); p14 = pad(); p15 = pad()
+    p16 = pad(); p17 = pad(); p18 = pad(); p19 = pad(); p20 = pad()
+    await asyncio.sleep(0.01)
+    s1 = p1 + p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9 + p10
+    r = await inner()
+    await asyncio.sleep(0.01)
+    s2 = p11 + p12 + p13 + p14 + p15 + p16 + p17 + p18 + p19 + p20
+    print('s1 =', s1, 's2 =', s2, 'inner =', r)
+    print('total =', s1 + s2 + r)
+
+asyncio.run(main())

@@ -1453,6 +1453,75 @@ static void list_del_slice(VM& vm, List* l, Slice* sl) {
   vm.alloc_fn(vm.alloc_ud, drop, n ? n : 1, 0);
 }
 
+// ---------------- bytearray 切片赋值/删除（v0.11；仿 list 路径）----------------
+// 赋值源：bytes 族整段快路径 / int 迭代（元素 0..255；跨迭代挂根）
+static void bytearray_assign_slice(VM& vm, ByteArray* b, Slice* sl, Value val) {
+  int64_t lo, hi, st;
+  slice_bounds(vm, (int64_t)b->size, sl, &lo, &hi, &st);
+  uint32_t vlen;
+  ByteArray* tmp = nullptr;  // 迭代物化（bytes 族路径为 null，直读源）
+  if (v_is_byteslike(val)) {
+    vlen = v_bl_len(val);
+  } else {
+    tmp = pyl_new_bytearray(vm, nullptr, 0);
+    uint32_t pin = gc_pin(vm, v_ptrv(tmp));
+    Value it = pyl_getiter(vm, val), out;
+    while (pyl_iternext(vm, it, &out)) {
+      int64_t bv;
+      if (!v_as_int64(vm, out, &bv) || bv < 0 || bv > 255)
+        pyl_error(vm, EXC_VALUE, "byte must be in range(0, 256)");
+      bytearray_push(vm, tmp, (uint8_t)bv);
+      vm.co->stack[pin] = v_ptrv(tmp);
+    }
+    gc_unpin(vm, pin);
+    vlen = tmp->size;
+  }
+  if (st == 1) {  // 连续区间替换：长度可变
+    uint32_t n = b->size;
+    uint64_t keep_tail = n > (uint64_t)hi ? n - (uint64_t)hi : 0;
+    uint64_t new_size = (uint64_t)lo + vlen + keep_tail;
+    if (new_size > 0x3FFFFFFF) pyl_error(vm, EXC_OVERFLOW, "bytearray too large");
+    uint32_t need = (uint32_t)new_size;
+    bytearray_reserve(vm, b, need ? need : 1);
+    if (keep_tail) memmove(b->data + lo + vlen, b->data + hi, (size_t)keep_tail);
+    const uint8_t* src = tmp ? tmp->data : v_bl_data(val);
+    if (vlen) memcpy(b->data + lo, src, vlen);
+    b->size = need;
+    return;
+  }
+  // 步长切片：槽数必须与值数一致（CPython 语义）
+  uint64_t slots = st > 0 ? (uint64_t)((hi - lo + st - 1) / st)
+                          : (uint64_t)((lo - hi - st - 1) / -st);
+  if (slots != vlen)
+    pyl_error(vm, EXC_VALUE,
+              "attempt to assign bytes of size %u to extended slice of size %llu",
+              vlen, (unsigned long long)slots);
+  const uint8_t* src = tmp ? tmp->data : v_bl_data(val);
+  for (uint64_t k = 0; k < slots; k++)
+    b->data[(uint64_t)(lo + (int64_t)k * st)] = src[k];
+}
+
+static void bytearray_del_slice(VM& vm, ByteArray* b, Slice* sl) {
+  int64_t lo, hi, st;
+  slice_bounds(vm, (int64_t)b->size, sl, &lo, &hi, &st);
+  uint32_t n = b->size;
+  if (st == 1) {  // 连续区间删除
+    if (lo >= hi) return;
+    memmove(b->data + lo, b->data + hi, (size_t)(n - (uint32_t)hi));
+    b->size = n - (uint32_t)(hi - lo);
+    return;
+  }
+  bool* drop = (bool*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, n ? n : 1);
+  memset(drop, 0, n ? n : 1);
+  for (int64_t i = lo; (st > 0) ? i < hi : i > hi; i += st)
+    if (i >= 0 && i < (int64_t)n) drop[i] = true;
+  uint32_t w = 0;
+  for (uint32_t i = 0; i < n; i++)
+    if (!drop[i]) b->data[w++] = b->data[i];
+  b->size = w;
+  vm.alloc_fn(vm.alloc_ud, drop, n ? n : 1, 0);
+}
+
 // ---------------- 下标协议 ----------------
 Value pyl_getitem(VM& vm, Value obj, Value key) {
   int64_t idx;
@@ -1572,9 +1641,13 @@ void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
       dict_set(vm, (Dict*)o, key, v);
       return;
     }
-    if (o->tt == T_BYTEARRAY) {  // int 下标写：值须 0..255（CPython 语义）
+    if (o->tt == T_BYTEARRAY) {
       ByteArray* b = (ByteArray*)o;
-      int64_t idx, val;
+      if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE) {  // 切片赋值（v0.11）
+        bytearray_assign_slice(vm, b, (Slice*)v_ptr(key), v);
+        return;
+      }
+      int64_t idx, val;  // int 下标写：值须 0..255（CPython 语义）
       if (v_as_int64(vm, key, &idx) && v_as_int64(vm, v, &val)) {
         if (idx < 0) idx += b->size;
         if (idx < 0 || idx >= (int64_t)b->size)
@@ -1619,6 +1692,24 @@ void pyl_delitem(VM& vm, Value obj, Value key) {
         return;
       }
       pyl_error(vm, EXC_TYPE, "list indices must be integers, not %s", pyl_type_name(vm, key));
+    }
+    if (o->tt == T_BYTEARRAY) {  // v0.11：int 下标 / 切片删除
+      ByteArray* b = (ByteArray*)o;
+      int64_t idx;
+      if (v_as_int64(vm, key, &idx)) {
+        if (idx < 0) idx += b->size;
+        if (idx < 0 || idx >= (int64_t)b->size)
+          pyl_error(vm, EXC_INDEX, "bytearray index out of range");
+        memmove(b->data + idx, b->data + idx + 1, b->size - (uint32_t)idx - 1);
+        b->size--;
+        return;
+      }
+      if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE) {
+        bytearray_del_slice(vm, b, (Slice*)v_ptr(key));
+        return;
+      }
+      pyl_error(vm, EXC_TYPE, "bytearray indices must be integers, not %s",
+                pyl_type_name(vm, key));
     }
     if (o->tt == T_DICT) {
       if (dict_del(vm, (Dict*)o, key)) return;

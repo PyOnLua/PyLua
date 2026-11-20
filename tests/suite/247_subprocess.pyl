@@ -1,0 +1,57 @@
+# 247: os.system + subprocess（v0.11 启用；期望按 Windows cmd 实测手冻——
+# echo 输出带尾空格+CRLF；CPython 差异：本实现恒 shell 语义、输出 str 不转码）
+import os
+import subprocess
+
+# os.system：CPython 语义（直通父 stdio、返回退出码）；exit N 跨 shell 通用
+print(os.system('exit 3'))
+print(os.system('exit 0'))
+
+# run + capture_output：stdout/stderr 分离捕获
+r = subprocess.run('echo hello', capture_output=True)
+print(repr(r.stdout), repr(r.stderr), r.returncode)
+r2 = subprocess.run('echo e5 1>&2', capture_output=True)
+print(repr(r2.stdout), repr(r2.stderr))
+r3 = subprocess.run('echo m1 && echo m2', capture_output=True)
+print(repr(r3.stdout))
+r4 = subprocess.run('exit 5', capture_output=True)
+print(r4.returncode, repr(r4.stdout))
+
+# PIPE / DEVNULL 显式形态
+r5 = subprocess.run('echo p1', stdout=subprocess.PIPE)
+print(repr(r5.stdout))
+r6 = subprocess.run('echo d1', stdout=subprocess.DEVNULL)
+print(repr(r6.stdout), r6.returncode)
+
+# hide：不建窗（捕获照常；无窗口不可断言——验证不干扰执行）
+r7 = subprocess.run('echo h1', hide=True, capture_output=True)
+print(repr(r7.stdout))
+
+# getoutput / getstatusoutput（2>&1 合并）
+print(repr(subprocess.getoutput('echo world')))
+print(subprocess.getstatusoutput('echo world'))
+print(subprocess.getstatusoutput('exit 9'))
+
+# check_output / check=True
+print(repr(subprocess.check_output('echo cap')))
+try:
+    subprocess.run('exit 7', capture_output=True, check=True)
+except subprocess.CalledProcessError as e:
+    print('CalledProcessError', e.returncode)
+try:
+    subprocess.check_output('exit 8')
+except subprocess.CalledProcessError as e:
+    print('CalledProcessError', e.returncode)
+
+# CompletedProcess 属性/方法
+cp = subprocess.run('exit 4', capture_output=True)
+print(cp.returncode, repr(cp.stdout), repr(cp.stderr), 'CompletedProcess(returncode=4)' == repr(cp))
+cp.check_returncode.__doc__ if False else print('skip')
+try:
+    cp.check_returncode()
+except subprocess.CalledProcessError:
+    print('check_returncode-raises')
+
+# 未知命令：shell 报错文本（cmd 输出、退出码 1/9009——手冻 Windows）
+r8 = subprocess.run('no_such_cmd_xyz', capture_output=True)
+print(r8.returncode != 0, len(r8.stderr) > 0)

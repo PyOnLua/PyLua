@@ -16,6 +16,17 @@ namespace {
 
 constexpr uint32_t BI_BASE = 1000000000u;  // 10^9
 
+// 超大幂/左移护栏（v0.11 廉价堵洞）：结果位数估算达此限即入口抛 OverflowError——
+// O(n²) 乘法下 2**10**8 量级是小时级假死且紧密循环不可中断；1e8 bit 处 CPython
+// （Karatsuba）也要 10s+/百 MB 级，日常对拍（175_bigint）不受影响。Karatsuba 落地后可放宽。
+constexpr uint64_t BI_MAX_BITS = 100000000ull;  // 1e8 bit ≈ 12.5MB / 三千万位十进制
+
+uint64_t bi_bitlen(uint64_t x) {  // 位长（入口护栏估算用，每次调用一趟 ≤64 迭代）
+  uint64_t n = 0;
+  while (x) { n++; x >>= 1; }
+  return n;
+}
+
 BigInt* bi_alloc(VM& vm, uint32_t len, bool neg) {
   BigInt* b = (BigInt*)gc_alloc(vm, T_BIGINT, sizeof(BigInt) + len * sizeof(uint32_t));
   b->len = len;
@@ -359,6 +370,11 @@ int bi_cmp_i64(BigInt* b, int64_t v) {
 
 Value big_pow_i(VM& vm, int64_t base, int64_t exp) {
   if (exp < 0) pyl_error(vm, EXC_VALUE, "negative exponent");
+  // 护栏：结果位数 ≈ bitlen(|base|)×exp；|base|≤1 恒等不拦（1**10**9 恒 1）。
+  // 2**10**7=1e7 bit 合法（77s 慢跑属文档预警），2**10**8 起入口即抛。
+  uint64_t m = base < 0 ? -(uint64_t)base : (uint64_t)base;
+  if (m > 1 && (uint64_t)exp >= BI_MAX_BITS / bi_bitlen(m))
+    pyl_error(vm, EXC_OVERFLOW, "integer power result too large (over 100000000 bits)");
   BigInt* r = bi_from_i64(vm, 1);
   BigInt* sq = bi_from_i64(vm, base);
   int64_t e = exp;
@@ -427,6 +443,9 @@ Value big_arith(VM& vm, Op op, BigInt* a, BigInt* b) {
       int64_t base;
       if (bi_as_i64_signed(a, &base)) return big_pow_i(vm, base, e);
       // bigint 底：重复平方；符号 = 底负且指数奇
+      uint64_t bl = 30ull * a->len;  // 结果位数上界估算（每肢 < 2^30）
+      if (bl && (uint64_t)e >= BI_MAX_BITS / bl)
+        pyl_error(vm, EXC_OVERFLOW, "integer power result too large (over 100000000 bits)");
       BigInt* result = bi_from_i64(vm, 1);
       BigInt* sq = bi_alloc(vm, a->len, false);
       memcpy(sq->limbs, a->limbs, a->len * sizeof(uint32_t));
@@ -448,12 +467,18 @@ Value big_shift(VM& vm, BigInt* a, int64_t n, bool left) {
   if (n < 0) pyl_error(vm, EXC_VALUE, "negative shift count");
   if (a->len == 0) return pyl_int(vm, 0);
   if (left) {
+    // 护栏：结果位数 ≈ 30*len(a)+n（1 << 10**8 起入口即抛）
+    if (30ull * a->len + (uint64_t)n >= BI_MAX_BITS)
+      pyl_error(vm, EXC_OVERFLOW, "shift result too large (over 100000000 bits)");
     // a << n = a × 2^n（2^n 经幂得到 bigint；O(n²) 乘，v1 够用）
     BigInt* p2 = bi_of_value(vm, big_pow_i(vm, 2, n));
     BigInt* r = umul(vm, a, p2);
     if (a->neg && r->len) r->neg = 1;
     return bi_canonical(vm, r);
   }
+  // 右移巨 n short-circuit：n ≥ 全部位数上界（30/肢）时商恒 0（正）/ -1（负，地板
+  // 语义）——不再先算 2^n 再整除（1 >> 10**7 曾为此付 77s 幂价才得 0）
+  if ((uint64_t)n >= 30ull * a->len) return pyl_int(vm, a->neg ? -1 : 0);
   // a >> n = a // 2^n（Python 地板语义：负数右移向 -inf）
   BigInt* p2 = bi_of_value(vm, big_pow_i(vm, 2, n));  // 2^n 小值时 canonical 为 i64
   BigInt *q, *r;

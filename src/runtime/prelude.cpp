@@ -1545,6 +1545,74 @@ async def sock_accept(lfd):
 // 构造/算术/比较/时区（固定偏移）/ISO 解析。native 底座仅 time.localtime/gmtime/
 // mktime 三平台函数。兼容 v0.4 native 最小集：now/fromtimestamp 属性 year..second、
 // timestamp()/weekday()/__str__（160 套件原样通过）
+static const char* SUBPROCESS_SRC = R"PYL(
+# subprocess 子集（v0.11，用户裁定启用）：Python 兼容形状——run/getoutput/
+# getstatusoutput/check_output + PIPE/DEVNULL/CREATE_NO_WINDOW 常量 +
+# CompletedProcess/CalledProcessError。底座 __sub_spawn(cmd, mode)（builtins，
+# native：显式进程创建 + 临时文件捕获）。恒 shell 语义（= CPython shell=True，
+# 传 str；列表形态 v1 不支持）；输出字节原样入 str 不转码（控制台代码页注意）。
+PIPE = -1
+DEVNULL = -3
+CREATE_NO_WINDOW = 0x08000000  # Windows creationflags 同值
+
+class CompletedProcess:
+    def __init__(self, rc, out, err):
+        self.returncode = rc
+        self.stdout = out
+        self.stderr = err
+    def __repr__(self):
+        return 'CompletedProcess(returncode=' + str(self.returncode) + ')'
+    def check_returncode(self):
+        if self.returncode != 0:
+            raise CalledProcessError(self.returncode)
+
+class CalledProcessError(Exception):
+    def __init__(self, rc):
+        Exception.__init__(self, 'Command returned non-zero exit status ' + str(rc))
+        self.returncode = rc
+
+def run(cmd, capture_output=False, hide=False, stdout=None, stderr=None,
+        creationflags=0, check=False):
+    """执行 cmd（恒 shell 语义）→ CompletedProcess。
+    capture_output=True 同 stdout/stderr=PIPE；hide 或 creationflags 含
+    CREATE_NO_WINDOW → 不建窗（输出若未捕获则丢弃）；check=True 非零抛
+    CalledProcessError。stdout/stderr 另可 DEVNULL。"""
+    mode = 0
+    if capture_output:
+        stdout = PIPE
+        stderr = PIPE
+    if stdout == PIPE:
+        mode |= 1
+    elif stdout == DEVNULL:
+        mode |= 8
+    if stderr == PIPE:
+        mode |= 2
+    elif stderr == DEVNULL:
+        mode |= 16
+    if hide or (creationflags & CREATE_NO_WINDOW):
+        mode |= 4
+    rc, out, err = __sub_spawn(cmd, mode)
+    if check and rc != 0:
+        raise CalledProcessError(rc)
+    return CompletedProcess(rc, out, err)
+
+def getoutput(cmd):
+    """stdout+stderr 合并（shell 2>&1 保交错序）→ str（含尾换行）"""
+    return __sub_spawn(cmd + ' 2>&1', 1)[1]
+
+def getstatusoutput(cmd):
+    """→ (exit_code, output)；output 去尾换行（CPython 语义）"""
+    rc, out, e = __sub_spawn(cmd + ' 2>&1', 1)
+    return (rc, out.rstrip('\n'))
+
+def check_output(cmd):
+    """→ stdout（str）；非零退出码抛 CalledProcessError"""
+    rc, out, e = __sub_spawn(cmd, 1)
+    if rc != 0:
+        raise CalledProcessError(rc)
+    return out
+)PYL";
+
 static const char* DATETIME_SRC = R"PYL(
 import time
 
@@ -2023,7 +2091,8 @@ void rt_run_script_modules(VM& vm) {
   run_script_module(vm, "hashutil", HASHUTIL_SRC);
   run_script_module(vm, "serialize", SERIALIZE_SRC);  // v0.6：对象序列化（实例/循环引用）
   run_script_module(vm, "asyncio", ASYNCIO_SRC);      // v0.8：async/await 核心（无 I/O；libuv 后置段）
-  run_script_module(vm, "datetime", DATETIME_SRC);    // v0.10：timedelta/timezone/datetime（D9 迁语言库）
+  run_script_module(vm, "datetime", DATETIME_SRC);
+  run_script_module(vm, "subprocess", SUBPROCESS_SRC);  // v0.11：os.system 直通 + 捕获/隐藏（Python 兼容形状子集）    // v0.10：timedelta/timezone/datetime（D9 迁语言库）
   // threads 模块懒加载（v0.10）：首次 import threads 时经 import.cpp 内建脚本模块
   // 挂点编译注入（pyl_run_threads_module）——不 import 的程序保持 bootstrap 基线
   // 编译足迹（规避存量 codegen 跨编译单元寄存器基址泄漏，tests/await_regs_bug_repro.pyl）

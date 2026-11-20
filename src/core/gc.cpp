@@ -193,11 +193,11 @@ static void traverse_obj(VM& vm, GCObject* o, bool minor_skip_old) {
     }
     case T_ITER: gc_mark_value(vm, ((Iter*)o)->src); break;
     case T_SET: gc_mark_value(vm, v_ptrv(((Set*)o)->items)); break;
-    case T_REGEX: gc_mark_value(vm, v_ptrv(((Regex*)o)->pattern)); break;
+    case T_REGEX: gc_mark_value(vm, ((Regex*)o)->pattern); break;  // Value（str|bytes）
     case T_DICTVIEW: gc_mark_value(vm, v_ptrv(((DictView*)o)->d)); break;
     case T_REMATCH: {
       ReMatch* m = (ReMatch*)o;
-      gc_mark_value(vm, v_ptrv(m->subject));
+      gc_mark_value(vm, m->subject);  // Value（str|bytes，v0.11）
       gc_mark_value(vm, v_ptrv(m->re));
       break;
     }
