@@ -62,8 +62,6 @@ static const char* PRELUDE_SRC =
     "    pass\n"
     "class UnicodeDecodeError(UnicodeError):\n"
     "    pass\n"
-    "class PickleError(Exception):\n"          // v0.11 pickle：native 解码错经 EXC_PICKLE 抛本类
-    "    pass\n"
     "class ZeroDivisionError(ArithmeticError):\n"
     "    pass\n"
     "class GeneratorExit(BaseException):\n"
@@ -97,7 +95,6 @@ void rt_run_prelude(VM& vm) {
     {EXC_RUNTIME, "RuntimeError"}, {EXC_ASSERT, "AssertionError"}, {EXC_IO, "IOError"},
     {EXC_IMPORT, "ImportError"}, {EXC_LOOKUP, "LookupError"},
     {EXC_UNICODE_ENC, "UnicodeEncodeError"}, {EXC_UNICODE_DEC, "UnicodeDecodeError"},
-    {EXC_PICKLE, "PickleError"},
   };
   for (auto& e : EXC_MAP) {
     Value v;
@@ -1813,6 +1810,25 @@ import asyncio
 class Closed(Exception):
     'channel 已关闭且已排空（recv 侧 EOF）'
 
+# v0.11 实例跨 VM：接收侧（本 VM）loads 的类注册表。dumps 侧无需表（__getstate__）。
+# 子 VM 侧 __th_main 另叠加 worker 模块级类自动收集（__th_mod_classes）——
+# 即：worker 模块里定义的类天然可作 args；主侧收到实例前需 threads.register(类)。
+_classes = {}
+
+def register(*cs):
+    '把类按 __name__ 登入本 VM 的还原表（跨 VM 传实例的接收侧义务）'
+    for c in cs:
+        _classes[c.__name__] = c
+
+def _cls_table(m):
+    t = {}
+    for k in _classes:
+        t[k] = _classes[k]
+    auto = __th_mod_classes(m)   # worker 模块级类（同名以子 VM 侧定义为准）
+    for k in auto:
+        t[k] = auto[k]
+    return t
+
 def channel(cap=0):
     '创建 channel（cap>0 有界：满则 send 等待至腾位/超时）'
     return __th_channel(cap)
@@ -1829,13 +1845,13 @@ def recv(ch, timeout=None):
         raise Closed('channel closed')
     if r is False:
         raise RuntimeError('recv timeout')
-    return serialize.loads(r, {})
+    return serialize.loads(r, _classes)
 
 def try_recv(ch):
     r = __th_recv(ch, 0)
     if r is None or r is False:
         return None
-    return serialize.loads(r, {})
+    return serialize.loads(r, _classes)
 
 def close(ch):
     __th_close(ch)
@@ -1859,7 +1875,7 @@ def join(t, timeout=None):
     ok, payload = r
     if not ok:
         raise RuntimeError('thread failed: ' + payload)
-    return serialize.loads(payload, {})
+    return serialize.loads(payload, _classes)
 
 def is_alive(t):
     return __th_alive(t)
@@ -1888,7 +1904,7 @@ async def ajoin(t):
         r = await fut
     if not r[0]:
         raise RuntimeError('thread failed: ' + r[1])
-    return serialize.loads(r[1], {})
+    return serialize.loads(r[1], _classes)
 # 设计：本模块**零 async def**——arecv/ajoin 为纯同步函数，直接返回（可能已完成
 # 的）Future：就绪路径立即 set_result/set_exception（await 一拍后恢复）；挂起路径
 # 登记 _WATCH[obj] = (fut, kind)，由 _drain 在事件循环轮首做结果变换并完成 Future。
@@ -1912,12 +1928,12 @@ def _drain():
             if r is False:
                 fut.set_exception(Closed('channel closed'))
             else:
-                fut.set_result(serialize.loads(r, {}))
+                fut.set_result(serialize.loads(r, _classes))
         else:
             if not r[0]:
                 fut.set_exception(RuntimeError('thread failed: ' + r[1]))
             else:
-                fut.set_result(serialize.loads(r[1], {}))
+                fut.set_result(serialize.loads(r[1], _classes))
 
 def _waiting():
     return len(_WATCH) > 0
@@ -1934,7 +1950,7 @@ def arecv(ch):
     elif r is False:
         raise Closed('channel closed')
     else:
-        fut.set_result(serialize.loads(r, {}))
+        fut.set_result(serialize.loads(r, _classes))
     return fut
 
 def ajoin(t):
@@ -1946,13 +1962,13 @@ def ajoin(t):
     elif not r[0]:
         raise RuntimeError('thread failed: ' + r[1])
     else:
-        fut.set_result(serialize.loads(r[1], {}))
+        fut.set_result(serialize.loads(r[1], _classes))
     return fut
 
 def __th_main(mod, qual, args_ser, cids):
     m = __import__(mod)
     argv = __th_wrap_list(cids)
-    argv.extend(list(serialize.loads(args_ser, {})))
+    argv.extend(list(serialize.loads(args_ser, _cls_table(m))))
     return serialize.dumps(__th_call(getattr(m, qual), argv))
 )PYL";
 
@@ -1986,33 +2002,6 @@ static void run_script_module(VM& vm, const char* name, const char* src) {
 
 Value n_reduce(VM& vm, uint32_t args_base, int nargs, Dict* kw);  // runtime.cpp
 
-// pickle 薄壳（v0.11 ①档）：native 底座 __pyl_pickle_dumps/__pyl_pickle_loads
-// （builtins，__sub_spawn 同口径）+ 协议校验/异常类（PickleError 在 prelude，
-// native 经 EXC_PICKLE 通道抛；子类经 builtins 名字回退解析）
-static const char* PICKLE_SRC = R"PYL(
-# pickle — 对象序列化（协议 2 自洽往返；pylua↔pylua，CPython 可读非承诺）
-DEFAULT_PROTOCOL = 2
-HIGHEST_PROTOCOL = 2
-
-PickleError = PickleError      # prelude 基类（builtins 回退解析）入模块命名空间——
-                               # native EXC_PICKLE 通道抛的就是它
-class PicklingError(PickleError):
-    pass
-class UnpicklingError(PickleError):
-    pass
-
-def dumps(obj, protocol=None):
-    if protocol is None:
-        protocol = DEFAULT_PROTOCOL
-    if protocol != 2:
-        raise ValueError('pickle protocol must be 2')
-    return __pyl_pickle_dumps(obj)
-
-def loads(data):
-    if not isinstance(data, (bytes, bytearray)):
-        raise TypeError("loads() argument must be bytes-like, not %s" % type(data).__name__)
-    return __pyl_pickle_loads(data)
-)PYL";
 
 void rt_run_script_modules(VM& vm) {
   if (getenv("PYLUA_NO_PRELUDE")) return;
@@ -2026,7 +2015,6 @@ void rt_run_script_modules(VM& vm) {
   run_script_module(vm, "codecs", CODECS_SRC);        // v0.11：encode/decode/lookup/open 形状层（本体在 native codec 底座）
   run_script_module(vm, "datetime", DATETIME_SRC);
   run_script_module(vm, "subprocess", SUBPROCESS_SRC);  // v0.11：os.system 直通 + 捕获/隐藏（Python 兼容形状子集）    // v0.10：timedelta/timezone/datetime（D9 迁语言库）
-  run_script_module(vm, "pickle", PICKLE_SRC);          // v0.11：协议 2 自洽往返（①档）
   // threads 模块懒加载（v0.10）：首次 import threads 时经 import.cpp 内建脚本模块
   // 挂点编译注入（pyl_run_threads_module）——不 import 的程序保持 bootstrap 基线
   // 编译足迹（规避存量 codegen 跨编译单元寄存器基址泄漏，tests/await_regs_bug_repro.pyl）

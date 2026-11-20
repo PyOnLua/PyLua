@@ -31,7 +31,7 @@ namespace {
 struct SerEnc {
   VM& vm;
   StrBuf sb;
-  std::unordered_map<GCObject*, uint32_t> memo;  // 同 pickle：指针 → memo 序号
+  std::unordered_map<GCObject*, uint32_t> memo;  // 指针 → memo 序号
   int depth = 0;
 
   explicit SerEnc(VM& v) : vm(v) { sb.init(); }
