@@ -1,0 +1,16 @@
+import time, _oldser as oser, serialize
+data = []
+for i in range(5000):
+    data.append([i, i * 1.5, "name_abc" + str(i), [i + 1, (i, "t")]])
+t0 = time.time()
+for k in range(20):
+    s = oser.dumps(data)
+    r = oser.loads(s, {})
+t1 = time.time()
+for k in range(20):
+    s2 = serialize.dumps(data)
+    r2 = serialize.loads(s2, {})
+t2 = time.time()
+print("script:", round(t1 - t0, 3), "s")
+print("native:", round(t2 - t1, 3), "s")
+print("speedup:", round((t1 - t0) / (t2 - t1), 1), "x")

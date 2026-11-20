@@ -20,3 +20,13 @@ ValueError
 ValueError
 ValueError
 ValueError
+bytes True True
+bytearray True True
+range True True
+range True True
+list True True
+dict True True
+set True True
+dict True True
+7 3 -2 [7, 5]
+True

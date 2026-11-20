@@ -746,12 +746,28 @@ static int push_pyframe(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs,
 
 // bytes()/bytearray() 共体（v0.10）：无参→空 / str→UTF-8 字节 / bytes 族→拷贝 /
 // int n→n 零字节（CPython 语义）/ int 迭代（元素须 0..255）→组装
-static Value bytes_ctor(VM& vm, bool mut, Value a0, int nargs) {
+// v0.11：str + encoding(位置 2[, errors 位置 3]) → 按编码编码（CPython 同形；
+// str 无 encoding 的直译 UTF-8 为既有记录在案的简化）
+static Value bytes_ctor(VM& vm, bool mut, uint32_t args_base, Value a0, int nargs) {
   if (nargs == 0)
     return mut ? v_ptrv(pyl_new_bytearray(vm, nullptr, 0))
                : v_ptrv(pyl_new_bytes(vm, "", 0));
   if (v_is_ptr(a0) && v_ptr(a0)->tt == T_STR) {
     Str* s = (Str*)v_ptr(a0);
+    if (nargs >= 2) {  // bytes('中', 'gbk'[, 'strict'])
+      Value ve = vm.co->stack[args_base + 1];
+      if (!(v_is_ptr(ve) && v_ptr(ve)->tt == T_STR))
+        pyl_error(vm, EXC_TYPE, "bytes() encoding must be str");
+      Str* errs = nullptr;
+      if (nargs >= 3) {
+        Value vr = vm.co->stack[args_base + 2];
+        if (!(v_is_ptr(vr) && v_ptr(vr)->tt == T_STR))
+          pyl_error(vm, EXC_TYPE, "bytes() errors must be str");
+        errs = (Str*)v_ptr(vr);
+      }
+      Bytes* b = pyl_codec_encode(vm, s, (Str*)v_ptr(ve), errs);
+      return mut ? v_ptrv(pyl_new_bytearray(vm, b->data, b->len)) : v_ptrv(b);
+    }
     return mut ? v_ptrv(pyl_new_bytearray(vm, s->data, s->len))
                : v_ptrv(pyl_new_bytes(vm, s->data, s->len));
   }
@@ -836,6 +852,22 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs) {
     }
     case PK_STR:
       if (nargs == 0) return v_ptrv(pyl_str_new(vm, "", 0, false));
+      // v0.11：str(bytes, encoding[, errors]) → 按编码解码（CPython 同形；
+      // bytes 无 encoding 的 repr 形态为既有记录在案的差异）
+      if (nargs >= 2 && v_is_byteslike(a0)) {
+        Value ve = vm.co->stack[args_base + 1];
+        if (!(v_is_ptr(ve) && v_ptr(ve)->tt == T_STR))
+          pyl_error(vm, EXC_TYPE, "str() decoding of bytes requires str encoding");
+        Str* errs = nullptr;
+        if (nargs >= 3) {
+          Value vr = vm.co->stack[args_base + 2];
+          if (!(v_is_ptr(vr) && v_ptr(vr)->tt == T_STR))
+            pyl_error(vm, EXC_TYPE, "str() errors must be str");
+          errs = (Str*)v_ptr(vr);
+        }
+        return v_ptrv(pyl_codec_decode(vm, v_bl_data(a0), v_bl_len(a0),
+                                       (Str*)v_ptr(ve), errs));
+      }
       return v_ptrv(pyl_strvalue(vm, a0));
     case PK_BOOL:
       if (nargs == 0) return VAL_FALSE;
@@ -889,7 +921,7 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs) {
       return v_ptrv(s);
     }
     case PK_BYTES: case PK_BYTEARRAY:  // bytes()/bytearray()（v0.10）
-      return bytes_ctor(vm, t->prim_kind == PK_BYTEARRAY, a0, nargs);
+      return bytes_ctor(vm, t->prim_kind == PK_BYTEARRAY, args_base, a0, nargs);
     default: break;
   }
   return VAL_UNDEF;

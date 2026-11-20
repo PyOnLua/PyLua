@@ -184,9 +184,11 @@ int main(int argc, char** argv) {
   const char* suite_dir = nullptr;
   const char* inline_code = nullptr;
   const char* script = nullptr;
+  const char* src_encoding = nullptr;  // v0.11：非 UTF-8 源文件（如 GBK 保存的中文脚本）
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "--test-suite") == 0 && i + 1 < argc) suite_dir = argv[++i];
     else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) inline_code = argv[++i];
+    else if (strcmp(argv[i], "--source-encoding") == 0 && i + 1 < argc) src_encoding = argv[++i];
     else if (!script && strncmp(argv[i], "-", 1) != 0) script = argv[i];
   }
   if (suite_dir) return run_suite(suite_dir);
@@ -223,8 +225,15 @@ int main(int argc, char** argv) {
         fs::path dir = fs::path(script).parent_path();
         if (!dir.empty()) pyl_set_script_dir(*vm, dir.string().c_str());
       }
-      rc = pyl_run_source(*vm, src, len, script);
-      free(src);
+      if (src_encoding) {  // v0.11：源文件按指定编码解码为内部 UTF-8 后再编译
+        Str* s = pyl_codec_decode(*vm, (const uint8_t*)src, len,
+                                  pyl_str_c(*vm, src_encoding), nullptr);
+        free(src);
+        rc = pyl_run_source(*vm, s->data, s->len, script);
+      } else {
+        rc = pyl_run_source(*vm, src, len, script);
+        free(src);
+      }
     }
     vm_destroy(vm);
     pyl_threads_shutdown(true);  // 非守护线程 join（CPython 退出语义）

@@ -266,6 +266,131 @@ static void test_strtab_grow() {
   mark("[t] strtab_grow OK\n");
 }
 
+// codec 内置表锚点（v0.11）：探针强制走 codec_tables.inc，锁 Android biconv /
+// glibc 静态等无平台 API 场景的兜底路径。锚点值与 CPython 同源（'中'↔GBK D6D0、
+// GB18030 四字节 U+1F600=9439FC36 等；U+20000 线性段 90 40 81 30 由整数进位推得）。
+static void test_codec_tables() {
+  mark("[t] codec_tables enter\n");
+  VM* vm = vm_create();
+  vm->gc.freeze++;
+  Str *gbk = pyl_str_c(*vm, "gbk"), *big5 = pyl_str_c(*vm, "big5"),
+      *sjis = pyl_str_c(*vm, "shift-jis"), *gb = pyl_str_c(*vm, "gb18030");
+  uint32_t uni;
+  uint8_t out[4];
+  int len;
+  // 正向 decode（缓冲统一 4 字节——探针 GB18030 路径按 4 长度探测）
+  uint8_t zhong_gbk[4] = {0xD6, 0xD0, 0, 0};
+  CHECK(pyl_codec_tbl_dec(gbk, zhong_gbk, &uni) && uni == 0x4E2D);   // 中
+  uint8_t wen_gbk[4] = {0xCE, 0xC4, 0, 0};
+  CHECK(pyl_codec_tbl_dec(gbk, wen_gbk, &uni) && uni == 0x6587);     // 文
+  uint8_t zhong_b5[4] = {0xA4, 0xA4, 0, 0};
+  CHECK(pyl_codec_tbl_dec(big5, zhong_b5, &uni) && uni == 0x4E2D);
+  uint8_t a_sjis[4] = {0x82, 0xA0, 0, 0};
+  CHECK(pyl_codec_tbl_dec(sjis, a_sjis, &uni) && uni == 0x3042);     // あ
+  uint8_t han_sjis[4] = {0x8A, 0xBF, 0, 0};
+  CHECK(pyl_codec_tbl_dec(sjis, han_sjis, &uni) && uni == 0x6F22);   // 漢
+  uint8_t kana[4] = {0xB1, 0, 0, 0};
+  CHECK(pyl_codec_tbl_dec(sjis, kana, &uni) && uni == 0xFF71);       // ｱ（单字节区）
+  uint8_t emoji_gb[4] = {0x94, 0x39, 0xFC, 0x36};
+  CHECK(pyl_codec_tbl_dec(gb, emoji_gb, &uni) && uni == 0x1F600);    // 😀（不规则/线性交界）
+  uint8_t p2_gb[4] = {0x95, 0x32, 0x82, 0x36};
+  CHECK(pyl_codec_tbl_dec(gb, p2_gb, &uni) && uni == 0x20000);       // 𠀀 线性段（CPython 真值）
+  uint8_t ascii[4] = {'A', 0, 0, 0};
+  CHECK(pyl_codec_tbl_dec(gbk, ascii, &uni) && uni == 'A');
+  // 反向 encode
+  CHECK(pyl_codec_tbl_enc(gbk, 0x4E2D, out, &len) && len == 2 && out[0] == 0xD6 && out[1] == 0xD0);
+  CHECK(pyl_codec_tbl_enc(big5, 0x4E2D, out, &len) && len == 2 && out[0] == 0xA4 && out[1] == 0xA4);
+  CHECK(pyl_codec_tbl_enc(sjis, 0x3042, out, &len) && len == 2 && out[0] == 0x82 && out[1] == 0xA0);
+  CHECK(pyl_codec_tbl_enc(sjis, 0xFF71, out, &len) && len == 1 && out[0] == 0xB1);
+  CHECK(pyl_codec_tbl_enc(gb, 0x4E2D, out, &len) && len == 2 && out[0] == 0xD6 && out[1] == 0xD0);
+  CHECK(pyl_codec_tbl_enc(gb, 0x1F600, out, &len) && len == 4 &&
+        out[0] == 0x94 && out[1] == 0x39 && out[2] == 0xFC && out[3] == 0x36);
+  CHECK(pyl_codec_tbl_enc(gb, 0x20000, out, &len) && len == 4 &&
+        out[0] == 0x95 && out[1] == 0x32 && out[2] == 0x82 && out[3] == 0x36);
+  CHECK(pyl_codec_tbl_enc(gbk, 'A', out, &len) && len == 1 && out[0] == 'A');
+  // 无映射：Big5 不含增补平面
+  CHECK(!pyl_codec_tbl_enc(big5, 0x1F600, out, &len));
+  vm->gc.freeze--;
+  vm_destroy(vm);
+  mark("[t] codec_tables OK\n");
+}
+
+// pickle（v0.11 ①档）：pylua 特有行为——协议校验/坏流异常类/不可 pickle 对象。
+// 对拍收敛面在 suite 250；此处只锁 pylua 分歧点（出错不打印即 rc=1 → CHECK 失败）
+static void test_pickle() {
+  mark("[t] pickle enter\n");
+  VM* vm = vm_create();
+  const char* src =
+      "import pickle\n"
+      // 协议校验：仅收 2
+      "try:\n"
+      "    pickle.dumps(1, protocol=3)\n"
+      "    raise AssertionError('no-proto-check')\n"
+      "except ValueError:\n"
+      "    pass\n"
+      // 坏流：非 pickle 头 / 未知 opcode → PickleError（prelude 类，EXC_PICKLE 通道）。
+      // 平铺两 try——"for 体内捕获后继续迭代"踩存量 VM 红灯（for_exc_repro.pyl，
+      // FORNEXT 迭代器槽被异常实例覆盖，与本轮无关待专项）
+      "try:\n"
+      "    pickle.loads(b'garbage')\n"
+      "    raise AssertionError('no-bad-check')\n"
+      "except pickle.PickleError:\n"
+      "    pass\n"
+      "try:\n"
+      "    pickle.loads(b'\\x80\\x02\\x99')\n"
+      "    raise AssertionError('no-bad-check-2')\n"
+      "except pickle.PickleError:\n"
+      "    pass\n"
+      // 不可 pickle：函数 / bytearray（① 档不含）→ TypeError
+      "try:\n"
+      "    pickle.dumps(print)\n"
+      "    raise AssertionError('no-fn-check')\n"
+      "except TypeError:\n"
+      "    pass\n"
+      // 异常类层级：子类可 catch 父类实例
+      "print(pickle.HIGHEST_PROTOCOL, issubclass(pickle.UnpicklingError, pickle.PickleError))\n";
+  FILE* cap = tmpfile();
+  vm->out = cap;
+  int rc = pyl_run_source(*vm, src, (uint32_t)strlen(src), "<pktest>");
+  fflush(cap);
+  char buf[256] = {0};
+  fseek(cap, 0, SEEK_SET);
+  size_t gn = fread(buf, 1, sizeof buf - 1, cap);
+  buf[gn] = 0;
+  fclose(cap);
+  CHECK(rc == 0);
+  CHECK(strcmp(buf, "2 True\n") == 0);
+  vm_destroy(vm);
+  mark("[t] pickle OK\n");
+}
+
+// Karatsuba（v0.11 #19）：跨阈值（>24 肢）乘法恒等式对拍——乘 × 独立除法路径
+// 交叉验证 + 分配律/交换律/零律（构造 7**1500 ≈ 141 肢等，均走分治路径）
+static void test_bigint_karatsuba() {
+  mark("[t] kara enter\n");
+  VM* vm = vm_create();
+  const char* src =
+      "x = 7 ** 1500\n"
+      "y = 11 ** 1200\n"
+      "print((x * y) // y == x, (x * y) // x == y)\n"
+      "print((10 ** 600 - 1) * (10 ** 600 - 1) == 10 ** 1200 - 2 * 10 ** 600 + 1)\n"
+      "print((2 ** 2000 * 3 ** 2000) // 3 ** 2000 == 2 ** 2000)\n"
+      "print(x * 0 == 0, x * y == y * x)\n";
+  FILE* cap = tmpfile();
+  vm->out = cap;
+  int rc = pyl_run_source(*vm, src, (uint32_t)strlen(src), "<karatest>");
+  fflush(cap);
+  char buf[128] = {0};
+  fseek(cap, 0, SEEK_SET);
+  size_t gn = fread(buf, 1, sizeof buf - 1, cap);
+  buf[gn] = 0;
+  fclose(cap);
+  CHECK(rc == 0);
+  CHECK(strcmp(buf, "True True\nTrue\nTrue\nTrue True\n") == 0);
+  vm_destroy(vm);
+  mark("[t] kara OK\n");
+}
+
 // threads（v0.10）：spawn/join + channel 端到端（worker 为临时模块文件——spawn 的
 // "模块.函数" 引用语义；结果不对则以异常路径退出 rc=1 → CHECK 失败）
 static void test_threads_spawn() {
@@ -308,6 +433,12 @@ int main() {
   test_fib_bytecode();
   fprintf(stderr, "[t] strtab_grow...\n");
   test_strtab_grow();
+  fprintf(stderr, "[t] codec_tables...\n");
+  test_codec_tables();
+  fprintf(stderr, "[t] pickle...\n");
+  test_pickle();
+  fprintf(stderr, "[t] kara...\n");
+  test_bigint_karatsuba();
   fprintf(stderr, "[t] threads...\n");
   test_threads_spawn();
   printf("== tests: %d passed, %d failed ==\n", g_pass, g_fail);

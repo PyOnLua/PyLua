@@ -93,7 +93,7 @@ private:
   int getc_();
   bool lex_number(Token& t);
   bool lex_name(Token& t);
-  bool lex_string(Token& t, bool raw, bool fstr);
+  bool lex_string(Token& t, bool raw, bool fstr, bool byts = false);
   bool lex_fstring_inner(std::vector<FStrPart>& parts, char quote, bool triple);
   bool lex_op(Token& t);
   void handle_indentation(std::vector<Token>& out);

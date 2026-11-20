@@ -160,12 +160,14 @@ bool set_has(VM& vm, Set* s, Value v) {
   Value out;
   return dict_get(vm, s->items, v, &out);
 }
-File* pyl_new_file(VM& vm, FILE* fp, bool writable, bool binary) {
+File* pyl_new_file(VM& vm, FILE* fp, bool writable, bool binary, Str* enc, Str* errs) {
   File* f = (File*)gc_alloc(vm, T_FILE, sizeof(File));
   f->fp = fp;
   f->writable = writable ? 1 : 0;
   f->closed = 0;
   f->binary = binary ? 1 : 0;
+  f->enc = enc;    // v0.11：非 UTF-8 文本 I/O（读经 pyl_codec_decode / 写经 encode）
+  f->errs = errs;  // GC 引用（gc.cpp mark T_FILE 挂根）
   return f;
 }
 
@@ -194,6 +196,21 @@ Str* file_readline(VM& vm, File* f) {
 }
 
 // 按模式产 str|bytes 的统一读行（'b' 模式 → bytes；EOF → VAL_UNDEF）
+// v0.11 非 UTF-8 文本：按字节行界读后解码——GBK/Big5/SJIS/GB18030 的多字节 trail/
+// 四字节域均不含 0x0A，字节行切分安全；utf-16/32 的 0x0A 可作宽字符内字节，不支持行读
+static bool enc_utf_xm(Str* e) {  // utf-16/utf-32 家族（归一小写比对）
+  if (!e) return false;
+  char buf[8];
+  uint32_t n = e->len < 7 ? e->len : 7;
+  for (uint32_t i = 0; i < n; i++) {
+    char c = e->data[i];
+    if (c >= 'A' && c <= 'Z') c += 32;
+    if (c == '_') c = '-';
+    buf[i] = c;
+  }
+  buf[n] = 0;
+  return strncmp(buf, "utf-16", 6) == 0 || strncmp(buf, "utf-32", 6) == 0;
+}
 Value file_readline_value(VM& vm, File* f) {
   if (f->closed || !f->fp) return VAL_UNDEF;
   StrBuf sb;
@@ -211,6 +228,14 @@ Value file_readline_value(VM& vm, File* f) {
     Bytes* b = pyl_new_bytes(vm, sb.p, sb.len);
     sb.free_buf(vm);
     return v_ptrv(b);
+  }
+  if (f->enc) {
+    if (enc_utf_xm(f->enc))
+      pyl_error(vm, EXC_VALUE, "text line reading is not supported for '%.*s' "
+                               "(use read() instead)", (int)f->enc->len, f->enc->data);
+    Str* s = pyl_codec_decode(vm, (const uint8_t*)sb.p, sb.len, f->enc, f->errs);
+    sb.free_buf(vm);
+    return v_ptrv(s);
   }
   Value r = v_ptrv(sb.finish(vm, false));
   return r;
@@ -431,6 +456,16 @@ uint64_t pyl_hash(VM& vm, Value v) {
       }
       return t->hash;
     }
+    case T_RANGE: {  // v0.11 修：值 hash（曾落 identity → range 作 set/dict 键时
+      Range* r = (Range*)o;  // contains 失效）；与 tuple 同型 FNV，eq(三元组) ⇒ hash 一致
+      uint64_t h = 1469598103934665603ull;
+      int64_t xs[3] = {r->start, r->stop, r->step};
+      for (int i = 0; i < 3; i++) {
+        h ^= pyl_hash(vm, pyl_int(vm, xs[i]));
+        h *= 1099511628211ull;
+      }
+      return (uint32_t)(h ^ (h >> 32));
+    }
     case T_INSTANCE: {
       Instance* in = (Instance*)o;
       Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__hash__"));
@@ -578,8 +613,12 @@ bool pyl_eq(VM& vm, Value a, Value b) {
   }
   switch (oa->tt) {
     case T_STR: return str_eq((Str*)oa, (Str*)ob);
-    case T_BYTES:
-      return bytes_content_eq(a, b);  // 同 tt=T_BYTES（跨型已在上文处理）
+    case T_BYTES: case T_BYTEARRAY:  // v0.11 修：bytearray 同族曾漏（落 default 恒 False；
+      return bytes_content_eq(a, b);  // 跨型已在上文 556 行处理，cmp 侧本就覆盖）
+    case T_RANGE: {  // v0.11 修：CPython 按三元组相等（曾落 default 恒 False）
+      Range* x = (Range*)oa, * y = (Range*)ob;
+      return x->start == y->start && x->stop == y->stop && x->step == y->step;
+    }
     case T_LIST: {
       List* la = (List*)oa, * lb = (List*)ob;
       if (la->size != lb->size) return false;
@@ -1196,6 +1235,13 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
 #endif
       pyl_error(vm, EXC_ATTRIBUTE, "'%s' object has no attribute '%s'",
                 pyl_type_name(vm, obj), name->data);
+    }
+    if (o->tt == T_RANGE) {  // v0.11：CPython 数据属性（兼 serialize R 标记取数路径）
+      Range* r = (Range*)o;
+      if (str_eq(name, pyl_str_c(vm, "start"))) return pyl_int(vm, r->start);
+      if (str_eq(name, pyl_str_c(vm, "stop"))) return pyl_int(vm, r->stop);
+      if (str_eq(name, pyl_str_c(vm, "step"))) return pyl_int(vm, r->step);
+      pyl_error(vm, EXC_ATTRIBUTE, "'range' object has no attribute '%s'", name->data);
     }
     if (o->tt == T_TYPE) {
       Type* t = (Type*)o;
@@ -2045,10 +2091,10 @@ bool pyl_iternext(VM& vm, Value iter, Value* out) {
   if (!v_is_ptr(iter)) pyl_error(vm, EXC_TYPE, "'%s' object is not an iterator", pyl_type_name(vm, iter));
   GCObject* o = v_ptr(iter);
   if (o->tt == T_ITER) return iter_builtin_next(vm, (Iter*)o, out);
-  if (o->tt == T_FILE) {  // for line in f：行迭代（耗尽后不再复位）
-    Str* line = file_readline(vm, (File*)o);
-    if (!line) return false;
-    *out = v_ptrv(line);
+  if (o->tt == T_FILE) {  // for line in f：行迭代（耗尽后不再复位；v0.11 统一走
+    Value line = file_readline_value(vm, (File*)o);  // 按模式版——binary 产 bytes、enc 解码）
+    if (line == VAL_UNDEF) return false;
+    *out = line;
     return true;
   }
   if (o->tt == T_COROUTINE) {

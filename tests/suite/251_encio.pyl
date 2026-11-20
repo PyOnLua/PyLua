@@ -1,0 +1,45 @@
+# 251_encio — 编码 IO 全链路（v0.11 七点位接入：open/构造器/json/codecs）。
+# 期望由 CPython 3.12 生成（-X utf8）：全确定性文件 IO + 编码转换。
+# 分歧点不入对拍：subprocess encoding（控制台代码页平台相关，手测验证）；
+# asyncio streams（构造器形态与 CPython 不同——CPython 不公开 StreamReader 构造）。
+f = open('_e251.txt', 'w', encoding='gbk')
+f.write('a中文b\nc行d\n')
+f.close()
+f = open('_e251.txt', 'r', encoding='gbk')
+print(f.read() == 'a中文b\nc行d\n')
+f.close()
+f = open('_e251.txt', 'r', encoding='gbk')
+print(f.readline())
+f.close()
+lines = []
+for line in open('_e251.txt', encoding='gbk'):
+    lines.append(line)
+print(lines)
+f = open('_e252.txt', 'w', encoding='utf-16-le')
+f.write('中文16')
+f.close()
+f = open('_e252.txt', 'r', encoding='utf-16-le')
+print(f.read())
+f.close()
+print(bytes('中文', 'gbk').hex())
+print(str(b'\xd6\xd0\xce\xc4', 'gbk'))
+print(bytearray('中文', 'big5').hex())
+print(str(b'\xa4\xa4\xa4\xe5', 'big5'))
+print(str(b'\xd6\xd0\xff', 'gbk', 'replace'))
+import json
+print(json.loads('{"k": 1}'.encode()))
+print(json.loads('{"k": "文"}'.encode('utf-16')))
+print(json.loads('{"k": true}'.encode('utf-32')))
+import codecs
+print(codecs.decode(b'\xd6\xd0', 'gbk'))
+print(codecs.encode('中文', 'gbk').hex())
+ci = codecs.lookup('gbk')
+print(ci.name, ci.decode(b'\xd6\xd0\xce\xc4'))
+print(codecs.encode('中文', 'gbk', 'ignore') == codecs.encode('中文', 'gbk'))
+try:
+    codecs.lookup('no-such-251')
+except LookupError:
+    print('LookupError')
+import os
+os.remove('_e251.txt')
+os.remove('_e252.txt')

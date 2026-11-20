@@ -1,0 +1,17 @@
+# 存量红灯复现（v0.11 编码 IO 轮发现；与 codec 无关——纯 codegen/VM 调用约定）：
+# async 函数的【关键字实参】被静默丢弃，落默认参（普通函数 kw 正常）。
+# 复现：pylua tests/async_kw_bug_repro.pyl → 期望 "kw (1, 2)"，实际 "kw (1, None)"
+# await a2(1, y=2) 的 y=2 不达；await a2(1, 2) 位置参正常。
+# 影响：asyncio.open_stream(..., encoding=...) 等 async+kw 组合不可用——
+# 规避：对 async 函数用位置实参（open_stream(host, port, 'gbk')）。
+# 疑向：CALL 的 kw 段对 PF_GENERATOR 帧的参数区处理（专项修复）。
+import asyncio
+
+async def a2(x, y=None):
+    return (x, y)
+
+async def main():
+    print('pos', await a2(1, 2))
+    print('kw', await a2(1, y=2))
+
+asyncio.run(main())

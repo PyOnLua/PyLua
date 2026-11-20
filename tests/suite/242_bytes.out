@@ -19,4 +19,4 @@ ValueError
 fffe
 bytearray(b'12') bytearray 122 219 [97, 98, 99]
 b'a\\nb' b'a\tbA' b'xy' b'' 4
-True bytes
+True bytearray

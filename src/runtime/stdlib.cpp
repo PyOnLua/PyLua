@@ -217,7 +217,8 @@ static Value os_sep(VM& vm, uint32_t args_base, int nargs, Dict*) {
 //          直通+隐藏组合输出无处去=丢弃，文档注明）8=stdout→丢弃 16=stderr→丢弃
 // 返回 (rc, stdout, stderr)；未捕获流为 ''。rc：Win=退出码；POSIX=退出码
 //（正）或 128+信号——os.system 的 POSIX wait-status 原值差异记入已知问题。
-static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode);
+static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc = nullptr,
+                           Str* errs = nullptr);
 
 static Value os_system(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
@@ -232,17 +233,29 @@ static Value os_system(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 // subprocess 底座（prelude SUBPROCESS_SRC 经 builtins 注入调用）
+// v0.11：可选 3/4 参 encoding/errors——捕获输出按其解码（None = 字节原样入 str）
 static Value sub_spawn(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  (void)nargs;
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "__sub_spawn expects (str, int)");
   int64_t mode = 0;
   v_as_int64(vm, ARG(1), &mode);
-  return pyl_spawn_run(vm, (Str*)v_ptr(ARG(0)), mode);
+  Str* enc = nullptr;
+  Str* errs = nullptr;
+  if (nargs >= 3 && !v_is_none(ARG(2))) {
+    if (!(v_is_ptr(ARG(2)) && v_ptr(ARG(2))->tt == T_STR))
+      pyl_error(vm, EXC_TYPE, "__sub_spawn encoding must be str");
+    enc = (Str*)v_ptr(ARG(2));
+  }
+  if (nargs >= 4 && !v_is_none(ARG(3))) {
+    if (!(v_is_ptr(ARG(3)) && v_ptr(ARG(3))->tt == T_STR))
+      pyl_error(vm, EXC_TYPE, "__sub_spawn errors must be str");
+    errs = (Str*)v_ptr(ARG(3));
+  }
+  return pyl_spawn_run(vm, (Str*)v_ptr(ARG(0)), mode, enc, errs);
 }
 
 #ifdef _WIN32
-static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode) {
+static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs) {
   // 命令行 "cmd.exe /c <cmd>"（UTF-8 → UTF-16；前缀长取运行时 size——
   // 曾按字面数 12 写偏一位致 NUL 截断命令行、cmd 空跑恒 rc=0）
   int wn = MultiByteToWideChar(CP_UTF8, 0, cmd->data, (int)cmd->len + 1, nullptr, 0);
@@ -307,7 +320,9 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode) {
   Value errv = v_ptrv(pyl_str_new(vm, "", 0, false));
   if (ho != INVALID_HANDLE_VALUE) {
     if (mode & 1) {
-      out = v_ptrv(readback(ho));
+      Str* raw = readback(ho);  // v0.11：enc 非空按编码解码（如 Windows 控制台 cp936）
+      out = v_ptrv(enc ? pyl_codec_decode(vm, (const uint8_t*)raw->data, raw->len, enc, errs)
+                       : raw);
       vm.co->stack[pin_o] = out;
     }
     CloseHandle(ho);
@@ -315,7 +330,9 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode) {
   }
   if (he != INVALID_HANDLE_VALUE) {
     if (mode & 2) {
-      errv = v_ptrv(readback(he));
+      Str* raw = readback(he);
+      errv = v_ptrv(enc ? pyl_codec_decode(vm, (const uint8_t*)raw->data, raw->len, enc, errs)
+                        : raw);
       vm.co->stack[pin_e] = errv;
     }
     CloseHandle(he);
@@ -338,14 +355,14 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode) {
 #include <TargetConditionals.h>
 #endif
 #if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
-static Value pyl_spawn_run(VM& vm, Str*, int64_t) {
+static Value pyl_spawn_run(VM& vm, Str*, int64_t, Str*, Str*) {
   pyl_error(vm, EXC_RUNTIME,
             "subprocess/os.system is not available on iOS (sandbox)");
 }
 #else
 #include <paths.h>
 #include <errno.h>
-static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode) {
+static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs) {
   bool useo = (mode & (1 | 8)) != 0, usee = (mode & (2 | 16)) != 0;
   char po[64] = "", pe[64] = "";
   int fo = -1, fe = -1;
@@ -382,7 +399,9 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode) {
   Value errv = v_ptrv(pyl_str_new(vm, "", 0, false));
   if (fo >= 0) {
     if (mode & 1) {
-      out = v_ptrv(readfd(fo));
+      Str* raw = readfd(fo);  // v0.11：enc 非空按编码解码
+      out = v_ptrv(enc ? pyl_codec_decode(vm, (const uint8_t*)raw->data, raw->len, enc, errs)
+                       : raw);
       vm.co->stack[pin_o] = out;
     }
     close(fo);
@@ -390,7 +409,9 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode) {
   }
   if (fe >= 0) {
     if (mode & 2) {
-      errv = v_ptrv(readfd(fe));
+      Str* raw = readfd(fe);
+      errv = v_ptrv(enc ? pyl_codec_decode(vm, (const uint8_t*)raw->data, raw->len, enc, errs)
+                        : raw);
       vm.co->stack[pin_e] = errv;
     }
     close(fe);
@@ -613,7 +634,26 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value js_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   NA1();
-  Str* s = pyl_strvalue(vm, ARG(0));
+  Str* s;
+  uint32_t dec_pin = UINT32_MAX;
+  if (v_is_byteslike(ARG(0))) {
+    // v0.11：收 bytes/bytearray——BOM 嗅探（CPython 语义），无 BOM 默认 UTF-8。
+    // utf-16/32 嗅探后统一走无后缀名（解码器自识别方向并剥 BOM）；
+    // UTF-8 BOM 手剥（其在 utf-8 中解为 U+FEFF 会留串首，yyjson 不识）
+    const uint8_t* p = v_bl_data(ARG(0));
+    uint32_t n = v_bl_len(ARG(0));
+    const char* enc = "utf-8";
+    uint32_t skip = 0;
+    if (n >= 4 && p[0] == 0xFF && p[1] == 0xFE && p[2] == 0 && p[3] == 0) enc = "utf-32";
+    else if (n >= 4 && p[0] == 0 && p[1] == 0 && p[2] == 0xFE && p[3] == 0xFF) enc = "utf-32";
+    else if (n >= 3 && p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF) skip = 3;
+    else if (n >= 2 && p[0] == 0xFF && p[1] == 0xFE) enc = "utf-16";
+    else if (n >= 2 && p[0] == 0xFE && p[1] == 0xFF) enc = "utf-16";
+    s = pyl_codec_decode(vm, p + skip, n - skip, pyl_str_c(vm, enc), nullptr);
+    dec_pin = gc_pin(vm, v_ptrv(s));  // 解码产物存活至 doc 释放
+  } else {
+    s = pyl_strvalue(vm, ARG(0));
+  }
   yyjson_alc alc = yy_alc_of(vm);
   yyjson_read_err err;
   // BIGNUM_AS_RAW：超 i64/u64 的整数与超 double 的浮点保留原文（桥层分流）
@@ -622,6 +662,7 @@ static Value js_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
   uint32_t pin = gc_pin(vm, v_ptrv(s));  // 零拷贝串引用输入缓冲，doc 存活期保活
   Value r = json_from_yy(vm, yyjson_doc_get_root(doc), 0);
   gc_unpin(vm, pin);
+  if (dec_pin != UINT32_MAX) gc_unpin(vm, dec_pin);
   yyjson_doc_free(doc);
   return r;
 }
@@ -957,6 +998,14 @@ void rt_register_stdlib(VM& vm) {
     n->fn = sub_spawn;
     n->user = nullptr;
     dict_set(vm, vm.builtins, v_ptrv(n->name), v_ptrv(n));
+  }
+
+  pyl_pickle_register(vm);  // v0.11：__pyl_pickle_dumps/loads（pickle.cpp；PICKLE_SRC 消费）
+
+  {  // v0.11：serialize 迁 native（serialize.cpp；协议 v2 s 字节口径，错误消息同脚本版）
+    Module* sm = new_module(vm, "serialize");
+    mod_fn(vm, sm, "dumps", pyl_ser_dumps);
+    mod_fn(vm, sm, "loads", pyl_ser_loads);
   }
 
   Module* gcm = new_module(vm, "gc");

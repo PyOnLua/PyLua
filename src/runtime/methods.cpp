@@ -1187,6 +1187,11 @@ static Value m_file_read(VM& vm, uint32_t args_base, int nargs, Dict*) {
     sb.free_buf(vm);
     return v_ptrv(b);
   }
+  if (f->enc) {  // v0.11 非 UTF-8 文本：读字节 → 解码（全量 read 支持 utf-16/32 含 BOM）
+    Str* s = pyl_codec_decode(vm, (const uint8_t*)sb.p, sb.len, f->enc, f->errs);
+    sb.free_buf(vm);
+    return v_ptrv(s);
+  }
   return v_ptrv(sb.finish(vm, false));
 }
 static Value m_file_readline(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -1220,6 +1225,11 @@ static Value m_file_write(VM& vm, uint32_t args_base, int nargs, Dict*) {
     return pyl_int(vm, (int64_t)w);
   }
   Str* s = pyl_strvalue(vm, dv);
+  if (f->enc) {  // v0.11 非 UTF-8 文本写：编码后落盘（utf-16/32 每次 write 均带 BOM——
+    Bytes* b = pyl_codec_encode(vm, s, f->enc, f->errs);  // 建议整文件单次 write，文档化差异）
+    size_t w2 = fwrite(b->data, 1, b->len, f->fp);
+    return pyl_int(vm, (int64_t)w2);
+  }
   size_t w = fwrite(s->data, 1, s->len, f->fp);
   return pyl_int(vm, (int64_t)w);
 }
@@ -1280,29 +1290,41 @@ static Value m_file_exit(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return m_file_close(vm, args_base, nargs, nullptr);
 }
 
-// ---------------- bytes / bytearray（v0.10）----------------
-// encoding 实参校验：仅 utf-8（与 open() 口径一致）
-static void check_utf8_kw(VM& vm, Dict* kw) {
-  if (!kw) return;
+// ---------------- bytes / bytearray（v0.10；v0.11 encode/decode 多编码化）----------------
+// encode/decode 公共取参：encoding/errors 位置 + kw 双通道（v0.11 多编码；
+// 修掉旧版 check_utf8_kw 只认 kw、位置参数被静默忽略的坑）
+static void codec_args(VM& vm, uint32_t args_base, int nargs, Dict* kw,
+                       Str* self_name, Str** enc, Str** errs) {
+  *enc = pyl_str_c(vm, "utf-8");
+  *errs = pyl_str_c(vm, "strict");
   Value v;
-  if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "encoding")), &v) && v_is_ptr(v) &&
-      v_ptr(v)->tt == T_STR) {
-    Str* e = (Str*)v_ptr(v);
-    if (!(e->len == 5 && memcmp(e->data, "utf-8", 5) == 0))
-      pyl_error(vm, EXC_VALUE, "only 'utf-8' encoding is supported");
+  if (MNARG(1)) {
+    if (!v_is_ptr(v = MARG(1)) || v_ptr(v)->tt != T_STR)
+      pyl_error(vm, EXC_TYPE, "%s() encoding must be str", self_name->data);
+    *enc = (Str*)v_ptr(v);
+  }
+  if (MNARG(2)) {
+    if (!v_is_ptr(v = MARG(2)) || v_ptr(v)->tt != T_STR)
+      pyl_error(vm, EXC_TYPE, "%s() errors must be str", self_name->data);
+    *errs = (Str*)v_ptr(v);
+  }
+  if (kw) {
+    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "encoding")), &v) && !v_is_none(v))
+      *enc = as_str(vm, v, self_name->data);
+    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "errors")), &v) && !v_is_none(v))
+      *errs = as_str(vm, v, self_name->data);
   }
 }
 static Value m_str_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
-  (void)nargs;
-  check_utf8_kw(vm, kw);
-  Str* s = as_str(vm, MSELF, "encode");
-  return v_ptrv(pyl_new_bytes(vm, s->data, s->len));  // str 内部即 UTF-8 字节
+  Str *enc, *errs;
+  codec_args(vm, args_base, nargs, kw, pyl_str_c(vm, "encode"), &enc, &errs);
+  return v_ptrv(pyl_codec_encode(vm, as_str(vm, MSELF, "encode"), enc, errs));
 }
 static Value m_bl_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
-  (void)nargs;
-  check_utf8_kw(vm, kw);
+  Str *enc, *errs;
+  codec_args(vm, args_base, nargs, kw, pyl_str_c(vm, "decode"), &enc, &errs);
   Value self = MSELF;  // bytes|bytearray（方法表分发已保证）
-  return v_ptrv(pyl_str_new(vm, (const char*)v_bl_data(self), v_bl_len(self), false));
+  return v_ptrv(pyl_codec_decode(vm, v_bl_data(self), v_bl_len(self), enc, errs));
 }
 static Value m_bl_hex(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;

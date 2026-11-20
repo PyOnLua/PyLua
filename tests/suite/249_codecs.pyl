@@ -1,0 +1,49 @@
+# 249_codecs — 多编码 encode/decode（v0.11：平台 API 优先 + 内置四表兜底 + 变形 UTF 手写）。
+# 期望由 CPython 生成（PYTHONIOENCODING=utf-8）：pylua Win 侧 gbk/big5/shift-jis/gb18030
+# 走系统代码页 936/950/932/54936，用例选各编码标准常用字符（避开 shift_jis 的 NEC 扩展区
+# 与 big5 的 hkscs 边缘——Win API 与 CPython 自表的差异带）；异常只打类名不打消息
+#（pylua 异常消息为自有格式）；errors=ignore/replace 用例取单坏字节（跳 1 语义两边一致）。
+print('中文'.encode('gbk').hex())
+print(bytes.fromhex('d6d0cec4').decode('gbk'))
+print('中文'.encode('big5').hex())
+print('中文'.encode('big5').decode('big5') == '中文')
+print('あいう漢字'.encode('shift-jis').hex())
+print('あいう漢字'.encode('shift-jis').decode('shift-jis') == 'あいう漢字')
+print('中文'.encode('gb18030').hex())
+print('\U0001F600'.encode('gb18030').hex())          # 四字节（增补平面，线性段）
+print('\U0001F600'.encode('gb18030').decode('gb18030') == '\U0001F600')
+print(bytes.fromhex('9439fc36').decode('gb18030') == '\U0001F600')
+print('AB'.encode('utf-16').hex())                    # LE + BOM（CPython native 同型）
+print('AB'.encode('utf-16-le').hex())
+print('AB'.encode('utf-16-be').hex())
+print(b'\xff\xfeA\x00B\x00'.decode('utf-16'))
+print('中'.encode('utf-16-le').hex())
+print('\U0001F600'.encode('utf-16-le').hex())         # 代理对
+print('AB中'.encode('utf-32').hex())
+print((b'\x00\x00\xfe\xff' + 'AB'.encode('utf-32-be')).decode('utf-32'))  # BOM BE 嗅探
+print('AB'.encode('ascii').hex())
+print(b'\xe9'.decode('latin-1') == '\xe9')
+print('中'.encode('utf-8').hex())
+print('中文'.encode().hex() == '中文'.encode('utf-8').hex())  # 默认/省参/位置参数
+try:
+    '中'.encode('ascii')
+except UnicodeEncodeError:
+    print('UnicodeEncodeError')
+print('中'.encode('ascii', 'ignore').hex())
+print('中'.encode('ascii', 'replace').hex())
+try:
+    b'\xff'.decode('utf-8')
+except UnicodeDecodeError:
+    print('UnicodeDecodeError')
+print(b'\xff\xe4\xb8\xad'.decode('utf-8', 'ignore'))
+print(b'\xff\xe4\xb8\xad'.decode('utf-8', 'replace').encode('utf-8').hex())
+try:
+    b'\xd6\xd0\xff'.decode('gbk')
+except UnicodeDecodeError:
+    print('UnicodeDecodeError-gbk')
+print(b'\xff\xd6\xd0'.decode('gbk', 'replace').encode('utf-8').hex())
+print(b'\xff\xd6\xd0'.decode('gbk', 'ignore'))
+try:
+    '中文'.encode('no-such-codec')
+except LookupError:
+    print('LookupError')
