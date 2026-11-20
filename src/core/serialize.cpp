@@ -461,17 +461,51 @@ Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(out);
 }
 
+// ---- VM 级全局注册表（v0.11：loads 缺省类名→类映射；挂 builtins __ser_reg）----
+static Dict* ser_registry(VM& vm) {
+  Value v;
+  if (dict_get(vm, vm.builtins, v_ptrv(pyl_str_c(vm, "__ser_reg")), &v) &&
+      v_is_ptr(v) && v_ptr(v)->tt == T_DICT)
+    return (Dict*)v_ptr(v);
+  Dict* d = pyl_new_dict(vm);
+  dict_set(vm, vm.builtins, v_ptrv(pyl_str_c(vm, "__ser_reg")), v_ptrv(d));
+  return d;
+}
+
+Value pyl_ser_register(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs < 1) pyl_error(vm, EXC_TYPE, "register() takes at least 1 argument");
+  Dict* reg = ser_registry(vm);
+  uint32_t pin = gc_pin(vm, v_ptrv(reg));
+  for (int i = 0; i < nargs; i++) {
+    Value c = SR_ARG(i);
+    if (!v_is_ptr(c) || v_ptr(c)->tt != T_TYPE)
+      pyl_error(vm, EXC_TYPE, "register expects classes");
+    Type* t = (Type*)v_ptr(c);
+    if (!t->name) pyl_error(vm, EXC_TYPE, "register: anonymous class");
+    dict_set(vm, (Dict*)v_ptr(vm.co->stack[pin]), v_ptrv(t->name), c);
+  }
+  gc_unpin(vm, pin);
+  return VAL_NONE;
+}
+
+Value pyl_ser_registry(VM& vm, uint32_t, int, Dict*) {
+  return v_ptrv(ser_registry(vm));  // 只读约定（调用方勿改）
+}
+
 Value pyl_ser_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs < 1 || nargs > 2) pyl_error(vm, EXC_TYPE, "loads() takes 1 or 2 arguments");
   Value sv = SR_ARG(0);
   if (!v_is_ptr(sv) || v_ptr(sv)->tt != T_STR)
     pyl_error(vm, EXC_TYPE, "loads expects str");
+  // classes 语义：显式提供即优先（白名单/覆盖——含显式 {} 空白名单）；
+  // 缺省（nargs==1 或 None）查 VM 级全局注册表（serialize.register 维护）
   Dict* classes = nullptr;
-  if (nargs == 2) {
+  if (nargs == 2 && !v_is_none(SR_ARG(1))) {
     if (!v_is_ptr(SR_ARG(1)) || v_ptr(SR_ARG(1))->tt != T_DICT)
       pyl_error(vm, EXC_TYPE, "classes must be dict");
     classes = (Dict*)v_ptr(SR_ARG(1));
   }
+  if (!classes) classes = ser_registry(vm);
   Str* s = (Str*)v_ptr(sv);
   vm.gc.freeze++;
   uint32_t sp = gc_pin(vm, sv);  // 解码期间保活输入串

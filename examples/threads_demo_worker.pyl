@@ -1,0 +1,34 @@
+# threads_demo_worker.pyl — 多线程传值示例的 worker 模块（threads 契约：worker 须独立模块，
+# 子 VM 重新 import 本文件——类定义在此即子 VM 侧同构副本）
+import threads
+import serialize
+
+class Order:
+    """跨线程传输的实例：__getstate__ 打包 / __setstate__ 还原（两侧同构）"""
+    def __init__(self, id=0, items=None):
+        self.id = id
+        self.items = items if items is not None else []
+    def __getstate__(self):
+        return (self.id, self.items)
+    def __setstate__(self, s):
+        self.id, self.items = s
+
+# 契约④：worker 侧顶层注册（也可省略——本模块级类会被自动收集，此处显式示范）
+serialize.register(Order)
+
+def process(order, factor):
+    """收实例 + 基础值（spawn args 主→子），算后回实例（return 子→主）"""
+    out = Order(order.id * 100, [x * factor for x in order.items])
+    out.items.append('done')
+    return out
+
+def reply_on(req, rep):
+    """双通道请求/回复（mpsc 每通道单写者：主写 req、子写 rep——单通道上
+    主 send 后立即 recv 会与子的 recv 竞态抢走自己的消息）"""
+    order = threads.recv(req)
+    order.items.append('child-ack')
+    threads.send(rep, order)
+
+def raw_stats(numbers, labels):
+    """纯数据传值（不涉实例）：容器/字符串照常拷贝往返"""
+    return (sum(numbers), labels.upper(), len(labels))

@@ -1091,6 +1091,8 @@ void rt_register_stdlib(VM& vm) {
     Module* sm = new_module(vm, "serialize");
     mod_fn(vm, sm, "dumps", pyl_ser_dumps);
     mod_fn(vm, sm, "loads", pyl_ser_loads);
+    mod_fn(vm, sm, "register", pyl_ser_register);   // v0.11：VM 级全局注册表
+    mod_fn(vm, sm, "registry", pyl_ser_registry);   // 只读取表（threads 合成基底等）
   }
 
   Module* gcm = new_module(vm, "gc");

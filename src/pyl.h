@@ -581,6 +581,10 @@ void rt_register_stdlib(VM& vm);
 // v0.11 serialize native 底座（serialize.cpp；stdlib.cpp 经 new_module/mod_fn 挂 "serialize" 模块）
 Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw);
 Value pyl_ser_loads(VM& vm, uint32_t args_base, int nargs, Dict* kw);
+// v0.11 VM 级全局注册表：register(*cls) 按类名入表；registry() 只读取表；
+// loads 缺省查全局表（显式 classes 参数优先——白名单/覆盖，{} = 空白名单）
+Value pyl_ser_register(VM& vm, uint32_t args_base, int nargs, Dict* kw);
+Value pyl_ser_registry(VM& vm, uint32_t args_base, int nargs, Dict* kw);
 void rt_register_re(VM& vm);        // re 模块（regex.cpp）
 void rt_run_prelude(VM& vm);
 Value native_register_module(VM& vm, const char* modname);   // 返回 Module，往其 globals 塞函数

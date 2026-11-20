@@ -30,3 +30,7 @@ set True True
 dict True True
 7 3 -2 [7, 5]
 True
+RegP 7
+7
+empty-whitelist ValueError
+True

@@ -1,0 +1,50 @@
+# threads_demo.pyl — 多线程传值调用示例（v0.11：实例可跨 VM）
+# 运行：pylua examples/threads_demo.pyl（worker 模块在同目录，经 script_dir 解析）
+#
+# 传值模型回顾：每线程独立 VM（Lua 式 universe），一切值经 serialize 拷贝传递——
+# 基础值/容器直接可传；实例需两侧类同构 + 接收侧 serialize.register。
+import threads
+import serialize
+
+class Order:
+    # 与 worker 模块里的 Order 同构（各自 VM 独立编译的一份定义）
+    def __init__(self, id=0, items=None):
+        self.id = id
+        self.items = items if items is not None else []
+    def __getstate__(self):
+        return (self.id, self.items)
+    def __setstate__(self, s):
+        self.id, self.items = s
+
+serialize.register(Order)   # 主 VM 侧注册：收 return/消息里的实例前（唯一入口）
+
+# ---- 1. 纯数据传值：spawn args 主→子，return 子→主 ----
+t1 = threads.spawn('threads_demo_worker.raw_stats',
+                   args=([1, 2, 3, 4, 5], 'hello'))
+total, upper, n = threads.join(t1)
+print('1) 纯数据:', total, upper, n)
+
+# ---- 2. 实例传值：args 带实例进去，return 带实例回来 ----
+t2 = threads.spawn('threads_demo_worker.process',
+                   args=(Order(7, [10, 20]), 3))
+r = threads.join(t2)
+print('2) 实例往返:', type(r).__name__, '#%d items=%s' % (r.id, r.items))
+print('   isinstance:', isinstance(r, Order))
+
+# ---- 3. channel 双向传实例：主发单→子改→回新单 ----
+req = threads.channel()                     # 主→子（请求）
+rep = threads.channel()                     # 子→主（回复）——双通道防竞态
+t3 = threads.spawn('threads_demo_worker.reply_on',
+                   channels=(req, rep))
+threads.send(req, Order(2, ['b', 'c']))
+acked = threads.recv(rep)
+threads.join(t3)
+print('3) channel 实例:', '#%d items=%s' % (acked.id, acked.items))
+
+# ---- 4. 并行分工：多 worker 各算一段，join 汇合 ----
+ts = [threads.spawn('threads_demo_worker.raw_stats',
+                    args=(list(range(k, k + 10)), 'seg%d' % k))
+      for k in range(1, 30, 10)]
+print('4) 并行汇合:', [threads.join(t)[0] for t in ts])
+
+print('done')

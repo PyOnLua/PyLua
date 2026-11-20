@@ -1,5 +1,6 @@
 # 253_thcls_mod — threads 实例跨 VM 的 worker 模块（253 配套；无输出，.out 为空）
 import threads
+import serialize
 
 class Box:
     def __init__(self, v=0, tag='b'):
@@ -9,6 +10,8 @@ class Box:
         return (self.v, self.tag)
     def __setstate__(self, s):
         self.v, self.tag = s
+
+serialize.register(Box)  # v0.11 契约④：worker 侧顶层显式注册（与自动收集并存）
 
 def work(box, n):
     # args 实例（主→子：本模块级 Box 自动收集）→ 改算后返回新实例（子→主）
