@@ -648,10 +648,9 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
         dv = pyl_call(vm, dv, base, i);
       base[i] = dv;
     } else {
-      const char* pname = "?";
-      if (p->param_names && i < p->nparam_names && p->param_names[i]) pname = p->param_names[i]->data;
-      pyl_error(vm, EXC_TYPE, "%s() missing required positional argument: '%s'",
-                p->name ? p->name->data : "<function>", pname);
+      // v0.11 修：必填检查延后到 kw 匹配之后——纯 kw 调用 f(x=8) 曾在此
+      // 误报 missing 'x'（kw 里明明有；普通/生成器函数同路径，存量）
+      base[i] = VAL_UNDEF;  // 必填哨兵（VAL_NONE 是合法默认值 None）
     }
   }
   if (p->has_kwargs) {
@@ -711,6 +710,15 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
                     p->name ? p->name->data : "<function>", name->data);
         }
       }
+    }
+  }
+  // 位置形参必填复查（kw 匹配之后——纯 kw 调用的 x 等在此已填；哨兵 VAL_UNDEF）
+  for (uint32_t i = 0; i < params; i++) {
+    if (base[i] == VAL_UNDEF) {
+      const char* pname = "?";
+      if (p->param_names && i < p->nparam_names && p->param_names[i]) pname = p->param_names[i]->data;
+      pyl_error(vm, EXC_TYPE, "%s() missing required positional argument: '%s'",
+                p->name ? p->name->data : "<function>", pname);
     }
   }
   for (uint32_t j = 0; j < nkw; j++) {
@@ -956,6 +964,12 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw) {
         List* la = pyl_new_list(vm);
         for (uint32_t i = 0; i < nargs; i++) list_push(vm, la, co->stack[func_idx + 1 + i]);
         Coroutine* g = pyl_new_coroutine(vm, f, la);
+        if (kw) {  // v0.11 修 async kw 静默丢弃：kw 暂驻协程栈 [1+n]（栈即根，
+          // 首帧 bind_args 消费——曾整体丢掉致 await a2(1, y=2) 的 y 落默认参）
+          stack_grow(vm, g, la->size + 3);
+          g->stack[1 + la->size] = v_ptrv(kw);
+          g->stack_top = 2 + la->size;
+        }
         co->stack[func_idx] = v_ptrv(g);
         gc_check(vm);
         return PRE_NATIVE_DONE;
@@ -1856,11 +1870,19 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
     stack_grow(vm, co, n + 2 + 64);
     co->stack[0] = co->gen_func;
     for (uint32_t i = 0; i < n; i++) co->stack[1 + i] = la->items[i];
+    // v0.11 修 async kw 丢弃：kw 曾由 precall 暂驻 [1+n]（栈即根），首帧取出
+    // 进 bind_args 后清槽（防悬挂 Dict 滞留根集）
+    Dict* kw = nullptr;
+    if (co->stack_top == 2 + n && v_is_ptr(co->stack[1 + n]) &&
+        v_ptr(co->stack[1 + n])->tt == T_DICT) {
+      kw = (Dict*)v_ptr(co->stack[1 + n]);
+      co->stack[1 + n] = VAL_NONE;
+    }
     co->stack_top = 1 + n;
     Function* fn = (Function*)v_ptr(co->gen_func);
     co->gen_func = VAL_NONE;
     co->gen_args = nullptr;
-    push_pyframe(vm, 0, fn, n, nullptr);
+    push_pyframe(vm, 0, fn, n, kw);
     r = pylV_execute(vm, co->ci->proto->code, &co->base_ci);
   } else {
     r = pylV_execute(vm, co->pc, &co->base_ci);

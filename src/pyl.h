@@ -271,7 +271,7 @@ struct Coroutine {
   Value pending_exc;                  // throw/close 注入：恢复点抛出
   uint8_t err_flag;                   // 1: yield_value 是异常
   Coroutine* prev;                    // 恢复者
-  // 生成器懒启动
+  // 生成器懒启动（kw 实参暂驻协程栈 [1+n]——栈即根，首帧 bind_args 消费；v0.11）
   Value gen_func; List* gen_args;
 };
 
