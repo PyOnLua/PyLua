@@ -1,10 +1,8 @@
-# 存量 VM 红灯复现（v0.11 pickle 轮发现，与 pickle 无关）：
-# for 循环体内抛异常并被 except 捕获后，FORNEXT 的迭代器槽位被异常对象覆盖
-# → 下一轮迭代 TypeError: '<异常类名>' object is not an iterator。
-# 复现：pylua tests/for_exc_repro.pyl → TypeError（期望 done-A done-B done-C）。
-# int()/dict 下标/任意 native 抛错路径同型；平铺 try（循环外）不受影响；
-# suite 全量恰好无"循环体内 try+捕获"形状故未暴露。待专项（异常 unwind ×
-# FORNEXT 寄存器交互；疑 except 恢复时迭代器寄存器被异常实例写入）。
+# 存量 VM 红灯复现（v0.11 pickle 轮发现；红灯已修复，本脚本保留为形状回归）：
+# for 循环体内抛异常并被 except 捕获后，FORNEXT 的迭代器槽位曾清槽覆盖
+# → 下一轮迭代 TypeError: '<异常类名>' object is not an iterator（已修：depth=活跃水位）。
+# 复现历史：pylua tests/for_exc_repro.pyl → TypeError（期望 done-A done-B done-C）。
+# int()/dict 下标/json 等任意 native 抛错路径同型；平铺 try（循环外）不受影响。
 for bad in ("x", "y"):
     try:
         int(bad)
@@ -20,10 +18,10 @@ for k in ("a", "b"):
         pass
 print("done-B")
 
-import pickle
-for bad in (b"garbage", b"x"):
+import json
+for bad in ("{bad", "[1,"):
     try:
-        pickle.loads(bad)
-    except pickle.PickleError:
+        json.loads(bad)
+    except ValueError:
         pass
 print("done-C")

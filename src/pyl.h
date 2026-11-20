@@ -240,7 +240,7 @@ enum ExcKind : uint8_t {
   EXC_BASE = 0, EXC_EXCEPTION, EXC_TYPE, EXC_VALUE, EXC_NAME, EXC_ATTRIBUTE,
   EXC_KEY, EXC_INDEX, EXC_ZERODIV, EXC_OVERFLOW, EXC_ARITH, EXC_STOPITER,
   EXC_RUNTIME, EXC_ASSERT, EXC_IO, EXC_IMPORT,
-  EXC_LOOKUP, EXC_UNICODE_ENC, EXC_UNICODE_DEC, EXC_PICKLE, EXC_KIND_COUNT
+  EXC_LOOKUP, EXC_UNICODE_ENC, EXC_UNICODE_DEC, EXC_KIND_COUNT
 };
 
 // ============================================================
@@ -302,6 +302,10 @@ struct GC {
   size_t young_bytes;
   uint32_t freeze;               // >0: 冻结（编译期）
   uint8_t stress;                // 每次分配做完整回收（压测）
+  uint8_t guard;                 // v0.11：free_payload 护栏（PYLUA_GC_GUARD=1——释放前断言
+                                 // 指针非 GC 托管对象，违规即 abort 指认；默认 0 零开销）
+  const GCObject** guard_snap;   // 护栏周期快照（裸数组 alloc_fn 托管——内核风格禁
+  uint32_t guard_snap_n, guard_snap_cap;  // 非平凡析构成员；回收入口重建，二分查）
   uint32_t minor_count;
   // 增量 major（v0.10）
   uint8_t phase;                 // GCPhase：PAUSE=空闲
@@ -384,6 +388,7 @@ void  gc_check(VM& vm);                        // 分配点后触发（压测/�
 void  gc_full(VM& vm);                         // 完整 STW 回收
 void  gc_minor(VM& vm);
 void  gc_free_payload(VM& vm, GCObject* o);    // 释放子结构
+void  gc_free_all(VM& vm);                     // 全清（vm_destroy；内联第三循环已并入）
 
 Str*  pyl_str_new(VM& vm, const char* p, uint32_t n, bool intern = false);
 Str*  pyl_str_raw(VM& vm, const char* p, uint32_t n);  // 运行期临时串：不驻留
@@ -573,7 +578,6 @@ void pyl_run_threads_module(VM& vm);       // threads 懒加载（首次 import 
 void rt_register_core(VM& vm);
 void rt_register_methods(VM& vm);
 void rt_register_stdlib(VM& vm);
-void pyl_pickle_register(VM& vm);  // v0.11：__pyl_pickle_dumps/loads 挂 builtins（pickle 协议 2 自洽往返）
 // v0.11 serialize native 底座（serialize.cpp；stdlib.cpp 经 new_module/mod_fn 挂 "serialize" 模块）
 Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw);
 Value pyl_ser_loads(VM& vm, uint32_t args_base, int nargs, Dict* kw);

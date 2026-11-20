@@ -1,0 +1,27 @@
+# 253_thcls — threads 实例跨 VM（v0.11：classes 注册放开；CPython 无同语义——手冻）。
+# 链路：spawn args 实例（worker 模块级类自动收集）· return 实例（threads.register
+# 还原）· channel 双向实例；未注册类收到 → serialize ValueError。
+import threads
+
+class Box:
+    def __init__(self, v=0, tag='b'):
+        self.v = v
+        self.tag = tag
+    def __getstate__(self):
+        return (self.v, self.tag)
+    def __setstate__(self, s):
+        self.v, self.tag = s
+
+threads.register(Box)
+
+t = threads.spawn('253_thcls_mod.work', args=(Box(5, 'main'), 3))
+r = threads.join(t)
+print(type(r).__name__, r.v, r.tag)
+print(isinstance(r, Box))
+
+ch = threads.channel()
+t2 = threads.spawn('253_thcls_mod.echo', args=(Box(41, 'q'),), channels=(ch,))
+got = threads.recv(ch)
+threads.join(t2)
+print(type(got).__name__, got.v, got.tag)
+print('done')

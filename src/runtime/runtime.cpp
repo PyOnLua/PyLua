@@ -1191,6 +1191,8 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->gc.freeze = 0;
   const char* stress = getenv("PYLUA_GC_STRESS");
   vm->gc.stress = (stress && stress[0] == '1') ? 1 : 0;
+  const char* guard = getenv("PYLUA_GC_GUARD");  // v0.11：free_payload 越权释放护栏
+  vm->gc.guard = (guard && guard[0] == '1') ? 1 : 0;
 #ifdef PYL_GC_STRESS_DEFAULT
   vm->gc.stress = 1;
 #endif
@@ -1256,14 +1258,9 @@ void vm_destroy(VM* vm) {
   pyl_threads_note_vm_destroy(*vm);  // threads：清除指向本 VM 的等待登记（先于 aio 释放）
   pyl_aio_destroy(*vm);  // aio 底座（per-VM；登记过跨线程唤醒的保留句柄）
   free(vm->script_dir);  // import 查找根（spawn 子 VM 继承时 malloc）
-  // 先释放所有 GC 对象（含子结构）
-  GCObject* o = vm->gc.objects;
-  while (o) {
-    GCObject* n = o->next;
-    gc_free_payload(*vm, o);
-    vm->alloc_fn(vm->alloc_ud, o, o->size, 0);
-    o = n;
-  }
+  // 释放所有 GC 对象（含子结构）——统一走 gc_free_all（v0.11：曾内联第三份
+  // free 循环，绕开护栏屏蔽与链头推进纪律）
+  gc_free_all(*vm);
   vm->alloc_fn(vm->alloc_ud, vm->main_co.stack, vm->main_co.stacksize * sizeof(Value), 0);
   free(vm->strtab);
   free(vm->gc.gray);

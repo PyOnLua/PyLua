@@ -1,0 +1,18 @@
+# 253_thcls_mod — threads 实例跨 VM 的 worker 模块（253 配套；无输出，.out 为空）
+import threads
+
+class Box:
+    def __init__(self, v=0, tag='b'):
+        self.v = v
+        self.tag = tag
+    def __getstate__(self):
+        return (self.v, self.tag)
+    def __setstate__(self, s):
+        self.v, self.tag = s
+
+def work(box, n):
+    # args 实例（主→子：本模块级 Box 自动收集）→ 改算后返回新实例（子→主）
+    return Box((box.v + n) * 10, 'child-' + box.tag)
+
+def echo(ch, box):
+    threads.send(ch, Box(box.v + 1, 'echo'))

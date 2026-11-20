@@ -42,3 +42,12 @@ async def client(port):
     return data
 
 asyncio.run(main())
+
+# for 体内捕获异常后继续迭代（v0.11 红灯回归：曾 FORNEXT 迭代器槽被 unwind
+# 清槽+异常写入覆盖 → "'ValueError' object is not an iterator"；随 pickle 移植自 250）
+for bad in ('x', 'y'):
+    try:
+        int(bad)
+    except ValueError:
+        pass
+print('for-try-ok')

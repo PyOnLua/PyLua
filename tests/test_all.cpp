@@ -315,54 +315,6 @@ static void test_codec_tables() {
   mark("[t] codec_tables OK\n");
 }
 
-// pickle（v0.11 ①档）：pylua 特有行为——协议校验/坏流异常类/不可 pickle 对象。
-// 对拍收敛面在 suite 250；此处只锁 pylua 分歧点（出错不打印即 rc=1 → CHECK 失败）
-static void test_pickle() {
-  mark("[t] pickle enter\n");
-  VM* vm = vm_create();
-  const char* src =
-      "import pickle\n"
-      // 协议校验：仅收 2
-      "try:\n"
-      "    pickle.dumps(1, protocol=3)\n"
-      "    raise AssertionError('no-proto-check')\n"
-      "except ValueError:\n"
-      "    pass\n"
-      // 坏流：非 pickle 头 / 未知 opcode → PickleError（prelude 类，EXC_PICKLE 通道）。
-      // 平铺两 try——"for 体内捕获后继续迭代"踩存量 VM 红灯（for_exc_repro.pyl，
-      // FORNEXT 迭代器槽被异常实例覆盖，与本轮无关待专项）
-      "try:\n"
-      "    pickle.loads(b'garbage')\n"
-      "    raise AssertionError('no-bad-check')\n"
-      "except pickle.PickleError:\n"
-      "    pass\n"
-      "try:\n"
-      "    pickle.loads(b'\\x80\\x02\\x99')\n"
-      "    raise AssertionError('no-bad-check-2')\n"
-      "except pickle.PickleError:\n"
-      "    pass\n"
-      // 不可 pickle：函数 / bytearray（① 档不含）→ TypeError
-      "try:\n"
-      "    pickle.dumps(print)\n"
-      "    raise AssertionError('no-fn-check')\n"
-      "except TypeError:\n"
-      "    pass\n"
-      // 异常类层级：子类可 catch 父类实例
-      "print(pickle.HIGHEST_PROTOCOL, issubclass(pickle.UnpicklingError, pickle.PickleError))\n";
-  FILE* cap = tmpfile();
-  vm->out = cap;
-  int rc = pyl_run_source(*vm, src, (uint32_t)strlen(src), "<pktest>");
-  fflush(cap);
-  char buf[256] = {0};
-  fseek(cap, 0, SEEK_SET);
-  size_t gn = fread(buf, 1, sizeof buf - 1, cap);
-  buf[gn] = 0;
-  fclose(cap);
-  CHECK(rc == 0);
-  CHECK(strcmp(buf, "2 True\n") == 0);
-  vm_destroy(vm);
-  mark("[t] pickle OK\n");
-}
 
 // Karatsuba（v0.11 #19）：跨阈值（>24 肢）乘法恒等式对拍——乘 × 独立除法路径
 // 交叉验证 + 分配律/交换律/零律（构造 7**1500 ≈ 141 肢等，均走分治路径）
@@ -439,8 +391,6 @@ int main() {
   test_strtab_grow();
   fprintf(stderr, "[t] codec_tables...\n");
   test_codec_tables();
-  fprintf(stderr, "[t] pickle...\n");
-  test_pickle();
   fprintf(stderr, "[t] kara...\n");
   test_bigint_karatsuba();
   fprintf(stderr, "[t] threads...\n");

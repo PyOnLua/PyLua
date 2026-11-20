@@ -7,6 +7,7 @@
 
 #include "../pyl.h"
 #include <io.h>
+#include <algorithm>
 
 namespace pyl {
 void gc_debug_validate(VM& vm);  // 压测调试：堆引用完整性检查
@@ -34,6 +35,8 @@ static void gray_push(VM& vm, GCObject* o) {
 
 static void gc_mark_value(VM& vm, Value v);
 static void traverse_obj(VM& vm, GCObject* o, bool minor_skip_old);
+static void gc_guard_snapshot(VM& vm);      // v0.11 护栏（定义近 free_payload，前置供 sweep 用）
+static void gc_pf_free(VM& vm, void* p, GCObject* owner);
 
 static void mark_obj_gray(VM& vm, GCObject* o) {
 #ifdef PYL_VM_TRACE
@@ -428,6 +431,8 @@ static bool sweep_one(VM& vm, GCObject** link, bool minor) {
 
 static void sweep_full(VM& vm, bool minor) {
   GC& g = vm.gc;
+  gc_guard_snapshot(vm);  // v0.11：护栏周期快照（guard 开时；仅选择性回收场景——
+                          // 部分死部分活，越权 free 活对象才致命）
   GCObject** link = &g.objects;
   g.total_bytes = 0;
   while (*link) {
@@ -723,9 +728,14 @@ void* gc_alloc(VM& vm, TypeTag tt, size_t size) {
 }
 
 void gc_free_all(VM& vm) {
+  // 全清场景（vm_destroy）：一切对象合法死亡，护栏无意义且会读运行期过期快照
+  // 产生假阳性——屏蔽之（snap_n 清零后 gc_pf_free 的断言直接跳过）
+  vm.gc.guard_snap_n = 0;
   GCObject* o = vm.gc.objects;
   while (o) {
     GCObject* n = o->next;
+    vm.gc.objects = n;  // 先摘头再回收（v0.11：guard 护栏遍历链表时，已 free 块
+                        // 不得滞留链上——否则 next 读取即 UAF；sweep 路径本就先摘链）
     gc_free_payload(vm, o);
     vm.alloc_fn(vm.alloc_ud, o, o->size, 0);
     o = n;
@@ -733,8 +743,68 @@ void gc_free_all(VM& vm) {
   vm.gc.objects = nullptr;
 }
 
+// ---- free_payload 释放通道（v0.11 ②档护栏）----
+// 契约：free_payload 只准释放 alloc_fn 产的【裸资源】（items/entries/code 数组、FILE*、
+// 注册表引用等）；禁止解引用/free 任何 GCObject*——GC 托管对象由 sweep 统一回收，
+// 手 free 即双重释放/悬空（存量教训：free1(gen_args) 越权释放 GC List，v0.11 移除）。
+// PYLUA_GC_GUARD=1 启用：每回收周期入口对全链地址做一次快照（O(n)/周期），
+// free1 经 gc_pf_free 二分查快照（O(log n)/次）——命中即 abort；命中后再扫活链
+// 区分"活对象越权 free"（最危险，打印 tt/size）与"死地址 double-free"。
+// 快照含死者地址是有意设计（先违规悬空才可能命中复用地址）。默认 0 零开销。
+static void gc_guard_snapshot(VM& vm) {
+  if (!vm.gc.guard) return;
+  // 计数→容量→填充→排序（裸数组，alloc_fn 托管；手写排序/二分——内核风格，
+  // 亦规避标准库模板在此环境的内联疑点）
+  uint32_t n = 0;
+  for (GCObject* o = vm.gc.objects; o; o = o->next) n++;
+  if (n > vm.gc.guard_snap_cap) {
+    if (vm.gc.guard_snap) vm.alloc_fn(vm.alloc_ud, (void*)vm.gc.guard_snap, 0, 0);
+    vm.gc.guard_snap_cap = n * 2;
+    vm.gc.guard_snap = (const GCObject**)vm.alloc_fn(vm.alloc_ud, nullptr, 0,
+                                                     vm.gc.guard_snap_cap * sizeof(void*));
+  }
+  uint32_t i = 0;
+  for (GCObject* o = vm.gc.objects; o; o = o->next) vm.gc.guard_snap[i++] = o;
+  vm.gc.guard_snap_n = n;
+  for (uint32_t a = 1; a < n; a++) {  // 插入排序（链表本近有序，实际 O(n) 摊销）
+    const GCObject* k = vm.gc.guard_snap[a];
+    uint32_t b = a;
+    while (b > 0 && vm.gc.guard_snap[b - 1] > k) {
+      vm.gc.guard_snap[b] = vm.gc.guard_snap[b - 1];
+      b--;
+    }
+    vm.gc.guard_snap[b] = k;
+  }
+}
+static void gc_assert_not_managed(VM& vm, void* p, GCObject* owner) {
+  const GCObject* const* s = vm.gc.guard_snap;
+  uint32_t lo = 0, hi = vm.gc.guard_snap_n;  // 手写二分
+  bool hit = false;
+  while (lo < hi) {
+    uint32_t mid = (lo + hi) / 2;
+    if ((const void*)s[mid] == p) { hit = true; break; }
+    if ((const void*)s[mid] < p) lo = mid + 1; else hi = mid;
+  }
+  if (!hit) return;
+  // 命中：不遍历链表（若链已损，遍历自身即崩）——直接指认再 abort
+  bool live = false;
+  for (GCObject* o = vm.gc.objects; o; o = o->next)
+    if ((void*)o == p) { live = true; break; }
+  fprintf(stderr,
+          "PYLUA_GC_GUARD hit: freeing %p matches GC-object address "
+          "(owner tt=%u, %s) — aborting\n",
+          p, (unsigned)owner->tt, live ? "LIVE object: dangling hazard"
+                                       : "dead address: double-free hazard");
+  abort();
+}
+static inline void gc_pf_free(VM& vm, void* p, GCObject* owner) {
+  if (!p) return;
+  if (vm.gc.guard) gc_assert_not_managed(vm, p, owner);
+  vm.alloc_fn(vm.alloc_ud, p, 0, 0);
+}
+
 void gc_free_payload(VM& vm, GCObject* o) {
-  auto free1 = [&](void* p) { if (p) vm.alloc_fn(vm.alloc_ud, p, 0, 0); };
+  auto free1 = [&](void* p) { gc_pf_free(vm, p, o); };
   switch (o->tt) {
     case T_LIST: free1(((List*)o)->items); break;
     case T_DICT: {
@@ -768,7 +838,8 @@ void gc_free_payload(VM& vm, GCObject* o) {
         }
       }
       free1(co->stack);
-      free1(co->gen_args);
+      // gen_args 是 GC 托管 List——由 sweep 统一回收，此处手 free 即越权双重释放
+      //（v0.11 ①档移除存量隐患；曾靠"首启置 null"的生命周期巧合遮蔽）
       CallInfo* ci = co->base_ci.next;
       while (ci) { CallInfo* n = ci->next; ci->next = vm.free_cis; vm.free_cis = ci; ci = n; }
       break;

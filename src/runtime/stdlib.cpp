@@ -1087,8 +1087,6 @@ void rt_register_stdlib(VM& vm) {
     dict_set(vm, vm.builtins, v_ptrv(n->name), v_ptrv(n));
   }
 
-  pyl_pickle_register(vm);  // v0.11：__pyl_pickle_dumps/loads（pickle.cpp；PICKLE_SRC 消费）
-
   {  // v0.11：serialize 迁 native（serialize.cpp；协议 v2 s 字节口径，错误消息同脚本版）
     Module* sm = new_module(vm, "serialize");
     mod_fn(vm, sm, "dumps", pyl_ser_dumps);

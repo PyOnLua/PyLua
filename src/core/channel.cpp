@@ -465,6 +465,28 @@ static Value n_call(VM& vm, uint32_t ab, int nargs, Dict*) {
   return pyl_call(vm, f, l->items, l->size);
 }
 
+// __th_mod_classes(m) → {类名: 类}（v0.11 实例跨 VM：worker 模块级类自动收集——
+// serialize loads 的 classes 表来源；脚本层无模块 __dict__，故 native 提供）
+static Value n_mod_classes(VM& vm, uint32_t ab, int nargs, Dict*) {
+  TNARG(1);
+  Value mv = TARG(0);
+  if (!(v_is_ptr(mv) && v_ptr(mv)->tt == T_MODULE))
+    pyl_error(vm, EXC_TYPE, "__th_mod_classes expects module");
+  Module* m = (Module*)v_ptr(mv);
+  Dict* out = pyl_new_dict(vm);
+  if (m->globals) {
+    uint32_t pin = gc_pin(vm, v_ptrv(out));
+    for (uint32_t i = 0; i < m->globals->esize; i++) {
+      Entry& e = m->globals->entries[i];
+      if (e.k == VAL_UNDEF || e.v == VAL_UNDEF) continue;
+      if (v_is_ptr(e.v) && v_ptr(e.v)->tt == T_TYPE)
+        dict_set(vm, (Dict*)v_ptr(vm.co->stack[pin]), e.k, e.v);
+    }
+    gc_unpin(vm, pin);
+  }
+  return v_ptrv(out);
+}
+
 // __th_wrap_list(cids) → [Channel 句柄...]（__th_main 的接线展开 native 化——
 // 同上，压缩 bootstrap 末模块编译足迹）
 static Value n_wrap_list(VM& vm, uint32_t ab, int nargs, Dict*) {
@@ -562,6 +584,7 @@ void rt_register_threads(VM& vm) {
       {"__th_join", n_join},       {"__th_alive", n_alive},
       {"__th_result", n_result},   {"__th_watch", n_watch},
       {"__th_call", n_call},       {"__th_wrap_list", n_wrap_list},
+      {"__th_mod_classes", n_mod_classes},  // v0.11 实例跨 VM：模块级类收集
   };
   for (auto& e : FNS) {
     Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
