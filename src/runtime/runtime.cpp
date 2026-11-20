@@ -1193,6 +1193,8 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->gc.stress = (stress && stress[0] == '1') ? 1 : 0;
   const char* guard = getenv("PYLUA_GC_GUARD");  // v0.11：free_payload 越权释放护栏
   vm->gc.guard = (guard && guard[0] == '1') ? 1 : 0;
+  const char* poison = getenv("PYLUA_GC_POISON");  // v0.11 ③档：尸体投毒法证
+  vm->gc.poison = (poison && poison[0] == '1') ? 1 : 0;
 #ifdef PYL_GC_STRESS_DEFAULT
   vm->gc.stress = 1;
 #endif
