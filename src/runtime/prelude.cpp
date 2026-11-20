@@ -1810,21 +1810,15 @@ import asyncio
 class Closed(Exception):
     'channel 已关闭且已排空（recv 侧 EOF）'
 
-# v0.11 实例跨 VM：接收侧（本 VM）loads 的类注册表。dumps 侧无需表（__getstate__）。
-# 子 VM 侧 __th_main 另叠加 worker 模块级类自动收集（__th_mod_classes）——
-# 即：worker 模块里定义的类天然可作 args；主侧收到实例前需 threads.register(类)。
-_classes = {}
-
-def register(*cs):
-    '把类按 __name__ 登入本 VM 的还原表（跨 VM 传实例的接收侧义务）'
-    for c in cs:
-        _classes[c.__name__] = c
-
+# v0.11 实例跨 VM：类还原走 serialize VM 级全局注册表（serialize.register 维护，
+# loads 缺省自动查表；threads 无独立注册入口）。worker 模块级类另经
+# __th_mod_classes 自动收集（__th_main 合成：全局表 ∪ 模块类，同名以子侧为准）。
 def _cls_table(m):
     t = {}
-    for k in _classes:
-        t[k] = _classes[k]
-    auto = __th_mod_classes(m)   # worker 模块级类（同名以子 VM 侧定义为准）
+    g = serialize.registry()          # 全局表基底（只读）
+    for k in g:
+        t[k] = g[k]
+    auto = __th_mod_classes(m)
     for k in auto:
         t[k] = auto[k]
     return t
@@ -1845,13 +1839,13 @@ def recv(ch, timeout=None):
         raise Closed('channel closed')
     if r is False:
         raise RuntimeError('recv timeout')
-    return serialize.loads(r, _classes)
+    return serialize.loads(r)
 
 def try_recv(ch):
     r = __th_recv(ch, 0)
     if r is None or r is False:
         return None
-    return serialize.loads(r, _classes)
+    return serialize.loads(r)
 
 def close(ch):
     __th_close(ch)
@@ -1875,7 +1869,7 @@ def join(t, timeout=None):
     ok, payload = r
     if not ok:
         raise RuntimeError('thread failed: ' + payload)
-    return serialize.loads(payload, _classes)
+    return serialize.loads(payload)
 
 def is_alive(t):
     return __th_alive(t)
@@ -1904,7 +1898,7 @@ async def ajoin(t):
         r = await fut
     if not r[0]:
         raise RuntimeError('thread failed: ' + r[1])
-    return serialize.loads(r[1], _classes)
+    return serialize.loads(r[1])
 # 设计：本模块**零 async def**——arecv/ajoin 为纯同步函数，直接返回（可能已完成
 # 的）Future：就绪路径立即 set_result/set_exception（await 一拍后恢复）；挂起路径
 # 登记 _WATCH[obj] = (fut, kind)，由 _drain 在事件循环轮首做结果变换并完成 Future。
@@ -1928,12 +1922,12 @@ def _drain():
             if r is False:
                 fut.set_exception(Closed('channel closed'))
             else:
-                fut.set_result(serialize.loads(r, _classes))
+                fut.set_result(serialize.loads(r))
         else:
             if not r[0]:
                 fut.set_exception(RuntimeError('thread failed: ' + r[1]))
             else:
-                fut.set_result(serialize.loads(r[1], _classes))
+                fut.set_result(serialize.loads(r[1]))
 
 def _waiting():
     return len(_WATCH) > 0
@@ -1950,7 +1944,7 @@ def arecv(ch):
     elif r is False:
         raise Closed('channel closed')
     else:
-        fut.set_result(serialize.loads(r, _classes))
+        fut.set_result(serialize.loads(r))
     return fut
 
 def ajoin(t):
@@ -1962,7 +1956,7 @@ def ajoin(t):
     elif not r[0]:
         raise RuntimeError('thread failed: ' + r[1])
     else:
-        fut.set_result(serialize.loads(r[1], _classes))
+        fut.set_result(serialize.loads(r[1]))
     return fut
 
 def __th_main(mod, qual, args_ser, cids):
