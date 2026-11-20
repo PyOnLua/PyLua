@@ -649,11 +649,17 @@ struct Codegen {
         fs->flags |= PF_GENERATOR;
         if (e->op == 2) {  // await X（v0.8 专用脱糖——不复用 yield-from 的偏差路径）
           // it = __await_iter(X); v = None
-          // head: r = it.send(v); a = __co_alive(it)
-          //       JMPF a → done（r = return 值）
+          // head: r = it.send(v)
+          // post: a = __co_alive(it) → JMPF a → done（r = return 值）
           //       v = (yield r)          // send 透传：挂起点收到的值转投子协程
           //       JMP head
           // done: 表达式值 = r
+          // handler（v0.12 注入异常透传）：__wakeup 对本协程 YIELD 点 throw 的
+          // 异常（如 TaskGroup 内 await 失败任务）原直接命中外层 handler——嵌套
+          // 子协程永不感知（其 await 点的 try 形同虚设）。包内层 TryBlock
+          // [head, 末 JMP head]：注入时子协程仍活 → it.throw(exc) 转投（异常落于
+          // 子协程自身 await 点，沿链逐层透传）；已死 → RERAISE 原样上抛
+          //（send 自然抛出的异常：子协程已终结 → 同走 RERAISE，行为与旧版一致）
           int dst = fs->reg();
           int src = exp(fs, e->a);
           if (err.msg.size()) return 0;
@@ -665,10 +671,13 @@ struct Codegen {
           fs->emit(mk_iABC(OP_LOADNIL, v, 0, 0));
           int r = fs->reg();
           int a = fs->reg();
+          int depth = a + 1;  // 异常槽：[depth, maxstack) 全为本表达式死临时（it 低于 depth 存活）
+          fs->nregs = depth + 1;
           uint32_t head = fs->here();
           fs->emit(mk_iABC(OP_GETFIELD, r, it, fs->kstr(fs->intern_c("send"))));
           fs->emit(mk_iABC(OP_MOVE, r + 1, v, 0));  // Bound 方法：self 已绑，唯一实参 = v
           fs->emit(mk_iABC(OP_CALL, r, 2, 0));  // 异常照常穿透（含子协程死亡后的 throw 路径）
+          uint32_t post = fs->here();
           fs->emit(mk_iABx(OP_GETGLOBAL, a, fs->kstr(fs->intern_c("__co_alive"))));
           fs->emit(mk_iABC(OP_MOVE, a + 1, it, 0));
           fs->emit(mk_iABC(OP_CALL, a, 2, 0));
@@ -676,9 +685,24 @@ struct Codegen {
           fs->emit(mk_iABC(OP_YIELD, r, 0, 0));      // 挂起值上浮（Future / 嵌套链）
           fs->emit(mk_iABC(OP_RESUMEVAL, v, 0, 0));  // loop send 回的结果 → 转投子协程
           fs->emit(mk_iJ(OP_JMP, (int32_t)(head - fs->here() - 1)));
+          uint32_t end = fs->here();
+          // ---- 注入异常 handler ----（临时槽用 v/r/a——均低于 depth，不得触碰异常槽）
+          uint32_t handler = fs->here();
+          fs->emit(mk_iABx(OP_GETGLOBAL, v, fs->kstr(fs->intern_c("__co_alive"))));
+          fs->emit(mk_iABC(OP_MOVE, v + 1, it, 0));
+          fs->emit(mk_iABC(OP_CALL, v, 2, 0));
+          uint32_t jdead = fs->emit(mk_iAsBx(OP_JMPF, v, 0));  // 子协程已死 → 原样上抛
+          fs->emit(mk_iABC(OP_GETFIELD, r, it, fs->kstr(fs->intern_c("throw"))));
+          fs->emit(mk_iABC(OP_MOVE, r + 1, depth, 0));
+          fs->emit(mk_iABC(OP_CALL, r, 2, 0));  // r = it.throw(exc)；其自身异常穿透至外层
+          fs->emit(mk_iJ(OP_JMP, (int32_t)(post - fs->here() - 1)));  // 复用三态后处理
+          uint32_t hdead = fs->here();
+          fs->code[jdead] = mk_iAsBx(OP_JMPF, v, (int32_t)(hdead - jdead - 1));
+          fs->emit(mk_iABC(OP_RERAISE, depth, 0, 0));
+                    fs->tryb.push_back({head, end, handler, (uint8_t)depth});
           fs->code[jdone] = mk_iAsBx(OP_JMPF, a, (int32_t)(fs->here() - jdone - 1));
           fs->emit(mk_iABC(OP_MOVE, dst, r, 0));     // await 值 = 子协程 return 值
-          fs->nregs = a + 1;
+          fs->nregs = depth + 1;
           return dst;
         }
         if (e->op == 1) {  // yield from X：脱糖为 取迭代器→循环逐项 yield
@@ -2270,11 +2294,10 @@ struct Codegen {
         fs->emit(mk_iABC(OP_MOVE, f + 1, t, 0));
         fs->emit(mk_iABC(OP_MOVE, f + 2, depth, 0));
         fs->emit(mk_iABC(OP_CALL, f, 3, 0));
-        j_body = fs->emit(mk_iAsBx(OP_JMPT, f, 0));
+        j_body = fs->emit(mk_iAsBx(OP_JMPF, f, 0));
         j_reg = f;
         fs->nregs = f + 1;
       }
-      uint32_t body_at = fs->here();
       if (h->str) {  // except ... as e
         Node nm{};
         nm.kind = NK_Name;
@@ -2294,8 +2317,12 @@ struct Codegen {
         fs->nregs = depth + 1;
       }
       clause_exits.push_back(fs->emit(mk_iJ(OP_JMP, 0)));
-      if (j_body != 0xFFFFFFFF)
-        fs->code[j_body] = mk_iAsBx(OP_JMPT, (uint8_t)j_reg, (int32_t)(body_at - j_body - 1));
+      if (j_body != 0xFFFFFFFF)  // v0.12 修 except 匹配失效：原 JMPT 补丁目标=体首
+        //（顺次执行点），TRUE 跳 +0、FALSE 亦落入体内——任何子句恒"匹配"（首个
+        // 子句吞全部异常，__exc_match__ 形同虚设）。改 JMPF：不匹配跳过本子句体
+        // 至下一子句测试 / finally 链 / RERAISE
+        fs->code[j_body] = mk_iAsBx(OP_JMPF, (uint8_t)j_reg,
+                                    (int32_t)(fs->here() - j_body - 1));
     }
     // 无匹配：finally 后重抛（try/finally 无 except 时同样必须重抛）
     if (has_finally) {

@@ -1,0 +1,14 @@
+DEBUG:app:dbg 1 + 2
+INFO:app:inf
+WARNING:app:warn
+ERROR:app:err
+CRITICAL:app:crit
+WARNING:app.sub:propagated
+registry: True
+levels: True True
+after setLevel: False True
+['[20] solo | i1', '[30] solo | w1']
+['._l256.log', '._l256.log.1', '._l256.log.2']
+['line 09 0123456789']
+['line 06 0123456789', 'line 07 0123456789', 'line 08 0123456789']
+['line 03 0123456789', 'line 04 0123456789', 'line 05 0123456789']

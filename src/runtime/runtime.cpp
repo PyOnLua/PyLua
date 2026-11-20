@@ -3,6 +3,7 @@
 // （M1 阶段先保证 vm_create 可用；prelude 在编译器就绪后接入。）
 
 #include "../pyl.h"
+#include <vector>
 
 namespace pyl {
 
@@ -44,17 +45,22 @@ static Type* new_prim_type_with_base(VM& vm, const char* name, PrimKind kind, Ty
 static Value n_print(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Str* sep = pyl_str_new(vm, " ", 1, true);
   Str* end = pyl_str_new(vm, "\n", 1, true);
+  FILE* out = vm.out;  // v0.12：file= 可选（sys.stdout/stderr 或普通文件对象）
   if (kw) {
     Value v;
     if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "sep")), &v) && v_is_ptr(v) && v_ptr(v)->tt == T_STR) sep = (Str*)v_ptr(v);
     if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "end")), &v) && v_is_ptr(v) && v_ptr(v)->tt == T_STR) end = (Str*)v_ptr(v);
+    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "file")), &v)) {
+      if (v_is_ptr(v) && v_ptr(v)->tt == T_FILE) out = file_stream(vm, (File*)v_ptr(v));
+      else if (!v_is_none(v)) pyl_error(vm, EXC_TYPE, "file must be a file object");
+    }
   }
   for (int i = 0; i < nargs; i++) {
-    if (i) fwrite(sep->data, 1, sep->len, vm.out);
+    if (i) fwrite(sep->data, 1, sep->len, out);
     Str* s = pyl_strvalue(vm, ARG(i));
-    fwrite(s->data, 1, s->len, vm.out);
+    fwrite(s->data, 1, s->len, out);
   }
-  fwrite(end->data, 1, end->len, vm.out);
+  fwrite(end->data, 1, end->len, out);
   return VAL_NONE;
 }
 
@@ -224,6 +230,79 @@ static Value aio_poll_take(VM& vm, uint32_t ab, int nargs, Dict*) {
   pyl_aio_poll_take(vm, (int)t, out);
   gc_unpin(vm, pin);
   return v_ptrv(out);
+}
+
+// ---------------- 同步 socket natives（v0.12：prelude socket 模块底座，aio.cpp）----------------
+static Value sock_connect(VM& vm, uint32_t ab, int nargs, Dict*) {
+  (void)nargs;
+  int64_t port;
+  if (!v_as_int64(vm, vm.co->stack[ab + 1], &port))
+    pyl_error(vm, EXC_TYPE, "connect expects (str, port)");
+  Str* host = pyl_strvalue(vm, vm.co->stack[ab]);
+  int fd = pyl_net_connect(host->data, (int)port);
+  if (fd < 0) pyl_error(vm, EXC_IO, "cannot connect to %s:%d", host->data, (int)port);
+  return pyl_int(vm, fd);
+}
+static Value sock_send(VM& vm, uint32_t ab, int nargs, Dict*) {
+  (void)nargs;
+  int64_t fd;
+  if (!v_as_int64(vm, vm.co->stack[ab], &fd))
+    pyl_error(vm, EXC_TYPE, "send expects (fd, str|bytes)");
+  Value dv = vm.co->stack[ab + 1];
+  const char* p;
+  uint32_t len;
+  if (v_is_ptr(dv) && v_ptr(dv)->tt == T_STR) {
+    p = ((Str*)v_ptr(dv))->data;
+    len = ((Str*)v_ptr(dv))->len;
+  } else if (v_is_byteslike(dv)) {
+    p = (const char*)v_bl_data(dv);
+    len = v_bl_len(dv);
+  } else {
+    pyl_error(vm, EXC_TYPE, "send expects (fd, str|bytes)");
+  }
+  int n = pyl_net_send((int)fd, p, len);
+  if (n < 0) pyl_error(vm, EXC_IO, "send failed");
+  return pyl_int(vm, n);
+}
+static Value sock_recv(VM& vm, uint32_t ab, int nargs, Dict*) {
+  (void)nargs;
+  int64_t fd, n;
+  if (!v_as_int64(vm, vm.co->stack[ab], &fd) ||
+      !v_as_int64(vm, vm.co->stack[ab + 1], &n) || n < 1 || n > 64 * 1024 * 1024)
+    pyl_error(vm, EXC_TYPE, "recv expects (fd, size 1..64M)");
+  std::vector<char> buf((size_t)n);
+  int r = pyl_net_recv((int)fd, buf.data(), (int)n);
+  if (r < 0) pyl_error(vm, EXC_IO, "recv failed");
+  return v_ptrv(pyl_new_bytes(vm, buf.data(), (uint32_t)(r > 0 ? r : 0)));
+}
+static Value sock_close(VM& vm, uint32_t ab, int nargs, Dict*) {
+  (void)nargs;
+  int64_t fd;
+  if (!v_as_int64(vm, vm.co->stack[ab], &fd))
+    pyl_error(vm, EXC_TYPE, "close expects fd");
+  pyl_net_close((int)fd);
+  return VAL_NONE;
+}
+static Value sock_listen(VM& vm, uint32_t ab, int nargs, Dict*) {
+  (void)nargs;
+  int64_t port;
+  if (!v_as_int64(vm, vm.co->stack[ab + 1], &port) || port < 0 || port > 65535)
+    pyl_error(vm, EXC_TYPE, "listen expects (host, port 0..65535)");
+  Str* host = pyl_strvalue(vm, vm.co->stack[ab]);
+  int actual = 0;
+  int fd = pyl_net_listen(host->data, (int)port, &actual);
+  if (fd < 0) pyl_error(vm, EXC_IO, "cannot listen on %s:%d", host->data, (int)port);
+  Value items[2] = {pyl_int(vm, fd), pyl_int(vm, actual)};
+  return v_ptrv(pyl_new_tuple(vm, items, 2));
+}
+static Value sock_accept(VM& vm, uint32_t ab, int nargs, Dict*) {
+  (void)nargs;
+  int64_t fd;
+  if (!v_as_int64(vm, vm.co->stack[ab], &fd))
+    pyl_error(vm, EXC_TYPE, "accept expects fd");
+  int cfd = pyl_net_accept((int)fd);
+  if (cfd < 0) pyl_error(vm, EXC_IO, "accept failed");
+  return pyl_int(vm, cfd);
 }
 
 static Value n_issubclass(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -1133,6 +1212,12 @@ void rt_register_core(VM& vm) {
   reg_native(vm, "__net_close", aio_close);
   reg_native(vm, "__aio_pending", aio_pending);
   reg_native(vm, "__aio_poll_take", aio_poll_take);
+  reg_native(vm, "__sock_connect", sock_connect);  // 同步 socket 底座（v0.12）
+  reg_native(vm, "__sock_send", sock_send);
+  reg_native(vm, "__sock_recv", sock_recv);
+  reg_native(vm, "__sock_close", sock_close);
+  reg_native(vm, "__sock_listen", sock_listen);
+  reg_native(vm, "__sock_accept", sock_accept);
   reg_native(vm, "__match_star", mn_match_star);
   reg_native(vm, "issubclass", n_issubclass);
   reg_native(vm, "getattr", n_getattr);
@@ -1260,6 +1345,11 @@ void vm_destroy(VM* vm) {
   pyl_threads_note_vm_destroy(*vm);  // threads：清除指向本 VM 的等待登记（先于 aio 释放）
   pyl_aio_destroy(*vm);  // aio 底座（per-VM；登记过跨线程唤醒的保留句柄）
   free(vm->script_dir);  // import 查找根（spawn 子 VM 继承时 malloc）
+  if (vm->weak_pending) {  // weakref 待 drain 队列（v0.12；VM 销毁不执行回调）
+    vm->alloc_fn(vm->alloc_ud, vm->weak_pending, 0, 0);
+    vm->weak_pending = nullptr;
+  }
+  prof_destroy(*vm);      // cProfile 采样器状态（v0.12）
   // 释放所有 GC 对象（含子结构）——统一走 gc_free_all（v0.11：曾内联第三份
   // free 循环，绕开护栏屏蔽与链头推进纪律）
   gc_free_all(*vm);

@@ -744,4 +744,106 @@ void pyl_aio_destroy(VM& vm) {
   delete st;
 }
 
+// ---------------- 同步（阻塞）socket 底座（v0.12：prelude "socket" 脚本模块专用）----------------
+// 与 async 族完全隔离：不经 AioState/IOCP——阻塞 fd 直调系统 API（CLI 工具/简单
+// 客户端的低门槛形态）。WSAStartup 为进程级引用计数（Win 内建），独立一次性
+// ensure（不依赖任何 VM 的 aio 底座初始化；magic static 线程安全）。fd 口径同
+// async 族：int；INVALID_SOCKET→int 截断后为 -1（负值即失败哨兵）
+static bool net_ensure_init() {
+  static bool ok = [] {
+#if defined(_WIN32)
+    WSADATA wd;
+    return WSAStartup(MAKEWORD(2, 2), &wd) == 0;
+#else
+    return true;
+#endif
+  }();
+  return ok;
+}
+static void net_close_fd(int fd) {
+#ifdef _WIN32
+  closesocket((SOCKET)fd);
+#else
+  close(fd);
+#endif
+}
+#ifdef _WIN32
+#define NET_SOCK(x) ((SOCKET)(x))
+#else
+#define NET_SOCK(x) (x)
+#endif
+static int blocking_sock() {
+  if (!net_ensure_init()) return -1;
+#ifdef _WIN32
+  SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
+  return s == INVALID_SOCKET ? -1 : (int)s;
+#else
+  return socket(AF_INET, SOCK_STREAM, 0);
+#endif
+}
+// host:port → sockaddr_in。host 空串 = INADDR_ANY（bind 语义；connect 调用方不传空）
+static bool net_resolve(const char* host, int port, struct sockaddr_in* sa) {
+  memset(sa, 0, sizeof(*sa));
+  sa->sin_family = AF_INET;
+  sa->sin_port = htons((u_short)port);
+  if (!host || !*host) {
+    sa->sin_addr.s_addr = htonl(INADDR_ANY);
+    return true;
+  }
+  struct addrinfo hints, *res = nullptr;
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_STREAM;
+  if (getaddrinfo(host, nullptr, &hints, &res) != 0 || !res) {
+    if (res) freeaddrinfo(res);
+    return false;
+  }
+  *sa = *(struct sockaddr_in*)res->ai_addr;
+  sa->sin_port = htons((u_short)port);
+  freeaddrinfo(res);
+  return true;
+}
+int pyl_net_connect(const char* host, int port) {
+  int fd = blocking_sock();
+  if (fd < 0) return -1;
+  struct sockaddr_in sa;
+  if (!net_resolve(host, port, &sa) ||
+      connect(NET_SOCK(fd), (struct sockaddr*)&sa, sizeof(sa)) != 0) {
+    net_close_fd(fd);
+    return -1;
+  }
+  return fd;
+}
+int pyl_net_send(int fd, const char* data, uint32_t len) {
+  int n = (int)send(NET_SOCK(fd), data, len, 0);
+  return n < 0 ? -1 : n;  // 阻塞 fd：n==0 罕见（len 0），照实上报
+}
+int pyl_net_recv(int fd, char* buf, int maxlen) {
+  int n = (int)recv(NET_SOCK(fd), buf, (size_t)maxlen, 0);
+  return n < 0 ? -1 : n;  // 0 = 对端有序关闭（脚本层产 b''）
+}
+void pyl_net_close(int fd) { net_close_fd(fd); }
+int pyl_net_listen(const char* host, int port, int* out_port) {
+  int fd = blocking_sock();
+  if (fd < 0) return -1;
+  struct sockaddr_in sa;
+  if (!net_resolve(host, port, &sa) ||
+      bind(NET_SOCK(fd), (struct sockaddr*)&sa, sizeof(sa)) != 0 ||
+      listen(NET_SOCK(fd), 16) != 0) {
+    net_close_fd(fd);
+    return -1;
+  }
+  if (out_port) {
+    struct sockaddr_in actual;
+    socklen_t sl = sizeof(actual);
+    *out_port = getsockname(NET_SOCK(fd), (struct sockaddr*)&actual, &sl) == 0
+                    ? ntohs(actual.sin_port) : 0;
+  }
+  return fd;
+}
+int pyl_net_accept(int lfd) {
+  int fd = (int)accept(NET_SOCK(lfd), nullptr, nullptr);
+  return fd < 0 ? -1 : fd;  // INVALID_SOCKET 截断 → -1
+}
+
 }  // namespace pyl

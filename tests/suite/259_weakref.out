@@ -1,0 +1,8 @@
+live: True 7
+dead: True
+cleared: True
+callback: [9]
+cache alive: a
+cache dead: True
+rebuild: a
+scalar rejected: TypeError

@@ -185,15 +185,22 @@ int main(int argc, char** argv) {
   const char* inline_code = nullptr;
   const char* script = nullptr;
   const char* src_encoding = nullptr;  // v0.11：非 UTF-8 源文件（如 GBK 保存的中文脚本）
+  int script_idx = 0, inline_idx = 0;  // v0.12：sys.argv 填充用（参数原样透传给脚本）
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "--test-suite") == 0 && i + 1 < argc) suite_dir = argv[++i];
-    else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) inline_code = argv[++i];
+    else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) { inline_idx = i; inline_code = argv[++i]; }
     else if (strcmp(argv[i], "--source-encoding") == 0 && i + 1 < argc) src_encoding = argv[++i];
-    else if (!script && strncmp(argv[i], "-", 1) != 0) script = argv[i];
+    else if (!script && strncmp(argv[i], "-", 1) != 0) { script = argv[i]; script_idx = i; }
   }
   if (suite_dir) return run_suite(suite_dir);
   if (inline_code) {
     VM* vm = vm_create();
+    {  // v0.12：sys.argv = ['-c'] + 代码串之后剩余参数（CPython 语义，含 '-' 开头）
+      std::vector<char*> av;
+      av.push_back((char*)"-c");
+      for (int k = inline_idx + 2; k < argc; k++) av.push_back(argv[k]);
+      pyl_set_argv(*vm, (int)av.size(), av.data());
+    }
     int rc = pyl_run_source(*vm, inline_code, (uint32_t)strlen(inline_code), "<cmd>");
     vm_destroy(vm);
     pyl_threads_shutdown(true);  // 非守护线程 join（CPython 退出语义）
@@ -203,6 +210,8 @@ int main(int argc, char** argv) {
     size_t nlen = strlen(script);
     bool is_plc = nlen >= 4 && strcmp(script + nlen - 4, ".plc") == 0;
     VM* vm = vm_create();
+    // v0.12：sys.argv = 脚本路径 + 其后全部参数（原样透传，脚本自有 -x/--flag 生效）
+    pyl_set_argv(*vm, argc - script_idx, argv + script_idx);
     int rc;
     if (is_plc) {
       Proto* p = pyl_deserialize(*vm, script);

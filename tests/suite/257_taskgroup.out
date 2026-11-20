@@ -1,0 +1,7 @@
+results: 10 14
+group len: 1
+first: kaboom
+msg: unhandled errors in a TaskGroup (1 sub-exception)
+double join rejected: TaskGroup join() called twice
+direct catch: kaboom
+ok

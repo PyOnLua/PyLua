@@ -1,0 +1,63 @@
+# 256_logging（v0.12）：级别/格式/传播/关闭传播/文件轮转。
+# basicConfig 走 sys.stdout（消除 stderr/stdout 流序不定性）；asctime 不入输出
+#（时间不稳定）；轮转文件名与行内容确定性校验
+import logging
+import os
+import sys
+
+logging.basicConfig(level=logging.DEBUG, stream=sys.stdout,
+                    format='%(levelname)s:%(name)s:%(message)s')
+log = logging.getLogger('app')
+log.debug('dbg %d + %d', 1, 2)
+log.info('inf')
+log.warning('warn')
+log.error('err')
+log.critical('crit')
+child = logging.getLogger('app.sub')
+child.warning('propagated')
+child.propagate = False
+child.warning('isolated')
+print('registry:', logging.getLogger('app') is log)
+print('levels:', log.isEnabledFor(logging.WARNING), log.isEnabledFor(logging.DEBUG))
+log.setLevel(logging.ERROR)
+print('after setLevel:', log.isEnabledFor(logging.WARNING), log.isEnabledFor(logging.ERROR))
+
+# 独立 handler + Formatter（datefmt 手写替换）
+mem = []
+class MemHandler(logging.Handler):
+    def emit(self, message):
+        mem.append(message)
+h = MemHandler()
+h.setFormatter(logging.Formatter('[%(levelno)s] %(name)s | %(message)s'))
+solo = logging.getLogger('solo')
+solo.addHandler(h)
+solo.propagate = False
+solo.setLevel(logging.INFO)
+solo.info('i1')
+solo.debug('dropped')
+solo.warning('w1')
+print(mem)
+
+# 文件轮转：maxBytes=60（3 行/文件），backupCount=2 → 恒 .log/.log.1/.log.2
+name = '._l256.log'
+for suffix in ('', '.1', '.2'):
+    if os.path.exists(name + suffix):
+        os.remove(name + suffix)
+rh = logging.RotatingFileHandler(name, mode='w', maxBytes=60, backupCount=2)
+rh.setFormatter(logging.Formatter('%(message)s'))
+rot = logging.getLogger('rot')
+rot.addHandler(rh)
+rot.propagate = False
+rot.setLevel(logging.INFO)
+for i in range(10):
+    rot.info('line %02d 0123456789', i)
+rh.flush()
+rh.close()
+files = sorted(e for e in os.listdir('.') if e.startswith('._l256'))
+print(files)
+print(open(name).read().splitlines())
+print(open(name + '.1').read().splitlines())
+print(open(name + '.2').read().splitlines())
+for e in files:
+    os.remove(e)
+logging.shutdown()

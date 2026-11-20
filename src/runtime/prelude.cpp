@@ -1384,6 +1384,50 @@ async def open_stream(host, port, encoding=None, errors='strict'):
     open_connection 保持返回裸 fd 不变（既有契约）"""
     fd = await open_connection(host, port)
     return (StreamReader(fd, encoding, errors), StreamWriter(fd, encoding, errors))
+
+# ---- TaskGroup（v0.12）：结构化并发（3.11 形状子集）----
+# 语言无 async with → 显式 join 收口：
+#     tg = asyncio.TaskGroup()
+#     tg.create_task(c1()); tg.create_task(c2())
+#     await tg.join()
+# 语义差异（无取消基建）：失败不中断兄弟任务，全部结束后抛 ExceptionGroup
+class ExceptionGroup(Exception):
+    """异常组（3.11 内建类的脚本级对应物；无 except* 语法——常规 except 捕获）"""
+    def __init__(self, message, exceptions):
+        Exception.__init__(self, message)
+        self.message = message
+        self.exceptions = list(exceptions)
+    def __str__(self):
+        n = len(self.exceptions)
+        return self.message + ' (' + str(n) + (' sub-exception' if n == 1 else ' sub-exceptions') + ')'
+    def __repr__(self):
+        return '<ExceptionGroup(' + repr(self.message) + ', ' + repr(self.exceptions) + ')>'
+
+class TaskGroup:
+    def __init__(self, loop=None):
+        self._loop = loop if loop is not None else get_event_loop()
+        self._tasks = []
+        self._errors = []
+        self._joined = False
+    def create_task(self, coro):
+        """登记并启动子任务（未 join 前至少创建一个，否则 join 为空转）"""
+        t = self._loop.create_task(coro) if hasattr(self._loop, 'create_task') else create_task(coro)
+        self._tasks.append(t)
+        return t
+    async def join(self):
+        """等待全部子任务；任一失败 → 全部结束后抛 ExceptionGroup（≥1 即抛）"""
+        if self._joined:
+            raise RuntimeError('TaskGroup join() called twice')
+        self._joined = True
+        while self._tasks:
+            t = self._tasks[0]
+            try:
+                await t
+            except BaseException as e:
+                self._errors.append(e)
+            self._tasks.pop(0)
+        if self._errors:
+            raise ExceptionGroup('unhandled errors in a TaskGroup', self._errors)
 )PYL";
 
 // datetime 模块（v0.10，D9 纯计算走语言库）：timedelta/timezone/datetime 全集——
@@ -1966,6 +2010,806 @@ def __th_main(mod, qual, args_ser, cids):
     return serialize.dumps(__th_call(getattr(m, qual), argv))
 )PYL";
 
+// argparse 模块（v0.12）：CLI 参数解析——CPython 观感子集（位置参数、-f/--flag、
+// store/store_true/store_false/store_const/append/count/help、type/choices/default/
+// required/dest/metavar、--flag=value、add_subparsers/set_defaults、format_usage/
+// format_help）。不支持：nargs、长选项前缀缩写、互斥组、parse_known_args、-fvalue
+// 连写。error() → stderr + exit(2)（硬退出，CLI 观感一致）；依赖 sys.argv（CLI 填充）
+static const char* ARGPARSE_SRC = R"PYL(
+import sys
+
+class ArgumentError(Exception):
+    pass
+
+class Namespace:
+    def __init__(self):
+        self._order = []
+    def _set(self, key, value):
+        if not hasattr(self, key):
+            self._order.append(key)
+        setattr(self, key, value)
+    def __repr__(self):
+        parts = []
+        for k in sorted(self._order):
+            parts.append('%s=%r' % (k, getattr(self, k)))
+        return 'Namespace(' + ', '.join(parts) + ')'
+
+class _Arg:
+    """一个参数槽（选项或位置）"""
+    def __init__(self, names, action='store', const=None, default=None,
+                 type=None, choices=None, required=False, help=None,
+                 metavar=None, dest=None):
+        self.names = list(names)
+        self.action = action
+        self.const = const
+        self.default = default
+        self.type = type
+        self.choices = choices
+        self.required = required
+        self.help = help
+        self.metavar = metavar
+        self.is_option = len(self.names) > 0 and self.names[0].startswith('-')
+        if dest is not None:
+            self.dest = dest
+        elif self.is_option:
+            long = None
+            for n in self.names:
+                if n.startswith('--'):
+                    long = n
+            base = long if long is not None else self.names[0]
+            self.dest = base.lstrip('-').replace('-', '_')
+        else:
+            self.dest = self.names[0]
+    def takes_value(self):
+        return self.action in ('store', 'append')
+    def metavar_or(self):
+        return self.metavar if self.metavar is not None else self.dest.upper()
+    def usage_str(self):
+        if not self.is_option:
+            return self.metavar_or()
+        if self.takes_value():
+            return self.names[0] + ' ' + self.metavar_or()
+        return self.names[0]
+
+def _is_negative_number(tok):
+    body = tok[1:]
+    return len(body) > 0 and body.isdigit()
+
+def _help_section(items):
+    """(label, help) 列表 → 对齐的帮助段"""
+    w = 0
+    for label, h in items:
+        if len(label) > w:
+            w = len(label)
+    lines = []
+    for label, h in items:
+        if h:
+            lines.append(label + ' ' * (w - len(label) + 2) + h)
+        else:
+            lines.append(label)
+    return '\n'.join(lines) + '\n'
+
+class _SubParsers:
+    def __init__(self, parser, dest, help):
+        self._parser = parser
+        self.dest = dest
+        self.map = {}
+        self.help = help
+    def add_parser(self, name, help=None, description=None):
+        child = ArgumentParser(prog=self._parser.prog + ' ' + name,
+                               description=description)
+        self.map[name] = child
+        return child
+
+class ArgumentParser:
+    def __init__(self, prog=None, description=None, epilog=None, add_help=True):
+        if prog is not None:
+            self.prog = prog
+        elif len(sys.argv) > 0 and sys.argv[0]:
+            base = sys.argv[0]
+            i = base.rfind('/')
+            j = base.rfind('\\')
+            k = i if i > j else j
+            self.prog = base[k + 1:] if k >= 0 else base
+        else:
+            self.prog = 'prog'
+        self.description = description
+        self.epilog = epilog
+        self._positionals = []
+        self._optionals = []
+        self._opts_by_name = {}
+        self._defaults = {}
+        self._sub = None
+        if add_help:
+            self.add_argument('-h', '--help', action='help',
+                              help='show this help message and exit')
+
+    def add_argument(self, *names, **kw):
+        if len(names) == 0:
+            raise ValueError('add_argument: no name given')
+        a = _Arg(names,
+                 action=kw.get('action', 'store'),
+                 const=kw.get('const', None),
+                 default=kw.get('default', None),
+                 type=kw.get('type', None),
+                 choices=kw.get('choices', None),
+                 required=kw.get('required', False),
+                 help=kw.get('help', None),
+                 metavar=kw.get('metavar', None),
+                 dest=kw.get('dest', None))
+        if a.action not in ('store', 'store_true', 'store_false', 'store_const',
+                            'append', 'count', 'help'):
+            raise ValueError("add_argument: unknown action '%s'" % a.action)
+        if a.is_option:
+            for n in a.names:
+                if n in self._opts_by_name:
+                    raise ValueError("add_argument: conflicting option '%s'" % n)
+                self._opts_by_name[n] = a
+            self._optionals.append(a)
+        else:
+            if len(names) != 1:
+                raise ValueError('positional argument takes exactly one name')
+            if a.action not in ('store', 'append'):
+                raise ValueError("positional argument can't use action '%s'" % a.action)
+            self._positionals.append(a)
+        return a
+
+    def add_subparsers(self, dest=None, help=None):
+        if self._sub is not None:
+            raise ValueError('add_subparsers called twice')
+        self._sub = _SubParsers(self, dest if dest is not None else 'command', help)
+        return self._sub
+
+    def set_defaults(self, **kw):
+        for k in kw:
+            self._defaults[k] = kw[k]
+
+    def _store(self, ns, a, value):
+        if a.type is not None:
+            try:
+                value = a.type(value)
+            except (ValueError, TypeError):
+                who = a.names[0] if a.is_option else a.dest
+                self.error("argument %s: invalid value: '%s'" % (who, value))
+        if a.choices is not None and value not in a.choices:
+            who = a.names[0] if a.is_option else a.dest
+            valid = ', '.join([repr(c) for c in a.choices])
+            self.error("argument %s: invalid choice: '%s' (choose from %s)"
+                       % (who, value, valid))
+        if a.action == 'append':
+            cur = getattr(ns, a.dest, None)
+            if not isinstance(cur, list):
+                cur = []
+                ns._set(a.dest, cur)
+            cur.append(value)
+        else:
+            ns._set(a.dest, value)
+
+    def _fire(self, ns, a):
+        if a.action == 'store_true':
+            ns._set(a.dest, True)
+        elif a.action == 'store_false':
+            ns._set(a.dest, False)
+        elif a.action == 'store_const':
+            ns._set(a.dest, a.const)
+        elif a.action == 'count':
+            v = getattr(ns, a.dest, None)
+            v = (v + 1) if isinstance(v, int) else 1
+            ns._set(a.dest, v)
+
+    def parse_args(self, args=None, namespace=None):
+        ns = namespace if namespace is not None else Namespace()
+        argv = list(args) if args is not None else list(sys.argv)[1:]
+        # 默认值预填（append 家族复制默认列表防共享；store_true/false 隐含默认）
+        for a in self._positionals:
+            ns._set(a.dest, a.default)
+        for a in self._optionals:
+            if a.action == 'append':
+                if isinstance(a.default, list):
+                    ns._set(a.dest, list(a.default))
+                elif isinstance(a.default, tuple):
+                    ns._set(a.dest, list(a.default))
+                elif a.default is None:
+                    ns._set(a.dest, [])
+                else:
+                    ns._set(a.dest, [a.default])
+            elif a.action == 'store_true' and a.default is None:
+                ns._set(a.dest, False)
+            elif a.action == 'store_false' and a.default is None:
+                ns._set(a.dest, True)
+            else:
+                ns._set(a.dest, a.default)
+        pi = 0
+        i = 0
+        only_pos = False
+        n = len(argv)
+        while i < n:
+            tok = argv[i]
+            if not only_pos and tok == '--':
+                only_pos = True
+                i += 1
+                continue
+            if not only_pos and tok.startswith('--') and len(tok) > 2:
+                name, eq, inline = tok[2:].partition('=')
+                key = '--' + name
+                if key not in self._opts_by_name:
+                    self.error('unrecognized arguments: %s' % tok)
+                a = self._opts_by_name[key]
+                if a.action == 'help':
+                    print(self.format_help())
+                    sys.exit(0)
+                if a.takes_value():
+                    if eq == '=':
+                        value = inline
+                        i += 1
+                    elif i + 1 < n:
+                        value = argv[i + 1]
+                        i += 2
+                    else:
+                        self.error('argument %s: expected one argument' % a.names[0])
+                    self._store(ns, a, value)
+                else:
+                    if eq == '=':
+                        self.error("argument %s: ignored explicit argument '%s'"
+                                   % (a.names[0], inline))
+                    self._fire(ns, a)
+                    i += 1
+                continue
+            if not only_pos and tok.startswith('-') and len(tok) > 1 \
+                    and not _is_negative_number(tok):
+                if tok not in self._opts_by_name:
+                    # 短串聚类（-vvv/-abc）：全部字符须为已注册的无值短选项
+                    clustered = len(tok) > 2
+                    if clustered:
+                        for ch in tok[1:]:
+                            a2 = self._opts_by_name.get('-' + ch, None)
+                            if a2 is None or a2.takes_value():
+                                clustered = False
+                                break
+                    if clustered:
+                        for ch in tok[1:]:
+                            a = self._opts_by_name['-' + ch]
+                            if a.action == 'help':
+                                print(self.format_help())
+                                sys.exit(0)
+                            self._fire(ns, a)
+                        i += 1
+                        continue
+                    self.error('unrecognized arguments: %s' % tok)
+                a = self._opts_by_name[tok]
+                if a.action == 'help':
+                    print(self.format_help())
+                    sys.exit(0)
+                if a.takes_value():
+                    if i + 1 < n:
+                        value = argv[i + 1]
+                        i += 2
+                    else:
+                        self.error('argument %s: expected one argument' % a.names[0])
+                    self._store(ns, a, value)
+                else:
+                    self._fire(ns, a)
+                    i += 1
+                continue
+            # 位置参数（含子命令委派——位置槽耗尽后首个剩余 token）
+            if pi < len(self._positionals):
+                a = self._positionals[pi]
+                pi += 1
+                self._store(ns, a, tok)
+                i += 1
+                continue
+            if self._sub is not None:
+                child = self._sub.map.get(tok, None)
+                if child is None:
+                    valid = ', '.join(sorted(self._sub.map.keys()))
+                    self.error("argument %s: invalid choice: '%s' (choose from %s)"
+                               % (self._sub.dest, tok, valid))
+                ns._set(self._sub.dest, tok)
+                child.parse_args(argv[i + 1:], ns)
+                return self._finish(ns)
+            self.error('unrecognized arguments: %s' % tok)
+        need = len(self._positionals) - pi
+        names = [a.dest.upper() for a in self._positionals[pi:]]
+        if self._sub is not None and len(self._sub.map) > 0:
+            need += 1
+            names.append(self._sub.dest)
+        if need > 0:
+            self.error('the following arguments are required: %s' % ', '.join(names))
+        return self._finish(ns)
+
+    def _finish(self, ns):
+        for k in self._defaults:
+            if not hasattr(ns, k):
+                ns._set(k, self._defaults[k])
+        return ns
+
+    def error(self, message):
+        sys.stderr.write(self.format_usage())
+        sys.stderr.write('%s: error: %s\n' % (self.prog, message))
+        sys.exit(2)
+
+    def format_usage(self):
+        items = []
+        for a in self._optionals:
+            if a.action == 'help':
+                items.append('[-h]')
+            else:
+                items.append('[%s]' % a.usage_str())
+        for a in self._positionals:
+            items.append(a.usage_str())
+        if self._sub is not None and len(self._sub.map) > 0:
+            items.append('{%s}' % ','.join(sorted(self._sub.map.keys())))
+        return 'usage: %s %s\n' % (self.prog, ' '.join(items))
+
+    def format_help(self):
+        out = self.format_usage() + '\n'
+        if self.description:
+            out = out + self.description + '\n\n'
+        if len(self._positionals) > 0 or self._sub is not None:
+            items = [(('  ' + a.metavar_or()), a.help or '') for a in self._positionals]
+            if self._sub is not None:
+                valid = ', '.join(sorted(self._sub.map.keys()))
+                items.append(('  ' + self._sub.dest,
+                              (self._sub.help or '') + ' (%s)' % valid if valid else (self._sub.help or '')))
+            out = out + 'positional arguments:\n' + _help_section(items)
+        items = []
+        for a in self._optionals:
+            label = ', '.join(a.names)
+            if a.takes_value():
+                label = label + ' ' + a.metavar_or()
+            items.append(('  ' + label, a.help or ''))
+        if items:
+            out = out + 'options:\n' + _help_section(items)
+        if self.epilog:
+            out = out + self.epilog + '\n'
+        return out
+)PYL";
+
+// pathlib 模块（v0.12）：Path 路径对象——CPython 观感子集。/ 拼接、name/stem/suffix/
+// parent/parts（__init__ 预计算——避开 @property 历史编译坑；不可变子集）、exists/
+// is_file/is_dir、cwd/iterdir/joinpath、read_text/write_text/read_bytes/write_bytes、
+// mkdir(exist_ok=)。分隔符统一归一为 '/'（输入 '\\' 同样切分）；不支持：盘符、
+// resolve/glob/match、open(Path) 直开（经 _s 字符串——用 read_* 或 str(p)）
+static const char* PATHLIB_SRC = R"PYL(
+import os
+
+def _split_parts(s):
+    parts = []
+    cur = ''
+    for c in s:
+        if c == '/' or c == '\\':
+            if cur:
+                parts.append(cur)
+                cur = ''
+        else:
+            cur += c
+    if cur:
+        parts.append(cur)
+    return parts
+
+class Path:
+    def __init__(self, *args):
+        raw = []
+        abs = False
+        for a in args:
+            if isinstance(a, Path):
+                raw.extend(list(a.parts))
+                if a._abs:
+                    abs = True
+            elif isinstance(a, str):
+                if a.startswith('/') or a.startswith('\\'):
+                    abs = True
+                raw.extend(_split_parts(a))
+            else:
+                raise TypeError('Path() argument must be str or Path, not %s'
+                                % type(a).__name__)
+        parts = [p for p in raw if p != '.']
+        self._abs = abs
+        self.parts = tuple((['/'] if abs else []) + parts)
+        self._s = ('/' + '/'.join(parts)) if abs else ('/'.join(parts) if parts else '.')
+        pl = self.parts
+        rest = pl[1:] if abs else pl
+        last = rest[len(rest) - 1] if len(rest) > 0 else ''
+        self.name = last
+        if last != '' and '.' in last[1:]:
+            di = last.rfind('.')
+            self.suffix = last[di:]
+            self.stem = last[:di]
+        else:
+            self.suffix = ''
+            self.stem = last
+        # parent：''. / '.' / '/' 自亲（CPython 同）；'a' → '.'（'.' 又自亲——递归必止）
+        if len(rest) == 0:
+            self.parent = self
+        else:
+            pretail = rest[:len(rest) - 1]
+            if len(pretail) > 0:
+                self.parent = Path('/' + '/'.join(pretail)) if abs else Path('/'.join(pretail))
+            else:
+                self.parent = Path('/') if abs else Path('.')
+
+    def __truediv__(self, other):
+        if isinstance(other, str) and (other.startswith('/') or other.startswith('\\')):
+            return Path(other)   # 绝对右操作数重置（CPython 语义）
+        return Path(self, other)
+
+    def __str__(self):
+        return self._s
+
+    def __repr__(self):
+        kind = 'WindowsPath' if os.name == 'nt' else 'PosixPath'
+        return kind + "('" + self._s + "')"
+
+    def __eq__(self, other):
+        return isinstance(other, Path) and other._s == self._s
+
+    def __hash__(self):
+        return hash(self._s)
+
+    def joinpath(self, *ps):
+        r = self
+        for p in ps:
+            r = r / p
+        return r
+
+    def exists(self):
+        return os.path.exists(self._s)
+
+    def is_file(self):
+        return os.path.isfile(self._s)
+
+    def is_dir(self):
+        return os.path.isdir(self._s)
+
+    @classmethod
+    def cwd(cls):
+        return cls(os.getcwd())
+
+    def iterdir(self):
+        for e in os.listdir(self._s):
+            yield self / e
+
+    def read_text(self, encoding=None, errors='strict'):
+        if encoding is None:
+            f = open(self._s, 'r')
+        else:
+            f = open(self._s, 'r', encoding=encoding, errors=errors)
+        try:
+            return f.read()
+        finally:
+            f.close()
+
+    def write_text(self, text, encoding=None, errors='strict'):
+        if encoding is None:
+            f = open(self._s, 'w')
+        else:
+            f = open(self._s, 'w', encoding=encoding, errors=errors)
+        try:
+            f.write(text)
+        finally:
+            f.close()
+
+    def read_bytes(self):
+        f = open(self._s, 'rb')
+        try:
+            return f.read()
+        finally:
+            f.close()
+
+    def write_bytes(self, data):
+        f = open(self._s, 'wb')
+        try:
+            f.write(data)
+        finally:
+            f.close()
+
+    def mkdir(self, exist_ok=False):
+        if exist_ok and self.exists():
+            return
+        os.mkdir(self._s)
+)PYL";
+
+// logging 模块（v0.12）：日志——CPython 观感子集。Logger/getLogger 树（propagate）、
+// 级别常量与过滤、debug..critical/log、Formatter（%(asctime)s/%(name)s/%(levelname)s/
+// %(levelno)s/%(message)s + datefmt 手写替换——无 strftime 底座）、StreamHandler/
+// FileHandler/RotatingFileHandler（maxBytes/backupCount 轮转）、basicConfig。
+// 降级：exception() 无 traceback 基建按 ERROR 输出；%(module)s 近似为 name
+static const char* LOGGING_SRC = R"PYL(
+import sys, os, time
+
+CRITICAL = 50
+ERROR = 40
+WARNING = 30
+INFO = 20
+DEBUG = 10
+NOTSET = 0
+
+_LEVEL_NAMES = {CRITICAL: 'CRITICAL', ERROR: 'ERROR', WARNING: 'WARNING',
+                INFO: 'INFO', DEBUG: 'DEBUG', NOTSET: 'NOTSET'}
+
+def getLevelName(lv):
+    return _LEVEL_NAMES.get(lv, 'Level %d' % lv)
+
+class LogRecord:
+    def __init__(self, name, level, msg, args):
+        self.name = name
+        self.levelno = level
+        self.levelname = getLevelName(level)
+        self.msg = msg
+        self.args = args
+        self.message = (msg % tuple(args)) if args else msg
+        self.lt = time.localtime(int(time.time()))
+        self.asctime = '%04d-%02d-%02d %02d:%02d:%02d' % (
+            self.lt['year'], self.lt['month'], self.lt['day'],
+            self.lt['hour'], self.lt['minute'], self.lt['second'])
+
+class Formatter:
+    def __init__(self, fmt=None, datefmt=None):
+        self._fmt = fmt if fmt is not None else '%(message)s'
+        self._datefmt = datefmt
+    def formatTime(self, record):
+        if self._datefmt is None:
+            return record.asctime
+        lt = record.lt
+        s = self._datefmt
+        s = s.replace('%Y', '%04d' % lt['year'])
+        s = s.replace('%m', '%02d' % lt['month'])
+        s = s.replace('%d', '%02d' % lt['day'])
+        s = s.replace('%H', '%02d' % lt['hour'])
+        s = s.replace('%M', '%02d' % lt['minute'])
+        s = s.replace('%S', '%02d' % lt['second'])
+        return s
+    def format(self, record):
+        s = self._fmt
+        s = s.replace('%(message)s', record.message)
+        s = s.replace('%(name)s', record.name)
+        s = s.replace('%(levelname)s', record.levelname)
+        s = s.replace('%(levelno)s', str(record.levelno))
+        s = s.replace('%(asctime)s', self.formatTime(record))
+        s = s.replace('%(module)s', record.name)
+        s = s.replace('%(msecs)s', '000')
+        return s
+
+class Handler:
+    def __init__(self, level=NOTSET):
+        self.level = level
+        self.formatter = None
+    def setFormatter(self, f):
+        self.formatter = f
+    def setLevel(self, lv):
+        self.level = lv
+    def format(self, record):
+        f = self.formatter if self.formatter is not None else _default_formatter
+        return f.format(record)
+    def handle(self, record):
+        if record.levelno >= self.level:
+            self.emit(self.format(record))
+    def flush(self):
+        pass
+    def close(self):
+        pass
+    def emit(self, message):
+        raise NotImplementedError('Handler.emit must be overridden')
+
+class StreamHandler(Handler):
+    def __init__(self, stream=None):
+        Handler.__init__(self)
+        self.stream = stream if stream is not None else sys.stderr
+    def emit(self, message):
+        self.stream.write(message + '\n')
+        self.stream.flush()
+    def flush(self):
+        self.stream.flush()
+    def close(self):
+        pass   # std 流禁关；外设流由 GC/显式 close 负责
+
+class FileHandler(StreamHandler):
+    def __init__(self, filename, mode='a', encoding=None):
+        Handler.__init__(self)
+        self._filename = filename
+        self._encoding = encoding
+        if encoding is None:
+            self.stream = open(filename, mode)
+        else:
+            self.stream = open(filename, mode, encoding=encoding)
+    def _reopen(self):
+        if self._encoding is None:
+            self.stream = open(self._filename, 'a')
+        else:
+            self.stream = open(self._filename, 'a', encoding=self._encoding)
+    def emit(self, message):
+        self.stream.write(message + '\n')
+        self.stream.flush()
+    def flush(self):
+        if self.stream is not None:  # close 后 stream=None（shutdown 顺序 flush→close 容忍）
+            self.stream.flush()
+    def close(self):
+        if self.stream is not None:
+            self.stream.close()
+            self.stream = None
+
+class RotatingFileHandler(FileHandler):
+    """maxBytes/backupCount 轮转：写入前判定，超限 → .1..N 依序改名（最老删除），
+    重开新文件（单条可超 maxBytes——CPython 同口径）"""
+    def __init__(self, filename, mode='a', maxBytes=0, backupCount=0, encoding=None):
+        FileHandler.__init__(self, filename, mode, encoding)
+        self.maxBytes = maxBytes
+        self.backupCount = backupCount
+    def shouldRollover(self, message):
+        if self.maxBytes <= 0:
+            return False
+        try:
+            sz = os.path.getsize(self._filename)
+        except IOError:
+            return False
+        return sz + len(message) + 1 > self.maxBytes
+    def doRollover(self):
+        self.stream.close()
+        if self.backupCount > 0:
+            for i in range(self.backupCount - 1, 0, -1):
+                src = '%s.%d' % (self._filename, i)
+                dst = '%s.%d' % (self._filename, i + 1)
+                if os.path.exists(src):
+                    os.rename(src, dst)
+            os.rename(self._filename, self._filename + '.1')
+        else:
+            os.remove(self._filename)
+        self._reopen()
+    def emit(self, message):
+        if self.shouldRollover(message):
+            self.doRollover()
+        self.stream.write(message + '\n')
+        self.stream.flush()
+
+class Logger:
+    def __init__(self, name):
+        self.name = name
+        self.level = NOTSET
+        self.handlers = []
+        self.parent = None
+        self.propagate = True
+    def setLevel(self, lv):
+        self.level = lv
+    def addHandler(self, h):
+        if h not in self.handlers:
+            self.handlers.append(h)
+    def removeHandler(self, h):
+        if h in self.handlers:
+            self.handlers.remove(h)
+    def getEffectiveLevel(self):
+        lg = self
+        while lg is not None:
+            if lg.level != NOTSET:
+                return lg.level
+            lg = lg.parent
+        return WARNING
+    def isEnabledFor(self, lv):
+        return lv >= self.getEffectiveLevel()
+    def _log(self, lv, msg, args):
+        if not self.isEnabledFor(lv):
+            return
+        self._callHandlers(LogRecord(self.name, lv, msg, args))
+    def _callHandlers(self, rec):
+        lg = self
+        while lg is not None:
+            for h in lg.handlers:
+                h.handle(rec)
+            if not lg.propagate:
+                break
+            lg = lg.parent
+    def debug(self, msg, *args):
+        self._log(DEBUG, msg, args)
+    def info(self, msg, *args):
+        self._log(INFO, msg, args)
+    def warning(self, msg, *args):
+        self._log(WARNING, msg, args)
+    def error(self, msg, *args):
+        self._log(ERROR, msg, args)
+    def critical(self, msg, *args):
+        self._log(CRITICAL, msg, args)
+    def exception(self, msg, *args):
+        self._log(ERROR, msg, args)   # 无 traceback 基建：按 ERROR 输出
+    def log(self, lv, msg, *args):
+        if isinstance(lv, int):
+            self._log(lv, msg, args)
+
+_root = Logger('root')
+_registry = {'root': _root}
+_default_formatter = Formatter('%(levelname)s:%(name)s:%(message)s')
+
+def getLogger(name=None):
+    if name is None or name == 'root':
+        return _root
+    lg = _registry.get(name, None)
+    if lg is None:
+        lg = Logger(name)
+        lg.parent = _root
+        _registry[name] = lg
+    return lg
+
+def basicConfig(level=WARNING, format=None, datefmt=None,
+                filename=None, filemode='a', encoding=None, stream=None):
+    """root 配置；已有 handler 则不重复（CPython 口径）。stream 与 filename
+    互斥（filename 优先）；缺省流 sys.stderr（CPython 同）"""
+    if len(_root.handlers) > 0:
+        return
+    if filename is not None:
+        h = FileHandler(filename, filemode, encoding)
+    else:
+        h = StreamHandler(stream)
+    h.setFormatter(Formatter(format, datefmt))
+    _root.addHandler(h)
+    _root.setLevel(level)
+
+def shutdown():
+    for lg in _registry.values():
+        for h in lg.handlers:
+            h.flush()
+            h.close()
+)PYL";
+
+// socket 模块（v0.12）：同步（阻塞）TCP——CLI 工具/简单客户端的低门槛形态
+//（asyncio 为异步形态；两者各自独立）。fd 式底座（__sock_*）+ socket.socket 对象
+// 观感：connect/send/sendall/recv/close/accept；listen(host, port) 支持任意地址
+//（host='' 全接口 INADDR_ANY / 本机 IP / '127.0.0.1'；port=0 自动分配返回实际口）
+//——与 asyncio.start_server 的回环安全默认不同：同步侧显式放开（裁定 2026-11-20）。
+// 限制：IPv4 + SOCK_STREAM；无超时/无 settimeout（阻塞直至完成或对端关闭）
+static const char* SOCKET_SRC = R"PYL(
+class socket:
+    """同步 TCP 套接字（客户端经 connect；服务端经模块级 listen() 工厂）"""
+    def __init__(self, fd=None):
+        self.fd = fd
+        self._closed = fd is None
+    def connect(self, host, port):
+        self.fd = __sock_connect(host, port)
+        self._closed = False
+    def fileno(self):
+        return self.fd
+    def send(self, data):
+        """发一次（str 以 UTF-8 字节）→ 实发字节数"""
+        return __sock_send(self.fd, data)
+    def sendall(self, data):
+        """发全部（分次补齐）；str 自动 UTF-8 化"""
+        if isinstance(data, str):
+            data = data.encode()
+        total = 0
+        n = len(data)
+        while total < n:
+            k = __sock_send(self.fd, data[total:])
+            if k <= 0:
+                raise IOError('socket send failed')
+            total += k
+        return None
+    def recv(self, size=4096):
+        """收至多 size 字节 → bytes；b'' = 对端关闭"""
+        return __sock_recv(self.fd, size)
+    def accept(self):
+        """阻塞等连接 → 新 socket（服务端；先经模块级 listen() 建监听套接字）"""
+        return socket(__sock_accept(self.fd))
+    def close(self):
+        if not self._closed and self.fd is not None:
+            __sock_close(self.fd)
+            self._closed = True
+            self.fd = None
+    def __enter__(self):
+        return self
+    def __exit__(self, *exc):
+        self.close()
+        return None
+
+def create_connection(host, port):
+    """CPython 便捷形态：连好即返的客户端套接字"""
+    s = socket()
+    s.connect(host, port)
+    return s
+
+def listen(port=0, host='127.0.0.1'):
+    """建监听套接字 → (socket, 实际端口)。host='' = 全接口（INADDR_ANY）、
+    本机 IP 或 '127.0.0.1'；port=0 自动分配。返回的 socket.accept() 收连接"""
+    fd, actual = __sock_listen(host, port)
+    return (socket(fd), actual)
+)PYL";
+
 // 以独立模块 env 编译执行内嵌源码；产物注册进 vm.modules（import 直接命中）
 static void run_script_module(VM& vm, const char* name, const char* src) {
   Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
@@ -2009,6 +2853,10 @@ void rt_run_script_modules(VM& vm) {
   run_script_module(vm, "codecs", CODECS_SRC);        // v0.11：encode/decode/lookup/open 形状层（本体在 native codec 底座）
   run_script_module(vm, "datetime", DATETIME_SRC);
   run_script_module(vm, "subprocess", SUBPROCESS_SRC);  // v0.11：os.system 直通 + 捕获/隐藏（Python 兼容形状子集）    // v0.10：timedelta/timezone/datetime（D9 迁语言库）
+  run_script_module(vm, "argparse", ARGPARSE_SRC);      // v0.12：CLI 参数解析（CPython 子集）
+  run_script_module(vm, "pathlib", PATHLIB_SRC);        // v0.12：Path 路径对象
+  run_script_module(vm, "logging", LOGGING_SRC);        // v0.12：日志（级别/格式/轮转）
+  run_script_module(vm, "socket", SOCKET_SRC);          // v0.12：同步 TCP（底座 __sock_*）
   // threads 模块懒加载（v0.10）：首次 import threads 时经 import.cpp 内建脚本模块
   // 挂点编译注入（pyl_run_threads_module）——不 import 的程序保持 bootstrap 基线
   // 编译足迹（规避存量 codegen 跨编译单元寄存器基址泄漏，tests/await_regs_bug_repro.pyl）

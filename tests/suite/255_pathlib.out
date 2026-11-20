@@ -1,0 +1,14 @@
+a/b/c.tar.gz c.tar.gz c.tar .gz
+/usr/local/bin ('/', 'usr', 'local', 'bin') /usr/local local
+x/../y/z
+.  .
+/  /
+.cfg .cfg 
+WindowsPath('a/b')
+True True
+/abs ///abs/x
+hello pathlib True True
+b'\x00\x01\xff'
+['b.bin', 't.txt']
+t.txt ._p255
+done

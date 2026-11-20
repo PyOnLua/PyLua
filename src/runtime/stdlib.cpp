@@ -12,6 +12,7 @@
 #include <vector>
 #include <algorithm>
 #include <unordered_set>
+#include <unordered_map>
 #include <filesystem>
 
 #ifdef _WIN32
@@ -149,11 +150,15 @@ static Value rd_randint(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return pyl_int(vm, lo + (int64_t)(rng_next() % (uint64_t)(hi - lo + 1)));
 }
 static Value rd_seed(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  (void)nargs;
-  NA1();
-  int64_t s;
-  if (!v_as_int64(vm, ARG(0), &s)) s = (int64_t)(uintptr_t)&rng_state;
-  rng_state = (uint64_t)s ? (uint64_t)s : 0x9E3779B97F4A7C15ull;
+  // v0.12：无参 seed() 用时间熵（CPython 语义）；0 视为重新默认播种
+  if (nargs >= 1) {
+    int64_t s;
+    if (!v_as_int64(vm, ARG(0), &s)) s = (int64_t)(uintptr_t)&rng_state;
+    rng_state = (uint64_t)s ? (uint64_t)s : 0x9E3779B97F4A7C15ull;
+  } else {
+    rng_state = (uint64_t)(now_sec() * 1e6) ^ (uint64_t)(uintptr_t)&rng_state;
+    if (!rng_state) rng_state = 0x9E3779B97F4A7C15ull;
+  }
   return VAL_NONE;
 }
 static Value rd_choice(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -180,12 +185,208 @@ static Value rd_shuffle(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 
+// ---- v0.12 补全：randrange / uniform / sample / getrandbits（xorshift64* 同源）----
+// randrange(stop) / randrange(start, stop[, step])：CPython 语义（空区间 ValueError）
+static Value rd_randrange(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  int64_t start = 0, stop = 0, step = 1;
+  if (nargs == 1) {
+    if (!v_as_int64(vm, ARG(0), &stop)) pyl_error(vm, EXC_TYPE, "randrange expects ints");
+  } else {
+    NA1();
+    if (!v_as_int64(vm, ARG(0), &start) || !v_as_int64(vm, ARG(1), &stop))
+      pyl_error(vm, EXC_TYPE, "randrange expects ints");
+    if (nargs >= 3 && !v_as_int64(vm, ARG(2), &step))
+      pyl_error(vm, EXC_TYPE, "randrange step must be int");
+  }
+  if (step == 0) pyl_error(vm, EXC_VALUE, "randrange() arg 3 must not be zero");
+  int64_t width = stop - start;
+  int64_t n;
+  if (step > 0) {
+    if (width <= 0) pyl_error(vm, EXC_VALUE, "empty range for randrange()");
+    n = (width + step - 1) / step;
+  } else {
+    if (width >= 0) pyl_error(vm, EXC_VALUE, "empty range for randrange()");
+    n = (width + step + 1) / step;
+  }
+  if (n <= 0) pyl_error(vm, EXC_VALUE, "empty range for randrange()");
+  return pyl_int(vm, start + step * (int64_t)(rng_next() % (uint64_t)n));
+}
+// uniform(a, b)：[a, b) 均匀浮点（int 实参自动升 float）
+static Value rd_uniform(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NA1();
+  double a = argd(vm, args_base, 0), b = argd(vm, args_base, 1);
+  double r = (double)(rng_next() >> 11) / (double)(1ull << 53);
+  return v_dblv(a + (b - a) * r);
+}
+// sample(pop, k)：k 个不重复样本（部分 Fisher-Yates，前 k 位即样本）
+static Value rd_sample(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)nargs;
+  NA1();
+  int64_t k;
+  if (!v_as_int64(vm, ARG(1), &k) || k < 0)
+    pyl_error(vm, EXC_VALUE, "sample: k must be non-negative int");
+  List* l = pyl_new_list(vm);
+  uint32_t pin = gc_pin(vm, v_ptrv(l));  // 物化跨 iternext（可入脚本 __next__ 触发 GC）
+  Value it = pyl_getiter(vm, ARG(0)), out;
+  while (pyl_iternext(vm, it, &out)) list_push(vm, l, out);
+  if (k > (int64_t)l->size) {
+    gc_unpin(vm, pin);
+    pyl_error(vm, EXC_VALUE, "sample larger than population");
+  }
+  for (int64_t i = 0; i < k; i++) {
+    int64_t j = i + (int64_t)(rng_next() % (uint64_t)(l->size - (uint32_t)i));
+    Value t = l->items[i];
+    l->items[i] = l->items[j];
+    l->items[j] = t;
+  }
+  l->size = (uint32_t)k;
+  gc_unpin(vm, pin);
+  return v_ptrv(l);
+}
+// getrandbits(k)：k∈[1,63]（无符号 64 位需 BigInt，暂不提供——上限 63 避符号位）
+static Value rd_getrandbits(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NA1();
+  int64_t k;
+  if (!v_as_int64(vm, ARG(0), &k) || k < 1 || k > 63)
+    pyl_error(vm, EXC_VALUE, "getrandbits: k must be in 1..63");
+  return pyl_int(vm, (int64_t)(rng_next() >> (64 - k)));
+}
+
 // ---------------- sys ----------------
 static Value sy_exit(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)vm;
   int64_t code = 0;
   if (nargs >= 1) v_as_int64(vm, vm.co->stack[args_base], &code);
   exit((int)code);
+}
+
+// v0.12：CLI 填充 sys.argv（注册期为空表；全量重置）。sys 模块在 vm.modules
+// 根集内，argv list 挂其 globals——无需 pin
+void pyl_set_argv(VM& vm, int argc, char** argv) {
+  Value v;
+  if (!dict_get(vm, vm.modules, v_ptrv(pyl_str_c(vm, "sys")), &v) ||
+      !v_is_ptr(v) || v_ptr(v)->tt != T_MODULE)
+    return;
+  Dict* g = ((Module*)v_ptr(v))->globals;
+  Value av;
+  if (!dict_get(vm, g, v_ptrv(pyl_str_c(vm, "argv")), &av) ||
+      !v_is_ptr(av) || v_ptr(av)->tt != T_LIST)
+    return;
+  List* l = (List*)v_ptr(av);
+  l->size = 0;
+  for (int i = 0; i < argc; i++)
+    list_push(vm, l, v_ptrv(pyl_str_new(vm, argv[i], (uint32_t)strlen(argv[i]), false)));
+}
+
+// ---- weakref（v0.12）：ref(obj[, callback]) ----
+// 仅堆对象可弱引用（标量无堆身份）；清除/回调链见 gc.cpp。挂 per-VM 链头
+//（WeakRef 建即年轻，callback 经 trav 正常追——无需写屏障）
+static Value wk_ref(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  NA1();
+  Value target = ARG(0);
+  if (!v_is_ptr(target))
+    pyl_error(vm, EXC_TYPE, "cannot create weak reference to '%s' object",
+              pyl_type_name(vm, target));
+  WeakRef* w = (WeakRef*)gc_alloc(vm, T_WEAKREF, sizeof(WeakRef));
+  w->referent = target;
+  w->callback = VAL_NONE;
+  w->next = vm.weak_head;
+  vm.weak_head = w;
+  Value cb = VAL_NONE;
+  if (nargs >= 2 && !v_is_none(ARG(1))) cb = ARG(1);
+  if (kw) {
+    Value k;
+    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "callback")), &k) && !v_is_none(k))
+      cb = k;
+  }
+  if (cb != VAL_NONE) {
+    w->callback = cb;
+    gc_barrier(vm, (GCObject*)w, cb);  // 防极端时序（建即 OLD 场景不存在，防御性）
+  }
+  return v_ptrv(w);
+}
+
+// ---- cProfile 采样器（v0.12）：pc 安全点（gc_check）采样顶帧 proto 名直方图 ----
+// 自研 VM 优势：无需插桩——热点函数直出。ProfState 为 C++ 堆 pimpl（aio_state
+// 先例；VM struct 本体禁容器纪律不涉）；counts 键拷贝 std::string（不持 GC 指针）
+struct ProfState {
+  bool enabled = false;
+  uint32_t countdown = 64;  // 采样间隔（gc_check 调用数）
+  std::unordered_map<std::string, uint64_t> counts;
+  uint64_t total = 0;
+};
+static ProfState* prof_get(VM& vm, bool create) {
+  if (!vm.prof && create) vm.prof = new ProfState();
+  return (ProfState*)vm.prof;
+}
+void prof_sample(VM& vm) {
+  ProfState* p = (ProfState*)vm.prof;
+  if (!p || !p->enabled) return;
+  if (--p->countdown > 0) return;
+  p->countdown = 64;
+  CallInfo* ci = vm.co->ci;
+  Proto* pr = ci ? ci->proto : nullptr;
+  const char* name = (pr && pr->name) ? pr->name->data : "<anon>";
+  p->counts[name]++;
+  p->total++;
+}
+void prof_destroy(VM& vm) {
+  delete (ProfState*)vm.prof;
+  vm.prof = nullptr;
+}
+static Value pf_enable(VM& vm, uint32_t, int, Dict*) {
+  ProfState* p = prof_get(vm, true);
+  p->enabled = true;
+  p->countdown = 1;  // 首样本即采
+  return VAL_NONE;
+}
+static Value pf_disable(VM& vm, uint32_t, int, Dict*) {
+  ProfState* p = prof_get(vm, false);
+  if (p) p->enabled = false;
+  return VAL_NONE;
+}
+static Value pf_reset(VM& vm, uint32_t, int, Dict*) {
+  ProfState* p = prof_get(vm, false);
+  if (p) {
+    p->counts.clear();
+    p->total = 0;
+  }
+  return VAL_NONE;
+}
+static Value pf_counts(VM& vm, uint32_t, int, Dict*) {
+  ProfState* p = prof_get(vm, false);
+  Dict* d = pyl_new_dict(vm);
+  uint32_t pin = gc_pin(vm, v_ptrv(d));
+  if (p)
+    for (auto& kv : p->counts)
+      dict_set(vm, d, v_ptrv(pyl_str_new(vm, kv.first.data(), (uint32_t)kv.first.size(), false)),
+               pyl_int(vm, (int64_t)kv.second));
+  gc_unpin(vm, pin);
+  return v_ptrv(d);
+}
+// print_stats(top=20)：样本数降序直出（自研形态——cProfile 的最小观感对应物）
+static Value pf_print_stats(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  ProfState* p = prof_get(vm, false);
+  int64_t top = 20;
+  if (nargs >= 1 && !v_as_int64(vm, vm.co->stack[args_base], &top)) top = 20;
+  if (top < 1) top = 1;
+  if (!p || p->total == 0) {
+    fputs("cProfile: no samples (enable() first, run, then print_stats)\n", vm.out);
+    return VAL_NONE;
+  }
+  std::vector<std::pair<uint64_t, const std::string*>> rows;
+  for (auto& kv : p->counts) rows.push_back({kv.second, &kv.first});
+  std::sort(rows.begin(), rows.end(),
+            [](auto& a, auto& b) { return a.first != b.first ? a.first > b.first : *a.second < *b.second; });
+  fprintf(vm.out, "cProfile: %llu samples\n", (unsigned long long)p->total);
+  int64_t shown = 0;
+  for (auto& r : rows) {
+    if (shown++ >= top) break;
+    fprintf(vm.out, "  %6.2f%% %8llu  %s\n",
+            100.0 * (double)r.first / (double)p->total,
+            (unsigned long long)r.first, r.second->c_str());
+  }
+  return VAL_NONE;
 }
 
 // ---------------- os（最小集） ----------------
@@ -207,6 +408,7 @@ static Value os_sep(VM& vm, uint32_t args_base, int nargs, Dict*) {
 #endif
 }
 // os.sep 为字符串常量（v0.4 修正：此前误注册为 0 参函数）
+// v0.12 补全（getpid/environ/walk/abspath/常量）：实现在 arg_str/fs 别名之后（osp_abspath 邻域）
 // ---- 进程执行底座（v0.11 启用，用户裁定撤销原禁用策略）----
 // 统一显式进程创建（Win: CreateProcessW + "cmd.exe /c"；POSIX: fork +
 // execl(_PATH_BSHELL,"-c")——paths.h：Linux/macOS/BSD=/bin/sh、Android=
@@ -988,6 +1190,107 @@ static Value osp_getsize(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (ec) pyl_error(vm, EXC_IO, "getsize failed");
   return pyl_int(vm, (int64_t)sz);
 }
+// ---- v0.12 补全：getpid / environ 快照 / walk / abspath / 常量 ----
+static Value os_getpid(VM& vm, uint32_t, int, Dict*) {
+#ifdef _WIN32
+  return pyl_int(vm, (int64_t)GetCurrentProcessId());
+#else
+  return pyl_int(vm, (int64_t)getpid());
+#endif
+}
+
+#ifndef _WIN32
+extern char** environ;
+#endif
+// environ：进程启动时快照 dict（变更不回写进程环境——CPython 需 putenv 同步，本仓
+// 不提供写路径；os.getenv 取实时值仍可读）
+static Dict* make_environ(VM& vm) {
+  Dict* d = pyl_new_dict(vm);
+  uint32_t pin = gc_pin(vm, v_ptrv(d));
+#ifdef _WIN32
+  LPCH env = GetEnvironmentStringsA();
+  if (env) {
+    for (char* p = env; *p; p += strlen(p) + 1) {
+      char* eq = strchr(p, '=');
+      if (eq && eq != p) {  // 跳过 Windows 兼容层以 '=' 开头的伪条目
+        Str* k = pyl_str_new(vm, p, (uint32_t)(eq - p), false);
+        Str* v = pyl_str_new(vm, eq + 1, (uint32_t)(strlen(p) - (size_t)(eq - p) - 1), false);
+        dict_set(vm, d, v_ptrv(k), v_ptrv(v));
+      }
+    }
+    FreeEnvironmentStringsA(env);
+  }
+#else
+  for (char** e = environ; e && *e; e++) {
+    char* eq = strchr(*e, '=');
+    if (eq && eq != *e) {
+      Str* k = pyl_str_new(vm, *e, (uint32_t)(eq - *e), false);
+      Str* v = pyl_str_new(vm, eq + 1, (uint32_t)(strlen(*e) - (size_t)(eq - *e) - 1), false);
+      dict_set(vm, d, v_ptrv(k), v_ptrv(v));
+    }
+  }
+#endif
+  gc_unpin(vm, pin);
+  return d;
+}
+
+// walk_rows：纯 C++ 递归物化（目录句柄存活期间不产 GC 对象——listdir 纪律）；
+// 符号链接目录列出但不递归（CPython followlinks=False 口径）
+struct WalkRow { std::string root; std::vector<std::string> dirs, files; };
+static void walk_rows(const fs::path& dir, std::vector<WalkRow>& rows) {
+  std::vector<std::string> files, dirs, descend;
+  std::error_code ec;
+  for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+    std::error_code e2;
+    std::string name = it->path().filename().string();
+    if (it->is_symlink(e2)) {
+      dirs.push_back(name);               // 链接目录：列出、不递归
+    } else if (it->is_directory(e2)) {
+      dirs.push_back(name);
+      descend.push_back(name);
+    } else {
+      files.push_back(name);
+    }
+  }
+  std::sort(dirs.begin(), dirs.end());
+  std::sort(files.begin(), files.end());
+  rows.push_back(WalkRow{dir.string(), dirs, files});
+  for (auto& s : descend) walk_rows(dir / fs::path(s), rows);
+}
+// os.walk(top)：自顶向下 (root, dirs, files) 元组列表；访问失败子树跳过（onerror=None）
+static Value os_walk(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)nargs;
+  NA1();
+  fs::path top(arg_str(vm, args_base, 0, "walk")->data);
+  if (!fs::is_directory(top))
+    pyl_error(vm, EXC_IO, "walk: not a directory '%s'", arg_str(vm, args_base, 0, "walk")->data);
+  std::vector<WalkRow> rows;
+  walk_rows(top, rows);
+  List* out = pyl_new_list(vm);
+  uint32_t pin = gc_pin(vm, v_ptrv(out));
+  for (auto& r : rows) {
+    List* dl = pyl_new_list(vm);
+    List* fl = pyl_new_list(vm);
+    for (auto& d : r.dirs) list_push(vm, dl, v_ptrv(pyl_str_new(vm, d.data(), (uint32_t)d.size(), false)));
+    for (auto& f : r.files) list_push(vm, fl, v_ptrv(pyl_str_new(vm, f.data(), (uint32_t)f.size(), false)));
+    Value items[3] = {v_ptrv(pyl_str_new(vm, r.root.data(), (uint32_t)r.root.size(), false)),
+                      v_ptrv(dl), v_ptrv(fl)};
+    list_push(vm, out, v_ptrv(pyl_new_tuple(vm, items, 3)));
+  }
+  gc_unpin(vm, pin);
+  return v_ptrv(out);
+}
+
+// v0.12：绝对化 + 词法规范化（CPython abspath ≈ normpath(join(cwd, p))）
+static Value osp_abspath(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)nargs;
+  NA1();
+  std::error_code ec;
+  fs::path p = fs::absolute(fs::path(arg_str(vm, args_base, 0, "abspath")->data), ec)
+                   .lexically_normal();
+  std::string s = p.string();
+  return v_ptrv(pyl_str_new(vm, s.data(), (uint32_t)s.size(), false));
+}
 
 // v0.4 注：csv / toml / hashutil 已移至脚本库（prelude.cpp 内嵌源码，
 // "非核心功能走语言库"原则——纯文本/纯计算不占内核；datetime/os.path
@@ -1032,6 +1335,10 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, random, "seed", rd_seed);
   mod_fn(vm, random, "choice", rd_choice);
   mod_fn(vm, random, "shuffle", rd_shuffle);
+  mod_fn(vm, random, "randrange", rd_randrange);      // v0.12 补全
+  mod_fn(vm, random, "uniform", rd_uniform);
+  mod_fn(vm, random, "sample", rd_sample);
+  mod_fn(vm, random, "getrandbits", rd_getrandbits);
 
   Module* sys = new_module(vm, "sys");
   mod_fn(vm, sys, "exit", sy_exit);
@@ -1043,6 +1350,15 @@ void rt_register_stdlib(VM& vm) {
     dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "path")), v_ptrv(path));
   }
   dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "argv")), v_ptrv(pyl_new_list(vm)));
+  {  // v0.12：sys.stdout / sys.stderr——std 标记 File（fp 恒空，实流运行时解析
+     // vm.out/vm.errout——suite 捕获重定向兼容；禁 close，print(file=)/write 可用）
+    File* so = pyl_new_file(vm, nullptr, true, false, nullptr, nullptr);
+    so->std = 1;
+    dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "stdout")), v_ptrv(so));
+    File* se = pyl_new_file(vm, nullptr, true, false, nullptr, nullptr);
+    se->std = 2;
+    dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "stderr")), v_ptrv(se));
+  }
 
   Module* os = new_module(vm, "os");
   mod_fn(vm, os, "getenv", os_getenv);
@@ -1055,6 +1371,18 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, os, "mkdir", os_mkdir);
   mod_fn(vm, os, "rmdir", os_rmdir);
   mod_fn(vm, os, "rename", os_rename);
+  mod_fn(vm, os, "getpid", os_getpid);                     // v0.12 补全
+  mod_fn(vm, os, "walk", os_walk);
+  dict_set(vm, os->globals, v_ptrv(pyl_str_c(vm, "environ")), v_ptrv(make_environ(vm)));
+#ifdef _WIN32
+  dict_set(vm, os->globals, v_ptrv(pyl_str_c(vm, "name")), v_ptrv(pyl_str_new(vm, "nt", 2, true)));
+  dict_set(vm, os->globals, v_ptrv(pyl_str_c(vm, "pathsep")), v_ptrv(pyl_str_new(vm, ";", 1, true)));
+#else
+  dict_set(vm, os->globals, v_ptrv(pyl_str_c(vm, "name")), v_ptrv(pyl_str_new(vm, "posix", 5, true)));
+  dict_set(vm, os->globals, v_ptrv(pyl_str_c(vm, "pathsep")), v_ptrv(pyl_str_new(vm, ":", 1, true)));
+#endif
+  dict_set(vm, os->globals, v_ptrv(pyl_str_c(vm, "curdir")), v_ptrv(pyl_str_new(vm, ".", 1, true)));
+  dict_set(vm, os->globals, v_ptrv(pyl_str_c(vm, "pardir")), v_ptrv(pyl_str_new(vm, "..", 2, true)));
   {  // os.path：Module 子对象（挂 os 模块 globals）
     Module* osp = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
     osp->name = pyl_str_c(vm, "os.path");
@@ -1068,6 +1396,7 @@ void rt_register_stdlib(VM& vm) {
     mod_fn(vm, osp, "dirname", osp_dirname);
     mod_fn(vm, osp, "splitext", osp_splitext);
     mod_fn(vm, osp, "getsize", osp_getsize);
+    mod_fn(vm, osp, "abspath", osp_abspath);  // v0.12
     dict_set(vm, os->globals, v_ptrv(pyl_str_c(vm, "path")), v_ptrv(osp));
   }
 
@@ -1100,6 +1429,21 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, gcm, "stats", gc_stats);
   mod_fn(vm, gcm, "stress_on", gc_stress_on);
   mod_fn(vm, gcm, "stress_off", gc_stress_off);
+
+  {  // v0.12：weakref——ref(obj[, callback])（弱引用对象可调用 = deref；
+     // GC 清理/回调 drain 见 gc.cpp gc_clear_weakrefs / gc_drain_weak_callbacks）
+    Module* wm = new_module(vm, "weakref");
+    mod_fn(vm, wm, "ref", wk_ref);
+  }
+
+  {  // v0.12：cProfile 采样器（gc_check 安全点采样顶帧 proto 名直方图）
+    Module* pm = new_module(vm, "cProfile");
+    mod_fn(vm, pm, "enable", pf_enable);
+    mod_fn(vm, pm, "disable", pf_disable);
+    mod_fn(vm, pm, "reset", pf_reset);
+    mod_fn(vm, pm, "counts", pf_counts);
+    mod_fn(vm, pm, "print_stats", pf_print_stats);
+  }
 }
 
 }  // namespace pyl

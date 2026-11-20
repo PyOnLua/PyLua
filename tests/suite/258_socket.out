@@ -1,0 +1,6 @@
+client got: b'echo:hello sync world'
+fileno int: True
+with-form got: b'echo:ping'
+server echoed 16 bytes
+server echoed 4 bytes
+done

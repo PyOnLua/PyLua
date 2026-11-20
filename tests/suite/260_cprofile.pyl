@@ -1,0 +1,24 @@
+# 260_cprofile（v0.12）：安全点采样器——热点命中/总数/重置。
+# 不打印原始计数（样本数随机器波动），仅确定性断言
+import cProfile
+
+def hot(n):
+    s = 0
+    for i in range(n):
+        s = s + i
+    return s
+
+def warm(n):
+    return hot(n // 10)
+
+cProfile.enable()
+hot(400000)
+warm(400000)
+cProfile.disable()
+c = cProfile.counts()
+print('sampled:', sum(c.values()) > 0)
+top = sorted(c.items(), key=lambda kv: -kv[1])[0][0]
+print('top is hot:', top == 'hot')
+cProfile.reset()
+print('reset:', sum(cProfile.counts().values()) == 0)
+cProfile.print_stats(2)

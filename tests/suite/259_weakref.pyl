@@ -1,0 +1,61 @@
+# 259_weakref（v0.12）：弱引用——活/死 deref、回调（GC 后 drain）、缓存形态、
+# 标量拒绝。函数作用域触发回收（帧弹出清参数区残槽——v0.12 契约）
+import weakref
+import gc
+
+class Node:
+    def __init__(self, v):
+        self.v = v
+
+def mk_plain():
+    n = Node(7)
+    return weakref.ref(n)
+
+r = mk_plain()
+print('live:', r() is not None, r().v)
+gc.collect()
+print('dead:', r() is None)
+
+log = []
+def mk_cb():
+    t = Node(9)
+    def cb(obj):
+        log.append(obj.v)
+    w = weakref.ref(t, cb)
+    del t
+    return w
+
+rc = mk_cb()
+gc.collect()
+gc.collect()
+print('cleared:', rc() is None)
+print('callback:', log)
+
+# 缓存：get-or-rebuild（值死 → 键存弱引用，miss 即重建）
+cache = {}
+class Heavy:
+    def __init__(self, k):
+        self.k = k
+def get(k):
+    r = cache.get(k)
+    if r is not None and r() is not None:
+        return r()
+    h = Heavy(k)
+    cache[k] = weakref.ref(h)
+    return h
+def put(k):
+    h = Heavy(k)
+    cache[k] = weakref.ref(h)
+put('a')
+print('cache alive:', get('a').k)
+gc.collect()
+gc.collect()
+print('cache dead:', cache['a']() is None)
+print('rebuild:', get('a').k)
+
+# 标量不可弱引用
+try:
+    weakref.ref(42)
+    print('scalar: no-error')
+except TypeError:
+    print('scalar rejected: TypeError')

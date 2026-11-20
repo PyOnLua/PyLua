@@ -1,0 +1,43 @@
+# 257_taskgroup（v0.12）：结构化并发——成功收口 / 异常组 / 双 join 拒绝 /
+# 直接 await 失败任务的 try 捕获（await 异常注入透传的回归面）
+import asyncio
+
+async def work(v):
+    await asyncio.sleep(0.01)
+    return v * 2
+
+async def boom():
+    await asyncio.sleep(0.005)
+    raise ValueError('kaboom')
+
+async def main():
+    tg = asyncio.TaskGroup()
+    t1 = tg.create_task(work(5))
+    t2 = tg.create_task(work(7))
+    await tg.join()
+    print('results:', t1.result(), t2.result())
+
+    tg2 = asyncio.TaskGroup()
+    tg2.create_task(work(1))
+    tg2.create_task(boom())
+    tg2.create_task(work(2))
+    try:
+        await tg2.join()
+    except asyncio.ExceptionGroup as eg:
+        print('group len:', len(eg.exceptions))
+        print('first:', eg.exceptions[0])
+        print('msg:', eg)
+    try:
+        await tg2.join()
+    except RuntimeError as e:
+        print('double join rejected:', e)
+
+    # await 失败任务于 try 内直接捕获（异常注入落在子协程 await 点）
+    t3 = asyncio.create_task(boom())
+    try:
+        await t3
+    except ValueError as e:
+        print('direct catch:', e)
+
+asyncio.run(main())
+print('ok')

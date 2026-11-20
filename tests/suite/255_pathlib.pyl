@@ -1,0 +1,30 @@
+# 255_pathlib（v0.12）：Path 对象——/ 拼接、纯词法属性、读写文本/字节、iterdir、
+# mkdir/exists。属性 __init__ 预计算（避开 @property 历史坑）
+import pathlib
+import os
+
+p = pathlib.Path('a') / 'b' / 'c.tar.gz'
+print(p, p.name, p.stem, p.suffix)
+q = pathlib.Path('/usr/local/bin')
+print(q, q.parts, q.parent, q.parent.name)
+print(pathlib.Path('x/../y/./z'))
+print(pathlib.Path('.'), pathlib.Path('.').name, pathlib.Path('.').parent)
+print(pathlib.Path('/'), pathlib.Path('/').name, pathlib.Path('/').parent)
+print(pathlib.Path('hidden/.cfg').name, pathlib.Path('.cfg').stem, pathlib.Path('.cfg').suffix)
+print(repr(pathlib.Path('a/b')))
+print(pathlib.Path('a/b') == pathlib.Path('a\\b'), hash(pathlib.Path('a')) == hash(pathlib.Path('a')))
+print(pathlib.Path('a') / '/abs', pathlib.Path('/abs') / 'x')
+d = pathlib.Path('._p255')
+d.mkdir(exist_ok=True)
+f = d / 't.txt'
+f.write_text('hello pathlib')
+print(f.read_text(), f.is_file(), f.exists())
+fb = d / 'b.bin'
+fb.write_bytes(b'\x00\x01\xff')
+print(fb.read_bytes())
+print(sorted(e.name for e in d.iterdir()))
+print(d.joinpath('t.txt').name, (d / 't.txt').parent.name)
+os.remove(f._s)
+os.remove(fb._s)
+os.rmdir(d._s)
+print('done')

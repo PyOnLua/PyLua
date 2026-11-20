@@ -81,7 +81,7 @@ print(sum(g))                                # 14
 - **指令集**：`op(7) A(8) k(1) B(8) C(8)`，Lua 5.4 同型；63 条指令
 - **对象模型**：C3 多继承、魔术方法子集（比较全序推导/`__eq__` 反射）、@property/@classmethod/@staticmethod、f-string、四种推导式、生成器/协程、`yield from`、仅关键字参数、星号解包、切片赋值
 - **字节码分发**：`pyluac -o` 输出 **XTEA 加密 .plc**（防提取/防篡改；`--plain` 出调试明文）
-- **标准库**：math / time / random / sys / os / json / gc + itertools / functools / collections（脚本实现）+ 文件 I/O（`open`/`with`/行迭代）
+- **标准库**：math / time / random / sys / os / json / gc / weakref / cProfile + itertools / functools / collections / argparse / pathlib / logging / socket（同步 TCP）/ datetime / toml / csv / hashutil / serialize / subprocess / codecs / asyncio（含 TaskGroup）/ threads + 文件 I/O（`open`/`with`/行迭代；`sys.argv`/`stdout`/`stderr` CLI 全通）
 
 ## 目录
 

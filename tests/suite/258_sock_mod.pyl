@@ -1,0 +1,16 @@
+# 258_sock_mod（v0.12）：同步 socket 端到端——threads worker（独立模块契约）。
+# 本文件作为 suite 成员独立运行时仅定义（无输出）；由 258_socket.pyl 经
+# threads.spawn('258_sock_mod.server', ...) 字符串引用驱动
+import socket
+import threads
+
+def server(ch):
+    '回环 echo server：收到端口经 channel 回传主线程，accept 一连接回显后收尾'
+    srv, port = socket.listen(0, '127.0.0.1')
+    threads.send(ch, port)
+    conn = srv.accept()
+    data = conn.recv(1024)
+    conn.sendall(b'echo:' + data)
+    conn.close()
+    srv.close()
+    return len(data)
