@@ -304,6 +304,8 @@ struct GC {
   uint8_t stress;                // 每次分配做完整回收（压测）
   uint8_t guard;                 // v0.11：free_payload 护栏（PYLUA_GC_GUARD=1——释放前断言
                                  // 指针非 GC 托管对象，违规即 abort 指认；默认 0 零开销）
+  uint8_t poison;                // v0.11 ③档：尸体投毒（PYLUA_GC_POISON=1——sweep 释放前
+                                 // tt=0xFF，滞后标记/遍历必响；法证工具，默认 0 零开销）
   const GCObject** guard_snap;   // 护栏周期快照（裸数组 alloc_fn 托管——内核风格禁
   uint32_t guard_snap_n, guard_snap_cap;  // 非平凡析构成员；回收入口重建，二分查）
   uint32_t minor_count;
@@ -389,6 +391,15 @@ void  gc_full(VM& vm);                         // 完整 STW 回收
 void  gc_minor(VM& vm);
 void  gc_free_payload(VM& vm, GCObject* o);    // 释放子结构
 void  gc_free_all(VM& vm);                     // 全清（vm_destroy；内联第三循环已并入）
+// TypeTag 注册表（v0.11 ③档）：traverse/free_payload 按类型注册表分派——每个
+// TypeTag 必须显式注册（标量/无资源类型注册共享 no-op）；分派点遇未注册 tag 或
+// tt 越界即 abort 指认（新增类型漏注册从 default 静默吞漏变即时红灯）。表为
+// 进程级（函数指针无状态，多 universe 共享安全）；gc_alloc 入口惰性初始化。
+// 宿主/属主 TU 可经 gc_register_type 覆盖或追加（须先于该类型首次分配）。
+typedef void (*GcTraverseFn)(VM&, GCObject*);  // 遍历子引用（经 gc_mark_value 回灰）
+typedef void (*GcFreeFn)(VM&, GCObject*);      // 释放裸资源（经 gc_pf_free；契约同 free_payload 碑）
+void  gc_register_type(TypeTag tt, const char* name, GcTraverseFn trav, GcFreeFn fre);
+int   gc_registry_missing(char* buf, int cap); // 未注册 tag 数（0=完整；buf 可 null，单测/调试用）
 
 Str*  pyl_str_new(VM& vm, const char* p, uint32_t n, bool intern = false);
 Str*  pyl_str_raw(VM& vm, const char* p, uint32_t n);  // 运行期临时串：不驻留

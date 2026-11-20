@@ -374,6 +374,15 @@ static void test_threads_spawn() {
   remove("_thtest_mod.pyl");
 }
 
+// GC 注册表（v0.11 ③档）：全部 TypeTag 的 traverse/free 双槽显式注册——漏注册
+// 在 GC 分派点 abort（新类型忘注册 = 即时红灯），此处锁死注册表完整性
+static void test_gc_registry() {
+  char missing[128];
+  int n = gc_registry_missing(missing, (int)sizeof missing);
+  if (n != 0) printf("gc_registry_missing: %s\n", missing);
+  CHECK(n == 0);
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   mark("[t] main entered\n");
@@ -395,6 +404,8 @@ int main() {
   test_bigint_karatsuba();
   fprintf(stderr, "[t] threads...\n");
   test_threads_spawn();
+  fprintf(stderr, "[t] gc_registry...\n");
+  test_gc_registry();
   printf("== tests: %d passed, %d failed ==\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }
