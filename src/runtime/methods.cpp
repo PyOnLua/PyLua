@@ -1294,6 +1294,63 @@ static Value m_file_exit(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return m_file_close(vm, args_base, nargs, nullptr);
 }
 
+// ---------------- v0.12：IOBase 方法补全 ----------------
+static Value m_file_fileno(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)nargs;
+  File* f = as_file(vm, MSELF);
+  file_check_open(vm, f);
+  FILE* s = file_stream(vm, f);
+  if (!s) pyl_error(vm, EXC_IO, "fileno: no underlying stream");
+  return pyl_int(vm, (int64_t)_fileno(s));
+}
+static Value m_file_readable(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)nargs;
+  File* f = as_file(vm, MSELF);
+  file_check_open(vm, f);
+  bool r = f->std == 3 || (f->mode_s && f->mode_s->len > 0 && f->mode_s->data[0] == 'r') ||
+           (f->mode_s && memchr(f->mode_s->data, '+', f->mode_s->len));
+  return r ? VAL_TRUE : VAL_FALSE;
+}
+static Value m_file_writable(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)nargs;
+  File* f = as_file(vm, MSELF);
+  file_check_open(vm, f);
+  return f->writable ? VAL_TRUE : VAL_FALSE;
+}
+static Value m_file_seekable(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)nargs;
+  File* f = as_file(vm, MSELF);
+  file_check_open(vm, f);
+  return (f->fp != nullptr) ? VAL_TRUE : VAL_FALSE;  // std 流（fp 恒空）不可 seek
+}
+static Value m_file_isatty(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)nargs;
+  File* f = as_file(vm, MSELF);
+  file_check_open(vm, f);
+  FILE* s = file_stream(vm, f);
+  return (s && _isatty(_fileno(s))) ? VAL_TRUE : VAL_FALSE;
+}
+static Value m_file_truncate(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  File* f = as_file(vm, MSELF);
+  file_check_open(vm, f);
+  if (!f->writable) pyl_error(vm, EXC_IO, "truncate: file not writable");
+  FILE* s = file_stream(vm, f);
+  if (!s) pyl_error(vm, EXC_IO, "truncate: no underlying stream");
+  fflush(s);
+  int64_t sz = (int64_t)ftell(s);  // 缺省=当前位置
+  if (nargs >= 1 && !v_is_none(MARG(1)))
+    if (!v_as_int64(vm, MARG(1), &sz))
+      pyl_error(vm, EXC_TYPE, "truncate size must be int");
+  if (sz < 0) pyl_error(vm, EXC_VALUE, "negative truncate size");
+#ifdef _WIN32
+  if (_chsize_s(_fileno(s), (long)sz) != 0)
+#else
+  if (ftruncate(fileno(s), (off_t)sz) != 0)
+#endif
+    pyl_error(vm, EXC_IO, "truncate failed");
+  return pyl_int(vm, sz);
+}
+
 // ---------------- bytes / bytearray（v0.10；v0.11 encode/decode 多编码化）----------------
 // encode/decode 公共取参：encoding/errors 位置 + kw 双通道（v0.11 多编码；
 // 修掉旧版 check_utf8_kw 只认 kw、位置参数被静默忽略的坑）
@@ -1523,6 +1580,12 @@ void rt_register_methods(VM& vm) {
   reg_method(vm, PK_FILE, "tell", m_file_tell);
   reg_method(vm, PK_FILE, "__enter__", m_file_enter);
   reg_method(vm, PK_FILE, "__exit__", m_file_exit);
+  reg_method(vm, PK_FILE, "fileno", m_file_fileno);    // v0.12 IOBase 补全
+  reg_method(vm, PK_FILE, "readable", m_file_readable);
+  reg_method(vm, PK_FILE, "writable", m_file_writable);
+  reg_method(vm, PK_FILE, "seekable", m_file_seekable);
+  reg_method(vm, PK_FILE, "isatty", m_file_isatty);
+  reg_method(vm, PK_FILE, "truncate", m_file_truncate);
 }
 
 }  // namespace pyl

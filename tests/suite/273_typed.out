@@ -1,0 +1,12 @@
+3 7
+caught: b: expect int, got str
+argc: True
+0 5
+caught2: x: expect Optional[int], got str
+0 0
+2 1
+caught3: l: expect List, got str
+1
+caught4: return: expect str, got int
+42
+True List

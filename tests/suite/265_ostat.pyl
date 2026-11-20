@@ -1,0 +1,34 @@
+import os
+f = '_ostat_tmp.txt'
+fp = open(f, 'w')
+fp.write('hello')
+fp.close()
+st = os.stat(f)
+print(st.st_size)
+print(st.st_nlink >= 1)
+print(st.st_ino >= 0, st.st_dev >= 0)
+print(st.st_mtime > 0, st.st_atime > 0)
+print(st[6])
+print(len(st))
+os.utime(f, (1000000000, 1000000000))
+st2 = os.stat(f)
+print(int(st2.st_mtime))
+print(st2.st_atime == st2.st_mtime)
+os.utime(f)
+st3 = os.stat(f)
+print(st3.st_mtime > 1000000000)
+d = os.getcwd()
+os.chdir('..')
+os.chdir(d)
+print(os.getcwd() == d)
+os.remove(f)
+try:
+    os.stat('_nonexistent_xyz_')
+    print('no-error')
+except IOError:
+    print('caught')
+try:
+    os.chdir('_nonexistent_dir_xyz_')
+    print('no-error')
+except IOError:
+    print('caught')

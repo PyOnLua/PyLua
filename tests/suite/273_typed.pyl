@@ -1,0 +1,49 @@
+from typing import Any, List, Optional, typed
+@typed
+def add(a: int, b: int) -> int:
+    return a + b
+print(add(1, 2), add(3, 4))
+try:
+    add(1, 'x')
+except TypeError as e:
+    print('caught:', e)
+try:
+    add(1, 2, 3)
+except TypeError as e:
+    print('argc:', 'takes' in str(e))
+@typed
+def maybe(x: Optional[int]) -> int:
+    return 0 if x is None else x
+print(maybe(None), maybe(5))
+try:
+    maybe('s')
+except TypeError as e:
+    print('caught2:', e)
+@typed
+def uni(u: int | str) -> int:
+    return 0
+print(uni(1), uni('a'))
+@typed
+def lst(l: List) -> int:
+    return len(l)
+print(lst([1, 2]), lst((3,)))
+try:
+    lst('no')
+except TypeError as e:
+    print('caught3:', e)
+@typed
+def free(u: UnknownType) -> int:
+    return 1
+print(free(99))
+@typed
+def rt(v: int) -> str:
+    return v
+try:
+    rt(1)
+except TypeError as e:
+    print('caught4:', e)
+@typed
+def plain(x):
+    return x * 2
+print(plain(21))
+print(Any == Any, repr(List))

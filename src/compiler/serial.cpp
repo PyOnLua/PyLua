@@ -200,13 +200,15 @@ static void ser_proto(Writer& w, Proto* p, bool strip) {
     Str* s = p->kwonly_names ? p->kwonly_names[i] : nullptr;
     if (s) { w.w8(1); w.wstr(s->data, s->len); } else w.w8(0);
   }
+  // v4+ 追加段：注解源码串（null 标志 + str）
+  if (p->annot) { w.w8(1); w.wstr(p->annot->data, p->annot->len); } else w.w8(0);
 }
 
 bool pyl_serialize(VM& vm, Proto* p, const char* path, bool plain, bool strip) {
   (void)vm;
   Writer w;
   w.b.push_back('P'); w.b.push_back('y'); w.b.push_back('L'); w.b.push_back(0);
-  w.w32(plain ? 2 : 3);  // 版本：2=明文（调试），3=M6 加密（默认）
+  w.w32(plain ? 4 : 5);  // 版本：4=明文（调试），5=M6 加密（默认）；v4+ 尾追加注解段（旧 2/3 可读）
   size_t body_off = w.b.size();  // body 起点（proto 流）
   ser_proto(w, p, strip);
   std::vector<uint8_t> out;
@@ -240,7 +242,7 @@ bool pyl_serialize(VM& vm, Proto* p, const char* path, bool plain, bool strip) {
 }
 
 // ---------------- 反序列化 ----------------
-static Proto* deser_proto(VM& vm, Reader& r, bool v2body);
+static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body);
 
 static Proto* alloc_proto(VM& vm, uint32_t ncode, uint32_t nk, uint32_t nprotos,
                           uint32_t nupvals, uint32_t nparams, uint32_t ntry, uint32_t nkwo) {
@@ -264,7 +266,7 @@ static Proto* alloc_proto(VM& vm, uint32_t ncode, uint32_t nk, uint32_t nprotos,
   return p;
 }
 
-static Proto* deser_proto(VM& vm, Reader& r, bool v2body) {
+static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body) {
   char* s;
   uint32_t sl;
   Str* name = nullptr;
@@ -308,7 +310,7 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body) {
   if (r.bad || nprotos > 4096) return nullptr;
   std::vector<Proto*> children;
   for (uint32_t i = 0; i < nprotos && !r.bad; i++) {
-    Proto* c = deser_proto(vm, r, v2body);
+    Proto* c = deser_proto(vm, r, v2body, v4body);
     if (!c) return nullptr;
     children.push_back(c);
   }
@@ -365,6 +367,16 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body) {
       }
     }
   }
+  std::string annot_s;  // v4+ 追加段：注解源码串
+  bool has_annot = false;
+  if (v4body && !r.bad) {
+    has_annot = r.r8() != 0;
+    if (has_annot && !r.bad) {
+      char* as; uint32_t al;
+      if (r.rstr(&as, &al)) annot_s.assign(as, al);
+      else r.bad = true;
+    }
+  }
   if (r.bad) return nullptr;
   // 结构校验（CRC 只保证完整、不保证合法；畸形 .plc 会让 VM 跳飞）
   if (numparams > 250 || maxstack > 250 ||
@@ -379,6 +391,7 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body) {
   p->name = name;
   p->source = source;
   p->module_name = modname;
+  if (has_annot) p->annot = pyl_str_new(vm, annot_s.data(), (uint32_t)annot_s.size(), true);  // v0.12
   memcpy(p->code, code.data(), (size_t)ncode * sizeof(uint32_t));
   memcpy(p->lines, lines.data(), (size_t)ncode * sizeof(uint32_t));
   for (uint32_t i = 0; i < nk; i++) {
@@ -431,7 +444,7 @@ Proto* pyl_deserialize(VM& vm, const char* path) {
   memcpy(&ver, buf + 4, 4);
 
   std::vector<uint8_t> body;  // 明文 proto 流
-  if (ver == 3) {  // M6 加密：头 12 + 尾 tag 4；plain_len|salt|cipher
+  if (ver == 3 || ver == 5) {  // M6 加密：头 12 + 尾 tag 4；plain_len|salt|cipher
     if ((size_t)sz < 12 + 4) { free(buf); return nullptr; }
     uint32_t plain_len = 0;
     memcpy(&plain_len, buf + 8, 4);
@@ -462,7 +475,7 @@ Proto* pyl_deserialize(VM& vm, const char* path) {
     }
     body.assign(plain, plain + plain_len);
     free(plain);
-  } else if (ver == 1 || ver == 2) {  // 明文：proto 流 + 尾 4 字节 CRC
+  } else if (ver == 1 || ver == 2 || ver == 4) {  // 明文：proto 流 + 尾 4 字节 CRC
     uint32_t crc_stored = 0;
     memcpy(&crc_stored, buf + sz - 4, 4);
     if (crc_stored != crc32_buf(buf + 8, (size_t)sz - 12)) {
@@ -477,7 +490,7 @@ Proto* pyl_deserialize(VM& vm, const char* path) {
   }
   free(buf);
   Reader r{body.data(), body.size(), 0, false};
-  Proto* p = deser_proto(vm, r, ver >= 2);
+  Proto* p = deser_proto(vm, r, ver >= 2, ver >= 4);
   return p;
 }
 

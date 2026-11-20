@@ -1,6 +1,6 @@
 // stdlib.cpp — 标准库模块（native 实现）：math / time / random / sys / os / json / gc
 //   + v0.4：datetime / os.path（依赖平台时间/文件系统 API）。
-// 纯文本/纯计算模块（toml/csv/hashutil/itertools/functools/collections）走脚本库
+// 纯计算模块（itertools/functools/collections 等）走脚本库
 // ——prelude.cpp 内嵌源码（"非核心功能走语言库"原则，技术方案 D9）。
 // json 例外：效率优先裁定保留内置实现（数据交换热路径，不迁语言库——D9）。
 // 各模块构造为 Module 对象并预填 vm.modules（import 命中缓存）。
@@ -17,10 +17,15 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <direct.h>        // v0.12：os.chdir（_chdir）
+#include <sys/utime.h>     // v0.12：os.utime（_utime）
+#include <sys/stat.h>      // v0.12：os.stat（_stat64）
 #else
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <utime.h>
+#include <sys/stat.h>
 #endif
 
 namespace pyl {
@@ -256,8 +261,126 @@ static Value rd_getrandbits(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value sy_exit(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)vm;
   int64_t code = 0;
-  if (nargs >= 1) v_as_int64(vm, vm.co->stack[args_base], &code);
+  if (nargs >= 1) v_as_int64(vm, vm.co->stack[args_base], &code);  // None/非int → 0（CPython None→0 同）
+  // 注：进程级硬退出（与 CPython 差距：不可 except SystemExit 捕获——顶层语义等价）
   exit((int)code);
+}
+
+// v0.12：sys.getsizeof(obj)——GC 对象返回分配尺寸（o->size，含内联数据）；list/dict
+// 追加独立分配的 payload（items/entries 数组）；NaN-box 标量（int/float/None/bool）
+// 返回 8（Value 槽位）。与 CPython 数值不同（无 CPython 对象头开销），只保证相对
+// 语义（大对象 > 小对象）
+static Value sy_getsizeof(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs < 1) pyl_error(vm, EXC_TYPE, "getsizeof() requires an argument");
+  Value v = vm.co->stack[args_base];
+  if (!v_is_ptr(v)) return pyl_int(vm, 8);
+  GCObject* o = v_ptr(v);
+  int64_t sz = o->size;
+  if (o->tt == T_LIST) sz += (int64_t)((List*)o)->cap * (int64_t)sizeof(Value);
+  else if (o->tt == T_DICT) {
+    Dict* d = (Dict*)o;
+    sz += (int64_t)d->esize * (int64_t)sizeof(Entry) + (int64_t)d->ecap * 4;
+  }
+  return pyl_int(vm, sz);
+}
+static Value sy_getdefaultencoding(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)vm; (void)args_base; (void)nargs;
+  return v_ptrv(pyl_str_c(vm, "utf-8"));  // str 恒 UTF-8（语言不变量）
+}
+
+// v0.12 venv（消费端）：pyvenv.cfg 解析 + site-packages 入 sys.path + prefix 重设。
+// 创建端走 python -m venv 或手工目录（pyvenv.cfg + Lib/site-packages）。cfg 为 INI
+// 行（key = value）：取 home（基础解释器目录）与 include-system-site-packages
+static bool init_venv_impl(VM& vm, const char* root) {
+  std::string cfg_path = std::string(root) + "/pyvenv.cfg";
+  uint32_t len = 0;
+  char* txt = pyl_read_file(cfg_path.c_str(), &len);
+  if (!txt) return false;  // 非 venv 目录——静默（启动探测的常态路径）
+  std::string home;
+  bool include_system = false;
+  {
+    std::string body(txt, len);
+    size_t pos = 0;
+    while (pos <= body.size()) {
+      size_t nl = body.find('\n', pos);
+      std::string line = body.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+      while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+      size_t eq = line.find('=');
+      if (eq != std::string::npos) {
+        std::string k = line.substr(0, eq), v = line.substr(eq + 1);
+        while (!k.empty() && k.back() == ' ') k.pop_back();
+        while (!v.empty() && v.front() == ' ') v.erase(v.begin());
+        if (k == "home") home = v;
+        if (k == "include-system-site-packages") include_system = (v == "true");
+      }
+      if (nl == std::string::npos) break;
+      pos = nl + 1;
+    }
+  }
+  free(txt);
+  namespace fs = std::filesystem;
+  // site-packages 候选：Win Lib/、POSIX lib/python3.10/、本仓简形 lib/
+  const char* TAILS[3] = {"Lib/site-packages", "lib/python3.10/site-packages",
+                          "lib/site-packages"};
+  std::vector<std::string> adds;
+  // 每 root 只取首个命中形态：大小写不敏感 FS（Win）下 Lib/ 与 lib/ 同目录，
+  // 多形态同命中会把同一 site-packages 加两遍（字面查重拦不住大小写异形）
+  for (const char* t : TAILS) {
+    std::string cand = std::string(root) + "/" + t;
+    if (fs::exists(cand)) { adds.push_back(cand); break; }
+  }
+  if (include_system && !home.empty())
+    for (const char* t : TAILS) {
+      std::string cand = home + "/" + t;
+      if (fs::exists(cand)) { adds.push_back(cand); break; }
+    }
+  // 落 sys：prefix 重设 + path 查重后插在 "." 之前（script_dir 首位不动）
+  Value sv;
+  if (!dict_get(vm, vm.modules, v_ptrv(pyl_str_c(vm, "sys")), &sv) ||
+      !v_is_ptr(sv) || v_ptr(sv)->tt != T_MODULE)
+    return false;
+  Module* sys = (Module*)v_ptr(sv);
+  Str* root_s = pyl_str_new(vm, root, (uint32_t)strlen(root), false);
+  dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "prefix")), v_ptrv(root_s));
+  if (!home.empty())
+    dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "base_prefix")),
+             v_ptrv(pyl_str_new(vm, home.data(), (uint32_t)home.size(), false)));
+  Value pv;
+  if (dict_get(vm, sys->globals, v_ptrv(pyl_str_c(vm, "path")), &pv) &&
+      v_is_ptr(pv) && v_ptr(pv)->tt == T_LIST) {
+    List* path = (List*)v_ptr(pv);
+    uint32_t dot_at = path->size;  // "." 位置（无则尾）
+    for (uint32_t i = 0; i < path->size; i++)
+      if (v_is_ptr(path->items[i]) && v_ptr(path->items[i])->tt == T_STR &&
+          str_eq((Str*)v_ptr(path->items[i]), pyl_str_c(vm, "."))) {
+        dot_at = i;
+        break;
+      }
+    for (auto& a : adds) {
+      Str* as = pyl_str_new(vm, a.data(), (uint32_t)a.size(), false);
+      bool dup = false;
+      for (uint32_t i = 0; i < path->size; i++)
+        if (v_is_ptr(path->items[i]) && v_ptr(path->items[i])->tt == T_STR &&
+            str_eq((Str*)v_ptr(path->items[i]), as)) { dup = true; break; }
+      if (dup) continue;
+      list_push(vm, path, v_ptrv(as));  // 尾保容量（size+1）
+      memmove(path->items + dot_at + 1, path->items + dot_at,
+              (path->size - dot_at - 1) * sizeof(Value));
+      path->items[dot_at] = v_ptrv(as);
+      dot_at++;  // 多项时依次后移
+    }
+  }
+  return true;
+}
+static Value sys_init_venv(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NA1();
+  if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
+    pyl_error(vm, EXC_TYPE, "_init_venv expects str path");
+  Str* root = (Str*)v_ptr(ARG(0));
+  std::string r(root->data, root->len);
+  if (!init_venv_impl(vm, r.c_str()))
+    pyl_error(vm, EXC_VALUE, "_init_venv: no pyvenv.cfg under '%s'", r.c_str());
+  return VAL_NONE;
 }
 
 // v0.12：CLI 填充 sys.argv（注册期为空表；全量重置）。sys 模块在 vm.modules
@@ -642,6 +765,77 @@ static Value os_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 
+// v0.12：os.chdir——工作目录切换（失败 IOError；CPython OSError 族——本仓 IOError 同位）
+static Value os_chdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)nargs; NA1();
+  if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
+    pyl_error(vm, EXC_TYPE, "chdir expects str");
+  Str* p = (Str*)v_ptr(ARG(0));
+#ifdef _WIN32
+  if (_chdir(p->data) != 0)
+#else
+  if (chdir(p->data) != 0)
+#endif
+    pyl_error(vm, EXC_IO, "cannot chdir to '%s'", p->data);
+  return VAL_NONE;
+}
+
+// v0.12：__os_stat(path)——10 元组底座（mode/ino/dev/nlink/uid/gid/size/atime/mtime/
+// ctime）；os.stat 形状层（stat_result 属性访问）在 prelude 包装。Windows 字段按
+// CRT _stat64 语义（ino 恒 0、uid/gid 恒 0——CPython Windows 同）
+static Value os_raw_stat(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)nargs; NA1();
+  if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
+    pyl_error(vm, EXC_TYPE, "stat expects str");
+  Str* p = (Str*)v_ptr(ARG(0));
+#ifdef _WIN32
+  struct _stat64 st;
+  if (_stat64(p->data, &st) != 0)
+#else
+  struct stat st;
+  if (stat(p->data, &st) != 0)
+#endif
+    pyl_error(vm, EXC_IO, "cannot stat '%s'", p->data);
+  Value t[10] = {
+      pyl_int(vm, (int64_t)st.st_mode),  pyl_int(vm, (int64_t)st.st_ino),
+      pyl_int(vm, (int64_t)st.st_dev),   pyl_int(vm, (int64_t)st.st_nlink),
+      pyl_int(vm, (int64_t)st.st_uid),   pyl_int(vm, (int64_t)st.st_gid),
+      pyl_int(vm, (int64_t)st.st_size),  pyl_int(vm, (int64_t)st.st_atime),
+      pyl_int(vm, (int64_t)st.st_mtime), pyl_int(vm, (int64_t)st.st_ctime),
+  };
+  return v_ptrv(pyl_new_tuple(vm, t, 10));
+}
+
+// v0.12：os.utime(path, times)——times=None → 当前时间（utime 语义）；(atime, mtime)
+// 元组 → 设定（float 截断为秒——CPython 支持小数秒，本仓简化）
+static Value os_utime(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)nargs; NA1();
+  if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
+    pyl_error(vm, EXC_TYPE, "utime expects str path");
+  Str* p = (Str*)v_ptr(ARG(0));
+#ifdef _WIN32
+  struct _utimbuf buf, *bp = nullptr;
+#else
+  struct utimbuf buf, *bp = nullptr;
+#endif
+  if (nargs >= 2 && v_is_ptr(ARG(1))) {
+    if (v_ptr(ARG(1))->tt != T_TUPLE)
+      pyl_error(vm, EXC_TYPE, "utime: times must be (atime, mtime) tuple or None");
+    Tuple* t = (Tuple*)v_ptr(ARG(1));
+    if (t->len != 2) pyl_error(vm, EXC_TYPE, "utime: times must be a 2-tuple");
+    buf.actime = (time_t)v_as_double(vm, t->items[0]);
+    buf.modtime = (time_t)v_as_double(vm, t->items[1]);
+    bp = &buf;
+  }
+#ifdef _WIN32
+  if (_utime(p->data, bp) != 0)
+#else
+  if (utime(p->data, bp) != 0)
+#endif
+    pyl_error(vm, EXC_IO, "cannot utime '%s'", p->data);
+  return VAL_NONE;
+}
+
 // ---------------- json（yyjson 0.13.0 桥；D9 效率优先裁定保留 native） ----------------
 // 桥职责：PyLua 值 ↔ yyjson 树互转；yyjson 负责结构解析/转义/数字读写。
 // PyLua 语义保留：dict 键 str() 化（可重入脚本 → pin 纪律）、实例 __str__ 降级为
@@ -1011,7 +1205,7 @@ static Value gc_set_threshold(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 // ============================================================
-// v0.4 模块：datetime / os.path / toml / csv / hashutil
+// v0.4 模块：datetime / os.path
 // v0.10：datetime 迁脚本库（prelude DATETIME_SRC——D9 纯计算走语言库）；
 //   native 仅留 datetime 所需的三个平台函数（time.localtime/gmtime/mktime）
 // ============================================================
@@ -1314,8 +1508,6 @@ static Value osp_abspath(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(pyl_str_new(vm, s.data(), (uint32_t)s.size(), false));
 }
 
-// v0.4 注：csv / toml / hashutil 已移至脚本库（prelude.cpp 内嵌源码，
-// "非核心功能走语言库"原则——纯文本/纯计算不占内核；datetime/os.path
 // 依赖平台时间与文件系统 API，保留 native）
 
 void rt_register_stdlib(VM& vm) {
@@ -1367,19 +1559,116 @@ void rt_register_stdlib(VM& vm) {
   {
     List* path = pyl_new_list(vm);
     const char* env = getenv("PYLUAPATH");
-    if (env) list_push(vm, path, v_ptrv(pyl_str_new(vm, env, (uint32_t)strlen(env), false)));
+    if (env) {  // v0.12：按 pathsep 拆分（Win ';' / POSIX ':'）——多路径真数据源
+      std::string p = env;
+      size_t pos = 0;
+      while (pos <= p.size()) {
+#ifdef _WIN32
+        size_t nx = p.find(';', pos);
+#else
+        size_t nx = p.find(':', pos);
+#endif
+        std::string one = p.substr(pos, nx == std::string::npos ? std::string::npos : nx - pos);
+        if (!one.empty())
+          list_push(vm, path, v_ptrv(pyl_str_new(vm, one.data(), (uint32_t)one.size(), false)));
+        if (nx == std::string::npos) break;
+        pos = nx + 1;
+      }
+    }
     list_push(vm, path, v_ptrv(pyl_str_new(vm, ".", 1, true)));
+    list_push(vm, path, v_ptrv(pyl_str_c(vm, "lib")));  // import 序并入数据源（原 roots 静态项）
     dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "path")), v_ptrv(path));
   }
   dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "argv")), v_ptrv(pyl_new_list(vm)));
   {  // v0.12：sys.stdout / sys.stderr——std 标记 File（fp 恒空，实流运行时解析
      // vm.out/vm.errout——suite 捕获重定向兼容；禁 close，print(file=)/write 可用）
-    File* so = pyl_new_file(vm, nullptr, true, false, nullptr, nullptr);
+    File* so = pyl_new_file(vm, nullptr, true, false, nullptr, nullptr,
+                            pyl_str_c(vm, "stdout"), pyl_str_c(vm, "w"));
     so->std = 1;
     dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "stdout")), v_ptrv(so));
-    File* se = pyl_new_file(vm, nullptr, true, false, nullptr, nullptr);
+    File* se = pyl_new_file(vm, nullptr, true, false, nullptr, nullptr,
+                            pyl_str_c(vm, "stderr"), pyl_str_c(vm, "w"));
     se->std = 2;
     dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "stderr")), v_ptrv(se));
+  }
+  {  // v0.12：sys.stdin——std=3（file_stream 解析 vm.in，null=真 stdin；可 readline/read）
+    File* si = pyl_new_file(vm, nullptr, false, false, nullptr, nullptr,
+                            pyl_str_c(vm, "stdin"), pyl_str_c(vm, "r"));
+    si->std = 3;
+    dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "stdin")), v_ptrv(si));
+  }
+  // v0.12：sys 属性面（CPython 对齐）——modules 活字典 / version 串 / version_info
+  // 元组（3.10.0——库代码的 version_info >= (3,x) 检查按 Python 3 语义通过）/
+  // platform（win32=CPython Windows 同值）/ maxsize（int64 上限，CPython 64 位同值）/
+  // byteorder / executable（解释器自身路径）
+  dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "modules")), v_ptrv(vm.modules));
+  dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "version")),
+           v_ptrv(pyl_str_c(vm, "3.10.0 (PyOnLua v0.12)")));
+  {
+    Value vi5[5] = { pyl_int(vm, 3), pyl_int(vm, 10), pyl_int(vm, 0),
+                     v_ptrv(pyl_str_c(vm, "final")), pyl_int(vm, 0) };
+    Tuple* vi = pyl_new_tuple(vm, vi5, 5);
+    dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "version_info")), v_ptrv(vi));
+  }
+#ifdef _WIN32
+  dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "platform")), v_ptrv(pyl_str_c(vm, "win32")));
+#else
+  dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "platform")), v_ptrv(pyl_str_c(vm, "linux")));
+#endif
+  dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "maxsize")),
+           pyl_int(vm, (int64_t)9223372036854775807LL));
+  {
+    uint16_t bo = 1;
+    bool little = *(const uint8_t*)&bo == 1;  // 运行期检测（跨平台不硬编）
+    dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "byteorder")),
+             v_ptrv(pyl_str_c(vm, little ? "little" : "big")));
+  }
+  {
+    char exe[MAX_PATH];
+#ifdef _WIN32
+    DWORD n = GetModuleFileNameA(nullptr, exe, sizeof exe);
+#else
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+#endif
+    if (n > 0 && n < sizeof exe) {
+      dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "executable")),
+               v_ptrv(pyl_str_new(vm, exe, (uint32_t)n, false)));
+    } else {
+      dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "executable")),
+               v_ptrv(pyl_str_c(vm, "pylua")));
+    }
+  }
+  mod_fn(vm, sys, "getsizeof", sy_getsizeof);          // v0.12
+  mod_fn(vm, sys, "getdefaultencoding", sy_getdefaultencoding);  // v0.12
+  mod_fn(vm, sys, "_init_venv", sys_init_venv);        // v0.12：venv 消费端
+  {
+    // v0.12：prefix 三属性（无 venv 时 = exe 目录，CPython 安装目录近似）+ 自动探测
+    char exe[MAX_PATH];
+    std::string exe_dir = ".";
+#ifdef _WIN32
+    DWORD nn = GetModuleFileNameA(nullptr, exe, sizeof exe);
+    if (nn > 0 && nn < sizeof exe) {
+      std::string ep(exe, nn);
+      size_t sl = ep.find_last_of("/" "\\");
+      exe_dir = sl == std::string::npos ? "." : ep.substr(0, sl);
+    }
+#else
+    ssize_t nn = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (nn > 0) {
+      std::string ep(exe, nn);
+      size_t sl = ep.find_last_of('/');
+      exe_dir = sl == std::string::npos ? "." : ep.substr(0, sl);
+    }
+#endif
+    Str* dir_s = pyl_str_new(vm, exe_dir.data(), (uint32_t)exe_dir.size(), false);
+    dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "prefix")), v_ptrv(dir_s));
+    dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "base_prefix")), v_ptrv(dir_s));
+    dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "exec_prefix")), v_ptrv(dir_s));
+    const char* venv_env = getenv("PYLUAVENV");  // 显式指定 → 否则 exe 目录 pyvenv.cfg
+    if (venv_env && *venv_env)
+      init_venv_impl(vm, venv_env);
+    else
+      init_venv_impl(vm, exe_dir.c_str());  // 无 cfg 时 impl 内部静默返回
   }
 
   Module* os = new_module(vm, "os");
@@ -1395,6 +1684,14 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, os, "rename", os_rename);
   mod_fn(vm, os, "getpid", os_getpid);                     // v0.12 补全
   mod_fn(vm, os, "walk", os_walk);
+  mod_fn(vm, os, "chdir", os_chdir);       // v0.12
+  mod_fn(vm, os, "__os_stat", os_raw_stat);  // v0.12：底座（os.stat 形状层在 prelude）
+  mod_fn(vm, os, "utime", os_utime);       // v0.12
+  {  // v0.12：SEEK 常量（io 模块同款；f.seek whence 值）
+    dict_set(vm, os->globals, v_ptrv(pyl_str_c(vm, "SEEK_SET")), pyl_int(vm, 0));
+    dict_set(vm, os->globals, v_ptrv(pyl_str_c(vm, "SEEK_CUR")), pyl_int(vm, 1));
+    dict_set(vm, os->globals, v_ptrv(pyl_str_c(vm, "SEEK_END")), pyl_int(vm, 2));
+  }
   dict_set(vm, os->globals, v_ptrv(pyl_str_c(vm, "environ")), v_ptrv(make_environ(vm)));
 #ifdef _WIN32
   dict_set(vm, os->globals, v_ptrv(pyl_str_c(vm, "name")), v_ptrv(pyl_str_new(vm, "nt", 2, true)));

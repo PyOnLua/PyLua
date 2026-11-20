@@ -220,6 +220,7 @@ static void gc_trav_tuple(VM& vm, GCObject* o) {
 }
 static void gc_trav_proto(VM& vm, GCObject* o) {
   Proto* p = (Proto*)o;
+  if (p->annot) gc_mark_value(vm, v_ptrv(p->annot));  // v0.12 注解串
   if (p->name) gc_mark_value(vm, v_ptrv(p->name));
   if (p->source) gc_mark_value(vm, v_ptrv(p->source));
   if (p->module_name) gc_mark_value(vm, v_ptrv(p->module_name));
@@ -247,6 +248,8 @@ static void gc_trav_file(VM& vm, GCObject* o) {  // v0.11：文本 I/O 编码态
   File* f2 = (File*)o;
   if (f2->enc) gc_mark_value(vm, v_ptrv(f2->enc));
   if (f2->errs) gc_mark_value(vm, v_ptrv(f2->errs));
+  if (f2->name) gc_mark_value(vm, v_ptrv(f2->name));     // v0.12：.name/.mode 属性
+  if (f2->mode_s) gc_mark_value(vm, v_ptrv(f2->mode_s));
 }
 static void gc_trav_bound(VM& vm, GCObject* o) {
   Bound* b = (Bound*)o; gc_mark_value(vm, b->self); gc_mark_value(vm, b->func);
@@ -430,9 +433,9 @@ static void report_still_referenced(VM& vm, GCObject* victim) {
     if (hit && (o->marked & 3) != GC_WHITE0) {  // 活 holder（黑/灰）引用白 victim = 真漏标；死→死级联不报
       char tb[128];
       int tn = snprintf(tb, sizeof(tb),
-                        "[gc] LEAK-PATH: victim(tt=%u,o=%p) referenced by live tt=%u o=%p marked=%u\n",
-                        (unsigned)victim->tt, (void*)victim, (unsigned)o->tt, (void*)o,
-                        (unsigned)(o->marked & 3));
+          "[gc] LEAK-PATH: victim(tt=%u,o=%p) referenced by live tt=%u o=%p marked=%u\n",
+          (unsigned)victim->tt, (void*)victim, (unsigned)o->tt, (void*)o,
+          (unsigned)(o->marked & 3));
       if (tn > 0) _write(2, tb, (unsigned)tn);
     }
   }
@@ -652,7 +655,8 @@ static void major_atomic(VM& vm) {
 static void major_finish(VM& vm) {
   GC& g = vm.gc;
   g.phase = GCS_PAUSE;
-  g.rem_n = 0;  // REMEMBERED 位已随 sweep 幸存路径清除；条目对象可能已释放
+  g.rem_n = 0;   // 记忆集作废（major 已全量标记；条目对象可能已释放——双缓冲同清）
+  g.rem2_n = 0;
   g.young_bytes = 0;
   g.young_seen = 0;
   g.step_debt = 0;
@@ -697,22 +701,33 @@ void gc_minor(VM& vm) {
   g.in_minor = 1;
   g.gray_n = 0;
   gc_mark_roots(vm, true);
-  for (uint32_t i = 0; i < g.rem_n; i++)
-    traverse_obj(vm, g.remembered[i], false);
+  // TOUCHED 双缓冲（v0.12 P1 补丁，Lua touched1/touched2 同型）：t1=本轮新触碰、
+  // t2=上轮触碰。OLD 容器新写入的 SURVIVAL 子对象须连续两轮重扫（至其晋升 OLD），
+  // 单轮重扫会令其在 TOUCH 消费后的下一个 minor 裸奔——被误收（weakref r 悬空真因）
+  for (uint32_t i = 0; i < g.rem2_n; i++) {  // t2：第二轮重扫 → 回归 OLD
+    GCObject* h = g.remembered2[i];
+    traverse_obj(vm, h, false);
+    if ((h->marked & GC_AGE_MASK) == AGE_TOUCHED)
+      h->marked = (h->marked & ~GC_AGE_MASK) | AGE_OLD;
+  }
+  g.rem2_n = 0;  // t2 已消费——承接本轮 t1
+  for (uint32_t i = 0; i < g.rem_n; i++) {  // t1：第一轮重扫 → 转入 t2
+    GCObject* h = g.remembered[i];
+    traverse_obj(vm, h, false);
+    if (g.rem2_n == g.rem2_cap) {
+      g.rem2_cap = g.rem2_cap ? g.rem2_cap * 2 : 64;
+      g.remembered2 = (GCObject**)realloc(g.remembered2, g.rem2_cap * sizeof(GCObject*));
+    }
+    g.remembered2[g.rem2_n++] = h;
+  }
+  g.rem_n = 0;
   propagate_all(vm, true);
   gc_clear_weakrefs(vm, true);  // v0.12 weakref：幼年将死 referent 清空（sweep 前）
   sweep_young(vm);  // v0.12 P1：分区清扫（幸存 NEW→SURVIVAL→OLD；旧区免走）
   g.in_minor = 0;
-  // TOUCHED→OLD：本轮已重扫的记忆集对象回归老年代（新一轮触碰由 barrier 再登记）
-  for (uint32_t i = 0; i < g.rem_n; i++) {
-    GCObject* h = g.remembered[i];
-    if ((h->marked & GC_AGE_MASK) == AGE_TOUCHED)
-      h->marked = (h->marked & ~GC_AGE_MASK) | AGE_OLD;
-  }
 #ifdef PYL_VM_TRACE
   gc_debug_validate(vm);
 #endif
-  g.rem_n = 0;
   g.young_bytes = 0;
   g.young_seen = 0;
   g.minor_count++;

@@ -19,9 +19,13 @@ struct Parser {
   NodeArena& arena;
   ParseError err;
   std::string chunkname;
+  const char* annot_src = nullptr;  // v0.12：源码串（注解回切；null=子解析场景无注解）
+  uint32_t annot_src_len = 0;
 
-  Parser(VM& v, std::vector<Token> t, NodeArena& ar, const char* name)
-      : vm(v), toks(std::move(t)), arena(ar), chunkname(name ? name : "<string>") {}
+  Parser(VM& v, std::vector<Token> t, NodeArena& ar, const char* name,
+         const char* asrc = nullptr, uint32_t asrc_len = 0)
+      : vm(v), toks(std::move(t)), arena(ar), chunkname(name ? name : "<string>"),
+        annot_src(asrc), annot_src_len(asrc_len) {}  // v0.12：注解原文回切
 
   Token& cur() { return toks[p]; }
   Token& peek(int n = 1) { return toks[p + n < toks.size() ? p + n : toks.size() - 1]; }
@@ -370,11 +374,19 @@ struct Parser {
     n->str = cur().str;
     advance();
     if (!expect_op(P_LP, "'('")) return nullptr;
-    // 参数注解 a: int——解析后丢弃（v0.4 兼容：让带注解代码可跑；lambda 不支持，同 Python）
-    auto skip_annot = [&]() -> bool {
+    // 参数注解 a: int（v0.12：源码串形态保留——PEP 563 同型恒字符串不求值；
+    // 回切 [表达式首 token src_pos, 下一 token src_pos) 的源码原文）
+    struct AnnCap { Str* n; uint32_t s, e; };
+    std::vector<AnnCap> annot_caps;
+    auto cap_annot = [&](Str* pname) -> bool {
       if (at_op(P_COLON)) {
         advance();
-        return parse_expr() != nullptr;
+        uint32_t start = cur().src_pos;
+        if (!parse_expr()) return false;
+        uint32_t end = cur().kind == TK_EOF ? annot_src_len : cur().src_pos;
+        if (annot_src && end > start && end <= annot_src_len)
+          annot_caps.push_back({pname, start, end});
+        return true;
       }
       return true;
     };
@@ -395,7 +407,7 @@ struct Parser {
         pa->str = cur().str;
         pa->star = true;
         advance();
-        if (!skip_annot()) return nullptr;  // *args: tuple
+        if (!cap_annot(pa->str)) return nullptr;  // *args: tuple
         n->kids.push_back(pa);
         vararg_seen = true;
         kwonly_mode = true;  // *args 之后同样进入仅关键字区
@@ -409,7 +421,7 @@ struct Parser {
         pa->str = cur().str;
         pa->dstar = true;
         advance();
-        if (!skip_annot()) return nullptr;  // **kw: dict
+        if (!cap_annot(pa->str)) return nullptr;  // **kw: dict
         n->kids.push_back(pa);
         if (at_op(P_COMMA)) { advance(); continue; }
         break;
@@ -419,7 +431,7 @@ struct Parser {
       pa->str = cur().str;
       if (kwonly_mode) pa->op = 1;  // 仅关键字形参标记（codegen/绑定按此分流）
       advance();
-      if (!skip_annot()) return nullptr;  // a: int
+      if (!cap_annot(pa->str)) return nullptr;  // a: int
       if (at_op(P_ASSIGN)) {
         advance();
         pa->b = parse_expr();
@@ -436,7 +448,27 @@ struct Parser {
     if (!expect_op(P_RP, "')'")) return nullptr;
     if (at_op(P_ARROW)) {
       advance();
-      if (!parse_expr()) return nullptr;  // 返回注解忽略
+      uint32_t start = cur().src_pos;
+      if (!parse_expr()) return nullptr;
+      uint32_t end = cur().kind == TK_EOF ? annot_src_len : cur().src_pos;
+      if (annot_src && end > start && end <= annot_src_len)
+        annot_caps.push_back({pyl_str_c(vm, "return"), start, end});
+    }
+    // 拼装： 分隔的 namesrc 对（源码不会含 ，免转义；CPython __future__
+    // annotations 同为源码串——dict 序=定义序，位置参数可按序对应）
+    if (!annot_caps.empty() && annot_src) {
+      std::string ab;
+      for (const AnnCap& c : annot_caps) {
+        if (!ab.empty()) ab.push_back('');
+        ab.append(c.n->data, c.n->len);
+        ab.push_back('');
+        uint32_t e = c.e;
+        while (e > c.s && (annot_src[e-1] == ' ' || annot_src[e-1] == '\t' ||
+                           annot_src[e-1] == '\n' || annot_src[e-1] == '\r'))
+          e--;  // 去尾随空白（终点=下一 token 起点，含 token 间隙）
+        ab.append(annot_src + c.s, e - c.s);
+      }
+      n->annot = pyl_str_new(vm, ab.data(), (uint32_t)ab.size(), false);
     }
     Node* blk = parse_block();
     if (!blk) return nullptr;

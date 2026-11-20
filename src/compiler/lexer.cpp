@@ -147,6 +147,7 @@ std::vector<Token> Lexer::run() {
     Token t{};
     t.line = line;
     t.col = tok_col();  // token 起始列（诊断）
+    t.src_pos = pos;    // v0.12：注解源码回切
     // 字符串前缀（r/f/rf/fr/b/rb/br）
     bool raw = false, fstr = false, byts = false;
     if ((c == 'r' || c == 'f' || c == 'b' || c == 'R' || c == 'F' || c == 'B') &&
@@ -363,6 +364,15 @@ bool Lexer::lex_string(Token& t, bool raw, bool fstr, bool byts) {
       case 'b': buf.push_back('\b'); break;
       case 'f': buf.push_back('\f'); break;
       case 'v': buf.push_back('\v'); break;
+      case 'z': {  // v0.12 续行转义（Lua \z 同型）：跳过其后全部空白（含换行——长串排版糖）
+        int c2 = peekc();
+        while (c2 == ' ' || c2 == '\t' || c2 == '\r' || c2 == '\n') {
+          if (c2 == '\n') line++;
+          pos++;
+          c2 = peekc();
+        }
+        break;
+      }
       case '\n': line++; break;
       case 'x': {
         int h1 = hexval(getc_()), h2 = hexval(getc_());

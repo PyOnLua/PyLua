@@ -4,6 +4,25 @@
 
 #include "../pyl.h"
 #include <vector>
+#ifdef _WIN32
+#include <fcntl.h>      // v0.12：open('x') 的 O_CREAT|O_EXCL 独占创建
+#include <io.h>
+#include <sys/stat.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#define _open open
+#define _fdopen(fd, m) fdopen(fd, m)
+#define _O_CREAT O_CREAT
+#define _O_EXCL O_EXCL
+#define _O_RDWR O_RDWR
+#define _O_WRONLY O_WRONLY
+#define _O_BINARY 0
+#define _O_TEXT 0
+#define _S_IREAD S_IRUSR
+#define _S_IWRITE S_IWUSR
+#endif
 
 namespace pyl {
 
@@ -46,21 +65,36 @@ static Value n_print(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Str* sep = pyl_str_new(vm, " ", 1, true);
   Str* end = pyl_str_new(vm, "\n", 1, true);
   FILE* out = vm.out;  // v0.12：file= 可选（sys.stdout/stderr 或普通文件对象）
+  File* outf = nullptr;  // v0.12：编码态文件——print 曾直写 UTF-8 字节绕过 enc（存量修复）
+  bool flush = false;    // v0.12：flush kw（默认 False 行为不变）
   if (kw) {
     Value v;
     if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "sep")), &v) && v_is_ptr(v) && v_ptr(v)->tt == T_STR) sep = (Str*)v_ptr(v);
     if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "end")), &v) && v_is_ptr(v) && v_ptr(v)->tt == T_STR) end = (Str*)v_ptr(v);
     if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "file")), &v)) {
-      if (v_is_ptr(v) && v_ptr(v)->tt == T_FILE) out = file_stream(vm, (File*)v_ptr(v));
+      if (v_is_ptr(v) && v_ptr(v)->tt == T_FILE) {
+        outf = (File*)v_ptr(v);
+        out = file_stream(vm, outf);
+      }
       else if (!v_is_none(v)) pyl_error(vm, EXC_TYPE, "file must be a file object");
     }
+    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "flush")), &v)) flush = pyl_truthy(vm, v);
   }
+  auto put = [&](Str* s) {  // enc==null（含 sys 流）快路径与旧行为逐字节一致
+    if (outf && outf->enc) {
+      Bytes* b = pyl_codec_encode(vm, s, outf->enc, outf->errs);
+      fwrite(b->data, 1, b->len, out);
+    } else {
+      fwrite(s->data, 1, s->len, out);
+    }
+  };
   for (int i = 0; i < nargs; i++) {
-    if (i) fwrite(sep->data, 1, sep->len, out);
+    if (i) put(sep);
     Str* s = pyl_strvalue(vm, ARG(i));
-    fwrite(s->data, 1, s->len, out);
+    put(s);
   }
-  fwrite(end->data, 1, end->len, out);
+  put(end);
+  if (flush) fflush(out);
   return VAL_NONE;
 }
 
@@ -1126,27 +1160,31 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   char mode_c[8] = "r";
   Str* enc_name = nullptr;   // v0.11：非 UTF-8 文本 I/O 编码态（nullptr = 透明快路径）
   Str* errs_name = nullptr;
+  Str* mode_s = pyl_str_c(vm, "r");  // v0.12：.mode 属性（用户原始串）
   if (nargs >= 2) {
     if (!(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_STR))
       pyl_error(vm, EXC_TYPE, "open() mode must be str");
     Str* m = (Str*)v_ptr(ARG(1));
-    int has_r = 0, has_w = 0, has_a = 0, has_plus = 0, has_b = 0;
+    mode_s = m;
+    int has_r = 0, has_w = 0, has_a = 0, has_x = 0, has_plus = 0, has_b = 0;
     for (uint32_t i = 0; i < m->len; i++) {
       switch (m->data[i]) {
         case 'r': has_r = 1; break;
         case 'w': has_w = 1; break;
         case 'a': has_a = 1; break;
+        case 'x': has_x = 1; break;  // v0.12：独占创建（CRT "wx" 扩展；存在则失败）
         case '+': has_plus = 1; break;
         case 'b': case 't': has_b |= (m->data[i] == 'b'); break;
         default: pyl_error(vm, EXC_VALUE, "invalid mode: '%c'", m->data[i]);
       }
     }
-    if (has_r + has_w + has_a != 1)
+    if (has_r + has_w + has_a + has_x != 1)
       pyl_error(vm, EXC_VALUE, "must have exactly one of create/read/write/append mode");
     char* p = mode_c;
-    *p++ = has_r ? 'r' : has_w ? 'w' : 'a';
+    *p++ = has_r ? 'r' : (has_w || has_x) ? 'w' : 'a';
     if (has_b) *p++ = 'b';
     if (has_plus) *p++ = '+';
+    if (has_x) *p++ = 'x';  // C11 fopen 扩展：独占创建（MSVC/glibc 均支持）
     *p = 0;
   }
   if (kw) {  // encoding/errors（v0.11 多编码：任意 pyl_codec 支持名；utf-8/None 保持透明快路径）
@@ -1169,14 +1207,50 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       if (v_is_ptr(enc) && v_ptr(enc)->tt == T_STR) errs_name = (Str*)v_ptr(enc);
       else if (!v_is_none(enc)) pyl_error(vm, EXC_TYPE, "open() errors must be str or None");
     }
+    // v0.12：兼容参数收下（行为差异见已知问题.md）——buffering（CRT 缓冲，忽略）；
+    // newline（CRT 文本模式已归一 CRLF→LF，值校验后忽略）；closefd（路径形态恒 True，
+    // False 与 CPython 同报错）；opener 不支持（给了 TypeError）
+    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "buffering")), &enc)) {
+      if (!v_is_none(enc) && !v_is_int(enc) && !v_is_ptr(enc))
+        pyl_error(vm, EXC_TYPE, "buffering must be int or None");
+    }
+    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "newline")), &enc)) {
+      if (!(v_is_none(enc) || (v_is_ptr(enc) && v_ptr(enc)->tt == T_STR)))
+        pyl_error(vm, EXC_TYPE, "newline must be str or None");
+      else if (v_is_ptr(enc) && v_ptr(enc)->tt == T_STR) {
+        Str* nl = (Str*)v_ptr(enc);
+        if (!(str_eq(nl, pyl_str_c(vm, "")) || str_eq(nl, pyl_str_c(vm, "\n")) ||
+              str_eq(nl, pyl_str_c(vm, "\r")) || str_eq(nl, pyl_str_c(vm, "\r\n"))))
+          pyl_error(vm, EXC_VALUE, "illegal newline value: %.*s", (int)nl->len, nl->data);
+      }
+    }
+    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "closefd")), &enc)) {
+      if (enc == VAL_FALSE)
+        pyl_error(vm, EXC_VALUE, "can't use a file path and closefd=False");
+    }
+    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "opener")), &enc) && !v_is_none(enc))
+      pyl_error(vm, EXC_TYPE, "opener is not supported");
   }
-  FILE* fp = fopen(path->data, mode_c);
+  FILE* fp;
+  if (strchr(mode_c, 'x')) {  // v0.12 'x'：O_CREAT|O_EXCL 原子独占（msvcrt 对 "wbx"
+    // 位置敏感不可靠）→ _open + fdopen；存在 → IOError（CPython FileExistsError 族）
+    bool xplus = strchr(mode_c, '+') != nullptr;
+    bool xbin = strchr(mode_c, 'b') != nullptr;
+    int ofl = _O_CREAT | _O_EXCL | (xplus ? _O_RDWR : _O_WRONLY) |
+              (xbin ? _O_BINARY : _O_TEXT);
+    int fd = _open(path->data, ofl, _S_IREAD | _S_IWRITE);
+    if (fd < 0)
+      pyl_error(vm, EXC_IO, "cannot open '%s' (mode '%s'): file exists", path->data, mode_c);
+    fp = _fdopen(fd, xbin ? (xplus ? "w+b" : "wb") : (xplus ? "w+" : "w"));
+  } else {
+    fp = fopen(path->data, mode_c);
+  }
   if (!fp)
     pyl_error(vm, EXC_IO, "cannot open '%s' (mode '%s')", path->data, mode_c);
   bool writable = strchr(mode_c, 'w') != nullptr || strchr(mode_c, 'a') != nullptr ||
                   strchr(mode_c, '+') != nullptr;
   bool binary = strchr(mode_c, 'b') != nullptr;
-  return v_ptrv(pyl_new_file(vm, fp, writable, binary, enc_name, errs_name));
+  return v_ptrv(pyl_new_file(vm, fp, writable, binary, enc_name, errs_name, path, mode_s));
 }
 
 // ---------------- 注册 ----------------
@@ -1360,6 +1434,7 @@ void vm_destroy(VM* vm) {
   free(vm->strtab);
   free(vm->gc.gray);
   free(vm->gc.remembered);
+  free(vm->gc.remembered2);  // v0.12 P1 补丁：TOUCHED t2 双缓冲
   free(vm->gc.co_roots);  // v0.12 P1-4：协程根链
   free(vm->gc.finals);    // v0.12 P4：__del__ 终结队列（VM 销毁不执行终结器）
   free(vm->diag_cache_buf);  // 诊断回显缓存（malloc 缓冲）

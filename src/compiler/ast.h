@@ -80,7 +80,8 @@ struct Node {
                                      // 生成器+下游崩溃，v0.11 修复）
   bool paren_tuple = false;  // 显式括号 tuple（单元素 (x,)）；NK_Comp 上复用为 dict comp 标志
   bool setlike = false;      // NK_Comp：集合推导式标志
-  bool async_fn = false;     // NK_Def：async def（v0.8——协程函数，调用产 coroutine；await 语法仅其体内合法）
+  bool async_fn = false;     // NK_Def：async def
+  Str* annot = nullptr;      // NK_Def（v0.12）：注解源码串（ 分隔 name/src 对，含 return）（v0.8——协程函数，调用产 coroutine；await 语法仅其体内合法）
 };
 
 struct NodeArena {

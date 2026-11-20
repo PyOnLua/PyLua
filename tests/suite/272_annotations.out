@@ -1,0 +1,6 @@
+{'a': 'int', 'b': 'str', 'args': 'tuple', 'kw': 'dict', 'return': 'List[int]'}
+int List[int]
+f
+{} g
+{'q': 'SomeCustom'}
+True 5

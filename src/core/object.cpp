@@ -160,7 +160,8 @@ bool set_has(VM& vm, Set* s, Value v) {
   Value out;
   return dict_get(vm, s->items, v, &out);
 }
-File* pyl_new_file(VM& vm, FILE* fp, bool writable, bool binary, Str* enc, Str* errs) {
+File* pyl_new_file(VM& vm, FILE* fp, bool writable, bool binary, Str* enc, Str* errs,
+                   Str* name, Str* mode_s) {
   File* f = (File*)gc_alloc(vm, T_FILE, sizeof(File));
   f->fp = fp;
   f->writable = writable ? 1 : 0;
@@ -169,14 +170,18 @@ File* pyl_new_file(VM& vm, FILE* fp, bool writable, bool binary, Str* enc, Str* 
   f->enc = enc;    // v0.11：非 UTF-8 文本 I/O（读经 pyl_codec_decode / 写经 encode）
   f->errs = errs;  // GC 引用（gc.cpp mark T_FILE 挂根）
   f->std = 0;      // v0.12：open() 恒普通流（1/2 = sys.stdout/stderr 专用）
+  f->name = name;    // v0.12：.name/.mode 属性（trav 同步挂根）
+  f->mode_s = mode_s;
   return f;
 }
 
 // v0.12：std 流解析——stdout/stderr 对象 fp 恒 nullptr，实流运行时取 vm.out/errout
-//（suite 捕获把两流重指 tmpfile，静态 FILE* 会失联）；普通文件返回 f->fp
+//（suite 捕获把两流重指 tmpfile，静态 FILE* 会失联）；stdin（std=3）取 vm.in
+//（null=真 stdin）；普通文件返回 f->fp
 FILE* file_stream(VM& vm, File* f) {
   if (f->std == 1) return vm.out;
   if (f->std == 2) return vm.errout;
+  if (f->std == 3) return vm.in ? vm.in : stdin;
   return f->fp;
 }
 
@@ -221,11 +226,11 @@ static bool enc_utf_xm(Str* e) {  // utf-16/utf-32 家族（归一小写比对�
   return strncmp(buf, "utf-16", 6) == 0 || strncmp(buf, "utf-32", 6) == 0;
 }
 Value file_readline_value(VM& vm, File* f) {
-  if (f->closed || !f->fp) return VAL_UNDEF;
+  if (f->closed || !file_stream(vm, f)) return VAL_UNDEF;  // v0.12：std=3 stdin 经 file_stream
   StrBuf sb;
   sb.init();
   int c;
-  while ((c = fgetc(f->fp)) != EOF) {
+  while ((c = fgetc(file_stream(vm, f))) != EOF) {
     sb.putc1(vm, (char)c);
     if (c == '\n') break;
   }
@@ -1244,6 +1249,45 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
 #endif
       pyl_error(vm, EXC_ATTRIBUTE, "'%s' object has no attribute '%s'",
                 pyl_type_name(vm, obj), name->data);
+    }
+    if (o->tt == T_FUNCTION) {  // v0.12：函数属性（__name__/__annotations__——未命中回落）
+      Function* f = (Function*)o;
+      if (f->p->name && str_eq(name, pyl_str_c(vm, "__name__")))
+        return v_ptrv(f->p->name);
+      if (str_eq(name, pyl_str_c(vm, "__annotations__"))) {
+        Dict* d = pyl_new_dict(vm);
+        Str* a = f->p->annot;  //  分隔 name/src 对（源码串形态——PEP 563 同型）
+        if (a) {
+          uint32_t i = 0;
+          while (i < a->len) {
+            uint32_t j = i;
+            while (j < a->len && a->data[j] != '') j++;
+            Str* kv = pyl_str_new(vm, a->data + i, j - i, true);
+            i = j + 1 <= a->len ? j + 1 : a->len;
+            j = i;
+            while (j < a->len && a->data[j] != '') j++;
+            Str* vv = pyl_str_new(vm, a->data + i, j - i, false);
+            i = j + 1 <= a->len ? j + 1 : a->len;
+            dict_set(vm, d, v_ptrv(kv), v_ptrv(vv));
+          }
+        }
+        return v_ptrv(d);  // 无注解=空 dict（CPython 同）；每次新建（低频访问）
+      }
+    }
+    if (o->tt == T_FILE) {  // v0.12：IOBase 数据属性（未命中回落方法表——属性名非方法名）
+      File* f = (File*)o;
+      if (str_eq(name, pyl_str_c(vm, "closed")))
+        return f->closed ? VAL_TRUE : VAL_FALSE;
+      if (str_eq(name, pyl_str_c(vm, "name")))
+        return f->name ? v_ptrv(f->name) : VAL_NONE;
+      if (str_eq(name, pyl_str_c(vm, "mode")))
+        return f->mode_s ? v_ptrv(f->mode_s) : VAL_NONE;
+      if (str_eq(name, pyl_str_c(vm, "encoding")))  // 文本恒 UTF-8（语言不变量）；binary None
+        return (!f->binary && !f->enc) ? v_ptrv(pyl_str_c(vm, "utf-8"))
+               : f->enc ? v_ptrv(f->enc) : VAL_NONE;
+      if (str_eq(name, pyl_str_c(vm, "errors")))  // null = 默认 strict（v0.11 语义）；binary 无 errors（CPython 同）
+        return f->errs ? v_ptrv(f->errs)
+               : (f->binary ? VAL_NONE : v_ptrv(pyl_str_c(vm, "strict")));
     }
     if (o->tt == T_RANGE) {  // v0.11：CPython 数据属性（兼 serialize R 标记取数路径）
       Range* r = (Range*)o;

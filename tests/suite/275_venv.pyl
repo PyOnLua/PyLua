@@ -1,0 +1,36 @@
+import sys, os
+os.mkdir('_vt')
+os.mkdir('_vt/Lib')
+os.mkdir('_vt/Lib/site-packages')
+fp = open('_vt/Lib/site-packages/vtmod.pyl', 'w')
+fp.write('VM = 7\n')
+fp.close()
+fp = open('_vt/pyvenv.cfg', 'w')
+fp.write('home = _vt_base\ninclude-system-site-packages = false\n')
+fp.close()
+os.mkdir('_vt_base')
+os.mkdir('_vt_base/Lib')
+os.mkdir('_vt_base/Lib/site-packages')
+fp = open('_vt_base/Lib/site-packages/bmod.pyl', 'w')
+fp.write('BM = 9\n')
+fp.close()
+sys._init_venv('_vt')
+print(sys.prefix.endswith('_vt'))
+import vtmod
+print('venv mod:', vtmod.VM)
+try:
+    import bmod
+    print('unexpected: base visible')
+except ImportError:
+    print('base isolated')
+fp = open('_vt/pyvenv.cfg', 'w')
+fp.write('home = _vt_base\ninclude-system-site-packages = true\n')
+fp.close()
+sys._init_venv('_vt')
+import bmod
+print('base visible:', bmod.BM)
+for p in ('_vt/Lib/site-packages/vtmod.pyl', '_vt/pyvenv.cfg', '_vt_base/Lib/site-packages/bmod.pyl'):
+    os.remove(p)
+for d in ('_vt/Lib/site-packages', '_vt/Lib', '_vt', '_vt_base/Lib/site-packages', '_vt_base/Lib', '_vt_base'):
+    os.rmdir(d)
+print('venv-ok')

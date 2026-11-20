@@ -1,0 +1,51 @@
+# TCO（v0.12）：return f(...) 语言级尾调用保证——深递归/互递归/方法递归 O(1) 栈
+def count(n, acc):
+    if n == 0:
+        return acc
+    return count(n - 1, acc + n)
+print(count(10000, 0))
+def even(n):
+    if n == 0:
+        return True
+    return odd(n - 1)
+def odd(n):
+    if n == 0:
+        return False
+    return even(n - 1)
+print(even(10001), odd(10001))
+class Machine:
+    def __init__(self):
+        self.n = 8000
+        self.s = 0
+    def step(self):
+        if self.n == 0:
+            return self.s
+        self.n -= 1
+        self.s += self.n
+        return self.step()
+print(Machine().step())
+def wrap(n):
+    try:
+        return plain(n)
+    except:
+        return -1
+def plain(n):
+    if n == 0:
+        return 42
+    return plain(n - 1)
+print(wrap(10))
+def kwtail(n, k):
+    if n == 0:
+        return k
+    return kwtail(n - 1, k=k + n)
+print(kwtail(5000, 0))
+def gtail(n):
+    if n == 0:
+        return agen()
+    return gtail(n - 1)
+def agen():
+    yield 1
+    yield 2
+g = gtail(3000)
+print(next(g), next(g))
+print('tco-ok')

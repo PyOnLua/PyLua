@@ -1,0 +1,26 @@
+ab
+cd 0
+'ab\n'
+'cd'
+ab
+cdXY
+aQ
+cdXY 2
+'\nc'
+4
+'dXY'
+''
+7
+aQ
+
+['1\n', '2\n']
+b'x\n'
+b'x\nz'
+b'z'
+b'x\n' 3
+True True True
+caught
+True
+caught
+0 1 2
+True

@@ -28,6 +28,7 @@ static const char* opnames[OP_COUNT] = {
   "SETKWDEF",
   "ISNONE",
   "TRYGETFIELD","TRYGETTABLE",
+  "TAILCALL",
 };
 const char* op_name(Op op) { return op < OP_COUNT ? opnames[op] : "?"; }
 
@@ -1181,6 +1182,7 @@ enter_loop:;
     &&L_SETKWDEF,
     &&L_ISNONE,
     &&L_TRYGETFIELD, &&L_TRYGETTABLE,
+    &&L_TAILCALL,
   };
 #endif
 
@@ -1625,6 +1627,88 @@ enter_loop:;
       }
       gc_check(vm);
       VM_BREAK();
+    }
+    VM_CASE(TAILCALL) {  // v0.12 语言级 TCO：return f(...) 帧复用不压 CallInfo（Lua 同型）
+      uint32_t fi = (uint32_t)(base - vm.co->stack) + i_a(inst);
+      Value fv = vm.co->stack[fi];
+      chk_def(vm, fv);
+      uint32_t nargs = (uint32_t)i_b(inst) - 1;
+      Dict* kw = nullptr;
+      if (i_c(inst) != 0 && R(i_c(inst) - 1) != VAL_NONE) kw = (Dict*)v_ptr(R(i_c(inst) - 1));
+      Coroutine* co = vm.co;
+      // bound 解包（self 方法递归——状态机主流形态；上限 4 跳防病态链）
+      for (int gd = 0; gd < 4 && v_is_ptr(fv) && v_ptr(fv)->tt == T_BOUND; gd++) {
+        Bound* b = (Bound*)v_ptr(fv);
+        stack_grow(vm, co, fi + nargs + 3 + 64);
+        memmove(co->stack + fi + 2, co->stack + fi + 1, nargs * sizeof(Value));
+        co->stack[fi + 1] = b->self;
+        co->stack[fi] = b->func;
+        fv = b->func;
+        nargs += 1;
+      }
+      if (!v_is_ptr(fv))
+        pyl_error(vm, EXC_TYPE, "'%s' object is not callable", pyl_type_name(vm, fv));
+      GCObject* fo = v_ptr(fv);
+      if (fo->tt == T_NATIVE) {  // native：原地调用，结果落 [fi]——下条 RETURN 收尾
+        stack_grow(vm, co, fi + nargs + 2 + 64);
+        stack_raise_top(co, fi + nargs + 2, fi + 1 + nargs);  // +2 暂存槽清残留（同 precall）
+        co->stack[fi] = ((Native*)fo)->fn(vm, fi + 1, (int)nargs, kw);
+        gc_check(vm);
+        VM_BREAK();
+      }
+      if (fo->tt == T_FUNCTION && !((((Function*)fo)->p->flags) & PF_GENERATOR)) {
+        Function* fn = (Function*)fo;
+        Proto* p = fn->p;
+        close_upvals_from(vm, base);  // 旧帧开放 upvalue 关闭（RETURN 同款）
+        {
+          uint32_t base_off = (uint32_t)(base - co->stack);
+          // Lua luaD_pretailcall 同型：func+args 下移回本帧 func 槽——否则被调者的
+          // callee 寄存器逐层上爬（每层 +A 槽），深递归线性耗栈，TCO 失效
+          uint32_t caller_fi = base_off - 1;
+          uint32_t old_end = fi + 1 + nargs;  // 旧调用区末（callee+args）
+          memmove(co->stack + caller_fi, co->stack + fi, (size_t)(1 + nargs) * sizeof(Value));
+          uint32_t new_end = caller_fi + 1 + nargs;
+          for (uint32_t i = base_off; i < old_end; i++)
+            if (i >= new_end) co->stack[i] = VAL_NONE;  // 旧活动区残槽清（槽死亡契约）
+          fi = caller_fi;
+        }
+        stack_grow(vm, co, fi + 1 + p->maxstack);
+        // 帧复用：CallInfo 不增（深递归 O(1)）；entry_top 保持外层基准（RETURN 收缩语义不变）
+        ci->proto = p;
+        ci->base = co->stack + fi + 1;
+        ci->saved_pc = p->code;
+        ci->frame_top = fi + 1 + p->maxstack;
+        stack_raise_top(co, ci->frame_top, fi + 1 + nargs);  // P0 抬升契约清窗
+        bind_args(vm, fi, fn, nargs, kw);
+        proto = p;
+        base = ci->base;
+        pc = p->code;
+        ci = vm.co->ci;  // SYNC 展开式（同 CALL_LIST）
+        gc_check(vm);  // 安全点（原 CALL 尾同款）
+        continue;
+      }
+      // 生成器（建协程即返回）与构造/__call__/wrapper 等罕见形态：C 层完整调用
+      //（生成器无栈深问题；罕见路径不做 TCO，正确性优先）
+      {
+        Value r;
+        if (fo->tt == T_FUNCTION) {  // 生成器：同 precall 生成器分支（kw 暂驻协程栈）
+          List* la = pyl_new_list(vm);
+          for (uint32_t i = 0; i < nargs; i++) list_push(vm, la, co->stack[fi + 1 + i]);
+          Coroutine* g = pyl_new_coroutine(vm, fv, la);
+          if (kw) {
+            stack_grow(vm, g, la->size + 3);
+            for (uint32_t i = 0; i <= la->size; i++) g->stack[i] = VAL_NONE;
+            g->stack[1 + la->size] = v_ptrv(kw);
+            stack_raise_top(g, 2 + la->size, 2 + la->size);
+          }
+          r = v_ptrv(g);
+        } else {
+          r = pyl_call_kw(vm, fv, co->stack + fi + 1, nargs, kw);
+        }
+        co->stack[fi] = r;
+        gc_check(vm);
+        VM_BREAK();  // 下条 RETURN 收尾
+      }
     }
     VM_CASE(RETURN) {
       Value result = R(i_a(inst));
