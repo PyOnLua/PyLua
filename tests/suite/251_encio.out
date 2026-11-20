@@ -1,0 +1,18 @@
+True
+a中文b
+
+['a中文b\n', 'c行d\n']
+中文16
+d6d0cec4
+中文
+a4a4a4e5
+中文
+中�
+{'k': 1}
+{'k': '文'}
+{'k': True}
+中
+d6d0cec4
+gbk ('中文', 4)
+True
+LookupError

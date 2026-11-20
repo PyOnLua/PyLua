@@ -55,7 +55,8 @@ print(b'\xff\xfe'.hex())
 print(bytearray(b'123')[0:2], type(bytearray(b'x')[0:1]).__name__, max(b'az'), sum(b'az'), sorted(b'cab'))
 # 字面量边界：raw 前缀 / 转义 / 隐式拼接 / 空
 print(rb'a\nb', b'a\tb\x41', b'x' b'y', b'', len(rb'\x41'))
-# serialize 往返（hex 承载）
+# serialize 往返（hex 承载；v0.11 起 bytearray 保真还原 bytearray——原 v0.10 还原为 bytes；
+# 值比较经跨族 eq 自洽，type 名为新口径）
 import serialize
 payload = {'name': b'\x01\x02', 'tags': [b'a', bytearray(b'b')], 'n': 7}
 r = serialize.loads(serialize.dumps(payload), {})

@@ -1045,6 +1045,8 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     pyl_error(vm, EXC_TYPE, "open() expects file path str");
   Str* path = (Str*)v_ptr(ARG(0));
   char mode_c[8] = "r";
+  Str* enc_name = nullptr;   // v0.11：非 UTF-8 文本 I/O 编码态（nullptr = 透明快路径）
+  Str* errs_name = nullptr;
   if (nargs >= 2) {
     if (!(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_STR))
       pyl_error(vm, EXC_TYPE, "open() mode must be str");
@@ -1068,13 +1070,25 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     if (has_plus) *p++ = '+';
     *p = 0;
   }
-  if (kw) {  // encoding 仅接受 utf-8/None（字节透明，UTF-8 即默认）
+  if (kw) {  // encoding/errors（v0.11 多编码：任意 pyl_codec 支持名；utf-8/None 保持透明快路径）
     Value enc;
-    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "encoding")), &enc) &&
-        v_is_ptr(enc) && v_ptr(enc)->tt == T_STR) {
-      Str* e = (Str*)v_ptr(enc);
-      if (!(str_eq(e, pyl_str_c(vm, "utf-8")) || str_eq(e, pyl_str_c(vm, "utf8"))))
-        pyl_error(vm, EXC_VALUE, "only 'utf-8' encoding is supported");
+    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "encoding")), &enc)) {
+      if (v_is_ptr(enc) && v_ptr(enc)->tt == T_STR) {
+        Str* e = (Str*)v_ptr(enc);
+        if (str_eq(e, pyl_str_c(vm, "utf-8")) || str_eq(e, pyl_str_c(vm, "utf8"))) {
+          enc_name = nullptr;
+        } else {
+          if (strchr(mode_c, 'b'))
+            pyl_error(vm, EXC_VALUE, "binary mode doesn't take an 'encoding' argument");
+          enc_name = e;
+        }
+      } else if (!v_is_none(enc)) {
+        pyl_error(vm, EXC_TYPE, "open() encoding must be str or None");
+      }
+    }
+    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "errors")), &enc)) {
+      if (v_is_ptr(enc) && v_ptr(enc)->tt == T_STR) errs_name = (Str*)v_ptr(enc);
+      else if (!v_is_none(enc)) pyl_error(vm, EXC_TYPE, "open() errors must be str or None");
     }
   }
   FILE* fp = fopen(path->data, mode_c);
@@ -1083,7 +1097,7 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   bool writable = strchr(mode_c, 'w') != nullptr || strchr(mode_c, 'a') != nullptr ||
                   strchr(mode_c, '+') != nullptr;
   bool binary = strchr(mode_c, 'b') != nullptr;
-  return v_ptrv(pyl_new_file(vm, fp, writable, binary));
+  return v_ptrv(pyl_new_file(vm, fp, writable, binary, enc_name, errs_name));
 }
 
 // ---------------- 注册 ----------------

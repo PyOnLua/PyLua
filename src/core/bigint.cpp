@@ -103,7 +103,12 @@ BigInt* usub(VM& vm, const BigInt* a, const BigInt* b) {
   return r;
 }
 
-BigInt* umul(VM& vm, const BigInt* a, const BigInt* b) {
+// ---- 乘法（v0.11 #19：Karatsuba 分治 + 教科书基线）----
+constexpr uint32_t KARA_CUT = 24;  // 阈值（肢）：低于此教科书更快；bench 实测标定
+
+static BigInt* umul_kara(VM& vm, const BigInt* a, const BigInt* b);
+
+BigInt* umul_base(VM& vm, const BigInt* a, const BigInt* b) {  // O(n²) 教科书
   BigInt* r = bi_alloc(vm, a->len + b->len, false);
   memset(r->limbs, 0, (size_t)(a->len + b->len) * sizeof(uint32_t));  // gc_alloc 不清零（契约）
   for (uint32_t i = 0; i < a->len; i++) {
@@ -125,6 +130,65 @@ BigInt* umul(VM& vm, const BigInt* a, const BigInt* b) {
   }
   bi_trim(r);
   return r;
+}
+
+// x[lo..hi) 肢切片 → 新 BigInt（trim 规范；len 0 即零）
+static BigInt* limb_slice(VM& vm, const BigInt* x, uint32_t lo, uint32_t hi) {
+  if (lo >= hi) return bi_alloc(vm, 0, false);
+  BigInt* r = bi_alloc(vm, hi - lo, false);
+  memcpy(r->limbs, x->limbs + lo, (size_t)(hi - lo) * sizeof(uint32_t));
+  bi_trim(r);
+  return r;
+}
+// r[off..] += x（进位传播；调用方保证 off+x->len < r->len 且留余量——
+// 逐段累加的总和恒 < B^r->len，进位链数学上不越界）
+static void add_into(BigInt* r, uint32_t off, const BigInt* x) {
+  uint32_t carry = 0, i = 0;
+  for (; i < x->len; i++) {
+    uint32_t s = r->limbs[off + i] + x->limbs[i] + carry;
+    carry = s >= BI_BASE;
+    r->limbs[off + i] = carry ? s - BI_BASE : s;
+  }
+  for (; carry; i++) {
+    uint32_t s = r->limbs[off + i] + 1;
+    carry = s >= BI_BASE;
+    r->limbs[off + i] = carry ? s - BI_BASE : s;
+  }
+}
+
+// Karatsuba：z = z2·B²ᵐ + (z1−z2−z0)·Bᵐ + z0，三递归半乘。
+// z1−z0−z2 = al·bh + ah·bl ≥ 0（数学恒非负 → 两次无符号 usub 安全，无有符号中间量）
+static BigInt* umul_kara(VM& vm, const BigInt* a, const BigInt* b) {
+  if (a->len < KARA_CUT || b->len < KARA_CUT) return umul_base(vm, a, b);
+  uint32_t m = (a->len > b->len ? a->len : b->len) / 2;
+  BigInt* al = limb_slice(vm, a, 0, m < a->len ? m : a->len);
+  BigInt* ah = limb_slice(vm, a, m < a->len ? m : a->len, a->len);
+  BigInt* bl = limb_slice(vm, b, 0, m < b->len ? m : b->len);
+  BigInt* bh = limb_slice(vm, b, m < b->len ? m : b->len, b->len);
+  BigInt* z0 = umul_kara(vm, al, bl);
+  BigInt* z2 = umul_kara(vm, ah, bh);
+  BigInt* z1 = umul_kara(vm, uadd(vm, al, ah), uadd(vm, bl, bh));
+  z1 = usub(vm, z1, z0);
+  z1 = usub(vm, z1, z2);
+  BigInt* r = bi_alloc(vm, a->len + b->len, false);
+  memset(r->limbs, 0, (size_t)(a->len + b->len) * sizeof(uint32_t));
+  add_into(r, 0, z0);
+  add_into(r, m, z1);
+  add_into(r, 2 * m, z2);
+  bi_trim(r);
+  return r;
+}
+
+BigInt* umul(VM& vm, const BigInt* a, const BigInt* b) {
+  if (a->len >= KARA_CUT && b->len >= KARA_CUT) {
+    // GC 防护：递归多次 bi_alloc，而调用方（OP_POW 重复平方的 sq/result 等）
+    // 是裸局部（不在 VM 栈、GC 不可见）→ 整体 freeze（分配照常、仅不回收）
+    vm.gc.freeze++;
+    BigInt* r = umul_kara(vm, a, b);
+    vm.gc.freeze--;
+    return r;
+  }
+  return umul_base(vm, a, b);
 }
 
 // 幅度 × 小整数（m < 10^9）。keep_extra：为除法规范化保留顶肢（不 trim，

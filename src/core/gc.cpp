@@ -149,6 +149,12 @@ static void traverse_obj(VM& vm, GCObject* o, bool minor_skip_old) {
       break;
     }
     case T_NATIVE: gc_mark_value(vm, v_ptrv(((Native*)o)->name)); break;
+    case T_FILE: {  // v0.11：文本 I/O 编码态挂根（enc/errs 可为 nullptr）
+      File* f2 = (File*)o;
+      if (f2->enc) gc_mark_value(vm, v_ptrv(f2->enc));
+      if (f2->errs) gc_mark_value(vm, v_ptrv(f2->errs));
+      break;
+    }
     case T_BOUND: {
       Bound* b = (Bound*)o; gc_mark_value(vm, b->self); gc_mark_value(vm, b->func); break;
     }

@@ -46,7 +46,9 @@ void Lexer::handle_indentation(std::vector<Token>& out) {
     while (true) {
       int c = peekc();
       if (c == ' ') { col += 1; pos++; }
-      else if (c == '\t') { col += 8 - (col % 8); pos++; }
+      // Tab 计 4 列（用户裁定，v0.11）：一个 Tab 与 4 个空格完全等价（原为
+      // CPython 同款 8 列制对齐）；"2 空格 + Tab" = 6 列，非对齐取整
+      else if (c == '\t') { col += 4; pos++; }
       else break;
     }
     int c = peekc();
@@ -172,7 +174,7 @@ std::vector<Token> Lexer::run() {
       }
     }
     if (peekc() == '"' || peekc() == '\'') {
-      if (!lex_string(t, raw, fstr)) return {};
+      if (!lex_string(t, raw, fstr, byts)) return {};
       if (fstr) t.kind = TK_FSTRING;
       t.byts = byts ? 1 : 0;
       last_was_newline = false;
@@ -335,7 +337,7 @@ static int hexval(int c) {
   return -1;
 }
 
-bool Lexer::lex_string(Token& t, bool raw, bool fstr) {
+bool Lexer::lex_string(Token& t, bool raw, bool fstr, bool byts) {
   char quote = (char)getc_();
   bool triple = false;
   if (peekc() == quote) {
@@ -365,7 +367,16 @@ bool Lexer::lex_string(Token& t, bool raw, bool fstr) {
       case 'x': {
         int h1 = hexval(getc_()), h2 = hexval(getc_());
         if (h1 < 0 || h2 < 0) { err = {line, "invalid \\x escape"}; return false; }
-        buf.push_back((char)(h1 * 16 + h2));
+        uint32_t cp = (uint32_t)(h1 * 16 + h2);
+        // 语境分流：bytes 字面量直塞字节（b'\xff' 即 0xFF，CPython 同）；
+        // str 字面量 \xNN 是码点 U+00NN——≥0x80 须 UTF-8 编码（曾直塞单字节，
+        // 破坏"str 恒合法 UTF-8"不变量；v0.11 多编码轮修正，与 \u/\U 路径同型）
+        if (byts || cp < 0x80) {
+          buf.push_back((char)cp);
+        } else {
+          char ub[2] = { (char)(0xC0 | (cp >> 6)), (char)(0x80 | (cp & 0x3F)) };
+          buf.append(ub, 2);
+        }
         break;
       }
       case 'u': case 'U': {

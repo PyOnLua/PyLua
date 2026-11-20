@@ -2234,7 +2234,13 @@ struct Codegen {
   }
 
   void gen_try(FnState* fs, Node* n) {
-    uint8_t depth = (uint8_t)fs->locals.size();
+    // 异常槽水位 = 当前活跃寄存器峰值（fix v0.11 红灯：try 在 for 体内时
+    // locals.size() 会撞迭代器临时槽——it/val 住在 [locals, nregs) 区间，unwind
+    // 清空 R[depth..maxstack) 后写入异常实例，曾直接覆盖 for 迭代器 → 下轮
+    // FORNEXT "'<异常类>' object is not an iterator"（tests/for_exc_repro.pyl）。
+    // max(nregs, locals) 保证清槽区只含死值
+    uint8_t depth = (uint8_t)(fs->nregs > (int)fs->locals.size() ? fs->nregs
+                                                                 : fs->locals.size());
     bool has_finally = n->b != nullptr;
     if (has_finally) fs->finallies.push_back({n->b, -1});  // 先压栈：try 体/子句编译期内联可见
     fs->tryb.push_back({fs->here(), 0, 0, depth});
@@ -2349,8 +2355,10 @@ struct Codegen {
       store_name(fs, &nm, f);
     }
     fs->nregs = f + 1;
-    // 异常值寄存器必须高于本 @w 隐藏局部（unwind 清空 R[depth..maxstack) 后写入异常）
-    uint8_t depth = (uint8_t)fs->locals.size();
+    // 异常槽水位 = max(nregs, locals)（v0.11 红灯同修，与 gen_try 同式：外层 for 的
+    // it/val 与 __enter__ 临时 f 均须在清槽区 [depth, maxstack) 之外）
+    uint8_t depth = (uint8_t)(fs->nregs > (int)fs->locals.size() ? fs->nregs
+                                                                 : fs->locals.size());
     if (fs->nregs < depth + 1) fs->nregs = depth + 1;
     // body（或嵌套的内层管理器）在本管理器 try 区内
     fs->tryb.push_back({fs->here(), 0, 0, depth});

@@ -56,6 +56,14 @@ static const char* PRELUDE_SRC =
     "    pass\n"
     "class ValueError(Exception):\n"
     "    pass\n"
+    "class UnicodeError(ValueError):\n"     // v0.11 编码转换系（catch ValueError 兼容 CPython）
+    "    pass\n"
+    "class UnicodeEncodeError(UnicodeError):\n"
+    "    pass\n"
+    "class UnicodeDecodeError(UnicodeError):\n"
+    "    pass\n"
+    "class PickleError(Exception):\n"          // v0.11 pickle：native 解码错经 EXC_PICKLE 抛本类
+    "    pass\n"
     "class ZeroDivisionError(ArithmeticError):\n"
     "    pass\n"
     "class GeneratorExit(BaseException):\n"
@@ -87,7 +95,9 @@ void rt_run_prelude(VM& vm) {
     {EXC_KEY, "KeyError"}, {EXC_INDEX, "IndexError"}, {EXC_ZERODIV, "ZeroDivisionError"},
     {EXC_OVERFLOW, "OverflowError"}, {EXC_ARITH, "ArithmeticError"}, {EXC_STOPITER, "StopIteration"},
     {EXC_RUNTIME, "RuntimeError"}, {EXC_ASSERT, "AssertionError"}, {EXC_IO, "IOError"},
-    {EXC_IMPORT, "ImportError"},
+    {EXC_IMPORT, "ImportError"}, {EXC_LOOKUP, "LookupError"},
+    {EXC_UNICODE_ENC, "UnicodeEncodeError"}, {EXC_UNICODE_DEC, "UnicodeDecodeError"},
+    {EXC_PICKLE, "PickleError"},
   };
   for (auto& e : EXC_MAP) {
     Value v;
@@ -959,233 +969,6 @@ def sha256_hex(s):
     return ''.join(out)
 )PYL";
 
-static const char* SERIALIZE_SRC = R"PYL(
-# 对象序列化（v0.6 脚本库——"非核心走语言库"）
-# 格式（文本，类 bencode 扩展；无 eval，纯结构化）：
-#   N None · T/F bool · i<十进制>e int(任意精度) · f<len>:<repr>e float(repr 往返)
-#   s<len>:<utf8> str · l..e list · u..e tuple · d<k><v>...e dict · S..e set · Z..e frozenset
-#   C<类名> <state>e 实例（__getstate__ 产 state；loads 经 classes 注册表还原）
-#   r<idx>e 回引（memo：list/dict/set/实例；循环引用支持）
-# 限制：tuple/frozenset 不可变不作 memo 根（经其成环不支持）；函数/生成器不可序列化。
-
-def _enc(v, out, memo):
-    t = type(v).__name__
-    if v is None:
-        out.append('N')
-        return
-    if v is True:
-        out.append('T')
-        return
-    if v is False:
-        out.append('F')
-        return
-    if t == 'int':
-        out.append('i' + str(v) + 'e')
-        return
-    if t == 'float':
-        r = repr(v)
-        out.append('f' + str(len(r)) + ':' + r)
-        return
-    if t == 'str':
-        out.append('s' + str(len(v)) + ':' + v)
-        return
-    if t == 'bytes' or t == 'bytearray':  # v0.10：字节数 + hex（bytearray 还原为 bytes）
-        out.append('B' + str(len(v)) + ':' + v.hex())
-        return
-    vid = id(v)
-    if vid in memo:
-        out.append('r' + str(memo[vid]) + 'e')
-        return
-    if t == 'list' or t == 'dict' or t == 'set':
-        memo[vid] = len(memo)
-    if t == 'list':
-        out.append('l')
-        for x in v:
-            _enc(x, out, memo)
-        out.append('e')
-        return
-    if t == 'tuple':
-        out.append('u')
-        for x in v:
-            _enc(x, out, memo)
-        out.append('e')
-        return
-    if t == 'dict':
-        out.append('d')
-        for k in v:
-            _enc(k, out, memo)
-            _enc(v[k], out, memo)
-        out.append('e')
-        return
-    if t == 'set':
-        out.append('S')
-        items = list(v)
-        for x in items:
-            _enc(x, out, memo)
-        out.append('e')
-        return
-    if t == 'frozenset':
-        out.append('Z')
-        for x in v:
-            _enc(x, out, memo)
-        out.append('e')
-        return
-    if t == 'instance' or hasattr(v, '__getstate__'):
-        state = v.__getstate__()
-        memo[vid] = len(memo)
-        out.append('C' + type(v).__name__ + ' ')
-        _enc(state, out, memo)
-        out.append('e')
-        return
-    raise TypeError('cannot serialize ' + t)
-
-def dumps(v):
-    out = []
-    _enc(v, out, {})
-    return ''.join(out)
-
-class _P:
-    def __init__(self, s):
-        self.s = s
-        self.i = 0
-        self.n = len(s)
-        self.refs = []
-    def fail(self, msg):
-        raise ValueError('serialize: ' + msg + ' at ' + str(self.i))
-    def take(self, ch):
-        if self.i >= self.n or self.s[self.i] != ch:
-            self.fail('expected ' + "'" + ch + "'")
-        self.i = self.i + 1
-    def num(self):
-        j = self.i
-        while j < self.n and self.s[j] >= '0' and self.s[j] <= '9':
-            j = j + 1
-        if j == self.i:
-            self.fail('expected number')
-        r = int(self.s[self.i:j])
-        self.i = j
-        return r
-
-def _dec(p, classes):
-    if p.i >= p.n:
-        p.fail('unexpected end')
-    c = p.s[p.i]
-    if c == 'N':
-        p.i = p.i + 1
-        return None
-    if c == 'T':
-        p.i = p.i + 1
-        return True
-    if c == 'F':
-        p.i = p.i + 1
-        return False
-    if c == 'i':
-        p.i = p.i + 1
-        j = p.i
-        if j < p.n and (p.s[j] == '-' or p.s[j] == '+'):
-            j = j + 1
-        while j < p.n and p.s[j] >= '0' and p.s[j] <= '9':
-            j = j + 1
-        if j == p.i:
-            p.fail('bad int')
-        r = int(p.s[p.i:j])
-        p.i = j
-        p.take('e')
-        return r
-    if c == 'f':
-        p.i = p.i + 1
-        ln = p.num()
-        p.take(':')
-        r = float(p.s[p.i:p.i + ln])
-        p.i = p.i + ln
-        return r
-    if c == 's':
-        p.i = p.i + 1
-        ln = p.num()
-        p.take(':')
-        r = p.s[p.i:p.i + ln]
-        p.i = p.i + ln
-        return r
-    if c == 'B':  # v0.10：bytes（字节数 + ':' + hex——定界免歧义）
-        p.i = p.i + 1
-        ln = p.num()
-        p.take(':')
-        r = bytes.fromhex(p.s[p.i:p.i + ln * 2])
-        p.i = p.i + ln * 2
-        return r
-    if c == 'r':
-        p.i = p.i + 1
-        idx = p.num()
-        p.take('e')
-        if idx >= len(p.refs):
-            p.fail('bad reference')
-        return p.refs[idx]
-    if c == 'l':
-        p.i = p.i + 1
-        obj = []
-        p.refs.append(obj)
-        while p.s[p.i] != 'e':
-            obj.append(_dec(p, classes))
-        p.i = p.i + 1
-        return obj
-    if c == 'u':
-        p.i = p.i + 1
-        items = []
-        while p.s[p.i] != 'e':
-            items.append(_dec(p, classes))
-        p.i = p.i + 1
-        return tuple(items)
-    if c == 'd':
-        p.i = p.i + 1
-        obj = {}
-        p.refs.append(obj)
-        while p.s[p.i] != 'e':
-            k = _dec(p, classes)
-            obj[k] = _dec(p, classes)
-        p.i = p.i + 1
-        return obj
-    if c == 'S':
-        p.i = p.i + 1
-        obj = set()
-        p.refs.append(obj)
-        while p.s[p.i] != 'e':
-            obj.add(_dec(p, classes))
-        p.i = p.i + 1
-        return obj
-    if c == 'Z':
-        p.i = p.i + 1
-        items = []
-        while p.s[p.i] != 'e':
-            items.append(_dec(p, classes))
-        p.i = p.i + 1
-        return frozenset(items)
-    if c == 'C':
-        p.i = p.i + 1
-        j = p.i
-        while j < p.n and p.s[j] != ' ':
-            j = j + 1
-        cname = p.s[p.i:j]
-        p.i = j + 1
-        if cname not in classes:
-            p.fail('unknown class ' + cname)
-        cls = classes[cname]
-        obj = cls()
-        p.refs.append(obj)
-        state = _dec(p, classes)
-        obj.__setstate__(state)
-        p.take('e')
-        return obj
-    p.fail('bad tag')
-
-def loads(s, classes):
-    if type(s).__name__ != 'str':
-        raise TypeError('loads expects str')
-    p = _P(s)
-    r = _dec(p, classes)
-    if p.i != p.n:
-        p.fail('trailing data')
-    return r
-)PYL";
 
 static const char* ASYNCIO_SRC = R"PYL(
 # asyncio 核心（v0.8.1）——**无栈 async/await 协程模型**：
@@ -1539,6 +1322,71 @@ async def sock_accept(lfd):
     fut = get_event_loop().create_future()
     _AIO_REG[tok] = (fut, 'accept')
     return await fut
+
+# ---- streams（v0.11）：fd 的文本/字节流封装（CPython StreamReader/Writer 形状子集）----
+class StreamReader:
+    def __init__(self, fd, encoding=None, errors='strict'):
+        self._fd = fd
+        self._enc = encoding
+        self._err = errors
+        self._buf = b''
+        self._eof = False
+    async def read(self, n=-1):
+        """读至 EOF 全量（n 忽略，简化）；encoding 非空产 str"""
+        out = bytearray(self._buf)
+        self._buf = b''
+        while True:
+            b = await sock_recv(self._fd)
+            if b == b'':
+                self._eof = True
+                break
+            out.extend(b)
+        data = bytes(out)
+        if self._enc is not None:
+            return data.decode(self._enc, self._err)
+        return data
+    async def readline(self):
+        """行读（多字节编码 trail 域不含 0x0A，字节行界安全；utf-16/32 不适用）"""
+        while b'\n' not in self._buf and not self._eof:
+            b = await sock_recv(self._fd)
+            if b == b'':
+                self._eof = True
+                break
+            self._buf = self._buf + b
+        i = 0
+        while i < len(self._buf) and self._buf[i:i+1] != b'\n':
+            i += 1
+        if i >= len(self._buf):
+            line = self._buf
+            self._buf = b''
+        else:
+            line = self._buf[:i+1]
+            self._buf = self._buf[i+1:]
+        if self._enc is not None:
+            return line.decode(self._enc, self._err)
+        return line
+
+class StreamWriter:
+    def __init__(self, fd, encoding=None, errors='strict'):
+        self._fd = fd
+        self._enc = encoding
+        self._err = errors
+    async def write(self, data):
+        """发出全部（encoding 非空收 str；bytes 族直发）；drain 语义并入（sendall 即全量）"""
+        if self._enc is not None and not isinstance(data, (bytes, bytearray)):
+            data = data.encode(self._enc, self._err)
+        await sock_sendall(self._fd, data)
+    async def drain(self):
+        return None  # sock_sendall 已等待全部完成，无缓冲可冲
+    def close(self):
+        sock_close(self._fd)
+
+async def open_stream(host, port, encoding=None, errors='strict'):
+    """TCP 文本/字节流（v0.11）→ (StreamReader, StreamWriter)；
+    encoding 非空（如 'gbk'）时 read/readline 产 str、write 收 str。
+    open_connection 保持返回裸 fd 不变（既有契约）"""
+    fd = await open_connection(host, port)
+    return (StreamReader(fd, encoding, errors), StreamWriter(fd, encoding, errors))
 )PYL";
 
 // datetime 模块（v0.10，D9 纯计算走语言库）：timedelta/timezone/datetime 全集——
@@ -1548,9 +1396,10 @@ async def sock_accept(lfd):
 static const char* SUBPROCESS_SRC = R"PYL(
 # subprocess 子集（v0.11，用户裁定启用）：Python 兼容形状——run/getoutput/
 # getstatusoutput/check_output + PIPE/DEVNULL/CREATE_NO_WINDOW 常量 +
-# CompletedProcess/CalledProcessError。底座 __sub_spawn(cmd, mode)（builtins，
-# native：显式进程创建 + 临时文件捕获）。恒 shell 语义（= CPython shell=True，
-# 传 str；列表形态 v1 不支持）；输出字节原样入 str 不转码（控制台代码页注意）。
+# CompletedProcess/CalledProcessError。底座 __sub_spawn(cmd, mode[, encoding,
+# errors])（builtins，native：显式进程创建 + 临时文件捕获）。恒 shell 语义
+#（= CPython shell=True，传 str；列表形态 v1 不支持）；输出默认字节原样入 str
+# 不转码，encoding='gbk' 等则按编码解码（v0.11；Windows 控制台 cp936 场景）。
 PIPE = -1
 DEVNULL = -3
 CREATE_NO_WINDOW = 0x08000000  # Windows creationflags 同值
@@ -1572,11 +1421,12 @@ class CalledProcessError(Exception):
         self.returncode = rc
 
 def run(cmd, capture_output=False, hide=False, stdout=None, stderr=None,
-        creationflags=0, check=False):
+        creationflags=0, check=False, encoding=None, errors=None):
     """执行 cmd（恒 shell 语义）→ CompletedProcess。
     capture_output=True 同 stdout/stderr=PIPE；hide 或 creationflags 含
     CREATE_NO_WINDOW → 不建窗（输出若未捕获则丢弃）；check=True 非零抛
-    CalledProcessError。stdout/stderr 另可 DEVNULL。"""
+    CalledProcessError。stdout/stderr 另可 DEVNULL。encoding（v0.11）非 None
+    时捕获输出按编码解码（如 'gbk'——Windows 控制台输出）。"""
     mode = 0
     if capture_output:
         stdout = PIPE
@@ -1591,26 +1441,81 @@ def run(cmd, capture_output=False, hide=False, stdout=None, stderr=None,
         mode |= 16
     if hide or (creationflags & CREATE_NO_WINDOW):
         mode |= 4
-    rc, out, err = __sub_spawn(cmd, mode)
+    rc, out, err = __sub_spawn(cmd, mode, encoding, errors)
     if check and rc != 0:
         raise CalledProcessError(rc)
     return CompletedProcess(rc, out, err)
 
-def getoutput(cmd):
+def getoutput(cmd, encoding=None, errors=None):
     """stdout+stderr 合并（shell 2>&1 保交错序）→ str（含尾换行）"""
-    return __sub_spawn(cmd + ' 2>&1', 1)[1]
+    return __sub_spawn(cmd + ' 2>&1', 1, encoding, errors)[1]
 
-def getstatusoutput(cmd):
+def getstatusoutput(cmd, encoding=None, errors=None):
     """→ (exit_code, output)；output 去尾换行（CPython 语义）"""
-    rc, out, e = __sub_spawn(cmd + ' 2>&1', 1)
+    rc, out, e = __sub_spawn(cmd + ' 2>&1', 1, encoding, errors)
     return (rc, out.rstrip('\n'))
 
-def check_output(cmd):
+def check_output(cmd, encoding=None, errors=None):
     """→ stdout（str）；非零退出码抛 CalledProcessError"""
-    rc, out, e = __sub_spawn(cmd, 1)
+    rc, out, e = __sub_spawn(cmd, 1, encoding, errors)
     if rc != 0:
         raise CalledProcessError(rc)
     return out
+)PYL";
+
+// codecs 薄模块（v0.11）：str.encode/bytes.decode/str 构造器/open 的统一编码入口
+// 汇聚层（D9 语言库原则——转换本体在 native codec 底座，此处只做形状兼容）。
+static const char* CODECS_SRC = R"PYL(
+# codecs：标准库形状子集。能力 = str.encode/bytes.decode 全集（手写变形 UTF +
+# GBK/Big5/Shift-JIS/GB18030 内置表 + 平台透传名）；lookup 的 CodecInfo 为
+# 最小形状（name/encode/decode 四字段，CPython 六字段子集）。
+def encode(obj, encoding='utf-8', errors='strict'):
+    """obj(str|bytes 族) → 编码 bytes（str 经 encode；bytes 族校验后透传）"""
+    if isinstance(obj, str):
+        return obj.encode(encoding, errors)
+    if isinstance(obj, (bytes, bytearray)):
+        return bytes(obj)
+    raise TypeError('encode() argument must be str or bytes-like')
+
+def decode(obj, encoding='utf-8', errors='strict'):
+    """obj(bytes 族|str) → 解码 str（bytes 族经 decode；str 透传）"""
+    if isinstance(obj, (bytes, bytearray)):
+        return obj.decode(encoding, errors)
+    if isinstance(obj, str):
+        return obj
+    raise TypeError('decode() argument must be bytes-like or str')
+
+class CodecInfo:
+    def __init__(self, name):
+        self.name = name
+        self._name = name  # CPython 兼容别名（规范化名同值）
+    def encode(self, obj, errors='strict'):
+        # 无状态编码器协议（CPython 同形）：返回 (bytes, 消耗字符数)
+        return (encode(obj, self.name, errors), len(obj))
+    def decode(self, obj, errors='strict'):
+        # 无状态解码器协议（CPython 同形）：返回 (str, 消耗字节数)
+        return (decode(obj, self.name, errors), len(obj))
+
+def lookup(encoding):
+    """编码名 → CodecInfo（校验名有效；未知名 LookupError——与 encode/decode 同源）"""
+    if not isinstance(encoding, str):
+        raise TypeError('lookup() argument must be str')
+    try:
+        ''.encode(encoding)
+    except LookupError:
+        raise
+    return CodecInfo(encoding)
+
+_open = open  # 先捕获全局 open（本模块 def open 会遮蔽；此处回退 builtins 命中）
+
+def open(file, mode='r', encoding=None, errors='strict', buffering=None):
+    """codecs.open 形状：encoding 必填语义（None 报 TypeError，同 CPython）；
+    委托全局 open（kw 透传）；'b' 模式与 CPython 一致返回原始 file"""
+    if 'b' in mode:
+        return _open(file, mode)
+    if encoding is None:
+        raise TypeError("codecs.open() requires an encoding")
+    return _open(file, mode, encoding=encoding, errors=errors)
 )PYL";
 
 static const char* DATETIME_SRC = R"PYL(
@@ -2081,6 +1986,34 @@ static void run_script_module(VM& vm, const char* name, const char* src) {
 
 Value n_reduce(VM& vm, uint32_t args_base, int nargs, Dict* kw);  // runtime.cpp
 
+// pickle 薄壳（v0.11 ①档）：native 底座 __pyl_pickle_dumps/__pyl_pickle_loads
+// （builtins，__sub_spawn 同口径）+ 协议校验/异常类（PickleError 在 prelude，
+// native 经 EXC_PICKLE 通道抛；子类经 builtins 名字回退解析）
+static const char* PICKLE_SRC = R"PYL(
+# pickle — 对象序列化（协议 2 自洽往返；pylua↔pylua，CPython 可读非承诺）
+DEFAULT_PROTOCOL = 2
+HIGHEST_PROTOCOL = 2
+
+PickleError = PickleError      # prelude 基类（builtins 回退解析）入模块命名空间——
+                               # native EXC_PICKLE 通道抛的就是它
+class PicklingError(PickleError):
+    pass
+class UnpicklingError(PickleError):
+    pass
+
+def dumps(obj, protocol=None):
+    if protocol is None:
+        protocol = DEFAULT_PROTOCOL
+    if protocol != 2:
+        raise ValueError('pickle protocol must be 2')
+    return __pyl_pickle_dumps(obj)
+
+def loads(data):
+    if not isinstance(data, (bytes, bytearray)):
+        raise TypeError("loads() argument must be bytes-like, not %s" % type(data).__name__)
+    return __pyl_pickle_loads(data)
+)PYL";
+
 void rt_run_script_modules(VM& vm) {
   if (getenv("PYLUA_NO_PRELUDE")) return;
   run_script_module(vm, "itertools", ITERTOOLS_SRC);
@@ -2089,10 +2022,11 @@ void rt_run_script_modules(VM& vm) {
   run_script_module(vm, "csv", CSV_SRC);          // v0.4：纯文本/纯计算走脚本库
   run_script_module(vm, "toml", TOML_SRC);
   run_script_module(vm, "hashutil", HASHUTIL_SRC);
-  run_script_module(vm, "serialize", SERIALIZE_SRC);  // v0.6：对象序列化（实例/循环引用）
   run_script_module(vm, "asyncio", ASYNCIO_SRC);      // v0.8：async/await 核心（无 I/O；libuv 后置段）
+  run_script_module(vm, "codecs", CODECS_SRC);        // v0.11：encode/decode/lookup/open 形状层（本体在 native codec 底座）
   run_script_module(vm, "datetime", DATETIME_SRC);
   run_script_module(vm, "subprocess", SUBPROCESS_SRC);  // v0.11：os.system 直通 + 捕获/隐藏（Python 兼容形状子集）    // v0.10：timedelta/timezone/datetime（D9 迁语言库）
+  run_script_module(vm, "pickle", PICKLE_SRC);          // v0.11：协议 2 自洽往返（①档）
   // threads 模块懒加载（v0.10）：首次 import threads 时经 import.cpp 内建脚本模块
   // 挂点编译注入（pyl_run_threads_module）——不 import 的程序保持 bootstrap 基线
   // 编译足迹（规避存量 codegen 跨编译单元寄存器基址泄漏，tests/await_regs_bug_repro.pyl）

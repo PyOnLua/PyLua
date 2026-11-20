@@ -108,3 +108,14 @@ print(e(serialize.loads, 'l1', {}))             # 截断
 print(e(serialize.loads, 'r5e', {}))            # 坏回引
 # 未知类
 print(e(serialize.loads, serialize.dumps(Point(1, 1)), {}))
+
+# v0.11 全型补齐：bytes（v0.10 B）/ bytearray 保真（A）/ range（R，值 hash 后可作键）
+bv = [b'ab', bytearray(b'\xff\x00'), range(2, 10, 3), range(5),
+      [b'x', bytearray(b'y'), range(1, 2)], {1: b'k', (2,): bytearray(b't')},
+      {b'a', range(3)}, {range(3): 'v', b'k': range(2)}]
+for x in bv:
+    y = serialize.loads(serialize.dumps(x), {})
+    print(type(y).__name__, y == x, isinstance(y, type(x)))
+rr = serialize.loads(serialize.dumps(range(7, 3, -2)), {})
+print(rr.start, rr.stop, rr.step, list(rr))
+print(range(3) in {range(0, 3, 1)})   # 值 hash：归一化等价命中

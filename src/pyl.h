@@ -208,7 +208,9 @@ struct Set      { GCObject h; Dict* items; uint8_t frozen; };
 struct ByteArray { GCObject h; uint8_t* data; uint32_t size; uint32_t cap; };
 // 文件对象（open()）：fp 归属本对象；GC 兜底 close（gc_free_payload）；
 // binary=1（'b' 模式）→ read/readline 产 bytes、write 收 str|bytes（v0.10）
-struct File     { GCObject h; FILE* fp; uint8_t writable; uint8_t closed; uint8_t binary; };
+// enc/errs：v0.11 多编码文本 I/O（nullptr = utf-8 透明快路径；读经 pyl_codec_decode/写经 encode）
+struct File     { GCObject h; FILE* fp; uint8_t writable; uint8_t closed; uint8_t binary;
+                  Str* enc; Str* errs; };
 // 正则（re 模块）：prog → C++ RegexProg（编译产物；GC 回收时 delete）
 // pattern 为 Value（str|bytes，v0.11——bytes 模式产 bytes 组；repr/属性原样）
 struct Regex    { GCObject h; Value pattern; uint32_t flags; void* prog; };
@@ -233,11 +235,12 @@ enum PrimKind : uint8_t {
   PK_MAX
 };
 
-// 内建异常类别 → prelude 类缓存索引
+// 内建异常类别 → prelude 类缓存索引（尾插保 .plc 兼容；v0.11 尾追编码三枚）
 enum ExcKind : uint8_t {
   EXC_BASE = 0, EXC_EXCEPTION, EXC_TYPE, EXC_VALUE, EXC_NAME, EXC_ATTRIBUTE,
   EXC_KEY, EXC_INDEX, EXC_ZERODIV, EXC_OVERFLOW, EXC_ARITH, EXC_STOPITER,
-  EXC_RUNTIME, EXC_ASSERT, EXC_IO, EXC_IMPORT, EXC_KIND_COUNT
+  EXC_RUNTIME, EXC_ASSERT, EXC_IO, EXC_IMPORT,
+  EXC_LOOKUP, EXC_UNICODE_ENC, EXC_UNICODE_DEC, EXC_PICKLE, EXC_KIND_COUNT
 };
 
 // ============================================================
@@ -437,13 +440,23 @@ Slice*  pyl_new_slice(VM& vm, uint8_t flags, int64_t lo, int64_t hi, int64_t st)
 Set*    pyl_new_set(VM& vm, bool frozen);
 bool    set_add(VM& vm, Set* s, Value v);      // 已存在返回 false
 bool    set_has(VM& vm, Set* s, Value v);
-File*   pyl_new_file(VM& vm, FILE* fp, bool writable, bool binary = false);
+File*   pyl_new_file(VM& vm, FILE* fp, bool writable, bool binary = false,
+                     Str* enc = nullptr, Str* errs = nullptr);
 Str*    file_readline(VM& vm, File* f);        // 含换行；EOF 立即到达返回 nullptr
 Value   file_readline_value(VM& vm, File* f);  // binary 模式产 bytes；EOF 返回 VAL_UNDEF
 // ---------------- bytes / bytearray（v0.10）----------------
 Bytes*     pyl_new_bytes(VM& vm, const void* p, uint32_t n);
 Bytes*     pyl_bytes_concat(VM& vm, const void* a, uint32_t an,
                             const void* b, uint32_t bn);
+// ---------------- 多编码转换（v0.11 codec.cpp）----------------
+// errors: "strict"(默认)/"ignore"/"replace"；未知编码 LookupError；
+// 非法序列 strict → UnicodeEncodeError/UnicodeDecodeError（UnicodeError(ValueError) 系）
+Bytes*     pyl_codec_encode(VM& vm, Str* s, Str* enc, Str* errors);
+Str*       pyl_codec_decode(VM& vm, const uint8_t* p, uint32_t n,
+                            Str* enc, Str* errors);
+// 内置表探针（强制走 codec_tables.inc，绕过平台 API——单测/诊断锁兜底路径）
+bool       pyl_codec_tbl_dec(Str* enc, const uint8_t* p, uint32_t* uni);
+bool       pyl_codec_tbl_enc(Str* enc, uint32_t uni, uint8_t out[4], int* out_len);
 ByteArray* pyl_new_bytearray(VM& vm, const void* p, uint32_t n);
 void    bytearray_reserve(VM& vm, ByteArray* b, uint32_t need);
 void    bytearray_push(VM& vm, ByteArray* b, uint8_t c);
@@ -560,6 +573,10 @@ void pyl_run_threads_module(VM& vm);       // threads 懒加载（首次 import 
 void rt_register_core(VM& vm);
 void rt_register_methods(VM& vm);
 void rt_register_stdlib(VM& vm);
+void pyl_pickle_register(VM& vm);  // v0.11：__pyl_pickle_dumps/loads 挂 builtins（pickle 协议 2 自洽往返）
+// v0.11 serialize native 底座（serialize.cpp；stdlib.cpp 经 new_module/mod_fn 挂 "serialize" 模块）
+Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw);
+Value pyl_ser_loads(VM& vm, uint32_t args_base, int nargs, Dict* kw);
 void rt_register_re(VM& vm);        // re 模块（regex.cpp）
 void rt_run_prelude(VM& vm);
 Value native_register_module(VM& vm, const char* modname);   // 返回 Module，往其 globals 塞函数
