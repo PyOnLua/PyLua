@@ -18,7 +18,7 @@
 
 namespace pyl {
 
-Value re_compile_wrapped(VM& vm, Str* pat, uint32_t flags);  // 文件尾定义（模块级与 Pattern 共用）
+Value re_compile_wrapped(VM& vm, Value pat, uint32_t flags);  // 文件尾定义（模块级与 Pattern 共用；v0.11 pat=str|bytes）
 
 namespace {
 
@@ -877,17 +877,21 @@ static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {
   }
 }
 
+// ---- str|bytes 统一视图（v0.11：re 收 bytes pattern/subject；引擎本按字节匹配）----
+struct SubjV { const char* p; uint32_t n; bool is_b; };
+
 // ---------------- 匹配驱动 ----------------
 // search：自 start 逐起点；首指令 BOI（^ 无 M）时仅起点 0 可能成功
-static bool re_search_from(VM& vm, const RegexProg& prog, Str* s, uint32_t start, int32_t* caps) {
+//（v0.11：入参 str|bytes 视图——引擎本按字节匹配）
+static bool re_search_from(VM& vm, const RegexProg& prog, const SubjV& s, uint32_t start, int32_t* caps) {
   ReVmGuard g(vm);
   bool anchored = !prog.code_op.empty() && prog.code_op[0] == R_BOI;
   RexCtx ctx;
-  ctx.s = (const uint8_t*)s->data;
-  ctx.n = s->len;
+  ctx.s = (const uint8_t*)s.p;
+  ctx.n = s.n;
   ctx.prog = &prog;
   ctx.caps = caps;
-  for (uint32_t pos = start; pos <= s->len; pos++) {
+  for (uint32_t pos = start; pos <= s.n; pos++) {
     for (uint32_t i = 0; i < 2 * (prog.ngroups + 1); i++) caps[i] = -1;
     caps[0] = (int32_t)pos;
     ctx.steps = 0;
@@ -898,7 +902,37 @@ static bool re_search_from(VM& vm, const RegexProg& prog, Str* s, uint32_t start
   return false;
 }
 
-static Value make_match(VM& vm, Regex* re, Str* subject, const int32_t* caps) {
+// ---- str|bytes 统一辅助（SubjV 定义见匹配驱动段；v0.11）----
+static SubjV subj_view(VM& vm, Value v, const char* who) {
+  if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
+    Str* s = (Str*)v_ptr(v);
+    return {s->data, s->len, false};
+  }
+  if (v_is_byteslike(v))
+    return {(const char*)v_bl_data(v), v_bl_len(v), true};
+  pyl_error(vm, EXC_TYPE, "%s expects str or bytes", who);
+}
+// pattern×subject 混型拒绝（CPython：cannot use a string pattern on a bytes-like object）
+static void subj_check_mix(VM& vm, Regex* re, Value subj) {
+  bool pb = v_is_byteslike(re->pattern), sb = v_is_byteslike(subj);
+  if (pb != sb)
+    pyl_error(vm, EXC_TYPE, "cannot use a %s pattern on a %s-like object",
+              pb ? "bytes" : "string", pb ? "string" : "bytes");
+}
+// 组切片：按 subject 类型产 str|bytes
+static Value subj_slice(VM& vm, Value subj, int32_t a, int32_t b) {
+  if (v_is_byteslike(subj))
+    return v_ptrv(pyl_new_bytes(vm, (const char*)v_bl_data(subj) + a,
+                                (uint32_t)(b - a)));
+  Str* s = (Str*)v_ptr(subj);
+  return v_ptrv(pyl_str_new(vm, s->data + a, (uint32_t)(b - a), false));
+}
+static Value subj_empty(VM& vm, bool is_b) {
+  return is_b ? v_ptrv(pyl_new_bytes(vm, "", 0))
+              : v_ptrv(pyl_str_new(vm, "", 0, false));
+}
+
+static Value make_match(VM& vm, Regex* re, Value subject, const int32_t* caps) {
   uint32_t ng = ((const RegexProg*)re->prog)->ngroups;
   ReMatch* m = (ReMatch*)gc_alloc(vm, T_REMATCH, sizeof(ReMatch) + 2 * (ng + 1) * sizeof(int32_t));
   m->subject = subject;
@@ -909,36 +943,37 @@ static Value make_match(VM& vm, Regex* re, Str* subject, const int32_t* caps) {
 }
 
 // mode: 0=match（锚定起点）1=search 2=fullmatch（起点锚定+消费至尾）
-static Value re_do_match(VM& vm, Regex* re, Str* s, int mode) {
+static Value re_do_match(VM& vm, Regex* re, Value subj, int mode) {
   const RegexProg* prog = (const RegexProg*)re->prog;
+  SubjV sv = subj_view(vm, subj, "subject");
   std::vector<int32_t> caps(2 * (prog->ngroups + 1));
   bool ok = false;
   if (mode == 0 || mode == 2) {
     ReVmGuard g(vm);
     RexCtx ctx;
-    ctx.s = (const uint8_t*)s->data;
-    ctx.n = s->len;
+    ctx.s = (const uint8_t*)sv.p;
+    ctx.n = sv.n;
     ctx.prog = prog;
     ctx.caps = caps.data();
     for (uint32_t i = 0; i < caps.size(); i++) caps[i] = -1;
     caps[0] = 0;
     if (rex_exec(ctx, 0, 0))
-      ok = (mode == 2) ? ((uint32_t)caps[1] == s->len) : true;
+      ok = (mode == 2) ? ((uint32_t)caps[1] == sv.n) : true;
   } else {
-    ok = re_search_from(vm, *prog, s, 0, caps.data());
+    ok = re_search_from(vm, *prog, sv, 0, caps.data());
   }
   if (!ok) return VAL_NONE;
-  return make_match(vm, re, s, caps.data());
+  return make_match(vm, re, subj, caps.data());
 }
 
 // 全部匹配迭代（findall/finditer/sub/split 共用）；空匹配推进 +1（CPython 语义）
-static void re_iter_all(VM& vm, Regex* re, Str* s,
+static void re_iter_all(VM& vm, Regex* re, const SubjV& sv,
                         const std::function<void(const int32_t*, uint32_t)>& fn) {
   const RegexProg* prog = (const RegexProg*)re->prog;
   std::vector<int32_t> caps(2 * (prog->ngroups + 1));
   uint32_t pos = 0;
-  while (pos <= s->len) {
-    if (!re_search_from(vm, *prog, s, pos, caps.data())) break;
+  while (pos <= sv.n) {
+    if (!re_search_from(vm, *prog, sv, pos, caps.data())) break;
     uint32_t m0 = (uint32_t)caps[0];
     uint32_t m1 = caps[1] >= (int32_t)m0 ? (uint32_t)caps[1] : m0;
     fn(caps.data(), prog->ngroups);
@@ -946,10 +981,11 @@ static void re_iter_all(VM& vm, Regex* re, Str* s,
   }
 }
 
-static Str* match_group_str(VM& vm, ReMatch* m, uint32_t g) {
+// 组切片（v0.11）：按 subject 类型产 str|bytes；未参与组返回 VAL_UNDEF
+static Value match_group_val(VM& vm, ReMatch* m, uint32_t g) {
   int32_t a = m->spans[2 * g], b = m->spans[2 * g + 1];
-  if (a < 0) return nullptr;
-  return pyl_str_new(vm, m->subject->data + a, (uint32_t)(b - a), false);
+  if (a < 0) return VAL_UNDEF;
+  return subj_slice(vm, m->subject, a, b);
 }
 
 // 组索引解析：int 直用；str 查命名组表（Pattern.names）
@@ -988,11 +1024,11 @@ static ReMatch* as_match(VM& vm, Value v) {
 
 static Regex* re_arg_pattern(VM& vm, Value v, uint32_t flags) {
   if (v_is_ptr(v) && v_ptr(v)->tt == T_REGEX) return (Regex*)v_ptr(v);
-  if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
-    Value r = re_compile_wrapped(vm, (Str*)v_ptr(v), flags);
+  if ((v_is_ptr(v) && v_ptr(v)->tt == T_STR) || v_is_byteslike(v)) {  // v0.11
+    Value r = re_compile_wrapped(vm, v, flags);
     return (Regex*)v_ptr(r);
   }
-  pyl_error(vm, EXC_TYPE, "re pattern must be str or compiled pattern");
+  pyl_error(vm, EXC_TYPE, "re pattern must be str, bytes or compiled pattern");
 }
 static uint32_t opt_flags(VM& vm, uint32_t args_base, int nargs, int idx) {
   int64_t f = 0;
@@ -1000,45 +1036,51 @@ static uint32_t opt_flags(VM& vm, uint32_t args_base, int nargs, int idx) {
   return 0;
 }
 
-// ---- 模块级（pattern 实参可为 str 或已编译对象）----
+// ---- 模块级（pattern 实参可为 str/bytes 或已编译对象；v0.11）----
 static Value rn_compile(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  if (nargs < 1 || !(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
-    pyl_error(vm, EXC_TYPE, "re.compile(pattern, flags=0) expects str");
-  return re_compile_wrapped(vm, (Str*)v_ptr(ARG(0)), opt_flags(vm, args_base, nargs, 1));
+  if (nargs < 1 || !((v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR) ||
+                     v_is_byteslike(ARG(0))))
+    pyl_error(vm, EXC_TYPE, "re.compile(pattern, flags=0) expects str or bytes");
+  return re_compile_wrapped(vm, ARG(0), opt_flags(vm, args_base, nargs, 1));
 }
 static Value rn_match(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Regex* re = re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, 2));
-  return re_do_match(vm, re, pyl_strvalue(vm, ARG(1)), 0);
+  subj_check_mix(vm, re, ARG(1));
+  return re_do_match(vm, re, ARG(1), 0);
 }
 static Value rn_search(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Regex* re = re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, 2));
-  return re_do_match(vm, re, pyl_strvalue(vm, ARG(1)), 1);
+  subj_check_mix(vm, re, ARG(1));
+  return re_do_match(vm, re, ARG(1), 1);
 }
 static Value rn_fullmatch(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Regex* re = re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, 2));
-  return re_do_match(vm, re, pyl_strvalue(vm, ARG(1)), 2);
+  subj_check_mix(vm, re, ARG(1));
+  return re_do_match(vm, re, ARG(1), 2);
 }
 static Value rn_findall(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Regex* re = re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, 2));
-  Str* s = pyl_strvalue(vm, ARG(1));
+  subj_check_mix(vm, re, ARG(1));
+  Value subj = ARG(1);
+  SubjV sv = subj_view(vm, subj, "subject");
   List* out = pyl_new_list(vm);
   uint32_t pin_out = gc_pin(vm, v_ptrv(out));
   uint32_t pin_it = gc_pin(vm, VAL_NONE);
-  re_iter_all(vm, re, s, [&](const int32_t* caps, uint32_t ng) {
+  re_iter_all(vm, re, sv, [&](const int32_t* caps, uint32_t ng) {
     Value item;
     if (ng == 0) {
-      item = v_ptrv(pyl_str_new(vm, s->data + caps[0], (uint32_t)(caps[1] - caps[0]), false));
+      item = subj_slice(vm, subj, caps[0], caps[1]);
     } else if (ng == 1) {
       int32_t a = caps[2], b = caps[3];
-      item = a < 0 ? v_ptrv(pyl_str_new(vm, "", 0, false))
-                   : v_ptrv(pyl_str_new(vm, s->data + a, (uint32_t)(b - a), false));
+      item = a < 0 ? subj_empty(vm, sv.is_b) : subj_slice(vm, subj, a, b);
     } else {
       List* t = pyl_new_list(vm);
       vm.co->stack[pin_it] = v_ptrv(t);
       for (uint32_t g = 1; g <= ng; g++) {
         int32_t a = caps[2 * g];
-        Str* gs = a < 0 ? nullptr : pyl_str_new(vm, s->data + a, (uint32_t)(caps[2 * g + 1] - a), false);
-        list_push(vm, t, gs ? v_ptrv(gs) : v_ptrv(pyl_str_new(vm, "", 0, false)));
+        Value gs = a < 0 ? subj_empty(vm, sv.is_b)
+                         : subj_slice(vm, subj, a, caps[2 * g + 1]);
+        list_push(vm, t, gs);
         vm.co->stack[pin_it] = v_ptrv(t);
       }
       item = v_ptrv(pyl_new_tuple(vm, t->items, t->size));
@@ -1052,12 +1094,14 @@ static Value rn_findall(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 static Value rn_finditer(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Regex* re = re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, 2));
-  Str* s = pyl_strvalue(vm, ARG(1));
+  subj_check_mix(vm, re, ARG(1));
+  Value subj = ARG(1);
+  SubjV sv = subj_view(vm, subj, "subject");
   List* out = pyl_new_list(vm);
   uint32_t pin_out = gc_pin(vm, v_ptrv(out));
   uint32_t pin_m = gc_pin(vm, VAL_NONE);
-  re_iter_all(vm, re, s, [&](const int32_t* caps, uint32_t) {
-    Value m = make_match(vm, re, s, caps);
+  re_iter_all(vm, re, sv, [&](const int32_t* caps, uint32_t) {
+    Value m = make_match(vm, re, subj, caps);
     vm.co->stack[pin_m] = m;
     list_push(vm, out, m);
   });
@@ -1065,39 +1109,43 @@ static Value rn_finditer(VM& vm, uint32_t args_base, int nargs, Dict*) {
   gc_unpin(vm, pin_out);
   return v_ptrv(out);
 }
-// sub(pattern, repl, string, count=0)：repl 为 str（\0..\9 \\）或 callable(Match)
+// sub(pattern, repl, string, count=0)：repl 为 str|bytes（\0..\9 \\）或 callable(Match)
+// v0.11：bytes pattern → repl/结果均 bytes（与 subject 同型；StrBuf 按字节累积天然通用）
 static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Regex* re = re_arg_pattern(vm, ARG(0), 0);
   Value repl = ARG(1);
-  bool fn_repl = !(v_is_ptr(repl) && v_ptr(repl)->tt == T_STR);
-  Str* s = pyl_strvalue(vm, ARG(2));
+  bool fn_repl = !((v_is_ptr(repl) && v_ptr(repl)->tt == T_STR) || v_is_byteslike(repl));
+  subj_check_mix(vm, re, ARG(2));
+  if (!fn_repl) subj_check_mix(vm, re, repl);  // 字面 repl 须与 pattern 同型
+  Value subj = ARG(2);
+  SubjV sv = subj_view(vm, subj, "subject");
+  SubjV rv = fn_repl ? SubjV{nullptr, 0, sv.is_b} : subj_view(vm, repl, "repl");
   int64_t count = 0;
   if (nargs >= 4 && !v_as_int64(vm, ARG(3), &count)) count = 0;
   StrBuf sb;
   sb.init();
   uint32_t last = 0, done = 0;
-  uint32_t pin_s = gc_pin(vm, v_ptrv(s));
+  uint32_t pin_s = gc_pin(vm, subj);
   uint32_t pin_m = gc_pin(vm, VAL_NONE);
-  re_iter_all(vm, re, s, [&](const int32_t* caps, uint32_t ng) {
+  re_iter_all(vm, re, sv, [&](const int32_t* caps, uint32_t ng) {
     if (count > 0 && done >= (uint32_t)count) return;
-    sb.put(vm, s->data + last, (uint32_t)caps[0] - last);
-    Value m = make_match(vm, re, s, caps);
+    sb.put(vm, sv.p + last, (uint32_t)caps[0] - last);
+    Value m = make_match(vm, re, subj, caps);
     vm.co->stack[pin_m] = m;
     if (fn_repl) {
       Value r = pyl_call(vm, repl, &m, 1);
-      Str* rs = pyl_strvalue(vm, r);
-      sb.put(vm, rs->data, rs->len);
+      SubjV rs = subj_view(vm, r, "repl callback result");  // str|bytes 均拼
+      sb.put(vm, rs.p, rs.n);
     } else {
-      Str* r = (Str*)v_ptr(repl);
-      for (uint32_t i = 0; i < r->len; i++) {
-        char ch = r->data[i];
-        if (ch == '\\' && i + 1 < r->len) {
-          char nx = r->data[i + 1];
+      for (uint32_t i = 0; i < rv.n; i++) {
+        char ch = rv.p[i];
+        if (ch == '\\' && i + 1 < rv.n) {
+          char nx = rv.p[i + 1];
           if (nx >= '0' && nx <= '9') {
             i++;
             uint32_t g = (uint32_t)(nx - '0');
             if (g <= ng && caps[2 * g] >= 0)
-              sb.put(vm, s->data + caps[2 * g], (uint32_t)(caps[2 * g + 1] - caps[2 * g]));
+              sb.put(vm, sv.p + caps[2 * g], (uint32_t)(caps[2 * g + 1] - caps[2 * g]));
             continue;
           }
           if (nx == '\\') { i++; sb.putc1(vm, '\\'); continue; }
@@ -1108,14 +1156,21 @@ static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict*) {
     done++;
     last = caps[1] >= caps[0] ? (uint32_t)caps[1] : (uint32_t)caps[0];
   });
-  if (s->len > last) sb.put(vm, s->data + last, s->len - last);
+  if (sv.n > last) sb.put(vm, sv.p + last, sv.n - last);
   gc_unpin(vm, pin_m);
   gc_unpin(vm, pin_s);
+  if (sv.is_b) {  // bytes 模式：缓冲直转 bytes
+    Bytes* b = pyl_new_bytes(vm, sb.p, sb.len);
+    sb.free_buf(vm);
+    return v_ptrv(b);
+  }
   return v_ptrv(sb.finish(vm, false));
 }
 static Value rn_split(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Regex* re = re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, 2));
-  Str* s = pyl_strvalue(vm, ARG(1));
+  subj_check_mix(vm, re, ARG(1));
+  Value subj = ARG(1);
+  SubjV sv = subj_view(vm, subj, "subject");
   int64_t maxsplit = 0;
   if (nargs >= 4 && !v_as_int64(vm, ARG(3), &maxsplit)) maxsplit = 0;
   List* out = pyl_new_list(vm);
@@ -1123,23 +1178,23 @@ static Value rn_split(VM& vm, uint32_t args_base, int nargs, Dict*) {
   uint32_t pin_it = gc_pin(vm, VAL_NONE);
   uint32_t last = 0, nsplits = 0;
   bool stop = false;
-  re_iter_all(vm, re, s, [&](const int32_t* caps, uint32_t ng) {
+  re_iter_all(vm, re, sv, [&](const int32_t* caps, uint32_t ng) {
     if (stop) return;
     if (maxsplit > 0 && nsplits >= (uint32_t)maxsplit) { stop = true; return; }
-    Value piece = v_ptrv(pyl_str_new(vm, s->data + last, (uint32_t)caps[0] - last, false));
+    Value piece = subj_slice(vm, subj, (int32_t)last, caps[0]);
     vm.co->stack[pin_it] = piece;
     list_push(vm, out, piece);
     for (uint32_t g = 1; g <= ng; g++) {
       int32_t a = caps[2 * g];
-      Value gp = a < 0 ? v_ptrv(pyl_str_new(vm, "", 0, false))
-                       : v_ptrv(pyl_str_new(vm, s->data + a, (uint32_t)(caps[2 * g + 1] - a), false));
+      Value gp = a < 0 ? subj_empty(vm, sv.is_b)
+                       : subj_slice(vm, subj, a, caps[2 * g + 1]);
       vm.co->stack[pin_it] = gp;
       list_push(vm, out, gp);
     }
     nsplits++;
     last = caps[1] >= caps[0] ? (uint32_t)caps[1] : (uint32_t)caps[0];
   });
-  Value tail = v_ptrv(pyl_str_new(vm, s->data + last, s->len - last, false));
+  Value tail = subj_slice(vm, subj, (int32_t)last, (int32_t)sv.n);
   vm.co->stack[pin_it] = tail;
   list_push(vm, out, tail);
   gc_unpin(vm, pin_it);
@@ -1147,28 +1202,40 @@ static Value rn_split(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(out);
 }
 static Value rn_escape(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  if (nargs < 1 || !(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
-    pyl_error(vm, EXC_TYPE, "re.escape expects str");
-  Str* s = (Str*)v_ptr(ARG(0));
+  if (nargs < 1 || !((v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR) ||
+                     v_is_byteslike(ARG(0))))
+    pyl_error(vm, EXC_TYPE, "re.escape expects str or bytes");
+  SubjV sv = subj_view(vm, ARG(0), "escape");
   StrBuf sb;
   sb.init();
-  for (uint32_t i = 0; i < s->len; i++) {
-    unsigned char c = (unsigned char)s->data[i];
-    if (isalnum(c) || c == '_' || c >= 0x80) sb.putc1(vm, (char)c);
+  for (uint32_t i = 0; i < sv.n; i++) {
+    unsigned char c = (unsigned char)sv.p[i];
+    if (isalnum(c) || c == '_' || (!sv.is_b && c >= 0x80)) sb.putc1(vm, (char)c);
     else { sb.putc1(vm, '\\'); sb.putc1(vm, (char)c); }
+  }
+  if (sv.is_b) {
+    Bytes* b = pyl_new_bytes(vm, sb.p, sb.len);
+    sb.free_buf(vm);
+    return v_ptrv(b);
   }
   return v_ptrv(sb.finish(vm, false));
 }
 
 // ---- Pattern 方法（MSELF = Regex；ARG(0)=self 与模块级 pattern 形位对齐）----
 static Value rm_match(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  return re_do_match(vm, as_regex(vm, MSELF), pyl_strvalue(vm, ARG(1)), 0);
+  Regex* re = as_regex(vm, MSELF);
+  subj_check_mix(vm, re, ARG(1));
+  return re_do_match(vm, re, ARG(1), 0);
 }
 static Value rm_search(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  return re_do_match(vm, as_regex(vm, MSELF), pyl_strvalue(vm, ARG(1)), 1);
+  Regex* re = as_regex(vm, MSELF);
+  subj_check_mix(vm, re, ARG(1));
+  return re_do_match(vm, re, ARG(1), 1);
 }
 static Value rm_fullmatch(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  return re_do_match(vm, as_regex(vm, MSELF), pyl_strvalue(vm, ARG(1)), 2);
+  Regex* re = as_regex(vm, MSELF);
+  subj_check_mix(vm, re, ARG(1));
+  return re_do_match(vm, re, ARG(1), 2);
 }
 static Value rm_findall(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return rn_findall(vm, args_base, nargs, nullptr);
@@ -1183,6 +1250,11 @@ static Value rm_split(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return rn_split(vm, args_base, nargs, nullptr);
 }
 // Pattern.groupindex() → {名: 组号}（方法形——CPython 为属性，见语言规范 §9a）
+// Pattern.pattern（方法形——CPython 为属性；返回原 str|bytes，v0.11）
+static Value rm_pattern(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)nargs;
+  return as_regex(vm, MSELF)->pattern;
+}
 static Value rm_groupindex(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Regex* re = as_regex(vm, MSELF);
   const RegexProg* prog = (const RegexProg*)re->prog;
@@ -1203,8 +1275,8 @@ static Value mm_group(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs <= 2) {  // 无索引（=0）或单索引（int/命名）→ 字符串
     uint32_t g = 0;
     if (nargs == 2 && !match_group_index(vm, m, ARG(1), &g)) return VAL_NONE;
-    Str* gs = match_group_str(vm, m, g);
-    return gs ? v_ptrv(gs) : VAL_NONE;
+    Value gv = match_group_val(vm, m, g);
+    return gv == VAL_UNDEF ? VAL_NONE : gv;
   }
   // 多索引 → tuple
   List* t = pyl_new_list(vm);
@@ -1212,8 +1284,8 @@ static Value mm_group(VM& vm, uint32_t args_base, int nargs, Dict*) {
   for (int i = 1; i < nargs; i++) {
     uint32_t gi;
     if (!match_group_index(vm, m, ARG(i), &gi)) return VAL_NONE;
-    Str* gs = match_group_str(vm, m, gi);
-    Value gv = gs ? v_ptrv(gs) : VAL_NONE;
+    Value gs = match_group_val(vm, m, gi);
+    Value gv = gs == VAL_UNDEF ? VAL_NONE : gs;
     list_push(vm, t, gv);
     vm.co->stack[pin] = v_ptrv(t);
   }
@@ -1228,8 +1300,8 @@ static Value mm_groupdict(VM& vm, uint32_t args_base, int nargs, Dict*) {
   uint32_t pin = gc_pin(vm, v_ptrv(d));
   for (auto& np : prog->names) {
     Str* name = pyl_str_new(vm, np.first.data(), (uint32_t)np.first.size(), true);
-    Str* gs = match_group_str(vm, m, np.second);
-    dict_set(vm, d, v_ptrv(name), gs ? v_ptrv(gs) : VAL_NONE);
+    Value gs = match_group_val(vm, m, np.second);
+    dict_set(vm, d, v_ptrv(name), gs == VAL_UNDEF ? VAL_NONE : gs);
     vm.co->stack[pin] = v_ptrv(d);
   }
   gc_unpin(vm, pin);
@@ -1240,8 +1312,8 @@ static Value mm_groups(VM& vm, uint32_t args_base, int nargs, Dict*) {
   List* t = pyl_new_list(vm);
   uint32_t pin = gc_pin(vm, v_ptrv(t));
   for (uint32_t g = 1; g <= m->ngrp; g++) {
-    Str* gs = match_group_str(vm, m, g);
-    list_push(vm, t, gs ? v_ptrv(gs) : VAL_NONE);
+    Value gs = match_group_val(vm, m, g);
+    list_push(vm, t, gs == VAL_UNDEF ? VAL_NONE : gs);
     vm.co->stack[pin] = v_ptrv(t);
   }
   Value r = v_ptrv(pyl_new_tuple(vm, t->items, t->size));
@@ -1294,8 +1366,10 @@ static void re_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {
 void re_free_prog(void* prog) { delete (RegexProg*)prog; }
 
 // 编译 + 失败抛 re.error（供模块函数与 re_arg_pattern 复用；非 static 供内部前向引用）
-Value re_compile_wrapped(VM& vm, Str* pat, uint32_t flags) {
-  RParser parser(pat->data, pat->len, flags);
+// v0.11：pat 为 str|bytes（bytes 模式错误消息不带原文——repr 拼接略）
+Value re_compile_wrapped(VM& vm, Value pat, uint32_t flags) {
+  SubjV pv = subj_view(vm, pat, "pattern");
+  RParser parser(pv.p, pv.n, flags);
   RNode ast;
   if (!parser.parse(ast)) {
     Value mv, cls;
@@ -1303,7 +1377,8 @@ Value re_compile_wrapped(VM& vm, Str* pat, uint32_t flags) {
         v_ptr(mv)->tt == T_MODULE &&
         dict_get(vm, ((Module*)v_ptr(mv))->globals, v_ptrv(pyl_str_c(vm, "error")), &cls) &&
         v_is_ptr(cls) && v_ptr(cls)->tt == T_TYPE) {
-      std::string msg = parser.err + " in pattern: " + std::string(pat->data, pat->len);
+      std::string msg = parser.err;
+      if (!pv.is_b) msg += " in pattern: " + std::string(pv.p, pv.n);
       Value args[1] = {v_ptrv(pyl_str_new(vm, msg.data(), (uint32_t)msg.size(), false))};
       Value inst = pyl_call(vm, cls, args, 1);
       pyl_throw(vm, inst);
@@ -1368,6 +1443,7 @@ void rt_register_re(VM& vm) {
   re_method(vm, PK_REGEX, "finditer", rm_finditer);
   re_method(vm, PK_REGEX, "sub", rm_sub);
   re_method(vm, PK_REGEX, "split", rm_split);
+  re_method(vm, PK_REGEX, "pattern", rm_pattern);      // v0.11（方法形，同 groupindex）
   re_method(vm, PK_REGEX, "groupindex", rm_groupindex);
   re_method(vm, PK_REMATCH, "group", mm_group);
   re_method(vm, PK_REMATCH, "groupdict", mm_groupdict);

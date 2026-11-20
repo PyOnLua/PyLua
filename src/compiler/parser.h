@@ -1359,7 +1359,7 @@ struct Parser {
             advance();
             Node* arg = parse_expr();
             if (!arg) return nullptr;
-            arg->star = true;
+            arg->unpack = true;  // 星号展开独立标志（NK_Comp.star 是生成器标志）
             n->kids.push_back(arg);
           } else if (at_op(P_DSTAR)) {
             advance();

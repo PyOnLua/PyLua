@@ -17,6 +17,7 @@
 #include <windows.h>
 #else
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -205,14 +206,204 @@ static Value os_sep(VM& vm, uint32_t args_base, int nargs, Dict*) {
 #endif
 }
 // os.sep 为字符串常量（v0.4 修正：此前误注册为 0 参函数）
+// ---- 进程执行底座（v0.11 启用，用户裁定撤销原禁用策略）----
+// 统一显式进程创建（Win: CreateProcessW + "cmd.exe /c"；POSIX: fork +
+// execl(_PATH_BSHELL,"-c")——paths.h：Linux/macOS/BSD=/bin/sh、Android=
+// /system/bin/sh、iOS 编译期拒绝），不经 C 运行库 system()/popen()——语义同源、
+// 进程/句柄可控。捕获用临时文件重定向（免双管道死锁；等完成读回，字节原样
+// 入 str 不转码——Windows 控制台非 UTF-8 代码页时乱码风险与 CPython 不指定
+// encoding 时一致，文档注明）。
+// mode 位：1=捕获 stdout 2=捕获 stderr 4=隐藏窗口（Win: CREATE_NO_WINDOW；
+//          直通+隐藏组合输出无处去=丢弃，文档注明）8=stdout→丢弃 16=stderr→丢弃
+// 返回 (rc, stdout, stderr)；未捕获流为 ''。rc：Win=退出码；POSIX=退出码
+//（正）或 128+信号——os.system 的 POSIX wait-status 原值差异记入已知问题。
+static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode);
+
 static Value os_system(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   NA1();
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "system expects str");
-  // 受限执行：仅允许白名单命令形态（echo/dir/ls 等）→ v1 直接禁止，避免命令注入
-  pyl_error(vm, EXC_RUNTIME, "os.system is disabled in this build");
+  Str* cmd = (Str*)v_ptr(ARG(0));
+  // CPython os.system 语义：直通父进程 stdio，返回退出码。mode=0：不捕获不
+  // 隐藏——Windows 子进程共享父 console（console 程序下无新窗）
+  Value r = pyl_spawn_run(vm, cmd, 0);
+  return ((Tuple*)v_ptr(r))->items[0];
 }
+
+// subprocess 底座（prelude SUBPROCESS_SRC 经 builtins 注入调用）
+static Value sub_spawn(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)nargs;
+  if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
+    pyl_error(vm, EXC_TYPE, "__sub_spawn expects (str, int)");
+  int64_t mode = 0;
+  v_as_int64(vm, ARG(1), &mode);
+  return pyl_spawn_run(vm, (Str*)v_ptr(ARG(0)), mode);
+}
+
+#ifdef _WIN32
+static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode) {
+  // 命令行 "cmd.exe /c <cmd>"（UTF-8 → UTF-16；前缀长取运行时 size——
+  // 曾按字面数 12 写偏一位致 NUL 截断命令行、cmd 空跑恒 rc=0）
+  int wn = MultiByteToWideChar(CP_UTF8, 0, cmd->data, (int)cmd->len + 1, nullptr, 0);
+  std::wstring line(L"cmd.exe /c ");
+  size_t plen = line.size();  // = 11
+  line.resize(plen + (size_t)wn - 1);
+  MultiByteToWideChar(CP_UTF8, 0, cmd->data, (int)cmd->len + 1,
+                      line.data() + plen, wn);
+  bool useo = (mode & (1 | 8)) != 0, usee = (mode & (2 | 16)) != 0;
+  wchar_t to[MAX_PATH] = L"", te[MAX_PATH] = L"";
+  HANDLE ho = INVALID_HANDLE_VALUE, he = INVALID_HANDLE_VALUE;
+  SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+  if (useo) {  // 可继承临时文件句柄（捕获读回 / 丢弃即弃）
+    wchar_t dir[MAX_PATH];
+    if (GetTempPathW(MAX_PATH, dir) && GetTempFileNameW(dir, L"pl", 0, to))
+      ho = CreateFileW(to, GENERIC_WRITE | GENERIC_READ, FILE_SHARE_READ, &sa,
+                       CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  }
+  if (usee) {
+    wchar_t dir[MAX_PATH];
+    if (GetTempPathW(MAX_PATH, dir) && GetTempFileNameW(dir, L"pl", 0, te))
+      he = CreateFileW(te, GENERIC_WRITE | GENERIC_READ, FILE_SHARE_READ, &sa,
+                       CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  }
+  STARTUPINFOW si;
+  PROCESS_INFORMATION pi;
+  memset(&si, 0, sizeof(si));
+  memset(&pi, 0, sizeof(pi));
+  si.cb = sizeof(si);
+  bool use_handles = useo || usee;
+  if (use_handles) {
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = useo ? ho : GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdError = usee ? he : GetStdHandle(STD_ERROR_HANDLE);
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+  }
+  // 捕获/丢弃（无 console 输出需求）或显式隐藏 → 不建新窗；纯直通 → 共享父
+  // console（CPython os.system 行为）
+  DWORD flags = (use_handles || (mode & 4)) ? CREATE_NO_WINDOW : 0;
+  int64_t rc = -1;
+  if (CreateProcessW(nullptr, line.data(), nullptr, nullptr, TRUE, flags,
+                     nullptr, nullptr, &si, &pi)) {
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    rc = (int64_t)code;
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+  }
+  auto readback = [&](HANDLE h) {  // 读回临时文件（句柄以读写打开，seek 0 重读）
+    SetFilePointer(h, 0, nullptr, FILE_BEGIN);
+    char buf[8192];
+    DWORD got;
+    StrBuf sb;
+    sb.init();
+    while (ReadFile(h, buf, sizeof(buf), &got, nullptr) && got > 0)
+      sb.put(vm, buf, got);
+    return sb.finish(vm, false);
+  };
+  uint32_t pin_o = gc_pin(vm, VAL_NONE), pin_e = gc_pin(vm, VAL_NONE);
+  Value out = v_ptrv(pyl_str_new(vm, "", 0, false));
+  Value errv = v_ptrv(pyl_str_new(vm, "", 0, false));
+  if (ho != INVALID_HANDLE_VALUE) {
+    if (mode & 1) {
+      out = v_ptrv(readback(ho));
+      vm.co->stack[pin_o] = out;
+    }
+    CloseHandle(ho);
+    if (to[0]) DeleteFileW(to);
+  }
+  if (he != INVALID_HANDLE_VALUE) {
+    if (mode & 2) {
+      errv = v_ptrv(readback(he));
+      vm.co->stack[pin_e] = errv;
+    }
+    CloseHandle(he);
+    if (te[0]) DeleteFileW(te);
+  }
+  Value items[3] = {pyl_int(vm, rc), out, errv};
+  Value r = v_ptrv(pyl_new_tuple(vm, items, 3));
+  gc_unpin(vm, pin_e);
+  gc_unpin(vm, pin_o);
+  return r;
+}
+#else  // POSIX：fork + 临时文件 dup2 + shell -c；mode&4（隐藏）无窗口概念忽略
+// 平台矩阵（v0.11）：
+//   Linux/macOS/BSD：_PATH_BSHELL（paths.h——glibc/musl/Bionic/BSD 全提供）
+//   Android：Bionic 的 _PATH_BSHELL = /system/bin/sh（无 /bin/sh——曾硬编码
+//     "/bin/sh" 在 Android 必失败退 127）
+//   iOS：应用沙箱禁 exec 外部二进制（App Store 政策）——编译期拒绝（CPython
+//     on iOS 同样不可用 subprocess）
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+static Value pyl_spawn_run(VM& vm, Str*, int64_t) {
+  pyl_error(vm, EXC_RUNTIME,
+            "subprocess/os.system is not available on iOS (sandbox)");
+}
+#else
+#include <paths.h>
+#include <errno.h>
+static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode) {
+  bool useo = (mode & (1 | 8)) != 0, usee = (mode & (2 | 16)) != 0;
+  char po[64] = "", pe[64] = "";
+  int fo = -1, fe = -1;
+  if (useo) {
+    snprintf(po, sizeof(po), "/tmp/pylua_sub_XXXXXX");
+    fo = mkstemp(po);
+  }
+  if (usee) {
+    snprintf(pe, sizeof(pe), "/tmp/pylua_sub_XXXXXX");
+    fe = mkstemp(pe);
+  }
+  pid_t pid = fork();
+  if (pid == 0) {  // 子：重定向后 exec（失败 _exit 127）
+    if (useo) dup2(fo, STDOUT_FILENO);
+    if (usee) dup2(fe, STDERR_FILENO);
+    execl(_PATH_BSHELL, "sh", "-c", cmd->data, (char*)nullptr);
+    _exit(127);
+  }
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}  // 信号中断重试
+  int64_t rc = WIFEXITED(status) ? WEXITSTATUS(status)
+                                 : 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+  auto readfd = [&](int fd) {
+    lseek(fd, 0, SEEK_SET);
+    char buf[8192];
+    ssize_t got;
+    StrBuf sb;
+    sb.init();
+    while ((got = read(fd, buf, sizeof(buf))) > 0) sb.put(vm, buf, (uint32_t)got);
+    return sb.finish(vm, false);
+  };
+  uint32_t pin_o = gc_pin(vm, VAL_NONE), pin_e = gc_pin(vm, VAL_NONE);
+  Value out = v_ptrv(pyl_str_new(vm, "", 0, false));
+  Value errv = v_ptrv(pyl_str_new(vm, "", 0, false));
+  if (fo >= 0) {
+    if (mode & 1) {
+      out = v_ptrv(readfd(fo));
+      vm.co->stack[pin_o] = out;
+    }
+    close(fo);
+    if (po[0]) unlink(po);
+  }
+  if (fe >= 0) {
+    if (mode & 2) {
+      errv = v_ptrv(readfd(fe));
+      vm.co->stack[pin_e] = errv;
+    }
+    close(fe);
+    if (pe[0]) unlink(pe);
+  }
+  Value items[3] = {pyl_int(vm, rc), out, errv};
+  Value r = v_ptrv(pyl_new_tuple(vm, items, 3));
+  gc_unpin(vm, pin_e);
+  gc_unpin(vm, pin_o);
+  return r;
+}
+#endif  // TARGET_OS_IPHONE
+#endif  // _WIN32 / POSIX
 static Value os_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   NA1();
@@ -758,6 +949,15 @@ void rt_register_stdlib(VM& vm) {
   Module* json = new_module(vm, "json");
   mod_fn(vm, json, "dumps", js_dumps);
   mod_fn(vm, json, "loads", js_loads);
+
+  {  // subprocess 底座入 builtins（v0.11；prelude SUBPROCESS_SRC 经全局名消费，
+     // 同 __net_* 口径——模块私有 native 以 __ 前缀挂 builtins）
+    Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
+    n->name = pyl_str_c(vm, "__sub_spawn");
+    n->fn = sub_spawn;
+    n->user = nullptr;
+    dict_set(vm, vm.builtins, v_ptrv(n->name), v_ptrv(n));
+  }
 
   Module* gcm = new_module(vm, "gc");
   mod_fn(vm, gcm, "collect", gc_collect);

@@ -1,0 +1,28 @@
+# 245: 星号展开 × 内联推导式（v0.11 修复：调用实参星号独立 unpack 标志——
+# 曾与 NK_Comp 生成器标志撞 star 字段致 f(*[x for ...]) 崩溃/星号丢失；
+# 期望由 CPython 3.12 生成——语义与 CPython 一致）
+def f(*a):
+    return list(a)
+print(f(*[x * 2 for x in range(4)]))
+print(f(*{k: v for k, v in [('a', 1), ('b', 2)]}))      # dict 推导式展开=迭代键
+print(f(*{x for x in [9, 8]}))
+g = (x for x in range(3))
+print(f(*g))                                            # 生成器表达式展开（不回归）
+print(f(0, *[1, 2], 3))
+print(f(*[1, 2], *[3]))
+def kw(*a, **k):
+    return (list(a), k)
+print(kw(*[1, 2], *[3]))
+d = {'k': 9}
+print(kw(*[1], **d))
+import asyncio
+async def main():
+    await asyncio.sleep(0)
+    return f(*[y for y in range(3)])                    # async 内同语义
+print(asyncio.run(main()))
+def deep(n):
+    def inner(*parts):
+        return sum(parts)
+    return inner(*[n + i for i in range(5)])
+print(deep(10))
+print([f(*[x for x in range(r)]) for r in range(4)])    # 嵌套（推导式内星号推导式）

@@ -354,7 +354,7 @@ struct Codegen {
           bool has_star = false, has_dstar = false;
           if (is_call)
             for (Node* a : right->kids) {
-              if (a->star && a->kind != NK_Comp) has_star = true;
+              if (a->unpack) has_star = true;
               if (a->dstar) has_dstar = true;
             }
           bool has_kw = is_call && !right->names.empty();
@@ -395,7 +395,7 @@ struct Codegen {
           size_t ki = 0;
           for (size_t ai = 0; ai < right->kids.size(); ai++) {
             Node* a = right->kids[ai];
-            if (a->star && a->kind != NK_Comp) {
+            if (a->unpack) {
               int r = exp(fs, a);
               if (err.msg.size()) return 0;
               int f2 = fs->reg();
@@ -870,7 +870,7 @@ struct Codegen {
     }
     bool has_star = false, has_dstar = false;
     for (Node* a : e->kids) {
-      if (a->star && a->kind != NK_Comp) has_star = true;   // NK_Comp.star 是"生成器"标志，非 * 展开
+      if (a->unpack) has_star = true;   // 星号展开独立标志（NK_Comp.star 是"生成器"标志）
       if (a->dstar) has_dstar = true;
     }
     bool has_kw = !e->names.empty() || has_dstar;
@@ -897,8 +897,8 @@ struct Codegen {
     size_t ki = 0;
     for (size_t ai = 0; ai < e->kids.size(); ai++) {
       Node* a = e->kids[ai];
-      // NK_Comp.star 是"生成器实参"标志（f(x for x in y)），不是 * 展开语义
-      if (a->star && a->kind != NK_Comp) {
+      // 星号展开独立标志；NK_Comp.star 是"生成器实参"标志（f(x for x in y)）
+      if (a->unpack) {
         int r = exp(fs, a);
         if (err.msg.size()) return 0;
         int f = fs->reg();

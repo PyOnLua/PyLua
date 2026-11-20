@@ -1,9 +1,9 @@
-# 存量 codegen 缺陷复现（v0.10 threads 交付中发现；与 threads 无关——纯 asyncio）：
-# async def 内局部变量 + await 超过约 15 个时，低位寄存器被 await 脱糖临时量清写，
-# 首个局部变量读回 NameError（疑似 4-bit 寄存器域/脱糖槽位分配问题）。
-# 复现：pylua tests/await_regs_bug_repro.pyl → NameError: name 'p1' is not defined
-# 12 个局部不触发、16 个触发（_t12/_t16 二分）。修复前规避：协程内控制局部数
-# （拆小函数），或 await 后再使用变量前重新赋值。
+# 历史 codegen 红灯复现（v0.10 threads 交付中发现）——已定因修复、v0.11 摘牌：
+# 真因不是寄存器域（指令 A/B/C 均 8-bit），而是 strtab_grow 扩容迁移用旧 cap 掩码 →
+# 同名串重复驻留 → Str* 身份失效 → 局部绑定被错编 GETGLOBAL → NameError
+# （"12 个局部不触发、16 个触发"即驻留池 75% 扩容阈值的规模表现；修复见
+# src/core/string.cpp strtab_grow）。回归门禁：tests/suite/247_await_regs.pyl
+# （全量读回加强版）。本脚本保留作历史参照。
 import asyncio
 
 def pad():

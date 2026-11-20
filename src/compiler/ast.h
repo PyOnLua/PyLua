@@ -73,7 +73,11 @@ struct Node {
   std::vector<Str*> names;   // kwargs 名 / global 名
   std::vector<int> ops;      // Compare 运算符序列
   std::vector<FStrPart> fparts;  // NK_FStr 部件
-  bool star = false, dstar = false;  // 调用 */** 或参数 */
+  bool star = false, dstar = false;  // 调用 */** 或参数 */；NK_Comp: star=生成器表达式标志
+  bool unpack = false;               // 调用实参 * 展开（独立于 star——防与推导式
+                                     // 生成器标志撞车：f(*[x for ...]) 曾被误判为
+                                     // 生成器实参直通 → 星号丢失+列表推导式变惰性
+                                     // 生成器+下游崩溃，v0.11 修复）
   bool paren_tuple = false;  // 显式括号 tuple（单元素 (x,)）；NK_Comp 上复用为 dict comp 标志
   bool setlike = false;      // NK_Comp：集合推导式标志
   bool async_fn = false;     // NK_Def：async def（v0.8——协程函数，调用产 coroutine；await 语法仅其体内合法）

@@ -1,0 +1,20 @@
+# 248_bigpow_guard — 超大幂/左移护栏（v0.11 廉价堵洞）+ 右移巨 n short-circuit。
+# 护栏为 pylua 特有分歧点（CPython 无上限），期望手冻：结果位数估算 ≥ 1e8 bit 的
+# 幂/左移入口即抛 OverflowError（O(n²) 乘法下 2**10**8 量级为小时级假死且循环
+# 不可中断）；1e7 bit 内（如 2**10**6/2**10**7）仍合法慢跑，不进套件。
+# 右移修：x >> 巨 n 不再先算 2^n 再整除（1 >> 10**7 曾付 77s 幂价），short-circuit
+# 直得 0/-1（负数地板语义）。前两行与末行 CPython 输出逐字节一致。
+print(1 >> 10**7, -1 >> 10**7, 5 >> 100, -5 >> 100)
+print(7 >> 2, -7 >> 2, 1 << 10, -(1 << 10))
+print(2 ** 100 == 1 << 100)
+try:
+    x = 3 ** (10**8)            # 2e8 bit > 上限：入口即抛（CPython 会真算，勿对拍）
+    print('no-guard-pow')
+except OverflowError:
+    print('guarded-pow')
+try:
+    x = 1 << (10**8)            # 30*1 + 1e8 ≥ 上限
+    print('no-guard-shift')
+except OverflowError:
+    print('guarded-shift')
+print(1 ** (10**9), (-1) ** (10**9 + 1))   # |底|≤1 恒等特判不拦：秒回 1/-1

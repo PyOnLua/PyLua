@@ -210,9 +210,11 @@ struct ByteArray { GCObject h; uint8_t* data; uint32_t size; uint32_t cap; };
 // binary=1（'b' 模式）→ read/readline 产 bytes、write 收 str|bytes（v0.10）
 struct File     { GCObject h; FILE* fp; uint8_t writable; uint8_t closed; uint8_t binary; };
 // 正则（re 模块）：prog → C++ RegexProg（编译产物；GC 回收时 delete）
-struct Regex    { GCObject h; Str* pattern; uint32_t flags; void* prog; };
-// 正则匹配结果：spans[2i..2i+1] = 组 i 的 [start,end)（组 0 = 整体）
-struct ReMatch  { GCObject h; Str* subject; Regex* re; uint32_t ngrp; int32_t spans[]; };
+// pattern 为 Value（str|bytes，v0.11——bytes 模式产 bytes 组；repr/属性原样）
+struct Regex    { GCObject h; Value pattern; uint32_t flags; void* prog; };
+// 正则匹配结果：spans[2i..2i+1] = 组 i 的 [start,end)（组 0 = 整体）；
+// subject 为 Value（str|bytes，v0.11——组切片按其类型产 str|bytes）
+struct ReMatch  { GCObject h; Value subject; Regex* re; uint32_t ngrp; int32_t spans[]; };
 // dict 动态视图：kind 0=keys 1=values 2=items（随源字典变动）
 struct DictView { GCObject h; Dict* d; uint8_t kind; };
 // threads 模块（v0.10）：句柄式 GC 对象——实体（队列/线程）在进程级 native 注册表
