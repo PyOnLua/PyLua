@@ -208,6 +208,48 @@ BigInt* umul_small(VM& vm, const BigInt* a, uint32_t m, bool keep_extra) {
 }
 
 // 幅度除法（Knuth D，base 10^9；qhat 估计与两肢检验中间量 < 10^18 落 uint64）
+// ---- D&C 分治除法（v0.11 #19 补；Burnikel-Ziegler 同族，O(M(n)·log n)）----
+void udivmod(VM& vm, const BigInt* a, const BigInt* b, BigInt** q_out, BigInt** r_out);
+// 自证不变式：q_hi = ⌊u_hi/v⌋, r_hi = u_hi mod v；则
+//   u = q_hi·v·B^h + (r_hi·B^h + u_lo) ⇒ 商 = q_hi·B^h + ⌊u_mid/v⌋，
+//   u_mid = r_hi·B^h + u_lo < 2v·B^h ⇒ q_lo ≤ 2B^h−1（h+1 肢内）。
+// 递归：u_hi/u_mid 规模 ~m/2；乘减走 Karatsuba umul。base：m ≤ 2n 一次 Knuth D。
+// GC：递归中间量均为裸局部 → 整树 freeze（入口包裹）。
+static void dc_divmod_rec(VM& vm, const BigInt* a, const BigInt* b, BigInt** q_out, BigInt** r_out) {
+  uint32_t m = a->len, n = b->len;
+  if (m <= 2 * n) {  // base：一次 Knuth D（udivmod 内部自规范化）
+    udivmod(vm, a, b, q_out, r_out);
+    return;
+  }
+  uint32_t h = m / 2;               // 低半肢数（保证 m-h ≥ n：m > 2n ⇒ h < m-n）
+  BigInt* u_hi = limb_slice(vm, a, h, m);
+  BigInt* u_lo = limb_slice(vm, a, 0, h);
+  BigInt *q_hi, *r_hi;
+  dc_divmod_rec(vm, u_hi, b, &q_hi, &r_hi);
+  // u_mid = r_hi·B^h + u_lo（手工拼接，避免一次乘 B^h 的 O(M(n)) 浪费）
+  BigInt* u_mid = bi_alloc(vm, h + r_hi->len + 1, false);
+  memset(u_mid->limbs, 0, (size_t)(h + r_hi->len + 1) * sizeof(uint32_t));
+  memcpy(u_mid->limbs, u_lo->limbs, u_lo->len * sizeof(uint32_t));
+  memcpy(u_mid->limbs + h, r_hi->limbs, r_hi->len * sizeof(uint32_t));
+  bi_trim(u_mid);
+  BigInt *q_lo, *r_lo;
+  dc_divmod_rec(vm, u_mid, b, &q_lo, &r_lo);
+  // 商 = q_hi·B^h + q_lo（同理手工拼接）
+  BigInt* q = bi_alloc(vm, h + q_hi->len + 1, false);
+  memset(q->limbs, 0, (size_t)(h + q_hi->len + 1) * sizeof(uint32_t));
+  memcpy(q->limbs, q_lo->limbs, q_lo->len * sizeof(uint32_t));
+  memcpy(q->limbs + h, q_hi->limbs, q_hi->len * sizeof(uint32_t));
+  bi_trim(q);
+  *q_out = q;
+  *r_out = r_lo;
+}
+
+static void dc_divmod(VM& vm, const BigInt* a, const BigInt* b, BigInt** q_out, BigInt** r_out) {
+  vm.gc.freeze++;
+  dc_divmod_rec(vm, a, b, q_out, r_out);
+  vm.gc.freeze--;
+}
+
 void udivmod(VM& vm, const BigInt* a, const BigInt* b, BigInt** q_out, BigInt** r_out) {
   int c = ucmp(a, b);
   if (c < 0) {
@@ -239,6 +281,10 @@ void udivmod(VM& vm, const BigInt* a, const BigInt* b, BigInt** q_out, BigInt** 
     bi_trim(r);
     *q_out = q;
     *r_out = r;
+    return;
+  }
+  if (b->len >= 32 && a->len > 2 * b->len) {  // v0.11：大数走 D&C 分治
+    dc_divmod(vm, a, b, q_out, r_out);
     return;
   }
   uint32_t n = b->len, m = a->len - n;
@@ -527,6 +573,51 @@ Value big_arith(VM& vm, Op op, BigInt* a, BigInt* b) {
   }
 }
 
+namespace {
+// 2^32 肢转换（实现于下方位运算区；右移位截断复用）
+std::vector<uint32_t> bi_to_bits(const BigInt* b);
+BigInt* bits_to_bi(VM& vm, const std::vector<uint32_t>& v);
+// 右移位截断（v0.11）：转 2^32 肢丢低位再转回——省 2^n 幂构造与 Knuth D
+//（两段 O(n²) 紧循环 vs 幂 O(M(n)log n)+除法 O(n·m)）；负数地板语义：
+// -|a| >> n = -⌈|a|/2^n⌉（丢位非零则无符号商 +1）
+BigInt* shift_right_bits(VM& vm, const BigInt* a, uint64_t n) {
+  std::vector<uint32_t> bits = bi_to_bits(a);
+  uint64_t drop = n >> 5, rem = n & 31;
+  bool dropped_nonzero = false;  // 被丢位是否非零（负数地板修正依据）
+  for (uint64_t k = 0; k < drop && k < bits.size(); k++)
+    if (bits[k]) { dropped_nonzero = true; break; }
+  if (drop >= bits.size()) {
+    // 全部位被丢：0 / -1（地板）——零幅 BigInt 表达（正 trim 成 0；负幅 1 + neg）
+    BigInt* q0 = bi_alloc(vm, 1, false);
+    q0->limbs[0] = a->neg ? 1 : 0;
+    bi_trim(q0);
+    if (a->neg && q0->len) q0->neg = 1;
+    return q0;
+  }
+  bits.erase(bits.begin(), bits.begin() + (ptrdiff_t)drop);  // 丢整肢
+  if (rem) {
+    // 仅 bits[0] 的低 rem 位是真丢位（其余肢低位经 (32-rem) 左移入下一低位肢）
+    if (bits[0] & ((1u << rem) - 1)) dropped_nonzero = true;
+    for (uint32_t k = 0; k < bits.size(); k++) {
+      uint32_t nx = bits[k] >> rem;
+      if (k + 1 < bits.size()) nx |= bits[k + 1] << (32 - rem);
+      bits[k] = nx;
+    }
+  }
+  BigInt* q = bits_to_bi(vm, bits);
+  if (a->neg) {
+    if (dropped_nonzero) {  // -⌈x/2^n⌉ = -((x>>n)+1)
+      BigInt* one = bi_from_i64(vm, 1);
+      BigInt* adj = uadd(vm, q, one);
+      adj->neg = 1;
+      return adj;
+    }
+    q->neg = 1;
+  }
+  return q;
+}
+}  // namespace
+
 Value big_shift(VM& vm, BigInt* a, int64_t n, bool left) {
   if (n < 0) pyl_error(vm, EXC_VALUE, "negative shift count");
   if (a->len == 0) return pyl_int(vm, 0);
@@ -543,10 +634,18 @@ Value big_shift(VM& vm, BigInt* a, int64_t n, bool left) {
   // 右移巨 n short-circuit：n ≥ 全部位数上界（30/肢）时商恒 0（正）/ -1（负，地板
   // 语义）——不再先算 2^n 再整除（1 >> 10**7 曾为此付 77s 幂价才得 0）
   if ((uint64_t)n >= 30ull * a->len) return pyl_int(vm, a->neg ? -1 : 0);
-  // a >> n = a // 2^n（Python 地板语义：负数右移向 -inf）
-  BigInt* p2 = bi_of_value(vm, big_pow_i(vm, 2, n));  // 2^n 小值时 canonical 为 i64
-  BigInt *q, *r;
-  signed_divmod(vm, a, p2, &q, &r);
+  // 右移分派（v0.11）：小 n 走幂+Knuth D（除数 2^n 肢数小，O(商×除数) 远优——
+  // 1Mbit>>65 实测位截断反慢百倍）；大 n 走 2^32 位截断（转换两段 O(n²) 恒定，
+  // Knuth D 随除数线性变差）。阈值 4096 bit ≈ 除数 137 肢交叉点
+  if ((uint64_t)n <= 4096) {
+    BigInt* p2 = bi_of_value(vm, big_pow_i(vm, 2, n));
+    BigInt *q, *r;
+    signed_divmod(vm, a, p2, &q, &r);
+    return bi_canonical(vm, q);
+  }
+  vm.gc.freeze++;
+  BigInt* q = shift_right_bits(vm, a, (uint64_t)n);
+  vm.gc.freeze--;
   return bi_canonical(vm, q);
 }
 
@@ -576,25 +675,32 @@ std::vector<uint32_t> bi_to_bits(const BigInt* b) {
 }
 
 // base 2^32 小端肢（幅度）→ BigInt：自高位起 value = value*2^32 + limb
+// v0.11 修：预分配单次 bi_alloc（原 while(carry) 每进一位全量重分配+拷贝 →
+// O(n²) 内存且 freeze 下全部滞留，1Mbit 右移实测 ~2.2GB 爆 OOM；v0.7 小数未暴露）。
+// GC 纪律：freeze 保留（调用方裸局部持有返回值）
 BigInt* bits_to_bi(VM& vm, const std::vector<uint32_t>& v) {
-  BigInt* r = bi_alloc(vm, 2, false);
-  r->len = 0;
-  for (uint32_t k = v.size(); k-- > 0;) {
+  vm.gc.freeze++;
+  if (v.empty()) { vm.gc.freeze--; return bi_alloc(vm, 0, false); }
+  // 容量上界：每 10^9 肢容 log2(10^9)≈29.9 bit——分母取 29 才安全（曾误用 30，
+  // 6251 肢越界写 23 肢 → 堆损坏静默 abort）
+  uint32_t cap = (uint32_t)(v.size() * 32 / 29 + 2);
+  BigInt* r = bi_alloc(vm, cap, false);
+  uint32_t len = 0;
+  for (uint32_t k = (uint32_t)v.size(); k-- > 0;) {  // MSB-first 竖式
     uint64_t carry = v[k];
-    for (uint32_t j = 0; j < r->len; j++) {
+    for (uint32_t j = 0; j < len; j++) {
       uint64_t cur = (uint64_t)r->limbs[j] * 4294967296ull + carry;
       r->limbs[j] = (uint32_t)(cur % BI_BASE);
       carry = cur / BI_BASE;
     }
-    while (carry) {
-      BigInt* nr = bi_alloc(vm, r->len + 1, false);
-      memcpy(nr->limbs, r->limbs, r->len * sizeof(uint32_t));
-      nr->limbs[r->len] = (uint32_t)(carry % BI_BASE);
+    while (carry) {  // 进位只追加高位新肢（[len..cap) 预留，只写不读）
+      r->limbs[len++] = (uint32_t)(carry % BI_BASE);
       carry /= BI_BASE;
-      r = nr;
     }
   }
+  r->len = len;  // 截断预留区（bi_alloc 不清零——垃圾尾不读；trim 只看 [0,len)）
   bi_trim(r);
+  vm.gc.freeze--;
   return r;
 }
 
