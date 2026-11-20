@@ -1,0 +1,44 @@
+# 252_asyncfix — async 修复回归（v0.11）：① 关键字实参（曾静默丢弃落默认参——
+# Coroutine.gen_kw 随懒启动携带，HEAD v0.10 起存量）；② task 内 sock_accept
+# （曾记录"不恢复"——复核为 kw 丢弃下游症状，修复后全链畅通）。
+# ①② 语义段 CPython 3.12 对拍生成；网络段输出确定性（端口动态无关）同源对拍。
+import asyncio
+
+async def kw2(x, y=None, *, z=3):
+    return (x, y, z)
+
+async def kwstar(x, *a, y=9, **kw):
+    return (x, a, y, kw)
+
+async def main():
+    print(await kw2(1, 2))
+    print(await kw2(1, y=2))
+    print(await kw2(1, z=7, y=5))
+    print(await kw2(x=8))
+    print(await kwstar(1, 2, 3, y=4, w=5))
+    # task 内嵌套 async+kw（gen_kw 经 Task.__step 首启消费）
+    async def inner():
+        return await kw2(1, y=99)
+    t = asyncio.create_task(inner())
+    await asyncio.sleep(0.01)
+    print(await t)
+    # task 内 sock_accept（main 侧 client 对拍回显；原"不恢复"记录摘牌复核）
+    lfd, port = asyncio.start_server(0)
+    async def echo_server():
+        afd = await asyncio.sock_accept(lfd)
+        await asyncio.sock_sendall(afd, b'hi')
+        asyncio.sock_close(afd)
+        return 'srv'
+    st = asyncio.create_task(echo_server())
+    await asyncio.sleep(0.02)
+    ct = asyncio.create_task(client(port))
+    print(await st, await ct)
+    asyncio.sock_close(lfd)
+
+async def client(port):
+    r = await asyncio.open_connection('127.0.0.1', port)
+    data = await asyncio.sock_recv(r)
+    asyncio.sock_close(r)
+    return data
+
+asyncio.run(main())
