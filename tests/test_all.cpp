@@ -373,6 +373,10 @@ static void test_bigint_karatsuba() {
       "x = 7 ** 1500\n"
       "y = 11 ** 1200\n"
       "print((x * y) // y == x, (x * y) // x == y)\n"
+      "b2 = 10 ** 40000 - 7\n"     // v0.11 D&C 除法：4445÷1057 肢跨分治阈值
+      "c2 = 3 ** 5000\n"
+      "print((b2 // c2) * c2 + (b2 % c2) == b2)\n"
+      "print((-b2) // c2 == -((b2 + c2 - 1) // c2))\n"
       "print((10 ** 600 - 1) * (10 ** 600 - 1) == 10 ** 1200 - 2 * 10 ** 600 + 1)\n"
       "print((2 ** 2000 * 3 ** 2000) // 3 ** 2000 == 2 ** 2000)\n"
       "print(x * 0 == 0, x * y == y * x)\n";
@@ -386,7 +390,7 @@ static void test_bigint_karatsuba() {
   buf[gn] = 0;
   fclose(cap);
   CHECK(rc == 0);
-  CHECK(strcmp(buf, "True True\nTrue\nTrue\nTrue True\n") == 0);
+  CHECK(strcmp(buf, "True True\nTrue\nTrue\nTrue\nTrue\nTrue True\n") == 0);
   vm_destroy(vm);
   mark("[t] kara OK\n");
 }

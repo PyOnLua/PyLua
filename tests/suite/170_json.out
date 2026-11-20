@@ -20,8 +20,32 @@ True
 inf
 [1,2]
 {"1":"a","2.5":"b"}
+TE:Object of type P
 ["P!",1]
 null true false
+VE:Circular reference detected
+VE:cycle-dict
+{"a":[2,3],"b":1,"c":"\u4E2D\u6587"}
+{"b":1,"a":[2,3],"c":"中文"}
+{
+  "b": 1,
+  "a": [
+    2,
+    3
+  ],
+  "c": "\u4E2D\u6587"
+}
+[
+    {
+        "b": 1,
+        "a": [
+            2,
+            3
+        ],
+        "c": "\u4E2D\u6587"
+    }
+]
+VE:indent-3
 VE:json: unexpected end of data
 VE:json: unexpected end of data
 VE:json: unexpected end of data

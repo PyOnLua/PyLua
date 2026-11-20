@@ -37,14 +37,48 @@ print(json.dumps({'f': 2.5, 'g': 0.1, 'h': -3.0, 'i': 1e21, 'j': 1.5e-7, 'k': -0
 print(json.loads('[1.5, 2.25, -0.5, 1e-3]'))
 print(json.loads('1e999'))
 
-# ---- PyLua 语义（tuple/非str键/实例/None）----
+# ---- PyLua 语义（tuple/非str键/None）----
 print(json.dumps((1, 2)))
 print(json.dumps({1: 'a', 2.5: 'b'}))
+# v0.11 ①：实例等不可序列化 → TypeError（原 __str__ 降级已废）；default= 钩子接管
 class P:
     def __str__(self):
         return 'P!'
-print(json.dumps([P(), 1]))
+try:
+    json.dumps([P(), 1])
+    print('NO-ERR')
+except TypeError as ex:
+    print('TE:' + str(ex).split(' is not')[0])
+print(json.dumps([P(), 1], default=str))
 print(json.dumps(None), json.dumps(True), json.dumps(False))
+
+# ---- v0.11 ②：循环引用 ValueError（原静默 null 已废）----
+cyc = [1]
+cyc.append(cyc)
+try:
+    json.dumps(cyc)
+    print('NO-ERR')
+except ValueError as ex:
+    print('VE:' + str(ex))
+dc = {}
+dc['self'] = dc
+try:
+    json.dumps(dc)
+    print('NO-ERR')
+except ValueError:
+    print('VE:cycle-dict')
+
+# ---- v0.11 ③：indent/ensure_ascii/sort_keys（pretty 为 yyjson 形态，手冻）----
+d = {'b': 1, 'a': [2, 3], 'c': '中文'}
+print(json.dumps(d, sort_keys=True))
+print(json.dumps(d, ensure_ascii=False))
+print(json.dumps(d, indent=2))
+print(json.dumps([d], indent=4))
+try:
+    json.dumps(d, indent=3)
+    print('NO-ERR')
+except ValueError:
+    print('VE:indent-3')
 
 # ---- 错误路径（yyjson 消息口径，手冻）----
 def e(src):

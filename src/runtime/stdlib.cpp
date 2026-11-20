@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <unordered_set>
 #include <filesystem>
 
 #ifdef _WIN32
@@ -537,8 +538,16 @@ static Value json_from_yy(VM& vm, yyjson_val* node, int depth) {
 
 // PyLua 值 → yyjson mut 树（全部经拷贝构造：strncpy/rawncpy——doc 为 C 内存，
 // GC 不可见，不得零拷贝引用 GC Str；strvalue/迭代可重入脚本 → 每层 pin）
-static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int depth) {
-  if (depth > 64) return yyjson_mut_null(doc);  // 旧行为保留：深度截断为 null
+// v0.11 dumps 三档：ctx.default= 钩子（不可序列化类型接管）/ 循环引用检测（list/dict，
+// 替代静默 null——tuple 不可变不作环根，同 serialize 口径）/ sort_keys。
+struct JCtx {
+  Value deflt = VAL_NONE;             // default= 钩子（T_FUNCTION/T_NATIVE）
+  bool has_default = false;
+  bool sort_keys = false;
+  std::unordered_set<GCObject*> active;  // 递归在栈容器（循环检测）
+};
+static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int depth, JCtx& ctx) {
+  if (depth > 64) return yyjson_mut_null(doc);  // 旧行为保留：深度截断为 null（栈护栏）
   if (v == VAL_NONE) return yyjson_mut_null(doc);
   if (v == VAL_TRUE) return yyjson_mut_true(doc);
   if (v == VAL_FALSE) return yyjson_mut_false(doc);
@@ -571,6 +580,11 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
       break;
     }
     case T_LIST: case T_TUPLE: {
+      if (ctx.active.count(o)) {  // ② 循环引用（v0.11，CPython 语义替代静默 null）
+        gc_unpin(vm, pin);
+        pyl_error(vm, EXC_VALUE, "Circular reference detected");
+      }
+      if (o->tt == T_LIST) ctx.active.insert(o);
       Value* items;
       uint32_t n;
       if (o->tt == T_LIST) {
@@ -582,48 +596,121 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
       }
       out = yyjson_mut_arr(doc);
       for (uint32_t k = 0; k < n; k++)
-        yyjson_mut_arr_add_val(out, json_to_yy(vm, doc, items[k], depth + 1));
+        yyjson_mut_arr_add_val(out, json_to_yy(vm, doc, items[k], depth + 1, ctx));
+      if (o->tt == T_LIST) ctx.active.erase(o);
       break;
     }
     case T_DICT: {
       Dict* d = (Dict*)o;
-      out = yyjson_mut_obj(doc);
-      for (uint32_t k = 0; k < d->esize; k++) {
-        if (d->entries[k].k == VAL_UNDEF) continue;
-        uint32_t kpin = gc_pin(vm, d->entries[k].k);
-        Str* ks = pyl_strvalue(vm, d->entries[k].k);  // 键 str() 化（可重入脚本）
-        uint32_t spin = gc_pin(vm, v_ptrv(ks));
-        yyjson_mut_val* kv = yyjson_mut_strncpy(doc, ks->data, ks->len);
-        gc_unpin(vm, spin);
-        yyjson_mut_val* vv = json_to_yy(vm, doc, d->entries[k].v, depth + 1);
-        gc_unpin(vm, kpin);
-        yyjson_mut_obj_add(out, kv, vv);
+      if (ctx.active.count(o)) {  // ② 循环引用（同 list）
+        gc_unpin(vm, pin);
+        pyl_error(vm, EXC_VALUE, "Circular reference detected");
       }
+      ctx.active.insert(o);
+      out = yyjson_mut_obj(doc);
+      if (!ctx.sort_keys) {
+        for (uint32_t k = 0; k < d->esize; k++) {
+          if (d->entries[k].k == VAL_UNDEF) continue;
+          uint32_t kpin = gc_pin(vm, d->entries[k].k);
+          Str* ks = pyl_strvalue(vm, d->entries[k].k);  // 键 str() 化（可重入脚本）
+          uint32_t spin = gc_pin(vm, v_ptrv(ks));
+          yyjson_mut_val* kv = yyjson_mut_strncpy(doc, ks->data, ks->len);
+          gc_unpin(vm, spin);
+          yyjson_mut_val* vv = json_to_yy(vm, doc, d->entries[k].v, depth + 1, ctx);
+          gc_unpin(vm, kpin);
+          yyjson_mut_obj_add(out, kv, vv);
+        }
+      } else {  // ③ sort_keys：键 str() 化后按字典序。容器 pin 着 → entries 根可达；
+        struct KV { Str* k; Value v; uint32_t spin; };  // spin = 键串保活槽
+        std::vector<KV> kvs;
+        kvs.reserve(d->elive);
+        for (uint32_t k = 0; k < d->esize; k++) {
+          if (d->entries[k].k == VAL_UNDEF) continue;
+          uint32_t kpin = gc_pin(vm, d->entries[k].k);
+          Str* ks = pyl_strvalue(vm, d->entries[k].k);
+          gc_unpin(vm, kpin);
+          uint32_t sp = gc_pin(vm, v_ptrv(ks));
+          kvs.push_back({ks, d->entries[k].v, sp});
+        }
+        std::sort(kvs.begin(), kvs.end(), [](const KV& a, const KV& b) {
+          uint32_t n = a.k->len < b.k->len ? a.k->len : b.k->len;
+          int c = memcmp(a.k->data, b.k->data, n);
+          return c != 0 ? c < 0 : a.k->len < b.k->len;
+        });
+        for (auto& e2 : kvs) {
+          yyjson_mut_val* key = yyjson_mut_strncpy(doc, e2.k->data, e2.k->len);
+          yyjson_mut_val* vv = json_to_yy(vm, doc, e2.v, depth + 1, ctx);
+          yyjson_mut_obj_add(out, key, vv);
+        }
+        for (auto& e2 : kvs) gc_unpin(vm, e2.spin);
+      }
+      ctx.active.erase(o);
       break;
     }
-    default: {  // 实例等 → __str__ 文本（旧行为保留）
-      Str* s = pyl_strvalue(vm, v);
-      uint32_t spin = gc_pin(vm, v_ptrv(s));
-      out = yyjson_mut_strncpy(doc, s->data, s->len);
-      gc_unpin(vm, spin);
-      break;
+    default: {  // 实例/set/bytes 等：① default 钩子或 TypeError（v0.11 对齐 CPython；
+      // 原为实例 __str__ 降级字符串——170 同步）
+      if (ctx.has_default) {
+        Value dv = pyl_call(vm, ctx.deflt, &v, 1);
+        vm.co->stack[pin] = v;  // 回调可触发 GC——回写保活槽后递归
+        // 钩子产物不再过钩子（CPython 语义——防自返回死循环）；仍不可序列化则 TypeError
+        ctx.has_default = false;
+        out = json_to_yy(vm, doc, dv, depth + 1, ctx);
+        ctx.has_default = true;
+        break;
+      }
+      gc_unpin(vm, pin);
+      pyl_error(vm, EXC_TYPE, "Object of type %s is not JSON serializable",
+                pyl_type_name(vm, v));
     }
   }
   gc_unpin(vm, pin);
   return out;
 }
 
-static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  (void)nargs;
+// dumps(obj, *, default=None, indent=None, ensure_ascii=True, sort_keys=False)
+// v0.11 三档：① default 钩子/TypeError ② 循环引用 ValueError ③ 输出参数。
+// indent 仅 None/2/4（yyjson 0.13 flag 形态无任意缩进；pretty 格式为 yyjson 形态，
+// 与 CPython separators 语义有格式差异——文档化）；ensure_ascii=True 默认（UTF-16
+// 转义，既有口径）False 走原样输出；sort_keys 按键 str() 化后字典序。
+static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   NA1();
+  JCtx ctx;
+  yyjson_write_flag wflg = 0;
+  if (kw) {
+    Value v;
+    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "default")), &v) && !v_is_none(v)) {
+      if (!v_is_ptr(v) || (v_ptr(v)->tt != T_FUNCTION && v_ptr(v)->tt != T_NATIVE &&
+                           v_ptr(v)->tt != T_TYPE))  // T_TYPE：str/int 等类型可构造调用
+        pyl_error(vm, EXC_TYPE, "default must be callable");
+      ctx.deflt = v;
+      ctx.has_default = true;
+    }
+    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "indent")), &v) && !v_is_none(v)) {
+      int64_t n;
+      if (!v_as_int64(vm, v, &n) || (n != 2 && n != 4))
+        pyl_error(vm, EXC_VALUE, "indent must be None, 2 or 4 (yyjson flag form)");
+      wflg |= n == 2 ? YYJSON_WRITE_PRETTY_TWO_SPACES : YYJSON_WRITE_PRETTY;
+    }
+    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "ensure_ascii")), &v)) {
+      // CPython 收 bool；此处宽松收 truthy——False/None 即关转义
+      if (!v_truthy_raw(v)) wflg &= ~yyjson_write_flag(YYJSON_WRITE_ESCAPE_UNICODE);
+      else wflg |= YYJSON_WRITE_ESCAPE_UNICODE;
+    } else {
+      wflg |= YYJSON_WRITE_ESCAPE_UNICODE;  // 默认 True（既有 UTF-16 转义口径）
+    }
+    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "sort_keys")), &v) && v_truthy_raw(v))
+      ctx.sort_keys = true;
+  } else {
+    wflg |= YYJSON_WRITE_ESCAPE_UNICODE;
+  }
   yyjson_alc alc = yy_alc_of(vm);
   yyjson_mut_doc* doc = yyjson_mut_doc_new(&alc);
   uint32_t pin = gc_pin(vm, ARG(0));
-  yyjson_mut_val* root = json_to_yy(vm, doc, ARG(0), 0);
+  yyjson_mut_val* root = json_to_yy(vm, doc, ARG(0), 0, ctx);
   gc_unpin(vm, pin);
   yyjson_mut_doc_set_root(doc, root);
   size_t len = 0;
-  char* txt = yyjson_mut_write_opts(doc, 0, &alc, &len, nullptr);
+  char* txt = yyjson_mut_write_opts(doc, wflg, &alc, &len, nullptr);
   yyjson_mut_doc_free(doc);
   if (!txt) pyl_error(vm, EXC_VALUE, "json: dumps failed");
   Str* out = pyl_str_raw(vm, txt, (uint32_t)len);
