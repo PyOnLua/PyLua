@@ -1871,6 +1871,7 @@ Coroutine* pyl_new_coroutine(VM& vm, Value func, List* args) {
   co->yield_value = VAL_NONE;
   co->pending_exc = VAL_NONE;
   co->err_flag = 0;
+  gc_track_coroutine(vm, (GCObject*)co);  // v0.12 P1-4：协程根链登记（sweep 释放摘除）
   return co;
 }
 
@@ -1881,6 +1882,7 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
     *errored = true;
     return pyl_make_exc(vm, EXC_STOPITER, "");
   }
+  gc_resume_touch(vm, co);  // v0.12 P1/P2：OLD 去龄（挂起栈写无屏障）+ 增量窗口重灰
   ResumeFrame rf;
   rf.prev = vm.resume_top;
   rf.native_depth = vm.native_depth;

@@ -1,0 +1,11 @@
+import gc
+count = 0
+class C:
+    def __del__(self):
+        global count
+        count += 1
+c = C()
+c = None
+gc.collect()
+gc.collect()
+print(count)

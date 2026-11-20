@@ -987,6 +987,28 @@ static Value gc_stress_off(VM& vm, uint32_t args_base, int nargs, Dict*) {
   vm.gc.stress = 0;
   return VAL_NONE;
 }
+// v0.12 P3：分代/步进调参（Lua pause/stepmul 同型；CPython set_threshold 签名兼容）。
+// threshold0=幼年阈值占比%（默认 25，即 total/4）；threshold1=步进预算倍率%
+// （默认 50，即债/2）。越界钳到 [1,10000]/[1,100000]
+static Value gc_set_threshold(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs >= 1) {
+    int64_t a = 0;
+    if (!v_as_int64(vm, vm.co->stack[args_base], &a))
+      pyl_error(vm, EXC_TYPE, "threshold0 must be int (minor fraction %%)");
+    if (a < 1) a = 1;
+    if (a > 10000) a = 10000;
+    vm.gc.minor_frac_pct = (uint32_t)a;
+  }
+  if (nargs >= 2) {
+    int64_t b = 0;
+    if (!v_as_int64(vm, vm.co->stack[args_base + 1], &b))
+      pyl_error(vm, EXC_TYPE, "threshold1 must be int (step mul %%)");
+    if (b < 1) b = 1;
+    if (b > 100000) b = 100000;
+    vm.gc.stepmul_pct = (uint32_t)b;
+  }
+  return VAL_NONE;
+}
 
 // ============================================================
 // v0.4 模块：datetime / os.path / toml / csv / hashutil
@@ -1429,6 +1451,7 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, gcm, "stats", gc_stats);
   mod_fn(vm, gcm, "stress_on", gc_stress_on);
   mod_fn(vm, gcm, "stress_off", gc_stress_off);
+  mod_fn(vm, gcm, "set_threshold", gc_set_threshold);  // v0.12 P3
 
   {  // v0.12：weakref——ref(obj[, callback])（弱引用对象可调用 = deref；
      // GC 清理/回调 drain 见 gc.cpp gc_clear_weakrefs / gc_drain_weak_callbacks）

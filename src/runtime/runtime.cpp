@@ -1280,6 +1280,9 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->gc.guard = (guard && guard[0] == '1') ? 1 : 0;
   const char* poison = getenv("PYLUA_GC_POISON");  // v0.11 ③档：尸体投毒法证
   vm->gc.poison = (poison && poison[0] == '1') ? 1 : 0;
+  // v0.12 P3 步进参数（默认等价旧行为：25%=total/4 幼年阈值；50%=债/2 步进预算）
+  vm->gc.minor_frac_pct = 25;
+  vm->gc.stepmul_pct = 50;
 #ifdef PYL_GC_STRESS_DEFAULT
   vm->gc.stress = 1;
 #endif
@@ -1357,6 +1360,8 @@ void vm_destroy(VM* vm) {
   free(vm->strtab);
   free(vm->gc.gray);
   free(vm->gc.remembered);
+  free(vm->gc.co_roots);  // v0.12 P1-4：协程根链
+  free(vm->gc.finals);    // v0.12 P4：__del__ 终结队列（VM 销毁不执行终结器）
   free(vm->diag_cache_buf);  // 诊断回显缓存（malloc 缓冲）
   while (vm->free_cis) {
     CallInfo* c = vm->free_cis;

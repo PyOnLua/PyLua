@@ -137,7 +137,7 @@ enum TypeTag : uint8_t {
   T_COUNT
 };
 
-struct GCObject { GCObject* next; uint32_t size; uint8_t tt; uint8_t marked; };
+struct GCObject { GCObject* next; uint32_t size; uint8_t tt; uint16_t marked; };
 
 struct Str       { GCObject h; uint32_t hash; uint32_t len; char data[]; };
 // 字节串（v0.10）：Str 同型布局（无 NUL 终止）。len 恒字节数；索引/切片/len/in 全按
@@ -289,11 +289,16 @@ struct Coroutine {
 // ============================================================
 enum : uint8_t {
   GC_WHITE0 = 0, GC_WHITE1 = 1, GC_GRAY = 2, GC_BLACK = 3,  // marked 低2位
-  GC_OLD = 1 << 2,        // 分代：老年代
-  GC_REMEMBERED = 1 << 3, // 老对象含幼年引用（写屏障登记）
-  GC_SEEN = 1 << 4,       // 调试/压测用
-  GC_INTERNED = 1 << 5,   // 字符串在驻留池中（sweep 时需摘除）
+  // v0.12 P1 龄化（Lua 5.4 AGE 同型，marked bit2-4）：NEW(新分配)→SURVIVAL(存活
+  // 一轮)→OLD(老年代)——两轮晋升取代旧单轮 OLD 位，降瞬时大对象直通老年代；
+  // TOUCHED=OLD 持幼年引用（barrier 触碰，记忆集在列——取代 GC_OLD/GC_REMEMBERED 双位）
+  GC_AGE_MASK = 0x7 << 2,
+  AGE_NEW = 0 << 2, AGE_SURVIVAL = 1 << 2, AGE_OLD = 2 << 2, AGE_TOUCHED = 3 << 2,
+  GC_INTERNED = 1 << 5,   // 字符串在驻留池中（sweep 时需摘除；值不变）
+  GC_SEEN = 1 << 6,       // 调试/压测用
+  GC_FINALIZED = 1 << 7,  // P4 __del__：已分离入队（无复活语义——再死不二次终结）
 };
+inline bool gc_is_old(GCObject* o) { return (o->marked & GC_AGE_MASK) >= AGE_OLD; }
 
 // 增量 major 状态机（v0.10；D7 单线程——安全点交错步进，非并发）：
 // PAUSE 空闲 →（触发）PROPAGATE 分片掏灰栈 → ATOMIC 重扫根+清灰（短 STW）
@@ -315,6 +320,17 @@ struct GC {
                                  // 指针非 GC 托管对象，违规即 abort 指认；默认 0 零开销）
   uint8_t poison;                // v0.11 ③档：尸体投毒（PYLUA_GC_POISON=1——sweep 释放前
                                  // tt=0xFF，滞后标记/遍历必响；法证工具，默认 0 零开销）
+  // v0.12 P1：协程根链（免每轮全堆捞 T_COROUTINE——数组 realloc 托管；
+  // pyl_new_coroutine 挂、sweep 释放摘、resume 去龄保扫）
+  GCObject** co_roots; uint32_t co_roots_n, co_roots_cap;
+  // v0.12 P3 步进参数（Lua pause/stepmul 同型）：minor_frac_pct=幼年阈值占比
+  // （%，默认 25 即 total/4）；stepmul_pct=步进预算倍率（%，默认 50 即 debt/2）
+  uint32_t minor_frac_pct;
+  uint32_t stepmul_pct;
+  // v0.12 P4：__del__ 终结队列（无复活语义——sweep 分离转幸存 + FINALIZED 位，
+  // gc 入口 drain 调 __del__；再死即真死。Value 队 realloc 托管）
+  Value* finals; uint32_t finals_n, finals_cap;
+  size_t old_bytes;              // v0.12 P1：老年代字节（minor 免走旧区时的总量记账）
   const GCObject** guard_snap;   // 护栏周期快照（裸数组 alloc_fn 托管——内核风格禁
   uint32_t guard_snap_n, guard_snap_cap;  // 非平凡析构成员；回收入口重建，二分查）
   uint32_t minor_count;
@@ -408,6 +424,11 @@ void  gc_free_all(VM& vm);                     // 全清（vm_destroy；内联�
 // weakref（v0.12）：清除/回调 drain——gc.cpp 内部供 gc_minor/major_atomic/gc_check/gc_full
 void  gc_clear_weakrefs(VM& vm, bool minor);   // propagate 后 sweep 前：死 referent 清空+复活
 void  gc_drain_weak_callbacks(VM& vm);         // gc_check/gc_full 入口：cb(referent)（freeze 守卫）
+// v0.12 P1/P2/P4：协程根链登记（pyl_new_coroutine）/resume 去龄+增量重灰
+// （pyl_resume）/__del__ 终结 drain（gc_check/gc_full 入口，weak drain 之后）
+void  gc_track_coroutine(VM& vm, GCObject* co);
+void  gc_resume_touch(VM& vm, Coroutine* co);
+void  gc_drain_finalizers(VM& vm);
 // cProfile 采样器（v0.12，stdlib.cpp 实现）：gc_check 安全点采样顶帧 proto 名直方图
 void  prof_sample(VM& vm);                     // gc_check 入口调用（enabled 时轻量）
 void  prof_destroy(VM& vm);                    // vm_destroy：释放 prof 状态

@@ -4,6 +4,9 @@
 // sweep 释放 other-white（本轮未被标记的旧对象）。
 // v1 策略：minor STW（幼年分代 + 写屏障记忆集），major STW 全量；
 // 压测模式每次分配做完整回收。M5+ 预留 major 增量化。
+// v0.12 P1-P4（对标 Lua 5.4）：AGE 龄化两轮晋升 + minor 分区清扫（幼年=链头段，
+// 幸存分区重链）+ co_roots 协程根链 + resume 去龄/增量重灰 + 步进参数化
+// （minor_frac_pct/stepmul_pct，gc.set_threshold）+ __del__ 终结（无复活语义）。
 
 #include "../pyl.h"
 #include <io.h>
@@ -96,10 +99,10 @@ static void mark_obj_gray(VM& vm, GCObject* o) {
     }
   }
 #endif
-  if (vm.gc.in_minor && (o->marked & GC_OLD)) return;  // 分代 minor：OLD 子图不追（记忆集另行）
-  uint8_t c = o->marked & 0x3;
+  if (vm.gc.in_minor && gc_is_old(o)) return;  // 分代 minor：OLD/TOUCHED 子图不追（记忆集另行）
+  uint16_t c = o->marked & 0x3;
   if (c == GC_GRAY || c == GC_BLACK) return;
-  o->marked = (o->marked & ~0x3) | GC_GRAY;
+  o->marked = (o->marked & ~(uint16_t)0x3u) | GC_GRAY;
   gray_push(vm, o);
 }
 static void gc_mark_value(VM& vm, Value v) {
@@ -299,9 +302,9 @@ static void gc_trav_super(VM& vm, GCObject* o) {
   gc_mark_value(vm, sp->obj);
 }
 
-// 遍历对象子引用；minor 模式 skip_old：OLD 对象子代不追（记忆集路径另行处理）
+// 遍历对象子引用；minor 模式 skip_old：OLD/TOUCHED 对象子代不追（记忆集路径另行处理）
 static void traverse_obj(VM& vm, GCObject* o, bool minor_skip_old) {
-  if (minor_skip_old && (o->marked & GC_OLD)) return;
+  if (minor_skip_old && gc_is_old(o)) return;
   if (o->tt >= T_COUNT)
     gc_registry_abort_forensic(vm, o, "traverse", o->tt, "tt out of range: corrupt object");
   GcTraverseFn f = g_gc_trav[o->tt];
@@ -329,14 +332,14 @@ static void gc_mark_roots(VM& vm, bool minor) {
     // 分代 minor：执行链协程强制 traverse（OLD 协程栈上的幼年对象仍活）
     for (Coroutine* c = vm.co; c && c != &vm.main_co; c = c->prev)
       traverse_obj(vm, (GCObject*)c, false);
-    // 其余协程（挂起生成器）同理：OLD 协程的幼年栈对象活
-    for (GCObject* o = vm.gc.objects; o; o = o->next)
-      if (o->tt == T_COROUTINE && !(o->marked & GC_OLD))
-        mark_obj_gray(vm, o);
+    // 其余协程（挂起生成器）：co_roots 链精扫（P1-4：免全堆捞 T_COROUTINE）。
+    // OLD 者经 mark_obj_gray 的 in_minor 跳过；被 resume 去龄者（SURVIVAL）在此保扫
+    for (uint32_t i = 0; i < vm.gc.co_roots_n; i++)
+      mark_obj_gray(vm, vm.gc.co_roots[i]);
   } else {
     // major：全部协程对象保守作根（含挂起生成器；避免 C 栈裸引用的误回收）
-    for (GCObject* o = vm.gc.objects; o; o = o->next)
-      if (o->tt == T_COROUTINE) mark_obj_gray(vm, o);
+    for (uint32_t i = 0; i < vm.gc.co_roots_n; i++)
+      mark_obj_gray(vm, vm.gc.co_roots[i]);
   }
   if (vm.builtins) gc_mark_value(vm, v_ptrv(vm.builtins));
   if (vm.modules) gc_mark_value(vm, v_ptrv(vm.modules));
@@ -366,7 +369,7 @@ static void propagate_all(VM& vm, bool minor) {
   GC& g = vm.gc;
   while (g.gray_n > 0) {
     GCObject* o = g.gray[--g.gray_n];
-    o->marked = (o->marked & ~0x3) | GC_BLACK;
+    o->marked = (o->marked & ~(uint16_t)0x3u) | GC_BLACK;
     traverse_obj(vm, o, minor);
   }
 }
@@ -445,14 +448,36 @@ static void report_still_referenced(VM& vm, GCObject* victim) {
 static inline bool gc_is_dying(VM& vm, GCObject* o, bool minor) {
   bool dead = minor ? ((o->marked & 0x3) != GC_BLACK)
                     : ((o->marked & 0x3) == g_other(vm));
-  if (minor && (o->marked & GC_OLD)) dead = false;  // 分代：OLD 只交 major
+  if (minor && gc_is_old(o)) dead = false;  // 分代：OLD/TOUCHED 只交 major
   return dead;
 }
 
-static bool sweep_one(VM& vm, GCObject** link, bool minor) {
-  GCObject* o = *link;
-  bool dead = gc_is_dying(vm, o, minor);
-    if (dead) {
+// ---- v0.12 P4：__del__ 终结（无复活语义）----
+// 队（Value realloc 托管；drain 前 GC 不运行——gc 入口先 drain，无回收窗口）
+static void finals_push(VM& vm, Value v) {
+  GC& g = vm.gc;
+  if (g.finals_n == g.finals_cap) {
+    g.finals_cap = g.finals_cap ? g.finals_cap * 2 : 16;
+    g.finals = (Value*)realloc(g.finals, g.finals_cap * sizeof(Value));
+  }
+  g.finals[g.finals_n++] = v;
+}
+// sweep 判死后查：实例类含 __del__ 且未终结过 → 分离转幸存（当前白 + FINALIZED 位 +
+// 入队），下轮 gc 入口 drain 调 __del__；再死即真死（不二次终结）。__del__ 内即便
+// 存活 self 引用，对象死后 FINALIZED 位恒在——不提供 Lua tobefnz 的复活保证
+static bool gc_obj_finalize_defer(VM& vm, GCObject* o) {
+  if (o->tt != T_INSTANCE || (o->marked & GC_FINALIZED)) return false;
+  Instance* in = (Instance*)o;
+  if (!in->type) return false;
+  Value del = type_find_attr(vm, in->type, pyl_str_c(vm, "__del__"));
+  if (del == VAL_UNDEF) return false;
+  finals_push(vm, v_ptrv(o));
+  o->marked |= GC_FINALIZED;
+  return true;
+}
+
+// 释放核（strtab 摘除 / open upvalue 摘链 / co_roots 摘除 / payload / 投毒 / 归还）
+static void sweep_release(VM& vm, GCObject* o) {
 #ifdef PYL_VM_TRACE
       {  // [实验 C] 死对象 × VM 栈反扫：实锤漏标并指认栈槽位（含 top 之上）
         Coroutine* co = vm.co;
@@ -503,37 +528,100 @@ static bool sweep_one(VM& vm, GCObject** link, bool minor) {
           ul = &(*ul)->next_open;
         }
       }
-      *link = o->next;
+  if (o->tt == T_COROUTINE) {  // P1-4：协程根链摘除（swap-remove；协程量级小）
+    GC& g = vm.gc;
+    for (uint32_t i = 0; i < g.co_roots_n; i++)
+      if (g.co_roots[i] == o) { g.co_roots[i] = g.co_roots[--g.co_roots_n]; break; }
+  }
 #ifdef PYL_VM_TRACE
-      if (o->tt == T_DICT) {  // [实验 D] 指令级哨兵：记录 T_DICT 尸体，vm 每指令查栈引用
-        extern uintptr_t pyl_dbg_dead_ptrs[512];
-        extern unsigned pyl_dbg_dead_n;
-        pyl_dbg_dead_ptrs[pyl_dbg_dead_n % 512] = (uintptr_t)o;
-        pyl_dbg_dead_n++;
-      }
+  if (o->tt == T_DICT) {  // [实验 D] 指令级哨兵：记录 T_DICT 尸体，vm 每指令查栈引用
+    extern uintptr_t pyl_dbg_dead_ptrs[512];
+    extern unsigned pyl_dbg_dead_n;
+    pyl_dbg_dead_ptrs[pyl_dbg_dead_n % 512] = (uintptr_t)o;
+    pyl_dbg_dead_n++;
+  }
 #endif
-      gc_free_payload(vm, o);
-      if (vm.gc.poison) o->tt = 0xFF;  // 法证投毒（PYLUA_GC_POISON=1）：滞后标记必响
-      vm.alloc_fn(vm.alloc_ud, o, o->size, 0);
-      return true;  // 已摘除（*link 现指后继）
-    }
-    if (minor && !(o->marked & GC_OLD)) o->marked |= GC_OLD;  // 幼年幸存 → 晋升
-    o->marked = (uint8_t)((o->marked & ~(uint8_t)(0x3u | GC_REMEMBERED)) |
-                          g_white(vm));
-    vm.gc.total_bytes += o->size;
-    return false;
+  gc_free_payload(vm, o);
+  if (vm.gc.poison) o->tt = 0xFF;  // 法证投毒（PYLUA_GC_POISON=1）：滞后标记必响
+  vm.alloc_fn(vm.alloc_ud, o, o->size, 0);
 }
 
-static void sweep_full(VM& vm, bool minor) {
+// major 幸存者收尾：统一升 OLD（整程幸存即老年代——Lua fullgc 后同型；此后新分配
+// 才是 NEW）、色重置当前白、old_bytes 记账
+static inline void sweep_survive_major(VM& vm, GCObject* o) {
+  o->marked = (o->marked & ~GC_AGE_MASK) | AGE_OLD;
+  o->marked = (uint16_t)((o->marked & ~(uint16_t)0x3u) | g_white(vm));
+  vm.gc.total_bytes += o->size;
+  vm.gc.old_bytes += o->size;
+}
+
+// 整程清扫（major 专用；link 指针走全链）
+static bool sweep_one(VM& vm, GCObject** link) {
+  GCObject* o = *link;
+  if (gc_is_dying(vm, o, false)) {
+    if (gc_obj_finalize_defer(vm, o)) {  // P4：转幸存（当前白），按老年代记账
+      o->marked = (uint16_t)((o->marked & ~(uint16_t)0x3u) | g_white(vm));
+      vm.gc.total_bytes += o->size;
+      vm.gc.old_bytes += o->size;
+      return false;
+    }
+    *link = o->next;
+    sweep_release(vm, o);
+    return true;  // 已摘除（*link 现指后继）
+  }
+  sweep_survive_major(vm, o);
+  return false;
+}
+
+static void sweep_full(VM& vm) {
   GC& g = vm.gc;
   gc_guard_snapshot(vm);  // v0.11：护栏周期快照（guard 开时；仅选择性回收场景——
                           // 部分死部分活，越权 free 活对象才致命）
   GCObject** link = &g.objects;
   g.total_bytes = 0;
+  g.old_bytes = 0;
   while (*link) {
-    if (sweep_one(vm, link, minor)) continue;  // 摘除：link 已指后继
+    if (sweep_one(vm, link)) continue;  // 摘除：link 已指后继
     link = &(*link)->next;
   }
+}
+
+// minor 分区清扫（v0.12 P1 尾段化，Lua sweepgen 同型）：分配头插 → 幼年=链头段
+// [head, 第一个 OLD/TOUCHED)。幸存者分区重链（幼年'（NEW→SURVIVAL）→ 晋升'
+// （SURVIVAL→OLD）→ 旧区）——首个 OLD 即新幼年界，下轮 minor 免走旧区；
+// old_bytes 增量记账（整程 sweep_full 全量重算兜底漂移）
+static void sweep_young(VM& vm) {
+  GC& g = vm.gc;
+  gc_guard_snapshot(vm);
+  GCObject* b = g.objects;
+  while (b && !gc_is_old(b)) b = b->next;
+  GCObject* yh = nullptr, **yt = &yh;  // 幸存·幼年（NEW→SURVIVAL）
+  GCObject* oh = nullptr, **ot = &oh;  // 幸存·晋升（→OLD）
+  g.total_bytes = g.old_bytes;
+  GCObject* o = g.objects;
+  while (o != b) {
+    GCObject* nxt = o->next;
+    if (gc_is_dying(vm, o, true) && !gc_obj_finalize_defer(vm, o)) {
+      sweep_release(vm, o);
+      o = nxt;
+      continue;
+    }
+    uint16_t age = o->marked & GC_AGE_MASK;
+    if (age == AGE_NEW) {
+      o->marked = (o->marked & ~GC_AGE_MASK) | AGE_SURVIVAL;
+      *yt = o; yt = &o->next;
+    } else {  // SURVIVAL → OLD（P4 转幸存的终结实例同样龄化）
+      o->marked = (o->marked & ~GC_AGE_MASK) | AGE_OLD;
+      g.old_bytes += o->size;
+      *ot = o; ot = &o->next;
+    }
+    o->marked = (uint16_t)((o->marked & ~(uint16_t)0x3u) | g_white(vm));
+    g.total_bytes += o->size;
+    o = nxt;
+  }
+  *yt = oh ? oh : b;
+  *ot = b;
+  g.objects = yh ? yh : (oh ? oh : b);
 }
 
 // ---------------- 增量 major 状态机（v0.10）----------------
@@ -557,7 +645,7 @@ static void major_atomic(VM& vm) {
   gc_mark_roots(vm, false);  // 重扫根：增量窗口内被栈新引用的对象补灰
   propagate_all(vm, false);
   gc_clear_weakrefs(vm, false);  // v0.12 weakref：本轮将死 referent 清空（sweep 前）
-  sweep_full(vm, false);
+  sweep_full(vm);
   major_finish(vm);
 }
 
@@ -577,7 +665,7 @@ static void major_step(VM& vm, size_t budget) {
   if (g.phase != GCS_PROPAGATE) return;
   while (g.gray_n && budget--) {
     GCObject* o = g.gray[--g.gray_n];
-    o->marked = (uint8_t)((o->marked & ~0x3u) | GC_BLACK);
+    o->marked = (uint16_t)((o->marked & ~(uint16_t)0x3u) | GC_BLACK);
     traverse_obj(vm, o, false);
   }
   if (!g.gray_n) major_atomic(vm);  // 灰空 → 原子收尾（含整程清扫）
@@ -588,6 +676,7 @@ void gc_full(VM& vm) {
   GC& g = vm.gc;
   if (g.freeze) return;
   gc_drain_weak_callbacks(vm);  // v0.12：先 drain（复活 referent 交回调后才允许再回收）
+  gc_drain_finalizers(vm);      // v0.12 P4：__del__ drain（weak 回调之后）
 #ifdef PYL_VM_TRACE
   {
     char tb[64];
@@ -612,8 +701,14 @@ void gc_minor(VM& vm) {
     traverse_obj(vm, g.remembered[i], false);
   propagate_all(vm, true);
   gc_clear_weakrefs(vm, true);  // v0.12 weakref：幼年将死 referent 清空（sweep 前）
-  sweep_full(vm, true);  // 幸存晋升 OLD + 重置当前白 + 清 REMEMBERED 位
+  sweep_young(vm);  // v0.12 P1：分区清扫（幸存 NEW→SURVIVAL→OLD；旧区免走）
   g.in_minor = 0;
+  // TOUCHED→OLD：本轮已重扫的记忆集对象回归老年代（新一轮触碰由 barrier 再登记）
+  for (uint32_t i = 0; i < g.rem_n; i++) {
+    GCObject* h = g.remembered[i];
+    if ((h->marked & GC_AGE_MASK) == AGE_TOUCHED)
+      h->marked = (h->marked & ~GC_AGE_MASK) | AGE_OLD;
+  }
 #ifdef PYL_VM_TRACE
   gc_debug_validate(vm);
 #endif
@@ -627,6 +722,7 @@ void gc_check(VM& vm) {
   GC& g = vm.gc;
   if (g.freeze) return;
   gc_drain_weak_callbacks(vm);  // v0.12：待 drain 期间无回收窗口（复活 referent 存活至回调）
+  gc_drain_finalizers(vm);      // v0.12 P4：__del__（weak 之后）
   prof_sample(vm);              // v0.12 cProfile：安全点采样（enabled 时轻量；freeze 期跳过）
   if (g.stress) {
     gc_full(vm);  // 压测：安全点做完整回收
@@ -634,20 +730,20 @@ void gc_check(VM& vm) {
   }
   if (g.phase != GCS_PAUSE) {
     // 周期进行中：按分配债步进（债 = 自上次步进的分配字节 + 基线；
-    // 预算=债/2 —— 分配越快步进越多，周期长度自限）
+    // 预算 = 债×stepmul%（P3 参数化，默认 50 即债/2）——分配越快步进越多，周期长度自限）
     g.step_debt += (g.young_bytes - g.young_seen) + 1024;
     g.young_seen = g.young_bytes;
-    size_t budget = g.step_debt / 2 + 16;
+    size_t budget = g.step_debt * g.stepmul_pct / 100 + 16;
     g.step_debt = 0;
     major_step(vm, budget);
     if (g.phase == GCS_PAUSE) {  // 周期刚完成：补跑被推迟的 minor（若有）
-      size_t th = g.total_bytes / 4;
+      size_t th = g.total_bytes * g.minor_frac_pct / 100;
       if (th < 256 * 1024) th = 256 * 1024;
       if (g.young_bytes > th) gc_minor(vm);
     }
     return;
   }
-  size_t young_threshold = g.total_bytes / 4;
+  size_t young_threshold = g.total_bytes * g.minor_frac_pct / 100;
   if (young_threshold < 256 * 1024) young_threshold = 256 * 1024;
   if (g.young_bytes > young_threshold) {
     gc_minor(vm);
@@ -669,12 +765,14 @@ void gc_barrier(VM& vm, GCObject* holder, Value v) {
   //   （本周期清扫不再判死；成下轮候选。覆盖跨相位边界写入的窗口）
   if (g.phase == GCS_PROPAGATE && (holder->marked & 0x3) == GC_BLACK &&
       (child->marked & 0x3) == g_white(vm)) {
-    holder->marked = (uint8_t)((holder->marked & ~0x3u) | GC_GRAY);
+    holder->marked = (uint16_t)((holder->marked & ~(uint16_t)0x3u) | GC_GRAY);
     gray_push(vm, holder);
 }
-  if ((holder->marked & GC_OLD) && !(child->marked & GC_OLD)) {
-    if (!(holder->marked & GC_REMEMBERED)) {
-      holder->marked |= GC_REMEMBERED;
+  // 分代屏障（v0.12 P1）：老年代（OLD/TOUCHED）持幼年引用 → 触碰入记忆集
+  //（TOUCHED 龄即"在列"标记——AGE==TOUCHED 去重，取代旧 GC_OLD/GC_REMEMBERED 双位）
+  if (gc_is_old(holder) && !gc_is_old(child)) {
+    if ((holder->marked & GC_AGE_MASK) != AGE_TOUCHED) {
+      holder->marked = (holder->marked & ~GC_AGE_MASK) | AGE_TOUCHED;
       if (g.rem_n == g.rem_cap) {
         g.rem_cap = g.rem_cap ? g.rem_cap * 2 : 64;
         g.remembered = (GCObject**)realloc(g.remembered, g.rem_cap * sizeof(GCObject*));
@@ -822,7 +920,7 @@ void* gc_alloc(VM& vm, TypeTag tt, size_t size) {
   g.objects = o;
   o->size = (uint32_t)size;
   o->tt = (uint8_t)tt;
-  o->marked = g_white(vm);
+  o->marked = g_white(vm) | AGE_NEW;  // v0.12 P1：新对象幼年 NEW（头插——幼年恒为链头段）
   g.total_bytes += size;
   g.young_bytes += size;
   return o;
@@ -843,6 +941,9 @@ void gc_free_all(VM& vm) {
     o = n;
   }
   vm.gc.objects = nullptr;
+  vm.gc.co_roots_n = 0;  // 数组本体 vm_destroy 释放（全清路径不逐个摘除）
+  vm.gc.finals_n = 0;
+  vm.gc.old_bytes = 0;
 }
 
 // ---- free_payload 释放通道（v0.11 ②档护栏）----
@@ -1043,6 +1144,59 @@ void gc_drain_weak_callbacks(VM& vm) {
     gc_unpin(vm, p1);
   }
   vm.alloc_fn(vm.alloc_ud, q, 0, 0);
+  vm.gc.freeze--;
+}
+
+// ---- v0.12 P1/P2/P4 新入口 ----
+// P1-4 协程根链登记（pyl_new_coroutine 调用；释放侧 sweep_release 摘除）
+void gc_track_coroutine(VM& vm, GCObject* co) {
+  GC& g = vm.gc;
+  if (g.co_roots_n == g.co_roots_cap) {
+    g.co_roots_cap = g.co_roots_cap ? g.co_roots_cap * 2 : 16;
+    g.co_roots = (GCObject**)realloc(g.co_roots, g.co_roots_cap * sizeof(GCObject*));
+  }
+  g.co_roots[g.co_roots_n++] = co;
+}
+
+// P1/P2 resume 触碰（pyl_resume 入口）：OLD 协程去龄至 SURVIVAL——挂起协程的栈写
+// 无屏障，幼年引用只能经 minor 重扫存活（Lua lua_resume 对老线程同型处理）；
+// 增量 major 窗口内 resume → 重灰入栈（grayagain 精确化：下步进/atomic 重扫其栈，
+// 取代对全堆协程的保守重扫）
+void gc_resume_touch(VM& vm, Coroutine* co) {
+  GCObject* o = (GCObject*)co;
+  if (gc_is_old(o)) o->marked = (o->marked & ~GC_AGE_MASK) | AGE_SURVIVAL;
+  if (vm.gc.phase != GCS_PAUSE) {
+    o->marked = (uint16_t)((o->marked & ~(uint16_t)0x3u) | GC_GRAY);
+    gray_push(vm, o);
+  }
+}
+
+// P4 __del__ drain（gc_check/gc_full 入口，weak 回调之后）：pyl_pcall 吞错
+//（CPython 同口径：终结器异常不外传不打印）。freeze 守卫防重入；先清零计数
+// （drain 中新入队转下轮——回调内 GC 被 freeze 屏蔽，实际不可能）
+void gc_drain_finalizers(VM& vm) {
+  if (!vm.gc.finals_n || vm.gc.freeze) return;
+  vm.gc.freeze++;
+  uint32_t n = vm.gc.finals_n;
+  Value* q = vm.gc.finals;
+  vm.gc.finals_n = 0;
+  vm.gc.finals = nullptr;
+  vm.gc.finals_cap = 0;
+  for (uint32_t i = 0; i < n; i++) {
+    Value inst = q[i];
+    if (!v_is_ptr(inst) || v_ptr(inst)->tt != T_INSTANCE) continue;
+    Instance* in = (Instance*)v_ptr(inst);
+    if (!in->type) continue;
+    Value del = type_find_attr(vm, in->type, pyl_str_c(vm, "__del__"));
+    if (del == VAL_UNDEF || !v_is_ptr(del)) continue;
+    uint32_t p1 = gc_pin(vm, inst);
+    uint32_t p2 = gc_pin(vm, del);
+    Value out;
+    pyl_pcall(vm, del, &inst, 1, &out);
+    gc_unpin(vm, p2);
+    gc_unpin(vm, p1);
+  }
+  free(q);
   vm.gc.freeze--;
 }
 
