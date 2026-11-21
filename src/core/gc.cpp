@@ -289,6 +289,50 @@ static void gc_trav_coroutine(VM& vm, GCObject* o) {
   gc_mark_value(vm, co->pending_exc);
 }
 static void gc_trav_iter(VM& vm, GCObject* o) { gc_mark_value(vm, ((Iter*)o)->src); }
+// Lua 5.4 lgc.c traversethread GCSatomic 分支同型（"clear dead stack slice"）：
+// 每轮 GC 收尾把各协程 [stack_top, stacksize) 死区清 VAL_NONE。sweep 释放对象后
+// 死区残值不回清，则任何未清写的 top 抬升（调用暂存残留再入窗等）都会把陈旧
+// 指针圈回 [0, stack_top) 根扫描窗 → mark 已释放对象（poison 必响）。清死区后
+// 一切后续抬升只能拉进 nil——栈残留家族（16:500 / poison×294 形态）的构造性
+// 防御。安全前提：GC 安全点处 top 之上无合法活值（实参"先写后抬"两步间无分配
+// 点；GC 只在安全点触发）；open upvalue 指向恒低于所属协程 top（帧几何），
+// TRACE 版带断言核验
+static void gc_clear_dead_stack_slices(VM& vm) {
+#ifdef PYL_VM_TRACE
+  for (Upvalue* u = vm.open_upvals; u; u = u->next_open) {
+    Value* s = u->slot;
+    Coroutine* owner = nullptr;
+    if (s >= vm.main_co.stack && s < vm.main_co.stack + vm.main_co.stacksize)
+      owner = &vm.main_co;
+    else
+      for (uint32_t k = 0; k < vm.gc.co_roots_n && !owner; k++) {
+        Coroutine* c = (Coroutine*)vm.gc.co_roots[k];
+        if (s >= c->stack && s < c->stack + c->stacksize) owner = c;
+      }
+    if (owner && (uint32_t)(s - owner->stack) >= owner->stack_top) {
+      char tb[160];
+      int tn = snprintf(tb, sizeof(tb),
+                        "[gc] DEAD-SLICE-CLEAR: open upvalue slot=%u >= top=%u — ABORT
+",
+                        (uint32_t)(s - owner->stack), owner->stack_top);
+      if (tn > 0) _write(2, tb, (unsigned)tn);
+      abort();
+    }
+  }
+#endif
+  // 增量清写（缓解阶梯③）：不变式 [dead_wm, stacksize) 恒 NONE——只清自上次
+  // 清写以来 top 曾触及的 [stack_top, dead_wm)，重复清写 O(增量) 而非 O(容量)
+  Coroutine* m = &vm.main_co;
+  uint32_t mwm = m->dead_wm < m->stacksize ? m->dead_wm : m->stacksize;
+  for (uint32_t i = m->stack_top; i < mwm; i++) m->stack[i] = VAL_NONE;
+  m->dead_wm = m->stack_top;
+  for (uint32_t k = 0; k < vm.gc.co_roots_n; k++) {
+    Coroutine* c = (Coroutine*)vm.gc.co_roots[k];
+    uint32_t wm = c->dead_wm < c->stacksize ? c->dead_wm : c->stacksize;
+    for (uint32_t i = c->stack_top; i < wm; i++) c->stack[i] = VAL_NONE;
+    c->dead_wm = c->stack_top;
+  }
+}
 static void gc_trav_set(VM& vm, GCObject* o) { gc_mark_value(vm, v_ptrv(((Set*)o)->items)); }
 static void gc_trav_regex(VM& vm, GCObject* o) {
   gc_mark_value(vm, ((Regex*)o)->pattern);  // Value（str|bytes）
@@ -647,10 +691,14 @@ static void sweep_young(VM& vm) {
       o->marked = (o->marked & ~GC_AGE_MASK) | AGE_SURVIVAL;
       *yt = o; yt = &o->next;
     } else if (o->tt == T_COROUTINE &&
-               ((Coroutine*)o)->status == CO_SUSPENDED) {
+               (((Coroutine*)o)->status == CO_SUSPENDED ||
+                ((Coroutine*)o)->status == CO_NEW)) {
       // B3 补：挂起协程不晋升 OLD——yield 时刻的去龄触碰只覆盖"运行中晋升后
       // 挂起"；挂起后才轮到晋升的协程无事件可触发去龄，晋升即令其栈上幼年对象
-      // 在下轮 minor 失扫被收。保持 SURVIVAL 留幼年链，每轮经 co_roots 重扫
+      // 在下轮 minor 失扫被收。保持 SURVIVAL 留幼年链，每轮经 co_roots 重扫。
+      // 2026-11-22 扩 CO_NEW：建而未 resume 的协程同样无去龄事件（Lua ⑥ 分代
+      // 对线程栈从不失扫——去龄事件制的枚举盲区），precall 暂驻的 kw/gen_args
+      // 可持幼年引用
       o->marked = (o->marked & ~GC_AGE_MASK) | AGE_SURVIVAL;
       *yt = o; yt = &o->next;
     } else {  // SURVIVAL → OLD（P4 转幸存的终结实例同样龄化）
@@ -687,6 +735,7 @@ static void major_atomic(VM& vm) {
   GC& g = vm.gc;
   gc_mark_roots(vm, false);  // 重扫根：增量窗口内被栈新引用的对象补灰
   propagate_all(vm, false);
+  gc_clear_dead_stack_slices(vm);  // Lua ② atomic 死区清写（sweep 释放后残值不再可被圈回活窗）
   gc_clear_weakrefs(vm, false);  // v0.12 weakref：本轮将死 referent 清空（sweep 前）
   gc_prepare_finalizers(vm, false);  // B1：__del__ 将死实例复活（子图同活；sweep 前）
   sweep_full(vm);
@@ -764,6 +813,7 @@ void gc_minor(VM& vm) {
   }
   g.rem_n = 0;
   propagate_all(vm, true);
+  gc_clear_dead_stack_slices(vm);  // Lua ② atomic 死区清写（与 major_atomic 同位）
   gc_clear_weakrefs(vm, true);  // v0.12 weakref：幼年将死 referent 清空（sweep 前）
   gc_prepare_finalizers(vm, true);  // B1：__del__ 将死实例复活（子图同活；sweep 前）
   sweep_young(vm);  // v0.12 P1：分区清扫（幸存 NEW→SURVIVAL→OLD；旧区免走）
@@ -1178,12 +1228,14 @@ void gc_clear_weakrefs(VM& vm, bool minor) {
   if (!vm.weak_head) return;
   bool resurrected = false;
   for (WeakRef* w = vm.weak_head; w; w = w->next) {
+    if (gc_is_dying(vm, (GCObject*)w, minor)) continue;  // (a) 垃圾 weakref：回调不触发（CPython gc 同口径）
     Value ref = w->referent;
     if (!v_is_ptr(ref)) continue;  // 已清/恒 None
     if (!gc_is_dying(vm, v_ptr(ref), minor)) continue;
     w->referent = VAL_NONE;
     if (w->callback != VAL_NONE) {
       mark_obj_gray(vm, v_ptr(ref));
+      if (v_is_ptr(w->callback)) mark_obj_gray(vm, v_ptr(w->callback));  // (b) cb 同轮标活
       weak_pending_push(vm, w->callback, ref);
       w->callback = VAL_NONE;  // 单次语义（CPython 同）
       resurrected = true;
@@ -1204,6 +1256,7 @@ void gc_drain_weak_callbacks(VM& vm) {
   vm.weak_pending_cap = 0;
   for (uint32_t i = 0; i < n; i++) {
     Value cb = q[i * 2], ref = q[i * 2 + 1];
+    if (!v_is_ptr(cb) || v_ptr(cb)->tt >= T_COUNT) continue;  // [隔离D2] 僵尸cb跳过
     uint32_t p1 = gc_pin(vm, cb);
     uint32_t p2 = gc_pin(vm, ref);
     Value out;

@@ -1371,7 +1371,9 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
 #endif
   vm->main_co.stacksize = 4096;
   vm->main_co.stack = (Value*)vm->alloc_fn(vm->alloc_ud, nullptr, 0, 4096 * sizeof(Value));
+  for (uint32_t i = 0; i < 4096; i++) vm->main_co.stack[i] = VAL_NONE;  // 初栈 nil 填充（与 pyl_new_coroutine/stack_grow 同纪律；清水位前提）
   vm->main_co.stack_top = 0;
+  vm->main_co.dead_wm = 4096;  // 初栈全 NONE——清水位满格
   vm->main_co.base_ci = CallInfo{};
   vm->main_co.ci = &vm->main_co.base_ci;
   vm->main_co.status = CO_RUNNING;
