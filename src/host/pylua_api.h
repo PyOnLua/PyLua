@@ -17,8 +17,12 @@
 #pragma once
 #include "../pyl.h"
 #include <functional>
+#include <map>
 #include <memory>
+#include <optional>
 #include <string>
+#include <tuple>
+#include <unordered_map>
 #include <vector>
 #include <utility>
 
@@ -65,8 +69,145 @@ template <> struct Conv<const char*> {
   }
   static const char* from(VM& vm, Value v) { return pyl_strvalue(vm, v)->data; }
 };
-// 裸值透传（dict/list/tuple/bytes/对象——复合值经 raw()+pyl.h 组装，或直接
-// call<Value>/def_fn 收发；返回的 Value 跨调用点须配 Engine::hold 持久保活）
+
+// ---------------- STL 容器族（模板递归 → 任意嵌套）----------------
+// to 方向填装纪律：容器在建→填期间挂 gc_pin（同内核 json_from_yy/rd_sample 先例）。
+// 注：当前引擎 gc_alloc 不回收、回收仅在解释器安全点（gc.cpp），纯标量/字符串填
+// 装实际无安全点——pin 在此是契约纪律而非当下必需：不依赖内核实现细节，且封死
+// dict_set→pyl_eq/pyl_hash 的脚本重入通道（__eq__/__hash__ 钩子即安全点）。
+// dict 键另短 pin：键转完到 dict_set 之间隔着值的转换。from 方向零 VM 分配 → 无需 pin。
+// from 严格口径：vector 只收 list、pair/tuple 只收 tuple（不符 TypeError）——
+// 与 Python 的 list/tuple 类型分野一致，映射保持双射。
+template <typename T>
+struct Conv<std::vector<T>> {
+  static Value to(VM& vm, const std::vector<T>& v) {
+    List* l = pyl_new_list(vm);
+    uint32_t pin = gc_pin(vm, v_ptrv(l));
+    for (const T& e : v) list_push(vm, l, Conv<T>::to(vm, e));
+    gc_unpin(vm, pin);
+    return v_ptrv(l);
+  }
+  static std::vector<T> from(VM& vm, Value v) {
+    if (!(v_is_ptr(v) && v_ptr(v)->tt == T_LIST))
+      pyl_error(vm, EXC_TYPE, "expected list");
+    List* l = (List*)v_ptr(v);
+    std::vector<T> out;
+    out.reserve(l->size);
+    for (uint32_t i = 0; i < l->size; i++) out.push_back(Conv<T>::from(vm, l->items[i]));
+    return out;
+  }
+};
+
+// map/unordered_map 共用一对辅助（key_type/mapped_type 提取）
+template <typename M>
+static Value map_conv_to(VM& vm, const M& m) {
+  Dict* d = pyl_new_dict(vm);
+  uint32_t pin = gc_pin(vm, v_ptrv(d));
+  for (const auto& kv : m) {
+    uint32_t kpin = gc_pin(vm, Conv<typename M::key_type>::to(vm, kv.first));
+    Value vv = Conv<typename M::mapped_type>::to(vm, kv.second);
+    dict_set(vm, d, vm.co->stack[kpin], vv);
+    gc_unpin(vm, kpin);
+  }
+  gc_unpin(vm, pin);
+  return v_ptrv(d);
+}
+template <typename M>
+static M map_conv_from(VM& vm, Value v) {
+  if (!(v_is_ptr(v) && v_ptr(v)->tt == T_DICT))
+    pyl_error(vm, EXC_TYPE, "expected dict");
+  M out;
+  Dict* d = (Dict*)v_ptr(v);
+  for (uint32_t i = 0; i < d->esize; i++) {
+    if (d->entries[i].k == VAL_UNDEF) continue;  // 空槽/已删死槽
+    out.emplace(Conv<typename M::key_type>::from(vm, d->entries[i].k),
+                Conv<typename M::mapped_type>::from(vm, d->entries[i].v));
+  }
+  return out;
+}
+template <typename K, typename V>
+struct Conv<std::map<K, V>> {
+  static Value to(VM& vm, const std::map<K, V>& m) { return map_conv_to(vm, m); }
+  static std::map<K, V> from(VM& vm, Value v) { return map_conv_from<std::map<K, V>>(vm, v); }
+};
+template <typename K, typename V>
+struct Conv<std::unordered_map<K, V>> {
+  static Value to(VM& vm, const std::unordered_map<K, V>& m) { return map_conv_to(vm, m); }
+  static std::unordered_map<K, V> from(VM& vm, Value v) {
+    return map_conv_from<std::unordered_map<K, V>>(vm, v);
+  }
+};
+
+template <typename T>
+struct Conv<std::optional<T>> {
+  static Value to(VM& vm, const std::optional<T>& v) {
+    return v.has_value() ? Conv<T>::to(vm, *v) : VAL_NONE;
+  }
+  static std::optional<T> from(VM& vm, Value v) {
+    if (v_is_none(v)) return std::nullopt;
+    return Conv<T>::from(vm, v);
+  }
+};
+
+// pair/tuple 经 pinned List 中转再拷入 Tuple：元素逐个转换有分配点，C++ 局部
+// 数组未挂根——List 挂 pin 后其 items 即根集（pyl_new_tuple 拷贝自根集安全）
+template <typename A, typename B>
+struct Conv<std::pair<A, B>> {
+  static Value to(VM& vm, const std::pair<A, B>& p) {
+    List* l = pyl_new_list(vm);
+    uint32_t pin = gc_pin(vm, v_ptrv(l));
+    list_push(vm, l, Conv<A>::to(vm, p.first));
+    list_push(vm, l, Conv<B>::to(vm, p.second));
+    Value t = v_ptrv(pyl_new_tuple(vm, l->items, l->size));
+    gc_unpin(vm, pin);
+    return t;
+  }
+  static std::pair<A, B> from(VM& vm, Value v) {
+    if (!(v_is_ptr(v) && v_ptr(v)->tt == T_TUPLE))
+      pyl_error(vm, EXC_TYPE, "expected tuple");
+    Tuple* t = (Tuple*)v_ptr(v);
+    if (t->len != 2) pyl_error(vm, EXC_TYPE, "expected 2-tuple, got %u elements", t->len);
+    return {Conv<A>::from(vm, t->items[0]), Conv<B>::from(vm, t->items[1])};
+  }
+};
+template <typename... Ts>
+struct Conv<std::tuple<Ts...>> {
+  template <size_t... I>
+  static Value to_impl(VM& vm, const std::tuple<Ts...>& v, std::index_sequence<I...>) {
+    List* l = pyl_new_list(vm);
+    uint32_t pin = gc_pin(vm, v_ptrv(l));
+    int dummy[] = {0, (list_push(vm, l, Conv<Ts>::to(vm, std::get<I>(v))), 0)...};
+    (void)dummy;
+    Value t = v_ptrv(pyl_new_tuple(vm, l->items, l->size));
+    gc_unpin(vm, pin);
+    return t;
+  }
+  static Value to(VM& vm, const std::tuple<Ts...>& v) {
+    return to_impl(vm, v, std::index_sequence_for<Ts...>{});
+  }
+  template <size_t... I>
+  static std::tuple<Ts...> from_impl(VM& vm, Tuple* t, std::index_sequence<I...>) {
+    return std::tuple<Ts...>(Conv<Ts>::from(vm, t->items[I])...);
+  }
+  static std::tuple<Ts...> from(VM& vm, Value v) {
+    if (!(v_is_ptr(v) && v_ptr(v)->tt == T_TUPLE))
+      pyl_error(vm, EXC_TYPE, "expected tuple");
+    Tuple* t = (Tuple*)v_ptr(v);
+    if (t->len != (uint32_t)sizeof...(Ts))
+      pyl_error(vm, EXC_TYPE, "expected tuple of %u elements, got %u",
+                (unsigned)sizeof...(Ts), t->len);
+    return from_impl(vm, t, std::index_sequence_for<Ts...>{});
+  }
+};
+
+// 形参/返回的 const T& 剥壳（def_fn 常态签名如 [](const std::vector<int>&)——
+// 引用无独立表示，转发值语义。非 const T& 不匹配：from 产物为临时，本就不可绑）
+template <typename T>
+struct Conv<const T&> : Conv<T> {};
+
+// 裸值透传（dict/list/tuple/bytes/对象——常规 STL 容器经上方容器族自动转换；
+// 异形结构经 raw()+pyl.h 组装，或直接 call<Value>/def_fn 收发；返回的 Value
+// 跨调用点须配 Engine::hold 持久保活）
 template <> struct Conv<Value> {
   static Value to(VM&, Value v) { return v; }
   static Value from(VM&, Value v) { return v; }
@@ -79,6 +220,27 @@ static void pack_args(VM& vm, uint32_t ab, std::tuple<Args...>& tup,
   int dummy[] = {0, ((std::get<I>(tup) = Conv<Args>::from(vm, vm.co->stack[ab + I])), 0)...};
   (void)dummy;
 }
+
+// 宿主→脚本实参打包（即转即 pin）：逐个 Conv::to 的结果落 C++ 局部数组未挂根，
+// 到 pyl_call 压参之间属"跨执行点持临时 GC 对象"——按嵌入指南 §5.2 纪律须 pin
+//（当前引擎 pyl_call 先压参后安全点、纯转换无安全点，此窗当下不可达；pin 使其
+// 不依赖内核实现细节并封死 Conv<Value> 组合实参的重入通道）。braced-init 左到
+// 右求值序保证"转一个钉一个"；调毕统一 unpin。longjmp 越过 unpin 时槽位残留按
+// pyl.h 契约自愈（一帧多保留）。
+template <typename... Args>
+struct PinnedCallArgs {
+  static constexpr size_t N = sizeof...(Args);
+  Value vals[N + 1];
+  uint32_t pins[N ? N : 1];
+  explicit PinnedCallArgs(VM& vm, Args... args)
+      : pins{gc_pin(vm, Conv<Args>::to(vm, args))...} {
+    for (size_t i = 0; i < N; i++) vals[i] = vm.co->stack[pins[i]];
+    vals[N] = VAL_NONE;
+  }
+  void unpin(VM& vm) {
+    for (size_t i = 0; i < N; i++) gc_unpin(vm, pins[i]);
+  }
+};
 
 template <typename Ret, typename... Args, size_t... I>
 static Value invoke_free(VM& vm, uint32_t ab, Ret (*f)(Args...),
@@ -304,8 +466,9 @@ class Engine {
   Ret call_of(const char* module, const char* fn, Args... args) {
     Value f = global_of(module, fn);
     if (f == VAL_NONE) pyl_error(*vm_, EXC_NAME, "function '%s.%s' not found", module, fn);
-    Value vals[sizeof...(Args) + 1] = {Conv<Args>::to(*vm_, args)..., VAL_NONE};
-    Value r = pyl_call(*vm_, f, vals, (uint32_t)sizeof...(Args));
+    PinnedCallArgs<Args...> pa(*vm_, args...);
+    Value r = pyl_call(*vm_, f, pa.vals, (uint32_t)sizeof...(Args));
+    pa.unpin(*vm_);
     return Conv<Ret>::from(*vm_, r);
   }
 
@@ -322,9 +485,11 @@ class Engine {
       last_error_ = "function not found: " + std::string(module) + "." + fn;
       return false;
     }
-    Value vals[sizeof...(Args) + 1] = {Conv<Args>::to(*vm_, args)..., VAL_NONE};
+    PinnedCallArgs<Args...> pa(*vm_, args...);
     Value r;
-    if (pyl_pcall(*vm_, f, vals, (uint32_t)sizeof...(Args), &r) != 0) {
+    bool ok = pyl_pcall(*vm_, f, pa.vals, (uint32_t)sizeof...(Args), &r) == 0;
+    pa.unpin(*vm_);
+    if (!ok) {
       Str* msg = pyl_strvalue(*vm_, r);
       last_error_ = std::string(pyl_type_name(*vm_, r)) + ": " + (msg ? msg->data : "");
       return false;
@@ -351,8 +516,9 @@ class Engine {
     Value f = global_of(module, fn);
     if (f == VAL_NONE)
       pyl_error(*vm_, EXC_NAME, "function '%s.%s' not found", module, fn);
-    Value vals[sizeof...(Args) + 1] = {Conv<Args>::to(*vm_, args)..., VAL_NONE};
-    Value coro = pyl_call(*vm_, f, vals, (uint32_t)sizeof...(Args));
+    PinnedCallArgs<Args...> pa(*vm_, args...);
+    Value coro = pyl_call(*vm_, f, pa.vals, (uint32_t)sizeof...(Args));
+    pa.unpin(*vm_);
     if (!v_is_ptr(coro) || v_ptr(coro)->tt != T_COROUTINE)
       pyl_error(*vm_, EXC_TYPE, "'%s.%s' is not an async function", module, fn);
     uint32_t pin = gc_pin(*vm_, coro);  // 协程挂临时根：跨 asyncio.run 调用点防 GC
@@ -377,9 +543,11 @@ class Engine {
       last_error_ = "function not found: " + std::string(module) + "." + fn;
       return false;
     }
-    Value vals[sizeof...(Args) + 1] = {Conv<Args>::to(*vm_, args)..., VAL_NONE};
+    PinnedCallArgs<Args...> pa(*vm_, args...);
     Value coro;
-    if (pyl_pcall(*vm_, f, vals, (uint32_t)sizeof...(Args), &coro) != 0) {
+    bool got = pyl_pcall(*vm_, f, pa.vals, (uint32_t)sizeof...(Args), &coro) == 0;
+    pa.unpin(*vm_);
+    if (!got) {
       Str* msg = pyl_strvalue(*vm_, coro);
       last_error_ = std::string(pyl_type_name(*vm_, coro)) + ": " +
                     (msg ? msg->data : "");
