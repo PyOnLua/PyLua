@@ -1,0 +1,11 @@
+['aenter', ('body', 'res'), ('aexit', None)]
+propagated: v
+['aenter', ('aexit', 'ValueError')]
+['aenter', ('sup-exit', 'KeyError')]
+['a', 'b', 'c'] ['aiter']
+['aiter', 1, 2, 'after']
+next exc propagated: boom-next
+['aenter', 'aiter', 'aenter', ('aexit', None), 'aenter', ('aexit', None), ('aexit', None)]
+33
+42 ['aenter', ('aexit', None)]
+ASYNC SYNTAX OK

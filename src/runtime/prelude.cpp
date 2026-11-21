@@ -66,6 +66,22 @@ static const char* PRELUDE_SRC =
     "    pass\n"
     "class GeneratorExit(BaseException):\n"
     "    pass\n"
+    "class StopAsyncIteration(Exception):\n"   // async for 终止哨兵（v0.12 async with/for）
+    "    pass\n"
+    "class CancelledError(BaseException):\n"
+    "    pass\n"
+    "class TimeoutError(OSError):\n"
+    "    pass\n"
+    // v0.12 yield from 重写（偏差详解 #3）：归一层——生成器/协程/带 send 的对象
+    // 走原生 send 三态协议（send 透传 + return 值 + throw 注入透传）；普通 iterable
+    // 包装为壳生成器（逐项转发、耗尽 return None——CPython yield from 普通迭代器
+    // 表达式值恒 None 同义；send 注入值被壳忽略，简化记档）
+    "def __yf_wrap(it):\n"
+    "    for _item in it:\n"
+    "        yield _item\n"
+    "    return None\n"
+    "def __yf_iter(x):\n"
+    "    return x if hasattr(x, 'send') else __yf_wrap(iter(x))\n"
     // v0.12：os.stat 形状层（native __os_stat 产 10 元组底座；类放 builtins 域
     // 仅供 os.stat 包装——del 名后经 os.stat_result 仍可达）
     "import os\n"
@@ -83,7 +99,51 @@ static const char* PRELUDE_SRC =
     "    return os.stat_result(os.__os_stat(p))\n"  // 经模块属性——del builtins 名后仍可达
     "os.stat = _os_stat\n"
     "del _os_stat\n"
-    "del stat_result\n";
+    "del stat_result\n"
+    // v0.12 偏差#8：WeakValueDictionary（值弱引用字典，值死自动删键）——native 模块的
+    // 脚本类扩展（os.stat_result 同款挂载法；ref callback 即删键钩子）
+    "import weakref\n"
+    "class _WVD:\n"
+    "    def __init__(self):\n"
+    "        self._data = {}\n"
+    "    def __setitem__(self, k, v):\n"
+    "        def _dead(ref, k=k):\n"
+    "            self._data.pop(k, None)\n"
+    "        self._data[k] = weakref.ref(v, _dead)\n"
+    "    def __getitem__(self, k):\n"
+    "        r = self._data.get(k)\n"
+    "        if r is None:\n"
+    "            raise KeyError(k)\n"
+    "        o = r()\n"
+    "        if o is None:\n"
+    "            raise KeyError(k)\n"
+    "        return o\n"
+    "    def get(self, k, d=None):\n"
+    "        r = self._data.get(k)\n"
+    "        if r is None:\n"
+    "            return d\n"
+    "        o = r()\n"
+    "        return d if o is None else o\n"
+    "    def __contains__(self, k):\n"
+    "        r = self._data.get(k)\n"
+    "        return r is not None and r() is not None\n"
+    "    def __delitem__(self, k):\n"
+    "        del self._data[k]\n"
+    "    def __len__(self):\n"
+    "        n = 0\n"
+    "        for k in list(self._data.keys()):\n"
+    "            r = self._data.get(k)\n"
+    "            if r is not None and r() is not None:\n"
+    "                n = n + 1\n"
+    "        return n\n"
+    "    def keys(self):\n"
+    "        for k in list(self._data.keys()):\n"
+    "            r = self._data.get(k)\n"
+    "            if r is not None and r() is not None:\n"
+    "                yield k\n"
+    "weakref.WeakValueDictionary = _WVD\n"
+    "del _WVD\n"
+    "del _WVD\n";
 
 void rt_run_prelude(VM& vm) {
   if (getenv("PYLUA_NO_PRELUDE")) return;  // 调试开关：跳过 prelude（异常类不可用）
@@ -344,6 +404,10 @@ static const char* ASYNCIO_SRC = R"PYL(
 # asyncio 核心（v0.8.1）——**无栈 async/await 协程模型**：
 # async 函数编译为生成器（帧即状态机，await=yield 挂起点，协程间以 send 值传递），
 # 无独立执行栈；Task 为驱动器，事件循环为纯调度器。
+# v0.12 取消基建：CancelledError/TimeoutError 自 builtins re-export（CPython asyncio
+# 同名导出）；Task.cancel/_fut_waiter/_must_cancel + wait_for/shield + TaskGroup 传播。
+CancelledError = CancelledError
+TimeoutError = TimeoutError
 # 分层重构对齐 CPython 3.12 asyncio 底层结构（Lib/asyncio/{events,futures,tasks,
 # base_events}.py 映射）：Handle/TimerHandle → loop-attached Future（get_loop/
 # _schedule_callbacks）→ Task.__step/__wakeup → call_soon/call_at/_run_once →
@@ -405,6 +469,17 @@ class Future:
             self._loop.call_soon(fn, self)
         else:
             self._callbacks.append(fn)
+    def cancel(self):
+        """PENDING -> CANCELLED（_exc 持 CancelledError 实例）；已 done 返回 False。
+        set_result/set_exception 的 already-done 防御天然拦截取消后的写入"""
+        if self._done:
+            return False
+        self._exc = CancelledError()
+        self._done = True
+        self._schedule_callbacks()
+        return True
+    def cancelled(self):
+        return self._done and isinstance(self._exc, CancelledError)
     def _schedule_callbacks(self):
         while len(self._callbacks) > 0:
             fn = self._callbacks.pop(0)
@@ -420,7 +495,7 @@ class Future:
         return '<Future pending>'
 
 # 3.12 futures._set_result_unless_cancelled：timer/loop 完成路径共用
-#（本子集无 Future.cancel——unless_cancelled 退化为 not done 防御）
+#（v0.12 起 Future.cancel 落地：取消后的 set 经 not done 防御拦截）
 def _set_result_unless_cancelled(fut, res):
     if not fut.done():
         fut.set_result(res)
@@ -430,12 +505,32 @@ class Task(Future):
     def __init__(self, coro, *, loop=None):
         Future.__init__(self, loop=loop)
         self._coro = coro
+        self._fut_waiter = None       # v0.12 取消基建：挂起中的 await 目标（cancel 注入点）
+        self._must_cancel = False     # 就绪期间收到 cancel → 下次 __step 以 throw 开场
         self._loop.call_soon(self.__step, None)
+    def cancel(self):
+        """请求取消。挂起中 → 取消其 fut_waiter（__wakeup 走取消路径注入 CancelledError
+        于 await 点）；就绪中 → 置 _must_cancel 延迟到下一 __step。返回 False 仅当已终结"""
+        if self._done:
+            return False
+        if self._fut_waiter is not None:
+            if self._fut_waiter.cancel():
+                return True
+        self._must_cancel = True
+        return True
     def __step(self, v):
         if self._done:
             return
+        self._fut_waiter = None
         try:
-            r = self._coro.send(v)
+            if self._must_cancel:
+                self._must_cancel = False
+                r = self._coro.throw(CancelledError())   # 就绪期取消：throw 开场
+            else:
+                r = self._coro.send(v)
+        except CancelledError as e:   # 先于 Exception：CancelledError 属 BaseException 不被下支捕获
+            self.set_exception(e)    # 任务取消终结（cancelled() 按异常类型判定）
+            return
         except Exception as e:        # 协程终结于异常 → Task 失败
             self.set_exception(e)
             return
@@ -447,14 +542,21 @@ class Task(Future):
                 self.set_exception(RuntimeError(
                     'coroutine yielded non-Future: ' + type(r).__name__))
                 return
+            if self._must_cancel:    # 挂起瞬间又收到 cancel（竞态）：取消新挂目标
+                self._must_cancel = False
+                r.cancel()
             r.add_done_callback(self.__wakeup)
+            self._fut_waiter = r
         else:
             self.set_result(r)
     def __wakeup(self, fut):
         e = fut.exception()
         if e is not None:
             try:
-                r = self._coro.throw(e)  # 注入 await 点（异常穿透）
+                r = self._coro.throw(e)  # 注入 await 点（异常穿透；含被取消 fut 的 CancelledError）
+            except CancelledError as e2:
+                self.set_exception(e2)   # 取消注入未被协程捕获 → 任务取消终结
+                return
             except Exception as e2:
                 self.set_exception(e2)
                 return
@@ -630,6 +732,60 @@ def ensure_future(aw):
         return aw
     return Task(aw)
 
+# ---------- tasks.wait_for / shield（v0.12 取消基建之上；3.10 语义子集）----------
+async def wait_for(aw, timeout):
+    """等待 aw 至多 timeout 秒：超时 → task.cancel() 并 raise TimeoutError（若取消
+    生效）；任务先行完成/失败 → 结果/异常原样透传（取消与完成的赛跑以任务终态裁决）"""
+    loop = get_event_loop()
+    if timeout is None:
+        return await aw
+    task = ensure_future(aw)
+    if task.done() and not task.cancelled():
+        return task.result()
+    fut = loop.create_future()
+    state = {'timed_out': False}
+    timer = [None]
+    def _on_done(t):
+        if timer[0] is not None:
+            timer[0].cancel()          # 完成侧撤销定时器（Handle.cancel）
+        if not fut.done():
+            fut.set_result(None)
+    def _on_timeout():
+        if task.done():
+            return                     # 赛跑落败：任务已终结（timed_out 保持 False）
+        state['timed_out'] = True
+        task.cancel()
+    task.add_done_callback(_on_done)
+    if timeout <= 0:
+        _on_timeout()
+        if not fut.done():             # cancel 需经 yield 点生效 → 等任务终结回调
+            await fut
+    else:
+        timer[0] = loop.call_later(timeout, _on_timeout)
+        await fut
+    if state['timed_out'] and task.cancelled():
+        raise TimeoutError()
+    return task.result()               # 完成先于取消 → 原结果；失败 → 原异常在此抛
+
+async def shield(aw):
+    """外层取消不传染内层任务：shield 自身被 cancel 时内层继续跑完（结果弃置），
+    正常完成/失败照常透传"""
+    inner = ensure_future(aw)
+    if inner.done():
+        return inner.result()
+    loop = get_event_loop()
+    fut = loop.create_future()
+    def _on_done(t):
+        if fut.cancelled():
+            return                     # 外层已取消：内层结果弃置（shield 本义）
+        e = t.exception()
+        if e is not None:
+            fut.set_exception(e)
+        else:
+            fut.set_result(t.result())
+    inner.add_done_callback(_on_done)
+    return await fut
+
 # ---------- async socket（v0.9：core/aio.cpp 平台最优后端桥）----------
 # token 表：完成事件 (token, status, payload) → Future 注入。
 # status：0=ok / 1=eof / 2=err；close 后的 ABORTED 事件因 token 已摘除而静默丢弃
@@ -788,17 +944,31 @@ class TaskGroup:
         self._tasks.append(t)
         return t
     async def join(self):
-        """等待全部子任务；任一失败 → 全部结束后抛 ExceptionGroup（≥1 即抛）"""
+        """等待全部子任务（回调驱动：任一失败 → 立即取消其余——顺序 await 会把
+        后位任务的失败延迟到前位结束才感知，v0.12 首版即此缺陷）；全部终结后抛
+        ExceptionGroup（≥1 即抛；因组内传播被取消的 CancelledError 不入组）"""
         if self._joined:
             raise RuntimeError('TaskGroup join() called twice')
         self._joined = True
-        while self._tasks:
-            t = self._tasks[0]
-            try:
-                await t
-            except BaseException as e:
-                self._errors.append(e)
-            self._tasks.pop(0)
+        done_fut = self._loop.create_future()
+        state = {'left': len(self._tasks)}
+        def _mk(t):
+            def _cb(ft):
+                e = ft.exception()
+                if e is not None and not isinstance(e, CancelledError):
+                    self._errors.append(e)
+                    for other in self._tasks:      # 传播：首个失败 → 取消全部未终结者
+                        if not other.done():
+                            other.cancel()
+                state['left'] -= 1
+                if state['left'] == 0 and not done_fut.done():
+                    done_fut.set_result(None)
+            return _cb
+        for t in self._tasks:
+            t.add_done_callback(_mk(t))
+        if state['left'] == 0:                     # 空组直接放行
+            done_fut.set_result(None)
+        await done_fut
         if self._errors:
             raise ExceptionGroup('unhandled errors in a TaskGroup', self._errors)
 )PYL";
@@ -1761,8 +1931,9 @@ class _Arg:
     """一个参数槽（选项或位置）"""
     def __init__(self, names, action='store', const=None, default=None,
                  type=None, choices=None, required=False, help=None,
-                 metavar=None, dest=None):
+                 metavar=None, dest=None, nargs=None):
         self.names = list(names)
+        self.nargs = nargs
         self.action = action
         self.const = const
         self.default = default
@@ -1859,10 +2030,16 @@ class ArgumentParser:
                  required=kw.get('required', False),
                  help=kw.get('help', None),
                  metavar=kw.get('metavar', None),
-                 dest=kw.get('dest', None))
+                 dest=kw.get('dest', None),
+                 nargs=kw.get('nargs', None))
         if a.action not in ('store', 'store_true', 'store_false', 'store_const',
                             'append', 'count', 'help'):
             raise ValueError("add_argument: unknown action '%s'" % a.action)
+        nn = a.nargs
+        ok = nn is None or nn == '?' or nn == '*' or nn == '+' or \
+             (isinstance(nn, int) and nn >= 0)
+        if not ok:
+            raise ValueError("add_argument: invalid nargs: %r" % (nn,))
         if a.is_option:
             for n in a.names:
                 if n in self._opts_by_name:
@@ -1905,8 +2082,65 @@ class ArgumentParser:
                 cur = []
                 ns._set(a.dest, cur)
             cur.append(value)
+        elif a.nargs is not None:
+            ns._set(a.dest, [value])
         else:
             ns._set(a.dest, value)
+
+    # v0.12 #9：nargs 消费——返回 (vals, next_i)。遇选项 token / 耗尽 / 达上限停；
+    # '+' 下限 1（不足由调用方 error）；N 恰好 N（不足 error）
+    def _take_nargs(self, argv, i, a):
+        nn = a.nargs
+        if nn == '?':
+            if i < len(argv):
+                return [argv[i]], i + 1
+            return [], i
+        mn = 1 if nn == '+' else 0
+        mx = len(argv) - i
+        if isinstance(nn, int):
+            mn = nn
+            mx = nn
+        vals = []
+        j = i
+        while j < len(argv) and len(vals) < mx:
+            t = argv[j]
+            if t.startswith('-') and len(t) > 1 and not _is_negative_number(t):
+                break
+            vals.append(t)
+            j += 1
+        if len(vals) < mn:
+            if isinstance(nn, int) or nn == '+':
+                self.error('argument %s: expected %s argument%s'
+                           % (a.dest, mn, '' if mn == 1 else 's'))
+        return vals, j
+
+    def _store_nargs(self, ns, a, vals):
+        # '?'：单值语义（vals 恒 0/1）；其余收集为 list（逐值过 type/choices）
+        out = []
+        for v in vals:
+            out.append(self._store_single(ns, a, v))
+        if a.nargs == '?':
+            if len(vals) == 1:
+                ns._set(a.dest, out[0])
+            elif a.const is not None:  # 选项出现但无值 → const（CPython；否则 default 预填）
+                ns._set(a.dest, a.const)
+            return
+        ns._set(a.dest, out)
+
+    def _store_single(self, ns, a, value):
+        # 仅校验+type 转换，返回转换值（nargs 列表整体落）
+        if a.type is not None:
+            try:
+                value = a.type(value)
+            except (ValueError, TypeError):
+                who = a.names[0] if a.is_option else a.dest
+                self.error("argument %s: invalid value: '%s'" % (who, value))
+        if a.choices is not None and value not in a.choices:
+            who = a.names[0] if a.is_option else a.dest
+            valid = ', '.join([repr(c) for c in a.choices])
+            self.error("argument %s: invalid choice: '%s' (choose from %s)"
+                       % (who, value, valid))
+        return value
 
     def _fire(self, ns, a):
         if a.action == 'store_true':
@@ -1962,6 +2196,17 @@ class ArgumentParser:
                     print(self.format_help())
                     sys.exit(0)
                 if a.takes_value():
+                    if a.nargs is not None and eq == '=' and a.nargs != '?':
+                        self.error("argument %s: ignored explicit argument '%s'"
+                                   % (a.names[0], inline))
+                    if a.nargs is not None:
+                        if eq == '=':
+                            vals = [inline]
+                            i += 1
+                        else:
+                            vals, i = self._take_nargs(argv, i + 1, a)
+                        self._store_nargs(ns, a, vals)
+                        continue
                     if eq == '=':
                         value = inline
                         i += 1
@@ -2004,6 +2249,10 @@ class ArgumentParser:
                     print(self.format_help())
                     sys.exit(0)
                 if a.takes_value():
+                    if a.nargs is not None:
+                        vals, i = self._take_nargs(argv, i + 1, a)
+                        self._store_nargs(ns, a, vals)
+                        continue
                     if i + 1 < n:
                         value = argv[i + 1]
                         i += 2
@@ -2018,6 +2267,10 @@ class ArgumentParser:
             if pi < len(self._positionals):
                 a = self._positionals[pi]
                 pi += 1
+                if a.nargs is not None:
+                    vals, i = self._take_nargs(argv, i, a)
+                    self._store_nargs(ns, a, vals)
+                    continue
                 self._store(ns, a, tok)
                 i += 1
                 continue
@@ -2031,6 +2284,18 @@ class ArgumentParser:
                 child.parse_args(argv[i + 1:], ns)
                 return self._finish(ns)
             self.error('unrecognized arguments: %s' % tok)
+        # v0.12 #9：无剩余 token 时的可选位置槽空值消费（'?' 保持 default 预填；
+        # '*' 无 default 得 []——CPython 同）；其后仍有非可选槽才 required
+        while pi < len(self._positionals):
+            a = self._positionals[pi]
+            if a.nargs == '?':
+                pi += 1
+            elif a.nargs == '*':
+                if a.default is None:
+                    ns._set(a.dest, [])
+                pi += 1
+            else:
+                break
         need = len(self._positionals) - pi
         names = [a.dest.upper() for a in self._positionals[pi:]]
         if self._sub is not None and len(self._sub.map) > 0:
@@ -2151,6 +2416,93 @@ class Path:
             else:
                 self.parent = Path('/') if abs else Path('.')
 
+    def resolve(self):  # v0.12 #10：绝对化（CPython 另展开符号链接——差异记档）
+        return Path(os.path.abspath(str(self)))
+
+    def glob(self, pattern):  # v0.12 #10：* ? [..] 不跨 /；** 段=递归含零层
+        import re as _re
+        def seg_rx(seg):
+            out = []
+            i = 0
+            while i < len(seg):
+                c = seg[i]
+                if c == '*':
+                    if i + 1 < len(seg) and seg[i + 1] == '*':
+                        out.append('.*')
+                        i += 2
+                    else:
+                        out.append('[^/]*')
+                        i += 1
+                elif c == '?':
+                    out.append('[^/]')
+                    i += 1
+                elif c == '[':
+                    j = seg.find(']', i + 1)
+                    if j < 0:
+                        out.append(_re.escape(c))
+                        i += 1
+                    else:
+                        body = seg[i + 1:j]
+                        if body.startswith('!'):
+                            body = '^' + body[1:]
+                        out.append('[' + body + ']')
+                        i = j + 1
+                else:
+                    out.append(_re.escape(c))
+                    i += 1
+            return ''.join(out)
+        base = str(self)
+        segs = pattern.split('/')
+        # '**' 段 = 零或多层目录（(?:[^/]+/)*，CPython glob 语义——**/*.txt 含根层）
+        parts = []
+        for s in segs:
+            if s == '**':
+                parts.append('(?:[^/]+/)*')   # 自含尾 /
+            else:
+                parts.append(seg_rx(s))
+        full = ''
+        for i, prt in enumerate(parts):
+            if i > 0 and parts[i - 1] != '(?:[^/]+/)*':
+                full += '/'                    # 普通段间补分隔（** 段自带尾 /）
+            full += prt
+        rx = _re.compile('^' + full + '$')
+        if '**' in pattern:
+            for root, dirs, files in os.walk(base):
+                dirs.sort()
+                names = sorted(dirs + files)
+                for nm in names:
+                    if root == base:
+                        cand = nm
+                    else:
+                        cand = root[len(base):].replace(os.sep, '/').lstrip('/') + '/' + nm
+                    if rx.match(cand):
+                        yield Path(base + '/' + cand)
+        else:
+            cur = ['']
+            for k, sg in enumerate(segs):
+                rxs = _re.compile('^' + seg_rx(sg) + '$')
+                nxt = []
+                for d in cur:
+                    try:
+                        entries = sorted(os.listdir(base + '/' + d if d else base))
+                    except OSError:
+                        continue
+                    for e in entries:
+                        p = (d + '/' + e) if d else e
+                        if not rxs.match(e):
+                            continue
+                        if k == len(segs) - 1:
+                            nxt.append(p)
+                        else:
+                            try:
+                                if os.path.isdir(base + '/' + p):
+                                    nxt.append(p)
+                            except OSError:
+                                pass
+                cur = nxt
+            for p in cur:
+                yield Path((base + '/' + p) if base else p)
+
     def __truediv__(self, other):
         if isinstance(other, str) and (other.startswith('/') or other.startswith('\\')):
             return Path(other)   # 绝对右操作数重置（CPython 语义）
@@ -2226,8 +2578,19 @@ class Path:
         finally:
             f.close()
 
-    def mkdir(self, exist_ok=False):
+    def mkdir(self, exist_ok=False, parents=False):
         if exist_ok and self.exists():
+            return
+        if parents:  # v0.12 #10：逐层建（os 无 makedirs）
+            cur = []
+            for part in str(self).replace(os.sep, '/').split('/'):
+                if not part:
+                    cur.append('')
+                    continue
+                cur.append(part)
+                d = '/'.join(cur) if len(cur) != 1 else cur[0]
+                if d and not os.path.isdir(d):
+                    os.mkdir(d)
             return
         os.mkdir(self._s)
 )PYL";

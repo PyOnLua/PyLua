@@ -1,0 +1,129 @@
+# 280_cancel — asyncio 取消基建（v0.12：CancelledError/Future.cancel/Task.cancel/
+# wait_for/shield/TaskGroup 传播；3.10 语义子集）
+# .out 手冻：取消注入点与调度次序为时序敏感面（sleep(0) 步进控制）
+import asyncio
+
+ran = []
+
+# 1) Task.cancel 于 sleep 挂起点：CancelledError 注入 → finally 跑 → 任务 cancelled
+async def victim():
+    try:
+        await asyncio.sleep(10)
+        ran.append('not-here')
+    finally:
+        ran.append('fin')
+
+async def m1():
+    t = asyncio.create_task(victim())
+    await asyncio.sleep(0)
+    print('cancel ret:', t.cancel())
+    try:
+        await t
+    except asyncio.CancelledError:
+        print('caught cancel; task cancelled:', t.cancelled())
+
+asyncio.run(m1())
+print('ran:', ran)
+
+# 2) wait_for 超时 → TimeoutError；快任务正常返回
+async def slow():
+    await asyncio.sleep(10)
+    return 'slow'
+
+async def fast():
+    await asyncio.sleep(0)
+    return 'fast'
+
+async def m2():
+    try:
+        await asyncio.wait_for(slow(), 0.02)
+    except asyncio.TimeoutError:
+        print('wait_for timeout ok')
+    print('wait_for fast:', await asyncio.wait_for(fast(), 1))
+
+asyncio.run(m2())
+
+# 3) shield：外层取消不传染内层；内层照常完成
+done_inner = []
+
+async def inner_job():
+    try:
+        await asyncio.sleep(10)
+    except asyncio.CancelledError:
+        done_inner.append('inner-cancelled')
+        raise
+    done_inner.append('inner-done')
+    return 42
+
+async def m3():
+    t = asyncio.create_task(inner_job())
+    await asyncio.sleep(0)
+    sh = asyncio.ensure_future(asyncio.shield(t))
+    await asyncio.sleep(0)
+    sh.cancel()
+    try:
+        await sh
+        print('shield: no-cancel?')
+    except asyncio.CancelledError:
+        print('outer cancelled ok')
+    await asyncio.sleep(0.02)
+    print('inner alive after shield cancel:', not t.done())
+    t.cancel()
+    try:
+        await t
+    except asyncio.CancelledError:
+        print('inner cancelled now')
+    print('inner log:', done_inner)
+
+asyncio.run(m3())
+
+# 4) TaskGroup 传播：一个子任务失败 → 其余被取消；ExceptionGroup 只含真错误
+log4 = []
+
+async def ok_long():
+    await asyncio.sleep(10)
+    log4.append('long-done')
+
+async def failer():
+    await asyncio.sleep(0)
+    raise ValueError('boom-4')
+
+async def m4():
+    g = asyncio.TaskGroup()
+    g.create_task(ok_long())
+    g.create_task(failer())
+    try:
+        await g.join()
+    except Exception as e:
+        print('group exc:', type(e).__name__, '| n =', len(e.exceptions),
+              '| first:', type(e.exceptions[0]).__name__, e.exceptions[0])
+    print('log4:', log4)
+
+asyncio.run(m4())
+
+# 5) 协程捕获 CancelledError 后正常 return：任务算成功
+async def stubborn():
+    try:
+        await asyncio.sleep(10)
+    except asyncio.CancelledError:
+        return 'survived'
+
+async def m5():
+    t = asyncio.create_task(stubborn())
+    await asyncio.sleep(0)
+    t.cancel()
+    print('stubborn result:', await t, '| cancelled:', t.cancelled())
+
+asyncio.run(m5())
+
+# 6) sleep 竞态：timer 完成与 cancel 对同一 Future——取消后 set 被防御拦截
+async def m6():
+    t = asyncio.create_task(asyncio.sleep(0.01))
+    await asyncio.sleep(0)
+    t.cancel()
+    try:
+        await t
+    except asyncio.CancelledError:
+        print('race: cancelled (set intercepted)')
+asyncio.run(m6())
+print('CANCEL SUITE OK')

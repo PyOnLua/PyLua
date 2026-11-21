@@ -1,0 +1,16 @@
+True False
+dict 1
+False
+values no isdisjoint ok
+mapping readonly ok
+True range
+2 [1, 2, 3] [6, 4, 2]
+<class 'range'> True
+live: 1
+len: 1 | keys: ['live']
+dead evicted ok
+contains: True False
+get default: gone
+after del: False 1
+k2: 4
+SMALLFIX OK

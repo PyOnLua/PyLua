@@ -1,0 +1,48 @@
+# 283_nargs_glob — #9 argparse nargs（?/*/+/N × 位置/选项）+ #10 pathlib
+# resolve/glob。.out 为 pylua 手冻：argparse error() 走 sys.exit 硬退出（不可捕获，
+# 记档）故无 error 用例；rmtree 以 os 手搓（无 shutil）；glob 输出分隔符为 / （pathlib
+# 统一归一裁定——CPython Windows 为 \-差异记档）；nargs/resolve 语义与 CPython 一致。
+import argparse, pathlib, os
+
+def P(argv, add, *fields):
+    p = argparse.ArgumentParser()
+    for names, kw in add:
+        p.add_argument(*names, **kw)
+    d = p.parse_args(argv)
+    return [getattr(d, f) for f in fields]
+
+print(P(['a', 'b'], [(('xs',), {}), (('rest',), {})], 'xs', 'rest'))
+print(P(['1', '2', '3'], [(('n',), {'nargs': 2}), (('tail',), {'nargs': '*'})], 'n', 'tail'))
+print(P(['only'], [(('a',), {}), (('b',), {'nargs': '?', 'default': 'D'})], 'a', 'b'))
+print(P([], [(('a',), {'nargs': '*', 'default': []})], 'a'))
+print(P(['--mul', '1', '2', '3'], [(('--mul',), {'nargs': '+'})], 'mul'))
+print(P(['--opt', 'v'], [(('--opt',), {'nargs': '?', 'const': 'C', 'default': 'D'})], 'opt'))
+print(P(['--opt'], [(('--opt',), {'nargs': '?', 'const': 'C', 'default': 'D'})], 'opt'))
+print(P(['p', '--nums', '1', '2'], [(('pos',), {}), (('--nums',), {'nargs': 2, 'type': int})], 'pos', 'nums'))
+
+def _rm(p):
+    for rt, ds, fs in os.walk(p):
+        for f in fs:
+            os.remove(rt + '/' + f)
+    dirs = []
+    for rt, ds, fs in os.walk(p):
+        dirs.append(rt)
+    for d in sorted(dirs, key=len, reverse=True):
+        os.rmdir(d)
+
+root = pathlib.Path('build/__globtree')
+if root.exists():
+    _rm(str(root))
+(root / 'sub' / 'deep').mkdir(parents=True)
+(root / 'b.txt').write_text('b')
+(root / 'a.txt').write_text('a')
+(root / 'sub' / 'c.log').write_text('c')
+(root / 'sub' / 'deep' / 'd.txt').write_text('d')
+print(sorted(str(p) for p in root.glob('*.txt')))
+print(sorted(str(p) for p in root.glob('sub/*.log')))
+print(sorted(str(p) for p in root.glob('**/*.txt')))
+print(sorted(str(p) for p in root.glob('*/**/*.txt')))
+print(str(pathlib.Path('build/__globtree/../__globtree/a.txt').resolve())
+      .replace(os.sep, '/').endswith('build/__globtree/a.txt'))
+_rm(str(root))
+print('NARGS GLOB OK')

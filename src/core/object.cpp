@@ -1322,6 +1322,10 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       pyl_error(vm, EXC_ATTRIBUTE, "module '%s' has no attribute '%s'",
                 m->name ? m->name->data : "?", name->data);
     }
+    if (o->tt == T_DICTVIEW) {  // v0.12：视图 mapping 属性（反查源字典，CPython 3.10+）
+      if (str_eq(name, pyl_str_c(vm, "mapping")))
+        return v_ptrv(((DictView*)o)->d);
+    }
     if (o->tt == T_PLUGIN) {  // loadlib（v0.12）：属性分发进插件钩子（方法=现场造函数值）
       PluginObj* po = (PluginObj*)o;
       const pyl_obj_hooks* hk = po->hooks;
@@ -2043,7 +2047,10 @@ Value pyl_getiter(VM& vm, Value v) {
   if (v_is_ptr(v)) {
     GCObject* o = v_ptr(v);
     switch (o->tt) {
-      case T_LIST: case T_TUPLE: case T_DICT: case T_STR: case T_RANGE: case T_ITER:
+      case T_ITER: return v;  // 迭代器幂等（iter(iter(x)) is 同对象——CPython 语义；
+                              // 曾误入容器分支再包 Iter{src=旧Iter} 坏壳：首轮即耗尽——
+                              // GETITER(for 显式 iter() 实参/yield from 源)路径必炸，v0.12 修）
+      case T_LIST: case T_TUPLE: case T_DICT: case T_STR: case T_RANGE:
       case T_BYTES: case T_BYTEARRAY: {  // bytes 族迭代产 int（0..255，CPython 语义）
         Iter* it = (Iter*)gc_alloc(vm, T_ITER, sizeof(Iter));
         it->src = v; it->pos = 0;

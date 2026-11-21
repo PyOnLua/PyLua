@@ -144,16 +144,28 @@ struct Parser {
         case KW_CLASS: return parse_class();
         case KW_TRY: return parse_try();
         case KW_WITH: return parse_with();
-        case KW_ASYNC: {  // v0.8：async def（async with/for 暂不支持——报错指明）
+        case KW_ASYNC: {  // v0.8 async def；v0.12 增 async with/for
           advance();
-          if (!at_kw(KW_DEF)) {
-            err = {cur().line, "only 'async def' is supported (async with/for not yet)"};
-            return nullptr;
+          if (at_kw(KW_DEF)) {
+            Node* d = parse_def();
+            if (!d) return nullptr;
+            d->async_fn = true;
+            return d;
           }
-          Node* d = parse_def();
-          if (!d) return nullptr;
-          d->async_fn = true;
-          return d;
+          if (at_kw(KW_WITH)) {
+            Node* w = parse_with();
+            if (!w) return nullptr;
+            w->async_stmt = true;
+            return w;
+          }
+          if (at_kw(KW_FOR)) {
+            Node* f = parse_for();
+            if (!f) return nullptr;
+            f->async_stmt = true;
+            return f;
+          }
+          err = {cur().line, "expected 'def', 'with' or 'for' after 'async'"};
+          return nullptr;
         }
         default: break;
       }

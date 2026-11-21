@@ -115,6 +115,11 @@ constexpr int   SBX_BIAS = 0xFFFF;
 constexpr Instruction mk_iABC(Op op, int a, int b, int c) {
   return (Instruction)op | ((a & 0xFF) << 7) | ((c & 0xFF) << 16) | ((b & 0xFF) << 24);
 }
+constexpr Instruction mk_iABCk(Op op, int a, int b, int c, int k = 1) {
+  return mk_iABC(op, a, b, c) | ((Instruction)(k & 1) << 15);  // k 位（bit15）：
+  // iABC 专用空闲位（iABx/iAsBx 的 Bx 含 bit15——两类指令编码域不交叉）。
+  // v0.12 #2：算术指令 k=1 = 原位增强赋值语义（__iXxx__ 协议 + 内建容器原位）
+}
 constexpr Instruction mk_iABx(Op op, int a, uint32_t bx) {
   return (Instruction)op | ((a & 0xFF) << 7) | ((bx & 0x1FFFF) << 15);  // Bx 与 A 不重叠（bit15 起）
 }
@@ -530,6 +535,20 @@ File*   pyl_new_file(VM& vm, FILE* fp, bool writable, bool binary = false,
 FILE*   file_stream(VM& vm, File* f);
 Str*    file_readline(VM& vm, File* f);        // 含换行；EOF 立即到达返回 nullptr
 Value   file_readline_value(VM& vm, File* f);  // binary 模式产 bytes；EOF 返回 VAL_UNDEF
+// ---------------- Unicode 大小写（core/unicase.cpp，v0.12 #5）----------------
+// 码点级 simple/full case mapping 与判定（表由 tools/gen_case_tables.py 生成；
+// full 优先——CPython str.upper/lower 即 full case 语义，如 ß→SS）
+uint32_t pyl_uni_upper1(uint32_t cp);          // 无映射返回 cp
+uint32_t pyl_uni_lower1(uint32_t cp);
+uint32_t pyl_uni_title1(uint32_t cp);          // 无 title 专属映射返回 0xFFFFFFFF（回落 upper）
+const char* pyl_uni_upper_full(uint32_t cp, uint32_t* len);  // nullptr = 无
+const char* pyl_uni_lower_full(uint32_t cp, uint32_t* len);
+const char* pyl_uni_title_full(uint32_t cp, uint32_t* len);
+bool pyl_uni_case_isupper(uint32_t cp);
+bool pyl_uni_case_islower(uint32_t cp);
+bool pyl_uni_case_istitle(uint32_t cp);
+bool pyl_uni_case_cased(uint32_t cp);
+
 // ---------------- bytes / bytearray（v0.10）----------------
 Bytes*     pyl_new_bytes(VM& vm, const void* p, uint32_t n);
 Bytes*     pyl_bytes_concat(VM& vm, const void* a, uint32_t an,
@@ -598,6 +617,7 @@ Value pyl_make_exc(VM& vm, ExcKind kind, const char* msg);
 Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored);
 Coroutine* pyl_new_coroutine(VM& vm, Value func, List* args);
 Value pyl_arith(VM& vm, Op op, Value a, Value b);
+Value pyl_arith_inplace(VM& vm, Op op, Value a, Value b);  // v0.12 #2：k=1 原位（内建容器原位 + __iXxx__ 优先，miss 回落 pyl_arith）
 Value pyl_unary(VM& vm, Op op, Value a);
 int   pyl_run_function(VM& vm, Value f);          // 0 ok / 1 未捕获（已打印 traceback）
 

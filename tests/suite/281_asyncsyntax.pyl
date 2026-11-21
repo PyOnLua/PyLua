@@ -1,0 +1,120 @@
+# 281_asyncsyntax — async with / async for（v0.12：__aenter__/__aexit__ + __aiter__/
+# __anext__ + StopAsyncIteration 协议；CPython 3.10 对拍）
+import asyncio
+
+log = []
+
+class AM:
+    async def __aenter__(self):
+        log.append('aenter')
+        return 'res'
+    async def __aexit__(self, et, ev, tb):
+        log.append(('aexit', et.__name__ if et else None))
+        return False
+
+class Sup(AM):
+    async def __aexit__(self, et, ev, tb):
+        log.append(('sup-exit', et.__name__ if et else None))
+        return True
+
+class AIter:
+    def __init__(self, items, boom_at=None):
+        self.items = items
+        self.i = 0
+        self.boom_at = boom_at
+    def __aiter__(self):
+        log.append('aiter')
+        return self
+    async def __anext__(self):
+        if self.boom_at is not None and self.i == self.boom_at:
+            raise ValueError('boom-next')
+        if self.i >= len(self.items):
+            raise StopAsyncIteration
+        v = self.items[self.i]
+        self.i += 1
+        return v
+
+# 1) async with 正常路径 + as 绑定 + 内联 exit(None)
+async def m1():
+    async with AM() as r:
+        log.append(('body', r))
+asyncio.run(m1())
+print(log)
+
+# 2) 异常传播（不抑制）与抑制
+log.clear()
+async def m2():
+    async with AM():
+        raise ValueError('v')
+try:
+    asyncio.run(m2())
+except ValueError as e:
+    print('propagated:', e)
+print(log)
+
+log.clear()
+async def m3():
+    async with Sup():
+        raise KeyError('k')
+asyncio.run(m3())
+print(log)
+
+# 3) async for 全迭代 / 中断 break / else 分支
+log.clear()
+async def m4():
+    out = []
+    async for x in AIter(['a', 'b', 'c']):
+        out.append(x)
+    return out
+print(asyncio.run(m4()), log)
+
+log.clear()
+async def m5():
+    async for x in AIter([1, 2, 3, 4]):
+        if x == 3:
+            break
+        log.append(x)
+    else:
+        log.append('else')
+    log.append('after')
+asyncio.run(m5())
+print(log)
+
+# 4) async for 业务异常穿透
+log.clear()
+async def m6():
+    async for x in AIter([1, 2, 3], boom_at=2):
+        log.append(x)
+try:
+    asyncio.run(m6())
+except ValueError as e:
+    print('next exc propagated:', e)
+
+# 5) 嵌套：async with 内 async for 内 async with；break 越层 with 内联 aexit
+log.clear()
+async def m7():
+    async with AM() as a:
+        async for x in AIter(['x', 'y']):
+            async with AM() as b:
+                if x == 'y':
+                    return (a, b)
+asyncio.run(m7())
+print(log)
+
+# 6) async for 耗尽后容器可用性：两个 async for 复用同一 async-iterable 工厂
+async def m8():
+    total = 0
+    async for x in AIter([10, 20]):
+        total += x
+    async for y in AIter([1, 2]):
+        total += y
+    return total
+print(asyncio.run(m8()))
+
+# 7) async with 内 return：正常路径 aexit(None) 内联（finallies 链）
+log.clear()
+async def m9():
+    async with AM():
+        return 42
+print(asyncio.run(m9()), log)
+print('ASYNC SYNTAX OK')

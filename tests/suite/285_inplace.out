@@ -1,0 +1,20 @@
+[1, 2, 3, 1, 2, 3] True [1, 2, 3, 1, 2, 3]
+[]
+[1, 2, 5]
+[1, 2]
+[1]
+[7]
+{'k': 1, 'j': 2, 'i': 3}
+[120, 121, 122]
+bytearray += list rejected (concat only)
+b'xy' True
+(1, 2) True
+ab
+0
+36 [5, 7]
+3 False
+[[0, 5], [0, 0, 9]]
+['a']
+non-iterable += rejected
+non-int *= rejected
+INPLACE OK

@@ -1,0 +1,51 @@
+# 282_smallfix — 偏差详解小件批量（v0.12 修复轮 2）：#1 dictview isdisjoint/mapping、
+# #4 range 类型对象暴露、#8 WeakValueDictionary。.out 为 pylua 手冻：唯一差异 =
+# view.mapping 返回源 dict 本体（CPython 为 mappingproxy 只读代理——pylua 无该
+# 类型，差异记档已知问题）；其余输出与 CPython 逐字节一致
+d = {'a': 1, 'b': 2}
+ks = d.keys()
+print(ks.isdisjoint({'x', 'y'}), ks.isdisjoint({'b', 'z'}))
+print(type(ks.mapping).__name__, ks.mapping['a'])
+it = d.items()
+print(it.isdisjoint({('a', 1)}))
+try:
+    d.values().isdisjoint({1})
+except AttributeError:
+    print('values no isdisjoint ok')
+try:
+    ks.mapping = {}
+except AttributeError:
+    print('mapping readonly ok')
+
+print(isinstance(range(3), range), type(range(3)).__name__)
+print(range(5)[2], list(range(1, 4)), list(range(6, 0, -2)))
+print(range, callable(range))
+
+import weakref, gc
+class Obj:
+    def __init__(self, v):
+        self.v = v
+wvd = weakref.WeakValueDictionary()
+keepalive = Obj(1)
+def fill():
+    wvd['live'] = keepalive
+    wvd['dead'] = Obj(2)
+fill()
+gc.collect()
+gc.collect()
+print('live:', wvd['live'].v)
+print('len:', len(wvd), '| keys:', list(wvd.keys()))
+try:
+    wvd['dead']
+except KeyError:
+    print('dead evicted ok')
+print('contains:', 'live' in wvd, 'dead' in wvd)
+print('get default:', wvd.get('dead', 'gone'))
+keepalive2 = Obj(3)
+wvd['live2'] = keepalive2
+del wvd['live2']
+print('after del:', 'live2' in wvd, len(wvd))
+keep = Obj(4)
+wvd['k2'] = keep
+print('k2:', wvd['k2'].v)
+print('SMALLFIX OK')

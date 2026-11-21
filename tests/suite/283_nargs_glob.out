@@ -1,0 +1,14 @@
+['a', 'b']
+[['1', '2'], ['3']]
+['only', 'D']
+[[]]
+[['1', '2', '3']]
+['v']
+['C']
+['p', [1, 2]]
+['build/__globtree/a.txt', 'build/__globtree/b.txt']
+['build/__globtree/sub/c.log']
+['build/__globtree/a.txt', 'build/__globtree/b.txt', 'build/__globtree/sub/deep/d.txt']
+['build/__globtree/sub/deep/d.txt']
+True
+NARGS GLOB OK

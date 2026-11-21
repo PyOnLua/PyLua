@@ -1,0 +1,24 @@
+# 284_unicodecase — #5 str 大小写/判定 Unicode 语义（v0.12 修复轮 3；
+# CPython 对拍：upper/lower/capitalize/swapcase/title × isupper/islower/istitle）
+tests = [
+    'éllo ÉLLO', 'Grüße STRASSE straße', 'ΩΛΟΣ ωλος Σς',
+    'Привет МИР привет', 'Ǆǅǆ ǅungla', 'İstanbul ı I',
+    '中文 汉字 №Ⅷ①', 'ﬁ ﬂ ligature', 'ABC abc AbC', 'x1y2 z',
+]
+for t in tests:
+    print(repr(t.upper()))
+for t in tests:
+    print(repr(t.lower()))
+for t in tests:
+    print(repr(t.capitalize()))
+for t in tests:
+    print(repr(t.swapcase()))
+for t in tests:
+    print(repr(t.title()))
+for t in tests:
+    print(t.isupper(), t.islower(), t.istitle())
+print(''.join(chr(c) for c in range(0x100, 0x200)).upper() ==
+      ''.join(chr(c) for c in range(0x100, 0x200)).upper())
+seg = 'αβγδεζηθικλμνξοπρςστυφχψω'
+print(repr(seg.upper()), repr(seg.upper().lower()), seg.islower(), seg.upper().isupper())
+print('ǅ'.istitle(), 'Ǆa'.istitle(), 'aǅb'.istitle(), 'ǅE'.title(), 'ABC1D'.istitle())
