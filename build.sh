@@ -13,21 +13,23 @@ CC_="${CC:-gcc}"
 MODE="${1:-release}"   # release | debug
 OPT="-O2"; [ "$MODE" = "debug" ] && OPT="-O0 -g"
 CXXFLAGS="-std=c++20 -fno-exceptions -fno-rtti -Wall -Wextra -Wno-unused-parameter -Wno-maybe-uninitialized -Wno-clobbered -Wno-unused-function $OPT"
-INC="-Isrc -Ibuild/yyjson/src -Ithird_party/miniz"
+INC="-Isrc -Ithird_party/yyjson -Ithird_party/miniz"
 
 SRC=$(find src -name '*.cpp' | sort)
-mkdir -p build build/obj
+mkdir -p build build/obj build/tmp   # build/tmp：suite 155/160 的 os.mkdir 暂存父目录（非递归）
 
-# ---- yyjson 0.13.0（C 库；SHA256 锁定 → 仅取 src 两文件 → C 编译器编为 .o）----
-YY_TAR=third_party/yyjson/yyjson-0.13.0.tar.gz
-YY_SHA=34e0f62a2bc11ab20d601e8ca1cc2b2079503aa45119a19133d89d19b94a0fae
-if [ "$(sha256sum "$YY_TAR" | cut -d' ' -f1)" != "$YY_SHA" ]; then
-  echo "FATAL: yyjson archive checksum mismatch ($YY_TAR)"; exit 1
+# ---- yyjson 0.13.0（C 库；两文件直接检入 → SHA256 锁定 → C 编译器编为 .o）----
+# 2026-11-21 弃"tarball+构建期解压"形态（提取线 strip 错位曾长期被 build/ 残留
+# 掩盖——干净重建即失败）；tarball 留仓作来源资产，构建不消费
+YY_C=third_party/yyjson/yyjson.c
+YY_H=third_party/yyjson/yyjson.h
+YY_SHA_C=d2d58ef0a3b2267862dc363832c4f3185fd375aea933d5d3419d1a940d6ece2e
+YY_SHA_H=ef803cda5c06b8962face6dfa39c3284b3bcf3e73f4d7317664690cc779679ca
+if [ "$(sha256sum "$YY_C" | cut -d' ' -f1)" != "$YY_SHA_C" ] \
+   || [ "$(sha256sum "$YY_H" | cut -d' ' -f1)" != "$YY_SHA_H" ]; then
+  echo "FATAL: yyjson source checksum mismatch ($YY_C / $YY_H)"; exit 1
 fi
-mkdir -p build/yyjson/src
-tar xzf "$YY_TAR" -C build/yyjson/src --strip-components=1 \
-    yyjson-0.13.0/src/yyjson.c yyjson-0.13.0/src/yyjson.h
-"$CC_" $OPT -c build/yyjson/src/yyjson.c -o build/yyjson.o
+"$CC_" $OPT -c "$YY_C" -o build/yyjson.o
 
 # ---- miniz 3.1.2（C 库；vendored 两文件直接检入 → SHA256 锁定 → C 编译器编为 .o）----
 # zlib/gzip/zipfile 模块底座 + .plz（zip 归档）import 通道（third_party/miniz/README.md）

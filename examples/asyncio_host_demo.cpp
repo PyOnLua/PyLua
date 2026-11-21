@@ -83,11 +83,13 @@ def _start():
 
 def _pump():
     """宿主逐帧驱动一步。空转帧（无 ready/无 timer，等宿主注入）返回 False
-    ——宿主侧歇片刻再试；回调注入由调用方先行（drain → pump 次序）"""
+    ——宿主侧歇片刻再试；回调注入由调用方先行（drain → pump 次序）。
+    空转判据须游标感知：len(_ready) 含 _ri 前已消费残留，漏算会把真空转帧
+    误送 _run_once——撞上其死锁检测 RuntimeError（宿主注入型事件源合法空转）"""
     if _main_task.done():
         return True
     loop = asyncio.get_event_loop()
-    if len(loop._ready) == 0 and len(loop._scheduled) == 0:
+    if len(loop._ready) == loop._ri and len(loop._scheduled) == 0:
         return False                          # 在飞 job 尚未完成：等注入
     loop._run_once()
     return _main_task.done()
