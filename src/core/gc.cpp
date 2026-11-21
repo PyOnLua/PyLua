@@ -356,6 +356,14 @@ static void gc_mark_roots(VM& vm, bool minor) {
   for (uint32_t i = 0; i < vm.strtab_cap; i++)
     if (vm.strtab[i]) mark_obj_gray(vm, (GCObject*)vm.strtab[i]);
   gc_mark_value(vm, vm.err);
+  // weak_pending/finals 队根挂（审核轮存量洞修复）：gc_clear_weakrefs 在 sweep 前
+  // 排队 (cb, referent)——队列此前非根，同轮 sweep 可释放回调闭包（其唯一引用者
+  // WeakRef 已清空 callback 字段），下轮 drain 即执行悬垂闭包（stress+poison 下
+  // GETUPVAL 崩真因；finals 侧对象经预扫复活本已存活，此处一并挂根去次序脆弱性）
+  for (uint32_t i = 0; i < vm.weak_pending_n * 2; i++)
+    gc_mark_value(vm, vm.weak_pending[i]);
+  for (uint32_t i = 0; i < vm.gc.finals_n; i++)
+    gc_mark_value(vm, vm.gc.finals[i]);
 #ifdef PYL_VM_TRACE
   {
     char tb[200];
@@ -465,18 +473,48 @@ static void finals_push(VM& vm, Value v) {
   }
   g.finals[g.finals_n++] = v;
 }
-// sweep 判死后查：实例类含 __del__ 且未终结过 → 分离转幸存（当前白 + FINALIZED 位 +
-// 入队），下轮 gc 入口 drain 调 __del__；再死即真死（不二次终结）。__del__ 内即便
-// 存活 self 引用，对象死后 FINALIZED 位恒在——不提供 Lua tobefnz 的复活保证
+// 判死实例含 __del__ 且未终结过 → 入队 + FINALIZED 位（B1：复活动作由 sweep 前
+// 的 gc_prepare_finalizers 整批执行——mark+propagate 令子图同活）。再死即真死
+//（不二次终结）。__del__ 内即便存活 self 引用，对象死后 FINALIZED 位恒在——
+// 不提供 Lua tobefnz 的复活保证
 static bool gc_obj_finalize_defer(VM& vm, GCObject* o) {
   if (o->tt != T_INSTANCE || (o->marked & GC_FINALIZED)) return false;
   Instance* in = (Instance*)o;
   if (!in->type) return false;
-  Value del = type_find_attr(vm, in->type, pyl_str_c(vm, "__del__"));
+  Value del = type_find_attr(vm, in->type, vm.gc.del_str);  // 预解析（零分配）
   if (del == VAL_UNDEF) return false;
   finals_push(vm, v_ptrv(o));
   o->marked |= GC_FINALIZED;
   return true;
+}
+
+// "__del__" 预解析（gc_check/gc_full 入口——安全点外无回收窗口）。intern 串挂
+// strtab 恒活，缓存一次终身有效；per-VM 字段（threads 每 universe 独立 strtab）
+static void gc_ensure_del_str(VM& vm) {
+  if (!vm.gc.del_str) vm.gc.del_str = pyl_str_c(vm, "__del__");
+}
+
+// B1：__del__ 终结预扫（propagate 后 sweep 前，与 gc_clear_weakrefs 同位）。
+// 原 defer 发生在 sweep 内且只复活实例本体——同轮 sweep 照常释放其 attrs/子对象，
+// drain 的 __del__ 读 self.x 即 UAF（stress 必现）。此处对将死实例 mark+propagate
+//（子图同活），sweep 见其非死走正常幸存/龄化路径（龄化语义一并与 weakref 路径
+// 对齐）。全程零分配（del_str 预解析；finals_push 走 realloc 非 GC）
+static void gc_prepare_finalizers(VM& vm, bool minor) {
+  GC& g = vm.gc;
+  bool resurrected = false;
+  GCObject* end = nullptr;  // major 走全链
+  if (minor) {
+    end = g.objects;
+    while (end && !gc_is_old(end)) end = end->next;  // minor 只扫幼年段（sweep_young 同界）
+  }
+  for (GCObject* o = g.objects; o != end; o = o->next) {
+    if (!gc_is_dying(vm, o, minor)) continue;
+    if (gc_obj_finalize_defer(vm, o)) {
+      mark_obj_gray(vm, o);
+      resurrected = true;
+    }
+  }
+  if (resurrected) propagate_all(vm, minor);
 }
 
 // 释放核（strtab 摘除 / open upvalue 摘链 / co_roots 摘除 / payload / 投毒 / 归还）
@@ -558,16 +596,11 @@ static inline void sweep_survive_major(VM& vm, GCObject* o) {
   vm.gc.old_bytes += o->size;
 }
 
-// 整程清扫（major 专用；link 指针走全链）
+// 整程清扫（major 专用；link 指针走全链）。__del__ 实例已在 sweep 前
+// gc_prepare_finalizers 复活（非死），此处将死者一律直释
 static bool sweep_one(VM& vm, GCObject** link) {
   GCObject* o = *link;
   if (gc_is_dying(vm, o, false)) {
-    if (gc_obj_finalize_defer(vm, o)) {  // P4：转幸存（当前白），按老年代记账
-      o->marked = (uint16_t)((o->marked & ~(uint16_t)0x3u) | g_white(vm));
-      vm.gc.total_bytes += o->size;
-      vm.gc.old_bytes += o->size;
-      return false;
-    }
     *link = o->next;
     sweep_release(vm, o);
     return true;  // 已摘除（*link 现指后继）
@@ -604,13 +637,20 @@ static void sweep_young(VM& vm) {
   GCObject* o = g.objects;
   while (o != b) {
     GCObject* nxt = o->next;
-    if (gc_is_dying(vm, o, true) && !gc_obj_finalize_defer(vm, o)) {
+    if (gc_is_dying(vm, o, true)) {  // __del__ 实例已由 gc_prepare_finalizers 预先复活
       sweep_release(vm, o);
       o = nxt;
       continue;
     }
     uint16_t age = o->marked & GC_AGE_MASK;
     if (age == AGE_NEW) {
+      o->marked = (o->marked & ~GC_AGE_MASK) | AGE_SURVIVAL;
+      *yt = o; yt = &o->next;
+    } else if (o->tt == T_COROUTINE &&
+               ((Coroutine*)o)->status == CO_SUSPENDED) {
+      // B3 补：挂起协程不晋升 OLD——yield 时刻的去龄触碰只覆盖"运行中晋升后
+      // 挂起"；挂起后才轮到晋升的协程无事件可触发去龄，晋升即令其栈上幼年对象
+      // 在下轮 minor 失扫被收。保持 SURVIVAL 留幼年链，每轮经 co_roots 重扫
       o->marked = (o->marked & ~GC_AGE_MASK) | AGE_SURVIVAL;
       *yt = o; yt = &o->next;
     } else {  // SURVIVAL → OLD（P4 转幸存的终结实例同样龄化）
@@ -648,6 +688,7 @@ static void major_atomic(VM& vm) {
   gc_mark_roots(vm, false);  // 重扫根：增量窗口内被栈新引用的对象补灰
   propagate_all(vm, false);
   gc_clear_weakrefs(vm, false);  // v0.12 weakref：本轮将死 referent 清空（sweep 前）
+  gc_prepare_finalizers(vm, false);  // B1：__del__ 将死实例复活（子图同活；sweep 前）
   sweep_full(vm);
   major_finish(vm);
 }
@@ -679,6 +720,7 @@ static void major_step(VM& vm, size_t budget) {
 void gc_full(VM& vm) {
   GC& g = vm.gc;
   if (g.freeze) return;
+  gc_ensure_del_str(vm);        // B1：终结预扫零分配前提
   gc_drain_weak_callbacks(vm);  // v0.12：先 drain（复活 referent 交回调后才允许再回收）
   gc_drain_finalizers(vm);      // v0.12 P4：__del__ drain（weak 回调之后）
 #ifdef PYL_VM_TRACE
@@ -723,6 +765,7 @@ void gc_minor(VM& vm) {
   g.rem_n = 0;
   propagate_all(vm, true);
   gc_clear_weakrefs(vm, true);  // v0.12 weakref：幼年将死 referent 清空（sweep 前）
+  gc_prepare_finalizers(vm, true);  // B1：__del__ 将死实例复活（子图同活；sweep 前）
   sweep_young(vm);  // v0.12 P1：分区清扫（幸存 NEW→SURVIVAL→OLD；旧区免走）
   g.in_minor = 0;
 #ifdef PYL_VM_TRACE
@@ -736,6 +779,7 @@ void gc_minor(VM& vm) {
 void gc_check(VM& vm) {
   GC& g = vm.gc;
   if (g.freeze) return;
+  gc_ensure_del_str(vm);        // B1：终结预扫零分配前提（安全点外预解析）
   gc_drain_weak_callbacks(vm);  // v0.12：待 drain 期间无回收窗口（复活 referent 存活至回调）
   gc_drain_finalizers(vm);      // v0.12 P4：__del__（weak 之后）
   prof_sample(vm);              // v0.12 cProfile：安全点采样（enabled 时轻量；freeze 期跳过）
@@ -1187,6 +1231,20 @@ void gc_track_coroutine(VM& vm, GCObject* co) {
 // 增量 major 窗口内 resume → 重灰入栈（grayagain 精确化：下步进/atomic 重扫其栈，
 // 取代对全堆协程的保守重扫）
 void gc_resume_touch(VM& vm, Coroutine* co) {
+  GCObject* o = (GCObject*)co;
+  if (gc_is_old(o)) o->marked = (o->marked & ~GC_AGE_MASK) | AGE_SURVIVAL;
+  if (vm.gc.phase != GCS_PAUSE) {
+    o->marked = (uint16_t)((o->marked & ~(uint16_t)0x3u) | GC_GRAY);
+    gray_push(vm, o);
+  }
+}
+
+// B3：挂起触碰（OP_YIELD 出口，对称 resume）——协程可在运行中被晋升 OLD（自身
+// gc_check 触发的 minor 将其 SURVIVAL→OLD），此后继续在栈上分配幼年对象再 yield：
+// 挂起的 OLD 协程被 minor 根扫描跳过（mark_obj_gray 的 in_minor 短路），这些仅被
+// 其栈引用的对象无人标记即被回收 → 下轮 resume UAF。挂起时去龄至 SURVIVAL，
+// co_roots 保扫（运行期由执行链强制遍历兜底，挂起侧此前缺对称处理）
+void gc_suspend_touch(VM& vm, Coroutine* co) {
   GCObject* o = (GCObject*)co;
   if (gc_is_old(o)) o->marked = (o->marked & ~GC_AGE_MASK) | AGE_SURVIVAL;
   if (vm.gc.phase != GCS_PAUSE) {

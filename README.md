@@ -100,7 +100,7 @@ print(sum(g))                                # 14
 
 ## 状态（v0.9，2026-11-20）
 
-- 一致性套件 **77/77**（常态 + stress 双档；多数期望输出由 CPython 生成或对拍——277-279 为 zlib/gzip/zipfile 对拍，280 为 .plz 导入特有口径手冻），C++ 单测 147/147
+- 一致性套件 **95/95**（常态 + stress 双档；多数期望输出由 CPython 生成或对拍——277-279 为 zlib/gzip/zipfile 对拍，280 为 .plz 导入特有口径手冻，286-296 为 2026-11-21 审核修复轮），C++ 单测 154/154
 - v0.9 新增：**async socket 底座**（路径 A：Windows=**IOCP** / Linux,Android=epoll / macOS,iOS,BSD=kqueue；`asyncio.open_connection/sock_recv/sock_sendall/sock_accept/start_server`——独立与内嵌同源，无需宿主提供）
 - v0.3.6 新增：**管道操作符 `|>`**（`x |> f(args)` ⟺ `f(x, args...)`，流式数据清洗，PyLua 扩展）
 - v0.3.5 新增：**全吞可选链 `??.`**（缺键/缺属性亦得 None，吞窗口只在查找步）、**可选调用 `f?.(args)`**、`getattr` 三参标准形式

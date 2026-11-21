@@ -1,0 +1,38 @@
+# 286_parse_edge — 审核轮 A1/A5/A6：解析吞错族根治（del/return/not 空参 →
+# SyntaxError 而非空指针崩溃或静默改语义）+ 转义边界（\U 溢出/代理对/八进制 >0o377）
+# + match = lambda 误判修复。坏源经子进程跑（本进程只验证不炸 + 正例语义）
+import os
+import subprocess
+import sys
+
+ME = sys.executable
+BAD = [
+    ('del_nl', 'del\n'),
+    ('ret_bad', 'return 1 +\n'),
+    ('not_bad', 'x = not\n'),
+    ('esc_u_hi', "s = '\\U00110000'\n"),
+    ('esc_u_sur', "s = '\\uD800'\n"),
+    ('esc_oct', "s = '\\777'\n"),
+]
+for name, src in BAD:
+    p = 'build/_e286_' + name + '.pyl'
+    with open(p, 'w') as f:
+        f.write(src)
+    r = subprocess.run('"' + ME + '" ' + p, capture_output=True)
+    print(name, r.returncode != 0, 'SyntaxError' in r.stderr, r.stdout == '')
+    os.remove(p)
+
+# A6 正例：match 作普通名（lambda 冒号不再误判 match 语句）
+match = lambda x: x + 1
+print(match(6))
+
+# del 正常路径
+x = 5
+del x
+try:
+    print(x)
+except NameError:
+    print('del ok')
+
+# 合法转义不受影响（\U 增平面 / \u BMP / 八进制 3 位 / \xff 经 UTF-8）
+print(ord('\U0001F600'), ord('\u4e2d'), '\101', ord('\xff'), len('\xff'))

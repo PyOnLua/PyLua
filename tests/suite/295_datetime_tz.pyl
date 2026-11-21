@@ -1,0 +1,46 @@
+# 295_datetime_tz — 审核轮 C4/C5/C10：aware datetime 墙钟/时间戳一致 +
+# timezone/datetime str 秒微秒口径 + 分量校验 + timedelta×float 四舍五入（全固定值）
+import datetime as dt
+
+tz = dt.timezone(dt.timedelta(hours=1))
+utc = dt.timezone.utc
+
+# C4：固定时刻——aware 字段 = tz 当地墙钟，timestamp() 还原绝对时刻
+t0 = 1700000000  # 2023-11-14 22:13:20 UTC（固定，跨机恒定）
+d = dt.datetime.fromtimestamp(t0, tz)
+d0 = dt.datetime.fromtimestamp(t0, utc)
+print(d0.year, d0.month, d0.day, d0.hour, d0.minute, d0.second)
+print(int(d.timestamp()) == t0, int(d0.timestamp()) == t0)
+print(d.hour - d0.hour == 1 or (d.hour == 0 and d0.hour == 23), d.minute == d0.minute)
+print(d.timestamp() - d0.timestamp() == 0)
+
+# 墙钟↔绝对互推（fromutc 同型）：utc 墙钟字段贴 +1h 偏移 → 绝对少 1h
+w = dt.datetime(2023, 11, 14, 22, 13, 20, tzinfo=tz)
+print(w.timestamp() == t0 - 3600)
+
+# C5：timezone/datetime str 秒与微秒口径
+print(str(dt.timezone(dt.timedelta(hours=1))))
+print(str(dt.timezone(dt.timedelta(seconds=3660))))
+print(str(dt.timezone(dt.timedelta(hours=1, microseconds=500000))))
+print(str(dt.datetime(2020, 1, 2, 3, 4, 5, tzinfo=tz)))
+print(str(dt.datetime(2020, 1, 2, 3, 4, 5, 6, tzinfo=dt.timezone(dt.timedelta(hours=1, minutes=1, seconds=1)))))
+print(repr(dt.timezone(dt.timedelta(hours=1))))
+
+# C10：分量范围校验
+try:
+    dt.datetime(2020, 1, 1, 24)
+    print('no-h')
+except ValueError:
+    print('h')
+try:
+    dt.datetime(2020, 1, 1, 23, 59, 59, 1000000)
+    print('no-us')
+except ValueError:
+    print('us')
+# microsecond 舍入（无进位形态：.9999994 → 999999）
+print(dt.datetime.fromtimestamp(1.9999994, utc).microsecond == 999999)
+
+# C10：timedelta × float 四舍五入到偶
+print(dt.timedelta(microseconds=3) * 0.5 == dt.timedelta(microseconds=2))
+print(dt.timedelta(microseconds=5) * 0.5 == dt.timedelta(microseconds=2))
+print(dt.timedelta(microseconds=2) * 1.5 == dt.timedelta(microseconds=3))

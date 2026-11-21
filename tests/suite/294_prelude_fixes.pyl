@@ -1,0 +1,94 @@
+# 294_prelude_fixes — 审核轮 C 批合集（CPython 对拍恒真断言）：
+# Counter(mapping)/zip_longest 哨兵/accumulate None/WVD 同一性/namedtuple 值相等/
+# lru_cache kwargs+淘汰/defaultdict 无参/deque 头端 O(1) 语义/islice None/cycle 惰性
+import collections
+import functools
+import itertools
+import weakref
+
+# C3：Counter 计数值
+c = collections.Counter({'a': 3, 'b': 2})
+print(c['a'], c['b'])
+c2 = collections.Counter()
+c2.update({'x': 5})
+c2.update(['x', 'y'])
+print(c2['x'], c2['y'])
+
+# C2：zip_longest 值等于 fillvalue 的真元素不再早停
+print(list(itertools.zip_longest([None, None], [1])))
+print(list(itertools.zip_longest([1], [], fillvalue=0)))
+
+# C8：accumulate 首元素 None 不被吞（None+int 应 TypeError）
+try:
+    list(itertools.accumulate([None, 2]))
+    print('no')
+except TypeError:
+    print('ty')
+print(list(itertools.accumulate([1, 2, 3])), list(itertools.accumulate([5])))
+
+# C8：islice None 开区间 + cycle 惰性（cycle(count()) 截断可用）
+print(list(itertools.islice(itertools.count(1), 0, 4, 2)))
+print(list(itertools.islice(itertools.cycle(itertools.count()), 3)))
+
+# C1：WVD 覆盖写后旧值回收不误删活键（函数作用域——模块级寄存器保守保活是
+# 存量已知行为，见 weakref P1 轮记档）
+class Val:
+    pass
+import gc
+def wvd_case():
+    w = weakref.WeakValueDictionary()
+    v1 = Val()
+    v2 = Val()
+    w['k'] = v1
+    w['k'] = v2
+    del v1
+    sum([0, 0, 0, 0, 0])  # 低寄存器复用——清掉比较表达式残留的临时值（保守窗口存量行为）
+    gc.collect()
+    r1 = 'k' in w and w['k'] is v2
+    del v2
+    sum([0, 0, 0, 0, 0])
+    gc.collect()
+    return r1, 'k' in w
+print(wvd_case())
+
+# C10：namedtuple 值相等 + hash + dict 键
+P = collections.namedtuple('P', ['x', 'y'])
+a = P(1, 2)
+b2 = P(1, 2)
+c3 = P(2, 1)
+print(a == b2, a != c3, hash(a) == hash(b2))
+d = {a: 'hit'}
+print(d[P(1, 2)], d[b2])
+
+# C9：lru_cache kwargs 命中 + maxsize 淘汰 + cache_info
+calls = [0]
+@functools.lru_cache(maxsize=3)
+def f(a, b=0):
+    calls[0] += 1
+    return a + b
+print(f(1), f(1, b=0), f(1, 0), calls[0])
+f(2); f(3); f(4)  # 淘汰 f(1)
+print(f(1, b=0), calls[0], f.cache_info()[2] <= 3)
+
+# defaultdict：default_factory 属性 + 无参构造 KeyError
+dd = collections.defaultdict(list)
+print(dd.default_factory is list, dd[0], isinstance(collections.defaultdict(), collections.defaultdict))
+try:
+    collections.defaultdict()[5]
+    print('no')
+except KeyError:
+    print('ke')
+
+# C13：deque 头端语义
+q = collections.deque([1, 2, 3])
+q.appendleft(0)
+print(list(q), q.popleft(), len(q), list(q))
+q2 = collections.deque()
+for i in range(5):
+    q2.appendleft(i)
+print(list(q2), q2.popleft(), q2.pop(), list(q2))
+q3 = collections.deque([1, 2, 3, 4])
+q3.rotate(1)
+print(list(q3))
+q3.rotate(-2)
+print(list(q3))

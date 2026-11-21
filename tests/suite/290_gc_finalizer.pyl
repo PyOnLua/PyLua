@@ -1,0 +1,51 @@
+# 290_gc_finalizer — 审核轮 B1：__del__ defer 复活子图（sweep 前预扫 mark+
+# propagate——drain 的 __del__ 读 self.d 不再是已释放内存；stress/分代两档均成立）
+import gc
+
+seen = []
+class C:
+    def __init__(self, tag):
+        self.d = [tag, tag + 1, tag + 2]
+        self.m = {'k': [tag * 10]}
+    def __del__(self):
+        seen.append((sum(self.d), self.m['k'][0]))
+
+c = C(1)
+c = None
+len(seen)  # 搅动寄存器窗：置 None 后旧值可能滞留死寄存器（保守根扫——存量行为，
+           # 与 263 布局差异同因）；复用后实例真不可达
+gc.collect()
+gc.collect()
+print(seen == [(6, 10)])
+
+# 分代路径：分配压推过 minor 阈值（B1 前同场景 UAF/漏跑）
+count = 0
+class D:
+    def __init__(self):
+        self.buf = bytearray(64)
+    def __del__(self):
+        global count
+        count += len(self.buf)
+for i in range(4):
+    d = D()
+    d = None
+    junk = [bytearray(300000), bytearray(300000)]
+    del junk
+gc.collect()
+gc.collect()
+print(count == 256)
+
+# 孙引用：__del__ 触发点其子对象仅被实例引用（同轮 sweep 不得先行释放）
+class E:
+    def __init__(self):
+        self.inner = [object_like(7)]
+    def __del__(self):
+        print('E sees', self.inner[0].v)
+class object_like:
+    def __init__(self, v):
+        self.v = v
+e = E()
+e = None
+len(seen)  # 同上：寄存器窗搅动
+gc.collect()
+gc.collect()

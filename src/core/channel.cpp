@@ -48,6 +48,8 @@ struct ThreadImpl {
   bool ok = false;             // true: payload=结果编码；false: payload=异常文本
   bool daemon = false;
   bool seized = false;         // shutdown 已接管（完成路径不再触碰；实体不释放）
+  bool started = false;        // B6：父线程已完成 ti->th 赋值（g_m 下置位）——此前
+                               // 完成路径不得触碰 th/自清（与赋值构成数据竞争）
   std::string payload;
   int refs = 0;
   VM* wait_vm = nullptr;       // ajoin 登记方
@@ -153,7 +155,9 @@ static void thread_body(std::string mod, std::string qual, std::string args_ser,
             c->wait_vm = nullptr;
         }
       }
-      if (ti->refs == 0) {  // 句柄已 GC：本路径独占清理权（出锁后不再触碰 ti）
+      if (ti->started && --ti->refs <= 0) {
+        // B6：--refs 释放自持引用；started 守卫确保 ti->th 赋值已完成（未 started
+        // 时由父线程 spawn 侧代释）。句柄亦全弃：本路径独占清理权（出锁后不再触碰 ti）
         int tid = 0;
         for (auto& kv : g_threads)
           if (kv.second == ti) { tid = kv.first; break; }
@@ -223,8 +227,11 @@ static Value n_send(VM& vm, uint32_t ab, int nargs, Dict*) {
           if (now >= deadline) break;
           g_chan_cv.wait_until(lk, deadline);
         }
+        // B7：等待可跨 pyl_threads_shutdown 清场（closed 置位 + 摘链 delete）——
+        // 每次唤醒后重查，落空即按 closed 退出（不再触碰已释放实体）
+        if (!(cc = chan_find(cid))) break;
       }
-      if (cc->closed) rc = 1;
+      if (!cc || cc->closed) rc = 1;
       else if (cc->cap && cc->q.size() >= cc->cap) rc = 2;
       else {
         cc->q.push_back(std::move(payload));
@@ -270,9 +277,10 @@ static Value n_recv(VM& vm, uint32_t ab, int nargs, Dict*) {
           if (now >= deadline) break;
           g_chan_cv.wait_until(lk, deadline);
         }
+        if (!(c = chan_find(cid))) break;  // B7：跨 shutdown 清场重查（同 n_send）
       }
-      if (!c->q.empty()) { payload = std::move(c->q.front()); c->q.pop_front(); rc = 0; }
-      else if (c->closed || (c->ever_bound && c->writers == 0)) rc = 1;
+      if (c && !c->q.empty()) { payload = std::move(c->q.front()); c->q.pop_front(); rc = 0; }
+      else if (!c || c->closed || (c->ever_bound && c->writers == 0)) rc = 1;
       else rc = 2;
     }
   }
@@ -330,6 +338,9 @@ static Value n_spawn(VM& vm, uint32_t ab, int nargs, Dict*) {
     tid = g_next_id++;
     ti = new ThreadImpl();
     ti->daemon = daemon;
+    ti->refs = 1;  // B6：线程自持引用——子线程可在父线程 mk_thread_handle 的 refs++
+                   // 之前跑完并触发完成路径清理（refs==0 即 delete ti），与父线程
+                   // 对 ti->th 的写入构成 UAF 竞争；先预置自持，完成路径释放之
     g_threads[tid] = ti;
     // 写端生命周期绑定：线程结束解绑；归零后读者排空得 EOF（防写端死亡挂死）
     for (int cid : cids)
@@ -338,6 +349,13 @@ static Value n_spawn(VM& vm, uint32_t ab, int nargs, Dict*) {
                        std::string(qual->data, qual->len),
                        std::string(args_ser->data, args_ser->len),
                        std::move(cids), std::string(sd), ti);
+  {  // B6：th 赋值完成（此后子线程触碰 th 安全）；若子线程已极快跑完（done 且跳过
+     // 了自持释放），代其释放——refs 瞬时 0 无碍（持锁），mk_thread_handle 随即 ++
+     // 复活句柄，join 仍可得 payload
+    std::lock_guard<std::mutex> g(g_m);
+    ti->started = true;
+    if (ti->done) --ti->refs;
+  }
   Value h = mk_thread_handle(vm, tid);
   if (h == VAL_NONE) pyl_error(vm, EXC_RUNTIME, "spawn failed");
   return h;
@@ -550,10 +568,19 @@ void pyl_threads_shutdown(bool join_all) {
   std::vector<ThreadImpl*> ts;
   std::vector<ChanImpl*> cs;
   { std::lock_guard<std::mutex> g(g_m);
-    for (auto& kv : g_threads) { kv.second->seized = true; ts.push_back(kv.second); }
+    // B7：done 置位解阻塞中的 join 等待者；chan 置 closed——阻塞收发被唤醒后
+    // 重查落空即按 closed 语义退出（原先不通知：等待者要么永等要么醒后读已
+    // 释放实体）
+    for (auto& kv : g_threads) {
+      kv.second->seized = true;
+      kv.second->done = true;
+      ts.push_back(kv.second);
+    }
     g_threads.clear();
-    for (auto& kv : g_chans) cs.push_back(kv.second);
+    for (auto& kv : g_chans) { kv.second->closed = true; cs.push_back(kv.second); }
     g_chans.clear(); }
+  g_chan_cv.notify_all();
+  g_thread_cv.notify_all();
   for (ThreadImpl* t : ts) {
     if (t->th.joinable()) {
       if (join_all && !t->daemon) t->th.join();

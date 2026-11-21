@@ -280,13 +280,16 @@ struct SerDec {
     fail("bad hex");
   }
   Bytes* dec_hex(uint32_t nbytes) {
+    if (nbytes > 0x7FFFFFFFu) fail("length overflows input");  // A10：防 nbytes*2 回绕
     if (nbytes * 2 > n - i) fail("length overflows input");
-    uint8_t* buf = nbytes ? (uint8_t*)malloc(nbytes) : nullptr;
+    // A10：改走 vm.alloc_fn（自定义分配器宿主不混 libc malloc）+ 失败判空
+    uint8_t* buf = nbytes ? (uint8_t*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, nbytes) : nullptr;
+    if (nbytes && !buf) fail("out of memory");
     for (uint32_t k = 0; k < nbytes; k++)
       buf[k] = (uint8_t)(hex_val((uint8_t)s[i + 2 * k]) * 16 + hex_val((uint8_t)s[i + 2 * k + 1]));
     i += nbytes * 2;
     Bytes* b = pyl_new_bytes(vm, buf, nbytes);
-    free(buf);
+    vm.alloc_fn(vm.alloc_ud, buf, 0, 0);
     return b;
   }
 

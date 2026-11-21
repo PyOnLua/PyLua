@@ -352,6 +352,9 @@ struct GC {
   // v0.12 P4：__del__ 终结队列（无复活语义——sweep 分离转幸存 + FINALIZED 位，
   // gc 入口 drain 调 __del__；再死即真死。Value 队 realloc 托管）
   Value* finals; uint32_t finals_n, finals_cap;
+  Str* del_str;                   // "__del__" 预解析缓存（intern 恒活）——终结预扫
+                                  // （B1：sweep 前复活）须零分配，现场 pyl_str_c 会令
+                                  // post-propagate 分配误入 minor 死集
   size_t old_bytes;              // v0.12 P1：老年代字节（minor 免走旧区时的总量记账）
   const GCObject** guard_snap;   // 护栏周期快照（裸数组 alloc_fn 托管——内核风格禁
   uint32_t guard_snap_n, guard_snap_cap;  // 非平凡析构成员；回收入口重建，二分查）
@@ -458,6 +461,7 @@ void  gc_drain_weak_callbacks(VM& vm);         // gc_check/gc_full 入口：cb(r
 // （pyl_resume）/__del__ 终结 drain（gc_check/gc_full 入口，weak drain 之后）
 void  gc_track_coroutine(VM& vm, GCObject* co);
 void  gc_resume_touch(VM& vm, Coroutine* co);
+void  gc_suspend_touch(VM& vm, Coroutine* co);  // B3：挂起去龄（OP_YIELD 出口）
 void  gc_drain_finalizers(VM& vm);
 // cProfile 采样器（v0.12，stdlib.cpp 实现）：gc_check 安全点采样顶帧 proto 名直方图
 void  prof_sample(VM& vm);                     // gc_check 入口调用（enabled 时轻量）

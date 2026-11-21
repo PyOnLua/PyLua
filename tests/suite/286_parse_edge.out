@@ -1,0 +1,9 @@
+del_nl True True True
+ret_bad True True True
+not_bad True True True
+esc_u_hi True True True
+esc_u_sur True True True
+esc_oct True True True
+7
+del ok
+128512 20013 A 255 1

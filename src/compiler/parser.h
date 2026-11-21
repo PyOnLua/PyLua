@@ -12,6 +12,10 @@ struct ParseError {
   std::string msg;
 };
 
+// A2：解析递归深度护栏——嵌套括号/列表/pattern/块过深在解析期报错（防 C 栈溢出；
+// CPython 同型限制。RAII 出栈，早退路径不漏减）
+struct NestGuard { int& d; ~NestGuard() { --d; } };
+
 struct Parser {
   VM& vm;
   std::vector<Token> toks;
@@ -33,6 +37,19 @@ struct Parser {
   bool at_kw(Pkw k) { return cur().kind == TK_KEYWORD && cur().kw == k; }
   bool at_op(Pop o) { return cur().kind == TK_OP && cur().op == o; }
   void advance() { if (cur().kind != TK_EOF) p++; }
+
+  // A2：递归深度（NestGuard 出栈）。thread_local 跨实例共享——f-string 表达式
+  // 由独立子 Parser 解析，各自为 0 会漏计跨层嵌套
+  inline static thread_local int depth = 0;
+  static constexpr int MAX_NEST = 250;
+  bool nest_enter(const char* what) {
+    if (++depth > MAX_NEST) {
+      --depth;
+      if (!err.msg.size()) err = {cur().line, std::string("too many nested ") + what};
+      return false;
+    }
+    return true;
+  }
   bool expect_op(Pop o, const char* what) {
     if (at_op(o)) { advance(); return true; }
     err = {cur().line, std::string("expected ") + what};
@@ -70,6 +87,8 @@ struct Parser {
   }
   // ':' 已消费后的块体（换行+INDENT 或同行简单语句）
   Node* parse_block_tail() {
+    if (!nest_enter("blocks")) return nullptr;
+    NestGuard ng_blk{depth};
     if (at(TK_NEWLINE)) {
       advance();
       if (!at(TK_INDENT)) { err = {cur().line, "expected an indented block"}; return nullptr; }
@@ -259,6 +278,7 @@ struct Parser {
       advance();
       Node* n = nd(NK_Del);
       n->a = parse_target_list();
+      if (!n->a) return nullptr;  // A1：目标列取失败即失败（原样返回会让 codegen 解引用空 a）
       return n;
     }
     if (at_kw(KW_ASSERT)) {
@@ -591,8 +611,9 @@ struct Parser {
     Str* t = cur().str;
     return t->len == strlen(s) && memcmp(t->data, s, t->len) == 0;
   }
-  // "match" 后续 token 扫描：同一逻辑行内、括号深度 0 处出现 ':' → match 语句。
-  // match(x) 调用（':' 在 () 内或不存在）、match = 1（无 ':')均不触发。
+  // "match" 后续 token 扫描：同一逻辑行内、括号深度 0 处出现 ':' 且其后（跳换行）
+  // 是 'case' → match 语句。match(x) 调用、match = 1、以及 A6 修复的
+  // "match = lambda x: x"（lambda 形参冒号后非 case）均不触发（CPython 同型判定）。
   bool match_stmt_ahead() {
     size_t i = p + 1;
     int depth = 0;
@@ -602,7 +623,17 @@ struct Parser {
       if (t.kind == TK_OP) {
         if (t.op == P_LP || t.op == P_LB || t.op == P_LC) depth++;
         else if (t.op == P_RP || t.op == P_RB || t.op == P_RC) { if (depth) depth--; }
-        else if (depth == 0 && t.op == P_COLON) return true;
+        else if (depth == 0 && t.op == P_COLON) {
+          // 冒号后（跳换行与缩进 token）须是 'case' 软关键字
+          size_t j = i + 1;
+          while (j < toks.size() &&
+                 (toks[j].kind == TK_NEWLINE || toks[j].kind == TK_INDENT)) j++;
+          if (j >= toks.size()) return false;
+          const Token& nt = toks[j];
+          if (nt.kind != TK_NAME || !nt.str) return false;
+          Str* cs = nt.str;
+          return cs->len == 4 && memcmp(cs->data, "case", 4) == 0;
+        }
       }
       i++;
     }
@@ -663,6 +694,8 @@ struct Parser {
   }
   // 嵌套模式（序列元素/分组/类实参/映射值）：支持 |，共享外层集合
   Node* parse_pattern_nested(std::vector<Str*>* caps) {
+    if (!nest_enter("patterns")) return nullptr;
+    NestGuard ng_pat{depth};
     Node* first = parse_pattern_term(caps);
     if (!first) return nullptr;
     if (!at_op(P_BOR)) return first;
@@ -975,6 +1008,8 @@ struct Parser {
   }
 
   Node* parse_target_list() {
+    if (!nest_enter("targets")) return nullptr;
+    NestGuard ng_tl{depth};
     Node* first = parse_star_or_postfix();
     if (!first) return nullptr;
     if (!at_op(P_COMMA)) return first;
@@ -1102,9 +1137,11 @@ struct Parser {
   // x |> f(args) ⟺ f(x, args...)：管道值注入为右侧调用首个位置实参（PyLua 扩展）。
   // 优先级：介于 ?? 与三元之间（比算术/比较/or/?? 更松——与算术混用需括号）
   // v0.7：入口先探海象（NAME ':' '=' 三连 token 在表达式语境无他解）——
-  // 列表/实参/推导式条件等裸海象随之合法；语句级裸 x := 5 亦被接受（CPython 拒绝，
-  // PyLua 扩展，文档化）
+  // 列表/实参/推导式条件等裸海象随之合法；语句级裸 x := 5 与 CPython 同被拒绝
+  //（stmt_is_assignment 把 '=' 判进目标语境，解析停在 ':' 报 expected newline）
   Node* parse_ternary() {
+    if (!nest_enter("expressions")) return nullptr;
+    NestGuard ng_expr{depth};
     if (at_walrus()) return parse_walrus();
     Node* val = parse_pipe();
     if (!val) return nullptr;
@@ -1190,20 +1227,26 @@ struct Parser {
   // 生成器化后 yield 到顶层；v1 以文档口径约束，不做跨函数校验）
   Node* parse_await() {
     if (at_kw(KW_AWAIT)) {
+      if (!nest_enter("expressions")) return nullptr;
+      NestGuard ng_aw{depth};
       advance();
       Node* n = nd(NK_Yield);
       n->op = 2;  // await 专用脱糖（codegen）
       n->a = parse_await();  // await await x 合法（右结合）
+      if (!n->a) return nullptr;  // A2：保序首错（深度护栏消息不被后续覆写）
       return n;
     }
     return parse_comparison();
   }
   Node* parse_not() {
     if (at_kw(KW_NOT)) {
+      if (!nest_enter("expressions")) return nullptr;
+      NestGuard ng_not{depth};
       Node* n = nd(NK_UnaryOp);
       n->op = KW_NOT;
       advance();
       n->a = parse_not();
+      if (!n->a) return nullptr;  // A2：保序首错
       return n;
     }
     return parse_await();
@@ -1296,10 +1339,13 @@ struct Parser {
 
   Node* parse_factor() {
     if (at_op(P_PLUS) || at_op(P_MINUS) || at_op(P_BNOT)) {
+      if (!nest_enter("expressions")) return nullptr;
+      NestGuard ng_fac{depth};
       Node* n = nd(NK_UnaryOp);
       n->op = cur().op;
       advance();
       n->a = parse_factor();
+      if (!n->a) return nullptr;  // A2：保序首错
       return n;
     }
     return parse_power();

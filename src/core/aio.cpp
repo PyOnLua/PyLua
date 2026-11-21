@@ -351,8 +351,9 @@ void iocp_dispatch(AioState& st, Watcher* w, BOOL ok, DWORD bytes, int wsa_err) 
 int tok_alloc(AioState& st) { return st.next_token++; }
 
 Watcher* watch_new(AioState& st, int fd, AioOp op, int token) {
-  Watcher* w = new Watcher();
-  memset(w, 0, sizeof(*w));
+  // B10：禁对含 std::string 的结构 memset（技术性 UB——换标准库实现/消毒器即炸）；
+  // new Watcher{} 已值初始化全部成员，显式赋值逐字段即可
+  Watcher* w = new Watcher{};
   w->fd = fd;
   w->op = op;
   w->token = token;
@@ -596,9 +597,9 @@ void aio_poll(AioState& st, int timeout_ms) {
     if (evs[i].data.fd == st.wake_fd) { wake_drain(st); continue; }
     bool wr = evs[i].events & EPOLLOUT;
     bool rd = evs[i].events & EPOLLIN;
-    ready.push_back({evs[i].data.fd, wr});
-    if (rd && !wr) ready.push_back({evs[i].data.fd, false});
-    if (rd && wr) ready.back().second = true, ready.push_back({evs[i].data.fd, false});
+    // B9：每兴趣恰一条（原 rd&&!wr 分支重复入队同一读 watcher，rd&&wr 三条）
+    if (rd) ready.push_back({evs[i].data.fd, false});
+    if (wr) ready.push_back({evs[i].data.fd, true});
   }
 #elif defined(AIO_BACKEND_KQUEUE)
   struct kevent kevs[64];
@@ -632,7 +633,7 @@ void aio_poll(AioState& st, int timeout_ms) {
   }
   struct timeval tv;
   if (timeout_ms >= 0) {
-    tv.tv_sec = timeout_ms / 1000000;
+    tv.tv_sec = timeout_ms / 1000;              // B9：单位修正（原 /1000000——60000ms 变 0 秒忙转）
     tv.tv_usec = timeout_ms % 1000 * 1000;
   }
   int n = select(maxfd + 1, &rs, &ws, nullptr,

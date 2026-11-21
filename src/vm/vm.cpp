@@ -205,13 +205,21 @@ static void inplace_set_binop(VM& vm, Set* s, Value b, int mode) {  // 0=& 1=- 2
   while (pyl_iternext(vm, it, &v)) set_add(vm, o, v);
   gc_unpin(vm, pi);
   if (mode != 2) {
+    // B5：快照遍历后删除——原"边删边迭代"下 dict_del 触发 rehash 压缩
+    //（dead>elive&&dead>8）会重排 entries，游标继续推进即漏检元素（s&=/s-= 结果错）
+    List* snap = pyl_new_list(vm);
+    uint32_t ps = gc_pin(vm, v_ptrv(snap));
     for (uint32_t i = 0; i < s->items->esize; i++) {
       Value k = s->items->entries[i].k;
-      if (k == VAL_UNDEF) continue;
+      if (k != VAL_UNDEF) list_push(vm, snap, k);
+    }
+    for (uint32_t i = 0; i < snap->size; i++) {
+      Value k = snap->items[i];
       bool in = set_has(vm, o, k);
       bool del = (mode == 0 && !in) || (mode == 1 && in);
       if (del) dict_del(vm, s->items, k);
     }
+    gc_unpin(vm, ps);
     gc_unpin(vm, po);
     return;
   }
@@ -233,9 +241,7 @@ static void inplace_set_binop(VM& vm, Set* s, Value b, int mode) {  // 0=& 1=- 2
         if (!dict_get(vm, s->items, k, &dummy)) list_push(vm, add, k);
       }
     }
-    for (uint32_t i = 0; i < keep->size + add->size; i++) {}   //（占位防空）
-    // 清空原集（快照遍历 dict_del）
-    for (uint32_t i = 0; i < keep->size + add->size + s->items->elive; i++) {}
+    // 清空原集（快照遍历 dict_del；B5 顺带移除两行无副作用占位死循环）
     List* snap = pyl_new_list(vm);
     uint32_t ps = gc_pin(vm, v_ptrv(snap));
     for (uint32_t i = 0; i < s->items->esize; i++) {
@@ -486,6 +492,10 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
       }
       if (v_ptr(a)->tt == T_STR) {
         Str* s = (Str*)v_ptr(a);
+        // B8：总量界检对齐 bytes 路径（原先无上限——巨 n 在 StrBuf 倍增里 OOM 假死
+        // 或空指针写；CPython 同场景 MemoryError）
+        if ((uint64_t)s->len * (uint64_t)n > 0x3FFFFFFF)
+          pyl_error(vm, EXC_OVERFLOW, "string repeat too large");
         StrBuf sb;
         sb.init();
         for (int64_t i = 0; i < n; i++) sb.put(vm, s->data, s->len);
@@ -493,12 +503,16 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
       }
       if (v_ptr(a)->tt == T_LIST) {
         List* l = (List*)v_ptr(a);
+        if ((uint64_t)l->size * (uint64_t)n > 0x3FFFFFFF)  // B8
+          pyl_error(vm, EXC_OVERFLOW, "list repeat too large");
         for (int64_t k = 0; k < n; k++)
           for (uint32_t i = 0; i < l->size; i++) list_push(vm, tmp, l->items[i]);
         return v_ptrv(tmp);
       }
       if (v_ptr(a)->tt == T_TUPLE) {
         Tuple* t = (Tuple*)v_ptr(a);
+        if ((uint64_t)t->len * (uint64_t)n > 0x3FFFFFFF)  // B8
+          pyl_error(vm, EXC_OVERFLOW, "tuple repeat too large");
         for (int64_t k = 0; k < n; k++)
           for (uint32_t i = 0; i < t->len; i++) list_push(vm, tmp, t->items[i]);
         return v_ptrv(pyl_new_tuple(vm, tmp->items, tmp->size));
@@ -1814,9 +1828,20 @@ enter_loop:;
     VM_CASE(CALL_LIST) {
       uint32_t fi = (uint32_t)(base - vm.co->stack) + i_a(inst);
       chk_def(vm, vm.co->stack[fi]);
-      List* la = (List*)v_ptr(R(i_b(inst)));
+      // B4：B/C 槽类型校验——合法源码恒为 NEWLIST/NEWDICT 产物，但 crafted .plc 或
+      // 未来 codegen 变更错置即裸 cast 跨类型布局读（Tuple 头无 size 字段——巨量
+      // 越界拷贝）
+      Value lv = R(i_b(inst));
+      if (!(v_is_ptr(lv) && v_ptr(lv)->tt == T_LIST))
+        pyl_error(vm, EXC_TYPE, "*args argument must be a list");
+      List* la = (List*)v_ptr(lv);
       Dict* kw = nullptr;
-      if (i_c(inst) != 0 && R(i_c(inst) - 1) != VAL_NONE) kw = (Dict*)v_ptr(R(i_c(inst) - 1));
+      if (i_c(inst) != 0 && R(i_c(inst) - 1) != VAL_NONE) {
+        Value kv = R(i_c(inst) - 1);
+        if (!(v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT))
+          pyl_error(vm, EXC_TYPE, "**kwargs argument must be a dict");
+        kw = (Dict*)v_ptr(kv);
+      }
       stack_grow(vm, vm.co, fi + la->size + 4);
       for (uint32_t i = 0; i < la->size; i++) vm.co->stack[fi + 1 + i] = la->items[i];
       if (precall(vm, fi, la->size, kw) == PRE_PY_FRAME) {
@@ -2080,6 +2105,7 @@ enter_loop:;
       co->pc = pc;
       co->ci = ci;
       co->status = CO_SUSPENDED;
+      gc_suspend_touch(vm, co);  // B3：挂起去龄（防 OLD 挂起协程的幼年栈对象失扫）
       co->yield_value = R(i_a(inst));
       gc_barrier(vm, (GCObject*)co, co->yield_value);  // OLD 挂起协程持幼年值（v0.10）
       co->err_flag = 0;
