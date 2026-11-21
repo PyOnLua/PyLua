@@ -2273,6 +2273,7 @@ Coroutine* pyl_new_coroutine(VM& vm, Value func, List* args) {
   co->stack = (Value*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, 64 * sizeof(Value));
   for (uint32_t i = 0; i < 64; i++) co->stack[i] = VAL_NONE;  // P0：初栈 nil 填充——未初始化 malloc 禁入可抬升区（洞①根治）
   co->stack_top = 0;
+  co->dead_wm = 64;  // 初栈全 NONE——清水位满格（[wm, stacksize) 恒 VAL_NONE）
   co->base_ci = CallInfo{};
   co->ci = &co->base_ci;
   co->pc = nullptr;

@@ -299,6 +299,11 @@ struct Coroutine {
   GCObject h;
   Value* stack; uint32_t stacksize;   // Values 容量
   uint32_t stack_top;                 // 已用 Values 数（GC 根扫描边界）
+  // 死区清水位（Lua ②增量清写）：不变式 [dead_wm, stacksize) 恒 VAL_NONE。
+  // 一切抬升（raise/pin/涨向 bump）把 top 触及的区间记为"可能脏"（wm=新 top），
+  // gc_clear_dead_stack_slices 只清 [stack_top, dead_wm) 后置 wm=top——重复清写
+  // O(增量) 而非 O(容量)。初值=stacksize（新栈/初栈内存 nil 填充保证）
+  uint32_t dead_wm;
   CallInfo base_ci; CallInfo* ci;
   Instruction* pc;                    // 挂起时恢复点
   CoStatus status;
@@ -769,6 +774,7 @@ inline void stack_shrink_top(Coroutine* co, uint32_t new_top) {
     for (uint32_t i = new_top; i < old; i++) co->stack[i] = VAL_NONE;
   } else if (new_top > old) {
     co->stack_top = new_top;  // 语义完整性：入帧 bump 仍允许（不常用）
+    co->dead_wm = new_top;    // 未清写抬升：触及区间转"可能脏"（清水位记账）
   }
 }
 // 栈顶抬升契约（v0.12 P0，Lua luaD 同型纪律）：活窗 [0, stack_top) 恒为已初始化
@@ -781,12 +787,14 @@ inline void stack_raise_top(Coroutine* co, uint32_t new_top, uint32_t cleared_fr
   uint32_t from = cleared_from > co->stack_top ? cleared_from : co->stack_top;
   for (uint32_t i = from; i < new_top; i++) co->stack[i] = VAL_NONE;
   co->stack_top = new_top;
+  co->dead_wm = new_top;  // [old_top, cleared_from) 为调用方实参区（已写=可能脏）
 }
 inline uint32_t gc_pin(VM& vm, Value v) {
   Coroutine* co = vm.co;
   stack_ensure(vm, co, co->stack_top + 1);
   uint32_t slot = co->stack_top++;
   co->stack[slot] = v;
+  co->dead_wm = co->stack_top;  // pin 槽已写=可能脏（清水位记账）
   return slot;
 }
 inline void gc_unpin(VM& vm, uint32_t slot) {
