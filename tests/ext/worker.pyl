@@ -1,0 +1,10 @@
+# tests/ext/worker.pyl — loadlib 门禁的 threads worker（独立 VM）
+# 在自己的 VM 里 import 同一 testext.pil：验证动态库进程级共享（OS 引用计数）
+# 与插件入口可重入（每次 import 独立调 pyl_module_testext 建独立 Module）。
+import testext
+
+def ext_probe():
+    c = testext.make()
+    c.add(40)
+    c.add()
+    return (testext.add(1, 2), c.value)

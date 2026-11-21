@@ -860,6 +860,7 @@ static PrimKind prim_kind(VM& vm, Value v) {
     case T_BYTEARRAY: return PK_BYTEARRAY;
     case T_CHANNEL: return PK_CHANNEL;   // threads（v0.10）
     case T_THREAD: return PK_THREAD;
+    case T_PLUGIN: return PK_PLUGIN;    // loadlib（v0.12）
     default: return PK_NONE;
   }
 }
@@ -1321,6 +1322,18 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       pyl_error(vm, EXC_ATTRIBUTE, "module '%s' has no attribute '%s'",
                 m->name ? m->name->data : "?", name->data);
     }
+    if (o->tt == T_PLUGIN) {  // loadlib（v0.12）：属性分发进插件钩子（方法=现场造函数值）
+      PluginObj* po = (PluginObj*)o;
+      const pyl_obj_hooks* hk = po->hooks;
+      const char* tn = hk && hk->type_name ? hk->type_name : "plugin";
+      if (hk && hk->getattr) {
+        int err = 0;
+        Value r = hk->getattr(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self,
+                              name->data, &err);
+        if (!err) return r;  // err=1 统一按"无此属性"（钩子内其它报错亦然——契约）
+      }
+      pyl_error(vm, EXC_ATTRIBUTE, "'%s' object has no attribute '%s'", tn, name->data);
+    }
     if (o->tt == T_WRAPPER) {
       // 脚本级 property：@x.setter / @x.getter 经绑定原生返回新 Wrapper
       Wrapper* w = (Wrapper*)o;
@@ -1380,6 +1393,19 @@ void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
       if (!m->globals) m->globals = pyl_new_dict(vm);
       dict_set(vm, m->globals, v_ptrv(name), v);
       return;
+    }
+    if (o->tt == T_PLUGIN) {  // loadlib（v0.12）：写分发进插件钩子；NULL=只读类型
+      PluginObj* po = (PluginObj*)o;
+      const pyl_obj_hooks* hk = po->hooks;
+      if (hk && hk->setattr) {
+        int rc = hk->setattr(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self,
+                             name->data, v);
+        if (rc == 0) return;
+        pyl_error(vm, EXC_ATTRIBUTE, "cannot set attribute '%s' on '%s' object",
+                  name->data, hk->type_name ? hk->type_name : "plugin");
+      }
+      pyl_error(vm, EXC_ATTRIBUTE, "'%s' object does not support attribute assignment",
+                hk && hk->type_name ? hk->type_name : "plugin");
     }
     if (o->tt == T_TYPE) {
       Type* t = (Type*)o;

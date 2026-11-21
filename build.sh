@@ -35,4 +35,9 @@ esac
 $CXX $CXXFLAGS -Isrc -Ibuild/yyjson/src -o build/pylua  cli/pylua_main.cpp  $SRC build/yyjson.o $NET_LIBS
 $CXX $CXXFLAGS -Isrc -Ibuild/yyjson/src -o build/pyluac cli/pyluac_main.cpp $SRC build/yyjson.o $NET_LIBS
 $CXX $CXXFLAGS -Isrc -Ibuild/yyjson/src -o build/tests  tests/test_all.cpp  $SRC build/yyjson.o $NET_LIBS
-echo "== OK: build/pylua build/pyluac build/tests =="
+
+# ---- 二进制扩展库测试插件（loadlib，v0.12）：suite 272 + tests/ext 门禁共用 ----
+# 纯 C、仅含 src/host/pylua_ext.h（公共 ABI）——与宿主零符号耦合；.pil 为约定
+# 扩展名（Windows 下即 dll、POSIX 下即 so，加载器按完整路径不挑扩展名）
+"$CC_" $OPT -shared -fPIC -Isrc tests/ext/testext.c -o build/testext.pil
+echo "== OK: build/pylua build/pyluac build/tests build/testext.pil =="

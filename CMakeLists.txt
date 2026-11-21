@@ -41,3 +41,11 @@ add_executable(pyltests tests/test_all.cpp)
 foreach(tgt pylua pyluac pyltests)
   target_link_libraries(${tgt} PRIVATE pylua)
 endforeach()
+
+# 二进制扩展库测试插件（loadlib，v0.12）：纯 C MODULE，统一输出 testext.pil
+#（build.sh 同产物；suite 272 + tests/ext 门禁共用）
+add_library(testext MODULE tests/ext/testext.c)
+target_include_directories(testext PRIVATE src)
+set_target_properties(testext PROPERTIES PREFIX "" SUFFIX ".pil"
+  LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
+  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})

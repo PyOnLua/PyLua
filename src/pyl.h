@@ -11,6 +11,9 @@
 #include <cstdarg>
 #include <cmath>
 
+#include "host/pylua_ext.h"  // 插件公共 C ABI（pyl_obj_hooks/pyl_ApiV1；loadlib v0.12）——
+                             // 自含 C99，无核心依赖；插件作者只包含它即可开发 .pil
+
 namespace pyl {
 
 class VM;
@@ -135,6 +138,8 @@ enum TypeTag : uint8_t {
   T_BYTES, T_BYTEARRAY,  // 字节串/可变字节数组（尾部追加，v0.10；b'' 常量池走 serial tag6）
   T_CHANNEL, T_THREAD,   // threads 模块（v0.10）：句柄式——实体在 native 注册表（channel.cpp）
   T_WEAKREF,  // weakref 模块（v0.12）：弱引用对象（referent 不入 trav——弱语义本体）
+  T_PLUGIN,   // 二进制扩展库对象（loadlib，v0.12）：句柄式——self=插件纯 C 状态，
+              // 属性分发经 pyl_obj_hooks 钩子表；trav 无子引用（self 禁持脚本值）
   T_COUNT
 };
 
@@ -235,6 +240,13 @@ struct ThreadH { GCObject h; int32_t tid; };
 // referent 复活一轮（mark_obj_gray + 再 propagate），cb(referent) 延迟至
 // gc_check/gc_full 入口 drain（weak_pending 队列——drain 期间 freeze 防重入）
 struct WeakRef  { GCObject h; Value referent; Value callback; WeakRef* next; };
+// 二进制扩展库对象（loadlib，v0.12）：句柄式——self 指向插件 malloc 的纯 C 状态。
+// 契约（docs/插件开发.md）：self 禁持 pyl_value（无 mark 钩子，GC 看不见其中脚本值
+// 引用——挂了即悬挂，需关联脚本值由脚本侧持有或走 int id 注册表）；hooks 为插件
+// 静态常量（库永不卸载 → 指针恒有效）；free 钩子在 GC sweep 期调用——只许释放
+// 自身 C 资源，禁碰 VM。方法分发：每次属性访问经 hooks->getattr 现场造函数值
+//（c.add is c.add 为 False——已知 quirk，记档 docs/已知问题.md）
+struct PluginObj { GCObject h; const pyl_obj_hooks* hooks; void* self; };
 
 // 基础类型种类（type(x) / 方法表 / isinstance）
 enum PrimKind : uint8_t {
@@ -243,6 +255,7 @@ enum PrimKind : uint8_t {
   PK_ITER, PK_SET, PK_FILE, PK_REGEX, PK_REMATCH, PK_DICTVIEW,
   PK_BYTES, PK_BYTEARRAY,  // 尾部追加（v0.10）；bytearray 独立 PK（方法表含 append/extend）
   PK_CHANNEL, PK_THREAD,   // threads 模块（v0.10，尾部追加）
+  PK_PLUGIN,               // 二进制扩展对象（loadlib，v0.12，尾部追加）
   PK_MAX
 };
 
@@ -392,6 +405,12 @@ struct VM {
   FILE* in;                         // v0.12：sys.stdin 实流（null=真 stdin；file_stream 解析）
   void* aio_state;                  // 异步 socket 底座（core/aio.cpp pimpl；per-VM 懒建；vm_destroy 释放）
   void* prof;                       // cProfile 采样器状态（stdlib.cpp pimpl；v0.12；vm_destroy 释放）
+  // loadlib（v0.12）：当前插件调用的帧上下文（ext_trampoline 进入时保存旧值并设置、
+  // 返回时恢复——嵌套"插件→pcall→脚本→插件"自然形成栈式切换；api->arg/nargs/kwarg
+  // 的数据源。钩子分发（hooks->getattr）不在 trampoline 内——其中禁用这三个 api）
+  uint32_t ext_args_base;
+  int32_t  ext_nargs;
+  Dict*    ext_kw;
   char* script_dir;                 // import 查找序根（sys.path[0] 语义；malloc；spawn 时子 VM 继承）
   // weakref（v0.12）：per-VM 弱引用挂链（gc_clear_weakrefs 遍历；free 钩子摘除）
   WeakRef* weak_head;
@@ -657,6 +676,18 @@ Value pyl_ser_loads(VM& vm, uint32_t args_base, int nargs, Dict* kw);
 Value pyl_ser_register(VM& vm, uint32_t args_base, int nargs, Dict* kw);
 Value pyl_ser_registry(VM& vm, uint32_t args_base, int nargs, Dict* kw);
 void rt_register_re(VM& vm);        // re 模块（regex.cpp）
+// v0.12 二进制扩展库（.pil，语义仿 Lua 5.4 package.loadlib）：
+//   f = loadlib(path, "pyl_module_x") → 可调用（调用执行入口，通常返回模块对象）
+//   loadlib(path, "*")                → 仅加载链接，返回 True
+// 底座 core/dylib.cpp（进程级注册表：路径去重 refcount、永不 unload——函数指针
+// 生命周期=进程；锁纪律同 channel.cpp：持锁禁 pyl_error/分配）
+void*   pyl_dylib_open(const char* path, char* errbuf, int errcap);  // → LibCtx；失败 nullptr+errbuf
+void*   pyl_dylib_sym(void* lib, const char* sym);                   // → 符号地址；失败 nullptr
+void    rt_register_loadlib(VM& vm);  // loadlib 内建 + 插件入口包装助手（runtime/loadlib.cpp）
+// import .pil 分支共用：把已解析的插件入口符号包成可调用 Native（ExtFn 盒 immortal）
+Value   pyl_ext_wrap_entry(VM& vm, void* fn, void* user, const char* name);
+// v1 C ABI 表实例（runtime/loadlib.cpp 定义；object.cpp T_PLUGIN 分发共用）
+extern const pyl_ApiV1 pyl_ext_api_v1;
 void rt_run_prelude(VM& vm);
 // v0.12：CLI 填充 sys.argv（改写 sys 模块 argv list；argv[0]=脚本路径或 '-c'）
 void pyl_set_argv(VM& vm, int argc, char** argv);

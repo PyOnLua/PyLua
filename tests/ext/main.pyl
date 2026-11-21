@@ -1,0 +1,44 @@
+# tests/ext/main.pyl — loadlib 二进制扩展库门禁（v0.12）
+# 运行：cd tests/ext && PYLUAPATH=../../build ../../build/pylua main.pyl
+# 覆盖：import 自动集成（.pil 探测）/sys.modules 缓存/双次 loadlib（进程级
+# refcount）/插件对象生灭 × gc.collect × free 钩子计数/pin 纪律 churn/
+# 多 VM（threads worker 独立 import 同一 .pil——可重入 + OS 引用计数）。
+import sys
+
+import testext          # ← import 自动集成：PYLUAPATH 命中 ../../build/testext.pil
+print("import ok:", testext.add(1, 2))
+print("cached:", "testext" in sys.modules)
+
+# 双次 loadlib 同库（进程级注册表 refcount；库共享，入口各自包装）
+f2 = loadlib("../../build/testext.pil", "pyl_module_testext")
+m2 = f2()
+print("reload ok:", m2.add(10, 20))
+
+# 插件对象生灭 × free 钩子（GC 回收计数）
+# 模式注：对象须在函数作用域内制造——帧弹出清槽后不可达（模块级寄存器残留
+# 会保活——与 259_weakref 同理，Lua 同型语义）
+import gc
+
+def churn_objects():
+    hs = [testext.make() for _ in range(200)]
+    for i in range(100):
+        hs[i].add(2)
+    return hs[0].value
+
+print("value:", churn_objects())
+gc.collect()
+st = testext.stats()
+print("created:", st[0], "freed:", st[1])
+if st[0] != 200 or st[1] != 200:
+    print("FAIL: plugin object lifecycle", st)
+    sys.exit(1)
+
+# 跨调用持值 pin 纪律 + 高频构造 churn（stress 下 UAF 即崩/投毒即现形）
+print("churn:", testext.churn(3000))
+
+# 多 VM：threads worker 在独立 VM 里 import 同一 .pil（库共享 + 入口可重入）
+import threads
+t = threads.spawn("worker.ext_probe")
+print("dual-vm:", threads.join(t))
+
+print("EXT GATE OK")

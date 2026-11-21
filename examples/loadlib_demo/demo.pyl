@@ -1,0 +1,14 @@
+# demo.pyl — loadlib 示例（v0.12）
+# 先编译插件：gcc -shared -fPIC -Isrc examples/loadlib_demo/counter.c -o counter.pil
+# 再运行：pylua examples/loadlib_demo/demo.pyl（在 counter.pil 所在目录）
+m = loadlib("counter.pil", "pyl_module_counter")()
+c = m.make()
+c.add(5)
+c.add()
+print(c.value)        # 6
+print(c)              # <plugin object Counter>
+c.add(10)
+print(c.value)        # 16
+
+# import 自动集成同款：把 counter.pil 放进任一查找根（脚本目录/PYLUAPATH/./lib）
+# 即可 import counter（入口名约定 pyl_module_<模块名>）

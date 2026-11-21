@@ -1,0 +1,76 @@
+# 276_loadlib — 二进制扩展库（loadlib 内建 + .pil 插件 C ABI，v0.12）
+# 依赖 build/testext.pil（build.sh 产物）；suite 自仓库根运行，相对路径确定。
+# 覆盖：入口调用/值往返/kwargs/truth·len/getitem·setitem/getattr·setattr/pcall/
+# 主动 raise/T_PLUGIN 对象（分发/只读/free 计数经 churn 侧证）/"*"仅链接/错误路径。
+
+f = loadlib("build/testext.pil", "pyl_module_testext")
+m = f()
+print(m.__name__)
+print(m.add(2, 3))
+print(m.add(2, 2.5))
+print(m.greet("PyOnLua"))
+print(m.sum_bytes(b"\x01\x02\x03\x0a"))
+print(m.make_list(5))
+d = m.kwtag(name="key", val=42)
+print(d)
+print(d["key"])
+print(m.truthy([]), m.truthy([1]), m.truthy(0), m.truthy("x"))
+print(m.length("héllo"), m.length([1, 2, 3]))
+
+lst = [10, 20, 30]
+print(m.get_at(lst, 1))
+print(m.get_at(lst, 99))
+print(m.set_at(lst, 0, 99), lst[0])
+
+class P:
+    def __init__(self):
+        self.x = 1
+
+p = P()
+print(m.fetch(p, "x"))
+print(m.fetch(p, "missing"))
+print(m.write_attr(p, "y", 7), p.y)
+
+def double(v):
+    return v * 2
+
+print(m.call_fn(double, 21))
+
+def boom(v):
+    raise ValueError("inner")
+
+print(m.call_fn(boom, 1))
+
+try:
+    m.raise_demo()
+except RuntimeError as e:
+    print("caught:", e)
+
+c = m.make()
+c.add(5)
+c.add()
+print(c.value)
+print(c)
+try:
+    c.x = 1
+except AttributeError:
+    print("readonly ok")
+try:
+    c.nope
+except AttributeError:
+    print("noattr ok")
+
+print(m.churn(50))
+print(loadlib("build/testext.pil", "*"))
+try:
+    loadlib("build/nonexistent.pil", "x")
+except ImportError:
+    print("ok missing")
+try:
+    loadlib("build/testext.pil", "pyl_module_wrong")
+except ImportError:
+    print("ok symbol")
+try:
+    loadlib("build/testext.pil")
+except TypeError:
+    print("ok arity")
