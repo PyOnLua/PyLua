@@ -494,8 +494,7 @@ class Engine {
       last_error_ = std::string(pyl_type_name(*vm_, r)) + ": " + (msg ? msg->data : "");
       return false;
     }
-    *out = Conv<Ret>::from(*vm_, r);
-    return true;
+    return guarded_from(*vm_, r, out);
   }
   const std::string& last_error() const { return last_error_; }
 
@@ -568,8 +567,7 @@ class Engine {
                     (msg ? msg->data : "");
       return false;
     }
-    *out = Conv<Ret>::from(*vm_, r);
-    return true;
+    return guarded_from(*vm_, r, out);
   }
 
   // ---------------- 函数注册 ----------------
@@ -733,6 +731,28 @@ class Engine {
   std::vector<std::shared_ptr<void>> objects_;
   std::vector<std::shared_ptr<void>> keep_;
   std::vector<void*> keep_raw_;
+
+  // try_* 尾部 Ret 转换保护帧（v0.13）：Conv<Ret>::from 的 pyl_error（返回值类型
+  // 不符）落本帧 → last_error，兑现 try_call "失败必 false、不 abort" 的全量承诺。
+  // 协议同 pyl_pcall（vm.recover/err/err_pending；volatile 照抄内核 setjmp 纪律）。
+  template <typename Ret>
+  bool guarded_from(VM& vm, Value r, Ret* out) {
+    jmp_buf jb;
+    jmp_buf* volatile saved = vm.recover;
+    if (setjmp(jb)) {
+      vm.recover = saved;
+      vm.err_pending = 0;  // 须先清再取消息：pyl_strvalue=str() 会重入 execute，
+                           // err_pending=1 被当异常注入（无 handler → 上抛时 recover 已还原 → 炸）
+      Str* msg = pyl_strvalue(vm, vm.err);
+      last_error_ = std::string(pyl_type_name(vm, vm.err)) + ": " + (msg ? msg->data : "");
+      return false;
+    }
+    vm.recover = &jb;
+    *out = Conv<Ret>::from(vm, r);
+    vm.recover = saved;
+    vm.err_pending = 0;  // 防残留污染后续调用（同 pcall）
+    return true;
+  }
 
   void release_raw() {
     // MemberBox 均为 new 分配、平凡析构；按 operator new 匹配的 operator delete 释放。
