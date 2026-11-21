@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
-# PyOnLua 构建脚本 — 三产物：pylua（运行/REPL）、pyluac（反汇编）、tests（C++ 单测）
-# 依赖：yyjson 0.13.0 + miniz 3.0.2（vendored，构建期校验；见 third_party/*/README.md）
+# PyOnLua 构建脚本 — 产物：pylua/pyluac/tests 三可执行 + testext.pil 测试插件
+#   + 嵌入分发双形态：build/libpylua.a（静态）/ build/pylua.dll|libpylua.so（动态）
+#   + build/embed-kit/（第三方头件包：include/{pyl.h,host/*} + lib/*）
+#   + 嵌入示例门禁（examples/*.cpp 编译运行）
+# 依赖：yyjson 0.13.0 + miniz 3.1.2（vendored，构建期校验；见 third_party/*/README.md）
 # （libuv 曾于 v0.7 引入、v0.8.1 移除——asyncio 为纯脚本无栈实现，无外部 I/O 依赖）
 set -e
 cd "$(dirname "$0")"
@@ -10,9 +13,10 @@ CC_="${CC:-gcc}"
 MODE="${1:-release}"   # release | debug
 OPT="-O2"; [ "$MODE" = "debug" ] && OPT="-O0 -g"
 CXXFLAGS="-std=c++20 -fno-exceptions -fno-rtti -Wall -Wextra -Wno-unused-parameter -Wno-maybe-uninitialized -Wno-clobbered -Wno-unused-function $OPT"
+INC="-Isrc -Ibuild/yyjson/src -Ithird_party/miniz"
 
 SRC=$(find src -name '*.cpp' | sort)
-mkdir -p build
+mkdir -p build build/obj
 
 # ---- yyjson 0.13.0（C 库；SHA256 锁定 → 仅取 src 两文件 → C 编译器编为 .o）----
 YY_TAR=third_party/yyjson/yyjson-0.13.0.tar.gz
@@ -39,17 +43,88 @@ fi
 
 echo "== PyLua build ($MODE, $CXX; yyjson 0.13.0, miniz 3.1.2) =="
 # 平台网络库：aio.cpp（IOCP/epoll/kqueue/select）；Windows 仅环回监听（安全默认）
-UV_LIBS=""
 case "$("$CC_" -dumpmachine)" in
-  *mingw*|*windows*) NET_LIBS="-lws2_32" ;;
-  *)                NET_LIBS="" ;;
+  *mingw*|*windows*) NET_LIBS="-lws2_32"; MINGW=1 ;;
+  *)                NET_LIBS="";        MINGW=0 ;;
 esac
-$CXX $CXXFLAGS -Isrc -Ibuild/yyjson/src -Ithird_party/miniz -o build/pylua  cli/pylua_main.cpp  $SRC build/yyjson.o build/miniz.o $NET_LIBS
-$CXX $CXXFLAGS -Isrc -Ibuild/yyjson/src -Ithird_party/miniz -o build/pyluac cli/pyluac_main.cpp $SRC build/yyjson.o build/miniz.o $NET_LIBS
-$CXX $CXXFLAGS -Isrc -Ibuild/yyjson/src -Ithird_party/miniz -o build/tests  tests/test_all.cpp  $SRC build/yyjson.o build/miniz.o $NET_LIBS
+
+# ---- 内核对象化编译（一次；-fPIC 兼顾静态/动态库两形态）----
+for f in $SRC; do
+  obj="build/obj/$(echo "$f" | tr '/' '_').o"
+  $CXX $CXXFLAGS -fPIC $INC -c "$f" -o "$obj"
+done
+OBJS=$(find build/obj -name '*.o' | sort)
+
+# ---- 三可执行（链接同一组对象）----
+$CXX $CXXFLAGS $INC -o build/pylua  cli/pylua_main.cpp  $OBJS build/yyjson.o build/miniz.o $NET_LIBS
+$CXX $CXXFLAGS $INC -o build/pyluac cli/pyluac_main.cpp $OBJS build/yyjson.o build/miniz.o $NET_LIBS
+$CXX $CXXFLAGS $INC -o build/tests  tests/test_all.cpp  $OBJS build/yyjson.o build/miniz.o $NET_LIBS
+
+# ---- 嵌入分发：静态库 + 动态库（第三方宿主两种引入形态）----
+ar rcs build/libpylua.a $OBJS build/yyjson.o build/miniz.o
+if [ "$MINGW" = 1 ]; then
+  # DLL 自含 CRT（-static-libgcc -static-libstdc++）免目标机装运行时；默认可见性全导出
+  $CXX -shared -fPIC $OPT -static-libgcc -static-libstdc++ \
+      -o build/pylua.dll $OBJS build/yyjson.o build/miniz.o $NET_LIBS \
+      -Wl,--out-implib,build/libpylua.dll.a
+  DYLIB="pylua.dll"
+else
+  $CXX -shared -fPIC $OPT -o build/libpylua.so $OBJS build/yyjson.o build/miniz.o $NET_LIBS
+  DYLIB="libpylua.so"
+fi
+
+# ---- embed-kit 分发包：头件原相对布局（零头文件改动）+ 双库 ----
+# 消费端：#include "host/pylua_api.h"（-Iembed-kit/include）
+KIT=build/embed-kit
+rm -rf "$KIT"
+mkdir -p "$KIT/include/host" "$KIT/lib"
+cp src/pyl.h "$KIT/include/pyl.h"
+cp src/host/pylua_api.h src/host/pylua_ext.h "$KIT/include/host/"
+cp build/libpylua.a "$KIT/lib/"
+cp "build/$DYLIB" "$KIT/lib/"
+[ "$MINGW" = 1 ] && cp build/libpylua.dll.a "$KIT/lib/"
+cat > "$KIT/README.md" <<EOF
+# PyLua embed-kit（v0.13）
+
+第三方 C++ 宿主嵌入包。本包自含（静态库内已链 yyjson/miniz；动态库另自含 CRT）。
+
+## 静态链接
+
+    g++ -std=c++20 my_app.cpp -Iinclude lib/libpylua.a -lws2_32 -static-libgcc -static-libstdc++
+
+（POSIX 去 -lws2_32/-static-*）
+
+## 动态链接（MinGW）
+
+    g++ -std=c++20 my_app.cpp -Iinclude -Llib -lpylua
+    PATH=$PWD/lib:$PATH ./a.exe        # 运行期找 lib/pylua.dll
+
+（POSIX：-Llib -lpylua + LD_LIBRARY_PATH=$PWD/lib）
+
+## 最小示例
+
+    #include "host/pylua_api.h"
+    int main() {
+      pylua::Engine eng;                 // vm_create + bootstrap（prelude/stdlib 就绪）
+      eng.def("add", +[](int a, int b) { return a + b; });
+      eng.run_source("print(add(2, 3))");
+      return 0;
+    }
+
+完整 API/纪律（GC 根、线程模型、异常边界）见仓库 docs/嵌入指南.md。
+注意：内核 -fno-exceptions -fno-rtti；宿主 C++ 异常不得穿越 pyl_* 边界。
+MSVC 暂不支持（存量不兼容）；限 GCC/Clang（MinGW-w64 验证）。
+EOF
+
+# ---- 嵌入示例门禁（编译 + 运行；链接 build/libpylua.a 兼作静态库门禁）----
+for demo in embed_demo trycall_demo asyncio_embed_demo asyncio_host_demo; do
+  $CXX $CXXFLAGS $INC -o "build/$demo" "examples/$demo.cpp" \
+      build/libpylua.a $NET_LIBS -static-libgcc -static-libstdc++
+  "./build/$demo" | grep -q "OK" && echo "example $demo: OK"
+done
 
 # ---- 二进制扩展库测试插件（loadlib，v0.12）：suite 272 + tests/ext 门禁共用 ----
 # 纯 C、仅含 src/host/pylua_ext.h（公共 ABI）——与宿主零符号耦合；.pil 为约定
 # 扩展名（Windows 下即 dll、POSIX 下即 so，加载器按完整路径不挑扩展名）
 "$CC_" $OPT -shared -fPIC -Isrc tests/ext/testext.c -o build/testext.pil
-echo "== OK: build/pylua build/pyluac build/tests build/testext.pil =="
+echo "== OK: pylua/pyluac/tests/testext.pil + libpylua.a + $DYLIB + embed-kit =="

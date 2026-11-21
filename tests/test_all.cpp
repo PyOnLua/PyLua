@@ -2,8 +2,14 @@
 // 覆盖：M1 NaN-Boxing 往返、容器语义、手写字节码 fib（VM 内核验收）。
 
 #include "pyl.h"
+#include "host/pylua_api.h"   // 嵌入 API（Engine hold 根表单测，v0.13）
 #include <cstdio>
-#include <io.h>
+#ifdef _WIN32
+#include <io.h>              // _write（崩溃安全标记直写 fd）
+#else
+#include <unistd.h>
+#define _write(fd, buf, n) write((fd), (buf), (n))
+#endif
 
 // 崩溃安全标记：绕过 stdio 缓冲直写 fd
 static void mark(const char* s) { _write(2, s, (unsigned int)strlen(s)); }
@@ -383,6 +389,26 @@ static void test_gc_registry() {
   CHECK(n == 0);
 }
 
+// 嵌入持久根表（v0.13）：hold 的值跨 gc.collect 存活；release 撤销；重复 release 拒绝
+//（Engine::call 返回值裸奔缺口的锁死——无 hold 时该 dict 在 collect 后即悬空）
+static void test_embed_roots() {
+  pylua::Engine eng;
+  CHECK(eng.run_source("def mk():\n    return {'k': 42}\n") == 0);
+  Value d = eng.call<Value>("mk");
+  int64_t h = eng.hold(d);
+  eng.run_source("import gc\n");
+  eng.run_source("gc.collect()");
+  Value back = eng.held(h);
+  CHECK(v_is_ptr(back) && v_ptr(back)->tt == T_DICT);
+  Value k;
+  CHECK(dict_get(eng.raw(), (Dict*)v_ptr(back), v_ptrv(pyl_str_c(eng.raw(), "k")), &k));
+  int64_t kv = 0;
+  CHECK(v_as_int64(eng.raw(), k, &kv) && kv == 42);
+  CHECK(eng.release(h));
+  CHECK(eng.held(h) == VAL_NONE);
+  CHECK(!eng.release(h));  // 二次 release：无此句柄
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   mark("[t] main entered\n");
@@ -406,6 +432,8 @@ int main() {
   test_threads_spawn();
   fprintf(stderr, "[t] gc_registry...\n");
   test_gc_registry();
+  fprintf(stderr, "[t] embed_roots...\n");
+  test_embed_roots();
   printf("== tests: %d passed, %d failed ==\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

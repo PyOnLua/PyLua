@@ -46,6 +46,8 @@ int main() {
       "print('scale10(1.5) =', scale10(1.5))\n"
       "def magnitude(vx, vy):\n"
       "    return (vx * vx + vy * vy) ** 0.5\n"
+      "def make_dict(k):\n"
+      "    return {'n': k, 'tag': 'embed'}\n"
       "result = 'embed-ok'\n";
   int rc = eng.run_source(SRC);
   if (rc != 0) return rc;
@@ -57,6 +59,20 @@ int main() {
   // 宿主回调脚本函数
   double m = eng.call<double>("magnitude", 5.0, 12.0);
   printf("callback magnitude(5,12) = %g\n", m);
+
+  // call<Value> 透传 + hold 持久根：脚本返回 dict → 宿主持住 → 强制 GC 后取回完好
+  Value d = eng.call<Value>("make_dict", 7);
+  int64_t h = eng.hold(d);
+  eng.run_source("import gc; gc.collect()");  // 全量回收——无 hold 时 d 悬空
+  Value back = eng.held(h);
+  Dict* dd = (Dict*)v_ptr(back);
+  Value n;
+  dict_get(eng.raw(), dd, v_ptrv(pyl_str_c(eng.raw(), "n")), &n);
+  int64_t nv = 0;
+  v_as_int64(eng.raw(), n, &nv);
+  printf("held dict n = %lld\n", (long long)nv);
+  printf("release = %d\n", (int)eng.release(h));
+  printf("held after release = %d\n", eng.held(h) == VAL_NONE);
   printf("== embed demo OK ==\n");
   return 0;
 }
