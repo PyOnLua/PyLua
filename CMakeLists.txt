@@ -52,6 +52,28 @@ foreach(tgt pylua pyluac pyltests)
   target_link_libraries(${tgt} PRIVATE pylua_core)
 endforeach()
 
+# 嵌入分发双形态（v0.13，build.sh 同产物权威）：静态 libpylua.a + 动态库
+add_library(pylua_shared SHARED ${PYL_SRC})
+target_include_directories(pylua_shared PUBLIC src)
+target_link_libraries(pylua_shared PRIVATE yyjson miniz)
+set_target_properties(pylua_shared PROPERTIES
+  OUTPUT_NAME pylua
+  POSITION_INDEPENDENT_CODE ON)
+if(MSVC)
+  target_compile_options(pylua_shared PRIVATE /utf-8 /GR- /W4)
+else()
+  target_compile_options(pylua_shared PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra -Wno-unused-parameter)
+  if(WIN32)
+    target_link_libraries(pylua_shared PRIVATE ws2_32)
+  endif()
+endif()
+
+# 嵌入示例（v0.13 门禁；build.sh 亦编译运行）
+foreach(demo embed_demo trycall_demo asyncio_embed_demo asyncio_host_demo)
+  add_executable(${demo} examples/${demo}.cpp)
+  target_link_libraries(${demo} PRIVATE pylua_core)
+endforeach()
+
 # 二进制扩展库测试插件（loadlib，v0.12）：纯 C MODULE，统一输出 testext.pil
 #（build.sh 同产物；suite 272 + tests/ext 门禁共用）
 add_library(testext MODULE tests/ext/testext.c)

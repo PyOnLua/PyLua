@@ -16,7 +16,6 @@
 
 #pragma once
 #include "../pyl.h"
-#include <io.h>
 #include <functional>
 #include <memory>
 #include <string>
@@ -65,6 +64,12 @@ template <> struct Conv<const char*> {
     return v_ptrv(pyl_str_new(vm, v, (uint32_t)strlen(v), false));
   }
   static const char* from(VM& vm, Value v) { return pyl_strvalue(vm, v)->data; }
+};
+// 裸值透传（dict/list/tuple/bytes/对象——复合值经 raw()+pyl.h 组装，或直接
+// call<Value>/def_fn 收发；返回的 Value 跨调用点须配 Engine::hold 持久保活）
+template <> struct Conv<Value> {
+  static Value to(VM&, Value v) { return v; }
+  static Value from(VM&, Value v) { return v; }
 };
 
 // ---------------- 参数打包 / 调用 ----------------
@@ -419,6 +424,13 @@ class Engine {
     reg_builtin(name, Thunk<FnT>::call, (void*)box);
     return *this;
   }
+  // 裸 NativeFn 通道（逃生舱）：宿主直接以 (VM&, args_base, nargs, kw*) 签名接收
+  //（pyl.h NativeFn）——参数经 vm.co->stack[args_base + i] 索引式访问、返回 Value；
+  // 需 pyl.h 全能力（容器构造/pcall/异常细控）时的注册口
+  Engine& def_native(const char* name, NativeFn fn, void* user = nullptr) {
+    reg_builtin(name, fn, user);
+    return *this;
+  }
 
   // ---------------- 类注册 ----------------
   template <typename T>
@@ -499,6 +511,36 @@ class Engine {
     return ClassBinder<T>(*this, name);
   }
 
+  // ---------------- 持久根表（宿主持住脚本值跨调用点，v0.13）----------------
+  // Engine::call 返回的 Value 落 C++ 局部后不在任何根集——下一次 pyl_call/分配
+  // 触发 GC 即可能被回收。hold 把值登记进隐藏模块 __embed_roots__ 的 globals
+  //（挂 vm.modules——GC 根集），返回 int 句柄；held() 取回；release() 撤销。
+  // 对象生存期 = hold..release（或 Engine 析构随 VM 销毁）
+  Dict* roots() {
+    if (!roots_) {
+      Module* m = (Module*)gc_alloc(*vm_, T_MODULE, sizeof(Module));
+      m->name = pyl_str_c(*vm_, "__embed_roots__");
+      m->globals = pyl_new_dict(*vm_);
+      dict_set(*vm_, m->globals, v_ptrv(m->name), v_ptrv(m->name));
+      roots_ = m->globals;
+      dict_set(*vm_, vm_->modules, v_ptrv(m->name), v_ptrv(m));
+    }
+    return roots_;
+  }
+  int64_t hold(Value v) {
+    uint32_t pin = gc_pin(*vm_, v);  // roots() 懒建与 dict_set 均有分配点——入表前挂临时根
+    int64_t h = roots_next_++;
+    dict_set(*vm_, roots(), pyl_int(*vm_, h), v);
+    gc_unpin(*vm_, pin);
+    return h;
+  }
+  bool release(int64_t h) { return dict_del(*vm_, roots(), pyl_int(*vm_, h)); }
+  Value held(int64_t h) {
+    Value out;
+    if (!dict_get(*vm_, roots(), pyl_int(*vm_, h), &out)) return VAL_NONE;
+    return out;
+  }
+
   // 内部：对象保活
   template <typename T>
   void own_obj(T* p) {
@@ -517,6 +559,8 @@ class Engine {
  private:
   VM* vm_;
   Dict* env_;  // 持久 __main__ 环境（跨 run_source 共享）
+  Dict* roots_ = nullptr;      // 持久根表（__embed_roots__ 模块 globals；懒建）
+  int64_t roots_next_ = 1;     // hold 句发自增
   std::string last_error_;
   std::vector<std::shared_ptr<void>> objects_;
   std::vector<std::shared_ptr<void>> keep_;
