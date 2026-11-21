@@ -1,0 +1,101 @@
+# 285_inplace — #2 原位增强赋值（v0.12 修复轮 4：k=1 算术指令——内建容器原位
+# + __iXxx__ 优先 + 不可变回落重绑；CPython 对拍：id 稳定性/别名可见性）
+l = [1, 2]
+a1 = l
+l += [3]
+l *= 2
+print(l, a1 is l, a1)
+z = [1]
+z *= 0
+print(z)
+s = {1, 5}
+s |= {2, 5}
+print(sorted(s))
+s &= {1, 2}
+print(sorted(s))
+s -= {2}
+print(sorted(s))
+s ^= {7, 1}
+print(sorted(s))
+d = {'k': 1}
+d |= {'j': 2}
+d |= [('i', 3)]
+print(d)
+ba = bytearray(b'xy')
+ba += b'z'
+print(list(ba))
+try:
+    ba += [65]
+except TypeError:
+    print('bytearray += list rejected (concat only)')
+b = b'x'
+b += b'y'
+print(b, isinstance(b, bytes))
+t = (1,)
+t += (2,)
+print(t, t == (1, 2))
+st = 'a'
+st += 'b'
+print(st)
+n = 7
+n += 1
+n *= 3
+n -= 2
+n //= 4
+n **= 2
+n %= 5
+print(n)
+
+class Acc:
+    def __init__(self):
+        self.n = 0
+        self.log = []
+    def __iadd__(self, x):
+        self.n += x
+        self.log.append(x)
+        return self
+    def __imul__(self, x):
+        return Acc.__init__(self) or self if False else self._m(x)
+    def _m(self, x):
+        self.n *= x
+        return self
+
+acc = Acc()
+acc += 5
+acc += 7
+acc *= 3
+print(acc.n, acc.log)
+
+class NoIadd:
+    def __init__(self, v):
+        self.v = v
+    def __add__(self, o):
+        return NoIadd(self.v + o.v)
+x = NoIadd(1)
+y = x
+x += NoIadd(2)
+print(x.v, x is y)
+
+grid = [[0, 0], [0, 0]]
+grid[0][1] += 5
+grid[1] += [9]
+print(grid)
+
+class Box:
+    def __init__(self):
+        self.tags = []
+obj = Box()
+obj2 = obj
+obj.tags += ['a']
+print(obj2.tags)
+lit = [1]
+try:
+    lit += 5
+except TypeError:
+    print('non-iterable += rejected')
+lit2 = [1]
+try:
+    lit2 *= 'x'
+except TypeError:
+    print('non-int *= rejected')
+print('INPLACE OK')

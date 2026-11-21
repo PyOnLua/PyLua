@@ -37,33 +37,100 @@ static void reg_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {
 }
 
 // ---------------- str ----------------
+// ---- Unicode 大小写（v0.12 #5）：码点级 utf8 工具 + 映射底座 ----
+static uint32_t uc_dec(const char* p, const char* end, uint32_t* adv) {
+  unsigned char b = (unsigned char)*p;
+  if (b < 0x80) { *adv = 1; return b; }
+  if ((b & 0xE0) == 0xC0 && end - p >= 2) { *adv = 2; return ((b & 0x1F) << 6) | (p[1] & 0x3F); }
+  if ((b & 0xF0) == 0xE0 && end - p >= 3) { *adv = 3; return ((b & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F); }
+  if ((b & 0xF8) == 0xF0 && end - p >= 4) { *adv = 4; return ((b & 0x07) << 18) | ((p[1] & 0x3F) << 12) | ((p[2] & 0x3F) << 6) | (p[3] & 0x3F); }
+  *adv = 1; return 0xFFFD;
+}
+static uint32_t uc_enc(char* buf, uint32_t cp) {
+  if (cp < 0x80) { buf[0] = (char)cp; return 1; }
+  if (cp < 0x800) { buf[0] = (char)(0xC0 | (cp >> 6)); buf[1] = (char)(0x80 | (cp & 0x3F)); return 2; }
+  if (cp < 0x10000) { buf[0] = (char)(0xE0 | (cp >> 12)); buf[1] = (char)(0x80 | ((cp >> 6) & 0x3F)); buf[2] = (char)(0x80 | (cp & 0x3F)); return 3; }
+  buf[0] = (char)(0xF0 | (cp >> 18)); buf[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+  buf[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); buf[3] = (char)(0x80 | (cp & 0x3F)); return 4;
+}
+// mode：0=upper 1=lower 2=title 专属回落 upper（title() 词首：title 映射优先，无则 upper）
+static void case_put(VM& vm, StrBuf& sb, uint32_t cp, int mode) {
+  uint32_t fl;
+  if (mode == 0) {
+    const char* fs = pyl_uni_upper_full(cp, &fl);
+    if (fs) { sb.put(vm, fs, fl); return; }
+  } else if (mode == 1) {
+    const char* fs = pyl_uni_lower_full(cp, &fl);
+    if (fs) { sb.put(vm, fs, fl); return; }
+  } else {
+    const char* fs = pyl_uni_title_full(cp, &fl);
+    if (fs) { sb.put(vm, fs, fl); return; }
+    uint32_t t = pyl_uni_title1(cp);
+    if (t != 0xFFFFFFFF) {
+      char b[4]; uint32_t n = uc_enc(b, t); sb.put(vm, b, n); return;
+    }
+    const char* fu = pyl_uni_upper_full(cp, &fl);
+    if (fu) { sb.put(vm, fu, fl); return; }
+  }
+  uint32_t m = mode == 1 ? pyl_uni_lower1(cp) : pyl_uni_upper1(cp);
+  char b[4];
+  uint32_t n = uc_enc(b, m);
+  sb.put(vm, b, n);
+}
+// 向后是否还有 cased 字符（final sigma 判定：Unicode 语义=跳过 Case_Ignorable 后
+// 首个字符 cased 才算——遇非 ignorable 非 cased（如空格）即停；近似跳组合记号
+// 0x300-0x36F 区，更偏门 ignorable 记档不处理）
+static bool has_cased_after(const char* p, const char* e) {
+  while (p < e) {
+    uint32_t adv;
+    uint32_t cp = uc_dec(p, e, &adv);
+    if (pyl_uni_case_cased(cp)) return true;
+    if (!(cp >= 0x300 && cp <= 0x36F)) return false;   // 非 ignorable：停
+    p += adv;
+  }
+  return false;
+}
+
+// 上下文敏感 lower（final sigma 归一入口）：p/adv 定位当前字符、e 串尾
+static void case_put_lower_ctx(VM& vm, StrBuf& sb, uint32_t cp, const char* p,
+                               uint32_t adv, const char* e, bool prev_cased) {
+  if (cp == 0x3A3) {
+    char b[4];
+    uint32_t n = uc_enc(b, (prev_cased && !has_cased_after(p + adv, e)) ? 0x3C2 : 0x3C3);
+    sb.put(vm, b, n);
+    return;
+  }
+  case_put(vm, sb, cp, 1);
+}
+
+static Str* str_map_case(VM& vm, Str* s, int mode) {
+  StrBuf sb;
+  sb.init();
+  const char* p = s->data;
+  const char* e = p + s->len;
+  bool prev_cased = false;
+  while (p < e) {
+    uint32_t adv;
+    uint32_t cp = uc_dec(p, e, &adv);
+    if (mode == 1)
+      case_put_lower_ctx(vm, sb, cp, p, adv, e, prev_cased);
+    else
+      case_put(vm, sb, cp, mode);
+    if (!(cp >= 0x300 && cp <= 0x36F)) prev_cased = pyl_uni_case_cased(cp);
+    p += adv;
+  }
+  return sb.finish(vm, false);
+}
+
 static Value m_str_upper(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Str* s = as_str(vm, MSELF, "upper");
-  if (s->len == 0) return v_ptrv(pyl_str_new(vm, "", 0, false));
-  char* buf = (char*)malloc(s->len);
-  if (!buf) pyl_error(vm, EXC_RUNTIME, "out of memory");
-  for (uint32_t i = 0; i < s->len; i++) {
-    char c = s->data[i];
-    buf[i] = (c >= 'a' && c <= 'z') ? c - 32 : c;
-  }
-  Value r = v_ptrv(pyl_str_new(vm, buf, s->len, false));
-  free(buf);
-  return r;
+  return v_ptrv(str_map_case(vm, s, 0));   // v0.12 #5：码点级 full case mapping
 }
 static Value m_str_lower(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Str* s = as_str(vm, MSELF, "lower");
-  if (s->len == 0) return v_ptrv(pyl_str_new(vm, "", 0, false));
-  char* buf = (char*)malloc(s->len);
-  if (!buf) pyl_error(vm, EXC_RUNTIME, "out of memory");
-  for (uint32_t i = 0; i < s->len; i++) {
-    char c = s->data[i];
-    buf[i] = (c >= 'A' && c <= 'Z') ? c + 32 : c;
-  }
-  Value r = v_ptrv(pyl_str_new(vm, buf, s->len, false));
-  free(buf);
-  return r;
+  return v_ptrv(str_map_case(vm, s, 1));   // v0.12 #5
 }
 // strip 家族：mode 1=左 2=右 3=两侧；chars 缺省为空白集
 static Str* strip_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
@@ -424,61 +491,119 @@ static Value m_str_center(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 // 大小写变换与判定（ASCII 语义；非 ASCII 字节原样）
 static Value m_str_title(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  (void)nargs;
-  Str* s = as_str(vm, MSELF, "title");
-  char* buf = (char*)malloc(s->len ? s->len : 1);
-  if (!buf) pyl_error(vm, EXC_RUNTIME, "out of memory");
-  bool prev_alpha = false;
-  for (uint32_t i = 0; i < s->len; i++) {
-    char c = s->data[i];
-    bool lower = c >= 'a' && c <= 'z';
-    bool upper = c >= 'A' && c <= 'Z';
-    if (lower) buf[i] = prev_alpha ? c : c - 32;         // 词首大写，词内小写
-    else if (upper) buf[i] = prev_alpha ? c + 32 : c;
-    else buf[i] = c;
-    prev_alpha = lower || upper;
+  (void)nargs;   // v0.12 #5：词首 titlecase（title 专属映射优先，Lt 特例如 Ǆ→ǅ；
+  Str* s = as_str(vm, MSELF, "title");   // 无则 upper），词内 lower；cased 判定 Unicode 级
+  StrBuf sb;
+  sb.init();
+  const char* p = s->data;
+  const char* e = p + s->len;
+  bool prev_cased = false;
+  while (p < e) {
+    uint32_t adv;
+    uint32_t cp = uc_dec(p, e, &adv);
+    if (pyl_uni_case_cased(cp)) {
+      if (prev_cased)
+        case_put_lower_ctx(vm, sb, cp, p, adv, e, true);
+      else
+        case_put(vm, sb, cp, 2);
+      prev_cased = true;
+    } else {
+      char b[4];
+      uint32_t n = uc_enc(b, cp);
+      sb.put(vm, b, n);
+      prev_cased = false;
+    }
+    p += adv;
   }
-  Value r = v_ptrv(pyl_str_new(vm, buf, s->len, false));
-  free(buf);
-  return r;
+  return v_ptrv(sb.finish(vm, false));
 }
 static Value m_str_capitalize(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  (void)nargs;
+  (void)nargs;   // v0.12 #5：首码点 upper（full）+ 其余 lower（full）
   Str* s = as_str(vm, MSELF, "capitalize");
   if (s->len == 0) return v_ptrv(pyl_str_new(vm, "", 0, false));
-  char* buf = (char*)malloc(s->len);
-  if (!buf) pyl_error(vm, EXC_RUNTIME, "out of memory");
-  for (uint32_t i = 0; i < s->len; i++) {
-    char c = s->data[i];
-    if (i == 0 && c >= 'a' && c <= 'z') buf[i] = c - 32;
-    else if (i > 0 && c >= 'A' && c <= 'Z') buf[i] = c + 32;
-    else buf[i] = c;
+  StrBuf sb;
+  sb.init();
+  const char* p = s->data;
+  const char* e = p + s->len;
+  bool first = true;
+  bool prev_cased = false;
+  while (p < e) {
+    uint32_t adv;
+    uint32_t cp = uc_dec(p, e, &adv);
+    if (first)
+      case_put(vm, sb, cp, 2);   // 首字符 titlecase（CPython 语义）
+    else
+      case_put_lower_ctx(vm, sb, cp, p, adv, e, prev_cased);
+    if (!(cp >= 0x300 && cp <= 0x36F)) prev_cased = pyl_uni_case_cased(cp);
+    first = false;
+    p += adv;
   }
-  Value r = v_ptrv(pyl_str_new(vm, buf, s->len, false));
-  free(buf);
-  return r;
+  return v_ptrv(sb.finish(vm, false));
 }
 static Value m_str_swapcase(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  (void)nargs;
+  (void)nargs;   // v0.12 #5：cased 字符取反形态（upper 形态→lower full；其余 cased→upper full）
   Str* s = as_str(vm, MSELF, "swapcase");
-  char* buf = (char*)malloc(s->len ? s->len : 1);
-  if (!buf) pyl_error(vm, EXC_RUNTIME, "out of memory");
-  for (uint32_t i = 0; i < s->len; i++) {
-    char c = s->data[i];
-    if (c >= 'a' && c <= 'z') buf[i] = c - 32;
-    else if (c >= 'A' && c <= 'Z') buf[i] = c + 32;
-    else buf[i] = c;
+  StrBuf sb;
+  sb.init();
+  const char* p = s->data;
+  const char* e = p + s->len;
+  bool prev_cased = false;
+  while (p < e) {
+    uint32_t adv;
+    uint32_t cp = uc_dec(p, e, &adv);
+    if (pyl_uni_case_isupper(cp))
+      case_put_lower_ctx(vm, sb, cp, p, adv, e, prev_cased);   // Σ final 语境同
+    else if (pyl_uni_case_istitle(cp)) {   // Lt（ǅ 等）：swap 语义保持原样
+      char b[4];
+      uint32_t n = uc_enc(b, cp);
+      sb.put(vm, b, n);
+    } else if (pyl_uni_case_cased(cp)) {
+      case_put(vm, sb, cp, 0);
+    } else {
+      char b[4];
+      uint32_t n = uc_enc(b, cp);
+      sb.put(vm, b, n);
+    }
+    if (!(cp >= 0x300 && cp <= 0x36F)) prev_cased = pyl_uni_case_cased(cp);
+    p += adv;
   }
-  Value r = v_ptrv(pyl_str_new(vm, buf, s->len, false));
-  free(buf);
-  return r;
+  return v_ptrv(sb.finish(vm, false));
 }
-// is* 判定（空串恒 False；ASCII 范围）
+// is* 判定（空串恒 False；isdigit/alpha/alnum/space 维持 ASCII 范围——Unicode 数值/
+// 字母判定非本轮范围记档；isupper/islower/istitle 为 Unicode 码点级，v0.12 #5）
 static Value m_str_isXX(VM& vm, uint32_t args_base, int nargs, Dict*, int which) {
   (void)nargs;
   Str* s = as_str(vm, MSELF, "isdigit");
   if (s->len == 0) return VAL_FALSE;
-  bool any_cased = false, ok = true;
+  if (which >= 4) {   // 4=isupper 5=islower 7=istitle：码点级
+    bool any_cased = false, ok = true;
+    const char* p = s->data;
+    const char* e = p + s->len;
+    bool prev_cased = false;
+    while (p < e && ok) {
+      uint32_t adv;
+      uint32_t cp = uc_dec(p, e, &adv);
+      bool up = pyl_uni_case_isupper(cp);
+      bool low = pyl_uni_case_islower(cp);
+      bool cased = pyl_uni_case_cased(cp);
+      if (cased) any_cased = true;
+      if (which == 4) ok = !low;                       // 不得出现小写
+      else if (which == 5) ok = !up;                   // 不得出现大写
+      else {                                           // istitle：词首 upper/Lt，词内 lower
+        if (cased) {
+          bool head = (up || pyl_uni_case_istitle(cp));
+          ok = prev_cased ? low : head;
+          prev_cased = true;
+        } else {
+          prev_cased = false;
+        }
+      }
+      p += adv;
+    }
+    if (!any_cased) return VAL_FALSE;  // 无大小写字符 → False
+    return ok ? VAL_TRUE : VAL_FALSE;
+  }
+  bool ok = true;
   for (uint32_t i = 0; i < s->len && ok; i++) {
     unsigned char c = (unsigned char)s->data[i];
     bool dig = c >= '0' && c <= '9';
@@ -486,18 +611,14 @@ static Value m_str_isXX(VM& vm, uint32_t args_base, int nargs, Dict*, int which)
     bool up = c >= 'A' && c <= 'Z';
     bool alpha = low || up;
     bool ws = c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
-    if (low || up) any_cased = true;
     switch (which) {
       case 0: ok = dig; break;           // isdigit
       case 1: ok = alpha; break;         // isalpha
       case 2: ok = dig || alpha; break;  // isalnum
       case 3: ok = ws; break;            // isspace
-      case 4: ok = !low; break;          // isupper：不得出现小写
-      case 5: ok = !up; break;           // islower：不得出现大写
       default: ok = false;
     }
   }
-  if ((which == 4 || which == 5) && !any_cased) return VAL_FALSE;  // 无大小写字符 → False
   return ok ? VAL_TRUE : VAL_FALSE;
 }
 static Value m_str_isdigit(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 0); }
@@ -505,6 +626,7 @@ static Value m_str_isalpha(VM& vm, uint32_t args_base, int nargs, Dict*) { retur
 static Value m_str_isalnum(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 2); }
 static Value m_str_isspace(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 3); }
 static Value m_str_isupper(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 4); }
+static Value m_str_istitle(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 7); }  // v0.12 #5（此前未注册）
 static Value m_str_islower(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 5); }
 static Value m_str_find(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* s = as_str(vm, MSELF, "find");
@@ -878,6 +1000,33 @@ static bool exc_is_genexit(VM& vm, Value exc) {
     if (in->type->mro[i] == (Type*)v_ptr(cls)) return true;
   return false;
 }
+// dict 视图 isdisjoint（v0.12 偏差#1）：物化为 set 后判交集空（keys/items；
+// values 视图无此方法——CPython 同为 AttributeError）
+static Value m_dv_isdisjoint(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs != 2) pyl_error(vm, EXC_TYPE, "isdisjoint() takes exactly one argument");
+  DictView* v = (DictView*)v_ptr(MSELF);
+  if (v->kind == 1)
+    pyl_error(vm, EXC_ATTRIBUTE, "'dict_values' object has no attribute 'isdisjoint'");
+  uint32_t p1 = gc_pin(vm, v_ptrv(v));
+  Set* s = pyl_dictview_as_set(vm, v);   // 物化（返回前挂根，pyl.h 契约）
+  uint32_t p2 = gc_pin(vm, v_ptrv(s));
+  Value sv = v_ptrv(s);
+  bool dis = true;
+  Value it = pyl_getiter(vm, vm.co->stack[args_base + 1]);  // 参数（ARG(0)=self）
+  uint32_t p3 = gc_pin(vm, it);
+  Value elem = VAL_NONE;
+  uint32_t p4 = gc_pin(vm, elem);        // iternext 可分配（实例 __iter__/__next__）
+  while (pyl_iternext(vm, it, &elem)) {
+    vm.co->stack[p4] = elem;             // 刷新 pin 槽（iternext 后 elem 恒新）
+    if (pyl_contains(vm, elem, sv)) { dis = false; break; }
+  }
+  gc_unpin(vm, p4);
+  gc_unpin(vm, p3);
+  gc_unpin(vm, p2);
+  gc_unpin(vm, p1);
+  return dis ? VAL_TRUE : VAL_FALSE;
+}
+
 static Value m_gen_send(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!(v_is_ptr(MSELF) && v_ptr(MSELF)->tt == T_COROUTINE))
     pyl_error(vm, EXC_TYPE, "send: expected generator");
@@ -1504,6 +1653,7 @@ void rt_register_methods(VM& vm) {
   reg_method(vm, PK_STR, "isspace", m_str_isspace);
   reg_method(vm, PK_STR, "isupper", m_str_isupper);
   reg_method(vm, PK_STR, "islower", m_str_islower);
+  reg_method(vm, PK_STR, "istitle", m_str_istitle);  // v0.12 #5
   reg_method(vm, PK_STR, "format", m_str_format);
 
   reg_method(vm, PK_LIST, "append", m_list_append);
@@ -1532,6 +1682,7 @@ void rt_register_methods(VM& vm) {
   reg_method(vm, PK_TUPLE, "index", m_tuple_index);
   reg_method(vm, PK_TUPLE, "count", m_tuple_count);
 
+  reg_method(vm, PK_DICTVIEW, "isdisjoint", m_dv_isdisjoint);  // v0.12 偏差#1
   reg_method(vm, PK_GENERATOR, "send", m_gen_send);
   reg_method(vm, PK_GENERATOR, "close", m_gen_close);
   reg_method(vm, PK_GENERATOR, "throw", m_gen_throw);

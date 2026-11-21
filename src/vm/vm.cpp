@@ -147,6 +147,194 @@ static Value dunder_arith(VM& vm, Op op, Value a, Value b) {
   return VAL_UNDEF;
 }
 
+// ================= v0.12 #2：原位增强赋值（k=1 算术指令） =================
+// 内建容器原位族（CPython list/set/dict/bytearray 语义：原位修改、返回 self——
+// id 不变、别名可见）；instance 走 __iXxx__ 优先（返回值即新绑定）；数值与不可变
+// 类型（str/bytes/tuple）回落 pyl_arith 重绑（现状路径，零语义变化）。
+static void inplace_list_iadd(VM& vm, List* l, Value b) {
+  // 物化吸收（防 l += l 自吸收：直接迭代源会在 push 扩容中悬挂/越读新元素成环）
+  List* tmp = pyl_new_list(vm);
+  uint32_t pt = gc_pin(vm, v_ptrv(tmp));
+  Value it = pyl_getiter(vm, b);
+  uint32_t pi = gc_pin(vm, it);
+  Value v;
+  while (pyl_iternext(vm, it, &v)) list_push(vm, tmp, v);
+  gc_unpin(vm, pi);
+  for (uint32_t i = 0; i < tmp->size; i++) list_push(vm, l, tmp->items[i]);
+  gc_unpin(vm, pt);
+}
+static void inplace_list_imul(VM& vm, List* l, Value b) {
+  int64_t n;
+  if (!v_as_int64(vm, b, &n))
+    pyl_error(vm, EXC_TYPE, "can't multiply sequence by non-int of type '%s'",
+              pyl_type_name(vm, b));
+  if (n < 0) n = 0;
+  if ((double)l->size * (double)(n > 0 ? n : 0) > 1.0e8)
+    pyl_error(vm, EXC_OVERFLOW, "sequence repeat too large");
+  uint32_t orig = l->size;
+  for (int64_t r = 1; r < n; r++)       // 逐轮复制原段（items 扩容安全：list_push 管）
+    for (uint32_t i = 0; i < orig; i++) list_push(vm, l, l->items[i]);
+  if (n == 0) l->size = 0;              // 0/负：清空（原位，CPython 同）
+}
+static void inplace_bytearray_iadd(VM& vm, ByteArray* ba, Value b) {
+  if (v_is_byteslike(b)) {              // bytes/bytearray：直拷
+    uint32_t n = v_bl_len(b);
+    const uint8_t* p = v_bl_data(b);
+    bytearray_reserve(vm, ba, ba->size + n);
+    memcpy(ba->data + ba->size, p, n);
+    ba->size += n;
+    return;
+  }
+  pyl_error(vm, EXC_TYPE, "can't concat %s to bytearray", pyl_type_name(vm, b));
+}
+static void inplace_set_ior(VM& vm, Set* s, Value b) {
+  Value it = pyl_getiter(vm, b);
+  uint32_t pi = gc_pin(vm, it);
+  Value v;
+  while (pyl_iternext(vm, it, &v)) set_add(vm, s, v);
+  gc_unpin(vm, pi);
+}
+// 交/差/对称差：物化参数为临时 set 再对本集删留（set_add/dict_del 内部无分配点
+// 之外的操作——临时 set 经 pin 保根）
+static void inplace_set_binop(VM& vm, Set* s, Value b, int mode) {  // 0=& 1=- 2=^
+  Set* o = pyl_new_set(vm, false);
+  uint32_t po = gc_pin(vm, v_ptrv(o));
+  Value it = pyl_getiter(vm, b);
+  uint32_t pi = gc_pin(vm, it);
+  Value v;
+  while (pyl_iternext(vm, it, &v)) set_add(vm, o, v);
+  gc_unpin(vm, pi);
+  if (mode != 2) {
+    for (uint32_t i = 0; i < s->items->esize; i++) {
+      Value k = s->items->entries[i].k;
+      if (k == VAL_UNDEF) continue;
+      bool in = set_has(vm, o, k);
+      bool del = (mode == 0 && !in) || (mode == 1 && in);
+      if (del) dict_del(vm, s->items, k);
+    }
+    gc_unpin(vm, po);
+    return;
+  }
+  // ^（对称差）：基于原态两轮收集（s 独有 / o 独有）→ 清空 → 灌回（原"删后补入"
+  // 会把已删项从 o 拉回——对称差语义错）
+  {
+    List* keep = pyl_new_list(vm);
+    List* add = pyl_new_list(vm);
+    uint32_t pk = gc_pin(vm, v_ptrv(keep));
+    uint32_t pa2 = gc_pin(vm, v_ptrv(add));
+    for (uint32_t i = 0; i < s->items->esize; i++) {
+      Value k = s->items->entries[i].k;
+      if (k != VAL_UNDEF && !set_has(vm, o, k)) list_push(vm, keep, k);
+    }
+    for (uint32_t i = 0; i < o->items->esize; i++) {
+      Value k = o->items->entries[i].k;
+      if (k != VAL_UNDEF) {
+        Value dummy;
+        if (!dict_get(vm, s->items, k, &dummy)) list_push(vm, add, k);
+      }
+    }
+    for (uint32_t i = 0; i < keep->size + add->size; i++) {}   //（占位防空）
+    // 清空原集（快照遍历 dict_del）
+    for (uint32_t i = 0; i < keep->size + add->size + s->items->elive; i++) {}
+    List* snap = pyl_new_list(vm);
+    uint32_t ps = gc_pin(vm, v_ptrv(snap));
+    for (uint32_t i = 0; i < s->items->esize; i++) {
+      Value k = s->items->entries[i].k;
+      if (k != VAL_UNDEF) list_push(vm, snap, k);
+    }
+    for (uint32_t i = 0; i < snap->size; i++) dict_del(vm, s->items, snap->items[i]);
+    gc_unpin(vm, ps);
+    for (uint32_t i = 0; i < keep->size; i++) set_add(vm, s, keep->items[i]);
+    for (uint32_t i = 0; i < add->size; i++) set_add(vm, s, add->items[i]);
+    gc_unpin(vm, pa2);
+    gc_unpin(vm, pk);
+  }
+  gc_unpin(vm, po);
+}
+static void inplace_dict_ior(VM& vm, Dict* d, Value b) {
+  if (v_is_ptr(b) && v_ptr(b)->tt == T_DICT) {   // mapping：逐键覆写
+    Value it = pyl_getiter(vm, b);
+    uint32_t pi = gc_pin(vm, it);
+    Value k;
+    while (pyl_iternext(vm, it, &k)) {
+      Value v;
+      dict_get(vm, (Dict*)v_ptr(b), k, &v);
+      dict_set(vm, d, k, v);
+    }
+    gc_unpin(vm, pi);
+    return;
+  }
+  Value it = pyl_getiter(vm, b);                 // (k, v) 对迭代
+  uint32_t pi = gc_pin(vm, it);
+  Value pair;
+  while (pyl_iternext(vm, it, &pair)) {
+    if (!(v_is_ptr(pair) && v_ptr(pair)->tt == T_TUPLE &&
+          ((Tuple*)v_ptr(pair))->len == 2))
+      pyl_error(vm, EXC_TYPE, "dict update sequence elements must be (key, value) pairs");
+    Tuple* t = (Tuple*)v_ptr(pair);
+    dict_set(vm, d, t->items[0], t->items[1]);
+  }
+  gc_unpin(vm, pi);
+}
+static const char* iop_name(Op op) {
+  switch (op) {
+    case OP_ADD: return "__iadd__"; case OP_SUB: return "__isub__";
+    case OP_MUL: return "__imul__"; case OP_DIV: return "__itruediv__";
+    case OP_IDIV: return "__ifloordiv__"; case OP_MOD: return "__imod__";
+    case OP_POW: return "__ipow__";
+    case OP_BAND: return "__iand__"; case OP_BOR: return "__ior__";
+    case OP_BXOR: return "__ixor__"; case OP_SHL: return "__ilshift__";
+    case OP_SHR: return "__irshift__";
+    default: return nullptr;
+  }
+}
+Value pyl_arith_inplace(VM& vm, Op op, Value a, Value b) {
+  if (v_is_ptr(a)) {
+    GCObject* o = v_ptr(a);
+    switch (op) {
+      case OP_ADD:
+        if (o->tt == T_LIST) { inplace_list_iadd(vm, (List*)o, b); return a; }
+        if (o->tt == T_BYTEARRAY) { inplace_bytearray_iadd(vm, (ByteArray*)o, b); return a; }
+        break;
+      case OP_MUL:
+        if (o->tt == T_LIST) { inplace_list_imul(vm, (List*)o, b); return a; }
+        break;
+      case OP_BOR:
+        if (o->tt == T_SET) { inplace_set_ior(vm, (Set*)o, b); return a; }
+        if (o->tt == T_DICT) { inplace_dict_ior(vm, (Dict*)o, b); return a; }
+        break;
+      case OP_BAND:
+        if (o->tt == T_SET) { inplace_set_binop(vm, (Set*)o, b, 0); return a; }
+        break;
+      case OP_SUB:
+        if (o->tt == T_SET) { inplace_set_binop(vm, (Set*)o, b, 1); return a; }
+        break;
+      case OP_BXOR:
+        if (o->tt == T_SET) { inplace_set_binop(vm, (Set*)o, b, 2); return a; }
+        break;
+      default: break;
+    }
+    if (o->tt == T_INSTANCE) {          // __iXxx__ 优先（CPython 语义：返回值即新绑定）
+      const char* nm = iop_name(op);
+      if (nm) {
+        Value f = type_find_attr(vm, ((Instance*)o)->type, pyl_str_c(vm, nm));
+        if (f != VAL_UNDEF && v_is_ptr(f)) {
+          uint32_t p1 = gc_pin(vm, a);
+          uint32_t p2 = gc_pin(vm, b);
+          uint32_t p3 = gc_pin(vm, f);
+          Value args[2] = {a, b};
+          Value r = pyl_call(vm, f, args, 2);
+          gc_unpin(vm, p3);
+          gc_unpin(vm, p2);
+          gc_unpin(vm, p1);
+          return r;
+        }
+      }
+    }
+  }
+  return pyl_arith(vm, op, a, b);       // 回落：数值/不可变（str/bytes/tuple）重绑
+}
+
 Value pyl_arith(VM& vm, Op op, Value a, Value b) {
   chk_def(vm, a); chk_def(vm, b);
   // "fmt % args"：printf 风格格式化（Python % 运算符）
@@ -824,6 +1012,19 @@ static Value bytes_ctor(VM& vm, bool mut, uint32_t args_base, Value a0, int narg
 static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs) {
   Value a0 = nargs > 0 ? vm.co->stack[args_base] : VAL_NONE;
   switch (t->prim_kind) {
+    case PK_RANGE: {  // range(stop)/range(a,b)/range(a,b,s)（v0.12：Type 构造器
+      // 承接——原 reg_native("range") 后注册覆盖 prim_type，致 isinstance(x, range)
+      // 不可用；偏差详解 #4）
+      int64_t a[3] = {0, 0, 1};
+      if (nargs > 3) pyl_error(vm, EXC_TYPE, "range() takes at most 3 arguments");
+      for (int i = 0; i < nargs; i++) {
+        if (!v_as_int64(vm, vm.co->stack[args_base + i], &a[i]))
+          pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer",
+                    pyl_type_name(vm, vm.co->stack[args_base + i]));
+      }
+      if (nargs == 1) return v_ptrv(pyl_new_range(vm, 0, a[0], 1));
+      return v_ptrv(pyl_new_range(vm, a[0], a[1], nargs >= 3 ? a[2] : 1));
+    }
     case PK_INT: {
       if (nargs == 0) return pyl_int(vm, 0);
       if (v_is_int(a0)) return a0;
@@ -1756,19 +1957,31 @@ enter_loop:;
     }
     VM_CASE(CLOSE) close_upvals_from(vm, base + i_a(inst)); VM_BREAK();
 
-    VM_CASE(ADD) { uint32_t _a = i_a(inst); Value _r = pyl_arith(vm, OP_ADD, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
-    VM_CASE(SUB) { uint32_t _a = i_a(inst); Value _r = pyl_arith(vm, OP_SUB, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
-    VM_CASE(MUL) { uint32_t _a = i_a(inst); Value _r = pyl_arith(vm, OP_MUL, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
-    VM_CASE(DIV) { uint32_t _a = i_a(inst); Value _r = pyl_arith(vm, OP_DIV, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
-    VM_CASE(IDIV) { uint32_t _a = i_a(inst); Value _r = pyl_arith(vm, OP_IDIV, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
-    VM_CASE(MOD) { uint32_t _a = i_a(inst); Value _r = pyl_arith(vm, OP_MOD, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
-    VM_CASE(POW) { uint32_t _a = i_a(inst); Value _r = pyl_arith(vm, OP_POW, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
+    VM_CASE(ADD) { uint32_t _a = i_a(inst); Value _r = i_k(inst) ? pyl_arith_inplace(vm, OP_ADD, base[i_b(inst)], base[i_c(inst)])
+                              : pyl_arith(vm, OP_ADD, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
+    VM_CASE(SUB) { uint32_t _a = i_a(inst); Value _r = i_k(inst) ? pyl_arith_inplace(vm, OP_SUB, base[i_b(inst)], base[i_c(inst)])
+                              : pyl_arith(vm, OP_SUB, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
+    VM_CASE(MUL) { uint32_t _a = i_a(inst); Value _r = i_k(inst) ? pyl_arith_inplace(vm, OP_MUL, base[i_b(inst)], base[i_c(inst)])
+                              : pyl_arith(vm, OP_MUL, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
+    VM_CASE(DIV) { uint32_t _a = i_a(inst); Value _r = i_k(inst) ? pyl_arith_inplace(vm, OP_DIV, base[i_b(inst)], base[i_c(inst)])
+                              : pyl_arith(vm, OP_DIV, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
+    VM_CASE(IDIV) { uint32_t _a = i_a(inst); Value _r = i_k(inst) ? pyl_arith_inplace(vm, OP_IDIV, base[i_b(inst)], base[i_c(inst)])
+                              : pyl_arith(vm, OP_IDIV, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
+    VM_CASE(MOD) { uint32_t _a = i_a(inst); Value _r = i_k(inst) ? pyl_arith_inplace(vm, OP_MOD, base[i_b(inst)], base[i_c(inst)])
+                              : pyl_arith(vm, OP_MOD, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
+    VM_CASE(POW) { uint32_t _a = i_a(inst); Value _r = i_k(inst) ? pyl_arith_inplace(vm, OP_POW, base[i_b(inst)], base[i_c(inst)])
+                              : pyl_arith(vm, OP_POW, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
     VM_CASE(NEG) { uint32_t _a = i_a(inst); Value _r = pyl_unary(vm, OP_NEG, base[i_b(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
-    VM_CASE(BAND) { uint32_t _a = i_a(inst); Value _r = pyl_arith(vm, OP_BAND, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
-    VM_CASE(BOR) { uint32_t _a = i_a(inst); Value _r = pyl_arith(vm, OP_BOR, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
-    VM_CASE(BXOR) { uint32_t _a = i_a(inst); Value _r = pyl_arith(vm, OP_BXOR, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
-    VM_CASE(SHL) { uint32_t _a = i_a(inst); Value _r = pyl_arith(vm, OP_SHL, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
-    VM_CASE(SHR) { uint32_t _a = i_a(inst); Value _r = pyl_arith(vm, OP_SHR, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
+    VM_CASE(BAND) { uint32_t _a = i_a(inst); Value _r = i_k(inst) ? pyl_arith_inplace(vm, OP_BAND, base[i_b(inst)], base[i_c(inst)])
+                              : pyl_arith(vm, OP_BAND, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
+    VM_CASE(BOR) { uint32_t _a = i_a(inst); Value _r = i_k(inst) ? pyl_arith_inplace(vm, OP_BOR, base[i_b(inst)], base[i_c(inst)])
+                              : pyl_arith(vm, OP_BOR, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
+    VM_CASE(BXOR) { uint32_t _a = i_a(inst); Value _r = i_k(inst) ? pyl_arith_inplace(vm, OP_BXOR, base[i_b(inst)], base[i_c(inst)])
+                              : pyl_arith(vm, OP_BXOR, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
+    VM_CASE(SHL) { uint32_t _a = i_a(inst); Value _r = i_k(inst) ? pyl_arith_inplace(vm, OP_SHL, base[i_b(inst)], base[i_c(inst)])
+                              : pyl_arith(vm, OP_SHL, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
+    VM_CASE(SHR) { uint32_t _a = i_a(inst); Value _r = i_k(inst) ? pyl_arith_inplace(vm, OP_SHR, base[i_b(inst)], base[i_c(inst)])
+                              : pyl_arith(vm, OP_SHR, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
     VM_CASE(BNOT) { uint32_t _a = i_a(inst); Value _r = pyl_unary(vm, OP_BNOT, base[i_b(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
     VM_CASE(NOT) R(i_a(inst)) = pyl_truthy(vm, R(i_b(inst))) ? VAL_FALSE : VAL_TRUE; VM_BREAK();
     VM_CASE(ISNONE) R(i_a(inst)) = R(i_b(inst)) == VAL_NONE ? VAL_TRUE : VAL_FALSE; VM_BREAK();

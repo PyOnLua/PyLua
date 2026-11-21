@@ -1,0 +1,111 @@
+# 277_yieldfrom — yield from 全语义（v0.12 重写：send 透传/return 值捕获/
+# throw·close 注入透传/普通 iterable 壳/嵌套委托链）
+# .out 为 pylua 手冻（非 CPython 生成）：差异仅 3 处——pylua 公开 send 耗尽
+# **返回 return 值不抛 StopIteration**（v0.8 await 三态协议公开面，独立差异记档
+# 已知问题；case1/3/4 的 except StopIteration 分支在 pylua 下不触发即固化此行为）
+def inner():
+    got = []
+    for i in range(3):
+        v = (yield i)
+        got.append(v)
+    return ('inner-done', got)
+
+# 1) 逐项产出 + send 透传 + return 值捕获
+def outer():
+    r = yield from inner()
+    return r
+
+g = outer()
+print([g.send(None), g.send('a'), g.send('b')])
+try:
+    g.send('c')
+except StopIteration as e:
+    print('ret:', e.value)
+
+# 2) for 消费（send 恒 None）+ 返回值
+def consume():
+    total = 0
+    r = yield from inner()
+    print('consumed ret:', r)
+    return total
+print(list(consume()))
+
+# 3) 嵌套委托链（三层）send 直达最内层
+def mid():
+    got = []
+    x = yield from inner()
+    return ('mid', x)
+def top():
+    r = yield from mid()
+    return ('top', r)
+t = top()
+vals = []
+ret = None
+try:
+    vals.append(t.send(None))
+    for w in ('p', 'q', 'r'):
+        vals.append(t.send(w))
+except StopIteration as e:
+    ret = e.value
+print('chain ret:', ret)
+print('chain vals:', vals)
+
+# 4) yield from 普通序列（壳）：表达式值 None
+def from_list():
+    r = yield from [10, 20]
+    return r
+fl = from_list()
+print('list items:', fl.send(None), fl.send(None))
+try:
+    fl.send(None)
+except StopIteration as e:
+    print('list ret:', e.value)
+
+# 5) 子生成器异常穿透
+def boom():
+    yield 1
+    raise ValueError('inner-boom')
+def outer_boom():
+    try:
+        yield from boom()
+    except ValueError as e:
+        print('caught inner:', e)
+        yield 'after'
+print(list(outer_boom()))
+
+# 6) throw 注入透传到子生成器
+def shielded():
+    try:
+        yield 1
+        yield 2
+    except ValueError as e:
+        print('sub got throw:', e)
+        yield 'recovered'
+def outer_th():
+    yield from shielded()
+    yield 'tail'
+ot = outer_th()
+print(ot.send(None))
+print(ot.throw(ValueError('injected')))
+print(list(ot))
+
+# 7) close 透传（GeneratorExit 进子生成器 finally）
+ran = []
+def with_fin():
+    try:
+        yield 1
+        yield 2
+    finally:
+        ran.append('fin')
+def outer_close():
+    yield from with_fin()
+oc = outer_close()
+print(oc.send(None))
+oc.close()
+print('finally ran:', ran)
+
+# 8) yield from 生成器表达式/字符串
+def from_str():
+    r = yield from 'ab'
+    return r
+print(list(from_str()))

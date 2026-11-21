@@ -25,6 +25,7 @@ struct LoopCtx {
 struct FinallyCtx {
   Node* body = nullptr;   // finally 块（内联副本）
   int with_local = -1;    // with：管理器所在隐藏局部寄存器（exit 调用）
+  bool with_async = false;  // async with：exit 调用 __aexit__ + await（v0.12）
 };
 
 // 寄存器水位：v 当前值，peak 历史高点（maxstack 依据——语句间复位不丢失高点）
@@ -651,42 +652,43 @@ struct Codegen {
       case NK_Yield: {
         fs->flags |= PF_GENERATOR;
         if (e->op == 2) {  // await X（v0.8 专用脱糖——不复用 yield-from 的偏差路径）
-          // it = __await_iter(X); v = None
-          // head: r = it.send(v)
-          // post: a = __co_alive(it) → JMPF a → done（r = return 值）
-          //       v = (yield r)          // send 透传：挂起点收到的值转投子协程
-          //       JMP head
-          // done: 表达式值 = r
-          // handler（v0.12 注入异常透传）：__wakeup 对本协程 YIELD 点 throw 的
-          // 异常（如 TaskGroup 内 await 失败任务）原直接命中外层 handler——嵌套
-          // 子协程永不感知（其 await 点的 try 形同虚设）。包内层 TryBlock
-          // [head, 末 JMP head]：注入时子协程仍活 → it.throw(exc) 转投（异常落于
-          // 子协程自身 await 点，沿链逐层透传）；已死 → RERAISE 原样上抛
-          //（send 自然抛出的异常：子协程已终结 → 同走 RERAISE，行为与旧版一致）
+          int dst = fs->reg();
+          int src = exp(fs, e->a);
+          if (err.msg.size()) return 0;
+          return gen_await_to(fs, dst, src);
+        }
+
+        if (e->op == 1) {  // yield from X（v0.12 重写，偏差详解 #3）：await 脱糖同型——
+          // it = __yf_iter(X)（生成器/带 send 对象原样，普通 iterable 壳归一）；
+          // 循环 r = it.send(v) + __co_alive 三态：活 → v = (yield r)（send 透传：
+          // 外层 send 值经 v 转投子生成器）；死 → 表达式值 = r（return 值捕获）。
+          // TryBlock handler：外层 throw/close 注入时子生成器仍活 → it.throw(exc)
+          // 转投（嵌套委托链逐层透传）；已死 → RERAISE。原"循环逐项 yield + RESUMEVAL
+          // 丢弃 + 恒 None"形态（send 不透传/返回值不捕获两偏差）就此废除。
           int dst = fs->reg();
           int src = exp(fs, e->a);
           if (err.msg.size()) return 0;
           int it = fs->reg();
-          fs->emit(mk_iABx(OP_GETGLOBAL, it, fs->kstr(fs->intern_c("__await_iter"))));
+          fs->emit(mk_iABx(OP_GETGLOBAL, it, fs->kstr(fs->intern_c("__yf_iter"))));
           fs->emit(mk_iABC(OP_MOVE, it + 1, src, 0));
           fs->emit(mk_iABC(OP_CALL, it, 2, 0));
           int v = fs->reg();
           fs->emit(mk_iABC(OP_LOADNIL, v, 0, 0));
           int r = fs->reg();
           int a = fs->reg();
-          int depth = a + 1;  // 异常槽：[depth, maxstack) 全为本表达式死临时（it 低于 depth 存活）
+          int depth = a + 1;  // 异常槽：[depth, maxstack) 全为本表达式死临时
           fs->nregs = depth + 1;
           uint32_t head = fs->here();
           fs->emit(mk_iABC(OP_GETFIELD, r, it, fs->kstr(fs->intern_c("send"))));
-          fs->emit(mk_iABC(OP_MOVE, r + 1, v, 0));  // Bound 方法：self 已绑，唯一实参 = v
-          fs->emit(mk_iABC(OP_CALL, r, 2, 0));  // 异常照常穿透（含子协程死亡后的 throw 路径）
+          fs->emit(mk_iABC(OP_MOVE, r + 1, v, 0));  // Bound 方法：唯一实参 = v（首轮 None）
+          fs->emit(mk_iABC(OP_CALL, r, 2, 0));      // 子生成器异常照常穿透
           uint32_t post = fs->here();
           fs->emit(mk_iABx(OP_GETGLOBAL, a, fs->kstr(fs->intern_c("__co_alive"))));
           fs->emit(mk_iABC(OP_MOVE, a + 1, it, 0));
           fs->emit(mk_iABC(OP_CALL, a, 2, 0));
           uint32_t jdone = fs->emit(mk_iAsBx(OP_JMPF, a, 0));
-          fs->emit(mk_iABC(OP_YIELD, r, 0, 0));      // 挂起值上浮（Future / 嵌套链）
-          fs->emit(mk_iABC(OP_RESUMEVAL, v, 0, 0));  // loop send 回的结果 → 转投子协程
+          fs->emit(mk_iABC(OP_YIELD, r, 0, 0));      // 逐项产出（挂起值上浮）
+          fs->emit(mk_iABC(OP_RESUMEVAL, v, 0, 0));  // 外层 send 值 → 转投子生成器
           fs->emit(mk_iJ(OP_JMP, (int32_t)(head - fs->here() - 1)));
           uint32_t end = fs->here();
           // ---- 注入异常 handler ----（临时槽用 v/r/a——均低于 depth，不得触碰异常槽）
@@ -694,36 +696,18 @@ struct Codegen {
           fs->emit(mk_iABx(OP_GETGLOBAL, v, fs->kstr(fs->intern_c("__co_alive"))));
           fs->emit(mk_iABC(OP_MOVE, v + 1, it, 0));
           fs->emit(mk_iABC(OP_CALL, v, 2, 0));
-          uint32_t jdead = fs->emit(mk_iAsBx(OP_JMPF, v, 0));  // 子协程已死 → 原样上抛
+          uint32_t jdead = fs->emit(mk_iAsBx(OP_JMPF, v, 0));  // 子生成器已死 → 原样上抛
           fs->emit(mk_iABC(OP_GETFIELD, r, it, fs->kstr(fs->intern_c("throw"))));
           fs->emit(mk_iABC(OP_MOVE, r + 1, depth, 0));
-          fs->emit(mk_iABC(OP_CALL, r, 2, 0));  // r = it.throw(exc)；其自身异常穿透至外层
-          fs->emit(mk_iJ(OP_JMP, (int32_t)(post - fs->here() - 1)));  // 复用三态后处理
+          fs->emit(mk_iABC(OP_CALL, r, 2, 0));  // r = it.throw(exc)；捕获后继续 → 复用三态
+          fs->emit(mk_iJ(OP_JMP, (int32_t)(post - fs->here() - 1)));
           uint32_t hdead = fs->here();
           fs->code[jdead] = mk_iAsBx(OP_JMPF, v, (int32_t)(hdead - jdead - 1));
           fs->emit(mk_iABC(OP_RERAISE, depth, 0, 0));
-                    fs->tryb.push_back({head, end, handler, (uint8_t)depth});
+          fs->tryb.push_back({head, end, handler, (uint8_t)depth});
           fs->code[jdone] = mk_iAsBx(OP_JMPF, a, (int32_t)(fs->here() - jdone - 1));
-          fs->emit(mk_iABC(OP_MOVE, dst, r, 0));     // await 值 = 子协程 return 值
+          fs->emit(mk_iABC(OP_MOVE, dst, r, 0));     // yield from 值 = 子生成器 return 值
           fs->nregs = depth + 1;
-          return dst;
-        }
-        if (e->op == 1) {  // yield from X：脱糖为 取迭代器→循环逐项 yield
-          int dst = fs->reg();
-          int src = exp(fs, e->a);
-          if (err.msg.size()) return 0;
-          int it = fs->reg();
-          int val = fs->reg();
-          fs->emit(mk_iABC(OP_GETITER, it, src, 0));
-          uint32_t head = fs->here();
-          fs->emit(mk_iABC(OP_FORITER, it, val, 0));
-          uint32_t jexit = fs->emit(mk_iJ(OP_JMP, 0));
-          fs->emit(mk_iABC(OP_YIELD, val, 0, 0));
-          fs->emit(mk_iABC(OP_RESUMEVAL, val, 0, 0));  // send 值不透传（v1 偏差）
-          fs->emit(mk_iJ(OP_JMP, (int32_t)(head - fs->here() - 1)));
-          fs->code[jexit] = mk_iJ(OP_JMP, (int32_t)(fs->here() - jexit - 1));
-          fs->emit(mk_iABC(OP_LOADNIL, dst, 0, 0));  // 表达式值 = None（子生成器返回值不捕获）
-          fs->nregs = val + 1;
           return dst;
         }
         int dst = fs->reg();
@@ -1628,17 +1612,101 @@ struct Codegen {
         }
       }
       if (fc.with_local >= 0) {
-        // mgr.__exit__(None, None, None)：GETFIELD 已绑定 self，三 None 参数
+        // mgr.__exit__(None, None, None)：GETFIELD 已绑定 self，三 None 参数；
+        // async with → __aexit__ + await（break/continue/return 内联链同样 await 化）
         int f = fs->reg();
-        fs->emit(mk_iABC(OP_GETFIELD, f, fc.with_local, fs->kstr(fs->intern_c("__exit__"))));
+        fs->emit(mk_iABC(OP_GETFIELD, f, fc.with_local,
+                         fs->kstr(fs->intern_c(fc.with_async ? "__aexit__" : "__exit__"))));
         fs->emit(mk_iABC(OP_LOADNIL, f + 1, 0, 0));
         fs->emit(mk_iABC(OP_LOADNIL, f + 2, 0, 0));
         fs->emit(mk_iABC(OP_LOADNIL, f + 3, 0, 0));
         fs->emit(mk_iABC(OP_CALL, f, 4, 0));
+        if (fc.with_async) {
+          int ad = fs->reg();
+          f = gen_await_to(fs, ad, f);   // await 结果即抑制判定（真值链路不变）
+        }
         fs->nregs = f;
       }
     }
     --inline_depth;
+  }
+
+  // 正常路径/本层收尾：只发射链尾本项（v0.12 修存量双发——原全链发射把外层
+  // with 的 exit(None)/外层 finally 提前裹挟调用：内层轮末即调外层 exit，外层
+  // 自身收尾再调一次 = 双发且时序错乱（CPython 应 enter..enter,fin,exit 分层
+  // 各一次）。跳转路径（return/break/continue 经 emit_finally_chain 全链）不受
+  // 影响——退出所有层才需要全链
+  void emit_finally_last(FnState* fs) {
+    if (fs->finallies.empty()) return;
+    FinallyCtx& fc = fs->finallies.back();
+    if (fc.body) {
+      for (Node* s : fc.body->kids) {
+        stmt(fs, s);
+        if (err.msg.size()) return;
+      }
+    }
+    if (fc.with_local >= 0) {
+      int f = fs->reg();
+      fs->emit(mk_iABC(OP_GETFIELD, f, fc.with_local,
+                       fs->kstr(fs->intern_c(fc.with_async ? "__aexit__" : "__exit__"))));
+      fs->emit(mk_iABC(OP_LOADNIL, f + 1, 0, 0));
+      fs->emit(mk_iABC(OP_LOADNIL, f + 2, 0, 0));
+      fs->emit(mk_iABC(OP_LOADNIL, f + 3, 0, 0));
+      fs->emit(mk_iABC(OP_CALL, f, 4, 0));
+      if (fc.with_async) {
+        int ad = fs->reg();
+        f = gen_await_to(fs, ad, f);
+      }
+      fs->nregs = f;
+    }
+  }
+
+  // gen_await_to(fs, dst, src)：await 脱糖（寄存器序列见 NK_Yield op==2 原注释）。
+  // v0.12 抽参：async with（__aenter__/__aexit__ 后 await）与 async for
+  //（__anext__ 后 await）复用同一序列——注入异常透传 TryBlock 语义一致。
+  int gen_await_to(FnState* fs, int dst, int src) {
+    fs->flags |= PF_GENERATOR;   // async 语句出现即生成器化（await 宽松口径同）
+    int it = fs->reg();
+    fs->emit(mk_iABx(OP_GETGLOBAL, it, fs->kstr(fs->intern_c("__await_iter"))));
+    fs->emit(mk_iABC(OP_MOVE, it + 1, src, 0));
+    fs->emit(mk_iABC(OP_CALL, it, 2, 0));
+    int v = fs->reg();
+    fs->emit(mk_iABC(OP_LOADNIL, v, 0, 0));
+    int r = fs->reg();
+    int a = fs->reg();
+    int depth = a + 1;  // 异常槽：[depth, maxstack) 全为本表达式死临时（it 低于 depth 存活）
+    fs->nregs = depth + 1;
+    uint32_t head = fs->here();
+    fs->emit(mk_iABC(OP_GETFIELD, r, it, fs->kstr(fs->intern_c("send"))));
+    fs->emit(mk_iABC(OP_MOVE, r + 1, v, 0));  // Bound 方法：self 已绑，唯一实参 = v
+    fs->emit(mk_iABC(OP_CALL, r, 2, 0));  // 异常照常穿透（含子协程死亡后的 throw 路径）
+    uint32_t post = fs->here();
+    fs->emit(mk_iABx(OP_GETGLOBAL, a, fs->kstr(fs->intern_c("__co_alive"))));
+    fs->emit(mk_iABC(OP_MOVE, a + 1, it, 0));
+    fs->emit(mk_iABC(OP_CALL, a, 2, 0));
+    uint32_t jdone = fs->emit(mk_iAsBx(OP_JMPF, a, 0));
+    fs->emit(mk_iABC(OP_YIELD, r, 0, 0));      // 挂起值上浮（Future / 嵌套链）
+    fs->emit(mk_iABC(OP_RESUMEVAL, v, 0, 0));  // loop send 回的结果 → 转投子协程
+    fs->emit(mk_iJ(OP_JMP, (int32_t)(head - fs->here() - 1)));
+    uint32_t end = fs->here();
+    // ---- 注入异常 handler ----（临时槽用 v/r/a——均低于 depth，不得触碰异常槽）
+    uint32_t handler = fs->here();
+    fs->emit(mk_iABx(OP_GETGLOBAL, v, fs->kstr(fs->intern_c("__co_alive"))));
+    fs->emit(mk_iABC(OP_MOVE, v + 1, it, 0));
+    fs->emit(mk_iABC(OP_CALL, v, 2, 0));
+    uint32_t jdead = fs->emit(mk_iAsBx(OP_JMPF, v, 0));  // 子协程已死 → 原样上抛
+    fs->emit(mk_iABC(OP_GETFIELD, r, it, fs->kstr(fs->intern_c("throw"))));
+    fs->emit(mk_iABC(OP_MOVE, r + 1, depth, 0));
+    fs->emit(mk_iABC(OP_CALL, r, 2, 0));  // r = it.throw(exc)；其自身异常穿透至外层
+    fs->emit(mk_iJ(OP_JMP, (int32_t)(post - fs->here() - 1)));  // 复用三态后处理
+    uint32_t hdead = fs->here();
+    fs->code[jdead] = mk_iAsBx(OP_JMPF, v, (int32_t)(hdead - jdead - 1));
+    fs->emit(mk_iABC(OP_RERAISE, depth, 0, 0));
+    fs->tryb.push_back({head, end, handler, (uint8_t)depth});
+    fs->code[jdone] = mk_iAsBx(OP_JMPF, a, (int32_t)(fs->here() - jdone - 1));
+    fs->emit(mk_iABC(OP_MOVE, dst, r, 0));     // await 值 = 子协程 return 值
+    fs->nregs = depth + 1;
+    return dst;
   }
 
   // ============ 语句 ============
@@ -1729,6 +1797,68 @@ struct Codegen {
         return;
       }
       case NK_For: {
+        if (n->async_stmt) {  // async for（v0.12）：__aiter__/__anext__ + await 脱糖
+          // it = obj.__aiter__()（同步调用，3.10 语义）；head: val = await it.__anext__()
+          // StopAsyncIteration → 耗尽出口（外层 tryb handler 经 __exc_match__ 判型，
+          // 其余异常 RERAISE 上抛）；await 内层透传 handler 的 RERAISE 由本层接管。
+          // adep 水位 = max(val+1, locals)：body 局部经预扫描已在 locals；head 序列
+          // await 内部寄存器在抛点（send 抛出时）已死——同 for 水位纪律
+          int src = exp(fs, n->b);
+          if (err.msg.size()) return;
+          int it = fs->reg();
+          fs->emit(mk_iABC(OP_GETFIELD, it, src, fs->kstr(fs->intern_c("__aiter__"))));
+          fs->emit(mk_iABC(OP_CALL, it, 1, 0));
+          int val = fs->reg();
+          uint8_t adep = (uint8_t)(val + 1 > (int)fs->locals.size() ? val + 1
+                                                                    : fs->locals.size());
+          uint32_t head = fs->here();
+          int f = fs->reg();
+          fs->emit(mk_iABC(OP_GETFIELD, f, it, fs->kstr(fs->intern_c("__anext__"))));
+          fs->emit(mk_iABC(OP_CALL, f, 1, 0));
+          int ad = fs->reg();
+          f = gen_await_to(fs, ad, f);
+          fs->emit(mk_iABC(OP_MOVE, val, f, 0));
+          store_target(fs, n->a, val);
+          if (err.msg.size()) return;
+          fs->nregs = adep + 1;  // 保护异常槽：body 临时自 adep+1 起
+          fs->loops.push_back({head, {}});
+          for (Node* s : n->kids) {
+            stmt(fs, s);
+            if (err.msg.size()) return;
+            fs->nregs = adep + 1;
+          }
+          fs->emit(mk_iJ(OP_JMP, (int32_t)(head - fs->here() - 1)));
+          uint32_t end = fs->here();
+          uint32_t jexit = fs->emit(mk_iJ(OP_JMP, 0));  // 占位（正常路径恒走异常出口）
+          uint32_t handler = fs->here();
+          {
+            int m = fs->reg();
+            fs->emit(mk_iABx(OP_GETGLOBAL, m, fs->kstr(fs->intern_c("__exc_match__"))));
+            // __exc_match__(cls_or_tuple, exc)：类在前、异常在后（except 匹配同序）
+            fs->emit(mk_iABx(OP_GETGLOBAL, m + 1,
+                             fs->kstr(fs->intern_c("StopAsyncIteration"))));
+            fs->emit(mk_iABC(OP_MOVE, m + 2, adep, 0));
+            fs->emit(mk_iABC(OP_CALL, m, 3, 0));
+            uint32_t jdone2 = fs->emit(mk_iAsBx(OP_JMPT, m, 0));  // 匹配 → 耗尽
+            fs->emit(mk_iABC(OP_RERAISE, adep, 0, 0));
+            fs->code[jdone2] = mk_iAsBx(OP_JMPT, m,
+                                        (int32_t)(fs->here() - jdone2 - 1));
+            fs->nregs = m + 1;
+          }
+          fs->tryb.push_back({head, end, handler, adep});
+          fs->code[jexit] = mk_iJ(OP_JMP, (int32_t)(fs->here() - jexit - 1));
+          if (n->c) {
+            for (Node* s : n->c->kids) {
+              stmt(fs, s);
+              if (err.msg.size()) return;
+              fs->nregs = adep + 1;
+            }
+          }
+          patch_breaks(fs);
+          fs->loops.pop_back();
+          fs->nregs = base_nregs;
+          return;
+        }
         int src = exp(fs, n->b);
         if (err.msg.size()) return;
         int it = fs->reg();
@@ -2015,7 +2145,7 @@ struct Codegen {
       }
       int rhs = exp(fs, n->b);
       if (err.msg.size()) return;
-      fs->emit(mk_iABC(pop_to_op(n->op), cur, cur, rhs));
+      fs->emit(mk_iABCk(pop_to_op(n->op), cur, cur, rhs));  // k=1：原位（v0.12 #2）
       store_name(fs, t, cur);
       fs->nregs = cur + 1;
       return;
@@ -2027,7 +2157,7 @@ struct Codegen {
       fs->emit(mk_iABC(OP_GETFIELD, cur, obj, fs->kstr(t->str)));
       int rhs = exp(fs, n->b);
       if (err.msg.size()) return;
-      fs->emit(mk_iABC(pop_to_op(n->op), cur, cur, rhs));
+      fs->emit(mk_iABCk(pop_to_op(n->op), cur, cur, rhs));  // k=1：原位（v0.12 #2）
       fs->emit(mk_iABC(OP_SETFIELD, cur, obj, fs->kstr(t->str)));
       fs->nregs = obj + 1;
       return;
@@ -2041,7 +2171,7 @@ struct Codegen {
       fs->emit(mk_iABC(OP_GETTABLE, cur, obj, key));
       int rhs = exp(fs, n->b);
       if (err.msg.size()) return;
-      fs->emit(mk_iABC(pop_to_op(n->op), cur, cur, rhs));
+      fs->emit(mk_iABCk(pop_to_op(n->op), cur, cur, rhs));  // k=1：原位（v0.12 #2）
       fs->emit(mk_iABC(OP_SETTABLE, obj, key, cur));
       fs->nregs = obj + 1;
       return;
@@ -2330,7 +2460,7 @@ struct Codegen {
         fs->nregs = depth + 1;
       }
       if (has_finally) {
-        emit_finally_chain(fs);
+        emit_finally_last(fs);   // v0.12：只发本 try 的 finally（外层项不被裹挟）
         if (err.msg.size()) return;
         fs->nregs = depth + 1;
       }
@@ -2344,7 +2474,8 @@ struct Codegen {
     }
     // 无匹配：finally 后重抛（try/finally 无 except 时同样必须重抛）
     if (has_finally) {
-      emit_finally_chain(fs);
+      emit_finally_last(fs);     // v0.12：只发本 try 的 finally；外层 with 的异常
+                                 // exit 由外层自身 handler 分层负责（CPython 同构）
       if (err.msg.size()) return;
       fs->nregs = depth + 1;
     }
@@ -2359,7 +2490,7 @@ struct Codegen {
       }
     }
     if (has_finally) {
-      emit_finally_chain(fs);  // 正常路径 finally 副本
+      emit_finally_last(fs);    // v0.12：正常路径只发本 try 的 finally 副本
       if (err.msg.size()) return;
       fs->finallies.pop_back();
       flush_deferred_breaks(fs);  // break 落点越过本 try
@@ -2373,10 +2504,10 @@ struct Codegen {
   // ① 后续 __enter__ 失败时已入管理器以异常调用 __exit__；
   // ② 内层管理器抑制异常后，外层以 exit(None) 收尾（非透传异常）。
   void gen_with(FnState* fs, Node* n) {
-    with_item(fs, n, 0);
+    with_item(fs, n, 0, n->async_stmt);
   }
 
-  void with_item(FnState* fs, Node* n, size_t idx) {
+  void with_item(FnState* fs, Node* n, size_t idx, bool is_async) {
     Node* item = n->kids[idx];
     int mgr = exp(fs, item->a);
     if (err.msg.size()) return;
@@ -2388,12 +2519,17 @@ struct Codegen {
     fs->emit(mk_iABC(OP_MOVE, wl, mgr, 0));
     // finally 上下文先压栈再编译 body：break/continue/return 内联 exit(None)
     // （此前压栈晚于 body，体内控制流跳转时链为空 → __exit__ 从不被调用）
-    fs->finallies.push_back({nullptr, wl});
+    fs->finallies.push_back({nullptr, wl, is_async});
     fs->try_depth++;  // v0.12 TCO：with 体同 try 排除尾调用
-    // val = mgr.__enter__()：GETFIELD 绑定 self，无参调用
+    // val = mgr.__enter__()：GETFIELD 绑定 self，无参调用；async → __aenter__ + await
     int f = fs->reg();
-    fs->emit(mk_iABC(OP_GETFIELD, f, wl, fs->kstr(fs->intern_c("__enter__"))));
+    fs->emit(mk_iABC(OP_GETFIELD, f, wl,
+                     fs->kstr(fs->intern_c(is_async ? "__aenter__" : "__enter__"))));
     fs->emit(mk_iABC(OP_CALL, f, 1, 0));
+    if (is_async) {
+      int ad = fs->reg();
+      f = gen_await_to(fs, ad, f);
+    }
     if (item->str) {
       Node nm{};
       nm.kind = NK_Name;
@@ -2411,7 +2547,7 @@ struct Codegen {
     fs->tryb.push_back({fs->here(), 0, 0, depth});
     size_t tb_idx = fs->tryb.size() - 1;
     if (idx + 1 < n->kids.size()) {
-      with_item(fs, n, idx + 1);
+      with_item(fs, n, idx + 1, is_async);
       if (err.msg.size()) return;
     } else {
       for (Node* s : n->c->kids) {
@@ -2430,7 +2566,8 @@ struct Codegen {
     fs->nregs = sup + 1;
     {
       int f2 = fs->reg();
-      fs->emit(mk_iABC(OP_GETFIELD, f2, wl, fs->kstr(fs->intern_c("__exit__"))));
+      fs->emit(mk_iABC(OP_GETFIELD, f2, wl,
+                       fs->kstr(fs->intern_c(is_async ? "__aexit__" : "__exit__"))));
       // exc_type = type(exc)（经 builtin type() 取类型对象）
       int t = fs->reg();
       fs->emit(mk_iABx(OP_GETGLOBAL, t, fs->kstr(fs->intern_c("type"))));
@@ -2440,6 +2577,10 @@ struct Codegen {
       fs->emit(mk_iABC(OP_MOVE, f2 + 2, depth, 0));   // exc_val
       fs->emit(mk_iABC(OP_LOADNIL, f2 + 3, 0, 0));    // traceback（未实现，恒 None）
       fs->emit(mk_iABC(OP_CALL, f2, 4, 0));
+      if (is_async) {              // 抑制判定 = await __aexit__(...) 的结果
+        int ad2 = fs->reg();
+        f2 = gen_await_to(fs, ad2, f2);
+      }
       uint32_t j_sup = fs->emit(mk_iAsBx(OP_JMPF, f2, 0));
       fs->emit(mk_iABC(OP_LOADTRUE, sup, 0, 0));
       fs->code[j_sup] = mk_iAsBx(OP_JMPF, f2, (int32_t)(fs->here() - j_sup - 1));
@@ -2449,8 +2590,9 @@ struct Codegen {
     uint32_t j_ok = fs->emit(mk_iAsBx(OP_JMPT, sup, 0));  // 抑制 → 跳过重抛与正常 exit
     fs->emit(mk_iABC(OP_RERAISE, depth, 0, 0));           // 不抑制 → 原异常上抛
     fs->code[j_after] = mk_iJ(OP_JMP, (int32_t)(fs->here() - j_after - 1));
-    // 正常路径 exit(None)：本管理器的 finally 项已压栈 → 链式发射
-    emit_finally_chain(fs);
+    // 正常路径 exit(None)：只发本管理器项（v0.12 修双发；全链版错把外层管理器
+    // exit 提前裹挟——同步/async 同病，281 撞见后根治）
+    emit_finally_last(fs);
     if (err.msg.size()) return;
     fs->finallies.pop_back();
     fs->try_depth--;  // v0.12 TCO

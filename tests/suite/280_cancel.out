@@ -1,0 +1,14 @@
+cancel ret: True
+caught cancel; task cancelled: True
+ran: ['fin']
+wait_for timeout ok
+wait_for fast: fast
+outer cancelled ok
+inner alive after shield cancel: True
+inner cancelled now
+inner log: ['inner-cancelled']
+group exc: ExceptionGroup | n = 1 | first: ValueError boom-4
+log4: []
+stubborn result: survived | cancelled: False
+race: cancelled (set intercepted)
+CANCEL SUITE OK

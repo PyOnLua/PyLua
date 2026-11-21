@@ -1,0 +1,15 @@
+[0, 1, 2]
+consumed ret: ('inner-done', [None, None, None])
+[0, 1, 2]
+chain ret: None
+chain vals: [0, 1, 2, ('top', ('mid', ('inner-done', ['p', 'q', 'r'])))]
+list items: 10 20
+caught inner: inner-boom
+[1, 'after']
+1
+sub got throw: injected
+recovered
+['tail']
+1
+finally ran: ['fin']
+['a', 'b']
