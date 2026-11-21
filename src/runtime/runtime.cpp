@@ -1395,6 +1395,8 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->prim_types[PK_BYTEARRAY] = new_prim_type(*vm, "bytearray", PK_BYTEARRAY);
   vm->prim_types[PK_CHANNEL] = new_prim_type(*vm, "Channel", PK_CHANNEL);      // threads（v0.10）
   vm->prim_types[PK_THREAD] = new_prim_type(*vm, "Thread", PK_THREAD);
+  vm->prim_types[PK_PLUGIN] = new_prim_type(*vm, "plugin", PK_PLUGIN);         // loadlib（v0.12）
+                                                                        //（repr/报错另有钩子 type_name——type(c) 为通用名，已知 quirk 记档）
   vm->frozenset_type = new_prim_type(*vm, "frozenset", PK_SET);
   // bool <: int
   vm->prim_types[PK_BOOL] = new_prim_type_with_base(*vm, "bool", PK_BOOL, vm->prim_types[PK_INT]);
@@ -1454,6 +1456,7 @@ void vm_bootstrap(VM& vm) {
   rt_register_methods(vm);
   rt_register_stdlib(vm);
   rt_register_import(vm);
+  rt_register_loadlib(vm);   // loadlib 内建（v0.12 二进制扩展库）
   rt_run_prelude(vm);       // 异常类层级（re.error 的基类在此建立）
   rt_register_re(vm);       // re 模块
   rt_run_script_modules(vm);

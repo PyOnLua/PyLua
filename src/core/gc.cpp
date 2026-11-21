@@ -1084,6 +1084,15 @@ static void gc_free_thread(VM&, GCObject* o) {
   pyl_thread_unref(((ThreadH*)o)->tid);
 }
 
+// T_PLUGIN（loadlib，v0.12）：句柄式——trav 无子引用（self 禁持脚本值——契约，
+// 见 host/pylua_ext.h）；free 钩子在 sweep 期调用，只许释放插件自身 C 资源、
+// 禁碰 VM（与 gc_free_regex 的 prog delete 同纪律）
+static void gc_trav_plugin(VM&, GCObject*) {}
+static void gc_free_plugin(VM&, GCObject* o) {
+  PluginObj* po = (PluginObj*)o;
+  if (po->hooks && po->hooks->free) po->hooks->free(po->self);
+}
+
 // ---- weakref（v0.12）----
 // 弱语义本体：referent 不追（trav 缺席即不保活——本类型 traverse 只标 callback）
 static void gc_trav_weakref(VM& vm, GCObject* o) {
@@ -1255,6 +1264,7 @@ static void gc_register_builtins() {
   gc_register_type(T_CHANNEL,   "channel",   gc_trav_none, gc_free_channel);  // 句柄式：实体在 native 注册表
   gc_register_type(T_THREAD,    "thread",    gc_trav_none, gc_free_thread);
   gc_register_type(T_WEAKREF,   "weakref",   gc_trav_weakref, gc_free_weakref);  // v0.12
+  gc_register_type(T_PLUGIN,    "plugin",    gc_trav_plugin, gc_free_plugin);   // loadlib v0.12：句柄式
 }
 
 static void gc_ensure_registry() {

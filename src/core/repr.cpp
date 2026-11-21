@@ -208,6 +208,11 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       return pyl_str_fmt(vm, "<Channel id=%d>", ((Channel*)o)->cid);
     case T_THREAD:
       return pyl_str_fmt(vm, "<Thread id=%d>", ((ThreadH*)o)->tid);
+    case T_PLUGIN: {  // loadlib（v0.12）：句柄式——显示插件钩子表登记的类型名
+      PluginObj* po = (PluginObj*)o;
+      const char* tn = po->hooks && po->hooks->type_name ? po->hooks->type_name : "plugin";
+      return pyl_str_fmt(vm, "<plugin object %s>", tn);
+    }
     case T_REMATCH: {
       ReMatch* m = (ReMatch*)o;
       const char* p = v_is_byteslike(m->subject) ? (const char*)v_bl_data(m->subject)

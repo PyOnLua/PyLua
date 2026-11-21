@@ -76,6 +76,54 @@ static Module* ensure_package(VM& vm, const char* pkgname) {
   return m;
 }
 
+// v0.12 二进制扩展库加载（.pil，语义仿 Lua 5.4 package.loadlib）：加载动态库 →
+// 入口 pyl_module_<点换下划线>（import a.b → a/b.pil + pyl_module_a_b）→ 期望
+// 返回 T_MODULE → 入 modules 缓存 + 父包挂接。与 .pyl 不同：无部分初始化——
+// 二进制入口同步完成，无循环导入窗口。库进程级去重永不卸载（core/dylib.cpp）。
+static Module* import_pil_module(VM& vm, Str* name, const std::string& path) {
+  char errbuf[256];
+  void* lib = pyl_dylib_open(path.c_str(), errbuf, (int)sizeof errbuf);
+  if (!lib)
+    pyl_error(vm, EXC_IMPORT, "loadlib: could not load library '%s': %s",
+              path.c_str(), errbuf[0] ? errbuf : "unknown error");
+  std::string sym = "pyl_module_";
+  for (uint32_t i = 0; i < name->len; i++)
+    sym.push_back(name->data[i] == '.' ? '_' : name->data[i]);
+  void* fn = pyl_dylib_sym(lib, sym.c_str());
+  if (!fn)
+    pyl_error(vm, EXC_IMPORT, "loadlib: symbol '%s' not found in library '%s'",
+              sym.c_str(), path.c_str());
+  void* vfn = pyl_dylib_sym(lib, "pyl_abi_version");
+  if (vfn && ((int (*)(void))vfn)() != PYL_ABI_VERSION)
+    pyl_error(vm, EXC_IMPORT,
+              "loadlib: ABI version mismatch in library '%s' (host %d)",
+              path.c_str(), PYL_ABI_VERSION);
+  // 经 loadlib 同一包装路径调用入口（ExtFn 盒 + 保护调用——入口内 raise 照常上抛）
+  Value entry = pyl_ext_wrap_entry(vm, fn, nullptr, sym.c_str());
+  uint32_t pin = gc_pin(vm, entry);
+  Value out;
+  int rc = pyl_pcall(vm, entry, nullptr, 0, &out);
+  gc_unpin(vm, pin);
+  if (rc) pyl_throw(vm, out);
+  if (!(v_is_ptr(out) && v_ptr(out)->tt == T_MODULE))
+    pyl_error(vm, EXC_IMPORT, "entry '%s' of library '%s' did not return a module",
+              sym.c_str(), path.c_str());
+  Module* m = (Module*)v_ptr(out);
+  dict_set(vm, vm.modules, v_ptrv(name), out);  // 先挂根（后续 ensure_package 分配的安全点）
+  {
+    // 父包挂接：与 .pyl 路径同待遇（import a.b 绑定 a 的语义基础）
+    std::string full(name->data, name->len);
+    size_t dot = full.rfind('.');
+    if (dot != std::string::npos) {
+      std::string parent = full.substr(0, dot);
+      std::string seg = full.substr(dot + 1);
+      Module* pm = ensure_package(vm, parent.c_str());
+      pyl_setattr(vm, v_ptrv(pm), pyl_str_c(vm, seg.c_str()), out);
+    }
+  }
+  return m;
+}
+
 Module* pyl_import_module(VM& vm, Str* name) {
   // 缓存命中
   Value cached;
@@ -151,8 +199,16 @@ Module* pyl_import_module(VM& vm, Str* name) {
     src = read_file(cand.c_str(), &len);
     if (src) { found = cand; break; }
   }
-  if (!src)
+  if (!src) {
+    // v0.12 二进制扩展库：.pil 第二轮探测（.pyl 全 roots 未果后；同一 roots、
+    // 点分→子目录同映射——源码优先，二进制兜底）
+    for (auto& r : roots) {
+      std::string cand = r + "/" + rel + ".pil";
+      if (fs::is_regular_file(cand.c_str()))
+        return import_pil_module(vm, name, cand);
+    }
     pyl_error(vm, EXC_IMPORT, "No module named '%s'", name->data);
+  }
 
   // 部分初始化模块先入缓存（循环导入：对方拿到部分填充的 globals）
   Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));

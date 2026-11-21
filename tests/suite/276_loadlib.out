@@ -1,0 +1,28 @@
+testext
+5
+4
+hello, PyOnLua!
+16
+[0, 1, 2, 3, 4]
+{'key': 42}
+42
+False True False True
+5 3
+20
+None
+True 99
+1
+None
+True 7
+42
+None
+caught: boom from plugin
+6
+<plugin object Counter>
+readonly ok
+noattr ok
+100
+True
+ok missing
+ok symbol
+ok arity
