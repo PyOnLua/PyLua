@@ -1,0 +1,118 @@
+# doc_audit.pyl — 文档审计实证脚本（2026-11-21）：逐条核验文档"缺/不支持"断言
+import sys, os, gc, io, re, json, serialize, asyncio, subprocess, weakref, typing
+
+print("== A open/x/enc/name ==")
+f = open("build/__probe1.txt", "w", encoding="utf-8")
+print("f.name ok:", f.name is not None, "| mode:", f.mode, "| encoding:", f.encoding)
+f.write("hi"); f.close()
+print("closed:", f.closed)
+g = open("build/__probe2.txt", "x"); g.close(); os.remove("build/__probe2.txt")
+print("x-mode: ok")
+os.remove("build/__probe1.txt")
+
+print("== B dict view ==")
+d = {"a": 1}; ks = d.keys()
+print("ks eq set:", ks == {"a"})
+try:
+    print("isdisjoint:", ks.isdisjoint({"b"}))
+except AttributeError:
+    print("isdisjoint: ABSENT")
+try:
+    print("mapping attr:", ks.mapping is not None)
+except AttributeError:
+    print("mapping attr: ABSENT")
+
+print("== C format nested spec ==")
+try:
+    print("nested ->", "{:{}}".format(255, "x"))
+except ValueError as e:
+    print("nested spec: ValueError (%s)" % e)
+
+print("== D str non-ASCII case ==")
+print("'éllo'.upper():", "éllo".upper(), "| 'É'.isupper():", "É".isupper())
+
+print("== E sys ==")
+print("argv:", sys.argv)
+for nm in ("modules", "version", "version_info", "platform", "maxsize", "byteorder",
+           "executable", "stdin", "getsizeof", "getdefaultencoding", "setrecursionlimit"):
+    print("  sys.%s: %s" % (nm, hasattr(sys, nm)))
+
+print("== F annotations ==")
+def fa(x: "int", y: "str" = "s") -> "float":
+    return 1.0
+print("annot:", fa.__annotations__, "| name:", fa.__name__)
+
+print("== G match positional ==")
+class P:
+    __match_args__ = ("a",)
+    def __init__(self, a):
+        self.a = a
+match P(3):
+    case P(n):
+        print("pos pattern:", n)
+
+print("== H nested star ==")
+a, [b, *c] = (1, [2, 3, 4])
+print(a, b, c)
+
+print("== I bigint ==")
+print("255&15:", (255 & 15), "| %x:", "%x" % 255, "| %o:", "%o" % 8)
+
+print("== K asyncio ==")
+for nm in ("wait_for", "cancel", "open_stream", "TaskGroup", "ExceptionGroup", "gather"):
+    print("  asyncio.%s: %s" % (nm, hasattr(asyncio, nm)))
+
+print("== L re pattern form ==")
+p = re.compile("a(b)")
+print("p.pattern():", p.pattern())
+try:
+    print("p.pattern attr:", p.pattern)
+except Exception as e:
+    print("p.pattern attr: %s" % type(e).__name__)
+print("p.groupindex():", p.groupindex())
+
+print("== M rebind semantics ==")
+b1 = b"ab"; b2 = b1; b1 += b"c"
+print("bytes += alias equal:", b1 == b2)
+s1 = {1}; s2 = s1; s1 |= {2}
+print("set |= alias equal:", s1 == s2)
+
+print("== N json/serialize ==")
+print("json.loads(bytes):", json.loads(b'{"a": 1}'))
+try:
+    json.dumps(b"ab")
+    print("json.dumps(bytes): ok")
+except TypeError:
+    print("json.dumps(bytes): TypeError")
+t3 = (1, 2)
+print("shared tuple roundtrip:", serialize.loads(serialize.dumps((t3, t3))) == (t3, t3))
+
+print("== P gc ==")
+for nm in ("collect", "stats", "stress_on", "stress_off", "set_threshold", "enable", "disable"):
+    print("  gc.%s: %s" % (nm, hasattr(gc, nm)))
+
+print("== R os ==")
+for nm in ("chdir", "stat", "utime", "popen", "cpu_count", "environ", "walk", "getpid"):
+    print("  os.%s: %s" % (nm, hasattr(os, nm)))
+print("  os.stat_result:", hasattr(os, "stat_result"))
+for nm in ("realpath", "relpath", "normpath", "split", "abspath", "getsize"):
+    print("  os.path.%s: %s" % (nm, hasattr(os.path, nm)))
+
+print("== S io/typing ==")
+print("io.StringIO/BytesIO/IOBase:", hasattr(io, "StringIO"), hasattr(io, "BytesIO"), hasattr(io, "IOBase"))
+print("io.open:", hasattr(io, "open"), "| SEEK_SET:", hasattr(io, "SEEK_SET"))
+print("typing.typed:", hasattr(typing, "typed"))
+
+print("== U builtins ==")
+print("callable(input):", callable(input))
+print("bytes:", callable(bytes), "| bytearray:", callable(bytearray))
+print("loadlib:", callable(loadlib))
+print("isinstance(range):", isinstance(range(3), range))
+
+print("== V weakref ==")
+print("WeakValueDictionary:", hasattr(weakref, "WeakValueDictionary"))
+
+print("== W file methods ==")
+f3 = open("build/__probe3.txt", "w")
+print("fileno:", f3.fileno() >= 0, "| readable/writable/seekable:", f3.readable(), f3.writable(), f3.seekable())
+f3.close(); os.remove("build/__probe3.txt")
