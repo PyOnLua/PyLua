@@ -86,7 +86,7 @@ cp build/libpylua.a "$KIT/lib/"
 cp "build/$DYLIB" "$KIT/lib/"
 [ "$MINGW" = 1 ] && cp build/libpylua.dll.a "$KIT/lib/"
 cat > "$KIT/README.md" <<EOF
-# PyLua embed-kit（v0.13）
+# PyLua embed-kit（v0.14.0）
 
 第三方 C++ 宿主嵌入包。本包自含（静态库内已链 yyjson/miniz；动态库另自含 CRT）。
 

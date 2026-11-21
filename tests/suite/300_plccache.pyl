@@ -1,0 +1,55 @@
+# 300_plccache — 邻位 .plc 自动缓存（v0.14，CPython __pycache__ 同型/同目录同名）：
+# ① 首次 import 编译执行并落 .plc；② 邻位新鲜（mtime>=.pyl）走反序列化快路径；
+# ③ .pyl 更新（utime 推进）→ 判陈旧重编译覆写；④ 坏 .plc（mtime 新但内容垃圾）
+# 自愈——deser 失败回落重编译；⑤ 目录包 __init__.pyl 同待遇。
+# 夹具运行期产 build/_300_c/（155/160/298 先例）；suite 自仓库根运行。
+import os
+import sys
+
+BASE = 'build/_300_c'
+if not os.path.exists(BASE):  # 幂等（298 先例）；夹具覆写使陈旧 .plc 自愈
+    os.mkdir(BASE)
+
+def w(path, s):
+    f = open(path, 'w')
+    f.write(s)
+    f.close()
+
+# ---- ① 首次：执行 + .plc 落位 ----
+w(BASE + '/cmod.pyl', 'X = 1\n')
+sys.path.append(BASE)
+import cmod
+print('first:', cmod.X, os.path.exists(BASE + '/cmod.plc'))
+
+# ---- ② 新鲜快路径：del 缓存重导（读 .plc，语义透明）----
+# 观测：.plc mtime 不变 ⇔ 走 deser 快路径而非重编译覆写
+m1 = os.stat(BASE + '/cmod.plc').st_mtime
+del sys.modules['cmod']
+import cmod
+m2 = os.stat(BASE + '/cmod.plc').st_mtime
+print('fresh:', cmod.X, m2 == m1)
+
+# ---- ③ 陈旧重编：mtime 回拨 .plc（早于 .pyl）→ 重编译覆写新内容 ----
+w(BASE + '/cmod.pyl', 'X = 2\n')
+st = os.stat(BASE + '/cmod.pyl')
+os.utime(BASE + '/cmod.plc', (st.st_mtime - 100, st.st_mtime - 100))
+del sys.modules['cmod']
+import cmod
+print('stale-regen:', cmod.X)
+st2 = os.stat(BASE + '/cmod.plc')
+print('plc-rewritten:', st2.st_mtime >= st.st_mtime)
+
+# ---- ④ 自愈：覆写垃圾字节（mtime 变新 →"新鲜"但 deser 失败 → 回落重编译）----
+f = open(BASE + '/cmod.plc', 'wb')
+f.write(b'garbage-not-a-plc')
+f.close()
+del sys.modules['cmod']
+import cmod
+print('self-heal:', cmod.X)
+
+# ---- ⑤ 目录包：__init__.pyl → 邻位 __init__.plc ----
+if not os.path.exists(BASE + '/cpkg'):
+    os.mkdir(BASE + '/cpkg')
+w(BASE + '/cpkg/__init__.pyl', "M = 'pkg-init'\n")
+import cpkg
+print('pkg:', cpkg.M, os.path.exists(BASE + '/cpkg/__init__.plc'))

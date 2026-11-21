@@ -1,0 +1,72 @@
+# 298_initpkg — 目录包（__init__.pyl，v0.14）：CPython 式包语义。
+# 覆盖：包初始化先于子模块执行/__init__ 内相对导入（from . import + from .mod import）/
+# 子模块相对导入/跨层 from .. import/父包隐式先行（import nest.deep 不先 import nest）/
+# 包优先于同名模块文件/.plc 包形态（pyluac 现场编译 + module_name 重锚）/
+# __file__·__path__/旧式子目录模块（无 __init__）空壳父语义保持。
+# 夹具运行期产 build/_298_*（155/160/280 先例）；suite 自仓库根运行。
+import os
+import subprocess
+import sys
+
+ROOT = 'build/_298_pkgroot'
+
+def w(path, s):
+    f = open(path, 'w')
+    f.write(s)
+    f.close()
+
+def mkdirp(p):
+    if not os.path.exists(p):
+        os.mkdir(p)
+
+mkdirp(ROOT)
+mkdirp(ROOT + '/demo')
+mkdirp(ROOT + '/demo/sub')
+mkdirp(ROOT + '/amb')
+mkdirp(ROOT + '/old')
+mkdirp(ROOT + '/nest')
+mkdirp(ROOT + '/nest/deep')
+
+w(ROOT + '/demo/__init__.pyl', "MARK = 'init-ran'\nfrom . import inner\nfrom .helper import H\n")
+w(ROOT + '/demo/helper.pyl', "H = 'helper-v1'\n")
+w(ROOT + '/demo/inner.pyl', "from .helper import H\nNAME = 'inner:' + H\n")
+w(ROOT + '/demo/sub/__init__.pyl', "from .. import MARK\nSUB = 'sub:' + MARK\n")
+w(ROOT + '/amb/__init__.pyl', "WHO = 'pkg'\n")
+w(ROOT + '/amb.pyl', "WHO = 'mod'\n")
+w(ROOT + '/old/only.pyl', "V = 'old-style'\n")
+w(ROOT + '/nest/__init__.pyl', "N = 'nest-init'\n")
+w(ROOT + '/nest/deep/__init__.pyl', "D = 'deep'\n")
+
+sys.path.append(ROOT)
+
+# ---- 目录包：__init__ 执行 + 包内相对导入（init 与子模块两侧）----
+import demo
+print(demo.MARK, demo.helper.H, demo.inner.NAME)
+print(demo.__name__, demo.__path__.endswith('/demo'), demo.__file__.endswith('demo/__init__.pyl'))
+import demo.sub
+print(demo.sub.SUB)
+
+# ---- 父包隐式先行：从未 import nest，直接深层导入 ----
+import nest.deep
+print(nest.deep.D, nest.N)
+
+# ---- 包优先于同名模块文件（CPython 惯例）----
+import amb
+print(amb.WHO)
+
+# ---- 旧式子目录模块（无 __init__）：空壳父回退，语义保持 ----
+import old.only
+print(old.only.V, hasattr(old, '__file__'))
+
+# ---- .plc 目录包形态：pyluac 现场编译 __init__ → __init__.plc（module_name 重锚）----
+R2 = 'build/_298_pkgroot2'
+mkdirp('build/_298_psrc')
+w('build/_298_psrc/__init__.pyl', "P = 'plc-pkg'\nfrom . import leaf\n")
+mkdirp(R2)
+mkdirp(R2 + '/pkgplc')
+w(R2 + '/pkgplc/leaf.pyl', "L = 'leaf'\n")
+r = subprocess.run('build\\pyluac -o build\\_298_pkgroot2\\pkgplc\\__init__.plc build\\_298_psrc\\__init__.pyl', capture_output=True)
+print('pyluac rc:', r.returncode)
+sys.path.append(R2)
+import pkgplc
+print(pkgplc.P, pkgplc.leaf.L)

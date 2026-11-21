@@ -1,0 +1,6 @@
+first: 1 True
+fresh: 1 True
+stale-regen: 2
+plc-rewritten: True
+self-heal: 2
+pkg: pkg-init True

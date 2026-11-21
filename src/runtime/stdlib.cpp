@@ -320,8 +320,7 @@ static bool init_venv_impl(VM& vm, const char* root) {
   free(txt);
   namespace fs = std::filesystem;
   // site-packages 候选：Win Lib/、POSIX lib/python3.10/、本仓简形 lib/
-  const char* TAILS[3] = {"Lib/site-packages", "lib/python3.10/site-packages",
-                          "lib/site-packages"};
+  const char* TAILS[3] = {"Lib/site-packages", "lib/site-packages"};
   std::vector<std::string> adds;
   // 每 root 只取首个命中形态：大小写不敏感 FS（Win）下 Lib/ 与 lib/ 同目录，
   // 多形态同命中会把同一 site-packages 加两遍（字面查重拦不住大小写异形）
@@ -1510,6 +1509,28 @@ static Value osp_abspath(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 // 依赖平台时间与文件系统 API，保留 native）
 
+// 本进程可执行文件所在目录（v0.14 抽出共用）：sys.prefix 基点 + Win sys.path
+// 默认第三槽（<exe目录>/Lib）。取不到 → "."（相对语义兜底）
+static std::string current_exe_dir() {
+  char exe[MAX_PATH];
+#ifdef _WIN32
+  DWORD nn = GetModuleFileNameA(nullptr, exe, sizeof exe);
+  if (nn > 0 && nn < sizeof exe) {
+    std::string ep(exe, nn);
+    size_t sl = ep.find_last_of("/\\");
+    return sl == std::string::npos ? "." : ep.substr(0, sl);
+  }
+#else
+  ssize_t nn = readlink("/proc/self/exe", exe, sizeof exe - 1);
+  if (nn > 0) {
+    std::string ep(exe, nn);
+    size_t sl = ep.find_last_of('/');
+    return sl == std::string::npos ? "." : ep.substr(0, sl);
+  }
+#endif
+  return ".";
+}
+
 void rt_register_stdlib(VM& vm) {
   Module* math = new_module(vm, "math");
   mod_fn(vm, math, "sqrt", mm_sqrt);
@@ -1575,8 +1596,22 @@ void rt_register_stdlib(VM& vm) {
         pos = nx + 1;
       }
     }
+    // v0.14：四平台默认序（PYLUAPATH 拆分项之后追加；旧小写 "lib" 项移除）——
+    //   Win：. → Lib → <exe目录>/Lib；POSIX 桌面：. → Lib → /usr/lib/pylua<版本>
+    //   iOS/Android：. → Lib（沙盒无系统库槽——随包资源位由宿主 pyl_add_path 注入，
+    //   推荐布局见 docs/嵌入指南.md）
     list_push(vm, path, v_ptrv(pyl_str_new(vm, ".", 1, true)));
-    list_push(vm, path, v_ptrv(pyl_str_c(vm, "lib")));  // import 序并入数据源（原 roots 静态项）
+    list_push(vm, path, v_ptrv(pyl_str_c(vm, "Lib")));
+#if defined(_WIN32)
+    {
+      std::string wlib = current_exe_dir() + "/Lib";
+      list_push(vm, path, v_ptrv(pyl_str_new(vm, wlib.data(), (uint32_t)wlib.size(), false)));
+    }
+#elif (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE) || defined(__ANDROID__)
+    // 移动端：不追加系统槽（宿主 pyl_add_path 注入随包资源位）
+#else
+    list_push(vm, path, v_ptrv(pyl_str_c(vm, "/usr/lib/pylua" PYLUA_VERSION)));
+#endif
     dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "path")), v_ptrv(path));
   }
   dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "argv")), v_ptrv(pyl_new_list(vm)));
@@ -1603,7 +1638,7 @@ void rt_register_stdlib(VM& vm) {
   // byteorder / executable（解释器自身路径）
   dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "modules")), v_ptrv(vm.modules));
   dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "version")),
-           v_ptrv(pyl_str_c(vm, "3.10.0 (PyOnLua v0.12)")));
+           v_ptrv(pyl_str_c(vm, "3.10.0 (PyOnLua v" PYLUA_VERSION ")")));
   {
     Value vi5[5] = { pyl_int(vm, 3), pyl_int(vm, 10), pyl_int(vm, 0),
                      v_ptrv(pyl_str_c(vm, "final")), pyl_int(vm, 0) };
@@ -1643,23 +1678,7 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, sys, "_init_venv", sys_init_venv);        // v0.12：venv 消费端
   {
     // v0.12：prefix 三属性（无 venv 时 = exe 目录，CPython 安装目录近似）+ 自动探测
-    char exe[MAX_PATH];
-    std::string exe_dir = ".";
-#ifdef _WIN32
-    DWORD nn = GetModuleFileNameA(nullptr, exe, sizeof exe);
-    if (nn > 0 && nn < sizeof exe) {
-      std::string ep(exe, nn);
-      size_t sl = ep.find_last_of("/" "\\");
-      exe_dir = sl == std::string::npos ? "." : ep.substr(0, sl);
-    }
-#else
-    ssize_t nn = readlink("/proc/self/exe", exe, sizeof exe - 1);
-    if (nn > 0) {
-      std::string ep(exe, nn);
-      size_t sl = ep.find_last_of('/');
-      exe_dir = sl == std::string::npos ? "." : ep.substr(0, sl);
-    }
-#endif
+    std::string exe_dir = current_exe_dir();  // v0.14：抽出共用（sys.path Win 第三槽同源）
     Str* dir_s = pyl_str_new(vm, exe_dir.data(), (uint32_t)exe_dir.size(), false);
     dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "prefix")), v_ptrv(dir_s));
     dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "base_prefix")), v_ptrv(dir_s));

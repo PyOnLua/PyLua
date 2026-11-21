@@ -31,6 +31,9 @@ import bmod
 print('base visible:', bmod.BM)
 for p in ('_vt/Lib/site-packages/vtmod.pyl', '_vt/pyvenv.cfg', '_vt_base/Lib/site-packages/bmod.pyl'):
     os.remove(p)
+for p in ('_vt/Lib/site-packages/vtmod.plc', '_vt_base/Lib/site-packages/bmod.plc'):
+    if os.path.exists(p):  # v0.14 邻位缓存副产物
+        os.remove(p)
 for d in ('_vt/Lib/site-packages', '_vt/Lib', '_vt', '_vt_base/Lib/site-packages', '_vt_base/Lib', '_vt_base'):
     os.rmdir(d)
 print('venv-ok')

@@ -138,17 +138,18 @@ static Value zn_stat(VM& vm, uint32_t args_base, int nargs, Dict*) {
     mz_zip_archive_file_stat st;
     if (!mz_zip_reader_file_stat(arc, i, &st))
       pyl_error(vm, EXC_VALUE, "zip: stat failed in '%s'", p->data);
-    // A9：m_time 是 DOS 位域时间戳（miniz 原样存放，非 unix time_t——原先直转
-    // localtime 得垃圾日期）。按位域展开：秒粒度 2s
-    mz_uint32 dos = st.m_time;
-    Value dt[6];
-    for (int k = 0; k < 6; k++)
-      dt[k] = pyl_int(vm, (int64_t)(k == 0 ? 1980 + ((dos >> 25) & 0x7F)
-                       : k == 1 ? (dos >> 21) & 0xF
-                       : k == 2 ? (dos >> 16) & 0x1F
-                       : k == 3 ? (dos >> 11) & 0x1F
-                       : k == 4 ? (dos >> 5) & 0x3F
-                       : (dos & 0x1F) * 2));
+    // m_time 为 unix time_t（miniz 3.1.2 stat 侧 mz_zip_dos_to_time_t 已把中央
+    // 目录 DOS 位域换算完毕——miniz.c:4328 同源）。A9 曾误判为原样 DOS 位域做二次
+    // 位域展开：time_t 位模式当日历字段 → 垃圾值随机落入合法区间（hour 命中
+    // 0..23 概率 24/32，字段每 ~38 分钟跳变）→ suite 296 flaky 假绿后翻红。
+    // C 侧 localtime 展开本地历法字段（CPython zip date_time 同为本地时）
+    time_t tt = (time_t)st.m_time;
+    struct tm* lt = localtime(&tt);
+    struct tm blank = {};
+    if (!lt) lt = &blank;
+    Value dt[6] = { pyl_int(vm, lt->tm_year + 1900), pyl_int(vm, lt->tm_mon + 1),
+                    pyl_int(vm, lt->tm_mday),      pyl_int(vm, lt->tm_hour),
+                    pyl_int(vm, lt->tm_min),       pyl_int(vm, lt->tm_sec) };
     Value items[6] = {
         v_ptrv(pyl_str_new(vm, st.m_filename, (uint32_t)strlen(st.m_filename), false)),
         pyl_int(vm, (int64_t)st.m_method),
