@@ -17,7 +17,7 @@ struct CGError {
 
 struct UpvalGen { Str* name; uint8_t instack; uint8_t idx; };
 struct LocalVar { Str* name; uint8_t reg; bool captured; };
-struct TryGen { uint32_t start, end, handler; uint8_t depth; };
+struct TryGen { uint32_t start, end, handler; uint8_t depth; uint32_t hend; };
 struct LoopCtx {
   uint32_t cont_pc;
   std::vector<uint32_t> break_pcs;
@@ -713,7 +713,7 @@ struct Codegen {
           uint32_t hdead = fs->here();
           fs->code[jdead] = mk_iAsBx(OP_JMPF, v, (int32_t)(hdead - jdead - 1));
           fs->emit(mk_iABC(OP_RERAISE, depth, 0, 0));
-          fs->tryb.push_back({head, end, handler, (uint8_t)depth});
+          fs->tryb.push_back({head, end, handler, (uint8_t)depth, fs->here()});
           fs->code[jdone] = mk_iAsBx(OP_JMPF, a, (int32_t)(fs->here() - jdone - 1));
           fs->emit(mk_iABC(OP_MOVE, dst, r, 0));     // yield from 值 = 子生成器 return 值
           fs->nregs = depth + 1;
@@ -1126,6 +1126,7 @@ struct Codegen {
       p->tryb[i].end = fs->tryb[i].end;
       p->tryb[i].handler = fs->tryb[i].handler;
       p->tryb[i].depth = fs->tryb[i].depth;
+      p->tryb[i].hend = fs->tryb[i].hend;
     }
     p->numparams = (uint8_t)npos;
     p->is_vararg = vararg ? 1 : 0;
@@ -1730,7 +1731,7 @@ struct Codegen {
     uint32_t hdead = fs->here();
     fs->code[jdead] = mk_iAsBx(OP_JMPF, v, (int32_t)(hdead - jdead - 1));
     fs->emit(mk_iABC(OP_RERAISE, depth, 0, 0));
-    fs->tryb.push_back({head, end, handler, (uint8_t)depth});
+    fs->tryb.push_back({head, end, handler, (uint8_t)depth, fs->here()});
     fs->code[jdone] = mk_iAsBx(OP_JMPF, a, (int32_t)(fs->here() - jdone - 1));
     fs->emit(mk_iABC(OP_MOVE, dst, r, 0));     // await 值 = 子协程 return 值
     fs->nregs = depth + 1;
@@ -1873,7 +1874,7 @@ struct Codegen {
                                         (int32_t)(fs->here() - jdone2 - 1));
             fs->nregs = m + 1;
           }
-          fs->tryb.push_back({head, end, handler, adep});
+          fs->tryb.push_back({head, end, handler, adep, fs->here()});
           fs->code[jexit] = mk_iJ(OP_JMP, (int32_t)(fs->here() - jexit - 1));
           if (n->c) {
             for (Node* s : n->c->kids) {
@@ -2054,7 +2055,13 @@ struct Codegen {
         }
         int r = exp(fs, n->a);
         if (err.msg.size()) return;
-        fs->emit(mk_iABC(OP_RAISE, r, 0, 0));
+        if (n->b) {  // raise A from B（v0.13 真语义）：k=1 → b=cause 寄存器
+          int rc = exp(fs, n->b);  // 求值序：先 A 后 B（CPython 同）
+          if (err.msg.size()) return;
+          fs->emit(mk_iABCk(OP_RAISE, r, rc, 0, 1));
+        } else {
+          fs->emit(mk_iABC(OP_RAISE, r, 0, 0));
+        }
         fs->nregs = base_nregs;
         return;
       }
@@ -2509,6 +2516,7 @@ struct Codegen {
     }
     fs->emit(mk_iABC(OP_RERAISE, depth, 0, 0));
     fs->exc_regs.pop_back();
+    fs->tryb[tb_idx].hend = fs->here();  // handler 区间终点（RERAISE 后合并点；else/正常路径在区间外）
     // 正常路径
     fs->code[j_after] = mk_iJ(OP_JMP, (int32_t)(fs->here() - j_after - 1));
     if (n->c) {  // try-else

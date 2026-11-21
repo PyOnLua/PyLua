@@ -171,7 +171,10 @@ struct Range     { GCObject h; int64_t start, stop, step; };
 struct Slice     { GCObject h; uint8_t flags; int64_t lo, hi, st; };  // flags: 1 has_lo 2 has_hi 4 has_st
 struct Upvalue   { GCObject h; Value* slot; Value closed; Upvalue* next_open; };
 struct UpvalDesc { Str* name; uint8_t instack; uint8_t idx; };
-struct TryBlock  { uint32_t start, end, handler; uint8_t depth; };
+// hend（v0.13 raise-from）：handler 区间终点（RERAISE 后合并点）。隐式 __context__
+// 判据 = pc ∈ [handler, hend)——子句体仅经 unwind 落入（静态不可达跳过）→ 区间内
+// ⟺ 该 try 的 except 正在处理异常。旧 .plc（v5-）读侧置 0：区间空恒不命中，退化安全
+struct TryBlock  { uint32_t start, end, handler; uint8_t depth; uint32_t hend; };
 
 // 内联缓存槽（按指令 PC 侧表索引；技术方案 §5.3）
 // FIELD: key1=类型指纹(instance→Type* / 原生→tt<<8)  key2=name*  ver1=dict->version

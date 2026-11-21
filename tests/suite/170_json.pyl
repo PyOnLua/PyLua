@@ -1,6 +1,8 @@
 # 170: json（yyjson 0.13.0 桥；D9 效率优先）
 # 数据行语义与 CPython 对齐（紧凑分隔符/浮点 repr/int 精确/UTF-16 转义）；
-# 错误消息（yyjson 英文口径）、深度 64 截断、实例 __str__ 降级为 PyLua 特有行为——期望手冻
+# 错误消息（yyjson 英文口径）为 PyLua 特有行为——期望手冻。
+# 深度：原 64 层静默截断 null 已改 CPython 对齐（完整输出；>1024 与 loads 同口径
+# ValueError——审核轮"消除静默面"裁定，旧记档随之作废）
 
 import json
 
@@ -97,13 +99,21 @@ print(e(''))
 print(e('[1 2]'))
 print(e('{"a" 1}'))
 
-# ---- 深度 64 截断（PyLua 特有，手冻）----
+# ---- 深度（CPython 对齐：80 层完整输出；>1024 与 loads 同口径报错）----
 deep = [1]
 for _ in range(80):
     deep = [deep]
 out = json.dumps(deep)
 print(out[:20])
-print(out.count('[') - out.count('null'))  # 64 层后截断为 null
+print(out.count('[') - out.count('null'))  # 全 80 层，不再 64 截断
+too_deep = [1]
+for _ in range(1100):
+    too_deep = [too_deep]
+try:
+    json.dumps(too_deep)
+    print('no-throw')
+except ValueError as ex:
+    print('caught', 'too deeply nested' in str(ex))
 
 # ---- 大文档应力（千元素数组往返）----
 arr = [i * i for i in range(1000)]

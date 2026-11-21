@@ -62,14 +62,62 @@ static ICSlot* ics_at(VM& vm, Proto* p, uint32_t pcidx) {
   return &p->ics[pcidx];
 }
 
+// ---------------- raise-from（v0.13）：异常因果链 ----------------
+// 隐式 __context__ 判据 = pc ∈ [tb->handler, tb->hend)：子句体仅经 unwind 落入
+//（静态不可达跳过）→ 区间内 ⟺ 该 try 的 except 正在处理异常（异常值常驻
+// R[tb->depth]）。顶帧 pc = saved_pc-1（分发循环每指令刷新——与 unwind_find 的
+// fault 同口径，恒新鲜）；native 溢出场景（pyl_error）顶帧 saved_pc 即发起调用
+// 的指令，在区间内则正确归属。嵌套 try 取 depth 最大者（内层异常槽水位恒更高）。
+// 旧 .plc hend=0 → 区间空恒不命中（安全退化，无隐式链）。
+static Value find_active_exc(VM& vm) {
+  for (CallInfo* ci = vm.co->ci; ci && ci != &vm.co->base_ci; ci = ci->prev) {
+    Proto* p = ci->proto;
+    if (!p || !p->tryb) continue;
+    uint32_t pc = (uint32_t)(ci->saved_pc - p->code) - 1;
+    Value hit = VAL_NONE;
+    bool found = false;
+    uint8_t best = 0;
+    for (uint32_t t = 0; t < p->ntry; t++) {
+      TryBlock* tb = &p->tryb[t];
+      if (!tb->hend) continue;
+      if (pc >= tb->handler && pc < tb->hend && (!found || tb->depth >= best)) {
+        found = true;
+        best = tb->depth;
+        hit = ci->base[tb->depth];
+      }
+    }
+    if (found) return hit;
+  }
+  return VAL_NONE;
+}
+// 异常属性挂接（attrs 惰性建；仅异常路径执行，窗口无安全点——同 pyl_make_exc 形态）
+static void exc_link(VM& vm, Value exc, const char* key, Value val) {
+  Instance* in = (Instance*)v_ptr(exc);
+  if (!in->attrs) in->attrs = pyl_new_dict(vm);
+  dict_set(vm, in->attrs, v_ptrv(pyl_str_c(vm, key)), val);
+}
+static bool exc_linked(VM& vm, Value exc, const char* key) {
+  Instance* in = (Instance*)v_ptr(exc);
+  Value d;
+  return in->attrs && dict_get(vm, in->attrs, v_ptrv(pyl_str_c(vm, key)), &d);
+}
+
 [[noreturn]] void pyl_throw(VM& vm, Value exc) {
   vm.err = exc;
   vm.err_pending = 1;
+  // 隐式 __context__：实例异常 + 无既有链 + 正处某 except handler 活跃期 →
+  // 挂正在处理的旧异常（≠自身：裸 raise 重抛/自环防；既有链不覆写——穿透重抛
+  // 通道保原链，同对象异地重抛保持首链为已知偏差）
+  if (v_is_ptr(exc) && v_ptr(exc)->tt == T_INSTANCE &&
+      !exc_linked(vm, exc, "__context__")) {
+    Value ctx = find_active_exc(vm);
+    if (ctx != VAL_NONE && ctx != exc) exc_link(vm, exc, "__context__", ctx);
+  }
 #ifdef PYL_VM_TRACE
   {
     char tb[96];
     int tn = snprintf(tb, sizeof(tb), "[throw] recover=%p err_pending=%d\n", (void*)vm.recover, (int)vm.err_pending);
-    if (tn > 0) _write(2, tb, (unsigned)tn);
+    if (tn > 0) _write(2, tb, sizeof(tb));
   }
 #endif
   if (vm.recover) longjmp(*vm.recover, 1);
@@ -1274,6 +1322,32 @@ static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** ba
           Value* base = ci->base;
           for (uint32_t i = tb->depth; i < p->maxstack; i++) base[i] = VAL_UNDEF;
           base[tb->depth] = vm.err;
+          // raise-from（v0.13）：补捕获帧自身 File 行（CPython 被捕获异常的
+          // traceback 含传播帧——同帧捕获时 tb 尚空，此行即唯一内容）
+          if (p->lines && fault < p->ncode) {
+            uint32_t line = p->lines[fault];
+            uint32_t col = (p->cols && fault < p->ncode) ? p->cols[fault] : 0;
+            const char* where = p->name ? p->name->data : "<module>";
+            if (line == 0)
+              vm.tb.printfmt(vm, "  File \"%s\", line ?, in %s\n",
+                             p->source ? p->source->data : "?", where);
+            else if (col)
+              vm.tb.printfmt(vm, "  File \"%s\", line %u, col %u, in %s\n",
+                             p->source ? p->source->data : "?", line, col, where);
+            else
+              vm.tb.printfmt(vm, "  File \"%s\", line %u, in %s\n",
+                             p->source ? p->source->data : "?", line, where);
+          }
+          // 捕获即快照回溯文本挂 __traceback__（str 形态——与 CPython traceback
+          // 对象不同，已知差异）——顶层链式打印回放用
+          if (v_is_ptr(vm.err) && v_ptr(vm.err)->tt == T_INSTANCE && vm.tb.len > 0) {
+            Instance* ein = (Instance*)v_ptr(vm.err);
+            uint32_t tl = vm.tb.len;
+            vm.tb.putc1(vm, '\0');
+            if (!ein->attrs) ein->attrs = pyl_new_dict(vm);
+            dict_set(vm, ein->attrs, v_ptrv(pyl_str_c(vm, "__traceback__")),
+                     v_ptrv(pyl_str_new(vm, vm.tb.p, tl, false)));
+          }
           *ci_io = ci; *base_io = base; *proto_io = p; *pc_io = p->code + tb->handler;
           vm.err_pending = 0;
           vm.tb.len = 0;  // 被捕获：丢弃已收集回溯
@@ -2089,10 +2163,26 @@ enter_loop:;
     VM_CASE(RAISE) {
       Value v = R(i_a(inst));
       chk_def(vm, v);
-      if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) pyl_throw(vm, v);
+      if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) {
+        if (i_k(inst)) {  // raise A from B（v0.13）：cause 链 + 抑制位（from None → 仅抑制）
+          Value cause = R(i_b(inst));
+          if (!v_is_none(cause)) exc_link(vm, v, "__cause__", cause);
+          exc_link(vm, v, "__suppress_context__", VAL_TRUE);
+        }
+        pyl_throw(vm, v);  // 隐式 __context__ 在 pyl_throw 单咽喉挂接
+      }
       if (v_is_ptr(v) && v_ptr(v)->tt == T_TYPE) {
-        Value inst = pyl_call(vm, v, nullptr, 0);
-        pyl_throw(vm, inst);
+        // 🔴局部名不得叫 inst——会遮蔽指令变量致 i_k/i_b 读 Value 位（本轮实踩）；
+        // cause 先取操作数：pyl_call 重入可 realloc 平移协程栈——cached base 失效
+        Value cause = i_k(inst) ? R(i_b(inst)) : VAL_NONE;
+        Value exc_inst = pyl_call(vm, v, nullptr, 0);
+        if (i_k(inst)) {  // exc_inst 为 pyl_call 产物（C++ 局部未挂根）→ 链接期 pin
+          uint32_t pin = gc_pin(vm, exc_inst);
+          if (!v_is_none(cause)) exc_link(vm, exc_inst, "__cause__", cause);
+          exc_link(vm, exc_inst, "__suppress_context__", VAL_TRUE);
+          gc_unpin(vm, pin);
+        }
+        pyl_throw(vm, exc_inst);
       }
       pyl_error(vm, EXC_TYPE, "exceptions must derive from BaseException");
     }
@@ -2283,14 +2373,53 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
 // ============================================================
 // 顶层运行
 // ============================================================
+// raise-from（v0.13）：链式回溯——旧段（cause/context）先打、终段最后（CPython
+// 同序）；cause 存在走 cause 分隔句，否则未抑制的 context 走 During handling 句。
+// 旧段 frames 用捕获时 __traceback__ 快照（Str 无终止符——fwrite 按长度），
+// 终段用 vm.tb 现场（调用方已补 NUL）。环防护（next==exc）+ 深度上限 16。
+static void print_exc_chain(VM& vm, Value exc, const char* final_frames, int depth) {
+  Instance* in = v_is_ptr(exc) && v_ptr(exc)->tt == T_INSTANCE ? (Instance*)v_ptr(exc)
+                                                               : nullptr;
+  Value next = VAL_NONE;
+  const char* sep = nullptr;
+  if (in && in->attrs) {
+    Value cause = VAL_NONE, ctx = VAL_NONE, sup = VAL_FALSE;
+    dict_get(vm, in->attrs, v_ptrv(pyl_str_c(vm, "__cause__")), &cause);
+    dict_get(vm, in->attrs, v_ptrv(pyl_str_c(vm, "__context__")), &ctx);
+    dict_get(vm, in->attrs, v_ptrv(pyl_str_c(vm, "__suppress_context__")), &sup);
+    if (cause != VAL_NONE && cause != exc) {
+      next = cause;
+      sep = "The above exception was the direct cause of the following exception:";
+    } else if (sup != VAL_TRUE && ctx != VAL_NONE && ctx != exc) {
+      next = ctx;
+      sep = "During handling of the above exception, another exception occurred:";
+    }
+  }
+  if (next != VAL_NONE && depth < 16) {
+    print_exc_chain(vm, next, nullptr, depth + 1);
+    fprintf(vm.errout, "\n%s\n\n", sep);
+  }
+  fprintf(vm.errout, "Traceback (most recent call last):\n");
+  if (final_frames) {
+    fputs(final_frames, vm.errout);
+  } else if (in && in->attrs) {
+    Value tbv;
+    if (dict_get(vm, in->attrs, v_ptrv(pyl_str_c(vm, "__traceback__")), &tbv) &&
+        v_is_ptr(tbv) && v_ptr(tbv)->tt == T_STR) {
+      Str* s = (Str*)v_ptr(tbv);
+      fwrite(s->data, 1, s->len, vm.errout);
+    }
+  }
+  Str* msg = pyl_strvalue(vm, exc);
+  fprintf(vm.errout, "%s: %s\n", pyl_type_name(vm, exc), msg ? msg->data : "");
+}
+
 int pyl_run_function(VM& vm, Value f) {
   Value out;
   vm.tb.len = 0;
   if (pyl_pcall(vm, f, nullptr, 0, &out) == 0) return 0;
   if (vm.tb.p) vm.tb.putc1(vm, '\0');  // StrBuf 不自带终止符，%s 打印前必须补
-  Str* msg = pyl_strvalue(vm, out);
-  fprintf(vm.errout, "Traceback (most recent call last):\n%s%s: %s\n",
-          vm.tb.p ? vm.tb.p : "", pyl_type_name(vm, out), msg->data);
+  print_exc_chain(vm, out, vm.tb.p ? vm.tb.p : "", 0);
   return 1;
 }
 

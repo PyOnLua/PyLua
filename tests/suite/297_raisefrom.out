@@ -1,0 +1,17 @@
+A1 ZeroDivisionError division by zero
+A2 ZeroDivisionError
+A3 True
+B1 KeyError
+B2 True
+C1 None
+C2 True
+D1 TypeError
+E1 ZeroDivisionError
+F1 KeyError
+G1 None
+H1 None
+I1 None None False
+I2 ok
+J1 str
+J2 True
+K1 42
