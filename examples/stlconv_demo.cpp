@@ -134,6 +134,16 @@ int main() {
   CHECK(eng.call<std::string>("strict_probe") == "caught",
         "strict: tuple arg -> TypeError caught");
 
+  // ---- try_call 负向：Ret 转换失败同走 false + last_error（保护帧内，不 abort）----
+  std::vector<int> sink_v;
+  CHECK(!eng.try_call(&sink_v, "conf") &&
+            eng.last_error().find("TypeError") != std::string::npos,
+        "try_call: dict ret -> vector = false+TypeError");
+  std::tuple<int, int> sink_t;
+  CHECK(!eng.try_call(&sink_t, "evens", 4) &&
+            eng.last_error().find("TypeError") != std::string::npos,
+        "try_call: list ret -> tuple = false+TypeError");
+
   // ---- GC 压力：低阈值强收 + 多实参混合（即转即 pin 加固）----
   eng.run_source("import gc; gc.set_threshold(1)");  // 幼年阈值 1%：近乎逐分配回收
   std::vector<int> a{40};
