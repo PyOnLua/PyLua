@@ -1,0 +1,17 @@
+2023 11 14 22 13 20
+True True
+True True
+True
+True
+UTC+01:00
+UTC+01:01
+UTC+01:00:00.500000
+2020-01-02 03:04:05+01:00
+2020-01-02 03:04:05.000006+01:01:01
+datetime.timezone(datetime.timedelta(seconds=3600))
+h
+us
+True
+True
+True
+True

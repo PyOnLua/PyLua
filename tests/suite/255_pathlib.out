@@ -6,7 +6,7 @@ x/../y/z
 .cfg .cfg 
 WindowsPath('a/b')
 True True
-/abs ///abs/x
+/abs /abs/x
 hello pathlib True True
 b'\x00\x01\xff'
 ['b.bin', 't.txt']

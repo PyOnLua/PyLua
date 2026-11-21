@@ -1,0 +1,35 @@
+# 287_deep_nest — 审核轮 A2：解析递归深度护栏（正常深度可用、超限报
+# SyntaxError 而非 C 栈溢出崩溃）。深度源码经子进程跑
+import os
+import subprocess
+import sys
+
+ME = sys.executable
+
+def run_src(tag, src):
+    p = 'build/_e287_' + tag + '.pyl'
+    with open(p, 'w') as f:
+        f.write(src)
+    r = subprocess.run('"' + ME + '" ' + p, capture_output=True)
+    os.remove(p)
+    return r
+
+r_ok = run_src('ok', 'print(' + '(' * 100 + '1' + ')' * 100 + ')\n')
+okout = r_ok.stdout
+print('nest100', r_ok.returncode == 0, okout.strip() == '1', len(okout) in (2, 3))
+
+r_bad = run_src('bad', 'print(' + '(' * 300 + '1' + ')' * 300 + ')\n')
+print('nest300', r_bad.returncode != 0, 'too many nested' in r_bad.stderr)
+
+r_not = run_src('nots', 'x = ' + 'not ' * 300 + 'True\nprint(x)\n')
+print('not300', r_not.returncode != 0, 'too many nested' in r_not.stderr)
+
+blk = 'if True:\n' + ''.join(['    ' * i + 'if True:\n' for i in range(1, 301)]) \
+      + '    ' * 301 + 'pass\n'
+r_blk = run_src('blk', blk)
+print('blk300', r_blk.returncode != 0, 'too many nested' in r_blk.stderr)
+
+blk_ok = 'if True:\n' + ''.join(['    ' * i + 'if True:\n' for i in range(1, 101)]) \
+         + '    ' * 101 + 'print(7)\n'
+r_blk2 = run_src('blkok', blk_ok)
+print('blk100', r_blk2.returncode == 0, r_blk2.stdout.strip() == '7')

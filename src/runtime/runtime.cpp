@@ -28,7 +28,16 @@ namespace pyl {
 
 // native 便捷访问宏：索引式读栈参数（防扩容搬移）
 #define ARG(i) (vm.co->stack[args_base + (i)])
-#define NARGC(n, lo) do { if (nargs < (lo)) pyl_error(vm, EXC_TYPE, "%s() takes at least %d argument%s (%d given)", __func__, (lo), (lo) == 1 ? "" : "s", nargs); } while (0)
+// B11：错误消息用注册名——剥 n_（natives）/__th_（threads natives）内部前缀，
+// 原先 __func__ 直出（用户见到 "n_len() takes..." 内部符号）
+#define NARGC(n, lo) do { \
+  if (nargs < (lo)) { \
+    const char* fn_ = __func__; \
+    if (!strncmp(fn_, "n_", 2)) fn_ += 2; \
+    else if (!strncmp(fn_, "__th_", 5)) fn_ += 5; \
+    pyl_error(vm, EXC_TYPE, "%s() takes at least %d argument%s (%d given)", fn_, (lo), (lo) == 1 ? "" : "s", nargs); \
+  } \
+} while (0)
 
 static void* default_alloc(void* ud, void* ptr, size_t osize, size_t nsize) {
   (void)ud; (void)osize;

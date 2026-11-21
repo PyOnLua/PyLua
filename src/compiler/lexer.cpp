@@ -397,6 +397,11 @@ bool Lexer::lex_string(Token& t, bool raw, bool fstr, bool byts) {
           if (h < 0) { err = {line, "invalid unicode escape"}; return false; }
           cp = cp * 16 + (uint32_t)h;
         }
+        // A5：拒绝非法码点（>0x10FFFF 与代理对）——防产出非最短/非法 UTF-8，
+        // 破坏"str 恒合法 UTF-8"不变量（CPython 同报 SyntaxError；bytes 語境 \u 不达此）
+        if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+          err = {line, "unicode escape out of range"}; return false;
+        }
         char ub[4];
         if (cp < 0x80) ub[0] = (char)cp, buf.append(ub, 1);
         else if (cp < 0x800) {
@@ -417,7 +422,15 @@ bool Lexer::lex_string(Token& t, bool raw, bool fstr, bool byts) {
         if (e >= '0' && e <= '7') {  // 八进制 \NNN（至多 3 位；'\0' 同路径，"\070"=chr(0o70)）
           int v = e - '0', n = 1;
           while (n < 3 && peekc() >= '0' && peekc() <= '7') { v = v * 8 + (getc_() - '0'); n++; }
-          buf.push_back((char)v);
+          if (v > 0xFF) { err = {line, "octal escape out of range"}; return false; }  // A5
+          uint32_t cp = (uint32_t)v;
+          if (byts || cp < 0x80) {
+            buf.push_back((char)cp);  // bytes 直塞字节 / ASCII 同形
+          } else {
+            // A5：str 语境 \NNN 是码点 U+0NNN——≥0x80 须 UTF-8 编码（\x 路径同型）
+            char ub[2] = { (char)(0xC0 | (cp >> 6)), (char)(0x80 | (cp & 0x3F)) };
+            buf.append(ub, 2);
+          }
         } else {
           err = {line, "unknown escape sequence"};
           return false;
@@ -475,16 +488,19 @@ bool Lexer::lex_fstring_inner(std::vector<FStrPart>& parts, char quote, bool tri
       std::string expr;
       int depth = 0;
       char instr = 0;
+      bool esc = false;  // A5：串内反斜杠奇偶追踪（'\\'' 的被转义反斜杠不得再转义引号）
       while (true) {
         int e = peekc();
         if (e == -1 || e == '\n') { err = {line, "unterminated f-string expression"}; return false; }
         if (instr) {
           expr.push_back((char)e);
-          if (e == instr && peekc(-1) != '\\') instr = 0;
+          if (esc) esc = false;              // 前置反斜杠已消费本字符
+          else if (e == '\\') esc = true;
+          else if (e == instr) instr = 0;
           pos++;
           continue;
         }
-        if (e == '\'' || e == '"') { instr = (char)e; expr.push_back((char)e); pos++; continue; }
+        if (e == '\'' || e == '"') { instr = (char)e; esc = false; expr.push_back((char)e); pos++; continue; }
         if (e == '(' || e == '[' || e == '{') { depth++; expr.push_back((char)e); pos++; continue; }
         if (e == ')' || e == ']') { depth--; expr.push_back((char)e); pos++; continue; }
         // depth 0 的 "!r/s/a" 紧跟 ':' 或 '}' → 转换分隔符，表达式到此为止

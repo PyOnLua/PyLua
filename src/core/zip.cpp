@@ -138,13 +138,17 @@ static Value zn_stat(VM& vm, uint32_t args_base, int nargs, Dict*) {
     mz_zip_archive_file_stat st;
     if (!mz_zip_reader_file_stat(arc, i, &st))
       pyl_error(vm, EXC_VALUE, "zip: stat failed in '%s'", p->data);
-    time_t tt = (time_t)st.m_time;
-    struct tm* lt = localtime(&tt);
+    // A9：m_time 是 DOS 位域时间戳（miniz 原样存放，非 unix time_t——原先直转
+    // localtime 得垃圾日期）。按位域展开：秒粒度 2s
+    mz_uint32 dos = st.m_time;
     Value dt[6];
     for (int k = 0; k < 6; k++)
-      dt[k] = pyl_int(vm, (int64_t)(lt ? (k == 0 ? lt->tm_year + 1900 : k == 1 ? lt->tm_mon + 1
-                       : k == 2 ? lt->tm_mday : k == 3 ? lt->tm_hour
-                       : k == 4 ? lt->tm_min : lt->tm_sec) : 0));
+      dt[k] = pyl_int(vm, (int64_t)(k == 0 ? 1980 + ((dos >> 25) & 0x7F)
+                       : k == 1 ? (dos >> 21) & 0xF
+                       : k == 2 ? (dos >> 16) & 0x1F
+                       : k == 3 ? (dos >> 11) & 0x1F
+                       : k == 4 ? (dos >> 5) & 0x3F
+                       : (dos & 0x1F) * 2));
     Value items[6] = {
         v_ptrv(pyl_str_new(vm, st.m_filename, (uint32_t)strlen(st.m_filename), false)),
         pyl_int(vm, (int64_t)st.m_method),
@@ -213,7 +217,7 @@ static Value zn_wadd(VM& vm, uint32_t args_base, int nargs, Dict*) {
   auto it = zs->writers.find(std::string(p->data, p->len));
   if (it == zs->writers.end())
     pyl_error(vm, EXC_VALUE, "zip: '%s' is not open for writing", p->data);
-  mz_uint fl = level == 0 ? (mz_uint)MZ_NO_COMPRESSION : (mz_uint)MZ_DEFAULT_LEVEL;
+  mz_uint fl = (mz_uint)level;  // A9：miniz 低字节即压缩档（0=STORED，1..9 分级；原恒 DEFAULT 档）
   if (!mz_zip_writer_add_mem(it->second, e->data, v_bl_data(ARG(2)), v_bl_len(ARG(2)), fl))
     pyl_error(vm, EXC_VALUE, "zip: add '%s' to '%s' failed", e->data, p->data);
   return VAL_TRUE;

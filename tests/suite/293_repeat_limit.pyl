@@ -1,0 +1,14 @@
+# 293_repeat_limit — 审核轮 B8：str/list/tuple 乘法总量界检（对齐 bytes 的
+# 0x3FFFFFFF——巨型重复报错而非 OOM 假死；跨实现恒真：两家都抛内存类异常）
+def try_rep(f):
+    try:
+        r = f()
+        print('no-throw', r is not None)
+    except Exception as e:
+        print('caught', type(e).__name__ in ('MemoryError', 'OverflowError'))
+
+try_rep(lambda: 'x' * (2 ** 40))
+try_rep(lambda: [1] * (2 ** 40))
+try_rep(lambda: (1,) * (2 ** 40))
+try_rep(lambda: b'x' * (2 ** 40))
+print('ok' * 3, [0] * 3, (0,) * 3)

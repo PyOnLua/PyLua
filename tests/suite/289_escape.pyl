@@ -1,0 +1,12 @@
+# 289_escape — 审核轮 A5 正例：合法转义产物不变量（str 恒合法 UTF-8；
+# CPython 对拍恒真断言）
+s = '\U0001F600\u4e2d\xff\101\0'
+b = s.encode('utf-8')
+d = b.decode('utf-8')
+print(s == d, len(b), len(s))
+print('\xff' != b'\xff')
+print('\101' == 'A', '\0' == chr(0))
+# f-string 表达式内含被转义反斜杠的字符串（转义奇偶修复）
+x = 3
+v = f"{'a\\\\' + str(x)}"
+print(v, len(v))

@@ -1,0 +1,66 @@
+# 296_zip_gzip — 审核轮 A9/C15：zipfile DOS 时间戳按位域换算 + write 跟随
+# compression 参数（缺省 STORED）+ gzip rt/wt 文本形态 + reader seek/closed
+import gzip
+import os
+import pathlib
+import zipfile
+
+BASE = 'build/_z296'
+pathlib.Path(BASE).mkdir(parents=True, exist_ok=True)
+
+# zipfile：缺省 STORED（write 不再恒 DEFLATED）+ level 生效 + 时间戳为真实年代
+zp = BASE + '/a.zip'
+with zipfile.ZipFile(zp, 'w') as z:
+    z.writestr('s.txt', b'hello stored')
+    z.writestr('d.bin', b'hello deflated' * 20, zipfile.ZIP_DEFLATED)
+    with open(BASE + '/f.dat', 'wb') as f:
+        f.write(b'file entry')
+    z.write(BASE + '/f.dat', 'sub/f.dat')
+with zipfile.ZipFile(zp) as z:
+    info_s = z.getinfo('s.txt')
+    info_d = z.getinfo('d.bin')
+    print(info_s.compress_type == zipfile.ZIP_STORED, info_d.compress_type == zipfile.ZIP_DEFLATED)
+    print(info_d.compress_size < info_d.file_size)
+    dt = info_s.date_time
+    print(2020 <= dt[0] <= 2100, 1 <= dt[1] <= 12, 1 <= dt[2] <= 31, 0 <= dt[3] <= 23)
+    print(z.read('s.txt'), z.read('sub/f.dat'))
+
+# zipfile：显式 compression=DEFLATED 传播到 write()
+zp2 = BASE + '/b.zip'
+with zipfile.ZipFile(zp2, 'w', compression=zipfile.ZIP_DEFLATED) as z:
+    with open(BASE + '/f.dat', 'rb') as f:
+        pass
+    z.write(BASE + '/f.dat', 'f.dat')
+with zipfile.ZipFile(zp2) as z:
+    print(z.getinfo('f.dat').compress_type == zipfile.ZIP_DEFLATED)
+
+# gzip：rt/wt 文本往返 + reader seek/tell/closed/iter
+gp = BASE + '/t.gz'
+with gzip.open(gp, 'wt') as f:
+    n = f.write('第一行\nline2\n')
+    print(n > 0)
+with gzip.open(gp, 'rt') as f:
+    body = f.read()
+    print(body == '第一行\nline2\n')
+    f.seek(0)
+    print(f.tell() == 0, f.readline() == '第一行\n')
+with gzip.open(gp, 'rb') as f:
+    data = f.read()
+    f.seek(0)
+    print(len(f.read(4)) == 4)
+    print(f.closed == False)
+    f.close()
+    print(f.closed == True)
+    try:
+        f.read()
+        print('no')
+    except ValueError:
+        print('closed-read')
+with gzip.open(gp, 'rt') as f:
+    lines = [ln for ln in f]
+    print(len(lines), lines[1])
+print(gzip.decompress(gzip.compress(b'payload')).decode() == 'payload')
+
+for n2 in os.listdir(BASE):
+    os.remove(BASE + '/' + n2)
+os.rmdir(BASE)

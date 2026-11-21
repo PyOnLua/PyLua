@@ -242,7 +242,7 @@ bool pyl_serialize(VM& vm, Proto* p, const char* path, bool plain, bool strip) {
 }
 
 // ---------------- 反序列化 ----------------
-static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body);
+static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, int depth = 0);
 
 static Proto* alloc_proto(VM& vm, uint32_t ncode, uint32_t nk, uint32_t nprotos,
                           uint32_t nupvals, uint32_t nparams, uint32_t ntry, uint32_t nkwo) {
@@ -263,10 +263,18 @@ static Proto* alloc_proto(VM& vm, uint32_t ncode, uint32_t nk, uint32_t nprotos,
   p->tryb = (TryBlock*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (ntry + 1) * sizeof(TryBlock));
   p->nkwonly = (uint8_t)nkwo;
   p->kwonly_names = (Str**)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (nkwo + 1) * sizeof(Str*));
+  // A10：分配失败判空（自定义分配器可返 null；直 memcpy 即空指针写）
+  if (!p->code || !p->lines || !p->k || !p->protos || !p->upvals ||
+      !p->param_names || !p->tryb || !p->kwonly_names)
+    return nullptr;
   return p;
 }
 
-static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body) {
+static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, int depth) {
+  // A3：嵌套 Proto 深度上限——crafted 深链可在递归 deser 中打爆 C 栈（仅结构/
+  // 范围校验，不逐指令校验 op/寄存器/跳转——已知问题记档：畸形 .plc 未定义行为）
+  static constexpr int MAX_PROTO_DEPTH = 200;
+  if (depth > MAX_PROTO_DEPTH) return nullptr;
   char* s;
   uint32_t sl;
   Str* name = nullptr;
@@ -310,7 +318,7 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body) {
   if (r.bad || nprotos > 4096) return nullptr;
   std::vector<Proto*> children;
   for (uint32_t i = 0; i < nprotos && !r.bad; i++) {
-    Proto* c = deser_proto(vm, r, v2body, v4body);
+    Proto* c = deser_proto(vm, r, v2body, v4body, depth + 1);
     if (!c) return nullptr;
     children.push_back(c);
   }
@@ -383,11 +391,13 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body) {
       (uint32_t)numparams + is_vararg + has_kwargs + nkwo + 2 > maxstack)
     return nullptr;
   for (uint32_t i = 0; i < ntry; i++) {
-    if (tbs[i].start > tbs[i].end || tbs[i].end > ncode || tbs[i].handler > ncode)
+    // handler == ncode 亦越界（pc 越过末指令执行）——>= 收口
+    if (tbs[i].start > tbs[i].end || tbs[i].end > ncode || tbs[i].handler >= ncode)
       return nullptr;
   }
   // 组装
   Proto* p = alloc_proto(vm, ncode, nk, nprotos, nup, npn, ntry, nkwo);
+  if (!p) return nullptr;  // A10：分配失败
   p->name = name;
   p->source = source;
   p->module_name = modname;

@@ -1387,14 +1387,23 @@ void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
           return;
         }
       }
-      if (!in->attrs) in->attrs = pyl_new_dict(vm);
+      if (!in->attrs) {
+        in->attrs = pyl_new_dict(vm);
+        // B2：首建边无屏障——OLD 实例惰性建表（如 self.cache={}）时新生 dict
+        // 下轮 minor 无人标记即被回收，in->attrs 悬挂（覆写路径 1386 有 barrier，
+        // 恰漏"建表"边）
+        gc_barrier(vm, (GCObject*)in, v_ptrv(in->attrs));
+      }
       dict_set(vm, in->attrs, v_ptrv(name), v);
       in->attrs_version++;  // 形状变化（新键插入）：IC/迭代器失效
       return;
     }
     if (o->tt == T_MODULE) {
       Module* m = (Module*)o;
-      if (!m->globals) m->globals = pyl_new_dict(vm);
+      if (!m->globals) {
+        m->globals = pyl_new_dict(vm);
+        gc_barrier(vm, (GCObject*)m, v_ptrv(m->globals));  // B2：同上（首建边）
+      }
       dict_set(vm, m->globals, v_ptrv(name), v);
       return;
     }
@@ -1413,7 +1422,10 @@ void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
     }
     if (o->tt == T_TYPE) {
       Type* t = (Type*)o;
-      if (!t->dict) t->dict = pyl_new_dict(vm);
+      if (!t->dict) {
+        t->dict = pyl_new_dict(vm);
+        gc_barrier(vm, (GCObject*)t, v_ptrv(t->dict));  // B2：同上（首建边）
+      }
       dict_set(vm, t->dict, v_ptrv(name), v);
       return;
     }

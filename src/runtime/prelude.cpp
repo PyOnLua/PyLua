@@ -15,8 +15,10 @@ static const char* PRELUDE_SRC =
     "        if len(self.args) == 0:\n"
     "            return ''\n"
     "        return str(tuple(self.args))\n"
-    "    def __repr__(self):\n"
-    "        return '<' + type(self).__name__ + ' object>'\n"
+    "    def __repr__(self):  # C16：CPython 形态 E('x')/E()（原 <E object>）\n"
+    "        if len(self.args) == 0:\n"
+    "            return type(self).__name__ + '()'\n"
+    "        return type(self).__name__ + repr(tuple(self.args))\n"
     "class Exception(BaseException):\n"
     "    pass\n"
     "class ArithmeticError(Exception):\n"
@@ -108,7 +110,9 @@ static const char* PRELUDE_SRC =
     "        self._data = {}\n"
     "    def __setitem__(self, k, v):\n"
     "        def _dead(ref, k=k):\n"
-    "            self._data.pop(k, None)\n"
+    "            cur = self._data.get(k)\n"
+    "            if cur is ref:  # C1：同一性校验——覆写后的旧值回调不得误删活新条目\n"
+    "                self._data.pop(k, None)\n"
     "        self._data[k] = weakref.ref(v, _dead)\n"
     "    def __getitem__(self, k):\n"
     "        r = self._data.get(k)\n"
@@ -142,7 +146,6 @@ static const char* PRELUDE_SRC =
     "            if r is not None and r() is not None:\n"
     "                yield k\n"
     "weakref.WeakValueDictionary = _WVD\n"
-    "del _WVD\n"
     "del _WVD\n";
 
 void rt_run_prelude(VM& vm) {
@@ -226,8 +229,11 @@ static const char* ITERTOOLS_SRC =
     "        for _ in range(times):\n"
     "            yield obj\n"
     "def cycle(it):\n"
-    "    saved = list(it)\n"
-    "    while True:\n"
+    "    saved = []  # C8：惰性收存（CPython 同型）——cycle(count()) 不再全量物化挂死\n"
+    "    for x in it:\n"
+    "        saved.append(x)\n"
+    "        yield x\n"
+    "    while saved:\n"
     "        for x in saved:\n"
     "            yield x\n"
     "def takewhile(pred, it):\n"
@@ -248,21 +254,25 @@ static const char* ITERTOOLS_SRC =
     "            yield x\n"
     "def zip_longest(*its, fillvalue=None):\n"
     "    iters = [iter(x) for x in its]\n"
+    "    _miss = ('__zl__',)  # C2：内部哨兵——真值恰等于 fillvalue 的元素不再被误判耗尽\n"
     "    while True:\n"
     "        vals = []\n"
     "        active = False\n"
     "        for i in range(len(iters)):\n"
-    "            v = next(iters[i], fillvalue)\n"
-    "            if v is not fillvalue:\n"
+    "            v = next(iters[i], _miss)\n"
+    "            if v is not _miss:\n"
     "                active = True\n"
-    "            vals.append(v)\n"
+    "                vals.append(v)\n"
+    "            else:\n"
+    "                vals.append(fillvalue)\n"
     "        if not active:\n"
     "            return\n"
     "        yield tuple(vals)\n"
     "def accumulate(it, func=None):\n"
-    "    total = None\n"
+    "    _unset = ('__acc__',)  # C8：哨兵初值——首元素为 None 不再被吞\n"
+    "    total = _unset\n"
     "    for x in it:\n"
-    "        if total is None:\n"
+    "        if total is _unset:\n"
     "            total = x\n"
     "        elif func is None:\n"
     "            total = total + x\n"
@@ -299,16 +309,42 @@ static const char* FUNCTOOLS_SRC =
     "        merged = dict(self._kw)\n"
     "        merged.update(kw2)\n"
     "        return self._fn(*self._a, *a2, **merged)\n"
-    "def lru_cache(fn):\n"
-    "    cache = {}\n"
-    "    def wrapper(*a):\n"
-    "        key = a\n"
-    "        if key in cache:\n"
-    "            return cache[key]\n"
-    "        r = fn(*a)\n"
-    "        cache[key] = r\n"
+    "class _LruWrapper:  # C9：收 kwargs + maxsize 淘汰 + cache_info（原无界且拒 kw）\n"
+    "    def __init__(self, fn, maxsize):\n"
+    "        self._fn = fn\n"
+    "        self._maxsize = maxsize\n"
+    "        self._cache = {}\n"
+    "        self._order = []\n"
+    "        self._hits = 0\n"
+    "        self._misses = 0\n"
+    "    def __call__(self, *a, **kw):\n"
+    "        items = list(kw.items())\n"
+    "        items.sort()\n"
+    "        key = (a, tuple(items))\n"
+    "        if key in self._cache:\n"
+    "            self._hits = self._hits + 1\n"
+    "            return self._cache[key]\n"
+    "        self._misses = self._misses + 1\n"
+    "        r = self._fn(*a, **kw)\n"
+    "        self._cache[key] = r\n"
+    "        self._order.append(key)\n"
+    "        if self._maxsize is not None and len(self._order) > self._maxsize:\n"
+    "            old = self._order.pop(0)\n"
+    "            del self._cache[old]\n"
     "        return r\n"
-    "    return wrapper\n";
+    "    def cache_info(self):\n"
+    "        return (self._hits, self._misses, len(self._cache), self._maxsize)\n"
+    "    def cache_clear(self):\n"
+    "        self._cache = {}\n"
+    "        self._order = []\n"
+    "        self._hits = 0\n"
+    "        self._misses = 0\n"
+    "def lru_cache(fn=None, maxsize=128):\n"
+    "    def deco(f):\n"
+    "        return _LruWrapper(f, maxsize)\n"
+    "    if fn is None:\n"
+    "        return deco\n"
+    "    return deco(fn)\n";
 
 static const char* COLLECTIONS_SRC =
     "class Counter:\n"
@@ -327,6 +363,10 @@ static const char* COLLECTIONS_SRC =
     "    def __iter__(self):\n"
     "        return iter(list(self._d.keys()))\n"
     "    def update(self, it):\n"
+    "        if hasattr(it, 'keys'):  # C3：mapping 按值累计（原一律按 +1 计——计数值被丢）\n"
+    "            for k in it.keys():\n"
+    "                self._d[k] = self._d.get(k, 0) + it[k]\n"
+    "            return\n"
     "        for x in it:\n"
     "            self._d[x] = self._d.get(x, 0) + 1\n"
     "    def most_common(self, n=None):\n"
@@ -338,12 +378,14 @@ static const char* COLLECTIONS_SRC =
     "    def keys(self):\n"
     "        return self._d.keys()\n"
     "class defaultdict:\n"
-    "    def __init__(self, factory):\n"
-    "        self._factory = factory\n"
+    "    def __init__(self, factory=None):  # 无参构造不再必炸（缺键 KeyError，CPython 同）\n"
+    "        self.default_factory = factory  # 公开属性名（CPython 同名）\n"
     "        self._d = {}\n"
     "    def __getitem__(self, k):\n"
     "        if k not in self._d:\n"
-    "            self._d[k] = self._factory()\n"
+    "            if self.default_factory is None:\n"
+    "                raise KeyError(k)\n"
+    "            self._d[k] = self.default_factory()\n"
     "        return self._d[k]\n"
     "    def __setitem__(self, k, v):\n"
     "        self._d[k] = v\n"
@@ -358,24 +400,54 @@ static const char* COLLECTIONS_SRC =
     "    def get(self, k, d=None):\n"
     "        return self._d.get(k, d)\n"
     "class deque:\n"
+    "    # C13：头索引实现——appendleft/popleft 均摊 O(1)（原 insert(0)/pop(0) 为 O(n)）\n"
     "    def __init__(self, it=None):\n"
     "        self._q = list(it) if it is not None else []\n"
+    "        self._h = 0\n"
+    "    def _live(self):\n"
+    "        if self._h:\n"
+    "            self._q = self._q[self._h:]\n"
+    "            self._h = 0\n"
     "    def append(self, x):\n"
     "        self._q.append(x)\n"
     "    def appendleft(self, x):\n"
-    "        self._q.insert(0, x)\n"
+    "        self._h = self._h - 1\n"
+    "        if self._h >= 0:\n"
+    "            self._q[self._h] = x\n"
+    "        else:\n"
+    "            self._q.insert(0, x)\n"
+    "            self._h = 0\n"
     "    def pop(self):\n"
+    "        self._live()\n"
     "        return self._q.pop()\n"
     "    def popleft(self):\n"
-    "        return self._q.pop(0)\n"
+    "        if self._h >= len(self._q):\n"
+    "            raise IndexError('pop from an empty deque')\n"
+    "        v = self._q[self._h]\n"
+    "        self._h = self._h + 1\n"
+    "        if self._h * 2 >= len(self._q):\n"
+    "            self._live()\n"
+    "        return v\n"
     "    def extend(self, it):\n"
+    "        self._live()\n"
     "        self._q.extend(it)\n"
+    "    def extendleft(self, it):\n"
+    "        for x in it:\n"
+    "            self.appendleft(x)\n"
+    "    def rotate(self, n=1):\n"
+    "        self._live()\n"
+    "        if not self._q:\n"
+    "            return\n"
+    "        n = n % len(self._q)\n"
+    "        if n:\n"
+    "            self._q = self._q[-n:] + self._q[:-n]\n"
     "    def clear(self):\n"
-    "        self._q.clear()\n"
+    "        self._q = []\n"
+    "        self._h = 0\n"
     "    def __len__(self):\n"
-    "        return len(self._q)\n"
+    "        return len(self._q) - self._h\n"
     "    def __iter__(self):\n"
-    "        return iter(list(self._q))\n"
+    "        return iter(list(self._q[self._h:]))\n"
     "def namedtuple(name, fields):\n"
     "    if isinstance(fields, str):\n"
     "        fl = fields.replace(',', ' ').split()\n"
@@ -396,7 +468,18 @@ static const char* COLLECTIONS_SRC =
     "        for f in fl:\n"
     "            d[f] = getattr(self, f)\n"
     "        return d\n"
-    "    ns = {'__init__': __init__, '__repr__': __repr__, '_fields': tuple(fl), '_asdict': _asdict}\n"
+    "    def __eq__(self, other):  # C10：值相等（原按身份比较，值相同的两实例 != ）\n"
+    "        try:\n"
+    "            for f in fl:\n"
+    "                if getattr(self, f) != getattr(other, f):\n"
+    "                    return False\n"
+    "            return True\n"
+    "        except Exception:\n"
+    "            return False\n"
+    "    def __hash__(self):\n"
+    "        return hash(tuple([getattr(self, f) for f in fl]))\n"
+    "    ns = {'__init__': __init__, '__repr__': __repr__, '__eq__': __eq__, '__hash__': __hash__,\n"
+    "          '_fields': tuple(fl), '_asdict': _asdict}\n"
     "    return __create_class__(name, (), ns)\n";
 
 // ============================================================
@@ -437,7 +520,8 @@ class Future:
         self._done = False
         self._result = None
         self._exc = None
-        self._callbacks = []
+        self._cancelled = False  # C12：显式状态位（原按异常类型判定——正常失败
+        self._callbacks = []     # set_exception(CancelledError()) 会被误判为已取消）
     def get_loop(self):
         return self._loop
     def done(self):
@@ -475,14 +559,17 @@ class Future:
         if self._done:
             return False
         self._exc = CancelledError()
+        self._cancelled = True
         self._done = True
         self._schedule_callbacks()
         return True
     def cancelled(self):
-        return self._done and isinstance(self._exc, CancelledError)
+        return self._cancelled
     def _schedule_callbacks(self):
-        while len(self._callbacks) > 0:
-            fn = self._callbacks.pop(0)
+        # C13：整批换出（原 pop(0) 逐个——每回调 O(n)）
+        cbs = self._callbacks
+        self._callbacks = []
+        for fn in cbs:
             self._loop.call_soon(fn, self)
     def __await__(self):
         yield self                    # 挂起：Task.__step 收到本 Future
@@ -529,9 +616,13 @@ class Task(Future):
             else:
                 r = self._coro.send(v)
         except CancelledError as e:   # 先于 Exception：CancelledError 属 BaseException 不被下支捕获
-            self.set_exception(e)    # 任务取消终结（cancelled() 按异常类型判定）
+            self.set_exception(e)    # 任务取消终结
+            self._cancelled = True   # C12：状态位随终结置位（Task 经 throw/cancel 路径不经 Future.cancel）
             return
         except Exception as e:        # 协程终结于异常 → Task 失败
+            self.set_exception(e)
+            return
+        except BaseException as e:   # C12：GeneratorExit 等非 Exception 终结不再穿出打断循环
             self.set_exception(e)
             return
         self._post(r)
@@ -556,8 +647,12 @@ class Task(Future):
                 r = self._coro.throw(e)  # 注入 await 点（异常穿透；含被取消 fut 的 CancelledError）
             except CancelledError as e2:
                 self.set_exception(e2)   # 取消注入未被协程捕获 → 任务取消终结
+                self._cancelled = True   # C12：状态位随终结置位
                 return
             except Exception as e2:
+                self.set_exception(e2)
+                return
+            except BaseException as e2:  # C12：非 Exception 终结兜底
                 self.set_exception(e2)
                 return
             self._post(r)               # 三态同 send：捕获后续跑 / 挂新 Future / return
@@ -567,7 +662,8 @@ class Task(Future):
 # ---------- base_events.py：事件循环（_ready FIFO + _scheduled 定时器堆语义）----------
 class _EventLoop:
     def __init__(self):
-        self._ready = []              # Handle FIFO（deque 语义：pop(0)）
+        self._ready = []              # Handle FIFO（append 尾进 + _ri 游标读——C13 免 pop(0) 搬移）
+        self._ri = 0                  # 读游标（已消费前缀；过半即压缩）
         self._scheduled = []          # TimerHandle 列表（heap 语义：每次取 _when 最小）
         self._stopping = False
         self._running = False
@@ -577,6 +673,10 @@ class _EventLoop:
         return Future(loop=self)
     def _call_soon(self, callback, args):
         self._ready.append(Handle(callback, args, self))
+    def _compact_ready(self):
+        if self._ri > 32 and self._ri * 2 >= len(self._ready):
+            self._ready = self._ready[self._ri:]
+            self._ri = 0
     def call_soon(self, callback, *args):
         self._call_soon(callback, args)
     def call_later(self, delay, callback, *args):
@@ -591,6 +691,7 @@ class _EventLoop:
             _threads_drain()   # threads（v0.10）：收割就绪的线程/channel 等待（非阻塞）
         now = self.time()
         rest = []
+        nearest = None         # C13：未到期 timer 的最近时刻——分区循环顺带求出
         for h in self._scheduled:
             if h._cancelled:
                 continue
@@ -598,18 +699,17 @@ class _EventLoop:
                 self._ready.append(h)
             else:
                 rest.append(h)
+                if nearest is None or h._when < nearest:
+                    nearest = h._when
         self._scheduled = rest
-        if len(self._ready) == 0:
+        self._compact_ready()
+        if self._ri >= len(self._ready):
             # 空转点（v0.9）：有挂起的 async socket 操作 → 底层 poll（平台最优
             # 后端：Win=IOCP / Linux=epoll / macOS,BSD,iOS=kqueue / 其余 select）
             # 阻塞至最早 timer 到期或首个完成；事件即刻注入回调队列
             timeout_ms = -1
-            if len(self._scheduled) > 0:
-                d = (self._scheduled[0]._when - now) * 1000
-                for h in self._scheduled:
-                    d2 = (h._when - now) * 1000
-                    if d2 < d:
-                        d = d2
+            if nearest is not None:
+                d = (nearest - now) * 1000
                 timeout_ms = int(d) if d > 0 else 0
             if __aio_pending() > 0 or (_threads_waiting is not None and _threads_waiting()):
                 # threads 挂起等待时同样走 poll：跨线程唤醒（Win=PQCS / POSIX=self-pipe）
@@ -617,17 +717,15 @@ class _EventLoop:
                 for ev in __aio_poll_take(timeout_ms):
                     _aio_dispatch(ev)
                 return
-            if len(self._scheduled) > 0:
-                nearest = self._scheduled[0]._when
-                for h in self._scheduled:
-                    if h._when < nearest:
-                        nearest = h._when
+            if nearest is not None:
                 d = nearest - self.time()
                 if d > 0:
                     time.sleep(d)     # 纯脚本段：空转至最近到期（无 I/O 句柄）
                 return
             raise RuntimeError('Event loop is empty (deadlock: no ready/timer callbacks)')
-        self._ready.pop(0)._run()
+        h = self._ready[self._ri]
+        self._ri = self._ri + 1
+        h._run()
     def is_running(self):
         return self._running
     def run_forever(self):
@@ -915,11 +1013,12 @@ async def open_stream(host, port, encoding=None, errors='strict'):
     return (StreamReader(fd, encoding, errors), StreamWriter(fd, encoding, errors))
 
 # ---- TaskGroup（v0.12）：结构化并发（3.11 形状子集）----
-# 语言无 async with → 显式 join 收口：
+# 形状差异（语言已有 async with/for 与取消基建——本类仍为显式 join 收口）：
 #     tg = asyncio.TaskGroup()
 #     tg.create_task(c1()); tg.create_task(c2())
 #     await tg.join()
-# 语义差异（无取消基建）：失败不中断兄弟任务，全部结束后抛 ExceptionGroup
+# 语义：任一任务失败 → cancel 其余兄弟，全部结束后抛 ExceptionGroup（join 文档串
+# 同口径；旧注"失败不中断兄弟"为取消基建落地前的陈迹）
 class ExceptionGroup(Exception):
     """异常组（3.11 内建类的脚本级对应物；无 except* 语法——常规 except 捕获）"""
     def __init__(self, message, exceptions):
@@ -1159,7 +1258,15 @@ class timedelta:
     def __mul__(self, n):
         if isinstance(n, int):
             return timedelta._mk(self._us * n)
-        return timedelta._mk(int(self._us * n))
+        # C10：float 乘四舍五入到偶（CPython 同型；原向零截断——3µs*0.5 得 1 非 2）
+        v = self._us * n
+        f = int(v)
+        r = v - f
+        if r > 0.5 or (r == 0.5 and f % 2 != 0):
+            f = f + 1
+        elif r < -0.5 or (r == -0.5 and f % 2 != 0):
+            f = f - 1
+        return timedelta._mk(f)
     def __rmul__(self, n):
         return self.__mul__(n)
     def __floordiv__(self, other):
@@ -1229,14 +1336,18 @@ class timezone:
         sign = '+' if us >= 0 else '-'
         if us < 0:
             us = -us
+        # C5：秒位在非零时保留、微秒走小数点（CPython：带微秒恒显秒位）
         secs, mus = divmod(us, 1000000)
         h = secs // 3600
         mi = (secs // 60) % 60
+        ss = secs % 60
         if mus:
-            return 'UTC%s%02d:%02d:%06d' % (sign, h, mi, mus)
+            return 'UTC%s%02d:%02d:%02d.%06d' % (sign, h, mi, ss, mus)
+        if ss:
+            return 'UTC%s%02d:%02d:%02d' % (sign, h, mi, ss)
         return 'UTC%s%02d:%02d' % (sign, h, mi)
     def __repr__(self):
-        return 'datetime.timezone(timedelta(seconds=%d))' % (self._offset // 1000000)
+        return 'datetime.timezone(datetime.timedelta(seconds=%d))' % (self._offset // 1000000)
 
 timezone.utc = timezone(timedelta(0))
 
@@ -1254,6 +1365,10 @@ class datetime:
                  microsecond=0, tzinfo=None):
         if not (1 <= month <= 12 and 1 <= day <= 31):
             raise ValueError('invalid date')
+        # C10：时分秒/微秒分量范围校验（原可构造 hour=99 / microsecond=1e6）
+        if not (0 <= hour <= 23 and 0 <= minute <= 59 and
+                0 <= second <= 59 and 0 <= microsecond <= 999999):
+            raise ValueError('hour/minute/second/microsecond out of range')
         if _civil_from_days(_days_from_civil(year, month, day)) != (year, month, day):
             raise ValueError('day is out of range for month')  # 如 2 月 29 日平年
         self.year = year
@@ -1289,11 +1404,17 @@ class datetime:
     def fromtimestamp(cls, ts, tz=None):
         whole = int(ts)
         mus = int((ts - whole) * 1000000 + (0.5 if ts >= 0 else -0.5))
+        if mus >= 1000000:  # C10：四舍五入进位（原可产出 microsecond=1000000）
+            whole = whole + 1
+            mus = mus - 1000000
         if tz is None:
             lt = time.localtime(whole)
             return cls(lt['year'], lt['month'], lt['day'], lt['hour'],
                        lt['minute'], lt['second'], mus, None)
-        gt = time.gmtime(whole)
+        # C4：aware 字段取 tz 当地墙钟（UTC + 偏移），配 _total_us 的 −offset 还原
+        # 绝对时刻（原直用 gmtime 分量贴 tz——.timestamp() 差 −offset、.hour 显 UTC）
+        off = getattr(tz, '_offset', 0)
+        gt = time.gmtime(whole + off // 1000000)
         return cls(gt['year'], gt['month'], gt['day'], gt['hour'],
                    gt['minute'], gt['second'], mus, tz)
     @classmethod
@@ -1377,9 +1498,17 @@ class datetime:
             sign = '+' if us >= 0 else '-'
             if us < 0:
                 us = -us
-            h = us // 3600000000
-            mi = (us // 60000000) % 60
-            head = head + '%s%02d:%02d' % (sign, h, mi)
+            # C5：秒/微秒口径与 timezone.__str__ 对齐（原恒 hh:mm 且微秒被吞）
+            secs, mus = divmod(us, 1000000)
+            h = secs // 3600
+            mi = (secs // 60) % 60
+            ss = secs % 60
+            if mus:
+                head = head + '%s%02d:%02d:%02d.%06d' % (sign, h, mi, ss, mus)
+            elif ss:
+                head = head + '%s%02d:%02d:%02d' % (sign, h, mi, ss)
+            else:
+                head = head + '%s%02d:%02d' % (sign, h, mi)
         return head
     def __repr__(self):
         return ('datetime.datetime(%d, %d, %d, %d, %d, %d' %
@@ -1461,31 +1590,9 @@ def join(t, timeout=None):
 def is_alive(t):
     return __th_alive(t)
 
-_WATCH = {}
-
-def _drain():
-    for obj in list(_WATCH.keys()):
-        r = __th_watch(obj)
-        if r is not None:
-            fut = _WATCH.pop(obj)
-            if not fut.done():
-                fut.set_result(r)
-
-def _waiting():
-    return len(_WATCH) > 0
-
-asyncio._threads_drain = _drain
-asyncio._threads_waiting = _waiting
-
-async def ajoin(t):
-    r = __th_watch(t)
-    if r is None:
-        fut = asyncio.get_event_loop().create_future()
-        _WATCH[t] = fut
-        r = await fut
-    if not r[0]:
-        raise RuntimeError('thread failed: ' + r[1])
-    return serialize.loads(r[1])
+# C14：曾在此处存在一版 _WATCH/_drain/_waiting/async ajoin 的先行定义（随后即被
+# 下方实现整体覆写——纯死代码，且 async def 形态恰是下述 bootstrap 约束所禁），
+# 已删；live 实现自下方 _WATCH 起
 # 设计：本模块**零 async def**——arecv/ajoin 为纯同步函数，直接返回（可能已完成
 # 的）Future：就绪路径立即 set_result/set_exception（await 一拍后恢复）；挂起路径
 # 登记 _WATCH[obj] = (fut, kind)，由 _drain 在事件循环轮首做结果变换并完成 Future。
@@ -1556,8 +1663,9 @@ def __th_main(mod, qual, args_ser, cids):
 // argparse 模块（v0.12）：CLI 参数解析——CPython 观感子集（位置参数、-f/--flag、
 // store/store_true/store_false/store_const/append/count/help、type/choices/default/
 // required/dest/metavar、--flag=value、add_subparsers/set_defaults、format_usage/
-// format_help）。不支持：nargs、长选项前缀缩写、互斥组、parse_known_args、-fvalue
-// 连写。error() → stderr + exit(2)（硬退出，CLI 观感一致）；依赖 sys.argv（CLI 填充）
+// format_help、nargs 全型（?/*/+/N，v0.12 #9 交付——本行旧注"不支持 nargs"为陈迹）。
+// 不支持：长选项前缀缩写、互斥组、parse_known_args、-fvalue 连写。
+// error() → stderr + exit(2)（硬退出，CLI 观感一致）；依赖 sys.argv（CLI 填充）
 // v0.12：io 模块——StringIO/BytesIO 内存流（D9 纯内存走语言库）+ IOBase 形状 +
 // open 别名 + SEEK 常量。简化差异（对 CPython）：seek 超尾钳到 [0,len]（CPython
 // 允许越界+填充）、truncate 不补 \0、readlines 的 hint 忽略、脚本层 write 拼接 O(n)
@@ -2088,18 +2196,24 @@ class ArgumentParser:
             ns._set(a.dest, value)
 
     # v0.12 #9：nargs 消费——返回 (vals, next_i)。遇选项 token / 耗尽 / 达上限停；
-    # '+' 下限 1（不足由调用方 error）；N 恰好 N（不足 error）
-    def _take_nargs(self, argv, i, a):
+    # '+' 下限 1（不足由调用方 error）；N 恰好 N（不足 error）。
+    # C6：'?' 亦拒选项样式 token（原无条件吞下一个 '--other'）；reserve 为后续
+    # 位置槽的最少需求数——'*' 贪婪上限扣除之（给后续必填位置留位，CPython 回溯近似）
+    def _take_nargs(self, argv, i, a, reserve=0):
         nn = a.nargs
         if nn == '?':
             if i < len(argv):
-                return [argv[i]], i + 1
+                t = argv[i]
+                if not (t.startswith('-') and len(t) > 1 and not _is_negative_number(t)):
+                    return [t], i + 1
             return [], i
         mn = 1 if nn == '+' else 0
-        mx = len(argv) - i
+        mx = len(argv) - i - (0 if isinstance(nn, int) else reserve)
         if isinstance(nn, int):
             mn = nn
             mx = nn
+        if mx < 0:
+            mx = 0
         vals = []
         j = i
         while j < len(argv) and len(vals) < mx:
@@ -2124,6 +2238,13 @@ class ArgumentParser:
                 ns._set(a.dest, out[0])
             elif a.const is not None:  # 选项出现但无值 → const（CPython；否则 default 预填）
                 ns._set(a.dest, a.const)
+            return
+        if a.action == 'append':  # C29 杂项：append × nargs 追加整个列表（原覆盖）
+            cur = getattr(ns, a.dest, None)
+            if not isinstance(cur, list):
+                cur = []
+                ns._set(a.dest, cur)
+            cur.append(out)
             return
         ns._set(a.dest, out)
 
@@ -2268,7 +2389,14 @@ class ArgumentParser:
                 a = self._positionals[pi]
                 pi += 1
                 if a.nargs is not None:
-                    vals, i = self._take_nargs(argv, i, a)
+                    reserve = 0  # C6：后续位置槽最少需求（'*' 上限扣除——末位留给必填槽）
+                    for q in range(pi, len(self._positionals)):
+                        np2 = self._positionals[q].nargs
+                        if np2 is None or np2 == '+':
+                            reserve = reserve + 1
+                        elif isinstance(np2, int):
+                            reserve = reserve + np2
+                    vals, i = self._take_nargs(argv, i, a, reserve)
                     self._store_nargs(ns, a, vals)
                     continue
                 self._store(ns, a, tok)
@@ -2381,12 +2509,14 @@ class Path:
         abs = False
         for a in args:
             if isinstance(a, Path):
-                raw.extend(list(a.parts))
-                if a._abs:
+                if a._abs:  # C7：绝对 Path 段重置先前累积（CPython 同；并修 '/' 重复拼）
                     abs = True
+                    raw = []
+                raw.extend(list(a.parts[1:] if a._abs else a.parts))
             elif isinstance(a, str):
                 if a.startswith('/') or a.startswith('\\'):
                     abs = True
+                    raw = []  # C7：绝对段重置（CPython：Path('a','/b') → '/b'）
                 raw.extend(_split_parts(a))
             else:
                 raise TypeError('Path() argument must be str or Path, not %s'
@@ -2399,8 +2529,9 @@ class Path:
         rest = pl[1:] if abs else pl
         last = rest[len(rest) - 1] if len(rest) > 0 else ''
         self.name = last
-        if last != '' and '.' in last[1:]:
-            di = last.rfind('.')
+        # C7：CPython 判据——点须非首且非尾（'..'/ 'a.' → ''；原 Path('..').suffix='.'）
+        di = last.rfind('.')
+        if 0 < di and di < len(last) - 1:
             self.suffix = last[di:]
             self.stem = last[:di]
         else:
@@ -2453,11 +2584,16 @@ class Path:
             return ''.join(out)
         base = str(self)
         segs = pattern.split('/')
-        # '**' 段 = 零或多层目录（(?:[^/]+/)*，CPython glob 语义——**/*.txt 含根层）
+        # '**' 段 = 零或多层目录（(?:[^/]+/)*，CPython glob 语义——**/*.txt 含根层）；
+        # C7：** 作尾段时改编译 (?:[^/]+/)*[^/]*——原尾 / 使任何候选（无尾 /）不匹配，
+        # p.glob('**') 恒空
         parts = []
-        for s in segs:
+        for si, s in enumerate(segs):
             if s == '**':
-                parts.append('(?:[^/]+/)*')   # 自含尾 /
+                if si == len(segs) - 1:
+                    parts.append('(?:[^/]+/)*[^/]*')
+                else:
+                    parts.append('(?:[^/]+/)*')   # 自含尾 /
             else:
                 parts.append(seg_rx(s))
         full = ''
@@ -2579,8 +2715,11 @@ class Path:
             f.close()
 
     def mkdir(self, exist_ok=False, parents=False):
-        if exist_ok and self.exists():
-            return
+        if os.path.isdir(self._s):
+            if exist_ok:
+                return
+        elif self.exists():  # C7 杂项：存在的是文件——CPython FileExistsError（原静默返回）
+            raise OSError("File exists: '%s'" % str(self))
         if parents:  # v0.12 #10：逐层建（os 无 makedirs）
             cur = []
             for part in str(self).replace(os.sep, '/').split('/'):
@@ -2624,10 +2763,12 @@ class LogRecord:
         self.msg = msg
         self.args = args
         self.message = (msg % tuple(args)) if args else msg
-        self.lt = time.localtime(int(time.time()))
-        self.asctime = '%04d-%02d-%02d %02d:%02d:%02d' % (
+        t = time.time()
+        self.lt = time.localtime(int(t))
+        self.msecs = int((t - int(t)) * 1000)  # C11：真毫秒（原恒 '000'）
+        self.asctime = '%04d-%02d-%02d %02d:%02d:%02d,%03d' % (
             self.lt['year'], self.lt['month'], self.lt['day'],
-            self.lt['hour'], self.lt['minute'], self.lt['second'])
+            self.lt['hour'], self.lt['minute'], self.lt['second'], self.msecs)
 
 class Formatter:
     def __init__(self, fmt=None, datefmt=None):
@@ -2646,15 +2787,17 @@ class Formatter:
         s = s.replace('%S', '%02d' % lt['second'])
         return s
     def format(self, record):
+        # C11：消息最后落位（一次性占位）——原顺序 replace 会让消息文本里的
+        # %(levelname)s 等被二次展开（CPython %-字典格式化无二次展开）
         s = self._fmt
-        s = s.replace('%(message)s', record.message)
+        s = s.replace('%(message)s', '\x00MSG\x00')
         s = s.replace('%(name)s', record.name)
         s = s.replace('%(levelname)s', record.levelname)
         s = s.replace('%(levelno)s', str(record.levelno))
         s = s.replace('%(asctime)s', self.formatTime(record))
         s = s.replace('%(module)s', record.name)
-        s = s.replace('%(msecs)s', '000')
-        return s
+        s = s.replace('%(msecs)s', '%03d' % record.msecs)
+        return s.replace('\x00MSG\x00', record.message)
 
 class Handler:
     def __init__(self, level=NOTSET):
@@ -2796,8 +2939,10 @@ class Logger:
     def exception(self, msg, *args):
         self._log(ERROR, msg, args)   # 无 traceback 基建：按 ERROR 输出
     def log(self, lv, msg, *args):
-        if isinstance(lv, int):
-            self._log(lv, msg, args)
+        if not isinstance(lv, int):  # C29 杂项：非法级别报错（原静默忽略）
+            raise TypeError('Logger.log() level must be an int, not %s'
+                            % type(lv).__name__)
+        self._log(lv, msg, args)
 
 _root = Logger('root')
 _registry = {'root': _root}
@@ -2931,11 +3076,11 @@ class _GzReader:   # gzip.open('rb')：整缓冲解压，包 BytesIO（带 name�
         f.close()
         self.name = path
         self._buf = io.BytesIO(decompress(b))
-        self._closed = False
+        self.closed = False  # C15：公开 closed 属性（原 _closed——f.closed 即 AttributeError）
     def readable(self):
         return True
     def seekable(self):
-        return False
+        return True  # C15：底座 BytesIO 本就可 seek（整缓冲形态）
     def writable(self):
         return False
     def read(self, size=-1):
@@ -2944,9 +3089,15 @@ class _GzReader:   # gzip.open('rb')：整缓冲解压，包 BytesIO（带 name�
         return self._buf.readline(size)
     def readlines(self, hint=-1):
         return self._buf.readlines(hint)
+    def seek(self, *a):
+        return self._buf.seek(*a)
+    def tell(self):
+        return self._buf.tell()
+    def __iter__(self):
+        return iter(self._buf.readlines())
     def close(self):
         self._buf.close()
-        self._closed = True
+        self.closed = True
     def __enter__(self):
         return self
     def __exit__(self, *e):
@@ -2958,17 +3109,18 @@ class _GzWriter:   # gzip.open('wb')：缓冲全量、close 一次落盘（v0.13
         self._path = path
         self._lvl = compresslevel
         self._b = bytearray()
-        self._closed = False
+        self.closed = False
     def writable(self):
         return True
     def write(self, data):
-        if self._closed:
+        if self.closed:
             raise ValueError('I/O operation on closed file')
         self._b.extend(data)
+        return len(data)  # C15：返回字节数（CPython 同；原返回 None）
     def close(self):
-        if self._closed:
+        if self.closed:
             return
-        self._closed = True
+        self.closed = True
         f = _bopen(self._path, 'wb')
         f.write(compress(bytes(self._b), self._lvl))
         f.close()
@@ -2978,12 +3130,68 @@ class _GzWriter:   # gzip.open('wb')：缓冲全量、close 一次落盘（v0.13
         self.close()
         return False
 
-def open(path, mode='rb', compresslevel=9):
+class _GzTextReader:  # C15：gzip.open('rt')——整缓冲解压 + 解码包 StringIO
+    def __init__(self, path, encoding='utf-8'):
+        r = _GzReader(path)
+        self.name = path
+        self._buf = io.StringIO(r.read().decode(encoding))
+        r.close()
+        self.closed = False
+    def readable(self):
+        return True
+    def writable(self):
+        return False
+    def read(self, size=-1):
+        return self._buf.read(size)
+    def readline(self, size=-1):
+        return self._buf.readline(size)
+    def readlines(self, hint=-1):
+        return self._buf.readlines(hint)
+    def seek(self, *a):
+        return self._buf.seek(*a)
+    def tell(self):
+        return self._buf.tell()
+    def __iter__(self):
+        return iter(self._buf.readlines())
+    def close(self):
+        self.closed = True
+    def __enter__(self):
+        return self
+    def __exit__(self, *e):
+        self.close()
+        return False
+
+class _GzTextWriter:  # C15：gzip.open('wt')——编码后走 _GzWriter
+    def __init__(self, path, encoding='utf-8', compresslevel=9):
+        self._w = _GzWriter(path, compresslevel)
+        self._enc = encoding
+        self.name = path
+        self.closed = False
+    def writable(self):
+        return True
+    def write(self, s):
+        n = self._w.write(s.encode(self._enc))
+        self.closed = self._w.closed
+        return n
+    def close(self):
+        self._w.close()
+        self.closed = True
+    def __enter__(self):
+        return self
+    def __exit__(self, *e):
+        self.close()
+        return False
+
+def open(path, mode='rb', compresslevel=9, encoding='utf-8'):
     if mode == 'rb':
         return _GzReader(path)
     if mode == 'wb':
         return _GzWriter(path, compresslevel)
-    raise ValueError("gzip.open mode must be 'rb' or 'wb'")
+    if mode == 'rt':
+        return _GzTextReader(path, encoding)
+    if mode == 'wt':
+        return _GzTextWriter(path, encoding, compresslevel)
+    raise ValueError("gzip.open mode must be 'rb', 'wb', 'rt' or 'wt'")
 )PYL";
 
 // v0.13：zipfile 模块（脚本形状层 over native 底座 __zip_*/__zipw_*——core/zip.cpp）。
@@ -3010,9 +3218,10 @@ class ZipInfo:
         return '<ZipInfo %r type=%d size=%d>' % (self.filename, self.compress_type, self.file_size)
 
 class ZipFile:
-    def __init__(self, path, mode='r'):
+    def __init__(self, path, mode='r', compression=ZIP_STORED):
         self._p = path
         self._mode = mode
+        self._compression = compression  # C15：write() 跟随（原恒 DEFLATED，CPython 缺省 STORED）
         self._closed = False
         self._names = []
         self._infos = {}
@@ -3048,7 +3257,7 @@ class ZipFile:
     def read(self, name):
         self._chk_open()
         if self._mode != 'r':
-            raise ValueError("read() requires mode 'r' or 'a'")
+            raise ValueError("read() requires mode 'r'")
         try:
             b = __zip_read(self._p, name)
         except ValueError as e:
@@ -3059,7 +3268,7 @@ class ZipFile:
     def writestr(self, name, data, compress_type=ZIP_STORED):
         self._chk_open()
         if self._mode != 'w':
-            raise ValueError("write() requires mode 'w', 'x', or 'a'")
+            raise ValueError("writestr() requires mode 'w'")
         if compress_type == ZIP_STORED:
             lvl = 0
         elif compress_type == ZIP_DEFLATED:
@@ -3081,7 +3290,7 @@ class ZipFile:
         f = open(path, 'rb')
         b = f.read()
         f.close()
-        self.writestr(arcname, b, ZIP_DEFLATED)
+        self.writestr(arcname, b, self._compression)
     def close(self):
         if self._closed:
             return

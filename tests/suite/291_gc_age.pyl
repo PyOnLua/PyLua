@@ -1,0 +1,47 @@
+# 291_gc_age — 审核轮 B2/B3：OLD 实例惰性首建 attrs（无屏障即悬）+ 协程
+# 挂起龄化（挂起后栈上幼年对象经 co_roots 重扫存活）。分代轮次由分配压驱动
+import gc
+
+class Box:
+    pass
+
+b = Box()
+for i in range(4):  # 推过两轮 minor → b 晋升 OLD
+    junk = [bytearray(300000), bytearray(300000)]
+    del junk
+b.cache = {'k': [11, 22]}  # OLD 实例首建 attrs（B2 前该 dict 下轮被收 → 悬挂）
+for i in range(4):
+    junk2 = [bytearray(300000), bytearray(300000)]
+    del junk2
+print(b.cache['k'][0] + b.cache['k'][1])
+
+# 协程：yield 后经历多轮 minor（协程晋升窗口）再恢复——acc 须仍存活
+def gen(n):
+    acc = []
+    for i in range(n):
+        acc.append(i * i)
+        yield i
+    return acc
+
+g = gen(50)
+s0 = next(g)
+for i in range(4):
+    junk3 = [bytearray(300000), bytearray(300000)]
+    del junk3
+s1 = next(g)
+s2 = next(g)
+print(s0, s1, s2)
+
+# 运行中晋升后 yield 的窗口（B3 原始场景）：长跑生成器多轮 resume/挂起交替
+g2 = gen(200)
+total = 0
+for i in range(30):
+    total += next(g2)
+    churn = [bytearray(120000)]
+    del churn
+print(total)
+
+# 挂起协程深栈对象存活核验（consume 后聚合值正确）
+g3 = gen(20)
+got = list(g3)
+print(sum(got), got[-1])

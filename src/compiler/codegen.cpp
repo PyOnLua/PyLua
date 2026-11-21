@@ -440,6 +440,11 @@ struct Codegen {
               int r = exp(fs, a);
               if (err.msg.size()) return 0;
               fs->emit(mk_iABC(OP_LIST_APPEND, lreg, r, 0));
+              // A4：值已入列表即消费——仅高水位时回落复用临时槽（解锁 250+ 实参；
+              // 常规调用保持原水位不动——存量 codegen 对参数区上方的活跃寄存器有
+              // 隐式依赖，无条件下沉在 threads+stress 下致值损坏，见审核轮复盘）
+              if (fs->nregs > 200)
+                fs->nregs = fs->nregs > lreg + 1 ? lreg + 1 : fs->nregs;
             }
           }
           fs->emit(mk_iABC(OP_CALL_LIST, callee, lreg, kw_made ? kreg + 1 : 0));
@@ -546,6 +551,10 @@ struct Codegen {
       case NK_OptCall: {  // f?.(args)：f 为 None → None 且实参不求值（仅位置实参）
         int callee = exp(fs, e->a);
         if (err.msg.size()) return 0;
+        // A4：实参直写 callee+1.. 须含基址校验绝对寄存器顶（iABC 8 位字段 + 250 帧上限）
+        if (callee + 1 + (int)e->kids.size() > 250) {
+          *fs->err = {e->line, "too many arguments"}; return 0;
+        }
         int isn = fs->reg();
         fs->emit(mk_iABC(OP_ISNONE, isn, callee, 0));
         uint32_t jcall = fs->emit(mk_iAsBx(OP_JMPF, isn, 0));
@@ -783,7 +792,8 @@ struct Codegen {
   }
 
   int emit_seq(FnState* fs, Node* e, int dst, bool is_tuple) {
-    if (e->kids.size() > 250) { *fs->err = {e->line, "literal too long"}; return 0; }
+    // A4：元素直写 dst+1.. 含基址校验（原只查元素数，dst>0 时可越 250 帧上限）
+    if (dst + 1 + (int)e->kids.size() > 250) { *fs->err = {e->line, "literal too long"}; return 0; }
     for (Node* k : e->kids) {
       if (k->star) { *fs->err = {k->line, "starred unpacking is only valid in assignment targets"}; return 0; }
     }
@@ -887,7 +897,7 @@ struct Codegen {
     bool has_kw = !e->names.empty() || has_dstar;
     int callee = exp(fs, e->a);
     if (err.msg.size()) return 0;
-    if (!has_kw && !has_star && e->kids.size() <= 250) {
+    if (!has_kw && !has_star && callee + 1 + (int)e->kids.size() <= 250) {
       // 快路径：参数直写到 callee+1..（省去临时寄存器中转）
       for (size_t i = 0; i < e->kids.size(); i++) {
         fs->nregs = callee + 2 + (int)i;
@@ -951,6 +961,11 @@ struct Codegen {
         int r = exp(fs, a);
         if (err.msg.size()) return 0;
         fs->emit(mk_iABC(OP_LIST_APPEND, lreg, r, 0));
+        // A4：值已入列表即消费——仅高水位时回落复用临时槽（解锁 250+ 实参；常规
+        // 调用保持原水位不动——存量 codegen 对参数区上方的活跃寄存器有隐式依赖，
+        // 无条件下沉在 threads+stress 下致值损坏，见审核轮复盘）
+        if (fs->nregs > 200)
+          fs->nregs = fs->nregs > lreg + 1 ? lreg + 1 : fs->nregs;
       }
     }
     fs->emit(mk_iABC(OP_CALL_LIST, callee, lreg, kw_made ? kreg + 1 : 0));
@@ -966,6 +981,10 @@ struct Codegen {
       err = {line, "invalid f-string expression: " + lex.err.msg};
       return nullptr;
     }
+    // A7 复盘：曾改为 Codegen 成员（每编译单元析构）以修无界增长——但存量 codegen
+    // 存在对节点生命的隐式超窗依赖（静态 arena 的旧节点垫底掩盖之；tests/
+    // await_regs_bug_repro.pyl 同族），析构后地址复用即值损坏（threads+stress 必现）。
+    // 正确性优先：保留 static 形态，增长问题记档已知问题待根治
     static thread_local NodeArena sub_arena;
     Parser ps(vm, std::move(toks), sub_arena, chunkname);
     Node* n = ps.parse_expr();
@@ -1036,7 +1055,7 @@ struct Codegen {
         fs->emit(mk_iABC(OP_MOVE, start + cnt, v, 0));
         cnt++;
       }
-      if (cnt > 250) { *fs->err = {e->line, "f-string too long"}; return 0; }
+      if (start + cnt > 250) { *fs->err = {e->line, "f-string too long"}; return 0; }  // A4：含基址
     }
     if (cnt == 0) {
       fs->emit(mk_iABx(OP_LOADK, dst, fs->kstr(fs->intern_c(""))));
@@ -1069,8 +1088,10 @@ struct Codegen {
     p->annot = fs->annot;  // v0.12：注解源码串（GC trav 挂根）
     p->ncode = (uint32_t)fs->code.size();
     p->code = (Instruction*)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->code.size() + 1) * sizeof(Instruction));
+    if (!p->code) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }  // A10
     memcpy(p->code, fs->code.data(), fs->code.size() * sizeof(Instruction));
     p->lines = (uint32_t*)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->lines.size() + 1) * sizeof(uint32_t));
+    if (!p->lines) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }  // A10
     memcpy(p->lines, fs->lines.data(), fs->lines.size() * sizeof(uint32_t));
     // 列号表（诊断；仅源码编译路径存在——.plc 反序列化侧恒 nullptr，运行时须判空）
     if (!fs->cols.empty()) {
@@ -1083,6 +1104,7 @@ struct Codegen {
     p->nprotos = (uint16_t)fs->protos.size();
     p->protos = (Proto**)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->protos.size() + 1) * sizeof(Proto*));
     memcpy(p->protos, fs->protos.data(), fs->protos.size() * sizeof(Proto*));
+    if (fs->upvals.size() + 1 > 255) { *fs->err = {fs->cur_line, "too many upvalues"}; return nullptr; }  // A8：防 uint8 截断
     p->nupvals = (uint8_t)(fs->upvals.size() + 1);  // env 0 号
     p->upvals = (UpvalDesc*)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->upvals.size() + 1) * sizeof(UpvalDesc));
     p->upvals[0] = {fs->intern_c("<env>"), 0, 0};
@@ -1142,6 +1164,7 @@ struct Codegen {
       child.locals.push_back({s, (uint8_t)child.locals.size(), false});
     for (Str* s : order) child.locals.push_back({s, (uint8_t)child.locals.size(), false});
     child.nregs = (int)child.locals.size();
+    if (child.locals.size() > 250) { *fs->err = {body->line, "too many local variables"}; return 0; }  // A8
     int r = exp(&child, body);
     if (err.msg.size()) return 0;
     child.emit(mk_iABC(OP_RETURN, r, 0, 0));
@@ -1166,7 +1189,11 @@ struct Codegen {
       else if (pa->op == 1) kwonlys.push_back(pa);
       else npos++;
     }
-    if ((int)kwonlys.size() > 250 - npos) { *fs->err = {e->line, "too many parameters"}; return 0; }
+    // A8：参数总量显式判界（原 250-npos 在 npos>250 时右值为负恒通过 → uint8 截断）。
+    // 248 = 250 帧上限 − vararg/kwarg/env 余量（.plc 校验同口径）
+    if (npos + (vararg ? 1 : 0) + (kwarg ? 1 : 0) + (int)kwonlys.size() > 248) {
+      *fs->err = {e->line, "too many parameters"}; return 0;
+    }
     FnState child(fs->vm);
     child.prev = fs;
     child.err = &err;
@@ -1221,6 +1248,7 @@ struct Codegen {
       child.locals.push_back({s, (uint8_t)child.locals.size(), false});
     }
     child.nregs = (int)child.locals.size();
+    if (child.locals.size() > 250) { *fs->err = {e->line, "too many local variables"}; return 0; }  // A8：防 reg uint8 回绕
 
     if (e->kind == NK_Lambda) {
       int r = exp(&child, e->b);
@@ -1351,7 +1379,7 @@ struct Codegen {
     fs->emit(mk_iABx(OP_CLOSURE, dst, bp));
     fs->emit(mk_iABC(OP_CALL, dst, 1, 0));  // 执行类体 → dict
     // bases tuple：值放 dst+2..，NEWTUPLE 结果在 dst+1
-    if (e->kids.size() > 250) { *fs->err = {e->line, "too many bases"}; return 0; }
+    if (dst + 2 + (int)e->kids.size() > 250) { *fs->err = {e->line, "too many bases"}; return 0; }  // A4：含基址
     for (size_t i = 0; i < e->kids.size(); i++) {
       exp_to(fs, e->kids[i], dst + 2 + (int)i);
       if (err.msg.size()) return 0;
@@ -2700,7 +2728,9 @@ Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname,
   NodeArena arena;
   Parser ps(vm, std::move(toks), arena, chunkname, src, len);
   Node* mod = ps.parse_module();
-  if (!mod) {
+  // A1：吞错族根治——子解析失败但语句节点非空返回（如 return *）时 err 已置位，
+  // 须与 pyl_check_syntax 同口径一并拒绝（否则 codegen 撞空指针或静默改语义）
+  if (!mod || ps.err.msg.size()) {
     vm.gc.freeze--;
     // 列取失败点 token（错误路径即时返回，ps.p 即停在该 token）
     uint32_t pcol = 0;
