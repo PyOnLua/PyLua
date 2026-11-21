@@ -1,0 +1,10 @@
+pyl: 42 sub
+pkg attr: sub
+pil: testext 5 hello, plz!
+pyluac rc: 0
+pyluac rc2: 0
+plc-in-plz: 42
+pyl priority: pyl-wins
+fs-plc: fs-plc
+cache-invalidate: refreshed
+corrupt plz: ImportError

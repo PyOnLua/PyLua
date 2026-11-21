@@ -1,0 +1,28 @@
+0
+cbf43926
+0d4a1185
+1
+091e01de
+081b0278
+True
+True
+b'fixed stream from official zlib'
+b'raw deflate payload'
+0 True
+1 True
+6 True
+9 True
+True
+True
+True
+True
+True
+True
+True
+raw under 47: error
+True
+True
+bad: error True
+truncated: error
+bad wbits: error
+3.1.2

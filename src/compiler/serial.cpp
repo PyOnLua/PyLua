@@ -427,6 +427,60 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body) {
   return p;
 }
 
+// v0.13：buffer 变体——.plz 内 .plc 导入通道（import.cpp）与文件版共用解析体。
+// data 归调用方所有（只读）；origin 仅用于完整性失败时的诊断消息（路径或 zip 条目名）
+Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* origin) {
+  if (sz < 16 || sz > 64 * 1024 * 1024) return nullptr;
+  const uint8_t* buf = data;
+  if (memcmp(buf, "PyL\0", 4) != 0) return nullptr;
+  uint32_t ver = 0;
+  memcpy(&ver, buf + 4, 4);
+
+  std::vector<uint8_t> body;  // 明文 proto 流
+  if (ver == 3 || ver == 5) {  // M6 加密：头 12 + 尾 tag 4；plain_len|salt|cipher
+    if (sz < 12 + 4) return nullptr;
+    uint32_t plain_len = 0;
+    memcpy(&plain_len, buf + 8, 4);
+    uint64_t salt = 0;
+    memcpy(&salt, buf + 12, 8);
+    size_t cipher_off = 20;
+    if (plain_len == 0 || plain_len > 64 * 1024 * 1024 ||
+        cipher_off + ((size_t)plain_len + 7) / 8 * 8 + 4 > sz)
+      return nullptr;
+    uint32_t tag_stored = 0;
+    memcpy(&tag_stored, buf + sz - 4, 4);
+    size_t pad_len = ((size_t)plain_len + 7) & ~(size_t)7;
+    uint32_t k[4];
+    m6_derive(salt, k);
+    uint8_t* plain = (uint8_t*)malloc(pad_len);
+    if (!plain) return nullptr;
+    memcpy(plain, buf + cipher_off, pad_len);
+    m6_crypt(plain, pad_len, k, true);
+    uint32_t crc = crc32_buf(plain, plain_len);
+    uint32_t keytag = crc32_buf((const uint8_t*)k, sizeof(k));
+    if ((crc ^ keytag) != tag_stored) {
+      free(plain);
+      fprintf(stderr, "pylua: %s: bytecode integrity check failed (corrupted or tampered)\n", origin);
+      return nullptr;
+    }
+    body.assign(plain, plain + plain_len);
+    free(plain);
+  } else if (ver == 1 || ver == 2 || ver == 4) {  // 明文：proto 流 + 尾 4 字节 CRC
+    uint32_t crc_stored = 0;
+    memcpy(&crc_stored, buf + sz - 4, 4);
+    if (crc_stored != crc32_buf(buf + 8, (size_t)sz - 12)) {
+      fprintf(stderr, "pylua: %s: bytecode CRC mismatch (corrupted or tampered)\n", origin);
+      return nullptr;
+    }
+    body.assign(buf + 8, buf + sz - 4);
+  } else {
+    return nullptr;
+  }
+  Reader r{body.data(), body.size(), 0, false};
+  Proto* p = deser_proto(vm, r, ver >= 2, ver >= 4);
+  return p;
+}
+
 Proto* pyl_deserialize(VM& vm, const char* path) {
   FILE* f = fopen(path, "rb");
   if (!f) return nullptr;
@@ -439,58 +493,8 @@ Proto* pyl_deserialize(VM& vm, const char* path) {
   size_t rd = fread(buf, 1, (size_t)sz, f);
   fclose(f);
   if (rd != (size_t)sz) { free(buf); return nullptr; }
-  if (memcmp(buf, "PyL\0", 4) != 0) { free(buf); return nullptr; }
-  uint32_t ver = 0;
-  memcpy(&ver, buf + 4, 4);
-
-  std::vector<uint8_t> body;  // 明文 proto 流
-  if (ver == 3 || ver == 5) {  // M6 加密：头 12 + 尾 tag 4；plain_len|salt|cipher
-    if ((size_t)sz < 12 + 4) { free(buf); return nullptr; }
-    uint32_t plain_len = 0;
-    memcpy(&plain_len, buf + 8, 4);
-    uint64_t salt = 0;
-    memcpy(&salt, buf + 12, 8);
-    size_t cipher_off = 20;
-    if (plain_len == 0 || plain_len > 64 * 1024 * 1024 ||
-        cipher_off + ((size_t)plain_len + 7) / 8 * 8 + 4 > (size_t)sz) {
-      free(buf);
-      return nullptr;
-    }
-    uint32_t tag_stored = 0;
-    memcpy(&tag_stored, buf + sz - 4, 4);
-    size_t pad_len = ((size_t)plain_len + 7) & ~(size_t)7;
-    uint32_t k[4];
-    m6_derive(salt, k);
-    uint8_t* plain = (uint8_t*)malloc(pad_len);
-    if (!plain) { free(buf); return nullptr; }
-    memcpy(plain, buf + cipher_off, pad_len);
-    m6_crypt(plain, pad_len, k, true);
-    uint32_t crc = crc32_buf(plain, plain_len);
-    uint32_t keytag = crc32_buf((const uint8_t*)k, sizeof(k));
-    if ((crc ^ keytag) != tag_stored) {
-      free(plain);
-      free(buf);
-      fprintf(stderr, "pylua: %s: bytecode integrity check failed (corrupted or tampered)\n", path);
-      return nullptr;
-    }
-    body.assign(plain, plain + plain_len);
-    free(plain);
-  } else if (ver == 1 || ver == 2 || ver == 4) {  // 明文：proto 流 + 尾 4 字节 CRC
-    uint32_t crc_stored = 0;
-    memcpy(&crc_stored, buf + sz - 4, 4);
-    if (crc_stored != crc32_buf(buf + 8, (size_t)sz - 12)) {
-      free(buf);
-      fprintf(stderr, "pylua: %s: bytecode CRC mismatch (corrupted or tampered)\n", path);
-      return nullptr;
-    }
-    body.assign(buf + 8, buf + sz - 4);
-  } else {
-    free(buf);
-    return nullptr;
-  }
+  Proto* p = pyl_deserialize_buf(vm, buf, (size_t)sz, path);
   free(buf);
-  Reader r{body.data(), body.size(), 0, false};
-  Proto* p = deser_proto(vm, r, ver >= 2, ver >= 4);
   return p;
 }
 

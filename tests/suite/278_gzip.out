@@ -1,0 +1,15 @@
+b'hello gzip fixed'
+b'payload with fname'
+b'payload with fextra'
+1 True True
+6 True True
+9 True True
+True
+b'member-one||member-two'
+crc/isize: BadGzipFile True
+trailing: BadGzipFile
+not gzip: BadGzipFile
+True
+b'line one\nline two\n'
+b'line one\n'
+b'line two\n'

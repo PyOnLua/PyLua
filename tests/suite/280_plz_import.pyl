@@ -1,0 +1,91 @@
+# 280_plz_import — .plz（zip 归档）库路径导入（v0.13，miniz 底座）
+# 期望输出：PyLua 特有口径（import 三轮探测/归档缓存），手工核验冻结——CPython 无此能力。
+# 依赖 build/testext.pil 与 build/pyluac（build.sh 产物）；suite 自仓库根运行，相对路径确定。
+# 探针归档写 build/ 下（doc_audit 先例）；结束不清理（import 侧读者缓存持开句柄，
+# Windows 下无法删——归档句柄由 VM 销毁统一释放）。
+# 覆盖：.pyl 源码（模块+包子模块）、.pil 扩展（zip 内→解包缓存 %TEMP%/pylua_plz）、
+# .plc 字节码（zip 内+FS 目录）、源码优先（.pyl 遮蔽同旧 .plc）、归档重写缓存失效、
+# 损坏 .plz → ImportError、sys.path 运行期 append 即时生效。
+import sys
+import zipfile
+import subprocess
+
+Z1 = "build/_280_lib.plz"
+
+# ---- 归档一：源码 + 二进制扩展 ----
+with zipfile.ZipFile(Z1, "w") as z:
+    z.writestr("zmod.pyl", "A = 41\nA = A + 1\n")
+    z.writestr("pkg/sub.pyl", "S = 'sub'\n")
+    f = open("build/testext.pil", "rb")
+    z.writestr("testext.pil", f.read(), zipfile.ZIP_DEFLATED)
+    f.close()
+sys.path.append(Z1)  # 运行期 append 即时生效
+import zmod
+import pkg.sub
+import testext
+print("pyl:", zmod.A, pkg.sub.S)
+print("pkg attr:", pkg.sub.S)
+print("pil:", testext.__name__, testext.add(2, 3), testext.greet("plz"))
+
+# ---- 归档二：.plc 藏源（pyluac 现场产 v5 加密字节码）----
+f = open("build/_280_csrc.pyl", "w")
+f.write("C = 6\nC = C * 7\n")
+f.close()
+r = subprocess.run("build\\pyluac -o build\\_280_cmod.plc build\\_280_csrc.pyl",
+                   capture_output=True)
+print("pyluac rc:", r.returncode)
+# 源码优先对照件：同名 .pyl（W='pyl-wins'）vs .plc（编译自 W='plc-loses'）
+f = open("build/_280_pri.pyl", "w")
+f.write("W = 'pyl-wins'\n")
+f.close()
+f = open("build/_280_pri_src.pyl", "w")
+f.write("W = 'plc-loses'\n")
+f.close()
+r2 = subprocess.run("build\\pyluac -o build\\_280_pri.plc build\\_280_pri_src.pyl",
+                    capture_output=True)
+print("pyluac rc2:", r2.returncode)
+
+Z2 = "build/_280_c.plz"
+with zipfile.ZipFile(Z2, "w") as z:
+    f = open("build/_280_cmod.plc", "rb")
+    z.writestr("cmod.plc", f.read())
+    f.close()
+    f = open("build/_280_pri.pyl", "rb")
+    z.writestr("cmod2.pyl", f.read())   # 同归档内 cmod2 的 .pyl
+    f.close()
+    f = open("build/_280_pri.plc", "rb")
+    z.writestr("cmod2.plc", f.read())   # 与 .pyl 并存——源码优先
+    f.close()
+sys.path.append(Z2)
+import cmod
+import cmod2
+print("plc-in-plz:", cmod.C)
+print("pyl priority:", cmod2.W)
+
+# ---- FS 侧纯 .plc 目录导入（build/ 下 _280_fs.plc，无同名 .pyl）----
+f = open("build/_280_fssrc.pyl", "w")
+f.write("F = 'fs-plc'\n")
+f.close()
+r3 = subprocess.run("build\\pyluac -o build\\_280_fs.plc build\\_280_fssrc.pyl",
+                    capture_output=True)
+sys.path.append("build")
+import _280_fs
+print("fs-plc:", _280_fs.F)
+
+# ---- 归档重写：mtime/size 变 → 读者缓存失效重开 ----
+with zipfile.ZipFile(Z1, "w") as z:
+    z.writestr("zmod.pyl", "A = 41\nA = A + 1\n")
+    z.writestr("pkg/sub.pyl", "S = 'sub'\n")
+    z.writestr("zmod3.pyl", "B = 'refreshed'\n")
+import zmod3
+print("cache-invalidate:", zmod3.B)
+
+# ---- 损坏 .plz 在 sys.path 上 → 显式 ImportError（不静默跳过）----
+f = open("build/_280_bad.plz", "wb")
+f.write(b"garbage: this is not a zip archive")
+f.close()
+sys.path.append("build/_280_bad.plz")
+try:
+    import definitely_missing_zzz
+except ImportError as e:
+    print("corrupt plz: ImportError")

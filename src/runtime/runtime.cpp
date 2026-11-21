@@ -1429,6 +1429,7 @@ void vm_destroy(VM* vm) {
     vm->weak_pending = nullptr;
   }
   prof_destroy(*vm);      // cProfile 采样器状态（v0.12）
+  pyl_zip_destroy(*vm);   // .plz 归档读者缓存+写态（v0.13；落魄写态 finalize）
   // 释放所有 GC 对象（含子结构）——统一走 gc_free_all（v0.11：曾内联第三份
   // free 循环，绕开护栏屏蔽与链头推进纪律）
   gc_free_all(*vm);
@@ -1459,6 +1460,7 @@ void vm_bootstrap(VM& vm) {
   rt_register_loadlib(vm);   // loadlib 内建（v0.12 二进制扩展库）
   rt_run_prelude(vm);       // 异常类层级（re.error 的基类在此建立）
   rt_register_re(vm);       // re 模块
+  rt_register_zlib(vm);     // zlib 模块（v0.13，miniz 底座；error 类同 re 时序）
   rt_run_script_modules(vm);
 }
 

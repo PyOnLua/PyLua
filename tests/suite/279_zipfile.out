@@ -1,0 +1,15 @@
+['a.txt', 'sub/b.bin', 's.txt', 'build/_279_src.bin']
+a.txt 0 4 4
+8 True True
+b'AAAA'
+True
+héllo 文本
+True
+True 6 True
+4 True True
+missing: IOError
+garbage: BadZipFile
+read missing: KeyError
+getinfo missing: KeyError
+write on read-mode: ValueError
+279 done

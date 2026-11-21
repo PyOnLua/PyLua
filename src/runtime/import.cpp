@@ -1,5 +1,6 @@
-// import.cpp — 模块加载：脚本目录 → PYLUAPATH 查找、模块缓存、循环导入（部分初始化模块）。
-// __import__(name) native：编译 .pyl 并以独立模块字典为全局环境执行。
+// import.cpp — 模块加载：sys.path 查找（目录与 .plz zip 归档对称）、.pyl/.plc/.pil
+// 三轮探测、模块缓存、循环导入（部分初始化模块）。__import__(name) native：编译
+// .pyl（或反序列化 .plc）并以独立模块字典为全局环境执行。
 
 #include "../pyl.h"
 #include <string>
@@ -124,6 +125,50 @@ static Module* import_pil_module(VM& vm, Str* name, const std::string& path) {
   return m;
 }
 
+// v0.13：sys.path 条目为 .plz（zip 归档）文件 → 模块查找走 miniz 读者（core/zip.cpp）。
+// 大小写不敏感；名为 foo.plz 的目录不中（is_regular_file）→ 回落普通目录语义
+static bool is_plz_root(const std::string& r) {
+  if (r.size() < 4) return false;
+  const char* e = r.c_str() + (r.size() - 4);
+  if (e[0] != '.' || (e[1] | 32) != 'p' || (e[2] | 32) != 'l' || (e[3] | 32) != 'z')
+    return false;
+  return fs::is_regular_file(r);
+}
+
+// .pyl/.plc 共用装载序列（v0.13 抽出）：部分初始化模块先入缓存（循环导入：对方
+// 拿到部分填充的 globals）→ 父包挂接 → 包装为 1-upvalue 函数（closed=globals）执行
+static Module* exec_module_proto(VM& vm, Str* name, Proto* p) {
+  Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
+  m->name = name;
+  m->globals = pyl_new_dict(vm);
+  dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, "__name__")), v_ptrv(name));
+  dict_set(vm, vm.modules, v_ptrv(name), v_ptrv(m));
+  {
+    // 父包挂接：a.b 加载后，包 a 获得 attr b（import a.b 绑定 a 的语义基础）
+    std::string full(name->data, name->len);
+    size_t dot = full.rfind('.');
+    if (dot != std::string::npos) {
+      std::string parent = full.substr(0, dot);
+      std::string seg = full.substr(dot + 1);
+      Module* pm = ensure_package(vm, parent.c_str());
+      pyl_setattr(vm, v_ptrv(pm), pyl_str_c(vm, seg.c_str()), v_ptrv(m));
+    }
+  }
+  Function* fn = (Function*)gc_alloc(vm, T_FUNCTION, sizeof(Function) + sizeof(Upvalue*));
+  fn->p = p;
+  fn->nupvals = 1;
+  fn->defaults = nullptr;
+  fn->kw_defaults = nullptr;
+  fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));
+  Upvalue* u = (Upvalue*)gc_alloc(vm, T_UPVAL, sizeof(Upvalue));
+  u->closed = v_ptrv(m->globals);
+  u->slot = &u->closed;
+  u->next_open = nullptr;
+  fn->upvals[0] = u;
+  pyl_call(vm, v_ptrv(fn), nullptr, 0);
+  return m;
+}
+
 Module* pyl_import_module(VM& vm, Str* name) {
   // 缓存命中
   Value cached;
@@ -191,63 +236,56 @@ Module* pyl_import_module(VM& vm, Str* name) {
     }
   }
 
+  // 三轮探测（v0.13：.plc 入列，FS 与 .plz 归档对称同序；每轮遍历全部 roots）：
+  //   ① .pyl 源码（源码优先——开发树不被旧 .plc 遮蔽）
+  //   ② .plc 编译字节码（无 __pycache__ 式新鲜度校验——分发者保证内容；坏版本/CRC
+  //     已由反序列化校验拒绝，stderr 注记后按未命中继续，不遮蔽后续 root）
+  //   ③ .pil 二进制扩展（.plz 内条目经解包缓存目录转真实路径——dylib 只收文件路径）
   char* src = nullptr;
   uint32_t len = 0;
   std::string found;
   for (auto& r : roots) {
     std::string cand = r + "/" + rel + ".pyl";
-    src = read_file(cand.c_str(), &len);
+    src = is_plz_root(r)
+              ? pyl_zip_read_entry(vm, r.c_str(), (rel + ".pyl").c_str(), &len)
+              : read_file(cand.c_str(), &len);
     if (src) { found = cand; break; }
   }
   if (!src) {
-    // v0.12 二进制扩展库：.pil 第二轮探测（.pyl 全 roots 未果后；同一 roots、
-    // 点分→子目录同映射——源码优先，二进制兜底）
+    for (auto& r : roots) {
+      std::string cand = r + "/" + rel + ".plc";
+      uint32_t blen = 0;
+      char* bc = is_plz_root(r)
+                     ? pyl_zip_read_entry(vm, r.c_str(), (rel + ".plc").c_str(), &blen)
+                     : read_file(cand.c_str(), &blen);
+      if (!bc) continue;
+      Proto* p = pyl_deserialize_buf(vm, (const uint8_t*)bc, blen, cand.c_str());
+      free(bc);
+      if (!p) continue;
+      return exec_module_proto(vm, name, p);
+    }
     for (auto& r : roots) {
       std::string cand = r + "/" + rel + ".pil";
+      if (is_plz_root(r)) {
+        std::string ent = rel + ".pil";
+        if (!pyl_zip_locate(vm, r.c_str(), ent.c_str())) continue;
+        char* real = pyl_zip_extract(vm, r.c_str(), ent.c_str());
+        std::string keep(real);
+        free(real);
+        return import_pil_module(vm, name, keep);
+      }
       if (fs::is_regular_file(cand.c_str()))
         return import_pil_module(vm, name, cand);
     }
     pyl_error(vm, EXC_IMPORT, "No module named '%s'", name->data);
   }
 
-  // 部分初始化模块先入缓存（循环导入：对方拿到部分填充的 globals）
-  Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
-  m->name = name;
-  m->globals = pyl_new_dict(vm);
-  dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, "__name__")), v_ptrv(name));
-  dict_set(vm, vm.modules, v_ptrv(name), v_ptrv(m));
-  {
-    // 父包挂接：a.b 加载后，包 a 获得 attr b（import a.b 绑定 a 的语义基础）
-    std::string full(name->data, name->len);
-    size_t dot = full.rfind('.');
-    if (dot != std::string::npos) {
-      std::string parent = full.substr(0, dot);
-      std::string seg = full.substr(dot + 1);
-      Module* pm = ensure_package(vm, parent.c_str());
-      pyl_setattr(vm, v_ptrv(pm), pyl_str_c(vm, seg.c_str()), v_ptrv(m));
-    }
-  }
-
-  // 编译执行
+  // .pyl 源码编译执行（模块入缓存在 exec_module_proto 内——编译失败无需回滚）
   Proto* p = pyl_compile(vm, src, len, found.c_str(), name->data);
   free(src);
-  if (!p) {
-    dict_del(vm, vm.modules, v_ptrv(name));  // 失败回滚缓存
+  if (!p)
     pyl_error(vm, EXC_IMPORT, "compilation failed for module '%s'", name->data);
-  }
-  Function* fn = (Function*)gc_alloc(vm, T_FUNCTION, sizeof(Function) + sizeof(Upvalue*));
-  fn->p = p;
-  fn->nupvals = 1;
-  fn->defaults = nullptr;
-  fn->kw_defaults = nullptr;
-  fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));
-  Upvalue* u = (Upvalue*)gc_alloc(vm, T_UPVAL, sizeof(Upvalue));
-  u->closed = v_ptrv(m->globals);
-  u->slot = &u->closed;
-  u->next_open = nullptr;
-  fn->upvals[0] = u;
-  pyl_call(vm, v_ptrv(fn), nullptr, 0);
-  return m;
+  return exec_module_proto(vm, name, p);
 }
 
 // 相对导入解析（v0.7）：name 以 '.' 开头 → 按当前执行 Proto 的 module_name 定基包。

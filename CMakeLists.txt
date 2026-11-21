@@ -7,39 +7,49 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 file(GLOB_RECURSE PYL_SRC CONFIGURE_DEPENDS src/*.cpp)
 
 # ---- yyjson 0.13.0（third_party 归档：配置期 SHA256 校验 + 解压两文件）----
+# 注：CMake ≥4.0 的 `cmake -E tar` 不认 --strip-components（docs/已知问题.md），
+# 故整包 ARCHIVE_EXTRACT 后取子目录路径（3.18+ 内建，不经外部命令）
 set(YY_TAR ${CMAKE_SOURCE_DIR}/third_party/yyjson/yyjson-0.13.0.tar.gz)
 set(YY_SHA 34e0f62a2bc11ab20d601e8ca1cc2b2079503aa45119a19133d89d19b94a0fae)
 file(SHA256 ${YY_TAR} YY_GOT)
 if(NOT YY_GOT STREQUAL YY_SHA)
   message(FATAL_ERROR "yyjson archive checksum mismatch: ${YY_TAR}")
 endif()
-set(YY_DIR ${CMAKE_BINARY_DIR}/yyjson/src)
-file(MAKE_DIRECTORY ${YY_DIR})
-execute_process(COMMAND ${CMAKE_COMMAND} -E tar xzf ${YY_TAR}
-  --strip-components=1 yyjson-0.13.0/src/yyjson.c yyjson-0.13.0/src/yyjson.h
-  WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/yyjson RESULT_VARIABLE YY_RC)
-if(NOT YY_RC EQUAL 0)
-  message(FATAL_ERROR "yyjson extraction failed")
-endif()
+set(YY_DIR ${CMAKE_BINARY_DIR}/yyjson/yyjson-0.13.0/src)
+file(ARCHIVE_EXTRACT INPUT ${YY_TAR} DESTINATION ${CMAKE_BINARY_DIR}/yyjson)
 add_library(yyjson STATIC ${YY_DIR}/yyjson.c)
 target_include_directories(yyjson PUBLIC ${YY_DIR})
 
+# ---- miniz 3.1.2（third_party 两文件直接检入：配置期 SHA256 锁定）----
+# zlib/gzip/zipfile 模块底座 + .plz（zip 归档）import 通道（third_party/miniz/README.md）
+set(MZ_C ${CMAKE_SOURCE_DIR}/third_party/miniz/miniz.c)
+set(MZ_H ${CMAKE_SOURCE_DIR}/third_party/miniz/miniz.h)
+file(SHA256 ${MZ_C} MZ_C_GOT)
+file(SHA256 ${MZ_H} MZ_H_GOT)
+if(NOT MZ_C_GOT STREQUAL "e2c1aeb66eef9191d8c3feb164db2def2335a61d039bf04ed849f6b042433b30" OR
+   NOT MZ_H_GOT STREQUAL "b53b62ed122e559b8f679e3cb787a0b0035fe87a58f909da0e44931678f4e85f")
+  message(FATAL_ERROR "miniz source checksum mismatch: third_party/miniz")
+endif()
+add_library(miniz STATIC ${MZ_C})
+target_include_directories(miniz PUBLIC ${CMAKE_SOURCE_DIR}/third_party/miniz)
+
 # Core is exception/RTTI-free by design (see docs/编码规范.md)
-add_library(pylua STATIC ${PYL_SRC})
-target_include_directories(pylua PUBLIC src)
-target_link_libraries(pylua PUBLIC yyjson)
+#（静态库名 pylua_core：与同名可执行 pylua 冲突——CMake 目标名须唯一）
+add_library(pylua_core STATIC ${PYL_SRC})
+target_include_directories(pylua_core PUBLIC src)
+target_link_libraries(pylua_core PUBLIC yyjson miniz)
 if(MSVC)
-  target_compile_options(pylua PRIVATE /utf-8 /GR- /W4)
-  target_compile_definitions(pylua PUBLIC PYL_NO_COMPUTED_GOTO=1)
+  target_compile_options(pylua_core PRIVATE /utf-8 /GR- /W4)
+  target_compile_definitions(pylua_core PUBLIC PYL_NO_COMPUTED_GOTO=1)
 else()
-  target_compile_options(pylua PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra -Wno-unused-parameter)
+  target_compile_options(pylua_core PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra -Wno-unused-parameter)
 endif()
 
 add_executable(pylua cli/pylua_main.cpp)
 add_executable(pyluac cli/pyluac_main.cpp)
 add_executable(pyltests tests/test_all.cpp)
 foreach(tgt pylua pyluac pyltests)
-  target_link_libraries(${tgt} PRIVATE pylua)
+  target_link_libraries(${tgt} PRIVATE pylua_core)
 endforeach()
 
 # 二进制扩展库测试插件（loadlib，v0.12）：纯 C MODULE，统一输出 testext.pil
