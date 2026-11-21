@@ -1,0 +1,63 @@
+# 277_zlib — zlib 模块（v0.13，miniz 3.1.2 底座）
+# 期望输出生成：python -X utf8 277_zlib.pyl > 277_zlib.out（CPython 3.12 对拍）；
+# 特有口径手冻：ZLIB_VERSION 行（CPython 打印官方 zlib 版本串，PyLua 为 miniz 版本）。
+# 覆盖：crc32/adler32 已知向量与链式、各级别 roundtrip、wbits 15/-15/31/47、
+# 固定压缩流解压（官方 zlib 产流 → miniz 解——互操作验证）、坏数据/截断 → zlib.error。
+import zlib
+
+# ---- crc32 / adler32 已知向量（与实现无关的恒真值）----
+print(zlib.crc32(b""))
+print("%08x" % zlib.crc32(b"123456789"))
+print("%08x" % zlib.crc32(b"hello world"))
+print(zlib.adler32(b""))
+print("%08x" % zlib.adler32(b"123456789"))
+print("%08x" % zlib.adler32(b"hello", 100))
+d = bytes(range(256)) * 4
+print(zlib.crc32(d) == zlib.crc32(d[64:], zlib.crc32(d[:64])))
+print(zlib.adler32(d) == zlib.adler32(d[100:], zlib.adler32(d[:100])))
+
+# ---- 固定压缩流解压（CPython 官方 zlib 产的流，hex 内嵌）----
+s1 = bytes.fromhex("789c4bcbac484d51282e294a4dcc55482bcacf55c84f4bcb4cce4ccc51a8cac94c0200bcc10bbf")
+print(zlib.decompress(s1))
+s2 = bytes.fromhex("2b4a2c5748494dcb492c49552848acccc94f4c0100")
+print(zlib.decompress(s2, -15))
+
+# ---- 各级别 roundtrip + 有效压缩（确定性真值，双方恒同）----
+for lvl in (0, 1, 6, 9):
+    c = zlib.compress(d, lvl)
+    print(lvl, zlib.decompress(c) == d)
+c9 = zlib.compress(d, 9)
+print(len(c9) < len(d))
+print(zlib.decompress(c9) == d)
+
+# ---- wbits 形态 ----
+raw = zlib.compress(b"raw payload " * 20, 6, -15)
+print(zlib.decompress(raw, -15) == b"raw payload " * 20)
+g = zlib.compress(b"gzip via wbits 31", 6, 31)
+print(g[:3] == b"\x1f\x8b\x08")
+print(zlib.decompress(g, 31) == b"gzip via wbits 31")
+print(zlib.decompress(g, 47) == b"gzip via wbits 31")       # auto 嗅探 → gzip
+print(zlib.decompress(c9, 47) == d)                          # auto → zlib
+try:
+    zlib.decompress(raw, 47)  # auto 只辨 gzip/zlib——raw 报错（CPython 同款）
+except zlib.error:
+    print("raw under 47: error")
+print(zlib.decompress(raw, wbits=-15) == b"raw payload " * 20)  # kw 通道
+print(zlib.compress(d, level=9) == c9)                          # kw 通道
+
+# ---- 错误路径 ----
+try:
+    zlib.decompress(b"not a zlib stream at all!")
+except zlib.error as e:
+    print("bad:", type(e).__name__, isinstance(e, Exception))
+try:
+    zlib.decompress(c9[:8])  # 截断
+except zlib.error:
+    print("truncated: error")
+try:
+    zlib.decompress(d, 16)  # 非法中区 wbits（CPython 亦 zlib.error 类）
+except zlib.error:
+    print("bad wbits: error")
+
+# ---- 版本（特有口径：PyLua 手冻为 miniz 版本串）----
+print(zlib.ZLIB_VERSION)

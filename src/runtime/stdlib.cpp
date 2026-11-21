@@ -1764,6 +1764,11 @@ void rt_register_stdlib(VM& vm) {
     mod_fn(vm, pm, "counts", pf_counts);
     mod_fn(vm, pm, "print_stats", pf_print_stats);
   }
+
+  // v0.13：zipfile 底座 natives——先于 prelude 脚本层（zipfile 模块经全局名消费）。
+  // zlib 模块注册在 vm_bootstrap（rt_run_prelude 之后——error 类需 __create_class__，
+  // 仿 re 模块时序）
+  rt_register_zip(vm);
 }
 
 }  // namespace pyl

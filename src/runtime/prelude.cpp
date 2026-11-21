@@ -2533,6 +2533,210 @@ def listen(port=0, host='127.0.0.1'):
     return (socket(fd), actual)
 )PYL";
 
+// v0.13：gzip 模块（纯语言层，over zlib natives——D9 非核心走语言库）。容器协议
+// RFC 1952：头 10 字节（FLG=0、mtime=0 定值、OS=255）+ raw deflate + LE CRC32 +
+// LE ISIZE。解压侧（多成员/头域跳过/CRC·ISIZE 校验）全在 zlib 底座
+// （zlib.decompress(data, 31)），本层零字节手术。
+static const char* GZIP_SRC = R"PYL(
+import zlib
+import io
+
+_bopen = open  # capture 内建 open（须在下方 def open 之前——方法体内裸写 open 会
+               # 解析到模块级 gzip.open → 与 _GzReader/_GzWriter 无限互递归；挂死
+               # 而非爆栈（TCO 复用帧）。CPython gzip.py 同款 _builtin_open 处理）
+
+class BadGzipFile(Exception):
+    pass
+
+def compress(data, compresslevel=9):
+    # 容器协议 RFC 1952 在 zlib 底座（wbits=31：头 10 字节 FLG=0/mtime=0/OS=255 +
+    # raw deflate + LE CRC32 + LE ISIZE）——本层零字节手术
+    if not isinstance(data, bytes) and not isinstance(data, bytearray):
+        raise TypeError('gzip.compress expects bytes')
+    return zlib.compress(bytes(data), compresslevel, 31)
+
+def decompress(data):
+    try:
+        return zlib.decompress(data, 31)
+    except zlib.error as e:
+        raise BadGzipFile(str(e))
+
+class _GzReader:   # gzip.open('rb')：整缓冲解压，包 BytesIO（带 name）
+    def __init__(self, path):
+        f = _bopen(path, 'rb')
+        b = f.read()
+        f.close()
+        self.name = path
+        self._buf = io.BytesIO(decompress(b))
+        self._closed = False
+    def readable(self):
+        return True
+    def seekable(self):
+        return False
+    def writable(self):
+        return False
+    def read(self, size=-1):
+        return self._buf.read(size)
+    def readline(self, size=-1):
+        return self._buf.readline(size)
+    def readlines(self, hint=-1):
+        return self._buf.readlines(hint)
+    def close(self):
+        self._buf.close()
+        self._closed = True
+    def __enter__(self):
+        return self
+    def __exit__(self, *e):
+        self.close()
+        return False
+
+class _GzWriter:   # gzip.open('wb')：缓冲全量、close 一次落盘（v0.13 无流式分块）
+    def __init__(self, path, compresslevel=9):
+        self._path = path
+        self._lvl = compresslevel
+        self._b = bytearray()
+        self._closed = False
+    def writable(self):
+        return True
+    def write(self, data):
+        if self._closed:
+            raise ValueError('I/O operation on closed file')
+        self._b.extend(data)
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        f = _bopen(self._path, 'wb')
+        f.write(compress(bytes(self._b), self._lvl))
+        f.close()
+    def __enter__(self):
+        return self
+    def __exit__(self, *e):
+        self.close()
+        return False
+
+def open(path, mode='rb', compresslevel=9):
+    if mode == 'rb':
+        return _GzReader(path)
+    if mode == 'wb':
+        return _GzWriter(path, compresslevel)
+    raise ValueError("gzip.open mode must be 'rb' or 'wb'")
+)PYL";
+
+// v0.13：zipfile 模块（脚本形状层 over native 底座 __zip_*/__zipw_*——core/zip.cpp）。
+// 读（namelist/infolist/getinfo/read）+ 写（writestr/write，stored+deflate）+ with；
+// ZipInfo 形状对齐 CPython 子集（date_time 由底座 time_t 展开，无历法换算）。
+static const char* ZIPFILE_SRC = R"PYL(
+import os
+
+ZIP_STORED = 0
+ZIP_DEFLATED = 8
+
+class BadZipFile(Exception):
+    pass
+
+class ZipInfo:
+    def __init__(self, name, method=0, crc=0, csize=0, usize=0, date_time=(1980, 1, 1, 0, 0, 0)):
+        self.filename = name
+        self.compress_type = method
+        self.CRC = crc
+        self.compress_size = csize
+        self.file_size = usize
+        self.date_time = date_time
+    def __repr__(self):
+        return '<ZipInfo %r type=%d size=%d>' % (self.filename, self.compress_type, self.file_size)
+
+class ZipFile:
+    def __init__(self, path, mode='r'):
+        self._p = path
+        self._mode = mode
+        self._closed = False
+        self._names = []
+        self._infos = {}
+        if mode == 'r':
+            if not os.path.exists(path):
+                raise IOError("No such file: '%s'" % path)
+            try:
+                rows = __zip_stat(path)
+            except ValueError as e:
+                raise BadZipFile(str(e))
+            for r in rows:
+                name, method, crc, csize, usize, dt = r
+                self._names.append(name)
+                self._infos[name] = ZipInfo(name, method, crc, csize, usize, dt)
+        elif mode == 'w':
+            try:
+                __zipw_begin(path)
+            except ValueError as e:
+                raise BadZipFile(str(e))
+        else:
+            raise ValueError("ZipFile mode must be 'r' or 'w'")
+    def _chk_open(self):
+        if self._closed:
+            raise ValueError('I/O operation on closed file')
+    def namelist(self):
+        return self._names[:]  # CPython：close 后走缓存不报错
+    def infolist(self):
+        return [self._infos[n] for n in self._names]
+    def getinfo(self, name):
+        if name not in self._infos:
+            raise KeyError("There is no item named '%s' in the archive" % name)
+        return self._infos[name]
+    def read(self, name):
+        self._chk_open()
+        if self._mode != 'r':
+            raise ValueError("read() requires mode 'r' or 'a'")
+        try:
+            b = __zip_read(self._p, name)
+        except ValueError as e:
+            raise BadZipFile(str(e))
+        if b is None:
+            raise KeyError("There is no item named '%s' in the archive" % name)
+        return b
+    def writestr(self, name, data, compress_type=ZIP_STORED):
+        self._chk_open()
+        if self._mode != 'w':
+            raise ValueError("write() requires mode 'w', 'x', or 'a'")
+        if compress_type == ZIP_STORED:
+            lvl = 0
+        elif compress_type == ZIP_DEFLATED:
+            lvl = 6
+        else:
+            raise ValueError('compress_type must be ZIP_STORED or ZIP_DEFLATED')
+        if isinstance(data, str):
+            data = data.encode('utf-8')
+        try:
+            __zipw_add(self._p, name, bytes(data), lvl)
+        except ValueError as e:
+            raise BadZipFile(str(e))
+    def write(self, path, arcname=None):
+        self._chk_open()
+        if arcname is None:
+            arcname = path.replace('\\', '/')  # CPython：保留相对目录（规范化分隔符/去 ./）
+            if arcname.startswith('./'):
+                arcname = arcname[2:]
+        f = open(path, 'rb')
+        b = f.read()
+        f.close()
+        self.writestr(arcname, b, ZIP_DEFLATED)
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        if self._mode == 'r':
+            __zip_close(self._p)  # 释放常开读者（Windows 持句柄不可删/改文件）
+        else:
+            try:
+                __zipw_end(self._p)
+            except ValueError as e:
+                raise BadZipFile(str(e))
+    def __enter__(self):
+        return self
+    def __exit__(self, *e):
+        self.close()
+        return False
+)PYL";
+
 // 以独立模块 env 编译执行内嵌源码；产物注册进 vm.modules（import 直接命中）
 static void run_script_module(VM& vm, const char* name, const char* src) {
   Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
@@ -2579,6 +2783,8 @@ void rt_run_script_modules(VM& vm) {
   run_script_module(vm, "pathlib", PATHLIB_SRC);        // v0.12：Path 路径对象
   run_script_module(vm, "logging", LOGGING_SRC);        // v0.12：日志（级别/格式/轮转）
   run_script_module(vm, "socket", SOCKET_SRC);          // v0.12：同步 TCP（底座 __sock_*）
+  run_script_module(vm, "gzip", GZIP_SRC);              // v0.13：gzip 容器层（over zlib）
+  run_script_module(vm, "zipfile", ZIPFILE_SRC);        // v0.13：zip 读写（底座 __zip_*）
   // threads 模块懒加载（v0.10）：首次 import threads 时经 import.cpp 内建脚本模块
   // 挂点编译注入（pyl_run_threads_module）——不 import 的程序保持 bootstrap 基线
   // 编译足迹（规避存量 codegen 跨编译单元寄存器基址泄漏，tests/await_regs_bug_repro.pyl）

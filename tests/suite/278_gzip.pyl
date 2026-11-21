@@ -1,0 +1,56 @@
+# 278_gzip — gzip 模块（v0.13 纯语言层，容器在 zlib 底座 wbits=31）
+# 期望输出生成：python -X utf8 278_gzip.pyl > 278_gzip.out（CPython 3.12 对拍）；
+# 探针文件写 build/ 下（doc_audit 先例；suite 自仓库根运行）。
+# 覆盖：固定流解压（官方 zlib 产 basic/FNAME/FEXTRA 变体——互操作验证）、roundtrip、
+# 多成员、CRC 破坏/尾随垃圾 → BadGzipFile、open rb/wb 读写循环。
+import gzip
+import os
+
+# ---- 固定流解压（CPython gzip 产的流，hex 内嵌）----
+g1 = bytes.fromhex("1f8b08009d1b016b00ffcb48cdc9c95748afca2c5048cbac484d01001aa2561310000000")
+print(gzip.decompress(g1))
+g2 = bytes.fromhex("1f8b08080000000002ff6e616d652e747874002b48acccc94f4c5128cf2cc95048cb4bcc4d05001b64ade112000000")
+print(gzip.decompress(g2))  # FNAME 头域跳过
+g3 = bytes.fromhex("1f8b08040000000000ff06004142434445462b48acccc94f4c5128cf2cc950484bad28294a0400a6ef862e13000000")
+print(gzip.decompress(g3))  # FEXTRA 头域跳过
+
+# ---- roundtrip（各级别；压缩字节与官方 zlib 不同——只断言 roundtrip/形状）----
+d = b"the quick brown fox jumps over the lazy dog. " * 16
+for lvl in (1, 6, 9):
+    g = gzip.compress(d, lvl)
+    print(lvl, gzip.decompress(g) == d, g[:3] == b"\x1f\x8b\x08")
+print(gzip.compress(d)[2] == 8)
+
+# ---- 多成员拼接 ----
+ma = gzip.compress(b"member-one|")
+mb = gzip.compress(b"|member-two")
+print(gzip.decompress(ma + mb))
+
+# ---- 错误路径（类型名对齐 CPython：BadGzipFile）----
+bad = bytearray(gzip.compress(d))
+bad[-5] = bad[-5] ^ 0xFF  # 破坏 ISIZE/尾部
+try:
+    gzip.decompress(bytes(bad))
+except gzip.BadGzipFile as e:
+    print("crc/isize:", type(e).__name__, isinstance(e, Exception))
+try:
+    gzip.decompress(g1 + b"trailing garbage!!")
+except gzip.BadGzipFile:
+    print("trailing: BadGzipFile")
+try:
+    gzip.decompress(b"not gzip at all")
+except gzip.BadGzipFile:
+    print("not gzip: BadGzipFile")
+
+# ---- open rb/wb 读写循环（build/ 探针文件）----
+P = "build/_278_gzip_probe.gz"
+with gzip.open(P, "wb", 6) as w:
+    w.write(b"line one\n")
+    w.write(b"line two\n")
+with gzip.open(P, "rb") as r:
+    print(r.name == P)
+    print(r.read())
+with gzip.open(P, "rb") as r:
+    print(r.readline())
+    print(r.readline())
+os.remove(P)

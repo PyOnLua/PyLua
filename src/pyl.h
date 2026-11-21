@@ -405,6 +405,7 @@ struct VM {
   FILE* in;                         // v0.12：sys.stdin 实流（null=真 stdin；file_stream 解析）
   void* aio_state;                  // 异步 socket 底座（core/aio.cpp pimpl；per-VM 懒建；vm_destroy 释放）
   void* prof;                       // cProfile 采样器状态（stdlib.cpp pimpl；v0.12；vm_destroy 释放）
+  void* zip_state;                  // .plz 归档读者缓存+写态（core/zip.cpp pimpl；v0.13；vm_destroy 释放）
   // loadlib（v0.12）：当前插件调用的帧上下文（ext_trampoline 进入时保存旧值并设置、
   // 返回时恢复——嵌套"插件→pcall→脚本→插件"自然形成栈式切换；api->arg/nargs/kwarg
   // 的数据源。钩子分发（hooks->getattr）不在 trampoline 内——其中禁用这三个 api）
@@ -622,6 +623,8 @@ void   pyl_dump_proto(Proto* p, FILE* f, int indent);      // 反汇编
 // strip=true 脱敏（source/module_name 泛化、行号清零——防诊断信息泄露，推荐搭配 v3）
 bool pyl_serialize(VM& vm, Proto* p, const char* path, bool plain = false, bool strip = false);
 Proto* pyl_deserialize(VM& vm, const char* path);
+// v0.13：内存源变体（.plz 内 .plc 导入共用；data 归调用方，origin 仅诊断用）
+Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* origin);
 
 // 运行时内置注册（runtime/）
 // 异步 socket 底座（core/aio.cpp，v0.9；v0.10 per-VM 化）：平台最优后端（Win=IOCP /
@@ -688,6 +691,16 @@ void    rt_register_loadlib(VM& vm);  // loadlib 内建 + 插件入口包装助�
 Value   pyl_ext_wrap_entry(VM& vm, void* fn, void* user, const char* name);
 // v1 C ABI 表实例（runtime/loadlib.cpp 定义；object.cpp T_PLUGIN 分发共用）
 extern const pyl_ApiV1 pyl_ext_api_v1;
+// v0.13 .plz（zip 归档）import 通道 + zlib/gzip/zipfile 模块（miniz 3.1.2 底座）：
+//   读者 per-VM 缓存（mtime+size 失效）；import 侧错误走 EXC_IMPORT（sys.path 上的
+//   坏 .plz 显式可诊断）；.pil-in-.plz 经 pyl_zip_extract 解包到缓存目录
+//  （PYLUAPLZCACHE / %TEMP%/pylua_plz）再走既有 dylib 路径
+char* pyl_zip_read_entry(VM& vm, const char* zip_path, const char* entry, uint32_t* out_len);
+bool  pyl_zip_locate(VM& vm, const char* zip_path, const char* entry);
+char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry);  // 返回真实路径（malloc）
+void  pyl_zip_destroy(VM& vm);   // vm_destroy：读者 end + 落魄写态 finalize
+void  rt_register_zip(VM& vm);   // zipfile 底座 natives（__zip_* / __zipw_*；core/zip.cpp）
+void  rt_register_zlib(VM& vm);  // zlib 模块（runtime/zlib_mod.cpp）
 void rt_run_prelude(VM& vm);
 // v0.12：CLI 填充 sys.argv（改写 sys 模块 argv list；argv[0]=脚本路径或 '-c'）
 void pyl_set_argv(VM& vm, int argc, char** argv);

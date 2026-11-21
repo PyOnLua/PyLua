@@ -1,0 +1,73 @@
+# 279_zipfile — zipfile 模块（v0.13 脚本层 + native 底座 __zip_*/__zipw_*）
+# 期望输出生成：python -X utf8 279_zipfile.pyl > 279_zipfile.out（CPython 3.12 对拍）；
+# 特有口径手冻：ZipInfo.__repr__ 形态与 CPython 不同（不断言 repr；若断言行以 PyLua 实跑冻结）。
+# 探针文件写 build/ 下（doc_audit 先例；suite 自仓库根运行）。
+# 覆盖：w 模式（stored+deflate+writestr str 体+write 文件）/namelist/infolist/getinfo/
+# read/with/close 后操作/BadZipFile（垃圾文件）/KeyError（缺失条目）/读模式写操作拒绝。
+import zipfile
+import os
+
+P = "build/_279_probe.zip"
+
+# ---- 写：stored + deflate + str 体 + 真实文件 ----
+src = "build/_279_src.bin"
+f = open(src, "wb")
+f.write(b"\x00\xff\x7f" * 300)
+f.close()
+with zipfile.ZipFile(P, "w") as z:
+    z.writestr("a.txt", b"AAAA")
+    z.writestr("sub/b.bin", b"\x00\x01\x02" * 100, zipfile.ZIP_DEFLATED)
+    z.writestr("s.txt", "héllo 文本", zipfile.ZIP_STORED)  # str 体 → utf-8
+    z.write(src)
+
+# ---- 读 ----
+with zipfile.ZipFile(P) as z:
+    print(z.namelist())
+    zi = z.getinfo("a.txt")
+    print(zi.filename, zi.compress_type, zi.file_size, zi.compress_size)
+    zb = z.getinfo("sub/b.bin")
+    print(zb.compress_type, zb.file_size == 300, zb.compress_size < zb.file_size)
+    print(z.read("a.txt"))
+    print(z.read("sub/b.bin") == b"\x00\x01\x02" * 100)
+    print(z.read("s.txt").decode("utf-8"))
+    print(z.read("build/_279_src.bin") == b"\x00\xff\x7f" * 300)
+    dt = zb.date_time
+    print(isinstance(dt, tuple), len(dt), dt[3] >= 0 and dt[4] >= 0 and dt[5] >= 0)
+    infos = z.infolist()
+    print(len(infos), infos[0].filename == "a.txt", infos[1].filename == "sub/b.bin")
+
+# ---- 错误路径 ----
+try:
+    zipfile.ZipFile(P + ".missing")
+except IOError:
+    print("missing: IOError")
+bad = "build/_279_bad.zip"
+f = open(bad, "wb")
+f.write(b"this is not a zip archive at all")
+f.close()
+try:
+    zipfile.ZipFile(bad)
+except zipfile.BadZipFile:
+    print("garbage: BadZipFile")
+z = zipfile.ZipFile(P)
+try:
+    z.read("no-such-entry")
+except KeyError:
+    print("read missing: KeyError")
+try:
+    z.getinfo("no-such-entry")
+except KeyError:
+    print("getinfo missing: KeyError")
+try:
+    z.writestr("x", b"x")
+except ValueError:
+    print("write on read-mode: ValueError")
+z.close()
+try:
+    z.namelist()
+except ValueError:
+    print("closed: ValueError")
+os.remove(P)
+os.remove(bad)
+os.remove(src)
+print("279 done")
