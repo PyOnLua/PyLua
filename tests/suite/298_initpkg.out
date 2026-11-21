@@ -1,0 +1,8 @@
+init-ran helper-v1 inner:helper-v1
+demo True True
+sub:init-ran
+deep nest-init
+pkg
+old-style False
+pyluac rc: 0
+plc-pkg leaf

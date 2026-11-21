@@ -2,6 +2,10 @@
 // 见 docs/技术方案.md。内核风格：无 C++ 异常/RTTI；调度循环内禁非平凡析构局部对象。
 #pragma once
 
+// 语言版本单一来源（v0.14 起，三段位）：POSIX 系统库槽 /usr/lib/pylua<PYLUA_VERSION>、
+// sys.version 串共用（勿散落字面量）
+#define PYLUA_VERSION "0.14.0"
+
 #include <cstdint>
 #include <cstddef>
 #include <cstdio>
@@ -631,6 +635,7 @@ int   pyl_run_function(VM& vm, Value f);          // 0 ok / 1 未捕获（已打
 Module* pyl_import_module(VM& vm, Str* name);
 Str*   pyl_resolve_import(VM& vm, Str* name);  // 相对导入名解析（'.' 开头按当前模块定基；v0.7）
 void   pyl_set_script_dir(VM& vm, const char* dir);  // import 查找序中的脚本目录（sys.path[0]；per-VM）
+void   pyl_add_path(VM& vm, const char* dir);  // 宿主注入库路径：追加 sys.path 尾（查重；v0.14——iOS/Android 随包资源位主入口）
 char*  pyl_read_file(const char* path, uint32_t* out_len);  // 整文件读入（malloc；诊断回显共用）
 // 诊断：从文件缓冲提取 1 基第 line 行（去 \r\n，截断至 outcap-1）；成功返回 true
 bool   pyl_diag_extract_line(const char* buf, uint32_t len, uint32_t line,

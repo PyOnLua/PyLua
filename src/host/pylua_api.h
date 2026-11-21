@@ -422,6 +422,9 @@ class Engine {
   }
   void set_stdout(FILE* f) { vm_->out = f; }
   void set_stderr(FILE* f) { vm_->errout = f; }
+  // 宿主注入库路径（v0.14）：追加 sys.path 尾（字面查重；可多次调用）。iOS/Android
+  // 随包资源位主入口（沙盒无系统库槽），桌面亦可。run_source 前调用生效
+  void add_path(const char* dir) { pyl_add_path(*vm_, dir); }
 
   // ---------------- 脚本执行 ----------------
   int run_file(const char* path) {

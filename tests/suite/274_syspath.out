@@ -2,4 +2,4 @@ before: not found
 after: 42
 removed: not found
 True
-True
+True True

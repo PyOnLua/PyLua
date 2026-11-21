@@ -409,6 +409,34 @@ static void test_embed_roots() {
   CHECK(!eng.release(h));  // 二次 release：无此句柄
 }
 
+// pyl_add_path（v0.14）：宿主注入库路径——追加 sys.path 尾 + 字面查重 + import 命中
+static void test_add_path() {
+  pylua::Engine eng;
+  CHECK(eng.run_source(
+            "import sys, os\n"
+            "if not os.path.exists('_ap_test'):\n"  // 幂等（上轮残留自愈）
+            "    os.mkdir('_ap_test')\n"
+            "f = open('_ap_test/apmod.pyl', 'w')\n"
+            "f.write('A = 7\\n')\n"
+            "f.close()\n") == 0);
+  eng.add_path("_ap_test");       // 注入 → import 可达
+  eng.add_path("_ap_test");       // 字面查重：不重复入列
+  CHECK(eng.run_source(
+            "import sys\n"
+            "n = sum(1 for x in sys.path if x == '_ap_test')\n"
+            "if n != 1:\n"
+            "    raise ValueError('dup or missing: %d' % n)\n"
+            "import apmod\n"
+            "if apmod.A != 7:\n"
+            "    raise ValueError('apmod.A != 7')\n") == 0);
+  eng.run_source(  // v0.14：邻位缓存副产物 apmod.plc 一并清理，rmdir 才能成
+            "import os\n"
+            "os.remove('_ap_test/apmod.pyl')\n"
+            "if os.path.exists('_ap_test/apmod.plc'):\n"
+            "    os.remove('_ap_test/apmod.plc')\n"
+            "os.rmdir('_ap_test')\n");
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   mark("[t] main entered\n");
@@ -434,6 +462,8 @@ int main() {
   test_gc_registry();
   fprintf(stderr, "[t] embed_roots...\n");
   test_embed_roots();
+  fprintf(stderr, "[t] add_path...\n");
+  test_add_path();
   printf("== tests: %d passed, %d failed ==\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

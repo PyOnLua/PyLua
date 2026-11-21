@@ -19,6 +19,8 @@ try:
 except ImportError:
     print('removed: not found')
 os.remove('_sp_test/spmod.pyl')
+if os.path.exists('_sp_test/spmod.plc'):  # v0.14 邻位缓存副产物
+    os.remove('_sp_test/spmod.plc')
 os.rmdir('_sp_test')
 print(sys.prefix == sys.base_prefix)
-print('lib' in sys.path)
+print('.' in sys.path, 'Lib' in sys.path)  # v0.14：默认序 . → Lib（+平台第三槽）

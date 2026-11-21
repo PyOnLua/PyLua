@@ -1,0 +1,13 @@
+# 299_syspath_defaults — sys.path 四平台默认序（v0.14）：. / Lib（全平台）+
+# 平台第三槽（Win=exe目录/Lib；POSIX 桌面=/usr/lib/pylua<版本>；iOS/Android 无系统
+# 槽——宿主 pyl_add_path 注入随包资源位）。断言跨平台恒真部分 + platform 分支形状。
+import sys
+
+p = sys.path
+print('.' in p, 'Lib' in p, 'lib' in p)   # 旧小写 "lib" 项已移除（v0.14）
+print(p.index('.') < p.index('Lib'))
+if sys.platform == 'win32':
+    tail = p[-1]
+    print(tail.endswith('/Lib') or tail.endswith('\\Lib'), tail != 'Lib')
+else:
+    print(p[-1].startswith('/usr/lib/pylua'))
