@@ -842,7 +842,7 @@ static Value os_utime(VM& vm, uint32_t args_base, int nargs, Dict*) {
 // 字符串、深度 64 截断为 null、浮点打印沿用 dbl_repr 口径（经 raw 写出）。
 // v0.5 增益：loads 整数超 i64 界 → bigint 精确解析（BIGNUM_AS_RAW + bi_from_dec）；
 // dumps 对 Int64/bigint 精确输出（原 Int64 曾降级 str() 文本）。
-#include "yyjson.h"  // third_party/yyjson（构建期解压；build.sh -Ibuild/yyjson/src）
+#include "yyjson.h"  // third_party/yyjson（两文件直接检入；build.sh -Ithird_party/yyjson）
 
 // VM 统一分配器 ↔ yyjson 自定义分配器（json 内存进 VM 记账；宿主自定义分配器同样生效）
 static void* yy_alc_malloc(void* ctx, size_t size) {
