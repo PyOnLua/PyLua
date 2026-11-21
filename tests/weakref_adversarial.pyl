@@ -1,0 +1,85 @@
+# P1 红灯轮对抗性验收（2026-11-21）：定向轰击 SURVIVAL 容器跨龄持 NEW WeakRef
+# 用法（三档全过为本脚本验收口径）：
+#   PYLUA_GC_POISON=1 ./build/pylua tests/weakref_adversarial.pyl
+#   PYLUA_GC_POISON=1 PYLUA_GC_GUARD=1 ./build/pylua tests/weakref_adversarial.pyl
+#   PYLUA_GC_POISON=1 PYLUA_GC_GUARD=1 PYLUA_GC_STRESS=1 ./build/pylua tests/weakref_adversarial.pyl
+# 不变式：①触碰期保活 referent 的 weakref 恒可解析（错扫→悬空→POISON/GUARD abort）；
+# ②全收集后：保活者恰活、死亡者已清除、无跨集污染。
+# 语义注（本轮勘误的两个假阳性源头，勿再踩）：
+#   - 一切构造/触碰必须在函数作用域：模块级循环的寄存器/匿名调用结果寄存器
+#     会合法保活最后一份值（Lua 同型；CPython 值栈弹出故不同）；
+#   - 收集前"活弱引指向未收集浮动垃圾"是合法语义——等值断言只能压在
+#     gc.collect() 之后。
+import sys
+import weakref, gc
+
+class N:
+    def __init__(self, v):
+        self.v = v
+
+keep = []
+
+def make_round(rnd):
+    d = {}
+    for i in range(20):
+        n = N(rnd * 100 + i)
+        d[i] = weakref.ref(n)
+        if i % 2 == 0:
+            keep.append(n)          # 半数保活：weakref 必须恒活着且可解析
+        # n（函数局部）随帧弹出清槽 → 奇数下标真不可达，收集后必须清除
+    return d
+
+def build():
+    hs = []
+    for rnd in range(50):
+        hs.append(make_round(rnd))  # dict 从 NEW→SURVIVAL→OLD 跨龄持新 WeakRef
+        if rnd % 7 == 3:
+            gc.collect()            # 打乱年龄分界：各 dict 处于不同龄档
+    return hs
+
+def sweep():
+    # 扫 minor 阈值边界（1..60 全档——错龄漏标必落在某一档；期间 minor 大量触发）
+    for pct in range(1, 61):
+        gc.set_threshold(pct, 100)
+        junk = [[k] * 8 for k in range(30)]
+        del junk
+
+def touch(hs):
+    # 逐个触碰（悬空即 POISON/GUARD abort——静默通过即无悬空）；函数作用域：
+    # 调用结果寄存器随帧弹出清槽，不残留根
+    r = None
+    alive = 0
+    for d in hs:
+        for i in range(20):
+            r = d[i]()
+            if r is not None:
+                alive += 1
+    return alive
+
+def recount(hs):
+    r = None
+    alive = 0
+    bad = []
+    for d in hs:
+        for i in range(20):
+            r = d[i]()
+            if r is not None:
+                alive += 1
+                if r.v % 100 % 2 != 0:   # 活着的必须是偶下标（保活集）
+                    bad.append(r.v)
+    return alive, bad
+
+hs = build()
+sweep()
+touched = touch(hs)
+gc.collect()
+gc.collect()
+alive, bad = recount(hs)
+alive_expect = len(keep)
+
+print("touched alive:", touched, "(pre-collect, floaters legal)")
+print("post-collect alive:", alive, "expect:", alive_expect)
+if alive != alive_expect or bad:
+    print("FAIL: weakref liveness/clearing broken", alive, alive_expect, bad)
+    sys.exit(1)
+print("ADVERSARIAL OK")
