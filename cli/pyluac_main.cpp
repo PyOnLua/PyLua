@@ -14,7 +14,7 @@ int main(int argc, char** argv) {
   bool strip = false;
   for (int i = 1; i < argc; i++) {
     if ((strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--dump") == 0)) dump = true;
-    else if (strcmp(argv[i], "--plain") == 0) plain = true;  // 输出 v2 明文（调试）
+    else if (strcmp(argv[i], "--plain") == 0) plain = true;  // 输出 v6 明文（调试）
     else if (strcmp(argv[i], "--strip") == 0) strip = true;  // 脱敏：去源名/行号（推荐搭配加密 v3）
     else if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--output") == 0) && i + 1 < argc) out = argv[++i];
     else file = argv[i];
@@ -51,7 +51,7 @@ int main(int argc, char** argv) {
       vm_destroy(vm);
       return 1;
     }
-    printf("compiled -> %s (%s%s)\n", out, plain ? "plain v2" : "encrypted v5",
+    printf("compiled -> %s (%s%s)\n", out, plain ? "plain v6" : "encrypted v7",
            strip ? ", stripped" : "");
   }
   if (!dump && !out) {

@@ -1,0 +1,110 @@
+# 297_raisefrom —— raise X from Y 真语义（v0.13）：cause/suppress/隐式 context/嵌套/跨帧/裸raise/缺省/__traceback__ 快照
+# 顶层链式打印（分隔句两式）由人工对拍 CPython 3.10 冻结，不经 suite（rc 须 0）。
+
+# A. 显式 cause + 抑制位
+try:
+    1/0
+except ZeroDivisionError as e:
+    try:
+        raise ValueError('wrap') from e
+    except ValueError as v:
+        print('A1', type(v.__cause__).__name__, v.__cause__.args[0])
+        print('A2', type(v.__context__).__name__)
+        print('A3', v.__suppress_context__)
+
+# B. raise Type from e（类实例化路径 + cause）
+try:
+    {}['k']
+except KeyError as k:
+    try:
+        raise TypeError from k
+    except TypeError as t:
+        print('B1', type(t.__cause__).__name__)
+        print('B2', t.__suppress_context__)
+
+# C. from None：隐藏上下文
+try:
+    try:
+        1/0
+    except ZeroDivisionError:
+        raise RuntimeError('clean') from None
+except RuntimeError as r:
+    print('C1', r.__cause__)
+    print('C2', r.__suppress_context__)
+
+# D. 隐式 context（无 from）
+try:
+    try:
+        '' + 1
+    except TypeError:
+        raise ValueError('implicit')
+except ValueError as iv:
+    print('D1', type(iv.__context__).__name__)
+
+# E. 嵌套 handler 最内优先
+def nest():
+    try:
+        try:
+            1/0
+        except ZeroDivisionError:
+            raise IndexError('lvl2')
+    except IndexError as i2:
+        print('E1', type(i2.__context__).__name__)
+nest()
+
+# F. 跨帧：handler 活跃期内调用深处再抛
+def deep_cb():
+    raise TypeError('deep')
+def cross():
+    try:
+        {}['x']
+    except KeyError:
+        deep_cb()
+try:
+    cross()
+except TypeError as ct:
+    print('F1', type(ct.__context__).__name__)
+
+# G. 裸 raise 重抛不自挂
+try:
+    try:
+        1/0
+    except ZeroDivisionError:
+        raise
+except ZeroDivisionError as br:
+    print('G1', br.__context__)
+
+# H. handler 结束后不误挂（PC 区间法出口边）
+try:
+    1/0
+except ZeroDivisionError:
+    pass
+try:
+    raise OSError('after')
+except OSError as af:
+    print('H1', af.__context__)
+
+# I. 缺省三属性（不 AttributeError）
+d = ValueError('x')
+print('I1', d.__cause__, d.__context__, d.__suppress_context__)
+try:
+    _ = d.__cause__
+    print('I2', 'ok')
+except AttributeError:
+    print('I2', 'bad')
+
+# J. __traceback__ 快照（str 形态，含 File 行）
+try:
+    try:
+        raise KeyError('snap')
+    except KeyError as ke:
+        raise ValueError('outer') from ke
+except ValueError as ve:
+    tb = ve.__cause__.__traceback__
+    print('J1', type(tb).__name__)
+    print('J2', 'File' in tb)
+
+# K. cause 属性可手动建链
+m = ValueError('manual')
+m.__cause__ = 42
+print('K1', m.__cause__)

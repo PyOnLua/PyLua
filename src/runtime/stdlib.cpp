@@ -943,7 +943,7 @@ struct JCtx {
   std::unordered_set<GCObject*> active;  // 递归在栈容器（循环检测）
 };
 static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int depth, JCtx& ctx) {
-  if (depth > 64) return yyjson_mut_null(doc);  // 旧行为保留：深度截断为 null（栈护栏）
+  if (depth > 1024) pyl_error(vm, EXC_VALUE, "json: too deeply nested");  // 与 loads 对称（原 64 层静默 null——静默丢数据面，CPython 对齐清除；1024 量级栈护栏 loads 侧已证）
   if (v == VAL_NONE) return yyjson_mut_null(doc);
   if (v == VAL_TRUE) return yyjson_mut_true(doc);
   if (v == VAL_FALSE) return yyjson_mut_false(doc);

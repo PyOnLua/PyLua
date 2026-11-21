@@ -54,5 +54,6 @@ VE:json: input length is 0
 VE:json: unexpected character, expected ',' or ']'
 VE:json: unexpected character, expected ':' after key
 [[[[[[[[[[[[[[[[[[[[
-64
+81
+caught True
 6538 True

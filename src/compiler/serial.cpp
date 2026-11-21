@@ -181,13 +181,14 @@ static void ser_proto(Writer& w, Proto* p, bool strip) {
     Str* s = p->param_names[i];
     if (s) { w.w8(1); w.wstr(s->data, s->len); } else w.w8(0);
   }
-  // 异常表
+  // 异常表（v6+ 追加 hend：handler 区间终点——raise-from 隐式 __context__ 判据）
   w.w32(p->ntry);
   for (uint32_t i = 0; i < p->ntry; i++) {
     w.w32(p->tryb[i].start);
     w.w32(p->tryb[i].end);
     w.w32(p->tryb[i].handler);
     w.w8(p->tryb[i].depth);
+    w.w32(p->tryb[i].hend);
   }
   w.w8(p->numparams);
   w.w8(p->is_vararg);
@@ -208,7 +209,7 @@ bool pyl_serialize(VM& vm, Proto* p, const char* path, bool plain, bool strip) {
   (void)vm;
   Writer w;
   w.b.push_back('P'); w.b.push_back('y'); w.b.push_back('L'); w.b.push_back(0);
-  w.w32(plain ? 4 : 5);  // 版本：4=明文（调试），5=M6 加密（默认）；v4+ 尾追加注解段（旧 2/3 可读）
+  w.w32(plain ? 6 : 7);  // 版本：6=明文（调试），7=M6 加密（默认）；v6+ 异常表追加 hend（旧 1-5 可读，hend 缺省 0=无隐式 context 退化）
   size_t body_off = w.b.size();  // body 起点（proto 流）
   ser_proto(w, p, strip);
   std::vector<uint8_t> out;
@@ -242,7 +243,7 @@ bool pyl_serialize(VM& vm, Proto* p, const char* path, bool plain, bool strip) {
 }
 
 // ---------------- 反序列化 ----------------
-static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, int depth = 0);
+static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6body, int depth = 0);
 
 static Proto* alloc_proto(VM& vm, uint32_t ncode, uint32_t nk, uint32_t nprotos,
                           uint32_t nupvals, uint32_t nparams, uint32_t ntry, uint32_t nkwo) {
@@ -270,7 +271,7 @@ static Proto* alloc_proto(VM& vm, uint32_t ncode, uint32_t nk, uint32_t nprotos,
   return p;
 }
 
-static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, int depth) {
+static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6body, int depth) {
   // A3：嵌套 Proto 深度上限——crafted 深链可在递归 deser 中打爆 C 栈（仅结构/
   // 范围校验，不逐指令校验 op/寄存器/跳转——已知问题记档：畸形 .plc 未定义行为）
   static constexpr int MAX_PROTO_DEPTH = 200;
@@ -318,7 +319,7 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, int depth
   if (r.bad || nprotos > 4096) return nullptr;
   std::vector<Proto*> children;
   for (uint32_t i = 0; i < nprotos && !r.bad; i++) {
-    Proto* c = deser_proto(vm, r, v2body, v4body, depth + 1);
+    Proto* c = deser_proto(vm, r, v2body, v4body, v6body, depth + 1);
     if (!c) return nullptr;
     children.push_back(c);
   }
@@ -356,6 +357,7 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, int depth
     tbs[i].end = r.r32();
     tbs[i].handler = r.r32();
     tbs[i].depth = r.r8();
+    if (v6body) tbs[i].hend = r.r32();  // v6+；旧档留 0 → 隐式 context 区间空恒不命中
   }
   uint8_t numparams = r.r8();
   uint8_t is_vararg = r.r8();
@@ -394,6 +396,8 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, int depth
     // handler == ncode 亦越界（pc 越过末指令执行）——>= 收口
     if (tbs[i].start > tbs[i].end || tbs[i].end > ncode || tbs[i].handler >= ncode)
       return nullptr;
+    // v6+：hend 为区间终点（== ncode 合法：RERAISE 恰为末指令），仅界外拒收
+    if (v6body && tbs[i].hend > ncode) return nullptr;
   }
   // 组装
   Proto* p = alloc_proto(vm, ncode, nk, nprotos, nup, npn, ntry, nkwo);
@@ -447,7 +451,7 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
   memcpy(&ver, buf + 4, 4);
 
   std::vector<uint8_t> body;  // 明文 proto 流
-  if (ver == 3 || ver == 5) {  // M6 加密：头 12 + 尾 tag 4；plain_len|salt|cipher
+  if (ver == 3 || ver == 5 || ver == 7) {  // M6 加密：头 12 + 尾 tag 4；plain_len|salt|cipher
     if (sz < 12 + 4) return nullptr;
     uint32_t plain_len = 0;
     memcpy(&plain_len, buf + 8, 4);
@@ -475,7 +479,7 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
     }
     body.assign(plain, plain + plain_len);
     free(plain);
-  } else if (ver == 1 || ver == 2 || ver == 4) {  // 明文：proto 流 + 尾 4 字节 CRC
+  } else if (ver == 1 || ver == 2 || ver == 4 || ver == 6) {  // 明文：proto 流 + 尾 4 字节 CRC
     uint32_t crc_stored = 0;
     memcpy(&crc_stored, buf + sz - 4, 4);
     if (crc_stored != crc32_buf(buf + 8, (size_t)sz - 12)) {
@@ -487,7 +491,7 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
     return nullptr;
   }
   Reader r{body.data(), body.size(), 0, false};
-  Proto* p = deser_proto(vm, r, ver >= 2, ver >= 4);
+  Proto* p = deser_proto(vm, r, ver >= 2, ver >= 4, ver >= 6);
   return p;
 }
 

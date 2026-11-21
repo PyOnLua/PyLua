@@ -6,17 +6,16 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 file(GLOB_RECURSE PYL_SRC CONFIGURE_DEPENDS src/*.cpp)
 
-# ---- yyjson 0.13.0（third_party 归档：配置期 SHA256 校验 + 解压两文件）----
-# 注：CMake ≥4.0 的 `cmake -E tar` 不认 --strip-components（docs/已知问题.md），
-# 故整包 ARCHIVE_EXTRACT 后取子目录路径（3.18+ 内建，不经外部命令）
-set(YY_TAR ${CMAKE_SOURCE_DIR}/third_party/yyjson/yyjson-0.13.0.tar.gz)
-set(YY_SHA 34e0f62a2bc11ab20d601e8ca1cc2b2079503aa45119a19133d89d19b94a0fae)
-file(SHA256 ${YY_TAR} YY_GOT)
-if(NOT YY_GOT STREQUAL YY_SHA)
-  message(FATAL_ERROR "yyjson archive checksum mismatch: ${YY_TAR}")
+# ---- yyjson 0.13.0（third_party 两文件直接检入：配置期 SHA256 锁定）----
+# 2026-11-21 弃"归档+配置期解压"形态（与 build.sh 同步；tarball 已移除出仓）
+set(YY_DIR ${CMAKE_SOURCE_DIR}/third_party/yyjson)
+set(YY_SHA_C d2d58ef0a3b2267862dc363832c4f3185fd375aea933d5d3419d1a940d6ece2e)
+set(YY_SHA_H ef803cda5c06b8962face6dfa39c3284b3bcf3e73f4d7317664690cc779679ca)
+file(SHA256 ${YY_DIR}/yyjson.c YY_GOT_C)
+file(SHA256 ${YY_DIR}/yyjson.h YY_GOT_H)
+if(NOT YY_GOT_C STREQUAL YY_SHA_C OR NOT YY_GOT_H STREQUAL YY_SHA_H)
+  message(FATAL_ERROR "yyjson source checksum mismatch (${YY_DIR})")
 endif()
-set(YY_DIR ${CMAKE_BINARY_DIR}/yyjson/yyjson-0.13.0/src)
-file(ARCHIVE_EXTRACT INPUT ${YY_TAR} DESTINATION ${CMAKE_BINARY_DIR}/yyjson)
 add_library(yyjson STATIC ${YY_DIR}/yyjson.c)
 target_include_directories(yyjson PUBLIC ${YY_DIR})
 
