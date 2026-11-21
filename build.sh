@@ -117,7 +117,7 @@ MSVC 暂不支持（存量不兼容）；限 GCC/Clang（MinGW-w64 验证）。
 EOF
 
 # ---- 嵌入示例门禁（编译 + 运行；链接 build/libpylua.a 兼作静态库门禁）----
-for demo in embed_demo trycall_demo asyncio_embed_demo asyncio_host_demo; do
+for demo in embed_demo stlconv_demo trycall_demo asyncio_embed_demo asyncio_host_demo; do
   $CXX $CXXFLAGS $INC -o "build/$demo" "examples/$demo.cpp" \
       build/libpylua.a $NET_LIBS -static-libgcc -static-libstdc++
   "./build/$demo" | grep -q "OK" && echo "example $demo: OK"
