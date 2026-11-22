@@ -1,0 +1,114 @@
+
+class _T:
+    def __init__(self, name):
+        self._n = name
+    def __getitem__(self, arg):
+        return _T(self._n + '[' + (repr(arg) if not isinstance(arg, _T) else arg._n) + ']')
+    def __repr__(self):
+        return self._n
+    def __or__(self, other):
+        return _T(self._n + ' | ' + repr(other))
+Any = _T('Any')
+List = _T('List'); Dict = _T('Dict'); Tuple = _T('Tuple'); Set = _T('Set')
+FrozenSet = _T('FrozenSet'); Optional = _T('Optional'); Union = _T('Union')
+Callable = _T('Callable'); Iterable = _T('Iterable'); Sequence = _T('Sequence')
+Mapping = _T('Mapping')
+
+def _split_top(s):
+    parts = []
+    cur = ''
+    depth = 0
+    for ch in s:
+        if ch == '[':
+            depth += 1
+        elif ch == ']':
+            depth -= 1
+        if ch in ',|' and depth == 0:
+            parts.append(cur)
+            cur = ''
+        else:
+            cur += ch
+    if cur:
+        parts.append(cur)
+    return parts
+
+def _tnames(t):
+    # 类型源码串 → 可接受类型名集合。参数化外壳只验头（元素不校验，文档化简化）；
+    # Optional/Union 展开元素；字面量引号剥壳
+    t = t.strip()
+    if len(t) >= 2 and t[0] == t[-1] and t[0] in (chr(34), chr(39)):
+        t = t[1:-1].strip()
+    if not t:
+        return set()
+    if t in ('Any', 'object', '...'):
+        return {'Any'}
+    i = t.find('[')
+    if i > 0 and t.endswith(']'):
+        head = t[:i].strip()
+        inner = t[i + 1:-1]
+        if head in ('Optional', 'Union'):
+            names = set()
+            for part in _split_top(inner):
+                names |= _tnames(part.strip())
+            if head == 'Optional':
+                names.add('None')
+            return names
+        return {head}
+    if '|' in t:
+        names = set()
+        for part in _split_top(t):
+            names |= _tnames(part.strip())
+        return names
+    return {t}
+
+_KNOWN = {'int', 'str', 'float', 'bool', 'list', 'dict', 'tuple', 'set', 'frozenset',
+          'bytes', 'bytearray', 'None', 'Any', 'object', 'Callable', 'List', 'Dict',
+          'Tuple', 'Set', 'FrozenSet', 'Iterable', 'Sequence', 'Mapping'}
+
+def _base_ok(v, tn):
+    vn = type(v).__name__
+    if tn in ('Any', 'object'):
+        return True
+    if tn == 'None':
+        return v is None
+    if tn in ('Callable',):
+        return callable(v)
+    if tn == 'int' and vn == 'bool':
+        return True
+    if tn in ('List', 'Iterable', 'Sequence') and vn in ('list', 'tuple'):
+        return True
+    if tn in ('Set',) and vn in ('set', 'frozenset'):
+        return True
+    if tn in ('Mapping', 'Dict') and vn == 'dict':
+        return True
+    if tn == 'float' and vn == 'int':
+        return True
+    if tn not in _KNOWN:
+        return True   # 未知/自定义类型名：宽松通过（校验自定义类列后续）
+    return vn == tn
+
+def _check(v, t, who):
+    if not isinstance(t, str):
+        return
+    for tn in _tnames(t):  # 集合语义：任一类型名匹配即通过（Union/Optional 语义）
+        if _base_ok(v, tn):
+            return
+    raise TypeError(who + ': expect ' + t + ', got ' + type(v).__name__)
+
+def typed(fn):
+    ann = fn.__annotations__
+    if not ann:
+        return fn
+    names = [k for k in ann if k != 'return']
+    def wrapper(*a, **kw):
+        for i in range(len(a)):
+            if i < len(names) and names[i] in ann:
+                _check(a[i], ann[names[i]], names[i])
+        for k in kw:
+            if k in ann:
+                _check(kw[k], ann[k], k)
+        r = fn(*a, **kw)
+        if 'return' in ann:
+            _check(r, ann['return'], 'return')
+        return r
+    return wrapper

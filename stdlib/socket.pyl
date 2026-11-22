@@ -1,0 +1,54 @@
+
+class socket:
+    """同步 TCP 套接字（客户端经 connect；服务端经模块级 listen() 工厂）"""
+    def __init__(self, fd=None):
+        self.fd = fd
+        self._closed = fd is None
+    def connect(self, host, port):
+        self.fd = __sock_connect(host, port)
+        self._closed = False
+    def fileno(self):
+        return self.fd
+    def send(self, data):
+        """发一次（str 以 UTF-8 字节）→ 实发字节数"""
+        return __sock_send(self.fd, data)
+    def sendall(self, data):
+        """发全部（分次补齐）；str 自动 UTF-8 化"""
+        if isinstance(data, str):
+            data = data.encode()
+        total = 0
+        n = len(data)
+        while total < n:
+            k = __sock_send(self.fd, data[total:])
+            if k <= 0:
+                raise IOError('socket send failed')
+            total += k
+        return None
+    def recv(self, size=4096):
+        """收至多 size 字节 → bytes；b'' = 对端关闭"""
+        return __sock_recv(self.fd, size)
+    def accept(self):
+        """阻塞等连接 → 新 socket（服务端；先经模块级 listen() 建监听套接字）"""
+        return socket(__sock_accept(self.fd))
+    def close(self):
+        if not self._closed and self.fd is not None:
+            __sock_close(self.fd)
+            self._closed = True
+            self.fd = None
+    def __enter__(self):
+        return self
+    def __exit__(self, *exc):
+        self.close()
+        return None
+
+def create_connection(host, port):
+    """CPython 便捷形态：连好即返的客户端套接字"""
+    s = socket()
+    s.connect(host, port)
+    return s
+
+def listen(port=0, host='127.0.0.1'):
+    """建监听套接字 → (socket, 实际端口)。host='' = 全接口（INADDR_ANY）、
+    本机 IP 或 '127.0.0.1'；port=0 自动分配。返回的 socket.accept() 收连接"""
+    fd, actual = __sock_listen(host, port)
+    return (socket(fd), actual)

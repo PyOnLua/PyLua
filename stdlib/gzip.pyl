@@ -1,0 +1,147 @@
+
+import zlib
+import io
+
+_bopen = open  # capture 内建 open（须在下方 def open 之前——方法体内裸写 open 会
+               # 解析到模块级 gzip.open → 与 _GzReader/_GzWriter 无限互递归；挂死
+               # 而非爆栈（TCO 复用帧）。CPython gzip.py 同款 _builtin_open 处理）
+
+class BadGzipFile(Exception):
+    pass
+
+def compress(data, compresslevel=9):
+    # 容器协议 RFC 1952 在 zlib 底座（wbits=31：头 10 字节 FLG=0/mtime=0/OS=255 +
+    # raw deflate + LE CRC32 + LE ISIZE）——本层零字节手术
+    if not isinstance(data, bytes) and not isinstance(data, bytearray):
+        raise TypeError('gzip.compress expects bytes')
+    return zlib.compress(bytes(data), compresslevel, 31)
+
+def decompress(data):
+    try:
+        return zlib.decompress(data, 31)
+    except zlib.error as e:
+        raise BadGzipFile(str(e))
+
+class _GzReader:   # gzip.open('rb')：整缓冲解压，包 BytesIO（带 name）
+    def __init__(self, path):
+        f = _bopen(path, 'rb')
+        b = f.read()
+        f.close()
+        self.name = path
+        self._buf = io.BytesIO(decompress(b))
+        self.closed = False  # C15：公开 closed 属性（原 _closed——f.closed 即 AttributeError）
+    def readable(self):
+        return True
+    def seekable(self):
+        return True  # C15：底座 BytesIO 本就可 seek（整缓冲形态）
+    def writable(self):
+        return False
+    def read(self, size=-1):
+        return self._buf.read(size)
+    def readline(self, size=-1):
+        return self._buf.readline(size)
+    def readlines(self, hint=-1):
+        return self._buf.readlines(hint)
+    def seek(self, *a):
+        return self._buf.seek(*a)
+    def tell(self):
+        return self._buf.tell()
+    def __iter__(self):
+        return iter(self._buf.readlines())
+    def close(self):
+        self._buf.close()
+        self.closed = True
+    def __enter__(self):
+        return self
+    def __exit__(self, *e):
+        self.close()
+        return False
+
+class _GzWriter:   # gzip.open('wb')：缓冲全量、close 一次落盘（v0.13 无流式分块）
+    def __init__(self, path, compresslevel=9):
+        self._path = path
+        self._lvl = compresslevel
+        self._b = bytearray()
+        self.closed = False
+    def writable(self):
+        return True
+    def write(self, data):
+        if self.closed:
+            raise ValueError('I/O operation on closed file')
+        self._b.extend(data)
+        return len(data)  # C15：返回字节数（CPython 同；原返回 None）
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        f = _bopen(self._path, 'wb')
+        f.write(compress(bytes(self._b), self._lvl))
+        f.close()
+    def __enter__(self):
+        return self
+    def __exit__(self, *e):
+        self.close()
+        return False
+
+class _GzTextReader:  # C15：gzip.open('rt')——整缓冲解压 + 解码包 StringIO
+    def __init__(self, path, encoding='utf-8'):
+        r = _GzReader(path)
+        self.name = path
+        self._buf = io.StringIO(r.read().decode(encoding))
+        r.close()
+        self.closed = False
+    def readable(self):
+        return True
+    def writable(self):
+        return False
+    def read(self, size=-1):
+        return self._buf.read(size)
+    def readline(self, size=-1):
+        return self._buf.readline(size)
+    def readlines(self, hint=-1):
+        return self._buf.readlines(hint)
+    def seek(self, *a):
+        return self._buf.seek(*a)
+    def tell(self):
+        return self._buf.tell()
+    def __iter__(self):
+        return iter(self._buf.readlines())
+    def close(self):
+        self.closed = True
+    def __enter__(self):
+        return self
+    def __exit__(self, *e):
+        self.close()
+        return False
+
+class _GzTextWriter:  # C15：gzip.open('wt')——编码后走 _GzWriter
+    def __init__(self, path, encoding='utf-8', compresslevel=9):
+        self._w = _GzWriter(path, compresslevel)
+        self._enc = encoding
+        self.name = path
+        self.closed = False
+    def writable(self):
+        return True
+    def write(self, s):
+        n = self._w.write(s.encode(self._enc))
+        self.closed = self._w.closed
+        return n
+    def close(self):
+        self._w.close()
+        self.closed = True
+    def __enter__(self):
+        return self
+    def __exit__(self, *e):
+        self.close()
+        return False
+
+def open(path, mode='rb', compresslevel=9, encoding='utf-8'):
+    if mode == 'rb':
+        return _GzReader(path)
+    if mode == 'wb':
+        return _GzWriter(path, compresslevel)
+    if mode == 'rt':
+        return _GzTextReader(path, encoding)
+    if mode == 'wt':
+        return _GzTextWriter(path, encoding, compresslevel)
+    raise ValueError("gzip.open mode must be 'rb', 'wb', 'rt' or 'wt'")

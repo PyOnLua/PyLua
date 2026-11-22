@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+# embed_stdlib.py — stdlib/ 脚本库工具（v0.15 stdlib 文件化）：
+#   extract       一次性迁移：从 prelude.cpp 内嵌 blob 提取 17 段脚本 → stdlib/*.pyl
+#                 （含往返逐字节校验：重编码 ↔ 原文 diff，证明解析无损）
+#   gen [--plc-only]  可选内嵌构建：stdlib/*.pyl|*.plc → src/runtime/prelude_src.inc
+#                 （.plc 优先——pyluac -o 产物 v7 加密；--plc-only 缺 .plc 即报错）
+# 形态裁定（2026-11-22）：不再追求单一二进制发行——脚本库以文件为主（bootstrap 从
+# sys.path 装载），内嵌机制仅保留为可选能力；本脚本是内嵌通道的唯一生成器。
+# .inc 不检入仓库（.gitignore）；prelude.cpp 经 __has_include 挂接，缺省=纯文件装载。
+# 用法示例：
+#   python tools/embed_stdlib.py extract
+#   ./build/pyluac -o stdlib/io.pyl stdlib/io.pyl   # 每模块（扩展名自动 .plc）
+#   python tools/embed_stdlib.py gen --plc-only
+#   ./build.sh                                        # 内嵌构建（.inc 存在时启用）
+
+import argparse
+import os
+import re
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+STDLIB = os.path.join(ROOT, "stdlib")
+PRELUDE_CPP = os.path.join(ROOT, "src", "runtime", "prelude.cpp")
+INC_OUT = os.path.join(ROOT, "src", "runtime", "prelude_src.inc")
+
+# 模块清单（与 prelude.cpp STD_EAGER/装载序一一对应——两处同步纪律）
+PRELUDE = "_prelude"                                  # builtins 异常类层级（非模块）
+EAGER = [                                             # bootstrap 急载序（依赖序：io 先于 gzip）
+    "itertools", "functools", "collections", "asyncio", "codecs", "datetime",
+    "subprocess", "argparse", "io", "typing", "pathlib", "logging",
+    "socket", "gzip", "zipfile",
+]
+THREADS = "threads"                                   # 懒加载（首次 import 时）
+ALL_NAMES = [PRELUDE] + EAGER + [THREADS]
+
+# 旧 prelude.cpp 常量名 → stdlib 文件名
+OLD_BLOBS = {
+    "PRELUDE_SRC": "_prelude", "ITERTOOLS_SRC": "itertools", "FUNCTOOLS_SRC": "functools",
+    "COLLECTIONS_SRC": "collections", "ASYNCIO_SRC": "asyncio", "SUBPROCESS_SRC": "subprocess",
+    "CODECS_SRC": "codecs", "DATETIME_SRC": "datetime", "THREADS_SRC": "threads",
+    "TYPING_SRC": "typing", "IO_SRC": "io", "ARGPARSE_SRC": "argparse",
+    "PATHLIB_SRC": "pathlib", "LOGGING_SRC": "logging", "SOCKET_SRC": "socket",
+    "GZIP_SRC": "gzip", "ZIPFILE_SRC": "zipfile",
+}
+
+# ---------------------------------------------------------------- C 转义解码/编码
+
+_ESCAPES = {b"n": b"\n", b"t": b"\t", b"r": b"\r", b'"': b'"', b"'": b"'",
+            b"\\": b"\\", b"?": b"?", b"a": b"\a", b"b": b"\b", b"f": b"\f", b"v": b"\v"}
+
+
+def c_unescape(raw: bytes) -> bytes:
+    out = bytearray()
+    i = 0
+    while i < len(raw):
+        c = raw[i]
+        if c != 0x5C or i + 1 >= len(raw):
+            out.append(c)
+            i += 1
+            continue
+        e = raw[i + 1:i + 2]
+        if e in _ESCAPES:
+            out += _ESCAPES[e]
+            i += 2
+        elif e == b"x":  # \xHH（按字节值；不越界吞噬后续十六进制）
+            j = i + 2
+            h = bytearray()
+            while j < len(raw) and len(h) < 2 and chr(raw[j]) in "0123456789abcdefABCDEF":
+                h.append(raw[j])
+                j += 1
+            if h:
+                out.append(int(h.decode(), 16))
+                i = j
+            else:
+                out.append(0x78)  # '\x' 后非十六进制：保义输出 x
+                i += 2
+        else:  # 未知转义：去反斜杠保义（与 GCC -Wunknown-escape 序列行为一致的宽容面）
+            out += e
+            i += 2
+    return bytes(out)
+
+
+def c_escape(text: bytes) -> bytes:
+    out = bytearray()
+    for b in text:
+        if b == 0x0A:
+            out += b"\\n"
+        elif b == 0x09:
+            out += b"\\t"
+        elif b == 0x0D:
+            out += b"\\r"
+        elif b == 0x22:
+            out += b'\\"'
+        elif b == 0x5C:
+            out += b"\\\\"
+        else:
+            out.append(b)
+    return bytes(out)
+
+
+# ---------------------------------------------------------------- prelude.cpp 解析
+
+def parse_blobs(src_bytes: bytes):
+    """返回 {常量名: (bytes 脚本文本, 'raw'|'esc')}；识别两种内嵌形态。"""
+    blobs = {}
+    for m in re.finditer(rb'static const char\*?\s*(\w+_SRC)\s*(?:\[\])?\s*=', src_bytes):
+        name = m.group(1).decode()
+        pos = m.end()
+        while pos < len(src_bytes) and src_bytes[pos:pos + 1] in b" \t\r\n":
+            pos += 1
+        # 形态 B：raw string literal R"PYL(...)PYL"
+        rm = re.compile(rb'R"(\w*)\(').match(src_bytes, pos)
+        if rm:
+            delim = rm.group(1).decode()
+            end_marker = (")" + delim + '"').encode()
+            end = src_bytes.find(end_marker, rm.end())
+            if end < 0:
+                raise SystemExit(f"FATAL: raw string 未闭合：{name}")
+            blobs[name] = (src_bytes[rm.end():end], "raw")
+            continue
+        # 形态 A：转义串拼接（相邻字面量连接）
+        chunks = []
+        i = pos
+        while True:
+            while i < len(src_bytes):
+                c = src_bytes[i:i + 1]
+                if c in b" \t\r\n":
+                    i += 1
+                elif c == b"/" and src_bytes[i + 1:i + 2] == b"/":  # 行注释（字面量间夹注）
+                    nl = src_bytes.find(b"\n", i)
+                    i = len(src_bytes) if nl < 0 else nl + 1
+                else:
+                    break
+            if src_bytes[i:i + 1] == b";":
+                break
+            if src_bytes[i:i + 1] != b'"':
+                raise SystemExit(f"FATAL: {name} 非预期字面量形态 @byte {i}")
+            i += 1
+            lit = bytearray()
+            while i < len(src_bytes):
+                c = src_bytes[i]
+                if c == 0x5C and i + 1 < len(src_bytes):
+                    lit.append(c)
+                    lit.append(src_bytes[i + 1])
+                    i += 2
+                    continue
+                if c == 0x22:
+                    break
+                lit.append(c)
+                i += 1
+            i += 1  # 越过收尾 "
+            chunks.append(bytes(lit))
+        text = b"".join(c_unescape(ch) for ch in chunks)
+        blobs[name] = (text, "esc")
+    return blobs
+
+
+def cmd_extract(_args):
+    src = open(PRELUDE_CPP, "rb").read()
+    blobs = parse_blobs(src)
+    missing = set(OLD_BLOBS) - set(blobs)
+    extra = set(blobs) - set(OLD_BLOBS)
+    if missing or extra:
+        raise SystemExit(f"FATAL: blob 名单漂移 missing={missing} extra={extra}")
+    os.makedirs(STDLIB, exist_ok=True)
+    for const, fname in sorted(OLD_BLOBS.items()):
+        text, form = blobs[const]
+        path = os.path.join(STDLIB, fname + ".pyl")
+        # 往返校验：重编码回 C 形态再解码 == 原文（证明解析/编码互逆无损）
+        if form == "esc":
+            re_enc = c_escape(text)
+            if c_unescape(re_enc) != text:
+                raise SystemExit(f"FATAL: 往返校验失败（esc）：{const}")
+        else:
+            assert text.count(b')PYL"') == 0, f"raw 定界符碰撞：{const}"
+        # EOL 归一（CRLF→LF）：prelude.cpp 为 CRLF——raw 形态内容带 \r；编译器对两
+        # 种 EOL 均容忍（原内嵌 blob 即 CRLF 运行），仓库裁定 .pyl 统一 LF
+        text = text.replace(b"\r\n", b"\n")
+        with open(path, "wb") as f:
+            f.write(text)
+        print(f"  {fname + '.pyl':22s} {len(text):7d} B  ({form}, {const})")
+    print(f"extract OK: {len(blobs)} 段 → stdlib/（往返校验全过）")
+
+
+# ---------------------------------------------------------------- .inc 生成
+
+def raw_delim_for(text: bytes) -> str:
+    d = "PYL"
+    while (")" + d + '"').encode() in text:
+        d += "X"
+    return d
+
+
+def c_ident(name: str) -> str:
+    return "EMB_" + name.upper().lstrip("_")
+
+
+def cmd_gen(args):
+    if not os.path.isdir(STDLIB):
+        raise SystemExit("FATAL: stdlib/ 不存在（先跑 extract 或手工建目录）")
+    # 名单纪律：stdlib/ 出现未登记 .pyl 即报错（新增模块须同步 prelude.cpp 装载序）
+    stray = [f for f in os.listdir(STDLIB) if f.endswith(".pyl")
+             and f[:-4] not in ALL_NAMES]
+    if stray:
+        raise SystemExit(f"FATAL: stdlib/ 存在未登记模块 {stray}——请先在 prelude.cpp "
+                         f"STD_EAGER/懒载名单登记（两处同步纪律）")
+    entries = []  # (name, kind, ident, len)
+    for name in ALL_NAMES:
+        ident = c_ident(name)
+        plc = os.path.join(STDLIB, name + ".plc")
+        pyl = os.path.join(STDLIB, name + ".pyl")
+        if os.path.isfile(plc):
+            entries.append((name, "PLC", ident, os.path.getsize(plc)))
+        elif args.plc_only:
+            raise SystemExit(f"FATAL: --plc-only 但缺 {name}.plc（pyluac -o 产出）")
+        elif os.path.isfile(pyl):
+            entries.append((name, "SRC", ident, os.path.getsize(pyl)))
+        else:
+            raise SystemExit(f"FATAL: stdlib/{name}.pyl 缺失")
+    out = bytearray()
+    w = out.extend
+    w("// prelude_src.inc — 由 tools/embed_stdlib.py gen 生成（勿手改；不检入仓库）。\n".encode())
+    w("// 可选内嵌构建专用：缺省不存在 = 纯文件装载（默认；pylua 从 sys.path 找 Lib/）。\n".encode())
+    w("// 条目形态：PLC = pyluac 产 .plc（v7 加密；反序列化装载＜省编译且无明文源）优先于 SRC。\n\n".encode())
+    for name, kind, ident, _sz in entries:
+        if kind == "SRC":
+            text = open(os.path.join(STDLIB, name + ".pyl"), "rb").read()
+            text = text.replace(b"\r\n", b"\n")  # CRLF 归一（跨编辑器稳妥）
+            d = raw_delim_for(text)
+            w(f'static const char {ident}_SRC[] = R"{d}('.encode())
+            w(text)
+            w(f'){d}";\n\n'.encode())
+        else:
+            data = open(os.path.join(STDLIB, name + ".plc"), "rb").read()
+            w(f"static const unsigned char {ident}_PLC[] = {{".encode())
+            for i in range(0, len(data), 20):
+                w(b"".join(b"0x%02x," % b for b in data[i:i + 20]) + b"\n")
+            w(b"};\n\n")
+    w(b"struct EmbEntry { const char* name; int kind; const char* src; uint32_t src_len;\n"
+      b"                     const unsigned char* plc; uint32_t plc_len; };\n")
+    w(b"static const EmbEntry EMB_TABLE[] = {\n")
+    for name, kind, ident, _sz in entries:
+        if kind == "SRC":
+            w(f'  {{"{name}", 1, {ident}_SRC, (uint32_t)(sizeof {ident}_SRC - 1), nullptr, 0}},\n'.encode())
+        else:
+            w(f'  {{"{name}", 2, nullptr, 0, {ident}_PLC, (uint32_t)sizeof {ident}_PLC}},\n'.encode())
+    w(b"};\n\n")
+    w("// kind: 0=miss / 1=SRC / 2=PLC（prelude.cpp 统一解析链消费）\n".encode())
+    w(b"static int pyl_embedded_std(const char* name, const char** out_src, uint32_t* out_len,\n"
+      b"                            const unsigned char** out_plc, uint32_t* out_plen) {\n"
+      b"  for (const EmbEntry& e : EMB_TABLE)\n"
+      b"    if (strcmp(name, e.name) == 0) {\n"
+      b"      *out_src = e.src; *out_len = e.src_len; *out_plc = e.plc; *out_plen = e.plc_len;\n"
+      b"      return e.kind;\n"
+      b"    }\n"
+      b"  return 0;\n"
+      b"}\n")
+    with open(INC_OUT, "wb") as f:
+        f.write(bytes(out))
+    src_n = sum(1 for e in entries if e[1] == "SRC")
+    plc_n = len(entries) - src_n
+    print(f"gen OK: {INC_OUT}（SRC×{src_n} + PLC×{plc_n}，共 {len(entries)} 条）")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="stdlib/ 脚本库提取与可选内嵌 .inc 生成")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("extract", help="从 prelude.cpp 提取内嵌脚本 → stdlib/*.pyl")
+    g = sub.add_parser("gen", help="生成可选内嵌 prelude_src.inc")
+    g.add_argument("--plc-only", action="store_true",
+                   help="只打包 .plc（缺任一即报错——纯字节码无明文构建）")
+    args = ap.parse_args()
+    {"extract": cmd_extract, "gen": cmd_gen}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

@@ -33,6 +33,12 @@
 //   漏 unpin 仅多保留一帧（保守安全，自愈）；漏 pin 才是致命方向。
 //
 // 【其它契约】
+//   - 抛错规范（v0.15 记档，详见 docs/嵌入指南.md §5）：native 函数体多数场景
+//     直接复用内建异常族（api->raise = RuntimeError；ValueError/OSError 等经
+//     api->pcall 保护通道外的宿主侧 pyl_error）。自定义异常类不可走 ExcKind
+//     查表（枚举编译期固定）——在插件 import 时机创建（__create_class__ 继承
+//     Exception，或建模块后由脚本层定义——zlib 先例），挂自身生命周期、不进
+//     全局 bootstrap。脚本层自定义异常零预载（定义先于使用，CPython 同构）。
 //   - 库进程级去重、永不卸载（Lua 同款）；同一 .pil 可被多个 VM（threads 多
 //     universe）加载，每次独立调入口 → 插件函数须可重入、自守全局状态。
 //   - 插件限本 VM 线程内同步调用；禁自起线程触碰 vm/api；跨 VM 传值走宿主

@@ -1,0 +1,13 @@
+# 301_stdlib_files — stdlib/ 文件库（v0.15）：脚本标准库源头 = 仓库 stdlib/（每模块
+# 一个 .pyl；bootstrap 从 sys.path 装载 build/Lib 副本——<exe>/Lib 槽发现）。断言
+# 17 个源头文件在列（容未来新增模块，不断言精确等集）；装载语义由全套 suite 在
+# 文件模式下整体回归覆盖（本套件默认即文件装载——内嵌缺省不打包）。
+import os
+
+files = set(os.listdir('stdlib'))
+expect = ['_prelude.pyl', 'itertools.pyl', 'functools.pyl', 'collections.pyl',
+          'asyncio.pyl', 'codecs.pyl', 'datetime.pyl', 'subprocess.pyl',
+          'argparse.pyl', 'io.pyl', 'typing.pyl', 'pathlib.pyl', 'logging.pyl',
+          'socket.pyl', 'gzip.pyl', 'zipfile.pyl', 'threads.pyl']
+for f in expect:
+    print(f, f in files)

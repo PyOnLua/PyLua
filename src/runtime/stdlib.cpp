@@ -1597,9 +1597,10 @@ void rt_register_stdlib(VM& vm) {
       }
     }
     // v0.14：四平台默认序（PYLUAPATH 拆分项之后追加；旧小写 "lib" 项移除）——
-    //   Win：. → Lib → <exe目录>/Lib；POSIX 桌面：. → Lib → /usr/lib/pylua<版本>
-    //   iOS/Android：. → Lib（沙盒无系统库槽——随包资源位由宿主 pyl_add_path 注入，
-    //   推荐布局见 docs/嵌入指南.md）
+    //   Win：. → Lib → <exe目录>/Lib；POSIX 桌面：. → Lib → <exe目录>/Lib →
+    //   /usr/lib/pylua<版本>（v0.15：POSIX 补 exe 相对槽——stdlib 文件化后 build/Lib
+    //   为装载发现位，桌面两平台一致）；iOS/Android：. → Lib（沙盒无系统库槽——
+    //   随包资源位由宿主 pyl_add_path 注入，推荐布局见 docs/嵌入指南.md）
     list_push(vm, path, v_ptrv(pyl_str_new(vm, ".", 1, true)));
     list_push(vm, path, v_ptrv(pyl_str_c(vm, "Lib")));
 #if defined(_WIN32)
@@ -1608,8 +1609,13 @@ void rt_register_stdlib(VM& vm) {
       list_push(vm, path, v_ptrv(pyl_str_new(vm, wlib.data(), (uint32_t)wlib.size(), false)));
     }
 #elif (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE) || defined(__ANDROID__)
-    // 移动端：不追加系统槽（宿主 pyl_add_path 注入随包资源位）
+    // 移动端：不追加系统槽（宿主 pyl_add_path 注入随包资源位；stdlib 缺位可
+    // pyl_add_path 后 pyl_load_stdlib 补装载）
 #else
+    {
+      std::string xlib = current_exe_dir() + "/Lib";
+      list_push(vm, path, v_ptrv(pyl_str_new(vm, xlib.data(), (uint32_t)xlib.size(), false)));
+    }
     list_push(vm, path, v_ptrv(pyl_str_c(vm, "/usr/lib/pylua" PYLUA_VERSION)));
 #endif
     dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "path")), v_ptrv(path));

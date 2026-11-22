@@ -6,6 +6,12 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 file(GLOB_RECURSE PYL_SRC CONFIGURE_DEPENDS src/*.cpp)
 
+# ---- v0.15 stdlib 文件库发现位：构建目录 Lib/（可执行经 <exe>/Lib 槽命中，CWD 无关；
+# 与 build.sh 同产物语义——脚本标准库源头 = 仓库 stdlib/，缺省不内嵌进二进制）----
+add_custom_target(stdlib_lib ALL
+  COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/stdlib ${CMAKE_BINARY_DIR}/Lib
+  COMMENT "stdlib -> Lib/")
+
 # ---- yyjson 0.13.0（third_party 两文件直接检入：配置期 SHA256 锁定）----
 # 2026-11-21 弃"归档+配置期解压"形态（与 build.sh 同步；tarball 已移除出仓）
 set(YY_DIR ${CMAKE_SOURCE_DIR}/third_party/yyjson)
@@ -50,6 +56,7 @@ add_executable(pyltests tests/test_all.cpp)
 foreach(tgt pylua pyluac pyltests)
   target_link_libraries(${tgt} PRIVATE pylua_core)
 endforeach()
+add_dependencies(pylua pyluac pyltests stdlib_lib)  # 运行前确保 Lib/ 就位
 
 # 嵌入分发双形态（v0.13，build.sh 同产物权威）：静态 libpylua.a + 动态库
 add_library(pylua_shared SHARED ${PYL_SRC})
