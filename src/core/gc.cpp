@@ -433,44 +433,24 @@ static void gc_mark_roots(VM& vm, bool minor) {
 #endif
   for (uint32_t i = 0; i < vm.main_co.stack_top && i < vm.main_co.stacksize; i++)
     gc_mark_value(vm, vm.main_co.stack[i]);
-  if (minor) {
-    // 分代 minor：执行链协程强制 traverse（OLD 协程栈上的幼年对象仍活）
-    for (Coroutine* c = vm.co; c && c != &vm.main_co; c = c->prev)
-      traverse_obj(vm, (GCObject*)c, false);
-    // 其余协程（挂起生成器）：co_roots 链精扫（P1-4：免全堆捞 T_COROUTINE）。
-    // OLD 者经 mark_obj_gray 的 in_minor 跳过；被 resume 去龄者（SURVIVAL）在此保扫。
-    // 【235 族根因修复 2026-11-22 法证轮】去龄事件（resume/yield touch）在原地
-    // OLD→SURVIVAL——**龄反转破坏"幼年=链头前缀"不变式**：协程物理位置滞留老
-    // 年代区，sweep_young 的边界扫描（首个 gc_is_old 即停）在它之前即停 → 幸存
-    // 者颜色复位（sweep_young 尾行）永不到达 → 上轮标记的 black 残留 →
-    // mark_obj_gray 见黑早退 → 挂起协程整栈永不重扫 → 栈上新生值（235 的
-    // got=got+chunk 新 Bytes）无人标记被 minor 清扫 → 恢复后读已释放内存
-    //（法证链：受害者 vseen=0/slot<top、引用协程 coseen=0/col=BLACK/age=SURVIVAL/
-    // 挂起、VICTIM-WAS-SWEPT-BY minor；stress=无窗口绿、set_threshold(10000,1)=
-    // 无周期绿、(25,100000)=atomic/频率最大化红）。协程在此**黑亦强制重灰**——
-    // 等价 Lua 5.4 lgc.c 对线程的 touched-list/grayagain 每轮重扫；协程量级小
-    for (uint32_t i = 0; i < vm.gc.co_roots_n; i++) {
-      GCObject* co = vm.gc.co_roots[i];
-      if (!gc_is_old(co) && (co->marked & 0x3) == GC_BLACK) {
-        co->marked = (uint16_t)((co->marked & ~(uint16_t)0x3u) | GC_GRAY);
-        gray_push(vm, co);
-      } else {
-        mark_obj_gray(vm, co);
-      }
-    }
-  } else {
-    // major：全部协程对象保守作根（含挂起生成器；避免 C 栈裸引用的误回收）。
-    // 【同族加固】增量窗口内栈写无屏障，atomic 重扫根须重遍历窗口早期已黑的
-    // 协程栈（Lua grayagain 同型）——mark_obj_gray 的见黑早退在此同样跳过整栈
-    for (uint32_t i = 0; i < vm.gc.co_roots_n; i++) {
-      GCObject* co = vm.gc.co_roots[i];
-      if ((co->marked & 0x3) == GC_BLACK) {
-        co->marked = (uint16_t)((co->marked & ~(uint16_t)0x3u) | GC_GRAY);
-        gray_push(vm, co);
-      } else {
-        mark_obj_gray(vm, co);
-      }
-    }
+  // ============ 协程永续重扫（2026-11-22 结构化，Lua 5.4 lgc.c traversethread →
+  // grayagain 同型）============
+  // 结构规则：协程栈无写屏障 → 根扫描对全部协程**直接遍历栈，与龄/色解耦**。
+  // 235 族根因（法证轮定案）由此从"被补偿"变"结构上不可能"：原三重补偿
+  //（co_roots 黑亦强制重灰 + B3 挂起不晋升 + touch 去龄同清色）全部退役——
+  // 去龄事件原地 OLD→SURVIVAL 破坏"幼年=链头前缀"不变式 → 协程滞留老年代区
+  // 物理位 → sweep_young 边界扫描失配 → 颜色复位遗漏 → black 残留 → 整栈失扫
+  // → 栈上幼年值被 minor 误收（got 读已释放内存）。龄/色不再门控重扫后，残留/
+  // 滞留与否均不影响正确性。
+  // 纪律：① mark_obj_gray(co) 保**对象本体**入活集（直接遍历只标栈内容不标
+  // 本体；其 OLD/黑早退=已安全，幂等）；② 执行链环（原 v0.12 P1"OLD 运行协程
+  // 栈保扫"）整体退役——链上协程同在 co_roots，无条件遍历已覆盖；③ minor 与
+  // major（start+atomic 两次）共用本循环——增量窗口内 resume/栈写的收敛点
+  // 本就在 atomic 重扫。
+  for (uint32_t i = 0; i < vm.gc.co_roots_n; i++) {
+    GCObject* co = vm.gc.co_roots[i];
+    mark_obj_gray(vm, co);        // 对象本体存活（幂等早退=已安全）
+    traverse_obj(vm, co, false);  // 栈内容：每轮直接重扫（龄/色无关）
   }
   if (vm.builtins) gc_mark_value(vm, v_ptrv(vm.builtins));
   for (uint32_t i = 0; i < vm.compile_roots_n; i++)  // 编译期常量挂根（NK_Bytes 窗口）
@@ -780,18 +760,8 @@ static void sweep_young(VM& vm) {
     if (age == AGE_NEW) {
       o->marked = (o->marked & ~GC_AGE_MASK) | AGE_SURVIVAL;
       *yt = o; yt = &o->next;
-    } else if (o->tt == T_COROUTINE &&
-               (((Coroutine*)o)->status == CO_SUSPENDED ||
-                ((Coroutine*)o)->status == CO_NEW)) {
-      // B3 补：挂起协程不晋升 OLD——yield 时刻的去龄触碰只覆盖"运行中晋升后
-      // 挂起"；挂起后才轮到晋升的协程无事件可触发去龄，晋升即令其栈上幼年对象
-      // 在下轮 minor 失扫被收。保持 SURVIVAL 留幼年链，每轮经 co_roots 重扫。
-      // 2026-11-22 扩 CO_NEW：建而未 resume 的协程同样无去龄事件（Lua ⑥ 分代
-      // 对线程栈从不失扫——去龄事件制的枚举盲区），precall 暂驻的 kw/gen_args
-      // 可持幼年引用
-      o->marked = (o->marked & ~GC_AGE_MASK) | AGE_SURVIVAL;
-      *yt = o; yt = &o->next;
-    } else {  // SURVIVAL → OLD（P4 转幸存的终结实例同样龄化）
+    } else {  // SURVIVAL → OLD（P4 转幸存的终结实例同样龄化；含挂起/新建协程
+              // ——B3 特例已退役，安全性由 gc_mark_roots 永续重扫结构规则保证）
       o->marked = (o->marked & ~GC_AGE_MASK) | AGE_OLD;
       g.old_bytes += o->size;
       *ot = o; ot = &o->next;
@@ -884,22 +854,9 @@ void gc_full(VM& vm) {
 void gc_minor(VM& vm) {
   GC& g = vm.gc;
   if (g.freeze) return;
-#ifdef PYLUA_APICHECK
-  {  // 去龄事件制的枚举义务（APICHECK）：非执行链协程不得 OLD——挂起/新建协程
-     // 恒 SURVIVAL（sweep_young B3），OLD 挂起协程会被 minor 根扫描跳过（UAF 面）
-    for (uint32_t k = 0; k < g.co_roots_n; k++) {
-      Coroutine* c = (Coroutine*)g.co_roots[k];
-      bool on_chain = false;
-      for (Coroutine* x = vm.co; x; x = x->prev)
-        if (x == c) { on_chain = true; break; }
-      if (!on_chain && c->status != CO_DEAD && gc_is_old((GCObject*)c)) {
-        fprintf(stderr, "[apicheck] off-chain 协程 %p 状态 %u 为 OLD（去龄枚举破）\n",
-                (void*)c, (unsigned)c->status);
-        abort();
-      }
-    }
-  }
-#endif
+  // 【2026-11-22 结构化退役】原 APICHECK"off-chain 协程不得 OLD"断言块删除：其
+  // 巡检的枚举义务（去龄事件制）随永续重扫结构规则（gc_mark_roots 每轮直接
+  // 遍历全部协程栈，龄/色无关）与 B3 退役而消失
   g.in_minor = 1;
   g.gray_n = 0;
   gc_mark_roots(vm, true);
@@ -1451,39 +1408,10 @@ void gc_track_coroutine(VM& vm, GCObject* co) {
   g.co_roots[g.co_roots_n++] = co;
 }
 
-// P1/P2 resume 触碰（pyl_resume 入口）：OLD 协程去龄至 SURVIVAL——挂起协程的栈写
-// 无屏障，幼年引用只能经 minor 重扫存活（Lua lua_resume 对老线程同型处理）；
-// 增量 major 窗口内 resume → 重灰入栈（grayagain 精确化：下步进/atomic 重扫其栈，
-// 取代对全堆协程的保守重扫）
-void gc_resume_touch(VM& vm, Coroutine* co) {
-  GCObject* o = (GCObject*)co;
-  // 【235 族配套 2026-11-22 法证轮】去龄同清颜色：龄反转（OLD→SURVIVAL 原地）
-  // 令协程滞留老年代区物理位，sweep_young 的前缀边界扫不到它——black 残留从此
-  // 悬挂。根因修复见 gc_mark_roots minor 分支（黑亦强制重灰）；此处清色为源头
-  // 加固（消除残留产生条件，亦护及 major 路径）
-  if (gc_is_old(o))
-    o->marked = (uint16_t)(((o->marked & ~GC_AGE_MASK) | AGE_SURVIVAL) & ~(uint16_t)0x3u | g_white(vm));
-  if (vm.gc.phase != GCS_PAUSE) {
-    o->marked = (uint16_t)((o->marked & ~(uint16_t)0x3u) | GC_GRAY);
-    gray_push(vm, o);
-  }
-}
-
-// B3：挂起触碰（OP_YIELD 出口，对称 resume）——协程可在运行中被晋升 OLD（自身
-// gc_check 触发的 minor 将其 SURVIVAL→OLD），此后继续在栈上分配幼年对象再 yield：
-// 挂起的 OLD 协程被 minor 根扫描跳过（mark_obj_gray 的 in_minor 短路），这些仅被
-// 其栈引用的对象无人标记即被回收 → 下轮 resume UAF。挂起时去龄至 SURVIVAL，
-// co_roots 保扫（运行期由执行链强制遍历兜底，挂起侧此前缺对称处理）
-void gc_suspend_touch(VM& vm, Coroutine* co) {
-  GCObject* o = (GCObject*)co;
-  // 同 gc_resume_touch：去龄同清 black 残留（根因见 gc_mark_roots minor 分支）
-  if (gc_is_old(o))
-    o->marked = (uint16_t)(((o->marked & ~GC_AGE_MASK) | AGE_SURVIVAL) & ~(uint16_t)0x3u | g_white(vm));
-  if (vm.gc.phase != GCS_PAUSE) {
-    o->marked = (uint16_t)((o->marked & ~(uint16_t)0x3u) | GC_GRAY);
-    gray_push(vm, o);
-  }
-}
+// 【2026-11-22 结构化退役】gc_resume_touch/gc_suspend_touch 整体删除：去龄部分
+// ——龄不再门控重扫（gc_mark_roots 永续重扫结构规则，Lua grayagain 同型），失去
+// 存在意义；重灰部分——atomic 根重扫已全覆盖增量窗口内的 resume/栈写。235 族
+// 三重补偿（本对函数 + B3 + 黑亦强制重灰）至此全部退役。
 
 // P4 __del__ drain（gc_check/gc_full 入口，weak 回调之后）：pyl_pcall 吞错
 //（CPython 同口径：终结器异常不外传不打印）。freeze/emergency 守卫（P2-3：后者

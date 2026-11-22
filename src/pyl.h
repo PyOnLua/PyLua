@@ -492,11 +492,11 @@ void  gc_free_all(VM& vm);                     // 全清（vm_destroy；内联�
 // weakref（v0.12）：清除/回调 drain——gc.cpp 内部供 gc_minor/major_atomic/gc_check/gc_full
 void  gc_clear_weakrefs(VM& vm, bool minor);   // propagate 后 sweep 前：死 referent 清空+复活
 void  gc_drain_weak_callbacks(VM& vm);         // gc_check/gc_full 入口：cb(referent)（freeze 守卫）
-// v0.12 P1/P2/P4：协程根链登记（pyl_new_coroutine）/resume 去龄+增量重灰
-// （pyl_resume）/__del__ 终结 drain（gc_check/gc_full 入口，weak drain 之后）
+// v0.12 P1/P4：协程根链登记（pyl_new_coroutine）/__del__ 终结 drain（gc_check/
+// gc_full 入口，weak drain 之后）。【2026-11-22 结构化退役】resume/yield 去龄触碰
+// 对（gc_resume_touch/gc_suspend_touch）整体删除——协程栈改为永续重扫结构规则
+//（gc_mark_roots 每轮直接遍历全部协程栈，与龄/色解耦；Lua 5.4 grayagain 同型）
 void  gc_track_coroutine(VM& vm, GCObject* co);
-void  gc_resume_touch(VM& vm, Coroutine* co);
-void  gc_suspend_touch(VM& vm, Coroutine* co);  // B3：挂起去龄（OP_YIELD 出口）
 void  gc_drain_finalizers(VM& vm);
 // cProfile 采样器（v0.12，stdlib.cpp 实现）：gc_check 安全点采样顶帧 proto 名直方图
 void  prof_sample(VM& vm);                     // gc_check 入口调用（enabled 时轻量）
