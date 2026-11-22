@@ -1,0 +1,69 @@
+# operator（2026-11-22 借鉴轮 B）：函数式运算符 + 取件器 + attr_accessor
+def add(a, b): return a + b
+def sub(a, b): return a - b
+def mul(a, b): return a * b
+def truediv(a, b): return a / b
+def floordiv(a, b): return a // b
+def mod(a, b): return a % b
+def pow_(a, b): return a ** b
+def neg(a): return -a
+def pos(a): return +a
+def abs_(a): return abs(a)
+def invert(a): return ~a
+def and_(a, b): return a & b
+def or_(a, b): return a | b
+def xor(a, b): return a ^ b
+def lshift(a, b): return a << b
+def rshift(a, b): return a >> b
+def eq(a, b): return a == b
+def ne(a, b): return a != b
+def lt(a, b): return a < b
+def le(a, b): return a <= b
+def gt(a, b): return a > b
+def ge(a, b): return a >= b
+def not_(a): return not a
+def truth(a): return bool(a)
+def is_(a, b): return a is b
+def is_not(a, b): return a is not b
+def contains(seq, x): return x in seq
+def concat(a, b): return a + b
+def count_of(seq, x): return seq.count(x)
+def index_of(seq, x): return seq.index(x)
+
+class itemgetter:
+    def __init__(self, *items):
+        self._items = items
+    def __call__(self, ob):
+        if len(self._items) == 1:
+            return ob[self._items[0]]
+        return tuple(ob[i] for i in self._items)
+
+class attrgetter:
+    def __init__(self, *names):
+        self._names = names
+    def __call__(self, ob):
+        if len(self._names) == 1:
+            return getattr(ob, self._names[0])
+        return tuple(getattr(ob, n) for n in self._names)
+
+class methodcaller:
+    def __init__(self, name, *a, **kw):
+        self._name = name
+        self._a = a
+        self._kw = kw
+    def __call__(self, ob):
+        return getattr(ob, self._name)(*self._a, **self._kw)
+
+def attr_accessor(*names):
+    """Ruby 风格批量访问器（类装饰器）：x 属性 ↔ _x 存储位的 property 对。"""
+    def deco(cls):
+        for n in names:
+            def mk(nm):
+                def getter(self):
+                    return getattr(self, '_' + nm)
+                def setter(self, v):
+                    setattr(self, '_' + nm, v)
+                return property(getter, setter)
+            setattr(cls, n, mk(n))
+        return cls
+    return deco

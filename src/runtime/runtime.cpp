@@ -612,6 +612,163 @@ static Value n_round(VM& vm, uint32_t args_base, int nargs, Dict*) {
   pyl_error(vm, EXC_TYPE, "round() argument must be a number");
 }
 
+// ---- A2 六内建（2026-11-22）：map/filter（急切列表口径，与 zip/enumerate 一致）、
+// pow（三参模幂）、hex/oct/bin（i64 与 bigint 统一经 bi_to_base_str）----
+static Value n_map(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 2);  // fn + 至少一个可迭代；多位对齐 zip（最短耗尽）
+  int nits = nargs - 1;
+  Value* iters = (Value*)alloca(nits * sizeof(Value));
+  for (int i = 0; i < nits; i++) iters[i] = pyl_getiter(vm, ARG(i + 1));
+  List* out = pyl_new_list(vm);
+  uint32_t pl = gc_pin(vm, v_ptrv(out));
+  uint32_t pi = gc_pin(vm, v_ptrv(pyl_new_tuple(vm, iters, (uint32_t)nits)));  // 迭代器集挂根（n_zip 同型）
+  Value* vals = (Value*)alloca(nits * sizeof(Value));
+  uint32_t* vp = (uint32_t*)alloca(nits * sizeof(uint32_t));
+  while (true) {
+    int got = 0;
+    for (; got < nits; got++) {
+      if (!pyl_iternext(vm, iters[got], &vals[got])) break;
+      vp[got] = gc_pin(vm, vals[got]);  // 分配窗防护：后续 iternext/调用/装填均可能触发 GC
+    }
+    if (got < nits) {
+      for (int k = 0; k < got; k++) gc_unpin(vm, vp[k]);
+      break;
+    }
+    Value r = pyl_call(vm, ARG(0), vals, nits);
+    uint32_t pr = gc_pin(vm, r);
+    list_push(vm, out, r);
+    gc_unpin(vm, pr);
+    for (int k = 0; k < nits; k++) gc_unpin(vm, vp[k]);
+  }
+  gc_unpin(vm, pi);
+  gc_unpin(vm, pl);
+  return v_ptrv(out);
+}
+
+static Value n_filter(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 2);
+  Value pred = ARG(0);  // None = 恒真过滤（CPython 同）
+  Value it = pyl_getiter(vm, ARG(1));
+  uint32_t pi = gc_pin(vm, it);
+  List* out = pyl_new_list(vm);
+  uint32_t pl = gc_pin(vm, v_ptrv(out));
+  Value v;
+  while (pyl_iternext(vm, it, &v)) {
+    uint32_t pv = gc_pin(vm, v);  // truthy 判定可重入 __bool__ → v 悬挂防护
+    bool keep;
+    if (pred == VAL_NONE) {
+      keep = pyl_truthy(vm, v);  // 完整语义（容器空/自定义 __bool__；raw 版指针恒真）
+    } else {
+      Value r = pyl_call(vm, pred, &v, 1);
+      uint32_t pr = gc_pin(vm, r);
+      keep = pyl_truthy(vm, r);
+      gc_unpin(vm, pr);
+    }
+    if (keep) list_push(vm, out, v);
+    gc_unpin(vm, pv);
+  }
+  gc_unpin(vm, pl);
+  gc_unpin(vm, pi);
+  return v_ptrv(out);
+}
+
+static Value n_pow(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 2);
+  if (nargs < 3) return pyl_arith(vm, OP_POW, ARG(0), ARG(1));
+  // 三参模幂 pow(x, y, mod)：CPython 语义（y ≥ 0；结果符号随 mod，Python % 约定）
+  int64_t xi, yi, mi;
+  if (v_as_int64(vm, ARG(0), &xi) && v_as_int64(vm, ARG(1), &yi) && v_as_int64(vm, ARG(2), &mi)) {
+    if (mi == 0) pyl_error(vm, EXC_VALUE, "pow() 3rd argument cannot be 0");
+    if (yi < 0)
+      pyl_error(vm, EXC_VALUE, "pow() 2nd argument cannot be negative when 3rd argument specified");
+    uint64_t m = mi < 0 ? (uint64_t)(-(mi + 1)) + 1 : (uint64_t)mi;  // |mi| 防溢出取法
+    uint64_t b = ((uint64_t)(xi < 0 ? -(xi + 1) + 1 : xi)) % m;
+    uint64_t r = 1 % m;  // m==1 → 0
+    while (yi > 0) {
+      if (yi & 1) r = (uint64_t)((unsigned __int128)r * b % m);
+      b = (uint64_t)((unsigned __int128)b * b % m);
+      yi >>= 1;
+    }
+    if (mi < 0 && r != 0) return pyl_int(vm, (int64_t)r + mi);  // 结果落 (m, 0]
+    return pyl_int(vm, (int64_t)r);
+  }
+  // bigint 路径：平方-取模循环（x/mod 任意大；指数须可落非负 i64）
+  if (!v_is_bigint(ARG(0)) && !v_is_bigint(ARG(2)))
+    pyl_error(vm, EXC_TYPE, "pow() arguments must be integers");
+  int64_t yb;
+  if (!v_as_int64(vm, ARG(1), &yb) || yb < 0)
+    pyl_error(vm, EXC_VALUE, "pow() 2nd argument must be a non-negative int (bigint exponent unsupported)");
+  BigInt* mod = bi_of_value(vm, ARG(2));  // 借用指针（ARG 栈上生根）
+  if (mod->len == 0) pyl_error(vm, EXC_VALUE, "pow() 3rd argument cannot be 0");  // len==0 即零值
+  Value r = v_ptrv(bi_from_i64(vm, 1));
+  Value bv = v_ptrv(bi_of_value(vm, ARG(0)));
+  uint32_t pr = gc_pin(vm, r), pb = gc_pin(vm, bv), pm = gc_pin(vm, v_ptrv(mod));
+  while (yb > 0) {
+    if (yb & 1) {
+      Value prod = big_arith(vm, OP_MUL, bi_of_value(vm, r), bi_of_value(vm, bv));
+      uint32_t pp = gc_pin(vm, prod);
+      Value nr = big_arith(vm, OP_MOD, bi_of_value(vm, prod), mod);
+      gc_unpin(vm, pp);
+      gc_unpin(vm, pr);
+      r = nr;
+      pr = gc_pin(vm, r);
+    }
+    if (yb > 1) {
+      Value sq = big_arith(vm, OP_MUL, bi_of_value(vm, bv), bi_of_value(vm, bv));
+      uint32_t ps = gc_pin(vm, sq);
+      Value nb = big_arith(vm, OP_MOD, bi_of_value(vm, sq), mod);
+      gc_unpin(vm, ps);
+      gc_unpin(vm, pb);
+      bv = nb;
+      pb = gc_pin(vm, bv);
+    }
+    yb >>= 1;
+  }
+  gc_unpin(vm, pm);
+  gc_unpin(vm, pb);
+  gc_unpin(vm, pr);
+  return r;
+}
+
+// hex/oct/bin：数字串经 bi_to_base_str（含负号），前插 0x/0o/0b（CPython 同形）
+static Str* base_prefixed(VM& vm, Str* digits, const char* pfx) {
+  bool neg = digits->len > 0 && digits->data[0] == '-';
+  StrBuf sb;
+  sb.init();
+  if (neg) sb.putc1(vm, '-');
+  sb.put(vm, pfx, 2);
+  sb.put(vm, digits->data + (neg ? 1 : 0), digits->len - (neg ? 1 : 0));
+  return sb.finish(vm, false);
+}
+static Value n_base_conv(VM& vm, Value v, int base, const char* pfx) {
+  int64_t i;
+  if (!v_is_bigint(v) && !v_as_int64(vm, v, &i)) {  // __index__ 钩子（CPython 同：hex/bin/oct 收 __index__）
+    if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) {
+      Instance* in = (Instance*)v_ptr(v);
+      Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__index__"));
+      if (f != VAL_UNDEF) {
+        Value self = v;
+        v = pyl_call(vm, f, &self, 1);
+      }
+    }
+    if (!v_is_bigint(v) && !v_as_int64(vm, v, &i))
+      pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer", pyl_type_name(vm, v));
+  }
+  return v_ptrv(base_prefixed(vm, bi_to_base_str(vm, bi_of_value(vm, v), base), pfx));
+}
+static Value n_hex(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  return n_base_conv(vm, ARG(0), 16, "0x");
+}
+static Value n_oct(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  return n_base_conv(vm, ARG(0), 8, "0o");
+}
+static Value n_bin(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  return n_base_conv(vm, ARG(0), 2, "0b");
+}
+
 static Value n_hash(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
   return pyl_int(vm, (int64_t)pyl_hash(vm, ARG(0)));
@@ -1359,6 +1516,12 @@ void rt_register_core(VM& vm) {
   reg_native(vm, "any", n_any);
   reg_native(vm, "all", n_all);
   reg_native(vm, "zip", n_zip);
+  reg_native(vm, "map", n_map);
+  reg_native(vm, "filter", n_filter);
+  reg_native(vm, "pow", n_pow);
+  reg_native(vm, "hex", n_hex);
+  reg_native(vm, "oct", n_oct);
+  reg_native(vm, "bin", n_bin);
 }
 
 // ---------------- 生命周期 ----------------
@@ -1395,6 +1558,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
 
   vm->gc.freeze++;
   vm->builtins = pyl_new_dict(*vm);
+  vm->compile_roots_n = 0;  // 编译期常量挂根（pyl.h 注；数组内容只读 [0,n)）
   vm->modules = pyl_new_dict(*vm);
   // 基础类型对象
   vm->prim_types[PK_NONE] = new_prim_type(*vm, "NoneType", PK_NONE);

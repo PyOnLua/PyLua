@@ -54,6 +54,7 @@ enum NK : uint8_t {
   NK_PatSeq,                               // 序列 [p,*rest]：kids=元素（星号元素 NK_Name.star）
   NK_PatMap,                               // 映射 {"k":p}：names=字面量键 kids=值模式（部分匹配）
   NK_ClassPat,                             // 类模式 Point(x=0)：a=类名(点分)；names=属性 kids=模式
+  NK_PatAs,                                // as 模式 p as name：a=内层模式 str=捕获名（case 顶层专属）
   NK_Bytes,                                // bytes 字面量（v0.10）：str=字节序列（lexer 已解码转义）
 };
 

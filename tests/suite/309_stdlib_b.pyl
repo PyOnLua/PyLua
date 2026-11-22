@@ -1,0 +1,56 @@
+import enum as _enum
+from enum import enum, IntEnum
+@enum
+class Color:
+    RED: int = 1
+    GREEN: int = 2
+print(Color.RED, repr(Color.GREEN))
+print(Color.RED.name, Color.RED.value)
+print(Color.RED is Color.by_value(1), Color.by_name('GREEN') is Color.GREEN)
+print(Color.RED == 1, Color.RED == Color.RED)
+print([m.name for m in Color.members()])
+match Color.GREEN:
+    case Color.RED:
+        print('red')
+    case Color.GREEN:
+        print('green')
+from itertools import permutations, combinations, combinations_with_replacement, groupby, tee, pairwise, batched
+print(list(permutations([1,2,3], 2)))
+print(list(combinations([1,2,3], 2)))
+print(list(combinations_with_replacement('AB', 2)))
+print([(k, xs) for k, xs in groupby('aaabbc')])
+print([(k, list(g)) for k, g in groupby([1,1,2], key=lambda x: x % 2)])
+a, b = tee(range(3))
+print(list(a), list(b))
+print(list(pairwise([1,2,3,4])))
+print(list(batched('ABCDEFG', 3)))
+from collections import namedtuple, Counter, deque, ChainMap
+P = namedtuple('P', ['x', 'y'])
+p = P(1, 2)
+print(list(p), len(p), p[0], p._replace(y=9), P._make([7, 8]))
+c = Counter('aabbc')
+c2 = Counter('abb')
+print(c + c2, c - c2, c & c2, c | c2)
+c.subtract('ab')
+print(c.most_common(2), sorted(c.elements()))
+d = deque([1,2,3], maxlen=3)
+d.append(4)
+print(list(d), d.maxlen)
+cm = ChainMap({'a': 1}, {'a': 9, 'b': 2})
+print(cm['a'], cm['b'], 'a' in cm, cm.get('z', 'dft'))
+cm['c'] = 5
+print(cm.maps[0])
+import heapq, bisect, operator
+h = [5, 1, 9]
+heapq.heapify(h)
+heapq.heappush(h, 3)
+print(heapq.heappop(h), h[0], heapq.nsmallest(2, h))
+a = [1, 3, 3, 5, 7]
+print(bisect.bisect_left(a, 3), bisect.bisect_right(a, 3), bisect.insort_left(a, 4) if False else bisect.bisect(a, 6))
+print(operator.itemgetter(1)('ab'), operator.attrgetter('name')(Color.RED))
+print(operator.add(2, 3), operator.mul(3, 4))
+import math, time
+print(math.gcd(12, 18), math.lcm(4, 6), math.isqrt(17), math.factorial(5), math.factorial(25))
+print(round(math.hypot(3, 4), 1), time.monotonic() > 0)
+import typing
+print(typing.cast(int, 5), typing.T is None if False else 'ok')

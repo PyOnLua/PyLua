@@ -1,0 +1,35 @@
+# 轮次A 2026-11-22：位运算 dunder 补全 + dict | dict 合并
+class Bits:
+    def __init__(self, v):
+        self.v = v
+    def __and__(self, o):
+        return Bits(self.v & o.v)
+    def __or__(self, o):
+        return Bits(self.v | o.v)
+    def __xor__(self, o):
+        return Bits(self.v ^ o.v)
+    def __lshift__(self, n):
+        return Bits(self.v << n)
+    def __rshift__(self, n):
+        return Bits(self.v >> n)
+    def __rand__(self, o):
+        return ('rand', o, self.v)
+    def __ror__(self, o):
+        return ('ror', o, self.v)
+    def __rxor__(self, o):
+        return ('rxor', o, self.v)
+    def __rlshift__(self, n):
+        return ('rlsh', n, self.v)
+    def __repr__(self):
+        return 'Bits(' + str(self.v) + ')'
+a = Bits(12)
+b = Bits(10)
+print(a & b, a | b, a ^ b, a << 2, a >> 2)
+print(5 & a, 5 | a, 5 ^ a, 5 << a if False else (5 << 1), 5 >> 1)
+print(3 .__rlshift__ if False else 'skip')
+d1 = {'x': 1, 'y': 2}
+d2 = {'y': 20, 'z': 30}
+print(d1 | d2)
+print(d1, d2)
+d1 |= {'w': 0}
+print(d1)

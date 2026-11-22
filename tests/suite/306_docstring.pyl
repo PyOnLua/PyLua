@@ -1,0 +1,12 @@
+"""模块级 docstring（2026-11-22 轮次A：脱糖为 __doc__ 全局赋值）。"""
+class Widget:
+    """Widget 的类 docstring。"""
+    def make(self):
+        "函数内局部 __doc__（对象属性位为已知缺口）。"
+        return __doc__
+print(__doc__)
+print(Widget.__doc__)
+w = Widget()
+print(w.make())
+help(Widget)
+help(3.5)

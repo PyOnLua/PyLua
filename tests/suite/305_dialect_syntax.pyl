@@ -1,0 +1,47 @@
+# 轮次A 2026-11-22：match as / lambda 变参 / Ellipsis / ??= / 字面量星号解包
+class P:
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+def classify(v):
+    match v:
+        case [int() as a, int() as b] as pair:
+            return 'seq', a + b, len(pair)
+        case {'k': int() as n, **rest} as m:
+            return 'map', n, len(m) - 1 + len(rest)
+        case P(x=0, y=0):
+            return 'origin'
+        case [0] | [1] as w:
+            return 'zeroone', w[0]
+        case _:
+            return 'other'
+print(classify([3, 4]))
+print(classify({'k': 5, 'a': 1}))
+print(classify(P(0, 0)))
+print(classify([1]))
+print(classify('s'))
+f = lambda *a, **k: (len(a), sorted(k.keys()))
+print(f(1, 2, 3, x=1, y=2))
+g = lambda a, *rest, b=9: (a, rest, b)
+print(g(1), g(1, 2, 3, b=8))
+print(... is Ellipsis, repr(...), bool(...))
+def stub():
+    ...
+print(stub())
+n = None
+n ??= 7
+print(n)
+n ??= 9
+print(n)
+dd = {}
+dd['cfg'] ??= 'default'
+dd['cfg'] ??= 'nope'
+print(dd)
+lst = [1, 2]
+tp = (3, 4)
+print([*lst, *tp, 5])
+print((*lst, *tp))
+d1 = {'a': 1}
+d2 = {'b': 2, 'a': 9}
+print({**d1, **d2}, {'k': 0, **d1})
+print({*lst, *tp, 7})

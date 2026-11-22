@@ -94,7 +94,9 @@ std::vector<Token> Lexer::run() {
       if (pos == before && peekc() == -1) {
         // EOF：补齐
         if (!last_was_newline) {
-          Token t{}; t.kind = TK_NEWLINE; t.line = line; out.push_back(t);
+          // src_pos=pos：PEP 526 语句注解以 NEWLINE 终止（2026-11-22 借鉴轮 B；
+          // v0.12 def 参注解终止符为 ')'/','，不受影响）
+          Token t{}; t.kind = TK_NEWLINE; t.line = line; t.src_pos = pos; out.push_back(t);
           last_was_newline = true;
         }
         while (indent_stack.size() > 1) {
@@ -138,7 +140,8 @@ std::vector<Token> Lexer::run() {
       line++;
       if (paren_depth > 0) continue;  // 括号内
       if (!last_was_newline) {
-        Token t{}; t.kind = TK_NEWLINE; t.line = line - 1; t.col = 1; out.push_back(t);
+        Token t{}; t.kind = TK_NEWLINE; t.line = line - 1; t.col = 1; t.src_pos = pos;  // 语句注解终止位
+        out.push_back(t);
         last_was_newline = true;
       }
       at_line_start = true;
@@ -597,6 +600,7 @@ bool Lexer::lex_op(Token& t) {
   struct OpEntry { const char* s; Pop p; };
   static const OpEntry OPS[] = {
     {"...", P_DOT3}, {"->", P_ARROW},
+    {"??=", P_AUG_QQ},  // 须先于 "??"（线性首匹配）
     {"??.", P_QQDOT},  // 须先于 "??"（线性首匹配）
     {"?.", P_OPTDOT}, {"??", P_QQ},
     {"**=", P_AUG_POW}, {"//=", P_AUG_DSLASH}, {"<<=", P_AUG_SHL}, {">>=", P_AUG_SHR},

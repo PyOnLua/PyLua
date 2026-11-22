@@ -205,3 +205,21 @@ class _WKD:
 weakref.WeakKeyDictionary = _WKD
 del _WKRef
 del _WKD
+
+# Ellipsis 单例（2026-11-22）：`...` 词法脱糖为名 Ellipsis（parser P_DOT3 → NK_Name）
+class EllipsisType:
+    def __repr__(self):
+        return 'Ellipsis'
+Ellipsis = EllipsisType()
+del EllipsisType
+
+# help()（2026-11-22）：读 __doc__（模块全局/类属性；函数位缺属性承载为已知缺口）
+def help(obj):
+    name = getattr(obj, '__name__', None)
+    if name is None:
+        name = type(obj).__name__
+    doc = getattr(obj, '__doc__', None)
+    if doc:
+        print(str(name) + ':\n' + str(doc))
+    else:
+        print('no documentation found for ' + str(name))

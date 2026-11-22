@@ -25,6 +25,8 @@ struct Parser {
   std::string chunkname;
   const char* annot_src = nullptr;  // v0.12：源码串（注解回切；null=子解析场景无注解）
   uint32_t annot_src_len = 0;
+  bool in_fn_body = false;      // 2026-11-22 PEP 526：函数体内裸注解语句无运行时效应（丢弃）
+  int ann_stmt_count = 0;       // 模块/类体的注解语句计数（懒注入 __annotations__={} 依据）
 
   Parser(VM& v, std::vector<Token> t, NodeArena& ar, const char* name,
          const char* asrc = nullptr, uint32_t asrc_len = 0)
@@ -69,6 +71,23 @@ struct Parser {
     return n;
   }
 
+  // docstring 脱糖（2026-11-22）：体首语句为纯字符串字面量 → __doc__ = "..."
+  // 赋值（模块=全局 / 类=类属性 / 函数=局部绑定——CPython 位点；f-string/bytes 不算）。
+  // 函数对象的 f.__doc__ 属性位依赖"函数属性承载"基建（现缺），记为已知缺口。
+  void desugar_docstring(std::vector<Node*>& kids, size_t start) {
+    if (kids.size() <= start) return;
+    Node* s = kids[start];
+    if (s->kind != NK_ExprStmt || !s->a || s->a->kind != NK_Str) return;
+    Node* tgt = nd(NK_Name);
+    tgt->str = pyl_str_c(vm, "__doc__");
+    tgt->line = s->line;
+    Node* n = nd(NK_Assign);
+    n->kids.push_back(tgt);
+    n->a = s->a;
+    n->line = s->line;
+    kids[start] = n;
+  }
+
   Node* parse_module() {
     Node* m = nd(NK_Block);
     while (!at(TK_EOF)) {
@@ -77,6 +96,16 @@ struct Parser {
       Node* s = parse_statement();
       if (!s) return nullptr;
       m->kids.push_back(s);
+    }
+    desugar_docstring(m->kids, 0);
+    if (ann_stmt_count > 0) {  // 模块级 PEP 526：懒注入 __annotations__ = {} 全局
+      Node* tgt = nd(NK_Name);
+      tgt->str = pyl_str_c(vm, "__annotations__");
+      Node* de = nd(NK_DictE);
+      Node* a = nd(NK_Assign);
+      a->kids.push_back(tgt);
+      a->a = de;
+      m->kids.insert(m->kids.begin(), a);
     }
     return m;
   }
@@ -233,7 +262,69 @@ struct Parser {
     return false;
   }
 
+  // PEP 526：`name: T [ = value ]`——脱糖为 __annotations__['name'] = '<T 源码串>'。
+  // 模块/类体：懒注入 __annotations__ = {} 首语句（parse_module/parse_class 计数触发；
+  // 嵌套类会令外层也带空字典——无害口径）。函数体：裸注解丢弃（CPython 同无运行时
+  // 效应），带值则仅赋值。
+  Node* mk_ann_record(Str* name, Str* anns) {
+    Node* anns_name = nd(NK_Name);
+    anns_name->str = pyl_str_c(vm, "__annotations__");
+    Node* key = nd(NK_Str);
+    key->str = name;
+    Node* sub = nd(NK_Subscript);
+    sub->a = anns_name;
+    sub->b = key;
+    Node* val = nd(NK_Str);
+    val->str = anns;
+    Node* a = nd(NK_Assign);
+    a->kids.push_back(sub);
+    a->a = val;
+    return a;
+  }
+  Node* parse_annassign() {
+    Str* name = cur().str;
+    uint32_t nline = cur().line;
+    advance();  // name
+    advance();  // ':'
+    uint32_t start = cur().src_pos;
+    if (!parse_expr()) return nullptr;  // 注解不求值——只回切源码串（v0.12 同型）
+    uint32_t end = cur().kind == TK_EOF ? annot_src_len : cur().src_pos;
+    Str* anns = pyl_str_c(vm, "");
+    if (annot_src && end > start && end <= annot_src_len) {
+      uint32_t len = end - start;
+      while (len > 0 && (annot_src[start + len - 1] == ' ' || annot_src[start + len - 1] == '\t' ||
+                         annot_src[start + len - 1] == '\r' || annot_src[start + len - 1] == '\n'))
+        len--;  // 尾部空白剥离（索引须带 start 基址——曾漏致剥离失效）
+      if (len) anns = pyl_str_new(vm, annot_src + start, len, false);
+    }
+    if (at_op(P_ASSIGN)) {
+      advance();
+      Node* value = parse_expr();
+      if (!value) return nullptr;
+      Node* tgt = nd(NK_Name);
+      tgt->str = name;
+      tgt->line = nline;
+      Node* a1 = nd(NK_Assign);
+      a1->kids.push_back(tgt);
+      a1->a = value;
+      if (!in_fn_body) {
+        ann_stmt_count++;
+        Node* blk = nd(NK_Block);
+        blk->kids.push_back(a1);
+        blk->kids.push_back(mk_ann_record(name, anns));
+        return blk;
+      }
+      return a1;  // 函数体：仅赋值（注解丢弃）
+    }
+    if (in_fn_body) return nd(NK_Pass);
+    ann_stmt_count++;
+    return mk_ann_record(name, anns);
+  }
+
   Node* parse_simple_statement() {
+    // PEP 526 注解语句（2026-11-22 借鉴轮 B，dataclass 地基）：`name: T` / `name: T = v`
+    if (at(TK_NAME) && peek().kind == TK_OP && peek().op == P_COLON)
+      return parse_annassign();
     if (at_kw(KW_PASS)) { advance(); return nd(NK_Pass); }
     if (at_kw(KW_BREAK)) { advance(); return nd(NK_Break); }
     if (at_kw(KW_CONTINUE)) { advance(); return nd(NK_Continue); }
@@ -306,6 +397,39 @@ struct Parser {
         n->a = t;
         return n;
       }
+    }
+    if (at_op(P_AUG_QQ)) {  // x ??= v（2026-11-22）：None 时回填默认。
+      advance();            // 读侧走空安全形态（o?.a / o?.[k]）——缺键/缺属性得 None 而非抛错，
+      Node* val = parse_expr();  // 与 ?. 家族语义衔接；写侧常规赋值。目标对象表达式双求值（文档记录）
+      if (!val) return nullptr;
+      Node* read = nullptr;
+      if (lhs->kind == NK_Name) {
+        read = nd(NK_Name);
+        read->str = lhs->str;
+      } else if (lhs->kind == NK_Attribute) {
+        read = nd(NK_OptAttr);
+        read->a = lhs->a;
+        read->str = lhs->str;
+        read->op = 1;  // ??. 全吞形态：缺属性得 None（读侧不抛）
+      } else if (lhs->kind == NK_Subscript) {
+        read = nd(NK_OptSub);
+        read->a = lhs->a;
+        read->b = lhs->b;
+        read->op = 1;  // ??. 全吞形态：缺键得 None（读侧不抛）
+      } else {
+        err = {cur().line, "invalid target for ??="};
+        return nullptr;
+      }
+      read->line = lhs->line;
+      Node* merge = nd(NK_BinOp);
+      merge->op = (int)P_QQ;
+      merge->a = read;
+      merge->b = val;
+      merge->line = lhs->line;
+      Node* n = nd(NK_Assign);
+      n->kids.push_back(lhs);
+      n->a = merge;
+      return n;
     }
     int aug = 0;
     if (cur().kind == TK_OP) {
@@ -502,10 +626,14 @@ struct Parser {
       }
       n->annot = pyl_str_new(vm, ab.data(), (uint32_t)ab.size(), false);
     }
+    bool saved_fn = in_fn_body;
+    in_fn_body = true;  // PEP 526：函数体内裸注解无运行时效应
     Node* blk = parse_block();
+    in_fn_body = saved_fn;
     if (!blk) return nullptr;
     n->ival = (int64_t)n->kids.size();
     n->kids.insert(n->kids.end(), blk->kids.begin(), blk->kids.end());
+    desugar_docstring(n->kids, (size_t)n->ival);  // 函数 docstring（局部 __doc__）
     return n;
   }
 
@@ -526,9 +654,23 @@ struct Parser {
       }
       if (!expect_op(P_RP, "')'")) return nullptr;
     }
+    int saved_ann = ann_stmt_count;
+    bool saved_fn = in_fn_body;
+    in_fn_body = false;  // 类体：PEP 526 注解生效
     Node* blk = parse_block();
+    in_fn_body = saved_fn;
     if (!blk) return nullptr;
     n->c = blk;
+    desugar_docstring(n->c->kids, 0);  // 类 docstring → 类属性 __doc__
+    if (ann_stmt_count > saved_ann) {   // 懒注入 __annotations__ = {}（嵌套类致外层空字典=无害口径）
+      Node* tgt = nd(NK_Name);
+      tgt->str = pyl_str_c(vm, "__annotations__");
+      Node* de = nd(NK_DictE);
+      Node* a = nd(NK_Assign);
+      a->kids.push_back(tgt);
+      a->a = de;
+      n->c->kids.insert(n->c->kids.begin(), a);
+    }
     return n;
   }
 
@@ -676,21 +818,40 @@ struct Parser {
   // 模式：或 p1|p2（最低优先级）。
   // 捕获名集合按「顶层 | 的每一支」独立（CPython 语义）：支内一切嵌套（含嵌套 |、
   // 类模式实参、映射值、*rest）共享该支集合；同支重复捕获 → SyntaxError（v0.7）
+  // as 模式包装：or 模式后跟 `as name`（PEP 634；顶层与嵌套位同语义——
+  // `case [int() as a] as whole` 合法；同支重名经 pat_capture 检测）
+  Node* wrap_as_pattern(Node* top, std::vector<Str*>* caps) {
+    if (!at_kw(KW_AS)) return top;
+    advance();
+    if (!at(TK_NAME)) { err = {cur().line, "expected capture name after 'as'"}; return nullptr; }
+    Str* nm = cur().str;
+    advance();
+    if (nm->len == 1 && nm->data[0] == '_') { err = {cur().line, "cannot use '_' as a target"}; return nullptr; }
+    pat_capture(caps, nm);
+    Node* w = nd(NK_PatAs);
+    w->a = top;
+    w->str = nm;
+    return w;
+  }
+
   Node* parse_pattern() {
     std::vector<Str*> caps;
     Node* first = parse_pattern_term(&caps);
     if (!first) return nullptr;
-    if (!at_op(P_BOR)) return first;
-    Node* n = nd(NK_PatOr);
-    n->kids.push_back(first);
-    while (at_op(P_BOR)) {
-      advance();
-      caps.clear();  // 新备选：独立捕获集合
-      Node* alt = parse_pattern_term(&caps);
-      if (!alt) return nullptr;
-      n->kids.push_back(alt);
+    Node* top = first;
+    if (at_op(P_BOR)) {
+      Node* n = nd(NK_PatOr);
+      n->kids.push_back(first);
+      while (at_op(P_BOR)) {
+        advance();
+        caps.clear();  // 新备选：独立捕获集合
+        Node* alt = parse_pattern_term(&caps);
+        if (!alt) return nullptr;
+        n->kids.push_back(alt);
+      }
+      top = n;
     }
-    return n;
+    return wrap_as_pattern(top, &caps);
   }
   // 嵌套模式（序列元素/分组/类实参/映射值）：支持 |，共享外层集合
   Node* parse_pattern_nested(std::vector<Str*>* caps) {
@@ -698,7 +859,8 @@ struct Parser {
     NestGuard ng_pat{depth};
     Node* first = parse_pattern_term(caps);
     if (!first) return nullptr;
-    if (!at_op(P_BOR)) return first;
+    Node* top = first;
+    if (!at_op(P_BOR)) return wrap_as_pattern(top, caps);
     Node* n = nd(NK_PatOr);
     n->kids.push_back(first);
     while (at_op(P_BOR)) {
@@ -707,7 +869,8 @@ struct Parser {
       if (!alt) return nullptr;
       n->kids.push_back(alt);
     }
-    return n;
+    top = n;
+    return wrap_as_pattern(top, caps);
   }
   void pat_capture(std::vector<Str*>* caps, Str* name) {
     if (!name || (name->len == 1 && name->data[0] == '_')) return;  // _ 通配可重复
@@ -1632,7 +1795,7 @@ struct Parser {
               n->paren_tuple = true;
               return n;
             }
-            Node* first = parse_expr();
+            Node* first = parse_display_elem();
             if (!first) return nullptr;
             if (at_op(P_COMMA)) {
               Node* tup = nd(NK_TupleE);
@@ -1641,7 +1804,7 @@ struct Parser {
               while (at_op(P_COMMA)) {
                 advance();
                 if (at_op(P_RP)) break;
-                Node* e2 = parse_expr();
+                Node* e2 = parse_display_elem();
                 if (!e2) return nullptr;
                 tup->kids.push_back(e2);
               }
@@ -1654,6 +1817,13 @@ struct Parser {
           }
           case P_LB: return parse_list_or_comp();
           case P_LC: return parse_dict_or_comp();
+          case P_DOT3:  // ... → Ellipsis 单例名（2026-11-22；真身在 _prelude 脚本层）
+            advance();
+            {
+              Node* n = nd(NK_Name);
+              n->str = pyl_str_c(vm, "Ellipsis");
+              return n;
+            }
           default:
             err = {t.line, "unexpected token in expression"};
             return nullptr;
@@ -1668,14 +1838,26 @@ struct Parser {
   Node* parse_lambda() {
     advance();
     Node* n = nd(NK_Lambda);
+    bool star_seen = false;  // *args/裸* 之后 → 后续具名参为仅关键字（与 def 同语义）
     while (!at_op(P_COLON) && !at(TK_NEWLINE) && !at(TK_EOF)) {
-      if (at_op(P_STAR) || at_op(P_DSTAR)) {
-        err = {cur().line, "lambda *args not supported"};
-        return nullptr;
+      if (at_op(P_STAR) || at_op(P_DSTAR)) {  // lambda *args/**kwargs（2026-11-22 放开；同 def 的 ArgDef 标志）
+        bool ds = at_op(P_DSTAR);
+        advance();
+        if (!at(TK_NAME)) { err = {cur().line, "expected parameter name"}; return nullptr; }
+        Node* pa = nd(NK_ArgDef);
+        pa->str = cur().str;
+        pa->star = !ds;
+        pa->dstar = ds;
+        advance();
+        n->kids.push_back(pa);
+        star_seen = true;
+        if (at_op(P_COMMA)) { advance(); continue; }
+        break;
       }
       if (!at(TK_NAME)) { err = {cur().line, "expected parameter"}; return nullptr; }
       Node* pa = nd(NK_ArgDef);
       pa->str = cur().str;
+      if (star_seen) pa->op = 1;  // 仅关键字形参标记
       advance();
       if (at_op(P_ASSIGN)) {
         advance();
@@ -1693,21 +1875,37 @@ struct Parser {
     return n;
   }
 
+  // 显示位元素（2026-11-22）：[*x] / {*x} / (a, *x) 星号解包——star 标记随元素节点
+  Node* parse_display_elem() {
+    if (at_op(P_STAR)) {
+      advance();
+      Node* inner = parse_expr();
+      if (!inner) return nullptr;
+      inner->star = true;
+      return inner;
+    }
+    return parse_expr();
+  }
+
   Node* parse_list_or_comp() {
     advance();
     if (at_op(P_RB)) {
       advance();
       return nd(NK_ListE);
     }
-    Node* first = parse_expr();
+    Node* first = parse_display_elem();
     if (!first) return nullptr;
+    if (first->star && at_kw(KW_FOR)) {
+      err = {cur().line, "iterable unpacking cannot be used in comprehension"};
+      return nullptr;
+    }
     if (at_kw(KW_FOR)) return parse_compr(first, false);
     Node* n = nd(NK_ListE);
     n->kids.push_back(first);
     while (at_op(P_COMMA)) {
       advance();
       if (at_op(P_RB)) break;
-      Node* e2 = parse_expr();
+      Node* e2 = parse_display_elem();
       if (!e2) return nullptr;
       n->kids.push_back(e2);
     }
@@ -1721,8 +1919,42 @@ struct Parser {
       advance();
       return nd(NK_DictE);  // {} = 空 dict（与 Python 一致）
     }
-    Node* k = parse_expr();
+    if (at_op(P_DSTAR)) {  // {**m, ...}：星号解包首项（dict 路径；CPython 3.5+）
+      Node* n = nd(NK_DictE);
+      auto star_pair = [&]() -> bool {
+        advance();  // **
+        Node* m = parse_expr();
+        if (!m) return false;
+        Node* pr = nd(NK_Pair);
+        pr->star = true;
+        pr->a = m;
+        n->kids.push_back(pr);
+        return true;
+      };
+      if (!star_pair()) return nullptr;
+      while (at_op(P_COMMA)) {
+        advance();
+        if (at_op(P_RC)) break;
+        if (at_op(P_DSTAR)) {
+          if (!star_pair()) return nullptr;
+          continue;
+        }
+        Node* k2 = parse_expr();
+        if (!k2) return nullptr;
+        if (!expect_op(P_COLON, "':'")) return nullptr;
+        Node* v2 = parse_expr();
+        if (!v2) return nullptr;
+        Node* pair = nd(NK_Pair);
+        pair->a = k2;
+        pair->b = v2;
+        n->kids.push_back(pair);
+      }
+      if (!expect_op(P_RC, "'}'")) return nullptr;
+      return n;
+    }
+    Node* k = parse_display_elem();
     if (!k) return nullptr;
+    if (k->star && at_op(P_COLON)) { err = {cur().line, "invalid starred key"}; return nullptr; }
     if (at_op(P_COLON)) {  // dict 路径
       advance();
       Node* v = parse_expr();
@@ -1741,6 +1973,16 @@ struct Parser {
       while (at_op(P_COMMA)) {
         advance();
         if (at_op(P_RC)) break;
+        if (at_op(P_DSTAR)) {  // {"k": v, **m}：循环内星号项
+          advance();
+          Node* m2 = parse_expr();
+          if (!m2) return nullptr;
+          Node* pr = nd(NK_Pair);
+          pr->star = true;
+          pr->a = m2;
+          n->kids.push_back(pr);
+          continue;
+        }
         Node* k2 = parse_expr();
         if (!k2) return nullptr;
         if (!expect_op(P_COLON, "':'")) return nullptr;
@@ -1754,14 +1996,14 @@ struct Parser {
       if (!expect_op(P_RC, "'}'")) return nullptr;
       return n;
     }
-    // set 路径：{expr, ...} / {expr for ...}
+    // set 路径：{expr, ...} / {expr for ...} / {*x, ...}（星号元素=集合解包）
     if (at_kw(KW_FOR)) return parse_compr(k, false, false, true, true);
     Node* n = nd(NK_SetE);
     n->kids.push_back(k);
     while (at_op(P_COMMA)) {
       advance();
       if (at_op(P_RC)) break;
-      Node* e2 = parse_expr();
+      Node* e2 = parse_display_elem();
       if (!e2) return nullptr;
       n->kids.push_back(e2);
     }

@@ -771,7 +771,7 @@ Value big_bnot(VM& vm, BigInt* a) {
 }
 
 // bigint → hex/oct 字符串（无符号部分；符号前缀 '-'; v0.7 供 %x/%o）
-Str* bi_to_base_str(VM& vm, BigInt* b, int base) {  // base 16 或 8
+Str* bi_to_base_str(VM& vm, BigInt* b, int base) {  // base 16/8/2（%x/%o 与 hex()/oct()/bin()）
   if (b->len == 0) return pyl_str_c(vm, "0");
   static const char* HEX = "0123456789abcdef";
   std::vector<uint32_t> bits = bi_to_bits(b);
@@ -788,6 +788,12 @@ Str* bi_to_base_str(VM& vm, BigInt* b, int base) {  // base 16 或 8
       }
     }
     if (out.empty()) out.push_back('0');
+  } else if (base == 2) {  // bin：位串去前导零
+    std::string bits_s;
+    for (uint32_t i = bits.size(); i-- > 0;)
+      for (int s = 31; s >= 0; s--) bits_s.push_back((bits[i] >> s) & 1 ? '1' : '0');
+    size_t first1 = bits_s.find('1');
+    out = first1 == std::string::npos ? "0" : bits_s.substr(first1);
   } else {  // oct：3 位一组，从最高有效位起
     // 收集全部位串
     std::string bits_s;

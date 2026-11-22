@@ -112,3 +112,19 @@ def typed(fn):
             _check(r, ann['return'], 'return')
         return r
     return wrapper
+
+# ---- 2026-11-22 借鉴轮 B 补件 ----
+def cast(typ, val):
+    """静态断言糖：直返 val（运行时零效应）。"""
+    return val
+Final = _T('Final')
+Literal = _T('Literal')
+class TypeVar:
+    """类型变量占位（不支持约束求解——声明面）。"""
+    def __init__(self, name, *constraints):
+        self._name = name
+        self._constraints = constraints
+    def __repr__(self):
+        return self._name
+    def __or__(self, other):
+        return self

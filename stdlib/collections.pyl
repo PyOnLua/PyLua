@@ -129,14 +129,169 @@ def namedtuple(name, fields):
             return False
     def __hash__(self):
         return hash(tuple([getattr(self, f) for f in fl]))
+    def __iter__(self):   # 2026-11-22 补件：可迭代/长度/下标/替换/构造
+        for f in fl:
+            yield getattr(self, f)
+    def __len__(self):
+        return len(fl)
+    def __getitem__(self, i):
+        return getattr(self, fl[i])
+    def _replace(self, **kw):
+        vals = []
+        for f in fl:
+            if f in kw:
+                vals.append(kw.pop(f))
+            else:
+                vals.append(getattr(self, f))
+        if kw:
+            raise ValueError('Got unexpected field names: ' + str(list(kw.keys())))
+        return type(self)(*vals)
     ns = {'__init__': __init__, '__repr__': __repr__, '__eq__': __eq__, '__hash__': __hash__,
-          '_fields': tuple(fl), '_asdict': _asdict}
+          '_fields': tuple(fl), '_asdict': _asdict,
+          '__iter__': __iter__, '__len__': __len__, '__getitem__': __getitem__,
+          '_replace': _replace,
+          '_make': classmethod(lambda cls, it: cls(*list(it)))}
     return __create_class__(name, (), ns)
 
-# [临时触发器——poison×294 家族复现] 编译期分配形状触发：__delitem__ 内
-# del 下标-下标 形态（类不执行，仅靠编译期分配计数移位开窗）
-class _T:
-    def __init__(self):
-        self._m = [[1, 2], [3]]
+# ---- 2026-11-22 借鉴轮 B 补件：Counter 算术族 ----
+def _ctr_merge(a, b, keep, combine):
+    out = Counter()
+    if combine == '+':
+        for k in a.keys():
+            v = a[k] + (b[k] if k in b else 0)
+            if v > 0:
+                out[k] = v
+        for k in b.keys():
+            if k not in a:
+                out[k] = b[k]
+    else:
+        for k in a.keys():
+            v = a[k] - (b[k] if k in b else 0)
+            if v > 0:
+                out[k] = v
+    return out
+
+def _ctr_and(a, b):
+    out = Counter()
+    for k in a.keys():
+        if k in b:
+            v = min(a[k], b[k])
+            if v > 0:
+                out[k] = v
+    return out
+
+def _ctr_or(a, b):
+    out = Counter()
+    for k in a.keys():
+        out[k] = a[k]
+    for k in b.keys():
+        if k not in a:
+            out[k] = b[k]
+        else:
+            out[k] = max(a[k], b[k])
+    return out
+
+Counter.__add__ = lambda a, b: _ctr_merge(a, b, 'both', '+')
+Counter.__sub__ = lambda a, b: _ctr_merge(a, b, 'left', '-')
+def _ctr_and_m(a, b):
+    return _ctr_and(a, b)
+def _ctr_or_m(a, b):
+    return _ctr_or(a, b)
+Counter.__and__ = _ctr_and_m
+Counter.__or__ = _ctr_or_m
+
+def _ctr_subtract(self, it):
+    if hasattr(it, 'keys'):
+        for k in it.keys():
+            v = self._d.get(k, 0) - it[k]
+            if v > 0:
+                self._d[k] = v
+            else:
+                self._d.pop(k, None)
+    else:
+        for x in it:
+            v = self._d.get(x, 0) - 1
+            if v > 0:
+                self._d[x] = v
+            else:
+                self._d.pop(x, None)
+Counter.subtract = _ctr_subtract
+
+def _ctr_elements(self):
+    for k in self._d.keys():
+        for _ in range(self._d[k]):
+            yield k
+Counter.elements = _ctr_elements
+
+def _ctr_repr(self):
+    return 'Counter(' + repr(self._d) + ')'
+Counter.__repr__ = _ctr_repr
+
+# deque maxlen（bounded）
+def _dq_init(self, it=None, maxlen=None):
+    deque.__orig_init__(self, it)
+    self.maxlen = maxlen
+deque.__orig_init__ = deque.__init__
+deque.__init__ = _dq_init
+
+def _dq_append(self, x):
+    if self.maxlen is not None and len(self) >= self.maxlen:
+        self.popleft()
+    deque.__orig_append__(self, x)
+deque.__orig_append__ = deque.append
+deque.append = _dq_append
+
+def _dq_appendleft(self, x):
+    if self.maxlen is not None and len(self) >= self.maxlen:
+        self.pop()
+    deque.__orig_appendleft__(self, x)
+deque.__orig_appendleft__ = deque.appendleft
+deque.appendleft = _dq_appendleft
+
+class ChainMap:
+    """多 dict 链查（写永远落首层；parents 视图）。"""
+    def __init__(self, *maps):
+        self._maps = list(maps) if maps else [{}]
+    @property
+    def maps(self):
+        return self._maps
+    def __getitem__(self, k):
+        for m in self._maps:
+            if k in m:
+                return m[k]
+        raise KeyError(repr(k))
+    def __setitem__(self, k, v):
+        self._maps[0][k] = v
     def __delitem__(self, k):
-        del self._m[0][k]
+        if k in self._maps[0]:
+            del self._maps[0][k]
+            return
+        raise KeyError(repr(k))
+    def __contains__(self, k):
+        for m in self._maps:
+            if k in m:
+                return True
+        return False
+    def __len__(self):
+        s = set()
+        for m in self._maps:
+            for k in m.keys():
+                s.add(k)
+        return len(s)
+    def __iter__(self):
+        seen = set()
+        for m in self._maps:
+            for k in m.keys():
+                if k not in seen:
+                    seen.add(k)
+                    yield k
+    def get(self, k, default=None):
+        for m in self._maps:
+            if k in m:
+                return m[k]
+        return default
+    def new_child(self, m=None):
+        return ChainMap(m if m is not None else {}, *self._maps)
+    @property
+    def parents(self):
+        return ChainMap(*self._maps[1:])

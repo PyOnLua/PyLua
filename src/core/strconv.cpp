@@ -83,6 +83,18 @@ bool str_to_double(const char* s, uint32_t n, double* out) {
 // [[fill]align][width][.prec][type]   align: < ^ >   type: s d f g e x o b %
 // 上限：width ≤ 4096，prec ≤ 512（超限 ValueError，防资源滥用）
 Str* format_value(VM& vm, Value v, Str* spec) {
+  // __format__ 钩子（2026-11-22）：实例自定义 spec 语义；format() 内建与 f-string
+  // spec 路径同经此处（无钩子实例维持原 body 生成，行为不变）
+  if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) {
+    Value f = type_find_attr(vm, ((Instance*)v_ptr(v))->type, pyl_str_c(vm, "__format__"));
+    if (f != VAL_UNDEF) {
+      Value args[2] = {v, v_ptrv(spec)};
+      Value r = pyl_call(vm, f, args, 2);
+      if (!v_is_ptr(r) || v_ptr(r)->tt != T_STR)
+        pyl_error(vm, EXC_TYPE, "__format__ must return a str");
+      return (Str*)v_ptr(r);
+    }
+  }
   char fill = ' ';
   char align = 0;
   int width = 0, prec = -1;

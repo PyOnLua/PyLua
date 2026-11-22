@@ -431,6 +431,8 @@ static void gc_mark_roots(VM& vm, bool minor) {
       mark_obj_gray(vm, vm.gc.co_roots[i]);
   }
   if (vm.builtins) gc_mark_value(vm, v_ptrv(vm.builtins));
+  for (uint32_t i = 0; i < vm.compile_roots_n; i++)  // 编译期常量挂根（NK_Bytes 窗口）
+    gc_mark_value(vm, vm.compile_roots[i]);
   if (vm.modules) gc_mark_value(vm, v_ptrv(vm.modules));
   for (int i = 0; i < PK_MAX; i++) {
     if (vm.prim_types[i]) gc_mark_value(vm, v_ptrv(vm.prim_types[i]));

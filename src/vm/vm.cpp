@@ -172,15 +172,22 @@ static const char* arith_name(Op op) {
 }
 
 static Value dunder_arith(VM& vm, Op op, Value a, Value b) {
+  // idx 7-11：位运算 dunder（2026-11-22 补齐——原先仅 __iXxx__ 原位变体存在，
+  // 普通 a & b 不走协议直接 TypeError；r 变体与 CPython 对齐）
   static const char* lnames[] = {"__add__","__sub__","__mul__","__truediv__","__floordiv__",
-                                 "__mod__","__pow__"};
+                                 "__mod__","__pow__",
+                                 "__and__","__or__","__xor__","__lshift__","__rshift__"};
   static const char* rnames[] = {"__radd__","__rsub__","__rmul__","__rtruediv__","__rfloordiv__",
-                                 "__rmod__","__rpow__"};
+                                 "__rmod__","__rpow__",
+                                 "__rand__","__ror__","__rxor__","__rlshift__","__rrshift__"};
   int idx = -1;
   switch (op) {
     case OP_ADD: idx = 0; break; case OP_SUB: idx = 1; break; case OP_MUL: idx = 2; break;
     case OP_DIV: idx = 3; break; case OP_IDIV: idx = 4; break; case OP_MOD: idx = 5; break;
-    case OP_POW: idx = 6; break; default: break;
+    case OP_POW: idx = 6; break;
+    case OP_BAND: idx = 7; break; case OP_BOR: idx = 8; break; case OP_BXOR: idx = 9; break;
+    case OP_SHL: idx = 10; break; case OP_SHR: idx = 11; break;
+    default: break;
   }
   if (idx < 0) return VAL_UNDEF;
   Value args[2] = {a, b};
@@ -515,6 +522,23 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
     }
     return v_ptrv(out);
   }
+  // dict | dict 合并（3.9）：新 dict 右键覆盖左（{**a, **b} 同型；|= 原位已有）
+  if (op == OP_BOR && v_is_ptr(a) && v_is_ptr(b) &&
+      v_ptr(a)->tt == T_DICT && v_ptr(b)->tt == T_DICT) {
+    Dict* x = (Dict*)v_ptr(a), * y = (Dict*)v_ptr(b);
+    uint32_t pa = gc_pin(vm, a);
+    uint32_t pb = gc_pin(vm, b);
+    Dict* out = pyl_new_dict(vm);
+    uint32_t po = gc_pin(vm, v_ptrv(out));
+    for (uint32_t i = 0; i < x->esize; i++)
+      if (x->entries[i].k != VAL_UNDEF) dict_set(vm, out, x->entries[i].k, x->entries[i].v);
+    for (uint32_t i = 0; i < y->esize; i++)
+      if (y->entries[i].k != VAL_UNDEF) dict_set(vm, out, y->entries[i].k, y->entries[i].v);
+    gc_unpin(vm, po);
+    gc_unpin(vm, pb);
+    gc_unpin(vm, pa);
+    return v_ptrv(out);
+  }
   if (op == OP_MUL) {
     int64_t n;
     if (v_is_ptr(a) && v_as_int64(vm, b, &n) && n >= 0) {
@@ -638,6 +662,10 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
         default: break;
       }
     }
+    // 非整数对：实例 __and__ 族 dunder（2026-11-22）——先试协议再报错
+    // （原先此处直接 error，普通位运算 dunder 从未可达，仅 __iXxx__ 原位变体存在）
+    Value br = dunder_arith(vm, op, a, b);
+    if (br != VAL_UNDEF) return br;
     pyl_error(vm, EXC_TYPE, "unsupported operand type(s) for %s: '%s' and '%s'",
               arith_name(op), pyl_type_name(vm, a), pyl_type_name(vm, b));
   }
@@ -773,6 +801,12 @@ Value pyl_unary(VM& vm, Op op, Value a) {
     if (v_is_bigint(a)) return big_bnot(vm, (BigInt*)v_ptr(a));  // v0.7
     int64_t i;
     if (v_as_int64(vm, a, &i)) return pyl_int(vm, ~i);
+    if (v_is_ptr(a) && v_ptr(a)->tt == T_INSTANCE) {  // __invert__ 派发（2026-11-22）
+      Instance* in = (Instance*)v_ptr(a);
+      Value self = a;
+      Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__invert__"));
+      if (f != VAL_UNDEF) return pyl_call(vm, f, &self, 1);
+    }
     pyl_error(vm, EXC_TYPE, "bad operand type for unary ~: '%s'", pyl_type_name(vm, a));
   }
   pyl_error(vm, EXC_TYPE, "bad operand type for unary operator");
@@ -1174,6 +1208,13 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs) {
         if (ok) return bi_canonical(vm, b);
         pyl_error(vm, EXC_VALUE, "invalid literal for int() with base 10: '%s'", s->data);
       }
+      if (v_is_ptr(a0) && v_ptr(a0)->tt == T_INSTANCE) {  // __int__/__index__ 钩子（2026-11-22）
+        Instance* in = (Instance*)v_ptr(a0);
+        Value self = a0;
+        Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__int__"));
+        if (f == VAL_UNDEF) f = type_find_attr(vm, in->type, pyl_str_c(vm, "__index__"));
+        if (f != VAL_UNDEF) return pyl_call(vm, f, &self, 1);
+      }
       pyl_error(vm, EXC_TYPE, "int() argument must be a number or a string, not '%s'", pyl_type_name(vm, a0));
     }
     case PK_FLOAT: {
@@ -1189,6 +1230,13 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs) {
         return v_dblv(bi_to_double(vm, (BigInt*)v_ptr(a0)));
       int64_t i;
       if (v_as_int64(vm, a0, &i)) return v_dblv((double)i);
+      if (v_is_ptr(a0) && v_ptr(a0)->tt == T_INSTANCE) {  // __float__/__int__ 钩子（2026-11-22）
+        Instance* in = (Instance*)v_ptr(a0);
+        Value self = a0;
+        Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__float__"));
+        if (f == VAL_UNDEF) f = type_find_attr(vm, in->type, pyl_str_c(vm, "__int__"));
+        if (f != VAL_UNDEF) return pyl_call(vm, f, &self, 1);
+      }
       pyl_error(vm, EXC_TYPE, "float() argument must be a number or a string, not '%s'", pyl_type_name(vm, a0));
     }
     case PK_STR:
@@ -2204,7 +2252,7 @@ enter_loop:;
 
     // pyl_cmp 返回 2 = NaN 无序：四个有序比较一律 False（Python 语义；==/!= 走 pyl_eq）
     VM_CASE(ISEQ) { uint32_t _a = i_a(inst); bool _r = pyl_eq(vm, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r ? VAL_TRUE : VAL_FALSE; VM_BREAK(); }
-    VM_CASE(ISNE) { uint32_t _a = i_a(inst); bool _r = pyl_eq(vm, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r ? VAL_FALSE : VAL_TRUE; VM_BREAK(); }
+    VM_CASE(ISNE) { uint32_t _a = i_a(inst); bool _r = pyl_ne(vm, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r ? VAL_TRUE : VAL_FALSE; VM_BREAK(); }
     VM_CASE(ISLT) { uint32_t _a = i_a(inst); int c = pyl_cmp(vm, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = (c >= 0) ? VAL_FALSE : VAL_TRUE; VM_BREAK(); }
     VM_CASE(ISLE) { uint32_t _a = i_a(inst); int c = pyl_cmp(vm, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = (c <= 0 && c != 2) ? VAL_TRUE : VAL_FALSE; VM_BREAK(); }
     VM_CASE(ISGT) { uint32_t _a = i_a(inst); int c = pyl_cmp(vm, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = (c > 0 && c != 2) ? VAL_TRUE : VAL_FALSE; VM_BREAK(); }
