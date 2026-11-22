@@ -438,13 +438,39 @@ static void gc_mark_roots(VM& vm, bool minor) {
     for (Coroutine* c = vm.co; c && c != &vm.main_co; c = c->prev)
       traverse_obj(vm, (GCObject*)c, false);
     // 其余协程（挂起生成器）：co_roots 链精扫（P1-4：免全堆捞 T_COROUTINE）。
-    // OLD 者经 mark_obj_gray 的 in_minor 跳过；被 resume 去龄者（SURVIVAL）在此保扫
-    for (uint32_t i = 0; i < vm.gc.co_roots_n; i++)
-      mark_obj_gray(vm, vm.gc.co_roots[i]);
+    // OLD 者经 mark_obj_gray 的 in_minor 跳过；被 resume 去龄者（SURVIVAL）在此保扫。
+    // 【235 族根因修复 2026-11-22 法证轮】去龄事件（resume/yield touch）在原地
+    // OLD→SURVIVAL——**龄反转破坏"幼年=链头前缀"不变式**：协程物理位置滞留老
+    // 年代区，sweep_young 的边界扫描（首个 gc_is_old 即停）在它之前即停 → 幸存
+    // 者颜色复位（sweep_young 尾行）永不到达 → 上轮标记的 black 残留 →
+    // mark_obj_gray 见黑早退 → 挂起协程整栈永不重扫 → 栈上新生值（235 的
+    // got=got+chunk 新 Bytes）无人标记被 minor 清扫 → 恢复后读已释放内存
+    //（法证链：受害者 vseen=0/slot<top、引用协程 coseen=0/col=BLACK/age=SURVIVAL/
+    // 挂起、VICTIM-WAS-SWEPT-BY minor；stress=无窗口绿、set_threshold(10000,1)=
+    // 无周期绿、(25,100000)=atomic/频率最大化红）。协程在此**黑亦强制重灰**——
+    // 等价 Lua 5.4 lgc.c 对线程的 touched-list/grayagain 每轮重扫；协程量级小
+    for (uint32_t i = 0; i < vm.gc.co_roots_n; i++) {
+      GCObject* co = vm.gc.co_roots[i];
+      if (!gc_is_old(co) && (co->marked & 0x3) == GC_BLACK) {
+        co->marked = (uint16_t)((co->marked & ~(uint16_t)0x3u) | GC_GRAY);
+        gray_push(vm, co);
+      } else {
+        mark_obj_gray(vm, co);
+      }
+    }
   } else {
-    // major：全部协程对象保守作根（含挂起生成器；避免 C 栈裸引用的误回收）
-    for (uint32_t i = 0; i < vm.gc.co_roots_n; i++)
-      mark_obj_gray(vm, vm.gc.co_roots[i]);
+    // major：全部协程对象保守作根（含挂起生成器；避免 C 栈裸引用的误回收）。
+    // 【同族加固】增量窗口内栈写无屏障，atomic 重扫根须重遍历窗口早期已黑的
+    // 协程栈（Lua grayagain 同型）——mark_obj_gray 的见黑早退在此同样跳过整栈
+    for (uint32_t i = 0; i < vm.gc.co_roots_n; i++) {
+      GCObject* co = vm.gc.co_roots[i];
+      if ((co->marked & 0x3) == GC_BLACK) {
+        co->marked = (uint16_t)((co->marked & ~(uint16_t)0x3u) | GC_GRAY);
+        gray_push(vm, co);
+      } else {
+        mark_obj_gray(vm, co);
+      }
+    }
   }
   if (vm.builtins) gc_mark_value(vm, v_ptrv(vm.builtins));
   for (uint32_t i = 0; i < vm.compile_roots_n; i++)  // 编译期常量挂根（NK_Bytes 窗口）
@@ -1431,7 +1457,12 @@ void gc_track_coroutine(VM& vm, GCObject* co) {
 // 取代对全堆协程的保守重扫）
 void gc_resume_touch(VM& vm, Coroutine* co) {
   GCObject* o = (GCObject*)co;
-  if (gc_is_old(o)) o->marked = (o->marked & ~GC_AGE_MASK) | AGE_SURVIVAL;
+  // 【235 族配套 2026-11-22 法证轮】去龄同清颜色：龄反转（OLD→SURVIVAL 原地）
+  // 令协程滞留老年代区物理位，sweep_young 的前缀边界扫不到它——black 残留从此
+  // 悬挂。根因修复见 gc_mark_roots minor 分支（黑亦强制重灰）；此处清色为源头
+  // 加固（消除残留产生条件，亦护及 major 路径）
+  if (gc_is_old(o))
+    o->marked = (uint16_t)(((o->marked & ~GC_AGE_MASK) | AGE_SURVIVAL) & ~(uint16_t)0x3u | g_white(vm));
   if (vm.gc.phase != GCS_PAUSE) {
     o->marked = (uint16_t)((o->marked & ~(uint16_t)0x3u) | GC_GRAY);
     gray_push(vm, o);
@@ -1445,7 +1476,9 @@ void gc_resume_touch(VM& vm, Coroutine* co) {
 // co_roots 保扫（运行期由执行链强制遍历兜底，挂起侧此前缺对称处理）
 void gc_suspend_touch(VM& vm, Coroutine* co) {
   GCObject* o = (GCObject*)co;
-  if (gc_is_old(o)) o->marked = (o->marked & ~GC_AGE_MASK) | AGE_SURVIVAL;
+  // 同 gc_resume_touch：去龄同清 black 残留（根因见 gc_mark_roots minor 分支）
+  if (gc_is_old(o))
+    o->marked = (uint16_t)(((o->marked & ~GC_AGE_MASK) | AGE_SURVIVAL) & ~(uint16_t)0x3u | g_white(vm));
   if (vm.gc.phase != GCS_PAUSE) {
     o->marked = (uint16_t)((o->marked & ~(uint16_t)0x3u) | GC_GRAY);
     gray_push(vm, o);
