@@ -1,0 +1,46 @@
+# 313_intern_reclaim — 驻留串可回收（2026-11-22 批2，Lua string table 同型）：
+# strtab 撤根后未引用驻留串随 GC 回收（sweep_release→strtab_remove 摘表）。
+# 驻留通道=str(i)（i>8191 绕整数缓存，fmt_buf→pyl_str_new ≤40B 自动驻留不缓存）；
+# 运行期拼接走 pyl_str_raw 不驻留（设计行为，另锁）。撤根前首轮 +2 万永生累积，
+# 撤根后两轮均个位噪声——判据即首轮增量。
+import gc
+
+def churn(n):
+    for i in range(n):
+        s = str(i + 100000)  # 唯一驻留串，循环即丢
+
+gc.collect()
+base = gc.stats()['objects']
+churn(20000)
+gc.collect()
+first = gc.stats()['objects']
+churn(20000)  # 同集重打：撤根前表内命中零新增（首轮已永生）；撤根后重建再回收
+gc.collect()
+second = gc.stats()['objects']
+print('reclaim_ok:', first - base < 100 and second - base < 100)
+
+# 整数缓存身份（small_int_strs 显式根，-16..8191）：同值同指针——撤显式根即悬垂
+print('small_int_is:', str(4321) is str(4321), str(-9) is str(-9))
+
+# 运行期拼接不驻留（pyl_str_raw 设计）：同内容双实例等值恒真、身份相异
+c = 'ident_' + 'q' * 8
+d = 'ident_' + 'q' * 8
+print('concat_eq:', c == d, 'concat_is:', c is d)
+
+# 非驻留（>40B）同内容：dict 键互通（pyl_eq→str_eq memcmp 回退）
+big1 = 'B' * 120 + 'u1'
+big2 = 'B' * 120 + 'u1'
+dm = {}
+dm[big1] = 1
+print('big_eq:', big1 == big2, 'big_is:', big1 is big2, 'dict_dup:', dm[big2] == 1)
+
+# 回收-重驻留往返：死串摘表后同内容重建为新实例，表内唯一性（is）与等值（==）不变
+p = str(150000)
+q = str(150000)
+same_before = p is q
+del p
+del q
+gc.collect()
+r = str(150000)
+s2 = str(150000)
+print('reintern:', same_before, r is s2, r == s2)
