@@ -1,0 +1,225 @@
+
+SEEK_SET = 0
+SEEK_CUR = 1
+SEEK_END = 2
+
+class UnsupportedOperation(IOError, ValueError):
+    pass
+
+class IOBase:
+    def __init__(self):
+        self._closed = False
+    @property
+    def closed(self):
+        return self._closed
+    def readable(self):
+        return False
+    def writable(self):
+        return False
+    def seekable(self):
+        return False
+    def flush(self):
+        self._chk()
+    def fileno(self):
+        raise UnsupportedOperation('fileno: not a real file')
+    def close(self):
+        self._closed = True
+    def _chk(self):
+        if self._closed:
+            raise ValueError('I/O operation on closed file')
+    def __enter__(self):
+        return self
+    def __exit__(self, *e):
+        self.close()
+        return False
+
+class StringIO(IOBase):
+    def __init__(self, initial_value=''):
+        IOBase.__init__(self)
+        if initial_value is None:
+            initial_value = ''
+        self._b = str(initial_value)
+        self._p = 0
+    def readable(self):
+        return True
+    def writable(self):
+        return True
+    def seekable(self):
+        return True
+    def getvalue(self):
+        self._chk()
+        return self._b
+    def read(self, size=-1):
+        self._chk()
+        if size is None or size < 0:
+            r = self._b[self._p:]
+            self._p = len(self._b)
+            return r
+        r = self._b[self._p:self._p + size]
+        self._p = self._p + len(r)
+        return r
+    def readline(self, size=-1):
+        self._chk()
+        i = self._p
+        n = len(self._b)
+        while i < n and self._b[i] != '\n':
+            i = i + 1
+        end = i + 1 if i < n else n
+        if size is not None and size >= 0 and end - self._p > size:
+            end = self._p + size
+        r = self._b[self._p:end]
+        self._p = end
+        return r
+    def readlines(self, hint=-1):
+        self._chk()
+        out = []
+        while True:
+            line = self.readline()
+            if line == '':
+                return out
+            out.append(line)
+    def write(self, s):
+        self._chk()
+        s = str(s)
+        if self._p >= len(self._b):
+            self._b = self._b + s
+        else:
+            self._b = self._b[:self._p] + s + self._b[self._p + len(s):]
+        self._p = self._p + len(s)
+        return len(s)
+    def writelines(self, lines):
+        self._chk()
+        for s in lines:
+            self.write(s)
+    def seek(self, pos, whence=0):
+        self._chk()
+        if whence == 0:
+            p = pos
+        elif whence == 1:
+            p = self._p + pos
+        elif whence == 2:
+            p = len(self._b) + pos
+        else:
+            raise ValueError('invalid whence')
+        if p < 0:
+            raise ValueError('negative seek position')
+        n = len(self._b)
+        self._p = p if p < n else n
+        return self._p
+    def tell(self):
+        self._chk()
+        return self._p
+    def truncate(self, size=None):
+        self._chk()
+        n = self._p if size is None else size
+        if n < 0:
+            raise ValueError('negative truncate size')
+        if n < len(self._b):
+            self._b = self._b[:n]
+        return len(self._b)
+    def __iter__(self):
+        self._chk()
+        while True:
+            line = self.readline()
+            if line == '':
+                return
+            yield line
+
+class BytesIO(IOBase):
+    def __init__(self, initial_bytes=None):
+        IOBase.__init__(self)
+        if initial_bytes is None:
+            initial_bytes = b''
+        if not isinstance(initial_bytes, bytes) and not isinstance(initial_bytes, bytearray):
+            raise TypeError('BytesIO expects bytes')
+        self._b = bytes(initial_bytes)
+        self._p = 0
+    def readable(self):
+        return True
+    def writable(self):
+        return True
+    def seekable(self):
+        return True
+    def getvalue(self):
+        self._chk()
+        return self._b
+    def read(self, size=-1):
+        self._chk()
+        if size is None or size < 0:
+            r = self._b[self._p:]
+            self._p = len(self._b)
+            return r
+        r = self._b[self._p:self._p + size]
+        self._p = self._p + len(r)
+        return r
+    def readline(self, size=-1):
+        self._chk()
+        i = self._p
+        n = len(self._b)
+        while i < n and self._b[i:i + 1] != b'\n':
+            i = i + 1
+        end = i + 1 if i < n else n
+        if size is not None and size >= 0 and end - self._p > size:
+            end = self._p + size
+        r = self._b[self._p:end]
+        self._p = end
+        return r
+    def readlines(self, hint=-1):
+        self._chk()
+        out = []
+        while True:
+            line = self.readline()
+            if line == b'':
+                return out
+            out.append(line)
+    def write(self, s):
+        self._chk()
+        if not isinstance(s, bytes) and not isinstance(s, bytearray):
+            raise TypeError('BytesIO.write expects bytes')
+        s = bytes(s)
+        if self._p >= len(self._b):
+            self._b = self._b + s
+        else:
+            self._b = self._b[:self._p] + s + self._b[self._p + len(s):]
+        self._p = self._p + len(s)
+        return len(s)
+    def writelines(self, lines):
+        self._chk()
+        for s in lines:
+            self.write(s)
+    def seek(self, pos, whence=0):
+        self._chk()
+        if whence == 0:
+            p = pos
+        elif whence == 1:
+            p = self._p + pos
+        elif whence == 2:
+            p = len(self._b) + pos
+        else:
+            raise ValueError('invalid whence')
+        if p < 0:
+            raise ValueError('negative seek position')
+        n = len(self._b)
+        self._p = p if p < n else n
+        return self._p
+    def tell(self):
+        self._chk()
+        return self._p
+    def truncate(self, size=None):
+        self._chk()
+        n = self._p if size is None else size
+        if n < 0:
+            raise ValueError('negative truncate size')
+        if n < len(self._b):
+            self._b = self._b[:n]
+        return len(self._b)
+    def __iter__(self):
+        self._chk()
+        while True:
+            line = self.readline()
+            if line == b'':
+                return
+            yield line
+
+# io.open = builtins open（右侧查 builtins；与 CPython io.open 同为 open 的引用）
+open = open

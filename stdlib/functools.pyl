@@ -1,0 +1,45 @@
+class partial:
+    def __init__(self, fn, *a, **kw):
+        self._fn = fn
+        self._a = a
+        self._kw = kw
+    def __call__(self, *a2, **kw2):
+        merged = dict(self._kw)
+        merged.update(kw2)
+        return self._fn(*self._a, *a2, **merged)
+class _LruWrapper:  # C9：收 kwargs + maxsize 淘汰 + cache_info（原无界且拒 kw）
+    def __init__(self, fn, maxsize):
+        self._fn = fn
+        self._maxsize = maxsize
+        self._cache = {}
+        self._order = []
+        self._hits = 0
+        self._misses = 0
+    def __call__(self, *a, **kw):
+        items = list(kw.items())
+        items.sort()
+        key = (a, tuple(items))
+        if key in self._cache:
+            self._hits = self._hits + 1
+            return self._cache[key]
+        self._misses = self._misses + 1
+        r = self._fn(*a, **kw)
+        self._cache[key] = r
+        self._order.append(key)
+        if self._maxsize is not None and len(self._order) > self._maxsize:
+            old = self._order.pop(0)
+            del self._cache[old]
+        return r
+    def cache_info(self):
+        return (self._hits, self._misses, len(self._cache), self._maxsize)
+    def cache_clear(self):
+        self._cache = {}
+        self._order = []
+        self._hits = 0
+        self._misses = 0
+def lru_cache(fn=None, maxsize=128):
+    def deco(f):
+        return _LruWrapper(f, maxsize)
+    if fn is None:
+        return deco
+    return deco(fn)

@@ -1,0 +1,246 @@
+
+import os
+
+def _split_parts(s):
+    parts = []
+    cur = ''
+    for c in s:
+        if c == '/' or c == '\\':
+            if cur:
+                parts.append(cur)
+                cur = ''
+        else:
+            cur += c
+    if cur:
+        parts.append(cur)
+    return parts
+
+class Path:
+    def __init__(self, *args):
+        raw = []
+        abs = False
+        for a in args:
+            if isinstance(a, Path):
+                if a._abs:  # C7：绝对 Path 段重置先前累积（CPython 同；并修 '/' 重复拼）
+                    abs = True
+                    raw = []
+                raw.extend(list(a.parts[1:] if a._abs else a.parts))
+            elif isinstance(a, str):
+                if a.startswith('/') or a.startswith('\\'):
+                    abs = True
+                    raw = []  # C7：绝对段重置（CPython：Path('a','/b') → '/b'）
+                raw.extend(_split_parts(a))
+            else:
+                raise TypeError('Path() argument must be str or Path, not %s'
+                                % type(a).__name__)
+        parts = [p for p in raw if p != '.']
+        self._abs = abs
+        self.parts = tuple((['/'] if abs else []) + parts)
+        self._s = ('/' + '/'.join(parts)) if abs else ('/'.join(parts) if parts else '.')
+        pl = self.parts
+        rest = pl[1:] if abs else pl
+        last = rest[len(rest) - 1] if len(rest) > 0 else ''
+        self.name = last
+        # C7：CPython 判据——点须非首且非尾（'..'/ 'a.' → ''；原 Path('..').suffix='.'）
+        di = last.rfind('.')
+        if 0 < di and di < len(last) - 1:
+            self.suffix = last[di:]
+            self.stem = last[:di]
+        else:
+            self.suffix = ''
+            self.stem = last
+        # parent：''. / '.' / '/' 自亲（CPython 同）；'a' → '.'（'.' 又自亲——递归必止）
+        if len(rest) == 0:
+            self.parent = self
+        else:
+            pretail = rest[:len(rest) - 1]
+            if len(pretail) > 0:
+                self.parent = Path('/' + '/'.join(pretail)) if abs else Path('/'.join(pretail))
+            else:
+                self.parent = Path('/') if abs else Path('.')
+
+    def resolve(self):  # v0.12 #10：绝对化（CPython 另展开符号链接——差异记档）
+        return Path(os.path.abspath(str(self)))
+
+    def glob(self, pattern):  # v0.12 #10：* ? [..] 不跨 /；** 段=递归含零层
+        import re as _re
+        def seg_rx(seg):
+            out = []
+            i = 0
+            while i < len(seg):
+                c = seg[i]
+                if c == '*':
+                    if i + 1 < len(seg) and seg[i + 1] == '*':
+                        out.append('.*')
+                        i += 2
+                    else:
+                        out.append('[^/]*')
+                        i += 1
+                elif c == '?':
+                    out.append('[^/]')
+                    i += 1
+                elif c == '[':
+                    j = seg.find(']', i + 1)
+                    if j < 0:
+                        out.append(_re.escape(c))
+                        i += 1
+                    else:
+                        body = seg[i + 1:j]
+                        if body.startswith('!'):
+                            body = '^' + body[1:]
+                        out.append('[' + body + ']')
+                        i = j + 1
+                else:
+                    out.append(_re.escape(c))
+                    i += 1
+            return ''.join(out)
+        base = str(self)
+        segs = pattern.split('/')
+        # '**' 段 = 零或多层目录（(?:[^/]+/)*，CPython glob 语义——**/*.txt 含根层）；
+        # C7：** 作尾段时改编译 (?:[^/]+/)*[^/]*——原尾 / 使任何候选（无尾 /）不匹配，
+        # p.glob('**') 恒空
+        parts = []
+        for si, s in enumerate(segs):
+            if s == '**':
+                if si == len(segs) - 1:
+                    parts.append('(?:[^/]+/)*[^/]*')
+                else:
+                    parts.append('(?:[^/]+/)*')   # 自含尾 /
+            else:
+                parts.append(seg_rx(s))
+        full = ''
+        for i, prt in enumerate(parts):
+            if i > 0 and parts[i - 1] != '(?:[^/]+/)*':
+                full += '/'                    # 普通段间补分隔（** 段自带尾 /）
+            full += prt
+        rx = _re.compile('^' + full + '$')
+        if '**' in pattern:
+            for root, dirs, files in os.walk(base):
+                dirs.sort()
+                names = sorted(dirs + files)
+                for nm in names:
+                    if root == base:
+                        cand = nm
+                    else:
+                        cand = root[len(base):].replace(os.sep, '/').lstrip('/') + '/' + nm
+                    if rx.match(cand):
+                        yield Path(base + '/' + cand)
+        else:
+            cur = ['']
+            for k, sg in enumerate(segs):
+                rxs = _re.compile('^' + seg_rx(sg) + '$')
+                nxt = []
+                for d in cur:
+                    try:
+                        entries = sorted(os.listdir(base + '/' + d if d else base))
+                    except OSError:
+                        continue
+                    for e in entries:
+                        p = (d + '/' + e) if d else e
+                        if not rxs.match(e):
+                            continue
+                        if k == len(segs) - 1:
+                            nxt.append(p)
+                        else:
+                            try:
+                                if os.path.isdir(base + '/' + p):
+                                    nxt.append(p)
+                            except OSError:
+                                pass
+                cur = nxt
+            for p in cur:
+                yield Path((base + '/' + p) if base else p)
+
+    def __truediv__(self, other):
+        if isinstance(other, str) and (other.startswith('/') or other.startswith('\\')):
+            return Path(other)   # 绝对右操作数重置（CPython 语义）
+        return Path(self, other)
+
+    def __str__(self):
+        return self._s
+
+    def __repr__(self):
+        kind = 'WindowsPath' if os.name == 'nt' else 'PosixPath'
+        return kind + "('" + self._s + "')"
+
+    def __eq__(self, other):
+        return isinstance(other, Path) and other._s == self._s
+
+    def __hash__(self):
+        return hash(self._s)
+
+    def joinpath(self, *ps):
+        r = self
+        for p in ps:
+            r = r / p
+        return r
+
+    def exists(self):
+        return os.path.exists(self._s)
+
+    def is_file(self):
+        return os.path.isfile(self._s)
+
+    def is_dir(self):
+        return os.path.isdir(self._s)
+
+    @classmethod
+    def cwd(cls):
+        return cls(os.getcwd())
+
+    def iterdir(self):
+        for e in os.listdir(self._s):
+            yield self / e
+
+    def read_text(self, encoding=None, errors='strict'):
+        if encoding is None:
+            f = open(self._s, 'r')
+        else:
+            f = open(self._s, 'r', encoding=encoding, errors=errors)
+        try:
+            return f.read()
+        finally:
+            f.close()
+
+    def write_text(self, text, encoding=None, errors='strict'):
+        if encoding is None:
+            f = open(self._s, 'w')
+        else:
+            f = open(self._s, 'w', encoding=encoding, errors=errors)
+        try:
+            f.write(text)
+        finally:
+            f.close()
+
+    def read_bytes(self):
+        f = open(self._s, 'rb')
+        try:
+            return f.read()
+        finally:
+            f.close()
+
+    def write_bytes(self, data):
+        f = open(self._s, 'wb')
+        try:
+            f.write(data)
+        finally:
+            f.close()
+
+    def mkdir(self, exist_ok=False, parents=False):
+        if os.path.isdir(self._s):
+            if exist_ok:
+                return
+        elif self.exists():  # C7 杂项：存在的是文件——CPython FileExistsError（原静默返回）
+            raise OSError("File exists: '%s'" % str(self))
+        if parents:  # v0.12 #10：逐层建（os 无 makedirs）
+            cur = []
+            for part in str(self).replace(os.sep, '/').split('/'):
+                if not part:
+                    cur.append('')
+                    continue
+                cur.append(part)
+                d = '/'.join(cur) if len(cur) != 1 else cur[0]
+                if d and not os.path.isdir(d):
+                    os.mkdir(d)
+            return
+        os.mkdir(self._s)

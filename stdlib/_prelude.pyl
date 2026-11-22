@@ -1,0 +1,139 @@
+class BaseException:
+    def __init__(self, *args):
+        self.args = args
+    def __str__(self):
+        if len(self.args) == 1:
+            return str(self.args[0])
+        if len(self.args) == 0:
+            return ''
+        return str(tuple(self.args))
+    def __repr__(self):  # C16：CPython 形态 E('x')/E()（原 <E object>）
+        if len(self.args) == 0:
+            return type(self).__name__ + '()'
+        return type(self).__name__ + repr(tuple(self.args))
+    def __getattr__(self, name):  # raise-from（v0.13）：因果链三属性缺省
+        if name == '__cause__' or name == '__context__':
+            return None
+        if name == '__suppress_context__':
+            return False
+        raise AttributeError(type(self).__name__ + " object has no attribute '" + name + "'")
+class Exception(BaseException):
+    pass
+class ArithmeticError(Exception):
+    pass
+class AssertionError(Exception):
+    pass
+class AttributeError(Exception):
+    pass
+class ImportError(Exception):
+    pass
+class IndexError(Exception):
+    pass
+class IOError(Exception):
+    pass
+class OSError(IOError):
+    pass
+class KeyError(Exception):
+    pass
+class LookupError(Exception):
+    pass
+class IndexError(LookupError):
+    pass
+class KeyError(LookupError):
+    def __str__(self):
+        if len(self.args) == 1:
+            return repr(self.args[0])
+        return str(tuple(self.args))
+class NameError(Exception):
+    pass
+class OverflowError(ArithmeticError):
+    pass
+class RuntimeError(Exception):
+    pass
+class StopIteration(Exception):
+    pass
+class TypeError(Exception):
+    pass
+class ValueError(Exception):
+    pass
+class UnicodeError(ValueError):
+    pass
+class UnicodeEncodeError(UnicodeError):
+    pass
+class UnicodeDecodeError(UnicodeError):
+    pass
+class ZeroDivisionError(ArithmeticError):
+    pass
+class GeneratorExit(BaseException):
+    pass
+class StopAsyncIteration(Exception):
+    pass
+class CancelledError(BaseException):
+    pass
+class TimeoutError(OSError):
+    pass
+def __yf_wrap(it):
+    for _item in it:
+        yield _item
+    return None
+def __yf_iter(x):
+    return x if hasattr(x, 'send') else __yf_wrap(iter(x))
+import os
+class stat_result:
+    def __init__(self, t):
+        (self.st_mode, self.st_ino, self.st_dev, self.st_nlink, self.st_uid,
+         self.st_gid, self.st_size, self.st_atime, self.st_mtime, self.st_ctime) = t
+    def __getitem__(self, i):
+        return (self.st_mode, self.st_ino, self.st_dev, self.st_nlink, self.st_uid,
+                self.st_gid, self.st_size, self.st_atime, self.st_mtime, self.st_ctime)[i]
+    def __len__(self):
+        return 10
+os.stat_result = stat_result
+def _os_stat(p):
+    return os.stat_result(os.__os_stat(p))
+os.stat = _os_stat
+del _os_stat
+del stat_result
+import weakref
+class _WVD:
+    def __init__(self):
+        self._data = {}
+    def __setitem__(self, k, v):
+        def _dead(ref, k=k):
+            cur = self._data.get(k)
+            if cur is ref:  # C1：同一性校验——覆写后的旧值回调不得误删活新条目
+                self._data.pop(k, None)
+        self._data[k] = weakref.ref(v, _dead)
+    def __getitem__(self, k):
+        r = self._data.get(k)
+        if r is None:
+            raise KeyError(k)
+        o = r()
+        if o is None:
+            raise KeyError(k)
+        return o
+    def get(self, k, d=None):
+        r = self._data.get(k)
+        if r is None:
+            return d
+        o = r()
+        return d if o is None else o
+    def __contains__(self, k):
+        r = self._data.get(k)
+        return r is not None and r() is not None
+    def __delitem__(self, k):
+        del self._data[k]
+    def __len__(self):
+        n = 0
+        for k in list(self._data.keys()):
+            r = self._data.get(k)
+            if r is not None and r() is not None:
+                n = n + 1
+        return n
+    def keys(self):
+        for k in list(self._data.keys()):
+            r = self._data.get(k)
+            if r is not None and r() is not None:
+                yield k
+weakref.WeakValueDictionary = _WVD
+del _WVD

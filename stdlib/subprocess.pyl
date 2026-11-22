@@ -1,0 +1,68 @@
+
+# subprocess 子集（v0.11，用户裁定启用）：Python 兼容形状——run/getoutput/
+# getstatusoutput/check_output + PIPE/DEVNULL/CREATE_NO_WINDOW 常量 +
+# CompletedProcess/CalledProcessError。底座 __sub_spawn(cmd, mode[, encoding,
+# errors])（builtins，native：显式进程创建 + 临时文件捕获）。恒 shell 语义
+#（= CPython shell=True，传 str；列表形态 v1 不支持）；输出默认字节原样入 str
+# 不转码，encoding='gbk' 等则按编码解码（v0.11；Windows 控制台 cp936 场景）。
+PIPE = -1
+DEVNULL = -3
+CREATE_NO_WINDOW = 0x08000000  # Windows creationflags 同值
+
+class CompletedProcess:
+    def __init__(self, rc, out, err):
+        self.returncode = rc
+        self.stdout = out
+        self.stderr = err
+    def __repr__(self):
+        return 'CompletedProcess(returncode=' + str(self.returncode) + ')'
+    def check_returncode(self):
+        if self.returncode != 0:
+            raise CalledProcessError(self.returncode)
+
+class CalledProcessError(Exception):
+    def __init__(self, rc):
+        Exception.__init__(self, 'Command returned non-zero exit status ' + str(rc))
+        self.returncode = rc
+
+def run(cmd, capture_output=False, hide=False, stdout=None, stderr=None,
+        creationflags=0, check=False, encoding=None, errors=None):
+    """执行 cmd（恒 shell 语义）→ CompletedProcess。
+    capture_output=True 同 stdout/stderr=PIPE；hide 或 creationflags 含
+    CREATE_NO_WINDOW → 不建窗（输出若未捕获则丢弃）；check=True 非零抛
+    CalledProcessError。stdout/stderr 另可 DEVNULL。encoding（v0.11）非 None
+    时捕获输出按编码解码（如 'gbk'——Windows 控制台输出）。"""
+    mode = 0
+    if capture_output:
+        stdout = PIPE
+        stderr = PIPE
+    if stdout == PIPE:
+        mode |= 1
+    elif stdout == DEVNULL:
+        mode |= 8
+    if stderr == PIPE:
+        mode |= 2
+    elif stderr == DEVNULL:
+        mode |= 16
+    if hide or (creationflags & CREATE_NO_WINDOW):
+        mode |= 4
+    rc, out, err = __sub_spawn(cmd, mode, encoding, errors)
+    if check and rc != 0:
+        raise CalledProcessError(rc)
+    return CompletedProcess(rc, out, err)
+
+def getoutput(cmd, encoding=None, errors=None):
+    """stdout+stderr 合并（shell 2>&1 保交错序）→ str（含尾换行）"""
+    return __sub_spawn(cmd + ' 2>&1', 1, encoding, errors)[1]
+
+def getstatusoutput(cmd, encoding=None, errors=None):
+    """→ (exit_code, output)；output 去尾换行（CPython 语义）"""
+    rc, out, e = __sub_spawn(cmd + ' 2>&1', 1, encoding, errors)
+    return (rc, out.rstrip('\n'))
+
+def check_output(cmd, encoding=None, errors=None):
+    """→ stdout（str）；非零退出码抛 CalledProcessError"""
+    rc, out, e = __sub_spawn(cmd, 1, encoding, errors)
+    if rc != 0:
+        raise CalledProcessError(rc)
+    return out

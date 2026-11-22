@@ -739,6 +739,9 @@ void  pyl_zip_destroy(VM& vm);   // vm_destroy：读者 end + 落魄写态 final
 void  rt_register_zip(VM& vm);   // zipfile 底座 natives（__zip_* / __zipw_*；core/zip.cpp）
 void  rt_register_zlib(VM& vm);  // zlib 模块（runtime/zlib_mod.cpp）
 void rt_run_prelude(VM& vm);
+// v0.15 宿主补装载：vm_create 期 bootstrap 找不到 stdlib（移动端随包资源位/自定义
+// Lib 布局）时——pyl_add_path 注入路径后调用补齐 _prelude + 脚本标准库。幂等可重入
+void pyl_load_stdlib(VM& vm);
 // v0.12：CLI 填充 sys.argv（改写 sys 模块 argv list；argv[0]=脚本路径或 '-c'）
 void pyl_set_argv(VM& vm, int argc, char** argv);
 Value native_register_module(VM& vm, const char* modname);   // 返回 Module，往其 globals 塞函数

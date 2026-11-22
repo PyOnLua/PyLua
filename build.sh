@@ -17,6 +17,9 @@ INC="-Isrc -Ithird_party/yyjson -Ithird_party/miniz"
 
 SRC=$(find src -name '*.cpp' | sort)
 mkdir -p build build/obj build/tmp   # build/tmp：suite 155/160 的 os.mkdir 暂存父目录（非递归）
+# v0.15 stdlib 文件库发现位：脚本标准库源头 = 仓库 stdlib/（每模块一个 .pyl）；
+# 构建后拷入 build/Lib——可执行经 <exe>/Lib 槽命中（CWD 无关），部署=可执行+Lib 同放
+mkdir -p build/Lib && cp stdlib/*.pyl build/Lib/
 
 # ---- yyjson 0.13.0（C 库；两文件直接检入 → SHA256 锁定 → C 编译器编为 .o）----
 # 2026-11-21 弃"tarball+构建期解压"形态（提取线 strip 错位曾长期被 build/ 残留
@@ -85,6 +88,9 @@ cp src/host/pylua_api.h src/host/pylua_ext.h "$KIT/include/host/"
 cp build/libpylua.a "$KIT/lib/"
 cp "build/$DYLIB" "$KIT/lib/"
 [ "$MINGW" = 1 ] && cp build/libpylua.dll.a "$KIT/lib/"
+# v0.15 脚本标准库随包（.pyl 源；含 _prelude.pyl）。kit 内目录名用 stdlib/——
+# 🔴 Win 大小写不敏感，"Lib" 与 lib/（库存放）同目录会混装
+mkdir -p "$KIT/stdlib" && cp stdlib/*.pyl "$KIT/stdlib/"
 cat > "$KIT/README.md" <<EOF
 # PyLua embed-kit（v0.14.0）
 
@@ -114,6 +120,16 @@ cat > "$KIT/README.md" <<EOF
     }
 
 完整 API/纪律（GC 根、线程模型、异常边界）见仓库 docs/嵌入指南.md。
+
+## 脚本标准库（v0.15 文件化）
+
+stdlib/ 为脚本标准库（每模块一个 .pyl；含 _prelude.pyl 异常类层级）。放置两法：
+  1. 文件放入宿主可执行旁的 Lib/ 目录（桌面经 <exe>/Lib 槽自动发现，零代码）；
+  2. 移动端/自定义布局：vm_create 后 pyl_add_path(vm, "<目录绝对路径>") 再
+     pyl_load_stdlib(vm) 补装载（幂等）。
+可选内嵌构建（免放置）：python tools/embed_stdlib.py gen 后重编本库
+（--plc-only 纯字节码无明文源码形态）。
+
 注意：内核 -fno-exceptions -fno-rtti；宿主 C++ 异常不得穿越 pyl_* 边界。
 MSVC 暂不支持（存量不兼容）；限 GCC/Clang（MinGW-w64 验证）。
 EOF

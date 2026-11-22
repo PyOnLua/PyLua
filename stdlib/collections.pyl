@@ -1,0 +1,134 @@
+class Counter:
+    def __init__(self, it=None):
+        self._d = {}
+        if it is not None:
+            self.update(it)
+    def __getitem__(self, k):
+        return self._d.get(k, 0)
+    def __setitem__(self, k, v):
+        self._d[k] = v
+    def __contains__(self, k):
+        return k in self._d
+    def __len__(self):
+        return len(self._d)
+    def __iter__(self):
+        return iter(list(self._d.keys()))
+    def update(self, it):
+        if hasattr(it, 'keys'):  # C3：mapping 按值累计（原一律按 +1 计——计数值被丢）
+            for k in it.keys():
+                self._d[k] = self._d.get(k, 0) + it[k]
+            return
+        for x in it:
+            self._d[x] = self._d.get(x, 0) + 1
+    def most_common(self, n=None):
+        items = list(self._d.items())
+        items.sort(key=lambda kv: kv[1], reverse=True)
+        if n is None:
+            return items
+        return items[:n]
+    def keys(self):
+        return self._d.keys()
+class defaultdict:
+    def __init__(self, factory=None):  # 无参构造不再必炸（缺键 KeyError，CPython 同）
+        self.default_factory = factory  # 公开属性名（CPython 同名）
+        self._d = {}
+    def __getitem__(self, k):
+        if k not in self._d:
+            if self.default_factory is None:
+                raise KeyError(k)
+            self._d[k] = self.default_factory()
+        return self._d[k]
+    def __setitem__(self, k, v):
+        self._d[k] = v
+    def __len__(self):
+        return len(self._d)
+    def __iter__(self):
+        return iter(list(self._d.keys()))
+    def keys(self):
+        return self._d.keys()
+    def items(self):
+        return self._d.items()
+    def get(self, k, d=None):
+        return self._d.get(k, d)
+class deque:
+    # C13：头索引实现——appendleft/popleft 均摊 O(1)（原 insert(0)/pop(0) 为 O(n)）
+    def __init__(self, it=None):
+        self._q = list(it) if it is not None else []
+        self._h = 0
+    def _live(self):
+        if self._h:
+            self._q = self._q[self._h:]
+            self._h = 0
+    def append(self, x):
+        self._q.append(x)
+    def appendleft(self, x):
+        self._h = self._h - 1
+        if self._h >= 0:
+            self._q[self._h] = x
+        else:
+            self._q.insert(0, x)
+            self._h = 0
+    def pop(self):
+        self._live()
+        return self._q.pop()
+    def popleft(self):
+        if self._h >= len(self._q):
+            raise IndexError('pop from an empty deque')
+        v = self._q[self._h]
+        self._h = self._h + 1
+        if self._h * 2 >= len(self._q):
+            self._live()
+        return v
+    def extend(self, it):
+        self._live()
+        self._q.extend(it)
+    def extendleft(self, it):
+        for x in it:
+            self.appendleft(x)
+    def rotate(self, n=1):
+        self._live()
+        if not self._q:
+            return
+        n = n % len(self._q)
+        if n:
+            self._q = self._q[-n:] + self._q[:-n]
+    def clear(self):
+        self._q = []
+        self._h = 0
+    def __len__(self):
+        return len(self._q) - self._h
+    def __iter__(self):
+        return iter(list(self._q[self._h:]))
+def namedtuple(name, fields):
+    if isinstance(fields, str):
+        fl = fields.replace(',', ' ').split()
+    else:
+        fl = list(fields)
+    def __init__(self, *vals):
+        if len(vals) != len(fl):
+            raise TypeError(name + ' expects ' + str(len(fl)) + ' values')
+        for i in range(len(fl)):
+            setattr(self, fl[i], vals[i])
+    def __repr__(self):
+        parts = []
+        for f in fl:
+            parts.append(f + '=' + repr(getattr(self, f)))
+        return name + '(' + ', '.join(parts) + ')'
+    def _asdict(self):
+        d = {}
+        for f in fl:
+            d[f] = getattr(self, f)
+        return d
+    def __eq__(self, other):  # C10：值相等（原按身份比较，值相同的两实例 != ）
+        try:
+            for f in fl:
+                if getattr(self, f) != getattr(other, f):
+                    return False
+            return True
+        except Exception:
+            return False
+    def __hash__(self):
+        return hash(tuple([getattr(self, f) for f in fl]))
+    ns = {'__init__': __init__, '__repr__': __repr__, '__eq__': __eq__, '__hash__': __hash__,
+          '_fields': tuple(fl), '_asdict': _asdict}
+    return __create_class__(name, (), ns)

@@ -1,0 +1,238 @@
+
+import sys, os, time
+
+CRITICAL = 50
+ERROR = 40
+WARNING = 30
+INFO = 20
+DEBUG = 10
+NOTSET = 0
+
+_LEVEL_NAMES = {CRITICAL: 'CRITICAL', ERROR: 'ERROR', WARNING: 'WARNING',
+                INFO: 'INFO', DEBUG: 'DEBUG', NOTSET: 'NOTSET'}
+
+def getLevelName(lv):
+    return _LEVEL_NAMES.get(lv, 'Level %d' % lv)
+
+class LogRecord:
+    def __init__(self, name, level, msg, args):
+        self.name = name
+        self.levelno = level
+        self.levelname = getLevelName(level)
+        self.msg = msg
+        self.args = args
+        self.message = (msg % tuple(args)) if args else msg
+        t = time.time()
+        self.lt = time.localtime(int(t))
+        self.msecs = int((t - int(t)) * 1000)  # C11：真毫秒（原恒 '000'）
+        self.asctime = '%04d-%02d-%02d %02d:%02d:%02d,%03d' % (
+            self.lt['year'], self.lt['month'], self.lt['day'],
+            self.lt['hour'], self.lt['minute'], self.lt['second'], self.msecs)
+
+class Formatter:
+    def __init__(self, fmt=None, datefmt=None):
+        self._fmt = fmt if fmt is not None else '%(message)s'
+        self._datefmt = datefmt
+    def formatTime(self, record):
+        if self._datefmt is None:
+            return record.asctime
+        lt = record.lt
+        s = self._datefmt
+        s = s.replace('%Y', '%04d' % lt['year'])
+        s = s.replace('%m', '%02d' % lt['month'])
+        s = s.replace('%d', '%02d' % lt['day'])
+        s = s.replace('%H', '%02d' % lt['hour'])
+        s = s.replace('%M', '%02d' % lt['minute'])
+        s = s.replace('%S', '%02d' % lt['second'])
+        return s
+    def format(self, record):
+        # C11：消息最后落位（一次性占位）——原顺序 replace 会让消息文本里的
+        # %(levelname)s 等被二次展开（CPython %-字典格式化无二次展开）
+        s = self._fmt
+        s = s.replace('%(message)s', '\x00MSG\x00')
+        s = s.replace('%(name)s', record.name)
+        s = s.replace('%(levelname)s', record.levelname)
+        s = s.replace('%(levelno)s', str(record.levelno))
+        s = s.replace('%(asctime)s', self.formatTime(record))
+        s = s.replace('%(module)s', record.name)
+        s = s.replace('%(msecs)s', '%03d' % record.msecs)
+        return s.replace('\x00MSG\x00', record.message)
+
+class Handler:
+    def __init__(self, level=NOTSET):
+        self.level = level
+        self.formatter = None
+    def setFormatter(self, f):
+        self.formatter = f
+    def setLevel(self, lv):
+        self.level = lv
+    def format(self, record):
+        f = self.formatter if self.formatter is not None else _default_formatter
+        return f.format(record)
+    def handle(self, record):
+        if record.levelno >= self.level:
+            self.emit(self.format(record))
+    def flush(self):
+        pass
+    def close(self):
+        pass
+    def emit(self, message):
+        raise NotImplementedError('Handler.emit must be overridden')
+
+class StreamHandler(Handler):
+    def __init__(self, stream=None):
+        Handler.__init__(self)
+        self.stream = stream if stream is not None else sys.stderr
+    def emit(self, message):
+        self.stream.write(message + '\n')
+        self.stream.flush()
+    def flush(self):
+        self.stream.flush()
+    def close(self):
+        pass   # std 流禁关；外设流由 GC/显式 close 负责
+
+class FileHandler(StreamHandler):
+    def __init__(self, filename, mode='a', encoding=None):
+        Handler.__init__(self)
+        self._filename = filename
+        self._encoding = encoding
+        if encoding is None:
+            self.stream = open(filename, mode)
+        else:
+            self.stream = open(filename, mode, encoding=encoding)
+    def _reopen(self):
+        if self._encoding is None:
+            self.stream = open(self._filename, 'a')
+        else:
+            self.stream = open(self._filename, 'a', encoding=self._encoding)
+    def emit(self, message):
+        self.stream.write(message + '\n')
+        self.stream.flush()
+    def flush(self):
+        if self.stream is not None:  # close 后 stream=None（shutdown 顺序 flush→close 容忍）
+            self.stream.flush()
+    def close(self):
+        if self.stream is not None:
+            self.stream.close()
+            self.stream = None
+
+class RotatingFileHandler(FileHandler):
+    """maxBytes/backupCount 轮转：写入前判定，超限 → .1..N 依序改名（最老删除），
+    重开新文件（单条可超 maxBytes——CPython 同口径）"""
+    def __init__(self, filename, mode='a', maxBytes=0, backupCount=0, encoding=None):
+        FileHandler.__init__(self, filename, mode, encoding)
+        self.maxBytes = maxBytes
+        self.backupCount = backupCount
+    def shouldRollover(self, message):
+        if self.maxBytes <= 0:
+            return False
+        try:
+            sz = os.path.getsize(self._filename)
+        except IOError:
+            return False
+        return sz + len(message) + 1 > self.maxBytes
+    def doRollover(self):
+        self.stream.close()
+        if self.backupCount > 0:
+            for i in range(self.backupCount - 1, 0, -1):
+                src = '%s.%d' % (self._filename, i)
+                dst = '%s.%d' % (self._filename, i + 1)
+                if os.path.exists(src):
+                    os.rename(src, dst)
+            os.rename(self._filename, self._filename + '.1')
+        else:
+            os.remove(self._filename)
+        self._reopen()
+    def emit(self, message):
+        if self.shouldRollover(message):
+            self.doRollover()
+        self.stream.write(message + '\n')
+        self.stream.flush()
+
+class Logger:
+    def __init__(self, name):
+        self.name = name
+        self.level = NOTSET
+        self.handlers = []
+        self.parent = None
+        self.propagate = True
+    def setLevel(self, lv):
+        self.level = lv
+    def addHandler(self, h):
+        if h not in self.handlers:
+            self.handlers.append(h)
+    def removeHandler(self, h):
+        if h in self.handlers:
+            self.handlers.remove(h)
+    def getEffectiveLevel(self):
+        lg = self
+        while lg is not None:
+            if lg.level != NOTSET:
+                return lg.level
+            lg = lg.parent
+        return WARNING
+    def isEnabledFor(self, lv):
+        return lv >= self.getEffectiveLevel()
+    def _log(self, lv, msg, args):
+        if not self.isEnabledFor(lv):
+            return
+        self._callHandlers(LogRecord(self.name, lv, msg, args))
+    def _callHandlers(self, rec):
+        lg = self
+        while lg is not None:
+            for h in lg.handlers:
+                h.handle(rec)
+            if not lg.propagate:
+                break
+            lg = lg.parent
+    def debug(self, msg, *args):
+        self._log(DEBUG, msg, args)
+    def info(self, msg, *args):
+        self._log(INFO, msg, args)
+    def warning(self, msg, *args):
+        self._log(WARNING, msg, args)
+    def error(self, msg, *args):
+        self._log(ERROR, msg, args)
+    def critical(self, msg, *args):
+        self._log(CRITICAL, msg, args)
+    def exception(self, msg, *args):
+        self._log(ERROR, msg, args)   # 无 traceback 基建：按 ERROR 输出
+    def log(self, lv, msg, *args):
+        if not isinstance(lv, int):  # C29 杂项：非法级别报错（原静默忽略）
+            raise TypeError('Logger.log() level must be an int, not %s'
+                            % type(lv).__name__)
+        self._log(lv, msg, args)
+
+_root = Logger('root')
+_registry = {'root': _root}
+_default_formatter = Formatter('%(levelname)s:%(name)s:%(message)s')
+
+def getLogger(name=None):
+    if name is None or name == 'root':
+        return _root
+    lg = _registry.get(name, None)
+    if lg is None:
+        lg = Logger(name)
+        lg.parent = _root
+        _registry[name] = lg
+    return lg
+
+def basicConfig(level=WARNING, format=None, datefmt=None,
+                filename=None, filemode='a', encoding=None, stream=None):
+    """root 配置；已有 handler 则不重复（CPython 口径）。stream 与 filename
+    互斥（filename 优先）；缺省流 sys.stderr（CPython 同）"""
+    if len(_root.handlers) > 0:
+        return
+    if filename is not None:
+        h = FileHandler(filename, filemode, encoding)
+    else:
+        h = StreamHandler(stream)
+    h.setFormatter(Formatter(format, datefmt))
+    _root.addHandler(h)
+    _root.setLevel(level)
+
+def shutdown():
+    for lg in _registry.values():
+        for h in lg.handlers:
+            h.flush()
+            h.close()

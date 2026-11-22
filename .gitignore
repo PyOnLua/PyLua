@@ -17,3 +17,5 @@ build-/
 .cache/
 .mimosa/
 
+src/runtime/prelude_src.inc
+__pycache__/

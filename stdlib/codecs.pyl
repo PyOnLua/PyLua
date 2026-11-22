@@ -1,0 +1,51 @@
+
+# codecs：标准库形状子集。能力 = str.encode/bytes.decode 全集（手写变形 UTF +
+# GBK/Big5/Shift-JIS/GB18030 内置表 + 平台透传名）；lookup 的 CodecInfo 为
+# 最小形状（name/encode/decode 四字段，CPython 六字段子集）。
+def encode(obj, encoding='utf-8', errors='strict'):
+    """obj(str|bytes 族) → 编码 bytes（str 经 encode；bytes 族校验后透传）"""
+    if isinstance(obj, str):
+        return obj.encode(encoding, errors)
+    if isinstance(obj, (bytes, bytearray)):
+        return bytes(obj)
+    raise TypeError('encode() argument must be str or bytes-like')
+
+def decode(obj, encoding='utf-8', errors='strict'):
+    """obj(bytes 族|str) → 解码 str（bytes 族经 decode；str 透传）"""
+    if isinstance(obj, (bytes, bytearray)):
+        return obj.decode(encoding, errors)
+    if isinstance(obj, str):
+        return obj
+    raise TypeError('decode() argument must be bytes-like or str')
+
+class CodecInfo:
+    def __init__(self, name):
+        self.name = name
+        self._name = name  # CPython 兼容别名（规范化名同值）
+    def encode(self, obj, errors='strict'):
+        # 无状态编码器协议（CPython 同形）：返回 (bytes, 消耗字符数)
+        return (encode(obj, self.name, errors), len(obj))
+    def decode(self, obj, errors='strict'):
+        # 无状态解码器协议（CPython 同形）：返回 (str, 消耗字节数)
+        return (decode(obj, self.name, errors), len(obj))
+
+def lookup(encoding):
+    """编码名 → CodecInfo（校验名有效；未知名 LookupError——与 encode/decode 同源）"""
+    if not isinstance(encoding, str):
+        raise TypeError('lookup() argument must be str')
+    try:
+        ''.encode(encoding)
+    except LookupError:
+        raise
+    return CodecInfo(encoding)
+
+_open = open  # 先捕获全局 open（本模块 def open 会遮蔽；此处回退 builtins 命中）
+
+def open(file, mode='r', encoding=None, errors='strict', buffering=None):
+    """codecs.open 形状：encoding 必填语义（None 报 TypeError，同 CPython）；
+    委托全局 open（kw 透传）；'b' 模式与 CPython 一致返回原始 file"""
+    if 'b' in mode:
+        return _open(file, mode)
+    if encoding is None:
+        raise TypeError("codecs.open() requires an encoding")
+    return _open(file, mode, encoding=encoding, errors=errors)
