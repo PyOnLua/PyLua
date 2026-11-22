@@ -783,6 +783,47 @@ Value pyl_unary(VM& vm, Op op, Value a) {
 // ============================================================
 #define PYL_MAX_STACK (1024u * 1024u)
 
+// 栈块搬迁公共平移段（grow/shrink 共用，Lua correctstack 同型 + 🔴1 修复）：
+// 拷贝 used 段 → 新段 nil 填充 → CallInfo 链平移 → open upvalue 摘段·平移·降序重插。
+// 🔴1（2026-11-22 审计定因）：平移改变本协程节点的地址但不改链上位置——realloc 新
+// 块与其他协程栈块地址交错时全局降序被破坏（早退漏关/重复节点/漏平移→悬挂）。
+// 先按旧区间摘段（全走不依赖链序成立——乱序时即为修复面），平移后逐节点降序重插
+static void stack_translate(VM& vm, Coroutine* co, Value* ns, uint32_t nsz) {
+  // Lua luaD_reallocstack 同型：整块保留 [0, min(旧,新))——旧块 top 之上可存在
+  // "先写后抬"实参暂存（调用方 MOVE 写参 → precall raise 的窗口内，无 GC 点），
+  // 按 top 截断会静默丢参（shrink 轮曾致 stress 全 suite "bases must be tuple"）。
+  // shrink 侧 [top, nsz) 恒 VAL_NONE（死区清写不变式）——整拷无碍
+  uint32_t keep = nsz < co->stacksize ? nsz : co->stacksize;
+  if (keep) memcpy(ns, co->stack, keep * sizeof(Value));
+  for (uint32_t i = keep; i < nsz; i++) ns[i] = VAL_NONE;  // P0：新暴露段 nil 填充
+  intptr_t delta = (intptr_t)(ns - co->stack);
+  for (CallInfo* c = &co->base_ci; c; c = c->next) {
+    if (c->func) c->func += delta;
+    if (c->base) c->base += delta;
+  }
+  Upvalue* seg = nullptr;
+  for (Upvalue** link = &vm.open_upvals; *link; ) {
+    Upvalue* u = *link;
+    if (!u->slot) { link = &u->next_open; continue; }  // 空防御（不变量下不可达）
+    if (u->slot >= co->stack && u->slot < co->stack + co->stacksize) {
+      *link = u->next_open;  // 摘下（段内序反转无妨——重插按地址独立定位）
+      u->next_open = seg;
+      seg = u;
+    } else {
+      link = &u->next_open;
+    }
+  }
+  for (Upvalue* u = seg; u; ) {
+    Upvalue* nxt = u->next_open;
+    u->slot += delta;
+    Upvalue** link = &vm.open_upvals;
+    while (*link && (*link)->slot > u->slot) link = &(*link)->next_open;
+    u->next_open = *link;
+    *link = u;
+    u = nxt;
+  }
+}
+
 static void stack_grow(VM& vm, Coroutine* co, uint32_t need) {
   if (need <= co->stacksize) return;
   if (need > PYL_MAX_STACK)
@@ -790,20 +831,11 @@ static void stack_grow(VM& vm, Coroutine* co, uint32_t need) {
   uint32_t nsz = co->stacksize;
   while (nsz < need) nsz *= 2;
   if (nsz > PYL_MAX_STACK) nsz = PYL_MAX_STACK;
-  Value* ns = (Value*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, nsz * sizeof(Value));
-  uint32_t used = co->stack_top < co->stacksize ? co->stack_top : co->stacksize;
-  if (used) memcpy(ns, co->stack, used * sizeof(Value));
-  for (uint32_t i = used; i < nsz; i++) ns[i] = VAL_NONE;  // P0：扩容段 nil 填充——未初始化内存禁入可抬升区
-  intptr_t delta = (intptr_t)(ns - co->stack);
-  for (CallInfo* c = &co->base_ci; c; c = c->next) {
-    if (c->func) c->func += delta;
-    if (c->base) c->base += delta;
-  }
-  for (Upvalue* u = vm.open_upvals; u; u = u->next_open) {
-    if (u->slot && u->slot < co->stack) break;  // 降序早退：本栈块之后的节点地址更低
-    if (u->slot && u->slot >= co->stack && u->slot < co->stack + co->stacksize)
-      u->slot += delta;
-  }
+  Value* ns = (Value*)pyl_realloc_checked(vm, nullptr, 0, nsz * sizeof(Value));
+#ifdef PYL_VM_TRACE
+  fprintf(stderr, "[stk] GROW co=%p %u->%u top=%u\n", (void*)co, co->stacksize, nsz, co->stack_top);
+#endif
+  stack_translate(vm, co, ns, nsz);
   vm.alloc_fn(vm.alloc_ud, co->stack, co->stacksize * sizeof(Value), 0);
   co->stack = ns;
   co->stacksize = nsz;
@@ -811,6 +843,30 @@ static void stack_grow(VM& vm, Coroutine* co, uint32_t need) {
 
 // pyl.h gc_pin 的扩容后端（stack_grow 对外薄封装）
 void stack_ensure(VM& vm, Coroutine* co, uint32_t need) { stack_grow(vm, co, need); }
+
+// Lua 5.4 luaD_shrinkstack 移植（⑤收官，2026-11-22）：GC 收尾按帧水位收缩栈内存。
+// inuse = max(stack_top, 活跃帧链 frame_top)；滞回 >3× 才缩到 2×（防抖，Lua 同
+// 参数）；下限 64（初栈规格）。截断段 [nsz, stacksize) 恒 VAL_NONE（dead_wm 不变式
+// 保证）——translate 的幂等 nil 填充无碍。调用点=GC 安全点内（gc_clear_dead_
+// stack_slices），native ABI 全下标/VM 循环 VM_BREAK 重取纪律使其与 grow 同安全级
+void stack_shrink_memory(VM& vm, Coroutine* co) {
+  uint32_t inuse = co->stack_top;
+  for (CallInfo* c = co->ci; c && c != &co->base_ci; c = c->prev)
+    if (c->frame_top > inuse) inuse = c->frame_top;
+  if (co->stacksize <= 64 || co->stacksize <= inuse * 3) return;
+  uint32_t nsz = inuse * 2;
+  if (nsz < 64) nsz = 64;
+  Value* ns = (Value*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, nsz * sizeof(Value));
+  if (!ns) return;  // 缩容失败无碍（原栈继续用；OOM 处理见 gc_alloc/emergency 路径）
+#ifdef PYL_VM_TRACE
+  fprintf(stderr, "[stk] SHRINK co=%p %u->%u top=%u\n", (void*)co, co->stacksize, nsz, co->stack_top);
+#endif
+  stack_translate(vm, co, ns, nsz);
+  vm.alloc_fn(vm.alloc_ud, co->stack, co->stacksize * sizeof(Value), 0);
+  co->stack = ns;
+  co->stacksize = nsz;
+  if (co->dead_wm > nsz) co->dead_wm = nsz;  // 清水位夹紧（截断段恒 NONE，不变式保持）
+}
 
 static CallInfo* ci_alloc(VM& vm) {
   if (vm.free_cis) {
@@ -850,6 +906,7 @@ static void close_upvals_from(VM& vm, Value* from) {
     Upvalue** link = &vm.open_upvals;
     while (*link) {
       Upvalue* u = *link;
+      if (!u->slot) { link = &u->next_open; continue; }  // 空防御（不变量下不可达）
       if (u->slot < from) break;  // 降序链尾部早退（2026-11-22）：后续 slot 全部更小
       if (u->slot >= lo && u->slot < hi) {
       u->closed = *u->slot;
@@ -905,6 +962,7 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
       //（默认值可引用更早的位置形参，JS/Ruby 同型）；旧 .plc 内联值直取
       if (v_is_ptr(dv) && v_ptr(dv)->tt == T_FUNCTION)
         dv = pyl_call(vm, dv, base, i);
+      base = co->stack + func_idx + 1;  // thunk 重入可 stack_grow 搬迁——重取后再写（REBASE 家族补）
       base[i] = dv;
     } else {
       // v0.11 修：必填检查延后到 kw 匹配之后——纯 kw 调用 f(x=8) 曾在此
@@ -929,6 +987,7 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
       Value dv = dpos < fn->kw_defaults->size ? fn->kw_defaults->items[dpos] : VAL_NONE;
       if (v_is_ptr(dv) && v_ptr(dv)->tt == T_FUNCTION)  // v0.11：调用期求值
         dv = pyl_call(vm, dv, base, params);  // 前缀 = 全部位置形参（已绑定）
+      base = co->stack + func_idx + 1;  // thunk 重入可 stack_grow 搬迁——重取后再写
       base[firstfree + j] = dv;
       dpos++;
     } else {
@@ -1648,6 +1707,7 @@ enter_loop:;
       }
       Value raw;
       int kind = pyl_lookup_attr(vm, obj, name, &raw);
+      REBASE();  // property/__getattr__ 重入可搬迁栈——后续 R 写回前重取（REBASE 家族补全）
       if (kind == 1) {
         Bound* b = (Bound*)gc_alloc(vm, T_BOUND, sizeof(Bound));
         b->self = obj;
@@ -1726,7 +1786,10 @@ enter_loop:;
     VM_CASE(GETTABLE) {
       chk_def(vm, R(i_b(inst)));
       chk_def(vm, R(i_c(inst)));
-      R(i_a(inst)) = pyl_getitem(vm, R(i_b(inst)), R(i_c(inst)));
+      uint32_t _a = i_a(inst);
+      Value _r = pyl_getitem(vm, base[i_b(inst)], base[i_c(inst)]);
+      REBASE();  // __getitem__ 重入可搬迁栈（grow/shrink）——写回前重取（REBASE 家族补全）
+      base[_a] = _r;
       VM_BREAK();
     }
     VM_CASE(SETTABLE) {
@@ -1738,7 +1801,10 @@ enter_loop:;
     VM_CASE(SELF) {
       chk_def(vm, R(i_b(inst)));
       R(i_a(inst) + 1) = R(i_b(inst));
-      R(i_a(inst)) = pyl_getattr(vm, R(i_b(inst)), (Str*)v_ptr(proto->k[i_c(inst)]));
+      uint32_t _a = i_a(inst);
+      Value _r = pyl_getattr(vm, base[i_b(inst)], (Str*)v_ptr(proto->k[i_c(inst)]));
+      REBASE();  // property/__getattr__ 重入可搬迁栈——写回前重取
+      base[_a] = _r;
       VM_BREAK();
     }
 
@@ -1992,6 +2058,7 @@ enter_loop:;
         pc = p->code;
         ci = vm.co->ci;  // SYNC 展开式（同 CALL_LIST）
         gc_check(vm);  // 安全点（原 CALL 尾同款）
+        base = vm.co->ci->base;  // gc_check 可经 drain 回调/缩容搬迁栈——裸 continue 前重取（REBASE 家族）
         continue;
       }
       // 生成器（建协程即返回）与构造/__call__/wrapper 等罕见形态：C 层完整调用
@@ -2089,17 +2156,23 @@ enter_loop:;
     VM_CASE(SHR) { uint32_t _a = i_a(inst); Value _r = i_k(inst) ? pyl_arith_inplace(vm, OP_SHR, base[i_b(inst)], base[i_c(inst)])
                               : pyl_arith(vm, OP_SHR, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
     VM_CASE(BNOT) { uint32_t _a = i_a(inst); Value _r = pyl_unary(vm, OP_BNOT, base[i_b(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
-    VM_CASE(NOT) R(i_a(inst)) = pyl_truthy(vm, R(i_b(inst))) ? VAL_FALSE : VAL_TRUE; VM_BREAK();
+    VM_CASE(NOT) { uint32_t _a = i_a(inst); bool _t = pyl_truthy(vm, base[i_b(inst)]); REBASE(); base[_a] = _t ? VAL_FALSE : VAL_TRUE; } VM_BREAK();
     VM_CASE(ISNONE) R(i_a(inst)) = R(i_b(inst)) == VAL_NONE ? VAL_TRUE : VAL_FALSE; VM_BREAK();
     VM_CASE(TRYGETFIELD) {  // ??. 全吞取属性：None/缺失 → None；其他异常照常上抛
       Str* name = (Str*)v_ptr(proto->k[i_c(inst)]);
       Value out;
-      R(i_a(inst)) = pyl_trygetattr(vm, R(i_b(inst)), name, &out) ? out : VAL_NONE;
+      uint32_t _a = i_a(inst);
+      bool _ok = pyl_trygetattr(vm, base[i_b(inst)], name, &out);
+      REBASE();
+      base[_a] = _ok ? out : VAL_NONE;
       VM_BREAK();
     }
     VM_CASE(TRYGETTABLE) {  // ??. 全吞取下标：缺键/越界/不可下标 → None
       Value out;
-      R(i_a(inst)) = pyl_trygetitem(vm, R(i_b(inst)), R(i_c(inst)), &out) ? out : VAL_NONE;
+      uint32_t _a = i_a(inst);
+      bool _ok = pyl_trygetitem(vm, base[i_b(inst)], base[i_c(inst)], &out);
+      REBASE();
+      base[_a] = _ok ? out : VAL_NONE;
       VM_BREAK();
     }
     VM_CASE(LEN) { uint32_t _a = i_a(inst); uint64_t _n = pyl_len(vm, base[i_b(inst)]); REBASE(); base[_a] = pyl_int(vm, (int64_t)_n); } VM_BREAK();
@@ -2152,7 +2225,10 @@ enter_loop:;
 
     VM_CASE(GETITER) {
       chk_def(vm, R(i_b(inst)));
-      R(i_a(inst)) = pyl_getiter(vm, R(i_b(inst)));
+      uint32_t _a = i_a(inst);
+      Value _r = pyl_getiter(vm, base[i_b(inst)]);
+      REBASE();  // __iter__ 重入可搬迁栈——写回前重取
+      base[_a] = _r;
       VM_BREAK();
     }
     VM_CASE(FORITER) {  // 编码约定：iABC {A=迭代器, B=取值寄存器}；后随一条 JMP exit
@@ -2160,8 +2236,10 @@ enter_loop:;
       // prof 空时一次可预测分支，纯 C++ 无 GC/无重入）
       if (vm.prof) prof_sample(vm);
       Value out;
+      uint32_t _b = i_b(inst);
       if (pyl_iternext(vm, R(i_a(inst)), &out)) {
-        R(i_b(inst)) = out;
+        REBASE();  // 实例 __next__ 重入可搬迁栈——写回前重取（shrink 轮实踩：值串位）
+        base[_b] = out;
         pc += 1;  // 有值：跳过随后的 JMP，进入循环体
       }
       VM_BREAK();  // 耗尽：落入下一条 JMP（exit）
@@ -2237,7 +2315,12 @@ Value pyl_call(VM& vm, Value f, Value* args, uint32_t nargs) {
 Value pyl_call_kw(VM& vm, Value f, Value* args, uint32_t nargs, Dict* kw) {
   Coroutine* co = vm.co;
   uint32_t top = co->stack_top;
+  // ⚠️-5 修复（2026-11-22 审计）：实参可别名本协程栈内区间（precall T_TYPE/
+  // TAILCALL 传 co->stack+fi+1）——grow 先行搬迁后 args 指旧块即悬挂读；随 delta 校正
+  Value* old_blk = (args && args >= co->stack && args + nargs <= co->stack + co->stacksize)
+                       ? co->stack : nullptr;
   stack_grow(vm, co, top + nargs + 2 + 64);
+  if (old_blk) args += (co->stack - old_blk);
   co->stack[top] = f;
   for (uint32_t i = 0; i < nargs; i++) co->stack[top + 1 + i] = args[i];
   stack_raise_top(co, top + 1 + nargs, top + 1 + nargs);  // P0：func+args 已全写——纯抬升

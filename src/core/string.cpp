@@ -118,7 +118,7 @@ void StrBuf::need(VM& vm, uint32_t n) {
   if (len + n <= cap) return;
   uint32_t nc = cap ? cap : 64;
   while (nc < len + n) nc *= 2;
-  p = (char*)vm.alloc_fn(vm.alloc_ud, p, cap, nc);
+  p = (char*)pyl_realloc_checked(vm, p, cap, nc);  // 失败旧块完好（realloc 语义）——此前覆写指针即丢缓冲
   cap = nc;
 }
 void StrBuf::put(VM& vm, const char* s, uint32_t n) {

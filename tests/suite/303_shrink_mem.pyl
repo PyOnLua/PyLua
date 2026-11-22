@@ -1,0 +1,68 @@
+# 303_shrink_mem — MemoryError 语义（emergency GC，2026-11-22）+ 栈搬迁回归面
+# MemoryError 为新 EXC_MEMORY（gc_alloc/pyl_realloc_checked 失败→全量回收→重试→
+# 仍败抛出；此前 fprintf+abort）。分配注入（PYLUA_ALLOC_FAIL_NTH）走验证矩阵不入
+# .out（环境依赖）。回归面 = 本轮栈搬迁相关修复：GETTABLE/SELF/FORITER 等 REBASE
+# 家族九处（脚本 __getitem__/__next__ 重入）、整块保留 translate、bind_args 重取。
+print(issubclass(MemoryError, Exception))
+
+# 常规大分配正常
+big = [0] * 10000
+print(len(big), big[0], big[-1])
+
+# 深递归（stack_grow 检查型分配路径；500 < CPython 默认限 1000，对拍恒真）
+def depth(n):
+    if n <= 0:
+        return 0
+    return 1 + depth(n - 1)
+print(depth(500))
+
+# 脚本 __getitem__ 重入（GETTABLE REBASE 回归面）
+class Box:
+    def __init__(self, v):
+        self.v = v
+    def __getitem__(self, i):
+        return self.v + i
+b = Box(10)
+print(b[1], b[2], b[30])
+
+# 实例 __next__ 迭代（FORITER REBASE 回归面——生成器小栈首次迭代即触发搬迁窗口）
+class Count3:
+    def __init__(self):
+        self.i = 0
+    def __iter__(self):
+        return self
+    def __next__(self):
+        if self.i >= 3:
+            raise StopIteration()
+        self.i += 1
+        return self.i
+print([x for x in Count3()])
+
+# 生成器内嵌套闭包 + 默认值 thunk（bind_args 重取/降序 upvalue 链回归面）
+def gen_chain(k, step=2):
+    def inner(i):
+        return i * step
+    total = 0
+    for i in range(k):
+        total += inner(i)
+    yield total
+    yield total + 1
+print([x for x in gen_chain(50)])
+print([x for x in gen_chain(5, step=3)])
+
+# 嵌套闭包 upvalue 链
+def outer():
+    a = 10
+    def mid():
+        b = a + 1
+        def inn():
+            return a + b
+        return inn()
+    return mid()
+print(outer())
+
+# MemoryError 可捕获（构造假 OOM 不引入 .out 环境依赖——仅断言类型可 raise/catch）
+try:
+    raise MemoryError('fake')
+except MemoryError as e:
+    print('caught', str(e))

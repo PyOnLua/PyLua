@@ -276,7 +276,7 @@ enum ExcKind : uint8_t {
   EXC_BASE = 0, EXC_EXCEPTION, EXC_TYPE, EXC_VALUE, EXC_NAME, EXC_ATTRIBUTE,
   EXC_KEY, EXC_INDEX, EXC_ZERODIV, EXC_OVERFLOW, EXC_ARITH, EXC_STOPITER,
   EXC_RUNTIME, EXC_ASSERT, EXC_IO, EXC_IMPORT,
-  EXC_LOOKUP, EXC_UNICODE_ENC, EXC_UNICODE_DEC, EXC_KIND_COUNT
+  EXC_LOOKUP, EXC_UNICODE_ENC, EXC_UNICODE_DEC, EXC_MEMORY, EXC_KIND_COUNT
 };
 
 // ============================================================
@@ -767,11 +767,19 @@ int pyl_run_suite(VM& vm, const char* dir, bool stress);
 // 约定：把对象挂到 stack_top 顶端槽位（嵌套调用自 top 起帧，互不冲突），
 // 用毕 unpin。异常 longjmp 穿越 pin 区时槽位残留仅致一帧多保留，自愈。
 void stack_ensure(VM& vm, Coroutine* co, uint32_t need);
+void stack_shrink_memory(VM& vm, Coroutine* co);
+void* pyl_realloc_checked(VM& vm, void* p, size_t oldsz, size_t newsz);  // 检查型 realloc：失败→emergency GC→重试→MemoryError  // Lua ⑤ luaD_shrinkstack：GC 收尾按帧水位缩栈（>3× 用量→2×）
 // 栈顶收缩：[new_top, old_top) 槽清 VAL_NONE。
 // 栈收缩=槽死亡契约：不清则帧间残留死值在后续深调用把 top 推回时落入根扫描区，
 // mark 已回收对象 → UAF 写（stress 必现、常规阈值下偶发——v0.9 T_LIST 悬挂真因）。
 inline void stack_shrink_top(Coroutine* co, uint32_t new_top) {
   uint32_t old = co->stack_top;
+#ifdef PYLUA_APICHECK
+  if (new_top > co->stacksize) {  // 栈协议 APICHECK（Lua -DLUA_USE_APICHECK 同型）
+    fprintf(stderr, "[apicheck] shrink_top 越界: %u > stacksize %u\n", new_top, co->stacksize);
+    abort();
+  }
+#endif
   if (new_top < old) {
     co->stack_top = new_top;
     for (uint32_t i = new_top; i < old; i++) co->stack[i] = VAL_NONE;
@@ -787,6 +795,13 @@ inline void stack_shrink_top(Coroutine* co, uint32_t new_top) {
 // 未写槽圈进活窗 → 根扫描标记旧帧残留 → 滞后 UAF（栈协议洞族，16:500 真身）
 inline void stack_raise_top(Coroutine* co, uint32_t new_top, uint32_t cleared_from) {
   if (new_top <= co->stack_top) return;
+#ifdef PYLUA_APICHECK
+  if (new_top > co->stacksize || cleared_from > new_top || co->dead_wm < co->stack_top) {
+    fprintf(stderr, "[apicheck] raise 契约违规: %u->%u cf=%u wm=%u size=%u\n",
+            co->stack_top, new_top, cleared_from, co->dead_wm, co->stacksize);
+    abort();
+  }
+#endif
   uint32_t from = cleared_from > co->stack_top ? cleared_from : co->stack_top;
   for (uint32_t i = from; i < new_top; i++) co->stack[i] = VAL_NONE;
   co->stack_top = new_top;
