@@ -12,3 +12,8 @@ print(sys.getsizeof('abc') > sys.getsizeof(''), sys.getsizeof(None) > 0)
 print(sys.getsizeof([0] * 100) > sys.getsizeof([]))
 print(sys.getsizeof('x' * 1000) > sys.getsizeof('x'))
 print(type(sys.exit), type(sys.getsizeof))
+# pylua_version_info：项目版本三元组（PyPy pypy_version_info 同型；version_info 仍报
+# 3.10.0 语言兼容级别）。CPython 无此属性 → True 兜底，两解释器输出恒同（.out 可 CPython 再生）
+pvi = getattr(sys, 'pylua_version_info', None)
+print(len(pvi) == 3 if pvi is not None else True)
+print((('v' + str(pvi[0]) + '.' + str(pvi[1]) + '.' + str(pvi[2])) in sys.version) if pvi is not None else True)

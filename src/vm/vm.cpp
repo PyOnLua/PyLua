@@ -2681,8 +2681,10 @@ int pyl_run_function(VM& vm, Value f) {
   return 1;
 }
 
-// 编译并构造模块顶层闭包（env 为模块全局字典）
-static Value make_module_fn(VM& vm, Proto* p, Dict* env) {
+// 编译并构造模块顶层闭包（env 为模块全局字典）——公共化（runtime.cpp 的
+// compile/eval/exec 内建同型复用；eval 族以"同一 Proto 换 env 重建"实现 code 对象
+// 的 env 无关性）
+Value pyl_make_module_fn(VM& vm, Proto* p, Dict* env) {
   Function* fn = (Function*)gc_alloc(vm, T_FUNCTION, sizeof(Function) + sizeof(Upvalue*));
   fn->p = p;
   fn->nupvals = 1;
@@ -2702,7 +2704,7 @@ Value pyl_call_string(VM& vm, const char* src, uint32_t len, const char* chunkna
   if (!p) pyl_error(vm, EXC_VALUE, "compilation failed: %s", chunkname ? chunkname : "<string>");
   Dict* env = pyl_new_dict(vm);
   dict_set(vm, env, v_ptrv(pyl_str_c(vm, "__name__")), v_ptrv(pyl_str_c(vm, "__main__")));
-  return pyl_call(vm, make_module_fn(vm, p, env), nullptr, 0);
+  return pyl_call(vm, pyl_make_module_fn(vm, p, env), nullptr, 0);
 }
 
 // 执行已编译 Proto（.plc 加载路径；env 为 NULL 时新建模块环境）
@@ -2711,7 +2713,7 @@ int pyl_run_proto(VM& vm, Proto* p, Dict* env) {
     env = pyl_new_dict(vm);
     dict_set(vm, env, v_ptrv(pyl_str_c(vm, "__name__")), v_ptrv(pyl_str_c(vm, "__main__")));
   }
-  return pyl_run_function(vm, make_module_fn(vm, p, env));
+  return pyl_run_function(vm, pyl_make_module_fn(vm, p, env));
 }
 
 // 受保护的顶层运行（traceback + 退出码）；env 版供 REPL 持久化全局
@@ -2721,7 +2723,7 @@ int pyl_run_source_env(VM& vm, const char* src, uint32_t len, const char* chunkn
   Value have;
   if (!dict_get(vm, env, v_ptrv(pyl_str_c(vm, "__name__")), &have))
     dict_set(vm, env, v_ptrv(pyl_str_c(vm, "__name__")), v_ptrv(pyl_str_c(vm, "__main__")));
-  return pyl_run_function(vm, make_module_fn(vm, p, env));
+  return pyl_run_function(vm, pyl_make_module_fn(vm, p, env));
 }
 
 // 受保护的顶层运行（traceback + 退出码）；返回 0 成功
@@ -2730,7 +2732,7 @@ int pyl_run_source(VM& vm, const char* src, uint32_t len, const char* chunkname)
   if (!p) return 2;
   Dict* env = pyl_new_dict(vm);
   dict_set(vm, env, v_ptrv(pyl_str_c(vm, "__name__")), v_ptrv(pyl_str_c(vm, "__main__")));
-  return pyl_run_function(vm, make_module_fn(vm, p, env));
+  return pyl_run_function(vm, pyl_make_module_fn(vm, p, env));
 }
 
 }  // namespace pyl

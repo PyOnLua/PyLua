@@ -1,0 +1,76 @@
+# 315_eval_exec — 动态执行族（2026-11-23）：compile / eval / exec。
+# .out 手冻（pylua >out 2>&1 再生）：语法错误诊断文本为方言格式（syn_diag →
+# errout，runner 单流捕获入比对流），CPython 不可生；触发段置文件最前，使
+# stderr 段先行=runner 程序序，.out 可精确再生。其余 stdout 段已逐字节对拍
+# CPython -X utf8（2026-11-23 人工 diff 零差）。编译失败异常只断言类型名；
+# 不用 locals 参数（本仓公开差异：Proto 无局部名表，eval/exec 只收 globals）。
+# ---- 语法错误（stderr 诊断段，方言格式）：先触发后打印，保 diag 段与 stdout 段
+# 各自连续——shell 2>&1 再生序 = runner 程序序 ----
+_e1 = 'no-exc'
+try:
+    eval('1 +')
+except SyntaxError:
+    _e1 = 'SyntaxError'
+except Exception as e:
+    _e1 = 'BAD ' + type(e).__name__
+_e2 = 'no-exc'
+try:
+    compile('1 +', '', 'exec')
+except SyntaxError:
+    _e2 = 'SyntaxError'
+print('syn', _e1)
+print('csyn', _e2)
+# ---- eval 基本面 ----
+print(eval('1+2'))
+print(eval('  "s" * 2  '))
+g = {'a': 10}
+print(eval('a + 1', g))
+b = 7
+print(eval('b * 2', globals()))
+print(eval('b * 3'))
+# ---- exec 基本面 ----
+c = compile('x = 40\ny = x + 2', '<m>', 'exec')
+exec(c)
+print(x, y)
+ns = {}
+exec('def f(v):\n    return v * 3\nr = f(4)', ns)
+print(ns['r'], 'f' in ns)
+print(exec('q = 1'))
+# ---- compile 产物 env 无关性：同一 Proto 换 env 复执行 ----
+ce = compile('total = n * n', '<t>', 'exec')
+e1, e2 = {}, {}
+e1['n'] = 3
+exec(ce, e1)
+e2['n'] = 5
+exec(ce, e2)
+print(e1['total'], e2['total'])
+cev = compile('n + 1', '<t>', 'eval')
+e1['n'] = 9
+print(eval(cev, e1))
+# ---- mode ----
+print(exec(compile('z = 5', '', 'single')))
+print(z)
+try:
+    compile('s', '', 'bogus')
+    print('BAD mode accepted')
+except ValueError:
+    print('mode ValueError ok')
+# ---- 异常传播 ----
+try:
+    eval('1 // 0')
+except ZeroDivisionError as e:
+    print('caught', e)
+try:
+    eval('undefined_name_zz')
+except NameError:
+    print('NameError ok')
+try:
+    eval('(lambda v: v)(9)')
+    print('lambda', eval('(lambda v: v + 1)(9)'))
+except SyntaxError:
+    print('BAD lambda')
+# ---- 嵌套与闭包 ----
+exec('def outer(k):\n    def inner():\n        return k\n    return inner', globals())
+print(outer(11)())
+print(eval("eval('2 ** 3')"))
+print(eval('len("abc")'))

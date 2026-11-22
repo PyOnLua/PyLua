@@ -443,6 +443,9 @@ struct VM {
   Dict* method_tables[PK_MAX];   // str/list/dict/tuple/range... 方法表
   Type* exc_types[EXC_KIND_COUNT];
   Type* frozenset_type;             // frozenset 的 Type 对象（与 set 同 PK_SET）
+  Type* object_type;                // object 根类（2026-11-23）：一切 Type 的公共尾——prim 类型
+                                   // mro 尾接 + n_create_class 零基类注入；isinstance(x, object)
+                                   // 自此对一切值成立（此前 NameError）
   FILE* out, *errout;
   FILE* in;                         // v0.12：sys.stdin 实流（null=真 stdin；file_stream 解析）
   void* aio_state;                  // 异步 socket 底座（core/aio.cpp pimpl；per-VM 懒建；vm_destroy 释放）
@@ -679,6 +682,8 @@ const char* pyl_type_name(VM& vm, Value v);                // 临时缓冲，立
 
 Value pyl_call(VM& vm, Value f, Value* args, uint32_t nargs);      // 通用调用（native/脚本）
 Value pyl_call_kw(VM& vm, Value f, Value* args, uint32_t nargs, Dict* kw);
+Value pyl_make_module_fn(VM& vm, Proto* p, Dict* env);  // 模块顶层闭包：proto 包 0 号 upvalue=env 的零参函数（eval/exec/REPL 同型）
+uint32_t pyl_utf8_get(const uint8_t* p, uint32_t* adv);  // 快解码码点（str 内部恒合法 UTF-8；codec.cpp）
 [[noreturn]] void pyl_throw(VM& vm, Value exc);
 [[noreturn]] void pyl_error(VM& vm, ExcKind kind, const char* fmt, ...) __attribute__((format(printf, 3, 4)));
 Value pyl_make_exc(VM& vm, ExcKind kind, const char* msg);

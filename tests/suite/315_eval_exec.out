@@ -1,0 +1,29 @@
+  File "<string>", line 1, col 12
+    return (1 +)
+               ^
+    SyntaxError: expected newline
+  File "", line 1
+    1 +
+    ^
+    SyntaxError: unexpected token
+syn SyntaxError
+csyn SyntaxError
+3
+ss
+11
+14
+21
+40 42
+12 True
+None
+9 25
+10
+None
+5
+mode ValueError ok
+caught integer division or modulo by zero
+NameError ok
+lambda 10
+11
+8
+3
