@@ -1,0 +1,99 @@
+# 302_wkd_del — WeakKeyDictionary（脚本层弱键表）+ 终结器时序（单 collect 即终结/嵌套级联）
+# WKD：键弱值强（值不保键）、访问时判死 + referent 死亡回调 drain 摘除（与 WVD 同粒度）；
+# 终结器：gc_full/gc_minor 末尾 drain（2026-11-22 对齐 CPython/Lua——单次 gc.collect()
+# 即执行本轮死者的 __del__；嵌套死者的 __del__ 逐轮发现——打印收敛态保持对拍恒真）
+import weakref
+import gc
+
+class K:
+    def __init__(self, tag):
+        self.tag = tag
+
+# 基本面：set/get/contains/len/keys/del/同键覆写/异对象不误配/缺省
+d = weakref.WeakKeyDictionary()
+k1 = K('a')
+k2 = K('b')
+k3 = K('a')
+d[k1] = 10
+d[k2] = 20
+print(len(d), d[k1], d[k2], k1 in d, k3 in d)
+d[k1] = 11
+print(d[k1], len(d))
+print(d.get(k2), d.get(k3, 'none'))
+try:
+    d[k3]
+    print('no')
+except KeyError:
+    print('ke')
+del d[k2]
+print(k2 in d, len(d))
+print([k.tag for k in d.keys()])
+
+# 弱键死亡清理（函数作用域 + 低寄存器搅动——weakref 测试纪律）
+def wkd_case():
+    d = weakref.WeakKeyDictionary()
+    a = K('x')
+    b = K('y')
+    d[a] = 1
+    d[b] = 2
+    alive = d[a] == 1 and d[b] == 2
+    del a
+    sum([0, 0, 0, 0, 0])
+    gc.collect()
+    n1 = len(d)
+    hit = d[b] == 2
+    del b
+    sum([0, 0, 0, 0, 0])
+    gc.collect()
+    return alive, n1, hit, len(d)
+print(wkd_case())
+
+# 值不保键：键对象唯一引用消失即回收（嵌套作用域制造死亡）
+def wkd_weak_key():
+    d = weakref.WeakKeyDictionary()
+    def make():
+        a = K('z')
+        d[a] = 'v'
+    make()
+    sum([0, 0, 0, 0, 0])
+    gc.collect()
+    return len(d)
+print(wkd_weak_key())
+
+# 终结器时序：单次 gc.collect() 即执行本轮死者的 __del__
+fin = []
+class F:
+    def __init__(self, i):
+        self.i = i
+    def __del__(self):
+        fin.append(self.i)
+def f_case():
+    f = F(7)
+    f = None
+    sum([0, 0, 0, 0, 0])
+    gc.collect()
+    return len(fin)
+print(f_case())
+
+# 嵌套 __del__ 级联：__del__ 内断链触发子对象死亡——逐轮发现至收敛
+log = []
+class N:
+    def __init__(self, tag):
+        self.tag = tag
+        self.child = None
+    def __del__(self):
+        log.append(self.tag)
+        if self.child is not None:
+            self.child = None
+def n_case():
+    inner = N('inner')
+    outer = N('outer')
+    outer.child = inner
+    inner = None
+    outer = None
+    sum([0, 0, 0, 0, 0])
+    gc.collect()
+    gc.collect()
+    gc.collect()
+    return sorted(log)
+print(n_case())

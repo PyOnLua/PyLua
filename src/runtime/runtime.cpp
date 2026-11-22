@@ -1432,6 +1432,11 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
 
 void vm_destroy(VM* vm) {
   if (!vm) return;
+  // 2026-11-22 关停补 drain（Lua lua_close callallpendingfinalizers 对齐）：已入队的
+  // __del__ 在 VM 尚完整时执行完（此前 gc_free_all 直接丢队列）。只 drain 已排队者——
+  // 不补跑周期分离新尸体（终结级联在关停期不做全量分离，保守面）；循环终止性：
+  // 入队仅经 gc_prepare_finalizers（周期内），drain 期 freeze 屏蔽一切周期
+  while (vm->gc.finals_n) gc_drain_finalizers(*vm);
   pyl_threads_note_vm_destroy(*vm);  // threads：清除指向本 VM 的等待登记（先于 aio 释放）
   pyl_aio_destroy(*vm);  // aio 底座（per-VM；登记过跨线程唤醒的保留句柄）
   free(vm->script_dir);  // import 查找根（spawn 子 VM 继承时 malloc）
