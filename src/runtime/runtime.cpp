@@ -39,9 +39,22 @@ namespace pyl {
   } \
 } while (0)
 
+// PYLUA_ALLOC_FAIL_NTH 故障注入（2026-11-22，测试专用）：进程内第 N 次分配返回
+// NULL 一次后自动关闭——emergency GC/MemoryError 路径的可验证性钩子（配 303 用例
+// 与 NTH 扫描矩阵）。静态进程级计数：多 VM 并发时计数交错（测试场景单 VM，可接受）
+static long g_alloc_fail_nth = -2;  // -2=未读环境 -1=关闭/已触发 >=1=剩余次数
 static void* default_alloc(void* ud, void* ptr, size_t osize, size_t nsize) {
   (void)ud; (void)osize;
-  if (nsize == 0) { free(ptr); return nullptr; }
+  if (nsize == 0) { free(ptr); return nullptr; }  // 释放不消耗计数
+  if (g_alloc_fail_nth == -2) {
+    const char* s = getenv("PYLUA_ALLOC_FAIL_NTH");
+    long v = (s && atol(s) > 0) ? atol(s) : -1;
+    g_alloc_fail_nth = v;
+  }
+  if (g_alloc_fail_nth > 0 && --g_alloc_fail_nth == 0) {
+    g_alloc_fail_nth = -1;  // 一次性触发后关闭（重试可成功→测 emergency 自愈路径）
+    return nullptr;
+  }
   return realloc(ptr, nsize);
 }
 

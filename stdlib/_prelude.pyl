@@ -64,6 +64,8 @@ class UnicodeDecodeError(UnicodeError):
     pass
 class ZeroDivisionError(ArithmeticError):
     pass
+class MemoryError(Exception):  # OOM（emergency GC 重试后仍败，2026-11-22；CPython 同）
+    pass
 class GeneratorExit(BaseException):
     pass
 class StopAsyncIteration(Exception):

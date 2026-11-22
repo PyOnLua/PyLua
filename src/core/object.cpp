@@ -105,7 +105,7 @@ List* pyl_new_list(VM& vm) {
 void list_push(VM& vm, List* l, Value v) {
   if (l->size == l->cap) {
     uint32_t nc = l->cap ? l->cap * 2 : 8;
-    l->items = (Value*)vm.alloc_fn(vm.alloc_ud, l->items, l->cap * sizeof(Value), nc * sizeof(Value));
+    l->items = (Value*)pyl_realloc_checked(vm, l->items, l->cap * sizeof(Value), nc * sizeof(Value));
     l->cap = nc;
   }
   l->items[l->size++] = v;
@@ -279,7 +279,7 @@ void bytearray_reserve(VM& vm, ByteArray* b, uint32_t need) {
   if (need <= b->cap) return;
   uint32_t nc = b->cap ? b->cap : 8;
   while (nc < need) nc *= 2;
-  b->data = (uint8_t*)vm.alloc_fn(vm.alloc_ud, b->data, b->cap, nc);
+  b->data = (uint8_t*)pyl_realloc_checked(vm, b->data, b->cap, nc);
   b->cap = nc;
 }
 
@@ -318,10 +318,10 @@ static int bytes_content_cmp(Value a, Value b) {
 constexpr uint32_t DICT_TOMB = 0xFFFFFFFF;  // 索引表墓碑
 
 static void dict_rehash(VM& vm, Dict* d, uint32_t new_ecap) {
-  Entry* ne = (Entry*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, new_ecap * sizeof(Entry));
+  Entry* ne = (Entry*)pyl_realloc_checked(vm, nullptr, 0, new_ecap * sizeof(Entry));
   uint32_t nicap = 8;
   while (nicap < new_ecap * 2) nicap <<= 1;
-  uint32_t* ni = (uint32_t*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, nicap * sizeof(uint32_t));
+  uint32_t* ni = (uint32_t*)pyl_realloc_checked(vm, nullptr, 0, nicap * sizeof(uint32_t));
   memset(ni, 0, nicap * sizeof(uint32_t));
   uint32_t n = 0;
   for (uint32_t i = 0; i < d->esize; i++) {
@@ -1547,7 +1547,7 @@ static void list_assign_slice(VM& vm, List* l, Slice* sl, Value val) {
     if (need > l->cap) {  // 扩容（与 list_push 同倍增策略）
       uint32_t nc = l->cap ? l->cap : 8;
       while (nc < need) nc *= 2;
-      l->items = (Value*)vm.alloc_fn(vm.alloc_ud, l->items, l->cap * sizeof(Value), nc * sizeof(Value));
+      l->items = (Value*)pyl_realloc_checked(vm, l->items, l->cap * sizeof(Value), nc * sizeof(Value));
       l->cap = nc;
     }
     if (keep_tail)  // 尾段左/右移到新位置

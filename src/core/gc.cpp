@@ -312,8 +312,7 @@ static void gc_clear_dead_stack_slices(VM& vm) {
     if (owner && (uint32_t)(s - owner->stack) >= owner->stack_top) {
       char tb[160];
       int tn = snprintf(tb, sizeof(tb),
-                        "[gc] DEAD-SLICE-CLEAR: open upvalue slot=%u >= top=%u — ABORT
-",
+                        "[gc] DEAD-SLICE-CLEAR: open upvalue slot=%u >= top=%u — ABORT\n",
                         (uint32_t)(s - owner->stack), owner->stack_top);
       if (tn > 0) _write(2, tb, (unsigned)tn);
       abort();
@@ -332,6 +331,49 @@ static void gc_clear_dead_stack_slices(VM& vm) {
     for (uint32_t i = c->stack_top; i < wm; i++) c->stack[i] = VAL_NONE;
     c->dead_wm = c->stack_top;
   }
+#ifdef PYLUA_APICHECK
+  {  // 栈协议 APICHECK：①清水位不变式 wm≥top；②死区抽查恒 NONE（步采样≤64 槽）；
+     // ③open upvalue 链全局降序（🔴1 回归网）；④活窗 tag 有效性（裸垃圾高 位必炸）
+    auto chk = [](const char* tag, Coroutine* c) {
+      if (c->dead_wm < c->stack_top) {
+        fprintf(stderr, "[apicheck] %s: dead_wm %u < top %u\n", tag, c->dead_wm, c->stack_top);
+        abort();
+      }
+      uint32_t step = (c->stacksize - c->dead_wm) / 64 + 1;
+      for (uint32_t i = c->dead_wm; i < c->stacksize; i += step)
+        if (c->stack[i] != VAL_NONE) {
+          fprintf(stderr, "[apicheck] %s: 死区槽 %u 非 NONE（wm 不变式破）\n", tag, i);
+          abort();
+        }
+      for (uint32_t i = 0; i < c->stack_top; i++) {
+        Value v = c->stack[i];
+        if (!v_is_double(v) && !v_is_tagged(v)) {
+          fprintf(stderr, "[apicheck] %s: 活窗槽 %u 非法 tag %llx\n", tag, i,
+                  (unsigned long long)v);
+          abort();
+        }
+      }
+    };
+    chk("main", &vm.main_co);
+    for (uint32_t k = 0; k < vm.gc.co_roots_n; k++) chk("co", (Coroutine*)vm.gc.co_roots[k]);
+    for (Upvalue* u = vm.open_upvals; u && u->next_open; u = u->next_open)
+      if (u->slot && u->next_open->slot && u->slot < u->next_open->slot) {
+        fprintf(stderr, "[apicheck] upvalue 链降序破：%p < %p\n", (void*)u->slot,
+                (void*)u->next_open->slot);
+        abort();
+      }
+  }
+#endif
+  // Lua ⑤（2026-11-22）：死区清写后按帧水位缩栈（>3× 用量→2×，滞回防抖）——
+  // 深递归退栈/生成器高水位滞留的栈内存就此归还；与 grow 同为安全点内搬迁
+  // Lua ⑤ luaD_shrinkstack 移植【2026-11-22 挂起待启用】：机制已就绪（stack_shrink_
+  // memory + translate 整块保留），但启用条件未满足——缩运行中协程=自搬脚下（C++
+  // 缓存 base/raw 指针族未收口：本轮实踩链=① translate 按 top 截断丢 top 之上
+  // "先写后抬"实参（"bases must be tuple" 全 suite 崩，已修=整块保留）；② 指令层
+  // REBASE 缺口 9 处实踩（值串位，已修）；③ 执行链生成器被缩→巨量垃圾 fi
+  // （GROW 128→131072）；④ asyncio/生成器交织域仍有一族持有者（Task._done 被
+  // None 化——待独立法证轮）。启用前置=REBASE/raw-pointer 全族收口 + ④定位；
+  // 届时放开此处调用（建议先限非执行链协程）
 }
 static void gc_trav_set(VM& vm, GCObject* o) { gc_mark_value(vm, v_ptrv(((Set*)o)->items)); }
 static void gc_trav_regex(VM& vm, GCObject* o) {
@@ -611,6 +653,7 @@ static void sweep_release(VM& vm, GCObject* o) {
           *ul = (*ul)->next_open;
           break;
         }
+        if (!(*ul)->slot) { ul = &(*ul)->next_open; continue; }  // 空防御
         if ((*ul)->slot < ((Upvalue*)o)->slot) break;
         ul = &(*ul)->next_open;
       }
@@ -797,6 +840,22 @@ void gc_full(VM& vm) {
 void gc_minor(VM& vm) {
   GC& g = vm.gc;
   if (g.freeze) return;
+#ifdef PYLUA_APICHECK
+  {  // 去龄事件制的枚举义务（APICHECK）：非执行链协程不得 OLD——挂起/新建协程
+     // 恒 SURVIVAL（sweep_young B3），OLD 挂起协程会被 minor 根扫描跳过（UAF 面）
+    for (uint32_t k = 0; k < g.co_roots_n; k++) {
+      Coroutine* c = (Coroutine*)g.co_roots[k];
+      bool on_chain = false;
+      for (Coroutine* x = vm.co; x; x = x->prev)
+        if (x == c) { on_chain = true; break; }
+      if (!on_chain && c->status != CO_DEAD && gc_is_old((GCObject*)c)) {
+        fprintf(stderr, "[apicheck] off-chain 协程 %p 状态 %u 为 OLD（去龄枚举破）\n",
+                (void*)c, (unsigned)c->status);
+        abort();
+      }
+    }
+  }
+#endif
   g.in_minor = 1;
   g.gray_n = 0;
   gc_mark_roots(vm, true);
@@ -1023,7 +1082,16 @@ void* gc_alloc(VM& vm, TypeTag tt, size_t size) {
   gc_ensure_registry();  // ③档：对象必经之路——首次分配前注册表就绪（进程一次，幂等）
   GC& g = vm.gc;
   GCObject* o = (GCObject*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, size);
-  if (!o) { fprintf(stderr, "pylua: out of memory\n"); abort(); }
+  if (!o) {
+    // Emergency GC（Lua gcstopem 模式，2026-11-22）：失败→全量回收→重试一次→
+    // 仍败抛 MemoryError（此前 fprintf+abort）。freeze=周期/回收中不嵌套；stress 档
+    // gc_check 已全量回收（重试无谓）——两档直抛。gc_full 零分配设计保证不递归
+    if (!g.freeze && !g.stress) {
+      gc_full(vm);
+      o = (GCObject*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, size);
+    }
+    if (!o) pyl_error(vm, EXC_MEMORY, "out of memory (%llu bytes)", (unsigned long long)size);
+  }
 #ifdef PYL_VM_TRACE
   {  // [实验 D] 地址复用：新对象落在哨兵集合的尸体地址上 → 摘除（防误报）
     extern uintptr_t pyl_dbg_dead_ptrs[512];
@@ -1045,6 +1113,21 @@ void* gc_alloc(VM& vm, TypeTag tt, size_t size) {
   g.total_bytes += size;
   g.young_bytes += size;
   return o;
+}
+
+// 检查型 realloc（2026-11-22，项2）：容器载荷热路径统一入口——失败→emergency GC→
+// 重试→仍败抛 MemoryError。realloc 语义保证失败时旧块完好（调用方状态不损）；
+// 此前五处热路径（list/dict×2/bytearray/StrBuf）直接覆写指针=失败即丢旧缓冲+崩
+void* pyl_realloc_checked(VM& vm, void* p, size_t oldsz, size_t newsz) {
+  void* q = vm.alloc_fn(vm.alloc_ud, p, oldsz, newsz);
+  if (!q) {
+    if (!vm.gc.freeze && !vm.gc.stress) {
+      gc_full(vm);
+      q = vm.alloc_fn(vm.alloc_ud, p, oldsz, newsz);
+    }
+    if (!q) pyl_error(vm, EXC_MEMORY, "out of memory (%llu bytes)", (unsigned long long)newsz);
+  }
+  return q;
 }
 
 void gc_free_all(VM& vm) {
@@ -1153,10 +1236,12 @@ static void gc_free_coroutine(VM& vm, GCObject* o) {
       Upvalue** link = &vm.open_upvals;
       while (*link) {
         Upvalue* u = *link;
+        if (!u->slot) { link = &u->next_open; continue; }  // 空防御（不变量下不可达）
         if (u->slot < lo) break;  // 降序链尾部早退（2026-11-22）
-        if (u->slot && u->slot >= lo && u->slot < hi) {
+        if (u->slot >= lo && u->slot < hi) {
           u->closed = *u->slot;
           u->slot = &u->closed;
+          // [隔离4] gc_barrier 撤除（sweep 期标记语义待议）
           *link = u->next_open;
         } else {
           link = &u->next_open;
