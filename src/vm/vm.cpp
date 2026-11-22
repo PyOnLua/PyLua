@@ -800,6 +800,7 @@ static void stack_grow(VM& vm, Coroutine* co, uint32_t need) {
     if (c->base) c->base += delta;
   }
   for (Upvalue* u = vm.open_upvals; u; u = u->next_open) {
+    if (u->slot && u->slot < co->stack) break;  // 降序早退：本栈块之后的节点地址更低
     if (u->slot && u->slot >= co->stack && u->slot < co->stack + co->stacksize)
       u->slot += delta;
   }
@@ -824,14 +825,19 @@ static void ci_free(VM& vm, CallInfo* ci) {
   vm.free_cis = ci;
 }
 
+// open upvalue 查找/创建（2026-11-22 降序链）：链按 slot 指针降序维护（Lua 每线程
+// 降序 openupval 链同型；本仓为全局单链——跨协程 slot 地址交错只影响前缀跳过，
+// 不破坏降序全序性）。查找尾部早退（旧实现 O(n) 全扫，闭包密集路径每次 CLOSURE
+// 全链走）；创建就地插入保序。slot 全局唯一不变量保持
 static Upvalue* find_open_upval(VM& vm, Value* slot) {
-  for (Upvalue* u = vm.open_upvals; u; u = u->next_open)
-    if (u->slot == slot) return u;
+  Upvalue** link = &vm.open_upvals;
+  while (*link && (*link)->slot > slot) link = &(*link)->next_open;
+  if (*link && (*link)->slot == slot) return *link;
   Upvalue* u = (Upvalue*)gc_alloc(vm, T_UPVAL, sizeof(Upvalue));
   u->slot = slot;
   u->closed = VAL_NONE;
-  u->next_open = vm.open_upvals;
-  vm.open_upvals = u;
+  u->next_open = *link;
+  *link = u;
   return u;
 }
 
@@ -841,10 +847,11 @@ static void close_upvals_from(VM& vm, Value* from) {
   Coroutine* co = vm.co;
   Value* lo = co->stack;
   Value* hi = co->stack + co->stacksize;
-  Upvalue** link = &vm.open_upvals;
-  while (*link) {
-    Upvalue* u = *link;
-    if (u->slot >= from && u->slot >= lo && u->slot < hi) {
+    Upvalue** link = &vm.open_upvals;
+    while (*link) {
+      Upvalue* u = *link;
+      if (u->slot < from) break;  // 降序链尾部早退（2026-11-22）：后续 slot 全部更小
+      if (u->slot >= lo && u->slot < hi) {
       u->closed = *u->slot;
       u->slot = &u->closed;
       gc_barrier(vm, (GCObject*)u, u->closed);

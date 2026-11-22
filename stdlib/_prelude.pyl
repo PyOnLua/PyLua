@@ -137,3 +137,69 @@ class _WVD:
                 yield k
 weakref.WeakValueDictionary = _WVD
 del _WVD
+# WeakKeyDictionary（弱键表，2026-11-22）：键弱、值强——值不保键。键须可哈希
+#（CPython 同）。清理粒度与 WVD 同档：访问时判死 + referent 死亡回调 drain 时摘除
+#（非 native ephemeron 即时回收）。_WKRef 包装必要性：WeakRef 值自身 identity-
+# hash/eq，不能按 referent 语义作 dict 键；hash 建构时缓存（跨死亡稳定，dict 桶位
+# 不漂移——回调摘除靠它命中），__eq__ 任一侧死即 False（死亡窗口不误配；回调侧
+# 经 is-identity 捷径命中自身条目）。
+class _WKRef:
+    def __init__(self, k):
+        self._h = hash(k)
+        self._r = None
+    def __hash__(self):
+        return self._h
+    def __eq__(self, other):
+        if self is other:
+            return True
+        if not hasattr(other, '_r'):
+            return False
+        a = self._r() if self._r is not None else None
+        b = other._r() if other._r is not None else None
+        return a is not None and a is b
+class _WKD:
+    _R = _WKRef  # 类属性绑定（类体执行期求值）：尾 del _WKRef 后方法经 self._R 取类——
+                 # 默认参绑定不可用（v0.11 语义：默认值调用期求值 thunk，仍走全局名查找）
+    def __init__(self):
+        self._data = {}
+    def _wrap(self, k):  # 存储侧：带死亡回调
+        w = self._R(k)
+        def _dead(ref, w=w):
+            if w in self._data:  # is-identity 捷径 + 缓存 hash 命中；已删/覆写不误伤
+                del self._data[w]
+        w._r = weakref.ref(k, _dead)
+        return w
+    def _probe(self, k):  # 查询侧：无回调临时 wrapper（即弃，每查询一个弱引用对象）
+        w = self._R(k)
+        w._r = weakref.ref(k)
+        return w
+    def __setitem__(self, k, v):
+        self._data[self._wrap(k)] = v  # 覆写：dict 相等键只更新值、保留原键 wrapper
+    def __getitem__(self, k):
+        p = self._probe(k)
+        if p not in self._data:
+            raise KeyError(k)
+        return self._data[p]
+    def get(self, k, d=None):
+        p = self._probe(k)
+        if p not in self._data:
+            return d
+        return self._data[p]
+    def __contains__(self, k):
+        return self._probe(k) in self._data
+    def __delitem__(self, k):
+        del self._data[self._probe(k)]
+    def __len__(self):
+        n = 0
+        for w in list(self._data.keys()):
+            if w._r() is not None:
+                n = n + 1
+        return n
+    def keys(self):
+        for w in list(self._data.keys()):
+            o = w._r()
+            if o is not None:
+                yield o
+weakref.WeakKeyDictionary = _WKD
+del _WKRef
+del _WKD

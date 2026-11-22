@@ -603,15 +603,17 @@ static void sweep_release(VM& vm, GCObject* o) {
 #endif
       if (o->tt == T_STR && (o->marked & GC_INTERNED)) strtab_remove(vm, (Str*)o);
       if (o->tt == T_UPVAL) {
-        // 开放 upvalue 链摘除（防 find_open_upval 走到悬空节点造成错误共享）
-        Upvalue** ul = &vm.open_upvals;
-        while (*ul) {
-          if (*ul == (Upvalue*)o) {
-            *ul = (*ul)->next_open;
-            break;
-          }
-          ul = &(*ul)->next_open;
+      // 开放 upvalue 链摘除（防 find_open_upval 走到悬空节点造成错误共享）。
+      // 降序链早退（2026-11-22）：节点 slot 低于死者 slot 即已过位（slot 唯一）
+      Upvalue** ul = &vm.open_upvals;
+      while (*ul) {
+        if (*ul == (Upvalue*)o) {
+          *ul = (*ul)->next_open;
+          break;
         }
+        if ((*ul)->slot < ((Upvalue*)o)->slot) break;
+        ul = &(*ul)->next_open;
+      }
       }
   if (o->tt == T_COROUTINE) {  // P1-4：协程根链摘除（swap-remove；协程量级小）
     GC& g = vm.gc;
@@ -782,6 +784,12 @@ void gc_full(VM& vm) {
   major_start(vm);
   propagate_all(vm, false);
   major_atomic(vm);  // 根重扫 + 掏灰 + 整程清扫 + 收尾（一步到位）
+  // 2026-11-22 终结器时序对齐（Lua GCScallfin 同位）：周期末尾 drain 本轮新分离的
+  // weak 回调与 __del__——单次 gc.collect() 即执行本轮死者的终结器（此前 lag 一轮：
+  // 入口只 drain 旧队，测试被迫 gc.collect()×2）。drain 序 = 入口序（weak 前、
+  // __del__ 后，CPython 同口径）；freeze 守卫在 drain 内部
+  gc_drain_weak_callbacks(vm);
+  gc_drain_finalizers(vm);
 }
 
 // 分代 minor（STW）：只回收幼年代。白位协议下无需清色——PAUSE 态全堆当前白，
@@ -824,6 +832,10 @@ void gc_minor(VM& vm) {
   g.young_bytes = 0;
   g.young_seen = 0;
   g.minor_count++;
+  // 2026-11-22 终结器时序对齐（与 gc_full 末尾同位）：minor 分离的 weak 回调/__del__
+  // 即刻 drain（此前等下一 gc_check 入口）；drain 序与入口一致（weak 前、__del__ 后）
+  gc_drain_weak_callbacks(vm);
+  gc_drain_finalizers(vm);
 }
 
 void gc_check(VM& vm) {
@@ -1135,21 +1147,22 @@ static void gc_free_coroutine(VM& vm, GCObject* o) {
   Coroutine* co = (Coroutine*)o;
   // 先关闭指向本协程栈的所有 open upvalue：栈即将释放，若闭包仍存活
   // （Upvalue 对象被引用），其 slot 会变成悬挂指针——后续 GC 遍历即 UAF
-  if (co->stack) {
-    Value* lo = co->stack;
-    Value* hi = co->stack + co->stacksize;
-    Upvalue** link = &vm.open_upvals;
-    while (*link) {
-      Upvalue* u = *link;
-      if (u->slot && u->slot >= lo && u->slot < hi) {
-        u->closed = *u->slot;
-        u->slot = &u->closed;
-        *link = u->next_open;
-      } else {
-        link = &u->next_open;
+    if (co->stack) {
+      Value* lo = co->stack;
+      Value* hi = co->stack + co->stacksize;
+      Upvalue** link = &vm.open_upvals;
+      while (*link) {
+        Upvalue* u = *link;
+        if (u->slot < lo) break;  // 降序链尾部早退（2026-11-22）
+        if (u->slot && u->slot >= lo && u->slot < hi) {
+          u->closed = *u->slot;
+          u->slot = &u->closed;
+          *link = u->next_open;
+        } else {
+          link = &u->next_open;
+        }
       }
     }
-  }
   gc_pf_free(vm, co->stack, o);
   // gen_args 是 GC 托管 List——由 sweep 统一回收，此处手 free 即越权双重释放
   //（v0.11 ①档移除存量隐患；曾靠"首启置 null"的生命周期巧合遮蔽）
