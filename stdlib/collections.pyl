@@ -132,3 +132,11 @@ def namedtuple(name, fields):
     ns = {'__init__': __init__, '__repr__': __repr__, '__eq__': __eq__, '__hash__': __hash__,
           '_fields': tuple(fl), '_asdict': _asdict}
     return __create_class__(name, (), ns)
+
+# [临时触发器——poison×294 家族复现] 编译期分配形状触发：__delitem__ 内
+# del 下标-下标 形态（类不执行，仅靠编译期分配计数移位开窗）
+class _T:
+    def __init__(self):
+        self._m = [[1, 2], [3]]
+    def __delitem__(self, k):
+        del self._m[0][k]
