@@ -622,31 +622,56 @@ DictView* pyl_new_dictview(VM& vm, Dict* d, uint8_t kind);  // 0 keys/1 values/2
 Set*    pyl_dictview_as_set(VM& vm, DictView* v);           // keys/items 物化（调用方挂根）
 
 uint64_t pyl_hash(VM& vm, Value v);
+// ============ B 轨写回（2026-11-23）：重入调用族的结果写回收进被调函数 ============
+// 背景：元方法/property/__iter__ 等用户代码重入可触发 stack_grow 搬栈——调用方的
+// 缓存 base（解释器循环唯一内部指针）跨调用即陈旧。此前靠 32 处散装 REBASE()
+// 重取。B 轨改造：**同名 dst 尾参重载**（不加新函数名），算毕在重载内经恒稳
+// ci 的 base 写回（CallInfo 节点 malloc 独立恒稳，其 base 字段由 stack_translate
+// 平移维护——Lua luaT_callTMres savestack/restorestack 同型；重载体单点写回=
+// 天然覆盖函数内一切重入窗口，核心体零改动）。OP 体退化为无指针一行式；新增
+// 重入型 OP 的被调函数必须提供 dst 重载。非 VM 调用方用原签名零改动。
+#define PYL_NO_SLOT 0xFFFFFFFFu
+#define PYL_WB(vm, dst, val) \
+  do { if ((dst) != PYL_NO_SLOT) (vm).co->ci->base[dst] = (val); } while (0)
 bool     pyl_eq(VM& vm, Value a, Value b);      // Python ==
 bool     pyl_ne(VM& vm, Value a, Value b);      // Python !=（__ne__ 优先，回落 !pyl_eq）
+bool     pyl_eq(VM& vm, Value a, Value b, uint32_t dst);          // B 轨：结果写 ci->base[dst]
+bool     pyl_ne(VM& vm, Value a, Value b, uint32_t dst);
+// cmpop（dst 重载的 bool 映射，Lua luaT_order 同型收编）：0=ISLT(c<0) 1=ISLE
+//（c<=0&&c!=2）2=ISGT（c>0&&c!=2）3=ISGE（c>=0&&c!=2）；c==2=NaN 无序一律 False
 int      pyl_cmp(VM& vm, Value a, Value b);     // -1/0/1，不可比较时 throw
+int      pyl_cmp(VM& vm, Value a, Value b, uint32_t dst, uint8_t cmpop);  // B 轨
 PrimKind pyl_prim_kind(VM& vm, Value v);
 Value    type_find_attr(VM& vm, Type* t, Str* name);   // mro 顺序类属性查找，未命中 VAL_UNDEF
-int      pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw);  // IC 消费：1=方法 2=值 3=慢路径
+int      pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw);  // IC 消费：1=方法 2=值 3=慢路径（自身不重入）
 int      pyl_pcall(VM& vm, Value f, Value* args, uint32_t nargs, Value* out);  // 0 ok / 1 err(out=exc)
 bool     exc_is(VM& vm, Value exc, ExcKind kind);       // 异常实例是否属于该内建类别
 bool     pyl_contains(VM& vm, Value item, Value container);  // item in container
+bool     pyl_contains(VM& vm, Value item, Value container, uint32_t dst);  // B 轨
 bool     pyl_truthy(VM& vm, Value v);
+bool     pyl_truthy(VM& vm, Value v, uint32_t dst, bool invert);  // B 轨（NOT：invert=true 写反转布尔）
 uint64_t pyl_len(VM& vm, Value v);
+uint64_t pyl_len(VM& vm, Value v, uint32_t dst);  // B 轨：写 pyl_int(len)
 
 Value pyl_getattr(VM& vm, Value obj, Str* name);          // 含方法绑定/property
+Value pyl_getattr(VM& vm, Value obj, Str* name, uint32_t dst);  // B 轨
 // 全吞读取（??. / getattr 三参）：命中返回 true 并写 *out；
 // "缺失"（AttributeError / KeyError / IndexError / 不可下标）返回 false；
 // __getattr__/__getitem__/property 内抛的**其他**异常照常上抛（窗口只在查找步）
 bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out);
 bool pyl_trygetitem(VM& vm, Value obj, Value key, Value* out);
+bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out, uint32_t dst);  // B 轨：ok?out:None
+bool pyl_trygetitem(VM& vm, Value obj, Value key, Value* out, uint32_t dst);
 void  pyl_setattr(VM& vm, Value obj, Str* name, Value v);
 Value pyl_getitem(VM& vm, Value obj, Value key);
+Value pyl_getitem(VM& vm, Value obj, Value key, uint32_t dst);  // B 轨
 void  pyl_setitem(VM& vm, Value obj, Value key, Value v);
 void  pyl_delitem(VM& vm, Value obj, Value key);
 
 Value pyl_getiter(VM& vm, Value v);                        // 迭代器/可迭代对象
 bool  pyl_iternext(VM& vm, Value iter, Value* out);        // false=耗尽；实例 __next__ 经此调用
+Value pyl_getiter(VM& vm, Value v, uint32_t dst);          // B 轨
+bool  pyl_iternext(VM& vm, Value iter, Value* out, uint32_t dst);  // B 轨：命中写 out
 
 Str*  pyl_repr(VM& vm, Value v);
 Str*  pyl_strvalue(VM& vm, Value v);                       // str()
@@ -662,6 +687,9 @@ Coroutine* pyl_new_coroutine(VM& vm, Value func, List* args);
 Value pyl_arith(VM& vm, Op op, Value a, Value b);
 Value pyl_arith_inplace(VM& vm, Op op, Value a, Value b);  // v0.12 #2：k=1 原位（内建容器原位 + __iXxx__ 优先，miss 回落 pyl_arith）
 Value pyl_unary(VM& vm, Op op, Value a);
+Value pyl_arith(VM& vm, Op op, Value a, Value b, uint32_t dst);        // B 轨：算毕写回 ci->base[dst]
+Value pyl_arith_inplace(VM& vm, Op op, Value a, Value b, uint32_t dst);
+Value pyl_unary(VM& vm, Op op, Value a, uint32_t dst);
 int   pyl_run_function(VM& vm, Value f);          // 0 ok / 1 未捕获（已打印 traceback）
 
 Module* pyl_import_module(VM& vm, Str* name);

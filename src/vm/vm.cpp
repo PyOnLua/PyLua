@@ -870,6 +870,25 @@ Value pyl_unary(VM& vm, Op op, Value a) {
   pyl_error(vm, EXC_TYPE, "bad operand type for unary operator");
 }
 
+// ============ B 轨 dst 重载（2026-11-23，pyl.h 注）：算毕经恒稳 ci 写回 ============
+// 单点写回在函数完全返回之后——核心体内一切重入窗口（元方法/gc_pin/构造）天然
+// 覆盖；VM 循环 OP 体据此退化为无指针一行式（REBASE 纪律点退役）
+Value pyl_arith(VM& vm, Op op, Value a, Value b, uint32_t dst) {
+  Value r = pyl_arith(vm, op, a, b);
+  PYL_WB(vm, dst, r);
+  return r;
+}
+Value pyl_arith_inplace(VM& vm, Op op, Value a, Value b, uint32_t dst) {
+  Value r = pyl_arith_inplace(vm, op, a, b);
+  PYL_WB(vm, dst, r);
+  return r;
+}
+Value pyl_unary(VM& vm, Op op, Value a, uint32_t dst) {
+  Value r = pyl_unary(vm, op, a);
+  PYL_WB(vm, dst, r);
+  return r;
+}
+
 // ============================================================
 // 栈与调用帧
 // ============================================================
@@ -1019,7 +1038,9 @@ static int push_pyframe(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs,
 static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, Dict* kw) {
   Coroutine* co = vm.co;
   Proto* p = fn->p;
-  Value* base = co->stack + func_idx + 1;
+  // B 轨（2026-11-23）：全下标访问（fb=帧基下标）——thunk 重入 stack_grow 搬栈免疫，
+  // 原局部 Value* base 与两处手工重取退役
+  const uint32_t fb = func_idx + 1;
   uint32_t params = p->numparams;
 
   if (nargs > params && !p->is_vararg)
@@ -1031,19 +1052,18 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
   // 快路径：实参恰等于位置形参，无默认/可变/仅关键字——实参已在槽位，零拷贝
   if (nargs == params && !p->is_vararg && !p->has_kwargs && p->nkwonly == 0 &&
       (!fn->defaults || fn->defaults->size == 0)) {
-    Value* base0 = co->stack + func_idx + 1;
-    for (uint32_t i = params; i < p->maxstack; i++) base0[i] = VAL_UNDEF;
+    for (uint32_t i = params; i < p->maxstack; i++) co->stack[fb + i] = VAL_UNDEF;
     return;
   }
   uint32_t firstfree;
   if (p->is_vararg) {
     uint32_t extra = nargs > params ? nargs - params : 0;
     Tuple* t = pyl_new_tuple(vm, co->stack + func_idx + 1 + params, extra);
-    for (uint32_t i = 0; i < np; i++) base[i] = co->stack[func_idx + 1 + i];
-    base[params] = v_ptrv(t);
+    for (uint32_t i = 0; i < np; i++) co->stack[fb + i] = co->stack[func_idx + 1 + i];
+    co->stack[fb + params] = v_ptrv(t);
     firstfree = params + 1;
   } else {
-    for (uint32_t i = 0; i < np; i++) base[i] = co->stack[func_idx + 1 + i];
+    for (uint32_t i = 0; i < np; i++) co->stack[fb + i] = co->stack[func_idx + 1 + i];
     firstfree = params;
   }
   uint32_t ndef = fn->defaults ? fn->defaults->size : 0;
@@ -1053,17 +1073,16 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
       // v0.11 语义：默认值每次调用时求值——thunk 形参 = base[0..i) 前缀
       //（默认值可引用更早的位置形参，JS/Ruby 同型）；旧 .plc 内联值直取
       if (v_is_ptr(dv) && v_ptr(dv)->tt == T_FUNCTION)
-        dv = pyl_call(vm, dv, base, i);
-      base = co->stack + func_idx + 1;  // thunk 重入可 stack_grow 搬迁——重取后再写（REBASE 家族补）
-      base[i] = dv;
+        dv = pyl_call(vm, dv, co->stack + fb, i);  // 别名实参：pyl_call_kw delta 校正承接
+      co->stack[fb + i] = dv;  // B 轨：下标写，thunk 重入免疫
     } else {
       // v0.11 修：必填检查延后到 kw 匹配之后——纯 kw 调用 f(x=8) 曾在此
       // 误报 missing 'x'（kw 里明明有；普通/生成器函数同路径，存量）
-      base[i] = VAL_UNDEF;  // 必填哨兵（VAL_NONE 是合法默认值 None）
+      co->stack[fb + i] = VAL_UNDEF;  // 必填哨兵（VAL_NONE 是合法默认值 None）
     }
   }
   if (p->has_kwargs) {
-    base[firstfree] = v_ptrv(pyl_new_dict(vm));
+    co->stack[fb + firstfree] = v_ptrv(pyl_new_dict(vm));
     firstfree++;
   }
   // 仅关键字形参：kw_defaults = [位掩码, 默认值…]（位 j=第 j 个形参有默认；VAL_UNDEF=必填待填）
@@ -1078,12 +1097,11 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
     if ((kwmask >> j) & 1u) {
       Value dv = dpos < fn->kw_defaults->size ? fn->kw_defaults->items[dpos] : VAL_NONE;
       if (v_is_ptr(dv) && v_ptr(dv)->tt == T_FUNCTION)  // v0.11：调用期求值
-        dv = pyl_call(vm, dv, base, params);  // 前缀 = 全部位置形参（已绑定）
-      base = co->stack + func_idx + 1;  // thunk 重入可 stack_grow 搬迁——重取后再写
-      base[firstfree + j] = dv;
+        dv = pyl_call(vm, dv, co->stack + fb, params);  // 前缀 = 全部位置形参（已绑定）
+      co->stack[fb + firstfree + j] = dv;  // B 轨：下标写
       dpos++;
     } else {
-      base[firstfree + j] = VAL_UNDEF;  // 必填：由下方匹配/校验填充
+      co->stack[fb + firstfree + j] = VAL_UNDEF;  // 必填：由下方匹配/校验填充
     }
   }
   if (kw && kw->elive) {
@@ -1097,7 +1115,7 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
       if (p->param_names) {
         for (uint32_t j = 0; j < params && j < p->nparam_names; j++) {
           if (p->param_names[j] == name || str_eq(p->param_names[j], name)) {
-            base[j] = vv;
+            co->stack[fb + j] = vv;
             matched = true;
             break;
           }
@@ -1106,7 +1124,7 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
       if (!matched && p->kwonly_names) {
         for (uint32_t j = 0; j < nkw && j < p->nkwonly; j++) {
           if (p->kwonly_names[j] == name || str_eq(p->kwonly_names[j], name)) {
-            base[firstfree + j] = vv;
+            co->stack[fb + firstfree + j] = vv;
             matched = true;
             break;
           }
@@ -1114,7 +1132,7 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
       }
       if (!matched) {
         if (p->has_kwargs) {
-          dict_set(vm, (Dict*)v_ptr(base[params + (p->is_vararg ? 1 : 0)]), kk, vv);
+          dict_set(vm, (Dict*)v_ptr(co->stack[fb + params + (p->is_vararg ? 1 : 0)]), kk, vv);
         } else {
           pyl_error(vm, EXC_TYPE, "%s() got an unexpected keyword argument '%s'",
                     p->name ? p->name->data : "<function>", name->data);
@@ -1124,7 +1142,7 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
   }
   // 位置形参必填复查（kw 匹配之后——纯 kw 调用的 x 等在此已填；哨兵 VAL_UNDEF）
   for (uint32_t i = 0; i < params; i++) {
-    if (base[i] == VAL_UNDEF) {
+    if (co->stack[fb + i] == VAL_UNDEF) {
       const char* pname = "?";
       if (p->param_names && i < p->nparam_names && p->param_names[i]) pname = p->param_names[i]->data;
       pyl_error(vm, EXC_TYPE, "%s() missing required positional argument: '%s'",
@@ -1132,14 +1150,14 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
     }
   }
   for (uint32_t j = 0; j < nkw; j++) {
-    if (base[firstfree + j] == VAL_UNDEF) {  // 必填哨兵 = VAL_UNDEF（VAL_NONE 是合法默认值 None）
+    if (co->stack[fb + firstfree + j] == VAL_UNDEF) {  // 必填哨兵 = VAL_UNDEF（VAL_NONE 是合法默认值 None）
       const char* kname = "?";
       if (p->kwonly_names && j < p->nkwonly && p->kwonly_names[j]) kname = p->kwonly_names[j]->data;
       pyl_error(vm, EXC_TYPE, "%s() missing required keyword-only argument: '%s'",
                 p->name ? p->name->data : "<function>", kname);
     }
   }
-  for (uint32_t i = firstfree + nkw; i < p->maxstack; i++) base[i] = VAL_UNDEF;
+  for (uint32_t i = firstfree + nkw; i < p->maxstack; i++) co->stack[fb + i] = VAL_UNDEF;
 }
 
 static int push_pyframe(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, Dict* kw) {
@@ -1657,6 +1675,14 @@ enter_loop:;
 // 触发场景：生成器小栈（pyl_resume 首恢复仅 n+2+64 槽）内 `p / 'x'` 走
 // __truediv__ 深链扩栈，结果写往旧缓冲静默丢（R(A) 保持旧值）。CI 节点 malloc
 // 独立分配（ci_alloc），指针恒稳——只需重取 base。
+//
+// 【B 轨 2026-11-23】上述"调用后重取再写回"已结构化收进被调函数：重入调用族
+//（arith/unary/cmp/eq/ne/len/contains/truthy/getattr/getitem/tryget/iter/next）
+// 提供 dst 尾参同名重载（pyl.h 注），算毕经恒稳 ci 的 base 写回——OP 体退化为
+// 无指针一行式，散装 REBASE 纪律点从 32 处退役至本宏仅存个位数残留（yield/
+// gc_check 裸 continue 等控制流位）。**新增重入型 OP 纪律：被调函数加 dst 重载，
+// OP 体不持跨调用指针**（表达式形态 `R(a) = f(...)` 在 C++17 右先左后序下 lhs
+// 经陈旧 base 求值=写旧块——GETATTR 慢路径曾因此漏网，已根治）。
 #define REBASE() do { ci = vm.co->ci; base = ci->base; } while (0)
 
   for (;;) {
@@ -1814,17 +1840,19 @@ enter_loop:;
       }
       Value raw;
       int kind = pyl_lookup_attr(vm, obj, name, &raw);
-      REBASE();  // property/__getattr__ 重入可搬迁栈——后续 R 写回前重取（REBASE 家族补全）
+      // B 轨（2026-11-23）：后置域改经恒稳 ci 下标写；kind3 慢路径 pyl_getattr 走
+      // dst 重载——原 `R(a) = pyl_getattr(...)` 在 C++17 右先左后序下 lhs 经陈旧
+      // base 求值 = 写旧块（REBASE 审计的表达式形态漏网，本轮根治）
       if (kind == 1) {
         Bound* b = (Bound*)gc_alloc(vm, T_BOUND, sizeof(Bound));
         b->self = obj;
         b->func = raw;
-        R(i_a(inst)) = v_ptrv(b);
+        vm.co->ci->base[i_a(inst)] = v_ptrv(b);
         ic->key1 = fp_m; ic->key2 = (uintptr_t)name; ic->ver1 = ver_type;
         ic->val = raw; ic->kind = 1; ic->valid = 1;
         gc_barrier(vm, (GCObject*)proto, raw);
       } else if (kind == 2) {
-        R(i_a(inst)) = raw;
+        vm.co->ci->base[i_a(inst)] = raw;
         // 实例 attrs 命中 → kind4（下标缓存；>65535 键或类属性命中落 kind2）
         if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && ((Instance*)v_ptr(obj))->attrs &&
             ((Instance*)v_ptr(obj))->attrs->esize <= 0xFFFF) {
@@ -1845,7 +1873,7 @@ enter_loop:;
         ic->val = raw; ic->kind = 2; ic->valid = 1;
         gc_barrier(vm, (GCObject*)proto, raw);
       } else {
-        R(i_a(inst)) = pyl_getattr(vm, obj, name);  // 慢路径（含异常），不缓存
+        pyl_getattr(vm, obj, name, i_a(inst));  // 慢路径（含异常），不缓存——B 轨 dst 写回
       }
       VM_BREAK();
     }
@@ -1893,10 +1921,7 @@ enter_loop:;
     VM_CASE(GETTABLE) {
       chk_def(vm, R(i_b(inst)));
       chk_def(vm, R(i_c(inst)));
-      uint32_t _a = i_a(inst);
-      Value _r = pyl_getitem(vm, base[i_b(inst)], base[i_c(inst)]);
-      REBASE();  // __getitem__ 重入可搬迁栈（grow/shrink）——写回前重取（REBASE 家族补全）
-      base[_a] = _r;
+      pyl_getitem(vm, base[i_b(inst)], base[i_c(inst)], i_a(inst));  // B 轨 dst
       VM_BREAK();
     }
     VM_CASE(SETTABLE) {
@@ -1908,10 +1933,7 @@ enter_loop:;
     VM_CASE(SELF) {
       chk_def(vm, R(i_b(inst)));
       R(i_a(inst) + 1) = R(i_b(inst));
-      uint32_t _a = i_a(inst);
-      Value _r = pyl_getattr(vm, base[i_b(inst)], (Str*)v_ptr(proto->k[i_c(inst)]));
-      REBASE();  // property/__getattr__ 重入可搬迁栈——写回前重取
-      base[_a] = _r;
+      pyl_getattr(vm, base[i_b(inst)], (Str*)v_ptr(proto->k[i_c(inst)]), i_a(inst));  // B 轨 dst
       VM_BREAK();
     }
 
@@ -2237,52 +2259,60 @@ enter_loop:;
     }
     VM_CASE(CLOSE) close_upvals_from(vm, base + i_a(inst)); VM_BREAK();
 
-    VM_CASE(ADD) { uint32_t _a = i_a(inst); Value _r = i_k(inst) ? pyl_arith_inplace(vm, OP_ADD, base[i_b(inst)], base[i_c(inst)])
-                              : pyl_arith(vm, OP_ADD, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
-    VM_CASE(SUB) { uint32_t _a = i_a(inst); Value _r = i_k(inst) ? pyl_arith_inplace(vm, OP_SUB, base[i_b(inst)], base[i_c(inst)])
-                              : pyl_arith(vm, OP_SUB, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
-    VM_CASE(MUL) { uint32_t _a = i_a(inst); Value _r = i_k(inst) ? pyl_arith_inplace(vm, OP_MUL, base[i_b(inst)], base[i_c(inst)])
-                              : pyl_arith(vm, OP_MUL, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
-    VM_CASE(DIV) { uint32_t _a = i_a(inst); Value _r = i_k(inst) ? pyl_arith_inplace(vm, OP_DIV, base[i_b(inst)], base[i_c(inst)])
-                              : pyl_arith(vm, OP_DIV, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
-    VM_CASE(IDIV) { uint32_t _a = i_a(inst); Value _r = i_k(inst) ? pyl_arith_inplace(vm, OP_IDIV, base[i_b(inst)], base[i_c(inst)])
-                              : pyl_arith(vm, OP_IDIV, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
-    VM_CASE(MOD) { uint32_t _a = i_a(inst); Value _r = i_k(inst) ? pyl_arith_inplace(vm, OP_MOD, base[i_b(inst)], base[i_c(inst)])
-                              : pyl_arith(vm, OP_MOD, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
-    VM_CASE(POW) { uint32_t _a = i_a(inst); Value _r = i_k(inst) ? pyl_arith_inplace(vm, OP_POW, base[i_b(inst)], base[i_c(inst)])
-                              : pyl_arith(vm, OP_POW, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
-    VM_CASE(NEG) { uint32_t _a = i_a(inst); Value _r = pyl_unary(vm, OP_NEG, base[i_b(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
-    VM_CASE(BAND) { uint32_t _a = i_a(inst); Value _r = i_k(inst) ? pyl_arith_inplace(vm, OP_BAND, base[i_b(inst)], base[i_c(inst)])
-                              : pyl_arith(vm, OP_BAND, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
-    VM_CASE(BOR) { uint32_t _a = i_a(inst); Value _r = i_k(inst) ? pyl_arith_inplace(vm, OP_BOR, base[i_b(inst)], base[i_c(inst)])
-                              : pyl_arith(vm, OP_BOR, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
-    VM_CASE(BXOR) { uint32_t _a = i_a(inst); Value _r = i_k(inst) ? pyl_arith_inplace(vm, OP_BXOR, base[i_b(inst)], base[i_c(inst)])
-                              : pyl_arith(vm, OP_BXOR, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
-    VM_CASE(SHL) { uint32_t _a = i_a(inst); Value _r = i_k(inst) ? pyl_arith_inplace(vm, OP_SHL, base[i_b(inst)], base[i_c(inst)])
-                              : pyl_arith(vm, OP_SHL, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
-    VM_CASE(SHR) { uint32_t _a = i_a(inst); Value _r = i_k(inst) ? pyl_arith_inplace(vm, OP_SHR, base[i_b(inst)], base[i_c(inst)])
-                              : pyl_arith(vm, OP_SHR, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
-    VM_CASE(BNOT) { uint32_t _a = i_a(inst); Value _r = pyl_unary(vm, OP_BNOT, base[i_b(inst)]); REBASE(); base[_a] = _r; } VM_BREAK();
-    VM_CASE(NOT) { uint32_t _a = i_a(inst); bool _t = pyl_truthy(vm, base[i_b(inst)]); REBASE(); base[_a] = _t ? VAL_FALSE : VAL_TRUE; } VM_BREAK();
+    VM_CASE(ADD) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
+      if (i_k(inst)) pyl_arith_inplace(vm, OP_ADD, base[i_b(inst)], base[i_c(inst)], _a);
+      else            pyl_arith(vm, OP_ADD, base[i_b(inst)], base[i_c(inst)], _a); } VM_BREAK();
+    VM_CASE(SUB) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
+      if (i_k(inst)) pyl_arith_inplace(vm, OP_SUB, base[i_b(inst)], base[i_c(inst)], _a);
+      else            pyl_arith(vm, OP_SUB, base[i_b(inst)], base[i_c(inst)], _a); } VM_BREAK();
+    VM_CASE(MUL) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
+      if (i_k(inst)) pyl_arith_inplace(vm, OP_MUL, base[i_b(inst)], base[i_c(inst)], _a);
+      else            pyl_arith(vm, OP_MUL, base[i_b(inst)], base[i_c(inst)], _a); } VM_BREAK();
+    VM_CASE(DIV) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
+      if (i_k(inst)) pyl_arith_inplace(vm, OP_DIV, base[i_b(inst)], base[i_c(inst)], _a);
+      else            pyl_arith(vm, OP_DIV, base[i_b(inst)], base[i_c(inst)], _a); } VM_BREAK();
+    VM_CASE(IDIV) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
+      if (i_k(inst)) pyl_arith_inplace(vm, OP_IDIV, base[i_b(inst)], base[i_c(inst)], _a);
+      else            pyl_arith(vm, OP_IDIV, base[i_b(inst)], base[i_c(inst)], _a); } VM_BREAK();
+    VM_CASE(MOD) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
+      if (i_k(inst)) pyl_arith_inplace(vm, OP_MOD, base[i_b(inst)], base[i_c(inst)], _a);
+      else            pyl_arith(vm, OP_MOD, base[i_b(inst)], base[i_c(inst)], _a); } VM_BREAK();
+    VM_CASE(POW) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
+      if (i_k(inst)) pyl_arith_inplace(vm, OP_POW, base[i_b(inst)], base[i_c(inst)], _a);
+      else            pyl_arith(vm, OP_POW, base[i_b(inst)], base[i_c(inst)], _a); } VM_BREAK();
+    VM_CASE(NEG) { pyl_unary(vm, OP_NEG, base[i_b(inst)], i_a(inst)); } VM_BREAK();  // B 轨 dst
+    VM_CASE(BAND) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
+      if (i_k(inst)) pyl_arith_inplace(vm, OP_BAND, base[i_b(inst)], base[i_c(inst)], _a);
+      else            pyl_arith(vm, OP_BAND, base[i_b(inst)], base[i_c(inst)], _a); } VM_BREAK();
+    VM_CASE(BOR) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
+      if (i_k(inst)) pyl_arith_inplace(vm, OP_BOR, base[i_b(inst)], base[i_c(inst)], _a);
+      else            pyl_arith(vm, OP_BOR, base[i_b(inst)], base[i_c(inst)], _a); } VM_BREAK();
+    VM_CASE(BXOR) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
+      if (i_k(inst)) pyl_arith_inplace(vm, OP_BXOR, base[i_b(inst)], base[i_c(inst)], _a);
+      else            pyl_arith(vm, OP_BXOR, base[i_b(inst)], base[i_c(inst)], _a); } VM_BREAK();
+    VM_CASE(SHL) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
+      if (i_k(inst)) pyl_arith_inplace(vm, OP_SHL, base[i_b(inst)], base[i_c(inst)], _a);
+      else            pyl_arith(vm, OP_SHL, base[i_b(inst)], base[i_c(inst)], _a); } VM_BREAK();
+    VM_CASE(SHR) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
+      if (i_k(inst)) pyl_arith_inplace(vm, OP_SHR, base[i_b(inst)], base[i_c(inst)], _a);
+      else            pyl_arith(vm, OP_SHR, base[i_b(inst)], base[i_c(inst)], _a); } VM_BREAK();
+    VM_CASE(BNOT) { pyl_unary(vm, OP_BNOT, base[i_b(inst)], i_a(inst)); } VM_BREAK();  // B 轨 dst
+    VM_CASE(NOT) { pyl_truthy(vm, base[i_b(inst)], i_a(inst), true); } VM_BREAK();  // B 轨 dst（invert=true 写反转布尔）
     VM_CASE(ISNONE) R(i_a(inst)) = R(i_b(inst)) == VAL_NONE ? VAL_TRUE : VAL_FALSE; VM_BREAK();
     VM_CASE(TRYGETFIELD) {  // ??. 全吞取属性：None/缺失 → None；其他异常照常上抛
       Str* name = (Str*)v_ptr(proto->k[i_c(inst)]);
       Value out;
       uint32_t _a = i_a(inst);
-      bool _ok = pyl_trygetattr(vm, base[i_b(inst)], name, &out);
-      REBASE();
-      base[_a] = _ok ? out : VAL_NONE;
+      pyl_trygetattr(vm, base[i_b(inst)], name, &out, _a);  // B 轨 dst（ok?out:None）
       VM_BREAK();
     }
     VM_CASE(TRYGETTABLE) {  // ??. 全吞取下标：缺键/越界/不可下标 → None
       Value out;
       uint32_t _a = i_a(inst);
-      bool _ok = pyl_trygetitem(vm, base[i_b(inst)], base[i_c(inst)], &out);
-      REBASE();
-      base[_a] = _ok ? out : VAL_NONE;
+      pyl_trygetitem(vm, base[i_b(inst)], base[i_c(inst)], &out, _a);  // B 轨 dst
       VM_BREAK();
     }
-    VM_CASE(LEN) { uint32_t _a = i_a(inst); uint64_t _n = pyl_len(vm, base[i_b(inst)]); REBASE(); base[_a] = pyl_int(vm, (int64_t)_n); } VM_BREAK();
+    VM_CASE(LEN) { pyl_len(vm, base[i_b(inst)], i_a(inst)); } VM_BREAK();  // B 轨 dst（重载内物化 int）
 
     VM_CASE(CONCAT) {
       StrBuf sb;
@@ -2290,35 +2320,31 @@ enter_loop:;
       pyl_sb_register(vm, &sb);  // P1-2：迭代中 pyl_strvalue 经 __str__ 可抛——longjmp
                                  // 出口按 owner 清理半成品缓冲（曾随异常静默泄漏）
       for (uint32_t r = i_b(inst); r <= i_c(inst); r++) {
-        chk_def(vm, base[r]);
-        Str* s = pyl_strvalue(vm, base[r]);  // __str__ 可重入扩栈
-        REBASE();
+        Value rv = vm.co->ci->base[r];  // B 轨：逐项经恒稳 ci 重取（__str__ 可重入搬栈）
+        chk_def(vm, rv);
+        Str* s = pyl_strvalue(vm, rv);
         sb.put(vm, s->data, s->len);
       }
       Value sv = v_ptrv(sb.finish(vm, false));
       pyl_sb_unregister(vm, &sb);
-      REBASE();
-      base[i_a(inst)] = sv;
+      vm.co->ci->base[i_a(inst)] = sv;  // B 轨：写回经恒稳 ci
       gc_check(vm);
       VM_BREAK();
     }
     VM_CASE(IN) {
       chk_def(vm, R(i_b(inst)));
       chk_def(vm, R(i_c(inst)));
-      uint32_t _a = i_a(inst);
-      bool _r = pyl_contains(vm, base[i_b(inst)], base[i_c(inst)]);
-      REBASE();
-      base[_a] = _r ? VAL_TRUE : VAL_FALSE;
+      pyl_contains(vm, base[i_b(inst)], base[i_c(inst)], i_a(inst));  // B 轨 dst
       VM_BREAK();
     }
 
     // pyl_cmp 返回 2 = NaN 无序：四个有序比较一律 False（Python 语义；==/!= 走 pyl_eq）
-    VM_CASE(ISEQ) { uint32_t _a = i_a(inst); bool _r = pyl_eq(vm, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r ? VAL_TRUE : VAL_FALSE; VM_BREAK(); }
-    VM_CASE(ISNE) { uint32_t _a = i_a(inst); bool _r = pyl_ne(vm, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = _r ? VAL_TRUE : VAL_FALSE; VM_BREAK(); }
-    VM_CASE(ISLT) { uint32_t _a = i_a(inst); int c = pyl_cmp(vm, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = (c >= 0) ? VAL_FALSE : VAL_TRUE; VM_BREAK(); }
-    VM_CASE(ISLE) { uint32_t _a = i_a(inst); int c = pyl_cmp(vm, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = (c <= 0 && c != 2) ? VAL_TRUE : VAL_FALSE; VM_BREAK(); }
-    VM_CASE(ISGT) { uint32_t _a = i_a(inst); int c = pyl_cmp(vm, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = (c > 0 && c != 2) ? VAL_TRUE : VAL_FALSE; VM_BREAK(); }
-    VM_CASE(ISGE) { uint32_t _a = i_a(inst); int c = pyl_cmp(vm, base[i_b(inst)], base[i_c(inst)]); REBASE(); base[_a] = (c >= 0 && c != 2) ? VAL_TRUE : VAL_FALSE; VM_BREAK(); }
+    VM_CASE(ISEQ) { pyl_eq(vm, base[i_b(inst)], base[i_c(inst)], i_a(inst)); VM_BREAK(); }  // B 轨 dst
+    VM_CASE(ISNE) { pyl_ne(vm, base[i_b(inst)], base[i_c(inst)], i_a(inst)); VM_BREAK(); }  // B 轨 dst
+    VM_CASE(ISLT) { pyl_cmp(vm, base[i_b(inst)], base[i_c(inst)], i_a(inst), 0); VM_BREAK(); }  // B 轨 dst（cmpop=0）
+    VM_CASE(ISLE) { pyl_cmp(vm, base[i_b(inst)], base[i_c(inst)], i_a(inst), 1); VM_BREAK(); }  // B 轨 dst（cmpop=1）
+    VM_CASE(ISGT) { pyl_cmp(vm, base[i_b(inst)], base[i_c(inst)], i_a(inst), 2); VM_BREAK(); }  // B 轨 dst（cmpop=2）
+    VM_CASE(ISGE) { pyl_cmp(vm, base[i_b(inst)], base[i_c(inst)], i_a(inst), 3); VM_BREAK(); }  // B 轨 dst（cmpop=3）
     VM_CASE(ISID) R(i_a(inst)) = R(i_b(inst)) == R(i_c(inst)) ? VAL_TRUE : VAL_FALSE; VM_BREAK();
 
     VM_CASE(JMP) pc += i_sj(inst); continue;
@@ -2335,10 +2361,7 @@ enter_loop:;
 
     VM_CASE(GETITER) {
       chk_def(vm, R(i_b(inst)));
-      uint32_t _a = i_a(inst);
-      Value _r = pyl_getiter(vm, base[i_b(inst)]);
-      REBASE();  // __iter__ 重入可搬迁栈——写回前重取
-      base[_a] = _r;
+      pyl_getiter(vm, base[i_b(inst)], i_a(inst));  // B 轨 dst
       VM_BREAK();
     }
     VM_CASE(FORITER) {  // 编码约定：iABC {A=迭代器, B=取值寄存器}；后随一条 JMP exit
@@ -2347,9 +2370,7 @@ enter_loop:;
       if (vm.prof) prof_sample(vm);
       Value out;
       uint32_t _b = i_b(inst);
-      if (pyl_iternext(vm, R(i_a(inst)), &out)) {
-        REBASE();  // 实例 __next__ 重入可搬迁栈——写回前重取（shrink 轮实踩：值串位）
-        base[_b] = out;
+      if (pyl_iternext(vm, R(i_a(inst)), &out, _b)) {  // B 轨 dst：命中写 out（shrink 轮实踩位）
         pc += 1;  // 有值：跳过随后的 JMP，进入循环体
       }
       VM_BREAK();  // 耗尽：落入下一条 JMP（exit）
