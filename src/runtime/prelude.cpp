@@ -226,6 +226,12 @@ void rt_run_script_modules(VM& vm) {
   static const char* STD_EAGER[] = {
     "itertools",
     "functools",
+    "contextlib",   // 2026-11-22 借鉴轮 B：@contextmanager/suppress/closing/ExitStack
+    "dataclasses",  // 2026-11-22 借鉴轮 B：@dataclass + json 三层互转（import json 需后置 zlib——见装载序注）
+    "enum",         // 2026-11-22 借鉴轮 B：Enum/IntEnum（类装饰器形态）
+    "heapq",        // 2026-11-22 借鉴轮 B：list 原地堆
+    "bisect",       // 2026-11-22 借鉴轮 B：有序表二分
+    "operator",     // 2026-11-22 借鉴轮 B：函数式运算符/取件器/attr_accessor
     "collections",
     "asyncio",     // v0.8：async/await 核心（无栈协程；I/O 底座 __aio_*/__net_*）
     "codecs",      // v0.11：encode/decode/lookup/open 形状层（本体在 native codec 底座）

@@ -1,0 +1,35 @@
+# 轮次A 2026-11-22：map/filter/pow/hex/oct/bin + 转换钩子族
+print(list(map(lambda x: x * x, [1, 2, 3])))
+print(list(map(lambda a, b: a + b, [1, 2, 3], [10, 20])))
+print(list(filter(lambda x: x % 2 == 0, range(6))))
+print(list(filter(None, [0, 1, '', 'a', None, [], [1]])))
+print(pow(2, 10), pow(2, 10, 100), pow(3, 4, 7), pow(5, 0, 1), pow(2, 3, -5))
+print(pow(2, 100, 1000000007))
+print(hex(255), hex(-255), hex(0), oct(9), oct(-9), bin(10), bin(-10))
+print(hex(2 ** 68))
+class Temp:
+    def __int__(self):
+        return 42
+    def __float__(self):
+        return 1.5
+    def __index__(self):
+        return 6
+    def __invert__(self):
+        return 'inv'
+    def __format__(self, spec):
+        return 'T[' + spec + ']'
+    def __eq__(self, o):
+        return isinstance(o, Temp)
+    def __ne__(self, o):
+        return ('ne', isinstance(o, Temp))
+t = Temp()
+print(int(t), float(t), hex(t), bin(t), oct(t))
+print(~t)
+print(format(t, '<8'), '{:+^10}'.format(t) if False else format(t, 'x'))
+u = Temp()
+print(t == u, t != u, t != 5)
+class NoNe:
+    def __eq__(self, o):
+        return True
+x1, x2 = NoNe(), NoNe()
+print(x1 != x2)

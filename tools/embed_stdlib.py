@@ -26,7 +26,8 @@ INC_OUT = os.path.join(ROOT, "src", "runtime", "prelude_src.inc")
 # 模块清单（与 prelude.cpp STD_EAGER/装载序一一对应——两处同步纪律）
 PRELUDE = "_prelude"                                  # builtins 异常类层级（非模块）
 EAGER = [                                             # bootstrap 急载序（依赖序：io 先于 gzip）
-    "itertools", "functools", "collections", "asyncio", "codecs", "datetime",
+    "itertools", "functools", "contextlib", "dataclasses", "enum", "heapq",
+    "bisect", "operator", "collections", "asyncio", "codecs", "datetime",
     "subprocess", "argparse", "io", "typing", "pathlib", "logging",
     "socket", "gzip", "zipfile",
 ]

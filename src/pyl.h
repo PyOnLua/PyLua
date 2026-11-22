@@ -417,6 +417,12 @@ struct VM {
   // 世界
   Dict* builtins;
   Dict* modules;
+  // 编译期常量挂根（2026-11-22 poison×294 族·编译期 bytes 无根成员）：NK_Bytes 产
+  // 物在 finish_proto 内联进 T_PROTO 前仅存 FnState.k（C++ 向量，GC 不可见）——窗口
+  // 内被收即 LOADK 读复用内存（b'' 变 str）。固定数组零分配挂根（首版 dict 去重方案
+  // 实测放大触发率，弃）；溢出退化为无保护（256 个并存字面量远超现实模块形态）
+  Value compile_roots[256];
+  uint32_t compile_roots_n;
   Type* prim_types[PK_MAX];
   Dict* method_tables[PK_MAX];   // str/list/dict/tuple/range... 方法表
   Type* exc_types[EXC_KIND_COUNT];
@@ -527,7 +533,7 @@ Value   big_shift(VM& vm, BigInt* a, int64_t n, bool left);  // a<<n / a>>n（n 
 int     bi_cmp_i64(BigInt* b, int64_t v);      // -1/0/1（精确）
 Value   big_bitwise_op(VM& vm, Op op, BigInt* a, BigInt* b);  // & | ^（Python 无限补码，v0.7）
 Value   big_bnot(VM& vm, BigInt* a);           // ~bigint = -x-1
-Str*    bi_to_base_str(VM& vm, BigInt* b, int base);  // hex(16)/oct(8) 字符串（%x/%o）
+Str*    bi_to_base_str(VM& vm, BigInt* b, int base);  // hex(16)/oct(8)/bin(2) 字符串（%x/%o 与内建进制函数）
 
 List*   pyl_new_list(VM& vm);
 void    list_push(VM& vm, List* l, Value v);
@@ -597,6 +603,7 @@ Set*    pyl_dictview_as_set(VM& vm, DictView* v);           // keys/items 物化
 
 uint64_t pyl_hash(VM& vm, Value v);
 bool     pyl_eq(VM& vm, Value a, Value b);      // Python ==
+bool     pyl_ne(VM& vm, Value a, Value b);      // Python !=（__ne__ 优先，回落 !pyl_eq）
 int      pyl_cmp(VM& vm, Value a, Value b);     // -1/0/1，不可比较时 throw
 PrimKind pyl_prim_kind(VM& vm, Value v);
 Value    type_find_attr(VM& vm, Type* t, Str* name);   // mro 顺序类属性查找，未命中 VAL_UNDEF

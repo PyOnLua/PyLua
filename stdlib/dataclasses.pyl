@@ -1,0 +1,150 @@
+# dataclasses（2026-11-22 借鉴轮 B）：@dataclass + asdict/astuple + json 三层互转
+#   层1 CPython 基线：生成 __init__/__repr__/__eq__ + __match_args__（match 位置模式联动）
+#   层2 自动便利对：to_json(**kw) / from_json(s)（嵌套 dataclass 注解递归重建）
+#   层3 json 桥 __json__ 协议：json.dumps(任意 dataclass 实例) 零样板（native 侧配合）
+# 注解为 PEP 563 源码串（不求值）；field(default=...) / field(default_factory=...) 最小集。
+
+import json as _json
+
+_REGISTRY = {}   # 类名 → 类（from_json 嵌套重建查表；重名后写覆盖——模块限定名待 __module__ 暴露）
+
+class field:
+    """字段描述标记（类体占位）：default / default_factory。"""
+    def __init__(self, default=None, default_factory=None):
+        self.default = default
+        self.default_factory = default_factory
+
+def dataclass(cls):
+    ann = getattr(cls, '__annotations__', None) or {}
+    fields = list(ann.keys())
+    if not fields:
+        raise ValueError(cls.__name__ + ': dataclass requires annotated fields')
+    _REGISTRY[cls.__name__] = cls
+    cls.__dataclass_fields__ = fields
+    cls.__match_args__ = tuple(fields)   # match 位置模式：字段序即位置序
+    _nm = cls.__name__
+
+    def __init__(self, *args, **kw):
+        if len(args) > len(fields):
+            raise TypeError(_nm + '() takes ' + str(len(fields)) + ' positional arguments but ' + str(len(args)) + ' were given')
+        given = {}
+        for i in range(len(args)):
+            given[fields[i]] = args[i]
+        for k in kw:
+            if k not in ann:
+                raise TypeError(_nm + '() got an unexpected keyword argument ' + repr(k))
+            given[k] = kw[k]
+        for f in fields:
+            if f in given:
+                setattr(self, f, given[f])
+                continue
+            if hasattr(cls, f):   # 类体默认 / field 标记
+                d = getattr(cls, f)
+                if isinstance(d, field):
+                    if d.default_factory is not None:
+                        setattr(self, f, d.default_factory())
+                    else:
+                        setattr(self, f, d.default)
+                else:
+                    setattr(self, f, d)
+            else:
+                raise TypeError(_nm + '() missing required argument: ' + repr(f))
+
+    def __repr__(self):
+        parts = []
+        for f in fields:
+            parts.append(f + '=' + repr(getattr(self, f)))
+        return _nm + '(' + ', '.join(parts) + ')'
+
+    def __eq__(self, other):
+        if type(self) is not type(other):
+            return False
+        for f in fields:
+            if getattr(self, f) != getattr(other, f):
+                return False
+        return True
+
+    def __json__(self):
+        return asdict(self)
+
+    def to_json(self, **kw):
+        return _json.dumps(asdict(self), **kw)
+
+    cls.__init__ = __init__
+    cls.__repr__ = __repr__
+    cls.__eq__ = __eq__
+    cls.__json__ = __json__
+    cls.to_json = to_json
+    cls.from_json = classmethod(_cls_from_json)
+    cls.from_dict = classmethod(_cls_from_dict)
+    return cls
+
+# ---- asdict / astuple（递归；list/tuple/dict 下钻，其余原样）----
+def _deep(v, tup):
+    if hasattr(v, '__dataclass_fields__'):
+        return astuple(v) if tup else asdict(v)
+    if isinstance(v, list):
+        return tuple(_deep(x, tup) for x in v) if tup else [_deep(x, tup) for x in v]
+    if isinstance(v, tuple):
+        return tuple(_deep(x, tup) for x in v)
+    if isinstance(v, dict):
+        return {k: _deep(x, tup) for k, x in v.items()}
+    return v
+
+def asdict(obj):
+    """dataclass 实例 → 递归 dict（嵌套 dataclass/list/tuple/dict 下钻）。"""
+    out = {}
+    for f in obj.__dataclass_fields__:
+        out[f] = _deep(getattr(obj, f), False)
+    return out
+
+def astuple(obj):
+    """dataclass 实例 → 递归 tuple。"""
+    return tuple(_deep(getattr(obj, f), True) for f in obj.__dataclass_fields__)
+
+# ---- from_json：注解驱动的重建（层2）----
+def _ann_inner(t):
+    """'List[X]'→('List','X')；'Optional[X]'→('Optional','X')；'X'→(None,'X')；裸容器→(None,None)。"""
+    t = t.strip()
+    for wrap in ('List[', 'Optional['):
+        if t.startswith(wrap) and t.endswith(']'):
+            return (wrap[:-1], t[len(wrap):-1].strip())
+    return (None, t)
+
+def _coerce(v, tname):
+    wrap, inner = _ann_inner(tname)
+    if wrap == 'List':
+        return [_coerce(x, inner) for x in v]
+    if wrap == 'Optional':
+        if v is None:
+            return None
+        return _coerce(v, inner)
+    if inner and inner in _REGISTRY and isinstance(v, dict):
+        return from_dict(_REGISTRY[inner], v)
+    return v
+
+def from_dict(cls, d):
+    """dict → dataclass 实例（多余键忽略、缺键走默认、嵌套注解递归）。"""
+    ann = getattr(cls, '__annotations__', None) or {}
+    vals = {}
+    for f in cls.__dataclass_fields__:
+        if f in d:
+            vals[f] = _coerce(d[f], ann.get(f) or '')
+        elif hasattr(cls, f):
+            mk = getattr(cls, f)
+            if isinstance(mk, field):
+                vals[f] = mk.default_factory() if mk.default_factory is not None else mk.default
+        # 两无 → 缺参交 __init__ 报 missing
+    return cls(**vals)
+
+def from_json(cls, s):
+    """json 串/dict → dataclass 实例（cls.from_json(s) 入口见 dataclass 装饰器外挂）。"""
+    if isinstance(s, str):
+        s = _json.loads(s)
+    return from_dict(cls, s)
+
+def _cls_from_json(self, s):
+    return from_json(self, s)  # classmethod：self 已是类
+
+def _cls_from_dict(self, d):
+    return from_dict(self, d)

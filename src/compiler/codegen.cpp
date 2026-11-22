@@ -231,6 +231,13 @@ struct Codegen {
       case NK_PatOr: case NK_PatSeq:
         for (Node* k : p->kids) collect_pat_captures(k, bound, order);
         return;
+      case NK_PatAs:  // p as name：内层捕获 + as 名整体绑定
+        collect_pat_captures(p->a, bound, order);
+        if (!bound.count(p->str)) {
+          bound.insert(p->str);
+          order.push_back(p->str);
+        }
+        return;
       case NK_PatMap: {  // v0.7：kids = NK_Pair{a=键常量, b=值模式}；b = **rest 目标
         for (Node* k : p->kids) collect_pat_captures(k->b, bound, order);
         if (p->b && !(p->b->str->len == 1 && p->b->str->data[0] == '_') && !bound.count(p->b->str)) {
@@ -309,8 +316,12 @@ struct Codegen {
       }
       case NK_Bytes: {  // b'..' 常量（v0.10；转义已在词法层解码为字节序列）
         int dst = fs->reg();
-        Bytes* b = pyl_new_bytes(vm, e->str->data, e->str->len);
-        fs->emit(mk_iABx(OP_LOADK, dst, fs->kconst(v_ptrv(b))));
+        // 2026-11-22 poison×294 族修复：编译期 Bytes 在 finish_proto 前仅存 FnState.k
+        //（C++ 向量，GC 不可见）——固定数组挂根（零分配路径，见 VM.compile_roots 注；
+        // 首版 dict 去重方案实测反而放大触发率，弃）
+        Value bv = v_ptrv(pyl_new_bytes(vm, e->str->data, e->str->len));
+        if (vm.compile_roots_n < 256) vm.compile_roots[vm.compile_roots_n++] = bv;
+        fs->emit(mk_iABx(OP_LOADK, dst, fs->kconst(bv)));
         return dst;
       }
       case NK_True: { int d = fs->reg(); fs->emit(mk_iABC(OP_LOADTRUE, d, 0, 0)); return d; }
@@ -618,6 +629,17 @@ struct Codegen {
         if (e->kids.size() > 127) { *fs->err = {e->line, "dict literal too long"}; return 0; }
         fs->emit(mk_iABC(OP_NEWDICT, dst, 0, 0));
         for (Node* pr : e->kids) {
+          if (pr->star) {  // {**m}：__merge(dst, m)（2026-11-22；m 须为 dict）
+            int f = fs->reg();
+            fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__merge"))));
+            fs->emit(mk_iABC(OP_MOVE, f + 1, dst, 0));
+            fs->nregs = f + 3;  // exp_to 前抬高（同 gen_call 快路径纪律）
+            exp_to(fs, pr->a, f + 2);
+            if (err.msg.size()) return 0;
+            fs->emit(mk_iABC(OP_CALL, f, 3, 0));
+            fs->nregs = f;
+            continue;
+          }
           exp_to(fs, pr->a, dst + 1);
           if (err.msg.size()) return 0;
           exp_to(fs, pr->b, dst + 2);
@@ -629,6 +651,39 @@ struct Codegen {
       }
       case NK_SetE: {
         int dst = fs->reg();
+        bool has_star = false;
+        for (Node* el : e->kids)
+          if (el->star) { has_star = true; break; }
+        if (has_star) {  // {*x, ...}：经 list 增量装填后 set() 转换（2026-11-22）
+          if (e->kids.size() > 250) { *fs->err = {e->line, "set literal too long"}; return 0; }
+          int save = fs->nregs;
+          fs->emit(mk_iABC(OP_NEWLIST, dst, 0, 0));
+          for (Node* k : e->kids) {
+            if (k->star) {
+              int f = fs->reg();
+              fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__extend"))));
+              fs->emit(mk_iABC(OP_MOVE, f + 1, dst, 0));
+              fs->nregs = f + 3;  // exp_to 前抬高（同 gen_call 快路径纪律）
+              exp_to(fs, k, f + 2);
+              if (err.msg.size()) return 0;
+              fs->emit(mk_iABC(OP_CALL, f, 3, 0));
+              fs->nregs = f;
+            } else {
+              fs->nregs = dst + 2;
+              exp_to(fs, k, dst + 1);
+              if (err.msg.size()) return 0;
+              fs->emit(mk_iABC(OP_LIST_APPEND, dst, dst + 1, 0));
+              fs->nregs = dst + 2;
+            }
+          }
+          int f = fs->reg();
+          fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("set"))));
+          fs->emit(mk_iABC(OP_MOVE, f + 1, dst, 0));
+          fs->emit(mk_iABC(OP_CALL, f, 2, 0));
+          fs->emit(mk_iABC(OP_MOVE, dst, f, 0));
+          fs->nregs = save > dst + 1 ? save : dst + 1;
+          return dst;
+        }
         if (e->kids.size() > 250) { *fs->err = {e->line, "set literal too long"}; return 0; }
         fs->emit(mk_iABC(OP_NEWSET, dst, 0, 0));
         for (Node* el : e->kids) {
@@ -794,17 +849,51 @@ struct Codegen {
   int emit_seq(FnState* fs, Node* e, int dst, bool is_tuple) {
     // A4：元素直写 dst+1.. 含基址校验（原只查元素数，dst>0 时可越 250 帧上限）
     if (dst + 1 + (int)e->kids.size() > 250) { *fs->err = {e->line, "literal too long"}; return 0; }
-    for (Node* k : e->kids) {
-      if (k->star) { *fs->err = {k->line, "starred unpacking is only valid in assignment targets"}; return 0; }
+    bool has_star = false;
+    for (Node* k : e->kids)
+      if (k->star) { has_star = true; break; }
+    if (!has_star) {
+      int save = fs->nregs;
+      for (size_t i = 0; i < e->kids.size(); i++) {
+        exp_to(fs, e->kids[i], dst + 1 + (int)i);
+        if (err.msg.size()) return 0;
+        fs->nregs = dst + 2 + (int)i;
+      }
+      fs->emit(is_tuple ? mk_iABC(OP_NEWTUPLE, dst, (int)e->kids.size(), 0)
+                        : mk_iABC(OP_NEWLIST, dst, (int)e->kids.size(), 0));
+      fs->nregs = save > dst + 1 ? save : dst + 1;
+      return dst;
     }
+    // 星号解包形态（2026-11-22）：NEWLIST(0) 增量装填（普通元素 LIST_APPEND，
+    // *expr 走 __extend 内建）；tuple/set 结果经内建转换（零新 Op）
     int save = fs->nregs;
-    for (size_t i = 0; i < e->kids.size(); i++) {
-      exp_to(fs, e->kids[i], dst + 1 + (int)i);
-      if (err.msg.size()) return 0;
-      fs->nregs = dst + 2 + (int)i;
+    fs->emit(mk_iABC(OP_NEWLIST, dst, 0, 0));
+    for (Node* k : e->kids) {
+      if (k->star) {
+        int f = fs->reg();
+        fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__extend"))));
+        fs->emit(mk_iABC(OP_MOVE, f + 1, dst, 0));
+        fs->nregs = f + 3;  // exp_to 前抬高：子表达式临时位不得压过实参位 f+1/f+2
+        exp_to(fs, k, f + 2);
+        if (err.msg.size()) return 0;
+        fs->emit(mk_iABC(OP_CALL, f, 3, 0));
+        fs->nregs = f;
+      } else {
+        fs->nregs = dst + 2;
+        exp_to(fs, k, dst + 1);
+        if (err.msg.size()) return 0;
+        fs->emit(mk_iABC(OP_LIST_APPEND, dst, dst + 1, 0));
+        fs->nregs = dst + 2;
+      }
     }
-    fs->emit(is_tuple ? mk_iABC(OP_NEWTUPLE, dst, (int)e->kids.size(), 0)
-                      : mk_iABC(OP_NEWLIST, dst, (int)e->kids.size(), 0));
+    if (is_tuple) {
+      int f = fs->reg();
+      fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("tuple"))));
+      fs->emit(mk_iABC(OP_MOVE, f + 1, dst, 0));
+      fs->emit(mk_iABC(OP_CALL, f, 2, 0));
+      fs->emit(mk_iABC(OP_MOVE, dst, f, 0));
+      fs->nregs = f + 2;
+    }
     fs->nregs = save > dst + 1 ? save : dst + 1;
     return dst;
   }
@@ -2228,6 +2317,12 @@ struct Codegen {
         if (pat->str == fs->intern_c("_")) return;  // 通配
         store_name(fs, pat, vreg);                  // 捕获
         return;
+      case NK_PatAs: {  // p as name：内层匹配成功后整体捕获（失败跳转由内层收集）
+        gen_pattern(fs, pat->a, vreg, fails);
+        if (err.msg.size()) return;
+        store_name(fs, pat, vreg);
+        return;
+      }
       case NK_Num: case NK_Str: case NK_UnaryOp: case NK_Attribute: {  // 字面量 / 点分值模式：求值 ==
         int t = exp(fs, pat);
         if (err.msg.size()) return;

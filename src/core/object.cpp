@@ -540,6 +540,22 @@ Set* pyl_dictview_as_set(VM& vm, DictView* v) {
   return s;
 }
 
+// __ne__ 优先（CPython 语义：!= 先查 __ne__，未定义回落 !__eq__；左实例先、右实例反射）
+bool pyl_ne(VM& vm, Value a, Value b) {
+  Value pair[2][2] = {{a, b}, {b, a}};
+  for (int i = 0; i < 2; i++) {
+    Value lhs = pair[i][0];
+    if (v_is_ptr(lhs) && v_ptr(lhs)->tt == T_INSTANCE) {
+      Value f = type_find_attr(vm, ((Instance*)v_ptr(lhs))->type, pyl_str_c(vm, "__ne__"));
+      if (f != VAL_UNDEF) {
+        Value args[2] = {lhs, pair[i][1]};
+        return v_truthy_raw(pyl_call(vm, f, args, 2));  // 类字典持 f（实例→type 根链），免 pin
+      }
+    }
+  }
+  return !pyl_eq(vm, a, b);
+}
+
 bool pyl_eq(VM& vm, Value a, Value b) {
   if (a == b) {
     if (v_is_double(a)) return v_dbl(a) == v_dbl(b);  // NaN!=NaN；0.0==-0.0 由位模式不同进入数值比较

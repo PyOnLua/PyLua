@@ -102,3 +102,116 @@ def product(*its):
             prefix.pop()
     for r in walk(0, []):
         yield r
+
+# ---- 2026-11-22 借鉴轮 B 补件 ----
+def permutations(it, r=None):
+    pool = list(it)
+    n = len(pool)
+    if r is None:
+        r = n
+    if r > n:
+        return
+    idx = list(range(n))
+    cycles = list(range(n, n - r, -1))
+    yield tuple(pool[i] for i in idx[:r])
+    while n:
+        for i in range(r - 1, -1, -1):
+            cycles[i] -= 1
+            if cycles[i] == 0:
+                idx[i:] = idx[i+1:] + idx[i:i+1]
+                cycles[i] = n - i
+            else:
+                j = cycles[i]
+                idx[i], idx[-j] = idx[-j], idx[i]
+                yield tuple(pool[i] for i in idx[:r])
+                break
+        else:
+            return
+
+def combinations(it, r):
+    pool = list(it)
+    n = len(pool)
+    if r > n:
+        return
+    idx = list(range(r))
+    yield tuple(pool[i] for i in idx)
+    while True:
+        for i in range(r - 1, -1, -1):
+            if idx[i] != i + n - r:
+                break
+        else:
+            return
+        idx[i] += 1
+        for j in range(i + 1, r):
+            idx[j] = idx[j-1] + 1
+        yield tuple(pool[i] for i in idx)
+
+def combinations_with_replacement(it, r):
+    pool = list(it)
+    n = len(pool)
+    if not n and r:
+        return
+    idx = [0] * r
+    yield tuple(pool[i] for i in idx)
+    while True:
+        for i in range(r - 1, -1, -1):
+            if idx[i] != n - 1:
+                break
+        else:
+            return
+        idx[i:] = [idx[i] + 1] * (r - i)
+        yield tuple(pool[i] for i in idx)
+
+def groupby(it, key=None):
+    """分组（急切物化实现——与 CPython 惰性组的差异：组可重复访问、
+    半组丢弃不再阻断底层迭代器；键连续语义同）。"""
+    it = iter(it)
+    groups = []
+    for x in it:
+        k = key(x) if key is not None else x
+        if not len(groups) or k != groups[len(groups)-1][0]:
+            groups.append((k, [x]))
+        else:
+            groups[len(groups)-1][1].append(x)
+    for k, xs in groups:
+        yield (k, xs)
+
+def tee(it, n=2):
+    buf = []
+    class _Tee:
+        def __init__(self, shared, idx):
+            self._it = shared[0]
+            self._buf = shared[1]
+            self._i = idx
+        def __iter__(self):
+            return self
+        def __next__(self):
+            if self._i >= len(self._buf):
+                self._buf.append(next(self._it))
+            v = self._buf[self._i]
+            self._i += 1
+            return v
+    shared = [iter(it), buf]
+    return tuple(_Tee(shared, i) for i in range(n))
+
+_PAIRWISE_SENTINEL = []   # 私有哨兵（语言内建无 object 名）
+
+def pairwise(it):
+    prev = _PAIRWISE_SENTINEL
+    for x in it:
+        if prev is not _PAIRWISE_SENTINEL:
+            yield (prev, x)
+        prev = x
+
+def batched(it, n):
+    """CPython 3.12：依次切 n 长批（末批可短）。"""
+    if n < 1:
+        raise ValueError('n must be at least one')
+    buf = []
+    for x in it:
+        buf.append(x)
+        if len(buf) == n:
+            yield tuple(buf)
+            buf = []
+    if buf:
+        yield tuple(buf)

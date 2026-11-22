@@ -88,6 +88,76 @@ static Value mm_pow(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NA1();
   return pyl_arith(vm, OP_POW, ARG(0), ARG(1));
 }
+// ---- 2026-11-22 借鉴轮 B：gcd/lcm/isqrt/factorial/hypot ----
+static int64_t u64_gcd(int64_t a, int64_t b) {
+  uint64_t x = (uint64_t)(a < 0 ? -(a + 1) + 1 : a), y = (uint64_t)(b < 0 ? -(b + 1) + 1 : b);
+  while (y) {
+    uint64_t t = x % y;
+    x = y;
+    y = t;
+  }
+  return (int64_t)x;
+}
+static Value mm_gcd(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  int64_t r = 0;
+  for (int i = 0; i < nargs; i++) {
+    int64_t v;
+    if (!v_as_int64(vm, ARG(i), &v)) pyl_error(vm, EXC_TYPE, "gcd expects integers");
+    r = u64_gcd(r, v);
+  }
+  return pyl_int(vm, r);
+}
+static Value mm_lcm(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  int64_t r = 1;
+  for (int i = 0; i < nargs; i++) {
+    int64_t v;
+    if (!v_as_int64(vm, ARG(i), &v)) pyl_error(vm, EXC_TYPE, "lcm expects integers");
+    if (v == 0) return pyl_int(vm, 0);
+    int64_t g = u64_gcd(r, v);
+    int64_t o = v < 0 ? -(v + 1) + 1 : v;
+    r = r / g * o;
+  }
+  return pyl_int(vm, r);
+}
+static Value mm_isqrt(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NA1();
+  int64_t v;
+  if (!v_as_int64(vm, ARG(0), &v)) pyl_error(vm, EXC_TYPE, "isqrt expects int");
+  if (v < 0) pyl_error(vm, EXC_VALUE, "isqrt() argument must be nonnegative");
+  int64_t r = (int64_t)sqrt((double)v);
+  while (r > 0 && r * r > v) r--;
+  while ((r + 1) * (r + 1) <= v) r++;
+  return pyl_int(vm, r);
+}
+static Value mm_factorial(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NA1();
+  int64_t v;
+  if (!v_as_int64(vm, ARG(0), &v)) pyl_error(vm, EXC_TYPE, "factorial expects int");
+  if (v < 0) pyl_error(vm, EXC_VALUE, "factorial() not defined for negative values");
+  if (v > 20) {  // 超 i64 界走 bigint 幂乘（21! 仍 i64；>20 委托 big_pow_i 阶乘循环）
+    Value b = v_ptrv(bi_from_i64(vm, 1));
+    uint32_t pb = gc_pin(vm, b);
+    for (int64_t i = 2; i <= v; i++) {
+      Value nb = big_arith(vm, OP_MUL, bi_of_value(vm, b), bi_from_i64(vm, i));
+      gc_unpin(vm, pb);
+      b = nb;
+      pb = gc_pin(vm, b);
+    }
+    gc_unpin(vm, pb);
+    return b;
+  }
+  int64_t r = 1;
+  for (int64_t i = 2; i <= v; i++) r *= i;
+  return pyl_int(vm, r);
+}
+static Value mm_hypot(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  double s = 0;
+  for (int i = 0; i < nargs; i++) {
+    double d = argd(vm, args_base, i);
+    s += d * d;
+  }
+  return v_dblv(sqrt(s));
+}
 static Value mm_fmod(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NA1();
   return v_dblv(fmod(argd(vm, args_base, 0), argd(vm, args_base, 1)));
@@ -133,6 +203,12 @@ static Value tm_sleep(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 static Value tm_clock(VM& vm, uint32_t args_base, int nargs, Dict*) { (void)args_base; (void)nargs; return v_dblv((double)clock() / CLOCKS_PER_SEC); }
+static Value tm_monotonic(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  // 2026-11-22 借鉴轮 B：steady_clock——单调计时（不受系统时钟调整影响；超时/基准场景）
+  (void)vm; (void)args_base; (void)nargs;
+  using namespace std::chrono;
+  return v_dblv(duration_cast<duration<double>>(steady_clock::now().time_since_epoch()).count());
+}
 
 // ---------------- random — xorshift64* ----------------
 static uint64_t rng_state = 0x9E3779B97F4A7C15ull;
@@ -1042,8 +1118,23 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
       ctx.active.erase(o);
       break;
     }
-    default: {  // 实例/set/bytes 等：① default 钩子或 TypeError（v0.11 对齐 CPython；
-      // 原为实例 __str__ 降级字符串——170 同步）
+    default: {  // 实例/set/bytes 等：① __json__ 实例协议（2026-11-22 借鉴轮 B：dataclass 零样板）
+      // ② default 钩子或 TypeError（v0.11 对齐 CPython；原为实例 __str__ 降级字符串——170 同步）
+      if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) {
+        Value hj = type_find_attr(vm, ((Instance*)v_ptr(v))->type, pyl_str_c(vm, "__json__"));
+        if (hj != VAL_UNDEF) {
+          Value r = pyl_call(vm, hj, &v, 1);
+          vm.co->stack[pin] = v;  // 钩子可触发 GC——回写保活槽
+          if (r == v) {
+            gc_unpin(vm, pin);
+            pyl_error(vm, EXC_VALUE, "__json__() returned self (infinite recursion)");
+          }
+          uint32_t pr = gc_pin(vm, r);
+          out = json_to_yy(vm, doc, r, depth + 1, ctx);
+          gc_unpin(vm, pr);
+          break;
+        }
+      }
       if (ctx.has_default) {
         Value dv = pyl_call(vm, ctx.deflt, &v, 1);
         vm.co->stack[pin] = v;  // 回调可触发 GC——回写保活槽后递归
@@ -1549,6 +1640,11 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, math, "ceil", mm_ceil);
   mod_fn(vm, math, "fabs", mm_fabs);
   mod_fn(vm, math, "pow", mm_pow);
+  mod_fn(vm, math, "gcd", mm_gcd);        // 2026-11-22 借鉴轮 B
+  mod_fn(vm, math, "lcm", mm_lcm);
+  mod_fn(vm, math, "isqrt", mm_isqrt);
+  mod_fn(vm, math, "factorial", mm_factorial);
+  mod_fn(vm, math, "hypot", mm_hypot);
   mod_fn(vm, math, "fmod", mm_fmod);
   mod_fn(vm, math, "isnan", mm_isnan);
   mod_fn(vm, math, "isinf", mm_isinf);
@@ -1559,6 +1655,7 @@ void rt_register_stdlib(VM& vm) {
   Module* time = new_module(vm, "time");
   mod_fn(vm, time, "time", tm_time);
   mod_fn(vm, time, "clock", tm_clock);
+  mod_fn(vm, time, "monotonic", tm_monotonic);  // 2026-11-22 借鉴轮 B
   mod_fn(vm, time, "sleep", tm_sleep);
   mod_fn(vm, time, "localtime", tm_localtime);  // datetime 脚本库底座（v0.10）
   mod_fn(vm, time, "gmtime", tm_gmtime);

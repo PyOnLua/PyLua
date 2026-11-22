@@ -1,0 +1,60 @@
+from contextlib import contextmanager, suppress, closing, ExitStack, nullcontext
+@contextmanager
+def tag(name):
+    print('<' + name + '>')
+    yield name.upper()
+    print('</' + name + '>')
+with tag('b') as t:
+    print(t)
+@contextmanager
+def swallow():
+    try:
+        yield
+    except ValueError:
+        pass
+with swallow():
+    raise ValueError("suppressed by generator")
+print('after swallow')
+with suppress(KeyError):
+    {}['nope']
+print('after suppress')
+class Res:
+    def __init__(self): self.closed = False
+    def close(self): self.closed = True
+r = Res()
+with closing(r):
+    pass
+print(r.closed)
+with ExitStack() as st:
+    a = st.enter_context(tag('x'))
+    order = []
+    st.callback(lambda: order.append(1))
+    st.callback(lambda: order.append(2))
+    print('inside', a)
+print('callbacks', order)
+with nullcontext(5) as v:
+    print('null', v)
+import functools
+@functools.cache
+def fib(n):
+    return n if n < 2 else fib(n-1) + fib(n-2)
+print(fib(20))
+def cmp(a, b):
+    return (a > b) - (a < b)
+print(sorted([3,1,2], key=functools.cmp_to_key(lambda x,y: y - x)))
+@functools.total_ordering
+class Ver:
+    def __init__(self, v): self.v = v
+    def __eq__(self, o): return isinstance(o, Ver) and self.v == o.v
+    def __lt__(self, o): return self.v < o.v
+print(Ver(1) < Ver(2), Ver(2) >= Ver(1), Ver(1) <= Ver(1), Ver(3) > Ver(1))
+@functools.singledispatch
+def fmt(x):
+    return 'default:' + str(x)
+@fmt.register(int)
+def _(x):
+    return 'int:' + str(x)
+@fmt.register(str)
+def _(x):
+    return 'str:' + x
+print(fmt(1), fmt('a'), fmt(1.5))

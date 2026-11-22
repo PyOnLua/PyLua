@@ -43,3 +43,85 @@ def lru_cache(fn=None, maxsize=128):
     if fn is None:
         return deco
     return deco(fn)
+
+# ---- 2026-11-22 借鉴轮 B 补件 ----
+def cache(fn):
+    """无界缓存 = lru_cache(maxsize=None)。"""
+    return lru_cache(fn, maxsize=None)
+
+class _CmpKey:
+    def __init__(self, ob, cmp):
+        self.obj = ob
+        self._cmp = cmp
+    def __lt__(self, other):
+        return self._cmp(self.obj, other.obj) < 0
+    def __eq__(self, other):
+        return self._cmp(self.obj, other.obj) == 0
+    def __gt__(self, other):
+        return self._cmp(self.obj, other.obj) > 0
+
+def cmp_to_key(cmp):
+    """sorted(key=cmp_to_key(cmp))：旧式 cmp(a,b)→-1/0/1 转键对象。
+    （键对象经实例字段持 cmp——类体方法不闭包捕获外层局部名，存量作用域行为）"""
+    return lambda ob: _CmpKey(ob, cmp)
+
+def wraps(wrapped):
+    """CPython 兼容占位：函数对象暂不可挂任意属性（承载基建缺口），
+    本装饰器为恒等 no-op——装饰面可用，属性复制待缺口补齐后启用。"""
+    def deco(wrapper):
+        return wrapper
+    return deco
+
+def total_ordering(cls):
+    """已定义一个比较根（__lt__ 或 __gt__ 或 __le__ 或 __ge__，含 __eq__）
+    → 补齐其余三件（CPython 同名装饰器语义）。"""
+    has = lambda n: getattr(cls, n, None) is not None
+    if has('__lt__'):
+        def _gt(s, o): return not (s.__lt__(o) or s == o)
+        def _le(s, o): return s.__lt__(o) or s == o
+        def _ge(s, o): return not s.__lt__(o)
+    elif has('__le__'):
+        def _gt(s, o): return not s.__le__(o)
+        def _le(s, o): return s.__le__(o)
+        def _ge(s, o): return s == o or not s.__le__(o)
+    elif has('__gt__'):
+        def _gt(s, o): return s.__gt__(o)
+        def _le(s, o): return s == o or not s.__gt__(o)
+        def _ge(s, o): return not (s.__gt__(o) or s == o)
+    elif has('__ge__'):
+        def _gt(s, o): return not (s.__ge__(o) and s == o)
+        def _le(s, o): return s == o or not s.__ge__(o)
+        def _ge(s, o): return s.__ge__(o)
+    else:
+        raise ValueError("total_ordering requires one of __lt__/__le__/__gt__/__ge__")
+    if not has('__gt__'): setattr(cls, '__gt__', _gt)
+    if not has('__le__'): setattr(cls, '__le__', _le)
+    if not has('__ge__'): setattr(cls, '__ge__', _ge)
+    return cls
+
+class _Dispatch:
+    """singledispatch 载体（可挂属性——函数对象现不可挂，见 wraps 注）：
+    按第一实参类型精确匹配注册实现，未命中走默认。"""
+    def __init__(self, func):
+        self._default = func
+        self.registry = {}
+    def __call__(self, *a, **kw):
+        if not len(a):
+            return self._default(*a, **kw)
+        impl = self.registry.get(type(a[0]))
+        if impl is None:
+            impl = self._default
+        return impl(*a, **kw)
+    def register(self, cls, impl=None):
+        def deco(f):
+            self.registry[cls] = f
+            return f
+        if impl is None:
+            return deco
+        self.registry[cls] = impl
+        return impl
+
+def singledispatch(func):
+    """泛型多分派（CLOS→Python 化身）：v1 无 MRO 回退（__mro__ 未暴露），
+    子类须显式注册。"""
+    return _Dispatch(func)
