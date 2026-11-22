@@ -110,6 +110,11 @@ static uint32_t utf8_get(const uint8_t* p, uint32_t* adv) {
   *adv = 4;
   return ((b & 0x07) << 18) | ((p[1] & 0x3F) << 12) | ((p[2] & 0x3F) << 6) | (p[3] & 0x3F);
 }
+// 公共包装（pyl.h 声明；ascii() 内建等消费——不动内部 static 面）。
+// 匿名命名空间内定义=内链不导出，故先收口、pyl 作用域定义、再重开
+}  // namespace（匿名）
+uint32_t pyl_utf8_get(const uint8_t* p, uint32_t* adv) { return utf8_get(p, adv); }
+namespace {
 static void utf8_put(StrBuf& sb, VM& vm, uint32_t cp) {
   if (cp < 0x80) sb.putc1(vm, (char)cp);
   else if (cp < 0x800) {

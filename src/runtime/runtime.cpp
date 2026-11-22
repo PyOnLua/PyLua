@@ -4,6 +4,8 @@
 
 #include "../pyl.h"
 #include <vector>
+#include <string>
+#include <algorithm>
 #ifdef _WIN32
 #include <fcntl.h>      // v0.12：open('x') 的 O_CREAT|O_EXCL 独占创建
 #include <io.h>
@@ -59,8 +61,10 @@ static void* default_alloc(void* ud, void* ptr, size_t osize, size_t nsize) {
 }
 
 // ---------------- 基础类型对象 ----------------
+// mro 数组为 Type 块内联分配（GC 遍历只读 [0,nmro)）——容量多留 1 槽给
+// object 根类尾接（vm_create 内统一追加；不重分配）
 static Type* new_prim_type(VM& vm, const char* name, PrimKind kind) {
-  Type* t = (Type*)gc_alloc(vm, T_TYPE, sizeof(Type) + sizeof(Type*));
+  Type* t = (Type*)gc_alloc(vm, T_TYPE, sizeof(Type) + 2 * sizeof(Type*));
   t->name = pyl_str_c(vm, name);
   t->dict = pyl_new_dict(vm);
   t->prim_kind = (uint8_t)kind;
@@ -71,7 +75,7 @@ static Type* new_prim_type(VM& vm, const char* name, PrimKind kind) {
 }
 
 static Type* new_prim_type_with_base(VM& vm, const char* name, PrimKind kind, Type* base) {
-  Type* t = (Type*)gc_alloc(vm, T_TYPE, sizeof(Type) + 2 * sizeof(Type*));
+  Type* t = (Type*)gc_alloc(vm, T_TYPE, sizeof(Type) + 3 * sizeof(Type*));
   t->name = pyl_str_c(vm, name);
   t->dict = pyl_new_dict(vm);
   t->prim_kind = (uint8_t)kind;
@@ -989,18 +993,27 @@ static Value n_create_class(VM& vm, uint32_t args_base, int nargs, Dict*) {
       pyl_error(vm, EXC_TYPE, "cannot inherit from builtin type '%s'", b->name ? b->name->data : "?");
   }
   uint32_t nmros = bases->len;
+  // object 根类注入（2026-11-23）：零基类视作继承 object——自定义类 MRO 尾恒 object
+  //（与 prim 类型 mro 尾接配套；显式 class A(object) 走同一通路）
+  bool inject_object = (bases->len == 0) && vm.object_type != nullptr;
+  if (inject_object) nmros = 1;
   Type*** mros = nmros ? (Type***)alloca(sizeof(Type**) * nmros) : nullptr;
   uint32_t* mro_lens = nmros ? (uint32_t*)alloca(sizeof(uint32_t) * nmros) : nullptr;
   Type** base_arr = nmros ? (Type**)alloca(sizeof(Type*) * nmros) : nullptr;
-  for (uint32_t i = 0; i < nmros; i++) {
+  for (uint32_t i = 0; i < bases->len; i++) {
     Type* b = (Type*)v_ptr(bases->items[i]);
     mros[i] = b->mro;
     mro_lens[i] = b->nmro;
     base_arr[i] = b;  // 基类 Value 需解包后再入 C3
   }
+  if (inject_object) {
+    mros[0] = vm.object_type->mro;
+    mro_lens[0] = vm.object_type->nmro;
+    base_arr[0] = vm.object_type;
+  }
   uint32_t merged_n = 0;
-  Type** merged = c3_merge(vm, mros, mro_lens, nmros, base_arr, bases->len, &merged_n);
-  if (!merged && nmros + bases->len > 0)
+  Type** merged = c3_merge(vm, mros, mro_lens, nmros, base_arr, nmros, &merged_n);
+  if (!merged && nmros > 0)
     pyl_error(vm, EXC_TYPE, "Cannot create a consistent method resolution order (MRO) for class '%s'", name->data);
   Type* t = (Type*)gc_alloc(vm, T_TYPE, sizeof(Type) + (merged_n + 1) * sizeof(Type*));
   t->name = name;
@@ -1328,6 +1341,251 @@ static Value n_super(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(sp);
 }
 
+// ---------------- 反射与动态执行内建（2026-11-23） ----------------
+// dir / globals / vars / ascii / assert_ / compile / eval / exec。
+// 零新 Op、零 .plc 影响（builtins 为运行时 dict；GETGLOBAL miss 回落 builtins 现成）。
+
+// 当前脚本调用方的模块 env dict。native 执行期 vm.co->ci 即脚本调用方帧
+//（n_super 零参同型依据）；沿 prev 链回溯覆盖"native 调 native"嵌套
+static Dict* caller_env(VM& vm) {
+  for (CallInfo* ci = vm.co->ci; ci; ci = ci->prev) {
+    if (!ci->func || !v_is_ptr(*ci->func) || v_ptr(*ci->func)->tt != T_FUNCTION) continue;
+    Function* fn = (Function*)v_ptr(*ci->func);
+    if (fn->nupvals < 1 || !fn->upvals[0]) continue;
+    Value ev = *fn->upvals[0]->slot;
+    if (v_is_ptr(ev) && v_ptr(ev)->tt == T_DICT) return (Dict*)v_ptr(ev);
+  }
+  return nullptr;
+}
+
+static Value n_globals(VM& vm, uint32_t, int nargs, Dict*) {
+  NARGC(nargs, 0);
+  Dict* env = caller_env(vm);
+  if (!env) pyl_error(vm, EXC_RUNTIME, "globals(): no module environment in scope");
+  return v_ptrv(env);
+}
+
+// vars([obj])：无参≡globals()；Instance→attrs / Module→globals / Type→dict（活引用，
+// 改动直接反映——CPython __dict__ 同感）。__dict__ 属性语法位不提供（已知差异记档）
+static Value n_vars(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs == 0) {
+    Dict* env = caller_env(vm);
+    if (!env) pyl_error(vm, EXC_RUNTIME, "vars(): no module environment in scope");
+    return v_ptrv(env);
+  }
+  if (nargs != 1) pyl_error(vm, EXC_TYPE, "vars() takes at most 1 argument");
+  Value v = ARG(0);
+  if (v_is_ptr(v)) {
+    GCObject* o = v_ptr(v);
+    if (o->tt == T_INSTANCE) {
+      Instance* in = (Instance*)o;
+      if (!in->attrs) {  // 惰性 attrs：物化空 dict（与首次 setattr 同效）
+        in->attrs = pyl_new_dict(vm);
+        in->attrs_version++;
+      }
+      return v_ptrv(in->attrs);
+    }
+    if (o->tt == T_MODULE) return v_ptrv(((Module*)o)->globals);
+    if (o->tt == T_TYPE) {
+      Type* t = (Type*)o;
+      if (!t->dict) t->dict = pyl_new_dict(vm);
+      return v_ptrv(t->dict);
+    }
+  }
+  pyl_error(vm, EXC_TYPE, "vars() argument must have __dict__");
+}
+
+// dir(obj)：聚合各命名面键为排序去重 List。与 CPython 差异：无参形式不支持
+//（无 locals 可枚举）；不调 __dir__ 钩子（仓内无此协议）；非 str 键跳过
+//（vars() 改造过的 dict 可能有）；内建类型列注册方法面子集
+static void dir_collect(std::vector<Value>& out, Dict* d) {
+  if (!d) return;
+  for (uint32_t i = 0; i < d->esize; i++) {
+    Value k = d->entries[i].k;
+    if (k == VAL_UNDEF) continue;
+    if (!(v_is_ptr(k) && v_ptr(k)->tt == T_STR)) continue;
+    out.push_back(k);
+  }
+}
+static bool dir_str_lt(Value a, Value b) {
+  Str* x = (Str*)v_ptr(a);
+  Str* y = (Str*)v_ptr(b);
+  uint32_t n = x->len < y->len ? x->len : y->len;
+  int c = memcmp(x->data, y->data, n);
+  return c ? c < 0 : x->len < y->len;
+}
+static Value n_dir(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  if (nargs != 1) pyl_error(vm, EXC_TYPE, "dir() takes exactly 1 argument (no-argument form unsupported: no locals to enumerate)");
+  Value v = ARG(0);
+  std::vector<Value> ks;
+  if (v_is_ptr(v)) {
+    GCObject* o = v_ptr(v);
+    if (o->tt == T_INSTANCE) {
+      Instance* in = (Instance*)o;
+      dir_collect(ks, in->attrs);
+      for (uint32_t i = 0; i < in->type->nmro; i++) dir_collect(ks, in->type->mro[i]->dict);
+    } else if (o->tt == T_TYPE) {
+      Type* t = (Type*)o;
+      for (uint32_t i = 0; i < t->nmro; i++) dir_collect(ks, t->mro[i]->dict);
+      if (t->prim_kind != 0xFF) {  // prim 类型对象：实例方法表 + 类方法 dict
+        dir_collect(ks, vm.method_tables[t->prim_kind]);
+        if (vm.prim_types[t->prim_kind]) dir_collect(ks, vm.prim_types[t->prim_kind]->dict);
+      }
+    } else if (o->tt == T_MODULE) {
+      dir_collect(ks, ((Module*)o)->globals);
+    }
+  }
+  {  // 内建值：方法表 + prim 类型类方法（int/float 无方法表则空——注册面子集）
+    PrimKind k = pyl_prim_kind(vm, v);
+    if (k != PK_NONE && !(v_is_ptr(v) && (v_ptr(v)->tt == T_INSTANCE || v_ptr(v)->tt == T_TYPE ||
+                                          v_ptr(v)->tt == T_MODULE))) {
+      dir_collect(ks, vm.method_tables[k]);
+      if (vm.prim_types[k]) dir_collect(ks, vm.prim_types[k]->dict);
+    }
+  }
+  std::sort(ks.begin(), ks.end(), dir_str_lt);
+  List* out = pyl_new_list(vm);
+  for (size_t i = 0; i < ks.size(); i++) {
+    if (i && dir_str_lt(ks[i - 1], ks[i]) == false && dir_str_lt(ks[i], ks[i - 1]) == false) continue;
+    list_push(vm, out, ks[i]);
+  }
+  return v_ptrv(out);
+}
+
+// ascii(obj)：repr 后非 ASCII 码点转义（\xXX / \uXXXX / \UXXXXXXXX 小写十六进制，
+// CPython 同形）；repr 已转义 <0x20/0x7F（repr.cpp str_escape）。StrBuf 为纯 C 缓冲
+//（vm.alloc_fn 直配，无 GC 点）——r 的消费在 finish 的首次 GC 分配前完成
+static Value n_ascii(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  Str* r = pyl_repr(vm, ARG(0));
+  StrBuf sb;
+  sb.init();
+  uint32_t i = 0;
+  while (i < r->len) {
+    uint32_t adv;
+    uint32_t cp = pyl_utf8_get((const uint8_t*)r->data + i, &adv);
+    if (cp < 0x80) {
+      sb.putc1(vm, r->data[i]);
+    } else if (cp < 0x100) {
+      sb.printfmt(vm, "\\x%02x", cp);
+    } else if (cp < 0x10000) {
+      sb.printfmt(vm, "\\u%04x", cp);
+    } else {
+      sb.printfmt(vm, "\\U%08x", cp);
+    }
+    i += adv;
+  }
+  return v_ptrv(sb.finish(vm, false));
+}
+
+// assert_(v[, msg])——Lua assert 函数语义（Python 生态口径）。assert 是关键字、
+// 表达式位不可达（parser "unexpected keyword in expression"），函数名带下划线避让
+//（2026-11-23 用户裁定换名）。真值原样返回；假值：msg 为异常实例→原样上抛、
+// 其他→AssertionError(str(msg))、缺省→AssertionError（Lua 默认文案）
+static Value n_assert(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  if (pyl_truthy(vm, ARG(0))) return ARG(0);
+  if (nargs >= 2 && !v_is_none(ARG(1))) {
+    Value m = ARG(1);
+    Value base;
+    if (v_is_ptr(m) && v_ptr(m)->tt == T_INSTANCE &&
+        dict_get(vm, vm.builtins, v_ptrv(pyl_str_c(vm, "BaseException")), &base) &&
+        isinstance_impl(vm, m, base)) {
+      pyl_throw(vm, m);  // Lua：错误值原样上抛（m 驻调用方实参区=已生根）
+    }
+    Str* s = pyl_strvalue(vm, m);
+    pyl_error(vm, EXC_ASSERT, "%s", s->data);
+  }
+  pyl_error(vm, EXC_ASSERT, "assertion failed!");
+}
+
+// 编译失败 → 脚本层 SyntaxError（_prelude 类；pyl_compile 已打 stderr 诊断，异常
+// 只携粗粒度消息）。prelude 未跑（类缺失）兜底 ValueError。构造经 pyl_call
+//（类可调用），上抛走 pyl_throw（OP_RAISE 同型；vm.err 先置再分配 __context__）
+static void raise_syntax(VM& vm, const char* chunk) {
+  Value cls;
+  if (dict_get(vm, vm.builtins, v_ptrv(pyl_str_c(vm, "SyntaxError")), &cls) &&
+      v_is_ptr(cls) && v_ptr(cls)->tt == T_TYPE) {
+    char msg[96];
+    snprintf(msg, sizeof msg, "invalid syntax (%s)", chunk);
+    Value arg = v_ptrv(pyl_str_c(vm, msg));
+    Value exc = pyl_call(vm, cls, &arg, 1);
+    pyl_throw(vm, exc);
+  }
+  pyl_error(vm, EXC_VALUE, "SyntaxError: compilation failed (%s)", chunk);
+}
+
+// eval/exec 公共段：源（str 按 mode 即时编译 / 编译产物函数校验）+ env 解析
+//（globals 须 dict，缺省=调用方模块 env；无 locals 参数——Proto 无局部名表，
+// 公开差异记档）。GC：gc_alloc 不触发回收（回收仅在显式 gc_check 点）——
+// proto/fn/env 间的 C 局部窗口安全；pyl_call 压参后 fn 及其引用链驻栈生根
+static Proto* eval_src_or_fn(VM& vm, Value srcv, bool eval_mode, const char* chunk) {
+  if (v_is_ptr(srcv) && v_ptr(srcv)->tt == T_STR) {
+    Str* src = (Str*)v_ptr(srcv);
+    std::string source(src->data, src->len);
+    if (eval_mode) source = "return (" + source + ")";
+    return pyl_compile(vm, source.data(), (uint32_t)source.size(), chunk, "__main__");
+  }
+  if (v_is_ptr(srcv) && v_ptr(srcv)->tt == T_FUNCTION) {
+    Function* fn = (Function*)v_ptr(srcv);
+    // 仅收编译产物（模块顶层闭包 nupvals==1）：普通用户函数 proto 可有额外
+    // 捕获 upval，pyl_make_module_fn 造 1-upval 壳执行会 OOB 读
+    if (fn->nupvals != 1 || !fn->p || fn->p->nupvals != 1)
+      pyl_error(vm, EXC_TYPE, "argument must be a compiled chunk or str");
+    return fn->p;
+  }
+  pyl_error(vm, EXC_TYPE, "argument must be a str or compiled chunk");
+}
+static Dict* eval_env(VM& vm, Value gv) {
+  if (v_is_none(gv)) {
+    Dict* env = caller_env(vm);
+    if (!env) pyl_error(vm, EXC_RUNTIME, "no module environment in scope");
+    return env;
+  }
+  if (!(v_is_ptr(gv) && v_ptr(gv)->tt == T_DICT))
+    pyl_error(vm, EXC_TYPE, "globals must be a dict");
+  return (Dict*)v_ptr(gv);
+}
+
+// compile(source, filename, mode) → 零参模块函数（env=新空 dict；eval/exec 以
+// "同一 Proto 换 env 重建"复执行——code 对象 env 无关性）。三参必填（CPython 同型
+// 签名）。mode：'exec' / 'eval'（单表达式）/ 'single'（≡exec，REPL 交互语义不提供）
+static Value n_compile(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 3);
+  if (!(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_STR))
+    pyl_error(vm, EXC_TYPE, "compile() filename must be a str");
+  if (!(v_is_ptr(ARG(2)) && v_ptr(ARG(2))->tt == T_STR))
+    pyl_error(vm, EXC_TYPE, "compile() mode must be a str");
+  const char* chunk = ((Str*)v_ptr(ARG(1)))->data;
+  const char* mode = ((Str*)v_ptr(ARG(2)))->data;
+  bool is_eval = !strcmp(mode, "eval");
+  if (!is_eval && strcmp(mode, "exec") && strcmp(mode, "single"))
+    pyl_error(vm, EXC_VALUE, "compile() mode must be 'exec', 'eval' or 'single'");
+  Proto* p = eval_src_or_fn(vm, ARG(0), is_eval, chunk);
+  if (!p) raise_syntax(vm, chunk);
+  return pyl_make_module_fn(vm, p, pyl_new_dict(vm));
+}
+
+// eval(src|fn[, globals])——单表达式求值，返回表达式值
+static Value n_eval(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  if (nargs > 2) pyl_error(vm, EXC_TYPE, "eval() takes at most 2 arguments (locals not supported)");
+  Proto* p = eval_src_or_fn(vm, ARG(0), true, "<string>");
+  if (!p) raise_syntax(vm, "<string>");
+  return pyl_call(vm, pyl_make_module_fn(vm, p, eval_env(vm, nargs >= 2 ? ARG(1) : VAL_NONE)), nullptr, 0);
+}
+
+// exec(src|fn[, globals])——语句执行，弃返回值（CPython 同返 None）
+static Value n_exec(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  if (nargs > 2) pyl_error(vm, EXC_TYPE, "exec() takes at most 2 arguments (locals not supported)");
+  Proto* p = eval_src_or_fn(vm, ARG(0), false, "<string>");
+  if (!p) raise_syntax(vm, "<string>");
+  pyl_call(vm, pyl_make_module_fn(vm, p, eval_env(vm, nargs >= 2 ? ARG(1) : VAL_NONE)), nullptr, 0);
+  return VAL_NONE;
+}
+
 // ---------------- open() / 文件构造 ----------------
 // open(path, mode='r')：mode 支持 r/w/a + 可选 b/+（'x' 暂不支持）；
 // encoding 参数接受 utf-8/None（字符串按字节透明存取，UTF-8 天然兼容）
@@ -1522,6 +1780,15 @@ void rt_register_core(VM& vm) {
   reg_native(vm, "hex", n_hex);
   reg_native(vm, "oct", n_oct);
   reg_native(vm, "bin", n_bin);
+  // 反射与动态执行（2026-11-23）
+  reg_native(vm, "dir", n_dir);
+  reg_native(vm, "globals", n_globals);
+  reg_native(vm, "vars", n_vars);
+  reg_native(vm, "ascii", n_ascii);
+  reg_native(vm, "assert_", n_assert);
+  reg_native(vm, "compile", n_compile);
+  reg_native(vm, "eval", n_eval);
+  reg_native(vm, "exec", n_exec);
 }
 
 // ---------------- 生命周期 ----------------
@@ -1588,6 +1855,27 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->frozenset_type = new_prim_type(*vm, "frozenset", PK_SET);
   // bool <: int
   vm->prim_types[PK_BOOL] = new_prim_type_with_base(*vm, "bool", PK_BOOL, vm->prim_types[PK_INT]);
+  // object 根类（2026-11-23）：一切 Type 的公共尾。prim 类型 mro 尾接（容量已在
+  // new_prim_type 预留；PK_BOUND 别名 PK_NATIVEFN 去重防二次越界写）+ n_create_class
+  // 零基类注入配套 → isinstance(x, object) / issubclass(AnyType, object) 对一切值成立
+  {
+    Type* obj = (Type*)gc_alloc(*vm, T_TYPE, sizeof(Type) + sizeof(Type*));
+    obj->name = pyl_str_c(*vm, "object");
+    obj->dict = pyl_new_dict(*vm);
+    obj->prim_kind = 0xFF;
+    obj->mro = (Type**)((char*)obj + sizeof(Type));
+    obj->mro[0] = obj;
+    obj->nmro = 1;
+    vm->object_type = obj;
+    dict_set(*vm, vm->builtins, v_ptrv(pyl_str_c(*vm, "object")), v_ptrv(obj));
+    for (int k = 0; k < PK_MAX; k++) {
+      Type* t = vm->prim_types[k];
+      if (!t) continue;
+      if (t->nmro > 0 && t->mro[t->nmro - 1] == obj) continue;  // 别名去重（PK_BOUND）
+      t->mro[t->nmro++] = obj;
+    }
+    vm->frozenset_type->mro[vm->frozenset_type->nmro++] = obj;
+  }
   // 基础类型作为可调用对象暴露到 builtins（list()/int()/str()...）
   {
     static const struct { PrimKind k; const char* name; } PT[] = {

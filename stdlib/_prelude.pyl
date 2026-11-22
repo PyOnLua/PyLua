@@ -52,6 +52,8 @@ class RuntimeError(Exception):
     pass
 class StopIteration(Exception):
     pass
+class SyntaxError(Exception):  # eval/compile 族运行期编译失败（2026-11-23；native
+    pass                       # raise_syntax 经类可调用构造实例上抛；stderr 诊断先行）
 class TypeError(Exception):
     pass
 class ValueError(Exception):
@@ -223,3 +225,21 @@ def help(obj):
         print(str(name) + ':\n' + str(doc))
     else:
         print('no documentation found for ' + str(name))
+
+# aiter/anext（2026-11-23）：async 迭代协议内建（CPython 3.10 对齐）。aiter 同步调
+# __aiter__（async for 脱糖同型，codegen 1927）；anext 为 async def——返回协程体惰性，
+# __anext__ 在 await 时才调（CPython 观感一致）；default 走哨兵（缺省穿透重抛
+# StopAsyncIteration）。默认值调用期求值（v0.11 thunk）下全局哨兵名每次查找生效。
+def aiter(it):
+    return it.__aiter__()
+class _AnextSentinel:
+    pass
+_ANEXT_DEFAULT = _AnextSentinel()
+del _AnextSentinel
+async def anext(it, default=_ANEXT_DEFAULT):
+    try:
+        return await it.__anext__()
+    except StopAsyncIteration:
+        if default is not _ANEXT_DEFAULT:
+            return default
+        raise

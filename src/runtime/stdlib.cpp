@@ -1748,6 +1748,15 @@ void rt_register_stdlib(VM& vm) {
     Tuple* vi = pyl_new_tuple(vm, vi5, 5);
     dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "version_info")), v_ptrv(vi));
   }
+  {  // sys.pylua_version_info——项目自身版本三元组（PyPy sys.pypy_version_info 同型）。
+     // version_info 仍报 3.10.0=语言兼容级别（库代码 >= (3,x) 门控按 py3 通过；v0.12
+     // 裁定，2026-11-23 复议维持）；此处从 PYLUA_VERSION 宏运行期解析保单一来源
+    int vmaj = 0, vmin = 0, vpat = 0;
+    std::sscanf(PYLUA_VERSION, "%d.%d.%d", &vmaj, &vmin, &vpat);
+    Value pv3[3] = { pyl_int(vm, vmaj), pyl_int(vm, vmin), pyl_int(vm, vpat) };
+    Tuple* pv = pyl_new_tuple(vm, pv3, 3);
+    dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "pylua_version_info")), v_ptrv(pv));
+  }
 #ifdef _WIN32
   dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "platform")), v_ptrv(pyl_str_c(vm, "win32")));
 #else
