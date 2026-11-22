@@ -1,0 +1,5 @@
+arity: g2() missing required positional argument: 'b'
+dead-after-err
+kwonly: gk() missing required keyword-only argument: 'k'
+thunk: thud
+alive

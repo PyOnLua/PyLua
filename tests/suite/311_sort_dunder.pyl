@@ -1,0 +1,42 @@
+# 311：sort 全链（2026-11-22 审计修复回归锁）
+# ① pyl_cmp 反射补全：仅定义 __lt__ 的类（CPython 最常见形态）a>b 方向曾恒判 0
+#   ——list.sort() 静默不排序、`>` 恒 False；② m_list_sort 键/归并缓冲改 pinned
+# GC List（裸 malloc 数组跨用户 key/__lt__ 调用被收——307 cmp_to_key 压测崩）
+class P:
+    def __init__(self, v):
+        self.v = v
+    def __lt__(self, o):
+        return self.v < o.v
+a, b = P(2), P(1)
+print(a < b, a > b, a <= b, P(1) < P(3))
+xs = [P(3), P(1), P(2)]
+xs.sort()
+print([x.v for x in xs])
+print([x.v for x in sorted([P(3), P(1), P(2)])])
+xs.sort(reverse=True)
+print([x.v for x in xs])
+ys = [P((i * 7919) % 200) for i in range(200)]
+ys.sort()
+ok = True
+for i in range(199):
+    if ys[i].v > ys[i + 1].v:
+        ok = False
+print('200-elem', ok)
+import gc
+gc.stress_on()
+zs = [P((i * 7919) % 200) for i in range(200)]
+zs.sort()
+ok2 = True
+for i in range(199):
+    if zs[i].v > zs[i + 1].v:
+        ok2 = False
+print('stress', ok2)
+gc.stress_off()
+def bad_key(x):
+    xs2.append(x)  # key 函数中变更列表：应 ValueError（CPython 同型）
+    return x.v
+xs2 = [P(3), P(1), P(2)]
+try:
+    xs2.sort(key=bad_key)
+except ValueError as e:
+    print('mutated:', e)

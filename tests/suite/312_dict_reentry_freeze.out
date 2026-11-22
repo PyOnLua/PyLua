@@ -1,0 +1,5 @@
+eq-reentry 3 7 True
+hash-reentry 3 999 12
+caught boom
+gc-alive True
+roundtrip 2 3

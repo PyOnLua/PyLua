@@ -491,7 +491,24 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
     return nullptr;
   }
   Reader r{body.data(), body.size(), 0, false};
+  // 【审计 P1 2026-11-22】反序列化全程 freeze：半建 Proto 树仅存于 C++ 局部
+  //（name/source/常量/子 Proto 向量），任一分配失败触发的紧急 gc_full 会把整棵
+  // 半建树当垃圾扫走——重试成功后装入已释放指针（Lua lundump 是增量锚定：子
+  // Proto 即建即挂父链）。deser 内部无 gc_check 安全点、失败走 nullptr 返回，
+  // freeze 即足够；唯一 longjmp 源是 OOM pyl_error——经本地 setjmp 先解冻再
+  // 重抛（core/serialize.cpp 同型纪律）
+  vm.gc.freeze++;
+  jmp_buf dz_jb;
+  jmp_buf* volatile dz_saved = vm.recover;
+  if (setjmp(dz_jb)) {
+    vm.recover = dz_saved;
+    vm.gc.freeze--;
+    pyl_throw(vm, vm.err);  // 先解冻再重抛（非返回 unwind）
+  }
+  vm.recover = &dz_jb;
   Proto* p = deser_proto(vm, r, ver >= 2, ver >= 4, ver >= 6);
+  vm.recover = dz_saved;
+  vm.gc.freeze--;
   return p;
 }
 

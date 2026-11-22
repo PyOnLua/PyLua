@@ -1,0 +1,31 @@
+# 310：生成器首启错误窗口（2026-11-22 审计 P0 回归锁）
+# 懒启动 bind_args 在 vm.co 已切换后执行——错误曾落恢复者 recover 走错协程链
+#（base_ci.prev 空写，确定性段错误）。现应可捕获、生成器转 DEAD、进程存活。
+def g2(a, b):
+    yield a
+def gk(a, *, k):
+    yield a
+def raise_():
+    raise ValueError('thud')
+def gd(a, b=raise_()):  # 默认值 thunk：首启 bind_args 期求值抛错（v0.11 调用期求值）
+    yield a
+it = g2(1)
+try:
+    next(it)
+except TypeError as e:
+    print('arity:', e)
+try:
+    next(it)
+except StopIteration:
+    print('dead-after-err')
+it2 = gk(1)
+try:
+    it2.send(None)
+except TypeError as e:
+    print('kwonly:', e)
+it3 = gd(1)
+try:
+    next(it3)
+except ValueError as e:
+    print('thunk:', e)
+print('alive')

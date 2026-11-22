@@ -170,6 +170,9 @@ Value pyl_make_exc(VM& vm, ExcKind kind, const char* msg) {
   }
   Instance* in = (Instance*)gc_alloc(vm, T_INSTANCE, sizeof(Instance));
   in->type = t;
+  in->attrs = nullptr;  // 【审计 P2 2026-11-22】先置空再分配：pyl_new_dict 内 gc_alloc
+                        // 失败的紧急 gc_full 会 traverse 已链入的半建实例——attrs
+                        // 此前为垃圾指针（precall T_TYPE 路径同型，vm.cpp:1437）
   in->attrs = pyl_new_dict(vm);
   Value m = v_ptrv(pyl_str_new(vm, msg, (uint32_t)strlen(msg), false));
   Value at = v_ptrv(pyl_new_tuple(vm, &m, 1));
@@ -2542,7 +2545,38 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
     Function* fn = (Function*)v_ptr(co->gen_func);
     co->gen_func = VAL_NONE;
     co->gen_args = nullptr;
+    // 【审计 P0 2026-11-22】首启 bind_args 错误窗口接管：此刻 vm.co 已切到本协程、
+    // rf 已压栈，pyl_error（缺参/坏 kw/默认值 thunk 抛）若落**恢复者** recover，
+    // unwind 会按生成器的 ci 链走到 base_ci.prev==nullptr 空写（确定性段错误，
+    // 4 行脚本复现），且 vm.resume_top 悬挂。本地 setjmp 接管：弹半压帧 → 与
+    // err_pending 同型的死亡传播路径（Lua lua_resume 对 precall 期错误置协程
+    // DEAD、状态码返回恢复者，同型）
+    jmp_buf jb;
+    jmp_buf* saved_recover0 = vm.recover;
+    vm.recover = &jb;
+    if (setjmp(jb)) {
+      vm.recover = saved_recover0;
+      CallInfo* bad = co->ci;  // 半压帧弹出（unwind 同型：upval 关闭+水位收缩+回收）
+      if (bad != &co->base_ci) {
+        close_upvals_from(vm, bad->base);
+        co->ci = bad->prev;
+        co->ci->next = nullptr;
+        stack_shrink_top(co, (uint32_t)(bad->func - co->stack));
+        ci_free(vm, bad);
+      }
+      co->status = CO_DEAD;
+      co->yield_value = vm.err;
+      gc_barrier(vm, (GCObject*)co, co->yield_value);
+      co->err_flag = 1;
+      vm.err_pending = 0;
+      vm.co = rf.caller;
+      vm.co->status = CO_RUNNING;
+      vm.resume_top = rf.prev;
+      *errored = true;
+      return co->yield_value;
+    }
     push_pyframe(vm, 0, fn, n, kw);
+    vm.recover = saved_recover0;
     r = pylV_execute(vm, co->ci->proto->code, &co->base_ci);
   } else {
     r = pylV_execute(vm, co->pc, &co->base_ci);

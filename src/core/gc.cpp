@@ -959,11 +959,14 @@ void gc_barrier(VM& vm, GCObject* holder, Value v) {
   GC& g = vm.gc;
   GCObject* child = v_ptr(v);
   // 三色不变量（增量 major 进行中）：
-  //   PROPAGATE：黑持当前白 → holder 重灰（重遍历补标）
-  //   SWEEP：标记已收敛——前向屏障：黑容器写入旧白（候选）子 → 子涂当前白
-  //   （本周期清扫不再判死；成下轮候选。覆盖跨相位边界写入的窗口）
+  //   PROPAGATE：黑持**任意白**子 → holder 重灰（重遍历补标）。双白位判定
+  //   （2026-11-22 审计修正，Lua lgc.c iswhite 同型——testbits(WHITE0|WHITE1)）：
+  //   当前白=周期内新分配（本清扫不判死，重灰属稳妥）；**旧白=本轮死候选**——
+  //   黑容器在窗口期移入仅经此边可达的旧白对象时，atomic 只重扫根不重扫黑
+  //   容器，不重灰即 sweep 释放 → 活容器悬垂
+  //   SWEEP：清扫原子化（major_atomic 同步完成）——无跨相位窗口，无需前向屏障
   if (g.phase == GCS_PROPAGATE && (holder->marked & 0x3) == GC_BLACK &&
-      (child->marked & 0x3) == g_white(vm)) {
+      (child->marked & 0x3) <= GC_WHITE1) {
     holder->marked = (uint16_t)((holder->marked & ~(uint16_t)0x3u) | GC_GRAY);
     gray_push(vm, holder);
 }

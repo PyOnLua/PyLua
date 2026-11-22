@@ -10,7 +10,9 @@
 //   r<idx>e 回引（memo 根：list/dict/set/实例；tuple/frozenset/range 不可变不作根）
 // 错误消息格式与脚本版一致（"serialize: <msg> at <pos>"，pos 为字节偏移）。
 // GC 纪律：编解码递归大量分配 + __getstate__/__setstate__/cls() 回调跑用户脚本
-// → 两入口 gc.freeze++ 包裹；fail() 先解冻再 pyl_error（非返回 unwind）。
+// → 两入口 gc.freeze++ 包裹；任何 pyl_error/回调异常 longjmp 统一落入口本地
+// setjmp：freeze-- + （dumps 侧 pyl_sb_cleanup 半成品缓冲）+ 重抛（2026-11-22
+// 审计：原散点解冻覆盖不了回调抛错，freeze 卡 >0 即该 VM 永久禁 GC）。
 
 #include "../pyl.h"
 #include <cstring>
@@ -37,8 +39,8 @@ struct SerEnc {
   explicit SerEnc(VM& v) : vm(v) { sb.init(); }
 
   [[noreturn]] void fail_type(const char* t) {
-    sb.free_buf(vm);
-    vm.gc.freeze--;
+    // 【审计 P1 2026-11-22】freeze/缓冲清理统一交入口 setjmp 落地（pyl_sb_cleanup
+    // + freeze--）：此处散点解冻与落地并存会双重递减
     pyl_error(vm, EXC_TYPE, "cannot serialize %s", t);
   }
   void put_i64(int64_t x) {  // 十进制（i..e / R 段 / num 前缀复用）
@@ -71,7 +73,7 @@ struct SerEnc {
   }
 
   void enc(Value v) {
-    if (++depth > 512) { sb.free_buf(vm); vm.gc.freeze--; pyl_error(vm, EXC_VALUE, "serialize: too deep"); }
+    if (++depth > 512) pyl_error(vm, EXC_VALUE, "serialize: too deep");  // 清理统一走入口落地
     if (v_is_none(v)) { sb.putc1(vm, 'N'); depth--; return; }
     if (v == VAL_TRUE) { sb.putc1(vm, 'T'); depth--; return; }
     if (v == VAL_FALSE) { sb.putc1(vm, 'F'); depth--; return; }
@@ -223,7 +225,7 @@ struct SerDec {
     char msg[160];
     vsnprintf(msg, sizeof msg, fmt, ap);
     va_end(ap);
-    vm.gc.freeze--;  // pyl_error 非返回 unwind——先解冻
+    // 【审计 P1 2026-11-22】freeze-- 统一交入口 setjmp 落地（散点解冻并存会双重递减）
     pyl_error(vm, EXC_VALUE, "serialize: %s at %u", msg, i);
   }
   uint8_t peek() {
@@ -456,12 +458,30 @@ struct SerDec {
 Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "dumps() takes exactly one argument");
   vm.gc.freeze++;
-  SerEnc e(vm);
-  e.enc(SR_ARG(0));
-  Str* out = pyl_str_raw(vm, e.sb.p, e.sb.len);
-  e.sb.free_buf(vm);
-  vm.gc.freeze--;
-  return v_ptrv(out);
+  // 【审计 P1 2026-11-22】__getstate__ 可抛用户异常：longjmp 曾跳过 freeze-- →
+  // 该 VM 永久禁 GC（无界堆增长，release 尾声 teardown 段错误味）。本地 setjmp
+  // 落地统一解冻+重抛；半成品 sb 经登记链由 pyl_sb_cleanup 释放（不读本帧局部
+  // ——setjmp 后变更局部读值纪律）；enc/fail_type/深度检的散点解冻已并入落地
+  jmp_buf dz_jb;
+  jmp_buf* volatile dz_saved = vm.recover;
+  if (setjmp(dz_jb)) {
+    vm.recover = dz_saved;
+    vm.gc.freeze--;
+    pyl_sb_cleanup(vm, &dz_jb);
+    pyl_throw(vm, vm.err);
+  }
+  vm.recover = &dz_jb;
+  {
+    SerEnc e(vm);
+    pyl_sb_register(vm, &e.sb);
+    e.enc(SR_ARG(0));
+    Str* out = pyl_str_raw(vm, e.sb.p, e.sb.len);  // 登记期分配：OOM 落地经 sb_cleanup 回收
+    pyl_sb_unregister(vm, &e.sb);
+    e.sb.free_buf(vm);
+    vm.gc.freeze--;
+    vm.recover = dz_saved;
+    return v_ptrv(out);
+  }
 }
 
 // ---- VM 级全局注册表（v0.11：loads 缺省类名→类映射；挂 builtins __ser_reg）----
@@ -511,12 +531,23 @@ Value pyl_ser_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!classes) classes = ser_registry(vm);
   Str* s = (Str*)v_ptr(sv);
   vm.gc.freeze++;
-  uint32_t sp = gc_pin(vm, sv);  // 解码期间保活输入串
+  // 【审计 P1 2026-11-22】cls()/__setstate__ 回调可抛：longjmp 曾跳过 freeze-- →
+  // 该 VM 永久禁 GC。本地 setjmp 落地统一解冻+重抛（SerDec::fail 散点解冻已并入）
+  jmp_buf dz_jb;
+  jmp_buf* volatile dz_saved = vm.recover;
+  if (setjmp(dz_jb)) {
+    vm.recover = dz_saved;
+    vm.gc.freeze--;
+    pyl_throw(vm, vm.err);
+  }
+  vm.recover = &dz_jb;
+  uint32_t sp = gc_pin(vm, sv);  // 解码期间保活输入串（longjmp 残留 pin=一帧过度保活，自愈）
   SerDec d(vm, s->data, s->len);
   Value r = d.dec(classes);
-  if (d.i != d.n) { gc_unpin(vm, sp); d.fail("trailing data"); }
+  if (d.i != d.n) d.fail("trailing data");
   gc_unpin(vm, sp);
   vm.gc.freeze--;
+  vm.recover = dz_saved;
   return r;
 }
 

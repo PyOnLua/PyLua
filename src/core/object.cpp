@@ -327,37 +327,78 @@ static int bytes_content_cmp(Value a, Value b) {
 // ---------------- Dict：紧凑条目 + 开放寻址索引（保插入序） ----------------
 constexpr uint32_t DICT_TOMB = 0xFFFFFFFF;  // 索引表墓碑
 
+// 【审计 P1 2026-11-22·重入防御】搬迁环内 pyl_hash 可跑用户 __hash__，其可再入
+// 改 d：旧实现持 d->entries 跨用户调用（UAF 读）、终局释放已被再入 rehash 换掉
+// 的旧数组（双释放）。现改为：活条目快照入 pinned List（快照环无用户代码）→
+// 从快照重建（hash 环只读快照，GC 可见）→ 双哨兵（entries 指针 + gen）检测再入：
+// 变了即弃本趟整体重试（以再入后现态为准；容量随动上调），8 次上限后
+// RuntimeError（病态 __hash__ 防线，CPython 变更即 RuntimeError 同型）
 static void dict_rehash(VM& vm, Dict* d, uint32_t new_ecap) {
-  Entry* ne = (Entry*)pyl_realloc_checked(vm, nullptr, 0, new_ecap * sizeof(Entry));
-  uint32_t nicap = 8;
-  while (nicap < new_ecap * 2) nicap <<= 1;
-  uint32_t* ni = (uint32_t*)pyl_realloc_checked(vm, nullptr, 0, nicap * sizeof(uint32_t));
-  memset(ni, 0, nicap * sizeof(uint32_t));
-  uint32_t n = 0;
-  for (uint32_t i = 0; i < d->esize; i++) {
-    if (d->entries[i].k == VAL_UNDEF) continue;
-    ne[n] = d->entries[i];
-    uint32_t h = (uint32_t)pyl_hash(vm, d->entries[i].k);
-    uint32_t j = h & (nicap - 1);
-    while (ni[j]) j = (j + 1) & (nicap - 1);
-    ni[j] = n + 1;
-    n++;
+  for (int attempt = 0;; attempt++) {
+    if (attempt >= 8) pyl_error(vm, EXC_RUNTIME, "dictionary mutated during resize");
+    while (new_ecap <= d->esize) new_ecap *= 2;  // 再入插入可能已越过原目标容量
+    Entry* old_e = d->entries;
+    uint32_t old_gen = d->gen;
+    List* snap = pyl_new_list(vm);
+    uint32_t pin = gc_pin(vm, v_ptrv(snap));
+    for (uint32_t i = 0; i < d->esize; i++) {
+      if (d->entries[i].k == VAL_UNDEF) continue;
+      list_push(vm, snap, d->entries[i].k);
+      list_push(vm, snap, d->entries[i].v);
+    }
+    Entry* ne = (Entry*)pyl_realloc_checked(vm, nullptr, 0, new_ecap * sizeof(Entry));
+    uint32_t nicap = 8;
+    while (nicap < new_ecap * 2) nicap <<= 1;
+    uint32_t* ni = (uint32_t*)pyl_realloc_checked(vm, nullptr, 0, nicap * sizeof(uint32_t));
+    memset(ni, 0, nicap * sizeof(uint32_t));
+    uint32_t n = 0;
+    bool mutated = false;
+    for (uint32_t i = 0; i + 1 < snap->size; i += 2) {
+      Value k = snap->items[i];
+      ne[n] = {k, snap->items[i + 1]};
+      uint32_t h = (uint32_t)pyl_hash(vm, k);  // 用户 __hash__：可再入改 d
+      if (d->entries != old_e || d->gen != old_gen) { mutated = true; break; }
+      uint32_t j = h & (nicap - 1);
+      while (ni[j]) j = (j + 1) & (nicap - 1);
+      ni[j] = n + 1;
+      n++;
+    }
+    gc_unpin(vm, pin);
+    if (mutated) {  // 快照仍完整（List 自持）——弃本趟重建，按现态重来
+      vm.alloc_fn(vm.alloc_ud, ne, new_ecap * sizeof(Entry), 0);
+      vm.alloc_fn(vm.alloc_ud, ni, nicap * sizeof(uint32_t), 0);
+      continue;
+    }
+    if (d->entries) vm.alloc_fn(vm.alloc_ud, d->entries, d->ecap * sizeof(Entry), 0);
+    if (d->index) vm.alloc_fn(vm.alloc_ud, d->index, d->icap * sizeof(uint32_t), 0);
+    d->entries = ne; d->ecap = new_ecap; d->esize = n; d->elive = n;
+    d->index = ni; d->icap = nicap; d->dead = 0;
+    d->gen++;
+    return;
   }
-  if (d->entries) vm.alloc_fn(vm.alloc_ud, d->entries, d->ecap * sizeof(Entry), 0);
-  if (d->index) vm.alloc_fn(vm.alloc_ud, d->index, d->icap * sizeof(uint32_t), 0);
-  d->entries = ne; d->ecap = new_ecap; d->esize = n; d->elive = n;
-  d->index = ni; d->icap = nicap; d->dead = 0;
-  d->gen++;
 }
 
+// 【审计 P1 2026-11-22·重入防御】pyl_eq 可跑用户 __eq__——其可再入改 d（rehash
+// 换 entries/index 数组、增删改 gen）：Entry&/下标跨 pyl_eq 持有即悬垂读写。
+// 统一模式：键位先拷贝（Value 位级）→ pyl_eq 命中后重验（index 槽仍指原下标
+// 且键位级不变=同键对象）→ 失败即 goto restart 从头再探（mask 按 icap 现取）。
+// pyl_hash(k) 在探测环外（其 __hash__ 再入改 d 时，环内读取全为现态——安全）
 bool dict_get(VM& vm, Dict* d, Value k, Value* out) {
   if (d->elive == 0) return false;
   uint64_t h = pyl_hash(vm, k);
+restart:
   uint32_t j = (uint32_t)h & (d->icap - 1);
   while (d->index[j]) {
     if (d->index[j] != DICT_TOMB) {
-      Entry& e = d->entries[d->index[j] - 1];
-      if (e.k != VAL_UNDEF && pyl_eq(vm, e.k, k)) { *out = e.v; return true; }
+      uint32_t ei = d->index[j] - 1;
+      Value ek = d->entries[ei].k;
+      if (ek != VAL_UNDEF && pyl_eq(vm, ek, k)) {
+        if (d->index[j] == ei + 1 && d->entries[ei].k == ek) {
+          *out = d->entries[ei].v;
+          return true;
+        }
+        goto restart;  // __eq__ 再入改了结构——按现态重探
+      }
     }
     j = (j + 1) & (d->icap - 1);
   }
@@ -366,15 +407,20 @@ bool dict_get(VM& vm, Dict* d, Value k, Value* out) {
 void dict_set(VM& vm, Dict* d, Value k, Value v) {
   if (d->ecap == 0) dict_rehash(vm, d, 8);
   uint64_t h = pyl_hash(vm, k);
+restart:
   uint32_t j = (uint32_t)h & (d->icap - 1);
   while (d->index[j]) {
     if (d->index[j] != DICT_TOMB) {
-      Entry& e = d->entries[d->index[j] - 1];
-      if (e.k != VAL_UNDEF && pyl_eq(vm, e.k, k)) {
-        e.v = v;
-        d->version++;  // 内容变更：IC 失效
-        gc_barrier(vm, (GCObject*)d, v);
-        return;
+      uint32_t ei = d->index[j] - 1;
+      Value ek = d->entries[ei].k;
+      if (ek != VAL_UNDEF && pyl_eq(vm, ek, k)) {
+        if (d->index[j] == ei + 1 && d->entries[ei].k == ek) {
+          d->entries[ei].v = v;
+          d->version++;  // 内容变更：IC 失效
+          gc_barrier(vm, (GCObject*)d, v);
+          return;
+        }
+        goto restart;  // __eq__ 再入改了结构——重探（未命中则走下方插入，语义正确）
       }
     }
     j = (j + 1) & (d->icap - 1);
@@ -398,12 +444,16 @@ void dict_set(VM& vm, Dict* d, Value k, Value v) {
 int32_t dict_find_index(VM& vm, Dict* d, Value k) {
   if (d->elive == 0) return -1;
   uint64_t h = pyl_hash(vm, k);
+restart:
   uint32_t j = (uint32_t)h & (d->icap - 1);
   while (d->index[j]) {
     if (d->index[j] != DICT_TOMB) {
       uint32_t ei = d->index[j] - 1;
-      Entry& e = d->entries[ei];
-      if (e.k != VAL_UNDEF && pyl_eq(vm, e.k, k)) return (int32_t)ei;
+      Value ek = d->entries[ei].k;
+      if (ek != VAL_UNDEF && pyl_eq(vm, ek, k)) {
+        if (d->index[j] == ei + 1 && d->entries[ei].k == ek) return (int32_t)ei;
+        goto restart;
+      }
     }
     j = (j + 1) & (d->icap - 1);
   }
@@ -413,13 +463,15 @@ int32_t dict_find_index(VM& vm, Dict* d, Value k) {
 bool dict_del(VM& vm, Dict* d, Value k) {
   if (d->elive == 0) return false;
   uint64_t h = pyl_hash(vm, k);
+restart:
   uint32_t j = (uint32_t)h & (d->icap - 1);
   while (d->index[j]) {
     if (d->index[j] != DICT_TOMB) {
       uint32_t ei = d->index[j] - 1;
-      Entry& e = d->entries[ei];
-      if (e.k != VAL_UNDEF && pyl_eq(vm, e.k, k)) {
-        e.k = VAL_UNDEF;  // 死槽（迭代时跳过；rehash 时压缩）
+      Value ek = d->entries[ei].k;
+      if (ek != VAL_UNDEF && pyl_eq(vm, ek, k)) {
+        if (!(d->index[j] == ei + 1 && d->entries[ei].k == ek)) goto restart;
+        d->entries[ei].k = VAL_UNDEF;  // 死槽（迭代时跳过；rehash 时压缩）
         d->index[j] = DICT_TOMB;
         d->elive--; d->dead++;
         d->gen++;
@@ -819,30 +871,33 @@ int pyl_cmp(VM& vm, Value a, Value b) {
         // 返回：VAL_UNDEF=未定义该 dunder；否则调用结果。
         // 全序推导：__lt__/> 真值定向；__le__/__ge__ 真值经 __eq__ 分辨相等，
         // 假值则反向（a<=b 不成立 ⇒ a>b）；全部缺失按相等序（两向比较均为假）
-        auto try_dunder = [&](const char* name, Value* rv) -> bool {
-          Value f = type_find_attr(vm, in->type, pyl_str_c(vm, name));
+        // 【2026-11-22 审计连带发现·反射补全】原实现无反射推导：仅定义 __lt__ 的
+        // 类（CPython 最常见形态）在 a>b 方向恒判 0——list.sort() 静默不排序、
+        // `>` 恒 False。CPython 语义：a>b 缺 __gt__ 时经 b.__lt__(b,a)、a<b 缺
+        // __lt__ 时经 b.__gt__(b,a)（同型省 subtype 序）
+        auto try_dunder = [&](Value self, Value other, const char* name, Value* rv) -> bool {
+          Instance* i2 = (Instance*)v_ptr(self);
+          Value f = type_find_attr(vm, i2->type, pyl_str_c(vm, name));
           if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
-            Value args[2] = {a, b};
+            Value args[2] = {self, other};
             *rv = pyl_call(vm, f, args, 2);
             return true;
           }
           return false;
         };
         Value r, e;
-        bool has = try_dunder("__lt__", &r);
-        if (has && v_truthy_raw(r)) return -1;
-        has = try_dunder("__gt__", &r);
-        if (has && v_truthy_raw(r)) return 1;
-        has = try_dunder("__le__", &r);
-        if (has) {
+        if (try_dunder(a, b, "__lt__", &r) && v_truthy_raw(r)) return -1;
+        if (try_dunder(a, b, "__gt__", &r) && v_truthy_raw(r)) return 1;
+        if (try_dunder(b, a, "__lt__", &r) && v_truthy_raw(r)) return 1;   // 反射：a>b ⇔ b<a
+        if (try_dunder(b, a, "__gt__", &r) && v_truthy_raw(r)) return -1;  // 反射：a<b ⇔ b>a
+        if (try_dunder(a, b, "__le__", &r)) {
           if (!v_truthy_raw(r)) return 1;  // a<=b 假 ⇒ a>b
-          bool he = try_dunder("__eq__", &e);
+          bool he = try_dunder(a, b, "__eq__", &e);
           return (he && v_truthy_raw(e)) ? 0 : -1;
         }
-        has = try_dunder("__ge__", &r);
-        if (has) {
-          if (!v_truthy_raw(r)) return -1;
-          bool he = try_dunder("__eq__", &e);
+        if (try_dunder(a, b, "__ge__", &r)) {
+          if (!v_truthy_raw(r)) return -1;  // a>=b 假 ⇒ a<b
+          bool he = try_dunder(a, b, "__eq__", &e);
           return (he && v_truthy_raw(e)) ? 0 : 1;
         }
         return 0;
