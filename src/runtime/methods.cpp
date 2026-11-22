@@ -808,13 +808,32 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   }
   uint32_t sz = l->size;
   if (sz < 2) return VAL_NONE;
-  // 键缓存 + 归并（稳定）：items 与 keys 同步重排
-  Value* items = l->items;
-  Value* keys = (Value*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, sz * sizeof(Value));
-  Value* titem = (Value*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, sz * sizeof(Value));
-  Value* tkey = (Value*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, sz * sizeof(Value));
-  // key 函数/比较器可能抛异常（longjmp）：裸缓冲需保护区，防止每次失败泄漏 3 块内存。
-  // 缓冲指针在 setjmp 前定型，longjmp 后仍可安全释放。
+  // 【审计 P0 2026-11-22】键缓存+归并缓冲全数改 pinned GC List：key 函数与比较器
+  // __lt__ 在指令边界打 gc_check，裸 malloc 数组里的 Value 无根即被收（307
+  // cmp_to_key 压测崩真因——奇数趟 src=titem/tkey 时值仅存于裸数组）。items 亦
+  // 快照入 List：keyf/比较器中途变更列表时算法全程不触 l->items，写回前以尺寸
+  // 哨兵检测（增删必改尺寸），CPython "list modified during sort" 同型
+  List* snap = pyl_new_list(vm);
+  List* keys_l = pyl_new_list(vm);
+  List* ti = pyl_new_list(vm);
+  List* tk = pyl_new_list(vm);
+  uint32_t pin_snap = gc_pin(vm, v_ptrv(snap));
+  uint32_t pin_keys = gc_pin(vm, v_ptrv(keys_l));
+  uint32_t pin_ti = gc_pin(vm, v_ptrv(ti));
+  uint32_t pin_tk = gc_pin(vm, v_ptrv(tk));
+  for (uint32_t i = 0; i < sz; i++) {  // 占位即根：槽位全程 GC 可见，写值零屏障（List 恒 NEW）
+    list_push(vm, snap, VAL_NONE);
+    list_push(vm, keys_l, VAL_NONE);
+    list_push(vm, ti, VAL_NONE);
+    list_push(vm, tk, VAL_NONE);
+  }
+  Value* items = snap->items;
+  Value* keys = keys_l->items;
+  Value* titem = ti->items;
+  Value* tkey = tk->items;
+  memcpy(items, l->items, sz * sizeof(Value));  // 快照（此处无用户代码窗口）
+  // key 函数/比较器可能抛异常（longjmp）：缓冲为 GC 托管 List（无需手清），
+  // 4 个 pin 槽须在重抛前撤销（防过度保活）
   jmp_buf sort_jb;
   jmp_buf* volatile saved_recover = vm.recover;
   Value pending_exc = VAL_NONE;
@@ -823,7 +842,10 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     pending_exc = vm.err;  // volatile 语义经结构成员/参数规避：此值仅在 longjmp 后写一次
   } else {
     vm.recover = &sort_jb;
-    for (uint32_t i = 0; i < sz; i++) keys[i] = keyf == VAL_NONE ? items[i] : pyl_call(vm, keyf, &items[i], 1);
+    for (uint32_t i = 0; i < sz; i++) {
+      keys[i] = keyf == VAL_NONE ? items[i] : pyl_call(vm, keyf, &items[i], 1);
+      if (l->size != sz) pyl_error(vm, EXC_VALUE, "list modified during sort");
+    }
     Value* src_i = items;
     Value* src_k = keys;
     Value* dst_i = titem;
@@ -835,6 +857,7 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
         uint32_t i = lo, j = mid, k = lo;
         while (i < mid && j < hi) {
           int c = pyl_cmp(vm, src_k[i], src_k[j]);
+          if (l->size != sz) pyl_error(vm, EXC_VALUE, "list modified during sort");
           bool take_left = (c == 2) || (reverse ? c > 0 : c <= 0);  // NaN 无序按相等：取左保稳定
           dst_i[k] = take_left ? src_i[i] : src_i[j];
           dst_k[k] = take_left ? src_k[i] : src_k[j];
@@ -848,12 +871,14 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       sw = src_i; src_i = dst_i; dst_i = sw;
       sw = src_k; src_k = dst_k; dst_k = sw;
     }
-    if (src_i != items) memcpy(items, src_i, sz * sizeof(Value));
+    if (l->size != sz) pyl_error(vm, EXC_VALUE, "list modified during sort");
+    memcpy(l->items, src_i, sz * sizeof(Value));  // 写回（l->items 现取：全程未跨用户代码缓存）
     vm.recover = saved_recover;
   }
-  vm.alloc_fn(vm.alloc_ud, titem, sz * sizeof(Value), 0);
-  vm.alloc_fn(vm.alloc_ud, tkey, sz * sizeof(Value), 0);
-  vm.alloc_fn(vm.alloc_ud, keys, sz * sizeof(Value), 0);
+  gc_unpin(vm, pin_tk);
+  gc_unpin(vm, pin_ti);
+  gc_unpin(vm, pin_keys);
+  gc_unpin(vm, pin_snap);
   if (pending_exc != VAL_NONE) pyl_throw(vm, pending_exc);
   return VAL_NONE;
 }

@@ -1,0 +1,53 @@
+# 312：dict 重入防御 + freeze 泄漏（2026-11-22 审计 P1 回归锁）
+# ① dict_get/set/del/dict_rehash 的 Entry&/entries 指针曾跨 pyl_eq/pyl_hash 用户
+# 代码持有——__eq__/__hash__ 再入改同 dict 即悬垂读写（rehash 环内曾可双释放）；
+# ② serialize 用户回调（__getstate__）抛错曾跳过 gc.freeze-- → 该 VM 永久禁 GC
+depth = 0
+class K:
+    def __init__(self, v):
+        self.v = v
+    def __eq__(self, o):
+        global depth
+        if depth == 0 and len(d) < 50:
+            depth += 1
+            d[('x', len(d))] = len(d)  # __eq__ 再入插入（可触发 rehash）
+            depth -= 1
+        return isinstance(o, K) and self.v == o.v
+    def __hash__(self):
+        return self.v % 8
+d = {}
+for i in range(12):
+    d[K(i)] = i
+print('eq-reentry', d[K(3)], d[K(7)], len(d) > 12)
+hmut = {'n': 0}
+class H:
+    def __init__(self, v):
+        self.v = v
+    def __hash__(self):
+        if hmut['n'] == 0:
+            hmut['n'] = 1
+            d2[H(999)] = 999  # rehash 搬迁环内再入插入自身所在 dict
+        return self.v
+    def __eq__(self, o):
+        return isinstance(o, H) and self.v == o.v
+d2 = {}
+for i in range(10):
+    d2[H(i)] = i
+d2[H(10)] = 10
+print('hash-reentry', d2[H(3)], d2[H(999)], len(d2))
+import serialize, gc
+class Bad:
+    def __getstate__(self):
+        raise ValueError('boom')
+try:
+    serialize.dumps(Bad())
+except ValueError as e:
+    print('caught', e)
+drop = [[i] for i in range(300)]
+n1 = gc.stats()['objects']
+drop = None
+gc.collect()
+n2 = gc.stats()['objects']
+print('gc-alive', n2 < n1)
+r = serialize.loads(serialize.dumps({'a': [1, 2], 'b': (3, 4)}))
+print('roundtrip', r['a'][1], r['b'][0])

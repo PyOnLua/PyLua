@@ -1,0 +1,7 @@
+False True False True
+[1, 2, 3]
+[1, 2, 3]
+[3, 2, 1]
+200-elem True
+stress True
+mutated: list modified during sort

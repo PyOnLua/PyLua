@@ -2767,6 +2767,15 @@ struct Codegen {
 // REPL 判定：buf 是否为"单个表达式"（顶层仅一条 ExprStmt，非赋值/语句块）
 bool pyl_repl_is_expr(VM& vm, const char* src, uint32_t len, const char* chunkname) {
   vm.gc.freeze++;
+  // 【审计 P2 2026-11-22】OOM longjmp 先解冻再重抛（同 pyl_compile；词法驻留分配）
+  jmp_buf dz_jb;
+  jmp_buf* volatile dz_saved = vm.recover;
+  if (setjmp(dz_jb)) {
+    vm.recover = dz_saved;
+    vm.gc.freeze--;
+    pyl_throw(vm, vm.err);
+  }
+  vm.recover = &dz_jb;
   Lexer lex(vm, src, len, chunkname ? chunkname : "<string>");
   std::vector<Token> toks = lex.run();
   bool ok = !toks.empty() && lex.err.msg.empty();
@@ -2778,11 +2787,22 @@ bool pyl_repl_is_expr(VM& vm, const char* src, uint32_t len, const char* chunkna
          mod->kids.size() == 1 && mod->kids[0]->kind == NK_ExprStmt;
   }
   vm.gc.freeze--;
+  vm.recover = dz_saved;
   return ok;
 }
 
 bool pyl_check_syntax(VM& vm, const char* src, uint32_t len, const char* chunkname) {
+  vm.compile_roots_n = 0;  // 同 pyl_compile：codegen 亦填 compile_roots，每次复位
   vm.gc.freeze++;
+  // 【审计 P2 2026-11-22】OOM longjmp 先解冻再重抛（同 pyl_compile）
+  jmp_buf dz_jb;
+  jmp_buf* volatile dz_saved = vm.recover;
+  if (setjmp(dz_jb)) {
+    vm.recover = dz_saved;
+    vm.gc.freeze--;
+    pyl_throw(vm, vm.err);
+  }
+  vm.recover = &dz_jb;
   Lexer lex(vm, src, len, chunkname ? chunkname : "<string>");
   std::vector<Token> toks = lex.run();
   bool ok = toks.size() > 0 && lex.err.msg.empty();
@@ -2798,6 +2818,7 @@ bool pyl_check_syntax(VM& vm, const char* src, uint32_t len, const char* chunkna
     }
   }
   vm.gc.freeze--;
+  vm.recover = dz_saved;
   return ok;
 }
 
@@ -2819,11 +2840,27 @@ static void syn_diag(VM& vm, const char* src, uint32_t srclen, const char* chunk
 
 Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname, const char* modname) {
   const char* chunk = chunkname ? chunkname : "<string>";
+  // 【审计 P2 2026-11-22】每次编译复位 compile_roots：曾仅 vm_create 清零——按
+  // VM 生命周期累计，256 饱和后 bytes 常量挂根永久失效（pyl.h 注释承诺的是
+  // "256 个并存"）；编译不可重入（import 在编译结束后才执行），入口复位安全
+  vm.compile_roots_n = 0;
   vm.gc.freeze++;
+  // 【审计 P2 2026-11-22】编译期唯一 longjmp 源=OOM MemoryError：曾跳过 freeze--
+  // → 该 VM 永久禁 GC（无界增长）。本地 setjmp 落地先解冻再重抛；lexer/parser/
+  // codegen 的语法错误走返回路径（自带解冻），不经此通道
+  jmp_buf dz_jb;
+  jmp_buf* volatile dz_saved = vm.recover;
+  if (setjmp(dz_jb)) {
+    vm.recover = dz_saved;
+    vm.gc.freeze--;
+    pyl_throw(vm, vm.err);
+  }
+  vm.recover = &dz_jb;
   Lexer lex(vm, src, len, chunk);
   std::vector<Token> toks = lex.run();
   if (lex.err.msg.size()) {
     vm.gc.freeze--;
+    vm.recover = dz_saved;
     syn_diag(vm, src, len, chunk, lex.err.line,
              lex.err_col ? lex.err_col : lex.tok_col(), lex.err.msg);
     return nullptr;
@@ -2835,6 +2872,7 @@ Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname,
   // 须与 pyl_check_syntax 同口径一并拒绝（否则 codegen 撞空指针或静默改语义）
   if (!mod || ps.err.msg.size()) {
     vm.gc.freeze--;
+    vm.recover = dz_saved;
     // 列取失败点 token（错误路径即时返回，ps.p 即停在该 token）
     uint32_t pcol = 0;
     if (!ps.toks.empty())
@@ -2846,10 +2884,12 @@ Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname,
   Proto* p = cg.compile_toplevel(mod, modname ? modname : "__main__");
   if (!p || cg.err.msg.size()) {
     vm.gc.freeze--;
+    vm.recover = dz_saved;
     syn_diag(vm, src, len, chunk, cg.err.line, 0, cg.err.msg);  // codegen 错误仅行号
     return nullptr;
   }
   vm.gc.freeze--;
+  vm.recover = dz_saved;
   return p;
 }
 
