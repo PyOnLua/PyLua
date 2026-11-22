@@ -27,11 +27,27 @@ namespace pyl {
 static uint8_t g_white(VM& vm) { return vm.gc.current_white & 1; }
 static uint8_t g_other(VM& vm) { return (vm.gc.current_white ^ 1) & 1; }
 
+// P2-1（2026-11-22 审计）：GC 内部数组检查型扩容——失败打印+abort。不可 emergency
+//（自身多在 GC 周期内，且登记不可延迟：漏登记=漏标/漏根→滞后 UAF）；不可抛
+// MemoryError（mid-GC 抛错穿越半态标记链）。终局语义与 gc_registry_abort 同型
+// ——优于此前 nullptr 覆写（realloc 失败旧块仍在，指针被覆写后即 nullptr 解引用）
+[[noreturn]] static void gc_arr_grow_abort(const char* what, size_t nsize) {
+  fprintf(stderr, "pylua: GC internal '%s' grow to %llu bytes failed — aborting\n",
+          what, (unsigned long long)nsize);
+  abort();
+}
+static void* gc_realloc_fatal(void* p, size_t nsize, const char* what) {
+  void* q = realloc(p, nsize);
+  if (!q) gc_arr_grow_abort(what, nsize);
+  return q;
+}
+
 static void gray_push(VM& vm, GCObject* o) {
   GC& g = vm.gc;
   if (g.gray_n == g.gray_cap) {
     g.gray_cap = g.gray_cap ? g.gray_cap * 2 : 256;
-    g.gray = (GCObject**)realloc(g.gray, g.gray_cap * sizeof(GCObject*));
+    g.gray = (GCObject**)gc_realloc_fatal(g.gray, (size_t)g.gray_cap * sizeof(GCObject*),
+                                          "gray");
   }
   g.gray[g.gray_n++] = o;
 }
@@ -557,7 +573,8 @@ static void finals_push(VM& vm, Value v) {
   GC& g = vm.gc;
   if (g.finals_n == g.finals_cap) {
     g.finals_cap = g.finals_cap ? g.finals_cap * 2 : 16;
-    g.finals = (Value*)realloc(g.finals, g.finals_cap * sizeof(Value));
+    g.finals = (Value*)gc_realloc_fatal(g.finals, (size_t)g.finals_cap * sizeof(Value),
+                                        "finals");
   }
   g.finals[g.finals_n++] = v;
 }
@@ -779,7 +796,6 @@ static void major_start(VM& vm) {
 }
 
 static void major_atomic(VM& vm) {
-  GC& g = vm.gc;
   gc_mark_roots(vm, false);  // 重扫根：增量窗口内被栈新引用的对象补灰
   propagate_all(vm, false);
   gc_clear_dead_stack_slices(vm);  // Lua ② atomic 死区清写（sweep 释放后残值不再可被圈回活窗）
@@ -876,7 +892,8 @@ void gc_minor(VM& vm) {
     traverse_obj(vm, h, false);
     if (g.rem2_n == g.rem2_cap) {
       g.rem2_cap = g.rem2_cap ? g.rem2_cap * 2 : 64;
-      g.remembered2 = (GCObject**)realloc(g.remembered2, g.rem2_cap * sizeof(GCObject*));
+      g.remembered2 = (GCObject**)gc_realloc_fatal(g.remembered2,
+          (size_t)g.rem2_cap * sizeof(GCObject*), "remembered2");
     }
     g.remembered2[g.rem2_n++] = h;
   }
@@ -957,7 +974,8 @@ void gc_barrier(VM& vm, GCObject* holder, Value v) {
       holder->marked = (holder->marked & ~GC_AGE_MASK) | AGE_TOUCHED;
       if (g.rem_n == g.rem_cap) {
         g.rem_cap = g.rem_cap ? g.rem_cap * 2 : 64;
-        g.remembered = (GCObject**)realloc(g.remembered, g.rem_cap * sizeof(GCObject*));
+        g.remembered = (GCObject**)gc_realloc_fatal(g.remembered,
+            (size_t)g.rem_cap * sizeof(GCObject*), "remembered");
       }
       g.remembered[g.rem_n++] = holder;
     }
@@ -1088,11 +1106,23 @@ void* gc_alloc(VM& vm, TypeTag tt, size_t size) {
     // Emergency GC（Lua gcstopem 模式，2026-11-22）：失败→全量回收→重试一次→
     // 仍败抛 MemoryError（此前 fprintf+abort）。freeze=周期/回收中不嵌套；stress 档
     // gc_check 已全量回收（重试无谓）——两档直抛。gc_full 零分配设计保证不递归
-    if (!g.freeze && !g.stress) {
+    // P1-1（2026-11-22 审计）：oom 位=MemoryError 构造进行中——异常对象自身的分配
+    // 再失败时 gc_alloc↔pyl_error↔pyl_make_exc 互递归在硬 OOM 下无出口（栈溢出
+    // fast-fail 而非干净报错），置位期间直达 abort 终局（Lua "not enough memory"
+    // 同型）；pyl_make_exc 构造成功即复位
+    if (!g.oom && !g.freeze && !g.stress) {
       gc_full(vm);
       o = (GCObject*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, size);
     }
-    if (!o) pyl_error(vm, EXC_MEMORY, "out of memory (%llu bytes)", (unsigned long long)size);
+    if (!o) {
+      if (g.oom) {
+        fprintf(stderr, "pylua: out of memory (%llu bytes) — aborting\n",
+                (unsigned long long)size);
+        abort();
+      }
+      g.oom = 1;
+      pyl_error(vm, EXC_MEMORY, "out of memory (%llu bytes)", (unsigned long long)size);
+    }
   }
 #ifdef PYL_VM_TRACE
   {  // [实验 D] 地址复用：新对象落在哨兵集合的尸体地址上 → 摘除（防误报）
@@ -1124,7 +1154,13 @@ void* pyl_realloc_checked(VM& vm, void* p, size_t oldsz, size_t newsz) {
   void* q = vm.alloc_fn(vm.alloc_ud, p, oldsz, newsz);
   if (!q) {
     if (!vm.gc.freeze && !vm.gc.stress) {
+      // P2-3（2026-11-22 审计）：emergency 期屏蔽 drain——旧块 p 仍被调用方持有，
+      // drain 用户回调再动同容器（如 list.append 同一 list）会二次 realloc 移走
+      // 旧块，外层重试即对已释放指针 realloc（UAF/双释放）。分离的回调/终结延迟
+      // 至下个 gc_check 入口 drain，不丢失（gc_full 本体除 drain 外零用户代码）
+      vm.gc.emergency++;
       gc_full(vm);
+      vm.gc.emergency--;
       q = vm.alloc_fn(vm.alloc_ud, p, oldsz, newsz);
     }
     if (!q) pyl_error(vm, EXC_MEMORY, "out of memory (%llu bytes)", (unsigned long long)newsz);
@@ -1173,6 +1209,8 @@ static void gc_guard_snapshot(VM& vm) {
     vm.gc.guard_snap_cap = n * 2;
     vm.gc.guard_snap = (const GCObject**)vm.alloc_fn(vm.alloc_ud, nullptr, 0,
                                                      vm.gc.guard_snap_cap * sizeof(void*));
+    if (!vm.gc.guard_snap)  // P2-1：快照填充 nullptr 写防护（guard 调试档）
+      gc_arr_grow_abort("guard_snap", (size_t)vm.gc.guard_snap_cap * sizeof(void*));
   }
   uint32_t i = 0;
   for (GCObject* o = vm.gc.objects; o; o = o->next) vm.gc.guard_snap[i++] = o;
@@ -1310,6 +1348,8 @@ static void weak_pending_push(VM& vm, Value cb, Value ref) {
     uint32_t nc = vm.weak_pending_cap ? vm.weak_pending_cap * 2 : 8;
     Value* np = (Value*)vm.alloc_fn(vm.alloc_ud, nullptr, 0,
                                     (size_t)nc * 2 * sizeof(Value));
+    if (!np)  // P2-1：mid-GC 队列入列不可延迟（漏挂=回调闭包下轮悬垂）
+      gc_arr_grow_abort("weak_pending", (size_t)nc * 2 * sizeof(Value));
     if (vm.weak_pending_n)
       memcpy(np, vm.weak_pending, (size_t)vm.weak_pending_n * 2 * sizeof(Value));
     if (vm.weak_pending)
@@ -1344,10 +1384,12 @@ void gc_clear_weakrefs(VM& vm, bool minor) {
   if (resurrected) propagate_all(vm, minor);
 }
 // drain（gc_check / gc_full 入口）：cb(referent)。freeze 守卫——回调执行期间的
-// 嵌套分配/回收不触发（队中未 drain 的对因此无回收窗口）；pyl_pcall 吞错
-//（CPython 同口径：回调异常不外传）。先清零计数防重入双跑
+// 嵌套分配/回收不触发（队中未 drain 的对因此无回收窗口）；emergency 守卫（P2-3）
+// ——pyl_realloc_checked 的 emergency GC 期间不跑用户代码（realloc 旧块持有窗），
+// 队列延迟至下个 gc_check。pyl_pcall 吞错（CPython 同口径：回调异常不外传）。
+// 先清零计数防重入双跑
 void gc_drain_weak_callbacks(VM& vm) {
-  if (!vm.weak_pending_n || vm.gc.freeze) return;
+  if (!vm.weak_pending_n || vm.gc.freeze || vm.gc.emergency) return;
   vm.gc.freeze++;
   uint32_t n = vm.weak_pending_n;
   Value* q = vm.weak_pending;
@@ -1374,7 +1416,8 @@ void gc_track_coroutine(VM& vm, GCObject* co) {
   GC& g = vm.gc;
   if (g.co_roots_n == g.co_roots_cap) {
     g.co_roots_cap = g.co_roots_cap ? g.co_roots_cap * 2 : 16;
-    g.co_roots = (GCObject**)realloc(g.co_roots, g.co_roots_cap * sizeof(GCObject*));
+    g.co_roots = (GCObject**)gc_realloc_fatal(g.co_roots,
+        (size_t)g.co_roots_cap * sizeof(GCObject*), "co_roots");
   }
   g.co_roots[g.co_roots_n++] = co;
 }
@@ -1407,10 +1450,11 @@ void gc_suspend_touch(VM& vm, Coroutine* co) {
 }
 
 // P4 __del__ drain（gc_check/gc_full 入口，weak 回调之后）：pyl_pcall 吞错
-//（CPython 同口径：终结器异常不外传不打印）。freeze 守卫防重入；先清零计数
-// （drain 中新入队转下轮——回调内 GC 被 freeze 屏蔽，实际不可能）
+//（CPython 同口径：终结器异常不外传不打印）。freeze/emergency 守卫（P2-3：后者
+// 同 weak drain——emergency GC 期不跑用户代码）防重入；先清零计数
+//（drain 中新入队转下轮——回调内 GC 被 freeze 屏蔽，实际不可能）
 void gc_drain_finalizers(VM& vm) {
-  if (!vm.gc.finals_n || vm.gc.freeze) return;
+  if (!vm.gc.finals_n || vm.gc.freeze || vm.gc.emergency) return;
   vm.gc.freeze++;
   uint32_t n = vm.gc.finals_n;
   Value* q = vm.gc.finals;

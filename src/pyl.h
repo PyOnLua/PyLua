@@ -350,6 +350,15 @@ struct GC {
   size_t young_bytes;
   uint32_t freeze;               // >0: 冻结（编译期）
   uint8_t stress;                // 每次分配做完整回收（压测）
+  uint8_t oom;                   // P1-1（2026-11-22 审计）：MemoryError 构造进行中——
+                                 // gc_alloc↔pyl_error↔pyl_make_exc 互递归在硬 OOM 下
+                                 // 无出口（栈溢出 fast-fail）。置位期间任何分配再失败
+                                 // 直达 abort（异常对象自身建不出来）；pyl_make_exc
+                                 // 构造成功即复位
+  uint8_t emergency;             // P2-3（2026-11-22 审计）：pyl_realloc_checked 的
+                                 // emergency GC 进行中——drain 屏蔽（realloc 旧块仍被
+                                 // 调用方持有，drain 用户回调再动同容器即对已释放指针
+                                 // 二次 realloc）。分离回调延迟至下个 gc_check，不丢
   uint8_t guard;                 // v0.11：free_payload 护栏（PYLUA_GC_GUARD=1——释放前断言
                                  // 指针非 GC 托管对象，违规即 abort 指认；默认 0 零开销）
   uint8_t poison;                // v0.11 ③档：尸体投毒（PYLUA_GC_POISON=1——sweep 释放前
@@ -383,9 +392,16 @@ struct GC {
 // VM
 // ============================================================
 // 字符串构建器（先于 VM 声明；VM 持有 traceback 缓冲）
+// P1-2（2026-11-22 审计）：局部 StrBuf 处于可被 longjmp 穿越的域（调度循环铁律禁
+// 析构），半成品缓冲曾随异常静默泄漏（CONCAT 中 __str__ 可抛）。解法=活动登记链：
+// 构造期头插 vm.active_sbs（owner=当时 vm.recover），正常路径 finish 后摘除；
+// longjmp 恢复点（execute/pcall 的 setjmp 出口）按 owner 匹配 free_buf——确定性
+// 清理不依赖析构语义，内层吞错不误伤外层半成品。vm.tb 常驻不登记。
 struct StrBuf {
   char* p; uint32_t len, cap;
-  void init() { p = nullptr; len = cap = 0; }
+  StrBuf* next_active;   // 活动登记链（未登记= nullptr）
+  jmp_buf* owner;        // 登记时的 vm.recover——清理只认本层
+  void init() { p = nullptr; len = cap = 0; next_active = nullptr; owner = nullptr; }
   void need(VM& vm, uint32_t n);
   void put(VM& vm, const char* s, uint32_t n);
   void putc1(VM& vm, char c);
@@ -453,6 +469,7 @@ struct VM {
   uint8_t scratch_i;
   Str* small_int_strs[8208];     // str(i) 整数缓存（-16..8191，驻留串为 GC 根）
   StrBuf tb;                     // traceback 收集缓冲
+  StrBuf* active_sbs;            // P1-2：活动 StrBuf 登记链头（异常出口确定性清理）
   // 诊断回显缓存（unwind 首帧源码行；同文件反复报错免重复 IO——vm_destroy 释放）
   Str* diag_cache_path;
   char* diag_cache_buf;
@@ -775,6 +792,11 @@ int pyl_run_suite(VM& vm, const char* dir, bool stress);
 // 用毕 unpin。异常 longjmp 穿越 pin 区时槽位残留仅致一帧多保留，自愈。
 void stack_ensure(VM& vm, Coroutine* co, uint32_t need);
 void stack_shrink_memory(VM& vm, Coroutine* co);
+// P1-2：活动 StrBuf 登记/摘除/longjmp 出口清理（vm.cpp 实现；owner=登记时
+// vm.recover，清理只认本层——内层 execute 吞错不误清外层半成品）
+void pyl_sb_register(VM& vm, StrBuf* sb);
+void pyl_sb_unregister(VM& vm, StrBuf* sb);
+void pyl_sb_cleanup(VM& vm, jmp_buf* owner);
 void* pyl_realloc_checked(VM& vm, void* p, size_t oldsz, size_t newsz);  // 检查型 realloc：失败→emergency GC→重试→MemoryError  // Lua ⑤ luaD_shrinkstack：GC 收尾按帧水位缩栈（>3× 用量→2×）
 // 栈顶收缩：[new_top, old_top) 槽清 VAL_NONE。
 // 栈收缩=槽死亡契约：不清则帧间残留死值在后续深调用把 top 推回时落入根扫描区，

@@ -197,6 +197,7 @@ Str* file_readline(VM& vm, File* f) {
   if (f->closed || !file_stream(vm, f)) return nullptr;
   StrBuf sb;
   sb.init();
+  pyl_sb_register(vm, &sb);  // P1-2：putc1 仅 OOM 窗可抛——登记兜底（与下方 _value 同型）
   int c;
   while ((c = fgetc(file_stream(vm, f))) != EOF) {
     sb.putc1(vm, (char)c);
@@ -204,9 +205,12 @@ Str* file_readline(VM& vm, File* f) {
   }
   if (sb.len == 0) {
     sb.free_buf(vm);
+    pyl_sb_unregister(vm, &sb);
     return nullptr;  // EOF 且无内容
   }
-  return sb.finish(vm, false);
+  Str* r = sb.finish(vm, false);
+  pyl_sb_unregister(vm, &sb);
+  return r;
 }
 
 // 按模式产 str|bytes 的统一读行（'b' 模式 → bytes；EOF → VAL_UNDEF）
@@ -229,6 +233,8 @@ Value file_readline_value(VM& vm, File* f) {
   if (f->closed || !file_stream(vm, f)) return VAL_UNDEF;  // v0.12：std=3 stdin 经 file_stream
   StrBuf sb;
   sb.init();
+  pyl_sb_register(vm, &sb);  // P1-2：utf-16/32 报错与 codec 解码失败均在 free_buf 前
+                             // raise——longjmp 出口兜底（此前确定性泄漏）
   int c;
   while ((c = fgetc(file_stream(vm, f))) != EOF) {
     sb.putc1(vm, (char)c);
@@ -236,11 +242,13 @@ Value file_readline_value(VM& vm, File* f) {
   }
   if (sb.len == 0) {
     sb.free_buf(vm);
+    pyl_sb_unregister(vm, &sb);
     return VAL_UNDEF;
   }
   if (f->binary) {
     Bytes* b = pyl_new_bytes(vm, sb.p, sb.len);
     sb.free_buf(vm);
+    pyl_sb_unregister(vm, &sb);
     return v_ptrv(b);
   }
   if (f->enc) {
@@ -249,9 +257,11 @@ Value file_readline_value(VM& vm, File* f) {
                                "(use read() instead)", (int)f->enc->len, f->enc->data);
     Str* s = pyl_codec_decode(vm, (const uint8_t*)sb.p, sb.len, f->enc, f->errs);
     sb.free_buf(vm);
+    pyl_sb_unregister(vm, &sb);
     return v_ptrv(s);
   }
   Value r = v_ptrv(sb.finish(vm, false));
+  pyl_sb_unregister(vm, &sb);
   return r;
 }
 
