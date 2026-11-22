@@ -2317,4 +2317,72 @@ bool exc_is(VM& vm, Value exc, ExcKind kind) {
   return false;
 }
 
+// ============ B 轨 dst 重载（2026-11-23，pyl.h 注）：算毕经恒稳 ci 写回 ============
+// 核心体（__eq__/__ne__/__lt__/__bool__/__len__/__contains__/property/__getitem__/
+// __iter__/__next__ 等用户代码重入可搬栈）零改动；重载体单点写回覆盖一切窗口
+bool pyl_eq(VM& vm, Value a, Value b, uint32_t dst) {
+  bool r = pyl_eq(vm, a, b);
+  PYL_WB(vm, dst, r ? VAL_TRUE : VAL_FALSE);
+  return r;
+}
+bool pyl_ne(VM& vm, Value a, Value b, uint32_t dst) {
+  bool r = pyl_ne(vm, a, b);
+  PYL_WB(vm, dst, r ? VAL_TRUE : VAL_FALSE);
+  return r;
+}
+int pyl_cmp(VM& vm, Value a, Value b, uint32_t dst, uint8_t cmpop) {
+  int c = pyl_cmp(vm, a, b);  // 不可比较抛错时不写（与 OP 旧行为一致：异常直通）
+  bool t = cmpop == 0 ? c < 0
+         : cmpop == 1 ? (c <= 0 && c != 2)
+         : cmpop == 2 ? (c > 0 && c != 2)
+         :               (c >= 0 && c != 2);
+  PYL_WB(vm, dst, t ? VAL_TRUE : VAL_FALSE);
+  return c;
+}
+bool pyl_contains(VM& vm, Value item, Value container, uint32_t dst) {
+  bool r = pyl_contains(vm, item, container);
+  PYL_WB(vm, dst, r ? VAL_TRUE : VAL_FALSE);
+  return r;
+}
+bool pyl_truthy(VM& vm, Value v, uint32_t dst, bool invert) {
+  bool t = pyl_truthy(vm, v);
+  PYL_WB(vm, dst, (t != invert) ? VAL_TRUE : VAL_FALSE);
+  return t;
+}
+uint64_t pyl_len(VM& vm, Value v, uint32_t dst) {
+  uint64_t n = pyl_len(vm, v);
+  PYL_WB(vm, dst, pyl_int(vm, (int64_t)n));  // len 结果物化 int 后写回
+  return n;
+}
+Value pyl_getattr(VM& vm, Value obj, Str* name, uint32_t dst) {
+  Value r = pyl_getattr(vm, obj, name);
+  PYL_WB(vm, dst, r);
+  return r;
+}
+Value pyl_getitem(VM& vm, Value obj, Value key, uint32_t dst) {
+  Value r = pyl_getitem(vm, obj, key);
+  PYL_WB(vm, dst, r);
+  return r;
+}
+bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out, uint32_t dst) {
+  bool ok = pyl_trygetattr(vm, obj, name, out);
+  PYL_WB(vm, dst, ok ? *out : VAL_NONE);  // 全吞语义：缺失写 None（??. 契约）
+  return ok;
+}
+bool pyl_trygetitem(VM& vm, Value obj, Value key, Value* out, uint32_t dst) {
+  bool ok = pyl_trygetitem(vm, obj, key, out);
+  PYL_WB(vm, dst, ok ? *out : VAL_NONE);
+  return ok;
+}
+Value pyl_getiter(VM& vm, Value v, uint32_t dst) {
+  Value r = pyl_getiter(vm, v);
+  PYL_WB(vm, dst, r);
+  return r;
+}
+bool pyl_iternext(VM& vm, Value iter, Value* out, uint32_t dst) {
+  bool ok = pyl_iternext(vm, iter, out);
+  if (ok) PYL_WB(vm, dst, *out);  // 耗尽不写（OP 沿用 JMP exit 路径）
+  return ok;
+}
+
 }  // namespace pyl
