@@ -1,5 +1,7 @@
 // string.cpp — 字符串驻留池（技术方案 §4.3.3）与 StrBuf。
 // ≤40 字节与标识符/属性名强制驻留：比较退化为指针比较；hash 创建时预算。
+// 驻留但可回收（2026-11-22 批2，Lua string table 同型）：strtab 非 GC 根——未引用
+// 驻留串随 sweep 回收（sweep_release→strtab_remove）；表内活串恒为唯一实例。
 
 #include "../pyl.h"
 
@@ -10,7 +12,11 @@ static uint32_t strtab_probe(VM& vm, uint32_t hash) { return hash & (vm.strtab_c
 
 static void strtab_grow(VM& vm) {
   uint32_t ncap = vm.strtab_cap ? vm.strtab_cap * 2 : 1024;
-  Str** nt = (Str**)calloc(ncap, sizeof(Str*));
+  // 【批2 审计 P1 存量】裸 calloc/free → 检查型分配（gc_realloc_fatal 同契约：GC
+  // 内部数组 OOM 打印+abort，不可 emergency——本函数可在 freeze 窗内被 intern
+  // 触发）；realloc 不清零，"槽空 = nullptr" 语义需显式 memset 补齐
+  Str** nt = (Str**)gc_realloc_fatal(nullptr, (size_t)ncap * sizeof(Str*), "strtab");
+  memset(nt, 0, (size_t)ncap * sizeof(Str*));
   uint32_t nused = 0;
   for (uint32_t i = 0; i < vm.strtab_cap; i++) {
     Str* s = vm.strtab[i];

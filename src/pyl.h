@@ -373,7 +373,7 @@ struct GC {
   // v0.12 P4：__del__ 终结队列（无复活语义——sweep 分离转幸存 + FINALIZED 位，
   // gc 入口 drain 调 __del__；再死即真死。Value 队 realloc 托管）
   Value* finals; uint32_t finals_n, finals_cap;
-  Str* del_str;                   // "__del__" 预解析缓存（intern 恒活）——终结预扫
+  Str* del_str;                   // "__del__" 预解析缓存（gc_mark_roots 显式挂根）——终结预扫
                                   // （B1：sweep 前复活）须零分配，现场 pyl_str_c 会令
                                   // post-propagate 分配误入 minor 死集
   size_t old_bytes;              // v0.12 P1：老年代字节（minor 免走旧区时的总量记账）
@@ -467,7 +467,8 @@ struct VM {
   uint8_t gc_stress_default;
   char scratch[2][96];           // 类型名等临时缓冲
   uint8_t scratch_i;
-  Str* small_int_strs[8208];     // str(i) 整数缓存（-16..8191，驻留串为 GC 根）
+  Str* small_int_strs[8208];     // str(i) 整数缓存（-16..8191；gc_mark_roots 显式挂根
+                                  // ——strtab 撤根后驻留串可回收，撤此根缓存即悬垂）
   StrBuf tb;                     // traceback 收集缓冲
   StrBuf* active_sbs;            // P1-2：活动 StrBuf 登记链头（异常出口确定性清理）
   // 诊断回显缓存（unwind 首帧源码行；同文件反复报错免重复 IO——vm_destroy 释放）
@@ -489,6 +490,8 @@ void  gc_full(VM& vm);                         // 完整 STW 回收
 void  gc_minor(VM& vm);
 void  gc_free_payload(VM& vm, GCObject* o);    // 释放子结构
 void  gc_free_all(VM& vm);                     // 全清（vm_destroy；内联第三循环已并入）
+void* gc_realloc_fatal(void* p, size_t nsize, const char* what);  // GC 内部数组检查型
+                                                // 扩容（失败打印+abort；string.cpp 复用）
 // weakref（v0.12）：清除/回调 drain——gc.cpp 内部供 gc_minor/major_atomic/gc_check/gc_full
 void  gc_clear_weakrefs(VM& vm, bool minor);   // propagate 后 sweep 前：死 referent 清空+复活
 void  gc_drain_weak_callbacks(VM& vm);         // gc_check/gc_full 入口：cb(referent)（freeze 守卫）

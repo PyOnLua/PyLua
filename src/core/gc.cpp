@@ -36,7 +36,7 @@ static uint8_t g_other(VM& vm) { return (vm.gc.current_white ^ 1) & 1; }
           what, (unsigned long long)nsize);
   abort();
 }
-static void* gc_realloc_fatal(void* p, size_t nsize, const char* what) {
+void* gc_realloc_fatal(void* p, size_t nsize, const char* what) {  // 非 static：string.cpp strtab_grow 复用（批2）
   void* q = realloc(p, nsize);
   if (!q) gc_arr_grow_abort(what, nsize);
   return q;
@@ -244,6 +244,11 @@ static void gc_trav_proto(VM& vm, GCObject* o) {
   for (uint32_t i = 0; i < p->nprotos; i++) gc_mark_value(vm, v_ptrv(p->protos[i]));
   for (uint32_t i = 0; i < p->nupvals; i++)
     if (p->upvals[i].name) gc_mark_value(vm, v_ptrv(p->upvals[i].name));
+  // param_names（2026-11-22 批2 法证补）：bind_args 的 kw 匹配读此裸 Str** 数组
+  //（vm.cpp "unexpected keyword argument" 路径）——strtab 撤根前靠驻留恒活隐形，
+  // 撤根后不挂根即被扫（suite 243/247/254/280/286-288 族 kw 全线崩）
+  for (uint32_t i = 0; i < p->nparam_names; i++)
+    if (p->param_names[i]) gc_mark_value(vm, v_ptrv(p->param_names[i]));
   for (uint32_t i = 0; i < p->nkwonly; i++)
     if (p->kwonly_names[i]) gc_mark_value(vm, v_ptrv(p->kwonly_names[i]));
   if (p->ics)  // 内联缓存槽的 val 是 GC 引用
@@ -463,8 +468,20 @@ static void gc_mark_roots(VM& vm, bool minor) {
   for (int i = 0; i < EXC_KIND_COUNT; i++)
     if (vm.exc_types[i]) gc_mark_value(vm, v_ptrv(vm.exc_types[i]));
   for (Upvalue* u = vm.open_upvals; u; u = u->next_open) mark_obj_gray(vm, (GCObject*)u);
-  for (uint32_t i = 0; i < vm.strtab_cap; i++)
-    if (vm.strtab[i]) mark_obj_gray(vm, (GCObject*)vm.strtab[i]);
+  // 驻留串可回收（2026-11-22，Lua 5.4 string table 同型）：strtab 不再全量挂根
+  // ——未被引用的驻留串随 sweep 正常回收（sweep_release→strtab_remove 摘表，
+  // Knuth R 反迁移已在位），消除永生串与 O(cap) 根扫描。安全面：
+  // ①表内活串恒为该内容唯一实例（intern 先查表），str_eq 的 memcmp 回退覆盖
+  // 驻留/非驻留混比，dict 键径走 pyl_eq→str_eq 无指针裸比；②编译全管线
+  //（lex→parse→codegen→deser）freeze 窗内常规与紧急 GC 均被挡（gc_alloc
+  // emergency 分支验 !freeze），裸 Str* token/节点无暴露。风险面=依赖
+  // "strtab 根 ⇒ 驻留串恒活"的裸 Str* 缓存，逐一改显式根：
+  if (vm.gc.del_str)  // "__del__" 预解析缓存（B1 预扫零分配契约——悬垂即 UAF）
+    mark_obj_gray(vm, (GCObject*)vm.gc.del_str);
+  if (vm.diag_cache_path)  // 诊断回显路径缓存（借自 Proto.source；str_eq 读悬垂即 UAF）
+    mark_obj_gray(vm, (GCObject*)vm.diag_cache_path);
+  for (int i = 0; i < 8208; i++)  // str(i) 整数缓存（-16..8191；槽稀疏 null 跳过，幂等早退出）
+    if (vm.small_int_strs[i]) mark_obj_gray(vm, (GCObject*)vm.small_int_strs[i]);
   gc_mark_value(vm, vm.err);
   // weak_pending/finals 队根挂（审核轮存量洞修复）：gc_clear_weakrefs 在 sweep 前
   // 排队 (cb, referent)——队列此前非根，同轮 sweep 可释放回调闭包（其唯一引用者
@@ -599,8 +616,9 @@ static bool gc_obj_finalize_defer(VM& vm, GCObject* o) {
   return true;
 }
 
-// "__del__" 预解析（gc_check/gc_full 入口——安全点外无回收窗口）。intern 串挂
-// strtab 恒活，缓存一次终身有效；per-VM 字段（threads 每 universe 独立 strtab）
+// "__del__" 预解析（gc_check/gc_full 入口——安全点外无回收窗口）。strtab 撤根后
+// 驻留串可回收（2026-11-22）——本缓存改 gc_mark_roots 显式挂根，仍缓存一次终身
+// 有效；per-VM 字段（threads 每 universe 独立 strtab）
 static void gc_ensure_del_str(VM& vm) {
   if (!vm.gc.del_str) vm.gc.del_str = pyl_str_c(vm, "__del__");
 }

@@ -16,7 +16,8 @@ static Str* fmt_buf(VM& vm, char* buf, size_t bufsz, const char* fmt, ...) {
 }
 
 Str* int_to_str(VM& vm, int64_t i) {
-  // 整数缓存（str(i) 热点；-16..8191）。驻留串是 GC 根，缓存随 VM 生命周期安全。
+  // 整数缓存（str(i) 热点；-16..8191）。驻留串可回收（strtab 撤根，批2）——缓存
+  // 经 gc_mark_roots 显式挂根（8208 槽 null 跳过环），随 VM 生命周期安全如故。
   if (i >= -16 && i <= 8191) {
     uint32_t idx = (uint32_t)(i + 16);
     Str* s = vm.small_int_strs[idx];
