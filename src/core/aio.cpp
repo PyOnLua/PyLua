@@ -737,6 +737,11 @@ void pyl_aio_destroy(VM& vm) {
   for (auto& kv : st->pending) delete kv.second;
 #ifdef AIO_BACKEND_IOCP
   if (st->iocp) CloseHandle(st->iocp);
+  // 【2026-11-22 批3】WSAStartup 配对：aio_init 每 VM 递增进程级引用计数（Win 内建），
+  // 此处配对递减——嵌入方 create/destroy 循环不再累积 WSA 引用。有意不配对的两路：
+  // ext_wake 永久保留路径（上方 return，与其句柄同寿）；同步底座 net_ensure_init
+  //（magic-static 进程寿命）。宿主独立使用 Winsock 不受扰（引用计数制）
+  WSACleanup();
 #else
   if (st->pollfd >= 0) close(st->pollfd);
   if (st->wake_fd >= 0) close(st->wake_fd);
