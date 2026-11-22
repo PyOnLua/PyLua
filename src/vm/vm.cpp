@@ -54,12 +54,47 @@ bool pyl_diag_extract_line(const char* buf, uint32_t len, uint32_t line,
 
 // ---------------- 内联缓存（技术方案 §5.3）----------------
 // 侧表懒分配（Proto.ics，长 ncode）；val 是 GC 引用：写入走 barrier，遍历在 gc.cpp T_PROTO
+// P2-1（2026-11-22 审计）：raw alloc_fn 失败即 memset(nullptr) 崩溃——改走检查型
+// realloc（emergency GC→重试→MemoryError）
 static ICSlot* ics_at(VM& vm, Proto* p, uint32_t pcidx) {
   if (!p->ics) {
-    p->ics = (ICSlot*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, p->ncode * sizeof(ICSlot));
+    p->ics = (ICSlot*)pyl_realloc_checked(vm, nullptr, 0, p->ncode * sizeof(ICSlot));
     memset(p->ics, 0, p->ncode * sizeof(ICSlot));
   }
   return &p->ics[pcidx];
+}
+
+// ---------------- 活动 StrBuf 登记链（P1-2，2026-11-22 审计）----------------
+// 局部 StrBuf 处于可被 longjmp 穿越的域（调度循环铁律禁析构）——半成品缓冲曾随
+// 异常静默泄漏（CONCAT 迭代中 pyl_strvalue 经 __str__ 可抛，用户可重复触发）。
+// 登记=头插 O(1)、正常路径 finish 后摘除 O(n)（链长即并发活动缓冲数，常态 0-2）；
+// longjmp 恢复点（pylV_execute/pyl_pcall 的 setjmp 出口）按 owner 匹配清理——
+// 跨 execute 层不误伤（内层吞错时外层半成品仍在用）。同帧局部在 raise→longjmp
+// 路径中内存不被触碰（嵌套调用用栈位于本帧之下），恢复点读取安全
+void pyl_sb_register(VM& vm, StrBuf* sb) {
+  sb->owner = vm.recover;
+  sb->next_active = vm.active_sbs;
+  vm.active_sbs = sb;
+}
+void pyl_sb_unregister(VM& vm, StrBuf* sb) {
+  for (StrBuf** l = &vm.active_sbs; *l; l = &(*l)->next_active)
+    if (*l == sb) { *l = sb->next_active; break; }
+  sb->next_active = nullptr;
+  sb->owner = nullptr;
+}
+void pyl_sb_cleanup(VM& vm, jmp_buf* owner) {
+  StrBuf** l = &vm.active_sbs;
+  while (*l) {
+    StrBuf* s = *l;
+    if (s->owner == owner) {
+      *l = s->next_active;
+      s->free_buf(vm);
+      s->next_active = nullptr;
+      s->owner = nullptr;
+    } else {
+      l = &s->next_active;
+    }
+  }
 }
 
 // ---------------- raise-from（v0.13）：异常因果链 ----------------
@@ -139,6 +174,7 @@ Value pyl_make_exc(VM& vm, ExcKind kind, const char* msg) {
   Value m = v_ptrv(pyl_str_new(vm, msg, (uint32_t)strlen(msg), false));
   Value at = v_ptrv(pyl_new_tuple(vm, &m, 1));
   dict_set(vm, in->attrs, v_ptrv(pyl_str_c(vm, "args")), at);
+  vm.gc.oom = 0;  // P1-1：异常构造成功——恢复正常 OOM 处理（失败分支见 gc_alloc）
   return v_ptrv(in);
 }
 
@@ -450,22 +486,29 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
         }
         StrBuf sb;
         sb.init();
+        pyl_sb_register(vm, &sb);  // P1-2：put 仅 OOM 窗可抛——登记后 longjmp 出口兜底
         sb.put(vm, x->data, x->len);
         sb.put(vm, y->data, y->len);
-        return v_ptrv(sb.finish(vm, false));
+        Value r = v_ptrv(sb.finish(vm, false));
+        pyl_sb_unregister(vm, &sb);
+        return r;
       }
       case T_LIST: {
         List* x = (List*)v_ptr(a), * y = (List*)v_ptr(b);
         List* out = pyl_new_list(vm);
+        uint32_t po = gc_pin(vm, v_ptrv(out));  // P3-1：构造窗挂根（emergency realloc 的 GC 点）
         for (uint32_t i = 0; i < x->size; i++) list_push(vm, out, x->items[i]);
         for (uint32_t i = 0; i < y->size; i++) list_push(vm, out, y->items[i]);
+        gc_unpin(vm, po);
         return v_ptrv(out);
       }
       case T_TUPLE: {
         Tuple* x = (Tuple*)v_ptr(a), * y = (Tuple*)v_ptr(b);
         List* tmp = pyl_new_list(vm);
+        uint32_t pt = gc_pin(vm, v_ptrv(tmp));  // P3-1：同上
         for (uint32_t i = 0; i < x->len; i++) list_push(vm, tmp, x->items[i]);
         for (uint32_t i = 0; i < y->len; i++) list_push(vm, tmp, y->items[i]);
+        gc_unpin(vm, pt);
         return v_ptrv(pyl_new_tuple(vm, tmp->items, tmp->size));
       }
       default: break;
@@ -570,23 +613,30 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
           pyl_error(vm, EXC_OVERFLOW, "string repeat too large");
         StrBuf sb;
         sb.init();
+        pyl_sb_register(vm, &sb);  // P1-2：同 T_STR 拼接——OOM 窗登记
         for (int64_t i = 0; i < n; i++) sb.put(vm, s->data, s->len);
-        return v_ptrv(sb.finish(vm, false));
+        Value r = v_ptrv(sb.finish(vm, false));
+        pyl_sb_unregister(vm, &sb);
+        return r;
       }
       if (v_ptr(a)->tt == T_LIST) {
         List* l = (List*)v_ptr(a);
         if ((uint64_t)l->size * (uint64_t)n > 0x3FFFFFFF)  // B8
           pyl_error(vm, EXC_OVERFLOW, "list repeat too large");
+        uint32_t pt = gc_pin(vm, v_ptrv(tmp));  // P3-1：构造窗挂根
         for (int64_t k = 0; k < n; k++)
           for (uint32_t i = 0; i < l->size; i++) list_push(vm, tmp, l->items[i]);
+        gc_unpin(vm, pt);
         return v_ptrv(tmp);
       }
       if (v_ptr(a)->tt == T_TUPLE) {
         Tuple* t = (Tuple*)v_ptr(a);
         if ((uint64_t)t->len * (uint64_t)n > 0x3FFFFFFF)  // B8
           pyl_error(vm, EXC_OVERFLOW, "tuple repeat too large");
+        uint32_t pt = gc_pin(vm, v_ptrv(tmp));  // P3-1：同上
         for (int64_t k = 0; k < n; k++)
           for (uint32_t i = 0; i < t->len; i++) list_push(vm, tmp, t->items[i]);
+        gc_unpin(vm, pt);
         return v_ptrv(pyl_new_tuple(vm, tmp->items, tmp->size));
       }
     }
@@ -615,14 +665,19 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
         Str* s = (Str*)v_ptr(b);
         StrBuf sb;
         sb.init();
+        pyl_sb_register(vm, &sb);  // P1-2：同 T_STR 拼接——OOM 窗登记
         for (int64_t i = 0; i < n; i++) sb.put(vm, s->data, s->len);
-        return v_ptrv(sb.finish(vm, false));
+        Value r = v_ptrv(sb.finish(vm, false));
+        pyl_sb_unregister(vm, &sb);
+        return r;
       }
       if (v_ptr(b)->tt == T_LIST) {
         List* l = (List*)v_ptr(b);
         List* tmp = pyl_new_list(vm);
+        uint32_t pt = gc_pin(vm, v_ptrv(tmp));  // P3-1：构造窗挂根
         for (int64_t k = 0; k < n; k++)
           for (uint32_t i = 0; i < l->size; i++) list_push(vm, tmp, l->items[i]);
+        gc_unpin(vm, pt);
         return v_ptrv(tmp);
       }
     }
@@ -1540,6 +1595,7 @@ static Value pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
   jmp_buf* saved_recover = vm.recover;
 
   if (setjmp(rec)) {
+    pyl_sb_cleanup(vm, &rec);  // P1-2：本层登记的半成品 StrBuf 确定性释放（先于回溯）
     if (unwind_find(vm, entry_ci, &ci, &base, &proto, &pc)) goto enter_loop;
     vm.recover = saved_recover;
     vm.err_pending = 1;
@@ -2228,6 +2284,8 @@ enter_loop:;
     VM_CASE(CONCAT) {
       StrBuf sb;
       sb.init();
+      pyl_sb_register(vm, &sb);  // P1-2：迭代中 pyl_strvalue 经 __str__ 可抛——longjmp
+                                 // 出口按 owner 清理半成品缓冲（曾随异常静默泄漏）
       for (uint32_t r = i_b(inst); r <= i_c(inst); r++) {
         chk_def(vm, base[r]);
         Str* s = pyl_strvalue(vm, base[r]);  // __str__ 可重入扩栈
@@ -2235,6 +2293,7 @@ enter_loop:;
         sb.put(vm, s->data, s->len);
       }
       Value sv = v_ptrv(sb.finish(vm, false));
+      pyl_sb_unregister(vm, &sb);
       REBASE();
       base[i_a(inst)] = sv;
       gc_check(vm);
@@ -2313,7 +2372,9 @@ enter_loop:;
           uint32_t pin = gc_pin(vm, exc_inst);
           if (!v_is_none(cause)) exc_link(vm, exc_inst, "__cause__", cause);
           exc_link(vm, exc_inst, "__suppress_context__", VAL_TRUE);
-          gc_unpin(vm, pin);
+          // P3-2：不摘 pin——pyl_throw（noreturn）内部 exc_link 仍有分配窗，unpin 后
+          // exc_inst 短暂无根。pin 槽残留仅一帧多保留（pyl.h 注记先例：异常穿越自愈）
+          (void)pin;
         }
         pyl_throw(vm, exc_inst);
       }
@@ -2390,6 +2451,7 @@ int pyl_pcall(VM& vm, Value f, Value* args, uint32_t nargs, Value* out) {
   jmp_buf jb;
   jmp_buf* volatile saved = vm.recover;
   if (setjmp(jb)) {
+    pyl_sb_cleanup(vm, &jb);  // P1-2：本层登记的半成品 StrBuf（native 域 sb 场景）
     vm.recover = saved;
     *out = vm.err;
     vm.err_pending = 0;  // 错误已被本层消费，防止残留污染后续调用

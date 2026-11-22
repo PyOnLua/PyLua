@@ -1633,6 +1633,10 @@ void vm_destroy(VM* vm) {
   free(vm->gc.remembered2);  // v0.12 P1 补丁：TOUCHED t2 双缓冲
   free(vm->gc.co_roots);  // v0.12 P1-4：协程根链
   free(vm->gc.finals);    // v0.12 P4：__del__ 终结队列（VM 销毁不执行终结器）
+  if (vm->gc.guard_snap) {  // P2-2（2026-11-22 审计）：护栏快照数组——alloc_fn 族
+    vm->alloc_fn(vm->alloc_ud, (void*)vm->gc.guard_snap, 0, 0);
+    vm->gc.guard_snap = nullptr;
+  }
   free(vm->diag_cache_buf);  // 诊断回显缓存（malloc 缓冲）
   while (vm->free_cis) {
     CallInfo* c = vm->free_cis;

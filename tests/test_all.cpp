@@ -437,33 +437,32 @@ static void test_add_path() {
             "os.rmdir('_ap_test')\n");
 }
 
-int main() {
+int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
-  mark("[t] main entered\n");
-  test_value();
-  mark("[t] containers...\n");
-  test_containers();
-  mark("[t] fib...\n");
-  test_fib_bytecode();
-  test_value();
-  fprintf(stderr, "[t] containers...\n");
-  test_containers();
-  fprintf(stderr, "[t] fib...\n");
-  test_fib_bytecode();
-  fprintf(stderr, "[t] strtab_grow...\n");
-  test_strtab_grow();
-  fprintf(stderr, "[t] codec_tables...\n");
-  test_codec_tables();
-  fprintf(stderr, "[t] kara...\n");
-  test_bigint_karatsuba();
-  fprintf(stderr, "[t] threads...\n");
-  test_threads_spawn();
-  fprintf(stderr, "[t] gc_registry...\n");
-  test_gc_registry();
-  fprintf(stderr, "[t] embed_roots...\n");
-  test_embed_roots();
-  fprintf(stderr, "[t] add_path...\n");
-  test_add_path();
+  // 子串过滤（2026-11-22 快速迭代）：./build/tests [名...] 只跑名字含任一子串的
+  // 测试；无参 = 全量（原行为不变）。顺带消除 value/containers/fib 的历史双跑
+  // （旧 main 两段各跑一遍——同名两块 marks 系复制粘贴残留，双跑无断言增量）
+  struct Entry { const char* name; void (*fn)(); };
+  static const Entry T[] = {
+    {"value", test_value},
+    {"containers", test_containers},
+    {"fib", test_fib_bytecode},
+    {"strtab_grow", test_strtab_grow},
+    {"codec_tables", test_codec_tables},
+    {"kara", test_bigint_karatsuba},
+    {"threads", test_threads_spawn},
+    {"gc_registry", test_gc_registry},
+    {"embed_roots", test_embed_roots},
+    {"add_path", test_add_path},
+  };
+  for (const Entry& e : T) {
+    bool run = argc <= 1;
+    for (int i = 1; i < argc && !run; i++)
+      if (strstr(e.name, argv[i])) run = true;
+    if (!run) continue;
+    fprintf(stderr, "[t] %s...\n", e.name);
+    e.fn();
+  }
   printf("== tests: %d passed, %d failed ==\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

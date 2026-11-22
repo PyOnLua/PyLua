@@ -15,6 +15,7 @@ OPT="-O2"; [ "$MODE" = "debug" ] && OPT="-O0 -g"
 # apicheck 档（2026-11-22，Lua -DLUA_USE_APICHECK 同型）：栈协议/GC 不变式断言族全开
 # ——发布零影响（全 #ifdef），回归一次复现即定位（./build.sh apicheck）
 if [ "$MODE" = "apicheck" ]; then OPT="-O1 -g -DPYLUA_APICHECK"; fi
+if [ "$MODE" = "trace" ]; then OPT="-O1 -g -DPYLUA_APICHECK -DPYL_VM_TRACE"; fi  # 法证临时档（勿提交）
 CXXFLAGS="-std=c++20 -fno-exceptions -fno-rtti -Wall -Wextra -Wno-unused-parameter -Wno-maybe-uninitialized -Wno-clobbered -Wno-unused-function $OPT"
 INC="-Isrc -Ithird_party/yyjson -Ithird_party/miniz"
 
