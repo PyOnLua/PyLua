@@ -2392,7 +2392,8 @@ enter_loop:;
       co->pc = pc;
       co->ci = ci;
       co->status = CO_SUSPENDED;
-      gc_suspend_touch(vm, co);  // B3：挂起去龄（防 OLD 挂起协程的幼年栈对象失扫）
+      // 【2026-11-22 结构化退役】gc_suspend_touch 删除：永续重扫下龄/色不再门控
+      // 挂起协程栈的重扫（gc_mark_roots 结构规则，Lua grayagain 同型）
       co->yield_value = R(i_a(inst));
       gc_barrier(vm, (GCObject*)co, co->yield_value);  // OLD 挂起协程持幼年值（v0.10）
       co->err_flag = 0;
@@ -2499,7 +2500,8 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
     *errored = true;
     return pyl_make_exc(vm, EXC_STOPITER, "");
   }
-  gc_resume_touch(vm, co);  // v0.12 P1/P2：OLD 去龄（挂起栈写无屏障）+ 增量窗口重灰
+  // 【2026-11-22 结构化退役】gc_resume_touch 删除：去龄失去意义（龄不再门控重扫），
+  // 增量窗口重灰由 atomic 根重扫覆盖（gc_mark_roots 永续重扫结构规则）
   ResumeFrame rf;
   rf.prev = vm.resume_top;
   rf.native_depth = vm.native_depth;
