@@ -1542,6 +1542,7 @@ static Dict* make_environ(VM& vm) {
       char* eq = strchr(p, '=');
       if (eq && eq != p) {  // 跳过 Windows 兼容层以 '=' 开头的伪条目
         Str* k = pyl_str_new(vm, p, (uint32_t)(eq - p), false);
+        Rooted<Str*> rk(vm, k);  // NTH 存量案：k 裸跨 v 的创建窗（d 已 pin 不遮 k）
         Str* v = pyl_str_new(vm, eq + 1, (uint32_t)(strlen(p) - (size_t)(eq - p) - 1), false);
         dict_set(vm, d, v_ptrv(k), v_ptrv(v));
       }
@@ -1553,6 +1554,7 @@ static Dict* make_environ(VM& vm) {
     char* eq = strchr(*e, '=');
     if (eq && eq != *e) {
       Str* k = pyl_str_new(vm, *e, (uint32_t)(eq - *e), false);
+      Rooted<Str*> rk(vm, k);  // NTH 存量案：k 裸跨 v 的创建窗（d 已 pin 不遮 k）
       Str* v = pyl_str_new(vm, eq + 1, (uint32_t)(strlen(*e) - (size_t)(eq - *e) - 1), false);
       dict_set(vm, d, v_ptrv(k), v_ptrv(v));
     }
@@ -1698,6 +1700,7 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, sys, "exit", sy_exit);
   {
     List* path = pyl_new_list(vm);
+    Rooted<List*> rpath(vm, path);  // NTH 存量案：PYLUAPATH 拆分/默认序填装窗（挂 sys 前裸 List）
     const char* env = getenv("PYLUAPATH");
     if (env) {  // v0.12：按 pathsep 拆分（Win ';' / POSIX ':'）——多路径真数据源
       std::string p = env;
@@ -1739,7 +1742,11 @@ void rt_register_stdlib(VM& vm) {
 #endif
     dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "path")), v_ptrv(path));
   }
-  dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "argv")), v_ptrv(pyl_new_list(vm)));
+  {  // NTH 存量案：argv 裸表跨键首现分配窗
+    List* av = pyl_new_list(vm);
+    Rooted<List*> rav(vm, av);
+    dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "argv")), v_ptrv(av));
+  }
   {  // v0.12：sys.stdout / sys.stderr——std 标记 File（fp 恒空，实流运行时解析
      // vm.out/vm.errout——suite 捕获重定向兼容；禁 close，print(file=)/write 可用）
     File* so = pyl_new_file(vm, nullptr, true, false, nullptr, nullptr,
@@ -1762,12 +1769,18 @@ void rt_register_stdlib(VM& vm) {
   // platform（win32=CPython Windows 同值）/ maxsize（int64 上限，CPython 64 位同值）/
   // byteorder / executable（解释器自身路径）
   dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "modules")), v_ptrv(vm.modules));
-  dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "version")),
-           v_ptrv(pyl_str_c(vm, "3.10.0 (PyOnLua v" PYLUA_VERSION ")")));
+  {  // NTH 存量案：值串裸跨 "version" 键首现分配窗
+    Str* vs = pyl_str_c(vm, "3.10.0 (PyOnLua v" PYLUA_VERSION ")");
+    Rooted<Str*> rvs(vm, vs);
+    dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "version")), v_ptrv(vs));
+  }
   {
+    Str* fin = pyl_str_c(vm, "final");
+    Rooted<Str*> rfin(vm, fin);  // NTH 存量案：裸跨 pyl_new_tuple 分配窗
     Value vi5[5] = { pyl_int(vm, 3), pyl_int(vm, 10), pyl_int(vm, 0),
-                     v_ptrv(pyl_str_c(vm, "final")), pyl_int(vm, 0) };
+                     v_ptrv(fin), pyl_int(vm, 0) };
     Tuple* vi = pyl_new_tuple(vm, vi5, 5);
+    Rooted<Tuple*> rvi(vm, vi);  // NTH 存量案：裸跨 "version_info" 键首现分配窗
     dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "version_info")), v_ptrv(vi));
   }
   {  // sys.pylua_version_info——项目自身版本三元组（PyPy sys.pypy_version_info 同型）。
@@ -1777,19 +1790,33 @@ void rt_register_stdlib(VM& vm) {
     std::sscanf(PYLUA_VERSION, "%d.%d.%d", &vmaj, &vmin, &vpat);
     Value pv3[3] = { pyl_int(vm, vmaj), pyl_int(vm, vmin), pyl_int(vm, vpat) };
     Tuple* pv = pyl_new_tuple(vm, pv3, 3);
+    Rooted<Tuple*> rpv(vm, pv);  // NTH 存量案：裸跨键首现分配窗（元素均 int48 即时量）
     dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "pylua_version_info")), v_ptrv(pv));
   }
 #ifdef _WIN32
-  dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "platform")), v_ptrv(pyl_str_c(vm, "win32")));
+  {  // NTH 存量案：键/值双首现互为裸窗——键先建挂根
+    Str* k = pyl_str_c(vm, "platform");
+    Rooted<Str*> rk(vm, k);
+    dict_set(vm, sys->globals, v_ptrv(k), v_ptrv(pyl_str_c(vm, "win32")));
+  }
 #else
-  dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "platform")), v_ptrv(pyl_str_c(vm, "linux")));
+  {
+    Str* k = pyl_str_c(vm, "platform");
+    Rooted<Str*> rk(vm, k);
+    dict_set(vm, sys->globals, v_ptrv(k), v_ptrv(pyl_str_c(vm, "linux")));
+  }
 #endif
-  dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "maxsize")),
-           pyl_int(vm, (int64_t)9223372036854775807LL));
+  {  // NTH 存量案：maxsize 超 int48 走堆 Int64——裸跨键首现分配窗
+    Value mx = pyl_int(vm, (int64_t)9223372036854775807LL);
+    PinGuard pmx(vm, mx);
+    dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "maxsize")), mx);
+  }
   {
     uint16_t bo = 1;
     bool little = *(const uint8_t*)&bo == 1;  // 运行期检测（跨平台不硬编）
-    dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "byteorder")),
+    Str* k = pyl_str_c(vm, "byteorder");      // NTH 存量案：键/值双首现互为裸窗
+    Rooted<Str*> rk(vm, k);
+    dict_set(vm, sys->globals, v_ptrv(k),
              v_ptrv(pyl_str_c(vm, little ? "little" : "big")));
   }
   {
@@ -1800,8 +1827,9 @@ void rt_register_stdlib(VM& vm) {
     ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
 #endif
     if (n > 0 && n < sizeof exe) {
-      dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "executable")),
-               v_ptrv(pyl_str_new(vm, exe, (uint32_t)n, false)));
+      Str* ex = pyl_str_new(vm, exe, (uint32_t)n, false);
+      Rooted<Str*> rex(vm, ex);  // NTH 存量案：裸跨 "executable" 键首现分配窗
+      dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "executable")), v_ptrv(ex));
     } else {
       dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "executable")),
                v_ptrv(pyl_str_c(vm, "pylua")));
@@ -1814,6 +1842,7 @@ void rt_register_stdlib(VM& vm) {
     // v0.12：prefix 三属性（无 venv 时 = exe 目录，CPython 安装目录近似）+ 自动探测
     std::string exe_dir = current_exe_dir();  // v0.14：抽出共用（sys.path Win 第三槽同源）
     Str* dir_s = pyl_str_new(vm, exe_dir.data(), (uint32_t)exe_dir.size(), false);
+    Rooted<Str*> rds(vm, dir_s);  // NTH 存量案：三连 dict_set 键首现分配窗
     dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "prefix")), v_ptrv(dir_s));
     dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "base_prefix")), v_ptrv(dir_s));
     dict_set(vm, sys->globals, v_ptrv(pyl_str_c(vm, "exec_prefix")), v_ptrv(dir_s));
@@ -1826,8 +1855,12 @@ void rt_register_stdlib(VM& vm) {
 
   Module* os = new_module(vm, "os");
   mod_fn(vm, os, "getenv", os_getenv);
-  dict_set(vm, os->globals, v_ptrv(pyl_str_c(vm, "sep")),
-           os_sep(vm, 0, 0, nullptr));  // 字符串常量（v0.4 修正：原为 0 参函数）
+  {  // NTH 存量案：os_sep 首现分配，值裸跨 "sep" 键首现分配窗
+     // 字符串常量（v0.4 修正：原为 0 参函数）
+    Value sep = os_sep(vm, 0, 0, nullptr);
+    PinGuard psep(vm, sep);
+    dict_set(vm, os->globals, v_ptrv(pyl_str_c(vm, "sep")), sep);
+  }
   mod_fn(vm, os, "system", os_system);
   mod_fn(vm, os, "remove", os_remove);
   mod_fn(vm, os, "getcwd", os_getcwd);
@@ -1845,18 +1878,44 @@ void rt_register_stdlib(VM& vm) {
     dict_set(vm, os->globals, v_ptrv(pyl_str_c(vm, "SEEK_CUR")), pyl_int(vm, 1));
     dict_set(vm, os->globals, v_ptrv(pyl_str_c(vm, "SEEK_END")), pyl_int(vm, 2));
   }
-  dict_set(vm, os->globals, v_ptrv(pyl_str_c(vm, "environ")), v_ptrv(make_environ(vm)));
+  {  // NTH 存量案：make_environ 返回值裸跨 "environ" 键首现分配窗
+    Dict* envd = make_environ(vm);
+    Rooted<Dict*> renv(vm, envd);
+    dict_set(vm, os->globals, v_ptrv(pyl_str_c(vm, "environ")), v_ptrv(envd));
+  }
 #ifdef _WIN32
-  dict_set(vm, os->globals, v_ptrv(pyl_str_c(vm, "name")), v_ptrv(pyl_str_new(vm, "nt", 2, true)));
-  dict_set(vm, os->globals, v_ptrv(pyl_str_c(vm, "pathsep")), v_ptrv(pyl_str_new(vm, ";", 1, true)));
+  {  // NTH 存量案：键/值双首现互为裸窗——键先建挂根
+    Str* k = pyl_str_c(vm, "name");
+    Rooted<Str*> rk(vm, k);
+    dict_set(vm, os->globals, v_ptrv(k), v_ptrv(pyl_str_new(vm, "nt", 2, true)));
+  }
+  {
+    Str* k = pyl_str_c(vm, "pathsep");
+    Rooted<Str*> rk(vm, k);
+    dict_set(vm, os->globals, v_ptrv(k), v_ptrv(pyl_str_new(vm, ";", 1, true)));
+  }
 #else
-  dict_set(vm, os->globals, v_ptrv(pyl_str_c(vm, "name")), v_ptrv(pyl_str_new(vm, "posix", 5, true)));
-  dict_set(vm, os->globals, v_ptrv(pyl_str_c(vm, "pathsep")), v_ptrv(pyl_str_new(vm, ":", 1, true)));
+  {
+    Str* k = pyl_str_c(vm, "name");
+    Rooted<Str*> rk(vm, k);
+    dict_set(vm, os->globals, v_ptrv(k), v_ptrv(pyl_str_new(vm, "posix", 5, true)));
+  }
+  {
+    Str* k = pyl_str_c(vm, "pathsep");
+    Rooted<Str*> rk(vm, k);
+    dict_set(vm, os->globals, v_ptrv(k), v_ptrv(pyl_str_new(vm, ":", 1, true)));
+  }
 #endif
   dict_set(vm, os->globals, v_ptrv(pyl_str_c(vm, "curdir")), v_ptrv(pyl_str_new(vm, ".", 1, true)));
   dict_set(vm, os->globals, v_ptrv(pyl_str_c(vm, "pardir")), v_ptrv(pyl_str_new(vm, "..", 2, true)));
   {  // os.path：Module 子对象（挂 os 模块 globals）
     Module* osp = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
+    // B 级（2026-11-23 NTH 存量案 N=1050）：此处不经 new_module（不进 modules
+    // 注册），挂 os 前为裸 Module——mod_fn(osp,…) 内部分配触发 emergency GC
+    // 即扫走 osp 及 globals 子树，野 d 传入 dict_set（行级定谳 stdlib.cpp:1868）
+    Rooted<Module*> rop(vm, osp);
+    osp->name = nullptr;    // 先清：半建窗 emergency traverse 安全
+    osp->globals = nullptr;
     osp->name = pyl_str_c(vm, "os.path");
     osp->globals = pyl_new_dict(vm);
     dict_set(vm, osp->globals, v_ptrv(pyl_str_c(vm, "__name__")), v_ptrv(osp->name));
@@ -1882,6 +1941,8 @@ void rt_register_stdlib(VM& vm) {
   {  // subprocess 底座入 builtins（v0.11；prelude SUBPROCESS_SRC 经全局名消费，
      // 同 __net_* 口径——模块私有 native 以 __ 前缀挂 builtins）
     Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
+    Rooted<Native*> rn(vm, n);  // B 级（2026-11-23 NTH 存量案）：name 赋值窗（mod_fn 同型漏网位）
+    n->name = nullptr;  // 先清：半建窗 emergency traverse 安全
     n->name = pyl_str_c(vm, "__sub_spawn");
     n->fn = sub_spawn;
     n->user = nullptr;

@@ -59,6 +59,7 @@ static void gc_pf_free(VM& vm, void* p, GCObject* owner);
 static void gc_ensure_registry();           // v0.11 ③档注册表惰性初始化（定义近文件尾）
 static void report_still_referenced(VM& vm, GCObject* victim);  // 法证反扫（定义近 sweep）
 
+
 static void mark_obj_gray(VM& vm, GCObject* o) {
 #ifdef PYL_VM_TRACE
   {  // [实验 C] 捕获"指向 objects 链外"的引用（尸体/野指针）——写 marked 前拦截 + 全面反扫引用者
@@ -190,6 +191,63 @@ static const char*  g_gc_names[T_COUNT];
               ci == &co->base_ci ? " (base_ci)" : "");
       if (ci == &co->base_ci) break;
     }
+  }
+  {  // 根集数组/协程值字段反扫（2026-11-23 N=757 案扩）：对象图与栈槽均无持有者时，
+     // 悬垂引用只能位于根集裸数组（co_roots/open_upvals/compile_roots/small_int_strs/
+     // strtab/finals/weak_pending）或协程五值字段（gen_func/gen_args/resume_arg/
+     // yield_value/pending_exc——gc_trav_coroutine 同口径）
+    {  // 协程五值字段（协程活而字段悬垂=零命中签名）
+      Coroutine* cs[65]; int nc = 0;
+      cs[nc++] = &vm.main_co;
+      for (GCObject* x = vm.gc.objects; x && nc < 65; x = x->next)
+        if (x->tt == T_COROUTINE) cs[nc++] = (Coroutine*)x;
+      for (int c = 0; c < nc; c++) {
+        Coroutine* co = cs[c];
+        if (v_is_ptr(co->gen_func) && v_ptr(co->gen_func) == o)
+          fprintf(stderr, "  [forensic] REF-BY: coroutine(o=%p%s) gen_func\n",
+                  (void*)co, co == vm.co ? ",running" : "");
+        if ((GCObject*)co->gen_args == o)
+          fprintf(stderr, "  [forensic] REF-BY: coroutine(o=%p%s) gen_args\n",
+                  (void*)co, co == vm.co ? ",running" : "");
+        if (v_is_ptr(co->resume_arg) && v_ptr(co->resume_arg) == o)
+          fprintf(stderr, "  [forensic] REF-BY: coroutine(o=%p%s) resume_arg\n",
+                  (void*)co, co == vm.co ? ",running" : "");
+        if (v_is_ptr(co->yield_value) && v_ptr(co->yield_value) == o)
+          fprintf(stderr, "  [forensic] REF-BY: coroutine(o=%p%s) yield_value\n",
+                  (void*)co, co == vm.co ? ",running" : "");
+        if (v_is_ptr(co->pending_exc) && v_ptr(co->pending_exc) == o)
+          fprintf(stderr, "  [forensic] REF-BY: coroutine(o=%p%s) pending_exc\n",
+                  (void*)co, co == vm.co ? ",running" : "");
+      }
+    }
+    for (uint32_t i = 0; i < vm.gc.co_roots_n; i++)
+      if ((GCObject*)vm.gc.co_roots[i] == o)
+        fprintf(stderr, "  [forensic] REF-BY: co_roots[%u] (swept coroutine residue)\n", i);
+    for (Upvalue* u = vm.open_upvals; u; u = u->next_open)
+      if ((GCObject*)u == o)
+        fprintf(stderr, "  [forensic] REF-BY: open_upvals chain (swept upvalue residue)\n");
+    for (uint32_t i = 0; i < vm.compile_roots_n; i++)
+      if (v_is_ptr(vm.compile_roots[i]) && v_ptr(vm.compile_roots[i]) == o)
+        fprintf(stderr, "  [forensic] REF-BY: compile_roots[%u]\n", i);
+    for (int i = 0; i < 8208; i++)
+      if ((GCObject*)vm.small_int_strs[i] == o)
+        fprintf(stderr, "  [forensic] REF-BY: small_int_strs[%d] (i-16=%d)\n", i, i - 16);
+    if ((GCObject*)vm.gc.del_str == o)
+      fprintf(stderr, "  [forensic] REF-BY: gc.del_str cache\n");
+    if ((GCObject*)vm.diag_cache_path == o)
+      fprintf(stderr, "  [forensic] REF-BY: diag_cache_path cache\n");
+    if (v_is_ptr(vm.err) && v_ptr(vm.err) == o)
+      fprintf(stderr, "  [forensic] REF-BY: vm.err\n");
+    for (uint32_t i = 0; i < vm.weak_pending_n * 2; i++)
+      if (v_is_ptr(vm.weak_pending[i]) && v_ptr(vm.weak_pending[i]) == o)
+        fprintf(stderr, "  [forensic] REF-BY: weak_pending[%u]\n", i);
+    for (uint32_t i = 0; i < vm.gc.finals_n; i++)
+      if (v_is_ptr(vm.gc.finals[i]) && v_ptr(vm.gc.finals[i]) == o)
+        fprintf(stderr, "  [forensic] REF-BY: finals[%u]\n", i);
+    if (vm.strtab)
+      for (uint32_t i = 0; i < vm.strtab_cap; i++)
+        if ((GCObject*)vm.strtab[i] == o)
+          fprintf(stderr, "  [forensic] REF-BY: strtab[%u] (swept interned str residue)\n", i);
   }
   gc_registry_abort(kind, tt, why);
 }
@@ -547,17 +605,51 @@ static void report_still_referenced(VM& vm, GCObject* victim) {
         for (uint32_t i = 0; i < t->len && !hit; i++) hit = refs_value(t->items[i]);
         break;
       }
-      case T_INSTANCE: hit = refs_value(v_ptrv(((Instance*)o)->type)); break;
+      case T_INSTANCE: hit = refs_value(v_ptrv(((Instance*)o)->type))
+                         || (GCObject*)((Instance*)o)->attrs == victim; break;  // 2026-11-23 扩 attrs
+      case T_MODULE: hit = (GCObject*)((Module*)o)->globals == victim
+                         || refs_value(v_ptrv(((Module*)o)->name)); break;  // 2026-11-23 扩
       case T_TYPE: {
         Type* t = (Type*)o;
+        hit = (GCObject*)t->dict == victim || refs_value(v_ptrv(t->name));  // 2026-11-23 扩
         for (uint32_t i = 0; i < t->nmro && !hit; i++) hit = refs_value(v_ptrv(t->mro[i]));
         break;
       }
       case T_FUNCTION: {
         Function* f = (Function*)o;
-        hit = refs_value(v_ptrv(f->p));
+        hit = refs_value(v_ptrv(f->p)) || (GCObject*)f->defaults == victim
+            || (GCObject*)f->kw_defaults == victim;  // 2026-11-23 扩
+        for (uint32_t i = 0; i < f->nupvals && !hit; i++) hit = (GCObject*)f->upvals[i] == victim;
         break;
       }
+      case T_PROTO: {  // 2026-11-23 扩：k/protos/ics/name/source（prelude 编译窗）
+        Proto* p2 = (Proto*)o;
+        hit = refs_value(v_ptrv(p2->name)) || refs_value(v_ptrv(p2->source))
+            || refs_value(v_ptrv(p2->module_name)) || refs_value(v_ptrv(p2->annot));
+        for (uint32_t i = 0; !hit && i < p2->nk; i++) hit = refs_value(p2->k[i]);
+        for (uint32_t i = 0; !hit && i < p2->nprotos; i++) hit = (GCObject*)p2->protos[i] == victim;
+        for (uint32_t i = 0; !hit && i < p2->nparam_names; i++) hit = refs_value(v_ptrv(p2->param_names[i]));
+        for (uint32_t i = 0; !hit && i < p2->nkwonly; i++) hit = refs_value(v_ptrv(p2->kwonly_names[i]));
+        if (!hit && p2->ics)
+          for (uint32_t i = 0; !hit && i < p2->ncode; i++)
+            if (p2->ics[i].valid) hit = refs_value(p2->ics[i].val);
+        break;
+      }
+      case T_WRAPPER: hit = refs_value(((Wrapper*)o)->a) || refs_value(((Wrapper*)o)->b); break;  // 2026-11-23 扩
+      case T_SET: hit = (GCObject*)((Set*)o)->items == victim; break;  // 2026-11-23 扩
+      case T_FILE: {  // 2026-11-23 扩：enc/errs/name/mode_s
+        File* f2 = (File*)o;
+        hit = refs_value(v_ptrv(f2->name)) || refs_value(v_ptrv(f2->mode_s))
+            || refs_value(v_ptrv(f2->enc)) || refs_value(v_ptrv(f2->errs));
+        break;
+      }
+      case T_SUPER: hit = (GCObject*)((Super*)o)->cls == victim || refs_value(((Super*)o)->obj); break;  // 2026-11-23 扩
+      case T_REGEX: hit = refs_value(((Regex*)o)->pattern); break;  // 2026-11-23 扩
+      case T_REMATCH: hit = refs_value(((ReMatch*)o)->subject)
+                          || (GCObject*)((ReMatch*)o)->re == victim; break;  // 2026-11-23 扩
+      case T_NATIVE: hit = refs_value(v_ptrv(((Native*)o)->name)); break;  // 2026-11-23 扩
+      case T_ITER: hit = refs_value(((Iter*)o)->src); break;  // 2026-11-23 扩
+      case T_DICTVIEW: hit = (GCObject*)((DictView*)o)->d == victim; break;  // 2026-11-23 扩
       case T_BOUND: {
         Bound* b = (Bound*)o;
         hit = refs_value(b->self) || refs_value(b->func);
@@ -880,6 +972,26 @@ void gc_full(VM& vm) {
   major_start(vm);
   propagate_all(vm, false);
   major_atomic(vm);  // 根重扫 + 掏灰 + 整程清扫 + 收尾（一步到位）
+  // 🔴 emergency 整程晋升窗补登记（2026-11-23 N=757 定谳）：sweep_survive_major
+  // 将全部幸存者统一升 OLD——区别于 sweep_young 晋升路径（有补登记），整程晋升
+  // 不经记忆集，且 major_finish 清空 rem。gc_alloc 的 emergency 重试对象在其后
+  // 诞生（NEW），落入 OLD 持有者字段（new_module 的 m->globals 实证）= 无登记
+  // OLD→幼年边——下轮 minor 跳过 OLD 子图，重生对象以 AGE_NEW 被误扫（os 模块
+  // globals 悬垂、318 尸体级联、[swp] age=0 minor=1 实测）。补法：全量回收后
+  // 将全部容器型幸存者 TOUCHED+入列，下个 minor 全堆重扫一遍——emergency 罕见，
+  // 一次性代价可接受（Lua grayagain 多重挂同型；trav_none 标量无引用免登记）
+  {
+    for (GCObject* o = g.objects; o; o = o->next) {
+      if (g_gc_trav[o->tt] == gc_trav_none) continue;
+      o->marked = (o->marked & ~GC_AGE_MASK) | AGE_TOUCHED;
+      if (g.rem_n == g.rem_cap) {
+        g.rem_cap = g.rem_cap ? g.rem_cap * 2 : 64;
+        g.remembered = (GCObject**)gc_realloc_fatal(g.remembered,
+            (size_t)g.rem_cap * sizeof(GCObject*), "remembered");
+      }
+      g.remembered[g.rem_n++] = o;
+    }
+  }
   // 2026-11-22 终结器时序对齐（Lua GCScallfin 同位）：周期末尾 drain 本轮新分离的
   // weak 回调与 __del__——单次 gc.collect() 即执行本轮死者的终结器（此前 lag 一轮：
   // 入口只 drain 旧队，测试被迫 gc.collect()×2）。drain 序 = 入口序（weak 前、
