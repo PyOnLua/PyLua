@@ -9,7 +9,7 @@
 ```bash
 bash build.sh                 # 构建 build/pylua build/pyluac build/tests（需 g++ 15+/clang 15+）
 
-./build/pylua script.pyl      # 运行脚本
+./build/pylua script.pyl      # 运行脚本（.py 兼容后缀同可用，同 .pyl 方言）
 ./build/pylua -c "print(1+2)" # 内联代码
 ./build/pylua                 # REPL
 ./build/pyluac -d script.pyl  # 反汇编字节码
@@ -83,7 +83,7 @@ print(sum(g))                                # 14
 - **字节码分发**：`pyluac -o` 输出 **XTEA 加密 .plc**（防提取/防篡改；`--plain` 出调试明文）
 - **标准库**：math / time / random / sys / os / json / gc / weakref / cProfile / zlib（v0.13，miniz 底座）+ itertools / functools / collections / argparse / pathlib / logging / socket（同步 TCP）/ datetime / serialize / subprocess / codecs / gzip / zipfile / asyncio（含 TaskGroup）/ threads + 文件 I/O（`open`/`with`/行迭代；`sys.argv`/`stdout`/`stderr` CLI 全通）
 - **第三方嵌入（v0.13）**：[嵌入指南](docs/嵌入指南.md)——Engine API（def/def_class/call/call_async + `Value` 透传与 `hold` 持久根）；`./build.sh` 一键产 `build/embed-kit/`（静态库 + 动态库 + 头件包），干净目录单命令编译链接
-- **.plz 单文件分发（v0.13）**：zip 归档当 sys.path 库路径——源码 `.pyl` / 藏源 `.plc` / 原生 `.pil` / 数据共容一档（`import` 三轮探测；超越 CPython zipimport——其 zip 内 `.pyd` 不可导）
+- **.plz 单文件分发（v0.13）**：zip 归档当 sys.path 库路径——源码 `.pyl`/`.py` / 藏源 `.plc` / 原生 `.pil` / 数据共容一档（`import` 多轮探测，源码恒先于字节码；超越 CPython zipimport——其 zip 内 `.pyd` 不可导）
 
 ## 目录
 

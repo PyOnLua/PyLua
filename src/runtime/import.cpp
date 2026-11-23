@@ -180,12 +180,16 @@ static std::string dots_to_rel(const char* s, uint32_t n) {
   return r;
 }
 
-// 名字可寻性探测（v0.14）：五形态存在性（文件级，不读内容不执行）——父包先行
+// 源码后缀（序即优先级，七步探测的源码层）：.pyl 原生 / .py Python 兼容后缀
+//（同 .pyl 方言、同一编译器；源码层内殿后——陈旧 .plc 不遮蔽较新 .py）
+static const char* const SRC_EXTS[] = {".pyl", ".py"};
+
+// 名字可寻性探测（v0.14）：七形态存在性（文件级，不读内容不执行）——父包先行
 // 判定用。父可寻 → 真导入（其 __init__ 异常照常上抛）；不可寻 → ensure_package
 // 空壳回退（旧"子目录模块无父文件"语义保持）
 static bool module_locatable(VM& vm, const std::vector<std::string>& roots, const std::string& rel) {
-  const std::string cands[5] = { rel + ".pyl", rel + ".plc", rel + ".pil",
-                                 rel + "/__init__.pyl", rel + "/__init__.plc" };
+  const std::string cands[7] = { rel + ".pyl", rel + ".py", rel + ".plc", rel + ".pil",
+                                 rel + "/__init__.pyl", rel + "/__init__.py", rel + "/__init__.plc" };
   for (auto& r : roots) {
     bool z = is_plz_root(r);
     for (const auto& c : cands)
@@ -197,12 +201,12 @@ static bool module_locatable(VM& vm, const std::vector<std::string>& roots, cons
 }
 
 // ---- 邻位 .plc 缓存（v0.14：CPython __pycache__ 同型，同目录同名）----
-// 命中 .pyl 源码时：邻位 .plc 新鲜（mtime >= .pyl）→ 直接反序列化执行（快路径，
-// 省编译）；陈旧/缺失 → 编译执行内存 Proto，并尝试把 .plc 写到同目录。
+// 命中 .pyl/.py 源码时：邻位 .plc 新鲜（mtime >= 源码）→ 直接反序列化执行（快路径，
+// 省编译）；陈旧/缺失/来源不一致 → 编译执行内存 Proto，并尝试把 .plc 写到同目录。
 // 纪律（用户裁定）：目录可写性只判一次——写失败即 memo 该目录，进程内不再尝试；
 // PYLUA_NO_PLC_CACHE=1 全局关（env 只读一次）。坏 .plc（CRC/版本/半截/第三方工具
 // 产物）自愈：deser 失败回落重编译并覆写。成功无需 memo——新鲜检查天然短路后续写。
-// 进程级表（threads 多 VM 并发 import）加锁；探测序不变（源码优先，③④轮语义不动）。
+// 进程级表（threads 多 VM 并发 import）加锁；探测序不变（源码优先，字节码轮语义不动）。
 static std::mutex g_plccache_mu;
 static std::unordered_map<std::string, bool> g_plccache_bad_dir;  // dir → 写失败（记忆）
 
@@ -224,11 +228,37 @@ static void plc_remember_bad(const std::string& dir) {
   g_plccache_bad_dir[dir] = true;
 }
 
-// .pyl 路径 → 同目录 .plc 路径（foo.pyl → foo.plc；__init__.pyl → __init__.plc）
-static std::string plc_neighbor_of(const std::string& pyl_path) {
-  std::string s = pyl_path;
-  if (s.size() >= 4 && s.compare(s.size() - 4, 4, ".pyl") == 0) s.replace(s.size() - 4, 4, ".plc");
-  return s;
+// 源码路径 → 同目录 .plc 路径（foo.pyl/foo.py → foo.plc；__init__ 两后缀同理）。
+// 非源码后缀返回空——调用方须守空值（绝不能把源码本身当缓存路径：deserialize
+// 必败后 serialize 会用字节码覆写用户源文件）
+static std::string plc_neighbor_of(const std::string& src_path) {
+  for (const char* ext : SRC_EXTS) {
+    size_t el = strlen(ext);
+    if (src_path.size() >= el && src_path.compare(src_path.size() - el, el, ext) == 0) {
+      std::string s = src_path;
+      s.replace(s.size() - el, el, ".plc");
+      return s;
+    }
+  }
+  return std::string();
+}
+
+// 邻位缓存来源一致性（同茎 .pyl/.py 共用同目录 .plc）：.plc 持久化源文件名
+//（serial.cpp ser_proto），其 basename 须等于当前命中的源码——不一致 = 非本源码
+// 所出（缓存产自另一形态、该形态其后被删）→ 视同陈旧，重编译覆写。只比 basename
+//（缓存恒为同目录邻位，目录拼法差异不触发）；空源名 / strip 产物 "<script>" =
+// 来源未知 → 不拦（维持旧行为）。纯字符串比较，无分配（GC 窗安全）。
+static bool plc_cache_from(const Proto* q, const std::string& found) {
+  if (!q->source || !q->source->len) return true;
+  const char* s = q->source->data;
+  uint32_t sl = q->source->len;
+  if (sl == 8 && memcmp(s, "<script>", 8) == 0) return true;
+  size_t fb = found.find_last_of("/\\");
+  std::string fbase = fb == std::string::npos ? found : found.substr(fb + 1);
+  size_t sb = 0;
+  for (uint32_t i = 0; i < sl; i++)
+    if (s[i] == '/' || s[i] == '\\') sb = i + 1;
+  return sl - sb == fbase.size() && memcmp(s + sb, fbase.data(), fbase.size()) == 0;
 }
 
 // .pyl/.plc 共用装载序列（v0.13 抽出）：部分初始化模块先入缓存（循环导入：对方
@@ -365,8 +395,8 @@ Module* pyl_import_module(VM& vm, Str* name) {
     }
   }
 
-  // 父包先行（v0.14，CPython 同序）：import a.b 先真导入 a——a/__init__.pyl 得以
-  // 先于子模块执行；a 五形态均不可寻 → 跳过（exec_module_proto 内 ensure_package
+  // 父包先行（v0.14，CPython 同序）：import a.b 先真导入 a——a/__init__ 得以
+  // 先于子模块执行；a 七形态均不可寻 → 跳过（exec_module_proto 内 ensure_package
   // 空壳回退，旧"子目录模块无父文件"语义不变）。父 __init__ 异常照常上抛。
   // 递归终结：父名先入缓存（部分初始化——循环导入 a/__init__ 反取 a.b 成立）。
   {
@@ -385,36 +415,34 @@ Module* pyl_import_module(VM& vm, Str* name) {
     }
   }
 
-  // 五步探测（v0.14：__init__ 包轮前置，包优先于同缀模块文件——CPython 惯例；
-  // FS 与 .plz 归档对称同序；每步遍历全部 roots）：
+  // 七步探测（v0.14：__init__ 包轮前置，包优先于同缀模块文件——CPython 惯例；
+  // FS 与 .plz 归档对称同序；每步遍历全部 roots；.py = Python 兼容后缀，源码层内
+  // 殿后——.pyl 任何形态恒先于 .py，源码层恒先于字节码）：
   //   ① a/__init__.pyl（目录包源码）
   //   ② a.pyl 源码（源码优先——开发树不被旧 .plc 遮蔽）
-  //   ③ a/__init__.plc（目录包字节码）
-  //   ④ a.plc 字节码（无 __pycache__ 式新鲜度校验——分发者保证内容；坏版本/CRC
+  //   ③ a/__init__.py（目录包源码，Python 兼容后缀）
+  //   ④ a.py 源码（Python 兼容后缀）
+  //   ⑤ a/__init__.plc（目录包字节码）
+  //   ⑥ a.plc 字节码（无 __pycache__ 式新鲜度校验——分发者保证内容；坏版本/CRC
   //     已由反序列化校验拒绝，stderr 注记后按未命中继续，不遮蔽后续 root）
-  //   ⑤ a.pil 二进制扩展（无包形态；.plz 内条目经解包缓存目录转真实路径）
+  //   ⑦ a.pil 二进制扩展（无包形态；.plz 内条目经解包缓存目录转真实路径）
   char* src = nullptr;
   uint32_t len = 0;
   std::string found;
   bool is_pkg = false;
   bool from_archive = false;  // v0.14：.plz 内源码不做邻位缓存（归档不可写）
-  for (auto& r : roots) {  // ① 目录包源码
-    std::string cand = r + "/" + rel + "/__init__.pyl";
-    from_archive = is_plz_root(r);
-    src = from_archive
-              ? pyl_zip_read_entry(vm, r.c_str(), (rel + "/__init__.pyl").c_str(), &len)
-              : read_file(cand.c_str(), &len);
-    if (src) { found = cand; is_pkg = true; break; }
-  }
-  if (!src) {
-    for (auto& r : roots) {  // ② 模块源码
-      std::string cand = r + "/" + rel + ".pyl";
-      from_archive = is_plz_root(r);
-      src = from_archive
-                ? pyl_zip_read_entry(vm, r.c_str(), (rel + ".pyl").c_str(), &len)
-                : read_file(cand.c_str(), &len);
-      if (src) { found = cand; break; }
+  for (const char* ext : SRC_EXTS) {  // ①-④ 源码：两后缀 × 两形态
+    for (int form = 0; form < 2 && !src; form++) {  // 0=目录包（包优先） 1=模块文件
+      std::string ent = form == 0 ? rel + "/__init__" + ext : rel + ext;
+      for (auto& r : roots) {
+        from_archive = is_plz_root(r);
+        src = from_archive
+                  ? pyl_zip_read_entry(vm, r.c_str(), ent.c_str(), &len)
+                  : read_file((r + "/" + ent).c_str(), &len);
+        if (src) { found = r + "/" + ent; is_pkg = (form == 0); break; }
+      }
     }
+    if (src) break;
   }
   if (src) {
     // 包的 module_name 加尾点（"demo."）：pyl_resolve_import 去末段得基包 "demo"——
@@ -422,20 +450,22 @@ Module* pyl_import_module(VM& vm, Str* name) {
     // 实现；__name__ 仍为 "demo"，仅相对导入定基用）
     std::string mn(name->data, name->len);
     if (is_pkg) mn.push_back('.');
-    // v0.14 邻位 .plc 缓存（仅 FS root）：新鲜（mtime >= .pyl）→ 反序列化快路径
+    // v0.14 邻位 .plc 缓存（仅 FS root）：新鲜（mtime >= 源码）→ 反序列化快路径
     //（省编译；module_name 一并重锚——第三方工具产的 .plc 亦可正确相对导入）
     Proto* p = nullptr;
     std::string plc_path = from_archive ? std::string() : plc_neighbor_of(found);
-    if (!from_archive && fs::is_regular_file(plc_path.c_str())) {
+    if (!from_archive && !plc_path.empty() && fs::is_regular_file(plc_path.c_str())) {
       std::error_code e1, e2;
       auto tp = fs::last_write_time(plc_path, e1);   // .plc mtime
-      auto ty = fs::last_write_time(found, e2);      // .pyl mtime
-      if (!e1 && !e2 && tp >= ty) {                  // 陈旧判据：plc < pyl（用户口径）
+      auto ty = fs::last_write_time(found, e2);      // 源码 mtime
+      if (!e1 && !e2 && tp >= ty) {                  // 陈旧判据：plc < 源码（用户口径）
         uint32_t blen = 0;
         char* bc = read_file(plc_path.c_str(), &blen);
         if (bc) {
           Proto* q = pyl_deserialize_buf(vm, (const uint8_t*)bc, blen, plc_path.c_str());
           free(bc);
+          if (q && !plc_cache_from(q, found))
+            q = nullptr;  // 来源不一致（同茎 .pyl/.py 共用 .plc——非本源码所出）→ 视同陈旧
           if (q) {  // 坏 .plc 自愈：deser 失败 → q=null → 落回重编译覆写
             PinGuard pq(vm, v_ptrv(q));  // L3：OOM 构造窗（重锚分配点）
             q->module_name = pyl_str_new(vm, mn.data(), (uint32_t)mn.size(), false);
@@ -451,7 +481,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
         pyl_error(vm, EXC_IMPORT, "compilation failed for module '%s'", name->data);
       }
       // 尝试写邻位 .plc（目录可写性只判一次：失败即 memo，进程内不再尝试）
-      if (!from_archive && plc_cache_enabled()) {
+      if (!from_archive && !plc_path.empty() && plc_cache_enabled()) {
         size_t sl = found.find_last_of("/\\");
         std::string dir = sl == std::string::npos ? std::string(".") : found.substr(0, sl);
         if (!plc_dir_remembered_bad(dir)) {
@@ -464,12 +494,15 @@ Module* pyl_import_module(VM& vm, Str* name) {
     }
     free(src);
     std::string pkgdir;
-    if (is_pkg) pkgdir = found.substr(0, found.size() - strlen("/__init__.pyl"));
+    if (is_pkg) {  // __path__ = 目录包根（按末个 '/' 截断——.pyl/.py 两后缀通吃）
+      size_t sl = found.rfind('/');
+      pkgdir = sl == std::string::npos ? std::string(".") : found.substr(0, sl);
+    }
     return exec_module_proto(vm, name, p, found.c_str(),
                              is_pkg ? pkgdir.c_str() : nullptr);
   }
   {
-    const char* suffixes[2] = { "/__init__.plc", ".plc" };  // ③④ 字节码两形态
+    const char* suffixes[2] = { "/__init__.plc", ".plc" };  // ⑤⑥ 字节码两形态
     for (int f = 0; f < 2; f++) {
       bool pkg = f == 0;
       std::string ent = rel + suffixes[f];
@@ -495,7 +528,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
       }
     }
   }
-  for (auto& r : roots) {  // ⑤ 二进制扩展
+  for (auto& r : roots) {  // ⑦ 二进制扩展
     std::string cand = r + "/" + rel + ".pil";
     if (is_plz_root(r)) {
       std::string ent = rel + ".pil";

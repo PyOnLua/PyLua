@@ -1,0 +1,18 @@
+mod: 1 True True
+fresh: 1 True
+stale-regen: 2
+pyl-first: pyl
+pyl-beats-py-pkg: mod True
+pkg-beats-py-mod: pkg True
+pyluac rc: 0
+src-beats-bc: py True
+pkg: init-py py-helper leaf:py-helper
+pkgmeta: True True
+pkgsub: sub2:init-py
+nest: deep:nest2-init nest2-init
+dup-src1: pyl
+dup-src2: py
+rev-src2: pyl
+plz: 7 zpkg-init zleaf-py
+cli: 0 smoke: hlib-py
+miss: ImportError

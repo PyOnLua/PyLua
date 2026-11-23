@@ -1,4 +1,4 @@
-// pyluac_main.cpp — 编译/反汇编工具：pyluac -d file.pyl（dump 字节码）。
+// pyluac_main.cpp — 编译/反汇编工具：pyluac -d file.pyl|file.py（dump 字节码）。
 
 #include "pyl.h"
 #include <cstring>
@@ -20,7 +20,7 @@ int main(int argc, char** argv) {
     else file = argv[i];
   }
   if (!file) {
-    fprintf(stderr, "usage: pyluac [-d] [--plain] [--strip] [-o out.plc] file.pyl\n");
+    fprintf(stderr, "usage: pyluac [-d] [--plain] [--strip] [-o out.plc] file.pyl|file.py\n");
     return 2;
   }
   FILE* f = fopen(file, "rb");

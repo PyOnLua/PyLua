@@ -1,0 +1,137 @@
+# 316_py_ext — .py 后缀源码支持（Python 兼容后缀，同 .pyl 方言）：
+# ① 模块 .py 导入 + __file__ + 邻位 .plc 落位/新鲜快路径（mtime 不变）/陈旧重编；
+# ② 优先级：.pyl 恒先于 .py（模块文件胜目录包 .py 形态）/同茎 .py 包优先于 .py 模块
+#    文件（CPython 包惯例）/源码先于字节码（.plc 较新也遮不住 .py）；
+# ③ 目录包 __init__.py：相对导入/__file__·__path__/父包隐式先行（module_locatable
+#    登记面——漏登记则父 __init__ 不执行走空壳）；
+# ④ 邻位缓存来源一致性（双向）：.plc 产自 dup.pyl → 改命中 dup.py → 视同陈旧重编译
+#    （缓存须产自当前命中的源码）；
+# ⑤ .plz 归档内 .py 条目（模块 + 目录包，FS 与归档对称同序）；
+# ⑥ CLI 冒烟：pylua 直接跑 .py + 同目录 .py 互导；
+# ⑦ 未命中仍 ImportError。
+# 夹具运行期产 build/_316_pyext/（298/300 先例，不清理幂等覆写）；suite 自仓库根运行。
+import os
+import subprocess
+import sys
+import zipfile
+
+BASE = 'build/_316_pyext'
+if not os.path.exists(BASE):
+    os.mkdir(BASE)
+
+def w(path, s):
+    f = open(path, 'w')
+    f.write(s)
+    f.close()
+
+def mkdirp(p):
+    if not os.path.exists(p):
+        os.mkdir(p)
+
+sys.path.append(BASE)
+
+# ---- ① 模块 .py：导入 + 邻位 .plc 缓存（同 .pyl 待遇）----
+w(BASE + '/pymod.py', 'X = 1\n')
+import pymod
+print('mod:', pymod.X, pymod.__file__.endswith('pymod.py'),
+      os.path.exists(BASE + '/pymod.plc'))
+m1 = os.stat(BASE + '/pymod.plc').st_mtime
+del sys.modules['pymod']
+import pymod
+m2 = os.stat(BASE + '/pymod.plc').st_mtime
+print('fresh:', pymod.X, m2 == m1)
+w(BASE + '/pymod.py', 'X = 2\n')
+st = os.stat(BASE + '/pymod.py')
+os.utime(BASE + '/pymod.plc', (st.st_mtime - 100, st.st_mtime - 100))
+del sys.modules['pymod']
+import pymod
+print('stale-regen:', pymod.X)
+
+# ---- ② 优先级 ----
+w(BASE + '/both.pyl', "B = 'pyl'\n")
+w(BASE + '/both.py', "B = 'py'\n")
+import both
+print('pyl-first:', both.B)
+mkdirp(BASE + '/mix')
+w(BASE + '/mix.pyl', "M = 'mod'\n")
+w(BASE + '/mix/__init__.py', "M = 'pkg'\n")
+import mix
+print('pyl-beats-py-pkg:', mix.M, mix.__file__.endswith('mix.pyl'))
+mkdirp(BASE + '/amb')
+w(BASE + '/amb.py', "W = 'mod'\n")
+w(BASE + '/amb/__init__.py', "W = 'pkg'\n")
+import amb
+print('pkg-beats-py-mod:', amb.W, amb.__file__.endswith('__init__.py'))
+# 源码先于字节码：.plc（pyluac 现场产，mtime 较新）遮不住 .py
+w(BASE + '/shadow_src.pyl', "SHADOW = 'plc'\n")
+w(BASE + '/shadow.py', "SHADOW = 'py'\n")
+r = subprocess.run('build\\pyluac -o build\\_316_pyext\\shadow.plc build\\_316_pyext\\shadow_src.pyl',
+                   capture_output=True)
+print('pyluac rc:', r.returncode)
+import shadow
+print('src-beats-bc:', shadow.SHADOW, shadow.__file__.endswith('shadow.py'))
+
+# ---- ③ 目录包 __init__.py ----
+mkdirp(BASE + '/pypkg')
+mkdirp(BASE + '/pypkg/sub2')
+w(BASE + '/pypkg/__init__.py',
+  "MARK = 'init-py'\nfrom . import leaf\nfrom .helper import H\n")
+w(BASE + '/pypkg/helper.py', "H = 'py-helper'\n")
+w(BASE + '/pypkg/leaf.py', "from .helper import H\nNAME = 'leaf:' + H\n")
+w(BASE + '/pypkg/sub2/__init__.py', "from .. import MARK\nSUB = 'sub2:' + MARK\n")
+import pypkg
+print('pkg:', pypkg.MARK, pypkg.helper.H, pypkg.leaf.NAME)
+print('pkgmeta:', pypkg.__path__.endswith('/pypkg'), pypkg.__file__.endswith('pypkg/__init__.py'))
+import pypkg.sub2
+print('pkgsub:', pypkg.sub2.SUB)
+# 父包隐式先行：从未 import nest2，直接深层导入——父 __init__.py 须执行
+mkdirp(BASE + '/nest2')
+mkdirp(BASE + '/nest2/deep')
+w(BASE + '/nest2/__init__.py', "N = 'nest2-init'\n")
+w(BASE + '/nest2/deep/__init__.py', "from .. import N\nD = 'deep:' + N\n")
+import nest2.deep
+print('nest:', nest2.deep.D, nest2.N)
+
+# ---- ④ 邻位缓存来源一致性（同茎 .pyl/.py 共用 .plc）----
+w(BASE + '/dup.pyl', "DUP = 'pyl'\n")
+import dup
+print('dup-src1:', dup.DUP)
+del sys.modules['dup']
+os.remove(BASE + '/dup.pyl')
+w(BASE + '/dup.py', "DUP = 'py'\n")
+pm = os.stat(BASE + '/dup.plc').st_mtime
+os.utime(BASE + '/dup.py', (pm - 100, pm - 100))  # .py mtime 早于 .plc → 按 mtime"新鲜"
+import dup
+print('dup-src2:', dup.DUP)
+w(BASE + '/rev.py', "REV = 'py'\n")
+import rev
+del sys.modules['rev']
+os.remove(BASE + '/rev.py')
+w(BASE + '/rev.pyl', "REV = 'pyl'\n")
+pm2 = os.stat(BASE + '/rev.plc').st_mtime
+os.utime(BASE + '/rev.pyl', (pm2 - 100, pm2 - 100))
+import rev
+print('rev-src2:', rev.REV)
+
+# ---- ⑤ .plz 归档内 .py 条目 ----
+Z = BASE + '/lib.plz'
+with zipfile.ZipFile(Z, 'w') as z:
+    z.writestr('zpy.py', 'A = 7\n')
+    z.writestr('zpkg/__init__.py', "ZP = 'zpkg-init'\nfrom . import zleaf\n")
+    z.writestr('zpkg/zleaf.py', "L = 'zleaf-py'\n")
+sys.path.append(Z)
+import zpy
+import zpkg
+print('plz:', zpy.A, zpkg.ZP, zpkg.zleaf.L)
+
+# ---- ⑥ CLI 冒烟：pylua 直接跑 .py + 同目录 .py 互导 ----
+w(BASE + '/hlib.py', "HL = 'hlib-py'\n")
+w(BASE + '/hello.py', "import hlib\nprint('smoke:', hlib.HL)\n")
+r = subprocess.run('build\\pylua build\\_316_pyext\\hello.py', capture_output=True)
+print('cli:', r.returncode, r.stdout.strip())
+
+# ---- ⑦ 未命中 ----
+try:
+    import no_such_pymod_xyz
+except ImportError:
+    print('miss: ImportError')
