@@ -62,6 +62,11 @@ static void* default_alloc(void* ud, void* ptr, size_t osize, size_t nsize) {
 // object 根类尾接（vm_create 内统一追加；不重分配）
 static Type* new_prim_type(VM& vm, const char* name, PrimKind kind) {
   Type* t = (Type*)gc_alloc(vm, T_TYPE, sizeof(Type) + 2 * sizeof(Type*));
+  // 先清字段（2026-11-23 NTH 收口轮）：gc_alloc 不清零且对象已链入 objects——后续
+  // pyl_str_c/pyl_new_dict 的 emergency traverse 读垃圾字段即 AV（配 trav 判空化）
+  t->name = nullptr;
+  t->dict = nullptr;
+  t->nmro = 0;
   t->name = pyl_str_c(vm, name);
   t->dict = pyl_new_dict(vm);
   t->prim_kind = (uint8_t)kind;
@@ -87,13 +92,23 @@ static Type* new_prim_type_with_base(VM& vm, const char* name, PrimKind kind, Ty
 static Value n_print(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Str* sep = pyl_str_new(vm, " ", 1, true);
   Str* end = pyl_str_new(vm, "\n", 1, true);
+  // C 级（2026-11-23 NTH 收口轮）：sep/end 与元素产物仅 C 局部持有，跨
+  // pyl_strvalue（用户 __str__ 重入→GC）与 codec_encode 分配点——strtab 撤根后
+  // emergency 可扫（put(end) 读尸）。kw 覆写经 rebind 换持
+  Rooted<Str*> rsep(vm, sep), rend(vm, end);
   FILE* out = vm.out;  // v0.12：file= 可选（sys.stdout/stderr 或普通文件对象）
   File* outf = nullptr;  // v0.12：编码态文件——print 曾直写 UTF-8 字节绕过 enc（存量修复）
   bool flush = false;    // v0.12：flush kw（默认 False 行为不变）
   if (kw) {
     Value v;
-    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "sep")), &v) && v_is_ptr(v) && v_ptr(v)->tt == T_STR) sep = (Str*)v_ptr(v);
-    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "end")), &v) && v_is_ptr(v) && v_ptr(v)->tt == T_STR) end = (Str*)v_ptr(v);
+    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "sep")), &v) && v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
+      sep = (Str*)v_ptr(v);
+      rsep.rebind(sep);
+    }
+    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "end")), &v) && v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
+      end = (Str*)v_ptr(v);
+      rend.rebind(end);
+    }
     if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "file")), &v)) {
       if (v_is_ptr(v) && v_ptr(v)->tt == T_FILE) {
         outf = (File*)v_ptr(v);
@@ -114,6 +129,7 @@ static Value n_print(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   for (int i = 0; i < nargs; i++) {
     if (i) put(sep);
     Str* s = pyl_strvalue(vm, ARG(i));
+    PinGuard rs(vm, v_ptrv(s));  // 产物跨 put 的 encode 分配窗
     put(s);
   }
   put(end);
@@ -941,6 +957,9 @@ static Type** c3_merge(VM& vm, Type*** mros, uint32_t* mro_lens, uint32_t nmros,
   uint32_t total = nbases;
   for (uint32_t i = 0; i < nmros; i++) total += mro_lens[i];
   Type** result = (Type**)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (total + 1) * sizeof(Type*));
+  if (!result)  // 判空批（2026-11-23 NTH 收口轮）：裸分配无 emergency，null 即刻抛
+                //（此前 null 写——N=2100/2425/3900/4275 崩点实证）
+    pyl_error(vm, EXC_MEMORY, "out of memory (C3 MRO merge)");
   uint32_t rn = 0;
   uint32_t* heads = (uint32_t*)alloca(sizeof(uint32_t) * (nmros + 1));
   memset(heads, 0, sizeof(uint32_t) * (nmros + 1));
@@ -1048,8 +1067,12 @@ static Value n_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_LIST))
     pyl_error(vm, EXC_TYPE, "__extend expects list");
   List* l = (List*)v_ptr(ARG(0));
-  Value it = pyl_getiter(vm, ARG(1)), out;
-  while (pyl_iternext(vm, it, &out)) list_push(vm, l, out);
+  // C 级（2026-11-23 NTH 收口轮）：it/out 仅 C 局部持有，跨 pyl_iternext 重入与
+  // list_push realloc（emergency GC 窗）——IterGuard 双根（next 刷新元素槽）。
+  // n_sum/n_any/n_all 已 pin，此处为同族漏网
+  IterGuard ig(vm, ARG(1));
+  Value out;
+  while (ig.next(&out)) list_push(vm, l, out);
   return VAL_NONE;
 }
 static Value n_merge(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -1705,12 +1728,17 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 
 // ---------------- 注册 ----------------
 static Native* reg_native(VM& vm, const char* name, NativeFn fn) {
+  // B 级（2026-11-23 NTH 收口轮）：构造窗挂根——n 裸跨 pyl_str_c/dict_set 分配点，
+  // emergency GC 可扫（悬垂 Native 进 builtins = 调用时跳野 fn 指针）；先清字段
+  //（半建窗 emergency traverse 安全，配 trav 判空化）
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
+  Rooted<Native*> rn(vm, n);
+  n->name = nullptr;
   n->name = pyl_str_c(vm, name);
   n->fn = fn;
   n->user = nullptr;
   dict_set(vm, vm.builtins, v_ptrv(n->name), v_ptrv(n));
-  return n;
+  return n;  // rn 析构 unpin——n 已由 builtins 生根
 }
 
 void rt_register_core(VM& vm) {
@@ -1837,6 +1865,11 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
 #endif
   vm->main_co.stacksize = 4096;
   vm->main_co.stack = (Value*)vm->alloc_fn(vm->alloc_ud, nullptr, 0, 4096 * sizeof(Value));
+  if (!vm->main_co.stack) {  // 判空批（2026-11-23）：极早期窗（异常类未建）直接 fail-fast
+    fprintf(stderr, "pylua: fatal: out of memory (%u bytes, initial stack)\n",
+            4096u * (unsigned)sizeof(Value));
+    abort();
+  }
   for (uint32_t i = 0; i < 4096; i++) vm->main_co.stack[i] = VAL_NONE;  // 初栈 nil 填充（与 pyl_new_coroutine/stack_grow 同纪律；清水位前提）
   vm->main_co.stack_top = 0;
   vm->main_co.dead_wm = 4096;  // 初栈全 NONE——清水位满格

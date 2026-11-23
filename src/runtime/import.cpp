@@ -96,11 +96,21 @@ static Module* ensure_package(VM& vm, const char* pkgname) {
   if (dict_get(vm, vm.modules, v_ptrv(key), &cached) &&
       v_is_ptr(cached) && v_ptr(cached)->tt == T_MODULE)
     return (Module*)v_ptr(cached);
+  // A 级（2026-11-23 NTH 收口轮）：构造窗水位式挂根（key/m 裸跨分配点，emergency
+  // GC 可扫——悬垂 Module 进 modules 缓存）
+  uint32_t pf = gc_pin_frame(vm);
+  gc_pin(vm, v_ptrv(key));
   Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
+  gc_pin(vm, v_ptrv(m));
+  m->name = nullptr;  // 先清（2026-11-23）：半建窗 emergency traverse 安全
+  m->globals = nullptr;
   m->name = key;
   m->globals = pyl_new_dict(vm);
-  dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, "__name__")), v_ptrv(key));
+  Str* kname = pyl_str_c(vm, "__name__");
+  gc_pin(vm, v_ptrv(kname));
+  dict_set(vm, m->globals, v_ptrv(kname), v_ptrv(key));
   dict_set(vm, vm.modules, v_ptrv(key), v_ptrv(m));
+  gc_unpin_frame(vm, pf);  // m 已注册
   return m;
 }
 
@@ -227,17 +237,35 @@ static std::string plc_neighbor_of(const std::string& pyl_path) {
 // 态传入）——均在模块入缓存后设置（m 经 modules 根可达，分配安全）
 static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
                                  const char* file = nullptr, const char* pkgdir = nullptr) {
+  // A 级（2026-11-23 NTH 收口轮）：装载器构造窗水位式挂根——name/p 裸传参；m 在
+  // 注册进 vm.modules 前、fn 压参生根前、__file__/__path__ 临时串与键跨 dict_set
+  // rehash 窗均为仅 C 局部持有，emergency GC 任一分配点可扫。水位统一回收
+  uint32_t pf = gc_pin_frame(vm);
+  gc_pin(vm, v_ptrv(name));
+  gc_pin(vm, v_ptrv(p));
   Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
+  gc_pin(vm, v_ptrv(m));
+  m->name = nullptr;  // 先清（2026-11-23）：半建窗 emergency traverse 安全
+  m->globals = nullptr;
+  auto setg = [&](const char* kn, Value vv) {  // 键/值钉槽（水位统一回收）
+    Str* k = pyl_str_c(vm, kn);
+    gc_pin(vm, v_ptrv(k));
+    dict_set(vm, m->globals, v_ptrv(k), vv);
+  };
   m->name = name;
   m->globals = pyl_new_dict(vm);
-  dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, "__name__")), v_ptrv(name));
-  dict_set(vm, vm.modules, v_ptrv(name), v_ptrv(m));
-  if (file)
-    dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, "__file__")),
-             v_ptrv(pyl_str_new(vm, file, (uint32_t)strlen(file), false)));
-  if (pkgdir)
-    dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, "__path__")),
-             v_ptrv(pyl_str_new(vm, pkgdir, (uint32_t)strlen(pkgdir), false)));
+  setg("__name__", v_ptrv(name));
+  dict_set(vm, vm.modules, v_ptrv(name), v_ptrv(m));  // 注册先于执行（循环导入）
+  if (file) {
+    Str* f = pyl_str_new(vm, file, (uint32_t)strlen(file), false);
+    gc_pin(vm, v_ptrv(f));
+    setg("__file__", v_ptrv(f));
+  }
+  if (pkgdir) {
+    Str* pd = pyl_str_new(vm, pkgdir, (uint32_t)strlen(pkgdir), false);
+    gc_pin(vm, v_ptrv(pd));
+    setg("__path__", v_ptrv(pd));
+  }
   {
     // 父包挂接：a.b 加载后，包 a 获得 attr b（import a.b 绑定 a 的语义基础）
     std::string full(name->data, name->len);
@@ -250,6 +278,11 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
     }
   }
   Function* fn = (Function*)gc_alloc(vm, T_FUNCTION, sizeof(Function) + sizeof(Upvalue*));
+  gc_pin(vm, v_ptrv(fn));
+  fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));  // 数组指针先定（后经它预清）
+  fn->p = nullptr;       // 先清（2026-11-23）：半建窗（Upvalue 分配期）emergency traverse 安全
+  fn->nupvals = 0;       // 计数字段先行归零（垃圾上界=trav 越界读；upvals[0] 预空配 trav 判空）
+  fn->upvals[0] = nullptr;
   fn->p = p;
   fn->nupvals = 1;
   fn->defaults = nullptr;
@@ -261,6 +294,7 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
   u->next_open = nullptr;
   fn->upvals[0] = u;
   pyl_call(vm, v_ptrv(fn), nullptr, 0);
+  gc_unpin_frame(vm, pf);  // m 已注册 modules、fn 执行毕
   return m;
 }
 

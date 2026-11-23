@@ -1356,14 +1356,20 @@ static Value mm_span(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 static void re_mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {
+  // B 级（2026-11-23 NTH 收口轮）：构造窗挂根（reg_native 同型）
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
+  Rooted<Native*> rn(vm, n);
+  n->name = nullptr;  // 先清（2026-11-23）：半建窗 emergency traverse 安全
   n->name = pyl_str_c(vm, name);
   n->fn = fn;
   n->user = nullptr;
   dict_set(vm, m->globals, v_ptrv(n->name), v_ptrv(n));
 }
 static void re_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {
+  // B 级（2026-11-23 NTH 收口轮）：构造窗挂根（reg_method 同型）
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
+  Rooted<Native*> rn(vm, n);
+  n->name = nullptr;  // 先清（2026-11-23）：半建窗 emergency traverse 安全
   n->name = pyl_str_c(vm, name);
   n->fn = fn;
   n->user = nullptr;

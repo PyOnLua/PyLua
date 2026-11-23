@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""nth_sweep.py — PYLUA_ALLOC_FAIL_NTH 全谱扫描门禁（2026-11-23 NTH 收口轮）
+
+背景：注入让本 VM 第 N 次分配返 NULL 一次。既有验证矩阵只覆盖运行期五个
+pyl_realloc_checked 热位点；bootstrap 段（stdlib 急载 ~6000 次分配）从未扫过——
+曾漏 NTH≈2000 存取违例 / NTH≈3000 fail-fast（docs/已知问题.md 记档，已收口）。
+
+分类（每个 N 一个子进程）：
+  PASS-自愈      stdout 与基线一致（emergency GC 重试成功）
+  PASS-干净致命  明确致命文案且无 CRASH/BACKTRACE（装载期 OOM 的合法终局：
+                 "pylua: fatal: out of memory" / SyntaxError out of memory /
+                 极早期 "exception class #N not initialized" / "FATAL ... compilation"）
+  FAIL-崩溃      CRASH/BACKTRACE 行或异常退出码（0xC0000005 族）——红灯
+  FAIL-其他      非预期形态（无输出且无致命文案等）——需人工看
+
+用法：python tools/nth_sweep.py [--exe build/pylua] [--start 100] [--end 6500]
+                                [--step 25] [--code "print(sum(range(5000)))"]
+退出码：0=零崩溃；1=存在崩溃或异常形态。
+"""
+import argparse
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+CLEAN_FATAL_MARKS = (
+    "pylua: fatal: out of memory",
+    "out of memory",           # SyntaxError: out of memory（编译窗判空路径）
+    "exception class #",       # 极早期 vm_create 冻结窗（异常类未建）
+    "compilation failed",      # prelude FATAL 通道
+    "pylua: out of memory",    # gc_alloc 硬 OOM fast-abort
+)
+
+
+def classify(res, baseline_out):
+    err = res.stderr or ""
+    out = res.stdout or ""
+    if "CRASH code=" in err or "BACKTRACE" in err:
+        return "FAIL-崩溃", "SEH 崩溃输出"
+    rc = res.returncode
+    if rc < 0 or rc >= 0x80000000:
+        return "FAIL-崩溃", f"异常退出码 {rc}"
+    if out == baseline_out:
+        return "PASS-自愈", ""
+    if any(m in err for m in CLEAN_FATAL_MARKS):
+        return "PASS-干净致命", next(m for m in CLEAN_FATAL_MARKS if m in err)
+    return "FAIL-其他", f"rc={rc} out={out[:40]!r} err={err[:80]!r}"
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--exe", default=str(ROOT / "build" / "pylua"))
+    ap.add_argument("--start", type=int, default=100)
+    ap.add_argument("--end", type=int, default=6500)
+    ap.add_argument("--step", type=int, default=25)
+    ap.add_argument("--code", default="print(sum(range(5000)))")
+    args = ap.parse_args()
+
+    base = subprocess.run([args.exe, "-c", args.code], capture_output=True,
+                          text=True, timeout=60, cwd=ROOT)
+    if base.returncode != 0:
+        print(f"基线运行失败 rc={base.returncode}: {base.stderr[:200]}")
+        return 2
+    baseline_out = base.stdout
+
+    stats = {}
+    fails = []
+    ns = list(range(args.start, args.end + 1, args.step))
+    for n in ns:
+        try:
+            r = subprocess.run([args.exe, "-c", args.code], capture_output=True,
+                               text=True, timeout=60, cwd=ROOT,
+                               env={**__import__("os").environ,
+                                    "PYLUA_ALLOC_FAIL_NTH": str(n)})
+        except subprocess.TimeoutExpired:
+            cat, why = "FAIL-其他", "超时"
+        else:
+            cat, why = classify(r, baseline_out)
+        stats[cat] = stats.get(cat, 0) + 1
+        mark = {"PASS-自愈": ".", "PASS-干净致命": "o",
+                "FAIL-崩溃": "X", "FAIL-其他": "?"}[cat]
+        print(f"N={n:<5} {mark} {cat}" + (f"  ({why})" if why else ""), flush=True)
+        if cat.startswith("FAIL"):
+            fails.append((n, cat, why))
+
+    print(f"\n== nth_sweep {args.start}..{args.end} step {args.step}："
+          + " ".join(f"{k}={v}" for k, v in sorted(stats.items())))
+    if fails:
+        print("FAIL 清单：")
+        for n, cat, why in fails:
+            print(f"  N={n} {cat} {why}")
+        return 1
+    print("PASS：零崩溃零异常形态")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

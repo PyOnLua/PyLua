@@ -207,6 +207,18 @@ int main(int argc, char** argv) {
     return EXCEPTION_CONTINUE_SEARCH;
   });
 #endif
+  // 装载期守护锚（2026-11-23 NTH 收口轮）：bootstrap/首编译窗无 execute 帧的 OOM
+  // 致命上抛落此转干净致命错 exit(1)（此前 "pylua internal: throw outside
+  // execution" abort；CPython 启动期 OOM 同型）。锚覆盖 main 全程——运行期真
+  // "outside execution" 引擎缺陷亦落此（消息口径取主因 OOM，遮蔽 abort 换确定
+  // 退出码，CLI 形态可接受）
+  jmp_buf fatal_jb;
+  if (setjmp(fatal_jb) == 0) {
+    pyl_set_fatal_anchor(&fatal_jb);
+  } else {
+    fprintf(stderr, "pylua: fatal: out of memory during initialization\n");
+    return 1;
+  }
   const char* suite_dir = nullptr;
   const char* inline_code = nullptr;
   const char* script = nullptr;

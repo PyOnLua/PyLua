@@ -157,8 +157,18 @@ void rt_run_prelude(VM& vm) {
                     "the executable, set PYLUAPATH, or build embedded: ./build.sh release embed)\n");
     return;
   }
-  // 环境直接绑定 builtins：类定义落入内建命名空间
+  // 环境直接绑定 builtins：类定义落入内建命名空间。
+  // A 级（2026-11-23 NTH 收口轮）：构造窗水位式挂根——p 为调用方裸传参、fn/u
+  // 链入前均为仅 C 局部持有的裸对象，emergency GC 任一分配点可扫（fn 被扫后
+  // pyl_call 执行已释放字节码）。unpin 放 pyl_call 后（期间多 2 根槽无害）
+  uint32_t pf = gc_pin_frame(vm);
+  gc_pin(vm, v_ptrv(p));
   Function* fn = (Function*)gc_alloc(vm, T_FUNCTION, sizeof(Function) + sizeof(Upvalue*));
+  gc_pin(vm, v_ptrv(fn));
+  fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));  // 数组指针先定（后经它预清）
+  fn->p = nullptr;       // 先清（2026-11-23）：半建窗（Upvalue 分配期）emergency traverse 安全
+  fn->nupvals = 0;       // 计数字段先行归零（垃圾上界=trav 越界读；upvals[0] 预空配 trav 判空）
+  fn->upvals[0] = nullptr;
   fn->p = p;
   fn->nupvals = 1;
   fn->defaults = nullptr;
@@ -168,8 +178,9 @@ void rt_run_prelude(VM& vm) {
   u->closed = v_ptrv(vm.builtins);
   u->slot = &u->closed;
   u->next_open = nullptr;
-  fn->upvals[0] = u;
+  fn->upvals[0] = u;  // u 已链入 pinned fn——无中间分配点，无需单独 pin
   pyl_call(vm, v_ptrv(fn), nullptr, 0);
+  gc_unpin_frame(vm, pf);
   static const struct { ExcKind k; const char* name; } EXC_MAP[] = {
     {EXC_BASE, "BaseException"}, {EXC_EXCEPTION, "Exception"}, {EXC_TYPE, "TypeError"},
     {EXC_VALUE, "ValueError"}, {EXC_NAME, "NameError"}, {EXC_ATTRIBUTE, "AttributeError"},
@@ -197,12 +208,31 @@ void rt_run_prelude(VM& vm) {
 // 拿到部分填充 globals——循环导入语义同 import.cpp）
 // ============================================================
 static Module* exec_std_module(VM& vm, const char* name, Proto* p) {
+  // A 级（2026-11-23 NTH 收口轮）：装载器构造窗水位式挂根——p 裸传参；m 在注册
+  // 进 vm.modules 前、fn 在压参生根前均为仅 C 局部持有的裸对象，emergency GC
+  // 任一分配点（含 dict_set 的 rehash 窗）可扫——悬垂 Module 进 modules 缓存、
+  // 悬垂 fn 执行已释放字节码。临时键经 setg 钉住跨 rehash 窗
+  uint32_t pf = gc_pin_frame(vm);
+  gc_pin(vm, v_ptrv(p));
   Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
+  gc_pin(vm, v_ptrv(m));
+  m->name = nullptr;  // 先清（2026-11-23）：半建窗 emergency traverse 安全
+  m->globals = nullptr;
+  auto setg = [&](const char* kn, Value vv) {  // 键钉槽（水位统一回收）
+    Str* k = pyl_str_c(vm, kn);
+    gc_pin(vm, v_ptrv(k));
+    dict_set(vm, m->globals, v_ptrv(k), vv);
+  };
   m->name = pyl_str_c(vm, name);
   m->globals = pyl_new_dict(vm);
-  dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, "__name__")), v_ptrv(m->name));
-  dict_set(vm, vm.modules, v_ptrv(m->name), v_ptrv(m));
+  setg("__name__", v_ptrv(m->name));
+  dict_set(vm, vm.modules, v_ptrv(m->name), v_ptrv(m));  // 注册先于执行（循环导入）
   Function* fn = (Function*)gc_alloc(vm, T_FUNCTION, sizeof(Function) + sizeof(Upvalue*));
+  gc_pin(vm, v_ptrv(fn));
+  fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));  // 数组指针先定（后经它预清）
+  fn->p = nullptr;       // 先清（2026-11-23）：半建窗（Upvalue 分配期）emergency traverse 安全
+  fn->nupvals = 0;       // 计数字段先行归零（垃圾上界=trav 越界读；upvals[0] 预空配 trav 判空）
+  fn->upvals[0] = nullptr;
   fn->p = p;
   fn->nupvals = 1;
   fn->defaults = nullptr;
@@ -214,6 +244,7 @@ static Module* exec_std_module(VM& vm, const char* name, Proto* p) {
   u->next_open = nullptr;
   fn->upvals[0] = u;
   pyl_call(vm, v_ptrv(fn), nullptr, 0);
+  gc_unpin_frame(vm, pf);  // m 已注册 modules、fn 执行毕——槽位统一回收
   return m;
 }
 
