@@ -1,0 +1,47 @@
+add_i32: 7
+add_f64: 3.0
+add_f32: 6.5
+u64mask: 1085102592571150095
+i64neg: 9223372036854775807
+i8clamp: 100 -100
+argerr: overflow
+c_long ok: True
+sizes: 1 2 4 8 8 16 16 32
+aligns: 8 8
+s1: 42
+s2: -42
+s4: -77
+s8: -1000
+s8b swap: 9 3
+s16_sum: 999999999993
+s16b: 12 17 1.75
+s32: 2.5 5.0 7.5 10.0
+nested_sum: 6
+nested_mk: 5 6 7
+bits size: 4
+bits: 4 17 1000
+bits_raw: 277
+union_dbl: 43.0
+u64 rt: 18446744073709551615
+u64 set: 1
+strlen: 12
+atoi: -4242
+div: -3 -2
+memcpy: b'ctypes!'
+call_tri: 201
+fold: 21
+cb-exc: 0
+qsort asc: [1, 2, 5, 7, 9]
+sum_var: 60
+wchar size: 2
+c_wchar: Z
+wstr len: True
+wstr_len: 11
+wstr_sum: 35551
+wstr_upper: HéLLO WöRLD
+wstr_at: y
+wchar_p roundtrip: 世→界
+surrogate ok: True
+wcmix size: 8
+wcmix: 565
+317 OK
