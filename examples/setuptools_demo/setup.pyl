@@ -1,0 +1,16 @@
+# examples/setuptools_demo/setup.pyl — setuptools 纯脚本构建示例（2026-11-24）
+# 复用 loadlib 示例源 counter.c（入口符号 pyl_module_counter 与 name 对应）。
+# 用法（仓库根）：
+#   ./build/pylua examples/setuptools_demo/setup.pyl
+#     → build/counter.pil（缺省产物位）
+#   ./build/pylua examples/setuptools_demo/setup.pyl build_ext --inplace
+#     → ./counter.pil（CWD 源旁——sys.path/脚本目录探测可直接 import counter）
+from setuptools import Extension, setup
+
+setup(
+    name="counter",
+    ext_modules=[
+        # 头目录缺省探测命中 ./src（pylua_ext.h）；源路径相对 CWD（setuptools 惯例）
+        Extension("counter", ["examples/loadlib_demo/counter.c"]),
+    ],
+)

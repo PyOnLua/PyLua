@@ -38,11 +38,25 @@ endif()
 add_library(miniz STATIC ${MZ_C})
 target_include_directories(miniz PUBLIC ${CMAKE_SOURCE_DIR}/third_party/miniz)
 
+# ---- libmpdec 2.5.1（vendored 剪枝集：MANIFEST.sha256 锁定；decimal 模块底座）----
+# CONFIG_64/ASM 与 build.sh 同口径（ASM=x64 gcc 内联汇编；MSVC 不带——本仓 MSVC 存量不兼容）
+set(MPD_DIR ${CMAKE_SOURCE_DIR}/third_party/libmpdec)
+file(GLOB MPD_SRC ${MPD_DIR}/*.c)
+add_library(libmpdec STATIC ${MPD_SRC})
+# 🔴 PRIVATE：libmpdec 内部头 io.h 与 CRT <io.h> 同名——目录不得进全局 include 路径
+#（消费方 core/decimal* 经相对路径引 mpdecimal.h）
+target_include_directories(libmpdec PRIVATE ${MPD_DIR})
+target_compile_options(libmpdec PRIVATE -std=c99 -DNDEBUG)
+target_compile_definitions(libmpdec PRIVATE CONFIG_64)
+if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+  target_compile_definitions(libmpdec PRIVATE ASM)
+endif()
+
 # Core is exception/RTTI-free by design (see docs/编码规范.md)
 #（静态库名 pylua_core：与同名可执行 pylua 冲突——CMake 目标名须唯一）
 add_library(pylua_core STATIC ${PYL_SRC})
 target_include_directories(pylua_core PUBLIC src)
-target_link_libraries(pylua_core PUBLIC yyjson miniz)
+target_link_libraries(pylua_core PUBLIC yyjson miniz libmpdec)
 if(MSVC)
   target_compile_options(pylua_core PRIVATE /utf-8 /GR- /W4)
   target_compile_definitions(pylua_core PUBLIC PYL_NO_COMPUTED_GOTO=1)
@@ -61,7 +75,7 @@ add_dependencies(pylua pyluac pyltests stdlib_lib)  # 运行前确保 Lib/ 就�
 # 嵌入分发双形态（v0.13，build.sh 同产物权威）：静态 libpylua.a + 动态库
 add_library(pylua_shared SHARED ${PYL_SRC})
 target_include_directories(pylua_shared PUBLIC src)
-target_link_libraries(pylua_shared PRIVATE yyjson miniz)
+target_link_libraries(pylua_shared PRIVATE yyjson miniz libmpdec)
 set_target_properties(pylua_shared PROPERTIES
   OUTPUT_NAME pylua
   POSITION_INDEPENDENT_CODE ON)

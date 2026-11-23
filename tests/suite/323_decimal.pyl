@@ -1,0 +1,128 @@
+# decimal（v0.15）：双层构成验证——stdlib/decimal.pyl 前端 + 内置原生 __decimal 核心
+#（libmpdec 2.5.1 底座；CPython 3.12 语义对齐，值断言跨 CPython 版本恒真——三方
+# 同为 libmpdec 2.5.1，输出恒同）
+import decimal
+from decimal import Decimal as D
+
+# ---- 构造形态 ----
+print(D('1.5'), D(3), D(-0), D('  1.5  '), D((1, (1, 2, 3), 2)), D(D('7')))
+print(D('Infinity'), D('-Infinity'), D('NaN'), D('-NaN'), D('sNaN'), D('1e3'))
+print(D(0.1))
+print(D.from_float(0.5), D.from_float(0.1) == D('0.1000000000000000055511151231257827021181583404541015625'))
+
+# ---- 算术与混合 ----
+print(D('1.1') + D('2.2'), D('0.1') + D('0.2'), D('1') - D('0.9'))
+print(D('1.5') * 2, 3 * D('0.5'), D(2) ** D('10'), D('10') / D('4'))
+print(D(10**30) + 1)
+print(D('-7') // D('2'), D('-7') % D('2'), divmod(D('7'), D('2')))
+try:
+    D('0.1') + 0.1
+except TypeError as e:
+    print('TypeError:', e)
+
+# ---- 比较（恒精确；float 对侧精确展开）----
+print(D('1.5') == D('1.50'), D('0.1') == 0.1, D('0.5') == 0.5, D('2') == 2)
+print(D('1.5') < 2, D('1.5') < 1.6, D('2') > D('1.9999'), sorted([D('3'), D('1'), D('2')]))
+print(D('NaN') == D('NaN'), D('NaN') == 1)
+try:
+    D('NaN') < 1
+    print('BUG: no raise')
+except decimal.InvalidOperation:
+    print('NaN < raises InvalidOperation')
+
+# ---- str/repr/round/int/float/bool/abs ----
+print(str(D('1e7')), repr(D('1.5')), str(D('-0')), D('1e7').to_eng_string())
+print(int(D('1.5')), int(D('-1.5')), float(D('0.125')), round(D('2.5')), round(D('2.675'), 2))
+print(bool(D('0')), bool(D('NaN')), abs(D('-3')), -D('2.5'), +D('1.500'))
+
+# ---- 哈希对齐（eq ⇒ hash 相等）----
+print(hash(D('1.5')) == hash(1.5), hash(D('2')) == hash(2), hash(D('1e30')) == hash(10**30))
+print(hash(D('0.125')) == hash(0.125), hash(D('2.50')) == hash(D('2.5')))
+d = {D('0.5'): 'half', 0.5: 'float'}
+print(d[D('0.5')], d[0.5])
+
+# ---- context ----
+c = decimal.getcontext()
+print(c.prec, c.rounding, c.Emin, c.Emax, c.capitals, c.clamp)
+c.prec = 5
+print(D(1) / D(3))
+c.prec = 28
+c2 = decimal.Context(prec=3, rounding=decimal.ROUND_DOWN)
+print(c2.divide(D(1), D(3)), c2.prec, c2.rounding)
+c3 = decimal.Context(prec=10)
+print(c3.add(D('1'), D('2')), c3.sqrt(D('2')), c3.power(D('2'), D('10')))
+print(c3.Etiny(), c3.Etop())
+with decimal.localcontext() as lc:
+    lc.prec = 4
+    print(D(1) / D(7))
+print(decimal.getcontext().prec)
+
+# ---- 信号/陷阱/flags ----
+try:
+    D(1) / D(0)
+except decimal.DivisionByZero as e:
+    print('DivisionByZero:', isinstance(e, ZeroDivisionError), len(e.args))
+print(c.flags[decimal.DivisionByZero])
+c.clear_flags()
+print(c.flags[decimal.DivisionByZero])
+c.traps[decimal.Inexact] = True
+try:
+    D(2) / D(3)
+    print('BUG: no raise')
+except decimal.Inexact:
+    print('Inexact trap')
+c.traps[decimal.Inexact] = False
+print(c.traps[decimal.InvalidOperation], c.traps[decimal.Inexact])
+
+# ---- 异常层级 ----
+print(issubclass(decimal.DivisionByZero, decimal.DecimalException),
+      issubclass(decimal.DivisionByZero, ZeroDivisionError),
+      issubclass(decimal.Overflow, decimal.Inexact),
+      issubclass(decimal.Underflow, decimal.Rounded),
+      issubclass(decimal.FloatOperation, TypeError))
+try:
+    D('sNaN') + D('1')
+except decimal.InvalidOperation:
+    print('sNaN op raises')
+print(type(hash(D('NaN'))))          # qNaN 可哈希（CPython 3.12：恒等式哈希）
+try:
+    hash(D('sNaN'))
+except TypeError:
+    print('hash sNaN TypeError')
+
+# ---- 方法集 ----
+print(D('2').sqrt(), D('1').exp(), D('10').ln(), D('10').log10())
+print(D('-1.23e+4').adjusted(), D('-1.23e+4').logb(), D('7').fma(D('6'), D('2')))
+print(D('1.414').quantize(D('0.01')), D('2.5').quantize(D('1')), D('3.5').quantize(D('1')))
+print(D('-1').copy_sign(D('2')), D('-1').copy_abs(), D('1').copy_negate())
+print(D('11').logical_and(D('10')), D('10').logical_or(D('11')), D('10').logical_xor(D('11')), D('01').logical_invert())
+print(D('1.23').normalize(), D('0.01').number_class(), D('0').is_zero(), D('Inf').is_infinite())
+t = D('-1.23e+4').as_tuple()
+print(t[0], t[1], t[2])
+print(D('1.5').as_integer_ratio(), D('-0.5').as_integer_ratio(), D('2').as_integer_ratio())
+print(D('1').compare(D('2')), D('2').compare_total(D('NaN')), D('1').max(D('2')), D('1').min_mag(D('-2')))
+print(D('0.1').real, D('0.1').imag, D('0.1').conjugate(), D('0.1').radix())
+print(D('1.5').to_integral_value(), D('1.5').to_integral(), D('-1.5').to_integral_exact())
+print(D('32').shift(D('2')), D('32').rotate(D('1')), D('1').scaleb(D('3')), D('7').remainder_near(D('2')))
+print(D('1.23').next_plus(), D('1.23').next_minus(), D('1').next_toward(D('2')))
+print(D('1E+2').same_quantum(D('1E+3')), D('1E+2').same_quantum(D('1.00E+3')))
+
+# ---- format 规范 ----
+print(format(D('1234.5678'), ',.2f'), format(D('0.125'), '.2%'), format(D('1e+30'), '.6e'))
+print(format(D('-1.5'), '08.2f'), format(D('2.5'), '08.2f'), format(D('-1234.5'), '+012,.2f'))
+print(format(D('1.5'), '.3g'), format(D('1e7')), format(D('NaN'), '<8'), format(D('-Infinity'), '010.2f'))
+print(f'{D("123.45"):>10.1f}|')
+print('%.2f %d' % (D('1.5'), D('3.9')))
+
+# ---- serialize 跨 VM ----
+import serialize
+r = serialize.loads(serialize.dumps({'k': [D('0.1'), D('NaN'), D('-Infinity'), D('1.5e10')]}))
+print(r['k'][0] == D('0.1'), r['k'][1].is_nan(), r['k'][2].is_infinite(), r['k'][3] == D('1.5e10'))
+
+# ---- json 钉住（TypeError，CPython 无 default= 同型）----
+import json
+try:
+    json.dumps(D('1.5'))
+    print('BUG: json accepted')
+except TypeError:
+    print('json TypeError')

@@ -79,6 +79,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
   switch (o->tt) {
     case T_INT64: return int_to_str(vm, ((Int64*)o)->v);
     case T_BIGINT: return bi_to_str(vm, (BigInt*)o);
+    case T_DECIMAL: return dec_to_repr(vm, (Decimal*)o);  // v0.15：Decimal('...') 形态
     case T_STR: return str_escape(vm, (Str*)o);
     case T_BYTES:
       return bytes_escape(vm, (const uint8_t*)((Bytes*)o)->data, ((Bytes*)o)->len);
@@ -280,6 +281,8 @@ Str* pyl_repr(VM& vm, Value v) { return repr_impl(vm, v, 0); }
 
 Str* pyl_strvalue(VM& vm, Value v) {
   if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) return (Str*)v_ptr(v);
+  if (v_is_ptr(v) && v_ptr(v)->tt == T_DECIMAL)  // v0.15：sci 形态（≠repr——Decimal('...')）
+    return dec_to_str(vm, (Decimal*)v_ptr(v));
   if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) {
     Instance* in = (Instance*)v_ptr(v);
     Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__str__"));

@@ -601,6 +601,8 @@ uint64_t pyl_hash(VM& vm, Value v) {
       return mix64(h);
     }
     case T_BYTES: return ((Bytes*)o)->hash;
+    case T_DECIMAL:  // v0.15：数值哈希（eq ⇒ hash 相等——与 float/int mix64 体系对齐）
+      return dec_hash(vm, (Decimal*)o);
     case T_BYTEARRAY:
       pyl_error(vm, EXC_TYPE, "unhashable type: 'bytearray'");  // 可变容器（同 list/set）
     default: return mix64((uintptr_t)o);
@@ -665,6 +667,14 @@ bool pyl_ne(VM& vm, Value a, Value b) {
 }
 
 bool pyl_eq(VM& vm, Value a, Value b) {
+  // decimal 数值相等（v0.15）：置于 a==b 捷径之前（NaN 自等亦 False——CPython 语义）；
+  // 跨表示恒精确（int/float 对侧经精确展开）；非数值对（str 等）宽松 False
+  if (v_is_decimal(a) || v_is_decimal(b)) {
+    Value o = v_is_decimal(a) ? b : a;
+    if (v_is_decimal(o) || v_is_int_kind(vm, o) || v_is_bigint(o) || v_is_double(o))
+      return dec_eq_values(vm, a, b);
+    return false;
+  }
   if (a == b) {
     if (v_is_double(a)) return v_dbl(a) == v_dbl(b);  // NaN!=NaN；0.0==-0.0 由位模式不同进入数值比较
     return true;
@@ -848,6 +858,14 @@ bool pyl_eq(VM& vm, Value a, Value b) {
 
 int pyl_cmp(VM& vm, Value a, Value b) {
   // 返回值约定：-1/0/1；2 = NaN 无序（调用方需将一切有序比较视为 False，Python 语义）
+  // decimal 混合比较（v0.15）：跨表示恒精确（int/float 对侧精确展开；不扩 v_is_num
+  // ——避免数值门控全仓涟漪）；NaN 有序比较的信号语义（默认陷阱→InvalidOperation
+  // raise）在 dec_cmp_values 内。非数值对落穿既有路径（TypeError——CPython 同）
+  if (v_is_decimal(a) || v_is_decimal(b)) {
+    Value o = v_is_decimal(a) ? b : a;
+    if (v_is_decimal(o) || v_is_int_kind(vm, o) || v_is_bigint(o) || v_is_double(o))
+      return dec_cmp_values(vm, a, b);
+  }
   bool an = v_is_num(a), bn = v_is_num(b);
   if (an && bn) {
     if (v_is_double(a) && v_is_double(b)) {
@@ -1013,6 +1031,8 @@ static PrimKind prim_kind(VM& vm, Value v) {
     case T_CHANNEL: return PK_CHANNEL;   // threads（v0.10）
     case T_THREAD: return PK_THREAD;
     case T_PLUGIN: return PK_PLUGIN;    // loadlib（v0.12）
+    case T_DECIMAL: return PK_DECIMAL;  // decimal（v0.15）
+    case T_DECCTX: return PK_DECCTX;
     default: return PK_NONE;
   }
 }
@@ -1040,6 +1060,8 @@ const char* pyl_type_name(VM& vm, Value v) {
     case T_RANGE: return "range";
     case T_INT64: return "int";
     case T_BIGINT: return "int";
+    case T_DECIMAL: return "Decimal";  // v0.15（type(d).__name__ 同名——prim 类型对象名）
+    case T_DECCTX: return "Context";
     case T_FUNCTION: return "function";
     case T_NATIVE: return "builtin_function_or_method";
     case T_BOUND: return "builtin_function_or_method";
@@ -1524,6 +1546,17 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       }
     }
   }
+  // decimal Context 属性（v0.15）：prec/Emin/Emax/rounding/clamp/capitals 标量直读 +
+  // flags/traps 字典视图（写侧见 pyl_setattr T_DECCTX 分支）
+  if (v_is_ptr(obj) && v_ptr(obj)->tt == T_DECCTX) {
+    Value av;
+    if (dec_ctx_getattr(vm, (DecCtx*)v_ptr(obj), name, &av)) return av;
+  }
+  // decimal 值 real/imag 属性（v0.15：CPython 数值塔形态——方法表之外的值属性）
+  if (v_is_ptr(obj) && v_ptr(obj)->tt == T_DECIMAL) {
+    if (str_eq(name, pyl_str_c(vm, "real"))) return obj;
+    if (str_eq(name, pyl_str_c(vm, "imag"))) return pyl_int(vm, 0);
+  }
   // 原生类型方法表
   PrimKind k = prim_kind(vm, obj);
   if (vm.method_tables[k]) {
@@ -1607,6 +1640,10 @@ const char* pyl_native_doc(const char* owner, const char* name) {
 void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
   if (v_is_ptr(obj)) {
     GCObject* o = v_ptr(obj);
+    if (o->tt == T_DECCTX) {  // decimal Context 属性写（v0.15）：prec/Emin/Emax/…
+      dec_ctx_setattr(vm, (DecCtx*)o, name, v);
+      return;
+    }
     if (o->tt == T_INSTANCE) {
       Instance* in = (Instance*)o;
       Value cv = type_find_attr(vm, in->type, name);
@@ -2142,6 +2179,7 @@ bool pyl_truthy(VM& vm, Value v) {
     case T_STR: return ((Str*)o)->len != 0;
     case T_BYTES: return ((Bytes*)o)->len != 0;
     case T_BYTEARRAY: return ((ByteArray*)o)->size != 0;
+    case T_DECIMAL: return dec_truthy((Decimal*)o);  // v0.15：仅零值 False（NaN/Inf 真）
     case T_INSTANCE: {
       Instance* in = (Instance*)o;
       Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__bool__"));

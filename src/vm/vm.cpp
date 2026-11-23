@@ -783,11 +783,19 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
     return pyl_int(vm, r);
   }
 
+  // v0.15：decimal 参与（另一侧 Decimal/int 系——int 精确不舍入；float → TypeError
+  // 由 dec_arith 抛，CPython 语义）。置 double 分支之前——杜绝 d+0.5 被静默 float 化
+  if ((v_is_decimal(a) || v_is_decimal(b)) &&
+      (op == OP_ADD || op == OP_SUB || op == OP_MUL || op == OP_DIV ||
+       op == OP_IDIV || op == OP_MOD || op == OP_POW))
+    return dec_arith(vm, op, a, b);
+
   // 实例操作数不进数值强转——否则实例被 v_as_double 静默转 0（td * 0.5 得 0.0：
-  // v0.10 定位），应落至尾部 dunder_arith；数值指针（Int64/BigInt）照常参与
+  // v0.10 定位），应落至尾部 dunder_arith；数值指针（Int64/BigInt）照常参与。
+  // v0.15：T_DECIMAL 同排除（decimal 不经 v_as_double 强转——精度损失零容忍）
   if ((v_is_double(a) || v_is_double(b)) &&
-      !((v_is_ptr(a) && v_ptr(a)->tt == T_INSTANCE) ||
-        (v_is_ptr(b) && v_ptr(b)->tt == T_INSTANCE))) {
+      !((v_is_ptr(a) && (v_ptr(a)->tt == T_INSTANCE || v_ptr(a)->tt == T_DECIMAL)) ||
+        (v_is_ptr(b) && (v_ptr(b)->tt == T_INSTANCE || v_ptr(b)->tt == T_DECIMAL)))) {
     double x = v_as_double(vm, a), y = v_as_double(vm, b);
     switch (op) {
       case OP_ADD: return v_dblv(x + y);
@@ -896,6 +904,7 @@ Value pyl_unary(VM& vm, Op op, Value a) {
     if (v_is_bigint(a))  // 符号翻转（canonical：可能降回 i64）
       return big_arith(vm, OP_MUL, bi_of_value(vm, a), bi_from_i64(vm, -1));
     if (v_is_double(a)) return v_dblv(-v_dbl(a));
+    if (v_is_decimal(a)) return dec_unary(vm, OP_SUB, a);  // v0.15：符号翻转（不舍入）
     if (v_is_ptr(a) && v_ptr(a)->tt == T_INSTANCE) {  // __neg__ 派发（v0.10）
       Instance* in = (Instance*)v_ptr(a);
       Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__neg__"));
@@ -1328,7 +1337,7 @@ static Value bytes_ctor(VM& vm, bool mut, uint32_t args_base, Value a0, int narg
   return r;
 }
 
-static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs) {
+static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict* kw = nullptr) {
   Value a0 = nargs > 0 ? vm.co->stack[args_base] : VAL_NONE;
   switch (t->prim_kind) {
     case PK_RANGE: {  // range(stop)/range(a,b)/range(a,b,s)（v0.12：Type 构造器
@@ -1348,6 +1357,7 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs) {
       if (nargs == 0) return pyl_int(vm, 0);
       if (v_is_int(a0)) return a0;
       if (v_is_bigint(a0)) return a0;  // int(bigint) → 原值（v0.5）
+      if (v_is_decimal(a0)) return dec_to_int(vm, (Decimal*)v_ptr(a0));  // v0.15：截断向零
       int64_t i;
       if (v_as_int64(vm, a0, &i)) return pyl_int(vm, i);
       if (v_is_double(a0)) {
@@ -1377,6 +1387,8 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs) {
     case PK_FLOAT: {
       if (nargs == 0) return v_dblv(0.0);
       if (v_is_double(a0)) return a0;
+      if (v_is_decimal(a0))  // v0.15：经 bigint（超界 OverflowError）
+        return v_dblv(dec_to_double(vm, (Decimal*)v_ptr(a0)));
       if (v_is_ptr(a0) && v_ptr(a0)->tt == T_STR) {
         Str* s = (Str*)v_ptr(a0);
         double d;
@@ -1417,7 +1429,18 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs) {
       return v_ptrv(pyl_strvalue(vm, a0));
     case PK_BOOL:
       if (nargs == 0) return VAL_FALSE;
-      return pyl_truthy(vm, a0) ? VAL_TRUE : VAL_FALSE;case PK_LIST: {
+      return pyl_truthy(vm, a0) ? VAL_TRUE : VAL_FALSE;
+    case PK_DECIMAL: {  // v0.15：Decimal(v)——str/int(精确)/float(信号+精确)/tuple/Decimal
+      if (nargs > 1)
+        pyl_error(vm, EXC_TYPE, "Decimal takes at most 1 positional argument");
+      if (kw && kw->elive)
+        pyl_error(vm, EXC_TYPE, "Decimal takes no keyword arguments");
+      if (nargs == 0) return dec_construct(vm, v_ptrv(pyl_str_c(vm, "0")), nullptr);
+      return dec_construct(vm, a0, nullptr);
+    }
+    case PK_DECCTX:  // v0.15：Context(prec=, rounding=, Emin=, Emax=, capitals=, clamp=, flags=, traps=)
+      return dec_ctx_construct(vm, args_base, nargs, kw);
+    case PK_LIST: {
       if (nargs == 0) return v_ptrv(pyl_new_list(vm));
       List* l = pyl_new_list(vm);
       uint32_t pin = gc_pin(vm, v_ptrv(l));  // 迭代源可为生成器/实例：跨 resume 必须挂根
@@ -1545,7 +1568,7 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw) {
     case T_TYPE: {
       Type* t = (Type*)o;
       if (t->prim_kind != 0xFF) {
-        co->stack[func_idx] = prim_type_call(vm, t, func_idx + 1, (int)nargs);
+        co->stack[func_idx] = prim_type_call(vm, t, func_idx + 1, (int)nargs, kw);
         return PRE_NATIVE_DONE;
       }
       // UAF 修复（2026-11-23）：下方 stack[func_idx]=instv 会摘除 Type 的唯一

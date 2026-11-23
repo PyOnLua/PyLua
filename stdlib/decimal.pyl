@@ -1,0 +1,257 @@
+# decimal —— 十进制浮点（CPython 3.12 对齐；libmpdec 2.5.1 底座）
+# 双层构成（2026-11-24 裁定）：本文件为内置语言包前端（异常层级/localcontext/
+# format 引擎/门面再导出）；性能核心在内置原生模块 __decimal（编进宿主，非 .pil
+# ——ctypes 同型分层但底座内置）。import decimal 触发本文件 → import __decimal
+# 缓存命中（bootstrap 期注册）。
+#
+# 语义对齐要点（对拍 2026-11-24）：
+# - traps/flags = 信号类→bool 字典（SignalDict 语义；九键恒在，[sig]=True/False 翻值）
+# - Decimal op int 精确；op float TypeError；比较与 float/int 恒精确
+# - // 与 % 为 IBM spec 截断语义（-7 // 2 = -3、-7 % 2 = -1——非 Python int floor）
+# - hash 与 float/int 对齐（eq ⇒ hash 相等）
+# 已知偏差（详见 docs/已知问题.md）：as_tuple 返回普通三元组（无 DecimalTuple
+# 具名元组）；create_decimal 的字符串语法错抛 ValueError（CPython 抛 InvalidOperation）；
+# 'n' 格式类型按 'g' 处理（无 locale 数字分组）。
+
+import __decimal
+from __decimal import (Decimal, Context, getcontext, setcontext,
+                       ROUND_UP, ROUND_DOWN, ROUND_CEILING, ROUND_FLOOR,
+                       ROUND_HALF_UP, ROUND_HALF_DOWN, ROUND_HALF_EVEN,
+                       ROUND_05UP, ROUND_TRUNC,
+                       MAX_PREC, MAX_EMAX, MIN_EMIN, MIN_ETINY)
+
+# ---------------- 异常层级（CPython 同构——多继承支持 C3） ----------------
+class DecimalException(ArithmeticError):
+    pass
+class Clamped(DecimalException):
+    pass
+class InvalidOperation(DecimalException):
+    pass
+class DivisionByZero(DecimalException, ZeroDivisionError):
+    pass
+class Inexact(DecimalException):
+    pass
+class Rounded(DecimalException):
+    pass
+class Subnormal(DecimalException):
+    pass
+class Overflow(Inexact, Rounded):
+    pass
+class Underflow(Inexact, Rounded):
+    pass
+class FloatOperation(DecimalException, TypeError):
+    pass
+
+# 信号类注册进原生层（顺序 = __decimal 信号位序；raise args=([cls],) 同 CPython）
+__decimal._use_exceptions(Clamped, InvalidOperation, DivisionByZero, Inexact,
+                          Rounded, Subnormal, Overflow, Underflow, FloatOperation)
+
+# ---------------- localcontext ----------------
+class _LocalCM:
+    def __init__(self, newctx):
+        self._new = newctx
+        self._saved = None
+    def __enter__(self):
+        self._saved = getcontext()
+        setcontext(self._new)
+        return self._new
+    def __exit__(self, *exc):
+        setcontext(self._saved)
+        return False
+
+def localcontext(ctx=None):
+    # ctx 缺省 → 当前 context 拷贝；显式 ctx → 直接设为当前（CPython _pydecimal 同型）
+    if ctx is None:
+        ctx = getcontext().copy()
+    return _LocalCM(ctx)
+
+# ---------------- __format__ 引擎（脚本层；数值渲染原生 __decimal._fmt） ----------------
+def _parse_spec(spec):
+    # [[fill]align][sign][#][0][minwidth][,][.prec][type]（CPython 格式规范文法）
+    i = 0
+    n = len(spec)
+    fill = ' '
+    align = ''
+    sign = '-'
+    alt = False
+    zero = False
+    comma = False
+    width = 0
+    prec = None
+    typ = ''
+    if n >= 2 and spec[1] in '<>^':
+        fill = spec[0]
+        align = spec[1]
+        i = 2
+    elif n >= 1 and spec[0] in '<>^':
+        align = spec[0]
+        i = 1
+    if i < n and spec[i] in '+- ':
+        sign = spec[i]
+        i += 1
+    if i < n and spec[i] == '#':
+        alt = True
+        i += 1
+    if i < n and spec[i] == '0':
+        zero = True
+        i += 1
+    j = i
+    while j < n and spec[j].isdigit():
+        j += 1
+    if j > i:
+        width = int(spec[i:j])
+        i = j
+    if i < n and spec[i] == ',':
+        comma = True
+        i += 1
+    if i < n and spec[i] == '.':
+        i += 1
+        j = i
+        while j < n and spec[j].isdigit():
+            j += 1
+        if j == i:
+            raise ValueError('Invalid format specifier: ' + spec)
+        prec = int(spec[i:j])
+        i = j
+    if i < n:
+        typ = spec[i]
+        i += 1
+    if i != n:
+        raise ValueError('Invalid format specifier: ' + spec)
+    return {'fill': fill, 'align': align, 'sign': sign, 'alt': alt, 'zero': zero,
+            'comma': comma, 'width': width, 'prec': prec, 'type': typ}
+
+def _is_special(d):
+    return d.is_nan() or d.is_infinite()
+
+def _pad(body, p, isneg, default_align='<'):
+    width = p['width']
+    if len(body) >= width:
+        return body
+    # 零旗标=符号后补零（对拍：'-0001.50'/'00002.50'）；特值忽略零旗标用空格（' -Infinity'）
+    if p['zero'] and not p['align'] and not _is_special_pad_body(body):
+        s = body[0] if body[0] in '+-' else ''
+        rest = body[len(s):]
+        return s + '0' * (width - len(body)) + rest
+    fill = p['fill']
+    align = p['align'] if p['align'] else default_align
+    pad = fill * (width - len(body))
+    if align == '<':
+        return body + pad
+    if align == '>':
+        return pad + body
+    left = (width - len(body)) // 2
+    return fill * left + body + fill * (width - len(body) - left)
+
+_SPECIAL_BODIES = ('NaN', 'sNaN', 'nan', 'snan', 'Infinity', '-Infinity',
+                   'infinity', '-infinity')
+
+def _is_special_pad_body(body):
+    return body in _SPECIAL_BODIES
+
+def _fmt_sign(body, p, isneg):
+    if isneg:
+        return '-' + body
+    if p['sign'] == '+':
+        return '+' + body
+    if p['sign'] == ' ':
+        return ' ' + body
+    return body
+
+def _group(body):
+    # 整数部分千分位（[-]int[.frac]）——零填充后重分组用（对拍：'-0,001,234.50'）
+    s = 1 if body and body[0] in '+-' else 0
+    dot = body.find('.', s)
+    end = dot if dot >= 0 else len(body)
+    ip = body[s:end]
+    if len(ip) > 3:
+        parts = []
+        i = len(ip)
+        while i > 3:
+            parts.append(ip[i - 3:i])
+            i -= 3
+        parts.append(ip[:i])
+        body = body[:s] + ','.join(reversed(parts)) + body[end:]
+    return body
+
+def _format_decimal(self, spec):
+    p = _parse_spec(spec)
+    typ = p['type']
+    if _is_special(self):
+        # 特值：NaN/Infinity——精度/类型/零旗标忽略（CPython 对拍：' -Infinity'）；
+        # 默认右对齐（数值语义）
+        if self.is_nan():
+            body = 'sNaN' if self.is_snan() else 'NaN'
+            if typ in ('n',):
+                body = body.lower()
+        else:
+            body = 'Infinity' if not self.is_signed() else '-Infinity'
+        return _pad(body, p, self.is_signed(), default_align='>')
+    isneg = self.is_signed()
+    if typ == '':
+        body = str(self)  # sci 形态（空类型 = str 同型）
+        if p['comma']:
+            raise ValueError("Comma not allowed with '' type")
+        body = _fmt_sign(body, p, isneg)
+        return _pad(body, p, isneg)
+    if typ == 'n':
+        typ = 'g'  # 无 locale 数字分组（偏差记档）
+    # 数值渲染转发 __decimal._fmt（mpd 文法同构子集：[sign][#][width][,][.prec][type]）；
+    # fill/align/零填充在脚本层收口（符号后补零语义 + 特值空格——mpd 零旗标行为不合）
+    sub = p['sign'] + ('#' if p['alt'] else '')
+    if not p['zero'] and p['align']:
+        pass  # 显式 fill/align 也脚本侧处理（统一路径，减少 mpd 文法差异面）
+    sub += ',' if p['comma'] else ''
+    if p['prec'] is not None:
+        sub += '.' + str(p['prec'])
+    sub += typ
+    body = __decimal._fmt(self, sub)
+    if p['zero'] or p['align'] or p['width']:
+        if p['zero'] and not p['align']:
+            # 零填充（对拍定谳）：逗号计入宽度；零逐个前插，跨越三位组产生新逗号时
+            # 允许超宽（'011,.2f'→12 字符）；无逗号时一次补足
+            if p['comma']:
+                body = body.replace(',', '')
+                s = body[0] if body and body[0] in '+-' else ''
+                rest = body[len(s):]
+                while len(_group(s + rest)) < p['width']:
+                    rest = '0' + rest
+                body = _group(s + rest)
+            else:
+                s = body[0] if body and body[0] in '+-' else ''
+                rest = body[len(s):]
+                if len(body) < p['width']:
+                    body = s + '0' * (p['width'] - len(body)) + rest
+        else:
+            fill = p['fill']
+            align = p['align'] if p['align'] else '>'
+            width = p['width']
+            if len(body) < width:
+                pad = fill * (width - len(body))
+                body = (pad + body) if align == '>' else \
+                       (body + pad if align == '<' else
+                        fill * ((width - len(body)) // 2) + body +
+                        fill * (width - len(body) - (width - len(body)) // 2))
+    return body
+
+__decimal._set_format_hook(_format_decimal)
+
+# ---------------- 门面 ----------------
+HAVE_THREADS = True
+
+def _test():
+    d = Decimal('1.5')
+    assert d + Decimal('2') == Decimal('3.5')
+    assert format(Decimal('1234.5678'), ',.2f') == '1,234.57'
+    assert format(Decimal('0.125'), '.2%') == '12.50%'
+    assert format(Decimal('1e+30'), '.6e') == '1.000000e+30'
+    with localcontext() as c:
+        c.prec = 5
+        assert Decimal(1) / Decimal(3) == Decimal('0.33333')
+    assert getcontext().prec == 28
+    try:
+        Decimal(1) / Decimal(0)
+        raise AssertionError('no raise')
+    except DivisionByZero:
+        pass
+    return True

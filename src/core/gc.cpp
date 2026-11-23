@@ -467,6 +467,14 @@ static void gc_trav_set(VM& vm, GCObject* o) {
 static void gc_trav_regex(VM& vm, GCObject* o) {
   gc_mark_value(vm, ((Regex*)o)->pattern);  // Value（str|bytes）
 }
+// decimal Context（v0.15）：flags/traps 两个 Set + with 暂存槽。半建窗判空
+//（dec_ctx_new 先清三字段再逐个建——emergency traverse 安全）
+static void gc_trav_decctx(VM& vm, GCObject* o) {
+  DecCtx* c = (DecCtx*)o;
+  if (c->flags) gc_mark_value(vm, v_ptrv(c->flags));
+  if (c->traps) gc_mark_value(vm, v_ptrv(c->traps));
+  gc_mark_value(vm, c->saved);  // Value（VAL_NONE/零值常态，mark 自判）
+}
 static void gc_trav_dictview(VM& vm, GCObject* o) { gc_mark_value(vm, v_ptrv(((DictView*)o)->d)); }
 static void gc_trav_rematch(VM& vm, GCObject* o) {
   ReMatch* m = (ReMatch*)o;
@@ -534,6 +542,12 @@ static void gc_mark_roots(VM& vm, bool minor) {
   }
   for (int i = 0; i < EXC_KIND_COUNT; i++)
     if (vm.exc_types[i]) gc_mark_value(vm, v_ptrv(vm.exc_types[i]));
+  // decimal（v0.15）：当前 Context + 脚本注册的信号类（calloc 零值非 VAL_NONE——
+  // 守卫式判 T_DECCTX/T_TYPE，未初始化即跳过）
+  if (v_is_decctx(vm.dec_ctx)) gc_mark_value(vm, vm.dec_ctx);
+  for (int i = 0; i < 9; i++)
+    if (v_is_ptr(vm.dec_exc[i]) && v_ptr(vm.dec_exc[i])->tt == T_TYPE)
+      gc_mark_value(vm, vm.dec_exc[i]);
   for (Upvalue* u = vm.open_upvals; u; u = u->next_open) mark_obj_gray(vm, (GCObject*)u);
   // 驻留串可回收（2026-11-22，Lua 5.4 string table 同型）：strtab 不再全量挂根
   // ——未被引用的驻留串随 sweep 正常回收（sweep_release→strtab_remove 摘表，
@@ -1516,6 +1530,9 @@ static void gc_free_file(VM&, GCObject* o) {
 static void gc_free_regex(VM&, GCObject* o) {
   re_free_prog(((Regex*)o)->prog);  // C++ 编译产物（regex.cpp 导出，类型不外泄）
 }
+static void gc_free_decimal(VM&, GCObject* o) {
+  dec_free_mpd(((Decimal*)o)->d);  // mpd_t（core/decimal.cpp 导出；mpd_del；禁碰 VM）
+}
 static void gc_free_bytearray(VM& vm, GCObject* o) {
   gc_pf_free(vm, ((ByteArray*)o)->data, o);  // 可变字节缓冲（v0.10；Bytes 为内联柔性数组无需释放）
 }
@@ -1708,6 +1725,8 @@ static void gc_register_builtins() {
   gc_register_type(T_THREAD,    "thread",    gc_trav_none, gc_free_thread);
   gc_register_type(T_WEAKREF,   "weakref",   gc_trav_weakref, gc_free_weakref);  // v0.12
   gc_register_type(T_PLUGIN,    "plugin",    gc_trav_plugin, gc_free_plugin);   // loadlib v0.12：句柄式
+  gc_register_type(T_DECIMAL,   "decimal",   gc_trav_none, gc_free_decimal);    // v0.15：系数在 mpd_t 内
+  gc_register_type(T_DECCTX,    "decctx",    gc_trav_decctx, gc_free_none);     // v0.15：参数标量直存
 }
 
 static void gc_ensure_registry() {

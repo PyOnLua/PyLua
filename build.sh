@@ -4,7 +4,7 @@
 #   + build/embed-kit/（第三方头件包：include/{pyl.h,host/*} + lib/*）
 #   + 嵌入示例门禁（examples/*.cpp 编译运行）
 # 用法：./build.sh [release|debug|apicheck|trace] [embed]（embed = 内嵌标准库，见下方「内嵌标准库」段）
-# 依赖：yyjson 0.13.0 + miniz 3.1.2（vendored，构建期校验；见 third_party/*/README.md）
+# 依赖：yyjson 0.13.0 + miniz 3.1.2 + libmpdec 2.5.1（vendored，构建期校验；见 third_party/*/README.md）
 # （libuv 曾于 v0.7 引入、v0.8.1 移除——asyncio 为纯脚本无栈实现，无外部 I/O 依赖）
 # 
 # 事后压缩exe/dll等，这里仅做记录
@@ -44,6 +44,8 @@ if [ "$MODE" = "check" ]; then  # 静态检查档（2026-11-23 计划 L4）：�
   exit 0
 fi
 CXXFLAGS="-std=c++20 -fno-exceptions -fno-rtti -Wall -Wextra -Wno-unused-parameter -Wno-maybe-uninitialized -Wno-clobbered -Wno-unused-function $OPT"
+# 🔴 勿把 third_party/libmpdec 加进 INC：其内部头 io.h 与 CRT <io.h> 同名互撞
+#（gc.cpp 的 _write 曾被遮蔽）——decimal 侧经相对路径引 mpdecimal.h（decimal_internal.h）
 INC="-Isrc -Ithird_party/yyjson -Ithird_party/miniz"
 
 # ---- 内嵌标准库（须显式第二参；2026-11-23 裁定：.inc 文件存在性不再生效）----
@@ -89,6 +91,27 @@ if [ "$(sha256sum "$MZ_C" | cut -d' ' -f1)" != "$MZ_SHA_C" ] \
 fi
 "$CC_" $OPT -Ithird_party/miniz -c "$MZ_C" -o build/miniz.o
 
+# ---- libmpdec 2.5.1（C 库；vendored 剪枝集 → MANIFEST.sha256 锁定 → 编为 .a）----
+# decimal/__decimal 模块底座（CPython _decimal 同源；third_party/libmpdec/README.md）。
+# CONFIG_64=64 位配置；ASM=x64 gcc 内联汇编乘法（非 x86_64 平台不带——configure 同口径）。
+# 库源不依赖 configure 的 config.h（平台配置=宏 + 已检入的生成头 mpdecimal.h）
+MPD=third_party/libmpdec
+if ! (cd "$MPD" && sha256sum -c MANIFEST.sha256 --quiet); then
+  echo "FATAL: libmpdec vendored tree checksum mismatch ($MPD/MANIFEST.sha256)"; exit 1
+fi
+case "$("$CC_" -dumpmachine)" in
+  x86_64*) MPD_DEFS="-DCONFIG_64 -DASM" ;;
+  *)       MPD_DEFS="-DCONFIG_64" ;;
+esac
+mkdir -p build/obj_mpdec
+MPD_OBJS=""
+for s in "$MPD"/*.c; do
+  o="build/obj_mpdec/$(basename "$s" .c).o"
+  "$CC_" $OPT -std=c99 $MPD_DEFS -DNDEBUG -I"$MPD" -c "$s" -o "$o"
+  MPD_OBJS="$MPD_OBJS $o"
+done
+
+
 echo "== PyLua build ($MODE, $CXX; yyjson 0.13.0, miniz 3.1.2) =="
 # 平台网络库：aio.cpp（IOCP/epoll/kqueue/select）；Windows 仅环回监听（安全默认）
 case "$("$CC_" -dumpmachine)" in
@@ -104,9 +127,9 @@ done
 OBJS=$(find build/obj -name '*.o' | sort)
 
 # ---- 三可执行（链接同一组对象）----
-$CXX $CXXFLAGS $INC -o build/pylua  cli/pylua_main.cpp  $OBJS build/yyjson.o build/miniz.o $NET_LIBS
-$CXX $CXXFLAGS $INC -o build/pyluac cli/pyluac_main.cpp $OBJS build/yyjson.o build/miniz.o $NET_LIBS
-$CXX $CXXFLAGS $INC -o build/tests  tests/test_all.cpp  $OBJS build/yyjson.o build/miniz.o $NET_LIBS
+$CXX $CXXFLAGS $INC -o build/pylua  cli/pylua_main.cpp  $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $NET_LIBS
+$CXX $CXXFLAGS $INC -o build/pyluac cli/pyluac_main.cpp $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $NET_LIBS
+$CXX $CXXFLAGS $INC -o build/tests  tests/test_all.cpp  $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $NET_LIBS
 
 # ---- ctypes 二进制底座插件 _ctypes.pil（2026-11-23 轮）：libffi 3.4.8 vendored ----
 # 剪枝集见 third_party/libffi/README.md：Win x64 = ffiw64.c+win64.S（ffi64.c 在 win
@@ -142,15 +165,15 @@ if [ "$MINGW" = 1 ]; then DEMO_EXT=dll; else DEMO_EXT=so; fi
 "$CC_" $OPT -shared -fPIC tests/ctypes_demo.c -o "build/Lib/ctypes_demo.$DEMO_EXT"
 
 # ---- 嵌入分发：静态库 + 动态库（第三方宿主两种引入形态）----
-ar rcs build/libpylua.a $OBJS build/yyjson.o build/miniz.o
+ar rcs build/libpylua.a $OBJS build/yyjson.o build/miniz.o $MPD_OBJS
 if [ "$MINGW" = 1 ]; then
   # DLL 自含 CRT（-static-libgcc -static-libstdc++）免目标机装运行时；默认可见性全导出
   $CXX -shared -fPIC $OPT -static-libgcc -static-libstdc++ \
-      -o build/pylua.dll $OBJS build/yyjson.o build/miniz.o $NET_LIBS \
+      -o build/pylua.dll $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $NET_LIBS \
       -Wl,--out-implib,build/libpylua.dll.a
   DYLIB="pylua.dll"
 else
-  $CXX -shared -fPIC $OPT -o build/libpylua.so $OBJS build/yyjson.o build/miniz.o $NET_LIBS
+  $CXX -shared -fPIC $OPT -o build/libpylua.so $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $NET_LIBS
   DYLIB="libpylua.so"
 fi
 
@@ -172,7 +195,7 @@ cp build/Lib/_ctypes.pil "$KIT/stdlib/"
 cat > "$KIT/README.md" <<EOF
 # PyLua embed-kit（v0.14.0）
 
-第三方 C++ 宿主嵌入包。本包自含（静态库内已链 yyjson/miniz；动态库另自含 CRT）。
+第三方 C++ 宿主嵌入包。本包自含（静态库内已链 yyjson/miniz/libmpdec；动态库另自含 CRT）。
 
 ## 静态链接
 

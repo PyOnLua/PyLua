@@ -1,0 +1,341 @@
+
+# setuptools（编译功能子集，2026-11-24；包名=setuptools 为用户裁定）：把 C 源
+# 编译为 .pil 原生插件——CPython setuptools build_ext 的纯脚本等价物（探测
+# 编译器 → 拼命令 → subprocess 编排 → mtime 增量），零 native 面。
+# 能力边界：仅「编译生成 .pil」这一功能面——安装器/元数据落盘/依赖解析/轮子
+# 均不做（name/version 等元数据 kw 接受但为 no-op）。
+# 用法（setup.pyl 惯例，setuptools 本味——无 -m 模块入口，用户自写脚本）：
+#   from setuptools import Extension, setup
+#   setup(name="mylib", ext_modules=[Extension("mylib", ["mylib.c"])])
+#   pylua setup.pyl                       # → build/mylib.pil
+#   pylua setup.pyl build_ext --inplace   # → ./mylib.pil（import 探测可直接消费）
+# 命令面：build / build_ext（同义）+ --inplace；其余命令/选项报错。
+# 编译器探测序：参数 cc= > 环境变量 CC > PATH 扫描（gcc→clang→cc→cl；getenv/
+# 路径族已走宽通道——2026-11-24 编码边界层修复轮 1684d7f，中文 PATH 目录无碍）。MSVC 边界：
+# 须开发者命令提示符/PATH 现成 cl（不做 vswhere/vcvars 编排）；命令翻译
+#   cl /LD /O2 /I.. src.. /Fo:<out目录>/ /Fe:<out>.pil /link /LIBPATH:.. x.lib
+# 增量判据（.plc 邻位缓存同型）：产物 mtime ≥ 源 + 传递本地 #include "..."
+# 依赖的 mtime → skip；编译失败删半截产物（自愈，不留脏缓存）。
+# 已知限制（docs/已知问题.md）：subprocess 恒 shell 语义——路径含 cmd 元字符
+# %（nt，引号挡不住展开）或内嵌双引号不可用；输出捕获默认字节原样入 str。
+# 入口符号约定：Extension("a.b") 产物 a/b.pil，C 侧入口 pyl_module_a_b。
+
+import os
+import sys
+import subprocess
+
+
+class BuildError(RuntimeError):
+    """编译失败/编译器不可用（message 附编译器诊断文本）。"""
+
+
+class Extension:
+    """单插件构建描述（参数语义对齐 CPython distutils：纯字符串拼装）。"""
+
+    def __init__(self, name, sources, include_dirs=None, define_macros=None,
+                 libraries=None, library_dirs=None, extra_compile_args=None,
+                 extra_link_args=None):
+        if not sources:
+            raise ValueError("Extension '%s': sources must be non-empty" % name)
+        self.name = name
+        self.sources = list(sources)
+        self.include_dirs = list(include_dirs) if include_dirs else []
+        self.define_macros = list(define_macros) if define_macros else []
+        self.libraries = list(libraries) if libraries else []
+        self.library_dirs = list(library_dirs) if library_dirs else []
+        self.extra_compile_args = list(extra_compile_args) if extra_compile_args else []
+        self.extra_link_args = list(extra_link_args) if extra_link_args else []
+
+
+_STATS = {'built': 0, 'skipped': 0}
+
+
+def stats():
+    """构建计数（测试/观测用）：{'built': 实编次数, 'skipped': 增量跳过次数}"""
+    return dict(_STATS)
+
+
+# ---- shell 引号转义（subprocess 恒 shell 语义：nt=cmd.exe / posix=sh）----
+
+_SAFE_POSIX = ('abcdefghijklmnopqrstuvwxyz'
+               'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+               '0123456789_@%+=:,./-')
+_CMD_META = ' \t&|<>^()'
+
+
+def _q(s):
+    if os.name == 'nt':
+        for ch in s:
+            if ch in _CMD_META:
+                return '"' + s + '"'  # 内嵌 " 无健全转义（记档限制）
+        return s if s != '' else '""'
+    for ch in s:
+        if ch not in _SAFE_POSIX:
+            return "'" + s.replace("'", "'\\''") + "'"
+    return s if s != '' else "''"
+
+
+# ---- 编译器探测（PATH 拆分逐候选 isfile——getenv 宽通道修复后直通）----
+
+def _which(names):
+    dirs = (os.getenv('PATH') or '').split(os.pathsep)
+    exts = ['.exe', ''] if os.name == 'nt' else ['']
+    for n in names:
+        for d in dirs:
+            if not d:
+                continue
+            for e in exts:
+                cand = os.path.join(d, n + e)
+                if os.path.isfile(cand):
+                    return cand
+    return None
+
+
+def _family(path):
+    base = os.path.basename(path).lower()
+    if base == 'cl' or base == 'cl.exe':
+        return 'msvc'
+    return 'gnu'
+
+
+def find_cc(prefer=None):
+    """定位 C 编译器 → {'path': 完整路径, 'family': 'gnu'|'msvc'}。
+    探测序：prefer > 环境变量 CC > PATH 扫描（gcc→clang→cc→cl）。找不到抛
+    BuildError。"""
+    cand = prefer if prefer is not None else os.getenv('CC')
+    if cand is not None:
+        p = cand if os.path.isfile(cand) else _which([cand])
+        if p is None:
+            raise BuildError("compiler not found: %s" % cand)
+        return {'path': p, 'family': _family(cand)}
+    p = _which(['gcc', 'clang', 'cc', 'cl'])
+    if p is None:
+        raise BuildError("no C compiler on PATH (tried gcc/clang/cc/cl); "
+                         "set CC=... or pass cc=...")
+    return {'path': p, 'family': _family(p)}
+
+
+# ---- pylua_ext.h 缺省头目录探测（仓库形态 / build 旁 / embed-kit 安装形态）----
+
+def _default_include_dirs():
+    cands = ['src']
+    exe = sys.executable
+    if exe:
+        base = os.path.dirname(exe)
+        cands.append(os.path.join(base, '..', 'src'))
+        cands.append(os.path.join(base, 'include'))
+        cands.append(os.path.join(base, '..', 'include'))
+    for c in cands:
+        if os.path.isfile(os.path.join(c, 'host', 'pylua_ext.h')):
+            return [c]
+    return []
+
+
+# ---- 依赖扫描（源 + 传递闭包的本地 #include "..."；尖括号系统头不追）----
+# find 族 start/end 与码点单位已由 2026-11-24 修复轮统一——偏移算术直通。
+
+def _scan_deps(sources, include_dirs):
+    seen = set()
+    stack = list(sources)
+    order = []
+    while stack:
+        p = stack.pop()
+        if p in seen:
+            continue
+        seen.add(p)
+        order.append(p)
+        try:
+            f = open(p, 'r', errors='ignore')
+            text = f.read()
+            f.close()
+        except OSError:
+            continue
+        i = 0
+        while True:
+            i = text.find('#include', i)
+            if i < 0:
+                break
+            j = text.find('"', i + 8)
+            if j < 0:
+                break
+            seg = text[i + 8:j]
+            if seg.strip() == '' and '\n' not in seg:  # #include " 本地形态（滤误报）
+                k = text.find('"', j + 1)
+                if k >= 0:
+                    inc = text[j + 1:k]
+                    # 候选序与 C 编译器一致：源文件目录 → -I 目录
+                    for d in [os.path.dirname(p)] + include_dirs:
+                        cand = os.path.join(d, inc) if d else inc
+                        if os.path.isfile(cand):
+                            stack.append(cand)
+                            break
+                    i = k + 1
+                    continue
+            i += 8
+    return order
+
+
+def _is_fresh(out, deps):
+    try:
+        om = os.stat(out).st_mtime
+    except OSError:  # 缺失 → 不新鲜（IOError 已为 OSError 别名，2026-11-24）
+        return False
+    for p in deps:
+        try:
+            if os.stat(p).st_mtime > om:
+                return False
+        except OSError:
+            pass
+    return True
+
+
+# ---- 命令行构造与构建 ----
+
+def _cmdline(cc, ext, out, incs):
+    toks = [cc['path']]
+    if cc['family'] == 'msvc':
+        toks.append('/LD')
+        toks.append('/O2')
+        for d in incs:
+            toks.append('/I' + d)
+        for m in ext.define_macros:
+            toks.append('/D' + m)
+        for s in ext.sources:
+            toks.append(s)
+        for a in ext.extra_compile_args:
+            toks.append(a)
+        for a in ext.extra_link_args:
+            toks.append(a)
+        # /Fo 用正斜杠且不以 \ 收尾（CRT 命令行解析中 \" 是转义引号——尾反斜杠
+        # 会吞掉收尾引号）；.obj 收进产物目录不散落 CWD
+        od = (os.path.dirname(out) or '.').replace(os.sep, '/')
+        toks.append('/Fo:' + od + '/')
+        toks.append('/Fe:' + out)
+        if ext.library_dirs or ext.libraries:
+            toks.append('/link')
+            for d in ext.library_dirs:
+                toks.append('/LIBPATH:' + d)
+            for l in ext.libraries:
+                toks.append(l + '.lib')
+    else:
+        toks.append('-O2')
+        toks.append('-shared')
+        toks.append('-fPIC')
+        for d in incs:
+            toks.append('-I' + d)
+        for m in ext.define_macros:
+            toks.append('-D' + m)
+        for s in ext.sources:
+            toks.append(s)
+        for a in ext.extra_compile_args:
+            toks.append(a)
+        for a in ext.extra_link_args:
+            toks.append(a)
+        for d in ext.library_dirs:
+            toks.append('-L' + d)
+        for l in ext.libraries:
+            toks.append('-l' + l)
+        toks.append('-o')
+        toks.append(out)
+    return ' '.join([_q(t) for t in toks])
+
+
+def build_extension(ext, out, cc=None, verbose=True):
+    """构建单 Extension → out（.pil 路径）；增量命中则跳过。返回 out。"""
+    defaults = _default_include_dirs()
+    incs = list(ext.include_dirs)
+    for d in defaults:
+        if d not in incs:
+            incs.append(d)
+    if not incs:
+        print("note: 未定位 pylua_ext.h 缺省目录（-I 探测未命中）——"
+              "请用 Extension(include_dirs=[...]) 显式指定")
+    deps = _scan_deps(ext.sources, incs)
+    if _is_fresh(out, deps):
+        _STATS['skipped'] += 1
+        if verbose:
+            print("skip (fresh): %s" % out)
+        return out
+    c = cc if cc is not None else find_cc()
+    cmd = _cmdline(c, ext, out, incs)
+    if verbose:
+        print(cmd)
+    r = subprocess.run(cmd, capture_output=True)
+    if r.returncode != 0:
+        try:
+            os.remove(out)  # 自愈：不留半截产物（脏缓存）
+        except OSError:
+            pass
+        raise BuildError("compiler failed (rc=%s):\n%s"
+                         % (r.returncode, r.stderr or r.stdout))
+    _STATS['built'] += 1
+    if verbose:
+        print("built: %s" % out)
+    return out
+
+
+def _makedirs(d):
+    # 逐层 mkdir（os 无 makedirs）。不用 pathlib.Path.mkdir(parents=)：其逐层
+    # 循环对 Win 盘符首件 'D:' 会 isdir 误判后 mkdir('D:') 失败（2026-11-24 实证）
+    if not d or os.path.isdir(d):
+        return
+    parts = d.replace('\\', '/').split('/')
+    pre = ''
+    if parts[0] == '':
+        pre = '/'  # POSIX 绝对（UNC 双斜杠按单斜杠降级——构建目录无消费）
+        parts = parts[1:]
+    cur = pre
+    start = 0
+    if pre == '' and parts and len(parts[0]) == 2 and parts[0][1] == ':':
+        cur = parts[0]  # Win 盘符首件本体不 mkdir
+        start = 1
+    for i in range(start, len(parts)):
+        p = parts[i]
+        if p == '' or p == '.':
+            continue
+        if cur == '':
+            cur = p
+        elif cur == '/':
+            cur = '/' + p
+        else:
+            cur = cur + '/' + p
+        if not os.path.isdir(cur):
+            os.mkdir(cur)
+
+
+def setup(name=None, version=None, ext_modules=None, build_dir=None,
+          cc=None, verbose=True, description=None, author=None, url=None,
+          license=None):
+    """编译 ext_modules 中每个 Extension → .pil；返回产物路径列表。
+    命令行（sys.argv[1:]）：build / build_ext（同义）+ --inplace；缺省 build_ext
+    （默认产物落 build_dir 或 'build/'；--inplace 落 CWD 源旁供 import 探测）。
+    仅编译功能面：name/version/description/author/url/license 接受但为 no-op。"""
+    inplace = False
+    for a in sys.argv[1:]:
+        if a in ('build', 'build_ext'):
+            continue
+        if a == '--inplace':
+            inplace = True
+        else:
+            raise BuildError("unsupported command/option '%s' "
+                             "(supported: build, build_ext, --inplace)" % a)
+    if not ext_modules:
+        print("setuptools subset: no ext_modules — nothing to build "
+              "(纯 Python 包安装不在本子集能力面)")
+        return []
+    outs = []
+    for ext in ext_modules:
+        rel = ext.name.replace('.', os.sep) + '.pil'
+        out = rel if inplace else os.path.join(build_dir or 'build', rel)
+        d = os.path.dirname(out)
+        if d:
+            _makedirs(d)
+        outs.append(build_extension(ext, out, cc=cc, verbose=verbose))
+    return outs
+
+
+if __name__ == '__main__':
+    print("setuptools（编译功能子集）——请在工程根自写 setup.pyl 调用：")
+    print("  from setuptools import Extension, setup")
+    print("  setup(name='mylib', ext_modules=[Extension('mylib', ['mylib.c'])])")
+    print("  pylua setup.pyl [build_ext] [--inplace]")

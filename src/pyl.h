@@ -149,6 +149,10 @@ enum TypeTag : uint8_t {
   T_WEAKREF,  // weakref 模块（v0.12）：弱引用对象（referent 不入 trav——弱语义本体）
   T_PLUGIN,   // 二进制扩展库对象（loadlib，v0.12）：句柄式——self=插件纯 C 状态，
               // 属性分发经 pyl_obj_hooks 钩子表；trav 无子引用（self 禁持脚本值）
+  T_DECIMAL,  // decimal 值（v0.15，libmpdec 底座）：d → mpd_t（void* 装载——本头不引
+              // libmpdec，embed-kit 头件零依赖；GC 回收经 dec_free_mpd→mpd_del）
+  T_DECCTX,   // decimal Context：mpd 上下文参数（标量直存）+ flags/traps 集合视图 +
+              // capitals + with 语句 saved 槽（trav 标记三个脚本引用）
   T_COUNT
 };
 
@@ -259,6 +263,18 @@ struct WeakRef  { GCObject h; Value referent; Value callback; WeakRef* next; };
 // 自身 C 资源，禁碰 VM。方法分发：每次属性访问经 hooks->getattr 现场造函数值
 //（c.add is c.add 为 False——已知 quirk，记档 docs/已知问题.md）
 struct PluginObj { GCObject h; const pyl_obj_hooks* hooks; void* self; };
+// decimal 值（v0.15）：immutable 值语义。d → mpd_t（mpd_new/mqd_qalloc 系分配，
+// decimal.cpp 内转形）；mpd_t 为 C 结构含独立系数分配——GC 回收调 dec_free_mpd
+//（= mpd_del：释放系数 + 结构本体；禁碰 VM——gc_free_regex 同纪律）
+struct Decimal { GCObject h; void* d; };
+// decimal Context：prec/emax/emin（mpd_ssize_t=CONFIG_64 下 int64）+ round（mpd 舍入
+// 模式序数）+ clamp + capitals 直存（标量）；flags/traps = 信号类→bool 字典
+//（CPython 3.12 SignalDict 语义——九键恒在，[sig]=True/False 翻值；native op 后按
+// status 位 dict_set True + 查陷阱值，常态 status==0 零开销）。saved：__enter__ 暂存
+// 旧当前 context（with 恢复用）
+struct DecCtx { GCObject h; int64_t prec, emax, emin;
+                Dict* flags; Dict* traps; Value saved;
+                uint8_t round; uint8_t clamp; uint8_t capitals; };
 
 // 基础类型种类（type(x) / 方法表 / isinstance）
 enum PrimKind : uint8_t {
@@ -268,6 +284,7 @@ enum PrimKind : uint8_t {
   PK_BYTES, PK_BYTEARRAY,  // 尾部追加（v0.10）；bytearray 独立 PK（方法表含 append/extend）
   PK_CHANNEL, PK_THREAD,   // threads 模块（v0.10，尾部追加）
   PK_PLUGIN,               // 二进制扩展对象（loadlib，v0.12，尾部追加）
+  PK_DECIMAL, PK_DECCTX,   // decimal（v0.15，尾部追加；方法表挂 __decimal 模块轮注册）
   PK_MAX
 };
 
@@ -446,6 +463,11 @@ struct VM {
   Type* prim_types[PK_MAX];
   Dict* method_tables[PK_MAX];   // str/list/dict/tuple/range... 方法表
   Type* exc_types[EXC_KIND_COUNT];
+  // decimal（v0.15）：当前 Context（T_DECCTX）+ 9 个信号异常类（脚本 decimal.pyl 经
+  // __decimal._use_exceptions 注册——值存此保 pyl_arith 隐式 context 路径零 dict 查找；
+  // 根扫描各挂一行/一圈）
+  Value dec_ctx;
+  Value dec_exc[9];
   Type* frozenset_type;             // frozenset 的 Type 对象（与 set 同 PK_SET）
   Type* object_type;                // object 根类（2026-11-23）：一切 Type 的公共尾——prim 类型
                                    // mro 尾接 + n_create_class 零基类注入；isinstance(x, object)
@@ -563,6 +585,41 @@ int     bi_cmp_i64(BigInt* b, int64_t v);      // -1/0/1（精确）
 Value   big_bitwise_op(VM& vm, Op op, BigInt* a, BigInt* b);  // & | ^（Python 无限补码，v0.7）
 Value   big_bnot(VM& vm, BigInt* a);           // ~bigint = -x-1
 Str*    bi_to_base_str(VM& vm, BigInt* b, int base);  // hex(16)/oct(8)/bin(2) 字符串（%x/%o 与内建进制函数）
+
+// ---------------- decimal（core/decimal.cpp，v0.15，libmpdec 2.5.1 底座）----------------
+// 一切触 mpd_t 的路径在本 TU；异常类由脚本 decimal.pyl 注册（dec_register_exc），
+// 未注册时 native raise 回落内建异常。语义对齐 CPython 3.12（_decimal 同为 libmpdec 2.5.1）
+inline bool v_is_decimal(Value v) {
+  return v_is_ptr(v) && ((Decimal*)v_ptr(v))->h.tt == T_DECIMAL;
+}
+inline bool v_is_decctx(Value v) {
+  return v_is_ptr(v) && ((DecCtx*)v_ptr(v))->h.tt == T_DECCTX;
+}
+void   dec_free_mpd(void* p);                 // GC sweep 调（mpd_del；禁碰 VM）
+void   dec_register_exc(VM& vm, int idx, Value cls);  // 脚本注册信号类（idx=信号序号 0..8）
+Value  dec_exc_cls(VM& vm, int idx);          // VAL_NONE=未注册（raise 回落内建异常）
+DecCtx* dec_ctx_current(VM& vm);              // vm.dec_ctx（懒建默认 preset；隐式 context 快路径）
+void   dec_ctx_set_current(VM& vm, Value ctx);
+Value  dec_ctx_new_value(VM& vm);             // 新 Context（默认 preset；T_DECCTX 值）
+Value  dec_construct(VM& vm, Value arg, DecCtx* use_ctx);  // str/int/float(精确)/tuple/Decimal
+Value  dec_from_int_exact(VM& vm, Value v);   // int48/Int64/BigInt → Decimal（不舍入）
+Value  dec_arith(VM& vm, Op op, Value a, Value b);   // + - * / // % **（Decimal×{Decimal,int}）
+bool   dec_eq_values(VM& vm, Value a, Value b);      // 数值相等（qNaN→False；其余走信号语义）
+int    dec_cmp_values(VM& vm, Value a, Value b);     // -1/0/1；2=无序（NaN——有序比较按陷阱语义抛）
+uint64_t dec_hash(VM& vm, Decimal* d);        // CPython 数值哈希（与 float/int 对齐；NaN 抛）
+Str*   dec_to_str(VM& vm, Decimal* d);        // sci 形态（str()；capitals 经当前 ctx）
+Str*   dec_to_repr(VM& vm, Decimal* d);       // Decimal('...') 形态
+bool   dec_truthy(Decimal* d);                // 仅零值 False（NaN/Inf 为 True）
+Value  dec_to_int(VM& vm, Decimal* d);        // 截断（int()；非整值截向零，CPython 同）
+double dec_to_double(VM& vm, Decimal* d);     // float()（超界抛 OverflowError）
+Value  dec_unary(VM& vm, Op op, Value a);     // OP_SUB→-d / OP_ADD→+d（施 context 舍入）
+Value  dec_abs(VM& vm, Value a);              // abs(d)（Context 舍入施 final）
+Value  dec_divmod(VM& vm, Value a, Value b);  // divmod（(q,r) Python 符号；非 decimal 对 VAL_UNDEF）
+// Context 属性拦截（object.cpp get/setattr 咽喉点）+ 构造器（prim_type_call 分发）
+bool   dec_ctx_getattr(VM& vm, DecCtx* c, Str* name, Value* out);
+void   dec_ctx_setattr(VM& vm, DecCtx* c, Str* name, Value v);
+Value  dec_ctx_construct(VM& vm, uint32_t args_base, int nargs, Dict* kw);
+Value  dec_round_builtin(VM& vm, Value d, int64_t nd, bool has_nd);  // round(d[,n])——HALF_EVEN
 
 List*   pyl_new_list(VM& vm);
 void    list_push(VM& vm, List* l, Value v);
@@ -830,6 +887,7 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry);  // 返�
 void  pyl_zip_destroy(VM& vm);   // vm_destroy：读者 end + 落魄写态 finalize
 void  rt_register_zip(VM& vm);   // zipfile 底座 natives（__zip_* / __zipw_*；core/zip.cpp）
 void  rt_register_zlib(VM& vm);  // zlib 模块（runtime/zlib_mod.cpp）
+void  rt_register_decimal_core(VM& vm);  // __decimal 模块（decimal 核心原语；runtime/decimal_mod.cpp）
 void rt_run_prelude(VM& vm);
 // v0.15 宿主补装载：vm_create 期 bootstrap 找不到 stdlib（移动端随包资源位/自定义
 // Lib 布局）时——pyl_add_path 注入路径后调用补齐 _prelude + 脚本标准库。幂等可重入
