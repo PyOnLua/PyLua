@@ -8,6 +8,8 @@ build-/
 *.a
 *.lib
 *.plc
+*.plz
+*.pil
 *.tar.gz
 *.zip
 *.7z
