@@ -377,6 +377,15 @@ static Value sy_getdefaultencoding(VM& vm, uint32_t args_base, int nargs, Dict*)
   return v_ptrv(pyl_str_c(vm, "utf-8"));  // str 恒 UTF-8（语言不变量）
 }
 
+// v0.13：locale.getpreferredencoding() native 底座（__locale 模块）——系统首选
+// 编码，进程级缓存（codec.cpp pyl_preferred_encoding；Win=GetACP"cp936" 形态 /
+// POSIX=nl_langinfo(CODESET)）。边界编码契约事实源：文件名/环境变量按该编码与
+// 内部 UTF-8 互转（os 族/open 已按此实现）
+static Value loc_getpreferredencoding(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)args_base; (void)nargs;  // 容忍可选哑参（CPython do_setlocale 形参，忽略）
+  return v_ptrv(pyl_str_c(vm, pyl_preferred_encoding()));
+}
+
 // v0.12 venv（消费端）：pyvenv.cfg 解析 + site-packages 入 sys.path + prefix 重设。
 // 创建端走 python -m venv 或手工目录（pyvenv.cfg + Lib/site-packages）。cfg 为 INI
 // 行（key = value）：取 home（基础解释器目录）与 include-system-site-packages
@@ -609,9 +618,30 @@ static Value os_getenv(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NA1();
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "getenv expects str");
-  const char* v = getenv(((Str*)v_ptr(ARG(0)))->data);
+  Str* name = (Str*)v_ptr(ARG(0));
+#ifdef _WIN32
+  // v0.13 台账③：CRT getenv 返回 ACP(如 cp936) 字节原样入 str 会破坏 UTF-8 不变量
+  //（中文 Windows 曾因此把 GBK 字节当 UTF-8 灌进路径层）→ 宽通道取值后转码 UTF-8
+  wchar_t* wn = pyl_u8_to_wide(name->data, name->len);
+  if (!wn) return VAL_NONE;
+  const wchar_t* wv = _wgetenv(wn);
+  free(wn);
+  if (!wv) return VAL_NONE;
+  char* v = pyl_wide_to_u8(wv, (uint32_t)wcslen(wv));
   if (!v) return VAL_NONE;
-  return v_ptrv(pyl_str_new(vm, v, (uint32_t)strlen(v), false));
+  Value r = v_ptrv(pyl_str_new(vm, v, (uint32_t)strlen(v), false));
+  free(v);
+  return r;
+#else
+  // POSIX：preferred 编码（UTF-8 locale 直通；否则尽力转码——编码驱动边界层）
+  const char* v = getenv(name->data);
+  if (!v) return VAL_NONE;
+  if (pyl_boundary_is_utf8()) return v_ptrv(pyl_str_new(vm, v, (uint32_t)strlen(v), false));
+  char* u = pyl_boundary_to_u8(v, strlen(v));
+  Value r = v_ptrv(pyl_str_new(vm, u ? u : v, (uint32_t)strlen(u ? u : v), false));
+  free(u);
+  return r;
+#endif
 }
 static Value os_sep(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)vm; (void)args_base; (void)nargs;
@@ -856,6 +886,12 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs) 
 }
 #endif  // TARGET_OS_IPHONE
 #endif  // _WIN32 / POSIX
+// 路径边界层前向声明（定义在 os 扩容段 arg_str 后——v0.13 台账④）
+#ifdef _WIN32
+static std::wstring path_wide(Str* p);
+#else
+static std::string path_narrow(Str* p);
+#endif
 static Value os_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   NA1();
@@ -865,21 +901,24 @@ static Value os_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
   // Windows：句柄未关闭时删除失败。先做一次全量回收，令已不可达的
   // File 对象（如 open(...).readline() 临时文件）确定性地 fclose，再删。
   gc_full(vm);
-  if (remove(p->data) != 0)
+#ifdef _WIN32
+  if (_wremove(path_wide(p).c_str()) != 0)  // v0.13 台账④：宽通道（窄版按 ACP 误读 UTF-8）
+#else
+  if (remove(path_narrow(p).c_str()) != 0)
+#endif
     pyl_error(vm, EXC_IO, "cannot remove '%s'", p->data);
   return VAL_NONE;
 }
-
-// v0.12：os.chdir——工作目录切换（失败 IOError；CPython OSError 族——本仓 IOError 同位）
+// v0.12：os.chdir——工作目录切换（失败 OSError；CPython 同族）
 static Value os_chdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs; NA1();
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "chdir expects str");
   Str* p = (Str*)v_ptr(ARG(0));
 #ifdef _WIN32
-  if (_chdir(p->data) != 0)
+  if (_wchdir(path_wide(p).c_str()) != 0)  // v0.13 台账④：宽通道
 #else
-  if (chdir(p->data) != 0)
+  if (chdir(path_narrow(p).c_str()) != 0)
 #endif
     pyl_error(vm, EXC_IO, "cannot chdir to '%s'", p->data);
   return VAL_NONE;
@@ -895,10 +934,10 @@ static Value os_raw_stat(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* p = (Str*)v_ptr(ARG(0));
 #ifdef _WIN32
   struct _stat64 st;
-  if (_stat64(p->data, &st) != 0)
+  if (_wstat64(path_wide(p).c_str(), &st) != 0)  // v0.13 台账④：宽通道（中文目录不再 ACP 误读）
 #else
   struct stat st;
-  if (stat(p->data, &st) != 0)
+  if (stat(path_narrow(p).c_str(), &st) != 0)
 #endif
     pyl_error(vm, EXC_IO, "cannot stat '%s'", p->data);
   Value t[10] = {
@@ -933,9 +972,9 @@ static Value os_utime(VM& vm, uint32_t args_base, int nargs, Dict*) {
     bp = &buf;
   }
 #ifdef _WIN32
-  if (_utime(p->data, bp) != 0)
+  if (_wutime(path_wide(p).c_str(), bp) != 0)  // v0.13 台账④：宽通道
 #else
-  if (utime(p->data, bp) != 0)
+  if (utime(path_narrow(p).c_str(), bp) != 0)
 #endif
     pyl_error(vm, EXC_IO, "cannot utime '%s'", p->data);
   return VAL_NONE;
@@ -1424,23 +1463,81 @@ static Str* arg_str(VM& vm, uint32_t args_base, int i, const char* who) {
     pyl_error(vm, EXC_TYPE, "%s expects str", who);
   return (Str*)v_ptr(ARG(i));
 }
+// ---- v0.13 台账④：路径边界层（编码驱动，内部恒 UTF-8 → OS 原生表示）----
+//   Windows：u8→wide（W API 消费，尽力 U+FFFD——非法输入报"查无此文件"而非挂死）
+//   POSIX：preferred 编码字节级（UTF-8 locale 直通零拷贝，否则 iconv 转码）
+// 转换失败防御性回退窄通道（仅 OOM/超长场景，不静默换路径语义）
+#ifdef _WIN32
+static std::wstring u8s_to_wide(const std::string& s) {
+  if (wchar_t* t = pyl_u8_to_wide(s.data(), (uint32_t)s.size())) {
+    std::wstring w(t, wcslen(t));
+    free(t);
+    return w;
+  }
+  return std::wstring(s.begin(), s.end());
+}
+static std::wstring path_wide(Str* p) { return u8s_to_wide(std::string(p->data, p->len)); }
+// wide 结果（listdir 名/getcwd/walk 根）→ UTF-8；失败按 US-ASCII 直落
+static std::string wide_result_u8(const std::wstring& w) {
+  if (char* u = pyl_wide_to_u8(w.c_str(), (uint32_t)w.size())) {
+    std::string s(u, strlen(u));
+    free(u);
+    return s;
+  }
+  return std::string(w.begin(), w.end());
+}
+#else
+static std::string u8s_to_narrow(const std::string& s) {
+  if (pyl_boundary_is_utf8()) return s;
+  if (char* t = pyl_boundary_from_u8(s.data(), s.size())) {
+    std::string r(t, strlen(t));
+    free(t);
+    return r;
+  }
+  return s;
+}
+static std::string path_narrow(Str* p) { return u8s_to_narrow(std::string(p->data, p->len)); }
+static std::string narrow_result_u8(const std::string& s) {
+  if (pyl_boundary_is_utf8()) return s;
+  if (char* u = pyl_boundary_to_u8(s.data(), s.size())) {
+    std::string r(u, strlen(u));
+    free(u);
+    return r;
+  }
+  return s;
+}
+#endif
 static Value os_getcwd(VM& vm, uint32_t, int, Dict*) {
   std::error_code ec;
-  std::string s = fs::current_path(ec).string();
+#ifdef _WIN32
+  // v0.13 台账④：wide 通道取值（原 .string() 按 ACP 回转 → 中文 cwd 变 GBK 乱码回灌）
+  std::string s = wide_result_u8(fs::current_path(ec).wstring());
+#else
+  std::string s = narrow_result_u8(fs::current_path(ec).string());
+#endif
   if (ec) pyl_error(vm, EXC_IO, "getcwd failed");
   return v_ptrv(pyl_str_new(vm, s.data(), (uint32_t)s.size(), false));
 }
 static Value os_listdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  const char* dir = ".";
-  if (nargs >= 1) dir = arg_str(vm, args_base, 0, "listdir")->data;
+  Str* dirarg = nargs >= 1 ? arg_str(vm, args_base, 0, "listdir") : nullptr;
+  const char* dir = dirarg ? dirarg->data : ".";
   std::error_code ec;
-  fs::path fp = fs::path(dir);
+#ifdef _WIN32
+  fs::path fp = dirarg ? fs::path(path_wide(dirarg)) : fs::path(L".");
+#else
+  fs::path fp = dirarg ? fs::path(path_narrow(dirarg)) : fs::path(".");
+#endif
   if (!fs::is_directory(fp, ec)) pyl_error(vm, EXC_IO, "listdir: not a directory '%s'", dir);
   List* l = pyl_new_list(vm);
   uint32_t pin = gc_pin(vm, v_ptrv(l));
   std::vector<std::string> names;  // 目录句柄存活期间不产生 GC 对象 → 先收集再入表
-  for (fs::directory_iterator it(fp, ec), end; !ec && it != end; it.increment(ec))
-    names.push_back(it->path().filename().string());
+  for (fs::directory_iterator it(fp, ec), end; !ec && it != end; it.increment(ec)) {
+#ifdef _WIN32
+    names.push_back(wide_result_u8(it->path().filename().wstring()));
+#else
+    names.push_back(narrow_result_u8(it->path().filename().string()));
+#endif
+  }
   if (ec) pyl_error(vm, EXC_IO, "listdir failed '%s'", dir);
   std::sort(names.begin(), names.end());  // 平台序不稳定 → 排序保证可测
   for (auto& n : names) list_push(vm, l, v_ptrv(pyl_str_new(vm, n.data(), (uint32_t)n.size(), false)));
@@ -1451,7 +1548,11 @@ static Value os_mkdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   NA1();
   std::error_code ec;
-  if (!fs::create_directory(arg_str(vm, args_base, 0, "mkdir")->data, ec) || ec)
+#ifdef _WIN32
+  if (!fs::create_directory(fs::path(path_wide(arg_str(vm, args_base, 0, "mkdir"))), ec) || ec)
+#else
+  if (!fs::create_directory(fs::path(path_narrow(arg_str(vm, args_base, 0, "mkdir"))), ec) || ec)
+#endif
     pyl_error(vm, EXC_IO, "mkdir failed");
   return VAL_NONE;
 }
@@ -1459,22 +1560,41 @@ static Value os_rmdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   NA1();
   std::error_code ec;
-  if (!fs::remove(arg_str(vm, args_base, 0, "rmdir")->data, ec) || ec)
+#ifdef _WIN32
+  if (!fs::remove(fs::path(path_wide(arg_str(vm, args_base, 0, "rmdir"))), ec) || ec)
+#else
+  if (!fs::remove(fs::path(path_narrow(arg_str(vm, args_base, 0, "rmdir"))), ec) || ec)
+#endif
     pyl_error(vm, EXC_IO, "rmdir failed");
   return VAL_NONE;
 }
 static Value os_rename(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   NA1();
+  // Windows：源句柄未关闭时 MoveFileW 失败（如 open(...).read() 临时 File 未回收）。
+  // 同 remove 纪律：先全量回收令不可达 File 确定性 fclose
+  gc_full(vm);
   std::error_code ec;
-  fs::rename(arg_str(vm, args_base, 0, "rename")->data, arg_str(vm, args_base, 1, "rename")->data, ec);
+#ifdef _WIN32
+  fs::path a(path_wide(arg_str(vm, args_base, 0, "rename"))), b(path_wide(arg_str(vm, args_base, 1, "rename")));
+#else
+  fs::path a(path_narrow(arg_str(vm, args_base, 0, "rename"))), b(path_narrow(arg_str(vm, args_base, 1, "rename")));
+#endif
+  fs::rename(a, b, ec);
   if (ec) pyl_error(vm, EXC_IO, "rename failed");
   return VAL_NONE;
 }
 // os.path（Module 子对象）
+static fs::path osp_path(Str* p) {
+#ifdef _WIN32
+  return fs::path(path_wide(p));
+#else
+  return fs::path(path_narrow(p));
+#endif
+}
 static bool osp_exists_impl(VM& vm, uint32_t args_base, const char* who) {
   std::error_code ec;
-  return fs::exists(arg_str(vm, args_base, 0, who)->data, ec);
+  return fs::exists(osp_path(arg_str(vm, args_base, 0, who)), ec);
 }
 static Value osp_exists(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
@@ -1485,14 +1605,14 @@ static Value osp_isfile(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   NA1();
   std::error_code ec;
-  Str* p = arg_str(vm, args_base, 0, "isfile");
-  return (fs::exists(p->data, ec) && fs::is_regular_file(p->data, ec)) ? VAL_TRUE : VAL_FALSE;
+  fs::path p = osp_path(arg_str(vm, args_base, 0, "isfile"));
+  return (fs::exists(p, ec) && fs::is_regular_file(p, ec)) ? VAL_TRUE : VAL_FALSE;
 }
 static Value osp_isdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   NA1();
   std::error_code ec;
-  return fs::is_directory(arg_str(vm, args_base, 0, "isdir")->data, ec) ? VAL_TRUE : VAL_FALSE;
+  return fs::is_directory(osp_path(arg_str(vm, args_base, 0, "isdir")), ec) ? VAL_TRUE : VAL_FALSE;
 }
 // join(a, b, ...)：'/' 归一拼接（Windows 亦接受 /）；空段忽略；不做根路径重置
 static Value osp_join(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -1565,7 +1685,7 @@ static Value osp_getsize(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   NA1();
   std::error_code ec;
-  uintmax_t sz = fs::file_size(arg_str(vm, args_base, 0, "getsize")->data, ec);
+  uintmax_t sz = fs::file_size(osp_path(arg_str(vm, args_base, 0, "getsize")), ec);
   if (ec) pyl_error(vm, EXC_IO, "getsize failed");
   return pyl_int(vm, (int64_t)sz);
 }
@@ -1587,26 +1707,37 @@ static Dict* make_environ(VM& vm) {
   Dict* d = pyl_new_dict(vm);
   uint32_t pin = gc_pin(vm, v_ptrv(d));
 #ifdef _WIN32
-  LPCH env = GetEnvironmentStringsA();
+  // v0.13 台账③：宽通道取全表（原 GetEnvironmentStringsA 的 ACP 字节直灌废除）
+  LPWCH env = GetEnvironmentStringsW();
   if (env) {
-    for (char* p = env; *p; p += strlen(p) + 1) {
-      char* eq = strchr(p, '=');
+    for (wchar_t* p = env; *p; p += wcslen(p) + 1) {
+      wchar_t* eq = wcschr(p, L'=');
       if (eq && eq != p) {  // 跳过 Windows 兼容层以 '=' 开头的伪条目
-        Str* k = pyl_str_new(vm, p, (uint32_t)(eq - p), false);
+        char* kb = pyl_wide_to_u8(p, (uint32_t)(eq - p));
+        Str* k = pyl_str_new(vm, kb ? kb : "", kb ? (uint32_t)strlen(kb) : 0, false);
+        free(kb);
         Rooted<Str*> rk(vm, k);  // NTH 存量案：k 裸跨 v 的创建窗（d 已 pin 不遮 k）
-        Str* v = pyl_str_new(vm, eq + 1, (uint32_t)(strlen(p) - (size_t)(eq - p) - 1), false);
+        char* vb = pyl_wide_to_u8(eq + 1, (uint32_t)wcslen(eq + 1));
+        Str* v = pyl_str_new(vm, vb ? vb : "", vb ? (uint32_t)strlen(vb) : 0, false);
+        free(vb);
         dict_set(vm, d, v_ptrv(k), v_ptrv(v));
       }
     }
-    FreeEnvironmentStringsA(env);
+    FreeEnvironmentStringsW(env);
   }
 #else
+  // POSIX：值按 preferred 编码边界转码（UTF-8 locale 直通；键惯例 ASCII 保留原样）
   for (char** e = environ; e && *e; e++) {
     char* eq = strchr(*e, '=');
     if (eq && eq != *e) {
       Str* k = pyl_str_new(vm, *e, (uint32_t)(eq - *e), false);
       Rooted<Str*> rk(vm, k);  // NTH 存量案：k 裸跨 v 的创建窗（d 已 pin 不遮 k）
-      Str* v = pyl_str_new(vm, eq + 1, (uint32_t)(strlen(*e) - (size_t)(eq - *e) - 1), false);
+      const char* rv = eq + 1;
+      size_t rn = strlen(rv);
+      char* rb = pyl_boundary_is_utf8() ? nullptr : pyl_boundary_to_u8(rv, rn);
+      const char* fv = rb ? rb : rv;
+      Str* v = pyl_str_new(vm, fv, (uint32_t)(rb ? strlen(rb) : rn), false);
+      free(rb);
       dict_set(vm, d, v_ptrv(k), v_ptrv(v));
     }
   }
@@ -1623,7 +1754,12 @@ static void walk_rows(const fs::path& dir, std::vector<WalkRow>& rows) {
   std::error_code ec;
   for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
     std::error_code e2;
-    std::string name = it->path().filename().string();
+#ifdef _WIN32
+    std::wstring wname = it->path().filename().wstring();
+    std::string name = wide_result_u8(wname);
+#else
+    std::string name = narrow_result_u8(it->path().filename().string());
+#endif
     if (it->is_symlink(e2)) {
       dirs.push_back(name);               // 链接目录：列出、不递归
     } else if (it->is_directory(e2)) {
@@ -1635,16 +1771,25 @@ static void walk_rows(const fs::path& dir, std::vector<WalkRow>& rows) {
   }
   std::sort(dirs.begin(), dirs.end());
   std::sort(files.begin(), files.end());
-  rows.push_back(WalkRow{dir.string(), dirs, files});
-  for (auto& s : descend) walk_rows(dir / fs::path(s), rows);
+#ifdef _WIN32
+  rows.push_back(WalkRow{wide_result_u8(dir.wstring()), dirs, files});
+#else
+  rows.push_back(WalkRow{narrow_result_u8(dir.string()), dirs, files});
+#endif
+#ifdef _WIN32
+  for (auto& s : descend) walk_rows(dir / fs::path(u8s_to_wide(s)), rows);
+#else
+  for (auto& s : descend) walk_rows(dir / fs::path(u8s_to_narrow(s)), rows);
+#endif
 }
 // os.walk(top)：自顶向下 (root, dirs, files) 元组列表；访问失败子树跳过（onerror=None）
 static Value os_walk(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   NA1();
-  fs::path top(arg_str(vm, args_base, 0, "walk")->data);
+  Str* toparg = arg_str(vm, args_base, 0, "walk");
+  fs::path top = osp_path(toparg);
   if (!fs::is_directory(top))
-    pyl_error(vm, EXC_IO, "walk: not a directory '%s'", arg_str(vm, args_base, 0, "walk")->data);
+    pyl_error(vm, EXC_IO, "walk: not a directory '%s'", toparg->data);
   std::vector<WalkRow> rows;
   walk_rows(top, rows);
   List* out = pyl_new_list(vm);
@@ -1667,9 +1812,13 @@ static Value osp_abspath(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   NA1();
   std::error_code ec;
-  fs::path p = fs::absolute(fs::path(arg_str(vm, args_base, 0, "abspath")->data), ec)
+  fs::path p = fs::absolute(osp_path(arg_str(vm, args_base, 0, "abspath")), ec)
                    .lexically_normal();
-  std::string s = p.string();
+#ifdef _WIN32
+  std::string s = wide_result_u8(p.wstring());
+#else
+  std::string s = narrow_result_u8(p.string());
+#endif
   return v_ptrv(pyl_str_new(vm, s.data(), (uint32_t)s.size(), false));
 }
 
@@ -2006,6 +2155,12 @@ void rt_register_stdlib(VM& vm) {
     mod_fn(vm, sm, "loads", pyl_ser_loads);
     mod_fn(vm, sm, "register", pyl_ser_register);   // v0.11：VM 级全局注册表
     mod_fn(vm, sm, "registry", pyl_ser_registry);   // 只读取表（threads 合成基底等）
+  }
+
+  {  // v0.13 台账轮：__locale native 底座——系统首选编码事实源（codec.cpp 进程级
+     // 缓存）；脚本包 stdlib/locale.pyl 薄包装（LAZY 懒载，embed 经清单嵌入）
+    Module* lm = new_module(vm, "__locale");
+    mod_fn(vm, lm, "getpreferredencoding", loc_getpreferredencoding);
   }
 
   Module* gcm = new_module(vm, "gc");

@@ -32,6 +32,15 @@ if [ "$MODE" = "check" ]; then  # 静态检查档（2026-11-23 计划 L4）：�
   # 覆写旧指针 → FAIL；P2 成员无 NSDMI 仅提示（GC 结构体走构造点人工审计约定）
   python tools/check_ptr_hygiene.py || exit 1
   echo "== check: ptr_hygiene PASS =="
+  # getenv 编码门禁（2026-11-24 台账③）：中文 env 值端到端——CRT 的 ACP(如 cp936)
+  # 字节必须经宽通道转码为 UTF-8 str（此前的缺陷形态：GBK 字节原样当 UTF-8 返回）。
+  # 名保持 ASCII（bash 赋值位不收非 ASCII 名）；值走完整 ACP→UTF-8 路径
+  if [ -x build/pylua ]; then
+    if ! PYLUA_CHK_CN='路径值测试' build/pylua -c "import os; assert os.getenv('PYLUA_CHK_CN') == '路径值测试', 'getenv ACP→UTF-8 转码失效'" 2>/dev/null; then
+      echo "FAIL: getenv 中文 env 转码门禁" >&2; exit 1
+    fi
+    echo "== check: getenv 中文转码 PASS =="
+  fi
   exit 0
 fi
 CXXFLAGS="-std=c++20 -fno-exceptions -fno-rtti -Wall -Wextra -Wno-unused-parameter -Wno-maybe-uninitialized -Wno-clobbered -Wno-unused-function $OPT"

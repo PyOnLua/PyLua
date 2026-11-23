@@ -15,7 +15,6 @@ build-/
 *.7z
 *.log
 *.log.*
-*.out
 # editors
 .vscode/
 .idea/

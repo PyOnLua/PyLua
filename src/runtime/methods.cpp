@@ -369,39 +369,105 @@ static Value m_str_replace(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return v_ptrv(sb.finish(vm, false));
 }
-// startswith/endswith：接受 str 或 tuple（任一命中即真）
-static bool str_prefix_match(Str* s, Value arg, bool front) {
+// ---- find 族支撑（v0.13 台账①②修复轮）：str 码点单位 + start/end 生效 ----
+// 容错步进：非法/截断 UTF-8 → 1 字节前进（与 object.cpp utf8_decode 同策略，
+// str 不变量破口下恒前进不挂死）
+static uint32_t sf_utf8_step(const char* p, const char* end) {
+  unsigned char c = (unsigned char)*p;
+  if (c < 0x80) return 1;
+  uint32_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+  if (need == 1 || p + need > end) return 1;
+  for (uint32_t i = 1; i < need; i++)
+    if (((unsigned char)p[i] & 0xC0) != 0x80) return 1;
+  return need;
+}
+// 反向取上一码点起点（floor=窗头不越过；续字节逆聚最长 4——容错下与正向步进仅在
+// >3 连续续字节的病态输入上有出入，恒前进不挂死）
+static uint32_t sf_prev_cp(const char* p, uint32_t bo, uint32_t floor) {
+  uint32_t n = 1;
+  while (n < 4 && bo - n > floor && ((unsigned char)p[bo - n] & 0xC0) == 0x80) n++;
+  return bo - n;
+}
+static int64_t sf_cplen(Str* s) {
+  // ASCII 快路径（同 object.cpp str_cplen）：无高位字节时字节数即码点数
+  for (uint32_t i = 0; i < s->len; i++)
+    if ((unsigned char)s->data[i] >= 0x80) goto slow;
+  return s->len;
+slow:
+  {
+    int64_t cnt = 0;
+    const char* q = s->data, * e = s->data + s->len;
+    while (q < e) { q += sf_utf8_step(q, e); cnt++; }
+    return cnt;
+  }
+}
+// 码点下标 → 字节偏移（cps 已钳位 ≤ 剩余码点数；from 为起始字节位）
+static uint32_t sf_cp_to_byte(Str* s, uint32_t from, int64_t cps) {
+  uint32_t bo = from;
+  const char* e = s->data + s->len;
+  while (cps > 0 && bo < s->len) { bo += sf_utf8_step(s->data + bo, e); cps--; }
+  return bo;
+}
+static bool sf_mem_ascii(const char* p, uint32_t n) {
+  for (uint32_t i = 0; i < n; i++)
+    if ((unsigned char)p[i] >= 0x80) return false;
+  return true;
+}
+// find 族 start/end 取参 + 切片钳位（n=主单位长度：str 码点 / bytes 字节；负值 +len）
+static void find_window_args(VM& vm, uint32_t args_base, int nargs, int64_t n,
+                             const char* who, int64_t* st, int64_t* en) {
+  int64_t s0 = 0, e0 = n;
+  if (MNARG(2)) {
+    if (!v_as_int64(vm, MARG(2), &s0)) pyl_error(vm, EXC_TYPE, "%s: start must be int", who);
+  }
+  if (MNARG(3)) {
+    if (!v_as_int64(vm, MARG(3), &e0)) pyl_error(vm, EXC_TYPE, "%s: end must be int", who);
+  }
+  if (s0 < 0) s0 += n;
+  if (e0 < 0) e0 += n;
+  if (s0 < 0) s0 = 0;
+  if (s0 > n) s0 = n;
+  if (e0 < 0) e0 = 0;
+  if (e0 > n) e0 = n;
+  *st = s0; *en = e0;
+}
+// startswith/endswith：接受 str 或 tuple（任一命中即真）；v0.13 补 start/end 窗（码点单位）
+static bool str_prefix_match_w(Str* s, Value arg, bool front, int64_t st, int64_t en) {
   if (!(v_is_ptr(arg) && v_ptr(arg)->tt == T_STR)) return false;
   Str* p = (Str*)v_ptr(arg);
-  if (p->len > s->len) return false;
-  return front ? memcmp(s->data, p->data, p->len) == 0
-               : memcmp(s->data + s->len - p->len, p->data, p->len) == 0;
+  uint32_t bs = sf_cp_to_byte(s, 0, st);
+  uint32_t be = sf_cp_to_byte(s, bs, en - st);
+  if ((int64_t)p->len > (int64_t)(be - bs)) return false;
+  return front ? memcmp(s->data + bs, p->data, p->len) == 0
+               : memcmp(s->data + be - p->len, p->data, p->len) == 0;
 }
 static Value m_str_startswith(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  (void)nargs;
   Str* s = as_str(vm, MSELF, "startswith");
   Value a = MARG(1);
+  int64_t st, en;
+  find_window_args(vm, args_base, nargs, sf_cplen(s), "startswith", &st, &en);
   if (v_is_ptr(a) && v_ptr(a)->tt == T_TUPLE) {
     Tuple* tp = (Tuple*)v_ptr(a);
     for (uint32_t i = 0; i < tp->len; i++)
-      if (str_prefix_match(s, tp->items[i], true)) return VAL_TRUE;
+      if (str_prefix_match_w(s, tp->items[i], true, st, en)) return VAL_TRUE;
     return VAL_FALSE;
   }
   as_str(vm, a, "startswith");  // 非 str 且非 tuple → TypeError
-  return str_prefix_match(s, a, true) ? VAL_TRUE : VAL_FALSE;
+  return str_prefix_match_w(s, a, true, st, en) ? VAL_TRUE : VAL_FALSE;
 }
 static Value m_str_endswith(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  (void)nargs;
   Str* s = as_str(vm, MSELF, "endswith");
   Value a = MARG(1);
+  int64_t st, en;
+  find_window_args(vm, args_base, nargs, sf_cplen(s), "endswith", &st, &en);
   if (v_is_ptr(a) && v_ptr(a)->tt == T_TUPLE) {
     Tuple* tp = (Tuple*)v_ptr(a);
     for (uint32_t i = 0; i < tp->len; i++)
-      if (str_prefix_match(s, tp->items[i], false)) return VAL_TRUE;
+      if (str_prefix_match_w(s, tp->items[i], false, st, en)) return VAL_TRUE;
     return VAL_FALSE;
   }
   as_str(vm, a, "endswith");
-  return str_prefix_match(s, a, false) ? VAL_TRUE : VAL_FALSE;
+  return str_prefix_match_w(s, a, false, st, en) ? VAL_TRUE : VAL_FALSE;
 }
 static Value m_str_removeprefix(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
@@ -665,21 +731,64 @@ static Value m_str_isspace(VM& vm, uint32_t args_base, int nargs, Dict*) { retur
 static Value m_str_isupper(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 4); }
 static Value m_str_istitle(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 7); }  // v0.12 #5（此前未注册）
 static Value m_str_islower(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 5); }
+// 码点域正/反向扫描（[bs,be) 字节窗，st0/en 为对应码点下标；返回码点下标或 -1）
+static int64_t str_cp_scan_fwd(Str* s, uint32_t bs, uint32_t be, Str* sub, int64_t st0) {
+  uint32_t bo = bs;
+  int64_t cp = st0;
+  while ((int64_t)bo + (int64_t)sub->len <= (int64_t)be) {
+    if (memcmp(s->data + bo, sub->data, sub->len) == 0) return cp;
+    bo += sf_utf8_step(s->data + bo, s->data + be);
+    cp++;
+  }
+  return -1;
+}
+static int64_t str_cp_scan_back(Str* s, uint32_t bs, uint32_t be, Str* sub, int64_t en) {
+  uint32_t bo = be;
+  int64_t cp = en;  // be 边界对应码点下标 en（正向步进构造，自洽）
+  while (bo > bs) {
+    uint32_t prev = sf_prev_cp(s->data, bo, bs);
+    cp--;
+    if ((int64_t)prev + (int64_t)sub->len <= (int64_t)be &&
+        memcmp(s->data + prev, sub->data, sub->len) == 0) return cp;
+    bo = prev;
+  }
+  return -1;
+}
+// find 语义核心（str 全码点单位；空针=CPython 钳位边界语义）
+static int64_t str_find_impl(Str* s, Str* sub, int64_t st, int64_t en, bool rev) {
+  if (sub->len == 0) {
+    if (en < st) return -1;
+    return rev ? en : st;
+  }
+  if (en <= st) return -1;
+  uint32_t bs = sf_cp_to_byte(s, 0, st);
+  uint32_t be = sf_cp_to_byte(s, bs, en - st);
+  // ASCII 快路径：窗与针全 ASCII 时字节距离==码点距离（memcmp 域零换算成本）
+  if (sf_mem_ascii(s->data + bs, be - bs) && sf_mem_ascii(sub->data, sub->len)) {
+    if (!rev) {
+      for (uint32_t i = bs; (int64_t)i + (int64_t)sub->len <= (int64_t)be; i++)
+        if (memcmp(s->data + i, sub->data, sub->len) == 0) return st + (i - bs);
+    } else {
+      for (int64_t i = (int64_t)be - (int64_t)sub->len; i >= (int64_t)bs; i--)
+        if (memcmp(s->data + i, sub->data, sub->len) == 0) return st + (i - (int64_t)bs);
+    }
+    return -1;
+  }
+  return rev ? str_cp_scan_back(s, bs, be, sub, en) : str_cp_scan_fwd(s, bs, be, sub, st);
+}
 static Value m_str_find(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* s = as_str(vm, MSELF, "find");
   Str* sub = as_str(vm, MARG(1), "find");
-  if (sub->len == 0) return pyl_int(vm, 0);
-  for (uint32_t i = 0; i + sub->len <= s->len; i++)
-    if (memcmp(s->data + i, sub->data, sub->len) == 0) return pyl_int(vm, i);
-  return pyl_int(vm, -1);
+  int64_t st, en;
+  find_window_args(vm, args_base, nargs, sf_cplen(s), "find", &st, &en);
+  return pyl_int(vm, str_find_impl(s, sub, st, en, false));
 }
 static Value m_str_rfind(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* s = as_str(vm, MSELF, "rfind");
   Str* sub = as_str(vm, MARG(1), "rfind");
-  if (sub->len == 0) return pyl_int(vm, (int64_t)s->len);
-  for (int64_t i = (int64_t)s->len - (int64_t)sub->len; i >= 0; i--)
-    if (memcmp(s->data + i, sub->data, sub->len) == 0) return pyl_int(vm, i);
-  return pyl_int(vm, -1);
+  int64_t st, en;
+  find_window_args(vm, args_base, nargs, sf_cplen(s), "rfind", &st, &en);
+  return pyl_int(vm, str_find_impl(s, sub, st, en, true));
 }
 static Value m_str_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Value r = m_str_find(vm, args_base, nargs, nullptr);
@@ -692,13 +801,25 @@ static Value m_str_rindex(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return r;
 }
 static Value m_str_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  (void)nargs;
   Str* s = as_str(vm, MSELF, "count");
   Str* sub = as_str(vm, MARG(1), "count");
+  int64_t st, en;
+  find_window_args(vm, args_base, nargs, sf_cplen(s), "count", &st, &en);
+  if (en < st) return pyl_int(vm, 0);
+  if (sub->len == 0) return pyl_int(vm, en - st + 1);  // CPython：空针=窗内码点数+1
+  uint32_t bs = sf_cp_to_byte(s, 0, st);
+  uint32_t be = sf_cp_to_byte(s, bs, en - st);
   int64_t cnt = 0;
-  if (sub->len == 0) return pyl_int(vm, s->len + 1);
-  for (uint32_t i = 0; i + sub->len <= s->len; i++)
-    if (memcmp(s->data + i, sub->data, sub->len) == 0) { cnt++; i += sub->len - 1; }
+  if (sf_mem_ascii(s->data + bs, be - bs) && sf_mem_ascii(sub->data, sub->len)) {
+    for (uint32_t i = bs; (int64_t)i + (int64_t)sub->len <= (int64_t)be; i++)
+      if (memcmp(s->data + i, sub->data, sub->len) == 0) { cnt++; i += sub->len - 1; }
+    return pyl_int(vm, cnt);
+  }
+  uint32_t bo = bs;
+  while ((int64_t)bo + (int64_t)sub->len <= (int64_t)be) {
+    if (memcmp(s->data + bo, sub->data, sub->len) == 0) { cnt++; bo += sub->len; }
+    else bo += sf_utf8_step(s->data + bo, s->data + be);
+  }
   return pyl_int(vm, cnt);
 }
 static Value m_str_format(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
@@ -1679,6 +1800,74 @@ static Value m_bl_hex(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return v_ptrv(sb.finish(vm, false));
 }
+// ---- bytes/bytearray find 族（v0.13 台账轮补齐）：全字节单位，CPython 同义 ----
+// 取针：bytes-like → 指针；int（0..255）→ 单字节（CPython b'abc'.find(98) 形态）
+static void bl_needle(VM& vm, Value v, const char* who,
+                      const uint8_t** nd, uint32_t* nlen, uint8_t* one) {
+  if (v_is_byteslike(v)) { *nd = v_bl_data(v); *nlen = v_bl_len(v); return; }
+  int64_t b;
+  if (v_as_int64(vm, v, &b) && b >= 0 && b <= 255) {
+    *one = (uint8_t)b; *nd = one; *nlen = 1; return;
+  }
+  pyl_error(vm, EXC_TYPE, "%s: expected bytes-like or int in range(256)", who);
+}
+static int64_t bl_find_impl(Value self, const uint8_t* nd, uint32_t nlen,
+                            int64_t st, int64_t en, bool rev) {
+  if (nlen == 0) {
+    if (en < st) return -1;
+    return rev ? en : st;
+  }
+  if (en <= st) return -1;
+  const uint8_t* sd = v_bl_data(self);
+  if (!rev) {
+    for (int64_t i = st; i + (int64_t)nlen <= en; i++)
+      if (memcmp(sd + i, nd, nlen) == 0) return i;
+  } else {
+    for (int64_t i = en - (int64_t)nlen; i >= st; i--)
+      if (memcmp(sd + i, nd, nlen) == 0) return i;
+  }
+  return -1;
+}
+static Value m_bl_find(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  Value self = MSELF;
+  uint8_t one; const uint8_t* nd; uint32_t nlen;
+  bl_needle(vm, MARG(1), "find", &nd, &nlen, &one);
+  int64_t st, en;
+  find_window_args(vm, args_base, nargs, (int64_t)v_bl_len(self), "find", &st, &en);
+  return pyl_int(vm, bl_find_impl(self, nd, nlen, st, en, false));
+}
+static Value m_bl_rfind(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  Value self = MSELF;
+  uint8_t one; const uint8_t* nd; uint32_t nlen;
+  bl_needle(vm, MARG(1), "rfind", &nd, &nlen, &one);
+  int64_t st, en;
+  find_window_args(vm, args_base, nargs, (int64_t)v_bl_len(self), "rfind", &st, &en);
+  return pyl_int(vm, bl_find_impl(self, nd, nlen, st, en, true));
+}
+static Value m_bl_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  Value r = m_bl_find(vm, args_base, nargs, nullptr);
+  if (v_int(r) < 0) pyl_error(vm, EXC_VALUE, "substring not found");
+  return r;
+}
+static Value m_bl_rindex(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  Value r = m_bl_rfind(vm, args_base, nargs, nullptr);
+  if (v_int(r) < 0) pyl_error(vm, EXC_VALUE, "substring not found");
+  return r;
+}
+static Value m_bl_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  Value self = MSELF;
+  uint8_t one; const uint8_t* nd; uint32_t nlen;
+  bl_needle(vm, MARG(1), "count", &nd, &nlen, &one);
+  int64_t st, en;
+  find_window_args(vm, args_base, nargs, (int64_t)v_bl_len(self), "count", &st, &en);
+  if (en < st) return pyl_int(vm, 0);
+  if (nlen == 0) return pyl_int(vm, en - st + 1);  // CPython：空针=窗内字节数+1
+  const uint8_t* sd = v_bl_data(self);
+  int64_t cnt = 0;
+  for (int64_t i = st; i + (int64_t)nlen <= en; i++)
+    if (memcmp(sd + i, nd, nlen) == 0) { cnt++; i += (int64_t)nlen - 1; }
+  return pyl_int(vm, cnt);
+}
 // bytes.fromhex('6162') → b'ab'（注册进 bytes 类型 dict——类方法形态）
 static Value m_bytes_fromhex(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "fromhex() takes exactly one argument");
@@ -1838,8 +2027,18 @@ void rt_register_methods(VM& vm) {
   reg_method(vm, PK_STR, "encode", m_str_encode);        // v0.10：→ bytes
   reg_method(vm, PK_BYTES, "decode", m_bl_decode);
   reg_method(vm, PK_BYTES, "hex", m_bl_hex);
+  reg_method(vm, PK_BYTES, "find", m_bl_find);         // v0.13 find 族补齐（字节单位）
+  reg_method(vm, PK_BYTES, "rfind", m_bl_rfind);
+  reg_method(vm, PK_BYTES, "index", m_bl_index);
+  reg_method(vm, PK_BYTES, "rindex", m_bl_rindex);
+  reg_method(vm, PK_BYTES, "count", m_bl_count);
   reg_method(vm, PK_BYTEARRAY, "decode", m_bl_decode);
   reg_method(vm, PK_BYTEARRAY, "hex", m_bl_hex);
+  reg_method(vm, PK_BYTEARRAY, "find", m_bl_find);
+  reg_method(vm, PK_BYTEARRAY, "rfind", m_bl_rfind);
+  reg_method(vm, PK_BYTEARRAY, "index", m_bl_index);
+  reg_method(vm, PK_BYTEARRAY, "rindex", m_bl_rindex);
+  reg_method(vm, PK_BYTEARRAY, "count", m_bl_count);
   reg_method(vm, PK_BYTEARRAY, "append", m_ba_append);
   reg_method(vm, PK_BYTEARRAY, "extend", m_ba_extend);
   // bytes.fromhex：类方法形态（挂类型 dict，非实例方法表）

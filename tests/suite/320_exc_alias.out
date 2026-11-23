@@ -1,0 +1,5 @@
+alias: True
+native caught by OSError: OSError True
+UnsupportedOperation: True True
+TimeoutError: True
+legacy except IOError still works: OSError

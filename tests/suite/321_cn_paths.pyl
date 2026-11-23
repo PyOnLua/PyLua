@@ -1,0 +1,30 @@
+# 321: 中文路径 roundtrip（v0.13 台账④宽通道：mkdir/stat/open/listdir/chdir/walk）
+import os
+d = '._w321_中文目录'
+if os.path.exists(d):
+    for n in os.listdir(d):
+        os.remove(d + '/' + n)
+    os.rmdir(d)
+os.mkdir(d)
+print('mkdir+isdir:', os.path.isdir(d))
+f = open(d + '/文件名.txt', 'w')
+f.write('内容abc中文')
+f.close()
+print('readback:', open(d + '/文件名.txt').read())
+print('isfile:', os.path.isfile(d + '/文件名.txt'))
+print('getsize:', os.path.getsize(d + '/文件名.txt'))
+st = os.stat(d + '/文件名.txt')
+print('stat size:', st.st_size)
+print('listdir:', os.listdir(d))
+os.rename(d + '/文件名.txt', d + '/改名后.txt')
+print('rename:', os.listdir(d))
+os.chdir(d)
+print('cwd:', os.path.basename(os.getcwd()))
+os.chdir('..')
+print('abspath has cn:', '中文' in os.path.abspath(d))
+for root, dirs, files in os.walk(d):
+    print('walk files:', files)
+    break
+os.remove(d + '/改名后.txt')
+os.rmdir(d)
+print('cleanup:', not os.path.exists(d))

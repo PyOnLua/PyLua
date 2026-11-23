@@ -1,0 +1,14 @@
+# 322: 环境变量编码契约（v0.13 台账③：边界按 preferred 编码 ↔ 内部恒 UTF-8）
+import os
+import locale
+ok = True
+for k, v in os.environ.items():
+    try:
+        v.encode('utf-8')
+    except Exception:
+        ok = False
+print('environ all utf8:', ok)
+print('getenv PATH sync:', os.getenv('PATH') == os.environ.get('PATH'))
+print('getenv missing:', os.getenv('__NO_SUCH_VAR_ZZ9__'))
+pe = locale.getpreferredencoding()
+print('pe is str:', isinstance(pe, str))

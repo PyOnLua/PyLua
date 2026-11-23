@@ -11,12 +11,15 @@
 #include <cerrno>
 #include <cstring>
 #include <cstdlib>
+#include <cstdio>
+#include <string>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
 #include <iconv.h>
+#include <langinfo.h>
 #endif
 
 namespace pyl {
@@ -101,19 +104,26 @@ static bool enc_lookup(Str* raw, EncSpec* out) {
 #endif
 }
 
-// ---- UTF-8 辅助（str 内部恒合法 UTF-8——encode 侧可直接快解码）----
-static uint32_t utf8_get(const uint8_t* p, uint32_t* adv) {
+// ---- UTF-8 辅助（encode 侧快解码；v0.13 台账③容错加固：avail 边界 + 非法→1 字节 U+FFFD，
+// str 不变量破口（如历史 ACP 字节直灌）下消灭串尾 ≤3B 过读，恒前进不挂死）----
+static uint32_t utf8_get(const uint8_t* p, uint32_t avail, uint32_t* adv) {
   uint8_t b = p[0];
   if (b < 0x80) { *adv = 1; return b; }
-  if (b < 0xE0) { *adv = 2; return ((b & 0x1F) << 6) | (p[1] & 0x3F); }
-  if (b < 0xF0) { *adv = 3; return ((b & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F); }
-  *adv = 4;
-  return ((b & 0x07) << 18) | ((p[1] & 0x3F) << 12) | ((p[2] & 0x3F) << 6) | (p[3] & 0x3F);
+  if (b < 0xC0 || b >= 0xF5) { *adv = 1; return 0xFFFD; }  // 孤连续字节 / 越界前导
+  uint32_t need = b < 0xE0 ? 2 : b < 0xF0 ? 3 : 4;
+  if (need > avail) { *adv = 1; return 0xFFFD; }  // 串尾截断
+  for (uint32_t i = 1; i < need; i++)
+    if ((p[i] & 0xC0) != 0x80) { *adv = 1; return 0xFFFD; }  // 坏续字节
+  *adv = need;
+  return need == 2 ? (((uint32_t)b & 0x1F) << 6) | (p[1] & 0x3F)
+       : need == 3 ? (((uint32_t)b & 0x0F) << 12) | (((uint32_t)p[1] & 0x3F) << 6) | (p[2] & 0x3F)
+                   : (((uint32_t)b & 0x07) << 18) | (((uint32_t)p[1] & 0x3F) << 12) |
+                     (((uint32_t)p[2] & 0x3F) << 6) | (p[3] & 0x3F);
 }
 // 公共包装（pyl.h 声明；ascii() 内建等消费——不动内部 static 面）。
 // 匿名命名空间内定义=内链不导出，故先收口、pyl 作用域定义、再重开
 }  // namespace（匿名）
-uint32_t pyl_utf8_get(const uint8_t* p, uint32_t* adv) { return utf8_get(p, adv); }
+uint32_t pyl_utf8_get(const uint8_t* p, uint32_t avail, uint32_t* adv) { return utf8_get(p, avail, adv); }
 namespace {
 static void utf8_put(StrBuf& sb, VM& vm, uint32_t cp) {
   if (cp < 0x80) sb.putc1(vm, (char)cp);
@@ -286,7 +296,7 @@ static Bytes* tbl_encode(VM& vm, Str* s, EncKind k, Str* encName, ErrMode em) {
   const uint8_t* p = (const uint8_t*)s->data;
   uint32_t i = 0;
   while (i < s->len) {
-    uint32_t adv, cp = utf8_get(p + i, &adv);
+    uint32_t adv, cp = utf8_get(p + i, s->len - i, &adv);
     uint8_t out[4];
     int outlen = 0;
     bool ok = false;
@@ -359,7 +369,7 @@ static Bytes* win_encode(VM& vm, Str* s, uint32_t cp, Str* encName, ErrMode em) 
       unit[1] = w[i + 1], ulen = 2;
     // 同步源字节偏移（越过该码点）
     uint32_t adv;
-    utf8_get((const uint8_t*)s->data + bpos, &adv);
+    utf8_get((const uint8_t*)s->data + bpos, s->len - bpos, &adv);
     bpos += adv;
     char mb[8];
     BOOL usedDef = FALSE;
@@ -514,7 +524,7 @@ static Bytes* enc_utf16(VM& vm, Str* s, bool be, bool bom) {
   if (bom) put16(sb, vm, 0xFEFF, be);
   uint32_t i = 0;
   while (i < s->len) {
-    uint32_t adv, cp = utf8_get((const uint8_t*)s->data + i, &adv);
+    uint32_t adv, cp = utf8_get((const uint8_t*)s->data + i, s->len - i, &adv);
     if (cp < 0x10000) put16(sb, vm, cp, be);
     else {  // 代理对
       cp -= 0x10000;
@@ -534,7 +544,7 @@ static Bytes* enc_utf32(VM& vm, Str* s, bool be, bool bom) {
   if (bom) put32(sb, vm, 0xFEFF, be);
   uint32_t i = 0;
   while (i < s->len) {
-    uint32_t adv, cp = utf8_get((const uint8_t*)s->data + i, &adv);
+    uint32_t adv, cp = utf8_get((const uint8_t*)s->data + i, s->len - i, &adv);
     put32(sb, vm, cp, be);
     i += adv;
   }
@@ -622,7 +632,7 @@ static Bytes* enc_ascii_latin(VM& vm, Str* s, bool latin, Str* encName, ErrMode 
   sb.init();
   uint32_t i = 0;
   while (i < s->len) {
-    uint32_t adv, cp = utf8_get((const uint8_t*)s->data + i, &adv);
+    uint32_t adv, cp = utf8_get((const uint8_t*)s->data + i, s->len - i, &adv);
     if (cp < 0x80 || (latin && cp <= 0xFF)) sb.putc1(vm, (char)cp);
     else {
       if (em == ERR_STRICT) { sb.free_buf(vm); codec_err(vm, EXC_UNICODE_ENC, encName, "encode character", i); }
@@ -791,5 +801,97 @@ bool pyl_codec_tbl_enc(Str* enc, uint32_t uni, uint8_t out[4], int* out_len) {
   if (*out_len == 2) out[1] = t2[1];
   return true;
 }
+
+// ---- 进程边界转码（v0.13 台账③④）：编码驱动，内部恒 UTF-8 ----
+// 系统边界（文件名/环境变量等）↔ pyl str(UTF-8) 的唯一通道，实现归口本文件：
+//   Windows：宽字符 API 中转（UTF-16，flag=0 尽力转换 U+FFFD——永不挂死不硬失败）
+//   POSIX：按 preferred 编码字节级转码（UTF-8/ascii locale 直通零拷贝，否则 iconv 尽力）
+// 纯 C 缓冲签名（无 VM/GC 依赖）：结果 malloc、调用方 free
+
+const char* pyl_preferred_encoding() {
+  // 进程级缓存（2026-11-24 裁定）：magic static 线程安全幂等，系统值进程内不变
+#ifdef _WIN32
+  static const std::string name = [] {
+    char buf[32];
+    snprintf(buf, sizeof buf, "cp%lu", (unsigned long)GetACP());
+    return std::string(buf);
+  }();
+#else
+  static const std::string name = [] {
+    const char* cs = nl_langinfo(CODESET);
+    return (cs && *cs) ? std::string(cs) : std::string("UTF-8");
+  }();
+#endif
+  return name.c_str();
+}
+
+#ifdef _WIN32
+wchar_t* pyl_u8_to_wide(const char* s, uint32_t n) {
+  int wn = MultiByteToWideChar(CP_UTF8, 0, s, (int)n, nullptr, 0);
+  if (wn < 0 || (wn == 0 && n > 0)) return nullptr;
+  wchar_t* w = (wchar_t*)malloc(sizeof(wchar_t) * ((size_t)wn + 1));
+  if (!w) return nullptr;
+  if (wn > 0) MultiByteToWideChar(CP_UTF8, 0, s, (int)n, w, wn);
+  w[wn] = 0;
+  return w;
+}
+char* pyl_wide_to_u8(const wchar_t* w, uint32_t wn) {
+  int un = WideCharToMultiByte(CP_UTF8, 0, w, (int)wn, nullptr, 0, nullptr, nullptr);
+  if (un < 0 || (un == 0 && wn > 0)) return nullptr;
+  char* u = (char*)malloc((size_t)un + 1);
+  if (!u) return nullptr;
+  if (un > 0) WideCharToMultiByte(CP_UTF8, 0, w, (int)wn, u, un, nullptr, nullptr);
+  u[un] = 0;
+  return u;
+}
+char* pyl_acp_to_u8(const char* s) {
+  // ACP（如 cp936）→ UTF-8（NUL 结尾）：CLI -c 实参转换同型收编；失败 nullptr 调用方回退原文
+  int wn = MultiByteToWideChar(CP_ACP, 0, s, -1, nullptr, 0);
+  if (wn <= 0) return nullptr;
+  wchar_t* w = (wchar_t*)malloc(sizeof(wchar_t) * (size_t)wn);
+  if (!w) return nullptr;
+  MultiByteToWideChar(CP_ACP, 0, s, -1, w, wn);
+  char* u = pyl_wide_to_u8(w, (uint32_t)(wn - 1));
+  free(w);
+  return u;
+}
+#else
+static bool pref_utf8_like() {
+  const char* n = pyl_preferred_encoding();
+  return strcmp(n, "UTF-8") == 0 || strcmp(n, "utf8") == 0 || strcmp(n, "utf-8") == 0 ||
+         strcmp(n, "ANSI_X3.4-1968") == 0 || strcmp(n, "US-ASCII") == 0;
+}
+// iconv 尽力转换：EILSEQ 替换 rep、EINVAL 截断保留已转部分（边界层永不抛错挂死）
+static char* bconv(const char* s, size_t n, const char* from, const char* to, const char* rep) {
+  iconv_t cd = iconv_open(to, from);
+  if (cd == (iconv_t)-1) return nullptr;
+  std::string out;
+  char* in = (char*)s;
+  size_t inleft = n;
+  char buf[256];
+  while (inleft > 0) {
+    char* outp = buf;
+    size_t outleft = sizeof buf;
+    size_t r = iconv(cd, &in, &inleft, &outp, &outleft);
+    out.append(buf, sizeof buf - outleft);
+    if (r != (size_t)-1) continue;
+    if (errno == EILSEQ) { out.append(rep); in++; inleft--; continue; }
+    break;  // EINVAL 截断 / E2BIG 不应发生
+  }
+  iconv_close(cd);
+  char* res = (char*)malloc(out.size() + 1);
+  if (!res) return nullptr;
+  memcpy(res, out.data(), out.size());
+  res[out.size()] = 0;
+  return res;
+}
+bool pyl_boundary_is_utf8() { return pref_utf8_like(); }
+char* pyl_boundary_to_u8(const char* s, size_t n) {
+  return bconv(s, n, pyl_preferred_encoding(), "UTF-8", "\xEF\xBF\xBD");
+}
+char* pyl_boundary_from_u8(const char* s, size_t n) {
+  return bconv(s, n, "UTF-8", pyl_preferred_encoding(), "?");
+}
+#endif
 
 }  // namespace pyl

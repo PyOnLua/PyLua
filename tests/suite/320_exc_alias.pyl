@@ -1,0 +1,14 @@
+# 320: IOError=OSError 别名（v0.13 台账⑤——此前层级是反的 OSError(IOError)）
+print('alias:', IOError is OSError)
+try:
+    open('no_such_file_zz9')
+except OSError as e:
+    print('native caught by OSError:', type(e).__name__, isinstance(e, IOError))
+import io
+print('UnsupportedOperation:', issubclass(io.UnsupportedOperation, OSError),
+      issubclass(io.UnsupportedOperation, ValueError))
+print('TimeoutError:', issubclass(TimeoutError, OSError))
+try:
+    open('no_such_file_zz9')
+except IOError as e:
+    print('legacy except IOError still works:', type(e).__name__)

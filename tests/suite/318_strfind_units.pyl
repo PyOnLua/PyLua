@@ -1,0 +1,31 @@
+# 318: str.find 族码点单位 + start/end（v0.13 台账①②）；bytes/bytearray find 族补齐
+# str=码点下标（与 len/s[i]/切片同单位）；bytes=字节偏移。期望与 CPython 对拍生成
+s = '中文abc中文'
+print(s.find('文'), s.rfind('文'), s.find('中', 2), s.rfind('中', 0, 3))
+print(s.index('abc'), s.count('中'), s.count('a'), s.count('文', 3))
+print(s.find(''), s.rfind(''), s.count(''))
+print(s.find('', 3), s.rfind('', 1, 4), s.count('', 2, 4), s.find('', 5, 2))
+print(s.find('abc', 4), s.rfind('abc', 0, 3), s.find('中c'), s.count('中c'))
+print(s.startswith('中'), s.startswith('a', 2), s.endswith('文'), s.endswith('a', 0, 3))
+print(s.startswith(('x', '中')), s.endswith(('文', 'x')))
+neg = 'abc'
+print(neg.find('c', -2), neg.rfind('a', 0, -1), neg.count('a', -3, -1))
+try:
+    s.index('zz', 1)
+except ValueError:
+    print('index miss ValueError')
+try:
+    s.rindex('zz')
+except ValueError:
+    print('rindex miss ValueError')
+b = b'\xe4\xb8\xadabc\xe4\xb8\xad'
+print(b.find(b'ab'), b.rfind(b'\xe4'), b.index(b'c'), b.count(b'\xe4\xb8\xad'))
+print(b.find(b'ab', 5), b.rfind(b'c', 0, 4), b.count(b'a', 0, 4), b.find(0x61))
+print(b.find(b''), b.rfind(b''), b.count(b''), b.find(b'', 5, 3))
+print(b.find(0xe4), b.rindex(b'ab'), b.find(b'zz'))
+ba = bytearray(b'abcab')
+print(ba.find(b'ab'), ba.rfind(b'ab'), ba.count(b'ab'), ba.index(b'c'))
+try:
+    b'abc'.index(b'zz')
+except ValueError:
+    print('bytes index miss ValueError')

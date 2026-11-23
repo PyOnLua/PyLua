@@ -1,5 +1,5 @@
-IOError: listdir: not a directory 'no_such_dir_xyz'
-IOError: getsize failed
-IOError: mkdir failed
-IOError: mkdir failed
+OSError: listdir: not a directory 'no_such_dir_xyz'
+OSError: getsize failed
+OSError: mkdir failed
+OSError: mkdir failed
 False
