@@ -5,6 +5,10 @@
 #   + 嵌入示例门禁（examples/*.cpp 编译运行）
 # 依赖：yyjson 0.13.0 + miniz 3.1.2（vendored，构建期校验；见 third_party/*/README.md）
 # （libuv 曾于 v0.7 引入、v0.8.1 移除——asyncio 为纯脚本无栈实现，无外部 I/O 依赖）
+# 
+# 事后压缩exe/dll等，这里仅做记录
+# strip build/pylua.exe          # 去 debug 段+符号表
+# objcopy --strip-debug build/pylua.exe   # 只去调试信息，保留符号表
 set -e
 cd "$(dirname "$0")"
 
