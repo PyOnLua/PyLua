@@ -161,6 +161,32 @@ static int repl() {
 int main(int argc, char** argv) {
   setvbuf(stderr, nullptr, _IONBF, 0);  // 崩溃前诊断不因缓冲丢失
 #ifdef _WIN32
+  // -c 实参 ANSI→UTF-8（2026-11-23）：Windows CRT 给 main 的是 ACP（如 cp936）编码
+  // argv，而 -c 代码串与其后程序实参属 str 域（VM 恒 UTF-8）——不转则中文按 GBK
+  // 字节误读成乱码（曾在 ascii 冒烟中伪装成转义 bug）。**路径位不转**（argv[0]/
+  // 脚本路径/suite 目录）：fopen 路径层为 ANSI 直通（全仓无 u8→wide 通道），转换
+  // 反而破坏既有非 ASCII 路径可用性。一次性 CLI 转换，进程退出即回收
+  {
+    int inline_idx = 0;
+    for (int i = 1; i < argc; i++)
+      if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) { inline_idx = i; break; }
+    if (inline_idx) {
+      auto a2u = [](const char* s) -> char* {
+        int wn = MultiByteToWideChar(CP_ACP, 0, s, -1, nullptr, 0);
+        if (wn <= 0) return (char*)s;
+        wchar_t* w = (wchar_t*)malloc(sizeof(wchar_t) * wn);
+        MultiByteToWideChar(CP_ACP, 0, s, -1, w, wn);
+        int un = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+        char* u = un > 0 ? (char*)malloc(un) : nullptr;
+        if (u) WideCharToMultiByte(CP_UTF8, 0, w, -1, u, un, nullptr, nullptr);
+        free(w);
+        return u ? u : (char*)s;
+      };
+      for (int k = inline_idx + 1; k < argc; k++) argv[k] = a2u(argv[k]);
+    }
+  }
+#endif
+#ifdef _WIN32
   // 崩溃地址捕获（调试辅助）：segfault 时打印异常码+地址（配合 addr2line 定位）
   SetUnhandledExceptionFilter(+[](EXCEPTION_POINTERS* ep) -> LONG {
     HMODULE h = nullptr;
