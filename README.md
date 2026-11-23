@@ -2,7 +2,7 @@
 
 **语法像 Python、内核像 Lua 的轻量脚本语言**——Lua 5.5 风格的寄存器虚拟机，承载一套精简的 Python 语义。C++20 实现（`-fno-exceptions -fno-rtti`），单库 + CLI；第三方依赖：yyjson 0.13.0（json 底座）+ miniz 3.1.2（压缩与 .plz 归档底座，均 vendored SHA256 锁定）。
 
-> 📖 **[使用说明](docs/使用说明.md)**（构建/CLI/REPL/import/标准库/FAQ）　|　[语言规范](docs/语言规范.md)　|　[标准库说明](docs/标准库说明.md)　|　[字节码规范](docs/字节码规范.md)　|　[实施报告](docs/实施报告.md)　|　[已知问题](docs/已知问题.md)
+> 📖 **[使用说明](docs/使用说明.md)**（构建/CLI/REPL/import/标准库/FAQ）　|　[语言规范](docs/语言规范.md)　|　[标准库说明](docs/标准库说明.md)　|　[字节码规范](docs/字节码规范.md)　|　[实施报告](docs/实施报告.md)　|　[已知问题](docs/已知问题.md)　|　[防再发机制实现计划](docs/防再发机制实现计划.md)
 
 ## 快速开始
 
