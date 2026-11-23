@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""trav_check.py — GC traverse 覆盖离线核查（param_names 事故类结构性检测）
+"""trav_check.py — GC traverse 覆盖离线核查 + 构造窗防再发检查（R5-R8）
 
+【R1-R4】GC traverse 覆盖（param_names 事故类结构性检测）
 背景（2026-11-23 防线强化轮 P2）：2026-11-22 撤 strtab 根事故中，Proto.param_names
 （bind_args 读的裸 Str** 数组）不在 gc_trav_proto 清单——靠驻留串恒活隐形，撤根后
 suite kw 绑定全线崩。此类缺陷的共同形态：**结构体的指针/Value 字段未被对应
@@ -15,8 +16,24 @@ gc_trav_* 函数覆盖**。本脚本在源码层做 grep 级 diff：
      零 GC 引用候选字段；
   4. 未覆盖且不在白名单 → 报告并以退出码 1 失败（可挂 CI）。
 
-非 GC 指针（FILE*/void*/原生数组/函数指针/非托管类型指针）自动豁免但列出备查。
-白名单（有意不 traverse 的字段+理由）见下方 WHITELIST。用法：python tools/trav_check.py
+【R5-R8】防再发扩展（2026-11-23 计划 L4，悬垂审计修复轮 1211c4b 的静态执法）
+  R5 构造窗：pyl_new_{list,dict,set,bytearray} 赋值局部，活跃窗（定义→末次提及）
+     内存在重入调用（可跑用户 __hash__/__eq__/__str__/__next__ 的入口，见
+     REENTRY_CALLS）而首个重入行之前无 var 级保护事件（gc_pin 提及该 var /
+     Rooted/PinGuard/IterGuard 构造 / gc_pin_frame 水位 / 写入栈槽/寄存器/
+     已根对象字段 / 首个重入行自身即挂入容器值位）→ 报。字段写定义形态
+     （`X->f = pyl_new_dict`）天然通过。豁免：行内 `// nopin: 理由` 或
+     FUNC_WHITELIST（freeze 窗等，须写理由）。
+  R6 迭代器：pyl_getiter 结果局部同上（var 级保护；IterGuard 构造行天然通过）。
+  R7 StrBuf：声明局部 StrBuf 的函数须有 pyl_sb_register/SbGuard（codec.cpp 文件
+     级白名单=手工 free_buf 纪律；行内 `// nosb: 理由` 豁免；StrBuf 成员函数签名
+     引用不算局部声明）。
+  R8 OP 体裸 base 写：vm.cpp pylV_execute 内 `R(..) =` 作左值且同行含重入调用
+     （注释行除外）→ 报（B 轨 dst 重载纪律执法）。
+
+启发式为 grep 级窗口判定，取舍=基线零误报优先；
+src/compiler/ 整目录豁免（编译 freeze 窗契约）。
+用法：python tools/trav_check.py / ./build.sh check
 """
 import re
 import sys
@@ -107,7 +124,6 @@ def parse_trav_bodies(gc_text: str):
     """返回 (结构体名→trav 函数体, trav_none 注册的 tag 列表)。"""
     bodies = {}
     for m in re.finditer(r"static\s+void\s+(gc_trav_\w+)\s*\([^)]*\)\s*\{", gc_text):
-        fn = m.group(1)
         depth, i = 1, m.end()
         while i < len(gc_text) and depth:
             if gc_text[i] == "{":
@@ -123,6 +139,175 @@ def parse_trav_bodies(gc_text: str):
         r'gc_register_type\((T_\w+),\s*"[^"]*",\s*(gc_trav_\w+)', gc_text)
         if fn == "gc_trav_none"]
     return bodies, none_tags
+
+
+# ======================= 防再发检查（R5-R8，2026-11-23 计划 L4） =======================
+
+# 重入调用集：可执行用户脚本钩子（__hash__/__eq__/__str__/__bool__/__len__/__next__/
+# __getitem__...）的入口。构造窗/迭代器风险=活跃窗内出现这些调用而 fresh 对象无根。
+REENTRY_CALLS = [
+    "pyl_call", "pyl_pcall", "pyl_hash", "pyl_eq", "pyl_ne", "pyl_cmp",
+    "pyl_strvalue", "pyl_repr", "dict_set", "dict_get", "dict_del",
+    "dict_find_index", "dict_rehash", "pyl_contains", "pyl_arith",
+    "format_value", "pyl_getattr", "pyl_setattr", "pyl_getitem",
+    "pyl_setitem", "pyl_delitem", "pyl_truthy", "pyl_len",
+]
+
+# 首个重入行自身即"挂入容器值位"的受信任调用（fresh 作 value/key 进容器）
+STORE_CALLEES = ("dict_set", "list_push", "set_add")
+
+# 函数级豁免 (函数名, 文件名) → 理由。新增必须写理由（复核用）。
+FUNC_WHITELIST = {
+    ("vm_create", "runtime.cpp"): "bootstrap 全程 gc.freeze（GC 不可达，无构造窗）",
+    ("vm_destroy", "runtime.cpp"): "关停路径：gc_free_all 前无用户代码重入",
+}
+
+FRESH_CTOR = re.compile(r"^(?!\s*//).*?(\w+)\s*=\s*(pyl_new_(?:list|dict|set|bytearray))\s*\(")
+GETITER_ASSIGN = re.compile(r"^(?!\s*//).*?(\w+)\s*=\s*pyl_getiter\s*\(")
+GUARD_CTOR_LINE = re.compile(r"\b(?:Rooted<|PinGuard|IterGuard)\b")
+CONTROL_KW = re.compile(r"^\s*(?:if|for|while|switch|else|do|namespace|extern|struct|enum|}|#)")
+
+
+def split_functions(text):
+    """顶层/namespace 内函数块启发式切分：[(header, body_text)]。"""
+    funcs, depth, buf, header = [], 0, None, None
+    for line in text.splitlines():
+        if buf is None:
+            opens = line.count("{") - line.count("}")
+            if (opens > 0 and "(" in line and ")" in line
+                    and not CONTROL_KW.match(line) and not line.rstrip().endswith(";")):
+                buf, header, depth = [line], line, opens
+                if depth == 0:
+                    funcs.append((header, "\n".join(buf)))
+                    buf = None
+                continue
+        else:
+            buf.append(line)
+            depth += line.count("{") - line.count("}")
+            if depth <= 0:
+                funcs.append((header, "\n".join(buf)))
+                buf, depth = None, 0
+    return funcs
+
+
+def fn_name_of(header):
+    head = header.split("{")[0]
+    m = re.search(r"([A-Za-z_]\w*)\s*\([^;{}]*\)\s*\{?\s*$", head)
+    if not m:
+        m = re.search(r"([A-Za-z_]\w*)\s*\(", head)
+    return m.group(1) if m else None
+
+
+def check_construct_window(files_text):
+    """R5+R6：构造窗/迭代器未挂根（窗口级启发式）。
+
+    窗口=定义行→var 末次提及行；首个重入行之前须有 var 级保护事件：
+    gc_pin 提及 / 写栈槽 / 写寄存器 R(..) / 值位写已根对象字段 / gc_pin_frame
+    水位 / 守卫构造；首个重入行自身即挂入容器（STORE_CALLEES 值位）亦算保护。
+    """
+    fails = []
+    for path, text in files_text:
+        parts = path.replace("\\", "/").split("/")
+        if "compiler" in parts:
+            continue  # 编译 freeze 窗契约豁免
+        fname_short = parts[-1]
+        for header, body in split_functions(text):
+            fn = fn_name_of(header) or "?"
+            if (fn, fname_short) in FUNC_WHITELIST:
+                continue
+            if "// nopin:" in body:
+                continue
+            lines = body.split("\n")
+            code = [ln.split("//")[0] for ln in lines]  # 注释剥离（英文单词误拉长活跃窗）
+            re_lines = [i for i, ln in enumerate(code)
+                        if any(re.search(rf"\b{c}\s*\(", ln) for c in REENTRY_CALLS)]
+            if not re_lines:
+                continue
+            for i, line in enumerate(code):
+                for pat, tag in ((FRESH_CTOR, "R5 构造窗"), (GETITER_ASSIGN, "R6 迭代器")):
+                    m = pat.match(line)
+                    if not m:
+                        continue
+                    if GUARD_CTOR_LINE.search(line):
+                        continue  # 守卫构造行（Rooted<..> x(vm, pyl_new_..) 形态）
+                    if "->" in line.split("=")[0] or "." in line.split("=")[0]:
+                        continue  # 字段写定义形态（挂入对象字段=即刻有根）
+                    var = m.group(1)
+                    ve = re.escape(var)
+                    mentions = [j for j, ln in enumerate(code)
+                                if re.search(rf"\b{ve}\b", ln)]
+                    last = max(mentions, default=i)
+                    # 同名复用夹断：窗口不得越过该 var 的下一次（重）赋值行
+                    next_def = next((j for j in mentions
+                                     if j > i and (pat.match(code[j])
+                                                   or re.search(rf",\s*{ve}\b\s*=", code[j])
+                                                   or re.search(rf"\b{ve}\s*=[^=]", code[j]))), None)
+                    if next_def is not None and next_def <= last:
+                        last = next_def - 1
+                    first_re = next((j for j in re_lines if i < j <= last), None)
+                    if first_re is None:
+                        continue  # 活跃窗内无重入
+                    window = "\n".join(code[i:first_re])
+                    re_line = code[first_re]
+                    if re.search(rf"gc_pin\s*\([^;]*\b{ve}\b", window):
+                        continue
+                    if re.search(rf"stack\[[^\]]*\]\s*=[^;]*\b{ve}\b", window):
+                        continue
+                    if re.search(rf"\bR\(.*\)\s*=[^;]*\b{ve}\b", window):
+                        continue  # 寄存器写回（vm 域即刻有根；贪婪括号容嵌套）
+                    if re.search(rf"->\w+\s*=[^;]*\b{ve}\b", window):
+                        continue  # 值位写入字段（挂入已根 holder）
+                    if "gc_pin_frame(" in window:
+                        continue  # 水位（须先于首个重入）
+                    if re.search(rf"\b(?:Rooted<[^>]+>|PinGuard|IterGuard)\s+\w+\s*\([^;]*\b{ve}\b",
+                                 window):
+                        continue
+                    if re.search(rf"\b(?:dict_set|set_add)\s*\([^;]*,[^;]*,[^;]*\b{ve}\b", re_line) or \
+                            re.search(rf"\blist_push\s*\([^;]*,[^;]*\b{ve}\b", re_line):
+                        continue  # 首个重入行自身即挂入容器（值/键位入根；容器位不算）
+                    what = m.group(2) if pat is FRESH_CTOR else "pyl_getiter"
+                    fails.append(
+                        f"[{tag}] {fname_short} {fn}(): 局部 `{var}`（{what}）活跃窗内"
+                        f"重入调用（函数体 L+{first_re}）前无 var 级保护")
+    return fails
+
+
+def check_strbuf(files_text):
+    """R7：局部 StrBuf 未登记（codec.cpp 文件级白名单；成员函数签名引用不算）。"""
+    fails = []
+    for path, text in files_text:
+        fname_short = path.replace("\\", "/").rsplit("/", 1)[-1]
+        if fname_short == "codec.cpp":
+            continue  # 手工"raise 前 free_buf"纪律（2026-11-23 裁定保留）
+        for header, body in split_functions(text):
+            if not re.search(r"^\s*StrBuf\s+\w+\s*;", body, re.M):
+                continue  # 无局部 StrBuf 声明（成员函数签名/参数引用不算）
+            if "pyl_sb_register" in body or "SbGuard" in body or "// nosb:" in body:
+                continue
+            fn = fn_name_of(header) or "?"
+            fails.append(
+                f"[R7 StrBuf] {fname_short} {fn}(): 局部 StrBuf 未登记"
+                f"（SbGuard/register 或 `// nosb: 理由`）")
+    return fails
+
+
+def check_vm_op_bare_base(files_text):
+    """R8：pylV_execute 内 `R(..) =` 左值同行含重入调用（注释行除外）。"""
+    fails = []
+    for path, text in files_text:
+        if not path.replace("\\", "/").endswith("vm/vm.cpp"):
+            continue
+        for header, body in split_functions(text):
+            if "pylV_execute" not in header:
+                continue
+            for i, line in enumerate(body.split("\n")):
+                stripped = line.strip()
+                if stripped.startswith("//"):
+                    continue
+                if re.search(r"\bR\(.*\)\s*=[^=]", stripped) and \
+                        any(re.search(rf"\b{c}\s*\(", stripped) for c in REENTRY_CALLS):
+                    fails.append(f"[R8 OP 裸 base 写] vm.cpp pylV_execute +{i}: {stripped[:90]}")
+    return fails
 
 
 def main():
@@ -171,13 +356,30 @@ def main():
     for n in raw_notes:
         print(f"  {n}")
 
+    # ---- 防再发检查（R5-R8）----
+    src_files = []
+    for sub in ("core", "runtime", "vm", "host"):
+        d = ROOT / "src" / sub
+        for p in sorted(d.glob("*.cpp")) + sorted(d.glob("*.h")):
+            src_files.append((str(p), p.read_text(encoding="utf-8", errors="replace")))
+    src_files.append((str(PYL_H), PYL_H.read_text(encoding="utf-8", errors="replace")))
+
+    print("\n---- 防再发检查（R5 构造窗/R6 迭代器/R7 StrBuf/R8 OP 裸 base 写）----")
+    r5r6 = check_construct_window(src_files)
+    r7 = check_strbuf(src_files)
+    r8 = check_vm_op_bare_base(src_files)
+    print(f"  R5/R6 命中 {len(r5r6)}；R7 命中 {len(r7)}；R8 命中 {len(r8)}")
+    fails.extend(r5r6)
+    fails.extend(r7)
+    fails.extend(r8)
+
     if fails:
-        print("\n==== 未覆盖（需处置：补 trav / 加白名单写理由）====")
+        print("\n==== 未覆盖（需处置：补保护 / 豁免写理由）====")
         for f in fails:
             print(f"  🔴 {f}")
         print(f"\nFAIL: {len(fails)} 项")
         return 1
-    print("\nPASS: 托管结构体 GC 引用字段全覆盖（白名单外零缺口）")
+    print("\nPASS: 托管结构体 GC 引用字段全覆盖（白名单外零缺口）+ 防再发四规则零命中")
     return 0
 
 

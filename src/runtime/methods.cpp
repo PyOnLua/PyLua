@@ -106,7 +106,7 @@ static void case_put_lower_ctx(VM& vm, StrBuf& sb, uint32_t cp, const char* p,
 static Str* str_map_case(VM& vm, Str* s, int mode) {
   StrBuf sb;
   sb.init();
-  pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
+  SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
   const char* p = s->data;
   const char* e = p + s->len;
   bool prev_cased = false;
@@ -120,9 +120,7 @@ static Str* str_map_case(VM& vm, Str* s, int mode) {
     if (!(cp >= 0x300 && cp <= 0x36F)) prev_cased = pyl_uni_case_cased(cp);
     p += adv;
   }
-  Str* _sb_r = sb.finish(vm, false);
-  pyl_sb_unregister(vm, &sb);
-  return _sb_r;
+  return sb.finish(vm, false);
 }
 
 static Value m_str_upper(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -293,25 +291,18 @@ static Value m_str_join(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* s = as_str(vm, MSELF, "join");
   StrBuf sb;
   sb.init();
-  pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
-  Value it = pyl_getiter(vm, MARG(1)), out;
-  // 构造窗双 pin（2026-11-23）：fresh T_ITER 与当前元素跨 __str__/__next__ 重入须挂根
-  uint32_t pit = gc_pin(vm, it);
-  uint32_t po = gc_pin(vm, VAL_NONE);
+  SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
+  IterGuard ig(vm, MARG(1));  // L3：迭代器+元素双根（构造窗三 pin 守卫化）
   bool first = true;
-  while (pyl_iternext(vm, it, &out)) {
-    vm.co->stack[po] = out;
+  Value out;
+  while (ig.next(&out)) {
     if (!first) sb.put(vm, s->data, s->len);
     first = false;
     Str* piece = pyl_strvalue(vm, out);
-    vm.co->stack[po] = v_ptrv(piece);  // piece 顶替元素入根（sb.put 扩容 OOM 窗亦护）
+    ig.rebind(v_ptrv(piece));  // piece 顶替元素入根（sb.put 扩容 OOM 窗亦护）
     sb.put(vm, piece->data, piece->len);
   }
-  gc_unpin(vm, po);
-  gc_unpin(vm, pit);
-  Value r = v_ptrv(sb.finish(vm, false));
-  pyl_sb_unregister(vm, &sb);
-  return r;
+  return v_ptrv(sb.finish(vm, false));
 }
 static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* s = as_str(vm, MSELF, "splitlines");
@@ -319,7 +310,7 @@ static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Dict*) {
   List* out = pyl_new_list(vm);
   StrBuf sb;
   sb.init();
-  pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
+  SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
   for (uint32_t i = 0; i < s->len; i++) {
     char c = s->data[i];
     if (c == '\r' || c == '\n') {
@@ -335,7 +326,6 @@ static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   if (sb.len) list_push(vm, out, v_ptrv(sb.finish(vm, false)));
   else sb.free_buf(vm);
-  pyl_sb_unregister(vm, &sb);  // 多路径出口统一在函数尾摘登记（finish/free_buf 均复位缓冲）
   return v_ptrv(out);
 }
 static Value m_str_replace(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -349,7 +339,7 @@ static Value m_str_replace(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (from->len == 0) return v_ptrv(s);
   StrBuf sb;
   sb.init();
-  pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
+  SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
   uint32_t i = 0;
   int64_t done = 0;
   while (i < s->len) {
@@ -363,9 +353,7 @@ static Value m_str_replace(VM& vm, uint32_t args_base, int nargs, Dict*) {
       i++;
     }
   }
-  Value _sb_r = v_ptrv(sb.finish(vm, false));
-  pyl_sb_unregister(vm, &sb);
-  return _sb_r;
+  return v_ptrv(sb.finish(vm, false));
 }
 // startswith/endswith：接受 str 或 tuple（任一命中即真）
 static bool str_prefix_match(Str* s, Value arg, bool front) {
@@ -464,13 +452,11 @@ static Value m_str_zfill(VM& vm, uint32_t args_base, int nargs, Dict*) {
   char sign = neg ? s->data[0] : 0;
   StrBuf sb;
   sb.init();
-  pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
+  SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
   if (sign) sb.putc1(vm, sign);
   for (int64_t i = 0; i < w - (int64_t)s->len; i++) sb.putc1(vm, '0');
   sb.put(vm, s->data + (neg ? 1 : 0), s->len - (neg ? 1 : 0));
-  Value _sb_r = v_ptrv(sb.finish(vm, false));
-  pyl_sb_unregister(vm, &sb);
-  return _sb_r;
+  return v_ptrv(sb.finish(vm, false));
 }
 static Value just_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
   // mode: 0 ljust（右补）1 rjust（左补）2 center
@@ -486,7 +472,7 @@ static Value just_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
   if (w <= (int64_t)s->len || w > 4096) return v_ptrv(s);
   StrBuf sb;
   sb.init();
-  pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
+  SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
   int64_t pad = w - (int64_t)s->len;
   if (mode == 0) {
     sb.put(vm, s->data, s->len);
@@ -500,9 +486,7 @@ static Value just_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
     sb.put(vm, s->data, s->len);
     for (int64_t i = 0; i < pad - left; i++) sb.putc1(vm, fill);
   }
-  Value _sb_r = v_ptrv(sb.finish(vm, false));
-  pyl_sb_unregister(vm, &sb);
-  return _sb_r;
+  return v_ptrv(sb.finish(vm, false));
 }
 static Value m_str_ljust(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return just_impl(vm, args_base, nargs, 0);
@@ -519,7 +503,7 @@ static Value m_str_title(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* s = as_str(vm, MSELF, "title");   // 无则 upper），词内 lower；cased 判定 Unicode 级
   StrBuf sb;
   sb.init();
-  pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
+  SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
   const char* p = s->data;
   const char* e = p + s->len;
   bool prev_cased = false;
@@ -540,9 +524,7 @@ static Value m_str_title(VM& vm, uint32_t args_base, int nargs, Dict*) {
     }
     p += adv;
   }
-  Value _sb_r = v_ptrv(sb.finish(vm, false));
-  pyl_sb_unregister(vm, &sb);
-  return _sb_r;
+  return v_ptrv(sb.finish(vm, false));
 }
 static Value m_str_capitalize(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;   // v0.12 #5：首码点 upper（full）+ 其余 lower（full）
@@ -550,7 +532,7 @@ static Value m_str_capitalize(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (s->len == 0) return v_ptrv(pyl_str_new(vm, "", 0, false));
   StrBuf sb;
   sb.init();
-  pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
+  SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
   const char* p = s->data;
   const char* e = p + s->len;
   bool first = true;
@@ -566,16 +548,14 @@ static Value m_str_capitalize(VM& vm, uint32_t args_base, int nargs, Dict*) {
     first = false;
     p += adv;
   }
-  Value _sb_r = v_ptrv(sb.finish(vm, false));
-  pyl_sb_unregister(vm, &sb);
-  return _sb_r;
+  return v_ptrv(sb.finish(vm, false));
 }
 static Value m_str_swapcase(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;   // v0.12 #5：cased 字符取反形态（upper 形态→lower full；其余 cased→upper full）
   Str* s = as_str(vm, MSELF, "swapcase");
   StrBuf sb;
   sb.init();
-  pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
+  SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
   const char* p = s->data;
   const char* e = p + s->len;
   bool prev_cased = false;
@@ -598,9 +578,7 @@ static Value m_str_swapcase(VM& vm, uint32_t args_base, int nargs, Dict*) {
     if (!(cp >= 0x300 && cp <= 0x36F)) prev_cased = pyl_uni_case_cased(cp);
     p += adv;
   }
-  Value _sb_r = v_ptrv(sb.finish(vm, false));
-  pyl_sb_unregister(vm, &sb);
-  return _sb_r;
+  return v_ptrv(sb.finish(vm, false));
 }
 // is* 判定（空串恒 False；isdigit/alpha/alnum/space 维持 ASCII 范围——Unicode 数值/
 // 字母判定非本轮范围记档；isupper/islower/istitle 为 Unicode 码点级，v0.12 #5）
@@ -701,7 +679,7 @@ static Value m_str_format(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Str* s = as_str(vm, MSELF, "format");
   StrBuf sb;
   sb.init();
-  pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
+  SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
   int auto_idx = 1;  // ARG(0)=self
   uint32_t i = 0;
   while (i < s->len) {
@@ -742,9 +720,7 @@ static Value m_str_format(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     sb.putc1(vm, s->data[i]);
     i++;
   }
-  Value _sb_r = v_ptrv(sb.finish(vm, false));
-  pyl_sb_unregister(vm, &sb);
-  return _sb_r;
+  return v_ptrv(sb.finish(vm, false));
 }
 
 // ---------------- list ----------------
@@ -974,19 +950,14 @@ static Value m_dict_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
       dict_set(vm, d, src->entries[i].k, src->entries[i].v);
     }
   } else {
-    Value it = pyl_getiter(vm, MARG(1)), kv;
-    // 构造窗双 pin（2026-11-23）：同 PK_DICT——fresh T_ITER/当前对跨 dict_set 重入须挂根
-    uint32_t pit = gc_pin(vm, it);
-    uint32_t pkv = gc_pin(vm, VAL_NONE);
-    while (pyl_iternext(vm, it, &kv)) {
-      vm.co->stack[pkv] = kv;
+    IterGuard ig(vm, MARG(1));  // L3：fresh T_ITER/当前对跨 dict_set 重入双根
+    Value kv;
+    while (ig.next(&kv)) {
       if (!(v_is_ptr(kv) && v_ptr(kv)->tt == T_TUPLE && ((Tuple*)v_ptr(kv))->len == 2))
         pyl_error(vm, EXC_TYPE, "update expects (k, v) pairs");
       Tuple* t = (Tuple*)v_ptr(kv);
       dict_set(vm, d, t->items[0], t->items[1]);
     }
-    gc_unpin(vm, pkv);
-    gc_unpin(vm, pit);
   }
   return VAL_NONE;
 }
@@ -1026,13 +997,11 @@ static Value m_dict_clear(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value m_dict_copy(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Dict* d = as_dict(vm, MSELF, "copy");
-  Dict* out = pyl_new_dict(vm);
-  uint32_t pin = gc_pin(vm, v_ptrv(out));  // 构造窗挂根（2026-11-23）：实例键 __hash__/__eq__ 重入
+  Rooted<Dict*> out(vm, pyl_new_dict(vm));  // L3：构造窗挂根（实例键 __hash__/__eq__ 重入）
   for (uint32_t i = 0; i < d->esize; i++) {
     if (d->entries[i].k == VAL_UNDEF) continue;
     dict_set(vm, out, d->entries[i].k, d->entries[i].v);
   }
-  gc_unpin(vm, pin);
   return v_ptrv(out);
 }
 
@@ -1205,29 +1174,20 @@ static Value m_set_clear(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value m_set_copy(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Set* s = as_set(vm, MSELF, "copy");
-  Set* out = pyl_new_set(vm, s->frozen != 0);
-  uint32_t pin = gc_pin(vm, v_ptrv(out));  // 构造窗挂根（2026-11-23）：实例键重入可 GC
+  Rooted<Set*> out(vm, pyl_new_set(vm, s->frozen != 0));  // L3：构造窗挂根
   for (uint32_t i = 0; i < s->items->esize; i++)
     if (s->items->entries[i].k != VAL_UNDEF)
       dict_set(vm, out->items, s->items->entries[i].k, VAL_NONE);
-  gc_unpin(vm, pin);
   return v_ptrv(out);
 }
 // update 族：合并 ARG(1..n) 全部 iterable（frozen 结果走 dict_set 绕过写保护）
 static void set_absorb(VM& vm, Set* s, Value itv) {
-  // 目标集合可能是 C 局部新建（coerce/union）：跨迭代（可触发生成器 resume）挂根
-  uint32_t pin = gc_pin(vm, v_ptrv(s));
-  Value it = pyl_getiter(vm, itv), out;
-  // 构造窗双 pin（2026-11-23）：fresh T_ITER/元素跨 dict_set 实例键重入须挂根
-  uint32_t pit = gc_pin(vm, it);
-  uint32_t po = gc_pin(vm, VAL_NONE);
-  while (pyl_iternext(vm, it, &out)) {
-    vm.co->stack[po] = out;
-    dict_set(vm, s->items, out, VAL_NONE);
-  }
-  gc_unpin(vm, po);
-  gc_unpin(vm, pit);
-  gc_unpin(vm, pin);
+  // 目标集合可能是 C 局部新建（coerce/union）：Rooted 跨迭代挂根；IterGuard
+  // 护 fresh T_ITER/元素（L3 守卫化——生成器 resume/实例键重入均覆盖）
+  Rooted<Set*> rs(vm, s);
+  IterGuard ig(vm, itv);
+  Value out;
+  while (ig.next(&out)) dict_set(vm, s->items, out, VAL_NONE);
 }
 // 非 set 参数物化为临时集合（交集/差集/比较族接受任意可迭代，CPython 语义）
 // 非 set 参数物化为临时集合（交集/差集/比较族接受任意可迭代，CPython 语义）。
@@ -1253,18 +1213,19 @@ static Value m_set_intersection_update(VM& vm, uint32_t args_base, int nargs, Di
   Set* s = as_set(vm, MSELF, "intersection_update");
   set_check_mutable(vm, s, "intersection_update");
   for (int a = 1; a < nargs; a++) {
+    uint32_t pf = gc_pin_frame(vm);  // L3 水位式：o/drop 批量挂根统一回收
     uint32_t po;
     Set* o = coerce_setarg(vm, ARG(a), &po);
+    (void)po;  // 水位统一回收（unpin_frame 清 [pf, top)）
     List* drop = pyl_new_list(vm);
-    uint32_t pd = gc_pin(vm, v_ptrv(drop));  // 构造窗挂根（2026-11-23）：dict_get 实例键重入可 GC
+    gc_pin(vm, v_ptrv(drop));
     Value vo;
     for (uint32_t i = 0; i < s->items->esize; i++) {
       Value k = s->items->entries[i].k;
       if (k != VAL_UNDEF && !dict_get(vm, o->items, k, &vo)) list_push(vm, drop, k);
     }
     for (uint32_t i = 0; i < drop->size; i++) dict_del(vm, s->items, drop->items[i]);
-    gc_unpin(vm, pd);
-    gc_unpin(vm, po);
+    gc_unpin_frame(vm, pf);
   }
   return VAL_NONE;
 }
@@ -1272,32 +1233,35 @@ static Value m_set_difference_update(VM& vm, uint32_t args_base, int nargs, Dict
   Set* s = as_set(vm, MSELF, "difference_update");
   set_check_mutable(vm, s, "difference_update");
   for (int a = 1; a < nargs; a++) {
+    uint32_t pf = gc_pin_frame(vm);  // L3 水位式：同 intersection_update
     uint32_t po;
     Set* o = coerce_setarg(vm, ARG(a), &po);
+    (void)po;
     List* drop = pyl_new_list(vm);
-    uint32_t pd = gc_pin(vm, v_ptrv(drop));  // 构造窗挂根（2026-11-23）：同上
+    gc_pin(vm, v_ptrv(drop));
     Value vo;
     for (uint32_t i = 0; i < s->items->esize; i++) {
       Value k = s->items->entries[i].k;
       if (k != VAL_UNDEF && dict_get(vm, o->items, k, &vo)) list_push(vm, drop, k);
     }
     for (uint32_t i = 0; i < drop->size; i++) dict_del(vm, s->items, drop->items[i]);
-    gc_unpin(vm, pd);
-    gc_unpin(vm, po);
+    gc_unpin_frame(vm, pf);
   }
   return VAL_NONE;
 }
 static Value m_set_symdiff_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* s = as_set(vm, MSELF, "symmetric_difference_update");
   set_check_mutable(vm, s, "symmetric_difference_update");
+  uint32_t pf = gc_pin_frame(vm);  // L3 水位式：o/drop/add 批量挂根
   uint32_t po_;
   Set* o = coerce_setarg(vm, MARG(1), &po_);
+  (void)po_;
   // s Δ o = (s−o) ∪ (o−s)：两份名单都按"原始 s"判定后再执行，
   // 否则先删共享元素会导致 o 侧把它们当作"不在 s"而加回
   List* drop = pyl_new_list(vm);   // s 中与 o 共享 → 删
   List* add = pyl_new_list(vm);    // o 中不在 s → 加
-  uint32_t pdr = gc_pin(vm, v_ptrv(drop));  // 构造窗挂根（2026-11-23）：dict_get 实例键重入可 GC
-  uint32_t pad = gc_pin(vm, v_ptrv(add));
+  gc_pin(vm, v_ptrv(drop));
+  gc_pin(vm, v_ptrv(add));
   Value vo;
   for (uint32_t i = 0; i < s->items->esize; i++) {
     Value k = s->items->entries[i].k;
@@ -1309,19 +1273,15 @@ static Value m_set_symdiff_update(VM& vm, uint32_t args_base, int nargs, Dict*) 
   }
   for (uint32_t i = 0; i < drop->size; i++) dict_del(vm, s->items, drop->items[i]);
   for (uint32_t i = 0; i < add->size; i++) dict_set(vm, s->items, add->items[i], VAL_NONE);
-  gc_unpin(vm, pad);
-  gc_unpin(vm, pdr);
-  gc_unpin(vm, po_);
+  gc_unpin_frame(vm, pf);
   return VAL_NONE;
 }
 // 产新集合族（frozen 随 receiver）
 static Set* set_copy_of(VM& vm, Set* s) {
-  Set* out = pyl_new_set(vm, s->frozen != 0);
-  uint32_t pin = gc_pin(vm, v_ptrv(out));  // 构造窗挂根（2026-11-23）：实例键重入可 GC
+  Rooted<Set*> out(vm, pyl_new_set(vm, s->frozen != 0));  // L3：构造窗挂根
   for (uint32_t i = 0; i < s->items->esize; i++)
     if (s->items->entries[i].k != VAL_UNDEF)
       dict_set(vm, out->items, s->items->entries[i].k, VAL_NONE);
-  gc_unpin(vm, pin);
   return out;
 }
 static Value m_set_union(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -1333,46 +1293,44 @@ static Value m_set_union(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value m_set_intersection(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* s = as_set(vm, MSELF, "intersection");
   Set* acc = set_copy_of(vm, s);
-  uint32_t pacc = gc_pin(vm, v_ptrv(acc));  // 构造窗挂根（2026-11-23）：acc/na/o 跨重入
+  Rooted<Set*> racc(vm, acc);  // L3：acc 跨轮持续挂根（rebind 换持旧值交 GC）
   for (int a = 1; a < nargs; a++) {
+    uint32_t pf = gc_pin_frame(vm);  // L3 水位式：o/na 每轮挂根统一回收
     uint32_t po;
     Set* o = coerce_setarg(vm, ARG(a), &po);
+    (void)po;
     Set* na = pyl_new_set(vm, s->frozen != 0);
-    uint32_t pna = gc_pin(vm, v_ptrv(na));
+    gc_pin(vm, v_ptrv(na));
     Value vo;
     for (uint32_t i = 0; i < acc->items->esize; i++) {
       Value k = acc->items->entries[i].k;
       if (k != VAL_UNDEF && dict_get(vm, o->items, k, &vo)) dict_set(vm, na->items, k, VAL_NONE);
     }
-    gc_unpin(vm, pna);
-    vm.co->stack[pacc] = v_ptrv(na);  // 换根：acc 转指 na（旧 acc 交 GC）
+    racc.rebind(na);  // 换持后 na 由 racc 护（旧 acc 交 GC），再退本轮水位
     acc = na;
-    gc_unpin(vm, po);
+    gc_unpin_frame(vm, pf);
   }
-  gc_unpin(vm, pacc);
   return v_ptrv(acc);
 }
 static Value m_set_difference(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* s = as_set(vm, MSELF, "difference");
-  Set* drops = pyl_new_set(vm, false);
-  uint32_t pdr = gc_pin(vm, v_ptrv(drops));  // 构造窗挂根（2026-11-23）
+  Rooted<Set*> drops(vm, pyl_new_set(vm, false));  // L3：构造窗挂根
   for (int a = 1; a < nargs; a++) {
+    uint32_t pf = gc_pin_frame(vm);  // L3 水位式：o 每轮挂根
     uint32_t po;
     Set* o = coerce_setarg(vm, ARG(a), &po);
+    (void)po;
     for (uint32_t i = 0; i < o->items->esize; i++)
       if (o->items->entries[i].k != VAL_UNDEF)
         dict_set(vm, drops->items, o->items->entries[i].k, VAL_NONE);
-    gc_unpin(vm, po);
+    gc_unpin_frame(vm, pf);
   }
   Value vo;
-  Set* out = pyl_new_set(vm, s->frozen != 0);
-  uint32_t pout = gc_pin(vm, v_ptrv(out));
+  Rooted<Set*> out(vm, pyl_new_set(vm, s->frozen != 0));  // L3：构造窗挂根
   for (uint32_t i = 0; i < s->items->esize; i++) {
     Value k = s->items->entries[i].k;
     if (k != VAL_UNDEF && !dict_get(vm, drops->items, k, &vo)) dict_set(vm, out->items, k, VAL_NONE);
   }
-  gc_unpin(vm, pout);
-  gc_unpin(vm, pdr);
   return v_ptrv(out);
 }
 static Value m_set_symdiff(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -1445,7 +1403,7 @@ static Value m_file_read(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_error(vm, EXC_TYPE, "read size must be non-negative int");
   StrBuf sb;
   sb.init();
-  pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
+  SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
   char buf[8192];
   FILE* fp = file_stream(vm, f);
   if (n < 0) {  // 全量
@@ -1463,18 +1421,14 @@ static Value m_file_read(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (f->binary) {  // 'b' 模式 → bytes（v0.10；文本模式 CRT 已转译 CRLF）
     Bytes* b = pyl_new_bytes(vm, sb.p, sb.len);
     sb.free_buf(vm);
-    pyl_sb_unregister(vm, &sb);  // 多路径出口：先摘登记再 return
     return v_ptrv(b);
   }
   if (f->enc) {  // v0.11 非 UTF-8 文本：读字节 → 解码（全量 read 支持 utf-16/32 含 BOM）
     Str* s = pyl_codec_decode(vm, (const uint8_t*)sb.p, sb.len, f->enc, f->errs);
     sb.free_buf(vm);
-    pyl_sb_unregister(vm, &sb);
     return v_ptrv(s);
   }
-  Value _sb_r = v_ptrv(sb.finish(vm, false));
-  pyl_sb_unregister(vm, &sb);
-  return _sb_r;
+  return v_ptrv(sb.finish(vm, false));
 }
 static Value m_file_readline(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
@@ -1521,17 +1475,12 @@ static Value m_file_writelines(VM& vm, uint32_t args_base, int nargs, Dict*) {
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
   if (!f->writable) pyl_error(vm, EXC_IO, "file not writable");
-  Value it = pyl_getiter(vm, MARG(1)), out;
-  // 构造窗双 pin（2026-11-23）：fresh T_ITER/元素跨 pyl_strvalue（__str__ 重入）须挂根
-  uint32_t pit = gc_pin(vm, it);
-  uint32_t po = gc_pin(vm, VAL_NONE);
-  while (pyl_iternext(vm, it, &out)) {
-    vm.co->stack[po] = out;
+  IterGuard ig(vm, MARG(1));  // L3：fresh T_ITER/元素跨 pyl_strvalue（__str__ 重入）双根
+  Value out;
+  while (ig.next(&out)) {
     Str* s = pyl_strvalue(vm, out);
     fwrite(s->data, 1, s->len, file_stream(vm, f));
   }
-  gc_unpin(vm, po);
-  gc_unpin(vm, pit);
   return VAL_NONE;
 }
 static Value m_file_close(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -1680,15 +1629,13 @@ static Value m_bl_hex(VM& vm, uint32_t args_base, int nargs, Dict*) {
   static const char* H = "0123456789abcdef";
   StrBuf sb;
   sb.init();
-  pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
+  SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
   for (uint32_t i = 0; i < v_bl_len(self); i++) {
     uint8_t d = v_bl_data(self)[i];
     sb.putc1(vm, H[d >> 4]);
     sb.putc1(vm, H[d & 15]);
   }
-  Value _sb_r = v_ptrv(sb.finish(vm, false));
-  pyl_sb_unregister(vm, &sb);
-  return _sb_r;
+  return v_ptrv(sb.finish(vm, false));
 }
 // bytes.fromhex('6162') → b'ab'（注册进 bytes 类型 dict——类方法形态）
 static Value m_bytes_fromhex(VM& vm, uint32_t args_base, int nargs, Dict*) {

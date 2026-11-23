@@ -1351,8 +1351,9 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs) {
       if (nargs == 0) return v_ptrv(pyl_new_list(vm));
       List* l = pyl_new_list(vm);
       uint32_t pin = gc_pin(vm, v_ptrv(l));  // 迭代源可为生成器/实例：跨 resume 必须挂根
-      Value it = pyl_getiter(vm, a0), out;
-      while (pyl_iternext(vm, it, &out)) list_push(vm, l, out);
+      IterGuard ig(vm, a0);  // L3：迭代器挂根（循环体现无重入，纵深防御+范式统一）
+      Value out;
+      while (ig.next(&out)) list_push(vm, l, out);
       gc_unpin(vm, pin);
       return v_ptrv(l);
     }
@@ -1361,15 +1362,10 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs) {
       if (v_is_ptr(a0) && v_ptr(a0)->tt == T_DICT) return a0;
       // dict(iterable_of_pairs)：键值对序列构造（含生成器）
       {
-        Dict* d = pyl_new_dict(vm);
-        uint32_t pin = gc_pin(vm, v_ptrv(d));
-        Value it = pyl_getiter(vm, a0), kv;
-        // 构造窗双 pin（2026-11-23）：fresh T_ITER 与当前元素仅存 C 局部——
-        // dict_set 实例键 __hash__/__eq__ 重入可触发 GC 即被收（stress+poison 实证）
-        uint32_t pit = gc_pin(vm, it);
-        uint32_t pkv = gc_pin(vm, VAL_NONE);
-        while (pyl_iternext(vm, it, &kv)) {
-          vm.co->stack[pkv] = kv;
+        Rooted<Dict*> d(vm, pyl_new_dict(vm));  // L3：构造窗守卫化（stress+poison 实证位）
+        IterGuard ig(vm, a0);
+        Value kv;
+        while (ig.next(&kv)) {
           if (!(v_is_ptr(kv) && (v_ptr(kv)->tt == T_TUPLE || v_ptr(kv)->tt == T_LIST) &&
                 ((v_ptr(kv)->tt == T_TUPLE) ? ((Tuple*)v_ptr(kv))->len : ((List*)v_ptr(kv))->size) == 2))
             pyl_error(vm, EXC_TYPE, "dict() expects a dict or an iterable of (k, v) pairs");
@@ -1377,9 +1373,6 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs) {
           Value v2 = v_ptr(kv)->tt == T_TUPLE ? ((Tuple*)v_ptr(kv))->items[1] : ((List*)v_ptr(kv))->items[1];
           dict_set(vm, d, k2, v2);
         }
-        gc_unpin(vm, pkv);
-        gc_unpin(vm, pit);
-        gc_unpin(vm, pin);
         return v_ptrv(d);
       }
     }
@@ -1387,27 +1380,19 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs) {
       if (nargs == 0) return v_ptrv(pyl_new_tuple(vm, nullptr, 0));
       List* l = pyl_new_list(vm);
       uint32_t pin = gc_pin(vm, v_ptrv(l));
-      Value it = pyl_getiter(vm, a0), out;
-      while (pyl_iternext(vm, it, &out)) list_push(vm, l, out);
+      IterGuard ig(vm, a0);  // L3：同 PK_LIST
+      Value out;
+      while (ig.next(&out)) list_push(vm, l, out);
       gc_unpin(vm, pin);
       return v_ptrv(pyl_new_tuple(vm, l->items, l->size));
     }
     case PK_SET: {  // set() / frozenset()：类型对象区分 frozen
       bool frozen = t == vm.frozenset_type;
-      Set* s = pyl_new_set(vm, frozen);
+      Rooted<Set*> s(vm, pyl_new_set(vm, frozen));  // L3：构造窗守卫化
       if (nargs > 0) {  // 构造期直接写键表（绕过 frozen 写保护）
-        uint32_t pin = gc_pin(vm, v_ptrv(s));
-        Value it = pyl_getiter(vm, a0), out;
-        // 构造窗双 pin（2026-11-23）：同 PK_DICT——fresh T_ITER/元素跨 dict_set 重入须挂根
-        uint32_t pit = gc_pin(vm, it);
-        uint32_t po = gc_pin(vm, VAL_NONE);
-        while (pyl_iternext(vm, it, &out)) {
-          vm.co->stack[po] = out;
-          dict_set(vm, s->items, out, VAL_NONE);
-        }
-        gc_unpin(vm, po);
-        gc_unpin(vm, pit);
-        gc_unpin(vm, pin);
+        IterGuard ig(vm, a0);
+        Value out;
+        while (ig.next(&out)) dict_set(vm, s->items, out, VAL_NONE);
       }
       return v_ptrv(s);
     }

@@ -546,7 +546,12 @@ uint64_t pyl_hash(VM& vm, Value v) {
       Instance* in = (Instance*)o;
       Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__hash__"));
       if (v_is_ptr(f) && v_ptr(f)->tt != T_WRAPPER) {
+        // 咽喉点内置 pin（2026-11-23 计划 L2）：__hash__ 重入可触发 GC，操作数仅存
+        // 调用方 C 局部时无根即被扫——pin 收口后全部调用方（dict_set/get/del/
+        // contains/sort 比较…约 30 处）不再需要元素 pin。str/int 键不经此分支零开销
+        uint32_t p = gc_pin(vm, v);
         Value r = pyl_call(vm, f, &v, 1);
+        gc_unpin(vm, p);
         int64_t i;
         if (v_as_int64(vm, r, &i)) return mix64((uint64_t)i);
       }
@@ -655,7 +660,14 @@ bool pyl_eq(VM& vm, Value a, Value b) {
         Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__eq__"));
         if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
           Value args[2] = {lhs, rhs};
-          return v_truthy_raw(pyl_call(vm, f, args, 2));
+          // 咽喉点内置 pin（L2）：__eq__ 重入期间双侧操作数挂根（rhs 可为调用方
+          // fresh 容器——args[1] 在用户代码内被读）；非实例对不经此路径零开销
+          uint32_t p1 = gc_pin(vm, lhs);
+          uint32_t p2 = gc_pin(vm, rhs);
+          bool r = v_truthy_raw(pyl_call(vm, f, args, 2));
+          gc_unpin(vm, p2);
+          gc_unpin(vm, p1);
+          return r;
         }
       }
       return false;
@@ -674,7 +686,12 @@ bool pyl_eq(VM& vm, Value a, Value b) {
         Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__eq__"));
         if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
           Value args[2] = {lhs, rhs};
-          return v_truthy_raw(pyl_call(vm, f, args, 2));
+          uint32_t p1 = gc_pin(vm, lhs);  // 咽喉点内置 pin（L2）：同上
+          uint32_t p2 = gc_pin(vm, rhs);
+          bool r = v_truthy_raw(pyl_call(vm, f, args, 2));
+          gc_unpin(vm, p2);
+          gc_unpin(vm, p1);
+          return r;
         }
       }
       return false;
@@ -742,7 +759,12 @@ bool pyl_eq(VM& vm, Value a, Value b) {
         Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__eq__"));
         if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
           Value args[2] = {lhs, rhs};
-          return v_truthy_raw(pyl_call(vm, f, args, 2));
+          uint32_t p1 = gc_pin(vm, lhs);  // 咽喉点内置 pin（L2）：同 try_eq
+          uint32_t p2 = gc_pin(vm, rhs);
+          bool r = v_truthy_raw(pyl_call(vm, f, args, 2));
+          gc_unpin(vm, p2);
+          gc_unpin(vm, p1);
+          return r;
         }
         return false;
       };
@@ -1337,7 +1359,7 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       if (f->p->name && str_eq(name, pyl_str_c(vm, "__name__")))
         return v_ptrv(f->p->name);
       if (str_eq(name, pyl_str_c(vm, "__annotations__"))) {
-        Dict* d = pyl_new_dict(vm);
+        Rooted<Dict*> d(vm, pyl_new_dict(vm));  // L3：构造窗挂根（dict_set 重入形态）
         Str* a = f->p->annot;  //  分隔 name/src 对（源码串形态——PEP 563 同型）
         if (a) {
           uint32_t i = 0;

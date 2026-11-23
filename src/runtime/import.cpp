@@ -403,9 +403,8 @@ Module* pyl_import_module(VM& vm, Str* name) {
           Proto* q = pyl_deserialize_buf(vm, (const uint8_t*)bc, blen, plc_path.c_str());
           free(bc);
           if (q) {  // 坏 .plc 自愈：deser 失败 → q=null → 落回重编译覆写
-            uint32_t pq = gc_pin(vm, v_ptrv(q));  // OOM 构造窗（2026-11-23）：重锚分配点
+            PinGuard pq(vm, v_ptrv(q));  // L3：OOM 构造窗（重锚分配点）
             q->module_name = pyl_str_new(vm, mn.data(), (uint32_t)mn.size(), false);
-            gc_unpin(vm, pq);
             p = q;
           }
         }
