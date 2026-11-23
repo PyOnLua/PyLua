@@ -105,8 +105,9 @@ struct SerEnc {
     }
     if (!v_is_ptr(v)) { depth--; fail_type(pyl_type_name(vm, v)); }
     GCObject* o = v_ptr(v);
-    uint32_t op = gc_pin(vm, v);  // 递归编子元素期间保活（回调/分配可触发 GC）
-    vm.co->stack[op] = v;
+    // L3 守卫化（余量迁移轮③）：逐层析构保 O(depth) 槽位——勿改入口水位式：
+    // 宽结构（长列表逐元素 pin）会把槽位放大到 O(值数)，可撞 PYL_MAX_STACK
+    [[maybe_unused]] PinGuard op(vm, v);  // 递归编子元素期间保活（回调/分配可触发 GC）
     auto memoed = [&]() {
       auto it = memo.find(o);
       if (it != memo.end()) { emit_memo_get(it->second); return true; }
@@ -183,29 +184,24 @@ struct SerEnc {
       case T_INSTANCE: {
         Instance* in = (Instance*)o;
         Value g = type_find_attr(vm, in->type, pyl_str_c(vm, "__getstate__"));
-        if (g == VAL_UNDEF) { gc_unpin(vm, op); depth--; fail_type("instance"); }
+        if (g == VAL_UNDEF) { depth--; fail_type("instance"); }
         // state 先求值，后注册 memo，再输出标记（脚本版同序：state 内含 self 可回引）
-        Value self = vm.co->stack[op];
+        Value self = v;  // op 槽持 v（守卫化后免读回）
         Value state = pyl_call(vm, g, &self, 1);  // 未绑定：显式传 self
-        vm.co->stack[op] = self;                  // 回调可触发 GC——回写保活槽
-        uint32_t sp = gc_pin(vm, v_is_ptr(state) ? state : VAL_NONE);
-        vm.co->stack[sp] = state;
-        if (memoed()) { gc_unpin(vm, sp); break; }
+        [[maybe_unused]] PinGuard spg(vm, v_is_ptr(state) ? state : VAL_NONE);  // state 递归编期间保活
+        if (memoed()) break;
         memo_put();
         sb.putc1(vm, 'C');
         sb.put(vm, in->type->name->data, in->type->name->len);
         sb.putc1(vm, ' ');
         enc(state);
         sb.putc1(vm, 'e');
-        gc_unpin(vm, sp);
         break;
       }
       default:
-        gc_unpin(vm, op);
         depth--;
         fail_type(pyl_type_name(vm, v));
     }
-    gc_unpin(vm, op);
     depth--;
   }
 };
@@ -332,10 +328,9 @@ struct SerDec {
         i++;
         auto [ln, at] = len_colon();
         (void)at;
-        uint32_t hp = gc_pin(vm, VAL_NONE);
-        vm.co->stack[hp] = v_ptrv(dec_hex(ln));
-        ByteArray* b = pyl_new_bytearray(vm, v_bl_data(vm.co->stack[hp]), ln);
-        gc_unpin(vm, hp);
+        Value hb = v_ptrv(dec_hex(ln));
+        [[maybe_unused]] PinGuard hp(vm, hb);  // L3 守卫化（余量迁移轮③）：拷贝源保活
+        ByteArray* b = pyl_new_bytearray(vm, v_bl_data(hb), ln);
         r = v_ptrv(b);
         break;
       }
@@ -361,16 +356,14 @@ struct SerDec {
       case 'l': {
         i++;
         List* l = pyl_new_list(vm);
-        uint32_t p = gc_pin(vm, v_ptrv(l));
-        refs.push_back(vm.co->stack[p]);  // 先入 refs 后编子元素（循环引用）
+        [[maybe_unused]] PinGuard p(vm, v_ptrv(l));  // L3 守卫化：子元素递归期间保活（槽位恒指 l
+        refs.push_back(v_ptrv(l));  // 无再入改写——原防御性回写删除）
         while (peek() != 'e') {
           Value x = dec(classes);
-          vm.co->stack[p] = v_ptrv(l);    // 分配/GC 后回写保活槽
           list_push(vm, l, x);
         }
         i++;
-        r = vm.co->stack[p];
-        gc_unpin(vm, p);
+        r = v_ptrv(l);
         break;
       }
       case 'u': {  // tuple：不作 refs 根
@@ -384,33 +377,28 @@ struct SerDec {
       case 'd': {
         i++;
         Dict* d = pyl_new_dict(vm);
-        uint32_t p = gc_pin(vm, v_ptrv(d));
-        refs.push_back(vm.co->stack[p]);
+        [[maybe_unused]] PinGuard p(vm, v_ptrv(d));  // L3 守卫化：同 'l'
+        refs.push_back(v_ptrv(d));
         while (peek() != 'e') {
           Value k = dec(classes);
-          vm.co->stack[p] = v_ptrv(d);
           Value v = dec(classes);
-          vm.co->stack[p] = v_ptrv(d);
           dict_set(vm, d, k, v);
         }
         i++;
-        r = vm.co->stack[p];
-        gc_unpin(vm, p);
+        r = v_ptrv(d);
         break;
       }
       case 'S': case 'Z': {
         i++;
         Set* st = pyl_new_set(vm, c == 'Z');  // Z = frozenset
-        uint32_t p = gc_pin(vm, v_ptrv(st));
-        if (c == 'S') refs.push_back(vm.co->stack[p]);  // frozenset 不作根
+        [[maybe_unused]] PinGuard p(vm, v_ptrv(st));  // L3 守卫化：同 'l'
+        if (c == 'S') refs.push_back(v_ptrv(st));  // frozenset 不作根
         while (peek() != 'e') {
           Value x = dec(classes);
-          vm.co->stack[p] = v_ptrv(st);
           dict_set(vm, st->items, x, VAL_NONE);
         }
         i++;
-        r = vm.co->stack[p];
-        gc_unpin(vm, p);
+        r = v_ptrv(st);
         break;
       }
       case 'C': {
@@ -424,22 +412,19 @@ struct SerDec {
         if (!classes || !dict_get(vm, classes, v_ptrv(cname), &cls) ||
             !v_is_ptr(cls) || v_ptr(cls)->tt != T_TYPE)
           fail("unknown class %.*s", (int)cname->len, cname->data);
-        uint32_t cp = gc_pin(vm, cls);  // cls() 无参构造（脚本版同形）
-        Value obj = pyl_call(vm, vm.co->stack[cp], nullptr, 0);
-        vm.co->stack[cp] = obj;
+        PinGuard cp(vm, cls);  // L3 守卫化：cls()/setstate 期间保活；rebind 转持 obj
+        Value obj = pyl_call(vm, cls, nullptr, 0);
+        cp.rebind(obj);
         refs.push_back(obj);            // 先入 refs 后 setstate（循环引用）
         Value state = dec(classes);
-        vm.co->stack[cp] = obj;
         if (!v_is_ptr(obj) || v_ptr(obj)->tt != T_INSTANCE) fail("ctor not a class");
         Instance* in = (Instance*)v_ptr(obj);
         Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__setstate__"));
-        if (f == VAL_UNDEF) { gc_unpin(vm, cp); fail("missing __setstate__"); }
+        if (f == VAL_UNDEF) fail("missing __setstate__");
         Value sargs[2] = {obj, state};
         pyl_call(vm, f, sargs, 2);      // 未绑定：显式传 self
-        vm.co->stack[cp] = obj;
         take('e');
         r = obj;
-        gc_unpin(vm, cp);
         break;
       }
       default:
@@ -497,17 +482,15 @@ static Dict* ser_registry(VM& vm) {
 
 Value pyl_ser_register(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "register() takes at least 1 argument");
-  Dict* reg = ser_registry(vm);
-  uint32_t pin = gc_pin(vm, v_ptrv(reg));
+  Rooted<Dict*> reg(vm, ser_registry(vm));  // L3 守卫化：dict_set 期间保活
   for (int i = 0; i < nargs; i++) {
     Value c = SR_ARG(i);
     if (!v_is_ptr(c) || v_ptr(c)->tt != T_TYPE)
       pyl_error(vm, EXC_TYPE, "register expects classes");
     Type* t = (Type*)v_ptr(c);
     if (!t->name) pyl_error(vm, EXC_TYPE, "register: anonymous class");
-    dict_set(vm, (Dict*)v_ptr(vm.co->stack[pin]), v_ptrv(t->name), c);
+    dict_set(vm, reg, v_ptrv(t->name), c);
   }
-  gc_unpin(vm, pin);
   return VAL_NONE;
 }
 
@@ -541,11 +524,10 @@ Value pyl_ser_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_throw(vm, vm.err);
   }
   vm.recover = &dz_jb;
-  uint32_t sp = gc_pin(vm, sv);  // 解码期间保活输入串（longjmp 残留 pin=一帧过度保活，自愈）
+  [[maybe_unused]] PinGuard spg(vm, sv);  // L3 守卫化：解码期间保活输入串（longjmp 残留=一帧过度保活，自愈）
   SerDec d(vm, s->data, s->len);
   Value r = d.dec(classes);
   if (d.i != d.n) d.fail("trailing data");
-  gc_unpin(vm, sp);
   vm.gc.freeze--;
   vm.recover = dz_saved;
   return r;

@@ -608,9 +608,12 @@ static int cmp_i64_dbl(int64_t i, double d) {
 }
 
 // 视图物化为临时 set（keys/items 的集合运算与相等比较用；挂根由调用方负责）
+// L3 守卫化（余量迁移轮②）：Rooted 持 s 全程 + PinGuard 槽供 (k,v) 元组顶替——
+// 顺带根治潜伏窗：原实现 items 路径把唯一 pin 槽换成 elem 后，dict_set 实例键
+// 重入期间 s 本体无根（GC 即收，返回悬垂）
 Set* pyl_dictview_as_set(VM& vm, DictView* v) {
-  Set* s = pyl_new_set(vm, false);
-  uint32_t pin = gc_pin(vm, v_ptrv(s));
+  Rooted<Set*> s(vm, pyl_new_set(vm, false));
+  PinGuard eg(vm, VAL_NONE);  // 元组建中临时根（items 路径）
   for (uint32_t i = 0; i < v->d->esize; i++) {
     if (v->d->entries[i].k == VAL_UNDEF) continue;
     Value elem;
@@ -619,12 +622,11 @@ Set* pyl_dictview_as_set(VM& vm, DictView* v) {
     } else {
       Value kv[2] = {v->d->entries[i].k, v->d->entries[i].v};
       elem = v_ptrv(pyl_new_tuple(vm, kv, 2));
-      vm.co->stack[pin] = elem;  // 元组建中临时根
+      eg.rebind(elem);
     }
     dict_set(vm, s->items, elem, VAL_NONE);
-    vm.co->stack[pin] = v_ptrv(s);
+    eg.rebind(VAL_NONE);
   }
-  gc_unpin(vm, pin);
   return s;
 }
 
@@ -2170,18 +2172,13 @@ bool pyl_contains(VM& vm, Value item, Value container) {
     }
   }
   // 回退：迭代逐个比较（迭代器与元素跨 pyl_eq/__eq__ 脚本调用，挂根防回收）
-  Value it = pyl_getiter(vm, container);
+  // L3 守卫化（余量迁移轮②）：IterGuard 双根（元素槽逐迭代刷新）
+  IterGuard ig(vm, container);
   Value out;
-  uint32_t pin_it = gc_pin(vm, it);
-  uint32_t pin_v = gc_pin(vm, VAL_NONE);
-  bool found = false;
-  while (pyl_iternext(vm, it, &out)) {
-    vm.co->stack[pin_v] = out;
-    if (pyl_eq(vm, out, item)) { found = true; break; }
+  while (ig.next(&out)) {
+    if (pyl_eq(vm, out, item)) return true;
   }
-  gc_unpin(vm, pin_v);
-  gc_unpin(vm, pin_it);
-  return found;
+  return false;
 }
 
 // ---------------- 迭代协议 ----------------

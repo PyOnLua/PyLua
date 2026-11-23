@@ -828,14 +828,18 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   // cmp_to_key 压测崩真因——奇数趟 src=titem/tkey 时值仅存于裸数组）。items 亦
   // 快照入 List：keyf/比较器中途变更列表时算法全程不触 l->items，写回前以尺寸
   // 哨兵检测（增删必改尺寸），CPython "list modified during sort" 同型
+  // 【2026-11-23 水位化】四 pin 句柄收编为单水位（余量迁移轮①）：分配前取
+  // frame、逐个 gc_pin 不留句柄，unpin_frame 一次清 [pf, top)——setjmp 异常
+  // 路径的手工摘除簿记整体退役（两路出口统一退水位）
+  uint32_t pf = gc_pin_frame(vm);
   List* snap = pyl_new_list(vm);
   List* keys_l = pyl_new_list(vm);
   List* ti = pyl_new_list(vm);
   List* tk = pyl_new_list(vm);
-  uint32_t pin_snap = gc_pin(vm, v_ptrv(snap));
-  uint32_t pin_keys = gc_pin(vm, v_ptrv(keys_l));
-  uint32_t pin_ti = gc_pin(vm, v_ptrv(ti));
-  uint32_t pin_tk = gc_pin(vm, v_ptrv(tk));
+  gc_pin(vm, v_ptrv(snap));
+  gc_pin(vm, v_ptrv(keys_l));
+  gc_pin(vm, v_ptrv(ti));
+  gc_pin(vm, v_ptrv(tk));
   for (uint32_t i = 0; i < sz; i++) {  // 占位即根：槽位全程 GC 可见，写值零屏障（List 恒 NEW）
     list_push(vm, snap, VAL_NONE);
     list_push(vm, keys_l, VAL_NONE);
@@ -848,7 +852,7 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Value* tkey = tk->items;
   memcpy(items, l->items, sz * sizeof(Value));  // 快照（此处无用户代码窗口）
   // key 函数/比较器可能抛异常（longjmp）：缓冲为 GC 托管 List（无需手清），
-  // 4 个 pin 槽须在重抛前撤销（防过度保活）
+  // 水位在重抛前退回（防过度保活）——setjmp 两路出口统一走下方 unpin_frame
   jmp_buf sort_jb;
   jmp_buf* volatile saved_recover = vm.recover;
   Value pending_exc = VAL_NONE;
@@ -890,10 +894,7 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     memcpy(l->items, src_i, sz * sizeof(Value));  // 写回（l->items 现取：全程未跨用户代码缓存）
     vm.recover = saved_recover;
   }
-  gc_unpin(vm, pin_tk);
-  gc_unpin(vm, pin_ti);
-  gc_unpin(vm, pin_keys);
-  gc_unpin(vm, pin_snap);
+  gc_unpin_frame(vm, pf);  // 正常/异常两路统一退水位（List 本体交 GC）
   if (pending_exc != VAL_NONE) pyl_throw(vm, pending_exc);
   return VAL_NONE;
 }
