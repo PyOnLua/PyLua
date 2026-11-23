@@ -344,6 +344,7 @@ static Bytes* win_encode(VM& vm, Str* s, uint32_t cp, Str* encName, ErrMode em) 
   // UTF-8 → UTF-16（str 恒合法，一次整转）
   int wn = MultiByteToWideChar(CP_UTF8, 0, s->data, (int)s->len, nullptr, 0);
   wchar_t* w = (wchar_t*)malloc(sizeof(wchar_t) * (wn ? wn : 1));
+  if (!w) pyl_error(vm, EXC_MEMORY, "out of memory (win path transcode)");  // 判空修复（2026-11-23）：直传写即空指针写
   MultiByteToWideChar(CP_UTF8, 0, s->data, (int)s->len, w, wn);
   StrBuf sb;
   sb.init();

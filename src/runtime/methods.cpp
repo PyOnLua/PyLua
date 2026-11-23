@@ -221,6 +221,7 @@ static int64_t arg_maxsplit(VM& vm, uint32_t args_base, int nargs, int which) {
 static void rsplit_by_sep(VM& vm, List* out, Str* s, Str* sep, int64_t maxsplit) {
   // 从右切：逆序收集，达上限后头部余段入列，最后整体反转
   List* rev = pyl_new_list(vm);
+  uint32_t prev = gc_pin(vm, v_ptrv(rev));  // 构造窗（2026-11-23）：rev 无根跨切片分配
   int64_t end = (int64_t)s->len;
   int64_t cuts = 0;
   while (true) {
@@ -241,6 +242,7 @@ static void rsplit_by_sep(VM& vm, List* out, Str* s, Str* sep, int64_t maxsplit)
     end = found;
     cuts++;
   }
+  gc_unpin(vm, prev);
   for (int64_t i = (int64_t)rev->size - 1; i >= 0; i--) list_push(vm, out, rev->items[i]);
 }
 static void rsplit_ws(VM& vm, List* out, Str* s, int64_t maxsplit) {
@@ -248,6 +250,7 @@ static void rsplit_ws(VM& vm, List* out, Str* s, int64_t maxsplit) {
                                   c == '\v' || c == '\f'; };
   // 从右取 token（逆序收集，最后反转）；达到上限后余段 = s[0..en) 整体
   List* toks = pyl_new_list(vm);
+  uint32_t ptok = gc_pin(vm, v_ptrv(toks));  // 构造窗（2026-11-23）：toks 无根跨切片分配
   int64_t i = (int64_t)s->len;
   int64_t cuts = 0;
   while (i > 0) {
@@ -262,31 +265,37 @@ static void rsplit_ws(VM& vm, List* out, Str* s, int64_t maxsplit) {
     list_push(vm, toks, v_ptrv(pyl_str_new(vm, s->data + i, (uint32_t)(en - i), false)));
     cuts++;
   }
+  gc_unpin(vm, ptok);
   for (int64_t k = (int64_t)toks->size - 1; k >= 0; k--) list_push(vm, out, toks->items[k]);
 }
 static Value m_str_split(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* s = as_str(vm, MSELF, "split");
   List* out = pyl_new_list(vm);
+  uint32_t pout = gc_pin(vm, v_ptrv(out));  // 构造窗（2026-11-23）：out 无根跨切片分配
   Str* sep = nullptr;
   if (MNARG(1) && MARG(1) != VAL_NONE) sep = as_str(vm, MARG(1), "split");
   int64_t maxsplit = arg_maxsplit(vm, args_base, nargs, 2);
   if (!sep || sep->len == 0) {
     if (sep && sep->len == 0) pyl_error(vm, EXC_VALUE, "empty separator");
     split_ws(vm, out, s, maxsplit);
+    gc_unpin(vm, pout);
     return v_ptrv(out);
   }
   split_by_sep(vm, out, s, sep, maxsplit);
+  gc_unpin(vm, pout);
   return v_ptrv(out);
 }
 static Value m_str_rsplit(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* s = as_str(vm, MSELF, "rsplit");
   List* out = pyl_new_list(vm);
+  uint32_t pout = gc_pin(vm, v_ptrv(out));  // 构造窗（2026-11-23）：同上
   Str* sep = nullptr;
   if (MNARG(1) && MARG(1) != VAL_NONE) sep = as_str(vm, MARG(1), "rsplit");
   int64_t maxsplit = arg_maxsplit(vm, args_base, nargs, 2);
-  if (!sep) { rsplit_ws(vm, out, s, maxsplit); return v_ptrv(out); }
+  if (!sep) { rsplit_ws(vm, out, s, maxsplit); gc_unpin(vm, pout); return v_ptrv(out); }
   if (sep->len == 0) pyl_error(vm, EXC_VALUE, "empty separator");
   rsplit_by_sep(vm, out, s, sep, maxsplit);
+  gc_unpin(vm, pout);
   return v_ptrv(out);
 }
 static Value m_str_join(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -311,6 +320,7 @@ static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* s = as_str(vm, MSELF, "splitlines");
   bool keep = MNARG(1) && pyl_truthy(vm, MARG(1));
   List* out = pyl_new_list(vm);
+  uint32_t pout = gc_pin(vm, v_ptrv(out));  // 构造窗（2026-11-23）：out 无根跨行串分配
   StrBuf sb;
   sb.init();
   SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
@@ -329,6 +339,7 @@ static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   if (sb.len) list_push(vm, out, v_ptrv(sb.finish(vm, false)));
   else sb.free_buf(vm);
+  gc_unpin(vm, pout);
   return v_ptrv(out);
 }
 static Value m_str_replace(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -415,11 +426,17 @@ static Value m_str_partition(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (sep->len == 0) pyl_error(vm, EXC_VALUE, "empty separator");
   for (uint32_t i = 0; i + sep->len <= s->len; i++) {
     if (memcmp(s->data + i, sep->data, sep->len) == 0) {
-      Value parts[3] = {
-        v_ptrv(pyl_str_new(vm, s->data, i, false)),
-        v_ptrv(pyl_str_new(vm, s->data + i, sep->len, false)),
-        v_ptrv(pyl_str_new(vm, s->data + i + sep->len, s->len - i - sep->len, false))};
-      return v_ptrv(pyl_new_tuple(vm, parts, 3));
+      // 构造窗（2026-11-23）：三 fresh 切片互为无根窗（后建者分配点可收先建者）
+      Str* p0 = pyl_str_new(vm, s->data, i, false);
+      uint32_t q0 = gc_pin(vm, v_ptrv(p0));
+      Str* p1 = pyl_str_new(vm, s->data + i, sep->len, false);
+      uint32_t q1 = gc_pin(vm, v_ptrv(p1));
+      Str* p2 = pyl_str_new(vm, s->data + i + sep->len, s->len - i - sep->len, false);
+      uint32_t q2 = gc_pin(vm, v_ptrv(p2));
+      Value parts[3] = {v_ptrv(p0), v_ptrv(p1), v_ptrv(p2)};
+      Value tv = v_ptrv(pyl_new_tuple(vm, parts, 3));
+      gc_unpin(vm, q2); gc_unpin(vm, q1); gc_unpin(vm, q0);
+      return tv;
     }
   }
   Value parts[3] = {v_ptrv(s), v_ptrv(pyl_str_new(vm, "", 0, false)),
@@ -433,11 +450,17 @@ static Value m_str_rpartition(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (sep->len == 0) pyl_error(vm, EXC_VALUE, "empty separator");
   for (int64_t i = (int64_t)s->len - (int64_t)sep->len; i >= 0; i--) {
     if (memcmp(s->data + i, sep->data, sep->len) == 0) {
-      Value parts[3] = {
-        v_ptrv(pyl_str_new(vm, s->data, (uint32_t)i, false)),
-        v_ptrv(pyl_str_new(vm, s->data + i, sep->len, false)),
-        v_ptrv(pyl_str_new(vm, s->data + i + sep->len, s->len - (uint32_t)i - sep->len, false))};
-      return v_ptrv(pyl_new_tuple(vm, parts, 3));
+      // 构造窗（2026-11-23）：三 fresh 切片互为无根窗——同 partition
+      Str* p0 = pyl_str_new(vm, s->data, (uint32_t)i, false);
+      uint32_t q0 = gc_pin(vm, v_ptrv(p0));
+      Str* p1 = pyl_str_new(vm, s->data + i, sep->len, false);
+      uint32_t q1 = gc_pin(vm, v_ptrv(p1));
+      Str* p2 = pyl_str_new(vm, s->data + i + sep->len, s->len - (uint32_t)i - sep->len, false);
+      uint32_t q2 = gc_pin(vm, v_ptrv(p2));
+      Value parts[3] = {v_ptrv(p0), v_ptrv(p1), v_ptrv(p2)};
+      Value tv = v_ptrv(pyl_new_tuple(vm, parts, 3));
+      gc_unpin(vm, q2); gc_unpin(vm, q1); gc_unpin(vm, q0);
+      return tv;
     }
   }
   Value parts[3] = {v_ptrv(pyl_str_new(vm, "", 0, false)),
@@ -742,7 +765,10 @@ static Value m_list_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static void list_make_room(VM& vm, List* l) {
   if (l->size == l->cap) {
     uint32_t nc = l->cap ? l->cap * 2 : 8;
-    l->items = (Value*)vm.alloc_fn(vm.alloc_ud, l->items, l->cap * sizeof(Value), nc * sizeof(Value));
+    // 纪律修复（2026-11-23）：裸 realloc 失败即覆写旧 items（泄漏不可恢复）+
+    // cap 已抬升 → 后续 nullptr 偏移写。改走 pyl_realloc_checked（失败→emergency
+    // →重试→MemoryError，旧块契约保全；list_push:112 同型）
+    l->items = (Value*)pyl_realloc_checked(vm, l->items, l->cap * sizeof(Value), nc * sizeof(Value));
     l->cap = nc;
   }
 }
@@ -983,8 +1009,15 @@ static Value m_dict_popitem(VM& vm, uint32_t args_base, int nargs, Dict*) {
   for (int64_t i = (int64_t)d->esize - 1; i >= 0; i--) {
     if (d->entries[i].k == VAL_UNDEF) continue;
     Value kv[2] = {d->entries[i].k, d->entries[i].v};
+    // 构造窗（2026-11-23）：dict_del 的 __eq__ 重入/emergency GC 可收已摘除、
+    // 未入 tuple 的 kv 局部——钉住跨 del+建 tuple
+    uint32_t pk = gc_pin(vm, kv[0]);
+    uint32_t pv = gc_pin(vm, kv[1]);
     dict_del(vm, d, d->entries[i].k);
-    return v_ptrv(pyl_new_tuple(vm, kv, 2));
+    Value tv = v_ptrv(pyl_new_tuple(vm, kv, 2));
+    gc_unpin(vm, pv);
+    gc_unpin(vm, pk);
+    return tv;
   }
   pyl_error(vm, EXC_KEY, "popitem(): dictionary is empty");
 }
@@ -1449,9 +1482,11 @@ static Value m_file_readlines(VM& vm, uint32_t args_base, int nargs, Dict*) {
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
   List* out = pyl_new_list(vm);
+  uint32_t pout = gc_pin(vm, v_ptrv(out));  // 构造窗（2026-11-23）：out 无根跨行串分配
   Value line;
   while ((line = file_readline_value(vm, f)) != VAL_UNDEF)
     list_push(vm, out, line);
+  gc_unpin(vm, pout);
   return v_ptrv(out);
 }
 static Value m_file_write(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -1467,7 +1502,10 @@ static Value m_file_write(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   Str* s = pyl_strvalue(vm, dv);
   if (f->enc) {  // v0.11 非 UTF-8 文本写：编码后落盘（utf-16/32 每次 write 均带 BOM——
+    // 构造窗（2026-11-23）：__str__ 产物 s 无根跨 encode 分配窗——钉住
+    uint32_t ps = gc_pin(vm, v_ptrv(s));
     Bytes* b = pyl_codec_encode(vm, s, f->enc, f->errs);  // 建议整文件单次 write，文档化差异）
+    gc_unpin(vm, ps);
     size_t w2 = fwrite(b->data, 1, b->len, fp);
     return pyl_int(vm, (int64_t)w2);
   }
@@ -1806,7 +1844,10 @@ void rt_register_methods(VM& vm) {
   reg_method(vm, PK_BYTEARRAY, "extend", m_ba_extend);
   // bytes.fromhex：类方法形态（挂类型 dict，非实例方法表）
   {
+    // B 级（2026-11-23 NTH 收口轮同型，本轮补齐）：构造窗挂根 + 先清字段
     Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
+    Rooted<Native*> rn(vm, n);
+    n->name = nullptr;
     n->name = pyl_str_c(vm, "fromhex");
     n->fn = m_bytes_fromhex;
     n->user = nullptr;

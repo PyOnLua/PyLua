@@ -459,7 +459,11 @@ static void gc_clear_dead_stack_slices(VM& vm) {
   // None 化——待独立法证轮）。启用前置=REBASE/raw-pointer 全族收口 + ④定位；
   // 届时放开此处调用（建议先限非执行链协程）
 }
-static void gc_trav_set(VM& vm, GCObject* o) { gc_mark_value(vm, v_ptrv(((Set*)o)->items)); }
+static void gc_trav_set(VM& vm, GCObject* o) {
+  // 判空化（2026-11-23，半建窗）：pyl_new_set 先清 items 再建内层 dict——
+  // 构造窗 emergency GC 会遍历到 items==nullptr 的半建 Set
+  if (((Set*)o)->items) gc_mark_value(vm, v_ptrv(((Set*)o)->items));
+}
 static void gc_trav_regex(VM& vm, GCObject* o) {
   gc_mark_value(vm, ((Regex*)o)->pattern);  // Value（str|bytes）
 }

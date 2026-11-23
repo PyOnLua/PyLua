@@ -498,11 +498,9 @@ static Value wk_ref(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (!v_is_ptr(target))
     pyl_error(vm, EXC_TYPE, "cannot create weak reference to '%s' object",
               pyl_type_name(vm, target));
-  WeakRef* w = (WeakRef*)gc_alloc(vm, T_WEAKREF, sizeof(WeakRef));
-  w->referent = target;
-  w->callback = VAL_NONE;
-  w->next = vm.weak_head;
-  vm.weak_head = w;
+  // 构造窗修复（2026-11-23）：weak_head 非根——原顺序先建 w 再解析 kw，
+  // "callback" 首驻留分配的 emergency GC 可收 w（514 写尸 / 返回悬垂）。
+  // 重排：全部可分配点（kw 键查找）移到 w 创建之前。
   Value cb = VAL_NONE;
   if (nargs >= 2 && !v_is_none(ARG(1))) cb = ARG(1);
   if (kw) {
@@ -510,6 +508,11 @@ static Value wk_ref(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "callback")), &k) && !v_is_none(k))
       cb = k;
   }
+  WeakRef* w = (WeakRef*)gc_alloc(vm, T_WEAKREF, sizeof(WeakRef));
+  w->referent = target;
+  w->callback = VAL_NONE;
+  w->next = vm.weak_head;
+  vm.weak_head = w;
   if (cb != VAL_NONE) {
     w->callback = cb;
     gc_barrier(vm, (GCObject*)w, cb);  // 防极端时序（建即 OLD 场景不存在，防御性）
@@ -738,8 +741,10 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs) 
   if (ho != INVALID_HANDLE_VALUE) {
     if (mode & 1) {
       Str* raw = readback(ho);  // v0.11：enc 非空按编码解码（如 Windows 控制台 cp936）
+      uint32_t pr = gc_pin(vm, v_ptrv(raw));  // 构造窗（2026-11-23）：raw 无根跨 decode 分配窗
       out = v_ptrv(enc ? pyl_codec_decode(vm, (const uint8_t*)raw->data, raw->len, enc, errs)
                        : raw);
+      gc_unpin(vm, pr);
       vm.co->stack[pin_o] = out;
     }
     CloseHandle(ho);
@@ -748,8 +753,10 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs) 
   if (he != INVALID_HANDLE_VALUE) {
     if (mode & 2) {
       Str* raw = readback(he);
+      uint32_t pr = gc_pin(vm, v_ptrv(raw));  // 构造窗（2026-11-23）：同上
       errv = v_ptrv(enc ? pyl_codec_decode(vm, (const uint8_t*)raw->data, raw->len, enc, errs)
                         : raw);
+      gc_unpin(vm, pr);
       vm.co->stack[pin_e] = errv;
     }
     CloseHandle(he);
@@ -820,8 +827,10 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs) 
   if (fo >= 0) {
     if (mode & 1) {
       Str* raw = readfd(fo);  // v0.11：enc 非空按编码解码
+      uint32_t pr = gc_pin(vm, v_ptrv(raw));  // 构造窗（2026-11-23）：raw 无根跨 decode 分配窗
       out = v_ptrv(enc ? pyl_codec_decode(vm, (const uint8_t*)raw->data, raw->len, enc, errs)
                        : raw);
+      gc_unpin(vm, pr);
       vm.co->stack[pin_o] = out;
     }
     close(fo);
@@ -830,8 +839,10 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs) 
   if (fe >= 0) {
     if (mode & 2) {
       Str* raw = readfd(fe);
+      uint32_t pr = gc_pin(vm, v_ptrv(raw));  // 构造窗（2026-11-23）：同上
       errv = v_ptrv(enc ? pyl_codec_decode(vm, (const uint8_t*)raw->data, raw->len, enc, errs)
                         : raw);
+      gc_unpin(vm, pr);
       vm.co->stack[pin_e] = errv;
     }
     close(fe);
@@ -1075,18 +1086,21 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
         pyl_error(vm, EXC_VALUE, "Circular reference detected");
       }
       if (o->tt == T_LIST) ctx.active.insert(o);
-      Value* items;
-      uint32_t n;
-      if (o->tt == T_LIST) {
-        items = ((List*)o)->items;
-        n = ((List*)o)->size;
-      } else {
-        items = ((Tuple*)o)->items;
-        n = ((Tuple*)o)->len;
-      }
       out = yyjson_mut_arr(doc);
-      for (uint32_t k = 0; k < n; k++)
-        yyjson_mut_arr_add_val(out, json_to_yy(vm, doc, items[k], depth + 1, ctx));
+      // UAF 修复（2026-11-23）：list 的 items/size 不得缓存跨轮——递归内
+      // __json__/default=/键 __str__ 是用户代码，对同一 list append 触发
+      // realloc 即释放旧 items（确定性 UAF，无需 GC）。tuple 内联柔性数组
+      // 不可变，直读安全。（与下方 T_DICT 分支每轮重读 entries 同型）
+      if (o->tt == T_LIST) {
+        for (uint32_t k = 0; k < ((List*)o)->size; k++) {
+          Value e = ((List*)o)->items[k];
+          yyjson_mut_arr_add_val(out, json_to_yy(vm, doc, e, depth + 1, ctx));
+        }
+      } else {
+        Tuple* tp = (Tuple*)o;
+        for (uint32_t k = 0; k < tp->len; k++)
+          yyjson_mut_arr_add_val(out, json_to_yy(vm, doc, tp->items[k], depth + 1, ctx));
+      }
       if (o->tt == T_LIST) ctx.active.erase(o);
       break;
     }
@@ -1211,7 +1225,20 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   yyjson_alc alc = yy_alc_of(vm);
   yyjson_mut_doc* doc = yyjson_mut_doc_new(&alc);
   uint32_t pin = gc_pin(vm, ARG(0));
+  // longjmp 清理（2026-11-23，serial.cpp:500-511 范式移植）：json_to_yy 内多处
+  // noreturn pyl_error（深度/循环引用/不可序列化/__json__ 自返回）会跳过
+  // yyjson_mut_doc_free → mut 树（VM 记账 C 内存）整体泄漏——先释放再重抛
+  jmp_buf dp_jb;
+  jmp_buf* volatile dp_saved = vm.recover;
+  if (setjmp(dp_jb)) {
+    vm.recover = dp_saved;
+    gc_unpin(vm, pin);
+    yyjson_mut_doc_free(doc);
+    pyl_throw(vm, vm.err);
+  }
+  vm.recover = &dp_jb;
   yyjson_mut_val* root = json_to_yy(vm, doc, ARG(0), 0, ctx);
+  vm.recover = dp_saved;
   gc_unpin(vm, pin);
   yyjson_mut_doc_set_root(doc, root);
   size_t len = 0;
@@ -1252,7 +1279,20 @@ static Value js_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
   yyjson_doc* doc = yyjson_read_opts(s->data, s->len, YYJSON_READ_BIGNUM_AS_RAW, &alc, &err);
   if (!doc) pyl_error(vm, EXC_VALUE, "json: %s at position %u", err.msg, (unsigned)err.pos);
   uint32_t pin = gc_pin(vm, v_ptrv(s));  // 零拷贝串引用输入缓冲，doc 存活期保活
+  // longjmp 清理（2026-11-23，serial.cpp:500-511 范式移植）：json_from_yy 内
+  // noreturn pyl_error（深度/非法数/非法值）会跳过 yyjson_doc_free → doc 泄漏
+  jmp_buf ld_jb;
+  jmp_buf* volatile ld_saved = vm.recover;
+  if (setjmp(ld_jb)) {
+    vm.recover = ld_saved;
+    gc_unpin(vm, pin);
+    if (dec_pin != UINT32_MAX) gc_unpin(vm, dec_pin);
+    yyjson_doc_free(doc);
+    pyl_throw(vm, vm.err);
+  }
+  vm.recover = &ld_jb;
   Value r = json_from_yy(vm, yyjson_doc_get_root(doc), 0);
+  vm.recover = ld_saved;
   gc_unpin(vm, pin);
   if (dec_pin != UINT32_MAX) gc_unpin(vm, dec_pin);
   yyjson_doc_free(doc);

@@ -133,6 +133,10 @@ static Value zn_stat(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!arc)
     pyl_error(vm, EXC_VALUE, "zip: '%s' is not a readable zip archive", p->data);
   List* out = pyl_new_list(vm);
+  // 构造窗（2026-11-23）：out/条目名 Str/内层 tuple 均未挂根——循环内多个分配
+  // 点交错的 emergency GC 可回收（NTH 纪律；row 入列前临时根与 rn_findall 同型）
+  uint32_t pout = gc_pin(vm, v_ptrv(out));
+  uint32_t prow = gc_pin(vm, VAL_NONE);
   mz_uint n = mz_zip_reader_get_num_files(arc);
   for (mz_uint i = 0; i < n; i++) {
     mz_zip_archive_file_stat st;
@@ -150,16 +154,26 @@ static Value zn_stat(VM& vm, uint32_t args_base, int nargs, Dict*) {
     Value dt[6] = { pyl_int(vm, lt->tm_year + 1900), pyl_int(vm, lt->tm_mon + 1),
                     pyl_int(vm, lt->tm_mday),      pyl_int(vm, lt->tm_hour),
                     pyl_int(vm, lt->tm_min),       pyl_int(vm, lt->tm_sec) };
+    Value fn = v_ptrv(pyl_str_new(vm, st.m_filename, (uint32_t)strlen(st.m_filename), false));
+    uint32_t pfn = gc_pin(vm, fn);
+    Value dtv = v_ptrv(pyl_new_tuple(vm, dt, 6));
+    uint32_t pdt = gc_pin(vm, dtv);
     Value items[6] = {
-        v_ptrv(pyl_str_new(vm, st.m_filename, (uint32_t)strlen(st.m_filename), false)),
+        fn,
         pyl_int(vm, (int64_t)st.m_method),
         pyl_int(vm, (int64_t)st.m_crc32),
         pyl_int(vm, (int64_t)st.m_comp_size),
         pyl_int(vm, (int64_t)st.m_uncomp_size),
-        v_ptrv(pyl_new_tuple(vm, dt, 6)),
+        dtv,
     };
-    list_push(vm, out, v_ptrv(pyl_new_tuple(vm, items, 6)));
+    Value row = v_ptrv(pyl_new_tuple(vm, items, 6));
+    gc_unpin(vm, pdt);
+    gc_unpin(vm, pfn);
+    vm.co->stack[prow] = row;  // push 前临时根（list_push 只钉容器不钉值）
+    list_push(vm, out, row);
   }
+  gc_unpin(vm, prow);
+  gc_unpin(vm, pout);
   return v_ptrv(out);
 }
 
@@ -324,16 +338,20 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
            (unsigned)mz_crc32(0, (const mz_uint8*)key.data(), (mz_uint)key.size()));
   const char* slash = strrchr(entry, '/');
   const char* base_name = slash ? slash + 1 : entry;
-  if (!*base_name)
+  if (!*base_name) {
+    free(data);  // 泄漏修复（2026-11-23）：错误路径先释放（对齐 357/361 形态）
     pyl_error(vm, EXC_IMPORT, "zip: invalid entry name '%s'", entry);
+  }
 
   std::error_code ec;
   fs::path dir = fs::path(base) / sub;
   fs::path dest = dir / base_name;
   if (!fs::exists(dest, ec)) {
     fs::create_directories(dir, ec);
-    if (ec)
+    if (ec) {
+      free(data);  // 泄漏修复（2026-11-23）：同上
       pyl_error(vm, EXC_IMPORT, "zip: cannot create cache dir '%s'", dir.string().c_str());
+    }
     fs::path tmpf = dest;
     tmpf += ".tmp" + std::to_string((unsigned)ZIP_GETPID());
     {

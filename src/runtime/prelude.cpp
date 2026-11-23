@@ -106,7 +106,10 @@ static Proto* probe_stdlib_file(VM& vm, const char* stem,
         }
       } else {  // .plc 字节码：module_name 重锚（pyluac 恒盖 "__main__"）
         p = pyl_deserialize_buf(vm, (const uint8_t*)buf, len, ent.c_str());
-        if (p) p->module_name = pyl_str_c(vm, modname);
+        if (p) {
+          PinGuard pq(vm, v_ptrv(p));  // L3：OOM 构造窗（2026-11-23，import.cpp 468 同型）
+          p->module_name = pyl_str_c(vm, modname);
+        }
       }
       free(buf);
       if (p) return p;
@@ -126,6 +129,7 @@ static Proto* resolve_std_proto(VM& vm, const char* stem,
   if (kind == 2) {
     Proto* q = pyl_deserialize_buf(vm, eplc, eplen, chunk);
     if (q) {
+      PinGuard pq(vm, v_ptrv(q));  // L3：OOM 构造窗（2026-11-23，import.cpp 468 同型）
       q->module_name = pyl_str_c(vm, modname);
       return q;
     }
@@ -303,7 +307,10 @@ void rt_run_script_modules(VM& vm) {
     if (dict_get(vm, vm.modules, v_ptrv(pyl_str_c(vm, "functools")), &mv) &&
         v_is_ptr(mv) && v_ptr(mv)->tt == T_MODULE) {
       Module* fm = (Module*)v_ptr(mv);
+      // B 级（2026-11-23 NTH 收口轮同型，本轮补齐）：构造窗挂根 + 先清字段
       Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
+      Rooted<Native*> rn(vm, n);
+      n->name = nullptr;
       n->name = pyl_str_c(vm, "reduce");
       n->fn = n_reduce;
       n->user = nullptr;
