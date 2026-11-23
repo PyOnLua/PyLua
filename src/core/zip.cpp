@@ -257,6 +257,8 @@ static Value zn_close(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 static void z_reg_native(VM& vm, const char* name, NativeFn fn) {
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
+  Rooted<Native*> rn(vm, n);  // B 级（2026-11-23 NTH 存量案）：name 赋值窗（mod_fn 同型漏网位）
+  n->name = nullptr;  // 先清：半建窗 emergency traverse 安全
   n->name = pyl_str_c(vm, name);
   n->fn = fn;
   n->user = nullptr;
