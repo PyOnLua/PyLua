@@ -1124,6 +1124,7 @@ static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs >= 4 && !v_as_int64(vm, ARG(3), &count)) count = 0;
   StrBuf sb;
   sb.init();
+  pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
   uint32_t last = 0, done = 0;
   uint32_t pin_s = gc_pin(vm, subj);
   uint32_t pin_m = gc_pin(vm, VAL_NONE);
@@ -1162,9 +1163,12 @@ static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (sv.is_b) {  // bytes 模式：缓冲直转 bytes
     Bytes* b = pyl_new_bytes(vm, sb.p, sb.len);
     sb.free_buf(vm);
+    pyl_sb_unregister(vm, &sb);  // bytes 分支提前 return——先摘登记防死栈帧滞留活动链
     return v_ptrv(b);
   }
-  return v_ptrv(sb.finish(vm, false));
+  Value _sb_r = v_ptrv(sb.finish(vm, false));
+  pyl_sb_unregister(vm, &sb);
+  return _sb_r;
 }
 static Value rn_split(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Regex* re = re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, 2));
@@ -1208,6 +1212,7 @@ static Value rn_escape(VM& vm, uint32_t args_base, int nargs, Dict*) {
   SubjV sv = subj_view(vm, ARG(0), "escape");
   StrBuf sb;
   sb.init();
+  pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
   for (uint32_t i = 0; i < sv.n; i++) {
     unsigned char c = (unsigned char)sv.p[i];
     if (isalnum(c) || c == '_' || (!sv.is_b && c >= 0x80)) sb.putc1(vm, (char)c);
@@ -1216,9 +1221,12 @@ static Value rn_escape(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (sv.is_b) {
     Bytes* b = pyl_new_bytes(vm, sb.p, sb.len);
     sb.free_buf(vm);
+    pyl_sb_unregister(vm, &sb);  // bytes 分支提前 return——先摘登记
     return v_ptrv(b);
   }
-  return v_ptrv(sb.finish(vm, false));
+  Value _sb_r = v_ptrv(sb.finish(vm, false));
+  pyl_sb_unregister(vm, &sb);
+  return _sb_r;
 }
 
 // ---- Pattern 方法（MSELF = Regex；ARG(0)=self 与模块级 pattern 形位对齐）----

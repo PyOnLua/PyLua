@@ -746,10 +746,13 @@ static Str* base_prefixed(VM& vm, Str* digits, const char* pfx) {
   bool neg = digits->len > 0 && digits->data[0] == '-';
   StrBuf sb;
   sb.init();
+  pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
   if (neg) sb.putc1(vm, '-');
   sb.put(vm, pfx, 2);
   sb.put(vm, digits->data + (neg ? 1 : 0), digits->len - (neg ? 1 : 0));
-  return sb.finish(vm, false);
+  Str* _sb_r = sb.finish(vm, false);
+  pyl_sb_unregister(vm, &sb);
+  return _sb_r;
 }
 static Value n_base_conv(VM& vm, Value v, int base, const char* pfx) {
   int64_t i;
@@ -907,9 +910,12 @@ static Value n_input(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   StrBuf sb;
   sb.init();
+  pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
   int c;
   while ((c = fgetc(stdin)) != EOF && c != '\n') sb.putc1(vm, (char)c);
-  return v_ptrv(sb.finish(vm, false));
+  Value _sb_r = v_ptrv(sb.finish(vm, false));
+  pyl_sb_unregister(vm, &sb);
+  return _sb_r;
 }
 
 // __exc_match__(cls_or_tuple, exc)：except 子句匹配
@@ -1468,6 +1474,7 @@ static Value n_ascii(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* r = pyl_repr(vm, ARG(0));
   StrBuf sb;
   sb.init();
+  pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
   uint32_t i = 0;
   while (i < r->len) {
     uint32_t adv;
@@ -1483,7 +1490,9 @@ static Value n_ascii(VM& vm, uint32_t args_base, int nargs, Dict*) {
     }
     i += adv;
   }
-  return v_ptrv(sb.finish(vm, false));
+  Value _sb_r = v_ptrv(sb.finish(vm, false));
+  pyl_sb_unregister(vm, &sb);
+  return _sb_r;
 }
 
 // assert_(v[, msg])——Lua assert 函数语义（Python 生态口径）。assert 是关键字、

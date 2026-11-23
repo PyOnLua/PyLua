@@ -534,7 +534,8 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
       (op == OP_BOR || op == OP_BAND || op == OP_SUB || op == OP_BXOR)) {
     Set* x = (Set*)v_ptr(a), * y = (Set*)v_ptr(b);
     Set* out = pyl_new_set(vm, x->frozen != 0);
-    Value vo;
+    uint32_t po = gc_pin(vm, v_ptrv(out));  // 构造窗挂根（2026-11-23）：dict_set 实例键
+    Value vo;                                // __hash__/__eq__ 重入可触发 GC，out 仅存 C 局部即被收
     switch (op) {
       case OP_BOR:
         for (uint32_t i = 0; i < x->items->esize; i++)
@@ -566,6 +567,7 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
         break;
       default: break;
     }
+    gc_unpin(vm, po);
     return v_ptrv(out);
   }
   // dict | dict 合并（3.9）：新 dict 右键覆盖左（{**a, **b} 同型；|= 原位已有）
@@ -1353,7 +1355,12 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs) {
         Dict* d = pyl_new_dict(vm);
         uint32_t pin = gc_pin(vm, v_ptrv(d));
         Value it = pyl_getiter(vm, a0), kv;
+        // 构造窗双 pin（2026-11-23）：fresh T_ITER 与当前元素仅存 C 局部——
+        // dict_set 实例键 __hash__/__eq__ 重入可触发 GC 即被收（stress+poison 实证）
+        uint32_t pit = gc_pin(vm, it);
+        uint32_t pkv = gc_pin(vm, VAL_NONE);
         while (pyl_iternext(vm, it, &kv)) {
+          vm.co->stack[pkv] = kv;
           if (!(v_is_ptr(kv) && (v_ptr(kv)->tt == T_TUPLE || v_ptr(kv)->tt == T_LIST) &&
                 ((v_ptr(kv)->tt == T_TUPLE) ? ((Tuple*)v_ptr(kv))->len : ((List*)v_ptr(kv))->size) == 2))
             pyl_error(vm, EXC_TYPE, "dict() expects a dict or an iterable of (k, v) pairs");
@@ -1361,6 +1368,8 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs) {
           Value v2 = v_ptr(kv)->tt == T_TUPLE ? ((Tuple*)v_ptr(kv))->items[1] : ((List*)v_ptr(kv))->items[1];
           dict_set(vm, d, k2, v2);
         }
+        gc_unpin(vm, pkv);
+        gc_unpin(vm, pit);
         gc_unpin(vm, pin);
         return v_ptrv(d);
       }
@@ -1380,7 +1389,15 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs) {
       if (nargs > 0) {  // 构造期直接写键表（绕过 frozen 写保护）
         uint32_t pin = gc_pin(vm, v_ptrv(s));
         Value it = pyl_getiter(vm, a0), out;
-        while (pyl_iternext(vm, it, &out)) dict_set(vm, s->items, out, VAL_NONE);
+        // 构造窗双 pin（2026-11-23）：同 PK_DICT——fresh T_ITER/元素跨 dict_set 重入须挂根
+        uint32_t pit = gc_pin(vm, it);
+        uint32_t po = gc_pin(vm, VAL_NONE);
+        while (pyl_iternext(vm, it, &out)) {
+          vm.co->stack[po] = out;
+          dict_set(vm, s->items, out, VAL_NONE);
+        }
+        gc_unpin(vm, po);
+        gc_unpin(vm, pit);
         gc_unpin(vm, pin);
       }
       return v_ptrv(s);
@@ -1431,8 +1448,12 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw) {
       Function* fn = (Function*)o;
       if (fn->p->flags & PF_GENERATOR) {  // 生成器：创建即挂起，不执行
         List* la = pyl_new_list(vm);
+        // OOM 构造窗（2026-11-23）：push 扩容/pyl_new_coroutine 分配的 emergency GC
+        // 可收未挂根 la（→ gen_args 悬挂）。co_roots 即刻挂 g——la 是唯一缺口
+        uint32_t pla = gc_pin(vm, v_ptrv(la));
         for (uint32_t i = 0; i < nargs; i++) list_push(vm, la, co->stack[func_idx + 1 + i]);
         Coroutine* g = pyl_new_coroutine(vm, f, la);
+        gc_unpin(vm, pla);
         if (kw) {  // v0.11 修 async kw 静默丢弃：kw 暂驻协程栈 [1+n]（栈即根，
           // 首帧 bind_args 消费——曾整体丢掉致 await a2(1, y=2) 的 y 落默认参）
           stack_grow(vm, g, la->size + 3);
@@ -1946,8 +1967,14 @@ enter_loop:;
     VM_CASE(NEWLIST) {
       List* l = pyl_new_list(vm);
       uint32_t n = i_b(inst);
-      for (uint32_t i = 0; i < n; i++) list_push(vm, l, R(i_a(inst) + 1 + i));
-      R(i_a(inst)) = v_ptrv(l);
+      if (n) {  // OOM 构造窗（2026-11-23）：push 扩容失败→emergency GC 可收未挂根新表；
+        uint32_t pin = gc_pin(vm, v_ptrv(l));  // pin 可搬栈——循环/写回经恒稳 ci（B 轨同型）
+        for (uint32_t i = 0; i < n; i++) list_push(vm, l, ci->base[i_a(inst) + 1 + i]);
+        gc_unpin(vm, pin);
+        ci->base[i_a(inst)] = v_ptrv(l);
+      } else {  // n=0 热路径：零 pin 零 ci 重取
+        R(i_a(inst)) = v_ptrv(l);
+      }
       gc_check(vm);
       VM_BREAK();
     }
@@ -1962,9 +1989,19 @@ enter_loop:;
     VM_CASE(NEWDICT) {
       Dict* d = pyl_new_dict(vm);
       uint32_t n = i_b(inst);
-      for (uint32_t i = 0; i < n; i++)
-        dict_set(vm, d, R(i_a(inst) + 1 + i * 2), R(i_a(inst) + 2 + i * 2));
-      R(i_a(inst)) = v_ptrv(d);
+      if (n) {  // 加固（2026-11-23）：源码恒产 n=0+DICT_INSERT 单发（寄存器有根）——
+        // 本循环形态仅 crafted .plc 可达；dict_set 实例键重入下 d 与操作数均须护
+        uint32_t pin = gc_pin(vm, v_ptrv(d));
+        for (uint32_t i = 0; i < n; i++) {  // B 轨：操作数经恒稳 ci 重取（重入可搬栈）
+          Value k = ci->base[i_a(inst) + 1 + i * 2];
+          Value v = ci->base[i_a(inst) + 2 + i * 2];
+          dict_set(vm, d, k, v);
+        }
+        gc_unpin(vm, pin);
+        ci->base[i_a(inst)] = v_ptrv(d);
+      } else {
+        R(i_a(inst)) = v_ptrv(d);
+      }
       gc_check(vm);
       VM_BREAK();
     }
@@ -1998,12 +2035,16 @@ enter_loop:;
       fn->kw_defaults = nullptr;
       fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));
       Function* parent = (Function*)v_ptr(*ci->func);
+      // OOM 构造窗（2026-11-23）：find_open_upval 的 gc_alloc 失败→emergency GC 可收
+      // 未挂根半建 fn；pin 可搬栈——base+idx 经恒稳 ci 重取、写回经 ci（B 轨同型）
+      uint32_t pin = gc_pin(vm, v_ptrv(fn));
       for (uint32_t i = 0; i < child->nupvals; i++) {
         UpvalDesc* d = &child->upvals[i];
-        if (d->instack) fn->upvals[i] = find_open_upval(vm, base + d->idx);
+        if (d->instack) fn->upvals[i] = find_open_upval(vm, ci->base + d->idx);
         else fn->upvals[i] = parent->upvals[d->idx];
       }
-      R(i_a(inst)) = v_ptrv(fn);
+      gc_unpin(vm, pin);
+      ci->base[i_a(inst)] = v_ptrv(fn);
       gc_check(vm);
       VM_BREAK();
     }
@@ -2697,48 +2738,72 @@ Value pyl_make_module_fn(VM& vm, Proto* p, Dict* env) {
   fn->defaults = nullptr;
   fn->kw_defaults = nullptr;
   fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));
+  // OOM 构造窗（2026-11-23）：upvalue 分配的 emergency GC 可收未挂根半建 fn
+  uint32_t pin = gc_pin(vm, v_ptrv(fn));
   Upvalue* u = (Upvalue*)gc_alloc(vm, T_UPVAL, sizeof(Upvalue));
   u->closed = v_ptrv(env);
   u->slot = &u->closed;
   u->next_open = nullptr;
   fn->upvals[0] = u;
+  gc_unpin(vm, pin);
   return v_ptrv(fn);
 }
 
 Value pyl_call_string(VM& vm, const char* src, uint32_t len, const char* chunkname) {
   Proto* p = pyl_compile(vm, src, len, chunkname, "__main__");
   if (!p) pyl_error(vm, EXC_VALUE, "compilation failed: %s", chunkname ? chunkname : "<string>");
-  Dict* env = pyl_new_dict(vm);
+  uint32_t pp = gc_pin(vm, v_ptrv(p));  // OOM 构造窗（2026-11-23）：compile_roots 已撤，
+  Dict* env = pyl_new_dict(vm);          // env/闭包分配点之前 p 仅存 C 局部
+  uint32_t pe = gc_pin(vm, v_ptrv(env));
   dict_set(vm, env, v_ptrv(pyl_str_c(vm, "__name__")), v_ptrv(pyl_str_c(vm, "__main__")));
-  return pyl_call(vm, pyl_make_module_fn(vm, p, env), nullptr, 0);
+  Value r = pyl_call(vm, pyl_make_module_fn(vm, p, env), nullptr, 0);
+  gc_unpin(vm, pe);
+  gc_unpin(vm, pp);
+  return r;
 }
 
 // 执行已编译 Proto（.plc 加载路径；env 为 NULL 时新建模块环境）
 int pyl_run_proto(VM& vm, Proto* p, Dict* env) {
+  uint32_t pp = gc_pin(vm, v_ptrv(p));  // OOM 构造窗（2026-11-23）：同 pyl_call_string
+  uint32_t pe = 0;
   if (!env) {
     env = pyl_new_dict(vm);
+    pe = gc_pin(vm, v_ptrv(env));
     dict_set(vm, env, v_ptrv(pyl_str_c(vm, "__name__")), v_ptrv(pyl_str_c(vm, "__main__")));
   }
-  return pyl_run_function(vm, pyl_make_module_fn(vm, p, env));
+  int rc = pyl_run_function(vm, pyl_make_module_fn(vm, p, env));
+  if (pe) gc_unpin(vm, pe);
+  gc_unpin(vm, pp);
+  return rc;
 }
 
 // 受保护的顶层运行（traceback + 退出码）；env 版供 REPL 持久化全局
 int pyl_run_source_env(VM& vm, const char* src, uint32_t len, const char* chunkname, Dict* env) {
   Proto* p = pyl_compile(vm, src, len, chunkname, "__main__");
   if (!p) return 2;
+  uint32_t pp = gc_pin(vm, v_ptrv(p));  // OOM 构造窗（2026-11-23）：同上（env 为调用方持有）
+  uint32_t pe = gc_pin(vm, v_ptrv(env));
   Value have;
   if (!dict_get(vm, env, v_ptrv(pyl_str_c(vm, "__name__")), &have))
     dict_set(vm, env, v_ptrv(pyl_str_c(vm, "__name__")), v_ptrv(pyl_str_c(vm, "__main__")));
-  return pyl_run_function(vm, pyl_make_module_fn(vm, p, env));
+  int rc = pyl_run_function(vm, pyl_make_module_fn(vm, p, env));
+  gc_unpin(vm, pe);
+  gc_unpin(vm, pp);
+  return rc;
 }
 
 // 受保护的顶层运行（traceback + 退出码）；返回 0 成功
 int pyl_run_source(VM& vm, const char* src, uint32_t len, const char* chunkname) {
   Proto* p = pyl_compile(vm, src, len, chunkname, "__main__");
   if (!p) return 2;
+  uint32_t pp = gc_pin(vm, v_ptrv(p));  // OOM 构造窗（2026-11-23）：同上
   Dict* env = pyl_new_dict(vm);
+  uint32_t pe = gc_pin(vm, v_ptrv(env));
   dict_set(vm, env, v_ptrv(pyl_str_c(vm, "__name__")), v_ptrv(pyl_str_c(vm, "__main__")));
-  return pyl_run_function(vm, pyl_make_module_fn(vm, p, env));
+  int rc = pyl_run_function(vm, pyl_make_module_fn(vm, p, env));
+  gc_unpin(vm, pe);
+  gc_unpin(vm, pp);
+  return rc;
 }
 
 }  // namespace pyl

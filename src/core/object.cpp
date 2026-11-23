@@ -1579,11 +1579,13 @@ static Value slice_container(VM& vm, Value obj, Slice* sl) {
     }
     StrBuf sb;
     sb.init();
+    pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM 窗可抛——longjmp 出口兜底
     for (int64_t i = lo; (st > 0) ? i < hi : i > hi; i += st) {
       if (i < 0 || i >= (int64_t)cplen) break;
       sb.put(vm, offs[i], advs[i]);
     }
     Value r = v_ptrv(sb.finish(vm, false));
+    pyl_sb_unregister(vm, &sb);
     vm.alloc_fn(vm.alloc_ud, offs, cnt * sizeof(const char*), 0);
     vm.alloc_fn(vm.alloc_ud, advs, cnt * sizeof(uint32_t), 0);
     return r;

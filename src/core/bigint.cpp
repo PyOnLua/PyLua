@@ -438,6 +438,7 @@ Str* bi_to_str(VM& vm, BigInt* b) {
   int w = snprintf(tmp, sizeof(tmp), "%u", b->limbs[b->len - 1]);
   StrBuf sb;
   sb.init();
+  pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
   if (b->neg) sb.putc1(vm, '-');
   sb.put(vm, tmp, (uint32_t)w);
   for (uint32_t i = b->len - 1; i-- > 0;) {
@@ -445,7 +446,9 @@ Str* bi_to_str(VM& vm, BigInt* b) {
     snprintf(limb, sizeof(limb), "%09u", b->limbs[i]);
     sb.put(vm, limb, 9);
   }
-  return sb.finish(vm, false);
+  Str* _sb_r = sb.finish(vm, false);
+  pyl_sb_unregister(vm, &sb);
+  return _sb_r;
 }
 
 double bi_to_double(VM& vm, BigInt* b) {
@@ -809,9 +812,12 @@ Str* bi_to_base_str(VM& vm, BigInt* b, int base) {  // base 16/8/2（%x/%o 与 h
   }
   StrBuf sb;
   sb.init();
+  pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
   if (b->neg) sb.putc1(vm, '-');
   sb.put(vm, out.data(), (uint32_t)out.size());
-  return sb.finish(vm, false);
+  Str* _sb_r = sb.finish(vm, false);
+  pyl_sb_unregister(vm, &sb);
+  return _sb_r;
 }
 
 }  // namespace pyl
