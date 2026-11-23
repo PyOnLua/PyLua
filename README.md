@@ -94,7 +94,7 @@ print(sum(g))                                # 14
 | `src/vm/` | 调度循环、调用协议、协程、异常表 |
 | `src/compiler/` | lexer / parser / codegen |
 | `src/runtime/` | 内置函数、方法表、prelude 装载机制、native 标准库、import |
-| `stdlib/` | **脚本标准库源头（v0.15，每模块一个 .pyl + _prelude.pyl）**——构建拷入 build/Lib 随可执行发现；内嵌为可选构建（tools/embed_stdlib.py） |
+| `stdlib/` | **脚本标准库源头（v0.15，每模块一个 .pyl + _prelude.pyl）**——构建拷入 build/Lib 随可执行发现；内嵌须显式 `./build.sh <mode> embed`（tools/embed_stdlib.py） |
 | `tests/suite/` | 一致性测试（期望输出由 CPython 生成） |
 | `benchmarks/` | 基准脚本 |
 | `docs/` | 技术方案、编码规范、语言规范、已知问题 |
