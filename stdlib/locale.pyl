@@ -1,0 +1,8 @@
+# locale — 系统区域编码（v0.13）
+# getpreferredencoding()：系统首选编码名（str）。进程级缓存——系统值进程内不变，
+# 首调计算后命中缓存（重复调用零成本）。Windows 报 "cp936" 形态（GetACP）；
+# POSIX 报 nl_langinfo(CODESET) 结果（如 "UTF-8"；空值兜底 "UTF-8"）。
+# 边界编码契约（本仓不变量）：pyl str 内部恒 UTF-8（sys.getdefaultencoding() ==
+# 'utf-8'）；文件名/环境变量等系统边界按本函数结果与 UTF-8 互转（native os 族与
+# open() 已按此实现，转换归口 codec.cpp）。
+from __locale import getpreferredencoding

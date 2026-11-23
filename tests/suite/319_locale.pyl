@@ -1,0 +1,14 @@
+# 319: locale.getpreferredencoding（v0.13）——进程级缓存 + 跨平台形态断言
+import locale
+import os
+pe = locale.getpreferredencoding()
+pe2 = locale.getpreferredencoding(False)
+print('type str:', isinstance(pe, str))
+print('cached:', pe == pe2)
+ok = False
+if os.name == 'nt':
+    ok = pe.startswith('cp') and pe[2:].isdigit()
+else:
+    up = pe.upper()
+    ok = up.find('UTF') >= 0 or up.find('ASCII') >= 0 or up.find('ANSI') >= 0
+print('shape ok:', bool(ok))

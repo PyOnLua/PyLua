@@ -1,0 +1,11 @@
+mkdir+isdir: True
+readback: 内容abc中文
+isfile: True
+getsize: 15
+stat size: 15
+listdir: ['文件名.txt']
+rename: ['改名后.txt']
+cwd: ._w321_中文目录
+abspath has cn: True
+walk files: ['改名后.txt']
+cleanup: True

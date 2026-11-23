@@ -29,10 +29,11 @@ class ImportError(Exception):
     pass
 class IndexError(Exception):
     pass
-class IOError(Exception):
+class OSError(Exception):
     pass
-class OSError(IOError):
-    pass
+# v0.13 台账⑤：IOError=OSError 别名（CPython 3 语义；此前层级是反的
+# OSError(IOError)——except OSError 接不住 native EXC_IO 抛点）
+IOError = OSError
 class KeyError(Exception):
     pass
 class LookupError(Exception):

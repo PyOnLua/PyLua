@@ -613,6 +613,24 @@ Str*       pyl_codec_decode(VM& vm, const uint8_t* p, uint32_t n,
 // 内置表探针（强制走 codec_tables.inc，绕过平台 API——单测/诊断锁兜底路径）
 bool       pyl_codec_tbl_dec(Str* enc, const uint8_t* p, uint32_t* uni);
 bool       pyl_codec_tbl_enc(Str* enc, uint32_t uni, uint8_t out[4], int* out_len);
+// ---------------- 进程边界转码（v0.13 台账③④；codec.cpp）----------------
+// 系统边界（文件名/环境变量等）↔ pyl str(UTF-8) 唯一通道，内部处理恒 UTF-8：
+//   Windows 走宽字符 API（UTF-16 中转）；POSIX 按 preferred 编码字节级转码。
+// 纯 C 缓冲签名（无 VM/GC 依赖）：结果 malloc、调用方 free
+const char* pyl_preferred_encoding();  // 进程级缓存（Win=GetACP"cp%d" / POSIX=nl_langinfo）
+#ifdef _WIN32
+wchar_t* pyl_u8_to_wide(const char* s, uint32_t n);   // UTF-8 → NUL 结尾宽串（尽力 U+FFFD）
+char*    pyl_wide_to_u8(const wchar_t* w, uint32_t wn); // 宽串 → NUL 结尾 UTF-8
+char*    pyl_acp_to_u8(const char* s);                // ACP 字节 → NUL 结尾 UTF-8（CLI -c 同型）
+#else
+bool  pyl_boundary_is_utf8();  // preferred 为 UTF-8/ascii 族 → 边界字节直通零拷贝
+char* pyl_boundary_to_u8(const char* s, size_t n);    // preferred → UTF-8（EILSEQ→U+FFFD 尽力）
+char* pyl_boundary_from_u8(const char* s, size_t n);  // UTF-8 → preferred（EILSEQ→'?' 尽力）
+#endif
+// ---------------- native 方法 doc 旁表（v0.13 台账轮；object.cpp）----------------
+// 静态 C 常量表（零 GC 足迹，不动 struct Native 布局/traverse）；键 "主.名" 带主
+// 消歧（如 str.count/list.count/bytes.count），裸名回退。T_BOUND 经 self 判主。
+const char* pyl_native_doc(const char* owner, const char* name);
 ByteArray* pyl_new_bytearray(VM& vm, const void* p, uint32_t n);
 void    bytearray_reserve(VM& vm, ByteArray* b, uint32_t need);
 void    bytearray_push(VM& vm, ByteArray* b, uint8_t c);
@@ -689,7 +707,7 @@ const char* pyl_type_name(VM& vm, Value v);                // 临时缓冲，立
 Value pyl_call(VM& vm, Value f, Value* args, uint32_t nargs);      // 通用调用（native/脚本）
 Value pyl_call_kw(VM& vm, Value f, Value* args, uint32_t nargs, Dict* kw);
 Value pyl_make_module_fn(VM& vm, Proto* p, Dict* env);  // 模块顶层闭包：proto 包 0 号 upvalue=env 的零参函数（eval/exec/REPL 同型）
-uint32_t pyl_utf8_get(const uint8_t* p, uint32_t* adv);  // 快解码码点（str 内部恒合法 UTF-8；codec.cpp）
+uint32_t pyl_utf8_get(const uint8_t* p, uint32_t avail, uint32_t* adv);  // 快解码码点（容错：截断/非法→adv=1+U+FFFD；codec.cpp）
 Value pyl_type_of(VM& vm, Value v);        // type(x) 单参逻辑（prim_type_call PK_TYPE 复用；2026-11-23 type 改类对象暴露）
 Value pyl_create_class_call(VM& vm, uint32_t args_base, int nargs);  // type(name, bases, dict) 三参建类（__create_class__ 同体）
 [[noreturn]] void pyl_throw(VM& vm, Value exc);

@@ -190,7 +190,7 @@ void rt_run_prelude(VM& vm) {
     {EXC_VALUE, "ValueError"}, {EXC_NAME, "NameError"}, {EXC_ATTRIBUTE, "AttributeError"},
     {EXC_KEY, "KeyError"}, {EXC_INDEX, "IndexError"}, {EXC_ZERODIV, "ZeroDivisionError"},
     {EXC_OVERFLOW, "OverflowError"}, {EXC_ARITH, "ArithmeticError"}, {EXC_STOPITER, "StopIteration"},
-    {EXC_RUNTIME, "RuntimeError"}, {EXC_ASSERT, "AssertionError"}, {EXC_IO, "IOError"},
+    {EXC_RUNTIME, "RuntimeError"}, {EXC_ASSERT, "AssertionError"}, {EXC_IO, "OSError"},  // v0.13 台账⑤：IOError=OSError 别名（prelude），EXC_IO 抛点归 OSError
     {EXC_IMPORT, "ImportError"}, {EXC_LOOKUP, "LookupError"},
     {EXC_UNICODE_ENC, "UnicodeEncodeError"}, {EXC_UNICODE_DEC, "UnicodeDecodeError"},
     {EXC_MEMORY, "MemoryError"},

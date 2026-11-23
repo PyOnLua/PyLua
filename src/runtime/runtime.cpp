@@ -1510,7 +1510,7 @@ static Value n_ascii(VM& vm, uint32_t args_base, int nargs, Dict*) {
   uint32_t i = 0;
   while (i < r->len) {
     uint32_t adv;
-    uint32_t cp = pyl_utf8_get((const uint8_t*)r->data + i, &adv);
+    uint32_t cp = pyl_utf8_get((const uint8_t*)r->data + i, r->len - i, &adv);
     if (cp < 0x80) {
       sb.putc1(vm, r->data[i]);
     } else if (cp < 0x100) {
@@ -1740,23 +1740,53 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       pyl_error(vm, EXC_TYPE, "opener is not supported");
   }
   FILE* fp;
+#ifdef _WIN32
+  // v0.13 台账④：宽通道（窄 fopen 按 ACP 误读 UTF-8 路径 → 中文文件名打不开）
+  std::wstring wpath;
+  if (wchar_t* wt = pyl_u8_to_wide(path->data, path->len)) {
+    wpath.assign(wt, wcslen(wt));
+    free(wt);
+  } else {
+    wpath.assign(path->data, path->data + path->len);  // 防御回退（仅 OOM/超长场景）
+  }
+  wchar_t wmode[8] = L"";
+  for (size_t i = 0; i < strlen(mode_c) && i < 7; i++) wmode[i] = (wchar_t)mode_c[i];
+  if (strchr(mode_c, 'x')) {  // v0.12 'x'：O_CREAT|O_EXCL 原子独占（msvcrt 对 "wbx"
+    // 位置敏感不可靠）→ _wopen + _wfdopen；存在 → IOError（CPython FileExistsError 族）
+    bool xplus = strchr(mode_c, '+') != nullptr;
+    bool xbin = strchr(mode_c, 'b') != nullptr;
+    int ofl = _O_CREAT | _O_EXCL | (xplus ? _O_RDWR : _O_WRONLY) |
+              (xbin ? _O_BINARY : _O_TEXT);
+    int fd = _wopen(wpath.c_str(), ofl, _S_IREAD | _S_IWRITE);
+    if (fd < 0)
+      pyl_error(vm, EXC_IO, "cannot open '%s' (mode '%s'): file exists", path->data, mode_c);
+    fp = _wfdopen(fd, xbin ? (xplus ? L"w+b" : L"wb") : (xplus ? L"w+" : L"w"));
+    if (!fp) {
+      _close(fd);  // 句柄泄漏修复（2026-11-23）：fdopen 失败须先收 fd 再抛
+      pyl_error(vm, EXC_IO, "cannot open '%s' (mode '%s')", path->data, mode_c);
+    }
+  } else {
+    fp = _wfopen(wpath.c_str(), wmode);
+  }
+#else
   if (strchr(mode_c, 'x')) {  // v0.12 'x'：O_CREAT|O_EXCL 原子独占（msvcrt 对 "wbx"
     // 位置敏感不可靠）→ _open + fdopen；存在 → IOError（CPython FileExistsError 族）
     bool xplus = strchr(mode_c, '+') != nullptr;
     bool xbin = strchr(mode_c, 'b') != nullptr;
     int ofl = _O_CREAT | _O_EXCL | (xplus ? _O_RDWR : _O_WRONLY) |
               (xbin ? _O_BINARY : _O_TEXT);
-    int fd = _open(path->data, ofl, _S_IREAD | _S_IWRITE);
+    int fd = open(path->data, ofl, _S_IREAD | _S_IWRITE);
     if (fd < 0)
       pyl_error(vm, EXC_IO, "cannot open '%s' (mode '%s'): file exists", path->data, mode_c);
-    fp = _fdopen(fd, xbin ? (xplus ? "w+b" : "wb") : (xplus ? "w+" : "w"));
+    fp = fdopen(fd, xbin ? (xplus ? "w+b" : "wb") : (xplus ? "w+" : "w"));
     if (!fp) {
-      _close(fd);  // 句柄泄漏修复（2026-11-23）：fdopen 失败须先收 fd 再抛
+      close(fd);  // 句柄泄漏修复（2026-11-23）：fdopen 失败须先收 fd 再抛
       pyl_error(vm, EXC_IO, "cannot open '%s' (mode '%s')", path->data, mode_c);
     }
   } else {
     fp = fopen(path->data, mode_c);
   }
+#endif
   if (!fp)
     pyl_error(vm, EXC_IO, "cannot open '%s' (mode '%s')", path->data, mode_c);
   bool writable = strchr(mode_c, 'w') != nullptr || strchr(mode_c, 'a') != nullptr ||

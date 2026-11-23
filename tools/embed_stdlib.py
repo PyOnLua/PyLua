@@ -37,7 +37,7 @@ EAGER = [                                             # bootstrap 急载序（�
 ]
 # 懒载名单（2026-11-23 起 >1 项）：bootstrap 不加载，首次 import 自然探测；embed
 # 构建下经 pyl_import_embedded 回退（threads 另有 natives 注入特判挂点）
-LAZY = ["threads", "ctypes"]                          # 懒加载（首次 import 时）
+LAZY = ["threads", "ctypes", "locale", "setuptools"]      # 懒加载（首次 import 时）
 ALL_NAMES = [PRELUDE] + EAGER + LAZY
 
 # 旧 prelude.cpp 常量名 → stdlib 文件名

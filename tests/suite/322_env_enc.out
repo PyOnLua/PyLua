@@ -1,0 +1,4 @@
+environ all utf8: True
+getenv PATH sync: True
+getenv missing: None
+pe is str: True

@@ -1508,6 +1508,21 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       }
       pyl_error(vm, EXC_ATTRIBUTE, "'property' object has no attribute '%s'", name->data);
     }
+    if (o->tt == T_NATIVE || o->tt == T_BOUND) {
+      // v0.13 台账轮：__doc__ 静态旁表（'x'.find.__doc__ / help）；T_BOUND 借 self
+      // 判主优先带主键（str.count/list.count/bytes.count 消歧），未命中维持原语义
+      if (str_eq(name, pyl_str_c(vm, "__doc__"))) {
+        Value fn = o->tt == T_NATIVE ? obj : ((Bound*)o)->func;
+        Value slf = o->tt == T_NATIVE ? VAL_UNDEF : ((Bound*)o)->self;
+        if (v_is_ptr(fn) && v_ptr(fn)->tt == T_NATIVE) {
+          Str* fname = ((Native*)v_ptr(fn))->name;
+          const char* owner = nullptr;
+          if (slf != VAL_UNDEF && !v_is_none(slf)) owner = pyl_type_name(vm, slf);
+          if (const char* d = pyl_native_doc(owner, fname ? fname->data : ""))
+            return v_ptrv(pyl_str_c(vm, d));
+        }
+      }
+    }
   }
   // 原生类型方法表
   PrimKind k = prim_kind(vm, obj);
@@ -1517,6 +1532,76 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
   }
   pyl_error(vm, EXC_ATTRIBUTE, "'%s' object has no attribute '%s'",
             pyl_type_name(vm, obj), name->data);
+}
+
+// ---- v0.13 台账轮：native 方法 doc 旁表（裁定：静态 doc 表 + getattr 分支）----
+// 单位语义与编码契约的脚本面说明（'x'.find.__doc__ / help('x'.find)）；doc 为进程级
+// C 字符串常量——零 GC 足迹，不动 struct Native 布局与 traverse。键 "主.名" 带主
+// 消歧；T_BOUND 借 self 判主优先命中带主键，T_NATIVE（类位裸取/模块函数）回退裸名。
+static const struct NativeDocEntry { const char* key; const char* doc; } NATIVE_DOCS[] = {
+  {"str.find",
+   "S.find(sub[, start[, end]]) -> int\n"
+   "返回 sub 首次出现的码点下标——与 len(s)/s[i]/s[a:b] 同单位（v0.13 起统一码点，\n"
+   "此前返回字节偏移）。start/end 为码点单位、切片钳位语义（负值 +len(s)）。\n"
+   "未找到返回 -1；查抛版本见 index()。"},
+  {"str.rfind",
+   "S.rfind(sub[, start[, end]]) -> int\n"
+   "返回 sub 最后出现的码点下标（v0.13 起统一码点单位）；start/end 同 find 的\n"
+   "钳位语义。未找到返回 -1。"},
+  {"str.index",
+   "S.index(sub[, start[, end]]) -> int\n"
+   "同 find 但未找到抛 ValueError（码点下标，v0.13 起统一）。"},
+  {"str.rindex",
+   "S.rindex(sub[, start[, end]]) -> int\n"
+   "同 rfind 但未找到抛 ValueError（码点下标，v0.13 起统一）。"},
+  {"str.count",
+   "S.count(sub[, start[, end]]) -> int\n"
+   "窗 [start:end)（码点单位钳位）内 sub 的非重叠出现次数；空 sub 返回窗内\n"
+   "码点数+1（v0.13 起随 len(s) 码点口径）。"},
+  {"str.startswith",
+   "S.startswith(prefix[, start[, end]]) -> bool\n"
+   "窗 [start:end)（码点单位）内判断前缀；prefix 可为 str 或 str 元组（任一命中）。"},
+  {"str.endswith",
+   "S.endswith(suffix[, start[, end]]) -> bool\n"
+   "窗 [start:end)（码点单位）内判断后缀；suffix 可为 str 或 str 元组（任一命中）。"},
+  {"bytes.find",
+   "B.find(sub[, start[, end]]) -> int\n"
+   "返回 sub 首次出现的字节偏移（bytes 恒字节单位，与 len(B)/B[i] 同口径；\n"
+   "v0.13 补齐）。sub 可为 bytes-like 或 0..255 整数（单字节）。未找到返回 -1。"},
+  {"bytes.rfind",
+   "B.rfind(sub[, start[, end]]) -> int\n"
+   "返回 sub 最后出现的字节偏移（v0.13 补齐）；start/end 字节单位钳位。未找到 -1。"},
+  {"bytes.index",
+   "B.index(sub[, start[, end]]) -> int\n"
+   "同 bytes.find 但未找到抛 ValueError（v0.13 补齐）。"},
+  {"bytes.rindex",
+   "B.rindex(sub[, start[, end]]) -> int\n"
+   "同 bytes.rfind 但未找到抛 ValueError（v0.13 补齐）。"},
+  {"bytes.count",
+   "B.count(sub[, start[, end]]) -> int\n"
+   "窗（字节单位）内非重叠计数；空 sub 返回窗内字节数+1（v0.13 补齐）。"},
+  {"getenv",
+   "os.getenv(name) -> str | None\n"
+   "取进程环境变量（实时读，未设置返回 None）。返回值经系统首选编码\n"
+   "（locale.getpreferredencoding()，如中文 Windows 的 cp936）转码为 UTF-8 str——\n"
+   "v0.13 起生效；此前 CRT 的 ACP 字节被原样当 UTF-8 返回（中文 Windows 缺陷）。"},
+  {"getpreferredencoding",
+   "locale.getpreferredencoding() -> str\n"
+   "系统首选编码名（进程级缓存，系统值进程内不变）：Windows 报 GetACP 的\n"
+   "\"cp936\" 形态，POSIX 报 nl_langinfo(CODESET)（空值兜底 \"UTF-8\"）。\n"
+   "本仓边界编码契约：文件名/环境变量按该编码与内部 UTF-8 互转（归口 codec）。"},
+};
+const char* pyl_native_doc(const char* owner, const char* name) {
+  if (owner && *owner && name && *name) {
+    char buf[64];
+    snprintf(buf, sizeof buf, "%s.%s", owner, name);
+    for (auto& d : NATIVE_DOCS)
+      if (strcmp(d.key, buf) == 0) return d.doc;
+  }
+  if (name)
+    for (auto& d : NATIVE_DOCS)
+      if (strcmp(d.key, name) == 0) return d.doc;
+  return nullptr;
 }
 
 void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
