@@ -898,4 +898,77 @@ inline void gc_unpin(VM& vm, uint32_t slot) {
   if (co->stack_top == slot + 1) co->stack_top = slot;
 }
 
+// ============ 构造窗守卫（2026-11-23 防再发计划 L1）============
+// 纪律条文：native/宿主层持有 fresh GC 对象（新建容器/迭代器/调用产物）跨
+// 重入调用点（pyl_hash/pyl_eq/pyl_strvalue/pyl_call 族/dict_set…——可跑用户
+// __hash__/__eq__/__str__/__next__）必须用守卫或 pin 挂根；免挂须行内注释
+// `// nopin: 理由`（trav_check.py R5/R6 执法）。
+//
+// 使用域限定：仅 native 层与宿主嵌入层（含 precall/prim_type_call 等被调度
+// 循环调用的独立函数）。🔴调度循环（pylV_execute OP 体）内禁用——铁律
+// （本文件头注）：longjmp 路径上存在本应析构的自动对象=标准级 UB（函数级），
+// 且循环在同函数内捕获异常续跑=半状态被继续执行；OP 体维持 B 轨 dst 重载 +
+// 手工 pin 纪律。
+//
+// 异常路径语义（刻意利用既有契约，非 RAII 全语义）：longjmp 跳过析构 →
+// pin 槽残留自愈（上注 gc_pin 契约：仅一帧多保留，保守安全；pyl_call_kw
+// 边界 stack_shrink_top 清窗）；SbGuard 残留由恢复点 pyl_sb_cleanup 按
+// owner（登记时 vm.recover）定向消费。守卫只许持有"可残留资源"（pin 槽/
+// 登记项）——裸 malloc 数组等不可残留资源仍走手工配对纪律。
+//
+// 错配防护：全部禁拷贝——拷贝=两个析构对同一 slot unpin（陈旧槽位复用类
+// 错配）。漏 unpin 方向（含 longjmp 残留）=良性自愈；错 unpin 方向被
+// "slot 句柄不出作用域"从结构上排除。
+struct PinGuard {
+  VM& vm; uint32_t slot;
+  PinGuard(VM& vm_, Value v) : vm(vm_), slot(gc_pin(vm_, v)) {}
+  ~PinGuard() { gc_unpin(vm, slot); }
+  PinGuard(const PinGuard&) = delete;
+  PinGuard& operator=(const PinGuard&) = delete;
+  void rebind(Value v) { vm.co->stack[slot] = v; }  // 换值不换槽（元素刷新形态）
+};
+// fresh 容器/对象临时根：T 为 GCObject 派生类型指针（List*/Dict*/Set*/…）
+template <typename T>
+struct Rooted {
+  VM& vm; T obj; uint32_t slot;
+  Rooted(VM& vm_, T o) : vm(vm_), obj(o), slot(gc_pin(vm_, v_ptrv(o))) {}
+  ~Rooted() { gc_unpin(vm, slot); }
+  Rooted(const Rooted&) = delete;
+  Rooted& operator=(const Rooted&) = delete;
+  operator T() const { return obj; }
+  T operator->() const { return obj; }
+  void rebind(T o2) { obj = o2; vm.co->stack[slot] = v_ptrv(o2); }  // 换持（旧值交 GC）
+};
+// 迭代器+当前元素双根（元素 pin 咽喉点化后保留为纵深防御）：next() 命中即
+// 刷新元素槽；rebind() 供 strvalue 等产物顶替元素（产物跨 put 扩容窗）
+struct IterGuard {
+  VM& vm; Value it; uint32_t pit, pelem;
+  IterGuard(VM& vm_, Value src)
+      : vm(vm_), it(pyl_getiter(vm_, src)),
+        pit(gc_pin(vm_, it)), pelem(gc_pin(vm_, VAL_NONE)) {}
+  ~IterGuard() { gc_unpin(vm, pelem); gc_unpin(vm, pit); }
+  IterGuard(const IterGuard&) = delete;
+  IterGuard& operator=(const IterGuard&) = delete;
+  bool next(Value* out) {
+    if (!pyl_iternext(vm, it, out)) return false;
+    vm.co->stack[pelem] = *out;
+    return true;
+  }
+  void rebind(Value v) { vm.co->stack[pelem] = v; }
+};
+// StrBuf 登记守卫：根治"多路径出口漏摘登记"（死栈帧滞留活动链 → 后续
+// cleanup 对其 free_buf = SEGV）。早退/bytes 分支 return 前无需手工摘除。
+struct SbGuard {
+  VM& vm; StrBuf* sb;
+  SbGuard(VM& vm_, StrBuf& s) : vm(vm_), sb(&s) { pyl_sb_register(vm_, sb); }
+  ~SbGuard() { pyl_sb_unregister(vm, sb); }
+  SbGuard(const SbGuard&) = delete;
+  SbGuard& operator=(const SbGuard&) = delete;
+};
+// pin 帧水位（零新机制——pin 即栈槽，水位即 stack_top）：批量 pin 一次性
+// 回收，LIFO 配对；gc_pin_frame 之后的一切 pin（含不留句柄式/守卫）由
+// unpin_frame 清 [frame, top) 统一回收。异常路径残留同自愈契约。
+inline uint32_t gc_pin_frame(VM& vm) { return vm.co->stack_top; }
+inline void gc_unpin_frame(VM& vm, uint32_t frame) { stack_shrink_top(vm.co, frame); }
+
 }  // namespace pyl

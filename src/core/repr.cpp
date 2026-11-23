@@ -16,7 +16,7 @@ static Str* str_escape(VM& vm, Str* s) {
   if (has_sq && !has_dq) q = '"';
   StrBuf sb;
   sb.init();
-  pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM 窗可抛——longjmp 出口兜底
+  SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
   sb.putc1(vm, q);
   for (uint32_t i = 0; i < s->len; i++) {
     unsigned char c = (unsigned char)s->data[i];
@@ -32,9 +32,7 @@ static Str* str_escape(VM& vm, Str* s) {
     }
   }
   sb.putc1(vm, q);
-  Str* r = sb.finish(vm, false);
-  pyl_sb_unregister(vm, &sb);
-  return r;
+  return sb.finish(vm, false);
 }
 
 // bytes repr：b'..'（可打印 ASCII 直书；非打印/非 ASCII → \xHH；CPython 风格）
@@ -48,7 +46,7 @@ static Str* bytes_escape(VM& vm, const uint8_t* p, uint32_t n) {
   if (has_sq && !has_dq) q = '"';
   StrBuf sb;
   sb.init();
-  pyl_sb_register(vm, &sb);  // P2（2026-11-23）：同 str_escape
+  SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
   sb.put(vm, "b", 1);
   sb.putc1(vm, q);
   for (uint32_t i = 0; i < n; i++) {
@@ -65,9 +63,7 @@ static Str* bytes_escape(VM& vm, const uint8_t* p, uint32_t n) {
     }
   }
   sb.putc1(vm, q);
-  Str* r = sb.finish(vm, false);
-  pyl_sb_unregister(vm, &sb);
-  return r;
+  return sb.finish(vm, false);
 }
 
 static Str* repr_impl(VM& vm, Value v, int depth) {
@@ -90,19 +86,17 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       Str* inner = bytes_escape(vm, ((ByteArray*)o)->data, ((ByteArray*)o)->size);
       StrBuf sb;
       sb.init();
-      pyl_sb_register(vm, &sb);  // P2（2026-11-23）
+      SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
       sb.put(vm, "bytearray(", 10);
       sb.put(vm, inner->data, inner->len);
       sb.putc1(vm, ')');
-      Str* r = sb.finish(vm, false);
-      pyl_sb_unregister(vm, &sb);
-      return r;
+      return sb.finish(vm, false);
     }
     case T_LIST: {
       List* l = (List*)o;
       StrBuf sb;
       sb.init();
-      pyl_sb_register(vm, &sb);  // P2（2026-11-23）：元素 repr_impl 可跑用户 __repr__ 抛异常
+      SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
       sb.putc1(vm, '[');
       for (uint32_t i = 0; i < l->size; i++) {
         if (i) sb.put(vm, ", ", 2);
@@ -110,15 +104,13 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
         sb.put(vm, s->data, s->len);
       }
       sb.putc1(vm, ']');
-      Str* r = sb.finish(vm, false);
-      pyl_sb_unregister(vm, &sb);
-      return r;
+      return sb.finish(vm, false);
     }
     case T_TUPLE: {
       Tuple* t = (Tuple*)o;
       StrBuf sb;
       sb.init();
-      pyl_sb_register(vm, &sb);  // P2（2026-11-23）：同 T_LIST
+      SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
       sb.putc1(vm, '(');
       for (uint32_t i = 0; i < t->len; i++) {
         if (i) sb.put(vm, ", ", 2);
@@ -127,15 +119,13 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       }
       if (t->len == 1) sb.putc1(vm, ',');
       sb.putc1(vm, ')');
-      Str* r = sb.finish(vm, false);
-      pyl_sb_unregister(vm, &sb);
-      return r;
+      return sb.finish(vm, false);
     }
     case T_DICT: {
       Dict* d = (Dict*)o;
       StrBuf sb;
       sb.init();
-      pyl_sb_register(vm, &sb);  // P2（2026-11-23）：同 T_LIST
+      SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
       sb.putc1(vm, '{');
       bool first = true;
       for (uint32_t i = 0; i < d->esize; i++) {
@@ -149,9 +139,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
         sb.put(vm, val->data, val->len);
       }
       sb.putc1(vm, '}');
-      Str* r = sb.finish(vm, false);
-      pyl_sb_unregister(vm, &sb);
-      return r;
+      return sb.finish(vm, false);
     }
     case T_DICTVIEW: {  // dict_keys([...]) / dict_values([...]) / dict_items([...])（CPython 同形）
       DictView* v = (DictView*)o;
@@ -159,7 +147,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       const char* head = v->kind == 0 ? "dict_keys([" : v->kind == 1 ? "dict_values([" : "dict_items([";
       StrBuf sb;
       sb.init();
-      pyl_sb_register(vm, &sb);  // P2（2026-11-23）：元素 repr 可跑用户代码
+      SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
       sb.put(vm, head, (uint32_t)strlen(head));
       bool first = true;
       for (uint32_t i = 0; i < d->esize; i++) {
@@ -178,9 +166,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
         sb.put(vm, es->data, es->len);
       }
       sb.put(vm, "])", 2);
-      Str* r = sb.finish(vm, false);
-      pyl_sb_unregister(vm, &sb);
-      return r;
+      return sb.finish(vm, false);
     }
     case T_RANGE: {
       Range* r = (Range*)o;
@@ -249,7 +235,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
         return pyl_str_new(vm, frozen ? "frozenset()" : "set()", frozen ? 11 : 5, false);
       StrBuf sb;
       sb.init();
-      pyl_sb_register(vm, &sb);  // P2（2026-11-23）：元素 repr 可跑用户代码
+      SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
       if (frozen) sb.put(vm, "frozenset(", 10);
       sb.putc1(vm, '{');
       bool first = true;
@@ -262,19 +248,15 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       }
       sb.putc1(vm, '}');
       if (frozen) sb.putc1(vm, ')');
-      Str* r = sb.finish(vm, false);
-      pyl_sb_unregister(vm, &sb);
-      return r;
+      return sb.finish(vm, false);
     }
     case T_INSTANCE: {
       Instance* in = (Instance*)o;
       Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__repr__"));
       if (f != VAL_UNDEF) {
         Value r = pyl_call(vm, f, &v, 1);
-        uint32_t pin = gc_pin(vm, r);  // 挂根（2026-11-23）：r 仅存 C 局部——strvalue 内
-        Str* s = pyl_strvalue(vm, r);  // __str__ 重入可触发 GC（__repr__ 返回实例形态）
-        gc_unpin(vm, pin);
-        return s;
+        PinGuard rp(vm, r);  // L3：r 仅存 C 局部——strvalue 的 __str__ 重入可触发 GC
+        return pyl_strvalue(vm, r);  //（__repr__ 返回实例形态）
       }
       return pyl_str_fmt(vm, "<%s object at %p>", pyl_type_name(vm, v), (void*)o);
     }
@@ -292,14 +274,9 @@ Str* pyl_strvalue(VM& vm, Value v) {
     if (f == VAL_UNDEF) f = type_find_attr(vm, in->type, pyl_str_c(vm, "__repr__"));
     if (f != VAL_UNDEF) {
       Value r = pyl_call(vm, f, &v, 1);
-      uint32_t pin = gc_pin(vm, r);  // 挂根（2026-11-23）：递归 strvalue 的 __str__ 重入可 GC
-      if (v_is_ptr(r) && v_ptr(r)->tt == T_STR) {
-        gc_unpin(vm, pin);
-        return (Str*)v_ptr(r);
-      }
-      Str* s = pyl_strvalue(vm, r);
-      gc_unpin(vm, pin);
-      return s;
+      PinGuard rp(vm, r);  // L3：递归 strvalue 的 __str__ 重入可 GC
+      if (v_is_ptr(r) && v_ptr(r)->tt == T_STR) return (Str*)v_ptr(r);
+      return pyl_strvalue(vm, r);
     }
   }
   return repr_impl(vm, v, 0);

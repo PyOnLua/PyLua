@@ -127,11 +127,9 @@ static void thread_body(std::string mod, std::string qual, std::string args_ser,
       Value out;
       int rc = pyl_pcall(*vm, th_main, argv, 4, &out);
       for (int i = 3; i >= 0; i--) gc_unpin(*vm, pin[i]);
-      // 挂根（2026-11-23）：out（结果或异常实例）仅存 C 局部——strvalue 的 __str__
-      // 重入可触发 GC 后 s->data 即读已释放内存
-      uint32_t pout = gc_pin(*vm, out);
+      // L3：out（结果或异常实例）仅存 C 局部——strvalue 的 __str__ 重入可触发 GC
+      PinGuard pout(*vm, out);
       Str* s = pyl_strvalue(*vm, out);
-      gc_unpin(*vm, pout);
       if (s) payload.assign(s->data, s->len);
       ok = (rc == 0);
     }

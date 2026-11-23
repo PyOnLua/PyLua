@@ -233,13 +233,17 @@ static void pack_args(VM& vm, uint32_t ab, std::tuple<Args...>& tup,
 template <typename... Args>
 struct PinnedCallArgs {
   static constexpr size_t N = sizeof...(Args);
+  VM& vm_;  // 析构自动 unpin（2026-11-23 L1：早退路径免手工配对；longjmp 残留按契约自愈）
   Value vals[N + 1];
   uint32_t pins[N ? N : 1];
   explicit PinnedCallArgs(VM& vm, Args... args)
-      : pins{gc_pin(vm, Conv<Args>::to(vm, args))...} {
+      : vm_(vm), pins{gc_pin(vm, Conv<Args>::to(vm, args))...} {
     for (size_t i = 0; i < N; i++) vals[i] = vm.co->stack[pins[i]];
     vals[N] = VAL_NONE;
   }
+  ~PinnedCallArgs() { unpin(vm_); }
+  PinnedCallArgs(const PinnedCallArgs&) = delete;
+  PinnedCallArgs& operator=(const PinnedCallArgs&) = delete;
   void unpin(VM& vm) {
     for (size_t i = 0; i < N; i++) gc_unpin(vm, pins[i]);
   }
@@ -417,11 +421,9 @@ class Engine {
   VM& raw() { return *vm_; }
   Dict* env() {
     if (!env_) {
-      Dict* d = pyl_new_dict(*vm_);
-      uint32_t pin = gc_pin(*vm_, v_ptrv(d));  // OOM 构造窗（2026-11-23）：入 env_ 前的分配点
+      Rooted<Dict*> d(*vm_, pyl_new_dict(*vm_));  // L3：入 env_ 前的分配点构造窗挂根
       dict_set(*vm_, d, v_ptrv(pyl_str_c(*vm_, "__name__")),
                v_ptrv(pyl_str_c(*vm_, "__main__")));
-      gc_unpin(*vm_, pin);
       env_ = d;
     }
     return env_;
@@ -477,7 +479,6 @@ class Engine {
     if (f == VAL_NONE) pyl_error(*vm_, EXC_NAME, "function '%s.%s' not found", module, fn);
     PinnedCallArgs<Args...> pa(*vm_, args...);
     Value r = pyl_call(*vm_, f, pa.vals, (uint32_t)sizeof...(Args));
-    pa.unpin(*vm_);
     return Conv<Ret>::from(*vm_, r);
   }
 
@@ -497,7 +498,6 @@ class Engine {
     PinnedCallArgs<Args...> pa(*vm_, args...);
     Value r;
     bool ok = pyl_pcall(*vm_, f, pa.vals, (uint32_t)sizeof...(Args), &r) == 0;
-    pa.unpin(*vm_);
     if (!ok) {
       Str* msg = pyl_strvalue(*vm_, r);
       last_error_ = std::string(pyl_type_name(*vm_, r)) + ": " + (msg ? msg->data : "");
@@ -526,7 +526,6 @@ class Engine {
       pyl_error(*vm_, EXC_NAME, "function '%s.%s' not found", module, fn);
     PinnedCallArgs<Args...> pa(*vm_, args...);
     Value coro = pyl_call(*vm_, f, pa.vals, (uint32_t)sizeof...(Args));
-    pa.unpin(*vm_);
     if (!v_is_ptr(coro) || v_ptr(coro)->tt != T_COROUTINE)
       pyl_error(*vm_, EXC_TYPE, "'%s.%s' is not an async function", module, fn);
     uint32_t pin = gc_pin(*vm_, coro);  // 协程挂临时根：跨 asyncio.run 调用点防 GC
@@ -554,7 +553,6 @@ class Engine {
     PinnedCallArgs<Args...> pa(*vm_, args...);
     Value coro;
     bool got = pyl_pcall(*vm_, f, pa.vals, (uint32_t)sizeof...(Args), &coro) == 0;
-    pa.unpin(*vm_);
     if (!got) {
       Str* msg = pyl_strvalue(*vm_, coro);
       last_error_ = std::string(pyl_type_name(*vm_, coro)) + ": " +
@@ -618,11 +616,10 @@ class Engine {
       Value args[3] = {v_ptrv(pyl_str_c(*e.vm_, name)),
                        v_ptrv(pyl_new_tuple(*e.vm_, nullptr, 0)),
                        v_ptrv(pyl_new_dict(*e.vm_))};
-      // OOM 构造窗（2026-11-23）：tuple/dict 到 pyl_call 压参入栈前仅存 C 局部
-      uint32_t pins[3] = {gc_pin(*e.vm_, args[0]), gc_pin(*e.vm_, args[1]),
-                          gc_pin(*e.vm_, args[2])};
+      // L3 水位式：tuple/dict 到 pyl_call 压参入栈前仅存 C 局部（OOM 构造窗）
+      uint32_t pf = gc_pin_frame(*e.vm_);
       cls_ = pyl_call(*e.vm_, cc, args, 3);
-      for (int i = 2; i >= 0; i--) gc_unpin(*e.vm_, pins[i]);
+      gc_unpin_frame(*e.vm_, pf);
       cls_dict_ = ((Type*)v_ptr(cls_))->dict;
       // 注册进 builtins：脚本按全局名可见（嵌入早期无模块全局可挂）
       dict_set(*e.vm_, e.vm_->builtins, v_ptrv(pyl_str_c(*e.vm_, name)), cls_);
@@ -667,18 +664,14 @@ class Engine {
       // property 语义：fget native（调用约定：pyl_call(fget, [obj])，thunk 内 self_ptr 读 stack[ab]）
       auto* box = member_box(field);
       eng_.keep_member_box(box);
-      Native* n = (Native*)gc_alloc(*eng_.vm_, T_NATIVE, sizeof(Native));
-      uint32_t pin = gc_pin(*eng_.vm_, v_ptrv(n));  // OOM 构造窗（2026-11-23）：后续分配点
-      n->name = pyl_str_c(*eng_.vm_, fname);
+      Rooted<Native*> n(*eng_.vm_, (Native*)gc_alloc(*eng_.vm_, T_NATIVE, sizeof(Native)));
+      n->name = pyl_str_c(*eng_.vm_, fname);  // L3：后续分配点构造窗挂根
       n->fn = FieldThunk<T, F>::call;
       n->user = box;
-      gc_unpin(*eng_.vm_, pin);
-      Wrapper* w = (Wrapper*)gc_alloc(*eng_.vm_, T_WRAPPER, sizeof(Wrapper));
-      uint32_t pinw = gc_pin(*eng_.vm_, v_ptrv(w));  // OOM 构造窗（2026-11-23）
+      Rooted<Wrapper*> w(*eng_.vm_, (Wrapper*)gc_alloc(*eng_.vm_, T_WRAPPER, sizeof(Wrapper)));
       w->kind = W_PROPERTY;
       w->a = v_ptrv(n);   // fget
       w->b = VAL_NONE;    // 无 setter
-      gc_unpin(*eng_.vm_, pinw);
       dict_set(*eng_.vm_, cls_dict_, v_ptrv(pyl_str_c(*eng_.vm_, fname)), v_ptrv(w));
       return *this;
     }
@@ -701,11 +694,9 @@ class Engine {
   // 对象生存期 = hold..release（或 Engine 析构随 VM 销毁）
   Dict* roots() {
     if (!roots_) {
-      Module* m = (Module*)gc_alloc(*vm_, T_MODULE, sizeof(Module));
-      uint32_t pin = gc_pin(*vm_, v_ptrv(m));  // OOM 构造窗（2026-11-23）：懒建期分配点
-      m->name = pyl_str_c(*vm_, "__embed_roots__");
+      Rooted<Module*> m(*vm_, (Module*)gc_alloc(*vm_, T_MODULE, sizeof(Module)));
+      m->name = pyl_str_c(*vm_, "__embed_roots__");  // L3：懒建期分配点构造窗挂根
       m->globals = pyl_new_dict(*vm_);
-      gc_unpin(*vm_, pin);
       dict_set(*vm_, m->globals, v_ptrv(m->name), v_ptrv(m->name));
       roots_ = m->globals;
       dict_set(*vm_, vm_->modules, v_ptrv(m->name), v_ptrv(m));
@@ -732,12 +723,10 @@ class Engine {
     objects_.push_back(std::shared_ptr<void>(p, [](void* q) { delete (T*)q; }));
   }
   void reg_on(Dict* d, const char* name, NativeFn fn, void* user) {
-    Native* n = (Native*)gc_alloc(*vm_, T_NATIVE, sizeof(Native));
-    uint32_t pin = gc_pin(*vm_, v_ptrv(n));  // OOM 构造窗（2026-11-23）：pyl_str_c 分配点
-    n->name = pyl_str_c(*vm_, name);
+    Rooted<Native*> n(*vm_, (Native*)gc_alloc(*vm_, T_NATIVE, sizeof(Native)));
+    n->name = pyl_str_c(*vm_, name);  // L3：pyl_str_c 分配点构造窗挂根
     n->fn = fn;
     n->user = user;
-    gc_unpin(*vm_, pin);
     dict_set(*vm_, d, v_ptrv(n->name), v_ptrv(n));
   }
   // 成员盒（平凡析构）登记：Engine 析构统一 operator delete

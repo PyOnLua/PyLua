@@ -248,17 +248,11 @@ static Value rd_seed(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value rd_choice(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   NA1();
-  List* l = pyl_new_list(vm);
-  uint32_t pin = gc_pin(vm, v_ptrv(l));  // 物化挂根（2026-11-23）：同 rd_sample——OOM 构造窗
+  Rooted<List*> l(vm, pyl_new_list(vm));  // L3：物化挂根（同 rd_sample——OOM 构造窗）
   Value it = pyl_getiter(vm, ARG(0)), out;
   while (pyl_iternext(vm, it, &out)) list_push(vm, l, out);
-  if (l->size == 0) {
-    gc_unpin(vm, pin);
-    pyl_error(vm, EXC_INDEX, "choice from empty sequence");
-  }
-  Value r = l->items[rng_next() % l->size];
-  gc_unpin(vm, pin);
-  return r;
+  if (l->size == 0) pyl_error(vm, EXC_INDEX, "choice from empty sequence");
+  return l->items[rng_next() % l->size];
 }
 static Value rd_shuffle(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
@@ -1266,7 +1260,7 @@ static Value gc_collect(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 static Value gc_stats(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)args_base; (void)nargs;
-  Dict* d = pyl_new_dict(vm);
+  Rooted<Dict*> d(vm, pyl_new_dict(vm));  // L3：构造窗挂根（dict_set 重入形态）
   dict_set(vm, d, v_ptrv(pyl_str_c(vm, "objects_bytes")), pyl_int(vm, (int64_t)vm.gc.total_bytes));
   uint32_t cnt = 0;
   for (GCObject* o = vm.gc.objects; o; o = o->next) cnt++;
@@ -1317,7 +1311,7 @@ static Value gc_set_threshold(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 // ---------------- time 平台扩展（datetime 脚本库底座，v0.10）----------------
 static Value tm_dict(VM& vm, const struct tm* t) {
-  Dict* d = pyl_new_dict(vm);
+  Rooted<Dict*> d(vm, pyl_new_dict(vm));  // L3：构造窗挂根（dict_set 重入形态）
   struct { const char* k; int v; } F[] = {
       {"year", t->tm_year + 1900}, {"month", t->tm_mon + 1},  {"day", t->tm_mday},
       {"hour", t->tm_hour},         {"minute", t->tm_min},     {"second", t->tm_sec},
