@@ -1,0 +1,1084 @@
+# ctypes.pyl — ctypes 脚本前端（2026-11-23 轮；裁定：外置 _ctypes.pil 底座 + 本层形状）
+# ============================================================================
+# 分层：本文件承载全部形状层（c_* 类族/CDLL/Structure 懒布局/property 注入/
+# POINTER/cast/byref）；native 底座见 _ctypes.pil（libffi 3.4.8）。
+# 规约（kind 码与插件共享）：VOID=0 I8=1 U8=2 I16=3 U16=4 I32=5 U32=6 I64=7 U64=8
+#   F32=9 F64=10 PTR=11 CP=12；spec ≥0x10000 = 复合类型地址。
+# GC：实例持 (_box, _addr)——盒为 keepalive 锚，数据面走整数地址。
+#
+# 与 CPython 的已文档化偏差（详见 docs/已知问题.md）：
+#   - metaclass 永久排除（无 PyCStructType 形态；_fields_ 懒布局——首次实例化/
+#     sizeof 时生效，类级字段描述符先于实例化不可访问）；
+#   - 外来线程回调不支持（CFUNCTYPE 仅 VM 线程内同步触发）；
+#   - memoryview 不存在 → from_buffer 仅接 bytes（共享：盒内拷出/拷入），bytearray
+#     走 from_buffer_copy；
+#   - _pack_ 对齐打包暂缺（自然对齐）；c_wchar 族已补（2026-11-24：插件转码器）；
+#   - 子类 _fields_ 只列**新增**字段（追加语义，与 CPython 一致——但重新声明基类
+#     全量字段会重复追加，勿重declared）。
+import _ctypes
+
+_K_VOID, _K_I8, _K_U8, _K_I16, _K_U16, _K_I32, _K_U32 = 0, 1, 2, 3, 4, 5, 6
+_K_I64, _K_U64, _K_F32, _K_F64, _K_PTR, _K_CP = 7, 8, 9, 10, 11, 12
+_K_WCHAR, _K_WCP = 13, 14
+_TADDR_MIN = 0x10000
+
+
+class ArgumentError(Exception):
+    pass
+
+
+_ctypes.ArgumentError = ArgumentError  # 回挂：插件错误升级为正式异常类
+
+
+def _align_to(n, a):
+    if a <= 1:
+        return n
+    return (n + a - 1) // a * a
+
+
+# ============================================================ 基座
+class _CData(object):
+    """所有 ctypes 值对象公共基。实例形状：_box（keepalive 盒）/ _addr（int）/
+    _keep（赋值 keepalive 槽：char_p 拷贝盒等）。"""
+    _kind_ = _K_VOID
+    _size_ = 0
+
+    def __init__(self, value=None, _addr=None, _box=None):
+        if _addr is not None:
+            self._box = _box
+            self._addr = _addr
+            self._keep = None
+            return
+        b, a = _ctypes.make_buffer(max(self._sizeof_(), 1))
+        self._box = b
+        self._addr = a
+        self._keep = None
+        if value is not None:
+            self._set_value(value)
+
+    @classmethod
+    def _sizeof_(cls):
+        return cls._size_
+
+    def _set_value(self, v):
+        raise TypeError("cannot set value of " + type(self).__name__)
+
+    # 类对象操作符：`c_int * 5` → 数组类型（引擎 T_TYPE __mul__ 分派）
+    def __mul__(cls, n):
+        return _mk_array(cls, n)
+
+
+class _Simple(_CData):
+    """标量族基。"""
+    _kind_ = _K_VOID
+
+    @property
+    def value(self):
+        v = _ctypes.getfield(self._addr, 0, self._kind_)
+        return self._conv_out(v)
+
+    @value.setter
+    def value(self, v):
+        self._set_value(v)
+
+    def _set_value(self, v):
+        _ctypes.setfield(self._addr, 0, self._kind_, self._conv_in(v))
+
+    @staticmethod
+    def _conv_in(v):
+        return v
+
+    @staticmethod
+    def _conv_out(v):
+        return v
+
+
+def _mk_simple(name, kind, size, cin=None, cout=None):
+    ns = {"_kind_": kind, "_size_": size, "__module__": "ctypes"}
+    if cin is not None:
+        ns["_conv_in"] = staticmethod(cin)
+    if cout is not None:
+        ns["_conv_out"] = staticmethod(cout)
+    return type(name, (_Simple,), ns)
+
+
+def _bool_in(v):
+    return 1 if v else 0
+
+
+def _bool_out(v):
+    return bool(v)
+
+
+def _char_in(v):
+    if isinstance(v, (bytes, bytearray)):
+        return v[0]
+    return v
+
+
+def _char_out(v):
+    return bytes([v & 0xFF])
+
+
+c_bool = _mk_simple("c_bool", _K_U8, 1, _bool_in, _bool_out)
+c_byte = _mk_simple("c_byte", _K_I8, 1)
+c_ubyte = _mk_simple("c_ubyte", _K_U8, 1)
+c_char = _mk_simple("c_char", _K_U8, 1, _char_in, _char_out)
+c_short = _mk_simple("c_short", _K_I16, 2)
+c_ushort = _mk_simple("c_ushort", _K_U16, 2)
+c_int = _mk_simple("c_int", _K_I32, 4)
+c_uint = _mk_simple("c_uint", _K_U32, 4)
+# c_long 宽度真值 = 插件侧 sizeof(long)（LLP64/Win=4，LP64/POSIX=8）——按平台
+# 正确分派，替代硬编码（CPython 同为本机编译期真值）
+if _ctypes.long_size() == 8:
+    c_long = _mk_simple("c_long", _K_I64, 8)
+    c_ulong = _mk_simple("c_ulong", _K_U64, 8)
+else:
+    c_long = _mk_simple("c_long", _K_I32, 4)
+    c_ulong = _mk_simple("c_ulong", _K_U32, 4)
+c_longlong = _mk_simple("c_longlong", _K_I64, 8)
+c_ulonglong = _mk_simple("c_ulonglong", _K_U64, 8)
+c_float = _mk_simple("c_float", _K_F32, 4)
+c_double = _mk_simple("c_double", _K_F64, 8)
+c_size_t = _mk_simple("c_size_t", _K_U64, 8)
+c_ssize_t = _mk_simple("c_ssize_t", _K_I64, 8)
+c_void_p = _mk_simple("c_void_p", _K_PTR, 8)
+# CPython 定宽别名族
+c_int8 = c_byte
+c_uint8 = c_ubyte
+c_int16 = c_short
+c_uint16 = c_ushort
+c_int32 = c_int
+c_uint32 = c_uint
+c_int64 = c_longlong
+c_uint64 = c_ulonglong
+
+
+class c_wchar(_Simple):
+    """单个 wchar_t（Win=UTF-16 码元 2B / POSIX=UTF-32 4B——宽度取插件 sizeof 真值）。
+    value：单字符 str 或码元 int（Win 下非 BMP 单字符放不进一个码元——CPython 同限）。"""
+    _kind_ = _K_WCHAR
+    _size_ = 2 if _ctypes.wchar_size() == 2 else 4
+
+    @staticmethod
+    def _conv_in(v):
+        if isinstance(v, str):
+            if len(v) != 1:
+                raise TypeError("c_wchar expects a single character")
+            return ord(v)
+        return v
+
+    @staticmethod
+    def _conv_out(v):
+        try:
+            return chr(v)
+        except Exception:
+            return v  # 孤立代理等异常码元：原样返回 int（CPython 会构造，本层保守）
+
+
+class c_wchar_p(_Simple):
+    """wchar_t*：value 为 str|None（插件内嵌 UTF-8↔UTF-16/32 转码）；int 视为裸地址。"""
+    _kind_ = _K_WCP
+    _size_ = 8
+
+    @property
+    def value(self):
+        return _ctypes.getfield(self._addr, 0, _K_WCP)
+
+    @value.setter
+    def value(self, v):
+        self._set_value(v)
+
+    def _set_value(self, v):
+        if v is None:
+            _ctypes.setfield(self._addr, 0, _K_WCP, None)
+        elif isinstance(v, int):
+            _ctypes.setfield(self._addr, 0, _K_WCP, v)
+        else:
+            box, wa = _ctypes.make_wstr_box(v)
+            _ctypes.setfield(self._addr, 0, _K_WCP, wa)
+            self._keep = box  # keepalive：所指 wchar 缓冲的拥有者
+
+
+class c_char_p(_Simple):
+    """C char*。value: bytes|None（None ↔ NULL；int 视为裸地址）。"""
+    _kind_ = _K_CP
+    _size_ = 8
+
+    def _set_value(self, v):
+        if v is None:
+            _ctypes.setfield(self._addr, 0, _K_CP, None)
+        elif isinstance(v, int):
+            _ctypes.setfield(self._addr, 0, _K_CP, v)
+        else:
+            if isinstance(v, str):
+                v = v.encode("utf-8")
+            box, ba = _ctypes.make_bytes_box(v)
+            _ctypes.setfield(self._addr, 0, _K_CP, ba)
+            self._keep = box  # keepalive：字段所指内存的拥有者
+
+
+# ============================================================ 复合布局（懒计算）
+# 布局注册表：类属性 _layout_（getattr 的 mro 语义兼任"最近已布局基类"发现与缓存）
+
+
+def _field_size_align(ft):
+    """字段类型 → (size, align, spec, wrapper_cls)。"""
+    lay = getattr(ft, "_layout_", None)
+    if lay is not None:
+        return lay["size"], lay["align"], lay["taddr"], ft
+    if isinstance(ft, type) and issubclass(ft, _Pointer):
+        return 8, 8, _K_PTR, ft  # 指针字段包装：读出即 _Pointer 视图
+    return ft._size_, _type_align(ft), ft._kind_, None
+
+
+def _type_align(t):
+    # 标量对齐 = min(size, 自然最大 8)：1/2/4/8 全 2 幂 → align == size
+    lay = getattr(t, "_layout_", None)
+    if lay is not None:
+        return lay["align"]
+    if t._size_ == 0:
+        return 1
+    a = 1
+    s = t._size_
+    while a < s and a < 8:
+        a *= 2
+    return a
+
+
+def _ensure_layout(cls, union=False):
+    lay = getattr(cls, "_layout_", None)
+    if lay is not None and lay.get("cls") is cls:
+        return lay  # 自身已算（缓存命中；继承的基类布局须重算——lay["cls"] 记属主）
+    declared = getattr(cls, "_fields_", None)
+    if declared is None:
+        raise TypeError("class " + cls.__name__ + " must define _fields_")
+
+    # 基类链：getattr 的 mro 语义天然给出"最近已布局基类"（首次调用时 _layout_
+    # 非 None 只可能来自基类）；追加语义——声明列表与基类已处理列表同一对象 ⇒
+    # 继承属性而非新增，不重复追加
+    base = lay
+    base_size = 0
+    base_align = 1
+    base_fields = []
+    if base is not None:
+        base_size = base["size"]
+        base_align = base["align"]
+        base_fields = base["fields"]
+        if declared is base["declared"]:
+            declared = None  # 继承属性（子类未声明新字段）
+
+    names = []      # 本类新增字段名（可访问）
+    finfo = {}      # name → (offset, spec, wrapper, bit_off, bit_width, ftype)
+    kinds = []      # ffi 成员 spec 列表（struct 语义）
+    offs = []       # ffi 成员 offset（期望值——libffi 复核）
+    size = base_size
+    align = base_align
+    bit_unit_off = -1
+    bit_unit_size = 0
+    bit_pos = 0
+
+    def new_scalar_member(ft, want_off):
+        # 标量/复合成员：对齐落位
+        nonlocal size, align, bit_unit_off, bit_pos
+        s, a, spec, wrap = _field_size_align(ft)
+        size = _align_to(size, a)
+        off = size
+        size += s
+        if a > align:
+            align = a
+        kinds.append(spec)
+        offs.append(off)
+        bit_unit_off = -1  # 任一非位域成员终结当前位域单元
+        bit_pos = 0
+        return off
+
+    decl = declared if declared is not None else []
+    if not decl and base is not None:
+        # 子类未声明新字段（继承属性）：布局即基类布局（property 已在基类注入，
+        # 子类实例经 mro 直接可得——无需设 own 属性）
+        return base
+    for ent in decl:
+        if len(ent) == 2:
+            fname, ft = ent
+            fbits = 0
+        else:
+            fname, ft, fbits = ent
+        if fbits:
+            # 位域：存储单元 = 字段类型尺寸（同尺寸单元跨符号共享——C/GCC 语义；
+            # 有符号位仅在读写解释层生效）。单元放不下或尺寸变 → 新单元。
+            uk = ft._kind_
+            usz = ft._size_
+            ubits = usz * 8
+            if bit_unit_off < 0 or bit_unit_size != usz or bit_pos + fbits > ubits:
+                s, a, spec, wrap = _field_size_align(ft)
+                size = _align_to(size, a)
+                bit_unit_off = size
+                bit_unit_size = usz
+                bit_pos = 0
+                size += s
+                if a > align:
+                    align = a
+                kinds.append(spec)
+                offs.append(bit_unit_off)
+            if fname:
+                # 存储单元走无符号 kind（组合值可超有符号域——符号解释在 getter 层）
+                uk_store = {1: _K_U8, 2: _K_U16, 4: _K_U32, 8: _K_U64}[usz]
+                finfo[fname] = (bit_unit_off, uk_store, None, bit_pos, fbits, ft)
+                names.append(fname)
+            bit_pos += fbits
+        else:
+            off = new_scalar_member(ft, 0)
+            if fname:
+                s2, a2, spec2, wrap2 = _field_size_align(ft)
+                finfo[fname] = (off, spec2, wrap2, 0, 0, ft)
+                names.append(fname)
+
+    if union:
+        raise TypeError("internal: union layouts go through _union_layout")
+
+    size = _align_to(size, align)
+    all_names = (base["all"] if base is not None else []) + names  # 位置初始化含基类字段
+    # ffi 元素 = 基类成员前缀 + 新增成员（子类聚合的 C 表示是完整重述）
+    return _build_type(cls, {"size": size, "align": align, "names": names,
+                             "all": all_names, "finfo": finfo,
+                             "kinds": (base["kinds"] if base is not None else []) + kinds,
+                             "offs": (base["offs"] if base is not None else []) + offs,
+                             "fields": base_fields + list(decl),
+                             "declared": declared, "union": False})
+
+
+def _build_type(cls, lay):
+    tbox, taddr, tsize, talign, toffs = _ctypes.make_struct(
+        lay["kinds"], lay["offs"], lay["size"], lay["align"])
+    if tsize != lay["size"] or talign != lay["align"] or toffs != lay["offs"]:
+        raise RuntimeError("layout mismatch for " + cls.__name__)
+    lay["taddr"] = taddr
+    lay["tbox"] = tbox
+    lay["cls"] = cls  # 属主标记：区分"自身缓存"与"经 mro 继承的基类布局"
+    setattr(cls, "_layout_", lay)  # 类属性 = 布局缓存（mro 语义兼任基类链发现）
+    _inject_fields(cls, lay)
+    return lay
+
+
+def _inject_fields(cls, lay):
+    finfo = lay["finfo"]
+
+    def mk(off, spec, wrap, boff, bw, ftype):
+        if bw:
+            mask = (1 << bw) - 1
+            signed = ftype._kind_ in (_K_I8, _K_I16, _K_I32, _K_I64)
+            signbit = 1 << (bw - 1)
+            wrap = 1 << bw
+
+            def g(self, _o=off, _k=spec, _b=boff, _m=mask, _t=ftype,
+                  _sg=signed, _sb=signbit, _w=wrap):
+                u = _ctypes.getfield(self._addr, _o, _k)
+                v = (u >> _b) & _m
+                if _sg and (v & _sb):
+                    v -= _w  # 有符号位域按宽度补符号（CPython 同型）
+                return _t._conv_out(v)
+
+            def s(self, v, _o=off, _k=spec, _b=boff, _m=mask, _w2=mask << _b, _t=ftype):
+                u = _ctypes.getfield(self._addr, _o, _k)
+                _ctypes.setfield(self._addr, _o, _k,
+                                 (u & ~_w2) | ((_t._conv_in(v) & _m) << _b))
+        elif wrap is not None:
+            def g(self, _o=off, _w=wrap):
+                return _w(None, _addr=self._addr + _o, _box=self._box)
+
+            def s(self, v, _o=off, _w=wrap):
+                tgt = _w(None, _addr=self._addr + _o, _box=self._box)
+                _copy_into(tgt, v)
+        else:
+            def g(self, _o=off, _k=spec, _t=ftype):
+                return _t._conv_out(_ctypes.getfield(self._addr, _o, _k))
+
+            def s(self, v, _o=off, _k=spec, _t=ftype):
+                _ctypes.setfield(self._addr, _o, _k, _t._conv_in(v))
+        return property(g, s)
+
+    for name in lay["names"]:
+        off, spec, wrap, boff, bw, ftype = finfo[name]
+        setattr(cls, name, mk(off, spec, wrap, boff, bw, ftype))
+
+
+def _copy_into(dst, src):
+    """同型赋值（嵌套 struct/array 字段）。"""
+    if type(src) is type(dst):
+        _ctypes.memmove_addr(dst._addr, src._addr, type(dst)._sizeof_())
+    else:
+        raise TypeError("incompatible assign to " + type(dst).__name__)
+
+
+class Structure(_CData):
+    _fields_ = None
+    _size_ = 0
+
+    def __init__(self, *args, **kw):
+        _addr = kw.get("_addr") if kw else None
+        _box = kw.get("_box") if kw else None
+        lay = _ensure_layout(type(self))
+        if _addr is not None:
+            self._box = _box
+            self._addr = _addr
+            self._keep = None
+            return
+        b, a = _ctypes.make_buffer(lay["size"])
+        self._box = b
+        self._addr = a
+        self._keep = None
+        if len(args) > len(lay["all"]):
+            raise TypeError("too many initializers for " + type(self).__name__)
+        for name, v in zip(lay["all"], args):
+            setattr(self, name, v)
+
+    @classmethod
+    def _sizeof_(cls):
+        return _ensure_layout(cls)["size"]
+
+
+class Union(Structure):
+    def __init__(self, *args, **kw):
+        _addr = kw.get("_addr") if kw else None
+        _box = kw.get("_box") if kw else None
+        lay = _union_layout(type(self))
+        if _addr is not None:
+            self._box = _box
+            self._addr = _addr
+            self._keep = None
+            return
+        b, a = _ctypes.make_buffer(lay["size"])
+        self._box = b
+        self._addr = a
+        self._keep = None
+        if args:
+            setattr(self, lay["names"][0], args[0])
+
+    @classmethod
+    def _sizeof_(cls):
+        return _union_layout(cls)["size"]
+
+
+def _union_layout(cls):
+    lay = getattr(cls, "_layout_", None)
+    if lay is not None and lay.get("cls") is cls:
+        return lay
+    declared = getattr(cls, "_fields_", None)
+    if declared is None:
+        raise TypeError("union " + cls.__name__ + " must define _fields_")
+    names = []
+    finfo = {}
+    max_size = 0
+    max_align = 1
+    best = None  # (align, size, spec) 最大对齐成员
+    for ent in declared:
+        fname, ft = ent[0], ent[1]
+        s, a, spec, wrap = _field_size_align(ft)
+        if s > max_size:
+            max_size = s
+        if a > max_align:
+            max_align = a
+        if best is None or a > best[0] or (a == best[0] and s > best[1]):
+            best = (a, s, spec)
+        if fname:
+            finfo[fname] = (0, spec, wrap, 0, 0, ft)
+            names.append(fname)
+    size = _align_to(max_size, max_align)
+    # ffi 表示：[最大对齐成员, u8 填充数组]（accumulate 凑出 size/align；成员 0 偏移
+    # 是我们自己的 finfo——与 libffi 元素偏移无关）
+    kinds = [best[2]]
+    offs = [0]
+    pad = size - _align_to(best[1], best[0])
+    if pad > 0:
+        pcls = _mk_array(c_ubyte, pad)
+        play = getattr(pcls, "_layout_")
+        kinds.append(play["taddr"])
+        offs.append(_align_to(best[1], best[0]))
+    _build_type(cls, {"size": size, "align": max_align, "names": names, "all": names,
+                      "finfo": finfo, "kinds": kinds, "offs": offs, "fields": list(declared),
+                      "declared": declared, "union": True})
+    return getattr(cls, "_layout_")
+
+
+# ============================================================ 数组
+class _ArrayTypeMarker(object):
+    pass
+
+
+class _Array(_CData, _ArrayTypeMarker):
+    _length_ = 0
+    _elem_cls_ = None
+    _elem_lay_ = None
+
+    def __init__(self, *vals, _addr=None, _box=None):
+        if _addr is not None:
+            self._box = _box
+            self._addr = _addr
+            self._keep = None
+            return
+        lay = getattr(type(self), "_layout_")
+        b, a = _ctypes.make_buffer(lay["size"])
+        self._box = b
+        self._addr = a
+        self._keep = None
+        if vals:
+            if len(vals) > 1:
+                for i, v in enumerate(vals):
+                    self[i] = v
+            else:
+                value = vals[0]
+                if isinstance(value, (bytes, bytearray)):
+                    _ctypes.write_bytes(a, 0, bytes(value))
+                elif isinstance(value, (int, float)):
+                    self[0] = value
+                else:
+                    for i, v in enumerate(value):
+                        self[i] = v
+
+    def __len__(self):
+        return type(self)._length_
+
+    def _elem_info(self, i):
+        cls = type(self)
+        n = cls._length_
+        if i < 0:
+            i += n
+        if i < 0 or i >= n:
+            raise IndexError("array index out of range")
+        lay = getattr(cls, "_layout_")
+        stride = lay["size"] // n
+        ec = cls._elem_cls_
+        elay = getattr(ec, "_layout_", None)
+        if elay is not None:
+            off = i * stride
+            return self._addr + off, off, ec, None
+        return self._addr + i * stride, i * stride, None, ec
+
+    def __getitem__(self, i):
+        a, off, wrap, ec = self._elem_info(i)
+        if wrap is not None:
+            return wrap(None, _addr=a, _box=self._box)
+        return ec._conv_out(_ctypes.getfield(a, 0, ec._kind_))
+
+    def __setitem__(self, i, v):
+        a, off, wrap, ec = self._elem_info(i)
+        if wrap is not None:
+            tgt = wrap(None, _addr=a, _box=self._box)
+            _copy_into(tgt, v)
+            return
+        _ctypes.setfield(a, 0, ec._kind_, ec._conv_in(v))
+
+    def __iter__(self):
+        for i in range(type(self)._length_):
+            yield self[i]
+
+
+def _mk_array(elem, n):
+    if n <= 0:
+        raise ValueError("array length must be positive")
+    if n > (1 << 20):
+        raise ValueError("array too large")
+    lay = getattr(elem, "_layout_", None)
+    if lay is not None:
+        esize, ealign, espec = lay["size"], lay["align"], lay["taddr"]
+    else:
+        esize, ealign = elem._size_, _type_align(elem)
+        espec = elem._kind_
+    kinds = [espec] * n
+    offs = [i * esize for i in range(n)]
+    size = esize * n
+    name = (elem.__name__ or "c") + "_Array_" + str(n)
+    cls = type(name, (_Array,), {
+        "_length_": n, "_elem_cls_": elem, "_size_": size,
+        "__module__": "ctypes", "_kind_": espec if espec < _TADDR_MIN else _K_PTR})
+    _build_type(cls, {"size": size, "align": ealign, "names": [], "finfo": {},
+                      "kinds": kinds, "offs": offs, "fields": [], "all": [],
+                      "declared": None, "union": False})
+    return cls
+
+
+# ============================================================ 指针族
+class _Pointer(_CData):
+    _ref_cls_ = None
+    _kind_ = _K_PTR
+    _size_ = 8
+
+    def __init__(self, value=None, _addr=None, _box=None):
+        if _addr is not None:
+            self._box = _box
+            self._addr = _addr
+            self._keep = None
+            return
+        b, a = _ctypes.make_buffer(8)
+        self._box = b
+        self._addr = a
+        self._keep = None
+        self.value = value
+
+    def _raw(self):
+        return _ctypes.getfield(self._addr, 0, _K_PTR)
+
+    @property
+    def value(self):
+        r = self._raw()
+        return None if r == 0 else r
+
+    @value.setter
+    def value(self, v):
+        if v is None:
+            _ctypes.setfield(self._addr, 0, _K_PTR, None)
+            return
+        if isinstance(v, _CData):
+            _ctypes.setfield(self._addr, 0, _K_PTR, v._addr)
+            self._keep = v  # keepalive：所指对象存活与指针共存
+            return
+        _ctypes.setfield(self._addr, 0, _K_PTR, v)
+
+    @property
+    def contents(self):
+        r = self._raw()
+        if r == 0:
+            raise ValueError("NULL pointer access")
+        rc = type(self)._ref_cls_
+        if rc is None:
+            return c_void_p(None, _addr=r, _box=self._box)
+        return rc(None, _addr=r, _box=self._box)
+
+    @contents.setter
+    def contents(self, v):
+        if not isinstance(v, _CData):
+            raise TypeError("contents expects a ctypes instance")
+        _ctypes.setfield(self._addr, 0, _K_PTR, v._addr)
+        self._keep = v
+
+    def __bool__(self):
+        return self._raw() != 0
+
+    def __getitem__(self, i):
+        rc = type(self)._ref_cls_
+        r = self._raw()
+        if r == 0:
+            raise ValueError("NULL pointer access")
+        if rc is None:
+            raise TypeError("cannot index void pointer")
+        lay = getattr(rc, "_layout_", None)
+        if lay is not None:
+            return rc(None, _addr=r + i * lay["size"], _box=self._box)
+        a = r + i * rc._size_
+        return rc._conv_out(_ctypes.getfield(a, 0, rc._kind_))
+
+    def __setitem__(self, i, v):
+        rc = type(self)._ref_cls_
+        r = self._raw()
+        if r == 0:
+            raise ValueError("NULL pointer access")
+        if rc is None:
+            raise TypeError("cannot index void pointer")
+        lay = getattr(rc, "_layout_", None)
+        if lay is not None:
+            tgt = rc(None, _addr=r + i * lay["size"], _box=self._box)
+            _copy_into(tgt, v)
+            return
+        _ctypes.setfield(r + i * rc._size_, 0, rc._kind_, rc._conv_in(v))
+
+
+def POINTER(t):
+    lay = getattr(t, "_layout_", None)
+    name = "LP_" + (t.__name__ or "void")
+    ns = {"_ref_cls_": t, "__module__": "ctypes"}
+    return type(name, (_Pointer,), ns)
+
+
+class c_void_p_ptr(_Pointer):
+    pass
+
+
+def pointer(obj):
+    p = POINTER(type(obj))(obj)
+    return p
+
+
+def _ptr_semantics(a):
+    """指针语义归一：byref→目标址 / 函数指针→蹦床代码址 / 指针实例→存址 /
+    数组·结构→decay 首址 / 标量指针族实例（char_p·wchar_p·void_p）→存址。
+    None = 不适用。"""
+    if isinstance(a, _ByRef):
+        return a._obj._addr
+    if isinstance(a, _CallablePtr):
+        return a._addr  # CFUNCTYPE 实例：_addr 即可执行蹦床址（禁解引用——读码成垃圾指针）
+    if isinstance(a, _Pointer):
+        return a._raw()
+    if isinstance(a, _CData):
+        if getattr(type(a), "_layout_", None) is not None:
+            return a._addr  # 数组/结构 decay（CPython 数组→指针同型）
+        return _ctypes.getfield(a._addr, 0, _K_PTR)
+    return None
+
+
+def _raw_of(v):
+    """归一化：任意指针语义值 → 整数地址（或 None）。"""
+    if v is None:
+        return None
+    if isinstance(v, int):
+        return v
+    return _ptr_semantics(v)
+
+
+class _ByRef(object):
+    def __init__(self, obj):
+        self._obj = obj
+
+
+def byref(obj):
+    if not isinstance(obj, _CData):
+        raise TypeError("byref expects a ctypes instance")
+    return _ByRef(obj)
+
+
+def cast(obj, typ):
+    a = _raw_of(obj)
+    if a is None:
+        raise TypeError("cast source must be pointer-like")
+    if isinstance(typ, type) and issubclass(typ, _CData):
+        lay = getattr(typ, "_layout_", None)
+        if lay is not None:
+            return typ(None, _addr=a, _box=obj._box)
+        t = typ(None, _addr=a, _box=obj._box)  # 标量包装（共享视图）
+        return t
+    raise TypeError("cast target must be a ctypes type")
+
+
+# ============================================================ 函数与库
+class _FuncPtr(object):
+    def __init__(self, addr, lib=None, name=None):
+        self._addr = addr
+        self._lib = lib
+        self._name = name
+        self.argtypes = ()
+        self.restype = c_int  # CPython 默认：c_int
+
+    def __call__(self, *args):
+        specs = []
+        norm = []
+        for t in self.argtypes:
+            specs.append(_spec_of(t))
+        nfixed = -1
+        extra = args[len(self.argtypes):]
+        for i, a in enumerate(args):
+            if i < len(specs):
+                spec = specs[i]
+            else:
+                spec, a = _auto_arg(a)  # 变参：按值自判型
+                specs.append(spec)
+                nfixed = len(self.argtypes)
+            norm.append(_norm_arg(spec, a))
+        rs = _spec_of(self.restype) if self.restype is not None else _K_VOID
+        out = _ctypes.call_function(self._addr, specs, rs, norm, nfixed)
+        return _wrap_ret(self.restype, out)
+
+
+def _spec_of(t):
+    if t is None:
+        return _K_VOID
+    if isinstance(t, type) and issubclass(t, Union):
+        _union_layout(t)
+    elif isinstance(t, type) and issubclass(t, Structure):
+        _ensure_layout(t)  # 惰性布局触发：restype/argtype 引用即定形
+    lay = getattr(t, "_layout_", None)
+    if lay is not None:
+        return lay["taddr"]
+    return t._kind_
+
+
+def _auto_arg(a):
+    if a is None:
+        return _K_PTR, None
+    if isinstance(a, bool):
+        return _K_I32, 1 if a else 0
+    if isinstance(a, int):
+        return _K_I64, a
+    if isinstance(a, float):
+        return _K_F64, a
+    if isinstance(a, (bytes, bytearray)):
+        return _K_CP, bytes(a)
+    if isinstance(a, str):
+        return _K_WCP, a  # CPython3 语义：无 argtypes 时 str → wchar_p（插件侧转码）
+    if isinstance(a, _CData):
+        lay = getattr(type(a), "_layout_", None)
+        if lay is not None:
+            return lay["taddr"], a
+        return type(a)._kind_, _scalar_raw(a)
+    raise TypeError("cannot pass " + type(a).__name__ + " without argtypes")
+
+
+def _scalar_raw(inst):
+    k = type(inst)._kind_
+    if k == _K_CP or k == _K_WCP:
+        k = _K_PTR  # 指针族实例取存址（非取串）
+    return _ctypes.getfield(inst._addr, 0, k)
+
+
+def _norm_arg(spec, a):
+    if spec >= _TADDR_MIN:
+        # 复合按值：实例（或 byref——按值传的 spec 已是 taddr，byref 到此为止罕见）
+        if isinstance(a, _ByRef):
+            return a._obj._addr
+        if isinstance(a, _CData):
+            return a._addr
+        raise TypeError("expected struct/array instance argument")
+    if spec == _K_CP:
+        if a is None:
+            return None
+        if isinstance(a, (bytes, bytearray)):
+            return bytes(a)
+        if isinstance(a, str):
+            return a.encode("utf-8")
+        r = _raw_of(a)
+        if r is not None:
+            return r
+        raise TypeError("c_char_p argument expects bytes/str/int/None")
+    if spec == _K_WCP:
+        if a is None:
+            return None
+        if isinstance(a, str):
+            return a  # 插件侧转码拷贝
+        r = _raw_of(a)
+        if r is not None:
+            return r
+        if isinstance(a, _CData):
+            return _ctypes.getfield(a._addr, 0, _K_PTR)
+        raise TypeError("c_wchar_p argument expects str/int/None")
+    if spec == _K_PTR:
+        r = _raw_of(a)
+        if r is not None:
+            return r
+        if isinstance(a, _CData):
+            return a._addr
+        if isinstance(a, (bytes, bytearray)):
+            return bytes(a)  # CPython void*/char* 实参的 bytes 自动转换（插件侧拷贝）
+        if isinstance(a, str):
+            return a.encode("utf-8")
+        raise TypeError("pointer argument expects int/instance/bytes/None")
+    if spec in (_K_F32, _K_F64):
+        if isinstance(a, _Simple):
+            return a.value
+        return a
+    if isinstance(a, _Simple):
+        return _scalar_raw(a)
+    return a
+
+
+def _wrap_ret(rt, out):
+    if rt is None:
+        return None
+    if isinstance(out, list):
+        # struct 返回 [box, addr]
+        box, addr = out
+        return rt(None, _addr=addr, _box=box)
+    if isinstance(rt, type):
+        if issubclass(rt, _Pointer):
+            return rt(out)  # _Pointer(value=int|None)
+        lay = getattr(rt, "_layout_", None)
+        if lay is None:
+            if rt is c_void_p:
+                return None if out == 0 else out  # CPython：NULL → None
+            conv = getattr(rt, "_conv_out", None)
+            if conv is not None:
+                return conv(out)
+    return out
+
+
+class CDLL(object):
+    def __init__(self, name):
+        self._name = name
+        self._h = _ctypes.load_library(name)
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        a = _ctypes.find_symbol(self._h, name)
+        fn = _FuncPtr(a, self, name)
+        setattr(self, name, fn)
+        return fn
+
+    def __getitem__(self, name):
+        return getattr(self, name)
+
+
+class WinDLL(CDLL):
+    pass  # x64 下调用约定扁平化（stdcall == cdecl）
+
+
+class PyDLL(CDLL):
+    pass
+
+
+# ============================================================ CFUNCTYPE 回调（M4）
+def _from_raw(t, r):
+    """回调原始实参 → 类型化值。struct=[box,addr]；指针族=int（v1 偏差：不包指针实例）。"""
+    lay = getattr(t, "_layout_", None)
+    if lay is not None:
+        if isinstance(r, list):
+            box, addr = r
+            return t(None, _addr=addr, _box=box)
+        return r
+    if isinstance(t, type) and (issubclass(t, _Pointer) or t is c_void_p):
+        return None if r == 0 else r
+    return t._conv_out(r)
+
+
+def _to_raw_ret(rt, res):
+    """脚本返回值 → 插件可写回的原始形态（None/int/float/[box,addr]）。"""
+    if rt is None:
+        return None
+    if isinstance(res, _CData):
+        lay = getattr(type(res), "_layout_", None)
+        if lay is not None:
+            return [res._box, res._addr]
+        return _scalar_raw(res)
+    if (isinstance(res, str) and isinstance(rt, type)
+            and getattr(rt, "_kind_", None) == _K_WCHAR):
+        if len(res) != 1:
+            raise TypeError("c_wchar callback must return a single character")
+        return ord(res)  # 码元
+    return res
+
+
+class _CallablePtr(_CData):
+    """CFUNCTYPE 族标记基：实例 _addr = ffi 蹦床代码地址（函数指针本体）。"""
+    _kind_ = _K_PTR
+    _size_ = 8
+
+
+def _mk_cfp_init(ats, rs, dp):
+    def _init(self, fn):
+        specs = []
+        for t in ats:
+            specs.append(_spec_of(t))
+        rspec = _spec_of(rs) if rs is not None else _K_VOID
+        box, code = _ctypes.make_closure(rspec, specs, fn, dp)
+        self._box = box
+        self._addr = code  # 代码地址：作为实参传出即函数指针
+        self._keep = fn    # keepalive：闭包存活 = 实例存活（CPython 实务同款）
+        self._keep2 = dp
+    return _init
+
+
+def CFUNCTYPE(restype, *argtypes):
+    # 🔴 类体是硬作用域边界（方法/默认参均不闭包外层函数局部）——捕获经工厂闭包
+    # _mk_cfp_init / _dp 的默认参完成（本仓"默认参绑定法"教训同型）
+    def _disp(cb, raw):
+        cargs = []
+        for i in range(len(raw)):
+            cargs.append(_from_raw(argtypes[i], raw[i]))
+        res = cb(*cargs)
+        return _to_raw_ret(restype, res)
+
+    return type("_CFuncPtr", (_CallablePtr,), {
+        "__init__": _mk_cfp_init(argtypes, restype, _disp),
+        "__module__": "ctypes",
+        "_rs_": restype,
+        "_ats_": argtypes,
+        "_kind_": _K_PTR,
+        "_size_": 8,
+    })
+
+
+WINFUNCTYPE = CFUNCTYPE  # x64 调用约定扁平化
+
+
+# ============================================================ 工具函数
+def sizeof(t):
+    if isinstance(t, _CData):
+        return type(t)._sizeof_()
+    lay = getattr(t, "_layout_", None)
+    if lay is not None:
+        return lay["size"]
+    if isinstance(t, type) and issubclass(t, _CData):
+        return t._sizeof_()
+    raise TypeError("sizeof expects a ctypes type or instance")
+
+
+def alignmentof(t):
+    lay = getattr(t, "_layout_", None)
+    if lay is not None:
+        return lay["align"]
+    if isinstance(t, type) and issubclass(t, _CData):
+        return _type_align(t)
+    raise TypeError("alignmentof expects a ctypes type")
+
+
+def addressof(inst):
+    return inst._addr
+
+
+def string_at(addr, size=-1):
+    if size < 0:
+        return _ctypes.read_cstr(addr)
+    return _ctypes.read_bytes(addr, 0, size)
+
+
+def wstring_at(addr, max=-1):
+    if max < 0:
+        return _ctypes.read_wstr(addr)
+    return _ctypes.read_wstr(addr, max)
+
+
+def memmove(dst, src, n):
+    d = dst._addr if isinstance(dst, _CData) else dst
+    s = src._addr if isinstance(src, _CData) else src
+    _ctypes.memmove_addr(d, s, n)
+    return dst
+
+
+def memset(dst, b, n):
+    d = dst._addr if isinstance(dst, _CData) else dst
+    _ctypes.memset_addr(d, 0, n, b)
+    return dst
+
+
+def create_string_buffer(init, size=None):
+    if size is None:
+        if isinstance(init, (bytes, bytearray)):
+            size = len(init) + 1
+        elif isinstance(init, int):
+            size = init
+            init = None
+        else:
+            raise TypeError("create_string_buffer expects bytes or int")
+    cls = _mk_array(c_char, size)
+    buf = cls()
+    if init is not None:
+        _ctypes.write_bytes(buf._addr, 0, bytes(init) + b"\x00")
+    return buf
+
+
+# （CPython 兼容形态位：create_string_buffer 可接 bytes/int 形态已在函数内支持）
+
+DEFAULT_MODE = 0
+RTLD_GLOBAL = 0x100
+RTLD_LOCAL = 0
+FUNCFLAG_CDECL = 0
+FUNCFLAG_STDCALL = 0
+
+
+def create_unicode_buffer(init, size=None):
+    """c_wchar 数组缓冲（CPython 同名：str/单字符/长度三形态）。"""
+    if size is None:
+        if isinstance(init, str):
+            size = len(init) + 1
+        elif isinstance(init, int):
+            size = init
+            init = None
+        else:
+            raise TypeError("create_unicode_buffer expects str or int")
+    cls = _mk_array(c_wchar, size)
+    buf = cls()
+    if init is not None:
+        box, wa = _ctypes.make_wstr_box(init)
+        n = min(len(init), size - 1)
+        # 逐码元写入（首 n 码元 + NUL 终止——转码盒即源）
+        _ctypes.memmove_addr(buf._addr, wa, (n + 1) * cls._elem_cls_._size_)
+        buf._keep = box  # 源盒保活至写入完成后的语义期（memmove 已即时完成，保守持有）
+    return buf

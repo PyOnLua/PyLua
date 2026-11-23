@@ -1,0 +1,322 @@
+# 317_ctypes — ctypes 二进制接口（外置 _ctypes.pil + ctypes.pyl 前端，2026-11-23 轮）：
+# ① 标量族四则/域检查（ArgumentError）；② struct 按值全尺寸往返（1/2/4/8/8b/16/16b/32）
+#   + 嵌套 + 位域（含符号）+ union；③ u64 全域（>INT64_MAX 升 bigint 往返）；
+# ④ msvcrt 实调（strlen/atoi/div 按值返回/memcpy byref）；⑤ CFUNCTYPE 回调
+#   （qsort 升降序 + call_tri + fold + 回调内异常零返回存活）；⑥ 变参 sum_var。
+# 依赖：build/Lib/_ctypes.pil + build/Lib/ctypes_demo.dll（build.sh 产物）。
+import ctypes
+from ctypes import (c_int, c_uint, c_int8, c_int16, c_int64, c_uint64, c_double,
+                    c_float, c_char_p, c_void_p, c_size_t, c_long, c_ulong,
+                    Structure, Union,
+                    POINTER, pointer, byref, sizeof, alignmentof, addressof,
+                    string_at, create_string_buffer, CDLL, CFUNCTYPE,
+                    ArgumentError)
+
+DEMO = CDLL("build/Lib/ctypes_demo.dll")
+MSVCRT = CDLL("msvcrt.dll")
+
+# ---- ① 标量 ----
+f = DEMO.add_i32
+f.argtypes = [c_int, c_int]
+f.restype = c_int
+print("add_i32:", f(-5, 12))
+
+fd = DEMO.add_f64
+fd.argtypes = [c_double, c_double]
+fd.restype = c_double
+print("add_f64:", fd(1.25, 0.5))
+
+ff = DEMO.add_f32
+ff.argtypes = [c_float, c_float]
+ff.restype = c_float
+print("add_f32:", ff(1.5, 2.0))
+
+fu = DEMO.u64mask
+fu.argtypes = [c_uint64]
+fu.restype = c_uint64
+print("u64mask:", fu(18446744073709551615))
+
+fn = DEMO.i64neg
+fn.argtypes = [c_int64]
+fn.restype = c_int64
+print("i64neg:", fn(-9223372036854775807))
+
+fc = DEMO.i8clamp
+fc.argtypes = [c_int8]
+fc.restype = c_int8
+print("i8clamp:", fc(127), fc(-128))
+
+try:
+    fc(300)
+    print("FAIL: no ArgumentError")
+except ArgumentError as e:
+    print("argerr: overflow")
+
+# c_long 宽度 = 本机 C 真值（插件 sizeof(long)：Win/LLP64=4，POSIX/LP64=8——断言跨平台恒真）
+print("c_long ok:", sizeof(c_long) in (4, 8) and sizeof(c_long) == sizeof(c_ulong))
+
+# ---- ② struct 按值全尺寸 ----
+class S1(Structure):
+    _fields_ = [("a", c_int8)]
+
+
+class S2(Structure):
+    _fields_ = [("a", c_int16)]
+
+
+class S4(Structure):
+    _fields_ = [("a", c_int)]
+
+
+class S8(Structure):
+    _fields_ = [("a", c_int64)]
+
+
+class S8b(Structure):
+    _fields_ = [("a", c_int), ("b", c_int)]
+
+
+class S16(Structure):
+    _fields_ = [("a", c_int), ("b", c_int64)]
+
+
+class S16b(Structure):
+    _fields_ = [("a", c_int), ("b", c_int), ("c", c_double)]
+
+
+class S32(Structure):
+    _fields_ = [("x", c_double), ("y", c_double), ("z", c_double), ("w", c_double)]
+
+
+print("sizes:", sizeof(S1), sizeof(S2), sizeof(S4), sizeof(S8), sizeof(S8b),
+      sizeof(S16), sizeof(S16b), sizeof(S32))
+print("aligns:", alignmentof(S16), alignmentof(S16b))
+
+g1 = DEMO.s1_echo
+g1.argtypes = [S1]
+g1.restype = S1
+print("s1:", g1(S1(41)).a)
+
+g2 = DEMO.s2_echo
+g2.argtypes = [S2]
+g2.restype = S2
+print("s2:", g2(S2(-21)).a)
+
+g4 = DEMO.s4_echo
+g4.argtypes = [S4]
+g4.restype = S4
+print("s4:", g4(S4(77)).a)
+
+g8 = DEMO.s8_echo
+g8.argtypes = [S8]
+g8.restype = S8
+print("s8:", g8(S8(-2000)).a)
+
+g8b = DEMO.s8b_echo
+g8b.argtypes = [S8b]
+g8b.restype = S8b
+r = g8b(S8b(3, 9))
+print("s8b swap:", r.a, r.b)
+
+gs16 = DEMO.s16_sum
+gs16.argtypes = [S16]
+gs16.restype = c_int64
+print("s16_sum:", gs16(S16(-7, 1000000000000)))
+
+g16b = DEMO.s16b_echo
+g16b.argtypes = [S16b]
+g16b.restype = S16b
+r = g16b(S16b(10, 20, 1.25))
+print("s16b:", r.a, r.b, r.c)
+
+g32 = DEMO.s32_scale
+g32.argtypes = [S32, c_double]
+g32.restype = S32
+r = g32(S32(1, 2, 3, 4), 2.5)
+print("s32:", r.x, r.y, r.z, r.w)
+
+
+class NEST(Structure):
+    _fields_ = [("inner", S16), ("tail", c_int)]
+
+
+gn = DEMO.nested_sum
+gn.argtypes = [POINTER(NEST)]
+gn.restype = c_int64
+n = NEST(S16(1, 2), 3)
+print("nested_sum:", gn(pointer(n)))
+
+gnm = DEMO.nested_mk
+gnm.argtypes = [c_int, c_int64, c_int]
+gnm.restype = NEST
+n2 = gnm(5, 6, 7)
+print("nested_mk:", n2.inner.a, n2.inner.b, n2.tail)
+
+
+class BITS(Structure):
+    _fields_ = [("a", c_uint, 3), ("b", c_uint, 5), ("c", c_int, 24)]
+
+
+print("bits size:", sizeof(BITS))
+gb = DEMO.bits_echo
+gb.argtypes = [BITS]
+gb.restype = BITS
+r = gb(BITS(3, 17, -1000))
+print("bits:", r.a, r.b, r.c)
+br = DEMO.bits_raw
+br.argtypes = [POINTER(BITS)]
+br.restype = c_uint
+bb = BITS(5, 2, 1)
+print("bits_raw:", br(pointer(bb)))
+
+
+class U8(Union):
+    _fields_ = [("u", c_uint64), ("d", c_double)]
+
+
+gu = DEMO.union_dbl
+gu.argtypes = [U8]
+gu.restype = c_double
+uv = U8()
+uv.d = 21.5
+print("union_dbl:", gu(uv))
+
+# ---- ③ u64 全域往返 ----
+cu = c_uint64(18446744073709551615)
+print("u64 rt:", cu.value)
+cu.value = 1
+print("u64 set:", cu.value)
+
+# ---- ④ msvcrt 实调 ----
+st = MSVCRT.strlen
+st.argtypes = [c_char_p]
+st.restype = c_size_t
+print("strlen:", st(b"hello ctypes"))
+
+at = MSVCRT.atoi
+at.argtypes = [c_char_p]
+at.restype = c_int
+print("atoi:", at(b"-4242"))
+
+
+class DIV_T(Structure):
+    _fields_ = [("quot", c_int), ("rem", c_int)]
+
+
+dv = MSVCRT.div
+dv.argtypes = [c_int, c_int]
+dv.restype = DIV_T
+d = dv(-17, 5)
+print("div:", d.quot, d.rem)
+
+dst = create_string_buffer(8)
+mc = MSVCRT.memcpy
+mc.argtypes = [c_void_p, c_void_p, c_size_t]
+mc.restype = c_void_p
+mc(byref(dst), b"ctypes!", 8)
+print("memcpy:", string_at(addressof(dst), 7))
+
+# ---- ⑤ CFUNCTYPE 回调 ----
+CMP = CFUNCTYPE(c_int, c_int, c_int)
+tri = DEMO.call_tri
+tri.argtypes = [c_int, c_int, CMP]
+tri.restype = c_int
+print("call_tri:", tri(6, 7, CMP(lambda a, b: a * 10 + b)))
+
+fold = DEMO.fold
+fold.argtypes = [POINTER(c_int), c_int, CMP]
+fold.restype = c_int
+IntArr = c_int * 6
+ia = IntArr(1, 2, 3, 4, 5, 6)
+print("fold:", fold(pointer(ia), 6, CMP(lambda a, b: a + b)))
+
+
+def boom(a, b):
+    raise ValueError("boom")
+
+
+old = tri(1, 2, CMP(boom))  # 回调内异常 → 零返回存活
+print("cb-exc:", old)
+
+qs = MSVCRT.qsort
+qs.argtypes = [c_void_p, c_size_t, c_size_t, CFUNCTYPE(c_int, c_void_p, c_void_p)]
+qs.restype = None
+arr = c_int * 5
+arr = arr(5, 2, 9, 1, 7)
+import _ctypes as _ct
+
+
+def asc(pa, pb):
+    return _ct.getfield(pa, 0, 5) - _ct.getfield(pb, 0, 5)
+
+
+qs(arr._addr, 5, 4, CFUNCTYPE(c_int, c_void_p, c_void_p)(asc))
+print("qsort asc:", [v for v in arr])
+
+# ---- ⑥ 变参 ----
+sv = DEMO.sum_var
+sv.restype = c_int
+print("sum_var:", sv(3, 10, 20, 30))
+
+# ---- ⑦ wchar 族（Win=UTF-16 码元 2B——插件 sizeof 真值分派）----
+from ctypes import c_wchar, c_wchar_p, wstring_at, create_unicode_buffer
+print("wchar size:", ctypes.sizeof(c_wchar))
+
+cw = c_wchar("Z")
+print("c_wchar:", cw.value)
+cw.value = 97
+assert cw.value == "a"
+
+wbuf = create_unicode_buffer("héllo wörld", 32)
+print("wstr len:", ctypes._ctypes.wchar_size() == 2)  # 平台真值透出（恒真自证）
+wlen = DEMO.wstr_len
+wlen.argtypes = [c_wchar_p]
+wlen.restype = ctypes.c_size_t
+print("wstr_len:", wlen(wbuf))
+assert wlen(wbuf) == len("héllo wörld")
+
+wsum = DEMO.wstr_sum
+wsum.argtypes = [c_wchar_p]
+wsum.restype = ctypes.c_uint
+print("wstr_sum:", wsum("A語"))
+
+wup = DEMO.wstr_upper
+wup.argtypes = [c_wchar_p]
+wup.restype = None
+wup(wbuf)
+# 靶函数仅 ASCII a-z 大写化（é/ö 不动——C 语义精确对拍）
+assert wstring_at(ctypes.addressof(wbuf)) == "HéLLO WöRLD"
+print("wstr_upper:", wstring_at(ctypes.addressof(wbuf)))
+
+wat = DEMO.wstr_at
+wat.argtypes = [c_wchar_p, ctypes.c_size_t]
+wat.restype = c_wchar
+print("wstr_at:", wat("xyz", 1))
+assert wat("語文", 0) == "語"
+
+wp = c_wchar_p("你好")
+assert wp.value == "你好"
+wp.value = "世→界"
+assert wp.value == "世→界"
+print("wchar_p roundtrip:", wp.value)
+
+# 非 BMP：UTF-16 代理对编解码往返（Win 2B 码元路径）
+wbuf2 = create_unicode_buffer(chr(0x1F600) + "x", 8)
+s2 = wstring_at(ctypes.addressof(wbuf2))
+assert s2 == chr(0x1F600) + "x" and len(s2) == 2
+print("surrogate ok:", True)
+
+
+class WCMIX(ctypes.Structure):
+    _fields_ = [("c", c_wchar), ("v", ctypes.c_int)]
+
+
+print("wcmix size:", ctypes.sizeof(WCMIX))
+wm = DEMO.wcmix_sum
+wm.argtypes = [ctypes.POINTER(WCMIX)]
+wm.restype = ctypes.c_int64
+w5 = WCMIX("A", 500)
+print("wcmix:", wm(ctypes.pointer(w5)))
+assert wm(ctypes.pointer(w5)) == ord("A") + 500
+
+print("317 OK")

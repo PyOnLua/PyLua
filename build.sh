@@ -99,6 +99,39 @@ $CXX $CXXFLAGS $INC -o build/pylua  cli/pylua_main.cpp  $OBJS build/yyjson.o bui
 $CXX $CXXFLAGS $INC -o build/pyluac cli/pyluac_main.cpp $OBJS build/yyjson.o build/miniz.o $NET_LIBS
 $CXX $CXXFLAGS $INC -o build/tests  tests/test_all.cpp  $OBJS build/yyjson.o build/miniz.o $NET_LIBS
 
+# ---- ctypes 二进制底座插件 _ctypes.pil（2026-11-23 轮）：libffi 3.4.8 vendored ----
+# 剪枝集见 third_party/libffi/README.md：Win x64 = ffiw64.c+win64.S（ffi64.c 在 win
+# 下不编——FFI_UNIX64 仅存在于非 win ffitarget 分支）；POSIX x64 = ffi64.c+unix64.S。
+# 产物落 build/Lib/（<exe>/Lib 槽发现；embed-kit 随包另拷）——.pil 永为外置文件。
+# 须先于 embed-kit 段（kit 随包拷贝消费该产物）
+FFI=third_party/libffi
+if ! (cd "$FFI" && sha256sum -c MANIFEST.sha256 --quiet); then
+  echo "FATAL: libffi vendored tree checksum mismatch ($FFI/MANIFEST.sha256)"; exit 1
+fi
+FFI_INC="-I$FFI/include -I$FFI/src/x86"
+mkdir -p build/obj_ffi
+# 🔴 dlmalloc.c 不单独编译：USE_DL_PREFIX/USE_LOCKS 等宏在 closures.c 的
+# #include 前奏里定义——独立 TU 会导出未加前缀的 malloc/calloc/free/realloc，
+# DLL 的 CRT 启动绑定后死循环（2026-11-23 实证：DllMain calloc 自递归）。它只作
+# closures.c 的头文件式消费存在。
+case "$("$CC_" -dumpmachine)" in
+  *mingw*|*windows*)
+    FFI_SRC="$FFI/src/prep_cif.c $FFI/src/types.c $FFI/src/closures.c $FFI/src/tramp.c $FFI/src/x86/ffiw64.c $FFI/src/x86/win64.S" ;;
+  *)
+    FFI_SRC="$FFI/src/prep_cif.c $FFI/src/types.c $FFI/src/closures.c $FFI/src/tramp.c $FFI/src/x86/ffi64.c $FFI/src/x86/unix64.S" ;;
+esac
+FFI_OBJS=""
+for s in $FFI_SRC; do
+  o="build/obj_ffi/$(echo "$s" | tr '/' '_').o"
+  "$CC_" $OPT -c "$s" $FFI_INC -o "$o"
+  FFI_OBJS="$FFI_OBJS $o"
+done
+"$CC_" $OPT -shared -fPIC -Isrc $FFI_INC src/ext/ctypes/ctypes_core.c $FFI_OBJS -o build/Lib/_ctypes.pil
+
+# ---- ctypes 测试靶 DLL（suite 317）：struct 按值全尺寸/位域/union/嵌套/回调/变参 ----
+if [ "$MINGW" = 1 ]; then DEMO_EXT=dll; else DEMO_EXT=so; fi
+"$CC_" $OPT -shared -fPIC tests/ctypes_demo.c -o "build/Lib/ctypes_demo.$DEMO_EXT"
+
 # ---- 嵌入分发：静态库 + 动态库（第三方宿主两种引入形态）----
 ar rcs build/libpylua.a $OBJS build/yyjson.o build/miniz.o
 if [ "$MINGW" = 1 ]; then
@@ -125,6 +158,8 @@ cp "build/$DYLIB" "$KIT/lib/"
 # v0.15 脚本标准库随包（.pyl 源；含 _prelude.pyl）。kit 内目录名用 stdlib/——
 # 🔴 Win 大小写不敏感，"Lib" 与 lib/（库存放）同目录会混装
 mkdir -p "$KIT/stdlib" && cp stdlib/*.pyl "$KIT/stdlib/"
+# _ctypes.pil 随包（ctypes 二进制底座；外置文件依赖——embed 单文件形态不含，文档明示）
+cp build/Lib/_ctypes.pil "$KIT/stdlib/"
 cat > "$KIT/README.md" <<EOF
 # PyLua embed-kit（v0.14.0）
 
@@ -180,4 +215,4 @@ done
 # 纯 C、仅含 src/host/pylua_ext.h（公共 ABI）——与宿主零符号耦合；.pil 为约定
 # 扩展名（Windows 下即 dll、POSIX 下即 so，加载器按完整路径不挑扩展名）
 "$CC_" $OPT -shared -fPIC -Isrc tests/ext/testext.c -o build/testext.pil
-echo "== OK: pylua/pyluac/tests/testext.pil + libpylua.a + $DYLIB + embed-kit =="
+echo "== OK: pylua/pyluac/tests/testext.pil + Lib/_ctypes.pil + libpylua.a + $DYLIB + embed-kit =="

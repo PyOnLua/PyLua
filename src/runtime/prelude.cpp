@@ -261,13 +261,45 @@ static Module* run_script_module(VM& vm, const char* name) {
   return exec_std_module(vm, name, p);
 }
 
+// 懒载内嵌回退（2026-11-23 ctypes 轮；import.cpp 磁盘探测落空后调用）：embed 构建
+// 下 LAZY 名单模块（threads/ctypes…）无磁盘文件也可 import——文件形态恒优先
+//（开发树不被内嵌副本遮蔽，回退仅在七步探测全落空后）。非 embed 构建恒 miss
+//（桩 pyl_embedded_std 返回 0）。threads 走 import.cpp 特判挂点（需 natives 注入），
+// 本通道服务其余懒载模块（如 ctypes）。
+Module* pyl_import_embedded(VM& vm, const char* stem) {
+  const char* esrc = nullptr;
+  uint32_t elen = 0;
+  const unsigned char* eplc = nullptr;
+  uint32_t eplen = 0;
+  int kind = pyl_embedded_std(stem, &esrc, &elen, &eplc, &eplen);
+  if (kind == 0) return nullptr;
+  char chunk[64];
+  snprintf(chunk, sizeof chunk, "<std:%s>", stem);
+  if (kind == 2) {
+    Proto* q = pyl_deserialize_buf(vm, eplc, eplen, chunk);
+    if (q) {
+      PinGuard pq(vm, v_ptrv(q));  // L3：OOM 构造窗（resolve_std_proto 同型）
+      q->module_name = pyl_str_c(vm, stem);
+      return exec_std_module(vm, stem, q);
+    }
+    // 坏内嵌 .plc 自愈：降级 SRC（与 resolve_std_proto 同契约）
+  }
+  Proto* p = pyl_compile(vm, esrc, elen, chunk, stem);
+  if (!p) {
+    fprintf(stderr, "pylua: FATAL embedded std '%s' compilation failed\n", stem);
+    abort();
+  }
+  return exec_std_module(vm, stem, p);
+}
+
 Value n_reduce(VM& vm, uint32_t args_base, int nargs, Dict* kw);  // runtime.cpp
 
 void rt_run_script_modules(VM& vm) {
   if (getenv("PYLUA_NO_PRELUDE")) return;
   // 急载名单 + 装载序（依赖序：io 先于 gzip 的 import io；zlib native 已先行注册）。
-  // 🔴 与 tools/embed_stdlib.py EAGER 两处同步（新增急载模块改两处；懒载模块零登记
-  // ——import 自然探测）。脚本本体见 stdlib/<name>.pyl（源头，勿直接改本文件）
+  // 🔴 与 tools/embed_stdlib.py EAGER 两处同步（新增急载模块改两处）；懒载名单在
+  // embed_stdlib.py LAZY（运行期零登记——import 自然探测，embed 构建经
+  // pyl_import_embedded 回退）。脚本本体见 stdlib/<name>.pyl（源头，勿直接改本文件）
   static const char* STD_EAGER[] = {
     "itertools",
     "functools",

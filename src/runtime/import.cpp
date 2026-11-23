@@ -134,7 +134,8 @@ static Module* import_pil_module(VM& vm, Str* name, const std::string& path) {
     pyl_error(vm, EXC_IMPORT, "loadlib: symbol '%s' not found in library '%s'",
               sym.c_str(), path.c_str());
   void* vfn = pyl_dylib_sym(lib, "pyl_abi_version");
-  if (vfn && ((int (*)(void))vfn)() != PYL_ABI_VERSION)
+  // v2 起门放宽：plugin ≤ host 放行（表尾追加单调向后兼容；与 n_loadlib 同口径）
+  if (vfn && ((int (*)(void))vfn)() > PYL_ABI_VERSION)
     pyl_error(vm, EXC_IMPORT,
               "loadlib: ABI version mismatch in library '%s' (host %d)",
               path.c_str(), PYL_ABI_VERSION);
@@ -545,6 +546,13 @@ Module* pyl_import_module(VM& vm, Str* name) {
     }
     if (fs::is_regular_file(cand.c_str()))
       return import_pil_module(vm, name, cand);
+  }
+  // 内嵌懒载回退（2026-11-23 ctypes 轮）：embed 构建下 LAZY 名单模块（threads/
+  // ctypes…）无磁盘文件也可 import——七步探测全落空才到此（文件形态恒优先）。
+  // 仅顶层名（内嵌形态无包语义；threads 特判在前已处理）
+  if (!memchr(name->data, '.', name->len)) {
+    Module* em = pyl_import_embedded(vm, name->data);
+    if (em) return em;
   }
   pyl_error(vm, EXC_IMPORT, "No module named '%s'", name->data);
 }
