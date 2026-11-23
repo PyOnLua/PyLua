@@ -659,9 +659,9 @@ static Value n_map(VM& vm, uint32_t args_base, int nargs, Dict*) {
       break;
     }
     Value r = pyl_call(vm, ARG(0), vals, nits);
-    uint32_t pr = gc_pin(vm, r);
+    // 微冗余摘除（2026-11-23 pin 审计）：r 到 push 间零 GC 点，list_push 扩容窗
+    // 内部已自钉 v（object.cpp 同族）——原 pr 钉为双重覆盖
     list_push(vm, out, r);
-    gc_unpin(vm, pr);
     for (int k = 0; k < nits; k++) gc_unpin(vm, vp[k]);
   }
   gc_unpin(vm, pi);

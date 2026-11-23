@@ -261,7 +261,12 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       Instance* in = (Instance*)o;
       Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__repr__"));
       if (f != VAL_UNDEF) {
+        // 咽喉点内置 pin（L2，2026-11-23 pin 审计）：__repr__ 重入期操作数挂根——
+        // pyl_call 入口 stack_grow 的 emergency 窗在实参入栈复制之前（pyl_hash/eq/
+        // cmp/truthy/len/contains 同族，宿主 fresh 值直调面）
+        uint32_t pv = gc_pin(vm, v);
         Value r = pyl_call(vm, f, &v, 1);
+        gc_unpin(vm, pv);
         PinGuard rp(vm, r);  // L3：r 仅存 C 局部——strvalue 的 __str__ 重入可触发 GC
         return pyl_strvalue(vm, r);  //（__repr__ 返回实例形态）
       }
@@ -280,7 +285,11 @@ Str* pyl_strvalue(VM& vm, Value v) {
     Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__str__"));
     if (f == VAL_UNDEF) f = type_find_attr(vm, in->type, pyl_str_c(vm, "__repr__"));
     if (f != VAL_UNDEF) {
+      // 咽喉点内置 pin（L2，2026-11-23 pin 审计）：__str__/__repr__ 重入期操作数挂根
+      // （入口 stack_grow emergency 窗；str 快路径与本分支前均零开销）
+      uint32_t pv = gc_pin(vm, v);
       Value r = pyl_call(vm, f, &v, 1);
+      gc_unpin(vm, pv);
       PinGuard rp(vm, r);  // L3：递归 strvalue 的 __str__ 重入可 GC
       if (v_is_ptr(r) && v_ptr(r)->tt == T_STR) return (Str*)v_ptr(r);
       return pyl_strvalue(vm, r);

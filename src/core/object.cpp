@@ -650,7 +650,14 @@ bool pyl_ne(VM& vm, Value a, Value b) {
       Value f = type_find_attr(vm, ((Instance*)v_ptr(lhs))->type, pyl_str_c(vm, "__ne__"));
       if (f != VAL_UNDEF) {
         Value args[2] = {lhs, pair[i][1]};
-        return v_truthy_raw(pyl_call(vm, f, args, 2));  // 类字典持 f（实例→type 根链），免 pin
+        // 咽喉点内置 pin（L2，2026-11-23 pin 审计）：__ne__ 重入期双操作数挂根（f
+        // 仍走类字典根链免钉；rhs 门控=pyl_contains 口径，tagged 标量无根语义）
+        uint32_t p1 = gc_pin(vm, lhs);
+        uint32_t p2 = v_is_ptr(pair[i][1]) ? gc_pin(vm, pair[i][1]) : 0;
+        bool r = v_truthy_raw(pyl_call(vm, f, args, 2));
+        if (p2) gc_unpin(vm, p2);
+        gc_unpin(vm, p1);
+        return r;
       }
     }
   }
@@ -695,11 +702,13 @@ bool pyl_eq(VM& vm, Value a, Value b) {
         if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
           Value args[2] = {lhs, rhs};
           // 咽喉点内置 pin（L2）：__eq__ 重入期间双侧操作数挂根（rhs 可为调用方
-          // fresh 容器——args[1] 在用户代码内被读）；非实例对不经此路径零开销
+          // fresh 容器——args[1] 在用户代码内被读）；非实例对不经此路径零开销。
+          // rhs 门控（2026-11-23 pin 审计）：rhs 可为立即数（tagged 标量无根语义，
+          // list_push/pyl_contains 同口径）
           uint32_t p1 = gc_pin(vm, lhs);
-          uint32_t p2 = gc_pin(vm, rhs);
+          uint32_t p2 = v_is_ptr(rhs) ? gc_pin(vm, rhs) : 0;
           bool r = v_truthy_raw(pyl_call(vm, f, args, 2));
-          gc_unpin(vm, p2);
+          if (p2) gc_unpin(vm, p2);
           gc_unpin(vm, p1);
           return r;
         }
@@ -721,9 +730,9 @@ bool pyl_eq(VM& vm, Value a, Value b) {
         if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
           Value args[2] = {lhs, rhs};
           uint32_t p1 = gc_pin(vm, lhs);  // 咽喉点内置 pin（L2）：同上
-          uint32_t p2 = gc_pin(vm, rhs);
+          uint32_t p2 = v_is_ptr(rhs) ? gc_pin(vm, rhs) : 0;  // rhs 门控：同上
           bool r = v_truthy_raw(pyl_call(vm, f, args, 2));
-          gc_unpin(vm, p2);
+          if (p2) gc_unpin(vm, p2);
           gc_unpin(vm, p1);
           return r;
         }
@@ -794,9 +803,9 @@ bool pyl_eq(VM& vm, Value a, Value b) {
         if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
           Value args[2] = {lhs, rhs};
           uint32_t p1 = gc_pin(vm, lhs);  // 咽喉点内置 pin（L2）：同 try_eq
-          uint32_t p2 = gc_pin(vm, rhs);
+          uint32_t p2 = v_is_ptr(rhs) ? gc_pin(vm, rhs) : 0;  // rhs 门控：同上
           bool r = v_truthy_raw(pyl_call(vm, f, args, 2));
-          gc_unpin(vm, p2);
+          if (p2) gc_unpin(vm, p2);
           gc_unpin(vm, p1);
           return r;
         }
@@ -2267,7 +2276,11 @@ Value pyl_getiter(VM& vm, Value v) {
         Instance* in = (Instance*)o;
         Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__iter__"));
         if (f != VAL_UNDEF) {
+          // 咽喉点内置 pin（L2，2026-11-23 pin 审计）：__iter__ 重入期操作数挂根
+          //（pyl_call 入口 stack_grow emergency 窗在实参入栈复制之前；容器支线零开销）
+          uint32_t pv = gc_pin(vm, v);
           Value r = pyl_call(vm, f, &v, 1);
+          gc_unpin(vm, pv);
           if (v_is_ptr(r) && (v_ptr(r)->tt == T_ITER || v_ptr(r)->tt == T_COROUTINE ||
               (v_ptr(r)->tt == T_INSTANCE))) return r;
           pyl_error(vm, EXC_TYPE, "__iter__ returned non-iterator of type '%s'", pyl_type_name(vm, r));
@@ -2388,8 +2401,13 @@ bool pyl_iternext(VM& vm, Value iter, Value* out) {
     Instance* in = (Instance*)o;
     Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__next__"));
     if (f == VAL_UNDEF) pyl_error(vm, EXC_TYPE, "'%s' object is not an iterator", pyl_type_name(vm, iter));
+    // 咽喉点内置 pin（L2，2026-11-23 pin 审计）：__next__ 重入期迭代器挂根（入口
+    // stack_grow emergency 窗；r 的后窗=vm.err 根（pyl_throw 首行）/出参交调用方）
+    uint32_t pi = gc_pin(vm, iter);
     Value r;
-    if (pyl_pcall(vm, f, &iter, 1, &r) == 0) { *out = r; return true; }
+    int rc = pyl_pcall(vm, f, &iter, 1, &r);
+    gc_unpin(vm, pi);
+    if (rc == 0) { *out = r; return true; }
     if (exc_is(vm, r, EXC_STOPITER)) return false;
     pyl_throw(vm, r);
   }

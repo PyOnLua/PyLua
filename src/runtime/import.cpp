@@ -108,8 +108,8 @@ static Module* ensure_package(VM& vm, const char* pkgname) {
   m->globals = nullptr;
   m->name = key;
   m->globals = pyl_new_dict(vm);
+  // 微冗余摘除（2026-11-23 pin 审计）：驻留 Str 键无重入面、dict_set rehash 内自钉
   Str* kname = pyl_str_c(vm, "__name__");
-  gc_pin(vm, v_ptrv(kname));
   dict_set(vm, m->globals, v_ptrv(kname), v_ptrv(key));
   dict_set(vm, vm.modules, v_ptrv(key), v_ptrv(m));
   gc_unpin_frame(vm, pf);  // m 已注册
