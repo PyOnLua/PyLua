@@ -6,9 +6,12 @@
 // 构建后拷贝；可执行经 <exe>/Lib 槽命中，CWD 无关）；部署形态 = 可执行 + Lib/ 同放
 //（python.exe+Lib 同构），或 PYLUAPATH / 宿主 pyl_add_path 注入。
 //
-// 可选内嵌构建（机制保留）：src/runtime/prelude_src.inc 存在时（tools/embed_stdlib.py
-// gen 产物——.plc 字节码优先于 .pyl 源码；--plc-only 为纯字节码无明文形态）优先用
-// 内嵌条目，deser 失败自愈降级文件探测。.inc 不检入仓库，缺省不存在 = 纯文件装载。
+// 可选内嵌构建（须显式指定，2026-11-23）：./build.sh <mode> embed 自动跑
+// tools/embed_stdlib.py gen 产 src/runtime/prelude_src.inc（.plc 字节码优先于 .pyl 源码；
+// --plc-only 为纯字节码无明文形态）并定义 PYLUA_EMBED_STDLIB；优先用内嵌条目，deser
+// 失败自愈降级文件探测。.inc 不检入仓库。
+// 🔴 .inc 存在本身不生效——挂接由宏守卫（下方 #ifdef）：普通/缺省构建恒纯文件装载，
+// 陈旧 .inc 残留不得静默翻转构建形态。
 //
 // PYLUA_NO_PRELUDE=1：跳过全部装载（裸 VM 调试——异常类不可用）。
 // 幂等：rt_run_prelude/rt_run_script_modules 经缓存去重，pyl_load_stdlib 可重入。
@@ -25,8 +28,15 @@ namespace fs = std::filesystem;
 
 namespace pyl {
 
+// 内嵌挂接 = 双层守卫：须显式定义 PYLUA_EMBED_STDLIB（./build.sh <mode> embed）且 .inc 在位。
+// 仅 .inc 存在而未定义宏 → 走下方桩（恒 miss → 文件装载），陈旧产物不生效；
+// 定义了宏却缺 .inc → #error 响亮失败（显式请求不得静默降级）。
+#ifdef PYLUA_EMBED_STDLIB
 #if __has_include("prelude_src.inc")
 #include "prelude_src.inc"  // 可选内嵌构建（tools/embed_stdlib.py gen 产物；勿手改）
+#else
+#error "PYLUA_EMBED_STDLIB defined but src/runtime/prelude_src.inc is missing — run: python tools/embed_stdlib.py gen"
+#endif
 #else
 // 默认构建（无内嵌）：恒 miss → 文件装载
 static int pyl_embedded_std(const char*, const char**, uint32_t*,
@@ -144,7 +154,7 @@ void rt_run_prelude(VM& vm) {
   if (!p) {
     // 裸 VM：无异常类（首个 raise 即崩）。stderr 提示部署形态。
     fprintf(stderr, "pylua: stdlib not found on sys.path (bare VM; place Lib/ beside "
-                    "the executable, set PYLUAPATH, or build with prelude_src.inc)\n");
+                    "the executable, set PYLUAPATH, or build embedded: ./build.sh release embed)\n");
     return;
   }
   // 环境直接绑定 builtins：类定义落入内建命名空间

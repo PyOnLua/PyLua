@@ -3,15 +3,19 @@
 #   extract       一次性迁移：从 prelude.cpp 内嵌 blob 提取 17 段脚本 → stdlib/*.pyl
 #                 （含往返逐字节校验：重编码 ↔ 原文 diff，证明解析无损）
 #   gen [--plc-only]  可选内嵌构建：stdlib/*.pyl|*.plc → src/runtime/prelude_src.inc
-#                 （.plc 优先——pyluac -o 产物 v7 加密；--plc-only 缺 .plc 即报错）
+#                 （.plc 优先——pyluac -o 产物 v7 加密，且须新鲜 mtime ≥ .pyl，陈旧回退
+#                  SRC；--plc-only 缺/陈旧 .plc 即报错）
 # 形态裁定（2026-11-22）：不再追求单一二进制发行——脚本库以文件为主（bootstrap 从
 # sys.path 装载），内嵌机制仅保留为可选能力；本脚本是内嵌通道的唯一生成器。
-# .inc 不检入仓库（.gitignore）；prelude.cpp 经 __has_include 挂接，缺省=纯文件装载。
+# .inc 不检入仓库（.gitignore）。🔴 挂接须显式（2026-11-23）：prelude.cpp 经
+# PYLUA_EMBED_STDLIB 宏守卫 + __has_include 双层挂接——.inc 存在本身不生效，防陈旧
+# 产物静默翻转构建形态；缺省/普通构建 = 纯文件装载。
 # 用法示例：
 #   python tools/embed_stdlib.py extract
+#   ./build.sh release embed                    # 内嵌构建（自动 gen + 定义宏；推荐入口）
+#   EMBED_GEN_FLAGS=--plc-only ./build.sh release embed   # 纯字节码形态（须先逐模块编译）
 #   ./build/pyluac -o stdlib/io.pyl stdlib/io.pyl   # 每模块（扩展名自动 .plc）
-#   python tools/embed_stdlib.py gen --plc-only
-#   ./build.sh                                        # 内嵌构建（.inc 存在时启用）
+#   python tools/embed_stdlib.py gen                # 亦可手工生成（仅产 .inc，不含宏）
 
 import argparse
 import os
@@ -210,11 +214,18 @@ def cmd_gen(args):
         ident = c_ident(name)
         plc = os.path.join(STDLIB, name + ".plc")
         pyl = os.path.join(STDLIB, name + ".pyl")
-        if os.path.isfile(plc):
+        # .plc 采用条件 = 与运行期邻位缓存同款新鲜规则（import.cpp：mtime(.plc) ≥ mtime(.pyl)
+        # 才走 deser 快路径）；无 .pyl 的纯字节码树无法判新鲜，照用。陈旧 .plc 回退 SRC——
+        # build.sh embed 每次自动 gen，若照收陈旧 .plc 会把旧字节码静默内嵌
+        if os.path.isfile(plc) and (not os.path.isfile(pyl)
+                                    or os.path.getmtime(plc) >= os.path.getmtime(pyl)):
             entries.append((name, "PLC", ident, os.path.getsize(plc)))
         elif args.plc_only:
-            raise SystemExit(f"FATAL: --plc-only 但缺 {name}.plc（pyluac -o 产出）")
+            raise SystemExit(f"FATAL: --plc-only 但 {name}.plc 缺失或陈旧（mtime < .pyl）"
+                             f"——重跑 pyluac -o 产出")
         elif os.path.isfile(pyl):
+            if os.path.isfile(plc):
+                print(f"  note: {name}.plc 陈旧（mtime < .pyl）→ 回退 SRC")
             entries.append((name, "SRC", ident, os.path.getsize(pyl)))
         else:
             raise SystemExit(f"FATAL: stdlib/{name}.pyl 缺失")
@@ -222,6 +233,7 @@ def cmd_gen(args):
     w = out.extend
     w("// prelude_src.inc — 由 tools/embed_stdlib.py gen 生成（勿手改；不检入仓库）。\n".encode())
     w("// 可选内嵌构建专用：缺省不存在 = 纯文件装载（默认；pylua 从 sys.path 找 Lib/）。\n".encode())
+    w("// 本文件存在本身不生效：prelude.cpp 须定义 PYLUA_EMBED_STDLIB（./build.sh <mode> embed）才挂接。\n".encode())
     w("// 条目形态：PLC = pyluac 产 .plc（v7 加密；反序列化装载＜省编译且无明文源）优先于 SRC。\n\n".encode())
     for name, kind, ident, _sz in entries:
         if kind == "SRC":

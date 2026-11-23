@@ -3,6 +3,7 @@
 #   + 嵌入分发双形态：build/libpylua.a（静态）/ build/pylua.dll|libpylua.so（动态）
 #   + build/embed-kit/（第三方头件包：include/{pyl.h,host/*} + lib/*）
 #   + 嵌入示例门禁（examples/*.cpp 编译运行）
+# 用法：./build.sh [release|debug|apicheck|trace] [embed]（embed = 内嵌标准库，见下方「内嵌标准库」段）
 # 依赖：yyjson 0.13.0 + miniz 3.1.2（vendored，构建期校验；见 third_party/*/README.md）
 # （libuv 曾于 v0.7 引入、v0.8.1 移除——asyncio 为纯脚本无栈实现，无外部 I/O 依赖）
 # 
@@ -14,7 +15,11 @@ cd "$(dirname "$0")"
 
 CXX="${CXX:-g++}"
 CC_="${CC:-gcc}"
-MODE="${1:-release}"   # release | debug | apicheck
+MODE="${1:-release}"   # release | debug | apicheck | trace
+EMBED="${2:-}"         # embed = 内嵌标准库；缺省空 = 纯文件装载（缺省形态）
+if [ -n "$3" ] || { [ -n "$EMBED" ] && [ "$EMBED" != "embed" ]; }; then
+  echo "usage: ./build.sh [release|debug|apicheck|trace] [embed]" >&2; exit 1
+fi
 OPT="-O2"; [ "$MODE" = "debug" ] && OPT="-O0 -g"
 # apicheck 档（2026-11-22，Lua -DLUA_USE_APICHECK 同型）：栈协议/GC 不变式断言族全开
 # ——发布零影响（全 #ifdef），回归一次复现即定位（./build.sh apicheck）
@@ -22,6 +27,18 @@ if [ "$MODE" = "apicheck" ]; then OPT="-O1 -g -DPYLUA_APICHECK"; fi
 if [ "$MODE" = "trace" ]; then OPT="-O1 -g -DPYLUA_APICHECK -DPYL_VM_TRACE"; fi  # 法证临时档（勿提交）
 CXXFLAGS="-std=c++20 -fno-exceptions -fno-rtti -Wall -Wextra -Wno-unused-parameter -Wno-maybe-uninitialized -Wno-clobbered -Wno-unused-function $OPT"
 INC="-Isrc -Ithird_party/yyjson -Ithird_party/miniz"
+
+# ---- 内嵌标准库（须显式第二参；2026-11-23 裁定：.inc 文件存在性不再生效）----
+# embed = 自动跑 tools/embed_stdlib.py gen 产新鲜 src/runtime/prelude_src.inc + 定义
+# PYLUA_EMBED_STDLIB（prelude.cpp 宏守卫的挂接条件）；普通构建零 python 依赖、恒纯文件
+# 装载。遗留 .inc 在普通构建下被宏守卫忽略——仅提示，防陈旧产物静默翻转构建形态。
+# 纯字节码无明文形态：EMBED_GEN_FLAGS=--plc-only ./build.sh release embed（须先逐模块 pyluac -o）。
+if [ "$EMBED" = "embed" ]; then
+  "${PY:-python}" tools/embed_stdlib.py gen $EMBED_GEN_FLAGS
+  CXXFLAGS="$CXXFLAGS -DPYLUA_EMBED_STDLIB"
+elif [ -f src/runtime/prelude_src.inc ]; then
+  echo "note: src/runtime/prelude_src.inc 存在但被忽略（内嵌须显式 ./build.sh $MODE embed）"
+fi
 
 SRC=$(find src -name '*.cpp' | sort)
 mkdir -p build build/obj build/tmp   # build/tmp：suite 155/160 的 os.mkdir 暂存父目录（非递归）
@@ -135,8 +152,9 @@ stdlib/ 为脚本标准库（每模块一个 .pyl；含 _prelude.pyl 异常类�
   1. 文件放入宿主可执行旁的 Lib/ 目录（桌面经 <exe>/Lib 槽自动发现，零代码）；
   2. 移动端/自定义布局：vm_create 后 pyl_add_path(vm, "<目录绝对路径>") 再
      pyl_load_stdlib(vm) 补装载（幂等）。
-可选内嵌构建（免放置）：python tools/embed_stdlib.py gen 后重编本库
-（--plc-only 纯字节码无明文源码形态）。
+可选内嵌构建（免放置）：./build.sh release embed（自动生成内嵌表并重编本库；
+EMBED_GEN_FLAGS=--plc-only 纯字节码无明文源码形态）。.inc 存在本身不生效——
+普通构建恒纯文件装载（prelude.cpp 宏守卫）。
 
 注意：内核 -fno-exceptions -fno-rtti；宿主 C++ 异常不得穿越 pyl_* 边界。
 MSVC 暂不支持（存量不兼容）；限 GCC/Clang（MinGW-w64 验证）。
