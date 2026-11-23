@@ -75,9 +75,10 @@ template <> struct Conv<const char*> {
 
 // ---------------- STL 容器族（模板递归 → 任意嵌套）----------------
 // to 方向填装纪律：容器在建→填期间挂 gc_pin（同内核 json_from_yy/rd_sample 先例）。
-// 注：当前引擎 gc_alloc 不回收、回收仅在解释器安全点（gc.cpp），纯标量/字符串填
-// 装实际无安全点——pin 在此是契约纪律而非当下必需：不依赖内核实现细节，且封死
-// dict_set→pyl_eq/pyl_hash 的脚本重入通道（__eq__/__hash__ 钩子即安全点）。
+// 注（2026-11-23 pin 审计勘误）：gc_alloc/pyl_realloc_checked 失败→emergency
+// gc_full（gc.cpp，2026-11-22 起）可扫仅 C 局部持有者——pin 除契约纪律外在
+// OOM 压力窗当下必需；常规态回收在解释器安全点，且 pin 封死 dict_set→
+// pyl_eq/pyl_hash 的脚本重入通道（__eq__/__hash__ 钩子即安全点）。
 // dict 键另短 pin：键转完到 dict_set 之间隔着值的转换。from 方向零 VM 分配 → 无需 pin。
 // from 严格口径：vector 只收 list、pair/tuple 只收 tuple（不符 TypeError）——
 // 与 Python 的 list/tuple 类型分野一致，映射保持双射。

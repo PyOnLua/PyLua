@@ -310,16 +310,15 @@ void rt_register_zlib(VM& vm) {
   m->globals = nullptr;
   m->name = pyl_str_c(vm, "zlib");
   m->globals = pyl_new_dict(vm);
-  Str* kname = pyl_str_c(vm, "__name__");
-  gc_pin(vm, v_ptrv(kname));
-  dict_set(vm, m->globals, v_ptrv(kname), v_ptrv(m->name));
+  Str* kname = pyl_str_c(vm, "__name__");  // 微冗余摘除（2026-11-23 pin 审计）：驻留 Str
+  dict_set(vm, m->globals, v_ptrv(kname), v_ptrv(m->name));  // 键无重入面、dict_set rehash 内自钉
   dict_set(vm, vm.modules, v_ptrv(m->name), v_ptrv(m));
 
   // zlib.error（继承 Exception；压缩/解压失败抛其实例——仿 re.error）
   {
     Value cc;
+    // 微冗余摘除（2026-11-23 pin 审计）：builtins 键域 Str/Type 无实例 __eq__ 重入
     Str* kcc = pyl_str_c(vm, "__create_class__");
-    gc_pin(vm, v_ptrv(kcc));
     if (dict_get(vm, vm.builtins, v_ptrv(kcc), &cc) &&
         vm.exc_types[EXC_EXCEPTION]) {
       Value bases[1] = {v_ptrv(vm.exc_types[EXC_EXCEPTION])};
@@ -332,9 +331,8 @@ void rt_register_zlib(VM& vm) {
       gc_pin(vm, args[2]);
       Value cls = pyl_call(vm, cc, args, 3);
       gc_pin(vm, cls);
-      Str* kerr = pyl_str_c(vm, "error");
-      gc_pin(vm, v_ptrv(kerr));
-      dict_set(vm, m->globals, v_ptrv(kerr), cls);
+      Str* kerr = pyl_str_c(vm, "error");  // 微冗余摘除（2026-11-23 pin 审计）：cls 钉
+      dict_set(vm, m->globals, v_ptrv(kerr), cls);  // 覆盖 kerr 构造窗、dict_set 内自钉
     }
   }
 
@@ -345,10 +343,9 @@ void rt_register_zlib(VM& vm) {
   // 底座是 miniz（非官方 zlib）——版本串如实上报，quirk 记档
   {
     Str* kv = pyl_str_c(vm, "ZLIB_VERSION");
-    gc_pin(vm, v_ptrv(kv));
+    gc_pin(vm, v_ptrv(kv));  // 必留：ver 为非驻留串——下方构造的 gc_alloc 窗需 kv 有根
     Str* ver = pyl_str_c(vm, "3.1.2");
-    gc_pin(vm, v_ptrv(ver));  // 非标识符串不驻留——键值各钉跨 rehash 窗
-    dict_set(vm, m->globals, v_ptrv(kv), v_ptrv(ver));
+    dict_set(vm, m->globals, v_ptrv(kv), v_ptrv(ver));  // ver 微冗余摘除：rehash 内自钉
   }
   gc_unpin_frame(vm, pf);
 }

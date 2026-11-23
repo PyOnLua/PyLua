@@ -1114,27 +1114,36 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
       out = yyjson_mut_obj(doc);
       if (!ctx.sort_keys) {
         for (uint32_t k = 0; k < d->esize; k++) {
-          if (d->entries[k].k == VAL_UNDEF) continue;
-          uint32_t kpin = gc_pin(vm, d->entries[k].k);
-          Str* ks = pyl_strvalue(vm, d->entries[k].k);  // 键 str() 化（可重入脚本）
+          Value kv0 = d->entries[k].k;  // 位级先拷贝：strvalue 重入（用户 __str__）可
+          if (kv0 == VAL_UNDEF) continue;  // rehash/增删——重入后 entries 下标 k 不可信
+          uint32_t kpin = gc_pin(vm, kv0);
+          Str* ks = pyl_strvalue(vm, kv0);  // 键 str() 化（可重入脚本）
           uint32_t spin = gc_pin(vm, v_ptrv(ks));
           yyjson_mut_val* kv = yyjson_mut_strncpy(doc, ks->data, ks->len);
           gc_unpin(vm, spin);
-          yyjson_mut_val* vv = json_to_yy(vm, doc, d->entries[k].v, depth + 1, ctx);
+          // 值经 dict_get 重取（键对象位级不变=同键，取现值位；键被重入删除 → 跳过
+          // ——dict_get 重验+restart 同型，CPython 迭代中增删的宽松近似）
+          Value cur;
+          bool live = dict_get(vm, d, kv0, &cur);
+          yyjson_mut_val* vv = live ? json_to_yy(vm, doc, cur, depth + 1, ctx) : nullptr;
           gc_unpin(vm, kpin);
-          yyjson_mut_obj_add(out, kv, vv);
+          if (vv) yyjson_mut_obj_add(out, kv, vv);
         }
-      } else {  // ③ sort_keys：键 str() 化后按字典序。容器 pin 着 → entries 根可达；
-        struct KV { Str* k; Value v; uint32_t spin; };  // spin = 键串保活槽
+      } else {  // ③ sort_keys：键 str() 化后按字典序。
+        // 2026-11-23 pin 审计·json 另案收口：k 位级先拷贝 + 原键钉到发码毕（重入可
+        // 删键+GC——下标复读错位与键对象失根后 dict_get 判据悬垂两类窗）；值改发码
+        // 时 dict_get 重取现值（键被删 → 跳过；与非 sort_keys 分支同口径，且值不再
+        // 滞留 C++ vector 跨后续键 __str__ 重入——原实现两窗俱在）
+        struct KV { Str* k; Value key; uint32_t spin; uint32_t kp; };  // spin=键串/kp=原键保活槽
         std::vector<KV> kvs;
         kvs.reserve(d->elive);
         for (uint32_t k = 0; k < d->esize; k++) {
-          if (d->entries[k].k == VAL_UNDEF) continue;
-          uint32_t kpin = gc_pin(vm, d->entries[k].k);
-          Str* ks = pyl_strvalue(vm, d->entries[k].k);
-          gc_unpin(vm, kpin);
+          Value kv0 = d->entries[k].k;  // 位级先拷贝（同上：重入后下标失效）
+          if (kv0 == VAL_UNDEF) continue;
+          uint32_t kp = v_is_ptr(kv0) ? gc_pin(vm, kv0) : 0;  // 原键先钉（重入可删键+GC）
+          Str* ks = pyl_strvalue(vm, kv0);
           uint32_t sp = gc_pin(vm, v_ptrv(ks));
-          kvs.push_back({ks, d->entries[k].v, sp});
+          kvs.push_back({ks, kv0, sp, kp});
         }
         std::sort(kvs.begin(), kvs.end(), [](const KV& a, const KV& b) {
           uint32_t n = a.k->len < b.k->len ? a.k->len : b.k->len;
@@ -1142,11 +1151,13 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
           return c != 0 ? c < 0 : a.k->len < b.k->len;
         });
         for (auto& e2 : kvs) {
+          Value cur;
+          if (!dict_get(vm, d, e2.key, &cur)) continue;  // 键被重入删除 → 跳过
           yyjson_mut_val* key = yyjson_mut_strncpy(doc, e2.k->data, e2.k->len);
-          yyjson_mut_val* vv = json_to_yy(vm, doc, e2.v, depth + 1, ctx);
+          yyjson_mut_val* vv = json_to_yy(vm, doc, cur, depth + 1, ctx);
           yyjson_mut_obj_add(out, key, vv);
         }
-        for (auto& e2 : kvs) gc_unpin(vm, e2.spin);
+        for (auto& e2 : kvs) { if (e2.kp) gc_unpin(vm, e2.kp); gc_unpin(vm, e2.spin); }
       }
       ctx.active.erase(o);
       break;
