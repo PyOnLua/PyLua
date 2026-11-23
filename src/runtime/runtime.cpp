@@ -129,15 +129,22 @@ static Value n_len(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return pyl_int(vm, (int64_t)pyl_len(vm, ARG(0)));
 }
 
-static Value n_type(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  NARGC(nargs, 1);
-  if (v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_TYPE) return v_ptrv(vm.prim_types[PK_TYPE]);
-  if (v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_SET && ((Set*)v_ptr(ARG(0)))->frozen)
+// type(x) 单参逻辑公共化（2026-11-23：type 改类对象暴露后由 prim_type_call PK_TYPE
+// 承接构造——range 偏差详解 #4 同病理同修法；原 n_type native 注册退役删除）
+Value pyl_type_of(VM& vm, Value v) {
+  if (v_is_ptr(v) && v_ptr(v)->tt == T_TYPE) return v_ptrv(vm.prim_types[PK_TYPE]);
+  if (v_is_ptr(v) && v_ptr(v)->tt == T_SET && ((Set*)v_ptr(v))->frozen)
     return v_ptrv(vm.frozenset_type);
-  PrimKind k = pyl_prim_kind(vm, ARG(0));
-  if (k == PK_NONE && v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_INSTANCE)
-    return v_ptrv(((Instance*)v_ptr(ARG(0)))->type);
+  PrimKind k = pyl_prim_kind(vm, v);
+  if (k == PK_NONE && v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE)
+    return v_ptrv(((Instance*)v_ptr(v))->type);
   return v_ptrv(vm.prim_types[k]);
+}
+// type(name, bases, dict) 三参动态建类（CPython metaclass 通路）：与 __create_class__
+// 同体（n_create_class 校验/C3/分配原样复用；实参已驻 args_base 起）
+static Value n_create_class(VM&, uint32_t, int, Dict*);
+Value pyl_create_class_call(VM& vm, uint32_t args_base, int nargs) {
+  return n_create_class(vm, args_base, nargs, nullptr);
 }
 
 static Value n_repr(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -1703,7 +1710,10 @@ static Native* reg_native(VM& vm, const char* name, NativeFn fn) {
 void rt_register_core(VM& vm) {
   reg_native(vm, "print", n_print);
   reg_native(vm, "len", n_len);
-  reg_native(vm, "type", n_type);
+  // type 暴露为类对象（2026-11-23）：原 reg_native 覆盖致 print(type) 报内建函数、
+  // issubclass(type, object)/isinstance(x, type) 不可用——range 偏差详解 #4 同病理
+  // 同修法（构造语义移 prim_type_call PK_TYPE；type(x) 原样，另解锁 type(n,b,d) 建类）
+  dict_set(vm, vm.builtins, v_ptrv(pyl_str_c(vm, "type")), v_ptrv(vm.prim_types[PK_TYPE]));
   reg_native(vm, "repr", n_repr);
   reg_native(vm, "isinstance", n_isinstance);
   reg_native(vm, "__match_seq", mn_match_seq);    // match 序列模式（v0.4）

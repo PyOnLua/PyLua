@@ -1387,6 +1387,12 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs) {
     }
     case PK_BYTES: case PK_BYTEARRAY:  // bytes()/bytearray()（v0.10）
       return bytes_ctor(vm, t->prim_kind == PK_BYTEARRAY, args_base, a0, nargs);
+    case PK_TYPE: {  // type(x) 取类型 / type(name, bases, dict) 动态建类（2026-11-23：
+      // type 改类对象暴露后的构造承接——default 落 VAL_UNDEF 会写空槽，必须显式接住）
+      if (nargs == 3) return pyl_create_class_call(vm, args_base, nargs);
+      if (nargs != 1) pyl_error(vm, EXC_TYPE, "type() takes 1 or 3 arguments");
+      return pyl_type_of(vm, a0);
+    }
     default: break;
   }
   return VAL_UNDEF;

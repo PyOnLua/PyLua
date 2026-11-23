@@ -8,6 +8,12 @@
 print(isinstance(1, object), isinstance('a', object), isinstance(None, object))
 print(isinstance([], object), isinstance(type, object), isinstance(object, object))
 print(issubclass(bool, object), issubclass(int, object), issubclass(dict, object))
+# type 暴露为类对象（2026-11-23 修复：原 native 函数覆盖致 issubclass(type,·) 不可用）
+print(type)
+print(type(type), isinstance(int, type), issubclass(type, object))
+D = type('D', (object,), {'m': lambda self: 'dm'})
+print(isinstance(D, type), issubclass(D, object))
+print(D().m())
 class A:
     def m(self):
         return 1

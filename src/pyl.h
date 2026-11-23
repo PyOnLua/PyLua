@@ -684,6 +684,8 @@ Value pyl_call(VM& vm, Value f, Value* args, uint32_t nargs);      // 通用调�
 Value pyl_call_kw(VM& vm, Value f, Value* args, uint32_t nargs, Dict* kw);
 Value pyl_make_module_fn(VM& vm, Proto* p, Dict* env);  // 模块顶层闭包：proto 包 0 号 upvalue=env 的零参函数（eval/exec/REPL 同型）
 uint32_t pyl_utf8_get(const uint8_t* p, uint32_t* adv);  // 快解码码点（str 内部恒合法 UTF-8；codec.cpp）
+Value pyl_type_of(VM& vm, Value v);        // type(x) 单参逻辑（prim_type_call PK_TYPE 复用；2026-11-23 type 改类对象暴露）
+Value pyl_create_class_call(VM& vm, uint32_t args_base, int nargs);  // type(name, bases, dict) 三参建类（__create_class__ 同体）
 [[noreturn]] void pyl_throw(VM& vm, Value exc);
 [[noreturn]] void pyl_error(VM& vm, ExcKind kind, const char* fmt, ...) __attribute__((format(printf, 3, 4)));
 Value pyl_make_exc(VM& vm, ExcKind kind, const char* msg);
