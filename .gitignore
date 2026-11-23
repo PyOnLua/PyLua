@@ -13,6 +13,9 @@ build-/
 *.tar.gz
 *.zip
 *.7z
+*.log
+*.log.*
+*.out
 # editors
 .vscode/
 .idea/
