@@ -1,4 +1,4 @@
-// pylua_ext.h — PyOnLua 二进制扩展库（.pil 插件）公共 C ABI，v1（loadlib，v0.12）
+// pylua_ext.h — PyOnLua 二进制扩展库（.pil 插件）公共 C ABI（v1=v0.12；v2=2026-11-23 表尾追加）
 // ============================================================================
 // 这是插件作者唯一需要包含的头：纯 C99 自含（仅 <stdint.h>/<stddef.h>），
 // 不依赖 pyl.h / 不链接宿主符号——api 经 pyl_ApiV1 函数指针表传入（每次调用
@@ -10,8 +10,9 @@
 //     import x 命中 x.pil 时自动调用（模块名点分→下划线：import a.b → a/b.pil
 //     的 pyl_module_a_b）；loadlib(path, "pyl_module_x") 手动取得后调用亦同。
 //     通常：api->new_module 建 Module → module_set 导出函数/常量 → 返回 Module。
-//   int pyl_abi_version(void)   （可选）返回编译时 PYL_ABI_VERSION；导出且与宿主
-//     不符即拒载（未导出视为 v1）。
+//   int pyl_abi_version(void)   （可选）返回编译时 PYL_ABI_VERSION；宿主放行
+//     plugin ≤ host（表尾追加单调向后兼容——v1 插件跑在 v2 宿主上合法），plugin
+//     更新于宿主即拒载（未导出视为 v1）。
 //
 // 【ABI 承诺】pyl_ApiV1 布局与函数语义自 v1 起冻结：新能力只能表尾追加函数指针
 // 或经 struct_size 探测——已有槽位与语义永不变更。
@@ -51,15 +52,15 @@
 //     str_data 非 NUL 结尾，靠出参 n 定界。len() 是脚本语义（str 为字符数），
 //     str_data 的 n 是字节数——两个口径。
 //   - 数值：new_int 全 int64 域（超 int48 自动升 bigint）；as_int 对超 int64 的
-//     bigint 置 ok=0（位数级访问非 v1 能力）。
+//     bigint 置 ok=0（v2 起正域可走 as_int_u64/new_int_u64 全 u64 通道）。
 //   - 安全模型：插件是受信原生代码（与宿主同权限），无沙箱——只加载可信来源。
 // ============================================================================
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
 
-// ---- ABI 版本 ----
-#define PYL_ABI_VERSION 1
+// ---- ABI 版本（v2：仅表尾追加 raise_value/new_int_u64，旧槽零变更）----
+#define PYL_ABI_VERSION 2
 
 #if defined(__GNUC__) || defined(__clang__)
 #define PYL_API_NORETURN __attribute__((noreturn))
@@ -114,7 +115,7 @@ typedef struct pyl_obj_hooks {
   void (*free)(void* self);  // GC 回收钩子（可 NULL = 无需清理）
 } pyl_obj_hooks;
 
-// ---- v1 API 表（30 函数；布局冻结，只能尾加）----
+// ---- API 表（v1 = 30 函数；v2 表尾追加 3 = 33。布局冻结，只能尾加）----
 struct pyl_ApiV1 {
   int abi_version;  // 恒 = PYL_ABI_VERSION
 
@@ -168,6 +169,20 @@ struct pyl_ApiV1 {
   // —— 生命周期（规则 b：跨分配性 api 调用持值时的显式临时根）——
   int  (*pin)(pyl_vm*, pyl_value);    // → 句柄
   void (*unpin)(pyl_vm*, int handle);
+
+  // ---- v2 表尾追加（2026-11-23 ctypes 轮；ABI 冻结承诺下的唯一演进方式）----
+  void (*raise_value)(pyl_vm*, pyl_value exc) PYL_API_NORETURN;  // 抛既有异常对象
+                                                  //（脚本层自定义异常类实例——如
+                                                  // ctypes.ArgumentError；ExcKind 查表
+                                                  // 之外的正式通道。noreturn 同 api->raise：
+                                                  // 调用点须可放弃，不得持有需清理的 C 资源）
+  pyl_value (*new_int_u64)(pyl_vm*, uint64_t);    // u64 全正域：≤INT64_MAX 同 new_int，
+                                                  // 超域升 bigint（c_uint64/c_size_t 返回
+                                                  // 值通道）
+  uint64_t (*as_int_u64)(pyl_vm*, pyl_value, int* ok);  // int48/bool/Int64 直取；
+                                                  // BigInt 在 [0, 2^64) 正域精确取值
+                                                  //（负值/超域 ok=0）——new_int_u64 的
+                                                  // 对偶读通道（u64 字段回写场景）
 };
 
 #ifdef __cplusplus

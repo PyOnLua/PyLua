@@ -179,6 +179,33 @@ static int x_truth(pyl_vm* v, pyl_value val, int* err) {
 
 // —— 构造 ——
 static pyl_value x_new_int(pyl_vm* v, int64_t i) { return pyl_int(as_vm(v), i); }
+static pyl_value x_new_int_u64(pyl_vm* v, uint64_t u) {  // v2：u64 全正域（超域升 bigint）
+  VM& vm = as_vm(v);
+  if (u <= (uint64_t)INT64_MAX) return pyl_int(vm, (int64_t)u);
+  return bi_canonical(vm, bi_from_u64(vm, u));
+}
+static uint64_t x_as_int_u64(pyl_vm* v, pyl_value val, int* ok) {  // v2：u64 正域读回
+  Value x = val;
+  if (ok) *ok = 1;
+  if (v_is_int(x)) {
+    int64_t i = v_int(x);
+    if (i < 0) { if (ok) *ok = 0; return 0; }
+    return (uint64_t)i;
+  }
+  if (x == VAL_TRUE) return 1;
+  if (x == VAL_FALSE) return 0;
+  if (v_is_ptr(x) && v_ptr(x)->tt == T_INT64) {
+    int64_t i = ((Int64*)v_ptr(x))->v;
+    if (i < 0) { if (ok) *ok = 0; return 0; }
+    return (uint64_t)i;
+  }
+  if (v_is_bigint(x)) {
+    uint64_t u = 0;
+    if (bi_as_u64((BigInt*)v_ptr(x), &u)) return u;
+  }
+  if (ok) *ok = 0;
+  return 0;
+}
 static pyl_value x_new_float(double d) { return v_dblv(d); }  // 无分配（NaN 归一化）
 static pyl_value x_new_str(pyl_vm* v, const char* s, size_t n) {
   VM& vm = as_vm(v);
@@ -379,6 +406,9 @@ static void x_raise(pyl_vm* v, const char* fmt, ...) {
   va_end(ap);
   pyl_error(vm, EXC_RUNTIME, "%s", buf);  // noreturn（longjmp——调用点须可放弃）
 }
+static void x_raise_value(pyl_vm* v, pyl_value exc) {
+  pyl_throw(as_vm(v), exc);  // v2：抛既有异常对象（noreturn——同 x_raise 调用点纪律）
+}
 
 // —— 生命周期 ——
 static int x_pin(pyl_vm* v, pyl_value val) {
@@ -391,7 +421,7 @@ static void x_unpin(pyl_vm* v, int handle) {
 
 }  // namespace
 
-// v1 API 表实例（object.cpp T_PLUGIN 分发共用——pyl.h extern 声明）
+// API 表实例（v2；object.cpp T_PLUGIN 分发共用——pyl.h extern 声明）
 const pyl_ApiV1 pyl_ext_api_v1 = {
     PYL_ABI_VERSION,
     x_arg, x_nargs, x_kwarg,
@@ -402,6 +432,7 @@ const pyl_ApiV1 pyl_ext_api_v1 = {
     x_str_data, x_bytes_data, x_as_int, x_as_float, x_len, x_getitem, x_getattr,
     x_pcall, x_raise,
     x_pin, x_unpin,
+    x_raise_value, x_new_int_u64, x_as_int_u64,
 };
 
 // ---- loadlib(path, symbol) 内建 ----
@@ -425,11 +456,12 @@ static Value n_loadlib(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!fn)
     pyl_error(vm, EXC_IMPORT, "loadlib: symbol '%s' not found in library '%s'",
               sym->data, path->data);
-  // ABI 版本探测（可选符号；未导出视为 v1）
+  // ABI 版本探测（可选符号；未导出视为 v1）。v2 起门放宽为 plugin ≤ host 放行
+  //（表尾追加单调向后兼容）；plugin 更新于宿主才拒载
   void* vfn = pyl_dylib_sym(lib, "pyl_abi_version");
   if (vfn) {
     int pv = ((int (*)(void))vfn)();
-    if (pv != PYL_ABI_VERSION)
+    if (pv > PYL_ABI_VERSION)
       pyl_error(vm, EXC_IMPORT,
                 "loadlib: ABI version mismatch in library '%s' (plugin %d, host %d)",
                 path->data, pv, PYL_ABI_VERSION);

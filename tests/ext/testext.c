@@ -250,6 +250,50 @@ static pyl_value f_churn(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   return api->new_int(vm, total);
 }
 
+// ---------------- v2 槽回归（2026-11-23 ctypes 轮）----------------
+static pyl_value f_u64_max(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                           int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)nargs; (void)kw; (void)user;
+  return api->new_int_u64(vm, 0xFFFFFFFFFFFFFFFFull);  // 超域升 bigint
+}
+
+static pyl_value f_u64_bits(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                            int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  if (nargs != 1) api->raise(vm, "u64_bits expects 1 arg");
+  int ok = 0;
+  long long lo = api->as_int(vm, api->arg(vm, 0), &ok);
+  if (!ok || lo < 0 || lo > 0xFFFFFFFFll) api->raise(vm, "u64_bits expects uint32 payload");
+  return api->new_int_u64(vm, 0x8000000000000000ull | (uint64_t)(uint32_t)lo);
+}
+
+static pyl_value f_as_int_ok(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                             int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  if (nargs != 1) api->raise(vm, "as_int_ok expects 1 arg");
+  int ok = 0;
+  api->as_int(vm, api->arg(vm, 0), &ok);  // bigint 超域应 ok=0（契约复核）
+  return ok ? PYL_TRUE : PYL_FALSE;
+}
+
+static pyl_value f_raise_value(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                               int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  if (nargs != 1) api->raise(vm, "raise_value expects 1 arg");
+  api->raise_value(vm, api->arg(vm, 0));  // v2：抛既有异常对象（noreturn）
+  return PYL_NONE;  // 不可达
+}
+
+static pyl_value f_u64_echo(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                            int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  if (nargs != 1) api->raise(vm, "u64_echo expects 1 arg");
+  int ok = 0;
+  uint64_t u = api->as_int_u64(vm, api->arg(vm, 0), &ok);  // v2：bigint 正域读回
+  if (!ok) api->raise(vm, "u64_echo: not a u64 value");
+  return api->new_int_u64(vm, u ^ 0x5A5A5A5A5A5A5A5Aull);
+}
+
 // ---------------- 模块入口 ----------------
 pyl_value pyl_module_testext(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                              int nargs, pyl_kw* kw, void* user) {
@@ -272,6 +316,11 @@ pyl_value pyl_module_testext(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   api->module_set(vm, m, "make", api->new_function(vm, f_make, NULL));
   api->module_set(vm, m, "stats", api->new_function(vm, f_stats, NULL));
   api->module_set(vm, m, "churn", api->new_function(vm, f_churn, NULL));
+  api->module_set(vm, m, "u64_max", api->new_function(vm, f_u64_max, NULL));
+  api->module_set(vm, m, "u64_bits", api->new_function(vm, f_u64_bits, NULL));
+  api->module_set(vm, m, "as_int_ok", api->new_function(vm, f_as_int_ok, NULL));
+  api->module_set(vm, m, "raise_value", api->new_function(vm, f_raise_value, NULL));
+  api->module_set(vm, m, "u64_echo", api->new_function(vm, f_u64_echo, NULL));
   api->unpin(vm, h);
   return m;
 }

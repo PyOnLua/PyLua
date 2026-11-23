@@ -269,6 +269,17 @@ static Value dunder_arith(VM& vm, Op op, Value a, Value b) {
     Value f = type_find_attr(vm, ((Instance*)v_ptr(b))->type, pyl_str_c(vm, rnames[idx]));
     if (f != VAL_UNDEF) { Value rargs[2] = {b, a}; return pyl_call(vm, f, rargs, 2); }
   }
+  // 类对象操作符（2026-11-23 ctypes 轮）：近似 CPython 元类操作符——`c_int * 5`
+  // 经类自身 attrs 查 __mul__，以 (cls, n) 显式实参调用（type_find_attr 返回未绑定
+  // 原函数；元类语义由类级函数显式收 cls 首参）。反射侧同理 __rXxx__
+  if (v_is_ptr(a) && v_ptr(a)->tt == T_TYPE) {
+    Value f = type_find_attr(vm, (Type*)v_ptr(a), pyl_str_c(vm, lnames[idx]));
+    if (f != VAL_UNDEF) return pyl_call(vm, f, args, 2);
+  }
+  if (v_is_ptr(b) && v_ptr(b)->tt == T_TYPE) {
+    Value f = type_find_attr(vm, (Type*)v_ptr(b), pyl_str_c(vm, rnames[idx]));
+    if (f != VAL_UNDEF) { Value rargs[2] = {b, a}; return pyl_call(vm, f, rargs, 2); }
+  }
   return VAL_UNDEF;
 }
 

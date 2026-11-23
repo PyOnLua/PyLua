@@ -393,6 +393,33 @@ BigInt* bi_from_i64(VM& vm, int64_t v) {
   return b;
 }
 
+// u64 正域（2026-11-23 ctypes 轮）：>INT64_MAX 时唯一的整数构造通道（宿主内供
+// new_int_u64 ABI 槽）；≤INT64_MAX 收敛 bi_from_i64 同径
+BigInt* bi_from_u64(VM& vm, uint64_t v) {
+  if (v <= (uint64_t)INT64_MAX) return bi_from_i64(vm, (int64_t)v);
+  uint32_t buf[3];
+  uint32_t n = 0;
+  while (v) {
+    buf[n++] = (uint32_t)(v % BI_BASE);
+    v /= BI_BASE;
+  }
+  BigInt* b = bi_alloc(vm, n, false);
+  memcpy(b->limbs, buf, n * sizeof(uint32_t));
+  return b;
+}
+
+// u64 正域读回（as_int_u64 ABI 槽内供）：负值/超 [0,2^64) 返回 false
+bool bi_as_u64(BigInt* b, uint64_t* out) {
+  if (b->neg) return false;
+  if (b->len == 0) { *out = 0; return true; }
+  if (b->len > 3) return false;  // ≥10^18*10^9 量级上界粗判，下方精确复核
+  __uint128_t acc = 0;
+  for (uint32_t i = b->len; i-- > 0;) acc = acc * BI_BASE + b->limbs[i];
+  if (acc > (__uint128_t)UINT64_MAX) return false;
+  *out = (uint64_t)acc;
+  return true;
+}
+
 BigInt* bi_from_base(VM& vm, int base, const char* digits, uint32_t n) {
   // 逐位 r = r*base + d（乘加均在肢上原位；扩肢重分配）
   BigInt* r = bi_alloc(vm, 2, false);

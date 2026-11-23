@@ -36,6 +36,48 @@ if st[0] != 200 or st[1] != 200:
 # 跨调用持值 pin 纪律 + 高频构造 churn（stress 下 UAF 即崩/投毒即现形）
 print("churn:", testext.churn(3000))
 
+# v2 槽回归（2026-11-23 ctypes 轮）：u64 正域 / 自定义异常对象抛出
+u = testext.u64_max()
+if u != 18446744073709551615:
+    print("FAIL: new_int_u64 max", u)
+    sys.exit(1)
+if testext.as_int_ok(u):
+    print("FAIL: as_int should reject bigint u64")
+    sys.exit(1)
+hi = testext.u64_bits(305419896)  # 0x12345678 → 0x8000000012345678
+if hi != 9223372037160195704:
+    print("FAIL: new_int_u64 hi", hi)
+    sys.exit(1)
+if testext.as_int_ok(42) is not True:
+    print("FAIL: as_int normal int")
+    sys.exit(1)
+
+class GateError(Exception):
+    pass
+try:
+    testext.raise_value(GateError("v2 raise_value"))
+    print("FAIL: raise_value did not raise")
+    sys.exit(1)
+except GateError as e:
+    if "v2 raise_value" not in str(e):
+        print("FAIL: raise_value payload", e)
+        sys.exit(1)
+print("u64 gate: ok")
+
+# 引擎：类对象操作符（dunder_arith T_TYPE 分支——ctypes `c_int * n` 前置件）
+class MulBox:
+    def __mul__(cls, n):
+        return ("boxed", n)
+    def __rmul__(cls, n):
+        return ("rboxed", n)
+if MulBox * 3 != ("boxed", 3) or 4 * MulBox != ("rboxed", 4):
+    print("FAIL: T_TYPE operator dispatch")
+    sys.exit(1)
+if MulBox() * 2 != ("boxed", 2):  # 实例路径语义不变（T_INSTANCE 分支既有行为）
+    print("FAIL: instance operator path changed")
+    sys.exit(1)
+print("type-op gate: ok")
+
 # 多 VM：threads worker 在独立 VM 里 import 同一 .pil（库共享 + 入口可重入）
 import threads
 t = threads.spawn("worker.ext_probe")

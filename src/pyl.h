@@ -549,6 +549,8 @@ inline bool v_is_bigint(Value v) {
 }
 BigInt* bi_of_value(VM& vm, Value v);          // int48/Int64/BigInt → BigInt（借用指针）
 BigInt* bi_from_i64(VM& vm, int64_t v);        // |v| 可超 i64 界（如 INT64_MIN 取幅度）
+BigInt* bi_from_u64(VM& vm, uint64_t v);       // u64 正域（>INT64_MAX 唯一通道；new_int_u64 槽内供）
+bool    bi_as_u64(BigInt* b, uint64_t* out);   // u64 正域读回（as_int_u64 槽内供；负/超域 false）
 BigInt* bi_from_dec(VM& vm, const char* s, uint32_t n, bool* ok);   // 十进制（含 ± 与 _）
 BigInt* bi_from_base(VM& vm, int base, const char* digits, uint32_t n);  // 2/8/10/16 无符号数字串
 Str*    bi_to_str(VM& vm, BigInt* b);
@@ -798,7 +800,7 @@ void*   pyl_dylib_sym(void* lib, const char* sym);                   // → 符�
 void    rt_register_loadlib(VM& vm);  // loadlib 内建 + 插件入口包装助手（runtime/loadlib.cpp）
 // import .pil 分支共用：把已解析的插件入口符号包成可调用 Native（ExtFn 盒 immortal）
 Value   pyl_ext_wrap_entry(VM& vm, void* fn, void* user, const char* name);
-// v1 C ABI 表实例（runtime/loadlib.cpp 定义；object.cpp T_PLUGIN 分发共用）
+// C ABI 表实例（v2 = v1 表尾追加 2 槽；runtime/loadlib.cpp 定义；object.cpp T_PLUGIN 分发共用）
 extern const pyl_ApiV1 pyl_ext_api_v1;
 // v0.13 .plz（zip 归档）import 通道 + zlib/gzip/zipfile 模块（miniz 3.1.2 底座）：
 //   读者 per-VM 缓存（mtime+size 失效）；import 侧错误走 EXC_IMPORT（sys.path 上的
@@ -814,6 +816,9 @@ void rt_run_prelude(VM& vm);
 // v0.15 宿主补装载：vm_create 期 bootstrap 找不到 stdlib（移动端随包资源位/自定义
 // Lib 布局）时——pyl_add_path 注入路径后调用补齐 _prelude + 脚本标准库。幂等可重入
 void pyl_load_stdlib(VM& vm);
+// 懒载内嵌回退（import.cpp 磁盘探测落空后调；2026-11-23 ctypes 轮）：embed 构建下
+// LAZY 名单模块无磁盘文件也可 import；非 embed 构建恒 nullptr
+Module* pyl_import_embedded(VM& vm, const char* stem);
 // v0.12：CLI 填充 sys.argv（改写 sys 模块 argv list；argv[0]=脚本路径或 '-c'）
 void pyl_set_argv(VM& vm, int argc, char** argv);
 Value native_register_module(VM& vm, const char* modname);   // 返回 Module，往其 globals 塞函数
