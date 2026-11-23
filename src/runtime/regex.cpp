@@ -734,8 +734,10 @@ struct REmitter {
 };
 
 // ---------------- 执行器 ----------------
-// 递归回溯；抛错需要 VM——经线程局部槽保存（嵌套 re 调用保存/恢复）
-static VM*& re_vm_slot() { static VM* v = nullptr; return v; }
+// 递归回溯；抛错需要 VM——经线程局部槽保存（嵌套 re 调用保存/恢复）。
+// thread_local：一线程一 VM 多 universe 并发 regex 时错误各归各 VM（2026-11-23 审计：
+// 进程级 static 曾使深层回溯超限的 pyl_error 可能打到别的线程的 VM）
+static VM*& re_vm_slot() { static thread_local VM* v = nullptr; return v; }
 struct ReVmGuard {
   VM* saved;
   explicit ReVmGuard(VM& vm) : saved(re_vm_slot()) { re_vm_slot() = &vm; }

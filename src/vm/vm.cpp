@@ -937,6 +937,13 @@ static void stack_translate(VM& vm, Coroutine* co, Value* ns, uint32_t nsz) {
   }
 }
 
+// 旧栈投毒（法证，PYLUA_GC_POISON 门控）：搬迁后旧块释放前整体填充 0xDD——悬垂
+// 栈指针读写立即显影而非静默复用（poison×294 族手段常驻化；CPython debug
+// allocator 填充 / Lua 硬栈测试同型）。默认关零开销
+static void stack_poison_old(VM& vm, Value* old, uint32_t oldsz) {
+  if (vm.gc.poison) memset(old, 0xDD, (size_t)oldsz * sizeof(Value));
+}
+
 static void stack_grow(VM& vm, Coroutine* co, uint32_t need) {
   if (need <= co->stacksize) return;
   if (need > PYL_MAX_STACK)
@@ -949,6 +956,7 @@ static void stack_grow(VM& vm, Coroutine* co, uint32_t need) {
   fprintf(stderr, "[stk] GROW co=%p %u->%u top=%u\n", (void*)co, co->stacksize, nsz, co->stack_top);
 #endif
   stack_translate(vm, co, ns, nsz);
+  stack_poison_old(vm, co->stack, co->stacksize);
   vm.alloc_fn(vm.alloc_ud, co->stack, co->stacksize * sizeof(Value), 0);
   co->stack = ns;
   co->stacksize = nsz;
@@ -975,6 +983,7 @@ void stack_shrink_memory(VM& vm, Coroutine* co) {
   fprintf(stderr, "[stk] SHRINK co=%p %u->%u top=%u\n", (void*)co, co->stacksize, nsz, co->stack_top);
 #endif
   stack_translate(vm, co, ns, nsz);
+  stack_poison_old(vm, co->stack, co->stacksize);
   vm.alloc_fn(vm.alloc_ud, co->stack, co->stacksize * sizeof(Value), 0);
   co->stack = ns;
   co->stacksize = nsz;
@@ -1702,15 +1711,15 @@ enter_loop:;
 // 触发场景：生成器小栈（pyl_resume 首恢复仅 n+2+64 槽）内 `p / 'x'` 走
 // __truediv__ 深链扩栈，结果写往旧缓冲静默丢（R(A) 保持旧值）。CI 节点 malloc
 // 独立分配（ci_alloc），指针恒稳——只需重取 base。
-//
 // 【B 轨 2026-11-23】上述"调用后重取再写回"已结构化收进被调函数：重入调用族
 //（arith/unary/cmp/eq/ne/len/contains/truthy/getattr/getitem/tryget/iter/next）
 // 提供 dst 尾参同名重载（pyl.h 注），算毕经恒稳 ci 的 base 写回——OP 体退化为
-// 无指针一行式，散装 REBASE 纪律点从 32 处退役至本宏仅存个位数残留（yield/
-// gc_check 裸 continue 等控制流位）。**新增重入型 OP 纪律：被调函数加 dst 重载，
+// 无指针一行式，散装 REBASE 宏已删（零调用；控制流位的裸 continue 重取各带注释，
+// 如 TAILCALL gc_check 后）。**新增重入型 OP 纪律：被调函数加 dst 重载，
 // OP 体不持跨调用指针**（表达式形态 `R(a) = f(...)` 在 C++17 右先左后序下 lhs
 // 经陈旧 base 求值=写旧块——GETATTR 慢路径曾因此漏网，已根治）。
-#define REBASE() do { ci = vm.co->ci; base = ci->base; } while (0)
+// （历史锚：REBASE() 宏曾为 `ci=vm.co->ci; base=ci->base;` 重取——32 处手工纪律
+// 点，2026-11-23 收编归零后删除；勿再按旧纪律新增散装 REBASE 位）
 
   for (;;) {
     Instruction inst = *pc;
@@ -1923,7 +1932,10 @@ enter_loop:;
           Entry& e = in->attrs->entries[(uint32_t)(ic->key1 >> 48)];
           if (e.k == v_ptrv(name)) {  // 已存在键（property 情形 attrs 无此键 → 复核失败走慢路径）
             e.v = val;
-            gc_barrier(vm, (GCObject*)in, val);
+            // 🔴holder 须为直接容器 attrs dict（2026-11-23 防线轮法证，与 pyl_setattr
+            // 覆写路径同型洞）：OLD attrs 经 Instance 中转在 minor mark 层被跳过，
+            // holder=Instance 时重扫止步于父字段——entries 幼年值漏标被扫
+            gc_barrier(vm, (GCObject*)in->attrs, val);
             VM_BREAK();
           }
         }
