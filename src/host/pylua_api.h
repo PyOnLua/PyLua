@@ -67,6 +67,9 @@ template <> struct Conv<const char*> {
   static Value to(VM& vm, const char* v) {
     return v_ptrv(pyl_str_new(vm, v, (uint32_t)strlen(v), false));
   }
+  // 🔴出借指针契约：返回的 data 指针仅在下一次可能分配/重入脚本（pyl_call/
+  // dict_set/pyl_strvalue 等）之前有效——任何此类调用后旧指针须重取（插件 ABI
+  // str_data 同口径，见 pylua_ext.h；宿主侧 2026-11-23 补标）
   static const char* from(VM& vm, Value v) { return pyl_strvalue(vm, v)->data; }
 };
 

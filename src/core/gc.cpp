@@ -781,6 +781,22 @@ static void sweep_young(VM& vm) {
     } else {  // SURVIVAL → OLD（P4 转幸存的终结实例同样龄化；含挂起/新建协程
               // ——B3 特例已退役，安全性由 gc_mark_roots 永续重扫结构规则保证）
       o->marked = (o->marked & ~GC_AGE_MASK) | AGE_OLD;
+      // 🔴 晋升窗口补登记（2026-11-23 防线轮法证实锤，270_tco 'wrap' 悬垂）：容器
+      // 在 SURVIVAL 期收的幼年子对象（插入时容器未老——分代屏障 no-op）随容器晋升
+      // 失去下轮 minor 的遍历（OLD 跳过）→ 子对象以 SURVIVAL 龄被扫（模块 globals
+      // dict 的 def 值悬垂；apicheck validate 实证 tt=0xFF 投毒位 + 死龄 SURVIVAL）。
+      // Lua 5.4 G_OLD0 过渡龄+grayagain 同型：晋升容器补扫至子对象齐龄。
+      // trav_none（str/int/range/slice 标量）无引用免登记；协程登记冗余但无害
+      //（roots 本就永续重扫）
+      if (g_gc_trav[o->tt] != gc_trav_none) {
+        o->marked = (o->marked & ~GC_AGE_MASK) | AGE_TOUCHED;
+        if (g.rem_n == g.rem_cap) {
+          g.rem_cap = g.rem_cap ? g.rem_cap * 2 : 64;
+          g.remembered = (GCObject**)gc_realloc_fatal(g.remembered,
+              (size_t)g.rem_cap * sizeof(GCObject*), "remembered");
+        }
+        g.remembered[g.rem_n++] = o;
+      }
       g.old_bytes += o->size;
       *ot = o; ot = &o->next;
     }
@@ -865,6 +881,9 @@ void gc_full(VM& vm) {
   // __del__ 后，CPython 同口径）；freeze 守卫在 drain 内部
   gc_drain_weak_callbacks(vm);
   gc_drain_finalizers(vm);
+#if defined(PYL_VM_TRACE) || defined(PYLUA_APICHECK)
+  gc_debug_validate(vm);  // full 尾同挂（法证定位：区分回收发生在 minor 还是 full）
+#endif
 }
 
 // 分代 minor（STW）：只回收幼年代。白位协议下无需清色——PAUSE 态全堆当前白，
@@ -905,8 +924,8 @@ void gc_minor(VM& vm) {
   gc_prepare_finalizers(vm, true);  // B1：__del__ 将死实例复活（子图同活；sweep 前）
   sweep_young(vm);  // v0.12 P1：分区清扫（幸存 NEW→SURVIVAL→OLD；旧区免走）
   g.in_minor = 0;
-#ifdef PYL_VM_TRACE
-  gc_debug_validate(vm);
+#if defined(PYL_VM_TRACE) || defined(PYLUA_APICHECK)
+  gc_debug_validate(vm);  // 堆引用完整性执法：apicheck 档起每 minor 尾常驻（2026-11-23）
 #endif
   g.young_bytes = 0;
   g.young_seen = 0;
@@ -972,10 +991,13 @@ void gc_barrier(VM& vm, GCObject* holder, Value v) {
     gray_push(vm, holder);
 }
   // 分代屏障（v0.12 P1）：老年代（OLD/TOUCHED）持幼年引用 → 触碰入记忆集
-  //（TOUCHED 龄即"在列"标记——AGE==TOUCHED 去重，取代旧 GC_OLD/GC_REMEMBERED 双位）
+  //（TOUCHED 龄即"在列"标记，取代旧 GC_OLD/GC_REMEMBERED 双位）
   if (gc_is_old(holder) && !gc_is_old(child)) {
-    if ((holder->marked & GC_AGE_MASK) != AGE_TOUCHED) {
-      holder->marked = (holder->marked & ~GC_AGE_MASK) | AGE_TOUCHED;
+    // 2026-11-23 撤销 TOUCHED 去重：t2 待消费期（最后一轮重扫已排定）的容器再收
+    // 新幼年值时，去重令其只余一次重扫——子对象 NEW→SURVIVAL 后被弃，下轮裸奔被
+    // 误收。改无条件重登记延伸窗口（Lua grayagain 多重挂同型；重复重扫幂等无害）
+    holder->marked = (holder->marked & ~GC_AGE_MASK) | AGE_TOUCHED;
+    {
       if (g.rem_n == g.rem_cap) {
         g.rem_cap = g.rem_cap ? g.rem_cap * 2 : 64;
         g.remembered = (GCObject**)gc_realloc_fatal(g.remembered,
@@ -986,11 +1008,33 @@ void gc_barrier(VM& vm, GCObject* holder, Value v) {
   }
 }
 
-// 压测调 试：验证堆内引用完整性（对象字段指向的对象仍在对象链上）
+// 压测调试：验证堆内引用完整性（对象字段指向的对象仍在对象链上）。
+// 2026-11-23 执法强化：in_list 由 O(n) 线性扫改为地址有序数组+二分（GUARD 快照
+// 同型，整校 O(n log n)），PYLUA_APICHECK 档每 minor GC 尾常驻（此前仅 trace 档）
+// ——未挂根/悬垂引用的通用探测器常态化（CPython Py_DEBUG 断言文化对照）
 void gc_debug_validate(VM& vm) {
+  uint32_t n = 0;
+  for (GCObject* o = vm.gc.objects; o; o = o->next) n++;
+  if (!n) return;
+  // 地址有序快照（局部暂存，alloc_fn 托管；链表本近有序→插入排序摊销 O(n)）
+  const GCObject** snap = (const GCObject**)vm.alloc_fn(vm.alloc_ud, nullptr, 0,
+                                                        (size_t)n * sizeof(void*));
+  if (!snap) return;  // 调试档容忍：分配失败跳过本轮校验
+  uint32_t si = 0;
+  for (GCObject* o = vm.gc.objects; o; o = o->next) snap[si++] = o;
+  for (uint32_t a = 1; a < n; a++) {
+    const GCObject* k = snap[a];
+    uint32_t b = a;
+    while (b > 0 && snap[b - 1] > k) { snap[b] = snap[b - 1]; b--; }
+    snap[b] = k;
+  }
   auto in_list = [&](GCObject* o) {
-    for (GCObject* x = vm.gc.objects; x; x = x->next)
-      if (x == o) return true;
+    uint32_t lo = 0, hi = n;  // 手写二分（gc_assert_not_managed 同型）
+    while (lo < hi) {
+      uint32_t mid = (lo + hi) / 2;
+      if (snap[mid] == o) return true;
+      if (snap[mid] < o) lo = mid + 1; else hi = mid;
+    }
     return false;
   };
   char tb[160];
@@ -1036,6 +1080,45 @@ void gc_debug_validate(VM& vm) {
         if (d->entries[i].k == VAL_UNDEF) continue;
         if (v_is_ptr(d->entries[i].k)) bad = !in_list(v_ptr(d->entries[i].k));
         if (!bad && v_is_ptr(d->entries[i].v)) bad = !in_list(v_ptr(d->entries[i].v));
+        if (bad) {
+          // 法证细节（同 list 分支先例）：坏项 idx/原始值/payload 头，判定 k 侧还是 v 侧
+          char side = 'v';
+          Value bv = d->entries[i].v;
+          if (v_is_ptr(d->entries[i].k) && !in_list(v_ptr(d->entries[i].k))) {
+            bv = d->entries[i].k;
+            side = 'k';
+          }
+          int tn2 = snprintf(tb, sizeof(tb),
+              "[gc]   detail: dict=%p esize=%u elive=%u dead=%u gen=%llu bad_idx=%u side=%c\n",
+              (void*)d, d->esize, d->elive, d->dead, (unsigned long long)d->gen, i, side);
+          if (tn2 > 0) _write(2, tb, (unsigned)tn2);
+          if (side == 'v' && v_is_ptr(d->entries[i].k)) {  // 活键内容 → dict 身份指认
+            GCObject* ko = v_ptr(d->entries[i].k);
+            if (ko->tt == T_STR) {
+              Str* ks = (Str*)ko;
+              int tnk = snprintf(tb, sizeof(tb), "[gc]     live key = '%.*s'\n",
+                                 ks->len < 60 ? (int)ks->len : 60, ks->data);
+              if (tnk > 0) _write(2, tb, (unsigned)tnk);
+            } else {
+              int tnk = snprintf(tb, sizeof(tb), "[gc]     live key tt=%u\n", ko->tt);
+              if (tnk > 0) _write(2, tb, (unsigned)tnk);
+            }
+          }
+          int tn3 = snprintf(tb, sizeof(tb), "[gc]     entry = 0x%016llx tag=%04x",
+                             (unsigned long long)bv, (unsigned)((bv >> 48) & 0xffff));
+          if (tn3 > 0) _write(2, tb, (unsigned)tn3);
+          if (v_is_ptr(bv)) {
+            unsigned char* pb = (unsigned char*)v_ptr(bv);
+            int tn4 = snprintf(tb, sizeof(tb),
+                " payload=%p head=%02x%02x%02x%02x%02x%02x%02x%02x "
+                "size=%02x%02x%02x%02x tt=%02x marked=%02x%02x\n", (void*)pb,
+                pb[0],pb[1],pb[2],pb[3],pb[4],pb[5],pb[6],pb[7],
+                pb[8],pb[9],pb[10],pb[11],pb[12],pb[13],pb[14],pb[15]);
+            if (tn4 > 0) _write(2, tb, (unsigned)tn4);
+          } else {
+            _write(2, "\n", 1);
+          }
+        }
       }
       why = "dict entry dangling";
     } else if (o->tt == T_LIST || o->tt == T_TUPLE) {
@@ -1094,9 +1177,11 @@ void gc_debug_validate(VM& vm) {
         int tn5 = snprintf(tb, sizeof(tb), "[gc]   at fn=%s pc#%u\n", fname, pc_off);
         if (tn5 > 0) _write(2, tb, (unsigned)tn5);
       }
+      vm.alloc_fn(vm.alloc_ud, (void*)snap, 0, 0);
       return;
     }
   }
+  vm.alloc_fn(vm.alloc_ud, (void*)snap, 0, 0);
 }
 
 // ---------------- 分配 ----------------

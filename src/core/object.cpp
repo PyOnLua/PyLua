@@ -1464,7 +1464,11 @@ void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
         int32_t ei = dict_find_index(vm, in->attrs, v_ptrv(name));
         if (ei >= 0) {
           in->attrs->entries[ei].v = v;
-          gc_barrier(vm, (GCObject*)in, v);
+          // 🔴holder 须为直接容器 attrs dict（2026-11-23 防线轮法证）：记忆集重扫
+          // traverse_obj(holder)；OLD attrs 作为"中转对象"在 mark 层被 minor 早退
+          // （mark_obj_gray: in_minor+OLD→return）——holder=Instance 时重扫止步于
+          // 父字段，entries 里的幼年值漏标被扫（asyncio Future._callbacks 悬垂实证）
+          gc_barrier(vm, (GCObject*)in->attrs, v);
           return;
         }
       }

@@ -41,20 +41,17 @@ namespace pyl {
   } \
 } while (0)
 
-// PYLUA_ALLOC_FAIL_NTH 故障注入（2026-11-22，测试专用）：进程内第 N 次分配返回
+// PYLUA_ALLOC_FAIL_NTH 故障注入（2026-11-22，测试专用）：本 VM 第 N 次分配返回
 // NULL 一次后自动关闭——emergency GC/MemoryError 路径的可验证性钩子（配 303 用例
-// 与 NTH 扫描矩阵）。静态进程级计数：多 VM 并发时计数交错（测试场景单 VM，可接受）
-static long g_alloc_fail_nth = -2;  // -2=未读环境 -1=关闭/已触发 >=1=剩余次数
+// 与 NTH 扫描矩阵）。计数在 vm.gc.alloc_fail_nth（2026-11-23 per-VM 化）：vm_create
+// 读环境初始化；默认分配器路径 alloc_ud 强制指回 vm，经 ud 取 VM 递减——每 VM
+// 独立计数，消旧进程级 static 的多 VM 无锁交错
 static void* default_alloc(void* ud, void* ptr, size_t osize, size_t nsize) {
-  (void)ud; (void)osize;
+  (void)osize;
   if (nsize == 0) { free(ptr); return nullptr; }  // 释放不消耗计数
-  if (g_alloc_fail_nth == -2) {
-    const char* s = getenv("PYLUA_ALLOC_FAIL_NTH");
-    long v = (s && atol(s) > 0) ? atol(s) : -1;
-    g_alloc_fail_nth = v;
-  }
-  if (g_alloc_fail_nth > 0 && --g_alloc_fail_nth == 0) {
-    g_alloc_fail_nth = -1;  // 一次性触发后关闭（重试可成功→测 emergency 自愈路径）
+  VM* vm = (VM*)ud;
+  if (vm->gc.alloc_fail_nth > 0 && --vm->gc.alloc_fail_nth == 0) {
+    vm->gc.alloc_fail_nth = -1;  // 一次性触发后关闭（重试可成功→测 emergency 自愈路径）
     return nullptr;
   }
   return realloc(ptr, nsize);
@@ -1814,11 +1811,18 @@ void rt_register_core(VM& vm) {
 VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc_ud_param) {
   VM* vm = (VM*)calloc(1, sizeof(VM));
   vm->alloc_fn = alloc_fn_param ? alloc_fn_param : default_alloc;
-  vm->alloc_ud = alloc_ud_param;
+  // 默认分配器时 ud 强制指回 vm（default_alloc 的 NTH 注入按 VM 计数需要；宿主
+  // 自定义 alloc_fn 的 ud 语义不变——旧默认分配器本就忽略 ud，无人依赖）
+  vm->alloc_ud = alloc_fn_param ? alloc_ud_param : (void*)vm;
   vm->out = stdout;
   vm->errout = stderr;
   vm->tb.init();
   vm->gc.freeze = 0;
+  {
+    // NTH 注入 per-VM 初始化（先于本函数首次 alloc_fn 调用——初栈分配）
+    const char* nth = getenv("PYLUA_ALLOC_FAIL_NTH");
+    vm->gc.alloc_fail_nth = (nth && atol(nth) > 0) ? atol(nth) : -1;
+  }
   const char* stress = getenv("PYLUA_GC_STRESS");
   vm->gc.stress = (stress && stress[0] == '1') ? 1 : 0;
   const char* guard = getenv("PYLUA_GC_GUARD");  // v0.11：free_payload 越权释放护栏

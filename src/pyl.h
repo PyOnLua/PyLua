@@ -363,6 +363,10 @@ struct GC {
                                  // 指针非 GC 托管对象，违规即 abort 指认；默认 0 零开销）
   uint8_t poison;                // v0.11 ③档：尸体投毒（PYLUA_GC_POISON=1——sweep 释放前
                                  // tt=0xFF，滞后标记/遍历必响；法证工具，默认 0 零开销）
+  long alloc_fail_nth;           // PYLUA_ALLOC_FAIL_NTH 故障注入（2026-11-23 per-VM 化）：
+                                 // -1=关 >=1=剩余次数，本 VM 第 N 次分配返 NULL 一次后关
+                                 // 闭（emergency GC 自愈路径钩子）；vm_create 读环境初始
+                                 // 化——每 VM 独立计数，消旧进程级 static 多 VM 交错
   // v0.12 P1：协程根链（免每轮全堆捞 T_COROUTINE——数组 realloc 托管；
   // pyl_new_coroutine 挂、sweep 释放摘、resume 去龄保扫）
   GCObject** co_roots; uint32_t co_roots_n, co_roots_cap;
@@ -828,6 +832,12 @@ int pyl_run_suite(VM& vm, const char* dir, bool stress);
 // 安全点 GC 会回收它（GC stress 必现，常规阈值下偶发）。
 // 约定：把对象挂到 stack_top 顶端槽位（嵌套调用自 top 起帧，互不冲突），
 // 用毕 unpin。异常 longjmp 穿越 pin 区时槽位残留仅致一帧多保留，自愈。
+// 判据（2026-11-23 显性化，此前隐性）：跨任何可重入调用点（pyl_call/pyl_pcall/
+// 生成器 resume/pyl_eq/pyl_cmp/pyl_strvalue/pyl_hash/dict_set 等可执行脚本钩子
+// 的入口）仍持有的 Value/子对象指针 → 一律 pin（canonical 形态=构造窗三 pin 族：
+// 目标容器/fresh 迭代器/当前元素各一槽，逐迭代刷新）。纯填装（list_push 等无
+// 脚本钩子路径）当下无安全点、可不 pin——但新代码默认 pin，免 pin 须注释理由
+// （不依赖"内核实现恰好无安全点"的实现细节）。
 void stack_ensure(VM& vm, Coroutine* co, uint32_t need);
 void stack_shrink_memory(VM& vm, Coroutine* co);
 // P1-2：活动 StrBuf 登记/摘除/longjmp 出口清理（vm.cpp 实现；owner=登记时
