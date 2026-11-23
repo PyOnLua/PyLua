@@ -188,6 +188,7 @@ Str* format_value(VM& vm, Value v, Str* spec) {
   if (width <= (int)body->len) return body;
   StrBuf sb;
   sb.init();
+  pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
   uint32_t pad = (uint32_t)width - body->len;
   bool right = is_int || v_is_double(v);
   if (align == '>' || (align == 0 && right)) {
@@ -202,7 +203,9 @@ Str* format_value(VM& vm, Value v, Str* spec) {
     sb.put(vm, body->data, body->len);
     for (uint32_t q = 0; q < pad; q++) sb.putc1(vm, fill);
   }
-  return sb.finish(vm, false);
+  Str* _sb_r = sb.finish(vm, false);
+  pyl_sb_unregister(vm, &sb);
+  return _sb_r;
 }
 
 // ---------------- "fmt % ..."（printf 风格）----------------
@@ -224,6 +227,7 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
   }
   StrBuf sb;
   sb.init();
+  pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
   uint32_t ai = 0;
   uint32_t pin = gc_pin(vm, rhs);  // 参数源跨 pyl_strvalue/repr（可能执行脚本）挂根
   auto next_arg = [&](Value* out) -> bool {
@@ -368,7 +372,9 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
   if (ai < argc)
     pyl_error(vm, EXC_TYPE, "not all arguments converted during string formatting");
   gc_unpin(vm, pin);
-  return sb.finish(vm, false);
+  Str* _sb_r = sb.finish(vm, false);
+  pyl_sb_unregister(vm, &sb);
+  return _sb_r;
 }
 
 }  // namespace pyl

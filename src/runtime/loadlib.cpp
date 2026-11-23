@@ -96,10 +96,15 @@ static Native* make_thunk(VM& vm, NativeFn fn) {
   return n;
 }
 
-// 保护执行 thunk(a[0..n))：rc=0 out=结果；rc=1 out=异常对象（不 longjmp 穿插件帧）。
+// 保护执行 thunk(a[0..n])：rc=0 out=结果；rc=1 out=异常对象（不 longjmp 穿插件帧）。
 // 顺序：先 pin 实参（规则 a——覆盖后续 make_thunk 分配与脚本执行全程），再建 thunk。
+// 上界防御（2026-11-23）：现调用面恒 n≤3（t_* thunk 族）——防未来 api 扩展无声踩栈
 static pyl_value prot_call(VM& vm, NativeFn thunk, const Value* a, int n, int* rc) {
   uint32_t pa[3];
+  if (n < 0 || n > 3) {
+    *rc = 1;
+    return pyl_make_exc(vm, EXC_RUNTIME, "ext api: too many protected-call arguments");
+  }
   for (int i = 0; i < n; i++) pa[i] = gc_pin(vm, a[i]);
   Native* t = make_thunk(vm, thunk);
   uint32_t pt = gc_pin(vm, v_ptrv(t));

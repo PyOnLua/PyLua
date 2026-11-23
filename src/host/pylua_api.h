@@ -414,9 +414,12 @@ class Engine {
   VM& raw() { return *vm_; }
   Dict* env() {
     if (!env_) {
-      env_ = pyl_new_dict(*vm_);
-      dict_set(*vm_, env_, v_ptrv(pyl_str_c(*vm_, "__name__")),
+      Dict* d = pyl_new_dict(*vm_);
+      uint32_t pin = gc_pin(*vm_, v_ptrv(d));  // OOM 构造窗（2026-11-23）：入 env_ 前的分配点
+      dict_set(*vm_, d, v_ptrv(pyl_str_c(*vm_, "__name__")),
                v_ptrv(pyl_str_c(*vm_, "__main__")));
+      gc_unpin(*vm_, pin);
+      env_ = d;
     }
     return env_;
   }
@@ -612,7 +615,11 @@ class Engine {
       Value args[3] = {v_ptrv(pyl_str_c(*e.vm_, name)),
                        v_ptrv(pyl_new_tuple(*e.vm_, nullptr, 0)),
                        v_ptrv(pyl_new_dict(*e.vm_))};
+      // OOM 构造窗（2026-11-23）：tuple/dict 到 pyl_call 压参入栈前仅存 C 局部
+      uint32_t pins[3] = {gc_pin(*e.vm_, args[0]), gc_pin(*e.vm_, args[1]),
+                          gc_pin(*e.vm_, args[2])};
       cls_ = pyl_call(*e.vm_, cc, args, 3);
+      for (int i = 2; i >= 0; i--) gc_unpin(*e.vm_, pins[i]);
       cls_dict_ = ((Type*)v_ptr(cls_))->dict;
       // 注册进 builtins：脚本按全局名可见（嵌入早期无模块全局可挂）
       dict_set(*e.vm_, e.vm_->builtins, v_ptrv(pyl_str_c(*e.vm_, name)), cls_);
@@ -658,13 +665,17 @@ class Engine {
       auto* box = member_box(field);
       eng_.keep_member_box(box);
       Native* n = (Native*)gc_alloc(*eng_.vm_, T_NATIVE, sizeof(Native));
+      uint32_t pin = gc_pin(*eng_.vm_, v_ptrv(n));  // OOM 构造窗（2026-11-23）：后续分配点
       n->name = pyl_str_c(*eng_.vm_, fname);
       n->fn = FieldThunk<T, F>::call;
       n->user = box;
+      gc_unpin(*eng_.vm_, pin);
       Wrapper* w = (Wrapper*)gc_alloc(*eng_.vm_, T_WRAPPER, sizeof(Wrapper));
+      uint32_t pinw = gc_pin(*eng_.vm_, v_ptrv(w));  // OOM 构造窗（2026-11-23）
       w->kind = W_PROPERTY;
       w->a = v_ptrv(n);   // fget
       w->b = VAL_NONE;    // 无 setter
+      gc_unpin(*eng_.vm_, pinw);
       dict_set(*eng_.vm_, cls_dict_, v_ptrv(pyl_str_c(*eng_.vm_, fname)), v_ptrv(w));
       return *this;
     }
@@ -688,8 +699,10 @@ class Engine {
   Dict* roots() {
     if (!roots_) {
       Module* m = (Module*)gc_alloc(*vm_, T_MODULE, sizeof(Module));
+      uint32_t pin = gc_pin(*vm_, v_ptrv(m));  // OOM 构造窗（2026-11-23）：懒建期分配点
       m->name = pyl_str_c(*vm_, "__embed_roots__");
       m->globals = pyl_new_dict(*vm_);
+      gc_unpin(*vm_, pin);
       dict_set(*vm_, m->globals, v_ptrv(m->name), v_ptrv(m->name));
       roots_ = m->globals;
       dict_set(*vm_, vm_->modules, v_ptrv(m->name), v_ptrv(m));
@@ -717,9 +730,11 @@ class Engine {
   }
   void reg_on(Dict* d, const char* name, NativeFn fn, void* user) {
     Native* n = (Native*)gc_alloc(*vm_, T_NATIVE, sizeof(Native));
+    uint32_t pin = gc_pin(*vm_, v_ptrv(n));  // OOM 构造窗（2026-11-23）：pyl_str_c 分配点
     n->name = pyl_str_c(*vm_, name);
     n->fn = fn;
     n->user = user;
+    gc_unpin(*vm_, pin);
     dict_set(*vm_, d, v_ptrv(n->name), v_ptrv(n));
   }
   // 成员盒（平凡析构）登记：Engine 析构统一 operator delete

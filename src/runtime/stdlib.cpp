@@ -211,7 +211,10 @@ static Value tm_monotonic(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 // ---------------- random — xorshift64* ----------------
-static uint64_t rng_state = 0x9E3779B97F4A7C15ull;
+// thread_local（2026-11-23 线程隔离审计）：多 universe 一线程一 VM，per-thread 状态
+// 消除跨线程数据竞争与序列交错；残余=同线程多 VM/VM 重建共享余态（codegen sub_arena
+// 同口径，接受）。seed() 的 &rng_state 兜底熵随 TLS 实例地址天然逐线程不同。
+static thread_local uint64_t rng_state = 0x9E3779B97F4A7C15ull;
 static uint64_t rng_next() {
   rng_state ^= rng_state >> 12;
   rng_state ^= rng_state << 25;
@@ -246,10 +249,16 @@ static Value rd_choice(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   NA1();
   List* l = pyl_new_list(vm);
+  uint32_t pin = gc_pin(vm, v_ptrv(l));  // 物化挂根（2026-11-23）：同 rd_sample——OOM 构造窗
   Value it = pyl_getiter(vm, ARG(0)), out;
   while (pyl_iternext(vm, it, &out)) list_push(vm, l, out);
-  if (l->size == 0) pyl_error(vm, EXC_INDEX, "choice from empty sequence");
-  return l->items[rng_next() % l->size];
+  if (l->size == 0) {
+    gc_unpin(vm, pin);
+    pyl_error(vm, EXC_INDEX, "choice from empty sequence");
+  }
+  Value r = l->items[rng_next() % l->size];
+  gc_unpin(vm, pin);
+  return r;
 }
 static Value rd_shuffle(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
@@ -712,9 +721,12 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs) 
     DWORD got;
     StrBuf sb;
     sb.init();
+    pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
     while (ReadFile(h, buf, sizeof(buf), &got, nullptr) && got > 0)
       sb.put(vm, buf, got);
-    return sb.finish(vm, false);
+    Str* _sb_r = sb.finish(vm, false);
+    pyl_sb_unregister(vm, &sb);
+    return _sb_r;
   };
   uint32_t pin_o = gc_pin(vm, VAL_NONE), pin_e = gc_pin(vm, VAL_NONE);
   Value out = v_ptrv(pyl_str_new(vm, "", 0, false));
@@ -792,8 +804,11 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs) 
     ssize_t got;
     StrBuf sb;
     sb.init();
+    pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
     while ((got = read(fd, buf, sizeof(buf))) > 0) sb.put(vm, buf, (uint32_t)got);
-    return sb.finish(vm, false);
+    Str* _sb_r = sb.finish(vm, false);
+    pyl_sb_unregister(vm, &sb);
+    return _sb_r;
   };
   uint32_t pin_o = gc_pin(vm, VAL_NONE), pin_e = gc_pin(vm, VAL_NONE);
   Value out = v_ptrv(pyl_str_new(vm, "", 0, false));
@@ -1430,6 +1445,7 @@ static Value osp_join(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NA1();
   StrBuf sb;
   sb.init();
+  pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
   for (int i = 0; i < nargs; i++) {
     Str* part = arg_str(vm, args_base, i, "join");
     if (!part->len) continue;
@@ -1438,7 +1454,9 @@ static Value osp_join(VM& vm, uint32_t args_base, int nargs, Dict*) {
     while (n && (part->data[n - 1] == '/' || part->data[n - 1] == '\\')) n--;  // 去尾斜杠
     if (n) sb.put(vm, part->data, n);
   }
-  return v_ptrv(sb.finish(vm, false));  // 空输入 → 空串
+  Value _sb_r = v_ptrv(sb.finish(vm, false));  // 空输入 → 空串
+  pyl_sb_unregister(vm, &sb);
+  return _sb_r;
 }
 // 路径切分（'/' 与 '\\' 皆认；末分隔符右侧为 basename）
 static void osp_split(Str* p, uint32_t* sep_pos) {
