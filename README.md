@@ -1,6 +1,6 @@
 # PyOnLua / PyLua
 
-**语法像 Python、内核像 Lua 的轻量脚本语言**——Lua 5.5 风格的寄存器虚拟机，承载一套精简的 Python 语义。C++20 实现（`-fno-exceptions -fno-rtti`），单库 + CLI；第三方依赖：yyjson 0.13.0（json 底座）+ miniz 3.1.2（压缩与 .plz 归档底座，均 vendored SHA256 锁定）。
+**语法像 Python、内核像 Lua 的轻量脚本语言**——Lua 5.5 风格的寄存器虚拟机，承载一套精简的 Python 语义。C++20 实现（`-fno-exceptions -fno-rtti`），单库 + CLI；第三方依赖：yyjson 0.13.0（json 底座）+ miniz 3.1.2（压缩与 .plz 归档底座）+ libmpdec 2.5.1（decimal 底座，均 vendored SHA256 锁定）。
 
 > 📖 **[使用说明](docs/使用说明.md)**（构建/CLI/REPL/import/标准库/FAQ）　|　[语言规范](docs/语言规范.md)　|　[标准库说明](docs/标准库说明.md)　|　[字节码规范](docs/字节码规范.md)　|　[实施报告](docs/实施报告.md)　|　[已知问题](docs/已知问题.md)　|　[防再发机制实现计划](docs/防再发机制实现计划.md)
 
@@ -81,7 +81,7 @@ print(sum(g))                                # 14
 - **指令集**：`op(7) A(8) k(1) B(8) C(8)`，Lua 5.4 同型；63 条指令
 - **对象模型**：C3 多继承、魔术方法子集（比较全序推导/`__eq__` 反射）、@property/@classmethod/@staticmethod、f-string、四种推导式、生成器/协程、`yield from`、仅关键字参数、星号解包、切片赋值
 - **字节码分发**：`pyluac -o` 输出 **XTEA 加密 .plc**（防提取/防篡改；`--plain` 出调试明文）
-- **标准库**：math / time / random / sys / os / json / gc / weakref / cProfile / zlib（v0.13，miniz 底座）+ itertools / functools / collections / argparse / pathlib / logging / socket（同步 TCP）/ datetime / serialize / subprocess / codecs / gzip / zipfile / asyncio（含 TaskGroup）/ threads + 文件 I/O（`open`/`with`/行迭代；`sys.argv`/`stdout`/`stderr` CLI 全通）
+- **标准库**：math / time / random / sys / os / json / gc / weakref / cProfile / zlib（v0.13，miniz 底座）/ ctypes（v0.15，libffi 底座）/ decimal（libmpdec 底座，`__decimal` 内置原生核心+decimal.pyl 前端）+ itertools / functools / collections / argparse / pathlib / logging / socket（同步 TCP）/ datetime / serialize / subprocess / codecs / gzip / zipfile / asyncio（含 TaskGroup）/ threads + 文件 I/O（`open`/`with`/行迭代；`sys.argv`/`stdout`/`stderr` CLI 全通）
 - **第三方嵌入（v0.13）**：[嵌入指南](docs/嵌入指南.md)——Engine API（def/def_class/call/call_async + `Value` 透传与 `hold` 持久根）；`./build.sh` 一键产 `build/embed-kit/`（静态库 + 动态库 + 头件包），干净目录单命令编译链接
 - **.plz 单文件分发（v0.13）**：zip 归档当 sys.path 库路径——源码 `.pyl`/`.py` / 藏源 `.plc` / 原生 `.pil` / 数据共容一档（`import` 多轮探测，源码恒先于字节码；超越 CPython zipimport——其 zip 内 `.pyd` 不可导）
 

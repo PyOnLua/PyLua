@@ -1,0 +1,56 @@
+1.5 3 0 1.5 -1.23E+4 7
+Infinity -Infinity NaN -NaN sNaN 1E+3
+0.1000000000000000055511151231257827021181583404541015625
+0.5 True
+3.3 0.3 0.1
+3.0 1.5 1024 2.5
+1.000000000000000000000000000E+30
+-3 -1 (Decimal('3'), Decimal('1'))
+TypeError: unsupported operand type(s) for +: 'decimal.Decimal' and 'float'
+True False True True
+True True True [Decimal('1'), Decimal('2'), Decimal('3')]
+False False
+NaN < raises InvalidOperation
+1E+7 Decimal('1.5') -0 10E+6
+1 -1 0.125 2 2.68
+False True 3 -2.5 1.500
+True True True
+True True
+float float
+28 ROUND_HALF_EVEN -999999 999999 1 0
+0.33333
+0.333 3 ROUND_DOWN
+3 1.414213562 1024
+-1000008 999990
+0.1429
+28
+DivisionByZero: True 1
+True
+False
+Inexact trap
+True False
+True True True True True
+sNaN op raises
+<class 'int'>
+hash sNaN TypeError
+1.414213562373095048801688724 2.718281828459045235360287471 2.302585092994045684017991455 1
+4 4 44
+1.41 2 4
+1 1 -1
+10 11 1 1111111111111111111111111110
+1.23 +Normal True True
+1 (1, 2, 3) 2
+(3, 2) (-1, 2) (2, 1)
+-1 -1 2 1
+0.1 0 0.1 10
+2 2 -2
+3200 320 1E+3 -1
+1.230000000000000000000000001 1.229999999999999999999999999 1.000000000000000000000000001
+False False
+1,234.57 12.50% 1.000000e+30
+-0001.50 00002.50 -0,001,234.50
+1.5 1E+7 NaN       -Infinity
+     123.4|
+1.50 3
+True True True True
+json TypeError

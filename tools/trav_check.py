@@ -55,6 +55,7 @@ TAG_STRUCT = {
     "T_REGEX": "Regex", "T_REMATCH": "ReMatch", "T_DICTVIEW": "DictView",
     "T_SUPER": "Super", "T_WEAKREF": "WeakRef", "T_PLUGIN": "PluginObj",
     "T_CHANNEL": "Channel", "T_THREAD": "ThreadH",
+    "T_DECIMAL": "Decimal", "T_DECCTX": "DecCtx",
 }
 
 # 有意不 traverse 的 (结构体, 字段) → 理由。新增豁免必须写理由（复核用）。

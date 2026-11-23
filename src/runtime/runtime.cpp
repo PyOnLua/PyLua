@@ -547,6 +547,7 @@ static Value n_range(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 static Value n_abs(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
+  if (v_is_decimal(ARG(0))) return dec_abs(vm, ARG(0));  // v0.15
   if (v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_INSTANCE) {  // __abs__ 派发（v0.10）
     Instance* in = (Instance*)v_ptr(ARG(0));
     Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__abs__"));
@@ -620,6 +621,11 @@ static Value n_divmod(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 static Value n_round(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
+  if (v_is_decimal(ARG(0))) {  // v0.15：__round__ 语义（HALF_EVEN；n 位 quantize）
+    int64_t nd = 0;
+    bool has_nd = nargs >= 2 && v_as_int64(vm, ARG(1), &nd);
+    return dec_round_builtin(vm, ARG(0), nd, has_nd);
+  }
   if (v_is_double(ARG(0))) {
     double d = v_dbl(ARG(0));
     if (nargs >= 2) {
@@ -1977,6 +1983,8 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->prim_types[PK_THREAD] = new_prim_type(*vm, "Thread", PK_THREAD);
   vm->prim_types[PK_PLUGIN] = new_prim_type(*vm, "plugin", PK_PLUGIN);         // loadlib（v0.12）
                                                                         //（repr/报错另有钩子 type_name——type(c) 为通用名，已知 quirk 记档）
+  vm->prim_types[PK_DECIMAL] = new_prim_type(*vm, "Decimal", PK_DECIMAL);      // decimal（v0.15）
+  vm->prim_types[PK_DECCTX] = new_prim_type(*vm, "Context", PK_DECCTX);
   vm->frozenset_type = new_prim_type(*vm, "frozenset", PK_SET);
   // bool <: int
   vm->prim_types[PK_BOOL] = new_prim_type_with_base(*vm, "bool", PK_BOOL, vm->prim_types[PK_INT]);
@@ -2071,6 +2079,8 @@ void vm_bootstrap(VM& vm) {
   rt_run_prelude(vm);       // 异常类层级（re.error 的基类在此建立）
   rt_register_re(vm);       // re 模块
   rt_register_zlib(vm);     // zlib 模块（v0.13，miniz 底座；error 类同 re 时序）
+  rt_register_decimal_core(vm);  // __decimal 模块（v0.15，libmpdec 底座；信号类由脚本
+                                 // decimal.pyl 运行期注册——无 prelude 时序依赖）
   rt_run_script_modules(vm);
 }
 

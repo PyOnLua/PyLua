@@ -101,6 +101,24 @@ Str* format_value(VM& vm, Value v, Str* spec) {
       return (Str*)v_ptr(r);
     }
   }
+  // v0.15：decimal __format__——prim 类型 dict 钩子（脚本 decimal.pyl 经
+  // __decimal._set_format_hook 挂入；format 引擎在脚本层，数值核心留原生）
+  if (v_is_decimal(v)) {
+    Value f = VAL_UNDEF;
+    Type* t = vm.prim_types[PK_DECIMAL];
+    if (t && t->dict) dict_get(vm, t->dict, v_ptrv(pyl_str_c(vm, "__format__")), &f);
+    if (f != VAL_UNDEF) {
+      Value args[2] = {v, v_ptrv(spec)};
+      uint32_t p1 = gc_pin(vm, v);
+      uint32_t p2 = gc_pin(vm, v_ptrv(spec));
+      Value r = pyl_call(vm, f, args, 2);
+      gc_unpin(vm, p2);
+      gc_unpin(vm, p1);
+      if (!v_is_ptr(r) || v_ptr(r)->tt != T_STR)
+        pyl_error(vm, EXC_TYPE, "__format__ must return a str");
+      return (Str*)v_ptr(r);
+    }
+  }
   char fill = ' ';
   char align = 0;
   int width = 0, prec = -1;
@@ -312,6 +330,14 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
     // 数值类
     if (!next_arg(&av))
       pyl_error(vm, EXC_TYPE, "not enough arguments for format string");
+    // v0.15：Decimal 操作数——%d 族经 int()（CPython '%d' % D('3.9') = '3'）；浮点族
+    // 经 float()（CPython 同走 PyNumber_Float——'%.2f' % D('1.5') = '1.50'）
+    if (v_is_decimal(av)) {
+      if (type == 'd' || type == 'i' || type == 'u' || type == 'x' || type == 'X' || type == 'o')
+        av = dec_to_int(vm, (Decimal*)v_ptr(av));
+      else
+        av = v_dblv(dec_to_double(vm, (Decimal*)v_ptr(av)));
+    }
     char spec[48];
     char* sp = spec;
     *sp++ = '%';

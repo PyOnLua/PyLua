@@ -119,6 +119,13 @@ struct SerEnc {
         sb.putc1(vm, 's');
         put_strbody((Str*)o);
         break;
+      case T_DECIMAL: {  // v0.15：'D' + sci 字符串（len:body——精确往返；NaN/Inf 同串）
+        sb.putc1(vm, 'D');
+        Str* ds = dec_to_str(vm, (Decimal*)o);  // 当前 ctx capitals——读回重建同值
+        PinGuard dp(vm, v_ptrv(ds));           // put_strbody 扩容窗保活
+        put_strbody(ds);
+        break;
+      }
       case T_BYTES:
         sb.putc1(vm, 'B');
         put_hex((const uint8_t*)((Bytes*)o)->data, ((Bytes*)o)->len);
@@ -314,6 +321,15 @@ struct SerDec {
         i++;
         auto [ln, at] = len_colon();
         r = v_ptrv(pyl_str_new(vm, s + at, ln, false));  // v2：len 即字节
+        i = at + ln;
+        break;
+      }
+      case 'D': {  // v0.15：Decimal（sci 串精确重建；构造器走 str 形态）
+        i++;
+        auto [ln, at] = len_colon();
+        Str* ds = pyl_str_new(vm, s + at, ln, false);
+        PinGuard dp(vm, v_ptrv(ds));  // 构造窗保活
+        r = dec_construct(vm, v_ptrv(ds), nullptr);
         i = at + ln;
         break;
       }

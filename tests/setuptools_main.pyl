@@ -1,0 +1,149 @@
+# tests/setuptools_main.pyl — setuptools（编译功能子集）门禁（2026-11-24）
+# 运行（仓库根，先 ./build.sh release——setuptools.pyl 随 cp 进 build/Lib）：
+#   ./build/pylua tests/setuptools_main.pyl
+# 覆盖：正路径构建+loadlib 消费 / 增量 skip+touch 重编（stats 计数）/
+# --inplace+import 第七步 .pil 探测 / 带空格路径转义 / 失败自愈
+# （BuildError 带诊断+无半截产物）/ 命令面拒绝未知选项。
+# 不进 tests/suite：依赖本机 C 编译器，跨环境会假红（docs/已知问题.md 记档）。
+import os
+import sys
+import setuptools
+from setuptools import Extension, setup, BuildError
+
+
+def _fail(msg):
+    print("FAIL: " + msg)
+    sys.exit(1)
+
+
+# 仓库根锚定：sys.path[0]=脚本目录（tests/）→ 上一级；异常形态回退 exe 邻域推导
+REPO = os.path.dirname(os.path.abspath(sys.path[0]))
+if not os.path.isdir(os.path.join(REPO, 'src')):
+    REPO = os.path.dirname(os.path.dirname(os.path.abspath(sys.executable)))
+SRC_COUNTER = os.path.join(REPO, 'examples', 'loadlib_demo', 'counter.c')
+if not os.path.isfile(SRC_COUNTER):
+    _fail("counter.c not found at " + SRC_COUNTER)
+
+OUTROOT = os.path.join(REPO, 'build', 'tmp', 'st_gate')
+
+
+def _rmtree(p):
+    # os 无 rmtree：walk 物化自顶向下 → 倒序删目录
+    if not os.path.isdir(p):
+        return
+    roots = []
+    for root, dirs, files in os.walk(p):
+        for f in files:
+            os.remove(os.path.join(root, f))
+        roots.append(root)
+    for root in reversed(roots):
+        os.rmdir(root)
+
+
+# 1) 正路径：默认 build_dir 构建 + loadlib 消费（语义沿用 tests/ext 门禁）
+_rmtree(OUTROOT)
+outs = setup(name='counter', ext_modules=[Extension('counter', [SRC_COUNTER])],
+             build_dir=OUTROOT, verbose=True)
+if outs != [os.path.join(OUTROOT, 'counter.pil')]:
+    _fail("case1 output path: " + str(outs))
+if not os.path.isfile(outs[0]):
+    _fail("case1 product missing: " + outs[0])
+m = loadlib(outs[0], 'pyl_module_counter')()
+c = m.make()
+if c.add(2) != 2 or c.value != 2 or c.add() != 3:
+    _fail("case1 counter semantics")
+
+# 2) 增量：独立全新 build_dir（🔴 已 LoadLibrary 的 .pil 被本进程写锁——原地
+# 重建必失败，Windows Loader 语义；使用侧对已加载产物应换输出位或另起进程）。
+# 序：首编 → 二次 skip → touch 源（同内容重写顶新 mtime）→ 重编 → 末尾才 loadlib
+OUT2 = os.path.join(OUTROOT, 'inc')
+b0 = setuptools.stats()['built']
+setup(name='counter', ext_modules=[Extension('counter', [SRC_COUNTER])],
+      build_dir=OUT2, verbose=False)
+if setuptools.stats()['built'] != b0 + 1:
+    _fail("case2 first build not counted: " + str(setuptools.stats()))
+s0 = setuptools.stats()['skipped']
+setup(name='counter', ext_modules=[Extension('counter', [SRC_COUNTER])],
+      build_dir=OUT2, verbose=False)
+if (setuptools.stats()['built'] != b0 + 1
+        or setuptools.stats()['skipped'] != s0 + 1):
+    _fail("case2 skip not observed: " + str(setuptools.stats()))
+# touch：st_mtime 为整秒精度（同秒重写不可见）——utime 显式顶新；锚定产物
+# mtime（源检出可能很久前，锚源旧值 +10 仍早于产物）
+t = os.stat(os.path.join(OUT2, 'counter.pil')).st_mtime + 10
+os.utime(SRC_COUNTER, (t, t))
+setup(name='counter', ext_modules=[Extension('counter', [SRC_COUNTER])],
+      build_dir=OUT2, verbose=False)
+if setuptools.stats()['built'] != b0 + 2:
+    _fail("case2 rebuild after touch not observed: " + str(setuptools.stats()))
+if loadlib(os.path.join(OUT2, 'counter.pil'),
+           'pyl_module_counter')().make().add(40) != 40:
+    _fail("case2 rebuilt product semantics")
+print("case2 incremental: ok")
+
+# 3) --inplace + import 第七步探测（.pil 殿后轮）：chdir 到产物目录再构建，
+# 头目录显式给绝对路径（此时 ./src 缺省探测不适用；include_dirs 参数演练）
+INDIR = os.path.join(OUTROOT, 'inplace')
+if not os.path.isdir(INDIR):
+    os.mkdir(INDIR)  # 父层 OUTROOT 已由 case1 建立——单层 mkdir 足够
+oldcwd = os.getcwd()
+os.chdir(INDIR)
+sys.argv.append('--inplace')
+setup(name='counter',
+      ext_modules=[Extension('counter', [SRC_COUNTER],
+                             include_dirs=[os.path.join(REPO, 'src')])],
+      verbose=False)
+sys.argv.pop()
+os.chdir(oldcwd)
+if not os.path.isfile(os.path.join(INDIR, 'counter.pil')):
+    _fail("case3 inplace output missing")
+sys.path.append(INDIR)
+import counter
+if counter.make().add(7) != 7:
+    _fail("case3 import channel semantics")
+print("case3 inplace+import: ok")
+
+# 4) 带空格路径（_q 转义演练：源与产物目录都含空格；verbose 展示引号形态）
+SP_DIR = os.path.join(OUTROOT, 'space dir')
+if not os.path.isdir(SP_DIR):
+    os.mkdir(SP_DIR)
+SP_SRC = os.path.join(SP_DIR, 'my counter.c')
+f = open(SP_SRC, 'wb')
+f.write(open(SRC_COUNTER, 'rb').read())
+f.close()
+outs4 = setup(name='counter', ext_modules=[Extension('counter', [SP_SRC])],
+              build_dir=SP_DIR, verbose=True)
+if not os.path.isfile(outs4[0]):
+    _fail("case4 spaced output missing: " + str(outs4))
+if loadlib(outs4[0], 'pyl_module_counter')().make().add(5) != 5:
+    _fail("case4 spaced-path semantics")
+print("case4 spaced paths: ok")
+
+# 5) 失败自愈：语法错源 → BuildError 带编译器诊断；无半截产物残留
+BAD = os.path.join(SP_DIR, 'bad.c')
+f = open(BAD, 'w')
+f.write('int broken(:\n')
+f.close()
+OUT5 = os.path.join(SP_DIR, 'bad.pil')
+try:
+    setup(name='bad', ext_modules=[Extension('bad', [BAD])],
+          build_dir=SP_DIR, verbose=False)
+    _fail("case5 BuildError not raised")
+except BuildError as e:
+    if 'error' not in str(e).lower():
+        _fail("case5 no diagnostics in message: " + str(e)[:200])
+if os.path.isfile(OUT5):
+    _fail("case5 half product left behind: " + OUT5)
+print("case5 failure self-heal: ok")
+
+# 6) 命令面：未知命令/选项拒绝（argv 活 list——用毕弹出复原）
+sys.argv.append('--wheel')
+try:
+    setup(name='x', ext_modules=[], verbose=False)
+    _fail("case6 unsupported option not rejected")
+except BuildError:
+    pass
+sys.argv.pop()
+print("case6 command surface: ok")
+
+print("SETUPTOOLS GATE OK")
