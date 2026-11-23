@@ -28,6 +28,10 @@ if [ "$MODE" = "trace" ]; then OPT="-O1 -g -DPYLUA_APICHECK -DPYL_VM_TRACE"; fi 
 if [ "$MODE" = "check" ]; then  # 静态检查档（2026-11-23 计划 L4）：只跑 trav_check 不编译
   python tools/trav_check.py || exit 1
   echo "== check: trav_check PASS =="
+  # 指针卫生门禁（2026-11-23 审计修复轮）：P1 释放后未置空仍引用 / P3 alloc_fn
+  # 覆写旧指针 → FAIL；P2 成员无 NSDMI 仅提示（GC 结构体走构造点人工审计约定）
+  python tools/check_ptr_hygiene.py || exit 1
+  echo "== check: ptr_hygiene PASS =="
   exit 0
 fi
 CXXFLAGS="-std=c++20 -fno-exceptions -fno-rtti -Wall -Wextra -Wno-unused-parameter -Wno-maybe-uninitialized -Wno-clobbered -Wno-unused-function $OPT"

@@ -255,6 +255,9 @@ def check_construct_window(files_text):
                         continue
                     if re.search(rf"\bR\(.*\)\s*=[^;]*\b{ve}\b", window):
                         continue  # 寄存器写回（vm 域即刻有根；贪婪括号容嵌套）
+                    if re.search(rf"(?:ci->base|co->stack)\[[^\]]*\]\s*=[^;]*\b{ve}\b", window):
+                        continue  # B 轨恒稳栈槽写回（2026-11-23：NEWSET/NEWTUPLE 等
+                                  # 经 vm.co->ci->base[i_a] 形态——语义同写栈槽）
                     if re.search(rf"->\w+\s*=[^;]*\b{ve}\b", window):
                         continue  # 值位写入字段（挂入已根 holder）
                     if "gc_pin_frame(" in window:

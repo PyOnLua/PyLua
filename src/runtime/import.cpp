@@ -17,11 +17,13 @@ namespace pyl {
 // spawn 的子 VM 继承主 VM 值，保证子线程 import 用户模块可达，v0.10）
 void pyl_set_script_dir(VM& vm, const char* dir) {
   if (!dir) return;
-  free(vm.script_dir);
+  // 悬垂修复（2026-11-23）：alloc-first-swap——先 free 再 malloc 失败早退会
+  // 留下悬垂 script_dir（vm_destroy/threads 再调用可达 double-free）。
   size_t n = strlen(dir);
   char* d = (char*)malloc(n + 1);
-  if (!d) return;
+  if (!d) return;  // OOM：保留旧值
   memcpy(d, dir, n + 1);
+  free(vm.script_dir);
   vm.script_dir = d;
   // v0.12：反射进 sys.path[0]（import 数据源；spawn 子 VM 继承同路径生效）
   Value sv;
@@ -516,6 +518,9 @@ Module* pyl_import_module(VM& vm, Str* name) {
         Proto* p = pyl_deserialize_buf(vm, (const uint8_t*)bc, blen, cand.c_str());
         free(bc);
         if (!p) continue;
+        // L3：OOM 构造窗（2026-11-23，468-473 快路径同型照抄）——module_name
+        // 重锚的 pyl_str_new 分配点在 p 无根时发生，emergency GC 可收 p
+        PinGuard pq(vm, v_ptrv(p));
         // module_name 重锚：pyluac 恒盖 "__main__"——导入语境须还原为模块名（包加
         // 尾点），否则 .plc 内相对导入错解到顶层（存量缺口顺带闭合）
         std::string mn(name->data, name->len);
@@ -629,11 +634,19 @@ static Value n_import(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs < 1 || !(v_is_ptr(vm.co->stack[args_base]) && v_ptr(vm.co->stack[args_base])->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "__import__ expects module name");
   Str* name = pyl_resolve_import(vm, (Str*)v_ptr(vm.co->stack[args_base]));  // v0.7 相对名
+  // 相对名新建产物无根（2026-11-23，n_import_rel 588-590 同型）：pyl_str_c 首驻留 /
+  // pyl_import_module 全程（父包递归、exec_module_proto→pyl_call 常规 GC 点）均
+  // 在 name 挂入 modules 之前——钉住全程
+  uint32_t pn = gc_pin(vm, v_ptrv(name));
   if (str_eq(name, pyl_str_c(vm, "__future__"))) {  // v0.12：哑模块（注解恒源码串
     // 已是本语言语义；import 仅为 CPython 脚本兼容，future 特性不逐项区分）
     Value fv;
-    if (dict_get(vm, vm.modules, v_ptrv(name), &fv)) return fv;  // 缓存同对象
+    if (dict_get(vm, vm.modules, v_ptrv(name), &fv)) { gc_unpin(vm, pn); return fv; }  // 缓存同对象
     Module* fm = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
+    fm->name = nullptr;  // 先清字段（2026-11-23 纪律）
+    fm->globals = nullptr;
+    Rooted<Module*> rfm(vm, fm);  // 构造窗（2026-11-23，ensure_package 同型）：
+                                  // globals 分配/flags 注入的 emergency GC 可收 fm
     fm->name = name;
     fm->globals = pyl_new_dict(vm);
     static const char* FLAGS[] = {  // 常见 future 名（值恒 True——语义已内建或忽略）
@@ -643,19 +656,26 @@ static Value n_import(VM& vm, uint32_t args_base, int nargs, Dict*) {
     for (const char* fl : FLAGS)
       dict_set(vm, fm->globals, v_ptrv(pyl_str_c(vm, fl)), VAL_TRUE);
     dict_set(vm, vm.modules, v_ptrv(name), v_ptrv(fm));
+    gc_unpin(vm, pn);
     return v_ptrv(fm);
   }
   Module* m = pyl_import_module(vm, name);
+  gc_unpin(vm, pn);
   return v_ptrv(m);
 }
 
 void rt_register_import(VM& vm) {
+  // B 级（2026-11-23 NTH 收口轮同型，本轮补齐）：构造窗挂根 + 先清字段
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
+  Rooted<Native*> rn(vm, n);
+  n->name = nullptr;
   n->name = pyl_str_c(vm, "__import__");
   n->fn = n_import;
   n->user = nullptr;
   dict_set(vm, vm.builtins, v_ptrv(n->name), v_ptrv(n));
   Native* nr = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
+  Rooted<Native*> rnr(vm, nr);
+  nr->name = nullptr;
   nr->name = pyl_str_c(vm, "__import_rel__");  // v0.7 相对 from . import x
   nr->fn = n_import_rel;
   nr->user = nullptr;

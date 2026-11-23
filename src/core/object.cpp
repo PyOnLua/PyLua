@@ -106,11 +106,15 @@ void list_push(VM& vm, List* l, Value v) {
   if (l->size == l->cap) {
     // 扩容冷路径连容器自身钉（2026-11-23 NTH 收口轮）：l 可能为仅 C 局部持有的
     // fresh list（构造窗首推），pyl_realloc_checked 的 emergency 扫走 l 后
-    // `l->cap=`/`l->items[..]=v` 写尸（dict_set 首插同族）
+    // `l->cap=`/`l->items[..]=v` 写尸（dict_set 首插同族）。
+    // 值操作数同钉（2026-11-23 本轮）：参数位 fresh 值（split/findall 族切片）
+    // 在 realloc emergency 窗内同样无根——对齐 dict_set 双操作数口径
     uint32_t pl = gc_pin(vm, v_ptrv(l));
+    uint32_t pv = v_is_ptr(v) ? gc_pin(vm, v) : 0;
     uint32_t nc = l->cap ? l->cap * 2 : 8;
     l->items = (Value*)pyl_realloc_checked(vm, l->items, l->cap * sizeof(Value), nc * sizeof(Value));
     l->cap = nc;
+    if (pv) gc_unpin(vm, pv);
     gc_unpin(vm, pl);
   }
   l->items[l->size++] = v;
@@ -127,6 +131,7 @@ Dict* pyl_new_dict(VM& vm) {
   d->entries = nullptr; d->index = nullptr;
   d->ecap = d->esize = d->elive = d->icap = d->dead = 0;
   d->gen = 0;
+  d->version = 0;  // 未初始化读修复（2026-11-23）：gc_alloc 不清零，此前漏初始化
   return d;
 }
 Range* pyl_new_range(VM& vm, int64_t a, int64_t b, int64_t step) {
@@ -149,8 +154,14 @@ Slice* pyl_new_slice(VM& vm, uint8_t flags, int64_t lo, int64_t hi, int64_t st) 
 // 条目复用 Dict 键空间（值恒 None）：保插入序、迭代失效语义与 dict 一致
 Set* pyl_new_set(VM& vm, bool frozen) {
   Set* s = (Set*)gc_alloc(vm, T_SET, sizeof(Set));
-  s->items = pyl_new_dict(vm);
+  // 构造窗修复（2026-11-23）：原实现 s->items 未清零即调 pyl_new_dict——
+  // 内层分配的 emergency GC 既可收未挂根 s，又会遍历到 items 的垃圾负载
+  // （trav 走野指针）。先清字段（gc_trav_set 已判空化）+ 钉住跨内层分配。
+  s->items = nullptr;
   s->frozen = frozen ? 1 : 0;
+  uint32_t pin = gc_pin(vm, v_ptrv(s));
+  s->items = pyl_new_dict(vm);
+  gc_unpin(vm, pin);
   return s;
 }
 bool set_add(VM& vm, Set* s, Value v) {
@@ -920,6 +931,12 @@ int pyl_cmp(VM& vm, Value a, Value b) {
         // 类（CPython 最常见形态）在 a>b 方向恒判 0——list.sort() 静默不排序、
         // `>` 恒 False。CPython 语义：a>b 缺 __gt__ 时经 b.__lt__(b,a)、a<b 缺
         // __lt__ 时经 b.__gt__(b,a)（同型省 subtype 序）
+        // 分支级单次钉（L2，2026-11-23 用户裁定统一口径 + A/B 实测教训）：
+        // 双操作数跨下方全条 dunder 链（≤6 次钩子调用）挂根——VM 栈来源实参本
+        // 安全，宿主 fresh 值直调（嵌入场景）此前是破口（pyl_eq/pyl_hash 已内建，
+        // cmp 族漏配）。每钩子内钉曾在排序负载 +31%，分支级降为每比较一次。
+        PinGuard cpa(vm, a);
+        PinGuard cpb(vm, b);
         auto try_dunder = [&](Value self, Value other, const char* name, Value* rv) -> bool {
           Instance* i2 = (Instance*)v_ptr(self);
           Value f = type_find_attr(vm, i2->type, pyl_str_c(vm, name));
@@ -1390,12 +1407,15 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
             uint32_t j = i;
             while (j < a->len && a->data[j] != '') j++;
             Str* kv = pyl_str_new(vm, a->data + i, j - i, true);
+            // 构造窗（2026-11-23）：kv 无根（strtab 非根）跨下方 vv 分配窗——钉住
+            uint32_t pk = gc_pin(vm, v_ptrv(kv));
             i = j + 1 <= a->len ? j + 1 : a->len;
             j = i;
             while (j < a->len && a->data[j] != '') j++;
             Str* vv = pyl_str_new(vm, a->data + i, j - i, false);
             i = j + 1 <= a->len ? j + 1 : a->len;
             dict_set(vm, d, v_ptrv(kv), v_ptrv(vv));
+            gc_unpin(vm, pk);
           }
         }
         return v_ptrv(d);  // 无注解=空 dict（CPython 同）；每次新建（低频访问）
@@ -1650,11 +1670,19 @@ static Value slice_container(VM& vm, Value obj, Slice* sl) {
   int64_t lo, hi, st;
   slice_bounds(vm, (int64_t)n, sl, &lo, &hi, &st);
   List* out = pyl_new_list(vm);
+  // 构造窗钉住（2026-11-23）：out 未挂根跨 push 扩容与（tuple 分支）尾端
+  // pyl_new_tuple 的 gc_alloc emergency 窗——被收则 memcpy 源 items 悬挂
+  uint32_t pout = gc_pin(vm, v_ptrv(out));
   for (int64_t i = lo; (st > 0) ? i < hi : i > hi; i += st) {
     if (i < 0 || i >= (int64_t)n) break;
     list_push(vm, out, items[i]);
   }
-  if (v_is_ptr(obj) && v_ptr(obj)->tt == T_TUPLE) return v_ptrv(pyl_new_tuple(vm, out->items, out->size));
+  if (v_is_ptr(obj) && v_ptr(obj)->tt == T_TUPLE) {
+    Value tv = v_ptrv(pyl_new_tuple(vm, out->items, out->size));
+    gc_unpin(vm, pout);
+    return tv;
+  }
+  gc_unpin(vm, pout);
   return v_ptrv(out);
 }
 
@@ -1669,7 +1697,8 @@ static void list_assign_slice(VM& vm, List* l, Slice* sl, Value val) {
     Value it = pyl_getiter(vm, val), out;
     while (pyl_iternext(vm, it, &out)) list_push(vm, vals, out);
   }
-  gc_unpin(vm, pin);
+  // unpin 后移（2026-11-23）：原在迭代结束即撤——st==1 路径 pyl_realloc_checked
+  // 扩容（1697）的 emergency GC 可收未挂根 vals，1702 再读 items 即悬挂
   uint32_t n = l->size;
   if (st == 1) {  // 连续区间替换：长度可变
     uint64_t keep_tail = n > (uint64_t)hi ? n - (uint64_t)hi : 0;
@@ -1689,6 +1718,7 @@ static void list_assign_slice(VM& vm, List* l, Slice* sl, Value val) {
       gc_barrier(vm, (GCObject*)l, vals->items[i]);
     }
     l->size = need;
+    gc_unpin(vm, pin);
     return;
   }
   // 步长切片：被替换槽位数必须与值数一致（Python 语义）
@@ -1701,6 +1731,7 @@ static void list_assign_slice(VM& vm, List* l, Slice* sl, Value val) {
     l->items[idx] = vals->items[k];
     gc_barrier(vm, (GCObject*)l, vals->items[k]);
   }
+  gc_unpin(vm, pin);
 }
 
 static void list_del_slice(VM& vm, List* l, Slice* sl) {
@@ -1733,11 +1764,12 @@ static void bytearray_assign_slice(VM& vm, ByteArray* b, Slice* sl, Value val) {
   slice_bounds(vm, (int64_t)b->size, sl, &lo, &hi, &st);
   uint32_t vlen;
   ByteArray* tmp = nullptr;  // 迭代物化（bytes 族路径为 null，直读源）
+  uint32_t pin = 0;
   if (v_is_byteslike(val)) {
     vlen = v_bl_len(val);
   } else {
     tmp = pyl_new_bytearray(vm, nullptr, 0);
-    uint32_t pin = gc_pin(vm, v_ptrv(tmp));
+    pin = gc_pin(vm, v_ptrv(tmp));
     Value it = pyl_getiter(vm, val), out;
     while (pyl_iternext(vm, it, &out)) {
       int64_t bv;
@@ -1746,7 +1778,8 @@ static void bytearray_assign_slice(VM& vm, ByteArray* b, Slice* sl, Value val) {
       bytearray_push(vm, tmp, (uint8_t)bv);
       vm.co->stack[pin] = v_ptrv(tmp);
     }
-    gc_unpin(vm, pin);
+    // unpin 后移（2026-11-23）：st==1 路径 bytearray_reserve 的 emergency GC
+    // 可收未挂根 tmp，尾部再读 tmp->data 即悬挂
     vlen = tmp->size;
   }
   if (st == 1) {  // 连续区间替换：长度可变
@@ -1760,6 +1793,7 @@ static void bytearray_assign_slice(VM& vm, ByteArray* b, Slice* sl, Value val) {
     const uint8_t* src = tmp ? tmp->data : v_bl_data(val);
     if (vlen) memcpy(b->data + lo, src, vlen);
     b->size = need;
+    if (tmp) gc_unpin(vm, pin);
     return;
   }
   // 步长切片：槽数必须与值数一致（CPython 语义）
@@ -1772,6 +1806,7 @@ static void bytearray_assign_slice(VM& vm, ByteArray* b, Slice* sl, Value val) {
   const uint8_t* src = tmp ? tmp->data : v_bl_data(val);
   for (uint64_t k = 0; k < slots; k++)
     b->data[(uint64_t)(lo + (int64_t)k * st)] = src[k];
+  if (tmp) gc_unpin(vm, pin);
 }
 
 static void bytearray_del_slice(VM& vm, ByteArray* b, Slice* sl) {
@@ -2017,12 +2052,17 @@ bool pyl_truthy(VM& vm, Value v) {
       Instance* in = (Instance*)o;
       Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__bool__"));
       if (f != VAL_UNDEF) {
+        // 咽喉点内置 pin（L2，2026-11-23 统一口径）：钩子重入期操作数挂根（宿主 fresh 值直调面）
+        uint32_t p1 = gc_pin(vm, v);
         Value r = pyl_call(vm, f, &v, 1);
+        gc_unpin(vm, p1);
         return v_truthy_raw(r);
       }
       f = type_find_attr(vm, in->type, pyl_str_c(vm, "__len__"));
       if (f != VAL_UNDEF) {
+        uint32_t p1 = gc_pin(vm, v);  // 同上
         Value r = pyl_call(vm, f, &v, 1);
+        gc_unpin(vm, p1);
         int64_t n;
         if (v_as_int64(vm, r, &n)) return n != 0;
         return true;
@@ -2050,7 +2090,9 @@ uint64_t pyl_len(VM& vm, Value v) {
         Instance* in = (Instance*)o;
         Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__len__"));
         if (f != VAL_UNDEF) {
+          uint32_t p1 = gc_pin(vm, v);  // 咽喉点内置 pin（L2，2026-11-23 统一口径）
           Value r = pyl_call(vm, f, &v, 1);
+          gc_unpin(vm, p1);
           int64_t n;
           if (v_as_int64(vm, r, &n)) return (uint64_t)n;
         }
@@ -2164,7 +2206,14 @@ bool pyl_contains(VM& vm, Value item, Value container) {
         Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__contains__"));
         if (f != VAL_UNDEF) {
           Value args[2] = {container, item};
-          return v_truthy_raw(pyl_call(vm, f, args, 2));
+          // 咽喉点内置 pin（L2，2026-11-23 统一口径）：双侧操作数挂根
+          //（仅堆对象——tagged 标量无根语义，A/B 实测教训）
+          uint32_t p1 = gc_pin(vm, container);
+          uint32_t p2 = v_is_ptr(item) ? gc_pin(vm, item) : 0;
+          bool r = v_truthy_raw(pyl_call(vm, f, args, 2));
+          if (p2) gc_unpin(vm, p2);
+          gc_unpin(vm, p1);
+          return r;
         }
         break;  // 回退到迭代
       }

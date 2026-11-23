@@ -696,7 +696,7 @@ void pyl_aio_poll_take(VM& vm, int timeout_ms, List* out) {
                    : v_ptrv(pyl_new_bytes(vm, e.payload.data(),
                                           (uint32_t)e.payload.size()));
     Value items[3] = {pyl_int(vm, e.token), pyl_int(vm, e.status), pv};
-    uint32_t p1 = gc_pin(vm, items[2]);
+    uint32_t p1 = gc_pin(vm, items[2]);  // 提前钉（2026-11-23）：pyl_int 理论分配窗也覆盖
     list_push(vm, out, v_ptrv(pyl_new_tuple(vm, items, 3)));
     gc_unpin(vm, p1);
     st.events.pop_front();

@@ -290,9 +290,12 @@ void udivmod(VM& vm, const BigInt* a, const BigInt* b, BigInt** q_out, BigInt** 
   uint32_t n = b->len, m = a->len - n;
   // 规范化：顶肢 ×norm ≥ 5×10^8（qhat 两肢检验的前提）
   uint32_t norm = BI_BASE / (b->limbs[n - 1] + 1);
+  // GC 纪律（2026-11-23 freeze 统一，kara/dc 先例）：u/v/q/r 裸局部互为分配窗
+  vm.gc.freeze++;
   BigInt* u = umul_small(vm, a, norm, true);   // m+n+1 肢（顶肢可为 0）
   BigInt* v = umul_small(vm, b, norm, false);  // trim 后仍 n 肢（顶肢≥5e8 不失肢）
   BigInt* q = bi_alloc(vm, m + 1, false);
+  vm.gc.freeze--;
   for (int64_t j = m; j >= 0; j--) {
     uint64_t num = (uint64_t)u->limbs[j + n] * BI_BASE + u->limbs[j + n - 1];
     uint64_t qhat = num / v->limbs[n - 1];
@@ -332,7 +335,9 @@ void udivmod(VM& vm, const BigInt* a, const BigInt* b, BigInt** q_out, BigInt** 
   bi_trim(q);
   // 余数 = u 低 n 肢 ÷ norm（整除；norm ≤ 5×10^8 → 单肢短除）
   uint32_t rn = u->len < n ? u->len : n;
+  vm.gc.freeze++;  // GC 纪律（同上）：q/u 裸局部跨 r 分配窗
   BigInt* r = bi_alloc(vm, rn, false);
+  vm.gc.freeze--;
   uint64_t rem = 0;
   for (uint32_t i = rn; i-- > 0;) {
     uint64_t cur = rem * BI_BASE + u->limbs[i];
@@ -490,12 +495,14 @@ Value big_pow_i(VM& vm, int64_t base, int64_t exp) {
     pyl_error(vm, EXC_OVERFLOW, "integer power result too large (over 100000000 bits)");
   BigInt* r = bi_from_i64(vm, 1);
   BigInt* sq = bi_from_i64(vm, base);
+  vm.gc.freeze++;  // GC 纪律（2026-11-23 freeze 统一）：r/sq 裸局部跨 umul 分配点
   int64_t e = exp;
   while (e > 0) {
     if (e & 1) r = umul(vm, r, sq);
     e >>= 1;
     if (e) sq = umul(vm, sq, sq);
   }
+  vm.gc.freeze--;
   if (base < 0 && (exp & 1) && r->len) r->neg = 1;  // 负底奇指数 → 负
   return bi_canonical(vm, r);
 }
@@ -629,8 +636,10 @@ Value big_shift(VM& vm, BigInt* a, int64_t n, bool left) {
     if (30ull * a->len + (uint64_t)n >= BI_MAX_BITS)
       pyl_error(vm, EXC_OVERFLOW, "shift result too large (over 100000000 bits)");
     // a << n = a × 2^n（2^n 经幂得到 bigint；O(n²) 乘，v1 够用）
+    vm.gc.freeze++;  // GC 纪律（2026-11-23 freeze 统一）：p2/r 裸局部跨分配点
     BigInt* p2 = bi_of_value(vm, big_pow_i(vm, 2, n));
     BigInt* r = umul(vm, a, p2);
+    vm.gc.freeze--;
     if (a->neg && r->len) r->neg = 1;
     return bi_canonical(vm, r);
   }
@@ -641,9 +650,11 @@ Value big_shift(VM& vm, BigInt* a, int64_t n, bool left) {
   // 1Mbit>>65 实测位截断反慢百倍）；大 n 走 2^32 位截断（转换两段 O(n²) 恒定，
   // Knuth D 随除数线性变差）。阈值 4096 bit ≈ 除数 137 肢交叉点
   if ((uint64_t)n <= 4096) {
+    vm.gc.freeze++;  // GC 纪律（2026-11-23 freeze 统一）：p2/q/r 裸局部跨分配点
     BigInt* p2 = bi_of_value(vm, big_pow_i(vm, 2, n));
     BigInt *q, *r;
     signed_divmod(vm, a, p2, &q, &r);
+    vm.gc.freeze--;
     return bi_canonical(vm, q);
   }
   vm.gc.freeze++;
@@ -765,7 +776,11 @@ static Value big_bitwise(VM& vm, Op op, BigInt* a, BigInt* b) {
 
 // ~bigint = -x-1
 Value big_bitwise_op(VM& vm, Op op, BigInt* a, BigInt* b) {  // pyl.h 导出
-  return big_bitwise(vm, op, a, b);
+  // GC 纪律（2026-11-23 freeze 统一）：m_of/neg_dec/bits 链的中间量均为裸局部
+  vm.gc.freeze++;
+  Value r = big_bitwise(vm, op, a, b);
+  vm.gc.freeze--;
+  return r;
 }
 
 Value big_bnot(VM& vm, BigInt* a) {

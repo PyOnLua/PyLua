@@ -892,7 +892,9 @@ inline void stack_raise_top(Coroutine* co, uint32_t new_top, uint32_t cleared_fr
 }
 inline uint32_t gc_pin(VM& vm, Value v) {
   Coroutine* co = vm.co;
-  stack_ensure(vm, co, co->stack_top + 1);
+  // 快路径（2026-11-23 A/B 实测）：容量足时免跨 TU 调 stack_ensure——
+  // 钩子咽喉点（cmp/eq/bool 族）每调用双 pin，函数调用开销在排序负载可测
+  if (co->stack_top >= co->stacksize) stack_ensure(vm, co, co->stack_top + 1);
   uint32_t slot = co->stack_top++;
   co->stack[slot] = v;
   co->dead_wm = co->stack_top;  // pin 槽已写=可能脏（清水位记账）

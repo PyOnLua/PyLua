@@ -679,7 +679,7 @@ class Engine {
    private:
     Engine& eng_;
     Value cls_;
-    Dict* cls_dict_;
+    Dict* cls_dict_ = nullptr;  // NSDMI（2026-11-23 指针卫生纪律）
   };
 
   template <typename T>
@@ -734,7 +734,7 @@ class Engine {
 
  private:
   VM* vm_;
-  Dict* env_;  // 持久 __main__ 环境（跨 run_source 共享）
+  Dict* env_ = nullptr;  // 持久 __main__ 环境（跨 run_source 共享）；NSDMI（2026-11-23 指针卫生纪律）
   Dict* roots_ = nullptr;      // 持久根表（__embed_roots__ 模块 globals；懒建）
   int64_t roots_next_ = 1;     // hold 句发自增
   std::string last_error_;

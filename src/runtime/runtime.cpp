@@ -756,6 +756,7 @@ static Value n_pow(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 // hex/oct/bin：数字串经 bi_to_base_str（含负号），前插 0x/0o/0b（CPython 同形）
 static Str* base_prefixed(VM& vm, Str* digits, const char* pfx) {
+  uint32_t pd = gc_pin(vm, v_ptrv(digits));  // 构造窗（2026-11-23）：digits 无根跨 sb.put 扩容窗
   bool neg = digits->len > 0 && digits->data[0] == '-';
   StrBuf sb;
   sb.init();
@@ -765,6 +766,7 @@ static Str* base_prefixed(VM& vm, Str* digits, const char* pfx) {
   sb.put(vm, digits->data + (neg ? 1 : 0), digits->len - (neg ? 1 : 0));
   Str* _sb_r = sb.finish(vm, false);
   pyl_sb_unregister(vm, &sb);
+  gc_unpin(vm, pd);
   return _sb_r;
 }
 static Value n_base_conv(VM& vm, Value v, int base, const char* pfx) {
@@ -1096,12 +1098,14 @@ static Value n_unpack(VM& vm, uint32_t args_base, int nargs, Dict*) {
   uint32_t pin = gc_pin(vm, v_ptrv(l));
   Value it = pyl_getiter(vm, ARG(0)), out;
   while (pyl_iternext(vm, it, &out) && l->size <= (uint32_t)n + 1) list_push(vm, l, out);
-  gc_unpin(vm, pin);
+  // unpin 后移（2026-11-23）：覆盖尾端 pyl_new_tuple 的 gc_alloc emergency 窗
   if ((int64_t)l->size != n) {
     if ((int64_t)l->size > n) pyl_error(vm, EXC_VALUE, "too many values to unpack (expected %lld)", (long long)n);
     pyl_error(vm, EXC_VALUE, "not enough values to unpack (expected %lld, got %u)", (long long)n, l->size);
   }
-  return v_ptrv(pyl_new_tuple(vm, l->items, l->size));
+  Value tv = v_ptrv(pyl_new_tuple(vm, l->items, l->size));
+  gc_unpin(vm, pin);
+  return tv;
 }
 
 // __unpack_ex__(src, before, after) → (head_tuple, mid_list, tail_tuple)：a, *b, c = ...
@@ -1115,7 +1119,7 @@ static Value n_unpack_ex(VM& vm, uint32_t args_base, int nargs, Dict*) {
   uint32_t pin_l = gc_pin(vm, v_ptrv(l));
   Value it = pyl_getiter(vm, ARG(0)), out;
   while (pyl_iternext(vm, it, &out)) list_push(vm, l, out);
-  gc_unpin(vm, pin_l);
+  // unpin 后移（2026-11-23）：head/tail 建 tuple 前l->items 仍被读——撤钉过早
   if ((int64_t)l->size < before + after)
     pyl_error(vm, EXC_VALUE, "not enough values to unpack (expected at least %lld, got %u)",
               (long long)(before + after), l->size);
@@ -1123,11 +1127,13 @@ static Value n_unpack_ex(VM& vm, uint32_t args_base, int nargs, Dict*) {
   uint32_t pin_m = gc_pin(vm, v_ptrv(mid));
   for (int64_t i = before; i < (int64_t)l->size - after; i++)
     list_push(vm, mid, l->items[i]);
-  gc_unpin(vm, pin_m);
   Tuple* head = pyl_new_tuple(vm, l->items, (uint32_t)before);
   Tuple* tail = pyl_new_tuple(vm, l->items + l->size - after, (uint32_t)after);
   Value parts[3] = {v_ptrv(head), v_ptrv(mid), v_ptrv(tail)};
-  return v_ptrv(pyl_new_tuple(vm, parts, 3));
+  Value r = v_ptrv(pyl_new_tuple(vm, parts, 3));
+  gc_unpin(vm, pin_m);
+  gc_unpin(vm, pin_l);
+  return r;
 }
 
 // __import_star__(name)：from x import * —— 模块 globals 并入调用方 env（跳过 '_' 前缀）
@@ -1136,7 +1142,9 @@ static Value n_import_star(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "__import_star__ expects module name");
   Str* rname = pyl_resolve_import(vm, (Str*)v_ptr(ARG(0)));  // v0.7 相对名
+  uint32_t prn = gc_pin(vm, v_ptrv(rname));  // 相对名新建产物无根（2026-11-23，n_import 同型）
   Module* m = pyl_import_module(vm, rname);
+  gc_unpin(vm, prn);
   CallInfo* ci = vm.co->ci;
   if (!ci || !ci->func || !v_is_ptr(*ci->func) || v_ptr(*ci->func)->tt != T_FUNCTION)
     return VAL_NONE;
@@ -1208,9 +1216,11 @@ static Value n_sorted(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   uint32_t pin = gc_pin(vm, v_ptrv(l));  // 迭代源可为生成器：跨 resume 挂根
   Value it = pyl_getiter(vm, ARG(0)), out;
   while (pyl_iternext(vm, it, &out)) list_push(vm, l, out);
-  gc_unpin(vm, pin);
+  // unpin 后移（2026-11-23）：pyl_getattr 可分配（方法 Bound）、pyl_call_kw 为
+  // 常规 GC 点——撤钉过早则返回悬垂 l
   Value sortm = pyl_getattr(vm, v_ptrv(l), pyl_str_c(vm, "sort"));
   pyl_call_kw(vm, sortm, nullptr, 0, kw);
+  gc_unpin(vm, pin);
   return v_ptrv(l);
 }
 static Value n_reversed(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -1492,6 +1502,8 @@ static Value n_dir(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value n_ascii(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
   Str* r = pyl_repr(vm, ARG(0));
+  uint32_t pr = gc_pin(vm, v_ptrv(r));  // 构造窗（2026-11-23）：put 扩容窗同 CONCAT——
+                                        // 原注释"StrBuf 无 GC 点"不实（realloc 可 emergency）
   StrBuf sb;
   sb.init();
   pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
@@ -1512,6 +1524,7 @@ static Value n_ascii(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   Value _sb_r = v_ptrv(sb.finish(vm, false));
   pyl_sb_unregister(vm, &sb);
+  gc_unpin(vm, pr);
   return _sb_r;
 }
 
@@ -1600,7 +1613,16 @@ static Value n_compile(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_error(vm, EXC_VALUE, "compile() mode must be 'exec', 'eval' or 'single'");
   Proto* p = eval_src_or_fn(vm, ARG(0), is_eval, chunk);
   if (!p) raise_syntax(vm, chunk);
-  return pyl_make_module_fn(vm, p, pyl_new_dict(vm));
+  // OOM 构造窗（2026-11-23，pyl_call_string 同型补齐）：env/闭包分配点之前
+  // p 与 env 仅存 C 局部——1557 行"gc_alloc 不触发回收"注释以 emergency 路径
+  // 为准不成立
+  uint32_t pp = gc_pin(vm, v_ptrv(p));
+  Dict* env = pyl_new_dict(vm);
+  uint32_t pe = gc_pin(vm, v_ptrv(env));
+  Value r = pyl_make_module_fn(vm, p, env);
+  gc_unpin(vm, pe);
+  gc_unpin(vm, pp);
+  return r;
 }
 
 // eval(src|fn[, globals])——单表达式求值，返回表达式值
@@ -1609,7 +1631,14 @@ static Value n_eval(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs > 2) pyl_error(vm, EXC_TYPE, "eval() takes at most 2 arguments (locals not supported)");
   Proto* p = eval_src_or_fn(vm, ARG(0), true, "<string>");
   if (!p) raise_syntax(vm, "<string>");
-  return pyl_call(vm, pyl_make_module_fn(vm, p, eval_env(vm, nargs >= 2 ? ARG(1) : VAL_NONE)), nullptr, 0);
+  // OOM 构造窗（2026-11-23，pyl_call_string 同型补齐）
+  uint32_t pp = gc_pin(vm, v_ptrv(p));
+  Dict* env = eval_env(vm, nargs >= 2 ? ARG(1) : VAL_NONE);
+  uint32_t pe = gc_pin(vm, v_ptrv(env));
+  Value r = pyl_call(vm, pyl_make_module_fn(vm, p, env), nullptr, 0);
+  gc_unpin(vm, pe);
+  gc_unpin(vm, pp);
+  return r;
 }
 
 // exec(src|fn[, globals])——语句执行，弃返回值（CPython 同返 None）
@@ -1618,7 +1647,13 @@ static Value n_exec(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs > 2) pyl_error(vm, EXC_TYPE, "exec() takes at most 2 arguments (locals not supported)");
   Proto* p = eval_src_or_fn(vm, ARG(0), false, "<string>");
   if (!p) raise_syntax(vm, "<string>");
-  pyl_call(vm, pyl_make_module_fn(vm, p, eval_env(vm, nargs >= 2 ? ARG(1) : VAL_NONE)), nullptr, 0);
+  // OOM 构造窗（2026-11-23，pyl_call_string 同型补齐）
+  uint32_t pp = gc_pin(vm, v_ptrv(p));
+  Dict* env = eval_env(vm, nargs >= 2 ? ARG(1) : VAL_NONE);
+  uint32_t pe = gc_pin(vm, v_ptrv(env));
+  pyl_call(vm, pyl_make_module_fn(vm, p, env), nullptr, 0);
+  gc_unpin(vm, pe);
+  gc_unpin(vm, pp);
   return VAL_NONE;
 }
 
@@ -1715,6 +1750,10 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     if (fd < 0)
       pyl_error(vm, EXC_IO, "cannot open '%s' (mode '%s'): file exists", path->data, mode_c);
     fp = _fdopen(fd, xbin ? (xplus ? "w+b" : "wb") : (xplus ? "w+" : "w"));
+    if (!fp) {
+      _close(fd);  // 句柄泄漏修复（2026-11-23）：fdopen 失败须先收 fd 再抛
+      pyl_error(vm, EXC_IO, "cannot open '%s' (mode '%s')", path->data, mode_c);
+    }
   } else {
     fp = fopen(path->data, mode_c);
   }

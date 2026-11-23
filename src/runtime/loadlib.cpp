@@ -58,7 +58,11 @@ Native* make_ext_native(VM& vm, void* fn, void* user, const char* name) {
   if (!e) pyl_error(vm, EXC_RUNTIME, "loadlib: out of memory");
   e->fn = fn;
   e->user = user;
+  // B 级（2026-11-23 NTH 收口轮同型，本轮补齐 loadlib 整文件）：构造窗挂根 +
+  // 先清字段——name 驻留 miss 分配的 emergency GC 可收未挂根 n
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
+  Rooted<Native*> rn(vm, n);
+  n->name = nullptr;
   n->name = pyl_str_c(vm, name ? name : "extfn");
   n->fn = ext_trampoline;
   n->user = e;
@@ -89,7 +93,10 @@ static Value t_setitem(VM& vm, uint32_t ab, int, Dict*) {
 }
 
 static Native* make_thunk(VM& vm, NativeFn fn) {
+  // B 级（2026-11-23）：构造窗挂根 + 先清字段（prot_call 注释已知情，thunk 自身补齐）
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
+  Rooted<Native*> rn(vm, n);
+  n->name = nullptr;
   n->name = pyl_str_c(vm, "__ext_thunk__");
   n->fn = fn;
   n->user = nullptr;
@@ -189,7 +196,12 @@ static pyl_value x_new_list(pyl_vm* v) { return v_ptrv(pyl_new_list(as_vm(v))); 
 static pyl_value x_new_dict(pyl_vm* v) { return v_ptrv(pyl_new_dict(as_vm(v))); }
 static pyl_value x_new_module(pyl_vm* v, const char* name) {
   VM& vm = as_vm(v);
+  // B 级（2026-11-23）：构造窗挂根 + 先清字段——name 驻留/globals 分配点的
+  // emergency GC 可收未挂根 m（插件 API 面，宿主随时可调）
   Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
+  m->name = nullptr;
+  m->globals = nullptr;
+  Rooted<Module*> rm(vm, m);
   m->name = pyl_str_c(vm, name ? name : "plugin");
   m->globals = pyl_new_dict(vm);
   dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, "__name__")), v_ptrv(m->name));
@@ -433,7 +445,11 @@ Value pyl_ext_wrap_entry(VM& vm, void* fn, void* user, const char* name) {
 // v0.12：new_module 的注册版兄弟（pyl.h 既有声明落地——创建并注册进 vm.modules，
 // 宿主/native 层建模块的统一入口；x_new_module 为"只建不注册"变体）
 Value native_register_module(VM& vm, const char* modname) {
+  // B 级（2026-11-23）：构造窗挂根 + 先清字段（宿主建模块统一入口）
   Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
+  m->name = nullptr;
+  m->globals = nullptr;
+  Rooted<Module*> rm(vm, m);
   m->name = pyl_str_c(vm, modname);
   m->globals = pyl_new_dict(vm);
   dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, "__name__")), v_ptrv(m->name));
@@ -442,7 +458,10 @@ Value native_register_module(VM& vm, const char* modname) {
 }
 
 void rt_register_loadlib(VM& vm) {
+  // B 级（2026-11-23）：构造窗挂根 + 先清字段
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
+  Rooted<Native*> rn(vm, n);
+  n->name = nullptr;
   n->name = pyl_str_c(vm, "loadlib");
   n->fn = n_loadlib;
   n->user = nullptr;

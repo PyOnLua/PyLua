@@ -90,7 +90,12 @@ Str* format_value(VM& vm, Value v, Str* spec) {
     Value f = type_find_attr(vm, ((Instance*)v_ptr(v))->type, pyl_str_c(vm, "__format__"));
     if (f != VAL_UNDEF) {
       Value args[2] = {v, v_ptrv(spec)};
+      // 咽喉点内置 pin（L2，2026-11-23 统一口径）：钩子重入期操作数挂根（宿主 fresh 值直调面）
+      uint32_t p1 = gc_pin(vm, v);
+      uint32_t p2 = gc_pin(vm, v_ptrv(spec));
       Value r = pyl_call(vm, f, args, 2);
+      gc_unpin(vm, p2);
+      gc_unpin(vm, p1);
       if (!v_is_ptr(r) || v_ptr(r)->tt != T_STR)
         pyl_error(vm, EXC_TYPE, "__format__ must return a str");
       return (Str*)v_ptr(r);
@@ -186,6 +191,7 @@ Str* format_value(VM& vm, Value v, Str* spec) {
   }
 
   if (width <= (int)body->len) return body;
+  uint32_t pb = gc_pin(vm, v_ptrv(body));  // 产物跨填充扩容窗（2026-11-23，repr.cpp 同型）
   StrBuf sb;
   sb.init();
   pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
@@ -205,6 +211,7 @@ Str* format_value(VM& vm, Value v, Str* spec) {
   }
   Str* _sb_r = sb.finish(vm, false);
   pyl_sb_unregister(vm, &sb);
+  gc_unpin(vm, pb);
   return _sb_r;
 }
 
@@ -269,6 +276,8 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
         pyl_error(vm, EXC_TYPE, "not enough arguments for format string");
       Str* s = type == 's' ? pyl_strvalue(vm, av) : pyl_repr(vm, av);
       if (prec >= 0 && (uint32_t)prec < s->len) s = pyl_str_new(vm, s->data, (uint32_t)prec, false);
+      // 产物跨填充扩容窗（2026-11-23，同函数 bigint 路径 pin2 同型补齐）
+      uint32_t ps = gc_pin(vm, v_ptrv(s));
       // 宽度填充（无 0 填充语义差异：字符串左侧 0 填充仅当 zero 且 !left，Python 同）
       int64_t pad = width - (int64_t)s->len;
       if (pad > 0) {
@@ -278,6 +287,7 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
       } else {
         sb.put(vm, s->data, s->len);
       }
+      gc_unpin(vm, ps);
       continue;
     }
     if (type == 'c') {
