@@ -137,6 +137,24 @@ static bool exc_linked(VM& vm, Value exc, const char* key) {
   return in->attrs && dict_get(vm, in->attrs, v_ptrv(pyl_str_c(vm, key)), &d);
 }
 
+// ---- 装载期守护锚（2026-11-23 NTH 收口轮）----
+// CLI 顶层一次性锚：recover==null 的致命上抛（bootstrap/编译窗 OOM）跳回 CLI 干净
+// 致命错出口。线程约束：仅锚属主线程生效——worker VM 抛错由 pyl_pcall 包裹理论
+// 不可达此分支，跨线程 longjmp=UB 故按线程号拒绝
+static jmp_buf* pyl_g_fatal_anchor = nullptr;
+static unsigned long pyl_g_fatal_tid = 0;
+#if defined(_WIN32)
+extern "C" __declspec(dllimport) unsigned long __stdcall GetCurrentThreadId(void);
+#define PYL_CUR_TID() GetCurrentThreadId()
+#else
+#include <pthread.h>
+#define PYL_CUR_TID() ((unsigned long)pthread_self())
+#endif
+void pyl_set_fatal_anchor(jmp_buf* b) {
+  pyl_g_fatal_anchor = b;
+  pyl_g_fatal_tid = b ? PYL_CUR_TID() : 0;
+}
+
 [[noreturn]] void pyl_throw(VM& vm, Value exc) {
   vm.err = exc;
   vm.err_pending = 1;
@@ -156,6 +174,10 @@ static bool exc_linked(VM& vm, Value exc, const char* key) {
   }
 #endif
   if (vm.recover) longjmp(*vm.recover, 1);
+  // 装载期守护锚：bootstrap/编译窗无 execute 帧的致命上抛（OOM 为主）——设锚且
+  // 属主线程则转 CLI 干净致命错；未设锚/跨线程维持原 fail-fast（库形态零影响）
+  if (pyl_g_fatal_anchor && pyl_g_fatal_tid == PYL_CUR_TID())
+    longjmp(*pyl_g_fatal_anchor, 1);
   fprintf(vm.errout, "pylua internal: throw outside execution\n");
   fflush(vm.errout);
   abort();
@@ -169,6 +191,9 @@ Value pyl_make_exc(VM& vm, ExcKind kind, const char* msg) {
     abort();
   }
   Instance* in = (Instance*)gc_alloc(vm, T_INSTANCE, sizeof(Instance));
+  // B 级（2026-11-23 NTH 收口轮）：构造窗挂根——in 裸跨 attrs dict/msg Str/tuple
+  // 分配点（emergency GC 可扫半建实例）；异常路径 Rooted 残留 = pin 槽自愈（契约）
+  Rooted<Instance*> rin(vm, in);
   in->type = t;
   in->attrs = nullptr;  // 【审计 P2 2026-11-22】先置空再分配：pyl_new_dict 内 gc_alloc
                         // 失败的紧急 gc_full 会 traverse 已链入的半建实例——attrs
@@ -2519,9 +2544,27 @@ Value pyl_call_kw(VM& vm, Value f, Value* args, uint32_t nargs, Dict* kw) {
 int pyl_pcall(VM& vm, Value f, Value* args, uint32_t nargs, Value* out) {
   jmp_buf jb;
   jmp_buf* volatile saved = vm.recover;
+  // F1（2026-11-23 NTH 收口轮）快照：precall/push_pyframe 的 bind_args 抛错窗
+  //（缺参/坏 kw/默认值 thunk）未经 execute unwind 直接落本帧——半压帧与抬高的
+  // 水位残留（后续 VM_BREAK 按残留帧的寄存器窗执行调用方字节卡；CallInfo 累积
+  // 泄漏，宿主 try_call 实参不匹配循环每轮加一层）。照 pyl_resume 首启接管先例弹帧
+  Coroutine* volatile entry_co = vm.co;
+  CallInfo* volatile entry_ci = vm.co->ci;
+  uint32_t volatile entry_top = vm.co->stack_top;
   if (setjmp(jb)) {
     pyl_sb_cleanup(vm, &jb);  // P1-2：本层登记的半成品 StrBuf（native 域 sb 场景）
     vm.recover = saved;
+    if (vm.co == entry_co) {  // 防御：协程切换病理下不动（resume 侧自管）
+      Coroutine* co = vm.co;
+      while (co->ci != entry_ci && co->ci != &co->base_ci) {  // 弹全部半压帧（unwind 同型）
+        CallInfo* bad = co->ci;
+        close_upvals_from(vm, bad->base);
+        co->ci = bad->prev;
+        co->ci->next = nullptr;
+        ci_free(vm, bad);
+      }
+      stack_shrink_top(co, entry_top);
+    }
     *out = vm.err;
     vm.err_pending = 0;  // 错误已被本层消费，防止残留污染后续调用
     return 1;

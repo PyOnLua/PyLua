@@ -257,13 +257,17 @@ static void gc_trav_proto(VM& vm, GCObject* o) {
 }
 static void gc_trav_function(VM& vm, GCObject* o) {
   Function* f = (Function*)o;
-  gc_mark_value(vm, v_ptrv(f->p));
-  for (uint32_t i = 0; i < f->nupvals; i++) gc_mark_value(vm, v_ptrv(f->upvals[i]));
+  // 判空化（2026-11-23 NTH 收口轮）：v_ptrv(nullptr) 带 0x7FFC 标签=mark 解引用
+  // null——半建对象（gc_alloc 不清零+字段后置赋值窗）被 emergency traverse 时曾
+  // AV（N=775 mark_obj_gray 实证）；与构造点先清字段双层防御
+  if (f->p) gc_mark_value(vm, v_ptrv(f->p));
+  for (uint32_t i = 0; i < f->nupvals; i++)
+    if (f->upvals[i]) gc_mark_value(vm, v_ptrv(f->upvals[i]));
   if (f->defaults) gc_mark_value(vm, v_ptrv(f->defaults));
   if (f->kw_defaults) gc_mark_value(vm, v_ptrv(f->kw_defaults));
 }
 static void gc_trav_native(VM& vm, GCObject* o) {
-  gc_mark_value(vm, v_ptrv(((Native*)o)->name));
+  if (((Native*)o)->name) gc_mark_value(vm, v_ptrv(((Native*)o)->name));  // 判空化（2026-11-23，半建窗）
 }
 static void gc_trav_file(VM& vm, GCObject* o) {  // v0.11：文本 I/O 编码态挂根（enc/errs 可为 nullptr）
   File* f2 = (File*)o;
@@ -285,18 +289,19 @@ static void gc_trav_upval(VM& vm, GCObject* o) {
 }
 static void gc_trav_type(VM& vm, GCObject* o) {
   Type* t = (Type*)o;
-  gc_mark_value(vm, v_ptrv(t->name));
+  if (t->name) gc_mark_value(vm, v_ptrv(t->name));  // 判空化（2026-11-23，半建窗）
   if (t->dict) gc_mark_value(vm, v_ptrv(t->dict));
-  for (uint32_t i = 0; i < t->nmro; i++) gc_mark_value(vm, v_ptrv(t->mro[i]));
+  for (uint32_t i = 0; i < t->nmro; i++)
+    if (t->mro[i]) gc_mark_value(vm, v_ptrv(t->mro[i]));
 }
 static void gc_trav_instance(VM& vm, GCObject* o) {
   Instance* in = (Instance*)o;
-  gc_mark_value(vm, v_ptrv(in->type));
+  if (in->type) gc_mark_value(vm, v_ptrv(in->type));  // 判空化（2026-11-23，半建窗）
   if (in->attrs) gc_mark_value(vm, v_ptrv(in->attrs));
 }
 static void gc_trav_module(VM& vm, GCObject* o) {
   Module* m = (Module*)o;
-  gc_mark_value(vm, v_ptrv(m->name));
+  if (m->name) gc_mark_value(vm, v_ptrv(m->name));  // 判空化（2026-11-23，半建窗）
   if (m->globals) gc_mark_value(vm, v_ptrv(m->globals));
 }
 static void gc_trav_coroutine(VM& vm, GCObject* o) {

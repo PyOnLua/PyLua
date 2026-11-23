@@ -87,6 +87,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       StrBuf sb;
       sb.init();
       SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
+      PinGuard rip(vm, v_ptrv(inner));  // C 级：产物跨 put 扩容窗（增长后 memcpy 仍读源）
       sb.put(vm, "bytearray(", 10);
       sb.put(vm, inner->data, inner->len);
       sb.putc1(vm, ')');
@@ -101,6 +102,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       for (uint32_t i = 0; i < l->size; i++) {
         if (i) sb.put(vm, ", ", 2);
         Str* s = repr_impl(vm, l->items[i], depth + 1);
+        PinGuard rp(vm, v_ptrv(s));  // C 级：产物跨 put 扩容窗
         sb.put(vm, s->data, s->len);
       }
       sb.putc1(vm, ']');
@@ -115,6 +117,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       for (uint32_t i = 0; i < t->len; i++) {
         if (i) sb.put(vm, ", ", 2);
         Str* s = repr_impl(vm, t->items[i], depth + 1);
+        PinGuard rp(vm, v_ptrv(s));  // C 级：产物跨 put 扩容窗
         sb.put(vm, s->data, s->len);
       }
       if (t->len == 1) sb.putc1(vm, ',');
@@ -133,9 +136,11 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
         if (!first) sb.put(vm, ", ", 2);
         first = false;
         Str* k = repr_impl(vm, d->entries[i].k, depth + 1);
+        PinGuard rk(vm, v_ptrv(k));  // C 级：产物跨 put 扩容窗
         sb.put(vm, k->data, k->len);
         sb.put(vm, ": ", 2);
         Str* val = repr_impl(vm, d->entries[i].v, depth + 1);
+        PinGuard rv(vm, v_ptrv(val));  // C 级：产物跨 put 扩容窗
         sb.put(vm, val->data, val->len);
       }
       sb.putc1(vm, '}');
@@ -163,6 +168,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
           Value kv[2] = {d->entries[i].k, d->entries[i].v};
           es = repr_impl(vm, v_ptrv(pyl_new_tuple(vm, kv, 2)), depth + 1);
         }
+        PinGuard res(vm, v_ptrv(es));  // C 级：产物跨 put 扩容窗
         sb.put(vm, es->data, es->len);
       }
       sb.put(vm, "])", 2);
@@ -244,6 +250,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
         if (!first) sb.put(vm, ", ", 2);
         first = false;
         Str* es = repr_impl(vm, s->items->entries[i].k, depth + 1);
+        PinGuard res(vm, v_ptrv(es));  // C 级：产物跨 put 扩容窗
         sb.put(vm, es->data, es->len);
       }
       sb.putc1(vm, '}');

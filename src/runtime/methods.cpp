@@ -29,7 +29,10 @@ static Dict* as_dict(VM& vm, Value v, const char* who) {
 }
 
 static void reg_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {
+  // B 级（2026-11-23 NTH 收口轮）：构造窗挂根（reg_native 同型）
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
+  Rooted<Native*> rn(vm, n);
+  n->name = nullptr;  // 先清（2026-11-23）：半建窗 emergency traverse 安全
   n->name = pyl_str_c(vm, name);
   n->fn = fn;
   n->user = nullptr;

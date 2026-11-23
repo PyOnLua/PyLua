@@ -1185,17 +1185,21 @@ struct Codegen {
     // 列号表（诊断；仅源码编译路径存在——.plc 反序列化侧恒 nullptr，运行时须判空）
     if (!fs->cols.empty()) {
       p->cols = (uint16_t*)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->cols.size() + 1) * sizeof(uint16_t));
+      if (!p->cols) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }  // 判空批（2026-11-23）：裸分配返 NULL 即空指针写
       memcpy(p->cols, fs->cols.data(), fs->cols.size() * sizeof(uint16_t));
     }
     p->nk = (uint32_t)fs->k.size();
     p->k = (Value*)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->k.size() + 1) * sizeof(Value));
+    if (!p->k) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }
     memcpy(p->k, fs->k.data(), fs->k.size() * sizeof(Value));
     p->nprotos = (uint16_t)fs->protos.size();
     p->protos = (Proto**)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->protos.size() + 1) * sizeof(Proto*));
+    if (!p->protos) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }
     memcpy(p->protos, fs->protos.data(), fs->protos.size() * sizeof(Proto*));
     if (fs->upvals.size() + 1 > 255) { *fs->err = {fs->cur_line, "too many upvalues"}; return nullptr; }  // A8：防 uint8 截断
     p->nupvals = (uint8_t)(fs->upvals.size() + 1);  // env 0 号
     p->upvals = (UpvalDesc*)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->upvals.size() + 1) * sizeof(UpvalDesc));
+    if (!p->upvals) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }
     p->upvals[0] = {fs->intern_c("<env>"), 0, 0};
     for (size_t i = 0; i < fs->upvals.size(); i++) {
       p->upvals[i + 1].name = fs->upvals[i].name;
@@ -1204,12 +1208,15 @@ struct Codegen {
     }
     p->nparam_names = (uint8_t)param_names.size();
     p->param_names = (Str**)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (param_names.size() + 1) * sizeof(Str*));
+    if (!p->param_names) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }
     memcpy(p->param_names, param_names.data(), param_names.size() * sizeof(Str*));
     p->nkwonly = (uint8_t)kwonly_names.size();
     p->kwonly_names = (Str**)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (kwonly_names.size() + 1) * sizeof(Str*));
+    if (!p->kwonly_names) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }
     memcpy(p->kwonly_names, kwonly_names.data(), kwonly_names.size() * sizeof(Str*));
     p->ntry = (uint16_t)fs->tryb.size();
     p->tryb = (TryBlock*)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->tryb.size() + 1) * sizeof(TryBlock));
+    if (!p->tryb) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }
     for (size_t i = 0; i < fs->tryb.size(); i++) {
       p->tryb[i].start = fs->tryb[i].start;
       p->tryb[i].end = fs->tryb[i].end;
@@ -1261,6 +1268,7 @@ struct Codegen {
     std::vector<Str*> no_kwonly;
     Proto* p = finish_proto(&child, "<dflt>", (int)prefix.size(), nullptr, nullptr,
                             const_cast<std::vector<Str*>&>(prefix), no_kwonly);
+    if (!p) return 0;  // 判空批（2026-11-23）：finish_proto OOM/too-many 可返 null（err 已置）
     fs->protos.push_back(p);
     int dst = fs->reg();
     fs->emit(mk_iABx(OP_CLOSURE, dst, (int)fs->protos.size() - 1));
@@ -1360,6 +1368,7 @@ struct Codegen {
 
     Proto* p = finish_proto(&child, e->kind == NK_Lambda ? "<lambda>" : (e->str ? e->str->data : "<fn>"),
                             npos, vararg, kwarg, param_names, kwonly_names);
+    if (!p) return 0;  // 判空批（2026-11-23）：同 <dflt> 路径
     fs->protos.push_back(p);
     int pi = (int)fs->protos.size() - 1;
     int dst = fs->reg();
@@ -1460,6 +1469,9 @@ struct Codegen {
     std::vector<Str*> no_kwonly;
     Proto* body_proto = finish_proto(&child, e->str ? e->str->data : "<class>", 0, nullptr, nullptr,
                                      no_params, no_kwonly);
+    if (!body_proto) return 0;  // 判空批（2026-11-23）：NTH=1500 崩溃真身——
+    // finish_proto OOM 返 null 未判，body_proto->flags|= 空指针写（存量：旧 code/
+    // lines 判空与 too-many-upvalues 路径同样可返 null，潜伏面更大）
     body_proto->flags |= PF_CLASSBODY;
 
     // 父层：闭包执行 → 字典；组装 __create_class__
@@ -1534,6 +1546,7 @@ struct Codegen {
     std::vector<Str*> no_params;
     std::vector<Str*> no_kwonly;
     Proto* p = finish_proto(&child, nm, 0, nullptr, nullptr, no_params, no_kwonly);
+    if (!p) return 0;  // 判空批（2026-11-23）：同 <dflt> 路径
     fs->protos.push_back(p);
     int dst = fs->reg();
     fs->emit(mk_iABx(OP_CLOSURE, dst, (int)fs->protos.size() - 1));
@@ -2758,6 +2771,7 @@ struct Codegen {
     std::vector<Str*> no_params;
     std::vector<Str*> no_kwonly;
     Proto* p = finish_proto(&fs, "<module>", 0, nullptr, nullptr, no_params, no_kwonly);
+    if (!p) return nullptr;  // 判空批（2026-11-23）：模块级——pyl_compile 的 !p 走 SyntaxError 通道
     p->module_name = pyl_str_c(vm, modname);
     return p;
   }

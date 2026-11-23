@@ -32,15 +32,25 @@ namespace pyl {
 
 // ---------------- 模块注册助手 ----------------
 static Module* new_module(VM& vm, const char* name) {
+  // B 级（2026-11-23 NTH 收口轮）：构造窗挂根（exec_std_module 同口径）——m 注册
+  // 进 modules 前为裸对象，emergency GC 可扫（悬垂 Module 进 modules 缓存）
   Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
+  Rooted<Module*> rm(vm, m);
+  m->name = nullptr;  // 先清（2026-11-23）：半建窗 emergency traverse 安全
+  m->globals = nullptr;
   m->name = pyl_str_c(vm, name);
   m->globals = pyl_new_dict(vm);
-  dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, "__name__")), v_ptrv(m->name));
-  dict_set(vm, vm.modules, v_ptrv(m->name), v_ptrv(m));
+  Str* kname = pyl_str_c(vm, "__name__");
+  Rooted<Str*> rk(vm, kname);  // 临时键跨 dict_set rehash 窗
+  dict_set(vm, m->globals, v_ptrv(kname), v_ptrv(m->name));
+  dict_set(vm, vm.modules, v_ptrv(m->name), v_ptrv(m));  // 注册（m 转 modules 生根）
   return m;
 }
 static void mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {
+  // B 级（2026-11-23 NTH 收口轮）：构造窗挂根（reg_native 同型；m 已由调用方注册生根）
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
+  Rooted<Native*> rn(vm, n);
+  n->name = nullptr;  // 先清（2026-11-23）：半建窗 emergency traverse 安全
   n->name = pyl_str_c(vm, name);
   n->fn = fn;
   n->user = nullptr;

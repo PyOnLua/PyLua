@@ -692,6 +692,12 @@ Value pyl_type_of(VM& vm, Value v);        // type(x) 单参逻辑（prim_type_c
 Value pyl_create_class_call(VM& vm, uint32_t args_base, int nargs);  // type(name, bases, dict) 三参建类（__create_class__ 同体）
 [[noreturn]] void pyl_throw(VM& vm, Value exc);
 [[noreturn]] void pyl_error(VM& vm, ExcKind kind, const char* fmt, ...) __attribute__((format(printf, 3, 4)));
+// 装载期守护锚（2026-11-23 NTH 收口轮，vm.cpp）：CLI 在 main 入口设置——bootstrap/
+// 首编译等无 execute 帧窗口的致命上抛（OOM MemoryError 为主）落锚转干净致命错
+// exit(1)（CPython 启动期 OOM 同型），替代 "pylua internal" 行话 abort。仅锚属主
+// 线程生效（worker VM 由 pcall 包裹理论不可达，跨线程 longjmp=UB）；库形态不设
+// 维持原 fail-fast。b 须为存活期覆盖装载+首执行的静态/堆帧缓冲
+void pyl_set_fatal_anchor(jmp_buf* b);
 Value pyl_make_exc(VM& vm, ExcKind kind, const char* msg);
 Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored);
 Coroutine* pyl_new_coroutine(VM& vm, Value func, List* args);

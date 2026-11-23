@@ -104,9 +104,14 @@ List* pyl_new_list(VM& vm) {
 }
 void list_push(VM& vm, List* l, Value v) {
   if (l->size == l->cap) {
+    // 扩容冷路径连容器自身钉（2026-11-23 NTH 收口轮）：l 可能为仅 C 局部持有的
+    // fresh list（构造窗首推），pyl_realloc_checked 的 emergency 扫走 l 后
+    // `l->cap=`/`l->items[..]=v` 写尸（dict_set 首插同族）
+    uint32_t pl = gc_pin(vm, v_ptrv(l));
     uint32_t nc = l->cap ? l->cap * 2 : 8;
     l->items = (Value*)pyl_realloc_checked(vm, l->items, l->cap * sizeof(Value), nc * sizeof(Value));
     l->cap = nc;
+    gc_unpin(vm, pl);
   }
   l->items[l->size++] = v;
   gc_barrier(vm, (GCObject*)l, v);
@@ -287,10 +292,12 @@ Bytes* pyl_bytes_concat(VM& vm, const void* a, uint32_t an,
 
 void bytearray_reserve(VM& vm, ByteArray* b, uint32_t need) {
   if (need <= b->cap) return;
+  uint32_t pb = gc_pin(vm, v_ptrv(b));  // 扩容冷路径连容器自身钉（2026-11-23，list_push 同族）
   uint32_t nc = b->cap ? b->cap : 8;
   while (nc < need) nc *= 2;
   b->data = (uint8_t*)pyl_realloc_checked(vm, b->data, b->cap, nc);
   b->cap = nc;
+  gc_unpin(vm, pb);
 }
 
 void bytearray_push(VM& vm, ByteArray* b, uint8_t c) {
@@ -405,7 +412,18 @@ restart:
   return false;
 }
 void dict_set(VM& vm, Dict* d, Value k, Value v) {
-  if (d->ecap == 0) dict_rehash(vm, d, 8);
+  // 放大器收口（2026-11-23 NTH 收口轮）：rehash 为冷路径（首插/扩容），入口钉
+  // 实参与**容器自身**——d 可能为仅 C 局部持有的 fresh dict（首插），k/v 为临时
+  // 量；三者跨 pyl_realloc_checked 的 emergency 窗被扫即悬垂（N=1050 崩点实证：
+  // fresh dict 首插 rehash 中 emergency 扫走 d 本体）。扩容路径免钉 d（必有持有
+  // 者）但首插路径必须（系统性咽喉点，热路径零成本）
+  if (d->ecap == 0) {
+    uint32_t pd = gc_pin(vm, v_ptrv(d)), pk = gc_pin(vm, k), pv2 = gc_pin(vm, v);
+    dict_rehash(vm, d, 8);
+    gc_unpin(vm, pv2);
+    gc_unpin(vm, pk);
+    gc_unpin(vm, pd);
+  }
   uint64_t h = pyl_hash(vm, k);
 restart:
   uint32_t j = (uint32_t)h & (d->icap - 1);
@@ -426,7 +444,10 @@ restart:
     j = (j + 1) & (d->icap - 1);
   }
   if (d->esize == d->ecap) {
+    uint32_t pk = gc_pin(vm, k), pv2 = gc_pin(vm, v);  // 放大器收口（同首插路径；d 必有持有者免钉）
     dict_rehash(vm, d, d->ecap * 2);
+    gc_unpin(vm, pv2);
+    gc_unpin(vm, pk);
     j = (uint32_t)h & (d->icap - 1);
     while (d->index[j]) j = (j + 1) & (d->icap - 1);
   }

@@ -287,7 +287,10 @@ static Value zn_adler32(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 }
 
 static void z_mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {
+  // B 级（2026-11-23 NTH 收口轮）：构造窗挂根（reg_native 同型）
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
+  Rooted<Native*> rn(vm, n);
+  n->name = nullptr;  // 先清（2026-11-23）：半建窗 emergency traverse 安全
   n->name = pyl_str_c(vm, name);
   n->fn = fn;
   n->user = nullptr;
@@ -297,23 +300,41 @@ static void z_mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {
 }  // namespace
 
 void rt_register_zlib(VM& vm) {
+  // B 级（2026-11-23 NTH 收口轮）：注册期水位式挂根——Module 构造窗 / error 类
+  // 实参打包窗（ClassBinder ctor pins[3] 同型）/临时键值跨 rehash 窗，emergency
+  // GC 可扫仅 C 局部持有者；unpin_frame 统一回收
+  uint32_t pf = gc_pin_frame(vm);
   Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
+  gc_pin(vm, v_ptrv(m));
+  m->name = nullptr;  // 先清（2026-11-23）：半建窗 emergency traverse 安全
+  m->globals = nullptr;
   m->name = pyl_str_c(vm, "zlib");
   m->globals = pyl_new_dict(vm);
-  dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, "__name__")), v_ptrv(m->name));
+  Str* kname = pyl_str_c(vm, "__name__");
+  gc_pin(vm, v_ptrv(kname));
+  dict_set(vm, m->globals, v_ptrv(kname), v_ptrv(m->name));
   dict_set(vm, vm.modules, v_ptrv(m->name), v_ptrv(m));
 
   // zlib.error（继承 Exception；压缩/解压失败抛其实例——仿 re.error）
   {
     Value cc;
-    if (dict_get(vm, vm.builtins, v_ptrv(pyl_str_c(vm, "__create_class__")), &cc) &&
+    Str* kcc = pyl_str_c(vm, "__create_class__");
+    gc_pin(vm, v_ptrv(kcc));
+    if (dict_get(vm, vm.builtins, v_ptrv(kcc), &cc) &&
         vm.exc_types[EXC_EXCEPTION]) {
       Value bases[1] = {v_ptrv(vm.exc_types[EXC_EXCEPTION])};
-      Value args[3] = {v_ptrv(pyl_str_c(vm, "error")),
-                       v_ptrv(pyl_new_tuple(vm, bases, 1)),
-                       v_ptrv(pyl_new_dict(vm))};
+      Value args[3];
+      args[0] = v_ptrv(pyl_str_c(vm, "error"));       // 逐个即 pin：后位构造窗不扫前位
+      gc_pin(vm, args[0]);
+      args[1] = v_ptrv(pyl_new_tuple(vm, bases, 1));
+      gc_pin(vm, args[1]);
+      args[2] = v_ptrv(pyl_new_dict(vm));
+      gc_pin(vm, args[2]);
       Value cls = pyl_call(vm, cc, args, 3);
-      dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, "error")), cls);
+      gc_pin(vm, cls);
+      Str* kerr = pyl_str_c(vm, "error");
+      gc_pin(vm, v_ptrv(kerr));
+      dict_set(vm, m->globals, v_ptrv(kerr), cls);
     }
   }
 
@@ -322,8 +343,14 @@ void rt_register_zlib(VM& vm) {
   z_mod_fn(vm, m, "crc32", zn_crc32);
   z_mod_fn(vm, m, "adler32", zn_adler32);
   // 底座是 miniz（非官方 zlib）——版本串如实上报，quirk 记档
-  dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, "ZLIB_VERSION")),
-           v_ptrv(pyl_str_c(vm, "3.1.2")));
+  {
+    Str* kv = pyl_str_c(vm, "ZLIB_VERSION");
+    gc_pin(vm, v_ptrv(kv));
+    Str* ver = pyl_str_c(vm, "3.1.2");
+    gc_pin(vm, v_ptrv(ver));  // 非标识符串不驻留——键值各钉跨 rehash 窗
+    dict_set(vm, m->globals, v_ptrv(kv), v_ptrv(ver));
+  }
+  gc_unpin_frame(vm, pf);
 }
 
 }  // namespace pyl
