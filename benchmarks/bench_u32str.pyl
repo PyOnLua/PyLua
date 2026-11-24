@@ -1,0 +1,70 @@
+# bench_u32str.pyl — str vs u32str：码点级 len / 索引 / 切片 / find 对比（2026-11-24 u32str 轮）
+# 同一文本两种承载：str（UTF-8，len/索引按码点需解码扫描）vs u32str（UTF-32，码点直存）。
+# 用法（仓库根）：./build/pylua benchmarks/bench_u32str.pyl
+import time
+
+TXT = ('abc\u4e2d\u6587' * 500) + '\U0001F600' * 250     # 2750 码点（500*5 + 250；5500 UTF-8 字节）
+s = TXT
+u = u32str(TXT)
+assert len(s) == len(u) == 2750
+
+
+def bench(label, fn, repeat=3):
+    best = 1e9
+    chk = 0
+    for _ in range(repeat):
+        t0 = time.time()
+        chk = fn()
+        best = min(best, time.time() - t0)
+    print('%-28s %7.3f s  (checksum %d)' % (label, best, chk))
+
+
+def mk_len(x, n):
+    def f():
+        t = 0
+        for _ in range(n):
+            t += len(x)
+        return t
+    return f
+
+
+def mk_index(x, passes):
+    def f():
+        t = 0
+        for _ in range(passes):
+            for i in range(0, len(x), 2):
+                t += ord(str(x[i]))
+        return t
+    return f
+
+
+def mk_slice(x, passes):
+    def f():
+        t = 0
+        for _ in range(passes):
+            for i in range(0, len(x) - 8, 16):
+                t += len(x[i:i + 8])
+        return t
+    return f
+
+
+def mk_find(x, needle, passes):
+    def f():
+        t = 0
+        for _ in range(passes):
+            for i in range(0, len(x) - 200, 100):
+                t += x.find(needle, i)
+        return t
+    return f
+
+
+def pair(label, mk, *a):
+    bench(label + ' str', mk(s, *a))
+    bench(label + ' u32str', mk(u, *a))
+
+
+print('text: %d code points, %d UTF-8 bytes' % (len(s), len(s.encode('utf-8'))))
+pair('len x50k', mk_len, 50000)
+pair('index every 2nd cp x60', mk_index, 60)
+pair('slice[8] step16 x120', mk_slice, 120)
+pair("find '\\u4e2d' x300", mk_find, '\u4e2d\u6587', 300)

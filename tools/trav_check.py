@@ -56,6 +56,7 @@ TAG_STRUCT = {
     "T_SUPER": "Super", "T_WEAKREF": "WeakRef", "T_PLUGIN": "PluginObj",
     "T_CHANNEL": "Channel", "T_THREAD": "ThreadH",
     "T_DECIMAL": "Decimal", "T_DECCTX": "DecCtx",
+    "T_U32STR": "U32Str",
 }
 
 # 有意不 traverse 的 (结构体, 字段) → 理由。新增豁免必须写理由（复核用）。
@@ -163,7 +164,7 @@ FUNC_WHITELIST = {
     ("vm_destroy", "runtime.cpp"): "关停路径：gc_free_all 前无用户代码重入",
 }
 
-FRESH_CTOR = re.compile(r"^(?!\s*//).*?(\w+)\s*=\s*(pyl_new_(?:list|dict|set|bytearray))\s*\(")
+FRESH_CTOR = re.compile(r"^(?!\s*//).*?(\w+)\s*=\s*(pyl_new_(?:list|dict|set|bytearray|u32str))\s*\(")
 GETITER_ASSIGN = re.compile(r"^(?!\s*//).*?(\w+)\s*=\s*pyl_getiter\s*\(")
 GUARD_CTOR_LINE = re.compile(r"\b(?:Rooted<|PinGuard|IterGuard)\b")
 CONTROL_KW = re.compile(r"^\s*(?:if|for|while|switch|else|do|namespace|extern|struct|enum|}|#)")

@@ -1,0 +1,37 @@
+'00中' '中' '中' '00😀'
+'+00中' '-000中' '-中'
+'00abc' '000' '00中文'
+'中文   ' '中文    ' '中文' '   中文'
+'  中文 ' '  中文  ' '   中文  ' '   中文   '
+'中文😀😀😀' '***中文' '...中文..'
+'中😀中' '😀😀😀中'
+'**ab*' '***ab**' ' abc  ' ' x  '
+'ab' 'ab'
+ljust TypeError
+rjust TypeError
+center TypeError
+ljust TypeError
+rjust TypeError
+center TypeError
+ljust TypeError
+rjust TypeError
+center TypeError
+ljust width0 TypeError
+rjust width0 TypeError
+center width0 TypeError
+'二甲' 'a' 'a中' '中a'
+'中' '中' '中'
+'ab' 'a' ''
+'' 'a' '中文'
+'中文   ' '中文   ' '   中文' ' 中文  '
+'中文' '中' '' '中文'
+'😀中' '😀' '中  ' '   中|'
+'中中ab中中' 'ab中中中' '中中中ab'
+'  😀  ' '😀😀中文😀😀😀' ' ab ' ' ab  '
+'[   中文]' '[..中文...]'
+'   中文' '中文   |' '中文' '😀'
+"'中文" "   '中文'" '中文      |' "'"
+'中' '😀' 'A' '中B'
+TypeError
+TypeError
+TypeError

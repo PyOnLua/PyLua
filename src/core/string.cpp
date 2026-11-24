@@ -98,6 +98,45 @@ Str* pyl_str_new(VM& vm, const char* p, uint32_t n, bool intern) {
   return s;
 }
 
+// ---------------- 码点计数 / 定位（2026-11-24 u32str 轮 Part A）----------------
+// str 填充（zfill/ljust/rjust/center）、strip(chars)、format 宽度/精度、%s/%r 宽度精度
+// 的单位底座——此前这些路径直接拿 s->len（字节数）当字符数，多字节文本下算错
+//（"中".zfill(3) 不补零、"%5s" % "中文" 不补位）。
+// 解码走 pyl_utf8_get（容错：截断/非法→adv=1+U+FFFD，恒前进不挂死——与 len(s)/s[i]
+// 的码点口径同源：str 不变量破口下三处计数仍自洽）
+uint32_t pyl_str_cplen(Str* s) {
+  uint32_t n = s->len;
+  const uint8_t* p = (const uint8_t*)s->data;
+  uint32_t i = 0;
+  // ASCII 快路径：无高位字节时字节数即码点数（常见热点）
+  while (i < n && p[i] < 0x80) i++;
+  if (i == n) return n;
+  uint32_t cnt = i;
+  while (i < n) {
+    uint32_t adv;
+    pyl_utf8_get(p + i, n - i, &adv);
+    i += adv;
+    cnt++;
+  }
+  return cnt;
+}
+
+uint32_t pyl_str_cp_to_byte(Str* s, uint32_t cps) {
+  uint32_t n = s->len;
+  const uint8_t* p = (const uint8_t*)s->data;
+  uint32_t bo = 0;
+  while (cps > 0 && bo < n) {
+    if (p[bo] < 0x80) bo += 1;  // ASCII 快路径
+    else {
+      uint32_t adv;
+      pyl_utf8_get(p + bo, n - bo, &adv);
+      bo += adv;
+    }
+    cps--;
+  }
+  return bo;
+}
+
 // 运行期临时串（拼接/format 产物）：不驻留、不查池——直建（≤40B 强制驻留会撑爆驻留池）
 Str* pyl_str_raw(VM& vm, const char* p, uint32_t n) {
   Str* s = (Str*)gc_alloc(vm, T_STR, sizeof(Str) + n + 1);

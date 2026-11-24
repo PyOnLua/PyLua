@@ -81,6 +81,11 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
     case T_BIGINT: return bi_to_str(vm, (BigInt*)o);
     case T_DECIMAL: return dec_to_repr(vm, (Decimal*)o);  // v0.15：Decimal('...') 形态
     case T_STR: return str_escape(vm, (Str*)o);
+    case T_U32STR: {  // 2026-11-24 u32str 轮：与同文本 str 同 repr（文本等价模型的自然形态）
+      Str* s = pyl_u32str_to_str(vm, (U32Str*)o);
+      PinGuard sp(vm, v_ptrv(s));  // 转码产物 fresh 无根——跨 str_escape 的 put 扩容窗
+      return str_escape(vm, s);
+    }
     case T_BYTES:
       return bytes_escape(vm, (const uint8_t*)((Bytes*)o)->data, ((Bytes*)o)->len);
     case T_BYTEARRAY: {  // bytearray(b'..') 包裹形态（CPython 一致）
@@ -281,6 +286,13 @@ Str* pyl_repr(VM& vm, Value v) { return repr_impl(vm, v, 0); }
 
 Str* pyl_strvalue(VM& vm, Value v) {
   if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) return (Str*)v_ptr(v);
+  if (v_is_ptr(v) && v_ptr(v)->tt == T_U32STR) {
+    // 2026-11-24 u32str 轮：str(u)——print/f-string/%s/format 的文本咽喉点（置于 T_STR
+    // 快路径之后）。咽喉点内置 pin（同下方实例分支）：to_str 分配期间读操作数——宿主
+    // fresh 值直调面无根
+    PinGuard op(vm, v);
+    return pyl_u32str_to_str(vm, (U32Str*)v_ptr(v));
+  }
   if (v_is_ptr(v) && v_ptr(v)->tt == T_DECIMAL)  // v0.15：sci 形态（≠repr——Decimal('...')）
     return dec_to_str(vm, (Decimal*)v_ptr(v));
   if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) {

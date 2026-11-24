@@ -4,6 +4,8 @@
 // threads 消息瞬态无存量档，185 期望经核对不受影响）：
 //   N None · T/F bool · i<十进制>e int(任意精度) · f<len>:<repr>e float(repr 往返)
 //   s<字节>:<utf8> str · l..e list · u..e tuple · d<k><v>...e dict · S..e set · Z..e frozenset
+//   U<字节>:<utf8> u32str（2026-11-24 u32str 轮：正文文法同 str，读回重建为 u32str——往返保型；
+//   旧二进制遇 'U' 报 bad tag）
 //   B<n>:<hex> bytes · A<n>:<hex> bytearray · Ri<a>ei<b>ei<c>ee range
 //   C<类名> <state>e 实例（__getstate__ 产 state；loads 经 classes 注册表：
 //   cls() 无参构造 + __setstate__(state) 还原；refs 先压后 setstate——循环引用）
@@ -124,6 +126,13 @@ struct SerEnc {
         Str* ds = dec_to_str(vm, (Decimal*)o);  // 当前 ctx capitals——读回重建同值
         PinGuard dp(vm, v_ptrv(ds));           // put_strbody 扩容窗保活
         put_strbody(ds);
+        break;
+      }
+      case T_U32STR: {  // 2026-11-24 u32str 轮：'U' + UTF-8 正文（文法同 's'——往返保型）
+        sb.putc1(vm, 'U');
+        Str* us = pyl_u32str_to_str(vm, (U32Str*)o);
+        PinGuard up(vm, v_ptrv(us));  // 转码产物 fresh 无根——put_strbody 扩容窗保活
+        put_strbody(us);
         break;
       }
       case T_BYTES:
@@ -321,6 +330,15 @@ struct SerDec {
         i++;
         auto [ln, at] = len_colon();
         r = v_ptrv(pyl_str_new(vm, s + at, ln, false));  // v2：len 即字节
+        i = at + ln;
+        break;
+      }
+      case 'U': {  // 2026-11-24 u32str 轮：u32str（正文 UTF-8，文法同 's'）
+        i++;
+        auto [ln, at] = len_colon();
+        Str* us = pyl_str_new(vm, s + at, ln, false);
+        PinGuard up(vm, v_ptrv(us));  // 构造窗保活：转码点分配期间读它
+        r = v_ptrv(pyl_u32str_from_str(vm, us));
         i = at + ln;
         break;
       }

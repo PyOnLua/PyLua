@@ -77,6 +77,7 @@ print(sum(g))                                # 14
 ```
 
 - **值表示**：NaN-Boxing 64 位（int48 / double / 指针 / 单例），±2^47 整数零装箱
+- **字符串**：`str`（UTF-8，字符级语义）+ `u32str`（UTF-32 码点串，2026-11-24——与 str 文本等价、`len`/索引 O(1)、`u32str(s)`/`str(u)` 互转；见 [使用说明 §9q](docs/使用说明.md)）
 - **GC**：三色标记-清除 + 分代（minor/记忆集/OLD 晋升），字符串驻留池；`PYLUA_GC_STRESS=1` 压测模式
 - **指令集**：`op(7) A(8) k(1) B(8) C(8)`，Lua 5.4 同型；63 条指令
 - **对象模型**：C3 多继承、魔术方法子集（比较全序推导/`__eq__` 反射）、@property/@classmethod/@staticmethod、f-string、四种推导式、生成器/协程、`yield from`、仅关键字参数、星号解包、切片赋值
@@ -101,7 +102,7 @@ print(sum(g))                                # 14
 
 ## 状态（v0.9，2026-11-20）
 
-- 一致性套件 **95/95**（常态 + stress 双档；多数期望输出由 CPython 生成或对拍——277-279 为 zlib/gzip/zipfile 对拍，280 为 .plz 导入特有口径手冻，286-296 为 2026-11-21 审核修复轮），C++ 单测 154/154
+- 一致性套件 **125/125**（常态 + stress 双档；多数期望输出由 CPython 生成或对拍——277-279 为 zlib/gzip/zipfile 对拍，280 为 .plz 导入特有口径手冻，286-296 为 2026-11-21 审核修复轮，324-325 为 2026-11-24 u32str 轮），C++ 单测 112/112（2026-11-24 现值）
 - v0.9 新增：**async socket 底座**（路径 A：Windows=**IOCP** / Linux,Android=epoll / macOS,iOS,BSD=kqueue；`asyncio.open_connection/sock_recv/sock_sendall/sock_accept/start_server`——独立与内嵌同源，无需宿主提供）
 - v0.3.6 新增：**管道操作符 `|>`**（`x |> f(args)` ⟺ `f(x, args...)`，流式数据清洗，PyLua 扩展）
 - v0.3.5 新增：**全吞可选链 `??.`**（缺键/缺属性亦得 None，吞窗口只在查找步）、**可选调用 `f?.(args)`**、`getattr` 三参标准形式

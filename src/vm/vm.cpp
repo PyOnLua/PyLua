@@ -482,6 +482,21 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
   // "fmt % args"：printf 风格格式化（Python % 运算符）
   if (op == OP_MOD && v_is_ptr(a) && v_ptr(a)->tt == T_STR)
     return v_ptrv(str_percent_format(vm, (Str*)v_ptr(a), b));
+  // u32str % args（2026-11-24 u32str 轮）：与 str 同规则格式化，产物提升回 u32str。
+  // 中间产物逐段挂根：fmt 跨格式化内部分配（str_percent_format 只钉实参源）；
+  // 格式化结果 fresh 无根——跨转码点分配窗
+  if (op == OP_MOD && v_is_u32str(a)) {
+    uint32_t pu = gc_pin(vm, a);
+    Str* fmt = pyl_u32str_to_str(vm, (U32Str*)v_ptr(a));
+    uint32_t pf = gc_pin(vm, v_ptrv(fmt));
+    Str* r = str_percent_format(vm, fmt, b);
+    uint32_t pr = gc_pin(vm, v_ptrv(r));
+    U32Str* out = pyl_u32str_from_str(vm, r);
+    gc_unpin(vm, pr);
+    gc_unpin(vm, pf);
+    gc_unpin(vm, pu);
+    return v_ptrv(out);
+  }
   // dict 视图集合运算（仅 keys/items；values 报错）→ 物化 set 后按 set 运算
   if ((op == OP_BOR || op == OP_BAND || op == OP_SUB || op == OP_BXOR) &&
       v_is_ptr(a) && v_ptr(a)->tt == T_DICTVIEW) {
@@ -538,6 +553,8 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
         pyl_sb_unregister(vm, &sb);
         return r;
       }
+      case T_U32STR:  // u + u → u32str（2026-11-24 u32str 轮；单次定长分配无构造窗）
+        return v_ptrv(pyl_u32str_concat(vm, (U32Str*)v_ptr(a), (U32Str*)v_ptr(b)));
       case T_LIST: {
         List* x = (List*)v_ptr(a), * y = (List*)v_ptr(b);
         List* out = pyl_new_list(vm);
@@ -574,6 +591,11 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
     out->size = an + bn;
     return v_ptrv(out);
   }
+  // 文本拼接提升（2026-11-24 u32str 轮）：str + u32str / u32str + str → u32str
+  //（任一侧为 u32str 即提升；仅不同 tag 的操作数走到这里——同 tag 快路径零成本）
+  if (op == OP_ADD && ((v_is_u32str(a) && v_is_ptr(b) && v_ptr(b)->tt == T_STR) ||
+                       (v_is_u32str(b) && v_is_ptr(a) && v_ptr(a)->tt == T_STR)))
+    return v_ptrv(pyl_u32str_concat_mix(vm, a, b));
   // set 运算：| & - ^（结果 frozen 随左操作数，与 Python 类型规则一致）
   if (v_is_ptr(a) && v_is_ptr(b) && v_ptr(a)->tt == T_SET && v_ptr(b)->tt == T_SET &&
       (op == OP_BOR || op == OP_BAND || op == OP_SUB || op == OP_BXOR)) {
@@ -655,6 +677,8 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
         out->size = (uint32_t)total;
         return v_ptrv(out);
       }
+      if (v_is_u32str(a))  // u * n → u32str（2026-11-24 u32str 轮；总量界检在 repeat 内）
+        return v_ptrv(pyl_u32str_repeat(vm, (U32Str*)v_ptr(a), n));
       if (v_ptr(a)->tt == T_STR) {
         Str* s = (Str*)v_ptr(a);
         // B8：总量界检对齐 bytes 路径（原先无上限——巨 n 在 StrBuf 倍增里 OOM 假死
@@ -713,6 +737,8 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
         out->size = (uint32_t)total;
         return v_ptrv(out);
       }
+      if (v_is_u32str(b))  // n * u → u32str（对称；2026-11-24 u32str 轮）
+        return v_ptrv(pyl_u32str_repeat(vm, (U32Str*)v_ptr(b), n));
       if (v_ptr(b)->tt == T_STR) {
         Str* s = (Str*)v_ptr(b);
         StrBuf sb;
@@ -793,9 +819,13 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
   // 实例操作数不进数值强转——否则实例被 v_as_double 静默转 0（td * 0.5 得 0.0：
   // v0.10 定位），应落至尾部 dunder_arith；数值指针（Int64/BigInt）照常参与。
   // v0.15：T_DECIMAL 同排除（decimal 不经 v_as_double 强转——精度损失零容忍）
+  // 2026-11-24 u32str 轮：T_U32STR 同排除——否则 u * 2.0 被 v_as_double 静默转 0.0 得 0.0
+  //（应落尾部 dunder_arith → TypeError）
   if ((v_is_double(a) || v_is_double(b)) &&
-      !((v_is_ptr(a) && (v_ptr(a)->tt == T_INSTANCE || v_ptr(a)->tt == T_DECIMAL)) ||
-        (v_is_ptr(b) && (v_ptr(b)->tt == T_INSTANCE || v_ptr(b)->tt == T_DECIMAL)))) {
+      !((v_is_ptr(a) && (v_ptr(a)->tt == T_INSTANCE || v_ptr(a)->tt == T_DECIMAL ||
+                         v_ptr(a)->tt == T_U32STR)) ||
+        (v_is_ptr(b) && (v_ptr(b)->tt == T_INSTANCE || v_ptr(b)->tt == T_DECIMAL ||
+                         v_ptr(b)->tt == T_U32STR)))) {
     double x = v_as_double(vm, a), y = v_as_double(vm, b);
     switch (op) {
       case OP_ADD: return v_dblv(x + y);
@@ -1440,6 +1470,8 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
     }
     case PK_DECCTX:  // v0.15：Context(prec=, rounding=, Emin=, Emax=, capitals=, clamp=, flags=, traps=)
       return dec_ctx_construct(vm, args_base, nargs, kw);
+    case PK_U32STR:  // 2026-11-24 u32str 轮：u32str() 构造承接（kw 透传——非空即 TypeError）
+      return u32str_ctor(vm, args_base, nargs, kw);
     case PK_LIST: {
       if (nargs == 0) return v_ptrv(pyl_new_list(vm));
       List* l = pyl_new_list(vm);
@@ -2686,6 +2718,11 @@ int pyl_pcall(VM& vm, Value f, Value* args, uint32_t nargs, Value* out) {
 // ============================================================
 Coroutine* pyl_new_coroutine(VM& vm, Value func, List* args) {
   Coroutine* co = (Coroutine*)gc_alloc(vm, T_COROUTINE, sizeof(Coroutine));
+  // 半建窗防御（2026-11-24 u32str 轮，分配失败注入扫描实锤）：gc_alloc 不清零——下方
+  // 初栈分配失败即 longjmp 抛出，对象已在 GC 链上而 base_ci 链指针/值字段全是垃圾；
+  // 此前注释称"交 GC 回收"，实际回收/遍历路径读 base_ci.next 即解引用垃圾（关停期
+  // gc_free_coroutine 访问违例）。先整体清零：栈空、链空、值位非指针（trav 忽略）→ 可安全回收
+  memset((char*)co + sizeof(GCObject), 0, sizeof(Coroutine) - sizeof(GCObject));
   co->stacksize = 64;
   co->stack = (Value*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, 64 * sizeof(Value));
   // 判空修复（2026-11-23）：初栈分配失败即填充循环=空指针写（对齐 vm_create
@@ -2886,6 +2923,8 @@ Value pyl_make_module_fn(VM& vm, Proto* p, Dict* env) {
   fn->defaults = nullptr;
   fn->kw_defaults = nullptr;
   fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));
+  fn->upvals[0] = nullptr;  // 先清槽（2026-11-24，分配失败注入扫描实锤）：下一 gc_alloc 的
+                           // emergency traverse 读 upvals[0]（gc_trav_function 判空化的构造点对偶）
   // OOM 构造窗（2026-11-23）：upvalue 分配的 emergency GC 可收未挂根半建 fn
   uint32_t pin = gc_pin(vm, v_ptrv(fn));
   Upvalue* u = (Upvalue*)gc_alloc(vm, T_UPVAL, sizeof(Upvalue));

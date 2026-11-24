@@ -17,6 +17,15 @@ pyl_realloc_checked 热位点；bootstrap 段（stdlib 急载 ~6000 次分配）
 用法：python tools/nth_sweep.py [--exe build/pylua] [--start 100] [--end 6500]
                                 [--step 25] [--code "print(sum(range(5000)))"]
 退出码：0=零崩溃；1=存在崩溃或异常形态。
+
+🔴 窗口提示（2026-11-24 u32str 轮）：stdlib 文件化后引导段 ≈ 1.42 万次分配（上文
+"~6000"为旧值）——`-c` 脚本**自身**的分配段在引导段之后；默认区间 100..6500 只覆盖
+引导段前半，扫不到脚本体。扫特定代码路径前须先定位其分配窗口，并注意三点：
+  1. 本工具只注入不投毒——验构造窗须在外层 shell 另设 PYLUA_GC_POISON=1（子进程
+     继承；Windows 的 free 不投毒，悬垂读到的仍是旧值，不加投毒会骗绿）；
+  2. 概率性异常（如 list.sort 归并缓冲错序约 1/4 命中）单次扫描会漏——同一 N 须重复；
+  3. 不要同时开 PYLUA_GC_GUARD=1（guard_snap 扩容中止是假阳性）。
+详见 docs/已知问题.md 2026-11-24 u32str 轮。
 """
 import argparse
 import subprocess
