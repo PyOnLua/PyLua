@@ -1945,7 +1945,9 @@ static void list_del_slice(VM& vm, List* l, Slice* sl) {
     return;
   }
   // 步长删除：标记后压缩
-  bool* drop = (bool*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, n ? n : 1);
+  // 检查型分配（2026-11-24 P4）：裸 alloc_fn 失败即 memset(NULL) 崩溃——
+  // 改走 emergency→重试→MemoryError
+  bool* drop = (bool*)pyl_realloc_checked(vm, nullptr, 0, n ? n : 1);
   memset(drop, 0, n ? n : 1);
   for (int64_t i = lo; (st > 0) ? i < hi : i > hi; i += st)
     if (i >= 0 && i < (int64_t)n) drop[i] = true;
@@ -2019,7 +2021,9 @@ static void bytearray_del_slice(VM& vm, ByteArray* b, Slice* sl) {
     b->size = n - (uint32_t)(hi - lo);
     return;
   }
-  bool* drop = (bool*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, n ? n : 1);
+  // 检查型分配（2026-11-24 P4）：裸 alloc_fn 失败即 memset(NULL) 崩溃——
+  // 改走 emergency→重试→MemoryError
+  bool* drop = (bool*)pyl_realloc_checked(vm, nullptr, 0, n ? n : 1);
   memset(drop, 0, n ? n : 1);
   for (int64_t i = lo; (st > 0) ? i < hi : i > hi; i += st)
     if (i >= 0 && i < (int64_t)n) drop[i] = true;

@@ -1698,7 +1698,14 @@ static Value osp_splitext(VM& vm, uint32_t args_base, int nargs, Dict*) {
     items[0] = v_ptrv(pyl_str_new(vm, p->data, (uint32_t)dot, false));
     items[1] = v_ptrv(pyl_str_new(vm, p->data + dot, p->len - (uint32_t)dot, false));
   }
-  return v_ptrv(pyl_new_tuple(vm, items, 2));
+  // R9 建即钉（2026-11-24 定谳轮）：dot 分支两 fresh 子串跨元组 ctor 窗（"" 分支的
+  // 驻留空串同覆盖——短串驻留池非根，新驻留实例同样可被 emergency 扫走）
+  uint32_t pi0 = gc_pin(vm, items[0]);
+  uint32_t pi1 = gc_pin(vm, items[1]);
+  Value r = v_ptrv(pyl_new_tuple(vm, items, 2));
+  gc_unpin(vm, pi1);
+  gc_unpin(vm, pi0);
+  return r;
 }
 static Value osp_getsize(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;

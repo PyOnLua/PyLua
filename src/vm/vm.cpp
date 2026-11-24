@@ -1582,7 +1582,7 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw) {
         uint32_t pla = gc_pin(vm, v_ptrv(la));
         for (uint32_t i = 0; i < nargs; i++) list_push(vm, la, co->stack[func_idx + 1 + i]);
         Coroutine* g = pyl_new_coroutine(vm, f, la);
-        gc_unpin(vm, pla);
+        gc_unpin(vm, pla);  // nouse: la 已由 g->gen_args 持有（协程根链保活）
         if (kw) {  // v0.11 修 async kw 静默丢弃：kw 暂驻协程栈 [1+n]（栈即根，
           // 首帧 bind_args 消费——曾整体丢掉致 await a2(1, y=2) 的 y 落默认参）
           stack_grow(vm, g, la->size + 3);
@@ -2405,7 +2405,7 @@ enter_loop:;
           uint32_t pla = gc_pin(vm, v_ptrv(la));
           for (uint32_t i = 0; i < nargs; i++) list_push(vm, la, co->stack[fi + 1 + i]);
           Coroutine* g = pyl_new_coroutine(vm, fv, la);
-          gc_unpin(vm, pla);
+          gc_unpin(vm, pla);  // nouse: la 已由 g->gen_args 持有
           if (kw) {
             stack_grow(vm, g, la->size + 3);
             for (uint32_t i = 0; i <= la->size; i++) g->stack[i] = VAL_NONE;

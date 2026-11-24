@@ -36,6 +36,25 @@ gc_trav_* 函数覆盖**。本脚本在源码层做 grep 级 diff：
   R8 OP 体裸 base 写：vm.cpp pylV_execute 内 `R(..) =` 作左值且同行含重入调用
      （注释行除外）→ 报（B 轨 dst 重载纪律执法）。
 
+【R9-R11（2026-11-24 GC 中止定谳轮，用户裁定实施）——本轮实战缺陷的规则化】
+  R9 元组实参窗：pyl_new_tuple(vm, arr, n) 的实参数组/标量含 fresh 无根值（由
+     分配调用直接填充、或引用"定义行含分配调用"的局部变量）而填充与元组创建之间
+     无 pin/Rooted/PinGuard → 报。根因族=make_exc（GC 中止根因：args 元组自身
+     gc_alloc 失败的 emergency GC 扫走 fresh 消息串，重试后 memcpy 死指针入
+     args[0]）；同族历史案=切片解包 head·tail/zip·map 的 vals·iters/os.walk
+     根路径串/stat 超 int48 字段。pyl_int 不计入 hazard（int48 即时量；超界落堆
+     由调用点条件 pin 自查）。豁免：函数体含 `// notupin: 理由`。
+  R10 unpin 后使用：gc_unpin(摘根) 后被钉变量在函数内再出现"解引用（->/[）或
+     位于含分配调用的行" → 报（rsplit 形态：回拷循环在摘根后读 rev->items[i]，
+     结果元素静默变 <object>；纯 return v_ptrv(v) 无解引用不报）。豁免：行内
+     `// nouse: 理由`；重钉后视为已处置。
+  R11 半建窗（弱形态）：裸 gc_alloc 强转赋值后、下一个可失败分配（gc_alloc/
+     pyl_new_*/pyl_str_*/pyl_realloc_checked/vm.alloc_fn）之前，须有字段清写
+     （X->f = nullptr/0/VAL_NONE，含 X->arr[i] = 0）或 memset(X) 或 pin/Rooted
+     ——否则 emergency traverse/free 读垃圾字段（协程 base_ci 关停崩溃形态）。
+     🔴 已知边界：内联尾部槽（如 Function.upvals[0]）不是命名字段，模块闭包
+     历史案**抓不到**（构造点自律清槽）。豁免：定义行 `// noclear: 理由`。
+
 启发式为 grep 级窗口判定，取舍=基线零误报优先；
 src/compiler/ 整目录豁免（编译 freeze 窗契约）。
 用法：python tools/trav_check.py / ./build.sh check
@@ -178,6 +197,23 @@ GETITER_ASSIGN = re.compile(r"^(?!\s*//).*?(\w+)\s*=\s*pyl_getiter\s*\(")
 GUARD_CTOR_LINE = re.compile(r"\b(?:Rooted<|PinGuard|IterGuard)\b")
 CONTROL_KW = re.compile(r"^\s*(?:if|for|while|switch|else|do|namespace|extern|struct|enum|}|#)")
 
+# ---- R9-R11（2026-11-24 GC 中止定谳轮）----
+NEWTUPLE_CALL = re.compile(r"\bpyl_new_tuple\s*\(\s*vm\s*,\s*(&?[A-Za-z_]\w*)\s*,")
+R9_HAZARD_CALL = re.compile(
+    r"\b(pyl_str_new|pyl_str_fmt|pyl_str_c|pyl_new_tuple|pyl_new_bytes|pyl_new_list|"
+    r"pyl_new_dict|pyl_new_set|pyl_new_bytearray|pyl_new_u32str|pyl_new_coroutine|"
+    r"pyl_getiter|pyl_iternext|pyl_strvalue|pyl_repr|pyl_call|pyl_codec_decode|"
+    r"pyl_codec_encode)\s*\(")
+R9_STOPWORDS = {"vm", "v_ptrv", "pyl_int", "Value", "uint32_t", "true", "false", "VAL_NONE",
+                "VAL_TRUE", "VAL_FALSE", "nargs", "nullptr", "sizeof"}
+R10_PIN_PAIR = re.compile(
+    r"\b([A-Za-z_]\w*)\s*=\s*gc_pin\s*\(\s*vm\s*,\s*(?:v_ptrv\s*\(\s*&?\s*)?([A-Za-z_]\w*)")
+R10_UNPIN = re.compile(r"gc_unpin\s*\(\s*vm\s*,\s*([A-Za-z_]\w*)\s*\)")
+R11_CAST_ALLOC = re.compile(r"\b([A-Za-z_]\w*)\s*=\s*\(\s*[A-Za-z_]\w*\s*\*\s*\)\s*gc_alloc\s*\(")
+R11_HAZARD = re.compile(
+    r"\b(gc_alloc|pyl_realloc_checked|pyl_str_new|pyl_str_c|pyl_str_fmt|"
+    r"pyl_new_\w+)\s*\(|\bvm\s*\.\s*alloc_fn\s*\(")
+
 
 def split_functions(text):
     """顶层/namespace 内函数块启发式切分：[(header, body_text)]。"""
@@ -293,6 +329,189 @@ def check_construct_window(files_text):
     return fails
 
 
+def check_tuple_args_window(files_text):
+    """R9：pyl_new_tuple 实参数组/标量含 fresh 无根值（make_exc 根因族）。
+
+    数组形态=填充行（`arr[..] =` 或 `Value arr[..] = {`）含分配调用，或引用了
+    "定义行含分配调用"的局部；标量形态（`pyl_new_tuple(vm, &m, 1)`）=m 的定义行
+    含分配调用。填充与元组创建行之间须有 gc_pin/Rooted/PinGuard 覆盖（提及 arr
+    或该 fresh 局部）。
+    """
+    fails = []
+    for path, text in files_text:
+        parts = path.replace("\\", "/").split("/")
+        if "compiler" in parts:
+            continue
+        fname_short = parts[-1]
+        for header, body in split_functions(text):
+            if "// notupin:" in body:
+                continue
+            fn = fn_name_of(header) or "?"
+            code = [ln.split("//")[0] for ln in body.split("\n")]
+            for i, ln in enumerate(code):
+                m = NEWTUPLE_CALL.search(ln)
+                if not m:
+                    continue
+                arr = m.group(1).lstrip("&")
+                if arr == "nullptr":
+                    continue
+                scalar = m.group(1).startswith("&")
+                ve = re.escape(arr)
+                if scalar:
+                    fill_ids = [j for j in range(i) if re.search(rf"\b{ve}\s*=[^=]", code[j])]
+                    hazards = [j for j in fill_ids if R9_HAZARD_CALL.search(code[j])]
+                    fresh = set()
+                else:
+                    fill_ids = [j for j in range(i)
+                                if re.search(rf"\b{ve}\s*\[", code[j])]
+                    hazards = [j for j in fill_ids if R9_HAZARD_CALL.search(code[j])]
+                    fresh = set()
+                    for j in fill_ids:
+                        for tok in re.findall(r"\b[A-Za-z_]\w*\b", code[j]):
+                            if tok in R9_STOPWORDS or tok == arr or len(tok) < 2:
+                                continue
+                            dj = next((j2 for j2 in range(j - 1, -1, -1)
+                                       if re.search(rf"\b{re.escape(tok)}\s*=[^=]", code[j2])), None)
+                            if dj is not None and R9_HAZARD_CALL.search(code[dj]):
+                                fresh.add(tok)
+                    if not fill_ids:
+                        continue  # 数组非本函数填充（传入/限定源）——不判
+                if not hazards and not fresh:
+                    continue
+                fresh_defs = []
+                for tok in fresh:
+                    dj = next((j2 for j2 in range(i - 1, -1, -1)
+                               if re.search(rf"\b{re.escape(tok)}\s*=[^=]", code[j2])), None)
+                    if dj is not None:
+                        fresh_defs.append(dj)
+                start = min(hazards + fresh_defs)
+                window = "\n".join(code[start:i])
+                prot_names = [arr] + sorted(fresh)
+                prot = any(((("gc_pin" in w or "Rooted" in w or "PinGuard" in w)
+                             or re.search(r"stack\[[^\]]*\]\s*=", w))
+                            and re.search(rf"\b(?:{'|'.join(map(re.escape, prot_names))})\b", w))
+                           for w in window.split("\n"))
+                if prot:
+                    continue
+                fails.append(
+                    f"[R9 元组实参窗] {fname_short} {fn}(): `{arr}` 的 fresh 实参跨"
+                    f" pyl_new_tuple（函数体 L+{i}）无 pin/守卫")
+    return fails
+
+
+def check_unpin_use(files_text):
+    """R10：gc_unpin 后被钉变量仍被解引用/进入分配调用行（rsplit 形态）。"""
+    fails = []
+    for path, text in files_text:
+        parts = path.replace("\\", "/").split("/")
+        if "compiler" in parts:
+            continue
+        fname_short = parts[-1]
+        for header, body in split_functions(text):
+            fn = fn_name_of(header) or "?"
+            # 形参名集：形参被钉后他分支再用=跨分支噪声，不判（行级无分支感知）
+            args_m = re.search(r"\(([^()]*)\)", header)
+            params = set()
+            if args_m:
+                for part in args_m.group(1).split(","):
+                    toks = part.strip().split()
+                    if toks:
+                        params.add(toks[-1].lstrip("*&").strip())
+            raw = body.split("\n")
+            code = [ln.split("//")[0] for ln in raw]
+            slot_var = {}
+            for u, uln in enumerate(code):
+                um = R10_UNPIN.search(uln)
+                if um:
+                    slot = um.group(1)
+                    var = slot_var.get(slot)
+                    if var is None or var in params:
+                        continue
+                    ve = re.escape(var)
+                    saw_hazard = False  # unpin 与使用之间须真有分配点才可能悬垂
+                    for k in range(u + 1, min(u + 9, len(code))):  # 距离钳 8
+                        kln = code[k]
+                        if re.search(rf"\b{ve}\s*=[^=]", kln):
+                            break  # 变量重定义——旧窗口终结
+                        if "VM_CASE" in kln or re.match(r"\s*(case\b|default:)", kln):
+                            break  # 分支边界
+                        if R9_HAZARD_CALL.search(kln) or R11_HAZARD.search(kln) or \
+                                re.search(r"\b(list_push|dict_set|gc_check|stack_grow)\s*\(", kln):
+                            saw_hazard = True
+                        if not re.search(rf"\b{ve}\b", kln):
+                            continue
+                        if "gc_pin" in kln:
+                            break  # 重钉=已处置
+                        if "// nouse:" in raw[k] or "// nouse:" in raw[u]:
+                            break  # 豁免注记（使用行或摘根行均可）
+                        if saw_hazard and (re.search(rf"\b{ve}\s*(?:->|\[)", kln) or
+                                           R9_HAZARD_CALL.search(kln)):
+                            fails.append(
+                                f"[R10 unpin 后使用] {fname_short} {fn}(): `{var}` 在"
+                                f" gc_unpin（函数体 L+{u}）后跨分配点仍于 L+{k} 使用")
+                            break
+                    continue
+                pm = R10_PIN_PAIR.search(uln)
+                if pm:
+                    slot_var[pm.group(1)] = pm.group(2)
+    return fails
+
+
+def check_halfbuilt(files_text):
+    """R11（弱形态）：裸 gc_alloc 强转赋值后、下一可失败分配前无字段清写/memset/pin。"""
+    fails = []
+    for path, text in files_text:
+        parts = path.replace("\\", "/").split("/")
+        if "compiler" in parts:
+            continue
+        fname_short = parts[-1]
+        for header, body in split_functions(text):
+            fn = fn_name_of(header) or "?"
+            if (fn, fname_short) in FUNC_WHITELIST:
+                continue
+            raw = body.split("\n")
+            code = [ln.split("//")[0] for ln in raw]
+            for d, dln in enumerate(code):
+                dm = R11_CAST_ALLOC.search(dln)
+                if not dm or "// noclear:" in raw[d]:
+                    continue
+                var = dm.group(1)
+                ve = re.escape(var)
+                for h in range(d + 1, len(code)):
+                    hln = code[h]
+                    if re.search(rf"\b{ve}\s*=[^=]", hln):
+                        break  # 变量重定义——旧对象窗口终结
+                    if "VM_CASE" in hln or re.match(r"\s*(case\b|default:)", hln):
+                        break  # 分支边界（跨 case 死路径不判）
+                    if "return" in hln and re.search(rf"\b{ve}\b", hln):
+                        break  # 构造完成随返回值逃逸（调用方寄存器/栈即根）
+                    fw = re.search(rf"\b{ve}\s*->\s*\w+\s*=([^;]*)", hln)
+                    if fw and not R11_HAZARD.search(hln) and \
+                            not re.fullmatch(r"\s*(?:nullptr|NULL|0[xX][0-9a-fA-F]+|\d+|"
+                                             r"VAL_NONE|true|false)\s*", fw.group(1)):
+                        break  # 非字面量字段写=以有根值即时完成构造（n_create_class 形态）
+                    if not R11_HAZARD.search(hln):
+                        continue
+                    cleared = False
+                    for w in range(d + 1, h):
+                        wln = code[w]
+                        if re.search(rf"\b{ve}\s*->\s*\w+(?:\s*\[\s*\w+\s*\])?\s*="
+                                     rf"\s*(?:nullptr|NULL|0|VAL_NONE)\b", wln) or \
+                                ("memset" in wln and re.search(rf"\b{ve}\b", wln)):
+                            cleared = True
+                            break
+                        if ("gc_pin" in wln or "Rooted" in wln or "PinGuard" in wln) and \
+                                re.search(rf"\b{ve}\b", wln):
+                            cleared = True
+                            break
+                    if not cleared:
+                        fails.append(
+                            f"[R11 半建窗] {fname_short} {fn}(): `{var}`（gc_alloc，函数体"
+                            f" L+{d}）至下一分配点 L+{h} 前无字段清写/memset/pin")
+                    break
+    return fails
+
+
 def check_strbuf(files_text):
     """R7：局部 StrBuf 未登记（codec.cpp 文件级白名单；成员函数签名引用不算）。"""
     fails = []
@@ -385,14 +604,22 @@ def main():
             src_files.append((str(p), p.read_text(encoding="utf-8", errors="replace")))
     src_files.append((str(PYL_H), PYL_H.read_text(encoding="utf-8", errors="replace")))
 
-    print("\n---- 防再发检查（R5 构造窗/R6 迭代器/R7 StrBuf/R8 OP 裸 base 写）----")
+    print("\n---- 防再发检查（R5 构造窗/R5b 构造分配窗/R6 迭代器/R7 StrBuf/R8 OP 裸 base 写"
+          "/R9 元组实参窗/R10 unpin 后使用/R11 半建窗）----")
     r5r6 = check_construct_window(src_files)
     r7 = check_strbuf(src_files)
     r8 = check_vm_op_bare_base(src_files)
-    print(f"  R5/R6 命中 {len(r5r6)}；R7 命中 {len(r7)}；R8 命中 {len(r8)}")
+    r9 = check_tuple_args_window(src_files)
+    r10 = check_unpin_use(src_files)
+    r11 = check_halfbuilt(src_files)
+    print(f"  R5/R6 命中 {len(r5r6)}；R7 命中 {len(r7)}；R8 命中 {len(r8)}；"
+          f"R9 命中 {len(r9)}；R10 命中 {len(r10)}；R11 命中 {len(r11)}")
     fails.extend(r5r6)
     fails.extend(r7)
     fails.extend(r8)
+    fails.extend(r9)
+    fails.extend(r10)
+    fails.extend(r11)
 
     if fails:
         print("\n==== 未覆盖（需处置：补保护 / 豁免写理由）====")
@@ -400,7 +627,7 @@ def main():
             print(f"  🔴 {f}")
         print(f"\nFAIL: {len(fails)} 项")
         return 1
-    print("\nPASS: 托管结构体 GC 引用字段全覆盖（白名单外零缺口）+ 防再发四规则零命中")
+    print("\nPASS: 托管结构体 GC 引用字段全覆盖（白名单外零缺口）+ 防再发七规则零命中")
     return 0
 
 

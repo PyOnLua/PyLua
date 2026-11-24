@@ -78,6 +78,11 @@ static Type* new_prim_type(VM& vm, const char* name, PrimKind kind) {
 
 static Type* new_prim_type_with_base(VM& vm, const char* name, PrimKind kind, Type* base) {
   Type* t = (Type*)gc_alloc(vm, T_TYPE, sizeof(Type) + 3 * sizeof(Type*));
+  // 先清字段（2026-11-24 R11）：现仅 vm_create（freeze 窗）调用，防御未来调用点
+  //（new_prim_type 同型；trav 判空化的构造点对偶）
+  t->name = nullptr;
+  t->dict = nullptr;
+  t->nmro = 0;
   t->name = pyl_str_c(vm, name);
   t->dict = pyl_new_dict(vm);
   t->prim_kind = (uint8_t)kind;
