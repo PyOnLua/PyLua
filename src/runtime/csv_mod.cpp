@@ -218,9 +218,11 @@ static Value csv_make_dialect(VM& vm, Value base, Dict* kw) {
   // 取值序：kw 覆盖 > base 属性（trygetattr）> 内置默认（CPython DIALECT_GETATTR 同序）
   Value v[8] = {VAL_UNDEF, VAL_UNDEF, VAL_UNDEF, VAL_UNDEF,
                 VAL_UNDEF, VAL_UNDEF, VAL_UNDEF, VAL_UNDEF};
+  uint32_t vp[8] = {0, 0, 0, 0, 0, 0, 0, 0};  // 取值窗挂根槽（0=未钉：立即量/None/未给）
   static const char* kNames[8] = {"delimiter", "doublequote", "escapechar", "lineterminator",
                                   "quotechar", "quoting", "skipinitialspace", "strict"};
   bool from_kw[8] = {false, false, false, false, false, false, false, false};
+  auto keep = [&](int i) { vp[i] = v_is_ptr(v[i]) ? gc_pin(vm, v[i]) : 0; };
   for (int i = 0; i < 8; i++) {
     if (csv_kw_get(vm, kw, kNames[i], &v[i]) && v[i] != VAL_UNDEF) from_kw[i] = true;
     if (!from_kw[i] && base != VAL_UNDEF) {
@@ -236,11 +238,16 @@ static Value csv_make_dialect(VM& vm, Value base, Dict* kw) {
         v[i] = tmp;
       }
     }
+    // 取值即钉（2026-11-24 自审）：native base 的字符属性经 csv_dialect_getattr 现造
+    // fresh 串——后续轮次的 pyl_str_c/属性串分配、校验期 pyl_truthy 重入、下方 dialect
+    // 自身的 gc_alloc（emergency 窗）之前必须挂根。"数组承载的 fresh 值"是 R5/R5b/R9
+    // 的共同盲区（三规则只认局部变量赋值与 pyl_new_tuple 实参数组）
+    keep(i);
   }
   // 内置默认（显式 None 不替换——交由 csv_set_char 按各字段规则报错）
-  if (v[0] == VAL_UNDEF) v[0] = v_ptrv(pyl_str_c(vm, ","));    // delimiter
-  if (v[4] == VAL_UNDEF) v[4] = v_ptrv(pyl_str_c(vm, "\""));   // quotechar
-  if (v[3] == VAL_UNDEF) v[3] = v_ptrv(pyl_str_c(vm, "\r\n")); // lineterminator
+  if (v[0] == VAL_UNDEF) { v[0] = v_ptrv(pyl_str_c(vm, ",")); keep(0); }      // delimiter
+  if (v[4] == VAL_UNDEF) { v[4] = v_ptrv(pyl_str_c(vm, "\"")); keep(4); }     // quotechar
+  if (v[3] == VAL_UNDEF) { v[3] = v_ptrv(pyl_str_c(vm, "\r\n")); keep(3); }   // lineterminator
 
   // 校验与提取（全部在 alloc 前完成——构造窗内只余纯存储）
   uint32_t delim = csv_set_char(vm, v[0], "delimiter", false);
@@ -275,7 +282,9 @@ static Value csv_make_dialect(VM& vm, Value base, Dict* kw) {
   d->strict = strict ? 1 : 0;
   d->quoting = (int32_t)q;
   d->lineterminator = (Str*)v_ptr(v[3]);
-  gc_barrier(vm, (GCObject*)d, v[3]);  // v[3] 仅 C 局部跨 gc_alloc 窗——防御屏障
+  gc_barrier(vm, (GCObject*)d, v[3]);  // d 新建（屏为 no-op）——与字段写纪律同型保留
+  for (int i = 0; i < 8; i++)
+    if (vp[i]) gc_unpin(vm, vp[i]);     // 取值窗收尾（d 由 rd 钉至返回；异常路径残留自愈）
   return v_ptrv(d);
 }
 
@@ -298,8 +307,13 @@ static Value csv_resolve_dialect(VM& vm, uint32_t args_base, int nargs, int dial
 // ---------------- reader 状态机 ----------------
 
 static void csv_parse_reset(VM& vm, CsvReader* r) {
-  // 字段表逐行重建（字段写定义形态：fresh list 即刻入 Rooted reader 的字段位）
+  // 字段表逐行重建：fresh list 即刻入 reader 字段位
   r->fields = v_ptrv(pyl_new_list(vm));
+  // 🔴写屏（2026-11-24 自审补漏）：reader 迭代多轮后可已 OLD——逐行新建的幼年 fields
+  // 仅经本字段可达，缺屏则行中 minor GC（输入源为 StringIO/生成器时 resume 内 gc_check）
+  // 即扫走 → list_push 写尸。stress（安全点全量 GC）与短命 reader 用例均不显影——
+  // 分代洞须 OLD 持有者 + 行中 GC 点才现形（与 csv_reader_fn 工厂三处写屏同型）
+  gc_barrier(vm, (GCObject*)r, r->fields);
   r->field_len = 0;
   r->field_blen = 0;
   r->state = CSV_START_RECORD;
@@ -557,6 +571,7 @@ static Value csv_writerow_val(VM& vm, Value wself, Value seq) {
     it = pyl_getiter(vm, seq);
     vm.recover = saved;
   }
+  PinGuard ipin(vm, it);  // 迭代器建即钉（容器源=现造 T_ITER）——早于 StrBuf 登记与 IterGuard 构造
 
   StrBuf sb;
   sb.init();
@@ -693,6 +708,7 @@ static Value csv_register_dialect_fn(VM& vm, uint32_t args_base, int nargs, Dict
   Value dv = csv_make_dialect(vm, base, kw);
   Dict* reg = csv_registry(vm);
   if (!reg) pyl_error(vm, EXC_RUNTIME, "_csv module not registered");
+  PinGuard dpin(vm, dv);  // 自定义构造产物跨入表窗（csv_reader_fn/csv_writer_fn 同型）
   dict_set(vm, reg, ARG(0), dv);
   return VAL_NONE;
 }
@@ -892,6 +908,7 @@ void rt_register_csv(VM& vm) {
 
   // 注册表 + 字段上限（隐藏键：# 前缀非标识符——属性语法不可达）
   Dict* reg = pyl_new_dict(vm);
+  Rooted<Dict*> rreg(vm, reg);  // 建即钉：下一行 dict_set 的键实参 pyl_str_c 仍会分配
   dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, "_dialects")), v_ptrv(reg));
   dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, "#field_limit")),
            pyl_int(vm, kCsvLimitDefault));
