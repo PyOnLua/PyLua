@@ -1482,8 +1482,8 @@ static Value m_set_symdiff_update(VM& vm, uint32_t args_base, int nargs, Dict*) 
   // s Δ o = (s−o) ∪ (o−s)：两份名单都按"原始 s"判定后再执行，
   // 否则先删共享元素会导致 o 侧把它们当作"不在 s"而加回
   List* drop = pyl_new_list(vm);   // s 中与 o 共享 → 删
+  gc_pin(vm, v_ptrv(drop));        // 建即钉（2026-11-24 R5b）：add 的 ctor 分配窗会收走未挂根的 drop
   List* add = pyl_new_list(vm);    // o 中不在 s → 加
-  gc_pin(vm, v_ptrv(drop));
   gc_pin(vm, v_ptrv(add));
   Value vo;
   for (uint32_t i = 0; i < s->items->esize; i++) {

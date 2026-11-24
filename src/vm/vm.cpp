@@ -206,7 +206,12 @@ Value pyl_make_exc(VM& vm, ExcKind kind, const char* msg) {
                         // 此前为垃圾指针（precall T_TYPE 路径同型，vm.cpp:1437）
   in->attrs = pyl_new_dict(vm);
   Value m = v_ptrv(pyl_str_new(vm, msg, (uint32_t)strlen(msg), false));
+  // 构造窗（2026-11-24 GC 中止定谳轮，gdb+validate 取证）：args 元组自身的 gc_alloc 失败
+  // → emergency GC 扫走仅存 C 局部的 fresh 消息串（sweep free 填 0xFEEEFEEE）→ 重试成功
+  // 后 memcpy 把死指针写入 args[0]——异常被捕获则 args 元组长存，尸体内存复用后遍历中止
+  uint32_t pm = gc_pin(vm, m);
   Value at = v_ptrv(pyl_new_tuple(vm, &m, 1));
+  gc_unpin(vm, pm);
   dict_set(vm, in->attrs, v_ptrv(pyl_str_c(vm, "args")), at);
   vm.gc.oom = 0;  // P1-1：异常构造成功——恢复正常 OOM 处理（失败分支见 gc_alloc）
   return v_ptrv(in);
@@ -363,8 +368,8 @@ static void inplace_set_binop(VM& vm, Set* s, Value b, int mode) {  // 0=& 1=- 2
   // 会把已删项从 o 拉回——对称差语义错）
   {
     List* keep = pyl_new_list(vm);
+    uint32_t pk = gc_pin(vm, v_ptrv(keep));  // 建即钉（2026-11-24 R5b）：add 的 ctor 分配窗会收走 keep
     List* add = pyl_new_list(vm);
-    uint32_t pk = gc_pin(vm, v_ptrv(keep));
     uint32_t pa2 = gc_pin(vm, v_ptrv(add));
     for (uint32_t i = 0; i < s->items->esize; i++) {
       Value k = s->items->entries[i].k;
@@ -657,7 +662,8 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
   if (op == OP_MUL) {
     int64_t n;
     if (v_is_ptr(a) && v_as_int64(vm, b, &n) && n >= 0) {
-      List* tmp = pyl_new_list(vm);
+      // tmp 下放分支内建即钉（2026-11-24 R5b）：原顶部预建在 bytes 分支的
+      // pyl_new_bytearray ctor 窗内无根（emergency GC 可收）；str/u32str 路径白建同除
       if (v_is_byteslike(a)) {  // bytes 族重复（v0.10；同型返回）
         uint32_t ln = v_bl_len(a);
         uint64_t total = (uint64_t)ln * (uint64_t)n;
@@ -670,12 +676,12 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
           out->hash = str_hash(out->data, out->len);
           return v_ptrv(out);
         }
-        ByteArray* out = pyl_new_bytearray(vm, nullptr, 0);
-        bytearray_reserve(vm, out, (uint32_t)total ? (uint32_t)total : 1);
+        ByteArray* bout = pyl_new_bytearray(vm, nullptr, 0);
+        bytearray_reserve(vm, bout, (uint32_t)total ? (uint32_t)total : 1);
         for (uint64_t off = 0; off < total; off += ln)
-          memcpy(out->data + off, v_bl_data(a), ln);
-        out->size = (uint32_t)total;
-        return v_ptrv(out);
+          memcpy(bout->data + off, v_bl_data(a), ln);
+        bout->size = (uint32_t)total;
+        return v_ptrv(bout);
       }
       if (v_is_u32str(a))  // u * n → u32str（2026-11-24 u32str 轮；总量界检在 repeat 内）
         return v_ptrv(pyl_u32str_repeat(vm, (U32Str*)v_ptr(a), n));
@@ -697,7 +703,8 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
         List* l = (List*)v_ptr(a);
         if ((uint64_t)l->size * (uint64_t)n > 0x3FFFFFFF)  // B8
           pyl_error(vm, EXC_OVERFLOW, "list repeat too large");
-        uint32_t pt = gc_pin(vm, v_ptrv(tmp));  // P3-1：构造窗挂根
+        List* tmp = pyl_new_list(vm);
+        uint32_t pt = gc_pin(vm, v_ptrv(tmp));  // P3-1：构造窗挂根（建即钉）
         for (int64_t k = 0; k < n; k++)
           for (uint32_t i = 0; i < l->size; i++) list_push(vm, tmp, l->items[i]);
         gc_unpin(vm, pt);
@@ -707,7 +714,8 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
         Tuple* t = (Tuple*)v_ptr(a);
         if ((uint64_t)t->len * (uint64_t)n > 0x3FFFFFFF)  // B8
           pyl_error(vm, EXC_OVERFLOW, "tuple repeat too large");
-        uint32_t pt = gc_pin(vm, v_ptrv(tmp));  // P3-1：同上
+        List* tmp = pyl_new_list(vm);
+        uint32_t pt = gc_pin(vm, v_ptrv(tmp));  // P3-1：同上（建即钉）
         for (int64_t k = 0; k < n; k++)
           for (uint32_t i = 0; i < t->len; i++) list_push(vm, tmp, t->items[i]);
         // unpin 后移（2026-11-23）：覆盖 pyl_new_tuple 的 gc_alloc emergency 窗
@@ -730,12 +738,12 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
           out->hash = str_hash(out->data, out->len);
           return v_ptrv(out);
         }
-        ByteArray* out = pyl_new_bytearray(vm, nullptr, 0);
-        bytearray_reserve(vm, out, (uint32_t)total ? (uint32_t)total : 1);
+        ByteArray* rbout = pyl_new_bytearray(vm, nullptr, 0);
+        bytearray_reserve(vm, rbout, (uint32_t)total ? (uint32_t)total : 1);
         for (uint64_t off = 0; off < total; off += ln)
-          memcpy(out->data + off, v_bl_data(sv), ln);
-        out->size = (uint32_t)total;
-        return v_ptrv(out);
+          memcpy(rbout->data + off, v_bl_data(sv), ln);
+        rbout->size = (uint32_t)total;
+        return v_ptrv(rbout);
       }
       if (v_is_u32str(b))  // n * u → u32str（对称；2026-11-24 u32str 轮）
         return v_ptrv(pyl_u32str_repeat(vm, (U32Str*)v_ptr(b), n));

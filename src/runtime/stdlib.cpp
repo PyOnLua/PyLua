@@ -947,7 +947,17 @@ static Value os_raw_stat(VM& vm, uint32_t args_base, int nargs, Dict*) {
       pyl_int(vm, (int64_t)st.st_size),  pyl_int(vm, (int64_t)st.st_atime),
       pyl_int(vm, (int64_t)st.st_mtime), pyl_int(vm, (int64_t)st.st_ctime),
   };
-  return v_ptrv(pyl_new_tuple(vm, t, 10));
+  // 超 int48 字段（巨文件 st_size 等）经 pyl_int 落堆 Int64——fresh 无根跨元组 ctor 窗
+  //（2026-11-24 GC 中止定谳轮同族窗口；常态全 int48 即时量 → 零 pin 零开销）
+  uint32_t tp[10];
+  int np = 0;
+  for (int i = 0; i < 10; i++)
+    if (v_is_ptr(t[i])) { tp[i] = gc_pin(vm, t[i]); np++; }
+  Value r = v_ptrv(pyl_new_tuple(vm, t, 10));
+  if (np)
+    for (int i = 0; i < 10; i++)
+      if (v_is_ptr(t[i])) gc_unpin(vm, tp[i]);
+  return r;
 }
 
 // v0.12：os.utime(path, times)——times=None → 当前时间（utime 语义）；(atime, mtime)
@@ -1294,7 +1304,10 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   size_t len = 0;
   char* txt = yyjson_mut_write_opts(doc, wflg, &alc, &len, nullptr);
   yyjson_mut_doc_free(doc);
-  if (!txt) pyl_error(vm, EXC_VALUE, "json: dumps failed");
+  if (!txt)
+    // 2026-11-24：OOM 映射口径对齐 CPython（dumps 分配失败 → MemoryError；此前 ValueError
+    // ——分配失败注入扫描记档项）。yyjson 写侧失败实际即分配失败（无其它 null 通路）
+    pyl_error(vm, EXC_MEMORY, "json: dumps failed (out of memory)");
   Str* out = pyl_str_raw(vm, txt, (uint32_t)len);
   alc.free(alc.ctx, txt);
   return v_ptrv(out);
@@ -1327,7 +1340,13 @@ static Value js_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
   yyjson_read_err err;
   // BIGNUM_AS_RAW：超 i64/u64 的整数与超 double 的浮点保留原文（桥层分流）
   yyjson_doc* doc = yyjson_read_opts(s->data, s->len, YYJSON_READ_BIGNUM_AS_RAW, &alc, &err);
-  if (!doc) pyl_error(vm, EXC_VALUE, "json: %s at position %u", err.msg, (unsigned)err.pos);
+  if (!doc) {
+    // 2026-11-24：OOM 与解析错误分流（对齐 CPython——分配失败 → MemoryError，其余 ValueError；
+    // 此前共路恒 ValueError，注入扫描记档项）。yyjson 内存错误码 = 2（msg "failed to allocate memory"）
+    if (err.code == YYJSON_READ_ERROR_MEMORY_ALLOCATION)
+      pyl_error(vm, EXC_MEMORY, "json: out of memory");
+    pyl_error(vm, EXC_VALUE, "json: %s at position %u", err.msg, (unsigned)err.pos);
+  }
   uint32_t pin = gc_pin(vm, v_ptrv(s));  // 零拷贝串引用输入缓冲，doc 存活期保活
   // longjmp 清理（2026-11-23，serial.cpp:500-511 范式移植）：json_from_yy 内
   // noreturn pyl_error（深度/非法数/非法值）会跳过 yyjson_doc_free → doc 泄漏
@@ -1796,12 +1815,18 @@ static Value os_walk(VM& vm, uint32_t args_base, int nargs, Dict*) {
   uint32_t pin = gc_pin(vm, v_ptrv(out));
   for (auto& r : rows) {
     List* dl = pyl_new_list(vm);
+    uint32_t pd = gc_pin(vm, v_ptrv(dl));  // 建即钉（2026-11-24 R5b）：fl 的 ctor 分配窗会收走 dl
     List* fl = pyl_new_list(vm);
+    uint32_t pfl = gc_pin(vm, v_ptrv(fl));
     for (auto& d : r.dirs) list_push(vm, dl, v_ptrv(pyl_str_new(vm, d.data(), (uint32_t)d.size(), false)));
     for (auto& f : r.files) list_push(vm, fl, v_ptrv(pyl_str_new(vm, f.data(), (uint32_t)f.size(), false)));
     Value items[3] = {v_ptrv(pyl_str_new(vm, r.root.data(), (uint32_t)r.root.size(), false)),
                       v_ptrv(dl), v_ptrv(fl)};
-    list_push(vm, out, v_ptrv(pyl_new_tuple(vm, items, 3)));
+    uint32_t pr = gc_pin(vm, items[0]);  // 建即钉（2026-11-24 GC 中止定谳轮）：行元组的
+    list_push(vm, out, v_ptrv(pyl_new_tuple(vm, items, 3)));  // ctor 窗会收走 fresh 根路径串
+    gc_unpin(vm, pr);
+    gc_unpin(vm, pfl);  // 行元组已入根容器 out——本轮 dl/fl 可交还槽位
+    gc_unpin(vm, pd);
   }
   gc_unpin(vm, pin);
   return v_ptrv(out);
