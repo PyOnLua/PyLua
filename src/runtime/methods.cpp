@@ -239,7 +239,7 @@ static void split_ws(VM& vm, List* out, Str* s, int64_t maxsplit) {
     cuts++;
   }
 }
-int64_t arg_maxsplit(VM& vm, uint32_t args_base, int nargs, int which) {
+int64_t arg_maxsplit(VM& vm, uint32_t args_base, int nargs, int which) {  // notneedpin
   if (nargs > which) {
     int64_t m;
     if (v_as_int64(vm, ARG(which), &m)) return m;
@@ -445,7 +445,7 @@ static bool sf_mem_ascii(const char* p, uint32_t n) {
   return true;
 }
 // find 族 start/end 取参 + 切片钳位（n=主单位长度：str 码点 / bytes 字节 / u32str 码点）
-void find_window_args(VM& vm, uint32_t args_base, int nargs, int64_t n,
+void find_window_args(VM& vm, uint32_t args_base, int nargs, int64_t n,  // notneedpin
                       const char* who, int64_t* st, int64_t* en) {
   int64_t s0 = 0, e0 = n;
   if (MNARG(2)) {
@@ -1821,7 +1821,7 @@ static Value m_file_truncate(VM& vm, uint32_t args_base, int nargs, Dict*) {
 // ---------------- bytes / bytearray（v0.10；v0.11 encode/decode 多编码化）----------------
 // encode/decode 公共取参：encoding/errors 位置 + kw 双通道（v0.11 多编码；
 // 修掉旧版 check_utf8_kw 只认 kw、位置参数被静默忽略的坑）
-void codec_args(VM& vm, uint32_t args_base, int nargs, Dict* kw,
+void codec_args(VM& vm, uint32_t args_base, int nargs, Dict* kw,  // notneedpin
                 Str* self_name, Str** enc, Str** errs) {
   *enc = pyl_str_c(vm, "utf-8");
   *errs = pyl_str_c(vm, "strict");

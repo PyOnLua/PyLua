@@ -485,7 +485,7 @@ static Value sys_init_venv(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 // v0.12：CLI 填充 sys.argv（注册期为空表；全量重置）。sys 模块在 vm.modules
 // 根集内，argv list 挂其 globals——无需 pin
-void pyl_set_argv(VM& vm, int argc, char** argv) {
+void pyl_set_argv(VM& vm, int argc, char** argv) {  // notneedpin
   Value v;
   if (!dict_get(vm, vm.modules, v_ptrv(pyl_str_c(vm, "sys")), &v) ||
       !v_is_ptr(v) || v_ptr(v)->tt != T_MODULE)
@@ -545,7 +545,7 @@ static ProfState* prof_get(VM& vm, bool create) {
   if (!vm.prof && create) vm.prof = new ProfState();
   return (ProfState*)vm.prof;
 }
-void prof_sample(VM& vm) {
+void prof_sample(VM& vm) {  // notneedpin
   ProfState* p = (ProfState*)vm.prof;
   if (!p || !p->enabled) return;
   if (--p->countdown > 0) return;
@@ -556,7 +556,7 @@ void prof_sample(VM& vm) {
   p->counts[name]++;
   p->total++;
 }
-void prof_destroy(VM& vm) {
+void prof_destroy(VM& vm) {  // notneedpin
   delete (ProfState*)vm.prof;
   vm.prof = nullptr;
 }
@@ -1403,6 +1403,23 @@ static Value gc_stress_off(VM& vm, uint32_t args_base, int nargs, Dict*) {
   vm.gc.stress = 0;
   return VAL_NONE;
 }
+// 关键区禁 GC（2026-11-24）：CPython gc.disable/enable/isenabled 同名同口径——禁用期
+// 不自动回收，显式 gc.collect() 仍执行；嵌套计数。禁用期内存只涨不收，调用方用
+// try/finally 恢复
+static Value gc_disable(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)args_base; (void)nargs;
+  pyl_gc_disable(vm);
+  return VAL_NONE;
+}
+static Value gc_enable(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)args_base; (void)nargs;
+  pyl_gc_enable(vm);
+  return VAL_NONE;
+}
+static Value gc_isenabled(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)args_base; (void)nargs;
+  return pyl_gc_is_disabled(vm) ? VAL_FALSE : VAL_TRUE;
+}
 // v0.12 P3：分代/步进调参（Lua pause/stepmul 同型；CPython set_threshold 签名兼容）。
 // threshold0=幼年阈值占比%（默认 25，即 total/4）；threshold1=步进预算倍率%
 // （默认 50，即债/2）。越界钳到 [1,10000]/[1,100000]
@@ -2208,6 +2225,9 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, gcm, "stress_on", gc_stress_on);
   mod_fn(vm, gcm, "stress_off", gc_stress_off);
   mod_fn(vm, gcm, "set_threshold", gc_set_threshold);  // v0.12 P3
+  mod_fn(vm, gcm, "disable", gc_disable);              // 关键区禁 GC（2026-11-24，CPython 同名）
+  mod_fn(vm, gcm, "enable", gc_enable);
+  mod_fn(vm, gcm, "isenabled", gc_isenabled);
 
   {  // v0.12：weakref——ref(obj[, callback])（弱引用对象可调用 = deref；
      // GC 清理/回调 drain 见 gc.cpp gc_clear_weakrefs / gc_drain_weak_callbacks）

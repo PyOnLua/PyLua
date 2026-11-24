@@ -42,8 +42,8 @@ struct DecParsed { bool neg; bool special; int spec; std::string digits; int64_t
 DecParsed dec_parse_sci(const char* s);  // spec: 0 有限 1 Inf 2 qNaN 3 sNaN
 std::string dec_sci_str_ctx(VM& vm, mpd_t* d, bool eng);  // capitals 归一（E 恒大写）
 
-inline mpd_t* dec_ptr(Value v) { return (mpd_t*)((Decimal*)v_ptr(v))->d; }
-inline DecCtx* dec_as_ctx(Value v) { return (DecCtx*)v_ptr(v); }
+inline mpd_t* dec_ptr(Value v) { return (mpd_t*)((Decimal*)v_ptr(v))->d; }  // notneedpin
+inline DecCtx* dec_as_ctx(Value v) { return (DecCtx*)v_ptr(v); }  // notneedpin
 // bool/int/Int64/BigInt → Decimal（exact；非整数型 TypeError）
 Value dec_operand_or_null(VM& vm, Value v, uint32_t* pin);
 void  dec_ctx_after_register(VM& vm);  // _use_exceptions 补建当前 ctx 的 flags/traps 键

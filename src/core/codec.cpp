@@ -123,7 +123,7 @@ static uint32_t utf8_get(const uint8_t* p, uint32_t avail, uint32_t* adv) {
 // 公共包装（pyl.h 声明；ascii() 内建等消费——不动内部 static 面）。
 // 匿名命名空间内定义=内链不导出，故先收口、pyl 作用域定义、再重开
 }  // namespace（匿名）
-uint32_t pyl_utf8_get(const uint8_t* p, uint32_t avail, uint32_t* adv) { return utf8_get(p, avail, adv); }
+uint32_t pyl_utf8_get(const uint8_t* p, uint32_t avail, uint32_t* adv) { return utf8_get(p, avail, adv); }  // notneedpin
 namespace {
 static void utf8_put(StrBuf& sb, VM& vm, uint32_t cp) {
   if (cp < 0x80) sb.putc1(vm, (char)cp);
@@ -669,7 +669,7 @@ static Str* dec_utf8_strict(VM& vm, const uint8_t* p, uint32_t n, Str* encName, 
 }  // namespace
 
 // ---- 公开入口 ----
-Bytes* pyl_codec_encode(VM& vm, Str* s, Str* enc, Str* errors) {
+Bytes* pyl_codec_encode(VM& vm, Str* s, Str* enc, Str* errors) {  // notneedpin
   ErrMode em = parse_errors(vm, errors);
   EncSpec es;
   if (!enc_lookup(enc, &es))
@@ -710,7 +710,7 @@ Bytes* pyl_codec_encode(VM& vm, Str* s, Str* enc, Str* errors) {
   pyl_error(vm, EXC_VALUE, "unreachable encoding kind");
 }
 
-Str* pyl_codec_decode(VM& vm, const uint8_t* p, uint32_t n, Str* enc, Str* errors) {
+Str* pyl_codec_decode(VM& vm, const uint8_t* p, uint32_t n, Str* enc, Str* errors) {  // notneedpin
   ErrMode em = parse_errors(vm, errors);
   EncSpec es;
   if (!enc_lookup(enc, &es))
@@ -763,7 +763,7 @@ Str* pyl_codec_decode(VM& vm, const uint8_t* p, uint32_t n, Str* enc, Str* error
 }
 
 // ---- 内置表探针（恒走表，绕过平台 API——单测/诊断锁兜底路径）----
-bool pyl_codec_tbl_dec(Str* enc, const uint8_t* p, uint32_t* uni) {
+bool pyl_codec_tbl_dec(Str* enc, const uint8_t* p, uint32_t* uni) {  // notneedpin
   char buf[32];
   norm_name(enc, buf, sizeof buf);
   EncKind k;
@@ -777,7 +777,7 @@ bool pyl_codec_tbl_dec(Str* enc, const uint8_t* p, uint32_t* uni) {
                             : tbl_dec2(*tbl_of(k), p, 2, uni, &used) == 1;
 }
 
-bool pyl_codec_tbl_enc(Str* enc, uint32_t uni, uint8_t out[4], int* out_len) {
+bool pyl_codec_tbl_enc(Str* enc, uint32_t uni, uint8_t out[4], int* out_len) {  // notneedpin
   char buf[32];
   norm_name(enc, buf, sizeof buf);
   if (strcmp(buf, "gb18030") == 0) {
@@ -809,7 +809,7 @@ bool pyl_codec_tbl_enc(Str* enc, uint32_t uni, uint8_t out[4], int* out_len) {
 //   POSIX：按 preferred 编码字节级转码（UTF-8/ascii locale 直通零拷贝，否则 iconv 尽力）
 // 纯 C 缓冲签名（无 VM/GC 依赖）：结果 malloc、调用方 free
 
-const char* pyl_preferred_encoding() {
+const char* pyl_preferred_encoding() {  // notneedpin
   // 进程级缓存（2026-11-24 裁定）：magic static 线程安全幂等，系统值进程内不变
 #ifdef _WIN32
   static const std::string name = [] {
@@ -827,7 +827,7 @@ const char* pyl_preferred_encoding() {
 }
 
 #ifdef _WIN32
-wchar_t* pyl_u8_to_wide(const char* s, uint32_t n) {
+wchar_t* pyl_u8_to_wide(const char* s, uint32_t n) {  // notneedpin
   int wn = MultiByteToWideChar(CP_UTF8, 0, s, (int)n, nullptr, 0);
   if (wn < 0 || (wn == 0 && n > 0)) return nullptr;
   wchar_t* w = (wchar_t*)malloc(sizeof(wchar_t) * ((size_t)wn + 1));
@@ -836,7 +836,7 @@ wchar_t* pyl_u8_to_wide(const char* s, uint32_t n) {
   w[wn] = 0;
   return w;
 }
-char* pyl_wide_to_u8(const wchar_t* w, uint32_t wn) {
+char* pyl_wide_to_u8(const wchar_t* w, uint32_t wn) {  // notneedpin
   int un = WideCharToMultiByte(CP_UTF8, 0, w, (int)wn, nullptr, 0, nullptr, nullptr);
   if (un < 0 || (un == 0 && wn > 0)) return nullptr;
   char* u = (char*)malloc((size_t)un + 1);
@@ -845,7 +845,7 @@ char* pyl_wide_to_u8(const wchar_t* w, uint32_t wn) {
   u[un] = 0;
   return u;
 }
-char* pyl_acp_to_u8(const char* s) {
+char* pyl_acp_to_u8(const char* s) {  // notneedpin
   // ACP（如 cp936）→ UTF-8（NUL 结尾）：CLI -c 实参转换同型收编；失败 nullptr 调用方回退原文
   int wn = MultiByteToWideChar(CP_ACP, 0, s, -1, nullptr, 0);
   if (wn <= 0) return nullptr;
@@ -886,11 +886,11 @@ static char* bconv(const char* s, size_t n, const char* from, const char* to, co
   res[out.size()] = 0;
   return res;
 }
-bool pyl_boundary_is_utf8() { return pref_utf8_like(); }
-char* pyl_boundary_to_u8(const char* s, size_t n) {
+bool pyl_boundary_is_utf8() { return pref_utf8_like(); }  // notneedpin
+char* pyl_boundary_to_u8(const char* s, size_t n) {  // notneedpin
   return bconv(s, n, pyl_preferred_encoding(), "UTF-8", "\xEF\xBF\xBD");
 }
-char* pyl_boundary_from_u8(const char* s, size_t n) {
+char* pyl_boundary_from_u8(const char* s, size_t n) {  // notneedpin
   return bconv(s, n, "UTF-8", pyl_preferred_encoding(), "?");
 }
 #endif

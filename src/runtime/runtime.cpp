@@ -150,7 +150,7 @@ static Value n_len(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 // type(x) 单参逻辑公共化（2026-11-23：type 改类对象暴露后由 prim_type_call PK_TYPE
 // 承接构造——range 偏差详解 #4 同病理同修法；原 n_type native 注册退役删除）
-Value pyl_type_of(VM& vm, Value v) {
+Value pyl_type_of(VM& vm, Value v) {  // notneedpin
   if (v_is_ptr(v) && v_ptr(v)->tt == T_TYPE) return v_ptrv(vm.prim_types[PK_TYPE]);
   if (v_is_ptr(v) && v_ptr(v)->tt == T_SET && ((Set*)v_ptr(v))->frozen)
     return v_ptrv(vm.frozenset_type);
@@ -162,7 +162,7 @@ Value pyl_type_of(VM& vm, Value v) {
 // type(name, bases, dict) 三参动态建类（CPython metaclass 通路）：与 __create_class__
 // 同体（n_create_class 校验/C3/分配原样复用；实参已驻 args_base 起）
 static Value n_create_class(VM&, uint32_t, int, Dict*);
-Value pyl_create_class_call(VM& vm, uint32_t args_base, int nargs) {
+Value pyl_create_class_call(VM& vm, uint32_t args_base, int nargs) {  // notneedpin
   return n_create_class(vm, args_base, nargs, nullptr);
 }
 
@@ -1975,6 +1975,9 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->out = stdout;
   vm->errout = stderr;
   vm->tb.init();
+  vm->tb.nofail = 1;     // Traceback 缓冲不抛错扩容（2026-11-24：异常展开期不得再抛）
+  vm->mem_err = VAL_NONE;  // 预置 MemoryError 单例：prelude 异常类就绪后由 rt_run_prelude 建
+  vm->oom_size = 0;
   vm->gc.freeze = 0;
   {
     // NTH 注入 per-VM 初始化（先于本函数首次 alloc_fn 调用——初栈分配）

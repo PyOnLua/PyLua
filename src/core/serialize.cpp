@@ -40,16 +40,18 @@ struct SerEnc {
 
   explicit SerEnc(VM& v) : vm(v) { sb.init(); }
 
-  [[noreturn]] void fail_type(const char* t) {
+  [[noreturn]] void fail_type(const char* t) {  // notneedpin
     // 【审计 P1 2026-11-22】freeze/缓冲清理统一交入口 setjmp 落地（pyl_sb_cleanup
     // + freeze--）：此处散点解冻与落地并存会双重递减
     pyl_error(vm, EXC_TYPE, "cannot serialize %s", t);
   }
+  // notneedpin
   void put_i64(int64_t x) {  // 十进制（i..e / R 段 / num 前缀复用）
     char buf[24];
     int n = snprintf(buf, sizeof buf, "%lld", (long long)x);
     sb.put(vm, buf, (uint32_t)n);
   }
+  // notneedpin
   void put_strbody(Str* s) {  // <len>:<bytes>（v2 字节口径——str/float/bytes 共形）
     char buf[16];
     int n = snprintf(buf, sizeof buf, "%u", s->len);
@@ -57,7 +59,7 @@ struct SerEnc {
     sb.putc1(vm, ':');
     sb.put(vm, s->data, s->len);
   }
-  void put_hex(const uint8_t* p, uint32_t n) {
+  void put_hex(const uint8_t* p, uint32_t n) {  // notneedpin
     static const char* H = "0123456789abcdef";
     char buf[16];
     int bn = snprintf(buf, sizeof buf, "%u", n);
@@ -68,7 +70,7 @@ struct SerEnc {
       sb.putc1(vm, H[p[i] & 15]);
     }
   }
-  void emit_memo_get(uint32_t idx) {
+  void emit_memo_get(uint32_t idx) {  // notneedpin
     sb.putc1(vm, 'r');
     put_i64((int64_t)idx);
     sb.putc1(vm, 'e');
@@ -234,7 +236,7 @@ struct SerDec {
 
   SerDec(VM& v, const char* ss, uint32_t nn) : vm(v), s(ss), n(nn) {}
 
-  [[noreturn]] void fail(const char* fmt, ...) {
+  [[noreturn]] void fail(const char* fmt, ...) {  // notneedpin
     va_list ap;
     va_start(ap, fmt);
     char msg[160];
@@ -243,14 +245,15 @@ struct SerDec {
     // 【审计 P1 2026-11-22】freeze-- 统一交入口 setjmp 落地（散点解冻并存会双重递减）
     pyl_error(vm, EXC_VALUE, "serialize: %s at %u", msg, i);
   }
-  uint8_t peek() {
+  uint8_t peek() {  // notneedpin
     if (i >= n) fail("unexpected end");
     return (uint8_t)s[i];
   }
-  void take(char ch) {
+  void take(char ch) {  // notneedpin
     if (i >= n || s[i] != ch) fail("expected '%c'", ch);
     i++;
   }
+  // notneedpin
   uint32_t num() {  // 无符号数字串（len 前缀 / 回引序号）
     uint32_t j = i;
     while (j < n && s[j] >= '0' && s[j] <= '9') j++;
@@ -264,7 +267,7 @@ struct SerDec {
     return (uint32_t)r;
   }
   // i 标记体：[+-]?数字+ 'e' —— i64 域内直取，超界升 bigint（脚本版 int() 同梯升）
-  Value dec_int() {
+  Value dec_int() {  // notneedpin
     uint32_t j = i;
     if (j < n && (s[j] == '-' || s[j] == '+')) j++;
     uint32_t ds = j;
@@ -284,19 +287,20 @@ struct SerDec {
     take('e');
     return bi_canonical(vm, b);
   }
+  // notneedpin
   std::pair<uint32_t, uint32_t> len_colon() {  // <num>':'
     uint32_t ln = num();
     take(':');
     if (ln > n - i) fail("length overflows input");
     return {ln, i};
   }
-  uint32_t hex_val(uint8_t c) {
+  uint32_t hex_val(uint8_t c) {  // notneedpin
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
     fail("bad hex");
   }
-  Bytes* dec_hex(uint32_t nbytes) {
+  Bytes* dec_hex(uint32_t nbytes) {  // notneedpin
     if (nbytes > 0x7FFFFFFFu) fail("length overflows input");  // A10：防 nbytes*2 回绕
     if (nbytes * 2 > n - i) fail("length overflows input");
     // A10：改走 vm.alloc_fn（自定义分配器宿主不混 libc malloc）+ 失败判空
@@ -531,7 +535,7 @@ Value pyl_ser_register(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 
-Value pyl_ser_registry(VM& vm, uint32_t, int, Dict*) {
+Value pyl_ser_registry(VM& vm, uint32_t, int, Dict*) {  // notneedpin
   return v_ptrv(ser_registry(vm));  // 只读约定（调用方勿改）
 }
 

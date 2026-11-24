@@ -87,7 +87,7 @@ void* pyl_dylib_open(const char* path, char* errbuf, int errcap) {
   return h;
 }
 
-void* pyl_dylib_sym(void* lib, const char* sym) {
+void* pyl_dylib_sym(void* lib, const char* sym) {  // notneedpin
   if (!lib || !sym) return nullptr;
 #ifdef _WIN32
   return (void*)(uintptr_t)GetProcAddress((HMODULE)lib, sym);

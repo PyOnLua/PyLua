@@ -13,7 +13,7 @@ namespace pyl {
 namespace {
 // 段表二分：命中返回 delta（或 true），miss 返回哨兵
 template <typename SegT>
-bool seg_lookup(const SegT* segs, size_t n, uint32_t cp, int32_t* delta) {
+bool seg_lookup(const SegT* segs, size_t n, uint32_t cp, int32_t* delta) {  // notneedpin
   size_t lo = 0, hi = n;
   while (lo < hi) {
     size_t mid = lo + (hi - lo) / 2;
@@ -27,7 +27,7 @@ bool seg_lookup(const SegT* segs, size_t n, uint32_t cp, int32_t* delta) {
   return false;
 }
 template <typename SegT>
-bool flag_lookup(const SegT* segs, size_t n, uint32_t cp) {
+bool flag_lookup(const SegT* segs, size_t n, uint32_t cp) {  // notneedpin
   size_t lo = 0, hi = n;
   while (lo < hi) {
     size_t mid = lo + (hi - lo) / 2;
@@ -39,7 +39,7 @@ bool flag_lookup(const SegT* segs, size_t n, uint32_t cp) {
 }
 // 例外对二分：命中返回映射目标
 template <typename ExcT>
-bool exc_lookup(const ExcT* exc, size_t n, uint32_t cp, uint32_t* to) {
+bool exc_lookup(const ExcT* exc, size_t n, uint32_t cp, uint32_t* to) {  // notneedpin
   size_t lo = 0, hi = n;
   while (lo < hi) {
     size_t mid = lo + (hi - lo) / 2;
@@ -54,7 +54,7 @@ bool exc_lookup(const ExcT* exc, size_t n, uint32_t cp, uint32_t* to) {
 }
 // full 表二分：命中返回 UTF-8 串与长度
 template <typename FullT>
-bool full_lookup(const FullT* tbl, size_t n, uint32_t cp, const char** s, uint32_t* len) {
+bool full_lookup(const FullT* tbl, size_t n, uint32_t cp, const char** s, uint32_t* len) {  // notneedpin
   size_t lo = 0, hi = n;
   while (lo < hi) {
     size_t mid = lo + (hi - lo) / 2;
@@ -70,7 +70,7 @@ bool full_lookup(const FullT* tbl, size_t n, uint32_t cp, const char** s, uint32
 }
 }  // namespace
 
-uint32_t pyl_uni_upper1(uint32_t cp) {
+uint32_t pyl_uni_upper1(uint32_t cp) {  // notneedpin
   int32_t d;
   if (seg_lookup(uni_upper_segs, sizeof uni_upper_segs / sizeof uni_upper_segs[0], cp, &d))
     return (uint32_t)((int32_t)cp + d);
@@ -79,7 +79,7 @@ uint32_t pyl_uni_upper1(uint32_t cp) {
     return to;
   return cp;
 }
-uint32_t pyl_uni_lower1(uint32_t cp) {
+uint32_t pyl_uni_lower1(uint32_t cp) {  // notneedpin
   int32_t d;
   if (seg_lookup(uni_lower_segs, sizeof uni_lower_segs / sizeof uni_lower_segs[0], cp, &d))
     return (uint32_t)((int32_t)cp + d);
@@ -88,7 +88,7 @@ uint32_t pyl_uni_lower1(uint32_t cp) {
     return to;
   return cp;
 }
-uint32_t pyl_uni_title1(uint32_t cp) {
+uint32_t pyl_uni_title1(uint32_t cp) {  // notneedpin
   int32_t d;
   if (seg_lookup(uni_title_segs, sizeof uni_title_segs / sizeof uni_title_segs[0], cp, &d))
     return (uint32_t)((int32_t)cp + d);
@@ -97,34 +97,34 @@ uint32_t pyl_uni_title1(uint32_t cp) {
     return to;
   return 0xFFFFFFFF;  // 无 title 专属映射——调用方回落 upper
 }
-const char* pyl_uni_upper_full(uint32_t cp, uint32_t* len) {
+const char* pyl_uni_upper_full(uint32_t cp, uint32_t* len) {  // notneedpin
   const char* s = nullptr;  // R12：规范 §8 创建即 nullptr
   if (full_lookup(uni_upper_full, sizeof uni_upper_full / sizeof uni_upper_full[0], cp, &s, len))
     return s;
   return nullptr;
 }
-const char* pyl_uni_lower_full(uint32_t cp, uint32_t* len) {
+const char* pyl_uni_lower_full(uint32_t cp, uint32_t* len) {  // notneedpin
   const char* s = nullptr;  // R12：规范 §8 创建即 nullptr
   if (full_lookup(uni_lower_full, sizeof uni_lower_full / sizeof uni_lower_full[0], cp, &s, len))
     return s;
   return nullptr;
 }
-const char* pyl_uni_title_full(uint32_t cp, uint32_t* len) {
+const char* pyl_uni_title_full(uint32_t cp, uint32_t* len) {  // notneedpin
   const char* s = nullptr;  // R12：规范 §8 创建即 nullptr
   if (full_lookup(uni_title_full, sizeof uni_title_full / sizeof uni_title_full[0], cp, &s, len))
     return s;
   return nullptr;
 }
-bool pyl_uni_case_isupper(uint32_t cp) {
+bool pyl_uni_case_isupper(uint32_t cp) {  // notneedpin
   return flag_lookup(uni_isupper_segs, sizeof uni_isupper_segs / sizeof uni_isupper_segs[0], cp);
 }
-bool pyl_uni_case_islower(uint32_t cp) {
+bool pyl_uni_case_islower(uint32_t cp) {  // notneedpin
   return flag_lookup(uni_islower_segs, sizeof uni_islower_segs / sizeof uni_islower_segs[0], cp);
 }
-bool pyl_uni_case_istitle(uint32_t cp) {
+bool pyl_uni_case_istitle(uint32_t cp) {  // notneedpin
   return flag_lookup(uni_istitle_segs, sizeof uni_istitle_segs / sizeof uni_istitle_segs[0], cp);
 }
-bool pyl_uni_case_cased(uint32_t cp) {
+bool pyl_uni_case_cased(uint32_t cp) {  // notneedpin
   return flag_lookup(uni_cased_segs, sizeof uni_cased_segs / sizeof uni_cased_segs[0], cp);
 }
 

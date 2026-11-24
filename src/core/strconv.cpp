@@ -15,7 +15,7 @@ static Str* fmt_buf(VM& vm, char* buf, size_t bufsz, const char* fmt, ...) {
   return pyl_str_new(vm, buf, (uint32_t)m, false);
 }
 
-Str* int_to_str(VM& vm, int64_t i) {
+Str* int_to_str(VM& vm, int64_t i) {  // notneedpin
   // 整数缓存（str(i) 热点；-16..8191）。驻留串可回收（strtab 撤根，批2）——缓存
   // 经 gc_mark_roots 显式挂根（8208 槽 null 跳过环），随 VM 生命周期安全如故。
   if (i >= -16 && i <= 8191) {
@@ -33,7 +33,7 @@ Str* int_to_str(VM& vm, int64_t i) {
 }
 
 // 最短往返：从低精度 %g 逐步上调至可精确还原（CPython 同策略）
-Str* dbl_repr(VM& vm, double d) {
+Str* dbl_repr(VM& vm, double d) {  // notneedpin
   if (d != d) return pyl_str_new(vm, "nan", 3, false);
   if (d == (1.0 / 0.0)) return pyl_str_new(vm, "inf", 3, false);
   if (d == -(1.0 / 0.0)) return pyl_str_new(vm, "-inf", 4, false);
@@ -49,7 +49,7 @@ Str* dbl_repr(VM& vm, double d) {
   return pyl_str_new(vm, buf, (uint32_t)strlen(buf), false);
 }
 
-bool str_to_int64(const char* s, uint32_t n, int64_t* out) {
+bool str_to_int64(const char* s, uint32_t n, int64_t* out) {  // notneedpin
   if (n == 0) return false;
   uint32_t i = 0;
   bool neg = false;
@@ -66,7 +66,7 @@ bool str_to_int64(const char* s, uint32_t n, int64_t* out) {
   return true;
 }
 
-bool str_to_double(const char* s, uint32_t n, double* out) {
+bool str_to_double(const char* s, uint32_t n, double* out) {  // notneedpin
   if (n == 0 || n >= 128) return false;
   char buf[130];
   uint32_t j = 0;

@@ -18,9 +18,9 @@ namespace pyl {
 
 namespace {
 
-Value dm_arg(VM& vm, uint32_t ab, int i) { return vm.co->stack[ab + i]; }
+Value dm_arg(VM& vm, uint32_t ab, int i) { return vm.co->stack[ab + i]; }  // notneedpin
 
-Value dm_self(VM& vm, uint32_t ab) { return vm.co->stack[ab]; }
+Value dm_self(VM& vm, uint32_t ab) { return vm.co->stack[ab]; }  // notneedpin
 
 // ROUND_*：CPython 形态为字符串常量（decimal.py 传统）——模块面/属性面用名字，
 // native 内部用 mpd 枚举；此处双向映射（int 直收为宽容偏差）
@@ -64,7 +64,7 @@ DecCtx* opt_ctx(VM& vm, uint32_t ab, int na, Dict* kw, int pos) {
 }
 
 // 可选 rounding 参（ROUND_* 字符串名或 int；None/缺省 → -1 = 不覆写）
-int opt_rounding(VM& vm, uint32_t ab, int na, Dict* kw, int pos) {
+int opt_rounding(VM& vm, uint32_t ab, int na, Dict* kw, int pos) {  // notneedpin
   Value rv;
   bool has = false;
   if (na > pos) { rv = dm_arg(vm, ab, pos); has = true; }
@@ -80,7 +80,7 @@ int opt_rounding(VM& vm, uint32_t ab, int na, Dict* kw, int pos) {
 }
 
 // 方法操作数：Decimal/int(精确)/float(比较类用) → 值（VAL_UNDEF=不可转）
-Value dm_operand(VM& vm, uint32_t ab, int na, int pos, bool allow_float) {
+Value dm_operand(VM& vm, uint32_t ab, int na, int pos, bool allow_float) {  // notneedpin
   if (na <= pos) return VAL_UNDEF;
   Value v = dm_arg(vm, ab, pos);
   if (v_is_decimal(v) || v_is_int_kind(vm, v) || v_is_bigint(v)) return v;
@@ -122,7 +122,7 @@ OpSlots dm_ops(VM& vm, uint32_t ab, int na, int count, bool allow_float) {
   }
   return s;
 }
-void dm_ops_unpin(VM& vm, const OpSlots& s) {
+void dm_ops_unpin(VM& vm, const OpSlots& s) {  // notneedpin
   for (int i = 0; i < s.n; i++)
     if (s.pin[i]) gc_unpin(vm, s.pin[i]);
 }
@@ -521,7 +521,7 @@ static Value dm_from_float(VM& vm, uint32_t ab, int na, Dict*) {
 }  // namespace
 
 // ---------------- Context 属性拦截 ----------------
-bool dec_ctx_getattr(VM& vm, DecCtx* c, Str* name, Value* out) {
+bool dec_ctx_getattr(VM& vm, DecCtx* c, Str* name, Value* out) {  // notneedpin
   const char* n = name->data;
   if (!strcmp(n, "prec")) { *out = pyl_int(vm, c->prec); return true; }
   if (!strcmp(n, "Emin")) { *out = pyl_int(vm, c->emin); return true; }
@@ -540,7 +540,7 @@ bool dec_ctx_getattr(VM& vm, DecCtx* c, Str* name, Value* out) {
   return false;  // 落方法表（add/sqrt/__enter__…）
 }
 
-void dec_ctx_setattr(VM& vm, DecCtx* c, Str* name, Value v) {
+void dec_ctx_setattr(VM& vm, DecCtx* c, Str* name, Value v) {  // notneedpin
   const char* n = name->data;
   int64_t i;
   auto want_int = [&](const char* what) -> int64_t {
@@ -671,7 +671,7 @@ Value dec_round_builtin(VM& vm, Value d, int64_t nd, bool has_nd) {
 // ---------------- Context 方法（PK_DECCTX 表）----------------
 namespace {
 
-Value cm_self(VM& vm, uint32_t ab) { return vm.co->stack[ab]; }
+Value cm_self(VM& vm, uint32_t ab) { return vm.co->stack[ab]; }  // notneedpin
 
 // ctx 内建操作：x（+y（+z））→ Decimal（信号计入 ctx 自身）
 #define CM_OP1(NAME, MPCALL)                                        \
@@ -1101,7 +1101,7 @@ void dm_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {
   dict_set(vm, vm.method_tables[k], v_ptrv(n->name), v_ptrv(n));
 }
 
-Value bigconst(VM& vm, const char* s) {
+Value bigconst(VM& vm, const char* s) {  // notneedpin
   bool ok = false;
   BigInt* b = bi_from_dec(vm, s, (uint32_t)strlen(s), &ok);
   Rooted<BigInt*> rb(vm, b);

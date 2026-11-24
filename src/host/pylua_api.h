@@ -431,6 +431,12 @@ class Engine {
   }
   void set_stdout(FILE* f) { vm_->out = f; }
   void set_stderr(FILE* f) { vm_->errout = f; }
+  // 关键区禁 GC（2026-11-24）：gc_disable 后到对应 gc_enable 之间不自动回收（嵌套
+  // 计数；显式 gc.collect() 仍执行）。禁用期内存只涨不收——成对调用，异常安全由
+  // 宿主自己保证（RAII 守卫或 try/catch）
+  void gc_disable() { pyl_gc_disable(*vm_); }
+  void gc_enable() { pyl_gc_enable(*vm_); }
+  bool gc_enabled() { return !pyl_gc_is_disabled(*vm_); }
   // 宿主注入库路径（v0.14）：追加 sys.path 尾（字面查重；可多次调用）。iOS/Android
   // 随包资源位主入口（沙盒无系统库槽），桌面亦可。run_source 前调用生效
   void add_path(const char* dir) { pyl_add_path(*vm_, dir); }
@@ -755,8 +761,14 @@ class Engine {
       vm.recover = saved;
       vm.err_pending = 0;  // 须先清再取消息：pyl_strvalue=str() 会重入 execute，
                            // err_pending=1 被当异常注入（无 handler → 上抛时 recover 已还原 → 炸）
-      Str* msg = pyl_strvalue(vm, vm.err);
-      last_error_ = std::string(pyl_type_name(vm, vm.err)) + ": " + (msg ? msg->data : "");
+      // 预置 OOM 单例（2026-11-24）：字面量直取——pyl_strvalue 会执行异常类 __str__
+      //（脚本，需分配），硬 OOM 下再抛即无 recover 可落
+      if (v_is_ptr(vm.mem_err) && vm.err == vm.mem_err) {
+        last_error_ = "MemoryError: out of memory";
+      } else {
+        Str* msg = pyl_strvalue(vm, vm.err);
+        last_error_ = std::string(pyl_type_name(vm, vm.err)) + ": " + (msg ? msg->data : "");
+      }
       return false;
     }
     vm.recover = &jb;

@@ -36,6 +36,7 @@ static uint8_t g_other(VM& vm) { return (vm.gc.current_white ^ 1) & 1; }
           what, (unsigned long long)nsize);
   abort();
 }
+// notneedpin
 void* gc_realloc_fatal(void* p, size_t nsize, const char* what) {  // 非 static：string.cpp strtab_grow 复用（批2）
   void* q = realloc(p, nsize);
   if (!q) gc_arr_grow_abort(what, nsize);
@@ -252,7 +253,7 @@ static const char*  g_gc_names[T_COUNT];
   gc_registry_abort(kind, tt, why);
 }
 
-void gc_register_type(TypeTag tt, const char* name, GcTraverseFn trav, GcFreeFn fre) {
+void gc_register_type(TypeTag tt, const char* name, GcTraverseFn trav, GcFreeFn fre) {  // notneedpin
   if ((unsigned)tt >= (unsigned)T_COUNT) {
     fprintf(stderr, "pylua: gc_register_type tag %d out of range — aborting\n", (int)tt);
     abort();
@@ -262,7 +263,7 @@ void gc_register_type(TypeTag tt, const char* name, GcTraverseFn trav, GcFreeFn 
   g_gc_names[tt] = name;
 }
 
-int gc_registry_missing(char* buf, int cap) {
+int gc_registry_missing(char* buf, int cap) {  // notneedpin
   gc_ensure_registry();
   int n = 0, off = 0;
   for (int t = 0; t < (int)T_COUNT; t++)
@@ -581,6 +582,8 @@ static void gc_mark_roots(VM& vm, bool minor) {
   for (int i = 0; i < 8208; i++)  // str(i) 整数缓存（-16..8191；槽稀疏 null 跳过，幂等早退出）
     if (vm.small_int_strs[i]) mark_obj_gray(vm, (GCObject*)vm.small_int_strs[i]);
   gc_mark_value(vm, vm.err);
+  // 预置 MemoryError 单例（2026-11-24）：分配失败零分配直抛的异常对象——常驻根
+  if (v_is_ptr(vm.mem_err)) gc_mark_value(vm, vm.mem_err);
   // weak_pending/finals 队根挂（审核轮存量洞修复）：gc_clear_weakrefs 在 sweep 前
   // 排队 (cb, referent)——队列此前非根，同轮 sweep 可释放回调闭包（其唯一引用者
   // WeakRef 已清空 callback 字段），下轮 drain 即执行悬垂闭包（stress+poison 下
@@ -994,6 +997,7 @@ static void major_step(VM& vm, size_t budget) {
 void gc_full(VM& vm) {
   GC& g = vm.gc;
   if (g.freeze) return;
+  g.oom_pending = 0;  // 显式全量回收同样兑现"OOM 后补回收"
   gc_ensure_del_str(vm);        // B1：终结预扫零分配前提
   gc_drain_weak_callbacks(vm);  // v0.12：先 drain（复活 referent 交回调后才允许再回收）
   gc_drain_finalizers(vm);      // v0.12 P4：__del__ drain（weak 回调之后）
@@ -1042,7 +1046,7 @@ void gc_full(VM& vm) {
 // 标黑即活；OLD 子图经记忆集（写屏障登记的 OLD→幼年边）保持存活。
 void gc_minor(VM& vm) {
   GC& g = vm.gc;
-  if (g.freeze) return;
+  if (g.freeze || g.user_pause) return;  // 冻结/关键区禁用：自动回收不运行
   // 【2026-11-22 结构化退役】原 APICHECK"off-chain 协程不得 OLD"断言块删除：其
   // 巡检的枚举义务（去龄事件制）随永续重扫结构规则（gc_mark_roots 每轮直接
   // 遍历全部协程栈，龄/色无关）与 B3 退役而消失
@@ -1088,9 +1092,18 @@ void gc_minor(VM& vm) {
   gc_drain_finalizers(vm);
 }
 
+// OOM 后的内存补救（2026-11-24 移除 emergency GC）：分配失败不再就地回收，推迟到
+// 下一个安全点做一次全量回收——脚本捕获 MemoryError 后重试可成功。冷路径（OOM 后
+// 仅一次）：拆出不内联，gc_check 保持每次调用都走的热路径精简
+__attribute__((noinline)) static void gc_oom_recover(VM& vm) {
+  vm.gc.oom_pending = 0;
+  gc_full(vm);
+}
+
 void gc_check(VM& vm) {
   GC& g = vm.gc;
-  if (g.freeze) return;
+  if (g.freeze || g.user_pause) return;  // 冻结/关键区禁用：自动回收不运行（显式 gc_full 不受 user_pause 影响）
+  if (g.oom_pending) gc_oom_recover(vm);
   gc_ensure_del_str(vm);        // B1：终结预扫零分配前提（安全点外预解析）
   gc_drain_weak_callbacks(vm);  // v0.12：待 drain 期间无回收窗口（复活 referent 存活至回调）
   gc_drain_finalizers(vm);      // v0.12 P4：__del__（weak 之后）
@@ -1126,7 +1139,7 @@ void gc_check(VM& vm) {
   }
 }
 
-void gc_barrier(VM& vm, GCObject* holder, Value v) {
+void gc_barrier(VM& vm, GCObject* holder, Value v) {  // notneedpin
   if (!v_is_ptr(v)) return;
   GC& g = vm.gc;
   GCObject* child = v_ptr(v);
@@ -1164,7 +1177,7 @@ void gc_barrier(VM& vm, GCObject* holder, Value v) {
 // 2026-11-23 执法强化：in_list 由 O(n) 线性扫改为地址有序数组+二分（GUARD 快照
 // 同型，整校 O(n log n)），PYLUA_APICHECK 档每 minor GC 尾常驻（此前仅 trace 档）
 // ——未挂根/悬垂引用的通用探测器常态化（CPython Py_DEBUG 断言文化对照）
-void gc_debug_validate(VM& vm) {
+void gc_debug_validate(VM& vm) {  // notneedpin
   uint32_t n = 0;
   for (GCObject* o = vm.gc.objects; o; o = o->next) n++;
   if (!n) return;
@@ -1337,33 +1350,20 @@ void gc_debug_validate(VM& vm) {
 }
 
 // ---------------- 分配 ----------------
-void* gc_alloc(VM& vm, TypeTag tt, size_t size) {
+void* gc_alloc(VM& vm, TypeTag tt, size_t size) {  // notneedpin
   // 注意：stress 回收不在此处触发——gc_alloc 处于"对象构造中"的不一致窗口，
   // 回收一律经 gc_check() 在指令安全点执行（Lua luaC_checkGC 同型）。
   gc_ensure_registry();  // ③档：对象必经之路——首次分配前注册表就绪（进程一次，幂等）
   GC& g = vm.gc;
   GCObject* o = (GCObject*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, size);
   if (!o) {
-    // Emergency GC（Lua gcstopem 模式，2026-11-22）：失败→全量回收→重试一次→
-    // 仍败抛 MemoryError（此前 fprintf+abort）。freeze=周期/回收中不嵌套；stress 档
-    // gc_check 已全量回收（重试无谓）——两档直抛。gc_full 零分配设计保证不递归
-    // P1-1（2026-11-22 审计）：oom 位=MemoryError 构造进行中——异常对象自身的分配
-    // 再失败时 gc_alloc↔pyl_error↔pyl_make_exc 互递归在硬 OOM 下无出口（栈溢出
-    // fast-fail 而非干净报错），置位期间直达 abort 终局（Lua "not enough memory"
-    // 同型）；pyl_make_exc 构造成功即复位
-    if (!g.oom && !g.freeze && !g.stress) {
-      gc_full(vm);
-      o = (GCObject*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, size);
-    }
-    if (!o) {
-      if (g.oom) {
-        fprintf(stderr, "pylua: out of memory (%llu bytes) — aborting\n",
-                (unsigned long long)size);
-        abort();
-      }
-      g.oom = 1;
-      pyl_error(vm, EXC_MEMORY, "out of memory (%llu bytes)", (unsigned long long)size);
-    }
+    // 分配失败直抛预置 MemoryError 单例（pyl_throw_oom，零分配）。不再就地全量回收
+    //（2026-11-24 移除 emergency GC，用户裁定）：就地回收让每个分配点都成了 GC 点
+    //（native/指令体内的 fresh 对象须"建即钉"）。现不变式：**GC 只在安全点发生**，
+    // 分配点不是 GC 点；内存补救=下一个安全点的全量回收（oom_pending，gc_check 消费）。
+    // 单例未建的启动窗口回退与 gc.oom 防递归位见 pyl_throw_oom
+    g.oom_pending = 1;
+    pyl_throw_oom(vm, size);
   }
 #ifdef PYL_VM_TRACE
   {  // [实验 D] 地址复用：新对象落在哨兵集合的尸体地址上 → 摘除（防误报）
@@ -1388,26 +1388,25 @@ void* gc_alloc(VM& vm, TypeTag tt, size_t size) {
   return o;
 }
 
-// 检查型 realloc（2026-11-22，项2）：容器载荷热路径统一入口——失败→emergency GC→
-// 重试→仍败抛 MemoryError。realloc 语义保证失败时旧块完好（调用方状态不损）；
-// 此前五处热路径（list/dict×2/bytearray/StrBuf）直接覆写指针=失败即丢旧缓冲+崩
-void* pyl_realloc_checked(VM& vm, void* p, size_t oldsz, size_t newsz) {
+// 检查型 realloc（2026-11-22，项2）：容器载荷热路径统一入口——失败抛预置 MemoryError
+// 单例（pyl_throw_oom，零分配）。realloc 语义保证失败时旧块完好（调用方状态不损）；
+// 此前五处热路径（list/dict×2/bytearray/StrBuf）直接覆写指针=失败即丢旧缓冲+崩。
+// 2026-11-24 起不再 emergency 回收重试（用户裁定移除）：分配点不是 GC 点，见 gc_alloc
+void* pyl_realloc_checked(VM& vm, void* p, size_t oldsz, size_t newsz) {  // notneedpin
   void* q = vm.alloc_fn(vm.alloc_ud, p, oldsz, newsz);
   if (!q) {
-    if (!vm.gc.freeze && !vm.gc.stress) {
-      // P2-3（2026-11-22 审计）：emergency 期屏蔽 drain——旧块 p 仍被调用方持有，
-      // drain 用户回调再动同容器（如 list.append 同一 list）会二次 realloc 移走
-      // 旧块，外层重试即对已释放指针 realloc（UAF/双释放）。分离的回调/终结延迟
-      // 至下个 gc_check 入口 drain，不丢失（gc_full 本体除 drain 外零用户代码）
-      vm.gc.emergency++;
-      gc_full(vm);
-      vm.gc.emergency--;
-      q = vm.alloc_fn(vm.alloc_ud, p, oldsz, newsz);
-    }
-    if (!q) pyl_error(vm, EXC_MEMORY, "out of memory (%llu bytes)", (unsigned long long)newsz);
+    vm.gc.oom_pending = 1;  // 下一个安全点补一次全量回收
+    pyl_throw_oom(vm, newsz);
   }
   return q;
 }
+
+// ---- 关键区禁 GC（2026-11-24，用户指令；CPython gc.disable/enable 同名同口径）----
+// user_pause 为嵌套计数：内层 enable 不结束外层的禁用区。只拦自动回收（gc_check/
+// gc_minor 入口），显式 gc_full 不受影响。零分配、不抛——可在任何上下文调用
+void pyl_gc_disable(VM& vm) { vm.gc.user_pause++; }  // notneedpin
+void pyl_gc_enable(VM& vm) { if (vm.gc.user_pause) vm.gc.user_pause--; }  // notneedpin
+bool pyl_gc_is_disabled(const VM& vm) { return vm.gc.user_pause != 0; }  // notneedpin
 
 void gc_free_all(VM& vm) {
   // 全清场景（vm_destroy）：一切对象合法死亡，护栏无意义且会读运行期过期快照
@@ -1636,7 +1635,7 @@ void gc_clear_weakrefs(VM& vm, bool minor) {
 // 队列延迟至下个 gc_check。pyl_pcall 吞错（CPython 同口径：回调异常不外传）。
 // 先清零计数防重入双跑
 void gc_drain_weak_callbacks(VM& vm) {
-  if (!vm.weak_pending_n || vm.gc.freeze || vm.gc.emergency) return;
+  if (!vm.weak_pending_n || vm.gc.freeze) return;
   vm.gc.freeze++;
   uint32_t n = vm.weak_pending_n;
   Value* q = vm.weak_pending;
@@ -1660,7 +1659,7 @@ void gc_drain_weak_callbacks(VM& vm) {
 
 // ---- v0.12 P1/P2/P4 新入口 ----
 // P1-4 协程根链登记（pyl_new_coroutine 调用；释放侧 sweep_release 摘除）
-void gc_track_coroutine(VM& vm, GCObject* co) {
+void gc_track_coroutine(VM& vm, GCObject* co) {  // notneedpin
   GC& g = vm.gc;
   if (g.co_roots_n == g.co_roots_cap) {
     g.co_roots_cap = g.co_roots_cap ? g.co_roots_cap * 2 : 16;
@@ -1680,7 +1679,7 @@ void gc_track_coroutine(VM& vm, GCObject* co) {
 // 同 weak drain——emergency GC 期不跑用户代码）防重入；先清零计数
 //（drain 中新入队转下轮——回调内 GC 被 freeze 屏蔽，实际不可能）
 void gc_drain_finalizers(VM& vm) {
-  if (!vm.gc.finals_n || vm.gc.freeze || vm.gc.emergency) return;
+  if (!vm.gc.finals_n || vm.gc.freeze) return;
   vm.gc.freeze++;
   uint32_t n = vm.gc.finals_n;
   Value* q = vm.gc.finals;

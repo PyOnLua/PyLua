@@ -46,7 +46,7 @@ static Str* strtab_find(VM& vm, uint32_t hash, const char* p, uint32_t n) {
   return nullptr;
 }
 
-void strtab_remove(VM& vm, Str* s) {
+void strtab_remove(VM& vm, Str* s) {  // notneedpin
   if (!vm.strtab_cap) return;
   uint32_t mask = vm.strtab_cap - 1;
   uint32_t j = strtab_probe(vm, s->hash);
@@ -73,7 +73,7 @@ void strtab_remove(VM& vm, Str* s) {
   }
 }
 
-Str* pyl_str_new(VM& vm, const char* p, uint32_t n, bool intern) {
+Str* pyl_str_new(VM& vm, const char* p, uint32_t n, bool intern) {  // notneedpin
   uint32_t hash = str_hash(p, n);
   if (intern || n <= 40) {
     if (Str* s = strtab_find(vm, hash, p, n)) return s;
@@ -104,7 +104,7 @@ Str* pyl_str_new(VM& vm, const char* p, uint32_t n, bool intern) {
 //（"中".zfill(3) 不补零、"%5s" % "中文" 不补位）。
 // 解码走 pyl_utf8_get（容错：截断/非法→adv=1+U+FFFD，恒前进不挂死——与 len(s)/s[i]
 // 的码点口径同源：str 不变量破口下三处计数仍自洽）
-uint32_t pyl_str_cplen(Str* s) {
+uint32_t pyl_str_cplen(Str* s) {  // notneedpin
   uint32_t n = s->len;
   const uint8_t* p = (const uint8_t*)s->data;
   uint32_t i = 0;
@@ -121,7 +121,7 @@ uint32_t pyl_str_cplen(Str* s) {
   return cnt;
 }
 
-uint32_t pyl_str_cp_to_byte(Str* s, uint32_t cps) {
+uint32_t pyl_str_cp_to_byte(Str* s, uint32_t cps) {  // notneedpin
   uint32_t n = s->len;
   const uint8_t* p = (const uint8_t*)s->data;
   uint32_t bo = 0;
@@ -138,7 +138,7 @@ uint32_t pyl_str_cp_to_byte(Str* s, uint32_t cps) {
 }
 
 // 运行期临时串（拼接/format 产物）：不驻留、不查池——直建（≤40B 强制驻留会撑爆驻留池）
-Str* pyl_str_raw(VM& vm, const char* p, uint32_t n) {
+Str* pyl_str_raw(VM& vm, const char* p, uint32_t n) {  // notneedpin
   Str* s = (Str*)gc_alloc(vm, T_STR, sizeof(Str) + n + 1);
   s->hash = str_hash(p, n);
   s->len = n;
@@ -147,7 +147,7 @@ Str* pyl_str_raw(VM& vm, const char* p, uint32_t n) {
   return s;
 }
 
-Str* pyl_str_fmt(VM& vm, const char* fmt, ...) {
+Str* pyl_str_fmt(VM& vm, const char* fmt, ...) {  // notneedpin
   va_list ap;
   va_start(ap, fmt);
   char buf[1024];
@@ -159,23 +159,45 @@ Str* pyl_str_fmt(VM& vm, const char* fmt, ...) {
 }
 
 // ---------------- StrBuf ----------------
-void StrBuf::need(VM& vm, uint32_t n) {
-  if (len + n <= cap) return;
-  uint32_t nc = cap ? cap : 64;
-  while (nc < len + n) nc *= 2;
-  p = (char*)pyl_realloc_checked(vm, p, cap, nc);  // 失败旧块完好（realloc 语义）——此前覆写指针即丢缓冲
-  cap = nc;
+// 扩容冷路径（noinline）：🔴 2026-11-24 A/B 实测教训——把本块并进 need 后 GCC 不再内联
+// need，put/putc1 每次写入多一次真实调用（拼字符串负载回退）；拆出后 need 恢复为
+// 可内联的小函数。不抛错扩容（预置 OOM 单例轮）：nofail=1（仅 vm.tb）时直接走
+// alloc_fn——不走 pyl_realloc_checked（其失败会 pyl_error，异常展开期再抛=再 longjmp
+// 回同一落地→同帧重来死循环）。失败只置 failed，旧块完好
+__attribute__((noinline)) static void sb_grow(VM& vm, StrBuf* sb, uint32_t n) {
+  uint32_t nc = sb->cap ? sb->cap : 64;
+  while (nc < sb->len + n) nc *= 2;
+  if (sb->nofail) {
+    char* q = (char*)vm.alloc_fn(vm.alloc_ud, sb->p, sb->cap, nc);
+    if (!q) { sb->failed = 1; return; }
+    sb->p = q;
+  } else {
+    sb->p = (char*)pyl_realloc_checked(vm, sb->p, sb->cap, nc);  // 失败旧块完好（realloc 语义）——此前覆写指针即丢缓冲
+  }
+  sb->cap = nc;
 }
-void StrBuf::put(VM& vm, const char* s, uint32_t n) {
+// 截断标记按"段"复位：failed 且缓冲非空=本段已截断，后续写入丢弃；缓冲为空（len==0，
+// 调用方开启新一段输出）即复位重试——硬 OOM 过后不得永久截断后续 Traceback
+void StrBuf::need(VM& vm, uint32_t n) {  // notneedpin
+  if (failed) {
+    if (len) return;
+    failed = 0;
+  }
+  if (len + n <= cap) return;
+  sb_grow(vm, this, n);
+}
+void StrBuf::put(VM& vm, const char* s, uint32_t n) {  // notneedpin
   need(vm, n);
+  if (failed) return;
   memcpy(p + len, s, n);
   len += n;
 }
-void StrBuf::putc1(VM& vm, char c) {
+void StrBuf::putc1(VM& vm, char c) {  // notneedpin
   need(vm, 1);
+  if (failed) return;
   p[len++] = c;
 }
-void StrBuf::printfmt(VM& vm, const char* fmt, ...) {
+void StrBuf::printfmt(VM& vm, const char* fmt, ...) {  // notneedpin
   va_list ap;
   va_start(ap, fmt);
   char buf[1024];
@@ -183,13 +205,13 @@ void StrBuf::printfmt(VM& vm, const char* fmt, ...) {
   va_end(ap);
   if (n > 0) put(vm, buf, (uint32_t)(n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1));
 }
-Str* StrBuf::finish(VM& vm, bool intern) {
+Str* StrBuf::finish(VM& vm, bool intern) {  // notneedpin
   Str* s = intern ? pyl_str_new(vm, p ? p : "", len, true)
                   : pyl_str_raw(vm, p ? p : "", len);
   free_buf(vm);
   return s;
 }
-void StrBuf::free_buf(VM& vm) {
+void StrBuf::free_buf(VM& vm) {  // notneedpin
   if (p) vm.alloc_fn(vm.alloc_ud, p, cap, 0);
   p = nullptr; len = cap = 0;
 }

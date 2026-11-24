@@ -40,7 +40,7 @@ struct RNode {
   uint32_t mn = 0, mx = 0xFFFFFFFFu;    // REPEAT
   bool lazy = false;
   RNode() = default;
-  explicit RNode(K kk) : k(kk) {}
+  explicit RNode(K kk) : k(kk) {}  // notneedpin
 };
 
 struct RegexProg {
@@ -133,7 +133,7 @@ struct RParser {
   }
 
   // 作用域 flags 下 CHAR 的 ASCII 折叠（解析期烘焙，发射器不再折）
-  void fold_char_node(RNode& nd) {
+  void fold_char_node(RNode& nd) {  // notneedpin
     if (!(cur_flags & RE_I)) return;
     Bitmap bm{};
     bm_add(bm, (uint8_t)nd.a);
@@ -143,14 +143,14 @@ struct RParser {
     nd.bm = bm;
   }
 
-  bool fail(const std::string& m) {
+  bool fail(const std::string& m) {  // notneedpin
     if (ok) { err = m; ok = false; }
     return false;
   }
-  bool fail(const char* m) { return fail(std::string(m)); }
+  bool fail(const char* m) { return fail(std::string(m)); }  // notneedpin
 
-  int peekc(int off = 0) { return pos + off < n ? (unsigned char)p[pos + off] : -1; }
-  bool eat(char c) { if (peekc() == c) { pos++; return true; } return false; }
+  int peekc(int off = 0) { return pos + off < n ? (unsigned char)p[pos + off] : -1; }  // notneedpin
+  bool eat(char c) { if (peekc() == c) { pos++; return true; } return false; }  // notneedpin
 
   bool parse(RNode& root) {
     root.k = RNode::SEQ;
@@ -221,7 +221,7 @@ struct RParser {
     return true;
   }
 
-  bool parse_counts(uint32_t* mn, uint32_t* mx) {
+  bool parse_counts(uint32_t* mn, uint32_t* mx) {  // notneedpin
     uint32_t a = 0, b = 0;
     bool has = false;
     while (peekc() >= '0' && peekc() <= '9') {
@@ -409,6 +409,7 @@ struct RParser {
     return group_body(out, gidx, true);
   }
 
+  // notneedpin
   bool named_backref(RNode& out) {  // "(?P=" 已消费
     std::string name;
     while (peekc() != ')' && peekc() != -1) name.push_back((char)p[pos++]);
@@ -422,7 +423,7 @@ struct RParser {
     return fail("unknown group name '" + name + "'");
   }
 
-  bool parse_escape(RNode& out, bool in_class) {
+  bool parse_escape(RNode& out, bool in_class) {  // notneedpin
     int e = peekc();
     if (e == -1) return fail("bad escape (end of pattern)");
     pos++;
@@ -529,6 +530,7 @@ struct RParser {
     return true;
   }
 
+  // notneedpin
   bool parse_class(RNode& out) {  // '[' 已消费
     out.k = RNode::CLASS;
     Bitmap bm{};
@@ -633,8 +635,8 @@ struct RParser {
 struct REmitter {
   RegexProg& prog;
   std::vector<uint32_t> pending_jmps;
-  explicit REmitter(RegexProg& p) : prog(p) {}
-  uint32_t emit(ROp op, uint32_t x = 0, uint32_t y = 0) {
+  explicit REmitter(RegexProg& p) : prog(p) {}  // notneedpin
+  uint32_t emit(ROp op, uint32_t x = 0, uint32_t y = 0) {  // notneedpin
     prog.code_op.push_back((uint8_t)op);
     prog.code_x.push_back(x);
     prog.code_y.push_back(y);
@@ -740,8 +742,8 @@ struct REmitter {
 static VM*& re_vm_slot() { static thread_local VM* v = nullptr; return v; }
 struct ReVmGuard {
   VM* saved;
-  explicit ReVmGuard(VM& vm) : saved(re_vm_slot()) { re_vm_slot() = &vm; }
-  ~ReVmGuard() { re_vm_slot() = saved; }
+  explicit ReVmGuard(VM& vm) : saved(re_vm_slot()) { re_vm_slot() = &vm; }  // notneedpin
+  ~ReVmGuard() { re_vm_slot() = saved; }  // notneedpin
 };
 
 struct RexCtx {
@@ -1403,7 +1405,7 @@ static void re_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {
 }  // namespace
 
 // GC 回收 T_REGEX 时释放 C++ 编译产物（gc.cpp 经此导出，类型不外泄）
-void re_free_prog(void* prog) { delete (RegexProg*)prog; }
+void re_free_prog(void* prog) { delete (RegexProg*)prog; }  // notneedpin
 
 // 编译 + 失败抛 re.error（供模块函数与 re_arg_pattern 复用；非 static 供内部前向引用）
 // v0.11：pat 为 str|bytes（bytes 模式错误消息不带原文——repr 拼接略）

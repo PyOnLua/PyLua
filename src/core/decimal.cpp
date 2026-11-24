@@ -52,20 +52,20 @@ const int kSigDictOrder[9] = {
   DEC_S_SUBNORMAL, DEC_S_INEXACT, DEC_S_ROUNDED, DEC_S_CLAMPED,
 };
 
-uint32_t dec_map_status(uint32_t status) {
+uint32_t dec_map_status(uint32_t status) {  // notneedpin
   if (status & (MPD_Conversion_syntax | MPD_Division_impossible | MPD_Division_undefined |
                 MPD_Invalid_context))
     status |= MPD_Invalid_operation;
   return status;
 }
 
-void dec_register_exc(VM& vm, int idx, Value cls) { vm.dec_exc[idx] = cls; }
-Value dec_exc_cls(VM& vm, int idx) {
+void dec_register_exc(VM& vm, int idx, Value cls) { vm.dec_exc[idx] = cls; }  // notneedpin
+Value dec_exc_cls(VM& vm, int idx) {  // notneedpin
   Value v = vm.dec_exc[idx];
   return (v_is_ptr(v) && v_ptr(v)->tt == T_TYPE) ? v : VAL_UNDEF;
 }
 
-void dec_free_mpd(void* p) {
+void dec_free_mpd(void* p) {  // notneedpin
   if (p) mpd_del((mpd_t*)p);
 }
 
@@ -111,7 +111,7 @@ void dec_signal_check(VM& vm, DecCtx* c, uint32_t status) {
 }
 
 // ---------------- Context ----------------
-mpd_context_t dec_mpdctx(DecCtx* c) {
+mpd_context_t dec_mpdctx(DecCtx* c) {  // notneedpin
   mpd_context_t mc;
   memset(&mc, 0, sizeof mc);
   mc.prec = c->prec;
@@ -176,7 +176,7 @@ DecCtx* dec_ctx_current(VM& vm) {
   return c;
 }
 
-void dec_ctx_set_current(VM& vm, Value ctx) {
+void dec_ctx_set_current(VM& vm, Value ctx) {  // notneedpin
   if (!v_is_decctx(ctx))
     pyl_error(vm, EXC_TYPE, "argument must be a decimal.Context");
   vm.dec_ctx = ctx;
@@ -193,13 +193,13 @@ void dec_ctx_after_register(VM& vm) {
 }
 
 // ---------------- 值构造 ----------------
-mpd_t* dec_mpd_new_checked(VM& vm) {
+mpd_t* dec_mpd_new_checked(VM& vm) {  // notneedpin
   mpd_t* m = mpd_qnew();
   if (!m) pyl_error(vm, EXC_MEMORY, "decimal: out of memory");
   return m;
 }
 
-Value dec_wrap(VM& vm, mpd_t* owned) {
+Value dec_wrap(VM& vm, mpd_t* owned) {  // notneedpin
   Decimal* dec = (Decimal*)gc_alloc(vm, T_DECIMAL, sizeof(Decimal));
   dec->d = nullptr;  // 先清（半建窗 emergency traverse / gc_free_decimal 判空安全）
   Rooted<Decimal*> r(vm, dec);
@@ -378,7 +378,7 @@ Value dec_construct(VM& vm, Value arg, DecCtx* use_ctx) {
 }
 
 // ---------------- sci 串解析 ----------------
-DecParsed dec_parse_sci(const char* s) {
+DecParsed dec_parse_sci(const char* s) {  // notneedpin
   DecParsed r{};
   const char* p = s;
   if (*p == '-') { r.neg = true; p++; }
@@ -702,7 +702,7 @@ Str* dec_to_repr(VM& vm, Decimal* dec) {
   return pyl_str_new(vm, s.data(), (uint32_t)s.size(), false);
 }
 
-bool dec_truthy(Decimal* dec) {
+bool dec_truthy(Decimal* dec) {  // notneedpin
   mpd_t* d = dec_ptr(v_ptrv(dec));
   if (mpd_isspecial(d)) return true;  // NaN/Inf 为真（对拍）
   return !mpd_iszero(d);
@@ -724,7 +724,7 @@ Value dec_to_int(VM& vm, Decimal* dec) {
   return bi_canonical(vm, b);
 }
 
-double dec_to_double(VM& vm, Decimal* dec) {
+double dec_to_double(VM& vm, Decimal* dec) {  // notneedpin
   mpd_t* d = dec_ptr(v_ptrv(dec));
   if (mpd_isnan(d)) return std::numeric_limits<double>::quiet_NaN();
   if (mpd_isinfinite(d)) return mpd_sign(d) ? -HUGE_VAL : HUGE_VAL;
