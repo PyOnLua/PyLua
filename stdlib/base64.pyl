@@ -1,0 +1,190 @@
+# base64 —— RFC 4648 / Ascii85 编解码（CPython 3.12 对齐）
+# 双层构成（2026-11-24，__decimal 同型分层）：本文件 = 公共 API/参数粘合前端
+#（altchars·validate·urlsafe·map01·adobe 框·wrapcol·pad·旧式文件接口）；编解码
+# 热循环在内置原生模块 __base64（编进宿主，非 .pil——ctypes 同型分层但底座内置）。
+# import base64 触发本文件 → import __base64 缓存命中（bootstrap 期注册）。
+#
+# 语义对齐要点（对拍 CPython 3.12）：
+# - b64decode(validate=False) 跳过非字母字符再校验填充（binascii lenient 同型）；
+# - b32 解码要求 8 字符组对齐（padchars∈{0,1,3,4,6}）；b16 输出恒大写；
+# - a85：z=全零 4 元组折叠、y=foldspaces 4 空格、adobe <~ ~> 框、wrapcol 换行
+#   （末块追加空块仅 adobe 且放不下 ~> 时——CPython 3.12 逐语句同型）。
+# 已知偏差（详见 docs/已知问题.md）：错误直接 ValueError（CPython binascii.Error
+# 本就是 ValueError 子类，except ValueError 两侧恒真）；altchars/map01 长度校验
+# 用 ValueError（CPython 为裸 assert）；无 memoryview。
+
+import __base64
+import sys
+
+_b32alphabet = b'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'
+_b32hexalphabet = b'0123456789ABCDEFGHIJKLMNOPQRSTUV'
+_MAXBINSIZE = 57    # 76/4*3——encodebytes 分块（不含换行）
+_MAXLINESIZE = 76
+
+
+def _input_type_check(s):
+    # 编码侧：仅收 bytes-like（CPython 同型——str 不收）
+    if type(s) is not bytes and type(s) is not bytearray:
+        raise TypeError('a bytes-like object is required')
+
+
+def _bytes_from_decode_data(s):
+    # 解码侧：bytes-like 直通；str 须纯 ASCII；其余 TypeError
+    if type(s) is bytes or type(s) is bytearray:
+        return s
+    if isinstance(s, str):
+        try:
+            return s.encode('ascii')
+        except ValueError:
+            raise ValueError('string argument should contain only ASCII characters')
+    raise TypeError('argument should be a bytes-like object or ASCII string')
+
+
+# ---------------- base64（RFC 4648 §4） ----------------
+
+def b64encode(s, altchars=None):
+    _input_type_check(s)
+    return __base64.b64_encode(s, altchars)
+
+
+def b64decode(s, altchars=None, validate=False):
+    s = _bytes_from_decode_data(s)
+    if altchars is not None:
+        altchars = _bytes_from_decode_data(altchars)
+        if len(altchars) != 2:
+            raise ValueError('altchars must be a 2-byte string')  # CPython 为 assert
+    return __base64.b64_decode(s, altchars, validate)
+
+
+def standard_b64encode(s):
+    return b64encode(s)
+
+
+def standard_b64decode(s):
+    return b64decode(s)
+
+
+def urlsafe_b64encode(s):
+    _input_type_check(s)
+    return __base64.b64_encode(s, b'-_')
+
+
+def urlsafe_b64decode(s):
+    return b64decode(s, b'-_')
+
+
+# ---------------- base32 / base32hex（RFC 4648 §6/§7） ----------------
+
+def b32encode(s):
+    _input_type_check(s)
+    return __base64.b32_encode(s, _b32alphabet)
+
+
+def b32decode(s, casefold=False, map01=None):
+    s = _bytes_from_decode_data(s)
+    if map01 is not None:
+        map01 = _bytes_from_decode_data(map01)
+        if len(map01) != 1:
+            raise ValueError('map01 must be a 1-byte string')  # CPython 为 assert
+    return __base64.b32_decode(s, _b32alphabet, casefold, map01)
+
+
+def b32hexencode(s):
+    _input_type_check(s)
+    return __base64.b32_encode(s, _b32hexalphabet)
+
+
+def b32hexdecode(s, casefold=False):
+    s = _bytes_from_decode_data(s)
+    return __base64.b32_decode(s, _b32hexalphabet, casefold, None)
+
+
+# ---------------- base16（RFC 4648 §8） ----------------
+
+def b16encode(s):
+    _input_type_check(s)
+    return __base64.b16_encode(s)
+
+
+def b16decode(s, casefold=False):
+    s = _bytes_from_decode_data(s)
+    return __base64.b16_decode(s, casefold)
+
+
+# ---------------- base85（RFC 1924） ----------------
+
+def b85encode(s):
+    _input_type_check(s)
+    return __base64.b85_encode(s)
+
+
+def b85decode(b):
+    b = _bytes_from_decode_data(b)
+    return __base64.b85_decode(b)
+
+
+# ---------------- Ascii85 ----------------
+
+def a85encode(b, foldspaces=False, wrapcol=0, pad=False, adobe=False):
+    _input_type_check(b)
+    if pad and len(b) % 4:
+        # 预补零至 4 倍数（CPython 内补零的同型前置——z 折叠路径等价：内核只见
+        # 对齐数据、不截尾）
+        b = b + b'\0' * (-len(b) % 4)
+    encoded = __base64.a85_encode(b, foldspaces)
+    if adobe:
+        encoded = b'<~' + encoded + b'~>'
+    if wrapcol > 0:
+        wrapcol = max(wrapcol, 2 if adobe else 1)
+        chunks = [encoded[i:i + wrapcol] for i in range(0, len(encoded), wrapcol)]
+        if adobe and len(chunks[-1]) + 2 > wrapcol:
+            chunks.append(b'')
+        out = bytearray()
+        for k in range(len(chunks)):
+            if k:
+                out += b'\n'
+            out += chunks[k]
+        encoded = bytes(out)
+    return encoded
+
+
+def a85decode(b, foldspaces=False, adobe=False, ignorechars=b' \t\n\r\v'):
+    b = _bytes_from_decode_data(b)
+    if adobe:
+        if b[-2:] != b'~>':
+            raise ValueError('Ascii85 encoded byte sequences must end with ~>')
+        if b[:2] == b'<~':
+            b = b[2:-2]  # Strip off start/end markers
+        else:
+            b = b[:-2]
+    return __base64.a85_decode(b, foldspaces, ignorechars)
+
+
+# ---------------- 整缓冲 + 旧式文件接口 ----------------
+
+def encodebytes(s):
+    _input_type_check(s)
+    out = bytearray()
+    for i in range(0, len(s), _MAXBINSIZE):
+        out += __base64.b64_encode(s[i:i + _MAXBINSIZE], None)
+        out += b'\n'
+    return bytes(out)
+
+
+def decodebytes(s):
+    _input_type_check(s)
+    return __base64.b64_decode(s, None, False)
+
+
+def encode(input, output=None):
+    # 旧式二进制文件接口（向后兼容）：整读整写（CPython 3.12 已同型简化——
+    # 57B 分块写对 BytesIO 形态不可观察）
+    if output is None:
+        output = sys.stdout
+    output.write(encodebytes(input.read()))
+
+
+def decode(input, output=None):
+    if output is None:
+        output = sys.stdout
+    output.write(__base64.b64_decode(input.read(), None, False))
