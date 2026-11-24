@@ -1634,6 +1634,7 @@ void gc_drain_weak_callbacks(VM& vm) {
     gc_unpin(vm, p1);
   }
   vm.alloc_fn(vm.alloc_ud, q, 0, 0);
+  q = nullptr;  // R12：规范 §8 释放后置空
   vm.gc.freeze--;
 }
 
@@ -1681,6 +1682,7 @@ void gc_drain_finalizers(VM& vm) {
     gc_unpin(vm, p1);
   }
   free(q);
+  q = nullptr;  // R12：规范 §8 释放后置空
   vm.gc.freeze--;
 }
 
@@ -1737,3 +1739,4 @@ static void gc_ensure_registry() {
 }
 
 }  // namespace pyl
+

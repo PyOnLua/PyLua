@@ -98,19 +98,19 @@ uint32_t pyl_uni_title1(uint32_t cp) {
   return 0xFFFFFFFF;  // 无 title 专属映射——调用方回落 upper
 }
 const char* pyl_uni_upper_full(uint32_t cp, uint32_t* len) {
-  const char* s;
+  const char* s = nullptr;  // R12：规范 §8 创建即 nullptr
   if (full_lookup(uni_upper_full, sizeof uni_upper_full / sizeof uni_upper_full[0], cp, &s, len))
     return s;
   return nullptr;
 }
 const char* pyl_uni_lower_full(uint32_t cp, uint32_t* len) {
-  const char* s;
+  const char* s = nullptr;  // R12：规范 §8 创建即 nullptr
   if (full_lookup(uni_lower_full, sizeof uni_lower_full / sizeof uni_lower_full[0], cp, &s, len))
     return s;
   return nullptr;
 }
 const char* pyl_uni_title_full(uint32_t cp, uint32_t* len) {
-  const char* s;
+  const char* s = nullptr;  // R12：规范 §8 创建即 nullptr
   if (full_lookup(uni_title_full, sizeof uni_title_full / sizeof uni_title_full[0], cp, &s, len))
     return s;
   return nullptr;
@@ -129,3 +129,4 @@ bool pyl_uni_case_cased(uint32_t cp) {
 }
 
 }  // namespace pyl
+

@@ -1098,7 +1098,7 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
         while (i < mid) { dst_i[k] = src_i[i]; dst_k[k] = src_k[i]; k++; i++; }
         while (j < hi) { dst_i[k] = src_i[j]; dst_k[k] = src_k[j]; k++; j++; }
       }
-      Value* sw;
+      Value* sw = nullptr;  // R12：规范 §8 创建即 nullptr
       sw = src_i; src_i = dst_i; dst_i = sw;
       sw = src_k; src_k = dst_k; dst_k = sw;
     }
@@ -2140,3 +2140,4 @@ void rt_register_methods(VM& vm) {
 }
 
 }  // namespace pyl
+

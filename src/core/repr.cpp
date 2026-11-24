@@ -165,7 +165,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
         if (d->entries[i].k == VAL_UNDEF) continue;
         if (!first) sb.put(vm, ", ", 2);
         first = false;
-        Str* es;
+        Str* es = nullptr;  // R12：规范 §8 创建即 nullptr
         if (v->kind == 0) {
           es = repr_impl(vm, d->entries[i].k, depth + 1);
         } else if (v->kind == 1) {
@@ -314,3 +314,4 @@ Str* pyl_strvalue(VM& vm, Value v) {
 }
 
 }  // namespace pyl
+

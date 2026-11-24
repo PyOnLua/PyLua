@@ -416,6 +416,7 @@ static bool init_venv_impl(VM& vm, const char* root) {
     }
   }
   free(txt);
+  txt = nullptr;  // R12：规范 §8 释放后置空
   namespace fs = std::filesystem;
   // site-packages 候选：Win Lib/、POSIX lib/python3.10/、本仓简形 lib/
   const char* TAILS[3] = {"Lib/site-packages", "lib/site-packages"};
@@ -626,6 +627,7 @@ static Value os_getenv(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!wn) return VAL_NONE;
   const wchar_t* wv = _wgetenv(wn);
   free(wn);
+  wn = nullptr;  // R12：规范 §8 释放后置空
   if (!wv) return VAL_NONE;
   char* v = pyl_wide_to_u8(wv, (uint32_t)wcslen(wv));
   if (!v) return VAL_NONE;
@@ -1070,7 +1072,7 @@ static Value json_from_yy(VM& vm, yyjson_val* node, int depth) {
       uint32_t pin = gc_pin(vm, v_ptrv(d));
       yyjson_obj_iter it;
       yyjson_obj_iter_init(node, &it);
-      yyjson_val* key;
+      yyjson_val* key = nullptr;  // R12：规范 §8 创建即 nullptr
       while ((key = yyjson_obj_iter_next(&it))) {
         uint32_t kpin =
             gc_pin(vm, v_ptrv(pyl_str_new(vm, yyjson_get_str(key), yyjson_get_len(key), false)));
@@ -1316,7 +1318,7 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 static Value js_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   NA1();
-  Str* s;
+  Str* s = nullptr;  // R12：规范 §8 创建即 nullptr
   uint32_t dec_pin = UINT32_MAX;
   if (v_is_byteslike(ARG(0))) {
     // v0.11：收 bytes/bytearray——BOM 嗅探（CPython 语义），无 BOM 默认 UTF-8。
@@ -1742,10 +1744,12 @@ static Dict* make_environ(VM& vm) {
         char* kb = pyl_wide_to_u8(p, (uint32_t)(eq - p));
         Str* k = pyl_str_new(vm, kb ? kb : "", kb ? (uint32_t)strlen(kb) : 0, false);
         free(kb);
+        kb = nullptr;  // R12：规范 §8 释放后置空
         Rooted<Str*> rk(vm, k);  // NTH 存量案：k 裸跨 v 的创建窗（d 已 pin 不遮 k）
         char* vb = pyl_wide_to_u8(eq + 1, (uint32_t)wcslen(eq + 1));
         Str* v = pyl_str_new(vm, vb ? vb : "", vb ? (uint32_t)strlen(vb) : 0, false);
         free(vb);
+        vb = nullptr;  // R12：规范 §8 释放后置空
         dict_set(vm, d, v_ptrv(k), v_ptrv(v));
       }
     }
@@ -1764,6 +1768,7 @@ static Dict* make_environ(VM& vm) {
       const char* fv = rb ? rb : rv;
       Str* v = pyl_str_new(vm, fv, (uint32_t)(rb ? strlen(rb) : rn), false);
       free(rb);
+      rb = nullptr;  // R12：规范 §8 释放后置空
       dict_set(vm, d, v_ptrv(k), v_ptrv(v));
     }
   }
@@ -2224,3 +2229,4 @@ void rt_register_stdlib(VM& vm) {
 }
 
 }  // namespace pyl
+
