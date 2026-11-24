@@ -1,0 +1,139 @@
+# 326_base64 — base64 模块（2026-11-24，__base64 原生内核 + 脚本前端混合层）
+# 期望输出生成：python -X utf8 326_base64.pyl > 326_base64.out（CPython 3.12 对拍）。
+# 断言全部为跨版本恒真形态：错误路只打印 bool 标记——不打印异常消息/类型名
+#（CPython 抛 binascii.Error（ValueError 子类）、PyOnLua 直接 ValueError——两侧
+# except ValueError 恒真，消息文本属特有口径不进断言）。
+import base64
+import io
+
+
+def bad(fn):
+    try:
+        fn()
+        return False
+    except ValueError:
+        return True
+
+
+def badt(fn):
+    try:
+        fn()
+        return False
+    except TypeError:
+        return True
+
+
+# ---- RFC 4648 §10 官方向量（b64/b32/b32hex/b16 × 7 档）----
+for w in (b'', b'f', b'fo', b'foo', b'foob', b'fooba', b'foobar'):
+    print(base64.b64encode(w))
+for w in (b'', b'f', b'fo', b'foo', b'foob', b'fooba', b'foobar'):
+    print(base64.b32encode(w))
+for w in (b'', b'f', b'fo', b'foo', b'foob', b'fooba', b'foobar'):
+    print(base64.b32hexencode(w))
+for w in (b'', b'f', b'fo', b'foo', b'foob', b'fooba', b'foobar'):
+    print(base64.b16encode(w))
+
+# ---- 全族 roundtrip（len 0..33 扫描；b32 casefold 经 str 绕行；a85 四变体）----
+ok = True
+for L in range(0, 34):
+    buf = bytearray()
+    for i in range(L):
+        buf.append((i * 7 + 3) % 256)
+    d = bytes(buf)
+    ok = ok and base64.b64decode(base64.b64encode(d)) == d
+    ok = ok and base64.b64decode(base64.b64encode(d, b'-_'), b'-_') == d
+    ok = ok and base64.b32decode(base64.b32encode(d)) == d
+    ok = ok and base64.b32decode(base64.b32encode(d).decode().lower(), casefold=True) == d
+    ok = ok and base64.b32hexdecode(base64.b32hexencode(d)) == d
+    ok = ok and base64.b16decode(base64.b16encode(d)) == d
+    ok = ok and base64.b16decode(base64.b16encode(d).decode().lower(), casefold=True) == d
+    ok = ok and base64.b85decode(base64.b85encode(d)) == d
+    ok = ok and base64.a85decode(base64.a85encode(d)) == d
+    ok = ok and base64.a85decode(base64.a85encode(d, adobe=True), adobe=True) == d
+    ok = ok and base64.a85decode(base64.a85encode(d, foldspaces=True), foldspaces=True) == d
+    # pad=True：输出按补齐后数据可解（CPython 同型——解码端不感知 pad）
+    ok = ok and base64.a85decode(base64.a85encode(d, pad=True)) == d + b'\0' * (-L % 4)
+print(ok)
+
+# ---- urlsafe / altchars / validate 两态 ----
+raw = bytes(bytearray([0xFB, 0xFF, 0xBE, 0x01]))
+print(base64.b64encode(raw))
+print(base64.urlsafe_b64encode(raw))
+print(base64.urlsafe_b64decode(base64.urlsafe_b64encode(raw)) == raw)
+print(base64.b64encode(raw, b'!*'))
+print(base64.b64decode(b'!*!!AQ==', b'!*') == raw)
+print(base64.b64decode(b'Zm9v*YmFy*'))    # lenient：垃圾剥离
+print(base64.b64decode(b'Zm9v\nYmFy\n'))  # lenient：换行剥离
+print(base64.b64decode(b'Zm=9vYQ=='))     # lenient：quad 位 1 '=' 跳过后继续
+print(base64.b64decode(b'Zm9vYQ==Zm9v'))  # lenient：填充收尾后剩余忽略（legacy 同型）
+print(base64.b64decode(b'Zm9vYQ==', validate=True))
+print(bad(lambda: base64.b64decode(b'Z')))            # 余 1 字符
+print(bad(lambda: base64.b64decode(b'Zg')))           # 2 字符无填充
+print(bad(lambda: base64.b64decode(b'Zm9v*', validate=True)))   # strict 垃圾
+print(bad(lambda: base64.b64decode(b'=Zm9v', validate=True)))   # strict 前导填充
+print(bad(lambda: base64.b64decode(b'Zm9vYQ==Zm9v', validate=True)))  # strict 尾部数据
+
+# ---- b32 / b32hex 选项 ----
+print(base64.b32decode(b'mzxw6===', casefold=True) == b'foo')
+print(base64.b32decode(b'MZ1Q====', map01=b'I') == base64.b32decode(b'MZIQ===='))
+print(bad(lambda: base64.b32decode(b'MZ')))            # 非 8 倍长
+print(bad(lambda: base64.b32decode(b'MZX======')))     # padchars 组合非法
+print(bad(lambda: base64.b32decode(b'MZ1Q====')))      # '1' 无 map01
+print(bad(lambda: base64.b32decode(b'MZ*Q====')))      # 非法字符
+
+# ---- b16（无 casefold 仅收大写——CPython [^0-9A-F] 正则同型）----
+print(base64.b16decode(b'666F'))
+print(base64.b16decode('666f', casefold=True))
+print(bad(lambda: base64.b16decode(b'666f')))  # 小写无 casefold
+print(bad(lambda: base64.b16decode(b'6')))     # 奇长
+print(bad(lambda: base64.b16decode(b'6g')))    # 非十六进制
+
+# ---- b85 / a85 ----
+print(base64.b85encode(b'hello world'))              # RFC 1924 官方向量
+print(base64.a85encode(b'hello world'))
+print(base64.a85encode(b'\0\0\0\0'))                 # z 折叠
+print(base64.a85decode(b'z') == b'\0\0\0\0')
+print(base64.a85encode(b'    ', foldspaces=True))    # y 折叠
+print(base64.a85decode(b'y', foldspaces=True) == b'    ')
+e = base64.a85encode(b'hello world', adobe=True)
+print(e)
+print(base64.a85decode(e, adobe=True) == b'hello world')
+e2 = base64.a85encode(b'zap', wrapcol=4)
+print(e2)
+print(base64.a85decode(e2) == b'zap')
+w = base64.a85encode(b'somewhere in la mancha, in a place whose name i do not care to remember',
+                     wrapcol=35, adobe=True)
+print(w)
+print(base64.a85decode(w, adobe=True) ==
+      b'somewhere in la mancha, in a place whose name i do not care to remember')
+print(bad(lambda: base64.b85decode(b'\xff')))
+print(bad(lambda: base64.a85decode(b'v~')))          # '~' 非法字符
+print(bad(lambda: base64.a85decode(b's8Wz')))        # z 嵌在 5 元组中间
+print(bad(lambda: base64.a85decode(b'BOu!rD', adobe=True)))  # 不以 ~> 结尾
+print(bad(lambda: base64.a85decode(b'', adobe=True)))
+
+# ---- str / bytearray 入参形态 ----
+print(base64.b64decode('Zm9vYQ=='))
+print(base64.b64encode(bytearray(b'foo')))
+print(base64.b32decode(bytearray(b'MZXW6===')))
+print(bad(lambda: base64.b64decode('Zm9vYQ' + chr(8364))))  # 非 ASCII str
+print(badt(lambda: base64.b64encode('foo')))   # 编码侧不收 str
+print(badt(lambda: base64.b64decode(123)))
+
+# ---- 空输入 ----
+print(base64.b64decode(b''), base64.b32decode(b''), base64.b16decode(b''),
+      base64.b85decode(b''), base64.a85decode(b''))
+
+# ---- encodebytes / decodebytes / 旧式文件接口 ----
+data = b'foobar' * 20
+eb = base64.encodebytes(data)
+print(eb)
+print(base64.decodebytes(eb) == data)
+src = io.BytesIO(data)
+dst = io.BytesIO()
+base64.encode(src, dst)
+print(dst.getvalue() == eb)
+src2 = io.BytesIO(eb)
+dst2 = io.BytesIO()
+base64.decode(src2, dst2)
+print(dst2.getvalue() == data)

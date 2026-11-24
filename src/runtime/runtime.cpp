@@ -2113,6 +2113,7 @@ void vm_bootstrap(VM& vm) {
   rt_register_zlib(vm);     // zlib 模块（v0.13，miniz 底座；error 类同 re 时序）
   rt_register_decimal_core(vm);  // __decimal 模块（v0.15，libmpdec 底座；信号类由脚本
                                  // decimal.pyl 运行期注册——无 prelude 时序依赖）
+  rt_register_base64_core(vm);   // __base64 模块（编解码内核；base64.pyl 前端懒载）
   rt_run_script_modules(vm);
 }
 

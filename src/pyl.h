@@ -939,6 +939,7 @@ void  pyl_zip_destroy(VM& vm);   // vm_destroy：读者 end + 落魄写态 final
 void  rt_register_zip(VM& vm);   // zipfile 底座 natives（__zip_* / __zipw_*；core/zip.cpp）
 void  rt_register_zlib(VM& vm);  // zlib 模块（runtime/zlib_mod.cpp）
 void  rt_register_decimal_core(VM& vm);  // __decimal 模块（decimal 核心原语；runtime/decimal_mod.cpp）
+void  rt_register_base64_core(VM& vm);   // __base64 模块（base64 编解码内核；runtime/base64_mod.cpp；前端 stdlib/base64.pyl）
 void rt_run_prelude(VM& vm);
 // v0.15 宿主补装载：vm_create 期 bootstrap 找不到 stdlib（移动端随包资源位/自定义
 // Lib 布局）时——pyl_add_path 注入路径后调用补齐 _prelude + 脚本标准库。幂等可重入
