@@ -28,7 +28,8 @@ static Dict* as_dict(VM& vm, Value v, const char* who) {
   return (Dict*)v_ptr(v);
 }
 
-static void reg_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {
+// 方法表登记（2026-11-24 u32str 轮起对 u32str_methods.cpp 开放——声明见 pyl.h）
+void reg_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {
   // B 级（2026-11-23 NTH 收口轮）：构造窗挂根（reg_native 同型）
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
   Rooted<Native*> rn(vm, n);
@@ -136,19 +137,46 @@ static Value m_str_lower(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* s = as_str(vm, MSELF, "lower");
   return v_ptrv(str_map_case(vm, s, 1));   // v0.12 #5
 }
-// strip 家族：mode 1=左 2=右 3=两侧；chars 缺省为空白集
+// strip 家族：mode 1=左 2=右 3=两侧；chars 缺省为空白集（ASCII 空白——此处按字节判与
+// 按码点判等价：多字节序列的续字节恒 ≥0x80，不落空白集）。
+// chars 给定时按**码点**成员匹配（2026-11-24 u32str 轮 Part A：此前按字节——
+// '二甲'.strip('丁') 把 '二' 的首字节（与 '丁' 同为 0xE4）当成员剥掉，产非法 UTF-8）
 static Str* strip_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
   Str* s = as_str(vm, MSELF, "strip");
   uint32_t b = 0, e = s->len;
   if (MNARG(1) && MARG(1) != VAL_NONE) {
     Str* set = as_str(vm, MARG(1), "strip");
-    auto inset = [&](char c) {
-      for (uint32_t i = 0; i < set->len; i++)
-        if (set->data[i] == c) return true;
+    auto inset = [&](uint32_t cp) {
+      const char* q = set->data, * qe = q + set->len;
+      while (q < qe) {
+        uint32_t adv;
+        uint32_t c = uc_dec(q, qe, &adv);
+        if (c == cp) return true;
+        q += adv;
+      }
       return false;
     };
-    if (mode & 1) while (b < e && inset(s->data[b])) b++;
-    if (mode & 2) while (e > b && inset(s->data[e - 1])) e--;
+    // 左：整序列前进（uc_dec 恒 adv≥1，不挂死）；右：先回退到末码点起点
+    //（续字节逆聚，上限 4——非法序列下与正向步进同样"恒前进"）
+    if (mode & 1)
+      while (b < e) {
+        uint32_t adv;
+        uint32_t cp = uc_dec(s->data + b, s->data + e, &adv);
+        if (!inset(cp)) break;
+        b += adv;
+      }
+    if (mode & 2)
+      while (e > b) {
+        // 末码点起点：自 e-1 起逆聚续字节（k ≤ 4），首个非续字节即首字节
+        int64_t k = 1;
+        while (k < 4 && (int64_t)e - k > (int64_t)b &&
+               ((unsigned char)s->data[e - k] & 0xC0) == 0x80)
+          k++;
+        uint32_t st = e - (uint32_t)k, adv;
+        uint32_t cp = uc_dec(s->data + st, s->data + e, &adv);
+        if (!inset(cp)) break;
+        e = st;
+      }
   } else {
     auto isws = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
                                     c == '\v' || c == '\f'; };
@@ -211,7 +239,7 @@ static void split_ws(VM& vm, List* out, Str* s, int64_t maxsplit) {
     cuts++;
   }
 }
-static int64_t arg_maxsplit(VM& vm, uint32_t args_base, int nargs, int which) {
+int64_t arg_maxsplit(VM& vm, uint32_t args_base, int nargs, int which) {
   if (nargs > which) {
     int64_t m;
     if (v_as_int64(vm, ARG(which), &m)) return m;
@@ -242,8 +270,11 @@ static void rsplit_by_sep(VM& vm, List* out, Str* s, Str* sep, int64_t maxsplit)
     end = found;
     cuts++;
   }
-  gc_unpin(vm, prev);
+  // unpin 后移（2026-11-24 u32str 轮，分配失败注入+投毒扫描实锤）：回拷循环的
+  // list_push(out) 扩容可触发 emergency GC——rev 提前摘根即被收走，后续 rev->items[i]
+  // 读已释放内存（'..'.rsplit(..) 结果元素静默变 <object>）。rsplit_ws 同修
   for (int64_t i = (int64_t)rev->size - 1; i >= 0; i--) list_push(vm, out, rev->items[i]);
+  gc_unpin(vm, prev);
 }
 static void rsplit_ws(VM& vm, List* out, Str* s, int64_t maxsplit) {
   auto isws = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
@@ -265,8 +296,8 @@ static void rsplit_ws(VM& vm, List* out, Str* s, int64_t maxsplit) {
     list_push(vm, toks, v_ptrv(pyl_str_new(vm, s->data + i, (uint32_t)(en - i), false)));
     cuts++;
   }
-  gc_unpin(vm, ptok);
   for (int64_t k = (int64_t)toks->size - 1; k >= 0; k--) list_push(vm, out, toks->items[k]);
+  gc_unpin(vm, ptok);  // unpin 后移：同 rsplit_by_sep（回拷扩容窗内 toks 须存活）
 }
 static Value m_str_split(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* s = as_str(vm, MSELF, "split");
@@ -413,9 +444,9 @@ static bool sf_mem_ascii(const char* p, uint32_t n) {
     if ((unsigned char)p[i] >= 0x80) return false;
   return true;
 }
-// find 族 start/end 取参 + 切片钳位（n=主单位长度：str 码点 / bytes 字节；负值 +len）
-static void find_window_args(VM& vm, uint32_t args_base, int nargs, int64_t n,
-                             const char* who, int64_t* st, int64_t* en) {
+// find 族 start/end 取参 + 切片钳位（n=主单位长度：str 码点 / bytes 字节 / u32str 码点）
+void find_window_args(VM& vm, uint32_t args_base, int nargs, int64_t n,
+                      const char* who, int64_t* st, int64_t* en) {
   int64_t s0 = 0, e0 = n;
   if (MNARG(2)) {
     if (!v_as_int64(vm, MARG(2), &s0)) pyl_error(vm, EXC_TYPE, "%s: start must be int", who);
@@ -539,14 +570,16 @@ static Value m_str_zfill(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* s = as_str(vm, MSELF, "zfill");
   int64_t w;
   if (!v_as_int64(vm, MARG(1), &w)) pyl_error(vm, EXC_TYPE, "zfill width must be int");
-  if (w <= (int64_t)s->len || w > 4096) return v_ptrv(s);
+  // 宽度按码点（2026-11-24 u32str 轮 Part A：此前误比字节数——"中".zfill(3) 不补零）
+  uint32_t cplen = pyl_str_cplen(s);
+  if (w <= (int64_t)cplen || w > 4096) return v_ptrv(s);
   bool neg = s->len > 0 && (s->data[0] == '-' || s->data[0] == '+');
   char sign = neg ? s->data[0] : 0;
   StrBuf sb;
   sb.init();
   SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
   if (sign) sb.putc1(vm, sign);
-  for (int64_t i = 0; i < w - (int64_t)s->len; i++) sb.putc1(vm, '0');
+  for (int64_t i = 0; i < w - (int64_t)cplen; i++) sb.putc1(vm, '0');
   sb.put(vm, s->data + (neg ? 1 : 0), s->len - (neg ? 1 : 0));
   return v_ptrv(sb.finish(vm, false));
 }
@@ -555,28 +588,43 @@ static Value just_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
   Str* s = as_str(vm, MSELF, "ljust");
   int64_t w;
   if (!v_as_int64(vm, MARG(1), &w)) pyl_error(vm, EXC_TYPE, "width must be int");
-  char fill = ' ';
+  // 填充符：恰 1 码点（1-4 字节整序列复制；2026-11-24 u32str 轮 Part A：此前只取
+  // 首字节——'x'.ljust(5, '中') 补出 4 个孤立 0xE4，且多字符填充符不报错）。实参转换
+  // 期的校验先于宽度判断（CPython convert_uc4 同序：width ≤ len 时非法填充符照抛）
+  const char* fillp = " ";
+  uint32_t filln = 1;
   if (MNARG(2)) {
     Str* f = as_str(vm, MARG(2), "ljust");
-    if (f->len >= 1) fill = f->data[0];
+    if (pyl_str_cplen(f) != 1)
+      pyl_error(vm, EXC_TYPE, "The fill character must be exactly one character long");
+    fillp = f->data;
+    filln = f->len;
   }
   (void)nargs;
-  if (w <= (int64_t)s->len || w > 4096) return v_ptrv(s);
+  uint32_t cplen = pyl_str_cplen(s);  // 宽度按码点（同 zfill：此前误比字节数）
+  if (w <= (int64_t)cplen || w > 4096) return v_ptrv(s);
   StrBuf sb;
   sb.init();
   SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
-  int64_t pad = w - (int64_t)s->len;
+  int64_t pad = w - (int64_t)cplen;
+  auto putfill = [&](int64_t n) {
+    for (int64_t i = 0; i < n; i++) sb.put(vm, fillp, filln);
+  };
   if (mode == 0) {
     sb.put(vm, s->data, s->len);
-    for (int64_t i = 0; i < pad; i++) sb.putc1(vm, fill);
+    putfill(pad);
   } else if (mode == 1) {
-    for (int64_t i = 0; i < pad; i++) sb.putc1(vm, fill);
+    putfill(pad);
     sb.put(vm, s->data, s->len);
   } else {
-    int64_t left = pad / 2;  // 奇数补位右多一（CPython 一致）
-    for (int64_t i = 0; i < left; i++) sb.putc1(vm, fill);
+    // 左补位 = pad/2 + (pad & width & 1)：CPython unicode_center 同式——奇数余量的
+    // 落侧随 width 奇偶（'ab'.center(5) → '**ab*'；'abc'.center(6) → '*abc**'）。
+    // 此前恒 pad/2（右多一），与 CPython 不符。🔴 format 的 ^ 对齐在 CPython 是另一条
+    // 规则（恒 pad/2，strconv.cpp）——同名"居中"两处规则不同，勿统一
+    int64_t left = pad / 2 + (pad & w & 1);
+    putfill(left);
     sb.put(vm, s->data, s->len);
-    for (int64_t i = 0; i < pad - left; i++) sb.putc1(vm, fill);
+    putfill(pad - left);
   }
   return v_ptrv(sb.finish(vm, false));
 }
@@ -822,8 +870,9 @@ static Value m_str_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return pyl_int(vm, cnt);
 }
-static Value m_str_format(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
-  Str* s = as_str(vm, MSELF, "format");
+// str.format 核心（2026-11-24 u32str 轮自 m_str_format 拆出：u32str.format 经 to_str 复用
+// 同一简化语法——{}/{0}/{name}/{:.spec}；不支持 {0.attr} 与 !r）。ARG(0)=self，实参自 1 起
+Str* str_format_impl(VM& vm, Str* s, uint32_t args_base, int nargs, Dict* kw) {
   StrBuf sb;
   sb.init();
   SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
@@ -858,8 +907,16 @@ static Value m_str_format(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
             pyl_error(vm, EXC_KEY, "'%s'", key.c_str());
         }
       }
-      Str* sv = format_value(vm, v, pyl_str_new(vm, spec.data(), (uint32_t)spec.size(), false));
-      sb.put(vm, sv->data, sv->len);
+        // 说明串与格式化产物跨 format_value 内部分配 / put 扩容窗挂根（2026-11-24 u32str 轮
+        // 拆分本函数时顺手补齐：说明串仅 C 局部持有——驻留表非 GC 根；format_value 可经
+        // __format__ 钩子返 fresh 无根 Str，其 need→realloc emergency 窗会收走它们）
+        Str* spec_s = pyl_str_new(vm, spec.data(), (uint32_t)spec.size(), false);
+        uint32_t pspec = gc_pin(vm, v_ptrv(spec_s));
+        Str* sv = format_value(vm, v, spec_s);
+        uint32_t psv = gc_pin(vm, v_ptrv(sv));
+        sb.put(vm, sv->data, sv->len);
+        gc_unpin(vm, psv);
+        gc_unpin(vm, pspec);
       i = j + 1;
       continue;
     }
@@ -867,7 +924,10 @@ static Value m_str_format(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     sb.putc1(vm, s->data[i]);
     i++;
   }
-  return v_ptrv(sb.finish(vm, false));
+  return sb.finish(vm, false);
+}
+static Value m_str_format(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  return v_ptrv(str_format_impl(vm, as_str(vm, MSELF, "format"), args_base, nargs, kw));
 }
 
 // ---------------- list ----------------
@@ -979,13 +1039,18 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   // frame、逐个 gc_pin 不留句柄，unpin_frame 一次清 [pf, top)——setjmp 异常
   // 路径的手工摘除簿记整体退役（两路出口统一退水位）
   uint32_t pf = gc_pin_frame(vm);
+  // 建即钉（2026-11-24 u32str 轮，分配失败注入+投毒扫描实锤，基线二进制同现）：此前
+  // 四个缓冲**先全部建完再挂根**——第 2–4 次 pyl_new_list 的 emergency GC 会把前面的
+  // fresh 缓冲收走（尸体随即被钉住并继续写入，或被重试分配复用成同一块内存）：sorted()
+  // 的归并结果错序且具随机性（不投毒时旧值仍在 → 被掩盖）。trav_check R5 不报——
+  // pyl_new_list 之间没有脚本重入调用，但 gc_alloc 的 emergency 窗同样是 GC 点
   List* snap = pyl_new_list(vm);
-  List* keys_l = pyl_new_list(vm);
-  List* ti = pyl_new_list(vm);
-  List* tk = pyl_new_list(vm);
   gc_pin(vm, v_ptrv(snap));
+  List* keys_l = pyl_new_list(vm);
   gc_pin(vm, v_ptrv(keys_l));
+  List* ti = pyl_new_list(vm);
   gc_pin(vm, v_ptrv(ti));
+  List* tk = pyl_new_list(vm);
   gc_pin(vm, v_ptrv(tk));
   for (uint32_t i = 0; i < sz; i++) {  // 占位即根：槽位全程 GC 可见，写值零屏障（List 恒 NEW）
     list_push(vm, snap, VAL_NONE);
@@ -1753,8 +1818,8 @@ static Value m_file_truncate(VM& vm, uint32_t args_base, int nargs, Dict*) {
 // ---------------- bytes / bytearray（v0.10；v0.11 encode/decode 多编码化）----------------
 // encode/decode 公共取参：encoding/errors 位置 + kw 双通道（v0.11 多编码；
 // 修掉旧版 check_utf8_kw 只认 kw、位置参数被静默忽略的坑）
-static void codec_args(VM& vm, uint32_t args_base, int nargs, Dict* kw,
-                       Str* self_name, Str** enc, Str** errs) {
+void codec_args(VM& vm, uint32_t args_base, int nargs, Dict* kw,
+                Str* self_name, Str** enc, Str** errs) {
   *enc = pyl_str_c(vm, "utf-8");
   *errs = pyl_str_c(vm, "strict");
   Value v;
@@ -2069,6 +2134,9 @@ void rt_register_methods(VM& vm) {
   reg_method(vm, PK_FILE, "seekable", m_file_seekable);
   reg_method(vm, PK_FILE, "isatty", m_file_isatty);
   reg_method(vm, PK_FILE, "truncate", m_file_truncate);
+
+  // u32str 方法表（2026-11-24 u32str 轮；方法体在 runtime/u32str_methods.cpp）
+  rt_register_u32str_methods(vm);
 }
 
 }  // namespace pyl

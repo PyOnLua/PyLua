@@ -119,16 +119,23 @@ Str* format_value(VM& vm, Value v, Str* spec) {
       return (Str*)v_ptr(r);
     }
   }
-  char fill = ' ';
+  // 填充符：缺省空格；显式 = 对齐符前的 1 个码点（1-4 字节整序列复制。2026-11-24 u32str
+  // 轮 Part A：此前 fill 只取首字节——spec 里的非 ASCII 填充符落进 type 位报非法说明符）
+  const char* fillp = " ";
+  uint32_t filln = 1;
   char align = 0;
   int width = 0, prec = -1;
   char type = 0;
   const char* sp = spec->data;
   uint32_t n = spec->len, i = 0;
-  if (n >= 2 && (sp[1] == '<' || sp[1] == '>' || sp[1] == '^')) {
-    fill = sp[0]; align = sp[1]; i = 2;
-  } else if (n >= 1 && (sp[0] == '<' || sp[0] == '>' || sp[0] == '^')) {
+  if (n >= 1 && (sp[0] == '<' || sp[0] == '>' || sp[0] == '^')) {
     align = sp[0]; i = 1;
+  } else if (n >= 2) {
+    uint32_t fadv;
+    pyl_utf8_get((const uint8_t*)sp, n, &fadv);  // 首码点字节数（容错：非法→1）
+    if (fadv < n && (sp[fadv] == '<' || sp[fadv] == '>' || sp[fadv] == '^')) {
+      fillp = sp; filln = fadv; align = sp[fadv]; i = fadv + 1;
+    }
   }
   int64_t w = 0;
   while (i < n && sp[i] >= '0' && sp[i] <= '9') { w = w * 10 + (sp[i] - '0'); i++; }
@@ -151,7 +158,12 @@ Str* format_value(VM& vm, Value v, Str* spec) {
     case 's': {
       if (prec >= 0 && !is_int && !v_is_double(v) && v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
         Str* s = (Str*)v_ptr(v);
-        body = pyl_str_new(vm, s->data, prec < (int)s->len ? (uint32_t)prec : s->len, false);
+        // 精度按码点截断（2026-11-24 u32str 轮 Part A：此前按字节——'{:.2}'.format('中文字')
+        // 截出半字符产非法 UTF-8）。s 即实参本身（栈根存活）：截断分配窗无悬垂
+        uint32_t cpn = pyl_str_cplen(s);
+        body = (uint32_t)prec < cpn
+                   ? pyl_str_new(vm, s->data, pyl_str_cp_to_byte(s, (uint32_t)prec), false)
+                   : s;
       } else {
         body = pyl_strvalue(vm, v);
       }
@@ -208,24 +220,35 @@ Str* format_value(VM& vm, Value v, Str* spec) {
       pyl_error(vm, EXC_VALUE, "Invalid format specifier '%c'", type);
   }
 
-  if (width <= (int)body->len) return body;
+  // 宽度按码点（2026-11-24 u32str 轮 Part A：此前比字节数——'{:5}'.format('中文') 不补位；
+  // 数值 body 为纯 ASCII，码点数即字节数，走快路径零解码）。width==0 直接返回（无宽度
+  // 说明符的常见形态不付计数成本）
+  if (width <= 0) return body;
+  uint32_t cpn = pyl_str_cplen(body);
+  if (width <= (int64_t)cpn) return body;
   uint32_t pb = gc_pin(vm, v_ptrv(body));  // 产物跨填充扩容窗（2026-11-23，repr.cpp 同型）
   StrBuf sb;
   sb.init();
   pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
-  uint32_t pad = (uint32_t)width - body->len;
+  uint32_t pad = (uint32_t)width - cpn;
   bool right = is_int || v_is_double(v);
+  auto putfill = [&](uint32_t cnt) {
+    for (uint32_t q = 0; q < cnt; q++) sb.put(vm, fillp, filln);
+  };
   if (align == '>' || (align == 0 && right)) {
-    for (uint32_t q = 0; q < pad; q++) sb.putc1(vm, fill);
+    putfill(pad);
     sb.put(vm, body->data, body->len);
   } else if (align == '^') {
+    // 左补位 = pad/2（奇数余量右多一）——CPython format 的 ^ 对齐即此。🔴 与 str.center
+    // 不是同一条规则（center 为 pad/2 + (pad & width & 1)：'ab'.center(5,'*')='**ab*'，
+    // 而 '{:^5}'.format('ab')=' ab  '）——两者勿"统一"（2026-11-24 对拍实证）
     uint32_t left = pad / 2;
-    for (uint32_t q = 0; q < left; q++) sb.putc1(vm, fill);
+    putfill(left);
     sb.put(vm, body->data, body->len);
-    for (uint32_t q = 0; q < pad - left; q++) sb.putc1(vm, fill);
+    putfill(pad - left);
   } else {  // '<' 或默认左对齐
     sb.put(vm, body->data, body->len);
-    for (uint32_t q = 0; q < pad; q++) sb.putc1(vm, fill);
+    putfill(pad);
   }
   Str* _sb_r = sb.finish(vm, false);
   pyl_sb_unregister(vm, &sb);
@@ -293,11 +316,21 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
       if (!next_arg(&av))
         pyl_error(vm, EXC_TYPE, "not enough arguments for format string");
       Str* s = type == 's' ? pyl_strvalue(vm, av) : pyl_repr(vm, av);
-      if (prec >= 0 && (uint32_t)prec < s->len) s = pyl_str_new(vm, s->data, (uint32_t)prec, false);
-      // 产物跨填充扩容窗（2026-11-23，同函数 bigint 路径 pin2 同型补齐）
+      // 产物跨截断分配/填充扩容窗挂根（2026-11-23，同函数 bigint 路径 pin2 同型补齐；
+      // strvalue/repr 可返 fresh 无根 Str——截断分配点同样读它）
       uint32_t ps = gc_pin(vm, v_ptrv(s));
+      // 精度与宽度按码点（2026-11-24 u32str 轮 Part A：此前按字节——'%.2s' % '中文字'
+      // 截出半字符、'%5s' % '中文' 不补位）。无精度无宽度时不付计数成本
+      uint32_t cpn = s->len;
+      if (prec >= 0 || width > 0) cpn = pyl_str_cplen(s);
+      if (prec >= 0 && (uint32_t)prec < cpn) {
+        Str* t = pyl_str_new(vm, s->data, pyl_str_cp_to_byte(s, (uint32_t)prec), false);
+        vm.co->stack[ps] = v_ptrv(t);  // 换值不换槽：截断产物顶替入根
+        s = t;
+        cpn = (uint32_t)prec;
+      }
       // 宽度填充（无 0 填充语义差异：字符串左侧 0 填充仅当 zero 且 !left，Python 同）
-      int64_t pad = width - (int64_t)s->len;
+      int64_t pad = width - (int64_t)cpn;
       if (pad > 0) {
         if (left) { sb.put(vm, s->data, s->len); for (int64_t q = 0; q < pad; q++) sb.putc1(vm, ' '); }
         else { char fill = zero ? '0' : ' '; for (int64_t q = 0; q < pad; q++) sb.putc1(vm, fill);
@@ -312,7 +345,12 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
       if (!next_arg(&av))
         pyl_error(vm, EXC_TYPE, "not enough arguments for format string");
       if (v_is_ptr(av) && v_ptr(av)->tt == T_STR && ((Str*)v_ptr(av))->len >= 1) {
-        sb.putc1(vm, ((Str*)v_ptr(av))->data[0]);
+        // 恰 1 码点的 str：整序列输出（2026-11-24 u32str 轮 Part A：此前取首字节——
+        // '%c' % '中' 截出半字符；多字符 str CPython 抛 TypeError，此前静默取首字符）
+        Str* cs = (Str*)v_ptr(av);
+        if (pyl_str_cplen(cs) != 1)
+          pyl_error(vm, EXC_TYPE, "%%c requires int or single-char str");
+        sb.put(vm, cs->data, cs->len);
       } else {
         int64_t cp;
         if (!v_as_int64(vm, av, &cp) || cp < 0 || cp > 0x10FFFF)

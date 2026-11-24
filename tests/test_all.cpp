@@ -380,6 +380,79 @@ static void test_threads_spawn() {
   remove("_thtest_mod.pyl");
 }
 
+// u32str（2026-11-24 u32str 轮）：C 层锁死跨类型不变式——同文本 u32str 与 str 的 hash
+// 必须相等（dict 键/set 元素互通的根基；参照串由本测自带的独立 UTF-8 编码器产出，
+// 不依赖被测的 pyl_u32str_to_str——它只是把 hash 抄过去，不能自证）；再在 stress+poison
+// 下跑方法级脚本（split/partition/join/replace 的构造窗）
+static void test_u32str() {
+  {
+    VM* vm = vm_create();
+    vm->gc.freeze++;
+    const uint32_t cps[5] = {'a', 0x4E2D, 0x1F600, 'b', 'c'};
+    char utf8[16];
+    uint32_t n = 0;
+    for (uint32_t cp : cps) {  // 独立 UTF-8 编码器（参照串：a中😀bc = 10 字节 5 码点）
+      if (cp < 0x80) utf8[n++] = (char)cp;
+      else if (cp < 0x800) {
+        utf8[n++] = (char)(0xC0 | (cp >> 6)); utf8[n++] = (char)(0x80 | (cp & 0x3F));
+      } else if (cp < 0x10000) {
+        utf8[n++] = (char)(0xE0 | (cp >> 12)); utf8[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        utf8[n++] = (char)(0x80 | (cp & 0x3F));
+      } else {
+        utf8[n++] = (char)(0xF0 | (cp >> 18)); utf8[n++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        utf8[n++] = (char)(0x80 | ((cp >> 6) & 0x3F)); utf8[n++] = (char)(0x80 | (cp & 0x3F));
+      }
+    }
+    CHECK(n == 10);
+    Str* s = pyl_str_new(*vm, utf8, n, false);
+    U32Str* u = pyl_new_u32str(*vm, cps, 5);
+    CHECK(u->len == 5);                        // len = 码点数
+    CHECK(u->hash == s->hash);                 // 同文本 hash 相等
+    CHECK(memcmp(u->data, cps, 5 * 4) == 0);
+    U32Str* u2 = pyl_u32str_from_str(*vm, s);  // str → u32str
+    CHECK(u2->len == 5 && u2->hash == s->hash && u32str_cmp(u, u2) == 0);
+    Str* back = pyl_u32str_to_str(*vm, u);     // u32str → str（NUL 终止 + hash 同值）
+    CHECK(back->len == n && memcmp(back->data, utf8, n) == 0 && back->data[n] == 0 &&
+          back->hash == s->hash);
+    CHECK(u32str_eq_str(u, s) && u32str_cmp_str(u, s) == 0);
+    U32Str* ux = pyl_u32str_concat(*vm, u, pyl_new_u32str(*vm, cps, 1));
+    CHECK(ux->len == 6 && u32str_cmp(ux, u) > 0 && u32str_cmp_str(ux, s) > 0);
+    CHECK(pyl_u32str_repeat(*vm, u, 3)->len == 15 && pyl_u32str_repeat(*vm, u, 0)->len == 0);
+    U32Str* sl = pyl_u32str_slice(*vm, u, 4, 1, -1);  // u[4:1:-1] = c b 😀
+    CHECK(sl->len == 3 && sl->data[0] == 'c' && sl->data[1] == 'b' && sl->data[2] == 0x1F600);
+    const uint32_t ca[2] = {'c', 'a'};       // 逆序：不在串内（c 是末字符）
+    CHECK(u32str_contains(u, cps + 1, 2) && !u32str_contains(u, ca, 2));  // "中😀" in u
+    U32Str* mid = pyl_u32str_slice(*vm, u, 1, 3, 1);   // u[1:3] = 中😀
+    CHECK(mid->len == 2 && u32str_in_str(s, mid) && u32str_contains_strneedle(*vm, u, s));
+    // 值语义：经 Value 层咽喉点（dict 键互通所走的同一条路）
+    Value uv = v_ptrv(u);
+    CHECK(v_is_u32str(uv) && pyl_prim_kind(*vm, uv) == PK_U32STR);
+    CHECK(pyl_hash(*vm, uv) == pyl_hash(*vm, v_ptrv(s)));
+    CHECK(pyl_eq(*vm, uv, v_ptrv(s)) && pyl_eq(*vm, v_ptrv(s), uv));
+    CHECK(pyl_len(*vm, uv) == 5 && pyl_truthy(*vm, uv) && !pyl_truthy(*vm, v_ptrv(pyl_new_u32str(*vm, nullptr, 0))));
+    vm->gc.freeze--;
+    vm_destroy(vm);
+  }
+  {
+    VM* vm = vm_create();
+    vm->gc.stress = 1;   // 构造窗显影位：stress + poison（单跑 stress 会骗绿）
+    vm->gc.poison = 1;
+    const char* src =
+        "u = u32str('a\\u4e2d\\U0001F600bc') * 40\n"
+        "acc = 0\n"
+        "for i in range(60):\n"
+        "    acc += len(u.split('a')) + len(u.partition('\\u4e2d')[2]) + len(u.rsplit('c', 3))\n"
+        "    acc += len(u.replace('bc', 'x')) + ord(str(u[i])) + len(u[i:i + 7] + 'q')\n"
+        "    acc += len(u32str('-').join([u[:5], 'k', u[-3:]]))\n"
+        "assert acc > 0\n"
+        "assert u == 'a\\u4e2d\\U0001F600bc' * 40\n"
+        "print('u32str-ok')\n";
+    int rc = pyl_run_source(*vm, src, (uint32_t)strlen(src), "<u32test>");
+    CHECK(rc == 0);
+    vm_destroy(vm);
+  }
+}
+
 // GC 注册表（v0.11 ③档）：全部 TypeTag 的 traverse/free 双槽显式注册——漏注册
 // 在 GC 分派点 abort（新类型忘注册 = 即时红灯），此处锁死注册表完整性
 static void test_gc_registry() {
@@ -452,6 +525,7 @@ int main(int argc, char** argv) {
     {"kara", test_bigint_karatsuba},
     {"threads", test_threads_spawn},
     {"gc_registry", test_gc_registry},
+    {"u32str", test_u32str},
     {"embed_roots", test_embed_roots},
     {"add_path", test_add_path},
   };

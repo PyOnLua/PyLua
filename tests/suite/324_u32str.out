@@ -1,0 +1,59 @@
+a中😀bc 5 'a中😀bc' 0 '' '12345' '1.5'
+'中' 'a中😀bc' '中😀'
+'a中😀bc' 'a中😀bc' 'a中😀bc'
+"b'ab'" 'a中😀bc' '[1, 2]'
+a 中 😀 b c c a '中😀' 'cb😀中a' 'a😀c' 'bc'
+'' '' 'a' 4 4 3 ''
+['a', '中', '😀', 'b', 'c'] [97, 20013, 128512, 98, 99] a 😀
+IndexError IndexError TypeError TypeError TypeError
+True True True True True True True
+True True True False True
+1 2 {'中': 3} 1 True
+True True True True 1 1
+{'a中😀bc': 2} True
+True True True True True True True True True True
+['a', 'a中😀bc', 'b', 'c', '中'] True True True True
+TypeError no-error True True
+True True True True True True False True True True False
+TypeError TypeError
+a中😀bcXY Pa中😀bc a中😀bcZ a中😀bca中😀bc ababab '' '' 'a中😀bc'
+k-7 中-😀 a中😀bc|'a中😀bc' [a中😀bc] a中😀bc |  a中😀bc|
+[a中😀bc] a中😀bca中😀bc    a中😀bc| a中😀bc   |   ab   | 中文   
+1:b 中-😀 x   | {}
+TypeError TypeError TypeError TypeError TypeError True
+A中😀BC a中😀bc A中😀Bc A中😀bc 'HELLO world'
+strasse SS 'Abc Ss' σ
+['a', 'b', 'cd'] ['a', 'b', '', 'cd', '', ''] ['a b  cd ', ''] ['a', 'b']
+['a', 'b', 'c'] ['a\n', 'b\r\n', 'c\n'] [] ['']
+a-b-中 '' 'a-中-😀-b-c' 'x-x-x-x-x-x-x-x-x-x-' 599
+1 7 2 0 2 5 3 10 0 9
+3 4 3 -1 0 6 2 -1 TypeError
+ValueError ValueError no-error
+XXX XYabcabc acacac 中中中 abQbQbc abcabcabc TypeError
+True True True False True True True True TypeError
+('ab', 'cab', 'cabc') ('abcab', 'ca', 'bc') ('abcabcabc', '', '') ('', '', 'abcabcabc') ValueError
+example.com name www.x abc ''
+'000042' '00中' '-00中' '42' 'ab   ' '...ab' '**ab*' '  中文 ' '😀😀😀ab😀😀'
+TypeError TypeError TypeError TypeError TypeError
+True True True True True True True
+False False False False False False False
+'a b' 'a b  ' '  a b' 'hi' '二甲' 'a' '中' '中' '中a'
+TypeError TypeError ValueError
+0 100 Q 101 True True True True True
+610000002d4e000000f601006200000063000000 0000006100004e2d0001f6000000006200000063 61e4b8adf09f98806263 61e4b8adf09f98806263 b'\xd6\xd0' b'ab' UnicodeEncodeError LookupError
+u32str u32str u32str u32str u32str
+u32str u32str u32str u32str u32str u32str u32str
+u32str u32str bytes u32str u32str
+False True True False False True True True
+TypeError '' 'k-7'
+['a', 'b  cd'] [' a', 'b'] '1a中😀bc2' 'abcabcabc' False
+no-error ['a', 'b'] ['a', 'b', 'c']
+TypeError TypeError TypeError TypeError TypeError TypeError TypeError TypeError
+42 20013 中 TypeError TypeError TypeError UnicodeDecodeError
+TypeError True
+u32str True dict True u32str u32str ['q'] u32str
+True 'U2:ab' 'U10:a中😀bc' 'ds1:ss10:a中😀bcs1:uU2:xye'
+37 ['capitalize', 'center', 'count', 'encode', 'endswith', 'find', 'format', 'index', 'isalnum', 'isalpha', 'isdigit', 'islower', 'isspace', 'istitle', 'isupper', 'join', 'ljust', 'lower', 'lstrip', 'partition', 'removeprefix', 'removesuffix', 'replace', 'rfind', 'rindex', 'rjust', 'rpartition', 'rsplit', 'rstrip', 'split', 'splitlines', 'startswith', 'strip', 'swapcase', 'title', 'upper', 'zfill']
+True set() set()
+True True U.find(sub[, start[, end]]) -> int
+300 (4, '0-中0-中', '0-中0-中', 9, '😀😀😀', 'a0-中0-中0-中b') (4, '299-中299-中', '299-中299-中299-中', 15, '😀😀😀', 'a299-中299-中299-中b') 300

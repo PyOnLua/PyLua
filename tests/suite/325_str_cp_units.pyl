@@ -1,0 +1,65 @@
+# 325: str 填充/strip/格式化改码点单位（2026-11-24 u32str 轮 Part A；行为变更）
+# zfill/ljust/rjust/center 宽度、strip(chars)、format 宽度/精度/非 ASCII 填充符、
+# %s/%r 宽度精度、%c——此前按 UTF-8 字节度量，多字节文本算错。期望输出由 CPython 3.12
+# 生成：python -X utf8 325_str_cp_units.pyl > 325_str_cp_units.out
+Z = '\u4e2d'            # U+4E00：1 码点 3 字节
+W = '\u6587'            # U+6587
+E = '\U0001F600'        # 补充平面：1 码点 4 字节
+zw = Z + W              # 中文：2 码点 6 字节
+
+# zfill：宽度按码点
+print(repr(Z.zfill(3)), repr(Z.zfill(0)), repr(Z.zfill(1)), repr(E.zfill(3)))
+print(repr(('+' + Z).zfill(4)), repr(('-' + Z).zfill(5)), repr(('-' + Z).zfill(2)))
+print(repr('abc'.zfill(5)), repr(''.zfill(3)), repr(zw.zfill(4)))
+
+# ljust / rjust / center：宽度按码点
+print(repr(zw.ljust(5)), repr(zw.ljust(6)), repr(zw.ljust(2)), repr(zw.rjust(5)))
+print(repr(zw.center(5)), repr(zw.center(6)), repr(zw.center(7)), repr(zw.center(8)))
+print(repr(zw.ljust(5, E)), repr(zw.rjust(5, '*')), repr(zw.center(7, '.')))
+print(repr(E.center(3, Z)), repr(Z.rjust(4, E)))
+
+# center 左补位规则（CPython：left = marg/2 + (marg & width & 1)）
+print(repr('ab'.center(5, '*')), repr('ab'.center(7, '*')), repr('abc'.center(6)), repr('x'.center(4)))
+print(repr('ab'.center(2)), repr('ab'.center(0)))
+
+# 填充符须恰好 1 码点（实参转换期校验——先于宽度判断）
+for bad in ('', 'ab', zw):
+    for name in ('ljust', 'rjust', 'center'):
+        try:
+            getattr('x', name)(5, bad)
+            print(name, 'BAD no error')
+        except TypeError:
+            print(name, 'TypeError')
+for name in ('ljust', 'rjust', 'center'):
+    try:
+        getattr('x', name)(0, 'ab')
+        print(name, 'width0 BAD no error')
+    except TypeError:
+        print(name, 'width0 TypeError')
+
+# strip 族：chars 按码点成员匹配
+s = Z + 'a' + Z
+print(repr('\u4e8c\u7532'.strip('\u4e01')), repr(s.strip(Z)), repr(s.lstrip(Z)), repr(s.rstrip(Z)))
+print(repr(('x' + Z + 'y').strip('xy')), repr(('  ' + Z + '  ').strip()), repr(Z.strip('')))
+print(repr((E + 'ab' + E).strip(E)), repr('abc'.strip('cb')), repr(zw.strip(W + Z)))
+print(repr(Z.strip(Z + E)), repr(('ab' + E).rstrip(E + 'b')), repr(zw.lstrip(W)))
+
+# format：宽度/精度按码点、非 ASCII 填充符、^ 对齐同 center 规则
+print(repr('{:5}'.format(zw)), repr('{:<5}'.format(zw)), repr('{:>5}'.format(zw)), repr('{:^5}'.format(zw)))
+print(repr('{:.2}'.format(Z + W + '\u5b57')), repr('{:.1}'.format(zw)), repr('{:.0}'.format(zw)), repr('{:.9}'.format(zw)))
+print(repr('{:.2}'.format(E + zw)), repr('{:.10}'.format(E)), repr('{:3.1}'.format(zw)), repr('{:>4.1}|'.format(zw)))
+print(repr('{:\u4e2d^6}'.format('ab')), repr('{:\u4e2d<5}'.format('ab')), repr('{:\u4e2d>5}'.format('ab')))
+print(repr('{:^5}'.format(E)), repr('{:\U0001F600^7}'.format(zw)), repr('{:^4}'.format('ab')), repr('{:^5}'.format('ab')))
+print(repr(f"[{zw:>5}]"), repr(f"[{zw:.^7}]"))
+
+# %s / %r：宽度与精度按码点
+print(repr('%5s' % zw), repr('%-5s|' % zw), repr('%.2s' % (Z + W + '\u5b57')), repr('%.1s' % (E + zw)))
+print(repr('%.3r' % (Z + W + '\u5b57')), repr('%7r' % zw), repr('%-8s|' % zw), repr('%.1r' % zw))
+
+# %c：恰 1 码点的 str 整序列输出
+print(repr('%c' % Z), repr('%c' % E), repr('%c' % 65), repr('%c%c' % (Z, 66)))
+for bad in ('ab', zw, ''):
+    try:
+        print(repr('%c' % bad))
+    except TypeError:
+        print('TypeError')

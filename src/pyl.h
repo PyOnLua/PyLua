@@ -153,6 +153,8 @@ enum TypeTag : uint8_t {
               // libmpdec，embed-kit 头件零依赖；GC 回收经 dec_free_mpd→mpd_del）
   T_DECCTX,   // decimal Context：mpd 上下文参数（标量直存）+ flags/traps 集合视图 +
               // capitals + with 语句 saved 槽（trav 标记三个脚本引用）
+  T_U32STR,   // UTF-32 码点串 u32str（2026-11-24 u32str 轮，尾部追加）：内联 uint32 柔性
+              // 数组；无子引用/无裸资源（trav/free 共享 no-op）
   T_COUNT
 };
 
@@ -275,6 +277,12 @@ struct Decimal { GCObject h; void* d; };
 struct DecCtx { GCObject h; int64_t prec, emax, emin;
                 Dict* flags; Dict* traps; Value saved;
                 uint8_t round; uint8_t clamp; uint8_t capitals; };
+// u32str（2026-11-24 u32str 轮）：UTF-32 码点存储的不可变字符串——data[i] 即第 i 个
+// 码点（len = 码点数；len/索引 O(1)、切片 O(结果)）。与 str **文本等价**：同文本 ==
+// 成立、hash 相等（hash = 同文本 UTF-8 字节的 FNV-1a，构造时按码点流出、不存 UTF-8
+// → dict 键/set 元素互通）；不驻留（u32str('a') is u32str('a') 为 False）。
+// "str 内部恒 UTF-8"不变式不变（语言规范 §2）——本类型是并立的独立类型
+struct U32Str { GCObject h; uint32_t hash; uint32_t len; uint32_t data[]; };
 
 // 基础类型种类（type(x) / 方法表 / isinstance）
 enum PrimKind : uint8_t {
@@ -285,6 +293,7 @@ enum PrimKind : uint8_t {
   PK_CHANNEL, PK_THREAD,   // threads 模块（v0.10，尾部追加）
   PK_PLUGIN,               // 二进制扩展对象（loadlib，v0.12，尾部追加）
   PK_DECIMAL, PK_DECCTX,   // decimal（v0.15，尾部追加；方法表挂 __decimal 模块轮注册）
+  PK_U32STR,               // u32str（2026-11-24 u32str 轮，尾部追加；方法表 u32str_methods.cpp）
   PK_MAX
 };
 
@@ -548,6 +557,48 @@ Str*  pyl_str_raw(VM& vm, const char* p, uint32_t n);  // 运行期临时串：�
 void  strtab_remove(VM& vm, Str* s);          // GC sweep 时摘除驻留串
 inline Str* pyl_str_c(VM& vm, const char* s) { return pyl_str_new(vm, s, (uint32_t)strlen(s), true); }
 Str*  pyl_str_fmt(VM& vm, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+// 码点计数 / 码点下标→字节偏移（2026-11-24 u32str 轮 Part A：str 填充/strip/格式化由
+// 字节单位改码点单位的公共底座；string.cpp）。cplen 带 ASCII 快路径（无高位字节=
+// 零解码成本）；cp_to_byte 的 cps 须已钳位 ≤ 码点数（越界钳到串尾，防御）
+uint32_t pyl_str_cplen(Str* s);
+uint32_t pyl_str_cp_to_byte(Str* s, uint32_t cps);
+// ---------------- u32str（core/u32str.cpp；2026-11-24 u32str 轮）----------------
+// UTF-32 码点串：与 str 文本等价（同文本 == / hash 一致），str(u)·u32str(s) 互转；
+// 任一侧为 u32str 的 + 提升为 u32str。所有构造产物为定长 GC 分配（零裸 malloc）；
+// fresh 产物跨后续分配点须挂根（pyl.h 构造窗纪律——调用方责任）
+inline bool v_is_u32str(Value v) { return v_is_ptr(v) && v_ptr(v)->tt == T_U32STR; }
+U32Str* pyl_new_u32str(VM& vm, const uint32_t* cps, uint32_t n);       // 码点数组 → u32str（n=0 时 cps 可空）
+// 两段式构造（方法体"先定长分配后填充"用；两步之间不得有分配/重入点——分配即无根对象，
+// len/hash 先清零：半建窗内任何读取见空串）。总量门：n > 2^28 → OverflowError
+U32Str* pyl_u32str_alloc(VM& vm, uint64_t n);                          // 分配（data 未填）
+void    pyl_u32str_finalize(U32Str* u, uint32_t n);                    // 收尾：len=n + hash（UTF-8 字节 FNV）
+U32Str* pyl_u32str_from_str(VM& vm, Str* s);                            // str → u32str（容错解码，同 len(s)/s[i] 口径）
+Str*    pyl_u32str_to_str(VM& vm, U32Str* u);                           // u32str → str（新建非驻留 Str；hash 同值）
+U32Str* pyl_u32str_concat(VM& vm, U32Str* a, U32Str* b);                // u + u
+U32Str* pyl_u32str_concat_mix(VM& vm, Value a, Value b);                // u + s / s + u（提升）
+U32Str* pyl_u32str_repeat(VM& vm, U32Str* u, int64_t n);                // u * n（n ≤ 0 → 空）
+U32Str* pyl_u32str_slice(VM& vm, U32Str* u, int64_t lo, int64_t hi, int64_t st);  // u[lo:hi:st]（已钳位边界）
+bool    u32str_eq_str(U32Str* u, Str* s);                               // 文本等价（零分配：str 侧流式解码）
+int     u32str_cmp(U32Str* a, U32Str* b);                               // 码点序：-1/0/1
+int     u32str_cmp_str(U32Str* u, Str* s);                              // 码点序：-1/0/1
+bool    u32str_contains(U32Str* hay, const uint32_t* ne, uint32_t nn);  // 子串（针 = 码点数组）
+bool    u32str_contains_strneedle(VM& vm, U32Str* hay, Str* ne);        // "s" in u
+bool    u32str_in_str(Str* hay, U32Str* ne);                            // u in "s"（零分配）
+// str → 码点数组解码（容错，同 from_str 口径；cap 为槽位数，返回写入个数，不越界）
+uint32_t u32_decode_str(Str* s, uint32_t* out, uint32_t cap);
+constexpr uint32_t U32_STACK_CPS = 64;  // 文本实参归一的栈缓冲容量（码点）：超长 str 实参落临时对象
+Value   u32str_ctor(VM& vm, uint32_t args_base, int nargs, Dict* kw);   // u32str(...) 构造承接
+void    rt_register_u32str_methods(VM& vm);                             // 方法表（runtime/u32str_methods.cpp）
+void    reg_method(VM& vm, PrimKind k, const char* name, NativeFn fn);  // 方法表登记（methods.cpp）
+// str.format 核心（methods.cpp；u32str.format 经 to_str 复用同一语法）
+Str*    str_format_impl(VM& vm, Str* fmt, uint32_t args_base, int nargs, Dict* kw);
+// find 族 start/end 取参 + 切片钳位（n = 主单位长度）；maxsplit 取参（methods.cpp；str/u32str 共用）
+void    find_window_args(VM& vm, uint32_t args_base, int nargs, int64_t n,
+                         const char* who, int64_t* st, int64_t* en);
+int64_t arg_maxsplit(VM& vm, uint32_t args_base, int nargs, int which);
+// encode/decode 公共取参：encoding/errors 位置 + kw 双通道（methods.cpp；str/u32str/bytes 共用）
+void    codec_args(VM& vm, uint32_t args_base, int nargs, Dict* kw,
+                   Str* self_name, Str** enc, Str** errs);
 inline uint32_t str_hash(const char* p, uint32_t n) {
   uint64_t h = 1469598103934665603ull;
   for (uint32_t i = 0; i < n; i++) { h ^= (uint8_t)p[i]; h *= 1099511628211ull; }

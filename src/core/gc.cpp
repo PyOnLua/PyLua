@@ -1727,6 +1727,7 @@ static void gc_register_builtins() {
   gc_register_type(T_PLUGIN,    "plugin",    gc_trav_plugin, gc_free_plugin);   // loadlib v0.12：句柄式
   gc_register_type(T_DECIMAL,   "decimal",   gc_trav_none, gc_free_decimal);    // v0.15：系数在 mpd_t 内
   gc_register_type(T_DECCTX,    "decctx",    gc_trav_decctx, gc_free_none);     // v0.15：参数标量直存
+  gc_register_type(T_U32STR,    "u32str",    gc_trav_none, gc_free_none);      // 2026-11-24 u32str 轮：内联 uint32 柔性数组
 }
 
 static void gc_ensure_registry() {

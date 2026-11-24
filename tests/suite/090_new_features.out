@@ -21,7 +21,7 @@ frozenset() True 0
 3 -1
 rindex ValueError
 ('a', '-', 'b-c') ('a-b', '-', 'c') ('abc', '', '')
-00abc -00042 *ab** ab... ...ab
+00abc -00042 **ab* ab... ...ab
 Hello World Hello aBc
 True False True True True True False
 a+b+c bbba

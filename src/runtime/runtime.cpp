@@ -1220,8 +1220,12 @@ static Value n_sorted(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   NARGC(nargs, 1);
   List* l = pyl_new_list(vm);
   uint32_t pin = gc_pin(vm, v_ptrv(l));  // 迭代源可为生成器：跨 resume 挂根
-  Value it = pyl_getiter(vm, ARG(0)), out;
-  while (pyl_iternext(vm, it, &out)) list_push(vm, l, out);
+  // 迭代器+当前元素双根（2026-11-24 u32str 轮，分配失败注入+投毒扫描实锤）：此前 it/out
+  // 仅 C 局部——list_push 扩容的 emergency GC 会收走 fresh 迭代器，下一轮即报
+  // "'object' object is not an iterator"（sorted(iterable) 在内存不足时悬垂）。reversed 同修
+  IterGuard ig(vm, ARG(0));
+  Value out;
+  while (ig.next(&out)) list_push(vm, l, out);
   // unpin 后移（2026-11-23）：pyl_getattr 可分配（方法 Bound）、pyl_call_kw 为
   // 常规 GC 点——撤钉过早则返回悬垂 l
   Value sortm = pyl_getattr(vm, v_ptrv(l), pyl_str_c(vm, "sort"));
@@ -1233,8 +1237,9 @@ static Value n_reversed(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
   List* l = pyl_new_list(vm);
   uint32_t pin = gc_pin(vm, v_ptrv(l));
-  Value it = pyl_getiter(vm, ARG(0)), out;
-  while (pyl_iternext(vm, it, &out)) list_push(vm, l, out);
+  IterGuard ig(vm, ARG(0));  // 同 n_sorted：迭代器+当前元素双根
+  Value out;
+  while (ig.next(&out)) list_push(vm, l, out);
   gc_unpin(vm, pin);
   if (l->size > 1) {  // 空表 j=size-1 会无符号下溢
     for (uint32_t i = 0, j = l->size - 1; i < j; i++, j--) {
@@ -1985,6 +1990,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
                                                                         //（repr/报错另有钩子 type_name——type(c) 为通用名，已知 quirk 记档）
   vm->prim_types[PK_DECIMAL] = new_prim_type(*vm, "Decimal", PK_DECIMAL);      // decimal（v0.15）
   vm->prim_types[PK_DECCTX] = new_prim_type(*vm, "Context", PK_DECCTX);
+  vm->prim_types[PK_U32STR] = new_prim_type(*vm, "u32str", PK_U32STR);        // u32str（2026-11-24 u32str 轮）
   vm->frozenset_type = new_prim_type(*vm, "frozenset", PK_SET);
   // bool <: int
   vm->prim_types[PK_BOOL] = new_prim_type_with_base(*vm, "bool", PK_BOOL, vm->prim_types[PK_INT]);
@@ -2015,6 +2021,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
       {PK_INT, "int"}, {PK_FLOAT, "float"}, {PK_STR, "str"}, {PK_BOOL, "bool"},
       {PK_LIST, "list"}, {PK_DICT, "dict"}, {PK_TUPLE, "tuple"}, {PK_RANGE, "range"},
       {PK_SET, "set"}, {PK_BYTES, "bytes"}, {PK_BYTEARRAY, "bytearray"},
+      {PK_U32STR, "u32str"},  // 2026-11-24 u32str 轮
     };
     for (auto& e : PT)
       dict_set(*vm, vm->builtins, v_ptrv(pyl_str_c(*vm, e.name)), v_ptrv(vm->prim_types[e.k]));
