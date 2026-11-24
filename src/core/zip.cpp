@@ -47,7 +47,7 @@ struct ZipState {
   std::unordered_map<std::string, mz_zip_archive*> writers;  // 路径 → 写态
 };
 
-ZipState* zstate(VM& vm) {
+ZipState* zstate(VM& vm) {  // notneedpin
   if (!vm.zip_state) vm.zip_state = new ZipState();
   return (ZipState*)vm.zip_state;
 }
@@ -379,7 +379,7 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
 }
 
 // VM 销毁：读者统一 end、落魄写态 finalize（防半写归档）、释放状态
-void pyl_zip_destroy(VM& vm) {
+void pyl_zip_destroy(VM& vm) {  // notneedpin
   if (!vm.zip_state) return;
   ZipState* zs = (ZipState*)vm.zip_state;
   for (auto& kv : zs->writers) {

@@ -204,6 +204,11 @@ void rt_run_prelude(VM& vm) {
       abort();
     }
   }
+  // 预置 MemoryError 单例（2026-11-24）：分配器失败时零分配直抛（pyl_throw_oom）——
+  // 现场构造异常在硬 OOM 下再分配即败。复用 pyl_make_exc（构造窗 pin 内含）；
+  // vm.mem_err 即根（gc_mark_roots），赋值即挂根。CPython PyExc_MemoryError /
+  // Lua G(L)->memerr 同型；per-VM（类对象 per-VM）。幂等：pyl_load_stdlib 重入不再建
+  if (!v_is_ptr(vm.mem_err)) vm.mem_err = pyl_make_exc(vm, EXC_MEMORY, "out of memory");
 }
 
 // ============================================================

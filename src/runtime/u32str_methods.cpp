@@ -53,7 +53,7 @@ struct TArg {
       pyl_error(vm, EXC_TYPE, "%s: expected str or u32str, got '%s'", who, pyl_type_name(vm, v));
     }
   }
-  ~TArg() { if (tmp) gc_unpin(vm, slot); }
+  ~TArg() { if (tmp) gc_unpin(vm, slot); }  // notneedpin
   TArg(const TArg&) = delete;
   TArg& operator=(const TArg&) = delete;
 };

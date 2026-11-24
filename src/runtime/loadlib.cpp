@@ -32,7 +32,7 @@ struct ExtFn {
   void* user;
 };
 
-inline VM& as_vm(pyl_vm* v) { return *(VM*)(void*)v; }
+inline VM& as_vm(pyl_vm* v) { return *(VM*)(void*)v; }  // notneedpin
 
 // ---- trampoline：T_NATIVE.fn 壳 → 插件 pyl_cfun_t ----
 Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {

@@ -63,11 +63,11 @@ std::map<int, ChanImpl*> g_chans;
 std::map<int, ThreadImpl*> g_threads;
 int g_next_id = 1;
 
-ChanImpl* chan_find(int cid) {
+ChanImpl* chan_find(int cid) {  // notneedpin
   auto it = g_chans.find(cid);
   return it == g_chans.end() ? nullptr : it->second;
 }
-ThreadImpl* thread_find(int tid) {
+ThreadImpl* thread_find(int tid) {  // notneedpin
   auto it = g_threads.find(tid);
   return it == g_threads.end() ? nullptr : it->second;
 }

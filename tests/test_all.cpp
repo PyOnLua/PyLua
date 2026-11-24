@@ -4,6 +4,7 @@
 #include "pyl.h"
 #include "host/pylua_api.h"   // 嵌入 API（Engine hold 根表单测，v0.13）
 #include <cstdio>
+#include <cstring>
 #ifdef _WIN32
 #include <io.h>              // _write（崩溃安全标记直写 fd）
 #else
@@ -510,6 +511,269 @@ static void test_add_path() {
             "os.rmdir('_ap_test')\n");
 }
 
+// ---- 预置 MemoryError 单例（2026-11-24）：OOM 零分配直抛 ----
+// 持续失败分配器：fail=1 期间一切分配返回 NULL（释放照常）——模拟硬 OOM。注入钩子
+// PYLUA_ALLOC_FAIL_NTH 只失败一次，emergency GC 重试即成功，到不了抛出路径
+struct FailAlloc { int fail; };
+static void* fa_alloc(void* ud, void* p, size_t os, size_t ns) {
+  (void)os;
+  if (ns == 0) { free(p); return nullptr; }
+  if (((FailAlloc*)ud)->fail) return nullptr;
+  return realloc(p, ns);
+}
+
+// 单例存在、类型正确、消息固定、跨全量回收存活（常驻根）
+static void test_oom_singleton() {
+  mark("[os] enter\n");
+  VM* vm = vm_create();
+  CHECK(v_is_ptr(vm->mem_err) && v_ptr(vm->mem_err)->tt == T_INSTANCE);
+  Instance* in = (Instance*)v_ptr(vm->mem_err);
+  CHECK(in->type == vm->exc_types[EXC_MEMORY]);
+  Str* msg = pyl_strvalue(*vm, vm->mem_err);  // 跑异常类 __str__（脚本）——不得抛
+  CHECK(msg && strcmp(msg->data, "out of memory") == 0);
+  gc_full(*vm);
+  gc_full(*vm);
+  CHECK(v_is_ptr(vm->mem_err) && ((Instance*)v_ptr(vm->mem_err))->type == vm->exc_types[EXC_MEMORY]);
+  CHECK(vm->oom_size == 0);  // 尚未发生分配失败
+  vm_destroy(vm);
+  mark("[os] done\n");
+}
+
+// 硬 OOM 下脚本可捕获：分配器失败点直抛单例（捕获到的就是 vm.mem_err）；构造
+// TypeError 时再失败也落到单例（旧路径此处 gc.oom 置位后 abort）；之后 VM 仍可用
+static void test_oom_caught() {
+  mark("[oc] enter\n");
+  FailAlloc fa; fa.fail = 0;
+  VM* vm = vm_create(fa_alloc, &fa);
+  Dict* env = pyl_new_dict(*vm);  // 持久环境：跨次取函数
+  auto run = [&](const char* s) {
+    return pyl_run_source_env(*vm, s, (uint32_t)strlen(s), "<oom-test>", env);
+  };
+  CHECK(run(
+            "def f():\n"
+            "    try:\n"
+            "        return [0] * 100000\n"
+            "    except MemoryError as e:\n"
+            "        return e\n"
+            "def g():\n"
+            "    try:\n"
+            "        return 1 + 'a'\n"
+            "    except MemoryError as e:\n"
+            "        return e\n") == 0);
+  Value f = VAL_NONE, g = VAL_NONE, out;
+  CHECK(dict_get(*vm, env, v_ptrv(pyl_str_c(*vm, "f")), &f));
+  CHECK(dict_get(*vm, env, v_ptrv(pyl_str_c(*vm, "g")), &g));
+  CHECK(pyl_pcall(*vm, f, nullptr, 0, &out) == 0);  // 预热：栈容量/查找表就绪（失败窗内零预备分配）
+  CHECK(pyl_pcall(*vm, g, nullptr, 0, &out) == 1);  // 预热 + 对照：常态 TypeError 未被 MemoryError 捕获
+  fa.fail = 1;
+  int r1 = pyl_pcall(*vm, f, nullptr, 0, &out);
+  fa.fail = 0;
+  CHECK(r1 == 0);
+  CHECK(out == vm->mem_err);
+  CHECK(vm->oom_size > 0);
+  fa.fail = 1;
+  int r2 = pyl_pcall(*vm, g, nullptr, 0, &out);
+  fa.fail = 0;
+  CHECK(r2 == 0);
+  CHECK(out == vm->mem_err);
+  CHECK(vm->gc.oom == 0);  // 单例路径不经构造，防递归位不得残留
+  CHECK(run("x = 1 + 1\nassert x == 2\n") == 0);
+  vm_destroy(vm);
+  mark("[oc] done\n");
+}
+
+// StrBuf 不抛错扩容（仅 vm.tb 置位）：分配器全失败时 put 不抛、只置 failed；截断标记
+// 按"段"复位——缓冲为空即重试扩容，硬 OOM 过后不得永久截断后续 Traceback
+static void test_strbuf_nofail() {
+  mark("[sn] enter\n");
+  FailAlloc fa; fa.fail = 0;
+  VM* vm = vm_create(fa_alloc, &fa);
+  CHECK(vm->tb.nofail == 1);
+  StrBuf sb; sb.init(); sb.nofail = 1;
+  fa.fail = 1;
+  sb.put(*vm, "abc", 3);
+  CHECK(sb.failed == 1 && sb.len == 0);
+  sb.putc1(*vm, 'x');
+  CHECK(sb.len == 0);
+  fa.fail = 0;
+  sb.put(*vm, "abc", 3);  // 空缓冲=新段：复位并成功
+  CHECK(sb.failed == 0 && sb.len == 3 && sb.cap >= 3);
+  char big[400];
+  memset(big, 'y', sizeof big);
+  fa.fail = 1;
+  sb.put(*vm, big, sizeof big);  // 需扩容：失败→截断，旧内容完好
+  CHECK(sb.failed == 1 && sb.len == 3);
+  sb.put(*vm, "z", 1);  // 本段已截断：后续写入丢弃（即使容量够）
+  CHECK(sb.len == 3);
+  fa.fail = 0;
+  sb.len = 0;
+  sb.put(*vm, "q", 1);  // 新段：复位
+  CHECK(sb.failed == 0 && sb.len == 1 && sb.p[0] == 'q');
+  fa.fail = 1;
+  sb.len = 0;
+  sb.put(*vm, big, sizeof big);  // 首写即需扩容且失败：不抛（异常展开期同形态）
+  CHECK(sb.failed == 1 && sb.len == 0);
+  fa.fail = 0;
+  sb.free_buf(*vm);
+  vm_destroy(vm);
+  mark("[sn] done\n");
+}
+
+// 硬 OOM 下未捕获：展开路径零分配（vm.tb 不抛错扩容、跳过 __traceback__ 快照）、
+// 顶层打印固定文案——不 abort、不死循环，返回 1；之后的 Traceback 不被永久截断
+static void test_oom_uncaught() {
+  mark("[ou] enter\n");
+  FailAlloc fa; fa.fail = 0;
+  VM* vm = vm_create(fa_alloc, &fa);
+  Dict* env = pyl_new_dict(*vm);
+  auto run = [&](const char* s) {
+    return pyl_run_source_env(*vm, s, (uint32_t)strlen(s), "<oom-test>", env);
+  };
+  CHECK(run("def h():\n"
+            "    return [0] * 100000\n"
+            "def t():\n"
+            "    return 1 + 'a'\n") == 0);
+  Value h = VAL_NONE, t = VAL_NONE, out;
+  CHECK(dict_get(*vm, env, v_ptrv(pyl_str_c(*vm, "h")), &h));
+  CHECK(dict_get(*vm, env, v_ptrv(pyl_str_c(*vm, "t")), &t));
+  CHECK(pyl_pcall(*vm, h, nullptr, 0, &out) == 0);  // 预热
+  FILE* cap = tmpfile();  // 顶层致命打印重定向（CRT 分配，不经 VM 分配器）
+  CHECK(cap != nullptr);
+  if (!cap) { vm_destroy(vm); return; }
+  FILE* saved = vm->errout;
+  vm->errout = cap;
+  fa.fail = 1;
+  int rc = pyl_run_function(*vm, h);
+  fa.fail = 0;
+  vm->errout = saved;
+  CHECK(rc == 1);
+  CHECK(vm->err_pending == 0);
+  // 之后的常规未捕获异常：Traceback 文本完整（截断标记已按段复位）
+  vm->errout = cap;
+  long pos = ftell(cap);
+  CHECK(pyl_run_function(*vm, t) == 1);
+  vm->errout = saved;
+  CHECK(vm->tb.failed == 0);
+  char buf[8192];
+  memset(buf, 0, sizeof buf);
+  fseek(cap, pos, SEEK_SET);
+  size_t n = fread(buf, 1, sizeof buf - 1, cap);
+  CHECK(n > 0);
+  CHECK(strstr(buf, "Traceback (most recent call last)") != nullptr);
+  CHECK(strstr(buf, "line ") != nullptr);        // 帧行未被截断
+  CHECK(strstr(buf, "TypeError") != nullptr);
+  vm_destroy(vm);
+  fclose(cap);
+  mark("[ou] done\n");
+}
+
+// ---- 移除 emergency GC（2026-11-24）：GC 只在安全点发生，分配点不是 GC 点 ----
+// bigint 路径硬 OOM：抛单例后 gc.freeze 不得残留（原 bigint 十个 freeze 窗在窗内
+// 分配失败时 longjmp 跳过 freeze--，此后该 VM 的 GC 永久关闭——窗已删，此为回归锁）
+static void test_bigint_oom() {
+  mark("[bo] enter\n");
+  FailAlloc fa; fa.fail = 0;
+  VM* vm = vm_create(fa_alloc, &fa);
+  Dict* env = pyl_new_dict(*vm);
+  auto run = [&](const char* s) {
+    return pyl_run_source_env(*vm, s, (uint32_t)strlen(s), "<bigint-oom>", env);
+  };
+  CHECK(run("def big():\n"
+            "    return (1 << 3000) * (1 << 3000)\n"
+            "def shift(a, n):\n"
+            "    return (a << n) >> (n // 2)\n") == 0);
+  Value big = VAL_NONE, shift = VAL_NONE, out;
+  CHECK(dict_get(*vm, env, v_ptrv(pyl_str_c(*vm, "big")), &big));
+  CHECK(dict_get(*vm, env, v_ptrv(pyl_str_c(*vm, "shift")), &shift));
+  CHECK(pyl_pcall(*vm, big, nullptr, 0, &out) == 0);  // 预热
+  CHECK(vm->gc.freeze == 0);
+  fa.fail = 1;  // 首个分配即败
+  CHECK(pyl_pcall(*vm, big, nullptr, 0, &out) == 1);
+  CHECK(out == vm->mem_err);
+  fa.fail = 0;
+  CHECK(vm->gc.freeze == 0);  // 回归锁：原 freeze 窗泄漏形态
+  // 移位路径：实参先建好（3000 位大整数），运算中途全程分配失败
+  Value big_arg = pyl_arith(*vm, OP_SHL, v_int48(1), v_int48(3000));
+  CHECK(v_is_ptr(big_arg) && v_ptr(big_arg)->tt == T_BIGINT);
+  Value sargs[2] = {big_arg, v_int48(40)};
+  CHECK(pyl_pcall(*vm, shift, sargs, 2, &out) == 0);  // 预热
+  fa.fail = 1;
+  CHECK(pyl_pcall(*vm, shift, sargs, 2, &out) == 1);
+  CHECK(out == vm->mem_err);
+  fa.fail = 0;
+  CHECK(vm->gc.freeze == 0);
+  // 之后 GC 仍然工作（泄漏形态下 gc.collect 为 no-op）
+  uint32_t before = vm->gc.minor_count;
+  gc_full(*vm);
+  CHECK(vm->gc.minor_count == before + 1);
+  vm_destroy(vm);
+  mark("[bo] done\n");
+}
+
+// 内联缓存侧表分配失败不抛 + 哑槽不得越界（2026-11-24；动态核验首战抓出的越界写）：
+// ics_at 在侧表分配失败时返回一格哑槽。首版返回 `&scratch[pcidx]`——指令下标 ≥1 的
+// 回填越过哑槽写到 VM 结构体之后（下标 1 正好覆盖紧随其后的 mem_err）。回归锁：
+// 硬 OOM 下首次执行 pc#1 处的全局取值后，vm.mem_err 必须原样；恢复后 IC 自动恢复
+static void test_ics_scratch_oom() {
+  mark("[is] enter\n");
+  FailAlloc fa; fa.fail = 0;
+  VM* vm = vm_create(fa_alloc, &fa);
+  Dict* env = pyl_new_dict(*vm);
+  uint32_t p_env = gc_pin(*vm, v_ptrv(env));
+  CHECK(pyl_run_source_env(*vm, "def h():\n    x = 1\n    return len([x])\n",
+                           (uint32_t)strlen("def h():\n    x = 1\n    return len([x])\n"),
+                           "<ics-scratch>", env) == 0);  // pc#1 = GETGLOBAL len（IC 点）
+  Value h = VAL_NONE, out;
+  CHECK(dict_get(*vm, env, v_ptrv(pyl_str_c(*vm, "h")), &h));
+  uint32_t p_h = gc_pin(*vm, h);
+  Value saved = vm->mem_err;
+  fa.fail = 1;   // h 首次执行：侧表分配失败 → 哑槽；pc#1 全局取值走慢路径并回填
+  int rc = pyl_pcall(*vm, h, nullptr, 0, &out);
+  fa.fail = 0;
+  CHECK(rc == 1);                      // h 无处理器：MemoryError 单例上抛
+  CHECK(out == vm->mem_err);
+  CHECK(vm->mem_err == saved);         // 🔴 越界写回归锁
+  CHECK(((Instance*)v_ptr(saved))->type == vm->exc_types[EXC_MEMORY]);
+  Function* fn = (Function*)v_ptr(h);
+  CHECK(fn->p->ics == nullptr);        // 侧表未建：p->ics 保持 null
+  Value r;
+  CHECK(pyl_pcall(*vm, h, nullptr, 0, &r) == 0);   // 内存恢复后可正常调用
+  int64_t iv = 0;
+  CHECK(v_as_int64(*vm, r, &iv) && iv == 1);
+  CHECK(fn->p->ics != nullptr);        // IC 自动恢复（重试分配成功）
+  gc_unpin(*vm, p_h);
+  gc_unpin(*vm, p_env);
+  vm_destroy(vm);
+  mark("[is] done\n");
+}
+
+// OOM 后的内存补救：分配失败置 oom_pending，下一个安全点补一次全量回收后清零
+static void test_oom_pending_gc() {
+  mark("[op] enter\n");
+  FailAlloc fa; fa.fail = 0;
+  VM* vm = vm_create(fa_alloc, &fa);
+  Dict* env = pyl_new_dict(*vm);
+  auto run = [&](const char* s) {
+    return pyl_run_source_env(*vm, s, (uint32_t)strlen(s), "<oom-pending>", env);
+  };
+  CHECK(run("def f():\n    return [0] * 100000\n") == 0);
+  Value f = VAL_NONE, out;
+  CHECK(dict_get(*vm, env, v_ptrv(pyl_str_c(*vm, "f")), &f));
+  CHECK(pyl_pcall(*vm, f, nullptr, 0, &out) == 0);  // 预热
+  CHECK(vm->gc.oom_pending == 0);
+  fa.fail = 1;
+  CHECK(pyl_pcall(*vm, f, nullptr, 0, &out) == 1);  // 未捕获：pcall 返回，尚未到安全点
+  fa.fail = 0;
+  CHECK(out == vm->mem_err);
+  CHECK(vm->gc.oom_pending == 1);
+  uint32_t before = vm->gc.minor_count;
+  CHECK(run("x = len([1, 2, 3])\nassert x == 3\n") == 0);  // 调用尾安全点消费
+  CHECK(vm->gc.oom_pending == 0);
+  CHECK(vm->gc.minor_count > before);  // 补了一次全量回收
+  vm_destroy(vm);
+  mark("[op] done\n");
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   // 子串过滤（2026-11-22 快速迭代）：./build/tests [名...] 只跑名字含任一子串的
@@ -528,6 +792,13 @@ int main(int argc, char** argv) {
     {"u32str", test_u32str},
     {"embed_roots", test_embed_roots},
     {"add_path", test_add_path},
+    {"oom_singleton", test_oom_singleton},
+    {"oom_caught", test_oom_caught},
+    {"strbuf_nofail", test_strbuf_nofail},
+    {"oom_uncaught", test_oom_uncaught},
+    {"bigint_oom", test_bigint_oom},
+    {"oom_pending", test_oom_pending_gc},
+    {"ics_scratch_oom", test_ics_scratch_oom},
   };
   for (const Entry& e : T) {
     bool run = argc <= 1;

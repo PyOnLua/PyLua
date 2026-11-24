@@ -21,28 +21,29 @@ constexpr uint32_t BI_BASE = 1000000000u;  // 10^9
 // （Karatsuba）也要 10s+/百 MB 级，日常对拍（175_bigint）不受影响。Karatsuba 落地后可放宽。
 constexpr uint64_t BI_MAX_BITS = 100000000ull;  // 1e8 bit ≈ 12.5MB / 三千万位十进制
 
+// notneedpin
 uint64_t bi_bitlen(uint64_t x) {  // 位长（入口护栏估算用，每次调用一趟 ≤64 迭代）
   uint64_t n = 0;
   while (x) { n++; x >>= 1; }
   return n;
 }
 
-BigInt* bi_alloc(VM& vm, uint32_t len, bool neg) {
+BigInt* bi_alloc(VM& vm, uint32_t len, bool neg) {  // notneedpin
   BigInt* b = (BigInt*)gc_alloc(vm, T_BIGINT, sizeof(BigInt) + len * sizeof(uint32_t));
   b->len = len;
   b->neg = neg;
   return b;
 }
 
-void bi_trim(BigInt* b) {
+void bi_trim(BigInt* b) {  // notneedpin
   while (b->len && b->limbs[b->len - 1] == 0) b->len--;
   if (b->len == 0) b->neg = 0;
 }
 
-bool bi_is_zero(const BigInt* b) { return b->len == 0; }
+bool bi_is_zero(const BigInt* b) { return b->len == 0; }  // notneedpin
 
 // 有符号 i64 取值（fits 才 true）
-bool bi_as_i64_signed(const BigInt* b, int64_t* out) {
+bool bi_as_i64_signed(const BigInt* b, int64_t* out) {  // notneedpin
   if (b->len == 0) { *out = 0; return true; }
   if (b->len == 1) {
     *out = b->neg ? -(int64_t)b->limbs[0] : (int64_t)b->limbs[0];
@@ -63,14 +64,14 @@ bool bi_as_i64_signed(const BigInt* b, int64_t* out) {
 }
 
 // 幅度比较（len 大者大；等长自高位逐肢）
-int ucmp(const BigInt* a, const BigInt* b) {
+int ucmp(const BigInt* a, const BigInt* b) {  // notneedpin
   if (a->len != b->len) return a->len < b->len ? -1 : 1;
   for (uint32_t i = a->len; i-- > 0;)
     if (a->limbs[i] != b->limbs[i]) return a->limbs[i] < b->limbs[i] ? -1 : 1;
   return 0;
 }
 
-BigInt* uadd(VM& vm, const BigInt* a, const BigInt* b) {
+BigInt* uadd(VM& vm, const BigInt* a, const BigInt* b) {  // notneedpin
   const BigInt* hi = a->len >= b->len ? a : b;
   const BigInt* lo = hi == a ? b : a;
   BigInt* r = bi_alloc(vm, hi->len + 1, false);
@@ -91,7 +92,7 @@ BigInt* uadd(VM& vm, const BigInt* a, const BigInt* b) {
 }
 
 // a - b（幅度，要求 |a| ≥ |b|）
-BigInt* usub(VM& vm, const BigInt* a, const BigInt* b) {
+BigInt* usub(VM& vm, const BigInt* a, const BigInt* b) {  // notneedpin
   BigInt* r = bi_alloc(vm, a->len, false);
   int32_t borrow = 0;
   for (uint32_t i = 0; i < a->len; i++) {
@@ -108,6 +109,7 @@ constexpr uint32_t KARA_CUT = 24;  // 阈值（肢）：低于此教科书更快
 
 static BigInt* umul_kara(VM& vm, const BigInt* a, const BigInt* b);
 
+// notneedpin
 BigInt* umul_base(VM& vm, const BigInt* a, const BigInt* b) {  // O(n²) 教科书
   BigInt* r = bi_alloc(vm, a->len + b->len, false);
   memset(r->limbs, 0, (size_t)(a->len + b->len) * sizeof(uint32_t));  // gc_alloc 不清零（契约）
@@ -179,21 +181,19 @@ static BigInt* umul_kara(VM& vm, const BigInt* a, const BigInt* b) {
   return r;
 }
 
-BigInt* umul(VM& vm, const BigInt* a, const BigInt* b) {
+BigInt* umul(VM& vm, const BigInt* a, const BigInt* b) {  // notneedpin
   if (a->len >= KARA_CUT && b->len >= KARA_CUT) {
-    // GC 防护：递归多次 bi_alloc，而调用方（OP_POW 重复平方的 sq/result 等）
-    // 是裸局部（不在 VM 栈、GC 不可见）→ 整体 freeze（分配照常、仅不回收）
-    vm.gc.freeze++;
-    BigInt* r = umul_kara(vm, a, b);
-    vm.gc.freeze--;
-    return r;
+    // 原整体 freeze 窗已删（2026-11-24 移除 emergency GC）：分配点不再是 GC 点，裸
+    // 局部跨 bi_alloc 无需防护。同型窗（dc_divmod/udivmod/pow/shift/bits/bitwise）一并
+    // 删除——其中"窗内分配失败 longjmp 跳过 freeze--、此后 GC 永久关闭"的隐患随之消失
+    return umul_kara(vm, a, b);
   }
   return umul_base(vm, a, b);
 }
 
 // 幅度 × 小整数（m < 10^9）。keep_extra：为除法规范化保留顶肢（不 trim，
 // 使 limbs[len-1+1] 位置仍属已写域）
-BigInt* umul_small(VM& vm, const BigInt* a, uint32_t m, bool keep_extra) {
+BigInt* umul_small(VM& vm, const BigInt* a, uint32_t m, bool keep_extra) {  // notneedpin
   BigInt* r = bi_alloc(vm, a->len + 1, false);
   uint64_t carry = 0;
   for (uint32_t i = 0; i < a->len; i++) {
@@ -214,7 +214,7 @@ void udivmod(VM& vm, const BigInt* a, const BigInt* b, BigInt** q_out, BigInt** 
 //   u = q_hi·v·B^h + (r_hi·B^h + u_lo) ⇒ 商 = q_hi·B^h + ⌊u_mid/v⌋，
 //   u_mid = r_hi·B^h + u_lo < 2v·B^h ⇒ q_lo ≤ 2B^h−1（h+1 肢内）。
 // 递归：u_hi/u_mid 规模 ~m/2；乘减走 Karatsuba umul。base：m ≤ 2n 一次 Knuth D。
-// GC：递归中间量均为裸局部 → 整树 freeze（入口包裹）。
+// 递归中间量均为裸局部（原整树 freeze 入口包裹——2026-11-24 删除，分配点不再是 GC 点）。
 static void dc_divmod_rec(VM& vm, const BigInt* a, const BigInt* b, BigInt** q_out, BigInt** r_out) {
   uint32_t m = a->len, n = b->len;
   if (m <= 2 * n) {  // base：一次 Knuth D（udivmod 内部自规范化）
@@ -245,12 +245,10 @@ static void dc_divmod_rec(VM& vm, const BigInt* a, const BigInt* b, BigInt** q_o
 }
 
 static void dc_divmod(VM& vm, const BigInt* a, const BigInt* b, BigInt** q_out, BigInt** r_out) {
-  vm.gc.freeze++;
   dc_divmod_rec(vm, a, b, q_out, r_out);
-  vm.gc.freeze--;
 }
 
-void udivmod(VM& vm, const BigInt* a, const BigInt* b, BigInt** q_out, BigInt** r_out) {
+void udivmod(VM& vm, const BigInt* a, const BigInt* b, BigInt** q_out, BigInt** r_out) {  // notneedpin
   int c = ucmp(a, b);
   if (c < 0) {
     *q_out = bi_alloc(vm, 0, false);
@@ -290,12 +288,9 @@ void udivmod(VM& vm, const BigInt* a, const BigInt* b, BigInt** q_out, BigInt** 
   uint32_t n = b->len, m = a->len - n;
   // 规范化：顶肢 ×norm ≥ 5×10^8（qhat 两肢检验的前提）
   uint32_t norm = BI_BASE / (b->limbs[n - 1] + 1);
-  // GC 纪律（2026-11-23 freeze 统一，kara/dc 先例）：u/v/q/r 裸局部互为分配窗
-  vm.gc.freeze++;
   BigInt* u = umul_small(vm, a, norm, true);   // m+n+1 肢（顶肢可为 0）
   BigInt* v = umul_small(vm, b, norm, false);  // trim 后仍 n 肢（顶肢≥5e8 不失肢）
   BigInt* q = bi_alloc(vm, m + 1, false);
-  vm.gc.freeze--;
   for (int64_t j = m; j >= 0; j--) {
     uint64_t num = (uint64_t)u->limbs[j + n] * BI_BASE + u->limbs[j + n - 1];
     uint64_t qhat = num / v->limbs[n - 1];
@@ -335,9 +330,7 @@ void udivmod(VM& vm, const BigInt* a, const BigInt* b, BigInt** q_out, BigInt** 
   bi_trim(q);
   // 余数 = u 低 n 肢 ÷ norm（整除；norm ≤ 5×10^8 → 单肢短除）
   uint32_t rn = u->len < n ? u->len : n;
-  vm.gc.freeze++;  // GC 纪律（同上）：q/u 裸局部跨 r 分配窗
   BigInt* r = bi_alloc(vm, rn, false);
-  vm.gc.freeze--;
   uint64_t rem = 0;
   for (uint32_t i = rn; i-- > 0;) {
     uint64_t cur = rem * BI_BASE + u->limbs[i];
@@ -350,7 +343,7 @@ void udivmod(VM& vm, const BigInt* a, const BigInt* b, BigInt** q_out, BigInt** 
 }
 
 // 有符号 divmod，Python 地板语义（// 向 -inf 收敛，% 符号随除数）
-void signed_divmod(VM& vm, const BigInt* a, const BigInt* b, BigInt** q_out, BigInt** r_out) {
+void signed_divmod(VM& vm, const BigInt* a, const BigInt* b, BigInt** q_out, BigInt** r_out) {  // notneedpin
   BigInt *q, *r;
   udivmod(vm, a, b, &q, &r);
   if (!bi_is_zero(r) && (a->neg != b->neg)) {
@@ -371,14 +364,14 @@ void signed_divmod(VM& vm, const BigInt* a, const BigInt* b, BigInt** q_out, Big
 
 }  // namespace
 
-BigInt* bi_of_value(VM& vm, Value v) {
+BigInt* bi_of_value(VM& vm, Value v) {  // notneedpin
   if (v_is_bigint(v)) return (BigInt*)v_ptr(v);
   int64_t i;
   if (v_as_int64(vm, v, &i)) return bi_from_i64(vm, i);
   pyl_error(vm, EXC_TYPE, "expected int, got '%s'", pyl_type_name(vm, v));
 }
 
-BigInt* bi_from_i64(VM& vm, int64_t v) {
+BigInt* bi_from_i64(VM& vm, int64_t v) {  // notneedpin
   bool neg = v < 0;
   uint64_t m = neg ? (uint64_t)(-(v + 1)) + 1 : (uint64_t)v;  // INT64_MIN 安全
   if (m == 0) return bi_alloc(vm, 0, false);
@@ -395,7 +388,7 @@ BigInt* bi_from_i64(VM& vm, int64_t v) {
 
 // u64 正域（2026-11-23 ctypes 轮）：>INT64_MAX 时唯一的整数构造通道（宿主内供
 // new_int_u64 ABI 槽）；≤INT64_MAX 收敛 bi_from_i64 同径
-BigInt* bi_from_u64(VM& vm, uint64_t v) {
+BigInt* bi_from_u64(VM& vm, uint64_t v) {  // notneedpin
   if (v <= (uint64_t)INT64_MAX) return bi_from_i64(vm, (int64_t)v);
   uint32_t buf[3];
   uint32_t n = 0;
@@ -409,7 +402,7 @@ BigInt* bi_from_u64(VM& vm, uint64_t v) {
 }
 
 // u64 正域读回（as_int_u64 ABI 槽内供）：负值/超 [0,2^64) 返回 false
-bool bi_as_u64(BigInt* b, uint64_t* out) {
+bool bi_as_u64(BigInt* b, uint64_t* out) {  // notneedpin
   if (b->neg) return false;
   if (b->len == 0) { *out = 0; return true; }
   if (b->len > 3) return false;  // ≥10^18*10^9 量级上界粗判，下方精确复核
@@ -420,7 +413,7 @@ bool bi_as_u64(BigInt* b, uint64_t* out) {
   return true;
 }
 
-BigInt* bi_from_base(VM& vm, int base, const char* digits, uint32_t n) {
+BigInt* bi_from_base(VM& vm, int base, const char* digits, uint32_t n) {  // notneedpin
   // 逐位 r = r*base + d（乘加均在肢上原位；扩肢重分配）
   BigInt* r = bi_alloc(vm, 2, false);
   r->len = 0;
@@ -450,7 +443,7 @@ BigInt* bi_from_base(VM& vm, int base, const char* digits, uint32_t n) {
   return r;
 }
 
-BigInt* bi_from_dec(VM& vm, const char* s, uint32_t n, bool* ok) {
+BigInt* bi_from_dec(VM& vm, const char* s, uint32_t n, bool* ok) {  // notneedpin
   *ok = false;
   uint32_t i = 0;
   bool neg = false;
@@ -464,7 +457,7 @@ BigInt* bi_from_dec(VM& vm, const char* s, uint32_t n, bool* ok) {
   return b;
 }
 
-Str* bi_to_str(VM& vm, BigInt* b) {
+Str* bi_to_str(VM& vm, BigInt* b) {  // notneedpin
   if (b->len == 0) return pyl_str_c(vm, "0");
   char tmp[16];
   int w = snprintf(tmp, sizeof(tmp), "%u", b->limbs[b->len - 1]);
@@ -483,7 +476,7 @@ Str* bi_to_str(VM& vm, BigInt* b) {
   return _sb_r;
 }
 
-double bi_to_double(VM& vm, BigInt* b) {
+double bi_to_double(VM& vm, BigInt* b) {  // notneedpin
   double r = 0.0;
   for (uint32_t i = b->len; i-- > 0;) r = r * 1e9 + (double)b->limbs[i];
   if (r == HUGE_VAL || r == -HUGE_VAL)
@@ -491,13 +484,13 @@ double bi_to_double(VM& vm, BigInt* b) {
   return b->neg ? -r : r;
 }
 
-Value bi_canonical(VM& vm, BigInt* b) {
+Value bi_canonical(VM& vm, BigInt* b) {  // notneedpin
   int64_t v;
   if (bi_as_i64_signed(b, &v)) return pyl_int(vm, v);
   return v_ptrv(b);
 }
 
-int bi_cmp_i64(BigInt* b, int64_t v) {
+int bi_cmp_i64(BigInt* b, int64_t v) {  // notneedpin
   bool vneg = v < 0;
   uint64_t vmag = vneg ? (uint64_t)(-(v + 1)) + 1 : (uint64_t)v;
   uint32_t vbuf[3];
@@ -513,7 +506,7 @@ int bi_cmp_i64(BigInt* b, int64_t v) {
   return 0;
 }
 
-Value big_pow_i(VM& vm, int64_t base, int64_t exp) {
+Value big_pow_i(VM& vm, int64_t base, int64_t exp) {  // notneedpin
   if (exp < 0) pyl_error(vm, EXC_VALUE, "negative exponent");
   // 护栏：结果位数 ≈ bitlen(|base|)×exp；|base|≤1 恒等不拦（1**10**9 恒 1）。
   // 2**10**7=1e7 bit 合法（77s 慢跑属文档预警），2**10**8 起入口即抛。
@@ -522,19 +515,17 @@ Value big_pow_i(VM& vm, int64_t base, int64_t exp) {
     pyl_error(vm, EXC_OVERFLOW, "integer power result too large (over 100000000 bits)");
   BigInt* r = bi_from_i64(vm, 1);
   BigInt* sq = bi_from_i64(vm, base);
-  vm.gc.freeze++;  // GC 纪律（2026-11-23 freeze 统一）：r/sq 裸局部跨 umul 分配点
   int64_t e = exp;
   while (e > 0) {
     if (e & 1) r = umul(vm, r, sq);
     e >>= 1;
     if (e) sq = umul(vm, sq, sq);
   }
-  vm.gc.freeze--;
   if (base < 0 && (exp & 1) && r->len) r->neg = 1;  // 负底奇指数 → 负
   return bi_canonical(vm, r);
 }
 
-Value big_arith(VM& vm, Op op, BigInt* a, BigInt* b) {
+Value big_arith(VM& vm, Op op, BigInt* a, BigInt* b) {  // notneedpin
   bool aneg = a->neg, bneg = b->neg;
   switch (op) {
     case OP_ADD: case OP_SUB: {
@@ -617,7 +608,7 @@ BigInt* bits_to_bi(VM& vm, const std::vector<uint32_t>& v);
 // 右移位截断（v0.11）：转 2^32 肢丢低位再转回——省 2^n 幂构造与 Knuth D
 //（两段 O(n²) 紧循环 vs 幂 O(M(n)log n)+除法 O(n·m)）；负数地板语义：
 // -|a| >> n = -⌈|a|/2^n⌉（丢位非零则无符号商 +1）
-BigInt* shift_right_bits(VM& vm, const BigInt* a, uint64_t n) {
+BigInt* shift_right_bits(VM& vm, const BigInt* a, uint64_t n) {  // notneedpin
   std::vector<uint32_t> bits = bi_to_bits(a);
   uint64_t drop = n >> 5, rem = n & 31;
   bool dropped_nonzero = false;  // 被丢位是否非零（负数地板修正依据）
@@ -655,7 +646,7 @@ BigInt* shift_right_bits(VM& vm, const BigInt* a, uint64_t n) {
 }
 }  // namespace
 
-Value big_shift(VM& vm, BigInt* a, int64_t n, bool left) {
+Value big_shift(VM& vm, BigInt* a, int64_t n, bool left) {  // notneedpin
   if (n < 0) pyl_error(vm, EXC_VALUE, "negative shift count");
   if (a->len == 0) return pyl_int(vm, 0);
   if (left) {
@@ -663,10 +654,8 @@ Value big_shift(VM& vm, BigInt* a, int64_t n, bool left) {
     if (30ull * a->len + (uint64_t)n >= BI_MAX_BITS)
       pyl_error(vm, EXC_OVERFLOW, "shift result too large (over 100000000 bits)");
     // a << n = a × 2^n（2^n 经幂得到 bigint；O(n²) 乘，v1 够用）
-    vm.gc.freeze++;  // GC 纪律（2026-11-23 freeze 统一）：p2/r 裸局部跨分配点
     BigInt* p2 = bi_of_value(vm, big_pow_i(vm, 2, n));
     BigInt* r = umul(vm, a, p2);
-    vm.gc.freeze--;
     if (a->neg && r->len) r->neg = 1;
     return bi_canonical(vm, r);
   }
@@ -677,16 +666,12 @@ Value big_shift(VM& vm, BigInt* a, int64_t n, bool left) {
   // 1Mbit>>65 实测位截断反慢百倍）；大 n 走 2^32 位截断（转换两段 O(n²) 恒定，
   // Knuth D 随除数线性变差）。阈值 4096 bit ≈ 除数 137 肢交叉点
   if ((uint64_t)n <= 4096) {
-    vm.gc.freeze++;  // GC 纪律（2026-11-23 freeze 统一）：p2/q/r 裸局部跨分配点
     BigInt* p2 = bi_of_value(vm, big_pow_i(vm, 2, n));
     BigInt *q, *r;
     signed_divmod(vm, a, p2, &q, &r);
-    vm.gc.freeze--;
     return bi_canonical(vm, q);
   }
-  vm.gc.freeze++;
   BigInt* q = shift_right_bits(vm, a, (uint64_t)n);
-  vm.gc.freeze--;
   return bi_canonical(vm, q);
 }
 
@@ -698,7 +683,7 @@ Value big_shift(VM& vm, BigInt* a, int64_t n, bool left) {
 namespace {
 // 幅度 → base 2^32 小端肢。 limbs 为 base-1e9 小端 → 自高位肢起
 // value = value*1e9 + limb（MSB-first 竖式；低位先做会把低位肢推高——曾错）
-std::vector<uint32_t> bi_to_bits(const BigInt* b) {
+std::vector<uint32_t> bi_to_bits(const BigInt* b) {  // notneedpin
   std::vector<uint32_t> out;
   for (uint32_t i = b->len; i-- > 0;) {
     uint64_t carry = b->limbs[i];
@@ -718,10 +703,9 @@ std::vector<uint32_t> bi_to_bits(const BigInt* b) {
 // base 2^32 小端肢（幅度）→ BigInt：自高位起 value = value*2^32 + limb
 // v0.11 修：预分配单次 bi_alloc（原 while(carry) 每进一位全量重分配+拷贝 →
 // O(n²) 内存且 freeze 下全部滞留，1Mbit 右移实测 ~2.2GB 爆 OOM；v0.7 小数未暴露）。
-// GC 纪律：freeze 保留（调用方裸局部持有返回值）
-BigInt* bits_to_bi(VM& vm, const std::vector<uint32_t>& v) {
-  vm.gc.freeze++;
-  if (v.empty()) { vm.gc.freeze--; return bi_alloc(vm, 0, false); }
+// 原 freeze 窗已删（2026-11-24 移除 emergency GC，分配点不再是 GC 点）
+BigInt* bits_to_bi(VM& vm, const std::vector<uint32_t>& v) {  // notneedpin
+  if (v.empty()) return bi_alloc(vm, 0, false);
   // 容量上界：每 10^9 肢容 log2(10^9)≈29.9 bit——分母取 29 才安全（曾误用 30，
   // 6251 肢越界写 23 肢 → 堆损坏静默 abort）
   uint32_t cap = (uint32_t)(v.size() * 32 / 29 + 2);
@@ -741,7 +725,6 @@ BigInt* bits_to_bi(VM& vm, const std::vector<uint32_t>& v) {
   }
   r->len = len;  // 截断预留区（bi_alloc 不清零——垃圾尾不读；trim 只看 [0,len)）
   bi_trim(r);
-  vm.gc.freeze--;
   return r;
 }
 
@@ -803,19 +786,16 @@ static Value big_bitwise(VM& vm, Op op, BigInt* a, BigInt* b) {
 
 // ~bigint = -x-1
 Value big_bitwise_op(VM& vm, Op op, BigInt* a, BigInt* b) {  // pyl.h 导出
-  // GC 纪律（2026-11-23 freeze 统一）：m_of/neg_dec/bits 链的中间量均为裸局部
-  vm.gc.freeze++;
-  Value r = big_bitwise(vm, op, a, b);
-  vm.gc.freeze--;
-  return r;
+  return big_bitwise(vm, op, a, b);
 }
 
-Value big_bnot(VM& vm, BigInt* a) {
+Value big_bnot(VM& vm, BigInt* a) {  // notneedpin
   Value s1 = big_arith(vm, OP_ADD, a, bi_from_i64(vm, 1));
   return big_arith(vm, OP_MUL, bi_of_value(vm, s1), bi_from_i64(vm, -1));
 }
 
 // bigint → hex/oct 字符串（无符号部分；符号前缀 '-'; v0.7 供 %x/%o）
+// notneedpin
 Str* bi_to_base_str(VM& vm, BigInt* b, int base) {  // base 16/8/2（%x/%o 与 hex()/oct()/bin()）
   if (b->len == 0) return pyl_str_c(vm, "0");
   static const char* HEX = "0123456789abcdef";

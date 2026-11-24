@@ -806,7 +806,7 @@ Value csv_dialect_construct(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 }
 
 // Dialect 只读属性（object.cpp pyl_getattr 咽喉点；false = 落方法表/报缺）
-bool csv_dialect_getattr(VM& vm, CsvDialect* d, Str* name, Value* out) {
+bool csv_dialect_getattr(VM& vm, CsvDialect* d, Str* name, Value* out) {  // notneedpin
   const char* n = name->data;
   char buf[4];
   if (!strcmp(n, "delimiter")) {

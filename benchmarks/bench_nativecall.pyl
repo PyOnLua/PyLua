@@ -1,0 +1,27 @@
+# bench_nativecall — native 调用密集负载（2026-11-24 调用尾安全点闸门 A/B 专用）
+# 每次调用返回后都是一个安全点：本基准放大 gc_check 的单次开销。
+import time
+
+def run(n):
+    lst = []
+    d = {}
+    s = 'abcdefghij' * 8
+    acc = 0
+    for i in range(n):
+        lst.append(i)
+        acc += len(lst)
+        d[i & 1023] = i
+        acc += d.get(i & 1023, 0) & 1
+        acc += s.find('ij', i & 7)
+    return acc
+
+run(20000)                      # 预热（内联缓存侧表、栈容量）
+best = 1e9
+chk = 0
+for _ in range(3):
+    t0 = time.time()
+    chk = run(400000)
+    dt = time.time() - t0
+    if dt < best:
+        best = dt
+print('%.4f' % best, chk)

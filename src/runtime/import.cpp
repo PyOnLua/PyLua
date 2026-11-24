@@ -15,7 +15,7 @@ namespace pyl {
 
 // 主脚本所在目录（sys.path[0] 等价；per-VM——由 CLI 在运行脚本前设置；threads
 // spawn 的子 VM 继承主 VM 值，保证子线程 import 用户模块可达，v0.10）
-void pyl_set_script_dir(VM& vm, const char* dir) {
+void pyl_set_script_dir(VM& vm, const char* dir) {  // notneedpin
   if (!dir) return;
   // 悬垂修复（2026-11-23）：alloc-first-swap——先 free 再 malloc 失败早退会
   // 留下悬垂 script_dir（vm_destroy/threads 再调用可达 double-free）。
@@ -52,7 +52,7 @@ void pyl_set_script_dir(VM& vm, const char* dir) {
 // nativeLibraryDir 两注入形态）。per-VM——threads spawn 的子 VM 不继承（子 VM 重建
 // sys.path；跨 VM 统一请走 PYLUAPATH 环境变量，VM 创建期读取）。sys 未建时静默忽略
 // （bootstrap 前调用——宿主时序自担）
-void pyl_add_path(VM& vm, const char* dir) {
+void pyl_add_path(VM& vm, const char* dir) {  // notneedpin
   if (!dir || !*dir) return;
   Value sv;
   if (!dict_get(vm, vm.modules, v_ptrv(pyl_str_c(vm, "sys")), &sv) ||
@@ -73,7 +73,7 @@ void pyl_add_path(VM& vm, const char* dir) {
 }
 
 // 读整个文件（malloc；调用方负责 free）——import 加载与诊断回显共用（pyl.h 导出）
-char* pyl_read_file(const char* path, uint32_t* out_len) {
+char* pyl_read_file(const char* path, uint32_t* out_len) {  // notneedpin
   FILE* f = fopen(path, "rb");
   if (!f) return nullptr;
   fseek(f, 0, SEEK_END);

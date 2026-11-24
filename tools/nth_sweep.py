@@ -7,12 +7,19 @@ pyl_realloc_checked 热位点；bootstrap 段（stdlib 急载 ~6000 次分配）
 曾漏 NTH≈2000 存取违例 / NTH≈3000 fail-fast（docs/已知问题.md 记档，已收口）。
 
 分类（每个 N 一个子进程）：
-  PASS-自愈      stdout 与基线一致（emergency GC 重试成功）
-  PASS-干净致命  明确致命文案且无 CRASH/BACKTRACE（装载期 OOM 的合法终局：
+  PASS-自愈      stdout 与基线一致。（2026-11-24 移除 emergency GC 前=回收后重试成功；
+                此后注入即抛预置 MemoryError 单例——本类只剩"注入点超出总分配数未
+                 触发"或"失败点容忍 NULL"两种情形）
+  PASS-干净致命  明确致命文案且无 CRASH/BACKTRACE（装载期 OOM 的合法终局，也是移除
+                 emergency GC 后脚本体注入的常态终局——未捕获的 MemoryError 单例）：
                  "pylua: fatal: out of memory" / SyntaxError out of memory /
-                 极早期 "exception class #N not initialized" / "FATAL ... compilation"）
+                 极早期 "exception class #N not initialized" / FATAL ... compilation
   FAIL-崩溃      CRASH/BACKTRACE 行或异常退出码（0xC0000005 族）——红灯
   FAIL-其他      非预期形态（无输出且无致命文案等）——需人工看
+
+🔴 窗口提示（2026-11-24 预置单例轮）：--auto-window 用 `pass` 量引导段（≈8397），但带
+print 等的脚本会懒加载更多标准库模块，装载期实际延伸到约 14400——默认区间大量落在
+装载期，扫不到执行段。扫执行段须先把 start 抬到脚本首次编译之后（逐点试跑定位）。
 
 用法：python tools/nth_sweep.py [--exe build/pylua] [--start 100] [--end 6500]
                                 [--step 25] [--code "print(sum(range(5000)))"]

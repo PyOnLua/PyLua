@@ -2,7 +2,7 @@
 
 **语法像 Python、内核像 Lua 的轻量脚本语言**——Lua 5.5 风格的寄存器虚拟机，承载一套精简的 Python 语义。C++20 实现（`-fno-exceptions -fno-rtti`），单库 + CLI；第三方依赖：yyjson 0.13.0（json 底座）+ miniz 3.1.2（压缩与 .plz 归档底座）+ libmpdec 2.5.1（decimal 底座，均 vendored SHA256 锁定）。
 
-> 📖 **[使用说明](docs/使用说明.md)**（构建/CLI/REPL/import/标准库/FAQ）　|　[语言规范](docs/语言规范.md)　|　[标准库说明](docs/标准库说明.md)　|　[字节码规范](docs/字节码规范.md)　|　[实施报告](docs/实施报告.md)　|　[已知问题](docs/已知问题.md)　|　[防再发机制实现计划](docs/防再发机制实现计划.md)
+> 📖 **[使用说明](docs/使用说明.md)**（构建/CLI/REPL/import/标准库/FAQ）　|　[语言规范](docs/语言规范.md)　|　[标准库说明](docs/标准库说明.md)　|　[字节码规范](docs/字节码规范.md)　|　[内存管理](docs/内存管理.md)（GC / pin / 函数重入判定）　|　[实施报告](docs/实施报告.md)　|　[已知问题](docs/已知问题.md)　|　[防再发机制实现计划](docs/防再发机制实现计划.md)
 
 ## 快速开始
 
@@ -79,7 +79,7 @@ print(sum(g))                                # 14
 
 - **值表示**：NaN-Boxing 64 位（int48 / double / 指针 / 单例），±2^47 整数零装箱
 - **字符串**：`str`（UTF-8，字符级语义）+ `u32str`（UTF-32 码点串，2026-11-24——与 str 文本等价、`len`/索引 O(1)、`u32str(s)`/`str(u)` 互转；见 [使用说明 §9q](docs/使用说明.md)）
-- **GC**：三色标记-清除 + 分代（minor/记忆集/OLD 晋升），字符串驻留池；`PYLUA_GC_STRESS=1` 压测模式
+- **GC**：三色标记-清除 + 分代（minor/记忆集/OLD 晋升），字符串驻留池；`PYLUA_GC_STRESS=1` 压测模式。**GC 只在安全点发生**（2026-11-24：分配点不是 GC 点；内存不足时零分配直抛预置的 MemoryError 单例）；`gc.disable()/enable()` 关键区禁 GC；哪些内核函数可能跑用户代码由 `tools/reentry_map.py` 按调用图判定，不重入的对外函数带 `// notneedpin` 标记——见 [内存管理](docs/内存管理.md)
 - **指令集**：`op(7) A(8) k(1) B(8) C(8)`，Lua 5.4 同型；63 条指令
 - **对象模型**：C3 多继承、魔术方法子集（比较全序推导/`__eq__` 反射）、@property/@classmethod/@staticmethod、f-string、四种推导式、生成器/协程、`yield from`、仅关键字参数、星号解包、切片赋值
 - **字节码分发**：`pyluac -o` 输出 **XTEA 加密 .plc**（防提取/防篡改；`--plain` 出调试明文）

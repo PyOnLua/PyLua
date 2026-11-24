@@ -1,0 +1,36 @@
+# 328_gc_disable — 关键区禁 GC（gc.disable/enable/isenabled，2026-11-24）
+# CPython 同名同口径：禁用期不自动回收，显式 gc.collect() 仍执行；嵌套计数。
+# PyLua 专有口径（gc.stats 非 CPython API）——.out 手冻。
+import gc
+
+print(gc.isenabled())
+gc.disable()
+print(gc.isenabled())
+gc.disable()          # 嵌套：计数 2
+gc.enable()           # 内层恢复不结束外层的禁用区
+print(gc.isenabled())
+gc.enable()
+print(gc.isenabled())
+gc.enable()           # 多恢复一次：无害
+print(gc.isenabled())
+
+# 禁用期：只分配不持有 → 自动回收不运行，对象数只增
+gc.disable()
+gc.set_threshold(1)   # 阈值压到最低：若自动回收在跑，对象数不可能累积
+base = gc.stats()['objects']
+for i in range(60000):
+    _ = (i, i + 1)
+off = gc.stats()['objects'] - base
+print(off > 50000)
+gc.collect()          # 显式回收在禁用期仍然工作
+print(gc.stats()['objects'] < base + 1000)
+
+# 启用后：同样的分配在低阈值下被自动回收，累积量远小于禁用期
+gc.enable()
+base = gc.stats()['objects']
+for i in range(60000):
+    _ = (i, i + 1)
+on = gc.stats()['objects'] - base
+print(on < off // 2)
+print(gc.isenabled())
+gc.set_threshold(25, 50)
