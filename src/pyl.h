@@ -155,6 +155,9 @@ enum TypeTag : uint8_t {
               // capitals + with 语句 saved 槽（trav 标记三个脚本引用）
   T_U32STR,   // UTF-32 码点串 u32str（2026-11-24 u32str 轮，尾部追加）：内联 uint32 柔性
               // 数组；无子引用/无裸资源（trav/free 共享 no-op）
+  T_CSVDIALECT, T_CSVREADER, T_CSVWRITER,  // _csv（2026-11-24 csv 轮，尾部追加）：
+              // Dialect（参数标量化直存）/reader（解析状态机，自身即迭代器）/writer
+              //（writerow 拼行调 write）——CPython _csv.c 同型三对象；方法表挂 csv_mod.cpp
   T_COUNT
 };
 
@@ -283,6 +286,25 @@ struct DecCtx { GCObject h; int64_t prec, emax, emin;
 // → dict 键/set 元素互通）；不驻留（u32str('a') is u32str('a') 为 False）。
 // "str 内部恒 UTF-8"不变式不变（语言规范 §2）——本类型是并立的独立类型
 struct U32Str { GCObject h; uint32_t hash; uint32_t len; uint32_t data[]; };
+// ---- _csv 三对象（2026-11-24 csv 轮；CPython _csv.c 同型）----
+// Dialect：八参数标量化直存——delimiter/quotechar/escapechar 为码点（kCsvNotSet=未设），
+// doublequote/skipinitialspace/strict 布尔，quoting 为 QUOTE_* 序数；lineterminator
+// 为脚本 str 引用（trav 挂根）。构造点先清全部引用字段（R11 半建窗纪律）
+struct CsvDialect { GCObject h; uint32_t delimiter, quotechar, escapechar;
+                    Str* lineterminator;
+                    uint8_t doublequote, skipinitialspace, strict; int32_t quoting; };
+// reader：input_iter（pyl_getiter 一次产物）/dialect/fields（当前行字段 list，逐行
+// 重建）为脚本引用（trav 挂根）；field 为 UTF-8 字段缓冲（alloc_fn 产、倍增走
+// pyl_realloc_checked，gc_free_csvreader 经 gc_pf_free 释放）——field_len 计**码点**
+//（field_size_limit 语义与 CPython 一致按字符计），field_blen 计字节（save 切片用），
+// field_cap 为字节容量；state 为九态机（csv_mod.cpp CsvState）；line_num 源行号；
+// numeric_field 为 QUOTE_NONNUMERIC 标记
+struct CsvReader { GCObject h; Value input_iter; Value dialect; Value fields;
+                   uint8_t* field; uint32_t field_cap; uint32_t field_len; uint32_t field_blen;
+                   uint8_t state; uint8_t numeric_field; uint32_t line_num; };
+// writer：write（构造期取到的 fileobj.write 绑定方法）/dialect 脚本引用；拼行缓冲
+// 为 writerow 局部 StrBuf（SbGuard 登记，无跨调用裸资源——free 钩子 no-op）
+struct CsvWriter { GCObject h; Value write; Value dialect; };
 
 // 基础类型种类（type(x) / 方法表 / isinstance）
 enum PrimKind : uint8_t {
@@ -294,6 +316,7 @@ enum PrimKind : uint8_t {
   PK_PLUGIN,               // 二进制扩展对象（loadlib，v0.12，尾部追加）
   PK_DECIMAL, PK_DECCTX,   // decimal（v0.15，尾部追加；方法表挂 __decimal 模块轮注册）
   PK_U32STR,               // u32str（2026-11-24 u32str 轮，尾部追加；方法表 u32str_methods.cpp）
+  PK_CSVDIALECT, PK_CSVREADER, PK_CSVWRITER,  // _csv（2026-11-24 csv 轮，尾部追加；方法表 csv_mod.cpp）
   PK_MAX
 };
 
@@ -940,6 +963,14 @@ void  rt_register_zip(VM& vm);   // zipfile 底座 natives（__zip_* / __zipw_*�
 void  rt_register_zlib(VM& vm);  // zlib 模块（runtime/zlib_mod.cpp）
 void  rt_register_decimal_core(VM& vm);  // __decimal 模块（decimal 核心原语；runtime/decimal_mod.cpp）
 void  rt_register_base64_core(VM& vm);   // __base64 模块（base64 编解码内核；runtime/base64_mod.cpp；前端 stdlib/base64.pyl）
+void  rt_register_csv(VM& vm);           // _csv 模块（csv 解析/写出内核；runtime/csv_mod.cpp；前端 stdlib/csv.pyl）
+// _csv 对象面（csv_mod.cpp；core/vm 经此委托，状态机不外泄）：
+//   Dialect 构造（vm.cpp prim_type_call PK_CSVDIALECT 分发）+ 只读属性拦截
+//   （object.cpp pyl_getattr 咽喉点，dec_ctx_getattr 同型）+ reader 前进
+//   （object.cpp pyl_iternext 分支委托——调用方 PinGuard 钉 reader 后进入）
+Value csv_dialect_construct(VM& vm, uint32_t args_base, int nargs, Dict* kw);
+bool  csv_dialect_getattr(VM& vm, CsvDialect* d, Str* name, Value* out);
+bool  csv_reader_next(VM& vm, Value reader, Value* out);   // false=耗尽；错误经 pyl_error/csv_throw 上抛
 void rt_run_prelude(VM& vm);
 // v0.15 宿主补装载：vm_create 期 bootstrap 找不到 stdlib（移动端随包资源位/自定义
 // Lib 布局）时——pyl_add_path 注入路径后调用补齐 _prelude + 脚本标准库。幂等可重入

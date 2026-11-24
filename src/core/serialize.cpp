@@ -97,9 +97,12 @@ struct SerEnc {
       depth--;
       return;
     }
-    if (v_is_bigint(v)) {  // 大数：十进制串（同脚本版 str(v)）；不 pin（同上）
+    if (v_is_bigint(v)) {  // 大数：十进制串（同脚本版 str(v)）
       sb.putc1(vm, 'i');
       Str* s = pyl_strvalue(vm, v);
+      // PinGuard（2026-11-24 csv 轮审计）：转码产物 fresh 无根——op 只钉 v 不钉产物，
+      // sb.put 扩容窗（同 T_U32STR 分支 up 先例）
+      PinGuard sp(vm, v_ptrv(s));
       sb.put(vm, s->data, s->len);
       sb.putc1(vm, 'e');
       depth--;

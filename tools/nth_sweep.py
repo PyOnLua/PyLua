@@ -58,7 +58,8 @@ def classify(res, baseline_out):
     return "FAIL-其他", f"rc={rc} out={out[:40]!r} err={err[:80]!r}"
 
 
-FORENSIC_SIGS = ("VALIDATE FAIL", "LEAK-PATH", "traverse dispatch failed", "CRASH code=")
+FORENSIC_SIGS = ("VALIDATE FAIL", "LEAK-PATH", "traverse dispatch failed", "CRASH code=",
+                 "ERROR: AddressSanitizer")  # asan 档二进制跑法（2026-11-24）：自愈形态 stderr 渗出 ASan 报告即法证红灯
 
 
 def bootstrap_allocs(exe):

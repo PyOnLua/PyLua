@@ -116,7 +116,13 @@ static int run_suite(const char* dir) {
 // ---------------- REPL ----------------
 static int repl() {
   VM* vm = vm_create();
-  printf("PyLua %s (PyOnLua project) — REPL. Ctrl+Z + Enter to exit.\n", "0.2");
+  // 版本接 PYLUA_VERSION 单一来源（pyl.h）；连字符用 ASCII——em-dash 的 UTF-8 字节
+  // 经裸 printf 直出在 GBK 控制台显乱码（鈥?），重定向管道/文件亦保持纯 ASCII
+#ifdef _WIN32
+  printf("PyLua %s (PyOnLua project) - REPL. Ctrl+Z + Enter to exit.\n", PYLUA_VERSION);
+#else
+  printf("PyLua %s (PyOnLua project) - REPL. Ctrl+D to exit.\n", PYLUA_VERSION);
+#endif
   Dict* env = pyl_new_dict(*vm);  // 持久全局环境（跨轮共享）
   std::string buf;
   while (true) {
@@ -155,6 +161,7 @@ static int repl() {
     buf.clear();
   }
   vm_destroy(vm);
+  pyl_threads_shutdown(true);  // 非守护线程 join（对齐 -c/脚本路径，CPython REPL 退出语义）
   return 0;
 }
 

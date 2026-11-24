@@ -1,0 +1,67 @@
+1.0
+['excel', 'excel-tab', 'unix']
+True
+, 	 '\n' 0 True absent
+, " None False '\r\n'
+['excel', 'excel-tab', 'mine', 'unix']
+[['a', "'b", "c'"], ['x;y', 'z']]
+unknown: unknown dialect
+unregister unknown: Error
+131072
+50
+bad quoting: True
+plain Dialect: TypeError
+[['h1', 'h2'], ['a', 'b,c'], ['c', 'd"d'], ['', '']]
+[['a', 'b', 'c'], ['1', '2,x', '3'], ['line\nbreak', 'q"q', ''], []]
+[['a  ', 'b']]
+[['a,b', 'c']]
+[[1.5, '2,x', 3.0]]
+nonnum conv: could not convert string ...
+True ['x', 'y'] ['z', 'w']
+stop
+2 2
+strict: ',' expected after '"'
+embed CR: new-line character s ...
+non-str line: iterator should return s ...
+[['unterminated']]
+unterminated strict: unexpected end of data
+[['a,b']]
+limit: field larger than field limit (10)
+[['héllo', 'wörld'], ['😀', '中文,列']]
+'a,"b,c","d""e",,12.5,"x\ny"\r\n'
+'"a","b,c"\r\n'
+'1,"x",2.5\r\n'
+'a\\,b,c\\"\r\n'
+'"a","b"\r\n'
+',"a"\r\n'
+'a,b\n'
+5
+'a,b\r\nc,d\r\ne,f\r\n'
+no escape: need to escape, but no escapechar set
+empty field: empty field  ...
+single empty: single empty field record must be quoted
+not iterable: iterable expecte ...
+no write: True
+[{'h1': '1', 'h2': '2'}, {'h1': '3', 'h2': '4'}]
+[{'h1': '1', 'h2': '2', 'extra': ['3']}, {'h1': '4', 'h2': 'NA'}]
+[{'h1': '1', 'h2': '2'}]
+[{'x': 'a', 'y': 'b'}, {'x': '1', 'y': '2'}]
+['x', 'y']
+7
+'h1,h2\r\n1,"x,y"\r\n"a""b",\r\n'
+extras: : 'nope'
+'1,R\r\n'
+bad extrasaction: ValueError
+, " False False
+; " False False
+, ' False False
+True
+False
+True
+b'a,"b,c","d""e"\r\n\xe4\xb8\xad\xe6\x96\x87,,1\r\n'
+[['a', 'b,c', 'd"e'], ['中文', '', '1']]
+file roundtrip ok
+200
+2580
+5000
+stress guarded done

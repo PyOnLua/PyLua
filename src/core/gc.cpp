@@ -486,6 +486,23 @@ static void gc_trav_super(VM& vm, GCObject* o) {
   gc_mark_value(vm, v_ptrv(sp->cls));
   gc_mark_value(vm, sp->obj);
 }
+// _csv（2026-11-24 csv 轮）：三对象脚本引用。半建窗判空/零值自判（构造点先清再逐个
+// 赋值；reader.fields 行产出后 VAL_NONE 转移态；Value mark 对 NONE/零值自判）
+static void gc_trav_csvdialect(VM& vm, GCObject* o) {
+  CsvDialect* d = (CsvDialect*)o;
+  if (d->lineterminator) gc_mark_value(vm, v_ptrv(d->lineterminator));
+}
+static void gc_trav_csvreader(VM& vm, GCObject* o) {
+  CsvReader* r = (CsvReader*)o;
+  gc_mark_value(vm, r->input_iter);
+  gc_mark_value(vm, r->dialect);
+  gc_mark_value(vm, r->fields);
+}
+static void gc_trav_csvwriter(VM& vm, GCObject* o) {
+  CsvWriter* w = (CsvWriter*)o;
+  gc_mark_value(vm, w->write);
+  gc_mark_value(vm, w->dialect);
+}
 
 // 遍历对象子引用；minor 模式 skip_old：OLD/TOUCHED 对象子代不追（记忆集路径另行处理）
 static void traverse_obj(VM& vm, GCObject* o, bool minor_skip_old) {
@@ -1536,6 +1553,9 @@ static void gc_free_decimal(VM&, GCObject* o) {
 static void gc_free_bytearray(VM& vm, GCObject* o) {
   gc_pf_free(vm, ((ByteArray*)o)->data, o);  // 可变字节缓冲（v0.10；Bytes 为内联柔性数组无需释放）
 }
+static void gc_free_csvreader(VM& vm, GCObject* o) {
+  gc_pf_free(vm, ((CsvReader*)o)->field, o);  // _csv 字段缓冲（2026-11-24；gc_free_bytearray 同型）
+}
 static void gc_free_channel(VM&, GCObject* o) {
   pyl_channel_unref(((Channel*)o)->cid);  // threads（v0.10）：句柄式——实体在 native 注册表，减引用
 }
@@ -1730,6 +1750,9 @@ static void gc_register_builtins() {
   gc_register_type(T_DECIMAL,   "decimal",   gc_trav_none, gc_free_decimal);    // v0.15：系数在 mpd_t 内
   gc_register_type(T_DECCTX,    "decctx",    gc_trav_decctx, gc_free_none);     // v0.15：参数标量直存
   gc_register_type(T_U32STR,    "u32str",    gc_trav_none, gc_free_none);      // 2026-11-24 u32str 轮：内联 uint32 柔性数组
+  gc_register_type(T_CSVDIALECT, "csvdialect", gc_trav_csvdialect, gc_free_none);  // 2026-11-24 csv 轮
+  gc_register_type(T_CSVREADER,  "csvreader",  gc_trav_csvreader, gc_free_csvreader);
+  gc_register_type(T_CSVWRITER,  "csvwriter",  gc_trav_csvwriter, gc_free_none);   // 拼行缓冲=局部 StrBuf（SbGuard），无裸资源
 }
 
 static void gc_ensure_registry() {

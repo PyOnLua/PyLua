@@ -96,11 +96,12 @@ static Type* new_prim_type_with_base(VM& vm, const char* name, PrimKind kind, Ty
 // ---------------- 内置函数 ----------------
 static Value n_print(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Str* sep = pyl_str_new(vm, " ", 1, true);
-  Str* end = pyl_str_new(vm, "\n", 1, true);
+  Rooted<Str*> rsep(vm, sep);  // 🔴邻接构造窗（2026-11-24 csv 轮审计）：sep 跨 end 的
+  Str* end = pyl_str_new(vm, "\n", 1, true);  // gc_alloc emergency 窗——逐个建即钉
   // C 级（2026-11-23 NTH 收口轮）：sep/end 与元素产物仅 C 局部持有，跨
   // pyl_strvalue（用户 __str__ 重入→GC）与 codec_encode 分配点——strtab 撤根后
   // emergency 可扫（put(end) 读尸）。kw 覆写经 rebind 换持
-  Rooted<Str*> rsep(vm, sep), rend(vm, end);
+  Rooted<Str*> rend(vm, end);
   FILE* out = vm.out;  // v0.12：file= 可选（sys.stdout/stderr 或普通文件对象）
   File* outf = nullptr;  // v0.12：编码态文件——print 曾直写 UTF-8 字节绕过 enc（存量修复）
   bool flush = false;    // v0.12：flush kw（默认 False 行为不变）
@@ -949,6 +950,15 @@ static Value n_input(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return _sb_r;
 }
 
+// quit()/exit()（2026-11-24）：sys.exit 同型进程级硬退出（stdlib.cpp sy_exit 同体；
+// CPython site.Quitter 差距同其注记——不可 except 捕获，顶层语义等价）。REPL 主要
+// 消费位；无分配先于 exit，无构造窗
+static Value n_quit(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  int64_t code = 0;
+  if (nargs >= 1) v_as_int64(vm, vm.co->stack[args_base], &code);  // None/非int → 0
+  exit((int)code);
+}
+
 // __exc_match__(cls_or_tuple, exc)：except 子句匹配
 static Value n_exc_match(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 2);
@@ -1112,8 +1122,9 @@ static Value n_unpack(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_error(vm, EXC_TYPE, "invalid unpack count");
   List* l = pyl_new_list(vm);
   uint32_t pin = gc_pin(vm, v_ptrv(l));
-  Value it = pyl_getiter(vm, ARG(0)), out;
-  while (pyl_iternext(vm, it, &out) && l->size <= (uint32_t)n + 1) list_push(vm, l, out);
+  IterGuard ig(vm, ARG(0));  // it 挂根（2026-11-24 csv 轮审计：n_sorted/reversed 同修收编）
+  Value out;
+  while (ig.next(&out) && l->size <= (uint32_t)n + 1) list_push(vm, l, out);
   // unpin 后移（2026-11-23）：覆盖尾端 pyl_new_tuple 的 gc_alloc emergency 窗
   if ((int64_t)l->size != n) {
     if ((int64_t)l->size > n) pyl_error(vm, EXC_VALUE, "too many values to unpack (expected %lld)", (long long)n);
@@ -1133,8 +1144,9 @@ static Value n_unpack_ex(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_error(vm, EXC_TYPE, "invalid unpack counts");
   List* l = pyl_new_list(vm);
   uint32_t pin_l = gc_pin(vm, v_ptrv(l));
-  Value it = pyl_getiter(vm, ARG(0)), out;
-  while (pyl_iternext(vm, it, &out)) list_push(vm, l, out);
+  IterGuard ig(vm, ARG(0));  // it 挂根（2026-11-24 csv 轮审计收编）
+  Value out;
+  while (ig.next(&out)) list_push(vm, l, out);
   // unpin 后移（2026-11-23）：head/tail 建 tuple 前l->items 仍被读——撤钉过早
   if ((int64_t)l->size < before + after)
     pyl_error(vm, EXC_VALUE, "not enough values to unpack (expected at least %lld, got %u)",
@@ -1270,8 +1282,9 @@ static Value n_enumerate(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs >= 2 && !v_as_int64(vm, ARG(1), &start)) start = 0;
   List* out = pyl_new_list(vm);
   uint32_t pin = gc_pin(vm, v_ptrv(out));
-  Value it = pyl_getiter(vm, ARG(0)), v;
-  while (pyl_iternext(vm, it, &v)) {
+  IterGuard ig(vm, ARG(0));  // it 挂根（2026-11-24 csv 轮审计：n_sorted/reversed 同修收编）
+  Value v;
+  while (ig.next(&v)) {
     Value kv[2] = {pyl_int(vm, start++), v};
     list_push(vm, out, v_ptrv(pyl_new_tuple(vm, kv, 2)));
   }
@@ -1731,6 +1744,7 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     if (has_x) *p++ = 'x';  // C11 fopen 扩展：独占创建（MSVC/glibc 均支持）
     *p = 0;
   }
+  bool nl_empty = false;  // 2026-11-24 csv 轮：newline='' 生效位（见下方 CRT 模式修正）
   if (kw) {  // encoding/errors（v0.11 多编码：任意 pyl_codec 支持名；utf-8/None 保持透明快路径）
     Value enc;
     if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "encoding")), &enc)) {
@@ -1766,6 +1780,7 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
         if (!(str_eq(nl, pyl_str_c(vm, "")) || str_eq(nl, pyl_str_c(vm, "\n")) ||
               str_eq(nl, pyl_str_c(vm, "\r")) || str_eq(nl, pyl_str_c(vm, "\r\n"))))
           pyl_error(vm, EXC_VALUE, "illegal newline value: %.*s", (int)nl->len, nl->data);
+        nl_empty = nl->len == 0;
       }
     }
     if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "closefd")), &enc)) {
@@ -1774,6 +1789,17 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     }
     if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "opener")), &enc) && !v_is_none(enc))
       pyl_error(vm, EXC_TYPE, "opener is not supported");
+  }
+  // 2026-11-24 csv 轮：newline='' 生效——无转译模式（CPython 同义：读写均不做行界
+  // 翻译）。底层按二进制打开（CRT 文本模式写侧 \n→\r\n，会致 csv.writer 默认 \r\n
+  // 终结符落盘成 \r\r\n）；binary/writable 先于追加求值——File.binary 保持 false
+  //（脚本面维持文本语义，read 产 str）
+  bool binary = strchr(mode_c, 'b') != nullptr;
+  bool writable = strchr(mode_c, 'w') != nullptr || strchr(mode_c, 'a') != nullptr ||
+                  strchr(mode_c, '+') != nullptr;
+  if (nl_empty && !binary) {
+    size_t ml = strlen(mode_c);
+    if (ml < sizeof(mode_c) - 1) { mode_c[ml] = 'b'; mode_c[ml + 1] = 0; }
   }
   FILE* fp = nullptr;  // R12：规范 §8 创建即 nullptr
 #ifdef _WIN32
@@ -1825,9 +1851,6 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 #endif
   if (!fp)
     pyl_error(vm, EXC_IO, "cannot open '%s' (mode '%s')", path->data, mode_c);
-  bool writable = strchr(mode_c, 'w') != nullptr || strchr(mode_c, 'a') != nullptr ||
-                  strchr(mode_c, '+') != nullptr;
-  bool binary = strchr(mode_c, 'b') != nullptr;
   return v_ptrv(pyl_new_file(vm, fp, writable, binary, enc_name, errs_name, path, mode_s));
 }
 
@@ -1898,6 +1921,8 @@ void rt_register_core(VM& vm) {
   reg_native(vm, "next", n_next);
   reg_native(vm, "callable", n_callable);
   reg_native(vm, "input", n_input);
+  reg_native(vm, "quit", n_quit);  // sys.exit 同型硬退出（REPL 退出主力）
+  reg_native(vm, "exit", n_quit);
   reg_native(vm, "super", n_super);
   reg_native(vm, "open", n_open);
   reg_native(vm, "property", n_property);
@@ -2016,6 +2041,9 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->prim_types[PK_DECIMAL] = new_prim_type(*vm, "Decimal", PK_DECIMAL);      // decimal（v0.15）
   vm->prim_types[PK_DECCTX] = new_prim_type(*vm, "Context", PK_DECCTX);
   vm->prim_types[PK_U32STR] = new_prim_type(*vm, "u32str", PK_U32STR);        // u32str（2026-11-24 u32str 轮）
+  vm->prim_types[PK_CSVDIALECT] = new_prim_type(*vm, "Dialect", PK_CSVDIALECT);  // _csv（2026-11-24 csv 轮）
+  vm->prim_types[PK_CSVREADER] = new_prim_type(*vm, "reader", PK_CSVREADER);
+  vm->prim_types[PK_CSVWRITER] = new_prim_type(*vm, "writer", PK_CSVWRITER);
   vm->frozenset_type = new_prim_type(*vm, "frozenset", PK_SET);
   // bool <: int
   vm->prim_types[PK_BOOL] = new_prim_type_with_base(*vm, "bool", PK_BOOL, vm->prim_types[PK_INT]);
@@ -2114,6 +2142,7 @@ void vm_bootstrap(VM& vm) {
   rt_register_decimal_core(vm);  // __decimal 模块（v0.15，libmpdec 底座；信号类由脚本
                                  // decimal.pyl 运行期注册——无 prelude 时序依赖）
   rt_register_base64_core(vm);   // __base64 模块（编解码内核；base64.pyl 前端懒载）
+  rt_register_csv(vm);          // _csv 模块（2026-11-24 csv 轮；Error 类同 re/zlib 时序）
   rt_run_script_modules(vm);
 }
 

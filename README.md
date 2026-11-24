@@ -15,6 +15,7 @@ bash build.sh                 # 构建 build/pylua build/pyluac build/tests（�
 ./build/pyluac -d script.pyl  # 反汇编字节码
 ./build/pylua --test-suite tests/suite   # 一致性测试
 ./build/tests                 # C++ 单元测试
+bash build.sh asan            # ASan 内存检测档（🔴默认不跑，仅显式要求；须 MSYS2 ucrt64 工具链——见使用说明 §1）
 ```
 
 ## 语言示例
@@ -82,7 +83,7 @@ print(sum(g))                                # 14
 - **指令集**：`op(7) A(8) k(1) B(8) C(8)`，Lua 5.4 同型；63 条指令
 - **对象模型**：C3 多继承、魔术方法子集（比较全序推导/`__eq__` 反射）、@property/@classmethod/@staticmethod、f-string、四种推导式、生成器/协程、`yield from`、仅关键字参数、星号解包、切片赋值
 - **字节码分发**：`pyluac -o` 输出 **XTEA 加密 .plc**（防提取/防篡改；`--plain` 出调试明文）
-- **标准库**：math / time / random / sys / os / json / gc / weakref / cProfile / zlib（v0.13，miniz 底座）/ ctypes（v0.15，libffi 底座）/ decimal（libmpdec 底座，`__decimal` 内置原生核心+decimal.pyl 前端）+ itertools / functools / collections / argparse / pathlib / logging / socket（同步 TCP）/ datetime / serialize / subprocess / codecs / gzip / zipfile / asyncio（含 TaskGroup）/ threads + 文件 I/O（`open`/`with`/行迭代；`sys.argv`/`stdout`/`stderr` CLI 全通）
+- **标准库**：math / time / random / sys / os / json / gc / weakref / cProfile / zlib（v0.13，miniz 底座）/ ctypes（v0.15，libffi 底座）/ decimal（libmpdec 底座，`__decimal` 内置原生核心+decimal.pyl 前端）/ csv（`_csv` 内置原生内核+csv.pyl 前端，2026-11-24 重做）+ itertools / functools / collections / argparse / pathlib / logging / socket（同步 TCP）/ datetime / serialize / subprocess / codecs / gzip / zipfile / asyncio（含 TaskGroup）/ threads + 文件 I/O（`open`/`with`/行迭代；`sys.argv`/`stdout`/`stderr` CLI 全通）
 - **第三方嵌入（v0.13）**：[嵌入指南](docs/嵌入指南.md)——Engine API（def/def_class/call/call_async + `Value` 透传与 `hold` 持久根）；`./build.sh` 一键产 `build/embed-kit/`（静态库 + 动态库 + 头件包），干净目录单命令编译链接
 - **.plz 单文件分发（v0.13）**：zip 归档当 sys.path 库路径——源码 `.pyl`/`.py` / 藏源 `.plc` / 原生 `.pil` / 数据共容一档（`import` 多轮探测，源码恒先于字节码；超越 CPython zipimport——其 zip 内 `.pyd` 不可导）
 

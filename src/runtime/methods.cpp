@@ -939,8 +939,11 @@ static Value m_list_append(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value m_list_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   List* l = as_list(vm, MSELF, "extend");
-  Value it = pyl_getiter(vm, MARG(1)), out;
-  while (pyl_iternext(vm, it, &out)) list_push(vm, l, out);
+  // R6 同类窗收编（2026-11-24 csv 轮审计）：裸 it（容器源=现造 T_ITER / 脚本 __iter__
+  // 现造迭代器）无根跨 iternext+push——emergency 或 __next__ 内 gc_check 可扫
+  IterGuard ig(vm, MARG(1));
+  Value out;
+  while (ig.next(&out)) list_push(vm, l, out);
   return VAL_NONE;
 }
 static void list_make_room(VM& vm, List* l) {
@@ -1989,9 +1992,10 @@ static Value m_ba_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
     b->size += n;
     return VAL_NONE;
   }
-  uint32_t pin = gc_pin(vm, MSELF);  // 迭代源可为生成器：跨 resume 挂根
-  Value it = pyl_getiter(vm, src), out;
-  while (pyl_iternext(vm, it, &out)) {
+  uint32_t pin = gc_pin(vm, MSELF);  // 迭代源可为生成器：跨 resume 挂根（接收者防御钉）
+  IterGuard ig(vm, src);  // it 挂根（同 m_list_extend——2026-11-24 csv 轮审计收编）
+  Value out;
+  while (ig.next(&out)) {
     int64_t v;
     if (!v_as_int64(vm, out, &v) || v < 0 || v > 255)
       pyl_error(vm, EXC_VALUE, "byte must be in range(0, 256)");

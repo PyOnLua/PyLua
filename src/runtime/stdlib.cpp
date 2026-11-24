@@ -259,8 +259,9 @@ static Value rd_choice(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   NA1();
   Rooted<List*> l(vm, pyl_new_list(vm));  // L3：物化挂根（同 rd_sample——OOM 构造窗）
-  Value it = pyl_getiter(vm, ARG(0)), out;
-  while (pyl_iternext(vm, it, &out)) list_push(vm, l, out);
+  IterGuard ig(vm, ARG(0));  // it 挂根（2026-11-24 csv 轮审计：n_sorted 同修收编）
+  Value out;
+  while (ig.next(&out)) list_push(vm, l, out);
   if (l->size == 0) pyl_error(vm, EXC_INDEX, "choice from empty sequence");
   return l->items[rng_next() % l->size];
 }
@@ -321,8 +322,9 @@ static Value rd_sample(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_error(vm, EXC_VALUE, "sample: k must be non-negative int");
   List* l = pyl_new_list(vm);
   uint32_t pin = gc_pin(vm, v_ptrv(l));  // 物化跨 iternext（可入脚本 __next__ 触发 GC）
-  Value it = pyl_getiter(vm, ARG(0)), out;
-  while (pyl_iternext(vm, it, &out)) list_push(vm, l, out);
+  IterGuard ig(vm, ARG(0));  // it 挂根（2026-11-24 csv 轮审计收编）
+  Value out;
+  while (ig.next(&out)) list_push(vm, l, out);
   if (k > (int64_t)l->size) {
     gc_unpin(vm, pin);
     pyl_error(vm, EXC_VALUE, "sample larger than population");
