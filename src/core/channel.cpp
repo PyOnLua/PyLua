@@ -612,6 +612,8 @@ void rt_register_threads(VM& vm) {
   };
   for (auto& e : FNS) {
     Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
+    n->name = nullptr;  // 先清（2026-11-24 R11）：pyl_str_c 的 emergency traverse 读
+                        // n->name——垃圾指针即 AV（methods.cpp reg_method 同型）
     n->name = pyl_str_c(vm, e.name);
     n->fn = e.fn;
     n->user = nullptr;

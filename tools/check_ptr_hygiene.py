@@ -30,11 +30,17 @@ SKIP_TOKENS = {"this", "p", "q"}  # 过短名不单独豁免——按位置判�
 
 
 def function_spans(lines):
-    """启发式切函数：深度 0→1 的 '{' 且所在行或前行含 '('（函数签名特征）。
+    """启发式切函数：'{' 开块且所在行或前行含 '('（函数签名特征）。
+
+    2026-11-24 重大修复：原版要求深度 0→1 起点——`namespace pyl {` 内的一切函数
+    （即 src/core|runtime|vm 的全部运行时代码）从不入跨度，P1/P3 对其一直空转
+    （报 0 是真空）。改为：任意深度可开函数跨度（排除 namespace/class 等关键字行），
+    记起始深度，深度回退到起始值即闭合。
     计深前剥离注释与字符串/字符字面量（防消息文本内花括号带偏深度）。"""
     spans = []
     depth = 0
     start = None
+    start_depth = 0
     sig = False
     for i, raw in enumerate(lines):
         ln = strip_code(raw)
@@ -43,12 +49,15 @@ def function_spans(lines):
         sig = sig or ("(" in ln)
         for ch in ln:
             if ch == "{":
-                if depth == 0 and sig and not re.match(r"\s*(namespace|extern|class|struct|enum|union)\b", ln):
+                if start is None and sig and "(" in ln and \
+                        not re.match(r"\s*(namespace|extern|class|struct|enum|union)\b", ln) and \
+                        not re.match(r"\s*(if|for|while|switch|else|do)\b", ln):
                     start = i
+                    start_depth = depth
                 depth += 1
             elif ch == "}":
                 depth -= 1
-                if depth == 0 and start is not None:
+                if start is not None and depth == start_depth:
                     spans.append((start, i))
                     start = None
                     sig = False
@@ -100,7 +109,7 @@ def strip_comment(ln):
 
 
 def check_file(path):
-    p1, p3, p2 = [], [], []
+    p1, p3, p4, p2 = [], [], [], []
     raw = path.read_text(encoding="utf-8", errors="replace").splitlines()
     st = [False]
     lines = [strip_code(r, st) for r in raw]  # 统一剥离注释/字符串后再分析
@@ -137,7 +146,7 @@ def check_file(path):
                 noreturn = True
                 for j in range(i, min(exit_j, b + 1)):
                     l2 = strip_code(lines[j])
-                    if re.search(r"\b(return|pyl_error|pyl_throw|abort|exit)\b", l2):
+                    if re.search(r"\b(return|pyl_error|pyl_throw|codec_err|zthrow|abort|exit)\b", l2):
                         noreturn = False
                         break
                 cleared = False
@@ -163,6 +172,31 @@ def check_file(path):
             for m in ALLOC_RE.finditer(ln):
                 p3.append((i + 1, m.group(1), ln.strip()[:90]))
 
+        # P4（2026-11-24 GC 中止定谳轮）：vm.alloc_fn 结果未判空即解引用——分配失败
+        # （NULL）路径直接写/读即访问违例（slice_container 偏移表历史形态；应改走
+        # pyl_realloc_checked 或显式判空后使用）。P3 的覆写形态由 P3 报，此处只管
+        # "取结果→先解引用后判空/全程无判空"
+        for i, ln in body:
+            for m in re.finditer(r"(\w+)\s*=\s*(?:\([^)]*\)\s*)?vm\s*\.\s*alloc_fn\s*\(", ln):
+                name = m.group(1)
+                if "// nonull:" in ln:
+                    continue
+                checked = False
+                for j in range(i + 1, min(i + 13, b + 1)):
+                    l2 = strip_code(lines[j])
+                    if re.search(rf"if\s*\(\s*(!\s*)?(?:\w+(?:->|\.)\s*)*\b{re.escape(name)}\b", l2) or \
+                            re.search(rf"\b{re.escape(name)}\b\s*==\s*(?:nullptr|NULL|0)\b", l2) or \
+                            re.search(r"\b(?:nullptr|NULL|0)\b\s*==\s*" + re.escape(name), l2):
+                        checked = True
+                        break
+                    if re.search(rf"(?:->|\[)\s*$", l2) or \
+                            re.search(rf"\b{re.escape(name)}\s*(?:->|\[)", l2) or \
+                            re.search(rf"(?:memcpy|memset|memmove)\s*\([^;]*\b{re.escape(name)}\b", l2):
+                        p4.append((i + 1, name, ln.strip()[:90]))
+                        break
+                    if re.search(rf"\b{re.escape(name)}\s*=[^=]", l2):
+                        break  # 换持
+
     # P2：类成员裸指针无 NSDMI（class 体内）
     in_class = 0
     for i, ln in enumerate(lines):
@@ -176,23 +210,25 @@ def check_file(path):
             m = MEMBER_RE.match(ln)
             if m and "= nullptr" not in ln and "= {}" not in ln and "(" not in ln:
                 p2.append((i + 1, m.group(1), ln.strip()[:90]))
-    return p1, p3, p2
+    return p1, p3, p4, p2
 
 
 def main():
     total_fail = 0
     files = sorted(p for p in (ROOT / "src").rglob("*") if p.suffix in (".cpp", ".h"))
     for f in files:
-        p1, p3, p2 = check_file(f)
+        p1, p3, p4, p2 = check_file(f)
         rel = f.relative_to(ROOT)
         for ln, name, code in p1:
             print(f"P1 {rel}:{ln} 悬垂/双删风险：释放 '{name}' 后未置空仍被引用 | {code}")
         for ln, name, code in p3:
             print(f"P3 {rel}:{ln} alloc_fn 覆写旧指针：'{name}' 失败即丢旧块 | {code}")
+        for ln, name, code in p4:
+            print(f"P4 {rel}:{ln} alloc_fn 结果未判空即解引用：'{name}'（NULL 路径访问违例）| {code}")
         for ln, name, code in p2:
             print(f"P2 {rel}:{ln} 成员裸指针无 NSDMI（信息级）：'{name}' | {code}")
-        total_fail += len(p1) + len(p3) + (len(p2) if STRICT else 0)
-    print(f"== check_ptr_hygiene: P1/P3={total_fail if not STRICT else total_fail} "
+        total_fail += len(p1) + len(p3) + len(p4) + (len(p2) if STRICT else 0)
+    print(f"== check_ptr_hygiene: P1/P3/P4={total_fail} "
           f"({'FAIL' if total_fail else 'PASS'}{' +strict' if STRICT else ''}) ==")
     return 1 if total_fail else 0
 

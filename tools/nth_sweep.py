@@ -58,6 +58,32 @@ def classify(res, baseline_out):
     return "FAIL-其他", f"rc={rc} out={out[:40]!r} err={err[:80]!r}"
 
 
+FORENSIC_SIGS = ("VALIDATE FAIL", "LEAK-PATH", "traverse dispatch failed", "CRASH code=")
+
+
+def bootstrap_allocs(exe):
+    """--auto-window 用：二分定位引导段分配总数（= 对 'pass' 级脚本仍有注入效应的
+    最大 N；u32str 轮实测 stdlib 文件化后 ≈1.42 万）。"""
+    import os
+
+    def affected(n):
+        env = {**os.environ, "PYLUA_ALLOC_FAIL_NTH": str(n)}
+        r = subprocess.run([exe, "-c", "pass"], capture_output=True, text=True,
+                           timeout=60, cwd=ROOT, env=env)
+        return r.returncode != 0 or bool(r.stderr)
+
+    lo, hi = 1, 60000
+    if affected(hi):
+        return hi  # 引导段超上限（异常态——上限内应总能找到无效应点）
+    while lo < hi:  # 找最后一个 affected=True 的 N（=分配总数）
+        mid = (lo + hi + 1) // 2
+        if affected(mid):
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", default=str(ROOT / "build" / "pylua"))
@@ -65,10 +91,32 @@ def main():
     ap.add_argument("--end", type=int, default=6500)
     ap.add_argument("--step", type=int, default=25)
     ap.add_argument("--code", default="print(sum(range(5000)))")
+    # ---- C 组开关（2026-11-24 GC 中止定谳轮，方法论固化）----
+    ap.add_argument("--poison", action="store_true",
+                    help="子进程叠 PYLUA_GC_POISON=1（Win free 不投毒，悬垂读旧值会骗绿；"
+                         "勿同时开 PYLUA_GC_GUARD——guard_snap 中止是假阳性）")
+    ap.add_argument("--repeat", type=int, default=1,
+                    help="同 N 重复次数（概率性异常如 list.sort 错序仅 ~1/4 命中，须 ≥4）")
+    ap.add_argument("--forensics", action="store_true",
+                    help="stderr 含 VALIDATE FAIL / LEAK-PATH / traverse dispatch failed "
+                         "即 FAIL（gdb 掩盖型腐坏靠 validate 显影）")
+    ap.add_argument("--auto-window", action="store_true",
+                    help="先探引导段分配数，把 start 自动抬到脚本体窗口（默认区间只盖引导段）")
     args = ap.parse_args()
 
+    import os
+    child_env_base = dict(os.environ)
+    if args.poison:
+        child_env_base["PYLUA_GC_POISON"] = "1"
+        child_env_base.pop("PYLUA_GC_GUARD", None)
+
+    if args.auto_window:
+        b = bootstrap_allocs(args.exe)
+        print(f"[auto-window] 引导段 ≈{b} 次分配——start {args.start} → {max(args.start, b + 100)}")
+        args.start = max(args.start, b + 100)
+
     base = subprocess.run([args.exe, "-c", args.code], capture_output=True,
-                          text=True, timeout=60, cwd=ROOT)
+                          text=True, timeout=60, cwd=ROOT, env=child_env_base)
     if base.returncode != 0:
         print(f"基线运行失败 rc={base.returncode}: {base.stderr[:200]}")
         return 2
@@ -78,23 +126,30 @@ def main():
     fails = []
     ns = list(range(args.start, args.end + 1, args.step))
     for n in ns:
-        try:
-            r = subprocess.run([args.exe, "-c", args.code], capture_output=True,
-                               text=True, timeout=60, cwd=ROOT,
-                               env={**__import__("os").environ,
-                                    "PYLUA_ALLOC_FAIL_NTH": str(n)})
-        except subprocess.TimeoutExpired:
-            cat, why = "FAIL-其他", "超时"
-        else:
-            cat, why = classify(r, baseline_out)
+        cat = why = None
+        for rep in range(max(1, args.repeat)):
+            try:
+                r = subprocess.run([args.exe, "-c", args.code], capture_output=True,
+                                   text=True, timeout=60, cwd=ROOT,
+                                   env={**child_env_base, "PYLUA_ALLOC_FAIL_NTH": str(n)})
+            except subprocess.TimeoutExpired:
+                cat, why = "FAIL-其他", "超时"
+            else:
+                cat, why = classify(r, baseline_out)
+                if cat == "PASS-自愈" and args.forensics and \
+                        any(sg in r.stderr for sg in FORENSIC_SIGS):
+                    cat, why = "FAIL-法证", next(sg for sg in FORENSIC_SIGS if sg in r.stderr)
+            if cat.startswith("FAIL"):
+                break  # 任一次重复失败即记（自愈须全 K 次一致）
         stats[cat] = stats.get(cat, 0) + 1
         mark = {"PASS-自愈": ".", "PASS-干净致命": "o",
-                "FAIL-崩溃": "X", "FAIL-其他": "?"}[cat]
+                "FAIL-崩溃": "X", "FAIL-其他": "?", "FAIL-法证": "F"}[cat]
         print(f"N={n:<5} {mark} {cat}" + (f"  ({why})" if why else ""), flush=True)
         if cat.startswith("FAIL"):
             fails.append((n, cat, why))
 
-    print(f"\n== nth_sweep {args.start}..{args.end} step {args.step}："
+    print(f"\n== nth_sweep {args.start}..{args.end} step {args.step} repeat={args.repeat}"
+          f"{' +poison' if args.poison else ''}{' +forensics' if args.forensics else ''}："
           + " ".join(f"{k}={v}" for k, v in sorted(stats.items())))
     if fails:
         print("FAIL 清单：")
