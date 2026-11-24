@@ -24,6 +24,11 @@ gc_trav_* 函数覆盖**。本脚本在源码层做 grep 级 diff：
      已根对象字段 / 首个重入行自身即挂入容器值位）→ 报。字段写定义形态
      （`X->f = pyl_new_dict`）天然通过。豁免：行内 `// nopin: 理由` 或
      FUNC_WHITELIST（freeze 窗等，须写理由）。
+     R5b（2026-11-24 u32str 轮）：gc_alloc 的 emergency 窗（分配失败→gc_full→重试）
+     同样是 GC 点——fresh 构造物活跃窗内、保护事件前的**再次构造分配**
+     （`= pyl_new_{list,dict,set,bytearray,u32str}(`）同报（list.sort 四缓冲
+     先建完再挂根→sorted 随机错序的静态特征；旧版"无重入调用整函数跳过"是其
+     漏报根因）。边界：pyl_new_tuple/pyl_str_new 同类窗暂不纳入（波及面大）。
   R6 迭代器：pyl_getiter 结果局部同上（var 级保护；IterGuard 构造行天然通过）。
   R7 StrBuf：声明局部 StrBuf 的函数须有 pyl_sb_register/SbGuard（codec.cpp 文件
      级白名单=手工 free_buf 纪律；行内 `// nosb: 理由` 豁免；StrBuf 成员函数签名
@@ -165,6 +170,10 @@ FUNC_WHITELIST = {
 }
 
 FRESH_CTOR = re.compile(r"^(?!\s*//).*?(\w+)\s*=\s*(pyl_new_(?:list|dict|set|bytearray|u32str))\s*\(")
+# R5b（2026-11-24 u32str 轮）：gc_alloc 的 emergency 窗同样是 GC 点——fresh 构造物未保护
+# 期间的**再次构造分配**（list.sort 四缓冲先建完再挂根→sorted 随机错序的静态特征）。
+# 边界记档：本轮覆盖容器族 ctor；pyl_new_tuple/pyl_str_new 同类窗存在但波及面大，暂不纳入
+FRESH_CTOR_CALL = re.compile(r"=\s*pyl_new_(?:list|dict|set|bytearray|u32str)\s*\(")
 GETITER_ASSIGN = re.compile(r"^(?!\s*//).*?(\w+)\s*=\s*pyl_getiter\s*\(")
 GUARD_CTOR_LINE = re.compile(r"\b(?:Rooted<|PinGuard|IterGuard)\b")
 CONTROL_KW = re.compile(r"^\s*(?:if|for|while|switch|else|do|namespace|extern|struct|enum|}|#)")
@@ -223,7 +232,11 @@ def check_construct_window(files_text):
             code = [ln.split("//")[0] for ln in lines]  # 注释剥离（英文单词误拉长活跃窗）
             re_lines = [i for i, ln in enumerate(code)
                         if any(re.search(rf"\b{c}\s*\(", ln) for c in REENTRY_CALLS)]
-            if not re_lines:
+            # R5b 危险行：再次构造分配（含无脚本重入的纯分配函数——旧版 `if not re_lines:
+            # continue` 会整函数跳过，list.sort 四缓冲形态即漏报根因）
+            ctor_lines = [i for i, ln in enumerate(code) if FRESH_CTOR_CALL.search(ln)]
+            haz_lines = sorted(set(re_lines) | set(ctor_lines))
+            if not haz_lines:
                 continue
             for i, line in enumerate(code):
                 for pat, tag in ((FRESH_CTOR, "R5 构造窗"), (GETITER_ASSIGN, "R6 迭代器")):
@@ -246,9 +259,11 @@ def check_construct_window(files_text):
                                                    or re.search(rf"\b{ve}\s*=[^=]", code[j]))), None)
                     if next_def is not None and next_def <= last:
                         last = next_def - 1
-                    first_re = next((j for j in re_lines if i < j <= last), None)
+                    first_re = next((j for j in haz_lines if i < j <= last), None)
                     if first_re is None:
-                        continue  # 活跃窗内无重入
+                        continue  # 活跃窗内无危险行
+                    is_ctor_hazard = first_re in ctor_lines and first_re not in re_lines
+                    what_h = ("再次构造分配（gc_alloc 紧急窗）" if is_ctor_hazard else "重入调用")
                     window = "\n".join(code[i:first_re])
                     re_line = code[first_re]
                     if re.search(rf"gc_pin\s*\([^;]*\b{ve}\b", window):
@@ -271,9 +286,10 @@ def check_construct_window(files_text):
                             re.search(rf"\blist_push\s*\([^;]*,[^;]*\b{ve}\b", re_line):
                         continue  # 首个重入行自身即挂入容器（值/键位入根；容器位不算）
                     what = m.group(2) if pat is FRESH_CTOR else "pyl_getiter"
+                    tag2 = "R5b 构造分配窗" if is_ctor_hazard else tag
                     fails.append(
-                        f"[{tag}] {fname_short} {fn}(): 局部 `{var}`（{what}）活跃窗内"
-                        f"重入调用（函数体 L+{first_re}）前无 var 级保护")
+                        f"[{tag2}] {fname_short} {fn}(): 局部 `{var}`（{what}）活跃窗内"
+                        f"{what_h}（函数体 L+{first_re}）前无 var 级保护")
     return fails
 
 

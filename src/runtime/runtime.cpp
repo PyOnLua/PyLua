@@ -648,10 +648,15 @@ static Value n_map(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 2);  // fn + 至少一个可迭代；多位对齐 zip（最短耗尽）
   int nits = nargs - 1;
   Value* iters = (Value*)alloca(nits * sizeof(Value));
-  for (int i = 0; i < nits; i++) iters[i] = pyl_getiter(vm, ARG(i + 1));
+  uint32_t* ip = (uint32_t*)alloca(nits * sizeof(uint32_t));
+  // 逐个即 pin（2026-11-24 GC 中止定谳轮，n_zip 同型）：getiter 可跑用户 __iter__——
+  // 后位迭代器创建窗会收走前位 fresh 迭代器（原"iters 集元组"整建后才挂根同窗）
+  for (int i = 0; i < nits; i++) {
+    iters[i] = pyl_getiter(vm, ARG(i + 1));
+    ip[i] = gc_pin(vm, iters[i]);
+  }
   List* out = pyl_new_list(vm);
   uint32_t pl = gc_pin(vm, v_ptrv(out));
-  uint32_t pi = gc_pin(vm, v_ptrv(pyl_new_tuple(vm, iters, (uint32_t)nits)));  // 迭代器集挂根（n_zip 同型）
   Value* vals = (Value*)alloca(nits * sizeof(Value));
   uint32_t* vp = (uint32_t*)alloca(nits * sizeof(uint32_t));
   while (true) {
@@ -670,7 +675,7 @@ static Value n_map(VM& vm, uint32_t args_base, int nargs, Dict*) {
     list_push(vm, out, r);
     for (int k = 0; k < nits; k++) gc_unpin(vm, vp[k]);
   }
-  gc_unpin(vm, pi);
+  for (int i = 0; i < nits; i++) gc_unpin(vm, ip[i]);
   gc_unpin(vm, pl);
   return v_ptrv(out);
 }
@@ -1134,9 +1139,13 @@ static Value n_unpack_ex(VM& vm, uint32_t args_base, int nargs, Dict*) {
   for (int64_t i = before; i < (int64_t)l->size - after; i++)
     list_push(vm, mid, l->items[i]);
   Tuple* head = pyl_new_tuple(vm, l->items, (uint32_t)before);
-  Tuple* tail = pyl_new_tuple(vm, l->items + l->size - after, (uint32_t)after);
+  uint32_t ph = gc_pin(vm, v_ptrv(head));  // 建即钉（2026-11-24 GC 中止定谳轮）：tail 的
+  Tuple* tail = pyl_new_tuple(vm, l->items + l->size - after, (uint32_t)after);  // ctor 窗会收走 head；
+  uint32_t pt2 = gc_pin(vm, v_ptrv(tail));  // parts 外层元组窗同样收 head/tail（同因）
   Value parts[3] = {v_ptrv(head), v_ptrv(mid), v_ptrv(tail)};
   Value r = v_ptrv(pyl_new_tuple(vm, parts, 3));
+  gc_unpin(vm, pt2);
+  gc_unpin(vm, ph);
   gc_unpin(vm, pin_m);
   gc_unpin(vm, pin_l);
   return r;
@@ -1339,20 +1348,31 @@ static Value n_all(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value n_zip(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs == 0) return v_ptrv(pyl_new_list(vm));
   Value* iters = (Value*)alloca(nargs * sizeof(Value));
-  for (int i = 0; i < nargs; i++) iters[i] = pyl_getiter(vm, ARG(i));
+  uint32_t* ip = (uint32_t*)alloca(nargs * sizeof(uint32_t));
+  // 逐个即 pin（2026-11-24 GC 中止定谳轮，对齐 n_map）：getiter 可跑用户 __iter__——
+  // 后位迭代器创建窗会收走前位 fresh 迭代器（原"iters 集元组"整建后才挂根同窗）
+  for (int i = 0; i < nargs; i++) {
+    iters[i] = pyl_getiter(vm, ARG(i));
+    ip[i] = gc_pin(vm, iters[i]);
+  }
   List* out = pyl_new_list(vm);
   uint32_t pin_l = gc_pin(vm, v_ptrv(out));
-  uint32_t pin_i = gc_pin(vm, v_ptrv(pyl_new_tuple(vm, iters, (uint32_t)nargs)));  // 迭代器集挂根
   Value* vals = (Value*)alloca(nargs * sizeof(Value));
+  uint32_t* vp = (uint32_t*)alloca(nargs * sizeof(uint32_t));
   while (true) {
-    bool done = false;
-    for (int i = 0; i < nargs; i++) {
-      if (!pyl_iternext(vm, iters[i], &vals[i])) { done = true; break; }
+    int got = 0;
+    for (; got < nargs; got++) {
+      if (!pyl_iternext(vm, iters[got], &vals[got])) break;
+      vp[got] = gc_pin(vm, vals[got]);  // 分配窗防护（n_map 同型）：后续 iternext（用户
+    }                                   // __next__）/ 元组 ctor 均可触发 GC
+    if (got < nargs) {
+      for (int k = 0; k < got; k++) gc_unpin(vm, vp[k]);
+      break;
     }
-    if (done) break;
     list_push(vm, out, v_ptrv(pyl_new_tuple(vm, vals, (uint32_t)nargs)));
+    for (int k = 0; k < nargs; k++) gc_unpin(vm, vp[k]);
   }
-  gc_unpin(vm, pin_i);
+  for (int i = 0; i < nargs; i++) gc_unpin(vm, ip[i]);
   gc_unpin(vm, pin_l);
   return v_ptrv(out);
 }
