@@ -1056,6 +1056,9 @@ static PrimKind prim_kind(VM& vm, Value v) {
     case T_DECIMAL: return PK_DECIMAL;  // decimal（v0.15）
     case T_DECCTX: return PK_DECCTX;
     case T_U32STR: return PK_U32STR;    // u32str（2026-11-24 u32str 轮）
+    case T_CSVDIALECT: return PK_CSVDIALECT;  // _csv（2026-11-24 csv 轮）
+    case T_CSVREADER: return PK_CSVREADER;
+    case T_CSVWRITER: return PK_CSVWRITER;
     default: return PK_NONE;
   }
 }
@@ -1108,6 +1111,9 @@ const char* pyl_type_name(VM& vm, Value v) {
     case T_BYTES: return "bytes";
     case T_BYTEARRAY: return "bytearray";
     case T_U32STR: return "u32str";  // 2026-11-24 u32str 轮
+    case T_CSVDIALECT: return "Dialect";  // _csv（2026-11-24 csv 轮；prim 类型对象同名）
+    case T_CSVREADER: return "reader";
+    case T_CSVWRITER: return "writer";
     case T_CHANNEL: return "threads.Channel";   // threads（v0.10）
     case T_THREAD: return "threads.Thread";
     case T_REGEX: return "re.Pattern";
@@ -1589,6 +1595,21 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
     if (str_eq(name, pyl_str_c(vm, "real"))) return obj;
     if (str_eq(name, pyl_str_c(vm, "imag"))) return pyl_int(vm, 0);
   }
+  // _csv 三对象数据属性（2026-11-24 csv 轮）：Dialect 八参只读（csv_mod 拦截）+
+  // reader.dialect/line_num + writer.dialect（未命中落方法表 writerow/writerows）
+  if (v_is_ptr(obj) && v_ptr(obj)->tt == T_CSVDIALECT) {
+    Value av;
+    if (csv_dialect_getattr(vm, (CsvDialect*)v_ptr(obj), name, &av)) return av;
+  }
+  if (v_is_ptr(obj) && v_ptr(obj)->tt == T_CSVREADER) {
+    CsvReader* r = (CsvReader*)v_ptr(obj);
+    if (str_eq(name, pyl_str_c(vm, "dialect"))) return r->dialect;
+    if (str_eq(name, pyl_str_c(vm, "line_num"))) return pyl_int(vm, (int64_t)r->line_num);
+  }
+  if (v_is_ptr(obj) && v_ptr(obj)->tt == T_CSVWRITER) {
+    if (str_eq(name, pyl_str_c(vm, "dialect")))
+      return ((CsvWriter*)v_ptr(obj))->dialect;
+  }
   // 原生类型方法表
   PrimKind k = prim_kind(vm, obj);
   if (vm.method_tables[k]) {
@@ -1895,8 +1916,9 @@ static void list_assign_slice(VM& vm, List* l, Slice* sl, Value val) {
   List* vals = pyl_new_list(vm);
   uint32_t pin = gc_pin(vm, v_ptrv(vals));
   {
-    Value it = pyl_getiter(vm, val), out;
-    while (pyl_iternext(vm, it, &out)) list_push(vm, vals, out);
+    IterGuard ig(vm, val);  // it 挂根（2026-11-24 csv 轮审计：n_sorted 同修收编）
+    Value out;
+    while (ig.next(&out)) list_push(vm, vals, out);
   }
   // unpin 后移（2026-11-23）：原在迭代结束即撤——st==1 路径 pyl_realloc_checked
   // 扩容（1697）的 emergency GC 可收未挂根 vals，1702 再读 items 即悬挂
@@ -1973,8 +1995,9 @@ static void bytearray_assign_slice(VM& vm, ByteArray* b, Slice* sl, Value val) {
   } else {
     tmp = pyl_new_bytearray(vm, nullptr, 0);
     pin = gc_pin(vm, v_ptrv(tmp));
-    Value it = pyl_getiter(vm, val), out;
-    while (pyl_iternext(vm, it, &out)) {
+    IterGuard ig(vm, val);  // it 挂根（2026-11-24 csv 轮审计收编）
+    Value out;
+    while (ig.next(&out)) {
       int64_t bv;
       if (!v_as_int64(vm, out, &bv) || bv < 0 || bv > 255)
         pyl_error(vm, EXC_VALUE, "byte must be in range(0, 256)");
@@ -2261,6 +2284,7 @@ bool pyl_truthy(VM& vm, Value v) {
   switch (o->tt) {
     case T_LIST: return ((List*)o)->size != 0;
     case T_DICT: return ((Dict*)o)->elive != 0;
+    case T_SET: return ((Set*)o)->items->elive != 0;  // 空 set 假值（2026-11-24 csv 轮显影的存量缺支：漏判恒真——DictWriter 的 keys()-set() 差集空集误判长行）
     case T_TUPLE: return ((Tuple*)o)->len != 0;
     case T_STR: return ((Str*)o)->len != 0;
     case T_BYTES: return ((Bytes*)o)->len != 0;
@@ -2494,6 +2518,7 @@ Value pyl_getiter(VM& vm, Value v) {
       }
       case T_FILE:    // 文件即自身迭代器（耗尽语义同 Python）
       case T_COROUTINE: return v;  // 生成器即迭代器
+      case T_CSVREADER: return v;  // _csv.reader 即自身迭代器（2026-11-24 csv 轮）
       case T_INSTANCE: {
         Instance* in = (Instance*)o;
         Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__iter__"));
@@ -2625,6 +2650,14 @@ bool pyl_iternext(VM& vm, Value iter, Value* out) {
     if (co->status == CO_DEAD) return false;  // 正常 return → 耗尽
     *out = r;
     return true;
+  }
+  if (o->tt == T_CSVREADER) {  // _csv.reader 行前进（2026-11-24 csv 轮）
+    // 咽喉点内置 pin（同 T_INSTANCE 分支纪律）：解析循环内多次重入（输入迭代器
+    // __next__/字段串分配/str_to_double 报错路径）——reader 及其字段表挂根
+    uint32_t pi = gc_pin(vm, iter);
+    bool more = csv_reader_next(vm, iter, out);
+    gc_unpin(vm, pi);
+    return more;
   }
   if (o->tt == T_INSTANCE) {
     Instance* in = (Instance*)o;

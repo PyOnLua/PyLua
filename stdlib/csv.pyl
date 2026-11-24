@@ -1,0 +1,426 @@
+# csv —— CSV 文件读写/嗅探（CPython 3.12 对齐）
+# 双层构成（2026-11-24 csv 轮，base64/decimal 同型分层）：本文件 = 公共 API 形状
+#（Dialect 脚本类/excel·excel_tab·unix_dialect/DictReader/DictWriter/Sniffer/注册表
+# 再导出）；解析/写出状态机在内置原生模块 _csv（T_CSVREADER/T_CSVWRITER/
+# T_CSVDIALECT 三对象）。import csv 触发本文件 → import _csv 缓存命中。
+#
+# 语义对齐要点（对拍 CPython 3.12）：
+# - reader 九态机/两遍 writer join/dialect 校验/注册表/field_size_limit 全在 _csv
+#   native（错误文案逐条对齐）；
+# - 本层偏差改写：max(key=) 未实现 → 模块内 _maxby；dict.keys() - list → 先
+#   set(...)；complex 无内建 → float（CPython 3.10 同款兜底）；self.__class__ →
+#   type(self)；无 types 模块 → 去 __class_getitem__；正则占有量词（*+）本仓 re
+#   不支持 → 贪婪 *（该组模式匹配集不变）；正则不用 raw string（本仓 lexer 对
+#   raw 串内 \' 提前收尾——改普通串双反斜杠书写）。
+# 已知偏差（详见 docs/已知问题.md csv 节）：__all__ 不被 from csv import * 识别
+#（本仓通用行为，会多带出 re/StringIO）；type(r).__name__ 为 'reader'
+#（CPython '_csv.reader'）；Dialect/reader/writer 为专有 native 类型不可脚本继承。
+
+import re
+from _csv import (QUOTE_MINIMAL, QUOTE_ALL, QUOTE_NONNUMERIC, QUOTE_NONE,
+                  QUOTE_NOTNULL, QUOTE_STRINGS,
+                  Error, __version__, __doc__,
+                  writer, reader, register_dialect, unregister_dialect,
+                  get_dialect, list_dialects, field_size_limit)
+from _csv import Dialect as _Dialect
+
+from io import StringIO
+
+__all__ = ["QUOTE_MINIMAL", "QUOTE_ALL", "QUOTE_NONNUMERIC", "QUOTE_NONE",
+           "QUOTE_STRINGS", "QUOTE_NOTNULL",
+           "Error", "Dialect", "__doc__", "excel", "excel_tab",
+           "field_size_limit", "reader", "writer",
+           "register_dialect", "get_dialect", "list_dialects", "Sniffer",
+           "unregister_dialect", "__version__", "DictReader", "DictWriter",
+           "unix_dialect"]
+
+
+def _maxby(items, key):
+    # max(items, key=key) 的本仓等价（内建 max 静默忽略 key=——已知问题记档）
+    best = None
+    best_v = None
+    first = True
+    for it in items:
+        v = key(it)
+        if first or v > best_v:
+            first = False
+            best_v = v
+            best = it
+    return best
+
+
+class Dialect:
+    """描述 CSV 方言（须子类化——见 csv.excel）。合法属性：delimiter、quotechar、
+    escapechar、doublequote、skipinitialspace、lineterminator、quoting、strict。"""
+    _name = ""
+    _valid = False
+    # 占位
+    delimiter = None
+    quotechar = None
+    escapechar = None
+    doublequote = None
+    skipinitialspace = None
+    lineterminator = None
+    quoting = None
+
+    def __init__(self):
+        if type(self) is not Dialect:
+            self._valid = True
+        self._validate()
+
+    def _validate(self):
+        try:
+            _Dialect(self)
+        except TypeError as e:
+            # py2.3 兼容口径（CPython 同注释）：TypeError 转 csv.Error
+            raise Error(str(e))
+
+class excel(Dialect):
+    """Excel 生成的 CSV 文件的常规属性。"""
+    delimiter = ','
+    quotechar = '"'
+    doublequote = True
+    skipinitialspace = False
+    lineterminator = '\r\n'
+    quoting = QUOTE_MINIMAL
+register_dialect("excel", excel)
+
+class excel_tab(excel):
+    """Excel 生成的 TAB 分隔文件的常规属性。"""
+    delimiter = '\t'
+register_dialect("excel-tab", excel_tab)
+
+class unix_dialect(Dialect):
+    """Unix 生成的 CSV 文件的常规属性。"""
+    delimiter = ','
+    quotechar = '"'
+    doublequote = True
+    skipinitialspace = False
+    lineterminator = '\n'
+    quoting = QUOTE_ALL
+register_dialect("unix", unix_dialect)
+
+
+class DictReader:
+    def __init__(self, f, fieldnames=None, restkey=None, restval=None,
+                 dialect="excel", *args, **kwds):
+        if fieldnames is not None and iter(fieldnames) is fieldnames:
+            fieldnames = list(fieldnames)
+        self._fieldnames = fieldnames   # 键列表
+        self.restkey = restkey          # 超长行的收纳键
+        self.restval = restval          # 短行的缺省值
+        self.reader = reader(f, dialect, *args, **kwds)
+        self.dialect = dialect
+        self.line_num = 0
+
+    def __iter__(self):
+        return self
+
+    @property
+    def fieldnames(self):
+        if self._fieldnames is None:
+            try:
+                self._fieldnames = next(self.reader)
+            except StopIteration:
+                pass
+        self.line_num = self.reader.line_num
+        return self._fieldnames
+
+    @fieldnames.setter
+    def fieldnames(self, value):
+        self._fieldnames = value
+
+    def __next__(self):
+        if self.line_num == 0:
+            # 只为副作用：触发表头推断
+            self.fieldnames
+        row = next(self.reader)
+        self.line_num = self.reader.line_num
+
+        # 与基础 reader 不同：不返回空行（否则产出一 dict 全 None 值）
+        while row == []:
+            row = next(self.reader)
+        d = dict(zip(self.fieldnames, row))
+        lf = len(self.fieldnames)
+        lr = len(row)
+        if lf < lr:
+            d[self.restkey] = row[lf:]
+        elif lf > lr:
+            for key in self.fieldnames[lr:]:
+                d[key] = self.restval
+        return d
+
+
+class DictWriter:
+    def __init__(self, f, fieldnames, restval="", extrasaction="raise",
+                 dialect="excel", *args, **kwds):
+        if fieldnames is not None and iter(fieldnames) is fieldnames:
+            fieldnames = list(fieldnames)
+        self.fieldnames = fieldnames    # 键列表
+        self.restval = restval          # 短 dict 的补位值
+        extrasaction = extrasaction.lower()
+        if extrasaction not in ("raise", "ignore"):
+            raise ValueError("extrasaction (%s) must be 'raise' or 'ignore'"
+                             % extrasaction)
+        self.extrasaction = extrasaction
+        self.writer = writer(f, dialect, *args, **kwds)
+
+    def writeheader(self):
+        header = dict(zip(self.fieldnames, self.fieldnames))
+        return self.writerow(header)
+
+    def _dict_to_list(self, rowdict):
+        if self.extrasaction == "raise":
+            wrong_fields = rowdict.keys() - set(self.fieldnames)
+            if wrong_fields:
+                raise ValueError("dict contains fields not in fieldnames: "
+                                 + ", ".join([repr(x) for x in wrong_fields]))
+        return (rowdict.get(key, self.restval) for key in self.fieldnames)
+
+    def writerow(self, rowdict):
+        return self.writer.writerow(self._dict_to_list(rowdict))
+
+    def writerows(self, rowdicts):
+        return self.writer.writerows(map(self._dict_to_list, rowdicts))
+
+
+class Sniffer:
+    '''嗅探 CSV 格式（delimiter、quotechar）——返回 Dialect 类。'''
+    def __init__(self):
+        # 多个候选 delimiter 时的偏好序
+        self.preferred = [',', '\t', ';', ' ', ':']
+
+    def sniff(self, sample, delimiters=None):
+        """按样本返回方言（无法判定时抛 Error）。"""
+        sample = sample.replace('\r\n', '\n').replace('\r', '\n')
+
+        quotechar, doublequote, delimiter, skipinitialspace = \
+                   self._guess_quote_and_delimiter(sample, delimiters)
+        if not delimiter:
+            delimiter, skipinitialspace = self._guess_delimiter(sample,
+                                                                delimiters)
+
+        if not delimiter:
+            raise Error("Could not determine delimiter")
+
+        class dialect(Dialect):
+            _name = "sniffed"
+            lineterminator = '\r\n'
+            quoting = QUOTE_MINIMAL
+            # escapechar = ''
+
+        dialect.doublequote = doublequote
+        dialect.delimiter = delimiter
+        # _csv.reader 不接受空 quotechar
+        dialect.quotechar = quotechar or '"'
+        dialect.skipinitialspace = skipinitialspace
+
+        return dialect
+
+    def _guess_quote_and_delimiter(self, data, delimiters):
+        """在两个同种引号（候选 quotechar）之间找被同一字符（候选 delimiter）前后
+        包夹的文本，如 ,'some text',——引号/delimiter 计数最多者胜。
+
+        🔴正则书写约定（本仓）：占有量词 *+ 不支持 → 贪婪 *；非 raw string
+        （raw 串内 \' 会提前收尾）——反斜杠双写。"""
+        # 引号体：到第一个未加倍的引号为止（懒惰扫描的无回溯展开形）
+        body = '(?:(?P=quote){2}|(?!(?P=quote)).)*'
+        matches = []
+        for restr in ('(?P<delim>[^\\w\\n"\'])(?P<space> ?)(?P<quote>["\'])%s(?P=quote)(?P=delim)',   # ,"...",
+                      '(?:^|\\n)(?P<quote>["\'])%s(?P=quote)(?P<delim>[^\\w\\n"\'])(?P<space> ?)',     #  "...",
+                      '(?P<delim>[^\\w\\n"\'])(?P<space> ?)(?P<quote>["\'])%s(?P=quote)(?:$|\\n)',  # ,"..."
+                      '(?:^|\\n)(?P<quote>["\'])%s(?P=quote)(?:$|\\n)'):                           #  "..."（无 delim 无空格）
+            regexp = re.compile(restr % body, re.DOTALL | re.MULTILINE)
+            matches = regexp.findall(data)
+            if matches:
+                break
+
+        if not matches:
+            # (quotechar, doublequote, delimiter, skipinitialspace)
+            return ('', False, None, 0)
+        quotes = {}
+        delims = {}
+        spaces = 0
+        groupindex = regexp.groupindex()
+        for m in matches:
+            n = groupindex['quote'] - 1
+            key = m[n]
+            if key:
+                quotes[key] = quotes.get(key, 0) + 1
+            try:
+                n = groupindex['delim'] - 1
+                key = m[n]
+            except KeyError:
+                continue
+            if key and (delimiters is None or key in delimiters):
+                delims[key] = delims.get(key, 0) + 1
+            try:
+                n = groupindex['space'] - 1
+            except KeyError:
+                continue
+            if m[n]:
+                spaces += 1
+
+        quotechar = _maxby(quotes, quotes.get)
+
+        if delims:
+            delim = _maxby(delims, delims.get)
+            skipinitialspace = delims[delim] == spaces
+            if delim == '\n':  # 很可能是单列文件
+                delim = ''
+        else:
+            # 无 delimiter——单列引号数据
+            delim = ''
+            skipinitialspace = 0
+
+        # 引号体内出现加倍引号 = doublequote 格式（整字段匹配防跨字段滑动）
+        doublequote = False
+        if delim:
+            resc = re.escape(delim)
+            q = quotechar
+            space = ' *' if delim != ' ' else ''
+            dq_regexp = re.compile(
+                "(?:(?<=" + resc + ")|^)" + space + q
+                + "((?:" + q + q + "|[^" + q + "])*)"
+                + q + "(?:" + resc + "|$)",
+                re.MULTILINE)
+            dquotechar = quotechar * 2
+            doublequote = any(dquotechar in mm.group(1)
+                              for mm in dq_regexp.finditer(data))
+
+        return (quotechar, doublequote, delim, skipinitialspace)
+
+    def _guess_delimiter(self, data, delimiters):
+        """delimiter 应在每行出现相同次数；容忍小偏差（元频率模式法，分块评估）。"""
+        data = list(filter(None, data.split('\n')))
+
+        ascii = [chr(c) for c in range(127)]  # 7-bit ASCII
+
+        # 频率表
+        chunkLength = min(10, len(data))
+        iteration = 0
+        charFrequency = {}
+        modes = {}
+        delims = {}
+        start, end = 0, chunkLength
+        while start < len(data):
+            iteration += 1
+            for line in data[start:end]:
+                for char in ascii:
+                    metaFrequency = charFrequency.get(char, {})
+                    # 频率为 0 也要计数
+                    freq = line.count(char)
+                    metaFrequency[freq] = metaFrequency.get(freq, 0) + 1
+                    charFrequency[char] = metaFrequency
+
+            for char in charFrequency.keys():
+                items = list(charFrequency[char].items())
+                if len(items) == 1 and items[0][0] == 0:
+                    continue
+                # 频率的模式
+                if len(items) > 1:
+                    modes[char] = _maxby(items, lambda x: x[1])
+                    # 模式调整：减去其余频次的合计
+                    items.remove(modes[char])
+                    modes[char] = (modes[char][0], modes[char][1]
+                                   - sum(item[1] for item in items))
+                else:
+                    modes[char] = items[0]
+
+            # 候选 delimiter 表
+            modeList = modes.items()
+            total = float(min(chunkLength * iteration, len(data)))
+            consistency = 1.0
+            threshold = 0.9
+            while len(delims) == 0 and consistency >= threshold:
+                for k, v in modeList:
+                    if v[0] > 0 and v[1] > 0:
+                        if ((v[1]/total) >= consistency and
+                            (delimiters is None or k in delimiters)):
+                            delims[k] = v
+                consistency -= 0.01
+
+            if len(delims) == 1:
+                delim = list(delims.keys())[0]
+                skipinitialspace = (data[0].count(delim) ==
+                                    data[0].count("%c " % delim))
+                return (delim, skipinitialspace)
+
+            # 再分析下一块
+            start = end
+            end += chunkLength
+
+        if not delims:
+            return ('', 0)
+
+        # 多候选：按偏好序
+        if len(delims) > 1:
+            for d in self.preferred:
+                if d in delims.keys():
+                    skipinitialspace = (data[0].count(d) ==
+                                        data[0].count("%c " % d))
+                    return (d, skipinitialspace)
+
+        # 无偏好指示：取计数占优者
+        items = [(v, k) for (k, v) in delims.items()]
+        items.sort()
+        delim = items[-1][1]
+
+        skipinitialspace = (data[0].count(delim) ==
+                            data[0].count("%c " % delim))
+        return (delim, skipinitialspace)
+
+    def has_header(self, sample):
+        # 逐列建类型表：除首行外任一列类型单一（如整数）→ 首行视为标签；类型不可
+        # 判定时按串长计；最后逐列"投票"。
+        # 本仓偏差：complex 无内建 → float（CPython 3.10 无 complex 构建同款兜底）
+        rdr = reader(StringIO(sample), self.sniff(sample))
+
+        header = next(rdr)  # 假设首行为表头
+
+        columns = len(header)
+        columnTypes = {}
+        for i in range(columns):
+            columnTypes[i] = None
+
+        checked = 0
+        for row in rdr:
+            if checked > 20:
+                break
+            checked += 1
+
+            if len(row) != columns:
+                continue  # 跳过列数不齐的行
+
+            for col in list(columnTypes.keys()):
+                thisType = float
+                try:
+                    thisType(row[col])
+                except (ValueError, OverflowError):
+                    # 回退按串长
+                    thisType = len(row[col])
+
+                if thisType != columnTypes[col]:
+                    if columnTypes[col] is None:  # 新列类型
+                        columnTypes[col] = thisType
+                    else:
+                        # 类型不稳：剔除该列
+                        del columnTypes[col]
+
+        # 与首行比对投票
+        hasHeader = 0
+        for col, colType in columnTypes.items():
+            if isinstance(colType, int):  # 串长
+                if len(header[col]) != colType:
+                    hasHeader += 1
+                else:
+                    hasHeader -= 1
+            else:  # 尝试类型转换
+                try:
+                    colType(header[col])
+                except (ValueError, TypeError):
+                    hasHeader += 1
+                else:
+                    hasHeader -= 1
+
+        return hasHeader > 0

@@ -1361,8 +1361,9 @@ static Value bytes_ctor(VM& vm, bool mut, uint32_t args_base, Value a0, int narg
   ByteArray* b = pyl_new_bytearray(vm, nullptr, 0);
   uint32_t pin = gc_pin(vm, v_ptrv(b));
   {
-    Value it = pyl_getiter(vm, a0), out;
-    while (pyl_iternext(vm, it, &out)) {
+    IterGuard ig(vm, a0);  // it 挂根（2026-11-24 csv 轮审计：n_sorted 同修收编）
+    Value out;
+    while (ig.next(&out)) {
       int64_t bv;
       if (!v_as_int64(vm, out, &bv) || bv < 0 || bv > 255)
         pyl_error(vm, EXC_VALUE, "bytes must be in range(0, 256)");
@@ -1480,6 +1481,12 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
       return dec_ctx_construct(vm, args_base, nargs, kw);
     case PK_U32STR:  // 2026-11-24 u32str 轮：u32str() 构造承接（kw 透传——非空即 TypeError）
       return u32str_ctor(vm, args_base, nargs, kw);
+    case PK_CSVDIALECT:  // 2026-11-24 csv 轮：_csv.Dialect([dialect], **fmtparams)
+      return csv_dialect_construct(vm, args_base, nargs, kw);
+    case PK_CSVREADER:
+    case PK_CSVWRITER:  // reader/writer 须经 _csv.reader()/_csv.writer() 工厂（CPython DISALLOW_INSTANTIATION 同义）
+      pyl_error(vm, EXC_TYPE, "cannot create '%s' instances",
+                t->name ? t->name->data : "csv type");
     case PK_LIST: {
       if (nargs == 0) return v_ptrv(pyl_new_list(vm));
       List* l = pyl_new_list(vm);

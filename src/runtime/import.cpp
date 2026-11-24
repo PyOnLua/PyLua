@@ -35,12 +35,14 @@ void pyl_set_script_dir(VM& vm, const char* dir) {
         v_is_ptr(pv) && v_ptr(pv)->tt == T_LIST) {
       List* path = (List*)v_ptr(pv);
       Str* ds = pyl_str_new(vm, d, (uint32_t)n, false);
+      uint32_t pds = gc_pin(vm, v_ptrv(ds));  // 2026-11-24 csv 轮审计：ds 跨 list_push 扩容窗（push 后 memmove/items[0] 仍读）
       if (!(path->size > 0 && v_is_ptr(path->items[0]) &&
             v_ptr(path->items[0])->tt == T_STR && str_eq((Str*)v_ptr(path->items[0]), ds))) {
         list_push(vm, path, v_ptrv(ds));  // 先保容量（size 已 +1）
         memmove(path->items + 1, path->items, (path->size - 1) * sizeof(Value));
         path->items[0] = v_ptrv(ds);
       }
+      gc_unpin(vm, pds);
     }
   }
 }

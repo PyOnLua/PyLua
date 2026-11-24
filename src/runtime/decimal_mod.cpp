@@ -302,8 +302,11 @@ static Value dm_as_tuple(VM& vm, uint32_t ab, int, Dict*) {
     Value dv = v_ptrv(pyl_new_tuple(vm, nullptr, 0));
     uint32_t pd = gc_pin(vm, dv);
     iv3[1] = dv;
-    iv3[2] = v_ptrv(pyl_str_c(vm, mpd_isnan(d) ? "n" : "F"));
+    Str* vs = pyl_str_c(vm, mpd_isnan(d) ? "n" : "F");
+    uint32_t ps = gc_pin(vm, v_ptrv(vs));  // R9 同族（2026-11-24 csv 轮审计）：fresh 串跨外层元组 ctor 窗
+    iv3[2] = v_ptrv(vs);
     t = pyl_new_tuple(vm, iv3, 3);
+    gc_unpin(vm, ps);
     gc_unpin(vm, pd);
   } else {
     char* scis = mpd_to_sci(d, 1);

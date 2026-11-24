@@ -1,0 +1,222 @@
+# 327: csv 模块（2026-11-24 csv 轮）——native _csv 内核 + csv.pyl 前端
+# 期望输出生成：python -X utf8 327_csv.pyl 产出基线（CPython 3.12 对拍逐行一致），
+# 再在末行前手工并入 GC stress 三行（200/2580/5000——gc.stress_on 守卫段仅 PyLua
+# 执行，CPython 侧跳过；三值为确定性断言：生成器源行数/拼行字节数/大字段长）。
+# 覆盖：方言注册表/reader 九态机/严格错误/QUOTE_NONNUMERIC/writer 六 quoting 与边角
+# 错误/DictReader·DictWriter/Sniffer·has_header/unicode 字段/newline='' 文件往返
+#（原始字节断言）/GC stress。
+import csv
+import gc
+import io
+import os
+
+# ---- ① 方言与注册表 ----
+print(csv.__version__)
+print(sorted(csv.list_dialects()))
+print(csv.get_dialect('excel') is csv.get_dialect('excel'))
+print(csv.excel.delimiter, csv.excel_tab.delimiter, repr(csv.unix_dialect.lineterminator),
+      csv.excel.quoting, csv.excel.doublequote, getattr(csv.excel, 'strict', 'absent'))
+d = csv.get_dialect('excel')
+print(d.delimiter, d.quotechar, d.escapechar, d.skipinitialspace, repr(d.lineterminator))
+
+csv.register_dialect('mine', delimiter=';', quotechar="'", doublequote=False,
+                     escapechar='\\', skipinitialspace=True, lineterminator='\n',
+                     quoting=csv.QUOTE_NONE)
+print(sorted(csv.list_dialects()))
+print(list(csv.reader(["a; 'b;c'", "x\\;y; z"], dialect='mine')))
+csv.unregister_dialect('mine')
+try:
+    csv.get_dialect('mine')
+except csv.Error as e:
+    print('unknown:', e)
+try:
+    csv.unregister_dialect('mine')
+except csv.Error:
+    print('unregister unknown: Error')
+print(csv.field_size_limit(50))
+print(csv.field_size_limit(131072))
+
+class BadDialect(csv.Dialect):
+    delimiter = ','
+    quotechar = '"'
+    lineterminator = '\r\n'
+    quoting = 99
+try:
+    BadDialect()
+except csv.Error as e:
+    print('bad quoting:', 'bad' in str(e))
+try:
+    csv.reader([], dialect=csv.Dialect)
+except (csv.Error, TypeError) as e:
+    print('plain Dialect:', type(e).__name__)
+
+# ---- ② reader：九态机 ----
+rows = list(csv.reader(io.StringIO('h1,h2\na,"b,c"\nc,"d""d"\n,""\n')))
+print(rows)
+print(list(csv.reader(['a,b,c', '1,"2,x",3', '"line\nbreak","q""q",', ''])))
+print(list(csv.reader(['a  ,  b'], skipinitialspace=True)))
+print(list(csv.reader(['a\\,b,c'], escapechar='\\')))
+print(list(csv.reader(['1.5,"2,x",3'], quoting=csv.QUOTE_NONNUMERIC)))
+try:
+    list(csv.reader(['a,b'], quoting=csv.QUOTE_NONNUMERIC))
+except ValueError as e:
+    print('nonnum conv:', str(e)[:24], '...')
+r = csv.reader(['x,y', 'z,w'])
+print(iter(r) is r, next(r), next(r))
+try:
+    next(r)
+except StopIteration:
+    print('stop')
+rr = csv.reader(['1,2', '3,4'])
+print(sum(1 for _ in rr), rr.line_num)
+try:
+    list(csv.reader(['a,"b"c,d'], strict=True))
+except csv.Error as e:
+    print('strict:', str(e))
+try:
+    list(csv.reader(['a,b\r\nc,d']))
+except csv.Error as e:
+    print('embed CR:', str(e)[:20], '...')
+try:
+    list(csv.reader([1, 2]))
+except csv.Error as e:
+    print('non-str line:', str(e)[:24], '...')
+print(list(csv.reader(['"unterminated'])))  # 非严格：未闭合引号宽松收尾
+try:
+    list(csv.reader(['"unterminated2'], strict=True))
+except csv.Error as e:
+    print('unterminated strict:', e)
+print(list(csv.reader(['a,b'], dialect=csv.excel_tab)))
+csv.field_size_limit(10)
+try:
+    list(csv.reader(['aaaaaaaaaaaaaaaaaaaa,b']))
+except csv.Error as e:
+    print('limit:', e)
+csv.field_size_limit(131072)
+print(list(csv.reader(['héllo,wörld', '😀,\"中文,列\"'])))
+
+# ---- ③ writer：六 quoting ----
+class Sink:
+    def __init__(self):
+        self.buf = []
+    def write(self, s):
+        self.buf.append(s)
+        return len(s)
+
+def wout(rows, **kw):
+    snk = Sink()
+    w = csv.writer(snk, **kw)
+    for r in rows:
+        w.writerow(r)
+    return ''.join(snk.buf)
+
+print(repr(wout([['a', 'b,c', 'd"e', None, 12.5, 'x\ny']])))
+print(repr(wout([['a', 'b,c']], quoting=csv.QUOTE_ALL)))
+print(repr(wout([[1, 'x', 2.5]], quoting=csv.QUOTE_NONNUMERIC)))
+print(repr(wout([['a,b', 'c"']], quoting=csv.QUOTE_NONE, escapechar='\\')))
+print(repr(wout([['a', 'b']], quoting=csv.QUOTE_STRINGS)))
+print(repr(wout([[None, 'a']], quoting=csv.QUOTE_NOTNULL)))
+print(repr(wout([['a', 'b']], lineterminator='\n')))
+snk = Sink()
+w = csv.writer(snk)
+print(w.writerow(['a', 'b']))
+w.writerows([['c', 'd'], ['e', 'f']])
+print(repr(''.join(snk.buf)))
+try:
+    csv.writer(Sink(), quoting=csv.QUOTE_NONE).writerow(['a,b'])
+except csv.Error as e:
+    print('no escape:', e)
+try:
+    wout([['']], delimiter=' ', skipinitialspace=True, quoting=csv.QUOTE_NONE)
+except csv.Error as e:
+    print('empty field:', str(e)[:12], '...')
+try:
+    wout([['']], quoting=csv.QUOTE_NONE)
+except csv.Error as e:
+    print('single empty:', e)
+try:
+    csv.writer(Sink()).writerow(5)
+except csv.Error as e:
+    print('not iterable:', str(e)[:16], '...')
+try:
+    csv.writer(object())
+except TypeError as e:
+    print('no write:', 'write' in str(e))
+
+# ---- ④ DictReader / DictWriter ----
+dr = csv.DictReader(io.StringIO('h1,h2\n1,2\n3,4\n'))
+print([dict(x) for x in dr])
+dr2 = csv.DictReader(io.StringIO('h1,h2\n1,2,3\n4\n'), restkey='extra', restval='NA')
+print([dict(x) for x in dr2])
+dr3 = csv.DictReader(io.StringIO('h1,h2\n\n1,2\n'))
+print([dict(x) for x in dr3])
+dr4 = csv.DictReader(io.StringIO('a,b\n1,2\n'), fieldnames=['x', 'y'])
+print([dict(x) for x in dr4])
+print(dr4.fieldnames)
+out = io.StringIO()
+dw = csv.DictWriter(out, ['h1', 'h2'])
+print(dw.writeheader())
+dw.writerows([{'h1': 1, 'h2': 'x,y'}, {'h1': 'a"b'}])
+print(repr(out.getvalue()))
+try:
+    csv.DictWriter(io.StringIO(), ['a']).writerow({'nope': 1})
+except ValueError as e:
+    print('extras:', str(e)[-8:])
+dw2 = csv.DictWriter(io.StringIO(), ['a', 'b'], restval='R', extrasaction='ignore')
+dw2.writeheader()
+dw2.writerow({'a': 1})
+snk3 = io.StringIO()
+dw3 = csv.DictWriter(snk3, ['a', 'b'], restval='R')
+dw3.writerow({'a': 1})
+print(repr(snk3.getvalue()))
+try:
+    csv.DictWriter(io.StringIO(), ['a'], extrasaction='bogus')
+except ValueError:
+    print('bad extrasaction: ValueError')
+
+# ---- ⑤ Sniffer ----
+s = csv.Sniffer()
+for sample in ('a,b,c\n1,2,3\n4,5,6\n',
+               'a;b;c\n1;2;3\n',
+               "'a','b','c'\n1,2,3\n"):
+    dia = s.sniff(sample)
+    print(dia.delimiter, dia.quotechar, dia.doublequote, dia.skipinitialspace)
+print(s.has_header('a,b,c\n1,2,3\n4,5,6\n'))
+print(s.has_header('1,2,3\n4,5,6\n7,8,9\n'))
+print(s.has_header('name,age\nx,1\ny,2\n'))
+try:
+    s.sniff('no delimiters here\nnothing at all\n')
+except csv.Error:
+    print('sniff none: Error')
+
+# ---- ⑥ newline='' 文件往返（原始字节断言） ----
+p = 'build/tmp/_327csv.txt'
+f = open(p, 'w', newline='')
+w = csv.writer(f)
+w.writerow(['a', 'b,c', 'd"e'])
+w.writerow(['中文', None, '1'])
+f.close()
+rb = open(p, 'rb')
+raw = rb.read()
+rb.close()
+print(repr(raw))
+f2 = open(p, newline='')
+print(list(csv.reader(f2)))
+f2.close()
+os.remove(p)
+print('file roundtrip ok')
+
+# ---- ⑦ GC stress（gc.stress_on 守卫——CPython 侧跳过） ----
+if hasattr(gc, 'stress_on'):
+    gc.stress_on()
+    def gen_lines():
+        for i in range(200):
+            yield '%d,"f%d,x"\n' % (i, i)
+    print(sum(1 for _ in csv.reader(gen_lines())))
+    snk4 = Sink()
+    w4 = csv.writer(snk4)
+    w4.writerows([['k%d' % i, 'v,%d' % i] for i in range(200)])
+    print(len(''.join(snk4.buf)))
+    print(len(list(csv.reader(['x' * 5000 + ',y']))[0][0]))
+    gc.stress_off()
+print('stress guarded done')
