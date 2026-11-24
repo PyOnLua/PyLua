@@ -83,6 +83,7 @@ char* pyl_read_file(const char* path, uint32_t* out_len) {
   size_t rd = fread(buf, 1, (size_t)sz, f);
   buf[rd] = 0;
   fclose(f);
+  f = nullptr;  // R12：规范 §8 释放后置空
   *out_len = (uint32_t)rd;
   return buf;
 }
@@ -496,6 +497,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
       }
     }
     free(src);
+    src = nullptr;  // R12：规范 §8 释放后置空
     std::string pkgdir;
     if (is_pkg) {  // __path__ = 目录包根（按末个 '/' 截断——.pyl/.py 两后缀通吃）
       size_t sl = found.rfind('/');
@@ -518,6 +520,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
         if (!bc) continue;
         Proto* p = pyl_deserialize_buf(vm, (const uint8_t*)bc, blen, cand.c_str());
         free(bc);
+        bc = nullptr;  // R12：规范 §8 释放后置空
         if (!p) continue;
         // L3：OOM 构造窗（2026-11-23，468-473 快路径同型照抄）——module_name
         // 重锚的 pyl_str_new 分配点在 p 无根时发生，emergency GC 可收 p
@@ -691,3 +694,4 @@ void rt_register_import(VM& vm) {
 }
 
 }  // namespace pyl
+

@@ -251,6 +251,7 @@ static Value zn_wend(VM& vm, uint32_t args_base, int nargs, Dict*) {
   mz_bool ok = mz_zip_writer_finalize_archive(wz);
   mz_zip_writer_end(wz);
   delete wz;
+  wz = nullptr;  // R12：规范 §8 释放后置空
   if (!ok) pyl_error(vm, EXC_VALUE, "zip: finalize '%s' failed", p->data);
   return VAL_TRUE;
 }
@@ -362,6 +363,7 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
       }
       size_t wr = fwrite(data, 1, len, f);
       fclose(f);
+      f = nullptr;  // R12：规范 §8 释放后置空
       free(data);
       if (wr != (size_t)len)
         pyl_error(vm, EXC_IMPORT, "zip: short write '%s'", tmpf.string().c_str());
@@ -387,6 +389,7 @@ void pyl_zip_destroy(VM& vm) {
   }
   for (auto& kv : zs->readers) mz_zip_reader_end(&kv.second.arc);
   delete zs;
+  zs = nullptr;  // R12：规范 §8 释放后置空
   vm.zip_state = nullptr;
 }
 
@@ -401,3 +404,4 @@ void rt_register_zip(VM& vm) {
 }
 
 }  // namespace pyl
+

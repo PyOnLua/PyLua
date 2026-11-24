@@ -334,7 +334,7 @@ static Value sock_send(VM& vm, uint32_t ab, int nargs, Dict*) {
   if (!v_as_int64(vm, vm.co->stack[ab], &fd))
     pyl_error(vm, EXC_TYPE, "send expects (fd, str|bytes)");
   Value dv = vm.co->stack[ab + 1];
-  const char* p;
+  const char* p = nullptr;  // R12：规范 §8 创建即 nullptr
   uint32_t len;
   if (v_is_ptr(dv) && v_ptr(dv)->tt == T_STR) {
     p = ((Str*)v_ptr(dv))->data;
@@ -1775,7 +1775,7 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "opener")), &enc) && !v_is_none(enc))
       pyl_error(vm, EXC_TYPE, "opener is not supported");
   }
-  FILE* fp;
+  FILE* fp = nullptr;  // R12：规范 §8 创建即 nullptr
 #ifdef _WIN32
   // v0.13 台账④：宽通道（窄 fopen 按 ACP 误读 UTF-8 路径 → 中文文件名打不开）
   std::wstring wpath;
@@ -2117,3 +2117,4 @@ void vm_bootstrap(VM& vm) {
 }
 
 }  // namespace pyl
+

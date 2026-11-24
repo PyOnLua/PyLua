@@ -383,6 +383,7 @@ static Bytes* win_encode(VM& vm, Str* s, uint32_t cp, Str* encName, ErrMode em) 
     i += ulen;
   }
   free(w);
+  w = nullptr;  // R12：规范 §8 释放后置空
   Bytes* r = pyl_new_bytes(vm, sb.p, sb.len);
   sb.free_buf(vm);
   return r;
@@ -895,3 +896,4 @@ char* pyl_boundary_from_u8(const char* s, size_t n) {
 #endif
 
 }  // namespace pyl
+

@@ -334,7 +334,7 @@ static Value n_spawn(VM& vm, uint32_t ab, int nargs, Dict*) {
   }
   bool daemon = TARG(4) == VAL_TRUE;
   const char* sd = vm.script_dir ? vm.script_dir : "";
-  ThreadImpl* ti;
+  ThreadImpl* ti = nullptr;  // R12：规范 §8 创建即 nullptr
   int tid;
   { std::lock_guard<std::mutex> g(g_m);
     tid = g_next_id++;
@@ -622,3 +622,6 @@ void rt_register_threads(VM& vm) {
 }
 
 }  // namespace pyl
+
+
+

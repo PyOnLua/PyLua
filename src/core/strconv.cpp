@@ -261,7 +261,7 @@ Str* format_value(VM& vm, Value v, Str* spec) {
 // 标志 [-+ 0<space>#]、宽度、.精度；参数为 tuple 时逐项匹配，否则单值
 Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
   // 参数展开：tuple → 多参；其余 → 单参
-  const Value* argv;
+  const Value* argv = nullptr;  // R12：规范 §8 创建即 nullptr
   uint32_t argc;
   Value single[1];
   if (v_is_ptr(rhs) && v_ptr(rhs)->tt == T_TUPLE) {
@@ -383,7 +383,7 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
     if (plus) *sp++ = '+';
     if (space) *sp++ = ' ';
     if (zero) *sp++ = '0';
-    const char* ctype;
+    const char* ctype = nullptr;  // R12：规范 §8 创建即 nullptr
     switch (type) {
       case 'd': case 'i': case 'u': ctype = "lld"; break;
       case 'x': ctype = "llx"; break;
@@ -404,7 +404,7 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
     int n;
     if (type == 'd' || type == 'i' || type == 'u' || type == 'x' || type == 'X' || type == 'o') {
       if (v_is_bigint(av)) {  // v0.7：大整数 %d/%i/%u（十进制右对齐）与 %x/%X/%o（进制串）
-        Str* s;
+        Str* s = nullptr;  // R12：规范 §8 创建即 nullptr
         uint32_t pin2;
         if (type == 'd' || type == 'i' || type == 'u') {
           s = bi_to_str(vm, (BigInt*)v_ptr(av));
@@ -452,3 +452,4 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
 }
 
 }  // namespace pyl
+

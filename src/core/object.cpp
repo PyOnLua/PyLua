@@ -854,7 +854,7 @@ bool pyl_eq(VM& vm, Value a, Value b) {
       uint32_t pb = gc_pin(vm, b);
       Set* sa = pyl_dictview_as_set(vm, va);
       vm.co->stack[pa] = v_ptrv(sa);
-      Set* sb;
+      Set* sb = nullptr;  // R12：规范 §8 创建即 nullptr
       if (v_ptr(b)->tt == T_SET) sb = (Set*)ob;
       else sb = pyl_dictview_as_set(vm, (DictView*)ob);
       vm.co->stack[pb] = v_ptrv(sb);
@@ -1859,7 +1859,8 @@ static Value slice_container(VM& vm, Value obj, Slice* sl) {
     vm.alloc_fn(vm.alloc_ud, blk, blk_bytes, 0);
     return r;
   }
-  Value* items; uint32_t n;
+  Value* items = nullptr;  // R12：规范 §8 创建即 nullptr
+  uint32_t n;
   if (v_is_ptr(obj) && v_ptr(obj)->tt == T_LIST) {
     List* l = (List*)v_ptr(obj); items = l->items; n = l->size;
   } else if (v_is_ptr(obj) && v_ptr(obj)->tt == T_TUPLE) {
@@ -2727,3 +2728,4 @@ bool pyl_iternext(VM& vm, Value iter, Value* out, uint32_t dst) {
 }
 
 }  // namespace pyl
+

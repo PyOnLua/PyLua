@@ -214,6 +214,24 @@ R11_HAZARD = re.compile(
     r"\b(gc_alloc|pyl_realloc_checked|pyl_str_new|pyl_str_c|pyl_str_fmt|"
     r"pyl_new_\w+)\s*\(|\bvm\s*\.\s*alloc_fn\s*\(")
 
+# ---- R12（2026-11-24 规则化续轮：编码规范 §8 指针置空纪律的机制化——规范预留执法位）----
+# 两clause：(a) 创建即 nullptr——局部裸指针声明必须带初始化（static/thread_local 语言级
+# 零初始化可免；豁免 `// noinit: 理由`）；(b) 释放后置空——delete/free/fclose/dlclose/
+# vm.alloc_fn(..,0) 后须 `= nullptr`（换持 `= 新值` 亦认）——除非紧邻 return/作用域终点
+# （尾部可免）；后续仍引用的悬垂形态归 check_ptr_hygiene P1，本规则只管"无引用但非尾部
+# 未置空"的防御缺失（豁免 `// nonull: 理由`）。结构体指针成员的构造期初始化由 P2（信息
+# 级）+ R11（构造点清写）联合覆盖——记边界。
+R12_PTR_DECL = re.compile(
+    r"^\s*(?:const\s+|volatile\s+|unsigned\s+|struct\s+)*"
+    r"(?:[A-Za-z_][\w:<>,\s]*?[*&]\s*|\bvoid\s*\*\s*)"
+    r"(?:const\s+)?([A-Za-z_]\w*)\s*(?:\[[^\]]*\]\s*)*;")
+R12_RELEASE = re.compile(
+    r"\b(?:free|fclose|dlclose)\s*\(\s*([A-Za-z_]\w*)\s*\)\s*;|"
+    r"\bdelete\s+(?:\[\]\s*)?([A-Za-z_]\w*)\s*;|"
+    r"vm\s*\.\s*alloc_fn\s*\(\s*[\w.]+(?:\([^)]*\))?\s*,\s*"
+    r"(?:\([^)]*\)\s*)?&?\s*([A-Za-z_]\w*)\s*,[^;]*?,\s*0\s*\)\s*;")
+R12_NULLIFY = re.compile(r"^\s*\w+(?:\.\w+|->\w+|\[[^\]]*\])?\s*=\s*(?:nullptr|NULL|0)\s*;")
+
 
 def split_functions(text):
     """顶层/namespace 内函数块启发式切分：[(header, body_text)]。"""
@@ -512,6 +530,80 @@ def check_halfbuilt(files_text):
     return fails
 
 
+def check_ptr_null_discipline(files_text):
+    """R12：编码规范 §8 指针置空纪律（创建即 nullptr + 释放后置空）。
+
+    (a) 局部裸指针声明未初始化 → 报（声明即赋真实值/`= nullptr` 均可；static/
+        thread_local 语言级零初始化可免；豁免行内 `// noinit:`）。
+    (b) 释放（delete/free/fclose/dlclose/alloc_fn(..,0)）后未置空且非尾部
+        （紧邻 return/作用域终点可免；后续仍引用/换持的形态归 P1/换持语义）
+        → 报（豁免行内 `// nonull:`）。
+    """
+    fails = []
+    for path, text in files_text:
+        parts = path.replace("\\", "/").split("/")
+        fname_short = parts[-1]
+        for header, body in split_functions(text):
+            fn = fn_name_of(header) or "?"
+            raw = body.split("\n")
+            code = [ln.split("//")[0] for ln in raw]
+            # 行前块深（release 尾部判定用）
+            depth_before = []
+            cur = 0
+            for ln in code:
+                depth_before.append(cur)
+                cur += ln.count("{") - ln.count("}")
+            # (a) 未初始化局部裸指针
+            for i, ln in enumerate(code):
+                if "=" in ln or "// noinit:" in raw[i]:
+                    continue
+                if "static" in ln or "thread_local" in ln or "extern" in ln:
+                    continue  # 语言级零初始化/外部声明
+                if ln.lstrip().startswith("#"):
+                    continue  # 预处理行（goto *disp[op] 宏体不是声明）
+                if re.match(r"\s*(?:return|throw|goto|case|else|do)\b", ln):
+                    continue  # 语句形（return *this; 等——* 作解引用）
+                m = R12_PTR_DECL.match(ln)
+                if m and m.group(1) != "this":
+                    fails.append(
+                        f"[R12 指针置空纪律] {fname_short} {fn}(): 局部裸指针 `{m.group(1)}`"
+                        f" 声明未初始化（函数体 L+{i}）——规范 §8 创建即 nullptr")
+            # (b) 释放后未置空（无后续引用 + 非尾部）
+            for i, ln in enumerate(code):
+                rm = R12_RELEASE.search(ln)
+                if not rm:
+                    continue
+                name = rm.group(1) or rm.group(2) or rm.group(3)
+                if not name or name == "this" or "// nonull:" in raw[i]:
+                    continue
+                ve = re.escape(name)
+                # 后续任意提及（置空/换持/引用）→ 归 P1/换持域，不报
+                if any(re.search(rf"\b{ve}\b", code[j]) for j in range(i + 1, len(code))):
+                    continue
+                # 尾部判定：同行余下 + 后续行，遇 return/块闭合/函数尾前无实义语句则免
+                blk = depth_before[i]
+                tail_ok = False
+                for j in range(i, len(code)):
+                    l2 = code[j].strip()
+                    if j == i:
+                        l2 = ln.split(rm.group(0), 1)[1].strip() if rm.group(0) in ln else ""
+                    if not l2:
+                        continue
+                    if l2.startswith("}") or re.match(r"^(return|break|continue|else)\b", l2) \
+                            or l2.startswith("VM_BREAK"):
+                        tail_ok = True
+                        break
+                    if l2.startswith("#"):
+                        continue
+                    break  # 实义语句先于收尾 → 非尾部
+                if tail_ok:
+                    continue
+                fails.append(
+                    f"[R12 指针置空纪律] {fname_short} {fn}(): `{name}` 释放后未置空且非尾部"
+                    f"（函数体 L+{i}）——规范 §8 释放后立即 = nullptr")
+    return fails
+
+
 def check_strbuf(files_text):
     """R7：局部 StrBuf 未登记（codec.cpp 文件级白名单；成员函数签名引用不算）。"""
     fails = []
@@ -612,14 +704,16 @@ def main():
     r9 = check_tuple_args_window(src_files)
     r10 = check_unpin_use(src_files)
     r11 = check_halfbuilt(src_files)
+    r12 = check_ptr_null_discipline(src_files)
     print(f"  R5/R6 命中 {len(r5r6)}；R7 命中 {len(r7)}；R8 命中 {len(r8)}；"
-          f"R9 命中 {len(r9)}；R10 命中 {len(r10)}；R11 命中 {len(r11)}")
+          f"R9 命中 {len(r9)}；R10 命中 {len(r10)}；R11 命中 {len(r11)}；R12 命中 {len(r12)}")
     fails.extend(r5r6)
     fails.extend(r7)
     fails.extend(r8)
     fails.extend(r9)
     fails.extend(r10)
     fails.extend(r11)
+    fails.extend(r12)
 
     if fails:
         print("\n==== 未覆盖（需处置：补保护 / 豁免写理由）====")

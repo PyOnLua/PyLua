@@ -448,6 +448,7 @@ class Engine {
     std::string src((size_t)sz, 0);
     size_t rd = fread(src.data(), 1, (size_t)sz, f);
     fclose(f);
+    f = nullptr;  // R12：规范 §8 释放后置空
     src.resize(rd);
     return pyl_run_source_env(*vm_, src.data(), (uint32_t)src.size(), path, env());
   }
@@ -801,3 +802,4 @@ class Engine {
 };
 
 }  // namespace pylua
+
