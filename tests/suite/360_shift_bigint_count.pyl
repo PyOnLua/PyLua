@@ -1,0 +1,19 @@
+# 高危 3：int << BigInt / int >> BigInt 不得对调操作数（合法 Python，期望输出取自 CPython）
+print(3 >> (1 << 62), 100 >> (1 << 100), -100 >> (1 << 62), -5 >> (1 << 62))
+print((1 << 62) >> 3, (1 << 62) << 3 == 1 << 65, 5 >> (1 << 62), -5 >> (1 << 70))
+big = 1 << 62
+print(big >> 62, big >> 61, (big - 1) >> 61, 7 << big == 1 << (big + 3) if False else 0)
+try:
+    print(1 << (1 << 100))
+except (OverflowError, MemoryError) as e:
+    print(type(e).__name__)
+try:
+    print(1 << -(1 << 62))
+except ValueError as e:
+    print('ValueError', e)
+try:
+    print(1 << (2 ** 70))
+except (OverflowError, MemoryError) as e:
+    print(type(e).__name__)
+print(1 << 70 >> 70, (-(1 << 63)) >> (1 << 63), (2 ** 200) >> (2 ** 200), -(2 ** 200) >> (2 ** 200))
+print('done')

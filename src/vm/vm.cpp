@@ -806,12 +806,25 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
       if (op == OP_BAND || op == OP_BOR || op == OP_BXOR)
         return big_bitwise_op(vm, op, bi_of_value(vm, a), bi_of_value(vm, b));
       if (op == OP_SHL || op == OP_SHR) {
-        Value big = v_is_bigint(a) ? a : b;
-        Value cnt = v_is_bigint(a) ? b : a;
-        int64_t n;
-        if (!v_as_int64(vm, cnt, &n))
-          pyl_error(vm, EXC_TYPE, "shift count must be int");
-        return big_shift(vm, bi_of_value(vm, big), n, op == OP_SHL);
+        // 移位不交换：被移值恒取 a、计数恒取 b（2026-11-25，审核报告"高危 3"）。原先是"谁是
+        // bigint 谁当被移值、另一个当计数"——把非交换运算当成交换运算：3 >> (1 << 62) 算成
+        // (1 << 62) >> 3 得 576460752303423488（CPython 0），1 << (1 << 100) 算成 (1 << 100) << 1
+        if (v_is_int_kind(vm, a) || v_is_bigint(a)) {
+          if (v_is_bigint(b)) {  // 计数超出 int64：装不下就一定 ≥ 2^63 或为负
+            if (bi_of_value(vm, b)->neg) pyl_error(vm, EXC_VALUE, "negative shift count");
+            if (op == OP_SHR) {  // 右移 ≥ 2^63 位：按地板语义得 0 / -1
+              int64_t ia = 0;
+              bool neg = v_is_bigint(a) ? bi_of_value(vm, a)->neg != 0
+                                        : (v_as_int64(vm, a, &ia) && ia < 0);
+              return pyl_int(vm, neg ? -1 : 0);
+            }
+            pyl_error(vm, EXC_OVERFLOW, "shift result too large (over 100000000 bits)");
+          }
+          int64_t n;
+          if (!v_as_int64(vm, b, &n)) pyl_error(vm, EXC_TYPE, "shift count must be int");
+          return big_shift(vm, bi_of_value(vm, a), n, op == OP_SHL);  // 负计数由它报 ValueError
+        }
+        // 被移值不是整数：交给下方通用路径（dunder / TypeError）
       }
     }
     int64_t ia, ib;
