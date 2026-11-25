@@ -136,17 +136,23 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       sb.putc1(vm, '{');
       bool first = true;
       for (uint32_t i = 0; i < d->esize; i++) {
-        KeepRelease kr(vm);  // 保活表释放点：一个条目一轮（k 另有 PinGuard，不受释放影响）
+        KeepRelease kr(vm);  // 保活表释放点：一个条目一轮（k、v 另有 PinGuard，不受释放影响）
         if (d->entries[i].k == VAL_UNDEF) continue;
         if (!first) sb.put(vm, ", ", 2);
         first = false;
-        Str* k = repr_impl(vm, d->entries[i].k, depth + 1);
-        PinGuard rk(vm, v_ptrv(k));  // k 跨下方第二个 repr_impl 递归（可跑用户 __repr__）保活
+        // 键、值在进入本轮时按位拷出并钉住（2026-11-25，审核报告"致命 10"）：键的 repr 会跑
+        // 用户 __repr__，其间字典可能被改写、重排——原先之后还按旧下标取 entries[i].v，打印出
+        // 别的条目的值或已回收的对象
+        Value kv = d->entries[i].k, vv = d->entries[i].v;
+        PinGuard rk(vm, kv), rv(vm, vv);
+        Str* k = repr_impl(vm, kv, depth + 1);
+        PinGuard rks(vm, v_ptrv(k));  // k 跨下方第二个 repr_impl 递归（可跑用户 __repr__）保活
         sb.put(vm, k->data, k->len);
         sb.put(vm, ": ", 2);
-        Str* val = repr_impl(vm, d->entries[i].v, depth + 1);
+        Str* val = repr_impl(vm, vv, depth + 1);
         sb.put(vm, val->data, val->len);
       }
+      // 不因迭代期间字典被改而报错：CPython 的 dict_repr 在这种情况下照常完成（对拍）
       sb.putc1(vm, '}');
       return sb.finish(vm, false);
     }

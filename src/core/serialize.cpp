@@ -179,8 +179,11 @@ struct SerEnc {
         sb.putc1(vm, 'd');
         for (uint32_t i = 0; i < d->esize; i++) {  // nokeep: 入口已 gc.freeze，窗内不发生回收
           if (d->entries[i].k == VAL_UNDEF) continue;
-          enc(d->entries[i].k);
-          enc(d->entries[i].v);
+          // 键、值按位拷出（2026-11-25，审核报告"致命 10"）：enc(键) 会跑用户 __getstate__，
+          // 其间字典可能被改写、重排——原先之后还按旧下标取 entries[i].v，编出别的条目的值
+          Value ek = d->entries[i].k, ev = d->entries[i].v;
+          enc(ek);
+          enc(ev);
         }
         sb.putc1(vm, 'e');
         break;
