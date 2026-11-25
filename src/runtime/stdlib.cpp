@@ -267,6 +267,8 @@ static Value rd_shuffle(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notn
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_LIST))
     pyl_error(vm, EXC_TYPE, "shuffle expects list");
   List* l = (List*)v_ptr(ARG(0));
+  if (l->size < 2) return VAL_NONE;  // 空表：l->size - 1 是 uint32 运算，回绕成 2^32-1 再转 int64——
+  // 循环照样进入并解引用 items[4294967295]（空表 items == nullptr）。单元素无需洗（2026-11-25，审核报告"致命 24"）
   for (int64_t i = l->size - 1; i > 0; i--) {
     int64_t j = (int64_t)(rng_next() % (uint64_t)(i + 1));
     Value t = l->items[i];
