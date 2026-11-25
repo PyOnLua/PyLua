@@ -1255,6 +1255,7 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   uint32_t pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
   if (setjmp(dp_jb)) {
     pyl_gc_pause_land(vm, pause_d0);  // default / __json__ / __str__ 钩子里被抛弃的 GcPause 一并作废
+    pyl_sb_cleanup(vm, &dp_jb);  // 落点清 StrBuf（同 methods.cpp m_list_sort：原生钩子在本层 recover 下登记的 StrBuf）
     vm.recover = dp_saved;
     yyjson_mut_doc_free(doc);
     pyl_throw(vm, vm.err);
@@ -1316,6 +1317,7 @@ static Value js_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
   uint32_t pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
   if (setjmp(ld_jb)) {
     pyl_gc_pause_land(vm, pause_d0);  // object_hook 等钩子里被抛弃的 GcPause 一并作废
+    pyl_sb_cleanup(vm, &ld_jb);  // 落点清 StrBuf（同上）
     vm.recover = ld_saved;
     yyjson_doc_free(doc);
     pyl_throw(vm, vm.err);

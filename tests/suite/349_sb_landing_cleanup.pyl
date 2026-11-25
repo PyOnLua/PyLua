@@ -1,0 +1,45 @@
+# 致命 15 / 25（及同型三处）：原生钩子在本层 recover 下直接执行时登记的 StrBuf，落点必须清理。
+# 修复前：第一次调用正常抛错，第二次同路径调用挂死（active_sbs 里留下指向死栈帧的节点，
+# 同地址重登记成环）；或者之后任何一次异常展开遍历到死节点直接崩溃。
+import json, os, csv, io, serialize
+
+def twice(tag, fn):
+    for i in range(3):
+        try:
+            fn()
+            print(tag, i, 'no error')
+        except Exception as e:
+            print(tag, i, 'caught:', e)
+
+# ① list.sort 的 key 是原生方法（methods.cpp m_list_sort 的落点）
+twice('sort', lambda: [1, 2, 3].sort(key="{".format))
+# ② json.dumps 的 default 钩子是原生方法（stdlib.cpp js_dumps 的落点）
+twice('json', lambda: json.dumps(set(), default=os.path.join))
+# ③ serialize.loads 的 __setstate__ 是原生方法（serialize.cpp pyl_ser_loads 的落点）
+class A:
+    pass
+A.__setstate__ = os.path.join
+twice('ser', lambda: serialize.loads('CA i5e', {'A': A}))
+# ④ csv.writer.writerow 的 __iter__ 是原生方法（csv_mod.cpp csv_writerow_val 的落点）
+class Boom:
+    pass
+Boom.__iter__ = "{:d}".format
+def writerow():
+    csv.writer(io.StringIO()).writerow(Boom())
+twice('csv', writerow)
+
+# 之后 StrBuf 链必须仍然健康：嵌套 repr 走 StrBuf，再用脚本函数覆盖死帧后抛异常
+x = []
+for i in range(40):
+    x = [x, 's']
+print('repr', len(repr(x)))
+def trash(n):
+    if n > 0:
+        return trash(n - 1) + n * 0.5
+    return 0.25
+print('trash:', trash(40))
+try:
+    raise KeyError('third')
+except KeyError as e:
+    print('caught', e)
+print('done')

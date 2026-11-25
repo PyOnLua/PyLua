@@ -1054,6 +1054,8 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   uint32_t pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
   if (setjmp(sort_jb)) {
     pyl_gc_pause_land(vm, pause_d0);  // key / 比较器里被抛弃的 GcPause 一并作废
+    pyl_sb_cleanup(vm, &sort_jb);  // 落点清 StrBuf（2026-11-25，审核报告"致命 25"）：原生 key / 比较器（如 "{:d}".format）
+    // 在本层 recover 下直接执行时登记的 StrBuf 会留在 active_sbs 里指向死栈帧——第二次同路径调用即挂死
     vm.recover = saved_recover;
     pending_exc = vm.err;  // volatile 语义经结构成员/参数规避：此值仅在 longjmp 后写一次
   } else {
