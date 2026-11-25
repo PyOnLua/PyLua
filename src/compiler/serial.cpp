@@ -335,7 +335,11 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
       if (r.bad || nl > 65536) { r.bad = true; break; }
       ks[i].bi.resize(nl);
       ks[i].u = neg;  // 复用 u 存符号
-      for (uint32_t q = 0; q < nl && !r.bad; q++) ks[i].bi[q] = r.r32();
+      for (uint32_t q = 0; q < nl && !r.bad; q++) {
+        ks[i].bi[q] = r.r32();
+        // 肢基是 10^9（bigint.cpp BI_BASE）：越界肢让后续运算回绕出错值（审核报告致命 22）
+        if (r.bad || ks[i].bi[q] >= 1000000000u) { r.bad = true; break; }
+      }
     }
   }
   // 嵌套 Proto（流式顺序：先于 upvals）
@@ -416,12 +420,19 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
   if (numparams > 250 || maxstack > 250 ||
       (uint32_t)numparams + is_vararg + has_kwargs + nkwo + 2 > maxstack)
     return nullptr;
+  // 2026-11-26，审核报告致命 22——仍是结构范围校验，不逐指令校验 op / 寄存器 / 跳转
+  //（已记档的裁定不变）：
+  //  ncode == 0：函数体空。pc 落在多分配的那一格哨兵上，执行的是未初始化内存
+  //  nup == 0：0 号 upvalue 恒为 <env>（VM 取全局无条件读 upvals[0]），编译器恒写 ≥ 1
+  if (ncode == 0 || nup == 0) return nullptr;
   for (uint32_t i = 0; i < ntry; i++) {
     // handler == ncode 亦越界（pc 越过末指令执行）——>= 收口
     if (tbs[i].start > tbs[i].end || tbs[i].end > ncode || tbs[i].handler >= ncode)
       return nullptr;
     // v6+：hend 为区间终点（== ncode 合法：RERAISE 恰为末指令），仅界外拒收
     if (v6body && tbs[i].hend > ncode) return nullptr;
+    // 进处理器时写 base[depth]（异常对象槽）：depth 必须落在帧内
+    if (tbs[i].depth >= maxstack) return nullptr;
   }
   // 组装
   Proto* p = alloc_proto(vm, ncode, nk, nprotos, nup, npn, ntry, nkwo);
@@ -476,7 +487,9 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
 
   std::vector<uint8_t> body;  // 明文 proto 流
   if (ver == 3 || ver == 5 || ver == 7) {  // M6 加密：头 12 + 尾 tag 4；plain_len|salt|cipher
-    if (sz < 12 + 4) return nullptr;
+    // 头部下限：salt 占 [12, 20)、密文至少一个 8 字节块（plain_len == 0 已拒）、尾 tag 4 字节
+    //（2026-11-26，审核报告致命 22：原先 sz >= 16 就读 salt，16..19 字节的输入越界读 1..4 字节）
+    if (sz < 20 + 8 + 4) return nullptr;
     uint32_t plain_len = 0;
     memcpy(&plain_len, buf + 8, 4);
     uint64_t salt = 0;

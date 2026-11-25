@@ -1,0 +1,142 @@
+# 376_plc_validate — 审核报告致命 22：.plc 反序列化的结构校验（PyOnLua 特有口径，期望手工核验冻结）。
+# 下列 .plc 由本脚本按明文 v6 容器现造（PyL\0 | 版本 | proto 流 | CRC32），每个放进子进程导入：
+#  - base：合法文件，打印 7——证明手造格式与解析体对得上；limb_ok：合法肢（< 10^9）的大整数常量
+#  - short16..19：加密容器截到 16..19 字节（salt 读到偏移 20）——拒收，不越界读
+#  - zerocode：ncode = 0（修复前执行的是多分配那格未初始化内存）
+#  - noup：嵌套函数 nupvals = 0（修复前取全局无条件读 upvals[0]）
+#  - depth：try 块 depth = 250 而 maxstack = 4（修复前被接受并执行）
+#  - bigint：大整数常量的肢 >= 10^9（修复前打印错值 1429496729）
+# 修复前：zerocode / noup 子进程崩溃（rc 非 0）。opcode 越界不在本用例：逐指令校验属已记档的
+# 裁定范围，本轮未动。subprocess 只收字符串命令：可执行文件取 sys.executable（对照时子进程跟随
+# 父进程的二进制），路径按 os.sep 拼（Windows 经 cmd /c 启动，不认正斜杠）。suite 自仓库根运行。
+import os
+import subprocess
+import sys
+import zlib
+
+BASE = 'build/_376_plc'
+if not os.path.exists(BASE):
+    os.mkdir(BASE)
+EXE = sys.executable
+
+LOADK, LOADI, LOADNIL, GETGLOBAL = 1, 2, 3, 6
+CLOSURE, CALL, RETURN = 21, 22, 24
+RAISE = 56
+
+
+def u32(v):
+    v = v & 0xFFFFFFFF
+    return bytes([v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF, (v >> 24) & 0xFF])
+
+
+def iABC(op, a, b, c):
+    return op | ((a & 0xFF) << 7) | ((c & 0xFF) << 16) | ((b & 0xFF) << 24)
+
+
+def iABx(op, a, bx):
+    return op | ((a & 0xFF) << 7) | ((bx & 0x1FFFF) << 15)
+
+
+def iAsBx(op, a, sbx):
+    return iABx(op, a, sbx + 0xFFFF)
+
+
+def kstr(t):
+    b = t.encode('utf-8')
+    return (3, u32(len(b)) + b)
+
+
+def kbi(neg, limbs):
+    p = bytes([neg]) + u32(len(limbs))
+    for x in limbs:
+        p += u32(x)
+    return (4, p)
+
+
+def enc(code, k, protos, nup, ntry, maxstack, name):
+    out = bytearray()
+    nb = name.encode('utf-8')
+    if name:
+        out += b'\x01'
+        out += u32(len(nb))
+        out += nb
+    else:
+        out += b'\x00'
+    out += b'\x00'            # source
+    out += b'\x00'            # module_name
+    out += u32(len(code))
+    for c in code:
+        out += u32(c)
+    for i in range(len(code)):
+        out += u32(1)         # lines
+    out += u32(len(k))
+    for ent in k:
+        out += bytes([ent[0]])
+        out += ent[1]
+    out += u32(len(protos))
+    for p in protos:
+        out += p
+    out += u32(nup)
+    for i in range(nup):
+        out += b'\x00\x00\x00'
+    out += u32(0)             # nparam_names
+    out += u32(len(ntry))
+    for t in ntry:
+        out += u32(t[0])
+        out += u32(t[1])
+        out += u32(t[2])
+        out += bytes([t[3]])
+        out += u32(t[4])
+    out += bytes([0, 0, 0, maxstack])   # numparams / is_vararg / has_kwargs / maxstack
+    out += u32(0)             # flags
+    out += u32(0)             # nkwonly（v2+）
+    out += b'\x00'            # 无注解（v4+）
+    return bytes(out)
+
+
+def write(fname, body):
+    f = open(BASE + '/' + fname, 'wb')
+    f.write(b'PyL\x00' + u32(6) + body + u32(zlib.crc32(body)))
+    f.close()
+
+
+MODULE_TAIL = [iABC(LOADNIL, 0, 0, 0), iABC(RETURN, 0, 0, 0)]
+PRINT7 = [iABx(GETGLOBAL, 0, 0), iAsBx(LOADI, 1, 7), iABC(CALL, 0, 2, 0)] + MODULE_TAIL
+PRINT_K1 = [iABx(GETGLOBAL, 0, 0), iABx(LOADK, 1, 1), iABC(CALL, 0, 2, 0)] + MODULE_TAIL
+
+write('v_base.plc', enc(PRINT7, [kstr('print')], [], 1, [], 4, '<module>'))
+write('v_limb_ok.plc', enc(PRINT_K1, [kstr('print'), kbi(0, [999999999, 1])], [], 1, [], 4,
+                           '<module>'))
+write('v_zerocode.plc', enc([], [kstr('print')], [], 1, [], 4, '<module>'))
+write('v_noup.plc', enc([iABx(CLOSURE, 0, 0), iABC(CALL, 0, 1, 0)] + MODULE_TAIL, [],
+                        [enc(PRINT7, [kstr('print')], [], 0, [], 4, 'inner')], 1, [], 4,
+                        '<module>'))
+write('v_depth.plc', enc([iABC(RAISE, 0, 0, 0)] + MODULE_TAIL, [kstr('print')], [], 1,
+                         [(0, 2, 1, 250, 2)], 4, '<module>'))
+write('v_bigint.plc', enc(PRINT_K1, [kstr('print'), kbi(0, [0xFFFFFFFF, 1])], [], 1, [], 4,
+                          '<module>'))
+for n in range(16, 20):
+    data = b'PyL\x00' + u32(7) + u32(4) + b'\xAA' * 8
+    f = open(BASE + '/v_short' + str(n) + '.plc', 'wb')
+    f.write(data[:n])
+    f.close()
+
+INNER = BASE + '/v_inner.pyl'
+f = open(INNER, 'w')
+f.write("import sys\n"
+        "sys.path.append('" + BASE + "')\n"
+        "try:\n"
+        "    __import__(sys.argv[1])\n"
+        "    print('imported')\n"
+        "except ImportError:\n"
+        "    print('ImportError')\n")
+f.close()
+
+CMD_BASE = EXE + ' ' + BASE.replace('/', os.sep) + os.sep + 'v_inner.pyl'
+for name in ['v_base', 'v_limb_ok', 'v_short16', 'v_short17', 'v_short18', 'v_short19',
+             'v_zerocode', 'v_noup', 'v_depth', 'v_bigint']:
+    r = subprocess.run(CMD_BASE + ' ' + name, capture_output=True)
+    out = r.stdout
+    if isinstance(out, bytes):
+        out = out.decode('utf-8', 'replace')
+    print(name, 'rc=' + str(r.returncode), out.split())
