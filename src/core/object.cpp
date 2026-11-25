@@ -310,17 +310,26 @@ Bytes* pyl_new_bytes(VM& vm, const void* p, uint32_t n) {  // notneedpin
 
 Bytes* pyl_bytes_concat(VM& vm, const void* a, uint32_t an,  // notneedpin
                         const void* b, uint32_t bn) {
-  uint32_t n = an + bn;
-  char* tmp = (char*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, n ? n : 1);
-  if (an) memcpy(tmp, a, an);
-  if (bn) memcpy(tmp + an, b, bn);
-  Bytes* r = pyl_new_bytes(vm, tmp, n);
-  vm.alloc_fn(vm.alloc_ud, tmp, n ? n : 1, 0);
-  return r;
+  // 2026-11-25，审核报告"高危 9"：原实现先裸 alloc_fn 拼临时块——不判空（分配失败注入实测崩溃：
+  // 直接 memcpy(NULL)），an + bn 是 uint32 相加可回绕，随后 pyl_new_bytes 抛错时跳过释放、
+  // 临时块泄漏。改成直接建结果对象、两段拷进去：没有临时块，对象分配失败走 gc_alloc 的预置
+  // MemoryError，长度先按 64 位判断上限（与序列重复的 1GB 上限同口径）
+  uint64_t n64 = (uint64_t)an + bn;
+  if (n64 > 0x3FFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "bytes too large");
+  uint32_t n = (uint32_t)n64;
+  Bytes* out = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + n);
+  if (an) memcpy(out->data, a, an);
+  if (bn) memcpy(out->data + an, b, bn);
+  out->len = n;
+  out->hash = str_hash(out->data, out->len);
+  return out;
 }
 
 void bytearray_reserve(VM& vm, ByteArray* b, uint32_t need) {  // notneedpin
   if (need <= b->cap) return;
+  // 上限（2026-11-25，审核报告"高危 9"）：need > 2^31 时 nc 翻到 2^31 再乘 2 回绕成 0，
+  // 下面的倍增循环永不退出。超出即抛 OverflowError
+  if (need > 0x7FFFFFFFu) pyl_error(vm, EXC_OVERFLOW, "bytearray too large");
   uint32_t nc = b->cap ? b->cap : 8;
   while (nc < need) nc *= 2;
   b->data = (uint8_t*)pyl_realloc_checked(vm, b->data, b->cap, nc);
