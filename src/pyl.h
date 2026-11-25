@@ -1032,10 +1032,12 @@ void   pyl_aio_close(VM& vm, int fd);
 size_t pyl_aio_pending(VM& vm);
 void   pyl_aio_poll_take(VM& vm, int timeout_ms, List* out);  // poll+取事件（tuple 列表）
 // 跨线程唤醒（threads 模块，v0.10）：warm=登记等待前置（owner 线程，保证唤醒通道
-// 就绪）；wake=任意线程唤醒目标 VM 阻塞中的 poll（Win=PQCS 哨兵 / POSIX=self-pipe）；
-// destroy=vm_destroy 释放（登记过唤醒的 VM 保留句柄防在途竞态）
-void   pyl_aio_warm(VM& vm);
-bool   pyl_aio_wake(VM& vm);
+// 就绪），返回唤醒句柄——登记过唤醒的 VM 销毁时状态永久保留，句柄不随之失效（登记方
+// 只能存句柄，不得存 VM*）；wake=任意线程按句柄唤醒目标 VM 阻塞中的 poll（Win=PQCS
+// 哨兵 / POSIX=self-pipe）；destroy=vm_destroy 释放（登记过唤醒的 VM 保留句柄防在途竞态）
+void*  pyl_aio_warm(VM& vm);
+void*  pyl_aio_wake_handle(VM& vm);  // 本 VM 的唤醒句柄；未 warm 过返回 nullptr
+bool   pyl_aio_wake(void* wake_handle);
 void   pyl_aio_destroy(VM& vm);
 
 // 同步（阻塞）socket 底座（core/aio.cpp，v0.12：prelude "socket" 脚本模块专用）
