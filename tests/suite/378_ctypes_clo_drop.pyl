@@ -1,0 +1,39 @@
+# 378_ctypes_clo_drop — 致命 32③：CFUNCTYPE 回调执行期间，闭包盒不可被回收。
+# 比较器以裸地址（int）传给 qsort——调用帧不持闭包盒的引用；回调里把 CFUNCTYPE 实例的最后一个
+# 引用丢掉并 gc.collect()。修复前：盒被回收 → ffi_closure_free + free(c) → 回调返回后读的是
+# 已释放的蹦床代码与 c->rspec（0xC0000005）。
+# PyOnLua 特有口径（期望手工核验冻结；CPython 对裸地址实参直接报 ArgumentError）。
+# Windows 专用（msvcrt 的 qsort）；依赖 build/Lib/_ctypes.pil；suite 自仓库根运行。
+import ctypes
+import gc
+from ctypes import c_int, c_void_p, c_size_t, CFUNCTYPE, CDLL
+import _ctypes as _ct
+
+MSVCRT = CDLL("msvcrt.dll")
+CMP = CFUNCTYPE(c_int, c_void_p, c_void_p)
+qs = MSVCRT.qsort
+qs.argtypes = [c_void_p, c_size_t, c_size_t, CMP]
+qs.restype = None
+
+
+def run(mode):
+    arr = (c_int * 5)(5, 2, 9, 1, 7)
+    holder = [None]
+
+    def asc(pa, pb):
+        if mode != 'keep':
+            holder[0] = None       # 丢掉 CFUNCTYPE 实例的最后一个引用
+        if mode == 'drop_gc':
+            gc.collect()           # 回调仍在执行：闭包盒不得被回收
+        return _ct.getfield(pa, 0, 5) - _ct.getfield(pb, 0, 5)
+
+    def make():
+        holder[0] = CMP(asc)
+
+    make()
+    qs(arr._addr, 5, 4, holder[0]._addr)
+    return [v for v in arr]
+
+
+for mode in ['keep', 'drop_nogc', 'drop_gc', 'drop_gc', 'drop_gc']:
+    print(mode, '->', run(mode))
