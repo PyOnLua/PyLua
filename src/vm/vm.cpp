@@ -1530,25 +1530,49 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
       return v_ptrv(l);
     }
     case PK_DICT: {
-      if (nargs == 0) return v_ptrv(pyl_new_dict(vm));
-      if (v_is_ptr(a0) && v_ptr(a0)->tt == T_DICT) return a0;
-      // dict(iterable_of_pairs)：键值对序列构造（含生成器）
-      {
-        Rooted<Dict*> d(vm, pyl_new_dict(vm));  // L3：构造窗守卫化（stress+poison 实证位）
-        IterGuard ig(vm, a0);
-        Value kv;
-        while (true) {
-          KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
-          if (!ig.next(&kv)) break;
-          if (!(v_is_ptr(kv) && (v_ptr(kv)->tt == T_TUPLE || v_ptr(kv)->tt == T_LIST) &&
-                ((v_ptr(kv)->tt == T_TUPLE) ? ((Tuple*)v_ptr(kv))->len : ((List*)v_ptr(kv))->size) == 2))
-            pyl_error(vm, EXC_TYPE, "dict() expects a dict or an iterable of (k, v) pairs");
-          Value k2 = v_ptr(kv)->tt == T_TUPLE ? ((Tuple*)v_ptr(kv))->items[0] : ((List*)v_ptr(kv))->items[0];
-          Value v2 = v_ptr(kv)->tt == T_TUPLE ? ((Tuple*)v_ptr(kv))->items[1] : ((List*)v_ptr(kv))->items[1];
-          dict_set(vm, d, k2, v2);
+      // 恒返回新字典（2026-11-25，审核报告"高危 11"）：此前 dict(d) 直接把 d 原样返回——
+      // dict(d) is d 为 True，改"副本"影响原件；关键字参数整个丢掉（dict(d, a=1) 里没有 a）。
+      // CPython：新字典 = 位置实参的条目 + 关键字参数
+      if (nargs > 1) pyl_error(vm, EXC_TYPE, "dict expected at most 1 argument, got %d", nargs);
+      Rooted<Dict*> d(vm, pyl_new_dict(vm));  // L3：构造窗守卫化（stress+poison 实证位）
+      if (nargs == 1) {
+        if (v_is_ptr(a0) && v_ptr(a0)->tt == T_DICT) {
+          Dict* src = (Dict*)v_ptr(a0);
+          PinGuard ps(vm, a0);  // 键可能是实例：dict_set 跑 __hash__ / __eq__，期间源字典须保活
+          for (uint32_t i = 0; i < src->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
+            if (src->entries[i].k == VAL_UNDEF) continue;
+            // 键、值先按位拷出并钉住（dict_set 可重入：用户 __hash__ 可能改写源字典）
+            Value k = src->entries[i].k, v = src->entries[i].v;
+            PinGuard pk(vm, k);
+            PinGuard pv(vm, v);
+            dict_set(vm, d, k, v);
+          }
+        } else {
+          // dict(iterable_of_pairs)：键值对序列构造（含生成器）
+          IterGuard ig(vm, a0);
+          Value kv;
+          while (true) {
+            KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
+            if (!ig.next(&kv)) break;
+            if (!(v_is_ptr(kv) && (v_ptr(kv)->tt == T_TUPLE || v_ptr(kv)->tt == T_LIST) &&
+                  ((v_ptr(kv)->tt == T_TUPLE) ? ((Tuple*)v_ptr(kv))->len : ((List*)v_ptr(kv))->size) == 2))
+              pyl_error(vm, EXC_TYPE, "dict() expects a dict or an iterable of (k, v) pairs");
+            Value k2 = v_ptr(kv)->tt == T_TUPLE ? ((Tuple*)v_ptr(kv))->items[0] : ((List*)v_ptr(kv))->items[0];
+            Value v2 = v_ptr(kv)->tt == T_TUPLE ? ((Tuple*)v_ptr(kv))->items[1] : ((List*)v_ptr(kv))->items[1];
+            dict_set(vm, d, k2, v2);
+          }
         }
-        return v_ptrv(d);
       }
+      if (kw) {
+        for (uint32_t i = 0; i < kw->esize; i++) {  // nokeep: 每轮只调 dict_set（键为 str，不重入）
+          if (kw->entries[i].k == VAL_UNDEF) continue;
+          Value kk = kw->entries[i].k, vv = kw->entries[i].v;
+          if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
+            pyl_error(vm, EXC_TYPE, "keywords must be strings");
+          dict_set(vm, d, kk, vv);
+        }
+      }
+      return v_ptrv(d);
     }
     case PK_TUPLE: {
       if (nargs == 0) return v_ptrv(pyl_new_tuple(vm, nullptr, 0));
