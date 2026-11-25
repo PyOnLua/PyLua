@@ -1,0 +1,69 @@
+# 致命 27：对已关闭文件、或回调中被关闭的文件继续写（合法 Python，期望输出取自 CPython）
+import os
+D = "build/tmp/r/m/"
+def rd(p):
+    with open(p, "rb") as f:
+        return f.read()
+fp, gp = D + "c27f.txt", D + "c27g.txt"
+for p in (fp, gp):
+    if os.path.exists(p):
+        os.remove(p)
+
+# ① print(file=已关闭文件)：ValueError
+f = open(fp, "w")
+f.close()
+try:
+    print("x", file=f)
+    print("no error?!")
+except ValueError as e:
+    print("print closed:", repr(e))
+
+# ② write(X())，__str__ 里关掉 f 再写另一个文件：ValueError，PAYLOAD 不得写进别的文件
+f = open(fp, "w")
+class X:
+    def __str__(self):
+        f.close()
+        g = open(gp, "w")
+        g.write("GG")
+        g.close()
+        return "PAYLOAD"
+try:
+    f.write(X())
+    print("write no error?!")
+except ValueError as e:
+    print("write closed:", repr(e))
+print("f:", rd(fp), "g:", rd(gp))
+
+# ③ print 的多个实参里，中间那个的 __str__ 关掉文件
+f = open(fp, "w")
+class Y:
+    def __str__(self):
+        f.close()
+        return "X()"
+try:
+    print("a", Y(), "b", file=f)
+    print("print mid no error?!")
+except ValueError as e:
+    print("print mid:", repr(e))
+print("f2:", rd(fp))
+
+# ④ writelines：元素 __str__ 里关掉文件
+f = open(fp, "w")
+class Z:
+    def __str__(self):
+        f.close()
+        return "z"
+try:
+    f.writelines([Z(), "tail"])
+    print("writelines no error?!")
+except ValueError as e:
+    print("writelines:", repr(e))
+print("f3:", rd(fp))
+
+# 正常路径不受影响
+with open(fp, "w") as h:
+    h.writelines(["a", "b"])
+    h.write("c")
+    print("d", file=h)
+print("normal:", rd(fp))
+print("done")
