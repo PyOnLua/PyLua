@@ -1,0 +1,9 @@
+print({k * 10: k for k in [1, 2]})
+print({str(i): i for i in range(3)})
+print({(k, v): k + v for k, v in [(1, 2), (3, 4)]})
+print({k: v for k, v in [(1, 2), (3, 4)]})
+print({a: b for a in [1, 2] for b in [10, 20]})
+d = {x: y for x, y in zip("ab", [5, 6])}
+print(sorted(d.items()))
+print({k: [k, k + 1] for k in [1, 2]})
+print({len(str(k)): k * 2 for k in [1, 2, 3] if k != 2})

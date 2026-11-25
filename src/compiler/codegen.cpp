@@ -1573,12 +1573,19 @@ struct Codegen {
         fs->flags |= PF_GENERATOR;
       } else if (e->paren_tuple) {  // dict comp
         Node* pr = e->a;
-        exp_to(fs, pr->a, acc + 1);
+        // 键、值求到水位临时寄存器（2026-11-25，审核报告"高危 18"）：原先直接写 acc+1 / acc+2
+        // ——那正是第 1、2 个循环变量的寄存器，键先落进去，值表达式读到的就是键
+        //（{k * 10: k for k in [1, 2]} 得 {10: 10, 20: 20}，应为 {10: 1, 20: 2}）
+        int wm = fs->nregs;
+        int kreg = fs->reg();
+        exp_to(fs, pr->a, kreg);
         if (err.msg.size()) return;
-        exp_to(fs, pr->b, acc + 2);
+        fs->nregs = kreg + 1;  // 键求值用过的临时槽已死，让给值
+        int vreg = fs->reg();
+        exp_to(fs, pr->b, vreg);
         if (err.msg.size()) return;
-        fs->emit(mk_iABC(OP_DICT_INSERT, acc, acc + 1, acc + 2));
-        fs->nregs = acc + 3;
+        fs->emit(mk_iABC(OP_DICT_INSERT, acc, kreg, vreg));
+        fs->nregs = wm;
       } else if (e->setlike) {  // set comp
         int r = exp(fs, e->a);
         if (err.msg.size()) return;
