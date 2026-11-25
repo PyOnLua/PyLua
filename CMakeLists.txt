@@ -89,7 +89,7 @@ else()
 endif()
 
 # 嵌入示例（v0.13 门禁；build.sh 亦编译运行）
-foreach(demo embed_demo trycall_demo asyncio_embed_demo asyncio_host_demo)
+foreach(demo embed_demo trycall_demo asyncio_embed_demo asyncio_host_demo apiguard_demo)
   add_executable(${demo} examples/${demo}.cpp)
   target_link_libraries(${demo} PRIVATE pylua_core)
 endforeach()

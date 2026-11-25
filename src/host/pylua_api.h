@@ -30,6 +30,8 @@ namespace pylua {
 
 using namespace pyl;
 
+class Engine;
+
 // ---------------- 值转换 ----------------
 template <typename T>
 struct Conv;
@@ -84,8 +86,10 @@ template <> struct Conv<const char*> {
 // 不再手配 pin/unpin）。理由：元素转换 Conv<T>::to 对用户注册的类型可能跑脚本（GC 点），
 // 此时"建了一半的容器"可能只在调用方 C 局部——所以容器本身挂根；dict 键另设短根
 //（PinGuard）：键转完到 dict_set 之间隔着值的转换。str/int 等纯分配的元素转换本身
-// 不触发回收（分配点不是 GC 点），这里的根是对任意 T 都成立的保守写法。from 方向零
-// VM 分配 → 无需挂根。
+// 不触发回收（分配点不是 GC 点），这里的根是对任意 T 都成立的保守写法。
+// from 方向（2026-11-26 更正，审核报告致命 33）：标量转换不分配，但 string / 用户类型的
+// 转换会重入脚本（实例 __str__、注册的 Conv）——①调用点在转换前钉住返回值本身（见
+// Engine::call_of），②容器 from 先把元素拷进局部数组并挂根，转换期间不再读原容器的内部结构。
 // from 严格口径：vector 只收 list、pair/tuple 只收 tuple（不符 TypeError）——
 // 与 Python 的 list/tuple 类型分野一致，映射保持双射。
 template <typename T>
@@ -99,9 +103,16 @@ struct Conv<std::vector<T>> {
     if (!(v_is_ptr(v) && v_ptr(v)->tt == T_LIST))
       pyl_error(vm, EXC_TYPE, "expected list");
     List* l = (List*)v_ptr(v);
+    // 元素先拷进局部数组并挂根，再逐个转换（2026-11-26，审核报告致命 33）：元素转换可重入
+    // 脚本（实例 __str__ / 用户注册的 Conv），其间可能整程回收、也可能改写原列表——转换期间
+    // 不再读 l->size / l->items
+    RootScope scope(vm);
+    std::vector<Value> vals;
+    vals.reserve(l->size);
+    for (uint32_t i = 0; i < l->size; i++) vals.push_back(scope.keep(l->items[i]));
     std::vector<T> out;
-    out.reserve(l->size);
-    for (uint32_t i = 0; i < l->size; i++) out.push_back(Conv<T>::from(vm, l->items[i]));
+    out.reserve(vals.size());
+    for (Value e : vals) out.push_back(Conv<T>::from(vm, e));
     return out;
   }
 };
@@ -122,13 +133,22 @@ template <typename M>
 static M map_conv_from(VM& vm, Value v) {
   if (!(v_is_ptr(v) && v_ptr(v)->tt == T_DICT))
     pyl_error(vm, EXC_TYPE, "expected dict");
-  M out;
   Dict* d = (Dict*)v_ptr(v);
+  // 键值先成对拷进局部数组并挂根，再转换（同 Conv<vector>::from）：键的转换可重入脚本，
+  // 其间原字典可能被改写或回收——之后不再读 d 的内部结构
+  RootScope scope(vm);
+  std::vector<Value> kvs;
+  kvs.reserve((size_t)d->elive * 2);
   for (uint32_t i = 0; i < d->esize; i++) {
-    if (d->entries[i].k == VAL_UNDEF) continue;  // 空槽/已删死槽
-    out.emplace(Conv<typename M::key_type>::from(vm, d->entries[i].k),
-                Conv<typename M::mapped_type>::from(vm, d->entries[i].v));
+    Value k = d->entries[i].k;
+    if (k == VAL_UNDEF) continue;  // 空槽/已删死槽
+    kvs.push_back(scope.keep(k));
+    kvs.push_back(scope.keep(d->entries[i].v));
   }
+  M out;
+  for (size_t i = 0; i + 1 < kvs.size(); i += 2)
+    out.emplace(Conv<typename M::key_type>::from(vm, kvs[i]),
+                Conv<typename M::mapped_type>::from(vm, kvs[i + 1]));
   return out;
 }
 template <typename K, typename V>
@@ -255,15 +275,47 @@ static Value invoke_free_void(VM& vm, uint32_t ab, void (*f)(Args...),
   return VAL_NONE;
 }
 
+// 宿主桥的实参校验（2026-11-26，审核报告致命 33）：各 Thunk 原先一律 (void)nargs 之后按
+// sizeof...(Args) 读 stack[ab+I]——实参不足时读到参数窗之外（NONE / 残留值 / 悬垂值），
+// Conv<Value>·bool 等静默接受；多出的实参与关键字实参被静默丢弃。统一在这里报 TypeError。
+// want 含 self（成员 / 字段 / 构造器桥）：位置实参数必须恰好等于 want，且不得带关键字实参
+static inline void check_host_args(VM& vm, Native* self, int nargs, size_t want, Dict* kw) {
+  const char* nm = self->name ? self->name->data : "native function";
+  if (kw && kw->elive)
+    pyl_error(vm, EXC_TYPE, "%s() takes no keyword arguments", nm);
+  if (nargs < 0 || (size_t)nargs != want)
+    pyl_error(vm, EXC_TYPE, "%s() takes exactly %u argument%s (%d given)", nm, (unsigned)want,
+              want == 1 ? "" : "s", nargs);
+}
+
+// self 校验（2026-11-26，审核报告致命 33）：必须是实例，且实例的类是绑定的类或其派生类
+//（调用方按 T* 解释句柄——类不符即指针类型混淆）。原先直接把栈槽强转 Instance*：对非实例
+// 调用成员（Cls.method(42)）读错内存。返回已校验的 Instance*
+static inline Instance* host_self(VM& vm, Value self, Type* owner, const char* what) {
+  if (!(v_is_ptr(self) && v_ptr(self)->tt == T_INSTANCE)) {
+    std::string tn = pyl_type_name(vm, self);  // 临时缓冲，立即拷走
+    pyl_error(vm, EXC_TYPE, "%s expects an instance, got %s", what, tn.c_str());
+  }
+  Instance* in = (Instance*)v_ptr(self);
+  for (uint32_t i = 0; i < in->type->nmro; i++)
+    if (in->type->mro[i] == owner) return in;
+  std::string on = owner && owner->name ? owner->name->data : "?";
+  std::string tn = in->type && in->type->name ? in->type->name->data : "?";
+  pyl_error(vm, EXC_TYPE, "%s expects an instance of '%s', got an instance of '%s'", what,
+            on.c_str(), tn.c_str());
+}
+
 // 成员函数：self=ARG0（__ptr 句柄），实参 ARG1..N
 template <typename T>
-static T* self_ptr(VM& vm, uint32_t ab) {
-  Instance* in = (Instance*)v_ptr(vm.co->stack[ab]);
+static T* self_ptr(VM& vm, uint32_t ab, Type* owner) {
+  Instance* in = host_self(vm, vm.co->stack[ab], owner, "native method");
   Value h;
   if (!in->attrs || !dict_get_str(vm, in->attrs, pyl_str_c(vm, "__ptr"), &h))
     pyl_error(vm, EXC_TYPE, "missing native object handle");
   int64_t p;
-  v_as_int64(vm, h, &p);
+  // 原先忽略 v_as_int64 的返回值：obj.__ptr = "bad" 时 p 是未初始化的栈值，直接当指针返回
+  if (!v_as_int64(vm, h, &p))
+    pyl_error(vm, EXC_TYPE, "native object handle must be an int, got %s", pyl_type_name(vm, h));
   return (T*)(uintptr_t)p;
 }
 
@@ -303,18 +355,18 @@ struct Thunk;
 
 template <typename Ret, typename... Args>
 struct Thunk<Ret(Args...)> {
-  static Value call(VM& vm, uint32_t ab, int nargs, Dict*) {
-    (void)nargs;
+  static Value call(VM& vm, uint32_t ab, int nargs, Dict* kw) {
     Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
+    check_host_args(vm, self, nargs, sizeof...(Args), kw);
     return invoke_free<Ret, Args...>(vm, ab, (Ret (*)(Args...))self->user,
                                      std::index_sequence_for<Args...>{});
   }
 };
 template <typename... Args>
 struct Thunk<void(Args...)> {
-  static Value call(VM& vm, uint32_t ab, int nargs, Dict*) {
-    (void)nargs;
+  static Value call(VM& vm, uint32_t ab, int nargs, Dict* kw) {
     Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
+    check_host_args(vm, self, nargs, sizeof...(Args), kw);
     invoke_free_void<Args...>(vm, ab, (void (*)(Args...))self->user,
                               std::index_sequence_for<Args...>{});
     return VAL_NONE;
@@ -325,9 +377,9 @@ struct Thunk<void(Args...)> {
 template <typename Ret, typename... Args>
 struct Thunk<std::function<Ret(Args...)>> {
   using Fn = std::function<Ret(Args...)>;
-  static Value call(VM& vm, uint32_t ab, int nargs, Dict*) {
-    (void)nargs;
+  static Value call(VM& vm, uint32_t ab, int nargs, Dict* kw) {
     Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
+    check_host_args(vm, self, nargs, sizeof...(Args), kw);
     Fn* f = (Fn*)self->user;
     Value av[] = {vm.co->stack[ab + 0]};  // 仅占位防空——下方真实展开
     (void)av;
@@ -341,46 +393,54 @@ struct Thunk<std::function<Ret(Args...)>> {
   }
 };
 
-// 成员/字段指针载荷：Itanium ABI 下 sizeof(成员指针)=16，经堆盒存储（user 指向盒）
+// 成员/字段指针载荷：Itanium ABI 下 sizeof(成员指针)=16，经堆盒存储（user 指向盒）。
+// owner = 绑定的类（self 校验用）
 template <typename M>
 struct MemberBox {
   M m;
-  explicit MemberBox(M p) : m(p) {}
+  Type* owner;
+  MemberBox(M p, Type* o) : m(p), owner(o) {}
 };
 template <typename M>
-static void* member_box(M m) {
-  return new MemberBox<M>(m);
+static void* member_box(M m, Type* owner) {
+  return new MemberBox<M>(m, owner);
 }
+
+// 构造器桥载荷：引擎 + 绑定的类（self 校验用）。new 分配、平凡析构（Engine 析构统一 operator delete）
+struct CtorBox {
+  Engine* eng;
+  Type* owner;
+};
 
 // 成员函数桥
 template <typename T, typename Ret, typename... Args>
 struct MemberThunk {
-  static Value call(VM& vm, uint32_t ab, int nargs, Dict*) {
-    (void)nargs;
+  static Value call(VM& vm, uint32_t ab, int nargs, Dict* kw) {
     Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
-    auto fp = ((MemberBox<Ret (T::*)(Args...)>*)self->user)->m;
-    return invoke_member<T, Ret, Args...>(vm, ab, self_ptr<T>(vm, ab), fp,
+    check_host_args(vm, self, nargs, sizeof...(Args) + 1, kw);  // 含 self
+    auto* mb = (MemberBox<Ret (T::*)(Args...)>*)self->user;
+    return invoke_member<T, Ret, Args...>(vm, ab, self_ptr<T>(vm, ab, mb->owner), mb->m,
                                           std::index_sequence_for<Args...>{});
   }
 };
 template <typename T, typename... Args>
 struct MemberThunk<T, void, Args...> {
-  static Value call(VM& vm, uint32_t ab, int nargs, Dict*) {
-    (void)nargs;
+  static Value call(VM& vm, uint32_t ab, int nargs, Dict* kw) {
     Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
-    auto fp = ((MemberBox<void (T::*)(Args...)>*)self->user)->m;
-    invoke_member_void<T, Args...>(vm, ab, self_ptr<T>(vm, ab), fp,
+    check_host_args(vm, self, nargs, sizeof...(Args) + 1, kw);
+    auto* mb = (MemberBox<void (T::*)(Args...)>*)self->user;
+    invoke_member_void<T, Args...>(vm, ab, self_ptr<T>(vm, ab, mb->owner), mb->m,
                                    std::index_sequence_for<Args...>{});
     return VAL_NONE;
   }
 };
 template <typename T, typename Ret, typename... Args>
 struct MemberThunkC {
-  static Value call(VM& vm, uint32_t ab, int nargs, Dict*) {
-    (void)nargs;
+  static Value call(VM& vm, uint32_t ab, int nargs, Dict* kw) {
     Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
-    auto fp = ((MemberBox<Ret (T::*)(Args...) const>*)self->user)->m;
-    return invoke_member_c<T, Ret, Args...>(vm, ab, self_ptr<T>(vm, ab), fp,
+    check_host_args(vm, self, nargs, sizeof...(Args) + 1, kw);
+    auto* mb = (MemberBox<Ret (T::*)(Args...) const>*)self->user;
+    return invoke_member_c<T, Ret, Args...>(vm, ab, self_ptr<T>(vm, ab, mb->owner), mb->m,
                                             std::index_sequence_for<Args...>{});
   }
 };
@@ -388,11 +448,12 @@ struct MemberThunkC {
 // 字段 getter 桥
 template <typename T, typename F>
 struct FieldThunk {
-  static Value call(VM& vm, uint32_t ab, int nargs, Dict*) {
-    (void)nargs;
+  static Value call(VM& vm, uint32_t ab, int nargs, Dict* kw) {
     Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
-    F T::*field = ((MemberBox<F T::*>*)self->user)->m;
-    return Conv<F>::to(vm, self_ptr<T>(vm, ab)->*field);
+    check_host_args(vm, self, nargs, 1, kw);  // 仅 self
+    auto* mb = (MemberBox<F T::*>*)self->user;
+    F T::*field = mb->m;
+    return Conv<F>::to(vm, self_ptr<T>(vm, ab, mb->owner)->*field);
   }
 };
 
@@ -415,6 +476,16 @@ class Engine {
       dict_set_str(*vm_, d, pyl_str_c(*vm_, "__name__"),
                v_ptrv(pyl_str_c(*vm_, "__main__")));
       env_ = d;
+      // 挂根（2026-11-26，审核报告致命 33）：__main__ 的 globals 此前只是 C++ 成员、不在任何
+      // 根集——纯宿主层的一次整程回收（call_of("gc","collect")、别的模块里会分配的函数）就把它
+      // 收走，之后 run_source / global / call 都在已释放的字典上操作。登记成 vm.modules 里的
+      // __main__ 模块（模块表是根集；global_of 的 "__main__" 分支与 import __main__ 指向同一份）
+      Module* m = (Module*)gc_alloc(*vm_, T_MODULE, sizeof(Module));
+      m->name = nullptr;  // 字段先清（gc_alloc 不清零）
+      m->globals = nullptr;
+      m->name = pyl_str_c(*vm_, "__main__");
+      m->globals = d;
+      dict_set_str(*vm_, vm_->modules, m->name, v_ptrv(m));
     }
     return env_;
   }
@@ -476,7 +547,23 @@ class Engine {
     if (f == VAL_NONE) pyl_error(*vm_, EXC_NAME, "function '%s.%s' not found", module, fn);
     PinnedCallArgs<Args...> pa(*vm_, args...);
     Value r = pyl_call(*vm_, f, pa.vals, (uint32_t)sizeof...(Args));
+    // 转换期间钉住返回值（2026-11-26，审核报告致命 33）：pyl_call 只把它收养进保活表，而
+    // Conv::from 里的实例 __str__ 会重入脚本——pyl_call_kw 的保活层进入把纯宿主层的水位
+    //（keep_n = 0）以上的项全截掉，返回值就此失根；__str__ 里一触发回收，后续 l->size /
+    // items[i] 即释放后读
+    PinGuard rpin(*vm_, r);
     return Conv<Ret>::from(*vm_, r);
+  }
+
+  // 异常对象 → "类型: 消息"（受保护：异常类自己的 __str__ 可能再抛——原先裸调 pyl_strvalue，
+  // 此时 pyl_pcall 的落点已退出，再抛就没有 recover 可落）。失败时 last_error_ 记内层错误
+  std::string exc_text(VM& vm, Value exc) {
+    std::string tn = pyl_type_name(vm, exc);  // 临时缓冲，先拷走
+    std::string msg;
+    if (guarded_from(vm, exc, &msg))
+      return tn + ": " + msg;
+    last_error_ = tn + ": <exception in str()>";
+    return last_error_;
   }
 
   // 受保护调用：脚本函数抛错时返回 false 并带出异常描述（不 abort、不打印）
@@ -496,8 +583,7 @@ class Engine {
     Value r;
     bool ok = pyl_pcall(*vm_, f, pa.vals, (uint32_t)sizeof...(Args), &r) == 0;
     if (!ok) {
-      Str* msg = pyl_strvalue(*vm_, r);
-      last_error_ = std::string(pyl_type_name(*vm_, r)) + ": " + (msg ? msg->data : "");
+      last_error_ = exc_text(*vm_, r);
       return false;
     }
     return guarded_from(*vm_, r, out);
@@ -526,6 +612,7 @@ class Engine {
     if (!v_is_ptr(coro) || v_ptr(coro)->tt != T_COROUTINE)
       pyl_error(*vm_, EXC_TYPE, "'%s.%s' is not an async function", module, fn);
     Value r = pyl_call(*vm_, runf, &coro, 1);  // 传不钉：coro 入口压栈成根
+    PinGuard rpin(*vm_, r);  // 转换期间钉住返回值（同 call_of）
     return Conv<Ret>::from(*vm_, r);
   }
   // 受保护版本：协程异常/非 async 函数/无 asyncio 返回 false（last_error 带回描述）
@@ -549,9 +636,7 @@ class Engine {
     Value coro;
     bool got = pyl_pcall(*vm_, f, pa.vals, (uint32_t)sizeof...(Args), &coro) == 0;
     if (!got) {
-      Str* msg = pyl_strvalue(*vm_, coro);
-      last_error_ = std::string(pyl_type_name(*vm_, coro)) + ": " +
-                    (msg ? msg->data : "");
+      last_error_ = exc_text(*vm_, coro);
       return false;
     }
     if (!v_is_ptr(coro) || v_ptr(coro)->tt != T_COROUTINE) {
@@ -562,9 +647,7 @@ class Engine {
     Value r;
     bool ok = pyl_pcall(*vm_, runf, run_args, 1, &r) == 0;  // 传不钉：coro 入口压栈成根
     if (!ok) {
-      Str* msg = pyl_strvalue(*vm_, r);
-      last_error_ = std::string(pyl_type_name(*vm_, r)) + ": " +
-                    (msg ? msg->data : "");
+      last_error_ = exc_text(*vm_, r);
       return false;
     }
     return guarded_from(*vm_, r, out);
@@ -619,13 +702,15 @@ class Engine {
 
     template <typename... Args>
     ClassBinder& ctor() {
-      auto thunk = +[](VM& vm, uint32_t ab, int nargs, Dict*) -> Value {
-        (void)nargs;
+      auto thunk = +[](VM& vm, uint32_t ab, int nargs, Dict* kw) -> Value {
         Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
-        Engine* eng = (Engine*)self->user;
+        check_host_args(vm, self, nargs, sizeof...(Args) + 1, kw);  // self + 构造实参
+        CtorBox* cb = (CtorBox*)self->user;
+        Engine* eng = cb->eng;
+        // self 先校验再构造：非本类实例直接 TypeError（原先强转 Instance* 后读写其 attrs）
+        Instance* in = host_self(vm, vm.co->stack[ab], cb->owner, "__init__");
         T* obj = construct_at<T, Args...>(vm, ab, std::index_sequence_for<Args...>{});
         eng->own_obj<T>(obj);
-        Instance* in = (Instance*)v_ptr(vm.co->stack[ab]);  // self（__init__ 首参）
         // 首建边屏障（同 pyl_setattr B2）：self 通常是刚建的新实例（屏障 no-op），但
         // __init__ 也可被直接调用在老实例上（Cls.__init__(old)）——那时没有屏障，新 dict 下轮 minor 即被回收
         if (!in->attrs) {
@@ -636,20 +721,22 @@ class Engine {
                  pyl_int(vm, (int64_t)(uintptr_t)obj));
         return VAL_NONE;
       };
-      eng_.reg_on(cls_dict_, "__init__", thunk, (void*)&eng_);
+      void* box = new CtorBox{&eng_, type()};
+      eng_.keep_member_box(box);
+      eng_.reg_on(cls_dict_, "__init__", thunk, box);
       return *this;
     }
 
     template <typename Ret, typename... Args>
     ClassBinder& def(const char* mname, Ret (T::*fn)(Args...)) {
-      void* box = member_box(fn);
+      void* box = member_box(fn, type());
       eng_.reg_on(cls_dict_, mname, MemberThunk<T, Ret, Args...>::call, box);
       eng_.keep_member_box(box);
       return *this;
     }
     template <typename Ret, typename... Args>
     ClassBinder& def(const char* mname, Ret (T::*fn)(Args...) const) {
-      void* box = member_box(fn);
+      void* box = member_box(fn, type());
       eng_.reg_on(cls_dict_, mname, MemberThunkC<T, Ret, Args...>::call, box);
       eng_.keep_member_box(box);
       return *this;
@@ -658,7 +745,7 @@ class Engine {
     template <typename F>
     ClassBinder& def_readonly(const char* fname, F T::*field) {
       // property 语义：fget native（调用约定：pyl_call(fget, [obj])，thunk 内 self_ptr 读 stack[ab]）
-      auto* box = member_box(field);
+      auto* box = member_box(field, type());
       eng_.keep_member_box(box);
       // 到入 cls_dict_ 之间只有分配（驻留/dict_set_str）——不是 GC 点，无需挂根（2026-11-25 起）；
       // 字段先清（gc_alloc 不清零）
@@ -757,10 +844,18 @@ class Engine {
     jmp_buf jb;
     jmp_buf* volatile saved = vm.recover;
     uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位
+    // 入口快照（2026-11-26，审核报告致命 33 同族）：Conv::from 可重入脚本（实例 __str__ /
+    // 用户注册的 Conv），其中抛错会跳过 pyl_call_kw 的恢复直接落本帧——须按 pyl_pcall 落点
+    // 同款收口（host_calls 复原 / 弹半压帧 / 收缩栈顶），否则每失败一次残留一层 CallInfo、
+    // 栈顶不落。快照取在 rpin 之后：落点之后函数还要 return false，rpin 的析构照常执行——
+    // 收缩不能把它的槽先清掉（APICHECK 下解一个已失效的槽即断言）
+    PinGuard rpin(vm, r);  // 转换期间钉住返回值 / 异常对象（__str__ 重入会截保活表）
+    Coroutine* volatile entry_co = vm.co;
+    CallInfo* volatile entry_ci = vm.co->ci;
+    uint32_t volatile entry_top = vm.co->stack_top;
+    uint32_t volatile host_calls0 = vm.host_calls;
     if (setjmp(jb)) {
-      pyl_gc_pause_land(vm, pause_d0);  // 须在下方 pyl_strvalue 重入之前：Conv::from 里被抛弃的 GcPause 一并作废
-      pyl_sb_cleanup(vm, &jb);  // 本层 recover 下直接执行的原生代码登记的 StrBuf 一并作废（同 pcall_land；2026-11-25）
-      vm.recover = saved;
+      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, host_calls0, pause_d0);
       vm.err_pending = 0;  // 须先清再取消息：pyl_strvalue=str() 会重入 execute，
                            // err_pending=1 被当异常注入（无 handler → 上抛时 recover 已还原 → 炸）
       // 预置 OOM 单例（2026-11-24）：字面量直取——pyl_strvalue 会执行异常类 __str__
@@ -768,8 +863,7 @@ class Engine {
       if (v_is_ptr(vm.mem_err) && vm.err == vm.mem_err) {
         last_error_ = "MemoryError: out of memory";
       } else {
-        Str* msg = pyl_strvalue(vm, vm.err);
-        last_error_ = std::string(pyl_type_name(vm, vm.err)) + ": " + (msg ? msg->data : "");
+        last_error_ = exc_text(vm, vm.err);
       }
       pyl_gc_pause_exit_check(vm, pause_d0, "Engine::guarded_from");
       return false;

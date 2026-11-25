@@ -808,11 +808,19 @@ def check_vm_keep_trim(files_text):
 # 扫描范围比其它规则多两个目录：src/compiler（编译期本地 setjmp）与 cli。
 R21_SCAN = ("src/core", "src/runtime", "src/vm", "src/host", "src/compiler", "cli")
 R21_SKIP_FILES = {"pylua_main.cpp": "装载期致命锚：落点之后打印并退出进程"}
-# 落点恢复委托给另一个函数的（函数名 → 被委托函数名）：规则另查被委托函数里确实有恢复调用
+# 落点恢复委托给另一个函数的（函数名 → 被委托函数名）：规则沿委托链查到确有恢复调用为止
+#（2026-11-26：pcall 的收口动作抽成 pyl_land_recover——pcall_land 与宿主侧 guarded_from 都委托给它）
 R21_DELEGATE = {
     "pyl_pcall": "pcall_land",
     "pyl_pcall_native": "pcall_land",
+    "pcall_land": "pyl_land_recover",
+    "guarded_from": "pyl_land_recover",
 }
+# 被委托函数不在同一文件时：只有这些文件里的委托可以跨文件去找（按 R21_DELEGATE_FILE 定位）。
+# 收窄到具体文件，合成文本的对照用例才不会被真实源码"接力"救成假阴性
+R21_CROSS_FILE_FROM = {"pylua_api.h"}
+R21_DELEGATE_FILE = {"pyl_land_recover": "src/vm/vm.cpp"}
+R21_DELEGATE_MAX_DEPTH = 4
 R21_MIN_FUNCTIONS = 16
 R21_DEPTH_RE = re.compile(r"=\s*vm\.pause_n\s*;")
 
@@ -820,7 +828,7 @@ R21_DEPTH_RE = re.compile(r"=\s*vm\.pause_n\s*;")
 def _fn_body_named(text, name):
     """按名字找函数定义，返回它的函数体（第一个 '{' 到配对的 '}'）；找不到返回空串。
     不走 split_functions：pcall_land 这类签名带属性注记、参数表中间夹注释的，切分器不认。"""
-    m = re.search(r"(?:^|\n)[^\n;]*?\b" + re.escape(name) + r"\s*\([^;]*?\)\s*\{", text, flags=re.S)
+    m = re.search(r"(?:^|\n)[^\n;]*?\b" + re.escape(name) + r"\([^;]*?\)\s*\{", text, flags=re.S)
     if not m:
         return ""
     i = m.end() - 1
@@ -834,6 +842,30 @@ def _fn_body_named(text, name):
             if depth == 0:
                 return text[i:j + 1]
     return ""
+
+
+def _delegated_recovers(text, callee, fname_short, _depth=0, _seen=None):
+    """被委托函数里是否确有恢复调用：先在当前文件找；找不到再按 R21_DELEGATE_FILE 跨文件找
+   （仅 R21_CROSS_FILE_FROM 里的文件）；它自己还可以再委托（有界深度、防环）。"""
+    if _depth > R21_DELEGATE_MAX_DEPTH or not callee:
+        return False
+    _seen = _seen if _seen is not None else set()
+    if callee in _seen:
+        return False
+    _seen.add(callee)
+    body = _fn_body_named(text, callee)
+    if not body and fname_short in R21_CROSS_FILE_FROM and callee in R21_DELEGATE_FILE:
+        try:
+            ext = (ROOT / R21_DELEGATE_FILE[callee]).read_text(encoding="utf-8", errors="replace")
+            body = _fn_body_named(ext, callee)
+        except OSError:
+            body = ""
+    if not body:
+        return False
+    code = "\n".join(ln.split("//")[0] for ln in body.split("\n"))
+    if "pyl_gc_pause_land(" in code:
+        return True
+    return _delegated_recovers(text, R21_DELEGATE.get(callee), fname_short, _depth + 1, _seen)
 
 
 def pause_landing_hits(text, fname_short):
@@ -851,9 +883,8 @@ def pause_landing_hits(text, fname_short):
         if fname_short in R21_SKIP_FILES:
             continue
         if "pyl_gc_pause_land(" not in joined:
-            callee = R21_DELEGATE.get(fn)
-            if callee and "pyl_gc_pause_land(" in _fn_body_named(text, callee):
-                continue  # 恢复在共用的落点函数里（已核对其函数体）
+            if _delegated_recovers(text, R21_DELEGATE.get(fn), fname_short):
+                continue  # 恢复在共用的落点函数里（已沿委托链核对其函数体）
             fails.append(f"{fn}(): 带 setjmp，却没有调 pyl_gc_pause_land(vm, 记下的深度)——"
                          f"落点第一句调它（guarded_from 这类落点之后还会跑脚本的，尤其要放在最前）")
             continue
