@@ -1,0 +1,57 @@
+# 高危 20：关键字实参不必在尾部；?. 调用支持关键字 / * / ** 实参
+# 第一部分是合法 Python（TypeError 的消息措辞本实现与 CPython 略有出入）；?. 部分是本语言扩展
+def h(*args, **kw):
+    return (args, kw)
+d = {'b': 2}
+print(h(a=1, **d))
+print(h(1, a=1, **d))
+print(h(a=1, *[9]))
+print(h(*[7, 8], x=1, **d))
+print(h(**d, a=1))
+def g(x, **kw):
+    return (x, kw)
+print(g(1, y=2, **d))
+try:
+    print(g(y=5, **d))
+except TypeError as e:
+    print('TypeError', e)
+# 位置实参已占用的形参再由关键字给出：TypeError（此前静默覆盖，返回 (9, …)）
+try:
+    print(g(1, x=9, **d))
+except TypeError as e:
+    print('TypeError', e)
+try:
+    print(g(1, x=9))
+except TypeError as e:
+    print('TypeError', e)
+print(g(**{'x': 3}))
+def k(a=0, b=0, *, c=0, **kw):
+    return (a, b, c, kw)
+print(k(c=5, a=1, b=2))
+print(k(1, c=5, **{'z': 9}))
+
+# ?. 调用：接收者非 None 时按普通调用装载实参；None 时整体 None、实参不求值
+class C:
+    def m(self, p=0, q=0, **kw):
+        return (p, q, kw)
+    def n(self, *a):
+        return a
+c = C()
+print(c?.m(q=1))
+print(c?.n(*[1, 2]))
+print(c?.m(p=5, r=6))
+try:
+    print(c?.n(**{"z": 1}))
+except TypeError as e:
+    print('TypeError', e)
+print(None?.m(q=1))
+side = []
+def boom():
+    side.append('evaluated')
+    return 1
+print(None?.m(boom()), side)
+
+# 管道：管道值是首个位置实参，其余实参形态同普通调用
+print(1 |> h(a=1, **d))
+print(1 |> h(**d, a=1))
+print(1 |> h(*[2, 3]))

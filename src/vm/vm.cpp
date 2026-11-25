@@ -1257,6 +1257,11 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
       if (p->param_names) {
         for (uint32_t j = 0; j < params && j < p->nparam_names; j++) {
           if (p->param_names[j] == name || str_eq(p->param_names[j], name)) {
+            // 该形参已被位置实参填上：关键字再给一次是调用错误（CPython 同报 TypeError）——
+            // 此前静默覆盖（2026-11-25，核实"高危 20"时对照发现：g(1, x=9) 返回 (9, …)）
+            if (j < np)
+              pyl_error(vm, EXC_TYPE, "%s() got multiple values for argument '%s'",
+                        p->name ? p->name->data : "<function>", name->data);
             co->stack[fb + j] = vv;
             matched = true;
             break;
