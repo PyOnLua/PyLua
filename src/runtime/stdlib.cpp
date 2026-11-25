@@ -438,14 +438,15 @@ static bool init_venv_impl(VM& vm, const char* root) {
   std::vector<std::string> adds;
   // 每 root 只取首个命中形态：大小写不敏感 FS（Win）下 Lib/ 与 lib/ 同目录，
   // 多形态同命中会把同一 site-packages 加两遍（字面查重拦不住大小写异形）
+  std::error_code fec;  // fs 调用一律 ec 重载（2026-11-26，审核报告高危 29）：抛异常重载在本构建下 std::terminate
   for (const char* t : TAILS) {
     std::string cand = std::string(root) + "/" + t;
-    if (fs::exists(cand)) { adds.push_back(cand); break; }
+    if (fs::exists(cand, fec)) { adds.push_back(cand); break; }
   }
   if (include_system && !home.empty())
     for (const char* t : TAILS) {
       std::string cand = home + "/" + t;
-      if (fs::exists(cand)) { adds.push_back(cand); break; }
+      if (fs::exists(cand, fec)) { adds.push_back(cand); break; }
     }
   // 落 sys：prefix 重设 + path 查重后插在 "." 之前（script_dir 首位不动）
   Value sv;
@@ -1804,7 +1805,8 @@ static Value os_walk(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NA1();
   Str* toparg = arg_str(vm, args_base, 0, "walk");
   fs::path top = osp_path(toparg);
-  if (!fs::is_directory(top))
+  std::error_code dec;
+  if (!fs::is_directory(top, dec))  // ec 重载（审核报告高危 29）
     pyl_error(vm, EXC_IO, "walk: not a directory '%s'", toparg->data);
   std::vector<WalkRow> rows;
   walk_rows(top, rows);

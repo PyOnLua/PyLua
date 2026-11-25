@@ -62,7 +62,7 @@ static int run_suite(const char* dir) {
   std::vector<std::string> files;
   std::error_code ec;
   for (auto& entry : fs::directory_iterator(dir, ec)) {
-    if (!entry.is_regular_file()) continue;
+    if (!entry.is_regular_file(ec)) continue;  // ec 重载（2026-11-26，审核报告高危 29）
     auto p = entry.path();
     if (p.extension() == ".pyl") files.push_back(p.string());
   }
