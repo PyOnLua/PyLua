@@ -1,0 +1,29 @@
+# 383_plc_frame — 报告外：.plc 加载器的帧大小校验与编译器的保证不一致（2026-11-26）。
+# 编译器给的是 max(寄存器峰值, 形参数+附加槽+2)，而寄存器峰值恰为"形参数+附加槽+1"时 maxstack
+# 就是它（`def f(a, b, c): return a` 的 maxstack=4）；加载器原先要求 +2，这类模块的 .plc 一律
+# 被拒收（import 侧静默回退源码重编）。用例：现编一个只含 .plc 的模块（源文件茎名不同，
+# 免得"源先码后"抢先），按名导入。PyOnLua 特有口径，期望手工核验冻结；suite 自仓库根运行。
+import os
+import subprocess
+import sys
+
+BASE = 'build/_383_plc'
+if not os.path.exists(BASE):
+    os.mkdir(BASE)
+EXE_DIR = os.path.dirname(os.path.abspath(sys.executable))
+PYLUAC = EXE_DIR + os.sep + 'pyluac' + ('.exe' if os.sep == '\\' else '')
+
+f = open(BASE + '/_m383_src.pyl', 'w')
+f.write('def f(a, b, c):\n'
+        '    return a + b + c\n'
+        'def g(a, b, c, d=1, *e):\n'
+        '    return d + len(e)\n'
+        'def h(a, b=2, c=3):\n'
+        '    return c\n')
+f.close()
+r = subprocess.run(PYLUAC + ' -o ' + BASE + os.sep + '_m383.plc ' + BASE + os.sep + '_m383_src.pyl',
+                   capture_output=True)
+print('pyluac rc:', r.returncode)
+sys.path.append(BASE)
+import _m383
+print(_m383.f(1, 2, 3), _m383.g(1, 2, 3, 4, 5, 6), _m383.h(1))
