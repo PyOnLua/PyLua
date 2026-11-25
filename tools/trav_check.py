@@ -798,6 +798,93 @@ def check_vm_keep_trim(files_text):
     return fails
 
 
+# ---- R21（2026-11-25 禁 GC 守卫轮）：每个 setjmp 落点都恢复 GcPause 登记 ----
+# 禁 GC 计数漏恢复一次，那个 VM 的自动回收就永久停用；而 native 的错误走 longjmp，恰好跳过
+# 守卫的析构。所以每个带 setjmp 的函数都要：① 在 setjmp 之前记下登记栈深度（= vm.pause_n）；
+# ② 落点调 pyl_gc_pause_land(vm, 那个深度）。漏掉恢复的后果不是崩溃，是那个 VM 从此不再回收
+# ——静态检查与常规测试都看不出来，所以立规则。
+# 例外：CLI 的装载期致命锚（落点之后打印并退出进程）。
+# fail-closed：识别出的带 setjmp 的函数数少于下限同样报（写法被改写 / 切分器失灵）。
+# 扫描范围比其它规则多两个目录：src/compiler（编译期本地 setjmp）与 cli。
+R21_SCAN = ("src/core", "src/runtime", "src/vm", "src/host", "src/compiler", "cli")
+R21_SKIP_FILES = {"pylua_main.cpp": "装载期致命锚：落点之后打印并退出进程"}
+# 落点恢复委托给另一个函数的（函数名 → 被委托函数名）：规则另查被委托函数里确实有恢复调用
+R21_DELEGATE = {
+    "pyl_pcall": "pcall_land",
+    "pyl_pcall_native": "pcall_land",
+}
+R21_MIN_FUNCTIONS = 16
+R21_DEPTH_RE = re.compile(r"=\s*vm\.pause_n\s*;")
+
+
+def _fn_body_named(text, name):
+    """按名字找函数定义，返回它的函数体（第一个 '{' 到配对的 '}'）；找不到返回空串。
+    不走 split_functions：pcall_land 这类签名带属性注记、参数表中间夹注释的，切分器不认。"""
+    m = re.search(r"(?:^|\n)[^\n;]*?\b" + re.escape(name) + r"\s*\([^;]*?\)\s*\{", text, flags=re.S)
+    if not m:
+        return ""
+    i = m.end() - 1
+    depth = 0
+    for j in range(i, len(text)):
+        c = text[j]
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return text[i:j + 1]
+    return ""
+
+
+def pause_landing_hits(text, fname_short):
+    """R21 判定主体（供 check_pause_landings 与阳性对照调用）。返回 (问题清单, 带 setjmp 的函数数)。
+    pyl_resume 这类一个函数里有多个 setjmp 的：只要求"恢复调用之前最近的那一个 setjmp"之前记了
+    栈深（生成器 yield 的落点不是异常落点，不需要恢复）。"""
+    fails, seen = [], 0
+    blocks = {fn_name_of(h) or "?": b for h, b in split_functions(text)}
+    for fn, body in blocks.items():
+        code = [ln.split("//")[0] for ln in body.split("\n")]
+        joined = "\n".join(code)
+        if "setjmp(" not in joined:
+            continue
+        seen += 1
+        if fname_short in R21_SKIP_FILES:
+            continue
+        if "pyl_gc_pause_land(" not in joined:
+            callee = R21_DELEGATE.get(fn)
+            if callee and "pyl_gc_pause_land(" in _fn_body_named(text, callee):
+                continue  # 恢复在共用的落点函数里（已核对其函数体）
+            fails.append(f"{fn}(): 带 setjmp，却没有调 pyl_gc_pause_land(vm, 记下的深度)——"
+                         f"落点第一句调它（guarded_from 这类落点之后还会跑脚本的，尤其要放在最前）")
+            continue
+        land = next((i for i, ln in enumerate(code) if "pyl_gc_pause_land(" in ln), 0)
+        # 对应的 setjmp：恢复调用所在行之前的最后一个；与恢复调用同一行时，须在该行里位于它之前
+        #（`if (setjmp(jb)) { pyl_gc_pause_land(vm, pause_d0); ... }` 这种写法）
+        anchors = [i for i, ln in enumerate(code) if "setjmp(" in ln and
+                   (i < land or ln.index("setjmp(") < ln.index("pyl_gc_pause_land("))]
+        first = anchors[-1] if anchors else 0
+        if not any(R21_DEPTH_RE.search(ln) for ln in code[:first]):
+            fails.append(f"{fn}(): 调了 pyl_gc_pause_land，但对应的 setjmp 之前没有记栈深"
+                         f"（`uint32_t pause_d0 = vm.pause_n;`，且 setjmp 之后不再改它）")
+    return fails, seen
+
+
+def check_pause_landings():
+    """R21（供 trav_check 调用）：每个带 setjmp 的函数都要在落点恢复 GcPause 登记。"""
+    fails, total = [], 0
+    for sub in R21_SCAN:
+        d = ROOT / sub
+        for p in sorted(d.glob("*.cpp")) + sorted(d.glob("*.h")):
+            hits, seen = pause_landing_hits(p.read_text(encoding="utf-8", errors="replace"), p.name)
+            total += seen
+            rel = p.relative_to(ROOT).as_posix()
+            fails.extend(f"[R21 setjmp 落点未恢复 GcPause] {rel} {h}" for h in hits)
+    if total < R21_MIN_FUNCTIONS:
+        fails.append(f"[R21 setjmp 落点未恢复 GcPause] 全仓只识别出 {total} 个带 setjmp 的函数"
+                     f"（下限 {R21_MIN_FUNCTIONS}）——切分器失灵或写法被改写？更新 R21（fail-closed）")
+    return fails
+
+
 def main():
     h_text = strip_comments(PYL_H.read_text(encoding="utf-8", errors="replace"))
     gc_text = GC_CPP.read_text(encoding="utf-8", errors="replace")
@@ -865,6 +952,8 @@ def main():
     r18 = check_call_entry_prologue(src_files)
     # R20 调度循环指令体须截断保活表（2026-11-25 保活表轮）：对照用例同在 r16_r17_controls.py
     r20 = check_vm_keep_trim(src_files)
+    # R21 每个 setjmp 落点都恢复 GcPause 登记（2026-11-25 禁 GC 守卫轮）：对照同在 r16_r17_controls.py
+    r21 = check_pause_landings()
     # R13 notneedpin 标记一致性（2026-11-24）：分类器 tools/reentry_map.py 按调用图判定
     # ——带标记的函数进了重入闭包（标记过期）/孤立标记/REENTRY_CALLS 交叉校验失败 → 报
     try:
@@ -888,7 +977,7 @@ def main():
           f"R9 命中 {len(r9)}；R10 命中 {len(r10)}；R11 命中 {len(r11)}；R12 命中 {len(r12)}；"
           f"R13 命中 {len(r13)}；R14 命中 {len(r14)}{'' if R14_ENABLED else '（未启用）'}；R15 命中 {len(r15)}；"
           f"R16 命中 {len(r16)}；R17 命中 {len(r17)}；R18 命中 {len(r18)}；R19 命中 {len(r19)}；"
-          f"R20 命中 {len(r20)}")
+          f"R20 命中 {len(r20)}；R21 命中 {len(r21)}")
     fails.extend(r5r6)
     fails.extend(r7)
     fails.extend(r8)
@@ -904,6 +993,7 @@ def main():
     fails.extend(r18)
     fails.extend(r19)
     fails.extend(r20)
+    fails.extend(r21)
 
     if fails:
         print("\n==== 未覆盖（需处置：补保护 / 豁免写理由）====")

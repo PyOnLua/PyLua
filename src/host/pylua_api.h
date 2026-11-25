@@ -745,7 +745,9 @@ class Engine {
   bool guarded_from(VM& vm, Value r, Ret* out) {
     jmp_buf jb;
     jmp_buf* volatile saved = vm.recover;
+    uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位
     if (setjmp(jb)) {
+      pyl_gc_pause_land(vm, pause_d0);  // 须在下方 pyl_strvalue 重入之前：Conv::from 里被抛弃的 GcPause 一并作废
       vm.recover = saved;
       vm.err_pending = 0;  // 须先清再取消息：pyl_strvalue=str() 会重入 execute，
                            // err_pending=1 被当异常注入（无 handler → 上抛时 recover 已还原 → 炸）
@@ -757,12 +759,14 @@ class Engine {
         Str* msg = pyl_strvalue(vm, vm.err);
         last_error_ = std::string(pyl_type_name(vm, vm.err)) + ": " + (msg ? msg->data : "");
       }
+      pyl_gc_pause_exit_check(vm, pause_d0, "Engine::guarded_from");
       return false;
     }
     vm.recover = &jb;
     *out = Conv<Ret>::from(vm, r);
     vm.recover = saved;
     vm.err_pending = 0;  // 防残留污染后续调用（同 pcall）
+    pyl_gc_pause_exit_check(vm, pause_d0, "Engine::guarded_from");
     return true;
   }
 

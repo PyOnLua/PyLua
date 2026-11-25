@@ -2784,7 +2784,9 @@ bool pyl_repl_is_expr(VM& vm, const char* src, uint32_t len, const char* chunkna
   // 【审计 P2 2026-11-22】OOM longjmp 先解冻再重抛（同 pyl_compile；词法驻留分配）
   jmp_buf dz_jb;
   jmp_buf* volatile dz_saved = vm.recover;
+  uint32_t pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
   if (setjmp(dz_jb)) {
+    pyl_gc_pause_land(vm, pause_d0);  // 落点恢复：本层之下被抛弃的 GcPause 一并作废（统一规则，这里不跑脚本）
     vm.recover = dz_saved;
     vm.gc.freeze--;
     pyl_throw(vm, vm.err);
@@ -2811,7 +2813,9 @@ bool pyl_check_syntax(VM& vm, const char* src, uint32_t len, const char* chunkna
   // 【审计 P2 2026-11-22】OOM longjmp 先解冻再重抛（同 pyl_compile）
   jmp_buf dz_jb;
   jmp_buf* volatile dz_saved = vm.recover;
+  uint32_t pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
   if (setjmp(dz_jb)) {
+    pyl_gc_pause_land(vm, pause_d0);  // 落点恢复：本层之下被抛弃的 GcPause 一并作废（统一规则，这里不跑脚本）
     vm.recover = dz_saved;
     vm.gc.freeze--;
     pyl_throw(vm, vm.err);
@@ -2864,7 +2868,9 @@ Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname,
   // codegen 的语法错误走返回路径（自带解冻），不经此通道
   jmp_buf dz_jb;
   jmp_buf* volatile dz_saved = vm.recover;
+  uint32_t pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
   if (setjmp(dz_jb)) {
+    pyl_gc_pause_land(vm, pause_d0);  // 落点恢复：本层之下被抛弃的 GcPause 一并作废（统一规则，这里不跑脚本）
     vm.recover = dz_saved;
     vm.gc.freeze--;
     pyl_throw(vm, vm.err);

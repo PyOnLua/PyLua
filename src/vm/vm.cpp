@@ -1958,6 +1958,7 @@ static Value pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
   pyl_audit_stack();
 #endif
   vm.reentry_seq++;  // 传不钉契约：自此可能跑脚本（指令尾 gc_check 可重入）
+  uint32_t pause_depth0 = vm.pause_n;  // GcPause 登记栈的本层水位：落点弹回这里、出口断言回到这里
   CallInfo* ci = vm.co->ci;
   Proto* proto = ci->proto;
   Value* base = ci->base;
@@ -1966,10 +1967,13 @@ static Value pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
   jmp_buf* saved_recover = vm.recover;
 
   if (setjmp(rec)) {
+    // 本层之下被 longjmp 抛弃的帧里来不及析构的 GcPause 一并作废，禁 GC 计数恢复到进入时的值
+    pyl_gc_pause_land(vm, pause_depth0);
     pyl_sb_cleanup(vm, &rec);  // P1-2：本层登记的半成品 StrBuf 确定性释放（先于回溯）
     if (unwind_find(vm, entry_ci, &ci, &base, &proto, &pc)) { keep_trim(vm); goto enter_loop; }
     vm.recover = saved_recover;
     vm.err_pending = 1;
+    pyl_gc_pause_exit_check(vm, pause_depth0, "pylV_execute");
     return vm.err;  // 上抛给 pyl_call / pyl_resume
   }
   vm.recover = &rec;
@@ -1978,6 +1982,7 @@ static Value pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
     // 避免 setjmp 变量快照语义在 O1 下的不确定行为）
     if (unwind_find(vm, entry_ci, &ci, &base, &proto, &pc)) { keep_trim(vm); goto enter_loop; }
     vm.recover = saved_recover;
+    pyl_gc_pause_exit_check(vm, pause_depth0, "pylV_execute");
     return vm.err;
   }
 
@@ -2637,6 +2642,7 @@ enter_loop:;
 #endif
       if (co->ci == entry_ci || co->ci == &co->base_ci) {
         vm.recover = saved_recover;
+        pyl_gc_pause_exit_check(vm, pause_depth0, "pylV_execute");
         return result;
       }
       SYNC();
@@ -2858,14 +2864,17 @@ enter_loop:;
 // ============================================================
 // 通用调用入口
 // ============================================================
-// 保活表层水位（内存管理 §5.7）：进入一次 pylV_execute 之前 enter——这次调度的指令尾安全点
-//（gc_check_tail）把表截到 keep_mark。纯宿主层进来的实例（下面既没有别的调度循环、也没有
-// native 调用在跑）取 0：宿主层入表的项由它的第一个指令尾清掉，否则"宿主建对象 → 调脚本"
-// 的循环会让表无限增长；其余取当前表长：调进来的 native 已入表的对象不会被内层指令尾放掉。
-// 返回后 restore。不做 RAII：生成器经 YIELD 的 longjmp 退出 pylV_execute，析构不会跑——
-// pyl_resume 把保存值放进 ResumeFrame，在落点处手工 restore
+// 保活表层水位（内存管理 §5.7）：进入一次 pylV_execute 之前 enter——这次调度的每条指令在写回
+// 寄存器之后把表截到 keep_mark（keep_trim / gc_check_tail）。纯宿主层进来的实例（下面既没有别的
+// 调度循环、也没有 native 调用在跑）取 0，并把宿主层入表的项就地放掉：保活表不为宿主层服务
+//（宿主在脚本调用之外持有的值靠 hold / release 或显式守卫），否则"宿主建对象 → 调脚本"的循环
+// 会让表无限增长。这些项本来就只保活到第一条会截断的指令，提前到入口，不变式"每条指令开始与
+// 结束时表长等于本层水位"就从第一条指令起成立。其余取当前表长：调进来的 native 已入表的对象
+// 不会被内层指令边界放掉。返回后 restore。不做 RAII：生成器经 YIELD 的 longjmp 退出
+// pylV_execute，析构不会跑——pyl_resume 把保存值放进 ResumeFrame，在落点处手工 restore
 static inline void keep_layer_enter(VM& vm) {  // notneedpin
-  vm.keep_mark = (vm.exec_depth || vm.host_calls) ? vm.keep_n : 0;
+  if (!(vm.exec_depth || vm.host_calls)) vm.keep_n = 0;  // 纯宿主层
+  vm.keep_mark = vm.keep_n;
   vm.exec_depth++;
 }
 static inline void keep_layer_restore(VM& vm, uint32_t mark0, uint32_t depth0) {  // notneedpin
@@ -2929,6 +2938,11 @@ Value pyl_call_kw(VM& vm, Value f, Value* args, uint32_t nargs, Dict* kw) {
   } else {
     r = co->stack[top];
   }
+  // 脚本帧的 RETURN 把返回值暂居在 *done->func——正是这一格，而此时栈顶已退到这里（2026-11-25
+  // APICHECK 实跑抓到）：读完就清，否则这个残值留在活窗之上，下一次参数更少的调用经
+  // stack_raise_top 把清水位压到它之下时，它就暴露在"恒为 NONE"的死区里（下面的 shrink 在
+  // 栈顶没变时什么都不清）
+  if (co->stack_top == top) co->stack[top] = VAL_NONE;
   stack_shrink_top(co, top);
   if (vm.err_pending) pyl_throw(vm, vm.err);  // 上抛到外层
   return keep_adopt(vm, r);  // 返回值收养
@@ -2939,7 +2953,9 @@ Value pyl_call_kw(VM& vm, Value f, Value* args, uint32_t nargs, Dict* kw) {
 __attribute__((noinline)) static int pcall_land(VM& vm, jmp_buf* jb, jmp_buf* saved,  // notneedpin
                                                 Coroutine* entry_co, CallInfo* entry_ci,
                                                 uint32_t entry_top, Value* out,
-                                                uint32_t host_calls0) {
+                                                uint32_t host_calls0, uint32_t pause_depth0) {
+  // 本层之下被 longjmp 抛弃的帧里来不及析构的 GcPause 一并作废（禁 GC 计数恢复到进入时的值）
+  pyl_gc_pause_land(vm, pause_depth0);
   pyl_sb_cleanup(vm, jb);  // P1-2：本层登记的半成品 StrBuf（native 域 sb 场景）
   vm.recover = saved;
   vm.host_calls = host_calls0;  // 纯宿主层的 native 调用计数按快照复原（longjmp 会跳过 pyl_call_kw 的恢复）
@@ -2956,6 +2972,7 @@ __attribute__((noinline)) static int pcall_land(VM& vm, jmp_buf* jb, jmp_buf* sa
   }
   *out = vm.err;
   vm.err_pending = 0;  // 错误已被本层消费，防止残留污染后续调用
+  pyl_gc_pause_exit_check(vm, pause_depth0, "pyl_pcall");
   return 1;
 }
 
@@ -2970,11 +2987,14 @@ int pyl_pcall(VM& vm, Value f, Value* args, uint32_t nargs, Value* out) {
   CallInfo* volatile entry_ci = vm.co->ci;
   uint32_t volatile entry_top = vm.co->stack_top;
   uint32_t volatile host_calls0 = vm.host_calls;
-  if (setjmp(jb)) return pcall_land(vm, &jb, saved, entry_co, entry_ci, entry_top, out, host_calls0);
+  uint32_t volatile pause_depth0 = vm.pause_n;  // GcPause 登记栈水位
+  if (setjmp(jb)) return pcall_land(vm, &jb, saved, entry_co, entry_ci, entry_top, out, host_calls0,
+                                    pause_depth0);
   vm.recover = &jb;
   *out = pyl_call_kw(vm, f, args, nargs, nullptr);
   vm.recover = saved;
   vm.err_pending = 0;
+  pyl_gc_pause_exit_check(vm, pause_depth0, "pyl_pcall");
   return 0;
 }
 
@@ -2990,13 +3010,16 @@ int pyl_pcall_native(VM& vm, void (*fn)(VM&, void*), void* ud, Value* out) {
   CallInfo* volatile entry_ci = vm.co->ci;
   uint32_t volatile entry_top = vm.co->stack_top;
   uint32_t volatile host_calls0 = vm.host_calls;
-  if (setjmp(jb)) return pcall_land(vm, &jb, saved, entry_co, entry_ci, entry_top, out, host_calls0);
+  uint32_t volatile pause_depth0 = vm.pause_n;  // GcPause 登记栈水位
+  if (setjmp(jb)) return pcall_land(vm, &jb, saved, entry_co, entry_ci, entry_top, out, host_calls0,
+                                    pause_depth0);
   vm.recover = &jb;
   vm.host_calls++;  // fn 是一段原生代码：按 native 帧对待——它建的对象在保活表里不被纯宿主层清表放掉
   fn(vm, ud);
   vm.host_calls = host_calls0;
   vm.recover = saved;
   vm.err_pending = 0;
+  pyl_gc_pause_exit_check(vm, pause_depth0, "pyl_pcall_native");
   return 0;
 }
 
@@ -3117,8 +3140,10 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
     // DEAD、状态码返回恢复者，同型）
     jmp_buf jb;
     jmp_buf* saved_recover0 = vm.recover;
+    uint32_t pause_depth0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
     vm.recover = &jb;
     if (setjmp(jb)) {
+      pyl_gc_pause_land(vm, pause_depth0);  // 默认值 thunk 里被抛弃的 GcPause 一并作废
       vm.recover = saved_recover0;
       CallInfo* bad = co->ci;  // 半压帧弹出（unwind 同型：upval 关闭+水位收缩+回收）
       if (bad != &co->base_ci) {

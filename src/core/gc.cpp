@@ -1517,10 +1517,55 @@ void* pyl_realloc_checked(VM& vm, void* p, size_t oldsz, size_t newsz) {  // not
 
 // ---- 关键区禁 GC（2026-11-24，用户指令；CPython gc.disable/enable 同名同口径）----
 // user_pause 为嵌套计数：内层 enable 不结束外层的禁用区。只拦自动回收（gc_check/
-// gc_minor 入口），显式 gc_full 不受影响。零分配、不抛——可在任何上下文调用
-void pyl_gc_disable(VM& vm) { vm.gc.user_pause++; }  // notneedpin
+// gc_minor 入口），显式 gc_full 不受影响。零分配、不抛——可在任何上下文调用。
+// 2026-11-25：计数是 uint8，加到 255 封顶——回绕成 0 等于在禁用区里把 GC 打开
+void pyl_gc_disable(VM& vm) { if (vm.gc.user_pause != 0xFF) vm.gc.user_pause++; }  // notneedpin
 void pyl_gc_enable(VM& vm) { if (vm.gc.user_pause) vm.gc.user_pause--; }  // notneedpin
 bool pyl_gc_is_disabled(const VM& vm) { return vm.gc.user_pause != 0; }  // notneedpin
+
+// ---- 禁 GC 守卫的登记栈（2026-11-25，GcPause；内存管理 §9）----
+// 登记项放在 VM 自己的数组里，不放守卫对象里：longjmp 落点恢复时只读这里，不读已经被抛弃的栈帧。
+// 每项记"入栈时的计数"；出栈与落点恢复都把计数设回这个值——窗口内脚本自己调的 gc.disable() /
+// gc.enable() 不保留。数组按需分配，走 vm.alloc_fn；扩容失败走 pyl_throw_oom（此时还没有登记，
+// 不留半截状态）。三个函数都不重入
+uint32_t pyl_gc_pause_enter(VM& vm) {  // notneedpin
+  if (vm.pause_n == vm.pause_cap) {
+    uint32_t ncap = vm.pause_cap ? vm.pause_cap * 2 : 16;
+    GcPauseRec* p = (GcPauseRec*)vm.alloc_fn(vm.alloc_ud, vm.pauses,
+                                             (size_t)vm.pause_cap * sizeof(GcPauseRec),
+                                             (size_t)ncap * sizeof(GcPauseRec));
+    if (!p) {
+      vm.gc.oom_pending = 1;
+      pyl_throw_oom(vm, (size_t)ncap * sizeof(GcPauseRec));
+    }
+    vm.pauses = p;
+    vm.pause_cap = ncap;
+  }
+  GcPauseRec& r = vm.pauses[vm.pause_n];
+  r.owner = vm.recover;
+  r.pause0 = vm.gc.user_pause;
+  if (vm.gc.user_pause != 0xFF) vm.gc.user_pause++;
+  return vm.pause_n++;
+}
+void pyl_gc_pause_leave(VM& vm, uint32_t idx) {  // notneedpin
+#ifdef PYLUA_APICHECK
+  if (idx + 1 != vm.pause_n) {  // 守卫只能按栈序出栈：被拷贝、构造在堆上，或某个落点多弹 / 少弹
+    fprintf(stderr, "[apicheck] GcPause 析构: 登记下标 %u 不是栈顶 %u\n", idx, vm.pause_n);
+    abort();
+  }
+#endif
+  if (idx < vm.pause_n) {
+    vm.gc.user_pause = (uint8_t)vm.pauses[idx].pause0;
+    vm.pause_n = idx;
+  }
+}
+void pyl_gc_pause_land(VM& vm, uint32_t depth) {  // notneedpin
+  if (vm.pause_n > depth) {
+    // 被弹的最外层那项入栈前的计数 = 落点所在帧进入守卫之前的计数
+    vm.gc.user_pause = (uint8_t)vm.pauses[depth].pause0;
+    vm.pause_n = depth;
+  }
+}
 
 void gc_free_all(VM& vm) {
   // 全清场景（vm_destroy）：一切对象合法死亡，护栏无意义且会读运行期过期快照
