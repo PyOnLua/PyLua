@@ -1,0 +1,10 @@
+2
+400 a: no match / within budget
+3000 x: ok
+12000 b'zbczbczb' b'bczbczbc' 412000
+b'hell- w-rld' 0
+b'' (2, 6)
+nest150: RuntimeError
+True
+big grouped: RuntimeError
+done

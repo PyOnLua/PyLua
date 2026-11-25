@@ -57,6 +57,9 @@ enum ROp : uint8_t {
   R_CHAR, R_CLASS, R_ANY, R_SPLIT, R_JMP, R_SAVE,
   R_BOL, R_EOL, R_BOI, R_EOI, R_WB, R_NWB,
   R_BACKREF, R_LOOK, R_ANYALL, R_MATCH, R_COND,  // R_COND(v0.7)：条件组 x=组号 y=no 起点
+  R_REP,  // 单字符原子的 *（迭代执行，不按字符递归；2026-11-25）：x = 类号<<4 | lazy<<3 | kind
+          // kind：0 字符类（类号见高位）/ 1 任意非换行 / 2 任意；标志位在 y（见 emit_rep_star）
+  R_MARK, R_PROGRESS,  // 体可能为空的星形循环：记入口位置 / 出口位置没动即判失败（空迭代即停）
 };
 
 // ---------------- 解析 ----------------
@@ -643,6 +646,68 @@ struct REmitter {
     prog.code_y.push_back(y);
     return (uint32_t)prog.code_op.size() - 1;
   }
+  // 单个字符原子：字符类 / 单个字符 / 点号（点号按作用域 DOTALL 分流）
+  static bool is_single_atom(const RNode& n) {  // notneedpin
+    return n.k == RNode::CLASS || n.k == RNode::CHAR || n.k == RNode::ANY;
+  }
+  // 组体（解析器 group_body 的产物可能是"只含一个节点的 SEQ"）：取出真正的单体
+  static const RNode* group_body_atom(const RNode& g) {  // notneedpin
+    const RNode* b = g.kids.empty() ? nullptr : &g.kids[0];
+    if (b && b->k == RNode::SEQ && b->kids.size() == 1) b = &b->kids[0];
+    return b;
+  }
+  // 节点是否可能零宽匹配（体可能为空的星形循环需要"空迭代即停"的保护，见 R_MARK）：
+  // 串联要每一节都可能为空，分支有一支可能为空就算，下限为 0 的量词算，锚点 / 前后顾算
+  static bool node_may_be_empty(const RNode& n) {  // notneedpin
+    switch (n.k) {
+      case RNode::CHAR: case RNode::CLASS: case RNode::ANY: case RNode::BACKREF: return false;
+      case RNode::SEQ:
+        for (auto& k : n.kids)
+          if (!node_may_be_empty(k)) return false;
+        return true;
+      case RNode::ALT:
+        for (auto& k : n.kids)
+          if (node_may_be_empty(k)) return true;
+        return false;
+      case RNode::GROUP: return !n.kids.empty() && node_may_be_empty(n.kids[0]);
+      case RNode::REPEAT: return n.mn == 0;
+      default: return true;
+    }
+  }
+  uint32_t nloops = 0;  // 带"空迭代即停"保护的循环个数（R_MARK 的槽号）
+  // 单字符原子的星形循环（child*）发射成 R_REP——迭代执行，不按字符递归。2026-11-25，审核报告
+  // "致命 29"：\d+、\w*、.*、[a-z]+、(\w+) 这类最常见的量词原先走 SPLIT + 回跳，贪婪量词每匹配
+  // 一个字符就递归一到两层——长输入上要么打爆栈（(a)+ 匹配 400 个字符即段错误）、要么撞深度
+  // 上限。单字符原子不可能匹配空串，迭代版不存在空体死循环；体里有多字符序列、嵌套捕获、
+  // 反向引用、断言的仍走递归版。
+  // 两种语法形状，捕获规则不同（都对拍 CPython）：
+  //   量词作用于组 (a)* / (a)+：每轮迭代组重新执行，k > 0 时组记最后一次迭代 [sp+k-1, sp+k)；
+  //     (a)* 零次迭代时组根本没执行——保持原值；(a)+ 的第一份带自己的 R_SAVE 对（mandatory）
+  //   组包着量词 (a*) / (a+)：组覆盖整段 [sp, sp+k)（whole_span）；(a*) 零次迭代时组照样执行过，
+  //     捕获是空串（zero_sets_empty）；(a+) 零次迭代时捕获是前面强制的那一份
+  // 编码：x = 类号 << 2 | kind（0 字符类 / 1 任意非换行 / 2 任意）；
+  //       y = g | lazy << 16 | mandatory << 17 | zero_sets_empty << 18 | whole_span << 19
+  //（签名保持单行：trav_check R13 只认定义首行或其上一行的 notneedpin 标记）
+  void emit_rep_star(const RNode& child, bool lazy, uint32_t g, bool mand, bool zero_e = false, bool whole = false) {  // notneedpin
+    const bool mandatory = mand, zero_sets_empty = zero_e, whole_span = whole;
+    uint32_t x = child.a ? 2u : 1u;  // ANY：a=1 即作用域 DOTALL
+    if (child.k != RNode::ANY) {
+      if (child.k == RNode::CHAR) {
+        Bitmap one{};
+        bm_add(one, (uint8_t)child.a);
+        prog.classes.push_back(one);
+      } else {
+        prog.classes.push_back(child.bm);
+      }
+      x = ((uint32_t)prog.classes.size() - 1) << 2;
+    }
+    uint32_t y = g;
+    if (lazy) y |= 1u << 16;
+    if (mandatory) y |= 1u << 17;
+    if (zero_sets_empty) y |= 1u << 18;
+    if (whole_span) y |= 1u << 19;
+    emit(R_REP, x, y);
+  }
   void node(const RNode& nd) {
     switch (nd.k) {
       case RNode::CHAR:  // I 折叠已在解析期烘焙为 CLASS
@@ -705,20 +770,55 @@ struct REmitter {
         prog.code_x[j] = (uint32_t)prog.code_op.size();
         return;
       }
-      case RNode::GROUP:
+      case RNode::GROUP: {
+        const RNode& body = *group_body_atom(nd);  // 解掉"只含一个节点的 SEQ"（捕获组恒有体）
+        // (单字符原子)+ / (单字符原子)*：组内只有一个星形量词时同样走 R_REP——组记录最后一次迭代
+        //（mn == 1 时前面那份强制的用一对 R_SAVE 单独捕获；mn ≥ 2 的组跨整个区间，语义不同，
+        // 不在此列）。(\w+)、(\S+)、([0-9]+) 这类形态很常见，原先每轮迭代各有一层 R_SAVE 递归
+        if (body.k == RNode::REPEAT && body.mx == 0xFFFFFFFFu && (body.mn == 0 || body.mn == 1) &&
+            is_single_atom(body.kids[0])) {
+          if (body.mn == 1) {
+            emit(R_SAVE, nd.a * 2);
+            node(body.kids[0]);
+            emit(R_SAVE, nd.a * 2 + 1);
+          }
+          // 组包着量词：组覆盖整段；(a*) 零次迭代捕获空串，(a+) 零次迭代保留前面那份强制份
+          emit_rep_star(body.kids[0], body.lazy, nd.a, body.mn == 1, body.mn == 0, true);
+          return;
+        }
         emit(R_SAVE, nd.a * 2);
         node(nd.kids[0]);
         emit(R_SAVE, nd.a * 2 + 1);
         return;
+      }
       case RNode::REPEAT: {
         const RNode& child = nd.kids[0];
         for (uint32_t i = 0; i < nd.mn; i++) node(child);  // nokeep: 同上，正则编译器不跑用户代码
         if (nd.mx == 0xFFFFFFFFu) {  // 星形循环
+          if (is_single_atom(child)) { emit_rep_star(child, nd.lazy, 0, false); return; }
+          // (a)+ / (a)*：量词作用于"组内只有一个单字符原子"的捕获组——每轮迭代组重新执行、
+          // 记最后一次迭代。上面 mn 份强制的已经各带一对 R_SAVE；星形部分交给 R_REP(g)
+          if (child.k == RNode::GROUP) {
+            const RNode* ga = group_body_atom(child);
+            if (ga && is_single_atom(*ga)) {
+              emit_rep_star(*ga, nd.lazy, child.a, nd.mn >= 1);
+              return;
+            }
+          }
+          // 体可能零宽匹配的循环（(|a)*、(a|)*、(a?)*）：加"空迭代即停"保护。此前这类模式每轮迭代
+          // 都能走零宽分支，直到撞步数 / 深度上限报 RuntimeError——(|a)*b 在 "aab" 上都匹配不了
+          //（2026-11-25）。CPython 的规则是空匹配终止循环；这里在体的前后各放一条指令记住 / 比较
+          // 入口位置（按循环号存进 RexCtx::loop_sp，不需要栈——同号循环的迭代是串行的）
+          const bool may_empty = node_may_be_empty(child) && nloops < 64;
+          const uint32_t lid = may_empty ? nloops++ : 0;
           uint32_t sp = emit(R_SPLIT);
-          uint32_t body = (uint32_t)prog.code_op.size();
+          uint32_t body = (uint32_t)prog.code_op.size();  // 分支入口 = R_MARK 本身
+          if (may_empty) emit(R_MARK, lid);
           node(child);
+          uint32_t prog_i = may_empty ? emit(R_PROGRESS, lid) : 0;
           emit(R_JMP, sp);
           uint32_t outp = (uint32_t)prog.code_op.size();
+          if (may_empty) prog.code_y[prog_i] = outp;  // 空迭代 → 循环到此为止，从出口继续
           if (nd.lazy) { prog.code_x[sp] = outp; prog.code_y[sp] = body; }
           else { prog.code_x[sp] = body; prog.code_y[sp] = outp; }
         } else {  // 可选份链
@@ -755,10 +855,62 @@ struct RexCtx {
   int32_t* caps;
   uint64_t steps = 0;
   uint32_t depth = 0;
+  uint32_t look_depth = 0;  // 嵌套前后顾层数（见 rex_look）
+  int32_t loop_sp[64] = {};  // R_MARK：每个"体可能为空"的循环本轮迭代的入口位置（按循环号）
 };
 
 static bool rex_word(uint8_t c) {  // notneedpin
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp);
+
+// 前后顾（2026-11-25 从 rex_exec 的 case 块拆出，审核报告"致命 29"）：原先两个 512 项的快照数组
+// 长在 rex_exec 的栈帧里——一个函数只有一种帧布局，于是每一次 R_SPLIT / R_SAVE 递归（贪婪量词
+// 每匹配一个字符就是一层）都背上这约 4KB：re.search("(a)+", "a" * 400) 就把 2MB 的栈打爆
+//（段错误，连 CRASH 横幅都没有），远早于 RE_DEPTH_LIMIT。拆出去之后只有真正执行前后顾的那一层
+// 才占这 4KB；前后顾自身的嵌套另设计数上限。返回 true = 零宽通过
+constexpr uint32_t RE_LOOK_LIMIT = 100;
+static bool rex_look(RexCtx& c, uint32_t pc, uint32_t sp) {  // notneedpin
+  const RegexProg& prog = *c.prog;
+  // 子程序独立执行；正向前顾成功的组捕获保留，失败/负向回滚（CPython 语义）
+  const RegexProg& sub = c.prog->subs[prog.code_x[pc]];
+  bool neg = prog.code_y[pc] & 1, behind = prog.code_y[pc] & 2;
+  uint32_t ncap = 2 * (c.prog->ngroups + 1);
+  if (c.look_depth >= RE_LOOK_LIMIT)
+    pyl_error(*re_vm_slot(), EXC_RUNTIME, "regex lookaround nesting too deep");
+  c.look_depth++;
+  int32_t snap[512];
+  for (uint32_t i = 0; i < ncap && i < 512; i++) snap[i] = c.caps[i];
+  bool m = false;
+  RexCtx sc = c;  // 共享 caps/subject；步数预算累计
+  sc.prog = &sub;
+  if (!behind) {
+    sc.steps = c.steps; sc.depth = c.depth;
+    m = rex_exec(sc, 0, sp);
+    c.steps = sc.steps;
+  } else {
+    // 后顾：任意起点尝试，要求子匹配恰在 sp 结束（变宽后顾为本引擎扩展）
+    for (uint32_t st = 0; st <= sp && !m; st++) {
+      int32_t snap2[512];
+      for (uint32_t i = 0; i < ncap && i < 512; i++) snap2[i] = c.caps[i];
+      sc.steps = c.steps; sc.depth = c.depth;
+      // 步数预算每次尝试后无条件写回：原先只有成功才写回，失败的尝试不计数——变宽后顾对每个
+      // 起点各拿一整份预算，(?<=a+)b 匹配 400 个 a 要走约 10^7 步，是上限的 10 倍（ReDoS）
+      bool hit = rex_exec(sc, 0, st);
+      c.steps = sc.steps;
+      if (hit && sc.caps[1] == (int32_t)sp) {
+        m = true;
+      } else {
+        for (uint32_t i = 0; i < ncap && i < 512; i++) c.caps[i] = snap2[i];
+        // sc.caps 与 c.caps 同一数组：恢复即同步
+      }
+    }
+  }
+  if (!m || neg)
+    for (uint32_t i = 0; i < ncap && i < 512; i++) c.caps[i] = snap[i];
+  c.look_depth--;
+  return m != neg;
 }
 
 static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {  // notneedpin
@@ -790,53 +942,34 @@ static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {  // notneedpin
         continue;
       case R_BACKREF: {
         int32_t a = c.caps[2 * prog.code_x[pc]], b = c.caps[2 * prog.code_x[pc] + 1];
-        if (a < 0) { c.depth--; return false; }  // 组未参与：失败（CPython 语义）
+        // a < 0：组未参与，失败（CPython 语义）。b < a：引用了尚未闭合的组（(?=(a\1)) 这种，
+        // CPython 编译期就拒绝）——起止是 (起点, -1) 时 b - a 为负，转成 uint32 回绕成 ~0u，
+        // sp + len 再回绕绕过边界检查，memcmp 越界读约 4GB（2026-11-25，审核报告"致命 29"）
+        if (a < 0 || b < a) { c.depth--; return false; }
         uint32_t len = (uint32_t)(b - a);
-        if (sp + len > c.n || (len > 0 && memcmp(c.s + sp, c.s + a, len) != 0)) {
+        if ((uint64_t)sp + len > c.n || (len > 0 && memcmp(c.s + sp, c.s + a, len) != 0)) {
           c.depth--;
           return false;
         }
         pc++; sp += len;
         continue;
       }
-      case R_LOOK: {
-        // 前后顾：子程序独立执行；正向前顾成功的组捕获保留，失败/负向回滚（CPython 语义）
-        const RegexProg& sub = c.prog->subs[prog.code_x[pc]];
-        bool neg = prog.code_y[pc] & 1, behind = prog.code_y[pc] & 2;
-        uint32_t ncap = 2 * (c.prog->ngroups + 1);
-        int32_t snap[512];
-        for (uint32_t i = 0; i < ncap && i < 512; i++) snap[i] = c.caps[i];
-        bool m = false;
-        RexCtx sc = c;  // 共享 caps/subject；步数预算累计
-        sc.prog = &sub;
-        if (!behind) {
-          sc.steps = c.steps; sc.depth = c.depth;
-          m = rex_exec(sc, 0, sp);
-          c.steps = sc.steps;
-        } else {
-          // 后顾：任意起点尝试，要求子匹配恰在 sp 结束（变宽后顾为本引擎扩展）
-          for (uint32_t st = 0; st <= sp && !m; st++) {
-            int32_t snap2[512];
-            for (uint32_t i = 0; i < ncap && i < 512; i++) snap2[i] = c.caps[i];
-            sc.steps = c.steps; sc.depth = c.depth;
-            if (rex_exec(sc, 0, st) && sc.caps[1] == (int32_t)sp) {
-              m = true;
-              c.steps = sc.steps;
-            } else {
-              for (uint32_t i = 0; i < ncap && i < 512; i++) c.caps[i] = snap2[i];
-              // sc.caps 与 c.caps 同一数组：恢复即同步
-            }
-          }
-        }
-        if (!m || neg)
-          for (uint32_t i = 0; i < ncap && i < 512; i++) c.caps[i] = snap[i];
-        if (m != neg) { pc++; continue; }  // 前顾结果符合预期 → 零宽通过
+      case R_LOOK:
+        if (rex_look(c, pc, sp)) { pc++; continue; }  // 前后顾结果符合预期 → 零宽通过
         c.depth--;
         return false;
-      }
       case R_SPLIT:
         if (rex_exec(c, prog.code_x[pc], sp)) { c.depth--; return true; }
         pc = prog.code_y[pc];
+        continue;
+      case R_MARK:  // 循环入口位置
+        c.loop_sp[prog.code_x[pc] & 63u] = (int32_t)sp;
+        pc++;
+        continue;
+      case R_PROGRESS:  // 体跑完位置没动：这一轮是空迭代——循环到此为止，从出口继续（CPython 同：
+        // 空匹配终止循环且算成功，这一轮体里的捕获保留）。不这样判的话零宽分支会无限空转
+        if (c.loop_sp[prog.code_x[pc] & 63u] == (int32_t)sp) { pc = prog.code_y[pc]; continue; }
+        pc++;
         continue;
       case R_JMP: pc = prog.code_x[pc]; continue;
       case R_COND:  // 组参与（caps 起点非 -1）→ yes 直落；否则 no（v0.7）
@@ -874,6 +1007,45 @@ static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {  // notneedpin
         bool after = sp < c.n && rex_word(c.s[sp]);
         if (before != after) { c.depth--; return false; }
         pc++; continue;
+      }
+      case R_REP: {
+        // 单字符原子的 *：先一口气吃满，再按贪婪 / 惰性序逐个起点尝试后继。每次尝试是一次并行的
+        // 递归（返回后才试下一个），栈深度不随匹配长度增长。编码见 REmitter::emit_rep_star
+        const uint32_t x = prog.code_x[pc];
+        const uint32_t y = prog.code_y[pc];
+        const uint32_t kind = x & 3;
+        uint32_t kmax = 0;
+        while (sp + kmax < c.n) {
+          uint8_t ch = c.s[sp + kmax];
+          if (kind == 0) { if (!bm_has(prog.classes[x >> 2], ch)) break; }
+          else if (kind == 1 && ch == '\n') break;  // 任意非换行（S 由解析期分流）
+          kmax++;
+        }
+        c.steps += kmax;  // 吃掉的每个字符计入步数预算（病态模式仍受 RE_STEP_LIMIT 约束）
+        // 外层捕获组（0 = 无）。k > 0：组包着量词（(a*)）记整段 [sp, sp+k)；量词作用于组
+        //（(a)*、(a)+）记最后一次迭代。k == 0：(a*) 记空串（组执行过）；(a)+ 保留前面强制份的
+        // 捕获；(a)* 保持原值（组没执行——递归版零次迭代不跑 R_SAVE）。见 emit_rep_star
+        const uint32_t g = y & 0xFFFFu;
+        const int32_t old0 = g ? c.caps[2 * g] : 0, old1 = g ? c.caps[2 * g + 1] : 0;
+        for (uint32_t t = 0; t <= kmax; t++) {
+          const uint32_t k = (y & (1u << 16)) ? t : kmax - t;  // 惰性：短优先；贪婪：长优先
+          if (g) {
+            if (k > 0) {
+              // 组包着量词：整段 [起点, sp+k)——有强制份（(a+)）时起点是那一份的起点 sp-1
+              const bool whole = (y & (1u << 19)) != 0;
+              const bool mand = (y & (1u << 17)) != 0;
+              c.caps[2 * g] = (int32_t)(whole ? (mand ? sp - 1 : sp) : sp + k - 1);
+              c.caps[2 * g + 1] = (int32_t)(sp + k);
+            } else if (y & (1u << 18)) {
+              c.caps[2 * g] = (int32_t)sp;
+              c.caps[2 * g + 1] = (int32_t)sp;
+            }
+          }
+          if (rex_exec(c, pc + 1, sp + k)) { c.depth--; return true; }
+        }
+        if (g) { c.caps[2 * g] = old0; c.caps[2 * g + 1] = old1; }  // 整体失败：组捕获复原
+        c.depth--;
+        return false;
       }
       case R_MATCH:
         c.caps[1] = (int32_t)sp;
@@ -927,9 +1099,15 @@ static void subj_check_mix(VM& vm, Regex* re, Value subj) {  // notneedpin
 }
 // 组切片：按 subject 类型产 str|bytes
 static Value subj_slice(VM& vm, Value subj, int32_t a, int32_t b) {  // notneedpin
-  if (v_is_byteslike(subj))
-    return v_ptrv(pyl_new_bytes(vm, (const char*)v_bl_data(subj) + a,
-                                (uint32_t)(b - a)));
+  if (v_is_byteslike(subj)) {
+    // bytearray 可变：Match 建立之后它可能被改短（re.sub 的回调里、或 match 之后）——记下的
+    // 区间按当前长度夹取，不越界读
+    const int32_t len = (int32_t)v_bl_len(subj);
+    if (a < 0) a = 0;
+    if (b > len) b = len;
+    if (b <= a) return v_ptrv(pyl_new_bytes(vm, "", 0));
+    return v_ptrv(pyl_new_bytes(vm, (const char*)v_bl_data(subj) + a, (uint32_t)(b - a)));
+  }
   Str* s = (Str*)v_ptr(subj);
   return v_ptrv(pyl_str_new(vm, s->data + a, (uint32_t)(b - a), false));
 }
@@ -1133,6 +1311,16 @@ static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!fn_repl) subj_check_mix(vm, re, repl);  // 字面 repl 须与 pattern 同型
   Value subj = ARG(2);
   SubjV sv = subj_view(vm, subj, "subject");
+  // 主题是 bytearray 且替换是回调：回调里可以改它（extend 触发 realloc，旧块随即释放）——下面
+  // 迭代与拷贝缓存的 sv.p / sv.n 会读到已释放内存（2026-11-25，审核报告"致命 29"的第三处；
+  // 2MB 主题 + 回调里 extend，确定性访问冲突）。先拷一份快照用来匹配；Match 仍指向原 bytearray
+  //（group 取值按当前长度夹取，见 subj_slice）。CPython 对有缓冲区导出的 bytearray 禁止扩缩
+  //（BufferError），这里不引入那个限制
+  if (fn_repl && v_is_ptr(subj) && v_ptr(subj)->tt == T_BYTEARRAY) {
+    Bytes* snap = pyl_new_bytes(vm, v_bl_data(subj), v_bl_len(subj));
+    s.keep(v_ptrv(snap));
+    sv = SubjV{(const char*)snap->data, snap->len, sv.is_b};
+  }
   SubjV rv = fn_repl ? SubjV{nullptr, 0, sv.is_b} : subj_view(vm, repl, "repl");
   int64_t count = 0;
   if (nargs >= 4 && !v_as_int64(vm, ARG(3), &count)) count = 0;

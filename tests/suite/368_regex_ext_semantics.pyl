@@ -1,0 +1,49 @@
+# 致命 29（本实现扩展语义部分）：期望输出取自修复后的本实现（CPython 对这些写法的行为不同）。
+import re
+# ① 变宽后顾是本引擎的扩展（CPython 编译期拒绝：look-behind requires fixed-width pattern）
+m = re.search(r"(?<=a+)b", "aab")
+print(m is not None and m.start())
+# ② 后顾的步数预算：每次尝试都计入（修复前失败的尝试不计数，(?<=a+)b 匹配 400 个 a 要走约 10^7 步）
+try:
+    re.search(r"(?<=a+)b", "a" * 400)
+    print("400 a: no match / within budget")
+except RuntimeError as e:
+    print("400 a: RuntimeError")
+try:
+    re.search(r"(?<=x{1,5})y", "x" * 3000 + "y")
+    print("3000 x: ok")
+except RuntimeError:
+    print("3000 x: RuntimeError")
+# ③ re.sub 的回调里修改 bytearray 主题：修复后用快照匹配，不读已释放的旧块
+#   （CPython 抛 BufferError：有缓冲区导出的 bytearray 不允许扩缩）
+ba = bytearray(b"abc" * 4000)
+def f(mo):
+    ba.extend(b"x" * 100)
+    return b"z"
+out = re.sub(b"a", f, ba, count=3)
+print(len(out), out[:8], out[-8:], len(ba))
+ba = bytearray(b"hello world")
+def shrink(mo):
+    del ba[:]
+    return b"-"
+out = re.sub(b"o", shrink, ba)
+print(out, len(ba))
+# ④ Match 建立后 bytearray 被改短：组取值按当前长度夹取，不越界
+ba = bytearray(b"abcdef")
+mo = re.search(b"cdef", ba)
+del ba[2:]
+print(mo.group(0), mo.span())
+# ⑤ 前后顾嵌套有上限（每层约 4KB 栈帧）
+try:
+    re.search("(?=" * 150 + "a" + ")" * 150, "a")
+    print("nest150: ok")
+except RuntimeError:
+    print("nest150: RuntimeError")
+print(re.search("(?=" * 40 + "a" + ")" * 40, "a") is not None)
+# ⑥ 多字符体的分组量词仍是递归执行：超出深度上限是干净的 RuntimeError，不是崩溃
+try:
+    re.search(r"(abc)+", "abc" * 20000)
+    print("big grouped: ok")
+except RuntimeError:
+    print("big grouped: RuntimeError")
+print('done')

@@ -1,0 +1,47 @@
+# 致命 29（可对拍部分）：正则引擎的栈 / 内存安全与量词语义。合法 Python，期望输出取自 CPython。
+import re
+# ① 长输入上的量词。修复前：贪婪量词每匹配一个字符递归一层且每层背约 4KB 栈帧——
+#    (a)+ 匹配 400 个字符即段错误
+for pat, s in [(r"\d+", "1" * 60000), (r"(a)+", "a" * 60000), (r"(ab)+", "ab" * 1500),
+               (r".*", "x" * 60000), (r"[a-z]+", "q" * 60000),
+               (r"\w*\d\w*", "a" * 40000 + "7" + "b" * 40000), (r"(\w+)\s(\w+)", "a" * 60000 + " b"),
+               (r"a{3,}", "a" * 20000), (r".*?$", "y" * 60000), (r"(\d+)-(\d+)", "5" * 30000 + "-" + "3" * 30000)]:
+    m = re.search(pat, s)
+    print(len(m.group(0)), m.span())
+# ② 单字符量词的语义：贪婪 / 惰性 / 类 / 点号 / DOTALL / 忽略大小写 / 组与分支 / 反向引用
+def g(pat, s, fl=0):
+    m = re.search(pat, s, fl)
+    return m.group(0) if m else None
+print(g(r"a*", "aaab"), g(r"a+?", "aaab"), g(r"a*", "b"), g(r".*", "ab\ncd"), g(r".*", "ab\ncd", re.S),
+      g(r"[0-9]*x", "123x"), g(r"[0-9]+?x", "123x"), g(r"(?:a|b)*c", "ababc"), g(r"(a*b)c", "aaabc"),
+      g(r"\s*(\w+)\s*", "  hi there "), g(r"[A-Z]+", "abcDEFghi"), g(r"[A-Z]+", "abcDEFghi", re.I),
+      g(r"a*?b*?c", "aabc"), g(r"x.*z", "xabcz"), g(r"x.*?z", "xabcz"), g(r"[^ ]+", "ab cd"),
+      g(r"\d{2,5}", "1234567"), g(r"\d{2,5}?", "1234567"), g(r"(a+)(a*)", "aaa"), g(r"(|a)*b", "aab"))
+print(re.findall(r"\d+", "a1b22c333"), re.findall(r"[a-z]+", "Ab cD!e"), re.split(r"\s*", "a b  c"),
+      re.sub(r"\d+", "#", "a1b22"), re.findall(r"\w+?", "hi there"), [m.span() for m in re.finditer(r"a*", "aabaa")])
+print(re.match(r"\s*", "   x").end(), re.fullmatch(r"\d*", "1234") is not None, re.fullmatch(r"\d*", "") is not None,
+      re.fullmatch(r"\d*", "12a") is None, bool(re.search(r"^.*$", "abc", re.M)), bool(re.match(r"a*$", "aaa")))
+print(g(r"[\x80-\xff]+", "ééé"), g(r"a*", ""), g(r".*", ""))
+# ③ 组与量词的两种形状：量词作用于组（每轮重新执行，记最后一次）；组包着量词（覆盖整段）
+print(re.search(r"(\w+)\s+\1", "hey hey").groups(), re.search(r"(a+)(b+)", "aabbb").groups(),
+      re.search(r"(a*)*b", "aab").groups(), re.search(r"(a*)+b", "aab").groups(),
+      re.search(r"((a*)*)*b", "aab").groups(), re.search(r"(x(a+))b", "xaab").groups(),
+      re.search(r"(a?)*?b", "aab").groups(), re.search(r"(|a)*b", "b").groups(), re.search(r"(a|)+", "aab").groups())
+print(re.fullmatch(r"(?:(a)*b?)+", "ab").groups(), re.fullmatch(r"(?:(a)+b?)+", "aab").groups(),
+      re.match(r"(\d+?)(\d)", "1234").groups(), re.match(r"(a*?)(b)", "aab").groups())
+# ④ 引用尚未闭合的组：CPython 编译期拒绝；本实现按运行期失败处理（修复前 memcmp 越界读约 4GB）
+def outcome(pat, s):
+    try:
+        return "no-match" if re.search(pat, s) is None else "matched"
+    except re.error:
+        return "no-match"  # CPython：编译期拒绝
+print(outcome(r"(?=(a\1))", "a"), re.search(r"(a)|b", "b").group(0), re.search(r"(\w+)-(\d+)", "item-42").groups())
+# ⑤ 前后顾
+print(bool(re.search(r"(?<=a)b", "ab")), bool(re.search(r"(?<!a)b", "cb")), bool(re.search(r"(?=ab)a", "ab")),
+      bool(re.search(r"(?!ab)a", "ab")), bool(re.search(r"(?<=ab)c", "abc")))
+print(re.search(r"(?<=abc)def", "abcdef") is not None, [m.group(0) for m in re.finditer(r"(?<=\$)\d+", "a$1 b$22")])
+print([m.group(0) for m in re.finditer(r"(?<=foo)bar", "foobar foobar")],
+      re.sub(r"(?<=\d)(?=(\d{3})+$)", ",", "1234567"))
+print(bool(re.search(r"(?<=[ab])c", "bc")), bool(re.search(r"(?<!x)y", "ay")),
+      [m.start() for m in re.finditer(r"(?=ab)", "abab")], re.split(r"(?<=,)", "a,b,c"))
+print('done')
