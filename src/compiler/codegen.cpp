@@ -27,6 +27,7 @@ struct FinallyCtx {
   Node* body = nullptr;   // finally 块（内联副本）
   int with_local = -1;    // with：管理器所在隐藏局部寄存器（exit 调用）
   bool with_async = false;  // async with：exit 调用 __aexit__ + await（v0.12）
+  int loop_depth = 0;     // 压栈时的循环嵌套深度（fs->loops.size()）：break/continue 只内联本循环内的层
 };
 
 // 寄存器水位：v 当前值，peak 历史高点（maxstack 依据——语句间复位不丢失高点）
@@ -61,8 +62,6 @@ struct FnState {
   int try_depth = 0;  // v0.12 TCO
   Str* annot = nullptr;  // v0.12：def 节点注解串透传（finish_proto 落 Proto）：活跃 try（含 except-only）深度——尾调用识别的排除项
                        //（tailcall 切 proto 后 pc 不在旧 tryb 区间，except 捕获语义会漂移）
-  // 延迟回填：循环嵌套于 try/with 内时，break 需跳过包裹语句的 finally 正常副本
-  std::vector<std::pair<uint32_t, int>> deferred_breaks;  // (jmp_pc, 压栈深度)
   std::vector<int> exc_regs;      // 当前异常值寄存器栈（bare raise 用）
   CGError* err = nullptr;
   const char* chunkname = "";
@@ -117,7 +116,6 @@ struct Codegen {
   CGError err;
   int compr_counter = 0;
   int with_counter = 0;
-  int inline_depth = 0;  // finally 内联递归保护
 
   Codegen(VM& v, NodeArena& ar, const char* name) : vm(v), arena(ar), chunkname(name) {}
 
@@ -1805,54 +1803,21 @@ struct Codegen {
   }
 
   // ============ finally 内联 ============
-  void emit_finally_chain(FnState* fs) {
-    if (++inline_depth > 16) {
-      --inline_depth;
-      *fs->err = {fs->cur_line, "finally blocks nested too deeply"};
-      return;
-    }
-    for (FinallyCtx& fc : fs->finallies) {
-      if (fc.body) {
-        for (Node* s : fc.body->kids) {
-          stmt(fs, s);
-          if (err.msg.size()) { --inline_depth; return; }
-        }
-      }
-      if (fc.with_local >= 0) {
-        // mgr.__exit__(None, None, None)：GETFIELD 已绑定 self，三 None 参数；
-        // async with → __aexit__ + await（break/continue/return 内联链同样 await 化）
-        int f = fs->reg();
-        fs->emit(mk_iABC(OP_GETFIELD, f, fc.with_local,
-                         fs->kstr(fs->intern_c(fc.with_async ? "__aexit__" : "__exit__"))));
-        fs->emit(mk_iABC(OP_LOADNIL, f + 1, 0, 0));
-        fs->emit(mk_iABC(OP_LOADNIL, f + 2, 0, 0));
-        fs->emit(mk_iABC(OP_LOADNIL, f + 3, 0, 0));
-        fs->emit(mk_iABC(OP_CALL, f, 4, 0));
-        if (fc.with_async) {
-          int ad = fs->reg();
-          f = gen_await_to(fs, ad, f);   // await 结果即抑制判定（真值链路不变）
-        }
-        fs->nregs = f;
-      }
-    }
-    --inline_depth;
-  }
-
-  // 正常路径/本层收尾：只发射链尾本项（v0.12 修存量双发——原全链发射把外层
-  // with 的 exit(None)/外层 finally 提前裹挟调用：内层轮末即调外层 exit，外层
-  // 自身收尾再调一次 = 双发且时序错乱（CPython 应 enter..enter,fin,exit 分层
-  // 各一次）。跳转路径（return/break/continue 经 emit_finally_chain 全链）不受
-  // 影响——退出所有层才需要全链
-  void emit_finally_last(FnState* fs) {
-    if (fs->finallies.empty()) return;
-    FinallyCtx& fc = fs->finallies.back();
+  // 发射一层收尾（finally 体 / 管理器 exit）。body 发射期间把链截到第 idx 层之外（2026-11-25）：
+  // finally 体内再出现 return / break 时，内联链只含更外层的层——否则会把本层再内联一遍，
+  // finally 里写 return 就递归到深度 16 的护栏，报 "finally blocks nested too deeply"
+  void emit_finally_layer(FnState* fs, size_t idx) {
+    FinallyCtx fc = fs->finallies[idx];
+    std::vector<FinallyCtx> tail(fs->finallies.begin() + idx, fs->finallies.end());
+    fs->finallies.resize(idx);
     if (fc.body) {
       for (Node* s : fc.body->kids) {
         stmt(fs, s);
-        if (err.msg.size()) return;
+        if (err.msg.size()) break;
       }
-    }
-    if (fc.with_local >= 0) {
+    } else {
+      // mgr.__exit__(None, None, None)：GETFIELD 已绑定 self，三 None 参数；
+      // async with → __aexit__ + await（break/continue/return 内联链同样 await 化）
       int f = fs->reg();
       fs->emit(mk_iABC(OP_GETFIELD, f, fc.with_local,
                        fs->kstr(fs->intern_c(fc.with_async ? "__aexit__" : "__exit__"))));
@@ -1862,10 +1827,40 @@ struct Codegen {
       fs->emit(mk_iABC(OP_CALL, f, 4, 0));
       if (fc.with_async) {
         int ad = fs->reg();
-        f = gen_await_to(fs, ad, f);
+        f = gen_await_to(fs, ad, f);   // await 结果即抑制判定（真值链路不变）
       }
       fs->nregs = f;
     }
+    fs->finallies.resize(idx + tail.size());
+    std::copy(tail.begin(), tail.end(), fs->finallies.begin() + idx);
+  }
+
+  // 跳转路径（return / break / continue）内联收尾链：从下标 from 到链尾，由内向外
+  //（2026-11-25 改倒序——原正序把外层 finally / exit 发在内层之前，两层 with 里 return 得
+  // "exit 1, exit 2"，CPython 是 "exit 2, exit 1"）。return 传 from=0（退出所有层）；
+  // break / continue 传 loop_finally_from()（只退本循环内的层，循环外的层留到正常路径）
+  void emit_finally_chain(FnState* fs, size_t from = 0) {
+    if (from >= fs->finallies.size()) return;
+    size_t n = fs->finallies.size();
+    for (size_t i = n; i-- > from;) {
+      emit_finally_layer(fs, i);
+      if (err.msg.size()) return;
+    }
+  }
+  // 当前最内层循环开始以来压入的层 = 链尾连续一段（loop_depth 等于当前循环深度）
+  static size_t loop_finally_from(FnState* fs) {
+    size_t i = fs->finallies.size();
+    while (i > 0 && fs->finallies[i - 1].loop_depth == (int)fs->loops.size()) i--;
+    return i;
+  }
+
+  // 正常路径/本层收尾：只发射链尾本项（v0.12 修存量双发——原全链发射把外层
+  // with 的 exit(None)/外层 finally 提前裹挟调用：内层轮末即调外层 exit，外层
+  // 自身收尾再调一次 = 双发且时序错乱（CPython 应 enter..enter,fin,exit 分层
+  // 各一次）。跳转路径（return/break/continue 经 emit_finally_chain）不受影响
+  void emit_finally_last(FnState* fs) {
+    if (fs->finallies.empty()) return;
+    emit_finally_layer(fs, fs->finallies.size() - 1);
   }
 
   // gen_await_to(fs, dst, src)：await 脱糖（寄存器序列见 NK_Yield op==2 原注释）。
@@ -2133,14 +2128,16 @@ struct Codegen {
       }
       case NK_Break: {
         if (fs->loops.empty()) { *fs->err = {n->line, "'break' outside loop"}; return; }
-        emit_finally_chain(fs);
+        // 只内联本循环内的层（2026-11-25，审核报告"高危 21"）：原全链内联把循环外面的
+        // with / finally 也提前执行了，而落点仍在循环之后——外层 exit 跑了两遍、循环后语句被跳过
+        emit_finally_chain(fs, loop_finally_from(fs));
         if (err.msg.size()) return;
         fs->loops.back().break_pcs.push_back(fs->emit(mk_iJ(OP_JMP, 0)));
         return;
       }
       case NK_Continue: {
         if (fs->loops.empty()) { *fs->err = {n->line, "'continue' outside loop"}; return; }
-        emit_finally_chain(fs);
+        emit_finally_chain(fs, loop_finally_from(fs));  // 同 break：只退本循环内的层
         if (err.msg.size()) return;
         fs->emit(mk_iJ(OP_JMP, (int32_t)(fs->loops.back().cont_pc - fs->here() - 1)));
         return;
@@ -2321,28 +2318,14 @@ struct Codegen {
     }
   }
 
+  // break 落点 = 循环结束处（else 子句之后）。循环外面的 with / finally 不在 break 处内联
+  //（2026-11-25 起只内联本循环内的层），落点之后顺着正常路径走到它们各自的收尾——
+  // 所以恒可直接回填。原先"循环外有 finally 层就推迟到该层弹栈时回填"的机制随之退役
   void patch_breaks(FnState* fs) {
     LoopCtx& lp = fs->loops.back();
-    if (fs->finallies.empty()) {
-      for (uint32_t pc : lp.break_pcs)
-        fs->code[pc] = mk_iJ(OP_JMP, (int32_t)(fs->here() - pc - 1));
-    } else {
-      // break 落点必须越过包裹循环的 finally 语句 → 交给 finally 弹栈时回填
-      for (uint32_t pc : lp.break_pcs)
-        fs->deferred_breaks.push_back({pc, (int)fs->finallies.size()});
-    }
+    for (uint32_t pc : lp.break_pcs)
+      fs->code[pc] = mk_iJ(OP_JMP, (int32_t)(fs->here() - pc - 1));
     lp.break_pcs.clear();
-  }
-
-  void flush_deferred_breaks(FnState* fs) {
-    std::vector<std::pair<uint32_t, int>> keep;
-    for (auto& d : fs->deferred_breaks) {
-      if (d.second > (int)fs->finallies.size())
-        fs->code[d.first] = mk_iJ(OP_JMP, (int32_t)(fs->here() - d.first - 1));
-      else
-        keep.push_back(d);
-    }
-    fs->deferred_breaks = std::move(keep);
   }
 
   void gen_augassign(FnState* fs, Node* n) {
@@ -2632,7 +2615,9 @@ struct Codegen {
     uint8_t depth = (uint8_t)(fs->nregs > (int)fs->locals.size() ? fs->nregs
                                                                  : fs->locals.size());
     bool has_finally = n->b != nullptr;
-    if (has_finally) fs->finallies.push_back({n->b, -1});  // 先压栈：try 体/子句编译期内联可见
+    if (has_finally) {
+      fs->finallies.push_back({n->b, -1, false, (int)fs->loops.size()});  // 先压栈：try 体/子句编译期内联可见
+    }
     fs->try_depth++;  // v0.12 TCO：except-only try 也排除尾调用（finally 已由 finallies 覆盖）
     fs->tryb.push_back({fs->here(), 0, 0, depth});
     size_t tb_idx = fs->tryb.size() - 1;
@@ -2713,7 +2698,6 @@ struct Codegen {
       emit_finally_last(fs);    // v0.12：正常路径只发本 try 的 finally 副本
       if (err.msg.size()) return;
       fs->finallies.pop_back();
-      flush_deferred_breaks(fs);  // break 落点越过本 try
     }
     fs->try_depth--;  // v0.12 TCO：try 语句生成完毕（finally 有无都减）
     for (uint32_t ce : clause_exits)
@@ -2739,7 +2723,7 @@ struct Codegen {
     fs->emit(mk_iABC(OP_MOVE, wl, mgr, 0));
     // finally 上下文先压栈再编译 body：break/continue/return 内联 exit(None)
     // （此前压栈晚于 body，体内控制流跳转时链为空 → __exit__ 从不被调用）
-    fs->finallies.push_back({nullptr, wl, is_async});
+    fs->finallies.push_back({nullptr, wl, is_async, (int)fs->loops.size()});
     fs->try_depth++;  // v0.12 TCO：with 体同 try 排除尾调用
     // val = mgr.__enter__()：GETFIELD 绑定 self，无参调用；async → __aenter__ + await
     int f = fs->reg();
@@ -2818,7 +2802,6 @@ struct Codegen {
     fs->try_depth--;  // v0.12 TCO
     // 抑制路径汇合点（__exit__ 已按异常调用过，不再走正常 exit）
     fs->set_sbx(j_ok, OP_JMPT, sup, (int32_t)(fs->here() - j_ok - 1));
-    flush_deferred_breaks(fs);  // 本层 break 落点越过本管理器（外层 exit 已在 break 处内联）
   }
   // ============ 顶层 ============
   Proto* compile_toplevel(Node* mod, const char* modname) {
