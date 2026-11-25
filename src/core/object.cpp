@@ -452,12 +452,24 @@ static void dict_rehash(VM& vm, Dict* d, uint32_t new_ecap) {  // notneedpin
   while (new_ecap <= d->esize) new_ecap *= 2;
   Entry* oe = d->entries;
   uint64_t* om = dict_memo(d);
-  Entry* ne = (Entry*)pyl_realloc_checked(vm, nullptr, 0, dict_entries_bytes(new_ecap, d->generic != 0));
-  uint64_t* nm = d->generic ? (uint64_t*)(ne + new_ecap) : nullptr;
   uint32_t nicap = 8;
   while (nicap < new_ecap * 2) nicap <<= 1;
-  uint32_t* ni = (uint32_t*)pyl_realloc_checked(vm, nullptr, 0, nicap * sizeof(uint32_t));
-  memset(ni, 0, nicap * sizeof(uint32_t));
+  // 两块都用不抛错的裸分配，失败时先放掉已到手的那一块再报 OOM（2026-11-26，审核报告高危 38）：
+  // 原先条目块分配成功后索引表分配失败即 longjmp，条目块永久泄漏
+  size_t ne_bytes = dict_entries_bytes(new_ecap, d->generic != 0);
+  size_t ni_bytes = (size_t)nicap * sizeof(uint32_t);
+  Entry* ne = (Entry*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, ne_bytes);
+  uint32_t* ni = (uint32_t*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, ni_bytes);
+  if (!ne || !ni) {
+    vm.alloc_fn(vm.alloc_ud, ne, ne ? ne_bytes : 0, 0);
+    vm.alloc_fn(vm.alloc_ud, ni, ni ? ni_bytes : 0, 0);
+    ne = nullptr;  // R12：规范 §8 释放后置空
+    ni = nullptr;  // R12：规范 §8 释放后置空
+    vm.gc.oom_pending = 1;  // 下一个安全点补一次全量回收（同 pyl_realloc_checked）
+    pyl_throw_oom(vm, ne_bytes);
+  }
+  uint64_t* nm = d->generic ? (uint64_t*)(ne + new_ecap) : nullptr;
+  memset(ni, 0, ni_bytes);
   uint32_t n = 0;
   for (uint32_t i = 0; i < d->esize; i++) {
     Value k = oe[i].k;

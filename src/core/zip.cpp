@@ -185,13 +185,29 @@ static Value zn_read(VM& vm, uint32_t args_base, int nargs, Dict*) {
   mz_zip_archive* arc = get_reader(vm, p->data, &corrupt);
   if (!arc)
     pyl_error(vm, EXC_VALUE, "zip: '%s' is not a readable zip archive", p->data);
-  bool miss = false;
-  uint32_t len = 0;
-  void* data = extract_entry(vm, arc, p->data, e->data, EXC_VALUE, &miss, &len);
-  if (miss) return VAL_NONE;
-  Value out = v_ptrv(pyl_new_bytes(vm, data, len));
-  free(data);
-  return out;
+  // 先建结果对象、再就地解压进它的数据区（2026-11-26，审核报告高危 38）：原先解到 malloc 的
+  // 临时块再拷进对象，建对象时内存不足抛错走 longjmp、跳过 free——一次漏掉整条目（上限 256MB）。
+  // 现在没有临时块：各项校验照旧，顺序同 extract_entry
+  int idx = mz_zip_reader_locate_file(arc, e->data, nullptr, 0);
+  if (idx < 0) return VAL_NONE;  // 未命中
+  mz_zip_archive_file_stat st;
+  if (!mz_zip_reader_file_stat(arc, (mz_uint)idx, &st))
+    pyl_error(vm, EXC_VALUE, "zip: stat failed for '%s' in '%s'", e->data, p->data);
+  if (st.m_bit_flag & 1)
+    pyl_error(vm, EXC_VALUE, "zip: entry '%s' in '%s' is encrypted (unsupported)", e->data, p->data);
+  if (st.m_uncomp_size > ZIP_ENTRY_MAX)
+    pyl_error(vm, EXC_VALUE, "zip: entry '%s' in '%s' too large (%llu bytes, limit %llu)",
+              e->data, p->data, (unsigned long long)st.m_uncomp_size,
+              (unsigned long long)ZIP_ENTRY_MAX);
+  uint32_t len = (uint32_t)st.m_uncomp_size;
+  Bytes* b = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + len);
+  b->len = len;
+  b->hash = 0;  // 先清字段（gc_alloc 不清零）
+  if (!mz_zip_reader_extract_to_mem(arc, (mz_uint)idx, b->data, st.m_uncomp_size, 0))
+    pyl_error(vm, EXC_VALUE, "zip: extract failed for '%s' in '%s' (%s)", e->data, p->data,
+              mz_zip_get_error_string(mz_zip_get_last_error(arc)));
+  b->hash = str_hash(b->data, len);
+  return v_ptrv(b);
 }
 
 // __zipw_begin(path) → True。已开写/建失败 → ValueError

@@ -303,14 +303,17 @@ struct SerDec {
   Bytes* dec_hex(uint32_t nbytes) {  // notneedpin
     if (nbytes > 0x7FFFFFFFu) fail("length overflows input");  // A10：防 nbytes*2 回绕
     if (nbytes * 2 > n - i) fail("length overflows input");
-    // A10：改走 vm.alloc_fn（自定义分配器宿主不混 libc malloc）+ 失败判空
-    uint8_t* buf = nbytes ? (uint8_t*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, nbytes) : nullptr;
-    if (nbytes && !buf) fail("out of memory");
+    // 先校验全部十六进制位、再直接建结果对象（2026-11-26，审核报告高危 38）：原先先分配 nbytes 的
+    // 临时缓冲再逐位转换，坏数字抛错走 longjmp、跳过释放——每次泄漏 nbytes 字节（实测 100 次 2MB
+    // 的坏输入，私有内存 2MB → 212MB）。现在没有临时块可漏；对象分配失败时也还没有任何资源
+    for (uint32_t k = 0; k < nbytes * 2; k++) (void)hex_val((uint8_t)s[i + k]);
+    Bytes* b = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + nbytes);
+    b->len = nbytes;
+    b->hash = 0;  // 先清字段（gc_alloc 不清零）
     for (uint32_t k = 0; k < nbytes; k++)
-      buf[k] = (uint8_t)(hex_val((uint8_t)s[i + 2 * k]) * 16 + hex_val((uint8_t)s[i + 2 * k + 1]));
+      b->data[k] = (char)(hex_val((uint8_t)s[i + 2 * k]) * 16 + hex_val((uint8_t)s[i + 2 * k + 1]));
     i += nbytes * 2;
-    Bytes* b = pyl_new_bytes(vm, buf, nbytes);
-    vm.alloc_fn(vm.alloc_ud, buf, 0, 0);
+    b->hash = str_hash(b->data, nbytes);
     return b;
   }
 
