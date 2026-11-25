@@ -417,8 +417,13 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
   }
   if (r.bad) return nullptr;
   // 结构校验（CRC 只保证完整、不保证合法；畸形 .plc 会让 VM 跳飞）
+  // 帧大小下限与编译器的保证对齐（2026-11-26，报告外）：finish_proto 给的是
+  // max(寄存器峰值, 形参数+附加槽+2)，而寄存器峰值恰为"形参数+附加槽+1"时 maxstack 就是它——
+  // `def f(a, b, c): return a` 的 maxstack=4。原先这里要求 +2，这类模块的 .plc 一律被拒收
+  //（import 侧静默回退源码重编；急载名单模块只有 .plc 时直接装载失败）。bind_args 只用到
+  // 形参数+附加槽 个寄存器，+1 已留出余量
   if (numparams > 250 || maxstack > 250 ||
-      (uint32_t)numparams + is_vararg + has_kwargs + nkwo + 2 > maxstack)
+      (uint32_t)numparams + is_vararg + has_kwargs + nkwo + 1 > maxstack)
     return nullptr;
   // 2026-11-26，审核报告致命 22——仍是结构范围校验，不逐指令校验 op / 寄存器 / 跳转
   //（已记档的裁定不变）：
