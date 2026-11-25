@@ -7,6 +7,7 @@
 #include "parser.h"
 #include <set>
 #include <algorithm>
+#include <cstring>
 
 namespace pyl {
 
@@ -1089,7 +1090,13 @@ struct Codegen {
 
   // ============ f-string ============
   Node* parse_subexpr(const std::string& src, uint32_t line) {
-    Lexer lex(vm, src.data(), (uint32_t)src.size(), chunkname);
+    // 去首尾空白（2026-11-25，审核报告"高危 24"）：f"{ 1 }" / f"{ {1: 2} }" 的表达式原文带
+    // 前导空白，交给新 Lexer 就成了 INDENT——报 invalid f-string expression: unexpected token
+    size_t b = src.find_first_not_of(" \t\r\n");
+    std::string body = b == std::string::npos ? std::string() : src.substr(b);
+    while (!body.empty() && (body.back() == ' ' || body.back() == '\t' || body.back() == '\r' || body.back() == '\n'))
+      body.pop_back();
+    Lexer lex(vm, body.data(), (uint32_t)body.size(), chunkname);
     std::vector<Token> toks = lex.run();
     if (lex.err.msg.size()) {
       err = {line, "invalid f-string expression: " + lex.err.msg};
@@ -2810,8 +2817,32 @@ struct Codegen {
 };
 
 // ============ 入口 ============
+// 源码换行归一（2026-11-25，审核报告"高危 24"）：CPython 读源码按通用换行规则把 \r\n 与孤立的
+// \r 一律当 \n——三引号串里、串内续行里的也一样。lexer 此前只在语句级换行处零散跳过 \r：
+// 三引号串原样保留 \r\n、串内 "\<CRLF>" 续行报 unknown escape sequence。三个编译入口各调一次，
+// 下游（token 的 src_pos、注解回切、诊断取行、Proto::source）看到的都是同一份文本。
+// 不含 \r 时零拷贝
+struct SrcNewlineNorm {
+  std::string buf;
+  SrcNewlineNorm(const char*& src, uint32_t& len) {
+    if (!src || !memchr(src, '\r', len)) return;
+    buf.reserve(len);
+    for (uint32_t i = 0; i < len; i++) {
+      if (src[i] == '\r') {
+        buf.push_back('\n');
+        if (i + 1 < len && src[i + 1] == '\n') i++;
+      } else {
+        buf.push_back(src[i]);
+      }
+    }
+    src = buf.data();
+    len = (uint32_t)buf.size();
+  }
+};
+
 // REPL 判定：buf 是否为"单个表达式"（顶层仅一条 ExprStmt，非赋值/语句块）
 bool pyl_repl_is_expr(VM& vm, const char* src, uint32_t len, const char* chunkname) {
+  SrcNewlineNorm norm(src, len);
   vm.gc.freeze++;
   // 【审计 P2 2026-11-22】OOM longjmp 先解冻再重抛（同 pyl_compile；词法驻留分配）
   jmp_buf dz_jb;
@@ -2840,6 +2871,7 @@ bool pyl_repl_is_expr(VM& vm, const char* src, uint32_t len, const char* chunkna
 }
 
 bool pyl_check_syntax(VM& vm, const char* src, uint32_t len, const char* chunkname) {
+  SrcNewlineNorm norm(src, len);
   vm.compile_roots_n = 0;  // 同 pyl_compile：codegen 亦填 compile_roots，每次复位
   vm.gc.freeze++;
   // 【审计 P2 2026-11-22】OOM longjmp 先解冻再重抛（同 pyl_compile）
@@ -2889,6 +2921,7 @@ static void syn_diag(VM& vm, const char* src, uint32_t srclen, const char* chunk
 }
 
 Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname, const char* modname) {
+  SrcNewlineNorm norm(src, len);
   const char* chunk = chunkname ? chunkname : "<string>";
   // 【审计 P2 2026-11-22】每次编译复位 compile_roots：曾仅 vm_create 清零——按
   // VM 生命周期累计，256 饱和后 bytes 常量挂根永久失效（pyl.h 注释承诺的是

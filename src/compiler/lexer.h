@@ -96,7 +96,8 @@ private:
   bool lex_number(Token& t);
   bool lex_name(Token& t);
   bool lex_string(Token& t, bool raw, bool fstr, bool byts = false);
-  bool lex_fstring_inner(std::vector<FStrPart>& parts, char quote, bool triple);
+  bool read_escape(std::string& out, bool byts);  // 转义解码（普通串 / f-string 字面段共用）
+  bool lex_fstring_inner(std::vector<FStrPart>& parts, char quote, bool triple, bool raw);
   bool lex_op(Token& t);
   void handle_indentation(std::vector<Token>& out);
 };

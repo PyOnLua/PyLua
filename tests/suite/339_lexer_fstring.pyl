@@ -1,0 +1,26 @@
+# 高危 24：lexer / f-string 边界（全部是合法 Python，期望输出取自 CPython）
+x = 5
+print(f"{{}}", f"a}}b", f"{{{x}}}")
+print(f"{ {1: 2} }")
+print(f"{ x }", f"{  x + 1  }")
+y = "a\nb"
+print(repr(y), len(y))
+print(f"a\nb{x}")
+s = 'a\
+b'
+print(s)
+t = """a
+b"""
+print(len(t), repr(t))
+print(.5, .5e3, 1 + .25, 2 * .25)
+print(f"{x = }")
+d = {1: 'a'}
+print(f"{d[1]!r:>6}|")
+z = f"tab\tend"
+print(repr(z))
+r = rf"a\nb{x}"
+print(repr(r))
+# CRLF 源文件：三引号串里的 \r\n 归一成 \n、串内 "\<CRLF>" 续行
+exec("q1 = '''a\r\nb'''\r\nprint(len(q1), repr(q1))")
+exec("q2 = 'a\\\r\nb'\r\nprint(q2)")
+exec("def q3():\r\n    return f'{ {7: 8} }'\r\nprint(q3())")
