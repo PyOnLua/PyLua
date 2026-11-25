@@ -1,0 +1,81 @@
+# dict_clear 回归（2026-11-25，我自己在"高危 1"里引入的，核实"致命 28"时实测抓到）：
+# dict_set 在算键的哈希**之前**保证索引表存在；键的 __hash__ 是用户代码，期间若把目标表 clear() 掉，
+# 新的清空实现把索引表释放清零，之后首次探测的掩码成了 0xFFFFFFFF、对空指针取下标（段错误）。
+# 旧的"逐个删除"实现碰巧留着已分配的索引表，所以从未暴露。合法 Python，期望输出取自 CPython。
+import gc
+
+class K:
+    def __init__(self, tag, victim=None):
+        self.tag = tag
+        self.victim = victim
+    def trip(self):
+        if self.victim is not None:
+            v = self.victim
+            self.victim = None        # 只动手一次
+            v.clear()
+            gc.collect()
+    def __hash__(self):
+        self.trip()
+        return 1
+    def __eq__(self, other):
+        self.trip()
+        return isinstance(other, K) and other.tag == self.tag
+    def __repr__(self):
+        return "<K %s>" % self.tag
+
+# ① 正在插入的目标被键的 __hash__ 清空：插入落进（已空的）表
+d = {}
+k = K("self", d)
+d[k] = 1
+print("self-insert:", len(d), d[k], k in d)
+# ② 清空原先有内容的表再插入
+d = dict(zip(range(40), range(40)))
+k = K("self2", d)
+d[k] = "v"
+print("self-insert2:", len(d), d[k])
+# ③ 查找 / 删除：__hash__ 清空目标之后一律视为不存在
+d2 = dict(zip(range(5), range(5)))
+k2 = K("lookup", d2)
+print("lookup after clear:", k2 in d2, d2.get(k2), len(d2))
+try:
+    del d2[k2]
+    print("del: no error?!")
+except KeyError:
+    print("del: KeyError")
+# ④ __eq__ 里清空：探测途中撞到同哈希的实例键时触发
+class E:
+    def __init__(self, tag, victim=None):
+        self.tag = tag
+        self.victim = victim
+    def __hash__(self):
+        return 7
+    def __eq__(self, other):
+        if self.victim is not None:
+            v = self.victim
+            self.victim = None
+            v.clear()
+            gc.collect()
+        return isinstance(other, E) and other.tag == self.tag
+    def __repr__(self):
+        return "<E %s>" % self.tag
+d3 = {}
+d3[E("a")] = 1
+e = E("b", d3)
+print("eq-clear insert:", len(d3), repr(list(d3)))
+d4 = {}
+d4[E("a")] = 1
+e2 = E("a", d4)
+print("eq-clear lookup:", e2 in d4, len(d4))
+# ⑤ set 同理（集合是 Dict 键空间）
+s2 = set(range(5))
+k3 = K("setops", s2)
+print("set lookup after clear:", k3 in s2, len(s2), s2.copy() == set(), sorted(repr(x) for x in (s2 | {9})),
+      sorted(repr(x) for x in ({9} - s2)), sorted(repr(x) for x in (s2 ^ {9})), sorted(repr(x) for x in (s2 & {9})))
+s3 = set()
+s3.add(K("add", s3))
+print("set add:", len(s3))
+# ⑥ 对照：不动手的键一切正常
+d = dict(zip(range(5), range(5)))
+d[K("ok")] = "last"
+print("control:", len(d), d[K("ok")], K("ok") in d, sorted(repr(x) for x in ({K("z"), 1} | {2})))
+print('done')
