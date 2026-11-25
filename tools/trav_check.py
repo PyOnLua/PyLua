@@ -60,6 +60,13 @@ gc_trav_* 函数覆盖**。本脚本在源码层做 grep 级 diff：
      native 循环体里有重入调用，却没有 KeepRelease / gc_keep_release( / 行内
      `// nokeep: 理由` → 报。背景：创建即入表之后，循环每轮产出 / 收养的对象都进
      保活表，不逐轮放掉的话浮动垃圾从 O(1) 变 O(n)。
+  R20 调度循环指令体须截断保活表：pylV_execute 里每个 VM_CASE 指令体要有 keep_trim(vm)
+     或 gc_check_tail(vm)（最后一条语句），或在 R20_ALLOW（不重入也不分配的指令，须写
+     理由）→ 否则报；清单里的指令失效同样报，找不到调度循环也报（fail-closed）。
+     背景：只靠 17 个安全点截断不够——脚本循环的循环体里未必有安全点指令，
+     `for x in gen: acc = acc + x` 这类写法会让保活表随迭代线性增长（性能比对实锤：
+     实例 __add__ 循环慢 146%）。运行期面：APICHECK 档在调度循环顶部断言
+     keep_n == keep_mark。
 
 启发式为 grep 级窗口判定，取舍=基线零误报优先；
 src/compiler/ 整目录豁免（编译 freeze 窗契约）。
@@ -708,6 +715,89 @@ def check_call_entry_prologue(files_text):
     return fails
 
 
+# ---- R20（2026-11-25 保活表轮）：调度循环指令体须截断保活表 ----
+# 「创建即入表」之后，指令体经 pyl_call / pyl_resume 收养、或经 native 建出的对象都在保活表里。
+# 调度循环的每条指令结束时它们都已写回寄存器，必须把表截回本层水位（keep_trim，或带回收的
+# gc_check_tail）——否则脚本里"循环体没有安全点指令"的写法（`for x in gen: acc = acc + x`）
+# 会让表随迭代线性增长。性能比对实锤：实例 __add__ 循环慢 146%，5 万次循环后表里 5 万项。
+# 不放在循环顶部：那会给每条指令添两次读存，而只有会重入 / 会分配的指令需要。
+# 例外清单 = 不重入、不建 GC 对象、也不经调用入口收养的指令（新增指令默认要截断，拿不准就截断）。
+# fail-closed：清单里的指令若已不存在同样报（清单须与代码同步）；找不到调度循环也报。
+R20_TRIM_RE = re.compile(r"\bkeep_trim\s*\(|\bgc_check_tail\s*\(")
+R20_ALLOW = {
+    "MOVE": "纯寄存器操作",
+    "LOADK": "读常量",
+    "LOADI": "读立即数",
+    "LOADNIL": "写 None",
+    "LOADTRUE": "写 True",
+    "LOADFALSE": "写 False",
+    "GETGLOBAL": "dict_get_str + IC 回填：不跑用户代码、不建 GC 对象",
+    "SETGLOBAL": "键是常量字符串的 dict_set：不跑用户代码、不建 GC 对象",
+    "GETUPVAL": "读 upvalue 槽",
+    "SETUPVAL": "写 upvalue 槽 + 屏障",
+    "SETDEF": "写默认值引用 + 屏障",
+    "SETKWDEF": "写关键字默认值引用 + 屏障",
+    "ISID": "值位比较",
+    "ISNONE": "与 None 比较",
+    "RESUMEVAL": "读 resume_arg",
+    "LIST_APPEND": "list_push：载荷 realloc 不是 GC 对象",
+    "JMP": "只改 pc",
+    "RETURN": "关 upvalue（close_upvals_from 不重入、不建对象）+ 弹帧",
+    "CLOSE": "关 upvalue，同 RETURN",
+    "RAISE": "控制离开调度循环（longjmp）",
+    "RERAISE": "控制离开调度循环（longjmp）",
+    "YIELD": "控制离开调度循环（longjmp 到恢复者）",
+}
+
+
+def check_vm_keep_trim(files_text):
+    """R20：pylV_execute 里每个 VM_CASE 指令体须有 keep_trim / gc_check_tail，或在 R20_ALLOW。"""
+    fails = []
+    for path, text in files_text:
+        if not path.replace("\\", "/").endswith("vm/vm.cpp"):
+            continue
+        fname_short = path.replace("\\", "/").split("/")[-1]
+        a = text.find("static Value pylV_execute(")
+        if a < 0:
+            fails.append(f"[R20 指令体未截断保活表] {fname_short}: 找不到调度循环 pylV_execute"
+                         f"——函数签名被改写？更新 R20（fail-closed）")
+            continue
+        e = text.find("#undef R\n", a)
+        if e < 0:
+            fails.append(f"[R20 指令体未截断保活表] {fname_short}: 找不到调度循环的结束标记"
+                         f"（#undef R）——更新 R20（fail-closed）")
+            continue
+        body = text[a:e]
+        # 指令集合取自分发表（&&L_XXX）——宏定义行 `#define VM_CASE(name)` 里的 name 不是指令
+        ops = re.findall(r"&&L_(\w+)", body)
+        if not ops:
+            fails.append(f"[R20 指令体未截断保活表] {fname_short}: 调度循环里找不到分发表"
+                         f"（&&L_XXX）——写法被改写？更新 R20（fail-closed）")
+        parts = re.split(r"VM_CASE\((\w+)\)", body)
+        blocks = {}
+        for k in range(1, len(parts) - 1, 2):
+            blocks.setdefault(parts[k], parts[k + 1])
+        for name in ops:
+            if name not in blocks:
+                fails.append(f"[R20 指令体未截断保活表] {fname_short}: 分发表里的 `{name}` 找不到"
+                             f"对应的 VM_CASE 指令体——更新 R20（fail-closed）")
+                continue
+            block = blocks[name]
+            # 去注释：注释里"提到" keep_trim 不算
+            code = "\n".join(ln.split("//")[0] for ln in block.split("\n"))
+            if R20_TRIM_RE.search(code) or name in R20_ALLOW:
+                continue
+            fails.append(f"[R20 指令体未截断保活表] {fname_short} pylV_execute: 指令 `{name}` 的指令体"
+                         f"既无 keep_trim(vm) / gc_check_tail(vm)，也不在 R20_ALLOW——写回寄存器之后、"
+                         f"VM_BREAK 之前加 keep_trim(vm)（最后一条语句）；确属不重入也不分配的，"
+                         f"写进 R20_ALLOW 并写理由")
+        for name in sorted(R20_ALLOW):
+            if name not in ops:
+                fails.append(f"[R20 指令体未截断保活表] R20_ALLOW 里的 `{name}` 已不是调度循环的指令"
+                             f"——从清单摘除（清单须与代码同步，fail-closed）")
+    return fails
+
+
 def main():
     h_text = strip_comments(PYL_H.read_text(encoding="utf-8", errors="replace"))
     gc_text = GC_CPP.read_text(encoding="utf-8", errors="replace")
@@ -773,6 +863,8 @@ def main():
     r12 = check_ptr_null_discipline(src_files)
     # R18 调用入口前序（2026-11-25「传不钉」契约）：实参成根之前不得重入
     r18 = check_call_entry_prologue(src_files)
+    # R20 调度循环指令体须截断保活表（2026-11-25 保活表轮）：对照用例同在 r16_r17_controls.py
+    r20 = check_vm_keep_trim(src_files)
     # R13 notneedpin 标记一致性（2026-11-24）：分类器 tools/reentry_map.py 按调用图判定
     # ——带标记的函数进了重入闭包（标记过期）/孤立标记/REENTRY_CALLS 交叉校验失败 → 报
     try:
@@ -795,7 +887,8 @@ def main():
     print(f"  R5 命中 {len(r5r6)}（R6 已退役）；R7 命中 {len(r7)}；R8 命中 {len(r8)}；"
           f"R9 命中 {len(r9)}；R10 命中 {len(r10)}；R11 命中 {len(r11)}；R12 命中 {len(r12)}；"
           f"R13 命中 {len(r13)}；R14 命中 {len(r14)}{'' if R14_ENABLED else '（未启用）'}；R15 命中 {len(r15)}；"
-          f"R16 命中 {len(r16)}；R17 命中 {len(r17)}；R18 命中 {len(r18)}；R19 命中 {len(r19)}")
+          f"R16 命中 {len(r16)}；R17 命中 {len(r17)}；R18 命中 {len(r18)}；R19 命中 {len(r19)}；"
+          f"R20 命中 {len(r20)}")
     fails.extend(r5r6)
     fails.extend(r7)
     fails.extend(r8)
@@ -810,6 +903,7 @@ def main():
     fails.extend(r17)
     fails.extend(r18)
     fails.extend(r19)
+    fails.extend(r20)
 
     if fails:
         print("\n==== 未覆盖（需处置：补保护 / 豁免写理由）====")

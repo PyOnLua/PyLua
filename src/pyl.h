@@ -574,8 +574,8 @@ struct VM {
   // = trav_check R18）。只比较相等，初值无关紧要
   uint32_t reentry_seq;
   // 保活表（2026-11-25 自动挂根）：keep[0, keep_n) 是"创建即入表"的对象，回收时作根集。
-  // 入表＝gc_alloc（gc_alloc_tmp 与 *_tmp 构造函数不入表）；截断＝调度循环的指令尾安全点
-  // gc_check_tail 把表截回 keep_mark；keep_mark 是当前调度循环层的入口水位，由
+  // 入表＝gc_alloc（gc_alloc_tmp 与 *_tmp 构造函数不入表）；截断＝调度循环的指令边界
+  // （keep_trim / gc_check_tail）把表截回 keep_mark；keep_mark 是当前调度循环层的入口水位，由
   // pyl_call_kw / pyl_resume 在进入 pylV_execute 前后保存、恢复。数组走 vm.alloc_fn
   //（vm_destroy 释放）。机制与规则见 docs/内存管理.md §5.7
   // 两层计数界定"纯宿主层"（保活表不为宿主层服务，宿主层行为与接入前一致）：
@@ -583,7 +583,7 @@ struct VM {
   //   host_calls＝第 0 层经 pyl_call_kw 的 precall 直接跑 native 的调用数（native 函数指针
   //             只在调度循环之内、或经这一处被调用）。
   // 两者都是 0 就是纯宿主层：① 新进入的调度循环实例水位取 0——宿主层入表的项由它的第一个
-  // 指令尾清掉（否则宿主"建对象 → 调脚本"的循环会让表无限增长）；② gc_full / gc_minor /
+  // 第一条指令结束清掉（否则宿主"建对象 → 调脚本"的循环会让表无限增长）；② gc_full / gc_minor /
   // gc_check 入口先把表清空（gc_keep_host_flush）——只建对象不跑脚本的宿主同样不会积累，
   // C 层直接调 gc_full 的白盒代码看到的回收语义也与接入前相同。
   // 放 VM 尾部：GC 嵌于 VM 头部，往里加字段会后移热点字段
@@ -1286,10 +1286,10 @@ struct RootScope {
 
 // ============ 保活表释放点（2026-11-25）============
 // 机制（2026-11-25 接入，字段见 VM::keep 注释）：对象分配即进 VM 级的保活表（gc_alloc）；
-// 调度循环在指令尾安全点把表截回本层入口水位（gc_check_tail / keep_mark）——脚本自己的
-// 垃圾照常回收，卡在 native 手里、还没写回栈或容器的对象保活到 native 返回之后的第一个
-// 指令尾；脚本返回给 native 的值自动入表（pyl_call_kw / pyl_resume 的返回值收养）。所以
-// native 里新建的对象、迭代取出的元素、调用返回值跨重入不必再钉。
+// 调度循环在每条指令结束前把表截回本层入口水位（gc_check_tail / keep_mark）——脚本自己的
+// 垃圾照常回收，卡在 native 手里、还没写回栈或容器的对象保活到所在指令结束；脚本返回给 native 的
+// 值自动入表（pyl_call_kw / pyl_resume 的返回值收养）。所以 native 里新建的对象、迭代取出
+// 的元素、调用返回值跨重入不必再钉。
 // 存量守卫（Rooted / PinGuard / IterGuard / RootScope）原样保留：它们与保活表并行，重复挂根
 // 是安全冗余。
 // 代价：长循环 native 的浮动垃圾会保活到它返回，释放点就是给这种循环用的——循环体里每轮
@@ -1325,15 +1325,27 @@ inline void gc_keep_release(VM& vm, uint32_t km) {  // notneedpin
 #endif
   if (vm.keep_n > km) vm.keep_n = km;
 }
+inline void keep_trim(VM& vm) {  // notneedpin
+  if (vm.keep_n != vm.keep_mark) vm.keep_n = vm.keep_mark;
+}
 // 指令尾安全点：调度循环 15 处指令体尾部专用（NEWLIST / NEWTUPLE / NEWDICT / NEWSET /
 // CLOSURE、CALL ×5、CALL_LIST、TAILCALL ×3、CONCAT）——先把保活表截到当前层水位，再 gc_check。
 // 🔴只能用在"指令体产物已写回栈槽、循环不再持裸值"的位置：precall 里那两处 gc_check 可能
 // 处在 native 调用窗内（native 经 pyl_call_kw 进来），在那里截断会放掉 native 还在用的根。
 // 调用它的指令体自己的创建一律走 _tmp（产物立即写回，入表只是开销）
 inline void gc_check_tail(VM& vm) {
-  if (vm.keep_n > vm.keep_mark) vm.keep_n = vm.keep_mark;
+  keep_trim(vm);  // 本指令的垃圾立刻可收
   gc_check(vm);
+  keep_trim(vm);  // 回收回调（__del__ / weakref）可能又往表里放了东西——指令边界上恢复不变式
 }
+// 指令尾截断（不回收）：调度循环里"会重入或会分配"的指令体（算术 / 比较 / 属性 / 下标 /
+// 迭代 / 真值 / 长度 / 成员……）在写回寄存器之后、VM_BREAK 之前调用——把保活表截回当前层水位。
+// 🔴不能只靠 gc_check_tail：脚本循环的循环体里未必有安全点指令（CALL / NEW* / CONCAT）。
+// `for x in gen: acc = acc + x`、`for x in gen: last = x` 这种写法，每轮经 pyl_call / pyl_resume
+// 收养进表的值没人放，表随迭代线性增长，每次回收都要遍历整张表（2026-11-25 性能比对抓到：
+// 实例 __add__ 循环慢 146%，5 万次循环后表里 5 万项）。
+// 不放在调度循环顶部：那会给每条指令添两次读存，而只有这类指令需要（trav_check R20 执法：
+// 每个指令体要么有截断，要么在"不重入也不分配"的例外清单里）。
 // 纯宿主层清表（gc_full / gc_minor / gc_check 入口调用，判据见 VM::keep 注释）：没有调度
 // 循环、也没有 native 调用在跑时，表里只可能是宿主层自己建的对象——宿主层不享受保活
 inline void gc_keep_host_flush(VM& vm) {  // notneedpin
