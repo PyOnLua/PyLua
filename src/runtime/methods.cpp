@@ -3,7 +3,13 @@
 
 #include "../pyl.h"
 #include <string>
-#include <io.h>
+#ifdef _WIN32
+#include <io.h>           // _fileno / _isatty
+#else
+#include <unistd.h>
+#define _fileno fileno    // POSIX：原先无条件包含 <io.h>，g++ 下编不过（2026-11-26 实测）
+#define _isatty isatty
+#endif
 
 namespace pyl {
 

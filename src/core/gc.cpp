@@ -9,7 +9,12 @@
 // （minor_frac_pct/stepmul_pct，gc.set_threshold）+ __del__ 终结（无复活语义）。
 
 #include "../pyl.h"
-#include <io.h>
+#ifdef _WIN32
+#include <io.h>           // _write（调试输出）
+#else
+#include <unistd.h>
+#define _write write      // POSIX：原先无条件包含 <io.h>，g++ 下编不过（2026-11-26 实测）
+#endif
 #include <algorithm>
 
 namespace pyl {
