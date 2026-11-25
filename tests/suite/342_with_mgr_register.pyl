@@ -1,0 +1,55 @@
+# 高危 19：with 的管理器寄存器不得覆盖外层活临时寄存器（合法 Python，期望输出取自 CPython）
+log = []
+class A:
+    def __init__(self, name):
+        self.name = name
+    def __enter__(self):
+        log.append('enter-' + self.name)
+        return self
+    def __exit__(self, *e):
+        log.append('exit-' + self.name)
+        return False
+
+# ① for 的迭代器寄存器：多管理器 + 多轮
+for x in range(3):
+    with A('a'), A('b'):
+        log.append(('body', x))
+print(log)
+del log[:]
+
+# ② 待返回的值寄存器：try/finally 的正常路径里出现 with
+def f2():
+    try:
+        return 1 + 2
+    finally:
+        with A('2'):
+            pass
+print(f2())
+
+# ③ 两层 for + with + return
+def f3():
+    total = 0
+    for i in range(3):
+        for j in range(3):
+            with A('3'):
+                if i * j == 4:
+                    return ('hit', i, j)
+                total += 1
+    return total
+print(f3())
+del log[:]
+
+# ④ while 的条件临时寄存器
+k = 0
+while k < 3:
+    with A('4'):
+        k += 1
+print(k, log.count('enter-4'), log.count('exit-4'))
+del log[:]
+
+# ⑤ 推导式 / 表达式里的 with 之后外层迭代器仍可用
+out = []
+for x in [[1, 2], [3, 4]]:
+    with A('5'):
+        out.append([y * 2 for y in x])
+print(out)
