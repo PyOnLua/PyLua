@@ -1,0 +1,30 @@
+a|(b|c)d | 0:a[None] 0:a[None] 0:a[None] - 0:bd['b'] 0:cd['c'] 0:a[None] - - - 0:a[None] - 0:a[None] 1:a[None] -
+   findall: ['', '', 'c', '', 'b', 'c', '', '', '']
+(?:a|(b|c)d)+ | 0:a[None] 0:a[None] 0:a[None] - 0:bd['b'] 0:cd['c'] 0:a[None] - - - 0:a[None] - 0:a[None] 1:a[None] -
+   findall: ['', '', 'c', '', 'b', 'c', '', '', '']
+ab|(b|c)d | - 0:ab[None] 0:ab[None] - 0:bd['b'] 0:cd['c'] - - - - - - - - -
+   findall: ['', 'c', '', 'b', 'c']
+x|a|(b|c)d | 0:a[None] 0:a[None] 0:a[None] 0:x[None] 0:bd['b'] 0:cd['c'] 0:a[None] 1:x[None] - - 0:a[None] - 0:a[None] 1:a[None] -
+   findall: ['', '', 'c', '', '', 'b', 'c', '', '', '', '']
+(a|b)|c | 0:a['a'] 0:a['a'] 0:a['a'] - 0:b['b'] 0:c[None] 0:a['a'] 0:b['b'] - - 0:a['a'] - 0:a['a'] 0:c[None] -
+   findall: ['a', 'a', 'b', '', 'a', 'b', 'b', '', 'a', 'a', '', 'a']
+a|(b|(c|d)) | 0:a[None, None] 0:a[None, None] 0:a[None, None] - 0:b['b', None] 0:c['c', 'c'] 0:a[None, None] 0:b['b', None] - 0:d['d', 'd'] 0:a[None, None] - 0:a[None, None] 0:c['c', 'c'] -
+   findall: [('', ''), ('', ''), ('b', ''), ('c', 'c'), ('d', 'd'), ('', ''), ('b', ''), ('b', ''), ('d', 'd'), ('c', 'c'), ('d', 'd'), ('', ''), ('d', 'd'), ('', ''), ('d', 'd'), ('c', 'c'), ('', '')]
+(a|(b|c)d|e)f? | 0:a['a', None] 0:a['a', None] 0:a['a', None] - 0:bd['bd', 'b'] 0:cd['cd', 'c'] 0:a['a', None] - 0:ef['e', None] 1:e['e', None] 0:a['a', None] - 0:a['a', None] 1:a['a', None] -
+   findall: [('a', ''), ('a', ''), ('cd', 'c'), ('a', ''), ('bd', 'b'), ('cd', 'c'), ('a', ''), ('e', ''), ('a', ''), ('e', ''), ('a', ''), ('e', '')]
+((a|b)|(c|d))x | - - - - - - 0:ax['a', 'a', None] 0:bx['b', 'b', None] - - - - - - -
+   findall: [('a', 'a', '')]
+a(b|c)|d(e|f) | - 0:ab['b', None] 0:ab['b', None] - - - - - - 0:de[None, 'e'] 0:ac['c', None] - 1:de[None, 'e'] - -
+   findall: [('b', ''), ('b', ''), ('', 'e'), ('', 'e')]
+a+|(b|c)d|e* | 0:a[None] 0:a[None] 0:a[None] 0:[None] 0:bd['b'] 0:cd['c'] 0:a[None] 0:[None] 0:e[None] 0:[None] 0:a[None] 0:[None] 0:a[None] 0:[None] 0:[None]
+   findall: ['', '', '', '', 'c', '', '', '', '', '', '', 'b', '', 'c', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '']
+(a|bc)|(d|ef)g? | 0:a['a', None] 0:a['a', None] 0:a['a', None] - 1:d[None, 'd'] 1:d[None, 'd'] 0:a['a', None] - 0:efg[None, 'ef'] 0:d[None, 'd'] 0:a['a', None] - 0:a['a', None] 1:a['a', None] -
+   findall: [('a', ''), ('a', ''), ('bc', ''), ('', 'd'), ('a', ''), ('', 'd'), ('', 'd'), ('a', ''), ('', 'd'), ('a', ''), ('', 'd'), ('a', '')]
+(?:ab|ac)|(?:x|y)z | - 0:ab[] 0:ab[] - - - - - - - 0:ac[] 0:yz[] - - -
+   findall: ['ab', 'ab']
+a|(b|c)|d | 0:a[None] 0:a[None] 0:a[None] - 0:b['b'] 0:c['c'] 0:a[None] 0:b['b'] - 0:d[None] 0:a[None] - 0:a[None] 0:c['c'] -
+   findall: ['', '', 'b', 'c', '', '', 'b', 'b', '', 'c', '', '', '', '', '', 'c', '']
+((a|b)|(c|(d|e))) | 0:a['a', 'a', None, None] 0:a['a', 'a', None, None] 0:a['a', 'a', None, None] - 0:b['b', 'b', None, None] 0:c['c', None, 'c', None] 0:a['a', 'a', None, None] 0:b['b', 'b', None, None] 0:e['e', None, 'e', 'e'] 0:d['d', None, 'd', 'd'] 0:a['a', 'a', None, None] - 0:a['a', 'a', None, None] 0:c['c', None, 'c', None] -
+   findall: [('a', 'a', '', ''), ('a', 'a', '', ''), ('b', 'b', '', ''), ('c', '', 'c', ''), ('d', '', 'd', 'd'), ('a', 'a', '', ''), ('b', 'b', '', ''), ('b', 'b', '', ''), ('d', '', 'd', 'd'), ('c', '', 'c', ''), ('d', '', 'd', 'd'), ('a', 'a', '', ''), ('d', '', 'd', 'd'), ('e', '', 'e', 'e'), ('a', 'a', '', ''), ('d', '', 'd', 'd'), ('e', '', 'e', 'e'), ('c', '', 'c', ''), ('a', 'a', '', ''), ('e', '', 'e', 'e')]
+k|(a|(b|c)d)e | - - - - - - - - - - - - - 1:ae['a', None] -
+   findall: [('a', '')]

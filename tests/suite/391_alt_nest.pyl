@@ -1,0 +1,21 @@
+# 391_alt_nest — 审核报告高危 32：正则分支嵌套时的跳转回填（合法 Python，期望输出取自 CPython）。
+# 编译分支链时，内层分支的结尾会把外层前一个分支的跳转一并回填到内层末尾——
+# "a|(b|c)d" 匹配 "a" 得 None（应匹配 'a'）。
+#（split 对未参与组给 '' 而非 None 是另一处存量差异，不在此比。）
+import re
+
+PATS = ['a|(b|c)d', '(?:a|(b|c)d)+', 'ab|(b|c)d', 'x|a|(b|c)d', '(a|b)|c', 'a|(b|(c|d))',
+        '(a|(b|c)d|e)f?', '((a|b)|(c|d))x', 'a(b|c)|d(e|f)', 'a+|(b|c)d|e*', '(a|bc)|(d|ef)g?',
+        '(?:ab|ac)|(?:x|y)z', 'a|(b|c)|d', '((a|b)|(c|(d|e)))', 'k|(a|(b|c)d)e']
+SUBJ = ['a', 'abcd', 'ab', 'x', 'bd', 'cd', 'ax', 'bx', 'efg', 'de', 'ac', 'yz', 'ade', 'cae', '']
+for p in PATS:
+    cp = re.compile(p)
+    line = []
+    for s in SUBJ:
+        m = cp.search(s)
+        if m is None:
+            line.append('-')
+        else:
+            line.append('%d:%s%s' % (m.start(), m.group(0), list(m.groups())))
+    print(p, '|', ' '.join(line))
+    print('   findall:', cp.findall('a abcd ab x bd cd ax de ade cae'))

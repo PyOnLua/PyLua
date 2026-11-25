@@ -1,0 +1,17 @@
+# 392_lookbudget — 审核报告高危 32：变宽后顾对每个起点各拿一份步数预算，失败不计数——
+# (?<=a+)b 匹配 1600 个 a 要走约 4×10^7 步，绕过 10^6 的上限（ReDoS）。
+# 修复后每次尝试的步数都累计：超限即 RuntimeError。PyOnLua 扩展语义口径（CPython 对变宽后顾
+# 直接 re.error），期望手工核验冻结。
+import re
+import time
+
+for n in (400, 1600):
+    t0 = time.monotonic()
+    try:
+        re.search(r'(?<=a+)b', 'a' * n)
+        r = 'no error'
+    except RuntimeError as e:
+        r = 'RuntimeError'
+    print(n, r, time.monotonic() - t0 < 5)
+print(re.search(r'(?<=a)b', 'ab').start(), re.search(r'(?<=a+)b', 'aaab').start(),
+      re.search(r'(?<!a)b', 'cb').start(), re.search(r'(?<=a|bb)b', 'bab').start())

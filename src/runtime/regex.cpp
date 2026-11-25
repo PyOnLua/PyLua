@@ -745,6 +745,10 @@ struct REmitter {
         for (auto& k : nd.kids) node(k);
         return;
       case RNode::ALT: {  // 链式：b1 / SPLIT(b2,next) / b2 …
+        // 只回填本层新增的跳转（2026-11-26，审核报告高危 32：pending_jmps 是成员——分支里再嵌套
+        // 一层 ALT 时，内层结尾会把外层前一个分支的 R_JMP 一并回填到内层末尾并清空。
+        // "a|(b|c)d" 匹配 "a"：前一个分支的 JMP 被改指到内层末尾的 'd'，整体匹配失败）
+        size_t wm = pending_jmps.size();
         for (size_t i = 0; i + 1 < nd.kids.size(); i++) {  // nokeep: 正则编译器不跑用户代码（分类器保守判重入）
           uint32_t sp = emit(R_SPLIT);
           uint32_t b1 = (uint32_t)prog.code_op.size();
@@ -757,8 +761,8 @@ struct REmitter {
         }
         node(nd.kids.back());
         uint32_t end = (uint32_t)prog.code_op.size();
-        for (uint32_t j : pending_jmps) prog.code_x[j] = end;
-        pending_jmps.clear();
+        for (size_t j = wm; j < pending_jmps.size(); j++) prog.code_x[pending_jmps[j]] = end;
+        pending_jmps.resize(wm);
         return;
       }
       case RNode::COND: {  // 组参与过 → yes 直落；否则跳 no（v0.7）
@@ -1584,6 +1588,8 @@ Value re_compile_wrapped(VM& vm, Value pat, uint32_t flags) {
   // C++ 编译产物后建即挂入，无跨分配窗。
   Regex* re = (Regex*)gc_alloc(vm, T_REGEX, sizeof(Regex));
   re->pattern = VAL_NONE;  // 先清字段（trav 安全）
+  re->prog = nullptr;  // 同上（2026-11-26，审核报告高危 32）：下面 Rooted 的 gc_pin 可触发栈扩容分配而
+                       // 抛错，re->prog 留着垃圾——sweep 时 delete 野指针
   Rooted<Regex*> rre(vm, re);
   RegexProg* prog = new RegexProg();
   prog->flags = parser.cur_flags;  // 含内联全局标志
