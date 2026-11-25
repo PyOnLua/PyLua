@@ -1,0 +1,15 @@
+0 0 0 True True
+1 0 0 True True
+5 0 0 True True
+9 0 0 True True
+10 0 0 True True
+12 0 0 True True
+19 0 0 True True
+100 0 0 True True
+1000 0 0 True True
+2 1 x True False
+2 True True False
+iter: RuntimeError
+objs: 0
+list: []
+done
