@@ -96,6 +96,7 @@ struct AioState {
   LPFN_CONNECTEX connect_ex = nullptr;
   LPFN_ACCEPTEX accept_ex = nullptr;
   OVERLAPPED wake_ov{};              // 跨线程唤醒哨兵（PQCS 载体；GQCS 侧识别即返回）
+  bool wsa_started = false;          // 本 VM 确实调成了 WSAStartup（destroy 才配对 WSACleanup；2026-11-25）
 #endif
 #if defined(AIO_BACKEND_EPOLL) || defined(AIO_BACKEND_KQUEUE)
   int pollfd = -1;
@@ -157,8 +158,13 @@ bool aio_init(AioState& st) {  // notneedpin
 #ifdef AIO_BACKEND_IOCP
   WSADATA wd;
   if (WSAStartup(MAKEWORD(2, 2), &wd) != 0) return false;  // 进程级引用计数（Win 内建）
+  st.wsa_started = true;
   st.iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 0);
-  if (!st.iocp) return false;
+  if (!st.iocp) {
+    WSACleanup();  // 建端口失败：上面那次 WSAStartup 要配对收回，否则引用计数只增不减
+    st.wsa_started = false;
+    return false;
+  }
 #endif
 #if defined(AIO_BACKEND_EPOLL)
   st.pollfd = epoll_create1(0);
@@ -733,14 +739,41 @@ void pyl_aio_destroy(VM& vm) {  // notneedpin
   if (!st) return;
   if (st->ext_wake.load(std::memory_order_relaxed)) return;  // 永久保留
   vm.aio_state = nullptr;
-  for (auto& kv : st->pending) delete kv.second;
 #ifdef AIO_BACKEND_IOCP
+  // 挂起操作在释放之前先取消，并等它们的完成包出队（2026-11-25，审核报告"致命 14"）：
+  // watcher 里带着 OVERLAPPED 和缓冲区，内核完成（或取消）时会往里写——直接 delete 就是
+  // 让内核写已释放的堆内存。CancelIoEx 成功的请求一定会补发一个 ERROR_OPERATION_ABORTED
+  // 的完成包，把这几个包取走之后内存才真正不再被引用。取消失败（ERROR_NOT_FOUND：请求
+  // 已完成、只是完成包还在队列里没被取走）说明内核侧已经放手，不必等
+  int inflight = 0;
+  for (auto& kv : st->pending) {
+    Watcher* w = kv.second;
+    if (w->fd >= 0 && CancelIoEx((HANDLE)(intptr_t)w->fd, &w->ov)) inflight++;
+  }
+  ULONGLONG deadline = GetTickCount64() + 2000;  // 保险丝：取消的完成包理论上即时到达
+  while (inflight > 0 && GetTickCount64() < deadline) {
+    DWORD bytes = 0;
+    ULONG_PTR key = 0;
+    OVERLAPPED* ov = nullptr;
+    BOOL ok = GetQueuedCompletionStatus(st->iocp, &bytes, &key, &ov, 200);
+    if (!ov) continue;
+    for (auto& kv : st->pending)
+      if (&kv.second->ov == ov && inflight > 0) { inflight--; break; }
+  }
+  for (auto& kv : st->pending) {
+    if (kv.second->op == OP_ACCEPT && kv.second->aux_fd >= 0)
+      closesocket((SOCKET)kv.second->aux_fd);  // 预建的 accept socket 随 watcher 一起收
+    delete kv.second;
+  }
   if (st->iocp) CloseHandle(st->iocp);
   // 【2026-11-22 批3】WSAStartup 配对：aio_init 每 VM 递增进程级引用计数（Win 内建），
   // 此处配对递减——嵌入方 create/destroy 循环不再累积 WSA 引用。有意不配对的两路：
   // ext_wake 永久保留路径（上方 return，与其句柄同寿）；同步底座 net_ensure_init
-  //（magic-static 进程寿命）。宿主独立使用 Winsock 不受扰（引用计数制）
-  WSACleanup();
+  //（magic-static 进程寿命）。宿主独立使用 Winsock 不受扰（引用计数制）。
+  // 🔴 只在本 VM 确实调成过 WSAStartup 时才配对（2026-11-25，审核报告"致命 14"）：pyl_aio_close /
+  // pyl_aio_pending 只经 aio_get 懒建状态、不走 aio_init，这种 VM 从未 WSAStartup，此前照样
+  // WSACleanup——进程级引用计数被多减一次，之后新建的 VM listen 直接失败
+  if (st->wsa_started) WSACleanup();
 #else
   if (st->pollfd >= 0) close(st->pollfd);
   if (st->wake_fd >= 0) close(st->wake_fd);
