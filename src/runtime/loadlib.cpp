@@ -44,8 +44,25 @@ Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   vm.ext_args_base = args_base;
   vm.ext_nargs = nargs;
   vm.ext_kw = kw;
+  // 本地落点（2026-11-26，审核报告致命 31）：插件直接 api->raise / raise_value 会 longjmp
+  // 跳过下方的恢复，ext_* 残留本帧的值——外层插件（经 api->pcall 调到本函数的那一层）随后
+  // 用 x_arg / x_kwarg 读到已弹帧的栈基址与不再被挂根的 kw 字典。落地先恢复再重抛
+  jmp_buf jb;
+  jmp_buf* volatile saved = vm.recover;
+  uint32_t pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
+  if (setjmp(jb)) {
+    pyl_gc_pause_land(vm, pause_d0);  // 插件 / 其调起的脚本里被抛弃的 GcPause 一并作废
+    pyl_sb_cleanup(vm, &jb);  // 本层 recover 下执行的代码登记的 StrBuf
+    vm.recover = saved;
+    vm.ext_args_base = save_base;
+    vm.ext_nargs = save_n;
+    vm.ext_kw = save_kw;
+    pyl_throw(vm, vm.err);
+  }
+  vm.recover = &jb;
   Value r = ((pyl_cfun_t)e->fn)(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm,
                                 args_base, nargs, (pyl_kw*)kw, e->user);
+  vm.recover = saved;
   vm.ext_args_base = save_base;
   vm.ext_nargs = save_n;
   vm.ext_kw = save_kw;
