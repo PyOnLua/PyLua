@@ -1,0 +1,7 @@
+A attr value on Base -> (1, 1, 2, 2)
+A2 attr value on Base (fresh) -> (10, 11)
+B method on Base -> ('base-m', 'base-m', 'new-m', 'new-m')
+C property getter added on Base -> (0, 0, 99, 99)
+D property setter added on Base -> (5, 99)
+D2 control: property setter already present -> (6, 99)
+E control: modify Sub itself -> (1, 1, 7)
