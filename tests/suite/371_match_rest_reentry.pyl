@@ -1,0 +1,39 @@
+import gc
+def rest_of(d):
+    match d:
+        case {**rest}:
+            return rest
+    return None
+class K:
+    def __init__(self, tag, victim=None):
+        self.tag = tag
+        self.victim = victim
+    def trip(self):
+        if self.victim is not None:
+            v = self.victim
+            self.victim = None
+            v.clear()
+            gc.collect()
+    def __hash__(self):
+        self.trip()
+        return 1
+    def __eq__(self, other):
+        self.trip()
+        return isinstance(other, K) and other.tag == self.tag
+    def __repr__(self):
+        return "<K %s>" % self.tag
+def build(n):
+    d = dict(zip(range(n), ["v%d" % i for i in range(n)]))
+    return d
+r = rest_of({1: 'a', 2: 'b'})
+print(sorted(r.items()))
+# 被排除键的 __eq__ 清空源字典：rest 里只有清空前已拷出的条目，键值健全
+d = build(3)
+k = K("x")
+d[k] = 'last'
+print(repr(rest_of(d))[:60], len(d))
+d = build(30)
+d[K("y", d)] = 'last'
+r = rest_of(d)
+print(len(r), len(d), all(isinstance(v, str) for v in r.values()))
+print('done')

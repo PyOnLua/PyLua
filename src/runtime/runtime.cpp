@@ -456,10 +456,16 @@ static Value mn_match_rest(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Rooted<Dict*> out(vm, pyl_new_dict(vm));  // 构造窗：pyl_eq 实例键重入
   for (uint32_t i = 0; i < d->esize; i++) {  // nokeep: 逐元素比较，只取布尔结果
     if (d->entries[i].k == VAL_UNDEF) continue;
+    // 键、值在进入本轮时按位拷出并钉住（2026-11-25，审核报告"致命 28"）：下面的 pyl_eq 跑用户
+    // __eq__，其间 d 可能被改写、重排——原先后面还按旧下标读 entries[i].v，rest 里混进别的
+    // 条目或未初始化的槽；条目被删的话键、值随 GC 回收后被存进 out
+    Value k = d->entries[i].k, v = d->entries[i].v;
+    PinGuard pk(vm, k);
+    PinGuard pv(vm, v);
     bool skip = false;
     for (uint32_t j = 0; j < ex->size; j++)  // nokeep: 逐元素比较，只取布尔结果
-      if (pyl_eq(vm, d->entries[i].k, ex->items[j])) { skip = true; break; }
-    if (!skip) dict_set(vm, out, d->entries[i].k, d->entries[i].v);
+      if (pyl_eq(vm, k, ex->items[j])) { skip = true; break; }
+    if (!skip) dict_set(vm, out, k, v);
   }
   return v_ptrv(out);
 }
@@ -1102,7 +1108,12 @@ static Value n_merge(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Dict* dst = (Dict*)v_ptr(ARG(0)), * src = (Dict*)v_ptr(ARG(1));
   for (uint32_t i = 0; i < src->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
     if (src->entries[i].k == VAL_UNDEF) continue;
-    dict_set(vm, dst, src->entries[i].k, src->entries[i].v);
+    // 键、值先按位拷出并钉住：dict_set 跑键的 __hash__ / __eq__ 期间，源字典里的这个条目可能被
+    // 用户代码删掉（同 m_dict_update）
+    Value k = src->entries[i].k, v = src->entries[i].v;
+    PinGuard pk(vm, k);
+    PinGuard pv(vm, v);
+    dict_set(vm, dst, k, v);
   }
   return VAL_NONE;
 }

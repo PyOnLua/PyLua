@@ -1158,7 +1158,13 @@ static Value m_dict_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
     for (uint32_t i = 0; i < src->esize; i++) {
       KeepRelease kr(vm);  // 保活表释放点（2026-11-25）
       if (src->entries[i].k == VAL_UNDEF) continue;
-      dict_set(vm, d, src->entries[i].k, src->entries[i].v);
+      // 键、值先按位拷出并钉住（2026-11-25，审核报告"致命 28"）：下面 dict_set 会跑键的
+      // __hash__ / __eq__——用户代码期间可能把这个条目从 src 删掉，只存在于 C 局部里的值
+      // 随 GC 被回收后存进 d
+      Value k = src->entries[i].k, v = src->entries[i].v;
+      PinGuard pk(vm, k);
+      PinGuard pv(vm, v);
+      dict_set(vm, d, k, v);
     }
   } else {
     IterGuard ig(vm, MARG(1));  // L3：fresh T_ITER/当前对跨 dict_set 重入双根
@@ -1177,10 +1183,16 @@ static Value m_dict_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value m_dict_pop(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Dict* d = as_dict(vm, MSELF, "pop");
-  Value out;
-  if (dict_get(vm, d, MARG(1), &out)) {
-    dict_del(vm, d, MARG(1));
-    return out;
+  // 定位一次、按当时的下标删（2026-11-25，审核报告"致命 28"）：原先 dict_get 取出值后 dict_del
+  // 重新查找——又跑一遍键的 __hash__ / __eq__，用户代码里 d.clear() + gc.collect() 之后，
+  // 取出的值已被回收，原样返回给调用方（投毒档得 <object>）。
+  // 定位之后不再有用户代码：dict_del_at 不重入、分配点不是 GC 点，返回值由调用指令直接写回
+  // 寄存器——取出的值不需要钉
+  int32_t ei = dict_find_index(vm, d, MARG(1));  // 本函数唯一一次用户代码
+  if (ei >= 0) {
+    Value vv = d->entries[ei].v;
+    dict_del_at(vm, d, (uint32_t)ei);
+    return vv;
   }
   if (MNARG(2)) return MARG(2);
   Str* r = pyl_repr(vm, MARG(1));
@@ -1189,13 +1201,12 @@ static Value m_dict_pop(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value m_dict_popitem(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Dict* d = as_dict(vm, MSELF, "popitem");
-  for (int64_t i = (int64_t)d->esize - 1; i >= 0; i--) {  // nokeep: 每轮只调 dict_del，本轮不产出对象
+  for (int64_t i = (int64_t)d->esize - 1; i >= 0; i--) {  // nokeep: 按下标删 + 建元组，全程不跑用户代码
     if (d->entries[i].k == VAL_UNDEF) continue;
     Value kv[2] = {d->entries[i].k, d->entries[i].v};
-    // kv 跨 dict_del（实例键的 __eq__ 重入可触发 GC）——钉住至入 tuple
-    PinGuard pk(vm, kv[0]);
-    PinGuard pv(vm, kv[1]);
-    dict_del(vm, d, d->entries[i].k);
+    // 按下标删，不再跑键的 __hash__（同 m_dict_pop）——原先为了跨那次重入而钉住 kv，
+    // 现在没有 GC 点可跨（trav_check R14）
+    dict_del_at(vm, d, (uint32_t)i);
     return v_ptrv(pyl_new_tuple(vm, kv, 2));
   }
   pyl_error(vm, EXC_KEY, "popitem(): dictionary is empty");
@@ -1214,7 +1225,12 @@ static Value m_dict_copy(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Rooted<Dict*> out(vm, pyl_new_dict(vm));  // L3：构造窗挂根（实例键 __hash__/__eq__ 重入）
   for (uint32_t i = 0; i < d->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
     if (d->entries[i].k == VAL_UNDEF) continue;
-    dict_set(vm, out, d->entries[i].k, d->entries[i].v);
+    // 键、值先按位拷出并钉住：dict_set 跑键的 __hash__ / __eq__ 期间，源字典里的这个条目
+    // 可能被用户代码删掉（同 m_dict_update）
+    Value k = d->entries[i].k, v = d->entries[i].v;
+    PinGuard pk(vm, k);
+    PinGuard pv(vm, v);
+    dict_set(vm, out, k, v);
   }
   return v_ptrv(out);
 }
@@ -1363,10 +1379,12 @@ static Value m_set_pop(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Set* s = as_set(vm, MSELF, "pop");
   set_check_mutable(vm, s, "pop");
-  for (uint32_t i = 0; i < s->items->esize; i++) {  // nokeep: 每轮只调 dict_del，本轮不产出对象
+  for (uint32_t i = 0; i < s->items->esize; i++) {  // nokeep: 按下标删，全程不跑用户代码
     Value k = s->items->entries[i].k;
     if (k == VAL_UNDEF) continue;
-    dict_del(vm, s->items, k);
+    // 按下标删，不重入（同 m_dict_pop）——原先 dict_del 重新跑键的 __hash__，用户代码期间
+    // 元素可能被回收后原样返回；现在没有 GC 点可跨，取出的元素不需要钉
+    dict_del_at(vm, s->items, i);
     return k;
   }
   pyl_error(vm, EXC_KEY, "'pop from an empty set'");
@@ -1382,9 +1400,12 @@ static Value m_set_copy(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Set* s = as_set(vm, MSELF, "copy");
   Rooted<Set*> out(vm, pyl_new_set(vm, s->frozen != 0));  // L3：构造窗挂根
-  for (uint32_t i = 0; i < s->items->esize; i++)  // nokeep: 每轮只调 dict_set，本轮不产出对象
-    if (s->items->entries[i].k != VAL_UNDEF)
-      dict_set(vm, out->items, s->items->entries[i].k, VAL_NONE);
+  for (uint32_t i = 0; i < s->items->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
+    Value k = s->items->entries[i].k;
+    if (k == VAL_UNDEF) continue;
+    PinGuard pk(vm, k);  // dict_set 跑键的 __hash__ / __eq__ 期间，源集合里的这个元素可能被用户代码删掉
+    dict_set(vm, out->items, k, VAL_NONE);
+  }
   return v_ptrv(out);
 }
 // update 族：合并 ARG(1..n) 全部 iterable（frozen 结果走 dict_set 绕过写保护）
@@ -1429,7 +1450,11 @@ static Value m_set_intersection_update(VM& vm, uint32_t args_base, int nargs, Di
     for (uint32_t i = 0; i < s->items->esize; i++) {
       KeepRelease kr2(vm);  // 保活表释放点
       Value k = s->items->entries[i].k;
-      if (k != VAL_UNDEF && !dict_get(vm, o->items, k, &vo)) list_push(vm, drop, k);
+      if (k == VAL_UNDEF) continue;
+      // 钉住 k 再查 o：dict_get 跑键的 __hash__ / __eq__，用户代码期间 s 可能被清空，
+      // 之后 list_push 进 drop 的就是已释放的键（下一阶段 dict_del 再用它即悬垂）
+      PinGuard pk(vm, k);
+      if (!dict_get(vm, o->items, k, &vo)) list_push(vm, drop, k);
     }
     for (uint32_t i = 0; i < drop->size; i++) {
       KeepRelease kr2(vm);  // 保活表释放点
@@ -1451,7 +1476,9 @@ static Value m_set_difference_update(VM& vm, uint32_t args_base, int nargs, Dict
     for (uint32_t i = 0; i < s->items->esize; i++) {
       KeepRelease kr2(vm);  // 保活表释放点
       Value k = s->items->entries[i].k;
-      if (k != VAL_UNDEF && dict_get(vm, o->items, k, &vo)) list_push(vm, drop, k);
+      if (k == VAL_UNDEF) continue;
+      PinGuard pk(vm, k);  // 同 m_set_intersection_update：钉住 k 再查 o
+      if (dict_get(vm, o->items, k, &vo)) list_push(vm, drop, k);
     }
     for (uint32_t i = 0; i < drop->size; i++) {
       KeepRelease kr2(vm);  // 保活表释放点
@@ -1474,11 +1501,15 @@ static Value m_set_symdiff_update(VM& vm, uint32_t args_base, int nargs, Dict*) 
   Value vo;
   for (uint32_t i = 0; i < s->items->esize; i++) {  // nokeep: 每轮只调 dict_get，本轮不产出对象
     Value k = s->items->entries[i].k;
-    if (k != VAL_UNDEF && dict_get(vm, o->items, k, &vo)) list_push(vm, drop, k);
+    if (k == VAL_UNDEF) continue;
+    PinGuard pk(vm, k);  // 钉住 k 再查 o（同 intersection_update）
+    if (dict_get(vm, o->items, k, &vo)) list_push(vm, drop, k);
   }
   for (uint32_t i = 0; i < o->items->esize; i++) {  // nokeep: 每轮只调 dict_get，本轮不产出对象
     Value k = o->items->entries[i].k;
-    if (k != VAL_UNDEF && !dict_get(vm, s->items, k, &vo)) list_push(vm, add, k);
+    if (k == VAL_UNDEF) continue;
+    PinGuard pk(vm, k);  // 同上：查 s 期间 o 可能被改
+    if (!dict_get(vm, s->items, k, &vo)) list_push(vm, add, k);
   }
   for (uint32_t i = 0; i < drop->size; i++) {
     KeepRelease kr(vm);  // 保活表释放点（2026-11-25）
@@ -1493,9 +1524,12 @@ static Value m_set_symdiff_update(VM& vm, uint32_t args_base, int nargs, Dict*) 
 // 产新集合族（frozen 随 receiver）
 static Set* set_copy_of(VM& vm, Set* s) {
   Rooted<Set*> out(vm, pyl_new_set(vm, s->frozen != 0));  // L3：构造窗挂根
-  for (uint32_t i = 0; i < s->items->esize; i++)  // nokeep: 每轮只调 dict_set，本轮不产出对象
-    if (s->items->entries[i].k != VAL_UNDEF)
-      dict_set(vm, out->items, s->items->entries[i].k, VAL_NONE);
+  for (uint32_t i = 0; i < s->items->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
+    Value k = s->items->entries[i].k;
+    if (k == VAL_UNDEF) continue;
+    PinGuard pk(vm, k);  // 同 m_set_copy
+    dict_set(vm, out->items, k, VAL_NONE);
+  }
   return out;
 }
 static Value m_set_union(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -1516,7 +1550,9 @@ static Value m_set_intersection(VM& vm, uint32_t args_base, int nargs, Dict*) {
     Value vo;
     for (uint32_t i = 0; i < acc->items->esize; i++) {  // nokeep: 每轮只调 dict_get，本轮不产出对象
       Value k = acc->items->entries[i].k;
-      if (k != VAL_UNDEF && dict_get(vm, o->items, k, &vo)) dict_set(vm, na->items, k, VAL_NONE);
+      if (k == VAL_UNDEF) continue;
+      PinGuard pk(vm, k);  // 钉住 k 跨 dict_get + dict_set（两者的 __hash__ / __eq__ 都可能改 acc）
+      if (dict_get(vm, o->items, k, &vo)) dict_set(vm, na->items, k, VAL_NONE);
     }
     racc.rebind(na);  // 换持后 na 由 racc 护（旧 acc 交 GC），再退本轮水位
     acc = na;
@@ -1529,15 +1565,20 @@ static Value m_set_difference(VM& vm, uint32_t args_base, int nargs, Dict*) {
   for (int a = 1; a < nargs; a++) {  // nokeep: 每轮一个实参（个数为界）；释放点在 set_absorb 的循环里
     RootScope scope(vm);  // 本轮 o 挂根，循环体末统一回收
     Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, ARG(a))));
-    for (uint32_t i = 0; i < o->items->esize; i++)  // nokeep: 每轮只调 dict_set，本轮不产出对象
-      if (o->items->entries[i].k != VAL_UNDEF)
-        dict_set(vm, drops->items, o->items->entries[i].k, VAL_NONE);
+    for (uint32_t i = 0; i < o->items->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
+      Value k = o->items->entries[i].k;
+      if (k == VAL_UNDEF) continue;
+      PinGuard pk(vm, k);  // 同 m_set_copy
+      dict_set(vm, drops->items, k, VAL_NONE);
+    }
   }
   Value vo;
   Rooted<Set*> out(vm, pyl_new_set(vm, s->frozen != 0));  // L3：构造窗挂根
   for (uint32_t i = 0; i < s->items->esize; i++) {  // nokeep: 每轮只调 dict_get，本轮不产出对象
     Value k = s->items->entries[i].k;
-    if (k != VAL_UNDEF && !dict_get(vm, drops->items, k, &vo)) dict_set(vm, out->items, k, VAL_NONE);
+    if (k == VAL_UNDEF) continue;
+    PinGuard pk(vm, k);  // 钉住 k 跨 dict_get + dict_set
+    if (!dict_get(vm, drops->items, k, &vo)) dict_set(vm, out->items, k, VAL_NONE);
   }
   return v_ptrv(out);
 }

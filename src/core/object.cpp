@@ -489,6 +489,23 @@ void dict_clear(VM& vm, Dict* d) {  // notneedpin
   d->version++;  // 内容变化：内联缓存失效
 }
 
+// 按条目下标删除（2026-11-25，审核报告"致命 28"）。dict.pop / set.pop 原先"先 dict_get 定位、
+// 再 dict_del 重新查找"——第二次查找又跑一遍键的 __hash__ / __eq__，用户代码期间可以把这个
+// 条目甚至整张表清掉，第一次取出的值随 GC 回收后原样返回给调用方。定位一次、按当时拿到的
+// 下标删，全程不再重入。调用方保证 ei 是当前活条目的下标（dict_find_index 的返回值，其间
+// 没有跑过用户代码）；失效的下标（已死 / 越界）静默忽略
+void dict_del_at(VM& vm, Dict* d, uint32_t ei) {  // notneedpin
+  if (ei >= d->esize || d->entries[ei].k == VAL_UNDEF) return;
+  for (uint32_t j = 0; j < d->icap; j++)  // 找指向本条目的索引槽，立墓碑（下标→槽没有反查表，线性扫）
+    if (d->index[j] == ei + 1) { d->index[j] = DICT_TOMB; break; }
+  d->entries[ei].k = VAL_UNDEF;  // 死槽（迭代时跳过；rehash 时压缩）
+  d->elive--;
+  d->dead++;
+  d->gen++;
+  d->version++;
+  if (d->dead > d->elive && d->dead > 8) dict_rehash(vm, d, d->ecap);  // 与 dict_del 同阈值
+}
+
 // 条目块转成带备注区的布局（既有序量都不是备注键——它们的备注位留 0 不读）。
 // 只在分配成功后才改动 d：失败抛错时字典原样
 static void dict_make_generic(VM& vm, Dict* d) {  // notneedpin
@@ -625,6 +642,7 @@ bool dict_del(VM& vm, Dict* d, Value k) {
 restart:
   // 重探计数（2026-11-25，审核报告"致命 10"）：__eq__ 每次调用都改表时重探无法收敛——上限处报错
   if (++tries > 64) pyl_error(vm, EXC_RUNTIME, "dictionary mutated during lookup");
+  if (d->elive == 0) return false;  // 键的 __hash__ / 探测中的 __eq__ 把表清空了
   const uint32_t gen0 = d->gen;  // 探测期间结构是否被 __eq__ 改动
   uint32_t j = (uint32_t)h & (d->icap - 1);
   while (d->index[j]) {  // nokeep: 探测环每轮只调 pyl_eq 取布尔，本轮不产出对象

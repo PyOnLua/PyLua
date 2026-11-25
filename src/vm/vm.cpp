@@ -726,33 +726,52 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
     // 结果类型跟随左操作数（CPython 同：{1, 2} | frozenset({3}) 得 set，反过来才是 frozenset）
     Rooted<Set*> out(vm, pyl_new_set(vm, x->frozen != 0));
     Value vo;
+    // 元素先按位拷出并钉住再交给 dict_set / dict_get（2026-11-25，审核报告"致命 28"）：两者都会跑
+    // 键的 __hash__ / __eq__，用户代码期间源集合里的这个元素可能被删掉——只存在于 C 局部里的
+    // 键随 GC 回收后被存进结果集合
     switch (op) {
       case OP_BOR:
-        for (uint32_t i = 0; i < x->items->esize; i++)  // nokeep: 每轮只调 dict_set，本轮不产出对象
-          if (x->items->entries[i].k != VAL_UNDEF) dict_set(vm, out->items, x->items->entries[i].k, VAL_NONE);
-        for (uint32_t i = 0; i < y->items->esize; i++)  // nokeep: 同上
-          if (y->items->entries[i].k != VAL_UNDEF) dict_set(vm, out->items, y->items->entries[i].k, VAL_NONE);
+        for (uint32_t i = 0; i < x->items->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
+          Value k = x->items->entries[i].k;
+          if (k == VAL_UNDEF) continue;
+          PinGuard pk(vm, k);
+          dict_set(vm, out->items, k, VAL_NONE);
+        }
+        for (uint32_t i = 0; i < y->items->esize; i++) {  // nokeep: 同上
+          Value k = y->items->entries[i].k;
+          if (k == VAL_UNDEF) continue;
+          PinGuard pk(vm, k);
+          dict_set(vm, out->items, k, VAL_NONE);
+        }
         break;
       case OP_BAND:
         for (uint32_t i = 0; i < x->items->esize; i++) {  // nokeep: 每轮只调 dict_get，本轮不产出对象
           Value k = x->items->entries[i].k;
-          if (k != VAL_UNDEF && dict_get(vm, y->items, k, &vo)) dict_set(vm, out->items, k, VAL_NONE);
+          if (k == VAL_UNDEF) continue;
+          PinGuard pk(vm, k);
+          if (dict_get(vm, y->items, k, &vo)) dict_set(vm, out->items, k, VAL_NONE);
         }
         break;
       case OP_SUB:
         for (uint32_t i = 0; i < x->items->esize; i++) {  // nokeep: 每轮只调 dict_get，本轮不产出对象
           Value k = x->items->entries[i].k;
-          if (k != VAL_UNDEF && !dict_get(vm, y->items, k, &vo)) dict_set(vm, out->items, k, VAL_NONE);
+          if (k == VAL_UNDEF) continue;
+          PinGuard pk(vm, k);
+          if (!dict_get(vm, y->items, k, &vo)) dict_set(vm, out->items, k, VAL_NONE);
         }
         break;
       case OP_BXOR:
         for (uint32_t i = 0; i < x->items->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
           Value k = x->items->entries[i].k;
-          if (k != VAL_UNDEF && !dict_get(vm, y->items, k, &vo)) dict_set(vm, out->items, k, VAL_NONE);
+          if (k == VAL_UNDEF) continue;
+          PinGuard pk(vm, k);
+          if (!dict_get(vm, y->items, k, &vo)) dict_set(vm, out->items, k, VAL_NONE);
         }
         for (uint32_t i = 0; i < y->items->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
           Value k = y->items->entries[i].k;
-          if (k != VAL_UNDEF && !dict_get(vm, x->items, k, &vo)) dict_set(vm, out->items, k, VAL_NONE);
+          if (k == VAL_UNDEF) continue;
+          PinGuard pk(vm, k);
+          if (!dict_get(vm, x->items, k, &vo)) dict_set(vm, out->items, k, VAL_NONE);
         }
         break;
       default: break;
@@ -766,10 +785,20 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
     PinGuard pa(vm, a);
     PinGuard pb(vm, b);
     Rooted<Dict*> out(vm, pyl_new_dict(vm));
-    for (uint32_t i = 0; i < x->esize; i++)  // nokeep: 每轮只调 dict_set，本轮不产出对象
-      if (x->entries[i].k != VAL_UNDEF) dict_set(vm, out, x->entries[i].k, x->entries[i].v);
-    for (uint32_t i = 0; i < y->esize; i++)  // nokeep: 同上
-      if (y->entries[i].k != VAL_UNDEF) dict_set(vm, out, y->entries[i].k, y->entries[i].v);
+    for (uint32_t i = 0; i < x->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
+      if (x->entries[i].k == VAL_UNDEF) continue;
+      Value k = x->entries[i].k, v = x->entries[i].v;  // 键、值钉住再进 dict_set（同上）
+      PinGuard pk(vm, k);
+      PinGuard pv(vm, v);
+      dict_set(vm, out, k, v);
+    }
+    for (uint32_t i = 0; i < y->esize; i++) {  // nokeep: 同上
+      if (y->entries[i].k == VAL_UNDEF) continue;
+      Value k = y->entries[i].k, v = y->entries[i].v;
+      PinGuard pk(vm, k);
+      PinGuard pv(vm, v);
+      dict_set(vm, out, k, v);
+    }
     return v_ptrv(out);
   }
   if (op == OP_MUL) {  // 序列重复：seq * n 与 n * seq 共用 seq_repeat（两个顺序都试）

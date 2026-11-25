@@ -1,0 +1,93 @@
+# 致命 28（可对拍部分）：容器方法把元素交给 dict_get / dict_set / dict_del 时，键的 __hash__ / __eq__
+# 是用户代码——期间源容器可能被清空、条目被回收。合法 Python，期望输出取自 CPython。
+import gc
+
+class K:
+    def __init__(self, tag, victim=None):
+        self.tag = tag
+        self.victim = victim
+    def trip(self):
+        if self.victim is not None:
+            v = self.victim
+            self.victim = None        # 只动手一次
+            v.clear()
+            gc.collect()
+    def __hash__(self):
+        self.trip()
+        return 1
+    def __eq__(self, other):
+        self.trip()
+        return isinstance(other, K) and other.tag == self.tag
+    def __repr__(self):
+        return "<K %s>" % self.tag
+
+def canon(s):  # 集合打印与顺序 / 哈希无关
+    return sorted(repr(x) for x in s)
+
+def build(n=12):
+    return dict(zip(range(n), ["v%d" % i for i in range(n)]))
+
+# ① dict.pop：查找键的那一次 __hash__ 清空字典
+d = build()
+k = K("pop")
+d[k] = "VAL"
+k.victim = d
+try:
+    print("pop:", repr(d.pop(k)), "len", len(d))
+except KeyError:
+    print("pop: KeyError", "len", d)
+# ② dict.copy：拷贝途中某个键的 __hash__ 清空源字典
+d = build()
+d[K("copy")] = "last"
+c = d.copy()
+print("copy:", len(c), sorted(repr(x) for x in c), len(d))
+# ③ dict.update(dict)：同上
+d = build()
+src = build(6)
+src[K("upd")] = "x"
+d.update(src)
+print("update:", len(d), len(src))
+# ④ set.pop / set.copy
+s = set(range(12))
+s.add(K("spop"))
+try:
+    x = s.pop()
+    print("set.pop:", repr(x), "len", len(s))
+except KeyError:
+    print("set.pop: KeyError", "len", len(s))
+# ⑤ 键的 __hash__ 清空"正在插入的目标"：插入落进（已空的）表
+d = {}
+k = K("self", d)
+d[k] = 1
+print("self-insert:", len(d), d[k], k in d)
+# ⑥ 查找 / 删除 / 集合运算：__hash__ 清空目标之后一律视为不存在
+d2 = dict(zip(range(5), range(5)))
+k2 = K("lookup", d2)
+print("lookup after clear:", k2 in d2, d2.get(k2), len(d2))
+try:
+    del d2[k2]
+    print("del: no error?!")
+except KeyError:
+    print("del: KeyError")
+s2 = set(range(5))
+k3 = K("setops", s2)
+print("set lookup after clear:", k3 in s2, len(s2), s2.copy() == set(), canon(s2 | {9}), canon({9} - s2),
+      canon(s2 ^ {9}), canon(s2 & {9}))
+d3 = dict(zip(range(5), range(5)))
+try:
+    print("popitem:", len(d3), len(d3.popitem()), len(d3.popitem()))
+except KeyError:
+    print("popitem: KeyError")
+# ⑦ 对照：不动手的键一切正常
+d = build()
+d[K("ok")] = "last"
+print("control:", len(d), d.pop(K("ok2"), "dflt"), d[K("ok")], len(d))
+print("control set:", canon({K("a"), 1} | {2}), canon({K("a"), 1} & {K("a")}),
+      canon({K("a"), 1} - {1}), canon({K("a"), 1} ^ {K("a")}))
+print("control ops:", canon(set(range(5)).intersection(range(3, 8))), canon(set(range(5)).difference(range(3, 8))),
+      canon(set(range(5)).symmetric_difference(range(3, 8))), canon(frozenset(range(3)) | frozenset(range(5))))
+x = set(range(5)); x.intersection_update(range(3, 8)); y = set(range(5)); y.difference_update(range(3, 8))
+z = set(range(5)); z.symmetric_difference_update(range(3, 8))
+print("control update:", canon(x), canon(y), canon(z))
+print("control merge:", {**dict(a=1), **dict(b=2)}, dict(a=1) | dict(b=2, a=3))
+print('done')
