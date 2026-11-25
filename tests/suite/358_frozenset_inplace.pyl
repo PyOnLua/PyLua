@@ -1,0 +1,27 @@
+# 高危 2：frozenset 不可变（合法 Python，期望输出取自 CPython）
+f = frozenset([1, 2, 3])
+g = frozenset([2, 4])
+orig = f
+a = f; a &= g
+b = f; b -= g
+c = f; c ^= g
+d = f; d |= g
+print(f, f is orig, type(a).__name__, a, type(b).__name__, b, type(c).__name__, c, type(d).__name__, d)
+s = {1, 2, 3}
+alias = s
+s &= g
+print(s, s is alias, type(s).__name__)
+x = {1, 2}
+x |= {5}
+y = {1, 2, 3}
+y -= {2}
+z = {1, 2}
+z ^= {2, 3}
+print(x, y, z)
+dd = {f: 'F'}
+print(f in dd, dd[f], (f & g) in {frozenset([1, 2, 3]): 'k'})
+print(type({1, 2} | g).__name__, type(g | {1, 2}).__name__, type({1, 2} & g).__name__,
+      type({1, 2, 3} - g).__name__, type({1, 2} ^ g).__name__, type(g - {1}).__name__)
+print({1, 2} | g, {1, 2, 3} & g, {1, 2, 3} - g, g - {1}, {1, 2} ^ g)
+print(hash(frozenset()) == hash(frozenset()), len(frozenset([1]) | frozenset([2])))
+print('done')
