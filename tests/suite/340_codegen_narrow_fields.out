@@ -1,0 +1,10 @@
+  File "<big>", line 17002
+            x = x + 1
+    ^
+    SyntaxError: jump offset out of range (function too large)
+(1, 17, 18)
+TypeError f20() missing required keyword-only argument: 'r'
+(1, 99, 19, 20)
+(1, 2, 16, 17, 18, 20)
+ctl compiled
+big: invalid syntax (<big>)

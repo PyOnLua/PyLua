@@ -77,6 +77,16 @@ struct FnState {
     return (uint32_t)code.size() - 1;
   }
   uint32_t here() const { return (uint32_t)code.size(); }
+  // 回填 sBx 编码的跳转（2026-11-25，审核报告"高危 22"）。sBx 是 17 位有符号（-65535..65536），
+  // mk_iAsBx 直接 & 0x1FFFF——超范围静默回绕，条件跳转跳进指令流中间（6.8 万条指令的 if 体
+  // 访问冲突崩溃）。越界记语法错误，编译收尾统一带出；占位指令原样留着（这份产物不会运行）
+  void set_sbx(uint32_t at, Op op, int a, int32_t sbx) {
+    if (sbx < -65535 || sbx > 65536) {
+      if (err && err->msg.empty()) *err = {cur_line, "jump offset out of range (function too large)"};
+      return;
+    }
+    code[at] = mk_iAsBx(op, a, sbx);
+  }
   int reg() {
     if (nregs >= 250) { *err = {cur_line, "too many registers"}; return 249; }
     return nregs++;
@@ -374,7 +384,7 @@ struct Codegen {
           uint32_t jb = fs->emit(mk_iAsBx(OP_JMPT, isn, 0));
           fs->emit(mk_iABC(OP_MOVE, dst, t, 0));
           uint32_t jend = fs->emit(mk_iJ(OP_JMP, 0));
-          fs->code[jb] = mk_iAsBx(OP_JMPT, isn, (int32_t)(fs->here() - jb - 1));
+          fs->set_sbx(jb, OP_JMPT, isn, (int32_t)(fs->here() - jb - 1));
           exp_to(fs, e->b, dst);
           if (err.msg.size()) return 0;
           fs->code[jend] = mk_iJ(OP_JMP, (int32_t)(fs->here() - jend - 1));
@@ -512,12 +522,12 @@ struct Codegen {
           uint32_t j = fs->emit(mk_iAsBx(OP_JMPF, r, 0));
           exp_to(fs, e->b, r);
           if (err.msg.size()) return 0;
-          fs->code[j] = mk_iAsBx(OP_JMPF, r, (int32_t)(fs->here() - j - 1));
+          fs->set_sbx(j, OP_JMPF, r, (int32_t)(fs->here() - j - 1));
         } else {
           uint32_t j = fs->emit(mk_iAsBx(OP_JMPT, r, 0));
           exp_to(fs, e->b, r);
           if (err.msg.size()) return 0;
-          fs->code[j] = mk_iAsBx(OP_JMPT, r, (int32_t)(fs->here() - j - 1));
+          fs->set_sbx(j, OP_JMPT, r, (int32_t)(fs->here() - j - 1));
         }
         fs->nregs = save > r + 1 ? save : r + 1;
         return r;
@@ -548,7 +558,7 @@ struct Codegen {
             fs->emit(mk_iABC(OP_MOVE, dst, t, 0));
             uint32_t j2 = fs->emit(mk_iJ(OP_JMP, 0));
             for (uint32_t fj : false_js)  // 只改偏移，保留原条件寄存器
-              fs->code[fj] = mk_iAsBx(OP_JMPF, i_a(fs->code[fj]), (int32_t)(fs->here() - fj - 1));
+              fs->set_sbx(fj, OP_JMPF, i_a(fs->code[fj]), (int32_t)(fs->here() - fj - 1));
             fs->emit(mk_iABC(OP_LOADFALSE, dst, 0, 0));
             fs->code[j2] = mk_iJ(OP_JMP, (int32_t)(fs->here() - j2 - 1));
           }
@@ -579,7 +589,7 @@ struct Codegen {
         uint32_t jget = fs->emit(mk_iAsBx(OP_JMPF, isn, 0));
         fs->emit(mk_iABC(OP_LOADNIL, dst, 0, 0));
         uint32_t jend = fs->emit(mk_iJ(OP_JMP, 0));
-        fs->code[jget] = mk_iAsBx(OP_JMPF, isn, (int32_t)(fs->here() - jget - 1));
+        fs->set_sbx(jget, OP_JMPF, isn, (int32_t)(fs->here() - jget - 1));
         fs->emit(mk_iABC(OP_GETFIELD, dst, obj, fs->kstr(e->str)));
         fs->code[jend] = mk_iJ(OP_JMP, (int32_t)(fs->here() - jend - 1));
         fs->nregs = dst + 1;
@@ -597,7 +607,7 @@ struct Codegen {
         uint32_t jcall = fs->emit(mk_iAsBx(OP_JMPF, isn, 0));
         fs->emit(mk_iABC(OP_LOADNIL, callee, 0, 0));
         uint32_t jend = fs->emit(mk_iJ(OP_JMP, 0));
-        fs->code[jcall] = mk_iAsBx(OP_JMPF, isn, (int32_t)(fs->here() - jcall - 1));
+        fs->set_sbx(jcall, OP_JMPF, isn, (int32_t)(fs->here() - jcall - 1));
         for (size_t i = 0; i < e->kids.size(); i++) {
           fs->nregs = callee + 2 + (int)i;
           exp_to(fs, e->kids[i], callee + 1 + (int)i);
@@ -626,7 +636,7 @@ struct Codegen {
         uint32_t jget = fs->emit(mk_iAsBx(OP_JMPF, isn, 0));
         fs->emit(mk_iABC(OP_LOADNIL, dst, 0, 0));
         uint32_t jend = fs->emit(mk_iJ(OP_JMP, 0));
-        fs->code[jget] = mk_iAsBx(OP_JMPF, isn, (int32_t)(fs->here() - jget - 1));
+        fs->set_sbx(jget, OP_JMPF, isn, (int32_t)(fs->here() - jget - 1));
         fs->emit(mk_iABC(OP_GETTABLE, dst, obj, key));
         fs->code[jend] = mk_iJ(OP_JMP, (int32_t)(fs->here() - jend - 1));
         fs->nregs = dst + 1;
@@ -733,7 +743,7 @@ struct Codegen {
         exp_to(fs, e->b, dst);
         if (err.msg.size()) return 0;
         uint32_t jend = fs->emit(mk_iJ(OP_JMP, 0));
-        fs->code[jf] = mk_iAsBx(OP_JMPF, c, (int32_t)(fs->here() - jf - 1));
+        fs->set_sbx(jf, OP_JMPF, c, (int32_t)(fs->here() - jf - 1));
         exp_to(fs, e->c, dst);
         if (err.msg.size()) return 0;
         fs->code[jend] = mk_iJ(OP_JMP, (int32_t)(fs->here() - jend - 1));
@@ -792,10 +802,10 @@ struct Codegen {
           fs->emit(mk_iABC(OP_CALL, r, 2, 0));  // r = it.throw(exc)；捕获后继续 → 复用三态
           fs->emit(mk_iJ(OP_JMP, (int32_t)(post - fs->here() - 1)));
           uint32_t hdead = fs->here();
-          fs->code[jdead] = mk_iAsBx(OP_JMPF, v, (int32_t)(hdead - jdead - 1));
+          fs->set_sbx(jdead, OP_JMPF, v, (int32_t)(hdead - jdead - 1));
           fs->emit(mk_iABC(OP_RERAISE, depth, 0, 0));
           fs->tryb.push_back({head, end, handler, (uint8_t)depth, fs->here()});
-          fs->code[jdone] = mk_iAsBx(OP_JMPF, a, (int32_t)(fs->here() - jdone - 1));
+          fs->set_sbx(jdone, OP_JMPF, a, (int32_t)(fs->here() - jdone - 1));
           fs->emit(mk_iABC(OP_MOVE, dst, r, 0));     // yield from 值 = 子生成器 return 值
           fs->nregs = depth + 1;
           return dst;
@@ -982,14 +992,14 @@ struct Codegen {
         uint32_t jcall = fs->emit(mk_iAsBx(OP_JMPF, isn, 0));
         fs->emit(mk_iABC(OP_LOADNIL, callee, 0, 0));
         jend = fs->emit(mk_iJ(OP_JMP, 0));
-        fs->code[jcall] = mk_iAsBx(OP_JMPF, isn, (int32_t)(fs->here() - jcall - 1));
+        fs->set_sbx(jcall, OP_JMPF, isn, (int32_t)(fs->here() - jcall - 1));
       } else {  // 只防 None 接收者：条件 GETFIELD
         int isn = fs->reg();
         fs->emit(mk_iABC(OP_ISNONE, isn, obj, 0));
         uint32_t jcall = fs->emit(mk_iAsBx(OP_JMPF, isn, 0));
         fs->emit(mk_iABC(OP_LOADNIL, callee, 0, 0));
         jend = fs->emit(mk_iJ(OP_JMP, 0));
-        fs->code[jcall] = mk_iAsBx(OP_JMPF, isn, (int32_t)(fs->here() - jcall - 1));
+        fs->set_sbx(jcall, OP_JMPF, isn, (int32_t)(fs->here() - jcall - 1));
         fs->emit(mk_iABC(OP_GETFIELD, callee, obj, fs->kstr(oa->str)));
       }
       // 实参直写（与快路径同构）
@@ -1201,6 +1211,15 @@ struct Codegen {
 
   Proto* finish_proto(FnState* fs, const char* name_c, int npos, Node* vararg, Node* kwarg,
                       std::vector<Str*>& param_names, std::vector<Str*>& kwonly_names) {
+    // 窄字段上界（2026-11-25，审核报告"高危 22"）：原先直接强转截断——子函数 / try 块超过 65535 个
+    // 只标记前 65535 个（多出来的不被 GC 标记，OP_CLOSURE 仍会访问 ⇒ UAF）；参数名表 / 仅关键字
+    // 参数数 / 位置参数数是 8 位，超过 255 同样回绕。检查必须在 gc_alloc 之前：gc_alloc 不清零，
+    // 半建 Proto 留在堆上会被 GC 遍历
+    if (fs->protos.size() > 0xFFFF || fs->tryb.size() > 0xFFFF ||
+        param_names.size() > 255 || kwonly_names.size() > 255 || npos < 0 || npos > 255) {
+      *fs->err = {fs->cur_line, "too many nested functions, try blocks or parameters in one function"};
+      return nullptr;
+    }
     Proto* p = (Proto*)gc_alloc(fs->vm, T_PROTO, sizeof(Proto));
     memset((char*)p + sizeof(GCObject), 0, sizeof(Proto) - sizeof(GCObject));
     p->name = name_c ? pyl_str_c(fs->vm, name_c) : nullptr;
@@ -1262,7 +1281,11 @@ struct Codegen {
     int extra = (vararg ? 1 : 0) + (kwarg ? 1 : 0) + (int)kwonly_names.size();
     int ms = fs->nregs.peak > npos + extra ? fs->nregs.peak : npos + extra + 2;
     if (ms < 4) ms = 4;
-    p->maxstack = (uint8_t)(ms > 250 ? 250 : ms);
+    // 帧大小上限 250（寄存器是 8 位操作数）：原先超了静默夹到 250——形参多时帧顶越过 maxstack，
+    // VM 按被夹小的 frame_top 清窗 / 扩栈，写越帧（2026-11-25，审核报告"致命 20 / 高危 22"）。
+    // 显式寄存器申请由 reg() 在 250 处报错；这里兜住"形参数撑大帧"的那一半
+    if (ms > 250) { *fs->err = {fs->cur_line, "too many registers (frame too large: too many parameters?)"}; return nullptr; }
+    p->maxstack = (uint8_t)ms;
     p->flags = fs->flags;
     return p;
   }
@@ -1431,14 +1454,28 @@ struct Codegen {
       fs->nregs = dl + 1;
     }
     if (!kwonlys.empty()) {  // 仅关键字默认值：list[0]=位掩码(位j=第j个形参有默认)，其后按序为默认值
+      // 上限检查先于移位（2026-11-25，审核报告"高危 22"）：原先先 1u << j 再查 > 31，j ≥ 32 是未定义行为
+      if (kwonlys.size() > 31) { *fs->err = {e->line, "too many keyword-only parameters"}; return 0; }
       uint32_t kwmask = 0;
       for (size_t j = 0; j < kwonlys.size(); j++)
         if (kwonlys[j]->b) kwmask |= (1u << j);
-      if (kwonlys.size() > 31) { *fs->err = {e->line, "too many keyword-only parameters"}; return 0; }
       int dl = fs->reg();
       fs->emit(mk_iABC(OP_NEWLIST, dl, 0, 0));
       int mr = fs->reg();
-      fs->emit(mk_iAsBx(OP_LOADI, mr, (int32_t)kwmask));
+      if (kwmask <= 0xFFFFu) {
+        fs->emit(mk_iAsBx(OP_LOADI, mr, (int32_t)kwmask));
+      } else {
+        // 掩码超出 17 位 sBx（第 17 个及以后的仅关键字形参带默认值时）：原先直接截断——位 17 起
+        // 丢失，后面的形参该有默认值的被判成必填、或反之（2026-11-25，审核报告"高危 22"）。
+        // 拆成低 16 位 + 高位部分左移 16 后按位或
+        int mr2 = fs->reg(), ms = fs->reg(), mt = fs->reg();
+        fs->emit(mk_iAsBx(OP_LOADI, mr, (int32_t)(kwmask & 0xFFFFu)));
+        fs->emit(mk_iAsBx(OP_LOADI, mr2, (int32_t)(kwmask >> 16)));
+        fs->emit(mk_iAsBx(OP_LOADI, ms, 16));
+        fs->emit(mk_iABC(OP_SHL, mt, mr2, ms));
+        fs->emit(mk_iABC(OP_BOR, mr, mr, mt));
+        fs->nregs = mr + 1;
+      }
       fs->emit(mk_iABC(OP_LIST_APPEND, dl, mr, 0));
       for (Node* pa : kwonlys) {
         if (!pa->b) continue;
@@ -1655,7 +1692,7 @@ struct Codegen {
       if (err.msg.size()) return;
       uint32_t j = fs->emit(mk_iAsBx(OP_JMPF, c, 0));
       compr_loops(fs, e, ci + 1, acc);
-      fs->code[j] = mk_iAsBx(OP_JMPF, c, (int32_t)(fs->here() - j - 1));
+      fs->set_sbx(j, OP_JMPF, c, (int32_t)(fs->here() - j - 1));
     }
   }
 
@@ -1870,10 +1907,10 @@ struct Codegen {
     fs->emit(mk_iABC(OP_CALL, r, 2, 0));  // r = it.throw(exc)；其自身异常穿透至外层
     fs->emit(mk_iJ(OP_JMP, (int32_t)(post - fs->here() - 1)));  // 复用三态后处理
     uint32_t hdead = fs->here();
-    fs->code[jdead] = mk_iAsBx(OP_JMPF, v, (int32_t)(hdead - jdead - 1));
+    fs->set_sbx(jdead, OP_JMPF, v, (int32_t)(hdead - jdead - 1));
     fs->emit(mk_iABC(OP_RERAISE, depth, 0, 0));
     fs->tryb.push_back({head, end, handler, (uint8_t)depth, fs->here()});
-    fs->code[jdone] = mk_iAsBx(OP_JMPF, a, (int32_t)(fs->here() - jdone - 1));
+    fs->set_sbx(jdone, OP_JMPF, a, (int32_t)(fs->here() - jdone - 1));
     fs->emit(mk_iABC(OP_MOVE, dst, r, 0));     // await 值 = 子协程 return 值
     fs->nregs = depth + 1;
     return dst;
@@ -1924,7 +1961,7 @@ struct Codegen {
           fs->nregs = base_nregs;
         }
         uint32_t jend = fs->emit(mk_iJ(OP_JMP, 0));
-        fs->code[jf] = mk_iAsBx(OP_JMPF, c, (int32_t)(fs->here() - jf - 1));
+        fs->set_sbx(jf, OP_JMPF, c, (int32_t)(fs->here() - jf - 1));
         if (n->c) {
           if (n->c->kind == NK_Block) {
             for (Node* s : n->c->kids) {
@@ -1953,7 +1990,7 @@ struct Codegen {
           fs->nregs = base_nregs;
         }
         fs->emit(mk_iJ(OP_JMP, (int32_t)(head - fs->here() - 1)));
-        fs->code[jexit] = mk_iAsBx(OP_JMPF, c, (int32_t)(fs->here() - jexit - 1));
+        fs->set_sbx(jexit, OP_JMPF, c, (int32_t)(fs->here() - jexit - 1));
         if (n->c) {  // else：正常耗尽路径
           for (Node* s : n->c->kids) {
             stmt(fs, s);
@@ -2011,7 +2048,7 @@ struct Codegen {
             fs->emit(mk_iABC(OP_CALL, m, 3, 0));
             uint32_t jdone2 = fs->emit(mk_iAsBx(OP_JMPT, m, 0));  // 匹配 → 耗尽
             fs->emit(mk_iABC(OP_RERAISE, adep, 0, 0));
-            fs->code[jdone2] = mk_iAsBx(OP_JMPT, m,
+            fs->set_sbx(jdone2, OP_JMPT, m,
                                         (int32_t)(fs->here() - jdone2 - 1));
             fs->nregs = m + 1;
           }
@@ -2227,7 +2264,7 @@ struct Codegen {
           fs->emit(mk_iABC(OP_CALL, f, 2, 0));
         }
         fs->emit(mk_iABC(OP_RAISE, f, 0, 0));
-        fs->code[jok] = mk_iAsBx(OP_JMPT, c, (int32_t)(fs->here() - jok - 1));
+        fs->set_sbx(jok, OP_JMPT, c, (int32_t)(fs->here() - jok - 1));
         fs->nregs = base_nregs;
         return;
       }
@@ -2403,7 +2440,7 @@ struct Codegen {
           oks.push_back(fs->emit(mk_iJ(OP_JMP, 0)));
           uint32_t next_alt = fs->here();
           for (uint32_t j : local)  // 本备选失败 → 下一备选
-            fs->code[j] = mk_iAsBx((Op)i_op(fs->code[j]), i_a(fs->code[j]),
+            fs->set_sbx(j, (Op)i_op(fs->code[j]), i_a(fs->code[j]),
                                    (int32_t)(next_alt - j - 1));
         }
         gen_pattern(fs, pat->kids.back(), vreg, fails);
@@ -2579,7 +2616,7 @@ struct Codegen {
         exits.push_back(fs->emit(mk_iJ(OP_JMP, 0)));  // 体完 → match 出口（无贯穿）
       uint32_t ftgt = fs->here();
       for (uint32_t j : fails)  // 本 case 全部失败点 → 下一 case
-        fs->code[j] = mk_iAsBx((Op)i_op(fs->code[j]), i_a(fs->code[j]),
+        fs->set_sbx(j, (Op)i_op(fs->code[j]), i_a(fs->code[j]),
                                (int32_t)(ftgt - j - 1));
     }
     uint32_t end = fs->here();
@@ -2651,7 +2688,7 @@ struct Codegen {
         //（顺次执行点），TRUE 跳 +0、FALSE 亦落入体内——任何子句恒"匹配"（首个
         // 子句吞全部异常，__exc_match__ 形同虚设）。改 JMPF：不匹配跳过本子句体
         // 至下一子句测试 / finally 链 / RERAISE
-        fs->code[j_body] = mk_iAsBx(OP_JMPF, (uint8_t)j_reg,
+        fs->set_sbx(j_body, OP_JMPF, (uint8_t)j_reg,
                                     (int32_t)(fs->here() - j_body - 1));
     }
     // 无匹配：finally 后重抛（try/finally 无 except 时同样必须重抛）
@@ -2766,7 +2803,7 @@ struct Codegen {
       }
       uint32_t j_sup = fs->emit(mk_iAsBx(OP_JMPF, f2, 0));
       fs->emit(mk_iABC(OP_LOADTRUE, sup, 0, 0));
-      fs->code[j_sup] = mk_iAsBx(OP_JMPF, f2, (int32_t)(fs->here() - j_sup - 1));
+      fs->set_sbx(j_sup, OP_JMPF, f2, (int32_t)(fs->here() - j_sup - 1));
       fs->nregs = f2 + 1;
     }
     if (fs->nregs < sup + 1) fs->nregs = sup + 1;
@@ -2780,7 +2817,7 @@ struct Codegen {
     fs->finallies.pop_back();
     fs->try_depth--;  // v0.12 TCO
     // 抑制路径汇合点（__exit__ 已按异常调用过，不再走正常 exit）
-    fs->code[j_ok] = mk_iAsBx(OP_JMPT, sup, (int32_t)(fs->here() - j_ok - 1));
+    fs->set_sbx(j_ok, OP_JMPT, sup, (int32_t)(fs->here() - j_ok - 1));
     flush_deferred_breaks(fs);  // 本层 break 落点越过本管理器（外层 exit 已在 break 处内联）
   }
   // ============ 顶层 ============

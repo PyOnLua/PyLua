@@ -1,0 +1,32 @@
+# 高危 22：编译器窄字段无界检查
+# ① 仅关键字默认值位掩码：第 17 个及以后的形参带默认值时，掩码超出 17 位 sBx
+#    （前四行期望输出与 CPython 一致；TypeError 的消息措辞本实现与 CPython 略有出入）
+def f18(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, *, r=18):
+    return (a, q, r)
+print(f18(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17))
+
+def f20(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, *, r, s=19, t=20):
+    return (a, r, s, t)
+try:
+    print(f20(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17))
+except TypeError as ex:
+    print('TypeError', ex)
+print(f20(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, r=99))
+
+# 20 个全带默认值（掩码回绕成全 1，碰巧正确）——保持
+def fa(p1=1, p2=2, p3=3, p4=4, p5=5, p6=6, p7=7, p8=8, p9=9, p10=10, p11=11, p12=12, p13=13,
+       p14=14, p15=15, p16=16, p17=17, p18=18, p19=19, p20=20, *, r=99, s=100):
+    return (p1, p2, p16, p17, p18, p20)
+print(fa())
+
+# ② sBx 跳转偏移越界：条件跳转距离超过 65536 条指令时报语法错误，不再回绕跳进指令流中间
+#   （修复前：访问冲突崩溃）
+def gen(n):
+    return "def big(x):\n    if x:\n" + "".join("        x = x + 1\n" for _ in range(n)) + "    return x\n"
+compile(gen(16000), "<ok>", "exec")
+print("ctl compiled")
+try:
+    compile(gen(17000), "<big>", "exec")
+    print("big compiled (unexpected)")
+except SyntaxError as ex:
+    print("big:", ex)
