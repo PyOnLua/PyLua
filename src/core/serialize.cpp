@@ -561,6 +561,7 @@ Value pyl_ser_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
   uint32_t pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
   if (setjmp(dz_jb)) {
     pyl_gc_pause_land(vm, pause_d0);  // cls() / __setstate__ 回调里被抛弃的 GcPause 一并作废
+    pyl_sb_cleanup(vm, &dz_jb);  // 落点清 StrBuf（见文件头说明同型：本层 recover 下直接执行的原生钩子会登记）
     vm.recover = dz_saved;
     vm.gc.freeze--;
     pyl_throw(vm, vm.err);
