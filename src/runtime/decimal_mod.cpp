@@ -90,42 +90,36 @@ Value dm_operand(VM& vm, uint32_t ab, int na, int pos, bool allow_float) {  // n
             pyl_type_name(vm, v));
 }
 
-// 通用收尾：wrap + 信号检查（产物 pin 过信号窗——构造窗纪律）
+// 通用收尾：wrap + 信号检查（产物过信号窗——信号检查可抛、可重入）
 Value dm_finish(VM& vm, DecCtx* c, mpd_t* r, uint32_t status) {
   Value rv = dec_wrap(vm, r);
-  uint32_t p = gc_pin(vm, rv);
+  PinGuard p(vm, rv);
   dec_signal_check(vm, c, status);
-  gc_unpin(vm, p);
   return rv;
 }
 
-// x[, y[, z]] 操作数 → 精确 mpd（pin 记入局部 pin 数组；调用方统一 unpin）
+// x[, y[, z]] 操作数 → 精确 mpd。操作数的根进调用方的作用域（RootScope& scope）——
+// 出参句柄 pin[3] 与 dm_ops_unpin 退役（2026-11-25 去句柄化轮）：报错/早退路径不再
+// 逐个摘根（已入作用域的槽由异常落点清）。调用方形态：
+//   RootScope scope(vm); OpSlots s = dm_ops(vm, scope, ab, na, n, flag);
 struct OpSlots {
   Value v[3];
-  uint32_t pin[3];
   mpd_t* m[3];
   int n = 0;
 };
-OpSlots dm_ops(VM& vm, uint32_t ab, int na, int count, bool allow_float) {
+OpSlots dm_ops(VM& vm, RootScope& scope, uint32_t ab, int na, int count, bool allow_float) {
   OpSlots s{};
   for (int i = 0; i < count; i++) {
     if (na <= i + 1) break;
     Value ov = dm_operand(vm, ab, na, i + 1, allow_float);
     if (ov == VAL_UNDEF) break;
-    s.v[i] = dec_operand_or_null(vm, ov, &s.pin[i]);
-    if (s.v[i] == VAL_UNDEF) {
-      for (int k = 0; k < i; k++)
-        if (s.pin[k]) gc_unpin(vm, s.pin[k]);
+    s.v[i] = scope.keep(dec_operand_or_null(vm, ov));
+    if (s.v[i] == VAL_UNDEF)
       pyl_error(vm, EXC_TYPE, "cannot convert operand to decimal");
-    }
     s.m[i] = dec_ptr(s.v[i]);
     s.n++;
   }
   return s;
-}
-void dm_ops_unpin(VM& vm, const OpSlots& s) {  // notneedpin
-  for (int i = 0; i < s.n; i++)
-    if (s.pin[i]) gc_unpin(vm, s.pin[i]);
 }
 
 // ---------------- SHAPE A：一元 + 可选 ctx ----------------
@@ -164,7 +158,8 @@ DM_UNARY(apply,    mpd_qplus(r, dec_ptr(self), &mc, &st))  // 旧名别名
 #define DM_BIN(NAME, MPCALL)                                                   \
   static Value dm_##NAME(VM& vm, uint32_t ab, int na, Dict* kw) {              \
     Value self = dm_self(vm, ab);                                              \
-    OpSlots s = dm_ops(vm, ab, na, 1, false);                                  \
+    RootScope scope(vm); /* 操作数的根进作用域 */                                       \
+    OpSlots s = dm_ops(vm, scope, ab, na, 1, false);                           \
     if (s.n < 1) pyl_error(vm, EXC_TYPE, "missing required argument");         \
     DecCtx* c = opt_ctx(vm, ab, na, kw, s.n + 1);                              \
     mpd_context_t mc = dec_mpdctx(c);                                          \
@@ -172,7 +167,6 @@ DM_UNARY(apply,    mpd_qplus(r, dec_ptr(self), &mc, &st))  // 旧名别名
     mpd_t* r = dec_mpd_new_checked(vm);                                        \
     uint32_t st = 0;                                                           \
     MPCALL;                                                                    \
-    dm_ops_unpin(vm, s);                                                       \
     return dm_finish(vm, c, r, st);                                            \
   }
 
@@ -192,12 +186,12 @@ DM_BIN(scaleb,       mpd_qscaleb(r, dec_ptr(self), s.m[0], &mc, &st))
 // copy_sign（无 ctx 参——信号不产生）
 static Value dm_copy_sign(VM& vm, uint32_t ab, int na, Dict*) {
   Value self = dm_self(vm, ab);
-  OpSlots s = dm_ops(vm, ab, na, 1, false);
+  RootScope scope(vm);  // 操作数的根进作用域
+  OpSlots s = dm_ops(vm, scope, ab, na, 1, false);
   mpd_t* r = dec_mpd_new_checked(vm);
   uint32_t st = 0;
   mpd_qcopy(r, dec_ptr(self), &st);
   mpd_set_sign(r, mpd_sign(s.m[0]));
-  dm_ops_unpin(vm, s);
   return dm_finish(vm, nullptr, r, 0);
 }
 
@@ -208,14 +202,14 @@ DM_UNARY(logical_invert, mpd_qinvert(r, dec_ptr(self), &mc, &st))
 // signals on NaN（InvalidOperation）——用 qcompare_signal）
 static Value dm_compare(VM& vm, uint32_t ab, int na, Dict* kw) {
   Value self = dm_self(vm, ab);
-  OpSlots s = dm_ops(vm, ab, na, 1, true);  // float 允许（比较精确）
+  RootScope scope(vm);  // 操作数的根进作用域
+  OpSlots s = dm_ops(vm, scope, ab, na, 1, true);  // float 允许（比较精确）
   DecCtx* c = opt_ctx(vm, ab, na, kw, s.n + 1);
   mpd_context_t mc = dec_mpdctx(c);
   uint32_t st = 0;
   int cr = mpd_qcmp(dec_ptr(self), s.m[0], &st);
   if (mpd_isnan(dec_ptr(self)) || mpd_isnan(s.m[0]))
     st |= MPD_Invalid_operation;  // ordered-compare 信号语义（默认陷阱→raise）
-  dm_ops_unpin(vm, s);
   dec_signal_check(vm, c, st);
   return pyl_int(vm, cr);
 }
@@ -223,14 +217,14 @@ static Value dm_compare(VM& vm, uint32_t ab, int na, Dict* kw) {
 // compare_total / compare_total_mag（→ int；NaN 全序、无信号）
 static Value dm_compare_total_impl(VM& vm, uint32_t ab, int na, bool mag) {
   Value self = dm_self(vm, ab);
-  OpSlots s = dm_ops(vm, ab, na, 1, false);
+  RootScope scope(vm);  // 操作数的根进作用域
+  OpSlots s = dm_ops(vm, scope, ab, na, 1, false);
   mpd_t* res = dec_mpd_new_checked(vm);
   if (mag) mpd_compare_total_mag(res, dec_ptr(self), s.m[0]);
   else mpd_compare_total(res, dec_ptr(self), s.m[0]);
   uint32_t st2 = 0;
   mpd_ssize_t cr = mpd_qget_ssize(res, &st2);
   mpd_del(res);
-  dm_ops_unpin(vm, s);
   return pyl_int(vm, (int64_t)cr);
 }
 static Value dm_compare_total(VM& vm, uint32_t ab, int na, Dict*) {
@@ -243,7 +237,8 @@ static Value dm_compare_total_mag(VM& vm, uint32_t ab, int na, Dict*) {
 // compare_signal（→ int；NaN 恒信号）
 static Value dm_compare_signal(VM& vm, uint32_t ab, int na, Dict* kw) {
   Value self = dm_self(vm, ab);
-  OpSlots s = dm_ops(vm, ab, na, 1, true);
+  RootScope scope(vm);  // 操作数的根进作用域
+  OpSlots s = dm_ops(vm, scope, ab, na, 1, true);
   DecCtx* c = opt_ctx(vm, ab, na, kw, s.n + 1);
   mpd_context_t mc = dec_mpdctx(c);
   mpd_t* rr = dec_mpd_new_checked(vm);
@@ -255,7 +250,6 @@ static Value dm_compare_signal(VM& vm, uint32_t ab, int na, Dict* kw) {
     cr = mpd_qget_ssize(rr, &s2);  // -1/0/1（decimal 编码读回）
   }
   mpd_del(rr);
-  dm_ops_unpin(vm, s);
   dec_signal_check(vm, c, st);
   return pyl_int(vm, (int64_t)cr);
 }
@@ -395,7 +389,8 @@ static Value dm_to_eng_string(VM& vm, uint32_t ab, int na, Dict* kw) {
 //（CPython _decimal 同型）
 static Value dm_quantize(VM& vm, uint32_t ab, int na, Dict* kw) {
   Value self = dm_self(vm, ab);
-  OpSlots s = dm_ops(vm, ab, na, 1, false);
+  RootScope scope(vm);  // 操作数的根进作用域
+  OpSlots s = dm_ops(vm, scope, ab, na, 1, false);
   if (s.n < 1) pyl_error(vm, EXC_TYPE, "missing required argument");
   DecCtx* c = nullptr;
   int rounding = -1;
@@ -410,7 +405,6 @@ static Value dm_quantize(VM& vm, uint32_t ab, int na, Dict* kw) {
   mpd_t* r = dec_mpd_new_checked(vm);
   uint32_t st = 0;
   mpd_qquantize(r, dec_ptr(self), s.m[0], &mc, &st);
-  dm_ops_unpin(vm, s);
   return dm_finish(vm, c, r, st);
 }
 
@@ -461,7 +455,8 @@ static Value dm_to_integral(VM& vm, uint32_t ab, int na, Dict* kw) {
 // fma(other, third[, context])
 static Value dm_fma(VM& vm, uint32_t ab, int na, Dict* kw) {
   Value self = dm_self(vm, ab);
-  OpSlots s = dm_ops(vm, ab, na, 2, false);
+  RootScope scope(vm);  // 操作数的根进作用域
+  OpSlots s = dm_ops(vm, scope, ab, na, 2, false);
   if (s.n < 2)
     pyl_error(vm, EXC_TYPE, "fma() takes at least 2 arguments");
   DecCtx* c = opt_ctx(vm, ab, na, kw, 3);
@@ -469,7 +464,6 @@ static Value dm_fma(VM& vm, uint32_t ab, int na, Dict* kw) {
   mpd_t* r = dec_mpd_new_checked(vm);
   uint32_t st = 0;
   mpd_qfma(r, dec_ptr(self), s.m[0], s.m[1], &mc, &st);
-  dm_ops_unpin(vm, s);
   return dm_finish(vm, c, r, st);
 }
 
@@ -487,9 +481,8 @@ static Value dm_from_float(VM& vm, uint32_t ab, int na, Dict*) {
   if (na != 1 || !v_is_double(dm_arg(vm, ab, 0)))
     pyl_error(vm, EXC_TYPE, "from_float() takes one float argument");
   Value r = dec_from_double_exact(vm, v_dbl(dm_arg(vm, ab, 0)));
-  uint32_t p = gc_pin(vm, r);
+  PinGuard p(vm, r);
   dec_signal_check(vm, nullptr, kSigBits[DEC_S_FLOATOP]);
-  gc_unpin(vm, p);
   return r;
 }
 
@@ -575,7 +568,7 @@ Value dec_ctx_construct(VM& vm, uint32_t ab, int na, Dict* kw) {
     }
   }
   Value cv = dec_ctx_new_value(vm);  // 默认 preset + 全键 flags/traps
-  uint32_t pc = gc_pin(vm, cv);
+  PinGuard pc(vm, cv);
   DecCtx* c = dec_as_ctx(cv);
   auto intval = [&](int i, int64_t* out) -> bool {
     if (vals[i] == VAL_UNDEF || v_is_none(vals[i])) return false;
@@ -608,14 +601,12 @@ Value dec_ctx_construct(VM& vm, uint32_t ab, int na, Dict* kw) {
     Dict* dst = fi == 6 ? c->flags : c->traps;
     if (!dst) continue;
     Dict* src = (Dict*)v_ptr(fv);
-    uint32_t ps = gc_pin(vm, fv);
+    PinGuard ps(vm, fv);
     for (uint32_t e = 0; e < src->esize; e++) {
       if (src->entries[e].k == VAL_UNDEF) continue;
       dict_set(vm, dst, src->entries[e].k, src->entries[e].v == VAL_TRUE ? VAL_TRUE : VAL_FALSE);
     }
-    gc_unpin(vm, ps);
   }
-  gc_unpin(vm, pc);
   return cv;
 }
 
@@ -652,27 +643,27 @@ Value cm_self(VM& vm, uint32_t ab) { return vm.co->stack[ab]; }  // notneedpin
 #define CM_OP1(NAME, MPCALL)                                        \
   static Value cm_##NAME(VM& vm, uint32_t ab, int na, Dict*) {      \
     DecCtx* c = dec_as_ctx(cm_self(vm, ab));                        \
-    OpSlots s = dm_ops(vm, ab, na, 1, false);                       \
+    RootScope scope(vm); /* 操作数的根进作用域 */                            \
+    OpSlots s = dm_ops(vm, scope, ab, na, 1, false);                \
     if (s.n < 1) pyl_error(vm, EXC_TYPE, "missing required argument"); \
     mpd_context_t mc = dec_mpdctx(c);                               \
     (void)mc;                                                       \
     mpd_t* r = dec_mpd_new_checked(vm);                             \
     uint32_t st = 0;                                                \
     MPCALL;                                                         \
-    dm_ops_unpin(vm, s);                                            \
     return dm_finish(vm, c, r, st);                                 \
   }
 #define CM_OP2(NAME, MPCALL)                                        \
   static Value cm_##NAME(VM& vm, uint32_t ab, int na, Dict*) {      \
     DecCtx* c = dec_as_ctx(cm_self(vm, ab));                        \
-    OpSlots s = dm_ops(vm, ab, na, 2, false);                       \
+    RootScope scope(vm); /* 操作数的根进作用域 */                            \
+    OpSlots s = dm_ops(vm, scope, ab, na, 2, false);                \
     if (s.n < 2) pyl_error(vm, EXC_TYPE, "missing required argument"); \
     mpd_context_t mc = dec_mpdctx(c);                               \
     (void)mc;                                                       \
     mpd_t* r = dec_mpd_new_checked(vm);                             \
     uint32_t st = 0;                                                \
     MPCALL;                                                         \
-    dm_ops_unpin(vm, s);                                            \
     return dm_finish(vm, c, r, st);                                 \
   }
 
@@ -713,7 +704,8 @@ CM_OP2(c_logical_xor, mpd_qxor(r, s.m[0], s.m[1], &mc, &st))
 
 static Value cm_power(VM& vm, uint32_t ab, int na, Dict*) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
-  OpSlots s = dm_ops(vm, ab, na, 3, false);
+  RootScope scope(vm);  // 操作数的根进作用域
+  OpSlots s = dm_ops(vm, scope, ab, na, 3, false);
   if (s.n < 2) pyl_error(vm, EXC_TYPE, "power() takes at least 2 arguments");
   mpd_context_t mc = dec_mpdctx(c);
   mpd_t* r = dec_mpd_new_checked(vm);
@@ -727,57 +719,53 @@ static Value cm_power(VM& vm, uint32_t ab, int na, Dict*) {
   } else {
     mpd_qpow(r, s.m[0], s.m[1], &mc, &st);
   }
-  dm_ops_unpin(vm, s);
   return dm_finish(vm, c, r, st);
 }
 
 static Value cm_fma(VM& vm, uint32_t ab, int na, Dict*) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
-  OpSlots s = dm_ops(vm, ab, na, 3, false);
+  RootScope scope(vm);  // 操作数的根进作用域
+  OpSlots s = dm_ops(vm, scope, ab, na, 3, false);
   if (s.n < 3) pyl_error(vm, EXC_TYPE, "fma() takes 3 arguments");
   mpd_context_t mc = dec_mpdctx(c);
   mpd_t* r = dec_mpd_new_checked(vm);
   uint32_t st = 0;
   mpd_qfma(r, s.m[0], s.m[1], s.m[2], &mc, &st);
-  dm_ops_unpin(vm, s);
   return dm_finish(vm, c, r, st);
 }
 
 static Value cm_divmod(VM& vm, uint32_t ab, int na, Dict*) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
-  OpSlots s = dm_ops(vm, ab, na, 2, false);
+  RootScope scope(vm);  // 操作数的根进作用域
+  OpSlots s = dm_ops(vm, scope, ab, na, 2, false);
   mpd_context_t mc = dec_mpdctx(c);
   mpd_t* q = dec_mpd_new_checked(vm);
   mpd_t* r = dec_mpd_new_checked(vm);
   uint32_t st = 0;
   mpd_qdivmod(q, r, s.m[0], s.m[1], &mc, &st);  // IBM spec 截断语义（同 dec_arith 注）
-  dm_ops_unpin(vm, s);
   Value qv = dec_wrap(vm, q);
-  uint32_t pq = gc_pin(vm, qv);
+  scope.keep(qv);
   Value rv = dec_wrap(vm, r);
-  uint32_t pr = gc_pin(vm, rv);
+  scope.keep(rv);
   dec_signal_check(vm, c, st);
   Value iv2[2] = {qv, rv};
   Tuple* t = pyl_new_tuple(vm, iv2, 2);
-  gc_unpin(vm, pr);
-  gc_unpin(vm, pq);
   return v_ptrv(t);
 }
 
 // ceil/floor（→ int：to_integral 后取整值）
 static Value cm_ceilfloor(VM& vm, uint32_t ab, int na, bool ceil) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
-  OpSlots s = dm_ops(vm, ab, na, 1, false);
+  RootScope scope(vm);  // 操作数的根进作用域
+  OpSlots s = dm_ops(vm, scope, ab, na, 1, false);
   mpd_context_t mc = dec_mpdctx(c);
   mc.round = ceil ? MPD_ROUND_CEILING : MPD_ROUND_FLOOR;
   mpd_t* r = dec_mpd_new_checked(vm);
   uint32_t st = 0;
   mpd_qround_to_int(r, s.m[0], &mc, &st);
-  dm_ops_unpin(vm, s);
   Value rv = dm_finish(vm, c, r, st);
-  uint32_t p = gc_pin(vm, rv);
+  PinGuard p(vm, rv);
   Value iv = dec_to_int(vm, (Decimal*)v_ptr(rv));
-  gc_unpin(vm, p);
   return iv;
 }
 static Value cm_ceil(VM& vm, uint32_t ab, int na, Dict*) { return cm_ceilfloor(vm, ab, na, true); }
@@ -787,7 +775,7 @@ static Value cm_copy(VM& vm, uint32_t ab, int, Dict*) {
   DecCtx* src = dec_as_ctx(cm_self(vm, ab));
   Value cv = dec_ctx_new_value(vm);
   DecCtx* c = dec_as_ctx(cv);
-  uint32_t pc = gc_pin(vm, cv);
+  PinGuard pc(vm, cv);
   c->prec = src->prec; c->emax = src->emax; c->emin = src->emin;
   c->round = src->round; c->clamp = src->clamp; c->capitals = src->capitals;
   // flags/traps 拷入（键序保持）
@@ -801,7 +789,6 @@ static Value cm_copy(VM& vm, uint32_t ab, int, Dict*) {
                from->entries[e].v == VAL_TRUE ? VAL_TRUE : VAL_FALSE);
     }
   }
-  gc_unpin(vm, pc);
   return cv;
 }
 
@@ -865,29 +852,29 @@ static Value cm_Etop(VM& vm, uint32_t ab, int, Dict*) {  // notneedpin
 static Value cm_same_quantum(VM& vm, uint32_t ab, int na, Dict*) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   (void)c;
-  OpSlots s = dm_ops(vm, ab, na, 2, false);
+  RootScope scope(vm);  // 操作数的根进作用域
+  OpSlots s = dm_ops(vm, scope, ab, na, 2, false);
   if (s.n < 2) pyl_error(vm, EXC_TYPE, "missing required argument");
   bool r = mpd_same_quantum(s.m[0], s.m[1]);
-  dm_ops_unpin(vm, s);
   return r ? VAL_TRUE : VAL_FALSE;
 }
 
 // d.same_quantum(other)（CPython Decimal 方法）
 static Value dm_same_quantum(VM& vm, uint32_t ab, int na, Dict*) {
   Value self = dm_self(vm, ab);
-  OpSlots s = dm_ops(vm, ab, na, 1, false);
+  RootScope scope(vm);  // 操作数的根进作用域
+  OpSlots s = dm_ops(vm, scope, ab, na, 1, false);
   if (s.n < 1) pyl_error(vm, EXC_TYPE, "missing required argument");
   bool r = mpd_same_quantum(dec_ptr(self), s.m[0]);
-  dm_ops_unpin(vm, s);
   return r ? VAL_TRUE : VAL_FALSE;
 }
 
 // to_sci_string/to_eng_string（capitals 随 ctx）
 static Value cm_to_sci_string(VM& vm, uint32_t ab, int na, Dict*) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
-  OpSlots s = dm_ops(vm, ab, na, 1, false);
+  RootScope scope(vm);  // 操作数的根进作用域
+  OpSlots s = dm_ops(vm, scope, ab, na, 1, false);
   char* str = mpd_to_sci(s.m[0], c->capitals);
-  dm_ops_unpin(vm, s);
   if (!str) pyl_error(vm, EXC_MEMORY, "decimal: out of memory");
   std::string r(str);
   mpd_free(str);
@@ -895,9 +882,9 @@ static Value cm_to_sci_string(VM& vm, uint32_t ab, int na, Dict*) {
 }
 static Value cm_to_eng_string(VM& vm, uint32_t ab, int na, Dict*) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
-  OpSlots s = dm_ops(vm, ab, na, 1, false);
+  RootScope scope(vm);  // 操作数的根进作用域
+  OpSlots s = dm_ops(vm, scope, ab, na, 1, false);
   char* str = mpd_to_eng(s.m[0], c->capitals);
-  dm_ops_unpin(vm, s);
   if (!str) pyl_error(vm, EXC_MEMORY, "decimal: out of memory");
   std::string r(str);
   mpd_free(str);
@@ -906,10 +893,10 @@ static Value cm_to_eng_string(VM& vm, uint32_t ab, int na, Dict*) {
 
 static Value cm_number_class(VM& vm, uint32_t ab, int na, Dict*) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
-  OpSlots s = dm_ops(vm, ab, na, 1, false);
+  RootScope scope(vm);  // 操作数的根进作用域
+  OpSlots s = dm_ops(vm, scope, ab, na, 1, false);
   mpd_context_t mc = dec_mpdctx(c);
   const char* r = mpd_class(s.m[0], &mc);
-  dm_ops_unpin(vm, s);
   return v_ptrv(pyl_str_c(vm, r));
 }
 
@@ -955,7 +942,7 @@ static Value mf_copy_context(VM& vm, uint32_t ab, int na, Dict*) {
   DecCtx* src = dec_as_ctx(dm_arg(vm, ab, 0));
   Value cv = dec_ctx_new_value(vm);
   DecCtx* c = dec_as_ctx(cv);
-  uint32_t pc = gc_pin(vm, cv);
+  PinGuard pc(vm, cv);
   c->prec = src->prec; c->emax = src->emax; c->emin = src->emin;
   c->round = src->round; c->clamp = src->clamp; c->capitals = src->capitals;
   for (int fi = 0; fi < 2; fi++) {
@@ -968,7 +955,6 @@ static Value mf_copy_context(VM& vm, uint32_t ab, int na, Dict*) {
                from->entries[e].v == VAL_TRUE ? VAL_TRUE : VAL_FALSE);
     }
   }
-  gc_unpin(vm, pc);
   return cv;
 }
 

@@ -1030,14 +1030,13 @@ static ReMatch* as_match(VM& vm, Value v) {  // notneedpin
 // pattern 为 str/bytes 时现场编译的 fresh Regex 仅存 C++ 局部（Value 即弃）——
 // findall/split 的迭代循环（__next__/匹配回调可重入）、make_match、sub 回调链都跑
 // 用户代码（GC 点），被回收即 gc_free_regex delete prog → re_iter_all 捕获的 prog
-// 悬垂。*pin_out 非零时调用方用毕须 gc_unpin；已编译对象实参本经栈根保活（pin_out=0）。
-static Regex* re_arg_pattern(VM& vm, Value v, uint32_t flags, uint32_t* pin_out) {
-  if (v_is_ptr(v) && v_ptr(v)->tt == T_REGEX) { *pin_out = 0; return (Regex*)v_ptr(v); }
-  if ((v_is_ptr(v) && v_ptr(v)->tt == T_STR) || v_is_byteslike(v)) {  // v0.11
-    Value r = re_compile_wrapped(vm, v, flags);
-    *pin_out = gc_pin(vm, r);
-    return (Regex*)v_ptr(r);
-  }
+// 悬垂。返回 Regex 的 Value（已编译对象原样返回）——调用方一律放进作用域根
+//（RootScope::keep）后再取指针；原"出参句柄 pin_out（0=未钉）"与各调用方的逐出口
+// 摘根退役（2026-11-25 去句柄化轮）
+static Value re_arg_pattern(VM& vm, Value v, uint32_t flags) {
+  if (v_is_ptr(v) && v_ptr(v)->tt == T_REGEX) return v;
+  if ((v_is_ptr(v) && v_ptr(v)->tt == T_STR) || v_is_byteslike(v))  // v0.11
+    return re_compile_wrapped(vm, v, flags);
   pyl_error(vm, EXC_TYPE, "re pattern must be str, bytes or compiled pattern");
 }
 static uint32_t opt_flags(VM& vm, uint32_t args_base, int nargs, int idx) {  // notneedpin
@@ -1054,38 +1053,32 @@ static Value rn_compile(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return re_compile_wrapped(vm, ARG(0), opt_flags(vm, args_base, nargs, 1));
 }
 static Value rn_match(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  uint32_t pin_re;
-  Regex* re = re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, 2), &pin_re);
+  RootScope s(vm);
+  Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, 2))));
   subj_check_mix(vm, re, ARG(1));
-  Value r = re_do_match(vm, re, ARG(1), 0);
-  if (pin_re) gc_unpin(vm, pin_re);
-  return r;
+  return re_do_match(vm, re, ARG(1), 0);
 }
 static Value rn_search(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  uint32_t pin_re;
-  Regex* re = re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, 2), &pin_re);
+  RootScope s(vm);
+  Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, 2))));
   subj_check_mix(vm, re, ARG(1));
-  Value r = re_do_match(vm, re, ARG(1), 1);
-  if (pin_re) gc_unpin(vm, pin_re);
-  return r;
+  return re_do_match(vm, re, ARG(1), 1);
 }
 static Value rn_fullmatch(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  uint32_t pin_re;
-  Regex* re = re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, 2), &pin_re);
+  RootScope s(vm);
+  Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, 2))));
   subj_check_mix(vm, re, ARG(1));
-  Value r = re_do_match(vm, re, ARG(1), 2);
-  if (pin_re) gc_unpin(vm, pin_re);
-  return r;
+  return re_do_match(vm, re, ARG(1), 2);
 }
 static Value rn_findall(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  uint32_t pin_re;
-  Regex* re = re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, 2), &pin_re);
+  RootScope s(vm);  // re / out / 临时项槽统一由作用域回收（原三句柄退役，2026-11-25）
+  Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, 2))));
   subj_check_mix(vm, re, ARG(1));
   Value subj = ARG(1);
   SubjV sv = subj_view(vm, subj, "subject");
   List* out = pyl_new_list(vm);
-  uint32_t pin_out = gc_pin(vm, v_ptrv(out));
-  uint32_t pin_it = gc_pin(vm, VAL_NONE);
+  s.keep(v_ptrv(out));
+  RootScope::Slot pin_it = s.slot(VAL_NONE);
   re_iter_all(vm, re, sv, [&](const int32_t* caps, uint32_t ng) {
     Value item;
     if (ng == 0) {
@@ -1095,48 +1088,42 @@ static Value rn_findall(VM& vm, uint32_t args_base, int nargs, Dict*) {
       item = a < 0 ? subj_empty(vm, sv.is_b) : subj_slice(vm, subj, a, b);
     } else {
       List* t = pyl_new_list(vm);
-      vm.co->stack[pin_it] = v_ptrv(t);
+      s.set(pin_it, v_ptrv(t));
       for (uint32_t g = 1; g <= ng; g++) {
         int32_t a = caps[2 * g];
         Value gs = a < 0 ? subj_empty(vm, sv.is_b)
                          : subj_slice(vm, subj, a, caps[2 * g + 1]);
         list_push(vm, t, gs);
-        vm.co->stack[pin_it] = v_ptrv(t);
+        s.set(pin_it, v_ptrv(t));
       }
       item = v_ptrv(pyl_new_tuple(vm, t->items, t->size));
     }
-    vm.co->stack[pin_it] = item;  // push 前临时根
+    s.set(pin_it, item);  // push 前临时根
     list_push(vm, out, item);
   });
-  gc_unpin(vm, pin_it);
-  gc_unpin(vm, pin_out);
-  if (pin_re) gc_unpin(vm, pin_re);
   return v_ptrv(out);
 }
 static Value rn_finditer(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  uint32_t pin_re;
-  Regex* re = re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, 2), &pin_re);
+  RootScope s(vm);  // re / out / Match 槽统一由作用域回收
+  Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, 2))));
   subj_check_mix(vm, re, ARG(1));
   Value subj = ARG(1);
   SubjV sv = subj_view(vm, subj, "subject");
   List* out = pyl_new_list(vm);
-  uint32_t pin_out = gc_pin(vm, v_ptrv(out));
-  uint32_t pin_m = gc_pin(vm, VAL_NONE);
+  s.keep(v_ptrv(out));
+  RootScope::Slot pin_m = s.slot(VAL_NONE);
   re_iter_all(vm, re, sv, [&](const int32_t* caps, uint32_t) {
     Value m = make_match(vm, re, subj, caps);
-    vm.co->stack[pin_m] = m;
+    s.set(pin_m, m);
     list_push(vm, out, m);
   });
-  gc_unpin(vm, pin_m);
-  gc_unpin(vm, pin_out);
-  if (pin_re) gc_unpin(vm, pin_re);
   return v_ptrv(out);
 }
 // sub(pattern, repl, string, count=0)：repl 为 str|bytes（\0..\9 \\）或 callable(Match)
 // v0.11：bytes pattern → repl/结果均 bytes（与 subject 同型；StrBuf 按字节累积天然通用）
 static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  uint32_t pin_re;
-  Regex* re = re_arg_pattern(vm, ARG(0), 0, &pin_re);
+  RootScope s(vm);  // re / subj / Match 槽统一由作用域回收
+  Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), 0)));
   Value repl = ARG(1);
   bool fn_repl = !((v_is_ptr(repl) && v_ptr(repl)->tt == T_STR) || v_is_byteslike(repl));
   subj_check_mix(vm, re, ARG(2));
@@ -1148,15 +1135,15 @@ static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs >= 4 && !v_as_int64(vm, ARG(3), &count)) count = 0;
   StrBuf sb;
   sb.init();
-  pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
+  SbGuard sbg(vm, sb);  // put 的 OOM/用户异常窗——longjmp 出口兜底；多路径出口自动摘登记
   uint32_t last = 0, done = 0;
-  uint32_t pin_s = gc_pin(vm, subj);
-  uint32_t pin_m = gc_pin(vm, VAL_NONE);
+  s.keep(subj);
+  RootScope::Slot pin_m = s.slot(VAL_NONE);
   re_iter_all(vm, re, sv, [&](const int32_t* caps, uint32_t ng) {
     if (count > 0 && done >= (uint32_t)count) return;
     sb.put(vm, sv.p + last, (uint32_t)caps[0] - last);
     Value m = make_match(vm, re, subj, caps);
-    vm.co->stack[pin_m] = m;
+    s.set(pin_m, m);
     if (fn_repl) {
       Value r = pyl_call(vm, repl, &m, 1);
       SubjV rs = subj_view(vm, r, "repl callback result");  // str|bytes 均拼
@@ -1182,55 +1169,45 @@ static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict*) {
     last = caps[1] >= caps[0] ? (uint32_t)caps[1] : (uint32_t)caps[0];
   });
   if (sv.n > last) sb.put(vm, sv.p + last, sv.n - last);
-  gc_unpin(vm, pin_m);
-  gc_unpin(vm, pin_s);
   if (sv.is_b) {  // bytes 模式：缓冲直转 bytes
     Bytes* b = pyl_new_bytes(vm, sb.p, sb.len);
     sb.free_buf(vm);
-    pyl_sb_unregister(vm, &sb);  // bytes 分支提前 return——先摘登记防死栈帧滞留活动链
-    if (pin_re) gc_unpin(vm, pin_re);
     return v_ptrv(b);
   }
-  Value _sb_r = v_ptrv(sb.finish(vm, false));
-  pyl_sb_unregister(vm, &sb);
-  if (pin_re) gc_unpin(vm, pin_re);
-  return _sb_r;
+  return v_ptrv(sb.finish(vm, false));
 }
 static Value rn_split(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  uint32_t pin_re;
-  Regex* re = re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, 2), &pin_re);
+  RootScope s(vm);  // re / out / 临时项槽统一由作用域回收
+  Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, 2))));
   subj_check_mix(vm, re, ARG(1));
   Value subj = ARG(1);
   SubjV sv = subj_view(vm, subj, "subject");
   int64_t maxsplit = 0;
   if (nargs >= 4 && !v_as_int64(vm, ARG(3), &maxsplit)) maxsplit = 0;
   List* out = pyl_new_list(vm);
-  uint32_t pin_out = gc_pin(vm, v_ptrv(out));
-  uint32_t pin_it = gc_pin(vm, VAL_NONE);
+  s.keep(v_ptrv(out));
+  RootScope::Slot pin_it = s.slot(VAL_NONE);
   uint32_t last = 0, nsplits = 0;
   bool stop = false;
   re_iter_all(vm, re, sv, [&](const int32_t* caps, uint32_t ng) {
     if (stop) return;
     if (maxsplit > 0 && nsplits >= (uint32_t)maxsplit) { stop = true; return; }
     Value piece = subj_slice(vm, subj, (int32_t)last, caps[0]);
-    vm.co->stack[pin_it] = piece;
+    s.set(pin_it, piece);
     list_push(vm, out, piece);
     for (uint32_t g = 1; g <= ng; g++) {
       int32_t a = caps[2 * g];
       Value gp = a < 0 ? subj_empty(vm, sv.is_b)
                        : subj_slice(vm, subj, a, caps[2 * g + 1]);
-      vm.co->stack[pin_it] = gp;
+      s.set(pin_it, gp);
       list_push(vm, out, gp);
     }
     nsplits++;
     last = caps[1] >= caps[0] ? (uint32_t)caps[1] : (uint32_t)caps[0];
   });
   Value tail = subj_slice(vm, subj, (int32_t)last, (int32_t)sv.n);
-  vm.co->stack[pin_it] = tail;
+  s.set(pin_it, tail);
   list_push(vm, out, tail);
-  gc_unpin(vm, pin_it);
-  gc_unpin(vm, pin_out);
-  if (pin_re) gc_unpin(vm, pin_re);
   return v_ptrv(out);
 }
 static Value rn_escape(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
@@ -1446,18 +1423,12 @@ void rt_register_re(VM& vm) {
     Value cc;
     if (dict_get_str(vm, vm.builtins, pyl_str_c(vm, "__create_class__"), &cc) &&
         vm.exc_types[EXC_EXCEPTION]) {
-      // 参数位构造窗（2026-11-23）：嵌套构造先求值产物无根——先建先钉
-      Value ename = v_ptrv(pyl_str_c(vm, "error"));
-      uint32_t pn = gc_pin(vm, ename);
-      Value bt = v_ptrv(pyl_new_tuple(vm, (Value[]){v_ptrv(vm.exc_types[EXC_EXCEPTION])}, 1));
-      uint32_t pb = gc_pin(vm, bt);
-      Value dv = v_ptrv(pyl_new_dict(vm));
-      uint32_t pd = gc_pin(vm, dv);
-      Value args[3] = {ename, bt, dv};
+      // 传不钉（2026-11-25）：三个实参到 pyl_call 入口复制入栈之间只有分配——不是
+      // GC 点，无需挂根（原"参数位构造窗"的三个 pin 退役；zlib_mod 同型已清）
+      Value args[3] = {v_ptrv(pyl_str_c(vm, "error")),
+                       v_ptrv(pyl_new_tuple(vm, (Value[]){v_ptrv(vm.exc_types[EXC_EXCEPTION])}, 1)),
+                       v_ptrv(pyl_new_dict(vm))};
       Value cls = pyl_call(vm, cc, args, 3);
-      gc_unpin(vm, pd);
-      gc_unpin(vm, pb);
-      gc_unpin(vm, pn);
       dict_set_str(vm, m->globals, pyl_str_c(vm, "error"), cls);
     }
   }

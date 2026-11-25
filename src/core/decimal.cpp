@@ -100,9 +100,8 @@ void dec_signal_check(VM& vm, DecCtx* c, uint32_t status) {
     if (cls == VAL_UNDEF) continue;  // 未注册（bootstrap 期/私有 __decimal 边界）
     if (!c) c = dec_ctx_current(vm);
     if (c->flags) {
-      uint32_t p = gc_pin(vm, cls);  // dict_set 可重入 GC（构造窗纪律）
+      PinGuard p(vm, cls);  // dict_set 可重入 GC
       dict_set(vm, c->flags, cls, VAL_TRUE);
-      gc_unpin(vm, p);
     }
     Value tv;
     if (c->traps && dict_get(vm, c->traps, cls, &tv) && tv == VAL_TRUE)
@@ -132,9 +131,8 @@ void dec_ctx_build_sets(VM& vm, DecCtx* c) {
   for (int i = 0; i < 9; i++) {
     Value cls = dec_exc_cls(vm, kSigDictOrder[i]);
     if (cls == VAL_UNDEF) continue;  // 未注册（bootstrap 期）——_use_exceptions 补
-    uint32_t p = gc_pin(vm, cls);
+    PinGuard p(vm, cls);
     dict_set(vm, c->flags, cls, VAL_FALSE);
-    gc_unpin(vm, p);
   }
 }
 
@@ -143,9 +141,8 @@ void dec_ctx_default_traps(VM& vm, DecCtx* c) {
   for (int i = 0; i < 3; i++) {
     Value cls = dec_exc_cls(vm, kDef[i]);
     if (cls == VAL_UNDEF || !c->traps) continue;
-    uint32_t p = gc_pin(vm, cls);
+    PinGuard p(vm, cls);
     dict_set(vm, c->traps, cls, VAL_TRUE);
-    gc_unpin(vm, p);
   }
 }
 
@@ -242,20 +239,13 @@ Value dec_from_int_exact(VM& vm, Value v) {
   return dec_from_cstr_exact(vm, buf);
 }
 
-// 非数值对 → nullptr；Decimal/int 系/float → 精确 mpd（float 亦精确——比较/构造用）
-Value dec_operand_or_null(VM& vm, Value v, uint32_t* pin) {
-  *pin = 0;
+// 非数值对 → VAL_UNDEF；Decimal/int 系/float → 精确 mpd（float 亦精确——比较/构造用）。
+// int/float 侧会新建 Decimal——调用方一律把返回值放进作用域根（RootScope::slot）后
+// 再取 mpd；原"出参句柄 pin（0=未钉）"与各消费函数的逐出口摘根退役（2026-11-25）
+Value dec_operand_or_null(VM& vm, Value v) {
   if (v_is_decimal(v)) return v;
-  if (v_is_int_kind(vm, v) || v_is_bigint(v)) {
-    Value tv = dec_from_int_exact(vm, v);
-    *pin = gc_pin(vm, tv);
-    return tv;
-  }
-  if (v_is_double(v)) {
-    Value tv = dec_from_double_exact(vm, v_dbl(v));
-    *pin = gc_pin(vm, tv);
-    return tv;
-  }
+  if (v_is_int_kind(vm, v) || v_is_bigint(v)) return dec_from_int_exact(vm, v);
+  if (v_is_double(v)) return dec_from_double_exact(vm, v_dbl(v));
   return VAL_UNDEF;
 }
 
@@ -279,7 +269,7 @@ Value dec_from_double_exact(VM& vm, double f) {
   uint64_t k = (uint64_t)(int64_t)ldexp(fabs(m), 53);  // 精确（|m| 尾数 ≤53 位）
   int64_t s = (int64_t)e - 53;
   Value bv = v_ptrv(bi_from_u64(vm, k));
-  uint32_t pb = gc_pin(vm, bv);
+  PinGuard pb(vm, bv);
   Value out = bv;
   if (s > 0) {
     Value p2 = big_pow_i(vm, 2, s);
@@ -300,7 +290,6 @@ Value dec_from_double_exact(VM& vm, double f) {
   char buf[32];
   snprintf(buf, sizeof buf, "%lld", (long long)scale);
   std::string str = (neg ? "-" : "") + digs + (scale > 0 ? "E-" + std::string(buf) : "");
-  gc_unpin(vm, pb);
   return dec_from_cstr_exact(vm, str.c_str());
 }
 
@@ -315,10 +304,9 @@ Value dec_construct(VM& vm, Value arg, DecCtx* use_ctx) {
   if (v_is_int_kind(vm, arg) || v_is_bigint(arg)) return dec_from_int_exact(vm, arg);
   if (v_is_double(arg)) {  // FloatOperation 信号（默认不陷阱；构造器精确转换）
     Value r = dec_from_double_exact(vm, v_dbl(arg));
-    uint32_t pr = gc_pin(vm, r);
+    PinGuard pr(vm, r);
     dec_signal_check(vm, use_ctx ? use_ctx : dec_ctx_current(vm),
                      kSigBits[DEC_S_FLOATOP]);
-    gc_unpin(vm, pr);
     return r;
   }
   if (v_is_ptr(arg)) {
@@ -429,9 +417,9 @@ Value dec_arith(VM& vm, Op op, Value a, Value b) {
     pyl_error(vm, EXC_TYPE, "unsupported operand type(s) for %s: '%s' and 'decimal.Decimal'",
               dec_arith_name(op), pyl_type_name(vm, other));
 
-  uint32_t pa = 0, pb = 0;
-  Value va = dec_operand_or_null(vm, a, &pa);  // a 侧（Decimal 原值或 int 精确转）
-  Value vb = dec_operand_or_null(vm, b, &pb);
+  RootScope scope(vm);  // 操作数的根进作用域（原值 / int·float 精确转的新建 Decimal）
+  Value va = scope.keep(dec_operand_or_null(vm, a));  // a 侧（Decimal 原值或 int 精确转）
+  Value vb = scope.keep(dec_operand_or_null(vm, b));
   const mpd_t* A = v_is_decimal(va) ? dec_ptr(va) : dec_ptr(vb);  // 见下（A=a 序）
   const mpd_t* B = v_is_decimal(vb) ? dec_ptr(vb) : dec_ptr(va);
   // 保持原左右序（非交换运算）；两侧非 Decimal 情形已在上文排除
@@ -466,17 +454,12 @@ Value dec_arith(VM& vm, Op op, Value a, Value b) {
     }
     default:
       mpd_del(r);
-      if (pa) gc_unpin(vm, pa);
-      if (pb) gc_unpin(vm, pb);
       pyl_error(vm, EXC_TYPE, "unsupported operand type(s) for %s: 'decimal.Decimal'",
                 dec_arith_name(op));
   }
-  if (pa) gc_unpin(vm, pa);
-  if (pb) gc_unpin(vm, pb);
   Value rv = dec_wrap(vm, r);
-  uint32_t pr = gc_pin(vm, rv);      // 产物过信号检查（dict_set/raise 可重入 GC）
+  scope.keep(rv);  // 产物过信号检查（dict_set/raise 可重入 GC）
   dec_signal_check(vm, c, status);
-  gc_unpin(vm, pr);
   return rv;
 }
 
@@ -487,12 +470,10 @@ Value dec_divmod(VM& vm, Value a, Value b) {
   if ((ad && v_is_double(b)) || (bd && v_is_double(a)))
     pyl_error(vm, EXC_TYPE, "unsupported operand type(s) for divmod: '%s' and '%s'",
               pyl_type_name(vm, a), pyl_type_name(vm, b));
-  uint32_t pa = 0, pb = 0;
-  Value va = dec_operand_or_null(vm, a, &pa);
-  Value vb = dec_operand_or_null(vm, b, &pb);
+  RootScope scope(vm);  // 操作数的根进作用域（原值 / int·float 精确转的新建 Decimal）
+  Value va = scope.keep(dec_operand_or_null(vm, a));
+  Value vb = scope.keep(dec_operand_or_null(vm, b));
   if (va == VAL_UNDEF || vb == VAL_UNDEF) {
-    if (pa) gc_unpin(vm, pa);
-    if (pb) gc_unpin(vm, pb);
     pyl_error(vm, EXC_TYPE, "unsupported operand type(s) for divmod: '%s' and '%s'",
               pyl_type_name(vm, a), pyl_type_name(vm, b));
   }
@@ -505,28 +486,22 @@ Value dec_divmod(VM& vm, Value a, Value b) {
   mpd_t* r = dec_mpd_new_checked(vm);
   uint32_t status = 0;
   mpd_qdivmod(q, r, L, R, &mc, &status);  // IBM spec 截断语义（勿做 Python floor 修正）
-  if (pa) gc_unpin(vm, pa);
-  if (pb) gc_unpin(vm, pb);
   Value qv = dec_wrap(vm, q);
-  uint32_t pq = gc_pin(vm, qv);
+  scope.keep(qv);
   Value rv = dec_wrap(vm, r);
-  uint32_t prr = gc_pin(vm, rv);
+  scope.keep(rv);
   dec_signal_check(vm, c, status);
   Value items[2] = {qv, rv};
   Tuple* t = pyl_new_tuple(vm, items, 2);
-  gc_unpin(vm, prr);
-  gc_unpin(vm, pq);
   return v_ptrv(t);
 }
 
 // ---------------- 比较 ----------------
 bool dec_eq_values(VM& vm, Value a, Value b) {
-  uint32_t pa = 0, pb = 0;
-  Value va = dec_operand_or_null(vm, a, &pa);
-  Value vb = dec_operand_or_null(vm, b, &pb);
+  RootScope scope(vm);  // 操作数的根进作用域（原值 / int·float 精确转的新建 Decimal）
+  Value va = scope.keep(dec_operand_or_null(vm, a));
+  Value vb = scope.keep(dec_operand_or_null(vm, b));
   if (va == VAL_UNDEF || vb == VAL_UNDEF) {
-    if (pa) gc_unpin(vm, pa);
-    if (pb) gc_unpin(vm, pb);
     return false;  // 非数值对（调用方已门控——防御）
   }
   const mpd_t* A = dec_ptr(va);
@@ -537,31 +512,23 @@ bool dec_eq_values(VM& vm, Value a, Value b) {
     mpd_context_t mc = dec_mpdctx(dec_ctx_current(vm));
     mpd_t* tmp = mpd_qnew();
     if (tmp) { mpd_qcheck_nans(tmp, A, B, &mc, &st); mpd_del(tmp); }
-    if (pa) gc_unpin(vm, pa);
-    if (pb) gc_unpin(vm, pb);
     dec_signal_check(vm, nullptr, st);
     return false;
   }
   if (mpd_isnan(A) || mpd_isnan(B)) {  // qNaN == 恒 False（安静，无信号）
-    if (pa) gc_unpin(vm, pa);
-    if (pb) gc_unpin(vm, pb);
     return false;
   }
   uint32_t status = 0;
   int cr = mpd_qcmp(A, B, &status);
-  if (pa) gc_unpin(vm, pa);
-  if (pb) gc_unpin(vm, pb);
   dec_signal_check(vm, nullptr, status);
   return cr == 0;
 }
 
 int dec_cmp_values(VM& vm, Value a, Value b) {
-  uint32_t pa = 0, pb = 0;
-  Value va = dec_operand_or_null(vm, a, &pa);
-  Value vb = dec_operand_or_null(vm, b, &pb);
+  RootScope scope(vm);  // 操作数的根进作用域（原值 / int·float 精确转的新建 Decimal）
+  Value va = scope.keep(dec_operand_or_null(vm, a));
+  Value vb = scope.keep(dec_operand_or_null(vm, b));
   if (va == VAL_UNDEF || vb == VAL_UNDEF) {
-    if (pa) gc_unpin(vm, pa);
-    if (pb) gc_unpin(vm, pb);
     return 3;  // 非数值对——调用方落 TypeError 路径
   }
   const mpd_t* A = dec_ptr(va);
@@ -577,15 +544,11 @@ int dec_cmp_values(VM& vm, Value a, Value b) {
       mpd_del(tmp);
       st |= s2;
     }
-    if (pa) gc_unpin(vm, pa);
-    if (pb) gc_unpin(vm, pb);
     dec_signal_check(vm, nullptr, st);
     return 2;  // 无序（有序比较 False）
   }
   uint32_t status = 0;
   int cr = mpd_qcmp(A, B, &status);
-  if (pa) gc_unpin(vm, pa);
-  if (pb) gc_unpin(vm, pb);
   dec_signal_check(vm, nullptr, status);
   return cr;
 }
@@ -755,9 +718,8 @@ Value dec_unary(VM& vm, Op op, Value a) {
     pyl_error(vm, EXC_TYPE, "bad operand type for unary operator");
   }
   Value rv = dec_wrap(vm, r);
-  uint32_t pr = gc_pin(vm, rv);
+  PinGuard pr(vm, rv);  // 产物过信号检查（信号可抛、可重入）
   dec_signal_check(vm, c, status);
-  gc_unpin(vm, pr);
   return rv;
 }
 
@@ -768,9 +730,8 @@ Value dec_abs(VM& vm, Value a) {
   uint32_t status = 0;
   mpd_qabs(r, dec_ptr(a), &mc, &status);
   Value rv = dec_wrap(vm, r);
-  uint32_t pr = gc_pin(vm, rv);
+  PinGuard pr(vm, rv);  // 产物过信号检查（信号可抛、可重入）
   dec_signal_check(vm, c, status);
-  gc_unpin(vm, pr);
   return rv;
 }
 

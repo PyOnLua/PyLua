@@ -90,12 +90,8 @@ Str* format_value(VM& vm, Value v, Str* spec) {
     Value f = type_find_attr(vm, ((Instance*)v_ptr(v))->type, pyl_str_c(vm, "__format__"));
     if (f != VAL_UNDEF) {
       Value args[2] = {v, v_ptrv(spec)};
-      // 咽喉点内置 pin（L2，2026-11-23 统一口径）：钩子重入期操作数挂根（宿主 fresh 值直调面）
-      uint32_t p1 = gc_pin(vm, v);
-      uint32_t p2 = gc_pin(vm, v_ptrv(spec));
+      // 传不钉（2026-11-25）：v/spec 只作为实参传出，调用后不再解引用——无需 pin
       Value r = pyl_call(vm, f, args, 2);
-      gc_unpin(vm, p2);
-      gc_unpin(vm, p1);
       if (!v_is_ptr(r) || v_ptr(r)->tt != T_STR)
         pyl_error(vm, EXC_TYPE, "__format__ must return a str");
       return (Str*)v_ptr(r);
@@ -109,11 +105,7 @@ Str* format_value(VM& vm, Value v, Str* spec) {
     if (t && t->dict) dict_get_str(vm, t->dict, pyl_str_c(vm, "__format__"), &f);
     if (f != VAL_UNDEF) {
       Value args[2] = {v, v_ptrv(spec)};
-      uint32_t p1 = gc_pin(vm, v);
-      uint32_t p2 = gc_pin(vm, v_ptrv(spec));
-      Value r = pyl_call(vm, f, args, 2);
-      gc_unpin(vm, p2);
-      gc_unpin(vm, p1);
+      Value r = pyl_call(vm, f, args, 2);  // 传不钉：同上
       if (!v_is_ptr(r) || v_ptr(r)->tt != T_STR)
         pyl_error(vm, EXC_TYPE, "__format__ must return a str");
       return (Str*)v_ptr(r);
@@ -275,7 +267,7 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
   sb.init();
   pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
   uint32_t ai = 0;
-  uint32_t pin = gc_pin(vm, rhs);  // 参数源跨 pyl_strvalue/repr（可能执行脚本）挂根
+  PinGuard pin(vm, rhs);  // 参数源跨 pyl_strvalue/repr（可能执行脚本）挂根
   auto next_arg = [&](Value* out) -> bool {
     if (ai >= argc) return false;
     *out = argv[ai++];
@@ -434,7 +426,6 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
   }
   if (ai < argc)
     pyl_error(vm, EXC_TYPE, "not all arguments converted during string formatting");
-  gc_unpin(vm, pin);
   Str* _sb_r = sb.finish(vm, false);
   pyl_sb_unregister(vm, &sb);
   return _sb_r;

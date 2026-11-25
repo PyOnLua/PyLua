@@ -101,21 +101,17 @@ static Native* make_thunk(VM& vm, NativeFn fn) {  // notneedpin
 }
 
 // 保护执行 thunk(a[0..n])：rc=0 out=结果；rc=1 out=异常对象（不 longjmp 穿插件帧）。
-// 顺序：先 pin 实参（规则 a——覆盖后续 make_thunk 分配与脚本执行全程），再建 thunk。
+// 传不钉（2026-11-25）：实参与 thunk 只作为实参传给 pyl_pcall——入口先压栈成根；
+// make_thunk 只分配不重入。此前"先 pin 实参（规则 a）"的句柄数组与 thunk pin 退役。
 // 上界防御（2026-11-23）：现调用面恒 n≤3（t_* thunk 族）——防未来 api 扩展无声踩栈
 static pyl_value prot_call(VM& vm, NativeFn thunk, const Value* a, int n, int* rc) {
-  uint32_t pa[3];
   if (n < 0 || n > 3) {
     *rc = 1;
     return pyl_make_exc(vm, EXC_RUNTIME, "ext api: too many protected-call arguments");
   }
-  for (int i = 0; i < n; i++) pa[i] = gc_pin(vm, a[i]);
   Native* t = make_thunk(vm, thunk);
-  uint32_t pt = gc_pin(vm, v_ptrv(t));
   Value out;
   *rc = pyl_pcall(vm, v_ptrv(t), (Value*)a, (uint32_t)n, &out);
-  gc_unpin(vm, pt);
-  for (int i = n - 1; i >= 0; i--) gc_unpin(vm, pa[i]);
   return out;
 }
 
@@ -258,13 +254,12 @@ static int x_dict_set(pyl_vm* v, pyl_value d, pyl_value k, pyl_value val) {
   VM& vm = as_vm(v);
   if (!(v_is_ptr(d) && v_ptr(d)->tt == T_DICT))
     pyl_error(vm, EXC_TYPE, "dict_set: not a dict");
-  uint32_t p1 = gc_pin(vm, d);
-  uint32_t p2 = gc_pin(vm, k);
-  uint32_t p3 = gc_pin(vm, val);
+  // 插件实参可能仅存插件 C 局部：d/k/val 跨 dict_set 内部的重入（实例键 __hash__/__eq__）
+  // 保活——内核原语不承诺替调用方保活实参，这里必须留根
+  PinGuard p1(vm, d);
+  PinGuard p2(vm, k);
+  PinGuard p3(vm, val);
   dict_set(vm, (Dict*)v_ptr(d), k, val);
-  gc_unpin(vm, p3);
-  gc_unpin(vm, p2);
-  gc_unpin(vm, p1);
   return 0;
 }
 static int x_module_set(pyl_vm* v, pyl_value m, const char* name, pyl_value val) {  // notneedpin

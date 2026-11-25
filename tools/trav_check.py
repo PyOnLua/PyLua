@@ -196,7 +196,9 @@ FRESH_CTOR = re.compile(r"^(?!\s*//).*?(\w+)\s*=\s*(pyl_new_(?:list|dict|set|byt
 # 边界记档：本轮覆盖容器族 ctor；pyl_new_tuple/pyl_str_new 同类窗存在但波及面大，暂不纳入
 FRESH_CTOR_CALL = re.compile(r"=\s*pyl_new_(?:list|dict|set|bytearray|u32str)\s*\(")
 GETITER_ASSIGN = re.compile(r"^(?!\s*//).*?(\w+)\s*=\s*pyl_getiter\s*\(")
-GUARD_CTOR_LINE = re.compile(r"\b(?:Rooted<|PinGuard|IterGuard)\b")
+GUARD_CTOR_LINE = re.compile(r"\b(?:Rooted<|PinGuard|IterGuard|RootScope)\b")
+# 作用域根的取用（RootScope::keep / slot，2026-11-25 去句柄化轮）——R5/R6/R9 认作保护事件
+SCOPE_KEEP_RE = re.compile(r"\.\s*(?:keep|slot)\s*\(")
 CONTROL_KW = re.compile(r"^\s*(?:if|for|while|switch|else|do|namespace|extern|struct|enum|}|#)")
 
 # ---- R9-R11（2026-11-24 GC 中止定谳轮）----
@@ -338,6 +340,10 @@ def check_construct_window(files_text):
                     if re.search(rf"\b(?:Rooted<[^>]+>|PinGuard|IterGuard)\s+\w+\s*\([^;]*\b{ve}\b",
                                  window):
                         continue
+                    # 作用域根（RootScope::keep / slot，2026-11-25 去句柄化轮）：
+                    # keep/slot 的实参列表里出现该变量才算保护（不放宽到"窗口里任意 keep"）
+                    if re.search(r"\.\s*(?:keep|slot)\s*\([^;]*\b" + ve + r"\b", window):
+                        continue
                     if re.search(rf"\b(?:dict_set|set_add)\s*\([^;]*,[^;]*,[^;]*\b{ve}\b", re_line) or \
                             re.search(rf"\blist_push\s*\([^;]*,[^;]*\b{ve}\b", re_line):
                         continue  # 首个重入行自身即挂入容器（值/键位入根；容器位不算）
@@ -407,7 +413,8 @@ def check_tuple_args_window(files_text):
                 start = min(hazards + fresh_defs)
                 window = "\n".join(code[start:i])
                 prot_names = [arr] + sorted(fresh)
-                prot = any(((("gc_pin" in w or "Rooted" in w or "PinGuard" in w)
+                prot = any(((("gc_pin" in w or "Rooted" in w or "PinGuard" in w
+                              or SCOPE_KEEP_RE.search(w))
                              or re.search(r"stack\[[^\]]*\]\s*=", w))
                             and re.search(rf"\b(?:{'|'.join(map(re.escape, prot_names))})\b", w))
                            for w in window.split("\n"))
@@ -647,6 +654,45 @@ def check_vm_op_bare_base(files_text):
     return fails
 
 
+# ---- R18（2026-11-25 去句柄化轮：「传不钉」契约的静态面）----
+# pyl_call_kw / pyl_resume 的实参在"压栈 / 写入 resume_arg"之后才成根；此前若有任何重入
+#（脚本执行/GC），调用方"只传不留"的值就会被扫。前序只许调白名单内的不重入函数；
+# 锚点行找不到一律报（fail-closed：函数被改名/改写时门禁不能静默失效）。
+# 动态面：APICHECK 档的 reentry_seq 断言（vm.cpp 两入口）
+R18_ENTRIES = [
+    ("pyl_call_kw", re.compile(r"\bstack_raise_top\s*\("), {"stack_grow"}),
+    ("pyl_resume", re.compile(r"co->resume_arg\s*=\s*arg\b"), {"pyl_error", "pyl_make_exc"}),
+]
+R18_CXX_KEYWORDS = {"if", "for", "while", "switch", "sizeof", "return", "else", "do"}
+
+
+def check_call_entry_prologue(files_text):
+    """R18：调用入口在实参成根之前不得调用白名单以外的任何函数。"""
+    fails = []
+    for path, text in files_text:
+        if not path.replace("\\", "/").endswith("vm/vm.cpp"):
+            continue
+        for header, body in split_functions(text):
+            name = fn_name_of(header)
+            for entry, anchor_re, allowed in R18_ENTRIES:
+                if name != entry:
+                    continue
+                lines = [ln.split("//")[0] for ln in body.split("\n")]
+                idx = next((i for i, ln in enumerate(lines) if anchor_re.search(ln)), None)
+                if idx is None:
+                    fails.append(f"[R18 调用入口前序] vm.cpp {entry}: 找不到锚点行——函数被改写？"
+                                 f"更新 R18_ENTRIES（fail-closed）")
+                    continue
+                for i in range(1, idx):
+                    for m in re.finditer(r"\b([A-Za-z_]\w*)\s*\(", lines[i]):
+                        callee = m.group(1)
+                        if callee in allowed or callee in R18_CXX_KEYWORDS:
+                            continue
+                        fails.append(f"[R18 调用入口前序] vm.cpp {entry} +{i}: 实参成根之前调了 "
+                                     f"`{callee}`——{lines[i].strip()[:70]}")
+    return fails
+
+
 def main():
     h_text = strip_comments(PYL_H.read_text(encoding="utf-8", errors="replace"))
     gc_text = GC_CPP.read_text(encoding="utf-8", errors="replace")
@@ -710,6 +756,8 @@ def main():
     r10 = check_unpin_use(src_files)
     r11 = check_halfbuilt(src_files)
     r12 = check_ptr_null_discipline(src_files)
+    # R18 调用入口前序（2026-11-25「传不钉」契约）：实参成根之前不得重入
+    r18 = check_call_entry_prologue(src_files)
     # R13 notneedpin 标记一致性（2026-11-24）：分类器 tools/reentry_map.py 按调用图判定
     # ——带标记的函数进了重入闭包（标记过期）/孤立标记/REENTRY_CALLS 交叉校验失败 → 报
     try:
@@ -719,12 +767,17 @@ def main():
         r14 = reentry_map.check_pins() if R14_ENABLED else []
         # R15 字符串键未用 _str 变体（2026-11-25：dict_*_str 整函数不重入）
         r15 = reentry_map.check_str_sites()
+        # R16 裸 pin 例外清单 / R17 只传不留（2026-11-25 去句柄化轮：「传不钉」+「要留的
+        # 放进作用域」落地后的防再发闸门）。对照用例：tools/r16_r17_controls.py
+        r16 = reentry_map.check_raw_pin_allowlist()
+        r17 = reentry_map.check_passthrough()
     except Exception as ex:  # 分类器自身异常=门禁失效，按失败处理
         r13 = [f"[R13 notneedpin] 分类器异常：{ex!r}"]
-        r14, r15 = [], []
+        r14, r15, r16, r17 = [], [], [], []
     print(f"  R5/R6 命中 {len(r5r6)}；R7 命中 {len(r7)}；R8 命中 {len(r8)}；"
           f"R9 命中 {len(r9)}；R10 命中 {len(r10)}；R11 命中 {len(r11)}；R12 命中 {len(r12)}；"
-          f"R13 命中 {len(r13)}；R14 命中 {len(r14)}{'' if R14_ENABLED else '（未启用）'}；R15 命中 {len(r15)}")
+          f"R13 命中 {len(r13)}；R14 命中 {len(r14)}{'' if R14_ENABLED else '（未启用）'}；R15 命中 {len(r15)}；"
+          f"R16 命中 {len(r16)}；R17 命中 {len(r17)}；R18 命中 {len(r18)}")
     fails.extend(r5r6)
     fails.extend(r7)
     fails.extend(r8)
@@ -735,6 +788,9 @@ def main():
     fails.extend(r13)
     fails.extend(r14)
     fails.extend(r15)
+    fails.extend(r16)
+    fails.extend(r17)
+    fails.extend(r18)
 
     if fails:
         print("\n==== 未覆盖（需处置：补保护 / 豁免写理由）====")

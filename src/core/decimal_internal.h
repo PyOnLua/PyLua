@@ -45,7 +45,7 @@ std::string dec_sci_str_ctx(VM& vm, mpd_t* d, bool eng);  // capitals 归一（E
 inline mpd_t* dec_ptr(Value v) { return (mpd_t*)((Decimal*)v_ptr(v))->d; }  // notneedpin
 inline DecCtx* dec_as_ctx(Value v) { return (DecCtx*)v_ptr(v); }  // notneedpin
 // bool/int/Int64/BigInt → Decimal（exact；非整数型 TypeError）
-Value dec_operand_or_null(VM& vm, Value v, uint32_t* pin);
+Value dec_operand_or_null(VM& vm, Value v);  // 返回值须入调用方作用域根（RootScope::slot）
 void  dec_ctx_after_register(VM& vm);  // _use_exceptions 补建当前 ctx 的 flags/traps 键
 
 }  // namespace pyl

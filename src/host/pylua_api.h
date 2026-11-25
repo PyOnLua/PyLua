@@ -74,21 +74,19 @@ template <> struct Conv<const char*> {
 };
 
 // ---------------- STL 容器族（模板递归 → 任意嵌套）----------------
-// to 方向填装纪律：容器在建→填期间挂 gc_pin。理由（2026-11-25 更新）：元素转换
-// Conv<T>::to 对用户注册的类型可能跑脚本（GC 点），此时"建了一半的容器"可能只在
-// 调用方 C 局部——所以容器本身 pin；dict 键另短 pin：键转完到 dict_set 之间隔着值的
-// 转换。str/int 等纯分配的元素转换本身不触发回收（分配点不是 GC 点），这里的 pin 是
-// 对任意 T 都成立的保守写法。from 方向零 VM 分配 → 无需 pin。
-// dict 键另短 pin：键转完到 dict_set 之间隔着值的转换。from 方向零 VM 分配 → 无需 pin。
+// to 方向填装纪律：容器在建→填期间挂根（Rooted——2026-11-25 去句柄化轮起为守卫形态，
+// 不再手配 pin/unpin）。理由：元素转换 Conv<T>::to 对用户注册的类型可能跑脚本（GC 点），
+// 此时"建了一半的容器"可能只在调用方 C 局部——所以容器本身挂根；dict 键另设短根
+//（PinGuard）：键转完到 dict_set 之间隔着值的转换。str/int 等纯分配的元素转换本身
+// 不触发回收（分配点不是 GC 点），这里的根是对任意 T 都成立的保守写法。from 方向零
+// VM 分配 → 无需挂根。
 // from 严格口径：vector 只收 list、pair/tuple 只收 tuple（不符 TypeError）——
 // 与 Python 的 list/tuple 类型分野一致，映射保持双射。
 template <typename T>
 struct Conv<std::vector<T>> {
   static Value to(VM& vm, const std::vector<T>& v) {
-    List* l = pyl_new_list(vm);
-    uint32_t pin = gc_pin(vm, v_ptrv(l));
+    Rooted<List*> l(vm, pyl_new_list(vm));  // 容器跨填装保活
     for (const T& e : v) list_push(vm, l, Conv<T>::to(vm, e));
-    gc_unpin(vm, pin);
     return v_ptrv(l);
   }
   static std::vector<T> from(VM& vm, Value v) {
@@ -105,15 +103,13 @@ struct Conv<std::vector<T>> {
 // map/unordered_map 共用一对辅助（key_type/mapped_type 提取）
 template <typename M>
 static Value map_conv_to(VM& vm, const M& m) {
-  Dict* d = pyl_new_dict(vm);
-  uint32_t pin = gc_pin(vm, v_ptrv(d));
+  Rooted<Dict*> d(vm, pyl_new_dict(vm));  // 容器跨填装保活
   for (const auto& kv : m) {
-    uint32_t kpin = gc_pin(vm, Conv<typename M::key_type>::to(vm, kv.first));
+    Value kvv = Conv<typename M::key_type>::to(vm, kv.first);
+    PinGuard kpin(vm, kvv);  // 键的短根：键转完到 dict_set 之间隔着值的转换（可跑脚本）
     Value vv = Conv<typename M::mapped_type>::to(vm, kv.second);
-    dict_set(vm, d, vm.co->stack[kpin], vv);
-    gc_unpin(vm, kpin);
+    dict_set(vm, d, kvv, vv);
   }
-  gc_unpin(vm, pin);
   return v_ptrv(d);
 }
 template <typename M>
@@ -158,13 +154,10 @@ struct Conv<std::optional<T>> {
 template <typename A, typename B>
 struct Conv<std::pair<A, B>> {
   static Value to(VM& vm, const std::pair<A, B>& p) {
-    List* l = pyl_new_list(vm);
-    uint32_t pin = gc_pin(vm, v_ptrv(l));
+    Rooted<List*> l(vm, pyl_new_list(vm));  // 元素转换有分配点/可重入——List 挂根后其 items 即根集
     list_push(vm, l, Conv<A>::to(vm, p.first));
     list_push(vm, l, Conv<B>::to(vm, p.second));
-    Value t = v_ptrv(pyl_new_tuple(vm, l->items, l->size));
-    gc_unpin(vm, pin);
-    return t;
+    return v_ptrv(pyl_new_tuple(vm, l->items, l->size));
   }
   static std::pair<A, B> from(VM& vm, Value v) {
     if (!(v_is_ptr(v) && v_ptr(v)->tt == T_TUPLE))
@@ -178,13 +171,10 @@ template <typename... Ts>
 struct Conv<std::tuple<Ts...>> {
   template <size_t... I>
   static Value to_impl(VM& vm, const std::tuple<Ts...>& v, std::index_sequence<I...>) {
-    List* l = pyl_new_list(vm);
-    uint32_t pin = gc_pin(vm, v_ptrv(l));
+    Rooted<List*> l(vm, pyl_new_list(vm));  // 同 pair：List 挂根后其 items 即根集
     int dummy[] = {0, (list_push(vm, l, Conv<Ts>::to(vm, std::get<I>(v))), 0)...};
     (void)dummy;
-    Value t = v_ptrv(pyl_new_tuple(vm, l->items, l->size));
-    gc_unpin(vm, pin);
-    return t;
+    return v_ptrv(pyl_new_tuple(vm, l->items, l->size));
   }
   static Value to(VM& vm, const std::tuple<Ts...>& v) {
     return to_impl(vm, v, std::index_sequence_for<Ts...>{});
@@ -225,29 +215,21 @@ static void pack_args(VM& vm, uint32_t ab, std::tuple<Args...>& tup,
   (void)dummy;
 }
 
-// 宿主→脚本实参打包（即转即 pin）：逐个 Conv::to 的结果落 C++ 局部数组未挂根，
-// 到 pyl_call 压参之间属"跨执行点持临时 GC 对象"——按嵌入指南 §5.2 纪律须 pin
-//（当前引擎 pyl_call 先压参后安全点、纯转换无安全点，此窗当下不可达；pin 使其
-// 不依赖内核实现细节并封死 Conv<Value> 组合实参的重入通道）。braced-init 左到
-// 右求值序保证"转一个钉一个"；调毕统一 unpin。longjmp 越过 unpin 时槽位残留按
-// pyl.h 契约自愈（一帧多保留）。
+// 宿主→脚本实参打包（即转即钉）：逐个 Conv::to 的结果到 pyl_call 压参之间，若后续
+// 实参的转换跑了脚本（用户注册的 Conv 可重入——GC 点），先转好的值就只在 C++ 局部
+// 数组里——所以每个值一转出来就进本对象的作用域（RootScope，2026-11-25 去句柄化轮：
+// 原 pins[] 句柄数组与手工 unpin 退役）。braced-init 左到右求值序保证"转一个钉一个"；
+// 析构（作用域出口）统一回收。成员按声明序构造：scope 先于 vals——转换期即可安全重入。
+// longjmp 跳过析构时槽位残留按 pyl.h 契约自愈（一帧多保留）。
 template <typename... Args>
 struct PinnedCallArgs {
   static constexpr size_t N = sizeof...(Args);
-  VM& vm_;  // 析构自动 unpin（2026-11-23 L1：早退路径免手工配对；longjmp 残留按契约自愈）
+  RootScope scope;  // 声明在最前：先构造（vals 的转换在它的保护之下）
   Value vals[N + 1];
-  uint32_t pins[N ? N : 1];
   explicit PinnedCallArgs(VM& vm, Args... args)
-      : vm_(vm), pins{gc_pin(vm, Conv<Args>::to(vm, args))...} {
-    for (size_t i = 0; i < N; i++) vals[i] = vm.co->stack[pins[i]];
-    vals[N] = VAL_NONE;
-  }
-  ~PinnedCallArgs() { unpin(vm_); }
+      : scope(vm), vals{scope.keep(Conv<Args>::to(vm, args))..., VAL_NONE} {}
   PinnedCallArgs(const PinnedCallArgs&) = delete;
   PinnedCallArgs& operator=(const PinnedCallArgs&) = delete;
-  void unpin(VM& vm) {
-    for (size_t i = 0; i < N; i++) gc_unpin(vm, pins[i]);
-  }
 };
 
 template <typename Ret, typename... Args, size_t... I>
@@ -537,9 +519,7 @@ class Engine {
     Value coro = pyl_call(*vm_, f, pa.vals, (uint32_t)sizeof...(Args));
     if (!v_is_ptr(coro) || v_ptr(coro)->tt != T_COROUTINE)
       pyl_error(*vm_, EXC_TYPE, "'%s.%s' is not an async function", module, fn);
-    uint32_t pin = gc_pin(*vm_, coro);  // 协程挂临时根：跨 asyncio.run 调用点防 GC
-    Value r = pyl_call(*vm_, runf, &coro, 1);
-    gc_unpin(*vm_, pin);
+    Value r = pyl_call(*vm_, runf, &coro, 1);  // 传不钉：coro 入口压栈成根
     return Conv<Ret>::from(*vm_, r);
   }
   // 受保护版本：协程异常/非 async 函数/无 asyncio 返回 false（last_error 带回描述）
@@ -573,10 +553,8 @@ class Engine {
       return false;
     }
     Value run_args[1] = {coro};
-    uint32_t pin = gc_pin(*vm_, coro);
     Value r;
-    bool ok = pyl_pcall(*vm_, runf, run_args, 1, &r) == 0;
-    gc_unpin(*vm_, pin);
+    bool ok = pyl_pcall(*vm_, runf, run_args, 1, &r) == 0;  // 传不钉：coro 入口压栈成根
     if (!ok) {
       Str* msg = pyl_strvalue(*vm_, r);
       last_error_ = std::string(pyl_type_name(*vm_, r)) + ": " +

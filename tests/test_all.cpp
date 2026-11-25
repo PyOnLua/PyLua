@@ -1259,6 +1259,87 @@ static void test_threads_oom() {
   mark("[thoom] done\n");
 }
 
+// 作用域根（2026-11-25 去句柄化轮）：水位回收 / 嵌套 / keep 跨重入存活 / 累加器槽换值 /
+// 栈扩容搬迁后水位不变。判定不依赖回收时机——用显式 gc_full 逼出"只剩作用域槽在保活"
+static void test_root_scope() {
+  mark("[rscope] enter\n");
+  VM* vm = vm_create();
+  {
+    RootScope rs(*vm);
+    Dict* env = pyl_new_dict(*vm);
+    rs.keep(v_ptrv(env));
+    auto run = [&](const char* s) {
+      return pyl_run_source_env(*vm, s, (uint32_t)strlen(s), "<rscope>", env);
+    };
+    CHECK(run("class Box:\n"
+              "    def __init__(self, n):\n"
+              "        self.n = n\n"
+              "def mkbox(n):\n"
+              "    return Box(n)\n"
+              "def nextbox(b):\n"
+              "    return Box(b.n + 1)\n") == 0);
+    Value mkbox, nextbox;
+    CHECK(dict_get(*vm, env, v_ptrv(pyl_str_c(*vm, "mkbox")), &mkbox));
+    CHECK(dict_get(*vm, env, v_ptrv(pyl_str_c(*vm, "nextbox")), &nextbox));
+    auto box_n = [&](Value b) -> long {  // 读 Box.n（实例属性字典）；非 Box / 缺属性 = 负值
+      if (!v_is_ptr(b) || v_ptr(b)->tt != T_INSTANCE) return -1;
+      Instance* in = (Instance*)v_ptr(b);
+      Value nv;
+      if (!in->attrs || !dict_get(*vm, in->attrs, v_ptrv(pyl_str_c(*vm, "n")), &nv)) return -1;
+      int64_t n = -1;
+      return v_as_int64(*vm, nv, &n) ? (long)n : -2;
+    };
+    uint32_t wm0 = vm->co->stack_top;
+
+    // ① 变长 keep：fresh 对象只存作用域槽，其间重入脚本并做全量回收——必须存活
+    {
+      RootScope s(*vm);
+      Value boxes[8];
+      for (int i = 0; i < 8; i++) {
+        Value args[1] = {pyl_int(*vm, i)};
+        boxes[i] = pyl_call(*vm, mkbox, args, 1);  // 返回值仅存 C 局部 → 立刻进作用域
+        s.keep(boxes[i]);
+      }
+      CHECK(vm->co->stack_top == wm0 + 8);
+      gc_full(*vm);  // 只剩作用域槽在保活
+      for (int i = 0; i < 8; i++) CHECK(box_n(boxes[i]) == i);
+    }
+    CHECK(vm->co->stack_top == wm0);  // 作用域退出：整段回收
+
+    // ② 累加器槽：每轮重入后换值不换槽；末值只存该槽，全量回收后仍可读
+    {
+      RootScope s(*vm);
+      Value args[1] = {pyl_int(*vm, 0)};
+      RootScope::Slot acc = s.slot(pyl_call(*vm, mkbox, args, 1));
+      for (int i = 1; i <= 5; i++) {
+        Value a2[1] = {s.get(acc)};
+        Value r = pyl_call(*vm, nextbox, a2, 1);
+        s.set(acc, r);
+      }
+      CHECK(vm->co->stack_top == wm0 + 1);
+      gc_full(*vm);
+      CHECK(box_n(s.get(acc)) == 5);
+    }
+    CHECK(vm->co->stack_top == wm0);
+
+    // ③ 栈扩容搬迁：作用域内把栈撑大（整块搬迁）后水位与回收仍按槽下标成立
+    {
+      uint32_t size0 = vm->co->stacksize;
+      RootScope s(*vm);
+      int n = 0;
+      while (vm->co->stacksize == size0 && n < (1 << 20)) {
+        s.keep(VAL_NONE);
+        n++;
+      }
+      CHECK(vm->co->stacksize > size0);  // 确实触发了扩容
+      CHECK(vm->co->stack_top == wm0 + (uint32_t)n);
+    }
+    CHECK(vm->co->stack_top == wm0);
+  }
+  vm_destroy(vm);
+  mark("[rscope] done\n");
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
@@ -1296,6 +1377,7 @@ int main(int argc, char** argv) {
     {"gc_coroots_oom", test_gc_coroots_oom},
     {"threads_oom", test_threads_oom},
     {"dict_memo_str", test_dict_memo_str},
+    {"root_scope", test_root_scope},
   };
   for (const Entry& e : T) {
     bool run = argc <= 1;

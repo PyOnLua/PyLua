@@ -24,15 +24,14 @@ static U32Str* as_u32(VM& vm, Value v, const char* who) {  // notneedpin
 // 文本实参归一：u32str 直指其 data；str 解码到栈缓冲（≤ U32_STACK_CPS 码点），超长落临时
 // u32str 并挂根（跨结果分配窗存活——析构摘根；longjmp 越过析构 = pin 槽残留，自愈契约）。
 // optional=true 时 None → present=false（split 的缺省分隔符形态）。非文本 → TypeError
-struct TArg {
+struct TArg : RootScope {  // 临时 u32str 的根由本对象的作用域持有（析构统一回收，不留句柄）
   VM& vm;
   const uint32_t* p = nullptr;
   uint32_t n = 0;
   bool present = true;
   U32Str* tmp = nullptr;
-  uint32_t slot = 0;
   uint32_t sbuf[U32_STACK_CPS];
-  TArg(VM& vm_, Value v, const char* who, bool optional = false) : vm(vm_) {
+  TArg(VM& vm_, Value v, const char* who, bool optional = false) : RootScope(vm_), vm(vm_) {
     if (optional && v_is_none(v)) { present = false; return; }
     if (v_is_u32str(v)) {
       U32Str* u = (U32Str*)v_ptr(v);
@@ -46,14 +45,13 @@ struct TArg {
         p = sbuf;
       } else {
         tmp = pyl_u32str_from_str(vm, s);
-        slot = gc_pin(vm, v_ptrv(tmp));
+        keep(v_ptrv(tmp));
         p = tmp->data;
       }
     } else {
       pyl_error(vm, EXC_TYPE, "%s: expected str or u32str, got '%s'", who, pyl_type_name(vm, v));
     }
   }
-  ~TArg() { if (tmp) gc_unpin(vm, slot); }  // notneedpin
   TArg(const TArg&) = delete;
   TArg& operator=(const TArg&) = delete;
 };
@@ -154,7 +152,7 @@ static U32Str* u32_map_case(VM& vm, const uint32_t* p, uint32_t n, int mode) {  
 }
 
 // ---- strip 家族：mode 1=左 2=右 3=两侧；chars 缺省为 ASCII 空白集 ----
-static Value u32_strip_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
+static Value u32_strip_impl(VM& vm, uint32_t args_base, int nargs, int mode) {  // notneedpin
   U32Str* u = as_u32(vm, MSELF, "strip");
   uint32_t b = 0, e = u->len;
   if (MNARG(1) && MARG(1) != VAL_NONE) {
@@ -173,13 +171,13 @@ static Value u32_strip_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
   (void)nargs;
   return v_ptrv(pyl_new_u32str(vm, u->data + b, e - b));
 }
-static Value m_u32_strip(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_u32_strip(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   return u32_strip_impl(vm, args_base, nargs, 3);
 }
-static Value m_u32_lstrip(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_u32_lstrip(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   return u32_strip_impl(vm, args_base, nargs, 1);
 }
-static Value m_u32_rstrip(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_u32_rstrip(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   return u32_strip_impl(vm, args_base, nargs, 2);
 }
 

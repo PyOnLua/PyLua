@@ -887,11 +887,9 @@ Str* str_format_impl(VM& vm, Str* s, uint32_t args_base, int nargs, Dict* kw) {
       }
         // 说明串与格式化产物都要跨 format_value（可经 __format__ 钩子跑用户代码——GC
         // 点）保活；说明串在用完之前仅 C 局部持有（驻留表非 GC 根）
-        Str* spec_s = pyl_str_new(vm, spec.data(), (uint32_t)spec.size(), false);
-        uint32_t pspec = gc_pin(vm, v_ptrv(spec_s));
+        Rooted<Str*> spec_s(vm, pyl_str_new(vm, spec.data(), (uint32_t)spec.size(), false));
         Str* sv = format_value(vm, v, spec_s);
         sb.put(vm, sv->data, sv->len);
-        gc_unpin(vm, pspec);
       i = j + 1;
       continue;
     }
@@ -1172,13 +1170,10 @@ static Value m_dict_popitem(VM& vm, uint32_t args_base, int nargs, Dict*) {
     if (d->entries[i].k == VAL_UNDEF) continue;
     Value kv[2] = {d->entries[i].k, d->entries[i].v};
     // kv 跨 dict_del（实例键的 __eq__ 重入可触发 GC）——钉住至入 tuple
-    uint32_t pk = gc_pin(vm, kv[0]);
-    uint32_t pv = gc_pin(vm, kv[1]);
+    PinGuard pk(vm, kv[0]);
+    PinGuard pv(vm, kv[1]);
     dict_del(vm, d, d->entries[i].k);
-    Value tv = v_ptrv(pyl_new_tuple(vm, kv, 2));
-    gc_unpin(vm, pv);
-    gc_unpin(vm, pk);
-    return tv;
+    return v_ptrv(pyl_new_tuple(vm, kv, 2));
   }
   pyl_error(vm, EXC_KEY, "popitem(): dictionary is empty");
 }
@@ -1243,23 +1238,18 @@ static Value m_dv_isdisjoint(VM& vm, uint32_t args_base, int nargs, Dict*) {
   DictView* v = (DictView*)v_ptr(MSELF);
   if (v->kind == 1)
     pyl_error(vm, EXC_ATTRIBUTE, "'dict_values' object has no attribute 'isdisjoint'");
-  uint32_t p1 = gc_pin(vm, v_ptrv(v));
+  RootScope scope(vm);  // 视图 / 物化 set 的根（原四个句柄退役）
+  scope.keep(v_ptrv(v));
   Set* s = pyl_dictview_as_set(vm, v);   // 物化（返回前挂根，pyl.h 契约）
-  uint32_t p2 = gc_pin(vm, v_ptrv(s));
+  scope.keep(v_ptrv(s));
   Value sv = v_ptrv(s);
   bool dis = true;
-  Value it = pyl_getiter(vm, vm.co->stack[args_base + 1]);  // 参数（ARG(0)=self）
-  uint32_t p3 = gc_pin(vm, it);
-  Value elem = VAL_NONE;
-  uint32_t p4 = gc_pin(vm, elem);        // iternext 可分配（实例 __iter__/__next__）
-  while (pyl_iternext(vm, it, &elem)) {
-    vm.co->stack[p4] = elem;             // 刷新 pin 槽（iternext 后 elem 恒新）
+  // 迭代器+当前元素双根（原 it / elem 两槽）：iternext 可分配（实例 __iter__/__next__）
+  IterGuard ig(vm, vm.co->stack[args_base + 1]);  // 参数（ARG(0)=self）
+  Value elem;
+  while (ig.next(&elem)) {
     if (pyl_contains(vm, elem, sv)) { dis = false; break; }
   }
-  gc_unpin(vm, p4);
-  gc_unpin(vm, p3);
-  gc_unpin(vm, p2);
-  gc_unpin(vm, p1);
   return dis ? VAL_TRUE : VAL_FALSE;
 }
 
@@ -1387,19 +1377,15 @@ static void set_absorb(VM& vm, Set* s, Value itv) {
   Value out;
   while (ig.next(&out)) dict_set(vm, s->items, out, VAL_NONE);
 }
-// 非 set 参数物化为临时集合（交集/差集/比较族接受任意可迭代，CPython 语义）
 // 非 set 参数物化为临时集合（交集/差集/比较族接受任意可迭代，CPython 语义）。
-// 2026-11-23：返回值一律随附 pin（fresh 产物跨后续 dict_get/dict_set 实例键重入须有根；
-// 参数本身为 set 时 pin 同样无害统一）——调用方用毕 gc_unpin
-static Set* coerce_setarg(VM& vm, Value v, uint32_t* pin_out) {
-  if (v_is_ptr(v) && v_ptr(v)->tt == T_SET) {
-    *pin_out = gc_pin(vm, v);
-    return (Set*)v_ptr(v);
-  }
-  Set* t = pyl_new_set(vm, false);
-  *pin_out = gc_pin(vm, v_ptrv(t));  // 先 pin 再 absorb（absorb 分配点不悬窗）
+// 2026-11-25：返回 Set 的 Value（参数本身是 set 时原样返回）——fresh 产物跨后续
+// dict_get/dict_set 的实例键重入须有根，调用方一律放进作用域根（RootScope::keep）
+// 后再取指针；原"出参句柄 pin_out（0=未钉）"与调用方的逐出口摘根退役
+static Value coerce_setarg(VM& vm, Value v) {
+  if (v_is_ptr(v) && v_ptr(v)->tt == T_SET) return v;
+  Rooted<Set*> t(vm, pyl_new_set(vm, false));  // 先挂根再 absorb（absorb 分配点不悬窗）
   set_absorb(vm, t, v);
-  return t;
+  return v_ptrv(t);
 }
 static Value m_set_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* s = as_set(vm, MSELF, "update");
@@ -1411,19 +1397,16 @@ static Value m_set_intersection_update(VM& vm, uint32_t args_base, int nargs, Di
   Set* s = as_set(vm, MSELF, "intersection_update");
   set_check_mutable(vm, s, "intersection_update");
   for (int a = 1; a < nargs; a++) {
-    uint32_t pf = gc_pin_frame(vm);  // L3 水位式：o/drop 批量挂根统一回收
-    uint32_t po;
-    Set* o = coerce_setarg(vm, ARG(a), &po);
-    (void)po;  // 水位统一回收（unpin_frame 清 [pf, top)）
+    RootScope scope(vm);  // 本轮 o/drop 批量挂根，循环体末统一回收
+    Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, ARG(a))));
     List* drop = pyl_new_list(vm);
-    gc_pin(vm, v_ptrv(drop));
+    scope.keep(v_ptrv(drop));
     Value vo;
     for (uint32_t i = 0; i < s->items->esize; i++) {
       Value k = s->items->entries[i].k;
       if (k != VAL_UNDEF && !dict_get(vm, o->items, k, &vo)) list_push(vm, drop, k);
     }
     for (uint32_t i = 0; i < drop->size; i++) dict_del(vm, s->items, drop->items[i]);
-    gc_unpin_frame(vm, pf);
   }
   return VAL_NONE;
 }
@@ -1431,35 +1414,30 @@ static Value m_set_difference_update(VM& vm, uint32_t args_base, int nargs, Dict
   Set* s = as_set(vm, MSELF, "difference_update");
   set_check_mutable(vm, s, "difference_update");
   for (int a = 1; a < nargs; a++) {
-    uint32_t pf = gc_pin_frame(vm);  // L3 水位式：同 intersection_update
-    uint32_t po;
-    Set* o = coerce_setarg(vm, ARG(a), &po);
-    (void)po;
+    RootScope scope(vm);  // 本轮 o/drop 批量挂根，循环体末统一回收
+    Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, ARG(a))));
     List* drop = pyl_new_list(vm);
-    gc_pin(vm, v_ptrv(drop));
+    scope.keep(v_ptrv(drop));
     Value vo;
     for (uint32_t i = 0; i < s->items->esize; i++) {
       Value k = s->items->entries[i].k;
       if (k != VAL_UNDEF && dict_get(vm, o->items, k, &vo)) list_push(vm, drop, k);
     }
     for (uint32_t i = 0; i < drop->size; i++) dict_del(vm, s->items, drop->items[i]);
-    gc_unpin_frame(vm, pf);
   }
   return VAL_NONE;
 }
 static Value m_set_symdiff_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* s = as_set(vm, MSELF, "symmetric_difference_update");
   set_check_mutable(vm, s, "symmetric_difference_update");
-  uint32_t pf = gc_pin_frame(vm);  // L3 水位式：o/drop/add 批量挂根
-  uint32_t po_;
-  Set* o = coerce_setarg(vm, MARG(1), &po_);
-  (void)po_;
+  RootScope scope(vm);  // o/drop/add 批量挂根，函数末统一回收
+  Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, MARG(1))));
   // s Δ o = (s−o) ∪ (o−s)：两份名单都按"原始 s"判定后再执行，
   // 否则先删共享元素会导致 o 侧把它们当作"不在 s"而加回
   List* drop = pyl_new_list(vm);   // s 中与 o 共享 → 删
-  gc_pin(vm, v_ptrv(drop));        // 建即钉（2026-11-24 R5b）：add 的 ctor 分配窗会收走未挂根的 drop
+  scope.keep(v_ptrv(drop));
   List* add = pyl_new_list(vm);    // o 中不在 s → 加
-  gc_pin(vm, v_ptrv(add));
+  scope.keep(v_ptrv(add));
   Value vo;
   for (uint32_t i = 0; i < s->items->esize; i++) {
     Value k = s->items->entries[i].k;
@@ -1471,7 +1449,6 @@ static Value m_set_symdiff_update(VM& vm, uint32_t args_base, int nargs, Dict*) 
   }
   for (uint32_t i = 0; i < drop->size; i++) dict_del(vm, s->items, drop->items[i]);
   for (uint32_t i = 0; i < add->size; i++) dict_set(vm, s->items, add->items[i], VAL_NONE);
-  gc_unpin_frame(vm, pf);
   return VAL_NONE;
 }
 // 产新集合族（frozen 随 receiver）
@@ -1493,12 +1470,10 @@ static Value m_set_intersection(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* acc = set_copy_of(vm, s);
   Rooted<Set*> racc(vm, acc);  // L3：acc 跨轮持续挂根（rebind 换持旧值交 GC）
   for (int a = 1; a < nargs; a++) {
-    uint32_t pf = gc_pin_frame(vm);  // L3 水位式：o/na 每轮挂根统一回收
-    uint32_t po;
-    Set* o = coerce_setarg(vm, ARG(a), &po);
-    (void)po;
+    RootScope scope(vm);  // 本轮 o/na 挂根，循环体末统一回收
+    Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, ARG(a))));
     Set* na = pyl_new_set(vm, s->frozen != 0);
-    gc_pin(vm, v_ptrv(na));
+    scope.keep(v_ptrv(na));
     Value vo;
     for (uint32_t i = 0; i < acc->items->esize; i++) {
       Value k = acc->items->entries[i].k;
@@ -1506,7 +1481,6 @@ static Value m_set_intersection(VM& vm, uint32_t args_base, int nargs, Dict*) {
     }
     racc.rebind(na);  // 换持后 na 由 racc 护（旧 acc 交 GC），再退本轮水位
     acc = na;
-    gc_unpin_frame(vm, pf);
   }
   return v_ptrv(acc);
 }
@@ -1514,14 +1488,11 @@ static Value m_set_difference(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* s = as_set(vm, MSELF, "difference");
   Rooted<Set*> drops(vm, pyl_new_set(vm, false));  // L3：构造窗挂根
   for (int a = 1; a < nargs; a++) {
-    uint32_t pf = gc_pin_frame(vm);  // L3 水位式：o 每轮挂根
-    uint32_t po;
-    Set* o = coerce_setarg(vm, ARG(a), &po);
-    (void)po;
+    RootScope scope(vm);  // 本轮 o 挂根，循环体末统一回收
+    Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, ARG(a))));
     for (uint32_t i = 0; i < o->items->esize; i++)
       if (o->items->entries[i].k != VAL_UNDEF)
         dict_set(vm, drops->items, o->items->entries[i].k, VAL_NONE);
-    gc_unpin_frame(vm, pf);
   }
   Value vo;
   Rooted<Set*> out(vm, pyl_new_set(vm, s->frozen != 0));  // L3：构造窗挂根
@@ -1534,52 +1505,47 @@ static Value m_set_difference(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value m_set_symdiff(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Set* s = as_set(vm, MSELF, "symmetric_difference");
-  uint32_t po;
-  Set* o = coerce_setarg(vm, MARG(1), &po);  // 挂根（2026-11-23）：pyl_arith 集合环有重入
-  Value r = pyl_arith(vm, OP_BXOR, v_ptrv(s), v_ptrv(o));
-  gc_unpin(vm, po);
-  return r;
+  RootScope scope(vm);
+  Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, MARG(1))));  // 挂根：pyl_arith 集合环有重入
+  return pyl_arith(vm, OP_BXOR, v_ptrv(s), v_ptrv(o));
 }
 static Value m_set_issubset(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Set* s = as_set(vm, MSELF, "issubset");
-  uint32_t po;
-  Set* o = coerce_setarg(vm, MARG(1), &po);
+  RootScope scope(vm);
+  Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, MARG(1))));
   Value vo;
   bool sub = true;
   for (uint32_t i = 0; i < s->items->esize; i++) {
     Value k = s->items->entries[i].k;
     if (k != VAL_UNDEF && !dict_get(vm, o->items, k, &vo)) { sub = false; break; }
   }
-  gc_unpin(vm, po);
   return sub ? VAL_TRUE : VAL_FALSE;
 }
 static Value m_set_issuperset(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Set* s = as_set(vm, MSELF, "issuperset");
-  uint32_t po;
-  Set* o = coerce_setarg(vm, MARG(1), &po);
+  RootScope scope(vm);
+  Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, MARG(1))));
   Value vo;
   bool sup = true;
   for (uint32_t i = 0; i < o->items->esize; i++) {
     Value k = o->items->entries[i].k;
     if (k != VAL_UNDEF && !dict_get(vm, s->items, k, &vo)) { sup = false; break; }
   }
-  gc_unpin(vm, po);
   return sup ? VAL_TRUE : VAL_FALSE;
 }
 static Value m_set_isdisjoint(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Set* s = as_set(vm, MSELF, "isdisjoint");
-  uint32_t po;
-  Set* o = coerce_setarg(vm, MARG(1), &po);
+  RootScope scope(vm);
+  Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, MARG(1))));
   Value vo;
   bool dis = true;
   for (uint32_t i = 0; i < s->items->esize; i++) {
     Value k = s->items->entries[i].k;
     if (k != VAL_UNDEF && dict_get(vm, o->items, k, &vo)) { dis = false; break; }
   }
-  gc_unpin(vm, po);
   return dis ? VAL_TRUE : VAL_FALSE;
 }
 
@@ -1956,7 +1922,7 @@ static Value m_ba_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
     b->size += n;
     return VAL_NONE;
   }
-  uint32_t pin = gc_pin(vm, MSELF);  // 迭代源可为生成器：跨 resume 挂根（接收者防御钉）
+  PinGuard pin(vm, MSELF);  // 迭代源可为生成器：跨 resume 挂根（接收者防御钉）
   IterGuard ig(vm, src);  // it 挂根（同 m_list_extend——2026-11-24 csv 轮审计收编）
   Value out;
   while (ig.next(&out)) {
@@ -1964,9 +1930,8 @@ static Value m_ba_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
     if (!v_as_int64(vm, out, &v) || v < 0 || v > 255)
       pyl_error(vm, EXC_VALUE, "byte must be in range(0, 256)");
     bytearray_push(vm, b, (uint8_t)v);
-    vm.co->stack[pin] = MSELF;
+    pin.rebind(MSELF);
   }
-  gc_unpin(vm, pin);
   return VAL_NONE;
 }
 

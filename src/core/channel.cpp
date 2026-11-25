@@ -143,10 +143,8 @@ static void worker_run(VM& vm, void* ud) {
       v_ptrv(pyl_str_raw(vm, c.args_ser->data(), (uint32_t)c.args_ser->size())),
       v_ptrv(cl)};
   for (int cid : *c.cids) list_push(vm, cl, pyl_int(vm, cid));
-  uint32_t pin[4];
-  for (int i = 0; i < 4; i++) pin[i] = gc_pin(vm, argv[i]);
+  // 传不钉（2026-11-25）：argv 只作为实参传出（pyl_call 入口先压栈成根）——无需 pin
   Value out = pyl_call(vm, th_main, argv, 4);  // 异常直接上抛（落点在外层 thread_body）
-  for (int i = 3; i >= 0; i--) gc_unpin(vm, pin[i]);
   // L3：out 仅存 C 局部——strvalue 对非 str 返回值会跑 __str__（重入可触发 GC）
   PinGuard pout(vm, out);
   c.text = pyl_strvalue(vm, out);
@@ -556,16 +554,14 @@ static Value n_mod_classes(VM& vm, uint32_t ab, int nargs, Dict*) {
   if (!(v_is_ptr(mv) && v_ptr(mv)->tt == T_MODULE))
     pyl_error(vm, EXC_TYPE, "__th_mod_classes expects module");
   Module* m = (Module*)v_ptr(mv);
-  Dict* out = pyl_new_dict(vm);
+  Rooted<Dict*> out(vm, pyl_new_dict(vm));  // 构造窗：dict_set 实例键重入
   if (m->globals) {
-    uint32_t pin = gc_pin(vm, v_ptrv(out));
     for (uint32_t i = 0; i < m->globals->esize; i++) {
       Entry& e = m->globals->entries[i];
       if (e.k == VAL_UNDEF || e.v == VAL_UNDEF) continue;
       if (v_is_ptr(e.v) && v_ptr(e.v)->tt == T_TYPE)
-        dict_set(vm, (Dict*)v_ptr(vm.co->stack[pin]), e.k, e.v);
+        dict_set(vm, out, e.k, e.v);
     }
-    gc_unpin(vm, pin);
   }
   return v_ptrv(out);
 }
@@ -578,15 +574,13 @@ static Value n_wrap_list(VM& vm, uint32_t ab, int nargs, Dict*) {
   if (!(v_is_ptr(lv) && v_ptr(lv)->tt == T_LIST))
     pyl_error(vm, EXC_TYPE, "__th_wrap_list expects a list");
   List* src = (List*)v_ptr(lv);
-  List* out = pyl_new_list(vm);
-  uint32_t pin = gc_pin(vm, v_ptrv(out));
+  Rooted<List*> out(vm, pyl_new_list(vm));
   for (uint32_t i = 0; i < src->size; i++) {
     int64_t cid;
     if (!v_as_int64(vm, src->items[i], &cid))
       pyl_error(vm, EXC_TYPE, "__th_wrap_list expects ints");
     list_push(vm, out, mk_chan_handle(vm, (int)cid));
   }
-  gc_unpin(vm, pin);
   return v_ptrv(out);
 }
 

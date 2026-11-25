@@ -312,15 +312,12 @@ static Value rd_sample(VM& vm, uint32_t args_base, int nargs, Dict*) {
   int64_t k;
   if (!v_as_int64(vm, ARG(1), &k) || k < 0)
     pyl_error(vm, EXC_VALUE, "sample: k must be non-negative int");
-  List* l = pyl_new_list(vm);
-  uint32_t pin = gc_pin(vm, v_ptrv(l));  // 物化跨 iternext（可入脚本 __next__ 触发 GC）
+  Rooted<List*> l(vm, pyl_new_list(vm));  // 物化跨 iternext（可入脚本 __next__ 触发 GC）
   IterGuard ig(vm, ARG(0));  // it 挂根（2026-11-24 csv 轮审计收编）
   Value out;
   while (ig.next(&out)) list_push(vm, l, out);
-  if (k > (int64_t)l->size) {
-    gc_unpin(vm, pin);
+  if (k > (int64_t)l->size)
     pyl_error(vm, EXC_VALUE, "sample larger than population");
-  }
   for (int64_t i = 0; i < k; i++) {
     int64_t j = i + (int64_t)(rng_next() % (uint64_t)(l->size - (uint32_t)i));
     Value t = l->items[i];
@@ -328,7 +325,6 @@ static Value rd_sample(VM& vm, uint32_t args_base, int nargs, Dict*) {
     l->items[j] = t;
   }
   l->size = (uint32_t)k;
-  gc_unpin(vm, pin);
   return v_ptrv(l);
 }
 // getrandbits(k)：k∈[1,63]（无符号 64 位需 BigInt，暂不提供——上限 63 避符号位）
@@ -845,7 +841,6 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs) 
       Str* raw = readfd(fo);  // v0.11：enc 非空按编码解码
       out = v_ptrv(enc ? pyl_codec_decode(vm, (const uint8_t*)raw->data, raw->len, enc, errs)
                        : raw);
-      vm.co->stack[pin_o] = out;
     }
     close(fo);
     if (po[0]) unlink(po);
@@ -855,7 +850,6 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs) 
       Str* raw = readfd(fe);
       errv = v_ptrv(enc ? pyl_codec_decode(vm, (const uint8_t*)raw->data, raw->len, enc, errs)
                         : raw);
-      vm.co->stack[pin_e] = errv;
     }
     close(fe);
     if (pe[0]) unlink(pe);
@@ -1036,19 +1030,16 @@ static Value json_from_yy(VM& vm, yyjson_val* node, int depth) {
       return v_ptrv(l);
     }
     case YYJSON_TYPE_OBJ: {
-      Dict* d = pyl_new_dict(vm);
-      uint32_t pin = gc_pin(vm, v_ptrv(d));
+      Rooted<Dict*> d(vm, pyl_new_dict(vm));
       yyjson_obj_iter it;
       yyjson_obj_iter_init(node, &it);
       yyjson_val* key = nullptr;  // R12：规范 §8 创建即 nullptr
       while ((key = yyjson_obj_iter_next(&it))) {
-        uint32_t kpin =
-            gc_pin(vm, v_ptrv(pyl_str_new(vm, yyjson_get_str(key), yyjson_get_len(key), false)));
+        // 键串跨递归 json_from_yy 保活（守卫形态；原"钉后从槽读回"改为直接持有）
+        Rooted<Str*> rk(vm, pyl_str_new(vm, yyjson_get_str(key), yyjson_get_len(key), false));
         Value v = json_from_yy(vm, yyjson_obj_iter_get_val(key), depth + 1);
-        dict_set(vm, d, vm.co->stack[kpin], v);
-        gc_unpin(vm, kpin);
+        dict_set(vm, d, v_ptrv(rk), v);
       }
-      gc_unpin(vm, pin);
       return v_ptrv(d);
     }
     default:
@@ -1086,7 +1077,7 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
     return out;
   }
   if (!v_is_ptr(v)) return yyjson_mut_null(doc);
-  uint32_t pin = gc_pin(vm, v);
+  PinGuard pin(vm, v);  // v 跨下方各分支的重入（__json__/default/__str__ 钩子、递归）保活
   GCObject* o = v_ptr(v);
   yyjson_mut_val* out = nullptr;
   switch (o->tt) {
@@ -1096,10 +1087,8 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
       break;
     }
     case T_LIST: case T_TUPLE: {
-      if (ctx.active.count(o)) {  // ② 循环引用（v0.11，CPython 语义替代静默 null）
-        gc_unpin(vm, pin);
+      if (ctx.active.count(o))  // ② 循环引用（v0.11，CPython 语义替代静默 null）
         pyl_error(vm, EXC_VALUE, "Circular reference detected");
-      }
       if (o->tt == T_LIST) ctx.active.insert(o);
       out = yyjson_mut_arr(doc);
       // UAF 修复（2026-11-23）：list 的 items/size 不得缓存跨轮——递归内
@@ -1121,17 +1110,15 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
     }
     case T_DICT: {
       Dict* d = (Dict*)o;
-      if (ctx.active.count(o)) {  // ② 循环引用（同 list）
-        gc_unpin(vm, pin);
+      if (ctx.active.count(o))  // ② 循环引用（同 list）
         pyl_error(vm, EXC_VALUE, "Circular reference detected");
-      }
       ctx.active.insert(o);
       out = yyjson_mut_obj(doc);
       if (!ctx.sort_keys) {
         for (uint32_t k = 0; k < d->esize; k++) {
           Value kv0 = d->entries[k].k;  // 位级先拷贝：strvalue 重入（用户 __str__）可
           if (kv0 == VAL_UNDEF) continue;  // rehash/增删——重入后 entries 下标 k 不可信
-          uint32_t kpin = gc_pin(vm, kv0);
+          PinGuard kpin(vm, kv0);
           Str* ks = pyl_strvalue(vm, kv0);  // 键 str() 化（可重入脚本）
           yyjson_mut_val* kv = yyjson_mut_strncpy(doc, ks->data, ks->len);
           // 值经 dict_get 重取（键对象位级不变=同键，取现值位；键被重入删除 → 跳过
@@ -1139,24 +1126,26 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
           Value cur;
           bool live = dict_get(vm, d, kv0, &cur);
           yyjson_mut_val* vv = live ? json_to_yy(vm, doc, cur, depth + 1, ctx) : nullptr;
-          gc_unpin(vm, kpin);
           if (vv) yyjson_mut_obj_add(out, kv, vv);
         }
       } else {  // ③ sort_keys：键 str() 化后按字典序。
         // 2026-11-23 pin 审计·json 另案收口：k 位级先拷贝 + 原键钉到发码毕（重入可
         // 删键+GC——下标复读错位与键对象失根后 dict_get 判据悬垂两类窗）；值改发码
         // 时 dict_get 重取现值（键被删 → 跳过；与非 sort_keys 分支同口径，且值不再
-        // 滞留 C++ vector 跨后续键 __str__ 重入——原实现两窗俱在）
-        struct KV { Str* k; Value key; uint32_t spin; uint32_t kp; };  // spin=键串/kp=原键保活槽
+        // 滞留 C++ vector 跨后续键 __str__ 重入——原实现两窗俱在）。
+        // 2026-11-25 去句柄化：原键与键串的根进作用域（原 KV::spin / KV::kp 两个句柄
+        // 与末尾逐个摘根退役）
+        RootScope scope(vm);
+        struct KV { Str* k; Value key; };
         std::vector<KV> kvs;
         kvs.reserve(d->elive);
         for (uint32_t k = 0; k < d->esize; k++) {
           Value kv0 = d->entries[k].k;  // 位级先拷贝（同上：重入后下标失效）
           if (kv0 == VAL_UNDEF) continue;
-          uint32_t kp = v_is_ptr(kv0) ? gc_pin(vm, kv0) : 0;  // 原键先钉（重入可删键+GC）
+          if (v_is_ptr(kv0)) scope.keep(kv0);  // 原键先钉（重入可删键+GC）
           Str* ks = pyl_strvalue(vm, kv0);
-          uint32_t sp = gc_pin(vm, v_ptrv(ks));
-          kvs.push_back({ks, kv0, sp, kp});
+          scope.keep(v_ptrv(ks));
+          kvs.push_back({ks, kv0});
         }
         std::sort(kvs.begin(), kvs.end(), [](const KV& a, const KV& b) {
           uint32_t n = a.k->len < b.k->len ? a.k->len : b.k->len;
@@ -1170,43 +1159,38 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
           yyjson_mut_val* vv = json_to_yy(vm, doc, cur, depth + 1, ctx);
           yyjson_mut_obj_add(out, key, vv);
         }
-        for (auto& e2 : kvs) { if (e2.kp) gc_unpin(vm, e2.kp); gc_unpin(vm, e2.spin); }
       }
       ctx.active.erase(o);
       break;
     }
     default: {  // 实例/set/bytes 等：① __json__ 实例协议（2026-11-22 借鉴轮 B：dataclass 零样板）
       // ② default 钩子或 TypeError（v0.11 对齐 CPython；原为实例 __str__ 降级字符串——170 同步）
+      //（v 自身由函数入口的 PinGuard 保活——原两处"回写保活槽"是同值重写，等价空操作）
+      RootScope scope(vm);
       if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) {
         Value hj = type_find_attr(vm, ((Instance*)v_ptr(v))->type, pyl_str_c(vm, "__json__"));
         if (hj != VAL_UNDEF) {
           Value r = pyl_call(vm, hj, &v, 1);
-          vm.co->stack[pin] = v;  // 钩子可触发 GC——回写保活槽
-          if (r == v) {
-            gc_unpin(vm, pin);
+          if (r == v)
             pyl_error(vm, EXC_VALUE, "__json__() returned self (infinite recursion)");
-          }
-          uint32_t pr = gc_pin(vm, r);  // r 跨递归 json_to_yy（__json__/default 钩子可触发 GC）保活
+          // 回调产物跨递归继续使用——真正需要根的就是这一种
+          scope.keep(r);
           out = json_to_yy(vm, doc, r, depth + 1, ctx);
-          gc_unpin(vm, pr);
           break;
         }
       }
       if (ctx.has_default) {
         Value dv = pyl_call(vm, ctx.deflt, &v, 1);
-        vm.co->stack[pin] = v;  // 回调可触发 GC——回写保活槽后递归
         // 钩子产物不再过钩子（CPython 语义——防自返回死循环）；仍不可序列化则 TypeError
         ctx.has_default = false;
         out = json_to_yy(vm, doc, dv, depth + 1, ctx);
         ctx.has_default = true;
         break;
       }
-      gc_unpin(vm, pin);
       pyl_error(vm, EXC_TYPE, "Object of type %s is not JSON serializable",
                 pyl_type_name(vm, v));
     }
   }
-  gc_unpin(vm, pin);
   return out;
 }
 
@@ -1521,8 +1505,7 @@ static Value os_listdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
   fs::path fp = dirarg ? fs::path(path_narrow(dirarg)) : fs::path(".");
 #endif
   if (!fs::is_directory(fp, ec)) pyl_error(vm, EXC_IO, "listdir: not a directory '%s'", dir);
-  List* l = pyl_new_list(vm);
-  uint32_t pin = gc_pin(vm, v_ptrv(l));
+  Rooted<List*> l(vm, pyl_new_list(vm));
   std::vector<std::string> names;  // 目录句柄存活期间不产生 GC 对象 → 先收集再入表
   for (fs::directory_iterator it(fp, ec), end; !ec && it != end; it.increment(ec)) {
 #ifdef _WIN32
@@ -1534,7 +1517,6 @@ static Value os_listdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (ec) pyl_error(vm, EXC_IO, "listdir failed '%s'", dir);
   std::sort(names.begin(), names.end());  // 平台序不稳定 → 排序保证可测
   for (auto& n : names) list_push(vm, l, v_ptrv(pyl_str_new(vm, n.data(), (uint32_t)n.size(), false)));
-  gc_unpin(vm, pin);
   return v_ptrv(l);
 }
 static Value os_mkdir(VM& vm, uint32_t args_base, int nargs, Dict*) {

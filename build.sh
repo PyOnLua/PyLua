@@ -59,6 +59,10 @@ if [ "$MODE" = "check" ]; then  # 静态检查档（2026-11-23 计划 L4）：�
   # 覆写旧指针 → FAIL；P2 成员无 NSDMI 仅提示（GC 结构体走构造点人工审计约定）
   python tools/check_ptr_hygiene.py || exit 1
   echo "== check: ptr_hygiene PASS =="
+  # R16/R17 对照（2026-11-25 去句柄化轮）：两条新规则须"该报的报得出、不该报的不报"
+  #（检测手段的"没报"与"没跑起来"外表一样——对照不绿即门禁失效）
+  python -X utf8 tools/r16_r17_controls.py || exit 1
+  echo "== check: R16/R17 controls PASS =="
   # getenv 编码门禁（2026-11-24 台账③）：中文 env 值端到端——CRT 的 ACP(如 cp936)
   # 字节必须经宽通道转码为 UTF-8 str（此前的缺陷形态：GBK 字节原样当 UTF-8 返回）。
   # 名保持 ASCII（bash 赋值位不收非 ASCII 名）；值走完整 ACP→UTF-8 路径

@@ -160,12 +160,12 @@ void rt_run_prelude(VM& vm) {
     return;
   }
   // 环境直接绑定 builtins：类定义落入内建命名空间。
-  // 装载器挂根（帧级水位统一回收）：p 为调用方裸传参，fn 在压参入栈（成根）之前仅存
+  // 装载器挂根（作用域统一回收）：p 为调用方裸传参，fn 在压参入栈（成根）之前仅存
   // C 局部——二者都要跨下面的 pyl_call（跑 prelude 脚本——GC 点）
-  uint32_t pf = gc_pin_frame(vm);
-  gc_pin(vm, v_ptrv(p));
+  RootScope scope(vm);
+  scope.keep(v_ptrv(p));
   Function* fn = (Function*)gc_alloc(vm, T_FUNCTION, sizeof(Function) + sizeof(Upvalue*));
-  gc_pin(vm, v_ptrv(fn));
+  scope.keep(v_ptrv(fn));
   fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));  // 数组指针先定（后经它预清）
   fn->p = nullptr;       // 先清（2026-11-23）：gc_alloc 不清零，半建对象被回收扫到时不读垃圾字段
   fn->nupvals = 0;       // 计数字段先行归零（垃圾上界=trav 越界读；upvals[0] 预空配 trav 判空）
@@ -181,7 +181,6 @@ void rt_run_prelude(VM& vm) {
   u->next_open = nullptr;
   fn->upvals[0] = u;  // u 已链入 pinned fn——无中间分配点，无需单独 pin
   pyl_call(vm, v_ptrv(fn), nullptr, 0);
-  gc_unpin_frame(vm, pf);
   static const struct { ExcKind k; const char* name; } EXC_MAP[] = {
     {EXC_BASE, "BaseException"}, {EXC_EXCEPTION, "Exception"}, {EXC_TYPE, "TypeError"},
     {EXC_VALUE, "ValueError"}, {EXC_NAME, "NameError"}, {EXC_ATTRIBUTE, "AttributeError"},
@@ -214,17 +213,17 @@ void rt_run_prelude(VM& vm) {
 // 拿到部分填充 globals——循环导入语义同 import.cpp）
 // ============================================================
 static Module* exec_std_module(VM& vm, const char* name, Proto* p) {
-  // 装载器挂根（帧级水位统一回收，import.cpp exec_module_proto 同型）：p 裸传参；
+  // 装载器挂根（作用域统一回收，import.cpp exec_module_proto 同型）：p 裸传参；
   // m、fn 在入根之前仅存 C 局部——都要跨下面的模块体执行（pyl_call——GC 点）
-  uint32_t pf = gc_pin_frame(vm);
-  gc_pin(vm, v_ptrv(p));
+  RootScope scope(vm);
+  scope.keep(v_ptrv(p));
   Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
-  gc_pin(vm, v_ptrv(m));
+  scope.keep(v_ptrv(m));
   m->name = nullptr;  // 先清（2026-11-23）：gc_alloc 不清零，半建对象被回收扫到时不读垃圾字段
   m->globals = nullptr;
-  auto setg = [&](const char* kn, Value vv) {  // 键钉槽（水位统一回收）
+  auto setg = [&](const char* kn, Value vv) {  // 临时键进作用域
     Str* k = pyl_str_c(vm, kn);
-    gc_pin(vm, v_ptrv(k));
+    scope.keep(v_ptrv(k));
     dict_set_str(vm, m->globals, k, vv);
   };
   m->name = pyl_str_c(vm, name);
@@ -232,7 +231,7 @@ static Module* exec_std_module(VM& vm, const char* name, Proto* p) {
   setg("__name__", v_ptrv(m->name));
   dict_set_str(vm, vm.modules, m->name, v_ptrv(m));  // 注册先于执行（循环导入）
   Function* fn = (Function*)gc_alloc(vm, T_FUNCTION, sizeof(Function) + sizeof(Upvalue*));
-  gc_pin(vm, v_ptrv(fn));
+  scope.keep(v_ptrv(fn));
   fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));  // 数组指针先定（后经它预清）
   fn->p = nullptr;       // 先清（2026-11-23）：gc_alloc 不清零，半建对象被回收扫到时不读垃圾字段
   fn->nupvals = 0;       // 计数字段先行归零（垃圾上界=trav 越界读；upvals[0] 预空配 trav 判空）
@@ -248,8 +247,7 @@ static Module* exec_std_module(VM& vm, const char* name, Proto* p) {
   u->next_open = nullptr;
   fn->upvals[0] = u;
   pyl_call(vm, v_ptrv(fn), nullptr, 0);
-  gc_unpin_frame(vm, pf);  // m 已注册 modules、fn 执行毕——槽位统一回收
-  return m;
+  return m;  // m 已注册 modules、fn 执行毕——作用域出口统一回收
 }
 
 // 名字 → 统一解析链 → 注册执行；未命中（内嵌/文件皆无）返回 nullptr
