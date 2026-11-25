@@ -799,6 +799,26 @@ static void gc_ensure_del_str(VM& vm) {  // notneedpin
   if (!vm.gc.del_str) vm.gc.del_str = pyl_str_c(vm, "__del__");
 }
 
+// 复活收尾（sweep 前）：本轮中途被复活的子图里可能有弱引用 w——w 现在活着，它指的对象
+// 却仍是将死（弱语义不保活 referent），sweep 释放后 w() 交出尸体。两个复活口都会造出
+// 这种 w：① 带回调弱引用复活 referent（gc_clear_weakrefs），② gc_prepare_finalizers 复活
+// __del__ 实例及其子图。第一遍扫描时 w 自己还是垃圾（按 (a) 跳过），或排在复活源之前
+//（2026-11-25 审核报告坐实并复现：带 __del__ 的实例持有 weakref.ref(B)，三者同轮不可达
+// ——__del__ 里 self.w() 读到已释放的 B）。这里把"自己活着、referent 将死"的弱引用清空：
+// 回调不发（垃圾弱引用的回调本就不发，(a) 同口径）；w() 得 None（CPython 3.4+ 同口径：
+// 先把可终结对象连同强引用子图挪回可达，再清指向不可达对象的全部弱引用）。
+// 只在本轮确有复活时调用（无复活则第一遍已覆盖全部情况）
+static void gc_clear_revived_weakrefs(VM& vm, bool minor) {  // notneedpin
+  for (WeakRef* w = vm.weak_head; w; w = w->next) {
+    if (gc_is_dying(vm, (GCObject*)w, minor)) continue;
+    Value ref = w->referent;
+    if (!v_is_ptr(ref)) continue;  // 已清/恒 None
+    if (!gc_is_dying(vm, v_ptr(ref), minor)) continue;
+    w->referent = VAL_NONE;
+    w->callback = VAL_NONE;
+  }
+}
+
 // B1：__del__ 终结预扫（propagate 后 sweep 前，与 gc_clear_weakrefs 同位）。
 // 原 defer 发生在 sweep 内且只复活实例本体——同轮 sweep 照常释放其 attrs/子对象，
 // drain 的 __del__ 读 self.x 即 UAF（stress 必现）。此处对将死实例 mark+propagate
@@ -822,7 +842,10 @@ static void gc_prepare_finalizers(VM& vm, bool minor) {
     mark_obj_gray(vm, o);
     resurrected = true;
   }
-  if (resurrected) propagate_all(vm, minor);
+  if (resurrected) {
+    propagate_all(vm, minor);
+    gc_clear_revived_weakrefs(vm, minor);  // 复活子图里的弱引用：referent 仍将死者清空
+  }
 }
 
 // 释放核（strtab 摘除 / open upvalue 摘链 / co_roots 摘除 / payload / 投毒 / 归还）
@@ -1839,7 +1862,10 @@ void gc_clear_weakrefs(VM& vm, bool minor) {
     w->callback = VAL_NONE;  // 单次语义（CPython 同）
     resurrected = true;
   }
-  if (resurrected) propagate_all(vm, minor);
+  if (resurrected) {
+    propagate_all(vm, minor);
+    gc_clear_revived_weakrefs(vm, minor);  // 排在本条之前、当时还是垃圾的弱引用：补清
+  }
 }
 // drain（gc_check / gc_full 入口）：cb(referent)。freeze 守卫——编译/序列化等 freeze
 // 窗内不跑回调（窗内不该出现用户代码；队中未 drain 的对因此无回收窗口），队列延迟至
