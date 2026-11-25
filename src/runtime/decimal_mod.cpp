@@ -188,6 +188,7 @@ static Value dm_copy_sign(VM& vm, uint32_t ab, int na, Dict*) {
   Value self = dm_self(vm, ab);
   RootScope scope(vm);  // 操作数的根进作用域
   OpSlots s = dm_ops(vm, scope, ab, na, 1, false);
+  if (s.n < 1) pyl_error(vm, EXC_TYPE, "missing required argument");  // 缺参即报错：此前把空操作数直接交给 libmpdec（2026-11-25，审核报告"致命 30"）
   mpd_t* r = dec_mpd_new_checked(vm);
   uint32_t st = 0;
   mpd_qcopy(r, dec_ptr(self), &st);
@@ -204,6 +205,7 @@ static Value dm_compare(VM& vm, uint32_t ab, int na, Dict* kw) {
   Value self = dm_self(vm, ab);
   RootScope scope(vm);  // 操作数的根进作用域
   OpSlots s = dm_ops(vm, scope, ab, na, 1, true);  // float 允许（比较精确）
+  if (s.n < 1) pyl_error(vm, EXC_TYPE, "missing required argument");  // 缺参即报错：此前把空操作数直接交给 libmpdec（2026-11-25，审核报告"致命 30"）
   DecCtx* c = opt_ctx(vm, ab, na, kw, s.n + 1);
   mpd_context_t mc = dec_mpdctx(c);
   uint32_t st = 0;
@@ -219,6 +221,7 @@ static Value dm_compare_total_impl(VM& vm, uint32_t ab, int na, bool mag) {
   Value self = dm_self(vm, ab);
   RootScope scope(vm);  // 操作数的根进作用域
   OpSlots s = dm_ops(vm, scope, ab, na, 1, false);
+  if (s.n < 1) pyl_error(vm, EXC_TYPE, "missing required argument");  // 缺参即报错：此前把空操作数直接交给 libmpdec（2026-11-25，审核报告"致命 30"）
   mpd_t* res = dec_mpd_new_checked(vm);
   if (mag) mpd_compare_total_mag(res, dec_ptr(self), s.m[0]);
   else mpd_compare_total(res, dec_ptr(self), s.m[0]);
@@ -239,6 +242,7 @@ static Value dm_compare_signal(VM& vm, uint32_t ab, int na, Dict* kw) {
   Value self = dm_self(vm, ab);
   RootScope scope(vm);  // 操作数的根进作用域
   OpSlots s = dm_ops(vm, scope, ab, na, 1, true);
+  if (s.n < 1) pyl_error(vm, EXC_TYPE, "missing required argument");  // 缺参即报错：此前把空操作数直接交给 libmpdec（2026-11-25，审核报告"致命 30"）
   DecCtx* c = opt_ctx(vm, ab, na, kw, s.n + 1);
   mpd_context_t mc = dec_mpdctx(c);
   mpd_t* rr = dec_mpd_new_checked(vm);
@@ -738,6 +742,7 @@ static Value cm_divmod(VM& vm, uint32_t ab, int na, Dict*) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   RootScope scope(vm);  // 操作数的根进作用域
   OpSlots s = dm_ops(vm, scope, ab, na, 2, false);
+  if (s.n < 2) pyl_error(vm, EXC_TYPE, "missing required argument");  // 缺参即报错：此前把空操作数直接交给 libmpdec（2026-11-25，审核报告"致命 30"）
   mpd_context_t mc = dec_mpdctx(c);
   mpd_t* q = dec_mpd_new_checked(vm);
   mpd_t* r = dec_mpd_new_checked(vm);
@@ -758,6 +763,7 @@ static Value cm_ceilfloor(VM& vm, uint32_t ab, int na, bool ceil) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   RootScope scope(vm);  // 操作数的根进作用域
   OpSlots s = dm_ops(vm, scope, ab, na, 1, false);
+  if (s.n < 1) pyl_error(vm, EXC_TYPE, "missing required argument");  // 缺参即报错：此前把空操作数直接交给 libmpdec（2026-11-25，审核报告"致命 30"）
   mpd_context_t mc = dec_mpdctx(c);
   mc.round = ceil ? MPD_ROUND_CEILING : MPD_ROUND_FLOOR;
   mpd_t* r = dec_mpd_new_checked(vm);
@@ -874,6 +880,7 @@ static Value cm_to_sci_string(VM& vm, uint32_t ab, int na, Dict*) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   RootScope scope(vm);  // 操作数的根进作用域
   OpSlots s = dm_ops(vm, scope, ab, na, 1, false);
+  if (s.n < 1) pyl_error(vm, EXC_TYPE, "missing required argument");  // 缺参即报错：此前把空操作数直接交给 libmpdec（2026-11-25，审核报告"致命 30"）
   char* str = mpd_to_sci(s.m[0], c->capitals);
   if (!str) pyl_error(vm, EXC_MEMORY, "decimal: out of memory");
   std::string r(str);
@@ -884,6 +891,7 @@ static Value cm_to_eng_string(VM& vm, uint32_t ab, int na, Dict*) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   RootScope scope(vm);  // 操作数的根进作用域
   OpSlots s = dm_ops(vm, scope, ab, na, 1, false);
+  if (s.n < 1) pyl_error(vm, EXC_TYPE, "missing required argument");  // 缺参即报错：此前把空操作数直接交给 libmpdec（2026-11-25，审核报告"致命 30"）
   char* str = mpd_to_eng(s.m[0], c->capitals);
   if (!str) pyl_error(vm, EXC_MEMORY, "decimal: out of memory");
   std::string r(str);
@@ -895,6 +903,7 @@ static Value cm_number_class(VM& vm, uint32_t ab, int na, Dict*) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   RootScope scope(vm);  // 操作数的根进作用域
   OpSlots s = dm_ops(vm, scope, ab, na, 1, false);
+  if (s.n < 1) pyl_error(vm, EXC_TYPE, "missing required argument");  // 缺参即报错：此前把空操作数直接交给 libmpdec（2026-11-25，审核报告"致命 30"）
   mpd_context_t mc = dec_mpdctx(c);
   const char* r = mpd_class(s.m[0], &mc);
   return v_ptrv(pyl_str_c(vm, r));
