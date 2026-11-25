@@ -52,7 +52,8 @@ static bool stdlib_is_plz(const std::string& r) {  // notneedpin
   const char* e = r.c_str() + r.size() - 4;
   if (e[0] != '.' || (e[1] | 32) != 'p' || (e[2] | 32) != 'l' || (e[3] | 32) != 'z')
     return false;
-  return fs::is_regular_file(r);
+  std::error_code ec;
+  return fs::is_regular_file(r, ec);  // ec 重载：抛异常重载在 -fno-exceptions 下 std::terminate（审核报告高危 29）
 }
 
 static void stdlib_roots(VM& vm, std::vector<std::string>& roots) {  // notneedpin

@@ -166,7 +166,8 @@ static bool is_plz_root(const std::string& r) {  // notneedpin
   const char* e = r.c_str() + (r.size() - 4);
   if (e[0] != '.' || (e[1] | 32) != 'p' || (e[2] | 32) != 'l' || (e[3] | 32) != 'z')
     return false;
-  return fs::is_regular_file(r);
+  std::error_code ec;
+  return fs::is_regular_file(r, ec);  // ec 重载（审核报告高危 29）：抛异常重载在本构建下 std::terminate
 }
 
 // 点分模块名 → 相对路径段（"a.b.c" → "a/b/c"；无点原样）
@@ -189,10 +190,14 @@ static bool module_locatable(VM& vm, const std::vector<std::string>& roots, cons
                                  rel + "/__init__.pyl", rel + "/__init__.py", rel + "/__init__.plc" };
   for (auto& r : roots) {  // nokeep: zip 查找 / 读取不跑用户代码（分类器保守判重入）
     bool z = is_plz_root(r);
-    for (const auto& c : cands)
-      if (z ? pyl_zip_locate(vm, r.c_str(), c.c_str())
-            : fs::is_regular_file((r + "/" + c).c_str()))
-        return true;
+    for (const auto& c : cands) {  // nokeep: zip 查找不跑用户代码（分类器保守判重入）
+      if (z) {
+        if (pyl_zip_locate(vm, r.c_str(), c.c_str())) return true;
+        continue;
+      }
+      std::error_code ec;
+      if (fs::is_regular_file(r + "/" + c, ec)) return true;  // ec 重载（审核报告高危 29）
+    }
   }
   return false;
 }
@@ -448,8 +453,8 @@ Module* pyl_import_module(VM& vm, Str* name) {
     //（省编译；module_name 一并重锚——第三方工具产的 .plc 亦可正确相对导入）
     Proto* p = nullptr;
     std::string plc_path = from_archive ? std::string() : plc_neighbor_of(found);
-    if (!from_archive && !plc_path.empty() && fs::is_regular_file(plc_path.c_str())) {
-      std::error_code e1, e2;
+    std::error_code e1, e2;
+    if (!from_archive && !plc_path.empty() && fs::is_regular_file(plc_path, e1)) {  // ec 重载（审核报告高危 29）
       auto tp = fs::last_write_time(plc_path, e1);   // .plc mtime
       auto ty = fs::last_write_time(found, e2);      // 源码 mtime
       if (!e1 && !e2 && tp >= ty) {                  // 陈旧判据：plc < 源码（用户口径）
@@ -533,7 +538,8 @@ Module* pyl_import_module(VM& vm, Str* name) {
       free(real);
       return import_pil_module(vm, name, keep);
     }
-    if (fs::is_regular_file(cand.c_str()))
+    std::error_code ec;
+    if (fs::is_regular_file(cand, ec))  // ec 重载（审核报告高危 29）
       return import_pil_module(vm, name, cand);
   }
   // 内嵌懒载回退（2026-11-23 ctypes 轮）：embed 构建下 LAZY 名单模块（threads/
