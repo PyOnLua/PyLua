@@ -602,12 +602,15 @@ void aio_poll(AioState& st, int timeout_ms) {  // notneedpin
   int timeout = timeout_ms < 0 ? -1 : timeout_ms;
   int n = epoll_wait(st.pollfd, evs, 64, timeout);
   for (int i = 0; i < n; i++) {
-    if (evs[i].data.fd == st.wake_fd) { wake_drain(st); continue; }
+    // 先拷进局部变量再入队：epoll_event 是 packed 结构，GCC 14 起不允许把它的字段绑定到引用
+    //（pair 的初始化列表形参是 const T&）——原先直接 push_back({evs[i].data.fd, ...}) 编不过
+    int fd = evs[i].data.fd;
+    if (fd == st.wake_fd) { wake_drain(st); continue; }
     bool wr = evs[i].events & EPOLLOUT;
     bool rd = evs[i].events & EPOLLIN;
     // B9：每兴趣恰一条（原 rd&&!wr 分支重复入队同一读 watcher，rd&&wr 三条）
-    if (rd) ready.push_back({evs[i].data.fd, false});
-    if (wr) ready.push_back({evs[i].data.fd, true});
+    if (rd) ready.push_back({fd, false});
+    if (wr) ready.push_back({fd, true});
   }
 #elif defined(AIO_BACKEND_KQUEUE)
   struct kevent kevs[64];

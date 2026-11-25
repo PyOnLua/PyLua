@@ -3,7 +3,12 @@
 // 铁律：调度循环内不得创建非平凡析构局部对象（longjmp 穿越）。
 
 #include "../pyl.h"
-#include <io.h>
+#ifdef _WIN32
+#include <io.h>           // _write（traceback / 调试输出）
+#else
+#include <unistd.h>
+#define _write write      // POSIX：原先无条件包含 <io.h>，g++ 下编不过（2026-11-26 实测）
+#endif
 
 namespace pyl {
 

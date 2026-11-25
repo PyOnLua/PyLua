@@ -26,6 +26,7 @@
 #include <unistd.h>
 #include <utime.h>
 #include <sys/stat.h>
+#define MAX_PATH 4096     // 可执行文件路径缓冲上限（Win 侧由 windows.h 给出；g++ 下未定义即编译错）
 #endif
 
 namespace pyl {
@@ -1706,9 +1707,6 @@ static Value os_getpid(VM& vm, uint32_t, int, Dict*) {  // notneedpin
 #endif
 }
 
-#ifndef _WIN32
-extern char** environ;
-#endif
 // environ：进程启动时快照 dict（变更不回写进程环境——CPython 需 putenv 同步，本仓
 // 不提供写路径；os.getenv 取实时值仍可读）
 static Dict* make_environ(VM& vm) {  // notneedpin
@@ -1734,8 +1732,10 @@ static Dict* make_environ(VM& vm) {  // notneedpin
     FreeEnvironmentStringsW(env);
   }
 #else
-  // POSIX：值按 preferred 编码边界转码（UTF-8 locale 直通；键惯例 ASCII 保留原样）
-  for (char** e = environ; e && *e; e++) {
+  // POSIX：值按 preferred 编码边界转码（UTF-8 locale 直通；键惯例 ASCII 保留原样）。
+  // environ 取全局符号（<unistd.h> 声明）——原先在命名空间内另写 extern，声明出的是
+  // pyl::environ，g++ 链接期未定义（2026-11-26 实测）
+  for (char** e = ::environ; e && *e; e++) {
     char* eq = strchr(*e, '=');
     if (eq && eq != *e) {
       Str* k = pyl_str_new(vm, *e, (uint32_t)(eq - *e), false);

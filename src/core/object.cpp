@@ -1,7 +1,12 @@
 // object.cpp — 对象构造器与值语义：容器、hash/eq/cmp、属性/下标/迭代协议。
 
 #include "../pyl.h"
-#include <io.h>
+#ifdef _WIN32
+#include <io.h>           // _write（诊断输出）
+#else
+#include <unistd.h>
+#define _write write      // POSIX：原先无条件包含 <io.h>，g++ 下编不过（2026-11-26 实测）
+#endif
 
 namespace pyl {
 
