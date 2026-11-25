@@ -1,0 +1,17 @@
+1 r ['enter-1', 'enter-2', 'exit-2', 'exit-1']
+2 r ['fin-inner', 'fin-outer']
+3 r ['enter-3', 'fin-a', 'exit-3']
+4 r ['enter-4', 'exit-4', 'fin-b']
+5 ['enter-5', ('body', 0), 'after-loop', 'exit-5', 'after-with']
+6 [('body', 0), 'after-loop', 'fin-c', 'after-try']
+7 [('body', 0), ('body', 2)] ['after-loop', 'fin-d']
+8 ['enter-8', ('body', 0), ('body', 2), 'after-loop', 'exit-8']
+9 ['enter-9', ('body', 0), 'exit-9', ('after-with', 0), 'enter-9', 'exit-9']
+10 [('body', 0), 'fin-e', 'fin-e', ('body', 2), 'fin-e', 'fin-e', 'end']
+11 [('inner-after', 0), 'fin-f', ('inner-after', 1), 'fin-f']
+13 10 ['enter-13', 'fin-g', 'exit-13']
+14 ['enter-14', 'exit-14', ('after-with', 0), 'enter-14', 'exit-14', 'after-loop', 'fin-h']
+15 2
+16 3
+17 ['f16fin', 'enter-17a', 'enter-17b', 'exit-17b', 'exit-17a', 'fin-i', 'caught boom']
+18 [('w', 1), 'fin-j', 'fin-j', ('w', 3), 'fin-j', ('w', 4), 'fin-j']

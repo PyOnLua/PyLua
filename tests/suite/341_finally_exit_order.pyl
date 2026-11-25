@@ -1,0 +1,172 @@
+# 高危 19 / 21：with / finally 的退出顺序与循环交互（全部是合法 Python，期望输出取自 CPython）
+log = []
+class A:
+    def __init__(self, name):
+        self.name = name
+    def __enter__(self):
+        log.append('enter-' + self.name)
+        return self
+    def __exit__(self, *e):
+        log.append('exit-' + self.name)
+        return False
+def fin(name):
+    log.append('fin-' + name)
+def show(tag):
+    print(tag, log)
+    del log[:]
+
+# 1 两层 with 内 return：内层先 exit
+def f1():
+    with A('1'), A('2'):
+        return 'r'
+show('1 ' + f1())
+# 2 两层 finally：内层先
+def f2():
+    try:
+        try:
+            return 'r'
+        finally:
+            fin('inner')
+    finally:
+        fin('outer')
+show('2 ' + f2())
+# 3 with 套 try/finally
+def f3():
+    with A('3'):
+        try:
+            return 'r'
+        finally:
+            fin('a')
+show('3 ' + f3())
+# 4 try/finally 套 with
+def f4():
+    try:
+        with A('4'):
+            return 'r'
+    finally:
+        fin('b')
+show('4 ' + f4())
+# 5 循环外的 with：break 只出循环
+with A('5'):
+    for x in range(3):
+        if x == 1:
+            break
+        log.append(('body', x))
+    log.append('after-loop')
+log.append('after-with')
+show('5')
+# 6 循环外的 try/finally：break 只出循环
+try:
+    for x in range(3):
+        if x == 1:
+            break
+        log.append(('body', x))
+    log.append('after-loop')
+finally:
+    fin('c')
+log.append('after-try')
+show('6')
+# 7 循环外的 finally + continue：finally 不该每轮跑
+r7 = []
+try:
+    for x in range(4):
+        if x % 2:
+            continue
+        r7.append(('body', x))
+    log.append('after-loop')
+finally:
+    fin('d')
+show('7 ' + str(r7))
+# 8 循环外的 with + continue
+with A('8'):
+    for x in range(4):
+        if x % 2:
+            continue
+        log.append(('body', x))
+    log.append('after-loop')
+show('8')
+# 9 循环体内的 with：break 先跑内层 exit
+for x in range(3):
+    with A('9'):
+        if x == 1:
+            break
+        log.append(('body', x))
+    log.append(('after-with', x))
+show('9')
+# 10 循环体内的 finally：break / continue
+for x in range(4):
+    try:
+        if x == 1:
+            continue
+        if x == 3:
+            break
+        log.append(('body', x))
+    finally:
+        fin('e')
+log.append('end')
+show('10')
+# 11 嵌套循环：内层 break 不触发外层的 finally
+for i in range(2):
+    try:
+        for j in range(3):
+            if j == 1:
+                break
+        log.append(('inner-after', i))
+    finally:
+        fin('f')
+show('11')
+def f13():
+    with A('13'):
+        try:
+            return 10
+        finally:
+            fin('g')
+show('13 ' + str(f13()))
+# 14 循环内 with 外 try：break 跑 with 的 exit，try 的 finally 留到正常路径
+try:
+    for x in range(3):
+        with A('14'):
+            if x == 1:
+                break
+        log.append(('after-with', x))
+    log.append('after-loop')
+finally:
+    fin('h')
+show('14')
+# 15 finally 内 return：覆盖原返回值
+def f15():
+    try:
+        return 1
+    finally:
+        return 2
+print('15', f15())
+def f16():
+    try:
+        return 1
+    finally:
+        log.append('f16fin')
+        return 3
+print('16', f16())
+# 17 异常穿过两层 with 与 finally
+def f17():
+    try:
+        with A('17a'), A('17b'):
+            raise ValueError('boom')
+    finally:
+        fin('i')
+try:
+    f17()
+except ValueError as e:
+    log.append('caught ' + str(e))
+show('17')
+# 18 while + continue 内 finally
+k = 0
+while k < 4:
+    k += 1
+    try:
+        if k == 2:
+            continue
+        log.append(('w', k))
+    finally:
+        fin('j')
+show('18')
