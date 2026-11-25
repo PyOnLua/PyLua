@@ -565,6 +565,11 @@ struct VM {
   // per-VM（类对象 per-VM）；跨次复用同一实例，不带 __traceback__/隐式 __context__。
   // oom_size=最近一次失败请求的字节数（诊断用，不进异常消息）
   Value mem_err; size_t oom_size;
+  // 重入序号（2026-11-25「传不钉」契约）：进入脚本执行（pylV_execute）与各回收入口
+  // （gc_check/gc_minor/gc_full）时自增。调用入口（pyl_call_kw / pyl_resume）在 APICHECK
+  // 档取快照、实参成根后断言未变——"实参压栈之前不得有任何重入"的运行期证明（静态面
+  // = trav_check R18）。只比较相等，初值无关紧要
+  uint32_t reentry_seq;
 };
 
 // ============================================================
@@ -1062,6 +1067,12 @@ int pyl_run_suite(VM& vm, const char* dir, bool stress);
 // 2026-11-25 清理；tools/reentry_map.py --pins 出报告，trav_check R14 执法。
 // 是否可能重入由 tools/reentry_map.py 按调用图判定（闭包=可达脚本执行入口）；
 // 键恒为字符串的字典操作一律用 dict_*_str 变体（整函数不重入）。
+// 传不钉（2026-11-25 去句柄化轮）：pyl_call / pyl_pcall / pyl_resume 入口先把被调函数
+// 与全部实参压栈成根、之后才有 GC 点（pyl_call_kw / pyl_resume 前序受 trav_check R18
+// 与 APICHECK 的 reentry_seq 断言守护）——**只作为实参传出、调用返回后不再解引用的值
+// 不需要 pin**；围着调用保护实参的 pin 是冗余的（trav_check R17 执法）。范围只限这
+// 几个调用入口：dict_set / pyl_hash / pyl_strvalue 等内核原语不承诺替调用方保活实参
+// （它们在自己的重入之间持有实参），跨这些原语仍持有的值照旧要根。
 void stack_ensure(VM& vm, Coroutine* co, uint32_t need);
 void stack_shrink_memory(VM& vm, Coroutine* co);
 // P1-2：活动 StrBuf 登记/摘除/longjmp 出口清理（vm.cpp 实现；owner=登记时
@@ -1120,6 +1131,13 @@ inline uint32_t gc_pin(VM& vm, Value v) {  // notneedpin
 }
 inline void gc_unpin(VM& vm, uint32_t slot) {  // notneedpin
   Coroutine* co = vm.co;
+#ifdef PYLUA_APICHECK
+  if (slot >= co->stack_top || slot >= co->stacksize) {  // 陈旧 / 越界句柄：错 unpin 致命
+    fprintf(stderr, "[apicheck] gc_unpin: 句柄越界或陈旧 slot=%u top=%u size=%u\n",
+            slot, co->stack_top, co->stacksize);
+    abort();
+  }
+#endif
   co->stack[slot] = VAL_NONE;
   if (co->stack_top == slot + 1) co->stack_top = slot;
 }
@@ -1198,5 +1216,41 @@ struct SbGuard {
 // unpin_frame 清 [frame, top) 统一回收。异常路径残留同自愈契约。
 inline uint32_t gc_pin_frame(VM& vm) { return vm.co->stack_top; }  // notneedpin
 inline void gc_unpin_frame(VM& vm, uint32_t frame) { stack_shrink_top(vm.co, frame); }  // notneedpin
+
+// ============ 作用域根（2026-11-25 去句柄化轮）============
+// 两句话模型：①传出去的不归你管（见上"传不钉"）；②要留的放进作用域。RootScope 构造
+// 记当前协程栈水位，析构清 [wm, top)——作用域内的一切 pin（含不留句柄的 keep）统一
+// 回收：没有逐个 unpin，也就没有错摘 / 早摘 / 漏摘 / 句柄 0 哨兵这一类问题。
+// 零新机制：就是 gc_pin_frame / gc_unpin_frame 的 RAII 外壳（pin 即栈槽，水位即 stack_top）。
+// 使用域同守卫：native 与宿主层；禁入调度循环 pylV_execute 与"带本地 setjmp 且落点后
+// 继续执行"的函数——那两处维持手工水位。异常路径同守卫契约：longjmp 跳过析构时槽位
+// 由调用边界收缩点清掉（pyl_call_kw 返回 / pcall_land / unwind），只多保活一阵。
+// 选型：单值→PinGuard / Rooted<T>，迭代→IterGuard，多个 / 变长 / 累加器 / 多出口→RootScope。
+struct RootScope {
+  // 可变槽句柄：只在所属作用域内有效（出作用域即失效；无代际校验——它不跨函数传递）。
+  // 专用类型：`Value x = scope.slot(..)` 这类"把槽下标当值用"的误写直接编译失败
+  struct Slot { uint32_t idx; };
+  VM& vm; Coroutine* co; uint32_t wm;
+  explicit RootScope(VM& vm_) : vm(vm_), co(vm_.co), wm(co->stack_top) {}
+  ~RootScope() {  // notneedpin
+#ifdef PYLUA_APICHECK
+    if (vm.co != co || co->stack_top < wm) {  // 协程被切换 / 水位被压到作用域入口之下
+      fprintf(stderr, "[apicheck] RootScope 析构: vm.co 变更或水位倒挂 (top %u < wm %u)\n",
+              co->stack_top, wm);
+      abort();
+    }
+#endif
+    stack_shrink_top(co, wm);
+  }
+  RootScope(const RootScope&) = delete;
+  RootScope& operator=(const RootScope&) = delete;
+  // 两个入口的分工：keep＝钉住不再变，返回原值（可内联取指针）；slot＝开一个会换值的槽，
+  // 返回槽句柄（配 set/get）
+  Value keep(Value v) { gc_pin(vm, v); return v; }  // notneedpin
+  Slot slot(Value v) { return Slot{gc_pin(vm, v)}; }      // 可变槽（累加器 / 当前元素）
+  // notneedpin
+  void set(Slot s, Value v) { co->stack[s.idx] = v; }     // 换值不换槽
+  Value get(Slot s) const { return co->stack[s.idx]; }  // notneedpin
+};
 
 }  // namespace pyl

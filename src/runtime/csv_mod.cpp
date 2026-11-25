@@ -56,9 +56,7 @@ enum CsvState : uint8_t {
     dict_get_str(vm, ((Module*)v_ptr(mv))->globals, pyl_str_c(vm, "Error"), &cls);
   if (v_is_ptr(cls) && v_ptr(cls)->tt == T_TYPE) {
     Value args[1] = {v_ptrv(pyl_str_new(vm, msg, (uint32_t)strlen(msg), false))};
-    uint32_t pin = gc_pin(vm, args[0]);
-    Value inst = pyl_call(vm, cls, args, 1);
-    gc_unpin(vm, pin);
+    Value inst = pyl_call(vm, cls, args, 1);  // 传不钉：实参在 pyl_call 入口压栈成根
     pyl_throw(vm, inst);
   }
   pyl_error(vm, EXC_VALUE, "_csv: %s", msg);
@@ -218,11 +216,11 @@ static Value csv_make_dialect(VM& vm, Value base, Dict* kw) {
   // 取值序：kw 覆盖 > base 属性（trygetattr）> 内置默认（CPython DIALECT_GETATTR 同序）
   Value v[8] = {VAL_UNDEF, VAL_UNDEF, VAL_UNDEF, VAL_UNDEF,
                 VAL_UNDEF, VAL_UNDEF, VAL_UNDEF, VAL_UNDEF};
-  uint32_t vp[8] = {0, 0, 0, 0, 0, 0, 0, 0};  // 取值窗挂根槽（0=未钉：立即量/None/未给）
+  RootScope scope(vm);  // 取值窗：各字段的 fresh 串进作用域，函数末统一回收（原 vp[8] 句柄数组退役）
   static const char* kNames[8] = {"delimiter", "doublequote", "escapechar", "lineterminator",
                                   "quotechar", "quoting", "skipinitialspace", "strict"};
   bool from_kw[8] = {false, false, false, false, false, false, false, false};
-  auto keep = [&](int i) { vp[i] = v_is_ptr(v[i]) ? gc_pin(vm, v[i]) : 0; };
+  auto keep = [&](int i) { if (v_is_ptr(v[i])) scope.keep(v[i]); };  // 立即量/None/未给不占槽
   for (int i = 0; i < 8; i++) {
     if (csv_kw_get(vm, kw, kNames[i], &v[i]) && v[i] != VAL_UNDEF) from_kw[i] = true;
     if (!from_kw[i] && base != VAL_UNDEF) {
@@ -281,9 +279,7 @@ static Value csv_make_dialect(VM& vm, Value base, Dict* kw) {
   d->quoting = (int32_t)q;
   d->lineterminator = (Str*)v_ptr(v[3]);
   gc_barrier(vm, (GCObject*)d, v[3]);  // d 新建（屏为 no-op）——与字段写纪律同型保留
-  for (int i = 0; i < 8; i++)
-    if (vp[i]) gc_unpin(vm, vp[i]);     // 取值窗收尾（d 由 rd 钉至返回；异常路径残留自愈）
-  return v_ptrv(d);
+  return v_ptrv(d);  // 取值窗由作用域回收（d 由 rd 钉至返回）
 }
 
 // reader/writer/Dialect()/register_dialect 共用入口：[dialect] 位置参 + "dialect" kw +
@@ -612,8 +608,7 @@ static Value csv_writerow_val(VM& vm, Value wself, Value seq) {
 
   Str* line = sb.finish(vm, false);
   PinGuard lp(vm, v_ptrv(line));  // fresh 行串跨 pyl_call 窗
-  Value wv = w->write;
-  PinGuard wp(vm, wv);
+  Value wv = w->write;  // 只作为被调函数传出：pyl_call 入口先压栈成根，无需挂根（R17）
   Value args[1] = {v_ptrv(line)};
   return pyl_call(vm, wv, args, 1);
 }
@@ -909,14 +904,12 @@ void rt_register_csv(VM& vm) {
     if (dict_get_str(vm, vm.builtins, kcc, &cc) && vm.exc_types[EXC_EXCEPTION]) {
       Value bases[1] = {v_ptrv(vm.exc_types[EXC_EXCEPTION])};
       Value args[3];
-      args[0] = v_ptrv(pyl_str_c(vm, "Error"));  // 逐个即 pin：后位构造窗不扫前位
-      gc_pin(vm, args[0]);
+      // 实参到 pyl_call 入口复制入栈之间只有分配——不是 GC 点，无需挂根（传不钉）；
+      // cls 到入表之间只有 pyl_str_c 分配与不重入的 dict_set_str
+      args[0] = v_ptrv(pyl_str_c(vm, "Error"));
       args[1] = v_ptrv(pyl_new_tuple(vm, bases, 1));
-      gc_pin(vm, args[1]);
       args[2] = v_ptrv(pyl_new_dict(vm));
-      gc_pin(vm, args[2]);
       Value cls = pyl_call(vm, cc, args, 3);
-      gc_pin(vm, cls);
       dict_set_str(vm, m->globals, pyl_str_c(vm, "Error"), cls);
     }
   }

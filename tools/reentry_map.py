@@ -434,8 +434,10 @@ def analyze(extra_allow=()):
         callees, unres = set(), set()
         # 守卫变量构造（`Rooted<T*> x(vm, o);`）形似调用：映射到构造期真正执行的函数
         #——IterGuard 构造即 pyl_getiter（可跑 __iter__，重入）；其余仅 gc_pin/登记链
+        #（RootScope 构造只记水位、不取栈；gc_pin 是它进入闭包后的首个真实调用）
         for gtype, real in (("Rooted", "gc_pin"), ("PinGuard", "gc_pin"),
-                            ("IterGuard", "pyl_getiter"), ("SbGuard", "pyl_sb_register")):
+                            ("IterGuard", "pyl_getiter"), ("SbGuard", "pyl_sb_register"),
+                            ("RootScope", "gc_pin")):
             gm = re.compile(r"\b%s(?:<[^<>]*>)?\s+[A-Za-z_]\w*\s*\(" % gtype)
             if gm.search(bt):
                 callees.add(real)
@@ -527,7 +529,8 @@ PIN_PAIR_RE = re.compile(
     r"gc_pin\s*\(\s*vm\s*,")
 UNPIN_RE = re.compile(r"\bgc_unpin\s*\(\s*vm\s*,\s*([A-Za-z_]\w*)")
 BARE_PIN_RE = re.compile(r"\bgc_pin\s*\(\s*vm\s*,")  # 无句柄形态（配 PIN_PAIR_RE 排除带句柄的）
-GUARD_RE = re.compile(r"\b(Rooted<[^<>]*>|PinGuard)\s+([A-Za-z_]\w*)\s*\(")
+# 守卫/作用域根的构造（声明行 → 所在作用域末行为窗口；RootScope 2026-11-25 去句柄化轮）
+GUARD_RE = re.compile(r"\b(Rooted<[^<>]*>|PinGuard|RootScope)\s+([A-Za-z_]\w*)\s*\(")
 BRANCH_RE = re.compile(r"\bVM_CASE\s*\(|^\s*(?:case\b|default:)")
 FRAME_RE = re.compile(r"\bgc_(?:un)?pin_frame\s*\(")
 KEEPIN = "keepin:"
@@ -691,7 +694,7 @@ def analyze_pins():
                     else:
                         rec(i, form, var, "redundant", "作用域内无 GC 点", end=m2)
     # 不在任何已解析函数区间内的 pin 行（宿主模板 / 类内联等）：无法判，列给人工
-    pin_any = re.compile(r"\bgc_pin\s*\(|\b(?:Rooted<|PinGuard\b)")
+    pin_any = re.compile(r"\bgc_pin\s*\(|\b(?:Rooted<|PinGuard\b|RootScope\b)")
     for p, lines in code.items():
         spans = [(f["line"], f["end"]) for f in funcs if f["path"] == p]
         # pyl.h 的 pin/守卫类自身定义（gc_pin、PinGuard/Rooted/IterGuard 的 ctor）不是 pin 点
@@ -717,6 +720,190 @@ def check_pins():
     return [f"[R14 冗余 pin] {_rel(s['path'])}:{s['line'] + 1} {s['func']}(): `{s['var']}`"
             f"（{s['form']}）{s['why']}——删除，或行内 `// keepin: 理由` 说明为何必须留"
             for s in sites if s["kind"] == "redundant"]
+
+
+# ---- R16（2026-11-25 去句柄化轮）：裸 pin/unpin 例外清单 ----
+# 「要留的放进作用域」落地后，src/ 内只许三处保持手工 pin：插件 C ABI（x_pin/x_unpin——
+# 句柄是对外契约）、m_list_sort（本地 setjmp 且落点后继续执行，禁 RAII）、调度循环
+# pylV_execute 的 NEWDICT（OP 体禁 RAII）。pyl.h 里"GC pin"段起的定义与守卫类成员不受限。
+# fail-closed：清单里的函数若已不含裸 pin 同样报——清单须与代码同步，防它腐烂成摆设。
+RAW_PIN_RE = re.compile(r"\bgc_(?:un)?pin(?:_frame)?\s*\(")
+RAW_PIN_ALLOW = {
+    ("loadlib.cpp", "x_pin"): "插件 C ABI：句柄是对外契约（pylua_ext.h 的 abi->pin/unpin）",
+    ("loadlib.cpp", "x_unpin"): "插件 C ABI：同上",
+    ("methods.cpp", "m_list_sort"): "本地 setjmp 且落点后继续执行——禁 RAII，手工水位",
+    ("vm.cpp", "pylV_execute"): "调度循环 OP 体禁 RAII（NEWDICT 的 crafted .plc 分支）",
+}
+PIN_ANCHOR = "// ---------------- GC pin"
+
+
+def check_raw_pin_allowlist():
+    """R16（供 trav_check 调用）：src/ 内裸 gc_pin/gc_unpin（含 _frame）只许出现在例外清单。"""
+    funcs, _ = analyze()
+    spans = {}
+    for f in funcs:
+        sp = str(Path(f["path"]).resolve())
+        spans.setdefault(sp, []).append((f["line"], f["end"], f["name"]))
+    fails, hit = [], set()
+    for p in sorted(ROOT.glob("src/**/*.cpp")) + sorted(ROOT.glob("src/**/*.h")):
+        sp = str(p.resolve())
+        raw = p.read_text(encoding="utf-8", errors="replace").split("\n")
+        anchor = next((i for i, t in enumerate(raw) if PIN_ANCHOR in t), 1 << 30)
+        for i, t in enumerate(raw):
+            if not RAW_PIN_RE.search(t.split("//")[0]):
+                continue
+            if p.name == "pyl.h" and i >= anchor:
+                continue  # 定义本身与守卫类的成员函数
+            inside = [s for s in spans.get(sp, []) if s[0] <= i <= s[1]]
+            # 调度循环的指令体被切成嵌套的 VM_CASE 块——归属要落到它外层的真实函数
+            fn = next((s for s in inside if s[2] != "VM_CASE"), inside[0] if inside else None)
+            key = (p.name, fn[2]) if fn else None
+            if key in RAW_PIN_ALLOW:
+                hit.add(key)
+            else:
+                where = f"{fn[2]}()" if fn else "函数体之外"
+                fails.append(f"[R16 裸 pin 例外清单] {_rel(sp)}:{i + 1} 裸 pin/unpin 不在例外清单内"
+                             f"（{where}）——改用 PinGuard / Rooted / IterGuard / RootScope")
+    for key in RAW_PIN_ALLOW:
+        if key not in hit:
+            fails.append(f"[R16 裸 pin 例外清单] {key[0]} {key[1]}() 已不含裸 pin——"
+                         f"从 RAW_PIN_ALLOW 摘除（清单须与代码同步，fail-closed）")
+    return fails
+
+
+# ---- R17（2026-11-25 去句柄化轮）：只传不留 ----
+# 「传不钉」：调用入口（pyl_call* / pyl_pcall* / pyl_resume）先把被调函数与全部实参压栈
+# 成根（前序受 R18 守护）。所以"纯透传"的值不需要 pin。判定取**可证明**的口径——误报
+# 不可接受（照着删就重新引入 UAF），漏报可接受。两条同时成立才报：
+#   甲：被钉标识符在函数体内（去注释、调用入口实参位抹空）除钉的这一行外，至多只剩
+#       "形参零处 / 局部一处定义"——它从未被 v_ptr / v_ptrv / 成员访问 / 取地址 / 赋给
+#       别处，不存在"由它派生的裸指针仍跨重入"的窗；
+#   乙：pin 的活窗（钉 → 摘 / 守卫作用域末）内，除"带着它去压栈的调用入口"之外没有任何
+#       重入点——否则它会在被压栈之前就被回收。
+# 反例（不得报）：pyl_eq 钉 a，而真正跨重入使用的是更早派生的 oa——甲不成立。
+# 覆盖面有限是刻意的：只拦"纯透传"这一种形态；其余冗余由 R14 与 --pins 报告处置。
+CALL_API_RE = re.compile(r"\bpyl_(?:call\w*|pcall\w*|resume)\s*\(")
+R17_STOP = {"vm"}
+
+
+def blank_call_api_args(code_lines):
+    """把调用入口的实参列表抹空（可跨行）：参数位不算"继续持有"。返回等长行表。"""
+    out, depth = [], 0
+    for line in code_lines:
+        code = line.split("//")[0]
+        res, pos = [], 0
+        while pos < len(code):
+            if depth == 0:
+                m = CALL_API_RE.search(code, pos)
+                if not m:
+                    res.append(code[pos:])
+                    break
+                res.append(code[pos:m.end()])  # 名字与左括号留下
+                pos, depth = m.end(), 1
+            else:
+                ch = code[pos]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                res.append(")" if depth == 0 else " ")
+                pos += 1
+        out.append("".join(res))
+    return out
+
+
+def passthrough_hits(code, haz_lines):
+    """R17 判定主体（供 check_passthrough 与阳性对照调用）。
+    code：函数的去注释代码行（下标 0 = 签名行）；haz_lines：重入调用所在行的下标集合
+    （相对 code）。返回 [(行下标, 标识符, 形态)]。"""
+    blanked = blank_call_api_args(code)
+    depth, d = [], 0
+    for ln in code:
+        depth.append(d)
+        d += ln.count("{") - ln.count("}")
+    hits = []
+    for k in range(1, len(code)):
+        line = code[k]
+        cands = []  # (形态, 被钉表达式文本, 窗口末行或 None)
+        for pm in PIN_PAIR_RE.finditer(line):
+            gm = re.search(r"\bgc_pin\s*\(", line[pm.start():])
+            if not gm:
+                continue
+            args = split_args(line, pm.start() + gm.end() - 1)
+            end = next((j for j in range(k, len(code)) if j > k and
+                        any(u.group(1) == pm.group(1) for u in UNPIN_RE.finditer(code[j]))), None)
+            cands.append(("pair", args[1] if len(args) > 1 else "", end))
+        for g in GUARD_RE.finditer(line):
+            if "RootScope" in g.group(1):
+                continue  # 作用域没有"被钉表达式"——不适用
+            args = split_args(line, g.end() - 1)
+            d0 = depth[k]
+            end = next((j for j in range(k, len(code))
+                        if depth[j] + code[j].count("{") - code[j].count("}") < d0), len(code) - 1)
+            cands.append(("guard", args[1] if len(args) > 1 else "", end, g.group(2)))
+        for form, expr, end, *g in cands:
+            gvar = g[0] if g else None  # 守卫变量名（它的"定义"就是钉这一行）
+            ids = []
+            for t in re.findall(r"[A-Za-z_]\w*", expr):
+                if t in R17_STOP or re.search(rf"\b{re.escape(t)}\s*\(", expr) or t in ids:
+                    continue  # vm / 调用名 / 重复
+                ids.append(t)
+            if gvar and gvar not in ids:
+                ids.append(gvar)
+            if not ids or end is None:
+                continue
+            # 甲：除钉行外，至多"形参零处 / 局部一处定义"
+            #（守卫变量名与形参同待：它要么不再出现，要么出现即保守放行）
+            ok = True
+            for ident in ids:
+                is_param = re.search(rf"\b{re.escape(ident)}\b", code[0]) is not None
+                others = [(j, blanked[j]) for j in range(1, end + 1)
+                          if j != k and re.search(rf"\b{re.escape(ident)}\b", blanked[j])]
+                if is_param or ident == gvar:
+                    ok = not others
+                else:
+                    ok = (len(others) == 1 and
+                          re.search(rf"\b{re.escape(ident)}\s*=[^=]", others[0][1]) is not None)
+                if not ok:
+                    break
+            if not ok:
+                continue
+            # 乙：活窗内的重入点必须都是"带着它去压栈"的调用入口，且至少有一个这样的
+            # 调用（窗内压根没有重入点的归 R14 管，不在这里重复报）
+            ok, carried = True, False
+            for h in sorted(haz_lines):
+                if h < k or h > end:
+                    continue  # 钉之前 / 窗外
+                if h == k or not CALL_API_RE.search(code[h]):
+                    ok = False  # 钉行自身的重入，或非调用入口的重入
+                    break
+                # "带着它去压栈"= 该行原文里有这个标识符、抹空实参位之后没有了
+                carrying = any(re.search(rf"\b{re.escape(ident)}\b", code[h]) and
+                               not re.search(rf"\b{re.escape(ident)}\b", blanked[h]) for ident in ids)
+                if not carrying:
+                    ok = False  # 这次重入发生时它还没有根
+                    break
+                carried = True
+            if ok and carried:
+                hits.append((k, ",".join(t for t in ids if t != gvar), form))
+    return hits
+
+
+def check_passthrough():
+    """R17（供 trav_check 调用）：纯透传的 pin——删除（调用入口先压栈成根）。"""
+    funcs, re_names = analyze()
+    fails = []
+    for f in funcs:
+        if f["name"] == "VM_CASE":
+            continue  # 调度循环指令体由外层 pylV_execute 统一覆盖
+        a, b = f["line"], f["end"]
+        code = analyze.texts[f["path"]][0].split("\n")[a:b + 1]
+        haz = {ln - a for ln, nm in f["calls"] if (nm == "?" or nm in re_names) and a <= ln <= b}
+        for k, ident, form in passthrough_hits(code, haz):
+            fails.append(f"[R17 只传不留] {_rel(f['path'])}:{a + k + 1} {f['name']}(): `{ident}`"
+                         f"（{form}）只作为调用入口的实参传出、此外从未被解引用或派生，活窗内"
+                         f"也无其它重入点——pyl_call 族入口先压栈成根，删除这个 pin")
+    return fails
 
 
 def print_pins(show_needed):

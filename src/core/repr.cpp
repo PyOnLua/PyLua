@@ -266,12 +266,9 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       Instance* in = (Instance*)o;
       Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__repr__"));
       if (f != VAL_UNDEF) {
-        // 咽喉点内置 pin（L2，2026-11-23 pin 审计）：__repr__ 重入期操作数挂根——
-        // pyl_call 跑用户代码时 v 可能仅存调用方 C 局部（宿主直调面；pyl_hash/eq/
-        // cmp/truthy/len/contains 同族）
-        uint32_t pv = gc_pin(vm, v);
+        // 传不钉（2026-11-25）：v 只作为实参传出，调用后不再解引用——无需 pin。
+        // 返回值 r 要跨递归 pyl_strvalue 的重入继续使用——这才是真正需要根的那一种
         Value r = pyl_call(vm, f, &v, 1);
-        gc_unpin(vm, pv);
         PinGuard rp(vm, r);  // r 仅存 C 局部——跨递归 pyl_strvalue 的 __str__ 重入保活
         return pyl_strvalue(vm, r);  //（__repr__ 返回实例形态）
       }
@@ -297,11 +294,9 @@ Str* pyl_strvalue(VM& vm, Value v) {
     Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__str__"));
     if (f == VAL_UNDEF) f = type_find_attr(vm, in->type, pyl_str_c(vm, "__repr__"));
     if (f != VAL_UNDEF) {
-      // 咽喉点内置 pin（L2，2026-11-23 pin 审计）：__str__/__repr__ 重入期操作数挂根
-      // （v 可能仅存调用方 C 局部；str 快路径与本分支前均零开销）
-      uint32_t pv = gc_pin(vm, v);
+      // 传不钉（2026-11-25）：v 只作为实参传出，调用后不再解引用——无需 pin
+      //（str 快路径与本分支前均零开销）。返回值 r 跨递归重入继续使用——需要根
       Value r = pyl_call(vm, f, &v, 1);
-      gc_unpin(vm, pv);
       PinGuard rp(vm, r);  // r 仅存 C 局部——跨递归 pyl_strvalue 的 __str__ 重入保活
       if (v_is_ptr(r) && v_ptr(r)->tt == T_STR) return (Str*)v_ptr(r);
       return pyl_strvalue(vm, r);

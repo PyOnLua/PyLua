@@ -1060,6 +1060,7 @@ static void major_step(VM& vm, size_t budget) {
 void gc_full(VM& vm) {
   GC& g = vm.gc;
   if (g.freeze) return;
+  vm.reentry_seq++;              // 传不钉契约：回收入口即重入点（APICHECK 断言用）
   gc_ensure_del_str(vm);        // B1：终结预扫零分配前提
   gc_drain_weak_callbacks(vm);  // v0.12：先 drain（复活 referent 交回调后才允许再回收）
   gc_drain_finalizers(vm);      // v0.12 P4：__del__ drain（weak 回调之后）
@@ -1110,6 +1111,7 @@ void gc_full(VM& vm) {
 void gc_minor(VM& vm) {
   GC& g = vm.gc;
   if (g.freeze || g.user_pause) return;  // 冻结/关键区禁用：自动回收不运行
+  vm.reentry_seq++;                      // 传不钉契约：回收入口即重入点（APICHECK 断言用）
   // 记忆集登记失败遗留过 OLD→幼年边：分代假设不完整，本轮不做 minor、改全量标记
   //（gc_full：整程 + 收尾 drain；全量后记忆集作废，标志由 major_finish 清）
   if (g.arr_flags & GC_F_REM_OVERFLOW) {
@@ -1171,6 +1173,7 @@ __attribute__((noinline)) static void gc_oom_recover(VM& vm) {
 void gc_check(VM& vm) {
   GC& g = vm.gc;
   if (g.freeze || g.user_pause) return;  // 冻结/关键区禁用：自动回收不运行（显式 gc_full 不受 user_pause 影响）
+  vm.reentry_seq++;                      // 传不钉契约：安全点即重入点（drain 回调可跑脚本）
   if (g.oom_pending) gc_oom_recover(vm);
   gc_ensure_del_str(vm);        // B1：终结预扫零分配前提（安全点外预解析）
   gc_drain_weak_callbacks(vm);  // v0.12：待 drain 期间无回收窗口（复活 referent 存活至回调）
@@ -1718,9 +1721,8 @@ void gc_clear_weakrefs(VM& vm, bool minor) {
 // 下个 gc_check。pyl_pcall 吞错（CPython 同口径：回调异常不外传）。先清零计数防重入双跑
 void gc_drain_weak_callbacks(VM& vm) {
   if (!vm.weak_pending_n || vm.gc.freeze) return;
-  // 窗外先备好 pin 槽容量（2026-11-25）：freeze++ 内的 gc_pin 若触发 stack_ensure
-  // 扩容失败会 longjmp 跳过 freeze--（GC 永久冻结）。栈只增不减，备好后窗内每轮
-  // 两个 pin 恒走快路径（pyl_pcall 返回时 top 复位）；窗外抛错是普通 OOM 路径
+  // 窗外先备好栈容量：栈只增不减，备好后窗内每轮 pcall 调用帧恒走快路径；扩容若
+  // 失败落在 freeze 窗之外，是普通 OOM 路径（窗内已不设 pin——见下方循环）
   stack_ensure(vm, vm.co, vm.co->stack_top + 2);
   vm.gc.freeze++;
   uint32_t n = vm.weak_pending_n;
@@ -1731,12 +1733,10 @@ void gc_drain_weak_callbacks(VM& vm) {
   for (uint32_t i = 0; i < n; i++) {
     Value cb = q[i * 2], ref = q[i * 2 + 1];
     if (!v_is_ptr(cb) || v_ptr(cb)->tt >= T_COUNT) continue;  // [隔离D2] 僵尸cb跳过
-    uint32_t p1 = gc_pin(vm, cb);
-    uint32_t p2 = gc_pin(vm, ref);
+    // 传不钉（2026-11-25）：cb/ref 只作为实参传给 pyl_pcall（入口先压栈成根），之后
+    // 不再解引用——无需 pin（freeze 窗内本就没有回收）
     Value out;
     pyl_pcall(vm, cb, &ref, 1, &out);
-    gc_unpin(vm, p2);
-    gc_unpin(vm, p1);
   }
   vm.alloc_fn(vm.alloc_ud, q, 0, 0);
   q = nullptr;  // R12：规范 §8 释放后置空
@@ -1768,7 +1768,7 @@ void gc_track_coroutine(VM& vm, GCObject* co) {  // notneedpin
 // 窗内不跑用户代码）防重入；先清零计数
 //（drain 中新入队转下轮——回调内 GC 被 freeze 屏蔽，实际不可能）
 // 窗内零可抛点（2026-11-25）：① "__del__" 用预解析 del_str——窗内 pyl_str_c 会 intern，
-//    strtab 扩容失败抛错即越过 freeze--；② pin 槽容量在 freeze++ 之前备好（同 weak drain）
+//    strtab 扩容失败抛错即越过 freeze--；② 栈容量在 freeze++ 之前备好（同 weak drain）
 void gc_drain_finalizers(VM& vm) {
   if (!vm.gc.finals_n || vm.gc.freeze) return;
   gc_ensure_del_str(vm);
@@ -1786,12 +1786,9 @@ void gc_drain_finalizers(VM& vm) {
     if (!in->type) continue;
     Value del = type_find_attr(vm, in->type, vm.gc.del_str);  // 预解析（入口已确保非空）
     if (del == VAL_UNDEF || !v_is_ptr(del)) continue;
-    uint32_t p1 = gc_pin(vm, inst);
-    uint32_t p2 = gc_pin(vm, del);
+    // 传不钉（2026-11-25）：inst/del 只作为实参传给 pyl_pcall（入口先压栈成根）——无需 pin
     Value out;
     pyl_pcall(vm, del, &inst, 1, &out);
-    gc_unpin(vm, p2);
-    gc_unpin(vm, p1);
   }
   vm.alloc_fn(vm.alloc_ud, q, 0, 0);  // 队列数组走 alloc_fn（2026-11-25 起与 finals_push 配对）
   q = nullptr;  // R12：规范 §8 释放后置空

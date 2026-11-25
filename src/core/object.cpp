@@ -674,12 +674,9 @@ uint64_t pyl_hash(VM& vm, Value v) {
       Instance* in = (Instance*)o;
       Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__hash__"));
       if (v_is_ptr(f) && v_ptr(f)->tt != T_WRAPPER) {
-        // 咽喉点内置 pin（2026-11-23 计划 L2）：__hash__ 重入可触发 GC，操作数仅存
-        // 调用方 C 局部时无根即被扫——pin 收口后全部调用方（dict_set/get/del/
-        // contains/sort 比较…约 30 处）不再需要元素 pin。str/int 键不经此分支零开销
-        uint32_t p = gc_pin(vm, v);
+        // 传不钉（2026-11-25）：v 只作为实参传给 pyl_call（入口先压栈成根），调用后不再
+        // 解引用——无需 pin；操作数仅存调用方 C 局部同样成立。str/int 键不经此分支
         Value r = pyl_call(vm, f, &v, 1);
-        gc_unpin(vm, p);
         int64_t i;
         if (v_as_int64(vm, r, &i)) return mix64((uint64_t)i);
       }
@@ -747,13 +744,8 @@ bool pyl_ne(VM& vm, Value a, Value b) {
       Value f = type_find_attr(vm, ((Instance*)v_ptr(lhs))->type, pyl_str_c(vm, "__ne__"));
       if (f != VAL_UNDEF) {
         Value args[2] = {lhs, pair[i][1]};
-        // 咽喉点内置 pin（L2，2026-11-23 pin 审计）：__ne__ 重入期双操作数挂根（f
-        // 仍走类字典根链免钉；rhs 门控=pyl_contains 口径，tagged 标量无根语义）
-        uint32_t p1 = gc_pin(vm, lhs);
-        uint32_t p2 = v_is_ptr(pair[i][1]) ? gc_pin(vm, pair[i][1]) : 0;
+        // 传不钉（2026-11-25）：双操作数只作为实参传出，调用后不再解引用——无需 pin
         bool r = v_truthy_raw(pyl_call(vm, f, args, 2));
-        if (p2) gc_unpin(vm, p2);
-        gc_unpin(vm, p1);
         return r;
       }
     }
@@ -806,16 +798,9 @@ bool pyl_eq(VM& vm, Value a, Value b) {
         Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__eq__"));
         if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
           Value args[2] = {lhs, rhs};
-          // 咽喉点内置 pin（L2）：__eq__ 重入期间双侧操作数挂根（rhs 可为调用方
-          // fresh 容器——args[1] 在用户代码内被读）；非实例对不经此路径零开销。
-          // rhs 门控（2026-11-23 pin 审计）：rhs 可为立即数（tagged 标量无根语义，
-          // list_push/pyl_contains 同口径）
-          uint32_t p1 = gc_pin(vm, lhs);
-          uint32_t p2 = v_is_ptr(rhs) ? gc_pin(vm, rhs) : 0;
-          bool r = v_truthy_raw(pyl_call(vm, f, args, 2));
-          if (p2) gc_unpin(vm, p2);
-          gc_unpin(vm, p1);
-          return r;
+          // 传不钉（2026-11-25）：双侧操作数只作为实参传出（入口压栈成根），调用后
+          // 不再解引用——无需 pin；rhs 为调用方 fresh 容器时同样成立
+          return v_truthy_raw(pyl_call(vm, f, args, 2));
         }
       }
       return false;
@@ -834,12 +819,7 @@ bool pyl_eq(VM& vm, Value a, Value b) {
         Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__eq__"));
         if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
           Value args[2] = {lhs, rhs};
-          uint32_t p1 = gc_pin(vm, lhs);  // 咽喉点内置 pin（L2）：同上
-          uint32_t p2 = v_is_ptr(rhs) ? gc_pin(vm, rhs) : 0;  // rhs 门控：同上
-          bool r = v_truthy_raw(pyl_call(vm, f, args, 2));
-          if (p2) gc_unpin(vm, p2);
-          gc_unpin(vm, p1);
-          return r;
+          return v_truthy_raw(pyl_call(vm, f, args, 2));  // 传不钉：同 try_eq
         }
       }
       return false;
@@ -856,21 +836,18 @@ bool pyl_eq(VM& vm, Value a, Value b) {
     // dict keys/items 视图与 set/frozenset 跨类型相等（集合语义）
     if (oa->tt == T_DICTVIEW && ((DictView*)oa)->kind != 1 &&
         v_is_ptr(b) && v_ptr(b)->tt == T_SET) {
-      uint32_t pa = gc_pin(vm, a);
+      // 视图 → 物化 set：槽位换持产物（rebind 换值不换槽）——物化 set 跨递归 pyl_eq 保活
+      PinGuard pa(vm, a);
       Set* sa = pyl_dictview_as_set(vm, (DictView*)oa);
-      vm.co->stack[pa] = v_ptrv(sa);
-      bool r = pyl_eq(vm, v_ptrv(sa), b);
-      gc_unpin(vm, pa);
-      return r;
+      pa.rebind(v_ptrv(sa));
+      return pyl_eq(vm, v_ptrv(sa), b);
     }
     if (ob->tt == T_DICTVIEW && ((DictView*)ob)->kind != 1 &&
         v_is_ptr(a) && v_ptr(a)->tt == T_SET) {
-      uint32_t pb = gc_pin(vm, b);
+      PinGuard pb(vm, b);  // 同上：槽位换持物化 set
       Set* sb = pyl_dictview_as_set(vm, (DictView*)ob);
-      vm.co->stack[pb] = v_ptrv(sb);
-      bool r = pyl_eq(vm, a, v_ptrv(sb));
-      gc_unpin(vm, pb);
-      return r;
+      pb.rebind(v_ptrv(sb));
+      return pyl_eq(vm, a, v_ptrv(sb));
     }
     return try_eq_one(b, a);
   }
@@ -917,12 +894,7 @@ bool pyl_eq(VM& vm, Value a, Value b) {
         Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__eq__"));
         if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
           Value args[2] = {lhs, rhs};
-          uint32_t p1 = gc_pin(vm, lhs);  // 咽喉点内置 pin（L2）：同 try_eq
-          uint32_t p2 = v_is_ptr(rhs) ? gc_pin(vm, rhs) : 0;  // rhs 门控：同上
-          bool r = v_truthy_raw(pyl_call(vm, f, args, 2));
-          if (p2) gc_unpin(vm, p2);
-          gc_unpin(vm, p1);
-          return r;
+          return v_truthy_raw(pyl_call(vm, f, args, 2));  // 传不钉：同 try_eq
         }
         return false;
       };
@@ -944,18 +916,16 @@ bool pyl_eq(VM& vm, Value a, Value b) {
       if (va->kind == 1) return a == b;  // CPython：dict_values 不定义 __eq__ → 恒等
       if (!(v_is_ptr(b) && (v_ptr(b)->tt == T_SET || v_ptr(b)->tt == T_DICTVIEW)))
         return false;
-      uint32_t pa = gc_pin(vm, a);
-      uint32_t pb = gc_pin(vm, b);
+      // 双槽换持物化 set（rebind 换值不换槽）——跨递归 pyl_eq 保活
+      PinGuard pa(vm, a);
+      PinGuard pb(vm, b);
       Set* sa = pyl_dictview_as_set(vm, va);
-      vm.co->stack[pa] = v_ptrv(sa);
+      pa.rebind(v_ptrv(sa));
       Set* sb = nullptr;  // R12：规范 §8 创建即 nullptr
       if (v_ptr(b)->tt == T_SET) sb = (Set*)ob;
       else sb = pyl_dictview_as_set(vm, (DictView*)ob);
-      vm.co->stack[pb] = v_ptrv(sb);
-      bool r = pyl_eq(vm, v_ptrv(sa), v_ptrv(sb));
-      gc_unpin(vm, pb);
-      gc_unpin(vm, pa);
-      return r;
+      pb.rebind(v_ptrv(sb));
+      return pyl_eq(vm, v_ptrv(sa), v_ptrv(sb));
     }
     default: return false;  // 其余按 identity（a==b 已处理）
   }
@@ -1056,7 +1026,6 @@ int pyl_cmp(VM& vm, Value a, Value b) {
         return na < nb ? -1 : na > nb ? 1 : 0;
       }
       case T_INSTANCE: {
-        Instance* in = (Instance*)v_ptr(a);
         // 返回：VAL_UNDEF=未定义该 dunder；否则调用结果。
         // 全序推导：__lt__/> 真值定向；__le__/__ge__ 真值经 __eq__ 分辨相等，
         // 假值则反向（a<=b 不成立 ⇒ a>b）；全部缺失按相等序（两向比较均为假）
@@ -1064,12 +1033,9 @@ int pyl_cmp(VM& vm, Value a, Value b) {
         // 类（CPython 最常见形态）在 a>b 方向恒判 0——list.sort() 静默不排序、
         // `>` 恒 False。CPython 语义：a>b 缺 __gt__ 时经 b.__lt__(b,a)、a<b 缺
         // __lt__ 时经 b.__gt__(b,a)（同型省 subtype 序）
-        // 分支级单次钉（L2，2026-11-23 用户裁定统一口径 + A/B 实测教训）：
-        // 双操作数跨下方全条 dunder 链（≤6 次钩子调用）挂根——VM 栈来源实参本
-        // 安全，宿主 fresh 值直调（嵌入场景）此前是破口（pyl_eq/pyl_hash 已内建，
-        // cmp 族漏配）。每钩子内钉曾在排序负载 +31%，分支级降为每比较一次。
-        PinGuard cpa(vm, a);
-        PinGuard cpb(vm, b);
+        // 传不钉（2026-11-25）：a/b 在下方 dunder 链里只作为实参传出（pyl_call 入口先
+        // 压栈成根），两次钩子调用之间没有 GC 点——不必挂根。此前"分支级单次钉"的
+        // 两个 PinGuard 退役（每比较省两对 pin/unpin）；宿主 fresh 值直调面同样成立
         auto try_dunder = [&](Value self, Value other, const char* name, Value* rv) -> bool {
           Instance* i2 = (Instance*)v_ptr(self);
           Value f = type_find_attr(vm, i2->type, pyl_str_c(vm, name));
@@ -1997,8 +1963,7 @@ static void list_assign_slice(VM& vm, List* l, Slice* sl, Value val) {
   int64_t lo, hi, st;
   slice_bounds(vm, (int64_t)l->size, sl, &lo, &hi, &st);
   // 值物化为列表（可迭代；跨迭代挂根）
-  List* vals = pyl_new_list(vm);
-  uint32_t pin = gc_pin(vm, v_ptrv(vals));
+  Rooted<List*> vals(vm, pyl_new_list(vm));
   {
     IterGuard ig(vm, val);  // it 挂根（2026-11-24 csv 轮审计：n_sorted 同修收编）
     Value out;
@@ -2023,7 +1988,6 @@ static void list_assign_slice(VM& vm, List* l, Slice* sl, Value val) {
       gc_barrier(vm, (GCObject*)l, vals->items[i]);
     }
     l->size = need;
-    gc_unpin(vm, pin);
     return;
   }
   // 步长切片：被替换槽位数必须与值数一致（Python 语义）
@@ -2036,7 +2000,6 @@ static void list_assign_slice(VM& vm, List* l, Slice* sl, Value val) {
     l->items[idx] = vals->items[k];
     gc_barrier(vm, (GCObject*)l, vals->items[k]);
   }
-  gc_unpin(vm, pin);
 }
 
 static void list_del_slice(VM& vm, List* l, Slice* sl) {  // notneedpin
@@ -2071,12 +2034,12 @@ static void bytearray_assign_slice(VM& vm, ByteArray* b, Slice* sl, Value val) {
   slice_bounds(vm, (int64_t)b->size, sl, &lo, &hi, &st);
   uint32_t vlen;
   ByteArray* tmp = nullptr;  // 迭代物化（bytes 族路径为 null，直读源）
-  uint32_t pin = 0;
+  PinGuard pin(vm, VAL_NONE);  // 槽位先占；物化产物建出后换持（原"0=未钉"哨兵退役）
   if (v_is_byteslike(val)) {
     vlen = v_bl_len(val);
   } else {
     tmp = pyl_new_bytearray(vm, nullptr, 0);
-    pin = gc_pin(vm, v_ptrv(tmp));
+    pin.rebind(v_ptrv(tmp));
     IterGuard ig(vm, val);  // it 挂根（2026-11-24 csv 轮审计收编）
     Value out;
     while (ig.next(&out)) {
@@ -2084,7 +2047,7 @@ static void bytearray_assign_slice(VM& vm, ByteArray* b, Slice* sl, Value val) {
       if (!v_as_int64(vm, out, &bv) || bv < 0 || bv > 255)
         pyl_error(vm, EXC_VALUE, "byte must be in range(0, 256)");
       bytearray_push(vm, tmp, (uint8_t)bv);
-      vm.co->stack[pin] = v_ptrv(tmp);
+      pin.rebind(v_ptrv(tmp));
     }
     vlen = tmp->size;
   }
@@ -2099,7 +2062,6 @@ static void bytearray_assign_slice(VM& vm, ByteArray* b, Slice* sl, Value val) {
     const uint8_t* src = tmp ? tmp->data : v_bl_data(val);
     if (vlen) memcpy(b->data + lo, src, vlen);
     b->size = need;
-    if (tmp) gc_unpin(vm, pin);
     return;
   }
   // 步长切片：槽数必须与值数一致（CPython 语义）
@@ -2112,7 +2074,6 @@ static void bytearray_assign_slice(VM& vm, ByteArray* b, Slice* sl, Value val) {
   const uint8_t* src = tmp ? tmp->data : v_bl_data(val);
   for (uint64_t k = 0; k < slots; k++)
     b->data[(uint64_t)(lo + (int64_t)k * st)] = src[k];
-  if (tmp) gc_unpin(vm, pin);
 }
 
 static void bytearray_del_slice(VM& vm, ByteArray* b, Slice* sl) {  // notneedpin
@@ -2375,17 +2336,12 @@ bool pyl_truthy(VM& vm, Value v) {
       Instance* in = (Instance*)o;
       Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__bool__"));
       if (f != VAL_UNDEF) {
-        // 咽喉点内置 pin（L2，2026-11-23 统一口径）：钩子重入期操作数挂根（宿主 fresh 值直调面）
-        uint32_t p1 = gc_pin(vm, v);
-        Value r = pyl_call(vm, f, &v, 1);
-        gc_unpin(vm, p1);
-        return v_truthy_raw(r);
+        // 传不钉（2026-11-25）：v 只作为实参传出，调用后不再解引用——无需 pin
+        return v_truthy_raw(pyl_call(vm, f, &v, 1));
       }
       f = type_find_attr(vm, in->type, pyl_str_c(vm, "__len__"));
       if (f != VAL_UNDEF) {
-        uint32_t p1 = gc_pin(vm, v);  // 同上
-        Value r = pyl_call(vm, f, &v, 1);
-        gc_unpin(vm, p1);
+        Value r = pyl_call(vm, f, &v, 1);  // 传不钉：同上
         int64_t n;
         if (v_as_int64(vm, r, &n)) return n != 0;
         return true;
@@ -2414,9 +2370,9 @@ uint64_t pyl_len(VM& vm, Value v) {
         Instance* in = (Instance*)o;
         Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__len__"));
         if (f != VAL_UNDEF) {
-          uint32_t p1 = gc_pin(vm, v);  // 咽喉点内置 pin（L2，2026-11-23 统一口径）
+          // 传不钉（2026-11-25）：v 只作为实参传出；下方 v_as_int64 不重入，函数尾的
+          // pyl_type_name(vm, v) 解引用之前没有 GC 点——无需 pin
           Value r = pyl_call(vm, f, &v, 1);
-          gc_unpin(vm, p1);
           int64_t n;
           if (v_as_int64(vm, r, &n)) return (uint64_t)n;
         }
@@ -2541,14 +2497,8 @@ bool pyl_contains(VM& vm, Value item, Value container) {
         Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__contains__"));
         if (f != VAL_UNDEF) {
           Value args[2] = {container, item};
-          // 咽喉点内置 pin（L2，2026-11-23 统一口径）：双侧操作数挂根
-          //（仅堆对象——tagged 标量无根语义，A/B 实测教训）
-          uint32_t p1 = gc_pin(vm, container);
-          uint32_t p2 = v_is_ptr(item) ? gc_pin(vm, item) : 0;
-          bool r = v_truthy_raw(pyl_call(vm, f, args, 2));
-          if (p2) gc_unpin(vm, p2);
-          gc_unpin(vm, p1);
-          return r;
+          // 传不钉（2026-11-25）：双侧操作数只作为实参传出，调用后不再解引用——无需 pin
+          return v_truthy_raw(pyl_call(vm, f, args, 2));
         }
         break;  // 回退到迭代
       }
@@ -2603,11 +2553,9 @@ Value pyl_getiter(VM& vm, Value v) {
         Instance* in = (Instance*)o;
         Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__iter__"));
         if (f != VAL_UNDEF) {
-          // 咽喉点内置 pin（L2，2026-11-23 pin 审计）：__iter__ 重入期操作数挂根——
-          // pyl_call 跑用户代码时 v 可能仅存调用方 C 局部（宿主直调面）；容器支线零开销
-          uint32_t pv = gc_pin(vm, v);
+          // 传不钉（2026-11-25）：v 只作为实参传出，调用后只看返回值 r——无需 pin
+          //（v 仅存调用方 C 局部的宿主直调面同样成立；容器支线零开销）
           Value r = pyl_call(vm, f, &v, 1);
-          gc_unpin(vm, pv);
           if (v_is_ptr(r) && (v_ptr(r)->tt == T_ITER || v_ptr(r)->tt == T_COROUTINE ||
               (v_ptr(r)->tt == T_INSTANCE))) return r;
           pyl_error(vm, EXC_TYPE, "__iter__ returned non-iterator of type '%s'", pyl_type_name(vm, r));
@@ -2732,23 +2680,19 @@ bool pyl_iternext(VM& vm, Value iter, Value* out) {
     return true;
   }
   if (o->tt == T_CSVREADER) {  // _csv.reader 行前进（2026-11-24 csv 轮）
-    // 咽喉点内置 pin（同 T_INSTANCE 分支纪律）：解析循环内多次重入（输入迭代器
-    // __next__/字段串分配/str_to_double 报错路径）——reader 及其字段表挂根
-    uint32_t pi = gc_pin(vm, iter);
-    bool more = csv_reader_next(vm, iter, out);
-    gc_unpin(vm, pi);
-    return more;
+    // reader 跨 csv_reader_next 内部的多次重入（输入迭代器 __next__ 等）保活——不是
+    // "只传不留"（被调方在重入之间持续使用它），根保留；守卫形态（2026-11-25）
+    PinGuard pi(vm, iter);
+    return csv_reader_next(vm, iter, out);
   }
   if (o->tt == T_INSTANCE) {
     Instance* in = (Instance*)o;
     Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__next__"));
     if (f == VAL_UNDEF) pyl_error(vm, EXC_TYPE, "'%s' object is not an iterator", pyl_type_name(vm, iter));
-    // 咽喉点内置 pin（L2，2026-11-23 pin 审计）：__next__ 重入期迭代器挂根——iter 可能
-    // 仅存调用方 C 局部；返回值经出参交调用方、异常在 vm.err（根）
-    uint32_t pi = gc_pin(vm, iter);
+    // 传不钉（2026-11-25）：iter 只作为实参传给 pyl_pcall（入口先压栈成根），之后不再
+    // 解引用——iter 仅存调用方 C 局部同样成立；返回值经出参交调用方、异常在 vm.err（根）
     Value r;
     int rc = pyl_pcall(vm, f, &iter, 1, &r);
-    gc_unpin(vm, pi);
     if (rc == 0) { *out = r; return true; }
     if (exc_is(vm, r, EXC_STOPITER)) return false;
     pyl_throw(vm, r);

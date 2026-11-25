@@ -327,15 +327,12 @@ static Value dunder_arith(VM& vm, Op op, Value a, Value b) {
 // 类型（str/bytes/tuple）回落 pyl_arith 重绑（现状路径，零语义变化）。
 static void inplace_list_iadd(VM& vm, List* l, Value b) {
   // 物化吸收（防 l += l 自吸收：直接迭代源会在 push 扩容中悬挂/越读新元素成环）
-  List* tmp = pyl_new_list(vm);
-  uint32_t pt = gc_pin(vm, v_ptrv(tmp));
+  Rooted<List*> tmp(vm, pyl_new_list(vm));
   Value it = pyl_getiter(vm, b);
-  uint32_t pi = gc_pin(vm, it);
+  PinGuard pi(vm, it);
   Value v;
   while (pyl_iternext(vm, it, &v)) list_push(vm, tmp, v);
-  gc_unpin(vm, pi);
   for (uint32_t i = 0; i < tmp->size; i++) list_push(vm, l, tmp->items[i]);
-  gc_unpin(vm, pt);
 }
 static void inplace_list_imul(VM& vm, List* l, Value b) {  // notneedpin
   int64_t n;
@@ -363,26 +360,25 @@ static void inplace_bytearray_iadd(VM& vm, ByteArray* ba, Value b) {  // notneed
 }
 static void inplace_set_ior(VM& vm, Set* s, Value b) {
   Value it = pyl_getiter(vm, b);
-  uint32_t pi = gc_pin(vm, it);
+  PinGuard pi(vm, it);
   Value v;
   while (pyl_iternext(vm, it, &v)) set_add(vm, s, v);
-  gc_unpin(vm, pi);
 }
 // 交/差/对称差：物化参数为临时 set 再对本集删留（set_add/dict_del 内部无分配点
-// 之外的操作——临时 set 经 pin 保根）
+// 之外的操作——临时 set 与两份名单进作用域保根）
 static void inplace_set_binop(VM& vm, Set* s, Value b, int mode) {  // 0=& 1=- 2=^
+  RootScope scope(vm);  // o / snap / keep / add 统一由作用域回收（原四个句柄退役）
   Set* o = pyl_new_set(vm, false);
-  uint32_t po = gc_pin(vm, v_ptrv(o));
+  scope.keep(v_ptrv(o));
   Value it = pyl_getiter(vm, b);
-  uint32_t pi = gc_pin(vm, it);
+  PinGuard pi(vm, it);
   Value v;
   while (pyl_iternext(vm, it, &v)) set_add(vm, o, v);
-  gc_unpin(vm, pi);
   if (mode != 2) {
     // B5：快照遍历后删除——原"边删边迭代"下 dict_del 触发 rehash 压缩
     //（dead>elive&&dead>8）会重排 entries，游标继续推进即漏检元素（s&=/s-= 结果错）
     List* snap = pyl_new_list(vm);
-    uint32_t ps = gc_pin(vm, v_ptrv(snap));
+    scope.keep(v_ptrv(snap));
     for (uint32_t i = 0; i < s->items->esize; i++) {
       Value k = s->items->entries[i].k;
       if (k != VAL_UNDEF) list_push(vm, snap, k);
@@ -393,17 +389,15 @@ static void inplace_set_binop(VM& vm, Set* s, Value b, int mode) {  // 0=& 1=- 2
       bool del = (mode == 0 && !in) || (mode == 1 && in);
       if (del) dict_del(vm, s->items, k);
     }
-    gc_unpin(vm, ps);
-    gc_unpin(vm, po);
     return;
   }
   // ^（对称差）：基于原态两轮收集（s 独有 / o 独有）→ 清空 → 灌回（原"删后补入"
   // 会把已删项从 o 拉回——对称差语义错）
   {
     List* keep = pyl_new_list(vm);
-    uint32_t pk = gc_pin(vm, v_ptrv(keep));  // 建即钉（2026-11-24 R5b）：add 的 ctor 分配窗会收走 keep
+    scope.keep(v_ptrv(keep));
     List* add = pyl_new_list(vm);
-    uint32_t pa2 = gc_pin(vm, v_ptrv(add));
+    scope.keep(v_ptrv(add));
     for (uint32_t i = 0; i < s->items->esize; i++) {
       Value k = s->items->entries[i].k;
       if (k != VAL_UNDEF && !set_has(vm, o, k)) list_push(vm, keep, k);
@@ -417,35 +411,30 @@ static void inplace_set_binop(VM& vm, Set* s, Value b, int mode) {  // 0=& 1=- 2
     }
     // 清空原集（快照遍历 dict_del；B5 顺带移除两行无副作用占位死循环）
     List* snap = pyl_new_list(vm);
-    uint32_t ps = gc_pin(vm, v_ptrv(snap));
+    scope.keep(v_ptrv(snap));
     for (uint32_t i = 0; i < s->items->esize; i++) {
       Value k = s->items->entries[i].k;
       if (k != VAL_UNDEF) list_push(vm, snap, k);
     }
     for (uint32_t i = 0; i < snap->size; i++) dict_del(vm, s->items, snap->items[i]);
-    gc_unpin(vm, ps);
     for (uint32_t i = 0; i < keep->size; i++) set_add(vm, s, keep->items[i]);
     for (uint32_t i = 0; i < add->size; i++) set_add(vm, s, add->items[i]);
-    gc_unpin(vm, pa2);
-    gc_unpin(vm, pk);
   }
-  gc_unpin(vm, po);
 }
 static void inplace_dict_ior(VM& vm, Dict* d, Value b) {
   if (v_is_ptr(b) && v_ptr(b)->tt == T_DICT) {   // mapping：逐键覆写
     Value it = pyl_getiter(vm, b);
-    uint32_t pi = gc_pin(vm, it);
+    PinGuard pi(vm, it);
     Value k;
     while (pyl_iternext(vm, it, &k)) {
       Value v;
       dict_get(vm, (Dict*)v_ptr(b), k, &v);
       dict_set(vm, d, k, v);
     }
-    gc_unpin(vm, pi);
     return;
   }
   Value it = pyl_getiter(vm, b);                 // (k, v) 对迭代
-  uint32_t pi = gc_pin(vm, it);
+  PinGuard pi(vm, it);
   Value pair;
   while (pyl_iternext(vm, it, &pair)) {
     if (!(v_is_ptr(pair) && v_ptr(pair)->tt == T_TUPLE &&
@@ -454,7 +443,6 @@ static void inplace_dict_ior(VM& vm, Dict* d, Value b) {
     Tuple* t = (Tuple*)v_ptr(pair);
     dict_set(vm, d, t->items[0], t->items[1]);
   }
-  gc_unpin(vm, pi);
 }
 static const char* iop_name(Op op) {  // notneedpin
   switch (op) {
@@ -499,15 +487,9 @@ Value pyl_arith_inplace(VM& vm, Op op, Value a, Value b) {
       if (nm) {
         Value f = type_find_attr(vm, ((Instance*)o)->type, pyl_str_c(vm, nm));
         if (f != VAL_UNDEF && v_is_ptr(f)) {
-          uint32_t p1 = gc_pin(vm, a);
-          uint32_t p2 = gc_pin(vm, b);
-          uint32_t p3 = gc_pin(vm, f);
+          // 传不钉（2026-11-25）：a/b/f 只作为实参传出，调用后不再解引用——无需 pin
           Value args[2] = {a, b};
-          Value r = pyl_call(vm, f, args, 2);
-          gc_unpin(vm, p3);
-          gc_unpin(vm, p2);
-          gc_unpin(vm, p1);
-          return r;
+          return pyl_call(vm, f, args, 2);
         }
       }
     }
@@ -524,13 +506,10 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
   // 中间产物逐段挂根：fmt 跨格式化内部分配（str_percent_format 只钉实参源）；
   // 格式化结果 fresh 无根——跨转码点分配窗
   if (op == OP_MOD && v_is_u32str(a)) {
-    uint32_t pu = gc_pin(vm, a);
-    Str* fmt = pyl_u32str_to_str(vm, (U32Str*)v_ptr(a));
-    uint32_t pf = gc_pin(vm, v_ptrv(fmt));
+    PinGuard pu(vm, a);
+    Rooted<Str*> fmt(vm, pyl_u32str_to_str(vm, (U32Str*)v_ptr(a)));
     Str* r = str_percent_format(vm, fmt, b);
     U32Str* out = pyl_u32str_from_str(vm, r);
-    gc_unpin(vm, pf);
-    gc_unpin(vm, pu);
     return v_ptrv(out);
   }
   // dict 视图集合运算（仅 keys/items；values 报错）→ 物化 set 后按 set 运算
@@ -540,10 +519,11 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
     if (va->kind == 1)
       pyl_error(vm, EXC_TYPE, "unsupported operand type(s) for %s: 'dict_values'",
                 op == OP_BOR ? "|" : op == OP_BAND ? "&" : op == OP_SUB ? "-" : "^");
-    uint32_t pa = gc_pin(vm, a);
-    uint32_t pb = gc_pin(vm, b);
+    // 视图 → 物化 set：槽位换持产物（rebind 换值不换槽）——物化 set 跨递归 pyl_arith 保活
+    PinGuard pa(vm, a);
+    PinGuard pb(vm, b);
     Set* sa = pyl_dictview_as_set(vm, va);
-    vm.co->stack[pa] = v_ptrv(sa);
+    pa.rebind(v_ptrv(sa));
     Set* sb = nullptr;
     if (v_is_ptr(b) && v_ptr(b)->tt == T_SET) {
       sb = (Set*)v_ptr(b);
@@ -553,7 +533,7 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
         pyl_error(vm, EXC_TYPE, "unsupported operand type(s) for %s: 'dict_values'",
                   op == OP_BOR ? "|" : op == OP_BAND ? "&" : op == OP_SUB ? "-" : "^");
       sb = pyl_dictview_as_set(vm, vb);
-      vm.co->stack[pb] = v_ptrv(sb);
+      pb.rebind(v_ptrv(sb));
     }
     Value r;
     if (sb) {
@@ -564,8 +544,6 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
                 pyl_type_name(vm, b));
       r = VAL_NONE;
     }
-    gc_unpin(vm, pb);
-    gc_unpin(vm, pa);
     return r;
   }
   // 序列语义：str+str / list+list / tuple+tuple / 序列*int
@@ -629,9 +607,9 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
   if (v_is_ptr(a) && v_is_ptr(b) && v_ptr(a)->tt == T_SET && v_ptr(b)->tt == T_SET &&
       (op == OP_BOR || op == OP_BAND || op == OP_SUB || op == OP_BXOR)) {
     Set* x = (Set*)v_ptr(a), * y = (Set*)v_ptr(b);
-    Set* out = pyl_new_set(vm, x->frozen != 0);
-    uint32_t po = gc_pin(vm, v_ptrv(out));  // 构造窗挂根（2026-11-23）：dict_set 实例键
-    Value vo;                                // __hash__/__eq__ 重入可触发 GC，out 仅存 C 局部即被收
+    // 构造窗（2026-11-23）：dict_set 实例键的 __hash__/__eq__ 重入可触发 GC，out 仅存 C 局部
+    Rooted<Set*> out(vm, pyl_new_set(vm, x->frozen != 0));
+    Value vo;
     switch (op) {
       case OP_BOR:
         for (uint32_t i = 0; i < x->items->esize; i++)
@@ -663,24 +641,19 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
         break;
       default: break;
     }
-    gc_unpin(vm, po);
     return v_ptrv(out);
   }
   // dict | dict 合并（3.9）：新 dict 右键覆盖左（{**a, **b} 同型；|= 原位已有）
   if (op == OP_BOR && v_is_ptr(a) && v_is_ptr(b) &&
       v_ptr(a)->tt == T_DICT && v_ptr(b)->tt == T_DICT) {
     Dict* x = (Dict*)v_ptr(a), * y = (Dict*)v_ptr(b);
-    uint32_t pa = gc_pin(vm, a);
-    uint32_t pb = gc_pin(vm, b);
-    Dict* out = pyl_new_dict(vm);
-    uint32_t po = gc_pin(vm, v_ptrv(out));
+    PinGuard pa(vm, a);
+    PinGuard pb(vm, b);
+    Rooted<Dict*> out(vm, pyl_new_dict(vm));
     for (uint32_t i = 0; i < x->esize; i++)
       if (x->entries[i].k != VAL_UNDEF) dict_set(vm, out, x->entries[i].k, x->entries[i].v);
     for (uint32_t i = 0; i < y->esize; i++)
       if (y->entries[i].k != VAL_UNDEF) dict_set(vm, out, y->entries[i].k, y->entries[i].v);
-    gc_unpin(vm, po);
-    gc_unpin(vm, pb);
-    gc_unpin(vm, pa);
     return v_ptrv(out);
   }
   if (op == OP_MUL) {
@@ -1367,7 +1340,7 @@ static Value bytes_ctor(VM& vm, bool mut, uint32_t args_base, Value a0, int narg
   }
   // 迭代组装：先入 bytearray（跨迭代挂根），immutable 收尾一次转 Bytes
   ByteArray* b = pyl_new_bytearray(vm, nullptr, 0);
-  uint32_t pin = gc_pin(vm, v_ptrv(b));
+  PinGuard pb(vm, v_ptrv(b));  // 跨迭代（iternext 可重入）保活
   {
     IterGuard ig(vm, a0);  // it 挂根（2026-11-24 csv 轮审计：n_sorted 同修收编）
     Value out;
@@ -1376,12 +1349,10 @@ static Value bytes_ctor(VM& vm, bool mut, uint32_t args_base, Value a0, int narg
       if (!v_as_int64(vm, out, &bv) || bv < 0 || bv > 255)
         pyl_error(vm, EXC_VALUE, "bytes must be in range(0, 256)");
       bytearray_push(vm, b, (uint8_t)bv);
-      vm.co->stack[pin] = v_ptrv(b);
+      pb.rebind(v_ptrv(b));
     }
   }
-  Value r = mut ? v_ptrv(b) : v_ptrv(pyl_new_bytes(vm, b->data, b->size));
-  gc_unpin(vm, pin);
-  return r;
+  return mut ? v_ptrv(b) : v_ptrv(pyl_new_bytes(vm, b->data, b->size));
 }
 
 static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict* kw = nullptr) {
@@ -1497,12 +1468,10 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
                 t->name ? t->name->data : "csv type");
     case PK_LIST: {
       if (nargs == 0) return v_ptrv(pyl_new_list(vm));
-      List* l = pyl_new_list(vm);
-      uint32_t pin = gc_pin(vm, v_ptrv(l));  // 迭代源可为生成器/实例：跨 resume 必须挂根
+      Rooted<List*> l(vm, pyl_new_list(vm));  // 迭代源可为生成器/实例：跨 resume 必须挂根
       IterGuard ig(vm, a0);  // L3：迭代器挂根（循环体现无重入，纵深防御+范式统一）
       Value out;
       while (ig.next(&out)) list_push(vm, l, out);
-      gc_unpin(vm, pin);
       return v_ptrv(l);
     }
     case PK_DICT: {
@@ -1526,14 +1495,11 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
     }
     case PK_TUPLE: {
       if (nargs == 0) return v_ptrv(pyl_new_tuple(vm, nullptr, 0));
-      List* l = pyl_new_list(vm);
-      uint32_t pin = gc_pin(vm, v_ptrv(l));
+      Rooted<List*> l(vm, pyl_new_list(vm));
       IterGuard ig(vm, a0);  // L3：同 PK_LIST
       Value out;
       while (ig.next(&out)) list_push(vm, l, out);
-      Value tv = v_ptrv(pyl_new_tuple(vm, l->items, l->size));
-      gc_unpin(vm, pin);
-      return tv;
+      return v_ptrv(pyl_new_tuple(vm, l->items, l->size));
     }
     case PK_SET: {  // set() / frozenset()：类型对象区分 frozen
       bool frozen = t == vm.frozenset_type;
@@ -1628,7 +1594,7 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw) {
       // 悬挂。全程钉 t（pin 槽位于 prologue 抬升后的 top=func_idx+nargs+2，
       // 实参移位最高写到 func_idx+nargs+1 不触及；pyl_call 从含 pin 槽的
       // top 之上建帧）。
-      uint32_t pt = gc_pin(vm, v_ptrv(t));
+      PinGuard pt(vm, v_ptrv(t));  // 同一 pin 槽（top=func_idx+nargs+2），守卫形态
       Instance* in = (Instance*)gc_alloc(vm, T_INSTANCE, sizeof(Instance));
       in->type = t;
       in->attrs_version = 0;  // 未初始化读修复（2026-11-23）：gc_alloc 不清零
@@ -1648,7 +1614,6 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw) {
         pyl_error(vm, EXC_TYPE, "%s() takes no arguments", t->name ? t->name->data : "type");
       }
       gc_check(vm);
-      gc_unpin(vm, pt);
       return PRE_NATIVE_DONE;
     }
     case T_INSTANCE: {
@@ -1943,6 +1908,7 @@ static Value pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
 #ifdef PYLUA_NOTNEEDPIN_AUDIT
   pyl_audit_stack();
 #endif
+  vm.reentry_seq++;  // 传不钉契约：自此可能跑脚本（指令尾 gc_check 可重入）
   CallInfo* ci = vm.co->ci;
   Proto* proto = ci->proto;
   Value* base = ci->base;
@@ -2800,6 +2766,13 @@ Value pyl_call(VM& vm, Value f, Value* args, uint32_t nargs) {
 Value pyl_call_kw(VM& vm, Value f, Value* args, uint32_t nargs, Dict* kw) {
   Coroutine* co = vm.co;
   uint32_t top = co->stack_top;
+  // 「传不钉」契约（2026-11-25）：从进入本函数到下方 stack_raise_top 之间不得有任何
+  // 重入（脚本执行/GC）——f 与全部实参在那之后才成根。调用方据此不必为"只作为实参
+  // 传出"的值设 pin。静态执法 R18（trav_check）；动态面：APICHECK 档取重入序号快照、
+  // 压栈后断言未变。改本函数前序时保持这条：压栈之前只许调 stack_grow
+#ifdef PYLUA_APICHECK
+  uint32_t reentry_seq0 = vm.reentry_seq;
+#endif
   // ⚠️-5 修复（2026-11-22 审计）：实参可别名本协程栈内区间（precall T_TYPE/
   // TAILCALL 传 co->stack+fi+1）——grow 先行搬迁后 args 指旧块即悬挂读；随 delta 校正
   Value* old_blk = (args && args >= co->stack && args + nargs <= co->stack + co->stacksize)
@@ -2809,6 +2782,12 @@ Value pyl_call_kw(VM& vm, Value f, Value* args, uint32_t nargs, Dict* kw) {
   co->stack[top] = f;
   for (uint32_t i = 0; i < nargs; i++) co->stack[top + 1 + i] = args[i];
   stack_raise_top(co, top + 1 + nargs, top + 1 + nargs);  // P0：func+args 已全写——纯抬升
+#ifdef PYLUA_APICHECK
+  if (vm.reentry_seq != reentry_seq0) {  // 传不钉契约：实参成根之前不得有任何重入
+    fprintf(stderr, "[apicheck] pyl_call_kw: 实参成根之前发生重入（违反传不钉契约）\n");
+    abort();
+  }
+#endif
   CallInfo* entry = co->ci;
   Value r;
   if (precall(vm, top, nargs, kw) == PRE_PY_FRAME) {
@@ -2917,6 +2896,12 @@ Coroutine* pyl_new_coroutine(VM& vm, Value func, List* args) {  // notneedpin
 }
 
 Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
+  // 「传不钉」契约（2026-11-25）：到下方 `co->resume_arg = arg` 之前不得有任何重入
+  //（arg 写入协程字段才成根——gc_trav_coroutine 扫它）。此前只许 pyl_error / pyl_make_exc
+  //（零重入）；静态执法 R18，动态面 APICHECK 断言
+#ifdef PYLUA_APICHECK
+  uint32_t reentry_seq0 = vm.reentry_seq;
+#endif
   if (co->status == CO_RUNNING)
     pyl_error(vm, EXC_VALUE, "generator already executing");
   if (co->status == CO_DEAD) {
@@ -2936,6 +2921,12 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
   co->status = CO_RUNNING;
   vm.co = co;
   co->resume_arg = arg;
+#ifdef PYLUA_APICHECK
+  if (vm.reentry_seq != reentry_seq0) {  // 传不钉契约：send 值成根之前不得有任何重入
+    fprintf(stderr, "[apicheck] pyl_resume: resume_arg 成根之前发生重入（违反传不钉契约）\n");
+    abort();
+  }
+#endif
   gc_barrier(vm, (GCObject*)co, arg);  // OLD 协程收幼年 send 值（v0.10）
 
   if (setjmp(rf.jb)) {  // YIELD 已切回调用方
@@ -3124,58 +3115,51 @@ Value pyl_make_module_fn(VM& vm, Proto* p, Dict* env) {  // notneedpin
 Value pyl_call_string(VM& vm, const char* src, uint32_t len, const char* chunkname) {
   Proto* p = pyl_compile(vm, src, len, chunkname, "__main__");
   if (!p) pyl_error(vm, EXC_VALUE, "compilation failed: %s", chunkname ? chunkname : "<string>");
-  uint32_t pp = gc_pin(vm, v_ptrv(p));  // OOM 构造窗（2026-11-23）：compile_roots 已撤，
-  Dict* env = pyl_new_dict(vm);          // env/闭包分配点之前 p 仅存 C 局部
-  uint32_t pe = gc_pin(vm, v_ptrv(env));
+  // p 与 env 到入闭包（pyl_make_module_fn）之前仅存 C 局部——入作用域（原 OOM 构造窗
+  // 的两个句柄退役；compile_roots 已撤）。env 跨下面的脚本调用
+  RootScope scope(vm);
+  scope.keep(v_ptrv(p));
+  Dict* env = pyl_new_dict(vm);
+  scope.keep(v_ptrv(env));
   dict_set_str(vm, env, pyl_str_c(vm, "__name__"), v_ptrv(pyl_str_c(vm, "__main__")));
-  Value r = pyl_call(vm, pyl_make_module_fn(vm, p, env), nullptr, 0);
-  gc_unpin(vm, pe);
-  gc_unpin(vm, pp);
-  return r;
+  return pyl_call(vm, pyl_make_module_fn(vm, p, env), nullptr, 0);
 }
 
 // 执行已编译 Proto（.plc 加载路径；env 为 NULL 时新建模块环境）
 int pyl_run_proto(VM& vm, Proto* p, Dict* env) {
-  uint32_t pp = gc_pin(vm, v_ptrv(p));  // OOM 构造窗（2026-11-23）：同 pyl_call_string
-  uint32_t pe = 0;
+  RootScope scope(vm);  // 同 pyl_call_string；env 由调用方持有时只钉本函数新建的那份
+  scope.keep(v_ptrv(p));
   if (!env) {
     env = pyl_new_dict(vm);
-    pe = gc_pin(vm, v_ptrv(env));
+    scope.keep(v_ptrv(env));
     dict_set_str(vm, env, pyl_str_c(vm, "__name__"), v_ptrv(pyl_str_c(vm, "__main__")));
   }
-  int rc = pyl_run_function(vm, pyl_make_module_fn(vm, p, env));
-  if (pe) gc_unpin(vm, pe);
-  gc_unpin(vm, pp);
-  return rc;
+  return pyl_run_function(vm, pyl_make_module_fn(vm, p, env));
 }
 
 // 受保护的顶层运行（traceback + 退出码）；env 版供 REPL 持久化全局
 int pyl_run_source_env(VM& vm, const char* src, uint32_t len, const char* chunkname, Dict* env) {
   Proto* p = pyl_compile(vm, src, len, chunkname, "__main__");
   if (!p) return 2;
-  uint32_t pp = gc_pin(vm, v_ptrv(p));  // OOM 构造窗（2026-11-23）：同上（env 为调用方持有）
-  uint32_t pe = gc_pin(vm, v_ptrv(env));
+  RootScope scope(vm);  // 同上（env 为调用方持有，仍跨下面的脚本调用——入作用域）
+  scope.keep(v_ptrv(p));
+  scope.keep(v_ptrv(env));
   Value have;
   if (!dict_get_str(vm, env, pyl_str_c(vm, "__name__"), &have))
     dict_set_str(vm, env, pyl_str_c(vm, "__name__"), v_ptrv(pyl_str_c(vm, "__main__")));
-  int rc = pyl_run_function(vm, pyl_make_module_fn(vm, p, env));
-  gc_unpin(vm, pe);
-  gc_unpin(vm, pp);
-  return rc;
+  return pyl_run_function(vm, pyl_make_module_fn(vm, p, env));
 }
 
 // 受保护的顶层运行（traceback + 退出码）；返回 0 成功
 int pyl_run_source(VM& vm, const char* src, uint32_t len, const char* chunkname) {
   Proto* p = pyl_compile(vm, src, len, chunkname, "__main__");
   if (!p) return 2;
-  uint32_t pp = gc_pin(vm, v_ptrv(p));  // OOM 构造窗（2026-11-23）：同上
+  RootScope scope(vm);  // 同上
+  scope.keep(v_ptrv(p));
   Dict* env = pyl_new_dict(vm);
-  uint32_t pe = gc_pin(vm, v_ptrv(env));
+  scope.keep(v_ptrv(env));
   dict_set_str(vm, env, pyl_str_c(vm, "__name__"), v_ptrv(pyl_str_c(vm, "__main__")));
-  int rc = pyl_run_function(vm, pyl_make_module_fn(vm, p, env));
-  gc_unpin(vm, pe);
-  gc_unpin(vm, pp);
-  return rc;
+  return pyl_run_function(vm, pyl_make_module_fn(vm, p, env));
 }
 
 }  // namespace pyl

@@ -37,9 +37,7 @@ constexpr uint64_t Z_OUT_MAX = 256ull * 1024 * 1024;  // 单次解压输出上�
     dict_get_str(vm, ((Module*)v_ptr(mv))->globals, pyl_str_c(vm, "error"), &cls);
   if (v_is_ptr(cls) && v_ptr(cls)->tt == T_TYPE) {
     Value args[1] = {v_ptrv(pyl_str_new(vm, msg, (uint32_t)strlen(msg), false))};
-    uint32_t pin = gc_pin(vm, args[0]);
-    Value inst = pyl_call(vm, cls, args, 1);
-    gc_unpin(vm, pin);
+    Value inst = pyl_call(vm, cls, args, 1);  // 传不钉：实参在 pyl_call 入口压栈成根
     pyl_throw(vm, inst);
   }
   pyl_error(vm, EXC_VALUE, "zlib: %s", msg);
@@ -299,12 +297,12 @@ static void z_mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {  // not
 }  // namespace
 
 void rt_register_zlib(VM& vm) {
-  // 注册期挂根：模块对象 m 要跨下面的 __create_class__ 调用（跑 prelude 脚本）——帧级
-  // 水位统一回收。其余构造（类实参/cls/版本键）在各自用完之前只有分配，不是 GC 点
+  // 注册期挂根：模块对象 m 要跨下面的 __create_class__ 调用（跑 prelude 脚本）——作用域
+  // 统一回收。其余构造（类实参/cls/版本键）在各自用完之前只有分配，不是 GC 点
   //（2026-11-25 起；原"逐个即 pin/必留"的 emergency 理由随之退役）
-  uint32_t pf = gc_pin_frame(vm);
+  RootScope scope(vm);
   Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
-  gc_pin(vm, v_ptrv(m));
+  scope.keep(v_ptrv(m));
   m->name = nullptr;  // 先清（2026-11-23）：半建对象任何一次回收扫到都不读垃圾字段
   m->globals = nullptr;
   m->name = pyl_str_c(vm, "zlib");
@@ -332,7 +330,6 @@ void rt_register_zlib(VM& vm) {
   z_mod_fn(vm, m, "adler32", zn_adler32);
   // 底座是 miniz（非官方 zlib）——版本串如实上报，quirk 记档
   dict_set_str(vm, m->globals, pyl_str_c(vm, "ZLIB_VERSION"), v_ptrv(pyl_str_c(vm, "3.1.2")));
-  gc_unpin_frame(vm, pf);
 }
 
 }  // namespace pyl

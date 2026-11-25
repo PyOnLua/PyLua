@@ -136,10 +136,9 @@ static Module* import_pil_module(VM& vm, Str* name, const std::string& path) {
               path.c_str(), PYL_ABI_VERSION);
   // 经 loadlib 同一包装路径调用入口（ExtFn 盒 + 保护调用——入口内 raise 照常上抛）
   Value entry = pyl_ext_wrap_entry(vm, fn, nullptr, sym.c_str());
-  uint32_t pin = gc_pin(vm, entry);
+  // 传不钉（2026-11-25）：entry 只作为被调函数传给 pyl_pcall（入口先压栈成根）
   Value out;
   int rc = pyl_pcall(vm, entry, nullptr, 0, &out);
-  gc_unpin(vm, pin);
   if (rc) pyl_throw(vm, out);
   if (!(v_is_ptr(out) && v_ptr(out)->tt == T_MODULE))
     pyl_error(vm, EXC_IMPORT, "entry '%s' of library '%s' did not return a module",
@@ -265,18 +264,18 @@ static bool plc_cache_from(const Proto* q, const std::string& found) {  // notne
 // 态传入）——均在模块入缓存后设置（m 经 modules 根可达，分配安全）
 static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
                                  const char* file = nullptr, const char* pkgdir = nullptr) {
-  // 装载器挂根（帧级水位统一回收）：name/p 为裸传参，m/fn 在入根之前仅存 C 局部——它们
-  // 都要跨下面的模块体执行（pyl_call——GC 点）。setg 钉的是 __file__/__path__ 这类临时键
-  uint32_t pf = gc_pin_frame(vm);
-  gc_pin(vm, v_ptrv(name));
-  gc_pin(vm, v_ptrv(p));
+  // 装载器挂根（作用域统一回收）：name/p 为裸传参，m/fn 在入根之前仅存 C 局部——它们
+  // 都要跨下面的模块体执行（pyl_call——GC 点）。setg 进作用域的是 __file__/__path__ 这类临时键
+  RootScope scope(vm);
+  scope.keep(v_ptrv(name));
+  scope.keep(v_ptrv(p));
   Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
-  gc_pin(vm, v_ptrv(m));
+  scope.keep(v_ptrv(m));
   m->name = nullptr;  // 先清（2026-11-23）：gc_alloc 不清零，半建对象被回收扫到时不读垃圾字段
   m->globals = nullptr;
-  auto setg = [&](const char* kn, Value vv) {  // 键钉槽（水位统一回收）
+  auto setg = [&](const char* kn, Value vv) {  // 临时键进作用域
     Str* k = pyl_str_c(vm, kn);
-    gc_pin(vm, v_ptrv(k));
+    scope.keep(v_ptrv(k));
     dict_set_str(vm, m->globals, k, vv);
   };
   m->name = name;
@@ -285,12 +284,12 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
   dict_set_str(vm, vm.modules, name, v_ptrv(m));  // 注册先于执行（循环导入）
   if (file) {
     Str* f = pyl_str_new(vm, file, (uint32_t)strlen(file), false);
-    gc_pin(vm, v_ptrv(f));
+    scope.keep(v_ptrv(f));
     setg("__file__", v_ptrv(f));
   }
   if (pkgdir) {
     Str* pd = pyl_str_new(vm, pkgdir, (uint32_t)strlen(pkgdir), false);
-    gc_pin(vm, v_ptrv(pd));
+    scope.keep(v_ptrv(pd));
     setg("__path__", v_ptrv(pd));
   }
   {
@@ -305,7 +304,7 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
     }
   }
   Function* fn = (Function*)gc_alloc(vm, T_FUNCTION, sizeof(Function) + sizeof(Upvalue*));
-  gc_pin(vm, v_ptrv(fn));
+  scope.keep(v_ptrv(fn));
   fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));  // 数组指针先定（后经它预清）
   fn->p = nullptr;       // 先清（2026-11-23）：gc_alloc 不清零，半建对象被回收扫到时不读垃圾字段
   fn->nupvals = 0;       // 计数字段先行归零（垃圾上界=trav 越界读；upvals[0] 预空配 trav 判空）
@@ -321,8 +320,7 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
   u->next_open = nullptr;
   fn->upvals[0] = u;
   pyl_call(vm, v_ptrv(fn), nullptr, 0);
-  gc_unpin_frame(vm, pf);  // m 已注册 modules、fn 执行毕
-  return m;
+  return m;  // m 已注册 modules、fn 执行毕——作用域出口统一回收
 }
 
 Module* pyl_import_module(VM& vm, Str* name) {
@@ -402,13 +400,12 @@ Module* pyl_import_module(VM& vm, Str* name) {
     if (dot != std::string::npos && dot > 0) {
       std::string parent = full.substr(0, dot);
       Str* pkey = pyl_str_new(vm, parent.data(), (uint32_t)parent.size(), false);
-      uint32_t pp = gc_pin(vm, v_ptrv(pkey));  // 递归内多分配点，钉住父名
+      PinGuard pp(vm, v_ptrv(pkey));  // 递归内多分配点，钉住父名
       Value pv;
       bool cached = dict_get_str(vm, vm.modules, pkey, &pv) &&
                     v_is_ptr(pv) && v_ptr(pv)->tt == T_MODULE;
       if (!cached && module_locatable(vm, roots, dots_to_rel(parent.data(), (uint32_t)parent.size())))
         pyl_import_module(vm, pkey);
-      gc_unpin(vm, pp);
     }
   }
 
@@ -586,13 +583,14 @@ static Value n_import_rel(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_error(vm, EXC_TYPE, "__import_rel__ expects (str, str)");
   Str* dots = (Str*)v_ptr(vm.co->stack[args_base]);        // "." × level
   Str* item = (Str*)v_ptr(vm.co->stack[args_base + 1]);
-  uint32_t pin = gc_pin(vm, v_ptrv(item));
+  RootScope scope(vm);  // item / full / base 三个新建名跨各自的重入保活（原三个句柄两条出口退役）
+  scope.keep(v_ptrv(item));
   // full = dots + item → 绝对名
   std::string di(dots->data, dots->len);
   di.append(item->data, item->len);
   Str* rel = pyl_str_new(vm, di.data(), (uint32_t)di.size(), false);
   Str* full = pyl_resolve_import(vm, rel);
-  uint32_t fpin = gc_pin(vm, v_ptrv(full));
+  scope.keep(v_ptrv(full));
   // 尝试一：full 作模块导入（失败/非模块 → 回落）
   Value fnv;
   if (dict_get_str(vm, vm.builtins, pyl_str_c(vm, "__import__"), &fnv)) {
@@ -600,16 +598,13 @@ static Value n_import_rel(VM& vm, uint32_t args_base, int nargs, Dict*) {
     Value out;
     if (pyl_pcall(vm, fnv, args, 1, &out) == 0 &&
         v_is_ptr(out) && v_ptr(out)->tt == T_MODULE) {
-      gc_unpin(vm, fpin);
-      gc_unpin(vm, pin);
       return out;
     }
   }
-  gc_unpin(vm, fpin);
   // 尝试二：dots → 基包；getattr item（缺失 → AttributeError）。
   // 基包先试真实导入（pkg.pyl），失败回落空包 Module（目录包无自身文件）
   Str* base = pyl_resolve_import(vm, pyl_str_new(vm, dots->data, dots->len, false));
-  uint32_t bpin = gc_pin(vm, v_ptrv(base));
+  scope.keep(v_ptrv(base));
   Module* bm = nullptr;
   Value bmv;
   if (dict_get_str(vm, vm.modules, base, &bmv) && v_is_ptr(bmv) && v_ptr(bmv)->tt == T_MODULE) {
@@ -624,10 +619,7 @@ static Value n_import_rel(VM& vm, uint32_t args_base, int nargs, Dict*) {
     }
     if (!bm) bm = ensure_package(vm, base->data);  // 目录包（无自身 .pyl）
   }
-  gc_unpin(vm, bpin);
-  Value attr = pyl_getattr(vm, v_ptrv(bm), item);
-  gc_unpin(vm, pin);
-  return attr;
+  return pyl_getattr(vm, v_ptrv(bm), item);
 }
 
 static Value n_import(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -637,11 +629,11 @@ static Value n_import(VM& vm, uint32_t args_base, int nargs, Dict*) {
   // 相对名新建产物无根（2026-11-23，n_import_rel 588-590 同型）：pyl_str_c 首驻留 /
   // pyl_import_module 全程（父包递归、exec_module_proto→pyl_call 常规 GC 点）均
   // 在 name 挂入 modules 之前——钉住全程
-  uint32_t pn = gc_pin(vm, v_ptrv(name));
+  PinGuard pn(vm, v_ptrv(name));
   if (str_eq(name, pyl_str_c(vm, "__future__"))) {  // v0.12：哑模块（注解恒源码串
     // 已是本语言语义；import 仅为 CPython 脚本兼容，future 特性不逐项区分）
     Value fv;
-    if (dict_get_str(vm, vm.modules, name, &fv)) { gc_unpin(vm, pn); return fv; }  // 缓存同对象
+    if (dict_get_str(vm, vm.modules, name, &fv)) return fv;  // 缓存同对象
     Module* fm = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
     fm->name = nullptr;  // 先清字段（2026-11-23 纪律）：gc_alloc 不清零
     fm->globals = nullptr;
@@ -654,12 +646,9 @@ static Value n_import(VM& vm, uint32_t args_base, int nargs, Dict*) {
     for (const char* fl : FLAGS)
       dict_set_str(vm, fm->globals, pyl_str_c(vm, fl), VAL_TRUE);
     dict_set_str(vm, vm.modules, name, v_ptrv(fm));
-    gc_unpin(vm, pn);
     return v_ptrv(fm);
   }
-  Module* m = pyl_import_module(vm, name);
-  gc_unpin(vm, pn);
-  return v_ptrv(m);
+  return v_ptrv(pyl_import_module(vm, name));
 }
 
 void rt_register_import(VM& vm) {  // notneedpin
