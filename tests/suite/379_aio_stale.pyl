@@ -1,0 +1,23 @@
+# 379_aio_stale — 审核报告高危 13（POSIX 就绪型后端）：watcher 完成后必须从 poller 注销。
+# 对端发 100 字节，本端只收 10 字节：接收完成、watcher 释放之后套接字里仍有数据、恒为可读。
+# 修复前（epoll / kqueue）：最后一个 watcher 摘除时只删表项、不注销注册——该 fd 每次都立刻
+# 上报，__aio_poll_take(500) 立即返回空，事件循环空转。Windows（IOCP，完成型）行为相同。
+# 期望输出手工核验冻结（__aio_poll_take 是内建入口）。
+import asyncio
+import time
+
+
+async def main():
+    lfd, port = asyncio.start_server(0)
+    cfd = await asyncio.open_connection('127.0.0.1', port)
+    afd = await asyncio.sock_accept(lfd)
+    await asyncio.sock_sendall(cfd, b'x' * 100)
+    data = await asyncio.sock_recv(afd, 10)      # 只取 10 字节；余下 90 字节仍留在套接字里
+    print('got', len(data))
+    t0 = time.monotonic()
+    ev = __aio_poll_take(500)                    # 没有在途操作：应当等满
+    dt = time.monotonic() - t0
+    print('idle poll waited:', dt >= 0.4, len(ev))
+
+
+asyncio.run(main())
