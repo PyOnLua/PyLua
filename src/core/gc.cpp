@@ -901,7 +901,10 @@ static void sweep_release(VM& vm, GCObject* o) {
 // major 幸存者收尾：统一升 OLD（整程幸存即老年代——Lua fullgc 后同型；此后新分配
 // 才是 NEW）、色重置当前白、old_bytes 记账
 static inline void sweep_survive_major(VM& vm, GCObject* o) {  // notneedpin
-  o->marked = (o->marked & ~GC_AGE_MASK) | AGE_OLD;
+  // 龄位连同记忆集在列位一起清：major 收尾会把两个缓冲整体丢弃（条目对象届时可能已
+  // 释放，不能回去挨个清位），每个幸存对象的在列位只能在这里清——否则它此后再收幼年
+  // 值时，写屏障见位以为是重复登记而不登记，漏扫（2026-11-25）
+  o->marked = (uint16_t)((o->marked & ~(GC_AGE_MASK | GC_REM_T1)) | AGE_OLD);
   o->marked = (uint16_t)((o->marked & ~(uint16_t)0x3u) | g_white(vm));
   vm.gc.total_bytes += o->size;
   vm.gc.old_bytes += o->size;
@@ -991,7 +994,8 @@ static void sweep_young(VM& vm) {
       //（roots 本就永续重扫）
       if (g_gc_trav[o->tt] != gc_trav_none) {
         o->marked = (o->marked & ~GC_AGE_MASK) | AGE_TOUCHED;
-        rem_push(vm, &g.remembered, &g.rem_n, &g.rem_cap, o);  // 失败→rem_overflow：下轮 minor 改全量
+        // 失败→rem_overflow：下轮 minor 改全量。登记成功才置在列位（失败时它不在缓冲里）
+        if (rem_push(vm, &g.remembered, &g.rem_n, &g.rem_cap, o)) o->marked |= GC_REM_T1;
       }
       g.old_bytes += o->size;
       *ot = o; ot = &o->next;
@@ -1096,8 +1100,9 @@ void gc_full(VM& vm) {
       if (g_gc_trav[o->tt] == gc_trav_none) continue;
       o->marked = (o->marked & ~GC_AGE_MASK) | AGE_TOUCHED;
       // 登记失败即停（免得逐个对象去撞分配）：rem_overflow 让下轮 minor 再做一次
-      // 全量——与本登记要达到的效果等价
+      // 全量——与本登记要达到的效果等价。登记成功才置在列位
       if (!rem_push(vm, &g.remembered, &g.rem_n, &g.rem_cap, o)) break;
+      o->marked |= GC_REM_T1;
     }
   }
   // 2026-11-22 终结器时序对齐（Lua GCScallfin 同位）：周期末尾 drain 本轮新分离的
@@ -1146,6 +1151,13 @@ void gc_minor(VM& vm) {
                         // 漏登记的条目由 rem_overflow 兜底（下轮 minor 改全量）
   for (uint32_t i = 0; i < g.rem_n; i++) {  // t1：第一轮重扫 → 转入 t2
     GCObject* h = g.remembered[i];
+#ifdef PYLUA_APICHECK
+    if (!(h->marked & GC_REM_T1)) {  // 在第一轮缓冲里却没有在列位——写屏障的去重会漏掉它的重新登记
+      fprintf(stderr, "[apicheck] gc_minor: 记忆集条目 %p 不带 GC_REM_T1（不变式破）\n", (void*)h);
+      abort();
+    }
+#endif
+    h->marked = (uint16_t)(h->marked & ~GC_REM_T1);  // 出第一轮缓冲
     traverse_obj(vm, h, false);
     if (t2_open) t2_open = rem_push(vm, &g.remembered2, &g.rem2_n, &g.rem2_cap, h);
   }
@@ -1221,29 +1233,38 @@ void gc_barrier(VM& vm, GCObject* holder, Value v) {  // notneedpin
   if (!v_is_ptr(v)) return;
   GC& g = vm.gc;
   GCObject* child = v_ptr(v);
-  // 三色不变量（增量 major 进行中）：
-  //   PROPAGATE：黑持**任意白**子 → holder 重灰（重遍历补标）。双白位判定
-  //   （2026-11-22 审计修正，Lua lgc.c iswhite 同型——testbits(WHITE0|WHITE1)）：
-  //   当前白=周期内新分配（本清扫不判死，重灰属稳妥）；**旧白=本轮死候选**——
-  //   黑容器在窗口期移入仅经此边可达的旧白对象时，atomic 只重扫根不重扫黑
-  //   容器，不重灰即 sweep 释放 → 活容器悬垂
-  //   SWEEP：清扫原子化（major_atomic 同步完成）——无跨相位窗口，无需前向屏障
+  // 三色不变量（增量 major 进行中）——PROPAGATE：黑持**任意白**子 → 把子对象标灰
+  //（2026-11-25 改；原先是把 holder 重灰、重遍历）。"黑不指白"由子对象变灰来恢复：子对象
+  // 进了灰栈，之后会被遍历，holder 不必再扫。原先的做法在"黑容器不断收新对象"时是平方级：
+  // 容器每收一个新对象就被重灰一次、下一个步进把它整遍历一遍——增量标记期间往列表里放
+  // 100 万个字符串，重灰 5102 次、遍历 15.5 秒（实测）。标灰是惰性的（只入灰栈），所以
+  // 这里的代价是常数。
+  // 双白位判定（2026-11-22 审计修正，Lua lgc.c iswhite 同型）——两种白都要标，不能只标旧白：
+  //   旧白=本轮死候选：黑容器在窗口期移入仅经此边可达的旧白对象，不标即 sweep 释放 → 悬垂；
+  //   当前白=周期内新分配（本清扫不判死）：它自己不会死，但它可能装着旧白对象（新建的
+  //   列表里放了一个旧对象，再把列表放进黑容器）——不标它就没人遍历它，里面的旧白对象被收。
+  // SWEEP：清扫原子化（major_atomic 同步完成）——无跨相位窗口，无需前向屏障
   if (g.phase == GCS_PROPAGATE && (holder->marked & 0x3) == GC_BLACK &&
       (child->marked & 0x3) <= GC_WHITE1) {
-    holder->marked = (uint16_t)((holder->marked & ~(uint16_t)0x3u) | GC_GRAY);
-    gray_push(vm, holder);
-}
+    mark_obj_gray(vm, child);
+  }
   // 分代屏障（v0.12 P1）：老年代（OLD/TOUCHED）持幼年引用 → 触碰入记忆集
   //（TOUCHED 龄即"在列"标记，取代旧 GC_OLD/GC_REMEMBERED 双位）
   if (gc_is_old(holder) && !gc_is_old(child)) {
     // 2026-11-23 撤销 TOUCHED 去重：t2 待消费期（最后一轮重扫已排定）的容器再收
     // 新幼年值时，去重令其只余一次重扫——子对象 NEW→SURVIVAL 后被弃，下轮裸奔被
-    // 误收。改无条件重登记延伸窗口（Lua grayagain 多重挂同型；重复重扫幂等无害）
+    // 误收。改无条件重登记延伸窗口。重复重扫对正确性幂等，代价却不是：记忆集里全是
+    // 同一个容器，每次 minor 把它整遍历几万遍（2026-11-25 实测：往列表里追加 5 万个
+    // 字符串，4.4 万项里 99.98% 是同一个列表，遍历 14.8 亿次）。所以去重照做，只是换了
+    // 判据——按 GC_REM_T1（"在第一轮缓冲里"）而不是 TOUCHED：在 t2 里等待最后一轮的
+    // 容器没有这个位，再收新对象照旧进第一轮（2026-11-23 要保的正是这一点）
+    if (holder->marked & GC_REM_T1) return;
     holder->marked = (holder->marked & ~GC_AGE_MASK) | AGE_TOUCHED;
     // 登记失败（扩容拿不到内存）→ rem_overflow：这条 OLD→幼年边由下轮 minor 改做的
-    // 全量标记兜住。holder 已置 TOUCHED 无碍（全量不看龄）
+    // 全量标记兜住。holder 已置 TOUCHED 无碍（全量不看龄）；位不置——它没进缓冲
     if (g.rem_n == g.rem_cap && !rem_grow(vm, &g.remembered, &g.rem_cap)) return;
     g.remembered[g.rem_n++] = holder;
+    holder->marked |= GC_REM_T1;
   }
 }
 

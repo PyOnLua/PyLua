@@ -1,10 +1,16 @@
 # bench_fib.pyl — 递归调用/算术基准
+# 2026-11-25 改成编码规范 §9 的口径：原来单次计时、time.time()、打印 3 位小数。
+# 现在 time.monotonic、取 3 次最小值、4 位小数；负载不变。
 def fib(n):
     if n < 2:
         return n
     return fib(n - 1) + fib(n - 2)
 import time
-t0 = time.time()
-r = fib(32)
-t1 = time.time()
-print('fib(32) =', r, 'in', round(t1 - t0, 3), 's')
+best = 1e9
+for _ in range(3):
+    t0 = time.monotonic()
+    r = fib(32)
+    dt = time.monotonic() - t0
+    if dt < best:
+        best = dt
+print('fib(32) =', r, 'in %.4f s' % best)

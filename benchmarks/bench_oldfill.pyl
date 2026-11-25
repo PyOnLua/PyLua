@@ -1,0 +1,58 @@
+# bench_oldfill — 往已经晋升为老年代的容器里放大量新对象（2026-11-25）。
+# 容器先做一次 gc.collect() 晋升为老年代，之后再往里放新字符串。这个形态此前没有任何基准
+# 覆盖，写屏障里两处平方级开销都是这样漏掉的：
+#   ① 记忆集登记不去重（分代屏障）——同一个容器在两次 minor 之间被登记几万次、每次 minor 被
+#      完整遍历几万遍。5 万次 2.8 秒、20 万次 43 秒；
+#   ② 增量标记期间黑容器每收一个新对象就被重灰、整遍历一遍（三色屏障）——规模大到启动增量
+#      major 才显形。①修完之后 100 万次仍要 16 秒。
+# 规模故意取到百万级：要让增量 major 跑起来，②才显形。修复后三项合计约 1.3 秒。
+# 🔴 别在两处都没修的版本上跑这个基准（每项 5 次）：一轮要 8 个多小时。两处都没修时三项单次是
+#   2987 / 1054 / 1836 秒，只修①是 14.24 / 1.78 / 5.08 秒——"修复前"一栏别拿中间态的数字顶替。
+# 每项跑满 0.2 秒以上、打印 4 位小数、取 5 次最小值（编码规范 §9）。
+import gc
+import time
+
+
+def fill_list(n):
+    a = []
+    gc.collect()  # a 晋升为老年代
+    for i in range(n):
+        a.append(str(i))
+    return len(a)
+
+
+def fill_dict(n):
+    d = {}
+    gc.collect()
+    for i in range(n):
+        d[str(i)] = i
+    return len(d)
+
+
+def fill_lists(n):
+    a = []
+    gc.collect()
+    for i in range(n):
+        a.append([i])
+    return len(a)
+
+
+def best(fn, n, reps=5):
+    b = 1e9
+    chk = 0
+    for _ in range(reps):
+        t0 = time.monotonic()
+        chk = fn(n)
+        dt = time.monotonic() - t0
+        if dt < b:
+            b = dt
+    return b, chk
+
+
+gc.collect()
+b, chk = best(fill_list, 1000000)
+print("fill-list-str", chk, "in %.4f s" % b)
+b, chk = best(fill_dict, 400000)
+print("fill-dict-str", chk, "in %.4f s" % b)
+b, chk = best(fill_lists, 600000)
+print("fill-list-obj", chk, "in %.4f s" % b)

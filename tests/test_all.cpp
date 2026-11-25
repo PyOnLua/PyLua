@@ -928,18 +928,24 @@ static void test_gc_rem_overflow() {
   CHECK(dict_get(*vm, env, v_ptrv(pyl_str_c(*vm, "old")), &ov));
   List* L = (List*)v_ptr(ov);
   CHECK(gc_is_old((GCObject*)L));
+  // 全量回收后所有容器被补登记进第一轮缓冲（在列位置位）。2026-11-25 起写屏障按"在第一轮
+  // 缓冲里"去重：L 还在缓冲里时，再往里放东西不会去登记（下次 minor 自然扫得到），也就到不了
+  // "登记时扩容失败"这条路。先把补登记的两轮重扫走完——L 回到 OLD、不在任何缓冲里
+  gc_minor(*vm);
+  gc_minor(*vm);
+  CHECK(gc_is_old((GCObject*)L) && !(L->h.marked & GC_REM_T1));
   Value young = v_ptrv(pyl_new_list(*vm));  // 幼年：仅经 L 可达（不另挂根）
   list_push(*vm, L, VAL_NONE);  // 预留容量：稍后那次 push 只剩屏障里的一次登记分配
   L->size--;
-  CHECK(vm->gc.rem_n > 0);
   vm->gc.rem_cap = vm->gc.rem_n;  // 白盒：记忆集"已满"，下一次登记必扩容
   void* (*real_fn)(void*, void*, size_t, size_t) = vm->alloc_fn;
   void* real_ud = vm->alloc_ud;
   vm->alloc_fn = null_alloc;
-  list_push(*vm, L, young);       // 写屏障 → 记忆集扩容失败 → rem_overflow
+  list_push(*vm, L, young);       // 写屏障 → 登记 → 记忆集扩容失败 → rem_overflow
   vm->alloc_fn = real_fn;
   vm->alloc_ud = real_ud;
   CHECK(vm->gc.arr_flags & 2);
+  CHECK(!(L->h.marked & GC_REM_T1));  // 登记失败：没进缓冲，在列位不置（否则此后它再收幼年值会被当成重复登记而漏扫）
   CHECK(L->items[L->size - 1] == young);
   gc_minor(*vm);                  // 入口分流：改做全量标记
   CHECK((vm->gc.arr_flags & 2) == 0);
@@ -1766,6 +1772,239 @@ static void test_parked_return() {
   mark("[park] done\n");
 }
 
+// ================= 记忆集去重（2026-11-25）：老容器收幼年对象 =================
+// 根因：写屏障往记忆集登记时不去重。同一个老容器在两次 minor 之间收一万个新对象就登记一万次，
+// 每次 minor 把它整遍历一万遍——往列表里追加 20 万个字符串要 43 秒（实测：4.4 万项里 99.98%
+// 是同一个列表，元素遍历 14.8 亿次）。现在按"在第一轮缓冲里"的标志位（GC_REM_T1）去重。
+// 2026-11-23 撤销过去重：当时按 TOUCHED 龄去重，会误拦"在第二轮缓冲里等待最后一轮重扫的
+// 容器又收到新对象"——那个对象只被扫一轮就以 SURVIVAL 龄暴露在 minor 之下，下一轮被误收。
+// 下面的用例把两种时序都钉住。子对象只经老容器可达、全程不钉（纯宿主层的回收入口会先清
+// 保活表，所以它们也不在保活表里）。配 PYLUA_GC_POISON=1 跑：被误收的对象 tt 被投成 0xFF。
+static void rd_store(VM& vm, Dict* d, const char* key, Value v) {
+  dict_set_str(vm, d, pyl_str_c(vm, key), v);
+}
+static Value rd_get(VM& vm, Dict* d, const char* key) {
+  Value out = VAL_NONE;
+  return dict_get_str(vm, d, pyl_str_c(vm, key), &out) ? out : VAL_NONE;
+}
+static Value rd_new_marked(VM& vm, int marker) {
+  List* l = pyl_new_list(vm);
+  list_push(vm, l, pyl_int(vm, marker));
+  return v_ptrv(l);
+}
+static bool rd_list_ok(VM& vm, Value v, int marker) {
+  if (!v_is_ptr(v) || v_ptr(v)->tt != T_LIST) return false;
+  List* l = (List*)v_ptr(v);
+  if (l->size != 1) return false;
+  int64_t x = 0;
+  return v_as_int64(vm, l->items[0], &x) && x == marker;
+}
+static void test_rem_dedup() {
+  mark("[remdedup] enter\n");
+  VM* vm = vm_create();
+  Dict* d = pyl_new_dict(*vm);
+  uint32_t pd = gc_pin(*vm, v_ptrv(d));  // 根：栈槽
+  gc_minor(*vm);
+  gc_minor(*vm);  // d：NEW → SURVIVAL → OLD（晋升时补登记进第一轮缓冲，在列位置位）
+  CHECK(gc_is_old((GCObject*)d));
+  CHECK((d->h.marked & GC_REM_T1) != 0);
+
+  // ① 晋升补登记的那一次：老容器已有的幼年子对象要被扫两轮才晋升
+  {
+    Value cv = rd_new_marked(*vm, 10);
+    rd_store(*vm, d, "c0", cv);  // 写屏障：d 已在第一轮缓冲里 → 不重复登记
+    CHECK((d->h.marked & GC_REM_T1) != 0);
+    gc_minor(*vm);  // 第一轮扫 d → c0 标记（SURVIVAL）；d 转入第二轮
+    CHECK((d->h.marked & GC_REM_T1) == 0);
+    gc_minor(*vm);  // 第二轮 → c0 OLD
+    CHECK(rd_list_ok(*vm, rd_get(*vm, d, "c0"), 10));
+  }
+
+  // ② 2026-11-23 那个真因的时序：容器在第二轮缓冲里等待最后一轮重扫时，又收到一个新对象。
+  //    按 TOUCHED 去重会拦下这次登记（"已经 TOUCHED 了"）——新对象只被扫一轮就以 SURVIVAL
+  //    龄暴露，下一轮 minor 被误收。按"在第一轮缓冲里"去重不拦：它在第二轮里，没有在列位。
+  {
+    Value c1 = rd_new_marked(*vm, 20);
+    rd_store(*vm, d, "c1", c1);  // d 是 OLD、不在任何缓冲里 → 登记进第一轮
+    CHECK((d->h.marked & GC_REM_T1) != 0);
+    gc_minor(*vm);  // d 转入第二轮（c1：SURVIVAL）
+    CHECK((d->h.marked & GC_REM_T1) == 0);
+    Value c2 = rd_new_marked(*vm, 21);
+    rd_store(*vm, d, "c2", c2);  // d 在第二轮里等待最后一轮，又收到新对象 → 必须重新进第一轮
+    CHECK((d->h.marked & GC_REM_T1) != 0);
+    gc_minor(*vm);  // 第二轮扫 d（c2 标记）+ 第一轮再扫一次；c2：SURVIVAL
+    gc_minor(*vm);  // 没有任何新的写屏障事件：这一轮必须还扫到 d，c2 才能晋升
+    CHECK(rd_list_ok(*vm, rd_get(*vm, d, "c1"), 20));
+    CHECK(rd_list_ok(*vm, rd_get(*vm, d, "c2"), 21));
+  }
+
+  // ③ major 的整程清扫给每个幸存对象清在列位：major 之前登记在第一轮缓冲里的容器，major
+  //    之后再收新对象必须还能被扫到（缓冲在 major 收尾时整体丢弃，不能靠回去挨个清）
+  {
+    Value c3 = rd_new_marked(*vm, 30);
+    rd_store(*vm, d, "c3", c3);  // d 登记进第一轮（在列位置位）
+    CHECK((d->h.marked & GC_REM_T1) != 0);
+    gc_full(*vm);  // major：清扫时清位，收尾丢弃缓冲，随后全堆补登记（重新置位）
+    Value c4 = rd_new_marked(*vm, 40);
+    rd_store(*vm, d, "c4", c4);  // d 已在第一轮缓冲里（全堆补登记）→ 不重复登记，c4 随 d 被扫到
+    gc_minor(*vm);
+    gc_minor(*vm);
+    gc_minor(*vm);
+    CHECK(rd_list_ok(*vm, rd_get(*vm, d, "c3"), 30));
+    CHECK(rd_list_ok(*vm, rd_get(*vm, d, "c4"), 40));
+  }
+
+  // ④ 重复登记不再累积：老列表在两次 minor 之间收 2000 个新对象，记忆集里不新增一项
+  {
+    List* big = pyl_new_list(*vm);
+    uint32_t pb = gc_pin(*vm, v_ptrv(big));
+    gc_minor(*vm);
+    gc_minor(*vm);  // → OLD（晋升补登记）
+    CHECK(gc_is_old((GCObject*)big) && (big->h.marked & GC_REM_T1) != 0);
+    uint32_t r0 = vm->gc.rem_n;
+    for (int i = 0; i < 2000; i++) list_push(*vm, big, v_ptrv(pyl_new_list(*vm)));
+    CHECK(vm->gc.rem_n == r0);  // 同一个持有者只登记一次
+    gc_minor(*vm);
+    gc_minor(*vm);
+    gc_minor(*vm);
+    CHECK(big->size == 2000);
+    bool all_ok = true;
+    for (uint32_t i = 0; i < big->size; i++) {
+      Value v = big->items[i];
+      all_ok = all_ok && v_is_ptr(v) && v_ptr(v)->tt == T_LIST && ((List*)v_ptr(v))->size == 0;
+    }
+    CHECK(all_ok);
+    gc_unpin(*vm, pb);
+  }
+
+  // ⑤ 老容器在第二轮缓冲里、连续收多个新对象：只登记一次，且都存活
+  {
+    List* h = pyl_new_list(*vm);
+    uint32_t ph = gc_pin(*vm, v_ptrv(h));
+    gc_minor(*vm);
+    gc_minor(*vm);
+    gc_minor(*vm);  // 晋升补登记的那一轮：转进第二轮
+    list_push(*vm, h, rd_new_marked(*vm, 1));  // h OLD、不在任何缓冲 → 登记
+    gc_minor(*vm);  // h 转入第二轮
+    uint32_t r0 = vm->gc.rem_n;
+    for (int i = 0; i < 500; i++) list_push(*vm, h, rd_new_marked(*vm, i));
+    CHECK(vm->gc.rem_n == r0 + 1);  // 只登记一次
+    gc_minor(*vm);
+    gc_minor(*vm);
+    gc_minor(*vm);
+    bool all_ok = h->size == 501;
+    for (uint32_t i = 0; i < h->size && all_ok; i++)
+      all_ok = rd_list_ok(*vm, h->items[i], i == 0 ? 1 : (int)(i - 1));
+    CHECK(all_ok);
+    gc_unpin(*vm, ph);
+  }
+
+  gc_unpin(*vm, pd);
+  vm_destroy(vm);
+  mark("[remdedup] done\n");
+}
+
+// ================= 增量标记的写屏障（2026-11-25）：黑容器收白色子对象 =================
+// 增量 major 进行期间，黑色容器每收一个新对象，原先是把容器重灰、下一个步进把它整遍历一遍
+// ——往列表里放 100 万个字符串，重灰 5100 次、遍历 15.5 秒（实测，平方级）。现在改成把子对象
+// 标灰（Steele 式前向屏障）："黑不指白"由子对象变灰来恢复，容器不必重遍历。
+// 正确性要钉住三种情况：① 旧白对象（本轮死候选）放进黑色容器——不标即被收，容器悬垂；
+// ② 新建的容器（当前白）里放着一个旧白对象，再放进黑色容器——不标新容器就没人遍历它，
+// 里面的旧白对象被收；③ 普通的新对象放进黑色容器，持有者保持黑色。
+// 白盒：强制启动一轮增量 major，把持有者直接涂黑，在 C 层做操作（不跑脚本，免得指令尾的
+// gc_check 把标记步进掉），最后用 gc_check 把这轮走完。配 PYLUA_GC_POISON=1 跑。
+static void ib_paint(GCObject* o, uint16_t color) { o->marked = (uint16_t)((o->marked & ~(uint16_t)0x3u) | color); }
+static uint16_t ib_color(GCObject* o) { return (uint16_t)(o->marked & 0x3u); }
+static void test_inc_barrier() {
+  mark("[ibar] enter\n");
+  VM* vm = vm_create();
+  // stress 档跳过：那种模式下每个 gc_check 都直接做全量回收，进不了"增量标记进行中"这个阶段
+  if (vm->gc.stress == 0) {
+    // 持有者 H（空列表）与两个"抽屉" P1、P2（各装一个对象）——抽屉在标记开始时是灰的、还没遍历，
+    // 里面的对象此刻是旧白（本轮死候选）。顺序：先钉抽屉、后钉 H
+    Value x1 = rd_new_marked(*vm, 111);  // 旧白对象 C1
+    Value x2 = rd_new_marked(*vm, 222);  // 旧白对象 X
+    List* P1 = pyl_new_list(*vm);
+    list_push(*vm, P1, x1);
+    uint32_t p1 = gc_pin(*vm, v_ptrv(P1));
+    List* P2 = pyl_new_list(*vm);
+    list_push(*vm, P2, x2);
+    uint32_t p2 = gc_pin(*vm, v_ptrv(P2));
+    List* H = pyl_new_list(*vm);
+    uint32_t ph = gc_pin(*vm, v_ptrv(H));
+    gc_full(*vm);  // 全部晋升 OLD；相位回到 PAUSE
+    CHECK(vm->gc.phase == GCS_PAUSE);
+    // 强制启动一轮增量 major：下一次 gc_check 先做一次 minor，再因为"存活量翻倍"启动周期
+    vm->gc.live_bytes_last_major = 0;
+    vm->gc.young_bytes = vm->gc.total_bytes + (1u << 20);
+    gc_check(*vm);
+    CHECK(vm->gc.phase == GCS_PROPAGATE);  // 标记进行中
+    uint16_t other = (uint16_t)((vm->gc.current_white ^ 1) & 1);  // 旧白＝本轮死候选的颜色
+    CHECK(ib_color((GCObject*)v_ptr(x1)) == other);  // C1 是旧白：本轮死候选，还没被标
+    CHECK(ib_color((GCObject*)v_ptr(x2)) == other);
+    CHECK(ib_color((GCObject*)P1) == GC_GRAY);  // 抽屉灰着、待遍历
+    // 白盒：H 作为根在标记开始时被压进了灰栈——先把它摘出来，再涂黑。不摘的话，走完这轮时
+    // 它照样会被遍历一遍，子对象因此得救：那样测到的是那次遍历，不是写屏障
+    {
+      uint32_t n = vm->gc.gray_n;
+      bool found = false;
+      for (uint32_t i = 0; i < n; i++) {
+        if (vm->gc.gray[i] == (GCObject*)H) {
+          vm->gc.gray[i] = vm->gc.gray[--n];
+          found = true;
+          break;
+        }
+      }
+      CHECK(found);
+      vm->gc.gray_n = n;
+    }
+    ib_paint((GCObject*)H, GC_BLACK);            // 白盒：持有者涂黑（它的内容为空，不漏标）
+
+    // ① 旧白对象放进黑色容器：子对象被标灰，持有者保持黑色；抽屉里删掉它之后它只经 H 可达
+    uint32_t g0 = vm->gc.gray_n;
+    list_push(*vm, H, x1);
+    CHECK(ib_color((GCObject*)v_ptr(x1)) == GC_GRAY);   // 屏障把子对象标灰了
+    CHECK(vm->gc.gray_n == g0 + 1);              // 入了一次灰栈
+    CHECK(ib_color((GCObject*)H) == GC_BLACK);   // 持有者没有被重灰
+    P1->items[0] = VAL_NONE;                     // 现在 C1 只经 H 可达
+    // ② 新建的容器里放着旧白对象，再放进黑色容器
+    List* L2 = pyl_new_list(*vm);
+    list_push(*vm, L2, x2);  // 写屏障：L2 自己还是白的（本轮新分配）→ 三色屏障不动
+    CHECK(ib_color((GCObject*)v_ptr(x2)) == other);     // X 仍是旧白
+    list_push(*vm, H, v_ptrv(L2));  // 黑容器收下 L2（当前白）→ L2 必须被标灰，否则没人遍历它
+    CHECK(ib_color((GCObject*)L2) == GC_GRAY);
+    P2->items[0] = VAL_NONE;                     // 现在 X 只经 L2 → H 可达
+    // ③ 普通的新对象放进黑色容器
+    Value c3 = rd_new_marked(*vm, 333);
+    list_push(*vm, H, c3);
+    CHECK(ib_color((GCObject*)H) == GC_BLACK);
+    CHECK(H->size == 3);
+    // 把这一轮走完：步进到灰栈空 → 原子收尾 → 整程清扫
+    int guard = 0;
+    while (vm->gc.phase != GCS_PAUSE && guard++ < 100000) gc_check(*vm);
+    CHECK(vm->gc.phase == GCS_PAUSE);
+    CHECK(H->size == 3);
+    CHECK(rd_list_ok(*vm, H->items[0], 111));    // ① C1 活着
+    Value v2 = H->items[1];
+    CHECK(v_is_ptr(v2) && v_ptr(v2)->tt == T_LIST);
+    List* l2 = (List*)v_ptr(v2);
+    CHECK(l2->size == 1 && rd_list_ok(*vm, l2->items[0], 222));  // ② L2 和里面的 X 都活着
+    CHECK(rd_list_ok(*vm, H->items[2], 333));    // ③ C3 活着
+    // 再收两轮，确认它们已经稳定（晋升为老年代、不再依赖任何缓冲）
+    gc_minor(*vm);
+    gc_minor(*vm);
+    CHECK(rd_list_ok(*vm, H->items[0], 111));
+    l2 = (List*)v_ptr(H->items[1]);
+    CHECK(l2->size == 1 && rd_list_ok(*vm, l2->items[0], 222));
+    CHECK(rd_list_ok(*vm, H->items[2], 333));
+    gc_unpin(*vm, ph);
+    gc_unpin(*vm, p2);
+    gc_unpin(*vm, p1);
+  }
+  vm_destroy(vm);
+  mark("[ibar] done\n");
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
@@ -1807,6 +2046,8 @@ int main(int argc, char** argv) {
     {"keep_table", test_keep_table},
     {"gc_pause", test_gc_pause},
     {"parked_return", test_parked_return},
+    {"rem_dedup", test_rem_dedup},
+    {"inc_barrier", test_inc_barrier},
   };
   for (const Entry& e : T) {
     bool run = argc <= 1;

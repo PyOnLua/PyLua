@@ -1,17 +1,36 @@
 # bench_str_dict.pyl — 字符串拼接 + dict 压测
+# 2026-11-25 改成编码规范 §9 的口径：原来单次计时、time.time()、打印 3 位小数，两项只跑
+# 2–24 毫秒——写屏障修复后第二项印成 0.000，A/B 量不出来。现在 time.monotonic、取 3 次
+# 最小值、4 位小数；原来的两段负载原样保留，各在计时区内重复若干遍、每遍满 0.2 秒以上。
+# 循环留在模块级不是随手写的：s / d / acc 是全局名，新对象每轮都写进模块的全局字典（老年代），
+# 走的正是"老容器收新对象"的写屏障；挪进函数它们就成了栈上的局部变量，测不到这条路径。
 import time
-t0 = time.time()
+
 total = 0
-for i in range(20000):
-    s = 'item-' + str(i)
-    d = {'k': i, 'v': s}
-    total += len(s) + d['k']
-t1 = time.time()
-print('str+dict 20k:', total, 'in', round(t1 - t0, 3), 's')
-t0 = time.time()
-acc = []
-for i in range(2000):
-    acc.append('x' + str(i))
-joined = '-'.join(acc)
-t1 = time.time()
-print('join 2k:', len(joined), 'in', round(t1 - t0, 3), 's')
+best = 1e9
+for _ in range(3):
+    t0 = time.monotonic()
+    for r in range(20):
+        for i in range(20000):
+            s = 'item-' + str(i)
+            d = {'k': i, 'v': s}
+            total += len(s) + d['k']
+    dt = time.monotonic() - t0
+    if dt < best:
+        best = dt
+print('str+dict 20k x20:', total, 'in %.4f s' % best)
+
+total = 0
+best = 1e9
+for _ in range(3):
+    t0 = time.monotonic()
+    for r in range(600):
+        acc = []
+        for i in range(2000):
+            acc.append('x' + str(i))
+        joined = '-'.join(acc)
+        total += len(joined)
+    dt = time.monotonic() - t0
+    if dt < best:
+        best = dt
+print('join 2k x600:', total, 'in %.4f s' % best)
