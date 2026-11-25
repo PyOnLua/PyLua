@@ -87,9 +87,9 @@ static Proto* probe_stdlib_file(VM& vm, const char* stem,
   std::vector<std::string> roots;
   stdlib_roots(vm, roots);
   const char* exts[2] = {".pyl", ".plc"};
-  for (const char* ext : exts) {
+  for (const char* ext : exts) {  // nokeep: zip 查找 / 读取不跑用户代码（分类器保守判重入）
     std::string ent = std::string(stem) + ext;
-    for (auto& r : roots) {
+    for (auto& r : roots) {  // nokeep: zip 查找 / 读取不跑用户代码（分类器保守判重入）
       bool z = stdlib_is_plz(r);
       uint32_t len = 0;
       char* buf = z ? pyl_zip_read_entry(vm, r.c_str(), ent.c_str(), &len)
@@ -321,7 +321,7 @@ void rt_run_script_modules(VM& vm) {
     "gzip",        // v0.13：gzip 容器层（over zlib）
     "zipfile",     // v0.13：zip 读写（底座 __zip_*）
   };
-  for (const char* name : STD_EAGER) {
+  for (const char* name : STD_EAGER) {  // nokeep: 每轮一个标准库模块（常数个），模块对象即产物
     Value mv0;
     if (dict_get_str(vm, vm.modules, pyl_str_c(vm, name), &mv0) &&
         v_is_ptr(mv0) && v_ptr(mv0)->tt == T_MODULE)

@@ -149,6 +149,78 @@ bad_resume = ("Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored)
 expect("pyl_resume 成根前多一个 gc_full（须报）",
        len(tc.check_call_entry_prologue([("x/vm/vm.cpp", bad_resume)])), 1)
 
+# ---------------- 2026-11-25 保活表轮：R19 新规则 + R5/R9/R11 改口径后的对照 ----------------
+# 「创建即入表」之后，R5 / R9 的判定对象从"一切 fresh 值"收窄为"不入表的 _tmp 产物"，
+# R11 把 gc_alloc_tmp 一并受检，R10 的 GC 点口径不能被 R9 的改动带走。
+print("R19 循环内重入须有释放点（判定主体 keep_loop_hits）")
+
+
+def kr(code_text, haz, raw_text=None):
+    code = code_text.split("\n")
+    raw = (raw_text or code_text).split("\n")
+    return [(h, a, first) for h, a, _b, first, _nm in rm.keep_loop_hits(code, raw, set(haz))]
+
+
+COND = ("Value f(VM& vm) {\n  while (true) {\n    if (!pyl_iternext(vm, it, &v)) break;\n"
+        "    list_push(vm, out, v);\n  }\n  return v;\n}\n").split("\n")
+expect("条件里取值、无释放点（须报）", rm.keep_loop_hits(COND, COND, {2})[:1],
+       [(1, 1, 4, 2, "")])
+FOR = ("Value g(VM& vm) {\n  for (uint32_t i = 0; i < n; i++) {\n    dict_set(vm, d, k, v);\n  }\n"
+       "  return v;\n}\n").split("\n")
+expect("for (;;) 头的分号不当体结束（须报）", kr("\n".join(FOR), {2}), [(1, 1, 2)])
+ONE = ("Value h(VM& vm) {\n  for (int a = 1; a < nargs; a++)\n    set_absorb(vm, s, ARG(a));\n"
+       "  return VAL_NONE;\n}\n").split("\n")
+expect("无花括号、体在下一行（须报）", kr("\n".join(ONE), {2}), [(1, 2, 2)])
+NEST = ("Value n(VM& vm) {\n  for (int a = 1; a < nargs; a++) {\n    for (uint32_t i = 0; i < m; i++) {\n"
+        "      dict_set(vm, d, k, v);\n    }\n  }\n}\n").split("\n")
+expect("嵌套循环都无释放点（两条都须报）", kr("\n".join(NEST), {3}), [(1, 1, 3), (2, 2, 3)])
+expect("有 KeepRelease（不得报）", kr("\n".join(COND[:2] + ["    KeepRelease kr(vm);"] + COND[2:]), {3}), [])
+expect("裸的 gc_keep_release（不得报）",
+       kr("\n".join(COND[:4] + ["    gc_keep_release(vm, km);"] + COND[4:]), {2}), [])
+expect("循环头行内 nokeep（不得报）",
+       kr("\n".join(FOR[:1] + [FOR[1] + "  // nokeep: 只调 dict_set"] + FOR[2:]), {2}), [])
+expect("循环头上方注释行的 nokeep（不得报）", kr("\n".join(FOR), {2},
+                                                 "\n".join(FOR[:1] + ["  // nokeep: 理由"] + FOR[1:])), [])
+expect("重入调用不在循环体内（不得报）", kr("\n".join(COND), {6}), [])
+DOWHILE = ("Value w(VM& vm) {\n  do {\n    dict_set(vm, d, k, v);\n  } while (n--);\n  return v;\n}\n").split("\n")
+expect("do-while 的尾部 } while 不当循环头（不得报）", kr("\n".join(DOWHILE), {2}), [])
+expect("直接递归也算重入点（判定主体按调用点行传入即报）", kr("\n".join(FOR).replace("dict_set(vm, d, k, v)", "node(k)"), {2}),
+       [(1, 1, 2)])
+
+print("R5 只查不入表的 _tmp 产物")
+TMP_WIN = ("Value f(VM& vm) {\n  List* l = pyl_new_list_tmp(vm);\n"
+           "  Value r = pyl_call(vm, f, nullptr, 0);\n  list_push(vm, l, r);\n  return r;\n}\n")
+expect("_tmp 构造、重入前无保护（须报）", len(tc.check_construct_window([("x/x.cpp", TMP_WIN)])), 1)
+expect("同名构造创建即入表（不得报）",
+       tc.check_construct_window([("x/x.cpp", TMP_WIN.replace("pyl_new_list_tmp", "pyl_new_list"))]), [])
+CAST_WIN = TMP_WIN.replace("List* l = pyl_new_list_tmp(vm);",
+                           "List* l = (List*)gc_alloc_tmp(vm, T_LIST, sizeof(List));")
+expect("gc_alloc_tmp 强转形态（须报）", len(tc.check_construct_window([("x/x.cpp", CAST_WIN)])), 1)
+
+print("R9 的危险源改为 _tmp 产物")
+TUP_TMP = ("Value f(VM& vm) {\n  Value kv[2] = {pyl_new_list_tmp(vm), x};\n"
+           "  return v_ptrv(pyl_new_tuple(vm, kv, 2));\n}\n")
+expect("元组实参含 _tmp 产物、无保护（须报）", len(tc.check_tuple_args_window([("x/x.cpp", TUP_TMP)])), 1)
+expect("实参来自入表的构造（不得报）",
+       tc.check_tuple_args_window([("x/x.cpp", TUP_TMP.replace("pyl_new_list_tmp", "pyl_new_list"))]), [])
+
+print("R11 半建窗同样受检 gc_alloc_tmp")
+HALF = ("Value f(VM& vm) {\n  Foo* o = (Foo*)gc_alloc_tmp(vm, T_FOO, sizeof(Foo));\n"
+        "  Foo* p = (Foo*)gc_alloc_tmp(vm, T_FOO, sizeof(Foo));\n  o->x = nullptr;\n  return v;\n}\n")
+expect("gc_alloc_tmp 后先分配再清字段（须报）", len(tc.check_halfbuilt([("x/x.cpp", HALF)])), 1)
+expect("下一个分配前已清字段（不得报）",
+       tc.check_halfbuilt([("x/x.cpp", HALF.replace(
+           "  Foo* p = (Foo*)gc_alloc_tmp(vm, T_FOO, sizeof(Foo));\n", ""))]), [])
+
+print("R10 的 GC 点口径不随 R9 改动")
+UNPIN = ("Value f(VM& vm, List* l) {\n  List* a = l;\n  uint32_t p = gc_pin(vm, v_ptrv(a));\n"
+         "  gc_unpin(vm, p);\n  Value r = pyl_call(vm, g, nullptr, 0);\n  return pyl_int(vm, a->size);\n}\n")
+expect("摘根后跨 pyl_call 仍解引用（须报）", len(tc.check_unpin_use([("x/x.cpp", UNPIN)])), 1)
+expect("摘根后跨 iternext 仍解引用（须报）",
+       len(tc.check_unpin_use([("x/x.cpp", UNPIN.replace("pyl_call(vm, g, nullptr, 0)", "pyl_iternext(vm, it, &v)"))])), 1)
+expect("摘根后只跨纯分配（不得报）",
+       tc.check_unpin_use([("x/x.cpp", UNPIN.replace("pyl_call(vm, g, nullptr, 0)", "list_push(vm, b, r)"))]), [])
+
 print()
 print("FAIL" if fails else "PASS", f"（{fails} 项不符）")
 sys.exit(1 if fails else 0)

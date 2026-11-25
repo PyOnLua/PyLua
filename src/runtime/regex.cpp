@@ -168,7 +168,7 @@ struct RParser {
     if (peekc() != '|') { out_seq = std::move(first); return true; }
     RNode alt_n(RNode::ALT);
     alt_n.kids.push_back(std::move(first));
-    while (eat('|')) {
+    while (eat('|')) {  // nokeep: 正则编译器不跑用户代码（分类器保守判重入）
       RNode b(RNode::SEQ);
       if (!seq(b)) return false;
       alt_n.kids.push_back(std::move(b));
@@ -178,7 +178,7 @@ struct RParser {
   }
 
   bool seq(RNode& out_seq) {
-    while (ok) {
+    while (ok) {  // nokeep: 正则编译器不跑用户代码（分类器保守判重入）
       int c = peekc();
       if (c == -1 || c == '|' || c == ')') return true;
       if (!repeat(out_seq)) return false;
@@ -676,10 +676,11 @@ struct REmitter {
       case RNode::WB: emit(R_WB); return;
       case RNode::NWB: emit(R_NWB); return;
       case RNode::SEQ:
+        // nokeep: 正则编译器不跑用户代码（分类器保守判重入）
         for (auto& k : nd.kids) node(k);
         return;
       case RNode::ALT: {  // 链式：b1 / SPLIT(b2,next) / b2 …
-        for (size_t i = 0; i + 1 < nd.kids.size(); i++) {
+        for (size_t i = 0; i + 1 < nd.kids.size(); i++) {  // nokeep: 正则编译器不跑用户代码（分类器保守判重入）
           uint32_t sp = emit(R_SPLIT);
           uint32_t b1 = (uint32_t)prog.code_op.size();
           node(nd.kids[i]);
@@ -711,7 +712,7 @@ struct REmitter {
         return;
       case RNode::REPEAT: {
         const RNode& child = nd.kids[0];
-        for (uint32_t i = 0; i < nd.mn; i++) node(child);
+        for (uint32_t i = 0; i < nd.mn; i++) node(child);  // nokeep: 同上，正则编译器不跑用户代码
         if (nd.mx == 0xFFFFFFFFu) {  // 星形循环
           uint32_t sp = emit(R_SPLIT);
           uint32_t body = (uint32_t)prog.code_op.size();
@@ -721,7 +722,7 @@ struct REmitter {
           if (nd.lazy) { prog.code_x[sp] = outp; prog.code_y[sp] = body; }
           else { prog.code_x[sp] = body; prog.code_y[sp] = outp; }
         } else {  // 可选份链
-          for (uint32_t i = nd.mn; i < nd.mx; i++) {
+          for (uint32_t i = nd.mn; i < nd.mx; i++) {  // nokeep: 正则编译器不跑用户代码（分类器保守判重入）
             uint32_t sp = emit(R_SPLIT);
             uint32_t body = (uint32_t)prog.code_op.size();
             node(child);

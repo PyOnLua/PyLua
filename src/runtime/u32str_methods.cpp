@@ -468,7 +468,7 @@ static Value m_u32_startswith(VM& vm, uint32_t args_base, int nargs, Dict*) {
   find_window_args(vm, args_base, nargs, (int64_t)u->len, "startswith", &st, &en);
   if (v_is_ptr(a) && v_ptr(a)->tt == T_TUPLE) {
     Tuple* tp = (Tuple*)v_ptr(a);
-    for (uint32_t i = 0; i < tp->len; i++)
+    for (uint32_t i = 0; i < tp->len; i++)  // nokeep: u32_prefix_match 不跑用户代码；元组元素个数有限
       if (u32_prefix_match(vm, u, tp->items[i], true, st, en)) return VAL_TRUE;
     return VAL_FALSE;
   }
@@ -482,7 +482,7 @@ static Value m_u32_endswith(VM& vm, uint32_t args_base, int nargs, Dict*) {
   find_window_args(vm, args_base, nargs, (int64_t)u->len, "endswith", &st, &en);
   if (v_is_ptr(a) && v_ptr(a)->tt == T_TUPLE) {
     Tuple* tp = (Tuple*)v_ptr(a);
-    for (uint32_t i = 0; i < tp->len; i++)
+    for (uint32_t i = 0; i < tp->len; i++)  // nokeep: 同 startswith
       if (u32_prefix_match(vm, u, tp->items[i], false, st, en)) return VAL_TRUE;
     return VAL_FALSE;
   }
