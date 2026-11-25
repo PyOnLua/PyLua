@@ -1,0 +1,13 @@
+# 致命 26：from m import * 对模块字典里的非 str 键——必须抛 TypeError，不能强转 Str* 解引用
+#（修复前：段错误）。回溯文本是方言格式，期望输出取自本实现；TypeError 的消息与 CPython 一致。
+import math
+vars(math)[1] = 2
+try:
+    from math import *
+    print('no error?!')
+except TypeError as e:
+    print('TypeError', e)
+print(math.pi > 3)
+del vars(math)[1]
+from math import *
+print(sqrt(16))

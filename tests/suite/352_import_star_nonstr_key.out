@@ -1,0 +1,3 @@
+TypeError Key in math.__dict__ must be str, not int
+True
+4.0

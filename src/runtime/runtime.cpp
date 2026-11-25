@@ -1166,10 +1166,17 @@ static Value n_import_star(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Dict* env = (Dict*)v_ptr(envv);
   Dict* src = m->globals;
   scope.keep(v_ptrv(m));
-  for (uint32_t i = 0; i < src->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
-    Str* k = (Str*)v_ptr(src->entries[i].k);
-    if (src->entries[i].k == VAL_UNDEF || !k || k->len == 0 || k->data[0] == '_') continue;
-    dict_set(vm, env, src->entries[i].k, src->entries[i].v);
+  for (uint32_t i = 0; i < src->esize; i++) {  // nokeep: 每轮只调 dict_set（键恒为 str，不跑用户代码），本轮不产出对象
+    Value kv = src->entries[i].k, vv = src->entries[i].v;  // 先按位拷出，再判型
+    if (kv == VAL_UNDEF) continue;
+    // 键必须是字符串（2026-11-25，审核报告"致命 26"）：模块字典可被 vars(m)[1] = 2 改出非 str 键，
+    // 此前直接强转 Str* 再读 k->len——把 int 1 的位型当指针解引用，段错误。CPython 这里抛 TypeError
+    if (!(v_is_ptr(kv) && v_ptr(kv)->tt == T_STR))
+      pyl_error(vm, EXC_TYPE, "Key in %s.__dict__ must be str, not %s",
+                m->name ? m->name->data : "module", pyl_type_name(vm, kv));
+    Str* k = (Str*)v_ptr(kv);
+    if (k->len == 0 || k->data[0] == '_') continue;
+    dict_set(vm, env, kv, vv);
   }
   return VAL_NONE;
 }
