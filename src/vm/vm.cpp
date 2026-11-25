@@ -3162,34 +3162,21 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
 
   Value r;
   if (co->gen_func != VAL_NONE) {  // 惰性首帧
-    List* la = co->gen_args;
-    uint32_t n = la ? la->size : 0;
-    stack_grow(vm, co, n + 2 + 64);
-    co->stack[0] = co->gen_func;
-    for (uint32_t i = 0; i < n; i++) co->stack[1 + i] = la->items[i];
-    // v0.11 修 async kw 丢弃：kw 曾由 precall 暂驻 [1+n]（栈即根），首帧取出
-    // 进 bind_args 后清槽（防悬挂 Dict 滞留根集）
-    Dict* kw = nullptr;
-    if (co->stack_top == 2 + n && v_is_ptr(co->stack[1 + n]) &&
-        v_ptr(co->stack[1 + n])->tt == T_DICT) {
-      kw = (Dict*)v_ptr(co->stack[1 + n]);
-      co->stack[1 + n] = VAL_NONE;
-    }
-    stack_shrink_top(co, 1 + n);  // P0：收缩清残留（kw 槽 [1+n] 摘除后的死区）
-    Function* fn = (Function*)v_ptr(co->gen_func);
-    co->gen_func = VAL_NONE;
-    co->gen_args = nullptr;
     // 【审计 P0 2026-11-22】首启 bind_args 错误窗口接管：此刻 vm.co 已切到本协程、
     // rf 已压栈，pyl_error（缺参/坏 kw/默认值 thunk 抛）若落**恢复者** recover，
     // unwind 会按生成器的 ci 链走到 base_ci.prev==nullptr 空写（确定性段错误，
     // 4 行脚本复现），且 vm.resume_top 悬挂。本地 setjmp 接管：弹半压帧 → 与
     // err_pending 同型的死亡传播路径（Lua lua_resume 对 precall 期错误置协程
     // DEAD、状态码返回恢复者，同型）
+    // 2026-11-25（审核报告"致命 7"）：整段上提到 stack_grow **之前**。首启的 stack_grow 必然
+    // 分配（need ≥ 66 > 初栈 64），OOM 抛向调用方 recover 时 vm.co 已是本协程——同样的
+    // 空指针解引用与悬挂（分配失败注入复现：落点在 unwind_find）
     jmp_buf jb;
-    jmp_buf* saved_recover0 = vm.recover;
+    jmp_buf* volatile saved_recover0 = vm.recover;
     uint32_t pause_depth0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
     vm.recover = &jb;
     if (setjmp(jb)) {
+      pyl_sb_cleanup(vm, &jb);  // 以本 jmp_buf 为 owner 登记的 StrBuf 一并作废（与 pylV_execute 落点同序）
       pyl_gc_pause_land(vm, pause_depth0);  // 默认值 thunk 里被抛弃的 GcPause 一并作废
       vm.recover = saved_recover0;
       CallInfo* bad = co->ci;  // 半压帧弹出（unwind 同型：upval 关闭+水位收缩+回收）
@@ -3211,6 +3198,23 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
       *errored = true;
       return keep_adopt(vm, co->yield_value);  // 首帧出错在进入调度之前，层水位没切过，不用恢复
     }
+    List* la = co->gen_args;
+    uint32_t n = la ? la->size : 0;
+    stack_grow(vm, co, n + 2 + 64);
+    co->stack[0] = co->gen_func;
+    for (uint32_t i = 0; i < n; i++) co->stack[1 + i] = la->items[i];
+    // v0.11 修 async kw 丢弃：kw 曾由 precall 暂驻 [1+n]（栈即根），首帧取出
+    // 进 bind_args 后清槽（防悬挂 Dict 滞留根集）
+    Dict* kw = nullptr;
+    if (co->stack_top == 2 + n && v_is_ptr(co->stack[1 + n]) &&
+        v_ptr(co->stack[1 + n])->tt == T_DICT) {
+      kw = (Dict*)v_ptr(co->stack[1 + n]);
+      co->stack[1 + n] = VAL_NONE;
+    }
+    stack_shrink_top(co, 1 + n);  // P0：收缩清残留（kw 槽 [1+n] 摘除后的死区）
+    Function* fn = (Function*)v_ptr(co->gen_func);
+    co->gen_func = VAL_NONE;
+    co->gen_args = nullptr;
     push_pyframe(vm, 0, fn, n, kw);
     vm.recover = saved_recover0;
     keep_layer_enter(vm);  // 保活表层水位（见 keep_layer_enter）
