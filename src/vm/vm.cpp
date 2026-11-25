@@ -2215,10 +2215,16 @@ enter_loop:;
       if (ic->valid && ic->kind == 4 && (ic->key1 & 0x0000FFFFFFFFFFFFull) == fp_v &&
           ic->key2 == (uintptr_t)name && ic->ver1 == ver_type && ic->ver2 == ver_attrs) {
         Instance* in = (Instance*)v_ptr(obj);
-        Entry& e = in->attrs->entries[(uint32_t)(ic->key1 >> 48)];
-        if (e.k == v_ptrv(name)) {  // 廉价复核（gen 同 ⇔ 下标稳定；防御性）
-          R(i_a(inst)) = e.v;
-          VM_BREAK();
+        uint32_t ei = (uint32_t)(ic->key1 >> 48);
+        // 下标须落在当前 entries 的活区内（2026-11-25，审核报告"致命 9"）：缓存的键只有实例地址
+        // 低 48 位 + 类版本 + attrs 代数——实例被回收、新实例复用同一地址且代数碰巧相同时
+        //（gen 是每个字典各自的计数，同值很常见），陈旧下标会读到死槽、未初始化槽甚至块外
+        if (in->attrs && ei < in->attrs->esize) {
+          Entry& e = in->attrs->entries[ei];
+          if (e.k == v_ptrv(name)) {  // 廉价复核（gen 同 ⇔ 下标稳定；防御性）
+            R(i_a(inst)) = e.v;
+            VM_BREAK();
+          }
         }
       }
       if (ic->valid && ic->kind == 2 && ic->key1 == fp_v &&
@@ -2282,14 +2288,18 @@ enter_loop:;
         if (ic->valid && ic->kind == 4 &&
             (ic->key1 & 0x0000FFFFFFFFFFFFull) == (uintptr_t)in &&
             ic->key2 == (uintptr_t)name && ic->ver1 == ver_type && ic->ver2 == ver_gen) {
-          Entry& e = in->attrs->entries[(uint32_t)(ic->key1 >> 48)];
-          if (e.k == v_ptrv(name)) {  // 已存在键（property 情形 attrs 无此键 → 复核失败走慢路径）
-            e.v = val;
-            // 🔴holder 须为直接容器 attrs dict（2026-11-23 防线轮法证，与 pyl_setattr
-            // 覆写路径同型洞）：OLD attrs 经 Instance 中转在 minor mark 层被跳过，
-            // holder=Instance 时重扫止步于父字段——entries 幼年值漏标被扫
-            gc_barrier(vm, (GCObject*)in->attrs, val);
-            VM_BREAK();
+          uint32_t ei = (uint32_t)(ic->key1 >> 48);
+          // 同 GETFIELD：下标须在活区内（地址复用后陈旧下标越界写）
+          if (in->attrs && ei < in->attrs->esize) {
+            Entry& e = in->attrs->entries[ei];
+            if (e.k == v_ptrv(name)) {  // 已存在键（property 情形 attrs 无此键 → 复核失败走慢路径）
+              e.v = val;
+              // 🔴holder 须为直接容器 attrs dict（2026-11-23 防线轮法证，与 pyl_setattr
+              // 覆写路径同型洞）：OLD attrs 经 Instance 中转在 minor mark 层被跳过，
+              // holder=Instance 时重扫止步于父字段——entries 幼年值漏标被扫
+              gc_barrier(vm, (GCObject*)in->attrs, val);
+              VM_BREAK();
+            }
           }
         }
         pyl_setattr(vm, obj, name, val);  // 慢路径（property setter / 新键插入）
