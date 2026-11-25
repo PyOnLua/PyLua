@@ -45,12 +45,18 @@ struct ChanImpl {
 struct ThreadImpl {
   std::thread th;
   bool done = false;
-  bool ok = false;             // true: payload=结果编码；false: payload=异常文本
+  bool ok = false;             // true: 文本=结果编码；false: 文本=异常文本
   bool daemon = false;
   bool seized = false;         // shutdown 已接管（完成路径不再触碰；实体不释放）
   bool started = false;        // B6：父线程已完成 ti->th 赋值（g_m 下置位）——此前
                                // 完成路径不得触碰 th/自清（与赋值构成数据竞争）
-  std::string payload;
+  // 结果编码 / 异常文本（2026-11-25：std::string → malloc 缓冲）。构建禁 C++ 异常
+  //（-fno-exceptions）：std::string 分配失败只能 terminate；malloc 失败可判，降级为
+  // 固定文案。buf 非 null＝malloc 块（'\0' 结尾，析构释放）；否则 text 指向静态字面量
+  char* buf = nullptr;
+  const char* text = "";
+  size_t len = 0;
+  ~ThreadImpl() { free(buf); }  // notneedpin
   int refs = 0;
   VM* wait_vm = nullptr;       // ajoin 登记方
 };
@@ -93,46 +99,112 @@ Value mk_thread_handle(VM& vm, int tid) {
 // ---------------- 线程体（独立 universe）----------------
 // 子 VM 内执行 threads.__th_main(mod, qual, args_ser, cids)：
 //   import mod → getattr qual → f(*(channels + args)) → serialize.dumps(结果)
-// 异常由 pyl_pcall 捕获，payload=异常文本（跨 VM 异常降级为文本，v0.10 边界）
+// 异常降级为文本（跨 VM 异常降级为文本，v0.10 边界）。
+//
+// 🔴 2026-11-25 OOM 安全（原实现三个洞，硬 OOM 下都不是"报错"而是崩）：
+//   ① pyl_pcall 之前的模块装载/实参构造/gc_pin 是一串可抛分配，没有落点——抛错即
+//      longjmp 到子 VM 尚未安装的 recover；
+//   ② 错误转文本的 pyl_strvalue 内部直接 pyl_call（异常类 __str__ 是脚本，需分配），
+//      硬 OOM 下再抛同样无处可落；
+//   ③ 文本是 std::string——构建禁 C++ 异常，拷贝分配失败即 std::terminate。
+// 现全段子 VM 操作跑在 pyl_pcall_native 的落点下；OOM 单例直接取字面量、不调 __str__
+//（同宿主 Engine::guarded_from 的处理）；文本落 malloc 缓冲，失败降级为固定文案
+struct WorkerCtx {
+  const std::string* mod;
+  const std::string* qual;
+  const std::string* args_ser;
+  const std::vector<int>* cids;
+  const std::string* script_dir;
+  Value exc;           // worker_str：待转文本的异常值
+  Str* text;           // 产物文本（子 VM 内；vm_destroy 前有效）
+  const char* fixed;   // 非 null＝以固定文案失败（不进子 VM 转文本）
+  bool ok;             // true＝text 是结果编码
+};
+
+// 引导子 VM + 调 __th_main。任何抛错（分配失败/脚本异常）上抛到 pyl_pcall_native 落点
+static void worker_run(VM& vm, void* ud) {
+  WorkerCtx& c = *(WorkerCtx*)ud;
+  if (!c.script_dir->empty())
+    pyl_set_script_dir(vm, c.script_dir->c_str());  // v0.12：走统一入口（反射子 VM sys.path[0]）
+  pyl_run_threads_module(vm);  // 懒加载（bootstrap 不含 threads，v0.10）
+  Value th_main = VAL_NONE;
+  Value mv;
+  if (dict_get_str(vm, vm.modules, pyl_str_c(vm, "threads"), &mv) &&
+      v_is_ptr(mv) && v_ptr(mv)->tt == T_MODULE)
+    dict_get_str(vm, ((Module*)v_ptr(mv))->globals, pyl_str_c(vm, "__th_main"), &th_main);
+  if (!(v_is_ptr(th_main) && v_ptr(th_main)->tt == T_FUNCTION)) {
+    c.fixed = "threads module unavailable in child VM";
+    return;
+  }
+  List* cl = pyl_new_list(vm);
+  Value argv[4] = {
+      v_ptrv(pyl_str_raw(vm, c.mod->data(), (uint32_t)c.mod->size())),
+      v_ptrv(pyl_str_raw(vm, c.qual->data(), (uint32_t)c.qual->size())),
+      v_ptrv(pyl_str_raw(vm, c.args_ser->data(), (uint32_t)c.args_ser->size())),
+      v_ptrv(cl)};
+  for (int cid : *c.cids) list_push(vm, cl, pyl_int(vm, cid));
+  uint32_t pin[4];
+  for (int i = 0; i < 4; i++) pin[i] = gc_pin(vm, argv[i]);
+  Value out = pyl_call(vm, th_main, argv, 4);  // 异常直接上抛（落点在外层 thread_body）
+  for (int i = 3; i >= 0; i--) gc_unpin(vm, pin[i]);
+  // L3：out 仅存 C 局部——strvalue 对非 str 返回值会跑 __str__（重入可触发 GC）
+  PinGuard pout(vm, out);
+  c.text = pyl_strvalue(vm, out);
+  c.ok = true;
+}
+
+// 异常转文本：str(异常实例)。__str__ 可再抛，由外层落点接住
+static void worker_str(VM& vm, void* ud) {
+  WorkerCtx& c = *(WorkerCtx*)ud;
+  PinGuard p(vm, c.exc);
+  c.text = pyl_strvalue(vm, c.exc);
+}
+
 static void thread_body(std::string mod, std::string qual, std::string args_ser,
                         std::vector<int> cids, std::string script_dir,
                         ThreadImpl* ti) {
-  bool ok = false;
-  std::string payload;
+  WorkerCtx c{&mod, &qual, &args_ser, &cids, &script_dir, VAL_NONE, nullptr, nullptr, false};
+  // 文本落缓冲。🔴 须在 vm_destroy 之前调：c.text 指向子 VM 内的 Str
+  auto store_text = [&]() {
+    if (c.fixed) {
+      ti->text = c.fixed;
+      ti->len = strlen(c.fixed);
+      ti->ok = false;
+      return;
+    }
+    size_t n = c.text ? c.text->len : 0;
+    ti->buf = (char*)malloc(n + 1);
+    if (ti->buf) {
+      if (n) memcpy(ti->buf, c.text->data, n);
+      ti->buf[n] = 0;
+      ti->text = ti->buf;
+      ti->len = n;
+      ti->ok = c.ok;
+    } else {  // 连文本都拷不出来：按失败报（原实现在这里 std::terminate）
+      ti->text = "out of memory";
+      ti->len = 13;
+      ti->ok = false;
+    }
+  };
   VM* vm = vm_create();
   if (!vm) {
-    payload = "vm_create failed";
+    c.fixed = "vm_create failed";
+    store_text();
   } else {
-    if (!script_dir.empty())
-      pyl_set_script_dir(*vm, script_dir.c_str());  // v0.12：走统一入口（反射子 VM sys.path[0]）
-    Value th_main = VAL_NONE;
-    Value mv;
-    pyl_run_threads_module(*vm);  // 懒加载（bootstrap 不含 threads，v0.10）
-    if (dict_get(*vm, vm->modules, v_ptrv(pyl_str_c(*vm, "threads")), &mv) &&
-        v_is_ptr(mv) && v_ptr(mv)->tt == T_MODULE)
-      dict_get(*vm, ((Module*)v_ptr(mv))->globals,
-               v_ptrv(pyl_str_c(*vm, "__th_main")), &th_main);
-    if (!(v_is_ptr(th_main) && v_ptr(th_main)->tt == T_FUNCTION)) {
-      payload = "threads module unavailable in child VM";
-    } else {
-      List* cl = pyl_new_list(*vm);
-      Value argv[4] = {
-          v_ptrv(pyl_str_raw(*vm, mod.data(), (uint32_t)mod.size())),
-          v_ptrv(pyl_str_raw(*vm, qual.data(), (uint32_t)qual.size())),
-          v_ptrv(pyl_str_raw(*vm, args_ser.data(), (uint32_t)args_ser.size())),
-          v_ptrv(cl)};
-      for (int cid : cids) list_push(*vm, cl, pyl_int(*vm, cid));
-      uint32_t pin[4];
-      for (int i = 0; i < 4; i++) pin[i] = gc_pin(*vm, argv[i]);
-      Value out;
-      int rc = pyl_pcall(*vm, th_main, argv, 4, &out);
-      for (int i = 3; i >= 0; i--) gc_unpin(*vm, pin[i]);
-      // L3：out（结果或异常实例）仅存 C 局部——strvalue 的 __str__ 重入可触发 GC
-      PinGuard pout(*vm, out);
-      Str* s = pyl_strvalue(*vm, out);
-      if (s) payload.assign(s->data, s->len);
-      ok = (rc == 0);
+    Value exc = VAL_NONE;
+    if (pyl_pcall_native(*vm, worker_run, &c, &exc) != 0) {
+      // 子 VM 内抛错。预置 OOM 单例走字面量：str() 要执行异常类 __str__（脚本，需
+      // 分配），硬 OOM 下再抛即无 recover 可落；其它异常在落点保护下转文本
+      if (v_is_ptr(vm->mem_err) && exc == vm->mem_err) {
+        c.fixed = "out of memory";
+      } else {
+        c.exc = exc;
+        if (pyl_pcall_native(*vm, worker_str, &c, &exc) != 0)
+          c.fixed = (v_is_ptr(vm->mem_err) && exc == vm->mem_err)
+                        ? "out of memory" : "<exception: str() failed>";
+      }
     }
+    store_text();
     vm_destroy(vm);
   }
   // 完成：登记结果 → 解绑写端（排空后 EOF 语义）→ 唤醒等待方 → 句柄已弃则自清
@@ -141,9 +213,9 @@ static void thread_body(std::string mod, std::string qual, std::string args_ser,
   {
     std::lock_guard<std::mutex> g(g_m);
     if (!ti->seized) {
+      // 文本字段（text/len/ok/buf）已在锁外写好；此处持锁置 done 即发布（父线程
+      // 持同一把锁读 done 后再取字段，happens-before 成立）
       ti->done = true;
-      ti->ok = ok;
-      ti->payload = std::move(payload);
       if (ti->wait_vm && nwakes < 8) wakes[nwakes++] = ti->wait_vm;
       ti->wait_vm = nullptr;
       // 写端生命周期解绑：曾绑定且归零 → 排空存量后读者得 EOF；唤醒挂起的 arecv
@@ -414,12 +486,10 @@ static Value n_result(VM& vm, uint32_t ab, int nargs, Dict*) {
     ThreadImpl* t = thread_find(tid);
     if (!t || !t->done) return VAL_NONE;
     ok = t->ok;
-    payload = t->payload; }
+    payload.assign(t->text, t->len); }  // 锁内拷出（出锁后才可做 VM 分配）
   Value items[2] = {ok ? VAL_TRUE : VAL_FALSE,
                     v_ptrv(pyl_str_new(vm, payload.data(), (uint32_t)payload.size(), false))};
-  uint32_t p = gc_pin(vm, items[1]);
   Tuple* tp = pyl_new_tuple(vm, items, 2);
-  gc_unpin(vm, p);
   return v_ptrv(tp);
 }
 
@@ -458,14 +528,12 @@ static Value n_watch(VM& vm, uint32_t ab, int nargs, Dict*) {
   std::string payload;
   { std::lock_guard<std::mutex> g(g_m);
     ThreadImpl* t = thread_find(tid);
-    if (t && t->done) { ok = t->ok; payload = t->payload; have = true; }
+    if (t && t->done) { ok = t->ok; payload.assign(t->text, t->len); have = true; }
     else if (t) t->wait_vm = &vm; }
   if (!have) return VAL_NONE;
   Value items[2] = {ok ? VAL_TRUE : VAL_FALSE,
                     v_ptrv(pyl_str_new(vm, payload.data(), (uint32_t)payload.size(), false))};
-  uint32_t p = gc_pin(vm, items[1]);
   Tuple* tp = pyl_new_tuple(vm, items, 2);
-  gc_unpin(vm, p);
   return v_ptrv(tp);
 }
 
@@ -595,9 +663,9 @@ void pyl_threads_shutdown(bool join_all) {
 }
 
 // natives 注入 threads 模块（模块由 prelude THREADS_SRC 建立；PYLUA_NO_PRELUDE 时跳过）
-void rt_register_threads(VM& vm) {
+void rt_register_threads(VM& vm) {  // notneedpin
   Value mv;
-  if (!dict_get(vm, vm.modules, v_ptrv(pyl_str_c(vm, "threads")), &mv) ||
+  if (!dict_get_str(vm, vm.modules, pyl_str_c(vm, "threads"), &mv) ||
       !v_is_ptr(mv) || v_ptr(mv)->tt != T_MODULE)
     return;
   Module* m = (Module*)v_ptr(mv);
@@ -612,12 +680,12 @@ void rt_register_threads(VM& vm) {
   };
   for (auto& e : FNS) {
     Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-    n->name = nullptr;  // 先清（2026-11-24 R11）：pyl_str_c 的 emergency traverse 读
-                        // n->name——垃圾指针即 AV（methods.cpp reg_method 同型）
+    n->name = nullptr;  // 先清（2026-11-24 R11）：gc_alloc 不清零，半建对象被回收扫到时
+                        // 不读垃圾字段（methods.cpp reg_method 同型）
     n->name = pyl_str_c(vm, e.name);
     n->fn = e.fn;
     n->user = nullptr;
-    dict_set(vm, m->globals, v_ptrv(n->name), v_ptrv(n));
+    dict_set_str(vm, m->globals, n->name, v_ptrv(n));
   }
 }
 

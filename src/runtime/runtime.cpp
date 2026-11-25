@@ -42,16 +42,23 @@ namespace pyl {
 } while (0)
 
 // PYLUA_ALLOC_FAIL_NTH 故障注入（2026-11-22，测试专用）：本 VM 第 N 次分配返回
-// NULL 一次后自动关闭——emergency GC/MemoryError 路径的可验证性钩子（配 303 用例
+// NULL 一次后自动关闭——OOM/MemoryError 路径的可验证性钩子（配 303 用例
 // 与 NTH 扫描矩阵）。计数在 vm.gc.alloc_fail_nth（2026-11-23 per-VM 化）：vm_create
 // 读环境初始化；默认分配器路径 alloc_ud 强制指回 vm，经 ud 取 VM 递减——每 VM
 // 独立计数，消旧进程级 static 的多 VM 无锁交错
-static void* default_alloc(void* ud, void* ptr, size_t osize, size_t nsize) {
+// PYLUA_ALLOC_FAIL_HARD=N（2026-11-25）：第 N 次分配**起持续失败**——硬 OOM 的可验证
+// 性钩子（FAIL_NTH 只失败一次，到不了"补回收也拿不到内存"的路径）。threads 子 VM
+// 内部自建、只能经环境变量注入。GC 内部数组 2026-11-25 起同走 alloc_fn，一并可注入
+static void* default_alloc(void* ud, void* ptr, size_t osize, size_t nsize) {  // notneedpin
   (void)osize;
   if (nsize == 0) { free(ptr); return nullptr; }  // 释放不消耗计数
   VM* vm = (VM*)ud;
+  if (vm->gc.alloc_fail_hard == 1) return nullptr;  // 持续失败期：释放照常、分配恒 NULL
   if (vm->gc.alloc_fail_nth > 0 && --vm->gc.alloc_fail_nth == 0) {
-    vm->gc.alloc_fail_nth = -1;  // 一次性触发后关闭（重试可成功→测 emergency 自愈路径）
+    if (vm->gc.alloc_fail_hard == 2)  // HARD 已武装：命中即转入持续失败（计数归零停用）
+      vm->gc.alloc_fail_hard = 1;
+    else
+      vm->gc.alloc_fail_nth = -1;  // 一次性触发后关闭（重试可成功→测 OOM 自愈路径）
     return nullptr;
   }
   return realloc(ptr, nsize);
@@ -60,10 +67,10 @@ static void* default_alloc(void* ud, void* ptr, size_t osize, size_t nsize) {
 // ---------------- 基础类型对象 ----------------
 // mro 数组为 Type 块内联分配（GC 遍历只读 [0,nmro)）——容量多留 1 槽给
 // object 根类尾接（vm_create 内统一追加；不重分配）
-static Type* new_prim_type(VM& vm, const char* name, PrimKind kind) {
+static Type* new_prim_type(VM& vm, const char* name, PrimKind kind) {  // notneedpin
   Type* t = (Type*)gc_alloc(vm, T_TYPE, sizeof(Type) + 2 * sizeof(Type*));
-  // 先清字段（2026-11-23 NTH 收口轮）：gc_alloc 不清零且对象已链入 objects——后续
-  // pyl_str_c/pyl_new_dict 的 emergency traverse 读垃圾字段即 AV（配 trav 判空化）
+  // 先清字段（2026-11-23）：gc_alloc 不清零且对象已链入 objects——半建对象被回收
+  // 扫到时不读垃圾字段（trav 判空化为第二道防线）
   t->name = nullptr;
   t->dict = nullptr;
   t->nmro = 0;
@@ -76,7 +83,7 @@ static Type* new_prim_type(VM& vm, const char* name, PrimKind kind) {
   return t;
 }
 
-static Type* new_prim_type_with_base(VM& vm, const char* name, PrimKind kind, Type* base) {
+static Type* new_prim_type_with_base(VM& vm, const char* name, PrimKind kind, Type* base) {  // notneedpin
   Type* t = (Type*)gc_alloc(vm, T_TYPE, sizeof(Type) + 3 * sizeof(Type*));
   // 先清字段（2026-11-24 R11）：现仅 vm_create（freeze 窗）调用，防御未来调用点
   //（new_prim_type 同型；trav 判空化的构造点对偶）
@@ -95,34 +102,33 @@ static Type* new_prim_type_with_base(VM& vm, const char* name, PrimKind kind, Ty
 
 // ---------------- 内置函数 ----------------
 static Value n_print(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  // sep/end 在 C 层经 sb.put/codec_encode 消费之前可能仅存 C 局部，而下面的循环要跨
+  // pyl_strvalue（用户 __str__ 重入——GC 点）；驻留表非根，建即钉。kw 覆写经 rebind 换持
   Str* sep = pyl_str_new(vm, " ", 1, true);
-  Rooted<Str*> rsep(vm, sep);  // 🔴邻接构造窗（2026-11-24 csv 轮审计）：sep 跨 end 的
-  Str* end = pyl_str_new(vm, "\n", 1, true);  // gc_alloc emergency 窗——逐个建即钉
-  // C 级（2026-11-23 NTH 收口轮）：sep/end 与元素产物仅 C 局部持有，跨
-  // pyl_strvalue（用户 __str__ 重入→GC）与 codec_encode 分配点——strtab 撤根后
-  // emergency 可扫（put(end) 读尸）。kw 覆写经 rebind 换持
+  Str* end = pyl_str_new(vm, "\n", 1, true);
+  Rooted<Str*> rsep(vm, sep);
   Rooted<Str*> rend(vm, end);
   FILE* out = vm.out;  // v0.12：file= 可选（sys.stdout/stderr 或普通文件对象）
   File* outf = nullptr;  // v0.12：编码态文件——print 曾直写 UTF-8 字节绕过 enc（存量修复）
   bool flush = false;    // v0.12：flush kw（默认 False 行为不变）
   if (kw) {
     Value v;
-    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "sep")), &v) && v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "sep"), &v) && v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
       sep = (Str*)v_ptr(v);
       rsep.rebind(sep);
     }
-    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "end")), &v) && v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "end"), &v) && v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
       end = (Str*)v_ptr(v);
       rend.rebind(end);
     }
-    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "file")), &v)) {
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "file"), &v)) {
       if (v_is_ptr(v) && v_ptr(v)->tt == T_FILE) {
         outf = (File*)v_ptr(v);
         out = file_stream(vm, outf);
       }
       else if (!v_is_none(v)) pyl_error(vm, EXC_TYPE, "file must be a file object");
     }
-    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "flush")), &v)) flush = pyl_truthy(vm, v);
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "flush"), &v)) flush = pyl_truthy(vm, v);
   }
   auto put = [&](Str* s) {  // enc==null（含 sys 流）快路径与旧行为逐字节一致
     if (outf && outf->enc) {
@@ -135,7 +141,6 @@ static Value n_print(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   for (int i = 0; i < nargs; i++) {
     if (i) put(sep);
     Str* s = pyl_strvalue(vm, ARG(i));
-    PinGuard rs(vm, v_ptrv(s));  // 产物跨 put 的 encode 分配窗
     put(s);
   }
   put(end);
@@ -173,13 +178,13 @@ static Value n_repr(VM& vm, uint32_t args_base, int nargs, Dict*) {
 // "str" 不再注册 native：builtins["str"] 保持类型对象（isinstance/str() 两用；
 // 构造语义由 prim_type_call PK_STR 承担，与原 n_str 等价）
 
-static bool is_subtype_of(VM& vm, Type* t, Type* base) {
+static bool is_subtype_of(VM& vm, Type* t, Type* base) {  // notneedpin
   for (uint32_t i = 0; i < t->nmro; i++)
     if (t->mro[i] == base) return true;
   return false;
 }
 
-static bool isinstance_impl(VM& vm, Value obj, Value cls) {
+static bool isinstance_impl(VM& vm, Value obj, Value cls) {  // notneedpin
   Type* t = nullptr;
   if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE) t = ((Instance*)v_ptr(obj))->type;
   else if (v_is_ptr(obj) && v_ptr(obj)->tt == T_SET && ((Set*)v_ptr(obj))->frozen)
@@ -190,7 +195,7 @@ static bool isinstance_impl(VM& vm, Value obj, Value cls) {
   return false;
 }
 
-static Value n_isinstance(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value n_isinstance(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   NARGC(nargs, 2);
   Value cls = ARG(1);
   if (v_is_ptr(cls) && v_ptr(cls)->tt == T_TUPLE) {  // isinstance(x, (A, B))
@@ -223,7 +228,7 @@ static Value n_await_iter(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 // __co_alive(co)：协程是否未终结（send 三态判定：返回值 + alive → yield 值；
 // 返回值 + !alive → return 值——现有 send 通道不区分两者，await 脱糖依赖此判别）
-static Value n_co_alive(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value n_co_alive(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   NARGC(nargs, 1);
   Value v = ARG(0);
   if (!(v_is_ptr(v) && v_ptr(v)->tt == T_COROUTINE))
@@ -232,16 +237,16 @@ static Value n_co_alive(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 // ---------------- async socket 底座 natives（v0.9：core/aio.cpp 桥；v0.10 per-VM）----------------
-static Value aio_socket(VM& vm, uint32_t, int, Dict*) {
+static Value aio_socket(VM& vm, uint32_t, int, Dict*) {  // notneedpin
   return pyl_int(vm, pyl_aio_socket(vm));
 }
-static Value aio_listen(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value aio_listen(VM& vm, uint32_t ab, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   int64_t p;
   if (!v_as_int64(vm, vm.co->stack[ab], &p)) pyl_error(vm, EXC_TYPE, "port must be int");
   return pyl_int(vm, pyl_aio_listen(vm, (int)p));
 }
-static Value aio_port(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value aio_port(VM& vm, uint32_t ab, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   int64_t fd;
   if (!v_as_int64(vm, vm.co->stack[ab], &fd)) pyl_error(vm, EXC_TYPE, "fd must be int");
@@ -258,7 +263,7 @@ static Value aio_connect(VM& vm, uint32_t ab, int nargs, Dict*) {
   if (tok < 0) pyl_error(vm, EXC_IO, "cannot start connect");
   return pyl_int(vm, tok);
 }
-static Value aio_recv(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value aio_recv(VM& vm, uint32_t ab, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   int64_t fd, n;
   if (!v_as_int64(vm, vm.co->stack[ab], &fd) ||
@@ -268,7 +273,7 @@ static Value aio_recv(VM& vm, uint32_t ab, int nargs, Dict*) {
   if (tok < 0) pyl_error(vm, EXC_IO, "cannot start recv");
   return pyl_int(vm, tok);
 }
-static Value aio_send(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value aio_send(VM& vm, uint32_t ab, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   int64_t fd;
   if (!v_as_int64(vm, vm.co->stack[ab], &fd))
@@ -296,7 +301,7 @@ static Value aio_accept(VM& vm, uint32_t ab, int nargs, Dict*) {
   if (tok < 0) pyl_error(vm, EXC_IO, "cannot start accept");
   return pyl_int(vm, tok);
 }
-static Value aio_close(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value aio_close(VM& vm, uint32_t ab, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   int64_t fd;
   if (!v_as_int64(vm, vm.co->stack[ab], &fd))
@@ -304,17 +309,15 @@ static Value aio_close(VM& vm, uint32_t ab, int nargs, Dict*) {
   pyl_aio_close(vm, (int)fd);
   return VAL_NONE;
 }
-static Value aio_pending(VM& vm, uint32_t, int, Dict*) {
+static Value aio_pending(VM& vm, uint32_t, int, Dict*) {  // notneedpin
   return pyl_int(vm, (int64_t)pyl_aio_pending(vm));
 }
-static Value aio_poll_take(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value aio_poll_take(VM& vm, uint32_t ab, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   int64_t t;
   if (!v_as_int64(vm, vm.co->stack[ab], &t)) pyl_error(vm, EXC_TYPE, "timeout must be int");
   List* out = pyl_new_list(vm);
-  uint32_t pin = gc_pin(vm, v_ptrv(out));
   pyl_aio_poll_take(vm, (int)t, out);
-  gc_unpin(vm, pin);
   return v_ptrv(out);
 }
 
@@ -329,7 +332,7 @@ static Value sock_connect(VM& vm, uint32_t ab, int nargs, Dict*) {
   if (fd < 0) pyl_error(vm, EXC_IO, "cannot connect to %s:%d", host->data, (int)port);
   return pyl_int(vm, fd);
 }
-static Value sock_send(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value sock_send(VM& vm, uint32_t ab, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   int64_t fd;
   if (!v_as_int64(vm, vm.co->stack[ab], &fd))
@@ -361,7 +364,7 @@ static Value sock_recv(VM& vm, uint32_t ab, int nargs, Dict*) {
   if (r < 0) pyl_error(vm, EXC_IO, "recv failed");
   return v_ptrv(pyl_new_bytes(vm, buf.data(), (uint32_t)(r > 0 ? r : 0)));
 }
-static Value sock_close(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value sock_close(VM& vm, uint32_t ab, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   int64_t fd;
   if (!v_as_int64(vm, vm.co->stack[ab], &fd))
@@ -381,7 +384,7 @@ static Value sock_listen(VM& vm, uint32_t ab, int nargs, Dict*) {
   Value items[2] = {pyl_int(vm, fd), pyl_int(vm, actual)};
   return v_ptrv(pyl_new_tuple(vm, items, 2));
 }
-static Value sock_accept(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value sock_accept(VM& vm, uint32_t ab, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   int64_t fd;
   if (!v_as_int64(vm, vm.co->stack[ab], &fd))
@@ -391,7 +394,7 @@ static Value sock_accept(VM& vm, uint32_t ab, int nargs, Dict*) {
   return pyl_int(vm, cfd);
 }
 
-static Value n_issubclass(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value n_issubclass(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   NARGC(nargs, 2);
   Value a = ARG(0), b = ARG(1);
   if (!(v_is_ptr(a) && v_ptr(a)->tt == T_TYPE) || !(v_is_ptr(b) && v_ptr(b)->tt == T_TYPE))
@@ -402,7 +405,7 @@ static Value n_issubclass(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 // ---------------- match/case 支撑 natives（v0.4；compiler/codegen.cpp gen_pattern 消费）----------------
 // 序列模式：list/tuple 且 nmin ≤ len ≤ (nmax<0 ? ∞ : nmax) → 原序列 | None
-static Value mn_match_seq(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mn_match_seq(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   NARGC(nargs, 3);
   Value v = ARG(0);
   if (!v_is_ptr(v)) return VAL_NONE;
@@ -417,7 +420,7 @@ static Value mn_match_seq(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v;
 }
 // 映射模式：dict → 原 dict | None（键存在性由 codegen 逐键 IN 检查 → 部分匹配）
-static Value mn_match_map(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mn_match_map(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   NARGC(nargs, 1);
   Value v = ARG(0);
   return (v_is_ptr(v) && v_ptr(v)->tt == T_DICT) ? v : VAL_NONE;
@@ -455,7 +458,7 @@ static Value mn_match_rest(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 // 位置类模式：__match_args__[i]；越界 → TypeError（CPython 同消息形态，v0.7）
 // args: (cls, tuple, i, npos)——npos = 位置模式总数（消息中的 given）
-static Value mn_match_posattr(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mn_match_posattr(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   if (nargs != 4 || !(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_TUPLE))
     pyl_error(vm, EXC_TYPE, "__match_posattr expects (cls, tuple, int, int)");
   Type* t = v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_TYPE ? (Type*)v_ptr(ARG(0)) : nullptr;
@@ -470,7 +473,7 @@ static Value mn_match_posattr(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return ma->items[i];
 }
 // 序列星号中段：seq[before : len-after] → list
-static Value mn_match_star(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mn_match_star(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   NARGC(nargs, 3);
   Value v = ARG(0);
   if (!v_is_ptr(v) || (v_ptr(v)->tt != T_LIST && v_ptr(v)->tt != T_TUPLE))
@@ -484,13 +487,11 @@ static Value mn_match_star(VM& vm, uint32_t args_base, int nargs, Dict*) {
   int64_t hi = (int64_t)len - after;
   if (hi < before) hi = before;
   List* out = pyl_new_list(vm);
-  uint32_t pin = gc_pin(vm, v_ptrv(out));
   for (int64_t i = before; i < hi; i++) {
     Value e = v_ptr(v)->tt == T_LIST ? ((List*)v_ptr(v))->items[i]
                                      : ((Tuple*)v_ptr(v))->items[i];
     list_push(vm, out, e);
   }
-  gc_unpin(vm, pin);
   return v_ptrv(out);
 }
 
@@ -539,7 +540,7 @@ static Value n_delattr(VM& vm, uint32_t args_base, int nargs, Dict*) {
   pyl_error(vm, EXC_ATTRIBUTE, "cannot delete attribute");
 }
 
-static Value n_range(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value n_range(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   NARGC(nargs, 1);
   int64_t a[3] = {0, 0, 1};
   if (nargs > 3) pyl_error(vm, EXC_TYPE, "range() takes at most 3 arguments");
@@ -580,7 +581,7 @@ static Value n_abs(VM& vm, uint32_t args_base, int nargs, Dict*) {
   pyl_error(vm, EXC_TYPE, "bad operand type for abs(): '%s'", pyl_type_name(vm, ARG(0)));
 }
 
-static Value n_chr(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value n_chr(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   NARGC(nargs, 1);
   int64_t i;
   if (!v_as_int64(vm, ARG(0), &i) || i < 0 || i > 0x10FFFF)
@@ -598,7 +599,7 @@ static Value n_chr(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(pyl_str_new(vm, buf, n, false));
 }
 
-static Value n_ord(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value n_ord(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   NARGC(nargs, 1);
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR) || ((Str*)v_ptr(ARG(0)))->len == 0)
     pyl_error(vm, EXC_TYPE, "ord() expected a character");
@@ -743,37 +744,23 @@ static Value n_pow(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (mod->len == 0) pyl_error(vm, EXC_VALUE, "pow() 3rd argument cannot be 0");  // len==0 即零值
   Value r = v_ptrv(bi_from_i64(vm, 1));
   Value bv = v_ptrv(bi_of_value(vm, ARG(0)));
-  uint32_t pr = gc_pin(vm, r), pb = gc_pin(vm, bv), pm = gc_pin(vm, v_ptrv(mod));
+  // 循环体内只有 big_arith/bi_of_value（不重入）——没有 GC 点，中间值无需 pin
   while (yb > 0) {
     if (yb & 1) {
       Value prod = big_arith(vm, OP_MUL, bi_of_value(vm, r), bi_of_value(vm, bv));
-      uint32_t pp = gc_pin(vm, prod);
-      Value nr = big_arith(vm, OP_MOD, bi_of_value(vm, prod), mod);
-      gc_unpin(vm, pp);
-      gc_unpin(vm, pr);
-      r = nr;
-      pr = gc_pin(vm, r);
+      r = big_arith(vm, OP_MOD, bi_of_value(vm, prod), mod);
     }
     if (yb > 1) {
       Value sq = big_arith(vm, OP_MUL, bi_of_value(vm, bv), bi_of_value(vm, bv));
-      uint32_t ps = gc_pin(vm, sq);
-      Value nb = big_arith(vm, OP_MOD, bi_of_value(vm, sq), mod);
-      gc_unpin(vm, ps);
-      gc_unpin(vm, pb);
-      bv = nb;
-      pb = gc_pin(vm, bv);
+      bv = big_arith(vm, OP_MOD, bi_of_value(vm, sq), mod);
     }
     yb >>= 1;
   }
-  gc_unpin(vm, pm);
-  gc_unpin(vm, pb);
-  gc_unpin(vm, pr);
   return r;
 }
 
 // hex/oct/bin：数字串经 bi_to_base_str（含负号），前插 0x/0o/0b（CPython 同形）
-static Str* base_prefixed(VM& vm, Str* digits, const char* pfx) {
-  uint32_t pd = gc_pin(vm, v_ptrv(digits));  // 构造窗（2026-11-23）：digits 无根跨 sb.put 扩容窗
+static Str* base_prefixed(VM& vm, Str* digits, const char* pfx) {  // notneedpin
   bool neg = digits->len > 0 && digits->data[0] == '-';
   StrBuf sb;
   sb.init();
@@ -783,7 +770,6 @@ static Str* base_prefixed(VM& vm, Str* digits, const char* pfx) {
   sb.put(vm, digits->data + (neg ? 1 : 0), digits->len - (neg ? 1 : 0));
   Str* _sb_r = sb.finish(vm, false);
   pyl_sb_unregister(vm, &sb);
-  gc_unpin(vm, pd);
   return _sb_r;
 }
 static Value n_base_conv(VM& vm, Value v, int base, const char* pfx) {
@@ -819,7 +805,7 @@ static Value n_hash(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
   return pyl_int(vm, (int64_t)pyl_hash(vm, ARG(0)));
 }
-static Value n_id(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value n_id(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   NARGC(nargs, 1);
   if (v_is_ptr(ARG(0))) return pyl_int(vm, (int64_t)(uintptr_t)v_ptr(ARG(0)));
   return pyl_int(vm, (int64_t)ARG(0));
@@ -829,7 +815,7 @@ static Value n_format(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* spec = nargs >= 2 && v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_STR ? (Str*)v_ptr(ARG(1)) : pyl_str_new(vm, "", 0, false);
   return v_ptrv(format_value(vm, ARG(0), spec));
 }
-static Value n_slice(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value n_slice(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   int64_t v[3] = {0, 0, 1};
   uint8_t flags = 0;
   // Python 位置约定：slice(stop) / slice(start, stop[, step])；
@@ -865,7 +851,7 @@ static Value n_next(VM& vm, uint32_t args_base, int nargs, Dict*) {
   pyl_throw(vm, pyl_make_exc(vm, EXC_STOPITER, ""));
 }
 
-static Value n_callable(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value n_callable(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   NARGC(nargs, 1);
   Value v = ARG(0);
   if (!v_is_ptr(v)) return VAL_FALSE;
@@ -884,7 +870,7 @@ static Value n_callable(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 // ---------------- 装饰器三件套（脚本级 property/classmethod/staticmethod） ----------------
-static Value n_property(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value n_property(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   Value fget = nargs >= 1 ? ARG(0) : VAL_NONE;
   Value fset = nargs >= 2 ? ARG(1) : VAL_NONE;
   Wrapper* w = (Wrapper*)gc_alloc(vm, T_WRAPPER, sizeof(Wrapper));
@@ -893,7 +879,7 @@ static Value n_property(VM& vm, uint32_t args_base, int nargs, Dict*) {
   w->b = fset;
   return v_ptrv(w);
 }
-static Value n_classmethod(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value n_classmethod(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   NARGC(nargs, 1);
   Wrapper* w = (Wrapper*)gc_alloc(vm, T_WRAPPER, sizeof(Wrapper));
   w->kind = W_CLASSMETHOD;
@@ -901,7 +887,7 @@ static Value n_classmethod(VM& vm, uint32_t args_base, int nargs, Dict*) {
   w->b = VAL_NONE;
   return v_ptrv(w);
 }
-static Value n_staticmethod(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value n_staticmethod(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   NARGC(nargs, 1);
   Wrapper* w = (Wrapper*)gc_alloc(vm, T_WRAPPER, sizeof(Wrapper));
   w->kind = W_STATICMETHOD;
@@ -911,7 +897,7 @@ static Value n_staticmethod(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 // prop.setter/getter：经 bind_method 绑定（self=property Wrapper，实参=新访问器）
 // 返回**新** Wrapper（property 不可变，与 CPython 语义一致）
-static Value n_prop_setter(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value n_prop_setter(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   NARGC(nargs, 2);
   Value self = ARG(0);
   if (!(v_is_ptr(self) && v_ptr(self)->tt == T_WRAPPER && ((Wrapper*)v_ptr(self))->kind == W_PROPERTY))
@@ -922,7 +908,7 @@ static Value n_prop_setter(VM& vm, uint32_t args_base, int nargs, Dict*) {
   nw->b = ARG(1);
   return v_ptrv(nw);
 }
-static Value n_prop_getter(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value n_prop_getter(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   NARGC(nargs, 2);
   Value self = ARG(0);
   if (!(v_is_ptr(self) && v_ptr(self)->tt == T_WRAPPER && ((Wrapper*)v_ptr(self))->kind == W_PROPERTY))
@@ -953,14 +939,14 @@ static Value n_input(VM& vm, uint32_t args_base, int nargs, Dict*) {
 // quit()/exit()（2026-11-24）：sys.exit 同型进程级硬退出（stdlib.cpp sy_exit 同体；
 // CPython site.Quitter 差距同其注记——不可 except 捕获，顶层语义等价）。REPL 主要
 // 消费位；无分配先于 exit，无构造窗
-static Value n_quit(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value n_quit(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   int64_t code = 0;
   if (nargs >= 1) v_as_int64(vm, vm.co->stack[args_base], &code);  // None/非int → 0
   exit((int)code);
 }
 
 // __exc_match__(cls_or_tuple, exc)：except 子句匹配
-static Value n_exc_match(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value n_exc_match(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   NARGC(nargs, 2);
   Value cls = ARG(0), exc = ARG(1);
   if (v_is_ptr(cls) && v_ptr(cls)->tt == T_TUPLE) {
@@ -973,19 +959,19 @@ static Value n_exc_match(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 // ---------------- C3 MRO 与 __create_class__ ----------------
-static bool list_contains(Type** list, uint32_t n, Type* t) {
+static bool list_contains(Type** list, uint32_t n, Type* t) {  // notneedpin
   for (uint32_t i = 0; i < n; i++)
     if (list[i] == t) return true;
   return false;
 }
 
 // C3 线性化：merge(seq_of_mros, bases)
-static Type** c3_merge(VM& vm, Type*** mros, uint32_t* mro_lens, uint32_t nmros,
+static Type** c3_merge(VM& vm, Type*** mros, uint32_t* mro_lens, uint32_t nmros,  // notneedpin
                        Type** bases, uint32_t nbases, uint32_t* out_n) {
   uint32_t total = nbases;
   for (uint32_t i = 0; i < nmros; i++) total += mro_lens[i];
   Type** result = (Type**)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (total + 1) * sizeof(Type*));
-  if (!result)  // 判空批（2026-11-23 NTH 收口轮）：裸分配无 emergency，null 即刻抛
+  if (!result)  // 判空批（2026-11-23 NTH 收口轮）：裸分配失败即 null，即刻抛
                 //（此前 null 写——N=2100/2425/3900/4275 崩点实证）
     pyl_error(vm, EXC_MEMORY, "out of memory (C3 MRO merge)");
   uint32_t rn = 0;
@@ -1033,7 +1019,7 @@ static Type** c3_merge(VM& vm, Type*** mros, uint32_t* mro_lens, uint32_t nmros,
 }
 
 // __create_class__(name, bases_tuple, dict) → Type
-static Value n_create_class(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value n_create_class(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   NARGC(nargs, 3);
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR)) pyl_error(vm, EXC_TYPE, "class name must be str");
   if (!(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_TUPLE)) pyl_error(vm, EXC_TYPE, "bases must be tuple");
@@ -1095,9 +1081,8 @@ static Value n_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_LIST))
     pyl_error(vm, EXC_TYPE, "__extend expects list");
   List* l = (List*)v_ptr(ARG(0));
-  // C 级（2026-11-23 NTH 收口轮）：it/out 仅 C 局部持有，跨 pyl_iternext 重入与
-  // list_push realloc（emergency GC 窗）——IterGuard 双根（next 刷新元素槽）。
-  // n_sum/n_any/n_all 已 pin，此处为同族漏网
+  // it/out 仅 C 局部持有，跨 pyl_iternext 重入（__next__ 内的 gc_check）——IterGuard
+  // 双根（next 刷新元素槽）。n_sum/n_any/n_all 同型
   IterGuard ig(vm, ARG(1));
   Value out;
   while (ig.next(&out)) list_push(vm, l, out);
@@ -1125,7 +1110,6 @@ static Value n_unpack(VM& vm, uint32_t args_base, int nargs, Dict*) {
   IterGuard ig(vm, ARG(0));  // it 挂根（2026-11-24 csv 轮审计：n_sorted/reversed 同修收编）
   Value out;
   while (ig.next(&out) && l->size <= (uint32_t)n + 1) list_push(vm, l, out);
-  // unpin 后移（2026-11-23）：覆盖尾端 pyl_new_tuple 的 gc_alloc emergency 窗
   if ((int64_t)l->size != n) {
     if ((int64_t)l->size > n) pyl_error(vm, EXC_VALUE, "too many values to unpack (expected %lld)", (long long)n);
     pyl_error(vm, EXC_VALUE, "not enough values to unpack (expected %lld, got %u)", (long long)n, l->size);
@@ -1152,18 +1136,12 @@ static Value n_unpack_ex(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_error(vm, EXC_VALUE, "not enough values to unpack (expected at least %lld, got %u)",
               (long long)(before + after), l->size);
   List* mid = pyl_new_list(vm);
-  uint32_t pin_m = gc_pin(vm, v_ptrv(mid));
   for (int64_t i = before; i < (int64_t)l->size - after; i++)
     list_push(vm, mid, l->items[i]);
   Tuple* head = pyl_new_tuple(vm, l->items, (uint32_t)before);
-  uint32_t ph = gc_pin(vm, v_ptrv(head));  // 建即钉（2026-11-24 GC 中止定谳轮）：tail 的
   Tuple* tail = pyl_new_tuple(vm, l->items + l->size - after, (uint32_t)after);  // ctor 窗会收走 head；
-  uint32_t pt2 = gc_pin(vm, v_ptrv(tail));  // parts 外层元组窗同样收 head/tail（同因）
   Value parts[3] = {v_ptrv(head), v_ptrv(mid), v_ptrv(tail)};
   Value r = v_ptrv(pyl_new_tuple(vm, parts, 3));
-  gc_unpin(vm, pt2);
-  gc_unpin(vm, ph);
-  gc_unpin(vm, pin_m);
   gc_unpin(vm, pin_l);
   return r;
 }
@@ -1246,14 +1224,13 @@ static Value n_sorted(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   NARGC(nargs, 1);
   List* l = pyl_new_list(vm);
   uint32_t pin = gc_pin(vm, v_ptrv(l));  // 迭代源可为生成器：跨 resume 挂根
-  // 迭代器+当前元素双根（2026-11-24 u32str 轮，分配失败注入+投毒扫描实锤）：此前 it/out
-  // 仅 C 局部——list_push 扩容的 emergency GC 会收走 fresh 迭代器，下一轮即报
-  // "'object' object is not an iterator"（sorted(iterable) 在内存不足时悬垂）。reversed 同修
+  // 迭代器+当前元素双根：迭代器（容器源会现造 T_ITER / 脚本 __iter__ 亦现造）与当前
+  // 元素在 next 之后可能仅存 C 局部，而下一轮 pyl_iternext 会重入（__next__ 内的
+  // gc_check）。reversed 同型
   IterGuard ig(vm, ARG(0));
   Value out;
   while (ig.next(&out)) list_push(vm, l, out);
-  // unpin 后移（2026-11-23）：pyl_getattr 可分配（方法 Bound）、pyl_call_kw 为
-  // 常规 GC 点——撤钉过早则返回悬垂 l
+  // l 仍钉着跨 sort 方法查找与调用（pyl_getattr 可分配、pyl_call_kw 跑用户代码）
   Value sortm = pyl_getattr(vm, v_ptrv(l), pyl_str_c(vm, "sort"));
   pyl_call_kw(vm, sortm, nullptr, 0, kw);
   gc_unpin(vm, pin);
@@ -1397,7 +1374,7 @@ static Value n_zip(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 // super([cls, obj])：两参精确；零参取当前帧首参 self（约定：方法定义类 == self 类时正确，
 // 多继承/孙类未覆写方法时建议用两参形式）
-static Value n_super(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value n_super(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   Type* cls = nullptr;
   Value obj = VAL_NONE;
   if (nargs >= 2) {
@@ -1420,7 +1397,7 @@ static Value n_super(VM& vm, uint32_t args_base, int nargs, Dict*) {
       for (uint32_t i = 0; i < t->nmro; i++) {
         Dict* d = t->mro[i]->dict;
         Value v;
-        if (d && dict_get(vm, d, v_ptrv(mname), &v) && v == curfn) {
+        if (d && dict_get_str(vm, d, mname, &v) && v == curfn) {
           cls = t->mro[i];
           break;
         }
@@ -1439,7 +1416,7 @@ static Value n_super(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 // 当前脚本调用方的模块 env dict。native 执行期 vm.co->ci 即脚本调用方帧
 //（n_super 零参同型依据）；沿 prev 链回溯覆盖"native 调 native"嵌套
-static Dict* caller_env(VM& vm) {
+static Dict* caller_env(VM& vm) {  // notneedpin
   for (CallInfo* ci = vm.co->ci; ci; ci = ci->prev) {
     if (!ci->func || !v_is_ptr(*ci->func) || v_ptr(*ci->func)->tt != T_FUNCTION) continue;
     Function* fn = (Function*)v_ptr(*ci->func);
@@ -1450,7 +1427,7 @@ static Dict* caller_env(VM& vm) {
   return nullptr;
 }
 
-static Value n_globals(VM& vm, uint32_t, int nargs, Dict*) {
+static Value n_globals(VM& vm, uint32_t, int nargs, Dict*) {  // notneedpin
   NARGC(nargs, 0);
   Dict* env = caller_env(vm);
   if (!env) pyl_error(vm, EXC_RUNTIME, "globals(): no module environment in scope");
@@ -1459,7 +1436,7 @@ static Value n_globals(VM& vm, uint32_t, int nargs, Dict*) {
 
 // vars([obj])：无参≡globals()；Instance→attrs / Module→globals / Type→dict（活引用，
 // 改动直接反映——CPython __dict__ 同感）。__dict__ 属性语法位不提供（已知差异记档）
-static Value n_vars(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value n_vars(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   if (nargs == 0) {
     Dict* env = caller_env(vm);
     if (!env) pyl_error(vm, EXC_RUNTIME, "vars(): no module environment in scope");
@@ -1490,7 +1467,7 @@ static Value n_vars(VM& vm, uint32_t args_base, int nargs, Dict*) {
 // dir(obj)：聚合各命名面键为排序去重 List。与 CPython 差异：无参形式不支持
 //（无 locals 可枚举）；不调 __dir__ 钩子（仓内无此协议）；非 str 键跳过
 //（vars() 改造过的 dict 可能有）；内建类型列注册方法面子集
-static void dir_collect(std::vector<Value>& out, Dict* d) {
+static void dir_collect(std::vector<Value>& out, Dict* d) {  // notneedpin
   if (!d) return;
   for (uint32_t i = 0; i < d->esize; i++) {
     Value k = d->entries[i].k;
@@ -1499,14 +1476,14 @@ static void dir_collect(std::vector<Value>& out, Dict* d) {
     out.push_back(k);
   }
 }
-static bool dir_str_lt(Value a, Value b) {
+static bool dir_str_lt(Value a, Value b) {  // notneedpin
   Str* x = (Str*)v_ptr(a);
   Str* y = (Str*)v_ptr(b);
   uint32_t n = x->len < y->len ? x->len : y->len;
   int c = memcmp(x->data, y->data, n);
   return c ? c < 0 : x->len < y->len;
 }
-static Value n_dir(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value n_dir(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   NARGC(nargs, 1);
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "dir() takes exactly 1 argument (no-argument form unsupported: no locals to enumerate)");
   Value v = ARG(0);
@@ -1547,12 +1524,10 @@ static Value n_dir(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 // ascii(obj)：repr 后非 ASCII 码点转义（\xXX / \uXXXX / \UXXXXXXXX 小写十六进制，
 // CPython 同形）；repr 已转义 <0x20/0x7F（repr.cpp str_escape）。StrBuf 为纯 C 缓冲
-//（vm.alloc_fn 直配，无 GC 点）——r 的消费在 finish 的首次 GC 分配前完成
+//（vm.alloc_fn 直配，不是 GC 点）——r 的消费在 finish 的首次 GC 分配前完成
 static Value n_ascii(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
   Str* r = pyl_repr(vm, ARG(0));
-  uint32_t pr = gc_pin(vm, v_ptrv(r));  // 构造窗（2026-11-23）：put 扩容窗同 CONCAT——
-                                        // 原注释"StrBuf 无 GC 点"不实（realloc 可 emergency）
   StrBuf sb;
   sb.init();
   pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
@@ -1573,7 +1548,6 @@ static Value n_ascii(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   Value _sb_r = v_ptrv(sb.finish(vm, false));
   pyl_sb_unregister(vm, &sb);
-  gc_unpin(vm, pr);
   return _sb_r;
 }
 
@@ -1588,7 +1562,7 @@ static Value n_assert(VM& vm, uint32_t args_base, int nargs, Dict*) {
     Value m = ARG(1);
     Value base;
     if (v_is_ptr(m) && v_ptr(m)->tt == T_INSTANCE &&
-        dict_get(vm, vm.builtins, v_ptrv(pyl_str_c(vm, "BaseException")), &base) &&
+        dict_get_str(vm, vm.builtins, pyl_str_c(vm, "BaseException"), &base) &&
         isinstance_impl(vm, m, base)) {
       pyl_throw(vm, m);  // Lua：错误值原样上抛（m 驻调用方实参区=已生根）
     }
@@ -1603,7 +1577,7 @@ static Value n_assert(VM& vm, uint32_t args_base, int nargs, Dict*) {
 //（类可调用），上抛走 pyl_throw（OP_RAISE 同型；vm.err 先置再分配 __context__）
 static void raise_syntax(VM& vm, const char* chunk) {
   Value cls;
-  if (dict_get(vm, vm.builtins, v_ptrv(pyl_str_c(vm, "SyntaxError")), &cls) &&
+  if (dict_get_str(vm, vm.builtins, pyl_str_c(vm, "SyntaxError"), &cls) &&
       v_is_ptr(cls) && v_ptr(cls)->tt == T_TYPE) {
     char msg[96];
     snprintf(msg, sizeof msg, "invalid syntax (%s)", chunk);
@@ -1635,7 +1609,7 @@ static Proto* eval_src_or_fn(VM& vm, Value srcv, bool eval_mode, const char* chu
   }
   pyl_error(vm, EXC_TYPE, "argument must be a str or compiled chunk");
 }
-static Dict* eval_env(VM& vm, Value gv) {
+static Dict* eval_env(VM& vm, Value gv) {  // notneedpin
   if (v_is_none(gv)) {
     Dict* env = caller_env(vm);
     if (!env) pyl_error(vm, EXC_RUNTIME, "no module environment in scope");
@@ -1662,15 +1636,9 @@ static Value n_compile(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_error(vm, EXC_VALUE, "compile() mode must be 'exec', 'eval' or 'single'");
   Proto* p = eval_src_or_fn(vm, ARG(0), is_eval, chunk);
   if (!p) raise_syntax(vm, chunk);
-  // OOM 构造窗（2026-11-23，pyl_call_string 同型补齐）：env/闭包分配点之前
-  // p 与 env 仅存 C 局部——1557 行"gc_alloc 不触发回收"注释以 emergency 路径
-  // 为准不成立
-  uint32_t pp = gc_pin(vm, v_ptrv(p));
+  // p 与 env 到入闭包（pyl_make_module_fn）之间只有分配——不是 GC 点，无需 pin
   Dict* env = pyl_new_dict(vm);
-  uint32_t pe = gc_pin(vm, v_ptrv(env));
   Value r = pyl_make_module_fn(vm, p, env);
-  gc_unpin(vm, pe);
-  gc_unpin(vm, pp);
   return r;
 }
 
@@ -1680,7 +1648,7 @@ static Value n_eval(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs > 2) pyl_error(vm, EXC_TYPE, "eval() takes at most 2 arguments (locals not supported)");
   Proto* p = eval_src_or_fn(vm, ARG(0), true, "<string>");
   if (!p) raise_syntax(vm, "<string>");
-  // OOM 构造窗（2026-11-23，pyl_call_string 同型补齐）
+  // p 跨 eval_env（实参映射的拷贝可重入）；env 跨下面的脚本调用
   uint32_t pp = gc_pin(vm, v_ptrv(p));
   Dict* env = eval_env(vm, nargs >= 2 ? ARG(1) : VAL_NONE);
   uint32_t pe = gc_pin(vm, v_ptrv(env));
@@ -1696,7 +1664,7 @@ static Value n_exec(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs > 2) pyl_error(vm, EXC_TYPE, "exec() takes at most 2 arguments (locals not supported)");
   Proto* p = eval_src_or_fn(vm, ARG(0), false, "<string>");
   if (!p) raise_syntax(vm, "<string>");
-  // OOM 构造窗（2026-11-23，pyl_call_string 同型补齐）
+  // p 跨 eval_env（实参映射的拷贝可重入）；env 跨下面的脚本调用
   uint32_t pp = gc_pin(vm, v_ptrv(p));
   Dict* env = eval_env(vm, nargs >= 2 ? ARG(1) : VAL_NONE);
   uint32_t pe = gc_pin(vm, v_ptrv(env));
@@ -1709,7 +1677,7 @@ static Value n_exec(VM& vm, uint32_t args_base, int nargs, Dict*) {
 // ---------------- open() / 文件构造 ----------------
 // open(path, mode='r')：mode 支持 r/w/a + 可选 b/+（'x' 暂不支持）；
 // encoding 参数接受 utf-8/None（字符串按字节透明存取，UTF-8 天然兼容）
-static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {  // notneedpin
   NARGC(nargs, 1);
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "open() expects file path str");
@@ -1747,7 +1715,7 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   bool nl_empty = false;  // 2026-11-24 csv 轮：newline='' 生效位（见下方 CRT 模式修正）
   if (kw) {  // encoding/errors（v0.11 多编码：任意 pyl_codec 支持名；utf-8/None 保持透明快路径）
     Value enc;
-    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "encoding")), &enc)) {
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "encoding"), &enc)) {
       if (v_is_ptr(enc) && v_ptr(enc)->tt == T_STR) {
         Str* e = (Str*)v_ptr(enc);
         if (str_eq(e, pyl_str_c(vm, "utf-8")) || str_eq(e, pyl_str_c(vm, "utf8"))) {
@@ -1761,18 +1729,18 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
         pyl_error(vm, EXC_TYPE, "open() encoding must be str or None");
       }
     }
-    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "errors")), &enc)) {
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "errors"), &enc)) {
       if (v_is_ptr(enc) && v_ptr(enc)->tt == T_STR) errs_name = (Str*)v_ptr(enc);
       else if (!v_is_none(enc)) pyl_error(vm, EXC_TYPE, "open() errors must be str or None");
     }
     // v0.12：兼容参数收下（行为差异见已知问题.md）——buffering（CRT 缓冲，忽略）；
     // newline（CRT 文本模式已归一 CRLF→LF，值校验后忽略）；closefd（路径形态恒 True，
     // False 与 CPython 同报错）；opener 不支持（给了 TypeError）
-    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "buffering")), &enc)) {
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "buffering"), &enc)) {
       if (!v_is_none(enc) && !v_is_int(enc) && !v_is_ptr(enc))
         pyl_error(vm, EXC_TYPE, "buffering must be int or None");
     }
-    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "newline")), &enc)) {
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "newline"), &enc)) {
       if (!(v_is_none(enc) || (v_is_ptr(enc) && v_ptr(enc)->tt == T_STR)))
         pyl_error(vm, EXC_TYPE, "newline must be str or None");
       else if (v_is_ptr(enc) && v_ptr(enc)->tt == T_STR) {
@@ -1783,11 +1751,11 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
         nl_empty = nl->len == 0;
       }
     }
-    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "closefd")), &enc)) {
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "closefd"), &enc)) {
       if (enc == VAL_FALSE)
         pyl_error(vm, EXC_VALUE, "can't use a file path and closefd=False");
     }
-    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "opener")), &enc) && !v_is_none(enc))
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "opener"), &enc) && !v_is_none(enc))
       pyl_error(vm, EXC_TYPE, "opener is not supported");
   }
   // 2026-11-24 csv 轮：newline='' 生效——无转译模式（CPython 同义：读写均不做行界
@@ -1855,27 +1823,25 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 }
 
 // ---------------- 注册 ----------------
-static Native* reg_native(VM& vm, const char* name, NativeFn fn) {
-  // B 级（2026-11-23 NTH 收口轮）：构造窗挂根——n 裸跨 pyl_str_c/dict_set 分配点，
-  // emergency GC 可扫（悬垂 Native 进 builtins = 调用时跳野 fn 指针）；先清字段
-  //（半建窗 emergency traverse 安全，配 trav 判空化）
+static Native* reg_native(VM& vm, const char* name, NativeFn fn) {  // notneedpin
+  // 字段先清（gc_alloc 不清零，半建对象被回收扫到时不读垃圾字段）；到入 builtins 之间
+  // 只有分配——不是 GC 点，无需挂根（2026-11-25 起）
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-  Rooted<Native*> rn(vm, n);
   n->name = nullptr;
   n->name = pyl_str_c(vm, name);
   n->fn = fn;
   n->user = nullptr;
-  dict_set(vm, vm.builtins, v_ptrv(n->name), v_ptrv(n));
-  return n;  // rn 析构 unpin——n 已由 builtins 生根
+  dict_set_str(vm, vm.builtins, n->name, v_ptrv(n));
+  return n;  // n 已由 builtins 生根
 }
 
-void rt_register_core(VM& vm) {
+void rt_register_core(VM& vm) {  // notneedpin
   reg_native(vm, "print", n_print);
   reg_native(vm, "len", n_len);
   // type 暴露为类对象（2026-11-23）：原 reg_native 覆盖致 print(type) 报内建函数、
   // issubclass(type, object)/isinstance(x, type) 不可用——range 偏差详解 #4 同病理
   // 同修法（构造语义移 prim_type_call PK_TYPE；type(x) 原样，另解锁 type(n,b,d) 建类）
-  dict_set(vm, vm.builtins, v_ptrv(pyl_str_c(vm, "type")), v_ptrv(vm.prim_types[PK_TYPE]));
+  dict_set_str(vm, vm.builtins, pyl_str_c(vm, "type"), v_ptrv(vm.prim_types[PK_TYPE]));
   reg_native(vm, "repr", n_repr);
   reg_native(vm, "isinstance", n_isinstance);
   reg_native(vm, "__match_seq", mn_match_seq);    // match 序列模式（v0.4）
@@ -1981,8 +1947,14 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->gc.freeze = 0;
   {
     // NTH 注入 per-VM 初始化（先于本函数首次 alloc_fn 调用——初栈分配）
-    const char* nth = getenv("PYLUA_ALLOC_FAIL_NTH");
-    vm->gc.alloc_fail_nth = (nth && atol(nth) > 0) ? atol(nth) : -1;
+    const char* hard = getenv("PYLUA_ALLOC_FAIL_HARD");
+    if (hard && atol(hard) > 0) {  // 持续失败：第 N 次起恒 NULL（优先于 FAIL_NTH）
+      vm->gc.alloc_fail_nth = atol(hard);
+      vm->gc.alloc_fail_hard = 2;  // 2=武装；命中后转 1（持续）
+    } else {
+      const char* nth = getenv("PYLUA_ALLOC_FAIL_NTH");
+      vm->gc.alloc_fail_nth = (nth && atol(nth) > 0) ? atol(nth) : -1;
+    }
   }
   const char* stress = getenv("PYLUA_GC_STRESS");
   vm->gc.stress = (stress && stress[0] == '1') ? 1 : 0;
@@ -2062,7 +2034,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
     obj->mro[0] = obj;
     obj->nmro = 1;
     vm->object_type = obj;
-    dict_set(*vm, vm->builtins, v_ptrv(pyl_str_c(*vm, "object")), v_ptrv(obj));
+    dict_set_str(*vm, vm->builtins, pyl_str_c(*vm, "object"), v_ptrv(obj));
     for (int k = 0; k < PK_MAX; k++) {
       Type* t = vm->prim_types[k];
       if (!t) continue;
@@ -2080,8 +2052,8 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
       {PK_U32STR, "u32str"},  // 2026-11-24 u32str 轮
     };
     for (auto& e : PT)
-      dict_set(*vm, vm->builtins, v_ptrv(pyl_str_c(*vm, e.name)), v_ptrv(vm->prim_types[e.k]));
-    dict_set(*vm, vm->builtins, v_ptrv(pyl_str_c(*vm, "frozenset")), v_ptrv(vm->frozenset_type));
+      dict_set_str(*vm, vm->builtins, pyl_str_c(*vm, e.name), v_ptrv(vm->prim_types[e.k]));
+    dict_set_str(*vm, vm->builtins, pyl_str_c(*vm, "frozenset"), v_ptrv(vm->frozenset_type));
   }
   // 方法表（内容在各 methods/stdlib 文件填充）
   for (int k = 0; k < PK_MAX; k++) vm->method_tables[k] = pyl_new_dict(*vm);
@@ -2111,12 +2083,20 @@ void vm_destroy(VM* vm) {
   // free 循环，绕开护栏屏蔽与链头推进纪律）
   gc_free_all(*vm);
   vm->alloc_fn(vm->alloc_ud, vm->main_co.stack, vm->main_co.stacksize * sizeof(Value), 0);
-  free(vm->strtab);
-  free(vm->gc.gray);
-  free(vm->gc.remembered);
-  free(vm->gc.remembered2);  // v0.12 P1 补丁：TOUCHED t2 双缓冲
-  free(vm->gc.co_roots);  // v0.12 P1-4：协程根链
-  free(vm->gc.finals);    // v0.12 P4：__del__ 终结队列（VM 销毁不执行终结器）
+  // GC 内部数组（2026-11-25 起同走 alloc_fn：自定义分配器覆盖全部 VM 内存，故障注入
+  // 可达；此前裸 realloc/free 对二者都不可见）
+  vm->alloc_fn(vm->alloc_ud, vm->strtab, 0, 0);
+  vm->strtab = nullptr;
+  vm->alloc_fn(vm->alloc_ud, vm->gc.gray, 0, 0);
+  vm->gc.gray = nullptr;
+  vm->alloc_fn(vm->alloc_ud, vm->gc.remembered, 0, 0);
+  vm->gc.remembered = nullptr;
+  vm->alloc_fn(vm->alloc_ud, vm->gc.remembered2, 0, 0);  // v0.12 P1 补丁：TOUCHED t2 双缓冲
+  vm->gc.remembered2 = nullptr;
+  vm->alloc_fn(vm->alloc_ud, vm->gc.co_roots, 0, 0);  // v0.12 P1-4：协程根链
+  vm->gc.co_roots = nullptr;
+  vm->alloc_fn(vm->alloc_ud, vm->gc.finals, 0, 0);    // v0.12 P4：__del__ 终结队列（VM 销毁不执行终结器）
+  vm->gc.finals = nullptr;
   if (vm->gc.guard_snap) {  // P2-2（2026-11-22 审计）：护栏快照数组——alloc_fn 族
     vm->alloc_fn(vm->alloc_ud, (void*)vm->gc.guard_snap, 0, 0);
     vm->gc.guard_snap = nullptr;

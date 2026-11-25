@@ -74,11 +74,11 @@ template <> struct Conv<const char*> {
 };
 
 // ---------------- STL 容器族（模板递归 → 任意嵌套）----------------
-// to 方向填装纪律：容器在建→填期间挂 gc_pin（同内核 json_from_yy/rd_sample 先例）。
-// 注（2026-11-23 pin 审计勘误）：gc_alloc/pyl_realloc_checked 失败→emergency
-// gc_full（gc.cpp，2026-11-22 起）可扫仅 C 局部持有者——pin 除契约纪律外在
-// OOM 压力窗当下必需；常规态回收在解释器安全点，且 pin 封死 dict_set→
-// pyl_eq/pyl_hash 的脚本重入通道（__eq__/__hash__ 钩子即安全点）。
+// to 方向填装纪律：容器在建→填期间挂 gc_pin。理由（2026-11-25 更新）：元素转换
+// Conv<T>::to 对用户注册的类型可能跑脚本（GC 点），此时"建了一半的容器"可能只在
+// 调用方 C 局部——所以容器本身 pin；dict 键另短 pin：键转完到 dict_set 之间隔着值的
+// 转换。str/int 等纯分配的元素转换本身不触发回收（分配点不是 GC 点），这里的 pin 是
+// 对任意 T 都成立的保守写法。from 方向零 VM 分配 → 无需 pin。
 // dict 键另短 pin：键转完到 dict_set 之间隔着值的转换。from 方向零 VM 分配 → 无需 pin。
 // from 严格口径：vector 只收 list、pair/tuple 只收 tuple（不符 TypeError）——
 // 与 Python 的 list/tuple 类型分野一致，映射保持双射。
@@ -272,7 +272,7 @@ template <typename T>
 static T* self_ptr(VM& vm, uint32_t ab) {
   Instance* in = (Instance*)v_ptr(vm.co->stack[ab]);
   Value h;
-  if (!in->attrs || !dict_get(vm, in->attrs, v_ptrv(pyl_str_c(vm, "__ptr")), &h))
+  if (!in->attrs || !dict_get_str(vm, in->attrs, pyl_str_c(vm, "__ptr"), &h))
     pyl_error(vm, EXC_TYPE, "missing native object handle");
   int64_t p;
   v_as_int64(vm, h, &p);
@@ -422,8 +422,9 @@ class Engine {
   VM& raw() { return *vm_; }
   Dict* env() {
     if (!env_) {
-      Rooted<Dict*> d(*vm_, pyl_new_dict(*vm_));  // L3：入 env_ 前的分配点构造窗挂根
-      dict_set(*vm_, d, v_ptrv(pyl_str_c(*vm_, "__name__")),
+      // 构造到入 env_ 之间只有分配——不是 GC 点，无需挂根（2026-11-25 起）
+      Dict* d = pyl_new_dict(*vm_);
+      dict_set_str(*vm_, d, pyl_str_c(*vm_, "__name__"),
                v_ptrv(pyl_str_c(*vm_, "__main__")));
       env_ = d;
     }
@@ -468,12 +469,12 @@ class Engine {
     if (strcmp(module, "__main__") == 0) d = env();
     else {
       Value m;
-      if (!dict_get(*vm_, vm_->modules, v_ptrv(pyl_str_c(*vm_, module)), &m)) return VAL_NONE;
+      if (!dict_get_str(*vm_, vm_->modules, pyl_str_c(*vm_, module), &m)) return VAL_NONE;
       if (!(v_is_ptr(m) && v_ptr(m)->tt == T_MODULE)) return VAL_NONE;
       d = ((Module*)v_ptr(m))->globals;
     }
     Value out;
-    if (!dict_get(*vm_, d, v_ptrv(pyl_str_c(*vm_, name)), &out)) return VAL_NONE;
+    if (!dict_get_str(*vm_, d, pyl_str_c(*vm_, name), &out)) return VAL_NONE;
     return out;
   }
 
@@ -619,18 +620,16 @@ class Engine {
    public:
     ClassBinder(Engine& e, const char* name) : eng_(e) {
       Value cc;
-      if (!dict_get(*e.vm_, e.vm_->builtins, v_ptrv(pyl_str_c(*e.vm_, "__create_class__")), &cc))
+      if (!dict_get_str(*e.vm_, e.vm_->builtins, pyl_str_c(*e.vm_, "__create_class__"), &cc))
         pyl_error(*e.vm_, EXC_RUNTIME, "__create_class__ missing");
       Value args[3] = {v_ptrv(pyl_str_c(*e.vm_, name)),
                        v_ptrv(pyl_new_tuple(*e.vm_, nullptr, 0)),
                        v_ptrv(pyl_new_dict(*e.vm_))};
-      // L3 水位式：tuple/dict 到 pyl_call 压参入栈前仅存 C 局部（OOM 构造窗）
-      uint32_t pf = gc_pin_frame(*e.vm_);
+      // 实参到 pyl_call 入口复制入栈之间只有分配——不是 GC 点，无需挂根（2026-11-25 起）
       cls_ = pyl_call(*e.vm_, cc, args, 3);
-      gc_unpin_frame(*e.vm_, pf);
       cls_dict_ = ((Type*)v_ptr(cls_))->dict;
       // 注册进 builtins：脚本按全局名可见（嵌入早期无模块全局可挂）
-      dict_set(*e.vm_, e.vm_->builtins, v_ptrv(pyl_str_c(*e.vm_, name)), cls_);
+      dict_set_str(*e.vm_, e.vm_->builtins, pyl_str_c(*e.vm_, name), cls_);
     }
     Type* type() const { return (Type*)v_ptr(cls_); }
 
@@ -644,7 +643,7 @@ class Engine {
         eng->own_obj<T>(obj);
         Instance* in = (Instance*)v_ptr(vm.co->stack[ab]);  // self（__init__ 首参）
         if (!in->attrs) in->attrs = pyl_new_dict(vm);
-        dict_set(vm, in->attrs, v_ptrv(pyl_str_c(vm, "__ptr")),
+        dict_set_str(vm, in->attrs, pyl_str_c(vm, "__ptr"),
                  pyl_int(vm, (int64_t)(uintptr_t)obj));
         return VAL_NONE;
       };
@@ -672,15 +671,20 @@ class Engine {
       // property 语义：fget native（调用约定：pyl_call(fget, [obj])，thunk 内 self_ptr 读 stack[ab]）
       auto* box = member_box(field);
       eng_.keep_member_box(box);
-      Rooted<Native*> n(*eng_.vm_, (Native*)gc_alloc(*eng_.vm_, T_NATIVE, sizeof(Native)));
-      n->name = pyl_str_c(*eng_.vm_, fname);  // L3：后续分配点构造窗挂根
+      // 到入 cls_dict_ 之间只有分配（驻留/dict_set_str）——不是 GC 点，无需挂根（2026-11-25 起）；
+      // 字段先清（gc_alloc 不清零）
+      Native* n = (Native*)gc_alloc(*eng_.vm_, T_NATIVE, sizeof(Native));
+      n->name = nullptr;
+      n->fn = nullptr;
+      n->user = nullptr;
+      n->name = pyl_str_c(*eng_.vm_, fname);
       n->fn = FieldThunk<T, F>::call;
       n->user = box;
-      Rooted<Wrapper*> w(*eng_.vm_, (Wrapper*)gc_alloc(*eng_.vm_, T_WRAPPER, sizeof(Wrapper)));
+      Wrapper* w = (Wrapper*)gc_alloc(*eng_.vm_, T_WRAPPER, sizeof(Wrapper));
       w->kind = W_PROPERTY;
       w->a = v_ptrv(n);   // fget
       w->b = VAL_NONE;    // 无 setter
-      dict_set(*eng_.vm_, cls_dict_, v_ptrv(pyl_str_c(*eng_.vm_, fname)), v_ptrv(w));
+      dict_set_str(*eng_.vm_, cls_dict_, pyl_str_c(*eng_.vm_, fname), v_ptrv(w));
       return *this;
     }
 
@@ -702,20 +706,22 @@ class Engine {
   // 对象生存期 = hold..release（或 Engine 析构随 VM 销毁）
   Dict* roots() {
     if (!roots_) {
-      Rooted<Module*> m(*vm_, (Module*)gc_alloc(*vm_, T_MODULE, sizeof(Module)));
-      m->name = pyl_str_c(*vm_, "__embed_roots__");  // L3：懒建期分配点构造窗挂根
+      // 懒建期只有分配——不是 GC 点，无需挂根（2026-11-25 起）；字段先清（gc_alloc 不清零）
+      Module* m = (Module*)gc_alloc(*vm_, T_MODULE, sizeof(Module));
+      m->name = nullptr;
+      m->globals = nullptr;
+      m->name = pyl_str_c(*vm_, "__embed_roots__");
       m->globals = pyl_new_dict(*vm_);
-      dict_set(*vm_, m->globals, v_ptrv(m->name), v_ptrv(m->name));
+      dict_set_str(*vm_, m->globals, m->name, v_ptrv(m->name));
       roots_ = m->globals;
-      dict_set(*vm_, vm_->modules, v_ptrv(m->name), v_ptrv(m));
+      dict_set_str(*vm_, vm_->modules, m->name, v_ptrv(m));
     }
     return roots_;
   }
   int64_t hold(Value v) {
-    uint32_t pin = gc_pin(*vm_, v);  // roots() 懒建与 dict_set 均有分配点——入表前挂临时根
+    // roots() 懒建与整数键的 dict_set 都只有分配——入表前无需临时根（2026-11-25 起）
     int64_t h = roots_next_++;
     dict_set(*vm_, roots(), pyl_int(*vm_, h), v);
-    gc_unpin(*vm_, pin);
     return h;
   }
   bool release(int64_t h) { return dict_del(*vm_, roots(), pyl_int(*vm_, h)); }
@@ -731,11 +737,15 @@ class Engine {
     objects_.push_back(std::shared_ptr<void>(p, [](void* q) { delete (T*)q; }));
   }
   void reg_on(Dict* d, const char* name, NativeFn fn, void* user) {
-    Rooted<Native*> n(*vm_, (Native*)gc_alloc(*vm_, T_NATIVE, sizeof(Native)));
-    n->name = pyl_str_c(*vm_, name);  // L3：pyl_str_c 分配点构造窗挂根
+    // 到入 d 之间只有分配——不是 GC 点，无需挂根（2026-11-25 起）；字段先清（gc_alloc 不清零）
+    Native* n = (Native*)gc_alloc(*vm_, T_NATIVE, sizeof(Native));
+    n->name = nullptr;
+    n->fn = nullptr;
+    n->user = nullptr;
+    n->name = pyl_str_c(*vm_, name);
     n->fn = fn;
     n->user = user;
-    dict_set(*vm_, d, v_ptrv(n->name), v_ptrv(n));
+    dict_set_str(*vm_, d, n->name, v_ptrv(n));
   }
   // 成员盒（平凡析构）登记：Engine 析构统一 operator delete
   void keep_member_box(void* p) { keep_raw_.push_back(p); }
@@ -795,12 +805,12 @@ class Engine {
   // 解析：pyl_str_c 有分配点，不可置于未挂根的协程值之后。
   Value asyncio_run_fn() {
     Value m;
-    if (!dict_get(*vm_, vm_->modules, v_ptrv(pyl_str_c(*vm_, "asyncio")), &m) ||
+    if (!dict_get_str(*vm_, vm_->modules, pyl_str_c(*vm_, "asyncio"), &m) ||
         !(v_is_ptr(m) && v_ptr(m)->tt == T_MODULE))
       return VAL_NONE;
     Value fn;
-    if (!dict_get(*vm_, ((Module*)v_ptr(m))->globals,
-                  v_ptrv(pyl_str_c(*vm_, "run")), &fn))
+    if (!dict_get_str(*vm_, ((Module*)v_ptr(m))->globals,
+                  pyl_str_c(*vm_, "run"), &fn))
       return VAL_NONE;
     return fn;
   }

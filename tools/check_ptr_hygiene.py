@@ -117,8 +117,9 @@ def check_file(path):
 
     for a, b in spans:
         body = [(i, lines[i]) for i in range(a, b + 1)]
-        # 行级块深表（函数体开行记 1）
-        depth_before = {}
+        # 行级块深表（函数体开行记 1）。首行自身记 0：单行函数体（如 `~T() { free(p); }`）
+        # 的释放语句就落在首行，缺这一项即 KeyError（2026-11-25 实锤）
+        depth_before = {a: 0}
         cur = 1
         for k in range(a + 1, b + 1):
             c = strip_code(lines[k])

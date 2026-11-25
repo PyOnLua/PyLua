@@ -176,8 +176,12 @@ struct Int64     { GCObject h; int64_t v; };
 struct BigInt    { GCObject h; uint32_t len; uint8_t neg; uint32_t limbs[]; };
 struct List      { GCObject h; Value* items; uint32_t size; uint32_t cap; };
 struct Entry     { Value k; Value v; };
+// generic（2026-11-25）：1=条目块在 ecap 个条目之后再接 ecap 个 uint64 的哈希备注区（与
+// 条目按下标平行），记"备注键"入表时算好的哈希。只有含备注键（见 object.cpp key_needs_memo）
+// 的字典才转成这个布局，普通字典零开销；占 version 之后的尾部填充，sizeof(Dict) 不变
 struct Dict      { GCObject h; Entry* entries; uint32_t ecap; uint32_t esize; uint32_t elive;
-                   uint32_t* index; uint32_t icap; uint32_t dead; uint64_t gen; uint32_t version; };
+                   uint32_t* index; uint32_t icap; uint32_t dead; uint64_t gen; uint32_t version;
+                   uint8_t generic; };
 // version：内容版本（set/del ++），内联缓存失效依据
 struct Tuple     { GCObject h; uint32_t len; uint32_t hash; uint8_t hash_ok; Value items[]; };
 struct Range     { GCObject h; int64_t start, stop, step; };
@@ -417,9 +421,15 @@ struct GC {
   //（CPython gc.disable / Lua collectgarbage("stop") 同口径）。🔴 占 poison 之后的对齐
   // 填充：GC 嵌于 VM 头部，结构体增量会整体后移 VM 的全部热点字段。uint8 足够（嵌套层数）
   uint8_t user_pause;
+  // GC 内部数组扩容失败的降级标志（2026-11-25，mid-GC 不抛不 abort）——同占 user_pause
+  // 之后的对齐填充：bit0=灰栈溢出（有"灰色但不在栈上"的残留，propagate 排空后扫堆
+  // 补标）；bit1=记忆集登记失败（下一次 minor 改做全量标记）
+  uint8_t arr_flags;
+  uint8_t alloc_fail_hard;       // PYLUA_ALLOC_FAIL_HARD 故障注入：置位后 default_alloc 的一切
+                                 // 分配恒返 NULL（FAIL_NTH 命中后转持续失败；0=一次性）
   long alloc_fail_nth;           // PYLUA_ALLOC_FAIL_NTH 故障注入（2026-11-23 per-VM 化）：
                                  // -1=关 >=1=剩余次数，本 VM 第 N 次分配返 NULL 一次后关
-                                 // 闭（emergency GC 自愈路径钩子）；vm_create 读环境初始
+                                 // 闭（OOM/补回收路径的钩子）；vm_create 读环境初始
                                  // 化——每 VM 独立计数，消旧进程级 static 多 VM 交错
   // v0.12 P1：协程根链（免每轮全堆捞 T_COROUTINE——数组 realloc 托管；
   // pyl_new_coroutine 挂、sweep 释放摘、resume 去龄保扫）
@@ -570,8 +580,6 @@ void  gc_full(VM& vm);                         // 完整 STW 回收
 void  gc_minor(VM& vm);
 void  gc_free_payload(VM& vm, GCObject* o);    // 释放子结构
 void  gc_free_all(VM& vm);                     // 全清（vm_destroy；内联第三循环已并入）
-void* gc_realloc_fatal(void* p, size_t nsize, const char* what);  // GC 内部数组检查型
-                                                // 扩容（失败打印+abort；string.cpp 复用）
 // weakref（v0.12）：清除/回调 drain——gc.cpp 内部供 gc_minor/major_atomic/gc_check/gc_full
 void  gc_clear_weakrefs(VM& vm, bool minor);   // propagate 后 sweep 前：死 referent 清空+复活
 void  gc_drain_weak_callbacks(VM& vm);         // gc_check/gc_full 入口：cb(referent)（freeze 守卫）
@@ -723,11 +731,20 @@ int32_t dict_find_index(VM& vm, Dict* d, Value k);  // entries 下标；-1 未�
 void    dict_set(VM& vm, Dict* d, Value k, Value v);   // 覆盖或插入（保序）
 bool    dict_del(VM& vm, Dict* d, Value k);
 Value   dict_or_none(VM& vm, Dict* d, Value k);
+// 字符串键专用变体（2026-11-25）：键恒为 Str*，整函数不跑用户代码——不调 pyl_hash/pyl_eq
+//（条目键只认 str 与 u32str 的文本等价，实例键的 __eq__ 不参与；脚本层 d["x"] 仍走通用
+// 函数，语义不变），rehash 按哈希备注重建。native 里键恒为字符串的字典操作一律用它们
+bool     dict_get_str(VM& vm, Dict* d, Str* k, Value* out);
+void     dict_set_str(VM& vm, Dict* d, Str* k, Value v);
+bool     dict_del_str(VM& vm, Dict* d, Str* k);
+int32_t  dict_find_index_str(VM& vm, Dict* d, Str* k);
 Range*  pyl_new_range(VM& vm, int64_t a, int64_t b, int64_t step);
 Slice*  pyl_new_slice(VM& vm, uint8_t flags, int64_t lo, int64_t hi, int64_t st);
 Set*    pyl_new_set(VM& vm, bool frozen);
 bool    set_add(VM& vm, Set* s, Value v);      // 已存在返回 false
 bool    set_has(VM& vm, Set* s, Value v);
+bool    set_has_str(VM& vm, Set* s, Str* k);   // 字符串元素专用变体（同 dict_*_str 契约）
+bool    set_add_str(VM& vm, Set* s, Str* k);   // 已存在返回 false
 File*   pyl_new_file(VM& vm, FILE* fp, bool writable, bool binary = false,
                     Str* enc = nullptr, Str* errs = nullptr,
                     Str* name = nullptr, Str* mode_s = nullptr);  // v0.12：name/mode 属性（GC 引用，trav 挂根）
@@ -824,6 +841,10 @@ PrimKind pyl_prim_kind(VM& vm, Value v);
 Value    type_find_attr(VM& vm, Type* t, Str* name);   // mro 顺序类属性查找，未命中 VAL_UNDEF
 int      pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw);  // IC 消费：1=方法 2=值 3=慢路径（自身不重入）
 int      pyl_pcall(VM& vm, Value f, Value* args, uint32_t nargs, Value* out);  // 0 ok / 1 err(out=exc)
+// 原生保护调用（2026-11-25）：pyl_pcall 同款落点下运行 fn(vm, ud)——fn 内抛错（分配
+// 失败/脚本异常上抛）被本层接住，*out=异常值、返回 1；走完返回 0。用于"没有脚本可调
+// 对象、但整段都可能抛"的原生序列（threads worker 子 VM 引导）
+int      pyl_pcall_native(VM& vm, void (*fn)(VM&, void*), void* ud, Value* out);
 bool     exc_is(VM& vm, Value exc, ExcKind kind);       // 异常实例是否属于该内建类别
 bool     pyl_contains(VM& vm, Value item, Value container);  // item in container
 bool     pyl_contains(VM& vm, Value item, Value container, uint32_t dst);  // B 轨
@@ -1032,15 +1053,15 @@ int pyl_run_suite(VM& vm, const char* dir, bool stress);
 // 安全点 GC 会回收它（GC stress 必现，常规阈值下偶发）。
 // 约定：把对象挂到 stack_top 顶端槽位（嵌套调用自 top 起帧，互不冲突），
 // 用毕 unpin。异常 longjmp 穿越 pin 区时槽位残留仅致一帧多保留，自愈。
-// 判据（2026-11-23 显性化，此前隐性）：跨任何可重入调用点（pyl_call/pyl_pcall/
-// 生成器 resume/pyl_eq/pyl_cmp/pyl_strvalue/pyl_hash/dict_set 等可执行脚本钩子
+// 判据（2026-11-25 收敛为一句话）：**GC 只在安全点发生**（2026-11-24 移除 emergency
+// 回收，用户裁定）——分配点不是 GC 点。跨"会跑用户代码的调用"（pyl_call/pyl_pcall/
+// 生成器 resume，以及 pyl_eq/pyl_cmp/pyl_strvalue/pyl_hash/dict_set 等可执行脚本钩子
 // 的入口）仍持有的 Value/子对象指针 → 一律 pin（canonical 形态=构造窗三 pin 族：
-// 目标容器/fresh 迭代器/当前元素各一槽，逐迭代刷新）。
-// 🔴 2026-11-24 起分配点不再是 GC 点（移除 emergency GC，用户裁定）：不变式为
-// "GC 只在安全点发生"——纯分配序列（构造→list_push/dict_set 扩容→再构造）之间
-// 不会有回收，仅为此设的 pin 已无必要。存量分配窗 pin 保留为安全冗余（注释里的
-// "emergency 窗/OOM 构造窗"是它们当初的理由），清理另开一轮；新代码只跨重入点
-// pin。是否可能重入由 tools/reentry_map.py 按调用图判定（闭包=可达脚本执行入口）。
+// 目标容器/fresh 迭代器/当前元素各一槽，逐迭代刷新）。纯分配序列（构造→list_push/
+// dict_set 扩容→再构造）之间不会有回收，仅为此设的 pin 是冗余的——存量 200 余处已于
+// 2026-11-25 清理；tools/reentry_map.py --pins 出报告，trav_check R14 执法。
+// 是否可能重入由 tools/reentry_map.py 按调用图判定（闭包=可达脚本执行入口）；
+// 键恒为字符串的字典操作一律用 dict_*_str 变体（整函数不重入）。
 void stack_ensure(VM& vm, Coroutine* co, uint32_t need);
 void stack_shrink_memory(VM& vm, Coroutine* co);
 // P1-2：活动 StrBuf 登记/摘除/longjmp 出口清理（vm.cpp 实现；owner=登记时

@@ -1,0 +1,6 @@
+# threads 测试辅助模块（330 的子 VM 在独立线程中重新 import 本模块；无输出）：
+# 请求超出进程地址空间的分配——子 VM 内必然抛预置 MemoryError 单例，用于 worker 的
+# OOM 上报路径（2026-11-25）。约定同 236_thmod：子线程不 print
+
+def big(n):
+    return [0] * n

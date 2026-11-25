@@ -17,20 +17,22 @@
 // 【ABI 承诺】pyl_ApiV1 布局与函数语义自 v1 起冻结：新能力只能表尾追加函数指针
 // 或经 struct_size 探测——已有槽位与语义永不变更。
 //
-// 【GC 安全契约（重要）】pyl_value 是 NaN-box 的 64 位不透明句柄。GC 只可能在
-// api 调用内部触发（分配/执行脚本的安全点都在宿主实现里；两次 api 调用之间绝不
-// 发生 GC）。由此两条规则：
-//   (a) 分配性/执行脚本性的 api 函数内部自动 pin 全部 pyl_value 参数——单个
-//       api 调用内不丢参数（宿主承诺）；
-//   (b) 插件 C 局部跨多次此类 api 调用持有的 Value，必须显式 api->pin/unpin
-//       （api 无法保护不是自己参数的值）。经典反例（UAF）：
-//         pyl_value l = api->new_list(vm);          // l 只在 C 局部
-//         pyl_value s = api->new_str(vm, "hi", 2);  // ← 若此处 GC：l 无根被回收
-//         api->list_push(vm, l, s);                 // l 悬挂
+// 【GC 安全契约（重要）】pyl_value 是 NaN-box 的 64 位不透明句柄，放在 C 局部变量
+// 里时 GC 根扫描看不见。GC 只可能在 api 调用内部触发，而且只有会跑脚本的 api 才到
+// 得了安全点；纯分配的 api（new_*、list_push、module_set、as_*……）不触发回收
+//（2026-11-24 起分配点不是 GC 点）。两次 api 调用之间绝不发生 GC。由此两条规则：
+//   (a) 会跑脚本的 api（pcall、getattr/setattr、getitem/setitem、len/truth 的实例
+//       分支、dict_set 的实例键）在执行脚本之前把全部 pyl_value 参数送进协程栈或
+//       显式 pin——单个 api 调用内不丢参数（宿主承诺）；
+//   (b) 插件 C 局部跨"会跑脚本的 api 调用"持有的值，必须显式 api->pin/unpin（api
+//       无法保护不是自己参数的值）。经典反例（UAF）：
+//         pyl_value l = api->new_list(vm);                 // l 只在 C 局部
+//         pyl_value x = api->getitem(vm, obj, k, &err);   // ← obj[k] 可跑脚本的 __getitem__
+//         api->list_push(vm, l, x);                       // l 悬挂
 //       正确写法：h = api->pin(vm, l); ... api->unpin(vm, h);
 //   豁免口诀：arg() 实参区在协程栈上有根（整个调用期间恒有效）；创建后立刻作为
-//   下一个 api 参数的值零间隙免 pin（规则 a 接管）；无分配函数（new_int/
-//   new_float/typeof/as_int/str_data...）体内无安全点。
+//   下一个 api 参数的值零间隙免 pin（规则 a 接管）；纯分配 api 与无分配函数
+//   （new_int/new_float/typeof/as_int/str_data...）体内无安全点——其间的 C 局部值不丢。
 //   漏 unpin 仅多保留一帧（保守安全，自愈）；漏 pin 才是致命方向。
 //
 // 【其它契约】
@@ -129,7 +131,7 @@ struct pyl_ApiV1 {
                                                  //（名从 lua_type；避免 GNU C 的 typeof 关键字）
   int (*truth)(pyl_vm*, pyl_value, int* err);    // Python 真值（None/False/0/空容器假；
                                                  // instance __bool__ 保护式，err=1 返回 0）
-  // —— 构造（new_int/new_float 无分配；其余可分配——参数自动 pin 规则 a）——
+  // —— 构造（new_int/new_float 无分配；其余只分配、不跑脚本——2026-11-24 起分配不触发回收）——
   pyl_value (*new_int)(pyl_vm*, int64_t);        // 超 int48 域自动升 bigint
   pyl_value (*new_float)(double);
   pyl_value (*new_str)(pyl_vm*, const char*, size_t);   // UTF-8 字节（拷贝）
@@ -141,7 +143,8 @@ struct pyl_ApiV1 {
   pyl_value (*new_function)(pyl_vm*, pyl_cfun_t, void* user);  // 包成脚本可调用
   pyl_value (*new_object)(pyl_vm*, const pyl_obj_hooks*, void* self);  // T_PLUGIN 对象
 
-  // —— 写侧（成功返回 0；类型违约直接抛错。参数自动 pin 规则 a）——
+  // —— 写侧（成功返回 0；类型违约直接抛错。list_push/module_set 不跑脚本；dict_set 的
+  //    实例键可跑脚本——参数由实现钉住，规则 a）——
   int (*list_push)(pyl_vm*, pyl_value, pyl_value);       // list 尾插
   int (*dict_set)(pyl_vm*, pyl_value, pyl_value, pyl_value);
   int (*module_set)(pyl_vm*, pyl_value, const char*, pyl_value);  // 模块导出
@@ -166,7 +169,7 @@ struct pyl_ApiV1 {
   void (*raise)(pyl_vm*, const char* fmt, ...) PYL_API_NORETURN;  // 主动抛 RuntimeError
                                                   //（printf 风格；调用点须可放弃）
 
-  // —— 生命周期（规则 b：跨分配性 api 调用持值时的显式临时根）——
+  // —— 生命周期（规则 b：跨"会跑脚本的 api 调用"持值时的显式临时根）——
   int  (*pin)(pyl_vm*, pyl_value);    // → 句柄
   void (*unpin)(pyl_vm*, int handle);
 

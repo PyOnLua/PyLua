@@ -270,16 +270,10 @@ Value u32str_ctor(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
         pyl_error(vm, EXC_TYPE, "u32str() errors must be str");
       errs = (Str*)v_ptr(vr);
     }
-    // 操作数跨 codec 解码重入窗挂根（宿主 fresh 值直调面）；解码产物 fresh 无根——
-    // 跨转码点分配窗（pyl_u32str_from_str 读它期间 gc_alloc 可 emergency）
-    PinGuard pa(vm, a0);
-    uint32_t pve = gc_pin(vm, ve);
-    uint32_t per = errs ? gc_pin(vm, v_ptrv(errs)) : 0;
+    // codec 解码与 u32str 转码都不跑用户代码——操作数与解码产物到转码完成之间没有 GC
+    // 点，无需 pin（2026-11-25 起）
     Str* s = pyl_codec_decode(vm, v_bl_data(a0), v_bl_len(a0), (Str*)v_ptr(ve), errs);
-    PinGuard ps(vm, v_ptrv(s));
     U32Str* u = pyl_u32str_from_str(vm, s);
-    if (per) gc_unpin(vm, per);
-    gc_unpin(vm, pve);
     return v_ptrv(u);
   }
   if (v_is_ptr(a0) && v_ptr(a0)->tt == T_STR)
@@ -288,7 +282,6 @@ Value u32str_ctor(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   // 产物可为 fresh 无根 Str（repr 路径）——跨转码点分配窗
   PinGuard pa(vm, a0);
   Str* s = pyl_strvalue(vm, a0);
-  PinGuard ps(vm, v_ptrv(s));
   return v_ptrv(pyl_u32str_from_str(vm, s));
 }
 

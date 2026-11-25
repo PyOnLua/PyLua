@@ -697,9 +697,7 @@ void pyl_aio_poll_take(VM& vm, int timeout_ms, List* out) {  // notneedpin
                    : v_ptrv(pyl_new_bytes(vm, e.payload.data(),
                                           (uint32_t)e.payload.size()));
     Value items[3] = {pyl_int(vm, e.token), pyl_int(vm, e.status), pv};
-    uint32_t p1 = gc_pin(vm, items[2]);  // 提前钉（2026-11-23）：pyl_int 理论分配窗也覆盖
     list_push(vm, out, v_ptrv(pyl_new_tuple(vm, items, 3)));
-    gc_unpin(vm, p1);
     st.events.pop_front();
   }
 }
@@ -756,7 +754,7 @@ void pyl_aio_destroy(VM& vm) {  // notneedpin
 // 客户端的低门槛形态）。WSAStartup 为进程级引用计数（Win 内建），独立一次性
 // ensure（不依赖任何 VM 的 aio 底座初始化；magic static 线程安全）。fd 口径同
 // async 族：int；INVALID_SOCKET→int 截断后为 -1（负值即失败哨兵）
-static bool net_ensure_init() {
+static bool net_ensure_init() {  // notneedpin
   static bool ok = [] {
 #if defined(_WIN32)
     WSADATA wd;
@@ -767,7 +765,7 @@ static bool net_ensure_init() {
   }();
   return ok;
 }
-static void net_close_fd(int fd) {
+static void net_close_fd(int fd) {  // notneedpin
 #ifdef _WIN32
   closesocket((SOCKET)fd);
 #else
@@ -779,7 +777,7 @@ static void net_close_fd(int fd) {
 #else
 #define NET_SOCK(x) (x)
 #endif
-static int blocking_sock() {
+static int blocking_sock() {  // notneedpin
   if (!net_ensure_init()) return -1;
 #ifdef _WIN32
   SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
@@ -789,7 +787,7 @@ static int blocking_sock() {
 #endif
 }
 // host:port → sockaddr_in。host 空串 = INADDR_ANY（bind 语义；connect 调用方不传空）
-static bool net_resolve(const char* host, int port, struct sockaddr_in* sa) {
+static bool net_resolve(const char* host, int port, struct sockaddr_in* sa) {  // notneedpin
   memset(sa, 0, sizeof(*sa));
   sa->sin_family = AF_INET;
   sa->sin_port = htons((u_short)port);

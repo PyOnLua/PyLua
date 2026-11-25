@@ -135,7 +135,7 @@ BigInt* umul_base(VM& vm, const BigInt* a, const BigInt* b) {  // O(n²) 教科�
 }
 
 // x[lo..hi) 肢切片 → 新 BigInt（trim 规范；len 0 即零）
-static BigInt* limb_slice(VM& vm, const BigInt* x, uint32_t lo, uint32_t hi) {
+static BigInt* limb_slice(VM& vm, const BigInt* x, uint32_t lo, uint32_t hi) {  // notneedpin
   if (lo >= hi) return bi_alloc(vm, 0, false);
   BigInt* r = bi_alloc(vm, hi - lo, false);
   memcpy(r->limbs, x->limbs + lo, (size_t)(hi - lo) * sizeof(uint32_t));
@@ -144,7 +144,7 @@ static BigInt* limb_slice(VM& vm, const BigInt* x, uint32_t lo, uint32_t hi) {
 }
 // r[off..] += x（进位传播；调用方保证 off+x->len < r->len 且留余量——
 // 逐段累加的总和恒 < B^r->len，进位链数学上不越界）
-static void add_into(BigInt* r, uint32_t off, const BigInt* x) {
+static void add_into(BigInt* r, uint32_t off, const BigInt* x) {  // notneedpin
   uint32_t carry = 0, i = 0;
   for (; i < x->len; i++) {
     uint32_t s = r->limbs[off + i] + x->limbs[i] + carry;
@@ -160,7 +160,7 @@ static void add_into(BigInt* r, uint32_t off, const BigInt* x) {
 
 // Karatsuba：z = z2·B²ᵐ + (z1−z2−z0)·Bᵐ + z0，三递归半乘。
 // z1−z0−z2 = al·bh + ah·bl ≥ 0（数学恒非负 → 两次无符号 usub 安全，无有符号中间量）
-static BigInt* umul_kara(VM& vm, const BigInt* a, const BigInt* b) {
+static BigInt* umul_kara(VM& vm, const BigInt* a, const BigInt* b) {  // notneedpin
   if (a->len < KARA_CUT || b->len < KARA_CUT) return umul_base(vm, a, b);
   uint32_t m = (a->len > b->len ? a->len : b->len) / 2;
   BigInt* al = limb_slice(vm, a, 0, m < a->len ? m : a->len);
@@ -215,7 +215,7 @@ void udivmod(VM& vm, const BigInt* a, const BigInt* b, BigInt** q_out, BigInt** 
 //   u_mid = r_hi·B^h + u_lo < 2v·B^h ⇒ q_lo ≤ 2B^h−1（h+1 肢内）。
 // 递归：u_hi/u_mid 规模 ~m/2；乘减走 Karatsuba umul。base：m ≤ 2n 一次 Knuth D。
 // 递归中间量均为裸局部（原整树 freeze 入口包裹——2026-11-24 删除，分配点不再是 GC 点）。
-static void dc_divmod_rec(VM& vm, const BigInt* a, const BigInt* b, BigInt** q_out, BigInt** r_out) {
+static void dc_divmod_rec(VM& vm, const BigInt* a, const BigInt* b, BigInt** q_out, BigInt** r_out) {  // notneedpin
   uint32_t m = a->len, n = b->len;
   if (m <= 2 * n) {  // base：一次 Knuth D（udivmod 内部自规范化）
     udivmod(vm, a, b, q_out, r_out);
@@ -244,7 +244,7 @@ static void dc_divmod_rec(VM& vm, const BigInt* a, const BigInt* b, BigInt** q_o
   *r_out = r_lo;
 }
 
-static void dc_divmod(VM& vm, const BigInt* a, const BigInt* b, BigInt** q_out, BigInt** r_out) {
+static void dc_divmod(VM& vm, const BigInt* a, const BigInt* b, BigInt** q_out, BigInt** r_out) {  // notneedpin
   dc_divmod_rec(vm, a, b, q_out, r_out);
 }
 

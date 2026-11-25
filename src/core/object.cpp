@@ -5,6 +5,7 @@
 
 namespace pyl {
 
+// notneedpin
 static uint64_t mix64(uint64_t x) {  // splitmix64 finalizer
   x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ull;
   x ^= x >> 27; x *= 0x94D049BB133111EBull;
@@ -41,14 +42,14 @@ double v_as_double(VM& vm, Value v) {  // notneedpin
   if (v_is_bigint(v)) return bi_to_double(vm, (BigInt*)v_ptr(v));  // 超界抛 OverflowError
   return 0.0;
 }
-static bool v_is_num(Value v) {
+static bool v_is_num(Value v) {  // notneedpin
   if (v_is_double(v) || v_is_int(v) || v == VAL_TRUE || v == VAL_FALSE) return true;
   if (!v_is_ptr(v)) return false;
   return v_ptr(v)->tt == T_INT64 || v_ptr(v)->tt == T_BIGINT;
 }
 
 // ---------------- UTF-8 ----------------
-static uint32_t utf8_decode(const char* p, const char* end, uint32_t* adv) {
+static uint32_t utf8_decode(const char* p, const char* end, uint32_t* adv) {  // notneedpin
   unsigned char c = (unsigned char)*p;
   if (c < 0x80) { *adv = 1; return c; }
   uint32_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
@@ -62,7 +63,7 @@ static uint32_t utf8_decode(const char* p, const char* end, uint32_t* adv) {
   *adv = need;
   return cp;
 }
-static uint32_t utf8_encode(char* buf, uint32_t cp) {
+static uint32_t utf8_encode(char* buf, uint32_t cp) {  // notneedpin
   if (cp < 0x80) { buf[0] = (char)cp; return 1; }
   if (cp < 0x800) {
     buf[0] = (char)(0xC0 | (cp >> 6)); buf[1] = (char)(0x80 | (cp & 0x3F)); return 2;
@@ -75,7 +76,7 @@ static uint32_t utf8_encode(char* buf, uint32_t cp) {
   buf[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); buf[3] = (char)(0x80 | (cp & 0x3F));
   return 4;
 }
-static uint32_t str_cplen(Str* s) {
+static uint32_t str_cplen(Str* s) {  // notneedpin
   // ASCII 快路径：无高位字节时字节数即码点数（常见热点）
   uint32_t n = s->len;
   const char* p = s->data;
@@ -103,19 +104,10 @@ List* pyl_new_list(VM& vm) {  // notneedpin
   return l;
 }
 void list_push(VM& vm, List* l, Value v) {  // notneedpin
-  if (l->size == l->cap) {
-    // 扩容冷路径连容器自身钉（2026-11-23 NTH 收口轮）：l 可能为仅 C 局部持有的
-    // fresh list（构造窗首推），pyl_realloc_checked 的 emergency 扫走 l 后
-    // `l->cap=`/`l->items[..]=v` 写尸（dict_set 首插同族）。
-    // 值操作数同钉（2026-11-23 本轮）：参数位 fresh 值（split/findall 族切片）
-    // 在 realloc emergency 窗内同样无根——对齐 dict_set 双操作数口径
-    uint32_t pl = gc_pin(vm, v_ptrv(l));
-    uint32_t pv = v_is_ptr(v) ? gc_pin(vm, v) : 0;
+  if (l->size == l->cap) {  // 扩容冷路径：只有分配，不是 GC 点——l/v 无需 pin（2026-11-25）
     uint32_t nc = l->cap ? l->cap * 2 : 8;
     l->items = (Value*)pyl_realloc_checked(vm, l->items, l->cap * sizeof(Value), nc * sizeof(Value));
     l->cap = nc;
-    if (pv) gc_unpin(vm, pv);
-    gc_unpin(vm, pl);
   }
   l->items[l->size++] = v;
   gc_barrier(vm, (GCObject*)l, v);
@@ -132,6 +124,7 @@ Dict* pyl_new_dict(VM& vm) {  // notneedpin
   d->ecap = d->esize = d->elive = d->icap = d->dead = 0;
   d->gen = 0;
   d->version = 0;  // 未初始化读修复（2026-11-23）：gc_alloc 不清零，此前漏初始化
+  d->generic = 0;  // 同上：条目块无哈希备注区（首个备注键入表时才转布局）
   return d;
 }
 Range* pyl_new_range(VM& vm, int64_t a, int64_t b, int64_t step) {  // notneedpin
@@ -140,7 +133,7 @@ Range* pyl_new_range(VM& vm, int64_t a, int64_t b, int64_t step) {  // notneedpi
   r->start = a; r->stop = b; r->step = step;
   return r;
 }
-static uint64_t range_count(Range* r) {
+static uint64_t range_count(Range* r) {  // notneedpin
   if (r->step > 0) return r->stop > r->start ? (uint64_t)((r->stop - r->start + r->step - 1) / r->step) : 0;
   return r->start > r->stop ? (uint64_t)((r->start - r->stop - r->step - 1) / -r->step) : 0;
 }
@@ -154,14 +147,11 @@ Slice* pyl_new_slice(VM& vm, uint8_t flags, int64_t lo, int64_t hi, int64_t st) 
 // 条目复用 Dict 键空间（值恒 None）：保插入序、迭代失效语义与 dict 一致
 Set* pyl_new_set(VM& vm, bool frozen) {  // notneedpin
   Set* s = (Set*)gc_alloc(vm, T_SET, sizeof(Set));
-  // 构造窗修复（2026-11-23）：原实现 s->items 未清零即调 pyl_new_dict——
-  // 内层分配的 emergency GC 既可收未挂根 s，又会遍历到 items 的垃圾负载
-  // （trav 走野指针）。先清字段（gc_trav_set 已判空化）+ 钉住跨内层分配。
+  // 先清 items（2026-11-23）：原实现未清零即调 pyl_new_dict——gc_alloc 不清零，
+  // 任何一次回收扫到半建对象都会遍历到 items 的垃圾负载（trav 已判空化，双保险）
   s->items = nullptr;
   s->frozen = frozen ? 1 : 0;
-  uint32_t pin = gc_pin(vm, v_ptrv(s));
   s->items = pyl_new_dict(vm);
-  gc_unpin(vm, pin);
   return s;
 }
 bool set_add(VM& vm, Set* s, Value v) {
@@ -232,6 +222,7 @@ Str* file_readline(VM& vm, File* f) {  // notneedpin
 // 按模式产 str|bytes 的统一读行（'b' 模式 → bytes；EOF → VAL_UNDEF）
 // v0.11 非 UTF-8 文本：按字节行界读后解码——GBK/Big5/SJIS/GB18030 的多字节 trail/
 // 四字节域均不含 0x0A，字节行切分安全；utf-16/32 的 0x0A 可作宽字符内字节，不支持行读
+// notneedpin
 static bool enc_utf_xm(Str* e) {  // utf-16/utf-32 家族（归一小写比对）
   if (!e) return false;
   char buf[8];
@@ -303,12 +294,10 @@ Bytes* pyl_bytes_concat(VM& vm, const void* a, uint32_t an,  // notneedpin
 
 void bytearray_reserve(VM& vm, ByteArray* b, uint32_t need) {  // notneedpin
   if (need <= b->cap) return;
-  uint32_t pb = gc_pin(vm, v_ptrv(b));  // 扩容冷路径连容器自身钉（2026-11-23，list_push 同族）
   uint32_t nc = b->cap ? b->cap : 8;
   while (nc < need) nc *= 2;
   b->data = (uint8_t*)pyl_realloc_checked(vm, b->data, b->cap, nc);
   b->cap = nc;
-  gc_unpin(vm, pb);
 }
 
 void bytearray_push(VM& vm, ByteArray* b, uint8_t c) {  // notneedpin
@@ -329,12 +318,12 @@ ByteArray* pyl_new_bytearray(VM& vm, const void* p, uint32_t n) {  // notneedpin
 }
 
 // 内容访问统一走 pyl.h 的 v_bl_data/v_bl_len
-static bool bytes_content_eq(Value a, Value b) {
+static bool bytes_content_eq(Value a, Value b) {  // notneedpin
   uint32_t an = v_bl_len(a), bn = v_bl_len(b);
   if (an != bn) return false;
   return an == 0 || memcmp(v_bl_data(a), v_bl_data(b), an) == 0;
 }
-static int bytes_content_cmp(Value a, Value b) {
+static int bytes_content_cmp(Value a, Value b) {  // notneedpin
   uint32_t an = v_bl_len(a), bn = v_bl_len(b);
   uint32_t mn = an < bn ? an : bn;
   int c = mn ? memcmp(v_bl_data(a), v_bl_data(b), mn) : 0;
@@ -345,55 +334,118 @@ static int bytes_content_cmp(Value a, Value b) {
 // ---------------- Dict：紧凑条目 + 开放寻址索引（保插入序） ----------------
 constexpr uint32_t DICT_TOMB = 0xFFFFFFFF;  // 索引表墓碑
 
-// 【审计 P1 2026-11-22·重入防御】搬迁环内 pyl_hash 可跑用户 __hash__，其可再入
-// 改 d：旧实现持 d->entries 跨用户调用（UAF 读）、终局释放已被再入 rehash 换掉
-// 的旧数组（双释放）。现改为：活条目快照入 pinned List（快照环无用户代码）→
-// 从快照重建（hash 环只读快照，GC 可见）→ 双哨兵（entries 指针 + gen）检测再入：
-// 变了即弃本趟整体重试（以再入后现态为准；容量随动上调），8 次上限后
-// RuntimeError（病态 __hash__ 防线，CPython 变更即 RuntimeError 同型）
-static void dict_rehash(VM& vm, Dict* d, uint32_t new_ecap) {
-  for (int attempt = 0;; attempt++) {
-    if (attempt >= 8) pyl_error(vm, EXC_RUNTIME, "dictionary mutated during resize");
-    while (new_ecap <= d->esize) new_ecap *= 2;  // 再入插入可能已越过原目标容量
-    Entry* old_e = d->entries;
-    uint32_t old_gen = d->gen;
-    List* snap = pyl_new_list(vm);
-    uint32_t pin = gc_pin(vm, v_ptrv(snap));
-    for (uint32_t i = 0; i < d->esize; i++) {
-      if (d->entries[i].k == VAL_UNDEF) continue;
-      list_push(vm, snap, d->entries[i].k);
-      list_push(vm, snap, d->entries[i].v);
-    }
-    Entry* ne = (Entry*)pyl_realloc_checked(vm, nullptr, 0, new_ecap * sizeof(Entry));
-    uint32_t nicap = 8;
-    while (nicap < new_ecap * 2) nicap <<= 1;
-    uint32_t* ni = (uint32_t*)pyl_realloc_checked(vm, nullptr, 0, nicap * sizeof(uint32_t));
-    memset(ni, 0, nicap * sizeof(uint32_t));
-    uint32_t n = 0;
-    bool mutated = false;
-    for (uint32_t i = 0; i + 1 < snap->size; i += 2) {
-      Value k = snap->items[i];
-      ne[n] = {k, snap->items[i + 1]};
-      uint32_t h = (uint32_t)pyl_hash(vm, k);  // 用户 __hash__：可再入改 d
-      if (d->entries != old_e || d->gen != old_gen) { mutated = true; break; }
-      uint32_t j = h & (nicap - 1);
-      while (ni[j]) j = (j + 1) & (nicap - 1);
-      ni[j] = n + 1;
-      n++;
-    }
-    gc_unpin(vm, pin);
-    if (mutated) {  // 快照仍完整（List 自持）——弃本趟重建，按现态重来
-      vm.alloc_fn(vm.alloc_ud, ne, new_ecap * sizeof(Entry), 0);
-      vm.alloc_fn(vm.alloc_ud, ni, nicap * sizeof(uint32_t), 0);
-      continue;
-    }
-    if (d->entries) vm.alloc_fn(vm.alloc_ud, d->entries, d->ecap * sizeof(Entry), 0);
-    if (d->index) vm.alloc_fn(vm.alloc_ud, d->index, d->icap * sizeof(uint32_t), 0);
-    d->entries = ne; d->ecap = new_ecap; d->esize = n; d->elive = n;
-    d->index = ni; d->icap = nicap; d->dead = 0;
-    d->gen++;
-    return;
+// 【哈希备注，2026-11-25】键分两类。**备注键** = 哈希或相等的计算在调用图上可达用户
+// 代码的类型（实例的 __hash__/__eq__、元组与 frozenset 的元素递归、decimal——dec_hash
+// 文本上调 pyl_hash）：它们的哈希入表时算一次就记进备注区。其余键的哈希是纯计算
+//（hash_plain）。条目块布局：generic==0 → ecap×sizeof(Entry)；generic==1 → 其后再接
+// ecap×8 的备注区（uint64_t，与条目按下标平行）。dict_set 是全仓唯一插入点：首次插入
+// 备注键时把条目块转成带备注的布局——"备注键必有备注"的不变式由此成立。
+// 由此 rehash 不再调 pyl_hash，**不跑用户代码**——字符串键专用变体（dict_*_str）才能
+// 整函数不重入。原"审计 P1 2026-11-22·重入防御"的快照 + 双哨兵 + 8 次重试随之退役：
+// 它防的是"搬迁环内用户 __hash__ 再入改 d"，现在环内没有用户代码。用户 __hash__/__eq__
+// 再入改 d 仍可能发生在探测环（pyl_hash/pyl_eq 调用点），那里的键位拷贝 + restart
+// 重验原样保留；suite 312_dict_reentry_freeze 继续作回归锁
+static inline bool key_needs_memo(Value k) {  // notneedpin
+  if (!v_is_ptr(k)) return false;
+  uint8_t t = v_ptr(k)->tt;
+  return t == T_INSTANCE || t == T_TUPLE || t == T_SET || t == T_DECIMAL;
+}
+// notneedpin
+static inline uint64_t* dict_memo(Dict* d) {  // nullptr=无备注区
+  return d->generic ? (uint64_t*)(d->entries + d->ecap) : nullptr;
+}
+static inline size_t dict_entries_bytes(uint32_t ecap, bool generic) {  // notneedpin
+  return (size_t)ecap * (sizeof(Entry) + (generic ? sizeof(uint64_t) : 0));
+}
+
+// 不跑用户代码的那部分哈希（备注键之外的全部类型）。单列一个函数是为了调用图：它的
+// 文本里没有 pyl_hash，rehash 与字符串键变体经它取哈希才可能整函数不重入。
+// 数值口径与 pyl_hash 逐分支相同
+static uint64_t hash_plain(VM& vm, Value v) {  // notneedpin
+  if (v_is_int(v)) return mix64((uint64_t)v_int(v));
+  if (v == VAL_TRUE) return mix64(1);
+  if (v == VAL_FALSE) return mix64(0);
+  if (v == VAL_NONE) return mix64(0x9E3779B97F4A7C15ull);
+  if (v_is_double(v)) {
+    double d = v_dbl(v);
+    if (d != d) return mix64(0x7FF8ull);
+    if (d == 0.0) d = 0.0;  // -0.0 归一
+    // 注意次序：先界检后 (int64_t) 转换——对超大值直接转换是 UB
+    if (fabs(d) < 4e18 && d == (double)(int64_t)d) return mix64((uint64_t)(int64_t)d);  // 与 int 键一致
+    return mix64(__builtin_bit_cast(uint64_t, d) & ~0x8000000000000000ull);
   }
+  if (!v_is_ptr(v)) return mix64(v);
+  GCObject* o = v_ptr(v);
+  switch (o->tt) {
+    case T_STR: return ((Str*)o)->hash;
+    case T_INT64: return mix64((uint64_t)((Int64*)o)->v);
+    case T_BIGINT: {  // 肢字节 FNV-1a + 符号（表示域互斥 → 无跨表示一致哈希要求）
+      BigInt* b = (BigInt*)o;
+      uint64_t h = 1469598103934665603ull ^ (uint64_t)b->neg;
+      for (uint32_t i = 0; i < b->len; i++)
+        for (int q = 0; q < 4; q++) {
+          h ^= (b->limbs[i] >> (q * 8)) & 0xFF;
+          h *= 1099511628211ull;
+        }
+      return (uint32_t)(h ^ (h >> 32));
+    }
+    case T_RANGE: {  // 值 hash（与 tuple 同型 FNV）；三项按整数键的哈希混入（= 原 pyl_hash(pyl_int(x))）
+      Range* r = (Range*)o;
+      uint64_t h = 1469598103934665603ull;
+      int64_t xs[3] = {r->start, r->stop, r->step};
+      for (int i = 0; i < 3; i++) {
+        h ^= mix64((uint64_t)xs[i]);
+        h *= 1099511628211ull;
+      }
+      return (uint32_t)(h ^ (h >> 32));
+    }
+    case T_BYTES: return ((Bytes*)o)->hash;
+    case T_U32STR: return ((U32Str*)o)->hash;  // 同文本 str 同值（键/元素互通）
+    default: return mix64((uintptr_t)o);  // 函数/原生/模块等：identity
+  }
+}
+
+// 扩容/压缩：重建条目块（顺带压实死槽）与索引表。不跑用户代码（见哈希备注注）；
+// 新块建好才释放旧块——分配失败抛错时字典原样
+static void dict_rehash(VM& vm, Dict* d, uint32_t new_ecap) {  // notneedpin
+  while (new_ecap <= d->esize) new_ecap *= 2;
+  Entry* oe = d->entries;
+  uint64_t* om = dict_memo(d);
+  Entry* ne = (Entry*)pyl_realloc_checked(vm, nullptr, 0, dict_entries_bytes(new_ecap, d->generic != 0));
+  uint64_t* nm = d->generic ? (uint64_t*)(ne + new_ecap) : nullptr;
+  uint32_t nicap = 8;
+  while (nicap < new_ecap * 2) nicap <<= 1;
+  uint32_t* ni = (uint32_t*)pyl_realloc_checked(vm, nullptr, 0, nicap * sizeof(uint32_t));
+  memset(ni, 0, nicap * sizeof(uint32_t));
+  uint32_t n = 0;
+  for (uint32_t i = 0; i < d->esize; i++) {
+    Value k = oe[i].k;
+    if (k == VAL_UNDEF) continue;
+    ne[n] = oe[i];
+    uint64_t h = key_needs_memo(k) ? om[i] : hash_plain(vm, k);
+    if (nm) nm[n] = h;
+    uint32_t j = (uint32_t)h & (nicap - 1);
+    while (ni[j]) j = (j + 1) & (nicap - 1);
+    ni[j] = n + 1;
+    n++;
+  }
+  if (oe) vm.alloc_fn(vm.alloc_ud, oe, dict_entries_bytes(d->ecap, d->generic != 0), 0);
+  oe = nullptr;  // R12：释放后置空（om 是同一块里的备注区，一并作废）
+  om = nullptr;
+  if (d->index) vm.alloc_fn(vm.alloc_ud, d->index, d->icap * sizeof(uint32_t), 0);
+  d->entries = ne; d->ecap = new_ecap; d->esize = n; d->elive = n;
+  d->index = ni; d->icap = nicap; d->dead = 0;
+  d->gen++;
+}
+
+// 条目块转成带备注区的布局（既有序量都不是备注键——它们的备注位留 0 不读）。
+// 只在分配成功后才改动 d：失败抛错时字典原样
+static void dict_make_generic(VM& vm, Dict* d) {  // notneedpin
+  Entry* ne = (Entry*)pyl_realloc_checked(vm, nullptr, 0, dict_entries_bytes(d->ecap, true));
+  memcpy(ne, d->entries, (size_t)d->esize * sizeof(Entry));
+  vm.alloc_fn(vm.alloc_ud, d->entries, dict_entries_bytes(d->ecap, false), 0);
+  d->entries = ne;
+  d->generic = 1;
 }
 
 // 【审计 P1 2026-11-22·重入防御】pyl_eq 可跑用户 __eq__——其可再入改 d（rehash
@@ -423,18 +475,9 @@ restart:
   return false;
 }
 void dict_set(VM& vm, Dict* d, Value k, Value v) {
-  // 放大器收口（2026-11-23 NTH 收口轮）：rehash 为冷路径（首插/扩容），入口钉
-  // 实参与**容器自身**——d 可能为仅 C 局部持有的 fresh dict（首插），k/v 为临时
-  // 量；三者跨 pyl_realloc_checked 的 emergency 窗被扫即悬垂（N=1050 崩点实证：
-  // fresh dict 首插 rehash 中 emergency 扫走 d 本体）。扩容路径免钉 d（必有持有
-  // 者）但首插路径必须（系统性咽喉点，热路径零成本）
-  if (d->ecap == 0) {
-    uint32_t pd = gc_pin(vm, v_ptrv(d)), pk = gc_pin(vm, k), pv2 = gc_pin(vm, v);
-    dict_rehash(vm, d, 8);
-    gc_unpin(vm, pv2);
-    gc_unpin(vm, pk);
-    gc_unpin(vm, pd);
-  }
+  // 首插/扩容的 rehash 自 2026-11-25 起不跑用户代码（见哈希备注注）——原先跨它的
+  // 三 pin（"emergency 窗被扫即悬垂"，N=1050 崩点）失去理由：分配点不是 GC 点
+  if (d->ecap == 0) dict_rehash(vm, d, 8);
   uint64_t h = pyl_hash(vm, k);
 restart:
   uint32_t j = (uint32_t)h & (d->icap - 1);
@@ -455,14 +498,14 @@ restart:
     j = (j + 1) & (d->icap - 1);
   }
   if (d->esize == d->ecap) {
-    uint32_t pk = gc_pin(vm, k), pv2 = gc_pin(vm, v);  // 放大器收口（同首插路径；d 必有持有者免钉）
     dict_rehash(vm, d, d->ecap * 2);
-    gc_unpin(vm, pv2);
-    gc_unpin(vm, pk);
     j = (uint32_t)h & (d->icap - 1);
     while (d->index[j]) j = (j + 1) & (d->icap - 1);
   }
+  // 备注键首次入表：条目块转成带备注区的布局（失败抛错时 d 未动）
+  if (key_needs_memo(k) && !d->generic) dict_make_generic(vm, d);
   d->entries[d->esize] = {k, v};
+  if (d->generic) dict_memo(d)[d->esize] = h;  // 备注键：记下入表时的哈希（非备注键的位不读）
   d->index[j] = d->esize + 1;
   d->esize++; d->elive++;
   d->gen++;    // 新键 = 尺寸变化：进行中的迭代器失效（Python RuntimeError 语义）
@@ -522,35 +565,98 @@ Value dict_or_none(VM& vm, Dict* d, Value k) {
   return VAL_NONE;
 }
 
-// ---------------- hash / eq / cmp ----------------
-uint64_t pyl_hash(VM& vm, Value v) {
-  if (v_is_int(v)) return mix64((uint64_t)v_int(v));
-  if (v == VAL_TRUE) return mix64(1);
-  if (v == VAL_FALSE) return mix64(0);
-  if (v == VAL_NONE) return mix64(0x9E3779B97F4A7C15ull);
-  if (v_is_double(v)) {
-    double d = v_dbl(v);
-    if (d != d) return mix64(0x7FF8ull);
-    if (d == 0.0) d = 0.0;  // -0.0 归一
-    // 注意次序：先界检后 (int64_t) 转换——对超大值直接转换是 UB
-    if (fabs(d) < 4e18 && d == (double)(int64_t)d) return mix64((uint64_t)(int64_t)d);  // 与 int 键一致
-    return mix64(__builtin_bit_cast(uint64_t, d) & ~0x8000000000000000ull);
+// ---- 字符串键专用变体（2026-11-25）----
+// 探测核：哈希取 k->hash（= pyl_hash(T_STR)；u32str 同文本同哈希），条目键只认 str 与
+// u32str 的文本等价——不调 pyl_eq，实例键的 __eq__ 不参与（native 字符串键表的语义
+// 收窄；脚本层 d["x"] 仍走通用函数）。不跑用户代码 ⇒ 探测期间结构不变 ⇒ 不需要通用
+// 路径的键位拷贝 + restart 重验。返回条目下标（-1 未命中）；slot 回带命中的索引槽
+static int32_t dict_probe_str(Dict* d, Str* k, uint32_t* slot) {  // notneedpin
+  if (d->elive == 0) return -1;
+  uint32_t j = k->hash & (d->icap - 1);
+  while (d->index[j]) {
+    if (d->index[j] != DICT_TOMB) {
+      uint32_t ei = d->index[j] - 1;
+      Value ek = d->entries[ei].k;
+      if (v_is_ptr(ek)) {
+        GCObject* o = v_ptr(ek);
+        if ((o->tt == T_STR && str_eq((Str*)o, k)) ||
+            (o->tt == T_U32STR && u32str_eq_str((U32Str*)o, k))) {
+          *slot = j;
+          return (int32_t)ei;
+        }
+      }
+    }
+    j = (j + 1) & (d->icap - 1);
   }
-  if (!v_is_ptr(v)) return mix64(v);
+  return -1;
+}
+bool dict_get_str(VM& vm, Dict* d, Str* k, Value* out) {  // notneedpin
+  uint32_t slot;
+  int32_t ei = dict_probe_str(d, k, &slot);
+  if (ei < 0) return false;
+  *out = d->entries[ei].v;
+  return true;
+}
+int32_t dict_find_index_str(VM& vm, Dict* d, Str* k) {  // notneedpin
+  uint32_t slot;
+  return dict_probe_str(d, k, &slot);
+}
+void dict_set_str(VM& vm, Dict* d, Str* k, Value v) {  // notneedpin
+  if (d->ecap == 0) dict_rehash(vm, d, 8);
+  uint32_t slot;
+  int32_t ei = dict_probe_str(d, k, &slot);
+  Value kv = v_ptrv(k);
+  if (ei >= 0) {
+    d->entries[ei].v = v;
+    d->version++;  // 内容变更：IC 失效
+    gc_barrier(vm, (GCObject*)d, v);
+    return;
+  }
+  if (d->esize == d->ecap) dict_rehash(vm, d, d->ecap * 2);
+  // 落位：探测环上第一个空槽或墓碑（探测核未命中 ⇒ 环上必有）
+  uint32_t j = k->hash & (d->icap - 1);
+  while (d->index[j] && d->index[j] != DICT_TOMB) j = (j + 1) & (d->icap - 1);
+  d->entries[d->esize] = {kv, v};  // 键是 str：非备注键，不写备注区
+  d->index[j] = d->esize + 1;
+  d->esize++; d->elive++;
+  d->gen++;    // 新键 = 尺寸变化：进行中的迭代器失效（Python RuntimeError 语义）
+  d->version++;
+  gc_barrier(vm, (GCObject*)d, kv);
+  gc_barrier(vm, (GCObject*)d, v);
+}
+bool dict_del_str(VM& vm, Dict* d, Str* k) {  // notneedpin
+  uint32_t slot = 0;
+  int32_t ei = dict_probe_str(d, k, &slot);
+  if (ei < 0) return false;
+  d->entries[ei].k = VAL_UNDEF;  // 死槽（迭代时跳过；rehash 时压缩）
+  d->index[slot] = DICT_TOMB;
+  d->elive--; d->dead++;
+  d->gen++;
+  d->version++;
+  if (d->dead > d->elive && d->dead > 8) dict_rehash(vm, d, d->ecap);
+  return true;
+}
+bool set_add_str(VM& vm, Set* s, Str* k) {  // notneedpin
+  if (s->frozen)
+    pyl_error(vm, EXC_ATTRIBUTE, "'frozenset' object has no attribute 'add'");
+  Value out;
+  if (dict_get_str(vm, s->items, k, &out)) return false;
+  dict_set_str(vm, s->items, k, VAL_NONE);
+  return true;
+}
+bool set_has_str(VM& vm, Set* s, Str* k) {  // notneedpin
+  Value out;
+  return dict_get_str(vm, s->items, k, &out);
+}
+
+// ---------------- hash / eq / cmp ----------------
+// 备注键的哈希（实例 / 元组 / frozenset / decimal——可能跑用户代码）；其余类型转
+// hash_plain（纯计算，见 dict 段）。备注键入表时结果记进 dict 的哈希备注区，rehash
+// 不再重算——rehash 因此不跑用户代码
+uint64_t pyl_hash(VM& vm, Value v) {
+  if (!v_is_ptr(v)) return hash_plain(vm, v);
   GCObject* o = v_ptr(v);
   switch (o->tt) {
-    case T_STR: return ((Str*)o)->hash;
-    case T_INT64: return mix64((uint64_t)((Int64*)o)->v);
-    case T_BIGINT: {  // 肢字节 FNV-1a + 符号（表示域互斥 → 无跨表示一致哈希要求）
-      BigInt* b = (BigInt*)o;
-      uint64_t h = 1469598103934665603ull ^ (uint64_t)b->neg;
-      for (uint32_t i = 0; i < b->len; i++)
-        for (int q = 0; q < 4; q++) {
-          h ^= (b->limbs[i] >> (q * 8)) & 0xFF;
-          h *= 1099511628211ull;
-        }
-      return (uint32_t)(h ^ (h >> 32));
-    }
     case T_TUPLE: {
       Tuple* t = (Tuple*)o;
       if (!t->hash_ok) {
@@ -563,16 +669,6 @@ uint64_t pyl_hash(VM& vm, Value v) {
         t->hash_ok = 1;
       }
       return t->hash;
-    }
-    case T_RANGE: {  // v0.11 修：值 hash（曾落 identity → range 作 set/dict 键时
-      Range* r = (Range*)o;  // contains 失效）；与 tuple 同型 FNV，eq(三元组) ⇒ hash 一致
-      uint64_t h = 1469598103934665603ull;
-      int64_t xs[3] = {r->start, r->stop, r->step};
-      for (int i = 0; i < 3; i++) {
-        h ^= pyl_hash(vm, pyl_int(vm, xs[i]));
-        h *= 1099511628211ull;
-      }
-      return (uint32_t)(h ^ (h >> 32));
     }
     case T_INSTANCE: {
       Instance* in = (Instance*)o;
@@ -600,18 +696,16 @@ uint64_t pyl_hash(VM& vm, Value v) {
       }
       return mix64(h);
     }
-    case T_BYTES: return ((Bytes*)o)->hash;
-    case T_U32STR: return ((U32Str*)o)->hash;  // 2026-11-24 u32str 轮：同文本 str 同值（键/元素互通）
     case T_DECIMAL:  // v0.15：数值哈希（eq ⇒ hash 相等——与 float/int mix64 体系对齐）
       return dec_hash(vm, (Decimal*)o);
     case T_BYTEARRAY:
       pyl_error(vm, EXC_TYPE, "unhashable type: 'bytearray'");  // 可变容器（同 list/set）
-    default: return mix64((uintptr_t)o);
+    default: return hash_plain(vm, v);  // str/int64/bigint/range/bytes/u32str + identity 族
   }
 }
 
 // int64 与 double 的精确比较（x86 下 long double 有 64 位尾数，i64 精确）
-static int cmp_i64_dbl(int64_t i, double d) {
+static int cmp_i64_dbl(int64_t i, double d) {  // notneedpin
   if (d != d) return 2;  // NaN 无序
   if (d >= 9223372036854775808.0) return -1;
   if (d < -9223372036854775808.0) return 1;
@@ -1021,7 +1115,7 @@ int pyl_cmp(VM& vm, Value a, Value b) {
 }
 
 // ---------------- 类型名 ----------------
-static PrimKind prim_kind(VM& vm, Value v) {
+static PrimKind prim_kind(VM& vm, Value v) {  // notneedpin
   (void)vm;
   if (v == VAL_NONE) return PK_NONE;
   if (v_is_bool(v)) return PK_BOOL;
@@ -1126,18 +1220,18 @@ const char* pyl_type_name(VM& vm, Value v) {  // notneedpin
 }
 
 // ---------------- 类属性查找 ----------------
-Value type_find_attr(VM& vm, Type* t, Str* name) {
+Value type_find_attr(VM& vm, Type* t, Str* name) {  // notneedpin
   for (uint32_t i = 0; i < t->nmro; i++) {
     Dict* d = t->mro[i]->dict;
     if (!d) continue;
     Value out;
-    if (dict_get(vm, d, v_ptrv(name), &out)) return out;
+    if (dict_get_str(vm, d, name, &out)) return out;
   }
   return VAL_UNDEF;
 }
 
 // ---------------- 属性协议 ----------------
-static Value bind_method(VM& vm, Value self, Value func) {
+static Value bind_method(VM& vm, Value self, Value func) {  // notneedpin
   Bound* b = (Bound*)gc_alloc(vm, T_BOUND, sizeof(Bound));
   b->self = self; b->func = func;
   return v_ptrv(b);
@@ -1147,7 +1241,7 @@ static Value bind_method(VM& vm, Value self, Value func) {
 // 返回 kind：1=METHOD（raw 未绑定函数/native，需现场 bind self）
 //           2=VALUE（raw 为最终值）
 //           3=SLOW（property/classmethod/type/module 等低频路径，走 pyl_getattr）
-int pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw) {
+int pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw) {  // notneedpin
   if (v_is_ptr(obj)) {
     GCObject* o = v_ptr(obj);
     if (o->tt == T_INSTANCE) {
@@ -1162,7 +1256,7 @@ int pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw) {
         // 普通值：实例 attrs 优先（CPython 语义）
         if (in->attrs) {
           Value out;
-          if (dict_get(vm, in->attrs, v_ptrv(name), &out)) {
+          if (dict_get_str(vm, in->attrs, name, &out)) {
             *raw = out;
             return 2;
           }
@@ -1172,7 +1266,7 @@ int pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw) {
       }
       if (in->attrs) {
         Value out;
-        if (dict_get(vm, in->attrs, v_ptrv(name), &out)) {
+        if (dict_get_str(vm, in->attrs, name, &out)) {
           *raw = out;
           return 2;
         }
@@ -1183,7 +1277,7 @@ int pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw) {
     PrimKind k = prim_kind(vm, obj);
     if (vm.method_tables[k]) {
       Value out;
-      if (dict_get(vm, vm.method_tables[k], v_ptrv(name), &out)) {
+      if (dict_get_str(vm, vm.method_tables[k], name, &out)) {
         *raw = out;
         return 1;  // bind self=obj
       }
@@ -1213,7 +1307,7 @@ static Value super_getattr(VM& vm, Super* sp, Str* name) {
     if (t->mro[i] == sp->cls) {
       for (uint32_t j = i + 1; j < t->nmro; j++) {
         Dict* d = t->mro[j]->dict;
-        if (d && dict_get(vm, d, v_ptrv(name), &out)) {
+        if (d && dict_get_str(vm, d, name, &out)) {
           // 绑定 self（脚本/native 方法）或原值
           if (v_is_ptr(out) && (v_ptr(out)->tt == T_FUNCTION || v_ptr(out)->tt == T_NATIVE)) {
             Bound* b = (Bound*)gc_alloc(vm, T_BOUND, sizeof(Bound));
@@ -1258,7 +1352,7 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
     GCObject* o = v_ptr(obj);
     if (o->tt == T_SUPER) {  // 罕见路径：pcall 包 getattr 精确捕获
       Value getattr_fn;
-      if (!dict_get(vm, vm.builtins, v_ptrv(pyl_str_c(vm, "getattr")), &getattr_fn))
+      if (!dict_get_str(vm, vm.builtins, pyl_str_c(vm, "getattr"), &getattr_fn))
         return false;
       Value gargs[2] = {obj, v_ptrv(name)};
       return try_call_swallows(vm, getattr_fn, gargs, 2, 1, ATTR, out);
@@ -1284,14 +1378,14 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
         }
         if (in->attrs) {
           Value av;
-          if (dict_get(vm, in->attrs, v_ptrv(name), &av)) { *out = av; return true; }
+          if (dict_get_str(vm, in->attrs, name, &av)) { *out = av; return true; }
         }
         *out = cv;
         return true;
       }
       if (in->attrs) {
         Value av;
-        if (dict_get(vm, in->attrs, v_ptrv(name), &av)) { *out = av; return true; }
+        if (dict_get_str(vm, in->attrs, name, &av)) { *out = av; return true; }
       }
       Value ga = type_find_attr(vm, in->type, pyl_str_c(vm, "__getattr__"));
       if (ga != VAL_UNDEF) {
@@ -1317,14 +1411,14 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
     }
     if (o->tt == T_MODULE) {
       Module* m = (Module*)o;
-      return m->globals && dict_get(vm, m->globals, v_ptrv(name), out);
+      return m->globals && dict_get_str(vm, m->globals, name, out);
     }
   }
   // 原生方法表（含非对象接收者：int/str/list... 的方法）
   PrimKind k = prim_kind(vm, obj);
   if (vm.method_tables[k]) {
     Value mv;
-    if (dict_get(vm, vm.method_tables[k], v_ptrv(name), &mv)) {
+    if (dict_get_str(vm, vm.method_tables[k], name, &mv)) {
       *out = bind_method(vm, obj, mv);
       return true;
     }
@@ -1435,13 +1529,13 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
         // 普通值：实例 attrs 优先（CPython 语义）
         if (in->attrs) {
           Value out;
-          if (dict_get(vm, in->attrs, v_ptrv(name), &out)) return out;
+          if (dict_get_str(vm, in->attrs, name, &out)) return out;
         }
         return cv;
       }
       if (in->attrs) {
         Value out;
-        if (dict_get(vm, in->attrs, v_ptrv(name), &out)) return out;
+        if (dict_get_str(vm, in->attrs, name, &out)) return out;
       }
       Value ga = type_find_attr(vm, in->type, pyl_str_c(vm, "__getattr__"));
       if (ga != VAL_UNDEF) {
@@ -1468,7 +1562,7 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       if (f->p->name && str_eq(name, pyl_str_c(vm, "__name__")))
         return v_ptrv(f->p->name);
       if (str_eq(name, pyl_str_c(vm, "__annotations__"))) {
-        Rooted<Dict*> d(vm, pyl_new_dict(vm));  // L3：构造窗挂根（dict_set 重入形态）
+        Dict* d = pyl_new_dict(vm);
         Str* a = f->p->annot;  //  分隔 name/src 对（源码串形态——PEP 563 同型）
         if (a) {
           uint32_t i = 0;
@@ -1476,15 +1570,12 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
             uint32_t j = i;
             while (j < a->len && a->data[j] != '') j++;
             Str* kv = pyl_str_new(vm, a->data + i, j - i, true);
-            // 构造窗（2026-11-23）：kv 无根（strtab 非根）跨下方 vv 分配窗——钉住
-            uint32_t pk = gc_pin(vm, v_ptrv(kv));
             i = j + 1 <= a->len ? j + 1 : a->len;
             j = i;
             while (j < a->len && a->data[j] != '') j++;
             Str* vv = pyl_str_new(vm, a->data + i, j - i, false);
             i = j + 1 <= a->len ? j + 1 : a->len;
-            dict_set(vm, d, v_ptrv(kv), v_ptrv(vv));
-            gc_unpin(vm, pk);
+            dict_set_str(vm, d, kv, v_ptrv(vv));
           }
         }
         return v_ptrv(d);  // 无注解=空 dict（CPython 同）；每次新建（低频访问）
@@ -1533,7 +1624,7 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
     if (o->tt == T_MODULE) {
       Module* m = (Module*)o;
       Value out;
-      if (m->globals && dict_get(vm, m->globals, v_ptrv(name), &out)) return out;
+      if (m->globals && dict_get_str(vm, m->globals, name, &out)) return out;
       pyl_error(vm, EXC_ATTRIBUTE, "module '%s' has no attribute '%s'",
                 m->name ? m->name->data : "?", name->data);
     }
@@ -1562,7 +1653,7 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
         else if (str_eq(name, pyl_str_c(vm, "getter"))) slot = "__prop_getter__";
         if (slot) {
           Value fn;
-          if (dict_get(vm, vm.builtins, v_ptrv(pyl_str_c(vm, slot)), &fn))
+          if (dict_get_str(vm, vm.builtins, pyl_str_c(vm, slot), &fn))
             return bind_method(vm, obj, fn);
         }
       }
@@ -1614,7 +1705,7 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
   PrimKind k = prim_kind(vm, obj);
   if (vm.method_tables[k]) {
     Value out;
-    if (dict_get(vm, vm.method_tables[k], v_ptrv(name), &out)) return bind_method(vm, obj, out);
+    if (dict_get_str(vm, vm.method_tables[k], name, &out)) return bind_method(vm, obj, out);
   }
   pyl_error(vm, EXC_ATTRIBUTE, "'%s' object has no attribute '%s'",
             pyl_type_name(vm, obj), name->data);
@@ -1734,7 +1825,7 @@ void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
       // v0.6：已存在键覆写 = 原地直写（无 version/gen/attrs_version 变更——
       // 读写交替场景 IC 不失效；entry-index IC 直读 entries 当前值，语义自洽）
       if (in->attrs) {
-        int32_t ei = dict_find_index(vm, in->attrs, v_ptrv(name));
+        int32_t ei = dict_find_index_str(vm, in->attrs, name);
         if (ei >= 0) {
           in->attrs->entries[ei].v = v;
           // 🔴holder 须为直接容器 attrs dict（2026-11-23 防线轮法证）：记忆集重扫
@@ -1752,7 +1843,7 @@ void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
         // 恰漏"建表"边）
         gc_barrier(vm, (GCObject*)in, v_ptrv(in->attrs));
       }
-      dict_set(vm, in->attrs, v_ptrv(name), v);
+      dict_set_str(vm, in->attrs, name, v);
       in->attrs_version++;  // 形状变化（新键插入）：IC/迭代器失效
       return;
     }
@@ -1762,7 +1853,7 @@ void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
         m->globals = pyl_new_dict(vm);
         gc_barrier(vm, (GCObject*)m, v_ptrv(m->globals));  // B2：同上（首建边）
       }
-      dict_set(vm, m->globals, v_ptrv(name), v);
+      dict_set_str(vm, m->globals, name, v);
       return;
     }
     if (o->tt == T_PLUGIN) {  // loadlib（v0.12）：写分发进插件钩子；NULL=只读类型
@@ -1784,7 +1875,7 @@ void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
         t->dict = pyl_new_dict(vm);
         gc_barrier(vm, (GCObject*)t, v_ptrv(t->dict));  // B2：同上（首建边）
       }
-      dict_set(vm, t->dict, v_ptrv(name), v);
+      dict_set_str(vm, t->dict, name, v);
       return;
     }
   }
@@ -1793,7 +1884,7 @@ void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
 }
 
 // ---------------- 切片规约 ----------------
-static void slice_bounds(VM& vm, int64_t len, Slice* s, int64_t* out_lo, int64_t* out_hi, int64_t* out_st) {
+static void slice_bounds(VM& vm, int64_t len, Slice* s, int64_t* out_lo, int64_t* out_hi, int64_t* out_st) {  // notneedpin
   int64_t step = (s->flags & 4) ? s->st : 1;
   if (step == 0) pyl_error(vm, EXC_VALUE, "slice step cannot be zero");
   int64_t lo, hi;
@@ -1813,7 +1904,7 @@ static void slice_bounds(VM& vm, int64_t len, Slice* s, int64_t* out_lo, int64_t
   *out_lo = lo; *out_hi = hi; *out_st = step;
 }
 
-static Value slice_container(VM& vm, Value obj, Slice* sl) {
+static Value slice_container(VM& vm, Value obj, Slice* sl) {  // notneedpin
   if (v_is_byteslike(obj)) {  // 字节级切片（无码点表）→ 同型返回；先计数一次分配
     uint32_t n = v_bl_len(obj);
     int64_t lo, hi, st;
@@ -1851,11 +1942,9 @@ static Value slice_container(VM& vm, Value obj, Slice* sl) {
     // 码点偏移表（按步长方向遍历）——长度不可控，用堆分配（alloca 长串会打爆 C 栈）。
     // 2026-11-24 u32str 轮顺手修复（分配失败注入扫描实锤）：此前两块裸 vm.alloc_fn 不检查
     // 返回值——分配失败（NULL）即解引用崩溃（str 切片在内存不足时应抛 MemoryError 而非
-    // 访问违例）。改走检查型分配（失败→emergency GC→重试→MemoryError）；两表合并单块，
-    // 免"第二块失败时第一块泄漏"。对象跨该分配窗挂根（宿主 fresh 值直调面；emergency
-    // GC 窗内仍要读 s->data）
+    // 访问违例）。改走检查型分配（失败抛 MemoryError）；两表合并单块，
+    // 免"第二块失败时第一块泄漏"。
     uint32_t cnt = cplen ? cplen : 1;
-    PinGuard og(vm, obj);
     size_t blk_bytes = (size_t)cnt * (sizeof(const char*) + sizeof(uint32_t));
     char* blk = (char*)pyl_realloc_checked(vm, nullptr, 0, blk_bytes);
     const char** offs = (const char**)blk;
@@ -1892,19 +1981,14 @@ static Value slice_container(VM& vm, Value obj, Slice* sl) {
   int64_t lo, hi, st;
   slice_bounds(vm, (int64_t)n, sl, &lo, &hi, &st);
   List* out = pyl_new_list(vm);
-  // 构造窗钉住（2026-11-23）：out 未挂根跨 push 扩容与（tuple 分支）尾端
-  // pyl_new_tuple 的 gc_alloc emergency 窗——被收则 memcpy 源 items 悬挂
-  uint32_t pout = gc_pin(vm, v_ptrv(out));
+  // out 到返回之间只有 push 扩容与（tuple 分支）一次元组分配——不是 GC 点，无需 pin
+  //（2026-11-25 起的判据）
   for (int64_t i = lo; (st > 0) ? i < hi : i > hi; i += st) {
     if (i < 0 || i >= (int64_t)n) break;
     list_push(vm, out, items[i]);
   }
-  if (v_is_ptr(obj) && v_ptr(obj)->tt == T_TUPLE) {
-    Value tv = v_ptrv(pyl_new_tuple(vm, out->items, out->size));
-    gc_unpin(vm, pout);
-    return tv;
-  }
-  gc_unpin(vm, pout);
+  if (v_is_ptr(obj) && v_ptr(obj)->tt == T_TUPLE)
+    return v_ptrv(pyl_new_tuple(vm, out->items, out->size));
   return v_ptrv(out);
 }
 
@@ -1920,8 +2004,6 @@ static void list_assign_slice(VM& vm, List* l, Slice* sl, Value val) {
     Value out;
     while (ig.next(&out)) list_push(vm, vals, out);
   }
-  // unpin 后移（2026-11-23）：原在迭代结束即撤——st==1 路径 pyl_realloc_checked
-  // 扩容（1697）的 emergency GC 可收未挂根 vals，1702 再读 items 即悬挂
   uint32_t n = l->size;
   if (st == 1) {  // 连续区间替换：长度可变
     uint64_t keep_tail = n > (uint64_t)hi ? n - (uint64_t)hi : 0;
@@ -1957,7 +2039,7 @@ static void list_assign_slice(VM& vm, List* l, Slice* sl, Value val) {
   gc_unpin(vm, pin);
 }
 
-static void list_del_slice(VM& vm, List* l, Slice* sl) {
+static void list_del_slice(VM& vm, List* l, Slice* sl) {  // notneedpin
   int64_t lo, hi, st;
   slice_bounds(vm, (int64_t)l->size, sl, &lo, &hi, &st);
   uint32_t n = l->size;
@@ -1969,7 +2051,7 @@ static void list_del_slice(VM& vm, List* l, Slice* sl) {
   }
   // 步长删除：标记后压缩
   // 检查型分配（2026-11-24 P4）：裸 alloc_fn 失败即 memset(NULL) 崩溃——
-  // 改走 emergency→重试→MemoryError
+  // 改走检查型分配（失败抛 MemoryError）
   bool* drop = (bool*)pyl_realloc_checked(vm, nullptr, 0, n ? n : 1);
   memset(drop, 0, n ? n : 1);
   for (int64_t i = lo; (st > 0) ? i < hi : i > hi; i += st)
@@ -2004,8 +2086,6 @@ static void bytearray_assign_slice(VM& vm, ByteArray* b, Slice* sl, Value val) {
       bytearray_push(vm, tmp, (uint8_t)bv);
       vm.co->stack[pin] = v_ptrv(tmp);
     }
-    // unpin 后移（2026-11-23）：st==1 路径 bytearray_reserve 的 emergency GC
-    // 可收未挂根 tmp，尾部再读 tmp->data 即悬挂
     vlen = tmp->size;
   }
   if (st == 1) {  // 连续区间替换：长度可变
@@ -2035,7 +2115,7 @@ static void bytearray_assign_slice(VM& vm, ByteArray* b, Slice* sl, Value val) {
   if (tmp) gc_unpin(vm, pin);
 }
 
-static void bytearray_del_slice(VM& vm, ByteArray* b, Slice* sl) {
+static void bytearray_del_slice(VM& vm, ByteArray* b, Slice* sl) {  // notneedpin
   int64_t lo, hi, st;
   slice_bounds(vm, (int64_t)b->size, sl, &lo, &hi, &st);
   uint32_t n = b->size;
@@ -2046,7 +2126,7 @@ static void bytearray_del_slice(VM& vm, ByteArray* b, Slice* sl) {
     return;
   }
   // 检查型分配（2026-11-24 P4）：裸 alloc_fn 失败即 memset(NULL) 崩溃——
-  // 改走 emergency→重试→MemoryError
+  // 改走检查型分配（失败抛 MemoryError）
   bool* drop = (bool*)pyl_realloc_checked(vm, nullptr, 0, n ? n : 1);
   memset(drop, 0, n ? n : 1);
   for (int64_t i = lo; (st > 0) ? i < hi : i > hi; i += st)
@@ -2523,8 +2603,8 @@ Value pyl_getiter(VM& vm, Value v) {
         Instance* in = (Instance*)o;
         Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__iter__"));
         if (f != VAL_UNDEF) {
-          // 咽喉点内置 pin（L2，2026-11-23 pin 审计）：__iter__ 重入期操作数挂根
-          //（pyl_call 入口 stack_grow emergency 窗在实参入栈复制之前；容器支线零开销）
+          // 咽喉点内置 pin（L2，2026-11-23 pin 审计）：__iter__ 重入期操作数挂根——
+          // pyl_call 跑用户代码时 v 可能仅存调用方 C 局部（宿主直调面）；容器支线零开销
           uint32_t pv = gc_pin(vm, v);
           Value r = pyl_call(vm, f, &v, 1);
           gc_unpin(vm, pv);
@@ -2544,7 +2624,7 @@ Value pyl_getiter(VM& vm, Value v) {
 }
 
 // 内建迭代器前进（list/tuple/str/dict/range）
-static bool iter_builtin_next(VM& vm, Iter* it, Value* out) {
+static bool iter_builtin_next(VM& vm, Iter* it, Value* out) {  // notneedpin
   if (!v_is_ptr(it->src)) return false;
   GCObject* o = v_ptr(it->src);
   switch (o->tt) {
@@ -2663,8 +2743,8 @@ bool pyl_iternext(VM& vm, Value iter, Value* out) {
     Instance* in = (Instance*)o;
     Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__next__"));
     if (f == VAL_UNDEF) pyl_error(vm, EXC_TYPE, "'%s' object is not an iterator", pyl_type_name(vm, iter));
-    // 咽喉点内置 pin（L2，2026-11-23 pin 审计）：__next__ 重入期迭代器挂根（入口
-    // stack_grow emergency 窗；r 的后窗=vm.err 根（pyl_throw 首行）/出参交调用方）
+    // 咽喉点内置 pin（L2，2026-11-23 pin 审计）：__next__ 重入期迭代器挂根——iter 可能
+    // 仅存调用方 C 局部；返回值经出参交调用方、异常在 vm.err（根）
     uint32_t pi = gc_pin(vm, iter);
     Value r;
     int rc = pyl_pcall(vm, f, &iter, 1, &r);

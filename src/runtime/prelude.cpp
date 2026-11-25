@@ -39,7 +39,7 @@ namespace pyl {
 #endif
 #else
 // 默认构建（无内嵌）：恒 miss → 文件装载
-static int pyl_embedded_std(const char*, const char**, uint32_t*,
+static int pyl_embedded_std(const char*, const char**, uint32_t*,  // notneedpin
                             const unsigned char**, uint32_t*) {
   return 0;
 }
@@ -47,7 +47,7 @@ static int pyl_embedded_std(const char*, const char**, uint32_t*,
 
 // ---- sys.path → 查找根（import.cpp 同源语义的轻量副本：bootstrap 期与
 // pyl_load_stdlib 后期调用共用——读活表，PYLUAPATH 拆分项/宿主注入即时生效）----
-static bool stdlib_is_plz(const std::string& r) {
+static bool stdlib_is_plz(const std::string& r) {  // notneedpin
   if (r.size() < 4) return false;
   const char* e = r.c_str() + r.size() - 4;
   if (e[0] != '.' || (e[1] | 32) != 'p' || (e[2] | 32) != 'l' || (e[3] | 32) != 'z')
@@ -55,13 +55,13 @@ static bool stdlib_is_plz(const std::string& r) {
   return fs::is_regular_file(r);
 }
 
-static void stdlib_roots(VM& vm, std::vector<std::string>& roots) {
+static void stdlib_roots(VM& vm, std::vector<std::string>& roots) {  // notneedpin
   Value sv;
-  if (dict_get(vm, vm.modules, v_ptrv(pyl_str_c(vm, "sys")), &sv) &&
+  if (dict_get_str(vm, vm.modules, pyl_str_c(vm, "sys"), &sv) &&
       v_is_ptr(sv) && v_ptr(sv)->tt == T_MODULE) {
     Value pv;
     Module* sm = (Module*)v_ptr(sv);
-    if (dict_get(vm, sm->globals, v_ptrv(pyl_str_c(vm, "path")), &pv) &&
+    if (dict_get_str(vm, sm->globals, pyl_str_c(vm, "path"), &pv) &&
         v_is_ptr(pv) && v_ptr(pv)->tt == T_LIST) {
       List* path = (List*)v_ptr(pv);
       for (uint32_t i = 0; i < path->size; i++) {
@@ -107,7 +107,6 @@ static Proto* probe_stdlib_file(VM& vm, const char* stem,
       } else {  // .plc 字节码：module_name 重锚（pyluac 恒盖 "__main__"）
         p = pyl_deserialize_buf(vm, (const uint8_t*)buf, len, ent.c_str());
         if (p) {
-          PinGuard pq(vm, v_ptrv(p));  // L3：OOM 构造窗（2026-11-23，import.cpp 468 同型）
           p->module_name = pyl_str_c(vm, modname);
         }
       }
@@ -129,7 +128,6 @@ static Proto* resolve_std_proto(VM& vm, const char* stem,
   if (kind == 2) {
     Proto* q = pyl_deserialize_buf(vm, eplc, eplen, chunk);
     if (q) {
-      PinGuard pq(vm, v_ptrv(q));  // L3：OOM 构造窗（2026-11-23，import.cpp 468 同型）
       q->module_name = pyl_str_c(vm, modname);
       return q;
     }
@@ -162,15 +160,14 @@ void rt_run_prelude(VM& vm) {
     return;
   }
   // 环境直接绑定 builtins：类定义落入内建命名空间。
-  // A 级（2026-11-23 NTH 收口轮）：构造窗水位式挂根——p 为调用方裸传参、fn/u
-  // 链入前均为仅 C 局部持有的裸对象，emergency GC 任一分配点可扫（fn 被扫后
-  // pyl_call 执行已释放字节码）。unpin 放 pyl_call 后（期间多 2 根槽无害）
+  // 装载器挂根（帧级水位统一回收）：p 为调用方裸传参，fn 在压参入栈（成根）之前仅存
+  // C 局部——二者都要跨下面的 pyl_call（跑 prelude 脚本——GC 点）
   uint32_t pf = gc_pin_frame(vm);
   gc_pin(vm, v_ptrv(p));
   Function* fn = (Function*)gc_alloc(vm, T_FUNCTION, sizeof(Function) + sizeof(Upvalue*));
   gc_pin(vm, v_ptrv(fn));
   fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));  // 数组指针先定（后经它预清）
-  fn->p = nullptr;       // 先清（2026-11-23）：半建窗（Upvalue 分配期）emergency traverse 安全
+  fn->p = nullptr;       // 先清（2026-11-23）：gc_alloc 不清零，半建对象被回收扫到时不读垃圾字段
   fn->nupvals = 0;       // 计数字段先行归零（垃圾上界=trav 越界读；upvals[0] 预空配 trav 判空）
   fn->upvals[0] = nullptr;
   fn->p = p;
@@ -197,7 +194,7 @@ void rt_run_prelude(VM& vm) {
   };
   for (auto& e : EXC_MAP) {
     Value v;
-    if (dict_get(vm, vm.builtins, v_ptrv(pyl_str_c(vm, e.name)), &v) && v_is_ptr(v) && v_ptr(v)->tt == T_TYPE) {
+    if (dict_get_str(vm, vm.builtins, pyl_str_c(vm, e.name), &v) && v_is_ptr(v) && v_ptr(v)->tt == T_TYPE) {
       vm.exc_types[e.k] = (Type*)v_ptr(v);
     } else {
       fprintf(stderr, "pylua: FATAL prelude missing exception class %s\n", e.name);
@@ -217,29 +214,27 @@ void rt_run_prelude(VM& vm) {
 // 拿到部分填充 globals——循环导入语义同 import.cpp）
 // ============================================================
 static Module* exec_std_module(VM& vm, const char* name, Proto* p) {
-  // A 级（2026-11-23 NTH 收口轮）：装载器构造窗水位式挂根——p 裸传参；m 在注册
-  // 进 vm.modules 前、fn 在压参生根前均为仅 C 局部持有的裸对象，emergency GC
-  // 任一分配点（含 dict_set 的 rehash 窗）可扫——悬垂 Module 进 modules 缓存、
-  // 悬垂 fn 执行已释放字节码。临时键经 setg 钉住跨 rehash 窗
+  // 装载器挂根（帧级水位统一回收，import.cpp exec_module_proto 同型）：p 裸传参；
+  // m、fn 在入根之前仅存 C 局部——都要跨下面的模块体执行（pyl_call——GC 点）
   uint32_t pf = gc_pin_frame(vm);
   gc_pin(vm, v_ptrv(p));
   Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
   gc_pin(vm, v_ptrv(m));
-  m->name = nullptr;  // 先清（2026-11-23）：半建窗 emergency traverse 安全
+  m->name = nullptr;  // 先清（2026-11-23）：gc_alloc 不清零，半建对象被回收扫到时不读垃圾字段
   m->globals = nullptr;
   auto setg = [&](const char* kn, Value vv) {  // 键钉槽（水位统一回收）
     Str* k = pyl_str_c(vm, kn);
     gc_pin(vm, v_ptrv(k));
-    dict_set(vm, m->globals, v_ptrv(k), vv);
+    dict_set_str(vm, m->globals, k, vv);
   };
   m->name = pyl_str_c(vm, name);
   m->globals = pyl_new_dict(vm);
   setg("__name__", v_ptrv(m->name));
-  dict_set(vm, vm.modules, v_ptrv(m->name), v_ptrv(m));  // 注册先于执行（循环导入）
+  dict_set_str(vm, vm.modules, m->name, v_ptrv(m));  // 注册先于执行（循环导入）
   Function* fn = (Function*)gc_alloc(vm, T_FUNCTION, sizeof(Function) + sizeof(Upvalue*));
   gc_pin(vm, v_ptrv(fn));
   fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));  // 数组指针先定（后经它预清）
-  fn->p = nullptr;       // 先清（2026-11-23）：半建窗（Upvalue 分配期）emergency traverse 安全
+  fn->p = nullptr;       // 先清（2026-11-23）：gc_alloc 不清零，半建对象被回收扫到时不读垃圾字段
   fn->nupvals = 0;       // 计数字段先行归零（垃圾上界=trav 越界读；upvals[0] 预空配 trav 判空）
   fn->upvals[0] = nullptr;
   fn->p = p;
@@ -330,7 +325,7 @@ void rt_run_script_modules(VM& vm) {
   };
   for (const char* name : STD_EAGER) {
     Value mv0;
-    if (dict_get(vm, vm.modules, v_ptrv(pyl_str_c(vm, name)), &mv0) &&
+    if (dict_get_str(vm, vm.modules, pyl_str_c(vm, name), &mv0) &&
         v_is_ptr(mv0) && v_ptr(mv0)->tt == T_MODULE)
       continue;  // 幂等（pyl_load_stdlib 重入）：已装载跳过
     run_script_module(vm, name);
@@ -341,17 +336,16 @@ void rt_run_script_modules(VM& vm) {
   // reduce 为 native（性能 + 语义精确）：注入 functools 模块
   {
     Value mv;
-    if (dict_get(vm, vm.modules, v_ptrv(pyl_str_c(vm, "functools")), &mv) &&
+    if (dict_get_str(vm, vm.modules, pyl_str_c(vm, "functools"), &mv) &&
         v_is_ptr(mv) && v_ptr(mv)->tt == T_MODULE) {
       Module* fm = (Module*)v_ptr(mv);
       // B 级（2026-11-23 NTH 收口轮同型，本轮补齐）：构造窗挂根 + 先清字段
       Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-      Rooted<Native*> rn(vm, n);
       n->name = nullptr;
       n->name = pyl_str_c(vm, "reduce");
       n->fn = n_reduce;
       n->user = nullptr;
-      dict_set(vm, fm->globals, v_ptrv(n->name), v_ptrv(n));
+      dict_set_str(vm, fm->globals, n->name, v_ptrv(n));
     }
   }
 }
@@ -361,7 +355,7 @@ void rt_run_script_modules(VM& vm) {
 void pyl_run_threads_module(VM& vm) {
   if (getenv("PYLUA_NO_PRELUDE")) return;
   Value mv;
-  if (dict_get(vm, vm.modules, v_ptrv(pyl_str_c(vm, "threads")), &mv))
+  if (dict_get_str(vm, vm.modules, pyl_str_c(vm, "threads"), &mv))
     return;  // 已加载
   Module* m = run_script_module(vm, "threads");
   if (m) rt_register_threads(vm);

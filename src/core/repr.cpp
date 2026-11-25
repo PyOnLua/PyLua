@@ -6,7 +6,7 @@ namespace pyl {
 
 static Str* repr_impl(VM& vm, Value v, int depth);
 
-static Str* str_escape(VM& vm, Str* s) {
+static Str* str_escape(VM& vm, Str* s) {  // notneedpin
   char q = '\'';
   bool has_sq = false, has_dq = false;
   for (uint32_t i = 0; i < s->len; i++) {
@@ -36,7 +36,7 @@ static Str* str_escape(VM& vm, Str* s) {
 }
 
 // bytes repr：b'..'（可打印 ASCII 直书；非打印/非 ASCII → \xHH；CPython 风格）
-static Str* bytes_escape(VM& vm, const uint8_t* p, uint32_t n) {
+static Str* bytes_escape(VM& vm, const uint8_t* p, uint32_t n) {  // notneedpin
   char q = '\'';
   bool has_sq = false, has_dq = false;
   for (uint32_t i = 0; i < n; i++) {
@@ -83,7 +83,6 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
     case T_STR: return str_escape(vm, (Str*)o);
     case T_U32STR: {  // 2026-11-24 u32str 轮：与同文本 str 同 repr（文本等价模型的自然形态）
       Str* s = pyl_u32str_to_str(vm, (U32Str*)o);
-      PinGuard sp(vm, v_ptrv(s));  // 转码产物 fresh 无根——跨 str_escape 的 put 扩容窗
       return str_escape(vm, s);
     }
     case T_BYTES:
@@ -93,7 +92,6 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       StrBuf sb;
       sb.init();
       SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
-      PinGuard rip(vm, v_ptrv(inner));  // C 级：产物跨 put 扩容窗（增长后 memcpy 仍读源）
       sb.put(vm, "bytearray(", 10);
       sb.put(vm, inner->data, inner->len);
       sb.putc1(vm, ')');
@@ -108,7 +106,6 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       for (uint32_t i = 0; i < l->size; i++) {
         if (i) sb.put(vm, ", ", 2);
         Str* s = repr_impl(vm, l->items[i], depth + 1);
-        PinGuard rp(vm, v_ptrv(s));  // C 级：产物跨 put 扩容窗
         sb.put(vm, s->data, s->len);
       }
       sb.putc1(vm, ']');
@@ -123,7 +120,6 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       for (uint32_t i = 0; i < t->len; i++) {
         if (i) sb.put(vm, ", ", 2);
         Str* s = repr_impl(vm, t->items[i], depth + 1);
-        PinGuard rp(vm, v_ptrv(s));  // C 级：产物跨 put 扩容窗
         sb.put(vm, s->data, s->len);
       }
       if (t->len == 1) sb.putc1(vm, ',');
@@ -142,11 +138,10 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
         if (!first) sb.put(vm, ", ", 2);
         first = false;
         Str* k = repr_impl(vm, d->entries[i].k, depth + 1);
-        PinGuard rk(vm, v_ptrv(k));  // C 级：产物跨 put 扩容窗
+        PinGuard rk(vm, v_ptrv(k));  // k 跨下方第二个 repr_impl 递归（可跑用户 __repr__）保活
         sb.put(vm, k->data, k->len);
         sb.put(vm, ": ", 2);
         Str* val = repr_impl(vm, d->entries[i].v, depth + 1);
-        PinGuard rv(vm, v_ptrv(val));  // C 级：产物跨 put 扩容窗
         sb.put(vm, val->data, val->len);
       }
       sb.putc1(vm, '}');
@@ -174,7 +169,6 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
           Value kv[2] = {d->entries[i].k, d->entries[i].v};
           es = repr_impl(vm, v_ptrv(pyl_new_tuple(vm, kv, 2)), depth + 1);
         }
-        PinGuard res(vm, v_ptrv(es));  // C 级：产物跨 put 扩容窗
         sb.put(vm, es->data, es->len);
       }
       sb.put(vm, "])", 2);
@@ -262,7 +256,6 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
         if (!first) sb.put(vm, ", ", 2);
         first = false;
         Str* es = repr_impl(vm, s->items->entries[i].k, depth + 1);
-        PinGuard res(vm, v_ptrv(es));  // C 级：产物跨 put 扩容窗
         sb.put(vm, es->data, es->len);
       }
       sb.putc1(vm, '}');
@@ -274,12 +267,12 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__repr__"));
       if (f != VAL_UNDEF) {
         // 咽喉点内置 pin（L2，2026-11-23 pin 审计）：__repr__ 重入期操作数挂根——
-        // pyl_call 入口 stack_grow 的 emergency 窗在实参入栈复制之前（pyl_hash/eq/
-        // cmp/truthy/len/contains 同族，宿主 fresh 值直调面）
+        // pyl_call 跑用户代码时 v 可能仅存调用方 C 局部（宿主直调面；pyl_hash/eq/
+        // cmp/truthy/len/contains 同族）
         uint32_t pv = gc_pin(vm, v);
         Value r = pyl_call(vm, f, &v, 1);
         gc_unpin(vm, pv);
-        PinGuard rp(vm, r);  // L3：r 仅存 C 局部——strvalue 的 __str__ 重入可触发 GC
+        PinGuard rp(vm, r);  // r 仅存 C 局部——跨递归 pyl_strvalue 的 __str__ 重入保活
         return pyl_strvalue(vm, r);  //（__repr__ 返回实例形态）
       }
       return pyl_str_fmt(vm, "<%s object at %p>", pyl_type_name(vm, v), (void*)o);
@@ -294,9 +287,7 @@ Str* pyl_strvalue(VM& vm, Value v) {
   if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) return (Str*)v_ptr(v);
   if (v_is_ptr(v) && v_ptr(v)->tt == T_U32STR) {
     // 2026-11-24 u32str 轮：str(u)——print/f-string/%s/format 的文本咽喉点（置于 T_STR
-    // 快路径之后）。咽喉点内置 pin（同下方实例分支）：to_str 分配期间读操作数——宿主
-    // fresh 值直调面无根
-    PinGuard op(vm, v);
+    // 快路径之后）。纯转码、不跑用户代码——操作数无需 pin（2026-11-25）
     return pyl_u32str_to_str(vm, (U32Str*)v_ptr(v));
   }
   if (v_is_ptr(v) && v_ptr(v)->tt == T_DECIMAL)  // v0.15：sci 形态（≠repr——Decimal('...')）
@@ -307,11 +298,11 @@ Str* pyl_strvalue(VM& vm, Value v) {
     if (f == VAL_UNDEF) f = type_find_attr(vm, in->type, pyl_str_c(vm, "__repr__"));
     if (f != VAL_UNDEF) {
       // 咽喉点内置 pin（L2，2026-11-23 pin 审计）：__str__/__repr__ 重入期操作数挂根
-      // （入口 stack_grow emergency 窗；str 快路径与本分支前均零开销）
+      // （v 可能仅存调用方 C 局部；str 快路径与本分支前均零开销）
       uint32_t pv = gc_pin(vm, v);
       Value r = pyl_call(vm, f, &v, 1);
       gc_unpin(vm, pv);
-      PinGuard rp(vm, r);  // L3：递归 strvalue 的 __str__ 重入可 GC
+      PinGuard rp(vm, r);  // r 仅存 C 局部——跨递归 pyl_strvalue 的 __str__ 重入保活
       if (v_is_ptr(r) && v_ptr(r)->tt == T_STR) return (Str*)v_ptr(r);
       return pyl_strvalue(vm, r);
     }

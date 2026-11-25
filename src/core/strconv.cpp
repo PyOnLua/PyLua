@@ -5,7 +5,7 @@
 
 namespace pyl {
 
-static Str* fmt_buf(VM& vm, char* buf, size_t bufsz, const char* fmt, ...) {
+static Str* fmt_buf(VM& vm, char* buf, size_t bufsz, const char* fmt, ...) {  // notneedpin
   va_list ap;
   va_start(ap, fmt);
   int m = vsnprintf(buf, bufsz, fmt, ap);
@@ -106,7 +106,7 @@ Str* format_value(VM& vm, Value v, Str* spec) {
   if (v_is_decimal(v)) {
     Value f = VAL_UNDEF;
     Type* t = vm.prim_types[PK_DECIMAL];
-    if (t && t->dict) dict_get(vm, t->dict, v_ptrv(pyl_str_c(vm, "__format__")), &f);
+    if (t && t->dict) dict_get_str(vm, t->dict, pyl_str_c(vm, "__format__"), &f);
     if (f != VAL_UNDEF) {
       Value args[2] = {v, v_ptrv(spec)};
       uint32_t p1 = gc_pin(vm, v);
@@ -226,7 +226,6 @@ Str* format_value(VM& vm, Value v, Str* spec) {
   if (width <= 0) return body;
   uint32_t cpn = pyl_str_cplen(body);
   if (width <= (int64_t)cpn) return body;
-  uint32_t pb = gc_pin(vm, v_ptrv(body));  // 产物跨填充扩容窗（2026-11-23，repr.cpp 同型）
   StrBuf sb;
   sb.init();
   pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
@@ -252,7 +251,6 @@ Str* format_value(VM& vm, Value v, Str* spec) {
   }
   Str* _sb_r = sb.finish(vm, false);
   pyl_sb_unregister(vm, &sb);
-  gc_unpin(vm, pb);
   return _sb_r;
 }
 
@@ -316,17 +314,14 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
       if (!next_arg(&av))
         pyl_error(vm, EXC_TYPE, "not enough arguments for format string");
       Str* s = type == 's' ? pyl_strvalue(vm, av) : pyl_repr(vm, av);
-      // 产物跨截断分配/填充扩容窗挂根（2026-11-23，同函数 bigint 路径 pin2 同型补齐；
-      // strvalue/repr 可返 fresh 无根 Str——截断分配点同样读它）
-      uint32_t ps = gc_pin(vm, v_ptrv(s));
+      // strvalue/repr 可返 fresh 无根 Str；到写完 sb 之间只有截断分配与 put 扩容——不是
+      // GC 点，无需 pin（2026-11-25 起的判据）
       // 精度与宽度按码点（2026-11-24 u32str 轮 Part A：此前按字节——'%.2s' % '中文字'
       // 截出半字符、'%5s' % '中文' 不补位）。无精度无宽度时不付计数成本
       uint32_t cpn = s->len;
       if (prec >= 0 || width > 0) cpn = pyl_str_cplen(s);
       if (prec >= 0 && (uint32_t)prec < cpn) {
-        Str* t = pyl_str_new(vm, s->data, pyl_str_cp_to_byte(s, (uint32_t)prec), false);
-        vm.co->stack[ps] = v_ptrv(t);  // 换值不换槽：截断产物顶替入根
-        s = t;
+        s = pyl_str_new(vm, s->data, pyl_str_cp_to_byte(s, (uint32_t)prec), false);
         cpn = (uint32_t)prec;
       }
       // 宽度填充（无 0 填充语义差异：字符串左侧 0 填充仅当 zero 且 !left，Python 同）
@@ -338,7 +333,6 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
       } else {
         sb.put(vm, s->data, s->len);
       }
-      gc_unpin(vm, ps);
       continue;
     }
     if (type == 'c') {
@@ -405,18 +399,14 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
     if (type == 'd' || type == 'i' || type == 'u' || type == 'x' || type == 'X' || type == 'o') {
       if (v_is_bigint(av)) {  // v0.7：大整数 %d/%i/%u（十进制右对齐）与 %x/%X/%o（进制串）
         Str* s = nullptr;  // R12：规范 §8 创建即 nullptr
-        uint32_t pin2;
         if (type == 'd' || type == 'i' || type == 'u') {
           s = bi_to_str(vm, (BigInt*)v_ptr(av));
-          pin2 = gc_pin(vm, v_ptrv(s));
           int64_t pad = width - (int64_t)s->len;
           while (pad-- > 0) sb.putc1(vm, ' ');
           sb.put(vm, s->data, s->len);
-          gc_unpin(vm, pin2);
           continue;
         }
         s = bi_to_base_str(vm, (BigInt*)v_ptr(av), type == 'o' ? 8 : 16);
-        pin2 = gc_pin(vm, v_ptrv(s));
         if (type == 'X')  // 大写化（就地复制到 sb 时转换）
           for (uint32_t q = 0; q < s->len; q++) {
             char c = s->data[q];
@@ -428,7 +418,6 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
           while (pad-- > 0) sb.putc1(vm, ' ');
           sb.put(vm, s->data, s->len);
         }
-        gc_unpin(vm, pin2);
         continue;
       }
       int64_t iv;

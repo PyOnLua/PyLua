@@ -27,22 +27,20 @@ void pyl_set_script_dir(VM& vm, const char* dir) {  // notneedpin
   vm.script_dir = d;
   // v0.12：反射进 sys.path[0]（import 数据源；spawn 子 VM 继承同路径生效）
   Value sv;
-  if (dict_get(vm, vm.modules, v_ptrv(pyl_str_c(vm, "sys")), &sv) &&
+  if (dict_get_str(vm, vm.modules, pyl_str_c(vm, "sys"), &sv) &&
       v_is_ptr(sv) && v_ptr(sv)->tt == T_MODULE) {
     Module* sm = (Module*)v_ptr(sv);
     Value pv;
-    if (dict_get(vm, sm->globals, v_ptrv(pyl_str_c(vm, "path")), &pv) &&
+    if (dict_get_str(vm, sm->globals, pyl_str_c(vm, "path"), &pv) &&
         v_is_ptr(pv) && v_ptr(pv)->tt == T_LIST) {
       List* path = (List*)v_ptr(pv);
       Str* ds = pyl_str_new(vm, d, (uint32_t)n, false);
-      uint32_t pds = gc_pin(vm, v_ptrv(ds));  // 2026-11-24 csv 轮审计：ds 跨 list_push 扩容窗（push 后 memmove/items[0] 仍读）
       if (!(path->size > 0 && v_is_ptr(path->items[0]) &&
             v_ptr(path->items[0])->tt == T_STR && str_eq((Str*)v_ptr(path->items[0]), ds))) {
         list_push(vm, path, v_ptrv(ds));  // 先保容量（size 已 +1）
         memmove(path->items + 1, path->items, (path->size - 1) * sizeof(Value));
         path->items[0] = v_ptrv(ds);
       }
-      gc_unpin(vm, pds);
     }
   }
 }
@@ -55,12 +53,12 @@ void pyl_set_script_dir(VM& vm, const char* dir) {  // notneedpin
 void pyl_add_path(VM& vm, const char* dir) {  // notneedpin
   if (!dir || !*dir) return;
   Value sv;
-  if (!dict_get(vm, vm.modules, v_ptrv(pyl_str_c(vm, "sys")), &sv) ||
+  if (!dict_get_str(vm, vm.modules, pyl_str_c(vm, "sys"), &sv) ||
       !v_is_ptr(sv) || v_ptr(sv)->tt != T_MODULE)
     return;
   Value pv;
   Module* sm = (Module*)v_ptr(sv);
-  if (!dict_get(vm, sm->globals, v_ptrv(pyl_str_c(vm, "path")), &pv) ||
+  if (!dict_get_str(vm, sm->globals, pyl_str_c(vm, "path"), &pv) ||
       !v_is_ptr(pv) || v_ptr(pv)->tt != T_LIST)
     return;
   List* path = (List*)v_ptr(pv);
@@ -90,32 +88,26 @@ char* pyl_read_file(const char* path, uint32_t* out_len) {  // notneedpin
   return buf;
 }
 
-static char* read_file(const char* path, uint32_t* out_len) {
+static char* read_file(const char* path, uint32_t* out_len) {  // notneedpin
   return pyl_read_file(path, out_len);
 }
 
 // 取或建空包 Module（点分父段："a"、"a.b"）
-static Module* ensure_package(VM& vm, const char* pkgname) {
+static Module* ensure_package(VM& vm, const char* pkgname) {  // notneedpin
   Str* key = pyl_str_c(vm, pkgname);
   Value cached;
-  if (dict_get(vm, vm.modules, v_ptrv(key), &cached) &&
+  if (dict_get_str(vm, vm.modules, key, &cached) &&
       v_is_ptr(cached) && v_ptr(cached)->tt == T_MODULE)
     return (Module*)v_ptr(cached);
-  // A 级（2026-11-23 NTH 收口轮）：构造窗水位式挂根（key/m 裸跨分配点，emergency
-  // GC 可扫——悬垂 Module 进 modules 缓存）
-  uint32_t pf = gc_pin_frame(vm);
-  gc_pin(vm, v_ptrv(key));
+  // 构造序列之间只有分配（gc_alloc/pyl_new_dict/dict_set_str）——不是 GC 点，无需挂根
+  //（2026-11-25 起；原"构造窗水位式挂根"随 emergency 回收移除而退役）
   Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
-  gc_pin(vm, v_ptrv(m));
-  m->name = nullptr;  // 先清（2026-11-23）：半建窗 emergency traverse 安全
+  m->name = nullptr;  // 先清（2026-11-23）：半建对象任何一次回收扫到都不读垃圾字段
   m->globals = nullptr;
   m->name = key;
   m->globals = pyl_new_dict(vm);
-  // 微冗余摘除（2026-11-23 pin 审计）：驻留 Str 键无重入面、dict_set rehash 内自钉
-  Str* kname = pyl_str_c(vm, "__name__");
-  dict_set(vm, m->globals, v_ptrv(kname), v_ptrv(key));
-  dict_set(vm, vm.modules, v_ptrv(key), v_ptrv(m));
-  gc_unpin_frame(vm, pf);  // m 已注册
+  dict_set_str(vm, m->globals, pyl_str_c(vm, "__name__"), v_ptrv(key));
+  dict_set_str(vm, vm.modules, key, v_ptrv(m));
   return m;
 }
 
@@ -153,7 +145,7 @@ static Module* import_pil_module(VM& vm, Str* name, const std::string& path) {
     pyl_error(vm, EXC_IMPORT, "entry '%s' of library '%s' did not return a module",
               sym.c_str(), path.c_str());
   Module* m = (Module*)v_ptr(out);
-  dict_set(vm, vm.modules, v_ptrv(name), out);  // 先挂根（后续 ensure_package 分配的安全点）
+  dict_set_str(vm, vm.modules, name, out);  // 先挂根（后续 ensure_package 分配的安全点）
   {
     // 父包挂接：与 .pyl 路径同待遇（import a.b 绑定 a 的语义基础）
     std::string full(name->data, name->len);
@@ -170,7 +162,7 @@ static Module* import_pil_module(VM& vm, Str* name, const std::string& path) {
 
 // v0.13：sys.path 条目为 .plz（zip 归档）文件 → 模块查找走 miniz 读者（core/zip.cpp）。
 // 大小写不敏感；名为 foo.plz 的目录不中（is_regular_file）→ 回落普通目录语义
-static bool is_plz_root(const std::string& r) {
+static bool is_plz_root(const std::string& r) {  // notneedpin
   if (r.size() < 4) return false;
   const char* e = r.c_str() + (r.size() - 4);
   if (e[0] != '.' || (e[1] | 32) != 'p' || (e[2] | 32) != 'l' || (e[3] | 32) != 'z')
@@ -179,7 +171,7 @@ static bool is_plz_root(const std::string& r) {
 }
 
 // 点分模块名 → 相对路径段（"a.b.c" → "a/b/c"；无点原样）
-static std::string dots_to_rel(const char* s, uint32_t n) {
+static std::string dots_to_rel(const char* s, uint32_t n) {  // notneedpin
   std::string r;
   r.reserve(n);
   for (uint32_t i = 0; i < n; i++) r.push_back(s[i] == '.' ? '/' : s[i]);
@@ -216,7 +208,7 @@ static bool module_locatable(VM& vm, const std::vector<std::string>& roots, cons
 static std::mutex g_plccache_mu;
 static std::unordered_map<std::string, bool> g_plccache_bad_dir;  // dir → 写失败（记忆）
 
-static bool plc_cache_enabled() {
+static bool plc_cache_enabled() {  // notneedpin
   static const bool off = [] {
     const char* e = getenv("PYLUA_NO_PLC_CACHE");
     return e && e[0] == '1';
@@ -237,7 +229,7 @@ static void plc_remember_bad(const std::string& dir) {
 // 源码路径 → 同目录 .plc 路径（foo.pyl/foo.py → foo.plc；__init__ 两后缀同理）。
 // 非源码后缀返回空——调用方须守空值（绝不能把源码本身当缓存路径：deserialize
 // 必败后 serialize 会用字节码覆写用户源文件）
-static std::string plc_neighbor_of(const std::string& src_path) {
+static std::string plc_neighbor_of(const std::string& src_path) {  // notneedpin
   for (const char* ext : SRC_EXTS) {
     size_t el = strlen(ext);
     if (src_path.size() >= el && src_path.compare(src_path.size() - el, el, ext) == 0) {
@@ -254,7 +246,7 @@ static std::string plc_neighbor_of(const std::string& src_path) {
 // 所出（缓存产自另一形态、该形态其后被删）→ 视同陈旧，重编译覆写。只比 basename
 //（缓存恒为同目录邻位，目录拼法差异不触发）；空源名 / strip 产物 "<script>" =
 // 来源未知 → 不拦（维持旧行为）。纯字符串比较，无分配（GC 窗安全）。
-static bool plc_cache_from(const Proto* q, const std::string& found) {
+static bool plc_cache_from(const Proto* q, const std::string& found) {  // notneedpin
   if (!q->source || !q->source->len) return true;
   const char* s = q->source->data;
   uint32_t sl = q->source->len;
@@ -273,25 +265,24 @@ static bool plc_cache_from(const Proto* q, const std::string& found) {
 // 态传入）——均在模块入缓存后设置（m 经 modules 根可达，分配安全）
 static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
                                  const char* file = nullptr, const char* pkgdir = nullptr) {
-  // A 级（2026-11-23 NTH 收口轮）：装载器构造窗水位式挂根——name/p 裸传参；m 在
-  // 注册进 vm.modules 前、fn 压参生根前、__file__/__path__ 临时串与键跨 dict_set
-  // rehash 窗均为仅 C 局部持有，emergency GC 任一分配点可扫。水位统一回收
+  // 装载器挂根（帧级水位统一回收）：name/p 为裸传参，m/fn 在入根之前仅存 C 局部——它们
+  // 都要跨下面的模块体执行（pyl_call——GC 点）。setg 钉的是 __file__/__path__ 这类临时键
   uint32_t pf = gc_pin_frame(vm);
   gc_pin(vm, v_ptrv(name));
   gc_pin(vm, v_ptrv(p));
   Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
   gc_pin(vm, v_ptrv(m));
-  m->name = nullptr;  // 先清（2026-11-23）：半建窗 emergency traverse 安全
+  m->name = nullptr;  // 先清（2026-11-23）：gc_alloc 不清零，半建对象被回收扫到时不读垃圾字段
   m->globals = nullptr;
-  auto setg = [&](const char* kn, Value vv) {  // 键/值钉槽（水位统一回收）
+  auto setg = [&](const char* kn, Value vv) {  // 键钉槽（水位统一回收）
     Str* k = pyl_str_c(vm, kn);
     gc_pin(vm, v_ptrv(k));
-    dict_set(vm, m->globals, v_ptrv(k), vv);
+    dict_set_str(vm, m->globals, k, vv);
   };
   m->name = name;
   m->globals = pyl_new_dict(vm);
   setg("__name__", v_ptrv(name));
-  dict_set(vm, vm.modules, v_ptrv(name), v_ptrv(m));  // 注册先于执行（循环导入）
+  dict_set_str(vm, vm.modules, name, v_ptrv(m));  // 注册先于执行（循环导入）
   if (file) {
     Str* f = pyl_str_new(vm, file, (uint32_t)strlen(file), false);
     gc_pin(vm, v_ptrv(f));
@@ -316,7 +307,7 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
   Function* fn = (Function*)gc_alloc(vm, T_FUNCTION, sizeof(Function) + sizeof(Upvalue*));
   gc_pin(vm, v_ptrv(fn));
   fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));  // 数组指针先定（后经它预清）
-  fn->p = nullptr;       // 先清（2026-11-23）：半建窗（Upvalue 分配期）emergency traverse 安全
+  fn->p = nullptr;       // 先清（2026-11-23）：gc_alloc 不清零，半建对象被回收扫到时不读垃圾字段
   fn->nupvals = 0;       // 计数字段先行归零（垃圾上界=trav 越界读；upvals[0] 预空配 trav 判空）
   fn->upvals[0] = nullptr;
   fn->p = p;
@@ -337,7 +328,7 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
 Module* pyl_import_module(VM& vm, Str* name) {
   // 缓存命中
   Value cached;
-  if (dict_get(vm, vm.modules, v_ptrv(name), &cached) &&
+  if (dict_get_str(vm, vm.modules, name, &cached) &&
       v_is_ptr(cached) && v_ptr(cached)->tt == T_MODULE)
     return (Module*)v_ptr(cached);
 
@@ -348,12 +339,12 @@ Module* pyl_import_module(VM& vm, Str* name) {
     if (dot != std::string::npos && dot > 0 && dot + 1 < full.size()) {
       Str* parent = pyl_str_new(vm, full.data(), (uint32_t)dot, false);
       Value pv;
-      if (dict_get(vm, vm.modules, v_ptrv(parent), &pv) &&
+      if (dict_get_str(vm, vm.modules, parent, &pv) &&
           v_is_ptr(pv) && v_ptr(pv)->tt == T_MODULE) {
         Str* seg = pyl_str_new(vm, full.c_str() + dot + 1,
                                (uint32_t)(full.size() - dot - 1), false);
         Value sub;
-        if (dict_get(vm, ((Module*)v_ptr(pv))->globals, v_ptrv(seg), &sub) &&
+        if (dict_get_str(vm, ((Module*)v_ptr(pv))->globals, seg, &sub) &&
             v_is_ptr(sub) && v_ptr(sub)->tt == T_MODULE)
           return (Module*)v_ptr(sub);
       }
@@ -365,7 +356,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
   if (name->len == 7 && memcmp(name->data, "threads", 7) == 0) {
     pyl_run_threads_module(vm);
     Value tv;
-    if (dict_get(vm, vm.modules, v_ptrv(name), &tv) &&
+    if (dict_get_str(vm, vm.modules, name, &tv) &&
         v_is_ptr(tv) && v_ptr(tv)->tt == T_MODULE)
       return (Module*)v_ptr(tv);
   }
@@ -380,11 +371,11 @@ Module* pyl_import_module(VM& vm, Str* name) {
   std::vector<std::string> roots;
   {
     Value sv;
-    if (dict_get(vm, vm.modules, v_ptrv(pyl_str_c(vm, "sys")), &sv) &&
+    if (dict_get_str(vm, vm.modules, pyl_str_c(vm, "sys"), &sv) &&
         v_is_ptr(sv) && v_ptr(sv)->tt == T_MODULE) {
       Value pv;
       Module* sm = (Module*)v_ptr(sv);
-      if (dict_get(vm, sm->globals, v_ptrv(pyl_str_c(vm, "path")), &pv) &&
+      if (dict_get_str(vm, sm->globals, pyl_str_c(vm, "path"), &pv) &&
           v_is_ptr(pv) && v_ptr(pv)->tt == T_LIST) {
         List* path = (List*)v_ptr(pv);
         for (uint32_t i = 0; i < path->size; i++) {
@@ -413,7 +404,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
       Str* pkey = pyl_str_new(vm, parent.data(), (uint32_t)parent.size(), false);
       uint32_t pp = gc_pin(vm, v_ptrv(pkey));  // 递归内多分配点，钉住父名
       Value pv;
-      bool cached = dict_get(vm, vm.modules, v_ptrv(pkey), &pv) &&
+      bool cached = dict_get_str(vm, vm.modules, pkey, &pv) &&
                     v_is_ptr(pv) && v_ptr(pv)->tt == T_MODULE;
       if (!cached && module_locatable(vm, roots, dots_to_rel(parent.data(), (uint32_t)parent.size())))
         pyl_import_module(vm, pkey);
@@ -473,7 +464,6 @@ Module* pyl_import_module(VM& vm, Str* name) {
           if (q && !plc_cache_from(q, found))
             q = nullptr;  // 来源不一致（同茎 .pyl/.py 共用 .plc——非本源码所出）→ 视同陈旧
           if (q) {  // 坏 .plc 自愈：deser 失败 → q=null → 落回重编译覆写
-            PinGuard pq(vm, v_ptrv(q));  // L3：OOM 构造窗（重锚分配点）
             q->module_name = pyl_str_new(vm, mn.data(), (uint32_t)mn.size(), false);
             p = q;
           }
@@ -491,9 +481,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
         size_t sl = found.find_last_of("/\\");
         std::string dir = sl == std::string::npos ? std::string(".") : found.substr(0, sl);
         if (!plc_dir_remembered_bad(dir)) {
-          uint32_t pin = gc_pin(vm, v_ptrv(p));  // serialize 内分配点，钉住新 Proto
           bool ok = pyl_serialize(vm, p, plc_path.c_str(), false, false);  // v7 加密，保行号
-          gc_unpin(vm, pin);
           if (!ok) plc_remember_bad(dir);  // 只读目录/权限——记住，不再反复试
         }
       }
@@ -524,8 +512,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
         free(bc);
         bc = nullptr;  // R12：规范 §8 释放后置空
         if (!p) continue;
-        // L3：OOM 构造窗（2026-11-23，468-473 快路径同型照抄）——module_name
-        // 重锚的 pyl_str_new 分配点在 p 无根时发生，emergency GC 可收 p
+        // p 到装入模块体（exec_module_proto——跑脚本）之前仅存 C 局部：先钉住
         PinGuard pq(vm, v_ptrv(p));
         // module_name 重锚：pyluac 恒盖 "__main__"——导入语境须还原为模块名（包加
         // 尾点），否则 .plc 内相对导入错解到顶层（存量缺口顺带闭合）
@@ -608,7 +595,7 @@ static Value n_import_rel(VM& vm, uint32_t args_base, int nargs, Dict*) {
   uint32_t fpin = gc_pin(vm, v_ptrv(full));
   // 尝试一：full 作模块导入（失败/非模块 → 回落）
   Value fnv;
-  if (dict_get(vm, vm.builtins, v_ptrv(pyl_str_c(vm, "__import__")), &fnv)) {
+  if (dict_get_str(vm, vm.builtins, pyl_str_c(vm, "__import__"), &fnv)) {
     Value args[1] = {v_ptrv(full)};
     Value out;
     if (pyl_pcall(vm, fnv, args, 1, &out) == 0 &&
@@ -625,11 +612,11 @@ static Value n_import_rel(VM& vm, uint32_t args_base, int nargs, Dict*) {
   uint32_t bpin = gc_pin(vm, v_ptrv(base));
   Module* bm = nullptr;
   Value bmv;
-  if (dict_get(vm, vm.modules, v_ptrv(base), &bmv) && v_is_ptr(bmv) && v_ptr(bmv)->tt == T_MODULE) {
+  if (dict_get_str(vm, vm.modules, base, &bmv) && v_is_ptr(bmv) && v_ptr(bmv)->tt == T_MODULE) {
     bm = (Module*)v_ptr(bmv);
   } else {
     Value fnv2;
-    if (dict_get(vm, vm.builtins, v_ptrv(pyl_str_c(vm, "__import__")), &fnv2)) {
+    if (dict_get_str(vm, vm.builtins, pyl_str_c(vm, "__import__"), &fnv2)) {
       Value bargs[1] = {v_ptrv(base)};
       if (pyl_pcall(vm, fnv2, bargs, 1, &bmv) == 0 &&
           v_is_ptr(bmv) && v_ptr(bmv)->tt == T_MODULE)
@@ -654,12 +641,10 @@ static Value n_import(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (str_eq(name, pyl_str_c(vm, "__future__"))) {  // v0.12：哑模块（注解恒源码串
     // 已是本语言语义；import 仅为 CPython 脚本兼容，future 特性不逐项区分）
     Value fv;
-    if (dict_get(vm, vm.modules, v_ptrv(name), &fv)) { gc_unpin(vm, pn); return fv; }  // 缓存同对象
+    if (dict_get_str(vm, vm.modules, name, &fv)) { gc_unpin(vm, pn); return fv; }  // 缓存同对象
     Module* fm = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
-    fm->name = nullptr;  // 先清字段（2026-11-23 纪律）
+    fm->name = nullptr;  // 先清字段（2026-11-23 纪律）：gc_alloc 不清零
     fm->globals = nullptr;
-    Rooted<Module*> rfm(vm, fm);  // 构造窗（2026-11-23，ensure_package 同型）：
-                                  // globals 分配/flags 注入的 emergency GC 可收 fm
     fm->name = name;
     fm->globals = pyl_new_dict(vm);
     static const char* FLAGS[] = {  // 常见 future 名（值恒 True——语义已内建或忽略）
@@ -667,8 +652,8 @@ static Value n_import(VM& vm, uint32_t args_base, int nargs, Dict*) {
       "generator_stop", "nested_scopes", "generators", "with_statement",
       "absolute_import", "barry_as_FLUFL" };
     for (const char* fl : FLAGS)
-      dict_set(vm, fm->globals, v_ptrv(pyl_str_c(vm, fl)), VAL_TRUE);
-    dict_set(vm, vm.modules, v_ptrv(name), v_ptrv(fm));
+      dict_set_str(vm, fm->globals, pyl_str_c(vm, fl), VAL_TRUE);
+    dict_set_str(vm, vm.modules, name, v_ptrv(fm));
     gc_unpin(vm, pn);
     return v_ptrv(fm);
   }
@@ -677,22 +662,20 @@ static Value n_import(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(m);
 }
 
-void rt_register_import(VM& vm) {
+void rt_register_import(VM& vm) {  // notneedpin
   // B 级（2026-11-23 NTH 收口轮同型，本轮补齐）：构造窗挂根 + 先清字段
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-  Rooted<Native*> rn(vm, n);
   n->name = nullptr;
   n->name = pyl_str_c(vm, "__import__");
   n->fn = n_import;
   n->user = nullptr;
-  dict_set(vm, vm.builtins, v_ptrv(n->name), v_ptrv(n));
+  dict_set_str(vm, vm.builtins, n->name, v_ptrv(n));
   Native* nr = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-  Rooted<Native*> rnr(vm, nr);
   nr->name = nullptr;
   nr->name = pyl_str_c(vm, "__import_rel__");  // v0.7 相对 from . import x
   nr->fn = n_import_rel;
   nr->user = nullptr;
-  dict_set(vm, vm.builtins, v_ptrv(nr->name), v_ptrv(nr));
+  dict_set_str(vm, vm.builtins, nr->name, v_ptrv(nr));
 }
 
 }  // namespace pyl

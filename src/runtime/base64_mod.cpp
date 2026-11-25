@@ -36,7 +36,7 @@ static const char* KB85 =
     "<=>?@^_`{|}~";
 static const char* KHEX = "0123456789ABCDEF";
 
-static void b_need(VM& vm, Value v, const uint8_t** d, uint32_t* n, const char* who) {
+static void b_need(VM& vm, Value v, const uint8_t** d, uint32_t* n, const char* who) {  // notneedpin
   if (!v_is_byteslike(v))
     pyl_error(vm, EXC_TYPE, "base64: %s expects bytes-like data", who);
   *d = v_bl_data(v);
@@ -45,7 +45,7 @@ static void b_need(VM& vm, Value v, const uint8_t** d, uint32_t* n, const char* 
 
 // 可选 bytes 参（None → nullptr；altchars/map01/ignorechars——1-2 字节小参或
 // ignorechars 短表，读后即弃不跨分配）
-static const uint8_t* b_opt_bytes(VM& vm, Value v, uint32_t* n, const char* who) {
+static const uint8_t* b_opt_bytes(VM& vm, Value v, uint32_t* n, const char* who) {  // notneedpin
   if (v_is_none(v)) {
     *n = 0;
     return nullptr;
@@ -57,7 +57,7 @@ static const uint8_t* b_opt_bytes(VM& vm, Value v, uint32_t* n, const char* who)
 }
 
 // 内核统一 kw 拒绝（私有底座仅位置参——async kw 静默丢弃教训，显式报错）
-static void b_no_kw(VM& vm, Dict* kw) {
+static void b_no_kw(VM& vm, Dict* kw) {  // notneedpin
   if (kw && kw->elive)
     pyl_error(vm, EXC_TYPE, "base64: __base64 kernels take no keyword arguments");
 }
@@ -70,7 +70,7 @@ static bool b_arg_bool(VM& vm, uint32_t args_base, int nargs, int i) {
 // ---------------- b64 ----------------
 
 // 标准表 + '=' 填充；altchars（2 字节）替换表尾 62/63 位（urlsafe 等）
-static void b64_enc(const uint8_t* d, uint32_t n, const uint8_t* alt, std::string& out) {
+static void b64_enc(const uint8_t* d, uint32_t n, const uint8_t* alt, std::string& out) {  // notneedpin
   char tab[64];
   memcpy(tab, KB64, 64);
   if (alt) {
@@ -104,7 +104,7 @@ static void b64_enc(const uint8_t* d, uint32_t n, const uint8_t* alt, std::strin
 // binascii.a2b_base64 同型（strict_mode=validate）：lenient 跳垃圾字符；
 // '=' 位 2/3 补满 quad 即收尾（剩余输入忽略）；位 0/1 跳过；结束残留 quad_pos==1
 // 报字符数、==2/3 报 Incorrect padding。altchars 先映射回标准表位 62/63。
-static void b64_dec(VM& vm, const uint8_t* d, uint32_t n, const uint8_t* alt,
+static void b64_dec(VM& vm, const uint8_t* d, uint32_t n, const uint8_t* alt,  // notneedpin
                     bool strict, std::string& out) {
   int8_t tab[256];
   memset(tab, 0x7f, sizeof(tab));
@@ -176,7 +176,7 @@ static void b64_dec(VM& vm, const uint8_t* d, uint32_t n, const uint8_t* alt,
 
 // ---------------- b32 / b32hex（共用，alphabet 32 字节表参数） ----------------
 
-static void b32_enc(const uint8_t* d, uint32_t n, const uint8_t* alpha, std::string& out) {
+static void b32_enc(const uint8_t* d, uint32_t n, const uint8_t* alpha, std::string& out) {  // notneedpin
   static const int PADCHARS[5] = {0, 6, 4, 3, 1};  // leftover 字节 → '=' 数
   out.reserve(((size_t)n + 4) / 5 * 8 + 8);
   uint32_t i = 0;
@@ -198,7 +198,7 @@ static void b32_enc(const uint8_t* d, uint32_t n, const uint8_t* alpha, std::str
 
 // casefold 扫描中归大写；map01（仅标准表前端使用）：'0'→'O'、'1'→指定字节
 //（CPython maketrans(b'01', b'O'+map01) 同型）；padchars∈{0,1,3,4,6}
-static void b32_dec(VM& vm, const uint8_t* d, uint32_t n, const uint8_t* alpha,
+static void b32_dec(VM& vm, const uint8_t* d, uint32_t n, const uint8_t* alpha,  // notneedpin
                     bool casefold, const uint8_t* map01, std::string& out) {
   if (n % 8)
     pyl_error(vm, EXC_VALUE, "base64: Incorrect padding");
@@ -247,7 +247,7 @@ static void b32_dec(VM& vm, const uint8_t* d, uint32_t n, const uint8_t* alpha,
 
 // ---------------- b16 ----------------
 
-static void b16_enc(const uint8_t* d, uint32_t n, std::string& out) {
+static void b16_enc(const uint8_t* d, uint32_t n, std::string& out) {  // notneedpin
   out.reserve((size_t)n * 2);
   for (uint32_t i = 0; i < n; i++) {
     out.push_back(KHEX[d[i] >> 4]);
@@ -257,7 +257,7 @@ static void b16_enc(const uint8_t* d, uint32_t n, std::string& out) {
 
 // casefold=False 仅收 0-9A-F（CPython b16decode 正则 [^0-9A-F] 校验同型——
 // 小写无 casefold 报错）；casefold=True 归大写同域
-static void b16_dec(VM& vm, const uint8_t* d, uint32_t n, bool casefold, std::string& out) {
+static void b16_dec(VM& vm, const uint8_t* d, uint32_t n, bool casefold, std::string& out) {  // notneedpin
   if (n % 2)
     pyl_error(vm, EXC_VALUE, "base64: Odd-length string");
   int8_t tab[256];
@@ -278,7 +278,7 @@ static void b16_dec(VM& vm, const uint8_t* d, uint32_t n, bool casefold, std::st
 
 // ---------------- b85（RFC 1924） ----------------
 
-static void b85_emit(std::string& out, uint32_t w) {
+static void b85_emit(std::string& out, uint32_t w) {  // notneedpin
   char c[5];
   for (int k = 4; k >= 0; k--) {
     c[k] = KB85[w % 85];
@@ -287,7 +287,7 @@ static void b85_emit(std::string& out, uint32_t w) {
   out.append(c, 5);
 }
 
-static void b85_enc(const uint8_t* d, uint32_t n, std::string& out) {
+static void b85_enc(const uint8_t* d, uint32_t n, std::string& out) {  // notneedpin
   out.reserve(((size_t)n + 3) / 4 * 5 + 5);
   uint32_t i = 0;
   for (; i + 4 <= n; i += 4) {
@@ -306,7 +306,7 @@ static void b85_enc(const uint8_t* d, uint32_t n, std::string& out) {
 }
 
 // 尾部 '~'（表值 84）自动补齐至 5 倍数；补出字节解码后截去
-static void b85_dec(VM& vm, const uint8_t* d, uint32_t n, std::string& out) {
+static void b85_dec(VM& vm, const uint8_t* d, uint32_t n, std::string& out) {  // notneedpin
   int8_t tab[256];
   memset(tab, 0x7f, sizeof(tab));
   for (int i = 0; i < 85; i++) tab[(uint8_t)KB85[i]] = (int8_t)i;
@@ -335,7 +335,7 @@ static void b85_dec(VM& vm, const uint8_t* d, uint32_t n, std::string& out) {
 
 // ---------------- a85（Ascii85） ----------------
 
-static void a85_emit(std::string& out, uint32_t w) {
+static void a85_emit(std::string& out, uint32_t w) {  // notneedpin
   char c[5];
   for (int k = 4; k >= 0; k--) {
     c[k] = (char)(33 + w % 85);  // '!'..'u'
@@ -347,7 +347,7 @@ static void a85_emit(std::string& out, uint32_t w) {
 // foldnuls 恒开（CPython a85encode 同型——全零 4 元组 → 'z'）；foldspaces 时
 // 0x20202020 → 'y'；尾组内部零补齐+截尾（pad=False 语义——pad 由前端预补输入
 // 实现，见 base64.pyl）；截尾前 z/y 还原为 5 字符组（CPython 同型）
-static void a85_enc(const uint8_t* d, uint32_t n, bool foldspaces, std::string& out) {
+static void a85_enc(const uint8_t* d, uint32_t n, bool foldspaces, std::string& out) {  // notneedpin
   out.reserve(((size_t)n + 3) / 4 * 5 + 5);
   uint32_t i = 0;
   for (; i + 4 <= n; i += 4) {
@@ -379,7 +379,7 @@ static void a85_enc(const uint8_t* d, uint32_t n, bool foldspaces, std::string& 
 }
 
 // 'u'×4 哨兵 + (4-cnt) 字节截尾（CPython 同型）；ignorechars 内联跳过
-static void a85_dec(VM& vm, const uint8_t* d, uint32_t n, bool foldspaces,
+static void a85_dec(VM& vm, const uint8_t* d, uint32_t n, bool foldspaces,  // notneedpin
                     const uint8_t* ign, uint32_t ign_n, std::string& out) {
   bool ign_tab[256];
   memset(ign_tab, 0, sizeof(ign_tab));
@@ -418,7 +418,7 @@ static void a85_dec(VM& vm, const uint8_t* d, uint32_t n, bool foldspaces,
 
 // ---------------- 模块函数（NativeFn 包装，仅位置参） ----------------
 
-static Value kb64_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value kb64_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {  // notneedpin
   b_no_kw(vm, kw);
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "base64: b64_encode(data, altchars=None)");
   const uint8_t* d = nullptr;  // R12：规范 §8 创建即 nullptr
@@ -455,7 +455,7 @@ static Value kb64_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return v_ptrv(pyl_new_bytes(vm, out.data(), (uint32_t)out.size()));
 }
 
-static Value kb32_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value kb32_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {  // notneedpin
   b_no_kw(vm, kw);
   if (nargs < 2) pyl_error(vm, EXC_TYPE, "base64: b32_encode(data, alphabet)");
   const uint8_t* d = nullptr;  // R12：规范 §8 创建即 nullptr
@@ -495,7 +495,7 @@ static Value kb32_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return v_ptrv(pyl_new_bytes(vm, out.data(), (uint32_t)out.size()));
 }
 
-static Value kb16_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value kb16_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {  // notneedpin
   b_no_kw(vm, kw);
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "base64: b16_encode(data)");
   const uint8_t* d = nullptr;  // R12：规范 §8 创建即 nullptr
@@ -518,7 +518,7 @@ static Value kb16_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return v_ptrv(pyl_new_bytes(vm, out.data(), (uint32_t)out.size()));
 }
 
-static Value kb85_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value kb85_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {  // notneedpin
   b_no_kw(vm, kw);
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "base64: b85_encode(data)");
   const uint8_t* d = nullptr;  // R12：规范 §8 创建即 nullptr
@@ -529,7 +529,7 @@ static Value kb85_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return v_ptrv(pyl_new_bytes(vm, out.data(), (uint32_t)out.size()));
 }
 
-static Value kb85_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value kb85_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {  // notneedpin
   b_no_kw(vm, kw);
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "base64: b85_decode(data)");
   const uint8_t* d = nullptr;  // R12：规范 §8 创建即 nullptr
@@ -571,29 +571,27 @@ static Value ka85_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return v_ptrv(pyl_new_bytes(vm, out.data(), (uint32_t)out.size()));
 }
 
-static void b_mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {
+static void b_mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {  // notneedpin
   // 构造窗挂根（z_mod_fn 同型）
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-  Rooted<Native*> rn(vm, n);
-  n->name = nullptr;  // 先清：半建窗 emergency traverse 安全
+  n->name = nullptr;  // 先清：gc_alloc 不清零，半建对象被回收扫到时不读垃圾字段
   n->name = pyl_str_c(vm, name);
   n->fn = fn;
   n->user = nullptr;
-  dict_set(vm, m->globals, v_ptrv(n->name), v_ptrv(n));
+  dict_set_str(vm, m->globals, n->name, v_ptrv(n));
 }
 
 }  // namespace
 
-void rt_register_base64_core(VM& vm) {
+void rt_register_base64_core(VM& vm) {  // notneedpin
   // __decimal 同型注册（rt_register_decimal_core 形状）
   Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
   m->name = nullptr;
   m->globals = nullptr;
-  Rooted<Module*> rm(vm, m);
   m->name = pyl_str_c(vm, "__base64");
   m->globals = pyl_new_dict(vm);
-  dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, "__name__")), v_ptrv(m->name));
-  dict_set(vm, vm.modules, v_ptrv(m->name), v_ptrv(m));
+  dict_set_str(vm, m->globals, pyl_str_c(vm, "__name__"), v_ptrv(m->name));
+  dict_set_str(vm, vm.modules, m->name, v_ptrv(m));
 
   b_mod_fn(vm, m, "b64_encode", kb64_encode);
   b_mod_fn(vm, m, "b64_decode", kb64_decode);
