@@ -3081,12 +3081,14 @@ Value pyl_call_kw(VM& vm, Value f, Value* args, uint32_t nargs, Dict* kw) {
   return keep_adopt(vm, r);  // 返回值收养
 }
 
-// pcall 落点恢复（pyl_pcall / pyl_pcall_native 共用）：抛错 longjmp 回到 setjmp 之后
-// 调本函数。冷路径不内联；volatile 快照由调用帧读取后按值传入
-__attribute__((noinline)) static int pcall_land(VM& vm, jmp_buf* jb, jmp_buf* saved,  // notneedpin
+// 落点收口（2026-11-26 从 pcall_land 抽出，pyl_pcall / pyl_pcall_native 与宿主侧保护帧共用）：
+// 抛错 longjmp 回到 setjmp 之后调本函数——GcPause 作废、StrBuf 清理、recover 与 host_calls 按
+// 快照复原、弹掉本层之下全部半压帧、收缩栈顶。不消费 vm.err（调用方自取）。冷路径不内联；
+// 快照由调用帧读取 volatile 后按值传入
+__attribute__((noinline)) void pyl_land_recover(VM& vm, jmp_buf* jb, jmp_buf* saved,  // notneedpin
                                                 Coroutine* entry_co, CallInfo* entry_ci,
-                                                uint32_t entry_top, Value* out,
-                                                uint32_t host_calls0, uint32_t pause_depth0) {
+                                                uint32_t entry_top, uint32_t host_calls0,
+                                                uint32_t pause_depth0) {
   // 本层之下被 longjmp 抛弃的帧里来不及析构的 GcPause 一并作废（禁 GC 计数恢复到进入时的值）
   pyl_gc_pause_land(vm, pause_depth0);
   pyl_sb_cleanup(vm, jb);  // P1-2：本层登记的半成品 StrBuf（native 域 sb 场景）
@@ -3103,6 +3105,15 @@ __attribute__((noinline)) static int pcall_land(VM& vm, jmp_buf* jb, jmp_buf* sa
     }
     stack_shrink_top(co, entry_top);
   }
+}
+
+// pcall 落点恢复（pyl_pcall / pyl_pcall_native 共用）：抛错 longjmp 回到 setjmp 之后
+// 调本函数。冷路径不内联；volatile 快照由调用帧读取后按值传入
+__attribute__((noinline)) static int pcall_land(VM& vm, jmp_buf* jb, jmp_buf* saved,  // notneedpin
+                                                Coroutine* entry_co, CallInfo* entry_ci,
+                                                uint32_t entry_top, Value* out,
+                                                uint32_t host_calls0, uint32_t pause_depth0) {
+  pyl_land_recover(vm, jb, saved, entry_co, entry_ci, entry_top, host_calls0, pause_depth0);
   *out = vm.err;
   vm.err_pending = 0;  // 错误已被本层消费，防止残留污染后续调用
   pyl_gc_pause_exit_check(vm, pause_depth0, "pyl_pcall");

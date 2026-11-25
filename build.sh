@@ -287,7 +287,8 @@ EOF
 fi  # 外层 asan 跳过守卫收口（包住 pylua.dll 与 embed-kit 两段）
 
 # ---- 嵌入示例门禁（编译 + 运行；链接 build/libpylua.a 兼作静态库门禁）----
-for demo in embed_demo stlconv_demo trycall_demo asyncio_embed_demo asyncio_host_demo vmcycle_demo; do
+# apiguard_demo（2026-11-26）：实参个数 / self 校验 / 返回值挂根 / __main__ 环境挂根
+for demo in embed_demo stlconv_demo trycall_demo asyncio_embed_demo asyncio_host_demo vmcycle_demo apiguard_demo; do
   $CXX $CXXFLAGS $INC -o "build/$demo" "examples/$demo.cpp" \
       build/libpylua.a $NET_LIBS -static-libgcc -static-libstdc++ $ASAN_LIB
   "./build/$demo" | grep -q "OK" && echo "example $demo: OK"

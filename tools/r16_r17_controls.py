@@ -317,6 +317,22 @@ expect("恢复委托给共用落点函数、被委托方没有恢复（须报）
                pre=DELEGATE.replace("  pyl_gc_pause_land(vm, pause_depth0);\n", ""))[0]), 1)
 expect("委托名单以外的函数不享受委托（须报）",
        len(r21(CALLER, fname="vm.cpp", pre=DELEGATE, fn="someone_else")[0]), 1)
+# 2026-11-26：pcall 的收口动作抽成 pyl_land_recover，委托链可以传递、也可以跨文件
+CHAIN = ("__attribute__((noinline)) void pyl_land_recover(VM& vm, jmp_buf* jb,  // notneedpin\n"
+         "                                               uint32_t pause_depth0) {\n"
+         "  pyl_gc_pause_land(vm, pause_depth0);\n}\n"
+         "__attribute__((noinline)) static int pcall_land(VM& vm, jmp_buf* jb) {\n"
+         "  pyl_land_recover(vm, jb, 0);\n  return 1;\n}\n")
+expect("委托可以传递：pyl_pcall → pcall_land → pyl_land_recover（不得报）",
+       r21(CALLER, fname="vm.cpp", pre=CHAIN, fn="pyl_pcall"), ([], 1))
+expect("传递链末端没有恢复（须报）",
+       len(r21(CALLER, fname="vm.cpp", fn="pyl_pcall",
+               pre=CHAIN.replace("  pyl_gc_pause_land(vm, pause_depth0);\n", ""))[0]), 1)
+expect("链上函数不在当前文件、也不在跨文件名单（须报）",
+       len(r21(CALLER, fname="vm.cpp", fn="guarded_from")[0]), 1)
+expect("跨文件委托：guarded_from → vm.cpp 的 pyl_land_recover（不得报）",
+       r21(CALLER.replace("pcall_land", "pyl_land_recover"), fname="pylua_api.h",
+           fn="guarded_from"), ([], 1))
 expect("CLI 装载期致命锚（落点后进程退出；不得报）",
        r21("  if (setjmp(fatal_jb)) { return 1; }", fname="pylua_main.cpp"), ([], 1))
 expect("真实源码零命中（不得报）", tc.check_pause_landings(), [])

@@ -901,6 +901,12 @@ int      pyl_pcall(VM& vm, Value f, Value* args, uint32_t nargs, Value* out);  /
 // 失败/脚本异常上抛）被本层接住，*out=异常值、返回 1；走完返回 0。用于"没有脚本可调
 // 对象、但整段都可能抛"的原生序列（threads worker 子 VM 引导）
 int      pyl_pcall_native(VM& vm, void (*fn)(VM&, void*), void* ud, Value* out);
+// 落点收口（2026-11-26）：供宿主侧"带本地 setjmp、落点后继续执行"的保护帧复用 pcall 的
+// 全套恢复动作（GcPause 作废 / StrBuf 清理 / recover·host_calls 复原 / 弹半压帧 / 收缩栈顶）。
+// 不消费 vm.err。快照在 setjmp 之前取（volatile），longjmp 到 setjmp 之后调用
+void     pyl_land_recover(VM& vm, jmp_buf* jb, jmp_buf* saved, Coroutine* entry_co,
+                          CallInfo* entry_ci, uint32_t entry_top, uint32_t host_calls0,
+                          uint32_t pause_depth0);
 bool     exc_is(VM& vm, Value exc, ExcKind kind);       // 异常实例是否属于该内建类别
 bool     pyl_contains(VM& vm, Value item, Value container);  // item in container
 bool     pyl_contains(VM& vm, Value item, Value container, uint32_t dst);  // B 轨
