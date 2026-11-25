@@ -664,11 +664,40 @@ static Value n_round(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 // ---- A2 六内建（2026-11-22）：map/filter（急切列表口径，与 zip/enumerate 一致）、
 // pow（三参模幂）、hex/oct/bin（i64 与 bigint 统一经 bi_to_base_str）----
+
+// 按实参个数 / 基类个数开的暂存数组（2026-11-26，审核报告高危 28）：原先直接按个数 alloca——
+// map / zip / __create_class__ 的实参可达十几万，主线程 2MB 的 C 栈当场溢出。小块（≤ 1KB）仍走
+// 栈上定长缓冲；大块走堆并挂到 StrBuf 登记链（同 SbGuard）：任何抛错出口由落点的
+// pyl_sb_cleanup 释放，正常出口 release()；登记之后 need 失败（OOM）同样由落点收尾
+struct ScratchMem {
+  alignas(8) char inline_buf[1024];
+  StrBuf sb;
+  bool heap = false;
+  void* get(VM& vm, size_t bytes) {
+    if (bytes <= sizeof(inline_buf)) return inline_buf;
+    sb.init();
+    pyl_sb_register(vm, &sb);
+    heap = true;
+    sb.need(vm, (uint32_t)bytes);
+    return sb.p;
+  }
+  void release(VM& vm) {
+    if (!heap) return;
+    pyl_sb_unregister(vm, &sb);
+    sb.free_buf(vm);
+    heap = false;
+  }
+};
+// 个数上限：暂存数组以 uint32 计容量，封顶 2^24 个（单个数组 ≤ 128MB）
+constexpr int SCRATCH_MAX_N = 1 << 24;
+
 static Value n_map(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 2);  // fn + 至少一个可迭代；多位对齐 zip（最短耗尽）
   int nits = nargs - 1;
+  if (nits > SCRATCH_MAX_N) pyl_error(vm, EXC_TYPE, "map() too many iterables");
+  ScratchMem isc, vsc;
+  Value* iters = (Value*)isc.get(vm, (size_t)nits * sizeof(Value));
   RootScope s(vm);  // 迭代器（变长）/ out 由作用域回收；每轮的各迭代器产出另开轮内作用域
-  Value* iters = (Value*)alloca(nits * sizeof(Value));
   // 逐个入作用域（2026-11-24 GC 中止定谳轮，n_zip 同型）：getiter 可跑用户 __iter__——
   // 后位迭代器创建窗会收走前位 fresh 迭代器（原"iters 集元组"整建后才挂根同窗）
   for (int i = 0; i < nits; i++) {  // nokeep: 每轮一个迭代器（个数为界），已由 s.keep 显式挂根
@@ -677,7 +706,7 @@ static Value n_map(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   List* out = pyl_new_list(vm);
   s.keep(v_ptrv(out));
-  Value* vals = (Value*)alloca(nits * sizeof(Value));
+  Value* vals = (Value*)vsc.get(vm, (size_t)nits * sizeof(Value));
   while (true) {
     KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前，轮末放掉本轮入表的项
     int got = 0;
@@ -692,6 +721,8 @@ static Value n_map(VM& vm, uint32_t args_base, int nargs, Dict*) {
     // 内部已自钉 v（object.cpp 同族）——原 pr 钉为双重覆盖
     list_push(vm, out, r);
   }
+  isc.release(vm);
+  vsc.release(vm);
   return v_ptrv(out);
 }
 
@@ -985,12 +1016,16 @@ static Type** c3_merge(VM& vm, Type*** mros, uint32_t* mro_lens, uint32_t nmros,
                        Type** bases, uint32_t nbases, uint32_t* out_n) {
   uint32_t total = nbases;
   for (uint32_t i = 0; i < nmros; i++) total += mro_lens[i];
-  Type** result = (Type**)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (total + 1) * sizeof(Type*));
+  // 结果数组与"各表头下标"同块分配（2026-11-26，审核报告高危 28：heads 原先按基类个数 alloca，
+  // 与结果分属两块——并入后每条出口只释放这一块）
+  Type** result = (Type**)vm.alloc_fn(
+      vm.alloc_ud, nullptr, 0,
+      (size_t)(total + 1) * sizeof(Type*) + (size_t)(nmros + 1) * sizeof(uint32_t));
   if (!result)  // 判空批（2026-11-23 NTH 收口轮）：裸分配失败即 null，即刻抛
                 //（此前 null 写——N=2100/2425/3900/4275 崩点实证）
     pyl_error(vm, EXC_MEMORY, "out of memory (C3 MRO merge)");
   uint32_t rn = 0;
-  uint32_t* heads = (uint32_t*)alloca(sizeof(uint32_t) * (nmros + 1));
+  uint32_t* heads = (uint32_t*)(result + total + 1);
   memset(heads, 0, sizeof(uint32_t) * (nmros + 1));
   uint32_t done = 0;
   while (done == 0) {
@@ -1055,9 +1090,17 @@ static Value n_create_class(VM& vm, uint32_t args_base, int nargs, Dict*) {  // 
   //（与 prim 类型 mro 尾接配套；显式 class A(object) 走同一通路）
   bool inject_object = (bases->len == 0) && vm.object_type != nullptr;
   if (inject_object) nmros = 1;
-  Type*** mros = nmros ? (Type***)alloca(sizeof(Type**) * nmros) : nullptr;
-  uint32_t* mro_lens = nmros ? (uint32_t*)alloca(sizeof(uint32_t) * nmros) : nullptr;
-  Type** base_arr = nmros ? (Type**)alloca(sizeof(Type*) * nmros) : nullptr;
+  // 三张基类表走登记的堆缓冲（2026-11-26，审核报告高危 28：原先按基类个数 alloca，十几万个
+  // 基类即打爆 C 栈）；c3_merge 抛错与下方 MRO 失败的出口都由落点释放
+  ScratchMem scratch;
+  if (nmros > (uint32_t)SCRATCH_MAX_N) pyl_error(vm, EXC_TYPE, "too many base classes");
+  // 布局按对齐排序：mros（8）、base_arr（8）、mro_lens（4）
+  char* raw =
+      (char*)scratch.get(vm, (size_t)nmros * (2 * sizeof(Type*) + sizeof(uint32_t)));
+  Type*** mros = nmros ? (Type***)raw : nullptr;
+  Type** base_arr = nmros ? (Type**)(raw + (size_t)nmros * sizeof(Type**)) : nullptr;
+  uint32_t* mro_lens =
+      nmros ? (uint32_t*)(raw + (size_t)nmros * 2 * sizeof(Type*)) : nullptr;
   for (uint32_t i = 0; i < bases->len; i++) {
     Type* b = (Type*)v_ptr(bases->items[i]);
     mros[i] = b->mro;
@@ -1071,6 +1114,7 @@ static Value n_create_class(VM& vm, uint32_t args_base, int nargs, Dict*) {  // 
   }
   uint32_t merged_n = 0;
   Type** merged = c3_merge(vm, mros, mro_lens, nmros, base_arr, nmros, &merged_n);
+  scratch.release(vm);  // 三张表已消费完
   if (!merged && nmros > 0)
     pyl_error(vm, EXC_TYPE, "Cannot create a consistent method resolution order (MRO) for class '%s'", name->data);
   Type* t = (Type*)gc_alloc(vm, T_TYPE, sizeof(Type) + (merged_n + 1) * sizeof(Type*));
@@ -1392,7 +1436,9 @@ static Value n_all(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 static Value n_zip(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs == 0) return v_ptrv(pyl_new_list(vm));
-  Value* iters = (Value*)alloca(nargs * sizeof(Value));
+  if (nargs > SCRATCH_MAX_N) pyl_error(vm, EXC_TYPE, "zip() too many iterables");
+  ScratchMem isc, vsc;
+  Value* iters = (Value*)isc.get(vm, (size_t)nargs * sizeof(Value));  // 暂存走堆（同 n_map）
   RootScope s(vm);  // 迭代器（变长）/ out 由作用域回收；每轮的各迭代器产出另开轮内作用域
   // 逐个入作用域（2026-11-24 GC 中止定谳轮，对齐 n_map）：getiter 可跑用户 __iter__——
   // 后位迭代器创建窗会收走前位 fresh 迭代器（原"iters 集元组"整建后才挂根同窗）
@@ -1402,7 +1448,7 @@ static Value n_zip(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   List* out = pyl_new_list(vm);
   s.keep(v_ptrv(out));
-  Value* vals = (Value*)alloca(nargs * sizeof(Value));
+  Value* vals = (Value*)vsc.get(vm, (size_t)nargs * sizeof(Value));
   while (true) {
     KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
     int got = 0;
@@ -1414,6 +1460,8 @@ static Value n_zip(VM& vm, uint32_t args_base, int nargs, Dict*) {
     if (got < nargs) break;
     list_push(vm, out, v_ptrv(pyl_new_tuple(vm, vals, (uint32_t)nargs)));
   }
+  isc.release(vm);
+  vsc.release(vm);
   return v_ptrv(out);
 }
 

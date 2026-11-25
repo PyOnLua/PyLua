@@ -241,7 +241,12 @@ static Value rd_randint(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notn
   if (!v_as_int64(vm, ARG(0), &lo) || !v_as_int64(vm, ARG(1), &hi))
     pyl_error(vm, EXC_TYPE, "randint expects ints");
   if (lo > hi) pyl_error(vm, EXC_VALUE, "randint: empty range");
-  return pyl_int(vm, lo + (int64_t)(rng_next() % (uint64_t)(hi - lo + 1)));
+  // 区间宽度按无符号算（2026-11-26，审核报告高危 28）：原先 (uint64_t)(hi - lo + 1) 先做有符号
+  // 加法——randint(-2**63, 2**63-1) 回绕成 0，整数除零直接崩。宽度为 2^64（无符号回绕成 0）
+  // 即整个 i64 域，直接取随机数
+  uint64_t span = (uint64_t)hi - (uint64_t)lo + 1;
+  if (span == 0) return pyl_int(vm, (int64_t)rng_next());
+  return pyl_int(vm, (int64_t)((uint64_t)lo + rng_next() % span));
 }
 static Value rd_seed(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   // v0.12：无参 seed() 用时间熵（CPython 语义）；0 视为重新默认播种

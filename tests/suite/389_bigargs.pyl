@@ -1,0 +1,17 @@
+# 389_bigargs — 审核报告高危 28：① randint 的区间宽度按有符号加法回绕成 0（整数除零崩溃）；
+# ② map / zip 按实参个数直接在 C 栈上 alloca，十几万个实参即栈溢出（此前 0xC00000FD）。
+# 合法 Python，期望输出取自 CPython（zip / map 在本实现是急切列表口径，统一用 list() 包住比较）。
+# 建类的大基类数见 390_classargs。
+import random
+
+x = random.randint(-2**63, 2**63 - 1)
+y = random.randint(-(2**63), 2**63 - 1)
+print(type(x).__name__, -2**63 <= x <= 2**63 - 1, type(y).__name__,
+      random.randint(7, 7), random.randint(-5, -5), random.randint(-3, 3) in range(-3, 4))
+t = list(zip(*[[1]] * 150000))
+print(len(t), len(t[0]), set(t[0]))
+print(list(map(max, *[[1]] * 150000)))
+print(list(map(lambda *a: a[0] + a[1], *[[1, 2]] * 700)), len(list(zip(*[[1, 2]] * 700))))
+D = type('D', (), {})
+print(D.__name__)
+print(len(list(zip(*[[9, 9]] * 20000))), list(map(min, *[[3]] * 20000)))
