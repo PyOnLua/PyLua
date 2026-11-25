@@ -1,0 +1,45 @@
+# 375_iconv_e2big — 审核报告致命 12：POSIX iconv 路径的输出缓冲（64 字节）写满后必须继续转换。
+# 修复前（仅 POSIX）：encode 的输出超过 64 字节时剩余输入被静默丢弃；decode 把剩余输入当成截断
+# 序列报 UnicodeDecodeError；进程边界转码在 256 字节处被截断。Windows 走宽字符 API，输出相同。
+import os
+
+# ---- 长文本往返：各编码输出都远超 64 字节 ----
+for e in ['gbk', 'big5', 'gb18030', 'shift_jis']:
+    s = '中文abc' * 60
+    b = s.encode(e)
+    print(e, len(b), b.decode(e) == s)
+s = 'éüßabc' * 60
+b = s.encode('cp1252')
+print('cp1252', len(b), b.decode('cp1252') == s)
+
+# ---- 压在缓冲边界附近（62..66 字节，跨过 64）----
+for n in range(62, 67):
+    t = 'x' * n
+    print(n, len(t.encode('gbk')), t.encode('gbk').decode('gbk') == t)
+
+# ---- 替换 / 忽略模式：不可编码字符位于多块缓冲之后（cp1252 里没有 best-fit 映射）----
+t = ('é' * 40) + '\u4e2d' + ('é' * 40)
+for mode in ['ignore', 'replace']:
+    b = t.encode('cp1252', mode)
+    want = t.replace('\u4e2d', '?' if mode == 'replace' else '')
+    print(mode, len(b), b.decode('cp1252') == want)
+
+# ---- 解码：非法字节位于多块缓冲之后 ----
+bad = b'\xff' * 100 + b'ok'
+try:
+    bad.decode('gbk')
+    print('bad-strict no error')
+except UnicodeDecodeError:
+    print('bad-strict UnicodeDecodeError')
+print('bad-replace', bad.decode('gbk', 'replace') == '\ufffd' * 100 + 'ok')
+
+# ---- 进程边界转码（256 字节缓冲）：长路径往返 ----
+base = 'build/_375_iconv'
+if not os.path.exists(base):
+    os.mkdir(base)
+name = base + '/' + ('目录' * 40) + '.txt'
+f = open(name, 'w')
+f.write('x')
+f.close()
+print('boundary', os.path.exists(name), len(os.listdir(base)), os.path.isfile(name))
+os.remove(name)

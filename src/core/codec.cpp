@@ -461,7 +461,10 @@ static Bytes* iconv_encode(VM& vm, Str* s, const char* enc, Str* encName, ErrMod
       consumed++;
       continue;
     }
-    break;  // EINVAL/E2BIG：E2BIG 不应发生（外层循环）；EINVAL = 截断，交由结尾
+    // E2BIG = 64 字节缓冲写满：每轮重置 outp/outleft，换一块接着转（2026-11-26，审核报告
+    // 致命 12：原先在此 break，输出超过 64 字节的剩余输入被静默丢弃）；连一个字符都没放下才停
+    if (errno == E2BIG && outleft != sizeof out) continue;
+    break;  // EINVAL = 截断，交由结尾
   }
   {  // 冲刷状态转换器（shift 序列）
     char* outp = out;
@@ -499,6 +502,8 @@ static Str* iconv_decode(VM& vm, const uint8_t* p, uint32_t n, const char* enc, 
       consumed++;
       continue;
     }
+    // E2BIG = 缓冲写满，换一块接着转（同 iconv_encode；原先 break 后下方把剩余输入当成截断报错）
+    if (errno == E2BIG && outleft != sizeof out) continue;
     break;  // EINVAL 截断：strict 在此按对齐 CPython 抛错
   }
   if (inleft > 0 && em == ERR_STRICT) {  // 剩余截断序列
@@ -882,7 +887,8 @@ static char* bconv(const char* s, size_t n, const char* from, const char* to, co
     out.append(buf, sizeof buf - outleft);
     if (r != (size_t)-1) continue;
     if (errno == EILSEQ) { out.append(rep); in++; inleft--; continue; }
-    break;  // EINVAL 截断 / E2BIG 不应发生
+    if (errno == E2BIG && outleft != sizeof buf) continue;  // 缓冲写满：换一块接着转（原先 break → 进程边界转码被截断）
+    break;  // EINVAL 截断 / 缓冲连一个字符都放不下
   }
   iconv_close(cd);
   char* res = (char*)malloc(out.size() + 1);
