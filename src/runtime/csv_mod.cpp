@@ -337,10 +337,14 @@ static void csv_add_char(VM& vm, CsvReader* r, uint32_t c, const uint8_t* src,
                          uint32_t adv, int64_t limit) {
   if ((int64_t)r->field_len >= limit)
     csv_throw(vm, "field larger than field limit (%ld)", (long)limit);
-  if (r->field_blen + 4 > r->field_cap) {
-    uint32_t nc = r->field_cap ? r->field_cap * 2 : 4096;
-    r->field = (uint8_t*)pyl_realloc_checked(vm, r->field, r->field_cap, nc);
-    r->field_cap = nc;
+  if ((uint64_t)r->field_blen + 4 > r->field_cap) {
+    // 容量按 64 位算并设硬上限（2026-11-26，审核报告高危 33）：原先 field_cap * 2 是 uint32_t，
+    // ≥ 2^31 时回绕成 0——分配器按新尺寸 0 释放旧块并返回空，抛 MemoryError 后 r->field 悬垂，
+    // 回收钩子再次 free
+    uint64_t nc = r->field_cap ? (uint64_t)r->field_cap * 2 : 4096;
+    if (nc > 0x7FFFFFFFull) csv_throw(vm, "field too large");
+    r->field = (uint8_t*)pyl_realloc_checked(vm, r->field, r->field_cap, (uint32_t)nc);
+    r->field_cap = (uint32_t)nc;
   }
   if (src && adv) {
     memcpy(r->field + r->field_blen, src, adv);

@@ -1,0 +1,27 @@
+# 393_gz_multi — 审核报告高危 33：gzip 多成员解压的总量上限。单个成员受 256MB 上限约束，但原先
+# 逐成员往结果里追加、对总量不设限——3 个 90MB 的成员（压缩后共约 260KB）解出 283MB 不报错。
+# 期望输出手工核验冻结。suite 自仓库根运行；解到上限即抛，耗时不长。
+import gzip
+import os
+
+BASE = 'build/_393_gz'
+if not os.path.exists(BASE):
+    os.mkdir(BASE)
+MB = 1024 * 1024
+one = gzip.compress(b'\x00' * (90 * MB))
+path = BASE + '/multi.gz'
+f = open(path, 'wb')
+for i in range(3):
+    f.write(one)
+f.close()
+d = open(path, 'rb').read()
+os.remove(path)
+print('compressed small:', len(d) < 400000)
+try:
+    gzip.decompress(d)
+    print('no error')
+except gzip.BadGzipFile as e:
+    print('BadGzipFile', 'too large' in str(e))
+d = one + one                      # 两个成员 = 180MB，在上限内：多成员仍可正常解
+out = gzip.decompress(d)
+print('two members:', len(out) == 180 * MB, out[0] == 0, out[-1] == 0)

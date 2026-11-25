@@ -85,8 +85,13 @@ static void z_inflate_stream(VM& vm, const uint8_t* src, size_t n, int wbits,
     zs.avail_out = sizeof(buf);
     int rc = mz_inflate(&zs, MZ_NO_FLUSH);
     out.append(buf, sizeof(buf) - zs.avail_out);
+    // 出错路径先放掉已解出的数据再抛（2026-11-26，审核报告高危 38）：报错走 longjmp，std::string
+    // 的析构不执行——一次超限的解压会漏掉 512MB。释放用 std::string().swap(x)（与空串交换，临时
+    // 对象析构时放掉原缓冲）——`x = std::string()` 的移动赋值在本工具链上保留原缓冲（实测
+    // 长度归零、容量仍是 512MB）
     if (out.size() > Z_OUT_MAX) {
       mz_inflateEnd(&zs);
+      std::string().swap(out);
       zthrow(vm, "decompressed data too large (limit %llu bytes)", (unsigned long long)Z_OUT_MAX);
     }
     if (rc == MZ_STREAM_END) {
@@ -95,11 +100,13 @@ static void z_inflate_stream(VM& vm, const uint8_t* src, size_t n, int wbits,
       if (zs.avail_out == 0) continue;        // 缓冲满：继续扩
       if (zs.avail_in == 0) {                 // 输入耗尽仍非 STREAM_END：截断
         mz_inflateEnd(&zs);
+        std::string().swap(out);
         zthrow(vm, "invalid or truncated data");
       }
       continue;
     } else {
       mz_inflateEnd(&zs);
+      std::string().swap(out);
       zthrow(vm, "invalid or corrupted data (inflate rc=%d)", rc);
     }
   }
@@ -140,16 +147,27 @@ static void z_gzip_decompress(VM& vm, const uint8_t* src, size_t n, std::string&
     size_t consumed = 0;
     z_inflate_stream(vm, src + p, n - p, -15, body, &consumed);
     size_t t = p + consumed;
-    if (n - t < 8)
-      zthrow(vm, "truncated gzip trailer");
+    // 成员解出之后的任何报错都先放掉 body / out（同上：longjmp 不跑析构，body 可达 256MB）
+    auto fail = [&](const char* msg) {
+      std::string().swap(body);
+      std::string().swap(out);
+      zthrow(vm, "%s", msg);
+    };
+    if (n - t < 8) fail("truncated gzip trailer");
     uint32_t crc = (uint32_t)src[t] | ((uint32_t)src[t + 1] << 8) |
                    ((uint32_t)src[t + 2] << 16) | ((uint32_t)src[t + 3] << 24);
     uint32_t isize = (uint32_t)src[t + 4] | ((uint32_t)src[t + 5] << 8) |
                      ((uint32_t)src[t + 6] << 16) | ((uint32_t)src[t + 7] << 24);
     if (crc != (uint32_t)mz_crc32(0, (const mz_uint8*)body.data(), body.size()))
-      zthrow(vm, "CRC check failed");
-    if (isize != (uint32_t)body.size())
-      zthrow(vm, "length check failed");
+      fail("CRC check failed");
+    if (isize != (uint32_t)body.size()) fail("length check failed");
+    // 多成员的总量上限（2026-11-26，审核报告高危 33）：z_inflate_stream 只管单个成员，原先
+    // 逐成员 append 对总量没有限制——3 个 90MB 的成员解出 283MB，越过 256MB 上限
+    if (out.size() + body.size() > Z_OUT_MAX) {
+      std::string().swap(body);
+      std::string().swap(out);
+      zthrow(vm, "decompressed data too large (limit %llu bytes)", (unsigned long long)Z_OUT_MAX);
+    }
     out.append(body);
     pos = t + 8;
   }
