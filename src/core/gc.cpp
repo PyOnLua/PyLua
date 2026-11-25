@@ -1084,6 +1084,18 @@ void gc_full(VM& vm) {
     if (tn > 0) _write(2, tb, (unsigned)tn);
   }
 #endif
+  // 🔴 增量周期进行中（PROPAGATE）：先把这一轮按正常路径走完，再从 PAUSE 起新的整程。
+  // 不能直接 major_start 重来（2026-11-25，审核报告坐实并复现）：它会再翻一次白、丢掉灰栈
+  //（gray_n = 0），而 mark_obj_gray 见灰 / 黑就返回——中断那一刻已入灰栈未遍历（灰）和
+  // 已遍历（黑）的对象都不再被遍历；二次翻白后清扫判死认的"另一白"又恰是本轮开始之后
+  // 新分配的对象。只经它们可达的新对象没人标，被整程清扫放掉：往灰着的老容器里存一个
+  // 新对象再 gc.collect()，容器里留下悬垂指针。触发口不止脚本——os.remove / os.rename、
+  // native 直调、OOM 补救（gc_check 入口）都会在标记途中调到这里。
+  // 下面两步就是 major_step 见灰栈空时做的那两步（Lua 5.3 luaC_fullgc"先完成当前周期"同型）
+  if (g.phase != GCS_PAUSE) {
+    propagate_all(vm, false);
+    major_atomic(vm);
+  }
   major_start(vm);
   propagate_all(vm, false);
   major_atomic(vm);  // 根重扫 + 掏灰 + 整程清扫 + 收尾（一步到位）

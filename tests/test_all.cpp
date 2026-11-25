@@ -2005,6 +2005,98 @@ static void test_inc_barrier() {
   mark("[ibar] done\n");
 }
 
+// ============ 全量回收撞上进行中的增量标记（2026-11-25，审核报告坐实）============
+// 根因：gc_full 在增量 major 的 PROPAGATE 阶段被调用时直接 major_start 重来——再翻一次白、
+// 丢掉灰栈。mark_obj_gray 见灰 / 黑就返回：中断那一刻灰着（已入栈未遍历）和黑着（已遍历）
+// 的对象都不再被遍历；二次翻白后清扫判死认的"另一白"恰是本轮开始之后新分配的对象，只经
+// 它们可达的新对象就被整程清扫放掉。修法：入口先把这一轮走完，再从 PAUSE 起新整程。
+// 触发口：gc.collect()、os.remove / os.rename、native 直调、OOM 补救。
+// 判据是"对象还在堆链上"——不读已释放的内存，不开投毒也能确定地判出来。
+// 配 PYLUA_GC_POISON=1 跑：被误收的对象 tt 被投成 0xFF。
+static bool gf_on_heap(VM& vm, GCObject* o) {
+  for (GCObject* x = vm.gc.objects; x; x = x->next)
+    if (x == o) return true;
+  return false;
+}
+
+// 强制启动一轮增量 major：下一次 gc_check 先做一次 minor，再因为"存活量翻倍"启动周期。
+// 返回时根刚入灰栈、一个都还没弹出
+static bool gf_enter_propagate(VM& vm) {
+  vm.gc.live_bytes_last_major = 0;
+  vm.gc.young_bytes = vm.gc.total_bytes + (1u << 20);
+  gc_check(vm);
+  return vm.gc.phase == GCS_PROPAGATE;
+}
+
+static void test_gc_full_midprop() {
+  mark("[gfull] enter\n");
+  VM* vm = vm_create();
+  // stress 档跳过：那种模式下每个 gc_check 都直接做全量回收，进不了"增量标记进行中"这个阶段
+  if (vm->gc.stress == 0) {
+    // G：标记开始时作为根入灰栈，此后一直灰着、未遍历。B：进标记阶段后从灰栈里摘出来再涂黑
+    //（不摘的话走完这一轮时它照样会被遍历，测到的就不是"被跳过的黑对象"）
+    List* G = pyl_new_list(*vm);
+    List* B = pyl_new_list(*vm);
+    uint32_t pg = gc_pin(*vm, v_ptrv(G));
+    uint32_t pb = gc_pin(*vm, v_ptrv(B));
+    gc_full(*vm);  // 晋升 OLD；相位 PAUSE
+    CHECK(vm->gc.phase == GCS_PAUSE);
+    CHECK(gf_enter_propagate(*vm));
+    CHECK(ib_color((GCObject*)G) == GC_GRAY);
+    {
+      uint32_t n = vm->gc.gray_n;
+      bool found = false;
+      for (uint32_t i = 0; i < n; i++) {
+        if (vm->gc.gray[i] == (GCObject*)B) {
+          vm->gc.gray[i] = vm->gc.gray[--n];
+          found = true;
+          break;
+        }
+      }
+      CHECK(found);
+      vm->gc.gray_n = n;
+      ib_paint((GCObject*)B, GC_BLACK);  // B 的内容为空，涂黑不漏标
+    }
+    uint16_t cur_white = (uint16_t)(vm->gc.current_white & 1);
+    // ① 新对象 N1 放进灰着的 G：写屏障不动（只管黑的持有者），N1 只经 G 可达
+    Value n1 = rd_new_marked(*vm, 11);
+    list_push(*vm, G, n1);
+    CHECK(ib_color((GCObject*)G) == GC_GRAY);
+    CHECK(ib_color(v_ptr(n1)) == cur_white);  // 本轮新分配 = 当前白
+    // ② 新列表 N2 里装着新对象 N3，再把 N2 放进黑色的 B：屏障把 N2 标灰；N3 是 N2 还白着时
+    // 放进去的，没人标它——N2 若不被遍历，N3 就丢了
+    Value n3 = rd_new_marked(*vm, 33);
+    List* n2 = pyl_new_list(*vm);
+    list_push(*vm, n2, n3);
+    list_push(*vm, B, v_ptrv(n2));
+    CHECK(ib_color((GCObject*)n2) == GC_GRAY);
+    CHECK(ib_color((GCObject*)B) == GC_BLACK);
+    // ③ 本轮新分配的垃圾（谁也不引用）
+    Value junk = rd_new_marked(*vm, 44);
+    CHECK(gf_on_heap(*vm, v_ptr(junk)));
+    // 全量回收撞上进行中的标记
+    gc_full(*vm);
+    CHECK(vm->gc.phase == GCS_PAUSE);
+    // ①② 三个新对象都活着、内容完好
+    CHECK(gf_on_heap(*vm, v_ptr(n1)));
+    CHECK(G->size == 1 && rd_list_ok(*vm, G->items[0], 11));
+    CHECK(gf_on_heap(*vm, (GCObject*)n2) && gf_on_heap(*vm, v_ptr(n3)));
+    CHECK(B->size == 1);
+    List* l2 = (List*)v_ptr(B->items[0]);
+    CHECK(l2->size == 1 && rd_list_ok(*vm, l2->items[0], 33));
+    // ③ 垃圾被收掉：gc.collect() 的语义是"现在就把垃圾收干净"。只走完被打断的周期、不再起
+    // 一轮的话它收不掉（那一轮里它是当前白）——所以必须是"先走完、再起一轮"
+    CHECK(!gf_on_heap(*vm, v_ptr(junk)));
+    // 再收一轮，确认稳定
+    gc_full(*vm);
+    CHECK(gf_on_heap(*vm, v_ptr(n1)) && gf_on_heap(*vm, (GCObject*)n2) && gf_on_heap(*vm, v_ptr(n3)));
+    gc_unpin(*vm, pb);
+    gc_unpin(*vm, pg);
+  }
+  vm_destroy(vm);
+  mark("[gfull] done\n");
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
@@ -2048,6 +2140,7 @@ int main(int argc, char** argv) {
     {"parked_return", test_parked_return},
     {"rem_dedup", test_rem_dedup},
     {"inc_barrier", test_inc_barrier},
+    {"gc_full_midprop", test_gc_full_midprop},
   };
   for (const Entry& e : T) {
     bool run = argc <= 1;
