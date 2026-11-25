@@ -2482,6 +2482,11 @@ enter_loop:;
             if (ic->key2 == 3 && f2->tt == T_FUNCTION &&
                 !(((Function*)f2)->p->flags & PF_GENERATOR)) {
               stack_grow(vm, vm.co, fi + nargs + 3 + 64);
+              // 先抬升再写实参区（2026-11-25，审核报告"高危 7"；与下方 key2==4 分支和慢路径同序）：
+              // 原先 memmove 先于抬升，抬升推迟到 push_pyframe——实参数 + 1 大于被调 maxstack 时
+              // frame_top < cleared_from，违背 stack_raise_top 的契约（APICHECK 档可中止）
+              if (vm.co->stack_top < fi + nargs + 3)
+                stack_raise_top(vm.co, fi + nargs + 3, fi + nargs + 2);
               memmove(vm.co->stack + fi + 2, vm.co->stack + fi + 1, nargs * sizeof(Value));
               vm.co->stack[fi + 1] = b->self;
               vm.co->stack[fi] = b->func;
@@ -2599,6 +2604,9 @@ enter_loop:;
         // close_upvals_from(base) 与 base_off = base - co->stack 用的是已释放的旧栈指针，
         // 算出垃圾偏移做越界 memmove（2026-11-25 审核报告坐实并复现：帧落在栈顶余量 < 67 槽处
         // 的绑定方法尾调用，访问冲突崩溃）
+        // 先抬升再写实参区（同 CALL 的 IC 分支与慢路径，2026-11-25）：原先 memmove 先于抬升
+        if (co->stack_top < fi + nargs + 3)
+          stack_raise_top(co, fi + nargs + 3, fi + nargs + 2);  // +2 暂存槽清残留（实参区已含 self）
         memmove(co->stack + fi + 2, co->stack + fi + 1, nargs * sizeof(Value));
         co->stack[fi + 1] = b->self;
         co->stack[fi] = b->func;
