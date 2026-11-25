@@ -124,13 +124,22 @@ static Value n_print(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     if (dict_get_str(vm, kw, pyl_str_c(vm, "file"), &v)) {
       if (v_is_ptr(v) && v_ptr(v)->tt == T_FILE) {
         outf = (File*)v_ptr(v);
-        out = file_stream(vm, outf);
+        // 已关闭的文件直接拒绝（2026-11-25，审核报告"致命 27"）：此前不查 closed 也不查空流，
+        // print("x", file=f) 在 f.close() 之后静默成功（CPython 抛 ValueError）
+        if (outf->closed || !(out = file_stream(vm, outf)))
+          pyl_error(vm, EXC_VALUE, "I/O operation on closed file");
       }
       else if (!v_is_none(v)) pyl_error(vm, EXC_TYPE, "file must be a file object");
     }
     if (dict_get_str(vm, kw, pyl_str_c(vm, "flush"), &v)) flush = pyl_truthy(vm, v);
   }
   auto put = [&](Str* s) {  // enc==null（含 sys 流）快路径与旧行为逐字节一致
+    if (outf) {
+      // 下面的 pyl_strvalue 会跑用户 __str__：其间文件可能被 close()——缓存的 out 已被 fclose 释放，
+      // 继续写就是 UAF（实测：后面的实参写进了回调里新打开的另一个文件）。每次落笔前复查并重取流
+      if (outf->closed || !(out = file_stream(vm, outf)))
+        pyl_error(vm, EXC_VALUE, "I/O operation on closed file");
+    }
     if (outf && outf->enc) {
       Bytes* b = pyl_codec_encode(vm, s, outf->enc, outf->errs);
       fwrite(b->data, 1, b->len, out);

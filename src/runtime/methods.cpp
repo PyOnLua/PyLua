@@ -1671,6 +1671,11 @@ static Value m_file_write(VM& vm, uint32_t args_base, int nargs, Dict*) {
     return pyl_int(vm, (int64_t)w);
   }
   Str* s = pyl_strvalue(vm, dv);
+  // pyl_strvalue 跑了用户 __str__：其间文件可能被 close()——上面的 fp 已被 fclose 释放，继续写就是
+  // UAF（实测：本该写给 f 的内容写进了回调里新打开的 g）。每次落笔前复查并重取流
+  //（2026-11-25，审核报告"致命 27"；CPython 同样抛 ValueError）
+  file_check_open(vm, f);
+  fp = file_stream(vm, f);
   if (f->enc) {  // v0.11 非 UTF-8 文本写：编码后落盘（utf-16/32 每次 write 均带 BOM——
     // 构造窗（2026-11-23）：__str__ 产物 s 无根跨 encode 分配窗——钉住
     Bytes* b = pyl_codec_encode(vm, s, f->enc, f->errs);  // 建议整文件单次 write，文档化差异）
@@ -1691,6 +1696,7 @@ static Value m_file_writelines(VM& vm, uint32_t args_base, int nargs, Dict*) {
     KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前
     if (!ig.next(&out)) break;
     Str* s = pyl_strvalue(vm, out);
+    file_check_open(vm, f);  // 同 m_file_write：__str__ 里可能关了文件（此前拿到空流照样传给 fwrite）
     fwrite(s->data, 1, s->len, file_stream(vm, f));
   }
   return VAL_NONE;
