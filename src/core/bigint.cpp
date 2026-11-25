@@ -59,6 +59,26 @@ bool bi_as_i64_signed(const BigInt* b, int64_t* out) {  // notneedpin
       *out = INT64_MIN;
       return true;
     }
+    return false;
+  }
+  if (b->len == 3) {
+    // 3 肢：幅度 ∈ [10^18, 10^27)。int64 装得下的那一截（[10^18, 2^63)）同样必须规范化回 int
+    //（2026-11-25，核实代理顺带发现、不在审核报告里）：此前只认 2 肢以内，(1 << 62)、
+    //(10**19)//2、2**63-1、abs(-(1 << 62)) 这类值留在 BigInt 表示里——与同一数值的 int 表示
+    // == 和 hash 都不相等、字典里成两个键、math.gcd / random.randrange 报 TypeError
+    //（"三整数表示同值同哈希"的互斥域不变量被打破）。幅度 < 10^9 × 10^18 = 10^27，
+    // 128 位累加不回绕
+    const unsigned __int128 B2 = (unsigned __int128)BI_BASE * BI_BASE;
+    unsigned __int128 m = (unsigned __int128)b->limbs[2] * B2 +
+                          (unsigned __int128)b->limbs[1] * BI_BASE + b->limbs[0];
+    if (m <= (unsigned __int128)INT64_MAX) {
+      *out = b->neg ? -(int64_t)m : (int64_t)m;
+      return true;
+    }
+    if (b->neg && m == (unsigned __int128)INT64_MAX + 1) {
+      *out = INT64_MIN;
+      return true;
+    }
   }
   return false;
 }
