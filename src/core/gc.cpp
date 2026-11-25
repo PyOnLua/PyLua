@@ -316,17 +316,25 @@ static void gc_trav_proto(VM& vm, GCObject* o) {  // notneedpin
   if (p->name) gc_mark_value(vm, v_ptrv(p->name));
   if (p->source) gc_mark_value(vm, v_ptrv(p->source));
   if (p->module_name) gc_mark_value(vm, v_ptrv(p->module_name));
-  for (uint32_t i = 0; i < p->nk; i++) gc_mark_value(vm, p->k[i]);
-  for (uint32_t i = 0; i < p->nprotos; i++) gc_mark_value(vm, v_ptrv(p->protos[i]));
-  for (uint32_t i = 0; i < p->nupvals; i++)
-    if (p->upvals[i].name) gc_mark_value(vm, v_ptrv(p->upvals[i].name));
+  // 五个数组判空（2026-11-26，审核报告致命 18）：分配失败留下的"计数非零、指针为空"的
+  // 半建 Proto 不得在遍历时取下标——与 gc_trav_function 同型；构造点已改成成对写入，这是兜底
+  if (p->k)
+    for (uint32_t i = 0; i < p->nk; i++) gc_mark_value(vm, p->k[i]);
+  if (p->protos)
+    for (uint32_t i = 0; i < p->nprotos; i++)
+      if (p->protos[i]) gc_mark_value(vm, v_ptrv(p->protos[i]));  // 槽可为空：v_ptrv(nullptr) 会解引用
+  if (p->upvals)
+    for (uint32_t i = 0; i < p->nupvals; i++)
+      if (p->upvals[i].name) gc_mark_value(vm, v_ptrv(p->upvals[i].name));
   // param_names（2026-11-22 批2 法证补）：bind_args 的 kw 匹配读此裸 Str** 数组
   //（vm.cpp "unexpected keyword argument" 路径）——strtab 撤根前靠驻留恒活隐形，
   // 撤根后不挂根即被扫（suite 243/247/254/280/286-288 族 kw 全线崩）
-  for (uint32_t i = 0; i < p->nparam_names; i++)
-    if (p->param_names[i]) gc_mark_value(vm, v_ptrv(p->param_names[i]));
-  for (uint32_t i = 0; i < p->nkwonly; i++)
-    if (p->kwonly_names[i]) gc_mark_value(vm, v_ptrv(p->kwonly_names[i]));
+  if (p->param_names)
+    for (uint32_t i = 0; i < p->nparam_names; i++)
+      if (p->param_names[i]) gc_mark_value(vm, v_ptrv(p->param_names[i]));
+  if (p->kwonly_names)
+    for (uint32_t i = 0; i < p->nkwonly; i++)
+      if (p->kwonly_names[i]) gc_mark_value(vm, v_ptrv(p->kwonly_names[i]));
   if (p->ics)  // 内联缓存槽的 val 是 GC 引用
     for (uint32_t i = 0; i < p->ncode; i++)
       if (p->ics[i].valid) gc_mark_value(vm, p->ics[i].val);

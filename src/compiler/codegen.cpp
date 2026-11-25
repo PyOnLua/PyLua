@@ -1230,9 +1230,11 @@ struct Codegen {
     p->source = fs->source;
     p->module_name = nullptr;
     p->annot = fs->annot;  // v0.12：注解源码串（GC trav 挂根）
-    p->ncode = (uint32_t)fs->code.size();
+    // 各数组一律"指针到手才写计数"（2026-11-26，审核报告致命 18）：原先先写计数再分配，
+    // 失败留下"计数非零、指针为空"的半建 Proto；现在失败的半建对象计数恒 0
     p->code = (Instruction*)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->code.size() + 1) * sizeof(Instruction));
     if (!p->code) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }  // A10
+    p->ncode = (uint32_t)fs->code.size();
     memcpy(p->code, fs->code.data(), fs->code.size() * sizeof(Instruction));
     p->lines = (uint32_t*)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->lines.size() + 1) * sizeof(uint32_t));
     if (!p->lines) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }  // A10
@@ -1243,35 +1245,35 @@ struct Codegen {
       if (!p->cols) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }  // 判空批（2026-11-23）：裸分配返 NULL 即空指针写
       memcpy(p->cols, fs->cols.data(), fs->cols.size() * sizeof(uint16_t));
     }
-    p->nk = (uint32_t)fs->k.size();
     p->k = (Value*)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->k.size() + 1) * sizeof(Value));
     if (!p->k) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }
+    p->nk = (uint32_t)fs->k.size();
     memcpy(p->k, fs->k.data(), fs->k.size() * sizeof(Value));
-    p->nprotos = (uint16_t)fs->protos.size();
     p->protos = (Proto**)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->protos.size() + 1) * sizeof(Proto*));
     if (!p->protos) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }
+    p->nprotos = (uint16_t)fs->protos.size();
     memcpy(p->protos, fs->protos.data(), fs->protos.size() * sizeof(Proto*));
     if (fs->upvals.size() + 1 > 255) { *fs->err = {fs->cur_line, "too many upvalues"}; return nullptr; }  // A8：防 uint8 截断
-    p->nupvals = (uint8_t)(fs->upvals.size() + 1);  // env 0 号
     p->upvals = (UpvalDesc*)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->upvals.size() + 1) * sizeof(UpvalDesc));
     if (!p->upvals) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }
+    p->nupvals = (uint8_t)(fs->upvals.size() + 1);  // env 0 号
     p->upvals[0] = {fs->intern_c("<env>"), 0, 0};
     for (size_t i = 0; i < fs->upvals.size(); i++) {
       p->upvals[i + 1].name = fs->upvals[i].name;
       p->upvals[i + 1].instack = fs->upvals[i].instack;
       p->upvals[i + 1].idx = fs->upvals[i].idx;
     }
-    p->nparam_names = (uint8_t)param_names.size();
     p->param_names = (Str**)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (param_names.size() + 1) * sizeof(Str*));
     if (!p->param_names) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }
+    p->nparam_names = (uint8_t)param_names.size();
     memcpy(p->param_names, param_names.data(), param_names.size() * sizeof(Str*));
-    p->nkwonly = (uint8_t)kwonly_names.size();
     p->kwonly_names = (Str**)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (kwonly_names.size() + 1) * sizeof(Str*));
     if (!p->kwonly_names) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }
+    p->nkwonly = (uint8_t)kwonly_names.size();
     memcpy(p->kwonly_names, kwonly_names.data(), kwonly_names.size() * sizeof(Str*));
-    p->ntry = (uint16_t)fs->tryb.size();
     p->tryb = (TryBlock*)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->tryb.size() + 1) * sizeof(TryBlock));
     if (!p->tryb) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }
+    p->ntry = (uint16_t)fs->tryb.size();
     for (size_t i = 0; i < fs->tryb.size(); i++) {
       p->tryb[i].start = fs->tryb[i].start;
       p->tryb[i].end = fs->tryb[i].end;
