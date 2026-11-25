@@ -1,0 +1,38 @@
+# 382_iso2022j_err — 带状态代码页（iso-2022-jp）解码的错误路径（审核报告高危 15 同族）。
+# 合法输入整段解码；非法输入在控制字节（ESC / SO / SI）之前切段定位。这里只钉"不崩、不挂、
+# 结果形态"：严格模式抛 UnicodeDecodeError；replace 含 U+FFFD；ignore 不含；20 万随机字节在
+# 限定时间内跑完（曾经每个坏字节后重试整个余量，平方级，实测 179 秒）。替换的逐字节细节不断言。
+# 期望输出手工核验冻结。
+import time
+E = 'iso-2022-jp'
+good = '中文'.encode(E)
+bad_inputs = [b'\x81abc', b'ab\x81', b'\x1b', b'\x1b$', b'ab\x1b$', good + b'\x81', b'\x1b$B$',
+              b'\x1b$B\x81', b'\xff' * 10, good[:3] + b'\x81' + good[3:], b'\x1b$B$3\x1b',
+              good + good, good[:-3]]
+for raw in bad_inputs:
+    try:
+        raw.decode(E)
+        strict = 'no error'
+    except UnicodeDecodeError:
+        strict = 'UnicodeDecodeError'
+    rep = raw.decode(E, 'replace')
+    ign = raw.decode(E, 'ignore')
+    has_bad = '\ufffd' in rep
+    print(strict, has_bad == (strict == 'UnicodeDecodeError'), '\ufffd' not in ign)
+
+# 确定性伪随机的大段字节：三种模式都要跑完
+seed = 12345
+buf = bytearray()
+for i in range(200000):
+    seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+    buf.append(seed >> 16 & 0xFF)
+t0 = time.monotonic()
+n_ign = len(bytes(buf).decode(E, 'ignore'))
+n_rep = len(bytes(buf).decode(E, 'replace'))
+try:
+    bytes(buf).decode(E)
+    strict = 'no error'
+except UnicodeDecodeError:
+    strict = 'UnicodeDecodeError'
+dt = time.monotonic() - t0
+print(strict, n_rep > n_ign, dt < 10)

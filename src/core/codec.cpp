@@ -65,6 +65,7 @@ const CpEnt WIN_CPS[] = {
   {"iso-8859-15", 28605}, {"iso-8859-8", 28598}, {"iso-8859-9", 28599},
   {"koi8-r", 20866}, {"koi8-u", 21866},
   {"euc-kr", 51949}, {"euc-jp", 20932}, {"iso-2022-jp", 50220},
+  {"iso2022-jp", 50220}, {"iso2022jp", 50220},  // CPython 同名别名（归一名把 _ 换成 -）
   {"cp950", 950}, {"cp949", 949}, {"cp932", 932},
 };
 
@@ -355,46 +356,448 @@ static Str* tbl_decode(VM& vm, const uint8_t* p, uint32_t n, EncKind k, Str* enc
 
 #ifdef _WIN32
 // ---- Win 路径：经 UTF-16 中转（逐码点循环——非热路径，简单正确优先）----
+
+// 不接受 lpUsedDefaultChar 的代码页（ISO-2022 / EUC / GB18030 族）：传了即 ERROR_INVALID_PARAMETER
+//——原先一律传，iso-2022-jp 因此恒失败（2026-11-26，审核报告高危 15；各页态度为实测）。它们带
+// 状态（ISO-2022 的转义序列），必须按连续段整段转换——逐字符转换每个字都带一套转义序列，与
+// CPython 的输出不同；不可映射的字符被静默换成默认字符、无从得知，只能靠回译比对判定
+static bool cp_no_default_char(uint32_t cp) {  // notneedpin
+  return (cp >= 50220 && cp <= 50229) || cp == 51932 || cp == 51936 || cp == 54936 ||
+         cp == 50273 || (cp >= 57002 && cp <= 57011);
+}
+
+// [src, src + n) 整段编码 → malloc 缓冲。返回 0 成功 / -1 转换失败 / -2 内存不足
+static int win_encode_run(uint32_t cp, const wchar_t* src, int n, char** out, int* out_len) {  // notneedpin
+  *out = nullptr;
+  *out_len = 0;
+  if (n <= 0) {
+    *out = (char*)malloc(1);
+    if (!*out) return -2;
+    (*out)[0] = 0;
+    return 0;
+  }
+  int need = WideCharToMultiByte((UINT)cp, 0, src, n, nullptr, 0, nullptr, nullptr);
+  if (need <= 0) return -1;
+  char* buf = (char*)malloc((size_t)need + 1);
+  if (!buf) return -2;
+  int got = WideCharToMultiByte((UINT)cp, 0, src, n, buf, need, nullptr, nullptr);
+  if (got != need) {
+    free(buf);
+    return -1;
+  }
+  buf[got] = 0;
+  *out = buf;
+  *out_len = got;
+  return 0;
+}
+
+// 回译比对：[b, b + n) 解回 UTF-16 后与 [src, src + wn) 逐单元相同 ⇔ 无替换地可映射。
+// 解码不带 MB_ERR_INVALID_CHARS——ISO-2022 族不支持该标志（连合法序列都解不回）
+static bool win_roundtrip_eq(uint32_t cp, const char* b, int n, const wchar_t* src, int wn) {  // notneedpin
+  int bn = MultiByteToWideChar((UINT)cp, 0, b, n, nullptr, 0);
+  if (bn != wn) return false;
+  wchar_t stackbuf[64];
+  wchar_t* back = bn <= (int)(sizeof(stackbuf) / sizeof(stackbuf[0]))
+                      ? stackbuf
+                      : (wchar_t*)malloc(sizeof(wchar_t) * (size_t)bn);
+  if (!back) return false;  // 内存不足按"不可映射"处理（调用方转逐码点定位，最坏多报一次错）
+  int got = MultiByteToWideChar((UINT)cp, 0, b, n, back, bn);
+  bool same = got == wn && memcmp(back, src, sizeof(wchar_t) * (size_t)wn) == 0;
+  if (back != stackbuf) free(back);
+  return same;
+}
+
+// [b, b + n) 整段解码 → malloc 的 UTF-16 缓冲。返回 0 成功 / -1 解码失败 / -2 内存不足
+static int win_decode_run(uint32_t cp, const char* b, int n, wchar_t** out, int* out_n) {  // notneedpin
+  *out = nullptr;
+  *out_n = 0;
+  if (n <= 0) {
+    *out = (wchar_t*)malloc(sizeof(wchar_t));
+    if (!*out) return -2;
+    return 0;
+  }
+  int need = MultiByteToWideChar((UINT)cp, 0, b, n, nullptr, 0);
+  if (need < 0) return -1;  // need == 0 = 只含状态切换、不产出字符（合法的空输出）
+  wchar_t* buf = (wchar_t*)malloc(sizeof(wchar_t) * (size_t)(need ? need : 1));
+  if (!buf) return -2;
+  int got = need ? MultiByteToWideChar((UINT)cp, 0, b, n, buf, need) : 0;
+  if (got != need) {
+    free(buf);
+    return -1;
+  }
+  *out = buf;
+  *out_n = got;
+  return 0;
+}
+
+// ---- 带状态代码页（ISO-2022 族）的解码 ----
+// 转义序列跨字节，逐字节切分不成立；Windows 的解码器每次调用都从初始状态开始，而且对非法 /
+// 残缺的转义会把字节原样透传成字符、对从段中间开始的片段按 ASCII 乱解（两者恰好都能"回译
+// 一致"）。所以：整段解码、严格性靠"回译一致 + 文本不含控制字符"；出错时在控制字节
+//（ESC / SO / SI）之前切成自包含的段逐段定位，段内续解时把字符集指示（KR / CN 另加 SO）
+// 作为前缀补上。以上行为均为实测（见 tools 之外的探针记录：提交说明）
+static const char kIsoClose[3] = {0x1b, '(', 'B'};  // G0 ← ASCII
+
+// 片段 [c, c + cn) 解码后回译。有效 ⇔ ① 回译 == 片段；②（日文族）回译 == 片段 + 闭合转义
+//（段未闭合——Windows 解得对，只是回译会补上闭合）；③（韩 / 中族，片段带前缀时）回译 == 去掉
+// 前缀的正文（前缀只是字符集指示、正文是 ASCII）。且文本不含控制字符。返回 1 / 0 / -2（内存不足）
+// notneedpin
+static int win_stateful_try(uint32_t cp, bool jp, const char* c, uint32_t cn, uint32_t prefix_n,
+                            wchar_t** out, int* out_n) {
+  *out = nullptr;
+  *out_n = 0;
+  if (cn == 0) return 0;
+  char* buf = (char*)malloc((size_t)cn + 4);
+  if (!buf) return -2;
+  memcpy(buf, c, cn);
+  memcpy(buf + cn, kIsoClose, 3);
+  wchar_t* w = nullptr;
+  int wn = 0;
+  int rc = win_decode_run(cp, buf, (int)cn + 3, &w, &wn);
+  if (rc != 0) {
+    free(buf);
+    free(w);
+    return rc == -2 ? -2 : 0;
+  }
+  bool clean = true;  // 空输出合法：纯状态切换的片段（流首的字符集指示）本就不产出字符
+  for (int k = 0; k < wn && clean; k++) {
+    wchar_t u = w[k];
+    if (u < 0x20 && u != '\t' && u != '\n' && u != '\r' && u != '\f' && u != '\b') clean = false;
+  }
+  char* back = nullptr;
+  int back_n = 0;
+  int erc = clean ? win_encode_run(cp, w, wn, &back, &back_n) : -1;
+  int res = erc == -2 ? -2 : 0;
+  if (erc == 0) {
+    if (back_n == (int)cn && memcmp(back, c, cn) == 0) res = 1;
+    else if (jp && back_n == (int)cn + 3 && memcmp(back, buf, (size_t)cn + 3) == 0) res = 1;
+    else if (!jp && prefix_n > 0 && back_n == (int)(cn - prefix_n) &&
+             memcmp(back, c + prefix_n, cn - prefix_n) == 0)
+      res = 1;
+    else if (wn == 0 && back_n == 0) res = 1;  // 只含状态切换（坏字节会被换成默认字符，走不到这里）
+  }
+  free(buf);
+  free(back);
+  if (res != 1) {
+    free(w);
+    w = nullptr;  // R12：规范 §8 释放后置空
+    return res;
+  }
+  *out = w;
+  *out_n = wn;
+  return 1;
+}
+
 static Bytes* win_encode(VM& vm, Str* s, uint32_t cp, Str* encName, ErrMode em) {  // notneedpin
-  // UTF-8 → UTF-16（str 恒合法，一次整转）
-  int wn = MultiByteToWideChar(CP_UTF8, 0, s->data, (int)s->len, nullptr, 0);
-  wchar_t* w = (wchar_t*)malloc(sizeof(wchar_t) * (wn ? wn : 1));
-  if (!w) pyl_error(vm, EXC_MEMORY, "out of memory (win path transcode)");  // 判空修复（2026-11-23）：直传写即空指针写
-  MultiByteToWideChar(CP_UTF8, 0, s->data, (int)s->len, w, wn);
+  // UTF-8 → UTF-16：用自家 utf8_get 逐码点生成、字节偏移随之同步（2026-11-26，审核报告高危 15：
+  // 原先用 MultiByteToWideChar 产 UTF-16、再用 utf8_get 同步偏移——两套解码器对非法 UTF-8 的
+  // 切分不同，bpos 越过 s->len 后 s->len - bpos 下溢成巨值，越界读 1~4 字节）。每个 UTF-8
+  // 字节至多产 1 个单元，容量按字节数取
+  size_t cap = s->len ? s->len : 1;
+  wchar_t* w = (wchar_t*)malloc(sizeof(wchar_t) * cap);
+  uint32_t* u8s = (uint32_t*)malloc(sizeof(uint32_t) * cap);  // 各单元所属码点的起始字节（异常 position 用）
+  if (!w || !u8s) {
+    free(w);
+    free(u8s);
+    pyl_error(vm, EXC_MEMORY, "out of memory (win path transcode)");
+  }
+  int wn = 0;
+  for (uint32_t p = 0; p < s->len;) {
+    uint32_t adv = 0;
+    uint32_t uni = utf8_get((const uint8_t*)s->data + p, s->len - p, &adv);
+    if (adv == 0 || adv > s->len - p) break;  // utf8_get 恒保证 1 <= adv <= avail——防御
+    if (uni >= 0x10000) {
+      u8s[wn] = p;
+      w[wn++] = (wchar_t)(0xD800 + ((uni - 0x10000) >> 10));
+      u8s[wn] = p;
+      w[wn++] = (wchar_t)(0xDC00 + ((uni - 0x10000) & 0x3FF));
+    } else {
+      u8s[wn] = p;
+      w[wn++] = (wchar_t)uni;  // 容错解出的 U+FFFD / 孤立代理项原样交给 W2MB 按结果判定
+    }
+    p += adv;
+  }
   StrBuf sb;
   sb.init();
-  uint32_t bpos = 0;  // 同步 UTF-8 字节偏移（异常 position 用）
-  int i = 0;
-  while (i < wn) {
-    // 取一个码点（代理对算一个）
-    wchar_t unit[2];
-    int ulen = 1;
-    unit[0] = w[i];
-    if (unit[0] >= 0xD800 && unit[0] <= 0xDBFF && i + 1 < wn && w[i + 1] >= 0xDC00 && w[i + 1] <= 0xDFFF)
-      unit[1] = w[i + 1], ulen = 2;
-    // 同步源字节偏移（越过该码点）
-    uint32_t adv;
-    utf8_get((const uint8_t*)s->data + bpos, s->len - bpos, &adv);
-    bpos += adv;
-    char mb[8];
-    BOOL usedDef = FALSE;
-    int m = WideCharToMultiByte((UINT)cp, 0, unit, ulen, mb, sizeof mb, nullptr, &usedDef);
-    if (m <= 0 || usedDef) {  // 不可映射（W2MB 失败或落入默认替换字符）
-      if (em == ERR_STRICT) { free(w); sb.free_buf(vm); codec_err(vm, EXC_UNICODE_ENC, encName, "encode character", bpos - adv); }
-      if (em == ERR_REPLACE) { mb[0] = '?'; m = 1; }
-      else { i += ulen; continue; }  // ignore
+  auto unit_len = [&](int i) {  // i 处码点占几个 UTF-16 单元（代理对算一个）
+    return (w[i] >= 0xD800 && w[i] <= 0xDBFF && i + 1 < wn && w[i + 1] >= 0xDC00 &&
+            w[i + 1] <= 0xDFFF)
+               ? 2
+               : 1;
+  };
+  auto mappable_at = [&](int i) {  // 码点 i 在该代码页下能否无替换地编码（编码后回译一致）。
+    char* one = nullptr;           // 探测缓冲很小，内存不足时按"不可映射"处理，段转换处再报内存不足
+    int one_n = 0;
+    bool ok = win_encode_run(cp, w + i, unit_len(i), &one, &one_n) == 0 &&
+              win_roundtrip_eq(cp, one, one_n, w + i, unit_len(i));
+    free(one);
+    return ok;
+  };
+  // 带状态代码页分支的临时缓冲（函数作用域统一登记：两个清理出口一并释放）
+  char* whole = nullptr;    // 整段转换的结果
+  wchar_t* w2 = nullptr;    // ignore：紧凑后的可映射码点
+  char* run = nullptr;      // 段转换的结果
+  auto fail_enc = [&](int i) {  // 严格模式的异常（位置 = 该码点的起始字节；先取出再释放）
+    uint32_t at = u8s[i];
+    free(whole);
+    free(w2);
+    free(run);
+    free(w);
+    free(u8s);
+    sb.free_buf(vm);
+    codec_err(vm, EXC_UNICODE_ENC, encName, "encode character", at);
+  };
+  auto fail_oom = [&]() {
+    free(whole);
+    free(w2);
+    free(run);
+    free(w);
+    free(u8s);
+    sb.free_buf(vm);
+    pyl_error(vm, EXC_MEMORY, "out of memory (win path transcode)");
+  };
+  if (cp_no_default_char(cp)) {
+    int whole_n = 0;
+    int rc = win_encode_run(cp, w, wn, &whole, &whole_n);
+    if (rc == -2) fail_oom();
+    if (rc == 0 && win_roundtrip_eq(cp, whole, whole_n, w, wn)) {
+      sb.put(vm, whole, (uint32_t)whole_n);  // 最常见：整串都可映射——输出即一次整段转换的结果
+    } else {
+      // 整段回译不一致：含不可映射的字符，逐码点判定
+      int first_bad = -1;
+      for (int i = 0; i < wn && first_bad < 0; i += unit_len(i))
+        if (!mappable_at(i)) first_bad = i;
+      if (first_bad < 0) {
+        // 每个码点单独都能映射、只是整段回译不一致（系统转换的上下文差异）：以整段结果为准
+        if (whole) sb.put(vm, whole, (uint32_t)whole_n);
+      } else if (em == ERR_STRICT) {
+        fail_enc(first_bad);
+      } else if (em == ERR_IGNORE) {
+        // ignore：可映射的码点紧凑成一个整段再转换——被忽略字符两侧的字符同属一段转义序列
+        //（CPython 同此）
+        int n2 = 0;
+        for (int i = 0; i < wn; i += unit_len(i))
+          if (mappable_at(i)) n2 += unit_len(i);
+        w2 = (wchar_t*)malloc(sizeof(wchar_t) * (size_t)(n2 ? n2 : 1));
+        if (!w2) fail_oom();
+        int k = 0;
+        for (int i = 0; i < wn; i += unit_len(i)) {
+          if (mappable_at(i)) {
+            memcpy(w2 + k, w + i, sizeof(wchar_t) * (size_t)unit_len(i));
+            k += unit_len(i);
+          }
+        }
+        int run_n = 0;
+        if (win_encode_run(cp, w2, k, &run, &run_n) == -2) fail_oom();
+        if (run) sb.put(vm, run, (uint32_t)run_n);
+        free(run);
+        run = nullptr;  // R12：规范 §8 释放后置空
+        free(w2);
+        w2 = nullptr;  // R12：规范 §8 释放后置空
+      } else {
+        // replace：'?' 两侧各自成段；可映射的连续段整段转换（保住转义序列的紧凑形态）
+        int i = 0;
+        while (i < wn) {
+          if (!mappable_at(i)) {
+            sb.putc1(vm, '?');
+            i += unit_len(i);
+            continue;
+          }
+          int j = i + unit_len(i);
+          while (j < wn && mappable_at(j)) j += unit_len(j);
+          int run_n = 0;
+          if (win_encode_run(cp, w + i, j - i, &run, &run_n) == -2) fail_oom();
+          if (run) sb.put(vm, run, (uint32_t)run_n);
+          free(run);
+          run = nullptr;  // R12：规范 §8 释放后置空
+          i = j;
+        }
+      }
     }
-    sb.put(vm, mb, m);
-    i += ulen;
+    free(whole);
+    whole = nullptr;  // R12：规范 §8 释放后置空
+  } else {
+    // 其余代码页：lpUsedDefaultChar 可用，逐码点转换即可判定可映射
+    for (int i = 0; i < wn;) {
+      int ulen = unit_len(i);
+      char mb[8];
+      BOOL usedDef = FALSE;
+      int m = WideCharToMultiByte((UINT)cp, 0, w + i, ulen, mb, sizeof mb, nullptr, &usedDef);
+      if (m <= 0 || usedDef) {  // 不可映射（W2MB 失败或落入默认替换字符）
+        if (em == ERR_STRICT) fail_enc(i);
+        if (em == ERR_REPLACE) { mb[0] = '?'; m = 1; }
+        else { i += ulen; continue; }  // ignore
+      }
+      sb.put(vm, mb, (uint32_t)m);
+      i += ulen;
+    }
   }
   free(w);
   w = nullptr;  // R12：规范 §8 释放后置空
+  free(u8s);
+  u8s = nullptr;  // R12：规范 §8 释放后置空
   Bytes* r = pyl_new_bytes(vm, sb.p, sb.len);
   sb.free_buf(vm);
   return r;
 }
 
+// 带状态代码页的解码（设计见上）。严格模式的 position = 出错字节的偏移
+// notneedpin
+static Str* win_stateful_decode(VM& vm, const uint8_t* p, uint32_t n, uint32_t cp, Str* encName,
+                                ErrMode em) {
+  const bool jp = cp >= 50220 && cp <= 50222;  // 日文族：G0 切换；韩 / 中族：G1 + SO / SI
+  StrBuf sb;
+  sb.init();
+  auto oom = [&]() {
+    sb.free_buf(vm);
+    pyl_error(vm, EXC_MEMORY, "out of memory (win path transcode)");
+  };
+  auto bad = [&](uint32_t at) {  // 非法字节：严格模式抛错；replace 补 U+FFFD；ignore 跳过
+    if (em == ERR_STRICT) {
+      sb.free_buf(vm);
+      codec_err(vm, EXC_UNICODE_DEC, encName, "decode byte", at);
+    }
+    if (em == ERR_REPLACE) utf8_put(sb, vm, 0xFFFD);
+  };
+  // 续解前缀：日文族 = 非 ASCII 字符集的指示；韩 / 中族 = G1 指示（移位态再加 SO）
+  char carry[8];
+  uint32_t carry_n = 0;
+  char g1[4];  // 韩 / 中族：最近一次 ESC $ ) F
+  uint32_t g1_n = 0;
+  bool shifted = false;
+  char mode[4];  // 日文族：最近一次非 ASCII 字符集的指示（ASCII / Roman 指示把它清空）
+  uint32_t mode_n = 0;
+  // 试解 [from, from + len)（前面拼上续解前缀）。有效且 emit 时把文本追加到 sb。返回 1 / 0 / -2
+  auto attempt = [&](uint32_t from, uint32_t len, bool emit) {
+    uint32_t cn = carry_n + len;
+    char* piece = (char*)malloc((size_t)cn + 4);
+    if (!piece) oom();
+    memcpy(piece, carry, carry_n);
+    memcpy(piece + carry_n, p + from, len);
+    wchar_t* w = nullptr;
+    int wn = 0;
+    int rc = win_stateful_try(cp, jp, piece, cn, carry_n, &w, &wn);
+    free(piece);
+    piece = nullptr;  // R12：规范 §8 释放后置空
+    if (rc == -2) {
+      free(w);
+      w = nullptr;  // R12：规范 §8 释放后置空
+      oom();
+    }
+    if (rc == 1 && emit) {
+      for (int k = 0; k < wn; k++) {
+        uint32_t cpv = (uint32_t)w[k];
+        if (w[k] >= 0xD800 && w[k] <= 0xDBFF && k + 1 < wn && w[k + 1] >= 0xDC00 &&
+            w[k + 1] <= 0xDFFF) {
+          cpv = 0x10000 + (((w[k] - 0xD800) << 10) | (w[k + 1] - 0xDC00));
+          k++;
+        }
+        utf8_put(sb, vm, cpv);
+      }
+    }
+    free(w);
+    return rc;
+  };
+  // 扫一段已确认有效的字节，更新续解状态。转义序列 3 或 4 字节（ESC 后接 "$" 与 "( ) * +" 之一为 4）
+  auto scan_state = [&](uint32_t from, uint32_t to) {
+    for (uint32_t i = from; i < to;) {
+      uint8_t b = p[i];
+      if (b == 0x1b) {
+        uint32_t el = (i + 2 < to && p[i + 1] == '$' &&
+                       (p[i + 2] == '(' || p[i + 2] == ')' || p[i + 2] == '*' || p[i + 2] == '+'))
+                          ? 4
+                          : 3;
+        if (i + el > to) break;  // 残缺的转义：后面的错误处理会用到
+        if (el == 4 && p[i + 2] == ')') {
+          memcpy(g1, p + i, 4);
+          g1_n = 4;
+        }
+        if (p[i + 1] == '(' && (p[i + 2] == 'B' || p[i + 2] == 'J')) mode_n = 0;  // ← ASCII / Roman
+        else {
+          memcpy(mode, p + i, el);
+          mode_n = el;
+        }
+        i += el;
+      } else if (b == 0x0e) {
+        shifted = true;
+        i++;
+      } else if (b == 0x0f) {
+        shifted = false;
+        i++;
+      } else {
+        i++;
+      }
+    }
+  };
+  auto set_carry_mid = [&]() {  // 段内续解（坏字节之后，仍在同一模式里）
+    if (jp) {
+      memcpy(carry, mode, mode_n);
+      carry_n = mode_n;
+    } else {
+      memcpy(carry, g1, g1_n);
+      carry_n = g1_n;
+      if (shifted) carry[carry_n++] = 0x0e;
+    }
+  };
+  uint32_t pos = 0;
+  bool fast = true;  // 只在起点试整个余量（全有效的输入一步到位）；之后逐段处理——每个坏字节之后
+                     // 再试整个余量是平方级的（20 万随机字节要跑三分钟）
+  while (pos < n) {
+    if (fast && attempt(pos, n - pos, true) == 1) break;
+    fast = false;
+    uint32_t seg_end = pos + 1;  // 本段到下一个控制字节之前（起点自身若是控制字节，算在本段开头）
+    while (seg_end < n && p[seg_end] != 0x1b && p[seg_end] != 0x0e && p[seg_end] != 0x0f) seg_end++;
+    uint32_t lim = seg_end - pos;
+    if (attempt(pos, lim, true) == 1) {
+      scan_state(pos, seg_end);
+      pos = seg_end;
+      // 段边界续解：下一字节是控制字节。日文族自带模式切换、不需前缀；韩 / 中族后续的 SO 要靠 G1 指示
+      if (!jp) set_carry_mid();
+      continue;
+    }
+    // 段内有错：找最大有效前缀。有效性对长度不单调（切在序列中间无效），自大向小指数探进找
+    // 一个有效点，再向上二分、向后短扫（序列最长十来个字节）
+    uint32_t j = 0;
+    for (uint32_t step = lim / 2; step >= 1; step >>= 1)
+      if (attempt(pos, step, false) == 1) {
+        j = step;
+        break;
+      }
+    if (j == 0) {
+      for (uint32_t i = 1; i <= (lim < 16 ? lim : 16); i++)
+        if (attempt(pos, i, false) == 1) {
+          j = i;
+          break;
+        }
+    } else {
+      uint32_t hi = j * 2 < lim ? j * 2 : lim;  // 已知无效
+      while (hi - j > 1) {
+        uint32_t mid = j + (hi - j) / 2;
+        if (attempt(pos, mid, false) == 1) j = mid;
+        else hi = mid;
+      }
+      for (uint32_t k = j + 1; k <= hi && k - j <= 16; k++)
+        if (attempt(pos, k, false) == 1) j = k;
+    }
+    if (j == 0) {  // 段首字节非法（或孤立残缺）：跳过它，续解前缀不变
+      bad(pos);
+      pos += 1;
+      continue;
+    }
+    attempt(pos, j, true);  // 有效前缀
+    scan_state(pos, pos + j);
+    set_carry_mid();
+    bad(pos + j);  // 紧随其后的就是坏字节
+    pos += j + 1;
+  }
+  Str* r = pyl_str_raw(vm, sb.p, sb.len);
+  sb.free_buf(vm);
+  return r;
+}
+
 static Str* win_decode(VM& vm, const uint8_t* p, uint32_t n, uint32_t cp, Str* encName, ErrMode em) {  // notneedpin
+  if (cp_no_default_char(cp))  // 带状态代码页：整段解码 + 回译比对（逐字节切分对转义序列不成立）
+    return win_stateful_decode(vm, p, n, cp, encName, em);
   // 逐序列：MB2WC + MB_ERR_INVALID_CHARS（单/双字节序列探测——IsDBCSLeadByteEx 判 lead）
   StrBuf sb;
   sb.init();
