@@ -87,6 +87,11 @@ static int run_suite(const char* dir) {
       if (!dir.empty()) pyl_set_script_dir(*vm, dir.string().c_str());
     }
     FILE* cap = tmpfile();
+    if (!cap) {  // 判空（2026-11-26，审核报告高危 37）：原先直接当 vm.out / errout 用
+      fprintf(stderr, "pylua: cannot create temporary file\n");
+      vm_destroy(vm);
+      return 2;
+    }
     vm->out = cap;
     vm->errout = cap;
     int rc = pyl_run_source(*vm, src, len, f.c_str());
@@ -148,10 +153,14 @@ static int repl() {
     {
       FILE* cap_syn = tmpfile();
       FILE* saved_err = vm->errout;
-      vm->errout = cap_syn;
-      is_expr = pyl_repl_is_expr(*vm, buf.data(), (uint32_t)buf.size(), "<repl-echo>");
-      vm->errout = saved_err;
-      fclose(cap_syn);
+      if (cap_syn) {  // 判空（审核报告高危 37）：建不出临时文件就不做表达式回显
+        vm->errout = cap_syn;
+        is_expr = pyl_repl_is_expr(*vm, buf.data(), (uint32_t)buf.size(), "<repl-echo>");
+        vm->errout = saved_err;
+        fclose(cap_syn);
+      } else {
+        is_expr = false;
+      }
     }
     std::string wrapped = "print(repr(" + buf + "))\n";
     const std::string& run = is_expr ? wrapped : buf;
@@ -280,9 +289,34 @@ int main(int argc, char** argv) {
         if (!dir.empty()) pyl_set_script_dir(*vm, dir.string().c_str());
       }
       if (src_encoding) {  // v0.11：源文件按指定编码解码为内部 UTF-8 后再编译
-        Str* s = pyl_codec_decode(*vm, (const uint8_t*)src, len,
-                                  pyl_str_c(*vm, src_encoding), nullptr);
+        // 解码可能抛错（未知编码 / 非法字节）。此刻没有 execute 帧、vm.recover 为空——直接抛会
+        // 落到装载期致命锚，出口固定打印 "out of memory during initialization"（原先
+        // `--source-encoding nope` 就这样误报；2026-11-26，审核报告高危 37）。放进原生保护
+        // 调用里，失败按脚本错误原样打印
+        Str* s = nullptr;
+        struct DecArg { const char* src; uint32_t len; const char* enc; Str** out; };
+        DecArg da{src, len, src_encoding, &s};
+        Value exc = VAL_NONE;
+        bool dec_ok =
+            pyl_pcall_native(*vm, [](VM& v, void* ud) {
+              auto* d = (DecArg*)ud;
+              *d->out = pyl_codec_decode(v, (const uint8_t*)d->src, d->len, pyl_str_c(v, d->enc),
+                                         nullptr);
+            },
+                             &da, &exc) == 0;
         free(src);
+        if (!dec_ok) {
+          fprintf(stderr, "pylua: cannot decode '%s' (source encoding '%s'):\n", script, src_encoding);
+          Value exc2 = VAL_NONE;  // 打印异常文本同样放进保护调用（异常类的 __str__ 是脚本）
+          pyl_pcall_native(*vm, [](VM& v, void* ud) { pyl_print_exc(v, *(Value*)ud); }, &exc,
+                           &exc2);
+          fflush(vm->errout);
+          fflush(stderr);
+          vm_destroy(vm);
+          pyl_threads_shutdown(true);
+          return 1;
+        }
+        PinGuard ps(*vm, v_ptrv(s));  // 解码结果到 run_source 之间只在本局部：先挂根
         rc = pyl_run_source(*vm, s->data, s->len, script);
       } else {
         rc = pyl_run_source(*vm, src, len, script);

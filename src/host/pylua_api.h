@@ -511,6 +511,14 @@ class Engine {
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
     fseek(f, 0, SEEK_SET);
+    // 判空与上限（2026-11-26，审核报告高危 37）：原先不判 ftell（管道上为 -1）、(size_t)sz 让
+    // std::string 构造抛 length_error——宿主多以 -fno-exceptions 构建，等于 terminate。
+    // 与 CLI 的 read_file 同口径
+    if (sz < 0 || sz > 64 * 1024 * 1024) {
+      fclose(f);
+      fprintf(stderr, "pylua: cannot read %s\n", path);
+      return 2;
+    }
     std::string src((size_t)sz, 0);
     size_t rd = fread(src.data(), 1, (size_t)sz, f);
     fclose(f);

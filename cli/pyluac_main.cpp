@@ -31,8 +31,20 @@ int main(int argc, char** argv) {
   fseek(f, 0, SEEK_END);
   long sz = ftell(f);
   fseek(f, 0, SEEK_SET);
-  char* buf = (char*)malloc(sz + 1);
-  size_t rd = fread(buf, 1, sz, f);
+  // 与 pylua_main.cpp 的 read_file 同口径判空（2026-11-26，审核报告高危 37）：原先都不判——
+  // 管道上 ftell = -1，malloc(0) 之后 fread(buf, 1, (size_t)-1, f) 堆溢出
+  if (sz < 0 || sz > 64 * 1024 * 1024) {
+    fclose(f);
+    fprintf(stderr, "pyluac: cannot read %s\n", file);
+    return 2;
+  }
+  char* buf = (char*)malloc((size_t)sz + 1);
+  if (!buf) {
+    fclose(f);
+    fprintf(stderr, "pyluac: out of memory\n");
+    return 2;
+  }
+  size_t rd = fread(buf, 1, (size_t)sz, f);
   buf[rd] = 0;
   fclose(f);
 

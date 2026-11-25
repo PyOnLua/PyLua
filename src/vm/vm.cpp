@@ -3417,6 +3417,12 @@ int pyl_run_function(VM& vm, Value f) {
   return 1;
 }
 
+// 宿主 / CLI 层：按顶层未捕获异常的格式打印一个已捕获的异常（无栈帧段）。调用方须处于保护
+// 调用之下——异常类的 __str__ 是脚本，可能再抛（2026-11-26，审核报告高危 37）
+void pyl_print_exc(VM& vm, Value exc) {
+  print_exc_chain(vm, exc, "", 0);
+}
+
 // 编译并构造模块顶层闭包（env 为模块全局字典）——公共化（runtime.cpp 的
 // compile/eval/exec 内建同型复用；eval 族以"同一 Proto 换 env 重建"实现 code 对象
 // 的 env 无关性）
