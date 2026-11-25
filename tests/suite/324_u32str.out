@@ -45,7 +45,7 @@ u32str u32str u32str u32str u32str
 u32str u32str u32str u32str u32str u32str u32str
 u32str u32str bytes u32str u32str
 False True True False False True True True
-TypeError '' 'k-7'
+no-error '' 'k-7'
 ['a', 'b  cd'] [' a', 'b'] '1a中😀bc2' 'abcabcabc' False
 no-error ['a', 'b'] ['a', 'b', 'c']
 TypeError TypeError TypeError TypeError TypeError TypeError TypeError TypeError

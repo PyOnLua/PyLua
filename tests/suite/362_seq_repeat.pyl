@@ -1,0 +1,37 @@
+# 高危 5：序列乘法的对称性与溢出（合法 Python，期望输出取自 CPython）
+print(3 * (1, 2), (1, 2) * 3, 0 * (1, 2), (-1) * (1, 2))
+print('ab' * -1 == '', [1] * -1 == [], (1,) * -5 == (), b'ab' * -1 == b'')
+print('ab' * 3, 3 * 'ab', [1, 2] * 2, 2 * [1, 2], (1, 2) * 3, b'ab' * 2, bytearray(b'ab') * 3,
+      3 * bytearray(b'ab'), True * 'ab', False * [1])
+print('' * 10 ** 9 == '', [] * 10 ** 9 == [], () * 10 ** 9 == (), b'' * 10 ** 9 == b'',
+      bytearray() * 10 ** 9 == bytearray())
+def t(tag, fn):
+    try:
+        r = fn()
+        print(tag, "->", len(r), type(r).__name__)
+    except (OverflowError, MemoryError) as e:
+        # 本实现对重复总量有 1GB 的显式上限（OverflowError）；CPython 是尝试分配后的 MemoryError
+        print(tag, "TooLarge")
+    except Exception as e:
+        print(tag, type(e).__name__, "?!?")
+t("b'abcd' * 2**62", lambda: b'abcd' * 4611686018427387904)
+t("'x' * 2**40", lambda: 'x' * 2 ** 40)
+t("[1] * 2**33", lambda: [1] * 2 ** 33)
+t("(1,) * 2**40", lambda: (1,) * 2 ** 40)
+t("ba * 2**62", lambda: bytearray(b'ab') * 2 ** 62)
+t("big list", lambda: [0] * 2 ** 28)
+def t2(tag, fn):
+    try:
+        print(tag, "->", fn())
+    except TypeError as e:
+        print(tag, "TypeError")
+t2("'ab' * 2.0", lambda: 'ab' * 2.0)
+t2("2.0 * [1]", lambda: 2.0 * [1])
+t2("'ab' * None", lambda: 'ab' * None)
+t2("[1] * 'x'", lambda: [1] * 'x')
+import time
+t0 = time.time()
+x = '' * 10 ** 9
+y = [] * 10 ** 9
+print("fast:", time.time() - t0 < 2.0)
+print('done')
