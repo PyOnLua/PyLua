@@ -1237,25 +1237,36 @@ static Value rn_compile(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_error(vm, EXC_TYPE, "re.compile(pattern, flags=0) expects str or bytes");
   return re_compile_wrapped(vm, ARG(0), opt_flags(vm, args_base, nargs, 1));
 }
+// 实参个数下限（2026-11-26，审核报告高危 27）：模块级入口与 Pattern 方法此前不设防——
+// re.search("ab") / re.search() / pat.search() 把调用方寄存器的残留当成模式和主串
+static void need_args(VM& vm, int nargs, int n, const char* who) {  // notneedpin
+  if (nargs < n)
+    pyl_error(vm, EXC_TYPE, "%s() missing required argument%s (%d given, need %d)", who,
+              n - 1 == 1 ? "" : "s", nargs < 0 ? 0 : nargs, n);
+}
 static Value rn_match(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  need_args(vm, nargs, 2, "match");
   RootScope s(vm);
   Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, 2))));
   subj_check_mix(vm, re, ARG(1));
   return re_do_match(vm, re, ARG(1), 0);
 }
 static Value rn_search(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  need_args(vm, nargs, 2, "search");
   RootScope s(vm);
   Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, 2))));
   subj_check_mix(vm, re, ARG(1));
   return re_do_match(vm, re, ARG(1), 1);
 }
 static Value rn_fullmatch(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  need_args(vm, nargs, 2, "fullmatch");
   RootScope s(vm);
   Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, 2))));
   subj_check_mix(vm, re, ARG(1));
   return re_do_match(vm, re, ARG(1), 2);
 }
 static Value rn_findall(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  need_args(vm, nargs, 2, "findall");
   RootScope s(vm);  // re / out / 临时项槽统一由作用域回收（原三句柄退役，2026-11-25）
   Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, 2))));
   subj_check_mix(vm, re, ARG(1));
@@ -1289,6 +1300,7 @@ static Value rn_findall(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(out);
 }
 static Value rn_finditer(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  need_args(vm, nargs, 2, "finditer");
   RootScope s(vm);  // re / out / Match 槽统一由作用域回收
   Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, 2))));
   subj_check_mix(vm, re, ARG(1));
@@ -1307,6 +1319,7 @@ static Value rn_finditer(VM& vm, uint32_t args_base, int nargs, Dict*) {
 // sub(pattern, repl, string, count=0)：repl 为 str|bytes（\0..\9 \\）或 callable(Match)
 // v0.11：bytes pattern → repl/结果均 bytes（与 subject 同型；StrBuf 按字节累积天然通用）
 static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  need_args(vm, nargs, 3, "sub");
   RootScope s(vm);  // re / subj / Match 槽统一由作用域回收
   Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), 0)));
   Value repl = ARG(1);
@@ -1372,6 +1385,7 @@ static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(sb.finish(vm, false));
 }
 static Value rn_split(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  need_args(vm, nargs, 2, "split");
   RootScope s(vm);  // re / out / 临时项槽统一由作用域回收
   Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, 2))));
   subj_check_mix(vm, re, ARG(1));
@@ -1431,16 +1445,19 @@ static Value rn_escape(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notne
 
 // ---- Pattern 方法（MSELF = Regex；ARG(0)=self 与模块级 pattern 形位对齐）----
 static Value rm_match(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  need_args(vm, nargs, 1, "match");
   Regex* re = as_regex(vm, MSELF);
   subj_check_mix(vm, re, ARG(1));
   return re_do_match(vm, re, ARG(1), 0);
 }
 static Value rm_search(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  need_args(vm, nargs, 1, "search");
   Regex* re = as_regex(vm, MSELF);
   subj_check_mix(vm, re, ARG(1));
   return re_do_match(vm, re, ARG(1), 1);
 }
 static Value rm_fullmatch(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  need_args(vm, nargs, 1, "fullmatch");
   Regex* re = as_regex(vm, MSELF);
   subj_check_mix(vm, re, ARG(1));
   return re_do_match(vm, re, ARG(1), 2);

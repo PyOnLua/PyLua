@@ -63,6 +63,8 @@ static void mod_num(VM& vm, Module* m, const char* name, double v) {  // notneed
 
 #define ARG(i) (vm.co->stack[args_base + (i)])
 #define NA1() do { if (nargs < 1) pyl_error(vm, EXC_TYPE, "missing argument"); } while (0)
+// 两参函数的最少实参数（2026-11-26，审核报告高危 27：原先只查 NA1() 却读 ARG(1)——缺参时把残留值当第二个参数）
+#define NA2() do { if (nargs < 2) pyl_error(vm, EXC_TYPE, "missing argument (need 2 arguments)"); } while (0)
 
 // ---------------- math ----------------
 static double argd(VM& vm, uint32_t args_base, int i) {  // notneedpin
@@ -96,11 +98,11 @@ MATH1(asin, asin(x))
 MATH1(acos, acos(x))
 MATH1(atan, atan(x))
 static Value mm_atan2(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
-  NA1();
+  NA2();
   return v_dblv(atan2(argd(vm, args_base, 0), argd(vm, args_base, 1)));
 }
 static Value mm_pow(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  NA1();
+  NA2();
   return pyl_arith(vm, OP_POW, ARG(0), ARG(1));
 }
 // ---- 2026-11-22 借鉴轮 B：gcd/lcm/isqrt/factorial/hypot ----
@@ -169,7 +171,7 @@ static Value mm_hypot(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notnee
   return v_dblv(sqrt(s));
 }
 static Value mm_fmod(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
-  NA1();
+  NA2();
   return v_dblv(fmod(argd(vm, args_base, 0), argd(vm, args_base, 1)));
 }
 static Value mm_isnan(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
@@ -236,7 +238,7 @@ static Value rd_random(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notne
   return v_dblv((double)(rng_next() >> 11) / (double)(1ull << 53));
 }
 static Value rd_randint(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
-  NA1();
+  NA2();
   int64_t lo, hi;
   if (!v_as_int64(vm, ARG(0), &lo) || !v_as_int64(vm, ARG(1), &hi))
     pyl_error(vm, EXC_TYPE, "randint expects ints");
@@ -298,7 +300,7 @@ static Value rd_randrange(VM& vm, uint32_t args_base, int nargs, Dict*) {  // no
   if (nargs == 1) {
     if (!v_as_int64(vm, ARG(0), &stop)) pyl_error(vm, EXC_TYPE, "randrange expects ints");
   } else {
-    NA1();
+    NA2();  // randrange(start, stop[, step])：无参同样落这里（2026-11-26，审核报告高危 27）
     if (!v_as_int64(vm, ARG(0), &start) || !v_as_int64(vm, ARG(1), &stop))
       pyl_error(vm, EXC_TYPE, "randrange expects ints");
     if (nargs >= 3 && !v_as_int64(vm, ARG(2), &step))
@@ -319,7 +321,7 @@ static Value rd_randrange(VM& vm, uint32_t args_base, int nargs, Dict*) {  // no
 }
 // uniform(a, b)：[a, b) 均匀浮点（int 实参自动升 float）
 static Value rd_uniform(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
-  NA1();
+  NA2();
   double a = argd(vm, args_base, 0), b = argd(vm, args_base, 1);
   double r = (double)(rng_next() >> 11) / (double)(1ull << 53);
   return v_dblv(a + (b - a) * r);
@@ -327,7 +329,7 @@ static Value rd_uniform(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notn
 // sample(pop, k)：k 个不重复样本（部分 Fisher-Yates，前 k 位即样本）
 static Value rd_sample(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
-  NA1();
+  NA2();
   int64_t k;
   if (!v_as_int64(vm, ARG(1), &k) || k < 0)
     pyl_error(vm, EXC_VALUE, "sample: k must be non-negative int");
@@ -1440,19 +1442,25 @@ static Value tm_dict(VM& vm, const struct tm* t) {  // notneedpin
   return v_ptrv(d);
 }
 static Value tm_localtime(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
-  (void)nargs;
-  int64_t ts;
-  if (!v_as_int64(vm, ARG(0), &ts)) pyl_error(vm, EXC_TYPE, "localtime expects int");
-  time_t tt = (time_t)ts;
+  // 无参 = 当前时间（CPython 同；2026-11-26，审核报告高危 27：原先不查个数，无参时读到残留值）
+  time_t tt = time(nullptr);
+  if (nargs >= 1) {
+    int64_t ts;
+    if (!v_as_int64(vm, ARG(0), &ts)) pyl_error(vm, EXC_TYPE, "localtime expects int");
+    tt = (time_t)ts;
+  }
   struct tm* lt = localtime(&tt);
   if (!lt) pyl_error(vm, EXC_VALUE, "timestamp out of range");
   return tm_dict(vm, lt);
 }
 static Value tm_gmtime(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
-  (void)nargs;
-  int64_t ts;
-  if (!v_as_int64(vm, ARG(0), &ts)) pyl_error(vm, EXC_TYPE, "gmtime expects int");
-  time_t tt = (time_t)ts;
+  // 无参 = 当前时间（CPython 同；2026-11-26，审核报告高危 27：原先不查个数，无参时读到残留值）
+  time_t tt = time(nullptr);
+  if (nargs >= 1) {
+    int64_t ts;
+    if (!v_as_int64(vm, ARG(0), &ts)) pyl_error(vm, EXC_TYPE, "gmtime expects int");
+    tt = (time_t)ts;
+  }
   struct tm* gt = gmtime(&tt);
   if (!gt) pyl_error(vm, EXC_VALUE, "timestamp out of range");
   return tm_dict(vm, gt);
