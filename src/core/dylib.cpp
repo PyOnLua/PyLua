@@ -53,9 +53,13 @@ void* pyl_dylib_open(const char* path, char* errbuf, int errcap) {
     return nullptr;
   }
   std::string key = lib_norm_path(path);
-  std::lock_guard<std::mutex> lk(g_lib_m);
-  for (auto& e : g_libs)
-    if (e.norm == key) { e.refs++; return e.handle; }
+  {  // 查重在锁内；系统加载器调用在锁外（2026-11-26，审核报告高危 16：库的初始化回调若回调
+     // 本运行时——比如经 loadlib 再开一个依赖库——会再次来拿 g_lib_m，与加载器的 loader lock
+     // 形成 ABBA 死锁）
+    std::lock_guard<std::mutex> lk(g_lib_m);
+    for (auto& e : g_libs)
+      if (e.norm == key) { e.refs++; return e.handle; }
+  }
   void* h = nullptr;
 #ifdef _WIN32
   wchar_t w[1024];
@@ -83,7 +87,27 @@ void* pyl_dylib_open(const char* path, char* errbuf, int errcap) {
   }
 #endif
   if (!h) return nullptr;
-  g_libs.push_back(LibEntry{h, 1, key});
+  void* dup = nullptr;  // 等待加载器期间别的线程已把同一库登记：以先到者为准，后到的句柄退还
+  {
+    std::lock_guard<std::mutex> lk(g_lib_m);
+    bool found = false;
+    for (auto& e : g_libs)
+      if (e.norm == key) {
+        e.refs++;
+        found = true;
+        dup = h;
+        h = e.handle;
+        break;
+      }
+    if (!found) g_libs.push_back(LibEntry{h, 1, key});
+  }
+  if (dup) {  // 锁外退还：只减掉自己刚加的那一次引用计数，库仍由先到者的句柄持有（永不 unload 不变）
+#ifdef _WIN32
+    FreeLibrary((HMODULE)dup);
+#else
+    dlclose(dup);
+#endif
+  }
   return h;
 }
 
