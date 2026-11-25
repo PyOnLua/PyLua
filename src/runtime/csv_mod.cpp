@@ -549,7 +549,9 @@ static Value csv_writerow_val(VM& vm, Value wself, Value seq) {
   {
     jmp_buf jb;
     jmp_buf* volatile saved = vm.recover;
+    uint32_t pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
     if (setjmp(jb)) {
+      pyl_gc_pause_land(vm, pause_d0);  // 用户 __iter__ 里被抛弃的 GcPause 一并作废
       vm.recover = saved;
       if (exc_is(vm, vm.err, EXC_TYPE)) {
         // 清挂起态再转换：csv_throw 经 pyl_call 跑脚本 __init__ 建类实例——

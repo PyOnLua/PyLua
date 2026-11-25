@@ -2109,6 +2109,8 @@ void vm_destroy(VM* vm) {
   vm->gc.finals = nullptr;
   vm->alloc_fn(vm->alloc_ud, vm->keep, 0, 0);  // 2026-11-25：保活表（创建即入表，内存管理 §5.7）
   vm->keep = nullptr;
+  vm->alloc_fn(vm->alloc_ud, vm->pauses, 0, 0);  // 2026-11-25：禁 GC 守卫的登记栈（GcPause）
+  vm->pauses = nullptr;
   if (vm->gc.guard_snap) {  // P2-2（2026-11-22 审计）：护栏快照数组——alloc_fn 族
     vm->alloc_fn(vm->alloc_ud, (void*)vm->gc.guard_snap, 0, 0);
     vm->gc.guard_snap = nullptr;

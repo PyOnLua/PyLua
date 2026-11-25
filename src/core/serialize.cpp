@@ -487,7 +487,9 @@ Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Dict*) {
   // ——setjmp 后变更局部读值纪律）；enc/fail_type/深度检的散点解冻已并入落地
   jmp_buf dz_jb;
   jmp_buf* volatile dz_saved = vm.recover;
+  uint32_t pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
   if (setjmp(dz_jb)) {
+    pyl_gc_pause_land(vm, pause_d0);  // __getstate__ 钩子里被抛弃的 GcPause 一并作废
     vm.recover = dz_saved;
     vm.gc.freeze--;
     pyl_sb_cleanup(vm, &dz_jb);
@@ -556,7 +558,9 @@ Value pyl_ser_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
   // 该 VM 永久禁 GC。本地 setjmp 落地统一解冻+重抛（SerDec::fail 散点解冻已并入）
   jmp_buf dz_jb;
   jmp_buf* volatile dz_saved = vm.recover;
+  uint32_t pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
   if (setjmp(dz_jb)) {
+    pyl_gc_pause_land(vm, pause_d0);  // cls() / __setstate__ 回调里被抛弃的 GcPause 一并作废
     vm.recover = dz_saved;
     vm.gc.freeze--;
     pyl_throw(vm, vm.err);

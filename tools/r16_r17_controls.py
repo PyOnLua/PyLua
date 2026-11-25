@@ -274,6 +274,52 @@ expect("真实源码零命中（不得报）",
            [("src/vm/vm.cpp", (rm.ROOT / "src" / "vm" / "vm.cpp").read_text(encoding="utf-8"))])
         if STALE not in h], [])
 
+# ---------------- R21：每个 setjmp 落点都恢复 GcPause 登记（2026-11-25 禁 GC 守卫轮） ----------------
+# 禁 GC 计数漏恢复一次，那个 VM 的自动回收就永久停用；而 native 的错误走 longjmp，恰好跳过守卫的
+# 析构。常规测试与静态检查都看不出来，所以规则和对照都要有。
+print("R21 setjmp 落点须恢复 GcPause 登记")
+
+
+def r21(body, fname="x.cpp", pre="", fn="f"):
+    text = pre + f"int {fn}(VM& vm) {{\n" + body + "\n}\n"
+    return tc.pause_landing_hits(text, fname)
+
+
+GOOD = ("  jmp_buf jb; jmp_buf* volatile saved = vm.recover;\n"
+        "  uint32_t pause_d0 = vm.pause_n;\n"
+        "  if (setjmp(jb)) { pyl_gc_pause_land(vm, pause_d0); vm.recover = saved; }\n"
+        "  vm.recover = &jb;")
+expect("合规（记栈深 + 落点恢复；不得报）", r21(GOOD), ([], 1))
+expect("带 setjmp、没有落点恢复（须报）",
+       [len(r21("  if (setjmp(jb)) { vm.recover = saved; }")[0])], [1])
+expect("有落点恢复、没记栈深（须报）",
+       any("没有记栈深" in h for h in r21(GOOD.replace("  uint32_t pause_d0 = vm.pause_n;\n", ""))[0]), True)
+expect("栈深记在 setjmp 之后（须报）",
+       any("没有记栈深" in h for h in r21(
+           "  if (setjmp(jb)) { pyl_gc_pause_land(vm, pause_d0); }\n  uint32_t pause_d0 = vm.pause_n;")[0]), True)
+expect("恢复只出现在注释里（须报）",
+       len(r21(GOOD.replace("    pyl_gc_pause_land(vm, pause_d0);",
+                            "    // pyl_gc_pause_land(vm, pause_d0);").replace(
+                                "pyl_gc_pause_land(vm, pause_d0); vm.recover", "// pyl_gc_pause_land(vm, pause_d0); vm.recover"))[0]), 1)
+expect("没有 setjmp 的函数不判（不得报）", r21("  uint32_t x = vm.pause_n;"), ([], 0))
+TWO = ("  if (setjmp(rf.jb)) { return y; }\n"      # 生成器 yield 的落点：不是异常落点
+       "  uint32_t pause_d0 = vm.pause_n;\n"
+       "  if (setjmp(jb)) { pyl_gc_pause_land(vm, pause_d0); return e; }")
+expect("一个函数两个 setjmp：只看恢复之前最近那个（不得报）", r21(TWO), ([], 1))
+DELEGATE = ("__attribute__((noinline)) static int pcall_land(VM& vm, jmp_buf* jb,  // notneedpin\n"
+            "                                                uint32_t pause_depth0) {\n"
+            "  pyl_gc_pause_land(vm, pause_depth0);\n  return 1;\n}\n")
+CALLER = "  if (setjmp(jb)) return pcall_land(vm, &jb, 0);\n"
+expect("恢复委托给共用落点函数、被委托方确有恢复（不得报）",
+       r21(CALLER, fname="vm.cpp", pre=DELEGATE, fn="pyl_pcall"), ([], 1))
+expect("恢复委托给共用落点函数、被委托方没有恢复（须报）",
+       len(r21(CALLER, fname="vm.cpp", fn="pyl_pcall",
+               pre=DELEGATE.replace("  pyl_gc_pause_land(vm, pause_depth0);\n", ""))[0]), 1)
+expect("委托名单以外的函数不享受委托（须报）",
+       len(r21(CALLER, fname="vm.cpp", pre=DELEGATE, fn="someone_else")[0]), 1)
+expect("CLI 装载期致命锚（落点后进程退出；不得报）",
+       r21("  if (setjmp(fatal_jb)) { return 1; }", fname="pylua_main.cpp"), ([], 1))
+expect("真实源码零命中（不得报）", tc.check_pause_landings(), [])
 print()
 print("FAIL" if fails else "PASS", f"（{fails} 项不符）")
 sys.exit(1 if fails else 0)

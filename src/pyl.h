@@ -491,6 +491,11 @@ struct ResumeFrame {
   uint32_t keep_mark0, exec_depth0;
 };
 
+// 禁 GC 守卫的登记项（2026-11-25，GcPause；内存管理 §9）：记"入栈时的计数"与登记时的恢复点
+//（只用于诊断）。登记项放在 VM 自己的数组里，不放守卫对象里——落点恢复时不读已被 longjmp
+// 抛弃的栈帧
+struct GcPauseRec { jmp_buf* owner; uint32_t pause0; };
+
 struct VM {
   // 分配器
   void* (*alloc_fn)(void* ud, void* ptr, size_t osize, size_t nsize);
@@ -582,15 +587,19 @@ struct VM {
   //   exec_depth＝活动中调度循环实例的层数；
   //   host_calls＝第 0 层经 pyl_call_kw 的 precall 直接跑 native 的调用数（native 函数指针
   //             只在调度循环之内、或经这一处被调用）。
-  // 两者都是 0 就是纯宿主层：① 新进入的调度循环实例水位取 0——宿主层入表的项由它的第一个
-  // 第一条指令结束清掉（否则宿主"建对象 → 调脚本"的循环会让表无限增长）；② gc_full / gc_minor /
-  // gc_check 入口先把表清空（gc_keep_host_flush）——只建对象不跑脚本的宿主同样不会积累，
-  // C 层直接调 gc_full 的白盒代码看到的回收语义也与接入前相同。
+  // 两者都是 0 就是纯宿主层：① 新进入的调度循环实例水位取 0，宿主层入表的项在进入时就地放掉
+  //（它们本来就只保活到第一条会截断的指令；否则宿主"建对象 → 调脚本"的循环会让表无限增长，
+  // 而且"每条指令开始与结束时表长等于本层水位"的不变式从第一条指令起就得成立）；② gc_full /
+  // gc_minor / gc_check 入口先把表清空（gc_keep_host_flush）——只建对象不跑脚本的宿主同样不会
+  // 积累，C 层直接调 gc_full 的白盒代码看到的回收语义也与接入前相同。
   // 放 VM 尾部：GC 嵌于 VM 头部，往里加字段会后移热点字段
   GCObject** keep; uint32_t keep_n, keep_cap;
   uint32_t keep_mark;
   uint32_t exec_depth;
   uint32_t host_calls;
+  // 禁 GC 守卫的登记栈（2026-11-25，GcPause）：pauses[0, pause_n)，栈顶是最近进入的守卫。按需分配
+  //（第一次 GcPause 才分配），走 vm.alloc_fn（vm_destroy 释放）。放 VM 尾部，理由同上
+  GcPauseRec* pauses; uint32_t pause_n, pause_cap;
 };
 
 // ============================================================
@@ -929,6 +938,29 @@ Value pyl_create_class_call(VM& vm, uint32_t args_base, int nargs);  // type(nam
 void pyl_gc_disable(VM& vm);
 void pyl_gc_enable(VM& vm);
 bool pyl_gc_is_disabled(const VM& vm);
+// 禁 GC 守卫的登记栈（2026-11-25，GcPause；实现在 gc.cpp，紧邻 pyl_gc_disable）：
+//   enter——记当前计数并入栈，计数加一；返回登记下标。数组扩容失败走 pyl_throw_oom，此时还没有
+//           登记，不留半截状态
+//   leave——出栈，计数恢复到入栈时记的值（守卫的析构调）
+//   land ——longjmp 落点调：弹掉 [depth, pause_n)（depth＝落点所在帧进入时记下的栈深），计数恢复
+//           到被弹的最外层那项入栈前的值。本层之下被 longjmp 抛弃的帧里来不及析构的守卫由此作废
+// 三者都不重入、不跑用户代码
+uint32_t pyl_gc_pause_enter(VM& vm);
+void     pyl_gc_pause_leave(VM& vm, uint32_t idx);
+void     pyl_gc_pause_land(VM& vm, uint32_t depth);
+// 落点所在帧的出口断言（APICHECK 档）：本层之下不该还有没出栈的守卫——有，就是某个 setjmp
+// 落点漏了 pyl_gc_pause_land，那个 VM 的自动回收会被永久停用
+inline void pyl_gc_pause_exit_check(VM& vm, uint32_t depth0, const char* where) {  // notneedpin
+#ifdef PYLUA_APICHECK
+  if (vm.pause_n != depth0) {
+    fprintf(stderr, "[apicheck] %s: 禁 GC 守卫登记残留（%u 项，进入时 %u）——某个 setjmp 落点漏了 "
+                    "pyl_gc_pause_land\n", where, vm.pause_n, depth0);
+    abort();
+  }
+#else
+  (void)vm; (void)depth0; (void)where;
+#endif
+}
 // 装载期守护锚（2026-11-23 NTH 收口轮，vm.cpp）：CLI 在 main 入口设置——bootstrap/
 // 首编译等无 execute 帧窗口的致命上抛（OOM MemoryError 为主）落锚转干净致命错
 // exit(1)（CPython 启动期 OOM 同型），替代 "pylua internal" 行话 abort。仅锚属主
@@ -1357,6 +1389,38 @@ struct KeepRelease {
   ~KeepRelease() { gc_keep_release(vm, km); }  // notneedpin
   KeepRelease(const KeepRelease&) = delete;
   KeepRelease& operator=(const KeepRelease&) = delete;
+};
+
+// ============ 禁 GC 守卫（2026-11-25；内存管理 §9）============
+// 构造把禁 GC 计数加一并登记，析构出栈并把计数恢复成构造时的值。窗口内自动回收不运行
+//（gc_check / gc_minor 直接返回）；显式 gc.collect() 照常生效；__del__ 与 weakref 回调推迟到窗口
+// 结束后的第一个安全点；脚本在窗口内看到的 gc.isenabled() 是 False。窗口内脚本自己调的
+// gc.disable() / gc.enable() 不保留——出栈恢复的是构造时的值。
+//
+// 用在哪：结果留存、窗口有界的批量构造（list / dict / set / tuple / sorted 的物化）。不要包
+// “消费型”循环——join / sum / max 这类会把中间产物全留到窗口结束；也不要包无界的东西。
+//
+// 🔴为什么不能是普通的“构造加一、析构减一”：守卫漏析构在这里不是良性的——禁 GC 计数多留一层，
+// 这个 VM 的自动回收就永久停用。而 native 的错误走 longjmp，恰好跳过析构。所以配了落点恢复：
+// 登记项放在 VM 自己的数组里；每个 setjmp 落点调 pyl_gc_pause_land(vm, 该帧进入时记下的栈深)，
+// 把本层之下被抛弃的帧里来不及析构的守卫一并作废（trav_check R21 查每个落点都调了）。落点
+// 恢复不读死栈帧。APICHECK 档在调度循环与 pcall 的出口断言本层没有登记残留。
+//
+// 使用域：native 与宿主层。带本地 setjmp 的函数照常可用——它的落点有自己的 land 调用。
+// 嵌套上限 255 层（计数是 uint8，到顶后不再增加，仍在禁用区）。禁拷贝；不要构造在堆上
+//（析构按栈序出栈，APICHECK 档断言自己就是栈顶）。
+//
+//   Value batch_build(VM& vm, ...) {
+//     GcPause pause(vm);                 // 自动回收停到这里为止
+//     for (...) { ...建对象、填进 out... }   // 窗口有界：循环次数由实参决定
+//     return v_ptrv(out);                // 析构：计数恢复，回收从下一个安全点继续
+//   }
+struct GcPause {
+  VM& vm; uint32_t idx;
+  explicit GcPause(VM& vm_) : vm(vm_), idx(pyl_gc_pause_enter(vm_)) {}
+  ~GcPause() { pyl_gc_pause_leave(vm, idx); }  // notneedpin
+  GcPause(const GcPause&) = delete;
+  GcPause& operator=(const GcPause&) = delete;
 };
 
 }  // namespace pyl

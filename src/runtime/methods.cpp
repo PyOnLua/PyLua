@@ -1051,7 +1051,9 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   jmp_buf sort_jb;
   jmp_buf* volatile saved_recover = vm.recover;
   Value pending_exc = VAL_NONE;
+  uint32_t pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
   if (setjmp(sort_jb)) {
+    pyl_gc_pause_land(vm, pause_d0);  // key / 比较器里被抛弃的 GcPause 一并作废
     vm.recover = saved_recover;
     pending_exc = vm.err;  // volatile 语义经结构成员/参数规避：此值仅在 longjmp 后写一次
   } else {

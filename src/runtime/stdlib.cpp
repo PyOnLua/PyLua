@@ -1252,7 +1252,9 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   // yyjson_mut_doc_free → mut 树（VM 记账 C 内存）整体泄漏——先释放再重抛
   jmp_buf dp_jb;
   jmp_buf* volatile dp_saved = vm.recover;
+  uint32_t pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
   if (setjmp(dp_jb)) {
+    pyl_gc_pause_land(vm, pause_d0);  // default / __json__ / __str__ 钩子里被抛弃的 GcPause 一并作废
     vm.recover = dp_saved;
     yyjson_mut_doc_free(doc);
     pyl_throw(vm, vm.err);
@@ -1311,7 +1313,9 @@ static Value js_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
   // noreturn pyl_error（深度/非法数/非法值）会跳过 yyjson_doc_free → doc 泄漏
   jmp_buf ld_jb;
   jmp_buf* volatile ld_saved = vm.recover;
+  uint32_t pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
   if (setjmp(ld_jb)) {
+    pyl_gc_pause_land(vm, pause_d0);  // object_hook 等钩子里被抛弃的 GcPause 一并作废
     vm.recover = ld_saved;
     yyjson_doc_free(doc);
     pyl_throw(vm, vm.err);

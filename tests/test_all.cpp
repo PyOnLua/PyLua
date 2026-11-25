@@ -1514,6 +1514,258 @@ static void test_keep_table() {
   mark("[ktab] done\n");
 }
 
+// ================= 禁 GC 守卫 GcPause（2026-11-25）专项单测 =================
+// 守卫本身不跑用户代码。要验的是：计数按"构造时的值"恢复；错误（longjmp）穿过守卫所在的 native
+// 帧之后计数照样恢复——每条落点路径各走一遍（调度循环的 try/except、pcall、排序 / json 这类本地
+// setjmp、生成器首帧的默认值求值、宿主的返回值转换）；登记栈数组的扩容与扩容失败。
+// 配 PYLUA_APICHECK 构建再跑一遍，出口断言（本层没有登记残留）才会生效。
+// 阳性对照：把 pyl_gc_pause_land 临时改成空操作，"错误穿过落点"的用例必须失败。
+static int64_t gp_enabled(VM& vm) { return pyl_gc_is_disabled(vm) ? 0 : 1; }
+
+static Value gp_state(VM& vm, uint32_t ab, int nargs, Dict*) {
+  (void)ab; (void)nargs;
+  return pyl_int(vm, (int64_t)vm.gc.user_pause * 1000 + vm.pause_n);
+}
+// 两层嵌套：构造加一、析构回到构造时的值；登记栈同步进出
+static Value gp_basic(VM& vm, uint32_t ab, int nargs, Dict*) {
+  (void)ab; (void)nargs;
+  int a = vm.gc.user_pause, b = 0, c = 0, d = 0, e = 0;
+  uint32_t n0 = vm.pause_n, n1 = 0, n2 = 0, n3 = 0, n4 = 0;
+  {
+    GcPause p(vm);
+    b = vm.gc.user_pause; n1 = vm.pause_n;
+    {
+      GcPause q(vm);
+      c = vm.gc.user_pause; n2 = vm.pause_n;
+    }
+    d = vm.gc.user_pause; n3 = vm.pause_n;
+  }
+  e = vm.gc.user_pause; n4 = vm.pause_n;
+  uint32_t mask = (uint32_t)(b == a + 1) | ((uint32_t)(c == a + 2) << 1) | ((uint32_t)(d == a + 1) << 2) |
+                  ((uint32_t)(e == a) << 3) | ((uint32_t)(n1 == n0 + 1) << 4) |
+                  ((uint32_t)(n2 == n0 + 2) << 5) | ((uint32_t)(n3 == n0 + 1) << 6) |
+                  ((uint32_t)(n4 == n0) << 7);
+  return pyl_int(vm, (int64_t)mask);
+}
+// 窗口内调一次脚本回调。返回：回调返回值 × 1000 + 窗口结束后的计数
+static Value gp_window(VM& vm, uint32_t ab, int nargs, Dict*) {
+  (void)nargs;
+  Value fn = vm.co->stack[ab];  // 实参在开窗口之前取（pyl_call 可搬栈，每次经下标读）
+  Value r = VAL_NONE;
+  {
+    GcPause p(vm);
+    r = pyl_call(vm, fn, nullptr, 0);
+  }
+  int64_t seen = -1;
+  v_as_int64(vm, r, &seen);
+  return pyl_int(vm, seen * 1000 + (int64_t)vm.gc.user_pause);
+}
+// 窗口内让脚本改计数（两次 gc.disable() 不配对）：窗口结束后恢复成构造时的值
+static Value gp_toggle(VM& vm, uint32_t ab, int nargs, Dict*) {
+  (void)nargs;
+  Value fn = vm.co->stack[ab];
+  int before = vm.gc.user_pause;
+  {
+    GcPause p(vm);
+    pyl_call(vm, fn, nullptr, 0);
+  }
+  return pyl_int(vm, vm.gc.user_pause == before ? 1 : 0);
+}
+// 错误穿过守卫：窗口内调一个会抛的脚本函数，longjmp 跳过析构
+static Value gp_raise(VM& vm, uint32_t ab, int nargs, Dict*) {
+  (void)nargs;
+  Value fn = vm.co->stack[ab];
+  GcPause p(vm);
+  return pyl_call(vm, fn, nullptr, 0);
+}
+// 带实参的窗口（叠多层用）
+static Value gp_win(VM& vm, uint32_t ab, int nargs, Dict*) {
+  (void)nargs;
+  Value fn = vm.co->stack[ab], k = vm.co->stack[ab + 1];
+  GcPause p(vm);
+  return pyl_call(vm, fn, &k, 1);
+}
+static void gp_one(VM& vm, void*) {
+  GcPause p(vm);
+}
+static void test_gc_pause() {
+  mark("[gpause] enter\n");
+  {
+    pylua::Engine eng;
+    VM& evm = eng.raw();
+    eng.def_native("gp_state", [](VM& vm, uint32_t ab, int nargs, Dict* kw) -> Value { return gp_state(vm, ab, nargs, kw); });
+    eng.def_native("gp_basic", [](VM& vm, uint32_t ab, int nargs, Dict* kw) -> Value { return gp_basic(vm, ab, nargs, kw); });
+    eng.def_native("gp_window", [](VM& vm, uint32_t ab, int nargs, Dict* kw) -> Value { return gp_window(vm, ab, nargs, kw); });
+    eng.def_native("gp_toggle", [](VM& vm, uint32_t ab, int nargs, Dict* kw) -> Value { return gp_toggle(vm, ab, nargs, kw); });
+    eng.def_native("gp_raise", [](VM& vm, uint32_t ab, int nargs, Dict* kw) -> Value { return gp_raise(vm, ab, nargs, kw); });
+    eng.def_native("gp_win", [](VM& vm, uint32_t ab, int nargs, Dict* kw) -> Value { return gp_win(vm, ab, nargs, kw); });
+    CHECK(eng.run_source(
+              "import gc, json\n"
+              "gc.stress_on()\n"  // 回收开着的时候每个安全点都全量回收；关着的时候一次都不收
+              "cnt = []\n"
+              "class D:\n"
+              "    def __del__(self):\n"
+              "        cnt.append(1)\n"
+              "def churn(n):\n"
+              "    for i in range(n):\n"
+              "        d = D()\n"
+              "    return len(cnt)\n"
+              "def probe():\n"
+              "    return gc.isenabled()\n"
+              "def dis2():\n"
+              "    gc.disable()\n"
+              "    gc.disable()\n"
+              "    return 0\n"
+              "def boom():\n"
+              "    raise ValueError('x')\n"
+              "def kf(x):\n"
+              "    gp_raise(boom)\n"
+              "    return x\n"
+              "class W:\n"
+              "    pass\n"
+              "def dh(o):\n"
+              "    gp_raise(boom)\n"
+              "    return 0\n"
+              "def deep(n):\n"  // 70 层窗口：每层一个 native 帧 + 一个脚本帧
+              "    if n == 0:\n"
+              "        gp_raise(boom)\n"
+              "    else:\n"
+              "        gp_win(deep, n - 1)\n"
+              "    return 0\n"
+              "def g(a=gp_raise(boom)):\n"  // 默认值在首次恢复时求值
+              "    yield 1\n"
+              "class It:\n"
+              "    def __iter__(self):\n"
+              "        return self\n"
+              "    def __next__(self):\n"
+              "        gp_raise(boom)\n"
+              "        return 1\n"
+              "def gen_items():\n"
+              "    return It()\n"
+              "def run():\n"
+              "    m = 0\n"
+              "    m |= (gp_basic() == 255)\n"
+              "    m |= (gp_state() == 0) << 1\n"
+              "    m |= (gp_window(probe) == 0) << 2\n"  // 窗口里 isenabled() 是 False；结束后计数 0
+              "    m |= (gp_toggle(dis2) == 1 and gc.isenabled()) << 3\n"  // 脚本不配对的 disable 不保留
+              "    before = len(cnt)\n"
+              "    r1 = gp_window(lambda: churn(200))\n"
+              "    r2 = churn(200)\n"
+              "    m |= (r1 == before * 1000 and r2 > before) << 4\n"  // __del__ 推迟到窗口之后
+              "    try:\n"
+              "        gp_raise(boom)\n"
+              "    except ValueError:\n"
+              "        pass\n"
+              "    m |= (gc.isenabled() and gp_state() == 0) << 5\n"  // 调度循环落点
+              "    try:\n"
+              "        deep(70)\n"
+              "    except ValueError:\n"
+              "        pass\n"
+              "    m |= (gc.isenabled() and gp_state() == 0) << 6\n"  // 70 层逐层上抛
+              "    try:\n"
+              "        sorted([3, 1, 2], key=kf)\n"
+              "    except ValueError:\n"
+              "        pass\n"
+              "    m |= (gc.isenabled() and gp_state() == 0) << 7\n"  // sort 的本地 setjmp 落点
+              "    try:\n"
+              "        json.dumps(W(), default=dh)\n"
+              "    except ValueError:\n"
+              "        pass\n"
+              "    m |= (gc.isenabled() and gp_state() == 0) << 8\n"  // json 的本地 setjmp 落点
+              "    it = g()\n"
+              "    try:\n"
+              "        next(it)\n"
+              "    except ValueError:\n"
+              "        pass\n"
+              "    m |= (gc.isenabled() and gp_state() == 0) << 9\n"  // 生成器首帧的默认值求值
+              "    return m\n") == 0);
+    Value m = eng.call<Value>("run");
+    int64_t mask = -1;
+    CHECK(v_as_int64(evm, m, &mask) && mask == 1023);
+    if (mask != 1023) fprintf(stderr, "[gpause] script mask = %lld (expected 1023)\n", (long long)mask);
+    CHECK(evm.pause_cap >= 128);  // deep(70) 让登记栈扩了容
+
+    // 宿主：pcall 落点
+    Value f_raise = VAL_NONE, out = VAL_NONE, args[1] = {eng.global("boom")};
+    CHECK(dict_get_str(evm, evm.builtins, pyl_str_c(evm, "gp_raise"), &f_raise));
+    CHECK(pyl_pcall(evm, f_raise, args, 1, &out) == 1);
+    CHECK(gp_enabled(evm) == 1 && evm.pause_n == 0);
+    // 宿主：返回值转换里迭代脚本对象（guarded_from 的本地 setjmp 落点——落点之后还要跑脚本的 __str__）
+    std::vector<int> vec;
+    CHECK(eng.try_call<std::vector<int>>(&vec, "gen_items") == false);
+    CHECK(gp_enabled(evm) == 1 && evm.pause_n == 0);
+
+    // 饱和：300 次 disable 停在 255；守卫在饱和处构造、析构后仍是 255；300 次 enable 回到 0
+    for (int i = 0; i < 300; i++) pyl_gc_disable(evm);
+    CHECK(evm.gc.user_pause == 255);
+    {
+      GcPause p(evm);
+      CHECK(evm.gc.user_pause == 255);
+    }
+    CHECK(evm.gc.user_pause == 255 && evm.pause_n == 0);
+    for (int i = 0; i < 300; i++) pyl_gc_enable(evm);
+    CHECK(evm.gc.user_pause == 0);
+  }
+  // 登记栈数组第一次分配失败：抛预置 MemoryError，不留半截状态；之后可用
+  {
+    FailAlloc fa; fa.fail = 0;
+    VM* vm = vm_create(fa_alloc, &fa);
+    CHECK(vm->pauses == nullptr && vm->pause_n == 0 && vm->pause_cap == 0);
+    fa.fail = 1;
+    Value out = VAL_NONE;
+    int rc = pyl_pcall_native(*vm, gp_one, nullptr, &out);
+    fa.fail = 0;
+    CHECK(rc == 1);
+    CHECK(v_is_ptr(out) && v_ptr(out) == v_ptr(vm->mem_err));
+    CHECK(vm->pause_n == 0 && vm->pause_cap == 0 && vm->gc.user_pause == 0);
+    rc = pyl_pcall_native(*vm, gp_one, nullptr, &out);
+    CHECK(rc == 0 && vm->pause_n == 0 && vm->pause_cap == 16 && vm->gc.user_pause == 0);
+    vm_destroy(vm);
+  }
+  mark("[gpause] done\n");
+}
+
+// ================= 返回值暂居槽的清理（2026-11-25，APICHECK 档首次实跑抓到）=================
+// 脚本帧的 RETURN 把返回值暂居在 *done->func，此时栈顶恰好退到这一格之下；pyl_call_kw 读完必须
+// 清掉。此前没清：native 层每调一次脚本函数，活窗之上就留一个残值；下一次参数同样多的调用经
+// stack_raise_top 把清水位压到它之下，它就暴露在"恒为 NONE"的死区里。平时不出事（之后每次抬
+// 栈顶要么先写要么先清），但违反文档写明的不变式。本轮之前的提交（8d48ce8）在 APICHECK 档下
+// 跑同一形态，报的就是"死区槽 4 非 NONE"。这里不依赖 APICHECK 档，直接断言那一格已清空。
+static void test_parked_return() {
+  mark("[park] enter\n");
+  pylua::Engine eng;
+  VM& evm = eng.raw();
+  eng.def_native("pr_call", [](VM& vm, uint32_t ab, int nargs, Dict*) -> Value {
+    (void)nargs;
+    // 两个实参的 native：自己的区占 [0, 4)，栈顶 = 4；它在 native 层调脚本函数，返回值暂居 [4]
+    Value r = pyl_call(vm, vm.co->stack[ab], nullptr, 0);
+    return pyl_int(vm, v_is_ptr(r) ? 1 : 0);
+  });
+  eng.def_native("pr_gc", [](VM& vm, uint32_t ab, int nargs, Dict*) -> Value {
+    (void)ab; (void)nargs;
+    gc_full(vm);  // 参数同样多：栈顶又是 4——APICHECK 档在这里校验死区恒 NONE
+    return pyl_int(vm, 0);
+  });
+  CHECK(eng.run_source("class Box:\n    pass\ndef mkbox():\n    return Box()\n") == 0);
+  Value f1 = VAL_NONE, f2 = VAL_NONE, out = VAL_NONE;
+  CHECK(dict_get_str(evm, evm.builtins, pyl_str_c(evm, "pr_call"), &f1));
+  CHECK(dict_get_str(evm, evm.builtins, pyl_str_c(evm, "pr_gc"), &f2));
+  Value mk = eng.global("mkbox"), nil = VAL_NONE;
+  Value a1[2] = {mk, nil}, a2[2] = {nil, nil};
+  CHECK(pyl_pcall(evm, f1, a1, 2, &out) == 0);
+  int64_t got = 0;
+  CHECK(v_as_int64(evm, out, &got) && got == 1);  // 脚本函数确实返回了一个对象
+  // 宿主层：栈顶回到 0；清水位以下不许留残值——刚才暂居返回值的是 [4]（第一个 native 自己的区
+  // 占 [0, 4)，它在 native 层调的脚本函数把返回值暂居在栈顶之外的那一格）
+  CHECK(evm.main_co.stack_top == 0);
+  bool clean = true;
+  for (uint32_t i = 0; i < 64; i++)
+    if (evm.main_co.stack[i] != VAL_NONE) clean = false;
+  CHECK(clean);
+  CHECK(pyl_pcall(evm, f2, a2, 2, &out) == 0);
+  mark("[park] done\n");
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
@@ -1553,6 +1805,8 @@ int main(int argc, char** argv) {
     {"dict_memo_str", test_dict_memo_str},
     {"root_scope", test_root_scope},
     {"keep_table", test_keep_table},
+    {"gc_pause", test_gc_pause},
+    {"parked_return", test_parked_return},
   };
   for (const Entry& e : T) {
     bool run = argc <= 1;
