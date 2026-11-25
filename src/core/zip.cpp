@@ -19,6 +19,7 @@
 #include <unordered_map>
 #include <filesystem>
 #include <ctime>
+#include <atomic>
 
 #ifdef _WIN32
 #include <process.h>
@@ -145,9 +146,15 @@ static Value zn_stat(VM& vm, uint32_t args_base, int nargs, Dict*) {
     // 目录 DOS 位域换算完毕——miniz.c:4328 同源）。A9 曾误判为原样 DOS 位域做二次
     // 位域展开：time_t 位模式当日历字段 → 垃圾值随机落入合法区间（hour 命中
     // 0..23 概率 24/32，字段每 ~38 分钟跳变）→ suite 296 flaky 假绿后翻红。
-    // C 侧 localtime 展开本地历法字段（CPython zip date_time 同为本地时）
+    // C 侧 localtime 展开本地历法字段（CPython zip date_time 同为本地时）。线程安全变体
+    //（2026-11-26，审核报告高危 16：localtime 返回的静态缓冲，多 VM 并发读取 infrolist 时互踩）
     time_t tt = (time_t)st.m_time;
-    struct tm* lt = localtime(&tt);
+    struct tm tmbuf;
+#ifdef _WIN32
+    struct tm* lt = localtime_s(&tmbuf, &tt) == 0 ? &tmbuf : nullptr;
+#else
+    struct tm* lt = localtime_r(&tt, &tmbuf);
+#endif
     struct tm blank = {};
     if (!lt) lt = &blank;
     Value dt[6] = { pyl_int(vm, lt->tm_year + 1900), pyl_int(vm, lt->tm_mon + 1),
@@ -410,7 +417,11 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
     }
 #endif
     fs::path tmpf = dest;
-    tmpf += ".tmp" + std::to_string((unsigned)ZIP_GETPID());
+    // 临时名 = pid + 进程内自增序号（2026-11-26，审核报告高危 16：原先只带 pid——同进程多线程
+    // 解同一 .plz 条目时写同一个临时文件，先完成者的 rename 因对方仍持有句柄而失败）
+    static std::atomic<uint64_t> tmp_seq{0};
+    tmpf += ".tmp" + std::to_string((unsigned)ZIP_GETPID()) + "_" +
+            std::to_string(tmp_seq.fetch_add(1, std::memory_order_relaxed));
     {
       std::string tp = tmpf.string();
       FILE* f = fopen(tp.c_str(), "wb");
