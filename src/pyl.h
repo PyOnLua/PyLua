@@ -570,6 +570,14 @@ struct VM {
   // 档取快照、实参成根后断言未变——"实参压栈之前不得有任何重入"的运行期证明（静态面
   // = trav_check R18）。只比较相等，初值无关紧要
   uint32_t reentry_seq;
+  // 保活表（2026-11-25，自动挂根方案）：keep[0, keep_n) 计划存放 native 调用窗内自动挂根
+  // 的对象，回收时作根集；keep_mark 是当前调度循环层的入口水位（安全点把表截回它）。
+  // 🔴接入状态：表体已建，入表（gc_alloc）/ 安全点截断（gc_check）/ 根标记（gc_mark_roots）
+  // / 返回值收养（pyl_call_kw / pyl_resume）四处尚未接入——现在没有任何对象进表，
+  // gc_keep_release 与 KeepRelease 是空操作，上方判据与守卫一字不变。放 VM 尾部：GC 嵌于
+  // VM 头部，往里加字段会后移热点字段。数组走 vm.alloc_fn（vm_destroy 释放）
+  GCObject** keep; uint32_t keep_n, keep_cap;
+  uint32_t keep_mark;
 };
 
 // ============================================================
@@ -1251,6 +1259,55 @@ struct RootScope {
   // notneedpin
   void set(Slot s, Value v) { co->stack[s.idx] = v; }     // 换值不换槽
   Value get(Slot s) const { return co->stack[s.idx]; }  // notneedpin
+};
+
+// ============ 保活表释放点（2026-11-25）============
+// 🔴接入状态：保活表的入表 / 安全点截断 / 根标记 / 返回值收养四处尚未接入（见 VM::keep
+// 注释），现在没有任何对象进表——下面的 gc_keep_release 与 KeepRelease 都是空操作。
+// 上方判据与守卫一字不变，不因它们的存在而放宽：fresh 值跨重入照旧要挂根。
+//
+// 设计（接入后成立）：对象分配即进 VM 级的保活表；调度循环在每个安全点把表截回本层入口
+// 水位（keep_mark）——脚本自己的垃圾照常回收，卡在 native 手里、还没写回栈或容器的对象
+// 保活到 native 返回；脚本返回给 native 的值自动入表。这样 native 里新建的对象、迭代取出
+// 的元素、调用返回值跨重入都不必再钉。代价是长循环 native 的浮动垃圾会保活到它返回，
+// 释放点就是给这种循环用的：每轮开头记水位，轮末放掉本轮入表的项。
+//
+// 为什么独立成类型、不并进 RootScope 的析构：RootScope 在函数顶层也用，它的析构一旦截表，
+// "辅助函数把新对象返回给 native 调用方"的地方全要调用方显式挂根——等于回到旧纪律，自动
+// 挂根白做。KeepRelease 是作者在循环体里明确写出来的，只有那里截。裸的两个函数留给不能用
+// RAII 的地方（本地 setjmp 且落点后继续执行的函数）。
+//
+// 用法（跨轮还要用的值放外层 RootScope；本轮产出的不用管）：
+//   RootScope s(vm);  s.keep(it);  s.keep(v_ptrv(out));
+//   while (pyl_iternext(vm, it, &v)) {
+//     KeepRelease kr(vm);        // 构造记水位；本轮入表的项在 } 处放掉
+//     Value r = pyl_call(vm, pred, &v, 1);   // v / r 是本轮产出：轮内有根，轮末放掉
+//     if (pyl_truthy(vm, r)) list_push(vm, out, v);
+//   }
+// 三条规则：
+//   ① 只放循环体里，不放函数顶层（理由见上）。
+//   ② 出了作用域还要用的值，先 keep 进外层 RootScope；每轮换值的用 slot + set，不要拿
+//      C++ 局部去接（Value best; … best = v; ——根在 } 处放掉，下一轮重入时悬挂）。
+//   ③ 忘了放是良性的（多保活一阵），放过头才致命：水位必须在本轮开头取，不能在循环外取
+//      一次、循环内反复放。APICHECK 档断言水位不越过当前调度循环层。
+// 异常路径同守卫契约：longjmp 跳过析构 = 少放一次，外层循环下一个安全点会截断，良性。
+// 详见 docs/内存管理.md §5.7。
+inline uint32_t gc_keep_mark(VM& vm) { return vm.keep_n; }  // notneedpin
+inline void gc_keep_release(VM& vm, uint32_t km) {  // notneedpin
+#ifdef PYLUA_APICHECK
+  if (km < vm.keep_mark) {  // 越过外层：会放掉别的调用上下文的根
+    fprintf(stderr, "[apicheck] gc_keep_release: 水位 %u 越过当前层水位 %u\n", km, vm.keep_mark);
+    abort();
+  }
+#endif
+  if (vm.keep_n > km) vm.keep_n = km;
+}
+struct KeepRelease {
+  VM& vm; uint32_t km;
+  explicit KeepRelease(VM& vm_) : vm(vm_), km(gc_keep_mark(vm_)) {}
+  ~KeepRelease() { gc_keep_release(vm, km); }  // notneedpin
+  KeepRelease(const KeepRelease&) = delete;
+  KeepRelease& operator=(const KeepRelease&) = delete;
 };
 
 }  // namespace pyl

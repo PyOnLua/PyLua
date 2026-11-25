@@ -2064,6 +2064,8 @@ void vm_destroy(VM* vm) {
   vm->gc.co_roots = nullptr;
   vm->alloc_fn(vm->alloc_ud, vm->gc.finals, 0, 0);    // v0.12 P4：__del__ 终结队列（VM 销毁不执行终结器）
   vm->gc.finals = nullptr;
+  vm->alloc_fn(vm->alloc_ud, vm->keep, 0, 0);  // 2026-11-25：保活表（入表接入后才有内存）
+  vm->keep = nullptr;
   if (vm->gc.guard_snap) {  // P2-2（2026-11-22 审计）：护栏快照数组——alloc_fn 族
     vm->alloc_fn(vm->alloc_ud, (void*)vm->gc.guard_snap, 0, 0);
     vm->gc.guard_snap = nullptr;
