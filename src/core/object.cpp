@@ -2581,8 +2581,13 @@ bool pyl_contains(VM& vm, Value item, Value container) {
       }
       case T_BYTES: case T_BYTEARRAY: {  // bytes 族：int=字节值成员 / bytes 族=子序列
         if (v_is_int_kind(vm, item)) {
+          // 范围校验（2026-11-25，审核报告"高危 10"）：此前 v_as_int64 的返回值被忽略——item 是
+          // BigInt 时 bv 未初始化就被读；越界整数静默截断成 uint8_t（256 in b"\x00"、-1 in b"\xff"
+          // 都得 True）。CPython：ValueError: byte must be in range(0, 256)。仓内其余取字节值的
+          // 位置（切片赋值、append / insert、位运算）原本都有这道校验
           int64_t bv;
-          v_as_int64(vm, item, &bv);
+          if (!v_as_int64(vm, item, &bv) || bv < 0 || bv > 255)
+            pyl_error(vm, EXC_VALUE, "byte must be in range(0, 256)");
           uint8_t needle = (uint8_t)bv;
           const uint8_t* d = v_bl_data(container);
           uint32_t n = v_bl_len(container);

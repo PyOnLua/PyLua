@@ -1,0 +1,24 @@
+# 高危 10：int in bytes/bytearray 的范围校验（合法 Python，期望输出取自 CPython）
+# 修复前：越界整数静默截断成 uint8_t（256 in b"\x00" 得 True、-1 in b"\xff" 得 True），
+# BigInt 时读未初始化的变量。CPython：ValueError: byte must be in range(0, 256)。
+def t(tag, fn):
+    try:
+        print(tag, "->", fn())
+    except ValueError as e:
+        print(tag, "ValueError", e)
+    except Exception as e:
+        print(tag, type(e).__name__, "?!?")
+t("0 in 00", lambda: 0 in b"\x00")
+t("255 in ff", lambda: 255 in b"\xff")
+t("256 in 00", lambda: 256 in b"\x00")
+t("257 in 01", lambda: 257 in b"\x01")
+t("-1 in ff", lambda: -1 in b"\xff")
+t("300 in bytearray([44])", lambda: 300 in bytearray([44]))
+t("2**64 in empty", lambda: 2 ** 64 in b"")
+t("(1<<64)+65 in [0]", lambda: (1 << 64) + 65 in bytes([0]))
+t("-(1<<70) in 01", lambda: -(1 << 70) in b"\x01")
+t("3.0 in 03", lambda: 3.0 in b"\x03")
+t("str in bytes", lambda: "A" in b"ABC")
+print(65 in b"ABC", 100 in b"ABC", 66 in bytearray(b"ABC"), True in b"\x01", False in b"\x00",
+      b"BC" in b"ABC", b"" in b"ABC", bytearray(b"B") in b"ABC")
+print('done')
