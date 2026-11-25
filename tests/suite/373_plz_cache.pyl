@@ -1,0 +1,46 @@
+# 373_plz_cache — 致命 16：.pil-in-.plz 解包缓存（PyOnLua 特有口径，期望输出手工核验冻结——CPython 无此能力）
+# ① 缓存键并入内容 crc 与长度：归档原地更新后不再命中陈旧 .pil（此前执行的仍是旧库）
+# ② 条目名校验：盘符绝对路径的条目名不得把文件写出缓存目录（zip slip）
+# 依赖 build/testext.pil（280 先例）；suite 自仓库根运行；解包缓存用缺省的 %TEMP%/pylua_plz。
+import os
+import sys
+import zipfile
+
+BASE = 'build/_373_cache'
+if not os.path.exists(BASE):
+    os.mkdir(BASE)
+OUT = BASE + '/out'
+if not os.path.exists(OUT):
+    os.mkdir(OUT)
+cwd = os.getcwd().replace('/', '\\')
+f = open('build/testext.pil', 'rb')
+good = f.read()
+f.close()
+
+
+def try_import(name):
+    try:
+        m = __import__(name)
+        return 'loaded, add(2,3)=%d' % m.add(2, 3)
+    except ImportError:
+        return 'ImportError'
+
+
+# ---- ① 归档原地更新：同一条目名，内容换成无效的 .pil ----
+Z1 = BASE + '/lib.plz'
+with zipfile.ZipFile(Z1, 'w') as z:
+    z.writestr('testext.pil', good, zipfile.ZIP_DEFLATED)
+sys.path.append(Z1)
+print('fresh:', try_import('testext'))
+sys.modules.pop('testext', None)
+with zipfile.ZipFile(Z1, 'w') as z:
+    z.writestr('testext.pil', b'not a loadable library', zipfile.ZIP_DEFLATED)
+print('stale:', try_import('testext'))
+
+# ---- ② 条目名穿越：fs::path(缓存目录) / "盘符绝对路径" 整体替换，文件落到缓存目录之外 ----
+evil_a = cwd + '\\' + BASE.replace('/', '\\') + '\\out\\evil_a'
+Z2 = BASE + '/slip_a.plz'
+with zipfile.ZipFile(Z2, 'w') as z:
+    z.writestr(evil_a + '.pil', good)
+sys.path.append(Z2)
+print('drive:', try_import(evil_a), os.path.exists(OUT + '/evil_a.pil'))

@@ -1,0 +1,3 @@
+fresh: loaded, add(2,3)=5
+stale: ImportError
+drive: ImportError False

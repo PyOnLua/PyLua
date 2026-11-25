@@ -2,7 +2,8 @@
 // 容器层全走 mz_zip_reader/writer API（不手写 EOCD/中央目录解析）：
 //   - 读者 per-VM 缓存持常开 mz_zip_archive（mtime+size 失效重开；VM 销毁统一 end）
 //   - .pil-in-.plz 解包缓存：PYLUAPLZCACHE（缺省 %TEMP%/pylua_plz）下按
-//     "zip路径|条目|内容crc" 散列建子目录，tmp+rename 原子落盘，跨运行复用
+//     "zip路径|条目" 散列 + 内容 crc + 长度 建子目录，tmp+rename 原子落盘，跨运行复用
+//     （复用前核对内容）
 //   - 写态 per-VM map（mz_zip_writer）；close/vm_destroy finalize
 // 错误双语义：import 通道（pyl_zip_read_entry/locate/extract）报 EXC_IMPORT
 //（sys.path 上的坏 .plz 必须显式可诊断，不静默跳过）；zipfile 底座 natives 报
@@ -24,6 +25,7 @@
 #define ZIP_GETPID _getpid
 #else
 #include <unistd.h>
+#include <sys/stat.h>
 #define ZIP_GETPID getpid
 #endif
 
@@ -303,14 +305,61 @@ bool pyl_zip_locate(VM& vm, const char* zip_path, const char* entry) {
   return mz_zip_reader_locate_file(arc, entry, nullptr, 0) >= 0;
 }
 
+// 条目名防线（zip slip）：只收相对路径——各级分量非空、不是 "." / ".."、不含反斜杠、
+// 盘符冒号与控制字符。解包目标是"缓存目录 / 末级分量"：fs::path::operator/ 遇绝对路径会
+// 整体替换，末级分量过检后目标必落在缓存目录内
+static bool zip_entry_name_ok(const char* entry) {
+  if (!*entry) return false;
+  for (const char* p = entry;;) {
+    const char* q = strchr(p, '/');
+    size_t n = q ? (size_t)(q - p) : strlen(p);
+    if (n == 0 || (n == 1 && p[0] == '.') || (n == 2 && p[0] == '.' && p[1] == '.'))
+      return false;
+    for (size_t i = 0; i < n; i++) {
+      unsigned char c = (unsigned char)p[i];
+      if (c < 0x20 || c == 0x7f || c == '\\' || c == ':') return false;
+    }
+    if (!q) return true;
+    p = q + 1;
+  }
+}
+
+// 复用前核对：已存在的缓存文件必须与归档内容逐位一致（大小 + CRC32）。缓存目录名由可
+// 预测的 CRC32 构成——被预置或篡改过的文件不得交给动态加载器
+static bool zip_cached_file_ok(const fs::path& dest, uint32_t len, uint32_t crc) {
+  std::string p = dest.string();
+  FILE* f = fopen(p.c_str(), "rb");
+  if (!f) return false;
+  uint32_t total = 0;
+  mz_ulong c = 0;
+  bool err = false;
+  unsigned char buf[16384];
+  for (;;) {
+    size_t n = fread(buf, 1, sizeof(buf), f);
+    if (n == 0) {
+      err = ferror(f) != 0;
+      break;
+    }
+    c = mz_crc32(c, buf, n);
+    total += (uint32_t)n;
+  }
+  fclose(f);
+  return !err && total == len && (uint32_t)c == crc;
+}
+
 // .pil-in-.plz：条目解包到缓存目录，返回真实路径（malloc；调用方 free）。
-// 目录名 = crc32("zip路径|条目|内容crc") 十六进制——内容变即换目录，免失效误用；
-// tmp+rename 原子落盘；已存在（跨运行缓存）直接复用
+// 目录名 = crc32("zip路径|条目") + 内容 crc32 + 长度——归档原地更新后条目内容一变即换目录，
+// 不再命中陈旧 .pil；tmp+rename 原子落盘；已存在（跨运行缓存）的文件先核对内容再复用
 char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
   uint32_t len = 0;
   char* data = pyl_zip_read_entry(vm, zip_path, entry, &len);
   if (!data)
     pyl_error(vm, EXC_IMPORT, "zip: entry '%s' missing in '%s'", entry, zip_path);
+
+  if (!zip_entry_name_ok(entry)) {
+    free(data);  // 错误路径先释放（对齐 357/361 形态）
+    pyl_error(vm, EXC_IMPORT, "zip: invalid entry name '%s'", entry);
+  }
 
   const char* env = getenv("PYLUAPLZCACHE");
   std::string base;
@@ -323,45 +372,68 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
     base = std::string(tmp) + "/pylua_plz";
   }
   std::string key = std::string(zip_path) + "|" + entry;
-  char sub[16];
-  snprintf(sub, sizeof(sub), "%08x",
-           (unsigned)mz_crc32(0, (const mz_uint8*)key.data(), (mz_uint)key.size()));
+  uint32_t content_crc = (uint32_t)mz_crc32(0, (const mz_uint8*)data, len);
+  char sub[48];
+  snprintf(sub, sizeof(sub), "%08x-%08x-%x",
+           (unsigned)mz_crc32(0, (const mz_uint8*)key.data(), (mz_uint)key.size()),
+           (unsigned)content_crc, (unsigned)len);
   const char* slash = strrchr(entry, '/');
   const char* base_name = slash ? slash + 1 : entry;
-  if (!*base_name) {
-    free(data);  // 泄漏修复（2026-11-23）：错误路径先释放（对齐 357/361 形态）
-    pyl_error(vm, EXC_IMPORT, "zip: invalid entry name '%s'", entry);
-  }
 
   std::error_code ec;
   fs::path dir = fs::path(base) / sub;
   fs::path dest = dir / base_name;
-  if (!fs::exists(dest, ec)) {
+  if (fs::exists(dest, ec) && zip_cached_file_ok(dest, len, content_crc)) {
+    free(data);
+    data = nullptr;  // R12：规范 §8 释放后置空
+  } else {
     fs::create_directories(dir, ec);
     if (ec) {
-      free(data);  // 泄漏修复（2026-11-23）：同上
+      free(data);
       pyl_error(vm, EXC_IMPORT, "zip: cannot create cache dir '%s'", dir.string().c_str());
     }
+#ifndef _WIN32
+    // 多用户主机：目录名可预测，他人预建的目录不往里写（写进去的文件事后可被换掉）
+    {
+      std::string dp = dir.string();
+      struct stat sb;
+      if (stat(dp.c_str(), &sb) != 0 || !S_ISDIR(sb.st_mode) || sb.st_uid != geteuid()) {
+        free(data);
+        pyl_error(vm, EXC_IMPORT, "zip: unsafe cache dir '%s'", dp.c_str());
+      }
+      std::error_code pec;
+      fs::permissions(dir, fs::perms::owner_all, pec);
+      if (pec) {
+        free(data);
+        pyl_error(vm, EXC_IMPORT, "zip: cannot protect cache dir '%s'", dp.c_str());
+      }
+    }
+#endif
     fs::path tmpf = dest;
     tmpf += ".tmp" + std::to_string((unsigned)ZIP_GETPID());
     {
-      FILE* f = fopen(tmpf.string().c_str(), "wb");
+      std::string tp = tmpf.string();
+      FILE* f = fopen(tp.c_str(), "wb");
       if (!f) {
         free(data);
-        pyl_error(vm, EXC_IMPORT, "zip: cannot write '%s'", tmpf.string().c_str());
+        pyl_error(vm, EXC_IMPORT, "zip: cannot write '%s'", tp.c_str());
       }
       size_t wr = fwrite(data, 1, len, f);
       fclose(f);
       f = nullptr;  // R12：规范 §8 释放后置空
       free(data);
+      data = nullptr;  // R12：规范 §8 释放后置空
       if (wr != (size_t)len)
-        pyl_error(vm, EXC_IMPORT, "zip: short write '%s'", tmpf.string().c_str());
+        pyl_error(vm, EXC_IMPORT, "zip: short write '%s'", tp.c_str());
     }
     fs::rename(tmpf, dest, ec);
-    if (ec && !fs::exists(dest))  // 竞态：他进程已落同名 → 复用
-      pyl_error(vm, EXC_IMPORT, "zip: cannot place '%s'", dest.string().c_str());
-  } else {
-    free(data);
+    if (ec) {
+      // 竞态：他进程已落同名 → 内容核对通过即复用；对不上（被占住换不掉的异种文件）不得交给加载器
+      std::error_code rec;
+      fs::remove(tmpf, rec);
+      if (!zip_cached_file_ok(dest, len, content_crc))
+        pyl_error(vm, EXC_IMPORT, "zip: cannot place '%s'", dest.string().c_str());
+    }
   }
   std::string out = dest.string();
   return strdup(out.c_str());
