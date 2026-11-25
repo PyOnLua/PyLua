@@ -64,6 +64,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PYL_H = ROOT / "src" / "pyl.h"
 GC_CPP = ROOT / "src" / "core" / "gc.cpp"
+# R14（冗余 pin：活窗内无 GC 点）——2026-11-25 存量清零后启用
+R14_ENABLED = True
 
 # tag → 结构体名（gc_register_type(T_X, ...) 的 T_X 映射；仅 trav_none 反查用）
 TAG_STRUCT = {
@@ -169,10 +171,12 @@ def parse_trav_bodies(gc_text: str):
 
 # 重入调用集：可执行用户脚本钩子（__hash__/__eq__/__str__/__bool__/__len__/__next__/
 # __getitem__...）的入口。构造窗/迭代器风险=活跃窗内出现这些调用而 fresh 对象无根。
+# dict_rehash 2026-11-25 移出：rehash 改按哈希备注重建索引、不再调 pyl_hash——不跑用户
+# 代码（用户 __hash__/__eq__ 再入只发生在探测环的 pyl_hash/pyl_eq 调用点）
 REENTRY_CALLS = [
     "pyl_call", "pyl_pcall", "pyl_hash", "pyl_eq", "pyl_ne", "pyl_cmp",
     "pyl_strvalue", "pyl_repr", "dict_set", "dict_get", "dict_del",
-    "dict_find_index", "dict_rehash", "pyl_contains", "pyl_arith",
+    "dict_find_index", "pyl_contains", "pyl_arith",
     "format_value", "pyl_getattr", "pyl_setattr", "pyl_getitem",
     "pyl_setitem", "pyl_delitem", "pyl_truthy", "pyl_len",
 ]
@@ -711,11 +715,16 @@ def main():
     try:
         import reentry_map
         r13 = reentry_map.check_marks()
+        # R14 冗余 pin（活窗内无 GC 点）：存量冗余 pin 清零后启用（开关在文件头）
+        r14 = reentry_map.check_pins() if R14_ENABLED else []
+        # R15 字符串键未用 _str 变体（2026-11-25：dict_*_str 整函数不重入）
+        r15 = reentry_map.check_str_sites()
     except Exception as ex:  # 分类器自身异常=门禁失效，按失败处理
         r13 = [f"[R13 notneedpin] 分类器异常：{ex!r}"]
+        r14, r15 = [], []
     print(f"  R5/R6 命中 {len(r5r6)}；R7 命中 {len(r7)}；R8 命中 {len(r8)}；"
           f"R9 命中 {len(r9)}；R10 命中 {len(r10)}；R11 命中 {len(r11)}；R12 命中 {len(r12)}；"
-          f"R13 命中 {len(r13)}")
+          f"R13 命中 {len(r13)}；R14 命中 {len(r14)}{'' if R14_ENABLED else '（未启用）'}；R15 命中 {len(r15)}")
     fails.extend(r5r6)
     fails.extend(r7)
     fails.extend(r8)
@@ -724,6 +733,8 @@ def main():
     fails.extend(r11)
     fails.extend(r12)
     fails.extend(r13)
+    fails.extend(r14)
+    fails.extend(r15)
 
     if fails:
         print("\n==== 未覆盖（需处置：补保护 / 豁免写理由）====")

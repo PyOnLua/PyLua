@@ -15,12 +15,14 @@ pylV_execute/->fn(/宿主回调/插件入口）；闭包=调用了闭包内函�
   python tools/reentry_map.py --suggest       列出未标注的候选（--scope all|external）
   python tools/reentry_map.py --apply         机械插入 // notneedpin（--scope all|external）
   python tools/reentry_map.py --why 名字…     打印指定函数的判定与原因
-  python tools/reentry_map.py --dump-names    输出已标注函数名（动态核验用）
+  python tools/reentry_map.py --dump-marked   输出带标记函数（动态核验生成区间表用）：
+                                               每行 文件\t名行\t尾行\t名字（析构带 ~）
 
 标记 `// notneedpin` 写在函数定义行行尾（定义行已有注释时放上一行）。trav_check R13
 调用本模块的 check_marks()：标记过期/孤立标记/REENTRY_CALLS 交叉校验。
 """
 import argparse
+import bisect
 import re
 import sys
 from collections import Counter
@@ -32,6 +34,7 @@ for d in ("src/core", "src/runtime", "src/vm"):
     FILES += sorted((ROOT / d).glob("*.cpp")) + sorted((ROOT / d).glob("*.h"))
 FILES.append(ROOT / "src/pyl.h")
 MARK = "notneedpin"
+NOSTR = "nostr:"   # R15 豁免注记：`// nostr: 理由`
 
 
 def tag_on(line):
@@ -120,9 +123,11 @@ ChanImpl AioState ThreadImpl ZipState RNode RParser REmitter RegexProg ProfState
 """.split())
 LAMBDA_DEF_RE = r"(?:\bauto\s+|\b[{,;(]\s*)%s\s*=\s*\[[^\]]*\]\s*\("
 # 条件重入函数：键是 str/int 时不跑用户代码，只有实例键才走 __hash__/__eq__。
-# 值=键实参在调用实参里的下标。调用点键实参"显然为 str/int"则不算重入边（见 evident_key）
+# 值=键实参在调用实参里的下标。调用点键实参"显然为 str/int"则不算重入边（见 evident_key）。
+# 2026-11-25：另有整函数不重入的字符串键变体 dict_get_str/dict_set_str/dict_del_str/
+# dict_find_index_str/set_has_str/set_add_str（不在此表——它们不在闭包内）
 CONDITIONAL_KEY = {"dict_get": 2, "dict_set": 2, "dict_del": 2, "dict_find_index": 2,
-                   "set_has": 1, "set_add": 1, "set_del": 1}
+                   "set_has": 1, "set_add": 1}
 STR_CALL_RE = re.compile(r"^v_ptrv\(\s*pyl_(?:str_c|str_new|str_fmt|str_raw|str_value)\s*\(")
 INT_ARG_RE = re.compile(r"^(?:v_int48|pyl_int)\s*\(")
 
@@ -157,6 +162,30 @@ def evident_key(expr, str_vars):
         return True
     m = re.match(r"^v_ptrv\(\s*([A-Za-z_]\w*)\s*\)$", e)
     return bool(m and m.group(1) in str_vars)
+
+
+def evident_str(expr, str_vars):
+    """键实参显然是字符串（不含整数）——R15：该用 _str 变体。"""
+    e = expr.strip()
+    if INT_ARG_RE.match(e):
+        return False
+    return evident_key(e, str_vars)
+
+
+def check_str_sites():
+    """R15（供 trav_check 调用）：通用 dict_get/set/del/find_index、set_has/add 的键实参
+    显然是 Str* 却没用 _str 变体——返回问题清单，空=通过。豁免行内 `// nostr: 理由`。
+    只认"显然"的形态（字符串构造调用、Str* 局部的 v_ptrv 包裹）；看不出类型的不报"""
+    funcs, _re_names = analyze()
+    probs = []
+    for f in funcs:
+        for ln, c in f["strsites"]:
+            if ln < len(f["raw"]) and NOSTR in f["raw"][ln]:
+                continue
+            probs.append(f"[R15 字符串键未用变体] {_rel(f['path'])}:{ln + 1} `{c}(...)` 的键显然是"
+                         f" Str*——改用 `{c}_str`（不跑用户代码，可标 notneedpin）；"
+                         f"确需通用路径则行内 `// nostr: 理由`")
+    return probs
 
 
 def str_typed_names(bt):
@@ -412,26 +441,46 @@ def analyze(extra_allow=()):
                 callees.add(real)
                 bt = gm.sub(" ", bt)
         svars = str_typed_names(bt)
+        # 调用点行号（0 基文件行）：pin 活窗分析（analyze_pins）要按行判危险调用
+        nl = [i for i, ch in enumerate(bt) if ch == "\n"]
+        calls = []
+        strsites = []
         for m in CALL_RE.finditer(bt):
             c = m.group(1)
-            if c == f["name"] or c in KEYWORDS:
+            ln = f["line"] + bisect.bisect_right(nl, m.start() - 1)
+            if c == f["name"]:
+                # 直接递归：闭包计算无需记（自身是否重入已由根/其它调用边决定），但 pin
+                # 活窗分析必须把它当作危险行——重入函数里的自调用同样是重入点
+                calls.append((ln, c if c in names else "?"))
+                continue
+            if c in KEYWORDS:
                 continue
             # 条件重入族：键实参显然为 str/int → 该调用点不是重入边
             if c in CONDITIONAL_KEY and c in names:
                 args = split_args(bt, m.end() - 1)
                 ki = CONDITIONAL_KEY[c]
                 if len(args) > ki and evident_key(args[ki], svars):
+                    ln = f["line"] + bisect.bisect_right(nl, m.start() - 1)
+                    # 键显然是字符串却没用 _str 变体 → R15 候选（整数键不在其列）
+                    if evident_str(args[ki], svars):
+                        strsites.append((ln, c))
                     continue
             for e in expand(c, macros):
                 if e in names:
                     callees.add(e)
+                    calls.append((f["line"] + bisect.bisect_right(nl, m.start() - 1), e))
                 elif e in allow or e in EXTERNAL_METHODS or e.startswith(EXTERNAL_PREFIX):
                     continue
                 elif re.search(LAMBDA_DEF_RE % re.escape(e), bt):
-                    continue  # 本函数内定义的局部 lambda：其函数体已含在 bt 内
+                    # 本函数内定义的局部 lambda：其函数体已含在 bt 内（闭包计算无需这条边），
+                    # 但对 pin 活窗而言这是一次可能跑用户代码的调用——保守记为危险行
+                    calls.append((f["line"] + bisect.bisect_right(nl, m.start() - 1), "?"))
+                    continue
                 else:
                     unres.add(e)
-        f["callees"], f["unres"] = callees, unres
+                    calls.append((f["line"] + bisect.bisect_right(nl, m.start() - 1), "?"))
+        f["callees"], f["unres"], f["calls"] = callees, unres, calls
+        f["strsites"] = strsites
         rl = f["raw"]
         marked = tag_on(rl[f["line"]])
         if not marked and f["line"] > 0:
@@ -462,7 +511,237 @@ def analyze(extra_allow=()):
     for f in funcs:
         if not f["re"] and f["name"] in re_names:
             f["re"], f["cause"] = True, "same-name"
+    analyze.texts = texts  # 去注释代码（analyze_pins 按行用）
     return funcs, re_names
+
+
+# ---- pin 活窗分析（2026-11-25：存量冗余 pin 清理 + trav_check R14）----
+# 判据（内存管理 §5.3）：pin 活窗内没有任何 GC 点即冗余。GC 点＝重入闭包内的调用
+#（gc_check/gc_full 等安全点经 drain 到 pyl_pcall，本就在闭包内）或解析不到的名字。
+# 只判"文本上闭合"的窗口：手工配对（pin 行 → 同变量的下一个 unpin 行）、Rooted /
+# PinGuard（声明行 → 所在作用域末行）。窗口跨 VM_CASE/case 边界、找不到配对、帧级
+# 水位（gc_pin_frame）一律不判，列给人工——误差方向只会是多留，不会错删。
+PIN_PAIR_RE = re.compile(
+    r"\b([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*=\s*"
+    r"(?:[A-Za-z_]\w*(?:\([^()]*\))?\s*\?\s*)?"  # 门控形态：`v_is_ptr(x) ? gc_pin(..) : 0`
+    r"gc_pin\s*\(\s*vm\s*,")
+UNPIN_RE = re.compile(r"\bgc_unpin\s*\(\s*vm\s*,\s*([A-Za-z_]\w*)")
+BARE_PIN_RE = re.compile(r"\bgc_pin\s*\(\s*vm\s*,")  # 无句柄形态（配 PIN_PAIR_RE 排除带句柄的）
+GUARD_RE = re.compile(r"\b(Rooted<[^<>]*>|PinGuard)\s+([A-Za-z_]\w*)\s*\(")
+BRANCH_RE = re.compile(r"\bVM_CASE\s*\(|^\s*(?:case\b|default:)")
+FRAME_RE = re.compile(r"\bgc_(?:un)?pin_frame\s*\(")
+KEEPIN = "keepin:"
+
+
+def _rel(p):
+    return str(Path(p).relative_to(ROOT)).replace("\\", "/")
+
+
+def analyze_pins():
+    """逐 pin 判定。返回 (sites, manual)：每个 site 是 dict：
+    path,line(0 基),func,form(pair|guard),var,kind(redundant|needed),why,haz(危险调用描述)。
+    manual＝不判的行（帧级水位 / 窗口不闭合 / 跨分支 / 不在已解析函数内）。"""
+    funcs, re_names = analyze()
+    code = {p: t.split("\n") for p, (t, _lo) in analyze.texts.items()}
+    sites, manual, covered = [], [], {p: set() for p in code}
+    for f in funcs:
+        if f["name"] == "VM_CASE":
+            continue  # 调度循环指令体被切成嵌套块：由外层 pylV_execute 统一覆盖（免重复计数）
+        if f["name"] in ("gc_pin_frame", "gc_unpin_frame"):
+            continue  # 帧级 pin 的定义本身
+        lines = code[f["path"]]
+        raw = f["raw"]
+        a, b = f["line"], f["end"]
+        haz = {}
+        for ln, nm in f["calls"]:
+            if nm == "?" or nm in re_names:
+                haz.setdefault(ln, set()).add(nm)
+        depth, d = [], 0
+        for i in range(a, b + 1):
+            depth.append(d)
+            d += lines[i].count("{") - lines[i].count("}")
+        delta = lambda i: lines[i].count("{") - lines[i].count("}")
+        inside = lambda i: a <= i <= b
+        cross = lambda lo, hi: any(BRANCH_RE.search(lines[k]) for k in range(lo + 1, hi))
+
+        def scope_end(i):
+            """i 行所处花括号作用域的末行（深度首次降回声明行深度之下）。同名局部变量
+            （调度循环各指令体都有自己的 `pin`）只有按作用域数才不串。"""
+            d0 = depth[i - a]
+            return next((k for k in range(i, b + 1) if depth[k - a] + delta(k) < d0), b)
+
+        def other_use(var, i=None, m2=None):
+            """句柄在其作用域内的使用超出"声明一次 + 窗口内 unpin"即为另有用途。
+            无 i/m2（函数级判据路径）时只数总次数是否恰为 1 次声明。"""
+            ve = re.escape(var)
+            se = scope_end(i) if i is not None else b
+            uses = sum(len(re.findall(rf"\b{ve}\b", lines[k]))
+                       for k in range(i if i is not None else a, se + 1))
+            exp = 1
+            if m2 is not None and "gc_unpin_frame(" not in lines[m2]:  # 帧尾回收：窗内无显式 unpin
+                for k in range(i, m2 + 1):
+                    exp += sum(1 for u in UNPIN_RE.finditer(lines[k]) if u.group(1) == var)
+                    exp += len(re.findall(rf"\bif\s*\(\s*{ve}\s*\)", lines[k]))
+            return uses != exp
+
+        def rec(i, form, var, kind, why, h="", end=None):
+            covered[f["path"]].add(i)
+            sites.append({"path": f["path"], "line": i, "func": f["name"], "form": form,
+                          "var": var, "kind": kind, "why": why, "haz": h, "static": f["static"],
+                          "end": end})  # end：窗口末行（unpin 行 / 守卫作用域末行；0 基）
+
+        def keepin(i):
+            return any(KEEPIN in raw[k] for k in (i, i - 1) if 0 <= k < len(raw))
+
+        for i in range(a, b + 1):
+            t = lines[i]
+            for m in FRAME_RE.finditer(t):
+                covered[f["path"]].add(i)
+                manual.append((_rel(f["path"]), i + 1, f["name"], "帧级水位 pin", ""))
+            pins = [(m.start(), "pair", m.group(1)) for m in PIN_PAIR_RE.finditer(t)]
+            pins += [(m.start(), "guard", m.group(2)) for m in GUARD_RE.finditer(t)]
+            # 无句柄 pin（`gc_pin(vm, expr);` 不留句柄，由所在帧的 gc_unpin_frame 统一回收）
+            paired = {q.end() for q in PIN_PAIR_RE.finditer(t)}
+            bare = [m for m in BARE_PIN_RE.finditer(t) if m.end() not in paired]
+            pins += [(m.start(), "bare", t[m.start():m.start() + 60].strip()) for m in bare]
+            for pos, form, var in sorted(pins):
+                if form == "bare":
+                    covered[f["path"]].add(i)
+                    f0 = next((k for k in range(i - 1, a - 1, -1) if "gc_pin_frame(" in lines[k]), None)
+                    f1 = next((k for k in range(f0 + 1, b + 1) if "gc_unpin_frame(" in lines[k]), None) \
+                        if f0 is not None else None
+                    if f1 is None or f1 <= i:
+                        manual.append((_rel(f["path"]), i + 1, f["name"], "无句柄 pin 不在帧内", ""))
+                        continue
+                    if not f["re"]:
+                        rec(i, form, var, "redundant", "所在函数不在重入闭包内", end=f1)
+                        continue
+                    hs = {h for k in range(i, f1) for h in haz.get(k, ())}
+                    if hs:
+                        rec(i, form, var, "needed", "至帧尾有 GC 点", ",".join(sorted(hs)), end=f1)
+                    elif cross(i, f1):
+                        manual.append((_rel(f["path"]), i + 1, f["name"], "至帧尾跨 VM_CASE/case 边界", ""))
+                    else:
+                        rec(i, form, var, "redundant", "至帧尾无 GC 点", end=f1)
+                    continue
+                if form == "pair":
+                    m2 = None
+                    for k in range(i, b + 1):
+                        tk = lines[k]
+                        if k > i and (BRANCH_RE.search(tk) or
+                                       any(mm.group(1) == var for mm in PIN_PAIR_RE.finditer(tk))):
+                            break  # 跨分支 / 变量被重新 pin：窗口不闭合
+                        for um in UNPIN_RE.finditer(tk):
+                            if um.group(1) == var and (k > i or um.start() > pos):
+                                m2 = k
+                                break
+                        if m2 is not None:
+                            break
+                    if m2 is None:
+                        # 无显式 unpin：若外层有帧级水位（gc_pin_frame … gc_unpin_frame），
+                        # 以帧尾为窗口末行——这类 pin 由 gc_unpin_frame 统一回收
+                        f0 = next((k for k in range(i - 1, a - 1, -1)
+                                   if "gc_pin_frame(" in lines[k]), None)
+                        if f0 is not None:
+                            f1 = next((k for k in range(f0 + 1, b + 1)
+                                       if "gc_unpin_frame(" in lines[k]), None)
+                            if f1 is not None and f1 > i and not cross(i, f1):
+                                m2 = f1
+                    if not f["re"]:  # 函数级判据：不看窗口
+                        if m2 is None or other_use(var, i, m2):
+                            manual.append((_rel(f["path"]), i + 1, f["name"],
+                                           "pin 句柄另有用途" if m2 is not None else "配对 unpin 不在同分支", var))
+                            covered[f["path"]].add(i)
+                        else:
+                            rec(i, form, var, "redundant", "所在函数不在重入闭包内", end=m2)
+                        continue
+                    if m2 is None:
+                        manual.append((_rel(f["path"]), i + 1, f["name"], "配对 unpin 不在同分支", var))
+                        covered[f["path"]].add(i)
+                        continue
+                    hs = {h for k in range(i, m2 + 1) for h in haz.get(k, ())}
+                    if m2 == i and hs:  # 同行：pin/unpin 之间无法定序，按需要留
+                        rec(i, form, var, "needed", "同行含危险调用", ",".join(sorted(hs)), end=m2)
+                    elif hs:
+                        rec(i, form, var, "needed", "活窗内有 GC 点", ",".join(sorted(hs)), end=m2)
+                    elif keepin(i):
+                        rec(i, form, var, "needed", "keepin 豁免", "", end=m2)
+                    elif other_use(var, i, m2):
+                        # 句柄不只用于 unpin：直接写 pin 槽（vm.co->stack[pin] = ..）、同变量
+                        # 重复 pin 等——活窗内虽无 GC 点，删除须连带改写这些用法，交人工
+                        manual.append((_rel(f["path"]), i + 1, f["name"], "pin 句柄另有用途", var))
+                        covered[f["path"]].add(i)
+                    else:
+                        rec(i, form, var, "redundant", "活窗内无 GC 点", end=m2)
+                else:
+                    d0 = depth[i - a]
+                    m2 = next((k for k in range(i, b + 1)
+                               if depth[k - a] + delta(k) < d0), b)
+                    if not f["re"]:
+                        rec(i, form, var, "redundant", "所在函数不在重入闭包内", end=m2)
+                        continue
+                    hs = {h for k in range(i, m2) for h in haz.get(k, ())}
+                    if hs:
+                        rec(i, form, var, "needed", "作用域内有 GC 点", ",".join(sorted(hs)), end=m2)
+                    elif cross(i, m2):
+                        manual.append((_rel(f["path"]), i + 1, f["name"], "作用域跨 VM_CASE/case 边界", var))
+                        covered[f["path"]].add(i)
+                    elif keepin(i):
+                        rec(i, form, var, "needed", "keepin 豁免", "", end=m2)
+                    else:
+                        rec(i, form, var, "redundant", "作用域内无 GC 点", end=m2)
+    # 不在任何已解析函数区间内的 pin 行（宿主模板 / 类内联等）：无法判，列给人工
+    pin_any = re.compile(r"\bgc_pin\s*\(|\b(?:Rooted<|PinGuard\b)")
+    for p, lines in code.items():
+        spans = [(f["line"], f["end"]) for f in funcs if f["path"] == p]
+        # pyl.h 的 pin/守卫类自身定义（gc_pin、PinGuard/Rooted/IterGuard 的 ctor）不是 pin 点
+        start = 0
+        if p.endswith("pyl.h"):  # 锚点是注释文字——须读原文（lines 已去注释）
+            raw_h = (ROOT / p).read_text(encoding="utf-8", errors="replace").split("\n")
+            start = next((i for i, t in enumerate(raw_h) if "// ---------------- GC pin" in t), 1 << 30)
+        for i, t in enumerate(lines):
+            if not pin_any.search(t) or i in covered[p]:
+                continue
+            if any(a <= i <= b for a, b in spans) or not t.strip():
+                continue
+            if p.endswith("pyl.h") and i >= start:
+                continue
+            manual.append((_rel(p), i + 1, "?", "不在已解析函数内（人工判）", ""))
+    return sites, manual
+
+
+def check_pins():
+    """R14（供 trav_check 调用）：活窗内无 GC 点的 pin 即冗余——返回问题清单，空=通过。
+    豁免：pin 行或其上一行带 `// keepin: 理由`。只判文本上闭合的窗口（见 analyze_pins）。"""
+    sites, _manual = analyze_pins()
+    return [f"[R14 冗余 pin] {_rel(s['path'])}:{s['line'] + 1} {s['func']}(): `{s['var']}`"
+            f"（{s['form']}）{s['why']}——删除，或行内 `// keepin: 理由` 说明为何必须留"
+            for s in sites if s["kind"] == "redundant"]
+
+
+def print_pins(show_needed):
+    sites, manual = analyze_pins()
+    red = [s for s in sites if s["kind"] == "redundant"]
+    need = [s for s in sites if s["kind"] == "needed"]
+    by_file = Counter(_rel(s["path"]) for s in red)
+    by_form = Counter(s["form"] for s in red)
+    by_fn = sum(1 for s in red if s["why"].startswith("所在函数"))
+    print(f"pin 判定：冗余 {len(red)}（函数级 {by_fn} / 窗口级 {len(red) - by_fn}；"
+          f"配对 {by_form['pair']} / 守卫 {by_form['guard']}）；需保留 {len(need)}；不判 {len(manual)}")
+    for p, n in sorted(by_file.items(), key=lambda kv: -kv[1]):
+        print(f"  {n:4d}  {p}")
+    print("-- 冗余（可删）--")
+    for s in sorted(red, key=lambda s: (s["path"], s["line"])):
+        print(f"  {_rel(s['path'])}:{s['line'] + 1}  {s['form']:5s} {s['func']}()  `{s['var']}`  {s['why']}")
+    print("-- 不判（人工）--")
+    for p, ln, fn, why, var in manual:
+        print(f"  {p}:{ln}  {fn}()  {why}" + (f"  `{var}`" if var else ""))
+    if show_needed:
+        print("-- 需保留 --")
+        for s in sorted(need, key=lambda s: (s["path"], s["line"])):
+            print(f"  {_rel(s['path'])}:{s['line'] + 1}  {s['form']:5s} {s['func']}()  `{s['var']}`  {s['why']}"
+                  + (f"  [{s['haz']}]" if s["haz"] else ""))
+    return 0
 
 
 def load_reentry_calls():
@@ -501,17 +780,27 @@ def check_marks():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--suggest", action="store_true")
-    ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--apply", action="store_true",
+                    help="机械插入缺失标记；配 --prune 时同时摘除过期标记。写回前自检"
+                         "「去注释后的非空行序列逐字节一致」")
+    ap.add_argument("--prune", action="store_true", help="与 --apply 同用：摘除过期标记")
     ap.add_argument("--scope", default="all", choices=["all", "external"])
     ap.add_argument("--unresolved", action="store_true")
-    ap.add_argument("--dump-names", action="store_true")
+    ap.add_argument("--dump-marked", action="store_true")
     ap.add_argument("--why", nargs="*", default=[], help="打印指定函数名的判定与原因")
+    ap.add_argument("--pins", action="store_true",
+                    help="pin 活窗报告：列出冗余 pin（活窗内无 GC 点）与不判项，不入检查")
+    ap.add_argument("--pins-all", action="store_true", help="报告里连同需保留的 pin 一起列出")
     args = ap.parse_args()
     funcs, re_names = analyze()
-    if args.dump_names:  # 仅供机器消费（动态核验生成区间表）：只输出名字
+    if args.pins:
+        return print_pins(args.pins_all)
+    if args.dump_marked:  # 仅供机器消费（动态核验按"文件 + 行区间"把符号对回定义）
         for f in funcs:
             if f["marked"]:
-                print(f["name"])
+                fi = func_info(f["header"])
+                dtor = "~" if fi and fi[1] > 0 and f["header"][fi[1] - 1] == "~" else ""
+                print(f"{_rel(f['path'])}\t{f['line'] + 1}\t{f['end'] + 1}\t{dtor}{f['name']}")
         return 0
     for want in args.why:
         for f in funcs:
@@ -549,61 +838,67 @@ def main():
         cand = [f for f in safe if not f["marked"]]
         if args.scope == "external":
             cand = [f for f in cand if not f["static"]]
+        # --prune：带标记却进了重入闭包的（过期标记）机械摘除——标记是工具生成物，靠手改
+        # 几百个标记不现实。摘除与插入同一趟、同一套自检
+        stale = [f for f in funcs if f["marked"] and f["re"]] if args.prune else []
         by_path = {}
-        for f in cand:
-            by_path.setdefault(f["path"], []).append(f)
-        n_done = 0
-        for path, fs in by_path.items():
+        for f, kind in [(f, "add") for f in cand] + [(f, "del") for f in stale]:
+            by_path.setdefault(f["path"], []).append((f, kind))
+        n_add = n_del = 0
+
+        def split_eol(s):  # 行尾的 \r（混合行尾的文件里按 \n 切出的行可能带 \r）须原样保留
+            return (s[:-1], "\r") if s.endswith("\r") else (s, "")
+
+        for path, ops in by_path.items():
             p = Path(path)
             raw = p.read_bytes()
-            eol = b"\r\n" if b"\r\n" in raw else b"\n"
-            lines = raw.decode("utf-8").split(eol.decode())
+            eol = "\r\n" if b"\r\n" in raw else "\n"
+            lines = raw.decode("utf-8").split(eol)
             before = strip_code(lines)
             touched = set()
-            # 行号从后往前：上方插入独立注释行不影响更早函数的下标
-            for f in sorted(fs, key=lambda x: -x["line"]):
+            done_add = done_del = 0
+            # 行号从后往前：上方插入/删除独立注释行不影响更早函数的下标
+            for f, kind in sorted(ops, key=lambda t: -t[0]["line"]):
                 li = f["line"]
-                if li in touched or lines[li].rstrip().endswith("\\"):
+                if li >= len(lines):
                     continue
                 # 行号自检：该行的代码必须确实是这个函数的签名（防下标漂移误写）
                 if not re.search(rf"\b{re.escape(f['name'])}\s*\(", before[li]):
                     print(f"SKIP {p.name}:{li + 1} {f['name']}（行号与签名不符）")
                     continue
-                code_line = before[li]
-                after_brace = code_line.split("{", 1)[1] if "{" in code_line else ""
-                indent = re.match(r"\s*", lines[li]).group(0)
-                # 定义行已有注释 → 标记放上一行（独立注释行）；否则追加行尾（单行函数亦然）
-                if "//" in lines[li]:
-                    lines.insert(li, indent + "// " + MARK)
+                standalone = li > 0 and tag_on(lines[li - 1]) and not before[li - 1].strip()
+                if kind == "add":
+                    if li in touched or lines[li].rstrip().endswith("\\"):
+                        continue
+                    indent = re.match(r"\s*", lines[li]).group(0)
+                    # 定义行已有注释 → 标记放上一行（独立注释行）；否则追加行尾（单行函数亦然）
+                    if "//" in lines[li]:
+                        lines.insert(li, indent + "// " + MARK)
+                    else:
+                        body, cr = split_eol(lines[li])
+                        lines[li] = body.rstrip() + "  // " + MARK + cr
                     touched.add(li)
+                    done_add += 1
                 else:
-                    lines[li] = lines[li].rstrip() + "  // " + MARK
-                    touched.add(li)
+                    if standalone:
+                        del lines[li - 1]
+                        done_del += 1
+                    elif tag_on(lines[li]):
+                        body, cr = split_eol(lines[li][:lines[li].find("//")])
+                        lines[li] = body.rstrip() + cr
+                        done_del += 1
+                    else:
+                        print(f"SKIP {p.name}:{li + 1} {f['name']}（找不到标记形态）")
             after = strip_code(lines)
-            new_code = [ln for ln in after]
-            old_code = list(before)
-            # 只允许差异是新增的纯注释行
-            added = 0
-            ok = True
-            j = 0
-            for ln in new_code:
-                if j < len(old_code) and ln.rstrip() == old_code[j].rstrip():
-                    j += 1
-                elif ln.strip() == "":
-                    added += 1
-                else:
-                    ok = False
-                    break
-            ok = ok and j == len(old_code)
-            if not ok:
+            # 自检：只允许差异是纯注释行的增删——去注释后的非空行序列逐字节一致
+            ne = lambda seq: [ln.rstrip() for ln in seq if ln.strip()]
+            if ne(before) != ne(after):
                 print(f"REFUSE {p}: 去注释文本不一致")
                 continue
-            p.write_bytes(eol.decode().join(lines).encode("utf-8"))
-            n_done += len(fs)
-        print(f"已插入标记 {n_done} 处")
-    if args.dump_names:
-        for f in marked:
-            print(f["name"])
+            p.write_bytes(eol.join(lines).encode("utf-8"))
+            n_add += done_add
+            n_del += done_del
+        print(f"已插入标记 {n_add} 处" + (f"；已摘除过期标记 {n_del} 处" if args.prune else ""))
     return 1 if (stale or miss) else 0
 
 

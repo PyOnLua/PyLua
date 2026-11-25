@@ -5,6 +5,7 @@
 #include "host/pylua_api.h"   // 嵌入 API（Engine hold 根表单测，v0.13）
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #ifdef _WIN32
 #include <io.h>              // _write（崩溃安全标记直写 fd）
 #else
@@ -14,6 +15,33 @@
 
 // 崩溃安全标记：绕过 stdio 缓冲直写 fd
 static void mark(const char* s) { _write(2, s, (unsigned int)strlen(s)); }
+
+#ifdef _WIN32
+#include <windows.h>
+// 崩溃法证（2026-11-25）：堆布局相关的间歇崩溃在 gdb 下常不复现，这里在进程内打印
+// 异常码/地址与栈上的返回地址（相对模块基址的 RVA），事后用
+//   addr2line -f -C -e build/tests.exe 0x<基址+RVA>   符号化。只扫 Rsp 之上已提交的栈
+static LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep) {
+  uintptr_t base = (uintptr_t)GetModuleHandle(nullptr);
+  char buf[160];
+  int n = snprintf(buf, sizeof buf, "[crash] code=0x%08lX addr-rva=0x%llx\n",
+                   (unsigned long)ep->ExceptionRecord->ExceptionCode,
+                   (unsigned long long)((uintptr_t)ep->ExceptionRecord->ExceptionAddress - base));
+  _write(2, buf, (unsigned)n);
+  const uintptr_t* sp = (const uintptr_t*)ep->ContextRecord->Rsp;
+  int shown = 0;
+  for (int i = 0; i < 512 && shown < 40; i++) {  // 栈内落在模块代码段的值≈返回地址
+    uintptr_t v = sp[i];
+    if (v >= base && v < base + 0x2000000) {
+      n = snprintf(buf, sizeof buf, "[crash] stack+%#x: rva=0x%llx\n", i * 8,
+                   (unsigned long long)(v - base));
+      _write(2, buf, (unsigned)n);
+      shown++;
+    }
+  }
+  return EXCEPTION_EXECUTE_HANDLER;
+}
+#endif
 
 using namespace pyl;
 
@@ -142,6 +170,9 @@ static void test_fib_bytecode() {
     fn->p = p1;
     fn->nupvals = 1;
     fn->defaults = nullptr;
+    // gc_alloc 不清零：GC 遍历 Function 会读 kw_defaults——漏初始化=标记野指针。
+    // 2026-11-25 实锤：此前两处手工 Function 都漏了它，靠堆布局碰巧干净才没崩
+    fn->kw_defaults = nullptr;
     fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));
     Upvalue* u = (Upvalue*)gc_alloc(*vm, T_UPVAL, sizeof(Upvalue));
     u->closed = v_ptrv(env);
@@ -230,6 +261,7 @@ static void test_fib_bytecode() {
   fn->p = pt;
   fn->nupvals = 1;
   fn->defaults = nullptr;
+  fn->kw_defaults = nullptr;  // 同上：手工构造须初始化全部 GC 引用字段
   fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));
   Upvalue* u = (Upvalue*)gc_alloc(*vm, T_UPVAL, sizeof(Upvalue));
   u->closed = v_ptrv(env);
@@ -774,8 +806,465 @@ static void test_oom_pending_gc() {
   mark("[op] done\n");
 }
 
+// ---- 2026-11-25：GC 内部数组扩容失败降级（替代 gc_realloc_fatal 的 abort）+ worker OOM ----
+// gc.arr_flags 位（gc.cpp）：bit0=灰栈溢出 bit1=记忆集溢出
+static long count_objs(VM* vm) {
+  long n = 0;
+  for (GCObject* o = vm->gc.objects; o; o = o->next) n++;
+  return n;
+}
+// 期间一切分配失败的分配器（窄窗口内强制某个内部数组扩容失败）
+static void* null_alloc(void*, void* p, size_t, size_t ns) {
+  if (ns == 0) { free(p); return nullptr; }
+  return nullptr;
+}
+// 定点失败：武装后第 fail_at 次分配失败一次；全程计数、记录失败请求的字节数
+struct FailNth { long fail_at = -1; long count = 0; size_t fail_size = 0; };
+static void* fn_alloc(void* ud, void* p, size_t os, size_t ns) {
+  (void)os;
+  if (ns == 0) { free(p); return nullptr; }
+  FailNth* f = (FailNth*)ud;
+  f->count++;
+  if (f->fail_at >= 0 && f->count >= f->fail_at) {
+    f->fail_at = -1;
+    f->fail_size = ns;
+    return nullptr;
+  }
+  return realloc(p, ns);
+}
+static void set_env_var(const char* k, const char* v) {
+#ifdef _WIN32
+  _putenv_s(k, v);
+#else
+  if (v[0]) setenv(k, v, 1); else unsetenv(k);
+#endif
+}
+
+// 灰栈拿不到最小容量：本次回收整体跳过（不 sweep、状态不动）；内存恢复后照常回收
+static void test_gc_gray_skip() {
+  mark("[gskip] enter\n");
+  FailAlloc fa; fa.fail = 0;
+  VM* vm = vm_create(fa_alloc, &fa);
+  Dict* env = pyl_new_dict(*vm);
+  uint32_t p_env = gc_pin(*vm, v_ptrv(env));  // C 层直接调 gc_*：env 须自行挂根
+  auto run = [&](const char* s) {
+    return pyl_run_source_env(*vm, s, (uint32_t)strlen(s), "<garr>", env);
+  };
+  CHECK(run("keep = [[i, i + 1] for i in range(50)]\n"
+            "junk = [[i] * 4 for i in range(80)]\n"
+            "junk = None\n") == 0);
+  // 白盒：灰栈收成"从未分配"（gc_gray_ready 的首配分支）
+  vm->alloc_fn(vm->alloc_ud, vm->gc.gray, 0, 0);
+  vm->gc.gray = nullptr;
+  vm->gc.gray_cap = vm->gc.gray_n = 0;
+  long before = count_objs(vm);
+  fa.fail = 1;
+  gc_full(*vm);   // 首配 256 项失败 → 跳过
+  fa.fail = 0;
+  CHECK(vm->gc.arr_flags == 0);
+  CHECK(count_objs(vm) == before);
+  gc_full(*vm);
+  CHECK(count_objs(vm) < before);
+  CHECK(run("s = 0\nfor x in keep:\n    s += x[0] + x[1]\nassert s == 2500\n") == 0);
+  gc_unpin(*vm, p_env);
+  vm_destroy(vm);
+  mark("[gskip] done\n");
+}
+
+// 灰栈中途溢出：被置灰却没入栈的对象靠"排空后扫堆补标"收敛——可达对象一个不丢
+//（叠 POISON：被误收的读出来 tt=0xFF），垃圾照收。此前扩容失败即 abort
+static void test_gc_gray_overflow() {
+  mark("[govf] enter\n");
+  set_env_var("PYLUA_GC_POISON", "1");
+  FailAlloc fa; fa.fail = 0;
+  VM* vm = vm_create(fa_alloc, &fa);
+  Dict* env = pyl_new_dict(*vm);
+  uint32_t p_env = gc_pin(*vm, v_ptrv(env));
+  auto run = [&](const char* s) {
+    return pyl_run_source_env(*vm, s, (uint32_t)strlen(s), "<garr>", env);
+  };
+  CHECK(run("keep = [[[i], [i + 1], [i + 2]] for i in range(300)]\n"
+            "junk = [[i] * 4 for i in range(80)]\n"
+            "junk = None\n") == 0);
+  // 白盒：灰栈缩到 64 项——根集一入栈就溢出，整轮标记全靠残留补标
+  vm->alloc_fn(vm->alloc_ud, vm->gc.gray, 0, 0);
+  vm->gc.gray = (GCObject**)malloc(64 * sizeof(GCObject*));
+  vm->gc.gray_cap = 64;
+  vm->gc.gray_n = 0;
+  long before = count_objs(vm);
+  fa.fail = 1;
+  gc_full(*vm);   // major：残留自身是灰色不判死，但它的子对象还是白的——不补标即被收
+  fa.fail = 0;
+  CHECK(vm->gc.gray_n == 0 && (vm->gc.arr_flags & 1) == 0);  // 残留收敛
+  CHECK(count_objs(vm) < before);                             // 确实清扫了（不是跳过）
+  // 三层求和：任何一层被误收都会读到尸体（叠 POISON：tt=0xFF）
+  CHECK(run("s = 0\nfor x in keep:\n    for y in x:\n        s += y[0]\nassert s == 135450\n") == 0);
+  CHECK(run("yk = [[i, [i + 1]] for i in range(300)]\n") == 0);  // 幼年宽结构
+  fa.fail = 1;
+  gc_minor(*vm);  // minor：非黑即死——残留不补标就是直接被扫
+  fa.fail = 0;
+  CHECK(vm->gc.gray_n == 0 && (vm->gc.arr_flags & 1) == 0);
+  CHECK(run("s = 0\nfor x in yk:\n    s += x[0] + x[1][0]\nassert s == 90000\n") == 0);
+  gc_unpin(*vm, p_env);
+  vm_destroy(vm);
+  set_env_var("PYLUA_GC_POISON", "");
+  mark("[govf] done\n");
+}
+
+// 记忆集登记失败：置溢出标志，下一次 minor 改做全量标记——OLD 容器里未登记的幼年
+// 对象不得被误收（分代假设不完整时仍正确）。此前扩容失败即 abort
+static void test_gc_rem_overflow() {
+  mark("[grem] enter\n");
+  set_env_var("PYLUA_GC_POISON", "1");
+  FailAlloc fa; fa.fail = 0;
+  VM* vm = vm_create(fa_alloc, &fa);
+  Dict* env = pyl_new_dict(*vm);
+  uint32_t p_env = gc_pin(*vm, v_ptrv(env));
+  auto run = [&](const char* s) {
+    return pyl_run_source_env(*vm, s, (uint32_t)strlen(s), "<garr>", env);
+  };
+  CHECK(run("old = [1, 2, 3, 4]\nimport gc\ngc.collect()\n") == 0);  // 幸存者升 OLD
+  Value ov;
+  CHECK(dict_get(*vm, env, v_ptrv(pyl_str_c(*vm, "old")), &ov));
+  List* L = (List*)v_ptr(ov);
+  CHECK(gc_is_old((GCObject*)L));
+  Value young = v_ptrv(pyl_new_list(*vm));  // 幼年：仅经 L 可达（不另挂根）
+  list_push(*vm, L, VAL_NONE);  // 预留容量：稍后那次 push 只剩屏障里的一次登记分配
+  L->size--;
+  CHECK(vm->gc.rem_n > 0);
+  vm->gc.rem_cap = vm->gc.rem_n;  // 白盒：记忆集"已满"，下一次登记必扩容
+  void* (*real_fn)(void*, void*, size_t, size_t) = vm->alloc_fn;
+  void* real_ud = vm->alloc_ud;
+  vm->alloc_fn = null_alloc;
+  list_push(*vm, L, young);       // 写屏障 → 记忆集扩容失败 → rem_overflow
+  vm->alloc_fn = real_fn;
+  vm->alloc_ud = real_ud;
+  CHECK(vm->gc.arr_flags & 2);
+  CHECK(L->items[L->size - 1] == young);
+  gc_minor(*vm);                  // 入口分流：改做全量标记
+  CHECK((vm->gc.arr_flags & 2) == 0);
+  CHECK(v_is_ptr(L->items[L->size - 1]) && v_ptr(L->items[L->size - 1])->tt == T_LIST);
+  gc_unpin(*vm, p_env);
+  vm_destroy(vm);
+  set_env_var("PYLUA_GC_POISON", "");
+  mark("[grem] done\n");
+}
+
+// 终结器队列扩容失败：不终结、不置 FINALIZED，实例保活；下一轮重试且只终结一次。
+// 断言间不跑脚本、stress 档跳过：脚本里每个安全点都可能做回收，把"延迟一轮"提前兑现
+static void test_gc_finals_defer() {
+  mark("[gfin] enter\n");
+  FailAlloc fa; fa.fail = 0;
+  VM* vm = vm_create(fa_alloc, &fa);
+  Dict* env = pyl_new_dict(*vm);
+  uint32_t p_env = gc_pin(*vm, v_ptrv(env));
+  auto run = [&](const char* s) {
+    return pyl_run_source_env(*vm, s, (uint32_t)strlen(s), "<garr>", env);
+  };
+  auto log_len = [&]() -> long {
+    Value lv;
+    if (!dict_get(*vm, env, v_ptrv(pyl_str_c(*vm, "log")), &lv)) return -1;
+    return (long)((List*)v_ptr(lv))->size;
+  };
+  bool stress = vm->gc.stress != 0;
+  if (!stress) {
+    CHECK(run("log = []\n"
+              "class F:\n"
+              "    def __del__(self):\n"
+              "        log.append(1)\n"
+              "def mk():\n"
+              "    return F()\n"
+              "f = mk()\n"
+              "f = None\n") == 0);
+    fa.fail = 1;
+    gc_full(*vm);   // 队列首配失败 → 实例复活保活、未终结
+    fa.fail = 0;
+    CHECK(log_len() == 0);
+    gc_full(*vm);
+    CHECK(log_len() == 1);  // 下一轮终结，且只一次
+    gc_full(*vm);
+    CHECK(log_len() == 1);
+  }
+  gc_unpin(*vm, p_env);
+  vm_destroy(vm);
+  mark("[gfin] done\n");
+}
+
+// 弱引用回调队列扩容失败：不清引用、不摘回调，referent 复活保活；下一轮回调只跑一次
+//（断言口径同上：C 层读状态，stress 档跳过）
+static void test_gc_weak_defer() {
+  mark("[gweak] enter\n");
+  FailAlloc fa; fa.fail = 0;
+  VM* vm = vm_create(fa_alloc, &fa);
+  Dict* env = pyl_new_dict(*vm);
+  uint32_t p_env = gc_pin(*vm, v_ptrv(env));
+  auto run = [&](const char* s) {
+    return pyl_run_source_env(*vm, s, (uint32_t)strlen(s), "<garr>", env);
+  };
+  auto lookup = [&](const char* name, Value* out) {
+    return dict_get(*vm, env, v_ptrv(pyl_str_c(*vm, name)), out);
+  };
+  bool stress = vm->gc.stress != 0;
+  if (!stress) {
+    CHECK(run("import weakref\n"
+              "log = []\n"
+              "class W:\n"
+              "    pass\n"
+              "def mk():\n"
+              "    return W()\n"
+              "w = mk()\n"
+              "r = weakref.ref(w, lambda ref: log.append(1))\n"
+              "w = None\n") == 0);
+    Value r = VAL_NONE, lv = VAL_NONE, out;
+    uint32_t p_r = 0, p_log = 0;
+    if (!lookup("r", &r) || !lookup("log", &lv)) {
+      CHECK(false);
+    } else {
+    p_r = gc_pin(*vm, r);
+    p_log = gc_pin(*vm, lv);
+    fa.fail = 1;
+    gc_full(*vm);   // 队列首配失败 → 引用与回调原样保留、referent 复活
+    fa.fail = 0;
+    CHECK(pyl_pcall(*vm, r, nullptr, 0, &out) == 0 && v_is_ptr(out));  // r() 仍拿到对象
+    CHECK(((List*)v_ptr(lv))->size == 0);
+    gc_full(*vm);
+    CHECK(((List*)v_ptr(lv))->size == 1);  // 下一轮回调，且只一次
+    CHECK(pyl_pcall(*vm, r, nullptr, 0, &out) == 0 && out == VAL_NONE);  // 引用已清
+    gc_full(*vm);
+    CHECK(((List*)v_ptr(lv))->size == 1);
+    gc_unpin(*vm, p_log);
+    gc_unpin(*vm, p_r);
+    }
+  }
+  gc_unpin(*vm, p_env);
+  vm_destroy(vm);
+  mark("[gweak] done\n");
+}
+
+// 协程根表扩容失败：调用点不在 GC 周期内，直接抛预置 MemoryError 单例（脚本可捕获，
+// 半建协程交 GC 回收；此前 gc_realloc_fatal 打印+abort）
+static void test_gc_coroots_oom() {
+  mark("[gco] enter\n");
+  FailNth fn;
+  VM* vm = vm_create(fn_alloc, &fn);
+  Dict* env = pyl_new_dict(*vm);
+  uint32_t p_env = gc_pin(*vm, v_ptrv(env));
+  auto run = [&](const char* s) {
+    return pyl_run_source_env(*vm, s, (uint32_t)strlen(s), "<garr>", env);
+  };
+  CHECK(run("def gen():\n"
+            "    yield 1\n"
+            "def mk():\n"
+            "    try:\n"
+            "        return gen()\n"
+            "    except MemoryError:\n"
+            "        return 'oom'\n") == 0);
+  Value mk = VAL_NONE, out;
+  CHECK(dict_get(*vm, env, v_ptrv(pyl_str_c(*vm, "mk")), &mk));
+  uint32_t p_mk = gc_pin(*vm, mk);
+  CHECK(pyl_pcall(*vm, mk, nullptr, 0, &out) == 0);  // 预热：栈容量/帧链就绪
+  CHECK(v_is_ptr(out) && v_ptr(out)->tt == T_COROUTINE);
+  bool hit = false;
+  for (long k = 1; k <= 8 && !hit; k++) {
+    uint32_t cap = vm->gc.co_roots_cap = vm->gc.co_roots_n;  // 白盒：下一次登记必扩容
+    fn.count = 0;
+    fn.fail_at = k;   // 逐点失败：建协程链上的每次分配（co 对象/初栈/根表扩容/…）
+    int rc = pyl_pcall(*vm, mk, nullptr, 0, &out);
+    bool caught_in_mk = rc == 0 && v_is_ptr(out) && v_ptr(out)->tt == T_STR;
+    bool rethrown = rc == 1 && out == vm->mem_err;  // 失败点在进 mk 之前（帧压入等）
+    CHECK(caught_in_mk || rethrown);
+    if (fn.fail_size == (size_t)cap * 2 * sizeof(GCObject*)) hit = true;  // 正是根表扩容
+  }
+  CHECK(hit);
+  CHECK(pyl_pcall(*vm, mk, nullptr, 0, &out) == 0);  // 内存恢复后 VM 仍可用
+  CHECK(v_is_ptr(out) && v_ptr(out)->tt == T_COROUTINE);
+  gc_unpin(*vm, p_mk);
+  gc_unpin(*vm, p_env);
+  vm_destroy(vm);
+  mark("[gco] done\n");
+}
+
+// dict 哈希备注 + 字符串键专用变体（2026-11-25）：
+//  ① 普通字典不含备注键 → generic==0（零开销）；_str 变体照常可用
+//  ② 备注键（实例/元组）入表 → generic==1；经 _str 变体插入触发多次扩容、删除触发
+//     压缩——rehash 走备注、不调 __hash__（带计数的 __hash__ 计数不变），之后通用查找
+//     仍全部命中。若 rehash 重算哈希，计数会随每次扩容跳 40
+//  ③ _str 查找命中 u32str 条目（文本等价、同哈希），反向亦然
+//  ④ 有意的语义收窄：_str 查找不调实例键的 __eq__（native 字符串键表里的实例键不再
+//     可能被字符串键命中；脚本层 d["x"] 仍走通用函数）
+static void test_dict_memo_str() {
+  mark("[dms] enter\n");
+  FailAlloc fa; fa.fail = 0;
+  VM* vm = vm_create(fa_alloc, &fa);
+  Dict* env = pyl_new_dict(*vm);
+  uint32_t p_env = gc_pin(*vm, v_ptrv(env));
+  auto run = [&](const char* s) {
+    return pyl_run_source_env(*vm, s, (uint32_t)strlen(s), "<dict-str>", env);
+  };
+  auto get = [&](const char* name) -> Value {
+    Value v = VAL_NONE;
+    dict_get_str(*vm, env, pyl_str_c(*vm, name), &v);
+    return v;
+  };
+  Value out;
+  // ①
+  Dict* plain = pyl_new_dict(*vm);
+  uint32_t p_plain = gc_pin(*vm, v_ptrv(plain));
+  dict_set(*vm, plain, v_ptrv(pyl_str_c(*vm, "a")), v_int48(1));
+  dict_set_str(*vm, plain, pyl_str_c(*vm, "b"), v_int48(2));
+  CHECK(plain->generic == 0);
+  CHECK(dict_get_str(*vm, plain, pyl_str_c(*vm, "b"), &out) && v_int(out) == 2);
+  CHECK(dict_get(*vm, plain, v_ptrv(pyl_str_c(*vm, "a")), &out) && v_int(out) == 1);
+  // ② 实例键
+  CHECK(run("calls = [0]\n"
+            "class K:\n"
+            "    def __init__(self, v):\n"
+            "        self.v = v\n"
+            "    def __hash__(self):\n"
+            "        calls[0] += 1\n"
+            "        return self.v % 7\n"
+            "d = {}\n"
+            "keys = [K(i) for i in range(40)]\n"
+            "for k in keys:\n"
+            "    d[k] = k.v\n") == 0);
+  Dict* d = (Dict*)v_ptr(get("d"));
+  List* keys = (List*)v_ptr(get("keys"));
+  List* calls = (List*)v_ptr(get("calls"));
+  uint32_t p_d = gc_pin(*vm, v_ptrv(d));
+  uint32_t p_keys = gc_pin(*vm, v_ptrv(keys));
+  uint32_t p_calls = gc_pin(*vm, v_ptrv(calls));
+  CHECK(d->generic == 1);
+  long h0 = v_int(calls->items[0]);
+  char buf[32];
+  for (int i = 0; i < 300; i++) {  // 多次扩容
+    snprintf(buf, sizeof buf, "s%d", i);
+    dict_set_str(*vm, d, pyl_str_c(*vm, buf), v_int48(i));
+  }
+  CHECK(d->ecap >= 340);
+  long h1 = v_int(calls->items[0]);
+  CHECK(h1 == h0);
+  bool all = true;
+  for (int i = 0; i < 300; i++) {  // 删除触发压缩 rehash
+    snprintf(buf, sizeof buf, "s%d", i);
+    if (!dict_del_str(*vm, d, pyl_str_c(*vm, buf))) all = false;
+  }
+  CHECK(all);  // 死槽留到下次压缩 rehash 再清（与通用 dict_del 同）
+  CHECK(v_int(calls->items[0]) == h1);
+  all = true;
+  for (uint32_t i = 0; i < keys->size; i++) {
+    if (!dict_get(*vm, d, keys->items[i], &out) || v_int(out) != (int64_t)i) all = false;
+  }
+  CHECK(all);
+  CHECK(v_int(calls->items[0]) == h1 + 40);  // 之后每次通用查找恰调一次 __hash__
+  // ②' 元组键
+  CHECK(run("t = {}\n"
+            "for i in range(50):\n"
+            "    t[(i, i + 1)] = i\n") == 0);
+  Dict* t = (Dict*)v_ptr(get("t"));
+  uint32_t p_t = gc_pin(*vm, v_ptrv(t));
+  CHECK(t->generic == 1);
+  for (int i = 0; i < 300; i++) {
+    snprintf(buf, sizeof buf, "k%d", i);
+    dict_set_str(*vm, t, pyl_str_c(*vm, buf), v_int48(i));
+  }
+  CHECK(t->ecap >= 350);
+  CHECK(run("ok = t['k299'] == 299\n"
+            "for i in range(50):\n"
+            "    ok = ok and t[(i, i + 1)] == i\n"
+            "assert ok\n") == 0);
+  // ③ u32str 键
+  Dict* u = pyl_new_dict(*vm);
+  uint32_t p_u = gc_pin(*vm, v_ptrv(u));
+  Str* abc = pyl_str_c(*vm, "abc");
+  Value uv = v_ptrv(pyl_u32str_from_str(*vm, abc));
+  uint32_t p_uv = gc_pin(*vm, uv);
+  dict_set(*vm, u, uv, v_int48(5));
+  CHECK(dict_get_str(*vm, u, abc, &out) && v_int(out) == 5);  // str 键命中 u32str 条目
+  dict_set_str(*vm, u, abc, v_int48(6));                      // 同一逻辑键：覆写
+  CHECK(u->elive == 1);
+  CHECK(dict_get(*vm, u, uv, &out) && v_int(out) == 6);       // u32str 键命中 str 条目
+  CHECK(dict_find_index_str(*vm, u, abc) == 0);
+  CHECK(dict_del_str(*vm, u, abc) && u->elive == 0);
+  // ④ 有意的语义收窄：_str 查找不调实例键的 __eq__（是否恰好同桶取决于哈希位，这里
+  //    只钉变体自己的性质——不命中、且一次 __eq__ 都没调；不断言通用路径的行为）
+  CHECK(run("eqcalls = [0]\n"
+            "class E:\n"
+            "    def __hash__(self):\n"
+            "        return hash('x')\n"
+            "    def __eq__(self, o):\n"
+            "        eqcalls[0] += 1\n"
+            "        return True\n"
+            "e = {E(): 1}\n") == 0);
+  Dict* e = (Dict*)v_ptr(get("e"));
+  List* eqcalls = (List*)v_ptr(get("eqcalls"));
+  uint32_t p_e = gc_pin(*vm, v_ptrv(e));
+  uint32_t p_eq = gc_pin(*vm, v_ptrv(eqcalls));
+  Str* x = pyl_str_c(*vm, "x");
+  CHECK(!dict_get_str(*vm, e, x, &out));
+  CHECK(v_int(eqcalls->items[0]) == 0);  // 没调 __eq__
+  dict_set_str(*vm, e, x, v_int48(2));  // _str 写入不匹配实例键 → 新增条目
+  CHECK(e->elive == 2 && dict_get_str(*vm, e, x, &out) && v_int(out) == 2);
+  CHECK(v_int(eqcalls->items[0]) == 0);
+  uint32_t pins[] = {p_eq, p_e, p_uv, p_u, p_t, p_calls, p_keys, p_d, p_plain, p_env};
+  for (uint32_t p : pins) gc_unpin(*vm, p);
+  vm_destroy(vm);
+  mark("[dms] done\n");
+}
+
+// threads worker 硬 OOM：子 VM 内任一阶段 OOM → 结果文本 "out of memory"、进程不崩
+//（原实现：pyl_pcall 之前的分配与 pyl_strvalue 无落点，抛错即崩）。FAIL_HARD 的 N 取
+// 引导段之后的三处：引导后早期 / threads 模块装载期 / 用户函数内
+static void test_threads_oom() {
+  mark("[thoom] enter\n");
+  FILE* f = fopen("_thtest_oom.pyl", "w");
+  if (!f) { CHECK(false); return; }
+  fputs("def boom(n):\n"
+        "    a = []\n"
+        "    for i in range(200000):\n"
+        "        a.append([i] * 8)\n"
+        "    return len(a)\n", f);
+  fclose(f);
+  long boot = 0;
+  {  // 量出 vm_create 全程的分配次数（fn_alloc 计数；子 VM 用同一口径的默认分配器）
+    FailNth cnt;
+    VM* p = vm_create(fn_alloc, &cnt);
+    boot = cnt.count;
+    vm_destroy(p);
+  }
+  CHECK(boot > 0);
+  VM* vm = vm_create();  // 父 VM 先建：FAIL_HARD 只被之后创建的子 VM 读到
+  Dict* env = pyl_new_dict(*vm);
+  uint32_t p_env = gc_pin(*vm, v_ptrv(env));
+  const char* src =
+      "import threads\n"
+      "t = threads.spawn('_thtest_oom.boom', args=(1,))\n"
+      "try:\n"
+      "    threads.join(t)\n"
+      "    ok = False\n"
+      "except RuntimeError as e:\n"
+      "    ok = str(e) == 'thread failed: out of memory'\n"
+      "assert ok\n";
+  char nbuf[32];
+  for (long n : {boot + 5, boot + 800, boot + 20000}) {
+    snprintf(nbuf, sizeof nbuf, "%ld", n);
+    set_env_var("PYLUA_ALLOC_FAIL_HARD", nbuf);
+    CHECK(pyl_run_source_env(*vm, src, (uint32_t)strlen(src), "<thoom>", env) == 0);
+  }
+  set_env_var("PYLUA_ALLOC_FAIL_HARD", "");
+  gc_unpin(*vm, p_env);
+  vm_destroy(vm);
+  pyl_threads_shutdown(true);
+  remove("_thtest_oom.pyl");
+  remove("_thtest_oom.plc");  // 邻位缓存副产物
+  mark("[thoom] done\n");
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
+  setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
+#ifdef _WIN32
+  SetUnhandledExceptionFilter(crash_filter);
+#endif
   // 子串过滤（2026-11-22 快速迭代）：./build/tests [名...] 只跑名字含任一子串的
   // 测试；无参 = 全量（原行为不变）。顺带消除 value/containers/fib 的历史双跑
   // （旧 main 两段各跑一遍——同名两块 marks 系复制粘贴残留，双跑无断言增量）
@@ -799,6 +1288,14 @@ int main(int argc, char** argv) {
     {"bigint_oom", test_bigint_oom},
     {"oom_pending", test_oom_pending_gc},
     {"ics_scratch_oom", test_ics_scratch_oom},
+    {"gc_gray_skip", test_gc_gray_skip},
+    {"gc_gray_overflow", test_gc_gray_overflow},
+    {"gc_rem_overflow", test_gc_rem_overflow},
+    {"gc_finals_defer", test_gc_finals_defer},
+    {"gc_weak_defer", test_gc_weak_defer},
+    {"gc_coroots_oom", test_gc_coroots_oom},
+    {"threads_oom", test_threads_oom},
+    {"dict_memo_str", test_dict_memo_str},
   };
   for (const Entry& e : T) {
     bool run = argc <= 1;

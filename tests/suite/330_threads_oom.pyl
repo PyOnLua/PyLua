@@ -1,0 +1,23 @@
+# threads worker 异常上报（2026-11-25）：子 VM 内抛错 → 异常降级为文本、经 join 以
+# RuntimeError 抛出；进程不崩、文本确定。原实现里 pyl_pcall 之前的分配与错误转文本
+#（pyl_strvalue 内部直接 pyl_call）都没有落点，抛错即崩；现在全段子 VM 操作跑在
+# pyl_pcall_native 的落点下。预置 MemoryError 单例直接取字面量、不执行异常类 __str__
+#（硬 OOM 下会再抛）——该路径须靠环境变量注入，见单测 test_threads_oom。
+# 期望输出手冻。两个注入点：用户函数内 / __th_main 的模块导入期
+import threads
+
+t = threads.spawn('329_thoom_mod.big', args=(2 ** 45,))
+try:
+    threads.join(t)
+    print('no-exc')
+except RuntimeError as e:
+    print('exc:', e)
+print('alive:', threads.is_alive(t))
+
+t2 = threads.spawn('no_such_module.fn')
+try:
+    threads.join(t2)
+    print('no-exc')
+except RuntimeError as e:
+    print('exc2:', type(e).__name__, str(e).startswith('thread failed: '))
+print('alive:', threads.is_alive(t2))

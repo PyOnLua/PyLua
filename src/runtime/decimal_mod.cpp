@@ -31,6 +31,7 @@ static const struct { const char* name; int mode; } kRoundModes[] = {
   {"ROUND_HALF_EVEN", MPD_ROUND_HALF_EVEN}, {"ROUND_05UP", MPD_ROUND_05UP},
   {"ROUND_TRUNC", MPD_ROUND_TRUNC},
 };
+// notneedpin
 static int dec_round_from_value(VM& vm, Value v) {  // -1 = 非法
   if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
     Str* s = (Str*)v_ptr(v);
@@ -42,7 +43,7 @@ static int dec_round_from_value(VM& vm, Value v) {  // -1 = 非法
   if (v_as_int64(vm, v, &i) && i >= 0 && i <= MPD_ROUND_TRUNC) return (int)i;
   return -1;
 }
-static const char* dec_round_name(int mode) {
+static const char* dec_round_name(int mode) {  // notneedpin
   for (auto& r : kRoundModes)
     if (r.mode == mode) return r.name;
   return "ROUND_HALF_EVEN";
@@ -55,7 +56,7 @@ DecCtx* opt_ctx(VM& vm, uint32_t ab, int na, Dict* kw, int pos) {
   if (na > pos) { cv = dm_arg(vm, ab, pos); has = true; }
   else if (kw) {
     Str* kn = pyl_str_c(vm, "context");
-    has = dict_get(vm, kw, v_ptrv(kn), &cv);
+    has = dict_get_str(vm, kw, kn, &cv);
   }
   if (!has || v_is_none(cv)) return dec_ctx_current(vm);
   if (!v_is_decctx(cv))
@@ -70,7 +71,7 @@ int opt_rounding(VM& vm, uint32_t ab, int na, Dict* kw, int pos) {  // notneedpi
   if (na > pos) { rv = dm_arg(vm, ab, pos); has = true; }
   else if (kw) {
     Str* kn = pyl_str_c(vm, "rounding");
-    has = dict_get(vm, kw, v_ptrv(kn), &rv);
+    has = dict_get_str(vm, kw, kn, &rv);
   }
   if (!has || v_is_none(rv)) return -1;
   int m = dec_round_from_value(vm, rv);
@@ -284,15 +285,15 @@ static Value dm_is_subnormal(VM& vm, uint32_t ab, int na, Dict* kw) {
 }
 
 // ---------------- SHAPE D：杂项 ----------------
-static Value dm_adjusted(VM& vm, uint32_t ab, int, Dict*) {
+static Value dm_adjusted(VM& vm, uint32_t ab, int, Dict*) {  // notneedpin
   return pyl_int(vm, mpd_adjexp(dec_ptr(dm_self(vm, ab))));
 }
 
-static Value dm_radix(VM& vm, uint32_t, int, Dict*) { return pyl_int(vm, 10); }
+static Value dm_radix(VM& vm, uint32_t, int, Dict*) { return pyl_int(vm, 10); }  // notneedpin
 
 // as_tuple：(sign, digits 元组, exponent)（NaN/Inf：exponent 为 'n'/'F'——CPython 同型；
 // 差异：无 DecimalTuple 具名元组形态，文档记档）
-static Value dm_as_tuple(VM& vm, uint32_t ab, int, Dict*) {
+static Value dm_as_tuple(VM& vm, uint32_t ab, int, Dict*) {  // notneedpin
   Value self = dm_self(vm, ab);
   mpd_t* d = dec_ptr(self);
   Tuple* t = nullptr;
@@ -300,35 +301,27 @@ static Value dm_as_tuple(VM& vm, uint32_t ab, int, Dict*) {
     Value iv3[3];
     iv3[0] = pyl_int(vm, mpd_issigned(d) ? 1 : 0);
     Value dv = v_ptrv(pyl_new_tuple(vm, nullptr, 0));
-    uint32_t pd = gc_pin(vm, dv);
     iv3[1] = dv;
     Str* vs = pyl_str_c(vm, mpd_isnan(d) ? "n" : "F");
-    uint32_t ps = gc_pin(vm, v_ptrv(vs));  // R9 同族（2026-11-24 csv 轮审计）：fresh 串跨外层元组 ctor 窗
     iv3[2] = v_ptrv(vs);
     t = pyl_new_tuple(vm, iv3, 3);
-    gc_unpin(vm, ps);
-    gc_unpin(vm, pd);
   } else {
     char* scis = mpd_to_sci(d, 1);
     DecParsed p = dec_parse_sci(scis);
     mpd_free(scis);
     List* lst = pyl_new_list(vm);
-    Rooted<List*> rl(vm, lst);
     for (size_t i = 0; i < p.digits.size(); i++)
       list_push(vm, lst, pyl_int(vm, p.digits[i] - '0'));
     Value dv = v_ptrv(pyl_new_tuple(vm, lst->items, lst->size));
-    uint32_t pd = gc_pin(vm, dv);
     Value iv3[3] = {pyl_int(vm, p.neg ? 1 : 0), dv, pyl_int(vm, p.exp10)};
     t = pyl_new_tuple(vm, iv3, 3);
-    gc_unpin(vm, pd);
   }
-  Rooted<Tuple*> rt(vm, t);
   return v_ptrv(t);
 }
 
 // as_integer_ratio：完全约化 (num, den)（CPython 3/2 非 15/10——剥尾零只消 10 的
 // 因子对，孤立 5 因子消不掉 → bigint 欧几里得辗转相除真约化）
-static Value dm_as_integer_ratio(VM& vm, uint32_t ab, int, Dict*) {
+static Value dm_as_integer_ratio(VM& vm, uint32_t ab, int, Dict*) {  // notneedpin
   Value self = dm_self(vm, ab);
   mpd_t* d = dec_ptr(self);
   if (mpd_isspecial(d))
@@ -340,7 +333,6 @@ static Value dm_as_integer_ratio(VM& vm, uint32_t ab, int, Dict*) {
   std::string nstr = (p.neg ? "-" : "") + p.digits;
   bool okn = false, okd = false;
   BigInt* num = bi_from_dec(vm, nstr.c_str(), (uint32_t)nstr.size(), &okn);
-  Rooted<BigInt*> rn(vm, num);
   BigInt* den = nullptr;
   if (k == 0) {
     den = bi_from_i64(vm, 1);
@@ -349,50 +341,33 @@ static Value dm_as_integer_ratio(VM& vm, uint32_t ab, int, Dict*) {
     den = bi_from_dec(vm, (std::string(1, '1') + std::string((size_t)k, '0')).c_str(),
                       (uint32_t)(1 + (size_t)k), &okd);
   }
-  Rooted<BigInt*> rd(vm, den);
   if (!okn || !okd) pyl_error(vm, EXC_VALUE, "ratio conversion failed");
   if (k > 0 && num->len != 0) {
-    // gcd(|num|, 10^k)：辗转相除（OP_MOD 在非负对上余数恒非负）
+    // gcd(|num|, 10^k)：辗转相除（OP_MOD 在非负对上余数恒非负）。循环体内只有
+    // big_arith（不重入）——没有 GC 点，中间值无需 pin
     Value a = num->neg ? big_arith(vm, OP_MUL, num, bi_from_i64(vm, -1)) : v_ptrv(num);
     Value b = v_ptrv(den);
-    uint32_t pa = gc_pin(vm, a), pb = gc_pin(vm, b);
     auto is_zero = [](Value v) {
       if (v_is_int(v)) return v_int(v) == 0;
       return v_is_ptr(v) && v_ptr(v)->tt == T_BIGINT && ((BigInt*)v_ptr(v))->len == 0;
     };
     while (!is_zero(b)) {
       Value r2 = big_arith(vm, OP_MOD, bi_of_value(vm, a), bi_of_value(vm, b));
-      uint32_t pr = gc_pin(vm, r2);
-      gc_unpin(vm, pa);
       a = b;
-      pa = pb;
       b = r2;
-      pb = pr;
     }
-    gc_unpin(vm, pb);
     bool unit = v_is_int(a) && v_int(a) == 1;  // gcd==1 免除
     if (!unit) {
-      uint32_t pg = pa;  // a 已在 pin 槽（接管所有权）
       Value n2 = big_arith(vm, OP_IDIV, num, bi_of_value(vm, a));
-      uint32_t pn2 = gc_pin(vm, n2);
       Value d2 = big_arith(vm, OP_IDIV, den, bi_of_value(vm, a));
-      gc_unpin(vm, pn2);
-      gc_unpin(vm, pg);
       num = bi_of_value(vm, n2);
-      rn.rebind(num);
       den = bi_of_value(vm, d2);
-      rd.rebind(den);
-    } else {
-      gc_unpin(vm, pa);
     }
   }
   Value nv = bi_canonical(vm, num);
-  uint32_t pn = gc_pin(vm, nv);
   Value dv = bi_canonical(vm, den);
   Value iv2[2] = {nv, dv};
   Tuple* t = pyl_new_tuple(vm, iv2, 2);
-  gc_unpin(vm, pn);
-  Rooted<Tuple*> rt(vm, t);
   return v_ptrv(t);
 }
 
@@ -596,7 +571,7 @@ Value dec_ctx_construct(VM& vm, uint32_t ab, int na, Dict* kw) {
     for (int i = 0; i < 8; i++) {
       if (vals[i] != VAL_UNDEF) continue;
       Str* kn = pyl_str_c(vm, kNames[i]);
-      dict_get(vm, kw, v_ptrv(kn), &vals[i]);
+      dict_get_str(vm, kw, kn, &vals[i]);
     }
   }
   Value cv = dec_ctx_new_value(vm);  // 默认 preset + 全键 flags/traps
@@ -786,7 +761,6 @@ static Value cm_divmod(VM& vm, uint32_t ab, int na, Dict*) {
   Tuple* t = pyl_new_tuple(vm, iv2, 2);
   gc_unpin(vm, pr);
   gc_unpin(vm, pq);
-  Rooted<Tuple*> rt(vm, t);
   return v_ptrv(t);
 }
 
@@ -831,7 +805,7 @@ static Value cm_copy(VM& vm, uint32_t ab, int, Dict*) {
   return cv;
 }
 
-static Value cm_clear_flags(VM& vm, uint32_t ab, int, Dict*) {
+static Value cm_clear_flags(VM& vm, uint32_t ab, int, Dict*) {  // notneedpin
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   if (c->flags) {
     Dict* d = c->flags;
@@ -841,7 +815,7 @@ static Value cm_clear_flags(VM& vm, uint32_t ab, int, Dict*) {
   return VAL_NONE;
 }
 
-static Value cm_clear_traps(VM& vm, uint32_t ab, int, Dict*) {
+static Value cm_clear_traps(VM& vm, uint32_t ab, int, Dict*) {  // notneedpin
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   if (c->traps) {
     Dict* d = c->traps;
@@ -859,12 +833,10 @@ static Value cm_create_decimal(VM& vm, uint32_t ab, int na, Dict*) {
     pyl_error(vm, EXC_TYPE, "create_decimal() does not accept floats; use create_decimal_from_float()");
   Value r = dec_construct(vm, v, nullptr);
   // 施 ctx 舍入（CPython create_decimal = construct + ctx 舍入）
-  uint32_t pr = gc_pin(vm, r);
   mpd_context_t mc = dec_mpdctx(c);
   mpd_t* rr = dec_mpd_new_checked(vm);
   uint32_t st = 0;
   mpd_qplus(rr, dec_ptr(r), &mc, &st);
-  gc_unpin(vm, pr);
   return dm_finish(vm, c, rr, st);
 }
 
@@ -873,21 +845,19 @@ static Value cm_create_decimal_from_float(VM& vm, uint32_t ab, int na, Dict*) {
   if (na < 2 || !v_is_double(dm_arg(vm, ab, 1)))
     pyl_error(vm, EXC_TYPE, "create_decimal_from_float() takes one float argument");
   Value exact = dec_from_double_exact(vm, v_dbl(dm_arg(vm, ab, 1)));
-  uint32_t p1 = gc_pin(vm, exact);
   mpd_context_t mc = dec_mpdctx(c);
   mpd_t* rr = dec_mpd_new_checked(vm);
   uint32_t st = kSigBits[DEC_S_FLOATOP];
   mpd_qplus(rr, dec_ptr(exact), &mc, &st);
-  gc_unpin(vm, p1);
   return dm_finish(vm, c, rr, st);
 }
 
 // Etiny()/Etop()
-static Value cm_Etiny(VM& vm, uint32_t ab, int, Dict*) {
+static Value cm_Etiny(VM& vm, uint32_t ab, int, Dict*) {  // notneedpin
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   return pyl_int(vm, c->emin - (c->prec - 1));
 }
-static Value cm_Etop(VM& vm, uint32_t ab, int, Dict*) {
+static Value cm_Etop(VM& vm, uint32_t ab, int, Dict*) {  // notneedpin
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   return pyl_int(vm, c->emax - (c->prec - 1));
 }
@@ -944,7 +914,7 @@ static Value cm_number_class(VM& vm, uint32_t ab, int na, Dict*) {
 }
 
 // with 语句：__enter__（暂存旧当前 → self 设为当前）/__exit__（恢复）
-static Value cm_enter(VM& vm, uint32_t ab, int, Dict*) {
+static Value cm_enter(VM& vm, uint32_t ab, int, Dict*) {  // notneedpin
   Value self = cm_self(vm, ab);
   DecCtx* c = dec_as_ctx(self);
   c->saved = v_is_decctx(vm.dec_ctx) ? vm.dec_ctx : VAL_NONE;
@@ -952,7 +922,7 @@ static Value cm_enter(VM& vm, uint32_t ab, int, Dict*) {
   vm.dec_ctx = self;
   return self;
 }
-static Value cm_exit(VM& vm, uint32_t ab, int, Dict*) {
+static Value cm_exit(VM& vm, uint32_t ab, int, Dict*) {  // notneedpin
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   if (c->saved != VAL_NONE && v_is_decctx(c->saved)) vm.dec_ctx = c->saved;
   return VAL_FALSE;
@@ -967,7 +937,7 @@ static Value mf_getcontext(VM& vm, uint32_t, int, Dict*) {
   return v_ptrv(dec_ctx_current(vm));
 }
 
-static Value mf_setcontext(VM& vm, uint32_t ab, int na, Dict*) {
+static Value mf_setcontext(VM& vm, uint32_t ab, int na, Dict*) {  // notneedpin
   if (na != 1) pyl_error(vm, EXC_TYPE, "setcontext() takes 1 argument");
   dec_ctx_set_current(vm, dm_arg(vm, ab, 0));
   return VAL_NONE;
@@ -1011,23 +981,19 @@ static Value mf_use_exceptions(VM& vm, uint32_t ab, int na, Dict*) {
     Value v = dm_arg(vm, ab, i);
     if (!(v_is_ptr(v) && v_ptr(v)->tt == T_TYPE))
       pyl_error(vm, EXC_TYPE, "_use_exceptions() arguments must be classes");
-    uint32_t p = gc_pin(vm, v);
     dec_register_exc(vm, i, v);
-    gc_unpin(vm, p);
   }
   dec_ctx_after_register(vm);  // bootstrap 期建的当前 ctx 补全键 + 默认陷阱
   return VAL_NONE;
 }
 
 // _set_format_hook(fn)：脚本 __format__ 引擎挂入 prim 类型 dict（strconv.cpp 取）
-static Value mf_set_format_hook(VM& vm, uint32_t ab, int na, Dict*) {
+static Value mf_set_format_hook(VM& vm, uint32_t ab, int na, Dict*) {  // notneedpin
   if (na != 1) pyl_error(vm, EXC_TYPE, "_set_format_hook() takes 1 argument");
   Value fn = dm_arg(vm, ab, 0);
   Type* t = vm.prim_types[PK_DECIMAL];
   if (!t || !t->dict) pyl_error(vm, EXC_RUNTIME, "Decimal type not initialized");
-  uint32_t p = gc_pin(vm, fn);
-  dict_set(vm, t->dict, v_ptrv(pyl_str_c(vm, "__format__")), fn);
-  gc_unpin(vm, p);
+  dict_set_str(vm, t->dict, pyl_str_c(vm, "__format__"), fn);
   return VAL_NONE;
 }
 
@@ -1080,66 +1046,62 @@ static Value mf_fmt(VM& vm, uint32_t ab, int na, Dict*) {
   return v_ptrv(pyl_str_new(vm, r.data(), (uint32_t)r.size(), false));
 }
 
-void dm_mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {
+void dm_mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {  // notneedpin
   // B 级构造窗挂根（reg_native 同型纪律）
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-  Rooted<Native*> rn(vm, n);
   n->name = nullptr;
   n->name = pyl_str_c(vm, name);
   n->fn = fn;
   n->user = nullptr;
-  dict_set(vm, m->globals, v_ptrv(n->name), v_ptrv(n));
+  dict_set_str(vm, m->globals, n->name, v_ptrv(n));
 }
 
-void dm_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {
+void dm_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {  // notneedpin
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-  Rooted<Native*> rn(vm, n);
   n->name = nullptr;
   n->name = pyl_str_c(vm, name);
   n->fn = fn;
   n->user = nullptr;
-  dict_set(vm, vm.method_tables[k], v_ptrv(n->name), v_ptrv(n));
+  dict_set_str(vm, vm.method_tables[k], n->name, v_ptrv(n));
 }
 
 Value bigconst(VM& vm, const char* s) {  // notneedpin
   bool ok = false;
   BigInt* b = bi_from_dec(vm, s, (uint32_t)strlen(s), &ok);
-  Rooted<BigInt*> rb(vm, b);
   return bi_canonical(vm, b);
 }
 
 }  // namespace
 
 // ---------------- 模块注册 ----------------
-void rt_register_decimal_core(VM& vm) {
+void rt_register_decimal_core(VM& vm) {  // notneedpin
   Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
   m->name = nullptr;
   m->globals = nullptr;
-  Rooted<Module*> rm(vm, m);
   m->name = pyl_str_c(vm, "__decimal");
   m->globals = pyl_new_dict(vm);
-  dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, "__name__")), v_ptrv(m->name));
-  dict_set(vm, vm.modules, v_ptrv(m->name), v_ptrv(m));
+  dict_set_str(vm, m->globals, pyl_str_c(vm, "__name__"), v_ptrv(m->name));
+  dict_set_str(vm, vm.modules, m->name, v_ptrv(m));
 
   // Decimal/Context 类型对象（prim_types——type(d)/isinstance/构造器同源）
-  dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, "Decimal")),
+  dict_set_str(vm, m->globals, pyl_str_c(vm, "Decimal"),
            v_ptrv(vm.prim_types[PK_DECIMAL]));
-  dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, "Context")),
+  dict_set_str(vm, m->globals, pyl_str_c(vm, "Context"),
            v_ptrv(vm.prim_types[PK_DECCTX]));
 
   // ROUND_*（= mpd 舍入模式序数；ctx.rounding 同域）
   // ROUND_*：字符串常量（CPython decimal.py 传统形态——名字即值）
   for (auto& r : kRoundModes)
-    dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, r.name)), v_ptrv(pyl_str_c(vm, r.name)));
+    dict_set_str(vm, m->globals, pyl_str_c(vm, r.name), v_ptrv(pyl_str_c(vm, r.name)));
 
   // 上界常量（bigint 域）
-  dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, "MAX_PREC")),
+  dict_set_str(vm, m->globals, pyl_str_c(vm, "MAX_PREC"),
            bigconst(vm, "999999999999999999"));
-  dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, "MAX_EMAX")),
+  dict_set_str(vm, m->globals, pyl_str_c(vm, "MAX_EMAX"),
            bigconst(vm, "999999999999999999"));
-  dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, "MIN_EMIN")),
+  dict_set_str(vm, m->globals, pyl_str_c(vm, "MIN_EMIN"),
            bigconst(vm, "-999999999999999999"));
-  dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, "MIN_ETINY")),
+  dict_set_str(vm, m->globals, pyl_str_c(vm, "MIN_ETINY"),
            bigconst(vm, "-1999999999999999997"));
 
   // 模块函数
@@ -1216,12 +1178,11 @@ void rt_register_decimal_core(VM& vm) {
   {
     Type* t = vm.prim_types[PK_DECIMAL];
     Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-    Rooted<Native*> rn(vm, n);
     n->name = nullptr;
     n->name = pyl_str_c(vm, "from_float");
     n->fn = dm_from_float;
     n->user = nullptr;
-    dict_set(vm, t->dict, v_ptrv(n->name), v_ptrv(n));
+    dict_set_str(vm, t->dict, n->name, v_ptrv(n));
   }
 }
 

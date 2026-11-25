@@ -34,7 +34,7 @@
 namespace pyl {
 
 // splitmix64 finalizer（object.cpp mix64 同式——哈希跨 TU 一致性所迫的逐字复制）
-static uint64_t dec_mix64(uint64_t x) {
+static uint64_t dec_mix64(uint64_t x) {  // notneedpin
   x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ull;
   x ^= x >> 27; x *= 0x94D049BB133111EBull;
   x ^= x >> 31;
@@ -201,8 +201,7 @@ mpd_t* dec_mpd_new_checked(VM& vm) {  // notneedpin
 
 Value dec_wrap(VM& vm, mpd_t* owned) {  // notneedpin
   Decimal* dec = (Decimal*)gc_alloc(vm, T_DECIMAL, sizeof(Decimal));
-  dec->d = nullptr;  // 先清（半建窗 emergency traverse / gc_free_decimal 判空安全）
-  Rooted<Decimal*> r(vm, dec);
+  dec->d = nullptr;  // 先清（gc_alloc 不清零；遍历与 gc_free_decimal 对空字段判空）
   dec->d = owned;
   return v_ptrv(dec);
 }
@@ -284,14 +283,10 @@ Value dec_from_double_exact(VM& vm, double f) {
   Value out = bv;
   if (s > 0) {
     Value p2 = big_pow_i(vm, 2, s);
-    uint32_t pp = gc_pin(vm, p2);
     out = big_arith(vm, OP_MUL, bi_of_value(vm, bv), bi_of_value(vm, p2));
-    gc_unpin(vm, pp);
   } else if (s < 0) {
     Value p5 = big_pow_i(vm, 5, -s);
-    uint32_t pq = gc_pin(vm, p5);
     out = big_arith(vm, OP_MUL, bi_of_value(vm, bv), bi_of_value(vm, p5));
-    gc_unpin(vm, pq);
   }
   Str* ds = bi_to_str(vm, bi_of_value(vm, out));
   Rooted<Str*> rds(vm, ds);
@@ -406,7 +401,7 @@ DecParsed dec_parse_sci(const char* s) {  // notneedpin
 }
 
 // ---------------- 算术 ----------------
-static const char* dec_arith_name(Op op) {
+static const char* dec_arith_name(Op op) {  // notneedpin
   switch (op) {
     case OP_ADD: return "+"; case OP_SUB: return "-"; case OP_MUL: return "*";
     case OP_DIV: return "/"; case OP_IDIV: return "//"; case OP_MOD: return "%";
@@ -521,7 +516,6 @@ Value dec_divmod(VM& vm, Value a, Value b) {
   Tuple* t = pyl_new_tuple(vm, items, 2);
   gc_unpin(vm, prr);
   gc_unpin(vm, pq);
-  Rooted<Tuple*> rt(vm, t);
   return v_ptrv(t);
 }
 
@@ -601,7 +595,7 @@ int dec_cmp_values(VM& vm, Value a, Value b) {
 // - 整值 → 精确 bigint → pyl_hash（三整数表示同值同哈希）
 // - 非整值：精确双探针（d 的 double 值精确回转 == d）→ pyl_hash(double) 分支复制
 // - 其余 → 规范形 FNV（相等值规范形相同：尾零剥离后 digits+k 唯一）
-static BigInt* dec_bi_from_parsed(VM& vm, const DecParsed& p, bool keep_frac) {
+static BigInt* dec_bi_from_parsed(VM& vm, const DecParsed& p, bool keep_frac) {  // notneedpin
   std::string s;
   if (p.neg) s.push_back('-');
   if (p.exp10 >= 0) {
@@ -648,10 +642,8 @@ uint64_t dec_hash(VM& vm, Decimal* dec) {
     double dv = k <= 308 ? dn / pow(10.0, (double)k) : dn * pow(10.0, (double)(-k));
     if (dv != 0.0 && dv == dv && dv != HUGE_VAL && dv != -HUGE_VAL) {
       Value back = dec_from_double_exact(vm, dv);
-      uint32_t pbk = gc_pin(vm, back);
       uint32_t st = 0;
       int cr = mpd_qcmp(dec_ptr(back), d, &st);
-      gc_unpin(vm, pbk);
       if (cr == 0) {  // 与 float 哈希一致（object.cpp pyl_hash T_DOUBLE 分支同式）
         double dd = dv;
         if (dd == 0.0) dd = 0.0;
@@ -697,7 +689,6 @@ Str* dec_to_str(VM& vm, Decimal* dec) {
 
 Str* dec_to_repr(VM& vm, Decimal* dec) {
   Str* inner = dec_to_str(vm, dec);
-  Rooted<Str*> ri(vm, inner);
   std::string s = "Decimal('" + std::string(inner->data, inner->len) + "')";
   return pyl_str_new(vm, s.data(), (uint32_t)s.size(), false);
 }
@@ -720,7 +711,6 @@ Value dec_to_int(VM& vm, Decimal* dec) {
   DecParsed p = dec_parse_sci(scis);
   mpd_free(scis);
   BigInt* b = dec_bi_from_parsed(vm, p, false);  // 截断向零（CPython int() 语义）
-  Rooted<BigInt*> rb(vm, b);
   return bi_canonical(vm, b);
 }
 
@@ -733,7 +723,6 @@ double dec_to_double(VM& vm, Decimal* dec) {  // notneedpin
   mpd_free(scis);
   if (p.exp10 >= 0) {
     BigInt* b = dec_bi_from_parsed(vm, p, false);
-    Rooted<BigInt*> rb(vm, b);
     return bi_to_double(vm, b);
   }
   // num / 10^k（双精度近似；>309 位先剥尾位防 bi_to_double 溢出报错）
@@ -744,7 +733,6 @@ double dec_to_double(VM& vm, Decimal* dec) {  // notneedpin
   q.digits = digs;
   q.exp10 = -k;
   BigInt* num = dec_bi_from_parsed(vm, q, true);
-  Rooted<BigInt*> rn(vm, num);
   double dn = bi_to_double(vm, num);
   double dd = k <= 308 ? pow(10.0, (double)k) : HUGE_VAL;
   double r = (dd == HUGE_VAL) ? (dn / HUGE_VAL) : dn / dd;  // → 0.0（下溢语义）

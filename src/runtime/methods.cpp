@@ -12,37 +12,37 @@ namespace pyl {
 #define MARG(n) ARG(n)        // 第一实参即 ARG(1)（MARG(1)）
 #define MNARG(n) ((nargs - 1) >= (n))
 
-static Str* as_str(VM& vm, Value v, const char* who) {
+static Str* as_str(VM& vm, Value v, const char* who) {  // notneedpin
   if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "%s: expected str, got '%s'", who, pyl_type_name(vm, v));
   return (Str*)v_ptr(v);
 }
-static List* as_list(VM& vm, Value v, const char* who) {
+static List* as_list(VM& vm, Value v, const char* who) {  // notneedpin
   if (!(v_is_ptr(v) && v_ptr(v)->tt == T_LIST))
     pyl_error(vm, EXC_TYPE, "%s: expected list, got '%s'", who, pyl_type_name(vm, v));
   return (List*)v_ptr(v);
 }
-static Dict* as_dict(VM& vm, Value v, const char* who) {
+static Dict* as_dict(VM& vm, Value v, const char* who) {  // notneedpin
   if (!(v_is_ptr(v) && v_ptr(v)->tt == T_DICT))
     pyl_error(vm, EXC_TYPE, "%s: expected dict, got '%s'", who, pyl_type_name(vm, v));
   return (Dict*)v_ptr(v);
 }
 
 // 方法表登记（2026-11-24 u32str 轮起对 u32str_methods.cpp 开放——声明见 pyl.h）
-void reg_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {
-  // B 级（2026-11-23 NTH 收口轮）：构造窗挂根（reg_native 同型）
+void reg_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {  // notneedpin
+  // 字段先清（gc_alloc 不清零）；到入 method_tables 之间只有分配——不是 GC 点，无需挂根
+  //（2026-11-25 起，reg_native 同型）
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-  Rooted<Native*> rn(vm, n);
-  n->name = nullptr;  // 先清（2026-11-23）：半建窗 emergency traverse 安全
+  n->name = nullptr;
   n->name = pyl_str_c(vm, name);
   n->fn = fn;
   n->user = nullptr;
-  dict_set(vm, vm.method_tables[k], v_ptrv(n->name), v_ptrv(n));
+  dict_set_str(vm, vm.method_tables[k], n->name, v_ptrv(n));
 }
 
 // ---------------- str ----------------
 // ---- Unicode 大小写（v0.12 #5）：码点级 utf8 工具 + 映射底座 ----
-static uint32_t uc_dec(const char* p, const char* end, uint32_t* adv) {
+static uint32_t uc_dec(const char* p, const char* end, uint32_t* adv) {  // notneedpin
   unsigned char b = (unsigned char)*p;
   if (b < 0x80) { *adv = 1; return b; }
   if ((b & 0xE0) == 0xC0 && end - p >= 2) { *adv = 2; return ((b & 0x1F) << 6) | (p[1] & 0x3F); }
@@ -50,7 +50,7 @@ static uint32_t uc_dec(const char* p, const char* end, uint32_t* adv) {
   if ((b & 0xF8) == 0xF0 && end - p >= 4) { *adv = 4; return ((b & 0x07) << 18) | ((p[1] & 0x3F) << 12) | ((p[2] & 0x3F) << 6) | (p[3] & 0x3F); }
   *adv = 1; return 0xFFFD;
 }
-static uint32_t uc_enc(char* buf, uint32_t cp) {
+static uint32_t uc_enc(char* buf, uint32_t cp) {  // notneedpin
   if (cp < 0x80) { buf[0] = (char)cp; return 1; }
   if (cp < 0x800) { buf[0] = (char)(0xC0 | (cp >> 6)); buf[1] = (char)(0x80 | (cp & 0x3F)); return 2; }
   if (cp < 0x10000) { buf[0] = (char)(0xE0 | (cp >> 12)); buf[1] = (char)(0x80 | ((cp >> 6) & 0x3F)); buf[2] = (char)(0x80 | (cp & 0x3F)); return 3; }
@@ -58,7 +58,7 @@ static uint32_t uc_enc(char* buf, uint32_t cp) {
   buf[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); buf[3] = (char)(0x80 | (cp & 0x3F)); return 4;
 }
 // mode：0=upper 1=lower 2=title 专属回落 upper（title() 词首：title 映射优先，无则 upper）
-static void case_put(VM& vm, StrBuf& sb, uint32_t cp, int mode) {
+static void case_put(VM& vm, StrBuf& sb, uint32_t cp, int mode) {  // notneedpin
   uint32_t fl;
   if (mode == 0) {
     const char* fs = pyl_uni_upper_full(cp, &fl);
@@ -84,7 +84,7 @@ static void case_put(VM& vm, StrBuf& sb, uint32_t cp, int mode) {
 // 向后是否还有 cased 字符（final sigma 判定：Unicode 语义=跳过 Case_Ignorable 后
 // 首个字符 cased 才算——遇非 ignorable 非 cased（如空格）即停；近似跳组合记号
 // 0x300-0x36F 区，更偏门 ignorable 记档不处理）
-static bool has_cased_after(const char* p, const char* e) {
+static bool has_cased_after(const char* p, const char* e) {  // notneedpin
   while (p < e) {
     uint32_t adv;
     uint32_t cp = uc_dec(p, e, &adv);
@@ -96,7 +96,7 @@ static bool has_cased_after(const char* p, const char* e) {
 }
 
 // 上下文敏感 lower（final sigma 归一入口）：p/adv 定位当前字符、e 串尾
-static void case_put_lower_ctx(VM& vm, StrBuf& sb, uint32_t cp, const char* p,
+static void case_put_lower_ctx(VM& vm, StrBuf& sb, uint32_t cp, const char* p,  // notneedpin
                                uint32_t adv, const char* e, bool prev_cased) {
   if (cp == 0x3A3) {
     char b[4];
@@ -107,7 +107,7 @@ static void case_put_lower_ctx(VM& vm, StrBuf& sb, uint32_t cp, const char* p,
   case_put(vm, sb, cp, 1);
 }
 
-static Str* str_map_case(VM& vm, Str* s, int mode) {
+static Str* str_map_case(VM& vm, Str* s, int mode) {  // notneedpin
   StrBuf sb;
   sb.init();
   SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
@@ -127,12 +127,12 @@ static Str* str_map_case(VM& vm, Str* s, int mode) {
   return sb.finish(vm, false);
 }
 
-static Value m_str_upper(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_upper(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   Str* s = as_str(vm, MSELF, "upper");
   return v_ptrv(str_map_case(vm, s, 0));   // v0.12 #5：码点级 full case mapping
 }
-static Value m_str_lower(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_lower(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   Str* s = as_str(vm, MSELF, "lower");
   return v_ptrv(str_map_case(vm, s, 1));   // v0.12 #5
@@ -141,7 +141,7 @@ static Value m_str_lower(VM& vm, uint32_t args_base, int nargs, Dict*) {
 // 按码点判等价：多字节序列的续字节恒 ≥0x80，不落空白集）。
 // chars 给定时按**码点**成员匹配（2026-11-24 u32str 轮 Part A：此前按字节——
 // '二甲'.strip('丁') 把 '二' 的首字节（与 '丁' 同为 0xE4）当成员剥掉，产非法 UTF-8）
-static Str* strip_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
+static Str* strip_impl(VM& vm, uint32_t args_base, int nargs, int mode) {  // notneedpin
   Str* s = as_str(vm, MSELF, "strip");
   uint32_t b = 0, e = s->len;
   if (MNARG(1) && MARG(1) != VAL_NONE) {
@@ -186,17 +186,17 @@ static Str* strip_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
   (void)nargs;
   return pyl_str_new(vm, s->data + b, e - b, false);
 }
-static Value m_str_strip(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_strip(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   return v_ptrv(strip_impl(vm, args_base, nargs, 3));
 }
-static Value m_str_lstrip(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_lstrip(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   return v_ptrv(strip_impl(vm, args_base, nargs, 1));
 }
-static Value m_str_rstrip(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_rstrip(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   return v_ptrv(strip_impl(vm, args_base, nargs, 2));
 }
 // 分隔符切分（sep 版）带 maxsplit：-1 = 不限；达上限后余段整体入列
-static void split_by_sep(VM& vm, List* out, Str* s, Str* sep, int64_t maxsplit) {
+static void split_by_sep(VM& vm, List* out, Str* s, Str* sep, int64_t maxsplit) {  // notneedpin
   uint32_t start = 0;
   int64_t cuts = 0;
   while (true) {
@@ -217,7 +217,7 @@ static void split_by_sep(VM& vm, List* out, Str* s, Str* sep, int64_t maxsplit) 
     cuts++;
   }
 }
-static void split_ws(VM& vm, List* out, Str* s, int64_t maxsplit) {
+static void split_ws(VM& vm, List* out, Str* s, int64_t maxsplit) {  // notneedpin
   auto isws = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
                                   c == '\v' || c == '\f'; };
   uint32_t i = 0;
@@ -246,10 +246,9 @@ int64_t arg_maxsplit(VM& vm, uint32_t args_base, int nargs, int which) {  // not
   }
   return -1;
 }
-static void rsplit_by_sep(VM& vm, List* out, Str* s, Str* sep, int64_t maxsplit) {
+static void rsplit_by_sep(VM& vm, List* out, Str* s, Str* sep, int64_t maxsplit) {  // notneedpin
   // 从右切：逆序收集，达上限后头部余段入列，最后整体反转
   List* rev = pyl_new_list(vm);
-  uint32_t prev = gc_pin(vm, v_ptrv(rev));  // 构造窗（2026-11-23）：rev 无根跨切片分配
   int64_t end = (int64_t)s->len;
   int64_t cuts = 0;
   while (true) {
@@ -270,18 +269,13 @@ static void rsplit_by_sep(VM& vm, List* out, Str* s, Str* sep, int64_t maxsplit)
     end = found;
     cuts++;
   }
-  // unpin 后移（2026-11-24 u32str 轮，分配失败注入+投毒扫描实锤）：回拷循环的
-  // list_push(out) 扩容可触发 emergency GC——rev 提前摘根即被收走，后续 rev->items[i]
-  // 读已释放内存（'..'.rsplit(..) 结果元素静默变 <object>）。rsplit_ws 同修
   for (int64_t i = (int64_t)rev->size - 1; i >= 0; i--) list_push(vm, out, rev->items[i]);
-  gc_unpin(vm, prev);
 }
-static void rsplit_ws(VM& vm, List* out, Str* s, int64_t maxsplit) {
+static void rsplit_ws(VM& vm, List* out, Str* s, int64_t maxsplit) {  // notneedpin
   auto isws = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
                                   c == '\v' || c == '\f'; };
   // 从右取 token（逆序收集，最后反转）；达到上限后余段 = s[0..en) 整体
   List* toks = pyl_new_list(vm);
-  uint32_t ptok = gc_pin(vm, v_ptrv(toks));  // 构造窗（2026-11-23）：toks 无根跨切片分配
   int64_t i = (int64_t)s->len;
   int64_t cuts = 0;
   while (i > 0) {
@@ -297,36 +291,30 @@ static void rsplit_ws(VM& vm, List* out, Str* s, int64_t maxsplit) {
     cuts++;
   }
   for (int64_t k = (int64_t)toks->size - 1; k >= 0; k--) list_push(vm, out, toks->items[k]);
-  gc_unpin(vm, ptok);  // unpin 后移：同 rsplit_by_sep（回拷扩容窗内 toks 须存活）
 }
-static Value m_str_split(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_split(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   Str* s = as_str(vm, MSELF, "split");
   List* out = pyl_new_list(vm);
-  uint32_t pout = gc_pin(vm, v_ptrv(out));  // 构造窗（2026-11-23）：out 无根跨切片分配
   Str* sep = nullptr;
   if (MNARG(1) && MARG(1) != VAL_NONE) sep = as_str(vm, MARG(1), "split");
   int64_t maxsplit = arg_maxsplit(vm, args_base, nargs, 2);
   if (!sep || sep->len == 0) {
     if (sep && sep->len == 0) pyl_error(vm, EXC_VALUE, "empty separator");
     split_ws(vm, out, s, maxsplit);
-    gc_unpin(vm, pout);
     return v_ptrv(out);
   }
   split_by_sep(vm, out, s, sep, maxsplit);
-  gc_unpin(vm, pout);
   return v_ptrv(out);
 }
-static Value m_str_rsplit(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_rsplit(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   Str* s = as_str(vm, MSELF, "rsplit");
   List* out = pyl_new_list(vm);
-  uint32_t pout = gc_pin(vm, v_ptrv(out));  // 构造窗（2026-11-23）：同上
   Str* sep = nullptr;
   if (MNARG(1) && MARG(1) != VAL_NONE) sep = as_str(vm, MARG(1), "rsplit");
   int64_t maxsplit = arg_maxsplit(vm, args_base, nargs, 2);
-  if (!sep) { rsplit_ws(vm, out, s, maxsplit); gc_unpin(vm, pout); return v_ptrv(out); }
+  if (!sep) { rsplit_ws(vm, out, s, maxsplit); return v_ptrv(out); }
   if (sep->len == 0) pyl_error(vm, EXC_VALUE, "empty separator");
   rsplit_by_sep(vm, out, s, sep, maxsplit);
-  gc_unpin(vm, pout);
   return v_ptrv(out);
 }
 static Value m_str_join(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -351,7 +339,6 @@ static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* s = as_str(vm, MSELF, "splitlines");
   bool keep = MNARG(1) && pyl_truthy(vm, MARG(1));
   List* out = pyl_new_list(vm);
-  uint32_t pout = gc_pin(vm, v_ptrv(out));  // 构造窗（2026-11-23）：out 无根跨行串分配
   StrBuf sb;
   sb.init();
   SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
@@ -370,10 +357,9 @@ static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   if (sb.len) list_push(vm, out, v_ptrv(sb.finish(vm, false)));
   else sb.free_buf(vm);
-  gc_unpin(vm, pout);
   return v_ptrv(out);
 }
-static Value m_str_replace(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_replace(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   Str* s = as_str(vm, MSELF, "replace");
   Str* from = as_str(vm, MARG(1), "replace");
   Str* to = as_str(vm, MARG(2), "replace");
@@ -403,7 +389,7 @@ static Value m_str_replace(VM& vm, uint32_t args_base, int nargs, Dict*) {
 // ---- find 族支撑（v0.13 台账①②修复轮）：str 码点单位 + start/end 生效 ----
 // 容错步进：非法/截断 UTF-8 → 1 字节前进（与 object.cpp utf8_decode 同策略，
 // str 不变量破口下恒前进不挂死）
-static uint32_t sf_utf8_step(const char* p, const char* end) {
+static uint32_t sf_utf8_step(const char* p, const char* end) {  // notneedpin
   unsigned char c = (unsigned char)*p;
   if (c < 0x80) return 1;
   uint32_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
@@ -414,12 +400,12 @@ static uint32_t sf_utf8_step(const char* p, const char* end) {
 }
 // 反向取上一码点起点（floor=窗头不越过；续字节逆聚最长 4——容错下与正向步进仅在
 // >3 连续续字节的病态输入上有出入，恒前进不挂死）
-static uint32_t sf_prev_cp(const char* p, uint32_t bo, uint32_t floor) {
+static uint32_t sf_prev_cp(const char* p, uint32_t bo, uint32_t floor) {  // notneedpin
   uint32_t n = 1;
   while (n < 4 && bo - n > floor && ((unsigned char)p[bo - n] & 0xC0) == 0x80) n++;
   return bo - n;
 }
-static int64_t sf_cplen(Str* s) {
+static int64_t sf_cplen(Str* s) {  // notneedpin
   // ASCII 快路径（同 object.cpp str_cplen）：无高位字节时字节数即码点数
   for (uint32_t i = 0; i < s->len; i++)
     if ((unsigned char)s->data[i] >= 0x80) goto slow;
@@ -433,13 +419,13 @@ slow:
   }
 }
 // 码点下标 → 字节偏移（cps 已钳位 ≤ 剩余码点数；from 为起始字节位）
-static uint32_t sf_cp_to_byte(Str* s, uint32_t from, int64_t cps) {
+static uint32_t sf_cp_to_byte(Str* s, uint32_t from, int64_t cps) {  // notneedpin
   uint32_t bo = from;
   const char* e = s->data + s->len;
   while (cps > 0 && bo < s->len) { bo += sf_utf8_step(s->data + bo, e); cps--; }
   return bo;
 }
-static bool sf_mem_ascii(const char* p, uint32_t n) {
+static bool sf_mem_ascii(const char* p, uint32_t n) {  // notneedpin
   for (uint32_t i = 0; i < n; i++)
     if ((unsigned char)p[i] >= 0x80) return false;
   return true;
@@ -463,7 +449,7 @@ void find_window_args(VM& vm, uint32_t args_base, int nargs, int64_t n,  // notn
   *st = s0; *en = e0;
 }
 // startswith/endswith：接受 str 或 tuple（任一命中即真）；v0.13 补 start/end 窗（码点单位）
-static bool str_prefix_match_w(Str* s, Value arg, bool front, int64_t st, int64_t en) {
+static bool str_prefix_match_w(Str* s, Value arg, bool front, int64_t st, int64_t en) {  // notneedpin
   if (!(v_is_ptr(arg) && v_ptr(arg)->tt == T_STR)) return false;
   Str* p = (Str*)v_ptr(arg);
   uint32_t bs = sf_cp_to_byte(s, 0, st);
@@ -472,7 +458,7 @@ static bool str_prefix_match_w(Str* s, Value arg, bool front, int64_t st, int64_
   return front ? memcmp(s->data + bs, p->data, p->len) == 0
                : memcmp(s->data + be - p->len, p->data, p->len) == 0;
 }
-static Value m_str_startswith(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_startswith(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   Str* s = as_str(vm, MSELF, "startswith");
   Value a = MARG(1);
   int64_t st, en;
@@ -486,7 +472,7 @@ static Value m_str_startswith(VM& vm, uint32_t args_base, int nargs, Dict*) {
   as_str(vm, a, "startswith");  // 非 str 且非 tuple → TypeError
   return str_prefix_match_w(s, a, true, st, en) ? VAL_TRUE : VAL_FALSE;
 }
-static Value m_str_endswith(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_endswith(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   Str* s = as_str(vm, MSELF, "endswith");
   Value a = MARG(1);
   int64_t st, en;
@@ -500,7 +486,7 @@ static Value m_str_endswith(VM& vm, uint32_t args_base, int nargs, Dict*) {
   as_str(vm, a, "endswith");
   return str_prefix_match_w(s, a, false, st, en) ? VAL_TRUE : VAL_FALSE;
 }
-static Value m_str_removeprefix(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_removeprefix(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   Str* s = as_str(vm, MSELF, "removeprefix");
   Str* p = as_str(vm, MARG(1), "removeprefix");
@@ -508,7 +494,7 @@ static Value m_str_removeprefix(VM& vm, uint32_t args_base, int nargs, Dict*) {
     return v_ptrv(pyl_str_new(vm, s->data + p->len, s->len - p->len, false));
   return v_ptrv(s);
 }
-static Value m_str_removesuffix(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_removesuffix(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   Str* s = as_str(vm, MSELF, "removesuffix");
   Str* p = as_str(vm, MARG(1), "removesuffix");
@@ -516,7 +502,7 @@ static Value m_str_removesuffix(VM& vm, uint32_t args_base, int nargs, Dict*) {
     return v_ptrv(pyl_str_new(vm, s->data, s->len - p->len, false));
   return v_ptrv(s);
 }
-static Value m_str_partition(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_partition(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   Str* s = as_str(vm, MSELF, "partition");
   Str* sep = as_str(vm, MARG(1), "partition");
@@ -525,14 +511,10 @@ static Value m_str_partition(VM& vm, uint32_t args_base, int nargs, Dict*) {
     if (memcmp(s->data + i, sep->data, sep->len) == 0) {
       // 构造窗（2026-11-23）：三 fresh 切片互为无根窗（后建者分配点可收先建者）
       Str* p0 = pyl_str_new(vm, s->data, i, false);
-      uint32_t q0 = gc_pin(vm, v_ptrv(p0));
       Str* p1 = pyl_str_new(vm, s->data + i, sep->len, false);
-      uint32_t q1 = gc_pin(vm, v_ptrv(p1));
       Str* p2 = pyl_str_new(vm, s->data + i + sep->len, s->len - i - sep->len, false);
-      uint32_t q2 = gc_pin(vm, v_ptrv(p2));
       Value parts[3] = {v_ptrv(p0), v_ptrv(p1), v_ptrv(p2)};
       Value tv = v_ptrv(pyl_new_tuple(vm, parts, 3));
-      gc_unpin(vm, q2); gc_unpin(vm, q1); gc_unpin(vm, q0);
       return tv;
     }
   }
@@ -540,7 +522,7 @@ static Value m_str_partition(VM& vm, uint32_t args_base, int nargs, Dict*) {
                     v_ptrv(pyl_str_new(vm, "", 0, false))};
   return v_ptrv(pyl_new_tuple(vm, parts, 3));
 }
-static Value m_str_rpartition(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_rpartition(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   Str* s = as_str(vm, MSELF, "rpartition");
   Str* sep = as_str(vm, MARG(1), "rpartition");
@@ -549,14 +531,10 @@ static Value m_str_rpartition(VM& vm, uint32_t args_base, int nargs, Dict*) {
     if (memcmp(s->data + i, sep->data, sep->len) == 0) {
       // 构造窗（2026-11-23）：三 fresh 切片互为无根窗——同 partition
       Str* p0 = pyl_str_new(vm, s->data, (uint32_t)i, false);
-      uint32_t q0 = gc_pin(vm, v_ptrv(p0));
       Str* p1 = pyl_str_new(vm, s->data + i, sep->len, false);
-      uint32_t q1 = gc_pin(vm, v_ptrv(p1));
       Str* p2 = pyl_str_new(vm, s->data + i + sep->len, s->len - (uint32_t)i - sep->len, false);
-      uint32_t q2 = gc_pin(vm, v_ptrv(p2));
       Value parts[3] = {v_ptrv(p0), v_ptrv(p1), v_ptrv(p2)};
       Value tv = v_ptrv(pyl_new_tuple(vm, parts, 3));
-      gc_unpin(vm, q2); gc_unpin(vm, q1); gc_unpin(vm, q0);
       return tv;
     }
   }
@@ -565,7 +543,7 @@ static Value m_str_rpartition(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(pyl_new_tuple(vm, parts, 3));
 }
 // 填充对齐家族
-static Value m_str_zfill(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_zfill(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   Str* s = as_str(vm, MSELF, "zfill");
   int64_t w;
@@ -583,7 +561,7 @@ static Value m_str_zfill(VM& vm, uint32_t args_base, int nargs, Dict*) {
   sb.put(vm, s->data + (neg ? 1 : 0), s->len - (neg ? 1 : 0));
   return v_ptrv(sb.finish(vm, false));
 }
-static Value just_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
+static Value just_impl(VM& vm, uint32_t args_base, int nargs, int mode) {  // notneedpin
   // mode: 0 ljust（右补）1 rjust（左补）2 center
   Str* s = as_str(vm, MSELF, "ljust");
   int64_t w;
@@ -628,17 +606,17 @@ static Value just_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
   }
   return v_ptrv(sb.finish(vm, false));
 }
-static Value m_str_ljust(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_ljust(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   return just_impl(vm, args_base, nargs, 0);
 }
-static Value m_str_rjust(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_rjust(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   return just_impl(vm, args_base, nargs, 1);
 }
-static Value m_str_center(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_center(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   return just_impl(vm, args_base, nargs, 2);
 }
 // 大小写变换与判定（ASCII 语义；非 ASCII 字节原样）
-static Value m_str_title(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_title(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;   // v0.12 #5：词首 titlecase（title 专属映射优先，Lt 特例如 Ǆ→ǅ；
   Str* s = as_str(vm, MSELF, "title");   // 无则 upper），词内 lower；cased 判定 Unicode 级
   StrBuf sb;
@@ -666,7 +644,7 @@ static Value m_str_title(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return v_ptrv(sb.finish(vm, false));
 }
-static Value m_str_capitalize(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_capitalize(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;   // v0.12 #5：首码点 upper（full）+ 其余 lower（full）
   Str* s = as_str(vm, MSELF, "capitalize");
   if (s->len == 0) return v_ptrv(pyl_str_new(vm, "", 0, false));
@@ -690,7 +668,7 @@ static Value m_str_capitalize(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return v_ptrv(sb.finish(vm, false));
 }
-static Value m_str_swapcase(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_swapcase(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;   // v0.12 #5：cased 字符取反形态（upper 形态→lower full；其余 cased→upper full）
   Str* s = as_str(vm, MSELF, "swapcase");
   StrBuf sb;
@@ -722,7 +700,7 @@ static Value m_str_swapcase(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 // is* 判定（空串恒 False；isdigit/alpha/alnum/space 维持 ASCII 范围——Unicode 数值/
 // 字母判定非本轮范围记档；isupper/islower/istitle 为 Unicode 码点级，v0.12 #5）
-static Value m_str_isXX(VM& vm, uint32_t args_base, int nargs, Dict*, int which) {
+static Value m_str_isXX(VM& vm, uint32_t args_base, int nargs, Dict*, int which) {  // notneedpin
   (void)nargs;
   Str* s = as_str(vm, MSELF, "isdigit");
   if (s->len == 0) return VAL_FALSE;
@@ -772,15 +750,16 @@ static Value m_str_isXX(VM& vm, uint32_t args_base, int nargs, Dict*, int which)
   }
   return ok ? VAL_TRUE : VAL_FALSE;
 }
-static Value m_str_isdigit(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 0); }
-static Value m_str_isalpha(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 1); }
-static Value m_str_isalnum(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 2); }
-static Value m_str_isspace(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 3); }
-static Value m_str_isupper(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 4); }
+static Value m_str_isdigit(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 0); }  // notneedpin
+static Value m_str_isalpha(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 1); }  // notneedpin
+static Value m_str_isalnum(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 2); }  // notneedpin
+static Value m_str_isspace(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 3); }  // notneedpin
+static Value m_str_isupper(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 4); }  // notneedpin
+// notneedpin
 static Value m_str_istitle(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 7); }  // v0.12 #5（此前未注册）
-static Value m_str_islower(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 5); }
+static Value m_str_islower(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 5); }  // notneedpin
 // 码点域正/反向扫描（[bs,be) 字节窗，st0/en 为对应码点下标；返回码点下标或 -1）
-static int64_t str_cp_scan_fwd(Str* s, uint32_t bs, uint32_t be, Str* sub, int64_t st0) {
+static int64_t str_cp_scan_fwd(Str* s, uint32_t bs, uint32_t be, Str* sub, int64_t st0) {  // notneedpin
   uint32_t bo = bs;
   int64_t cp = st0;
   while ((int64_t)bo + (int64_t)sub->len <= (int64_t)be) {
@@ -790,7 +769,7 @@ static int64_t str_cp_scan_fwd(Str* s, uint32_t bs, uint32_t be, Str* sub, int64
   }
   return -1;
 }
-static int64_t str_cp_scan_back(Str* s, uint32_t bs, uint32_t be, Str* sub, int64_t en) {
+static int64_t str_cp_scan_back(Str* s, uint32_t bs, uint32_t be, Str* sub, int64_t en) {  // notneedpin
   uint32_t bo = be;
   int64_t cp = en;  // be 边界对应码点下标 en（正向步进构造，自洽）
   while (bo > bs) {
@@ -803,7 +782,7 @@ static int64_t str_cp_scan_back(Str* s, uint32_t bs, uint32_t be, Str* sub, int6
   return -1;
 }
 // find 语义核心（str 全码点单位；空针=CPython 钳位边界语义）
-static int64_t str_find_impl(Str* s, Str* sub, int64_t st, int64_t en, bool rev) {
+static int64_t str_find_impl(Str* s, Str* sub, int64_t st, int64_t en, bool rev) {  // notneedpin
   if (sub->len == 0) {
     if (en < st) return -1;
     return rev ? en : st;
@@ -824,31 +803,31 @@ static int64_t str_find_impl(Str* s, Str* sub, int64_t st, int64_t en, bool rev)
   }
   return rev ? str_cp_scan_back(s, bs, be, sub, en) : str_cp_scan_fwd(s, bs, be, sub, st);
 }
-static Value m_str_find(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_find(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   Str* s = as_str(vm, MSELF, "find");
   Str* sub = as_str(vm, MARG(1), "find");
   int64_t st, en;
   find_window_args(vm, args_base, nargs, sf_cplen(s), "find", &st, &en);
   return pyl_int(vm, str_find_impl(s, sub, st, en, false));
 }
-static Value m_str_rfind(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_rfind(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   Str* s = as_str(vm, MSELF, "rfind");
   Str* sub = as_str(vm, MARG(1), "rfind");
   int64_t st, en;
   find_window_args(vm, args_base, nargs, sf_cplen(s), "rfind", &st, &en);
   return pyl_int(vm, str_find_impl(s, sub, st, en, true));
 }
-static Value m_str_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_index(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   Value r = m_str_find(vm, args_base, nargs, nullptr);
   if (v_int(r) < 0) pyl_error(vm, EXC_VALUE, "substring not found");
   return r;
 }
-static Value m_str_rindex(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_rindex(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   Value r = m_str_rfind(vm, args_base, nargs, nullptr);
   if (v_int(r) < 0) pyl_error(vm, EXC_VALUE, "substring not found");
   return r;
 }
-static Value m_str_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_count(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   Str* s = as_str(vm, MSELF, "count");
   Str* sub = as_str(vm, MARG(1), "count");
   int64_t st, en;
@@ -902,20 +881,16 @@ Str* str_format_impl(VM& vm, Str* s, uint32_t args_base, int nargs, Dict* kw) {
           if (idx < 0 || idx + 1 >= nargs) pyl_error(vm, EXC_INDEX, "Replacement index out of range");
           v = ARG((uint32_t)idx + 1);
         } else {
-          Value kv = v_ptrv(pyl_str_new(vm, key.data(), (uint32_t)key.size(), true));
-          if (!kw || !dict_get(vm, kw, kv, &v))
+          if (!kw || !dict_get_str(vm, kw, pyl_str_new(vm, key.data(), (uint32_t)key.size(), true), &v))
             pyl_error(vm, EXC_KEY, "'%s'", key.c_str());
         }
       }
-        // 说明串与格式化产物跨 format_value 内部分配 / put 扩容窗挂根（2026-11-24 u32str 轮
-        // 拆分本函数时顺手补齐：说明串仅 C 局部持有——驻留表非 GC 根；format_value 可经
-        // __format__ 钩子返 fresh 无根 Str，其 need→realloc emergency 窗会收走它们）
+        // 说明串与格式化产物都要跨 format_value（可经 __format__ 钩子跑用户代码——GC
+        // 点）保活；说明串在用完之前仅 C 局部持有（驻留表非 GC 根）
         Str* spec_s = pyl_str_new(vm, spec.data(), (uint32_t)spec.size(), false);
         uint32_t pspec = gc_pin(vm, v_ptrv(spec_s));
         Str* sv = format_value(vm, v, spec_s);
-        uint32_t psv = gc_pin(vm, v_ptrv(sv));
         sb.put(vm, sv->data, sv->len);
-        gc_unpin(vm, psv);
         gc_unpin(vm, pspec);
       i = j + 1;
       continue;
@@ -931,7 +906,7 @@ static Value m_str_format(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 }
 
 // ---------------- list ----------------
-static Value m_list_append(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_list_append(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   list_push(vm, as_list(vm, MSELF, "append"), MARG(1));
   return VAL_NONE;
@@ -940,23 +915,23 @@ static Value m_list_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   List* l = as_list(vm, MSELF, "extend");
   // R6 同类窗收编（2026-11-24 csv 轮审计）：裸 it（容器源=现造 T_ITER / 脚本 __iter__
-  // 现造迭代器）无根跨 iternext+push——emergency 或 __next__ 内 gc_check 可扫
+  // 现造迭代器）无根跨 iternext——__next__ 内的 gc_check 可扫
   IterGuard ig(vm, MARG(1));
   Value out;
   while (ig.next(&out)) list_push(vm, l, out);
   return VAL_NONE;
 }
-static void list_make_room(VM& vm, List* l) {
+static void list_make_room(VM& vm, List* l) {  // notneedpin
   if (l->size == l->cap) {
     uint32_t nc = l->cap ? l->cap * 2 : 8;
     // 纪律修复（2026-11-23）：裸 realloc 失败即覆写旧 items（泄漏不可恢复）+
-    // cap 已抬升 → 后续 nullptr 偏移写。改走 pyl_realloc_checked（失败→emergency
-    // →重试→MemoryError，旧块契约保全；list_push:112 同型）
+    // cap 已抬升 → 后续 nullptr 偏移写。改走 pyl_realloc_checked（失败抛 MemoryError，
+    // 旧块契约保全；list_push 同型）
     l->items = (Value*)pyl_realloc_checked(vm, l->items, l->cap * sizeof(Value), nc * sizeof(Value));
     l->cap = nc;
   }
 }
-static Value m_list_insert(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_list_insert(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   List* l = as_list(vm, MSELF, "insert");
   int64_t idx;
@@ -971,7 +946,7 @@ static Value m_list_insert(VM& vm, uint32_t args_base, int nargs, Dict*) {
   gc_barrier(vm, (GCObject*)l, MARG(2));
   return VAL_NONE;
 }
-static Value m_list_pop(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_list_pop(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   List* l = as_list(vm, MSELF, "pop");
   int64_t idx = l->size - 1;
   if (MNARG(1) && !v_as_int64(vm, MARG(1), &idx)) pyl_error(vm, EXC_TYPE, "pop index must be int");
@@ -1009,7 +984,7 @@ static Value m_list_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   pyl_error(vm, EXC_VALUE, "list.remove(x): x not in list");
 }
-static Value m_list_reverse(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_list_reverse(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   List* l = as_list(vm, MSELF, "reverse");
   if (l->size > 1) {  // 空表 j=size-1 会无符号下溢
@@ -1028,8 +1003,8 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Value keyf = VAL_NONE;
   if (kw) {
     Value v;
-    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "reverse")), &v)) reverse = v_truthy_raw(v);
-    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "key")), &v)) keyf = v;
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "reverse"), &v)) reverse = v_truthy_raw(v);
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "key"), &v)) keyf = v;
   }
   uint32_t sz = l->size;
   if (sz < 2) return VAL_NONE;
@@ -1042,11 +1017,9 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   // frame、逐个 gc_pin 不留句柄，unpin_frame 一次清 [pf, top)——setjmp 异常
   // 路径的手工摘除簿记整体退役（两路出口统一退水位）
   uint32_t pf = gc_pin_frame(vm);
-  // 建即钉（2026-11-24 u32str 轮，分配失败注入+投毒扫描实锤，基线二进制同现）：此前
-  // 四个缓冲**先全部建完再挂根**——第 2–4 次 pyl_new_list 的 emergency GC 会把前面的
-  // fresh 缓冲收走（尸体随即被钉住并继续写入，或被重试分配复用成同一块内存）：sorted()
-  // 的归并结果错序且具随机性（不投毒时旧值仍在 → 被掩盖）。trav_check R5 不报——
-  // pyl_new_list 之间没有脚本重入调用，但 gc_alloc 的 emergency 窗同样是 GC 点
+  // 四个缓冲建即钉（帧级水位统一回收）：它们要跨下面的 key 函数调用与比较
+  //（pyl_call/pyl_cmp——GC 点）。历史：2026-11-24 u32str 轮（emergency 回收时期）曾因
+  // "先全部建完再挂根"出过 sorted() 错序，现分配点不再是 GC 点，保留下来只为跨重入
   List* snap = pyl_new_list(vm);
   gc_pin(vm, v_ptrv(snap));
   List* keys_l = pyl_new_list(vm);
@@ -1113,13 +1086,13 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (pending_exc != VAL_NONE) pyl_throw(vm, pending_exc);
   return VAL_NONE;
 }
-static Value m_list_clear(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_list_clear(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   List* l = as_list(vm, MSELF, "clear");
   l->size = 0;
   return VAL_NONE;
 }
-static Value m_list_copy(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_list_copy(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   List* l = as_list(vm, MSELF, "copy");
   List* out = pyl_new_list(vm);
@@ -1135,17 +1108,17 @@ static Value m_dict_get(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (dict_get(vm, d, MARG(1), &out)) return out;
   return MNARG(2) ? MARG(2) : VAL_NONE;
 }
-static Value m_dict_keys(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_dict_keys(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   Dict* d = as_dict(vm, MSELF, "keys");
   return v_ptrv(pyl_new_dictview(vm, d, 0));
 }
-static Value m_dict_values(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_dict_values(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   Dict* d = as_dict(vm, MSELF, "values");
   return v_ptrv(pyl_new_dictview(vm, d, 1));
 }
-static Value m_dict_items(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_dict_items(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   Dict* d = as_dict(vm, MSELF, "items");
   return v_ptrv(pyl_new_dictview(vm, d, 2));
@@ -1198,8 +1171,7 @@ static Value m_dict_popitem(VM& vm, uint32_t args_base, int nargs, Dict*) {
   for (int64_t i = (int64_t)d->esize - 1; i >= 0; i--) {
     if (d->entries[i].k == VAL_UNDEF) continue;
     Value kv[2] = {d->entries[i].k, d->entries[i].v};
-    // 构造窗（2026-11-23）：dict_del 的 __eq__ 重入/emergency GC 可收已摘除、
-    // 未入 tuple 的 kv 局部——钉住跨 del+建 tuple
+    // kv 跨 dict_del（实例键的 __eq__ 重入可触发 GC）——钉住至入 tuple
     uint32_t pk = gc_pin(vm, kv[0]);
     uint32_t pv = gc_pin(vm, kv[1]);
     dict_del(vm, d, d->entries[i].k);
@@ -1250,15 +1222,15 @@ static Value m_tuple_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
 // 生成器辅助：从 builtins 取 GeneratorExit 类并构造实例
 static Value make_genexit(VM& vm) {
   Value cls;
-  if (!dict_get(vm, vm.builtins, v_ptrv(pyl_str_c(vm, "GeneratorExit")), &cls) ||
+  if (!dict_get_str(vm, vm.builtins, pyl_str_c(vm, "GeneratorExit"), &cls) ||
       !(v_is_ptr(cls) && v_ptr(cls)->tt == T_TYPE))
     pyl_error(vm, EXC_RUNTIME, "GeneratorExit class missing");
   return pyl_call(vm, cls, nullptr, 0);
 }
-static bool exc_is_genexit(VM& vm, Value exc) {
+static bool exc_is_genexit(VM& vm, Value exc) {  // notneedpin
   if (!(v_is_ptr(exc) && v_ptr(exc)->tt == T_INSTANCE)) return false;
   Value cls;
-  if (!dict_get(vm, vm.builtins, v_ptrv(pyl_str_c(vm, "GeneratorExit")), &cls)) return false;
+  if (!dict_get_str(vm, vm.builtins, pyl_str_c(vm, "GeneratorExit"), &cls)) return false;
   Instance* in = (Instance*)v_ptr(exc);
   for (uint32_t i = 0; i < in->type->nmro; i++)
     if (in->type->mro[i] == (Type*)v_ptr(cls)) return true;
@@ -1341,12 +1313,12 @@ static Value m_gen_throw(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 // ---------------- set ----------------
-static Set* as_set(VM& vm, Value v, const char* who) {
+static Set* as_set(VM& vm, Value v, const char* who) {  // notneedpin
   if (!(v_is_ptr(v) && v_ptr(v)->tt == T_SET))
     pyl_error(vm, EXC_TYPE, "%s: expected set, got '%s'", who, pyl_type_name(vm, v));
   return (Set*)v_ptr(v);
 }
-static void set_check_mutable(VM& vm, Set* s, const char* who) {
+static void set_check_mutable(VM& vm, Set* s, const char* who) {  // notneedpin
   if (s->frozen)
     pyl_error(vm, EXC_ATTRIBUTE, "'frozenset' object has no attribute '%s'", who);
 }
@@ -1612,15 +1584,15 @@ static Value m_set_isdisjoint(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 // ---------------- file ----------------
-static File* as_file(VM& vm, Value v) {
+static File* as_file(VM& vm, Value v) {  // notneedpin
   if (!(v_is_ptr(v) && v_ptr(v)->tt == T_FILE))
     pyl_error(vm, EXC_TYPE, "expected file object, got '%s'", pyl_type_name(vm, v));
   return (File*)v_ptr(v);
 }
-static void file_check_open(VM& vm, File* f) {
+static void file_check_open(VM& vm, File* f) {  // notneedpin
   if (f->closed || !file_stream(vm, f)) pyl_error(vm, EXC_VALUE, "I/O operation on closed file");
 }
-static Value m_file_read(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_file_read(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
   int64_t n = -1;
@@ -1656,7 +1628,7 @@ static Value m_file_read(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return v_ptrv(sb.finish(vm, false));
 }
-static Value m_file_readline(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_file_readline(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   File* f = as_file(vm, MSELF);
   Value line = file_readline_value(vm, f);  // binary → bytes / EOF → UNDEF
@@ -1666,16 +1638,14 @@ static Value m_file_readline(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return line;
 }
-static Value m_file_readlines(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_file_readlines(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
   List* out = pyl_new_list(vm);
-  uint32_t pout = gc_pin(vm, v_ptrv(out));  // 构造窗（2026-11-23）：out 无根跨行串分配
   Value line;
   while ((line = file_readline_value(vm, f)) != VAL_UNDEF)
     list_push(vm, out, line);
-  gc_unpin(vm, pout);
   return v_ptrv(out);
 }
 static Value m_file_write(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -1692,9 +1662,7 @@ static Value m_file_write(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* s = pyl_strvalue(vm, dv);
   if (f->enc) {  // v0.11 非 UTF-8 文本写：编码后落盘（utf-16/32 每次 write 均带 BOM——
     // 构造窗（2026-11-23）：__str__ 产物 s 无根跨 encode 分配窗——钉住
-    uint32_t ps = gc_pin(vm, v_ptrv(s));
     Bytes* b = pyl_codec_encode(vm, s, f->enc, f->errs);  // 建议整文件单次 write，文档化差异）
-    gc_unpin(vm, ps);
     size_t w2 = fwrite(b->data, 1, b->len, fp);
     return pyl_int(vm, (int64_t)w2);
   }
@@ -1714,7 +1682,7 @@ static Value m_file_writelines(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return VAL_NONE;
 }
-static Value m_file_close(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_file_close(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   File* f = as_file(vm, MSELF);
   if (f->std) return VAL_NONE;  // v0.12：sys.stdout/stderr 恒开（进程生命期）
@@ -1725,14 +1693,14 @@ static Value m_file_close(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return VAL_NONE;
 }
-static Value m_file_flush(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_file_flush(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
   fflush(file_stream(vm, f));
   return VAL_NONE;
 }
-static Value m_file_seek(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_file_seek(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
   int64_t off, whence = 0;
@@ -1745,24 +1713,24 @@ static Value m_file_seek(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_error(vm, EXC_IO, "seek failed");
   return pyl_int(vm, (int64_t)ftell(fp));
 }
-static Value m_file_tell(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_file_tell(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
   return pyl_int(vm, (int64_t)ftell(file_stream(vm, f)));
 }
-static Value m_file_enter(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_file_enter(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
   return MSELF;
 }
-static Value m_file_exit(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_file_exit(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   return m_file_close(vm, args_base, nargs, nullptr);
 }
 
 // ---------------- v0.12：IOBase 方法补全 ----------------
-static Value m_file_fileno(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_file_fileno(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
@@ -1770,7 +1738,7 @@ static Value m_file_fileno(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!s) pyl_error(vm, EXC_IO, "fileno: no underlying stream");
   return pyl_int(vm, (int64_t)_fileno(s));
 }
-static Value m_file_readable(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_file_readable(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
@@ -1778,26 +1746,26 @@ static Value m_file_readable(VM& vm, uint32_t args_base, int nargs, Dict*) {
            (f->mode_s && memchr(f->mode_s->data, '+', f->mode_s->len));
   return r ? VAL_TRUE : VAL_FALSE;
 }
-static Value m_file_writable(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_file_writable(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
   return f->writable ? VAL_TRUE : VAL_FALSE;
 }
-static Value m_file_seekable(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_file_seekable(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
   return (f->fp != nullptr) ? VAL_TRUE : VAL_FALSE;  // std 流（fp 恒空）不可 seek
 }
-static Value m_file_isatty(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_file_isatty(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
   FILE* s = file_stream(vm, f);
   return (s && _isatty(_fileno(s))) ? VAL_TRUE : VAL_FALSE;
 }
-static Value m_file_truncate(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_file_truncate(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
   if (!f->writable) pyl_error(vm, EXC_IO, "truncate: file not writable");
@@ -1837,24 +1805,24 @@ void codec_args(VM& vm, uint32_t args_base, int nargs, Dict* kw,  // notneedpin
     *errs = (Str*)v_ptr(v);
   }
   if (kw) {
-    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "encoding")), &v) && !v_is_none(v))
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "encoding"), &v) && !v_is_none(v))
       *enc = as_str(vm, v, self_name->data);
-    if (dict_get(vm, kw, v_ptrv(pyl_str_c(vm, "errors")), &v) && !v_is_none(v))
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "errors"), &v) && !v_is_none(v))
       *errs = as_str(vm, v, self_name->data);
   }
 }
-static Value m_str_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {  // notneedpin
   Str *enc, *errs;
   codec_args(vm, args_base, nargs, kw, pyl_str_c(vm, "encode"), &enc, &errs);
   return v_ptrv(pyl_codec_encode(vm, as_str(vm, MSELF, "encode"), enc, errs));
 }
-static Value m_bl_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_bl_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {  // notneedpin
   Str *enc, *errs;
   codec_args(vm, args_base, nargs, kw, pyl_str_c(vm, "decode"), &enc, &errs);
   Value self = MSELF;  // bytes|bytearray（方法表分发已保证）
   return v_ptrv(pyl_codec_decode(vm, v_bl_data(self), v_bl_len(self), enc, errs));
 }
-static Value m_bl_hex(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_bl_hex(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   Value self = MSELF;
   static const char* H = "0123456789abcdef";
@@ -1870,7 +1838,7 @@ static Value m_bl_hex(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 // ---- bytes/bytearray find 族（v0.13 台账轮补齐）：全字节单位，CPython 同义 ----
 // 取针：bytes-like → 指针；int（0..255）→ 单字节（CPython b'abc'.find(98) 形态）
-static void bl_needle(VM& vm, Value v, const char* who,
+static void bl_needle(VM& vm, Value v, const char* who,  // notneedpin
                       const uint8_t** nd, uint32_t* nlen, uint8_t* one) {
   if (v_is_byteslike(v)) { *nd = v_bl_data(v); *nlen = v_bl_len(v); return; }
   int64_t b;
@@ -1879,7 +1847,7 @@ static void bl_needle(VM& vm, Value v, const char* who,
   }
   pyl_error(vm, EXC_TYPE, "%s: expected bytes-like or int in range(256)", who);
 }
-static int64_t bl_find_impl(Value self, const uint8_t* nd, uint32_t nlen,
+static int64_t bl_find_impl(Value self, const uint8_t* nd, uint32_t nlen,  // notneedpin
                             int64_t st, int64_t en, bool rev) {
   if (nlen == 0) {
     if (en < st) return -1;
@@ -1896,7 +1864,7 @@ static int64_t bl_find_impl(Value self, const uint8_t* nd, uint32_t nlen,
   }
   return -1;
 }
-static Value m_bl_find(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_bl_find(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   Value self = MSELF;
   uint8_t one; const uint8_t* nd; uint32_t nlen;
   bl_needle(vm, MARG(1), "find", &nd, &nlen, &one);
@@ -1904,7 +1872,7 @@ static Value m_bl_find(VM& vm, uint32_t args_base, int nargs, Dict*) {
   find_window_args(vm, args_base, nargs, (int64_t)v_bl_len(self), "find", &st, &en);
   return pyl_int(vm, bl_find_impl(self, nd, nlen, st, en, false));
 }
-static Value m_bl_rfind(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_bl_rfind(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   Value self = MSELF;
   uint8_t one; const uint8_t* nd; uint32_t nlen;
   bl_needle(vm, MARG(1), "rfind", &nd, &nlen, &one);
@@ -1912,17 +1880,17 @@ static Value m_bl_rfind(VM& vm, uint32_t args_base, int nargs, Dict*) {
   find_window_args(vm, args_base, nargs, (int64_t)v_bl_len(self), "rfind", &st, &en);
   return pyl_int(vm, bl_find_impl(self, nd, nlen, st, en, true));
 }
-static Value m_bl_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_bl_index(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   Value r = m_bl_find(vm, args_base, nargs, nullptr);
   if (v_int(r) < 0) pyl_error(vm, EXC_VALUE, "substring not found");
   return r;
 }
-static Value m_bl_rindex(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_bl_rindex(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   Value r = m_bl_rfind(vm, args_base, nargs, nullptr);
   if (v_int(r) < 0) pyl_error(vm, EXC_VALUE, "substring not found");
   return r;
 }
-static Value m_bl_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_bl_count(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   Value self = MSELF;
   uint8_t one; const uint8_t* nd; uint32_t nlen;
   bl_needle(vm, MARG(1), "count", &nd, &nlen, &one);
@@ -1937,11 +1905,10 @@ static Value m_bl_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return pyl_int(vm, cnt);
 }
 // bytes.fromhex('6162') → b'ab'（注册进 bytes 类型 dict——类方法形态）
-static Value m_bytes_fromhex(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_bytes_fromhex(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "fromhex() takes exactly one argument");
   Str* s = as_str(vm, ARG(0), "fromhex");
   ByteArray* b = pyl_new_bytearray(vm, nullptr, 0);
-  uint32_t pin = gc_pin(vm, v_ptrv(b));
   auto hexv = [](char c) -> int {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
@@ -1962,17 +1929,14 @@ static Value m_bytes_fromhex(VM& vm, uint32_t args_base, int nargs, Dict*) {
     if (hi < 0) hi = v;
     else {
       bytearray_push(vm, b, (uint8_t)((hi << 4) | v));
-      vm.co->stack[pin] = v_ptrv(b);
       hi = -1;
     }
   }
   if (hi >= 0)
     pyl_error(vm, EXC_VALUE, "non-hexadecimal number found in fromhex() arg at position %u", s->len - 1);
-  Bytes* r = pyl_new_bytes(vm, b->data, b->size);
-  gc_unpin(vm, pin);
-  return v_ptrv(r);
+  return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
 }
-static Value m_ba_append(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_ba_append(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;  // 绑定方法：self=ARG(0)、值=ARG(1)（按索引取参，同 zfill 约定）
   ByteArray* b = (ByteArray*)v_ptr(MSELF);
   int64_t v;
@@ -2006,7 +1970,7 @@ static Value m_ba_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 
-void rt_register_methods(VM& vm) {
+void rt_register_methods(VM& vm) {  // notneedpin
   reg_method(vm, PK_STR, "upper", m_str_upper);
   reg_method(vm, PK_STR, "lower", m_str_lower);
   reg_method(vm, PK_STR, "strip", m_str_strip);
@@ -2114,12 +2078,11 @@ void rt_register_methods(VM& vm) {
   {
     // B 级（2026-11-23 NTH 收口轮同型，本轮补齐）：构造窗挂根 + 先清字段
     Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-    Rooted<Native*> rn(vm, n);
     n->name = nullptr;
     n->name = pyl_str_c(vm, "fromhex");
     n->fn = m_bytes_fromhex;
     n->user = nullptr;
-    dict_set(vm, vm.prim_types[PK_BYTES]->dict, v_ptrv(n->name), v_ptrv(n));
+    dict_set_str(vm, vm.prim_types[PK_BYTES]->dict, n->name, v_ptrv(n));
   }
   reg_method(vm, PK_FILE, "read", m_file_read);
   reg_method(vm, PK_FILE, "readline", m_file_readline);

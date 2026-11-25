@@ -27,8 +27,8 @@ constexpr uint64_t RE_STEP_LIMIT = 1'000'000;
 constexpr uint32_t RE_DEPTH_LIMIT = 8000;
 
 using Bitmap = std::array<uint8_t, 32>;
-static void bm_add(Bitmap& b, uint8_t c) { b[c >> 3] |= (uint8_t)(1u << (c & 7)); }
-static bool bm_has(const Bitmap& b, uint8_t c) { return (b[c >> 3] >> (c & 7)) & 1u; }
+static void bm_add(Bitmap& b, uint8_t c) { b[c >> 3] |= (uint8_t)(1u << (c & 7)); }  // notneedpin
+static bool bm_has(const Bitmap& b, uint8_t c) { return (b[c >> 3] >> (c & 7)) & 1u; }  // notneedpin
 
 // ---------------- AST ----------------
 struct RNode {
@@ -62,7 +62,7 @@ enum ROp : uint8_t {
 // ---------------- 解析 ----------------
 // 内联标志预扫描：(?ims) 为全局，须位于模式开头（CPython 3.12 语义；
 // 连续多个全局组允许）。跳过字符类与转义。作用域 (?ims:…) 不在此处理。
-static uint32_t prescan_inline_flags(const char* p, uint32_t n, uint32_t base,
+static uint32_t prescan_inline_flags(const char* p, uint32_t n, uint32_t base,  // notneedpin
                                      bool* err, std::string* errmsg) {
   uint32_t f = base;
   uint32_t i = 0;
@@ -186,6 +186,7 @@ struct RParser {
     return false;
   }
 
+  // notneedpin
   static bool node_consumes(const RNode& nd) {  // 量词作用对象须可能消费输入
     switch (nd.k) {
       case RNode::CHAR: case RNode::CLASS: case RNode::ANY:
@@ -484,7 +485,7 @@ struct RParser {
     }
   }
 
-  static int hexval(int c) {
+  static int hexval(int c) {  // notneedpin
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
@@ -492,7 +493,7 @@ struct RParser {
   }
 
   // POSIX 字符类 [:name:]（C locale；word 为 Python 扩展）→ 位图（v0.6）
-  static bool posix_bitmap(const std::string& name, Bitmap& bm) {
+  static bool posix_bitmap(const std::string& name, Bitmap& bm) {  // notneedpin
     auto add_range = [&bm](int lo, int hi) {
       for (int c = lo; c <= hi; c++) bm_add(bm, (uint8_t)c);
     };
@@ -739,7 +740,7 @@ struct REmitter {
 // 递归回溯；抛错需要 VM——经线程局部槽保存（嵌套 re 调用保存/恢复）。
 // thread_local：一线程一 VM 多 universe 并发 regex 时错误各归各 VM（2026-11-23 审计：
 // 进程级 static 曾使深层回溯超限的 pyl_error 可能打到别的线程的 VM）
-static VM*& re_vm_slot() { static thread_local VM* v = nullptr; return v; }
+static VM*& re_vm_slot() { static thread_local VM* v = nullptr; return v; }  // notneedpin
 struct ReVmGuard {
   VM* saved;
   explicit ReVmGuard(VM& vm) : saved(re_vm_slot()) { re_vm_slot() = &vm; }  // notneedpin
@@ -755,11 +756,11 @@ struct RexCtx {
   uint32_t depth = 0;
 };
 
-static bool rex_word(uint8_t c) {
+static bool rex_word(uint8_t c) {  // notneedpin
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
 }
 
-static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {
+static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {  // notneedpin
   if (++c.steps > RE_STEP_LIMIT || ++c.depth > RE_DEPTH_LIMIT) {
     c.depth--;
     pyl_error(*re_vm_slot(), EXC_RUNTIME,
@@ -907,7 +908,7 @@ static bool re_search_from(VM& vm, const RegexProg& prog, const SubjV& s, uint32
 }
 
 // ---- str|bytes 统一辅助（SubjV 定义见匹配驱动段；v0.11）----
-static SubjV subj_view(VM& vm, Value v, const char* who) {
+static SubjV subj_view(VM& vm, Value v, const char* who) {  // notneedpin
   if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
     Str* s = (Str*)v_ptr(v);
     return {s->data, s->len, false};
@@ -917,26 +918,26 @@ static SubjV subj_view(VM& vm, Value v, const char* who) {
   pyl_error(vm, EXC_TYPE, "%s expects str or bytes", who);
 }
 // pattern×subject 混型拒绝（CPython：cannot use a string pattern on a bytes-like object）
-static void subj_check_mix(VM& vm, Regex* re, Value subj) {
+static void subj_check_mix(VM& vm, Regex* re, Value subj) {  // notneedpin
   bool pb = v_is_byteslike(re->pattern), sb = v_is_byteslike(subj);
   if (pb != sb)
     pyl_error(vm, EXC_TYPE, "cannot use a %s pattern on a %s-like object",
               pb ? "bytes" : "string", pb ? "string" : "bytes");
 }
 // 组切片：按 subject 类型产 str|bytes
-static Value subj_slice(VM& vm, Value subj, int32_t a, int32_t b) {
+static Value subj_slice(VM& vm, Value subj, int32_t a, int32_t b) {  // notneedpin
   if (v_is_byteslike(subj))
     return v_ptrv(pyl_new_bytes(vm, (const char*)v_bl_data(subj) + a,
                                 (uint32_t)(b - a)));
   Str* s = (Str*)v_ptr(subj);
   return v_ptrv(pyl_str_new(vm, s->data + a, (uint32_t)(b - a), false));
 }
-static Value subj_empty(VM& vm, bool is_b) {
+static Value subj_empty(VM& vm, bool is_b) {  // notneedpin
   return is_b ? v_ptrv(pyl_new_bytes(vm, "", 0))
               : v_ptrv(pyl_str_new(vm, "", 0, false));
 }
 
-static Value make_match(VM& vm, Regex* re, Value subject, const int32_t* caps) {
+static Value make_match(VM& vm, Regex* re, Value subject, const int32_t* caps) {  // notneedpin
   uint32_t ng = ((const RegexProg*)re->prog)->ngroups;
   ReMatch* m = (ReMatch*)gc_alloc(vm, T_REMATCH, sizeof(ReMatch) + 2 * (ng + 1) * sizeof(int32_t));
   m->subject = subject;
@@ -986,14 +987,14 @@ static void re_iter_all(VM& vm, Regex* re, const SubjV& sv,
 }
 
 // 组切片（v0.11）：按 subject 类型产 str|bytes；未参与组返回 VAL_UNDEF
-static Value match_group_val(VM& vm, ReMatch* m, uint32_t g) {
+static Value match_group_val(VM& vm, ReMatch* m, uint32_t g) {  // notneedpin
   int32_t a = m->spans[2 * g], b = m->spans[2 * g + 1];
   if (a < 0) return VAL_UNDEF;
   return subj_slice(vm, m->subject, a, b);
 }
 
 // 组索引解析：int 直用；str 查命名组表（Pattern.names）
-static bool match_group_index(VM& vm, ReMatch* m, Value v, uint32_t* out) {
+static bool match_group_index(VM& vm, ReMatch* m, Value v, uint32_t* out) {  // notneedpin
   if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
     Str* name = (Str*)v_ptr(v);
     const RegexProg* prog = (const RegexProg*)m->re->prog;
@@ -1015,22 +1016,21 @@ static bool match_group_index(VM& vm, ReMatch* m, Value v, uint32_t* out) {
 #define ARG(i) (vm.co->stack[args_base + (i)])
 #define MSELF ARG(0)
 
-static Regex* as_regex(VM& vm, Value v) {
+static Regex* as_regex(VM& vm, Value v) {  // notneedpin
   if (!(v_is_ptr(v) && v_ptr(v)->tt == T_REGEX))
     pyl_error(vm, EXC_TYPE, "expected compiled regex");
   return (Regex*)v_ptr(v);
 }
-static ReMatch* as_match(VM& vm, Value v) {
+static ReMatch* as_match(VM& vm, Value v) {  // notneedpin
   if (!(v_is_ptr(v) && v_ptr(v)->tt == T_REMATCH))
     pyl_error(vm, EXC_TYPE, "expected regex match object");
   return (ReMatch*)v_ptr(v);
 }
 
-// 构造窗修复（2026-11-23）：pattern 为 str/bytes 时现场编译的 fresh Regex
-// 仅存 C++ 局部（Value 即弃）——findall/split 全循环 / make_match 首分配 /
-// sub 回调链的 emergency GC 可回收（gc_free_regex 会 delete prog → re_iter_all
-// 捕获的 prog 悬垂）。*pin_out 非零时调用方用毕须 gc_unpin；已编译对象实参
-// 本经栈根保活（pin_out=0）。
+// pattern 为 str/bytes 时现场编译的 fresh Regex 仅存 C++ 局部（Value 即弃）——
+// findall/split 的迭代循环（__next__/匹配回调可重入）、make_match、sub 回调链都跑
+// 用户代码（GC 点），被回收即 gc_free_regex delete prog → re_iter_all 捕获的 prog
+// 悬垂。*pin_out 非零时调用方用毕须 gc_unpin；已编译对象实参本经栈根保活（pin_out=0）。
 static Regex* re_arg_pattern(VM& vm, Value v, uint32_t flags, uint32_t* pin_out) {
   if (v_is_ptr(v) && v_ptr(v)->tt == T_REGEX) { *pin_out = 0; return (Regex*)v_ptr(v); }
   if ((v_is_ptr(v) && v_ptr(v)->tt == T_STR) || v_is_byteslike(v)) {  // v0.11
@@ -1040,7 +1040,7 @@ static Regex* re_arg_pattern(VM& vm, Value v, uint32_t flags, uint32_t* pin_out)
   }
   pyl_error(vm, EXC_TYPE, "re pattern must be str, bytes or compiled pattern");
 }
-static uint32_t opt_flags(VM& vm, uint32_t args_base, int nargs, int idx) {
+static uint32_t opt_flags(VM& vm, uint32_t args_base, int nargs, int idx) {  // notneedpin
   int64_t f = 0;
   if (nargs > idx && v_as_int64(vm, vm.co->stack[args_base + idx], &f)) return (uint32_t)f;
   return 0;
@@ -1233,7 +1233,7 @@ static Value rn_split(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (pin_re) gc_unpin(vm, pin_re);
   return v_ptrv(out);
 }
-static Value rn_escape(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value rn_escape(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   if (nargs < 1 || !((v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR) ||
                      v_is_byteslike(ARG(0))))
     pyl_error(vm, EXC_TYPE, "re.escape expects str or bytes");
@@ -1287,26 +1287,23 @@ static Value rm_split(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 // Pattern.groupindex() → {名: 组号}（方法形——CPython 为属性，见语言规范 §9a）
 // Pattern.pattern（方法形——CPython 为属性；返回原 str|bytes，v0.11）
-static Value rm_pattern(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value rm_pattern(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   return as_regex(vm, MSELF)->pattern;
 }
-static Value rm_groupindex(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value rm_groupindex(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   Regex* re = as_regex(vm, MSELF);
   const RegexProg* prog = (const RegexProg*)re->prog;
   Dict* d = pyl_new_dict(vm);
-  uint32_t pin = gc_pin(vm, v_ptrv(d));
   for (auto& np : prog->names) {
     Str* name = pyl_str_new(vm, np.first.data(), (uint32_t)np.first.size(), true);
-    dict_set(vm, d, v_ptrv(name), pyl_int(vm, (int64_t)np.second));
-    vm.co->stack[pin] = v_ptrv(d);
+    dict_set_str(vm, d, name, pyl_int(vm, (int64_t)np.second));
   }
-  gc_unpin(vm, pin);
   return v_ptrv(d);
 }
 
 // ---- Match 方法 ----
-static Value mm_group(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_group(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   ReMatch* m = as_match(vm, MSELF);
   if (nargs <= 2) {  // 无索引（=0）或单索引（int/命名）→ 字符串
     uint32_t g = 0;
@@ -1316,64 +1313,53 @@ static Value mm_group(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   // 多索引 → tuple
   List* t = pyl_new_list(vm);
-  uint32_t pin = gc_pin(vm, v_ptrv(t));
   for (int i = 1; i < nargs; i++) {
     uint32_t gi;
     if (!match_group_index(vm, m, ARG(i), &gi)) return VAL_NONE;
     Value gs = match_group_val(vm, m, gi);
     Value gv = gs == VAL_UNDEF ? VAL_NONE : gs;
     list_push(vm, t, gv);
-    vm.co->stack[pin] = v_ptrv(t);
   }
-  Value r = v_ptrv(pyl_new_tuple(vm, t->items, t->size));
-  gc_unpin(vm, pin);
-  return r;
+  return v_ptrv(pyl_new_tuple(vm, t->items, t->size));
 }
-static Value mm_groupdict(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_groupdict(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   ReMatch* m = as_match(vm, MSELF);
   const RegexProg* prog = (const RegexProg*)m->re->prog;
   Dict* d = pyl_new_dict(vm);
-  uint32_t pin = gc_pin(vm, v_ptrv(d));
   for (auto& np : prog->names) {
     Str* name = pyl_str_new(vm, np.first.data(), (uint32_t)np.first.size(), true);
     Value gs = match_group_val(vm, m, np.second);
-    dict_set(vm, d, v_ptrv(name), gs == VAL_UNDEF ? VAL_NONE : gs);
-    vm.co->stack[pin] = v_ptrv(d);
+    dict_set_str(vm, d, name, gs == VAL_UNDEF ? VAL_NONE : gs);
   }
-  gc_unpin(vm, pin);
   return v_ptrv(d);
 }
-static Value mm_groups(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_groups(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   ReMatch* m = as_match(vm, MSELF);
   List* t = pyl_new_list(vm);
-  uint32_t pin = gc_pin(vm, v_ptrv(t));
   for (uint32_t g = 1; g <= m->ngrp; g++) {
     Value gs = match_group_val(vm, m, g);
     list_push(vm, t, gs == VAL_UNDEF ? VAL_NONE : gs);
-    vm.co->stack[pin] = v_ptrv(t);
   }
-  Value r = v_ptrv(pyl_new_tuple(vm, t->items, t->size));
-  gc_unpin(vm, pin);
-  return r;
+  return v_ptrv(pyl_new_tuple(vm, t->items, t->size));
 }
-static int64_t opt_group_idx(VM& vm, uint32_t args_base, int nargs) {
+static int64_t opt_group_idx(VM& vm, uint32_t args_base, int nargs) {  // notneedpin
   int64_t g = 0;
   if (nargs >= 2 && !v_as_int64(vm, ARG(1), &g)) g = 0;
   return g;
 }
-static Value mm_start(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_start(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   ReMatch* m = as_match(vm, MSELF);
   int64_t g = opt_group_idx(vm, args_base, nargs);
   if (g < 0 || (uint32_t)g > m->ngrp) pyl_error(vm, EXC_INDEX, "no such group");
   return pyl_int(vm, m->spans[2 * (uint32_t)g]);
 }
-static Value mm_end(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_end(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   ReMatch* m = as_match(vm, MSELF);
   int64_t g = opt_group_idx(vm, args_base, nargs);
   if (g < 0 || (uint32_t)g > m->ngrp) pyl_error(vm, EXC_INDEX, "no such group");
   return pyl_int(vm, m->spans[2 * (uint32_t)g + 1]);
 }
-static Value mm_span(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_span(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   ReMatch* m = as_match(vm, MSELF);
   int64_t g = opt_group_idx(vm, args_base, nargs);
   if (g < 0 || (uint32_t)g > m->ngrp) pyl_error(vm, EXC_INDEX, "no such group");
@@ -1381,25 +1367,23 @@ static Value mm_span(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(pyl_new_tuple(vm, kv, 2));
 }
 
-static void re_mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {
+static void re_mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {  // notneedpin
   // B 级（2026-11-23 NTH 收口轮）：构造窗挂根（reg_native 同型）
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-  Rooted<Native*> rn(vm, n);
-  n->name = nullptr;  // 先清（2026-11-23）：半建窗 emergency traverse 安全
+  n->name = nullptr;  // 先清（2026-11-23）：gc_alloc 不清零，半建对象被回收扫到时不读垃圾字段
   n->name = pyl_str_c(vm, name);
   n->fn = fn;
   n->user = nullptr;
-  dict_set(vm, m->globals, v_ptrv(n->name), v_ptrv(n));
+  dict_set_str(vm, m->globals, n->name, v_ptrv(n));
 }
-static void re_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {
+static void re_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {  // notneedpin
   // B 级（2026-11-23 NTH 收口轮）：构造窗挂根（reg_method 同型）
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-  Rooted<Native*> rn(vm, n);
-  n->name = nullptr;  // 先清（2026-11-23）：半建窗 emergency traverse 安全
+  n->name = nullptr;  // 先清（2026-11-23）：gc_alloc 不清零，半建对象被回收扫到时不读垃圾字段
   n->name = pyl_str_c(vm, name);
   n->fn = fn;
   n->user = nullptr;
-  dict_set(vm, vm.method_tables[k], v_ptrv(n->name), v_ptrv(n));
+  dict_set_str(vm, vm.method_tables[k], n->name, v_ptrv(n));
 }
 
 }  // namespace
@@ -1415,9 +1399,9 @@ Value re_compile_wrapped(VM& vm, Value pat, uint32_t flags) {
   RNode ast;
   if (!parser.parse(ast)) {
     Value mv, cls;
-    if (dict_get(vm, vm.modules, v_ptrv(pyl_str_c(vm, "re")), &mv) && v_is_ptr(mv) &&
+    if (dict_get_str(vm, vm.modules, pyl_str_c(vm, "re"), &mv) && v_is_ptr(mv) &&
         v_ptr(mv)->tt == T_MODULE &&
-        dict_get(vm, ((Module*)v_ptr(mv))->globals, v_ptrv(pyl_str_c(vm, "error")), &cls) &&
+        dict_get_str(vm, ((Module*)v_ptr(mv))->globals, pyl_str_c(vm, "error"), &cls) &&
         v_is_ptr(cls) && v_ptr(cls)->tt == T_TYPE) {
       std::string msg = parser.err;
       if (!pv.is_b) msg += " in pattern: " + std::string(pv.p, pv.n);
@@ -1454,13 +1438,13 @@ void rt_register_re(VM& vm) {
   Rooted<Module*> rm(vm, m);
   m->name = pyl_str_c(vm, "re");
   m->globals = pyl_new_dict(vm);
-  dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, "__name__")), v_ptrv(m->name));
-  dict_set(vm, vm.modules, v_ptrv(m->name), v_ptrv(m));
+  dict_set_str(vm, m->globals, pyl_str_c(vm, "__name__"), v_ptrv(m->name));
+  dict_set_str(vm, vm.modules, m->name, v_ptrv(m));
 
   // re.error（继承 Exception；编译错误抛其实例）
   {
     Value cc;
-    if (dict_get(vm, vm.builtins, v_ptrv(pyl_str_c(vm, "__create_class__")), &cc) &&
+    if (dict_get_str(vm, vm.builtins, pyl_str_c(vm, "__create_class__"), &cc) &&
         vm.exc_types[EXC_EXCEPTION]) {
       // 参数位构造窗（2026-11-23）：嵌套构造先求值产物无根——先建先钉
       Value ename = v_ptrv(pyl_str_c(vm, "error"));
@@ -1474,7 +1458,7 @@ void rt_register_re(VM& vm) {
       gc_unpin(vm, pd);
       gc_unpin(vm, pb);
       gc_unpin(vm, pn);
-      dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, "error")), cls);
+      dict_set_str(vm, m->globals, pyl_str_c(vm, "error"), cls);
     }
   }
 
@@ -1487,12 +1471,12 @@ void rt_register_re(VM& vm) {
   re_mod_fn(vm, m, "sub", rn_sub);
   re_mod_fn(vm, m, "split", rn_split);
   re_mod_fn(vm, m, "escape", rn_escape);
-  dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, "I")), pyl_int(vm, RE_I));
-  dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, "IGNORECASE")), pyl_int(vm, RE_I));
-  dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, "S")), pyl_int(vm, RE_S));
-  dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, "DOTALL")), pyl_int(vm, RE_S));
-  dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, "M")), pyl_int(vm, RE_M));
-  dict_set(vm, m->globals, v_ptrv(pyl_str_c(vm, "MULTILINE")), pyl_int(vm, RE_M));
+  dict_set_str(vm, m->globals, pyl_str_c(vm, "I"), pyl_int(vm, RE_I));
+  dict_set_str(vm, m->globals, pyl_str_c(vm, "IGNORECASE"), pyl_int(vm, RE_I));
+  dict_set_str(vm, m->globals, pyl_str_c(vm, "S"), pyl_int(vm, RE_S));
+  dict_set_str(vm, m->globals, pyl_str_c(vm, "DOTALL"), pyl_int(vm, RE_S));
+  dict_set_str(vm, m->globals, pyl_str_c(vm, "M"), pyl_int(vm, RE_M));
+  dict_set_str(vm, m->globals, pyl_str_c(vm, "MULTILINE"), pyl_int(vm, RE_M));
 
   re_method(vm, PK_REGEX, "match", rm_match);
   re_method(vm, PK_REGEX, "search", rm_search);

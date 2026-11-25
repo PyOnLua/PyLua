@@ -8,14 +8,16 @@
 namespace pyl {
 
 // 开放寻址，key = (hash, len, memcmp)；槽空 = nullptr
-static uint32_t strtab_probe(VM& vm, uint32_t hash) { return hash & (vm.strtab_cap - 1); }
+static uint32_t strtab_probe(VM& vm, uint32_t hash) { return hash & (vm.strtab_cap - 1); }  // notneedpin
 
-static void strtab_grow(VM& vm) {
+static void strtab_grow(VM& vm) {  // notneedpin
   uint32_t ncap = vm.strtab_cap ? vm.strtab_cap * 2 : 1024;
-  // 【批2 审计 P1 存量】裸 calloc/free → 检查型分配（gc_realloc_fatal 同契约：GC
-  // 内部数组 OOM 打印+abort，不可 emergency——本函数可在 freeze 窗内被 intern
-  // 触发）；realloc 不清零，"槽空 = nullptr" 语义需显式 memset 补齐
-  Str** nt = (Str**)gc_realloc_fatal(nullptr, (size_t)ncap * sizeof(Str*), "strtab");
+  // 2026-11-25：改走 pyl_realloc_checked（同走 alloc_fn，失败抛预置 MemoryError 单例——
+  // 此前 gc_realloc_fatal 打印+abort）。新表先建后换，失败时旧表完好；单例未建的启动
+  // 窗口由 pyl_throw_oom 回退。realloc 不清零，"槽空 = nullptr" 语义需显式 memset 补齐。
+  // gc.freeze 窗内（终结/弱回调 drain）不再有 intern 点：drain 用预解析 del_str，用户
+  // 回调跑在 pyl_pcall 内——抛错不会越过 freeze--
+  Str** nt = (Str**)pyl_realloc_checked(vm, nullptr, 0, (size_t)ncap * sizeof(Str*));
   memset(nt, 0, (size_t)ncap * sizeof(Str*));
   uint32_t nused = 0;
   for (uint32_t i = 0; i < vm.strtab_cap; i++) {
@@ -29,13 +31,13 @@ static void strtab_grow(VM& vm) {
     nt[j] = s;
     nused++;
   }
-  free(vm.strtab);
+  vm.alloc_fn(vm.alloc_ud, vm.strtab, 0, 0);
   vm.strtab = nt;
   vm.strtab_cap = ncap;
   vm.strtab_used = nused;
 }
 
-static Str* strtab_find(VM& vm, uint32_t hash, const char* p, uint32_t n) {
+static Str* strtab_find(VM& vm, uint32_t hash, const char* p, uint32_t n) {  // notneedpin
   if (!vm.strtab_cap) return nullptr;
   uint32_t j = strtab_probe(vm, hash);
   while (vm.strtab[j]) {
@@ -164,7 +166,7 @@ Str* pyl_str_fmt(VM& vm, const char* fmt, ...) {  // notneedpin
 // 可内联的小函数。不抛错扩容（预置 OOM 单例轮）：nofail=1（仅 vm.tb）时直接走
 // alloc_fn——不走 pyl_realloc_checked（其失败会 pyl_error，异常展开期再抛=再 longjmp
 // 回同一落地→同帧重来死循环）。失败只置 failed，旧块完好
-__attribute__((noinline)) static void sb_grow(VM& vm, StrBuf* sb, uint32_t n) {
+__attribute__((noinline)) static void sb_grow(VM& vm, StrBuf* sb, uint32_t n) {  // notneedpin
   uint32_t nc = sb->cap ? sb->cap : 64;
   while (nc < sb->len + n) nc *= 2;
   if (sb->nofail) {

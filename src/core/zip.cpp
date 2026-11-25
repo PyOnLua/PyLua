@@ -87,7 +87,7 @@ static mz_zip_archive* get_reader(VM& vm, const char* path, bool* corrupt) {
 
 // 条目定位 + 提取（共享核）：未命中返回 nullptr 且 *miss=true；
 // 加密/超大/提取失败按 ek 报错。返回 malloc 缓冲（调用方 free）
-static void* extract_entry(VM& vm, mz_zip_archive* arc, const char* zip_path,
+static void* extract_entry(VM& vm, mz_zip_archive* arc, const char* zip_path,  // notneedpin
                            const char* entry, ExcKind ek, bool* miss, uint32_t* out_len) {
   *miss = false;
   int idx = mz_zip_reader_locate_file(arc, entry, nullptr, 0);
@@ -117,7 +117,7 @@ static void* extract_entry(VM& vm, mz_zip_archive* arc, const char* zip_path,
 
 #define ARG(i) (vm.co->stack[args_base + (i)])
 
-static Str* z_arg_str(VM& vm, Value v, const char* who) {
+static Str* z_arg_str(VM& vm, Value v, const char* who) {  // notneedpin
   if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "%s expects a str argument", who);
   return (Str*)v_ptr(v);
@@ -133,10 +133,7 @@ static Value zn_stat(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!arc)
     pyl_error(vm, EXC_VALUE, "zip: '%s' is not a readable zip archive", p->data);
   List* out = pyl_new_list(vm);
-  // 构造窗（2026-11-23）：out/条目名 Str/内层 tuple 均未挂根——循环内多个分配
-  // 点交错的 emergency GC 可回收（NTH 纪律；row 入列前临时根与 rn_findall 同型）
-  uint32_t pout = gc_pin(vm, v_ptrv(out));
-  uint32_t prow = gc_pin(vm, VAL_NONE);
+  // 循环内只有分配（串/元组/push 扩容）——不是 GC 点，out 与 row 无需 pin（2026-11-25 起）
   mz_uint n = mz_zip_reader_get_num_files(arc);
   for (mz_uint i = 0; i < n; i++) {
     mz_zip_archive_file_stat st;
@@ -155,9 +152,7 @@ static Value zn_stat(VM& vm, uint32_t args_base, int nargs, Dict*) {
                     pyl_int(vm, lt->tm_mday),      pyl_int(vm, lt->tm_hour),
                     pyl_int(vm, lt->tm_min),       pyl_int(vm, lt->tm_sec) };
     Value fn = v_ptrv(pyl_str_new(vm, st.m_filename, (uint32_t)strlen(st.m_filename), false));
-    uint32_t pfn = gc_pin(vm, fn);
     Value dtv = v_ptrv(pyl_new_tuple(vm, dt, 6));
-    uint32_t pdt = gc_pin(vm, dtv);
     Value items[6] = {
         fn,
         pyl_int(vm, (int64_t)st.m_method),
@@ -167,13 +162,8 @@ static Value zn_stat(VM& vm, uint32_t args_base, int nargs, Dict*) {
         dtv,
     };
     Value row = v_ptrv(pyl_new_tuple(vm, items, 6));
-    gc_unpin(vm, pdt);
-    gc_unpin(vm, pfn);
-    vm.co->stack[prow] = row;  // push 前临时根（list_push 只钉容器不钉值）
     list_push(vm, out, row);
   }
-  gc_unpin(vm, prow);
-  gc_unpin(vm, pout);
   return v_ptrv(out);
 }
 
@@ -196,7 +186,7 @@ static Value zn_read(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 // __zipw_begin(path) → True。已开写/建失败 → ValueError
-static Value zn_wbegin(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value zn_wbegin(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "__zipw_begin expects (path)");
   Str* p = z_arg_str(vm, ARG(0), "__zipw_begin");
   ZipState* zs = zstate(vm);
@@ -219,7 +209,7 @@ static Value zn_wbegin(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 // __zipw_add(path, name, data, level) → True。level 0=stored，1..9=deflate
-static Value zn_wadd(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value zn_wadd(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   if (nargs != 4) pyl_error(vm, EXC_TYPE, "__zipw_add expects (path, name, data, level)");
   Str* p = z_arg_str(vm, ARG(0), "__zipw_add");
   Str* e = z_arg_str(vm, ARG(1), "__zipw_add");
@@ -239,7 +229,7 @@ static Value zn_wadd(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 // __zipw_end(path) → True（finalize + 落盘中央目录）
-static Value zn_wend(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value zn_wend(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "__zipw_end expects (path)");
   Str* p = z_arg_str(vm, ARG(0), "__zipw_end");
   ZipState* zs = zstate(vm);
@@ -258,7 +248,7 @@ static Value zn_wend(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 // __zip_close(path)：释放该归档的常开读者（ZipFile.close() 调用——Windows 下持句柄
 // 不可删/改文件；未打开则静默）。写态不动（由 __zipw_end 收口）
-static Value zn_close(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value zn_close(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "__zip_close expects (path)");
   Str* p = z_arg_str(vm, ARG(0), "__zip_close");
   ZipState* zs = zstate(vm);
@@ -270,14 +260,13 @@ static Value zn_close(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 
-static void z_reg_native(VM& vm, const char* name, NativeFn fn) {
+static void z_reg_native(VM& vm, const char* name, NativeFn fn) {  // notneedpin
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-  Rooted<Native*> rn(vm, n);  // B 级（2026-11-23 NTH 存量案）：name 赋值窗（mod_fn 同型漏网位）
-  n->name = nullptr;  // 先清：半建窗 emergency traverse 安全
+  n->name = nullptr;  // 先清：gc_alloc 不清零，半建对象被回收扫到时不读垃圾字段
   n->name = pyl_str_c(vm, name);
   n->fn = fn;
   n->user = nullptr;
-  dict_set(vm, vm.builtins, v_ptrv(n->name), v_ptrv(n));
+  dict_set_str(vm, vm.builtins, n->name, v_ptrv(n));
 }
 
 }  // namespace
@@ -394,7 +383,7 @@ void pyl_zip_destroy(VM& vm) {  // notneedpin
 }
 
 // zipfile 底座 natives 注入（rt_register_stdlib 尾部调用，先于脚本层执行）
-void rt_register_zip(VM& vm) {
+void rt_register_zip(VM& vm) {  // notneedpin
   z_reg_native(vm, "__zip_stat", zn_stat);
   z_reg_native(vm, "__zip_read", zn_read);
   z_reg_native(vm, "__zip_close", zn_close);

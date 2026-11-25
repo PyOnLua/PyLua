@@ -104,7 +104,6 @@ struct SerEnc {
       Str* s = pyl_strvalue(vm, v);
       // PinGuard（2026-11-24 csv 轮审计）：转码产物 fresh 无根——op 只钉 v 不钉产物，
       // sb.put 扩容窗（同 T_U32STR 分支 up 先例）
-      PinGuard sp(vm, v_ptrv(s));
       sb.put(vm, s->data, s->len);
       sb.putc1(vm, 'e');
       depth--;
@@ -129,14 +128,12 @@ struct SerEnc {
       case T_DECIMAL: {  // v0.15：'D' + sci 字符串（len:body——精确往返；NaN/Inf 同串）
         sb.putc1(vm, 'D');
         Str* ds = dec_to_str(vm, (Decimal*)o);  // 当前 ctx capitals——读回重建同值
-        PinGuard dp(vm, v_ptrv(ds));           // put_strbody 扩容窗保活
         put_strbody(ds);
         break;
       }
       case T_U32STR: {  // 2026-11-24 u32str 轮：'U' + UTF-8 正文（文法同 's'——往返保型）
         sb.putc1(vm, 'U');
         Str* us = pyl_u32str_to_str(vm, (U32Str*)o);
-        PinGuard up(vm, v_ptrv(us));  // 转码产物 fresh 无根——put_strbody 扩容窗保活
         put_strbody(us);
         break;
       }
@@ -344,7 +341,6 @@ struct SerDec {
         i++;
         auto [ln, at] = len_colon();
         Str* us = pyl_str_new(vm, s + at, ln, false);
-        PinGuard up(vm, v_ptrv(us));  // 构造窗保活：转码点分配期间读它
         r = v_ptrv(pyl_u32str_from_str(vm, us));
         i = at + ln;
         break;
@@ -370,8 +366,7 @@ struct SerDec {
         auto [ln, at] = len_colon();
         (void)at;
         Value hb = v_ptrv(dec_hex(ln));
-        [[maybe_unused]] PinGuard hp(vm, hb);  // L3 守卫化（余量迁移轮③）：拷贝源保活
-        ByteArray* b = pyl_new_bytearray(vm, v_bl_data(hb), ln);
+        ByteArray* b = pyl_new_bytearray(vm, v_bl_data(hb), ln);  // 紧邻的一次分配：无 GC 点
         r = v_ptrv(b);
         break;
       }
@@ -450,7 +445,7 @@ struct SerDec {
         Str* cname = pyl_str_new(vm, s + i, j - i, false);
         i = j + 1;
         Value cls;
-        if (!classes || !dict_get(vm, classes, v_ptrv(cname), &cls) ||
+        if (!classes || !dict_get_str(vm, classes, cname, &cls) ||
             !v_is_ptr(cls) || v_ptr(cls)->tt != T_TYPE)
           fail("unknown class %.*s", (int)cname->len, cname->data);
         PinGuard cp(vm, cls);  // L3 守卫化：cls()/setstate 期间保活；rebind 转持 obj
@@ -511,26 +506,26 @@ Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 // ---- VM 级全局注册表（v0.11：loads 缺省类名→类映射；挂 builtins __ser_reg）----
-static Dict* ser_registry(VM& vm) {
+static Dict* ser_registry(VM& vm) {  // notneedpin
   Value v;
-  if (dict_get(vm, vm.builtins, v_ptrv(pyl_str_c(vm, "__ser_reg")), &v) &&
+  if (dict_get_str(vm, vm.builtins, pyl_str_c(vm, "__ser_reg"), &v) &&
       v_is_ptr(v) && v_ptr(v)->tt == T_DICT)
     return (Dict*)v_ptr(v);
   Dict* d = pyl_new_dict(vm);
-  dict_set(vm, vm.builtins, v_ptrv(pyl_str_c(vm, "__ser_reg")), v_ptrv(d));
+  dict_set_str(vm, vm.builtins, pyl_str_c(vm, "__ser_reg"), v_ptrv(d));
   return d;
 }
 
-Value pyl_ser_register(VM& vm, uint32_t args_base, int nargs, Dict*) {
+Value pyl_ser_register(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "register() takes at least 1 argument");
-  Rooted<Dict*> reg(vm, ser_registry(vm));  // L3 守卫化：dict_set 期间保活
+  Dict* reg = ser_registry(vm);
   for (int i = 0; i < nargs; i++) {
     Value c = SR_ARG(i);
     if (!v_is_ptr(c) || v_ptr(c)->tt != T_TYPE)
       pyl_error(vm, EXC_TYPE, "register expects classes");
     Type* t = (Type*)v_ptr(c);
     if (!t->name) pyl_error(vm, EXC_TYPE, "register: anonymous class");
-    dict_set(vm, reg, v_ptrv(t->name), c);
+    dict_set_str(vm, reg, t->name, c);
   }
   return VAL_NONE;
 }
