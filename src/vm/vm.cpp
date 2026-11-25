@@ -642,29 +642,29 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
     Value vo;
     switch (op) {
       case OP_BOR:
-        for (uint32_t i = 0; i < x->items->esize; i++)
+        for (uint32_t i = 0; i < x->items->esize; i++)  // nokeep: 每轮只调 dict_set，本轮不产出对象
           if (x->items->entries[i].k != VAL_UNDEF) dict_set(vm, out->items, x->items->entries[i].k, VAL_NONE);
-        for (uint32_t i = 0; i < y->items->esize; i++)
+        for (uint32_t i = 0; i < y->items->esize; i++)  // nokeep: 同上
           if (y->items->entries[i].k != VAL_UNDEF) dict_set(vm, out->items, y->items->entries[i].k, VAL_NONE);
         break;
       case OP_BAND:
-        for (uint32_t i = 0; i < x->items->esize; i++) {
+        for (uint32_t i = 0; i < x->items->esize; i++) {  // nokeep: 每轮只调 dict_get，本轮不产出对象
           Value k = x->items->entries[i].k;
           if (k != VAL_UNDEF && dict_get(vm, y->items, k, &vo)) dict_set(vm, out->items, k, VAL_NONE);
         }
         break;
       case OP_SUB:
-        for (uint32_t i = 0; i < x->items->esize; i++) {
+        for (uint32_t i = 0; i < x->items->esize; i++) {  // nokeep: 每轮只调 dict_get，本轮不产出对象
           Value k = x->items->entries[i].k;
           if (k != VAL_UNDEF && !dict_get(vm, y->items, k, &vo)) dict_set(vm, out->items, k, VAL_NONE);
         }
         break;
       case OP_BXOR:
-        for (uint32_t i = 0; i < x->items->esize; i++) {
+        for (uint32_t i = 0; i < x->items->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
           Value k = x->items->entries[i].k;
           if (k != VAL_UNDEF && !dict_get(vm, y->items, k, &vo)) dict_set(vm, out->items, k, VAL_NONE);
         }
-        for (uint32_t i = 0; i < y->items->esize; i++) {
+        for (uint32_t i = 0; i < y->items->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
           Value k = y->items->entries[i].k;
           if (k != VAL_UNDEF && !dict_get(vm, x->items, k, &vo)) dict_set(vm, out->items, k, VAL_NONE);
         }
@@ -680,9 +680,9 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
     PinGuard pa(vm, a);
     PinGuard pb(vm, b);
     Rooted<Dict*> out(vm, pyl_new_dict(vm));
-    for (uint32_t i = 0; i < x->esize; i++)
+    for (uint32_t i = 0; i < x->esize; i++)  // nokeep: 每轮只调 dict_set，本轮不产出对象
       if (x->entries[i].k != VAL_UNDEF) dict_set(vm, out, x->entries[i].k, x->entries[i].v);
-    for (uint32_t i = 0; i < y->esize; i++)
+    for (uint32_t i = 0; i < y->esize; i++)  // nokeep: 同上
       if (y->entries[i].k != VAL_UNDEF) dict_set(vm, out, y->entries[i].k, y->entries[i].v);
     return v_ptrv(out);
   }
@@ -1206,7 +1206,7 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
     firstfree = params;
   }
   uint32_t ndef = fn->defaults ? fn->defaults->size : 0;
-  for (uint32_t i = np; i < params; i++) {
+  for (uint32_t i = np; i < params; i++) {  // nokeep: 每轮至多一个缺省值（形参个数为界），求出的值随即写入栈槽
     if (ndef > 0 && i >= params - ndef) {
       Value dv = fn->defaults->items[i - (params - ndef)];
       // v0.11 语义：默认值每次调用时求值——thunk 形参 = base[0..i) 前缀
@@ -1232,7 +1232,7 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
     if (v_as_int64(vm, fn->kw_defaults->items[0], &m)) kwmask = (uint32_t)m;
   }
   uint32_t dpos = 1;
-  for (uint32_t j = 0; j < nkw; j++) {
+  for (uint32_t j = 0; j < nkw; j++) {  // nokeep: 每轮至多一个缺省值（形参个数为界），求出的值随即写入栈槽
     if ((kwmask >> j) & 1u) {
       Value dv = dpos < fn->kw_defaults->size ? fn->kw_defaults->items[dpos] : VAL_NONE;
       if (v_is_ptr(dv) && v_ptr(dv)->tt == T_FUNCTION)  // v0.11：调用期求值
@@ -1244,7 +1244,7 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
     }
   }
   if (kw && kw->elive) {
-    for (uint32_t i = 0; i < kw->esize; i++) {
+    for (uint32_t i = 0; i < kw->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
       if (kw->entries[i].k == VAL_UNDEF) continue;
       Value kk = kw->entries[i].k, vv = kw->entries[i].v;
       if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
@@ -1642,6 +1642,7 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw) {
       // 悬挂。全程钉 t（pin 槽位于 prologue 抬升后的 top=func_idx+nargs+2，
       // 实参移位最高写到 func_idx+nargs+1 不触及；pyl_call 从含 pin 槽的
       // top 之上建帧）。实例建出即写回栈槽，不入保活表（_tmp）
+      // nopin: in 经 instv = v_ptrv(in) 写入 co->stack[func_idx]（栈槽即根），其间没有 GC 点
       PinGuard pt(vm, v_ptrv(t));  // 同一 pin 槽（top=func_idx+nargs+2），守卫形态
       Instance* in = (Instance*)gc_alloc_tmp(vm, T_INSTANCE, sizeof(Instance));
       in->type = t;

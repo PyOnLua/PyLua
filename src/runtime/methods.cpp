@@ -967,7 +967,7 @@ static Value m_list_pop(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notn
 static Value m_list_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   List* l = as_list(vm, MSELF, "index");
-  for (uint32_t i = 0; i < l->size; i++)
+  for (uint32_t i = 0; i < l->size; i++)  // nokeep: 每轮只产出布尔（pyl_eq），本轮不入表
     if (pyl_eq(vm, l->items[i], MARG(1))) return pyl_int(vm, i);
   pyl_error(vm, EXC_VALUE, "value not in list");
 }
@@ -975,14 +975,14 @@ static Value m_list_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   List* l = as_list(vm, MSELF, "count");
   int64_t c = 0;
-  for (uint32_t i = 0; i < l->size; i++)
+  for (uint32_t i = 0; i < l->size; i++)  // nokeep: 每轮只产出布尔（pyl_eq），本轮不入表
     if (pyl_eq(vm, l->items[i], MARG(1))) c++;
   return pyl_int(vm, c);
 }
 static Value m_list_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   List* l = as_list(vm, MSELF, "remove");
-  for (uint32_t i = 0; i < l->size; i++) {
+  for (uint32_t i = 0; i < l->size; i++) {  // nokeep: 逐元素比较，只取布尔结果
     if (pyl_eq(vm, l->items[i], MARG(1))) {
       memmove(l->items + i, l->items + i + 1, (l->size - i - 1) * sizeof(Value));
       l->size--;
@@ -1067,12 +1067,12 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     Value* src_k = keys;
     Value* dst_i = titem;
     Value* dst_k = tkey;
-    for (uint32_t width = 1; width < sz; width *= 2) {
-      for (uint32_t lo = 0; lo < sz; lo += width * 2) {
+    for (uint32_t width = 1; width < sz; width *= 2) {  // nokeep: 本函数带本地 setjmp（禁 RAII）；比较只产出布尔
+      for (uint32_t lo = 0; lo < sz; lo += width * 2) {  // nokeep: 本函数带本地 setjmp（禁 RAII）；比较只产出布尔
         uint32_t mid = lo + width < sz ? lo + width : sz;
         uint32_t hi = lo + width * 2 < sz ? lo + width * 2 : sz;
         uint32_t i = lo, j = mid, k = lo;
-        while (i < mid && j < hi) {
+        while (i < mid && j < hi) {  // nokeep: 本函数带本地 setjmp（禁 RAII）；比较只产出布尔
           int c = pyl_cmp(vm, src_k[i], src_k[j]);
           if (l->size != sz) pyl_error(vm, EXC_VALUE, "list modified during sort");
           bool take_left = (c == 2) || (reverse ? c > 0 : c <= 0);  // NaN 无序按相等：取左保稳定
@@ -1181,7 +1181,7 @@ static Value m_dict_pop(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value m_dict_popitem(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Dict* d = as_dict(vm, MSELF, "popitem");
-  for (int64_t i = (int64_t)d->esize - 1; i >= 0; i--) {
+  for (int64_t i = (int64_t)d->esize - 1; i >= 0; i--) {  // nokeep: 每轮只调 dict_del，本轮不产出对象
     if (d->entries[i].k == VAL_UNDEF) continue;
     Value kv[2] = {d->entries[i].k, d->entries[i].v};
     // kv 跨 dict_del（实例键的 __eq__ 重入可触发 GC）——钉住至入 tuple
@@ -1195,7 +1195,7 @@ static Value m_dict_popitem(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value m_dict_clear(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Dict* d = as_dict(vm, MSELF, "clear");
-  for (uint32_t i = 0; i < d->esize; i++) {
+  for (uint32_t i = 0; i < d->esize; i++) {  // nokeep: 每轮只调 dict_del，本轮不产出对象
     if (d->entries[i].k == VAL_UNDEF) continue;
     dict_del(vm, d, d->entries[i].k);
   }
@@ -1206,7 +1206,7 @@ static Value m_dict_copy(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Dict* d = as_dict(vm, MSELF, "copy");
   Rooted<Dict*> out(vm, pyl_new_dict(vm));  // L3：构造窗挂根（实例键 __hash__/__eq__ 重入）
-  for (uint32_t i = 0; i < d->esize; i++) {
+  for (uint32_t i = 0; i < d->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
     if (d->entries[i].k == VAL_UNDEF) continue;
     dict_set(vm, out, d->entries[i].k, d->entries[i].v);
   }
@@ -1217,7 +1217,7 @@ static Value m_dict_copy(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value m_tuple_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Tuple* t = (Tuple*)v_ptr(MSELF);
-  for (uint32_t i = 0; i < t->len; i++)
+  for (uint32_t i = 0; i < t->len; i++)  // nokeep: 每轮只产出布尔（pyl_eq），本轮不入表
     if (pyl_eq(vm, t->items[i], MARG(1))) return pyl_int(vm, i);
   pyl_error(vm, EXC_VALUE, "tuple.index(x): x not in tuple");
 }
@@ -1225,7 +1225,7 @@ static Value m_tuple_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Tuple* t = (Tuple*)v_ptr(MSELF);
   int64_t c = 0;
-  for (uint32_t i = 0; i < t->len; i++)
+  for (uint32_t i = 0; i < t->len; i++)  // nokeep: 每轮只产出布尔（pyl_eq），本轮不入表
     if (pyl_eq(vm, t->items[i], MARG(1))) c++;
   return pyl_int(vm, c);
 }
@@ -1357,7 +1357,7 @@ static Value m_set_pop(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Set* s = as_set(vm, MSELF, "pop");
   set_check_mutable(vm, s, "pop");
-  for (uint32_t i = 0; i < s->items->esize; i++) {
+  for (uint32_t i = 0; i < s->items->esize; i++) {  // nokeep: 每轮只调 dict_del，本轮不产出对象
     Value k = s->items->entries[i].k;
     if (k == VAL_UNDEF) continue;
     dict_del(vm, s->items, k);
@@ -1369,7 +1369,7 @@ static Value m_set_clear(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Set* s = as_set(vm, MSELF, "clear");
   set_check_mutable(vm, s, "clear");
-  for (uint32_t i = 0; i < s->items->esize; i++) {
+  for (uint32_t i = 0; i < s->items->esize; i++) {  // nokeep: 每轮只调 dict_del，本轮不产出对象
     if (s->items->entries[i].k == VAL_UNDEF) continue;
     dict_del(vm, s->items, s->items->entries[i].k);
   }
@@ -1380,7 +1380,7 @@ static Value m_set_copy(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Set* s = as_set(vm, MSELF, "copy");
   Rooted<Set*> out(vm, pyl_new_set(vm, s->frozen != 0));  // L3：构造窗挂根
-  for (uint32_t i = 0; i < s->items->esize; i++)
+  for (uint32_t i = 0; i < s->items->esize; i++)  // nokeep: 每轮只调 dict_set，本轮不产出对象
     if (s->items->entries[i].k != VAL_UNDEF)
       dict_set(vm, out->items, s->items->entries[i].k, VAL_NONE);
   return v_ptrv(out);
@@ -1411,7 +1411,7 @@ static Value coerce_setarg(VM& vm, Value v) {
 static Value m_set_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* s = as_set(vm, MSELF, "update");
   set_check_mutable(vm, s, "update");
-  for (int i = 1; i < nargs; i++) set_absorb(vm, s, ARG(i));
+  for (int i = 1; i < nargs; i++) set_absorb(vm, s, ARG(i));  // nokeep: 每轮一个实参；释放点在 set_absorb 的循环里
   return VAL_NONE;
 }
 static Value m_set_intersection_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -1470,11 +1470,11 @@ static Value m_set_symdiff_update(VM& vm, uint32_t args_base, int nargs, Dict*) 
   List* add = pyl_new_list(vm);    // o 中不在 s → 加
   scope.keep(v_ptrv(add));
   Value vo;
-  for (uint32_t i = 0; i < s->items->esize; i++) {
+  for (uint32_t i = 0; i < s->items->esize; i++) {  // nokeep: 每轮只调 dict_get，本轮不产出对象
     Value k = s->items->entries[i].k;
     if (k != VAL_UNDEF && dict_get(vm, o->items, k, &vo)) list_push(vm, drop, k);
   }
-  for (uint32_t i = 0; i < o->items->esize; i++) {
+  for (uint32_t i = 0; i < o->items->esize; i++) {  // nokeep: 每轮只调 dict_get，本轮不产出对象
     Value k = o->items->entries[i].k;
     if (k != VAL_UNDEF && !dict_get(vm, s->items, k, &vo)) list_push(vm, add, k);
   }
@@ -1491,7 +1491,7 @@ static Value m_set_symdiff_update(VM& vm, uint32_t args_base, int nargs, Dict*) 
 // 产新集合族（frozen 随 receiver）
 static Set* set_copy_of(VM& vm, Set* s) {
   Rooted<Set*> out(vm, pyl_new_set(vm, s->frozen != 0));  // L3：构造窗挂根
-  for (uint32_t i = 0; i < s->items->esize; i++)
+  for (uint32_t i = 0; i < s->items->esize; i++)  // nokeep: 每轮只调 dict_set，本轮不产出对象
     if (s->items->entries[i].k != VAL_UNDEF)
       dict_set(vm, out->items, s->items->entries[i].k, VAL_NONE);
   return out;
@@ -1499,20 +1499,20 @@ static Set* set_copy_of(VM& vm, Set* s) {
 static Value m_set_union(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* s = as_set(vm, MSELF, "union");
   Set* acc = set_copy_of(vm, s);
-  for (int a = 1; a < nargs; a++) set_absorb(vm, acc, ARG(a));
+  for (int a = 1; a < nargs; a++) set_absorb(vm, acc, ARG(a));  // nokeep: 每轮一个实参；释放点在 set_absorb 的循环里
   return v_ptrv(acc);
 }
 static Value m_set_intersection(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* s = as_set(vm, MSELF, "intersection");
   Set* acc = set_copy_of(vm, s);
   Rooted<Set*> racc(vm, acc);  // L3：acc 跨轮持续挂根（rebind 换持旧值交 GC）
-  for (int a = 1; a < nargs; a++) {
+  for (int a = 1; a < nargs; a++) {  // nokeep: 每轮一个实参（个数为界）；释放点在 set_absorb 的循环里
     RootScope scope(vm);  // 本轮 o/na 挂根，循环体末统一回收
     Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, ARG(a))));
     Set* na = pyl_new_set(vm, s->frozen != 0);
     scope.keep(v_ptrv(na));
     Value vo;
-    for (uint32_t i = 0; i < acc->items->esize; i++) {
+    for (uint32_t i = 0; i < acc->items->esize; i++) {  // nokeep: 每轮只调 dict_get，本轮不产出对象
       Value k = acc->items->entries[i].k;
       if (k != VAL_UNDEF && dict_get(vm, o->items, k, &vo)) dict_set(vm, na->items, k, VAL_NONE);
     }
@@ -1524,16 +1524,16 @@ static Value m_set_intersection(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value m_set_difference(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* s = as_set(vm, MSELF, "difference");
   Rooted<Set*> drops(vm, pyl_new_set(vm, false));  // L3：构造窗挂根
-  for (int a = 1; a < nargs; a++) {
+  for (int a = 1; a < nargs; a++) {  // nokeep: 每轮一个实参（个数为界）；释放点在 set_absorb 的循环里
     RootScope scope(vm);  // 本轮 o 挂根，循环体末统一回收
     Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, ARG(a))));
-    for (uint32_t i = 0; i < o->items->esize; i++)
+    for (uint32_t i = 0; i < o->items->esize; i++)  // nokeep: 每轮只调 dict_set，本轮不产出对象
       if (o->items->entries[i].k != VAL_UNDEF)
         dict_set(vm, drops->items, o->items->entries[i].k, VAL_NONE);
   }
   Value vo;
   Rooted<Set*> out(vm, pyl_new_set(vm, s->frozen != 0));  // L3：构造窗挂根
-  for (uint32_t i = 0; i < s->items->esize; i++) {
+  for (uint32_t i = 0; i < s->items->esize; i++) {  // nokeep: 每轮只调 dict_get，本轮不产出对象
     Value k = s->items->entries[i].k;
     if (k != VAL_UNDEF && !dict_get(vm, drops->items, k, &vo)) dict_set(vm, out->items, k, VAL_NONE);
   }
@@ -1553,7 +1553,7 @@ static Value m_set_issubset(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, MARG(1))));
   Value vo;
   bool sub = true;
-  for (uint32_t i = 0; i < s->items->esize; i++) {
+  for (uint32_t i = 0; i < s->items->esize; i++) {  // nokeep: 每轮只调 dict_get，本轮不产出对象
     Value k = s->items->entries[i].k;
     if (k != VAL_UNDEF && !dict_get(vm, o->items, k, &vo)) { sub = false; break; }
   }
@@ -1566,7 +1566,7 @@ static Value m_set_issuperset(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, MARG(1))));
   Value vo;
   bool sup = true;
-  for (uint32_t i = 0; i < o->items->esize; i++) {
+  for (uint32_t i = 0; i < o->items->esize; i++) {  // nokeep: 每轮只调 dict_get，本轮不产出对象
     Value k = o->items->entries[i].k;
     if (k != VAL_UNDEF && !dict_get(vm, s->items, k, &vo)) { sup = false; break; }
   }
@@ -1579,7 +1579,7 @@ static Value m_set_isdisjoint(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, MARG(1))));
   Value vo;
   bool dis = true;
-  for (uint32_t i = 0; i < s->items->esize; i++) {
+  for (uint32_t i = 0; i < s->items->esize; i++) {  // nokeep: 每轮只调 dict_get，本轮不产出对象
     Value k = s->items->entries[i].k;
     if (k != VAL_UNDEF && dict_get(vm, o->items, k, &vo)) { dis = false; break; }
   }

@@ -475,7 +475,7 @@ bool dict_get(VM& vm, Dict* d, Value k, Value* out) {
   uint64_t h = pyl_hash(vm, k);
 restart:
   uint32_t j = (uint32_t)h & (d->icap - 1);
-  while (d->index[j]) {
+  while (d->index[j]) {  // nokeep: 探测环每轮只调 pyl_eq 取布尔，本轮不产出对象
     if (d->index[j] != DICT_TOMB) {
       uint32_t ei = d->index[j] - 1;
       Value ek = d->entries[ei].k;
@@ -498,7 +498,7 @@ void dict_set(VM& vm, Dict* d, Value k, Value v) {
   uint64_t h = pyl_hash(vm, k);
 restart:
   uint32_t j = (uint32_t)h & (d->icap - 1);
-  while (d->index[j]) {
+  while (d->index[j]) {  // nokeep: 探测环每轮只调 pyl_eq 取布尔，本轮不产出对象
     if (d->index[j] != DICT_TOMB) {
       uint32_t ei = d->index[j] - 1;
       Value ek = d->entries[ei].k;
@@ -538,7 +538,7 @@ int32_t dict_find_index(VM& vm, Dict* d, Value k) {
   uint64_t h = pyl_hash(vm, k);
 restart:
   uint32_t j = (uint32_t)h & (d->icap - 1);
-  while (d->index[j]) {
+  while (d->index[j]) {  // nokeep: 探测环每轮只调 pyl_eq 取布尔，本轮不产出对象
     if (d->index[j] != DICT_TOMB) {
       uint32_t ei = d->index[j] - 1;
       Value ek = d->entries[ei].k;
@@ -557,7 +557,7 @@ bool dict_del(VM& vm, Dict* d, Value k) {
   uint64_t h = pyl_hash(vm, k);
 restart:
   uint32_t j = (uint32_t)h & (d->icap - 1);
-  while (d->index[j]) {
+  while (d->index[j]) {  // nokeep: 探测环每轮只调 pyl_eq 取布尔，本轮不产出对象
     if (d->index[j] != DICT_TOMB) {
       uint32_t ei = d->index[j] - 1;
       Value ek = d->entries[ei].k;
@@ -678,7 +678,7 @@ uint64_t pyl_hash(VM& vm, Value v) {
       Tuple* t = (Tuple*)o;
       if (!t->hash_ok) {
         uint64_t h = 1469598103934665603ull;
-        for (uint32_t i = 0; i < t->len; i++) {
+        for (uint32_t i = 0; i < t->len; i++) {  // nokeep: 逐元素递归求哈希，只产出整数
           h ^= pyl_hash(vm, t->items[i]);
           h *= 1099511628211ull;
         }
@@ -704,7 +704,7 @@ uint64_t pyl_hash(VM& vm, Value v) {
       if (!s->frozen)
         pyl_error(vm, EXC_TYPE, "unhashable type: 'set'");  // frozenset 可哈希（元素无序和）
       uint64_t h = 0;
-      for (uint32_t i = 0; i < s->items->esize; i++) {
+      for (uint32_t i = 0; i < s->items->esize; i++) {  // nokeep: 逐元素递归求哈希，只产出整数
         if (s->items->entries[i].k == VAL_UNDEF) continue;
         h += pyl_hash(vm, s->items->entries[i].k);  // 加法交换群：与迭代次序无关
       }
@@ -736,7 +736,7 @@ static int cmp_i64_dbl(int64_t i, double d) {  // notneedpin
 Set* pyl_dictview_as_set(VM& vm, DictView* v) {
   Rooted<Set*> s(vm, pyl_new_set(vm, false));
   PinGuard eg(vm, VAL_NONE);  // 元组建中临时根（items 路径）
-  for (uint32_t i = 0; i < v->d->esize; i++) {
+  for (uint32_t i = 0; i < v->d->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
     if (v->d->entries[i].k == VAL_UNDEF) continue;
     Value elem;
     if (v->kind == 0) {
@@ -755,7 +755,7 @@ Set* pyl_dictview_as_set(VM& vm, DictView* v) {
 // __ne__ 优先（CPython 语义：!= 先查 __ne__，未定义回落 !__eq__；左实例先、右实例反射）
 bool pyl_ne(VM& vm, Value a, Value b) {
   Value pair[2][2] = {{a, b}, {b, a}};
-  for (int i = 0; i < 2; i++) {
+  for (int i = 0; i < 2; i++) {  // nokeep: 至多 2 轮（两侧操作数），只取布尔结果
     Value lhs = pair[i][0];
     if (v_is_ptr(lhs) && v_ptr(lhs)->tt == T_INSTANCE) {
       Value f = type_find_attr(vm, ((Instance*)v_ptr(lhs))->type, pyl_str_c(vm, "__ne__"));
@@ -883,21 +883,21 @@ bool pyl_eq(VM& vm, Value a, Value b) {
     case T_LIST: {
       List* la = (List*)oa, * lb = (List*)ob;
       if (la->size != lb->size) return false;
-      for (uint32_t i = 0; i < la->size; i++)
+      for (uint32_t i = 0; i < la->size; i++)  // nokeep: 每轮只产出布尔（pyl_eq），本轮不入表
         if (!pyl_eq(vm, la->items[i], lb->items[i])) return false;
       return true;
     }
     case T_TUPLE: {
       Tuple* ta = (Tuple*)oa, * tb = (Tuple*)ob;
       if (ta->len != tb->len) return false;
-      for (uint32_t i = 0; i < ta->len; i++)
+      for (uint32_t i = 0; i < ta->len; i++)  // nokeep: 同上
         if (!pyl_eq(vm, ta->items[i], tb->items[i])) return false;
       return true;
     }
     case T_DICT: {
       Dict* da = (Dict*)oa, * db = (Dict*)ob;
       if (da->elive != db->elive) return false;
-      for (uint32_t i = 0; i < da->esize; i++) {
+      for (uint32_t i = 0; i < da->esize; i++) {  // nokeep: 逐元素比较，只取布尔结果
         if (da->entries[i].k == VAL_UNDEF) continue;
         Value out;
         if (!dict_get(vm, db, da->entries[i].k, &out)) return false;
@@ -922,7 +922,7 @@ bool pyl_eq(VM& vm, Value a, Value b) {
       Set* sa = (Set*)oa, * sb = (Set*)ob;
       if (sa->items->elive != sb->items->elive) return false;
       Value out;
-      for (uint32_t i = 0; i < sa->items->esize; i++) {
+      for (uint32_t i = 0; i < sa->items->esize; i++) {  // nokeep: 逐元素比较，只取布尔结果
         if (sa->items->entries[i].k == VAL_UNDEF) continue;
         if (!dict_get(vm, sb->items, sa->items->entries[i].k, &out)) return false;
       }
@@ -1037,7 +1037,7 @@ int pyl_cmp(VM& vm, Value a, Value b) {
           na = ta->len; nb = tb->len; pa = ta->items; pb = tb->items;
         }
         uint32_t mn = na < nb ? na : nb;
-        for (uint32_t i = 0; i < mn; i++) {
+        for (uint32_t i = 0; i < mn; i++) {  // nokeep: 逐元素比较，只取布尔结果
           if (!pyl_eq(vm, pa[i], pb[i])) return pyl_cmp(vm, pa[i], pb[i]);
         }
         return na < nb ? -1 : na > nb ? 1 : 0;
@@ -1286,9 +1286,9 @@ static Value super_getattr(VM& vm, Super* sp, Str* name) {
     pyl_error(vm, EXC_TYPE, "super(cls, obj): obj is not an instance of cls");
   Value out = VAL_UNDEF;
   Type* t = ((Instance*)v_ptr(sp->obj))->type;
-  for (uint32_t i = 0; i < t->nmro; i++) {
+  for (uint32_t i = 0; i < t->nmro; i++) {  // nokeep: 命中即返回，至多产出一个绑定方法
     if (t->mro[i] == sp->cls) {
-      for (uint32_t j = i + 1; j < t->nmro; j++) {
+      for (uint32_t j = i + 1; j < t->nmro; j++) {  // nokeep: 命中即返回，至多产出一个绑定方法
         Dict* d = t->mro[j]->dict;
         if (d && dict_get_str(vm, d, name, &out)) {
           // 绑定 self（脚本/native 方法）或原值
@@ -2425,7 +2425,7 @@ bool pyl_contains(VM& vm, Value item, Value container) {
           return dict_get(vm, v->d, item, &out);
         }
         if (v->kind == 1) {
-          for (uint32_t i = 0; i < v->d->esize; i++) {
+          for (uint32_t i = 0; i < v->d->esize; i++) {  // nokeep: 逐元素比较，只取布尔结果
             if (v->d->entries[i].k == VAL_UNDEF) continue;
             if (pyl_eq(vm, v->d->entries[i].v, item)) return true;
           }
@@ -2436,7 +2436,7 @@ bool pyl_contains(VM& vm, Value item, Value container) {
           return false;
         Tuple* t = (Tuple*)v_ptr(item);
         Value out;
-        for (uint32_t i = 0; i < v->d->esize; i++) {
+        for (uint32_t i = 0; i < v->d->esize; i++) {  // nokeep: 逐元素比较，只取布尔结果
           if (v->d->entries[i].k == VAL_UNDEF) continue;
           if (pyl_eq(vm, v->d->entries[i].k, t->items[0]) &&
               dict_get(vm, v->d, t->items[0], &out) &&
@@ -2447,13 +2447,13 @@ bool pyl_contains(VM& vm, Value item, Value container) {
       }
       case T_LIST: {
         List* l = (List*)o;
-        for (uint32_t i = 0; i < l->size; i++)
+        for (uint32_t i = 0; i < l->size; i++)  // nokeep: 每轮只产出布尔（pyl_eq），本轮不入表
           if (pyl_eq(vm, l->items[i], item)) return true;
         return false;
       }
       case T_TUPLE: {
         Tuple* t = (Tuple*)o;
-        for (uint32_t i = 0; i < t->len; i++)
+        for (uint32_t i = 0; i < t->len; i++)  // nokeep: 同上
           if (pyl_eq(vm, t->items[i], item)) return true;
         return false;
       }

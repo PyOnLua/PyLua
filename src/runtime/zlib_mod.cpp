@@ -80,7 +80,7 @@ static void z_inflate_stream(VM& vm, const uint8_t* src, size_t n, int wbits,
   zs.avail_in = (mz_uint32)n;
   char buf[65536];
   bool done = false;
-  while (!done) {
+  while (!done) {  // nokeep: 解压循环不产 GC 对象，zthrow 只在出错路径
     zs.next_out = (mz_uint8*)buf;
     zs.avail_out = sizeof(buf);
     int rc = mz_inflate(&zs, MZ_NO_FLUSH);
@@ -111,7 +111,7 @@ static void z_inflate_stream(VM& vm, const uint8_t* src, size_t n, int wbits,
 // gzip 多成员解压（wbits=31 通道）：逐成员头解析 + raw inflate + CRC32/ISIZE 尾校验
 static void z_gzip_decompress(VM& vm, const uint8_t* src, size_t n, std::string& out) {
   size_t pos = 0;
-  while (pos < n) {
+  while (pos < n) {  // nokeep: 解压循环不产 GC 对象，zthrow 只在出错路径
     if (n - pos < 18 || src[pos] != 0x1f || src[pos + 1] != 0x8b || src[pos + 2] != 8)
       zthrow(vm, pos == 0 ? "not in gzip format" : "trailing garbage after gzip member");
     uint8_t flg = src[pos + 3];

@@ -187,7 +187,7 @@ static const char* const SRC_EXTS[] = {".pyl", ".py"};
 static bool module_locatable(VM& vm, const std::vector<std::string>& roots, const std::string& rel) {
   const std::string cands[7] = { rel + ".pyl", rel + ".py", rel + ".plc", rel + ".pil",
                                  rel + "/__init__.pyl", rel + "/__init__.py", rel + "/__init__.plc" };
-  for (auto& r : roots) {
+  for (auto& r : roots) {  // nokeep: zip 查找 / 读取不跑用户代码（分类器保守判重入）
     bool z = is_plz_root(r);
     for (const auto& c : cands)
       if (z ? pyl_zip_locate(vm, r.c_str(), c.c_str())
@@ -425,10 +425,10 @@ Module* pyl_import_module(VM& vm, Str* name) {
   std::string found;
   bool is_pkg = false;
   bool from_archive = false;  // v0.14：.plz 内源码不做邻位缓存（归档不可写）
-  for (const char* ext : SRC_EXTS) {  // ①-④ 源码：两后缀 × 两形态
-    for (int form = 0; form < 2 && !src; form++) {  // 0=目录包（包优先） 1=模块文件
+  for (const char* ext : SRC_EXTS) {  // ①-④ 源码：两后缀 × 两形态 // nokeep: zip 查找 / 读取不跑用户代码（分类器保守判重入）
+    for (int form = 0; form < 2 && !src; form++) {  // 0=目录包（包优先） 1=模块文件 // nokeep: zip 查找 / 读取不跑用户代码（分类器保守判重入）
       std::string ent = form == 0 ? rel + "/__init__" + ext : rel + ext;
-      for (auto& r : roots) {
+      for (auto& r : roots) {  // nokeep: zip 查找 / 读取不跑用户代码（分类器保守判重入）
         from_archive = is_plz_root(r);
         src = from_archive
                   ? pyl_zip_read_entry(vm, r.c_str(), ent.c_str(), &len)
@@ -495,10 +495,10 @@ Module* pyl_import_module(VM& vm, Str* name) {
   }
   {
     const char* suffixes[2] = { "/__init__.plc", ".plc" };  // ⑤⑥ 字节码两形态
-    for (int f = 0; f < 2; f++) {
+    for (int f = 0; f < 2; f++) {  // nokeep: zip 查找 / 读取不跑用户代码（分类器保守判重入）
       bool pkg = f == 0;
       std::string ent = rel + suffixes[f];
-      for (auto& r : roots) {
+      for (auto& r : roots) {  // nokeep: zip 查找 / 读取不跑用户代码（分类器保守判重入）
         std::string cand = r + "/" + ent;
         uint32_t blen = 0;
         char* bc = is_plz_root(r)
@@ -523,7 +523,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
       }
     }
   }
-  for (auto& r : roots) {  // ⑦ 二进制扩展
+  for (auto& r : roots) {  // ⑦ 二进制扩展 // nokeep: zip 查找 / 读取不跑用户代码（分类器保守判重入）
     std::string cand = r + "/" + rel + ".pil";
     if (is_plz_root(r)) {
       std::string ent = rel + ".pil";

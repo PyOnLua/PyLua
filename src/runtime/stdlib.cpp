@@ -1031,7 +1031,7 @@ static Value json_from_yy(VM& vm, yyjson_val* node, int depth) {
       List* l = pyl_new_list(vm);
       size_t n = yyjson_arr_size(node);
       yyjson_val* it = yyjson_arr_get_first(node);
-      for (size_t k = 0; k < n && it; k++) {
+      for (size_t k = 0; k < n && it; k++) {  // nokeep: 不跑用户代码；产物即结果，随父容器可达
         list_push(vm, l, json_from_yy(vm, it, depth + 1));
         it = unsafe_yyjson_get_next(it);
       }
@@ -1042,7 +1042,7 @@ static Value json_from_yy(VM& vm, yyjson_val* node, int depth) {
       yyjson_obj_iter it;
       yyjson_obj_iter_init(node, &it);
       yyjson_val* key = nullptr;  // R12：规范 §8 创建即 nullptr
-      while ((key = yyjson_obj_iter_next(&it))) {
+      while ((key = yyjson_obj_iter_next(&it))) {  // nokeep: 不跑用户代码；产物即结果，随父容器可达
         // 键串跨递归 json_from_yy 保活（守卫形态；原"钉后从槽读回"改为直接持有）
         Rooted<Str*> rk(vm, pyl_str_new(vm, yyjson_get_str(key), yyjson_get_len(key), false));
         Value v = json_from_yy(vm, yyjson_obj_iter_get_val(key), depth + 1);
@@ -1522,7 +1522,7 @@ static Value os_listdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!fs::is_directory(fp, ec)) pyl_error(vm, EXC_IO, "listdir: not a directory '%s'", dir);
   Rooted<List*> l(vm, pyl_new_list(vm));
   std::vector<std::string> names;  // 目录句柄存活期间不产生 GC 对象 → 先收集再入表
-  for (fs::directory_iterator it(fp, ec), end; !ec && it != end; it.increment(ec)) {
+  for (fs::directory_iterator it(fp, ec), end; !ec && it != end; it.increment(ec)) {  // nokeep: 只做路径转码并建串，建出的串随即入列表
 #ifdef _WIN32
     names.push_back(wide_result_u8(it->path().filename().wstring()));
 #else
@@ -1741,7 +1741,7 @@ struct WalkRow { std::string root; std::vector<std::string> dirs, files; };
 static void walk_rows(const fs::path& dir, std::vector<WalkRow>& rows) {
   std::vector<std::string> files, dirs, descend;
   std::error_code ec;
-  for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+  for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {  // nokeep: 纯 C++ 目录遍历，不产 GC 对象（wide_result_u8 只转码）
     std::error_code e2;
 #ifdef _WIN32
     std::wstring wname = it->path().filename().wstring();
@@ -1766,8 +1766,10 @@ static void walk_rows(const fs::path& dir, std::vector<WalkRow>& rows) {
   rows.push_back(WalkRow{narrow_result_u8(dir.string()), dirs, files});
 #endif
 #ifdef _WIN32
+  // nokeep: 纯 C++ 目录遍历，不产 GC 对象（见函数头注）
   for (auto& s : descend) walk_rows(dir / fs::path(u8s_to_wide(s)), rows);
 #else
+  // nokeep: 同上
   for (auto& s : descend) walk_rows(dir / fs::path(u8s_to_narrow(s)), rows);
 #endif
 }

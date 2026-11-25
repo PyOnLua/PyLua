@@ -94,7 +94,7 @@ void dec_free_mpd(void* p) {  // notneedpin
 void dec_signal_check(VM& vm, DecCtx* c, uint32_t status) {
   status = dec_map_status(status);
   if (status & MPD_Malloc_error) pyl_error(vm, EXC_MEMORY, "decimal: out of memory");
-  for (int i = 0; i < 9; i++) {
+  for (int i = 0; i < 9; i++) {  // nokeep: 至多 9 轮（信号个数），不跑用户代码
     if (!(status & kSigBits[i])) continue;
     Value cls = dec_exc_cls(vm, i);
     if (cls == VAL_UNDEF) continue;  // 未注册（bootstrap 期/私有 __decimal 边界）
@@ -128,7 +128,7 @@ void dec_ctx_build_sets(VM& vm, DecCtx* c) {
   Dict* tr = pyl_new_dict(vm);
   Rooted<Dict*> rt(vm, tr);
   c->traps = tr;
-  for (int i = 0; i < 9; i++) {
+  for (int i = 0; i < 9; i++) {  // nokeep: 至多 9 轮（信号个数），每轮只调 dict_set
     Value cls = dec_exc_cls(vm, kSigDictOrder[i]);
     if (cls == VAL_UNDEF) continue;  // 未注册（bootstrap 期）——_use_exceptions 补
     PinGuard p(vm, cls);
@@ -138,7 +138,7 @@ void dec_ctx_build_sets(VM& vm, DecCtx* c) {
 
 void dec_ctx_default_traps(VM& vm, DecCtx* c) {
   static const int kDef[3] = {DEC_S_INVALID, DEC_S_DIVBYZERO, DEC_S_OVERFLOW};
-  for (int i = 0; i < 3; i++) {
+  for (int i = 0; i < 3; i++) {  // nokeep: 至多 3 轮，每轮只调 dict_set
     Value cls = dec_exc_cls(vm, kDef[i]);
     if (cls == VAL_UNDEF || !c->traps) continue;
     PinGuard p(vm, cls);

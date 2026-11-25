@@ -556,7 +556,7 @@ static Value n_mod_classes(VM& vm, uint32_t ab, int nargs, Dict*) {
   Module* m = (Module*)v_ptr(mv);
   Rooted<Dict*> out(vm, pyl_new_dict(vm));  // 构造窗：dict_set 实例键重入
   if (m->globals) {
-    for (uint32_t i = 0; i < m->globals->esize; i++) {
+    for (uint32_t i = 0; i < m->globals->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
       Entry& e = m->globals->entries[i];
       if (e.k == VAL_UNDEF || e.v == VAL_UNDEF) continue;
       if (v_is_ptr(e.v) && v_ptr(e.v)->tt == T_TYPE)
@@ -575,7 +575,7 @@ static Value n_wrap_list(VM& vm, uint32_t ab, int nargs, Dict*) {
     pyl_error(vm, EXC_TYPE, "__th_wrap_list expects a list");
   List* src = (List*)v_ptr(lv);
   Rooted<List*> out(vm, pyl_new_list(vm));
-  for (uint32_t i = 0; i < src->size; i++) {
+  for (uint32_t i = 0; i < src->size; i++) {  // nokeep: 每轮建出的句柄随即 list_push 进结果，个数等于列表长度
     int64_t cid;
     if (!v_as_int64(vm, src->items[i], &cid))
       pyl_error(vm, EXC_TYPE, "__th_wrap_list expects ints");

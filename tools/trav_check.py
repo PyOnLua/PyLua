@@ -17,18 +17,20 @@ gc_trav_* 函数覆盖**。本脚本在源码层做 grep 级 diff：
   4. 未覆盖且不在白名单 → 报告并以退出码 1 失败（可挂 CI）。
 
 【R5-R8】防再发扩展（2026-11-23 计划 L4，悬垂审计修复轮 1211c4b 的静态执法）
-  R5 构造窗：pyl_new_{list,dict,set,bytearray} 赋值局部，活跃窗（定义→末次提及）
-     内存在重入调用（可跑用户 __hash__/__eq__/__str__/__next__ 的入口，见
-     REENTRY_CALLS）而首个重入行之前无 var 级保护事件（gc_pin 提及该 var /
-     Rooted/PinGuard/IterGuard 构造 / gc_pin_frame 水位 / 写入栈槽/寄存器/
-     已根对象字段 / 首个重入行自身即挂入容器值位）→ 报。字段写定义形态
-     （`X->f = pyl_new_dict`）天然通过。豁免：行内 `// nopin: 理由` 或
-     FUNC_WHITELIST（freeze 窗等，须写理由）。
-     R5b（已退役，2026-11-24 移除 emergency GC）：原判"再次构造分配"为危险行
-     （gc_alloc 分配失败→gc_full→重试曾是 GC 点）。现不变式"GC 只在安全点发生"，
-     分配点不再是 GC 点，ctor_lines 置空、危险行只认重入调用。存量分配窗 pin
-     保留为安全冗余，清理另开一轮。
-  R6 迭代器：pyl_getiter 结果局部同上（var 级保护；IterGuard 构造行天然通过）。
+  R5 _tmp 构造窗：2026-11-25 保活表轮起，同名构造函数（pyl_new_list 等）与 gc_alloc
+     创建即入保活表，跨重入自动保活——R5 只查**不入表**的产物：pyl_new_*_tmp 与
+     gc_alloc_tmp 赋值局部（含强转形态），活跃窗（定义→末次提及）内存在重入调用（可跑
+     用户 __hash__/__eq__/__str__/__next__ 的入口，见 REENTRY_CALLS）而首个重入行之前
+     无 var 级保护事件（gc_pin 提及该 var / Rooted/PinGuard/IterGuard 构造 /
+     gc_pin_frame 水位 / 写入栈槽/寄存器/已根对象字段 / 首个重入行自身即挂入容器值位）
+     → 报。字段写定义形态（`X->f = pyl_new_dict_tmp`）天然通过。豁免：行内
+     `// nopin: 理由` 或 FUNC_WHITELIST（freeze 窗等，须写理由）。
+     历史：R5 原查全部 pyl_new_{list,dict,set,bytearray}；R5b（2026-11-24 移除
+     emergency GC）原判"再次构造分配"为危险行，现不变式"GC 只在安全点发生"，分配点
+     不再是 GC 点，危险行只认重入调用。
+  R6 迭代器（2026-11-25 退役）：原查 pyl_getiter 结果局部无根。现 pyl_getiter 建出的
+     迭代器经 gc_alloc 入保活表、用户 __iter__ 的返回值经 pyl_call 收养——自动保活，
+     规则无对象可查。
   R7 StrBuf：声明局部 StrBuf 的函数须有 pyl_sb_register/SbGuard（codec.cpp 文件
      级白名单=手工 free_buf 纪律；行内 `// nosb: 理由` 豁免；StrBuf 成员函数签名
      引用不算局部声明）。
@@ -36,22 +38,28 @@ gc_trav_* 函数覆盖**。本脚本在源码层做 grep 级 diff：
      （注释行除外）→ 报（B 轨 dst 重载纪律执法）。
 
 【R9-R11（2026-11-24 GC 中止定谳轮，用户裁定实施）——本轮实战缺陷的规则化】
-  R9 元组实参窗：pyl_new_tuple(vm, arr, n) 的实参数组/标量含 fresh 无根值（由
-     重入调用直接填充、或引用"定义行含重入调用"的局部变量）而填充与元组创建之间
-     无 pin/Rooted/PinGuard → 报。历史根因族=make_exc（args 元组自身 gc_alloc 失败
-     的 emergency GC 扫走 fresh 消息串——2026-11-24 移除 emergency GC 后纯分配窗
-     不再成立，R9_HAZARD_CALL 收窄为重入调用）。pyl_int 不计入 hazard。豁免：
-     函数体含 `// notupin: 理由`。
+  R9 _tmp 元组实参窗：pyl_new_tuple(vm, arr, n) 的实参数组/标量含**不入表**的 fresh
+     值（由 _tmp 构造 / gc_alloc_tmp 直接填充、或引用"定义行含 _tmp 构造"的局部变量）
+     而填充与元组创建之间无 pin/Rooted/PinGuard → 报。历史根因族=make_exc（args 元组
+     自身 gc_alloc 失败的 emergency GC 扫走 fresh 消息串——2026-11-24 移除 emergency GC
+     后纯分配窗不再成立，R9_HAZARD_CALL 收窄为重入调用）。pyl_int 不计入 hazard。
+     2026-11-25 保活表轮：重入调用的返回值已自动收养入表，危险源只剩 _tmp 产物，
+     R9_HAZARD_CALL 随之改为只认 _tmp 构造。豁免：函数体含 `// notupin: 理由`。
   R10 unpin 后使用：gc_unpin(摘根) 后被钉变量在函数内再出现"解引用（->/[）或
      位于含 GC 点的行" → 报（rsplit 形态）。2026-11-24 起 GC 点=重入调用
-     （REENTRY_CALLS/R9_HAZARD_CALL）或安全点 gc_check；纯分配（list_push 的
+     （REENTRY_CALLS/R10_HAZARD_CALL）或安全点 gc_check；纯分配（list_push 的
      realloc、stack_grow）不再计入。豁免：行内 `// nouse: 理由`；重钉后视为已处置。
-  R11 半建窗（弱形态）：裸 gc_alloc 强转赋值后、下一个可失败分配（gc_alloc/
-     pyl_new_*/pyl_str_*/pyl_realloc_checked/vm.alloc_fn）之前，须有字段清写
-     （X->f = nullptr/0/VAL_NONE，含 X->arr[i] = 0）或 memset(X) 或 pin/Rooted
-     ——否则 emergency traverse/free 读垃圾字段（协程 base_ci 关停崩溃形态）。
+  R11 半建窗（弱形态）：裸 gc_alloc / gc_alloc_tmp 强转赋值后、下一个可失败分配
+     （gc_alloc / gc_alloc_tmp / pyl_new_* / pyl_str_* / pyl_realloc_checked /
+     vm.alloc_fn）之前，须有字段清写（X->f = nullptr/0/VAL_NONE，含 X->arr[i] = 0）或
+     memset(X) 或 pin/Rooted——否则 emergency traverse/free 读垃圾字段（协程 base_ci
+     关停崩溃形态）。与保活表无关（入不入表都要清字段），所以 gc_alloc_tmp 同样受检。
      🔴 已知边界：内联尾部槽（如 Function.upvals[0]）不是命名字段，模块闭包
      历史案**抓不到**（构造点自律清槽）。豁免：定义行 `// noclear: 理由`。
+  R19 循环内重入无释放点（实现在 tools/reentry_map.py 的 check_keep_loops）：
+     native 循环体里有重入调用，却没有 KeepRelease / gc_keep_release( / 行内
+     `// nokeep: 理由` → 报。背景：创建即入表之后，循环每轮产出 / 收养的对象都进
+     保活表，不逐轮放掉的话浮动垃圾从 O(1) 变 O(n)。
 
 启发式为 grep 级窗口判定，取舍=基线零误报优先；
 src/compiler/ 整目录豁免（编译 freeze 窗契约）。
@@ -190,12 +198,13 @@ FUNC_WHITELIST = {
     ("vm_destroy", "runtime.cpp"): "关停路径：gc_free_all 前无用户代码重入",
 }
 
-FRESH_CTOR = re.compile(r"^(?!\s*//).*?(\w+)\s*=\s*(pyl_new_(?:list|dict|set|bytearray|u32str))\s*\(")
-# R5b（2026-11-24 u32str 轮）：gc_alloc 的 emergency 窗同样是 GC 点——fresh 构造物未保护
-# 期间的**再次构造分配**（list.sort 四缓冲先建完再挂根→sorted 随机错序的静态特征）。
-# 边界记档：本轮覆盖容器族 ctor；pyl_new_tuple/pyl_str_new 同类窗存在但波及面大，暂不纳入
-FRESH_CTOR_CALL = re.compile(r"=\s*pyl_new_(?:list|dict|set|bytearray|u32str)\s*\(")
-GETITER_ASSIGN = re.compile(r"^(?!\s*//).*?(\w+)\s*=\s*pyl_getiter\s*\(")
+# 2026-11-25 保活表轮：同名构造函数（pyl_new_list 等）与 gc_alloc 创建即入保活表，跨重入
+# 自动保活——R5 只查不入表的产物：pyl_new_*_tmp 与 gc_alloc_tmp（含 `(T*)gc_alloc_tmp(`
+# 强转形态）。它们只该用在"产物立即写回、其间没有 GC 点"的位置
+FRESH_CTOR = re.compile(r"^(?!\s*//).*?(\w+)\s*=\s*(?:\(\s*[A-Za-z_]\w*\s*\*\s*\)\s*)?"
+                        r"(pyl_new_(?:list|dict|set|bytearray|u32str)_tmp|gc_alloc_tmp)\s*\(")
+# R6 迭代器（2026-11-25 退役）：pyl_getiter 建出的迭代器入保活表、用户 __iter__ 的返回值经
+# pyl_call 收养——自动保活，无需再查（原 GETITER_ASSIGN）
 GUARD_CTOR_LINE = re.compile(r"\b(?:Rooted<|PinGuard|IterGuard|RootScope)\b")
 # 作用域根的取用（RootScope::keep / slot，2026-11-25 去句柄化轮）——R5/R6/R9 认作保护事件
 SCOPE_KEEP_RE = re.compile(r"\.\s*(?:keep|slot)\s*\(")
@@ -203,9 +212,14 @@ CONTROL_KW = re.compile(r"^\s*(?:if|for|while|switch|else|do|namespace|extern|st
 
 # ---- R9-R11（2026-11-24 GC 中止定谳轮）----
 NEWTUPLE_CALL = re.compile(r"\bpyl_new_tuple\s*\(\s*vm\s*,\s*(&?[A-Za-z_]\w*)\s*,")
-# 危险调用=可跑用户代码的入口（2026-11-24 移除 emergency GC 后收窄：纯分配函数
-# pyl_str_new/pyl_new_*/pyl_codec_* 不再是 GC 点，从集合移除）
-R9_HAZARD_CALL = re.compile(
+# 危险源（2026-11-25 保活表轮改为 _tmp 产物）：不入表的 fresh 值只可能来自 _tmp 构造 /
+# gc_alloc_tmp——重入调用（pyl_getiter/pyl_iternext/pyl_call…）的返回值已自动收养入表。
+# （2026-11-24 移除 emergency GC 后曾收窄为重入调用；纯分配函数 pyl_str_new/pyl_new_*
+# 从来不是 GC 点，不在集合里）
+R9_HAZARD_CALL = re.compile(r"\b(?:[A-Za-z_]\w*_tmp|gc_alloc_tmp)\s*\(")
+# R10 的 GC 点口径不变（重入调用）：REENTRY_CALLS 之外再认这几个会跑用户代码的入口。
+# 2026-11-25 之前 R10 直接复用 R9_HAZARD_CALL；R9 改认 _tmp 产物后两者语义不同，拆开
+R10_HAZARD_CALL = re.compile(
     r"\b(pyl_getiter|pyl_iternext|pyl_strvalue|pyl_repr|pyl_call|pyl_codec_decode|"
     r"pyl_codec_encode)\s*\(")
 R9_STOPWORDS = {"vm", "v_ptrv", "pyl_int", "Value", "uint32_t", "true", "false", "VAL_NONE",
@@ -213,9 +227,9 @@ R9_STOPWORDS = {"vm", "v_ptrv", "pyl_int", "Value", "uint32_t", "true", "false",
 R10_PIN_PAIR = re.compile(
     r"\b([A-Za-z_]\w*)\s*=\s*gc_pin\s*\(\s*vm\s*,\s*(?:v_ptrv\s*\(\s*&?\s*)?([A-Za-z_]\w*)")
 R10_UNPIN = re.compile(r"gc_unpin\s*\(\s*vm\s*,\s*([A-Za-z_]\w*)\s*\)")
-R11_CAST_ALLOC = re.compile(r"\b([A-Za-z_]\w*)\s*=\s*\(\s*[A-Za-z_]\w*\s*\*\s*\)\s*gc_alloc\s*\(")
+R11_CAST_ALLOC = re.compile(r"\b([A-Za-z_]\w*)\s*=\s*\(\s*[A-Za-z_]\w*\s*\*\s*\)\s*gc_alloc(?:_tmp)?\s*\(")
 R11_HAZARD = re.compile(
-    r"\b(gc_alloc|pyl_realloc_checked|pyl_str_new|pyl_str_c|pyl_str_fmt|"
+    r"\b(gc_alloc(?:_tmp)?|pyl_realloc_checked|pyl_str_new|pyl_str_c|pyl_str_fmt|"
     r"pyl_new_\w+)\s*\(|\bvm\s*\.\s*alloc_fn\s*\(")
 
 # ---- R12（2026-11-24 规则化续轮：编码规范 §8 指针置空纪律的机制化——规范预留执法位）----
@@ -268,7 +282,7 @@ def fn_name_of(header):
 
 
 def check_construct_window(files_text):
-    """R5+R6：构造窗/迭代器未挂根（窗口级启发式）。
+    """R5：_tmp 构造窗未挂根（窗口级启发式）。R6（迭代器）2026-11-25 退役。
 
     窗口=定义行→var 末次提及行；首个重入行之前须有 var 级保护事件：
     gc_pin 提及 / 写栈槽 / 写寄存器 R(..) / 值位写已根对象字段 / gc_pin_frame
@@ -297,7 +311,8 @@ def check_construct_window(files_text):
             if not haz_lines:
                 continue
             for i, line in enumerate(code):
-                for pat, tag in ((FRESH_CTOR, "R5 构造窗"), (GETITER_ASSIGN, "R6 迭代器")):
+                # R6（pyl_getiter 结果）2026-11-25 退役：迭代器入保活表，自动保活
+                for pat, tag in ((FRESH_CTOR, "R5 _tmp 构造窗"),):
                     m = pat.match(line)
                     if not m:
                         continue
@@ -347,8 +362,8 @@ def check_construct_window(files_text):
                     if re.search(rf"\b(?:dict_set|set_add)\s*\([^;]*,[^;]*,[^;]*\b{ve}\b", re_line) or \
                             re.search(rf"\blist_push\s*\([^;]*,[^;]*\b{ve}\b", re_line):
                         continue  # 首个重入行自身即挂入容器（值/键位入根；容器位不算）
-                    what = m.group(2) if pat is FRESH_CTOR else "pyl_getiter"
-                    tag2 = "R5b 构造分配窗" if is_ctor_hazard else tag
+                    what = m.group(2)
+                    tag2 = tag
                     fails.append(
                         f"[{tag2}] {fname_short} {fn}(): 局部 `{var}`（{what}）活跃窗内"
                         f"{what_h}（函数体 L+{first_re}）前无 var 级保护")
@@ -464,7 +479,7 @@ def check_unpin_use(files_text):
                             break  # 分支边界
                         # GC 点=重入调用或安全点（2026-11-24 移除 emergency GC：
                         # list_push/dict_set 的 realloc、stack_grow 等纯分配不再是 GC 点）
-                        if R9_HAZARD_CALL.search(kln) or \
+                        if R10_HAZARD_CALL.search(kln) or \
                                 any(re.search(rf"\b{c}\s*\(", kln) for c in REENTRY_CALLS) or \
                                 re.search(r"\bgc_check\s*\(", kln):
                             saw_hazard = True
@@ -475,7 +490,7 @@ def check_unpin_use(files_text):
                         if "// nouse:" in raw[k] or "// nouse:" in raw[u]:
                             break  # 豁免注记（使用行或摘根行均可）
                         if saw_hazard and (re.search(rf"\b{ve}\s*(?:->|\[)", kln) or
-                                           R9_HAZARD_CALL.search(kln)):
+                                           R10_HAZARD_CALL.search(kln)):
                             fails.append(
                                 f"[R10 unpin 后使用] {fname_short} {fn}(): `{var}` 在"
                                 f" gc_unpin（函数体 L+{u}）后跨分配点仍于 L+{k} 使用")
@@ -747,8 +762,8 @@ def main():
             src_files.append((str(p), p.read_text(encoding="utf-8", errors="replace")))
     src_files.append((str(PYL_H), PYL_H.read_text(encoding="utf-8", errors="replace")))
 
-    print("\n---- 防再发检查（R5 构造窗/R6 迭代器/R7 StrBuf/R8 OP 裸 base 写"
-          "/R9 元组实参窗/R10 unpin 后使用/R11 半建窗）----")
+    print("\n---- 防再发检查（R5 _tmp 构造窗/R7 StrBuf/R8 OP 裸 base 写"
+          "/R9 _tmp 元组实参窗/R10 unpin 后使用/R11 半建窗）----")
     r5r6 = check_construct_window(src_files)
     r7 = check_strbuf(src_files)
     r8 = check_vm_op_bare_base(src_files)
@@ -771,13 +786,16 @@ def main():
         # 放进作用域」落地后的防再发闸门）。对照用例：tools/r16_r17_controls.py
         r16 = reentry_map.check_raw_pin_allowlist()
         r17 = reentry_map.check_passthrough()
+        # R19 循环内重入无释放点（2026-11-25 保活表轮）：对照用例同在 r16_r17_controls.py
+        r19 = reentry_map.check_keep_loops()
     except Exception as ex:  # 分类器自身异常=门禁失效，按失败处理
         r13 = [f"[R13 notneedpin] 分类器异常：{ex!r}"]
         r14, r15, r16, r17 = [], [], [], []
-    print(f"  R5/R6 命中 {len(r5r6)}；R7 命中 {len(r7)}；R8 命中 {len(r8)}；"
+        r19 = [f"[R19 循环内重入无释放点] 分类器异常：{ex!r}"]
+    print(f"  R5 命中 {len(r5r6)}（R6 已退役）；R7 命中 {len(r7)}；R8 命中 {len(r8)}；"
           f"R9 命中 {len(r9)}；R10 命中 {len(r10)}；R11 命中 {len(r11)}；R12 命中 {len(r12)}；"
           f"R13 命中 {len(r13)}；R14 命中 {len(r14)}{'' if R14_ENABLED else '（未启用）'}；R15 命中 {len(r15)}；"
-          f"R16 命中 {len(r16)}；R17 命中 {len(r17)}；R18 命中 {len(r18)}")
+          f"R16 命中 {len(r16)}；R17 命中 {len(r17)}；R18 命中 {len(r18)}；R19 命中 {len(r19)}")
     fails.extend(r5r6)
     fails.extend(r7)
     fails.extend(r8)
@@ -791,6 +809,7 @@ def main():
     fails.extend(r16)
     fails.extend(r17)
     fails.extend(r18)
+    fails.extend(r19)
 
     if fails:
         print("\n==== 未覆盖（需处置：补保护 / 豁免写理由）====")
@@ -798,7 +817,7 @@ def main():
             print(f"  🔴 {f}")
         print(f"\nFAIL: {len(fails)} 项")
         return 1
-    print("\nPASS: 托管结构体 GC 引用字段全覆盖（白名单外零缺口）+ 防再发八规则零命中")
+    print("\nPASS: 托管结构体 GC 引用字段全覆盖（白名单外零缺口）+ 防再发规则零命中")
     return 0
 
 

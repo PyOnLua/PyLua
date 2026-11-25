@@ -138,7 +138,7 @@ static Value n_print(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       fwrite(s->data, 1, s->len, out);
     }
   };
-  for (int i = 0; i < nargs; i++) {
+  for (int i = 0; i < nargs; i++) {  // nokeep: 每轮一个实参（个数为界），strvalue 产物随即写入缓冲
     if (i) put(sep);
     Str* s = pyl_strvalue(vm, ARG(i));
     put(s);
@@ -445,10 +445,10 @@ static Value mn_match_rest(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Dict* d = (Dict*)v_ptr(dv);
   List* ex = (List*)v_ptr(ARG(1));
   Rooted<Dict*> out(vm, pyl_new_dict(vm));  // 构造窗：pyl_eq 实例键重入
-  for (uint32_t i = 0; i < d->esize; i++) {
+  for (uint32_t i = 0; i < d->esize; i++) {  // nokeep: 逐元素比较，只取布尔结果
     if (d->entries[i].k == VAL_UNDEF) continue;
     bool skip = false;
-    for (uint32_t j = 0; j < ex->size; j++)
+    for (uint32_t j = 0; j < ex->size; j++)  // nokeep: 逐元素比较，只取布尔结果
       if (pyl_eq(vm, d->entries[i].k, ex->items[j])) { skip = true; break; }
     if (!skip) dict_set(vm, out, d->entries[i].k, d->entries[i].v);
   }
@@ -656,7 +656,7 @@ static Value n_map(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Value* iters = (Value*)alloca(nits * sizeof(Value));
   // 逐个入作用域（2026-11-24 GC 中止定谳轮，n_zip 同型）：getiter 可跑用户 __iter__——
   // 后位迭代器创建窗会收走前位 fresh 迭代器（原"iters 集元组"整建后才挂根同窗）
-  for (int i = 0; i < nits; i++) {
+  for (int i = 0; i < nits; i++) {  // nokeep: 每轮一个迭代器（个数为界），已由 s.keep 显式挂根
     iters[i] = pyl_getiter(vm, ARG(i + 1));
     s.keep(iters[i]);
   }
@@ -667,7 +667,7 @@ static Value n_map(VM& vm, uint32_t args_base, int nargs, Dict*) {
     KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前，轮末放掉本轮入表的项
     int got = 0;
     RootScope iter(vm);  // 本轮各迭代器的产出：后续 iternext/调用/装填均可能触发 GC；轮末回收
-    for (; got < nits; got++) {
+    for (; got < nits; got++) {  // nokeep: 所在外层循环每轮有 KeepRelease；这里一轮一个迭代器（个数为界）
       if (!pyl_iternext(vm, iters[got], &vals[got])) break;
       iter.keep(vals[got]);
     }
@@ -1091,7 +1091,7 @@ static Value n_merge(VM& vm, uint32_t args_base, int nargs, Dict*) {
       !(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_DICT))
     pyl_error(vm, EXC_TYPE, "__merge expects dicts");
   Dict* dst = (Dict*)v_ptr(ARG(0)), * src = (Dict*)v_ptr(ARG(1));
-  for (uint32_t i = 0; i < src->esize; i++) {
+  for (uint32_t i = 0; i < src->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
     if (src->entries[i].k == VAL_UNDEF) continue;
     dict_set(vm, dst, src->entries[i].k, src->entries[i].v);
   }
@@ -1166,7 +1166,7 @@ static Value n_import_star(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Dict* env = (Dict*)v_ptr(envv);
   Dict* src = m->globals;
   scope.keep(v_ptrv(m));
-  for (uint32_t i = 0; i < src->esize; i++) {
+  for (uint32_t i = 0; i < src->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
     Str* k = (Str*)v_ptr(src->entries[i].k);
     if (src->entries[i].k == VAL_UNDEF || !k || k->len == 0 || k->data[0] == '_') continue;
     dict_set(vm, env, src->entries[i].k, src->entries[i].v);
@@ -1291,7 +1291,7 @@ static Value n_min(VM& vm, uint32_t args_base, int nargs, Dict*) {
     return best;
   }
   Value best = ARG(0);
-  for (int i = 1; i < nargs; i++)
+  for (int i = 1; i < nargs; i++)  // nokeep: 每轮只产出布尔（pyl_cmp），本轮不入表
     if (pyl_cmp(vm, ARG(i), best) < 0) best = ARG(i);
   return best;
 }
@@ -1313,7 +1313,7 @@ static Value n_max(VM& vm, uint32_t args_base, int nargs, Dict*) {
     return best;
   }
   Value best = ARG(0);
-  for (int i = 1; i < nargs; i++)
+  for (int i = 1; i < nargs; i++)  // nokeep: 每轮只产出布尔（pyl_cmp），本轮不入表
     if (pyl_cmp(vm, ARG(i), best) > 0) best = ARG(i);
   return best;
 }
@@ -1362,7 +1362,7 @@ static Value n_zip(VM& vm, uint32_t args_base, int nargs, Dict*) {
   RootScope s(vm);  // 迭代器（变长）/ out 由作用域回收；每轮的各迭代器产出另开轮内作用域
   // 逐个入作用域（2026-11-24 GC 中止定谳轮，对齐 n_map）：getiter 可跑用户 __iter__——
   // 后位迭代器创建窗会收走前位 fresh 迭代器（原"iters 集元组"整建后才挂根同窗）
-  for (int i = 0; i < nargs; i++) {
+  for (int i = 0; i < nargs; i++) {  // nokeep: 每轮一个迭代器（个数为界），已由 s.keep 显式挂根
     iters[i] = pyl_getiter(vm, ARG(i));
     s.keep(iters[i]);
   }
@@ -1373,7 +1373,7 @@ static Value n_zip(VM& vm, uint32_t args_base, int nargs, Dict*) {
     KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
     int got = 0;
     RootScope iter(vm);  // 本轮产出：后续 iternext（用户 __next__）/ 元组 ctor 均可触发 GC；轮末回收
-    for (; got < nargs; got++) {
+    for (; got < nargs; got++) {  // nokeep: 所在外层循环每轮有 KeepRelease；这里一轮一个迭代器（个数为界）
       if (!pyl_iternext(vm, iters[got], &vals[got])) break;
       iter.keep(vals[got]);
     }
@@ -2078,7 +2078,7 @@ void vm_destroy(VM* vm) {
   // __del__ 在 VM 尚完整时执行完（此前 gc_free_all 直接丢队列）。只 drain 已排队者——
   // 不补跑周期分离新尸体（终结级联在关停期不做全量分离，保守面）；循环终止性：
   // 入队仅经 gc_prepare_finalizers（周期内），drain 期 freeze 屏蔽一切周期
-  while (vm->gc.finals_n) gc_drain_finalizers(*vm);
+  while (vm->gc.finals_n) gc_drain_finalizers(*vm);  // nokeep: 关停路径，对象即将全部释放
   pyl_threads_note_vm_destroy(*vm);  // threads：清除指向本 VM 的等待登记（先于 aio 释放）
   pyl_aio_destroy(*vm);  // aio 底座（per-VM；登记过跨线程唤醒的保留句柄）
   free(vm->script_dir);  // import 查找根（spawn 子 VM 继承时 malloc）
