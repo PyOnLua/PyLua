@@ -2532,12 +2532,24 @@ enter_loop:;
       chk_def(vm, fv);
       uint32_t nargs = (uint32_t)i_b(inst) - 1;
       Dict* kw = nullptr;
-      if (i_c(inst) != 0 && R(i_c(inst) - 1) != VAL_NONE) kw = (Dict*)v_ptr(R(i_c(inst) - 1));
+      if (i_c(inst) != 0 && R(i_c(inst) - 1) != VAL_NONE) {
+        kw = (Dict*)v_ptr(R(i_c(inst) - 1));
+        // kw 字典由 NEWDICT 以 _tmp 建、不进保活表，唯一引用是它的寄存器。下面帧下移会
+        // 盖掉这个寄存器（memmove 清残槽 / stack_raise_top 清窗 / bind_args 写被调帧），
+        // 之后 bind_args 求默认值 thunk 会重入（安全点可回收）——先收进保活表，指令尾
+        // gc_check_tail 截回（2026-11-25，审核报告"致命 5"第二处）。现行编译器不给
+        // OP_CALL / OP_TAILCALL 发 C 位（关键字实参走 CALL_LIST），kw 非空仅手造 .plc 可达
+        gc_keep_push(vm, (GCObject*)kw);
+      }
       Coroutine* co = vm.co;
       // bound 解包（self 方法递归——状态机主流形态；上限 4 跳防病态链）
       for (int gd = 0; gd < 4 && v_is_ptr(fv) && v_ptr(fv)->tt == T_BOUND; gd++) {
         Bound* b = (Bound*)v_ptr(fv);
         stack_grow(vm, co, fi + nargs + 3 + 64);
+        base = co->ci->base;  // 🔴 stack_grow 搬栈（倍增 + 释放旧栈）：裸 base 重取——否则下方
+        // close_upvals_from(base) 与 base_off = base - co->stack 用的是已释放的旧栈指针，
+        // 算出垃圾偏移做越界 memmove（2026-11-25 审核报告坐实并复现：帧落在栈顶余量 < 67 槽处
+        // 的绑定方法尾调用，访问冲突崩溃）
         memmove(co->stack + fi + 2, co->stack + fi + 1, nargs * sizeof(Value));
         co->stack[fi + 1] = b->self;
         co->stack[fi] = b->func;
