@@ -143,7 +143,10 @@ static Value find_active_exc(VM& vm) {  // notneedpin
 // 异常属性挂接（attrs 惰性建；仅异常路径执行，窗口无安全点——同 pyl_make_exc 形态）
 static void exc_link(VM& vm, Value exc, const char* key, Value val) {  // notneedpin
   Instance* in = (Instance*)v_ptr(exc);
-  if (!in->attrs) in->attrs = pyl_new_dict(vm);
+  if (!in->attrs) {
+    in->attrs = pyl_new_dict(vm);
+    gc_barrier(vm, (GCObject*)in, v_ptrv(in->attrs));  // 首建边屏障（同 pyl_setattr B2）：被重复 raise 的老实例
+  }
   // 键是驻留串：走字符串键变体（不跑用户代码）。原"参数位窗口"的 pin 随 emergency
   // 回收移除而失去理由（2026-11-25）——分配点不是 GC 点
   dict_set_str(vm, in->attrs, pyl_str_c(vm, key), val);
@@ -1733,7 +1736,10 @@ static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** ba
             Instance* ein = (Instance*)v_ptr(vm.err);
             uint32_t tl = vm.tb.len;
             vm.tb.putc1(vm, '\0');
-            if (!ein->attrs) ein->attrs = pyl_new_dict(vm);
+            if (!ein->attrs) {
+              ein->attrs = pyl_new_dict(vm);
+              gc_barrier(vm, (GCObject*)ein, v_ptrv(ein->attrs));  // 首建边屏障（同 pyl_setattr B2）
+            }
             // 参数位窗口（2026-11-23）：嵌套构造的先求值产物无根（strtab 非
             // 根）——先建值串并钉住，key 串到 dict_set 入口间零分配
             Value tv = v_ptrv(pyl_str_new(vm, vm.tb.p, tl, false));

@@ -1,0 +1,46 @@
+# 335：惰性建 attrs / dict 的首建边写屏障（审核报告致命 4）
+# 老实例第一次建属性表：新字典必须经写屏障进记忆集，否则下轮 minor 被回收，实例里留下悬垂指针。
+# 注意：str(i) 走整数串缓存不分配，造幼年垃圾要用 str(i) + "x"。
+import gc
+
+def churn(n):          # 每轮约 1.4MB 幼年垃圾 → 若干次 minor
+    for _ in range(n):
+        xs = [str(i) + "x" for i in range(30000)]
+        del xs
+
+class C: pass
+
+# ① vars(老实例)
+c = C()
+gc.collect()           # c → OLD；全量后全部容器重进记忆集
+churn(1)               # 几轮 minor：c 脱离记忆集，成为纯 OLD
+def touch():
+    d = vars(c)        # 惰性建表：新字典挂进老实例
+    del d
+touch()
+churn(1)               # minor：字典只经 c.attrs 可达，必须活着
+def look():
+    d2 = vars(c)
+    print('1:', len(d2))
+    d2['k'] = 1
+look()
+print('2:', c.k)
+
+# ② raise 一个没有属性的老异常实例 / 捕获时挂 __traceback__
+class MyErr(Exception):
+    def __init__(self):
+        pass          # 不设任何属性：attrs 一直是 NULL
+
+e = MyErr()
+gc.collect()
+churn(1)
+try:
+    raise e
+except MyErr as x:
+    pass
+churn(1)
+try:
+    raise e
+except MyErr as x:
+    print('3:', sorted(vars(e).keys()))
+print('4: ok')

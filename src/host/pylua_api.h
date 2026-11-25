@@ -620,7 +620,12 @@ class Engine {
         T* obj = construct_at<T, Args...>(vm, ab, std::index_sequence_for<Args...>{});
         eng->own_obj<T>(obj);
         Instance* in = (Instance*)v_ptr(vm.co->stack[ab]);  // self（__init__ 首参）
-        if (!in->attrs) in->attrs = pyl_new_dict(vm);
+        // 首建边屏障（同 pyl_setattr B2）：self 通常是刚建的新实例（屏障 no-op），但
+        // __init__ 也可被直接调用在老实例上（Cls.__init__(old)）——那时没有屏障，新 dict 下轮 minor 即被回收
+        if (!in->attrs) {
+          in->attrs = pyl_new_dict(vm);
+          gc_barrier(vm, (GCObject*)in, v_ptrv(in->attrs));
+        }
         dict_set_str(vm, in->attrs, pyl_str_c(vm, "__ptr"),
                  pyl_int(vm, (int64_t)(uintptr_t)obj));
         return VAL_NONE;
