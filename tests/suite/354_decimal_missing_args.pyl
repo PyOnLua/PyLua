@@ -1,0 +1,28 @@
+# 致命 30：decimal 的 9 个方法漏检参数个数——缺参即报 TypeError，不再把空操作数交给 libmpdec
+#（修复前：11 个调用全部访问冲突崩溃）。期望输出取自本实现；CPython 对这些调用同样抛 TypeError
+#（Context.ceil / floor 在 CPython 里不存在，是本实现的额外方法）。
+import decimal
+from decimal import Decimal, getcontext
+def try_(tag, fn):
+    try:
+        r = fn()
+        print(tag, 'ok', r)
+    except TypeError as e:
+        print(tag, 'TypeError')
+    except Exception as e:
+        print(tag, type(e).__name__)
+try_('copy_sign', lambda: Decimal(1).copy_sign())
+try_('compare', lambda: Decimal(1).compare())
+try_('compare_total', lambda: Decimal(1).compare_total())
+try_('compare_total_mag', lambda: Decimal(1).compare_total_mag())
+try_('compare_signal', lambda: Decimal(1).compare_signal())
+try_('ctx.divmod', lambda: getcontext().divmod(1))
+try_('ctx.ceil', lambda: getcontext().ceil())
+try_('ctx.floor', lambda: getcontext().floor())
+try_('ctx.to_sci_string', lambda: getcontext().to_sci_string())
+try_('ctx.to_eng_string', lambda: getcontext().to_eng_string())
+try_('ctx.number_class', lambda: getcontext().number_class())
+# 带参照常工作
+print(Decimal(1).copy_sign(Decimal(-5)), getcontext().divmod(Decimal(7), Decimal(2)))
+print(getcontext().to_sci_string(Decimal("123.45")), getcontext().number_class(Decimal("-0")))
+print('done')
