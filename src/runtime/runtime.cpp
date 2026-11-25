@@ -2048,6 +2048,7 @@ void vm_destroy(VM* vm) {
   pyl_zip_destroy(*vm);   // .plz 归档读者缓存+写态（v0.13；落魄写态 finalize）
   // 释放所有 GC 对象（含子结构）——统一走 gc_free_all（v0.11：曾内联第三份
   // free 循环，绕开护栏屏蔽与链头推进纪律）
+  vm->keep_n = 0;  // 保活表项指向的对象即将全部释放——先清表，不让它留悬挂项
   gc_free_all(*vm);
   vm->alloc_fn(vm->alloc_ud, vm->main_co.stack, vm->main_co.stacksize * sizeof(Value), 0);
   // GC 内部数组（2026-11-25 起同走 alloc_fn：自定义分配器覆盖全部 VM 内存，故障注入
@@ -2064,7 +2065,7 @@ void vm_destroy(VM* vm) {
   vm->gc.co_roots = nullptr;
   vm->alloc_fn(vm->alloc_ud, vm->gc.finals, 0, 0);    // v0.12 P4：__del__ 终结队列（VM 销毁不执行终结器）
   vm->gc.finals = nullptr;
-  vm->alloc_fn(vm->alloc_ud, vm->keep, 0, 0);  // 2026-11-25：保活表（入表接入后才有内存）
+  vm->alloc_fn(vm->alloc_ud, vm->keep, 0, 0);  // 2026-11-25：保活表（创建即入表，内存管理 §5.7）
   vm->keep = nullptr;
   if (vm->gc.guard_snap) {  // P2-2（2026-11-22 审计）：护栏快照数组——alloc_fn 族
     vm->alloc_fn(vm->alloc_ud, (void*)vm->gc.guard_snap, 0, 0);

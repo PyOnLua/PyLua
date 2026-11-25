@@ -1340,6 +1340,180 @@ static void test_root_scope() {
   mark("[rscope] done\n");
 }
 
+// ================= 保活表（2026-11-25 自动挂根）专项单测 =================
+// 存量守卫原样保留，所以套件里没有任何地方把保活表当唯一根；只有这里让表真正承重——
+// native 里不钉任何值，靠"创建即入表 + 返回值收养"跨重入存活。Windows 的 free 不投毒：
+// 配 PYLUA_GC_POISON=1 再跑一遍才有判别力（PYLUA_GC_POISON=1 ./build/tests keep_table）。
+static uint32_t kt_count_objects(VM& vm) {
+  uint32_t n = 0;
+  for (GCObject* o = vm.gc.objects; o; o = o->next) n++;
+  return n;
+}
+// ① 无根跨重入：out / 迭代器产出 / 调用返回值都只存在于 C 局部；每轮调一次 storm
+//（脚本里开 gc.stress——每个安全点全量回收）
+static Value kt_win_iter(VM& vm, Value gen, Value storm) {
+  List* out = pyl_new_list(vm);
+  Value it = pyl_getiter(vm, gen);
+  Value v;
+  while (pyl_iternext(vm, it, &v)) {
+    list_push(vm, out, v);
+    Value args[1] = {v};
+    Value r = pyl_call(vm, storm, args, 1);
+    list_push(vm, out, r);
+  }
+  return v_ptrv(out);
+}
+// ② 返回值收养：mk() 交回的新对象别处不存，跨 storm 的重入与全量回收后还要能读
+static Value kt_win_adopt(VM& vm, Value mk, Value storm) {
+  Value r = pyl_call(vm, mk, nullptr, 0);
+  Value sargs[1] = {VAL_NONE};
+  Value s = pyl_call(vm, storm, sargs, 1);
+  (void)s;
+  if (!v_is_ptr(r) || v_ptr(r)->tt != T_INSTANCE) return pyl_int(vm, -1);
+  Instance* in = (Instance*)v_ptr(r);
+  Value n;
+  if (!in->attrs || !dict_get(vm, in->attrs, v_ptrv(pyl_str_c(vm, "n")), &n)) return pyl_int(vm, -2);
+  return n;
+}
+// ③ KeepRelease：作用域内建的 100 个 List 入表；作用域结束表长回到水位，随后的全量回收
+// 把它们收走。本 native 经 pyl_call_kw 的 precall 直接跑（host_calls ≥ 1）——不是纯宿主层，
+// gc_full 不会顺手清表，所以它们被收走只能是因为 KeepRelease 放掉了表项。
+// 返回值三位：百位=作用域内 100 项在表，十位=作用域结束回到水位，个位=全量回收后对象数复原
+static Value kt_win_release(VM& vm, Value a, Value b) {
+  (void)a; (void)b;
+  gc_full(vm);  // 先把此前各段留下的浮动对象收走，再取基线（host_calls ≥ 1：这里不是纯宿主层，表不会被清）
+  uint32_t km = gc_keep_mark(vm);
+  uint32_t n0 = kt_count_objects(vm);
+  int in_scope = 0, back = 0, collected = 0;
+  {
+    KeepRelease kr(vm);
+    for (int i = 0; i < 100; i++) pyl_new_list(vm);
+    in_scope = (vm.keep_n == km + 100);
+  }
+  back = (vm.keep_n == km);
+  gc_full(vm);
+  collected = (kt_count_objects(vm) == n0);
+  return pyl_int(vm, in_scope * 100 + back * 10 + collected);
+}
+// 保活表扩容失败的注入点：从空表起连续建对象，第 65 个触发扩容（起步容量 64）
+static void kt_oom_fn(VM& vm, void* ud) {
+  (void)ud;
+  for (int i = 0; i < 200; i++) pyl_new_list(vm);
+}
+static void test_keep_table() {
+  mark("[ktab] enter\n");
+  // ---- 入表 / _tmp 不入表 / 纯宿主层清表 ----
+  {
+    VM* vm = vm_create();
+    gc_full(*vm);  // 先把引导期的浮动对象收走，再取基线
+    uint32_t n0 = kt_count_objects(*vm), k0 = vm->keep_n;
+    CHECK(k0 == 0);
+    List* a = pyl_new_list(*vm);
+    CHECK(vm->keep_n == k0 + 1);                // 创建即入表
+    List* t = pyl_new_list_tmp(*vm);
+    (void)a; (void)t;
+    CHECK(vm->keep_n == k0 + 1);                // _tmp 不入表
+    List* raw = (List*)gc_alloc_tmp(*vm, T_LIST, sizeof(List));
+    raw->items = nullptr; raw->size = raw->cap = 0;
+    CHECK(vm->keep_n == k0 + 1);                // gc_alloc_tmp 不入表
+    gc_full(*vm);  // 纯宿主层：回收入口先清表——三个无根对象照旧被收走，与接入前一致
+    CHECK(vm->keep_n == 0);
+    CHECK(kt_count_objects(*vm) == n0);
+    vm_destroy(vm);
+  }
+  // ---- 保活表扩容失败：抛预置 MemoryError，表状态不变，重试可成功 ----
+  {
+    FailAlloc fa; fa.fail = 0;
+    VM* vm = vm_create(fa_alloc, &fa);
+    gc_full(*vm);  // 纯宿主层清表：keep_n 归 0（容量在引导期已经分配，不假定具体数值）
+    uint32_t cap0 = vm->keep_cap;
+    CHECK(vm->keep_n == 0 && cap0 >= 64 && cap0 < (1u << 20));
+    for (uint32_t i = 0; i < cap0; i++) pyl_new_list(*vm);  // 把表填满
+    CHECK(vm->keep_cap == cap0 && vm->keep_n == cap0);
+    fa.fail = 1;
+    Value out = VAL_NONE;
+    int rc = pyl_pcall_native(*vm, kt_oom_fn, nullptr, &out);  // 下一次入表要扩容——失败
+    fa.fail = 0;
+    CHECK(rc == 1);
+    CHECK(v_is_ptr(out) && v_ptr(out) == v_ptr(vm->mem_err));  // 预置 MemoryError 单例
+    CHECK(vm->keep_n == cap0 && vm->keep_cap == cap0);         // 留位在对象分配之前：失败后状态不变
+    List* ok = pyl_new_list(*vm);                                // 重试成功（容量翻倍）
+    CHECK(ok != nullptr && vm->keep_cap == cap0 * 2 && vm->keep_n == cap0 + 1);
+    vm_destroy(vm);
+  }
+  // ---- native 调用窗：保活表是唯一的根 ----
+  // 注册进内建表（def_native），在 C 层经 pyl_pcall 直接调用——走的是"宿主直接调 native"这条
+  // 路径（host_calls ≥ 1）：纯宿主层清表不能在 native 调用窗里发生
+  {
+    pylua::Engine eng;
+    VM& evm = eng.raw();
+    eng.def_native("kt_win_iter", [](VM& vm, uint32_t ab, int nargs, Dict*) -> Value {
+      (void)nargs;
+      Value gen = vm.co->stack[ab], storm = vm.co->stack[ab + 1];
+      return kt_win_iter(vm, gen, storm);
+    });
+    eng.def_native("kt_win_adopt", [](VM& vm, uint32_t ab, int nargs, Dict*) -> Value {
+      (void)nargs;
+      Value mk = vm.co->stack[ab], storm = vm.co->stack[ab + 1];
+      return kt_win_adopt(vm, mk, storm);
+    });
+    eng.def_native("kt_win_release", [](VM& vm, uint32_t ab, int nargs, Dict*) -> Value {
+      (void)nargs; (void)ab;
+      return kt_win_release(vm, VAL_NONE, VAL_NONE);
+    });
+    CHECK(eng.run_source("import gc\n"
+                         "class Box:\n"
+                         "    def __init__(self, n):\n"
+                         "        self.n = n\n"
+                         "def mk():\n"
+                         "    return Box(42)\n"
+                         "def gen(n):\n"
+                         "    for i in range(n):\n"
+                         "        yield 'item-%d' % i\n"
+                         "def storm(x):\n"
+                         "    gc.stress_on()\n"
+                         "    acc = 0\n"
+                         "    for i in range(40):\n"
+                         "        acc += len({'a': i, 'b': [i]})\n"
+                         "    gc.stress_off()\n"
+                         "    return x\n") == 0);
+    Value f_iter = VAL_NONE, f_adopt = VAL_NONE, f_rel = VAL_NONE;
+    CHECK(dict_get_str(evm, evm.builtins, pyl_str_c(evm, "kt_win_iter"), &f_iter));
+    CHECK(dict_get_str(evm, evm.builtins, pyl_str_c(evm, "kt_win_adopt"), &f_adopt));
+    CHECK(dict_get_str(evm, evm.builtins, pyl_str_c(evm, "kt_win_release"), &f_rel));
+    Value mk = eng.global("mk"), storm = eng.global("storm");
+    // ② 返回值收养
+    Value aargs[2] = {mk, storm}, a = VAL_NONE;
+    CHECK(pyl_pcall(evm, f_adopt, aargs, 2, &a) == 0);
+    int64_t av = 0;
+    CHECK(v_as_int64(evm, a, &av) && av == 42);
+    // ① 无根跨重入：迭代 300 轮，每轮一次 stress 风暴
+    Value g = eng.call<Value>("gen", pyl_int(evm, 300));
+    Value gargs[2] = {g, storm}, r = VAL_NONE;
+    CHECK(pyl_pcall(evm, f_iter, gargs, 2, &r) == 0);
+    bool ok = v_is_ptr(r) && v_ptr(r)->tt == T_LIST && ((List*)v_ptr(r))->size == 600;
+    if (ok) {
+      List* L = (List*)v_ptr(r);
+      for (uint32_t i = 0; i < 600 && ok; i += 2) {
+        Value x = L->items[i], y = L->items[i + 1];
+        ok = v_is_ptr(x) && v_is_ptr(y) && v_ptr(x)->tt == T_STR && v_ptr(y)->tt == T_STR &&
+             ((Str*)v_ptr(x))->len == ((Str*)v_ptr(y))->len &&
+             memcmp(((Str*)v_ptr(x))->data, ((Str*)v_ptr(y))->data, ((Str*)v_ptr(x))->len) == 0;
+      }
+    }
+    CHECK(ok);
+    // ③ KeepRelease
+    Value rargs[2] = {VAL_NONE, VAL_NONE}, rel = VAL_NONE;
+    CHECK(pyl_pcall(evm, f_rel, rargs, 2, &rel) == 0);
+    int64_t rv = 0;
+    CHECK(v_as_int64(evm, rel, &rv) && rv == 111);
+    // ④ 最外层实例清表：脚本跑完回到宿主层，表里不积累（末语句是 CALL，指令尾已截到 0）
+    CHECK(eng.run_source("total = sum(len(str(i)) for i in range(2000))\n") == 0);
+    CHECK(evm.keep_n == 0);
+  }
+  mark("[ktab] done\n");
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
@@ -1378,6 +1552,7 @@ int main(int argc, char** argv) {
     {"threads_oom", test_threads_oom},
     {"dict_memo_str", test_dict_memo_str},
     {"root_scope", test_root_scope},
+    {"keep_table", test_keep_table},
   };
   for (const Entry& e : T) {
     bool run = argc <= 1;

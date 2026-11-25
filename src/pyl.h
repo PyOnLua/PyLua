@@ -486,6 +486,9 @@ struct StrBuf {
 struct ResumeFrame {
   jmp_buf jb; ResumeFrame* prev; uint32_t native_depth;
   Coroutine* co; Coroutine* caller;   // setjmp 语义要求：跨 longjmp 读取的局部放内存
+  // 保活表层水位（2026-11-25，内存管理 §5.7）：恢复者的 keep_mark / exec_depth，在 setjmp
+  // 之前写入。生成器经 YIELD 的 longjmp 退出 pylV_execute，落点处据此恢复
+  uint32_t keep_mark0, exec_depth0;
 };
 
 struct VM {
@@ -570,14 +573,24 @@ struct VM {
   // 档取快照、实参成根后断言未变——"实参压栈之前不得有任何重入"的运行期证明（静态面
   // = trav_check R18）。只比较相等，初值无关紧要
   uint32_t reentry_seq;
-  // 保活表（2026-11-25，自动挂根方案）：keep[0, keep_n) 计划存放 native 调用窗内自动挂根
-  // 的对象，回收时作根集；keep_mark 是当前调度循环层的入口水位（安全点把表截回它）。
-  // 🔴接入状态：表体已建，入表（gc_alloc）/ 安全点截断（gc_check）/ 根标记（gc_mark_roots）
-  // / 返回值收养（pyl_call_kw / pyl_resume）四处尚未接入——现在没有任何对象进表，
-  // gc_keep_release 与 KeepRelease 是空操作，上方判据与守卫一字不变。放 VM 尾部：GC 嵌于
-  // VM 头部，往里加字段会后移热点字段。数组走 vm.alloc_fn（vm_destroy 释放）
+  // 保活表（2026-11-25 自动挂根）：keep[0, keep_n) 是"创建即入表"的对象，回收时作根集。
+  // 入表＝gc_alloc（gc_alloc_tmp 与 *_tmp 构造函数不入表）；截断＝调度循环的指令尾安全点
+  // gc_check_tail 把表截回 keep_mark；keep_mark 是当前调度循环层的入口水位，由
+  // pyl_call_kw / pyl_resume 在进入 pylV_execute 前后保存、恢复。数组走 vm.alloc_fn
+  //（vm_destroy 释放）。机制与规则见 docs/内存管理.md §5.7
+  // 两层计数界定"纯宿主层"（保活表不为宿主层服务，宿主层行为与接入前一致）：
+  //   exec_depth＝活动中调度循环实例的层数；
+  //   host_calls＝第 0 层经 pyl_call_kw 的 precall 直接跑 native 的调用数（native 函数指针
+  //             只在调度循环之内、或经这一处被调用）。
+  // 两者都是 0 就是纯宿主层：① 新进入的调度循环实例水位取 0——宿主层入表的项由它的第一个
+  // 指令尾清掉（否则宿主"建对象 → 调脚本"的循环会让表无限增长）；② gc_full / gc_minor /
+  // gc_check 入口先把表清空（gc_keep_host_flush）——只建对象不跑脚本的宿主同样不会积累，
+  // C 层直接调 gc_full 的白盒代码看到的回收语义也与接入前相同。
+  // 放 VM 尾部：GC 嵌于 VM 头部，往里加字段会后移热点字段
   GCObject** keep; uint32_t keep_n, keep_cap;
   uint32_t keep_mark;
+  uint32_t exec_depth;
+  uint32_t host_calls;
 };
 
 // ============================================================
@@ -586,9 +599,12 @@ struct VM {
 VM*   vm_create(void* (*alloc_fn)(void*, void*, size_t, size_t) = nullptr, void* alloc_ud = nullptr);
 void  vm_destroy(VM* vm);
 void  vm_bootstrap(VM& vm);                    // 方法表 + 标准库 + prelude（runtime.cpp）
-void* gc_alloc(VM& vm, TypeTag tt, size_t size);
+void* gc_alloc(VM& vm, TypeTag tt, size_t size);        // 创建即入保活表（内存管理 §5.7）
+void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size);    // 不入表：产物立即写回栈 / 容器，其间没有 GC 点
+void  gc_keep_push(VM& vm, GCObject* o);                // 入表（容量不足先留位，失败抛预置 MemoryError）
 void  gc_barrier(VM& vm, GCObject* holder, Value v);      // 容器写入屏障
 void  gc_check(VM& vm);                        // 分配点后触发（压测/分代/步进）
+void  gc_check_tail(VM& vm);                   // 调度循环指令尾专用：先把保活表截到当前层水位，再 gc_check
 void  gc_full(VM& vm);                         // 完整 STW 回收
 void  gc_minor(VM& vm);
 void  gc_free_payload(VM& vm, GCObject* o);    // 释放子结构
@@ -735,10 +751,15 @@ void   dec_ctx_setattr(VM& vm, DecCtx* c, Str* name, Value v);
 Value  dec_ctx_construct(VM& vm, uint32_t args_base, int nargs, Dict* kw);
 Value  dec_round_builtin(VM& vm, Value d, int64_t nd, bool has_nd);  // round(d[,n])——HALF_EVEN
 
+// _tmp 构造函数（2026-11-25）：同名函数创建即入保活表，_tmp 版本不入表。_tmp 只用在
+// "产物立即写回栈槽 / 容器、其间没有 GC 点"的位置（调度循环的指令体与直调 helper）——
+// R5 / R9 只对 _tmp 产物检查构造窗（trav_check）
 List*   pyl_new_list(VM& vm);
+List*   pyl_new_list_tmp(VM& vm);
 void    list_push(VM& vm, List* l, Value v);
 Tuple*  pyl_new_tuple(VM& vm, const Value* items, uint32_t n);
 Dict*   pyl_new_dict(VM& vm);
+Dict*   pyl_new_dict_tmp(VM& vm);
 bool    dict_get(VM& vm, Dict* d, Value k, Value* out);
 int32_t dict_find_index(VM& vm, Dict* d, Value k);  // entries 下标；-1 未命中（v0.6；gen 不变期间有效）
 void    dict_set(VM& vm, Dict* d, Value k, Value v);   // 覆盖或插入（保序）
@@ -754,6 +775,7 @@ int32_t  dict_find_index_str(VM& vm, Dict* d, Str* k);
 Range*  pyl_new_range(VM& vm, int64_t a, int64_t b, int64_t step);
 Slice*  pyl_new_slice(VM& vm, uint8_t flags, int64_t lo, int64_t hi, int64_t st);
 Set*    pyl_new_set(VM& vm, bool frozen);
+Set*    pyl_new_set_tmp(VM& vm, bool frozen);
 bool    set_add(VM& vm, Set* s, Value v);      // 已存在返回 false
 bool    set_has(VM& vm, Set* s, Value v);
 bool    set_has_str(VM& vm, Set* s, Str* k);   // 字符串元素专用变体（同 dict_*_str 契约）
@@ -916,6 +938,7 @@ void pyl_set_fatal_anchor(jmp_buf* b);
 Value pyl_make_exc(VM& vm, ExcKind kind, const char* msg);
 Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored);
 Coroutine* pyl_new_coroutine(VM& vm, Value func, List* args);
+Coroutine* pyl_new_coroutine_tmp(VM& vm, Value func, List* args);
 Value pyl_arith(VM& vm, Op op, Value a, Value b);
 Value pyl_arith_inplace(VM& vm, Op op, Value a, Value b);  // v0.12 #2：k=1 原位（内建容器原位 + __iXxx__ 优先，miss 回落 pyl_arith）
 Value pyl_unary(VM& vm, Op op, Value a);
@@ -1262,15 +1285,15 @@ struct RootScope {
 };
 
 // ============ 保活表释放点（2026-11-25）============
-// 🔴接入状态：保活表的入表 / 安全点截断 / 根标记 / 返回值收养四处尚未接入（见 VM::keep
-// 注释），现在没有任何对象进表——下面的 gc_keep_release 与 KeepRelease 都是空操作。
-// 上方判据与守卫一字不变，不因它们的存在而放宽：fresh 值跨重入照旧要挂根。
-//
-// 设计（接入后成立）：对象分配即进 VM 级的保活表；调度循环在每个安全点把表截回本层入口
-// 水位（keep_mark）——脚本自己的垃圾照常回收，卡在 native 手里、还没写回栈或容器的对象
-// 保活到 native 返回；脚本返回给 native 的值自动入表。这样 native 里新建的对象、迭代取出
-// 的元素、调用返回值跨重入都不必再钉。代价是长循环 native 的浮动垃圾会保活到它返回，
-// 释放点就是给这种循环用的：每轮开头记水位，轮末放掉本轮入表的项。
+// 机制（2026-11-25 接入，字段见 VM::keep 注释）：对象分配即进 VM 级的保活表（gc_alloc）；
+// 调度循环在指令尾安全点把表截回本层入口水位（gc_check_tail / keep_mark）——脚本自己的
+// 垃圾照常回收，卡在 native 手里、还没写回栈或容器的对象保活到 native 返回之后的第一个
+// 指令尾；脚本返回给 native 的值自动入表（pyl_call_kw / pyl_resume 的返回值收养）。所以
+// native 里新建的对象、迭代取出的元素、调用返回值跨重入不必再钉。
+// 存量守卫（Rooted / PinGuard / IterGuard / RootScope）原样保留：它们与保活表并行，重复挂根
+// 是安全冗余。
+// 代价：长循环 native 的浮动垃圾会保活到它返回，释放点就是给这种循环用的——循环体里每轮
+// 一个 KeepRelease，轮末放掉本轮入表的项。
 //
 // 为什么独立成类型、不并进 RootScope 的析构：RootScope 在函数顶层也用，它的析构一旦截表，
 // "辅助函数把新对象返回给 native 调用方"的地方全要调用方显式挂根——等于回到旧纪律，自动
@@ -1301,6 +1324,20 @@ inline void gc_keep_release(VM& vm, uint32_t km) {  // notneedpin
   }
 #endif
   if (vm.keep_n > km) vm.keep_n = km;
+}
+// 指令尾安全点：调度循环 15 处指令体尾部专用（NEWLIST / NEWTUPLE / NEWDICT / NEWSET /
+// CLOSURE、CALL ×5、CALL_LIST、TAILCALL ×3、CONCAT）——先把保活表截到当前层水位，再 gc_check。
+// 🔴只能用在"指令体产物已写回栈槽、循环不再持裸值"的位置：precall 里那两处 gc_check 可能
+// 处在 native 调用窗内（native 经 pyl_call_kw 进来），在那里截断会放掉 native 还在用的根。
+// 调用它的指令体自己的创建一律走 _tmp（产物立即写回，入表只是开销）
+inline void gc_check_tail(VM& vm) {
+  if (vm.keep_n > vm.keep_mark) vm.keep_n = vm.keep_mark;
+  gc_check(vm);
+}
+// 纯宿主层清表（gc_full / gc_minor / gc_check 入口调用，判据见 VM::keep 注释）：没有调度
+// 循环、也没有 native 调用在跑时，表里只可能是宿主层自己建的对象——宿主层不享受保活
+inline void gc_keep_host_flush(VM& vm) {  // notneedpin
+  if (vm.exec_depth == 0 && vm.host_calls == 0) vm.keep_n = 0;
 }
 struct KeepRelease {
   VM& vm; uint32_t km;

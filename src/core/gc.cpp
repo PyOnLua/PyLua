@@ -610,6 +610,10 @@ static void gc_mark_roots(VM& vm, bool minor) {
     gc_mark_value(vm, vm.weak_pending[i]);
   for (uint32_t i = 0; i < vm.gc.finals_n; i++)
     gc_mark_value(vm, vm.gc.finals[i]);
+  // 保活表（2026-11-25 自动挂根）：创建即入表、还没被指令尾截断的对象——与栈槽同等的根。
+  // minor / major 原子阶段重扫 / full 都经本函数，三条回收路径一次覆盖
+  for (uint32_t i = 0; i < vm.keep_n; i++)
+    gc_mark_value(vm, v_ptrv(vm.keep[i]));
 #ifdef PYL_VM_TRACE
   {
     char tb[200];
@@ -1059,6 +1063,7 @@ static void major_step(VM& vm, size_t budget) {
 // 完整 major 周期（一步到位）：stress / gc.collect() 语义
 void gc_full(VM& vm) {
   GC& g = vm.gc;
+  gc_keep_host_flush(vm);         // 纯宿主层：保活表里只可能是宿主层自己建的对象，先清（内存管理 §5.7）
   if (g.freeze) return;
   vm.reentry_seq++;              // 传不钉契约：回收入口即重入点（APICHECK 断言用）
   gc_ensure_del_str(vm);        // B1：终结预扫零分配前提
@@ -1110,6 +1115,7 @@ void gc_full(VM& vm) {
 // 标黑即活；OLD 子图经记忆集（写屏障登记的 OLD→幼年边）保持存活。
 void gc_minor(VM& vm) {
   GC& g = vm.gc;
+  gc_keep_host_flush(vm);                  // 纯宿主层先清保活表（同 gc_full）
   if (g.freeze || g.user_pause) return;  // 冻结/关键区禁用：自动回收不运行
   vm.reentry_seq++;                      // 传不钉契约：回收入口即重入点（APICHECK 断言用）
   // 记忆集登记失败遗留过 OLD→幼年边：分代假设不完整，本轮不做 minor、改全量标记
@@ -1172,6 +1178,7 @@ __attribute__((noinline)) static void gc_oom_recover(VM& vm) {
 
 void gc_check(VM& vm) {
   GC& g = vm.gc;
+  gc_keep_host_flush(vm);                  // 纯宿主层先清保活表（同 gc_full）
   if (g.freeze || g.user_pause) return;  // 冻结/关键区禁用：自动回收不运行（显式 gc_full 不受 user_pause 影响）
   vm.reentry_seq++;                      // 传不钉契约：安全点即重入点（drain 回调可跑脚本）
   if (g.oom_pending) gc_oom_recover(vm);
@@ -1413,11 +1420,24 @@ void gc_debug_validate(VM& vm) {  // notneedpin
       return;
     }
   }
+  // 保活表（2026-11-25）：表里的每一项都必须还活在堆链上。某条回收路径漏标保活表时，被
+  // 收走的对象会留在表里，下一次标记就是释放后使用——在这里拦下并指认
+  for (uint32_t i = 0; i < vm.keep_n; i++) {
+    if (in_list(vm.keep[i])) continue;
+    char kb[160];
+    int tn = snprintf(kb, sizeof(kb),
+        "[gc] VALIDATE FAIL: keep[%u]=%p 已不在堆链上（保活表项悬挂：回收路径漏标？）\n",
+        i, (void*)vm.keep[i]);
+    if (tn > 0) _write(2, kb, (unsigned)tn);
+    break;
+  }
   vm.alloc_fn(vm.alloc_ud, (void*)snap, 0, 0);
 }
 
 // ---------------- 分配 ----------------
-void* gc_alloc(VM& vm, TypeTag tt, size_t size) {  // notneedpin
+// 不入保活表的分配（2026-11-25 自动挂根）：产物立即写回栈槽 / 容器、其间没有 GC 点的位置
+// 用它（调度循环的指令体与直调 helper，各 *_tmp 构造函数）。其余一律走下面的 gc_alloc
+void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size) {  // notneedpin
   // 注意：stress 回收不在此处触发——gc_alloc 处于"对象构造中"的不一致窗口，
   // 回收一律经 gc_check() 在指令安全点执行（Lua luaC_checkGC 同型）。
   gc_ensure_registry();  // ③档：对象必经之路——首次分配前注册表就绪（进程一次，幂等）
@@ -1452,6 +1472,33 @@ void* gc_alloc(VM& vm, TypeTag tt, size_t size) {  // notneedpin
   o->marked = g_white(vm) | AGE_NEW;  // v0.12 P1：新对象幼年 NEW（头插——幼年恒为链头段）
   g.total_bytes += size;
   g.young_bytes += size;
+  return o;
+}
+
+// 保活表留位（内存管理 §5.7）：容量不足则倍增，起步 64。调用点在对象分配之前——留位失败时
+// 对象还不存在，不产生半建对象；失败与分配失败同口径（置 oom_pending、抛预置 MemoryError）
+static void gc_keep_reserve(VM& vm) {  // notneedpin
+  if (vm.keep_n < vm.keep_cap) return;
+  uint32_t ncap = vm.keep_cap ? vm.keep_cap * 2 : 64;
+  GCObject** p = (GCObject**)vm.alloc_fn(vm.alloc_ud, vm.keep,
+                                         (size_t)vm.keep_cap * sizeof(GCObject*),
+                                         (size_t)ncap * sizeof(GCObject*));
+  if (!p) {
+    vm.gc.oom_pending = 1;
+    pyl_throw_oom(vm, (size_t)ncap * sizeof(GCObject*));
+  }
+  vm.keep = p;
+  vm.keep_cap = ncap;
+}
+// 入表（*_tmp 构造函数的原名包装、pyl_call_kw / pyl_resume 的返回值收养也走这里）
+void gc_keep_push(VM& vm, GCObject* o) {  // notneedpin
+  gc_keep_reserve(vm);
+  vm.keep[vm.keep_n++] = o;
+}
+void* gc_alloc(VM& vm, TypeTag tt, size_t size) {  // notneedpin
+  gc_keep_reserve(vm);                      // 先留位（见上）
+  GCObject* o = (GCObject*)gc_alloc_tmp(vm, tt, size);
+  vm.keep[vm.keep_n++] = o;                 // 创建即入保活表
   return o;
 }
 
