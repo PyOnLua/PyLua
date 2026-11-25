@@ -1,0 +1,5 @@
+['enter-a', 'enter-b', ('body', 0), 'exit-b', 'exit-a', 'enter-a', 'enter-b', ('body', 1), 'exit-b', 'exit-a', 'enter-a', 'enter-b', ('body', 2), 'exit-b', 'exit-a']
+3
+('hit', 2, 2)
+3 3 3
+[[2, 4], [6, 8]]

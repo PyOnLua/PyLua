@@ -25,7 +25,7 @@ struct LoopCtx {
 };
 struct FinallyCtx {
   Node* body = nullptr;   // finally 块（内联副本）
-  int with_local = -1;    // with：管理器所在隐藏局部寄存器（exit 调用）
+  int with_local = -1;    // with：管理器所在寄存器（exit 调用；2026-11-25 起是水位临时寄存器，不进 locals）
   bool with_async = false;  // async with：exit 调用 __aexit__ + await（v0.12）
   int loop_depth = 0;     // 压栈时的循环嵌套深度（fs->loops.size()）：break/continue 只内联本循环内的层
 };
@@ -115,7 +115,6 @@ struct Codegen {
   const char* chunkname;
   CGError err;
   int compr_counter = 0;
-  int with_counter = 0;
 
   Codegen(VM& v, NodeArena& ar, const char* name) : vm(v), arena(ar), chunkname(name) {}
 
@@ -2715,11 +2714,13 @@ struct Codegen {
     Node* item = n->kids[idx];
     int mgr = exp(fs, item->a);
     if (err.msg.size()) return;
-    // mgr 存隐藏局部
-    char wname[16];
-    snprintf(wname, sizeof(wname), "@w%d", with_counter++);
-    fs->locals.push_back({fs->intern_c(wname), (uint8_t)fs->locals.size(), false});
-    int wl = (int)fs->locals.size() - 1;
+    // 管理器存水位临时寄存器（2026-11-25，审核报告"高危 19"）。原先压进 locals、取
+    // locals.size()-1——那是语句开始时第一个空闲寄存器，正是外层活临时寄存器的位置：
+    // for 的 it/val、待返回的值（for x in …: with A(), B() 第一轮后 TypeError "'B' object
+    // is not an iterator"；try: return 1+2 finally: with A(): pass 返回的是 A()）。
+    // 不进 locals：下方 depth 取 max(nregs, locals)，body 的临时寄存器从 depth+1 起，落在它
+    // 之上；语句结束后寄存器随水位回收。异常路径 unwind 清 [depth, maxstack)，它在清槽区之外
+    int wl = fs->reg();
     fs->emit(mk_iABC(OP_MOVE, wl, mgr, 0));
     // finally 上下文先压栈再编译 body：break/continue/return 内联 exit(None)
     // （此前压栈晚于 body，体内控制流跳转时链为空 → __exit__ 从不被调用）
