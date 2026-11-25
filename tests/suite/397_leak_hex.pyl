@@ -1,0 +1,51 @@
+# 397_leak_hex — 审核报告高危 38：报错走 longjmp、C++ 析构与释放被跳过造成的泄漏（量化回归）。
+# serialize.loads 的十六进制解码原先先分配 nbytes 的临时块再逐位转换，坏数字抛错即漏一块：
+# 100 次 2MB 的坏输入，私有内存 2MB → 212MB。修复后先校验再直接建对象，没有临时块。
+# 进程私有内存经 Win32 API 读取（Windows 专用口径），期望手工核验冻结。
+import ctypes
+import serialize
+from ctypes import CDLL, Structure, c_size_t, c_ulong, c_void_p
+
+
+class PMC(Structure):
+    _fields_ = [("cb", c_ulong), ("PageFaultCount", c_ulong),
+                ("PeakWorkingSetSize", c_size_t), ("WorkingSetSize", c_size_t),
+                ("QuotaPeakPagedPoolUsage", c_size_t), ("QuotaPagedPoolUsage", c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", c_size_t), ("QuotaNonPagedPoolUsage", c_size_t),
+                ("PagefileUsage", c_size_t), ("PeakPagefileUsage", c_size_t),
+                ("PrivateUsage", c_size_t)]
+
+
+k32 = CDLL("kernel32")
+psapi = CDLL("psapi")
+k32.GetCurrentProcess.restype = c_void_p
+psapi.GetProcessMemoryInfo.restype = c_ulong
+psapi.GetProcessMemoryInfo.argtypes = [c_void_p, c_void_p, c_ulong]
+
+
+def private_mb():
+    pmc = PMC()
+    pmc.cb = ctypes.sizeof(PMC)
+    psapi.GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.addressof(pmc), pmc.cb)
+    return pmc.PrivateUsage // (1024 * 1024)
+
+
+def run():
+    n = 2 * 1024 * 1024
+    bad = 'B%d:%s' % (n, 'zz' * n)
+    good = serialize.dumps(b'\x00\x01\xfe\xff' * 16)
+    m0 = private_mb()
+    errs = 0
+    for i in range(100):
+        try:
+            serialize.loads(bad)
+        except ValueError:
+            errs = errs + 1
+    m1 = private_mb()
+    print('errors:', errs, '| leak under 40MB:', m1 - m0 < 40, m0 < 40)
+    return serialize.loads(good) == b'\x00\x01\xfe\xff' * 16
+
+
+print('roundtrip:', run())
+print(serialize.loads('B2:00ff'), serialize.loads('B0:'), len(serialize.loads(serialize.dumps(bytes(300)))),
+      serialize.loads('B1:41') == b'A', serialize.loads('B3:414243') == b'ABC')

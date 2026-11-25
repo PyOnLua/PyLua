@@ -568,8 +568,26 @@ Proto* pyl_deserialize(VM& vm, const char* path) {
   size_t rd = fread(buf, 1, (size_t)sz, f);
   fclose(f);
   if (rd != (size_t)sz) { free(buf); return nullptr; }
+  // 本地落点（2026-11-26，审核报告高危 38）：pyl_deserialize_buf 内部抛错（OOM）走 longjmp、跳过
+  // 下面的 free——一次漏掉整个文件（上限 64MB）。落点先按 pyl_pcall 同款收口、释放、再重抛
+  jmp_buf jb;
+  jmp_buf* volatile saved = vm.recover;
+  Coroutine* volatile entry_co = vm.co;
+  CallInfo* volatile entry_ci = vm.co->ci;
+  uint32_t volatile entry_top = vm.co->stack_top;
+  uint32_t volatile host_calls0 = vm.host_calls;
+  uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位
+  if (setjmp(jb)) {
+    pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, host_calls0, pause_d0);
+    free(buf);
+    buf = nullptr;  // R12：规范 §8 释放后置空
+    pyl_throw(vm, vm.err);
+  }
+  vm.recover = &jb;
   Proto* p = pyl_deserialize_buf(vm, buf, (size_t)sz, path);
+  vm.recover = saved;
   free(buf);
+  buf = nullptr;  // R12：规范 §8 释放后置空
   return p;
 }
 

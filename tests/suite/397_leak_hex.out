@@ -1,0 +1,3 @@
+errors: 100 | leak under 40MB: True True
+roundtrip: True
+b'\x00\xff' b'' 300 True True
