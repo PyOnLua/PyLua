@@ -1,0 +1,53 @@
+# mem_keep — 流式用法的峰值存活字节：在生成器内部采样 gc.stats()['objects_bytes'] 的最大值。
+# 覆盖 ''.join / sum(len) / max 三种"生成器喂 native"的写法。
+#
+# 数值是各次清扫时的存活估算，有回收时机带来的小幅波动——看量级，不看个位。
+# 基线与新版的量级应当一致；新版若随数据量明显抬高，说明长循环 native 里的 KeepRelease
+# 没有起作用（本轮产出的对象被保活到 native 返回，浮动垃圾从 O(1) 变成 O(n)）。
+import gc
+
+N = 400000
+
+
+def sample(i, box):
+    if i % 20000 == 0:
+        b = gc.stats()["objects_bytes"]
+        if b > box[0]:
+            box[0] = b
+
+
+def join_gen(n, box):
+    for i in range(n):
+        sample(i, box)
+        yield "item-%d-" % i * 2
+
+
+def sum_gen(n, box):
+    for i in range(n):
+        sample(i, box)
+        yield "number is %d and some padding" % i
+
+
+def max_gen(n, box):
+    for i in range(n):
+        sample(i, box)
+        yield "key-%04d" % (i % 1000)
+
+
+def run(name, fn):
+    gc.collect()
+    box = [0]
+    r = fn(N, box)
+    if name == "join":
+        out = len(''.join(r))
+    elif name == "sum":
+        out = sum(len(x) for x in r)
+    else:
+        out = len(max(r))
+    gc.collect()
+    print("%s: peak_objects_bytes=%d out=%d" % (name, box[0], out))
+
+
+run("join", join_gen)
+run("sum", sum_gen)
+run("max", max_gen)
