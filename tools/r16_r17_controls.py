@@ -221,6 +221,59 @@ expect("摘根后跨 iternext 仍解引用（须报）",
 expect("摘根后只跨纯分配（不得报）",
        tc.check_unpin_use([("x/x.cpp", UNPIN.replace("pyl_call(vm, g, nullptr, 0)", "list_push(vm, b, r)"))]), [])
 
+# ---------------- R20：调度循环指令体须截断保活表（2026-11-25 保活表轮，性能比对抓到的回退） ----------------
+# 只靠 17 个安全点截断不够：循环体里没有安全点指令的脚本循环会让保活表线性增长。规则要求每个
+# 指令体有 keep_trim / gc_check_tail，或在"不重入也不分配"的例外清单里。
+print("R20 调度循环指令体须截断保活表")
+STALE = "已不是调度循环的指令"
+
+
+def r20_loop(add_body, move_body="R(1) = R(2); VM_BREAK();", extra="", defs="&&L_MOVE, &&L_ADD, &&L_CALL"):
+    return ("static Value pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {\n"
+            f"  static void* disp[OP_COUNT] = {{ {defs} }};\n"
+            "#define VM_CASE(name) L_##name:\n"
+            "  for (;;) {\n"
+            f"    VM_CASE(MOVE) {move_body}\n"
+            f"    VM_CASE(ADD) {add_body}\n"
+            "    VM_CASE(CALL) { precall(vm, 1, 0, nullptr); gc_check_tail(vm); VM_BREAK(); }\n"
+            f"{extra}"
+            "  }\n"
+            "#undef R\n}\n").split("\n")
+
+
+def r20_real(path_text):
+    """真实问题（指令体缺截断 / 结构对不上）；例外清单的失效提醒单独判。"""
+    return [h for h in tc.check_vm_keep_trim([("x/vm/vm.cpp", "\n".join(path_text))])
+            if STALE not in h]
+
+
+expect("合规循环（不得报；宏定义行里的 name 不是指令）",
+       r20_real(r20_loop("{ f(vm); keep_trim(vm); } VM_BREAK();")), [])
+expect("合规循环：例外清单的失效提醒照发（fail-closed）",
+       sum(STALE in h for h in tc.check_vm_keep_trim([("x/vm/vm.cpp", "\n".join(
+           r20_loop("{ f(vm); keep_trim(vm); } VM_BREAK();")))])), len(tc.R20_ALLOW) - 1)
+expect("指令体缺截断（须报）", len(r20_real(r20_loop("{ f(vm); } VM_BREAK();"))), 1)
+expect("只在注释里提到 keep_trim（须报）",
+       len(r20_real(r20_loop("{ f(vm); } // keep_trim(vm);\n VM_BREAK();"))), 1)
+expect("gc_check_tail 也算截断（不得报）",
+       r20_real(r20_loop("{ gc_check_tail(vm); } VM_BREAK();")), [])
+expect("分发表里有、却没有对应指令体（须报）",
+       any("找不到对应的 VM_CASE" in h for h in r20_real(r20_loop(
+           "{ f(vm); keep_trim(vm); } VM_BREAK();", defs="&&L_MOVE, &&L_ADD, &&L_CALL, &&L_MISSING"))), True)
+expect("新增指令不在例外清单里（须报）",
+       any("`LEN`" in h for h in r20_real(r20_loop(
+           "{ f(vm); keep_trim(vm); } VM_BREAK();", defs="&&L_MOVE, &&L_ADD, &&L_CALL, &&L_LEN",
+           extra="    VM_CASE(LEN) { f(vm); VM_BREAK(); }\n"))), True)
+expect("新增指令进了例外清单（不得报）——清单须与代码同步，由失效提醒兜底",
+       r20_real(r20_loop("{ f(vm); keep_trim(vm); } VM_BREAK();", defs="&&L_MOVE, &&L_ADD, &&L_CALL, &&L_JMP",
+                         extra="    VM_CASE(JMP) pc += 1; VM_BREAK();\n")), [])
+expect("找不到调度循环（须报——fail-closed）",
+       any("找不到调度循环" in h for h in tc.check_vm_keep_trim([("x/vm/vm.cpp", "int x;\n")])), True)
+expect("真实源码零命中（不得报）",
+       [h for h in tc.check_vm_keep_trim(
+           [("src/vm/vm.cpp", (rm.ROOT / "src" / "vm" / "vm.cpp").read_text(encoding="utf-8"))])
+        if STALE not in h], [])
+
 print()
 print("FAIL" if fails else "PASS", f"（{fails} 项不符）")
 sys.exit(1 if fails else 0)

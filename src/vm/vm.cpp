@@ -1967,7 +1967,7 @@ static Value pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
 
   if (setjmp(rec)) {
     pyl_sb_cleanup(vm, &rec);  // P1-2：本层登记的半成品 StrBuf 确定性释放（先于回溯）
-    if (unwind_find(vm, entry_ci, &ci, &base, &proto, &pc)) goto enter_loop;
+    if (unwind_find(vm, entry_ci, &ci, &base, &proto, &pc)) { keep_trim(vm); goto enter_loop; }
     vm.recover = saved_recover;
     vm.err_pending = 1;
     return vm.err;  // 上抛给 pyl_call / pyl_resume
@@ -1976,7 +1976,7 @@ static Value pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
   if (vm.err_pending) {
     // 生成器 throw/close 注入：恢复点即异常点（直接回溯，不经 longjmp——
     // 避免 setjmp 变量快照语义在 O1 下的不确定行为）
-    if (unwind_find(vm, entry_ci, &ci, &base, &proto, &pc)) goto enter_loop;
+    if (unwind_find(vm, entry_ci, &ci, &base, &proto, &pc)) { keep_trim(vm); goto enter_loop; }
     vm.recover = saved_recover;
     return vm.err;
   }
@@ -2036,6 +2036,13 @@ enter_loop:;
 // 点，2026-11-23 收编归零后删除；勿再按旧纪律新增散装 REBASE 位）
 
   for (;;) {
+#ifdef PYLUA_APICHECK
+    if (vm.keep_n != vm.keep_mark) {  // 指令边界不变式（内存管理 §5.7）
+      fprintf(stderr, "[apicheck] instruction boundary: keep_n %u != keep_mark %u\n",
+              vm.keep_n, vm.keep_mark);
+      abort();
+    }
+#endif
     Instruction inst = *pc;
     ci->saved_pc = pc + 1;
     Op op = (Op)(inst & 0x7F);
@@ -2226,6 +2233,7 @@ enter_loop:;
       } else {
         pyl_getattr(vm, obj, name, i_a(inst));  // 慢路径（含异常），不缓存——B 轨 dst 写回
       }
+      keep_trim(vm);  // 指令边界：截断保活表（2026-11-25）
       VM_BREAK();
     }
     VM_CASE(SETFIELD) {
@@ -2255,6 +2263,7 @@ enter_loop:;
           }
         }
         pyl_setattr(vm, obj, name, val);  // 慢路径（property setter / 新键插入）
+        keep_trim(vm);  // 指令边界：截断保活表
         if (in->attrs && in->attrs->esize <= 0xFFFF) {
           int32_t ei = dict_find_index_str(vm, in->attrs, name);
           if (ei >= 0) {
@@ -2270,24 +2279,28 @@ enter_loop:;
         VM_BREAK();
       }
       pyl_setattr(vm, obj, name, val);
+      keep_trim(vm);  // 指令边界：截断保活表
       VM_BREAK();
     }
     VM_CASE(GETTABLE) {
       chk_def(vm, R(i_b(inst)));
       chk_def(vm, R(i_c(inst)));
       pyl_getitem(vm, base[i_b(inst)], base[i_c(inst)], i_a(inst));  // B 轨 dst
+      keep_trim(vm);  // 指令边界：截断保活表（2026-11-25）
       VM_BREAK();
     }
     VM_CASE(SETTABLE) {
       chk_def(vm, R(i_a(inst)));
       chk_def(vm, R(i_b(inst)));
       pyl_setitem(vm, R(i_a(inst)), R(i_b(inst)), R(i_c(inst)));
+      keep_trim(vm);  // 指令边界：截断保活表（2026-11-25）
       VM_BREAK();
     }
     VM_CASE(SELF) {
       chk_def(vm, R(i_b(inst)));
       R(i_a(inst) + 1) = R(i_b(inst));
       pyl_getattr(vm, base[i_b(inst)], (Str*)v_ptr(proto->k[i_c(inst)]), i_a(inst));  // B 轨 dst
+      keep_trim(vm);  // 指令边界：截断保活表（2026-11-25）
       VM_BREAK();
     }
 
@@ -2337,8 +2350,8 @@ enter_loop:;
       gc_check_tail(vm);
       VM_BREAK();
     }
-    VM_CASE(DICT_INSERT) dict_set(vm, (Dict*)v_ptr(R(i_a(inst))), R(i_b(inst)), R(i_c(inst))); VM_BREAK();
-    VM_CASE(SET_INSERT) set_add(vm, (Set*)v_ptr(R(i_a(inst))), R(i_b(inst))); VM_BREAK();
+    VM_CASE(DICT_INSERT) { dict_set(vm, (Dict*)v_ptr(R(i_a(inst))), R(i_b(inst)), R(i_c(inst))); keep_trim(vm); } VM_BREAK();
+    VM_CASE(SET_INSERT) { set_add(vm, (Set*)v_ptr(R(i_a(inst))), R(i_b(inst))); keep_trim(vm); } VM_BREAK();
     VM_CASE(SETDEF) {
       Function* fn = (Function*)v_ptr(R(i_a(inst)));
       fn->defaults = (List*)v_ptr(R(i_b(inst)));
@@ -2388,6 +2401,7 @@ enter_loop:;
           if (!(fn->p->flags & PF_GENERATOR)) {
             if (push_pyframe(vm, fi, fn, nargs, nullptr) == PRE_PY_FRAME) {
               ci = vm.co->ci; base = ci->base; proto = ci->proto; pc = proto->code;
+              keep_trim(vm);  // 指令边界（进入被调帧）
               continue;
             }
             gc_check_tail(vm);
@@ -2413,6 +2427,7 @@ enter_loop:;
               vm.co->stack[fi] = b->func;
               if (push_pyframe(vm, fi, (Function*)f2, nargs + 1, nullptr) == PRE_PY_FRAME) {
                 ci = vm.co->ci; base = ci->base; proto = ci->proto; pc = proto->code;
+                keep_trim(vm);  // 指令边界（进入被调帧）
                 continue;
               }
               gc_check_tail(vm);
@@ -2463,6 +2478,7 @@ enter_loop:;
         base = ci->base;
         proto = ci->proto;
         pc = proto->code;
+        keep_trim(vm);  // 指令边界（进入被调帧）
         continue;
       }
       ic->key1 = ic_key1; ic->key2 = ic_key2; ic->kind = 4; ic->valid = ic_valid;
@@ -2493,6 +2509,7 @@ enter_loop:;
         base = ci->base;
         proto = ci->proto;
         pc = proto->code;
+        keep_trim(vm);  // 指令边界（进入被调帧）
         continue;
       }
       gc_check_tail(vm);
@@ -2630,58 +2647,84 @@ enter_loop:;
 
     VM_CASE(ADD) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
       if (i_k(inst)) pyl_arith_inplace(vm, OP_ADD, base[i_b(inst)], base[i_c(inst)], _a);
-      else            pyl_arith(vm, OP_ADD, base[i_b(inst)], base[i_c(inst)], _a); } VM_BREAK();
+      else            pyl_arith(vm, OP_ADD, base[i_b(inst)], base[i_c(inst)], _a);
+      keep_trim(vm);  // 指令边界：截断保活表（2026-11-25）
+      } VM_BREAK();
     VM_CASE(SUB) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
       if (i_k(inst)) pyl_arith_inplace(vm, OP_SUB, base[i_b(inst)], base[i_c(inst)], _a);
-      else            pyl_arith(vm, OP_SUB, base[i_b(inst)], base[i_c(inst)], _a); } VM_BREAK();
+      else            pyl_arith(vm, OP_SUB, base[i_b(inst)], base[i_c(inst)], _a);
+      keep_trim(vm);  // 指令边界：截断保活表（2026-11-25）
+      } VM_BREAK();
     VM_CASE(MUL) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
       if (i_k(inst)) pyl_arith_inplace(vm, OP_MUL, base[i_b(inst)], base[i_c(inst)], _a);
-      else            pyl_arith(vm, OP_MUL, base[i_b(inst)], base[i_c(inst)], _a); } VM_BREAK();
+      else            pyl_arith(vm, OP_MUL, base[i_b(inst)], base[i_c(inst)], _a);
+      keep_trim(vm);  // 指令边界：截断保活表（2026-11-25）
+      } VM_BREAK();
     VM_CASE(DIV) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
       if (i_k(inst)) pyl_arith_inplace(vm, OP_DIV, base[i_b(inst)], base[i_c(inst)], _a);
-      else            pyl_arith(vm, OP_DIV, base[i_b(inst)], base[i_c(inst)], _a); } VM_BREAK();
+      else            pyl_arith(vm, OP_DIV, base[i_b(inst)], base[i_c(inst)], _a);
+      keep_trim(vm);  // 指令边界：截断保活表（2026-11-25）
+      } VM_BREAK();
     VM_CASE(IDIV) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
       if (i_k(inst)) pyl_arith_inplace(vm, OP_IDIV, base[i_b(inst)], base[i_c(inst)], _a);
-      else            pyl_arith(vm, OP_IDIV, base[i_b(inst)], base[i_c(inst)], _a); } VM_BREAK();
+      else            pyl_arith(vm, OP_IDIV, base[i_b(inst)], base[i_c(inst)], _a);
+      keep_trim(vm);  // 指令边界：截断保活表（2026-11-25）
+      } VM_BREAK();
     VM_CASE(MOD) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
       if (i_k(inst)) pyl_arith_inplace(vm, OP_MOD, base[i_b(inst)], base[i_c(inst)], _a);
-      else            pyl_arith(vm, OP_MOD, base[i_b(inst)], base[i_c(inst)], _a); } VM_BREAK();
+      else            pyl_arith(vm, OP_MOD, base[i_b(inst)], base[i_c(inst)], _a);
+      keep_trim(vm);  // 指令边界：截断保活表（2026-11-25）
+      } VM_BREAK();
     VM_CASE(POW) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
       if (i_k(inst)) pyl_arith_inplace(vm, OP_POW, base[i_b(inst)], base[i_c(inst)], _a);
-      else            pyl_arith(vm, OP_POW, base[i_b(inst)], base[i_c(inst)], _a); } VM_BREAK();
-    VM_CASE(NEG) { pyl_unary(vm, OP_NEG, base[i_b(inst)], i_a(inst)); } VM_BREAK();  // B 轨 dst
+      else            pyl_arith(vm, OP_POW, base[i_b(inst)], base[i_c(inst)], _a);
+      keep_trim(vm);  // 指令边界：截断保活表（2026-11-25）
+      } VM_BREAK();
+    VM_CASE(NEG) { pyl_unary(vm, OP_NEG, base[i_b(inst)], i_a(inst)); keep_trim(vm); } VM_BREAK();  // B 轨 dst
     VM_CASE(BAND) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
       if (i_k(inst)) pyl_arith_inplace(vm, OP_BAND, base[i_b(inst)], base[i_c(inst)], _a);
-      else            pyl_arith(vm, OP_BAND, base[i_b(inst)], base[i_c(inst)], _a); } VM_BREAK();
+      else            pyl_arith(vm, OP_BAND, base[i_b(inst)], base[i_c(inst)], _a);
+      keep_trim(vm);  // 指令边界：截断保活表（2026-11-25）
+      } VM_BREAK();
     VM_CASE(BOR) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
       if (i_k(inst)) pyl_arith_inplace(vm, OP_BOR, base[i_b(inst)], base[i_c(inst)], _a);
-      else            pyl_arith(vm, OP_BOR, base[i_b(inst)], base[i_c(inst)], _a); } VM_BREAK();
+      else            pyl_arith(vm, OP_BOR, base[i_b(inst)], base[i_c(inst)], _a);
+      keep_trim(vm);  // 指令边界：截断保活表（2026-11-25）
+      } VM_BREAK();
     VM_CASE(BXOR) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
       if (i_k(inst)) pyl_arith_inplace(vm, OP_BXOR, base[i_b(inst)], base[i_c(inst)], _a);
-      else            pyl_arith(vm, OP_BXOR, base[i_b(inst)], base[i_c(inst)], _a); } VM_BREAK();
+      else            pyl_arith(vm, OP_BXOR, base[i_b(inst)], base[i_c(inst)], _a);
+      keep_trim(vm);  // 指令边界：截断保活表（2026-11-25）
+      } VM_BREAK();
     VM_CASE(SHL) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
       if (i_k(inst)) pyl_arith_inplace(vm, OP_SHL, base[i_b(inst)], base[i_c(inst)], _a);
-      else            pyl_arith(vm, OP_SHL, base[i_b(inst)], base[i_c(inst)], _a); } VM_BREAK();
+      else            pyl_arith(vm, OP_SHL, base[i_b(inst)], base[i_c(inst)], _a);
+      keep_trim(vm);  // 指令边界：截断保活表（2026-11-25）
+      } VM_BREAK();
     VM_CASE(SHR) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
       if (i_k(inst)) pyl_arith_inplace(vm, OP_SHR, base[i_b(inst)], base[i_c(inst)], _a);
-      else            pyl_arith(vm, OP_SHR, base[i_b(inst)], base[i_c(inst)], _a); } VM_BREAK();
-    VM_CASE(BNOT) { pyl_unary(vm, OP_BNOT, base[i_b(inst)], i_a(inst)); } VM_BREAK();  // B 轨 dst
-    VM_CASE(NOT) { pyl_truthy(vm, base[i_b(inst)], i_a(inst), true); } VM_BREAK();  // B 轨 dst（invert=true 写反转布尔）
+      else            pyl_arith(vm, OP_SHR, base[i_b(inst)], base[i_c(inst)], _a);
+      keep_trim(vm);  // 指令边界：截断保活表（2026-11-25）
+      } VM_BREAK();
+    VM_CASE(BNOT) { pyl_unary(vm, OP_BNOT, base[i_b(inst)], i_a(inst)); keep_trim(vm); } VM_BREAK();  // B 轨 dst
+    VM_CASE(NOT) { pyl_truthy(vm, base[i_b(inst)], i_a(inst), true); keep_trim(vm); } VM_BREAK();  // B 轨 dst（invert=true 写反转布尔）
     VM_CASE(ISNONE) R(i_a(inst)) = R(i_b(inst)) == VAL_NONE ? VAL_TRUE : VAL_FALSE; VM_BREAK();
     VM_CASE(TRYGETFIELD) {  // ??. 全吞取属性：None/缺失 → None；其他异常照常上抛
       Str* name = (Str*)v_ptr(proto->k[i_c(inst)]);
       Value out;
       uint32_t _a = i_a(inst);
       pyl_trygetattr(vm, base[i_b(inst)], name, &out, _a);  // B 轨 dst（ok?out:None）
+      keep_trim(vm);  // 指令边界：截断保活表（2026-11-25）
       VM_BREAK();
     }
     VM_CASE(TRYGETTABLE) {  // ??. 全吞取下标：缺键/越界/不可下标 → None
       Value out;
       uint32_t _a = i_a(inst);
       pyl_trygetitem(vm, base[i_b(inst)], base[i_c(inst)], &out, _a);  // B 轨 dst
+      keep_trim(vm);  // 指令边界：截断保活表（2026-11-25）
       VM_BREAK();
     }
-    VM_CASE(LEN) { pyl_len(vm, base[i_b(inst)], i_a(inst)); } VM_BREAK();  // B 轨 dst（重载内物化 int）
+    VM_CASE(LEN) { pyl_len(vm, base[i_b(inst)], i_a(inst)); keep_trim(vm); } VM_BREAK();  // B 轨 dst（重载内物化 int）
 
     VM_CASE(CONCAT) {
       StrBuf sb;
@@ -2704,33 +2747,37 @@ enter_loop:;
       chk_def(vm, R(i_b(inst)));
       chk_def(vm, R(i_c(inst)));
       pyl_contains(vm, base[i_b(inst)], base[i_c(inst)], i_a(inst));  // B 轨 dst
+      keep_trim(vm);  // 指令边界：截断保活表（2026-11-25）
       VM_BREAK();
     }
 
     // pyl_cmp 返回 2 = NaN 无序：四个有序比较一律 False（Python 语义；==/!= 走 pyl_eq）
-    VM_CASE(ISEQ) { pyl_eq(vm, base[i_b(inst)], base[i_c(inst)], i_a(inst)); VM_BREAK(); }  // B 轨 dst
-    VM_CASE(ISNE) { pyl_ne(vm, base[i_b(inst)], base[i_c(inst)], i_a(inst)); VM_BREAK(); }  // B 轨 dst
-    VM_CASE(ISLT) { pyl_cmp(vm, base[i_b(inst)], base[i_c(inst)], i_a(inst), 0); VM_BREAK(); }  // B 轨 dst（cmpop=0）
-    VM_CASE(ISLE) { pyl_cmp(vm, base[i_b(inst)], base[i_c(inst)], i_a(inst), 1); VM_BREAK(); }  // B 轨 dst（cmpop=1）
-    VM_CASE(ISGT) { pyl_cmp(vm, base[i_b(inst)], base[i_c(inst)], i_a(inst), 2); VM_BREAK(); }  // B 轨 dst（cmpop=2）
-    VM_CASE(ISGE) { pyl_cmp(vm, base[i_b(inst)], base[i_c(inst)], i_a(inst), 3); VM_BREAK(); }  // B 轨 dst（cmpop=3）
+    VM_CASE(ISEQ) { pyl_eq(vm, base[i_b(inst)], base[i_c(inst)], i_a(inst)); keep_trim(vm); VM_BREAK(); }  // B 轨 dst
+    VM_CASE(ISNE) { pyl_ne(vm, base[i_b(inst)], base[i_c(inst)], i_a(inst)); keep_trim(vm); VM_BREAK(); }  // B 轨 dst
+    VM_CASE(ISLT) { pyl_cmp(vm, base[i_b(inst)], base[i_c(inst)], i_a(inst), 0); keep_trim(vm); VM_BREAK(); }  // B 轨 dst（cmpop=0）
+    VM_CASE(ISLE) { pyl_cmp(vm, base[i_b(inst)], base[i_c(inst)], i_a(inst), 1); keep_trim(vm); VM_BREAK(); }  // B 轨 dst（cmpop=1）
+    VM_CASE(ISGT) { pyl_cmp(vm, base[i_b(inst)], base[i_c(inst)], i_a(inst), 2); keep_trim(vm); VM_BREAK(); }  // B 轨 dst（cmpop=2）
+    VM_CASE(ISGE) { pyl_cmp(vm, base[i_b(inst)], base[i_c(inst)], i_a(inst), 3); keep_trim(vm); VM_BREAK(); }  // B 轨 dst（cmpop=3）
     VM_CASE(ISID) R(i_a(inst)) = R(i_b(inst)) == R(i_c(inst)) ? VAL_TRUE : VAL_FALSE; VM_BREAK();
 
     VM_CASE(JMP) pc += i_sj(inst); continue;
     VM_CASE(JMPF) {  // iAsBx：A=条件寄存器，sBx=偏移
       chk_def(vm, R(i_a(inst)));
       if (!pyl_truthy(vm, R(i_a(inst)))) pc += i_sbx(inst);
+      keep_trim(vm);  // 指令边界：截断保活表
       VM_BREAK();
     }
     VM_CASE(JMPT) {
       chk_def(vm, R(i_a(inst)));
       if (pyl_truthy(vm, R(i_a(inst)))) pc += i_sbx(inst);
+      keep_trim(vm);  // 指令边界：截断保活表
       VM_BREAK();
     }
 
     VM_CASE(GETITER) {
       chk_def(vm, R(i_b(inst)));
       pyl_getiter(vm, base[i_b(inst)], i_a(inst));  // B 轨 dst
+      keep_trim(vm);  // 指令边界：截断保活表（2026-11-25）
       VM_BREAK();
     }
     VM_CASE(FORITER) {  // 编码约定：iABC {A=迭代器, B=取值寄存器}；后随一条 JMP exit
@@ -2742,6 +2789,7 @@ enter_loop:;
       if (pyl_iternext(vm, R(i_a(inst)), &out, _b)) {  // B 轨 dst：命中写 out（shrink 轮实踩位）
         pc += 1;  // 有值：跳过随后的 JMP，进入循环体
       }
+      keep_trim(vm);  // 指令边界：截断保活表（2026-11-25）
       VM_BREAK();  // 耗尽：落入下一条 JMP（exit）
     }
 

@@ -73,5 +73,17 @@ if stress:
     gc.stats()  # 驻留 stats 的键名，第二次调用不再因建串入表
 k = gc.stats()['keep'] if stress else 0
 print(k <= 2, len(joined))
+
+# 循环体里没有安全点指令的脚本循环（2026-11-25 性能比对抓到的回退）：运算符重载、生成器逐个
+# 取值只做赋值——每轮经调用入口收养进保活表的值，必须在指令边界上放掉，表不能随迭代增长。
+# 回退时的实测：5 万次循环后表里 5 万项、10 万项。
+# 这里不能先做一次预热调用——那条 CALL 自己的指令尾就会把表清空，把要测的东西擦掉
+# 实测：修复前 6006 项（修复前 5 万次循环是 5 万项），修复后 5 项；阈值留出余量
+for i in range(3000):
+    acc = acc + one
+tail = None
+for x in gen(3000):
+    tail = x
+print(gc.stats()['keep'] <= 20 if stress else True, tail)
 if stress:
     gc.stress_off()
