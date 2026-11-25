@@ -1,0 +1,59 @@
+# bench_gc_churn — 分配 + 分代回收压力（实例 / 字典 / 元组 / 集合 / 字符串）。
+# 两项：gc-churn（混合，含实例与少量长期存活者）、gc-churn-short（全是短命对象）。
+# 每项跑满 0.2 秒以上、打印 4 位小数、取 5 次最小值（编码规范 §9 的 A/B 基准口径）。
+import time
+
+
+class Node:
+    def __init__(self, v):
+        self.v = v
+        self.d = {"v": v, "l": [v, v + 1]}
+
+
+def churn(n):
+    keep = []
+    acc = 0
+    for i in range(n):
+        nd = Node(i)
+        acc += nd.d["v"] + nd.d["l"][1]
+        t = (i, str(i))
+        acc += t[0] + len(t[1])
+        s = {i, i & 255}
+        acc += len(s)
+        if i % 50 == 0:
+            keep.append(nd)
+        if len(keep) > 200:
+            del keep[:100]
+    return acc + len(keep)
+
+
+def churn_short(n):
+    acc = 0
+    for i in range(n):
+        d = {"a": i, "b": i + 1, "c": i + 2}
+        acc += d["b"]
+        s = {i, i & 1023, i & 4095}
+        acc += len(s)
+        t = (i, str(i), "x" * (i & 15))
+        acc += len(t[1]) + len(t[2])
+    return acc
+
+
+def best(fn, n, reps=5):
+    b = 1e9
+    chk = 0
+    for _ in range(reps):
+        t0 = time.monotonic()
+        chk = fn(n)
+        dt = time.monotonic() - t0
+        if dt < b:
+            b = dt
+    return b, chk
+
+
+churn(20000)
+churn_short(20000)
+b, chk = best(churn, 250000)
+print("gc-churn", chk, "in %.4f s" % b)
+b, chk = best(churn_short, 250000)
+print("gc-churn-short", chk, "in %.4f s" % b)

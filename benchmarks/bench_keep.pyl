@@ -1,0 +1,87 @@
+# bench_keep — 重入型 native：循环里反复回到脚本（key 函数、lambda、生成器、dunder）。
+# 保活表的入表 / 返回值收养 / 指令尾截断，以及长循环里的 KeepRelease，成本都落在这类负载上。
+# 写法避开两处存量缺陷（见 docs/已知问题.md）：
+#   - sorted 单次压在 2000 个元素：m_list_sort 的缓冲 List 晋升后写 key 没有写屏障，
+#     规模一大、key 又分配时，key 会被回收；
+#   - 不往大列表 / 大字典里循环追加对象：记忆集对同一容器重复登记，回收时成倍重扫。
+# 每项跑满 0.2 秒以上、打印 4 位小数、取 5 次最小值。
+import time
+
+
+def sort_key(n):
+    data = list(range(2000))
+    acc = 0
+    for _ in range(n // 2000):
+        acc += len(sorted(data, key=lambda x: (x % 97, str(x))))
+    return acc
+
+
+def map_gen(n):
+    return sum(list(map(lambda x: x * 2 + 1, (i for i in range(n)))))
+
+
+def filter_gen(n):
+    return sum(list(filter(lambda x: x & 1, (i for i in range(n)))))
+
+
+def join_gen(n):
+    return len(''.join(str(i) for i in range(n)))
+
+
+def sum_len(n):
+    return sum(len(str(i)) for i in range(n))
+
+
+def max_gen(n):
+    return len(max(str(i % 1000) for i in range(n)))
+
+
+class V:
+    def __init__(self, x):
+        self.x = x
+
+    def __add__(self, o):
+        return V(self.x + o.x)
+
+
+def add_loop(n):
+    acc = V(0)
+    one = V(1)
+    for i in range(n):
+        acc = acc + one
+    return acc.x
+
+
+def best(fn, n, reps=5):
+    b = 1e9
+    chk = 0
+    for _ in range(reps):
+        t0 = time.monotonic()
+        chk = fn(n)
+        dt = time.monotonic() - t0
+        if dt < b:
+            b = dt
+    return b, chk
+
+
+sort_key(40000)
+map_gen(50000)
+filter_gen(50000)
+join_gen(50000)
+sum_len(50000)
+max_gen(50000)
+add_loop(50000)
+b, chk = best(sort_key, 1200000)
+print("sort-key", chk, "in %.4f s" % b)
+b, chk = best(map_gen, 500000)
+print("map-gen", chk, "in %.4f s" % b)
+b, chk = best(filter_gen, 500000)
+print("filter-gen", chk, "in %.4f s" % b)
+b, chk = best(join_gen, 350000)
+print("join-gen", chk, "in %.4f s" % b)
+b, chk = best(sum_len, 350000)
+print("sum-len", chk, "in %.4f s" % b)
+b, chk = best(max_gen, 500000)
+print("max-gen", chk, "in %.4f s" % b)
+b, chk = best(add_loop, 800000)
+print("add-loop", chk, "in %.4f s" % b)
