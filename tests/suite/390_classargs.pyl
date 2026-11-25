@@ -1,0 +1,24 @@
+# 390_classargs — 审核报告高危 28：__create_class__ 按基类个数在 C 栈上 alloca 三张表
+#（另 c3_merge 的头下标表同理），十几万个基类即栈溢出（此前退出码 0xC00000FD）。
+# 用内部入口 __create_class__ 直接建类：CPython 的 type() 拒绝重复基类（本实现接受，属另一处差异），
+# 所以这一段是 PyOnLua 特有口径，期望手工核验冻结。suite 自仓库根运行。
+
+
+class A:
+    pass
+
+
+C = __create_class__('C', (A,) * 150000, {})
+print(C.__name__, issubclass(C, A), isinstance(C(), A))
+E = __create_class__('E', (), {})
+print(E.__name__, isinstance(E(), object))
+try:
+    __create_class__('X', (1,) * 100000, {})
+    print('no error')
+except TypeError:
+    print('TypeError')
+try:
+    __create_class__('Y', (A, A), {})
+    print('Y ok')
+except TypeError:
+    print('Y TypeError')

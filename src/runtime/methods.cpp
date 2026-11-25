@@ -2011,7 +2011,11 @@ static Value m_ba_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Value src = ARG(1);
   if (v_is_byteslike(src)) {  // 快路径：整段拷贝
     uint32_t n = v_bl_len(src);
-    bytearray_reserve(vm, b, b->size + n);
+    // 需求量按 64 位算（2026-11-26，审核报告高危 28）：b->size + n 两个操作数都是 uint32_t，
+    // 合计 ≥ 4GB 时回绕成小值 → 不扩容就 memcpy 越界。bytearray_reserve 的上限随之生效
+    uint64_t need = (uint64_t)b->size + n;
+    if (need > 0x7FFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "bytearray too large");
+    bytearray_reserve(vm, b, (uint32_t)need);
     if (n) memcpy(b->data + b->size, v_bl_data(src), n);
     b->size += n;
     return VAL_NONE;
