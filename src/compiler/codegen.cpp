@@ -947,6 +947,7 @@ struct Codegen {
         int r = exp(fs, a);
         if (err.msg.size()) return 0;
         int f = fs->reg();
+        fs->nregs = f + 3;  // 写 f+1 / f+2 之前抬高水位（maxstack 依据是峰值）——同下方关键字分支
         fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__extend"))));
         fs->emit(mk_iABC(OP_MOVE, f + 1, lreg, 0));
         fs->emit(mk_iABC(OP_MOVE, f + 2, r, 0));
@@ -961,6 +962,7 @@ struct Codegen {
         int r = exp(fs, a);
         if (err.msg.size()) return 0;
         int f = fs->reg();
+        fs->nregs = f + 3;  // 同上
         fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__merge"))));
         fs->emit(mk_iABC(OP_MOVE, f + 1, kreg, 0));
         fs->emit(mk_iABC(OP_MOVE, f + 2, r, 0));
