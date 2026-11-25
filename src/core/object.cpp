@@ -455,6 +455,21 @@ static void dict_rehash(VM& vm, Dict* d, uint32_t new_ecap) {  // notneedpin
   d->gen++;
 }
 
+// 清空：直接释放条目块与索引表，字段清零。不跑用户代码、不分配（不会失败）。
+// dict.clear() / set.clear() 此前是"按下标遍历、逐个 dict_del"——删到第 10 个就触发压缩 rehash
+//（dead > elive && dead > 8），幸存条目被搬到 [0, elive)，下标继续递增随即越过它们：
+// n=10 余 1、n=19 余 9、n=100 余 49（CPython 全 0）。2026-11-25 核实"致命 10"时代理顺带发现
+void dict_clear(VM& vm, Dict* d) {  // notneedpin
+  if (d->entries) vm.alloc_fn(vm.alloc_ud, d->entries, dict_entries_bytes(d->ecap, d->generic != 0), 0);
+  d->entries = nullptr;  // R12：释放后置空
+  if (d->index) vm.alloc_fn(vm.alloc_ud, d->index, d->icap * sizeof(uint32_t), 0);
+  d->index = nullptr;
+  d->ecap = d->esize = d->elive = d->icap = d->dead = 0;
+  d->generic = 0;
+  d->gen++;      // 结构变化：进行中的迭代器失效
+  d->version++;  // 内容变化：内联缓存失效
+}
+
 // 条目块转成带备注区的布局（既有序量都不是备注键——它们的备注位留 0 不读）。
 // 只在分配成功后才改动 d：失败抛错时字典原样
 static void dict_make_generic(VM& vm, Dict* d) {  // notneedpin

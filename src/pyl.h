@@ -782,6 +782,7 @@ bool    dict_get(VM& vm, Dict* d, Value k, Value* out);
 int32_t dict_find_index(VM& vm, Dict* d, Value k);  // entries 下标；-1 未命中（v0.6；gen 不变期间有效）
 void    dict_set(VM& vm, Dict* d, Value k, Value v);   // 覆盖或插入（保序）
 bool    dict_del(VM& vm, Dict* d, Value k);
+void    dict_clear(VM& vm, Dict* d);  // 清空：释放条目块与索引表（不跑用户代码、不分配）
 Value   dict_or_none(VM& vm, Dict* d, Value k);
 // 字符串键专用变体（2026-11-25）：键恒为 Str*，整函数不跑用户代码——不调 pyl_hash/pyl_eq
 //（条目键只认 str 与 u32str 的文本等价，实例键的 __eq__ 不参与；脚本层 d["x"] 仍走通用

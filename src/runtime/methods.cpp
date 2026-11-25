@@ -1203,11 +1203,9 @@ static Value m_dict_popitem(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value m_dict_clear(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Dict* d = as_dict(vm, MSELF, "clear");
-  for (uint32_t i = 0; i < d->esize; i++) {  // nokeep: 每轮只调 dict_del，本轮不产出对象
-    if (d->entries[i].k == VAL_UNDEF) continue;
-    dict_del(vm, d, d->entries[i].k);
-  }
-  d->gen++;
+  // 直接释放（2026-11-25）：原先按下标遍历逐个 dict_del——删到第 10 个触发压缩 rehash，
+  // 下标越过被搬走的幸存条目，≥10 个元素的字典只删掉一半（见 dict_clear 注释）
+  dict_clear(vm, d);
   return VAL_NONE;
 }
 static Value m_dict_copy(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -1377,11 +1375,7 @@ static Value m_set_clear(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Set* s = as_set(vm, MSELF, "clear");
   set_check_mutable(vm, s, "clear");
-  for (uint32_t i = 0; i < s->items->esize; i++) {  // nokeep: 每轮只调 dict_del，本轮不产出对象
-    if (s->items->entries[i].k == VAL_UNDEF) continue;
-    dict_del(vm, s->items, s->items->entries[i].k);
-  }
-  s->items->gen++;
+  dict_clear(vm, s->items);  // 同 m_dict_clear：原先逐个 dict_del 触发压缩 rehash 后漏删
   return VAL_NONE;
 }
 static Value m_set_copy(VM& vm, uint32_t args_base, int nargs, Dict*) {

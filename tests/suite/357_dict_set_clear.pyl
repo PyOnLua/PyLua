@@ -1,0 +1,41 @@
+# 高危 1：dict.clear() / set.clear() 必须清空（合法 Python，期望输出取自 CPython）
+# 修复前：按下标遍历逐个 dict_del，删到第 10 个触发压缩 rehash，≥10 个元素的容器漏删一半
+for n in (0, 1, 5, 9, 10, 12, 19, 100, 1000):
+    d = dict(zip(range(n), range(n)))
+    d.clear()
+    s = set(range(n))
+    s.clear()
+    print(n, len(d), len(s), d == {}, s == set())
+d = dict(zip(range(50), range(50)))
+d.clear()
+d["a"] = 1
+d[7] = "x"
+print(len(d), d["a"], d[7], "a" in d, 8 in d)
+s = set(range(50))
+s.clear()
+s.add(3)
+s.add("k")
+print(len(s), 3 in s, "k" in s, 4 in s)
+it = iter(d)
+d.clear()
+try:
+    next(it)
+    print("iter: yielded")
+except RuntimeError as e:
+    print("iter: RuntimeError")
+except StopIteration:
+    print("iter: StopIteration")
+class H:
+    def __init__(self, v):
+        self.v = v
+    def __hash__(self):
+        return self.v
+    def __eq__(self, o):
+        return isinstance(o, H) and o.v == self.v
+d2 = {H(i): i for i in range(40)}
+d2.clear()
+print("objs:", len(d2))
+x = [1, 2, 3]
+del x[:]
+print("list:", x)
+print('done')
