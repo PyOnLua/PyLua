@@ -204,16 +204,19 @@ static int tbl_dec2(const MbTable& t, const uint8_t* p, uint32_t n, uint32_t* un
 static bool tbl_enc2(const MbTable& t, uint32_t uni, uint8_t out[2], int* len) {  // notneedpin
   if (uni < 0x80) { out[0] = (uint8_t)uni; *len = 1; return true; }  // ASCII 直通
   if (uni > 0xFFFF) return false;
-  uint32_t lo = 0, hi = t.rev_n - 1;
-  while (lo <= hi) {
-    uint32_t mid = (lo + hi) / 2;
-    if (t.rev_uni[mid] == uni) {
-      uint16_t code = t.rev_code[mid];
-      if (code < 0x100) { out[0] = (uint8_t)code; *len = 1; }
-      else { out[0] = (uint8_t)(code >> 8); out[1] = (uint8_t)code; *len = 2; }
-      return true;
-    }
-    if (t.rev_uni[mid] < uni) lo = mid + 1; else hi = mid - 1;
+  // 半开区间二分（2026-11-25，审核报告"致命 11"）：原先是 lo <= hi 闭区间 + hi = mid - 1——目标
+  // 小于首项时 mid == 0，hi 在 uint32 下回绕成 0xFFFFFFFF，下一轮读 rev_uni[0x7FFFFFFF] 直接段错误
+  //（"\u00a0".encode("gb18030") 必崩：首项是 U+00A4，U+0080..U+00A3 全在它之前）
+  uint32_t lo = 0, hi = t.rev_n;
+  while (lo < hi) {
+    uint32_t mid = lo + (hi - lo) / 2;
+    if (t.rev_uni[mid] < uni) lo = mid + 1; else hi = mid;
+  }
+  if (lo < t.rev_n && t.rev_uni[lo] == uni) {
+    uint16_t code = t.rev_code[lo];
+    if (code < 0x100) { out[0] = (uint8_t)code; *len = 1; }
+    else { out[0] = (uint8_t)(code >> 8); out[1] = (uint8_t)code; *len = 2; }
+    return true;
   }
   return false;
 }
@@ -245,12 +248,13 @@ static bool gbq_dec(uint32_t b4, uint32_t* uni) {  // notneedpin
       return true;
     }
   }
-  uint32_t lo = 0, hi = (uint32_t)(sizeof(CT_GBQ_B4) / sizeof(uint32_t)) - 1;
-  while (lo <= hi) {
-    uint32_t mid = (lo + hi) / 2;
-    if (CT_GBQ_B4[mid] == b4) { *uni = CT_GBQ_UNI[mid]; return true; }
-    if (CT_GBQ_B4[mid] < b4) lo = mid + 1; else hi = mid - 1;
+  const uint32_t nb = (uint32_t)(sizeof(CT_GBQ_B4) / sizeof(uint32_t));
+  uint32_t lo = 0, hi = nb;  // 半开区间（同 tbl_enc2）
+  while (lo < hi) {
+    uint32_t mid = lo + (hi - lo) / 2;
+    if (CT_GBQ_B4[mid] < b4) lo = mid + 1; else hi = mid;
   }
+  if (lo < nb && CT_GBQ_B4[lo] == b4) { *uni = CT_GBQ_UNI[lo]; return true; }
   return false;
 }
 // GB18030 四字节：码点 → b4 整数
@@ -259,12 +263,13 @@ static bool gbq_enc(uint32_t uni, uint32_t* b4) {  // notneedpin
     const ct_lin& r = CT_GBQ_LIN[i];
     if (uni >= r.uni_lo && uni <= r.uni_hi) { *b4 = seq_b4(r.b4_lo + (uni - r.uni_lo)); return true; }
   }
-  uint32_t lo = 0, hi = (uint32_t)(sizeof(CT_GBQ_SUNI) / sizeof(uint32_t)) - 1;
-  while (lo <= hi) {
-    uint32_t mid = (lo + hi) / 2;
-    if (CT_GBQ_SUNI[mid] == uni) { *b4 = CT_GBQ_SB4[mid]; return true; }
-    if (CT_GBQ_SUNI[mid] < uni) lo = mid + 1; else hi = mid - 1;
+  const uint32_t n = (uint32_t)(sizeof(CT_GBQ_SUNI) / sizeof(uint32_t));
+  uint32_t lo = 0, hi = n;  // 半开区间（同 tbl_enc2）
+  while (lo < hi) {
+    uint32_t mid = lo + (hi - lo) / 2;
+    if (CT_GBQ_SUNI[mid] < uni) lo = mid + 1; else hi = mid;
   }
+  if (lo < n && CT_GBQ_SUNI[lo] == uni) { *b4 = CT_GBQ_SB4[lo]; return true; }
   return false;
 }
 
