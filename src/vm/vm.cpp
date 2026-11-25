@@ -1964,6 +1964,16 @@ static void pyl_audit_stack() {
 static void pyl_audit_stack() {}
 #endif
 
+// 属性指令（GETFIELD / SETFIELD / TRYGETFIELD）的常量名：编译器保证下标处是字符串常量
+//（kstr8 另查 8 位下标不回绕），但手造 / 损坏的 .plc 可以放任何值——强转 (Str*) 即类型混淆
+//（2026-11-25，审核报告"致命 19"的 VM 一侧）。取用的四处统一走这里
+static inline Str* kname(VM& vm, Proto* p, uint32_t idx) {  // notneedpin
+  Value kv = p->k[idx];
+  if (!v_is_ptr(kv) || v_ptr(kv)->tt != T_STR)
+    pyl_error(vm, EXC_RUNTIME, "invalid bytecode: attribute name is not a string");
+  return (Str*)v_ptr(kv);
+}
+
 static Value pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
 #ifdef PYLUA_NOTNEEDPIN_AUDIT
   pyl_audit_stack();
@@ -2167,7 +2177,7 @@ enter_loop:;
     VM_CASE(GETFIELD) {
       Value obj = R(i_b(inst));
       chk_def(vm, obj);
-      Str* name = (Str*)v_ptr(proto->k[i_c(inst)]);
+      Str* name = kname(vm, proto, i_c(inst));
       // 指纹：kind1(方法)=类型级（与实例无关）；kind2(值)=实例级（值随实例/时间变化）
       uintptr_t fp_m, fp_v;
       uint32_t ver_type = 0, ver_attrs = 0;
@@ -2255,7 +2265,7 @@ enter_loop:;
     VM_CASE(SETFIELD) {
       Value obj = R(i_b(inst));
       chk_def(vm, obj);
-      Str* name = (Str*)v_ptr(proto->k[i_c(inst)]);
+      Str* name = kname(vm, proto, i_c(inst));
       Value val = R(i_a(inst));
       // v0.6：实例属性写 IC（kind4，与 GETFIELD 同型）——命中直写 entries[下标]
       //（覆写语义：不 bump version/gen；新键/删除 → gen 失效回落慢路径）
@@ -2315,7 +2325,7 @@ enter_loop:;
     VM_CASE(SELF) {
       chk_def(vm, R(i_b(inst)));
       R(i_a(inst) + 1) = R(i_b(inst));
-      pyl_getattr(vm, base[i_b(inst)], (Str*)v_ptr(proto->k[i_c(inst)]), i_a(inst));  // B 轨 dst
+      pyl_getattr(vm, base[i_b(inst)], kname(vm, proto, i_c(inst)), i_a(inst));  // B 轨 dst
       keep_trim(vm);  // 指令边界：截断保活表（2026-11-25）
       VM_BREAK();
     }
@@ -2739,7 +2749,7 @@ enter_loop:;
     VM_CASE(NOT) { pyl_truthy(vm, base[i_b(inst)], i_a(inst), true); keep_trim(vm); } VM_BREAK();  // B 轨 dst（invert=true 写反转布尔）
     VM_CASE(ISNONE) R(i_a(inst)) = R(i_b(inst)) == VAL_NONE ? VAL_TRUE : VAL_FALSE; VM_BREAK();
     VM_CASE(TRYGETFIELD) {  // ??. 全吞取属性：None/缺失 → None；其他异常照常上抛
-      Str* name = (Str*)v_ptr(proto->k[i_c(inst)]);
+      Str* name = kname(vm, proto, i_c(inst));
       Value out;
       uint32_t _a = i_a(inst);
       pyl_trygetattr(vm, base[i_b(inst)], name, &out, _a);  // B 轨 dst（ok?out:None）
