@@ -790,6 +790,7 @@ typedef struct {
   pyl_vm* vm;
   pyl_value callable;   // 位型直存（keepalive：脚本侧 CFUNCTYPE 实例属性持本盒+函数）
   pyl_value wrapper;    // 脚本侧分派器（fn(callable, raw_list) → raw_ret）
+  pyl_value box;        // 本盒自身的值（f_make_closure 建盒后立即写入；回调期间按它钉住）
   uint32_t owner_tid;
   int32_t nfixed_specs;
   int64_t rspec;
@@ -821,9 +822,14 @@ static void ct_clo_zero(const CtClo* c, void* ret) {
 // 蹦床（ffi 绑定形）：原始实参 → raw list → pcall(wrapper, callable, raw) → 按
 // rspec 写回 ret。异常 → stderr + 零返回（CPython 近似）。外来线程 → 只写零 +
 // stderr，绝不触碰 vm/api（裁定放弃多线程）。
+//
+// 外层只做三件事：线程检查 → 回调期间钉住本盒 → 调内层 → 解除（2026-11-26，审核报告
+// 致命 32：脚本在回调里丢掉 CFUNCTYPE 实例的最后一个引用并触发回收时，盒被扫即
+// ffi_closure_free + free(c)——返回后读 c->rspec 是释放后读，还会返回到已释放的蹦床代码）
+static void ct_clo_run(CtClo* c, void* ret, void** args);
+
 static void ct_clo_bind(ffi_cif* cif, void* ret, void** args, void* ud) {
   CtClo* c = (CtClo*)ud;
-  const pyl_ApiV1* api = c->api;
   (void)cif;
   ct_clo_zero(c, ret);
 #ifdef _WIN32
@@ -835,6 +841,14 @@ static void ct_clo_bind(ffi_cif* cif, void* ret, void** args, void* ud) {
 #else
   // POSIX：pthread_self 比对需存 pthread_t；v1 以"插件限本 VM 线程"契约近似（文档明示）
 #endif
+  pyl_vm* vm = c->vm;
+  int hb = c->api->pin(vm, c->box);  // 本盒在回调期间不可回收
+  ct_clo_run(c, ret, args);
+  c->api->unpin(vm, hb);
+}
+
+static void ct_clo_run(CtClo* c, void* ret, void** args) {
+  const pyl_ApiV1* api = c->api;
   pyl_vm* vm = c->vm;
   pyl_value raw = api->new_list(vm);
   int hp = api->pin(vm, raw);
@@ -926,7 +940,9 @@ static void ct_clo_bind(ffi_cif* cif, void* ret, void** args, void* ud) {
         int ok2 = 0;
         uint64_t src = api->as_int_u64(vm, av2, &ok2);
         if (ok2) {
-          memset(ret, 0, 16);
+          // 按结构体实际大小清零：尺寸不是 1/2/4/8 的小结构体经隐藏指针返回，ret 是
+          // 调用方缓冲——原先固定 16 字节，越界写 16 - size 个字节（审核报告致命 32）
+          memset(ret, 0, t->ft.size);
           memcpy(ret, (void*)(uintptr_t)src, t->ft.size);
         }
       }
@@ -1017,6 +1033,7 @@ static pyl_value f_make_closure(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     api->raise(vm, "make_closure: ffi_prep_closure_loc failed");
   }
   pyl_value box = api->new_object(vm, &g_clo_hooks, c);
+  c->box = box;  // 建盒之后、任何回调之前写入（此间无 GC 点可触发回调）
   pyl_value out = api->new_list(vm);
   int hp = api->pin(vm, out);
   api->list_push(vm, out, box);
@@ -1087,8 +1104,10 @@ static int64_t ct_utf8_to_wchar(const char* s, size_t n, wchar_t* out, size_t ca
 // wchar 缓冲 → UTF-8 Str（语言侧字符串恒 UTF-8）。len = 单元数（不含终止符）。
 // 返回 malloc 的 UTF-8 串（*out_n 出参），失败 NULL。
 static char* ct_wchar_to_utf8(const wchar_t* w, int64_t len, size_t* out_n) {
-  // 最坏：每单元 3 字节（代理对合并后 4 字节/2 单元 = 2 字节/单元均值）
-  size_t cap = (size_t)(len * 3 + 1);
+  // 最坏：UTF-16 下每单元 3 字节（代理对合并后 4 字节/2 单元）；UTF-32（POSIX 的
+  // wchar_t 是 4 字节）下每个非 BMP 码点占 1 个单元、写 4 字节——按 4 字节/单元分配
+  //（审核报告致命 32：原先 len*3+1，UTF-32 下每有一个非 BMP 码点溢出 1 字节）
+  size_t cap = (size_t)(len * 4 + 1);
   char* buf = (char*)malloc(cap);
   if (!buf) return NULL;
   size_t o = 0;
