@@ -1,0 +1,46 @@
+# 398_nargs — 审核报告高危 27：原生函数漏检实参个数。合法 Python，期望输出取自 CPython。
+# 方法表 / 模块函数的注册表不带元数，检查全靠函数体——漏检的函数缺参时按 下标读到实参区之外，
+# 把调用方寄存器的残留值当成参数（l.append() 把残留值追加进列表、re.search("ab") 的主串是残留值、
+# f.truncate() 把残留的字符串当成 size……）。CPython 全部 TypeError。
+import io
+import math
+import random
+import re
+import time
+
+
+def t(fn, *args):
+    try:
+        fn(*args)
+        return 'ok'
+    except TypeError:
+        return 'TypeError'
+
+
+l = [1, 2]
+print(t(l.append), t(l.insert, 0), t(l.index), t(l.count), t(l.remove), t(l.extend))
+print(l)
+d = {1: 2}
+print(t(d.update), d)
+s = {1}
+print(t(s.add), t(s.discard), t(s.remove), t(s.issubset), t(s.symmetric_difference_update))
+st = 'abc'
+print(t(st.join), t(st.startswith), t(st.endswith), t(st.find), t(st.count))
+print(t(st.partition), t(st.rpartition), t(st.removeprefix), t(st.zfill))
+print(t(re.search, 'ab'), t(re.search), t(re.match, 'a'), t(re.fullmatch, 'a'), t(re.findall, 'a'),
+      t(re.split, 'a'), t(re.sub, 'a'), t(re.finditer, 'a'))
+p = re.compile('a')
+print(t(p.search), t(p.match), t(p.fullmatch), t(p.findall), t(p.split))
+print(t(math.atan2, 1), t(math.pow, 2), t(random.randint, 1), t(random.uniform, 1),
+      t(random.sample, [1]), t(random.randrange))
+f = io.StringIO('hello world')
+f.truncate()
+print(repr(f.getvalue()))
+f = io.StringIO('hello')
+f.truncate(3)
+print(repr(f.getvalue()), f.write('ab'), repr(f.getvalue()))
+b = bytearray(b'abc')
+print(t(b.append), t(b.extend), t(b.count), b)
+# time.localtime() / gmtime() 无参 = 当前时间（CPython 同；返回值形态与 CPython 不同，只比不抛错）
+print(t(time.localtime), t(time.gmtime), t(time.localtime, 0), t(time.gmtime, 0))
+print(t(re.sub, 'a', 'b'), t(re.split, 'a', 'bab'), t(re.sub, 'a', 'b', 'bab'))

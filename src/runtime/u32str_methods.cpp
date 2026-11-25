@@ -14,6 +14,13 @@ namespace pyl {
 #define MSELF ARG(0)
 #define MARG(n) ARG(n)
 #define MNARG(n) ((nargs - 1) >= (n))
+// 实参个数下限（2026-11-26，审核报告高危 27；同 methods.cpp）
+#define MNEED(k, name)                                                     \
+  do {                                                                     \
+    if ((nargs - 1) < (k))                                                 \
+      pyl_error(vm, EXC_TYPE, "%s() takes at least %d argument%s (%d given)", name, \
+                (int)(k), (k) == 1 ? "" : "s", (nargs - 1) < 0 ? 0 : nargs - 1); \
+  } while (0)
 
 static U32Str* as_u32(VM& vm, Value v, const char* who) {  // notneedpin
   if (!v_is_u32str(v))
@@ -308,6 +315,7 @@ static Value m_u32_splitlines(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(out);
 }
 static Value m_u32_join(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  MNEED(1, "join");
   (void)nargs;
   U32Str* u = as_u32(vm, MSELF, "join");
   IterGuard ig(vm, MARG(1));  // L3：迭代器+元素双根（__str__ 重入/元素转换分配窗）
@@ -373,6 +381,7 @@ static int64_t u32_find_core(const uint32_t* s, int64_t st, int64_t en,  // notn
   return -1;
 }
 static Value m_u32_find(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  MNEED(1, "find");
   U32Str* u = as_u32(vm, MSELF, "find");
   TArg sub(vm, MARG(1), "find");
   int64_t st, en;
@@ -380,6 +389,7 @@ static Value m_u32_find(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return pyl_int(vm, u32_find_core(u->data, st, en, sub.p, sub.n, false));
 }
 static Value m_u32_rfind(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  MNEED(1, "rfind");
   U32Str* u = as_u32(vm, MSELF, "rfind");
   TArg sub(vm, MARG(1), "rfind");
   int64_t st, en;
@@ -397,6 +407,7 @@ static Value m_u32_rindex(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return r;
 }
 static Value m_u32_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  MNEED(1, "count");
   U32Str* u = as_u32(vm, MSELF, "count");
   TArg sub(vm, MARG(1), "count");
   int64_t st, en;
@@ -462,6 +473,7 @@ static bool u32_prefix_match(VM& vm, U32Str* u, Value arg, bool front, int64_t s
   return memcmp(u->data + at, a.p, (size_t)a.n * 4) == 0;
 }
 static Value m_u32_startswith(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  MNEED(1, "startswith");
   U32Str* u = as_u32(vm, MSELF, "startswith");
   Value a = MARG(1);
   int64_t st, en;
@@ -476,6 +488,7 @@ static Value m_u32_startswith(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return u32_prefix_match(vm, u, a, true, st, en) ? VAL_TRUE : VAL_FALSE;
 }
 static Value m_u32_endswith(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  MNEED(1, "endswith");
   U32Str* u = as_u32(vm, MSELF, "endswith");
   Value a = MARG(1);
   int64_t st, en;
@@ -490,6 +503,7 @@ static Value m_u32_endswith(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return u32_prefix_match(vm, u, a, false, st, en) ? VAL_TRUE : VAL_FALSE;
 }
 static Value m_u32_removeprefix(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  MNEED(1, "removeprefix");
   (void)nargs;
   U32Str* u = as_u32(vm, MSELF, "removeprefix");
   TArg p(vm, MARG(1), "removeprefix");
@@ -498,6 +512,7 @@ static Value m_u32_removeprefix(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(u);
 }
 static Value m_u32_removesuffix(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  MNEED(1, "removesuffix");
   (void)nargs;
   U32Str* u = as_u32(vm, MSELF, "removesuffix");
   TArg p(vm, MARG(1), "removesuffix");
@@ -506,6 +521,7 @@ static Value m_u32_removesuffix(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(u);
 }
 static Value u32_partition_impl(VM& vm, uint32_t args_base, int nargs, bool rev) {
+  MNEED(1, "partition");
   (void)nargs;
   const char* who = rev ? "rpartition" : "partition";
   U32Str* u = as_u32(vm, MSELF, who);
@@ -539,6 +555,7 @@ static Value m_u32_rpartition(VM& vm, uint32_t args_base, int nargs, Dict*) {
 // ---- 填充对齐家族（宽度按码点；填充符恰 1 码点；center 左补位 = pad/2 + (pad & width & 1)
 // ——与同轮修正后的 str 同规则）----
 static Value m_u32_zfill(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
+  MNEED(1, "zfill");
   (void)nargs;
   U32Str* u = as_u32(vm, MSELF, "zfill");
   int64_t w;
