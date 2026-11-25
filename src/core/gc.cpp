@@ -576,6 +576,10 @@ static void gc_mark_roots(VM& vm, bool minor) {
     if (vm.prim_types[i]) gc_mark_value(vm, v_ptrv(vm.prim_types[i]));
     if (vm.method_tables[i]) gc_mark_value(vm, v_ptrv(vm.method_tables[i]));
   }
+  // frozenset 的类型对象直接挂根（2026-11-25，审核报告"高危 8"）：它与其它内建类型一样是
+  // VM 级单例，唯一的引用却只有 builtins["frozenset"]——那一键被删（宿主层可以）之后
+  // type(fs) 用的裸指针就悬空。脚本层没有删除通道，所以此前没有暴露
+  if (vm.frozenset_type) gc_mark_value(vm, v_ptrv(vm.frozenset_type));
   for (int i = 0; i < EXC_KIND_COUNT; i++)
     if (vm.exc_types[i]) gc_mark_value(vm, v_ptrv(vm.exc_types[i]));
   // decimal（v0.15）：当前 Context + 脚本注册的信号类（calloc 零值非 VAL_NONE——
