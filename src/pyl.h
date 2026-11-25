@@ -1009,6 +1009,7 @@ Value   pyl_call_string(VM& vm, const char* src, uint32_t len, const char* chunk
 int     pyl_run_source(VM& vm, const char* src, uint32_t len, const char* chunkname);
 int     pyl_run_source_env(VM& vm, const char* src, uint32_t len, const char* chunkname, Dict* env);  // REPL 持久 env
 int     pyl_run_proto(VM& vm, Proto* p, Dict* env);  // 执行已编译 Proto（.plc）
+void    pyl_print_exc(VM& vm, Value exc);  // 宿主 / CLI 层：按顶层未捕获异常的格式打印已捕获的异常（须在保护调用下）
 
 // 编译 API（compiler/）
 Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname, const char* modname);

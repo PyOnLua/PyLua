@@ -1,0 +1,47 @@
+# 396_cli_enc — 审核报告高危 37：命令行 --source-encoding 指定错误编码时的报错。
+# 原先解码抛错时没有恢复点，落到装载期致命锚，出口固定打印"out of memory during initialization"。
+# 修复后按脚本错误原样打印（LookupError / UnicodeDecodeError）、退出码 1；合法编码照常。
+# PyOnLua 特有口径，期望手工核验冻结；suite 自仓库根运行。
+import os
+import subprocess
+import sys
+
+EXE = os.path.abspath(sys.executable)
+D = 'build/_396_cli'
+if not os.path.exists(D):
+    os.mkdir(D)
+CMD = D.replace('/', os.sep)  # 命令串里的路径按平台分隔符（Windows 经 cmd /c 启动）
+
+
+def run(args, name):
+    r = subprocess.run(EXE + ' ' + args + ' ' + CMD + os.sep + name, capture_output=True)
+    err = r.stderr
+    if isinstance(err, bytes):
+        err = err.decode('utf-8', 'replace')
+    out = r.stdout
+    if isinstance(out, bytes):
+        out = out.decode('utf-8', 'replace')
+    lines = [ln for ln in err.replace('\r', '').split('\n') if ln]
+    return r.returncode, out.replace('\r', ''), lines
+
+
+f = open(D + '/t.pyl', 'w')
+f.write('print(1)\n')
+f.close()
+rc, out, lines = run('--source-encoding nope', 't.pyl')
+print(rc, out == '', lines[-1] == 'LookupError: unknown encoding: nope',
+      lines[0].startswith("pylua: cannot decode"), 'out of memory' not in ' '.join(lines))
+
+f = open(D + '/t.pyl', 'wb')
+f.write(b'print("\xff\xfe")\n')
+f.close()
+rc, out, lines = run('--source-encoding ascii', 't.pyl')
+print(rc, lines[-1].startswith("UnicodeDecodeError: 'ascii' codec can't decode"))
+
+f = open(D + '/g.pyl', 'wb')
+f.write(b'print("\xd6\xd0\xce\xc4")\n')
+f.close()
+rc, out, lines = run('--source-encoding gbk', 'g.pyl')
+print(rc, out.split() == ['中文'], lines)
+os.remove(D + '/t.pyl')
+os.remove(D + '/g.pyl')
