@@ -42,6 +42,9 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <sys/select.h>
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0  // BSD / macOS 无此标志：由 sock_create 的 SO_NOSIGPIPE 兜住
+#endif
 #endif
 
 #if defined(_WIN32)
@@ -81,9 +84,11 @@ struct Watcher {
 #endif
 };
 
-struct FdEntry {  // POSIX 就绪型：同 fd 的读写关注合并注册
-  Watcher* rd = nullptr;
-  Watcher* wr = nullptr;
+struct FdEntry {  // POSIX 就绪型：同 fd 的读写关注合并注册；每侧可挂多个 watcher
+                   //（2026-11-26：原先是单槽——同一监听套接字上并发的多个 accept 只有最后登记的
+                   // 会得到分发，其余永远挂着；IOCP 侧无此限制）
+  std::vector<Watcher*> rd;
+  std::vector<Watcher*> wr;
 };
 
 struct AioState {
@@ -206,6 +211,10 @@ int sock_create(AioState& st) {  // notneedpin
   if (s < 0) return -1;
   int fl = fcntl(s, F_GETFL, 0);
   fcntl(s, F_SETFL, fl | O_NONBLOCK);
+#ifdef SO_NOSIGPIPE
+  int nosig = 1;  // BSD / macOS：对端关闭后写不触发 SIGPIPE（Linux 用 MSG_NOSIGNAL）
+  setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+#endif
   return s;
 #endif
 }
@@ -232,42 +241,66 @@ void fd_rearm(AioState& st, int fd) {  // notneedpin
   struct epoll_event ev;
   memset(&ev, 0, sizeof(ev));
   ev.data.fd = fd;
-  if (e.rd) ev.events |= EPOLLIN;
-  if (e.wr) ev.events |= EPOLLOUT;
+  if (!e.rd.empty()) ev.events |= EPOLLIN;
+  if (!e.wr.empty()) ev.events |= EPOLLOUT;
   epoll_ctl(st.pollfd, EPOLL_CTL_DEL, fd, nullptr);
   if (ev.events) epoll_ctl(st.pollfd, EPOLL_CTL_ADD, fd, &ev);
 #elif defined(AIO_BACKEND_KQUEUE)
   if (st.pollfd < 0) return;
   struct kevent changes[2];
   int n = 0;
-  if (e.rd) {
-    EV_SET(&changes[n], fd, EVFILT_READ, EV_ADD, 0, 0, nullptr);
-    n++;
+  if (!e.rd.empty() || !e.wr.empty()) {
+    if (!e.rd.empty()) {
+      EV_SET(&changes[n], fd, EVFILT_READ, EV_ADD, 0, 0, nullptr);
+      n++;
+    }
+    if (!e.wr.empty()) {
+      EV_SET(&changes[n], fd, EVFILT_WRITE, EV_ADD, 0, 0, nullptr);
+      n++;
+    }
+  } else {  // 两侧都不再关注：注销两个过滤器。逐个提交：某过滤器未注册时报错，合在一张
+             // change 表里 kevent 会在此中断、后面的不再处理
+    struct kevent ch;
+    EV_SET(&ch, fd, EVFILT_READ, EV_DELETE, 0, 0, nullptr);
+    kevent(st.pollfd, &ch, 1, nullptr, 0, nullptr);
+    EV_SET(&ch, fd, EVFILT_WRITE, EV_DELETE, 0, 0, nullptr);
+    kevent(st.pollfd, &ch, 1, nullptr, 0, nullptr);
+    return;
   }
-  if (e.wr) {
-    EV_SET(&changes[n], fd, EVFILT_WRITE, EV_ADD, 0, 0, nullptr);
-    n++;
-  }
-  kevent(st.pollfd, changes, e.rd || e.wr ? n : 0, nullptr, 0, nullptr);
+  kevent(st.pollfd, changes, n, nullptr, 0, nullptr);
 #endif
   // SELECT 后备：poll 时从 fds 表重建 fd_set，无需注册
 }
 
 void watch_attach(AioState& st, Watcher* w) {  // notneedpin
   FdEntry& e = st.fds[w->fd];
-  if (w->op == OP_READ || w->op == OP_ACCEPT) e.rd = w;
-  else e.wr = w;  // OP_CONNECT / OP_WRITE
+  if (w->op == OP_READ || w->op == OP_ACCEPT) e.rd.push_back(w);
+  else e.wr.push_back(w);  // OP_CONNECT / OP_WRITE
   fd_rearm(st, w->fd);
+}
+
+static void entry_drop(std::vector<Watcher*>& v, Watcher* w) {  // notneedpin
+  for (size_t i = 0; i < v.size(); i++)
+    if (v[i] == w) {
+      v.erase(v.begin() + (long)i);
+      return;
+    }
 }
 
 void watch_detach(AioState& st, Watcher* w) {  // notneedpin
   auto it = st.fds.find(w->fd);
   if (it == st.fds.end()) return;
   FdEntry& e = it->second;
-  if (e.rd == w) e.rd = nullptr;
-  if (e.wr == w) e.wr = nullptr;
-  if (!e.rd && !e.wr) st.fds.erase(it);
-  else fd_rearm(st, w->fd);
+  entry_drop(e.rd, w);
+  entry_drop(e.wr, w);
+  // 最后一个 watcher 摘除时也必须先从 poller 注销再摘表项（2026-11-26，审核报告高危 13）：
+  // 原先直接 erase，epoll / kqueue 里的注册残留——监听套接字恒可读，aio_poll 从此永不阻塞
+  if (e.rd.empty() && e.wr.empty()) {
+    fd_rearm(st, w->fd);
+    st.fds.erase(w->fd);
+  } else {
+    fd_rearm(st, w->fd);
+  }
 }
 
 // 就绪事件 → 执行一次 syscall 转完成
@@ -297,7 +330,7 @@ void posix_dispatch_ready(AioState& st, Watcher* w) {  // notneedpin
   } else {  // OP_WRITE（sendall 残余推进）
     const char* p = w->buf.data() + w->want;
     size_t left = w->buf.size() - (size_t)w->want;
-    ssize_t n = send(fd, p, left, 0);
+    ssize_t n = send(fd, p, left, MSG_NOSIGNAL);  // 对端已关：要 EPIPE，不要 SIGPIPE 杀进程
     if (n >= 0) {
       w->want += (int)n;
       if ((size_t)w->want == w->buf.size())
@@ -311,13 +344,16 @@ void posix_dispatch_ready(AioState& st, Watcher* w) {  // notneedpin
 #endif  // !_WIN32
 
 // ---------------- Windows IOCP：完成分发 ----------------
+// 返回 true = 本 watcher 已终结（调用方 erase + delete）；false = 已续发、仍在途
 #ifdef AIO_BACKEND_IOCP
-void iocp_dispatch(AioState& st, Watcher* w, BOOL ok, DWORD bytes, int wsa_err) {  // notneedpin
+bool iocp_dispatch(AioState& st, Watcher* w, BOOL ok, DWORD bytes, int wsa_err) {  // notneedpin
   (void)st;
   int fd = w->fd;
   if (!ok && wsa_err == ERROR_OPERATION_ABORTED) {
-    // close 触发：脚本 REG 无此 token（close 已处理）→ 静默丢弃
-    return;
+    // close 触发：脚本 REG 无此 token（close 已处理）→ 静默丢弃。预建的 accept socket 随之关掉
+    //（2026-11-26，审核报告高危 13：原先直接 return，每次取消的 accept 泄漏一个句柄）
+    if (w->op == OP_ACCEPT && w->aux_fd >= 0) closesocket((SOCKET)w->aux_fd);
+    return true;
   }
   switch (w->op) {
     case OP_CONNECT:
@@ -332,10 +368,28 @@ void iocp_dispatch(AioState& st, Watcher* w, BOOL ok, DWORD bytes, int wsa_err) 
       else if (bytes == 0) ev_push(st, w->token, 1, "");
       else ev_push(st, w->token, 0, w->buf.substr(0, bytes));
       break;
-    case OP_WRITE:
-      if (!ok) err_push(st, w->token, "send failed");
-      else ev_push(st, w->token, 0, std::to_string((unsigned long long)bytes));
+    case OP_WRITE: {
+      if (!ok) {
+        err_push(st, w->token, "send failed");
+        break;
+      }
+      // sendall 语义（2026-11-26，审核报告高危 13）：w->want 累计已发；未发完的余量续发，
+      // 完成包到齐才上报总字节数（原先只上报单次 WSASend 的 bytes，不比较、不续发）
+      w->want += (int)bytes;
+      if (w->want >= 0 && (size_t)w->want < w->buf.size()) {
+        WSABUF wb;
+        wb.len = (ULONG)(w->buf.size() - (size_t)w->want);
+        wb.buf = w->buf.data() + w->want;
+        DWORD sent = 0;
+        memset(&w->ov, 0, sizeof(w->ov));  // 重叠结构复用前清零
+        int r = WSASend((SOCKET)fd, &wb, 1, &sent, 0, &w->ov, nullptr);
+        if (r == 0 || WSAGetLastError() == WSA_IO_PENDING) return false;  // 等续发的完成包
+        err_push(st, w->token, "send failed");
+        break;
+      }
+      ev_push(st, w->token, 0, std::to_string((unsigned long long)(w->want > 0 ? w->want : 0)));
       break;
+    }
     case OP_ACCEPT: {
       if (!ok) {
         err_push(st, w->token, "accept failed");
@@ -343,8 +397,15 @@ void iocp_dispatch(AioState& st, Watcher* w, BOOL ok, DWORD bytes, int wsa_err) 
         break;
       }
       int c = w->aux_fd;
-      setsockopt((SOCKET)c, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT,
-                 (char*)&fd, sizeof(fd));
+      // 选项值是 SOCKET（x64 上 8 字节）：原先传 int fd 的地址与 sizeof(int)，WSAEFAULT
+      //（实测 optlen=4 → 10014），且不检查返回值。失败即关掉已接受的连接并报错
+      SOCKET listener = (SOCKET)fd;
+      if (setsockopt((SOCKET)c, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT,
+                     (char*)&listener, sizeof(listener)) == SOCKET_ERROR) {
+        err_push(st, w->token, "accept failed: SO_UPDATE_ACCEPT_CONTEXT");
+        closesocket((SOCKET)c);
+        break;
+      }
       u_long nb = 1;
       ioctlsocket((SOCKET)c, FIONBIO, &nb);
       CreateIoCompletionPort((HANDLE)c, st.iocp, (ULONG_PTR)c, 0);
@@ -352,6 +413,7 @@ void iocp_dispatch(AioState& st, Watcher* w, BOOL ok, DWORD bytes, int wsa_err) 
       break;
     }
   }
+  return true;
 }
 #endif
 
@@ -462,7 +524,7 @@ int aio_send(AioState& st, int fd, const char* data, uint32_t len) {  // notneed
   return token;
 #else
   // 先同步尝试一次（非阻塞）：全发完立即完成；部分/EAGAIN 转残余 watcher
-  ssize_t n = len ? send(fd, data, len, 0) : 0;
+  ssize_t n = len ? send(fd, data, len, MSG_NOSIGNAL) : 0;
   if (n >= 0 && (uint32_t)n == len) {
     ev_push(st, token, 0, std::to_string(len));
     return token;
@@ -521,11 +583,11 @@ void aio_close_fd(AioState& st, int fd) {  // notneedpin
 #else
   auto it = st.fds.find(fd);
   if (it != st.fds.end()) {
-    FdEntry e = it->second;  // 摘注册（watcher 由 close 完成事件清理路径处理：
-    st.fds.erase(it);        // 就绪型无 abort 事件——直接释放并从 pending 摘除）
-    struct { Watcher* ws[2]; } kill = {{e.rd, e.wr}};
-    for (Watcher* w : kill.ws) {
-      if (!w) continue;
+    std::vector<Watcher*> kill = it->second.rd;  // 拷贝出该 fd 的全部 watcher（随后摘表项）：
+    kill.insert(kill.end(), it->second.wr.begin(),  // 就绪型无 abort 事件——直接释放并从 pending 摘除
+                it->second.wr.end());
+    st.fds.erase(it);
+    for (Watcher* w : kill) {
       st.pending.erase(w->token);
       delete w;
     }
@@ -590,9 +652,10 @@ void aio_poll(AioState& st, int timeout_ms) {  // notneedpin
       if (&kv.second->ov == ov) { w = kv.second; break; }
     if (!w) continue;
     int werr = ok ? 0 : GetLastError();
-    iocp_dispatch(st, w, ok, bytes, werr);
+    if (!iocp_dispatch(st, w, ok, bytes, werr)) continue;  // 已续发：watcher 仍在途
     st.pending.erase(w->token);
     delete w;
+    w = nullptr;  // R12：规范 §8 释放后置空
   }
 #else
   // POSIX：等一批就绪 → 逐 watcher 执行 syscall（转完成）
@@ -606,8 +669,12 @@ void aio_poll(AioState& st, int timeout_ms) {  // notneedpin
     //（pair 的初始化列表形参是 const T&）——原先直接 push_back({evs[i].data.fd, ...}) 编不过
     int fd = evs[i].data.fd;
     if (fd == st.wake_fd) { wake_drain(st); continue; }
-    bool wr = evs[i].events & EPOLLOUT;
-    bool rd = evs[i].events & EPOLLIN;
+    // EPOLLERR / EPOLLHUP 不带 IN/OUT 也会上报：视为读写两侧都就绪，让对应的 syscall 取到
+    // 真实的错误（连接被拒 / 对端复位）——原先忽略，失败的 connect 永不完成
+    //（2026-11-26，审核报告高危 13）
+    bool bad = (evs[i].events & (EPOLLERR | EPOLLHUP)) != 0;
+    bool wr = bad || (evs[i].events & EPOLLOUT);
+    bool rd = bad || (evs[i].events & EPOLLIN);
     // B9：每兴趣恰一条（原 rd&&!wr 分支重复入队同一读 watcher，rd&&wr 三条）
     if (rd) ready.push_back({fd, false});
     if (wr) ready.push_back({fd, true});
@@ -633,12 +700,18 @@ void aio_poll(AioState& st, int timeout_ms) {  // notneedpin
   std::vector<int> fds;
   for (auto& kv : st.fds) {
     int fd = kv.first;
-    if (kv.second.rd) FD_SET(fd, &rs);
-    if (kv.second.wr) FD_SET(fd, &ws);
+    // select 的 fd_set 是固定位图：越界的 fd 无法关注，直接按错误完成（原先 FD_SET 越界写栈）
+    if (fd < 0 || fd >= FD_SETSIZE) {
+      for (Watcher* w : kv.second.rd) err_push(st, w->token, "fd >= FD_SETSIZE (select backend)");
+      for (Watcher* w : kv.second.wr) err_push(st, w->token, "fd >= FD_SETSIZE (select backend)");
+      continue;
+    }
+    if (!kv.second.rd.empty()) FD_SET(fd, &rs);
+    if (!kv.second.wr.empty()) FD_SET(fd, &ws);
     if (fd > maxfd) maxfd = fd;
     fds.push_back(fd);
   }
-  if (st.wake_fd >= 0) {  // 唤醒管道读端常驻读集
+  if (st.wake_fd >= 0 && st.wake_fd < FD_SETSIZE) {  // 唤醒管道读端常驻读集
     FD_SET(st.wake_fd, &rs);
     if (st.wake_fd > maxfd) maxfd = st.wake_fd;
   }
@@ -659,14 +732,23 @@ void aio_poll(AioState& st, int timeout_ms) {  // notneedpin
   for (auto& r : ready) {
     auto it = st.fds.find(r.first);
     if (it == st.fds.end()) continue;
-    Watcher* w = r.second ? it->second.wr : it->second.rd;
-    if (!w) continue;
-    size_t before = st.events.size();
-    posix_dispatch_ready(st, w);
-    if (st.events.size() > before) {  // 已完成：释放
-      watch_detach(st, w);
-      st.pending.erase(w->token);
-      delete w;
+    // 该侧的全部 watcher 逐个推进（拷贝一份：分发中会摘除）。电平触发下一次还会再报，
+    // 取不到的（EAGAIN）留在表里等下次
+    std::vector<Watcher*> ws = r.second ? it->second.wr : it->second.rd;
+    for (Watcher* w : ws) {
+      auto cur = st.fds.find(r.first);
+      if (cur == st.fds.end()) break;  // 表项已在前序分发包里被整体摘除（如 close）
+      std::vector<Watcher*>& live = r.second ? cur->second.wr : cur->second.rd;
+      bool still = false;
+      for (Watcher* x : live) still = still || x == w;
+      if (!still) continue;
+      size_t before = st.events.size();
+      posix_dispatch_ready(st, w);
+      if (st.events.size() > before) {  // 已完成：释放
+        watch_detach(st, w);
+        st.pending.erase(w->token);
+        delete w;
+      }
     }
   }
 #endif
@@ -866,7 +948,12 @@ int pyl_net_connect(const char* host, int port) {  // notneedpin
   return fd;
 }
 int pyl_net_send(int fd, const char* data, uint32_t len) {  // notneedpin
-  int n = (int)send(NET_SOCK(fd), data, len, 0);
+#ifdef _WIN32
+  const int send_flags = 0;
+#else
+  const int send_flags = MSG_NOSIGNAL;  // 对端已关：返回 -1 / EPIPE，不由 SIGPIPE 杀进程
+#endif
+  int n = (int)send(NET_SOCK(fd), data, len, send_flags);
   return n < 0 ? -1 : n;  // 阻塞 fd：n==0 罕见（len 0），照实上报
 }
 int pyl_net_recv(int fd, char* buf, int maxlen) {  // notneedpin
