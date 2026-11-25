@@ -38,6 +38,23 @@ struct RegWater {
   int operator++(int) { int r = v++; if (v > peak) peak = v; return r; }
 };
 
+// codegen 递归深度护栏（2026-11-25，审核报告"高危 17"）：左倾的表达式树（长加法链、长 or/and 链）
+// 与 elif 链在解析端是循环，AST 却按树深递归（exp / stmt / scan_yield）——实测 5000 层还能过、
+// 10000 层打爆 2MB 栈。解析器的 MAX_NEST 管不到这种形态。上限 2000：留足余量（工作线程的栈
+// 可能比主线程小），也远高于正常源码会出现的深度
+constexpr int GEN_MAX_DEPTH = 2000;
+struct GenGuard {
+  int& d;
+  bool ok;
+  GenGuard(int& d_, CGError* e, uint32_t line) : d(d_), ok(++d_ <= GEN_MAX_DEPTH) {
+    if (!ok) {
+      --d_;
+      if (e && e->msg.empty()) *e = {line, "expression or statement nested too deeply"};
+    }
+  }
+  ~GenGuard() { if (ok) --d; }
+};
+
 struct FnState {
   VM& vm;
   FnState* prev = nullptr;
@@ -125,6 +142,8 @@ struct Codegen {
   const char* chunkname;
   CGError err;
   int compr_counter = 0;
+  int exp_depth = 0;   // exp / scan_yield 的递归深度（GenGuard）
+  int stmt_depth = 0;  // stmt 的递归深度（与表达式分开计：elif 链的层数不该被条件表达式的几层挤占）
 
   Codegen(VM& v, NodeArena& ar, const char* name) : vm(v), arena(ar), chunkname(name) {}
 
@@ -334,6 +353,8 @@ struct Codegen {
   // ============ 表达式 ============
   int exp(FnState* fs, Node* e) {
     if (!e) { *fs->err = {fs->cur_line, "internal: null expr"}; return 0; }
+    GenGuard gg(exp_depth, fs->err, e->line);  // 左倾表达式树按树深递归——护栏见 GenGuard
+    if (!gg.ok) return 0;
     fs->cur_line = e->line;
     fs->cur_col = e->col;
     switch (e->kind) {
@@ -1181,6 +1202,8 @@ struct Codegen {
   // ============ def / lambda ============
   void scan_yield(Node* n, bool& found) {
     if (!n || found) return;
+    GenGuard gg(exp_depth, &err, n->line);  // 表达式树按树深递归——护栏见 GenGuard
+    if (!gg.ok) return;
     if (n->kind == NK_Def || n->kind == NK_Class || n->kind == NK_Lambda) return;
     if (n->kind == NK_Yield) { found = true; return; }
     scan_yield(n->a, found);
@@ -1897,6 +1920,8 @@ struct Codegen {
   // ============ 语句 ============
   void stmt(FnState* fs, Node* n) {
     if (!n || err.msg.size()) return;
+    GenGuard gg(stmt_depth, &err, n->line);  // elif 链等按树深递归——护栏见 GenGuard
+    if (!gg.ok) return;
     fs->cur_line = n->line;
     fs->cur_col = n->col;
     int base_nregs = fs->nregs;
@@ -2857,6 +2882,7 @@ struct SrcNewlineNorm {
 // REPL 判定：buf 是否为"单个表达式"（顶层仅一条 ExprStmt，非赋值/语句块）
 bool pyl_repl_is_expr(VM& vm, const char* src, uint32_t len, const char* chunkname) {
   SrcNewlineNorm norm(src, len);
+  Parser::depth = 0;  // 上次编译若被 OOM longjmp 打断，解析器的 NestGuard 不出栈——thread_local 计数泄漏
   vm.gc.freeze++;
   // 【审计 P2 2026-11-22】OOM longjmp 先解冻再重抛（同 pyl_compile；词法驻留分配）
   jmp_buf dz_jb;
@@ -2886,6 +2912,7 @@ bool pyl_repl_is_expr(VM& vm, const char* src, uint32_t len, const char* chunkna
 
 bool pyl_check_syntax(VM& vm, const char* src, uint32_t len, const char* chunkname) {
   SrcNewlineNorm norm(src, len);
+  Parser::depth = 0;  // 上次编译若被 OOM longjmp 打断，解析器的 NestGuard 不出栈——thread_local 计数泄漏
   vm.compile_roots_n = 0;  // 同 pyl_compile：codegen 亦填 compile_roots，每次复位
   vm.gc.freeze++;
   // 【审计 P2 2026-11-22】OOM longjmp 先解冻再重抛（同 pyl_compile）
@@ -2936,6 +2963,7 @@ static void syn_diag(VM& vm, const char* src, uint32_t srclen, const char* chunk
 
 Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname, const char* modname) {
   SrcNewlineNorm norm(src, len);
+  Parser::depth = 0;  // 上次编译若被 OOM longjmp 打断，解析器的 NestGuard 不出栈——thread_local 计数泄漏
   const char* chunk = chunkname ? chunkname : "<string>";
   // 【审计 P2 2026-11-22】每次编译复位 compile_roots：曾仅 vm_create 清零——按
   // VM 生命周期累计，256 饱和后 bytes 常量挂根永久失效（pyl.h 注释承诺的是
