@@ -1328,6 +1328,7 @@ static Value gc_stats(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notnee
   dict_set_str(vm, d, pyl_str_c(vm, "phase"),  // 增量状态机（v0.10）：0=空闲
            pyl_int(vm, vm.gc.phase));
   dict_set_str(vm, d, pyl_str_c(vm, "gray"), pyl_int(vm, vm.gc.gray_n));
+  dict_set_str(vm, d, pyl_str_c(vm, "keep"), pyl_int(vm, vm.keep_n));  // 保活表当前项数（2026-11-25）
   return v_ptrv(d);
 }
 static Value gc_stress_on(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin

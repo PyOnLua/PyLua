@@ -98,9 +98,16 @@ slow:
 }
 
 // ---------------- 容器构造 ----------------
-List* pyl_new_list(VM& vm) {  // notneedpin
-  List* l = (List*)gc_alloc(vm, T_LIST, sizeof(List));
+// 2026-11-25 自动挂根：同名构造函数创建即入保活表（gc_alloc 入表；这里显式 push 一次），
+// _tmp 版本不入表——只用在产物立即写回栈槽 / 容器、其间没有 GC 点的位置（见 pyl.h）
+List* pyl_new_list_tmp(VM& vm) {  // notneedpin
+  List* l = (List*)gc_alloc_tmp(vm, T_LIST, sizeof(List));
   l->items = nullptr; l->size = l->cap = 0;
+  return l;
+}
+List* pyl_new_list(VM& vm) {  // notneedpin
+  List* l = pyl_new_list_tmp(vm);
+  gc_keep_push(vm, (GCObject*)l);
   return l;
 }
 void list_push(VM& vm, List* l, Value v) {  // notneedpin
@@ -118,13 +125,18 @@ Tuple* pyl_new_tuple(VM& vm, const Value* items, uint32_t n) {  // notneedpin
   if (n) memcpy(t->items, items, n * sizeof(Value));
   return t;
 }
-Dict* pyl_new_dict(VM& vm) {  // notneedpin
-  Dict* d = (Dict*)gc_alloc(vm, T_DICT, sizeof(Dict));
+Dict* pyl_new_dict_tmp(VM& vm) {  // notneedpin
+  Dict* d = (Dict*)gc_alloc_tmp(vm, T_DICT, sizeof(Dict));
   d->entries = nullptr; d->index = nullptr;
   d->ecap = d->esize = d->elive = d->icap = d->dead = 0;
   d->gen = 0;
   d->version = 0;  // 未初始化读修复（2026-11-23）：gc_alloc 不清零，此前漏初始化
   d->generic = 0;  // 同上：条目块无哈希备注区（首个备注键入表时才转布局）
+  return d;
+}
+Dict* pyl_new_dict(VM& vm) {  // notneedpin
+  Dict* d = pyl_new_dict_tmp(vm);
+  gc_keep_push(vm, (GCObject*)d);
   return d;
 }
 Range* pyl_new_range(VM& vm, int64_t a, int64_t b, int64_t step) {  // notneedpin
@@ -145,13 +157,18 @@ Slice* pyl_new_slice(VM& vm, uint8_t flags, int64_t lo, int64_t hi, int64_t st) 
 
 // ---------------- set / frozenset ----------------
 // 条目复用 Dict 键空间（值恒 None）：保插入序、迭代失效语义与 dict 一致
-Set* pyl_new_set(VM& vm, bool frozen) {  // notneedpin
-  Set* s = (Set*)gc_alloc(vm, T_SET, sizeof(Set));
+Set* pyl_new_set_tmp(VM& vm, bool frozen) {  // notneedpin
+  Set* s = (Set*)gc_alloc_tmp(vm, T_SET, sizeof(Set));
   // 先清 items（2026-11-23）：原实现未清零即调 pyl_new_dict——gc_alloc 不清零，
   // 任何一次回收扫到半建对象都会遍历到 items 的垃圾负载（trav 已判空化，双保险）
   s->items = nullptr;
   s->frozen = frozen ? 1 : 0;
-  s->items = pyl_new_dict(vm);
+  s->items = pyl_new_dict_tmp(vm);  // 内部条目块经 s 可达，不单独入表
+  return s;
+}
+Set* pyl_new_set(VM& vm, bool frozen) {  // notneedpin
+  Set* s = pyl_new_set_tmp(vm, frozen);
+  gc_keep_push(vm, (GCObject*)s);
   return s;
 }
 bool set_add(VM& vm, Set* s, Value v) {

@@ -1101,7 +1101,8 @@ static Upvalue* find_open_upval(VM& vm, uint32_t slot_idx) {  // notneedpin
   Upvalue** link = &vm.open_upvals;
   while (*link && (*link)->slot > slot) link = &(*link)->next_open;
   if (*link && (*link)->slot == slot) return *link;
-  Upvalue* u = (Upvalue*)gc_alloc(vm, T_UPVAL, sizeof(Upvalue));
+  // 开放 upvalue 随即挂进 open_upvals 链（链是根），其间没有 GC 点——不入保活表（2026-11-25）
+  Upvalue* u = (Upvalue*)gc_alloc_tmp(vm, T_UPVAL, sizeof(Upvalue));
   u->closed = VAL_NONE;
   slot = vm.co->stack + slot_idx;  // 分配后重取（稳健写法，见函数头注）
   link = &vm.open_upvals;          // 重扫（旧节点已平移）
@@ -1556,10 +1557,11 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw) {
     case T_FUNCTION: {
       Function* fn = (Function*)o;
       if (fn->p->flags & PF_GENERATOR) {  // 生成器：创建即挂起，不执行
-        List* la = pyl_new_list(vm);
+        // 以下 la / g 建出即写回栈槽（g 引用 la），其间只有分配——不入保活表（_tmp）
+        List* la = pyl_new_list_tmp(vm);
         // la 到被 g->gen_args 接住之前只有 push/pyl_new_coroutine 的分配——不是 GC 点
         for (uint32_t i = 0; i < nargs; i++) list_push(vm, la, co->stack[func_idx + 1 + i]);
-        Coroutine* g = pyl_new_coroutine(vm, f, la);
+        Coroutine* g = pyl_new_coroutine_tmp(vm, f, la);
         if (kw) {  // v0.11 修 async kw 静默丢弃：kw 暂驻协程栈 [1+n]（栈即根，
           // 首帧 bind_args 消费——曾整体丢掉致 await a2(1, y=2) 的 y 落默认参）
           stack_grow(vm, g, la->size + 3);
@@ -1569,7 +1571,7 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw) {
           stack_raise_top(g, 2 + la->size, 2 + la->size);
         }
         co->stack[func_idx] = v_ptrv(g);
-        gc_check(vm);
+        gc_check(vm);  // precall 的安全点不截保活表（不用 gc_check_tail）：可能处在 native 调用窗内
         return PRE_NATIVE_DONE;
       }
       return push_pyframe(vm, func_idx, fn, nargs, kw);
@@ -1593,9 +1595,9 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw) {
       // 随后 __init__ 内用户代码在指令尾 gc_check 可回收 t → in->type 永久
       // 悬挂。全程钉 t（pin 槽位于 prologue 抬升后的 top=func_idx+nargs+2，
       // 实参移位最高写到 func_idx+nargs+1 不触及；pyl_call 从含 pin 槽的
-      // top 之上建帧）。
+      // top 之上建帧）。实例建出即写回栈槽，不入保活表（_tmp）
       PinGuard pt(vm, v_ptrv(t));  // 同一 pin 槽（top=func_idx+nargs+2），守卫形态
-      Instance* in = (Instance*)gc_alloc(vm, T_INSTANCE, sizeof(Instance));
+      Instance* in = (Instance*)gc_alloc_tmp(vm, T_INSTANCE, sizeof(Instance));
       in->type = t;
       in->attrs_version = 0;  // 未初始化读修复（2026-11-23）：gc_alloc 不清零
       in->attrs = nullptr;
@@ -1613,7 +1615,7 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw) {
       } else if (nargs > 0) {
         pyl_error(vm, EXC_TYPE, "%s() takes no arguments", t->name ? t->name->data : "type");
       }
-      gc_check(vm);
+      gc_check(vm);  // 同上：precall 内不截保活表——native 调用窗里截断会放掉它还在用的根
       return PRE_NATIVE_DONE;
     }
     case T_INSTANCE: {
@@ -2118,7 +2120,8 @@ enter_loop:;
       ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
       if (ic->valid && ic->kind == 1 && ic->key1 == fp_m &&
           ic->key2 == (uintptr_t)name && ic->ver1 == ver_type) {
-        Bound* b = (Bound*)gc_alloc(vm, T_BOUND, sizeof(Bound));
+        // 绑定方法建出即写回寄存器，其间没有 GC 点——不入保活表（指令体产物一律 _tmp）
+        Bound* b = (Bound*)gc_alloc_tmp(vm, T_BOUND, sizeof(Bound));
         b->self = obj;
         b->func = ic->val;
         vm.co->ci->base[i_a(inst)] = v_ptrv(b);  // 写回经恒稳 ci（与下方 kind3 慢路径同型）
@@ -2145,7 +2148,7 @@ enter_loop:;
       // dst 重载——原 `R(a) = pyl_getattr(...)` 在 C++17 右先左后序下 lhs 经陈旧
       // base 求值 = 写旧块（REBASE 审计的表达式形态漏网，本轮根治）
       if (kind == 1) {
-        Bound* b = (Bound*)gc_alloc(vm, T_BOUND, sizeof(Bound));
+        Bound* b = (Bound*)gc_alloc_tmp(vm, T_BOUND, sizeof(Bound));  // 建出即写回，不入表
         b->self = obj;
         b->func = raw;
         vm.co->ci->base[i_a(inst)] = v_ptrv(b);
@@ -2242,27 +2245,28 @@ enter_loop:;
     }
 
     VM_CASE(NEWLIST) {
-      // 构造到写回之间只有 push 扩容——不搬栈、不是 GC 点；源操作数与写回都经缓存 base
-      List* l = pyl_new_list(vm);
+      // 构造到写回之间只有 push 扩容——不搬栈、不是 GC 点；源操作数与写回都经缓存 base。
+      // 指令体产物一律走 _tmp：建出即写回寄存器，入保活表只是开销（2026-11-25）
+      List* l = pyl_new_list_tmp(vm);
       uint32_t n = i_b(inst);
       for (uint32_t i = 0; i < n; i++) list_push(vm, l, R(i_a(inst) + 1 + i));
       R(i_a(inst)) = v_ptrv(l);
-      gc_check(vm);
+      gc_check_tail(vm);
       VM_BREAK();
     }
     VM_CASE(LIST_APPEND) list_push(vm, (List*)v_ptr(R(i_a(inst))), R(i_b(inst))); VM_BREAK();
     VM_CASE(NEWTUPLE) {
       uint32_t n = i_b(inst);
       // 分配不搬栈；源与写回经恒稳 vm.co->ci 取（B 轨同型，CLOSURE 先例）
-      Tuple* t = (Tuple*)gc_alloc(vm, T_TUPLE, sizeof(Tuple) + n * sizeof(Value));
+      Tuple* t = (Tuple*)gc_alloc_tmp(vm, T_TUPLE, sizeof(Tuple) + n * sizeof(Value));
       t->len = n; t->hash_ok = 0; t->hash = 0;
       if (n) memcpy(t->items, vm.co->ci->base + i_a(inst) + 1, n * sizeof(Value));
       vm.co->ci->base[i_a(inst)] = v_ptrv(t);
-      gc_check(vm);
+      gc_check_tail(vm);
       VM_BREAK();
     }
     VM_CASE(NEWDICT) {
-      Dict* d = pyl_new_dict(vm);
+      Dict* d = pyl_new_dict_tmp(vm);
       uint32_t n = i_b(inst);
       if (n) {  // 加固（2026-11-23）：源码恒产 n=0+DICT_INSERT 单发（寄存器有根）——
         // 本循环形态仅 crafted .plc 可达；dict_set 实例键重入下 d 与操作数均须护
@@ -2277,13 +2281,13 @@ enter_loop:;
       } else {
         R(i_a(inst)) = v_ptrv(d);
       }
-      gc_check(vm);
+      gc_check_tail(vm);
       VM_BREAK();
     }
     VM_CASE(NEWSET) {
-      Set* s = pyl_new_set(vm, false);
+      Set* s = pyl_new_set_tmp(vm, false);
       R(i_a(inst)) = v_ptrv(s);  // pyl_new_set 内只有分配——不搬栈，缓存 base 有效
-      gc_check(vm);
+      gc_check_tail(vm);
       VM_BREAK();
     }
     VM_CASE(DICT_INSERT) dict_set(vm, (Dict*)v_ptr(R(i_a(inst))), R(i_b(inst)), R(i_c(inst))); VM_BREAK();
@@ -2303,7 +2307,7 @@ enter_loop:;
 
     VM_CASE(CLOSURE) {
       Proto* child = proto->protos[i_bx(inst)];
-      Function* fn = (Function*)gc_alloc(vm, T_FUNCTION, sizeof(Function) + child->nupvals * sizeof(Upvalue*));
+      Function* fn = (Function*)gc_alloc_tmp(vm, T_FUNCTION, sizeof(Function) + child->nupvals * sizeof(Upvalue*));
       fn->p = child;
       fn->nupvals = child->nupvals;
       fn->defaults = nullptr;
@@ -2319,7 +2323,7 @@ enter_loop:;
         else fn->upvals[i] = parent->upvals[d->idx];
       }
       ci->base[i_a(inst)] = v_ptrv(fn);
-      gc_check(vm);
+      gc_check_tail(vm);
       VM_BREAK();
     }
     VM_CASE(CALL) {
@@ -2339,7 +2343,7 @@ enter_loop:;
               ci = vm.co->ci; base = ci->base; proto = ci->proto; pc = proto->code;
               continue;
             }
-            gc_check(vm);
+            gc_check_tail(vm);
             VM_BREAK();
           }
         } else if (ic->key2 == 2 && co_->tt == T_NATIVE) {
@@ -2348,7 +2352,7 @@ enter_loop:;
             stack_raise_top(vm.co, fi + nargs + 2, fi + 1 + nargs);  // P0：+2 暂存槽清残留（同 precall）
           Value r = ((Native*)co_)->fn(vm, fi + 1, (int)nargs, nullptr);
           vm.co->stack[fi] = r;
-          gc_check(vm);
+          gc_check_tail(vm);
           VM_BREAK();
         } else if (co_->tt == T_BOUND) {
           Bound* b = (Bound*)co_;
@@ -2364,7 +2368,7 @@ enter_loop:;
                 ci = vm.co->ci; base = ci->base; proto = ci->proto; pc = proto->code;
                 continue;
               }
-              gc_check(vm);
+              gc_check_tail(vm);
               VM_BREAK();
             }
             if (ic->key2 == 4 && f2->tt == T_NATIVE) {
@@ -2375,7 +2379,7 @@ enter_loop:;
               vm.co->stack[fi + 1] = b->self;
               Value r = ((Native*)f2)->fn(vm, fi + 1, (int)nargs + 1, nullptr);
               vm.co->stack[fi] = r;
-              gc_check(vm);
+              gc_check_tail(vm);
               VM_BREAK();
             }
           }
@@ -2415,7 +2419,7 @@ enter_loop:;
         continue;
       }
       ic->key1 = ic_key1; ic->key2 = ic_key2; ic->kind = 4; ic->valid = ic_valid;
-      gc_check(vm);
+      gc_check_tail(vm);
       VM_BREAK();
     }
     VM_CASE(CALL_LIST) {
@@ -2444,7 +2448,7 @@ enter_loop:;
         pc = proto->code;
         continue;
       }
-      gc_check(vm);
+      gc_check_tail(vm);
       VM_BREAK();
     }
     VM_CASE(TAILCALL) {  // v0.12 语言级 TCO：return f(...) 帧复用不压 CallInfo（Lua 同型）
@@ -2472,7 +2476,7 @@ enter_loop:;
         stack_grow(vm, co, fi + nargs + 2 + 64);
         stack_raise_top(co, fi + nargs + 2, fi + 1 + nargs);  // +2 暂存槽清残留（同 precall）
         co->stack[fi] = ((Native*)fo)->fn(vm, fi + 1, (int)nargs, kw);
-        gc_check(vm);
+        gc_check_tail(vm);
         VM_BREAK();
       }
       if (fo->tt == T_FUNCTION && !((((Function*)fo)->p->flags) & PF_GENERATOR)) {
@@ -2503,7 +2507,7 @@ enter_loop:;
         base = ci->base;
         pc = p->code;
         ci = vm.co->ci;  // SYNC 展开式（同 CALL_LIST）
-        gc_check(vm);  // 安全点（原 CALL 尾同款）
+        gc_check_tail(vm);  // 安全点（原 CALL 尾同款）
         base = vm.co->ci->base;  // gc_check 可经 drain 回调/缩容搬迁栈——裸 continue 前重取（REBASE 家族）
         continue;
       }
@@ -2512,10 +2516,10 @@ enter_loop:;
       {
         Value r;
         if (fo->tt == T_FUNCTION) {  // 生成器：同 precall 生成器分支（kw 暂驻协程栈）
-          List* la = pyl_new_list(vm);
+          List* la = pyl_new_list_tmp(vm);
           // la 到被 g->gen_args 接住之前只有分配——不是 GC 点（precall 生成器分支同型）
           for (uint32_t i = 0; i < nargs; i++) list_push(vm, la, co->stack[fi + 1 + i]);
-          Coroutine* g = pyl_new_coroutine(vm, fv, la);
+          Coroutine* g = pyl_new_coroutine_tmp(vm, fv, la);
           if (kw) {
             stack_grow(vm, g, la->size + 3);
             for (uint32_t i = 0; i <= la->size; i++) g->stack[i] = VAL_NONE;
@@ -2527,7 +2531,7 @@ enter_loop:;
           r = pyl_call_kw(vm, fv, co->stack + fi + 1, nargs, kw);
         }
         co->stack[fi] = r;
-        gc_check(vm);
+        gc_check_tail(vm);
         VM_BREAK();  // 下条 RETURN 收尾
       }
     }
@@ -2646,7 +2650,7 @@ enter_loop:;
       Value sv = v_ptrv(sb.finish(vm, false));
       pyl_sb_unregister(vm, &sb);
       vm.co->ci->base[i_a(inst)] = sv;  // B 轨：写回经恒稳 ci
-      gc_check(vm);
+      gc_check_tail(vm);
       VM_BREAK();
     }
     VM_CASE(IN) {
@@ -2759,6 +2763,26 @@ enter_loop:;
 // ============================================================
 // 通用调用入口
 // ============================================================
+// 保活表层水位（内存管理 §5.7）：进入一次 pylV_execute 之前 enter——这次调度的指令尾安全点
+//（gc_check_tail）把表截到 keep_mark。纯宿主层进来的实例（下面既没有别的调度循环、也没有
+// native 调用在跑）取 0：宿主层入表的项由它的第一个指令尾清掉，否则"宿主建对象 → 调脚本"
+// 的循环会让表无限增长；其余取当前表长：调进来的 native 已入表的对象不会被内层指令尾放掉。
+// 返回后 restore。不做 RAII：生成器经 YIELD 的 longjmp 退出 pylV_execute，析构不会跑——
+// pyl_resume 把保存值放进 ResumeFrame，在落点处手工 restore
+static inline void keep_layer_enter(VM& vm) {  // notneedpin
+  vm.keep_mark = (vm.exec_depth || vm.host_calls) ? vm.keep_n : 0;
+  vm.exec_depth++;
+}
+static inline void keep_layer_restore(VM& vm, uint32_t mark0, uint32_t depth0) {  // notneedpin
+  vm.exec_depth = depth0;
+  vm.keep_mark = mark0;
+}
+// 返回值收养：脚本回到 native（或宿主）手里的指针值入保活表——它可能只存在于调用方的 C 局部
+static inline Value keep_adopt(VM& vm, Value v) {  // notneedpin
+  if (v_is_ptr(v)) gc_keep_push(vm, v_ptr(v));
+  return v;
+}
+
 Value pyl_call(VM& vm, Value f, Value* args, uint32_t nargs) {
   return pyl_call_kw(vm, f, args, nargs, nullptr);
 }
@@ -2790,25 +2814,40 @@ Value pyl_call_kw(VM& vm, Value f, Value* args, uint32_t nargs, Dict* kw) {
 #endif
   CallInfo* entry = co->ci;
   Value r;
-  if (precall(vm, top, nargs, kw) == PRE_PY_FRAME) {
+  // 纯宿主层的调用（下面没有调度循环在跑）：precall 可能直接跑 native（T_NATIVE / 用户类
+  // 构造 / __call__）。记一笔 host_calls，回收入口据此知道"有 native 帧在跑"而不清保活表
+  //（见 VM::keep 注释）。precall 返回即恢复到入口值——每次正常返回都把内层可能因 longjmp
+  // 漏掉的计数一并复原，漏计最多活到外层调用返回；整个 pyl_call_kw 被 longjmp 穿过时由
+  // pcall_land 按快照恢复
+  uint32_t host_calls0 = vm.host_calls;
+  if (vm.exec_depth == 0) vm.host_calls = host_calls0 + 1;
+  int pr = precall(vm, top, nargs, kw);
+  vm.host_calls = host_calls0;
+  if (pr == PRE_PY_FRAME) {
     vm.native_depth++;
+    // 保活表层水位：见上方 keep_layer_enter
+    uint32_t saved_mark = vm.keep_mark, saved_depth = vm.exec_depth;
+    keep_layer_enter(vm);
     r = pylV_execute(vm, co->ci->proto->code, entry);
+    keep_layer_restore(vm, saved_mark, saved_depth);
     vm.native_depth--;
   } else {
     r = co->stack[top];
   }
   stack_shrink_top(co, top);
   if (vm.err_pending) pyl_throw(vm, vm.err);  // 上抛到外层
-  return r;
+  return keep_adopt(vm, r);  // 返回值收养
 }
 
 // pcall 落点恢复（pyl_pcall / pyl_pcall_native 共用）：抛错 longjmp 回到 setjmp 之后
 // 调本函数。冷路径不内联；volatile 快照由调用帧读取后按值传入
 __attribute__((noinline)) static int pcall_land(VM& vm, jmp_buf* jb, jmp_buf* saved,  // notneedpin
                                                 Coroutine* entry_co, CallInfo* entry_ci,
-                                                uint32_t entry_top, Value* out) {
+                                                uint32_t entry_top, Value* out,
+                                                uint32_t host_calls0) {
   pyl_sb_cleanup(vm, jb);  // P1-2：本层登记的半成品 StrBuf（native 域 sb 场景）
   vm.recover = saved;
+  vm.host_calls = host_calls0;  // 纯宿主层的 native 调用计数按快照复原（longjmp 会跳过 pyl_call_kw 的恢复）
   if (vm.co == entry_co) {  // 防御：协程切换病理下不动（resume 侧自管）
     Coroutine* co = vm.co;
     while (co->ci != entry_ci && co->ci != &co->base_ci) {  // 弹全部半压帧（unwind 同型）
@@ -2835,7 +2874,8 @@ int pyl_pcall(VM& vm, Value f, Value* args, uint32_t nargs, Value* out) {
   Coroutine* volatile entry_co = vm.co;
   CallInfo* volatile entry_ci = vm.co->ci;
   uint32_t volatile entry_top = vm.co->stack_top;
-  if (setjmp(jb)) return pcall_land(vm, &jb, saved, entry_co, entry_ci, entry_top, out);
+  uint32_t volatile host_calls0 = vm.host_calls;
+  if (setjmp(jb)) return pcall_land(vm, &jb, saved, entry_co, entry_ci, entry_top, out, host_calls0);
   vm.recover = &jb;
   *out = pyl_call_kw(vm, f, args, nargs, nullptr);
   vm.recover = saved;
@@ -2854,9 +2894,12 @@ int pyl_pcall_native(VM& vm, void (*fn)(VM&, void*), void* ud, Value* out) {
   Coroutine* volatile entry_co = vm.co;
   CallInfo* volatile entry_ci = vm.co->ci;
   uint32_t volatile entry_top = vm.co->stack_top;
-  if (setjmp(jb)) return pcall_land(vm, &jb, saved, entry_co, entry_ci, entry_top, out);
+  uint32_t volatile host_calls0 = vm.host_calls;
+  if (setjmp(jb)) return pcall_land(vm, &jb, saved, entry_co, entry_ci, entry_top, out, host_calls0);
   vm.recover = &jb;
+  vm.host_calls++;  // fn 是一段原生代码：按 native 帧对待——它建的对象在保活表里不被纯宿主层清表放掉
   fn(vm, ud);
+  vm.host_calls = host_calls0;
   vm.recover = saved;
   vm.err_pending = 0;
   return 0;
@@ -2865,8 +2908,10 @@ int pyl_pcall_native(VM& vm, void (*fn)(VM&, void*), void* ud, Value* out) {
 // ============================================================
 // 协程 / 生成器
 // ============================================================
-Coroutine* pyl_new_coroutine(VM& vm, Value func, List* args) {  // notneedpin
-  Coroutine* co = (Coroutine*)gc_alloc(vm, T_COROUTINE, sizeof(Coroutine));
+// _tmp 版本（2026-11-25）：对象建成后由 gc_track_coroutine 挂进协程根链（co_roots 是根），
+// 其间没有 GC 点，不必再入保活表——调度循环与 precall 的生成器分支用它
+Coroutine* pyl_new_coroutine_tmp(VM& vm, Value func, List* args) {  // notneedpin
+  Coroutine* co = (Coroutine*)gc_alloc_tmp(vm, T_COROUTINE, sizeof(Coroutine));
   // 半建窗防御（2026-11-24 u32str 轮，分配失败注入扫描实锤）：gc_alloc 不清零——下方
   // 初栈分配失败即 longjmp 抛出，对象已在 GC 链上而 base_ci 链指针/值字段全是垃圾；
   // 此前注释称"交 GC 回收"，实际回收/遍历路径读 base_ci.next 即解引用垃圾（关停期
@@ -2892,6 +2937,11 @@ Coroutine* pyl_new_coroutine(VM& vm, Value func, List* args) {  // notneedpin
   co->pending_exc = VAL_NONE;
   co->err_flag = 0;
   gc_track_coroutine(vm, (GCObject*)co);  // v0.12 P1-4：协程根链登记（sweep 释放摘除）
+  return co;
+}
+Coroutine* pyl_new_coroutine(VM& vm, Value func, List* args) {  // notneedpin
+  Coroutine* co = pyl_new_coroutine_tmp(vm, func, args);
+  gc_keep_push(vm, (GCObject*)co);  // 同名函数创建即入保活表（内存管理 §5.7）
   return co;
 }
 
@@ -2928,11 +2978,14 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
   }
 #endif
   gc_barrier(vm, (GCObject*)co, arg);  // OLD 协程收幼年 send 值（v0.10）
+  rf.keep_mark0 = vm.keep_mark;  // 保活表层水位：setjmp 之前写好，YIELD 落点据此恢复
+  rf.exec_depth0 = vm.exec_depth;
 
   if (setjmp(rf.jb)) {  // YIELD 已切回调用方
+    keep_layer_restore(vm, rf.keep_mark0, rf.exec_depth0);  // 生成器经 longjmp 退出，不走正常返回
     vm.resume_top = rf.prev;
     *errored = co->err_flag != 0;
-    return co->yield_value;
+    return keep_adopt(vm, co->yield_value);  // 返回值收养
   }
 
   // throw/close 注入：恢复点即异常点（execute 入口的 err_pending 检查接管）
@@ -2989,13 +3042,17 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
       vm.co->status = CO_RUNNING;
       vm.resume_top = rf.prev;
       *errored = true;
-      return co->yield_value;
+      return keep_adopt(vm, co->yield_value);  // 首帧出错在进入调度之前，层水位没切过，不用恢复
     }
     push_pyframe(vm, 0, fn, n, kw);
     vm.recover = saved_recover0;
+    keep_layer_enter(vm);  // 保活表层水位（见 keep_layer_enter）
     r = pylV_execute(vm, co->ci->proto->code, &co->base_ci);
+    keep_layer_restore(vm, rf.keep_mark0, rf.exec_depth0);
   } else {
+    keep_layer_enter(vm);
     r = pylV_execute(vm, co->pc, &co->base_ci);
+    keep_layer_restore(vm, rf.keep_mark0, rf.exec_depth0);
   }
   if (vm.err_pending) {  // 未捕获错误经生成器边界向恢复者传播
     co->status = CO_DEAD;
@@ -3007,7 +3064,7 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
     vm.co->status = CO_RUNNING;
     vm.resume_top = rf.prev;
     *errored = true;
-    return co->yield_value;
+    return keep_adopt(vm, co->yield_value);
   }
   // 正常 return：生成器耗尽
   co->status = CO_DEAD;
@@ -3018,7 +3075,7 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
   vm.co->status = CO_RUNNING;
   vm.resume_top = rf.prev;
   *errored = false;
-  return r;
+  return keep_adopt(vm, r);
 }
 
 // ============================================================
