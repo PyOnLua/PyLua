@@ -133,6 +133,10 @@ void dec_ctx_build_sets(VM& vm, DecCtx* c) {
     if (cls == VAL_UNDEF) continue;  // 未注册（bootstrap 期）——_use_exceptions 补
     PinGuard p(vm, cls);
     dict_set(vm, c->flags, cls, VAL_FALSE);
+    // traps 也是全 9 个信号齐全（缺省 False；三个缺省陷阱由 dec_ctx_default_traps 置 True）
+    //——CPython 同此：len(ctx.traps) == 9、ctx.traps[decimal.Inexact] 为 False
+    //（2026-11-26，审核报告高危 34：原先只有三个 True，其余键缺失 → KeyError）
+    dict_set(vm, c->traps, cls, VAL_FALSE);
   }
 }
 
