@@ -471,6 +471,7 @@ BigInt* bi_from_dec(VM& vm, const char* s, uint32_t n, bool* ok) {  // notneedpi
   if (i >= n) return bi_alloc(vm, 0, false);
   for (uint32_t k = i; k < n; k++)
     if ((s[k] < '0' || s[k] > '9') && s[k] != '_') return bi_alloc(vm, 0, false);
+  if (!num_underscores_ok(s, n, 10)) return bi_alloc(vm, 0, false);  // 下划线位置（见 strconv.cpp）
   *ok = true;
   BigInt* b = bi_from_base(vm, 10, s + i, n - i);
   if (neg && !bi_is_zero(b)) b->neg = 1;

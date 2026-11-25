@@ -1117,6 +1117,7 @@ Str*  int_to_str(VM& vm, int64_t i);
 Str*  dbl_repr(VM& vm, double d);
 bool  str_to_int64(const char* s, uint32_t n, int64_t* out);   // 十进制整数
 bool  str_to_double(const char* s, uint32_t n, double* out);
+bool  num_underscores_ok(const char* s, uint32_t n, int base);  // 数字串下划线位置：只能夹在两个数字之间
 
 // format 精简规格（core/strconv.cpp）：[[fill]align][width][.prec][type]
 Str*  format_value(VM& vm, Value v, Str* spec);

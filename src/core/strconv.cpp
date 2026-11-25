@@ -49,8 +49,27 @@ Str* dbl_repr(VM& vm, double d) {  // notneedpin
   return pyl_str_new(vm, buf, (uint32_t)strlen(buf), false);
 }
 
+// 数字串里下划线的位置校验（2026-11-25，审核报告"高危 12"）。Python 规则：下划线只能夹在两个
+// 数字之间。此前 str_to_int64 / str_to_double / bi_from_dec 只是跳过下划线不校验位置——
+// int("___") 得 0、int("_1") 得 1、int("1_") 得 1、int("1__2") 得 12、float("_1") 得 1.0、
+// float("1_.5") 得 1.5（CPython 全部 ValueError）。base 决定哪些字符算数字（16 进制含 a-f）
+bool num_underscores_ok(const char* s, uint32_t n, int base) {  // notneedpin
+  auto isd = [&](char c) -> bool {
+    if (c >= '0' && c <= '9') return c - '0' < base;
+    if (base <= 10) return false;
+    return (c >= 'a' && c < 'a' + (base - 10)) || (c >= 'A' && c < 'A' + (base - 10));
+  };
+  for (uint32_t i = 0; i < n; i++) {
+    if (s[i] != '_') continue;
+    if (i == 0 || i + 1 >= n) return false;  // 串首 / 串尾 / 紧跟符号
+    if (!isd(s[i - 1]) || !isd(s[i + 1])) return false;
+  }
+  return true;
+}
+
 bool str_to_int64(const char* s, uint32_t n, int64_t* out) {  // notneedpin
   if (n == 0) return false;
+  if (!num_underscores_ok(s, n, 10)) return false;
   uint32_t i = 0;
   bool neg = false;
   if (s[0] == '+' || s[0] == '-') { neg = s[0] == '-'; i = 1; }
@@ -68,6 +87,7 @@ bool str_to_int64(const char* s, uint32_t n, int64_t* out) {  // notneedpin
 
 bool str_to_double(const char* s, uint32_t n, double* out) {  // notneedpin
   if (n == 0 || n >= 128) return false;
+  if (!num_underscores_ok(s, n, 10)) return false;  // 下划线须夹在两个十进制数字之间（'.' / 'e' 不算）
   char buf[130];
   uint32_t j = 0;
   for (uint32_t i = 0; i < n && j < 126; i++)  // 去掉下划线

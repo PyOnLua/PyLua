@@ -1,0 +1,31 @@
+int '___' ValueError
+int '_1' ValueError
+int '1_' ValueError
+int '1__2' ValueError
+int '+_1' ValueError
+int '-_1' ValueError
+int '1' -> 1
+int '1_000' -> 1000
+int '-1_000_000' -> -1000000
+int '9999999999999999999999999_88888' -> 999999999999999999999999988888
+int '111111111111111111111111111111' -> 111111111111111111111111111111
+int ' ' ValueError
+int '' ValueError
+float '_1' ValueError
+float '1_' ValueError
+float '1__0' ValueError
+float '1_0.5' -> 10.5
+float '1_.5' ValueError
+float '1._5' ValueError
+float '1.5_e2' ValueError
+float '1.5e1_0' -> 15000000000.0
+float '1_e1' ValueError
+float '1.0_' ValueError
+float '1e1_0' -> 10000000000.0
+float '1_0e1_0' -> 100000000000.0
+float '-1_0.5' -> -10.5
+float '+_1.5' ValueError
+float '3.14' -> 3.14
+float '1e1_0' -> 10000000000.0
+1010 21.0
+done
