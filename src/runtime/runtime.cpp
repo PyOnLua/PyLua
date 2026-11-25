@@ -1963,6 +1963,9 @@ void rt_register_core(VM& vm) {  // notneedpin
 // ---------------- 生命周期 ----------------
 VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc_ud_param) {
   VM* vm = (VM*)calloc(1, sizeof(VM));
+  // 判空（2026-11-25，审核报告"高危 8"）：此前直接写 vm->alloc_fn——分配失败即空指针写；
+  // channel.cpp 的子 VM 创建处本就有 if (!vm) 分支，只是永远到不了
+  if (!vm) return nullptr;
   vm->alloc_fn = alloc_fn_param ? alloc_fn_param : default_alloc;
   // 默认分配器时 ud 强制指回 vm（default_alloc 的 NTH 注入按 VM 计数需要；宿主
   // 自定义 alloc_fn 的 ud 语义不变——旧默认分配器本就忽略 ud，无人依赖）
@@ -2098,7 +2101,14 @@ void vm_destroy(VM* vm) {
   // __del__ 在 VM 尚完整时执行完（此前 gc_free_all 直接丢队列）。只 drain 已排队者——
   // 不补跑周期分离新尸体（终结级联在关停期不做全量分离，保守面）；循环终止性：
   // 入队仅经 gc_prepare_finalizers（周期内），drain 期 freeze 屏蔽一切周期
-  while (vm->gc.finals_n) gc_drain_finalizers(*vm);  // nokeep: 关停路径，对象即将全部释放
+  // gc.freeze > 0 时不 drain（2026-11-25，审核报告"高危 8"）：gc_drain_finalizers 在 freeze 期
+  // 直接返回、不清队列，上面的循环会永远转下去。能带着 freeze 走到这里，只可能是宿主在
+  // 终结器 / 弱回调执行期间重入销毁——那种情况下不执行终结器，队列随 VM 一起丢弃
+  if (vm->gc.freeze) {
+    vm->gc.finals_n = 0;
+  } else {
+    while (vm->gc.finals_n) gc_drain_finalizers(*vm);  // nokeep: 关停路径，对象即将全部释放
+  }
   pyl_threads_note_vm_destroy(*vm);  // threads：清除指向本 VM 的等待登记（先于 aio 释放）
   pyl_aio_destroy(*vm);  // aio 底座（per-VM；登记过跨线程唤醒的保留句柄）
   free(vm->script_dir);  // import 查找根（spawn 子 VM 继承时 malloc）
@@ -2136,6 +2146,16 @@ void vm_destroy(VM* vm) {
     vm->gc.guard_snap = nullptr;
   }
   free(vm->diag_cache_buf);  // 诊断回显缓存（malloc 缓冲）
+  {  // 主协程的 CallInfo 链（2026-11-25，审核报告"高危 8"）：正常收尾时 pcall_land 已把帧弹空、
+     // 帧进了 free_cis；脚本执行中被销毁则链上还挂着帧——下面只释放 free_cis，这一段泄漏
+    CallInfo* c = vm->main_co.base_ci.next;
+    vm->main_co.base_ci.next = nullptr;
+    while (c) {
+      CallInfo* n = c->next;
+      free(c);
+      c = n;
+    }
+  }
   while (vm->free_cis) {
     CallInfo* c = vm->free_cis;
     vm->free_cis = c->next;
