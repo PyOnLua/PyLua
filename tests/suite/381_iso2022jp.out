@@ -1,0 +1,18 @@
+b'abc'
+b'\x1b$BCfJ8\x1b(B'
+b'\x1b$B$3$s$K$A$O\x1b(B'
+b'a\x1b$BCf\x1b(Bb'
+b'ab?cd'
+b'abcd'
+b'\x1b$BCf\x1b(B?\x1b$BJ8\x1b(B'
+b'\x1b$BCfJ8\x1b(B'
+UnicodeEncodeError
+UnicodeEncodeError
+b'' b'ab'
+True
+True
+a中b こんにちは
+中文abc
+True True
+UnicodeDecodeError
+'中文' True

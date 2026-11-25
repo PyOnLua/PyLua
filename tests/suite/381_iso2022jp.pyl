@@ -1,0 +1,41 @@
+# 381_iso2022jp — 审核报告高危 15：Windows 上 iso-2022-jp 这类带状态代码页的编码。
+# WideCharToMultiByte 在这些代码页上不接受 lpUsedDefaultChar（原先恒失败）；必须按连续段整段
+# 转换（转义序列紧凑，与 CPython 逐字节一致）；不可映射字符按 strict / replace / ignore 处理。
+# 合法 Python，期望输出取自 CPython（emoji 在 CPython 与本实现都不可映射）。
+E = 'iso-2022-jp'
+BAD = chr(0x1F600)
+
+print('abc'.encode(E))
+print('中文'.encode(E))
+print('こんにちは'.encode(E))
+print('a中b'.encode(E))
+print(('ab' + BAD + 'cd').encode(E, 'replace'))
+print(('ab' + BAD + 'cd').encode(E, 'ignore'))
+print(('中' + BAD + '文').encode(E, 'replace'))
+print(('中' + BAD + '文').encode(E, 'ignore'))
+try:
+    ('ab中' + BAD).encode(E)
+    print('no error')
+except UnicodeEncodeError:
+    print('UnicodeEncodeError')
+try:
+    ('ab' + BAD + '中').encode(E)
+    print('no error')
+except UnicodeEncodeError:
+    print('UnicodeEncodeError')
+print(''.encode(E), 'ab'.encode(E, 'replace'))
+print('中文'.encode(E).decode(E) == '中文')
+print('中文'.encode(E) == '中文'.encode('iso2022_jp'))
+
+# ---- 解码（带状态代码页原先逐字节切分，连合法的转义序列都解不了）----
+print('a中b'.encode(E).decode(E), 'こんにちは'.encode(E).decode(E))
+print(('中文' + BAD + 'abc').encode(E, 'ignore').decode(E))
+long = ('こんにちは世界' * 20000).encode(E)
+print(len(long) > 100000, long.decode(E) == 'こんにちは世界' * 20000)
+raw = '中文'.encode(E)
+try:
+    (raw + b'\x81').decode(E)
+    print('no error')
+except UnicodeDecodeError:
+    print('UnicodeDecodeError')
+print(repr((raw + b'\x81').decode(E, 'ignore')), (raw + b'\x81').decode(E, 'replace').endswith('\ufffd'))
