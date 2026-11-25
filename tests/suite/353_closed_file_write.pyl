@@ -1,6 +1,8 @@
 # 致命 27：对已关闭文件、或回调中被关闭的文件继续写（合法 Python，期望输出取自 CPython）
 import os
-D = "build/tmp/r/m/"
+D = "build/_353_closed/"        # 用例自备目录（不依赖核实脚本留下的临时目录）
+if not os.path.exists(D):
+    os.mkdir(D)
 def rd(p):
     with open(p, "rb") as f:
         return f.read()
