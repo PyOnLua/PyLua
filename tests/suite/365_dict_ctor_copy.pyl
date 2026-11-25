@@ -1,0 +1,32 @@
+# 高危 11（c）：dict(d) 必须返回新字典，关键字参数不得丢（合法 Python，期望输出取自 CPython）
+d = {1: 2, 'k': [0]}
+e = dict(d)
+print(d is e, e == d)
+e[3] = 4
+e['k'].append(9)
+print(d, e)
+print(dict(d, a=1), dict(a=1), dict([(1, 2)], z=0), dict())
+print(dict(), dict() == {})
+def gen():
+    yield (1, 'a')
+    yield (2, 'b')
+print(dict(gen(), **{'c': 3}))
+class K:
+    def __init__(self, v):
+        self.v = v
+    def __hash__(self):
+        return self.v
+    def __eq__(self, o):
+        return isinstance(o, K) and o.v == self.v
+s = {K(1): 'a', 2: 'b'}
+c = dict(s)
+print(len(c), c[K(1)], c is s)
+try:
+    dict({1: 2}, {3: 4})
+except TypeError as ex:
+    print('TypeError', ex)
+try:
+    dict(5)
+except TypeError as ex:
+    print('TypeError')
+print('done')
