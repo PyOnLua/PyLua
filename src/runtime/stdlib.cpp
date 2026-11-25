@@ -64,7 +64,14 @@ static void mod_num(VM& vm, Module* m, const char* name, double v) {  // notneed
 #define NA1() do { if (nargs < 1) pyl_error(vm, EXC_TYPE, "missing argument"); } while (0)
 
 // ---------------- math ----------------
-static double argd(VM& vm, uint32_t args_base, int i) { return v_as_double(vm, vm.co->stack[args_base + i]); }  // notneedpin
+static double argd(VM& vm, uint32_t args_base, int i) {  // notneedpin
+  // 非数值报 TypeError（2026-11-25，审核报告"高危 4"）：此前 v_as_double 静默给 0.0——
+  // math.sqrt("abc") 得 0.0、math.fabs("12") 得 0.0。CPython：must be real number, not str
+  double d;
+  if (!v_as_double_chk(vm, vm.co->stack[args_base + i], &d))
+    pyl_error(vm, EXC_TYPE, "must be real number, not %s", pyl_type_name(vm, vm.co->stack[args_base + i]));
+  return d;
+}
 
 #define MATH1(NAME, EXPR)                                                    \
   static Value mm_##NAME(VM& vm, uint32_t args_base, int nargs, Dict*) {     \
@@ -953,8 +960,11 @@ static Value os_utime(VM& vm, uint32_t args_base, int nargs, Dict*) {
       pyl_error(vm, EXC_TYPE, "utime: times must be (atime, mtime) tuple or None");
     Tuple* t = (Tuple*)v_ptr(ARG(1));
     if (t->len != 2) pyl_error(vm, EXC_TYPE, "utime: times must be a 2-tuple");
-    buf.actime = (time_t)v_as_double(vm, t->items[0]);
-    buf.modtime = (time_t)v_as_double(vm, t->items[1]);
+    double at, mt;
+    if (!v_as_double_chk(vm, t->items[0], &at) || !v_as_double_chk(vm, t->items[1], &mt))
+      pyl_error(vm, EXC_TYPE, "utime: times must be numbers");  // 此前非数值静默当 0
+    buf.actime = (time_t)at;
+    buf.modtime = (time_t)mt;
     bp = &buf;
   }
 #ifdef _WIN32

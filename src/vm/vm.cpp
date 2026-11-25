@@ -880,8 +880,11 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
                          v_ptr(a)->tt == T_U32STR)) ||
         (v_is_ptr(b) && (v_ptr(b)->tt == T_INSTANCE || v_ptr(b)->tt == T_DECIMAL ||
                          v_ptr(b)->tt == T_U32STR)))) {
-    double x = v_as_double(vm, a), y = v_as_double(vm, b);
-    switch (op) {
+    // 非数值操作数（str / None / list / bytes …）不做数值运算（2026-11-25，审核报告"高危 4"）：
+    // 此前 v_as_double 静默给 0.0——1.5 + "abc" 得 1.5、None * 2.0 得 0.0、"ab" * 3.0 得 0.0。
+    // 落到尾部的 dunder / TypeError（CPython 同）
+    double x, y;
+    if (v_as_double_chk(vm, a, &x) && v_as_double_chk(vm, b, &y)) switch (op) {
       case OP_ADD: return v_dblv(x + y);
       case OP_SUB: return v_dblv(x - y);
       case OP_MUL: return v_dblv(x * y);

@@ -202,7 +202,9 @@ Str* format_value(VM& vm, Value v, Str* spec) {
       break;
     }
     case '%': {
-      double d = v_as_double(vm, v);
+      double d;
+      if (!v_as_double_chk(vm, v, &d))  // 同上：非数值不得静默当 0.0；报错口径同上方 'f'/'g'/'e' 分支
+        pyl_error(vm, EXC_VALUE, "Unknown format code '%%' for object of type '%s'", pyl_type_name(vm, v));
       if (prec < 0) prec = 6;
       char b[640];
       body = fmt_buf(vm, b, sizeof(b), "%.*f%%", prec, d * 100.0);
@@ -420,7 +422,11 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
         pyl_error(vm, EXC_TYPE, "%%%c format: an integer is required", type);
       n = snprintf(buf, sizeof(buf), spec, (long long)iv);
     } else {
-      double d = v_as_double(vm, av);
+      double d;
+      // 浮点类格式（%f / %e / %g）取实数：非数值报 TypeError（2026-11-25，审核报告"高危 4"）——
+      // 此前 v_as_double 静默给 0.0，"%f" % "hello" 得 "0.000000"
+      if (!v_as_double_chk(vm, av, &d))
+        pyl_error(vm, EXC_TYPE, "must be real number, not %s", pyl_type_name(vm, av));
       n = snprintf(buf, sizeof(buf), spec, d);
     }
     if (n < 0) n = 0;

@@ -42,6 +42,16 @@ double v_as_double(VM& vm, Value v) {  // notneedpin
   if (v_is_bigint(v)) return bi_to_double(vm, (BigInt*)v_ptr(v));  // 超界抛 OverflowError
   return 0.0;
 }
+// 受检版：非数值返回 false、不写 out。v_as_double 对非数值静默给 0.0——只该用在已经判过类型的
+// 地方；算术、math 取参、% 格式化这些入口要用这一版，否则 1.5 + "abc" 得 1.5、math.sqrt("x") 得 0.0
+//（2026-11-25，审核报告"高危 4"）
+bool v_as_double_chk(VM& vm, Value v, double* out) {  // notneedpin
+  if (v_is_double(v)) { *out = v_dbl(v); return true; }
+  int64_t i;
+  if (v_as_int64(vm, v, &i)) { *out = (double)i; return true; }
+  if (v_is_bigint(v)) { *out = bi_to_double(vm, (BigInt*)v_ptr(v)); return true; }  // 超界抛 OverflowError
+  return false;
+}
 static bool v_is_num(Value v) {  // notneedpin
   if (v_is_double(v) || v_is_int(v) || v == VAL_TRUE || v == VAL_FALSE) return true;
   if (!v_is_ptr(v)) return false;
