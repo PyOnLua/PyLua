@@ -96,7 +96,10 @@ static Proto* probe_stdlib_file(VM& vm, const char* stem,
                     : pyl_read_file((r + "/" + ent).c_str(), &len);
       if (!buf) continue;
       Proto* p = nullptr;
-      if (ext[1] == 'p') {  // .pyl 源码（ext[1]：'.pyl'='p' / '.plc'='l'）
+      // 看第 3 个字符：".pyl" 是 'y'、".plc" 是 'l'（两者的 ext[1] 都是 'p'——原先按 ext[1] 判，
+      // .plc 分支是死代码：急载名单等模块只有 .plc 时被当成源码编译，必然 FATAL；
+      // 2026-11-26，审核报告高危 25）
+      if (ext[2] == 'y') {  // .pyl 源码
         p = pyl_compile(vm, buf, len, chunk, modname);
         if (!p) {
           free(buf);
