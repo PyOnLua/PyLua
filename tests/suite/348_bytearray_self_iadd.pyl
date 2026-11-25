@@ -1,0 +1,15 @@
+# 致命 8：bytearray 自加（ba += ba）——扩容会重分配并释放旧块，源指针必须在扩容之后取
+#（修复前：1MB 的 bytearray 自加访问冲突崩溃）
+ba = bytearray(b"hello")
+ba += ba
+print(ba, len(ba))
+big = bytearray((i * 7) & 0xFF for i in range(1 << 20))
+big += big
+print(len(big), bytes(big[:4]), bytes(big[(1 << 20) - 4:(1 << 20) + 4]), big[-1])
+b2 = bytearray(b"ab") + bytearray(b"cd")
+b2 += b2
+print(b2)
+x = bytearray(b"12345")
+y = x
+x += y
+print(x is y, x)
