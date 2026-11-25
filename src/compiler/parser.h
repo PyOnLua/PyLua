@@ -1627,6 +1627,7 @@ struct Parser {
             Node* val = parse_expr();
             if (!val) return nullptr;
             n->names.push_back(nm);
+            val->kwarg = true;  // 值节点带标记：关键字实参不必在尾部（可先于 *xs / **d）
             n->kids.push_back(val);
             seen_kw = true;
           } else {

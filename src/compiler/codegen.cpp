@@ -431,67 +431,15 @@ struct Codegen {
             fs->nregs = callee + 1;
             return callee;
           }
-          // 慢路径：List 首元素 = 管道值；其余镜像 gen_call 慢路径（kw 尾部/star/dstar）
+          // 慢路径：List 首元素 = 管道值；其余经 gen_args_slow 装载（关键字 / * / ** 同普通调用）
           int callee = exp(fs, callee_ast);
           if (err.msg.size()) return 0;
           int lreg = fs->reg();
           fs->emit(mk_iABC(OP_NEWLIST, lreg, 0, 0));
           fs->emit(mk_iABC(OP_LIST_APPEND, lreg, piped, 0));
-          int kreg = 0;
-          bool kw_made = false;
-          size_t kw_offset = right->kids.size() - right->names.size();
-          size_t ki = 0;
-          for (size_t ai = 0; ai < right->kids.size(); ai++) {
-            Node* a = right->kids[ai];
-            if (a->unpack) {
-              int r = exp(fs, a);
-              if (err.msg.size()) return 0;
-              int f2 = fs->reg();
-              fs->emit(mk_iABx(OP_GETGLOBAL, f2, fs->kstr(fs->intern_c("__extend"))));
-              fs->emit(mk_iABC(OP_MOVE, f2 + 1, lreg, 0));
-              fs->emit(mk_iABC(OP_MOVE, f2 + 2, r, 0));
-              fs->emit(mk_iABC(OP_CALL, f2, 3, 0));
-              fs->nregs = f2;
-            } else if (a->dstar) {
-              if (!kw_made) {
-                kreg = fs->reg();
-                fs->emit(mk_iABC(OP_NEWDICT, kreg, 0, 0));
-                kw_made = true;
-              }
-              int r = exp(fs, a);
-              if (err.msg.size()) return 0;
-              int f2 = fs->reg();
-              fs->emit(mk_iABx(OP_GETGLOBAL, f2, fs->kstr(fs->intern_c("__merge"))));
-              fs->emit(mk_iABC(OP_MOVE, f2 + 1, kreg, 0));
-              fs->emit(mk_iABC(OP_MOVE, f2 + 2, r, 0));
-              fs->emit(mk_iABC(OP_CALL, f2, 3, 0));
-              fs->nregs = f2;
-            } else if (ai >= kw_offset) {
-              if (!kw_made) {
-                kreg = fs->reg();
-                fs->emit(mk_iABC(OP_NEWDICT, kreg, 0, 0));
-                kw_made = true;
-              }
-              fs->emit(mk_iABx(OP_LOADK, kreg + 1, fs->kstr(right->names[ki])));
-              fs->nregs = kreg + 2;
-              int r = exp(fs, a);
-              if (err.msg.size()) return 0;
-              fs->emit(mk_iABC(OP_MOVE, kreg + 2, r, 0));
-              fs->emit(mk_iABC(OP_DICT_INSERT, kreg, kreg + 1, kreg + 2));
-              fs->nregs = kreg + 1;
-              ki++;
-            } else {
-              int r = exp(fs, a);
-              if (err.msg.size()) return 0;
-              fs->emit(mk_iABC(OP_LIST_APPEND, lreg, r, 0));
-              // A4：值已入列表即消费——仅高水位时回落复用临时槽（解锁 250+ 实参；
-              // 常规调用保持原水位不动——存量 codegen 对参数区上方的活跃寄存器有
-              // 隐式依赖，无条件下沉在 threads+stress 下致值损坏，见审核轮复盘）
-              if (fs->nregs > 200)
-                fs->nregs = fs->nregs > lreg + 1 ? lreg + 1 : fs->nregs;
-            }
-          }
-          fs->emit(mk_iABC(OP_CALL_LIST, callee, lreg, kw_made ? kreg + 1 : 0));
+          int c_op = gen_args_slow(fs, right, lreg);
+          if (err.msg.size()) return 0;
+          fs->emit(mk_iABC(OP_CALL_LIST, callee, lreg, c_op));
           fs->nregs = callee + 1;
           return callee;
         }
@@ -973,6 +921,70 @@ struct Codegen {
     return f;
   }
 
+  // 慢路径实参装载（gen_call / 管道 / ?. 调用三处共用；2026-11-25 抽出）：位置实参（含 * 展开）
+  // 追加进 lreg 的 List，关键字实参与 ** 展开进 kreg 的 Dict。返回 CALL_LIST 的 C 操作数
+  //（0 = 无关键字实参）。关键字实参按值节点上的 kwarg 标记识别（2026-11-25，审核报告"高危 20"）：
+  // 原先按"关键字固定在 kids 尾部 names.size() 个"对齐——h(a=1, **d)、h(a=1, *xs) 里排在
+  // ** / * 之前的 a=1 被当成位置实参
+  int gen_args_slow(FnState* fs, Node* args, int lreg) {
+    int kreg = 0;
+    bool kw_made = false;
+    size_t ki = 0;
+    for (size_t ai = 0; ai < args->kids.size(); ai++) {
+      Node* a = args->kids[ai];
+      // 星号展开独立标志；NK_Comp.star 是"生成器实参"标志（f(x for x in y)）
+      if (a->unpack) {
+        int r = exp(fs, a);
+        if (err.msg.size()) return 0;
+        int f = fs->reg();
+        fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__extend"))));
+        fs->emit(mk_iABC(OP_MOVE, f + 1, lreg, 0));
+        fs->emit(mk_iABC(OP_MOVE, f + 2, r, 0));
+        fs->emit(mk_iABC(OP_CALL, f, 3, 0));
+        fs->nregs = f;
+      } else if (a->dstar) {
+        if (!kw_made) {
+          kreg = fs->reg();
+          fs->emit(mk_iABC(OP_NEWDICT, kreg, 0, 0));
+          kw_made = true;
+        }
+        int r = exp(fs, a);
+        if (err.msg.size()) return 0;
+        int f = fs->reg();
+        fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__merge"))));
+        fs->emit(mk_iABC(OP_MOVE, f + 1, kreg, 0));
+        fs->emit(mk_iABC(OP_MOVE, f + 2, r, 0));
+        fs->emit(mk_iABC(OP_CALL, f, 3, 0));
+        fs->nregs = f;
+      } else if (a->kwarg) {
+        if (!kw_made) {
+          kreg = fs->reg();
+          fs->emit(mk_iABC(OP_NEWDICT, kreg, 0, 0));
+          kw_made = true;
+        }
+        // 键先就位并预留寄存器，再求值（防值覆盖键槽）
+        fs->emit(mk_iABx(OP_LOADK, kreg + 1, fs->kstr(args->names[ki])));
+        fs->nregs = kreg + 2;
+        int r = exp(fs, a);
+        if (err.msg.size()) return 0;
+        fs->emit(mk_iABC(OP_MOVE, kreg + 2, r, 0));
+        fs->emit(mk_iABC(OP_DICT_INSERT, kreg, kreg + 1, kreg + 2));
+        fs->nregs = kreg + 1;
+        ki++;
+      } else {
+        int r = exp(fs, a);
+        if (err.msg.size()) return 0;
+        fs->emit(mk_iABC(OP_LIST_APPEND, lreg, r, 0));
+        // A4：值已入列表即消费——仅高水位时回落复用临时槽（解锁 250+ 实参；常规
+        // 调用保持原水位不动——存量 codegen 对参数区上方的活跃寄存器有隐式依赖，
+        // 无条件下沉在 threads+stress 下致值损坏，见审核轮复盘）
+        if (fs->nregs > 200)
+          fs->nregs = fs->nregs > lreg + 1 ? lreg + 1 : fs->nregs;
+      }
+    }
+    return kw_made ? kreg + 1 : 0;
+  }
+
   // ============ 调用 ============
   int gen_call(FnState* fs, Node* e) {
     // a?.m(args) / a??.m(args)：receiver 为 None（及 ??. 的方法缺失）→ 整体 None 且不求值实参
@@ -999,14 +1011,28 @@ struct Codegen {
         fs->set_sbx(jcall, OP_JMPF, isn, (int32_t)(fs->here() - jcall - 1));
         fs->emit(mk_iABC(OP_GETFIELD, callee, obj, fs->kstr(oa->str)));
       }
-      // 实参直写（与快路径同构）
-      for (size_t i = 0; i < e->kids.size(); i++) {
-        fs->nregs = callee + 2 + (int)i;
-        exp_to(fs, e->kids[i], callee + 1 + (int)i);
+      // 关键字 / * / ** 实参（2026-11-25，审核报告"高危 20"）：原先一律按位置直写——
+      // c?.m(q=1) 的 q=1 成了位置实参，c?.n(*[1, 2]) 把列表整个传了进去。接收者非 None 时
+      // 走与普通调用相同的慢路径装载；None 时照旧整体 None、实参不求值
+      bool complex_args = !e->names.empty();
+      for (Node* a : e->kids)
+        if (a->unpack || a->dstar) complex_args = true;
+      if (complex_args) {
+        int lreg = fs->reg();
+        fs->emit(mk_iABC(OP_NEWLIST, lreg, 0, 0));
+        int c_op = gen_args_slow(fs, e, lreg);
         if (err.msg.size()) return 0;
+        fs->emit(mk_iABC(OP_CALL_LIST, callee, lreg, c_op));
+      } else {
+        // 实参直写（与快路径同构）
+        for (size_t i = 0; i < e->kids.size(); i++) {
+          fs->nregs = callee + 2 + (int)i;
+          exp_to(fs, e->kids[i], callee + 1 + (int)i);
+          if (err.msg.size()) return 0;
+        }
+        fs->nregs = callee + 1 + (int)e->kids.size();
+        fs->emit(mk_iABC(OP_CALL, callee, (int)e->kids.size() + 1, 0));
       }
-      fs->nregs = callee + 1 + (int)e->kids.size();
-      fs->emit(mk_iABC(OP_CALL, callee, (int)e->kids.size() + 1, 0));
       fs->code[jend] = mk_iJ(OP_JMP, (int32_t)(fs->here() - jend - 1));
       fs->nregs = callee + 1;
       return callee;
@@ -1031,66 +1057,12 @@ struct Codegen {
       fs->nregs = callee + 1;
       return callee;
     }
-    // 慢路径：参数 List + kwargs Dict（关键字参数固定位于 kids 尾部 names.size() 个）
+    // 慢路径：参数 List + kwargs Dict（装载见 gen_args_slow）
     int lreg = fs->reg();
     fs->emit(mk_iABC(OP_NEWLIST, lreg, 0, 0));
-    int kreg = 0;
-    bool kw_made = false;
-    size_t kw_offset = e->kids.size() - e->names.size();
-    size_t ki = 0;
-    for (size_t ai = 0; ai < e->kids.size(); ai++) {
-      Node* a = e->kids[ai];
-      // 星号展开独立标志；NK_Comp.star 是"生成器实参"标志（f(x for x in y)）
-      if (a->unpack) {
-        int r = exp(fs, a);
-        if (err.msg.size()) return 0;
-        int f = fs->reg();
-        fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__extend"))));
-        fs->emit(mk_iABC(OP_MOVE, f + 1, lreg, 0));
-        fs->emit(mk_iABC(OP_MOVE, f + 2, r, 0));
-        fs->emit(mk_iABC(OP_CALL, f, 3, 0));
-        fs->nregs = f;
-      } else if (a->dstar) {
-        if (!kw_made) {
-          kreg = fs->reg();
-          fs->emit(mk_iABC(OP_NEWDICT, kreg, 0, 0));
-          kw_made = true;
-        }
-        int r = exp(fs, a);
-        if (err.msg.size()) return 0;
-        int f = fs->reg();
-        fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__merge"))));
-        fs->emit(mk_iABC(OP_MOVE, f + 1, kreg, 0));
-        fs->emit(mk_iABC(OP_MOVE, f + 2, r, 0));
-        fs->emit(mk_iABC(OP_CALL, f, 3, 0));
-        fs->nregs = f;
-      } else if (ai >= kw_offset) {
-        if (!kw_made) {
-          kreg = fs->reg();
-          fs->emit(mk_iABC(OP_NEWDICT, kreg, 0, 0));
-          kw_made = true;
-        }
-        // 键先就位并预留寄存器，再求值（防值覆盖键槽）
-        fs->emit(mk_iABx(OP_LOADK, kreg + 1, fs->kstr(e->names[ki])));
-        fs->nregs = kreg + 2;
-        int r = exp(fs, a);
-        if (err.msg.size()) return 0;
-        fs->emit(mk_iABC(OP_MOVE, kreg + 2, r, 0));
-        fs->emit(mk_iABC(OP_DICT_INSERT, kreg, kreg + 1, kreg + 2));
-        fs->nregs = kreg + 1;
-        ki++;
-      } else {
-        int r = exp(fs, a);
-        if (err.msg.size()) return 0;
-        fs->emit(mk_iABC(OP_LIST_APPEND, lreg, r, 0));
-        // A4：值已入列表即消费——仅高水位时回落复用临时槽（解锁 250+ 实参；常规
-        // 调用保持原水位不动——存量 codegen 对参数区上方的活跃寄存器有隐式依赖，
-        // 无条件下沉在 threads+stress 下致值损坏，见审核轮复盘）
-        if (fs->nregs > 200)
-          fs->nregs = fs->nregs > lreg + 1 ? lreg + 1 : fs->nregs;
-      }
-    }
-    fs->emit(mk_iABC(OP_CALL_LIST, callee, lreg, kw_made ? kreg + 1 : 0));
+    int c_op = gen_args_slow(fs, e, lreg);
+    if (err.msg.size()) return 0;
+    fs->emit(mk_iABC(OP_CALL_LIST, callee, lreg, c_op));
     fs->nregs = callee + 1;
     return callee;
   }

@@ -79,6 +79,8 @@ struct Node {
                                      // 生成器标志撞车：f(*[x for ...]) 曾被误判为
                                      // 生成器实参直通 → 星号丢失+列表推导式变惰性
                                      // 生成器+下游崩溃，v0.11 修复）
+  bool kwarg = false;                // 调用实参是 name=value 的值节点（名字在 NK_Call::names，按出现序）。
+                                     // 独立标记：关键字实参可以出现在 *xs / **d 之前（2026-11-25）
   bool paren_tuple = false;  // 显式括号 tuple（单元素 (x,)）；NK_Comp 上复用为 dict comp 标志
   bool setlike = false;      // NK_Comp：集合推导式标志
   bool async_fn = false;     // NK_Def：async def
