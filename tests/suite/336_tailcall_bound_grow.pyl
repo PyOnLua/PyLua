@@ -1,0 +1,19 @@
+# 336：绑定方法尾调用 × 搬栈（审核报告致命 5 第一处）
+# TAILCALL 的 bound 解包循环里 stack_grow 可能搬迁并释放旧栈；之后必须重取 base，
+# 否则 close_upvals_from(base) / base_off 用的是旧栈指针，做越界 memmove。
+# 触发条件：当前帧落在栈顶余量 < 67 槽处——非尾递归逐层下探，叶子处做绑定方法尾调用，
+# 总有一层的帧正好落在这个窗口里。修复前：访问冲突崩溃（0xc0000005）。
+class K:
+    def m(self, x):
+        return x + 1
+k = K()
+def rec(n):
+    if n == 0:
+        return k.m(1)          # bound-method tail call, frame near the stack top
+    return rec(n - 1) + 0      # non-tail: frames stay
+bad = 0
+for d in range(1, 3000):
+    if rec(d) != 2:
+        bad += 1
+print('bad', bad)
+print('ok')
