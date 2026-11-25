@@ -504,18 +504,25 @@ Value pyl_arith_inplace(VM& vm, Op op, Value a, Value b) {
       case OP_MUL:
         if (o->tt == T_LIST) { inplace_list_imul(vm, (List*)o, b); return a; }
         break;
+      // 集合原位运算只对可变集做（2026-11-25，审核报告"高危 2"）：frozenset 原先也进这些分支——
+      // &=-、^= 经 dict_del 绕过不可变保护，把冻结集合原地改了（作字典键的 frozenset 被改后查不到）；
+      // |= 在 set_add 处才抛 AttributeError，此时 ^= 已经把集合清空。冻结集落到下方的 pyl_arith：
+      // 它按 frozen 建新集合，结果重新绑定——CPython 语义
       case OP_BOR:
-        if (o->tt == T_SET) { inplace_set_ior(vm, (Set*)o, b); return a; }
+        if (o->tt == T_SET) {
+          if (((Set*)o)->frozen) break;
+          inplace_set_ior(vm, (Set*)o, b); return a;
+        }
         if (o->tt == T_DICT) { inplace_dict_ior(vm, (Dict*)o, b); return a; }
         break;
       case OP_BAND:
-        if (o->tt == T_SET) { inplace_set_binop(vm, (Set*)o, b, 0); return a; }
+        if (o->tt == T_SET && !((Set*)o)->frozen) { inplace_set_binop(vm, (Set*)o, b, 0); return a; }
         break;
       case OP_SUB:
-        if (o->tt == T_SET) { inplace_set_binop(vm, (Set*)o, b, 1); return a; }
+        if (o->tt == T_SET && !((Set*)o)->frozen) { inplace_set_binop(vm, (Set*)o, b, 1); return a; }
         break;
       case OP_BXOR:
-        if (o->tt == T_SET) { inplace_set_binop(vm, (Set*)o, b, 2); return a; }
+        if (o->tt == T_SET && !((Set*)o)->frozen) { inplace_set_binop(vm, (Set*)o, b, 2); return a; }
         break;
       default: break;
     }
@@ -645,6 +652,7 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
       (op == OP_BOR || op == OP_BAND || op == OP_SUB || op == OP_BXOR)) {
     Set* x = (Set*)v_ptr(a), * y = (Set*)v_ptr(b);
     // 构造窗（2026-11-23）：dict_set 实例键的 __hash__/__eq__ 重入可触发 GC，out 仅存 C 局部
+    // 结果类型跟随左操作数（CPython 同：{1, 2} | frozenset({3}) 得 set，反过来才是 frozenset）
     Rooted<Set*> out(vm, pyl_new_set(vm, x->frozen != 0));
     Value vo;
     switch (op) {
