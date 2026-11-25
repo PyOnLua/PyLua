@@ -1,0 +1,12 @@
+# 致命 11：编码表二分查找无符号下溢。gb18030 恒走内置表：U+0080..U+00A3 全在表首项 U+00A4 之前，
+# 修复前 "\u00a0".encode("gb18030") 段错误（全平台、strict/replace/ignore 都崩）。合法 Python，期望输出取自 CPython。
+for cp in list(range(0x0080, 0x00A5)) + [0x20AC, 0x4E00, 0x9FFF, 0xFFFD, 0x1F600, 0x10FFFF, 0x7F, 0xFFFF]:
+    ch = chr(cp)
+    try:
+        b = ch.encode("gb18030")
+        print(hex(cp), b.hex(), b.decode("gb18030") == ch)
+    except UnicodeEncodeError:
+        print(hex(cp), '-')
+print("\u00a0".encode("gb18030"), "\u00a0".encode("gb18030", "replace"), "\u00a0".encode("gb18030", "ignore"))
+print("中".encode("gb18030").decode("gb18030"), "😀".encode("gb18030").hex())
+print('done')
