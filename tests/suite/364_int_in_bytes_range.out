@@ -1,0 +1,13 @@
+0 in 00 -> True
+255 in ff -> True
+256 in 00 ValueError byte must be in range(0, 256)
+257 in 01 ValueError byte must be in range(0, 256)
+-1 in ff ValueError byte must be in range(0, 256)
+300 in bytearray([44]) ValueError byte must be in range(0, 256)
+2**64 in empty ValueError byte must be in range(0, 256)
+(1<<64)+65 in [0] ValueError byte must be in range(0, 256)
+-(1<<70) in 01 ValueError byte must be in range(0, 256)
+3.0 in 03 TypeError ?!?
+str in bytes TypeError ?!?
+True False True True True True True True
+done
