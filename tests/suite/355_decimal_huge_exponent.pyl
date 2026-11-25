@@ -1,0 +1,25 @@
+# 致命 17：decimal 巨指数 / hash 位数 / as_integer_ratio（期望输出取自本实现）。
+# 修复前：float / int / hash 三个入口在 Decimal("1E+100000000000") 上进程直接消失（std::terminate，无报错）；
+# hash(350 位小数) 抛 OverflowError。CPython：float 得 inf / -inf / 0.0，hash 正常返回整数；
+# int 与 as_integer_ratio 在 CPython 是 MemoryError，本实现抛 OverflowError（都是可捕获的异常）。
+import decimal
+from decimal import Decimal
+print(float(Decimal("1E+100000000000")), float(Decimal("-1E+100000000000")), float(Decimal("1E-100000000000")))
+def try_(tag, fn):
+    try:
+        r = fn()
+        print(tag, 'ok', type(r).__name__)
+    except Exception as e:
+        print(tag, type(e).__name__)
+try_('int huge', lambda: int(Decimal("1E+100000000000")))
+try_('hash huge', lambda: hash(Decimal("1E+100000000000")))
+try_('ratio huge', lambda: Decimal("1E-100000000000").as_integer_ratio())
+h350 = hash(Decimal("0." + "1" * 350))
+print('hash350', type(h350).__name__, h350 == hash(Decimal("0." + "1" * 349 + "10")))
+d = {Decimal("2.5"): 1, 2.5: 2, Decimal(7): 3, 7: 4}
+print(d[Decimal("5") / 2], d[Decimal("14") / 2], len(d))
+print(float(Decimal("1" + "0" * 400)), float(Decimal("-123.456e500")), float(Decimal("1e-400")))
+print(int(Decimal("1E+5")), Decimal("1E+5") == 100000, hash(Decimal("1E+5")) == hash(100000))
+print(Decimal("1E+5").as_integer_ratio(), Decimal("2.5").as_integer_ratio(), Decimal("-3").as_integer_ratio())
+print(Decimal("123.456").as_integer_ratio()[1], Decimal("0.5").as_integer_ratio())
+print('done')

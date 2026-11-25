@@ -562,6 +562,12 @@ static BigInt* dec_bi_from_parsed(VM& vm, const DecParsed& p, bool keep_frac) { 
   std::string s;
   if (p.neg) s.push_back('-');
   if (p.exp10 >= 0) {
+    // 巨指数护栏（2026-11-25，审核报告"致命 17"）：exp10 来自用户输入（Decimal("1E+100000000000")），
+    // 按它分配 std::string 在 -fno-exceptions 下分配失败只能 std::terminate——进程直接消失，没有任何
+    // 报错（float / int / hash 三个入口实测如此）。展开后超过百万位就抛 OverflowError，交给脚本
+    constexpr int64_t DEC_MAX_EXPAND_DIGITS = 1000000;
+    if (p.exp10 > DEC_MAX_EXPAND_DIGITS - (int64_t)p.digits.size())
+      pyl_error(vm, EXC_OVERFLOW, "decimal: exponent too large to expand to an integer");
     s += p.digits + std::string((size_t)p.exp10, '0');
   } else if (!keep_frac) {  // 截断（int() 语义）
     int64_t k = -p.exp10;
@@ -583,6 +589,7 @@ uint64_t dec_hash(VM& vm, Decimal* dec) {
   if (mpd_isinfinite(d)) return dec_mix64(0x7FF0000000000000ull);  // pyl_hash(float inf) 同值
   if (mpd_iszero(d)) return dec_mix64(0);
   char* scis = mpd_to_sci(d, 1);
+  if (!scis) pyl_error(vm, EXC_MEMORY, "decimal: out of memory");
   DecParsed p = dec_parse_sci(scis);
   mpd_free(scis);
   if (p.special) return dec_mix64(0x7FF0000000000000ull);  // 防御（Inf 已处理）
@@ -596,23 +603,31 @@ uint64_t dec_hash(VM& vm, Decimal* dec) {
   while (k > 0 && digs.size() > 1 && digs.back() == '0') { digs.pop_back(); k--; }
   // 精确双探针：dv = num/10^k（近似）；decimal(dv 的精确展开) == d ⟺ d 是 double 值
   //（num/k 均取剥零后的 digs——'2.50' 与 '2.5' 归一同途）
+  // 位数控在 double 范围内（2026-11-25，审核报告"致命 17"）：此前把未剥位的 digits 整个交给
+  // bi_to_double——超过 309 位的小数 hash() 抛 OverflowError（CPython 正常）。先按 330 位剥尾
+  //（同 dec_to_double）；整数部分本身就超过 309 位时不可能等于某个 double 值，跳过探针
   {
-    DecParsed q2 = p;
-    q2.digits = digs;
-    BigInt* num = dec_bi_from_parsed(vm, q2, true);
-    Rooted<BigInt*> rn(vm, num);
-    double dn = bi_to_double(vm, num);
-    double dv = k <= 308 ? dn / pow(10.0, (double)k) : dn * pow(10.0, (double)(-k));
-    if (dv != 0.0 && dv == dv && dv != HUGE_VAL && dv != -HUGE_VAL) {
-      Value back = dec_from_double_exact(vm, dv);
-      uint32_t st = 0;
-      int cr = mpd_qcmp(dec_ptr(back), d, &st);
-      if (cr == 0) {  // 与 float 哈希一致（object.cpp pyl_hash T_DOUBLE 分支同式）
-        double dd = dv;
-        if (dd == 0.0) dd = 0.0;
-        if (fabs(dd) < 4e18 && dd == (double)(int64_t)dd)
-          return dec_mix64((uint64_t)(int64_t)dd);
-        return dec_mix64(__builtin_bit_cast(uint64_t, dd) & ~0x8000000000000000ull);
+    int64_t k2 = k;
+    std::string d2 = digs;
+    while (d2.size() > 330 && k2 > 0) { d2.pop_back(); k2--; }
+    if (d2.size() <= 309) {
+      DecParsed q2 = p;
+      q2.digits = d2;
+      BigInt* num = dec_bi_from_parsed(vm, q2, true);
+      Rooted<BigInt*> rn(vm, num);
+      double dn = bi_to_double(vm, num);
+      double dv = k2 <= 308 ? dn / pow(10.0, (double)k2) : dn * pow(10.0, (double)(-k2));
+      if (dv != 0.0 && dv == dv && dv != HUGE_VAL && dv != -HUGE_VAL) {
+        Value back = dec_from_double_exact(vm, dv);
+        uint32_t st = 0;
+        int cr = mpd_qcmp(dec_ptr(back), d, &st);
+        if (cr == 0) {  // 与 float 哈希一致（object.cpp pyl_hash T_DOUBLE 分支同式）
+          double dd = dv;
+          if (dd == 0.0) dd = 0.0;
+          if (fabs(dd) < 4e18 && dd == (double)(int64_t)dd)
+            return dec_mix64((uint64_t)(int64_t)dd);
+          return dec_mix64(__builtin_bit_cast(uint64_t, dd) & ~0x8000000000000000ull);
+        }
       }
     }
   }
@@ -671,6 +686,7 @@ Value dec_to_int(VM& vm, Decimal* dec) {
   if (mpd_isinfinite(d))
     pyl_error(vm, EXC_OVERFLOW, "cannot convert Infinity to integer");
   char* scis = mpd_to_sci(d, 1);
+  if (!scis) pyl_error(vm, EXC_MEMORY, "decimal: out of memory");
   DecParsed p = dec_parse_sci(scis);
   mpd_free(scis);
   BigInt* b = dec_bi_from_parsed(vm, p, false);  // 截断向零（CPython int() 语义）
@@ -682,8 +698,16 @@ double dec_to_double(VM& vm, Decimal* dec) {  // notneedpin
   if (mpd_isnan(d)) return std::numeric_limits<double>::quiet_NaN();
   if (mpd_isinfinite(d)) return mpd_sign(d) ? -HUGE_VAL : HUGE_VAL;
   char* scis = mpd_to_sci(d, 1);
+  if (!scis) pyl_error(vm, EXC_MEMORY, "decimal: out of memory");
   DecParsed p = dec_parse_sci(scis);
   mpd_free(scis);
+  // 整数部分超过 double 范围（≥ 310 位）：直接 ±inf（CPython 同），不去构造巨整数
+  //（巨指数的整数展开有百万位上限，见 dec_bi_from_parsed；2026-11-25，审核报告"致命 17"）
+  {
+    int64_t int_digits = p.exp10 >= 0 ? p.exp10 + (int64_t)p.digits.size()
+                                      : std::max<int64_t>(0, (int64_t)p.digits.size() + p.exp10);
+    if (int_digits > 309) return p.neg ? -HUGE_VAL : HUGE_VAL;
+  }
   if (p.exp10 >= 0) {
     BigInt* b = dec_bi_from_parsed(vm, p, false);
     return bi_to_double(vm, b);

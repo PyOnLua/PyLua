@@ -305,6 +305,7 @@ static Value dm_as_tuple(VM& vm, uint32_t ab, int, Dict*) {  // notneedpin
     t = pyl_new_tuple(vm, iv3, 3);
   } else {
     char* scis = mpd_to_sci(d, 1);
+    if (!scis) pyl_error(vm, EXC_MEMORY, "decimal: out of memory");
     DecParsed p = dec_parse_sci(scis);
     mpd_free(scis);
     List* lst = pyl_new_list(vm);
@@ -325,10 +326,19 @@ static Value dm_as_integer_ratio(VM& vm, uint32_t ab, int, Dict*) {  // notneedp
   if (mpd_isspecial(d))
     pyl_error(vm, EXC_VALUE, "cannot convert Infinity or NaN to integer ratio");
   char* scis = mpd_to_sci(d, 1);
+  if (!scis) pyl_error(vm, EXC_MEMORY, "decimal: out of memory");
   DecParsed p = dec_parse_sci(scis);
   mpd_free(scis);
+  // 巨指数护栏（2026-11-25，审核报告"致命 17"）：分母串按 10^k 现造，k 来自用户输入
+  //（Decimal("1E-100000000000").as_integer_ratio()）——std::string 分配失败在 -fno-exceptions 下
+  // 只能 std::terminate。超过百万位抛 OverflowError
+  if (p.exp10 > 1000000 || p.exp10 < -1000000)
+    pyl_error(vm, EXC_OVERFLOW, "decimal: exponent too large for as_integer_ratio");
   int64_t k = p.exp10 < 0 ? -p.exp10 : 0;
-  std::string nstr = (p.neg ? "-" : "") + p.digits;
+  // 正指数：值 = digits × 10^exp10，本身就是整数——分子补零、分母为 1。此前把正指数直接丢掉：
+  // Decimal("1E+5").as_integer_ratio() 得 (1, 1)，CPython 是 (100000, 1)
+  std::string nstr = (p.neg ? "-" : "") + p.digits +
+                     (p.exp10 > 0 ? std::string((size_t)p.exp10, '0') : "");
   bool okn = false, okd = false;
   BigInt* num = bi_from_dec(vm, nstr.c_str(), (uint32_t)nstr.size(), &okn);
   BigInt* den = nullptr;

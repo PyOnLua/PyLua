@@ -1,0 +1,11 @@
+inf -inf 0.0
+int huge OverflowError
+hash huge OverflowError
+ratio huge OverflowError
+hash350 int True
+2 4 2
+inf -inf 0.0
+100000 True True
+(100000, 1) (5, 2) (-3, 1)
+125 (1, 2)
+done
