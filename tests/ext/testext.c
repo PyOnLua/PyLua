@@ -164,6 +164,29 @@ static pyl_value f_raise_demo(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   return PYL_NONE;  // 不可达
 }
 
+// 审核报告致命 31 回归：pcall 调起的回调里经 raise_demo 抛错之后，本函数自己的实参 /
+// 关键字实参必须仍按本帧读取（ext_trampoline 加本地落点之前，vm.ext_* 残留着内层
+// raise_demo 那一帧的值：位置实参读到已清的栈槽、关键字实参读不到）。
+// 返回 [err, 第 2 个位置实参, 关键字 k, 位置实参数]
+static pyl_value f_probe_after_error(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                                     int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  if (nargs != 2) api->raise(vm, "probe_after_error expects 2 args");
+  pyl_value args[1];
+  args[0] = api->arg(vm, 1);
+  int err = 0;
+  api->pcall(vm, api->arg(vm, 0), args, 1, &err);  // 回调内 raise → err=1
+  pyl_value out = api->new_list(vm);
+  int h = api->pin(vm, out);
+  pyl_value kv = api->kwarg(vm, "k");
+  api->list_push(vm, out, api->new_int(vm, err));
+  api->list_push(vm, out, api->arg(vm, 1));
+  api->list_push(vm, out, kv == PYL_UNDEF ? PYL_NONE : kv);
+  api->list_push(vm, out, api->new_int(vm, api->nargs(vm)));
+  api->unpin(vm, h);
+  return out;
+}
+
 // ---------------- T_PLUGIN 对象（Counter）----------------
 typedef struct {
   long long n;
@@ -313,6 +336,7 @@ pyl_value pyl_module_testext(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   api->module_set(vm, m, "write_attr", api->new_function(vm, f_write_attr, NULL));
   api->module_set(vm, m, "call_fn", api->new_function(vm, f_call_fn, NULL));
   api->module_set(vm, m, "raise_demo", api->new_function(vm, f_raise_demo, NULL));
+  api->module_set(vm, m, "probe_after_error", api->new_function(vm, f_probe_after_error, NULL));
   api->module_set(vm, m, "make", api->new_function(vm, f_make, NULL));
   api->module_set(vm, m, "stats", api->new_function(vm, f_stats, NULL));
   api->module_set(vm, m, "churn", api->new_function(vm, f_churn, NULL));

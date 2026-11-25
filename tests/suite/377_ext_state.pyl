@@ -1,0 +1,22 @@
+# 377_ext_state — 致命 31：插件函数经 api->pcall 调脚本、脚本里再调另一个插件函数并由它直接
+# api->raise 抛错。longjmp 穿过内层蹦床之后，外层插件函数自己的位置实参 / 关键字实参必须仍能按
+# 本帧读到（PyOnLua 特有口径，期望手工核验冻结——CPython 无插件机制）。
+# 修复前：外层读到的是内层那一帧的登记——第 2 个位置实参变成 None、关键字 k 读不到。
+# 依赖 build/testext.pil（build.sh 产物，含 probe_after_error）；suite 自仓库根运行。
+import sys
+sys.path.append('build')
+import testext
+
+
+def cb_raises(x):
+    testext.raise_demo()          # 内层插件函数直接 raise（noreturn）
+
+
+def cb_ok(x):
+    return x
+
+
+r = testext.probe_after_error(cb_raises, 42, k='kw')
+print('after error:', r)
+print('no error:', testext.probe_after_error(cb_ok, 7, k='z'))
+print('no kwargs:', testext.probe_after_error(cb_raises, 5))
