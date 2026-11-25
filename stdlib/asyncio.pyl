@@ -232,6 +232,14 @@ class _EventLoop:
                 for ev in __aio_poll_take(timeout_ms):
                     _aio_dispatch(ev)
                 return
+            # POSIX 就绪型后端的同步快路径（2026-11-26）：连接 / 发送可能当场完成——事件已入队、
+            # 没有在途 watcher，__aio_pending() 为 0。先非阻塞取一次，否则被当成"没有可等待的
+            # 东西"：有 timer 时干睡到到期，没有 timer 直接误报死锁
+            done = __aio_poll_take(0)
+            if len(done) > 0:
+                for ev in done:
+                    _aio_dispatch(ev)
+                return
             if nearest is not None:
                 d = nearest - self.time()
                 if d > 0:
