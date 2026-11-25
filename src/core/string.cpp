@@ -167,8 +167,16 @@ Str* pyl_str_fmt(VM& vm, const char* fmt, ...) {  // notneedpin
 // alloc_fn——不走 pyl_realloc_checked（其失败会 pyl_error，异常展开期再抛=再 longjmp
 // 回同一落地→同帧重来死循环）。失败只置 failed，旧块完好
 __attribute__((noinline)) static void sb_grow(VM& vm, StrBuf* sb, uint32_t n) {  // notneedpin
+  // 需求量按 64 位算并设上限（2026-11-25，审核报告"高危 9"）：len + n 是 uint32 相加，回绕后
+  // (a) 这里的倍增循环翻到 2^31 再乘 2 回绕成 0 永不退出；(b) need() 里回绕成小值则不扩容，
+  // put 直接 memcpy 越界。上限 2^31——与 StrBuf 各调用方的 uint32 长度域一致
+  uint64_t want = (uint64_t)sb->len + n;
+  if (want > 0x7FFFFFFFull) {
+    if (sb->nofail) { sb->failed = 1; return; }  // 不抛错扩容（vm.tb）：置失败位，旧块完好
+    pyl_error(vm, EXC_OVERFLOW, "string too large");
+  }
   uint32_t nc = sb->cap ? sb->cap : 64;
-  while (nc < sb->len + n) nc *= 2;
+  while (nc < want) nc *= 2;
   if (sb->nofail) {
     char* q = (char*)vm.alloc_fn(vm.alloc_ud, sb->p, sb->cap, nc);
     if (!q) { sb->failed = 1; return; }
@@ -185,7 +193,7 @@ void StrBuf::need(VM& vm, uint32_t n) {  // notneedpin
     if (len) return;
     failed = 0;
   }
-  if (len + n <= cap) return;
+  if ((uint64_t)len + n <= cap) return;  // 64 位比较：len + n 回绕成小值会误判为无需扩容
   sb_grow(vm, this, n);
 }
 void StrBuf::put(VM& vm, const char* s, uint32_t n) {  // notneedpin
