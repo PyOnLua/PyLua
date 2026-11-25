@@ -1,0 +1,21 @@
+# 385_venv_nosite — 审核报告高危 26：init_venv 的 site-packages 候选表声明了 3 项只初始化 2 项，
+# 第 3 项是空指针——目录里有 pyvenv.cfg、但 Lib/site-packages 与 lib/site-packages 都不存在时，
+# 拼路径用到 nullptr，修复前直接崩溃（0xC0000005）。合法 Python 的调用形态；返回值为本实现口径
+#（期望手工核验冻结：CPython 无 sys._init_venv）。suite 自仓库根运行。
+import os
+import sys
+
+D = 'build/_385_venv'
+if not os.path.exists(D):
+    os.mkdir(D)
+f = open(D + '/pyvenv.cfg', 'w')
+f.write('home = /usr/bin\ninclude-system-site-packages = false\nversion = 3.12.0\n')
+f.close()
+r = sys._init_venv(D)          # 无 site-packages：不得崩溃
+print('no site-packages:', r)
+if not os.path.exists(D + '/Lib'):
+    os.mkdir(D + '/Lib')
+if not os.path.exists(D + '/Lib/site-packages'):
+    os.mkdir(D + '/Lib/site-packages')
+print('with site-packages:', sys._init_venv(D))
+print('on path:', D + '/Lib/site-packages' in sys.path)

@@ -427,7 +427,9 @@ static bool init_venv_impl(VM& vm, const char* root) {
   txt = nullptr;  // R12：规范 §8 释放后置空
   namespace fs = std::filesystem;
   // site-packages 候选：Win Lib/、POSIX lib/python3.10/、本仓简形 lib/
-  const char* TAILS[3] = {"Lib/site-packages", "lib/site-packages"};
+  //（2026-11-26，审核报告高危 26：原声明为 TAILS[3] 只给 2 项，第 3 项是 nullptr——前两种形态都
+  // 不存在时执行 std::string(root) + "/" + nullptr，含 pyvenv.cfg 而无 site-packages 的目录即崩溃）
+  const char* TAILS[2] = {"Lib/site-packages", "lib/site-packages"};
   std::vector<std::string> adds;
   // 每 root 只取首个命中形态：大小写不敏感 FS（Win）下 Lib/ 与 lib/ 同目录，
   // 多形态同命中会把同一 site-packages 加两遍（字面查重拦不住大小写异形）
