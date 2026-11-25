@@ -170,6 +170,8 @@ static int x_typeof(pyl_vm*, pyl_value val) {  // notneedpin
     case T_TYPE: return PYL_T_TYPE;
     case T_INSTANCE: return PYL_T_INSTANCE;
     case T_PLUGIN: return PYL_T_PLUGIN;
+    // 装盒的整数（超出 48 位的整数与全部 bigint 都是 T_INT64 / T_BIGINT 对象；2026-11-26，审核报告高危 35）
+    case T_INT64: case T_BIGINT: return PYL_T_INT;
     default: return PYL_T_OTHER;
   }
 }
@@ -361,6 +363,9 @@ static int64_t x_len(pyl_vm* v, pyl_value val, int* err) {
 }
 static pyl_value x_getattr(pyl_vm* v, pyl_value obj, const char* name, int* err) {
   VM& vm = as_vm(v);
+  // err 是入出参：成功路径也要清零（2026-11-26，审核报告高危 35——原先只在出错时置 1，
+  // 调用方复用同一个变量时上一轮的 1 会把本次成功误判成失败；同文件 x_truth / x_len / x_pcall 同口径）
+  if (err) *err = 0;
   if (!name || !*name) { if (err) *err = 1; return PYL_NONE; }
   Value a[2] = {obj, v_ptrv(pyl_str_new(vm, name, (uint32_t)strlen(name), false))};
   int rc;
@@ -371,6 +376,7 @@ static pyl_value x_getattr(pyl_vm* v, pyl_value obj, const char* name, int* err)
 }
 static pyl_value x_getitem(pyl_vm* v, pyl_value obj, pyl_value key, int* err) {
   VM& vm = as_vm(v);
+  if (err) *err = 0;  // 同上
   Value a[2] = {obj, key};
   int rc;
   pyl_value out = prot_call(vm, t_getitem, a, 2, &rc);

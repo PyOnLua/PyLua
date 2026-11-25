@@ -187,6 +187,34 @@ static pyl_value f_probe_after_error(const pyl_ApiV1* api, pyl_vm* vm, uint32_t 
   return out;
 }
 
+// 审核报告高危 35 回归①：api->typeof 对装盒的整数（超出 48 位、bigint）须报 PYL_T_INT
+static pyl_value f_typeof_of(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                             int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  if (nargs != 1) api->raise(vm, "typeof_of expects 1 arg");
+  return api->new_int(vm, api->type(vm, api->arg(vm, 0)));
+}
+
+// 审核报告高危 35 回归②：err 是入出参——失败一次之后，同一个变量在成功路径上必须被清零。
+// 返回 err_after_getattr * 10 + err_after_getitem（期望 0）
+static pyl_value f_err_reuse(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                             int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  if (nargs != 2) api->raise(vm, "err_reuse expects 2 args");
+  pyl_value obj = api->arg(vm, 0);
+  pyl_value seq = api->arg(vm, 1);
+  int err = 0;
+  api->getattr(vm, obj, "no_such_attr_zzz", &err);  // 失败：err = 1
+  api->getattr(vm, obj, "x", &err);                 // 成功：err 须回到 0
+  int e1 = err;
+  err = 0;
+  int h = api->pin(vm, seq);
+  api->getitem(vm, seq, api->new_int(vm, 999), &err);  // 失败：err = 1
+  api->getitem(vm, seq, api->new_int(vm, 0), &err);    // 成功：err 须回到 0
+  api->unpin(vm, h);
+  return api->new_int(vm, e1 * 10 + err);
+}
+
 // ---------------- T_PLUGIN 对象（Counter）----------------
 typedef struct {
   long long n;
@@ -337,6 +365,8 @@ pyl_value pyl_module_testext(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   api->module_set(vm, m, "call_fn", api->new_function(vm, f_call_fn, NULL));
   api->module_set(vm, m, "raise_demo", api->new_function(vm, f_raise_demo, NULL));
   api->module_set(vm, m, "probe_after_error", api->new_function(vm, f_probe_after_error, NULL));
+  api->module_set(vm, m, "typeof_of", api->new_function(vm, f_typeof_of, NULL));
+  api->module_set(vm, m, "err_reuse", api->new_function(vm, f_err_reuse, NULL));
   api->module_set(vm, m, "make", api->new_function(vm, f_make, NULL));
   api->module_set(vm, m, "stats", api->new_function(vm, f_stats, NULL));
   api->module_set(vm, m, "churn", api->new_function(vm, f_churn, NULL));

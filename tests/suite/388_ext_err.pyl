@@ -1,0 +1,15 @@
+# 388_ext_err — 审核报告高危 35：插件 C ABI 的两处（PyOnLua 特有口径，期望手工核验冻结）。
+# ① api->typeof 对装盒的整数（超出 48 位、bigint）须报 PYL_T_INT（此前落到 OTHER）；
+# ② api->getattr / getitem 的 err 是入出参，成功路径必须清零（此前失败一次后一直报 1）。
+# 依赖 build/testext.pil（含 typeof_of / err_reuse）；suite 自仓库根运行。
+import sys
+sys.path.append('build')
+import testext
+
+# PYL_T_*（host/pylua_ext.h）：NONE=0 BOOL=1 INT=2 FLOAT=3 STR=4 BYTES=5 LIST=6
+class V:
+    x = 1
+ints = [testext.typeof_of(v) for v in (5, 2**47, 2**62, -2**70)]
+print('ints all PYL_T_INT:', ints == [2, 2, 2, 2], ints)
+print(testext.typeof_of('s'), testext.typeof_of(1.5), testext.typeof_of(None), testext.typeof_of([1]))
+print('err reuse:', testext.err_reuse(V(), [10, 20]))
