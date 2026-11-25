@@ -2097,6 +2097,29 @@ static void test_gc_full_midprop() {
   mark("[gfull] done\n");
 }
 
+// 审核报告致命 18：分配失败留下的"计数非零、指针为空"的 Proto 被遍历时不崩。
+// 构造点（finish_proto / alloc_proto）已改成"指针到手才写计数"，这里是遍历侧的兜底
+static void test_half_built_proto() {
+  mark("[hproto] enter\n");
+  VM* vm = vm_create();
+  Proto* p = (Proto*)gc_alloc(*vm, T_PROTO, sizeof(Proto));
+  memset((char*)p + sizeof(GCObject), 0, sizeof(Proto) - sizeof(GCObject));
+  p->nk = 3;             p->k = nullptr;
+  p->nprotos = 2;        p->protos = nullptr;
+  p->nupvals = 2;        p->upvals = nullptr;
+  p->nparam_names = 1;   p->param_names = nullptr;
+  p->nkwonly = 1;        p->kwonly_names = nullptr;
+  uint32_t h = gc_pin(*vm, v_ptrv(p));
+  gc_full(*vm);  // 挂根 → 遍历 → 修复前对空指针取下标
+  gc_full(*vm);
+  CHECK(gf_on_heap(*vm, (GCObject*)p));
+  gc_unpin(*vm, h);
+  gc_full(*vm);
+  CHECK(!gf_on_heap(*vm, (GCObject*)p));  // 解除挂根后连同空数组一起回收
+  vm_destroy(vm);
+  mark("[hproto] done\n");
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
@@ -2141,6 +2164,7 @@ int main(int argc, char** argv) {
     {"rem_dedup", test_rem_dedup},
     {"inc_barrier", test_inc_barrier},
     {"gc_full_midprop", test_gc_full_midprop},
+    {"half_built_proto", test_half_built_proto},
   };
   for (const Entry& e : T) {
     bool run = argc <= 1;

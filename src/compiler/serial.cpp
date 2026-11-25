@@ -249,25 +249,49 @@ static Proto* alloc_proto(VM& vm, uint32_t ncode, uint32_t nk, uint32_t nprotos,
                           uint32_t nupvals, uint32_t nparams, uint32_t ntry, uint32_t nkwo) {
   Proto* p = (Proto*)gc_alloc(vm, T_PROTO, sizeof(Proto));
   memset((char*)p + sizeof(GCObject), 0, sizeof(Proto) - sizeof(GCObject));
-  p->ncode = ncode;
-  p->code = (Instruction*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (ncode + 1) * sizeof(Instruction));
-  p->lines = (uint32_t*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (ncode + 1) * sizeof(uint32_t));
-  p->nk = nk;
-  p->k = (Value*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (nk + 1) * sizeof(Value));
-  p->nprotos = (uint16_t)nprotos;
-  p->protos = (Proto**)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (nprotos + 1) * sizeof(Proto*));
-  p->nupvals = (uint8_t)nupvals;
-  p->upvals = (UpvalDesc*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (nupvals + 1) * sizeof(UpvalDesc));
-  p->nparam_names = (uint8_t)nparams;
-  p->param_names = (Str**)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (nparams + 1) * sizeof(Str*));
-  p->ntry = (uint16_t)ntry;
-  p->tryb = (TryBlock*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (ntry + 1) * sizeof(TryBlock));
-  p->nkwonly = (uint8_t)nkwo;
-  p->kwonly_names = (Str**)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (nkwo + 1) * sizeof(Str*));
-  // A10：分配失败判空（自定义分配器可返 null；直 memcpy 即空指针写）
-  if (!p->code || !p->lines || !p->k || !p->protos || !p->upvals ||
-      !p->param_names || !p->tryb || !p->kwonly_names)
+  // 八个数组先分配到局部、全部到手后再成对写入"指针 + 计数"（2026-11-26，审核报告致命 18）：
+  // 原先先写全部计数再逐个分配，任一失败返回 nullptr，留下"计数非零、指针为空"的半建对象
+  Instruction* code = (Instruction*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (ncode + 1) * sizeof(Instruction));
+  uint32_t* lines = (uint32_t*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (ncode + 1) * sizeof(uint32_t));
+  Value* k = (Value*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (nk + 1) * sizeof(Value));
+  Proto** protos = (Proto**)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (nprotos + 1) * sizeof(Proto*));
+  UpvalDesc* upvals = (UpvalDesc*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (nupvals + 1) * sizeof(UpvalDesc));
+  Str** param_names = (Str**)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (nparams + 1) * sizeof(Str*));
+  TryBlock* tryb = (TryBlock*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (ntry + 1) * sizeof(TryBlock));
+  Str** kwonly_names = (Str**)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (nkwo + 1) * sizeof(Str*));
+  // A10：分配失败判空（自定义分配器可返 null；直 memcpy 即空指针写）。数组尚未挂到 p 上，逐个释放
+  if (!code || !lines || !k || !protos || !upvals || !param_names || !tryb || !kwonly_names) {
+    vm.alloc_fn(vm.alloc_ud, code, 0, 0);
+    vm.alloc_fn(vm.alloc_ud, lines, 0, 0);
+    vm.alloc_fn(vm.alloc_ud, k, 0, 0);
+    vm.alloc_fn(vm.alloc_ud, protos, 0, 0);
+    vm.alloc_fn(vm.alloc_ud, upvals, 0, 0);
+    vm.alloc_fn(vm.alloc_ud, param_names, 0, 0);
+    vm.alloc_fn(vm.alloc_ud, tryb, 0, 0);
+    vm.alloc_fn(vm.alloc_ud, kwonly_names, 0, 0);
     return nullptr;
+  }
+  p->code = code;
+  p->lines = lines;
+  p->ncode = ncode;
+  p->k = k;
+  p->nk = nk;
+  p->protos = protos;
+  p->nprotos = (uint16_t)nprotos;
+  p->upvals = upvals;
+  p->nupvals = (uint8_t)nupvals;
+  p->param_names = param_names;
+  p->nparam_names = (uint8_t)nparams;
+  p->tryb = tryb;
+  p->ntry = (uint16_t)ntry;
+  p->kwonly_names = kwonly_names;
+  p->nkwonly = (uint8_t)nkwo;
+  // 引用槽先填空值再逐个填（填常量 / 串会分配）：半建对象不得带未初始化的槽
+  for (uint32_t i = 0; i < nk; i++) p->k[i] = VAL_NONE;
+  for (uint32_t i = 0; i < nprotos; i++) p->protos[i] = nullptr;
+  for (uint32_t i = 0; i < nupvals; i++) p->upvals[i].name = nullptr;
+  for (uint32_t i = 0; i < nparams; i++) p->param_names[i] = nullptr;
+  for (uint32_t i = 0; i < nkwo; i++) p->kwonly_names[i] = nullptr;
   return p;
 }
 
