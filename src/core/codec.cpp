@@ -454,11 +454,19 @@ static Bytes* iconv_encode(VM& vm, Str* s, const char* enc, Str* encName, ErrMod
     if (r != (size_t)-1) continue;
     if (errno == EILSEQ) {
       if (em == ERR_STRICT) { iconv_close(cd); sb.free_buf(vm); codec_err(vm, EXC_UNICODE_ENC, encName, "encode character", consumed); }
-      // 跳 1 字节（ignore 无输出 / replace 输出 '?'）
+      // 跳过整个 UTF-8 字符（源是合法 UTF-8，iconv 报错时 *in 停在该字符首字节）：
+      // ignore 无输出 / replace 输出一个 '?'（2026-11-26 实测：原先只跳 1 字节，一个三字节
+      // 的汉字被当成三个非法序列、替换成三个 '?'，与 CPython 不符）
+      size_t skip = 1;
+      unsigned char lead = (unsigned char)*in;
+      if (lead >= 0xC0 && lead < 0xE0) skip = 2;
+      else if (lead >= 0xE0 && lead < 0xF0) skip = 3;
+      else if (lead >= 0xF0 && lead < 0xF8) skip = 4;
+      if (skip > inleft) skip = inleft;
       if (em == ERR_REPLACE) sb.putc1(vm, '?');
-      in++;
-      inleft--;
-      consumed++;
+      in += skip;
+      inleft -= skip;
+      consumed += (uint32_t)skip;
       continue;
     }
     // E2BIG = 64 字节缓冲写满：每轮重置 outp/outleft，换一块接着转（2026-11-26，审核报告
