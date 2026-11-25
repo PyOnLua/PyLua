@@ -1,0 +1,135 @@
+def t(name, f):
+    try:
+        print(name, "->", f())
+    except Exception as e:
+        print(name, "EXC", type(e).__name__, e)
+
+# ---------- A. 类属性值（继承自 Base） ----------
+class BaseA:
+    x = 1
+
+class SubA(BaseA):
+    pass
+
+def get_x(o):
+    return o.x
+
+def run_a():
+    s = SubA()
+    r1 = get_x(s)      # 慢路径，回填 IC（kind2：类属性值）
+    r2 = get_x(s)      # IC 命中
+    BaseA.x = 2        # 改父类属性——SubA->dict->version 不变
+    r3 = get_x(s)
+    r4 = s.x           # 另一 IC 槽（首次执行，走慢路径）
+    return (r1, r2, r3, r4)
+
+t("A attr value on Base", run_a)
+
+# A2: 另一个 SubA 实例（不同 IC 槽）作对照
+def get_x_other(o):
+    return o.x
+
+def run_a2():
+    s = SubA()
+    BaseA.x = 10
+    r1 = get_x_other(s)
+    BaseA.x = 11
+    r2 = get_x_other(s)
+    return (r1, r2)
+
+t("A2 attr value on Base (fresh)", run_a2)
+
+# ---------- B. 方法（定义在 Base） ----------
+class BaseB:
+    def m(self):
+        return "base-m"
+
+class SubB(BaseB):
+    pass
+
+def call_m(o):
+    return o.m()
+
+def run_b():
+    s = SubB()
+    r1 = call_m(s)
+    r2 = call_m(s)      # IC 命中（kind1）
+    BaseB.m = lambda self: "new-m"
+    r3 = call_m(s)
+    r4 = s.m()
+    return (r1, r2, r3, r4)
+
+t("B method on Base", run_b)
+
+# ---------- C. 给 Base 挂 @property（数据描述符优先于实例字典） ----------
+class BaseC:
+    def __init__(self):
+        self.x = 0
+
+class SubC(BaseC):
+    pass
+
+def get_x2(o):
+    return o.x
+
+def run_c():
+    s = SubC()
+    r1 = get_x2(s)
+    r2 = get_x2(s)      # IC 命中（kind4：实例 attrs 下标）
+    BaseC.x = property(lambda self: 99)
+    r3 = get_x2(s)
+    r4 = s.x
+    return (r1, r2, r3, r4)
+
+t("C property getter added on Base", run_c)
+
+class BaseC2:
+    def __init__(self):
+        self.x = 0
+
+class SubC2(BaseC2):
+    pass
+
+def set_x(o, v):
+    o.x = v
+
+def run_d():
+    s = SubC2()
+    set_x(s, 1)
+    set_x(s, 2)         # IC 命中（SETFIELD kind4）
+    BaseC2.x = property(lambda self: 99, lambda self, v: setattr(self, "_x", v))
+    set_x(s, 5)         # CPython：调 setter → 实例属性 _x=5
+    return (getattr(s, "_x", "no _x"), s.x)
+
+t("D property setter added on Base", run_d)
+
+# 对照：直接类自己的 property setter（慢路径正确调用）
+class BaseC3:
+    def __init__(self):
+        self.x = 0
+
+def run_d2():
+    BaseC3.x = property(lambda self: 99, lambda self, v: setattr(self, "_x", v))
+    s = BaseC3()
+    set_x(s, 5)
+    set_x(s, 6)
+    return (getattr(s, "_x", "no _x"), s.x)
+
+t("D2 control: property setter already present", run_d2)
+
+# ---------- E. 对照：改直接类 Sub 自己的属性（应立即生效） ----------
+class BaseE:
+    x = 1
+
+class SubE(BaseE):
+    pass
+
+def run_e():
+    s = SubE()
+    r1 = get_x(s)
+    r2 = get_x(s)
+    SubE.x = 7
+    r3 = get_x(s)
+    return (r1, r2, r3)
+
+t("E control: modify Sub itself", run_e)

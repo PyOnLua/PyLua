@@ -1974,6 +1974,20 @@ static void pyl_audit_stack() {
 static void pyl_audit_stack() {}
 #endif
 
+// 类属性缓存戳（2026-11-25，审核报告"高危 6"）：实例属性内联缓存原先只比实例直接类的字典版本——
+// 改父类属性不动子类版本，子类实例永久命中陈旧缓存：Base.x = 2 之后 Sub().x 还是旧值；给 Base
+// 挂上 property 之后读仍绕过 getter、写仍直进实例字典绕过 setter（CPython 立即生效）。这里把 MRO
+// 上每一级的类字典版本按序揉进一个戳：任何一级变了戳就变。类属性写入一律经 dict_set / dict_del
+//（版本递增）；类体在缓存存在之前就建完了。每级两三条指令，普通类 MRO 长度 2–3
+static inline uint32_t type_mro_stamp(Type* t) {  // notneedpin
+  uint32_t h = 2166136261u;
+  for (uint32_t i = 0; i < t->nmro; i++) {
+    Type* c = t->mro[i];
+    h = (h ^ (c && c->dict ? c->dict->version : 0)) * 16777619u;
+  }
+  return h;
+}
+
 // 属性指令（GETFIELD / SETFIELD / TRYGETFIELD）的常量名：编译器保证下标处是字符串常量
 //（kstr8 另查 8 位下标不回绕），但手造 / 损坏的 .plc 可以放任何值——强转 (Str*) 即类型混淆
 //（2026-11-25，审核报告"致命 19"的 VM 一侧）。取用的四处统一走这里
@@ -2198,7 +2212,7 @@ enter_loop:;
           Type* t = in->type;
           fp_m = (uintptr_t)t;
           fp_v = (uintptr_t)in;
-          ver_type = t->dict ? t->dict->version : 0;
+          ver_type = type_mro_stamp(t);
           // v0.6：实例值 IC 失效依据 attrs->gen（形状代）——覆写不失效，读写交替不再抖动
           ver_attrs = in->attrs ? in->attrs->gen : 0;
         } else {
@@ -2288,7 +2302,7 @@ enter_loop:;
       if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE) {
         Instance* in = (Instance*)v_ptr(obj);
         Type* t = in->type;
-        uint32_t ver_type = t->dict ? t->dict->version : 0;
+        uint32_t ver_type = type_mro_stamp(t);
         ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
         uint32_t ver_gen = in->attrs ? in->attrs->gen : 0;
         if (ic->valid && ic->kind == 4 &&
