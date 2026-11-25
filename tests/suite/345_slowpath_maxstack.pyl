@@ -1,0 +1,13 @@
+# 致命 20：慢路径 * / ** 实参写 f+1 / f+2 之前没抬寄存器水位，maxstack 少算 2。
+# 生成器新栈只有 128 槽：局部数让帧顶正好落在 128 时，这两个写落到栈块外——实参丢失
+#（修复前：TypeError: __extend expects list / 'NoneType' object is not iterable，偶发堆损坏）。
+def make(n, call):
+    body = "".join("    v%d = 0\n" % i for i in range(n))
+    return ("def target(*args, **kw):\n    return (len(args), len(kw))\n"
+            "def gen(a):\n" + body + "    yield target(" + call + ")\n")
+def run(n, call, arg):
+    exec(make(n, call))
+    print(n, call, list(gen(arg)))
+for n in (116, 117, 118, 119, 120, 121, 122, 124):
+    run(n, "*a", [1, 2, 3])
+    run(n, "**a", {"x": 1, "y": 2})
