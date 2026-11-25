@@ -262,8 +262,10 @@ static void b16_dec(VM& vm, const uint8_t* d, uint32_t n, bool casefold, std::st
     pyl_error(vm, EXC_VALUE, "base64: Odd-length string");
   int8_t tab[256];
   memset(tab, 0x7f, sizeof(tab));
-  for (int i = 0; i < 10; i++) {
-    tab['0' + i] = (int8_t)i;
+  // 数字 10 个、字母 6 个分别建（2026-11-26，审核报告高危 31：原先字母也循环 10 次，
+  // 把 G..J 一并映射成 16..19——b16decode(b"GG") 得 b'\x10'，CPython 报 Non-base16 digit found）
+  for (int i = 0; i < 10; i++) tab['0' + i] = (int8_t)i;
+  for (int i = 0; i < 6; i++) {
     tab['A' + i] = (int8_t)(10 + i);
     if (casefold) tab['a' + i] = (int8_t)(10 + i);
   }

@@ -1,0 +1,17 @@
+# 387_b16 — 审核报告高危 31：base64.b16decode 只收 0-9A-F（casefold=True 另收小写）。
+# 合法 Python，期望输出取自 CPython 后手工归一：CPython 抛 binascii.Error，本实现直接抛
+# ValueError（docs/已知问题.md 已记偏差、也没有 binascii 模块）——两边的 except 子句不同。
+# 此前查表把 G..J 一并映射成 16..19。
+import base64
+
+for s in (b'GG', b'4G', b'JJ', b'0A', b'FF', b'ff', b'Ff', b'0f', b' G'):
+    try:
+        print(s, base64.b16decode(s))
+    except ValueError:
+        print(s, 'Error')
+for s in (b'gg', b'GG', b'jj', b'1a'):
+    try:
+        print(s, base64.b16decode(s, casefold=True))
+    except ValueError:
+        print(s, 'Error')
+print(base64.b16encode(base64.b16decode(b'DEADBEEF01')))

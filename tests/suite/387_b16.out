@@ -1,0 +1,14 @@
+b'GG' Error
+b'4G' Error
+b'JJ' Error
+b'0A' b'\n'
+b'FF' b'\xff'
+b'ff' Error
+b'Ff' Error
+b'0f' Error
+b' G' Error
+b'gg' Error
+b'GG' Error
+b'jj' Error
+b'1a' b'\x1a'
+b'DEADBEEF01'
