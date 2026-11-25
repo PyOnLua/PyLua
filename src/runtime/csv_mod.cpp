@@ -552,6 +552,8 @@ static Value csv_writerow_val(VM& vm, Value wself, Value seq) {
     uint32_t pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
     if (setjmp(jb)) {
       pyl_gc_pause_land(vm, pause_d0);  // 用户 __iter__ 里被抛弃的 GcPause 一并作废
+      pyl_sb_cleanup(vm, &jb);  // 落点清 StrBuf（2026-11-25，审核报告"高危 33"）：原生 __iter__（如 "{:d}".format）在本层
+      // recover 下直接执行时登记的 StrBuf 会留在 active_sbs 里——第二次 writerow 无限循环
       vm.recover = saved;
       if (exc_is(vm, vm.err, EXC_TYPE)) {
         // 清挂起态再转换：csv_throw 经 pyl_call 跑脚本 __init__ 建类实例——

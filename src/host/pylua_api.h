@@ -753,6 +753,7 @@ class Engine {
     uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位
     if (setjmp(jb)) {
       pyl_gc_pause_land(vm, pause_d0);  // 须在下方 pyl_strvalue 重入之前：Conv::from 里被抛弃的 GcPause 一并作废
+      pyl_sb_cleanup(vm, &jb);  // 本层 recover 下直接执行的原生代码登记的 StrBuf 一并作废（同 pcall_land；2026-11-25）
       vm.recover = saved;
       vm.err_pending = 0;  // 须先清再取消息：pyl_strvalue=str() 会重入 execute，
                            // err_pending=1 被当异常注入（无 handler → 上抛时 recover 已还原 → 炸）
