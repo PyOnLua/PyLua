@@ -357,9 +357,13 @@ static void inplace_list_imul(VM& vm, List* l, Value b) {  // notneedpin
 static void inplace_bytearray_iadd(VM& vm, ByteArray* ba, Value b) {  // notneedpin
   if (v_is_byteslike(b)) {              // bytes/bytearray：直拷
     uint32_t n = v_bl_len(b);
-    const uint8_t* p = v_bl_data(b);
+    if ((uint64_t)ba->size + n > 0x7FFFFFFFu)  // uint32 相加回绕后 reserve 不扩容、memcpy 越界
+      pyl_error(vm, EXC_MEMORY, "bytearray too large");
     bytearray_reserve(vm, ba, ba->size + n);
-    memcpy(ba->data + ba->size, p, n);
+    // 源指针必须在 reserve 之后取（2026-11-25，审核报告"致命 8"）：b 就是 ba 自己时（ba += ba）
+    // reserve 重分配并释放旧块，此前缓存的 p 指向已释放内存——≥64KB 的块释放后页面被撤销，读即崩。
+    // 同 m_ba_extend。CPython 对 ba += ba 抛 BufferError（缓冲区导出计数），本实现无此概念，保持翻倍语义
+    if (n) memcpy(ba->data + ba->size, v_bl_data(b), n);
     ba->size += n;
     return;
   }
