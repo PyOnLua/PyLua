@@ -1997,6 +1997,13 @@ struct Codegen {
           uint8_t adep = (uint8_t)(val + 1 > (int)fs->locals.size() ? val + 1
                                                                     : fs->locals.size());
           uint32_t head = fs->here();
+          // 循环自己的 TryBlock 在编译循环体**之前**压栈（2026-11-25，审核报告"致命 21"）：
+          // unwind_find 逆序扫 tryb（下标大者优先）。原先等循环体编完才压——体内的 try / with /
+          // await 的 TryBlock 下标更小，循环的 handler 抢先截获，不是 StopAsyncIteration 就
+          // RERAISE 逃出循环：体内 try/except 永远接不到、嵌套 async for 只跑一轮。
+          // 与 gen_try / with_item 同一写法：先压占位，编完 handler 再回填 end / handler / hend
+          fs->tryb.push_back({head, 0, 0, adep});
+          size_t tb_idx = fs->tryb.size() - 1;
           int f = fs->reg();
           fs->emit(mk_iABC(OP_GETFIELD, f, it, fs->kstr8(fs->intern_c("__anext__"))));
           fs->emit(mk_iABC(OP_CALL, f, 1, 0));
@@ -2030,7 +2037,9 @@ struct Codegen {
                                         (int32_t)(fs->here() - jdone2 - 1));
             fs->nregs = m + 1;
           }
-          fs->tryb.push_back({head, end, handler, adep, fs->here()});
+          fs->tryb[tb_idx].end = end;
+          fs->tryb[tb_idx].handler = handler;
+          fs->tryb[tb_idx].hend = fs->here();
           fs->code[jexit] = mk_iJ(OP_JMP, (int32_t)(fs->here() - jexit - 1));
           if (n->c) {
             for (Node* s : n->c->kids) {

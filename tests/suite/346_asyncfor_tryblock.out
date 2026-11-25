@@ -1,0 +1,15 @@
+after try, x = 1
+inner caught: boom
+after try, x = 2
+after try, x = 3
+loop done, total = 4
+result = 4
+[(1, 10), (1, 20), (2, 10), (2, 20)]
+caught await error: 'k'
+ok
+aenter 2
+body 2
+aexit 2
+aenter 3
+aexit 3
+done4

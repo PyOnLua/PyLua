@@ -1,0 +1,76 @@
+# 致命 21：async for 自己的 TryBlock 必须先于循环体的 TryBlock 压栈
+#（unwind_find 逆序扫 tryb；循环的 handler 若排在后面，会抢先截获体内的一切异常）
+# 合法 Python，期望输出取自 CPython。修复前：第一种 ValueError 未捕获、第二种只跑一轮、第三种 KeyError 未捕获。
+import asyncio
+
+class AIter:
+    def __init__(self, items):
+        self.items = items
+        self.i = 0
+    def __aiter__(self):
+        return self
+    async def __anext__(self):
+        if self.i >= len(self.items):
+            raise StopAsyncIteration
+        v = self.items[self.i]
+        self.i += 1
+        return v
+
+async def boom():
+    raise KeyError('k')
+
+# ① 循环体内的 try/except 接得到异常
+async def main1():
+    total = 0
+    async for x in AIter([1, 2, 3]):
+        try:
+            if x == 2:
+                raise ValueError('boom')
+            total += x
+        except ValueError as e:
+            print('inner caught:', e)
+        print('after try, x =', x)
+    print('loop done, total =', total)
+    return total
+
+# ② 嵌套 async for：内层的 StopAsyncIteration 归内层
+async def main2():
+    out = []
+    async for a in AIter([1, 2]):
+        async for b in AIter([10, 20]):
+            out.append((a, b))
+    return out
+
+# ③ 体内 await 抛出的异常被体内的 try 接到
+async def main3():
+    async for x in AIter([1]):
+        try:
+            await boom()
+        except KeyError as e:
+            print('caught await error:', e)
+    return 'ok'
+
+# ④ 体内 async with 与 break / continue
+class ACtx:
+    def __init__(self, tag):
+        self.tag = tag
+    async def __aenter__(self):
+        print('aenter', self.tag)
+        return self
+    async def __aexit__(self, *e):
+        print('aexit', self.tag)
+        return False
+async def main4():
+    async for x in AIter([1, 2, 3]):
+        if x == 1:
+            continue
+        async with ACtx(x):
+            if x == 3:
+                break
+            print('body', x)
+    return 'done4'
+
+print('result =', asyncio.run(main1()))
+print(asyncio.run(main2()))
+print(asyncio.run(main3()))
+print(asyncio.run(main4()))
