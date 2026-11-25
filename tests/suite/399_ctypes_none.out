@@ -1,0 +1,8 @@
+normal: 42
+public API: TypeError
+plugin entry: ArgumentError
+struct then scalar: 10.0 20.0 30.0 40.0
+bad scalar: ArgumentError
+ok after error: 10.0
+workers: 200
+main still ok: 7

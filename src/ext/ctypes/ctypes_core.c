@@ -106,6 +106,20 @@ static ffi_type* ct_spec_ffi(int64_t spec) {
 static void* g_libs[CT_MAX_LIBS];
 static int g_nlibs = 0;
 
+// 两张注册表都是进程级全局、无锁读写（2026-11-26，审核报告高危 36）：threads 模块下每个线程
+// 各有自己的 VM，不同线程里 import / 调用 ctypes 会并发增查 g_libs 与 g_mods。
+// 锁纪律：临界区里只做表本身的读写——不调 api（不抛错、不跑脚本：longjmp 跳过解锁 = 永久死锁）
+#ifdef _WIN32
+static SRWLOCK g_ct_lock = SRWLOCK_INIT;
+#define CT_LOCK() AcquireSRWLockExclusive(&g_ct_lock)
+#define CT_UNLOCK() ReleaseSRWLockExclusive(&g_ct_lock)
+#else
+#include <pthread.h>
+static pthread_mutex_t g_ct_lock = PTHREAD_MUTEX_INITIALIZER;
+#define CT_LOCK() pthread_mutex_lock(&g_ct_lock)
+#define CT_UNLOCK() pthread_mutex_unlock(&g_ct_lock)
+#endif
+
 static void* ct_lib_open(const char* path, char* err, size_t errcap) {
   // 句柄去重交 OS loader（同路径 LoadLibrary/dlopen 返同句柄 + 引用计数）
 #ifdef _WIN32
@@ -132,11 +146,16 @@ static void* ct_lib_open(const char* path, char* err, size_t errcap) {
 }
 
 static void* ct_lib_sym(int handle, const char* name) {
-  if (handle < 0 || handle >= g_nlibs || !g_libs[handle]) return NULL;
+  // 句柄在锁内取出：表可能正被别的线程追加（realloc 不涉及——定长数组，但 g_nlibs 与槽位须成对读）
+  void* h = NULL;
+  CT_LOCK();
+  if (handle >= 0 && handle < g_nlibs) h = g_libs[handle];
+  CT_UNLOCK();
+  if (!h) return NULL;
 #ifdef _WIN32
-  return (void*)GetProcAddress((HMODULE)g_libs[handle], name);
+  return (void*)GetProcAddress((HMODULE)h, name);
 #else
-  return dlsym(g_libs[handle], name);
+  return dlsym(h, name);
 #endif
 }
 
@@ -148,24 +167,36 @@ static CtModEnt* g_mods = NULL;
 static int g_nmods = 0, g_capmods = 0;
 
 static void ct_mod_register(pyl_vm* vm, pyl_value mod) {
+  CT_LOCK();  // 全程持锁：函数体只有表操作与 realloc（不调 api）
   for (int i = 0; i < g_nmods; i++)
-    if (g_mods[i].vm == vm) { g_mods[i].mod = mod; return; }
+    if (g_mods[i].vm == vm) { g_mods[i].mod = mod; CT_UNLOCK(); return; }
   if (g_nmods == g_capmods) {
     int nc = g_capmods ? g_capmods * 2 : 8;
     CtModEnt* nm = (CtModEnt*)realloc(g_mods, (size_t)nc * sizeof(CtModEnt));
-    if (!nm) return;  // 登记失败仅损失异常类别（回落 RuntimeError）
+    if (!nm) { CT_UNLOCK(); return; }  // 登记失败仅损失异常类别（回落 RuntimeError）
     g_mods = nm;
     g_capmods = nc;
   }
   g_mods[g_nmods].vm = vm;
   g_mods[g_nmods].mod = mod;
   g_nmods++;
+  CT_UNLOCK();
 }
 
 static pyl_value ct_mod_of(pyl_vm* vm) {
+  pyl_value m = PYL_NONE;
+  CT_LOCK();
   for (int i = 0; i < g_nmods; i++)
-    if (g_mods[i].vm == vm) return g_mods[i].mod;
-  return PYL_NONE;
+    if (g_mods[i].vm == vm) { m = g_mods[i].mod; break; }
+  CT_UNLOCK();
+  return m;
+}
+
+// make_struct 的半成品释放（t 还没交给盒子时用；offs 可空）
+static void ct_free_type(CtType* t, size_t* offs) {
+  if (t) free(t->elements);
+  free(offs);
+  free(t);
 }
 
 // ArgumentError 抛出（脚本层在模块上回挂 ArgumentError 类后生效；缺失回落 RuntimeError）
@@ -269,7 +300,7 @@ static double ct_arg_float(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, const 
 static pyl_value f_ffi_version(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                                int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)nargs; (void)kw; (void)user; (void)vm; (void)api;
-  return api->new_str(vm, "libffi 3.4.8", 13);
+  return api->new_str(vm, "libffi 3.4.8", 12);  // 长度原写 13：多带一个 NUL（'libffi 3.4.8\x00'）
 }
 
 // load_library(path) → int 句柄
@@ -280,7 +311,7 @@ static pyl_value f_load_library(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   size_t n = 0;
   const char* path = api->str_data(vm, api->arg(vm, 0), &n);
   if (!path || n == 0 || n >= 1000) api->raise(vm, "load_library: bad path");
-  if (g_nlibs >= CT_MAX_LIBS) api->raise(vm, "load_library: too many libraries");
+  // 容量上限在加载之后的锁内判定（原先这里无锁先查一次，与登记不成对）
   char pbuf[1024];
   memcpy(pbuf, path, n);
   pbuf[n] = 0;
@@ -291,8 +322,17 @@ static pyl_value f_load_library(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     snprintf(msg, sizeof msg, "could not load library '%s': %s", pbuf, err);
     api->raise(vm, "%s", msg);
   }
-  g_libs[g_nlibs] = h;
-  return api->new_int(vm, g_nlibs++);
+  // 登记在锁内做（上限检查与写入成对）；句柄值先取出，api 调用都在锁外
+  int idx = -1;
+  CT_LOCK();
+  if (g_nlibs < CT_MAX_LIBS) {
+    idx = g_nlibs;
+    g_libs[g_nlibs] = h;
+    g_nlibs++;
+  }
+  CT_UNLOCK();
+  if (idx < 0) api->raise(vm, "load_library: too many libraries");
+  return api->new_int(vm, idx);
 }
 
 // find_symbol(handle:int, name:str) → int 地址
@@ -361,30 +401,36 @@ static pyl_value f_make_struct(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   t->ft.type = FFI_TYPE_STRUCT;
   t->ft.elements = t->elements;
 
+  // 半成品清理（2026-11-26，审核报告高危 36）：报错走 longjmp、跳过其后的释放——抛错前不释放
+  // 即泄漏。t 尚未交给盒子（下方 new_object）之前，各报错点一并释放 t->elements / t / offs
   for (int64_t i = 0; i < n; i++) {
     pyl_value kv = api->getitem(vm, api->arg(vm, 0), api->new_int(vm, i), &err);
-    if (err) { free(offs); api->raise(vm, "make_struct: kinds read failed"); }
+    if (err) { ct_free_type(t, offs); api->raise(vm, "make_struct: kinds read failed"); }
     int kok = 0;
     int64_t k = api->as_int(vm, kv, &kok);
-    if (!kok) { free(offs); api->raise(vm, "make_struct: bad kind at %lld", (long long)i); }
+    if (!kok) { ct_free_type(t, offs); api->raise(vm, "make_struct: bad kind at %lld", (long long)i); }
     ffi_type* ft = ct_spec_ffi(k);
-    if (!ft) { free(offs); api->raise(vm, "make_struct: bad kind %lld", (long long)k); }
+    if (!ft) { ct_free_type(t, offs); api->raise(vm, "make_struct: bad kind %lld", (long long)k); }
     t->elements[i] = ft;
   }
   t->elements[n] = NULL;
 
   ffi_status st = ffi_get_struct_offsets(FFI_DEFAULT_ABI, &t->ft, offs);
-  if (st != FFI_OK) { free(offs); api->raise(vm, "make_struct: libffi layout failed (%d)", (int)st); }
+  if (st != FFI_OK) {
+    ct_free_type(t, offs);
+    api->raise(vm, "make_struct: libffi layout failed (%d)", (int)st);
+  }
 
   // 布局一致性防线：libffi 计算值 vs 脚本期望值
   if ((int64_t)t->ft.size != want_size || (int64_t)t->ft.alignment != want_align) {
-    free(offs);
+    size_t got_size = t->ft.size;  // 先取出报错要用的值再释放
+    unsigned got_align = t->ft.alignment;
+    ct_free_type(t, offs);
     api->raise(vm,
                "make_struct: layout mismatch with C ABI (size %zu vs %lld, align %u vs %lld)",
-               t->ft.size, (long long)want_size,
-               (unsigned)t->ft.alignment, (long long)want_align);
+               got_size, (long long)want_size, got_align, (long long)want_align);
   }
-  pyl_value box = api->new_object(vm, &g_type_hooks, t);
+  pyl_value box = api->new_object(vm, &g_type_hooks, t);  // 此后 t 归盒子（free 钩子释放）
   pyl_value out = api->new_list(vm);
   int hp = api->pin(vm, out);
   api->list_push(vm, out, box);
@@ -395,13 +441,15 @@ static pyl_value f_make_struct(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   api->list_push(vm, out, ol);  // ol 经 out（pinned）持根；push 间规则 a 兜底
   for (int64_t i = 0; i < n; i++) {
     pyl_value ov = api->getitem(vm, api->arg(vm, 1), api->new_int(vm, i), &err);
-    if (err) { api->unpin(vm, hp); api->raise(vm, "make_struct: offsets read failed"); }
+    if (err) { free(offs); api->unpin(vm, hp); api->raise(vm, "make_struct: offsets read failed"); }
     int ook = 0;
     int64_t want = api->as_int(vm, ov, &ook);
     if (!ook || (int64_t)offs[i] != want) {
+      size_t got = offs[i];  // 先取出报错要用的值再释放
+      free(offs);
       api->unpin(vm, hp);
       ct_raise_arg(api, vm, "make_struct: field %lld offset %zu != expected %lld",
-                   (long long)i, offs[i], (long long)want);
+                   (long long)i, got, (long long)want);
     }
     api->list_push(vm, ol, api->new_int(vm, (int64_t)offs[i]));
   }
@@ -567,31 +615,43 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   unsigned char scratch[64][16];        // 每参编组暂存（16B 足容纳最大标量）
   unsigned char* cp_copies[64];         // char_p 实参的 C 拷贝（调用后释放）
   int ncp = 0;
+// 报错前先放掉已做的拷贝（2026-11-26，审核报告高危 36：报错走 longjmp、跳过其后的释放）。
+// 两类报错通道各一个宏；本函数以下的 raise 点一律经由它们
+#define CT_CALL_FAIL(...) do { for (int j = 0; j < ncp; j++) free(cp_copies[j]); \
+                               api->raise(vm, __VA_ARGS__); } while (0)
+#define CT_CALL_ARG_FAIL(...) do { for (int j = 0; j < ncp; j++) free(cp_copies[j]); \
+                                   ct_raise_arg(api, vm, __VA_ARGS__); } while (0)
 
+  // 两趟编组：第一趟只做标量实参（转换助手 ct_arg_float / ct_store_int 自己会抛错——此时还没有
+  // 任何拷贝可漏），第二趟做结构体 / 指针 / 宽字符串实参（会分配拷贝；报错点都带清理）
+  for (int pass = 0; pass < 2; pass++)
   for (uint32_t i = 0; i < n; i++) {
     int err = 0;
     pyl_value tv = api->getitem(vm, at_list, api->new_int(vm, (int64_t)i), &err);
-    if (err) api->raise(vm, "call_function: argtypes read failed");
+    if (err) CT_CALL_FAIL("call_function: argtypes read failed");
     int ok = 0;
     int64_t k = api->as_int(vm, tv, &ok);
-    if (!ok) api->raise(vm, "call_function: bad argtype at %u", i);
+    if (!ok) CT_CALL_FAIL("call_function: bad argtype at %u", i);
     ffi_type* ft = ct_spec_ffi(k);
-    if (!ft) api->raise(vm, "call_function: bad argtype kind %lld", (long long)k);
+    if (!ft) CT_CALL_FAIL("call_function: bad argtype kind %lld", (long long)k);
     at[i] = ft;
     pyl_value a = api->getitem(vm, args_list, api->new_int(vm, (int64_t)i), &err);
-    if (err) api->raise(vm, "call_function: args read failed");
+    if (err) CT_CALL_FAIL("call_function: args read failed");
+    int scalar = (k < CT_TYPE_ADDR_MIN) && k != K_WCP && k != K_CP && k != K_PTR;
+    if (pass == (scalar ? 1 : 0)) continue;  // 不属于本趟
 
     if (k >= CT_TYPE_ADDR_MIN) {
       // struct 实参（按值）：脚本已归一为缓冲 addr（实例持盒保活）
       int64_t badr = 0;
-      if (a == PYL_NONE) { badr = 0; }
-      else {
+      if (a == PYL_NONE) {
+        // None 不是合法的按值结构体实参（公共 API 在脚本层已挡住；直接调本入口时此前落成
+        // 地址 0——ffi_call 从 NULL 拷贝结构体，确定性崩溃；2026-11-26，审核报告高危 36）
+        CT_CALL_ARG_FAIL("call_function: arg %u expected struct/array instance argument", i);
+      } else {
         int aok = 0;
         int64_t x = api->as_int(vm, a, &aok);
-        if (!aok) {
-          for (int j = 0; j < ncp; j++) free(cp_copies[j]);
-          ct_raise_arg(api, vm, "call_function: arg %u expected buffer address", i);
-        }
+        if (!aok)
+          CT_CALL_ARG_FAIL("call_function: arg %u expected buffer address", i);
         badr = x;
       }
       av[i] = (void*)(uintptr_t)badr;
@@ -608,12 +668,10 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
         size_t sn = 0;
         const char* sp = api->str_data(vm, a, &sn);
         int64_t need = ct_utf8_to_wchar(sp ? sp : "", sn, NULL, 0);
-        if (need < 0) {
-          for (int j = 0; j < ncp; j++) free(cp_copies[j]);
-          ct_raise_arg(api, vm, "call_function: invalid str for wchar_p arg %u", i);
-        }
+        if (need < 0)
+          CT_CALL_ARG_FAIL("call_function: invalid str for wchar_p arg %u", i);
         wchar_t* w = (wchar_t*)malloc(((size_t)need + 1) * sizeof(wchar_t));
-        if (!w) api->raise(vm, "call_function: out of memory");
+        if (!w) CT_CALL_FAIL("call_function: out of memory");
         ct_utf8_to_wchar(sp, sn, w, (size_t)need + 1);
         w[need] = 0;
         cp_copies[ncp++] = (unsigned char*)w;  // 与 char_p 同释放通道
@@ -622,10 +680,8 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
       } else {
         int aok = 0;
         uint64_t x = api->as_int_u64(vm, a, &aok);
-        if (!aok) {
-          for (int j = 0; j < ncp; j++) free(cp_copies[j]);
-          ct_raise_arg(api, vm, "call_function: wchar_p arg %u expects str/int/None", i);
-        }
+        if (!aok)
+          CT_CALL_ARG_FAIL("call_function: wchar_p arg %u expects str/int/None", i);
         *(uintptr_t*)scratch[i] = (uintptr_t)x;
         av[i] = scratch[i];
       }
@@ -640,7 +696,7 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
         const void* bp = api->bytes_data(vm, a, &bn);
         if (bp) {
           unsigned char* c = (unsigned char*)malloc(bn + 1);
-          if (!c) api->raise(vm, "call_function: out of memory");
+          if (!c) CT_CALL_FAIL("call_function: out of memory");
           memcpy(c, bp, bn);
           c[bn] = 0;
           cp_copies[ncp++] = c;
@@ -649,10 +705,8 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
         } else {
           int aok = 0;
           uint64_t x = api->as_int_u64(vm, a, &aok);  // 允许直接传地址 int
-          if (!aok) {
-            for (int j = 0; j < ncp; j++) free(cp_copies[j]);
-            ct_raise_arg(api, vm, "call_function: pointer arg %u expects bytes/int/None", i);
-          }
+          if (!aok)
+            CT_CALL_ARG_FAIL("call_function: pointer arg %u expects bytes/int/None", i);
           *(uintptr_t*)scratch[i] = (uintptr_t)x;
           av[i] = scratch[i];
         }
@@ -665,18 +719,18 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   }
 
   ffi_type* rt = (rspec == K_VOID) ? &ffi_type_void : ct_spec_ffi(rspec);
-  if (!rt) api->raise(vm, "call_function: bad restype");
+  if (!rt) CT_CALL_FAIL("call_function: bad restype");
 
   ffi_cif cif;
   ffi_status st;
   if (nfixed >= 0) {
-    if (nfixed > (int64_t)n) api->raise(vm, "call_function: nfixed > nargs");
+    if (nfixed > (int64_t)n) CT_CALL_FAIL("call_function: nfixed > nargs");
     st = ffi_prep_cif_var(&cif, FFI_DEFAULT_ABI, (unsigned)nfixed, n, rt, at);
     if (st != FFI_OK)
-      api->raise(vm, "call_function: variadic calls not supported on this platform (libffi %d)", (int)st);
+      CT_CALL_FAIL("call_function: variadic calls not supported on this platform (libffi %d)", (int)st);
   } else {
     st = ffi_prep_cif(&cif, FFI_DEFAULT_ABI, n, rt, at);
-    if (st != FFI_OK) api->raise(vm, "call_function: ffi_prep_cif failed (%d)", (int)st);
+    if (st != FFI_OK) CT_CALL_FAIL("call_function: ffi_prep_cif failed (%d)", (int)st);
   }
 
   // rvalue：🔴 小返回类型 8 字节暂存纪律；struct 返回 = max(size,8) 缓冲盒
@@ -685,9 +739,9 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     CtType* t = (CtType*)(uintptr_t)rspec;
     size_t rs = t->ft.size < 8 ? 8 : t->ft.size;
     CtBuf* b = (CtBuf*)malloc(sizeof(CtBuf));
-    if (!b) api->raise(vm, "call_function: out of memory");
+    if (!b) CT_CALL_FAIL("call_function: out of memory");
     b->data = (unsigned char*)calloc(1, rs + 8);
-    if (!b->data) { free(b); api->raise(vm, "call_function: out of memory"); }
+    if (!b->data) { free(b); CT_CALL_FAIL("call_function: out of memory"); }
     b->size = (uint32_t)t->ft.size;
     ffi_call(&cif, (void (*)(void))(uintptr_t)faddr, b->data, av);
     for (int j = 0; j < ncp; j++) free(cp_copies[j]);

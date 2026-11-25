@@ -1,0 +1,14 @@
+# 399_ctypes_none 的子线程工作函数（子线程不得打印）：在自己的 VM 里 import ctypes 并调用，
+# 与主线程并发访问插件的进程级注册表。
+def work():
+    import ctypes
+    from ctypes import CDLL, Structure, c_int, c_int64
+
+    class S16(Structure):
+        _fields_ = [("a", c_int), ("b", c_int64)]
+
+    demo = CDLL("build/Lib/ctypes_demo.dll")
+    f = demo.s16_sum
+    f.argtypes = [S16]
+    f.restype = c_int64
+    return f(S16(20, 5))

@@ -1,0 +1,58 @@
+# 399_ctypes_none — 审核报告高危 36：ctypes 插件底座的三处（PyOnLua 特有口径，期望手工核验冻结）。
+# ① 按值结构体实参传 None：公共 API 在脚本层已挡住（TypeError），但直接调插件入口
+#    _ctypes.call_function 时此前落成地址 0——ffi_call 从 NULL 拷贝结构体，确定性崩溃（0xC0000005）；
+# ② 抛错前释放已做的实参拷贝 / 半成品类型：编组改成两趟（标量先、会分配的后），每个报错点都带清理；
+# ③ 进程级注册表（库句柄表、VM→模块表）加锁——多 VM 并发 import / 调用 ctypes 时的数据竞争。
+# 依赖 build/Lib/ctypes_demo.dll（build.sh 产物）；suite 自仓库根运行。
+import ctypes
+from ctypes import CDLL, Structure, c_int, c_int64, c_double
+
+DEMO = CDLL("build/Lib/ctypes_demo.dll")
+
+
+class S16(Structure):
+    _fields_ = [("a", c_int), ("b", c_int64)]
+
+
+class S32(Structure):
+    _fields_ = [("x", c_double), ("y", c_double), ("z", c_double), ("w", c_double)]
+
+
+f = DEMO.s16_sum
+f.argtypes = [S16]
+f.restype = c_int64
+print("normal:", f(S16(2, 40)))
+try:
+    f(None)
+    print("public API: no error")
+except TypeError:
+    print("public API: TypeError")
+try:
+    ctypes._ctypes.call_function(f._addr, [ctypes._spec_of(S16)],
+                                ctypes._spec_of(c_int64), [None], -1)
+    print("plugin entry: no error")
+except ctypes.ArgumentError:
+    print("plugin entry: ArgumentError")
+
+# ② 两趟编组：标量在前、在后都不串位；后续实参出错时此前已转换的值不残留
+g = DEMO.s32_scale
+g.argtypes = [S32, c_double]
+g.restype = S32
+r = g(S32(1, 2, 3, 4), 10)
+print("struct then scalar:", r.x, r.y, r.z, r.w)
+try:
+    g(S32(1, 2, 3, 4), "x")
+    print("bad scalar: no error")
+except ctypes.ArgumentError:
+    print("bad scalar: ArgumentError")
+try:
+    g(S32(1, 2, 3, 4), 2.0)
+    print("ok after error:", g(S32(5, 6, 7, 8), 2).x)
+except ctypes.ArgumentError:
+    print("still failing")
+
+# ③ 多 VM：两个线程各自 import ctypes 并调用（注册表并发访问）
+import threads
+ts = [threads.spawn("399_ctypes_mod.work") for i in range(8)]
+print("workers:", sum(threads.join(t) for t in ts))
+print("main still ok:", f(S16(3, 4)))
