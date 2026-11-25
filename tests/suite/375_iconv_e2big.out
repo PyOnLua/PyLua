@@ -1,0 +1,15 @@
+gbk 420 True
+big5 420 True
+gb18030 420 True
+shift_jis 420 True
+cp1252 360 True
+62 62 True
+63 63 True
+64 64 True
+65 65 True
+66 66 True
+ignore 80 True
+replace 81 True
+bad-strict UnicodeDecodeError
+bad-replace True
+boundary True 1 True
