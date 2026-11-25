@@ -503,7 +503,11 @@ static void dict_make_generic(VM& vm, Dict* d) {  // notneedpin
 // 换 entries/index 数组、增删改 gen）：Entry&/下标跨 pyl_eq 持有即悬垂读写。
 // 统一模式：键位先拷贝（Value 位级）→ pyl_eq 命中后重验（index 槽仍指原下标
 // 且键位级不变=同键对象）→ 失败即 goto restart 从头再探（mask 按 icap 现取）。
-// pyl_hash(k) 在探测环外（其 __hash__ 再入改 d 时，环内读取全为现态——安全）
+// pyl_hash(k) 在探测环外（其 __hash__ 再入改 d 时，环内读取全为现态——安全）。
+// 🔴 但 __hash__ 返回之后、首次探测之前还有一步：d.clear() 现在直接释放索引表（dict_clear，
+// index = null / icap = 0）——此后的探测掩码成了 0xFFFFFFFF、对空指针取下标（2026-11-25 实测：
+// dict_clear 引入后的回归，旧的逐个删除碰巧留着已分配的索引表）。四个函数都在 pyl_hash 之后
+// 复查一次：查找类直接判空，dict_set 重建索引表
 bool dict_get(VM& vm, Dict* d, Value k, Value* out) {
   if (d->elive == 0) return false;
   uint64_t h = pyl_hash(vm, k);
@@ -512,6 +516,7 @@ bool dict_get(VM& vm, Dict* d, Value k, Value* out) {
 restart:
   // 重探计数（2026-11-25，审核报告"致命 10"）：__eq__ 每次调用都改表时重探无法收敛——上限处报错
   if (++tries > 64) pyl_error(vm, EXC_RUNTIME, "dictionary mutated during lookup");
+  if (d->elive == 0) return false;  // 键的 __hash__ / 探测中的 __eq__ 把表清空了（dict_clear 释放索引表）
   const uint32_t gen0 = d->gen;  // 探测期间结构是否被 __eq__ 改动
   uint32_t j = (uint32_t)h & (d->icap - 1);
   while (d->index[j]) {  // nokeep: 探测环每轮只调 pyl_eq 取布尔，本轮不产出对象
@@ -543,6 +548,7 @@ void dict_set(VM& vm, Dict* d, Value k, Value v) {
 restart:
   // 重探计数（2026-11-25，审核报告"致命 10"）：__eq__ 每次调用都改表时重探无法收敛——上限处报错
   if (++tries > 64) pyl_error(vm, EXC_RUNTIME, "dictionary mutated during lookup");
+  if (d->icap == 0) dict_rehash(vm, d, 8);  // 键的 __hash__ / 探测中的 __eq__ 把表清空了：重建（空的）索引表
   const uint32_t gen0 = d->gen;  // 探测期间结构是否被 __eq__ 改动
   uint32_t j = (uint32_t)h & (d->icap - 1);
   while (d->index[j]) {  // nokeep: 探测环每轮只调 pyl_eq 取布尔，本轮不产出对象
@@ -591,6 +597,7 @@ int32_t dict_find_index(VM& vm, Dict* d, Value k) {
 restart:
   // 重探计数（2026-11-25，审核报告"致命 10"）：__eq__ 每次调用都改表时重探无法收敛——上限处报错
   if (++tries > 64) pyl_error(vm, EXC_RUNTIME, "dictionary mutated during lookup");
+  if (d->elive == 0) return -1;  // 键的 __hash__ / 探测中的 __eq__ 把表清空了
   const uint32_t gen0 = d->gen;  // 探测期间结构是否被 __eq__ 改动
   uint32_t j = (uint32_t)h & (d->icap - 1);
   while (d->index[j]) {  // nokeep: 探测环每轮只调 pyl_eq 取布尔，本轮不产出对象

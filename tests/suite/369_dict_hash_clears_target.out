@@ -1,0 +1,10 @@
+self-insert: 1 1 True
+self-insert2: 1 v
+lookup after clear: False None 0
+del: KeyError
+eq-clear insert: 1 [<E a>]
+eq-clear lookup: True 1
+set lookup after clear: False 0 True ['9'] ['9'] ['9'] []
+set add: 1
+control: 6 last True ['1', '2', '<K z>']
+done
