@@ -1,0 +1,41 @@
+# 334：弱引用 × 复活（审核报告致命 2）
+# 本轮中途被复活的子图里的弱引用：w 活着、referent 将死 → 必须清空，不得指向已释放对象。
+# 两个复活口：① __del__ 实例的子图；② 带回调弱引用复活的 referent 的子图。
+import gc, weakref
+
+class B:
+    pass
+
+class A:
+    def __init__(self):
+        self.w = weakref.ref(B())   # 只被弱引用：A 复活时它不跟着活
+    def __del__(self):
+        print('1:', self.w())
+
+def make_a():
+    a = A()
+
+keep = []
+def cb(r):
+    keep.append(r.w)                # 把 r 持有的弱引用带出来，回收后还能查
+    print('2: cb', r is not None)
+
+def make_b():
+    b = B()
+    w = weakref.ref(b, cb)
+    b.w = weakref.ref(B())          # 晚于 w 创建：扫描时排在 w 之前
+    return b, w
+
+# ① __del__ 子图里的弱引用：终结器里 w() 得 None（CPython 同）
+make_a()
+gc.collect()
+gc.collect()
+
+# ② 弱回调复活的 referent 所持有的弱引用：回收后 w() 得 None
+b, w = make_b()
+del b
+del w
+gc.collect()
+gc.collect()
+print('3:', keep[0]() if keep else 'no cb')
+print('4: ok')
