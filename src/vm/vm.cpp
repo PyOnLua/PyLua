@@ -541,6 +541,77 @@ Value pyl_arith_inplace(VM& vm, Op op, Value a, Value b) {
   return pyl_arith(vm, op, a, b);       // 回落：数值/不可变（str/bytes/tuple）重绑
 }
 
+// 序列重复 seq * n / n * seq（2026-11-25 抽出，审核报告"高危 5"）：str / bytes 族 / u32str / list /
+// tuple 两个操作数顺序共用一份实现（原先左右各写一遍，右分支漏了 tuple：3 * (1, 2) 报 TypeError）。
+//   - 负 n 视作 0（CPython 同；此前 "ab" * -1、[1] * -1 报 TypeError）
+//   - 空序列或 n == 0 直接得空序列（'' * 10**9 此前老老实实循环 n 次，1.7 秒；CPython 0 秒）
+//   - 总量上限用除法判断：原 (uint64_t)len * n 相乘，回绕成小值后绕过检查（b'abcd' * 2^62 得 b''）
+// 不是序列 → VAL_UNDEF，交给调用方走其它路径
+static Value seq_repeat(VM& vm, Value a, int64_t n) {  // notneedpin
+  GCObject* o = v_ptr(a);
+  constexpr uint64_t LIMIT = 0x3FFFFFFFull;
+  uint64_t len;
+  switch (o->tt) {
+    case T_BYTES: case T_BYTEARRAY: len = v_bl_len(a); break;
+    case T_STR: len = ((Str*)o)->len; break;
+    case T_U32STR: len = ((U32Str*)o)->len; break;
+    case T_LIST: len = ((List*)o)->size; break;
+    case T_TUPLE: len = ((Tuple*)o)->len; break;
+    default: return VAL_UNDEF;
+  }
+  if (n <= 0 || len == 0) n = 0;
+  else if (len > LIMIT / (uint64_t)n)
+    pyl_error(vm, EXC_OVERFLOW, "%s repeat too large", pyl_type_name(vm, a));
+  const uint64_t total = len * (uint64_t)n;  // 此时 len * n ≤ LIMIT
+  switch (o->tt) {
+    case T_BYTES: {
+      Bytes* out = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + (size_t)total);
+      for (uint64_t off = 0; off < (uint64_t)n; off++)
+        memcpy(out->data + off * len, v_bl_data(a), (size_t)len);
+      out->len = (uint32_t)total;
+      out->hash = str_hash(out->data, out->len);
+      return v_ptrv(out);
+    }
+    case T_BYTEARRAY: {
+      ByteArray* out = pyl_new_bytearray(vm, nullptr, 0);
+      if (n) {
+        bytearray_reserve(vm, out, (uint32_t)total);
+        for (uint64_t off = 0; off < (uint64_t)n; off++)
+          memcpy(out->data + off * len, v_bl_data(a), (size_t)len);
+        out->size = (uint32_t)total;
+      }
+      return v_ptrv(out);
+    }
+    case T_STR: {
+      Str* s = (Str*)o;
+      StrBuf sb;
+      sb.init();
+      pyl_sb_register(vm, &sb);  // P1-2：同 T_STR 拼接——OOM 窗登记
+      for (int64_t i = 0; i < n; i++) sb.put(vm, s->data, s->len);
+      Value r = v_ptrv(sb.finish(vm, false));
+      pyl_sb_unregister(vm, &sb);
+      return r;
+    }
+    case T_U32STR:  // 总量界检在 repeat 内
+      return v_ptrv(pyl_u32str_repeat(vm, (U32Str*)o, n));
+    case T_LIST: {
+      List* l = (List*)o;
+      List* tmp = pyl_new_list(vm);
+      for (int64_t k = 0; k < n; k++)  // 不跑用户代码：无 GC 点
+        for (uint32_t i = 0; i < l->size; i++) list_push(vm, tmp, l->items[i]);
+      return v_ptrv(tmp);
+    }
+    case T_TUPLE: {
+      Tuple* t = (Tuple*)o;
+      List* tmp = pyl_new_list(vm);
+      for (int64_t k = 0; k < n; k++)
+        for (uint32_t i = 0; i < t->len; i++) list_push(vm, tmp, t->items[i]);
+      return v_ptrv(pyl_new_tuple(vm, tmp->items, tmp->size));
+    }
+    default: return VAL_UNDEF;
+  }
+}
+
 Value pyl_arith(VM& vm, Op op, Value a, Value b) {
   chk_def(vm, a); chk_def(vm, b);
   // "fmt % args"：printf 风格格式化（Python % 运算符）
@@ -701,104 +772,15 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
       if (y->entries[i].k != VAL_UNDEF) dict_set(vm, out, y->entries[i].k, y->entries[i].v);
     return v_ptrv(out);
   }
-  if (op == OP_MUL) {
+  if (op == OP_MUL) {  // 序列重复：seq * n 与 n * seq 共用 seq_repeat（两个顺序都试）
     int64_t n;
-    if (v_is_ptr(a) && v_as_int64(vm, b, &n) && n >= 0) {
-      // tmp 在用到它的分支里建（2026-11-24 R5b 的结构整改保留：不为用不上的分支白建）
-      if (v_is_byteslike(a)) {  // bytes 族重复（v0.10；同型返回）
-        uint32_t ln = v_bl_len(a);
-        uint64_t total = (uint64_t)ln * (uint64_t)n;
-        if (total > 0x3FFFFFFF) pyl_error(vm, EXC_OVERFLOW, "bytes repeat too large");
-        if (v_ptr(a)->tt == T_BYTES) {
-          Bytes* out = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + (size_t)total);
-          for (uint64_t off = 0; off < total; off += ln)
-            memcpy(out->data + off, v_bl_data(a), ln);
-          out->len = (uint32_t)total;
-          out->hash = str_hash(out->data, out->len);
-          return v_ptrv(out);
-        }
-        ByteArray* bout = pyl_new_bytearray(vm, nullptr, 0);
-        bytearray_reserve(vm, bout, (uint32_t)total ? (uint32_t)total : 1);
-        for (uint64_t off = 0; off < total; off += ln)
-          memcpy(bout->data + off, v_bl_data(a), ln);
-        bout->size = (uint32_t)total;
-        return v_ptrv(bout);
-      }
-      if (v_is_u32str(a))  // u * n → u32str（2026-11-24 u32str 轮；总量界检在 repeat 内）
-        return v_ptrv(pyl_u32str_repeat(vm, (U32Str*)v_ptr(a), n));
-      if (v_ptr(a)->tt == T_STR) {
-        Str* s = (Str*)v_ptr(a);
-        // B8：总量界检对齐 bytes 路径（原先无上限——巨 n 在 StrBuf 倍增里 OOM 假死
-        // 或空指针写；CPython 同场景 MemoryError）
-        if ((uint64_t)s->len * (uint64_t)n > 0x3FFFFFFF)
-          pyl_error(vm, EXC_OVERFLOW, "string repeat too large");
-        StrBuf sb;
-        sb.init();
-        pyl_sb_register(vm, &sb);  // P1-2：同 T_STR 拼接——OOM 窗登记
-        for (int64_t i = 0; i < n; i++) sb.put(vm, s->data, s->len);
-        Value r = v_ptrv(sb.finish(vm, false));
-        pyl_sb_unregister(vm, &sb);
-        return r;
-      }
-      if (v_ptr(a)->tt == T_LIST) {
-        List* l = (List*)v_ptr(a);
-        if ((uint64_t)l->size * (uint64_t)n > 0x3FFFFFFF)  // B8
-          pyl_error(vm, EXC_OVERFLOW, "list repeat too large");
-        List* tmp = pyl_new_list(vm);
-        for (int64_t k = 0; k < n; k++)
-          for (uint32_t i = 0; i < l->size; i++) list_push(vm, tmp, l->items[i]);
-        return v_ptrv(tmp);
-      }
-      if (v_ptr(a)->tt == T_TUPLE) {
-        Tuple* t = (Tuple*)v_ptr(a);
-        if ((uint64_t)t->len * (uint64_t)n > 0x3FFFFFFF)  // B8
-          pyl_error(vm, EXC_OVERFLOW, "tuple repeat too large");
-        List* tmp = pyl_new_list(vm);
-        for (int64_t k = 0; k < n; k++)
-          for (uint32_t i = 0; i < t->len; i++) list_push(vm, tmp, t->items[i]);
-        return v_ptrv(pyl_new_tuple(vm, tmp->items, tmp->size));
-      }
+    if (v_is_ptr(a) && v_as_int64(vm, b, &n)) {
+      Value r = seq_repeat(vm, a, n);
+      if (r != VAL_UNDEF) return r;
     }
-    if (v_is_ptr(b) && v_as_int64(vm, a, &n) && n >= 0) {
-      if (v_is_byteslike(b)) {  // int * bytes 族（对称）
-        Value sv = b;
-        uint32_t ln = v_bl_len(sv);
-        uint64_t total = (uint64_t)ln * (uint64_t)n;
-        if (total > 0x3FFFFFFF) pyl_error(vm, EXC_OVERFLOW, "bytes repeat too large");
-        if (v_ptr(sv)->tt == T_BYTES) {
-          Bytes* out = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + (size_t)total);
-          for (uint64_t off = 0; off < total; off += ln)
-            memcpy(out->data + off, v_bl_data(sv), ln);
-          out->len = (uint32_t)total;
-          out->hash = str_hash(out->data, out->len);
-          return v_ptrv(out);
-        }
-        ByteArray* rbout = pyl_new_bytearray(vm, nullptr, 0);
-        bytearray_reserve(vm, rbout, (uint32_t)total ? (uint32_t)total : 1);
-        for (uint64_t off = 0; off < total; off += ln)
-          memcpy(rbout->data + off, v_bl_data(sv), ln);
-        rbout->size = (uint32_t)total;
-        return v_ptrv(rbout);
-      }
-      if (v_is_u32str(b))  // n * u → u32str（对称；2026-11-24 u32str 轮）
-        return v_ptrv(pyl_u32str_repeat(vm, (U32Str*)v_ptr(b), n));
-      if (v_ptr(b)->tt == T_STR) {
-        Str* s = (Str*)v_ptr(b);
-        StrBuf sb;
-        sb.init();
-        pyl_sb_register(vm, &sb);  // P1-2：同 T_STR 拼接——OOM 窗登记
-        for (int64_t i = 0; i < n; i++) sb.put(vm, s->data, s->len);
-        Value r = v_ptrv(sb.finish(vm, false));
-        pyl_sb_unregister(vm, &sb);
-        return r;
-      }
-      if (v_ptr(b)->tt == T_LIST) {
-        List* l = (List*)v_ptr(b);
-        List* tmp = pyl_new_list(vm);
-        for (int64_t k = 0; k < n; k++)
-          for (uint32_t i = 0; i < l->size; i++) list_push(vm, tmp, l->items[i]);
-        return v_ptrv(tmp);
-      }
+    if (v_is_ptr(b) && v_as_int64(vm, a, &n)) {
+      Value r = seq_repeat(vm, b, n);
+      if (r != VAL_UNDEF) return r;
     }
   }
   if (op >= OP_BAND && op <= OP_SHR) {  // 位运算仅整数

@@ -1,0 +1,16 @@
+(1, 2, 1, 2, 1, 2) (1, 2, 1, 2, 1, 2) () ()
+True True True True
+ababab ababab [1, 2, 1, 2] [1, 2, 1, 2] (1, 2, 1, 2, 1, 2) b'abab' bytearray(b'ababab') bytearray(b'ababab') ab []
+True True True True True
+b'abcd' * 2**62 TooLarge
+'x' * 2**40 TooLarge
+[1] * 2**33 TooLarge
+(1,) * 2**40 TooLarge
+ba * 2**62 TooLarge
+big list -> 268435456 list
+'ab' * 2.0 TypeError
+2.0 * [1] TypeError
+'ab' * None TypeError
+[1] * 'x' TypeError
+fast: True
+done
