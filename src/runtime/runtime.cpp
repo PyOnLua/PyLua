@@ -1461,6 +1461,7 @@ static Value n_vars(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedp
       Instance* in = (Instance*)o;
       if (!in->attrs) {  // 惰性 attrs：物化空 dict（与首次 setattr 同效）
         in->attrs = pyl_new_dict(vm);
+        gc_barrier(vm, o, v_ptrv(in->attrs));  // 首建边屏障（同 pyl_setattr B2）
         in->attrs_version++;
       }
       return v_ptrv(in->attrs);
@@ -1468,7 +1469,10 @@ static Value n_vars(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedp
     if (o->tt == T_MODULE) return v_ptrv(((Module*)o)->globals);
     if (o->tt == T_TYPE) {
       Type* t = (Type*)o;
-      if (!t->dict) t->dict = pyl_new_dict(vm);
+      if (!t->dict) {
+        t->dict = pyl_new_dict(vm);
+        gc_barrier(vm, o, v_ptrv(t->dict));  // 首建边屏障（同上）
+      }
       return v_ptrv(t->dict);
     }
   }

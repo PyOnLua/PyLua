@@ -1745,9 +1745,18 @@ static void gc_free_coroutine(VM& vm, GCObject* o) {  // notneedpin
         if (!u->slot) { link = &u->next_open; continue; }  // 空防御（不变量下不可达）
         if (u->slot < lo) break;  // 降序链尾部早退（2026-11-22）
         if (u->slot >= lo && u->slot < hi) {
+          // 这里写 u->closed 不需要写屏障（2026-11-25，审核报告"致命 3"核实为不可达，断言钉住
+          // 前提）：Upvalue 晚于其所在协程创建，两者每轮 minor 同步龄化 ⇒ u 不比 co 老。co 幼年
+          // 将死时 u 要么同轮将死，要么幼年、本轮已被遍历（gc_trav_upval 标 *slot 之值）；
+          // major 整程清扫时存活者全黑。u 已老而 co 幼年 = 龄不变式破，那时才需要屏障
+#ifdef PYLUA_APICHECK
+          if (vm.gc.in_minor && gc_is_old((GCObject*)u)) {
+            fprintf(stderr, "[apicheck] gc_free_coroutine: 幼年协程栈上有已老的 open upvalue（龄不变式破）\n");
+            abort();
+          }
+#endif
           u->closed = *u->slot;
           u->slot = &u->closed;
-          // [隔离4] gc_barrier 撤除（sweep 期标记语义待议）
           *link = u->next_open;
         } else {
           link = &u->next_open;
