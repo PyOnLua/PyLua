@@ -214,8 +214,33 @@ struct Codegen {
           for (Node* s : cs->kids) collect_bound(s, bound, gdecl, nldecl, order);
         }
         return;
-      default:
+      default: {
+        // 表达式节点：下钻找海象目标（2026-11-25，审核报告"高危 23"）。原先这里直接 return，
+        // 表达式里的 (n := …) 不进绑定集 → store_name 落到 SETGLOBAL，函数局部变量泄漏成全局
+        //（if (n := len(xs)) > 0: 之后的 n 是全局，应为局部）。不进入嵌套作用域：lambda /
+        // def / 类体 / 参数默认值 / 推导式（推导式内泄漏是既有 quirk，不变）。
+        // 左孩子（n->a）用循环走：长加法链 / 属性链 / 一元链都是左倾树，按树深递归会打爆 C 栈
+        for (Node* e = n; e; ) {
+          Node* next = e->a;
+          switch (e->kind) {
+            case NK_Lambda: case NK_Def: case NK_Class: case NK_Comp: case NK_ArgDef:
+              next = nullptr;  // 嵌套作用域：不下钻（连同其左孩子——NK_Comp 的 a 是元素表达式）
+              break;
+            case NK_Walrus:
+              collect_bound(e, bound, gdecl, nldecl, order);  // 走上面的专项分支：绑定目标名
+              next = nullptr;
+              break;
+            default:
+              collect_bound(e->b, bound, gdecl, nldecl, order);
+              collect_bound(e->c, bound, gdecl, nldecl, order);
+              collect_bound(e->d, bound, gdecl, nldecl, order);
+              for (Node* k : e->kids) collect_bound(k, bound, gdecl, nldecl, order);
+              break;
+          }
+          e = next;
+        }
         return;
+      }
     }
   }
   // 模式捕获名（_ 通配除外；与 gen_pattern 的 store_name 集合一致）

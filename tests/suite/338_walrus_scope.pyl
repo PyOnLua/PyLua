@@ -1,0 +1,31 @@
+def f(xs):
+    if (n := len(xs)) > 0:
+        pass
+    return n
+print(f([1, 2]))
+def g(xs):
+    return [xs, (m := len(xs)), m]
+print(g([1, 2]))
+def h(xs):
+    y = [1, (k := len(xs) + 1), k * 2]
+    return y
+print(h([1, 2]))
+def q():
+    z = (w := 3) + w
+    return z, w
+print(q())
+def r(a, b):
+    while (t := a + b) < 10:
+        a += 1
+    return t
+print(r(1, 2))
+def s(o):
+    if (u := o.get("x")) is not None:
+        return u
+    return -1
+print(s({"x": 5}), s({}))
+print('n' in globals(), 'm' in globals(), 'k' in globals(), 'w' in globals(), 't' in globals(), 'u' in globals())
+def scope():
+    lam = lambda v=(z9 := 5): v
+    return lam(), 'z9' in globals()
+print(scope())
