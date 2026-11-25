@@ -1,0 +1,30 @@
+# 致命 23 / 24：两处无符号下溢（合法 Python，期望输出取自 CPython）
+import random
+random.shuffle([])
+random.shuffle([1])
+random.seed(7)
+xs = list(range(20))
+random.shuffle(xs)
+print(sorted(xs) == list(range(20)), len(xs))
+class Bad:
+    def __eq__(self, o):
+        a.clear()
+        return True
+a = [Bad()]
+a.remove(1)
+print('after', a)
+a2 = [1, 2, 3]
+a2.remove(2)
+print(a2)
+try:
+    a2.remove(99)
+except ValueError as e:
+    print('ValueError', e)
+class Shrink:
+    def __eq__(self, o):
+        del a3[0]
+        del a3[0]
+        return True
+a3 = [Shrink(), 8, 9, 10]
+a3.remove(5)
+print('a3', a3)
