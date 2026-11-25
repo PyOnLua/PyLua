@@ -52,15 +52,17 @@ struct Parser {
     }
     return true;
   }
+  // 失败时不覆盖已有错误（2026-11-25，审核报告"高危 17"）：深层嵌套已被 nest_enter 记成
+  //"too many nested …"，外层若在此无条件改成 "expected ')'"，护栏消息就被盖掉
   bool expect_op(Pop o, const char* what) {
     if (at_op(o)) { advance(); return true; }
-    err = {cur().line, std::string("expected ") + what};
+    if (!err.msg.size()) err = {cur().line, std::string("expected ") + what};
     return false;
   }
   bool expect_newline() {
     if (at(TK_EOF)) return true;
     if (at(TK_NEWLINE)) { advance(); return true; }
-    err = {cur().line, "expected newline"};
+    if (!err.msg.size()) err = {cur().line, "expected newline"};
     return false;
   }
   Node* nd(NK k) {
@@ -1207,6 +1209,11 @@ struct Parser {
 
   // 目标语境 [...]：元素 = parse_star_or_postfix（无推导式语义）
   Node* parse_target_bracket() {
+    // 嵌套护栏（2026-11-25，审核报告"高危 17"）：与 parse_postfix_expr 的括号护栏同型——
+    // 目标语境的括号互相递归（parse_star_or_postfix ↔ 本函数 / parse_target_paren）此前没有护栏，
+    // 20 万层 [[[…]]] = 1 在解析期打爆 C 栈
+    if (!nest_enter("target brackets")) return nullptr;
+    NestGuard ng_tb{depth};
     advance();  // [
     Node* t = nd(NK_ListE);
     if (at_op(P_RB)) { advance(); return t; }
@@ -1223,6 +1230,8 @@ struct Parser {
 
   // 目标语境 (...)：单元素 = 分组；含逗号 = 元组（元素可含 *name）
   Node* parse_target_paren() {
+    if (!nest_enter("target parentheses")) return nullptr;  // 同 parse_target_bracket
+    NestGuard ng_tp{depth};
     advance();  // (
     if (at_op(P_RP)) { advance(); return nd(NK_TupleE); }  // () 空元组目标（= 必须丢弃 0 值）
     Node* first = parse_star_or_postfix();
@@ -1516,6 +1525,10 @@ struct Parser {
   Node* parse_power() {
     Node* base = parse_postfix_expr();
     if (base && at_op(P_DSTAR)) {
+      // 右结合的幂塔按树深递归（parse_factor ↔ 本函数互相递归），此前没有护栏——
+      // 20 万层 2**2**… 在解析期打爆 C 栈（2026-11-25，审核报告"高危 17"）
+      if (!nest_enter("expressions")) return nullptr;
+      NestGuard ng_pw{depth};
       Node* n = nd(NK_BinOp);
       n->op = P_DSTAR;
       n->a = base;

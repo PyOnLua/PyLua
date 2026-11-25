@@ -1,7 +1,7 @@
   File "<string>", line 1, col 12
     return (1 +)
                ^
-    SyntaxError: expected newline
+    SyntaxError: unexpected token in expression
   File "", line 1
     1 +
     ^

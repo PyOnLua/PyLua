@@ -1,0 +1,22 @@
+# 高危 17：解析 / 代码生成的嵌套护栏
+# 左倾的长链（目标括号、幂塔、加法链、elif 链）在解析端是循环，AST 却按树深递归——
+# 修复前 1 万层以上直接打爆 C 栈（段错误，没有任何输出）。现在都是语法错误。
+def try_compile(tag, src):
+    try:
+        compile(src, "<t>", "exec")
+        print(tag, "compiled")
+    except SyntaxError as e:
+        print(tag, "SyntaxError:", e)
+try_compile("target", "[" * 20000 + "]" * 20000 + " = 1\n")
+try_compile("power", "x = " + "2**" * 20000 + "2\n")
+try_compile("add", "def f(a):\n    return " + "+".join(["a"] * 20000) + "\n")
+try_compile("elif", "x = -1\nif x == 0:\n    pass\n" +
+            "".join("elif x == %d:\n    pass\n" % i for i in range(1, 5000)))
+# 对照：正常深度照常编译、照常运行
+exec("z = " + "[" * 40 + "0" + "]" * 40 + "\n" +
+     "d = 0\nw = z\nwhile isinstance(w, list):\n    d += 1\n    w = w[0]\n")
+print("ctl target depth:", d)
+exec("x = " + "2**" * 3 + "2\nprint('ctl power:', x == 65536)\n")
+exec("s = 0\nif s == -1:\n    pass\n" +
+     "".join("elif s == %d:\n    pass\n" % i for i in range(1500)) +
+     "print('ctl elif ok')\n")
