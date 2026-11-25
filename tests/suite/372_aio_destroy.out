@@ -1,0 +1,6 @@
+listen#1 ok
+child -> 0
+child2 -> 0
+listen#2 ok
+pending watchers at script end: 1
+done

@@ -1,0 +1,12 @@
+# 372 的子 VM 工作函数（子线程不得打印）。两个入口都只碰"懒建"的 aio 状态，不经过 aio_init——
+# 在 Windows 上这意味着这个 VM 从未调过 WSAStartup。
+MODE = 0
+
+def probe():
+    # 只经 pyl_aio_pending 懒建 AioState
+    return __aio_pending()
+
+def probe2():
+    # __net_close → pyl_aio_close：同样只懒建状态
+    __net_close(-1)
+    return __aio_pending()

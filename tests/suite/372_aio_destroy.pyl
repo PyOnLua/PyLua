@@ -1,0 +1,29 @@
+# 致命 14：pyl_aio_destroy 的两处（Windows）。
+# ① WSACleanup 配对：子 VM 只经 pyl_aio_pending / pyl_aio_close 懒建过 aio 状态，从未 WSAStartup，
+#    销毁时却无条件 WSACleanup——进程级引用计数被多减，之后新建的 VM 一律 listen 失败。
+# ② VM 带着未完成的异步接收退出：销毁时先取消并等完成包出队，再释放 watcher（此前直接 delete，
+#    内核随后仍会写它带着的 OVERLAPPED）。
+import threads, socket, asyncio
+s1, p1 = socket.listen(0, '127.0.0.1')
+print('listen#1 ok')
+t = threads.spawn('372_aid_mod.probe')
+print('child ->', threads.join(t))
+t2 = threads.spawn('372_aid_mod.probe2')
+print('child2 ->', threads.join(t2))
+try:
+    s2, p2 = socket.listen(0, '127.0.0.1')
+    print('listen#2 ok')
+    s2.close()
+except Exception as e:
+    print('listen#2 FAILED:', e)
+s1.close()
+
+async def main():
+    lfd, port = asyncio.start_server(0)
+    cfd = await asyncio.open_connection('127.0.0.1', port)
+    afd = await asyncio.sock_accept(lfd)
+    tok = __net_recv(afd, 4096)      # 一直挂着：对端从不发送
+    print('pending watchers at script end:', __aio_pending())
+
+asyncio.run(main())
+print('done')
