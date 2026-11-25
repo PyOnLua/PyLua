@@ -1,0 +1,28 @@
+# 高危 4：float 与非数值做算术必须报 TypeError，不得把对方当 0.0（合法 Python，期望输出取自 CPython）
+import math
+def t(tag, fn):
+    try:
+        print(tag, "->", fn())
+    except TypeError as e:
+        print(tag, "TypeError")
+    except Exception as e:
+        print(tag, type(e).__name__)
+for tag, fn in [("1.5+'abc'", lambda: 1.5 + "abc"), ("1.5+None", lambda: 1.5 + None), ("'abc'+1.5", lambda: "abc" + 1.5),
+                ("None*2.0", lambda: None * 2.0), ("2.0**'x'", lambda: 2.0 ** "x"), ("3.0*'ab'", lambda: 3.0 * "ab"),
+                ("'ab'-1.0", lambda: "ab" - 1.0), ("'ab'*3.0", lambda: "ab" * 3.0), ("[1]*2.0", lambda: [1] * 2.0),
+                ("1.5+[1]", lambda: 1.5 + [1]), ("1.5+b'x'", lambda: 1.5 + b"x"), ("1.5-{}", lambda: 1.5 - {}),
+                ("1.5+(1,)", lambda: 1.5 + (1,)), ("1.5/None", lambda: 1.5 / None), ("2.0//None", lambda: 2.0 // None),
+                ("1.5<<1.0", lambda: 1.5 << 1.0), ("1.5&2.0", lambda: 1.5 & 2.0),
+                ("math.sqrt('abc')", lambda: math.sqrt("abc")), ("math.fabs('12')", lambda: math.fabs("12")),
+                ("math.sin(None)", lambda: math.sin(None)), ("math.pow('a', 2)", lambda: math.pow("a", 2)),
+                ("'%f'%'hello'", lambda: "%f" % "hello"), ("'{:f}'.format('x')", lambda: "{:f}".format("x")),
+                ("'%s'%'hello'", lambda: "%s" % "hello"), ("'%f'%None", lambda: "%f" % None)]:
+    t(tag, fn)
+print(1.5 + 2, 2 + 1.5, 1.5 + 2 ** 62, 2 ** 62 * 1.0, 1.5 * True, False + 0.5, 7 / 2.0, 7.5 % 2, -7.5 // 2)
+try:
+    print(1.5 + 2 ** 20000)
+except OverflowError as e:
+    print("OverflowError")
+print(math.sqrt(16), math.fabs(-1.5), float(math.pow(2, 10)), "%f" % 2, "{:%}".format(0.5), "%.2f" % 1.5, "%5.1f" % 2.25)
+print("%e %g" % (1200.0, 0.000012), "{:.3e}|{:.2g}|{:.0%}".format(1200.0, 0.5, 0.456))
+print('done')

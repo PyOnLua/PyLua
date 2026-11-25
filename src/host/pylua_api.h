@@ -48,7 +48,13 @@ template <> struct Conv<int> {
 };
 template <> struct Conv<double> {
   static Value to(VM&, double v) { return v_dblv(v); }
-  static double from(VM& vm, Value v) { return v_as_double(vm, v); }
+  // 非数值抛 TypeError（2026-11-25，审核报告"高危 4"）：此前 v_as_double 静默给 0.0——脚本返回
+  // 字符串 / None 时宿主拿到 0.0 而不是错误。与同文件 Conv<int64_t>::from 的 "expected int" 同口径
+  static double from(VM& vm, Value v) {
+    double d;
+    if (!v_as_double_chk(vm, v, &d)) pyl_error(vm, EXC_TYPE, "expected float");
+    return d;
+  }
 };
 template <> struct Conv<bool> {
   static Value to(VM&, bool v) { return v ? VAL_TRUE : VAL_FALSE; }
