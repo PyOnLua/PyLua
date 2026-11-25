@@ -80,21 +80,30 @@ ThreadImpl* thread_find(int tid) {  // notneedpin
   return it == g_threads.end() ? nullptr : it->second;
 }
 
-// ---------------- 句柄构造（出锁后分配）----------------
+// ---------------- 句柄构造（先分配对象、后取引用）----------------
+// 2026-11-26，审核报告高危 14 (d)：原先先 refs++ 再 gc_alloc——分配抛错（OOM）时这一份引用
+// 永远还不回去，实体随句柄数的错误而永不清退（线程完成也不释放）。改为先建句柄对象（可抛，
+// 此刻还没欠任何引用）、再在锁内取引用。cid/tid 先清 0：实体已不在时对象成垃圾，回收钩子按
+// 0 号查不到实体、不动引用计数（id 从 1 起发）
 Value mk_chan_handle(VM& vm, int cid) {
-  { std::lock_guard<std::mutex> g(g_m);
-    if (ChanImpl* c = chan_find(cid)) c->refs++;
-    else return VAL_NONE; }
   Channel* ch = (Channel*)gc_alloc(vm, T_CHANNEL, sizeof(Channel));
-  ch->cid = (int32_t)cid;
+  ch->cid = 0;
+  { std::lock_guard<std::mutex> g(g_m);
+    ChanImpl* c = chan_find(cid);
+    if (!c) return VAL_NONE;
+    c->refs++;
+    ch->cid = (int32_t)cid; }
   return v_ptrv(ch);
 }
-Value mk_thread_handle(VM& vm, int tid) {
-  { std::lock_guard<std::mutex> g(g_m);
-    if (ThreadImpl* t = thread_find(tid)) t->refs++;
-    else return VAL_NONE; }
+// reserved：调用方已在锁内为这个句柄预留了引用（n_spawn——子线程的完成路径与句柄构造竞争）
+Value mk_thread_handle(VM& vm, int tid, bool reserved) {
   ThreadH* th = (ThreadH*)gc_alloc(vm, T_THREAD, sizeof(ThreadH));
-  th->tid = (int32_t)tid;
+  th->tid = 0;
+  { std::lock_guard<std::mutex> g(g_m);
+    ThreadImpl* t = thread_find(tid);
+    if (!t) return VAL_NONE;
+    if (!reserved) t->refs++;
+    th->tid = (int32_t)tid; }
   return v_ptrv(th);
 }
 
@@ -208,30 +217,32 @@ static void thread_body(std::string mod, std::string qual, std::string args_ser,
     vm_destroy(vm);
   }
   // 完成：登记结果 → 解绑写端（排空后 EOF 语义）→ 唤醒等待方 → 句柄已弃则自清
-  void* wakes[8];  // 唤醒句柄（pyl_aio_warm 返回）；出锁后逐个唤醒
-  int nwakes = 0;
+  std::vector<void*> wakes;        // 唤醒句柄（pyl_aio_warm 返回）；出锁后逐个唤醒
+  wakes.reserve(cids.size() + 1);  // 锁外预留：锁内 push_back 不再分配
+  //（2026-11-26，审核报告高危 14 (c)：原先是定长 8 项，线程绑定的 channel 多于 7 个时，
+  // 第 9 个及以后的等待者收不到唤醒——在 poll(-1) 上永远挂着）
   {
     std::lock_guard<std::mutex> g(g_m);
     if (!ti->seized) {
       // 文本字段（text/len/ok/buf）已在锁外写好；此处持锁置 done 即发布（父线程
       // 持同一把锁读 done 后再取字段，happens-before 成立）
       ti->done = true;
-      if (ti->wait_wake && nwakes < 8) wakes[nwakes++] = ti->wait_wake;
+      if (ti->wait_wake) wakes.push_back(ti->wait_wake);
       ti->wait_wake = nullptr;
       // 写端生命周期解绑：曾绑定且归零 → 排空存量后读者得 EOF；唤醒挂起的 arecv
       for (int cid : cids) {
         if (ChanImpl* c = chan_find(cid)) {
           if (c->writers > 0) c->writers--;
-          if (c->writers == 0 && c->ever_bound && c->q.empty() && c->wait_wake &&
-              nwakes < 8)
-            wakes[nwakes++] = c->wait_wake;
+          if (c->writers == 0 && c->ever_bound && c->q.empty() && c->wait_wake)
+            wakes.push_back(c->wait_wake);
           if (c->writers == 0 && c->ever_bound && c->q.empty())
             c->wait_wake = nullptr;
         }
       }
       if (ti->started && --ti->refs <= 0) {
-        // B6：--refs 释放自持引用；started 守卫确保 ti->th 赋值已完成（未 started
-        // 时由父线程 spawn 侧代释）。句柄亦全弃：本路径独占清理权（出锁后不再触碰 ti）
+        // --refs 释放自持引用。started 现在恒为 true（n_spawn 在同一把锁内构造线程并置位），
+        // 守卫原样保留；句柄亦全弃（句柄那一份引用在 n_spawn 锁内预留）：本路径独占清理权
+        //（出锁后不再触碰 ti）
         int tid = 0;
         for (auto& kv : g_threads)
           if (kv.second == ti) { tid = kv.first; break; }
@@ -244,7 +255,7 @@ static void thread_body(std::string mod, std::string qual, std::string args_ser,
   }
   g_thread_cv.notify_all();
   g_chan_cv.notify_all();  // 同步 recv 等待者（EOF 可取）
-  for (int i = 0; i < nwakes; i++) pyl_aio_wake(wakes[i]);
+  for (void* wk : wakes) pyl_aio_wake(wk);
 }
 
 // ---------------- natives（__th_ 前缀；threads 模块注入）----------------
@@ -412,25 +423,24 @@ static Value n_spawn(VM& vm, uint32_t ab, int nargs, Dict*) {
     tid = g_next_id++;
     ti = new ThreadImpl();
     ti->daemon = daemon;
-    ti->refs = 1;  // B6：线程自持引用——子线程可在父线程 mk_thread_handle 的 refs++
-                   // 之前跑完并触发完成路径清理（refs==0 即 delete ti），与父线程
-                   // 对 ti->th 的写入构成 UAF 竞争；先预置自持，完成路径释放之
     g_threads[tid] = ti;
     // 写端生命周期绑定：线程结束解绑；归零后读者排空得 EOF（防写端死亡挂死）
     for (int cid : cids)
-      if (ChanImpl* c = chan_find(cid)) { c->writers++; c->ever_bound = true; } }
-  ti->th = std::thread(thread_body, std::string(mod->data, mod->len),
-                       std::string(qual->data, qual->len),
-                       std::string(args_ser->data, args_ser->len),
-                       std::move(cids), std::string(sd), ti);
-  {  // B6：th 赋值完成（此后子线程触碰 th 安全）；若子线程已极快跑完（done 且跳过
-     // 了自持释放），代其释放——refs 瞬时 0 无碍（持锁），mk_thread_handle 随即 ++
-     // 复活句柄，join 仍可得 payload
-    std::lock_guard<std::mutex> g(g_m);
+      if (ChanImpl* c = chan_find(cid)) { c->writers++; c->ever_bound = true; }
+    // 线程在锁内构造、started 同段置位（2026-11-26，审核报告高危 14 (a)）：原先锁外写
+    // ti->th——pyl_threads_shutdown 在锁外读 th（joinable / detach）、子线程完成路径在锁内
+    // 读 th，都与这次赋值构成数据竞争。子线程的完成路径要先拿 g_m，它看到的 started 恒为 true
+    ti->th = std::thread(thread_body, std::string(mod->data, mod->len),
+                         std::string(qual->data, qual->len),
+                         std::string(args_ser->data, args_ser->len),
+                         std::move(cids), std::string(sd), ti);
     ti->started = true;
-    if (ti->done) --ti->refs;
+    // 引用计数 = 2：线程自持 1 + 即将交付的句柄 1。句柄的引用在锁内预留——解锁之后子线程
+    // 可能立刻跑完，完成路径 --refs 只会降到 1，实体留到句柄构造（原先：完成路径先把实体
+    // 释放，随后 mk_thread_handle 查不到 → 误报 "spawn failed"）
+    ti->refs = 2;
   }
-  Value h = mk_thread_handle(vm, tid);
+  Value h = mk_thread_handle(vm, tid, true);
   if (h == VAL_NONE) pyl_error(vm, EXC_RUNTIME, "spawn failed");
   return h;
 }
@@ -450,13 +460,16 @@ static Value n_join(VM& vm, uint32_t ab, int nargs, Dict*) {
     std::unique_lock<std::mutex> lk(g_m);
     ThreadImpl* t = thread_find(tid);
     if (!t) return VAL_TRUE;  // 实体已清（结束且句柄弃）——语义上已结束
-    auto deadline =
-        tms < 0 ? std::chrono::steady_clock::time_point::max()
-                : std::chrono::steady_clock::now() + std::chrono::milliseconds(tms);
-    while (!t->done) {
-      auto now = std::chrono::steady_clock::now();
-      if (now >= deadline) break;
-      g_thread_cv.wait_until(lk, deadline);
+    // 无超时走 wait（2026-11-26，审核报告高危 14 (b)）：原先恒以 time_point::max() 调
+    // wait_until，语义上等价但把"永远"交给库实现去算
+    if (tms < 0) {
+      while (!t->done) g_thread_cv.wait(lk);
+    } else {
+      auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(tms);
+      while (!t->done) {
+        if (std::chrono::steady_clock::now() >= deadline) break;
+        g_thread_cv.wait_until(lk, deadline);
+      }
     }
     done = t->done;
   }

@@ -1,0 +1,4 @@
+# 380_ts_mod — 380_thread_stress 的子线程工作函数（子线程不得打印）。
+
+def quick(i):
+    return i * 2
