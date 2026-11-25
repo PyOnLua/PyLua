@@ -1,0 +1,105 @@
+# 333_keep_semantics — 保活表（2026-11-25 自动挂根）不改变脚本可见的回收语义。
+# 对象保活到"所在 native 返回之后的第一个指令尾"为止，语句边界就是这个位置：所以 native
+# 交回、只被弱引用指着 / 只被 __del__ 盯着的对象，下一条 gc.collect() 照常收走。
+# 对象一律在函数里创建、函数只交出弱引用：模块级写成 `w = mk(); w = None` 时，存过返回值
+# 的临时寄存器要到被复用才失效，那是寄存器机的固有行为，与保活表无关（基线同样如此）。
+# PyLua 下在用例内部开 gc.stress；CPython 没有 gc.stress_on，同一份逻辑照常跑，输出一致
+# ——.out 由 CPython 3.12 生成。
+import gc
+import weakref
+
+stress = hasattr(gc, 'stress_on')
+if stress:
+    gc.stress_on()
+
+
+class W:
+    pass
+
+
+count = [0]
+
+
+class D:
+    def __del__(self):
+        count[0] += 1
+
+
+def mk():
+    return W()
+
+
+def single():
+    w = mk()  # mk 是脚本函数，W() 实例由调用入口建出
+    return weakref.ref(w)
+
+
+r = single()
+gc.collect()
+print(r() is None)
+
+
+def batch():
+    lst = [mk() for _ in range(50)]
+    return [weakref.ref(x) for x in lst]
+
+
+refs = batch()
+gc.collect()
+print(sum(1 for x in refs if x() is None))
+
+
+def maked():
+    d = D()
+    return weakref.ref(d)
+
+
+rd = maked()
+gc.collect()
+print(count[0], rd() is None)
+
+# 经 native 交回：list(map(...)) 的结果列表随帧返回被丢弃，元素只剩弱引用
+def via_native():
+    out = list(map(lambda x: mk(), range(40)))
+    return [weakref.ref(x) for x in out]
+
+
+refs2 = via_native()
+gc.collect()
+print(sum(1 for x in refs2 if x() is None))
+
+# 生成器逐个产出实例，native（list）收下后随帧丢弃
+def gen_objs(n):
+    for i in range(n):
+        yield mk()
+
+
+def via_gen():
+    out = list(gen_objs(30))
+    return len(out), [weakref.ref(x) for x in out]
+
+
+n2, refs3 = via_gen()
+gc.collect()
+print(n2, sum(1 for x in refs3 if x() is None))
+
+# 异常对象、迭代器、绑定方法这些 native 交回的值同样由帧回收
+def misc():
+    try:
+        raise ValueError('x')
+    except ValueError:
+        pass
+    it = iter([mk(), mk()])
+    holder = []
+    bound = holder.append
+    return callable(bound), it is not None
+
+
+print(misc())
+gc.collect()
+
+if stress:
+    gc.stats()
+print(gc.stats()['keep'] <= 2 if stress else True)
+if stress:
+    gc.stress_off()

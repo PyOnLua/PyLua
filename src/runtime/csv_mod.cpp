@@ -574,7 +574,11 @@ static Value csv_writerow_val(VM& vm, Value wself, Value seq) {
   {
     IterGuard ig(vm, it);  // 迭代器+当前元素双根（元素槽兼承 strvalue 产物）
     Value fv = VAL_NONE;
-    while (ig.next(&fv)) {
+    while (true) {
+      // 保活表释放点（2026-11-25）：水位在本轮取值之前。上面的 setjmp 块已闭合（vm.recover
+      // 已还原），这里的 RAII 与同作用域的 IterGuard 同域
+      KeepRelease kr(vm);
+      if (!ig.next(&fv)) break;
       bool quoted = false;
       null_field = v_is_none(fv);
       switch (d->quoting) {
@@ -757,7 +761,11 @@ static Value csv_w_writerows(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (nargs != 2) pyl_error(vm, EXC_TYPE, "writerows() takes exactly one argument");
   IterGuard ig(vm, ARG(1));  // 外层行迭代（行元素槽跨 writerow 重入钉住）
   Value row = VAL_NONE;
-  while (ig.next(&row)) csv_writerow_val(vm, ARG(0), row);
+  while (true) {
+    KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前
+    if (!ig.next(&row)) break;
+    csv_writerow_val(vm, ARG(0), row);
+  }
   return VAL_NONE;
 }
 
@@ -828,6 +836,7 @@ bool csv_reader_next(VM& vm, Value reader, Value* out) {
   Value itv = r->input_iter;  // Value 拷贝（rooted 经 reader）
   Value lineobj = VAL_NONE;
   while (true) {
+    KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取行之前，行处理完放掉 lineobj
     if (!pyl_iternext(vm, itv, &lineobj)) {
       // 输入尽头：未完字段按 strict 抛/宽松收尾（CPython Reader_iternext 同型）
       if (r->field_len != 0 || r->state == CSV_IN_QUOTED_FIELD) {
@@ -845,6 +854,7 @@ bool csv_reader_next(VM& vm, Value reader, Value* out) {
     r->line_num++;
     const uint8_t* p = (const uint8_t*)s->data;
     const uint8_t* e = p + s->len;
+    // nokeep: 逐字符解析不跑用户代码，字段串随 reader 可达——逐字符设释放点只是开销
     while (p < e) {
       uint32_t adv = 0;
       uint32_t c = pyl_utf8_get(p, (uint32_t)(e - p), &adv);

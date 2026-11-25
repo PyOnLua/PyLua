@@ -664,6 +664,7 @@ static Value n_map(VM& vm, uint32_t args_base, int nargs, Dict*) {
   s.keep(v_ptrv(out));
   Value* vals = (Value*)alloca(nits * sizeof(Value));
   while (true) {
+    KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前，轮末放掉本轮入表的项
     int got = 0;
     RootScope iter(vm);  // 本轮各迭代器的产出：后续 iternext/调用/装填均可能触发 GC；轮末回收
     for (; got < nits; got++) {
@@ -688,7 +689,9 @@ static Value n_filter(VM& vm, uint32_t args_base, int nargs, Dict*) {
   List* out = pyl_new_list(vm);
   s.keep(v_ptrv(out));
   Value v;
-  while (pyl_iternext(vm, it, &v)) {
+  while (true) {
+    KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前，轮末放掉 v / r 等本轮入表项
+    if (!pyl_iternext(vm, it, &v)) break;
     RootScope iter(vm);  // truthy 判定可重入 __bool__ → v 须跨它保活；轮末回收
     iter.keep(v);
     bool keep;
@@ -1075,7 +1078,11 @@ static Value n_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
   // 双根（next 刷新元素槽）。n_sum/n_any/n_all 同型
   IterGuard ig(vm, ARG(1));
   Value out;
-  while (ig.next(&out)) list_push(vm, l, out);
+  while (true) {
+    KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前
+    if (!ig.next(&out)) break;
+    list_push(vm, l, out);
+  }
   return VAL_NONE;
 }
 static Value n_merge(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -1098,7 +1105,11 @@ static Value n_unpack(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Rooted<List*> l(vm, pyl_new_list(vm));  // 构造窗：迭代源可为生成器/实例
   IterGuard ig(vm, ARG(0));  // it 挂根（2026-11-24 csv 轮审计：n_sorted/reversed 同修收编）
   Value out;
-  while (ig.next(&out) && l->size <= (uint32_t)n + 1) list_push(vm, l, out);
+  while (true) {
+    KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
+    if (!ig.next(&out) || l->size > (uint32_t)n + 1) break;
+    list_push(vm, l, out);
+  }
   if ((int64_t)l->size != n) {
     if ((int64_t)l->size > n) pyl_error(vm, EXC_VALUE, "too many values to unpack (expected %lld)", (long long)n);
     pyl_error(vm, EXC_VALUE, "not enough values to unpack (expected %lld, got %u)", (long long)n, l->size);
@@ -1117,7 +1128,11 @@ static Value n_unpack_ex(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Rooted<List*> l(vm, pyl_new_list(vm));  // 构造窗：迭代源可为生成器/实例
   IterGuard ig(vm, ARG(0));  // it 挂根（2026-11-24 csv 轮审计收编）
   Value out;
-  while (ig.next(&out)) list_push(vm, l, out);
+  while (true) {
+    KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
+    if (!ig.next(&out)) break;
+    list_push(vm, l, out);
+  }
   // unpin 后移（2026-11-23）：head/tail 建 tuple 前l->items 仍被读——撤钉过早
   if ((int64_t)l->size < before + after)
     pyl_error(vm, EXC_VALUE, "not enough values to unpack (expected at least %lld, got %u)",
@@ -1170,7 +1185,9 @@ Value n_reduce(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Value it = pyl_getiter(vm, ARG(1)), v;
   scope.keep(it);
   RootScope::Slot pin_acc = scope.slot(VAL_NONE);  // 累加器槽：换值不换槽
-  while (pyl_iternext(vm, it, &v)) {
+  while (true) {
+    KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前，轮末放掉 v / 调用产物
+    if (!pyl_iternext(vm, it, &v)) break;
     if (!has_acc) { acc = v; has_acc = true; scope.set(pin_acc, acc); continue; }
     Value args2[2] = {acc, v};
     acc = pyl_call(vm, f, args2, 2);
@@ -1212,7 +1229,11 @@ static Value n_sorted(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   // gc_check）。reversed 同型
   IterGuard ig(vm, ARG(0));
   Value out;
-  while (ig.next(&out)) list_push(vm, l, out);
+  while (true) {
+    KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
+    if (!ig.next(&out)) break;
+    list_push(vm, l, out);
+  }
   // l 仍钉着跨 sort 方法查找与调用（pyl_getattr 可分配、pyl_call_kw 跑用户代码）
   Value sortm = pyl_getattr(vm, v_ptrv(l), pyl_str_c(vm, "sort"));
   pyl_call_kw(vm, sortm, nullptr, 0, kw);
@@ -1223,7 +1244,11 @@ static Value n_reversed(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Rooted<List*> l(vm, pyl_new_list(vm));  // 迭代源可为生成器：跨 resume 挂根
   IterGuard ig(vm, ARG(0));  // 同 n_sorted：迭代器+当前元素双根
   Value out;
-  while (ig.next(&out)) list_push(vm, l, out);
+  while (true) {
+    KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
+    if (!ig.next(&out)) break;
+    list_push(vm, l, out);
+  }
   if (l->size > 1) {  // 空表 j=size-1 会无符号下溢
     for (uint32_t i = 0, j = l->size - 1; i < j; i++, j--) {
       Value t = l->items[i];
@@ -1240,7 +1265,9 @@ static Value n_enumerate(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Rooted<List*> out(vm, pyl_new_list(vm));
   IterGuard ig(vm, ARG(0));  // it 挂根（2026-11-24 csv 轮审计：n_sorted/reversed 同修收编）
   Value v;
-  while (ig.next(&v)) {
+  while (true) {
+    KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
+    if (!ig.next(&v)) break;
     Value kv[2] = {pyl_int(vm, start++), v};
     list_push(vm, out, v_ptrv(pyl_new_tuple(vm, kv, 2)));
   }
@@ -1256,8 +1283,11 @@ static Value n_min(VM& vm, uint32_t args_base, int nargs, Dict*) {
     RootScope::Slot pin_best = scope.slot(VAL_NONE);  // 当前最优槽：换值不换槽
     if (!pyl_iternext(vm, it, &best)) pyl_error(vm, EXC_VALUE, "min() arg is an empty sequence");
     scope.set(pin_best, best);
-    while (pyl_iternext(vm, it, &v))
+    while (true) {
+      KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前（best 在槽里，不受释放影响）
+      if (!pyl_iternext(vm, it, &v)) break;
       if (pyl_cmp(vm, v, best) < 0) { best = v; scope.set(pin_best, best); }
+    }
     return best;
   }
   Value best = ARG(0);
@@ -1275,8 +1305,11 @@ static Value n_max(VM& vm, uint32_t args_base, int nargs, Dict*) {
     RootScope::Slot pin_best = scope.slot(VAL_NONE);  // 当前最优槽：换值不换槽
     if (!pyl_iternext(vm, it, &best)) pyl_error(vm, EXC_VALUE, "max() arg is an empty sequence");
     scope.set(pin_best, best);
-    while (pyl_iternext(vm, it, &v))
+    while (true) {
+      KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前（best 在槽里，不受释放影响）
+      if (!pyl_iternext(vm, it, &v)) break;
       if (pyl_cmp(vm, v, best) > 0) { best = v; scope.set(pin_best, best); }
+    }
     return best;
   }
   Value best = ARG(0);
@@ -1291,7 +1324,9 @@ static Value n_sum(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Value it = pyl_getiter(vm, ARG(0)), v;
   scope.keep(it);
   RootScope::Slot pin_acc = scope.slot(acc);  // 累加器槽：换值不换槽
-  while (pyl_iternext(vm, it, &v)) {
+  while (true) {
+    KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
+    if (!pyl_iternext(vm, it, &v)) break;
     acc = pyl_arith(vm, OP_ADD, acc, v);
     scope.set(pin_acc, acc);
   }
@@ -1302,8 +1337,11 @@ static Value n_any(VM& vm, uint32_t args_base, int nargs, Dict*) {
   RootScope scope(vm);
   Value it = pyl_getiter(vm, ARG(0)), v;
   scope.keep(it);
-  while (pyl_iternext(vm, it, &v))
+  while (true) {
+    KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
+    if (!pyl_iternext(vm, it, &v)) break;
     if (pyl_truthy(vm, v)) return VAL_TRUE;
+  }
   return VAL_FALSE;
 }
 static Value n_all(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -1311,8 +1349,11 @@ static Value n_all(VM& vm, uint32_t args_base, int nargs, Dict*) {
   RootScope scope(vm);
   Value it = pyl_getiter(vm, ARG(0)), v;
   scope.keep(it);
-  while (pyl_iternext(vm, it, &v))
+  while (true) {
+    KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
+    if (!pyl_iternext(vm, it, &v)) break;
     if (!pyl_truthy(vm, v)) return VAL_FALSE;
+  }
   return VAL_TRUE;
 }
 static Value n_zip(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -1329,6 +1370,7 @@ static Value n_zip(VM& vm, uint32_t args_base, int nargs, Dict*) {
   s.keep(v_ptrv(out));
   Value* vals = (Value*)alloca(nargs * sizeof(Value));
   while (true) {
+    KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
     int got = 0;
     RootScope iter(vm);  // 本轮产出：后续 iternext（用户 __next__）/ 元组 ctor 均可触发 GC；轮末回收
     for (; got < nargs; got++) {

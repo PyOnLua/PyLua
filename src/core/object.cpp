@@ -1984,7 +1984,11 @@ static void list_assign_slice(VM& vm, List* l, Slice* sl, Value val) {
   {
     IterGuard ig(vm, val);  // it 挂根（2026-11-24 csv 轮审计：n_sorted 同修收编）
     Value out;
-    while (ig.next(&out)) list_push(vm, vals, out);
+    while (true) {
+      KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前
+      if (!ig.next(&out)) break;
+      list_push(vm, vals, out);
+    }
   }
   uint32_t n = l->size;
   if (st == 1) {  // 连续区间替换：长度可变
@@ -2059,7 +2063,9 @@ static void bytearray_assign_slice(VM& vm, ByteArray* b, Slice* sl, Value val) {
     pin.rebind(v_ptrv(tmp));
     IterGuard ig(vm, val);  // it 挂根（2026-11-24 csv 轮审计收编）
     Value out;
-    while (ig.next(&out)) {
+    while (true) {
+      KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前
+      if (!ig.next(&out)) break;
       int64_t bv;
       if (!v_as_int64(vm, out, &bv) || bv < 0 || bv > 255)
         pyl_error(vm, EXC_VALUE, "byte must be in range(0, 256)");
@@ -2526,7 +2532,9 @@ bool pyl_contains(VM& vm, Value item, Value container) {
   // L3 守卫化（余量迁移轮②）：IterGuard 双根（元素槽逐迭代刷新）
   IterGuard ig(vm, container);
   Value out;
-  while (ig.next(&out)) {
+  while (true) {
+    KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前
+    if (!ig.next(&out)) break;
     if (pyl_eq(vm, out, item)) return true;
   }
   return false;

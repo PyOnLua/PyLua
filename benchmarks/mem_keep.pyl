@@ -1,10 +1,14 @@
-# mem_keep — 流式用法的峰值存活字节：在生成器内部采样 gc.stats()['objects_bytes'] 的最大值。
-# 覆盖 ''.join / sum(len) / max 三种"生成器喂 native"的写法。
+# mem_keep — 长循环 native 的峰值存活字节：采样 gc.stats()['objects_bytes'] 的最大值。
+# 六种用法——前三种在喂给 native 的生成器内部采样，后三种在逐元素回调的钩子里采样：
+#   ''.join / sum(len) / max          生成器喂 native
+#   repr(列表) / json.dumps(default=) / re.sub(函数替换)   每个元素回一次脚本
 #
 # 数值是各次清扫时的存活估算，有回收时机带来的小幅波动——看量级，不看个位。
 # 基线与新版的量级应当一致；新版若随数据量明显抬高，说明长循环 native 里的 KeepRelease
 # 没有起作用（本轮产出的对象被保活到 native 返回，浮动垃圾从 O(1) 变成 O(n)）。
 import gc
+import json
+import re
 
 N = 400000
 
@@ -47,6 +51,58 @@ def run(name, fn):
     gc.collect()
     print("%s: peak_objects_bytes=%d out=%d" % (name, box[0], out))
 
+
+# ---- 钩子里采样：repr / json.dumps(default=) / re.sub(函数) 每个元素回一次脚本 ----
+# 数据本身是活的（N 个实例），所以看的是基线与新版的量级是否一致——中间产物若被保活到
+# native 返回，新版会在此基础上多出一截随 N 线性增长的量
+M = N // 10
+
+
+class Probe:
+    def __init__(self, box, i):
+        self.box = box
+        self.i = i
+
+    def __repr__(self):
+        b = gc.stats()["objects_bytes"]
+        if b > self.box[0]:
+            self.box[0] = b
+        return "R%06d-padding-padding" % self.i
+
+
+def json_hook(o):
+    b = gc.stats()["objects_bytes"]
+    if b > o.box[0]:
+        o.box[0] = b
+    return "J%06d-padding-padding" % o.i
+
+
+def make_sub_fn(box):
+    def fn(m):
+        s = m.group(0).upper()
+        b = gc.stats()["objects_bytes"]
+        if b > box[0]:
+            box[0] = b
+        return s
+    return fn
+
+
+def peak(name, make, fn):
+    gc.collect()
+    box = [0]
+    data = make(box)
+    gc.collect()
+    box[0] = 0
+    out = fn(data, box)
+    gc.collect()
+    print("%s: peak_objects_bytes=%d out=%d" % (name, box[0], out))
+
+
+peak("repr", lambda box: [Probe(box, i) for i in range(M)], lambda data, box: len(repr(data)))
+peak("json-default", lambda box: [Probe(box, i) for i in range(M)],
+     lambda data, box: len(json.dumps(data, default=json_hook)))
+peak("re-sub", lambda box: " ".join("w%06d" % i for i in range(M)),
+     lambda text, box: len(re.sub(r"w[0-9]+", make_sub_fn(box), text)))
 
 run("join", join_gen)
 run("sum", sum_gen)

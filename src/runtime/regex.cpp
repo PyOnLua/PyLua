@@ -978,6 +978,8 @@ static void re_iter_all(VM& vm, Regex* re, const SubjV& sv,
   std::vector<int32_t> caps(2 * (prog->ngroups + 1));
   uint32_t pos = 0;
   while (pos <= sv.n) {
+    // 保活表释放点（2026-11-25）：一个匹配一轮——回调里建的 Match 对象与回调产物在轮末放掉
+    KeepRelease kr(vm);
     if (!re_search_from(vm, *prog, sv, pos, caps.data())) break;
     uint32_t m0 = (uint32_t)caps[0];
     uint32_t m1 = caps[1] >= (int32_t)m0 ? (uint32_t)caps[1] : m0;

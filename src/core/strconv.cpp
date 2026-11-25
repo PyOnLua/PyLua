@@ -279,6 +279,9 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
     i++;
     if (i >= fmt->len) pyl_error(vm, EXC_VALUE, "incomplete format");
     if (fmt->data[i] == '%') { sb.putc1(vm, '%'); continue; }
+    // 保活表释放点（2026-11-25）：一个转换说明一轮——strvalue / repr 的产物写完 sb 即放；
+    // 不放在循环体顶部，免得每个字面字符都付一次
+    KeepRelease kr(vm);
     // 解析 [[flags]width[.prec]]type
     bool left = false, plus = false, space = false, zero = false;
     for (; i < fmt->len; i++) {

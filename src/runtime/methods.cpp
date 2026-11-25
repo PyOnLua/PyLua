@@ -326,7 +326,9 @@ static Value m_str_join(VM& vm, uint32_t args_base, int nargs, Dict*) {
   IterGuard ig(vm, MARG(1));  // L3：迭代器+元素双根（构造窗三 pin 守卫化）
   bool first = true;
   Value out;
-  while (ig.next(&out)) {
+  while (true) {
+    KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前，轮末放掉 out / piece
+    if (!ig.next(&out)) break;
     if (!first) sb.put(vm, s->data, s->len);
     first = false;
     Str* piece = pyl_strvalue(vm, out);
@@ -860,6 +862,9 @@ Str* str_format_impl(VM& vm, Str* s, uint32_t args_base, int nargs, Dict* kw) {
   while (i < s->len) {
     if (s->data[i] == '{') {
       if (i + 1 < s->len && s->data[i + 1] == '{') { sb.putc1(vm, '{'); i += 2; continue; }
+      // 保活表释放点（2026-11-25）：一个占位符一轮——format_value（可经 __format__ 跑用户
+      // 代码）的说明串与产物在分支结束时放掉；不放在循环体顶部，免得每个字面字符都付一次
+      KeepRelease kr(vm);
       uint32_t j = i + 1;
       std::string key, spec;
       while (j < s->len && s->data[j] != '}' && s->data[j] != ':') { key.push_back(s->data[j]); j++; }
@@ -916,7 +921,11 @@ static Value m_list_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
   // 现造迭代器）无根跨 iternext——__next__ 内的 gc_check 可扫
   IterGuard ig(vm, MARG(1));
   Value out;
-  while (ig.next(&out)) list_push(vm, l, out);
+  while (true) {
+    KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
+    if (!ig.next(&out)) break;
+    list_push(vm, l, out);
+  }
   return VAL_NONE;
 }
 static void list_make_room(VM& vm, List* l) {  // notneedpin
@@ -1047,6 +1056,9 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     pending_exc = vm.err;  // volatile 语义经结构成员/参数规避：此值仅在 longjmp 后写一次
   } else {
     vm.recover = &sort_jb;
+    // nokeep: 本函数带本地 setjmp（禁 RAII）。更要注意：下面把 key 直接写进缓冲 List、没有
+    // 写屏障（已知问题.md：List 晋升后会收走年轻 key）——pyl_call 收养进保活表的 key 恰好
+    // 掩护了它。修那处之前不能在这里放掉表项
     for (uint32_t i = 0; i < sz; i++) {
       keys[i] = keyf == VAL_NONE ? items[i] : pyl_call(vm, keyf, &items[i], 1);
       if (l->size != sz) pyl_error(vm, EXC_VALUE, "list modified during sort");
@@ -1136,13 +1148,16 @@ static Value m_dict_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (v_is_ptr(MARG(1)) && v_ptr(MARG(1))->tt == T_DICT) {
     Dict* src = (Dict*)v_ptr(MARG(1));
     for (uint32_t i = 0; i < src->esize; i++) {
+      KeepRelease kr(vm);  // 保活表释放点（2026-11-25）
       if (src->entries[i].k == VAL_UNDEF) continue;
       dict_set(vm, d, src->entries[i].k, src->entries[i].v);
     }
   } else {
     IterGuard ig(vm, MARG(1));  // L3：fresh T_ITER/当前对跨 dict_set 重入双根
     Value kv;
-    while (ig.next(&kv)) {
+    while (true) {
+      KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
+      if (!ig.next(&kv)) break;
       if (!(v_is_ptr(kv) && v_ptr(kv)->tt == T_TUPLE && ((Tuple*)v_ptr(kv))->len == 2))
         pyl_error(vm, EXC_TYPE, "update expects (k, v) pairs");
       Tuple* t = (Tuple*)v_ptr(kv);
@@ -1247,7 +1262,9 @@ static Value m_dv_isdisjoint(VM& vm, uint32_t args_base, int nargs, Dict*) {
   // 迭代器+当前元素双根（原 it / elem 两槽）：iternext 可分配（实例 __iter__/__next__）
   IterGuard ig(vm, vm.co->stack[args_base + 1]);  // 参数（ARG(0)=self）
   Value elem;
-  while (ig.next(&elem)) {
+  while (true) {
+    KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前
+    if (!ig.next(&elem)) break;
     if (pyl_contains(vm, elem, sv)) { dis = false; break; }
   }
   return dis ? VAL_TRUE : VAL_FALSE;
@@ -1375,7 +1392,11 @@ static void set_absorb(VM& vm, Set* s, Value itv) {
   Rooted<Set*> rs(vm, s);
   IterGuard ig(vm, itv);
   Value out;
-  while (ig.next(&out)) dict_set(vm, s->items, out, VAL_NONE);
+  while (true) {
+    KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前
+    if (!ig.next(&out)) break;
+    dict_set(vm, s->items, out, VAL_NONE);
+  }
 }
 // 非 set 参数物化为临时集合（交集/差集/比较族接受任意可迭代，CPython 语义）。
 // 2026-11-25：返回 Set 的 Value（参数本身是 set 时原样返回）——fresh 产物跨后续
@@ -1397,16 +1418,21 @@ static Value m_set_intersection_update(VM& vm, uint32_t args_base, int nargs, Di
   Set* s = as_set(vm, MSELF, "intersection_update");
   set_check_mutable(vm, s, "intersection_update");
   for (int a = 1; a < nargs; a++) {
+    KeepRelease kr(vm);  // 保活表释放点：本轮 o / drop 的表项轮末放掉（先于它，scope 已把栈槽收回）
     RootScope scope(vm);  // 本轮 o/drop 批量挂根，循环体末统一回收
     Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, ARG(a))));
     List* drop = pyl_new_list(vm);
     scope.keep(v_ptrv(drop));
     Value vo;
     for (uint32_t i = 0; i < s->items->esize; i++) {
+      KeepRelease kr2(vm);  // 保活表释放点
       Value k = s->items->entries[i].k;
       if (k != VAL_UNDEF && !dict_get(vm, o->items, k, &vo)) list_push(vm, drop, k);
     }
-    for (uint32_t i = 0; i < drop->size; i++) dict_del(vm, s->items, drop->items[i]);
+    for (uint32_t i = 0; i < drop->size; i++) {
+      KeepRelease kr2(vm);  // 保活表释放点
+      dict_del(vm, s->items, drop->items[i]);
+    }
   }
   return VAL_NONE;
 }
@@ -1414,16 +1440,21 @@ static Value m_set_difference_update(VM& vm, uint32_t args_base, int nargs, Dict
   Set* s = as_set(vm, MSELF, "difference_update");
   set_check_mutable(vm, s, "difference_update");
   for (int a = 1; a < nargs; a++) {
+    KeepRelease kr(vm);  // 保活表释放点：本轮 o / drop 的表项轮末放掉
     RootScope scope(vm);  // 本轮 o/drop 批量挂根，循环体末统一回收
     Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, ARG(a))));
     List* drop = pyl_new_list(vm);
     scope.keep(v_ptrv(drop));
     Value vo;
     for (uint32_t i = 0; i < s->items->esize; i++) {
+      KeepRelease kr2(vm);  // 保活表释放点
       Value k = s->items->entries[i].k;
       if (k != VAL_UNDEF && dict_get(vm, o->items, k, &vo)) list_push(vm, drop, k);
     }
-    for (uint32_t i = 0; i < drop->size; i++) dict_del(vm, s->items, drop->items[i]);
+    for (uint32_t i = 0; i < drop->size; i++) {
+      KeepRelease kr2(vm);  // 保活表释放点
+      dict_del(vm, s->items, drop->items[i]);
+    }
   }
   return VAL_NONE;
 }
@@ -1447,8 +1478,14 @@ static Value m_set_symdiff_update(VM& vm, uint32_t args_base, int nargs, Dict*) 
     Value k = o->items->entries[i].k;
     if (k != VAL_UNDEF && !dict_get(vm, s->items, k, &vo)) list_push(vm, add, k);
   }
-  for (uint32_t i = 0; i < drop->size; i++) dict_del(vm, s->items, drop->items[i]);
-  for (uint32_t i = 0; i < add->size; i++) dict_set(vm, s->items, add->items[i], VAL_NONE);
+  for (uint32_t i = 0; i < drop->size; i++) {
+    KeepRelease kr(vm);  // 保活表释放点（2026-11-25）
+    dict_del(vm, s->items, drop->items[i]);
+  }
+  for (uint32_t i = 0; i < add->size; i++) {
+    KeepRelease kr(vm);  // 保活表释放点
+    dict_set(vm, s->items, add->items[i], VAL_NONE);
+  }
   return VAL_NONE;
 }
 // 产新集合族（frozen 随 receiver）
@@ -1642,7 +1679,9 @@ static Value m_file_writelines(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!f->writable) pyl_error(vm, EXC_IO, "file not writable");
   IterGuard ig(vm, MARG(1));  // L3：fresh T_ITER/元素跨 pyl_strvalue（__str__ 重入）双根
   Value out;
-  while (ig.next(&out)) {
+  while (true) {
+    KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前
+    if (!ig.next(&out)) break;
     Str* s = pyl_strvalue(vm, out);
     fwrite(s->data, 1, s->len, file_stream(vm, f));
   }
@@ -1925,7 +1964,9 @@ static Value m_ba_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
   PinGuard pin(vm, MSELF);  // 迭代源可为生成器：跨 resume 挂根（接收者防御钉）
   IterGuard ig(vm, src);  // it 挂根（同 m_list_extend——2026-11-24 csv 轮审计收编）
   Value out;
-  while (ig.next(&out)) {
+  while (true) {
+    KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前
+    if (!ig.next(&out)) break;
     int64_t v;
     if (!v_as_int64(vm, out, &v) || v < 0 || v > 255)
       pyl_error(vm, EXC_VALUE, "byte must be in range(0, 256)");
