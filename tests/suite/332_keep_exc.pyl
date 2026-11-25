@@ -1,0 +1,80 @@
+# 332_keep_exc — 保活表（2026-11-25 自动挂根）：native 内部抛异常之后行为照常。
+# 异常走 longjmp，跳过 native 循环里的 KeepRelease（少放一次，良性）；层水位由调用入口在
+# pylV_execute 返回 / pyl_resume 落点处恢复。PyLua 下在用例内部开 gc.stress；CPython 没有
+# gc.stress_on，同一份逻辑照常跑，输出一致——.out 由 CPython 3.12 生成。
+import functools
+import gc
+
+stress = hasattr(gc, 'stress_on')
+if stress:
+    gc.stress_on()
+
+
+def boom(x):
+    if x == 7:
+        raise ValueError('boom %d' % x)
+    return x
+
+
+def gen(n):
+    for i in range(n):
+        yield i
+
+
+def attempt(fn):
+    try:
+        r = fn()
+        return 'ok', r
+    except ValueError as e:
+        return 'ValueError', str(e)
+
+
+# 异常出自 native 循环体（key / 映射函数 / 谓词 / 累加函数 / 元素构造）
+print(attempt(lambda: sum(boom(i) for i in gen(20))))
+print(attempt(lambda: sorted(gen(20), key=boom)))
+print(attempt(lambda: list(map(boom, gen(12)))))
+print(attempt(lambda: '-'.join(str(boom(i)) for i in gen(15))))
+print(attempt(lambda: max(boom(i) for i in gen(9))))
+print(attempt(lambda: list(zip(gen(10), (boom(i) for i in gen(10))))))
+print(attempt(lambda: functools.reduce(lambda a, b: a + boom(b), gen(10), 0)))
+print(attempt(lambda: len(dict((boom(i), i) for i in gen(12)))))
+print(attempt(lambda: list(filter(lambda x: boom(x) % 2 == 1, gen(12)))))
+print(attempt(lambda: ''.join(str(i) for i in gen(5)).upper()))
+print(attempt(lambda: sum(boom(i) for i in gen(7))))
+
+
+# 异常出自生成器体内：经 resume 边界传到 native
+def gbad():
+    yield 1
+    yield 2
+    raise ValueError('gen boom')
+
+
+print(attempt(lambda: list(gbad())))
+print(attempt(lambda: sum(gbad())))
+print(attempt(lambda: sorted(gbad(), key=lambda x: x)))
+print(attempt(lambda: '-'.join(str(x) for x in gbad())))
+
+
+# 嵌套：native → 生成器 → native → 异常
+def inner(n):
+    return [boom(i) * 2 for i in range(n)]
+
+
+def outer(n):
+    for i in range(n):
+        yield inner(3)[i]
+
+
+print(attempt(lambda: sum(outer(2))))
+print(attempt(lambda: sum(outer(3))))
+
+
+# 异常之后：结果正确、保活表不积累
+print(sum(gen(100)), len(list(map(lambda x: x + 1, gen(100)))))
+if stress:
+    gc.stats()
+k = gc.stats()['keep'] if stress else 0
+print(k <= 2)
+if stress:
+    gc.stress_off()

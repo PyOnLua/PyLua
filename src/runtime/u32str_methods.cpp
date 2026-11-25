@@ -315,7 +315,9 @@ static Value m_u32_join(VM& vm, uint32_t args_base, int nargs, Dict*) {
   uint64_t total = 0;
   bool first = true;
   Value item;
-  while (ig.next(&item)) {
+  while (true) {
+    KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前（piece 已进 parts）
+    if (!ig.next(&item)) break;
     Value piece;
     if (v_is_u32str(item)) {
       piece = item;

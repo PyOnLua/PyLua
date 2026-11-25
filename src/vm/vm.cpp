@@ -331,7 +331,11 @@ static void inplace_list_iadd(VM& vm, List* l, Value b) {
   Value it = pyl_getiter(vm, b);
   PinGuard pi(vm, it);
   Value v;
-  while (pyl_iternext(vm, it, &v)) list_push(vm, tmp, v);
+  while (true) {
+    KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前
+    if (!pyl_iternext(vm, it, &v)) break;
+    list_push(vm, tmp, v);
+  }
   for (uint32_t i = 0; i < tmp->size; i++) list_push(vm, l, tmp->items[i]);
 }
 static void inplace_list_imul(VM& vm, List* l, Value b) {  // notneedpin
@@ -362,7 +366,11 @@ static void inplace_set_ior(VM& vm, Set* s, Value b) {
   Value it = pyl_getiter(vm, b);
   PinGuard pi(vm, it);
   Value v;
-  while (pyl_iternext(vm, it, &v)) set_add(vm, s, v);
+  while (true) {
+    KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
+    if (!pyl_iternext(vm, it, &v)) break;
+    set_add(vm, s, v);
+  }
 }
 // 交/差/对称差：物化参数为临时 set 再对本集删留（set_add/dict_del 内部无分配点
 // 之外的操作——临时 set 与两份名单进作用域保根）
@@ -373,17 +381,23 @@ static void inplace_set_binop(VM& vm, Set* s, Value b, int mode) {  // 0=& 1=- 2
   Value it = pyl_getiter(vm, b);
   PinGuard pi(vm, it);
   Value v;
-  while (pyl_iternext(vm, it, &v)) set_add(vm, o, v);
+  while (true) {
+    KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
+    if (!pyl_iternext(vm, it, &v)) break;
+    set_add(vm, o, v);
+  }
   if (mode != 2) {
     // B5：快照遍历后删除——原"边删边迭代"下 dict_del 触发 rehash 压缩
     //（dead>elive&&dead>8）会重排 entries，游标继续推进即漏检元素（s&=/s-= 结果错）
     List* snap = pyl_new_list(vm);
     scope.keep(v_ptrv(snap));
     for (uint32_t i = 0; i < s->items->esize; i++) {
+      KeepRelease kr(vm);  // 保活表释放点
       Value k = s->items->entries[i].k;
       if (k != VAL_UNDEF) list_push(vm, snap, k);
     }
     for (uint32_t i = 0; i < snap->size; i++) {
+      KeepRelease kr(vm);  // 保活表释放点
       Value k = snap->items[i];
       bool in = set_has(vm, o, k);
       bool del = (mode == 0 && !in) || (mode == 1 && in);
@@ -399,10 +413,12 @@ static void inplace_set_binop(VM& vm, Set* s, Value b, int mode) {  // 0=& 1=- 2
     List* add = pyl_new_list(vm);
     scope.keep(v_ptrv(add));
     for (uint32_t i = 0; i < s->items->esize; i++) {
+      KeepRelease kr(vm);  // 保活表释放点
       Value k = s->items->entries[i].k;
       if (k != VAL_UNDEF && !set_has(vm, o, k)) list_push(vm, keep, k);
     }
     for (uint32_t i = 0; i < o->items->esize; i++) {
+      KeepRelease kr(vm);  // 保活表释放点
       Value k = o->items->entries[i].k;
       if (k != VAL_UNDEF) {
         Value dummy;
@@ -413,12 +429,22 @@ static void inplace_set_binop(VM& vm, Set* s, Value b, int mode) {  // 0=& 1=- 2
     List* snap = pyl_new_list(vm);
     scope.keep(v_ptrv(snap));
     for (uint32_t i = 0; i < s->items->esize; i++) {
+      KeepRelease kr(vm);  // 保活表释放点
       Value k = s->items->entries[i].k;
       if (k != VAL_UNDEF) list_push(vm, snap, k);
     }
-    for (uint32_t i = 0; i < snap->size; i++) dict_del(vm, s->items, snap->items[i]);
-    for (uint32_t i = 0; i < keep->size; i++) set_add(vm, s, keep->items[i]);
-    for (uint32_t i = 0; i < add->size; i++) set_add(vm, s, add->items[i]);
+    for (uint32_t i = 0; i < snap->size; i++) {
+      KeepRelease kr(vm);  // 保活表释放点
+      dict_del(vm, s->items, snap->items[i]);
+    }
+    for (uint32_t i = 0; i < keep->size; i++) {
+      KeepRelease kr(vm);  // 保活表释放点
+      set_add(vm, s, keep->items[i]);
+    }
+    for (uint32_t i = 0; i < add->size; i++) {
+      KeepRelease kr(vm);  // 保活表释放点
+      set_add(vm, s, add->items[i]);
+    }
   }
 }
 static void inplace_dict_ior(VM& vm, Dict* d, Value b) {
@@ -426,7 +452,9 @@ static void inplace_dict_ior(VM& vm, Dict* d, Value b) {
     Value it = pyl_getiter(vm, b);
     PinGuard pi(vm, it);
     Value k;
-    while (pyl_iternext(vm, it, &k)) {
+    while (true) {
+      KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
+      if (!pyl_iternext(vm, it, &k)) break;
       Value v;
       dict_get(vm, (Dict*)v_ptr(b), k, &v);
       dict_set(vm, d, k, v);
@@ -436,7 +464,9 @@ static void inplace_dict_ior(VM& vm, Dict* d, Value b) {
   Value it = pyl_getiter(vm, b);                 // (k, v) 对迭代
   PinGuard pi(vm, it);
   Value pair;
-  while (pyl_iternext(vm, it, &pair)) {
+  while (true) {
+    KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
+    if (!pyl_iternext(vm, it, &pair)) break;
     if (!(v_is_ptr(pair) && v_ptr(pair)->tt == T_TUPLE &&
           ((Tuple*)v_ptr(pair))->len == 2))
       pyl_error(vm, EXC_TYPE, "dict update sequence elements must be (key, value) pairs");
@@ -1345,7 +1375,9 @@ static Value bytes_ctor(VM& vm, bool mut, uint32_t args_base, Value a0, int narg
   {
     IterGuard ig(vm, a0);  // it 挂根（2026-11-24 csv 轮审计：n_sorted 同修收编）
     Value out;
-    while (ig.next(&out)) {
+    while (true) {
+      KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前
+      if (!ig.next(&out)) break;
       int64_t bv;
       if (!v_as_int64(vm, out, &bv) || bv < 0 || bv > 255)
         pyl_error(vm, EXC_VALUE, "bytes must be in range(0, 256)");
@@ -1472,7 +1504,11 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
       Rooted<List*> l(vm, pyl_new_list(vm));  // 迭代源可为生成器/实例：跨 resume 必须挂根
       IterGuard ig(vm, a0);  // L3：迭代器挂根（循环体现无重入，纵深防御+范式统一）
       Value out;
-      while (ig.next(&out)) list_push(vm, l, out);
+      while (true) {
+        KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
+        if (!ig.next(&out)) break;
+        list_push(vm, l, out);
+      }
       return v_ptrv(l);
     }
     case PK_DICT: {
@@ -1483,7 +1519,9 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
         Rooted<Dict*> d(vm, pyl_new_dict(vm));  // L3：构造窗守卫化（stress+poison 实证位）
         IterGuard ig(vm, a0);
         Value kv;
-        while (ig.next(&kv)) {
+        while (true) {
+          KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
+          if (!ig.next(&kv)) break;
           if (!(v_is_ptr(kv) && (v_ptr(kv)->tt == T_TUPLE || v_ptr(kv)->tt == T_LIST) &&
                 ((v_ptr(kv)->tt == T_TUPLE) ? ((Tuple*)v_ptr(kv))->len : ((List*)v_ptr(kv))->size) == 2))
             pyl_error(vm, EXC_TYPE, "dict() expects a dict or an iterable of (k, v) pairs");
@@ -1499,7 +1537,11 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
       Rooted<List*> l(vm, pyl_new_list(vm));
       IterGuard ig(vm, a0);  // L3：同 PK_LIST
       Value out;
-      while (ig.next(&out)) list_push(vm, l, out);
+      while (true) {
+        KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
+        if (!ig.next(&out)) break;
+        list_push(vm, l, out);
+      }
       return v_ptrv(pyl_new_tuple(vm, l->items, l->size));
     }
     case PK_SET: {  // set() / frozenset()：类型对象区分 frozen
@@ -1508,7 +1550,11 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
       if (nargs > 0) {  // 构造期直接写键表（绕过 frozen 写保护）
         IterGuard ig(vm, a0);
         Value out;
-        while (ig.next(&out)) dict_set(vm, s->items, out, VAL_NONE);
+        while (true) {
+          KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
+          if (!ig.next(&out)) break;
+          dict_set(vm, s->items, out, VAL_NONE);
+        }
       }
       return v_ptrv(s);
     }

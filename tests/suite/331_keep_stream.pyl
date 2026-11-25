@@ -1,0 +1,77 @@
+# 331_keep_stream — 保活表（2026-11-25 自动挂根）：生成器喂 native、dunder 密集循环。
+# PyLua 下在用例内部开 gc.stress——每个安全点全量回收，native 调用窗里的每次重入都撞上
+# 回收，保活表是这些对象在轮与轮之间的根。CPython 没有 gc.stress_on，同一份逻辑照常跑，
+# 输出一致——.out 由 CPython 3.12 生成。
+import functools
+import gc
+
+stress = hasattr(gc, 'stress_on')
+if stress:
+    gc.stress_on()
+
+
+def gen(n):
+    for i in range(n):
+        yield 'item-%d' % i
+
+
+# 生成器喂 native
+s = ''.join(gen(400))
+print(s[:24], len(s))
+print(sum(len(x) for x in gen(300)))
+print(max(gen(150)), min(gen(150)))
+print(list(map(lambda x: x * 2, (i for i in range(50))))[-3:])
+print(list(filter(lambda x: x % 3 == 0, (i for i in range(60))))[-4:])
+print(list(zip(gen(5), range(5)))[2])
+print(list(enumerate(gen(4)))[1])
+print(sorted([len(x) for x in gen(30)])[-1], list(reversed([x for x in gen(3)]))[0])
+print(functools.reduce(lambda a, b: a + len(b), gen(20), 0))
+print(any(x == 'item-75' for x in gen(100)), all(len(x) > 3 for x in gen(100)))
+print(list(gen(0)), '-'.join(gen(0)) == '')
+
+
+# 实例 dunder 密集循环
+class V:
+    def __init__(self, x):
+        self.x = x
+
+    def __add__(self, o):
+        return V(self.x + o.x)
+
+    def __repr__(self):
+        return 'V(%d)' % self.x
+
+
+acc = V(0)
+one = V(1)
+for i in range(200):
+    acc = acc + one
+print(acc)
+print([acc, V(7), V(3)])
+
+
+class K:
+    def __init__(self, x):
+        self.x = x
+
+    def __hash__(self):
+        return self.x % 251
+
+    def __eq__(self, o):
+        return self.x == o.x
+
+
+d = {}
+for i in range(120):
+    d[K(i)] = i
+print(len(d), d[K(60)], K(119) in d, K(500) in d)
+
+# 释放点：语句结束后保活表回到基线。基线本身不进输出（只判上界）——长循环里若本轮产出
+# 被保活到 native 返回，2000 项的 join 会让这里高出几个数量级
+joined = '-'.join(str(i) for i in range(2000))
+if stress:
+    gc.stats()  # 驻留 stats 的键名，第二次调用不再因建串入表
+k = gc.stats()['keep'] if stress else 0
+print(k <= 2, len(joined))
+if stress:
+    gc.stress_off()

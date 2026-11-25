@@ -253,7 +253,11 @@ static Value rd_choice(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Rooted<List*> l(vm, pyl_new_list(vm));  // L3：物化挂根（同 rd_sample——OOM 构造窗）
   IterGuard ig(vm, ARG(0));  // it 挂根（2026-11-24 csv 轮审计：n_sorted 同修收编）
   Value out;
-  while (ig.next(&out)) list_push(vm, l, out);
+  while (true) {
+    KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前
+    if (!ig.next(&out)) break;
+    list_push(vm, l, out);
+  }
   if (l->size == 0) pyl_error(vm, EXC_INDEX, "choice from empty sequence");
   return l->items[rng_next() % l->size];
 }
@@ -315,7 +319,11 @@ static Value rd_sample(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Rooted<List*> l(vm, pyl_new_list(vm));  // 物化跨 iternext（可入脚本 __next__ 触发 GC）
   IterGuard ig(vm, ARG(0));  // it 挂根（2026-11-24 csv 轮审计收编）
   Value out;
-  while (ig.next(&out)) list_push(vm, l, out);
+  while (true) {
+    KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前
+    if (!ig.next(&out)) break;
+    list_push(vm, l, out);
+  }
   if (k > (int64_t)l->size)
     pyl_error(vm, EXC_VALUE, "sample larger than population");
   for (int64_t i = 0; i < k; i++) {
@@ -1097,13 +1105,16 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
       // 不可变，直读安全。（与下方 T_DICT 分支每轮重读 entries 同型）
       if (o->tt == T_LIST) {
         for (uint32_t k = 0; k < ((List*)o)->size; k++) {
+          KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：一个元素一轮
           Value e = ((List*)o)->items[k];
           yyjson_mut_arr_add_val(out, json_to_yy(vm, doc, e, depth + 1, ctx));
         }
       } else {
         Tuple* tp = (Tuple*)o;
-        for (uint32_t k = 0; k < tp->len; k++)
+        for (uint32_t k = 0; k < tp->len; k++) {
+          KeepRelease kr(vm);  // 保活表释放点：一个元素一轮
           yyjson_mut_arr_add_val(out, json_to_yy(vm, doc, tp->items[k], depth + 1, ctx));
+        }
       }
       if (o->tt == T_LIST) ctx.active.erase(o);
       break;
@@ -1116,6 +1127,7 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
       out = yyjson_mut_obj(doc);
       if (!ctx.sort_keys) {
         for (uint32_t k = 0; k < d->esize; k++) {
+          KeepRelease kr(vm);  // 保活表释放点：一个条目一轮
           Value kv0 = d->entries[k].k;  // 位级先拷贝：strvalue 重入（用户 __str__）可
           if (kv0 == VAL_UNDEF) continue;  // rehash/增删——重入后 entries 下标 k 不可信
           PinGuard kpin(vm, kv0);
@@ -1140,6 +1152,7 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
         std::vector<KV> kvs;
         kvs.reserve(d->elive);
         for (uint32_t k = 0; k < d->esize; k++) {
+          KeepRelease kr(vm);  // 保活表释放点：一个条目一轮（键与键串已由 scope 显式挂根）
           Value kv0 = d->entries[k].k;  // 位级先拷贝（同上：重入后下标失效）
           if (kv0 == VAL_UNDEF) continue;
           if (v_is_ptr(kv0)) scope.keep(kv0);  // 原键先钉（重入可删键+GC）
@@ -1153,6 +1166,7 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
           return c != 0 ? c < 0 : a.k->len < b.k->len;
         });
         for (auto& e2 : kvs) {
+          KeepRelease kr(vm);  // 保活表释放点：一个条目一轮
           Value cur;
           if (!dict_get(vm, d, e2.key, &cur)) continue;  // 键被重入删除 → 跳过
           yyjson_mut_val* key = yyjson_mut_strncpy(doc, e2.k->data, e2.k->len);
