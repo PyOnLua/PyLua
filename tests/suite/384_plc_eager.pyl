@@ -1,0 +1,47 @@
+# 384_plc_eager — 审核报告高危 25：标准库启动探测把 .pyl / .plc 的后缀判断写错（ext[1] 都是 'p'），
+# .plc 分支是死代码——急载名单里的模块只有 .plc 时被当成源码编译，必然 FATAL abort。
+# 布局：<exe>/Lib 里没有 bisect.pyl（别的模块照常），脚本目录（sys.path 首位）只有 bisect.plc。
+# 修复前：`pylua: FATAL std module 'bisect' compilation failed`，rc=3。
+# （配套：加载器的帧大小校验见 383。）PyOnLua 特有口径，期望手工核验冻结；suite 自仓库根运行。
+import os
+import subprocess
+import sys
+
+EXE = os.path.abspath(sys.executable)  # 调用方式可能是相对路径：子进程命令串要绝对路径
+EXE_DIR = os.path.dirname(EXE)
+EXT = '.exe' if os.sep == '\\' else ''
+DST = 'build/_384_eager'
+if not os.path.exists(DST):
+    os.mkdir(DST)
+if not os.path.exists(DST + os.sep + 'Lib'):
+    os.mkdir(DST + os.sep + 'Lib')
+
+
+def cp(src, dst):
+    f = open(src, 'rb')
+    data = f.read()
+    f.close()
+    g = open(dst, 'wb')
+    g.write(data)
+    g.close()
+
+
+cp(EXE, DST + os.sep + 'pylua' + EXT)
+n = 0
+for name in os.listdir(EXE_DIR + os.sep + 'Lib'):
+    if name == 'bisect.pyl' or name.endswith('.plc'):
+        continue
+    cp(EXE_DIR + os.sep + 'Lib' + os.sep + name, DST + os.sep + 'Lib' + os.sep + name)
+    n = n + 1
+CMD = DST.replace('/', os.sep)   # 命令串里的路径按平台分隔符（Windows 经 cmd /c 启动）
+r = subprocess.run(EXE_DIR + os.sep + 'pyluac' + EXT + ' -o ' + CMD + os.sep + 'bisect.plc ' +
+                   'stdlib' + os.sep + 'bisect.pyl', capture_output=True)
+f = open(DST + os.sep + 't.pyl', 'w')
+f.write('import bisect\n'
+        'print("eager plc ok", bisect.bisect([1, 3, 5], 4))\n')
+f.close()
+r = subprocess.run(CMD + os.sep + 'pylua' + EXT + ' ' + CMD + os.sep + 't.pyl', capture_output=True)
+out = r.stdout
+if isinstance(out, bytes):
+    out = out.decode('utf-8', 'replace')
+print('lib copied:', n > 20, '| out:', out.split(), '| rc:', r.returncode)
