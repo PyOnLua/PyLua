@@ -1,0 +1,15 @@
+# 高危 12：int() / float() 对字符串里下划线的位置校验（合法 Python，期望输出取自 CPython）
+# 修复前只跳过下划线不校验：int("___") 得 0、int("_1") 得 1、float("1_.5") 得 1.5 …
+def t(fn, s):
+    try:
+        print(fn.__name__, repr(s), "->", repr(fn(s)))
+    except ValueError:
+        print(fn.__name__, repr(s), "ValueError")
+for s in ['___', '_1', '1_', '1__2', '+_1', '-_1', '1', '1_000', '-1_000_000', '9' * 25 + '_' + '8' * 5,
+          '1' * 30, ' ', '']:
+    t(int, s)
+for s in ['_1', '1_', '1__0', '1_0.5', '1_.5', '1._5', '1.5_e2', '1.5e1_0', '1_e1', '1.0_', '1e1_0',
+          '1_0e1_0', '-1_0.5', '+_1.5', '3.14', '1e1_0']:
+    t(float, s)
+print(int("1_000") + int(b"1_0" if False else "10"), float("1_0.5") * 2)
+print('done')
