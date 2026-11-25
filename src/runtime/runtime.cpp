@@ -727,12 +727,16 @@ static Value n_pow(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs < 3) return pyl_arith(vm, OP_POW, ARG(0), ARG(1));
   // 三参模幂 pow(x, y, mod)：CPython 语义（y ≥ 0；结果符号随 mod，Python % 约定）
   int64_t xi, yi, mi;
-  if (v_as_int64(vm, ARG(0), &xi) && v_as_int64(vm, ARG(1), &yi) && v_as_int64(vm, ARG(2), &mi)) {
+  bool all_i64 =
+      v_as_int64(vm, ARG(0), &xi) && v_as_int64(vm, ARG(1), &yi) && v_as_int64(vm, ARG(2), &mi);
+  // 快路径只走非负底数：负底数的奇偶次幂要按 Python % 取符号（pow(-2, 3, 5) = 2），原先取
+  // |xi| 丢了符号得 3——改走 BigInt 路径（OP_MOD 已是 Python 语义；2026-11-26，审核报告高危 30）
+  if (all_i64 && xi >= 0) {
     if (mi == 0) pyl_error(vm, EXC_VALUE, "pow() 3rd argument cannot be 0");
     if (yi < 0)
       pyl_error(vm, EXC_VALUE, "pow() 2nd argument cannot be negative when 3rd argument specified");
     uint64_t m = mi < 0 ? (uint64_t)(-(mi + 1)) + 1 : (uint64_t)mi;  // |mi| 防溢出取法
-    uint64_t b = ((uint64_t)(xi < 0 ? -(xi + 1) + 1 : xi)) % m;
+    uint64_t b = (uint64_t)xi % m;
     uint64_t r = 1 % m;  // m==1 → 0
     while (yi > 0) {
       if (yi & 1) r = (uint64_t)((unsigned __int128)r * b % m);
@@ -742,29 +746,32 @@ static Value n_pow(VM& vm, uint32_t args_base, int nargs, Dict*) {
     if (mi < 0 && r != 0) return pyl_int(vm, (int64_t)r + mi);  // 结果落 (m, 0]
     return pyl_int(vm, (int64_t)r);
   }
-  // bigint 路径：平方-取模循环（x/mod 任意大；指数须可落非负 i64）
-  if (!v_is_bigint(ARG(0)) && !v_is_bigint(ARG(2)))
+  // bigint 路径：平方-取模循环（x/mod 任意大；指数须可落非负 i64）。负底数的小整数也走这里
+  if (!v_is_bigint(ARG(0)) && !v_is_bigint(ARG(2)) && !(all_i64 && xi < 0))
     pyl_error(vm, EXC_TYPE, "pow() arguments must be integers");
   int64_t yb;
   if (!v_as_int64(vm, ARG(1), &yb) || yb < 0)
     pyl_error(vm, EXC_VALUE, "pow() 2nd argument must be a non-negative int (bigint exponent unsupported)");
   BigInt* mod = bi_of_value(vm, ARG(2));  // 借用指针（ARG 栈上生根）
   if (mod->len == 0) pyl_error(vm, EXC_VALUE, "pow() 3rd argument cannot be 0");  // len==0 即零值
-  Value r = v_ptrv(bi_from_i64(vm, 1));
-  Value bv = v_ptrv(bi_of_value(vm, ARG(0)));
+  BigInt* r = bi_from_i64(vm, 1);
+  BigInt* bv = bi_of_value(vm, ARG(0));
   // 循环体内只有 big_arith/bi_of_value（不重入）——没有 GC 点，中间值无需 pin
   while (yb > 0) {
     if (yb & 1) {
-      Value prod = big_arith(vm, OP_MUL, bi_of_value(vm, r), bi_of_value(vm, bv));
-      r = big_arith(vm, OP_MOD, bi_of_value(vm, prod), mod);
+      BigInt* prod = bi_of_value(vm, big_arith(vm, OP_MUL, r, bv));
+      r = bi_of_value(vm, big_arith(vm, OP_MOD, prod, mod));
     }
     if (yb > 1) {
-      Value sq = big_arith(vm, OP_MUL, bi_of_value(vm, bv), bi_of_value(vm, bv));
-      bv = big_arith(vm, OP_MOD, bi_of_value(vm, sq), mod);
+      BigInt* sq = bi_of_value(vm, big_arith(vm, OP_MUL, bv, bv));
+      bv = bi_of_value(vm, big_arith(vm, OP_MOD, sq, mod));
     }
     yb >>= 1;
   }
-  return r;
+  // 出口统一取模并规范化：指数为 0 时循环不执行，初值 1 既未按模数归号（pow(-7, 0, -3) 须得 -2）
+  // 也是未规范化的 BigInt（== 1 为假、hash 不同）。循环跑过时再取一次模是幂等的
+  BigInt* res = bi_of_value(vm, big_arith(vm, OP_MOD, r, mod));
+  return bi_canonical(vm, res);
 }
 
 // hex/oct/bin：数字串经 bi_to_base_str（含负号），前插 0x/0o/0b（CPython 同形）

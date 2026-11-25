@@ -1,0 +1,16 @@
+# 386_pow3 — 审核报告高危 30：三参模幂 pow(x, y, mod)。合法 Python，期望输出取自 CPython。
+# ① 负底数的奇偶次幂按 Python % 取符号（pow(-2, 3, 5) = 2；此前取 |x| 丢了符号得 3）；
+# ② 指数为 0 时结果须是规范化的整数（此前返回未规范化的 BigInt：== 1 为假、hash 不同、当字典键找不到）。
+print(pow(-2, 3, 5), pow(-3, 3, 7), pow(2, 3, 5), pow(2, 3, -5), pow(-2, 3, -5), pow(-2, 2, 5))
+r = pow(2**100, 0, 7)
+print(r, r == 1, hash(r) == hash(1), {1: 'a'}[r], type(r).__name__)
+print(pow(3, 0, 7), pow(2**100, 3, 7), pow(-2**80, 3, 7),
+      pow(2**100, 5, 2**70) == pow(2**100, 5) % 2**70)
+print(pow(5, 0, 1), pow(-5, 3, 1), pow(-7, 0, -3), pow(7, 2, -3))
+print(type(pow(2**100, 0, 7)).__name__, type(pow(2**100, 0, 2**70)).__name__)
+for args in [(2, 3, 0), (2**70, 3, 0)]:
+    try:
+        pow(*args)
+        print('no error')
+    except ValueError:
+        print('ValueError')
