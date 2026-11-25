@@ -512,8 +512,11 @@ bool dec_ctx_getattr(VM& vm, DecCtx* c, Str* name, Value* out) {  // notneedpin
   if (!strcmp(n, "clamp")) { *out = pyl_int(vm, c->clamp); return true; }
   if (!strcmp(n, "capitals")) { *out = pyl_int(vm, c->capitals); return true; }
   if (!strcmp(n, "flags") || !strcmp(n, "traps")) {
-    *out = v_ptrv(!strcmp(n, "flags") ? c->flags : c->traps);
-    if (*out == VAL_UNDEF || !v_is_ptr(*out)) {
+    // 先判指针再装盒（2026-11-26，审核报告高危 34）：原先 v_ptrv(指针) 之后才用 v_is_ptr 判——
+    // v_is_ptr 只看标签，空指针照样通过，返回的是包着 nullptr 的值
+    Dict* sd = !strcmp(n, "flags") ? c->flags : c->traps;
+    if (sd) *out = v_ptrv(sd);
+    else {
       // 未注册期防御（bootstrap 建的 ctx 在 _use_exceptions 前可能空）
       *out = v_ptrv(pyl_new_dict(vm));
     }
@@ -602,8 +605,18 @@ Value dec_ctx_construct(VM& vm, uint32_t ab, int na, Dict* kw) {
       pyl_error(vm, EXC_VALUE, "rounding must be one of the ROUND_* constants");
     c->round = (uint8_t)r;
   }
-  if (intval(2, &iv)) c->emin = iv;
-  if (intval(3, &iv)) c->emax = iv;
+  // Emin / Emax 的范围校验与 setattr 同口径（2026-11-26，审核报告高危 34：构造器原先直接赋值，
+  // Context(Emin=5)、Context(Emax=-1) 被接受——CPython 报 ValueError）
+  if (intval(2, &iv)) {
+    if (iv > 0 || iv < MPD_MIN_EMIN)
+      pyl_error(vm, EXC_VALUE, "valid Emin range is [MIN_EMIN, 0]");
+    c->emin = iv;
+  }
+  if (intval(3, &iv)) {
+    if (iv < 0 || iv > MPD_MAX_EMAX)
+      pyl_error(vm, EXC_VALUE, "valid Emax range is [0, MAX_EMAX]");
+    c->emax = iv;
+  }
   if (intval(4, &iv)) c->capitals = (uint8_t)iv;
   if (intval(5, &iv)) c->clamp = (uint8_t)iv;
   // flags/traps：从给定 dict 拷入（键=信号类）

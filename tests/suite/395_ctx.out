@@ -1,0 +1,10 @@
+9 9
+True True True False False
+False False
+9 False 9
+ValueError
+ValueError
+-999999 99 28 ROUND_HALF_EVEN
+ValueError
+ValueError
+ValueError

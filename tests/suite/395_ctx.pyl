@@ -1,0 +1,27 @@
+# 395_ctx — 审核报告高危 34：decimal.Context 的三处。合法 Python，期望输出取自 CPython。
+# ① Context.traps 须含全部 9 个信号（此前只有三个 True，其余键缺失 → KeyError）；
+# ② 构造器对 Emin / Emax 做范围校验（与属性赋值同口径）；
+# ③ 属性读出的 flags / traps 是可用的字典。
+import decimal
+
+c = decimal.Context()
+print(len(c.flags), len(c.traps))
+print(c.traps[decimal.InvalidOperation], c.traps[decimal.DivisionByZero],
+      c.traps[decimal.Overflow], c.traps[decimal.Inexact], c.traps[decimal.Rounded])
+print(c.flags[decimal.Inexact], c.flags[decimal.Clamped])
+d = decimal.getcontext()
+print(len(d.traps), d.traps[decimal.Inexact], len(d.flags))
+for kw in ({'Emin': 5}, {'Emax': -1}):
+    try:
+        decimal.Context(**kw)
+        print('no error')
+    except ValueError:
+        print('ValueError')
+e = decimal.Context(Emin=-999999, Emax=99)
+print(e.Emin, e.Emax, e.prec, e.rounding)
+for attr, val in (('Emin', 1), ('Emax', -3), ('prec', 0)):
+    try:
+        setattr(decimal.Context(), attr, val)
+        print('no error')
+    except ValueError:
+        print('ValueError')
