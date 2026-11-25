@@ -1,0 +1,35 @@
+# 394_csv_land — 审核报告高危 33（落点部分）：带本地 setjmp 的原生函数在落点漏掉 StrBuf 清理与
+# 弹帧——"{{:d}}".format 把内建方法当 __iter__（原生方法做迭代器，异常在原生层抛出，没有内层
+# 调度循环的落点来收尾）时，writerow 第 1 次正常 ValueError、第 2 次挂死；泄漏一次之后循环 2 万次
+# 无关的 format 会崩溃。sort 的 key 回调同型。
+# PyOnLua 特有口径，期望手工核验冻结。suite 自仓库根运行。
+import csv
+import io
+
+
+class Boom:
+    pass
+
+
+Boom.__iter__ = '{:d}'.format
+
+w = csv.writer(io.StringIO())
+for i in range(3):
+    try:
+        w.writerow(Boom())
+        print('row', i, 'ok')
+    except ValueError:
+        print('row', i, 'ValueError')
+n = 0
+for i in range(20000):
+    try:
+        '{:d}'.format(Boom())
+    except ValueError:
+        n = n + 1
+print('format errors:', n)
+for i in range(3):
+    try:
+        [3, 1, 2].sort(key='{:d}'.format)
+        print('sort', i, 'ok')
+    except ValueError:
+        print('sort', i, 'ValueError')
