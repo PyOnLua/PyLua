@@ -1,0 +1,16 @@
+# 374_wake — 致命 13：跨线程唤醒走"唤醒句柄"（不碰目标 VM 结构体）之后功能不变。
+# 本 VM 登记等待（__th_watch → None）后阻塞在 __aio_poll_take(5000)；子线程 0.3 秒后 send，
+# 经 pyl_aio_wake(句柄) 把 poll 提前唤醒（判据：2 秒内返回），随后取到消息。
+# 竞态窗口本身（抄走副本后解锁、目标线程恰好 vm_destroy）无法确定性复现，这里钉的是功能。
+# 子线程不得打印；helper 在 374_wake_mod.pyl。
+import threads
+import time
+ch = threads.channel()
+t = threads.spawn('374_wake_mod.sender', channels=(ch,))
+print('registered:', threads.__th_watch(ch))
+t0 = time.monotonic()
+ev = __aio_poll_take(5000)
+dt = time.monotonic() - t0
+print('woken early:', dt < 2, 'events:', len(ev))
+print('got:', threads.__th_watch(ch))
+print('join:', threads.join(t))

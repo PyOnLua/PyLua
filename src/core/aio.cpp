@@ -9,7 +9,8 @@
 //   status 0=ok / 1=eof / 2=err；payload：recv=数据(字节原样入 str)、send=字节数、
 //   accept=connfd 十进制串、connect=''、err=消息。
 // 线程纪律（D7，v0.10 修订）：VM 单线程不变；底座状态 per-VM（每 VM 独立 IOCP/epoll
-// 句柄与事件队列，多 VM 各 poll 各的，零锁）。新增跨线程唤醒 pyl_aio_wake：
+// 句柄与事件队列，多 VM 各 poll 各的，零锁）。新增跨线程唤醒 pyl_aio_wake（按
+// pyl_aio_warm 返回的句柄，不碰目标 VM 结构体）：
 //   Win=PQCS 投递 wake_ov 哨兵 / POSIX=self-pipe 注册进 poller——供 threads 模块
 //   （channel/线程完成）唤醒本 VM 阻塞中的 poll（任意线程可调；目标须先 pyl_aio_warm）。
 // 生命周期：状态懒建（首次 I/O 操作 / warm），vm_destroy → pyl_aio_destroy 释放；
@@ -709,18 +710,27 @@ void pyl_aio_poll_take(VM& vm, int timeout_ms, List* out) {  // notneedpin
 }
 
 // 登记跨线程等待前调用（owner 线程）：确保底座与唤醒通道就绪——此后任意线程
-// 的 pyl_aio_wake 必有有效投递目标（消息不丢失的前置）
-void pyl_aio_warm(VM& vm) {  // notneedpin
+// 的 pyl_aio_wake 必有有效投递目标（消息不丢失的前置）。返回唤醒句柄（= AioState）：
+// ext_wake 置位后 pyl_aio_destroy 不再释放它，句柄不随 VM 销毁而失效——登记方必须
+// 存句柄而不是 VM*（审核报告致命 13：抄走 VM* 后解锁再唤醒，与目标线程 vm_destroy 竞态）
+void* pyl_aio_warm(VM& vm) {  // notneedpin
   AioState& st = *aio_get(vm);
   aio_init(st);
   st.ext_wake.store(true, std::memory_order_relaxed);
+  return (void*)&st;
+}
+
+// 本 VM 的唤醒句柄；未 warm 过（或未建状态）返回 nullptr
+void* pyl_aio_wake_handle(VM& vm) {  // notneedpin
+  AioState* st = (AioState*)vm.aio_state;
+  return (st && st->ext_wake.load(std::memory_order_relaxed)) ? (void*)st : nullptr;
 }
 
 // 跨线程唤醒（任意线程）：目标 VM 阻塞中的 poll 提前返回。契约：仅可唤醒已
-// warm 过的 VM（threads 注册表互斥锁提供 happens-before）；未建底座 = 无阻塞
+// warm 过的句柄（threads 注册表互斥锁提供 happens-before）；未建底座 = 无阻塞
 // poll 可能 → 返回 false（无害：消息在队列，下次 poll 前的 try_recv 会命中）
-bool pyl_aio_wake(VM& vm) {  // notneedpin
-  AioState* st = (AioState*)vm.aio_state;
+bool pyl_aio_wake(void* wake_handle) {  // notneedpin
+  AioState* st = (AioState*)wake_handle;
   if (!st || !st->inited) return false;
 #ifdef AIO_BACKEND_IOCP
   return PostQueuedCompletionStatus(st->iocp, 0, 0, &st->wake_ov) != 0;

@@ -1,0 +1,5 @@
+def sender(ch):
+    import time, threads
+    time.sleep(0.3)
+    threads.send(ch, 'ping')
+    return 'sent'
