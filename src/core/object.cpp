@@ -473,7 +473,12 @@ static void dict_make_generic(VM& vm, Dict* d) {  // notneedpin
 bool dict_get(VM& vm, Dict* d, Value k, Value* out) {
   if (d->elive == 0) return false;
   uint64_t h = pyl_hash(vm, k);
+  uint32_t tries = 0;
+
 restart:
+  // 重探计数（2026-11-25，审核报告"致命 10"）：__eq__ 每次调用都改表时重探无法收敛——上限处报错
+  if (++tries > 64) pyl_error(vm, EXC_RUNTIME, "dictionary mutated during lookup");
+  const uint32_t gen0 = d->gen;  // 探测期间结构是否被 __eq__ 改动
   uint32_t j = (uint32_t)h & (d->icap - 1);
   while (d->index[j]) {  // nokeep: 探测环每轮只调 pyl_eq 取布尔，本轮不产出对象
     if (d->index[j] != DICT_TOMB) {
@@ -487,6 +492,9 @@ restart:
         goto restart;  // __eq__ 再入改了结构——按现态重探
       }
     }
+    // pyl_eq 返回 false 也可能改了结构（rehash 换了 index 数组 / 容量变了）：手里的 j 已不对，
+    // 照旧探测会漏掉本该命中的键——k in d 得 False、dict_set 插入重复键。结构代数变了就重探
+    if (d->gen != gen0) goto restart;
     j = (j + 1) & (d->icap - 1);
   }
   return false;
@@ -496,7 +504,12 @@ void dict_set(VM& vm, Dict* d, Value k, Value v) {
   // 三 pin（"emergency 窗被扫即悬垂"，N=1050 崩点）失去理由：分配点不是 GC 点
   if (d->ecap == 0) dict_rehash(vm, d, 8);
   uint64_t h = pyl_hash(vm, k);
+  uint32_t tries = 0;
+
 restart:
+  // 重探计数（2026-11-25，审核报告"致命 10"）：__eq__ 每次调用都改表时重探无法收敛——上限处报错
+  if (++tries > 64) pyl_error(vm, EXC_RUNTIME, "dictionary mutated during lookup");
+  const uint32_t gen0 = d->gen;  // 探测期间结构是否被 __eq__ 改动
   uint32_t j = (uint32_t)h & (d->icap - 1);
   while (d->index[j]) {  // nokeep: 探测环每轮只调 pyl_eq 取布尔，本轮不产出对象
     if (d->index[j] != DICT_TOMB) {
@@ -512,6 +525,9 @@ restart:
         goto restart;  // __eq__ 再入改了结构——重探（未命中则走下方插入，语义正确）
       }
     }
+    // pyl_eq 返回 false 也可能改了结构（rehash 换了 index 数组 / 容量变了）：手里的 j 已不对，
+    // 照旧探测会漏掉本该命中的键——k in d 得 False、dict_set 插入重复键。结构代数变了就重探
+    if (d->gen != gen0) goto restart;
     j = (j + 1) & (d->icap - 1);
   }
   if (d->esize == d->ecap) {
@@ -536,7 +552,12 @@ restart:
 int32_t dict_find_index(VM& vm, Dict* d, Value k) {
   if (d->elive == 0) return -1;
   uint64_t h = pyl_hash(vm, k);
+  uint32_t tries = 0;
+
 restart:
+  // 重探计数（2026-11-25，审核报告"致命 10"）：__eq__ 每次调用都改表时重探无法收敛——上限处报错
+  if (++tries > 64) pyl_error(vm, EXC_RUNTIME, "dictionary mutated during lookup");
+  const uint32_t gen0 = d->gen;  // 探测期间结构是否被 __eq__ 改动
   uint32_t j = (uint32_t)h & (d->icap - 1);
   while (d->index[j]) {  // nokeep: 探测环每轮只调 pyl_eq 取布尔，本轮不产出对象
     if (d->index[j] != DICT_TOMB) {
@@ -547,6 +568,9 @@ restart:
         goto restart;
       }
     }
+    // pyl_eq 返回 false 也可能改了结构（rehash 换了 index 数组 / 容量变了）：手里的 j 已不对，
+    // 照旧探测会漏掉本该命中的键——k in d 得 False、dict_set 插入重复键。结构代数变了就重探
+    if (d->gen != gen0) goto restart;
     j = (j + 1) & (d->icap - 1);
   }
   return -1;
@@ -555,7 +579,12 @@ restart:
 bool dict_del(VM& vm, Dict* d, Value k) {
   if (d->elive == 0) return false;
   uint64_t h = pyl_hash(vm, k);
+  uint32_t tries = 0;
+
 restart:
+  // 重探计数（2026-11-25，审核报告"致命 10"）：__eq__ 每次调用都改表时重探无法收敛——上限处报错
+  if (++tries > 64) pyl_error(vm, EXC_RUNTIME, "dictionary mutated during lookup");
+  const uint32_t gen0 = d->gen;  // 探测期间结构是否被 __eq__ 改动
   uint32_t j = (uint32_t)h & (d->icap - 1);
   while (d->index[j]) {  // nokeep: 探测环每轮只调 pyl_eq 取布尔，本轮不产出对象
     if (d->index[j] != DICT_TOMB) {
@@ -572,6 +601,9 @@ restart:
         return true;
       }
     }
+    // pyl_eq 返回 false 也可能改了结构（rehash 换了 index 数组 / 容量变了）：手里的 j 已不对，
+    // 照旧探测会漏掉本该命中的键——k in d 得 False、dict_set 插入重复键。结构代数变了就重探
+    if (d->gen != gen0) goto restart;
     j = (j + 1) & (d->icap - 1);
   }
   return false;
@@ -883,9 +915,14 @@ bool pyl_eq(VM& vm, Value a, Value b) {
     case T_LIST: {
       List* la = (List*)oa, * lb = (List*)ob;
       if (la->size != lb->size) return false;
-      for (uint32_t i = 0; i < la->size; i++)  // nokeep: 每轮只产出布尔（pyl_eq），本轮不入表
-        if (!pyl_eq(vm, la->items[i], lb->items[i])) return false;
-      return true;
+      for (uint32_t i = 0; i < la->size; i++) {  // nokeep: 每轮只产出布尔（pyl_eq），本轮不入表
+        // 元素先按位拷出；每轮复核右表长度——pyl_eq 里用户 __eq__ 清空右表后，原先继续按
+        // 旧下标读它的死槽（2026-11-25，审核报告"致命 10"）
+        if (i >= lb->size) return false;
+        Value ea = la->items[i], eb = lb->items[i];
+        if (!pyl_eq(vm, ea, eb)) return false;
+      }
+      return la->size == lb->size;  // 比较期间长度变了 → 不等
     }
     case T_TUPLE: {
       Tuple* ta = (Tuple*)oa, * tb = (Tuple*)ob;
@@ -1028,18 +1065,24 @@ int pyl_cmp(VM& vm, Value a, Value b) {
       }
       case T_U32STR: return u32str_cmp((U32Str*)v_ptr(a), (U32Str*)v_ptr(b));  // 码点序（2026-11-24）
       case T_LIST: case T_TUPLE: {
-        uint32_t na, nb; Value* pa; Value* pb;
-        if (v_ptr(a)->tt == T_LIST) {
-          List* la = (List*)v_ptr(a), * lb = (List*)v_ptr(b);
-          na = la->size; nb = lb->size; pa = la->items; pb = lb->items;
-        } else {
-          Tuple* ta = (Tuple*)v_ptr(a), * tb = (Tuple*)v_ptr(b);
-          na = ta->len; nb = tb->len; pa = ta->items; pb = tb->items;
-        }
+        // 按各自的类型取长度与元素（tuple 不可变；list 每轮重取）。2026-11-25，审核报告"致命 10"：
+        // 原先缓存两边的 items 指针，逐元素 pyl_eq 跨用户 __eq__ 继续用——__eq__ 里 append 扩容
+        // 释放旧数组即 UAF（实测读到被改写过的槽，报 "'E' and 'float' 不可比较"）
+        auto len_of = [](Value v) -> uint32_t {
+          return v_ptr(v)->tt == T_LIST ? ((List*)v_ptr(v))->size : ((Tuple*)v_ptr(v))->len;
+        };
+        auto item_of = [](Value v, uint32_t i) -> Value {
+          return v_ptr(v)->tt == T_LIST ? ((List*)v_ptr(v))->items[i] : ((Tuple*)v_ptr(v))->items[i];
+        };
+        uint32_t na = len_of(a), nb = len_of(b);
         uint32_t mn = na < nb ? na : nb;
         for (uint32_t i = 0; i < mn; i++) {  // nokeep: 逐元素比较，只取布尔结果
-          if (!pyl_eq(vm, pa[i], pb[i])) return pyl_cmp(vm, pa[i], pb[i]);
+          if (i >= len_of(a) || i >= len_of(b)) break;  // 比较期间被缩短：按当前长度分出结果
+          Value ea = item_of(a, i), eb = item_of(b, i);  // 先按位拷出，再跨 pyl_eq 使用
+          if (!pyl_eq(vm, ea, eb)) return pyl_cmp(vm, ea, eb);
         }
+        na = len_of(a);
+        nb = len_of(b);
         return na < nb ? -1 : na > nb ? 1 : 0;
       }
       case T_INSTANCE: {
@@ -1977,8 +2020,6 @@ static Value slice_container(VM& vm, Value obj, Slice* sl) {  // notneedpin
 
 // ---------------- 切片赋值/删除（list） ----------------
 static void list_assign_slice(VM& vm, List* l, Slice* sl, Value val) {
-  int64_t lo, hi, st;
-  slice_bounds(vm, (int64_t)l->size, sl, &lo, &hi, &st);
   // 值物化为列表（可迭代；跨迭代挂根）
   Rooted<List*> vals(vm, pyl_new_list(vm));
   {
@@ -1990,6 +2031,12 @@ static void list_assign_slice(VM& vm, List* l, Slice* sl, Value val) {
       list_push(vm, vals, out);
     }
   }
+  // 区间在右值物化**之后**按目标的当前长度计算（2026-11-25，审核报告"致命 10"；CPython 同序：
+  // list_ass_subscript 先 PySequence_Fast 再定界）。此前先定界再迭代——生成器回调里清空 /
+  // 缩容目标之后仍按陈旧的 lo/hi 写回：连续切片把钩子清空的死槽重新纳入活区（投毒档露出被
+  // 回收又复用的对象），扩展切片静默写进死槽且不报长度不符
+  int64_t lo, hi, st;
+  slice_bounds(vm, (int64_t)l->size, sl, &lo, &hi, &st);
   uint32_t n = l->size;
   if (st == 1) {  // 连续区间替换：长度可变
     uint64_t keep_tail = n > (uint64_t)hi ? n - (uint64_t)hi : 0;
@@ -2012,7 +2059,12 @@ static void list_assign_slice(VM& vm, List* l, Slice* sl, Value val) {
     return;
   }
   // 步长切片：被替换槽位数必须与值数一致（Python 语义）
-  uint64_t slots = st > 0 ? (uint64_t)((hi - lo + st - 1) / st) : (uint64_t)((lo - hi - st - 1) / -st);
+  // 区间为空（起止与方向矛盾，如 a[5:2:2]、a[2:5:-1]）时槽数为 0：原公式对负的 (hi - lo) 做无符号
+  // 除法得 2^64-1——a[5:2:2] = [] 报 "extended slice of size 18446744073709551615"，CPython 是空操作
+  //（2026-11-25，审核报告"高危 11"）
+  uint64_t slots = 0;
+  if ((st > 0 && hi > lo) || (st < 0 && lo > hi))
+    slots = st > 0 ? (uint64_t)((hi - lo + st - 1) / st) : (uint64_t)((lo - hi - st - 1) / -st);
   if (slots != vals->size)
     pyl_error(vm, EXC_VALUE, "attempt to assign sequence of size %u to extended slice of size %llu",
               vals->size, (unsigned long long)slots);
@@ -2051,29 +2103,38 @@ static void list_del_slice(VM& vm, List* l, Slice* sl) {  // notneedpin
 // ---------------- bytearray 切片赋值/删除（v0.11；仿 list 路径）----------------
 // 赋值源：bytes 族整段快路径 / int 迭代（元素 0..255；跨迭代挂根）
 static void bytearray_assign_slice(VM& vm, ByteArray* b, Slice* sl, Value val) {
-  int64_t lo, hi, st;
-  slice_bounds(vm, (int64_t)b->size, sl, &lo, &hi, &st);
   uint32_t vlen;
   ByteArray* tmp = nullptr;  // 迭代物化（bytes 族路径为 null，直读源）
   PinGuard pin(vm, VAL_NONE);  // 槽位先占；物化产物建出后换持（原"0=未钉"哨兵退役）
-  if (v_is_byteslike(val)) {
+  if (v_is_byteslike(val) && !(v_is_ptr(val) && v_ptr(val) == (GCObject*)b)) {
     vlen = v_bl_len(val);
   } else {
-    tmp = pyl_new_bytearray(vm, nullptr, 0);
-    pin.rebind(v_ptrv(tmp));
-    IterGuard ig(vm, val);  // it 挂根（2026-11-24 csv 轮审计收编）
-    Value out;
-    while (true) {
-      KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前
-      if (!ig.next(&out)) break;
-      int64_t bv;
-      if (!v_as_int64(vm, out, &bv) || bv < 0 || bv > 255)
-        pyl_error(vm, EXC_VALUE, "byte must be in range(0, 256)");
-      bytearray_push(vm, tmp, (uint8_t)bv);
+    // 源是 b 自己（ba[::-1] = ba）也走物化：步长切片是原写，边读边写会覆盖尚未读到的源数据
+    //（得 abccba，CPython 是 fedcba；2026-11-25，审核报告"致命 10"）
+    if (v_is_byteslike(val)) {
+      tmp = pyl_new_bytearray(vm, b->data, b->size);
       pin.rebind(v_ptrv(tmp));
+    } else {
+      tmp = pyl_new_bytearray(vm, nullptr, 0);
+      pin.rebind(v_ptrv(tmp));
+      IterGuard ig(vm, val);  // it 挂根（2026-11-24 csv 轮审计收编）
+      Value out;
+      while (true) {
+        KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前
+        if (!ig.next(&out)) break;
+        int64_t bv;
+        if (!v_as_int64(vm, out, &bv) || bv < 0 || bv > 255)
+          pyl_error(vm, EXC_VALUE, "byte must be in range(0, 256)");
+        bytearray_push(vm, tmp, (uint8_t)bv);
+        pin.rebind(v_ptrv(tmp));
+      }
     }
     vlen = tmp->size;
   }
+  // 区间在右值物化之后按目标当前长度计算（同 list_assign_slice）：生成器回调里改了目标，
+  // 不能再按陈旧的 lo/hi 写回
+  int64_t lo, hi, st;
+  slice_bounds(vm, (int64_t)b->size, sl, &lo, &hi, &st);
   if (st == 1) {  // 连续区间替换：长度可变
     uint32_t n = b->size;
     uint64_t keep_tail = n > (uint64_t)hi ? n - (uint64_t)hi : 0;
@@ -2087,9 +2148,10 @@ static void bytearray_assign_slice(VM& vm, ByteArray* b, Slice* sl, Value val) {
     b->size = need;
     return;
   }
-  // 步长切片：槽数必须与值数一致（CPython 语义）
-  uint64_t slots = st > 0 ? (uint64_t)((hi - lo + st - 1) / st)
-                          : (uint64_t)((lo - hi - st - 1) / -st);
+  // 步长切片：槽数必须与值数一致（CPython 语义）；空区间槽数为 0（同 list_assign_slice）
+  uint64_t slots = 0;
+  if ((st > 0 && hi > lo) || (st < 0 && lo > hi))
+    slots = st > 0 ? (uint64_t)((hi - lo + st - 1) / st) : (uint64_t)((lo - hi - st - 1) / -st);
   if (slots != vlen)
     pyl_error(vm, EXC_VALUE,
               "attempt to assign bytes of size %u to extended slice of size %llu",
@@ -2438,9 +2500,13 @@ bool pyl_contains(VM& vm, Value item, Value container) {
         Value out;
         for (uint32_t i = 0; i < v->d->esize; i++) {  // nokeep: 逐元素比较，只取布尔结果
           if (v->d->entries[i].k == VAL_UNDEF) continue;
-          if (pyl_eq(vm, v->d->entries[i].k, t->items[0]) &&
-              dict_get(vm, v->d, t->items[0], &out) &&
-              pyl_eq(vm, v->d->entries[i].v, t->items[1]))
+          // 键先按位拷出并钉住（2026-11-25，审核报告"致命 10"）：下面的 pyl_eq / dict_get 会跑
+          // 用户 __eq__ / __hash__，其间字典可能被改写、重排——原先在第一个 pyl_eq 之后还按旧
+          // 下标读 entries[i].v（代理复现：items 视图的 in 恒 False）。值按当前字典重新查
+          Value ek = v->d->entries[i].k;
+          PinGuard pk(vm, ek);
+          if (pyl_eq(vm, ek, t->items[0]) && dict_get(vm, v->d, ek, &out) &&
+              pyl_eq(vm, out, t->items[1]))
             return true;
         }
         return false;

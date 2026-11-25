@@ -1,0 +1,12 @@
+1: 1 ['NEW']
+2: [0, 1, 'A', 3, 'B']
+3: 2 bytearray(b'\x01\x02')
+4: [0, 1, 2, 3, 4]
+5: ValueError
+6: bytearray(b'fedcba') bytearray(b'0123452709')
+7: True 500
+9: True True
+10: True False
+11: True a10
+12: 9 NEW [10, 11, 12, 13, 14, 15, 16, 17, 18]
+13: [11, 12, 13, 14, 15, 16, 17, 18]

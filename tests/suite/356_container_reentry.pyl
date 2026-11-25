@@ -1,0 +1,112 @@
+# 致命 10：容器在用户钩子里被改写（合法 Python，期望输出取自 CPython）
+# 切片赋值、列表比较、字典 repr / in / ==、字典查找与插入，都会在用户 __iter__ / __eq__ / __repr__ 里
+# 被回调改写目标容器。修复前：切片赋值把死槽重新纳入活区（投毒档露出被回收的对象）、
+# 列表比较读已释放的 items、repr 打出别的条目的值、items 视图的 in 恒 False、k in d 得 False、
+# dict_set 插入重复键、del d[k] 对存在的键抛 KeyError。
+
+def clear_list(l):
+    def g():
+        l.clear()
+        yield "NEW"
+    return g()
+
+l = [str(i) + "x" for i in range(5)]
+l[1:] = clear_list(l)
+print("1:", len(l), l)
+
+def shrink_list(l):
+    def g():
+        for i in range(5):
+            l.pop()
+        yield "A"
+        yield "B"
+    return g()
+
+l = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+try:
+    l[2:6:2] = shrink_list(l)
+    print("2:", l)
+except ValueError as e:
+    print("2: ValueError", e)
+
+def shrink_ba(b):
+    def g():
+        del b[:]
+        yield 1
+        yield 2
+    return g()
+
+ba = bytearray(b"ABCDEFGHIJ")
+ba[2:7] = shrink_ba(ba)
+print("3:", len(ba), ba)
+
+a = [0, 1, 2, 3, 4]
+a[5:2:2] = []
+a[2:5:-1] = []
+print("4:", a)
+try:
+    a[0:3:2] = [1, 2, 3]
+except ValueError as e:
+    print("5: ValueError")
+ba = bytearray(b"abcdef")
+ba[::-1] = ba
+ba2 = bytearray(b"0123456789")
+ba2[8:2:-2] = ba2[0:6:2]
+print("6:", ba, ba2)
+
+# 7 列表比较：__eq__ 里 append 令 items 扩容搬迁
+class E:
+    def __init__(self, lb, ret):
+        self.lb = lb
+        self.ret = ret
+    def __eq__(self, other):
+        for i in range(2000):
+            self.lb.append(0)
+        return self.ret
+    def __lt__(self, other):
+        return True
+for ret in (True,):
+    lb = [1] * 500
+    barrier = [2] * 500
+    la = [E(lb, ret)] + [1] * 499
+    print("7:", la < lb, len(barrier))
+# 9 字典 repr：键的 __repr__ 改写字典
+class K:
+    def __init__(self, tag):
+        self.tag = tag
+    def __hash__(self):
+        return hash(self.tag)
+    def __eq__(self, o):
+        return isinstance(o, K) and o.tag == self.tag
+    def __repr__(self):
+        for i in range(10):
+            d[100 + i] = i
+            d2[100 + i] = i
+        return "<%s>" % self.tag
+d = {K("k%d" % i): i for i in range(12)}
+d2 = {K("k%d" % i): "V" for i in range(12)}
+k = K("k1")
+s = repr(d)
+print("9:", "<k1>: 1" in s, "'V'" in repr(d2))
+print("10:", (k, "V") in d2.items(), (k, "X") in d2.items())
+
+# 11 字典查找 / 插入 / 删除：__eq__ 里触发压缩 rehash
+class K2:
+    def __init__(self, v):
+        self.v = v
+    def __hash__(self):
+        return self.v
+    def __eq__(self, o):
+        if not K2.done:
+            K2.done = True
+            for i in range(10):
+                del dd[i]      # 触发压缩 rehash：entries 搬家、index 重建
+        return (o.v if isinstance(o, K2) else o) == self.v
+K2.done = False
+dd = {i: "a%d" % i for i in range(19)}
+key = K2(10)
+print("11:", key in dd, dd[key])
+dd[key] = "NEW"
+print("12:", len(dd), dd[key], sorted(kk for kk in dd if not isinstance(kk, K2)))
+del dd[key]
+print("13:", sorted(dd.keys()))
