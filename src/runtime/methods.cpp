@@ -984,6 +984,10 @@ static Value m_list_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
   List* l = as_list(vm, MSELF, "remove");
   for (uint32_t i = 0; i < l->size; i++) {  // nokeep: 逐元素比较，只取布尔结果
     if (pyl_eq(vm, l->items[i], MARG(1))) {
+      // pyl_eq 跑了用户 __eq__：它可能已经改了这张表（清空 / 缩短）。不复查则 (l->size - i - 1)
+      // 在 uint32 下回绕成 0xFFFFFFFF，memmove 长度约 34 GB（2026-11-25，审核报告"致命 23"）。
+      // 元素已不在表里：视作已删除（CPython 同——不报 "not in list"）
+      if (i >= l->size) return VAL_NONE;
       memmove(l->items + i, l->items + i + 1, (l->size - i - 1) * sizeof(Value));
       l->size--;
       return VAL_NONE;
