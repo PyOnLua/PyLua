@@ -1,0 +1,23 @@
+# 致命 19：属性指令的常量名下标走 8 位 C 字段。
+# 函数里属性名之前已有 ≥ 256 个常量时，下标回绕到别的常量——VM 再强转 (Str*) 即类型混淆
+#（修复前：300 个大整数字面量之后访问 math.pi，访问冲突崩溃）。现在报明确的编译错误。
+def gen(n):
+    return ("import math\n" + "".join("t%d = %d\n" % (i, 10**20 + i) for i in range(n)) +
+            "print(math.pi)\n")
+compile(gen(100), "<ok>", "exec")
+print("ctl compiled")
+for form in ("math.pi", "obj.attr"):
+    src = ("import math\n" + "".join("t%d = %d\n" % (i, 10**20 + i) for i in range(300)) +
+           "print(%s)\n" % form)
+    try:
+        compile(src, "<big>", "exec")
+        print(form, "compiled (unexpected)")
+    except SyntaxError as ex:
+        print(form, "->", type(ex).__name__)
+src = ("def f():\n" + "".join("    t%d = %d\n" % (i, 10**20 + i) for i in range(300)) +
+       "    return math.pi\n")
+try:
+    compile(src, "<fn>", "exec")
+    print("fn compiled (unexpected)")
+except SyntaxError as ex:
+    print("fn ->", type(ex).__name__)

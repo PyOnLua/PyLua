@@ -1,0 +1,16 @@
+  File "<big>", line 302
+    print(math.pi)
+    ^
+    SyntaxError: too many constants before an attribute name (8-bit index; limit 255 per function)
+  File "<big>", line 302
+    print(obj.attr)
+    ^
+    SyntaxError: too many constants before an attribute name (8-bit index; limit 255 per function)
+  File "<fn>", line 1
+    def f():
+    ^
+    SyntaxError: too many local variables
+ctl compiled
+math.pi -> SyntaxError
+obj.attr -> SyntaxError
+fn -> SyntaxError
