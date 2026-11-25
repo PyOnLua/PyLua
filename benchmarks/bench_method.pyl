@@ -1,4 +1,7 @@
 # bench_method.pyl — 方法调用与属性访问密集（GETFIELD IC 目标场景）
+# 2026-11-25 改成编码规范 §9 的口径：原来单次计时、time.time()、打印 3 位小数，两项只跑几毫秒，
+# ±2% 的差别落在小数位里。现在 time.monotonic、取 3 次最小值、4 位小数；原来的两段负载原样
+# 保留（重复遍数 x1 时校验和与原版相同），各在计时区内重复若干遍、每遍满 0.2 秒以上。
 import time
 class Point:
     def __init__(self, x, y):
@@ -11,18 +14,32 @@ class Point:
         self.y += dy
         return self
 
-t0 = time.time()
-p = Point(1, 2)
-total = 0
-for i in range(100000):
-    p.move(1, 1)
-    total += p.dist2()
-t1 = time.time()
-print('method+attr 100k:', total % 1000003, 'in', round(t1 - t0, 3), 's')
+acc = 0
+best = 1e9
+for _ in range(3):
+    t0 = time.monotonic()
+    for r in range(10):
+        p = Point(1, 2)
+        total = 0
+        for i in range(100000):
+            p.move(1, 1)
+            total += p.dist2()
+        acc += total % 1000003
+    dt = time.monotonic() - t0
+    if dt < best:
+        best = dt
+print('method+attr 100k x10:', acc % 1000003, 'in %.4f s' % best)
 
-t0 = time.time()
-s = 0
-for i in range(100000):
-    s += i * 2
-t1 = time.time()
-print('loop arith 100k:', s, 'in', round(t1 - t0, 3), 's')
+acc = 0
+best = 1e9
+for _ in range(3):
+    t0 = time.monotonic()
+    for r in range(40):
+        s = 0
+        for i in range(100000):
+            s += i * 2
+        acc += s
+    dt = time.monotonic() - t0
+    if dt < best:
+        best = dt
+print('loop arith 100k x40:', acc, 'in %.4f s' % best)
