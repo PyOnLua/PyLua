@@ -2624,6 +2624,9 @@ enter_loop:;
         if (!(v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT))
           pyl_error(vm, EXC_TYPE, "**kwargs argument must be a dict");
         kw = (Dict*)v_ptr(kv);
+        // kw 由 NEWDICT 以 _tmp 建、唯一根是 R(kreg)=base[A+2]；下方拷贝位置实参（及 T_BOUND 移位）
+        // 会覆盖 R(kreg)，此后 bind_args 默认参 thunk 或 native 重入触发 GC 会释放 kw（第二轮审核 Crit-1）
+        gc_keep_push(vm, (GCObject*)kw);
       }
       stack_grow(vm, vm.co, fi + la->size + 4);
       for (uint32_t i = 0; i < la->size; i++) vm.co->stack[fi + 1 + i] = la->items[i];
