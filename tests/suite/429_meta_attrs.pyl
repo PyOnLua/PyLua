@@ -1,0 +1,60 @@
+# 429: 元类属性在类对象上的可见性——类自身属性优先；类没有才到元类 MRO 上找；元类上的方法经类
+# 访问时绑定到类；对实例不可见；写入落类自己的字典。期望输出由 CPython 3.15.2 生成。
+class MAttr(type):
+    def hello(cls):
+        return 'hi ' + cls.__name__
+
+    attr = 5
+    x = 'meta x'
+
+    @staticmethod
+    def util():
+        return 'static util'
+
+    @classmethod
+    def make(cls):
+        return 'made by ' + cls.__name__
+
+class H(metaclass=MAttr):
+    x = 1
+
+    def m(self):
+        return 'H.m'
+
+h = H()
+
+print(H.hello())
+print(H.attr, H.x)
+print(hasattr(h, 'hello'), hasattr(h, 'attr'))
+print(H.hello.__self__ is H)
+print(H.m is H.__dict__['m'], 'hello' in H.__dict__)
+print(H.util(), H.make())
+print(hasattr(H, 'hello'), getattr(H, 'attr'), getattr(H, 'nope', 'dflt'))
+
+class Sub(H):
+    pass
+
+print(Sub.hello(), Sub.attr, Sub.make())
+
+class CM(type):
+    def who(cls):
+        return 'meta'
+
+class K(metaclass=CM):
+    @classmethod
+    def who(cls):
+        return 'class own'
+
+class K2(metaclass=CM):
+    pass
+
+print(K.who(), K2.who())
+
+H.attr = 99
+print(H.attr, 'attr' in H.__dict__, MAttr.attr)
+
+# 普通类（元类是 type）：type 的默认实现在类上可见
+class Plain:
+    pass
+
+print(callable(Plain.__call__), callable(Plain.__new__), hasattr(h, '__call__'))

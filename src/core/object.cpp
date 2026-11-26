@@ -1587,6 +1587,25 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
         if (type_getset_attr(vm, t, name, &sv)) { *out = sv; return true; }
       }
       Value cv = type_find_attr(vm, t, name);
+      if (cv == VAL_UNDEF && t->meta && t->meta != t) {
+        // 类自身 MRO 未命中：回落到元类的 MRO（同 pyl_getattr——普通方法绑定到类，
+        // 元类上的 classmethod 绑定到元类自己）
+        Value mv = type_find_attr(vm, t->meta, name);
+        if (mv != VAL_UNDEF) {
+          if (v_is_ptr(mv) && v_ptr(mv)->tt == T_WRAPPER) {
+            Wrapper* w = (Wrapper*)v_ptr(mv);
+            if (w->kind == W_STATICMETHOD) { *out = w->a; return true; }
+            *out = bind_method(vm, v_ptrv(t->meta), w->a);
+            return true;
+          }
+          if (v_is_ptr(mv) && (v_ptr(mv)->tt == T_FUNCTION || v_ptr(mv)->tt == T_NATIVE)) {
+            *out = bind_method(vm, obj, mv);
+            return true;
+          }
+          *out = mv;
+          return true;
+        }
+      }
       if (cv == VAL_UNDEF) {  // 合成槽位（同 pyl_getattr）
         if (str_eq(name, pyl_str_c(vm, "__qualname__"))) {
           *out = t->qualname ? v_ptrv(t->qualname) : (t->name ? v_ptrv(t->name) : VAL_NONE);
@@ -1929,6 +1948,24 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
         }
         return cv;
       }
+      // 类自身 MRO 未命中：回落到元类的 MRO（CPython 同型——类是元类的实例，元类属性经类可见；
+      // 类自己的属性优先）。绑定规则：普通方法/原生函数绑定到**这个类**（类是元类的实例）；
+      // 元类上的 classmethod 绑定到**元类自己**（它是元类的类方法，cls 是元类）；staticmethod 原样。
+      // 元类是 type 时其 MRO 为 (type, object)：H.__call__/H.__new__ 等于是 type 的默认实现。
+      // 对实例不可见——实例属性查找只看实例类型的 MRO，不经这里
+      if (t->meta && t->meta != t) {
+        Value mv = type_find_attr(vm, t->meta, name);
+        if (mv != VAL_UNDEF) {
+          if (v_is_ptr(mv) && v_ptr(mv)->tt == T_WRAPPER) {
+            Wrapper* w = (Wrapper*)v_ptr(mv);
+            if (w->kind == W_STATICMETHOD) return w->a;
+            return bind_method(vm, v_ptrv(t->meta), w->a);  // classmethod：绑定到元类
+          }
+          if (v_is_ptr(mv) && (v_ptr(mv)->tt == T_FUNCTION || v_ptr(mv)->tt == T_NATIVE))
+            return bind_method(vm, obj, mv);
+          return mv;
+        }
+      }
       // 合成槽位：__qualname__（CPython 3.13+ 类对象槽位，不在类字典；类字典里若有同名条目上面
       // 已返回——赋值 C.__qualname__ = ... 现落在类字典，读取仍动态生效）；
       // 内建类型的 __module__ 恒 'builtins'
@@ -1990,6 +2027,13 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
           if (const char* d = pyl_native_doc(owner, fname ? fname->data : ""))
             return v_ptrv(pyl_str_c(vm, d));
         }
+      }
+      // 绑定方法的内省属性（typing 轮 3c-2）：__self__ = 绑定的对象（实例 / 类——类方法与
+      // 元类方法绑定到类）；__func__ = 被绑定的原函数。CPython 的内建函数（如 abs）也带 __self__
+      //（= 模块对象），本 VM 的内建函数没有模块绑定，不提供
+      if (o->tt == T_BOUND) {
+        if (str_eq(name, pyl_str_c(vm, "__self__"))) return ((Bound*)o)->self;
+        if (str_eq(name, pyl_str_c(vm, "__func__"))) return ((Bound*)o)->func;
       }
     }
   }
