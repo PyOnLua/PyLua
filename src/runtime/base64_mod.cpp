@@ -441,6 +441,8 @@ static Value kb64_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {  // 
 static Value kb64_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   b_no_kw(vm, kw);
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "base64: b64_decode(data, altchars=None, validate=False)");
+  // 先求可重入 bool 参数，再取 bytearray 裸指针（Crit-11：__bool__ 可扩容搬迁 bytearray->data）
+  bool strict = b_arg_bool(vm, args_base, nargs, 2);
   const uint8_t* d = nullptr;  // R12：规范 §8 创建即 nullptr
   uint32_t n;
   b_need(vm, ARG(0), &d, &n, "b64_decode");
@@ -451,7 +453,6 @@ static Value kb64_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     if (alt && an != 2)
       pyl_error(vm, EXC_VALUE, "base64: altchars must be a 2-byte string");
   }
-  bool strict = b_arg_bool(vm, args_base, nargs, 2);
   std::string out;
   b64_dec(vm, d, n, alt, strict, out);
   return v_ptrv(pyl_new_bytes(vm, out.data(), (uint32_t)out.size()));
@@ -476,6 +477,7 @@ static Value kb32_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {  // 
 static Value kb32_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   b_no_kw(vm, kw);
   if (nargs < 2) pyl_error(vm, EXC_TYPE, "base64: b32_decode(data, alphabet, casefold=False, map01=None)");
+  bool casefold = b_arg_bool(vm, args_base, nargs, 2);
   const uint8_t* d = nullptr;  // R12：规范 §8 创建即 nullptr
   uint32_t n;
   b_need(vm, ARG(0), &d, &n, "b32_decode");
@@ -484,7 +486,6 @@ static Value kb32_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   b_need(vm, ARG(1), &alpha, &an, "b32_decode alphabet");
   if (an != 32)
     pyl_error(vm, EXC_VALUE, "base64: alphabet must be 32 bytes");
-  bool casefold = b_arg_bool(vm, args_base, nargs, 2);
   const uint8_t* map01 = nullptr;
   uint32_t mn = 0;
   if (nargs > 3) {
@@ -511,10 +512,10 @@ static Value kb16_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {  // 
 static Value kb16_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   b_no_kw(vm, kw);
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "base64: b16_decode(data, casefold=False)");
+  bool casefold = b_arg_bool(vm, args_base, nargs, 1);
   const uint8_t* d = nullptr;  // R12：规范 §8 创建即 nullptr
   uint32_t n;
   b_need(vm, ARG(0), &d, &n, "b16_decode");
-  bool casefold = b_arg_bool(vm, args_base, nargs, 1);
   std::string out;
   b16_dec(vm, d, n, casefold, out);
   return v_ptrv(pyl_new_bytes(vm, out.data(), (uint32_t)out.size()));
@@ -545,10 +546,10 @@ static Value kb85_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {  // 
 static Value ka85_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   b_no_kw(vm, kw);
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "base64: a85_encode(data, foldspaces=False)");
+  bool foldspaces = b_arg_bool(vm, args_base, nargs, 1);
   const uint8_t* d = nullptr;  // R12：规范 §8 创建即 nullptr
   uint32_t n;
   b_need(vm, ARG(0), &d, &n, "a85_encode");
-  bool foldspaces = b_arg_bool(vm, args_base, nargs, 1);
   std::string out;
   a85_enc(d, n, foldspaces, out);
   return v_ptrv(pyl_new_bytes(vm, out.data(), (uint32_t)out.size()));
@@ -557,10 +558,10 @@ static Value ka85_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 static Value ka85_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   b_no_kw(vm, kw);
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "base64: a85_decode(data, foldspaces=False, ignorechars=...)");
+  bool foldspaces = b_arg_bool(vm, args_base, nargs, 1);
   const uint8_t* d = nullptr;  // R12：规范 §8 创建即 nullptr
   uint32_t n;
   b_need(vm, ARG(0), &d, &n, "a85_decode");
-  bool foldspaces = b_arg_bool(vm, args_base, nargs, 1);
   static const uint8_t IGN_DFLT[] = {' ', '\t', '\n', '\r', '\v'};
   const uint8_t* ign = IGN_DFLT;
   uint32_t ign_n = sizeof(IGN_DFLT);
