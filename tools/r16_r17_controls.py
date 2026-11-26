@@ -336,6 +336,52 @@ expect("跨文件委托：guarded_from → vm.cpp 的 pyl_land_recover（不得�
 expect("CLI 装载期致命锚（落点后进程退出；不得报）",
        r21("  if (setjmp(fatal_jb)) { return 1; }", fname="pylua_main.cpp"), ([], 1))
 expect("真实源码零命中（不得报）", tc.check_pause_landings(), [])
+
+# ---------------- R22：本地 setjmp 统一走 pyl_land_recover（2026-11-26 第二轮审计） ----------------
+print("R22 本地 setjmp 统一走 pyl_land_recover")
+
+
+def r22(body, fname="x.cpp", fn="my_native"):
+    text = f"int {fn}(VM& vm) {{\n" + body + "\n}\n"
+    return tc.local_setjmp_recover_hits(text, fname)
+
+
+expect("合规（调 pyl_land_recover；不得报）",
+       r22("  if (setjmp(jb)) { pyl_land_recover(vm, &jb, s, co, ci, t, hc, p0); }"), ([], 1))
+expect("合规（调 pcall_land；不得报）",
+       r22("  if (setjmp(jb)) return pcall_land(vm, &jb, s, co, ci, t, hc, p0);"), ([], 1))
+expect("本地 setjmp 手写恢复未走 pyl_land_recover（须报）",
+       len(r22("  if (setjmp(jb)) { pyl_gc_pause_land(vm, p0); vm.recover = s; }")[0]), 1)
+expect("pyl_land_recover 只在注释里（须报）",
+       len(r22("  if (setjmp(jb)) { // pyl_land_recover(vm, ...);\n    vm.recover = s; }")[0]), 1)
+expect("允许豁免的执行器/编译器函数（不得报）",
+       r22("  if (setjmp(jb)) { vm.recover = s; }", fname="vm.cpp", fn="pylV_execute"), ([], 1))
+expect("真实源码零命中（不得报）", tc.check_local_setjmp_recover(), [])
+
+# ---------------- R23：native 函数下标读参须做 nargs 最小实参校验（2026-11-26 第二轮审计） ----------------
+print("R23 native 下标读参须做 nargs 校验")
+
+
+def r23(body, fn="m_foo"):
+    text = f"static Value {fn}(VM& vm, uint32_t args_base, int nargs, Dict* kw) {{\n" + body + "\n}\n"
+    return tc.native_nargs_hits(text, "x.cpp")
+
+
+expect("合规（MNEED 校验；不得报）",
+       r23("  MNEED(1, \"foo\");\n  return MARG(1);"), ([], 1))
+expect("合规（NARGC 校验；不得报）",
+       r23("  NARGC(1, \"foo\");\n  return ARG(0);"), ([], 1))
+expect("合规（单行 MNARG 守卫；不得报）",
+       r23("  Value x = MNARG(1) ? MARG(1) : VAL_NONE;\n  return x;"), ([], 1))
+expect("合规（nargs < 1 校验；不得报）",
+       r23("  if (nargs < 1) pyl_error(vm, EXC_TYPE, \"need 1\");\n  return ARG(0);"), ([], 1))
+expect("无 nargs 校验直接读 MARG(1)（须报）",
+       len(r23("  Value x = MARG(1);\n  return x;")[0]), 1)
+expect("无 nargs 校验直接读 ARG(0)（须报）",
+       len(r23("  Value x = ARG(0);\n  return x;")[0]), 1)
+expect("豁免标记 // nonargs:（不得报）",
+       r23("  // nonargs: internal\n  return ARG(0);"), ([], 1))
+expect("真实源码零命中（不得报）", tc.check_native_nargs(), [])
 print()
 print("FAIL" if fails else "PASS", f"（{fails} 项不符）")
 sys.exit(1 if fails else 0)
