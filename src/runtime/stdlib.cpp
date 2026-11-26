@@ -1305,10 +1305,10 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   }
   yyjson_alc alc = yy_alc_of(vm);
   yyjson_mut_doc* doc = yyjson_mut_doc_new(&alc);
+  if (!doc) pyl_error(vm, EXC_MEMORY, "json: out of memory");
   // 实参 ARG(0) 在协程栈上本就是根——无需再 pin（2026-11-25）
-  // longjmp 清理（2026-11-23，serial.cpp:500-511 范式移植）：json_to_yy 内多处
-  // noreturn pyl_error（深度/循环引用/不可序列化/__json__ 自返回）会跳过
-  // yyjson_mut_doc_free → mut 树（VM 记账 C 内存）整体泄漏——先释放再重抛
+  // longjmp 清理（2026-11-23 + High-10）：json_to_yy 与 pyl_str_raw 均可能抛错，
+  // 落点统一释放未释放的 doc / txt 并清空 ctx.seen（防止 std::vector 堆内存泄漏）
   jmp_buf dp_jb;
   jmp_buf* volatile dp_saved = vm.recover;
   Coroutine* volatile dp_co = vm.co;
@@ -1316,23 +1316,31 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   uint32_t volatile dp_top = vm.co->stack_top;
   uint32_t volatile dp_hc = vm.host_calls;
   uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
+  yyjson_mut_doc* volatile dp_doc = doc;
+  char* volatile dp_txt = nullptr;
   if (setjmp(dp_jb)) {
     pyl_land_recover(vm, &dp_jb, dp_saved, dp_co, dp_ci, dp_top, dp_hc, pause_d0);
-    yyjson_mut_doc_free(doc);
+    if (dp_doc) yyjson_mut_doc_free(dp_doc);
+    if (dp_txt) alc.free(alc.ctx, dp_txt);
+    std::unordered_set<GCObject*>().swap(ctx.active);
     pyl_throw(vm, vm.err);
   }
   vm.recover = &dp_jb;
   yyjson_mut_val* root = json_to_yy(vm, doc, ARG(0), 0, ctx);
-  vm.recover = dp_saved;
+  if (!root) pyl_error(vm, EXC_MEMORY, "json: out of memory");
   yyjson_mut_doc_set_root(doc, root);
   size_t len = 0;
   char* txt = yyjson_mut_write_opts(doc, wflg, &alc, &len, nullptr);
+  dp_doc = nullptr;
   yyjson_mut_doc_free(doc);
   if (!txt)
-    // 2026-11-24：OOM 映射口径对齐 CPython（dumps 分配失败 → MemoryError；此前 ValueError
-    // ——分配失败注入扫描记档项）。yyjson 写侧失败实际即分配失败（无其它 null 通路）
     pyl_error(vm, EXC_MEMORY, "json: dumps failed (out of memory)");
+  dp_txt = txt;
+  if (len > 0x7FFFFFFFu)
+    pyl_error(vm, EXC_MEMORY, "json: output too large");
   Str* out = pyl_str_raw(vm, txt, (uint32_t)len);
+  vm.recover = dp_saved;
+  dp_txt = nullptr;
   alc.free(alc.ctx, txt);
   return v_ptrv(out);
 }
