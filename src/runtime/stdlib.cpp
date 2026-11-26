@@ -106,35 +106,61 @@ static Value mm_pow(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return pyl_arith(vm, OP_POW, ARG(0), ARG(1));
 }
 // ---- 2026-11-22 借鉴轮 B：gcd/lcm/isqrt/factorial/hypot ----
-static int64_t u64_gcd(int64_t a, int64_t b) {  // notneedpin
-  uint64_t x = (uint64_t)(a < 0 ? -(a + 1) + 1 : a), y = (uint64_t)(b < 0 ? -(b + 1) + 1 : b);
+// 2026-11-26（中低危清单）：gcd / lcm 的有符号溢出——gcd(INT64_MIN, 0) 返回负数（|INT64_MIN| = 2^63
+// 塞不进 i64）；lcm 的 r / g * o 回绕成负数
+static uint64_t u64_gcd(uint64_t x, uint64_t y) {  // notneedpin
   while (y) {
     uint64_t t = x % y;
     x = y;
     y = t;
   }
-  return (int64_t)x;
+  return x;
+}
+static uint64_t gcd_u128(unsigned __int128 x, uint64_t y) {  // notneedpin
+  while (y) {
+    uint64_t t = (uint64_t)(x % y);
+    x = y;
+    y = t;
+  }
+  return (uint64_t)x;
+}
+static uint64_t i64_mag(int64_t v) { return v < 0 ? ~(uint64_t)v + 1 : (uint64_t)v; }  // |v|：INT64_MIN → 2^63
+// 无符号 64 位 → 值：放得下 i64 给 int，否则升 bigint
+static Value int_u64_val(VM& vm, uint64_t u) {  // notneedpin
+  return u <= (uint64_t)INT64_MAX ? pyl_int(vm, (int64_t)u) : v_ptrv(bi_from_u64(vm, u));
+}
+// 无符号 128 位 → 值：超过 i64 的部分经 pyl_arith 逐段拼装（出口规范化）
+static Value int_u128_val(VM& vm, unsigned __int128 m) {
+  if (m <= (unsigned __int128)INT64_MAX) return pyl_int(vm, (int64_t)m);
+  Value r = v_ptrv(bi_from_u64(vm, (uint64_t)(m >> 64)));
+  Value k32 = v_ptrv(bi_from_u64(vm, 1ull << 32));
+  r = pyl_arith(vm, OP_MUL, r, k32);
+  r = pyl_arith(vm, OP_MUL, r, k32);
+  r = pyl_arith(vm, OP_ADD, r, v_ptrv(bi_from_u64(vm, (uint64_t)m)));
+  return r;
 }
 static Value mm_gcd(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
-  int64_t r = 0;
+  uint64_t r = 0;
   for (int i = 0; i < nargs; i++) {
     int64_t v;
     if (!v_as_int64(vm, ARG(i), &v)) pyl_error(vm, EXC_TYPE, "gcd expects integers");
-    r = u64_gcd(r, v);
+    r = u64_gcd(r, i64_mag(v));
   }
-  return pyl_int(vm, r);
+  return int_u64_val(vm, r);
 }
-static Value mm_lcm(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
-  int64_t r = 1;
+static Value mm_lcm(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  unsigned __int128 r = 1;  // 最小公倍数的绝对值：每个实数 ≤ 2^63，乘积可超 64 位
   for (int i = 0; i < nargs; i++) {
     int64_t v;
     if (!v_as_int64(vm, ARG(i), &v)) pyl_error(vm, EXC_TYPE, "lcm expects integers");
     if (v == 0) return pyl_int(vm, 0);
-    int64_t g = u64_gcd(r, v);
-    int64_t o = v < 0 ? -(v + 1) + 1 : v;
-    r = r / g * o;
+    uint64_t m = i64_mag(v);
+    uint64_t g = gcd_u128(r, m);
+    if (r / g > ~(unsigned __int128)0 / m)
+      pyl_error(vm, EXC_OVERFLOW, "math.lcm: result too large");
+    r = r / g * m;
   }
-  return pyl_int(vm, r);
+  return int_u128_val(vm, r);
 }
 static Value mm_isqrt(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   NA1();
