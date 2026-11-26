@@ -1,44 +1,50 @@
 ---
 name: pyonlua-auto-root-nursery-qa
-description: 2026-11-25 只读问答：能否用"new 即自动入根"免去
-  gc_pin/gc_unpin——结论=能免去绝大多数但须补"安全点截断+返回值收养"两条，旧对象与长循环 native 两类仍要显式根；已含性能估算与释放点接口设计（gc_keep_mark/gc_keep_release）；未实施、未获裁定
+description: ✅2026-11-25 保活表(afffb3a..1ff10b0)+GcPause(2d8e477)+写屏障两处根因修复(917e18f)，全部交付于分支 autopin 未推送，勿重复；🔴"修复前"数字须在两处都没修的二进制上实测；🔴读全局名内联缓存按全局字典版本号判命中=模块级循环每轮重填（未动待裁定）；🔴docs/pyonlua-9580e2536621a2a2/ 是用户入库的记忆历史
 metadata:
   node_type: memory
   type: project
   originSessionId: sess_e435a077-005f-479b-a838-4c18fd277665
 ---
 
-2026-11-25，用户问：一线程一 VM、无线程冲突的环境下，能否免去 gc_pin/gc_unpin，比如每个变长对象 new 的时候自动加入根。全程只读（plan mode），没有改代码，没有构建或跑测试，只是读码后直接回答。用户没有表示要不要做。
+2026-11-25：用户问"一线程一 VM 能否免去 gc_pin/gc_unpin，比如 new 的时候自动加入根" → 问答 → 指令"创建 KeepRelease 结构 + 文档 + 提交"（2e175c9）→ 批准五阶段计划 → 保活表交付 → "先做禁 GC 守卫，须配落点恢复，名称 GcPause。然后再查清并修 gc_barrier 的根因" → 两件都交付。**三件都已做完，续作不要重做；分支 `autopin`，全部未推送。**
 
-**回答要点（勿重新推演）**
+## 三件交付的终态
 
-- 线程模型只带来"保活表放 VM 里不用加锁"；pin 的成因是 GC 看不见 C++ 局部变量，与线程无关。
-- 直接做都不行的两种：加进去不移除=泄漏；下次回收时移除=不安全（一次 native 调用窗内会回收多次，stress 模式每个安全点全量回收，第二次回收时对象已出根）。
-- 成立的版本三条：
-  1. 分配即入表：所有 GC 对象都走 `gc_alloc` 单一入口（`src/core/gc.cpp`），加一个分支。
-  2. 安全点截断：调度循环在每个安全点把表截回本层入口位置；脚本自己的垃圾照常回收，native 手里未写回的对象保活到 native 返回。
-  3. 返回值收养：脚本返回给 native 的值自动入表；`pylV_execute` 只有 3 个调用点（`pyl_call_kw` 一处、`pyl_resume` 两处），改这两个函数。
-- 做完后 fresh 对象漏钉的后果从崩溃变成多占内存。
-- 仍要显式根的两类：**旧对象**（非本次调用产生、最后引用被重入代码或自己抹掉，例 `vm.cpp` precall T_TYPE 分支钉的类对象、`stdlib.cpp` json "原键先钉（重入可删键+GC）"）；**长循环 native 为控内存保留的根**（`''.join(gen)`、`max`、`re.sub` 函数替换会 O(1)→O(n)；join/min·max/reduce/zip/sort 每轮换持的根要留）。
-- 全免只有保守 C++ 栈扫描一条路，此前已否决。
-- 未验证：17 个安全点只核对了 7 个（precall 两处 + NEWLIST/NEWTUPLE/NEWDICT/NEWSET/CLOSURE，都是结果写回后才回收的指令尾形态），CALL/TAILCALL/CONCAT 的 10 个没看；保活表扩容失败怎么处理没设计；128 处守卫"绝大多数属可自动覆盖类"是按注释判断、没有逐处分类。
+- **保活表**（afffb3a..1ff10b0；事实源 `docs/内存管理.md` §5.7）：`gc_alloc` 创建即入表；`_tmp` 不入表；🔴不变式＝每条指令结束时表长等于本层水位（45 条 `keep_trim`，R20，APICHECK 循环顶断言）；`pyl_call_kw`/`pyl_resume` 保存恢复层水位并收养返回值；纯宿主层回收入口先清表；长循环 native `KeepRelease`（R19）。用户裁定：存量约 220 处守卫不删；验证只做基础档；每阶段提交。净开销多数 +0–5%，勿重测。
+- **GcPause**（2d8e477；§9.1）：登记项放 VM 数组不读死栈帧；计数"恢复成构造时的值"；16 个 setjmp 落点全部接入（R21 执法）；饱和在 255。顺带修了"暂居返回值残值"。单测 `test_gc_pause`、`test_parked_return`。
+- **写屏障两处根因**（917e18f；§3.6）：
+  - ① 记忆集登记不去重 → 按在列标志 `GC_REM_T1`（marked 第 8 位）去重，不按 TOUCHED 龄（龄位分不开第一轮/第二轮，这正是 11-23 撤掉去重的原因）。`[str(i) for i in range(200000)]` 43 秒 → 0.046 秒。
+  - ② 增量标记期间黑容器被反复重灰 → 改 Steele 式把子对象标灰，两种白色都要标。先 collect 再放 100 万个 16.2 秒 → 0.86 秒。
+  - 单测 `test_rem_dedup`（19）、`test_inc_barrier`（22，stress 档跳过）。门禁全过：check、release 零告警、单测 364/332/332、套件 133×三档、APICHECK 档单测+套件。
+  - A/B：`bench_str_dict` −66%/−62%、`bench_method` 方法调用项 −61%（语义改进）；其余 −4%..+1%；native 调用密集 +3~4% 是布局（垫字节变体 + 关回收对照 + 计数器三条证据）。
 
-**同日两追问（已答，勿重答）**
+## 本轮查出来的事实（勿重查）
 
-- 性能：预期很小，读码估算未实测——每次分配多一分支+一次入表（纳秒级）、每个安全点多一次比较（调度循环每条指令零新增）、每次回收多走一遍保活表（通常几十项，每项 8 字节）；反向收益是上百处守卫的入栈出栈省掉。会明显变差的只有"长循环 native 不加释放点"（保活表随数据量线性增长、嵌套每次回收都遍历它）。未量化项：浮动垃圾晋升老年代让 major 略大。实测须同批交错 A/B（gc.cpp 热点函数挪 192 字节就差 5%）。
-- 保留 gc_unpin 与 gc.disable/enable 能否优化浮动垃圾：**一个有用一个没用**。
-  - 单槽 `gc_unpin` 摘不到自动入表的对象（native 没有句柄）；有用的是作用域形式——先显式钉住还要用的值（栈槽，不受截断影响），再调一次"截断到水位"放掉本轮其余项，浮动垃圾从"保活到 native 返回"变成"保活到本轮结束"。`n_zip`/`n_filter`/集合运算已是"外层作用域+每轮内层作用域"，接上即可；min/max、reduce、regex、join、sort 每轮要加一行释放。
-  - 🔴释放要做成显式调用，不要绑在作用域析构上：靠自动挂根写的代码会在作用域结束时悄悄丢根，回到漏钉崩溃。
-  - `gc.disable/enable` 帮不上忙：只暂停自动回收，保活表照常增长，真垃圾也一起堆着；也不能赋予"释放"含义——脚本自己能调，回调里一句 `gc.enable()` 就会放掉 native 的根。
-  - 一句话：浮动垃圾的问题不是回收没发生，而是回收时它们被当成活的。
+- 🔴 **内联缓存填表也是一条"老 ← 幼"边**：`GETGLOBAL` 的缓存槽存在 `Proto`（老年代）里，按全局字典版本号判命中；模块级循环每轮给某个全局名赋值，这个模块里所有读全局名的缓存每轮失效重填。`bench_str_dict` 960 万次分代屏障里 750 万次来自这里。未动，待裁定（见下）。
+- 🔴 **bench_oldfill 的"只修①"数字是 14.24 / 1.78 / 5.08 秒，不是"两处都没修"**；两处都没修的版本三项单次是 2987 / 1054 / 1836 秒（并发各跑一次，明细在 `docs/已知问题.md` 三态表）——🔴别在那种版本上跑 bench_oldfill.pyl 本身，一轮 8 小时。我曾在提交说明草稿里把中间态写成"修复前"，被 A/B 卡死才发现。
+- native 调用密集负载里屏障几乎不被调用（bar=3592），`gc_barrier` 不在调用点内联，改动只在 gc.cpp；同一份代码九个构建中位数相差 4%。
+- `gc.collect()` 直接调 `gc_full`，无推迟机制，不受 disable/GcPause 约束；GcPause 窗口内 `KeepRelease` 可以取消（已答，勿重答）。
+- 已答（2026-11-25，勿重答）：**`KeepRelease` 不清理对象、不触发回收**，只是析构时把保活表截回构造时的水位（把本轮入表对象从根集摘掉），对象等下一个 GC 点正常回收；防堆积原理＝native 窗内无指令边界不截表，循环里有重入时 GC 中途会跑、表里的全是根 → 浮动垃圾 O(n)，每轮截回后只剩"当前这一轮"；不重入的循环里 GC 中途不跑，只省表本身 8 字节/项。跨轮还要用的值放外层 RootScope（不拿 C++ 局部接）；水位须在取值之前（`while (true) { KeepRelease kr(vm); if (!pyl_iternext(...)) break; ... }`）。
 
-**释放点的具体接口（第三追问，设计示意、未实现未构建）**
+## 待用户裁定（汇报时列过）
 
-- 两个函数，放 `src/pyl.h` 紧邻 `gc_pin_frame`，名字示意：`uint32_t gc_keep_mark(VM&) { return vm.keep_n; }`；`void gc_keep_release(VM&, uint32_t km)` 把 `keep_n` 截到 `km`，APICHECK 档断言 `km >= keep_mark`（越过外层会放掉别人的根）。不配对。
-- 前提四处：VM **尾部**加 `GCObject** keep; uint32_t keep_n, keep_cap, keep_mark;`（`GC` 结构体在 VM 头部，往里加会后移热点字段）；`gc_alloc` 末尾 `gc_keep_push`，扩容失败走 `pyl_throw_oom`；`gc_check` 入口先截到 `keep_mark`、`gc_mark_roots` 标 `[0, keep_n)`；`pylV_execute` 三个出口恢复 `keep_mark`（最外层实例取 0，否则宿主层入表的项没人截），`pyl_call_kw`/`pyl_resume` 返回值是指针就入表。
-- 调用三步：`RootScope s(vm)` + `s.keep(跨轮还要用的值)`；循环内本轮开头 `km = gc_keep_mark(vm)`；轮末 `gc_keep_release(vm, km)`。`n_filter` 示例：`it`/`out` 显式 keep，轮内的 `v`/`r` 不用钉（本轮产出在水位之上），轮末随释放点放掉；现有"每轮内层 RootScope"写法不用改，两种可并存。单槽 `gc_unpin` 原样只管显式 pin。
-- 三条规则：水位必须本轮开头取（循环外取一次、循环内反复放会放掉前几轮留在 C 局部的值）；释放前跨轮还要用的值必须已显式挂根；忘调良性、放过头致命，异常跳过释放点也良性。
+- 读全局名内联缓存的失效判据要不要做细（性能，不影响正确性）。
+- `SbGuard` 同源缺口：落点清理只在调度循环落点和 `pcall_land` 两处（读码推断，未复现）。
+- `m_list_sort` 写 key 不走屏障（被保活表掩护，根因未修）。
+- 删存量守卫；剖析后降逐指令开销；第二批 `_tmp`。
 
-**Why:** 用户觉得 pin 心智负担大，在 [[pyonlua-pin-avoidance-patterns]] 的 RootScope 迁移之后继续追问能否彻底自动化。
+## 教训（细则在 `docs/编码规范.md` §10 / §11 / §12）
 
-**How to apply:** 用户若要推进，从这三条规则起步，先补看剩余 10 个安全点是否都是指令尾形态；不要重新论证"能否"。plan mode 下 `git`、`date`、`awk`、`sed`、`for`/`$()` 的 Bash 命令会被拦，纯 grep/ls/cut 管道可用。
+"排除"和"归因"都要有对照：候选②曾被过早排除（规模太小）；方法调用项快 2.5 倍我曾归因于大整数，取模对照一跑就推翻。"修复前"的数字要在目标二进制上实跑。A/B 脚本必须 `--raw` 落盘（汇总崩过两次，各丢一轮）。三个老基准已是 §9 口径。垫字节变体比插空函数更能量出布局噪声带。
+
+## 环境 / 工具事实
+
+- `build/tmp/quick_build.sh`（与正式构建同旗标，全部源文件并行重编约 30 秒；`EXTRA_FLAGS` 可加宏）；`build/tmp/keep_perf_variants.sh` 建扰动变体；`build/tmp/pad_variants.sh` + `pad_perturb.py` 建垫字节变体（`gc_check` 前 16/64/256/1024 字节）；`build/tmp/pc_patch.py` + `pc_run.sh` 给 gc.cpp 加临时计数器（宏开关、陷阱还原）；`build/tmp/oldfill_item.pyl <list|dict|lists>` 单次测 bench_oldfill 的一项。这些都在 build/tmp，未入库。
+- `tools/perf_ab.py`：`--raw 文件` 边跑边落盘、`--from-raw 文件` 重出表、`--selfcheck` 报分辨率、低于分辨率的项标 `n/r`。**A/B 一律带 `--raw`。**
+- 中文用 python 处理；`cut -c` 截多字节会乱码。提交说明用 Write 写 UTF-8 文件再 `git commit -F`。`git checkout -- 文件` 会转成 CRLF，恢复用 `git show HEAD:路径 > 文件`。临时改源码的脚本必须 trap 还原并 `cmp` 核对。
+- plan mode 拦 `git`、`date`、`awk`、`sed`、`for`、`$()`。
+
+**Why:** 用户觉得 pin 心智负担大，在 [[pyonlua-pin-avoidance-patterns]] 的 RootScope 迁移之后继续追问能否彻底自动化；写屏障是随后指令的根因修复。
+
+**How to apply:** 用户说"仅回答"时只答不做，答完停下等指令。不要重跑已记录的性能比对。改 GC 前先读 `docs/内存管理.md` §3.6 / §5.7 / §9；改屏障或记忆集的任何一处登记，先对上"标志为 1 ⟺ 在第一轮缓冲里"的另外两处。
