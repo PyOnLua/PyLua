@@ -1,0 +1,53 @@
+import os, subprocess, sys
+# 405_import_misc — 审核报告中低危·导入/运行时一组（可与 CPython 对照的部分）。期望由 CPython 生成。
+# ① 模块体抛错后不得留在 sys.modules（原先注册先于执行、失败不摘除：第 2 次 import 静默拿到半初始化模块）
+BASE = 'build/_405_imp'
+if not os.path.exists(BASE):
+    os.mkdir(BASE)
+PKG = BASE + os.sep + 'pkg405'
+if not os.path.exists(PKG):
+    os.mkdir(PKG)
+def put(name, text):
+    f = open(name, 'w')  # 本实现里文件不 close 不落盘
+    f.write(text)
+    f.close()
+put(PKG + os.sep + '__init__.py', 'X = 1\n')
+put(PKG + os.sep + 'bad.py', "raise ValueError('boom in module')\n")
+put(BASE + os.sep + 'bad405.py', "raise ValueError('boom top')\n")
+sys.path.insert(0, BASE)
+import pkg405
+print(pkg405.X, hasattr(pkg405, 'bad'))
+for i in range(3):
+    try:
+        import pkg405.bad
+        print("imported")
+    except ValueError as e:
+        print("ValueError", i, "boom" in str(e))
+    print('pkg405.bad' in sys.modules, hasattr(pkg405, 'bad'))
+for i in range(2):
+    try:
+        import bad405
+        print("imported")
+    except ValueError as e:
+        print("ValueError", i, "boom" in str(e))
+    print('bad405' in sys.modules)
+# ② os.path.join：盘符 / 根可重置、空段与尾斜杠按 CPython 规则（原先不做根路径重置、去尾斜杠）。
+#    分隔符归一成 / 再比（Windows 上 CPython 输出反斜杠，本实现一律输出 /）
+cases = [('/', 'a'), ('//', 'a'), ('a', '/b'), ('a', 'b/'), ('a', '', 'b'), ('', ''), ('/', ''), ('', '/'),
+         ('a/b', '../c'), ('//host/share/x', '//other/y'), ('a/b/', '/'), ('a//b', 'c'), ('a', 'b', 'c'),
+         ('a/b', 'c', '/d', 'e'), ('a', ''), ('http://x', 'y'), ('///x', 'a')]
+print([os.path.join(*c).replace(os.sep, '/') for c in cases])
+if os.name == 'nt':  # 盘符语义只在 Windows 有（ntpath）
+    win = [('C:/x', '/b'), ('C:/x', 'D:/y'), ('C:x', 'y'), ('C:x', 'D:y'), ('a', 'C:b'), ('c:/x', 'C:/y'),
+           ('//host/share', 'a'), ('//host/share/', 'a'), ('C:', 'a'), ('C:a', '/b'), ('C:', ''), ('C:', 'D:')]
+    print([os.path.join(*c).replace(os.sep, '/') for c in win])
+# ③ 脚本名之后的参数归脚本，不再解释为解释器选项（原先 pylua script -c hi 会改去执行 -c 的代码）
+EXE = os.path.abspath(sys.executable)
+S = BASE + os.sep + 'args405.py'
+put(S, "import sys\nprint('script ran', sys.argv[1:])\n")
+r = subprocess.run('%s %s -c hi --test-suite nowhere' % (EXE, S), capture_output=True)
+out = r.stdout.decode() if isinstance(r.stdout, bytes) else r.stdout
+print(r.returncode == 0, out.strip() == "script ran ['-c', 'hi', '--test-suite', 'nowhere']")
+r = subprocess.run('%s -c print(405) %s' % (EXE, S), capture_output=True)
+out = r.stdout.decode() if isinstance(r.stdout, bytes) else r.stdout
+print(r.returncode == 0, out.strip() == "405")
