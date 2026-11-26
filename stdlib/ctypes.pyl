@@ -7,7 +7,8 @@
 # GC：实例持 (_box, _addr)——盒为 keepalive 锚，数据面走整数地址。
 #
 # 与 CPython 的已文档化偏差（详见 docs/已知问题.md）：
-#   - metaclass 永久排除（无 PyCStructType 形态；_fields_ 懒布局——首次实例化/
+#   - 结构体沿用"无 metaclass"时期的设计（解释器自 2026-11-27 起已支持 metaclass，本模块未改成
+#     PyCStructType 形态；_fields_ 懒布局——首次实例化/
 #     sizeof 时生效，类级字段描述符先于实例化不可访问）；
 #   - 外来线程回调不支持（CFUNCTYPE 仅 VM 线程内同步触发）；
 #   - memoryview 不存在 → from_buffer 仅接 bytes（共享：盒内拷出/拷入），bytearray
