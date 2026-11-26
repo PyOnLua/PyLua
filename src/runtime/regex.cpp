@@ -233,7 +233,8 @@ struct RParser {
       has = true;
       if (a > 100000) return fail("repetition count too large");
     }
-    if (!has) return fail("invalid repeat count");
+    // 下限可省略：a{,2} 即 a{0,2}（CPython 同；2026-11-26）
+    if (!has && peekc() != ',') return fail("invalid repeat count");
     if (eat(',')) {
       if (peekc() == '}') *mx = 0xFFFFFFFFu;
       else {
@@ -245,7 +246,9 @@ struct RParser {
       }
     } else *mx = a;
     if (!eat('}')) return fail("invalid repeat count");
-    if (*mx != 0xFFFFFFFFu && *mx < *mn) return fail("min repeat greater than max repeat");
+    // 与局部量 a 比（2026-11-26，中低危清单）：原先比 *mn，而 *mn 此刻还是调用方的初值 0，
+    // 条件恒假——a{5,2} 被静默接受
+    if (*mx != 0xFFFFFFFFu && *mx < a) return fail("min repeat greater than max repeat");
     *mn = a;
     return true;
   }
