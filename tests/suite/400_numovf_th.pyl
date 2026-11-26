@@ -1,0 +1,20 @@
+# 400_numovf_th — 审核报告中低危：time.localtime / gmtime 原先返回进程级静态缓冲（CRT 的
+# localtime/gmtime），threads 模块下各线程各有 VM，并发调用会互踩。换成 localtime_s/_r、gmtime_s/_r。
+# 8 个子线程各做 4000 次"取 UTC 分量 + 取本地分量"并核对秒/分。竞态窗口窄，本用例主要防回归。
+# 辅助模块 400_numovf_th_mod.pyl；子线程不得打印。PyOnLua 特有口径，期望手工核验冻结。
+import threads
+import time
+
+N = 8
+ths = []
+for i in range(N):
+    ths.append(threads.spawn('400_numovf_th_mod.work', args=(4000, i)))
+ok = 0
+for i in range(N):
+    if threads.join(ths[i]) == 4000:
+        ok = ok + 1
+print('threads ok:', ok)
+time.sleep(0.2)
+print('pending aio:', __aio_pending())
+g = time.gmtime(1700000000)
+print(g['year'], g['month'], g['day'], g['hour'], g['minute'], g['second'], g['wday'])

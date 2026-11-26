@@ -1474,6 +1474,15 @@ static Value tm_dict(VM& vm, const struct tm* t) {  // notneedpin
   for (auto& f : F) dict_set_str(vm, d, pyl_str_c(vm, f.k), pyl_int(vm, f.v));
   return v_ptrv(d);
 }
+// 线程安全的时间拆分（2026-11-26，中低危清单）：localtime/gmtime 返回进程级静态缓冲，threads 模块下
+// 各线程并发调用会互踩；Windows 的 _s 版本出错时把 tm 清零并返回非零，POSIX 的 _r 版本出错返回空
+static bool tm_split(time_t tt, bool local, struct tm* out) {  // notneedpin
+#ifdef _WIN32
+  return local ? localtime_s(out, &tt) == 0 : gmtime_s(out, &tt) == 0;
+#else
+  return local ? localtime_r(&tt, out) != nullptr : gmtime_r(&tt, out) != nullptr;
+#endif
+}
 static Value tm_localtime(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   // 无参 = 当前时间（CPython 同；2026-11-26，审核报告高危 27：原先不查个数，无参时读到残留值）
   time_t tt = time(nullptr);
@@ -1482,9 +1491,9 @@ static Value tm_localtime(VM& vm, uint32_t args_base, int nargs, Dict*) {  // no
     if (!v_as_int64(vm, ARG(0), &ts)) pyl_error(vm, EXC_TYPE, "localtime expects int");
     tt = (time_t)ts;
   }
-  struct tm* lt = localtime(&tt);
-  if (!lt) pyl_error(vm, EXC_VALUE, "timestamp out of range");
-  return tm_dict(vm, lt);
+  struct tm tmbuf;
+  if (!tm_split(tt, true, &tmbuf)) pyl_error(vm, EXC_VALUE, "timestamp out of range");
+  return tm_dict(vm, &tmbuf);
 }
 static Value tm_gmtime(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   // 无参 = 当前时间（CPython 同；2026-11-26，审核报告高危 27：原先不查个数，无参时读到残留值）
@@ -1494,9 +1503,9 @@ static Value tm_gmtime(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notne
     if (!v_as_int64(vm, ARG(0), &ts)) pyl_error(vm, EXC_TYPE, "gmtime expects int");
     tt = (time_t)ts;
   }
-  struct tm* gt = gmtime(&tt);
-  if (!gt) pyl_error(vm, EXC_VALUE, "timestamp out of range");
-  return tm_dict(vm, gt);
+  struct tm tmbuf;
+  if (!tm_split(tt, false, &tmbuf)) pyl_error(vm, EXC_VALUE, "timestamp out of range");
+  return tm_dict(vm, &tmbuf);
 }
 static Value tm_mktime(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;
