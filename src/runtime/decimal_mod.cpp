@@ -1,11 +1,11 @@
 // ============================================================================
-// __decimal 模块（v0.15，libmpdec 2.5.1 底座）——runtime/decimal_mod.cpp
+// _decimal 模块（v0.15，libmpdec 2.5.1 底座）——runtime/decimal_mod.cpp
 // ============================================================================
 // 内置原生核心（编译进宿主，非 .pil；2026-11-24 裁定）：Decimal/Context 值类型构造、
 // PK_DECIMAL/PK_DECCTX 方法表、getcontext/setcontext、异常类注册通道（_use_exceptions
 // ——脚本 decimal.pyl 定义 9 类信号异常后注册，未注册时 core 层回落内建异常）、
 // 格式化原语（_sci/_eng/_fmt——format 引擎在脚本层）。
-// 模块名 __decimal（双下划线=私有底座）；import decimal 走 stdlib/decimal.pyl 前端
+// 模块名 _decimal（双下划线=私有底座）；import decimal 走 stdlib/decimal.pyl 前端
 //（ctypes 同型分层，但底座内置不外置）。
 // ============================================================================
 #include <cstdio>
@@ -1110,7 +1110,7 @@ void rt_register_decimal_core(VM& vm) {  // notneedpin
   Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
   m->name = nullptr;
   m->globals = nullptr;
-  m->name = pyl_str_c(vm, "__decimal");
+  m->name = pyl_str_c(vm, "_decimal");
   m->globals = pyl_new_dict(vm);
   dict_set_str(vm, m->globals, pyl_str_c(vm, "__name__"), v_ptrv(m->name));
   dict_set_str(vm, vm.modules, m->name, v_ptrv(m));

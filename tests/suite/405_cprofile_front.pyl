@@ -1,0 +1,34 @@
+# 405_cprofile_front（2026-11-26）：cProfile 前端 + pstats 精简报表
+import cProfile, pstats
+
+def hot(n):
+    s = 0
+    for i in range(n):
+        s = s + i
+    return s
+
+def warm(n):
+    return hot(n // 10)
+
+pr = cProfile.Profile()
+pr.runcall(warm, 300000)
+st = pstats.Stats(pr).sort_stats('name')
+rows = st._rows()
+print('sorted by name:', rows == sorted(rows))
+print('total>0:', st.total > 0)
+st2 = pstats.Stats({'a': 3, 'b': 5})
+st2.print_stats(1)
+st2.sort_stats('name').print_stats()
+try:
+    pstats.Stats(3)
+except TypeError:
+    print('TypeError ok')
+try:
+    st2.sort_stats('nope')
+except ValueError:
+    print('ValueError ok')
+with cProfile.Profile() as p:
+    hot(200000)
+p.create_stats()
+print('ctx stats is dict:', type(p.stats).__name__ == 'dict')
+print('chain:', pstats.Stats(p).strip_dirs().reverse_order().sort_stats(-1) is not None)

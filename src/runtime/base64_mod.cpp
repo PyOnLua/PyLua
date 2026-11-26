@@ -1,9 +1,9 @@
-// base64_mod.cpp — __base64 模块（2026-11-24，纯自研编解码内核）。
-// 双层构成（__decimal 同型分层）：本文件 = 六族编解码热循环（b64 / b32·b32hex /
+// base64_mod.cpp — _base64 模块（2026-11-24，纯自研编解码内核）。
+// 双层构成（_decimal 同型分层）：本文件 = 六族编解码热循环（b64 / b32·b32hex /
 // b16 / b85 / a85 字节级 encode/decode）；公共 API 与参数粘合（altchars·validate·
 // urlsafe·map01·adobe 框·wrapcol·pad·旧式文件接口）在 stdlib/base64.pyl 前端。
-// 模块名 __base64（双下划线=私有底座）；import base64 走脚本前端 → import
-// __base64 缓存命中（bootstrap 期注册，embed 形态亦稳）。
+// 模块名 _base64（双下划线=私有底座）；import base64 走脚本前端 → import
+// _base64 缓存命中（bootstrap 期注册，embed 形态亦稳）。
 // 语义对齐 CPython 3.12 Lib/base64.py + binascii.a2b_base64(strict_mode=)：
 //   - b64_decode lenient 模式跳过非字母字符（含换行/垃圾）再校验填充；strict
 //     模式五类专用报错（前导/多余/尾部数据/垃圾字符/不连续填充——逐条对齐
@@ -59,7 +59,7 @@ static const uint8_t* b_opt_bytes(VM& vm, Value v, uint32_t* n, const char* who)
 // 内核统一 kw 拒绝（私有底座仅位置参——async kw 静默丢弃教训，显式报错）
 static void b_no_kw(VM& vm, Dict* kw) {  // notneedpin
   if (kw && kw->elive)
-    pyl_error(vm, EXC_TYPE, "base64: __base64 kernels take no keyword arguments");
+    pyl_error(vm, EXC_TYPE, "base64: _base64 kernels take no keyword arguments");
 }
 
 static bool b_arg_bool(VM& vm, uint32_t args_base, int nargs, int i) {
@@ -594,11 +594,11 @@ static void b_mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {  // not
 }  // namespace
 
 void rt_register_base64_core(VM& vm) {  // notneedpin
-  // __decimal 同型注册（rt_register_decimal_core 形状）
+  // _decimal 同型注册（rt_register_decimal_core 形状）
   Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
   m->name = nullptr;
   m->globals = nullptr;
-  m->name = pyl_str_c(vm, "__base64");
+  m->name = pyl_str_c(vm, "_base64");
   m->globals = pyl_new_dict(vm);
   dict_set_str(vm, m->globals, pyl_str_c(vm, "__name__"), v_ptrv(m->name));
   dict_set_str(vm, vm.modules, m->name, v_ptrv(m));

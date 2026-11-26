@@ -1,0 +1,118 @@
+# re —— 正则表达式（CPython re.py 同形前端）
+# 双层构成：原生内核 _re（compile/escape/error + 标志常量；匹配引擎、Pattern/Match
+# 原生类型编进宿主）；本文件 = 编译缓存 _compile 与模块级便捷函数。
+# CPython 同型：模块级函数一律经 _compile 取 Pattern 再调方法——同 (pattern, flags)
+# 重复调用只编译一次（此前原生模块级函数每次调用都重新编译）。
+#
+# 与 CPython 的差异：
+#   - Pattern.pattern / Pattern.groupindex() 是方法形，不是属性（语言规范 §9a）；
+#   - 标志只有 I/S/M；subn 的替换次数由同一模式的 findall 计出（匹配走两遍）。
+import _re
+
+from _re import compile, escape, error
+
+# 标志（值即原生引擎位）
+I = IGNORECASE = _re.I
+M = MULTILINE = _re.M
+S = DOTALL = _re.S
+
+# 原生类型对象（isinstance / type 判别用）
+Pattern = type(_re.compile(''))
+Match = type(_re.compile('').match(''))
+
+MAXCACHE = 512
+_cache = {}
+_cache_order = []
+
+
+def purge():
+    "Clear the pattern cache"
+    _cache.clear()
+    del _cache_order[:]
+
+
+# module-level compatibility functions
+def _compile(pattern, flags):
+    if type(pattern) is Pattern:
+        if flags:
+            raise ValueError(
+                "cannot process flags argument with a compiled pattern")
+        return pattern
+    key = (pattern, flags)
+    p = None
+    try:
+        p = _cache.get(key)
+    except TypeError:  # 不可哈希的 pattern（如 bytearray）：不缓存
+        return compile(pattern, flags)
+    if p is not None:
+        # 命中：挪到队尾（LRU 近似——CPython 只保证"最久未插入者"先淘汰）
+        try:
+            _cache_order.remove(key)
+            _cache_order.append(key)
+        except ValueError:
+            pass
+        return p
+    p = compile(pattern, flags)
+    if len(_cache) >= MAXCACHE:
+        # 淘汰最久未命中的一批（整清一半，避免每次插入都淘汰）
+        for k in _cache_order[:MAXCACHE // 2]:
+            del _cache[k]
+        del _cache_order[:MAXCACHE // 2]
+    _cache[key] = p
+    _cache_order.append(key)
+    return p
+
+
+def match(pattern, string, flags=0):
+    "Try to apply the pattern at the start of the string, returning\n" \
+    "a Match object, or None if no match was found."
+    return _compile(pattern, flags).match(string)
+
+
+def fullmatch(pattern, string, flags=0):
+    "Try to apply the pattern to all of the string, returning\n" \
+    "a Match object, or None if no match was found."
+    return _compile(pattern, flags).fullmatch(string)
+
+
+def search(pattern, string, flags=0):
+    "Scan the string looking for a match to the pattern, returning\n" \
+    "a Match object, or None if no match was found."
+    return _compile(pattern, flags).search(string)
+
+
+def sub(pattern, repl, string, count=0, flags=0):
+    "Return the string obtained by replacing the leftmost\n" \
+    "non-overlapping occurrences of the pattern in string by the\n" \
+    "replacement repl."
+    return _compile(pattern, flags).sub(repl, string, count)
+
+
+def subn(pattern, repl, string, count=0, flags=0):
+    "Return a 2-tuple containing (new_string, number)."
+    pat = _compile(pattern, flags)
+    n = len(pat.findall(string))
+    if count and n > count:
+        n = count
+    return _compile(pattern, flags).sub(repl, string, count), n
+
+
+def split(pattern, string, maxsplit=0, flags=0):
+    "Split the source string by the occurrences of the pattern,\n" \
+    "returning a list containing the resulting substrings."
+    return _compile(pattern, flags).split(string, maxsplit)
+
+
+def findall(pattern, string, flags=0):
+    "Return a list of all non-overlapping matches in the string.\n" \
+    "\n" \
+    "If one or more groups are present in the pattern, return a\n" \
+    "list of groups; this will be a list of tuples if the pattern\n" \
+    "has more than one group."
+    return _compile(pattern, flags).findall(string)
+
+
+def finditer(pattern, string, flags=0):
+    "Return an iterator over all non-overlapping matches in the\n" \
+    "string.  For each match, the iterator returns a Match object."
+    return _compile(pattern, flags).finditer(string)

@@ -1,0 +1,44 @@
+# os —— 操作系统接口（CPython os.py 同形前端）
+# 双层构成：原生内核 _os（系统调用 + 平台常量 + __os_stat 底座；prelude 在引导期
+# 直接用 _os 并挂上 os.stat / os.stat_result）；本文件把内核原样转出，并按平台把
+# os.path 指向 ntpath / posixpath 脚本模块（CPython 同型）。
+# 转出一律是"同一个原生函数对象的再绑定"，调用开销与直用内核相同。
+import sys
+import _os
+
+from _os import (getenv, sep, system, remove, getcwd, listdir, mkdir, rmdir,
+                 rename, getpid, walk, chdir, utime, environ, name, pathsep,
+                 curdir, pardir, SEEK_SET, SEEK_CUR, SEEK_END)
+# prelude 挂到内核上的 os.stat 形状层（stat_result 类 + 包装函数）
+stat = _os.stat
+stat_result = _os.stat_result
+__os_stat = _os.__os_stat  # stat 的原生底座（内核私有名的转出，保持 v0.12 以来的可见性）
+
+if name == 'nt':
+    import ntpath as path
+else:
+    import posixpath as path
+
+# CPython：os.path 在 sys.modules 里是独立条目，同时保留平台模块名
+sys.modules['os.path'] = path
+
+# 平台常量（CPython os.py 同值）
+altsep = '/' if name == 'nt' else None
+extsep = '.'
+if name == 'nt':
+    linesep = '\r\n'
+    devnull = 'nul'
+else:
+    linesep = '\n'
+    devnull = '/dev/null'
+
+
+def fspath(p):
+    """Return the string representation of the path.
+
+    If a str is passed in, it is returned unchanged; only str paths are
+    supported (bytes raise TypeError).
+    """
+    if isinstance(p, str):
+        return p
+    raise TypeError('fspath() argument must be str, not %s' % (type(p).__name__,))

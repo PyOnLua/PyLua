@@ -1,0 +1,17 @@
+mods: re _re
+12 <re.Match object; span=(0, 1), match='a'> aaa
+[('a', '1'), ('b', '2')] ['a', 'b;c'] bba
+('bbbcb', 3) ('bbbca', 2)
+yo hi a2b4
+[(1, 2), (3, 4), (4, 5)] a\.b\ c 2 True
+['b'] ['', '', '', ''] -a-b-c-
+re.error ok
+isinstance: True True
+<class 'Pattern'> <class 'Match'> True True
+q q q {}
+flags on compiled: ValueError
+b'a' 1
+0 512
+evicted: True
+Pattern Match
+True True

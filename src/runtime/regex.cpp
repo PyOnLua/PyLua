@@ -1258,7 +1258,8 @@ static uint32_t opt_flags(VM& vm, uint32_t args_base, int nargs, Dict* kw, int i
   return (uint32_t)opt_int(vm, args_base, nargs, kw, idx, "flags");
 }
 
-// ---- 模块级（pattern 实参可为 str/bytes 或已编译对象；v0.11）----
+// ---- 模块形实现（pattern 实参可为 str/bytes 或已编译对象；v0.11）——不对外注册，
+// Pattern 方法 rm_* 与 stdlib/re.pyl 前端经此复用 ----
 static Value rn_compile(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (nargs < 1 || !((v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR) ||
                      v_is_byteslike(ARG(0))))
@@ -1618,7 +1619,7 @@ Value re_compile_wrapped(VM& vm, Value pat, uint32_t flags) {
   RNode ast;
   if (!parser.parse(ast)) {
     Value mv, cls;
-    if (dict_get_str(vm, vm.modules, pyl_str_c(vm, "re"), &mv) && v_is_ptr(mv) &&
+    if (dict_get_str(vm, vm.modules, pyl_str_c(vm, "_re"), &mv) && v_is_ptr(mv) &&
         v_ptr(mv)->tt == T_MODULE &&
         dict_get_str(vm, ((Module*)v_ptr(mv))->globals, pyl_str_c(vm, "error"), &cls) &&
         v_is_ptr(cls) && v_ptr(cls)->tt == T_TYPE) {
@@ -1657,7 +1658,7 @@ void rt_register_re(VM& vm) {
   m->name = nullptr;
   m->globals = nullptr;
   Rooted<Module*> rm(vm, m);
-  m->name = pyl_str_c(vm, "re");
+  m->name = pyl_str_c(vm, "_re");
   m->globals = pyl_new_dict(vm);
   dict_set_str(vm, m->globals, pyl_str_c(vm, "__name__"), v_ptrv(m->name));
   dict_set_str(vm, vm.modules, m->name, v_ptrv(m));
@@ -1677,14 +1678,10 @@ void rt_register_re(VM& vm) {
     }
   }
 
+  // 模块名 _re（单下划线=原生内核）：只挂编译、转义与 error 类；模块级
+  // match/search/sub/… 在 stdlib/re.pyl 前端（经编译缓存转发到 Pattern 方法，CPython re.py 同型）。
+  // rn_match 等"pattern 可为 str|bytes"的模块形实现保留——rm_* 方法经它们复用。
   re_mod_fn(vm, m, "compile", rn_compile);
-  re_mod_fn(vm, m, "match", rn_match);
-  re_mod_fn(vm, m, "search", rn_search);
-  re_mod_fn(vm, m, "fullmatch", rn_fullmatch);
-  re_mod_fn(vm, m, "findall", rn_findall);
-  re_mod_fn(vm, m, "finditer", rn_finditer);
-  re_mod_fn(vm, m, "sub", rn_sub);
-  re_mod_fn(vm, m, "split", rn_split);
   re_mod_fn(vm, m, "escape", rn_escape);
   dict_set_str(vm, m->globals, pyl_str_c(vm, "I"), pyl_int(vm, RE_I));
   dict_set_str(vm, m->globals, pyl_str_c(vm, "IGNORECASE"), pyl_int(vm, RE_I));

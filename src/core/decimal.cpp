@@ -4,7 +4,7 @@
 // 分层（2026-11-24 裁定）：一切触 mpd_t 的路径在 core 层（性能核心，内置宿主）；
 // 异常层级/localcontext/format 引擎在 stdlib/decimal.pyl 前端。异常类经
 // _use_exceptions 注册进 vm.dec_exc（pyl_arith 隐式 context 路径零 dict 查找），
-// 未注册时 raise 回落内建异常（私有 __decimal 模块边界，文档记档）。
+// 未注册时 raise 回落内建异常（私有 _decimal 模块边界，文档记档）。
 //
 // 语义对齐 CPython 3.12（其 _decimal 同为 libmpdec 2.5.1；对拍 2026-11-24 钉死）：
 // - traps/flags = 信号类→bool 映射（T_DICT 直存，九键恒在；[sig]=True/False 翻值）
@@ -98,7 +98,7 @@ void dec_signal_check(VM& vm, DecCtx* c, uint32_t status) {
   for (int i = 0; i < 9; i++) {  // nokeep: 至多 9 轮（信号个数），不跑用户代码
     if (!(status & kSigBits[i])) continue;
     Value cls = dec_exc_cls(vm, i);
-    if (cls == VAL_UNDEF) continue;  // 未注册（bootstrap 期/私有 __decimal 边界）
+    if (cls == VAL_UNDEF) continue;  // 未注册（bootstrap 期/私有 _decimal 边界）
     if (!c) { c = dec_ctx_current(vm); pc.rebind(v_ptrv(c)); }
     if (c->flags) {
       PinGuard p(vm, cls);  // dict_set 可重入 GC

@@ -177,7 +177,7 @@ def __yf_wrap(it):
     return None
 def __yf_iter(x):
     return x if hasattr(x, 'send') else __yf_wrap(iter(x))
-import os
+import _os as os  # 原生内核（import os 的脚本前端 stdlib/os.pyl 由此转出 stat）
 class stat_result:
     def __init__(self, t):
         (self.st_mode, self.st_ino, self.st_dev, self.st_nlink, self.st_uid,

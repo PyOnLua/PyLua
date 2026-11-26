@@ -1,4 +1,4 @@
-# 326_base64 — base64 模块（2026-11-24，__base64 原生内核 + 脚本前端混合层）
+# 326_base64 — base64 模块（2026-11-24，_base64 原生内核 + 脚本前端混合层）
 # 期望输出生成：python -X utf8 326_base64.pyl > 326_base64.out（CPython 3.12 对拍）。
 # 断言全部为跨版本恒真形态：错误路只打印 bool 标记——不打印异常消息/类型名
 #（CPython 抛 binascii.Error（ValueError 子类）、PyOnLua 直接 ValueError——两侧

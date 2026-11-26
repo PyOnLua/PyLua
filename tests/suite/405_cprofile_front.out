@@ -1,0 +1,11 @@
+sorted by name: True
+total>0: True
+cProfile: 8 samples
+   62.50%        5  b
+cProfile: 8 samples
+   37.50%        3  a
+   62.50%        5  b
+TypeError ok
+ValueError ok
+ctx stats is dict: True
+chain: True

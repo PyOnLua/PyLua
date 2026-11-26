@@ -1,5 +1,5 @@
 // csv_mod.cpp — _csv 模块（2026-11-24 csv 轮，CPython Modules/_csv.c 移植）。
-// 双层构成（__base64/__decimal 同型分层）：本文件 = reader 九态解析机 + writer 两遍
+// 双层构成（_base64/_decimal 同型分层）：本文件 = reader 九态解析机 + writer 两遍
 // join + Dialect 校验/方言注册表；公共 API 形状（Dialect 脚本类/DictReader/
 // DictWriter/Sniffer）在 stdlib/csv.pyl 前端。模块名 _csv（CPython 同名；import csv
 // 走脚本前端 → import _csv 缓存命中）。

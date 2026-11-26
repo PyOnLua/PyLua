@@ -1,7 +1,7 @@
 # decimal —— 十进制浮点（CPython 3.12 对齐；libmpdec 2.5.1 底座）
 # 双层构成（2026-11-24 裁定）：本文件为内置语言包前端（异常层级/localcontext/
-# format 引擎/门面再导出）；性能核心在内置原生模块 __decimal（编进宿主，非 .pil
-# ——ctypes 同型分层但底座内置）。import decimal 触发本文件 → import __decimal
+# format 引擎/门面再导出）；性能核心在内置原生模块 _decimal（编进宿主，非 .pil
+# ——ctypes 同型分层但底座内置）。import decimal 触发本文件 → import _decimal
 # 缓存命中（bootstrap 期注册）。
 #
 # 语义对齐要点（对拍 2026-11-24）：
@@ -13,8 +13,8 @@
 # 具名元组）；create_decimal 的字符串语法错抛 ValueError（CPython 抛 InvalidOperation）；
 # 'n' 格式类型按 'g' 处理（无 locale 数字分组）。
 
-import __decimal
-from __decimal import (Decimal, Context, getcontext, setcontext,
+import _decimal
+from _decimal import (Decimal, Context, getcontext, setcontext,
                        ROUND_UP, ROUND_DOWN, ROUND_CEILING, ROUND_FLOOR,
                        ROUND_HALF_UP, ROUND_HALF_DOWN, ROUND_HALF_EVEN,
                        ROUND_05UP, ROUND_TRUNC,
@@ -42,8 +42,8 @@ class Underflow(Inexact, Rounded):
 class FloatOperation(DecimalException, TypeError):
     pass
 
-# 信号类注册进原生层（顺序 = __decimal 信号位序；raise args=([cls],) 同 CPython）
-__decimal._use_exceptions(Clamped, InvalidOperation, DivisionByZero, Inexact,
+# 信号类注册进原生层（顺序 = _decimal 信号位序；raise args=([cls],) 同 CPython）
+_decimal._use_exceptions(Clamped, InvalidOperation, DivisionByZero, Inexact,
                           Rounded, Subnormal, Overflow, Underflow, FloatOperation)
 
 # ---------------- localcontext ----------------
@@ -65,7 +65,7 @@ def localcontext(ctx=None):
         ctx = getcontext().copy()
     return _LocalCM(ctx)
 
-# ---------------- __format__ 引擎（脚本层；数值渲染原生 __decimal._fmt） ----------------
+# ---------------- __format__ 引擎（脚本层；数值渲染原生 _decimal._fmt） ----------------
 def _parse_spec(spec):
     # [[fill]align][sign][#][0][minwidth][,][.prec][type]（CPython 格式规范文法）
     i = 0
@@ -196,7 +196,7 @@ def _format_decimal(self, spec):
         return _pad(body, p, isneg)
     if typ == 'n':
         typ = 'g'  # 无 locale 数字分组（偏差记档）
-    # 数值渲染转发 __decimal._fmt（mpd 文法同构子集：[sign][#][width][,][.prec][type]）；
+    # 数值渲染转发 _decimal._fmt（mpd 文法同构子集：[sign][#][width][,][.prec][type]）；
     # fill/align/零填充在脚本层收口（符号后补零语义 + 特值空格——mpd 零旗标行为不合）
     sub = p['sign'] + ('#' if p['alt'] else '')
     if not p['zero'] and p['align']:
@@ -205,7 +205,7 @@ def _format_decimal(self, spec):
     if p['prec'] is not None:
         sub += '.' + str(p['prec'])
     sub += typ
-    body = __decimal._fmt(self, sub)
+    body = _decimal._fmt(self, sub)
     if p['zero'] or p['align'] or p['width']:
         if p['zero'] and not p['align']:
             # 零填充（对拍定谳）：逗号计入宽度；零逐个前插，跨越三位组产生新逗号时
@@ -234,7 +234,7 @@ def _format_decimal(self, spec):
                         fill * (width - len(body) - (width - len(body)) // 2))
     return body
 
-__decimal._set_format_hook(_format_decimal)
+_decimal._set_format_hook(_format_decimal)
 
 # ---------------- 门面 ----------------
 HAVE_THREADS = True

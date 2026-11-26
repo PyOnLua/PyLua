@@ -1,4 +1,4 @@
-# decimal（v0.15）：双层构成验证——stdlib/decimal.pyl 前端 + 内置原生 __decimal 核心
+# decimal（v0.15）：双层构成验证——stdlib/decimal.pyl 前端 + 内置原生 _decimal 核心
 #（libmpdec 2.5.1 底座；CPython 3.12 语义对齐，值断言跨 CPython 版本恒真——三方
 # 同为 libmpdec 2.5.1，输出恒同）
 import decimal

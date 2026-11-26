@@ -1,0 +1,29 @@
+mods: random _random
+reproducible: True True
+str seed reproducible: True
+range: True True True
+uniform: True
+shuffle is permutation: True
+sample: True True
+choice: True True
+getrandbits: True True
+randbytes: True bytes
+choices weighted: True True
+choices cum: True
+choices equal: True
+choices len ValueError
+choices both TypeError
+triangular: True True
+normalvariate mean/sd: True True
+gauss mean/sd: True True
+expovariate mean: True
+lognormvariate median: True
+gammavariate mean: True
+betavariate mean: True
+vonmises range: True
+paretovariate mean: True
+weibullvariate mean: True
+Random class: True True True True True True
+shuffle returns None: True True
+seed TypeError
+const: True True

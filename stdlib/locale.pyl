@@ -5,4 +5,4 @@
 # 边界编码契约（本仓不变量）：pyl str 内部恒 UTF-8（sys.getdefaultencoding() ==
 # 'utf-8'）；文件名/环境变量等系统边界按本函数结果与 UTF-8 互转（native os 族与
 # open() 已按此实现，转换归口 codec.cpp）。
-from __locale import getpreferredencoding
+from _locale import getpreferredencoding

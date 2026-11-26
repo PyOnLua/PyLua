@@ -1,0 +1,171 @@
+# ntpath —— Windows 路径操作（CPython ntpath.py 的移植；import os 后即 os.path）
+# 双层构成（CPython 同型分层 + 性能例外）：
+#   - 原生 _os.path 内核：join/basename/dirname/splitext/abspath（高频小函数——脚本版实测
+#     join 7.2µs 对原生 0.41µs，逐字符循环与切片在 VM 里贵，故留原生）与访问文件系统的
+#     谓词 exists/isfile/isdir/getsize；本文件原样转出，调用开销与直用内核相同。
+#   - 本文件：normcase/isabs/split/splitdrive/splitroot/normpath/relpath/commonprefix、
+#     常量、时间戳三件。
+# 与 CPython 的差异：
+#   - 只收 str 路径（bytes 路径报 TypeError——本实现系统边界统一按 str/UTF-8）；
+#   - normcase 用 str.lower()（CPython 用 LCMapStringEx，ASCII 路径结果相同）；
+#   - 没有 islink/ismount/samefile/realpath（需要 lstat/句柄底座，未实现）；
+#   - 输出分隔符同 CPython：反斜杠（2026-11-26 起原生 join/abspath 也改为反斜杠）。
+import _os as os
+
+from _os.path import exists, isfile, isdir, getsize, join, basename, dirname, splitext, abspath
+
+curdir = '.'
+pardir = '..'
+extsep = '.'
+sep = '\\'
+pathsep = ';'
+altsep = '/'
+defpath = '.;C:\\bin'
+devnull = 'nul'
+
+
+def _check_str(func, *args):
+    for a in args:
+        if not isinstance(a, str):
+            raise TypeError('%s() argument must be str, not %s' % (func, type(a).__name__))
+
+
+def normcase(s):
+    "Normalize case of pathname (all lowercase, and '/' to '\\')."
+    _check_str('normcase', s)
+    return s.replace('/', '\\').lower()
+
+
+def isabs(s):
+    "Test whether a path is absolute."
+    _check_str('isabs', s)
+    s = s[:3].replace('/', '\\')
+    return s.startswith('\\') or s.startswith(':\\', 1)
+
+
+def splitroot(p):
+    """Split a pathname into drive, root and tail.
+
+    The tail contains anything after the root.
+    """
+    _check_str('splitroot', p)
+    normp = p.replace('/', '\\')
+    if normp[:1] == '\\':
+        if normp[1:2] == '\\':
+            start = 8 if normp[:8].upper() == '\\\\?\\UNC\\' else 2
+            index = normp.find('\\', start)
+            if index == -1:
+                return (p, '', '')
+            index2 = normp.find('\\', index + 1)
+            if index2 == -1:
+                return (p, '', '')
+            return (p[:index2], p[index2:index2 + 1], p[index2 + 1:])
+        return ('', p[:1], p[1:])
+    if normp[1:2] == ':':
+        if normp[2:3] == '\\':
+            return (p[:2], p[2:3], p[3:])
+        return (p[:2], '', p[2:])
+    return ('', '', p)
+
+
+def splitdrive(p):
+    """Split a pathname into drive and path."""
+    d, r, t = splitroot(p)
+    return (d, r + t)
+
+
+def split(p):
+    """Split a pathname.
+
+    The result is (head, tail), where tail is the last component and
+    head is everything leading up to that.
+    """
+    d, r, p = splitroot(p)
+    i = p.rfind('\\')
+    j = p.rfind('/')
+    if j > i:
+        i = j
+    i += 1
+    head, tail = (p[:i], p[i:])
+    return (d + r + head.rstrip('\\/'), tail)
+
+
+def normpath(path):
+    "Normalize path, eliminating double slashes, etc."
+    _check_str('normpath', path)
+    path = path.replace('/', '\\')
+    drive, root, path = splitroot(path)
+    prefix = drive + root
+    comps = path.split(sep)
+    i = 0
+    while i < len(comps):
+        if not comps[i] or comps[i] == curdir:
+            del comps[i]
+        elif comps[i] == pardir:
+            if i > 0 and comps[i - 1] != pardir:
+                del comps[i - 1:i + 1]
+                i -= 1
+            elif i == 0 and root:
+                del comps[i]
+            else:
+                i += 1
+        else:
+            i += 1
+    if not prefix and not comps:
+        comps.append(curdir)
+    return prefix + sep.join(comps)
+
+
+def commonprefix(m):
+    "Given a list of pathnames, returns the longest common leading component."
+    if not m:
+        return ''
+    s1 = min(m)
+    s2 = max(m)
+    for i, c in enumerate(s1):
+        if c != s2[i]:
+            return s1[:i]
+    return s1
+
+
+def relpath(path, start=None):
+    """Return a relative version of a path."""
+    _check_str('relpath', path)
+    if not path:
+        raise ValueError('no path specified')
+    if start is None:
+        start = curdir
+    _check_str('relpath', start)
+    start_abs = abspath(normpath(start))
+    path_abs = abspath(normpath(path))
+    start_drive, _, start_rest = splitroot(start_abs)
+    path_drive, _, path_rest = splitroot(path_abs)
+    if normcase(start_drive) != normcase(path_drive):
+        raise ValueError('path is on mount %r, start on mount %r' % (path_drive, start_drive))
+    start_list = [x for x in start_rest.split(sep) if x]
+    path_list = [x for x in path_rest.split(sep) if x]
+    i = 0
+    for e1, e2 in zip(start_list, path_list):
+        if normcase(e1) != normcase(e2):
+            break
+        i += 1
+    rel_list = [pardir] * (len(start_list) - i) + path_list[i:]
+    if not rel_list:
+        return curdir
+    return join(*rel_list)
+
+
+# 时间戳三件（CPython genericpath：经 os.stat 取）
+def getmtime(filename):
+    "Return the last modification time of a file, reported by os.stat()."
+    return os.stat(filename).st_mtime
+
+
+def getatime(filename):
+    "Return the last access time of a file, reported by os.stat()."
+    return os.stat(filename).st_atime
+
+
+def getctime(filename):
+    "Return the metadata change time of a file, reported by os.stat()."
+    return os.stat(filename).st_ctime

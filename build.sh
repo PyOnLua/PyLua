@@ -123,7 +123,7 @@ fi
 "$CC_" $OPT -Ithird_party/miniz -c "$MZ_C" -o build/miniz.o
 
 # ---- libmpdec 2.5.1（C 库；vendored 剪枝集 → MANIFEST.sha256 锁定 → 编为 .a）----
-# decimal/__decimal 模块底座（CPython _decimal 同源；third_party/libmpdec/README.md）。
+# decimal/_decimal 模块底座（CPython _decimal 同源；third_party/libmpdec/README.md）。
 # CONFIG_64=64 位配置；ASM=x64 gcc 内联汇编乘法（非 x86_64 平台不带——configure 同口径）。
 # 库源不依赖 configure 的 config.h（平台配置=宏 + 已检入的生成头 mpdecimal.h）
 MPD=third_party/libmpdec

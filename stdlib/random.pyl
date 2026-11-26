@@ -1,0 +1,300 @@
+# random —— 伪随机数（CPython random.py 同形前端）
+# 双层构成（CPython 同型分层 + 性能例外）：
+#   - 原生内核 _random：seed/random/randint/randrange/choice/shuffle/uniform/sample/
+#     getrandbits——高频小函数留原生（脚本版每次多 1~2µs），本文件原样转出，开销与直用相同；
+#   - 本文件：CPython random.py 里纯脚本的那一层——Random 类、choices、triangular 与各分布函数。
+# 与 CPython 的差异：
+#   - 生成器是 xorshift64*（非梅森旋转），同一 seed 的序列与 CPython 不同（本实现内可复现）；
+#   - 随机状态是每线程一份的全局状态：多个 Random 实例共享状态（CPython 每实例独立）；
+#   - seed(str) 用 CPython version=1 的多项式哈希（version=2 要 sha512，本实现无 hashlib）；
+#   - getrandbits(k) 只收 k ∈ 1..63；randbytes 用 getrandbits(8) 逐字节拼。
+import math as _math
+import _random
+from _random import (seed, random, randint, randrange, choice, shuffle, uniform, sample,
+                     getrandbits)
+import bisect as _bisect
+
+NV_MAGICCONST = 4 * _math.exp(-0.5) / _math.sqrt(2.0)
+TWOPI = 2.0 * _math.pi
+LOG4 = _math.log(4.0)
+SG_MAGICCONST = 1.0 + _math.log(4.5)
+
+
+def _seed_to_int(a, version):
+    "把 CPython 认可的 seed 实参折成整数（str 走 version=1 多项式哈希）。"
+    if a is None:
+        return None
+    if isinstance(a, int):
+        return a
+    if isinstance(a, float):
+        return int(a * 4294967296.0) if _math.isfinite(a) else 0
+    if isinstance(a, str):
+        x = 0
+        for c in a:
+            x = (1000003 * x ^ ord(c)) & 0xFFFFFFFFFFFFFFFF
+        x ^= len(a)
+        return x
+    raise TypeError('The only supported seed types are: None, int, float, str.')
+
+
+class Random:
+    """Random(wahl=None) —— 注意：各实例共享每线程一份的生成器状态（见文件头）。"""
+
+    def __init__(self, x=None):
+        self.seed(x)
+        self.gauss_next = None
+
+    # ---- 内核转出（实例方法形）----
+    def seed(self, a=None, version=2):
+        "Initialize internal state from a seed."
+        v = _seed_to_int(a, version)
+        if v is None:
+            _random.seed()
+        else:
+            _random.seed(v)
+        self.gauss_next = None
+
+    def random(self):
+        "Get the next random number in the range 0.0 <= X < 1.0."
+        return _random.random()
+
+    def getrandbits(self, k):
+        "Get k random bits (1 <= k <= 63)."
+        return _random.getrandbits(k)
+
+    def randrange(self, start, stop=None, step=1):
+        "Return a randomly-selected element from range(start, stop, step)."
+        if stop is None:
+            return _random.randrange(start)
+        if step == 1:
+            return _random.randrange(start, stop)
+        return _random.randrange(start, stop, step)
+
+    def randint(self, a, b):
+        "Return random integer in range [a, b], including both end points."
+        return _random.randint(a, b)
+
+    def choice(self, seq):
+        "Return a random element from a non-empty sequence."
+        return _random.choice(seq)
+
+    def shuffle(self, x):
+        "Shuffle list x in place, and return None."
+        return _random.shuffle(x)
+
+    def sample(self, population, k):
+        "Return a k length list of unique elements chosen from the population."
+        return _random.sample(population, k)
+
+    def uniform(self, a, b):
+        "Get a random number in the range [a, b)."
+        return _random.uniform(a, b)
+
+    # ---- 以下为脚本层（CPython random.py 同算法）----
+    def randbytes(self, n):
+        "Generate n random bytes."
+        g = _random.getrandbits
+        return bytes([g(8) for _ in range(n)])
+
+    def choices(self, population, weights=None, cum_weights=None, k=1):
+        """Return a k sized list of population elements chosen with replacement.
+
+        If the relative weights or cumulative weights are not specified,
+        the selections are made with equal probability.
+        """
+        random = _random.random
+        n = len(population)
+        if cum_weights is None:
+            if weights is None:
+                floor = _math.floor
+                return [population[floor(random() * n)] for _ in range(k)]
+            cum_weights = list(weights)
+            for i in range(1, len(cum_weights)):
+                cum_weights[i] = cum_weights[i - 1] + cum_weights[i]
+        elif weights is not None:
+            raise TypeError('Cannot specify both weights and cumulative weights')
+        if len(cum_weights) != n:
+            raise ValueError('The number of weights does not match the population')
+        total = cum_weights[-1] + 0.0
+        if total <= 0.0:
+            raise ValueError('Total of weights must be greater than zero')
+        hi = n - 1
+        bisect = _bisect.bisect
+        return [population[bisect(cum_weights, random() * total, 0, hi)] for _ in range(k)]
+
+    def triangular(self, low=0.0, high=1.0, mode=None):
+        """Triangular distribution.
+
+        Continuous distribution bounded by given lower and upper limits,
+        and having a given mode value in-between.
+        """
+        u = _random.random()
+        try:
+            c = 0.5 if mode is None else (mode - low) / (high - low)
+        except ZeroDivisionError:
+            return low
+        if u > c:
+            u = 1.0 - u
+            c = 1.0 - c
+            low, high = (high, low)
+        return low + (high - low) * _math.sqrt(u * c)
+
+    def normalvariate(self, mu=0.0, sigma=1.0):
+        """Normal distribution.
+
+        mu is the mean, and sigma is the standard deviation.
+        """
+        random = _random.random
+        while True:
+            u1 = random()
+            u2 = 1.0 - random()
+            z = NV_MAGICCONST * (u1 - 0.5) / u2
+            zz = z * z / 4.0
+            if zz <= -_math.log(u2):
+                break
+        return mu + z * sigma
+
+    def gauss(self, mu=0.0, sigma=1.0):
+        """Gaussian distribution.
+
+        mu is the mean, and sigma is the standard deviation.  This is
+        slightly faster than the normalvariate() function.
+        """
+        random = _random.random
+        z = self.gauss_next
+        self.gauss_next = None
+        if z is None:
+            x2pi = random() * TWOPI
+            g2rad = _math.sqrt(-2.0 * _math.log(1.0 - random()))
+            z = _math.cos(x2pi) * g2rad
+            self.gauss_next = _math.sin(x2pi) * g2rad
+        return mu + z * sigma
+
+    def lognormvariate(self, mu, sigma):
+        """Log normal distribution.
+
+        mu can have any value, and sigma must be greater than zero."""
+        return _math.exp(self.normalvariate(mu, sigma))
+
+    def expovariate(self, lambd=1.0):
+        """Exponential distribution.
+
+        lambd is 1.0 divided by the desired mean.  It should be
+        nonzero.  (The parameter would be called "lambda", but that is
+        a reserved word in Python.)
+        """
+        return -_math.log(1.0 - _random.random()) / lambd
+
+    def vonmisesvariate(self, mu, kappa):
+        """Circular data distribution.
+
+        mu is the mean angle, expressed in radians between 0 and 2*pi, and
+        kappa is the concentration parameter, which must be greater than or
+        equal to zero.  If kappa is equal to zero, this distribution reduces
+        to a uniform random angle over the range 0 to 2*pi.
+        """
+        random = _random.random
+        if kappa <= 1e-06:
+            return TWOPI * random()
+        s = 0.5 / kappa
+        r = s + _math.sqrt(1.0 + s * s)
+        while True:
+            u1 = random()
+            z = _math.cos(_math.pi * u1)
+            d = z / (r + z)
+            u2 = random()
+            if u2 < 1.0 - d * d or u2 <= (1.0 - d) * _math.exp(d):
+                break
+        q = 1.0 / r
+        f = (q + z) / (1.0 + q * z)
+        u3 = random()
+        if u3 > 0.5:
+            theta = (mu + _math.acos(f)) % TWOPI
+        else:
+            theta = (mu - _math.acos(f)) % TWOPI
+        return theta
+
+    def gammavariate(self, alpha, beta):
+        """Gamma distribution.  alpha > 0.0 and beta > 0.0.
+
+        The probability distribution function is:
+                    x ** (alpha - 1) * math.exp(-x / beta)
+          pdf(x) =  --------------------------------------
+                      math.gamma(alpha) * beta ** alpha
+        """
+        if alpha <= 0.0 or beta <= 0.0:
+            raise ValueError('gammavariate: alpha and beta must be > 0.0')
+        random = _random.random
+        if alpha > 1.0:
+            ainv = _math.sqrt(2.0 * alpha - 1.0)
+            bbb = alpha - LOG4
+            ccc = alpha + ainv
+            while True:
+                u1 = random()
+                if not 1e-07 < u1 < 0.9999999:
+                    continue
+                u2 = 1.0 - random()
+                v = _math.log(u1 / (1.0 - u1)) / ainv
+                x = alpha * _math.exp(v)
+                z = u1 * u1 * u2
+                r = bbb + ccc * v - x
+                if r + SG_MAGICCONST - 4.5 * z >= 0.0 or r >= _math.log(z):
+                    return x * beta
+        if alpha == 1.0:
+            return -_math.log(1.0 - random()) * beta
+        while True:
+            u = random()
+            b = (_math.e + alpha) / _math.e
+            p = b * u
+            if p <= 1.0:
+                x = p ** (1.0 / alpha)
+            else:
+                x = -_math.log((b - p) / alpha)
+            u1 = random()
+            if p > 1.0:
+                if u1 <= x ** (alpha - 1.0):
+                    break
+            elif u1 <= _math.exp(-x):
+                break
+        return x * beta
+
+    def betavariate(self, alpha, beta):
+        """Beta distribution.
+
+        Conditions on the parameters are alpha > 0 and beta > 0.
+        Returned values range between 0 and 1.
+        """
+        y = self.gammavariate(alpha, 1.0)
+        if y:
+            return y / (y + self.gammavariate(beta, 1.0))
+        return 0.0
+
+    def paretovariate(self, alpha):
+        """Pareto distribution.  alpha is the shape parameter."""
+        u = 1.0 - _random.random()
+        return u ** (-1.0 / alpha)
+
+    def weibullvariate(self, alpha, beta):
+        """Weibull distribution.
+
+        alpha is the scale parameter and beta is the shape parameter.
+        """
+        u = 1.0 - _random.random()
+        return alpha * (-_math.log(u)) ** (1.0 / beta)
+
+
+# ---- 模块级便捷函数（CPython：隐藏实例 _inst 的方法；这里绑到同一全局生成器）----
+_inst = Random()
+seed = _inst.seed  # 模块级 seed 接受 str/float（内核只收 int）
+randbytes = _inst.randbytes
+choices = _inst.choices
+triangular = _inst.triangular
+normalvariate = _inst.normalvariate
+gauss = _inst.gauss
+lognormvariate = _inst.lognormvariate
+expovariate = _inst.expovariate
+vonmisesvariate = _inst.vonmisesvariate
+gammavariate = _inst.gammavariate
+betavariate = _inst.betavariate
+paretovariate = _inst.paretovariate
+weibullvariate = _inst.weibullvariate
