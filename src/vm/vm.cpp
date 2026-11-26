@@ -671,7 +671,10 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
     switch (v_ptr(a)->tt) {
       case T_STR: {
         Str* x = (Str*)v_ptr(a), * y = (Str*)v_ptr(b);
-        uint32_t total = x->len + y->len;
+        uint64_t total64 = (uint64_t)x->len + y->len;
+        if (total64 > 0x7FFFFFFFu)
+          pyl_error(vm, EXC_MEMORY, "string too large");
+        uint32_t total = (uint32_t)total64;
         if (total <= 96) {  // 小拼接：栈缓冲免分配（热点路径）
           char buf[96];
           memcpy(buf, x->data, x->len);
@@ -712,6 +715,8 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
       return v_ptrv(pyl_bytes_concat(vm, v_bl_data(a), v_bl_len(a),
                                      v_bl_data(b), v_bl_len(b)));
     uint32_t an = v_bl_len(a), bn = v_bl_len(b);
+    if ((uint64_t)an + bn > 0x7FFFFFFFu)
+      pyl_error(vm, EXC_MEMORY, "bytearray too large");
     ByteArray* out = pyl_new_bytearray(vm, v_bl_data(a), an);
     bytearray_reserve(vm, out, an + bn);
     if (bn) memcpy(out->data + an, v_bl_data(b), bn);
