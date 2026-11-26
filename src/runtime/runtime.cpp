@@ -577,6 +577,7 @@ static Value n_abs(VM& vm, uint32_t args_base, int nargs, Dict*) {
     Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__abs__"));
     if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
       Value self = ARG(0);
+      // NotImplemented 原样返回（CPython 3.12 一元运算无对侧回落、也不报错；3.14 起才 TypeError）
       return pyl_call(vm, f, &self, 1);
     }
   }
@@ -645,26 +646,176 @@ static Value n_divmod(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(pyl_new_tuple(vm, r, 2));
 }
 
-static Value n_round(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  NARGC(nargs, 1);
-  if (v_is_decimal(ARG(0))) {  // v0.15：__round__ 语义（HALF_EVEN；n 位 quantize）
-    int64_t nd = 0;
-    bool has_nd = nargs >= 2 && v_as_int64(vm, ARG(1), &nd);
-    return dec_round_builtin(vm, ARG(0), nd, has_nd);
+static const double ROUND_P10[23] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+                                     1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+
+// 无符号十进制整数串原地舍入到 10^m 的倍数（舍入到偶）：截断位与其后各位同"恰半"比——过半进位、
+// 恰半看前位奇偶。调用电：float 慢域（|x| ≥ 2^53 的整数值）与 bigint 的负 ndigits
+static void round_dec_intstr(std::string& b, int64_t m) {
+  int64_t n = (int64_t)b.size();
+  if (m >= n) { b.assign("0"); return; }
+  size_t cut = (size_t)(n - m);
+  int c = b[cut] > '5' ? 1 : (b[cut] < '5' ? -1 : 0);
+  for (size_t i = cut + 1; c == 0 && i < b.size(); i++)
+    if (b[i] != '0') c = 1;
+  b.resize(cut);
+  if (c > 0 || (c == 0 && ((b[cut - 1] - '0') & 1))) {  // 进位
+    size_t i = cut;
+    while (i > 0 && b[i - 1] == '9') { b[i - 1] = '0'; i--; }
+    if (i > 0) b[i - 1]++;
+    else b.insert(b.begin(), '1');
   }
-  if (v_is_double(ARG(0))) {
-    double d = v_dbl(ARG(0));
-    if (nargs >= 2) {
-      int64_t nd;
-      if (v_as_int64(vm, ARG(1), &nd)) {
-        double m = pow(10.0, (double)nd);
-        return v_dblv((d >= 0 ? floor(d * m + 0.5) : ceil(d * m - 0.5)) / m);
+  b.append((size_t)m, '0');
+}
+
+// float 按十进制位舍入到偶（2026-11-26；x 有限非零，nd = 保留的小数位，可为负）。
+// 快域用 x 的精确值做整数运算：x = M·2^(t-53)（M 为 53 位尾数整数），x·10^nd = M·5^nd·2^(t-53+nd)、
+// nd < 0 时 x/10^|nd| = M·2^(t-53-|nd|)/5^|nd|——商与余数判半偶；商 < 2^53 且 |nd| ≤ 22 时操作数均
+// 精确可表，一次 IEEE 除/乘即正确舍入（不经"先乘 10^n 再取整"的二次舍入：0.125·100 在 double 里
+// 恰是 12.5、2.675·100 却是 267.49999999999997——两种都得对）。
+// 慢域（商 ≥ 2^53 或 |nd| > 22）：nd ≥ 0 走 printf 正确舍入的十进制展开 + strtod（repr 最短往返
+// 所依赖的同一对）；nd < 0 时 |x| 必为整数值，按精确十进制整数串逐位舍入再 strtod
+static double round_float(double x, int nd) {
+  double a = fabs(x);
+  int t;
+  double f = frexp(a, &t);  // a = f·2^t，f ∈ [0.5, 1)
+  if (nd >= 0) {
+    if (nd <= 22 && (double)t + nd * 3.321928094887362 < 54.0) {  // a·10^nd < 2^54
+      unsigned __int128 M = (unsigned __int128)(f * 9007199254740992.0);
+      unsigned __int128 p5 = 1;
+      for (int i = 0; i < nd; i++) p5 *= 5;
+      unsigned __int128 N = M * p5;  // < 2^105
+      unsigned __int128 q;
+      int sh = t - 53 + nd;
+      if (sh >= 0) {
+        q = N << sh;  // = a·10^nd < 2^54：整数值，无舍入、无溢出
+      } else {
+        int k = -sh;
+        if (k > 105) {
+          q = 0;  // N/2^k < 1/2（N < 2^105）：不足半
+        } else {
+          q = N >> k;
+          unsigned __int128 r = N & (((unsigned __int128)1 << k) - 1);
+          unsigned __int128 half = (unsigned __int128)1 << (k - 1);
+          if (r > half || (r == half && (q & 1))) q++;
+        }
+      }
+      if (q < (unsigned __int128)9007199254740992.0) return copysign((double)q / ROUND_P10[nd], x);
+    }
+    if (nd > 1074) return x;  // double 的精确十进制展开至多 1074 位小数
+    char buf[1408];           // 309 整数位 + 小数点 + 1074 + 余量
+    snprintf(buf, sizeof buf, "%.*f", nd, a);
+    return copysign(strtod(buf, nullptr), x);
+  }
+  int m = -nd;
+  if (m > 308) return copysign(0.0, x);
+  if (m <= 22 && (double)t - m * 3.321928094887362 < 54.0) {  // a/10^m < 2^54
+    unsigned __int128 M = (unsigned __int128)(f * 9007199254740992.0);
+    unsigned __int128 p5 = 1;
+    for (int i = 0; i < m; i++) p5 *= 5;
+    unsigned __int128 N, D, q;
+    int sh = t - 53 - m;  // a/10^m = M·2^sh/5^m
+    if (sh >= 0) {
+      N = M << sh;  // sh < 74：无溢出
+      D = p5;
+    } else {
+      N = M;
+      int k = -sh;
+      if (k > 75) {
+        N = 0; D = 1;  // 分母 ≥ 5^m·2^75 > 2·M：商 0、余不足半
+      } else {
+        D = p5 << k;  // < 2^52·2^75
       }
     }
-    return v_dblv(d >= 0 ? floor(d + 0.5) : ceil(d - 0.5));  // Python 银行家舍入的简化版
+    q = N / D;
+    unsigned __int128 r = N % D;
+    if (2 * r > D || (2 * r == D && (q & 1))) q++;
+    if (q < (unsigned __int128)9007199254740992.0) return copysign((double)q * ROUND_P10[m], x);
+  } else if (a < 9007199254740992.0 && m > 22) {
+    return copysign(0.0, x);  // 2^53/10^23 < 1e-14
+  }
+  // 慢域（到这里的 |x| ≥ 2^53：整数值——"%.0f" 展开精确）
+  char buf[384];
+  snprintf(buf, sizeof buf, "%.0f", a);
+  std::string digits(buf);
+  round_dec_intstr(digits, m);
+  return copysign(strtod(digits.c_str(), nullptr), x);
+}
+
+// round(number[, ndigits])（2026-11-26 对齐 CPython；原为"×10^n 加 0.5 取整"的简化版——
+// round(2.5) 得 3.0 而非 int 2、round(0.125, 2) 得 0.13、round(1450, -2) 得 1500、round(10**20)
+// 报 TypeError、ndigits 只收位置参）：
+//   无 ndigits → 整数（float 舍入到偶；|x| ≥ 2^63 经十进制串转 bigint）
+//   有 ndigits → 与 number 同型（float 仍 float、int/bigint 仍整数），按 10^-ndigits 位舍入到偶
+// 实例先走 __round__ 钩子；Decimal 走 decimal 内核（v0.15 语义不变）
+static Value n_round(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  NARGC(nargs, 1);
+  Value x = ARG(0);
+  Value ndv = VAL_NONE;
+  if (nargs >= 2) ndv = ARG(1);
+  else if (kw) dict_get_str(vm, kw, pyl_str_c(vm, "ndigits"), &ndv);
+  if (v_is_decimal(x)) {  // v0.15：__round__ 语义（HALF_EVEN；n 位 quantize）
+    int64_t dnd = 0;
+    bool dhas = ndv != VAL_NONE && v_as_int64(vm, ndv, &dnd);
+    return dec_round_builtin(vm, x, dnd, dhas);
+  }
+  int64_t nd = 0;
+  if (ndv != VAL_NONE && !v_as_int64(vm, ndv, &nd))
+    pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer", pyl_type_name(vm, ndv));
+  bool has_nd = ndv != VAL_NONE;
+  if (v_is_ptr(x) && v_ptr(x)->tt == T_INSTANCE) {  // __round__ 钩子（CPython 首选分派）
+    Value f = type_find_attr(vm, ((Instance*)v_ptr(x))->type, pyl_str_c(vm, "__round__"));
+    if (f != VAL_UNDEF) {
+      Value args[2] = {x, ndv};
+      return pyl_call(vm, f, args, has_nd ? 2 : 1);
+    }
+  }
+  if (v_is_double(x)) {
+    double d = v_dbl(x);
+    if (!has_nd) {
+      if (d != d) pyl_error(vm, EXC_VALUE, "cannot convert float NaN to integer");
+      double a = fabs(d);
+      if (a == HUGE_VAL) pyl_error(vm, EXC_OVERFLOW, "cannot convert float infinity to integer");
+      if (a < 0.5) return pyl_int(vm, 0);  // 含 -0.5 < x < 0：得 int 0（CPython 同）
+      if (a >= 9007199254740992.0) {       // 2^53 起：无小数部分，按整数原值返回
+        if (a < 9223372036854775808.0) return pyl_int(vm, (int64_t)d);
+        char buf[32];
+        snprintf(buf, sizeof buf, "%.0f", d);  // 整数值：展开精确
+        bool ok = false;
+        return bi_canonical(vm, bi_from_dec(vm, buf, (uint32_t)strlen(buf), &ok));
+      }
+      double fl = floor(a);
+      double frac = a - fl;  // 精确（Sterbenz）
+      int64_t q = (int64_t)fl;
+      if (frac > 0.5 || (frac == 0.5 && (q & 1))) q++;
+      return pyl_int(vm, d < 0 ? -q : q);
+    }
+    int ndi = nd > 100000 ? 100000 : (nd < -100000 ? -100000 : (int)nd);  // 钳位后转 int（防溢出）
+    return v_dblv(round_float(d, ndi));
+  }
+  if (v_is_bigint(x)) {
+    if (!has_nd || nd >= 0) return x;
+    // 舍入到 10^|nd| 的倍数：十进制串逐位舍入到偶，再按 int(串) 重建（canonical 回 i64）
+    Str* s = bi_to_str(vm, (BigInt*)v_ptr(x));
+    uint32_t off = (s->len && s->data[0] == '-') ? 1u : 0u;
+    std::string digits(s->data + off, s->len - off);
+    round_dec_intstr(digits, nd < -1000000000 ? 1000000000 : -nd);
+    if (digits == "0") return pyl_int(vm, 0);
+    if (off) digits.insert(digits.begin(), '-');
+    bool ok = false;
+    return bi_canonical(vm, bi_from_dec(vm, digits.c_str(), (uint32_t)digits.size(), &ok));
   }
   int64_t i;
-  if (v_as_int64(vm, ARG(0), &i)) return pyl_int(vm, i);
+  if (v_as_int64(vm, x, &i)) {
+    if (!has_nd || nd >= 0) return pyl_int(vm, i);
+    if (nd <= -19) return pyl_int(vm, 0);  // |i| < 2^63 < 10^19
+    int64_t p = 1;
+    for (int k = 0; k < -nd; k++) p *= 10;
+    uint64_t a = i < 0 ? -(uint64_t)i : (uint64_t)i;
+    uint64_t q = a / (uint64_t)p, r = a % (uint64_t)p;
+    if (2 * r > (uint64_t)p || (2 * r == (uint64_t)p && (q & 1))) q++;
+    return pyl_int(vm, i < 0 ? -(int64_t)q * p : (int64_t)q * p);
+  }
   pyl_error(vm, EXC_TYPE, "round() argument must be a number");
 }
 
@@ -1366,56 +1517,78 @@ static Value n_enumerate(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return v_ptrv(out);
 }
-static Value n_min(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  if (nargs == 0) pyl_error(vm, EXC_TYPE, "min expected at least 1 argument");
+// min/max 共体（2026-11-26）：补 key=（按键比较、返回原值）与 default=（仅单可迭代形参——
+// 空序列返回之；多参形参给了报 TypeError）。原先两参被静默丢弃（min(xs, key=f) 退化成原值比较）。
+// 跨轮值一律 slot + set（KeepRelease 规则②）；本轮产出（v / kv）由保活表保到轮末
+static Value minmax_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, bool is_max) {
+  const char* fname = is_max ? "max" : "min";
+  if (nargs == 0) pyl_error(vm, EXC_TYPE, "%s expected at least 1 argument", fname);
+  Value keyf = VAL_NONE;
+  Value defv = VAL_NONE;
+  bool has_def = false;
+  if (kw) {
+    Value v;
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "key"), &v)) keyf = v;
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "default"), &v)) { defv = v; has_def = true; }
+  }
+  bool has_key = keyf != VAL_NONE;
+  RootScope scope(vm);
+  scope.keep(keyf);
+  RootScope::Slot pin_best = scope.slot(VAL_NONE);  // 当前最优槽：换值不换槽
+  RootScope::Slot pin_kbest = scope.slot(VAL_NONE); // 最优的键（无 key 时即 best）
+  RootScope::Slot pin_v = scope.slot(VAL_NONE);     // 当前元素槽：跨 pyl_cmp / key 调用重入保活
+  RootScope::Slot pin_kv = scope.slot(VAL_NONE);    // 当前元素的键（key 调用的产物）
+  Value best, v, kv;
   if (nargs == 1) {  // 单可迭代参数
-    Value best = VAL_NONE, v;
-    RootScope scope(vm);
     Value it = pyl_getiter(vm, ARG(0));
     scope.keep(it);
-    RootScope::Slot pin_best = scope.slot(VAL_NONE);  // 当前最优槽：换值不换槽
-    RootScope::Slot pin_v = scope.slot(VAL_NONE);     // 当前元素槽：跨 pyl_cmp 重入保活
-    if (!pyl_iternext(vm, it, &best)) pyl_error(vm, EXC_VALUE, "min() arg is an empty sequence");
+    if (!pyl_iternext(vm, it, &best)) {
+      if (has_def) return defv;
+      pyl_error(vm, EXC_VALUE, "%s() arg is an empty sequence", fname);
+    }
     scope.set(pin_best, best);
+    scope.set(pin_kbest, has_key ? pyl_call(vm, keyf, &best, 1) : best);
     while (true) {
-      KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前（best/v 在槽里，不受释放影响）
+      KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前（best / 键在槽里，不受释放影响）
       if (!pyl_iternext(vm, it, &v)) break;
       scope.set(pin_v, v);
+      kv = has_key ? pyl_call(vm, keyf, &v, 1) : v;
+      scope.set(pin_kv, kv);
       // 严格比较（2026-11-26，中低危清单）：pyl_cmp 对 NaN 返回 2（无序）——原先按 < 0 / > 0 判，
-      // 2 被当成"更大"：max(1.0, nan) 得 nan。无序不参与比较（CPython 同）
-      if (pyl_cmp(vm, v, best) == -1) { best = v; scope.set(pin_best, best); }
+      // 2 被当成更大：max(1.0, nan) 得 nan。无序不参与比较（CPython 同）
+      int c = pyl_cmp(vm, kv, scope.get(pin_kbest));
+      if (is_max ? c == 1 : c == -1) {
+        scope.set(pin_best, v);
+        scope.set(pin_kbest, kv);
+      }
     }
-    return best;
+    return scope.get(pin_best);
   }
-  Value best = ARG(0);
-  for (int i = 1; i < nargs; i++)  // nokeep: 每轮只产出布尔（pyl_cmp），本轮不入表
-    if (pyl_cmp(vm, ARG(i), best) == -1) best = ARG(i);
-  return best;
-}
-static Value n_max(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  if (nargs == 0) pyl_error(vm, EXC_TYPE, "max expected at least 1 argument");
-  if (nargs == 1) {
-    Value best = VAL_NONE, v;
-    RootScope scope(vm);
-    Value it = pyl_getiter(vm, ARG(0));
-    scope.keep(it);
-    RootScope::Slot pin_best = scope.slot(VAL_NONE);  // 当前最优槽：换值不换槽
-    RootScope::Slot pin_v = scope.slot(VAL_NONE);     // 当前元素槽：跨 pyl_cmp 重入保活
-    if (!pyl_iternext(vm, it, &best)) pyl_error(vm, EXC_VALUE, "max() arg is an empty sequence");
-    scope.set(pin_best, best);
-    while (true) {
-      KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前（best/v 在槽里，不受释放影响）
-      if (!pyl_iternext(vm, it, &v)) break;
-      scope.set(pin_v, v);
-      if (pyl_cmp(vm, v, best) == 1) { best = v; scope.set(pin_best, best); }  // 同 n_min：无序不换
+  if (has_def)
+    pyl_error(vm, EXC_TYPE, "Cannot specify a default for %s() with multiple positional arguments", fname);
+  best = ARG(0);
+  scope.set(pin_best, best);
+  scope.set(pin_kbest, has_key ? pyl_call(vm, keyf, &best, 1) : best);
+  for (int i = 1; i < nargs; i++) {
+    v = ARG(i);
+    scope.set(pin_v, v);
+    kv = has_key ? pyl_call(vm, keyf, &v, 1) : v;
+    scope.set(pin_kv, kv);
+    int c = pyl_cmp(vm, kv, scope.get(pin_kbest));  // nokeep: 每轮只产出比较结果，跨轮值在槽里
+    if (is_max ? c == 1 : c == -1) {
+      scope.set(pin_best, v);
+      scope.set(pin_kbest, kv);
     }
-    return best;
   }
-  Value best = ARG(0);
-  for (int i = 1; i < nargs; i++)  // nokeep: 每轮只产出布尔（pyl_cmp），本轮不入表
-    if (pyl_cmp(vm, ARG(i), best) == 1) best = ARG(i);
-  return best;
+  return scope.get(pin_best);
 }
+static Value n_min(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  return minmax_impl(vm, args_base, nargs, kw, false);
+}
+static Value n_max(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  return minmax_impl(vm, args_base, nargs, kw, true);
+}
+
 static Value n_sum(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
   Value acc = nargs >= 2 ? ARG(1) : pyl_int(vm, 0);
@@ -1951,7 +2124,17 @@ static Native* reg_native(VM& vm, const char* name, NativeFn fn) {  // notneedpi
   return n;  // n 已由 builtins 生根
 }
 
+// object.__init__ 空实现（2026-11-26）：super().__init__() 在 MRO 中无人定义 __init__ 时的落点
+//（CPython object.__init__）。以 __object_init__ 之名登记 builtins（即根），由 object.cpp
+// super_getattr 按需绑定——不入 object 字典：类调用路径按 type_find_attr 取 __init__，入字典
+// 会让每个无 __init__ 类的实例化多一次空调用
+static Value n_object_init(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)args_base; (void)nargs;
+  return VAL_NONE;
+}
+
 void rt_register_core(VM& vm) {  // notneedpin
+  reg_native(vm, "__object_init__", n_object_init);
   reg_native(vm, "print", n_print);
   reg_native(vm, "len", n_len);
   // type 暴露为类对象（2026-11-23）：原 reg_native 覆盖致 print(type) 报内建函数、
@@ -2062,6 +2245,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->tb.init();
   vm->tb.nofail = 1;     // Traceback 缓冲不抛错扩容（2026-11-24：异常展开期不得再抛）
   vm->mem_err = VAL_NONE;  // 预置 MemoryError 单例：prelude 异常类就绪后由 rt_run_prelude 建
+  vm->not_impl = VAL_NONE;  // NotImplemented 单例同上（prelude 就绪后由 rt_run_prelude 取回）
   vm->oom_size = 0;
   vm->gc.freeze = 0;
   {

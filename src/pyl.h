@@ -609,6 +609,11 @@ struct VM {
   // 禁 GC 守卫的登记栈（2026-11-25，GcPause）：pauses[0, pause_n)，栈顶是最近进入的守卫。按需分配
   //（第一次 GcPause 才分配），走 vm.alloc_fn（vm_destroy 释放）。放 VM 尾部，理由同上
   GcPauseRec* pauses; uint32_t pause_n, pause_cap;
+  // NotImplemented 单例（2026-11-26）：prelude 脚本实例（类 NotImplementedType），rt_run_prelude
+  // 自 builtins 取回、gc_mark_roots 挂根。用户 dunder 返回它 = 本侧未实现——二元/比较协议
+  // 据此回落对侧反射（CPython 同型；判定见 v_is_notimpl）。未跑 prelude 时为 NONE。
+  // 放 VM 尾部，理由同上
+  Value not_impl;
 };
 
 // ============================================================
@@ -616,6 +621,8 @@ struct VM {
 // ============================================================
 VM*   vm_create(void* (*alloc_fn)(void*, void*, size_t, size_t) = nullptr, void* alloc_ud = nullptr);
 void  vm_destroy(VM* vm);
+// NotImplemented 判定（2026-11-26）：dunder 返回值是否为 NotImplemented 单例（prelude 未跑恒假）
+inline bool v_is_notimpl(VM& vm, Value v) { return v_is_ptr(vm.not_impl) && v == vm.not_impl; }  // notneedpin
 void  vm_bootstrap(VM& vm);                    // 方法表 + 标准库 + prelude（runtime.cpp）
 void* gc_alloc(VM& vm, TypeTag tt, size_t size);        // 创建即入保活表（内存管理 §5.7）
 void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size);    // 不入表：产物立即写回栈 / 容器，其间没有 GC 点

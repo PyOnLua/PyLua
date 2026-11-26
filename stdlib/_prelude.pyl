@@ -77,6 +77,100 @@ class CancelledError(BaseException):
     pass
 class TimeoutError(OSError):
     pass
+# ---- CPython 3.12 异常树补全（2026-11-26）----
+# 此前缺的类一律未定义：`except KeyboardInterrupt` / `except NotImplementedError` / `except
+# FileNotFoundError` 排在任何其它异常前面时，except 子句求值即 NameError（真异常被吞成名字错）。
+# 本块只补类与继承关系（raise/except 匹配、issubclass 即刻生效）。未接线部分：
+#   · native 抛点仍抛基类——OSError 族无 errno/strerror/filename、栈溢出仍是 RuntimeError
+#   · SystemExit / KeyboardInterrupt 仅有类名：sys.exit 仍硬退出、Ctrl+C 仍由进程默认处置
+class SystemExit(BaseException):
+    pass
+class KeyboardInterrupt(BaseException):
+    pass
+class EOFError(Exception):
+    pass
+class ReferenceError(Exception):
+    pass
+class BufferError(Exception):
+    pass
+class SystemError(Exception):
+    pass
+class NotImplementedError(RuntimeError):
+    pass
+class RecursionError(RuntimeError):
+    pass
+class UnboundLocalError(NameError):
+    pass
+class ModuleNotFoundError(ImportError):
+    pass
+class IndentationError(SyntaxError):
+    pass
+class TabError(IndentationError):
+    pass
+class FloatingPointError(ArithmeticError):
+    pass
+class UnicodeTranslateError(UnicodeError):
+    pass
+class BlockingIOError(OSError):
+    pass
+class ChildProcessError(OSError):
+    pass
+class FileExistsError(OSError):
+    pass
+class FileNotFoundError(OSError):
+    pass
+class InterruptedError(OSError):
+    pass
+class IsADirectoryError(OSError):
+    pass
+class NotADirectoryError(OSError):
+    pass
+class PermissionError(OSError):
+    pass
+class ProcessLookupError(OSError):
+    pass
+class ConnectionError(OSError):
+    pass
+class BrokenPipeError(ConnectionError):
+    pass
+class ConnectionAbortedError(ConnectionError):
+    pass
+class ConnectionRefusedError(ConnectionError):
+    pass
+class ConnectionResetError(ConnectionError):
+    pass
+class Warning(Exception):
+    pass
+class UserWarning(Warning):
+    pass
+class DeprecationWarning(Warning):
+    pass
+class PendingDeprecationWarning(Warning):
+    pass
+class SyntaxWarning(Warning):
+    pass
+class RuntimeWarning(Warning):
+    pass
+class FutureWarning(Warning):
+    pass
+class ImportWarning(Warning):
+    pass
+class UnicodeWarning(Warning):
+    pass
+class BytesWarning(Warning):
+    pass
+class ResourceWarning(Warning):
+    pass
+class EncodingWarning(Warning):
+    pass
+# 异常组（PEP 654 的类；except* 语法未实现——常规 except 捕获）
+class BaseExceptionGroup(BaseException):
+    def __init__(self, message, exceptions):
+        BaseException.__init__(self, message, exceptions)
+        self.message = message
+        self.exceptions = list(exceptions)
+class ExceptionGroup(Exception, BaseExceptionGroup):
+    pass
 def __yf_wrap(it):
     for _item in it:
         yield _item
@@ -244,3 +338,12 @@ async def anext(it, default=_ANEXT_DEFAULT):
         if default is not _ANEXT_DEFAULT:
             return default
         raise
+
+# NotImplemented 单例（2026-11-26）：二元/比较 dunder 返回它 = 本侧未实现——VM（v_is_notimpl；
+# rt_run_prelude 把本实例取回 vm.not_impl）据此回落对侧反射/恒等比较（CPython 同型）。
+# bool 为真（实例缺省），repr 为 NotImplemented
+class NotImplementedType:
+    def __repr__(self):
+        return 'NotImplemented'
+NotImplemented = NotImplementedType()
+del NotImplementedType

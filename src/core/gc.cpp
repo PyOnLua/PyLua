@@ -619,6 +619,8 @@ static void gc_mark_roots(VM& vm, bool minor) {
   gc_mark_value(vm, vm.err);
   // 预置 MemoryError 单例（2026-11-24）：分配失败零分配直抛的异常对象——常驻根
   if (v_is_ptr(vm.mem_err)) gc_mark_value(vm, vm.mem_err);
+  // NotImplemented 单例（2026-11-26）：prelude 脚本实例，协议判定每每解引用——常驻根
+  if (v_is_ptr(vm.not_impl)) gc_mark_value(vm, vm.not_impl);
   // weak_pending/finals 队根挂（审核轮存量洞修复）：gc_clear_weakrefs 在 sweep 前
   // 排队 (cb, referent)——队列此前非根，同轮 sweep 可释放回调闭包（其唯一引用者
   // WeakRef 已清空 callback 字段），下轮 drain 即执行悬垂闭包（stress+poison 下

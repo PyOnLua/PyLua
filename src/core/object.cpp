@@ -884,9 +884,10 @@ bool pyl_ne(VM& vm, Value a, Value b) {
       Value f = type_find_attr(vm, ((Instance*)v_ptr(lhs))->type, pyl_str_c(vm, "__ne__"));
       if (f != VAL_UNDEF) {
         Value args[2] = {lhs, pair[i][1]};
-        // 传不钉（2026-11-25）：双操作数只作为实参传出，调用后不再解引用——无需 pin
-        bool r = v_truthy_raw(pyl_call(vm, f, args, 2));
-        return r;
+        // a/b 跨这次调用后仍供对侧/回落比较使用：由调用方栈或保活表保活（本函数无释放点）
+        Value r = pyl_call(vm, f, args, 2);
+        // NotImplemented（2026-11-26）：本侧未实现——试对侧 __ne__，再回落 !__eq__（CPython 同）
+        if (!v_is_notimpl(vm, r)) return v_truthy_raw(r);
       }
     }
   }
@@ -940,7 +941,9 @@ bool pyl_eq(VM& vm, Value a, Value b) {
           Value args[2] = {lhs, rhs};
           // 传不钉（2026-11-25）：双侧操作数只作为实参传出（入口压栈成根），调用后
           // 不再解引用——无需 pin；rhs 为调用方 fresh 容器时同样成立
-          return v_truthy_raw(pyl_call(vm, f, args, 2));
+          Value r = pyl_call(vm, f, args, 2);
+          // NotImplemented（2026-11-26）：本侧未实现——视同假，交反射/恒等兜底
+          return !v_is_notimpl(vm, r) && v_truthy_raw(r);
         }
       }
       return false;
@@ -959,7 +962,8 @@ bool pyl_eq(VM& vm, Value a, Value b) {
         Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__eq__"));
         if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
           Value args[2] = {lhs, rhs};
-          return v_truthy_raw(pyl_call(vm, f, args, 2));  // 传不钉：同 try_eq
+          Value r = pyl_call(vm, f, args, 2);  // 传不钉：同 try_eq
+          return !v_is_notimpl(vm, r) && v_truthy_raw(r);  // NotImplemented：同 try_eq
         }
       }
       return false;
@@ -1052,7 +1056,8 @@ bool pyl_eq(VM& vm, Value a, Value b) {
         Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__eq__"));
         if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
           Value args[2] = {lhs, rhs};
-          return v_truthy_raw(pyl_call(vm, f, args, 2));
+          Value r = pyl_call(vm, f, args, 2);
+          return !v_is_notimpl(vm, r) && v_truthy_raw(r);  // NotImplemented：视同假
         }
         return false;
       };
@@ -1207,7 +1212,7 @@ int pyl_cmp(VM& vm, Value a, Value b) {
           if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
             Value args[2] = {self, other};
             *rv = pyl_call(vm, f, args, 2);
-            return true;
+            return !v_is_notimpl(vm, *rv);  // NotImplemented（2026-11-26）：本侧未实现，视同无此钩子
           }
           return false;
         };
@@ -1457,6 +1462,20 @@ static Value super_getattr(VM& vm, Super* sp, Str* name) {
         }
       }
       break;
+    }
+  }
+  // object.__init__ 空实现落点（2026-11-26）：MRO 中 cls 之后无人定义 __init__ 时，
+  // super().__init__() 取 builtins 的 __object_init__（rt_register_core 登记的空 native）绑定 self。
+  // 不把 __init__ 放进 object 字典——类调用路径按 type_find_attr 取 __init__，那样每个无
+  // __init__ 的类实例化都会多一次空调用。__new__ 不在此列：本 VM 不支持 __new__，给它一个
+  // 返回 None 的替身比 AttributeError 更糟
+  if (str_eq(name, pyl_str_c(vm, "__init__"))) {
+    Value f;
+    if (dict_get_str(vm, vm.builtins, pyl_str_c(vm, "__object_init__"), &f)) {
+      Bound* b = (Bound*)gc_alloc(vm, T_BOUND, sizeof(Bound));
+      b->self = sp->obj;
+      b->func = f;
+      return v_ptrv(b);
     }
   }
   pyl_error(vm, EXC_ATTRIBUTE, "super() has no attribute '%s'", name->data);
@@ -2707,7 +2726,8 @@ bool pyl_contains(VM& vm, Value item, Value container) {
         if (f != VAL_UNDEF) {
           Value args[2] = {container, item};
           // 传不钉（2026-11-25）：双侧操作数只作为实参传出，调用后不再解引用——无需 pin
-          return v_truthy_raw(pyl_call(vm, f, args, 2));
+          Value r = pyl_call(vm, f, args, 2);
+          if (!v_is_notimpl(vm, r)) return v_truthy_raw(r);  // NotImplemented：回落迭代（CPython 同）
         }
         break;  // 回退到迭代
       }
