@@ -1,0 +1,22 @@
+# % 格式的宽度 / 精度上限（16 Mi = 16777216）。CPython 的上限是 sys.maxsize——"[%2147483648d]" % 1
+# 真的产出 2GB 字符串；这里字符串长度是 uint32，超限报 ValueError，不让 CRT 按宽度开栈、爆栈。
+# 期望手工核验冻结（修复前："[%2000000000d]" % 1 栈溢出崩溃 0xC00000FD；"[%2147483648d]" % 1 得 "[1]"；
+# "[%-2147483648d]" % 1 得 "[1]"；"[%.4294967296f]" % 1.5 得 "[2]"）
+import sys
+for f in ("[%2147483648d]", "[%2000000000d]", "[%4294967296d]", "[%-2147483648d]", "[%99999999999999999999d]",
+          "[%16777217d]", "[%016777217x]", "[%16777217s]"):
+    try:
+        s = f % 1
+        print("no error", len(s))
+    except ValueError as e:
+        print("ValueError", "too large" in str(e))
+for f in ("[%.4294967296f]", "[%.16777217f]", "[%.99999999999d]"):
+    try:
+        s = f % 1.5
+        print("no error", len(s))
+    except ValueError as e:
+        print("ValueError", "too large" in str(e))
+# 上限之内正常产出
+s = "[%16777216d]" % 7
+print(len(s), s[:3] == "[  ", s[-3:] == " 7]")
+print(len("%.2000000f" % 1.5), ("%.2000000f" % 1.5).startswith("1.5"))

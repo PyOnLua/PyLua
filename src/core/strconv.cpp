@@ -167,12 +167,16 @@ Str* format_value(VM& vm, Value v, Str* spec) {
   Str* body = nullptr;
   int64_t iv = 0;
   bool is_int = v_as_int64(vm, v, &iv);
+  // bigint 也认整数格式（2026-11-26，中低危清单）：此前只走 v_as_int64，超出 i64 的整数报
+  // "Unknown format code 'd' for object of type 'int'"（"{:20d}".format(2**63)）
+  bool is_big = !is_int && v_is_bigint(v);
+  BigInt* bi = is_big ? (BigInt*)v_ptr(v) : nullptr;
   switch (type) {
     case 0:
     case 's': {
-      if (prec >= 0 && !is_int && !v_is_double(v) && v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
+      if (prec >= 0 && !is_int && !is_big && !v_is_double(v) && v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
         Str* s = (Str*)v_ptr(v);
-        // 精度按码点截断（2026-11-24 u32str 轮 Part A：此前按字节——'{:.2}'.format('中文字')
+        // 精度按码点截断（2026-11-24 u32str 轮 Part A：此前按字节——'{:.2}'.format('中文字'
         // 截出半字符产非法 UTF-8）。s 即实参本身（栈根存活）：截断分配窗无悬垂
         uint32_t cpn = pyl_str_cplen(s);
         body = (uint32_t)prec < cpn
@@ -184,13 +188,27 @@ Str* format_value(VM& vm, Value v, Str* spec) {
       break;
     }
     case 'd': {
-      if (!is_int) pyl_error(vm, EXC_VALUE, "Unknown format code 'd' for object of type '%s'", pyl_type_name(vm, v));
+      if (!is_int && !is_big) pyl_error(vm, EXC_VALUE, "Unknown format code 'd' for object of type '%s'", pyl_type_name(vm, v));
       char b[24];
-      body = fmt_buf(vm, b, sizeof(b), "%lld", (long long)iv);
+      body = is_big ? bi_to_str(vm, bi) : fmt_buf(vm, b, sizeof(b), "%lld", (long long)iv);
       break;
     }
     case 'x': case 'X': case 'o': case 'b': {
-      if (!is_int) pyl_error(vm, EXC_VALUE, "Unknown format code '%c' for object of type '%s'", type, pyl_type_name(vm, v));
+      if (!is_int && !is_big) pyl_error(vm, EXC_VALUE, "Unknown format code '%c' for object of type '%s'", type, pyl_type_name(vm, v));
+      if (is_big) {
+        // bi_to_str / bi_to_base_str 的产物是 fresh 无根 Str；到返回之间只有计数与 sb 扩容，
+        // 不是 GC 点（2026-11-25 起的判据）。返回串带 '-' 前缀、小写；'X' 另大写化一份
+        Str* s0 = bi_to_base_str(vm, bi, type == 'b' ? 2 : type == 'o' ? 8 : 16);
+        if (type == 'X') {
+          std::string up(s0->data, s0->len);
+          for (auto& ch : up)
+            if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
+          body = pyl_str_new(vm, up.data(), (uint32_t)up.size(), false);
+        } else {
+          body = s0;
+        }
+        break;
+      }
       char b[80];
       // Python 语义：负数先取符号再格式化绝对值（如 format(-5,'b') == '-101'）
       bool neg = iv < 0;
@@ -246,7 +264,7 @@ Str* format_value(VM& vm, Value v, Str* spec) {
   sb.init();
   pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
   uint32_t pad = (uint32_t)width - cpn;
-  bool right = is_int || v_is_double(v);
+  bool right = is_int || is_big || v_is_double(v);  // 整数（含 bigint）与浮点缺省右对齐
   auto putfill = [&](uint32_t cnt) {
     for (uint32_t q = 0; q < cnt; q++) sb.put(vm, fillp, filln);
   };
