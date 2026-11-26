@@ -1,0 +1,8 @@
+dict_eq_clear False
+nested_list_eq True
+nested_list_lt True
+nested_list_repr [[CR, 1, 2]]
+nested_tuple_repr [(CR, 3)]
+nested_dict_repr [{CR: 4, 'k': 5}]
+nested_set_repr [{CR, 6}]
+nested_hash_ok True

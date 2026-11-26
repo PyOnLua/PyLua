@@ -1,0 +1,91 @@
+import gc
+
+# 1. dict == dict where key __hash__/__eq__ clears lhs dict and triggers GC (NULL deref + UAF)
+lhs = {}
+class ClearDictKey:
+    def __init__(self, tag):
+        self.tag = tag
+    def __hash__(self):
+        return 7
+    def __eq__(self, other):
+        lhs.clear()
+        gc.collect()
+        gc.collect()
+        return self.tag == other.tag
+
+lhs[ClearDictKey(1)] = [10, 20]
+rhs = {ClearDictKey(1): [10, 20]}
+print("dict_eq_clear", lhs == rhs)
+
+# 2. Nested list == list where inner __eq__ clears outer list + GC
+outer_a = []
+outer_b = []
+class ClearOuterEq:
+    def __init__(self, n):
+        self.n = n
+    def __eq__(self, other):
+        outer_a.clear()
+        outer_b.clear()
+        gc.collect()
+        gc.collect()
+        return self.n == other.n
+
+outer_a.append([ClearOuterEq(1), 2, 3])
+outer_b.append([ClearOuterEq(1), 2, 3])
+print("nested_list_eq", outer_a == outer_b)
+
+# 3. Nested list < list where __eq__ returns False, clears list + GC, then __lt__ runs
+la = []
+lb = []
+class ClearCmp:
+    def __init__(self, n):
+        self.n = n
+    def __eq__(self, other):
+        la.clear()
+        lb.clear()
+        gc.collect()
+        gc.collect()
+        return self.n == other.n
+    def __lt__(self, other):
+        return self.n < other.n
+
+la.append([ClearCmp(1), 9])
+lb.append([ClearCmp(2), 9])
+print("nested_list_lt", la < lb)
+
+# 4. Nested repr() where __repr__ clears outer container + GC
+outer_r = []
+class ClearRepr:
+    def __repr__(self):
+        outer_r.clear()
+        gc.collect()
+        gc.collect()
+        return "CR"
+
+outer_r.append([ClearRepr(), 1, 2])
+print("nested_list_repr", repr(outer_r))
+
+outer_r.append((ClearRepr(), 3))
+print("nested_tuple_repr", repr(outer_r))
+
+outer_r.append({ClearRepr(): 4, "k": 5})
+print("nested_dict_repr", repr(outer_r))
+
+outer_r.append({ClearRepr(), 6})
+print("nested_set_repr", repr(outer_r))
+
+# 5. Nested frozenset hash where __hash__ clears outer container + GC
+outer_h = []
+class ClearHash:
+    def __init__(self, n):
+        self.n = n
+    def __hash__(self):
+        outer_h.clear()
+        gc.collect()
+        gc.collect()
+        return self.n
+    def __eq__(self, other):
+        return self.n == other.n
+
+outer_h.append((frozenset([ClearHash(11), 22]), 33))
+print("nested_hash_ok", isinstance(hash(outer_h[0]), int))
