@@ -731,6 +731,7 @@ static Value os_system(VM& vm, uint32_t args_base, int nargs, Dict*) {
 // subprocess 底座（prelude SUBPROCESS_SRC 经 builtins 注入调用）
 // v0.11：可选 3/4 参 encoding/errors——捕获输出按其解码（None = 字节原样入 str）
 static Value sub_spawn(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NA2();
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "__sub_spawn expects (str, int)");
   int64_t mode = 0;
@@ -1638,8 +1639,7 @@ static Value os_rmdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 static Value os_rename(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  (void)nargs;
-  NA1();
+  NA2();
   // Windows：源句柄未关闭时 MoveFileW 失败（如 open(...).read() 临时 File 未回收）。
   // 同 remove 纪律：先全量回收令不可达 File 确定性 fclose
   gc_full(vm);
