@@ -499,8 +499,9 @@ static Value mn_match_star(VM& vm, uint32_t args_base, int nargs, Dict*) {  // n
   if (!v_as_int64(vm, ARG(1), &before) || !v_as_int64(vm, ARG(2), &after))
     pyl_error(vm, EXC_TYPE, "__match_star expects ints");
   if (before < 0) before = 0;
+  if (after < 0) after = 0;
   if (before > (int64_t)len) before = (int64_t)len;
-  int64_t hi = (int64_t)len - after;
+  int64_t hi = after >= (int64_t)len ? 0 : (int64_t)len - after;
   if (hi < before) hi = before;
   List* out = pyl_new_list(vm);
   for (int64_t i = before; i < hi; i++) {
@@ -1202,7 +1203,7 @@ static Value n_unpack_ex(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 3);
   int64_t before, after;
   if (!v_as_int64(vm, ARG(1), &before) || !v_as_int64(vm, ARG(2), &after) ||
-      before < 0 || after < 0 || before + after > 255)
+      before < 0 || after < 0 || before > 255 || after > 255 || before + after > 255)
     pyl_error(vm, EXC_TYPE, "invalid unpack counts");
   Rooted<List*> l(vm, pyl_new_list(vm));  // 构造窗：迭代源可为生成器/实例
   IterGuard ig(vm, ARG(0));  // it 挂根（2026-11-24 csv 轮审计收编）
