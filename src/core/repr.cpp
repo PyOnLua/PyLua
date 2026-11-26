@@ -99,6 +99,8 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
     }
     case T_LIST: {
       List* l = (List*)o;
+      PinGuard pself(vm, v);  // 嵌套列表：元素 __repr__ 可能清空外层容器并触发 GC
+      PinGuard pe(vm, VAL_NONE);
       StrBuf sb;
       sb.init();
       SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
@@ -106,7 +108,9 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       for (uint32_t i = 0; i < l->size; i++) {
         KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：一个元素一轮，元素 repr 串拼完即放
         if (i) sb.put(vm, ", ", 2);
-        Str* s = repr_impl(vm, l->items[i], depth + 1);
+        Value elem = l->items[i];
+        pe.rebind(elem);
+        Str* s = repr_impl(vm, elem, depth + 1);
         sb.put(vm, s->data, s->len);
       }
       sb.putc1(vm, ']');
@@ -114,6 +118,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
     }
     case T_TUPLE: {
       Tuple* t = (Tuple*)o;
+      PinGuard pself(vm, v);  // 嵌套元组：元素 __repr__ 可能清空外层容器并触发 GC
       StrBuf sb;
       sb.init();
       SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
@@ -130,6 +135,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
     }
     case T_DICT: {
       Dict* d = (Dict*)o;
+      PinGuard pself(vm, v);  // 嵌套字典：元素 __repr__ 可能清空外层容器并触发 GC
       StrBuf sb;
       sb.init();
       SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
@@ -137,7 +143,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       bool first = true;
       for (uint32_t i = 0; i < d->esize; i++) {
         KeepRelease kr(vm);  // 保活表释放点：一个条目一轮（k、v 另有 PinGuard，不受释放影响）
-        if (d->entries[i].k == VAL_UNDEF) continue;
+        if (!d->entries || d->entries[i].k == VAL_UNDEF) continue;
         if (!first) sb.put(vm, ", ", 2);
         first = false;
         // 键、值在进入本轮时按位拷出并钉住（2026-11-25，审核报告"致命 10"）：键的 repr 会跑
@@ -157,9 +163,11 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       return sb.finish(vm, false);
     }
     case T_DICTVIEW: {  // dict_keys([...]) / dict_values([...]) / dict_items([...])（CPython 同形）
-      DictView* v = (DictView*)o;
-      Dict* d = v->d;
-      const char* head = v->kind == 0 ? "dict_keys([" : v->kind == 1 ? "dict_values([" : "dict_items([";
+      DictView* dv = (DictView*)o;
+      Dict* d = dv->d;
+      PinGuard pself(vm, v);  // 保活视图及底层 d，防元素 __repr__ 清外层容器并 GC
+      PinGuard pe(vm, VAL_NONE);
+      const char* head = dv->kind == 0 ? "dict_keys([" : dv->kind == 1 ? "dict_values([" : "dict_items([";
       StrBuf sb;
       sb.init();
       SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
@@ -167,17 +175,23 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       bool first = true;
       for (uint32_t i = 0; i < d->esize; i++) {
         KeepRelease kr(vm);  // 保活表释放点：一个条目一轮
-        if (d->entries[i].k == VAL_UNDEF) continue;
+        if (!d->entries || d->entries[i].k == VAL_UNDEF) continue;
         if (!first) sb.put(vm, ", ", 2);
         first = false;
         Str* es = nullptr;  // R12：规范 §8 创建即 nullptr
-        if (v->kind == 0) {
-          es = repr_impl(vm, d->entries[i].k, depth + 1);
-        } else if (v->kind == 1) {
-          es = repr_impl(vm, d->entries[i].v, depth + 1);
+        if (dv->kind == 0) {
+          Value elem = d->entries[i].k;
+          pe.rebind(elem);
+          es = repr_impl(vm, elem, depth + 1);
+        } else if (dv->kind == 1) {
+          Value elem = d->entries[i].v;
+          pe.rebind(elem);
+          es = repr_impl(vm, elem, depth + 1);
         } else {
           Value kv[2] = {d->entries[i].k, d->entries[i].v};
-          es = repr_impl(vm, v_ptrv(pyl_new_tuple(vm, kv, 2)), depth + 1);
+          Value tup = v_ptrv(pyl_new_tuple(vm, kv, 2));
+          pe.rebind(tup);
+          es = repr_impl(vm, tup, depth + 1);
         }
         sb.put(vm, es->data, es->len);
       }
@@ -255,6 +269,8 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       bool frozen = s->frozen != 0;
       if (s->items->elive == 0)
         return pyl_str_new(vm, frozen ? "frozenset()" : "set()", frozen ? 11 : 5, false);
+      PinGuard pself(vm, v);  // 嵌套集合：元素 __repr__ 可能清空外层容器并触发 GC
+      PinGuard pe(vm, VAL_NONE);
       StrBuf sb;
       sb.init();
       SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
@@ -263,10 +279,12 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       bool first = true;
       for (uint32_t i = 0; i < s->items->esize; i++) {
         KeepRelease kr(vm);  // 保活表释放点：一个元素一轮
-        if (s->items->entries[i].k == VAL_UNDEF) continue;
+        if (!s->items->entries || s->items->entries[i].k == VAL_UNDEF) continue;
         if (!first) sb.put(vm, ", ", 2);
         first = false;
-        Str* es = repr_impl(vm, s->items->entries[i].k, depth + 1);
+        Value elem = s->items->entries[i].k;
+        pe.rebind(elem);
+        Str* es = repr_impl(vm, elem, depth + 1);
         sb.put(vm, es->data, es->len);
       }
       sb.putc1(vm, '}');

@@ -798,6 +798,7 @@ uint64_t pyl_hash(VM& vm, Value v) {
     case T_TUPLE: {
       Tuple* t = (Tuple*)o;
       if (!t->hash_ok) {
+        PinGuard pt(vm, v);  // 嵌套元组元素 __hash__ 可能清空外层容器并 GC
         uint64_t h = 1469598103934665603ull;
         for (uint32_t i = 0; i < t->len; i++) {  // nokeep: 逐元素递归求哈希，只产出整数
           h ^= pyl_hash(vm, t->items[i]);
@@ -824,6 +825,7 @@ uint64_t pyl_hash(VM& vm, Value v) {
       Set* s = (Set*)o;
       if (!s->frozen)
         pyl_error(vm, EXC_TYPE, "unhashable type: 'set'");  // frozenset 可哈希（元素无序和）
+      PinGuard ps(vm, v);  // 嵌套 frozenset 元素 __hash__ 可能清空外层容器并 GC
       uint64_t h = 0;
       for (uint32_t i = 0; i < s->items->esize; i++) {  // nokeep: 逐元素递归求哈希，只产出整数
         if (s->items->entries[i].k == VAL_UNDEF) continue;
@@ -1004,11 +1006,14 @@ bool pyl_eq(VM& vm, Value a, Value b) {
     case T_LIST: {
       List* la = (List*)oa, * lb = (List*)ob;
       if (la->size != lb->size) return false;
+      PinGuard pa(vm, a), pb(vm, b);
+      PinGuard pea(vm, VAL_NONE), peb(vm, VAL_NONE);
       for (uint32_t i = 0; i < la->size; i++) {  // nokeep: 每轮只产出布尔（pyl_eq），本轮不入表
-        // 元素先按位拷出；每轮复核右表长度——pyl_eq 里用户 __eq__ 清空右表后，原先继续按
-        // 旧下标读它的死槽（2026-11-25，审核报告"致命 10"）
+        // 元素先按位拷出并钉住；每轮复核右表长度——pyl_eq 里用户 __eq__ 可能清空外层或本表并 GC
         if (i >= lb->size) return false;
         Value ea = la->items[i], eb = lb->items[i];
+        pea.rebind(ea);
+        peb.rebind(eb);
         if (!pyl_eq(vm, ea, eb)) return false;
       }
       return la->size == lb->size;  // 比较期间长度变了 → 不等
@@ -1016,6 +1021,7 @@ bool pyl_eq(VM& vm, Value a, Value b) {
     case T_TUPLE: {
       Tuple* ta = (Tuple*)oa, * tb = (Tuple*)ob;
       if (ta->len != tb->len) return false;
+      PinGuard pa(vm, a), pb(vm, b);
       for (uint32_t i = 0; i < ta->len; i++)  // nokeep: 同上
         if (!pyl_eq(vm, ta->items[i], tb->items[i])) return false;
       return true;
@@ -1023,21 +1029,30 @@ bool pyl_eq(VM& vm, Value a, Value b) {
     case T_DICT: {
       Dict* da = (Dict*)oa, * db = (Dict*)ob;
       if (da->elive != db->elive) return false;
+      PinGuard pa(vm, a), pb(vm, b);
+      PinGuard pk(vm, VAL_NONE), pv(vm, VAL_NONE), po(vm, VAL_NONE);
       for (uint32_t i = 0; i < da->esize; i++) {  // nokeep: 逐元素比较，只取布尔结果
-        if (da->entries[i].k == VAL_UNDEF) continue;
+        if (!da->entries || da->entries[i].k == VAL_UNDEF) continue;
+        // 先拷出 k/v 并钉住再调 dict_get：__hash__/__eq__ 可能 clear da 使 da->entries 置空并 GC
+        Value k = da->entries[i].k;
+        Value v = da->entries[i].v;
+        pk.rebind(k);
+        pv.rebind(v);
         Value out;
-        if (!dict_get(vm, db, da->entries[i].k, &out)) return false;
-        if (!pyl_eq(vm, da->entries[i].v, out)) return false;
+        if (!dict_get(vm, db, k, &out)) return false;
+        po.rebind(out);
+        if (!pyl_eq(vm, v, out)) return false;
       }
-      return true;
+      return da->elive == db->elive;
     }
     case T_INSTANCE: {
+      PinGuard pa(vm, a), pb(vm, b);  // try_eq_inst(a,b) 返回假时仍需给 try_eq_inst(b,a) 使用
       auto try_eq_inst = [&](Value lhs, Value rhs) -> bool {
         Instance* in = (Instance*)v_ptr(lhs);
         Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__eq__"));
         if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
           Value args[2] = {lhs, rhs};
-          return v_truthy_raw(pyl_call(vm, f, args, 2));  // 传不钉：同 try_eq
+          return v_truthy_raw(pyl_call(vm, f, args, 2));
         }
         return false;
       };
@@ -1047,12 +1062,17 @@ bool pyl_eq(VM& vm, Value a, Value b) {
     case T_SET: {  // set/frozenset 混比相等（与 Python 一致，frozen 不参与）
       Set* sa = (Set*)oa, * sb = (Set*)ob;
       if (sa->items->elive != sb->items->elive) return false;
+      PinGuard pa(vm, a), pb(vm, b);
+      PinGuard pk(vm, VAL_NONE);
       Value out;
       for (uint32_t i = 0; i < sa->items->esize; i++) {  // nokeep: 逐元素比较，只取布尔结果
-        if (sa->items->entries[i].k == VAL_UNDEF) continue;
-        if (!dict_get(vm, sb->items, sa->items->entries[i].k, &out)) return false;
+        if (!sa->items->entries) break;
+        Value k = sa->items->entries[i].k;
+        if (k == VAL_UNDEF) continue;
+        pk.rebind(k);
+        if (!dict_get(vm, sb->items, k, &out)) return false;
       }
-      return true;
+      return sa->items->elive == sb->items->elive;
     }
     case T_DICTVIEW: {  // keys/items 与集合类比相等；values 按 CPython 恒等（无 __eq__）
       DictView* va = (DictView*)oa;
@@ -1154,20 +1174,23 @@ int pyl_cmp(VM& vm, Value a, Value b) {
       }
       case T_U32STR: return u32str_cmp((U32Str*)v_ptr(a), (U32Str*)v_ptr(b));  // 码点序（2026-11-24）
       case T_LIST: case T_TUPLE: {
-        // 按各自的类型取长度与元素（tuple 不可变；list 每轮重取）。2026-11-25，审核报告"致命 10"：
-        // 原先缓存两边的 items 指针，逐元素 pyl_eq 跨用户 __eq__ 继续用——__eq__ 里 append 扩容
-        // 释放旧数组即 UAF（实测读到被改写过的槽，报 "'E' and 'float' 不可比较"）
+        // 按各自的类型取长度与元素（tuple 不可变；list 每轮重取），同时钉住容器与当轮元素：
+        // 用户 __eq__ 可能清空外层容器或本表并 GC，随后 pyl_cmp(ea, eb) / 下轮循环仍须使用
         auto len_of = [](Value v) -> uint32_t {
           return v_ptr(v)->tt == T_LIST ? ((List*)v_ptr(v))->size : ((Tuple*)v_ptr(v))->len;
         };
         auto item_of = [](Value v, uint32_t i) -> Value {
           return v_ptr(v)->tt == T_LIST ? ((List*)v_ptr(v))->items[i] : ((Tuple*)v_ptr(v))->items[i];
         };
+        PinGuard pa(vm, a), pb(vm, b);
+        PinGuard pea(vm, VAL_NONE), peb(vm, VAL_NONE);
         uint32_t na = len_of(a), nb = len_of(b);
         uint32_t mn = na < nb ? na : nb;
         for (uint32_t i = 0; i < mn; i++) {  // nokeep: 逐元素比较，只取布尔结果
           if (i >= len_of(a) || i >= len_of(b)) break;  // 比较期间被缩短：按当前长度分出结果
-          Value ea = item_of(a, i), eb = item_of(b, i);  // 先按位拷出，再跨 pyl_eq 使用
+          Value ea = item_of(a, i), eb = item_of(b, i);  // 先按位拷出并钉住，再跨 pyl_eq/pyl_cmp 使用
+          pea.rebind(ea);
+          peb.rebind(eb);
           if (!pyl_eq(vm, ea, eb)) return pyl_cmp(vm, ea, eb);
         }
         na = len_of(a);
@@ -1175,16 +1198,9 @@ int pyl_cmp(VM& vm, Value a, Value b) {
         return na < nb ? -1 : na > nb ? 1 : 0;
       }
       case T_INSTANCE: {
-        // 返回：VAL_UNDEF=未定义该 dunder；否则调用结果。
-        // 全序推导：__lt__/> 真值定向；__le__/__ge__ 真值经 __eq__ 分辨相等，
-        // 假值则反向（a<=b 不成立 ⇒ a>b）；全部缺失按相等序（两向比较均为假）
-        // 【2026-11-22 审计连带发现·反射补全】原实现无反射推导：仅定义 __lt__ 的
-        // 类（CPython 最常见形态）在 a>b 方向恒判 0——list.sort() 静默不排序、
-        // `>` 恒 False。CPython 语义：a>b 缺 __gt__ 时经 b.__lt__(b,a)、a<b 缺
-        // __lt__ 时经 b.__gt__(b,a)（同型省 subtype 序）
-        // 传不钉（2026-11-25）：a/b 在下方 dunder 链里只作为实参传出（pyl_call 入口先
-        // 压栈成根），两次钩子调用之间没有 GC 点——不必挂根。此前"分支级单次钉"的
-        // 两个 PinGuard 退役（每比较省两对 pin/unpin）；宿主 fresh 值直调面同样成立
+        // 链式 try_dunder（__lt__ → __gt__ → 反射 → __le__ → __ge__ → __eq__）：前一次钩子
+        // 返回假期间可能清空外层容器并触发 GC，后续钩子仍解引用 a/b —— 入口钉住两者
+        PinGuard pa(vm, a), pb(vm, b);
         auto try_dunder = [&](Value self, Value other, const char* name, Value* rv) -> bool {
           Instance* i2 = (Instance*)v_ptr(self);
           Value f = type_find_attr(vm, i2->type, pyl_str_c(vm, name));
