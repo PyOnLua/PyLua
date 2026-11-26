@@ -419,6 +419,47 @@ static Value sy_exit(VM& vm, uint32_t args_base, int nargs, Dict*) {
   exit((int)code);
 }
 
+// sys._getframemodulename(depth)（typing 轮 3d-4；CPython 同型）：自调用本函数的那一帧起沿帧链
+// 上溯 depth 层，返回那一帧的函数所在模块名（= 函数 __module__：环境 upvalue 即全局表的 __name__）；
+// 上面没有帧了、或取不到名字，返回 None。depth 为负留在当前帧。原生调用不压帧，所以 vm.co->ci
+// 就是调用方帧；生成器 / 协程帧接到恢复者的帧链上（同 CPython）。typing._caller() 靠它取调用方模块名
+//（NamedTuple / TypedDict 的 __module__）——本解释器不提供 sys._getframe，这是它的替代入口。
+// 已知差异：尾调用被本解释器复用成同一帧（TCO），尾位置调用时层数比 CPython 少一层
+static Value sy_getframemodulename(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs > 1)
+    pyl_error(vm, EXC_TYPE, "_getframemodulename() takes at most 1 argument (%d given)", nargs);
+  int64_t depth = 0;
+  if (nargs == 1) {
+    Value dv = vm.co->stack[args_base];
+    if (v_is_double(dv) || !v_as_int64(vm, dv, &depth))
+      pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer", pyl_type_name(vm, dv));
+  }
+  Coroutine* co = vm.co;
+  CallInfo* ci = co->ci;
+  while (depth-- > 0 && ci) {
+    // 下一帧：本协程内的上一帧；到链头则接恢复者协程的当前帧（CPython：生成器帧挂在恢复它的那一帧
+    // 之下，f_previous）。co->prev 每次恢复时刷新，协程运行期间有效；主协程恒空
+    if (ci->prev && ci->prev != &co->base_ci) {
+      ci = ci->prev;
+    } else if (co->prev && co->prev->ci && co->prev->ci != &co->prev->base_ci) {
+      co = co->prev;
+      ci = co->ci;
+    } else {
+      ci = nullptr;
+    }
+  }
+  if (!ci || ci == &co->base_ci || !ci->func) return VAL_NONE;
+  Value fv = *ci->func;
+  if (!(v_is_ptr(fv) && v_ptr(fv)->tt == T_FUNCTION)) return VAL_NONE;
+  Function* fn = (Function*)v_ptr(fv);
+  Value ev = fn->nupvals > 0 && fn->upvals[0] ? *fn->upvals[0]->slot : VAL_NONE;
+  if (v_is_ptr(ev) && v_ptr(ev)->tt == T_DICT) {
+    Value mn;
+    if (dict_get_str(vm, (Dict*)v_ptr(ev), pyl_str_c(vm, "__name__"), &mn)) return mn;
+  }
+  return VAL_NONE;
+}
+
 // v0.12：sys.getsizeof(obj)——GC 对象返回分配尺寸（o->size，含内联数据）；list/dict
 // 追加独立分配的 payload（items/entries 数组）；NaN-box 标量（int/float/None/bool）
 // 返回 8（Value 槽位）。与 CPython 数值不同（无 CPython 对象头开销），只保证相对
@@ -2248,6 +2289,7 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, sys, "getsizeof", sy_getsizeof);          // v0.12
   mod_fn(vm, sys, "getdefaultencoding", sy_getdefaultencoding);  // v0.12
   mod_fn(vm, sys, "_init_venv", sys_init_venv);        // v0.12：venv 消费端
+  mod_fn(vm, sys, "_getframemodulename", sy_getframemodulename);  // typing 轮 3d-4（typing._caller 用）
   {
     // v0.12：prefix 三属性（无 venv 时 = exe 目录，CPython 安装目录近似）+ 自动探测
     std::string exe_dir = current_exe_dir();  // v0.14：抽出共用（sys.path Win 第三槽同源）

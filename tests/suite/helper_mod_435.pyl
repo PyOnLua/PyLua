@@ -1,0 +1,10 @@
+import sys
+
+
+def who(depth):
+    return sys._getframemodulename(depth)
+
+
+class Base:
+    def who(self, depth):
+        return sys._getframemodulename(depth)
