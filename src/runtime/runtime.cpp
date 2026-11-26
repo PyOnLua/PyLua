@@ -1418,7 +1418,8 @@ static Value n_import_star(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 
-// functools.reduce：f, iterable[, initializer]（prelude.cpp 注入 functools 模块，故非 static）
+// functools.reduce：f, iterable[, initializer]（stdlib.cpp rt_register_stdlib 挂原生模块 _functools，
+// functools.pyl 前端转出——2026-11-26 起；原为 prelude.cpp 启动期注入 functools 模块，故非 static）
 Value n_reduce(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 2);
   Value f = ARG(0);

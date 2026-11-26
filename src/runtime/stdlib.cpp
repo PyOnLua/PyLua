@@ -2070,6 +2070,8 @@ static std::string current_exe_dir() {
   return ".";
 }
 
+Value n_reduce(VM& vm, uint32_t args_base, int nargs, Dict* kw);  // runtime.cpp：挂 _functools.reduce
+
 void rt_register_stdlib(VM& vm) {
   Module* math = new_module(vm, "math");
   mod_fn(vm, math, "sqrt", mm_sqrt);
@@ -2348,6 +2350,13 @@ void rt_register_stdlib(VM& vm) {
      // 缓存）；脚本包 stdlib/locale.pyl 薄包装（LAZY 懒载，embed 经清单嵌入）
     Module* lm = new_module(vm, "_locale");
     mod_fn(vm, lm, "getpreferredencoding", loc_getpreferredencoding);
+  }
+
+  {  // _functools：原生 reduce（2026-11-26 急载→懒载轮；CPython 的 _functools C 模块同型分层——
+     // functools.pyl 前端 `from _functools import reduce`。原实现是启动脚本模块装载完后向
+     // 急载的 functools 模块注入，functools 转懒载后启动期模块表里没有它，故改挂独立原生模块）
+    Module* ft = new_module(vm, "_functools");
+    mod_fn(vm, ft, "reduce", n_reduce);
   }
 
   Module* gcm = new_module(vm, "gc");

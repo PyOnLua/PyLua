@@ -1,3 +1,9 @@
+# functools —— 函数工具（CPython functools.py 同形前端）
+# 双层构成：原生内核 _functools（reduce——性能与 GC 语义精确）；本文件 = partial/lru_cache/
+# wraps/singledispatch 等脚本层，并转出 reduce。懒载（2026-11-26）：首次 import 才装载。
+from _functools import reduce
+
+
 class partial:
     def __init__(self, fn, *a, **kw):
         self._fn = fn
