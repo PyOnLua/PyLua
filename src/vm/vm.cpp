@@ -3399,6 +3399,7 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
 // 旧段 frames 用捕获时 __traceback__ 快照（Str 无终止符——fwrite 按长度），
 // 终段用 vm.tb 现场（调用方已补 NUL）。环防护（next==exc）+ 深度上限 16。
 static void print_exc_chain(VM& vm, Value exc, const char* final_frames, int depth) {
+  PinGuard pe(vm, exc);  // 跨递归打印 cause/context 与 pyl_strvalue(__str__) 保活 exc
   Instance* in = v_is_ptr(exc) && v_ptr(exc)->tt == T_INSTANCE ? (Instance*)v_ptr(exc)
                                                                : nullptr;
   // 预置 OOM 单例（2026-11-24）：直接打固定文案——下方 pyl_str_c/dict_get 会分配、
@@ -3445,6 +3446,19 @@ static void print_exc_chain(VM& vm, Value exc, const char* final_frames, int dep
   fprintf(vm.errout, "%s: %s\n", pyl_type_name(vm, exc), msg ? msg->data : "");
 }
 
+struct PrintExcArgs { Value exc; const char* frames; };
+static void print_exc_guarded(VM& vm, void* ud) {
+  PrintExcArgs* a = (PrintExcArgs*)ud;
+  print_exc_chain(vm, a->exc, a->frames, 0);
+}
+static void print_exc_safe(VM& vm, Value exc, const char* frames) {
+  PinGuard pe(vm, exc);
+  PrintExcArgs pa{exc, frames};
+  Value inner_err = VAL_NONE;
+  if (pyl_pcall_native(vm, print_exc_guarded, &pa, &inner_err) != 0)
+    fprintf(vm.errout, "%s: <exception str() failed>\n", pyl_type_name(vm, exc));
+}
+
 int pyl_run_function(VM& vm, Value f) {
   Value out;
   vm.tb.len = 0;   // 空缓冲=新一段输出（StrBuf::need 据此复位不抛错扩容的截断标记）
@@ -3458,14 +3472,14 @@ int pyl_run_function(VM& vm, Value f) {
     if (vm.tb.len == n && n) vm.tb.p[n - 1] = '\0';
     if (vm.tb.len) frames = vm.tb.p;
   }
-  print_exc_chain(vm, out, frames, 0);
+  print_exc_safe(vm, out, frames);
   return 1;
 }
 
-// 宿主 / CLI 层：按顶层未捕获异常的格式打印一个已捕获的异常（无栈帧段）。调用方须处于保护
-// 调用之下——异常类的 __str__ 是脚本，可能再抛（2026-11-26，审核报告高危 37）
+// 宿主 / CLI 层：按顶层未捕获异常的格式打印一个已捕获的异常（无栈帧段）。
+// 内部经 pyl_pcall_native 保护，异常类的 __str__ 再抛不会撞致命锚（High-2）
 void pyl_print_exc(VM& vm, Value exc) {
-  print_exc_chain(vm, exc, "", 0);
+  print_exc_safe(vm, exc, "");
 }
 
 // 编译并构造模块顶层闭包（env 为模块全局字典）——公共化（runtime.cpp 的
