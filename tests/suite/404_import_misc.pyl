@@ -48,6 +48,7 @@ put(S, "import sys\nprint('script ran', sys.argv[1:])\n")
 r = subprocess.run('%s %s -c hi --test-suite nowhere' % (EXE, S), capture_output=True)
 out = r.stdout.decode() if isinstance(r.stdout, bytes) else r.stdout
 print(r.returncode == 0, out.strip() == "script ran ['-c', 'hi', '--test-suite', 'nowhere']")
-r = subprocess.run('%s -c print(405) %s' % (EXE, S), capture_output=True)
+# 代码串不含 shell 元字符（括号在 POSIX 的 sh 里是语法错误）：-c 在脚本名之前仍然优先
+r = subprocess.run('%s -c pass %s' % (EXE, S), capture_output=True)
 out = r.stdout.decode() if isinstance(r.stdout, bytes) else r.stdout
-print(r.returncode == 0, out.strip() == "405")
+print(r.returncode == 0, out.strip() == '')
