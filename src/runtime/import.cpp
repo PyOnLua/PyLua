@@ -297,15 +297,18 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
     scope.keep(v_ptrv(pd));
     setg("__path__", v_ptrv(pd));
   }
+  Module* pm = nullptr;  // R12：规范 §8 创建即 nullptr（落点里要摘父包属性）
+  Str* pseg = nullptr;
   {
     // 父包挂接：a.b 加载后，包 a 获得 attr b（import a.b 绑定 a 的语义基础）
     std::string full(name->data, name->len);
     size_t dot = full.rfind('.');
     if (dot != std::string::npos) {
       std::string parent = full.substr(0, dot);
-      std::string seg = full.substr(dot + 1);
-      Module* pm = ensure_package(vm, parent.c_str());
-      pyl_setattr(vm, v_ptrv(pm), pyl_str_c(vm, seg.c_str()), v_ptrv(m));
+      pseg = pyl_str_c(vm, full.substr(dot + 1).c_str());
+      scope.keep(v_ptrv(pseg));
+      pm = ensure_package(vm, parent.c_str());
+      pyl_setattr(vm, v_ptrv(pm), pseg, v_ptrv(m));
     }
   }
   Function* fn = (Function*)gc_alloc(vm, T_FUNCTION, sizeof(Function) + sizeof(Upvalue*));
@@ -324,7 +327,30 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
   u->slot = &u->closed;
   u->next_open = nullptr;
   fn->upvals[0] = u;
+  // 本地落点（2026-11-26，中低危清单）：模块体抛错走 longjmp——模块上面已先注册进 modules（循环
+  // 导入需要），失败后留在缓存里，下次 import 静默拿到半初始化模块。落点先把它从缓存和父包上摘掉
+  // 再重抛（CPython 同：初始化失败的模块不留在 sys.modules）。name / m / pm / pseg 仍在 scope 的
+  // 根里（本帧未退出，出口由外层落点按水位回收）
+  jmp_buf jb;
+  jmp_buf* volatile saved = vm.recover;
+  Coroutine* volatile entry_co = vm.co;
+  CallInfo* volatile entry_ci = vm.co->ci;
+  uint32_t volatile entry_top = vm.co->stack_top;
+  uint32_t volatile host_calls0 = vm.host_calls;
+  uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位
+  if (setjmp(jb)) {
+    pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, host_calls0, pause_d0);
+    Value cur;
+    // 仅当缓存里仍是本模块时才摘（模块体里可能已被替换或删除）
+    if (dict_get_str(vm, vm.modules, name, &cur) && v_is_ptr(cur) && v_ptr(cur) == (GCObject*)m)
+      dict_del_str(vm, vm.modules, name);
+    if (pm && dict_get_str(vm, pm->globals, pseg, &cur) && v_is_ptr(cur) && v_ptr(cur) == (GCObject*)m)
+      dict_del_str(vm, pm->globals, pseg);
+    pyl_throw(vm, vm.err);
+  }
+  vm.recover = &jb;
   pyl_call(vm, v_ptrv(fn), nullptr, 0);
+  vm.recover = saved;
   return m;  // m 已注册 modules、fn 执行毕——作用域出口统一回收
 }
 
