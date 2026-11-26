@@ -564,11 +564,14 @@ class Engine {
   }
 
   // 异常对象 → "类型: 消息"（受保护：异常类自己的 __str__ 可能再抛——原先裸调 pyl_strvalue，
-  // 此时 pyl_pcall 的落点已退出，再抛就没有 recover 可落）。失败时 last_error_ 记内层错误
+  // 此时 pyl_pcall 的落点已退出，再抛就没有 recover 可落）。format_err=false 切断 exc_text ↔
+  // guarded_from 互递归：__str__ 再抛时直接返回 "<exception in str()>" 而非栈溢出
   std::string exc_text(VM& vm, Value exc) {
+    if (v_is_ptr(vm.mem_err) && exc == vm.mem_err)
+      return "MemoryError: out of memory";
     std::string tn = pyl_type_name(vm, exc);  // 临时缓冲，先拷走
     std::string msg;
-    if (guarded_from(vm, exc, &msg))
+    if (guarded_from(vm, exc, &msg, false))
       return tn + ": " + msg;
     last_error_ = tn + ": <exception in str()>";
     return last_error_;
@@ -848,7 +851,7 @@ class Engine {
   // 不符）落本帧 → last_error，兑现 try_call "失败必 false、不 abort" 的全量承诺。
   // 协议同 pyl_pcall（vm.recover/err/err_pending；volatile 照抄内核 setjmp 纪律）。
   template <typename Ret>
-  bool guarded_from(VM& vm, Value r, Ret* out) {
+  bool guarded_from(VM& vm, Value r, Ret* out, bool format_err = true) {
     jmp_buf jb;
     jmp_buf* volatile saved = vm.recover;
     uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位
@@ -868,10 +871,12 @@ class Engine {
                            // err_pending=1 被当异常注入（无 handler → 上抛时 recover 已还原 → 炸）
       // 预置 OOM 单例（2026-11-24）：字面量直取——pyl_strvalue 会执行异常类 __str__
       //（脚本，需分配），硬 OOM 下再抛即无 recover 可落
-      if (v_is_ptr(vm.mem_err) && vm.err == vm.mem_err) {
-        last_error_ = "MemoryError: out of memory";
-      } else {
-        last_error_ = exc_text(vm, vm.err);
+      if (format_err) {
+        if (v_is_ptr(vm.mem_err) && vm.err == vm.mem_err) {
+          last_error_ = "MemoryError: out of memory";
+        } else {
+          last_error_ = exc_text(vm, vm.err);
+        }
       }
       pyl_gc_pause_exit_check(vm, pause_d0, "Engine::guarded_from");
       return false;
