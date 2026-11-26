@@ -258,11 +258,20 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
     }
     case T_REMATCH: {
       ReMatch* m = (ReMatch*)o;
-      const char* p = v_is_byteslike(m->subject) ? (const char*)v_bl_data(m->subject)
-                                                 : ((Str*)v_ptr(m->subject))->data;
+      bool is_bl = v_is_byteslike(m->subject);
+      const char* p = is_bl ? (const char*)v_bl_data(m->subject)
+                            : ((Str*)v_ptr(m->subject))->data;
+      uint32_t slen = is_bl ? v_bl_len(m->subject) : ((Str*)v_ptr(m->subject))->len;
+      int32_t s0 = m->spans[0], s1 = m->spans[1];
+      if (!p || s0 < 0 || s1 < s0 || (uint32_t)s1 > slen) {
+        if (s0 < 0) s0 = 0;
+        if ((uint32_t)s0 > slen) s0 = (int32_t)slen;
+        if (s1 < s0) s1 = s0;
+        if ((uint32_t)s1 > slen) s1 = (int32_t)slen;
+      }
       return pyl_str_fmt(vm, "<re.Match object; span=(%d, %d), match='%.*s'>",
                          m->spans[0], m->spans[1],
-                         (int)(m->spans[1] - m->spans[0]), p + m->spans[0]);
+                         p ? (int)(s1 - s0) : 0, p ? p + s0 : "");
     }
     case T_SET: {
       Set* s = (Set*)o;

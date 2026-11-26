@@ -1617,9 +1617,10 @@ bool pyl_trygetitem(VM& vm, Value obj, Value key, Value* out) {
       Range* r = (Range*)o;
       if (!v_as_int64(vm, key, &idx)) return false;
       uint64_t cnt = range_count(r);
-      if (idx < 0) idx += (int64_t)cnt;
-      if (idx < 0 || idx >= (int64_t)cnt) return false;
-      *out = pyl_int(vm, r->start + idx * r->step);
+      __int128 pos = idx;
+      if (pos < 0) pos += (__int128)cnt;
+      if (pos < 0 || pos >= (__int128)cnt) return false;
+      *out = pyl_int(vm, (int64_t)((__int128)r->start + pos * (__int128)r->step));
       return true;
     }
     case T_INSTANCE: {
@@ -2035,28 +2036,41 @@ static void slice_bounds(VM& vm, int64_t len, Slice* s, int64_t* out_lo, int64_t
   *out_lo = lo; *out_hi = hi; *out_st = step;
 }
 
+// 切片元素个数（High-5：全无符号计算，杜绝大步长 i += st / -INT64_MIN / (hi-lo+st-1) 溢出 UB）
+static uint32_t slice_count(int64_t lo, int64_t hi, int64_t st) {  // notneedpin
+  if (st > 0) {
+    if (lo >= hi) return 0;
+    return (uint32_t)(((uint64_t)(hi - lo) - 1) / (uint64_t)st + 1);
+  }
+  if (lo <= hi) return 0;
+  uint64_t ast = (uint64_t)(-(st + 1)) + 1;
+  return (uint32_t)(((uint64_t)(lo - hi) - 1) / ast + 1);
+}
+
 static Value slice_container(VM& vm, Value obj, Slice* sl) {  // notneedpin
   if (v_is_byteslike(obj)) {  // 字节级切片（无码点表）→ 同型返回；先计数一次分配
     uint32_t n = v_bl_len(obj);
     int64_t lo, hi, st;
     slice_bounds(vm, (int64_t)n, sl, &lo, &hi, &st);
-    uint32_t cnt = 0;
-    for (int64_t i = lo; (st > 0) ? i < hi : i > hi; i += st)
-      if (i >= 0 && i < (int64_t)n) cnt++;
+    uint32_t cnt = slice_count(lo, hi, st);
     const uint8_t* src = v_bl_data(obj);
     if (v_ptr(obj)->tt == T_BYTES) {
       Bytes* out = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + cnt);
       uint32_t w = 0;
-      for (int64_t i = lo; (st > 0) ? i < hi : i > hi; i += st)
+      for (uint32_t k = 0; k < cnt; k++) {
+        int64_t i = lo + (int64_t)((__int128)k * (__int128)st);
         if (i >= 0 && i < (int64_t)n) out->data[w++] = (char)src[i];
-      out->len = cnt;
-      out->hash = str_hash(out->data, cnt);
+      }
+      out->len = w;
+      out->hash = str_hash(out->data, w);
       return v_ptrv(out);
     }
     ByteArray* out = pyl_new_bytearray(vm, nullptr, 0);
     bytearray_reserve(vm, out, cnt ? cnt : 1);
-    for (int64_t i = lo; (st > 0) ? i < hi : i > hi; i += st)
+    for (uint32_t k = 0; k < cnt; k++) {
+      int64_t i = lo + (int64_t)((__int128)k * (__int128)st);
       if (i >= 0 && i < (int64_t)n) out->data[out->size++] = src[i];
+    }
     return v_ptrv(out);
   }
   if (v_is_ptr(obj) && v_ptr(obj)->tt == T_U32STR) {  // 码点直存：切片免偏移表（2026-11-24 u32str 轮）
@@ -2070,11 +2084,7 @@ static Value slice_container(VM& vm, Value obj, Slice* sl) {  // notneedpin
     uint32_t cplen = str_cplen(s);
     int64_t lo, hi, st;
     slice_bounds(vm, (int64_t)cplen, sl, &lo, &hi, &st);
-    // 码点偏移表（按步长方向遍历）——长度不可控，用堆分配（alloca 长串会打爆 C 栈）。
-    // 2026-11-24 u32str 轮顺手修复（分配失败注入扫描实锤）：此前两块裸 vm.alloc_fn 不检查
-    // 返回值——分配失败（NULL）即解引用崩溃（str 切片在内存不足时应抛 MemoryError 而非
-    // 访问违例）。改走检查型分配（失败抛 MemoryError）；两表合并单块，
-    // 免"第二块失败时第一块泄漏"。
+    uint32_t scnt = slice_count(lo, hi, st);
     uint32_t cnt = cplen ? cplen : 1;
     size_t blk_bytes = (size_t)cnt * (sizeof(const char*) + sizeof(uint32_t));
     char* blk = (char*)pyl_realloc_checked(vm, nullptr, 0, blk_bytes);
@@ -2091,7 +2101,8 @@ static Value slice_container(VM& vm, Value obj, Slice* sl) {  // notneedpin
     StrBuf sb;
     sb.init();
     pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM 窗可抛——longjmp 出口兜底
-    for (int64_t i = lo; (st > 0) ? i < hi : i > hi; i += st) {
+    for (uint32_t k = 0; k < scnt; k++) {
+      int64_t i = lo + (int64_t)((__int128)k * (__int128)st);
       if (i < 0 || i >= (int64_t)cplen) break;
       sb.put(vm, offs[i], advs[i]);
     }
@@ -2111,10 +2122,10 @@ static Value slice_container(VM& vm, Value obj, Slice* sl) {  // notneedpin
   }
   int64_t lo, hi, st;
   slice_bounds(vm, (int64_t)n, sl, &lo, &hi, &st);
+  uint32_t scnt = slice_count(lo, hi, st);
   List* out = pyl_new_list(vm);
-  // out 到返回之间只有 push 扩容与（tuple 分支）一次元组分配——不是 GC 点，无需 pin
-  //（2026-11-25 起的判据）
-  for (int64_t i = lo; (st > 0) ? i < hi : i > hi; i += st) {
+  for (uint32_t k = 0; k < scnt; k++) {
+    int64_t i = lo + (int64_t)((__int128)k * (__int128)st);
     if (i < 0 || i >= (int64_t)n) break;
     list_push(vm, out, items[i]);
   }
@@ -2167,14 +2178,12 @@ static void list_assign_slice(VM& vm, List* l, Slice* sl, Value val) {
   // 区间为空（起止与方向矛盾，如 a[5:2:2]、a[2:5:-1]）时槽数为 0：原公式对负的 (hi - lo) 做无符号
   // 除法得 2^64-1——a[5:2:2] = [] 报 "extended slice of size 18446744073709551615"，CPython 是空操作
   //（2026-11-25，审核报告"高危 11"）
-  uint64_t slots = 0;
-  if ((st > 0 && hi > lo) || (st < 0 && lo > hi))
-    slots = st > 0 ? (uint64_t)((hi - lo + st - 1) / st) : (uint64_t)((lo - hi - st - 1) / -st);
+  uint64_t slots = slice_count(lo, hi, st);
   if (slots != vals->size)
     pyl_error(vm, EXC_VALUE, "attempt to assign sequence of size %u to extended slice of size %llu",
               vals->size, (unsigned long long)slots);
   for (uint64_t k = 0; k < slots; k++) {
-    uint64_t idx = (uint64_t)(lo + (int64_t)k * st);
+    int64_t idx = lo + (int64_t)((__int128)k * (__int128)st);
     l->items[idx] = vals->items[k];
     gc_barrier(vm, (GCObject*)l, vals->items[k]);
   }
@@ -2191,12 +2200,13 @@ static void list_del_slice(VM& vm, List* l, Slice* sl) {  // notneedpin
     return;
   }
   // 步长删除：标记后压缩
-  // 检查型分配（2026-11-24 P4）：裸 alloc_fn 失败即 memset(NULL) 崩溃——
-  // 改走检查型分配（失败抛 MemoryError）
   bool* drop = (bool*)pyl_realloc_checked(vm, nullptr, 0, n ? n : 1);
   memset(drop, 0, n ? n : 1);
-  for (int64_t i = lo; (st > 0) ? i < hi : i > hi; i += st)
+  uint32_t scnt = slice_count(lo, hi, st);
+  for (uint32_t k = 0; k < scnt; k++) {
+    int64_t i = lo + (int64_t)((__int128)k * (__int128)st);
     if (i >= 0 && i < (int64_t)n) drop[i] = true;
+  }
   uint32_t w = 0;
   for (uint32_t i = 0; i < n; i++) {
     if (!drop[i]) l->items[w++] = l->items[i];
@@ -2253,17 +2263,15 @@ static void bytearray_assign_slice(VM& vm, ByteArray* b, Slice* sl, Value val) {
     b->size = need;
     return;
   }
-  // 步长切片：槽数必须与值数一致（CPython 语义）；空区间槽数为 0（同 list_assign_slice）
-  uint64_t slots = 0;
-  if ((st > 0 && hi > lo) || (st < 0 && lo > hi))
-    slots = st > 0 ? (uint64_t)((hi - lo + st - 1) / st) : (uint64_t)((lo - hi - st - 1) / -st);
+  // 步长切片：槽数必须与值数一致；空区间槽数为 0（同 list_assign_slice）
+  uint64_t slots = slice_count(lo, hi, st);
   if (slots != vlen)
     pyl_error(vm, EXC_VALUE,
               "attempt to assign bytes of size %u to extended slice of size %llu",
               vlen, (unsigned long long)slots);
   const uint8_t* src = tmp ? tmp->data : v_bl_data(val);
   for (uint64_t k = 0; k < slots; k++)
-    b->data[(uint64_t)(lo + (int64_t)k * st)] = src[k];
+    b->data[lo + (int64_t)((__int128)k * (__int128)st)] = src[k];
 }
 
 static void bytearray_del_slice(VM& vm, ByteArray* b, Slice* sl) {  // notneedpin
@@ -2276,12 +2284,13 @@ static void bytearray_del_slice(VM& vm, ByteArray* b, Slice* sl) {  // notneedpi
     b->size = n - (uint32_t)(hi - lo);
     return;
   }
-  // 检查型分配（2026-11-24 P4）：裸 alloc_fn 失败即 memset(NULL) 崩溃——
-  // 改走检查型分配（失败抛 MemoryError）
   bool* drop = (bool*)pyl_realloc_checked(vm, nullptr, 0, n ? n : 1);
   memset(drop, 0, n ? n : 1);
-  for (int64_t i = lo; (st > 0) ? i < hi : i > hi; i += st)
+  uint32_t scnt = slice_count(lo, hi, st);
+  for (uint32_t k = 0; k < scnt; k++) {
+    int64_t i = lo + (int64_t)((__int128)k * (__int128)st);
     if (i >= 0 && i < (int64_t)n) drop[i] = true;
+  }
   uint32_t w = 0;
   for (uint32_t i = 0; i < n; i++)
     if (!drop[i]) b->data[w++] = b->data[i];
@@ -2361,10 +2370,11 @@ Value pyl_getitem(VM& vm, Value obj, Value key) {
         Range* r = (Range*)o;
         if (v_as_int64(vm, key, &idx)) {
           uint64_t cnt = range_count(r);
-          if (idx < 0) idx += (int64_t)cnt;
-          if (idx < 0 || idx >= (int64_t)cnt)
+          __int128 pos = idx;
+          if (pos < 0) pos += (__int128)cnt;
+          if (pos < 0 || pos >= (__int128)cnt)
             pyl_error(vm, EXC_INDEX, "range object index out of range");
-          return pyl_int(vm, r->start + idx * r->step);
+          return pyl_int(vm, (int64_t)((__int128)r->start + pos * (__int128)r->step));
         }
         pyl_error(vm, EXC_TYPE, "range indices must be integers, not %s", pyl_type_name(vm, key));
       }
@@ -2686,10 +2696,10 @@ bool pyl_contains(VM& vm, Value item, Value container) {
           pyl_error(vm, EXC_TYPE, "'in <range>' requires integer as left operand, not %s", pyl_type_name(vm, item));
         if (r->step > 0) {
           if (i < r->start || i >= r->stop) return false;
-          return (i - r->start) % r->step == 0;
+          return ((__int128)i - (__int128)r->start) % (__int128)r->step == 0;
         }
         if (i > r->start || i <= r->stop) return false;
-        return (r->start - i) % (-r->step) == 0;
+        return ((__int128)r->start - (__int128)i) % (-(__int128)r->step) == 0;
       }
       case T_INSTANCE: {
         Instance* in = (Instance*)o;
@@ -2903,6 +2913,7 @@ bool pyl_iternext(VM& vm, Value iter, Value* out) {
     Iter tmp;
     tmp.h.tt = T_ITER;
     tmp.src = iter; tmp.pos = 0;
+    tmp.gen = (o->tt == T_DICT) ? ((Dict*)o)->gen : 0;
     return iter_builtin_next(vm, &tmp, out);
   }
   pyl_error(vm, EXC_TYPE, "'%s' object is not an iterator", pyl_type_name(vm, iter));

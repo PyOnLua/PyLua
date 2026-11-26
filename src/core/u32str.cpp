@@ -141,17 +141,24 @@ U32Str* pyl_u32str_repeat(VM& vm, U32Str* u, int64_t n) {  // notneedpin
 }
 
 // ---------------- 比较 / 子串（全部零分配）----------------
-// 切片：边界由调用方 slice_bounds 钳位（越界位跳过——bytes 分支同型）
+// 切片：边界由调用方 slice_bounds 钳位，用无符号计数避免大步长 i += st 有符号溢出 UB（High-5）
 U32Str* pyl_u32str_slice(VM& vm, U32Str* u, int64_t lo, int64_t hi, int64_t st) {  // notneedpin
-  int64_t n = (int64_t)u->len;
   uint32_t cnt = 0;
-  for (int64_t i = lo; (st > 0) ? i < hi : i > hi; i += st)
-    if (i >= 0 && i < n) cnt++;
+  if (st > 0) {
+    if (lo < hi) cnt = (uint32_t)(((uint64_t)(hi - lo) - 1) / (uint64_t)st + 1);
+  } else {
+    if (lo > hi) {
+      uint64_t ast = (uint64_t)(-(st + 1)) + 1;
+      cnt = (uint32_t)(((uint64_t)(lo - hi) - 1) / ast + 1);
+    }
+  }
   U32Str* out = pyl_u32str_alloc(vm, cnt);
   uint32_t w = 0;
-  for (int64_t i = lo; (st > 0) ? i < hi : i > hi; i += st)
-    if (i >= 0 && i < n) out->data[w++] = u->data[i];
-  pyl_u32str_finalize(out, cnt);
+  for (uint32_t k = 0; k < cnt; k++) {
+    int64_t i = lo + (int64_t)((__int128)k * (__int128)st);
+    if (i >= 0 && i < (int64_t)u->len) out->data[w++] = u->data[i];
+  }
+  pyl_u32str_finalize(out, w);
   return out;
 }
 
