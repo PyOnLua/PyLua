@@ -1194,7 +1194,8 @@ static bool match_group_index(VM& vm, ReMatch* m, Value v, uint32_t* out) {  // 
     pyl_error(vm, EXC_INDEX, "no such group");
   }
   int64_t g;
-  if (!v_as_int64(vm, v, &g) || g < 0 || (uint32_t)g > m->ngrp)
+  // 与 int64 比（2026-11-26，中低危清单）：原先先截成 uint32 再比——group(2**32) 截成 0，返回整段匹配
+  if (!v_as_int64(vm, v, &g) || g < 0 || g > (int64_t)m->ngrp)
     pyl_error(vm, EXC_INDEX, "no such group");
   *out = (uint32_t)g;
   return true;
