@@ -1521,7 +1521,13 @@ struct Codegen {
     child.bound = bound;
     child.global_decl = gdecl;
     child.nonlocal_decl = nldecl;
-    for (Str* s : order) child.locals.push_back({s, (uint8_t)child.locals.size(), false});
+    for (Str* s : order) {
+      // global/nonlocal 声明名不得成为局部寄存器（同 gen_def；2026-11-26，中低危清单：类体漏了
+      // 这一句——名字留一个永不写入的槽，被下面的字典构造循环塞进类字典成了哨兵键，类体内的
+      // nonlocal 赋值也落进这个槽而到不了外层）
+      if (gdecl.count(s) || nldecl.count(s)) continue;
+      child.locals.push_back({s, (uint8_t)child.locals.size(), false});
+    }
     child.nregs = (int)child.locals.size() + 1;
     if (e->c) {
       for (Node* s : e->c->kids) {

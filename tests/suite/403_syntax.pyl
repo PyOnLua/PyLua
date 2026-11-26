@@ -1,0 +1,140 @@
+import asyncio, os, subprocess, sys
+# 403_syntax — 审核报告中低危·词法/语法一组。期望由 CPython 生成。
+# ① raw 串：反斜杠与下一个字符成对保留
+s = r"a\"b"
+print(len(s), s == 'a\\"b', s, len(r"\\"), r"\\" == "\\\\", len(r"""a\""""), rb"a\"b" == b'a\\"b')
+print(rf"x\"{1}" == 'x\\"1', r"\/", len(r"\\\""))
+# ② from m import (a,)：括号内尾随逗号
+from trail_mod_403 import (a,)
+from trail_mod_403 import (a, b, )
+from trail_mod_403 import (a as p, b as q,)
+from trail_mod_403 import a, b
+print(a, b, p, q)
+# ③ from ... import x：合法语法，在 __main__ 里是运行期 ImportError（原先是编译期 SyntaxError）
+for stmt in ("from ... import x", "from .... import x", "from .. import y", "from . import z"):
+    try:
+        exec(stmt)
+        print("ok")
+    except ImportError as e:
+        print("ImportError", "relative" in str(e) or "beyond" in str(e))
+    except SyntaxError as e:
+        print("SyntaxError")
+# ④ @deco 修饰 async def
+def deco(f):
+    async def wrap(*args):
+        return ("deco",) + (await f(*args),)
+    return wrap
+@deco
+async def af(n):
+    return n * 2
+print(asyncio.run(af(21)))
+@deco
+async def ag():
+    return "g"
+print(asyncio.run(ag()))
+class CD:
+    def __init__(self):
+        self.log = []
+    def __call__(self, f):
+        async def wrap(*a):
+            self.log.append("w")
+            return await f(*a)
+        return wrap
+cd = CD()
+@cd
+async def ah():
+    return "h"
+print(asyncio.run(ah()), cd.log)
+# ⑤ 形参表与装饰器后的非法语法：编译期 SyntaxError。本实现对 exec/compile 里的语法错误会往
+# stderr 打诊断（既有设计），套件合并 stderr 比较，所以改成子进程跑：退出码非零且 stderr 含 SyntaxError
+exe = os.path.abspath(sys.executable)
+tmpdir = "tmp_403_syntax"
+try:
+    os.mkdir(tmpdir)
+except OSError:
+    pass
+def run(src, n):
+    p = os.path.join(tmpdir, "s%02d.py" % n)
+    f = open(p, "w")  # 本实现里文件不 close 不落盘
+    f.write(src + "\n")
+    f.close()
+    r = subprocess.run('%s %s' % (exe, p), capture_output=True)  # 不加引号：本实现的 subprocess 走 cmd /c，带引号的整串会被 cmd 吃掉首尾引号
+    os.remove(p)
+    plc = p[:-3] + ".plc"
+    if os.path.exists(plc):
+        os.remove(plc)
+    return r.returncode, r.stderr
+bad = [
+    "@deco\nx = 1",
+    "@deco\nasync x = 1",
+    "@deco\nlambda: 0",
+    "def d(a, a): pass",
+    "def d(a, *, b, a): pass",
+    "def d(*a, *b): pass",
+    "def d(*a, *, c): pass",
+    "def d(*, c, *d): pass",
+    "def d(**a, **b): pass",
+    "def d(a, **b, c): pass",
+    "def d(a, **b, *c): pass",
+    "def d(a=1, b): pass",
+    "d = lambda a, a: 0",
+    "d = lambda *a, *b: 0",
+    "d = lambda **a, **b: 0",
+    "d = lambda a=1, b: 0",
+    "d = lambda a, **k, b: 0",
+    "from m import a, ",
+]
+for i, src in enumerate(bad):
+    rc, err = run(src, i)
+    print(i, rc != 0 and "SyntaxError" in str(err))
+good = [
+    "def d(a, b, *, c, d2=1): pass\nprint('g0')",
+    "def d(a=1, *, b): pass\nprint('g1')",
+    "def d(*a, b, c=2, **k): pass\nprint('g2')",
+    "d = lambda a=1, *b, c, d2=2, **k: 0\nprint('g3')",
+    "d = lambda a, b=2, *c, d2=3: 0\nprint('g4')",
+]
+for i, src in enumerate(good):
+    rc, err = run(src, 100 + i)
+    print("ok", rc == 0 and "SyntaxError" not in str(err))
+os.rmdir(tmpdir)
+# ⑥ 类体内的 global / nonlocal 声明：名字不进类字典（原先留一个永不写入的槽，成了哨兵键），
+# 写入走全局 / 外层（原先 nonlocal 赋值落进那个槽，到不了外层）
+x = 0
+class C:
+    y = 1
+    global x
+    x = 5
+print(x, hasattr(C, "y"), hasattr(C, "x"), "x" in dir(C), "y" in dir(C))
+try:
+    print(C.x)
+except AttributeError:
+    print("AttributeError")
+def outer():
+    z = 0
+    class D:
+        nonlocal z
+        z = 9
+        w = 2
+    return z, hasattr(D, "w"), hasattr(D, "z")
+print(outer())
+def outer2():
+    a = 1
+    class E:
+        global g
+        g = 7
+        nonlocal a
+        a += 10
+        b = 3
+    return a
+print(outer2(), g)
+class F:
+    v = 1
+    def m(self):
+        return v
+print(F.v)
+try:
+    F().m()
+    print("no error")
+except NameError:
+    print("NameError")
