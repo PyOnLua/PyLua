@@ -335,17 +335,22 @@ static Value rd_randrange(VM& vm, uint32_t args_base, int nargs, Dict*) {  // no
       pyl_error(vm, EXC_TYPE, "randrange step must be int");
   }
   if (step == 0) pyl_error(vm, EXC_VALUE, "randrange() arg 3 must not be zero");
-  int64_t width = stop - start;
-  int64_t n;
+  // 宽度与元素个数按 128 位算（2026-11-26，中低危清单）：stop - start 与 (width + step - 1) / step
+  // 在 i64 里回绕——randrange(-(2**62), 2**62) 被判成空区间
+  __int128 width = (__int128)stop - start;
+  unsigned __int128 n;
   if (step > 0) {
     if (width <= 0) pyl_error(vm, EXC_VALUE, "empty range for randrange()");
-    n = (width + step - 1) / step;
+    n = (unsigned __int128)((width + step - 1) / step);
   } else {
     if (width >= 0) pyl_error(vm, EXC_VALUE, "empty range for randrange()");
-    n = (width + step + 1) / step;
+    n = (unsigned __int128)((width + step + 1) / step);
   }
-  if (n <= 0) pyl_error(vm, EXC_VALUE, "empty range for randrange()");
-  return pyl_int(vm, start + step * (int64_t)(rng_next() % (uint64_t)n));
+  if (n == 0) pyl_error(vm, EXC_VALUE, "empty range for randrange()");
+  // 区间落在 i64 定义域内 → 元素数不超过 2^64 - 1，64 位随机数取模即可
+  unsigned __int128 k = rng_next() % (uint64_t)n;
+  __int128 val = (__int128)start + (__int128)step * (__int128)k;  // 落在 [start, stop) 内：必在 i64 域
+  return pyl_int(vm, (int64_t)val);
 }
 // uniform(a, b)：[a, b) 均匀浮点（int 实参自动升 float）
 static Value rd_uniform(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
