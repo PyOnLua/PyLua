@@ -148,12 +148,31 @@ static void test_env() {
   printf("[apiguard] env: done\n");
 }
 
+// ---- ⑤ 异常 __str__ 再抛：exc_text ↔ guarded_from 不得互递归栈溢出 ----
+static void test_exc_str() {
+  pylua::Engine eng;
+  eng.run_source(R"(
+class BadExc(Exception):
+    def __str__(self):
+        raise BadExc()
+def boom():
+    raise BadExc()
+)");
+  int out = 0;
+  bool ok = eng.try_call<int>(&out, "boom");
+  expect(!ok, "exc_str try_call fails", ok ? "true" : "false");
+  expect(eng.last_error().find("<exception in str()>") != std::string::npos,
+         "exc_str fallback msg", eng.last_error());
+  printf("[apiguard] exc_str: done\n");
+}
+
 int main(int argc, char** argv) {
   const char* only = argc > 1 ? argv[1] : nullptr;
   if (!only || strcmp(only, "nargs") == 0) test_nargs();
   if (!only || strcmp(only, "self") == 0) test_self();
   if (!only || strcmp(only, "from") == 0) test_from();
   if (!only || strcmp(only, "env") == 0) test_env();
+  if (!only || strcmp(only, "exc_str") == 0) test_exc_str();
   if (g_fails == 0) {
     printf("== apiguard smoke OK ==\n");
     return 0;
