@@ -1,0 +1,72 @@
+# 427: metaclass（一）——class M(type) 可建立、元类推导与冲突、type(C)、isinstance(C, M)。
+# 期望输出由 CPython 3.15.2 生成。
+def attempt(label, fn):
+    try:
+        r = fn()
+        print(label, '-> OK', r)
+    except TypeError as e:
+        print(label, '-> TypeError:', e)
+
+class M1(type):
+    pass
+
+class M2(M1):
+    pass
+
+class M3(type):
+    pass
+
+class A(metaclass=M1):
+    pass
+
+class B(metaclass=M3):
+    pass
+
+class Sub(A):
+    pass
+
+class WithM2(A):
+    pass
+
+print(type(M1).__name__, type(A).__name__, type(Sub).__name__, type(int).__name__, type(type).__name__)
+print(type(WithM2).__name__, A.__class__ is M1, Sub.__class__ is M1)
+print(M1.__mro__ == (M1, type, object), M2.__mro__[1] is M1, M1.__bases__ == (type,))
+print(type(A).__name__, type(object).__name__, isinstance(M1, type), issubclass(M1, type))
+
+def f_conflict():
+    class X(A, B):
+        pass
+    return type(X).__name__
+
+def f_explicit():
+    class Z(A, B, metaclass=None):
+        pass
+    return type(Z).__name__
+
+class MBoth(M1, M3):
+    pass
+
+def f_explicit_ok():
+    class Z(A, B, metaclass=MBoth):
+        pass
+    return type(Z).__name__
+
+def f_explicit_not_sub():
+    class Z(A, B, metaclass=M1):
+        pass
+    return type(Z).__name__
+
+attempt('conflict', f_conflict)
+attempt('explicit ok', f_explicit_ok)
+attempt('explicit not subclass', f_explicit_not_sub)
+# 注：元类位置是 int、基类是 object()/42 这三条取决于"建类 = 调用元类"，在用例 428 覆盖
+
+seen = []
+class Hook:
+    def __init_subclass__(cls, **kw):
+        seen.append(dict(kw))
+
+class E(Hook, metaclass=M1, extra=1):
+    pass
+
+print('class stmt kwds to init_subclass:', seen, type(E).__name__)

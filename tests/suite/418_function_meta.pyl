@@ -1,0 +1,23 @@
+# 418: 函数元数据（一）——__globals__、__module__（期望输出由 CPython 3.15.2 生成）
+x = 1
+
+def outer():
+    def inner():
+        return 2
+    return inner
+
+f = outer()
+print(f.__globals__ is globals(), type(f.__globals__) == dict)
+print(f.__module__, f.__globals__['__name__'] == f.__module__)
+print(f.__globals__['x'])
+f.__globals__['y'] = 3
+print(y, 'y' in globals())
+
+class C:
+    def m(self):
+        pass
+
+print(C.m.__module__, C.m.__globals__ is globals())
+print((lambda: 0).__module__)
+f.__module__ = 'other'
+print(f.__module__, '__module__' in f.__dict__)

@@ -90,6 +90,18 @@ struct Parser {
     kids[start] = n;
   }
 
+  // 函数 docstring：CPython 里文档串是代码对象的常量、不作为语句执行（函数体内引用 __doc__
+  // 取到的是模块全局 __doc__）。原先脱糖成局部绑定 __doc__ = "..."，外部读不到 f.__doc__；
+  // 现记到函数节点（Node.doc）并从体里摘除，codegen 落 Proto.doc
+  void capture_docstring(Node* fn, size_t start) {
+    std::vector<Node*>& kids = fn->kids;
+    if (kids.size() <= start) return;
+    Node* s = kids[start];
+    if (s->kind != NK_ExprStmt || !s->a || s->a->kind != NK_Str) return;
+    fn->doc = s->a->str;
+    kids.erase(kids.begin() + (std::ptrdiff_t)start);
+  }
+
   Node* parse_module() {
     Node* m = nd(NK_Block);
     while (!at(TK_EOF)) {
@@ -175,6 +187,15 @@ struct Parser {
       }
       if (!target) return nullptr;
       if (deco_async) target->async_fn = true;
+      if (!decos.empty()) {
+        // 首行号（函数的 co_firstlineno、类的 __firstlineno__）记首个装饰器所在行（CPython 3.9+ 同）。
+        // parse_class 已按 class 行注入了 __firstlineno__ 赋值，这里改写它的字面量
+        target->deco_line = decos[0]->line;
+        if (target->kind == NK_Class && target->c && target->c->kids.size() > 1) {
+          Node* fa = target->c->kids[1];
+          if (fa->kind == NK_Assign && fa->a && fa->a->kind == NK_Num) fa->a->ival = (int64_t)target->deco_line;
+        }
+      }
       Str* tname = target->str;  // 包装前捕获 def/class 名
       for (int i = (int)decos.size() - 1; i >= 0; i--) {
         Node* call = nd(NK_Call);
@@ -707,7 +728,7 @@ struct Parser {
     if (!blk) return nullptr;
     n->ival = (int64_t)n->kids.size();
     n->kids.insert(n->kids.end(), blk->kids.begin(), blk->kids.end());
-    desugar_docstring(n->kids, (size_t)n->ival);  // 函数 docstring（局部 __doc__）
+    capture_docstring(n, (size_t)n->ival);  // 函数 docstring → 节点字段（codegen 落 Proto.doc）
     return n;
   }
 
@@ -720,9 +741,32 @@ struct Parser {
     if (at_op(P_LP)) {
       advance();
       while (!at_op(P_RP)) {
-        Node* b = parse_expr();
-        if (!b) return nullptr;
-        n->kids.push_back(b);
+        // 类头（3.11+）：普通表达式是基类；name=value 与 **expr 是类关键字参数——与调用实参同一
+        // 套节点标记（值节点 kwarg / dstar，名字进 names），代码生成时汇成字典、经 __create_class__
+        // 第 5 参传给 __init_subclass__（metaclass= 由元类阶段处理）
+        if (at_op(P_STAR)) {
+          err = {cur().line, "iterable unpacking in class bases is not supported"};
+          return nullptr;
+        } else if (at_op(P_DSTAR)) {
+          advance();
+          Node* b = parse_expr();
+          if (!b) return nullptr;
+          b->dstar = true;
+          n->kids.push_back(b);
+        } else if (at(TK_NAME) && peek().kind == TK_OP && peek().op == P_ASSIGN) {
+          Str* nm = cur().str;
+          advance();
+          advance();
+          Node* val = parse_expr();
+          if (!val) return nullptr;
+          n->names.push_back(nm);
+          val->kwarg = true;
+          n->kids.push_back(val);
+        } else {
+          Node* b = parse_expr();
+          if (!b) return nullptr;
+          n->kids.push_back(b);
+        }
         if (at_op(P_COMMA)) { advance(); continue; }
         break;
       }
@@ -744,6 +788,30 @@ struct Parser {
       a->kids.push_back(tgt);
       a->a = de;
       n->c->kids.insert(n->c->kids.begin(), a);
+    }
+    // __module__：CPython 编译器在类体最前面生成 __module__ = __name__（读所在模块的全局名；
+    // 落类字典、排第一）。__qualname__ 不在此处——3.13+ 起它是类对象的槽位，由代码生成器经
+    // __create_class__ 的第 4 参传入
+    {
+      Node* ma = nd(NK_Assign);
+      Node* mt = nd(NK_Name);
+      mt->str = pyl_str_c(vm, "__module__");
+      Node* mn = nd(NK_Name);
+      mn->str = pyl_str_c(vm, "__name__");
+      ma->kids.push_back(mt);
+      ma->a = mn;
+      n->c->kids.insert(n->c->kids.begin(), ma);
+      // __firstlineno__（3.13+）：class 语句所在行——CPython 编译器同样在类体里生成这条赋值
+      // （排在 __module__ 之后；装饰器不计——记的是 class 关键字所在行）
+      Node* fa = nd(NK_Assign);
+      Node* ft = nd(NK_Name);
+      ft->str = pyl_str_c(vm, "__firstlineno__");
+      Node* fv = nd(NK_Num);
+      fv->ival = (int64_t)n->line;
+      fv->op = 0;
+      fa->kids.push_back(ft);
+      fa->a = fv;
+      n->c->kids.insert(n->c->kids.begin() + 1, fa);
     }
     return n;
   }

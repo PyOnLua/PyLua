@@ -3,7 +3,7 @@
 ((), 5) ((1, 2), 5) ((1,), 7)
 12
 pos rejected: kwf() takes 1 positional argument but 2 were given
-missing: kwf() missing required keyword-only argument: 'c'
+missing: kwf() missing 1 required keyword-only argument: 'c'
 1 [2, 3, 4]
 ['a', 'b'] c
 0 [1, 2, 3, 4] 5

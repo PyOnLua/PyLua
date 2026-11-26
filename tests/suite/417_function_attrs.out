@@ -1,0 +1,9 @@
+7 f 7 True
+renamed True False dflt
+[1, 2] True True
+my doc
+mymod
+False False
+AttributeError
+True 3
+3 {'k': [1, 2]}

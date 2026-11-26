@@ -103,12 +103,13 @@ static void mark_obj_gray(VM& vm, GCObject* o) {  // notneedpin
           case T_LIST: { List* l = (List*)h; for (uint32_t i2 = 0; i2 < l->size; i2++) if (v_is_ptr(l->items[i2]) && v_ptr(l->items[i2]) == o) { fld = "items"; break; } break; }
           case T_TUPLE: { Tuple* t2 = (Tuple*)h; for (uint32_t i2 = 0; i2 < t2->len; i2++) if (v_is_ptr(t2->items[i2]) && v_ptr(t2->items[i2]) == o) { fld = "items"; break; } break; }
           case T_DICT: { Dict* d2 = (Dict*)h; for (uint32_t i2 = 0; i2 < d2->esize; i2++) { if (d2->entries[i2].k == VAL_UNDEF) continue; if (v_is_ptr(d2->entries[i2].k) && v_ptr(d2->entries[i2].k) == o) { fld = "entry.k"; break; } if (v_is_ptr(d2->entries[i2].v) && v_ptr(d2->entries[i2].v) == o) { fld = "entry.v"; break; } } break; }
-          case T_INSTANCE: { Instance* in2 = (Instance*)h; if (v_is_ptr(v_ptrv(in2->type)) && v_ptr(v_ptrv(in2->type)) == o) fld = "type"; else if (in2->attrs == (Dict*)o) fld = "attrs"; break; }
+          case T_INSTANCE: { Instance* in2 = (Instance*)h; if (v_is_ptr(v_ptrv(in2->type)) && v_ptr(v_ptrv(in2->type)) == o) fld = "type"; else if (in2->attrs == (Dict*)o) fld = "attrs"; else if (v_is_ptr(in2->payload) && v_ptr(in2->payload) == o) fld = "payload"; break; }
           case T_MODULE: { Module* m2 = (Module*)h; if (m2->globals == (Dict*)o) fld = "globals"; break; }
           case T_ITER: { Iter* it2 = (Iter*)h; if (v_is_ptr(it2->src) && v_ptr(it2->src) == o) fld = "src"; break; }
           case T_DICTVIEW: { DictView* dv = (DictView*)h; if (v_ptr(v_ptrv(dv->d)) == o) fld = "d"; break; }
-          case T_PROTO: { Proto* p2 = (Proto*)h; for (uint32_t i2 = 0; i2 < p2->nk && !fld; i2++) if (v_is_ptr(p2->k[i2]) && v_ptr(p2->k[i2]) == o) fld = "k"; if (!fld && p2->ics) for (uint32_t i2 = 0; i2 < p2->ncode && !fld; i2++) if (p2->ics[i2].valid && v_is_ptr(p2->ics[i2].val) && v_ptr(p2->ics[i2].val) == o) fld = "ic.val"; if (!fld) for (uint32_t i2 = 0; i2 < p2->nprotos && !fld; i2++) if ((GCObject*)p2->protos[i2] == o) fld = "protos"; break; }
-          case T_FUNCTION: { Function* f2 = (Function*)h; if ((GCObject*)f2->p == o) fld = "p"; else if (f2->defaults && (GCObject*)f2->defaults == o) fld = "defaults"; else if (f2->kw_defaults && (GCObject*)f2->kw_defaults == o) fld = "kw_defaults"; else for (uint32_t i2 = 0; i2 < f2->nupvals && !fld; i2++) if ((GCObject*)f2->upvals[i2] == o) fld = "upvals"; break; }
+          case T_PROTO: { Proto* p2 = (Proto*)h; if ((GCObject*)p2->name == o) fld = "name"; else if ((GCObject*)p2->source == o) fld = "source"; else if ((GCObject*)p2->module_name == o) fld = "module_name"; else if ((GCObject*)p2->doc == o) fld = "doc"; else if ((GCObject*)p2->qualname == o) fld = "qualname"; else if ((GCObject*)p2->annot == o) fld = "annot"; for (uint32_t i2 = 0; i2 < p2->nk && !fld; i2++) if (v_is_ptr(p2->k[i2]) && v_ptr(p2->k[i2]) == o) fld = "k"; if (!fld && p2->ics) for (uint32_t i2 = 0; i2 < p2->ncode && !fld; i2++) if (p2->ics[i2].valid && v_is_ptr(p2->ics[i2].val) && v_ptr(p2->ics[i2].val) == o) fld = "ic.val"; if (!fld) for (uint32_t i2 = 0; i2 < p2->nprotos && !fld; i2++) if ((GCObject*)p2->protos[i2] == o) fld = "protos"; break; }
+          case T_FUNCTION: { Function* f2 = (Function*)h; if ((GCObject*)f2->p == o) fld = "p"; else if (f2->defaults && (GCObject*)f2->defaults == o) fld = "defaults"; else if (f2->kw_defaults && (GCObject*)f2->kw_defaults == o) fld = "kw_defaults"; else if (f2->attrs && (GCObject*)f2->attrs == o) fld = "attrs"; else if (f2->slots && (GCObject*)f2->slots == o) fld = "slots"; else for (uint32_t i2 = 0; i2 < f2->nupvals && !fld; i2++) if ((GCObject*)f2->upvals[i2] == o) fld = "upvals"; break; }
+          case T_TYPE: { Type* t3 = (Type*)h; if ((GCObject*)t3->dict == o) fld = "dict"; else if ((GCObject*)t3->name == o) fld = "name"; else if (t3->meta == (Type*)o) fld = "meta"; else if ((GCObject*)t3->qualname == o) fld = "qualname"; else { for (uint32_t i2 = 0; i2 < t3->nmro && !fld; i2++) if ((GCObject*)t3->mro[i2] == o) fld = "mro"; for (uint32_t i2 = 0; t3->bases && i2 < t3->nbases && !fld; i2++) if ((GCObject*)t3->bases[i2] == o) fld = "bases"; } break; }
           case T_BOUND: { Bound* b2 = (Bound*)h; if (v_is_ptr(b2->self) && v_ptr(b2->self) == o) fld = "self"; else if (v_is_ptr(b2->func) && v_ptr(b2->func) == o) fld = "func"; break; }
           case T_WRAPPER: { Wrapper* w2 = (Wrapper*)h; if (v_is_ptr(w2->a) && v_ptr(w2->a) == o) fld = "a"; else if (v_is_ptr(w2->b) && v_ptr(w2->b) == o) fld = "b"; break; }
           case T_UPVAL: { Upvalue* u2 = (Upvalue*)h; if (v_is_ptr(u2->closed) && v_ptr(u2->closed) == o) fld = "closed"; else if (u2->slot && v_is_ptr(*u2->slot) && v_ptr(*u2->slot) == o) fld = "slot*"; break; }
@@ -321,6 +322,8 @@ static void gc_trav_proto(VM& vm, GCObject* o) {  // notneedpin
   if (p->name) gc_mark_value(vm, v_ptrv(p->name));
   if (p->source) gc_mark_value(vm, v_ptrv(p->source));
   if (p->module_name) gc_mark_value(vm, v_ptrv(p->module_name));
+  if (p->doc) gc_mark_value(vm, v_ptrv(p->doc));
+  if (p->qualname) gc_mark_value(vm, v_ptrv(p->qualname));
   // 五个数组判空（2026-11-26，审核报告致命 18）：分配失败留下的"计数非零、指针为空"的
   // 半建 Proto 不得在遍历时取下标——与 gc_trav_function 同型；构造点已改成成对写入，这是兜底
   if (p->k)
@@ -354,6 +357,8 @@ static void gc_trav_function(VM& vm, GCObject* o) {  // notneedpin
     if (f->upvals[i]) gc_mark_value(vm, v_ptrv(f->upvals[i]));
   if (f->defaults) gc_mark_value(vm, v_ptrv(f->defaults));
   if (f->kw_defaults) gc_mark_value(vm, v_ptrv(f->kw_defaults));
+  if (f->attrs) gc_mark_value(vm, v_ptrv(f->attrs));
+  if (f->slots) gc_mark_value(vm, v_ptrv(f->slots));
 }
 static void gc_trav_native(VM& vm, GCObject* o) {  // notneedpin
   if (((Native*)o)->name) gc_mark_value(vm, v_ptrv(((Native*)o)->name));  // 判空化（2026-11-23，半建窗）
@@ -383,11 +388,16 @@ static void gc_trav_type(VM& vm, GCObject* o) {  // notneedpin
   if (t->dict) gc_mark_value(vm, v_ptrv(t->dict));
   for (uint32_t i = 0; i < t->nmro; i++)
     if (t->mro[i]) gc_mark_value(vm, v_ptrv(t->mro[i]));
+  if (t->meta) gc_mark_value(vm, v_ptrv(t->meta));
+  if (t->qualname) gc_mark_value(vm, v_ptrv(t->qualname));
+  for (uint32_t i = 0; i < t->nbases && t->bases; i++)
+    if (t->bases[i]) gc_mark_value(vm, v_ptrv(t->bases[i]));
 }
 static void gc_trav_instance(VM& vm, GCObject* o) {  // notneedpin
   Instance* in = (Instance*)o;
   if (in->type) gc_mark_value(vm, v_ptrv(in->type));  // 判空化（2026-11-23，半建窗）
   if (in->attrs) gc_mark_value(vm, v_ptrv(in->attrs));
+  if (v_is_ptr(in->payload)) gc_mark_value(vm, in->payload);  // VAL_UNDEF/立即数载荷非指针
 }
 static void gc_trav_module(VM& vm, GCObject* o) {  // notneedpin
   Module* m = (Module*)o;
@@ -702,26 +712,34 @@ static void report_still_referenced(VM& vm, GCObject* victim) {  // notneedpin
         break;
       }
       case T_INSTANCE: hit = refs_value(v_ptrv(((Instance*)o)->type))
-                         || (GCObject*)((Instance*)o)->attrs == victim; break;  // 2026-11-23 扩 attrs
+                         || (GCObject*)((Instance*)o)->attrs == victim  // 2026-11-23 扩 attrs
+                         || (v_is_ptr(((Instance*)o)->payload) && v_ptr(((Instance*)o)->payload) == victim); break;
       case T_MODULE: hit = (GCObject*)((Module*)o)->globals == victim
                          || refs_value(v_ptrv(((Module*)o)->name)); break;  // 2026-11-23 扩
       case T_TYPE: {
         Type* t = (Type*)o;
         hit = (GCObject*)t->dict == victim || refs_value(v_ptrv(t->name));  // 2026-11-23 扩
         for (uint32_t i = 0; i < t->nmro && !hit; i++) hit = refs_value(v_ptrv(t->mro[i]));
+        if (!hit && t->meta) hit = refs_value(v_ptrv(t->meta));
+        if (!hit && t->qualname) hit = refs_value(v_ptrv(t->qualname));
+        for (uint32_t i = 0; !hit && t->bases && i < t->nbases; i++) hit = refs_value(v_ptrv(t->bases[i]));
         break;
       }
       case T_FUNCTION: {
         Function* f = (Function*)o;
         hit = refs_value(v_ptrv(f->p)) || (GCObject*)f->defaults == victim
-            || (GCObject*)f->kw_defaults == victim;  // 2026-11-23 扩
+            || (GCObject*)f->kw_defaults == victim  // 2026-11-23 扩
+            || (GCObject*)f->attrs == victim
+            || (GCObject*)f->slots == victim;
         for (uint32_t i = 0; i < f->nupvals && !hit; i++) hit = (GCObject*)f->upvals[i] == victim;
         break;
       }
       case T_PROTO: {  // 2026-11-23 扩：k/protos/ics/name/source（prelude 编译窗）
         Proto* p2 = (Proto*)o;
         hit = refs_value(v_ptrv(p2->name)) || refs_value(v_ptrv(p2->source))
-            || refs_value(v_ptrv(p2->module_name)) || refs_value(v_ptrv(p2->annot));
+            || refs_value(v_ptrv(p2->module_name)) || refs_value(v_ptrv(p2->annot))
+            || (p2->doc && refs_value(v_ptrv(p2->doc)))
+            || (p2->qualname && refs_value(v_ptrv(p2->qualname)));
         for (uint32_t i = 0; !hit && i < p2->nk; i++) hit = refs_value(p2->k[i]);
         for (uint32_t i = 0; !hit && i < p2->nprotos; i++) hit = (GCObject*)p2->protos[i] == victim;
         for (uint32_t i = 0; !hit && i < p2->nparam_names; i++) hit = refs_value(v_ptrv(p2->param_names[i]));
@@ -1388,6 +1406,12 @@ void gc_debug_validate(VM& vm) {  // notneedpin
       for (uint32_t i = 0; i < t->nmro && !bad; i++)
         bad = !in_list((GCObject*)t->mro[i]);
       why = "type->mro dangling";
+      if (!bad && t->meta) { bad = !in_list((GCObject*)t->meta); why = "type->meta dangling"; }
+      if (!bad && t->qualname) { bad = !in_list((GCObject*)t->qualname); why = "type->qualname dangling"; }
+      for (uint32_t i = 0; !bad && t->bases && i < t->nbases; i++) {
+        bad = !in_list((GCObject*)t->bases[i]);
+        why = "type->bases dangling";
+      }
     } else if (o->tt == T_DICT) {
       Dict* d = (Dict*)o;
       for (uint32_t i = 0; i < d->esize && !bad; i++) {

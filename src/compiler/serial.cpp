@@ -215,13 +215,17 @@ static void ser_proto(Writer& w, Proto* p, bool strip) {
   }
   // v4+ 追加段：注解源码串（null 标志 + str）
   if (p->annot) { w.w8(1); w.wstr(p->annot->data, p->annot->len); } else w.w8(0);
+  // v8+ 追加段：doc（null 标志 + str）、qualname（null 标志 + str）、first_line（u32）
+  if (p->doc) { w.w8(1); w.wstr(p->doc->data, p->doc->len); } else w.w8(0);
+  if (p->qualname) { w.w8(1); w.wstr(p->qualname->data, p->qualname->len); } else w.w8(0);
+  w.w32(p->first_line);
 }
 
 bool pyl_serialize(VM& vm, Proto* p, const char* path, bool plain, bool strip) {
   (void)vm;
   Writer w;
   w.b.push_back('P'); w.b.push_back('y'); w.b.push_back('L'); w.b.push_back(0);
-  w.w32(plain ? 6 : 7);  // 版本：6=明文（调试），7=M6 加密（默认）；v6+ 异常表追加 hend（旧 1-5 可读，hend 缺省 0=无隐式 context 退化）
+  w.w32(plain ? PYL_PLC_VER_PLAIN : PYL_PLC_VER_CRYPT);  // 版本：8=明文（调试），9=M6 加密（默认）；v6+ 异常表追加 hend（旧 1-5 可读，hend 缺省 0=无隐式 context 退化）；v8+ 每 Proto 尾部追加 doc/qualname/first_line（旧档缺省空/0）
   size_t body_off = w.b.size();  // body 起点（proto 流）
   ser_proto(w, p, strip);
   std::vector<uint8_t> out;
@@ -255,7 +259,7 @@ bool pyl_serialize(VM& vm, Proto* p, const char* path, bool plain, bool strip) {
 }
 
 // ---------------- 反序列化 ----------------
-static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6body, int depth = 0);
+static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6body, bool v8body, int depth = 0);
 
 static Proto* alloc_proto(VM& vm, uint32_t ncode, uint32_t nk, uint32_t nprotos,
                           uint32_t nupvals, uint32_t nparams, uint32_t ntry, uint32_t nkwo) {
@@ -307,7 +311,7 @@ static Proto* alloc_proto(VM& vm, uint32_t ncode, uint32_t nk, uint32_t nprotos,
   return p;
 }
 
-static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6body, int depth) {
+static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6body, bool v8body, int depth) {
   // A3：嵌套 Proto 深度上限——crafted 深链可在递归 deser 中打爆 C 栈（仅结构/
   // 范围校验，不逐指令校验 op/寄存器/跳转——已知问题记档：畸形 .plc 未定义行为）
   static constexpr int MAX_PROTO_DEPTH = 200;
@@ -361,7 +365,7 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
   if (r.bad || nprotos > 4096 || nprotos > r.rem()) return nullptr;
   std::vector<Proto*> children;
   for (uint32_t i = 0; i < nprotos && !r.bad; i++) {
-    Proto* c = deser_proto(vm, r, v2body, v4body, v6body, depth + 1);
+    Proto* c = deser_proto(vm, r, v2body, v4body, v6body, v8body, depth + 1);
     if (!c) return nullptr;
     children.push_back(c);
   }
@@ -429,6 +433,26 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
       else r.bad = true;
     }
   }
+  std::string doc_s, qual_s;  // v8+ 追加段：doc、qualname、first_line
+  bool has_doc = false, has_qual = false;
+  uint32_t first_line = 0;
+  if (v8body && !r.bad) {
+    has_doc = r.r8() != 0;
+    if (has_doc && !r.bad) {
+      char* ds; uint32_t dl;
+      if (r.rstr(&ds, &dl)) doc_s.assign(ds, dl);
+      else r.bad = true;
+    }
+    if (!r.bad) {
+      has_qual = r.r8() != 0;
+      if (has_qual && !r.bad) {
+        char* qs; uint32_t ql;
+        if (r.rstr(&qs, &ql)) qual_s.assign(qs, ql);
+        else r.bad = true;
+      }
+    }
+    if (!r.bad) first_line = r.r32();
+  }
   if (r.bad) return nullptr;
   // 结构校验（CRC 只保证完整、不保证合法；畸形 .plc 会让 VM 跳飞）
   if (numparams > 250 || maxstack > 250 ||
@@ -468,6 +492,10 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
   p->source = source;
   p->module_name = modname;
   if (has_annot) p->annot = pyl_str_new(vm, annot_s.data(), (uint32_t)annot_s.size(), true);  // v0.12
+  // v8：文档串不驻留（可能很长、只读）；限定名驻留（短、常比较）
+  if (has_doc) p->doc = pyl_str_new(vm, doc_s.data(), (uint32_t)doc_s.size(), false);
+  if (has_qual) p->qualname = pyl_str_new(vm, qual_s.data(), (uint32_t)qual_s.size(), true);
+  p->first_line = first_line;
   memcpy(p->code, code.data(), (size_t)ncode * sizeof(uint32_t));
   memcpy(p->lines, lines.data(), (size_t)ncode * sizeof(uint32_t));
   for (uint32_t i = 0; i < nk; i++) {
@@ -507,6 +535,13 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
   return p;
 }
 
+uint32_t pyl_plc_version(const uint8_t* data, size_t sz) {
+  if (!data || sz < 8 || memcmp(data, "PyL\0", 4) != 0) return 0;
+  uint32_t ver = 0;
+  memcpy(&ver, data + 4, 4);
+  return ver;
+}
+
 // v0.13：buffer 变体——.plz 内 .plc 导入通道（import.cpp）与文件版共用解析体。
 // data 归调用方所有（只读）；origin 仅用于完整性失败时的诊断消息（路径或 zip 条目名）
 Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* origin) {
@@ -517,7 +552,7 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
   memcpy(&ver, buf + 4, 4);
 
   std::vector<uint8_t> body;  // 明文 proto 流
-  if (ver == 3 || ver == 5 || ver == 7) {  // M6 加密：头 12 + 尾 tag 4；plain_len|salt|cipher
+  if (ver == 3 || ver == 5 || ver == 7 || ver == PYL_PLC_VER_CRYPT) {  // M6 加密：头 12 + 尾 tag 4；plain_len|salt|cipher
     // 头部下限：salt 占 [12, 20)、密文至少一个 8 字节块（plain_len == 0 已拒）、尾 tag 4 字节
     //（2026-11-26，审核报告致命 22：原先 sz >= 16 就读 salt，16..19 字节的输入越界读 1..4 字节）
     if (sz < 20 + 8 + 4) return nullptr;
@@ -549,7 +584,7 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
     }
     body.assign(plain, plain + plain_len);
     free(plain);
-  } else if (ver == 1 || ver == 2 || ver == 4 || ver == 6) {  // 明文：proto 流 + 尾 4 字节 CRC
+  } else if (ver == 1 || ver == 2 || ver == 4 || ver == 6 || ver == PYL_PLC_VER_PLAIN) {  // 明文：proto 流 + 尾 4 字节 CRC
     uint32_t crc_stored = 0;
     memcpy(&crc_stored, buf + sz - 4, 4);
     if (crc_stored != crc32_buf(buf + 8, (size_t)sz - 12)) {
@@ -578,7 +613,7 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
     pyl_throw(vm, vm.err);  // 先解冻再重抛（非返回 unwind）
   }
   vm.recover = &dz_jb;
-  Proto* p = deser_proto(vm, r, ver >= 2, ver >= 4, ver >= 6);
+  Proto* p = deser_proto(vm, r, ver >= 2, ver >= 4, ver >= 6, ver >= PYL_PLC_VER_PLAIN);
   vm.recover = dz_saved;
   vm.gc.freeze--;
   return p;

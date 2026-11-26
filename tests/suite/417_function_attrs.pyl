@@ -1,0 +1,28 @@
+# 417: 函数属性（typing 轮阶段 1）——任意属性、__dict__、__name__/__doc__/__module__ 覆写、
+# delattr、dir 含属性名。期望输出由 CPython 3.15.2 生成。
+def f(a, b):
+    return a + b
+
+f.tag = 7
+print(f.tag, f.__name__, f.__dict__['tag'], type(f.__dict__) == dict)
+f.__name__ = 'renamed'
+print(f.__name__, hasattr(f, 'tag'), hasattr(f, 'nope'), getattr(f, 'nope', 'dflt'))
+f.__dict__['k'] = [1, 2]
+print(f.k, 'k' in dir(f), 'tag' in dir(f))
+f.__doc__ = 'my doc'
+print(f.__doc__)
+f.__module__ = 'mymod'
+print(f.__module__)
+del f.tag
+print(hasattr(f, 'tag'), 'tag' in f.__dict__)
+try:
+    del f.nope
+except AttributeError:
+    print('AttributeError')
+
+def g():
+    return 1
+
+g.__wrapped__ = f
+print(g.__wrapped__ is f, g.__wrapped__(1, 2))
+print(f(1, 2), f.__dict__)

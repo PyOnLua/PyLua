@@ -129,6 +129,8 @@ struct FnState {
                        //（tailcall 切 proto 后 pc 不在旧 tryb 区间，except 捕获语义会漂移）
   std::vector<int> exc_regs;      // 当前异常值寄存器栈（bare raise 用）
   CGError* err = nullptr;
+  Str* doc = nullptr;         // 函数文档串（Node.doc → Proto.doc）
+  uint32_t first_line = 0;    // def/class 语句所在行（→ Proto.first_line；指令行号表首项是体首语句行，不能用）
   const char* chunkname = "";
   Str* source = nullptr;
 
@@ -1275,8 +1277,21 @@ struct Codegen {
     for (Node* k : n->kids) scan_yield(k, found);
   }
 
+  // 限定名前缀（CPython __qualname__ 同型）：fs 的子项名字前面要接的串。模块层无前缀；函数的
+  // 子项 "f.<locals>."；类体的子项 "C."。自 FnState 链现算（finish_proto 自底向上调用，
+  // 父 Proto 尚未建成）；thunk（"<dflt>"）等无名件不贡献层级
+  static std::string fn_qual_prefix(const FnState* fs) {
+    if (!fs || !fs->prev) return std::string();  // 模块层
+    std::string own = fn_qual_prefix(fs->prev);
+    if (fs->name) own += fs->name->data;
+    return own + (fs->is_class_body ? "." : ".<locals>.");
+  }
+
   Proto* finish_proto(FnState* fs, const char* name_c, int npos, Node* vararg, Node* kwarg,
                       std::vector<Str*>& param_names, std::vector<Str*>& kwonly_names) {
+    // 限定名串在 gc_alloc 之前驻留：半建 Proto 不持未挂根的临时值（模块 Proto 与无名件无限定名）
+    Str* qual = nullptr;
+    if (fs->name && fs->prev) qual = pyl_str_c(fs->vm, (fn_qual_prefix(fs->prev) + fs->name->data).c_str());
     // 窄字段上界（2026-11-25，审核报告"高危 22"）：原先直接强转截断——子函数 / try 块超过 65535 个
     // 只标记前 65535 个（多出来的不被 GC 标记，OP_CLOSURE 仍会访问 ⇒ UAF）；参数名表 / 仅关键字
     // 参数数 / 位置参数数是 8 位，超过 255 同样回绕。检查必须在 gc_alloc 之前：gc_alloc 不清零，
@@ -1291,6 +1306,9 @@ struct Codegen {
     p->name = name_c ? pyl_str_c(fs->vm, name_c) : nullptr;
     p->source = fs->source;
     p->module_name = nullptr;
+    p->doc = fs->doc;
+    p->qualname = qual;
+    p->first_line = fs->first_line;
     p->annot = fs->annot;  // v0.12：注解源码串（GC trav 挂根）
     // 各数组一律"指针到手才写计数"（2026-11-26，审核报告致命 18）：原先先写计数再分配，
     // 失败留下"计数非零、指针为空"的半建 Proto；现在失败的半建对象计数恒 0
@@ -1429,6 +1447,8 @@ struct Codegen {
     child.chunkname = fs->chunkname;
     child.source = fs->source;
     child.name = e->kind == NK_Lambda ? fs->intern_c("<lambda>") : e->str;
+    child.doc = e->doc;        // 文档串（lambda/无文档串为 null）
+    child.first_line = e->deco_line ? e->deco_line : e->line;  // 首行号：首个装饰器行，无装饰器=def 行
     child.cur_line = e->line;
     child.cur_col = e->col;
     if (e->kind == NK_Def && e->async_fn)
@@ -1585,6 +1605,7 @@ struct Codegen {
     child.cur_line = e->line;
     child.cur_col = e->col;
     child.is_class_body = true;
+    child.first_line = e->deco_line ? e->deco_line : e->line;  // class 语句行（类的 __firstlineno__ 取自类体 Proto）
     std::set<Str*> bound, gdecl, nldecl;
     std::vector<Str*> order;
     if (e->c) collect_bound(e->c, bound, gdecl, nldecl, order);
@@ -1631,22 +1652,62 @@ struct Codegen {
     int dst = fs->reg();
     fs->emit(mk_iABx(OP_CLOSURE, dst, bp));
     fs->emit(mk_iABC(OP_CALL, dst, 1, 0));  // 执行类体 → dict
+    // 基类表与类头关键字参数分开：普通表达式进基类元组；name=value 与 **expr 进关键字字典——
+    // CPython 里作为 kwds 传给元类调用，本 VM 经 __create_class__ 第 5 参接收、转交 __init_subclass__
+    std::vector<Node*> pos;
+    size_t nkw = 0;
+    for (Node* k : e->kids) {
+      if (k->kwarg || k->dstar) nkw++;
+      else pos.push_back(k);
+    }
     // bases tuple：值放 dst+2..，NEWTUPLE 结果在 dst+1
-    if (dst + 2 + (int)e->kids.size() > 250) { *fs->err = {e->line, "too many bases"}; return 0; }  // A4：含基址
-    for (size_t i = 0; i < e->kids.size(); i++) {
-      exp_to(fs, e->kids[i], dst + 2 + (int)i);
+    if (dst + 2 + (int)pos.size() + (nkw ? 6 : 0) > 250) { *fs->err = {e->line, "too many bases"}; return 0; }  // A4：含基址
+    for (size_t i = 0; i < pos.size(); i++) {
+      exp_to(fs, pos[i], dst + 2 + (int)i);
       if (err.msg.size()) return 0;
       fs->nregs = dst + 3 + (int)i;
     }
-    fs->emit(mk_iABC(OP_NEWTUPLE, dst + 1, (int)e->kids.size(), 0));
+    fs->emit(mk_iABC(OP_NEWTUPLE, dst + 1, (int)pos.size(), 0));
     if (fs->nregs < dst + 2) fs->nregs = dst + 2;
-    // call __create_class__(name, bases, dict)
+    // 关键字字典 kd（kd+1 值、kd+2 键）；没有关键字实参时不建，调用处传 None
+    int kd = 0;
+    if (nkw) {
+      kd = dst + 2 + (int)pos.size();
+      if (fs->nregs < kd + 3) fs->nregs = kd + 3;  // 求值子表达式前先抬水位：临时位不得压过 kd+1/kd+2
+      fs->emit(mk_iABC(OP_NEWDICT, kd, 0, 0));
+      size_t kni = 0;
+      for (Node* k : e->kids) {
+        if (k->kwarg) {
+          exp_to(fs, k, kd + 1);
+          if (err.msg.size()) return 0;
+          fs->emit(mk_iABx(OP_LOADK, kd + 2, fs->kstr(e->names[kni++])));
+          fs->emit(mk_iABC(OP_DICT_INSERT, kd, kd + 2, kd + 1));
+        } else if (k->dstar) {
+          // **expr：经编译器辅助 __merge(dict, dict) 并入（实参须为 dict——__merge 自带校验）
+          int mf = kd + 3;
+          fs->nregs = mf + 3;
+          exp_to(fs, k, kd + 1);
+          if (err.msg.size()) return 0;
+          fs->emit(mk_iABx(OP_GETGLOBAL, mf, fs->kstr(fs->intern_c("__merge"))));
+          fs->emit(mk_iABC(OP_MOVE, mf + 1, kd, 0));
+          fs->emit(mk_iABC(OP_MOVE, mf + 2, kd + 1, 0));
+          fs->emit(mk_iABC(OP_CALL, mf, 3, 0));
+        }
+      }
+      fs->nregs = kd + 1;
+    }
+    // call __create_class__(name, bases, dict, qualname, kwds)——第 4 参是类的限定名（编译期按 FnState
+    // 链算出：模块层 "C"、嵌套类 "Outer.Inner"、函数内 "f.<locals>.C"；落类对象的 __qualname__ 槽位）
     int f = fs->reg();
     fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__create_class__"))));
     fs->emit(mk_iABx(OP_LOADK, f + 1, fs->kstr(e->str)));
     fs->emit(mk_iABC(OP_MOVE, f + 2, dst + 1, 0));
     fs->emit(mk_iABC(OP_MOVE, f + 3, dst, 0));
-    fs->emit(mk_iABC(OP_CALL, f, 4, 0));
+    fs->emit(mk_iABx(OP_LOADK, f + 4,
+                    fs->kstr(fs->intern_c((fn_qual_prefix(fs) + e->str->data).c_str()))));
+    if (nkw) fs->emit(mk_iABC(OP_MOVE, f + 5, kd, 0));
+    else fs->emit(mk_iABC(OP_LOADNIL, f + 5, 0, 0));
+    fs->emit(mk_iABC(OP_CALL, f, 6, 0));
     fs->emit(mk_iABC(OP_MOVE, dst, f, 0));
     fs->nregs = f + 1;
     if (bind_name) {

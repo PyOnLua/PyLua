@@ -1,0 +1,6 @@
+('Box', <class 'int'>) ['BoxCM', <class 'str'>] ('Sub', <class 'float'>)
+('Box', (<class 'int'>, <class 'str'>)) ('Box', ('Box', <class 'bytes'>))
+True 3
+TypeError: type 'NoGetItem' is not subscriptable
+('f.<locals>.Local', None)
+('Box', 1) ('Sub', 2) ['BoxCM', 'q']

@@ -2028,6 +2028,111 @@ static bool gf_enter_propagate(VM& vm) {
   return vm.gc.phase == GCS_PROPAGATE;
 }
 
+// 函数属性（typing 轮阶段 1）：任意属性读写、__dict__、__name__ 覆写、delattr；属性值经 GC 存活
+static void test_function_attrs() {
+  mark("[fattr] enter\n");
+  VM* vm = vm_create();
+  const char* src =
+      "def f(a, b):\n"
+      "    return a + b\n"
+      "f.tag = 7\n"
+      "print(f.tag, f.__name__, f.__dict__['tag'], type(f.__dict__) == dict)\n"
+      "f.__name__ = 'renamed'\n"
+      "print(f.__name__, hasattr(f, 'tag'), hasattr(f, 'nope'), getattr(f, 'nope', 'dflt'))\n"
+      "f.data = [[1], {'a': 2}]\n"
+      "import gc\n"
+      "for i in range(3):\n"
+      "    gc.collect()\n"
+      "print(f.data[1]['a'], 'data' in dir(f))\n"
+      "del f.tag\n"
+      "print(hasattr(f, 'tag'), 'tag' in f.__dict__)\n"
+      "try:\n"
+      "    del f.nope\n"
+      "except AttributeError:\n"
+      "    print('del-attr-error')\n"
+      "f.__wrapped__ = f\n"
+      "print((lambda: f.__wrapped__)() is f)\n";
+  FILE* cap = tmpfile();
+  vm->out = cap;
+  int rc = pyl_run_source(*vm, src, (uint32_t)strlen(src), "<fattr-test>");
+  fflush(cap);
+  char buf[256] = {0};
+  fseek(cap, 0, SEEK_SET);
+  size_t gn = fread(buf, 1, sizeof buf - 1, cap);
+  buf[gn] = 0;
+  fclose(cap);
+  CHECK(rc == 0);
+  CHECK(strcmp(buf, "7 f 7 True\nrenamed True False dflt\n2 True\nFalse False\ndel-attr-error\nTrue\n") == 0);
+  vm_destroy(vm);
+  mark("[fattr] done\n");
+}
+
+static bool str_is(const Str* s, const char* c) {
+  return s && s->len == strlen(c) && memcmp(s->data, c, s->len) == 0;
+}
+
+// .plc v8/9 往返（typing 轮阶段 1）：doc/qualname/first_line 随 Proto 保存，注解串等旧字段不受影响。
+// 参照=源码直接执行得到的函数；对照=编译 → 序列化（明文/加密）→ 反序列化 → 执行后取同一个函数
+static void test_plc_meta_roundtrip() {
+  mark("[plcmeta] enter\n");
+  VM* vm = vm_create();
+  const char* src =
+      "def f(a: int) -> str:\n"
+      "    \"\"\"doc of f\"\"\"\n"
+      "    return a\n";
+  Dict* env1 = pyl_new_dict(*vm);
+  uint32_t pe1 = gc_pin(*vm, v_ptrv(env1));
+  CHECK(pyl_run_source_env(*vm, src, (uint32_t)strlen(src), "<plcmeta>", env1) == 0);
+  Value refv;
+  CHECK(dict_get_str(*vm, env1, pyl_str_c(*vm, "f"), &refv));
+  Proto* p = pyl_compile(*vm, src, (uint32_t)strlen(src), "<plcmeta>", "m");
+  CHECK(p != nullptr);
+  if (p) {
+    uint32_t pp = gc_pin(*vm, v_ptrv(p));
+    CHECK(p->nprotos == 1);
+    const char* paths[2] = {"build/tmp/_plcmeta_plain.plc", "build/tmp/_plcmeta_crypt.plc"};
+    uint32_t vers[2] = {PYL_PLC_VER_PLAIN, PYL_PLC_VER_CRYPT};
+    CHECK(pyl_serialize(*vm, p, paths[0], true, false));
+    CHECK(pyl_serialize(*vm, p, paths[1], false, false));
+    for (int i = 0; i < 2; i++) {
+      FILE* fp = fopen(paths[i], "rb");
+      CHECK(fp != nullptr);
+      uint8_t hdr[8] = {0};
+      size_t hn = fp ? fread(hdr, 1, sizeof hdr, fp) : 0;
+      if (fp) fclose(fp);
+      CHECK(hn == sizeof hdr);
+      CHECK(pyl_plc_version(hdr, hn) == vers[i]);  // 明文 8 / 加密 9
+      Proto* q = pyl_deserialize(*vm, paths[i]);
+      CHECK(q != nullptr);
+      if (!q) continue;
+      uint32_t pq = gc_pin(*vm, v_ptrv(q));
+      Dict* env2 = pyl_new_dict(*vm);
+      uint32_t pe2 = gc_pin(*vm, v_ptrv(env2));
+      pyl_call(*vm, pyl_make_module_fn(*vm, q, env2), nullptr, 0);
+      Value fv;
+      CHECK(dict_get_str(*vm, env2, pyl_str_c(*vm, "f"), &fv));
+      if (v_is_ptr(fv) && v_ptr(fv)->tt == T_FUNCTION) {
+        Proto* rp = ((Function*)v_ptr(refv))->p;
+        Proto* qp = ((Function*)v_ptr(fv))->p;
+        CHECK(str_is(qp->doc, "doc of f") && str_is(rp->doc, "doc of f"));
+        CHECK(str_is(qp->qualname, "f") && str_is(rp->qualname, "f"));
+        CHECK(qp->first_line == 1 && rp->first_line == 1);
+        CHECK(qp->annot != nullptr && rp->annot != nullptr && qp->annot->len == rp->annot->len);
+        CHECK(str_is(qp->name, "f") && qp->ncode == rp->ncode);
+      } else {
+        CHECK(false);
+      }
+      gc_unpin(*vm, pe2);
+      gc_unpin(*vm, pq);
+      remove(paths[i]);
+    }
+    gc_unpin(*vm, pp);
+  }
+  gc_unpin(*vm, pe1);
+  vm_destroy(vm);
+  mark("[plcmeta] done\n");
+}
+
 static void test_gc_full_midprop() {
   mark("[gfull] enter\n");
   VM* vm = vm_create();
@@ -2165,6 +2270,8 @@ int main(int argc, char** argv) {
     {"inc_barrier", test_inc_barrier},
     {"gc_full_midprop", test_gc_full_midprop},
     {"half_built_proto", test_half_built_proto},
+    {"function_attrs", test_function_attrs},
+    {"plc_meta_roundtrip", test_plc_meta_roundtrip},
   };
   for (const Entry& e : T) {
     bool run = argc <= 1;

@@ -66,6 +66,8 @@ struct Node {
   int64_t ival = 0;
   double dval = 0;
   Str* str = nullptr;  // 名称/字符串
+  Str* doc = nullptr;  // 函数文档串（parser 自函数体首语句捕获；codegen 落 Proto.doc）
+  uint32_t deco_line = 0;  // 首个装饰器所在行（无装饰器=0）：函数首行号/类 __firstlineno__ 记它
   Node* a = nullptr;
   Node* b = nullptr;
   Node* c = nullptr;

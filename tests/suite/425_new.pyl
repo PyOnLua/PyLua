@@ -1,0 +1,119 @@
+# 425: __new__——隐式静态方法、先 __new__ 后 __init__、返回非本类实例时不调 __init__、
+# object.__new__ 与 super().__new__。期望输出由 CPython 3.15.2 生成。
+log = []
+
+class A:
+    def __new__(cls, *args, **kw):
+        log.append(('new', cls.__name__, args, kw))
+        return super().__new__(cls)
+
+    def __init__(self, x, y=0):
+        log.append(('init', x, y))
+        self.x = x
+        self.y = y
+
+a = A(1, y=2)
+print(log, a.x, a.y, isinstance(a, A))
+print(A.__new__ is A.__dict__['__new__'], a.__new__ is A.__new__)
+
+class B(A):
+    pass
+
+log.clear()
+b = B(5)
+print(log, type(b).__name__, b.x)
+
+# __new__ 返回别的对象：原样返回、不调 __init__
+class Other:
+    pass
+
+class C:
+    calls = 0
+
+    def __new__(cls):
+        return Other()
+
+    def __init__(self):
+        cls.calls += 1
+
+c = C()
+print(type(c).__name__, C.calls)
+
+class Singleton:
+    _inst = None
+
+    def __new__(cls):
+        if cls._inst is None:
+            cls._inst = super().__new__(cls)
+        return cls._inst
+
+    def __init__(self):
+        self.tag = getattr(self, 'tag', 0) + 1
+
+s1 = Singleton()
+s2 = Singleton()
+print(s1 is s2, s2.tag)
+
+# 子类不写 __new__：继承到的以子类调用
+class SubInst(Singleton):
+    pass
+
+print(SubInst() is s1, SubInst._inst is Singleton._inst)
+
+# 显式 object.__new__
+d = object.__new__(A)
+print(type(d).__name__, isinstance(d, A))
+try:
+    object.__new__(A, 1, 2)
+except TypeError as e:
+    print('TypeError:', e)
+
+# __new__ 是 staticmethod 写法
+class SM:
+    @staticmethod
+    def __new__(cls, v):
+        obj = super().__new__(cls) if False else object.__new__(cls)
+        obj.v = v * 2
+        return obj
+
+print(SM(21).v)
+
+# 定义了 __new__ 却没定义 __init__，却带实参调用
+class NoInit:
+    def __new__(cls):
+        return super().__new__(cls)
+
+try:
+    NoInit(1)
+except TypeError as e:
+    print('TypeError:', e)
+
+# __new__ 里首参就是 cls（零参 super() 以类为 obj）
+class Base:
+    def __new__(cls, *a):
+        return super().__new__(cls)
+
+class Mid(Base):
+    def __init__(self):
+        self.ok = True
+
+print(Mid().ok, Base.__new__(Mid) is not None and type(Base.__new__(Mid)).__name__)
+
+# 实参绑定报错用限定名（CPython 同）
+def show(fn):
+    try:
+        fn()
+    except TypeError as e:
+        print('TypeError:', e)
+
+show(a.m if hasattr(a, 'm') else A.__new__)
+show(A.__new__)
+show(a.__init__)
+
+def outer():
+    def inner(x):
+        pass
+    return inner
+
+show(outer())
+show(lambda x: 0)

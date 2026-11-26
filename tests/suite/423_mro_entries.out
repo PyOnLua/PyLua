@@ -1,0 +1,17 @@
+True a True
+class hook -> False
+class hook classmethod -> False
+True True [1]
+True 2 [2]
+True 1
+no replace: False
+int base -> TypeError: metaclass conflict: the metaclass of a derived class must be a (non-strict) subclass of the metaclasses of all its bases
+plain instance base -> TypeError: bases must be types; got 'object'
+user instance base -> TypeError: metaclass conflict: the metaclass of a derived class must be a (non-strict) subclass of the metaclasses of all its bases
+class + object() -> TypeError: bases must be types; got 'object'
+object() + user instance -> TypeError: metaclass conflict: the metaclass of a derived class must be a (non-strict) subclass of the metaclasses of all its bases
+bad mro_entries return -> TypeError: type() doesn't support MRO entry resolution; use types.new_class()
+mro_entries yields non-class -> TypeError: type() doesn't support MRO entry resolution; use types.new_class()
+hook + non-class left -> TypeError: type() doesn't support MRO entry resolution; use types.new_class()
+hook then non-class no hook -> TypeError: type() doesn't support MRO entry resolution; use types.new_class()
+True True
