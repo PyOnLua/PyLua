@@ -554,9 +554,15 @@ void dec_ctx_setattr(VM& vm, DecCtx* c, Str* name, Value v) {  // notneedpin
       pyl_error(vm, EXC_VALUE, "rounding must be one of the ROUND_* constants");
     c->round = (uint8_t)r;
   } else if (!strcmp(n, "clamp")) {
-    c->clamp = (uint8_t)want_int("clamp");
+    int64_t cl = want_int("clamp");
+    if (cl != 0 && cl != 1)
+      pyl_error(vm, EXC_VALUE, "valid clamp values are 0 and 1");
+    c->clamp = (uint8_t)cl;
   } else if (!strcmp(n, "capitals")) {
-    c->capitals = (uint8_t)want_int("capitals");
+    int64_t ca = want_int("capitals");
+    if (ca != 0 && ca != 1)
+      pyl_error(vm, EXC_VALUE, "valid capitals values are 0 and 1");
+    c->capitals = (uint8_t)ca;
   } else if (!strcmp(n, "flags") || !strcmp(n, "traps")) {
     if (!(v_is_ptr(v) && v_ptr(v)->tt == T_DICT))
       pyl_error(vm, EXC_TYPE, "'%s' must be a dict (signal -> bool)", n);
@@ -617,8 +623,16 @@ Value dec_ctx_construct(VM& vm, uint32_t ab, int na, Dict* kw) {
       pyl_error(vm, EXC_VALUE, "valid Emax range is [0, MAX_EMAX]");
     c->emax = iv;
   }
-  if (intval(4, &iv)) c->capitals = (uint8_t)iv;
-  if (intval(5, &iv)) c->clamp = (uint8_t)iv;
+  if (intval(4, &iv)) {
+    if (iv != 0 && iv != 1)
+      pyl_error(vm, EXC_VALUE, "valid capitals values are 0 and 1");
+    c->capitals = (uint8_t)iv;
+  }
+  if (intval(5, &iv)) {
+    if (iv != 0 && iv != 1)
+      pyl_error(vm, EXC_VALUE, "valid clamp values are 0 and 1");
+    c->clamp = (uint8_t)iv;
+  }
   // flags/traps：从给定 dict 拷入（键=信号类）
   for (int fi = 6; fi <= 7; fi++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
     Value fv = vals[fi];
