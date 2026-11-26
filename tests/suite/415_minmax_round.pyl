@@ -1,0 +1,28 @@
+# min/max 的 key=/default=，round 对齐 CPython（CPython 3.12 可直接运行）
+xs = ['apple', 'kiwi', 'banana', 'fig']
+print(max(xs, key=len), min(xs, key=len), max(xs), min(xs))
+print(min([], default='empty'), min([], default=0), max([], default=None), max([], default=7))
+print(max(3, 9, 2, key=lambda n: -n), min(1, 2), max('a'), max('abc', key=lambda c: -ord(c)))
+print(max({'a': 1, 'bb': 2}, key=lambda k: len(k)), min([3, 1, 2], key=lambda n: -n))
+recs = [('x', 10), ('y', 20), ('z', 15)]
+print(max(recs, key=lambda r: r[1]), min(recs, key=lambda r: r[1]))
+gen = (n * n for n in [4, 1, 9])
+print(min(gen, key=lambda n: -n))
+try:
+    min([])
+except ValueError:
+    print('empty->ValueError')
+try:
+    min(1, 2, default=0)
+except TypeError:
+    print('default->TypeError')
+print(max([1.5, 2.5]), min(['b', 'a', 'c']), max((), default='d'))
+
+print(round(2.5), round(0.5), round(1.5), round(3.5), round(-2.5), round(-0.5), round(2.4), round(-1.7))
+print(type(round(2.5)).__name__, round(2.675, 2), round(0.125, 2), round(0.375, 2), round(1.005, 2))
+print(round(1234.5678, 2), round(1234.5678, -2), round(1250, -2), round(1350, -2), round(1450, -2), round(-1450, -2))
+print(round(1e16, 2), round(1e22, -1), round(1e22), round(10**20, -3), round(10**20, 2), round(12345.6789, 3))
+print(round(2.5, 0), round(1.5, ndigits=0), round(1e-300, 40) == 1e-300, round(5e-324, 323), round(1e308, 308) == 1e308)
+print(round(7, 2), round(-7, 2), round(15, -1), round(25, -1), round(0.5, 0), round(-0.0), round(1e-7, 3))
+print(round(2.5, ndigits=1), round(-2.675, 2), round(1e16, -2), round(123456789.123, -5), round(0.135, 2))
+print(type(round(1e22)).__name__, type(round(2.5, 0)).__name__, type(round(1250, -2)).__name__)

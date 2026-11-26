@@ -67,3 +67,74 @@ def attr_accessor(*names):
             setattr(cls, n, mk(n))
         return cls
     return deco
+
+# ---- 2026-11-26 CPython 名对齐 ----
+# 此前四处名字对不上 CPython（from operator import pow, abs, countOf, indexOf 即 ImportError；
+# abs_/pow_ 是 3.11 弃用、3.12 移除的旧名）：增 CPython 名，旧名保留（存量代码不破）。
+# 🔴 abs 实现不得按名调内建 abs：本模块一旦绑定 abs 就遮蔽内建名，abs_ 的函数体将无限
+# 自递归（语言级尾调用下不报栈溢出、直接死循环）——故先留住内建引用
+_abs = abs
+def _abs_impl(a):
+    return _abs(a)
+abs = _abs_impl
+abs_ = _abs_impl
+pow = pow_
+countOf = count_of
+indexOf = index_of
+def index(a):  # CPython operator.index：只收整数语义对象（__index__）
+    if isinstance(a, float):
+        raise TypeError("'float' object cannot be interpreted as an integer")
+    return int(a)
+def inv(a): return ~a                 # invert 的别名
+def getitem(ob, k): return ob[k]
+def call(ob, *a, **kw): return ob(*a, **kw)
+def length_hint(ob, default=0):
+    # __length_hint__ 未实现：只有 len() 一档，取不到给 default（CPython 同型回落）
+    try:
+        return len(ob)
+    except TypeError:
+        return default
+def setitem(ob, k, v):
+    ob[k] = v
+def delitem(ob, k):
+    del ob[k]
+# 原位运算符族（CPython：就地修改可变对象后返回；不可变类型返回新对象）
+def iadd(a, b):
+    a += b
+    return a
+def isub(a, b):
+    a -= b
+    return a
+def imul(a, b):
+    a *= b
+    return a
+def itruediv(a, b):
+    a /= b
+    return a
+def ifloordiv(a, b):
+    a //= b
+    return a
+def imod(a, b):
+    a %= b
+    return a
+def ipow(a, b):
+    a **= b
+    return a
+def iand(a, b):
+    a &= b
+    return a
+def ior(a, b):
+    a |= b
+    return a
+def ixor(a, b):
+    a ^= b
+    return a
+def ilshift(a, b):
+    a <<= b
+    return a
+def irshift(a, b):
+    a >>= b
+    return a
+def iconcat(a, b):
+    a += b
+    return a

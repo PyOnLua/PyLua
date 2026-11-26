@@ -55,8 +55,35 @@ def heapreplace(heap, x):
     _siftup(heap, 0)
     return r
 
-def nlargest(n, it):
-    return sorted(it, reverse=True)[:n]
+def nlargest(n, it, key=None):  # 2026-11-26：补 key=（经 sorted；同键保持原序）
+    return sorted(it, key=key, reverse=True)[:n]
 
-def nsmallest(n, it):
-    return sorted(it)[:n]
+def nsmallest(n, it, key=None):
+    return sorted(it, key=key)[:n]
+
+# merge（2026-11-26）：多路归并，惰性生成器——各输入须已升序（reverse=True 时须已降序）。
+# 并列：升序取先出现者、降序取后出现者（与 sorted(reverse=) 的稳定序一致，CPython 同）。
+# 逐项线性选优（O(k)/项；CPython 为堆实现，结果序一致）
+def merge(*its, key=None, reverse=False):
+    if key is None:
+        kf = lambda x: x
+    else:
+        kf = key
+    heads = []   # [键, 值, 迭代器]
+    for it in its:
+        it = iter(it)
+        for v in it:
+            heads.append([kf(v), v, it])
+            break
+    while heads:
+        best = 0
+        for i in range(1, len(heads)):
+            if (heads[i][0] < heads[best][0]) != reverse:
+                best = i
+        yield heads[best][1]
+        for nv in heads[best][2]:
+            heads[best][0] = kf(nv)
+            heads[best][1] = nv
+            break
+        else:
+            heads.pop(best)

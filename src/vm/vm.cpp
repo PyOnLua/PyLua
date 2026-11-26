@@ -307,24 +307,33 @@ static Value dunder_arith(VM& vm, Op op, Value a, Value b) {
   }
   if (idx < 0) return VAL_UNDEF;
   Value args[2] = {a, b};
+  // NotImplemented 回落（2026-11-26，CPython 二元运算协议）：dunder 返回 NotImplemented = 本侧未
+  // 实现——继续试对侧反射，而非把单例当结果。a/b 跨前一次调用后仍要作实参：二者在调用方栈上或
+  // 保活表里（创建即入表，本函数无释放点），无需另钉
   if (v_is_ptr(a) && v_ptr(a)->tt == T_INSTANCE) {
     Value f = type_find_attr(vm, ((Instance*)v_ptr(a))->type, pyl_str_c(vm, lnames[idx]));
-    if (f != VAL_UNDEF) return pyl_call(vm, f, args, 2);
+    if (f != VAL_UNDEF) {
+      Value r = pyl_call(vm, f, args, 2);
+      if (!v_is_notimpl(vm, r)) return r;
+    }
   }
   if (v_is_ptr(b) && v_ptr(b)->tt == T_INSTANCE) {
     Value f = type_find_attr(vm, ((Instance*)v_ptr(b))->type, pyl_str_c(vm, rnames[idx]));
-    if (f != VAL_UNDEF) { Value rargs[2] = {b, a}; return pyl_call(vm, f, rargs, 2); }
+    if (f != VAL_UNDEF) { Value rargs[2] = {b, a}; Value r = pyl_call(vm, f, rargs, 2); if (!v_is_notimpl(vm, r)) return r; }
   }
   // 类对象操作符（2026-11-23 ctypes 轮）：近似 CPython 元类操作符——`c_int * 5`
   // 经类自身 attrs 查 __mul__，以 (cls, n) 显式实参调用（type_find_attr 返回未绑定
   // 原函数；元类语义由类级函数显式收 cls 首参）。反射侧同理 __rXxx__
   if (v_is_ptr(a) && v_ptr(a)->tt == T_TYPE) {
     Value f = type_find_attr(vm, (Type*)v_ptr(a), pyl_str_c(vm, lnames[idx]));
-    if (f != VAL_UNDEF) return pyl_call(vm, f, args, 2);
+    if (f != VAL_UNDEF) {
+      Value r = pyl_call(vm, f, args, 2);
+      if (!v_is_notimpl(vm, r)) return r;
+    }
   }
   if (v_is_ptr(b) && v_ptr(b)->tt == T_TYPE) {
     Value f = type_find_attr(vm, (Type*)v_ptr(b), pyl_str_c(vm, rnames[idx]));
-    if (f != VAL_UNDEF) { Value rargs[2] = {b, a}; return pyl_call(vm, f, rargs, 2); }
+    if (f != VAL_UNDEF) { Value rargs[2] = {b, a}; Value r = pyl_call(vm, f, rargs, 2); if (!v_is_notimpl(vm, r)) return r; }
   }
   return VAL_UNDEF;
 }
@@ -544,7 +553,8 @@ Value pyl_arith_inplace(VM& vm, Op op, Value a, Value b) {
         if (f != VAL_UNDEF && v_is_ptr(f)) {
           // 传不钉（2026-11-25）：a/b/f 只作为实参传出，调用后不再解引用——无需 pin
           Value args[2] = {a, b};
-          return pyl_call(vm, f, args, 2);
+          Value r = pyl_call(vm, f, args, 2);
+          if (!v_is_notimpl(vm, r)) return r;  // NotImplemented：回落普通二元运算（CPython 同）
         }
       }
     }
@@ -1023,7 +1033,7 @@ Value pyl_unary(VM& vm, Op op, Value a) {
       Instance* in = (Instance*)v_ptr(a);
       Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__neg__"));
       if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION)
-        return pyl_call(vm, f, &a, 1);
+        return pyl_call(vm, f, &a, 1);  // NotImplemented 原样返回（CPython 3.12 一元运算不回落不报错）
     }
     pyl_error(vm, EXC_TYPE, "bad operand type for unary -: '%s'", pyl_type_name(vm, a));
   }
@@ -1035,7 +1045,7 @@ Value pyl_unary(VM& vm, Op op, Value a) {
       Instance* in = (Instance*)v_ptr(a);
       Value self = a;
       Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__invert__"));
-      if (f != VAL_UNDEF) return pyl_call(vm, f, &self, 1);
+      if (f != VAL_UNDEF) return pyl_call(vm, f, &self, 1);  // 同 __neg__：NotImplemented 原样返回
     }
     pyl_error(vm, EXC_TYPE, "bad operand type for unary ~: '%s'", pyl_type_name(vm, a));
   }

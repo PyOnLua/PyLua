@@ -1,0 +1,67 @@
+# NotImplemented 单例 + 二元/比较协议回落 + object.__init__ 空实现（CPython 3.12 可直接运行）
+class A:
+    def __init__(self, v):
+        super().__init__()  # 无基类定义 __init__：CPython 落 object.__init__
+        self.v = v
+    def __add__(self, other):
+        if isinstance(other, A):
+            return A(self.v + other.v)
+        return NotImplemented
+    def __eq__(self, other):
+        if isinstance(other, A):
+            return self.v == other.v
+        return NotImplemented
+    def __lt__(self, other):
+        if isinstance(other, A):
+            return self.v < other.v
+        return NotImplemented
+    def __contains__(self, x):
+        return NotImplemented
+    def __repr__(self):
+        return 'A(%r)' % (self.v,)
+
+class B:
+    def __radd__(self, other):
+        return 'B.radd:%s' % (other,)
+    def __eq__(self, other):
+        return True
+    def __gt__(self, other):
+        return True
+
+class C:
+    def __iadd__(self, other):
+        return NotImplemented
+    def __add__(self, other):
+        return 'add:%r' % (other,)
+
+class U:
+    def __neg__(self):
+        return NotImplemented
+    def __invert__(self):
+        return NotImplemented
+
+a = A(1)
+c = A(2)
+print(a + c, A(1) == A(1), a < c, a == 5, a != 5, a == 'A(1)')
+print(a + B(), a == B(), a < B(), not (a != B()))
+print(repr(NotImplemented), type(NotImplemented).__name__)
+x = C()
+print(x + 1)
+x += 2
+print(x)
+print(repr(-U()), repr(~U()))  # 一元运算：3.12 原样返回 NotImplemented（不回落、不报错）
+
+import datetime
+print(datetime.timedelta(1) == 5, datetime.datetime(2020, 1, 1) == 'x', datetime.timedelta(1) != 5)
+try:
+    datetime.timedelta(1) + 1
+except TypeError:
+    print('timedelta+int->TypeError')
+
+class Base:
+    pass
+class Derived(Base):
+    def __init__(self):
+        super().__init__()
+d = Derived()
+print('ok', type(d).__name__)

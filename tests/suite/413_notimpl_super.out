@@ -1,0 +1,9 @@
+A(3) True True False True False
+B.radd:A(1) True True True
+NotImplemented NotImplementedType
+add:1
+add:2
+NotImplemented NotImplemented
+False False True
+timedelta+int->TypeError
+ok Derived

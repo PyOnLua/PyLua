@@ -1,0 +1,37 @@
+# operator 名字对齐 + heapq（key=/merge）+ bisect（key=）（CPython 3.12 可直接运行）
+import operator
+import heapq
+import bisect
+
+print(operator.pow(2, 10), operator.abs(-3), operator.index(7), operator.countOf([1, 2, 1], 1), operator.indexOf([5, 6], 6))
+print(operator.countOf([1, 2, 1], 1), operator.indexOf([5, 6], 6), operator.inv(0))
+print(operator.getitem({'a': 1}, 'a'), operator.length_hint([1, 2]), operator.length_hint(5),
+      operator.call(len, 'abc'))
+xs = [1, 2, 3]
+operator.setitem(xs, 1, 20)
+operator.delitem(xs, 0)
+print(xs, operator.getitem(xs, 0))
+ys = [1]
+print(operator.iadd(ys, [2]), ys, operator.iconcat('a', 'b'), operator.imul(3, 4))
+print(operator.ixor(6, 3), operator.ilshift(1, 4), operator.irshift(64, 3), operator.iand(7, 3),
+      operator.ior(1, 2), operator.isub(9, 4), operator.itruediv(7, 2))
+print(operator.ifloordiv(7, 2), operator.imod(7, 3), operator.ipow(2, 5))
+
+data = [('a', 3), ('b', 1), ('c', 2)]
+print(heapq.nlargest(2, data, key=lambda t: t[1]), heapq.nsmallest(2, data, key=lambda t: t[1]))
+print(heapq.nlargest(2, [5, 1, 9, 3]), heapq.nsmallest(3, [5, 1, 9, 3]))
+print(heapq.nlargest(2, data), heapq.nsmallest(1, data))
+print(list(heapq.merge([1, 4, 6], [2, 3, 5])), list(heapq.merge([], [1], [0, 7])), list(heapq.merge()))
+print(list(heapq.merge([5, 1], [9, 3], key=lambda x: -x)), list(heapq.merge([3, 1], [2], reverse=True)))
+print(list(heapq.merge(['a', 'c'], ['b'], key=len)), list(heapq.merge([1, 2], [1, 2])))
+h = [3, 1, 2]
+heapq.heapify(h)
+heapq.heappush(h, 0)
+print(h, heapq.heappop(h), heapq.heappushpop(h, 5), heapq.heapreplace(h, 9), h)
+
+a = [1, 3, 5, 7]
+print(bisect.bisect_left(a, 5), bisect.bisect_right(a, 5), bisect.bisect(a, 4), bisect.bisect_left(a, 0))
+print(bisect.insort_left(a, 4), a, bisect.insort(a, 6), a)
+recs = [('x', 10), ('y', 20)]
+print(bisect.bisect_left(recs, 15, key=lambda r: r[1]), bisect.bisect_right(recs, 20, key=lambda r: r[1]))
+print(bisect.bisect_left([1, 3, 5], 4, key=lambda n: n), bisect.insort_left(recs, ('z', 15), key=lambda r: r[1]), recs)

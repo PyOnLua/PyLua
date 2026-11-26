@@ -209,6 +209,11 @@ void rt_run_prelude(VM& vm) {
   // vm.mem_err 即根（gc_mark_roots），赋值即挂根。CPython PyExc_MemoryError /
   // Lua G(L)->memerr 同型；per-VM（类对象 per-VM）。幂等：pyl_load_stdlib 重入不再建
   if (!v_is_ptr(vm.mem_err)) vm.mem_err = pyl_make_exc(vm, EXC_MEMORY, "out of memory");
+  // NotImplemented 单例（2026-11-26）：prelude 以脚本类 NotImplementedType 的唯一实例落入
+  // builtins；取回 VM 字段供二元/比较协议判定（v_is_notimpl）。vm.not_impl 即根
+  //（gc_mark_roots）。prelude 缺位保持 NONE——判定恒假，协议行为同接入前
+  vm.not_impl = VAL_NONE;
+  dict_get_str(vm, vm.builtins, pyl_str_c(vm, "NotImplemented"), &vm.not_impl);
 }
 
 // ============================================================

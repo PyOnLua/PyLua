@@ -1,0 +1,38 @@
+# 异常树补全（CPython 3.12 可直接运行）
+print(issubclass(NotImplementedError, RuntimeError), issubclass(FileNotFoundError, OSError),
+      issubclass(PermissionError, OSError), issubclass(FileExistsError, OSError))
+print(issubclass(UnboundLocalError, NameError), issubclass(ModuleNotFoundError, ImportError),
+      issubclass(RecursionError, RuntimeError), issubclass(EOFError, Exception))
+print(issubclass(BrokenPipeError, ConnectionError), issubclass(ConnectionRefusedError, ConnectionError),
+      issubclass(TimeoutError, OSError), issubclass(BlockingIOError, OSError))
+print(issubclass(IndentationError, SyntaxError), issubclass(TabError, IndentationError),
+      issubclass(FloatingPointError, ArithmeticError), issubclass(UnicodeTranslateError, UnicodeError))
+print(issubclass(Warning, Exception), issubclass(UserWarning, Warning), issubclass(DeprecationWarning, Warning),
+      issubclass(RuntimeWarning, Warning), issubclass(SystemExit, BaseException),
+      issubclass(KeyboardInterrupt, BaseException), issubclass(ReferenceError, Exception))
+print(issubclass(ExceptionGroup, Exception), issubclass(ExceptionGroup, BaseExceptionGroup))
+g = ExceptionGroup('msg', [ValueError('a'), TypeError('b')])
+print(g.message, len(g.exceptions), g.exceptions[0].args[0], g.args[0])
+try:
+    try:
+        raise ValueError('inner')
+    except KeyboardInterrupt:
+        print('wrong')
+    except NotImplementedError:
+        print('wrong2')
+except ValueError as e:
+    print('caught', e)
+try:
+    raise FileNotFoundError('missing.txt')
+except OSError as e:
+    print('oserror', e, isinstance(e, FileNotFoundError))
+e = NotImplementedError('todo')
+print(str(e), e.args, str(SystemExit(3)), str(Warning('w')), isinstance(PermissionError(), OSError))
+def f():
+    try:
+        raise KeyError('k')
+    except (SystemExit, FileNotFoundError, DeprecationWarning):
+        return 'wrong'
+    except KeyError:
+        return 'key'
+print(f())
