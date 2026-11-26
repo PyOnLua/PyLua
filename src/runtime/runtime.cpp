@@ -615,11 +615,11 @@ static Value n_chr(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpi
 
 static Value n_ord(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   NARGC(nargs, 1);
-  if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR) || ((Str*)v_ptr(ARG(0)))->len == 0)
+  if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "ord() expected a character");
   Str* s = (Str*)v_ptr(ARG(0));
   const char* p = s->data, * e = s->data + s->len;
-  uint32_t adv;
+  uint32_t adv = 1;
   unsigned char c = (unsigned char)*p;
   uint32_t cp;
   if (c < 0x80) cp = c;
@@ -630,7 +630,9 @@ static Value n_ord(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpi
     for (uint32_t i = 1; i < need; i++) cp = (cp << 6) | ((unsigned char)p[i] & 0x3F);
     adv = need;
   }
-  (void)adv;
+  // 只收单个字符（2026-11-26，中低危清单）：ord("abc") 此前静默取首字符得 97（CPython TypeError）
+  if (s->len == 0 || p + adv != e)
+    pyl_error(vm, EXC_TYPE, "ord() expected a character, but string of length %d found", (int)s->len);
   return pyl_int(vm, cp);
 }
 

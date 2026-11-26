@@ -1,0 +1,24 @@
+3037000499 3037000499 0 3 4
+3037000499 3037000498
+9223372036854775808 1 6 6 0 0
+9223372041149743104 0 42 12 9223372036854775807 1
+True
+randrange True
+True
+True True
+True True
+True True True
+1024 1024 2048
+10 10 4 0 0 5
+True True
+True True
+True True
+2 1 5 a 2.5 1
+TypeError ord() expected a character, but string of length 3 found
+97 20013 128512 233
+TypeError ord() expected a character, but string of length 0 found
+2023 11 14 22 13 20
+True
+1969 12 31 23 59 59
+True
+2023 11 15 6 13 20

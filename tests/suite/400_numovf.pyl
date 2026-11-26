@@ -1,0 +1,52 @@
+import math, random, time, datetime
+nan = float("nan")
+# isqrt：平方判定改用除法（(r+1)*(r+1) 在 v 接近 INT64_MAX 时回绕，循环条件恒真 → 假死）
+print(math.isqrt(9223372036854775807), math.isqrt(9223372036854774400), math.isqrt(0), math.isqrt(15), math.isqrt(16))
+print(math.isqrt(3037000499**2), math.isqrt(3037000499**2 - 1))
+# gcd：|INT64_MIN| = 2^63 放不进 i64
+print(math.gcd(-2**63, 0), math.gcd(2**63 - 1, -2**62), math.gcd(48, 18), math.gcd(-48, 18), math.gcd(0, 0), math.gcd())
+# lcm：r / g * o 回绕成负数
+print(math.lcm(2**32, 2147483649), math.lcm(0, 5), math.lcm(21, 6), math.lcm(-4, 6), math.lcm(2**63 - 1, 2**63 - 1), math.lcm())
+print(math.lcm(2**62, 2**61 + 1) == 2**123 + 2**62)
+# randrange：stop - start 回绕后被判成空区间
+random.seed(7)
+ok = True
+for i in range(3000):
+    v = random.randrange(-(2**62), 2**62)
+    ok = ok and -(2**62) <= v < 2**62
+print("randrange", ok)
+print(-(2**63) <= random.randrange(-(2**63), 2**63 - 1) < 2**63 - 1)
+v = random.randrange(-(2**62), 2**62, 3)
+print(-(2**62) <= v < 2**62, (v + 2**62) % 3 == 0)
+v = random.randrange(2**62, -(2**62), -7)
+print(-(2**62) <= v < 2**62, (v - 2**62) % 7 == 0)
+print(0 <= random.randrange(5) < 5, 1 <= random.randrange(1, 5) < 5, 0 <= random.randrange(0, 10, 3) < 10)
+# range 长度：跨度与元素数按 128 位算（CPython 的 len 以 ssize_t 为限，这里用步长把元素数压回 ssize_t 域）
+print(len(range(-(2**62), 2**62, 2**53)), len(range(-2**63 + 1, 2**63 - 1, 2**54)), len(range(2**63 - 1, -2**63, -(2**53))))
+print(len(range(0, 10)), len(range(10, 0, -1)), len(range(0, 10, 3)), len(range(5, 5)), len(range(10, 0)), len(range(-5, 5, 2)))
+# max/min：NaN 无序，不参与比较
+print(max(1.0, nan) == 1.0, min(1.0, nan) == 1.0)
+print(max(nan, 1.0) != max(nan, 1.0), min(nan, 1.0) != min(nan, 1.0))
+print(max([3, 1.0, nan]) == 3.0, min([3, 1.0, nan]) == 1.0)
+print(max(2, 1), min(2, 1), max([2, 5, 3]), min("bda"), max(1, 2.5, 2), min(1, 2.5, 2))
+# ord：只收单个字符
+try:
+    ord("abc")
+except TypeError as e:
+    print("TypeError", e)
+print(ord("a"), ord("中"), ord("\U0001F600"), ord("é"))
+try:
+    ord("")
+except TypeError as e:
+    print("TypeError", e)
+# time.gmtime / localtime：换成线程安全变体，取值经 datetime 核对
+utc = datetime.timezone.utc
+d = datetime.datetime.fromtimestamp(1700000000, utc)
+print(d.year, d.month, d.day, d.hour, d.minute, d.second)
+print(datetime.datetime.fromtimestamp(0, utc) == datetime.datetime(1970, 1, 1, tzinfo=utc))
+a = datetime.datetime.fromtimestamp(-1, utc)
+print(a.year, a.month, a.day, a.hour, a.minute, a.second)
+t = datetime.datetime(2024, 2, 29, 23, 59, 59, tzinfo=utc)
+print(datetime.datetime.fromtimestamp(t.timestamp(), utc) == t)
+loc = datetime.datetime.fromtimestamp(1700000000)
+print(loc.year, loc.month, loc.day, loc.hour, loc.minute, loc.second)
