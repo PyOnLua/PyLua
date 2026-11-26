@@ -248,27 +248,13 @@ void fd_rearm(AioState& st, int fd) {  // notneedpin
   if (ev.events) epoll_ctl(st.pollfd, EPOLL_CTL_ADD, fd, &ev);
 #elif defined(AIO_BACKEND_KQUEUE)
   if (st.pollfd < 0) return;
-  struct kevent changes[2];
-  int n = 0;
-  if (!e.rd.empty() || !e.wr.empty()) {
-    if (!e.rd.empty()) {
-      EV_SET(&changes[n], fd, EVFILT_READ, EV_ADD, 0, 0, nullptr);
-      n++;
-    }
-    if (!e.wr.empty()) {
-      EV_SET(&changes[n], fd, EVFILT_WRITE, EV_ADD, 0, 0, nullptr);
-      n++;
-    }
-  } else {  // 两侧都不再关注：注销两个过滤器。逐个提交：某过滤器未注册时报错，合在一张
-             // change 表里 kevent 会在此中断、后面的不再处理
-    struct kevent ch;
-    EV_SET(&ch, fd, EVFILT_READ, EV_DELETE, 0, 0, nullptr);
-    kevent(st.pollfd, &ch, 1, nullptr, 0, nullptr);
-    EV_SET(&ch, fd, EVFILT_WRITE, EV_DELETE, 0, 0, nullptr);
-    kevent(st.pollfd, &ch, 1, nullptr, 0, nullptr);
-    return;
-  }
-  kevent(st.pollfd, changes, n, nullptr, 0, nullptr);
+  // 两个过滤器分别按当前队列状态 EV_ADD / EV_DELETE 单独提交（High-12）：
+  // 某侧清空而另一侧仍有等待者时，也必须撤销已空侧，否则 EVFILT_WRITE 持续就绪致忙等空转
+  struct kevent ch;
+  EV_SET(&ch, fd, EVFILT_READ, e.rd.empty() ? EV_DELETE : EV_ADD, 0, 0, nullptr);
+  kevent(st.pollfd, &ch, 1, nullptr, 0, nullptr);
+  EV_SET(&ch, fd, EVFILT_WRITE, e.wr.empty() ? EV_DELETE : EV_ADD, 0, 0, nullptr);
+  kevent(st.pollfd, &ch, 1, nullptr, 0, nullptr);
 #endif
   // SELECT 后备：poll 时从 fds 表重建 fd_set，无需注册
 }
