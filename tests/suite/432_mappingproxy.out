@@ -1,0 +1,26 @@
+mappingproxy mappingproxy mappingproxy
+1 True 1 dflt True
+True True True True True
+True True True False
+mappingproxy({'__modul
+True 9 after del: False
+False False
+copy: dict 1
+assign -> TypeError: 'mappingproxy' object does not support item assignment
+delete -> TypeError: 'mappingproxy' object does not support item deletion
+update -> AttributeError: 'mappingproxy' object has no attribute 'update'
+pop -> AttributeError: 'mappingproxy' object has no attribute 'pop'
+setdefault -> AttributeError: 'mappingproxy' object has no attribute 'setdefault'
+clear -> AttributeError: 'mappingproxy' object has no attribute 'clear'
+unchanged after all the failed writes: False True
+Sub.__dict__ has y, not x (own dict only): True False
+mappingproxy True
+union -> {'x': 1, 'y': 2, 'z': 3}
+runion -> {'q': 0, 'x': 1, 'y': 2}
+union self -> {'x': 1, 'y': 2}
+union list -> TypeError: unsupported operand type(s) for |: 'dict' and 'list'
+kwargs -> {'x': 1, 'y': 2}
+display -> {'x': 1, 'y': 2, 'w': 9}
+update: {'x': 1, 'y': 2}
+ior: {'a': 1, 'x': 1, 'y': 2}
+mp assign -> TypeError: 'mappingproxy' object does not support item assignment

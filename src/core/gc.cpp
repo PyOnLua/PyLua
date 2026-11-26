@@ -107,6 +107,7 @@ static void mark_obj_gray(VM& vm, GCObject* o) {
           case T_MODULE: { Module* m2 = (Module*)h; if (m2->globals == (Dict*)o) fld = "globals"; break; }
           case T_ITER: { Iter* it2 = (Iter*)h; if (v_is_ptr(it2->src) && v_ptr(it2->src) == o) fld = "src"; break; }
           case T_DICTVIEW: { DictView* dv = (DictView*)h; if (v_ptr(v_ptrv(dv->d)) == o) fld = "d"; break; }
+          case T_MAPPINGPROXY: { MappingProxy* mp = (MappingProxy*)h; if (v_ptr(v_ptrv(mp->d)) == o) fld = "d"; break; }
           case T_PROTO: { Proto* p2 = (Proto*)h; if ((GCObject*)p2->name == o) fld = "name"; else if ((GCObject*)p2->source == o) fld = "source"; else if ((GCObject*)p2->module_name == o) fld = "module_name"; else if ((GCObject*)p2->doc == o) fld = "doc"; else if ((GCObject*)p2->qualname == o) fld = "qualname"; else if ((GCObject*)p2->annot == o) fld = "annot"; for (uint32_t i2 = 0; i2 < p2->nk && !fld; i2++) if (v_is_ptr(p2->k[i2]) && v_ptr(p2->k[i2]) == o) fld = "k"; if (!fld && p2->ics) for (uint32_t i2 = 0; i2 < p2->ncode && !fld; i2++) if (p2->ics[i2].valid && v_is_ptr(p2->ics[i2].val) && v_ptr(p2->ics[i2].val) == o) fld = "ic.val"; if (!fld) for (uint32_t i2 = 0; i2 < p2->nprotos && !fld; i2++) if ((GCObject*)p2->protos[i2] == o) fld = "protos"; break; }
           case T_FUNCTION: { Function* f2 = (Function*)h; if ((GCObject*)f2->p == o) fld = "p"; else if (f2->defaults && (GCObject*)f2->defaults == o) fld = "defaults"; else if (f2->kw_defaults && (GCObject*)f2->kw_defaults == o) fld = "kw_defaults"; else if (f2->attrs && (GCObject*)f2->attrs == o) fld = "attrs"; else if (f2->slots && (GCObject*)f2->slots == o) fld = "slots"; else for (uint32_t i2 = 0; i2 < f2->nupvals && !fld; i2++) if ((GCObject*)f2->upvals[i2] == o) fld = "upvals"; break; }
           case T_TYPE: { Type* t3 = (Type*)h; if ((GCObject*)t3->dict == o) fld = "dict"; else if ((GCObject*)t3->name == o) fld = "name"; else if (t3->meta == (Type*)o) fld = "meta"; else if ((GCObject*)t3->qualname == o) fld = "qualname"; else { for (uint32_t i2 = 0; i2 < t3->nmro && !fld; i2++) if ((GCObject*)t3->mro[i2] == o) fld = "mro"; for (uint32_t i2 = 0; t3->bases && i2 < t3->nbases && !fld; i2++) if ((GCObject*)t3->bases[i2] == o) fld = "bases"; } break; }
@@ -517,6 +518,7 @@ static void gc_trav_decctx(VM& vm, GCObject* o) {
   gc_mark_value(vm, c->saved);  // Value（VAL_NONE/零值常态，mark 自判）
 }
 static void gc_trav_dictview(VM& vm, GCObject* o) { gc_mark_value(vm, v_ptrv(((DictView*)o)->d)); }
+static void gc_trav_mappingproxy(VM& vm, GCObject* o) { gc_mark_value(vm, v_ptrv(((MappingProxy*)o)->d)); }
 static void gc_trav_rematch(VM& vm, GCObject* o) {
   ReMatch* m = (ReMatch*)o;
   gc_mark_value(vm, m->subject);  // Value（str|bytes，v0.11）
@@ -767,6 +769,7 @@ static void report_still_referenced(VM& vm, GCObject* victim) {
       case T_NATIVE: hit = refs_value(v_ptrv(((Native*)o)->name)); break;  // 2026-11-23 扩
       case T_ITER: hit = refs_value(((Iter*)o)->src); break;  // 2026-11-23 扩
       case T_DICTVIEW: hit = (GCObject*)((DictView*)o)->d == victim; break;  // 2026-11-23 扩
+      case T_MAPPINGPROXY: hit = (GCObject*)((MappingProxy*)o)->d == victim; break;  // typing 轮 3d-2
       case T_BOUND: {
         Bound* b = (Bound*)o;
         hit = refs_value(b->self) || refs_value(b->func);
@@ -2048,6 +2051,7 @@ static void gc_register_builtins() {
   gc_register_type(T_CSVDIALECT, "csvdialect", gc_trav_csvdialect, gc_free_none);  // 2026-11-24 csv 轮
   gc_register_type(T_CSVREADER,  "csvreader",  gc_trav_csvreader, gc_free_csvreader);
   gc_register_type(T_CSVWRITER,  "csvwriter",  gc_trav_csvwriter, gc_free_none);   // 拼行缓冲=局部 StrBuf（SbGuard），无裸资源
+  gc_register_type(T_MAPPINGPROXY, "mappingproxy", gc_trav_mappingproxy, gc_free_none);  // typing 轮 3d-2：类 __dict__ 只读视图
 }
 
 static void gc_ensure_registry() {

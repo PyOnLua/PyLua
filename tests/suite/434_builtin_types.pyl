@@ -1,0 +1,45 @@
+# 434: 内建对象的类型如实（CPython 3.15.2）：字典视图三类型 dict_keys / dict_values / dict_items（含类
+# __dict__ 视图的）、property / classmethod / staticmethod / slice / super / 弱引用对象的类型与所属模块、
+# 脚本函数的绑定方法是 method（内建函数的是 builtin_function_or_method）、... 的类型是 ellipsis；
+# 附带这些对象的内省属性（fget/fset/__func__/start·stop·step/__thisclass__·__self__）与视图运算。
+# 背景：type({}.keys()) 此前访问违例；property/slice/super 等此前被报成 NoneType。
+import sys, weakref
+class C:
+    def m(self): pass
+    @classmethod
+    def cm(cls): return cls
+    @staticmethod
+    def sm(): return 'sm'
+c = C()
+d = {'a': 1}
+def show(x):
+    t = type(x)
+    print(t.__name__, repr(t), t.__module__)
+show(d.keys()); show(d.values()); show(d.items())
+show(C.__dict__.keys()); show(C.__dict__.values()); show(C.__dict__.items())
+show(property(C.m))
+show(staticmethod(C.m)); show(classmethod(C.m))
+show(C.__dict__['sm']); show(C.__dict__['cm'])
+show(slice(1, 2, 3))
+show(super(C, c))
+show(weakref.ref(C))
+show(c.m); show('a'.upper)
+print(d.keys() | {'q'}, d.items() | {('q', 1)}, d.keys() & {'a'}, d.keys().isdisjoint({'z'}), d.items().isdisjoint({'z'}))
+print(d.keys().mapping is d, d.values().mapping is d, d.items().mapping is d)
+print(type(d.keys().mapping).__name__, d.keys().mapping == d)
+print(hasattr(d.values(), 'isdisjoint'))
+p = property(C.m)
+print(p.fget is C.m)
+sm = staticmethod(C.m); cm = classmethod(C.m)
+print(sm.__func__ is C.m, cm.__func__ is C.m)
+s = slice(1, 2, 3)
+print(s.start, s.stop, s.step)
+print(slice(5).start, slice(5).stop, slice(5).step, slice(None, 9, 2).start)
+sup = super(C, c)
+print(sup.__thisclass__ is C, sup.__self__ is c)
+r = weakref.ref(c)
+print(r() is c)
+bm = c.m
+print(bm.__self__ is c, bm.__func__ is C.m)
+print(type(d.keys()) is type({}.keys()), type(d.keys()) is type({}.items()), isinstance(d.keys(), dict), isinstance(c.m, type(len)))
+print(..., type(...))

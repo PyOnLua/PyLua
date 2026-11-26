@@ -251,6 +251,25 @@ DictView* pyl_new_dictview(VM& vm, Dict* d, uint8_t kind) {
   return v;
 }
 
+// 类 __dict__ 的只读视图（typing 轮 3d-2）。调用方保证 d 已挂根（它通常是某个 Type 的 dict 字段，
+// 调用方持有该 Type）；视图对象自身由调用方作返回值——写回栈槽即成根
+MappingProxy* pyl_new_mappingproxy(VM& vm, Dict* d) {
+  MappingProxy* m = (MappingProxy*)gc_alloc(vm, T_MAPPINGPROXY, sizeof(MappingProxy));
+  m->d = d;
+  return m;
+}
+
+static const char* MAPPINGPROXY_RO_MSG = "'mappingproxy' object does not support item assignment";
+
+// mappingproxy 的读操作全部转发给底层字典：各咽喉点入口先把视图解包成 Dict 值，再走 T_DICT 的
+// 原有逻辑（非 mappingproxy 原样返回——零开销的一次标签比较）
+static inline Value mp_unwrap(Value v) {
+  return (v_is_ptr(v) && v_ptr(v)->tt == T_MAPPINGPROXY) ? v_ptrv(((MappingProxy*)v_ptr(v))->d) : v;
+}
+static inline bool v_is_mappingproxy(Value v) {
+  return v_is_ptr(v) && v_ptr(v)->tt == T_MAPPINGPROXY;
+}
+
 // 逐字符读行（文本模式 CRT 已把 CRLF 归一为 \n；\r 单独成行也按行界）
 Str* file_readline(VM& vm, File* f) {
   if (f->closed || !file_stream(vm, f)) return nullptr;
@@ -914,6 +933,12 @@ bool pyl_eq(VM& vm, Value a, Value b) {
       return dec_eq_values(vm, a, b);
     return false;
   }
+  // mappingproxy 按字典内容比较，两个方向都成立（CPython：d == dict(d)、dict(d) == d、d == d）——
+  // 解包成底层字典后走下面的 T_DICT 比较
+  if (v_is_mappingproxy(a) || v_is_mappingproxy(b)) {
+    a = mp_unwrap(a);
+    b = mp_unwrap(b);
+  }
   if (a == b) {
     if (v_is_double(a)) return v_dbl(a) == v_dbl(b);  // NaN!=NaN；0.0==-0.0 由位模式不同进入数值比较
     return true;
@@ -1279,7 +1304,10 @@ static PrimKind prim_kind(VM& vm, Value v) {
     case T_BIGINT: return PK_INT;  // 语义上是 int（type()/isinstance 报 int）
     case T_FUNCTION: return PK_FUNCTION;
     case T_NATIVE: return PK_NATIVEFN;
-    case T_BOUND: return PK_BOUND;
+    case T_BOUND: {  // 脚本函数的绑定方法是 method；内建函数的是 builtin_function_or_method
+      Value f = ((Bound*)v_ptr(v))->func;
+      return (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) ? PK_METHOD : PK_BOUND;
+    }
     case T_COROUTINE: return PK_GENERATOR;
     case T_TYPE: return PK_TYPE;
     case T_MODULE: return PK_MODULE;
@@ -1288,7 +1316,18 @@ static PrimKind prim_kind(VM& vm, Value v) {
     case T_FILE: return PK_FILE;
     case T_REGEX: return PK_REGEX;
     case T_REMATCH: return PK_REMATCH;
-    case T_DICTVIEW: return PK_DICTVIEW;
+    case T_SLICE: return PK_SLICE;      // typing 轮 3d-3：此前落 PK_NONE（type() 报 NoneType）
+    case T_SUPER: return PK_SUPER;      // 同上
+    case T_WEAKREF: return PK_WEAKREF;  // 同上
+    case T_WRAPPER: {  // 同上：三种包装对象各是其类型（方法表为空——属性读取按标签内联处理）
+      uint8_t wk = ((Wrapper*)v_ptr(v))->kind;
+      return wk == W_PROPERTY ? PK_PROPERTY : wk == W_CLASSMETHOD ? PK_CLASSMETHOD : PK_STATICMETHOD;
+    }
+    case T_DICTVIEW: {  // dict_keys / dict_values / dict_items 三个类型（isdisjoint 的登记见 methods.cpp）
+      uint8_t dk = ((DictView*)v_ptr(v))->kind;
+      return dk == 1 ? PK_DICTVALUES : dk == 2 ? PK_DICTITEMS : PK_DICTVIEW;
+    }
+    case T_MAPPINGPROXY: return PK_MAPPINGPROXY;
     case T_BYTES: return PK_BYTES;
     case T_BYTEARRAY: return PK_BYTEARRAY;
     case T_CHANNEL: return PK_CHANNEL;   // threads（v0.10）
@@ -1331,7 +1370,10 @@ const char* pyl_type_name(VM& vm, Value v) {
     case T_DECCTX: return "Context";
     case T_FUNCTION: return "function";
     case T_NATIVE: return "builtin_function_or_method";
-    case T_BOUND: return "builtin_function_or_method";
+    case T_BOUND: {  // 脚本函数的绑定方法是 method（CPython 同）；内建函数的仍是 builtin_function_or_method
+      Value f = ((Bound*)o)->func;
+      return (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) ? "method" : "builtin_function_or_method";
+    }
     case T_COROUTINE: return "generator";
     case T_TYPE: return ((Type*)o)->name ? ((Type*)o)->name->data : "type";
     case T_MODULE: {
@@ -1345,7 +1387,9 @@ const char* pyl_type_name(VM& vm, Value v) {
       return buf;
     }
     case T_ITER: return "iterator";
-    case T_WRAPPER: return "property";
+    case T_WRAPPER:  // property / classmethod / staticmethod 对象各是其类型名
+      return ((Wrapper*)o)->kind == W_PROPERTY ? "property"
+             : ((Wrapper*)o)->kind == W_CLASSMETHOD ? "classmethod" : "staticmethod";
     case T_SLICE: return "slice";
     case T_SET: return ((Set*)o)->frozen ? "frozenset" : "set";
     case T_FILE: return "file";
@@ -1362,6 +1406,7 @@ const char* pyl_type_name(VM& vm, Value v) {
     case T_DICTVIEW:
       return ((DictView*)o)->kind == 0 ? "dict_keys"
                                        : ((DictView*)o)->kind == 1 ? "dict_values" : "dict_items";
+    case T_MAPPINGPROXY: return "mappingproxy";
     default: return "object";
   }
 }
@@ -1436,6 +1481,10 @@ int pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw) {
 
 // super 代理属性查找：沿 obj 实际类型 MRO 中 cls 之后的区间
 static Value super_getattr(VM& vm, Super* sp, Str* name) {
+  // 内省属性（CPython 同）：__thisclass__ = 起点类；__self__ = 绑定的对象（实例 / 类；元类方法里是
+  // 元类本身——n_super 把它放在 bind）
+  if (str_eq(name, pyl_str_c(vm, "__thisclass__"))) return v_ptrv(sp->cls);
+  if (str_eq(name, pyl_str_c(vm, "__self__"))) return v_is_ptr(sp->bind) ? sp->bind : sp->obj;
   // 沿 obj 的类型的 MRO，从 sp->cls（起点类：定义当前方法的类，或两参形式的第一个实参）之后查找
   //（CPython 同型：super() = <super: StartClass, obj>）：
   //   · obj 是实例 → 沿其类的 MRO（self 上的 super()）
@@ -1651,6 +1700,8 @@ bool pyl_trygetitem(VM& vm, Value obj, Value key, Value* out) {
   switch (o->tt) {
     case T_DICT:
       return dict_get(vm, (Dict*)o, key, out);
+    case T_MAPPINGPROXY:  // 只读视图：转发底层字典
+      return dict_get(vm, ((MappingProxy*)o)->d, key, out);
     case T_LIST: {
       List* l = (List*)o;
       if (!v_as_int64(vm, key, &idx)) return false;
@@ -1753,7 +1804,17 @@ static bool type_getset_attr(VM& vm, Type* t, Str* name, Value* out) {
     *out = v_ptrv(t->meta ? t->meta : vm.prim_types[PK_TYPE]);
     return true;
   }
-  if (str_eq(name, pyl_str_c(vm, "__dict__"))) { *out = v_ptrv(t->dict); return true; }
+  if (str_eq(name, pyl_str_c(vm, "__dict__"))) {
+    // 类 __dict__ 是只读视图（CPython mappingproxy）：C.__dict__['x'] 可读、C.__dict__['x'] = 1
+    // 报 TypeError；活视图（随后给类加属性，视图里看得见）。每次访问返回新视图对象
+    //（CPython: C.__dict__ is C.__dict__ 为 False）。字典惰性建：没有就先建空表
+    if (!t->dict) {
+      t->dict = pyl_new_dict(vm);
+      gc_barrier(vm, (GCObject*)t, v_ptrv(t->dict));  // B2：首建边
+    }
+    *out = v_ptrv(pyl_new_mappingproxy(vm, t->dict));
+    return true;
+  }
   bool is_mro = str_eq(name, pyl_str_c(vm, "__mro__"));
   bool is_bases = str_eq(name, pyl_str_c(vm, "__bases__"));
   bool is_base = str_eq(name, pyl_str_c(vm, "__base__"));
@@ -1778,12 +1839,63 @@ static bool type_is_static(VM& vm, Type* t) {
   return t->prim_kind != 0xFF || t == vm.object_type;
 }
 
+// 类对象上由 getset 承载的名字（CPython 里是 type 上的数据描述符）：写的拒绝规则，文案同 CPython
+// 3.15。只管本解释器确实由槽位供值的那几个——其余名字照旧落类字典。返回 true = 已处理（或已抛错）；
+// __name__ / __qualname__ 的槽位写由调用方先行处理。
+// 未实做：__bases__ 重新赋值（MRO 内联在 Type 的分配块里，换基类要重排存储）、类对象的 __class__
+// 赋值（= 改元类）——合法值明确报不支持，不悄悄写进类字典（读取走槽位，那样的条目永远不生效）
+static bool type_slot_write(VM& vm, Value obj, Str* name, Value v) {
+  if (!dunder_name(name, 7)) return false;
+  Type* t = (Type*)v_ptr(obj);
+  const char* tname = t->name ? t->name->data : "?";
+  if (str_eq(name, pyl_str_c(vm, "__dict__")) || str_eq(name, pyl_str_c(vm, "__mro__")))
+    pyl_error(vm, EXC_ATTRIBUTE, "attribute '%s' of 'type' objects is not writable", name->data);
+  if (str_eq(name, pyl_str_c(vm, "__base__"))) pyl_error(vm, EXC_ATTRIBUTE, "readonly attribute");
+  if (str_eq(name, pyl_str_c(vm, "__bases__"))) {
+    if (!(v_is_ptr(v) && v_ptr(v)->tt == T_TUPLE))
+      pyl_error(vm, EXC_TYPE, "can only assign tuple to %s.__bases__, not %s", tname, pyl_type_name(vm, v));
+    if (((Tuple*)v_ptr(v))->len == 0)
+      pyl_error(vm, EXC_TYPE, "can only assign non-empty tuple to %s.__bases__, not ()", tname);
+    pyl_error(vm, EXC_TYPE, "assignment to %s.__bases__ is not supported", tname);
+  }
+  if (str_eq(name, pyl_str_c(vm, "__class__"))) {
+    if (!(v_is_ptr(v) && v_ptr(v)->tt == T_TYPE))
+      pyl_error(vm, EXC_TYPE, "__class__ must be set to a class, not '%s' object", pyl_type_name(vm, v));
+    pyl_error(vm, EXC_TYPE, "__class__ assignment to a class object is not supported");
+  }
+  return false;
+}
+
+// type.__delattr__(cls, name) 的默认实现：类字典里有就删，没有报 AttributeError。**不问元类的
+// __delattr__**（分派由 pyl_delattr 负责；元类方法里的 super().__delattr__ 落到这里）。
+// 同 CPython：__dict__ / __mro__ 不可写、__base__ 只读、__class__ 不可删；__name__ / __qualname__ /
+// __bases__ / __module__ / __doc__ / __type_params__ 是类对象上的数据描述符，删除报 TypeError
+//（__module__ / __doc__ 在本解释器是类字典条目，照样拒绝——CPython 删不掉它们）
+void type_delattr_default(VM& vm, Value obj, Str* name) {
+  Type* t = (Type*)v_ptr(obj);
+  if (dunder_name(name, 7)) {
+    if (str_eq(name, pyl_str_c(vm, "__dict__")) || str_eq(name, pyl_str_c(vm, "__mro__")))
+      pyl_error(vm, EXC_ATTRIBUTE, "attribute '%s' of 'type' objects is not writable", name->data);
+    if (str_eq(name, pyl_str_c(vm, "__base__"))) pyl_error(vm, EXC_ATTRIBUTE, "readonly attribute");
+    if (str_eq(name, pyl_str_c(vm, "__class__"))) pyl_error(vm, EXC_TYPE, "can't delete __class__ attribute");
+    static const char* const NODEL[] = {"__name__", "__qualname__", "__bases__", "__module__",
+                                        "__doc__", "__type_params__"};
+    for (const char* dn : NODEL)
+      if (str_eq(name, pyl_str_c(vm, dn)))
+        pyl_error(vm, EXC_TYPE, "cannot delete '%s' attribute of type '%s'", name->data,
+                  t->name ? t->name->data : "?");
+  }
+  if (t->dict && dict_del_str(vm, t->dict, name)) return;
+  pyl_error(vm, EXC_ATTRIBUTE, "type object '%s' has no attribute '%s'",
+            t->name ? t->name->data : "?", name->data);
+}
+
 // type.__setattr__(cls, name, value) 的默认实现：直写类字典。**不问元类的 __setattr__**（分派由
 // pyl_setattr 的 T_TYPE 分支负责；元类方法里的 super().__setattr__ 落到这里）。
 // 槽位写接管（CPython 同型）：__name__ / __qualname__ 是类对象上的数据描述符——赋值改槽位、
 // 不进类字典，值须为 str（否则 TypeError: can only assign string to C.__name__, not 'int'）；
 // repr(C) 随之变化。__module__ 相反——它就是普通的类字典条目。
-// __mro__ / __dict__ 只读、__bases__ 只收非空元组：这几项的写拒绝在 3d 后续接入
+// __mro__ / __dict__ 不可写、__base__ 只读、__bases__ / __class__ 赋值未实做：见 type_slot_write
 void type_setattr_default(VM& vm, Value obj, Str* name, Value v) {
   Type* t = (Type*)v_ptr(obj);
   bool is_name = str_eq(name, pyl_str_c(vm, "__name__"));
@@ -1798,6 +1910,7 @@ void type_setattr_default(VM& vm, Value obj, Str* name, Value v) {
     gc_barrier(vm, (GCObject*)t, v);  // 老年代类挂幼年串：无屏障则下次小回收收走、槽位悬空
     return;
   }
+  if (type_slot_write(vm, obj, name, v)) return;
   if (!t->dict) {
     t->dict = pyl_new_dict(vm);
     gc_barrier(vm, (GCObject*)t, v_ptrv(t->dict));  // B2：首建边
@@ -1836,6 +1949,9 @@ Value type_getattr_default(VM& vm, Value obj, Str* name) {
         return t->qualname ? v_ptrv(t->qualname) : (t->name ? v_ptrv(t->name) : VAL_NONE);
       if (str_eq(name, pyl_str_c(vm, "__module__")) && type_is_static(vm, t))
         return v_ptrv(pyl_str_c(vm, "builtins"));
+      // __doc__ 也是 type 上的 getset：没有文档串的类得 None 而非 AttributeError（CPython 同；
+      // 内建类型的文档正文本解释器没有，同样给 None）
+      if (str_eq(name, pyl_str_c(vm, "__doc__"))) return VAL_NONE;
       // 类自身 MRO 未命中：回落到元类的 MRO（CPython 同型——类是元类的实例，元类属性经类可见；
       // 类自己的属性优先）。绑定规则：普通方法/原生函数绑定到**这个类**（类是元类的实例）；
       // 元类上的 classmethod 绑定到**元类自己**（它是元类的类方法，cls 是元类）；staticmethod 原样。
@@ -2057,8 +2173,8 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
                 m->name ? m->name->data : "?", name->data);
     }
     if (o->tt == T_DICTVIEW) {  // v0.12：视图 mapping 属性（反查源字典，CPython 3.10+）
-      if (str_eq(name, pyl_str_c(vm, "mapping")))
-        return v_ptrv(((DictView*)o)->d);
+      if (str_eq(name, pyl_str_c(vm, "mapping")))  // 是源字典的只读视图，不是字典本身（CPython 同）
+        return v_ptrv(pyl_new_mappingproxy(vm, ((DictView*)o)->d));
     }
     if (o->tt == T_PLUGIN) {  // loadlib（v0.12）：属性分发进插件钩子（方法=现场造函数值）
       PluginObj* po = (PluginObj*)o;
@@ -2072,6 +2188,13 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       }
       pyl_error(vm, EXC_ATTRIBUTE, "'%s' object has no attribute '%s'", tn, name->data);
     }
+    if (o->tt == T_SLICE) {  // slice 对象的 start / stop / step（没给的为 None——CPython 同）
+      Slice* s = (Slice*)o;
+      if (str_eq(name, pyl_str_c(vm, "start"))) return (s->flags & 1) ? pyl_int(vm, s->lo) : VAL_NONE;
+      if (str_eq(name, pyl_str_c(vm, "stop"))) return (s->flags & 2) ? pyl_int(vm, s->hi) : VAL_NONE;
+      if (str_eq(name, pyl_str_c(vm, "step"))) return (s->flags & 4) ? pyl_int(vm, s->st) : VAL_NONE;
+      pyl_error(vm, EXC_ATTRIBUTE, "'slice' object has no attribute '%s'", name->data);
+    }
     if (o->tt == T_WRAPPER) {
       // 脚本级 property：@x.setter / @x.getter 经绑定原生返回新 Wrapper
       Wrapper* w = (Wrapper*)o;
@@ -2079,13 +2202,17 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
         const char* slot = nullptr;
         if (str_eq(name, pyl_str_c(vm, "setter"))) slot = "__prop_setter__";
         else if (str_eq(name, pyl_str_c(vm, "getter"))) slot = "__prop_getter__";
+        else if (str_eq(name, pyl_str_c(vm, "fget"))) return w->a;  // 取值 / 设值访问器（没设则 None）
+        else if (str_eq(name, pyl_str_c(vm, "fset"))) return w->b;
         if (slot) {
           Value fn;
           if (dict_get_str(vm, vm.builtins, pyl_str_c(vm, slot), &fn))
             return bind_method(vm, obj, fn);
         }
+      } else if (str_eq(name, pyl_str_c(vm, "__func__"))) {
+        return w->a;  // classmethod / staticmethod 对象包着的原函数
       }
-      pyl_error(vm, EXC_ATTRIBUTE, "'property' object has no attribute '%s'", name->data);
+      pyl_error(vm, EXC_ATTRIBUTE, "'%s' object has no attribute '%s'", pyl_type_name(vm, obj), name->data);
     }
     if (o->tt == T_NATIVE || o->tt == T_BOUND) {
       // v0.13 台账轮：__doc__ 静态旁表（'x'.find.__doc__ / help）；T_BOUND 借 self
@@ -2332,6 +2459,29 @@ void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
   }
   pyl_error(vm, EXC_ATTRIBUTE, "'%s' object has no attribute '%s'",
             pyl_type_name(vm, obj), name->data);
+}
+
+// 属性删除的兜底入口（实例 / 函数 / 模块的删除规则留在内建 delattr：n_delattr）。类对象：元类
+// 覆盖了 __delattr__ 以它为准（CPython：delattr(C, 'x') 调 type(C).__delattr__(C, 'x')；其
+// super().__delattr__ 落到默认实现 type_delattr_default）；元类是 type 时直接走默认实现
+void pyl_delattr(VM& vm, Value obj, Str* name) {
+  if (v_is_ptr(obj) && v_ptr(obj)->tt == T_TYPE) {
+    Type* t = (Type*)v_ptr(obj);
+    Type* meta = t->meta ? t->meta : vm.prim_types[PK_TYPE];
+    if (meta != vm.prim_types[PK_TYPE]) {
+      Value f = type_find_attr(vm, meta, pyl_str_c(vm, "__delattr__"));
+      if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
+        Value args[2] = {obj, v_ptrv(name)};
+        pyl_call(vm, f, args, 2);
+        return;
+      }
+    }
+    type_delattr_default(vm, obj, name);
+    return;
+  }
+  if (v_is_mappingproxy(obj))
+    pyl_error(vm, EXC_ATTRIBUTE, "'mappingproxy' object has no attribute '%s'", name->data);
+  pyl_error(vm, EXC_ATTRIBUTE, "cannot delete attribute");
 }
 
 // ---------------- 切片规约 ----------------
@@ -2653,6 +2803,12 @@ Value pyl_getitem(VM& vm, Value obj, Value key) {
         Str* r = pyl_repr(vm, key);
         pyl_error(vm, EXC_KEY, "%s", r->data);
       }
+      case T_MAPPINGPROXY: {  // 只读视图：下标读转发底层字典（语义同 T_DICT）
+        Value out;
+        if (dict_get(vm, ((MappingProxy*)o)->d, key, &out)) return out;
+        Str* r = pyl_repr(vm, key);
+        pyl_error(vm, EXC_KEY, "%s", r->data);
+      }
       case T_STR: {
         Str* s = (Str*)o;
         if (v_as_int64(vm, key, &idx)) {
@@ -2754,6 +2910,8 @@ Value pyl_getitem(VM& vm, Value obj, Value key) {
 }
 
 void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
+  if (v_is_mappingproxy(obj))
+    pyl_error(vm, EXC_TYPE, "%s", MAPPINGPROXY_RO_MSG);  // 只读视图：不解包（解包即变成可写）
   if (v_is_ptr(obj)) {
     GCObject* o = v_ptr(obj);
     int64_t idx;
@@ -2810,6 +2968,8 @@ void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
 }
 
 void pyl_delitem(VM& vm, Value obj, Value key) {
+  if (v_is_mappingproxy(obj))
+    pyl_error(vm, EXC_TYPE, "%s", "'mappingproxy' object does not support item deletion");
   if (v_is_ptr(obj)) {
     GCObject* o = v_ptr(obj);
     if (o->tt == T_LIST) {
@@ -2913,6 +3073,7 @@ uint64_t pyl_len(VM& vm, Value v) {
       case T_RANGE: return range_count((Range*)o);
       case T_SET: return ((Set*)o)->items->elive;
       case T_DICTVIEW: return ((DictView*)o)->d->elive;
+      case T_MAPPINGPROXY: return ((MappingProxy*)o)->d->elive;  // 转发底层字典
       case T_INSTANCE: {
         Instance* in = (Instance*)o;
         Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__len__"));
@@ -2941,6 +3102,10 @@ bool pyl_contains(VM& vm, Value item, Value container) {
       }
       case T_SET:
         return set_has(vm, (Set*)o, item);
+      case T_MAPPINGPROXY: {  // 键含：同 T_DICT
+        Value out;
+        return dict_get(vm, ((MappingProxy*)o)->d, item, &out);
+      }
       case T_DICTVIEW: {
         // keys: 键含；values/items: 值/对 相等线性扫
         DictView* v = (DictView*)o;
@@ -3076,6 +3241,9 @@ bool pyl_contains(VM& vm, Value item, Value container) {
 
 // ---------------- 迭代协议 ----------------
 Value pyl_getiter(VM& vm, Value v) {
+  // mappingproxy 迭代 = 迭代底层字典的键：迭代器直接持字典（src 是 GC 标记的根，迭代期间字典
+  // 存活；gen 取字典的，增删失效语义与 dict 一致）
+  if (v_is_mappingproxy(v)) v = mp_unwrap(v);
   if (v_is_ptr(v)) {
     GCObject* o = v_ptr(v);
     switch (o->tt) {

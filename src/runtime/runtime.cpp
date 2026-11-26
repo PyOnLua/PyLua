@@ -639,7 +639,8 @@ static Value n_delattr(VM& vm, uint32_t args_base, int nargs, Dict*) {
     dict_del(vm, ((Module*)v_ptr(obj))->globals, ARG(1));
     return VAL_NONE;
   }
-  pyl_error(vm, EXC_ATTRIBUTE, "cannot delete attribute");
+  pyl_delattr(vm, obj, (Str*)v_ptr(ARG(1)));  // 类对象（问元类的 __delattr__）/ mappingproxy / 其余报错
+  return VAL_NONE;
 }
 
 static Value n_range(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -1297,6 +1298,19 @@ static Value n_type_setattr(VM& vm, uint32_t args_base, int nargs, Dict*) {
   type_setattr_default(vm, cls, (Str*)v_ptr(ARG(1)), ARG(2));
   return VAL_NONE;
 }
+// type.__delattr__(cls, name) 的默认实现（同上，不分派给元类）
+static Value n_type_delattr(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs != 2)
+    pyl_error(vm, EXC_TYPE, "type.__delattr__() takes exactly 2 arguments (%d given)", nargs);
+  Value cls = ARG(0);
+  if (!(v_is_ptr(cls) && v_ptr(cls)->tt == T_TYPE))
+    pyl_error(vm, EXC_TYPE, "descriptor '__delattr__' requires a 'type' object but received '%s'",
+              pyl_type_name(vm, cls));
+  if (!(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_STR))
+    pyl_error(vm, EXC_TYPE, "attribute name must be string, not '%s'", pyl_type_name(vm, ARG(1)));
+  type_delattr_default(vm, cls, (Str*)v_ptr(ARG(1)));
+  return VAL_NONE;
+}
 // prop.setter/getter：经 bind_method 绑定（self=property Wrapper，实参=新访问器）
 // 返回**新** Wrapper（property 不可变，与 CPython 语义一致）
 static Value n_prop_setter(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -1842,10 +1856,14 @@ static Value n_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 static Value n_merge(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 2);
+  // mappingproxy（类 __dict__ 视图）可作 ** 展开源：按底层字典（CPython 的 ** 收任意映射）
+  Value src_v = ARG(1);
+  if (v_is_ptr(src_v) && v_ptr(src_v)->tt == T_MAPPINGPROXY)
+    src_v = v_ptrv(((MappingProxy*)v_ptr(src_v))->d);
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_DICT) ||
-      !(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_DICT))
+      !(v_is_ptr(src_v) && v_ptr(src_v)->tt == T_DICT))
     pyl_error(vm, EXC_TYPE, "__merge expects dicts");
-  Dict* dst = (Dict*)v_ptr(ARG(0)), * src = (Dict*)v_ptr(ARG(1));
+  Dict* dst = (Dict*)v_ptr(ARG(0)), * src = (Dict*)v_ptr(src_v);
   for (uint32_t i = 0; i < src->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
     if (src->entries[i].k == VAL_UNDEF) continue;
     // 键、值先按位拷出并钉住：dict_set 跑键的 __hash__ / __eq__ 期间，源字典里的这个条目可能被
@@ -2305,7 +2323,8 @@ static Value n_vars(VM& vm, uint32_t args_base, int nargs, Dict*) {
         t->dict = pyl_new_dict(vm);
         gc_barrier(vm, o, v_ptrv(t->dict));  // 首建边屏障（同上）
       }
-      return v_ptrv(t->dict);
+      // vars(cls) 与 cls.__dict__ 同型：只读视图（CPython mappingproxy），每次返回新对象
+      return v_ptrv(pyl_new_mappingproxy(vm, t->dict));
     }
   }
   pyl_error(vm, EXC_TYPE, "vars() argument must have __dict__");
@@ -2884,8 +2903,30 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->prim_types[PK_CSVDIALECT] = new_prim_type(*vm, "Dialect", PK_CSVDIALECT);  // _csv（2026-11-24 csv 轮）
   vm->prim_types[PK_CSVREADER] = new_prim_type(*vm, "reader", PK_CSVREADER);
   vm->prim_types[PK_CSVWRITER] = new_prim_type(*vm, "writer", PK_CSVWRITER);
+  vm->prim_types[PK_MAPPINGPROXY] = new_prim_type(*vm, "mappingproxy", PK_MAPPINGPROXY);  // 类 __dict__ 只读视图（typing 轮 3d-2）
   vm->prim_types[PK_REGEX] = new_prim_type(*vm, "Pattern", PK_REGEX);  // re（2026-11-26：此前缺失——type(pat) 返回空指针即崩）
   vm->prim_types[PK_REMATCH] = new_prim_type(*vm, "Match", PK_REMATCH);
+  // 字典视图三类型（typing 轮 3d-3）：PK_DICTVIEW 此前没登记——type({}.keys()) 取到空指针即崩
+  vm->prim_types[PK_DICTVIEW] = new_prim_type(*vm, "dict_keys", PK_DICTVIEW);
+  vm->prim_types[PK_DICTVALUES] = new_prim_type(*vm, "dict_values", PK_DICTVALUES);
+  vm->prim_types[PK_DICTITEMS] = new_prim_type(*vm, "dict_items", PK_DICTITEMS);
+  // 此前 prim_kind 落 PK_NONE、type() 把它们报成 NoneType 的几种对象
+  vm->prim_types[PK_PROPERTY] = new_prim_type(*vm, "property", PK_PROPERTY);
+  vm->prim_types[PK_CLASSMETHOD] = new_prim_type(*vm, "classmethod", PK_CLASSMETHOD);
+  vm->prim_types[PK_STATICMETHOD] = new_prim_type(*vm, "staticmethod", PK_STATICMETHOD);
+  vm->prim_types[PK_SLICE] = new_prim_type(*vm, "slice", PK_SLICE);
+  vm->prim_types[PK_SUPER] = new_prim_type(*vm, "super", PK_SUPER);
+  vm->prim_types[PK_WEAKREF] = new_prim_type(*vm, "ReferenceType", PK_WEAKREF);
+  vm->prim_types[PK_METHOD] = new_prim_type(*vm, "method", PK_METHOD);  // 脚本函数的绑定方法
+  // 带所属模块的内建类型（CPython：repr 是 <class 're.Pattern'>、__module__ 是 're'）：类字典里的
+  // __module__ 条目先于内建类型恒 'builtins' 的合成值
+  static const struct { PrimKind k; const char* mod; } OWNED[] = {
+      {PK_REGEX, "re"},         {PK_REMATCH, "re"},         {PK_DECIMAL, "decimal"},
+      {PK_DECCTX, "decimal"},   {PK_WEAKREF, "weakref"},    {PK_CSVDIALECT, "_csv"},
+      {PK_CSVREADER, "_csv"},   {PK_CSVWRITER, "_csv"}};
+  for (const auto& e : OWNED)
+    dict_set_str(*vm, vm->prim_types[e.k]->dict, pyl_str_c(*vm, "__module__"),
+                 v_ptrv(pyl_str_c(*vm, e.mod)));
   vm->frozenset_type = new_prim_type(*vm, "frozenset", PK_SET);
   // bool <: int
   vm->prim_types[PK_BOOL] = new_prim_type_with_base(*vm, "bool", PK_BOOL, vm->prim_types[PK_INT]);
@@ -2947,7 +2988,8 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
     {
       static const struct { const char* name; NativeFn fn; } TN[] = {
           {"__new__", n_type_new}, {"__init__", n_type_init}, {"__call__", n_type_call},
-          {"__getattribute__", n_type_getattribute}, {"__setattr__", n_type_setattr}};
+          {"__getattribute__", n_type_getattribute}, {"__setattr__", n_type_setattr},
+          {"__delattr__", n_type_delattr}};
       for (auto& e : TN) {
         Native* tn = (Native*)gc_alloc(*vm, T_NATIVE, sizeof(Native));
         tn->name = nullptr;

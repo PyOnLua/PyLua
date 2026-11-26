@@ -1,0 +1,55 @@
+# 432: 类 __dict__ / vars(cls) 的只读视图（mappingproxy）——读操作转发底层字典、写操作报错、
+# 活视图、每次返回新对象、相等按字典内容、repr。期望输出由 CPython 3.15.2 生成。
+def attempt(label, fn):
+    try:
+        r = fn()
+        print(label, '->', r)
+    except (TypeError, AttributeError) as e:
+        print(label, '->', type(e).__name__ + ':', e)
+
+class C:
+    x = 1
+
+    def m(self):
+        pass
+
+
+d = C.__dict__
+print(type(d).__name__, type(C.__dict__).__name__, type(vars(C)).__name__)
+print(d['x'], 'x' in d, d.get('x'), d.get('nope', 'dflt'), 'm' in d)
+print('x' in d.keys(), 1 in d.values(), ('x', 1) in d.items(), 'x' in list(d), len(d) == len(list(d)))
+print(d == dict(d), dict(d) == d, d == C.__dict__, d == {'x': 1})
+print(repr(d)[:22])
+C.z = 9
+print('z' in d, d['z'], 'after del:', (delattr(C, 'z'), 'z' in d)[1])
+print(d is C.__dict__, vars(C) is C.__dict__)
+print('copy:', type(d.copy()).__name__, d.copy()['x'])
+attempt('assign', lambda: exec("d['k'] = 1", {'d': d}))
+attempt('delete', lambda: exec("del d['x']", {'d': d}))
+attempt('update', lambda: d.update({'k': 1}))
+attempt('pop', lambda: d.pop('x'))
+attempt('setdefault', lambda: d.setdefault('k', 1))
+attempt('clear', lambda: d.clear())
+print('unchanged after all the failed writes:', 'k' in d, 'x' in d)
+
+class Sub(C):
+    y = 2
+
+print('Sub.__dict__ has y, not x (own dict only):', 'y' in Sub.__dict__, 'x' in Sub.__dict__)
+
+# 视图的 mapping 属性是 mappingproxy（不是字典本身）；mappingproxy 参与并集、** 展开、update、|=
+mp = {'x': 1, 'y': 2}.keys().mapping
+print(type(mp).__name__, mp == {'x': 1, 'y': 2})
+attempt('union', lambda: mp | {'z': 3})
+attempt('runion', lambda: {'q': 0} | mp)
+attempt('union self', lambda: mp | mp)
+attempt('union list', lambda: mp | [1])
+attempt('kwargs', lambda: (lambda **kw: kw)(**mp))
+attempt('display', lambda: {**mp, 'w': 9})
+e = {}
+e.update(mp)
+print('update:', e)
+g = {'a': 1}
+g |= mp
+print('ior:', g)
+attempt('mp assign', lambda: exec("mp['k'] = 1", {'mp': mp}))

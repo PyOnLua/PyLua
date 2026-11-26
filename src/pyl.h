@@ -158,6 +158,8 @@ enum TypeTag : uint8_t {
   T_CSVDIALECT, T_CSVREADER, T_CSVWRITER,  // _csv（2026-11-24 csv 轮，尾部追加）：
               // Dialect（参数标量化直存）/reader（解析状态机，自身即迭代器）/writer
               //（writerow 拼行调 write）——CPython _csv.c 同型三对象；方法表挂 csv_mod.cpp
+  T_MAPPINGPROXY,  // 类的 __dict__ / vars(cls) 的只读视图（typing 轮 3d-2，尾部追加）：
+              // 包一个 Dict*，读操作全部转发、写操作报 TypeError——CPython mappingproxy 同型
   T_COUNT
 };
 
@@ -273,6 +275,9 @@ struct Regex    { GCObject h; Value pattern; uint32_t flags; void* prog; };
 struct ReMatch  { GCObject h; Value subject; Regex* re; uint32_t ngrp; int32_t spans[]; };
 // dict 动态视图：kind 0=keys 1=values 2=items（随源字典变动）
 struct DictView { GCObject h; Dict* d; uint8_t kind; };
+// 类 __dict__ 的只读视图（types.MappingProxyType 同型）：包一个 Dict*，读操作转发、写操作报
+// TypeError。随源字典变动（活视图）
+struct MappingProxy { GCObject h; Dict* d; };
 // threads 模块（v0.10）：句柄式 GC 对象——实体（队列/线程）在进程级 native 注册表
 //（core/channel.cpp），GC 对象只持 int id，回收时减引用。队列内容为 serialize 编码
 // 字节（GC 不可见 → 零 GC 协调）；跨 VM 传递 = spawn 时按 id 注入子 VM
@@ -340,6 +345,14 @@ enum PrimKind : uint8_t {
   PK_DECIMAL, PK_DECCTX,   // decimal（v0.15，尾部追加；方法表挂 _decimal 模块轮注册）
   PK_U32STR,               // u32str（2026-11-24 u32str 轮，尾部追加；方法表 u32str_methods.cpp）
   PK_CSVDIALECT, PK_CSVREADER, PK_CSVWRITER,  // _csv（2026-11-24 csv 轮，尾部追加；方法表 csv_mod.cpp）
+  PK_MAPPINGPROXY,  // 类 __dict__ 只读视图（typing 轮 3d-2，尾部追加；方法表 methods.cpp）
+  // 字典视图的三个类型 dict_keys / dict_values / dict_items（keys 沿用 PK_DICTVIEW；typing 轮 3d-3）：
+  // 此前 PK_DICTVIEW 没登记类型对象，type({}.keys()) 取到空指针即崩
+  PK_DICTVALUES, PK_DICTITEMS,
+  PK_PROPERTY, PK_CLASSMETHOD, PK_STATICMETHOD,  // property / classmethod / staticmethod 对象（T_WRAPPER）
+  PK_SLICE, PK_SUPER, PK_WEAKREF,  // slice / super / 弱引用对象——此前 prim_kind 落 PK_NONE，type() 报 NoneType
+  PK_METHOD,  // 脚本函数的绑定方法（T_BOUND 且 func 是 T_FUNCTION）；内建函数的绑定方法仍是
+              // PK_BOUND（= builtin_function_or_method，与 PK_NATIVEFN 同一个类型对象）
   PK_MAX
 };
 
@@ -902,6 +915,7 @@ inline uint32_t v_bl_len(Value v) {
                                  : ((ByteArray*)v_ptr(v))->size;
 }
 DictView* pyl_new_dictview(VM& vm, Dict* d, uint8_t kind);  // 0 keys/1 values/2 items
+MappingProxy* pyl_new_mappingproxy(VM& vm, Dict* d);         // 类 __dict__ 的只读视图
 Set*    pyl_dictview_as_set(VM& vm, DictView* v);           // keys/items 物化（调用方挂根）
 
 uint64_t pyl_hash(VM& vm, Value v);
@@ -933,6 +947,8 @@ Value    type_find_attr(VM& vm, Type* t, Str* name);   // mro 顺序类属性查
 // 供原生 type.__getattribute__/__setattr__（元类方法里 super() 的落点）与属性路径共用
 Value    type_getattr_default(VM& vm, Value cls, Str* name);
 void     type_setattr_default(VM& vm, Value cls, Str* name, Value v);
+void     type_delattr_default(VM& vm, Value cls, Str* name);  // 同上（__delattr__）：删类字典条目
+void     pyl_delattr(VM& vm, Value obj, Str* name);           // delattr 的兜底入口：类对象（问元类）等
 int      pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw);  // IC 消费：1=方法 2=值 3=慢路径（自身不重入）
 int      pyl_pcall(VM& vm, Value f, Value* args, uint32_t nargs, Value* out);  // 0 ok / 1 err(out=exc)
 // 原生保护调用（2026-11-25）：pyl_pcall 同款落点下运行 fn(vm, ud)——fn 内抛错（分配
