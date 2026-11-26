@@ -755,14 +755,23 @@ static Str* win_stateful_decode(VM& vm, const uint8_t* p, uint32_t n, uint32_t c
       if (!jp) set_carry_mid();
       continue;
     }
-    // 段内有错：找最大有效前缀。有效性对长度不单调（切在序列中间无效），自大向小指数探进找
-    // 一个有效点，再向上二分、向后短扫（序列最长十来个字节）
-    uint32_t j = 0;
-    for (uint32_t step = lim / 2; step >= 1; step >>= 1)
-      if (attempt(pos, step, false) == 1) {
-        j = step;
-        break;
+    // 段内有错：找最大有效前缀。有效性对长度不单调（2 字节 JIS 切在奇数字节必败、偶数字节有效），
+    // 在每个探测点附近 ±3 字节邻域内试探对齐边界，避免二分误将合法更长前缀裁掉（第二轮审核 Reg-12a）
+    auto probe_near = [&](uint32_t m, uint32_t lo_excl, uint32_t hi_excl) -> uint32_t {
+      if (m > lo_excl && m < hi_excl && attempt(pos, m, false) == 1) return m;
+      for (uint32_t d = 1; d <= 3; d++) {
+        if (m + d < hi_excl && attempt(pos, m + d, false) == 1) return m + d;
       }
+      for (uint32_t d = 1; d <= 3; d++) {
+        if (m > d + lo_excl && attempt(pos, m - d, false) == 1) return m - d;
+      }
+      return 0;
+    };
+    uint32_t j = 0;
+    for (uint32_t step = lim / 2; step >= 1; step >>= 1) {
+      uint32_t hit = probe_near(step, 0, lim);
+      if (hit) { j = hit; break; }
+    }
     if (j == 0) {
       for (uint32_t i = 1; i <= (lim < 16 ? lim : 16); i++)
         if (attempt(pos, i, false) == 1) {
@@ -770,13 +779,15 @@ static Str* win_stateful_decode(VM& vm, const uint8_t* p, uint32_t n, uint32_t c
           break;
         }
     } else {
-      uint32_t hi = j * 2 < lim ? j * 2 : lim;  // 已知无效
+      uint32_t hi = j * 2 < lim ? j * 2 : lim;  // 已知无效或段尾
       while (hi - j > 1) {
         uint32_t mid = j + (hi - j) / 2;
-        if (attempt(pos, mid, false) == 1) j = mid;
+        uint32_t hit = probe_near(mid, j, hi);
+        if (hit) j = hit;
         else hi = mid;
       }
-      for (uint32_t k = j + 1; k <= hi && k - j <= 16; k++)
+      uint32_t tail_max = j + 16 < lim ? j + 16 : lim;
+      for (uint32_t k = j + 1; k <= tail_max; k++)
         if (attempt(pos, k, false) == 1) j = k;
     }
     if (j == 0) {  // 段首字节非法（或孤立残缺）：跳过它，续解前缀不变
