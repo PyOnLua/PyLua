@@ -286,6 +286,12 @@ Module* pyl_import_embedded(VM& vm, const char* stem) {
     }
     // 坏内嵌 .plc 自愈：降级 SRC（与 resolve_std_proto 同契约）
   }
+  // 纯字节码内嵌（kind == 2 且无源码）而字节码读不出：没有源码可退（2026-11-26，中低危清单：
+  // 此前拿 esrc == nullptr 去编译）。返回空 → 调用方按"找不到模块"处理
+  if (!esrc) {
+    fprintf(stderr, "pylua: embedded std '%s': bytecode unreadable, no source fallback\n", stem);
+    return nullptr;
+  }
   Proto* p = pyl_compile(vm, esrc, elen, chunk, stem);
   if (!p) {
     fprintf(stderr, "pylua: FATAL embedded std '%s' compilation failed\n", stem);
