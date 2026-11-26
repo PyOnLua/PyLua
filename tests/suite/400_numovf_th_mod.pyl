@@ -1,0 +1,19 @@
+# 400_numovf_th_mod — 400_numovf_th 的子线程工作函数（子线程不得打印）。
+import time
+
+
+def work(n, idx):
+    # 各线程的基准时间相隔约 90 天：静态缓冲被别的线程覆盖时，读到的小时/分钟立刻对不上
+    base = 1700000000 + idx * 7777777
+    ok = 0
+    for i in range(n):
+        ts = base + i
+        day, rem = divmod(ts, 86400)
+        hour, rem = divmod(rem, 3600)
+        minute, second = divmod(rem, 60)
+        g = time.gmtime(ts)
+        l = time.localtime(ts)
+        if (g['hour'] == hour and g['minute'] == minute and g['second'] == second and
+                l['second'] == second and l['minute'] == minute):
+            ok = ok + 1
+    return ok

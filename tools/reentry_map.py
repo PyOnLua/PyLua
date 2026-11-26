@@ -70,6 +70,7 @@ strtoull strtod atoi atol atof isdigit isalpha isalnum isspace isupper islower i
 ispunct isprint toupper tolower abs labs llabs fabs floor ceil sqrt pow fmod frexp ldexp
 modf sin cos tan log log10 exp round trunc cbrt fmin fmax fma nan copysign getenv setenv
 putenv system exit strerror time clock localtime gmtime mktime strftime rand srand
+localtime_s gmtime_s localtime_r gmtime_r
 _rwrite _write _snprintf _vsnprintf _fileno _setmode _dup _dup2 _close _read _open _get_osfhandle
 _getch _isatty _unlink _putenv _stricmp _strnicmp _snprintf_s sscanf
 WideCharToMultiByte MultiByteToWideChar GetModuleHandle GetProcAddress LoadLibrary FreeLibrary
