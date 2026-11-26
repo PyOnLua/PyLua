@@ -1,0 +1,39 @@
+4 True a\"b 2 True 3 True
+True \/ 4
+1 2 1 2
+ImportError True
+ImportError True
+ImportError True
+ImportError True
+('deco', 42)
+('deco', 'g')
+h ['w']
+0 True
+1 True
+2 True
+3 True
+4 True
+5 True
+6 True
+7 True
+8 True
+9 True
+10 True
+11 True
+12 True
+13 True
+14 True
+15 True
+16 True
+17 True
+ok True
+ok True
+ok True
+ok True
+ok True
+5 True False False True
+AttributeError
+(9, True, False)
+11 7
+1
+NameError
