@@ -251,7 +251,7 @@ int main(int argc, char** argv) {
     // 此前 pylua script.pyl -c "…" 会改去执行 -c 的代码、脚本不跑；--test-suite X 被当成测试目录）
     if (script) break;
     if (strcmp(argv[i], "--test-suite") == 0 && i + 1 < argc) suite_dir = argv[++i];
-    else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) { inline_idx = i; inline_code = argv[++i]; }
+    else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) { inline_idx = i; inline_code = argv[++i]; break; }  // -c 之后归 sys.argv（第二轮审核 Reg-11）
     else if (strcmp(argv[i], "--source-encoding") == 0 && i + 1 < argc) src_encoding = argv[++i];
     else if (!script && strncmp(argv[i], "-", 1) != 0) { script = argv[i]; script_idx = i; }
   }
