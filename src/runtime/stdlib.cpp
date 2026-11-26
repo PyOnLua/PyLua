@@ -168,8 +168,10 @@ static Value mm_isqrt(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notnee
   if (!v_as_int64(vm, ARG(0), &v)) pyl_error(vm, EXC_TYPE, "isqrt expects int");
   if (v < 0) pyl_error(vm, EXC_VALUE, "isqrt() argument must be nonnegative");
   int64_t r = (int64_t)sqrt((double)v);
-  while (r > 0 && r * r > v) r--;
-  while ((r + 1) * (r + 1) <= v) r++;
+  // 用除法判平方（2026-11-26，中低危清单）：(r+1)*(r+1) 在 v 接近 INT64_MAX 时回绕成负数，
+  // 循环条件恒真 → 假死
+  while (r > 0 && r > v / r) r--;
+  while (r + 1 <= v / (r + 1)) r++;
   return pyl_int(vm, r);
 }
 static Value mm_factorial(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
