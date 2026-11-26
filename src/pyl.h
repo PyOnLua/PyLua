@@ -914,6 +914,7 @@ bool     pyl_truthy(VM& vm, Value v);
 bool     pyl_truthy(VM& vm, Value v, uint32_t dst, bool invert);  // B 轨（NOT：invert=true 写反转布尔）
 uint64_t pyl_len(VM& vm, Value v);
 uint64_t pyl_len(VM& vm, Value v, uint32_t dst);  // B 轨：写 pyl_int(len)
+Value    pyl_len_val(VM& vm, uint64_t n);        // 长度 → 值：≤ INT64_MAX 给 int，否则升 bigint
 
 Value pyl_getattr(VM& vm, Value obj, Str* name);          // 含方法绑定/property
 Value pyl_getattr(VM& vm, Value obj, Str* name, uint32_t dst);  // B 轨

@@ -161,8 +161,16 @@ Range* pyl_new_range(VM& vm, int64_t a, int64_t b, int64_t step) {  // notneedpi
   return r;
 }
 static uint64_t range_count(Range* r) {  // notneedpin
-  if (r->step > 0) return r->stop > r->start ? (uint64_t)((r->stop - r->start + r->step - 1) / r->step) : 0;
-  return r->start > r->stop ? (uint64_t)((r->start - r->stop - r->step - 1) / -r->step) : 0;
+  // 跨度与元素数按 128 位算（2026-11-26，中低危清单）：stop - start 与 (stop - start + step - 1) 在
+  // i64 里回绕——len(range(-(2**62), 2**62)) 得负数、range(-2**63+1, 2**63-1) 得 -2
+  __int128 span = r->step > 0 ? (__int128)r->stop - r->start : (__int128)r->start - r->stop;
+  if (span <= 0) return 0;
+  __int128 d = r->step > 0 ? r->step : -(__int128)r->step;
+  return (uint64_t)((span + d - 1) / d);
+}
+// 长度是 uint64（range 可到 2^64）：放得下 i64 给 int，否则升 bigint——不再强转成负数（2026-11-26）
+Value pyl_len_val(VM& vm, uint64_t n) {  // notneedpin
+  return n <= (uint64_t)INT64_MAX ? pyl_int(vm, (int64_t)n) : v_ptrv(bi_from_u64(vm, n));
 }
 Slice* pyl_new_slice(VM& vm, uint8_t flags, int64_t lo, int64_t hi, int64_t st) {  // notneedpin
   Slice* s = (Slice*)gc_alloc(vm, T_SLICE, sizeof(Slice));
@@ -2922,7 +2930,7 @@ bool pyl_truthy(VM& vm, Value v, uint32_t dst, bool invert) {
 }
 uint64_t pyl_len(VM& vm, Value v, uint32_t dst) {
   uint64_t n = pyl_len(vm, v);
-  PYL_WB(vm, dst, pyl_int(vm, (int64_t)n));  // len 结果物化 int 后写回
+  PYL_WB(vm, dst, pyl_len_val(vm, n));  // len 结果物化后写回（超 i64 域的 range 升 bigint）
   return n;
 }
 Value pyl_getattr(VM& vm, Value obj, Str* name, uint32_t dst) {
