@@ -839,9 +839,26 @@ static Str* win_decode(VM& vm, const uint8_t* p, uint32_t n, uint32_t cp, Str* e
   return r;
 }
 #else
+// POSIX：iconv 不认的 CPython 别名补试一次（2026-11-26，Linux 冒烟发现）：'iso2022_jp' 归一后是
+// "iso2022-jp"，glibc 的 iconv 只认 "ISO-2022-JP" / "ISO2022JP"——在 iso 后面补一个连字符再试
+static const char* posix_iconv_alias(Str* enc, char* buf, uint32_t cap) {  // notneedpin
+  norm_name(enc, buf, cap);
+  if (strncmp(buf, "iso2022", 7) == 0) {
+    size_t n = strlen(buf);
+    if (n + 1 < cap) {
+      memmove(buf + 4, buf + 3, n - 3 + 1);
+      buf[3] = '-';
+    }
+  }
+  return buf;
+}
 // ---- POSIX 路径：iconv（返回 nullptr = 转换器不可用 → 上层走表/报 LookupError）----
 static Bytes* iconv_encode(VM& vm, Str* s, const char* enc, Str* encName, ErrMode em) {  // notneedpin
   iconv_t cd = iconv_open(enc, "UTF-8");
+  if (cd == (iconv_t)-1) {
+    char alt[32];
+    cd = iconv_open(posix_iconv_alias(encName, alt, sizeof alt), "UTF-8");
+  }
   if (cd == (iconv_t)-1) return nullptr;
   StrBuf sb;
   sb.init();
@@ -892,6 +909,10 @@ static Bytes* iconv_encode(VM& vm, Str* s, const char* enc, Str* encName, ErrMod
 static Str* iconv_decode(VM& vm, const uint8_t* p, uint32_t n, const char* enc,  // notneedpin
                          Str* encName, ErrMode em) {
   iconv_t cd = iconv_open("UTF-8", enc);
+  if (cd == (iconv_t)-1) {
+    char alt[32];
+    cd = iconv_open("UTF-8", posix_iconv_alias(encName, alt, sizeof alt));
+  }
   if (cd == (iconv_t)-1) return nullptr;
   StrBuf sb;
   sb.init();
