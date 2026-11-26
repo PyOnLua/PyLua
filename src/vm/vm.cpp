@@ -1768,6 +1768,13 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw) {
         co->stack[func_idx] = prim_type_call(vm, t, func_idx + 1, (int)nargs, kw);
         return PRE_NATIVE_DONE;
       }
+      // 元类（class M(type)）：调用它 = 建类——实参 (name, bases, ns, **kwds) 交给建类入口，
+      // 由它推导元类并分派 __call__/__new__/__init__（CPython 里这是元类 __call__ 的职责；
+      // type 自己的 prim_kind 是 PK_TYPE，由上面 prim_type_call 的 PK_TYPE 分支接住）
+      if (type_is_meta(vm, t)) {
+        co->stack[func_idx] = pyl_create_class_as(vm, v_ptrv(t), func_idx + 1, (int)nargs, kw);
+        return PRE_NATIVE_DONE;
+      }
       // UAF 修复（2026-11-23）：下方 stack[func_idx]=instv 会摘除 Type 的唯一
       // 栈根（表达式形态 type('X',(),{})() 直调时 callee 槽即全部引用），
       // 随后 __init__ 内用户代码在指令尾 gc_check 可回收 t → in->type 永久

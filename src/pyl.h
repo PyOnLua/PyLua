@@ -244,7 +244,8 @@ struct Wrapper  { GCObject h; uint8_t kind; Value a, b; };  // property: a=fget 
 // 内建载荷种类（0xFF=无）。
 struct Type     { GCObject h; Str* name; Dict* dict; Type** mro; Type* meta; Type** bases; Str* qualname;
                   uint16_t nmro; uint8_t prim_kind; uint8_t tp_flags; uint8_t payload_kind; uint32_t nbases; };
-enum TypeFlags : uint8_t { TF_HAS_NEW = 1 };  // MRO 里有 object 之外的 __new__：实例化先调 __new__（建类时算）
+enum TypeFlags : uint8_t { TF_HAS_NEW = 1,     // MRO 里有 object 之外的 __new__：实例化先调 __new__（建类时算）
+                          TF_META_CALL = 2 };  // 元类覆盖了 __call__：实例化先调元类的 __call__（建类时算）
 // payload：内建载荷（内建类型子类的实例携带一个普通内建值；VAL_UNDEF=无）
 struct Instance { GCObject h; Type* type; Dict* attrs; uint32_t attrs_version; Value payload; };
 struct Module   { GCObject h; Str* name; Dict* globals; };
@@ -969,6 +970,8 @@ Value pyl_make_module_fn(VM& vm, Proto* p, Dict* env);  // 模块顶层闭包：
 uint32_t pyl_utf8_get(const uint8_t* p, uint32_t avail, uint32_t* adv);  // 快解码码点（容错：截断/非法→adv=1+U+FFFD；codec.cpp）
 Value pyl_type_of(VM& vm, Value v);        // type(x) 单参逻辑（prim_type_call PK_TYPE 复用；2026-11-23 type 改类对象暴露）
 Value pyl_create_class_call(VM& vm, uint32_t args_base, int nargs, Dict* kw = nullptr);  // type(name, bases, dict, **kwds) 三参建类（__create_class__ 同体；可重入）
+// 调用元类 = 建类：meta 是被直接调用的元类（M('C', (), {})）——它的身份参与元类推导，新类的元类即它
+Value pyl_create_class_as(VM& vm, Value meta, uint32_t args_base, int nargs, Dict* kw = nullptr);
 [[noreturn]] void pyl_throw(VM& vm, Value exc);
 [[noreturn]] void pyl_error(VM& vm, ExcKind kind, const char* fmt, ...) __attribute__((format(printf, 3, 4)));
 // 预置 MemoryError 单例直抛（零分配，2026-11-24）：分配器失败点统一入口——vm.err=

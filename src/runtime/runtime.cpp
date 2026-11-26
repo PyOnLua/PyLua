@@ -206,6 +206,7 @@ static Value n_create_class(VM&, uint32_t, int, Dict*);
 Value pyl_create_class_call(VM& vm, uint32_t args_base, int nargs, Dict* kw) {  // 可重入（__mro_entries__/__init_subclass__ 跑脚本）
   return n_create_class(vm, args_base, nargs, kw);
 }
+Value pyl_create_class_as(VM& vm, Value meta, uint32_t args_base, int nargs, Dict* kw);  // 定义在下方
 
 static Value n_repr(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
@@ -1153,6 +1154,64 @@ static Value n_object_new(VM& vm, uint32_t args_base, int nargs, Dict*) {
   in->payload = VAL_UNDEF;
   return v_ptrv(in);
 }
+
+// ---- type 的原生默认实现（挂在 type 的类字典；元类方法里 super().__new__/__init__/__call__ 的落点）----
+// 调用约定同 CPython：__new__(mcls, name, bases, ns, **kwds) → 类；__init__(cls, name, bases, ns, **kwds)
+// → None；__call__(cls, *args, **kwds) → 实例。本步只挂默认实现：它们直接复用现有的建类/实例化路径，
+// 行为不变——"建类 = 调用元类"的接入在下一步
+static Value n_create_class(VM&, uint32_t, int, Dict*);
+
+static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, Value called_as,
+                               bool dispatch);
+// type.__new__(mcls, name, bases, ns, **kwds)：实参原样交给建类函数（元类由 mcls 决定；类关键字参数
+// 照常转交 __init_subclass__）。dispatch=false：本函数就是元类 __new__ 分派的终点（super().__new__
+// 落到这里），直接造类，否则无限递归。
+// 两种调用形态的栈布局不同（同 n_object_new 的处理，不固定按下标取）：
+//   绑定形态 super().__new__(mcls, name, bases, ns)：ARG(0) 是绑定的 self（= type），其后 4 个实参
+//   直接形态 type.__new__(mcls, name, bases, ns)：4 个实参，无 self
+// 靠实参个数区分（两种形态下首参都可能是 type 自己，不能按值判）。已知精度损失：绑定形态下多传
+// 一个实参也是 5 个，无法与正确调用区分（CPython 报 takes exactly 3 arguments (4 given)）
+static Value n_type_new(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  if (nargs == 0) pyl_error(vm, EXC_TYPE, "type.__new__(): not enough arguments");
+  uint32_t off = 0;                      // (mcls, name, bases, ns) 的起始下标
+  if (nargs == 5) off = 1;               // 绑定形态：跳过 self
+  else if (nargs != 4)
+    pyl_error(vm, EXC_TYPE, "type.__new__() takes exactly 3 arguments (%d given)", nargs - 1);
+  Value mcls = ARG(off);
+  if (!(v_is_ptr(mcls) && v_ptr(mcls)->tt == T_TYPE))
+    pyl_error(vm, EXC_TYPE, "type.__new__(X): X is not a type object (%s)", pyl_type_name(vm, mcls));
+  {  // mcls 必须是 type 的子类（CPython: type.__new__(int): int is not a subtype of type）
+    Type* tp = vm.prim_types[PK_TYPE];
+    Type* m = (Type*)v_ptr(mcls);
+    bool sub = false;
+    for (uint32_t i = 0; i < m->nmro && !sub; i++) sub = m->mro[i] == tp;
+    if (!sub)
+      pyl_error(vm, EXC_TYPE, "type.__new__(%s): %s is not a subtype of type",
+                m->name ? m->name->data : "?", m->name ? m->name->data : "?");
+  }
+  return create_class_impl(vm, args_base + off + 1, nargs - off - 1, kw, mcls, false);
+}
+
+// type.__init__(cls, name, bases, ns, **kwds)：默认实现什么都不做。参数个数校验同 CPython
+// （cls 可省略：type.__init__(name, bases, ns) 也收；直接形态 3/4 个、绑定形态多一个 self）
+static Value n_type_init(VM& vm, uint32_t, int nargs, Dict*) {
+  if (nargs == 0)
+    pyl_error(vm, EXC_TYPE, "descriptor '__init__' of 'type' object needs an argument");
+  if (nargs != 3 && nargs != 4 && nargs != 5)
+    pyl_error(vm, EXC_TYPE, "type.__init__() takes 1 or 3 arguments");
+  return VAL_NONE;
+}
+
+// type.__call__(cls, *args, **kwds)：实例化 cls。栈上 args_base 处正好是"被调者 cls + 构造实参"的
+// 布局——把实参左移一格覆盖 cls 槽后，对 cls 做一次同步调用（pyl_call_kw 内部走 precall 的类调用
+// 路径并驱动到完成；native 里不能用"压帧返回"的形态）
+static Value n_type_call(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  if (nargs < 1)
+    pyl_error(vm, EXC_TYPE, "descriptor '__call__' of 'type' object needs an argument");
+  Value cls = ARG(0);
+  for (int i = 1; i < nargs; i++) vm.co->stack[args_base + i - 1] = ARG(i);
+  return pyl_call_kw(vm, cls, vm.co->stack + args_base, (uint32_t)(nargs - 1), kw);
+}
 // prop.setter/getter：经 bind_method 绑定（self=property Wrapper，实参=新访问器）
 // 返回**新** Wrapper（property 不可变，与 CPython 语义一致）
 static Value n_prop_setter(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -1303,8 +1362,22 @@ static Value base_mro_entries(VM& vm, Value b) {  // 可重入：属性查找可
 }
 
 // 本函数会跑用户脚本——基类的 __mro_entries__、基类的 __init_subclass__：跨这些调用存活的本地
-// 新对象（替换后的基类表、新建的类）一律经 RootScope 挂根；栈上的实参本身已是根
+// 新对象（替换后的基类表、新建的类）一律经 RootScope 挂根；栈上的实参本身已是根。
+// called_as：被直接调用的元类（M('C', (), {})）——它作为候选参与元类推导，于是 type(M('C',(),{}))
+// 得 M；类语句与三参 type() 传 VAL_UNDEF（只按基类与 metaclass= 推导）。
+// dispatch：推导出的元类覆盖了 __new__/__init__ 时是否分派给它们。type.__new__ 的默认实现传 false
+// ——它就是分派的终点（super().__new__ 落到这里），再分派会无限递归
+static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, Value called_as,
+                               bool dispatch);
 static Value n_create_class(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  return create_class_impl(vm, args_base, nargs, kw, VAL_UNDEF, true);
+}
+// 调用元类 = 建类（precall 的元类分支）：元类身份来自"谁被调用"
+Value pyl_create_class_as(VM& vm, Value meta, uint32_t args_base, int nargs, Dict* kw) {
+  return create_class_impl(vm, args_base, nargs, kw, meta, true);
+}
+static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, Value called_as,
+                               bool dispatch) {
   NARGC(nargs, 3);
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR)) pyl_error(vm, EXC_TYPE, "class name must be str");
   if (!(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_TUPLE)) pyl_error(vm, EXC_TYPE, "bases must be tuple");
@@ -1356,7 +1429,8 @@ static Value n_create_class(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   // 文案同 CPython 3.15：解析过基类表仍留非类 → "type() doesn't support MRO entry
   // resolution"；没解析过的非类基类——它的类型是 object 报 "bases must be types"，否则元类冲突
   Type* meta = nullptr;
-  Value meta_factory = VAL_UNDEF;  // 显式 metaclass= 不是类对象（类工厂）：3b 接入
+  Dict* hook_kwds = nullptr;        // 转交给元类钩子与 __init_subclass__ 的类关键字参数（去掉 metaclass=）
+  Value meta_factory = VAL_UNDEF;  // 显式 metaclass= 不是类对象（类工厂）：建类 = 调用它
   {
     std::vector<Value> cands;
     Value nonclass = VAL_UNDEF;
@@ -1389,14 +1463,32 @@ static Value n_create_class(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     if (nonclass != VAL_UNDEF)
       pyl_error(vm, EXC_TYPE, "bases must be types; got '%s'", pyl_type_name(vm, nonclass));
     // 显式 metaclass=：从类关键字参数里读出，作为候选参与判定。它是类对象才进候选表；
-    // 不是类（可调用对象=类工厂）留给元类调用阶段。类语句形态下它不转交 __init_subclass__
+    // 不是类（可调用对象=类工厂）留给元类调用阶段
     Dict* kwds0 = kw;
     if (!kwds0 && nargs >= 5 && v_is_ptr(ARG(4)) && v_ptr(ARG(4))->tt == T_DICT) kwds0 = (Dict*)v_ptr(ARG(4));
-    Value mk;
-    if (kwds0 && dict_get_str(vm, kwds0, pyl_str_c(vm, "metaclass"), &mk)) {
+    Value mk = VAL_UNDEF;
+    bool has_meta_kw = kwds0 && dict_get_str(vm, kwds0, pyl_str_c(vm, "metaclass"), &mk);
+    if (has_meta_kw) {
       if (v_is_ptr(mk) && v_ptr(mk)->tt == T_TYPE) cands.push_back(mk);
       else meta_factory = mk;
     }
+    // hook_kwds：转交给钩子的类关键字参数 = 原字典去掉 metaclass=（CPython：元类的 __new__/__init__
+    // 与 __init_subclass__ 都收不到 metaclass 本身）。原字典是用户可见的实参对象，不就地改——建副本。
+    // 副本经 scope 挂根（跨钩子调用存活）；没有 metaclass= 时直接用原字典
+    hook_kwds = kwds0;
+    if (has_meta_kw) {
+      Dict* copy = pyl_new_dict(vm);
+      scope.keep(v_ptrv(copy));
+      for (uint32_t i = 0; i < kwds0->esize; i++) {  // nokeep: 类关键字参数有界；元素直写已挂根的 copy
+        if (kwds0->entries[i].k == VAL_UNDEF) continue;
+        dict_set(vm, copy, kwds0->entries[i].k, kwds0->entries[i].v);
+      }
+      dict_del_str(vm, copy, pyl_str_c(vm, "metaclass"));
+      hook_kwds = copy;
+    }
+    if (hook_kwds && !hook_kwds->elive) hook_kwds = nullptr;  // 空字典视同无关键字参数
+    // 被直接调用的元类也是候选（M('C', (), {})）：与 metaclass= 同台判定
+    if (v_is_ptr(called_as) && v_ptr(called_as)->tt == T_TYPE) cands.push_back(called_as);
     // 选元类：是其它所有候选的非严格子类
     for (size_t i = 0; i < cands.size() && !meta; i++) {
       Type* c = (Type*)v_ptr(cands[i]);
@@ -1415,9 +1507,57 @@ static Value n_create_class(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       if (meta_factory == VAL_UNDEF && !cands.empty())
         pyl_error(vm, EXC_TYPE, "metaclass conflict: the metaclass of a derived class must be a "
                                 "(non-strict) subclass of the metaclasses of all its bases");
-      meta = vm.prim_types[PK_TYPE];  // 无候选，或元类位置是类工厂（工厂负责建类）
+      // metaclass= 是可调用对象而非类（类工厂）：建类 = 调用 factory(name, bases, ns, **kwds)，
+      // 返回什么类语句的结果就是什么；不推导元类、不调 __init_subclass__（CPython 同）
+      if (dispatch && meta_factory != VAL_UNDEF) {
+        Value fargs[3] = {v_ptrv(name), v_ptrv(bases), v_ptrv(dict)};
+        return pyl_call_kw(vm, meta_factory, fargs, 3, hook_kwds);
+      }
+      meta = vm.prim_types[PK_TYPE];  // 无候选
     }
-  }  uint32_t nmros = bases->len;
+  }
+  // 分派给元类（CPython type.__call__ 建类部分同型）：元类覆盖了 __new__ 或 __init__ 时，
+  //   cls = meta.__new__(meta, name, bases, ns, **kwds)；再 meta.__init__(cls, name, bases, ns, **kwds)。
+  // "覆盖" = 沿 meta 的 MRO 找到的定义者不是 type。没覆盖（绝大多数类：元类就是 type）只多一次指针
+  // 比较，走下方默认造类代码。dispatch=false（type.__new__ 的默认实现）是分派的终点，不再分派。
+  // 类关键字参数整体交给两个钩子；其中转交 __init_subclass__ 的那一份由 super().__new__ 进入的
+  // 默认造类代码处理（类语句形态去掉 metaclass=）。__init_subclass__ 的调用在默认造类代码里，
+  // 所以覆盖了 __new__ 的元类若不调 super().__new__，基类的 __init_subclass__ 不会被调用（CPython 同）
+  if (dispatch && meta && meta != vm.prim_types[PK_TYPE]) {
+    Type* tp = vm.prim_types[PK_TYPE];
+    Value newf = VAL_UNDEF, initf = VAL_UNDEF;
+    for (const char* dn : {"__new__", "__init__"}) {
+      Str* kd = pyl_str_c(vm, dn);
+      for (uint32_t i = 0; i < meta->nmro; i++) {
+        Value v;
+        if (meta->mro[i]->dict && dict_get_str(vm, meta->mro[i]->dict, kd, &v)) {
+          if (meta->mro[i] != tp) {  // 覆盖了：取未绑定的原函数（__new__ 隐式静态、__init__ 绑定 cls）
+            if (v_is_ptr(v) && v_ptr(v)->tt == T_WRAPPER) v = ((Wrapper*)v_ptr(v))->a;
+            if (dn[3] == 'e') newf = v; else initf = v;   // "__new__" / "__init__"：第 4 个字符 n / i
+          }
+          break;  // 只看 MRO 上第一个定义者
+        }
+      }
+    }
+    if (newf != VAL_UNDEF || initf != VAL_UNDEF) {
+      // 实参 (meta, name, bases, ns) 压在 VM 栈上——跨钩子调用期间栈槽即根
+      Value cargs[4] = {v_ptrv(meta), v_ptrv(name), v_ptrv(bases), v_ptrv(dict)};
+      Value cls;
+      if (newf != VAL_UNDEF) {
+        cls = pyl_call_kw(vm, newf, cargs, 4, hook_kwds);
+        scope.keep(cls);  // __init__ 调用期间保活
+      } else {
+        cls = pyl_create_class_call(vm, args_base, nargs, kw);  // 没覆盖 __new__：type.__new__ 的默认路径
+        scope.keep(cls);
+      }
+      if (initf != VAL_UNDEF) {
+        Value iargs[4] = {cls, v_ptrv(name), v_ptrv(bases), v_ptrv(dict)};
+        pyl_call_kw(vm, initf, iargs, 4, hook_kwds);
+      }
+      return cls;
+    }
+  }
+  uint32_t nmros = bases->len;
   // object 根类注入（2026-11-23）：零基类视作继承 object——自定义类 MRO 尾恒 object
   //（与 prim 类型 mro 尾接配套；显式 class A(object) 走同一通路）
   bool inject_object = (bases->len == 0) && vm.object_type != nullptr;
@@ -1580,6 +1720,18 @@ static Value n_create_class(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       if (v_is_ptr(fn) && v_ptr(fn)->tt == T_WRAPPER) fn = ((Wrapper*)v_ptr(fn))->a;  // classmethod：显式传 cls
       Value cv = v_ptrv(t);  // t 已在 scope 里挂根；钩子返回值到手即弃，其间无 GC 点
       pyl_call_kw(vm, fn, &cv, 1, kwds);
+    }
+  }
+  // 类对象钩子标志位（建类时算一次，操作类对象的热路径只做位测）：元类覆盖了 __call__ → 实例化
+  // 先调元类的 __call__(cls, *args, **kwds)。"覆盖" = 沿元类 MRO 找到的定义者不是 type
+  if (t->meta && t->meta != vm.prim_types[PK_TYPE]) {
+    Type* tp = vm.prim_types[PK_TYPE];
+    for (uint32_t i = 0; i < t->meta->nmro; i++) {
+      Value v;
+      if (t->meta->mro[i]->dict && dict_get_str(vm, t->meta->mro[i]->dict, pyl_str_c(vm, "__call__"), &v)) {
+        if (t->meta->mro[i] != tp) t->tp_flags |= TF_META_CALL;
+        break;  // 只看 MRO 上第一个定义者
+      }
     }
   }
   // 回收交给 CALL handler 的 gc_check（t 自 scope.keep 起已挂根，上面的脚本调用期间不会被回收）
@@ -2681,6 +2833,20 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
       on->name = pyl_str_c(*vm, "__new__");
       on->fn = n_object_new;
       dict_set_str(*vm, obj->dict, on->name, v_ptrv(on));
+    }
+    // type.__new__ / __init__ / __call__：type 类字典里的原生默认实现（元类方法经 super() 回落到这）
+    {
+      static const struct { const char* name; NativeFn fn; } TN[] = {
+          {"__new__", n_type_new}, {"__init__", n_type_init}, {"__call__", n_type_call}};
+      for (auto& e : TN) {
+        Native* tn = (Native*)gc_alloc(*vm, T_NATIVE, sizeof(Native));
+        tn->name = nullptr;
+        tn->fn = nullptr;
+        tn->user = nullptr;
+        tn->name = pyl_str_c(*vm, e.name);
+        tn->fn = e.fn;
+        dict_set_str(*vm, tp->dict, tn->name, v_ptrv(tn));
+      }
     }
   }
   // 基础类型作为可调用对象暴露到 builtins（list()/int()/str()...）
