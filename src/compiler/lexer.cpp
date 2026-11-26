@@ -479,7 +479,20 @@ bool Lexer::lex_string(Token& t, bool raw, bool fstr, bool byts) {
       if (!read_escape(buf, byts)) return false;
       continue;
     }
-    if (c == '\\' && raw) { buf.push_back('\\'); continue; }
+    // raw 串：反斜杠与紧随的字符成对原样保留（CPython 的词法规则）——r"a\"b" 是 a\"b（引号不结束
+    // 字符串）、r"a\\" 是 a 加两个反斜杠（第二个反斜杠吞掉的是第一个的配对，后面的引号照常结束）。
+    // 2026-11-26（中低危清单）：此前只推入反斜杠，r"a\"b" 在 \" 处提前结束
+    if (c == '\\' && raw) {
+      int n = getc_();
+      if (n == -1 || (!triple && (n == '\n' || n == '\r'))) {
+        err = {line, "unterminated string literal"};
+        return false;
+      }
+      if (n == '\n') line++;
+      buf.push_back('\\');
+      buf.push_back((char)n);
+      continue;
+    }
     buf.push_back((char)c);
   }
   t.kind = TK_STRING;
@@ -610,8 +623,16 @@ bool Lexer::lex_fstring_inner(std::vector<FStrPart>& parts, char quote, bool tri
     if (c == '}' && peekc(1) == '}') { lit.push_back('}'); pos += 2; continue; }  // }} 转义：入一个 }
     if (c == '\\') {
       // 字面段的反斜杠（2026-11-25，审核报告"高危 24"；此前一律报错，CPython 3.12 起允许）：
-      // 非 raw 走与普通串同一套转义（含 \n、\t、\u…），raw 原样保留反斜杠
-      if (raw) { lit.push_back('\\'); pos++; continue; }
+      // 非 raw 走与普通串同一套转义（含 \n、\t、\u…），raw 的反斜杠与下一个字符成对原样保留
+      if (raw) {
+        int n = peekc(1);  // 反斜杠后的字符：成对原样保留
+        if (n == -1 || (!triple && n == '\n')) { err = {line, "unterminated string literal"}; return false; }
+        lit.push_back('\\');
+        lit.push_back((char)n);
+        pos += 2;
+        if (n == '\n') line++;
+        continue;
+      }
       pos++;
       if (!read_escape(lit, false)) return false;
       continue;
