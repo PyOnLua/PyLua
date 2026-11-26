@@ -351,13 +351,13 @@ static void inplace_list_imul(VM& vm, List* l, Value b) {  // notneedpin
   if (!v_as_int64(vm, b, &n))
     pyl_error(vm, EXC_TYPE, "can't multiply sequence by non-int of type '%s'",
               pyl_type_name(vm, b));
-  if (n < 0) n = 0;
-  if ((double)l->size * (double)(n > 0 ? n : 0) > 1.0e8)
+  if (n <= 0) { l->size = 0; return; }  // 0/负：清空（原位）
+  if (l->size == 0) return;             // 空表乘任意大数仍为空（避免 10**18 空转挂死）
+  if ((double)l->size * (double)n > 1.0e8)
     pyl_error(vm, EXC_OVERFLOW, "sequence repeat too large");
   uint32_t orig = l->size;
   for (int64_t r = 1; r < n; r++)       // 逐轮复制原段（items 扩容安全：list_push 管）
     for (uint32_t i = 0; i < orig; i++) list_push(vm, l, l->items[i]);
-  if (n == 0) l->size = 0;              // 0/负：清空（原位，CPython 同）
 }
 static void inplace_bytearray_iadd(VM& vm, ByteArray* ba, Value b) {  // notneedpin
   if (v_is_byteslike(b)) {              // bytes/bytearray：直拷
@@ -2254,7 +2254,7 @@ enter_loop:;
     VM_CASE(SETGLOBAL) {
       Function* fn = (Function*)v_ptr(*ci->func);
       Dict* env = (Dict*)v_ptr(*fn->upvals[0]->slot);
-      dict_set(vm, env, proto->k[i_bx(inst)], R(i_a(inst)));
+      dict_set_str(vm, env, kname(vm, proto, i_bx(inst)), R(i_a(inst)));
       VM_BREAK();
     }
     VM_CASE(GETUPVAL) {
