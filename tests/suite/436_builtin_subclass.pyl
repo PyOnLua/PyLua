@@ -1,0 +1,120 @@
+# 436: 继承内建类型 dict / list / tuple / set（CPython 3.15.2）。子类实例携带该种内建值作载荷：
+# 实例化走 cls.__new__(cls, ...) → __init__（super().__init__ 转交内建构造规则）；下标 / 长度 / 成员 /
+# 迭代 / 相等 / repr / 运算符经类 MRO 落到内建类型的槽位；方法表的内置方法（append / get / ...）绑定到
+# 实例；类里的覆盖优先；dict / list / set 子类不可哈希、tuple 子类可哈希；多个内建基类报布局冲突；
+# 经类对象取到的未绑定方法（dict.__getitem__(d, k)）对实例可用、类型不符报错。期望输出由 CPython 生成。
+import json
+class D(dict):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.extra = 1
+d = D(a=1, b=2)
+print(d, d['a'], len(d), 'a' in d, list(d), sorted(d.keys()), d.get('z', 9))
+d['c'] = 3
+del d['a']
+print(d, isinstance(d, dict), issubclass(D, dict), type(d).__name__, d.extra)
+d.update({'e': 5})
+print(d.pop('e'), d == {'b': 2, 'c': 3}, {'b': 2, 'c': 3} == d)
+print(d | {'f': 6}, {'g': 7} | d)
+print({**d}, dict(d), (lambda **k: k)(**d))
+g = {'x': 0}
+g |= d
+print('ior', g)
+e = {}
+e.update(d)
+print('update', e)
+class L(list):
+    def first(self):
+        return self[0] if self else None
+l = L([1, 2])
+l.append(3)
+l += [4]
+print(l, l[1], l[1:], len(l), 2 in l, list(l), l.first(), l.index(3))
+print(l == [1, 2, 3, 4], [1, 2, 3, 4] == l, l + [9], 2 * l, isinstance(l, list))
+l[0] = 0
+del l[1]
+print(l.sort(), l.reverse(), l, l.pop(), l)
+class T(tuple):
+    pass
+t = T([1, 2])
+print(t, t[0], len(t), 1 in t, t + (3,), t * 2, hash(t) == hash((1, 2)), isinstance(t, tuple))
+print(t < (1, 3), (1, 1) < t, t <= (1, 2), '%s-%s' % t, {t: 'key'}[T((1, 2))])
+class S(set):
+    pass
+s = S([1, 2])
+s.add(3)
+s |= {9}
+print(type(s).__name__, sorted(s), len(s), 2 in s, sorted(s | {9}), sorted(s & {1, 2, 9}), sorted(s - {1}),
+      sorted(s ^ {2}), isinstance(s, set))
+print(s < {1, 2, 3, 9, 5}, s <= S([1, 2, 3, 9]), s > {1}, s >= {3})
+for x in (s, l, d):
+    try:
+        hash(x)
+    except TypeError as ex:
+        print('hash', ex)
+class D2(dict):
+    pass
+print(repr(D2()), repr(D2(a=1)), D2({'x': 1}), D2(x=2), D2())
+class D3(dict):
+    def __getitem__(self, k):
+        return 'ov'
+    def __len__(self):
+        return 42
+    def __bool__(self):
+        return False
+x = D3()
+print(x['a'], len(x), bool(x), x.get('q'), 'q' in x)
+for bases in ((dict, list), (dict, str), (dict, frozenset)):
+    try:
+        B = type('B', bases, {})
+        print('ok', [b.__name__ for b in bases])
+    except TypeError as ex:
+        print('conflict', [b.__name__ for b in bases], '->', ex)
+print([c.__name__ for c in D.__mro__], D.__bases__[0].__name__, D.__base__.__name__)
+class D4(dict):
+    def __new__(cls, *a, **k):
+        print('new', a, sorted(k))
+        return super().__new__(cls)
+print(D4(a=1))
+print(json.loads(json.dumps(D(a=1))), json.loads(json.dumps(L([1, 2]))), json.loads(json.dumps(T((1,)))))
+print('%s' % D(a=1), f'{D(a=1)}', str(D(a=1)))
+for label, fn in (('args', lambda: D2(1, 2)), ('targs', lambda: T(1, 2)), ('objnew', lambda: object.__new__(D2)),
+                  ('wrong', lambda: list.append(d, 1)), ('wrong2', lambda: dict.__getitem__(l, 'a'))):
+    try:
+        print(label, '->', fn())
+    except TypeError as ex:
+        print(label, '->', TypeError.__name__ + ':', ex)
+class E(L):
+    pass
+print(E([5]), isinstance(E([5]), list), E.__mro__[1].__name__)
+print(type(d.keys()).__name__, list(D2(a=1).keys()), D2(a=1).items() == {('a', 1)}, 'append' in dir(L))
+print(dict.__getitem__(D(a=4), 'a'), list.__len__(L([1, 2])), dict.fromkeys('ab', 0), D.fromkeys('ab'), tuple.__new__(T, 'ab'))
+class D5(dict):
+    def pick(self, k):
+        return super().__getitem__(k)
+    def put(self, k, v):
+        super().__setitem__(k, v)
+    def n(self):
+        return super().__len__()
+d5 = D5(a=1)
+print(d5.pick('a'), d5.n())
+d5.put('b', 2)
+print(d5, sorted(d5), list(D2(b=2, a=1)))
+match D(a=1, b=2):
+    case {'a': av}:
+        print('map', av)
+    case _:
+        print('nomap')
+match L([1, 2, 3]):
+    case [1, rest]:
+        print('seq', rest)
+    case _:
+        print('noseq')
+match T((1, 2)):
+    case (1, second):
+        print('tseq', second)
+def first_key(m):
+    for k in m:
+        return k
+    return None
+print(first_key(D(a=1)), first_key(D3()))

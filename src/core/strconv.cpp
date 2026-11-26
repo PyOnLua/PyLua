@@ -331,6 +331,7 @@ static void pct_put_int(VM& vm, StrBuf& sb, const char* digits, uint32_t ndig, b
 // 标志 [-+ 0<space>#]、宽度、.精度；参数为 tuple 时逐项匹配，否则单值
 Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
   // 参数展开：tuple → 多参；其余 → 单参
+  rhs = pyl_payload(vm, rhs, PK_TUPLE);  // tuple 子类实例：按载荷（实例在调用方操作数槽上保活）
   const Value* argv = nullptr;  // R12：规范 §8 创建即 nullptr
   uint32_t argc;
   Value single[1];

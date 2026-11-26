@@ -937,6 +937,8 @@ bool     pyl_ne(VM& vm, Value a, Value b, uint32_t dst);
 // cmpop（dst 重载的 bool 映射，Lua luaT_order 同型收编）：0=ISLT(c<0) 1=ISLE
 //（c<=0&&c!=2）2=ISGT（c>0&&c!=2）3=ISGE（c>=0&&c!=2）；c==2=NaN 无序一律 False
 int      pyl_cmp(VM& vm, Value a, Value b);     // -1/0/1，不可比较时 throw
+bool     pyl_set_subset(VM& vm, Value a, Value b);  // a ⊆ b（集合偏序；两侧须是 T_SET）
+Value    pyl_payload(VM& vm, Value v, uint8_t kind);  // kind 种内建载荷的子类实例 → 载荷；0xFF = 任意（typing 轮阶段 4）
 int      pyl_cmp(VM& vm, Value a, Value b, uint32_t dst, uint8_t cmpop);  // B 轨
 PrimKind pyl_prim_kind(VM& vm, Value v);
 // 元类判定：类的 MRO 里含 type（type 自身除外——它由内建构造入口接住；object 的 MRO 不含 type）。

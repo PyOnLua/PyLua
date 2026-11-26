@@ -186,6 +186,29 @@ bool type_is_meta(VM& vm, Type* t) {
   return false;
 }
 
+// 类作为基类时带来的内建布局：已带载荷的脚本类照搬；内建类型取其种类；其余 0xFF（布局冲突判定用）
+static uint8_t type_layout_base(VM& vm, Type* t) {
+  (void)vm;
+  if (!t) return 0xFF;
+  if (t->payload_kind != 0xFF) return t->payload_kind;
+  return t->prim_kind != 0xFF ? t->prim_kind : 0xFF;
+}
+
+// 类作为基类时贡献的内建载荷种类（typing 轮阶段 4）：已带载荷的脚本类照搬；可继承的内建类型
+//（dict / list / tuple / set——frozenset 虽与 set 同种类但不开放）给它的种类；其余 0xFF
+static uint8_t type_payload_base(VM& vm, Type* t) {
+  if (!t) return 0xFF;
+  if (t->payload_kind != 0xFF) return t->payload_kind;
+  switch (t->prim_kind) {
+    case PK_DICT: case PK_LIST: case PK_TUPLE:
+      return t->prim_kind;
+    case PK_SET:
+      return t == vm.frozenset_type ? 0xFF : PK_SET;
+    default:
+      return 0xFF;
+  }
+}
+
 // type(x) 单参逻辑公共化（2026-11-23：type 改类对象暴露后由 prim_type_call PK_TYPE
 // 承接构造——range 偏差详解 #4 同病理同修法；原 n_type native 注册退役删除）
 Value pyl_type_of(VM& vm, Value v) {
@@ -499,6 +522,8 @@ static Value n_issubclass(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value mn_match_seq(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 3);
   Value v = ARG(0);
+  // list / tuple 子类实例（带内建载荷）：按载荷匹配（命中后返回的是载荷——后续的取值 / 星号 / rest 都在载荷上）
+  v = pyl_payload(vm, v, 0xFF);
   if (!v_is_ptr(v)) return VAL_NONE;
   uint8_t tt = v_ptr(v)->tt;
   if (tt != T_LIST && tt != T_TUPLE) return VAL_NONE;  // 序列模式仅匹配 list/tuple（str 不参与）
@@ -513,7 +538,7 @@ static Value mn_match_seq(VM& vm, uint32_t args_base, int nargs, Dict*) {
 // 映射模式：dict → 原 dict | None（键存在性由 codegen 逐键 IN 检查 → 部分匹配）
 static Value mn_match_map(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
-  Value v = ARG(0);
+  Value v = pyl_payload(vm, ARG(0), PK_DICT);  // dict 子类实例：按载荷
   return (v_is_ptr(v) && v_ptr(v)->tt == T_DICT) ? v : VAL_NONE;
 }
 // 类模式属性取值：命中 → 值；缺失（AttributeError/KeyError/IndexError 等"缺失"类）→
@@ -529,7 +554,7 @@ static Value mn_match_attr(VM& vm, uint32_t args_base, int nargs, Dict*) {
 // 映射 **rest：d 去除排除键后的子 dict（v0.7；排除键不在 d 中时忽略）
 static Value mn_match_rest(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 2);
-  Value dv = ARG(0);
+  Value dv = pyl_payload(vm, ARG(0), PK_DICT);  // dict 子类实例：按载荷（实例留在实参槽上保活）
   if (!(v_is_ptr(dv) && v_ptr(dv)->tt == T_DICT) ||
       !(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_LIST))
     pyl_error(vm, EXC_TYPE, "__match_rest expects (dict, list)");
@@ -570,7 +595,7 @@ static Value mn_match_posattr(VM& vm, uint32_t args_base, int nargs, Dict*) {
 // 序列星号中段：seq[before : len-after] → list
 static Value mn_match_star(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 3);
-  Value v = ARG(0);
+  Value v = pyl_payload(vm, ARG(0), 0xFF);  // list / tuple 子类实例：按载荷
   if (!v_is_ptr(v) || (v_ptr(v)->tt != T_LIST && v_ptr(v)->tt != T_TUPLE))
     pyl_error(vm, EXC_TYPE, "__match_star expects sequence");
   uint64_t len = v_ptr(v)->tt == T_LIST ? ((List*)v_ptr(v))->size : ((Tuple*)v_ptr(v))->len;
@@ -1199,8 +1224,8 @@ static Value n_object_new(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_error(vm, EXC_TYPE, "object.__new__(): not enough arguments");
   if (extra)  // 多余实参只在 __new__/__init__ 都未覆盖时被上面的类调用路径放过；直接调用即报
     pyl_error(vm, EXC_TYPE, "object.__new__() takes exactly one argument (the type to instantiate)");
-  if (t->prim_kind != 0xFF)
-    pyl_error(vm, EXC_TYPE, "object.__new__(%s): not safe, use %s.__new__()",
+  if (t->prim_kind != 0xFF || t->payload_kind != 0xFF)  // 内建类型及其带载荷的子类都不能经 object 建实例
+    pyl_error(vm, EXC_TYPE, "object.__new__(%s) is not safe, use %s.__new__()",
               t->name ? t->name->data : "?", t->name ? t->name->data : "?");
   Instance* in = (Instance*)gc_alloc(vm, T_INSTANCE, sizeof(Instance));
   in->type = t;
@@ -1534,13 +1559,23 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
     std::vector<Value> cands;
     Value nonclass = VAL_UNDEF;
     bool any_conflict = false;
+    uint8_t layout = 0xFF;  // 类基类带来的内建布局（已带载荷的脚本类照搬；内建类型取其种类）
     for (uint32_t i = 0; i < bases->len; i++) {
       Value bi = bases->items[i];
       bool is_cls = v_is_ptr(bi) && v_ptr(bi)->tt == T_TYPE;
       if (is_cls) {
-        // 类基类：继承内建类型在"内建继承"阶段接入；这里只放行 type（元类）与脚本类
         Type* b = (Type*)v_ptr(bi);
-        if (b->prim_kind != 0xFF && b != vm.prim_types[PK_TYPE])
+        // 布局冲突先判（CPython 同序）：类基类带来的内建布局出现两种 → "multiple bases have
+        // instance lay-out conflict"——先于"该内建类型不可继承"的报错
+        uint8_t lay = (b == vm.prim_types[PK_TYPE] || b == vm.object_type) ? 0xFF : type_layout_base(vm, b);
+        if (lay != 0xFF) {
+          if (layout != 0xFF && layout != lay)
+            pyl_error(vm, EXC_TYPE, "multiple bases have instance lay-out conflict");
+          layout = lay;
+        }
+        // 类基类：type（元类）、脚本类，以及可继承的内建类型（dict / list / tuple / set——typing 轮
+        // 阶段 4：实例携带该种内建值作载荷）；其余内建类型暂不可继承
+        if (b->prim_kind != 0xFF && b != vm.prim_types[PK_TYPE] && type_payload_base(vm, b) == 0xFF)
           pyl_error(vm, EXC_TYPE, "cannot inherit from builtin type '%s'", b->name ? b->name->data : "?");
       } else if (orig_bases) {
         pyl_error(vm, EXC_TYPE, "type() doesn't support MRO entry resolution; use types.new_class()");
@@ -1688,6 +1723,10 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   scratch.release(vm);  // 三张表已消费完
   if (!merged && nmros > 0)
     pyl_error(vm, EXC_TYPE, "Cannot create a consistent method resolution order (MRO) for class '%s'", name->data);
+  // 内建载荷种类（typing 轮阶段 4）：MRO 里的可继承内建类型（dict / list / tuple / set）或已带载荷的
+  // 脚本基类——实例携带该种内建值。至多一种（基类校验处已按 CPython 同序判过布局冲突）
+  uint8_t pk = 0xFF;
+  for (uint32_t i = 0; i < merged_n && pk == 0xFF; i++) pk = type_payload_base(vm, merged[i]);
   // 直接基类数组（__bases__）内联在 mro 容量之后；零基类的脚本类记注入的 object（CPython 同）
   uint32_t nb = bases->len ? bases->len : (inject_object ? 1u : 0u);
   Type* t = (Type*)gc_alloc(vm, T_TYPE, sizeof(Type) + ((size_t)merged_n + 1 + nb) * sizeof(Type*));
@@ -1699,7 +1738,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   t->bases = nullptr;                // 先空后填（计数最后写——半建窗内 trav 判空化）
   t->nbases = 0;
   t->tp_flags = 0;
-  t->payload_kind = 0xFF;
+  t->payload_kind = pk;  // 0xFF = 无内建载荷
   t->mro = (Type**)((char*)t + sizeof(Type));
   t->mro[0] = t;
   t->nmro = 1;
@@ -1860,6 +1899,7 @@ static Value n_merge(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Value src_v = ARG(1);
   if (v_is_ptr(src_v) && v_ptr(src_v)->tt == T_MAPPINGPROXY)
     src_v = v_ptrv(((MappingProxy*)v_ptr(src_v))->d);
+  src_v = pyl_payload(vm, src_v, PK_DICT);  // dict 子类实例：按载荷（实例留在实参槽上保活）
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_DICT) ||
       !(v_is_ptr(src_v) && v_ptr(src_v)->tt == T_DICT))
     pyl_error(vm, EXC_TYPE, "__merge expects dicts");
@@ -2706,12 +2746,27 @@ static Native* reg_native(VM& vm, const char* name, NativeFn fn) {
 // super_getattr 按需绑定——不入 object 字典：类调用路径按 type_find_attr 取 __init__，入字典
 // 会让每个无 __init__ 类的实例化多一次空调用
 static Value n_object_init(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  (void)args_base; (void)nargs;
+  (void)vm; (void)args_base; (void)nargs;
+  return VAL_NONE;
+}
+
+// object.__init_subclass__ 空实现（typing 轮阶段 4 顺带补）：super().__init_subclass__(**kw) 沿 MRO 走到
+// 头时的落点（CPython object.__init_subclass__：不带参数是空操作，带了关键字参数报错）。以
+// __object_init_subclass__ 之名登记 builtins，由 super_getattr 按需绑定——同上不入 object 字典
+static Value n_object_init_subclass(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  if (kw && kw->elive > 0) {
+    Value cls = nargs > 0 ? ARG(0) : VAL_NONE;
+    const char* qn = "?";
+    if (v_is_ptr(cls) && v_ptr(cls)->tt == T_TYPE && ((Type*)v_ptr(cls))->qualname)
+      qn = ((Type*)v_ptr(cls))->qualname->data;
+    pyl_error(vm, EXC_TYPE, "%s.__init_subclass__() takes no keyword arguments", qn);
+  }
   return VAL_NONE;
 }
 
 void rt_register_core(VM& vm) {
   reg_native(vm, "__object_init__", n_object_init);
+  reg_native(vm, "__object_init_subclass__", n_object_init_subclass);
   reg_native(vm, "print", n_print);
   reg_native(vm, "len", n_len);
   // type 暴露为类对象（2026-11-23）：原 reg_native 覆盖致 print(type) 报内建函数、

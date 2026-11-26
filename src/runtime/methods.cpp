@@ -1206,6 +1206,7 @@ static Value m_dict_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
   // mappingproxy（类 __dict__ 视图）是映射：按底层字典（视图留在实参槽上保活）
   if (v_is_ptr(src_v) && v_ptr(src_v)->tt == T_MAPPINGPROXY)
     src_v = v_ptrv(((MappingProxy*)v_ptr(src_v))->d);
+  src_v = pyl_payload(vm, src_v, PK_DICT);  // dict 子类实例：按载荷（实例留在实参槽上保活）
   if (v_is_ptr(src_v) && v_ptr(src_v)->tt == T_DICT) {
     Dict* src = (Dict*)v_ptr(src_v);
     for (uint32_t i = 0; i < src->esize; i++) {
@@ -2160,6 +2161,315 @@ static Value m_ba_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 
+// ============================================================
+// 内建继承（typing 轮阶段 4）：dict / list / tuple / set 的子类
+// ============================================================
+// 子类实例携带一个该种内建值作载荷（Instance.payload）。内建类型的类字典里挂两种原生件，子类经 MRO
+// 继承（脚本类里的覆盖排在 MRO 前面，自动优先；各咽喉点本来就走 type_find_attr）：
+//   · 槽位转发器（__len__ / __getitem__ / __iter__ / __or__ …）：把同一操作施加到载荷
+//   · 方法蹦床（append / get / …，即方法表里已有的方法）：校验 self 后把实参槽换成载荷、转调真身
+//     （内建方法体一行不改）
+// 描述符经 Native.user 带入；被调槽（调用约定）：stack[args_base - 1] 是本 Native
+enum : uint8_t {
+  FW_LEN, FW_CONTAINS, FW_ITER, FW_GETITEM, FW_SETITEM, FW_DELITEM,
+  FW_REPR, FW_REPR_NAMED,  // 后者：set 子类的 repr 带类名，S({1, 2})
+  FW_EQ, FW_LT, FW_LE, FW_GT, FW_GE, FW_HASH,
+  FW_ARITH, FW_RARITH,     // 二元运算（aop = Op）：self 在左 / self 在右
+  FW_NEW_EMPTY, FW_NEW_TUPLE,  // __new__(cls) / __new__(cls[, iterable])
+  FW_INIT_FILL            // __init__(self, *args, **kw)：由构造实参填充载荷
+};
+// 槽位描述符（编译期常量表的一项；Native.user 指向它）
+struct SlotDesc { uint8_t fw; uint8_t kind; uint8_t aop; const char* name; };
+
+static const char* payload_owner(VM& vm, uint8_t kind) {
+  Type* t = vm.prim_types[kind];
+  return t && t->name ? t->name->data : "?";
+}
+
+// 内建方法可见的 self：该内建类型的裸值，或其子类实例（换成载荷）。类型不符 → CPython 同型
+// "descriptor 'append' for 'list' objects doesn't apply to a 'D' object"
+static Value payload_self(VM& vm, Value self, uint8_t kind, const char* mname) {
+  if (v_is_ptr(self) && v_ptr(self)->tt == T_INSTANCE) {
+    Instance* in = (Instance*)v_ptr(self);
+    if (in->type->payload_kind == kind && in->payload != VAL_UNDEF) return in->payload;
+  } else if (pyl_prim_kind(vm, self) == kind &&
+             !(v_is_ptr(self) && v_ptr(self)->tt == T_SET && ((Set*)v_ptr(self))->frozen)) {
+    return self;  // 裸内建值（frozenset 与 set 同种类，但不接收 set 的方法）
+  }
+  pyl_error(vm, EXC_TYPE, "descriptor '%s' for '%s' objects doesn't apply to a '%s' object",
+            mname, payload_owner(vm, kind), pyl_type_name(vm, self));
+  return VAL_NONE;
+}
+
+// 二元运算 / 比较的对侧：同种载荷的子类实例换成载荷（其余原样）
+static Value payload_peer(VM& vm, Value v, uint8_t kind) {
+  (void)vm;
+  if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) {
+    Instance* in = (Instance*)v_ptr(v);
+    if (in->type->payload_kind == kind && in->payload != VAL_UNDEF) return in->payload;
+  }
+  return v;
+}
+
+// __new__(cls[, iterable])：cls 是内建类型自身 → 裸的空容器（dict.__new__(dict) 得 {}）；是其子类 →
+// 带载荷的实例。cls 取实参里最后一个类对象（super().__new__(cls) 的绑定 self 也是类，后者才是目标）
+static Value payload_new(VM& vm, const SlotDesc* sd, uint32_t args_base, int nargs) {
+  Type* cls = nullptr;
+  for (int i = 0; i < nargs; i++)
+    if (v_is_ptr(ARG(i)) && v_ptr(ARG(i))->tt == T_TYPE) cls = (Type*)v_ptr(ARG(i));
+  Type* bt = vm.prim_types[sd->kind];
+  const char* bn = payload_owner(vm, sd->kind);
+  if (!cls || (cls != bt && cls->payload_kind != sd->kind))
+    pyl_error(vm, EXC_TYPE, "%s.__new__(%s): %s is not a subtype of %s", bn,
+              cls && cls->name ? cls->name->data : "?",
+              cls && cls->name ? cls->name->data : "?", bn);
+  Value payload;
+  if (sd->fw == FW_NEW_TUPLE) {
+    if (nargs > 2) pyl_error(vm, EXC_TYPE, "tuple expected at most 1 argument, got %d", nargs - 1);
+    Rooted<List*> items(vm, pyl_new_list(vm));
+    if (nargs == 2) {
+      IterGuard ig(vm, ARG(1));
+      Value v;
+      while (true) {
+        KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
+        if (!ig.next(&v)) break;
+        list_push(vm, items, v);
+      }
+    }
+    payload = v_ptrv(pyl_new_tuple(vm, items->items, items->size));
+  } else {
+    GCObject* c = sd->kind == PK_DICT   ? (GCObject*)pyl_new_dict(vm)
+                  : sd->kind == PK_LIST ? (GCObject*)pyl_new_list(vm)
+                                        : (GCObject*)pyl_new_set(vm, false);
+    payload = v_ptrv(c);
+  }
+  if (cls == bt) return payload;
+  Instance* in = (Instance*)gc_alloc(vm, T_INSTANCE, sizeof(Instance));
+  in->type = cls;
+  in->attrs_version = 0;  // gc_alloc 不清零：字段逐一初始化
+  in->attrs = nullptr;
+  in->payload = payload;
+  return v_ptrv(in);
+}
+
+// __init__(self, *args, **kw)：有实参时按内建构造器的规则建一个临时容器（报错文案同 dict(...)），
+// 并入载荷（CPython dict_update_common 同型：填充已有对象，不换）
+static Value payload_init_fill(VM& vm, const SlotDesc* sd, uint32_t args_base, int nargs, Dict* kw) {
+  Value p = payload_self(vm, ARG(0), sd->kind, "__init__");
+  if (nargs == 1 && !kw) return VAL_NONE;
+  PinGuard pp(vm, p);
+  PinGuard pt(vm, VAL_NONE);
+  Value tmp = pyl_call_kw(vm, v_ptrv(vm.prim_types[sd->kind]), vm.co->stack + args_base + 1,
+                          (uint32_t)(nargs - 1), kw);
+  pt.rebind(tmp);
+  if (sd->kind == PK_DICT) {
+    Dict* d = (Dict*)v_ptr(p), * src = (Dict*)v_ptr(tmp);
+    for (uint32_t i = 0; i < src->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
+      if (src->entries[i].k == VAL_UNDEF) continue;
+      Value k = src->entries[i].k, v = src->entries[i].v;
+      PinGuard pk(vm, k);
+      PinGuard pv(vm, v);
+      dict_set(vm, d, k, v);
+    }
+  } else if (sd->kind == PK_LIST) {
+    List* l = (List*)v_ptr(p), * src = (List*)v_ptr(tmp);
+    for (uint32_t i = 0; i < src->size; i++) list_push(vm, l, src->items[i]);  // 不重入：无需逐个钉
+  } else {
+    Set* s = (Set*)v_ptr(p), * src = (Set*)v_ptr(tmp);
+    for (uint32_t i = 0; i < src->items->esize; i++) {  // nokeep: 每轮只调 set_add，本轮不产出对象
+      if (src->items->entries[i].k == VAL_UNDEF) continue;
+      PinGuard pk(vm, src->items->entries[i].k);
+      set_add(vm, s, src->items->entries[i].k);
+    }
+  }
+  return VAL_NONE;
+}
+
+static Value slot_forward(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  Value cv = vm.co->stack[args_base - 1];  // 被调槽（调用约定）
+  if (!v_is_ptr(cv) || v_ptr(cv)->tt != T_NATIVE || ((Native*)v_ptr(cv))->fn != slot_forward)
+    pyl_error(vm, EXC_RUNTIME, "internal: slot forwarder called without itself in the callee slot");
+  Native* n = (Native*)v_ptr(cv);
+  const SlotDesc* sd = (const SlotDesc*)n->user;
+  const char* nm = n->name ? n->name->data : "?";
+  if (sd->fw == FW_NEW_EMPTY || sd->fw == FW_NEW_TUPLE) return payload_new(vm, sd, args_base, nargs);
+  auto need = [&](int k) {  // 除 self 外的实参个数
+    if (nargs != k)
+      pyl_error(vm, EXC_TYPE, "descriptor '%s' of '%s' object needs %d argument%s", nm,
+                payload_owner(vm, sd->kind), k - 1, k == 2 ? "" : "s");
+  };
+  if (nargs < 1) {
+    if (sd->fw == FW_GETITEM)  // CPython 3.15 的下标 wrapper 缺参按 "unbound method" 报，其余槽位按 descriptor
+      pyl_error(vm, EXC_TYPE, "unbound method %s.%s() needs an argument", payload_owner(vm, sd->kind), nm);
+    pyl_error(vm, EXC_TYPE, "descriptor '%s' of '%s' object needs an argument", nm,
+              payload_owner(vm, sd->kind));
+  }
+  Value self = ARG(0);
+  if (sd->fw == FW_INIT_FILL) return payload_init_fill(vm, sd, args_base, nargs, kw);
+  Value p = payload_self(vm, self, sd->kind, nm);
+  switch (sd->fw) {
+    case FW_LEN: return pyl_len_val(vm, pyl_len(vm, p));
+    case FW_CONTAINS: need(2); return pyl_contains(vm, ARG(1), p) ? VAL_TRUE : VAL_FALSE;
+    case FW_ITER: return pyl_getiter(vm, p);
+    case FW_GETITEM: need(2); return pyl_getitem(vm, p, ARG(1));
+    case FW_SETITEM: need(3); pyl_setitem(vm, p, ARG(1), ARG(2)); return VAL_NONE;
+    case FW_DELITEM: need(2); pyl_delitem(vm, p, ARG(1)); return VAL_NONE;
+    case FW_REPR: return v_ptrv(pyl_repr(vm, p));
+    case FW_REPR_NAMED: {
+      Str* r = pyl_repr(vm, p);
+      if (!v_is_ptr(self) || v_ptr(self)->tt != T_INSTANCE) return v_ptrv(r);
+      return v_ptrv(pyl_str_fmt(vm, "%s(%s)", ((Instance*)v_ptr(self))->type->name->data, r->data));
+    }
+    case FW_EQ: need(2); return pyl_eq(vm, p, payload_peer(vm, ARG(1), sd->kind)) ? VAL_TRUE : VAL_FALSE;
+    case FW_LT: case FW_LE: case FW_GT: case FW_GE: {
+      need(2);
+      Value o = payload_peer(vm, ARG(1), sd->kind);
+      if (sd->kind != PK_SET) {  // tuple：字典序
+        int c = pyl_cmp(vm, p, o);
+        return (sd->fw == FW_LT ? c < 0 : sd->fw == FW_LE ? c <= 0 : sd->fw == FW_GT ? c > 0 : c >= 0)
+                   ? VAL_TRUE : VAL_FALSE;
+      }
+      if (!(v_is_ptr(o) && v_ptr(o)->tt == T_SET))
+        pyl_error(vm, EXC_TYPE, "'%s' not supported between instances of '%s' and '%s'",
+                  sd->fw == FW_LT ? "<" : sd->fw == FW_LE ? "<=" : sd->fw == FW_GT ? ">" : ">=",
+                  pyl_type_name(vm, self), pyl_type_name(vm, o));
+      PinGuard po(vm, o);
+      bool sub = pyl_set_subset(vm, p, o), sup = pyl_set_subset(vm, o, p);
+      bool r = sd->fw == FW_LT ? sub && !sup : sd->fw == FW_LE ? sub : sd->fw == FW_GT ? sup && !sub : sup;
+      return r ? VAL_TRUE : VAL_FALSE;
+    }
+    case FW_HASH: return pyl_int(vm, (int64_t)pyl_hash(vm, p));  // 属性形态；hash() 本身见 pyl_hash
+    case FW_ARITH: case FW_RARITH: {
+      need(2);
+      Value o = payload_peer(vm, ARG(1), sd->kind);
+      return sd->fw == FW_ARITH ? pyl_arith(vm, (Op)sd->aop, p, o) : pyl_arith(vm, (Op)sd->aop, o, p);
+    }
+    default: return VAL_NONE;
+  }
+}
+
+// 方法表方法的蹦床（类字典里的 append / get / …）：self 换成载荷后转调真身（按名从方法表取）。
+// 实例离开实参槽后靠这枚钉跨真身内的重入（排序的 key、用户 __hash__ …）保活。
+// Native.user 直接编码载荷种类（值 = 种类 + 1，零分配）
+static Value method_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  Value cv = vm.co->stack[args_base - 1];  // 被调槽（调用约定）
+  if (!v_is_ptr(cv) || v_ptr(cv)->tt != T_NATIVE || ((Native*)v_ptr(cv))->fn != method_trampoline)
+    pyl_error(vm, EXC_RUNTIME, "internal: method trampoline called without itself in the callee slot");
+  Native* n = (Native*)v_ptr(cv);
+  uint8_t kind = (uint8_t)((uintptr_t)n->user - 1);
+  const char* nm = n->name ? n->name->data : "?";
+  if (nargs < 1)  // CPython 3.15 同文案（方法描述符）
+    pyl_error(vm, EXC_TYPE, "unbound method %s.%s() needs an argument", payload_owner(vm, kind), nm);
+  Value self = ARG(0);
+  Value p = payload_self(vm, self, kind, nm);
+  Value mv = VAL_UNDEF;
+  if (!dict_get_str(vm, vm.method_tables[kind], n->name, &mv) || !v_is_ptr(mv) ||
+      v_ptr(mv)->tt != T_NATIVE)
+    pyl_error(vm, EXC_TYPE, "descriptor '%s' of '%s' object is not bound", nm, payload_owner(vm, kind));
+  PinGuard pi(vm, self);
+  vm.co->stack[args_base] = p;
+  return ((Native*)v_ptr(mv))->fn(vm, args_base, nargs, kw);
+}
+
+// dict.fromkeys(iterable, value=None)：类方法（挂类字典的 classmethod 包装）
+static Value m_dict_fromkeys(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs < 2)
+    pyl_error(vm, EXC_TYPE, "fromkeys expected at least 1 argument, got %d", nargs - 1 < 0 ? 0 : nargs - 1);
+  Value fill = nargs >= 3 ? ARG(2) : VAL_NONE;
+  Rooted<Dict*> d(vm, pyl_new_dict(vm));
+  PinGuard pf(vm, fill);
+  IterGuard ig(vm, ARG(1));
+  Value k;
+  while (true) {
+    KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
+    if (!ig.next(&k)) break;
+    PinGuard pk(vm, k);
+    dict_set(vm, d, k, fill);
+  }
+  return v_ptrv(d);
+}
+
+// 槽位转发器 + 方法蹦床挂进 dict / list / tuple / set 的类字典（一次，随方法表登记）
+static void rt_register_payload_types(VM& vm) {
+  // 槽位描述符：编译期常量表（Native.user 指向其中一项，进程期只读）
+#define SLOT(kind, fw, aop, name) {fw, (uint8_t)(kind), (uint8_t)(aop), name}
+  static const SlotDesc SLOTS[] = {
+      SLOT(PK_DICT, FW_NEW_EMPTY, 0, "__new__"), SLOT(PK_DICT, FW_INIT_FILL, 0, "__init__"),
+      SLOT(PK_DICT, FW_LEN, 0, "__len__"), SLOT(PK_DICT, FW_CONTAINS, 0, "__contains__"),
+      SLOT(PK_DICT, FW_ITER, 0, "__iter__"), SLOT(PK_DICT, FW_GETITEM, 0, "__getitem__"),
+      SLOT(PK_DICT, FW_SETITEM, 0, "__setitem__"), SLOT(PK_DICT, FW_DELITEM, 0, "__delitem__"),
+      SLOT(PK_DICT, FW_REPR, 0, "__repr__"), SLOT(PK_DICT, FW_EQ, 0, "__eq__"),
+      SLOT(PK_DICT, FW_ARITH, OP_BOR, "__or__"), SLOT(PK_DICT, FW_RARITH, OP_BOR, "__ror__"),
+
+      SLOT(PK_LIST, FW_NEW_EMPTY, 0, "__new__"), SLOT(PK_LIST, FW_INIT_FILL, 0, "__init__"),
+      SLOT(PK_LIST, FW_LEN, 0, "__len__"), SLOT(PK_LIST, FW_CONTAINS, 0, "__contains__"),
+      SLOT(PK_LIST, FW_ITER, 0, "__iter__"), SLOT(PK_LIST, FW_GETITEM, 0, "__getitem__"),
+      SLOT(PK_LIST, FW_SETITEM, 0, "__setitem__"), SLOT(PK_LIST, FW_DELITEM, 0, "__delitem__"),
+      SLOT(PK_LIST, FW_REPR, 0, "__repr__"), SLOT(PK_LIST, FW_EQ, 0, "__eq__"),
+      SLOT(PK_LIST, FW_ARITH, OP_ADD, "__add__"), SLOT(PK_LIST, FW_RARITH, OP_ADD, "__radd__"),
+      SLOT(PK_LIST, FW_ARITH, OP_MUL, "__mul__"), SLOT(PK_LIST, FW_RARITH, OP_MUL, "__rmul__"),
+
+      SLOT(PK_TUPLE, FW_NEW_TUPLE, 0, "__new__"),
+      SLOT(PK_TUPLE, FW_LEN, 0, "__len__"), SLOT(PK_TUPLE, FW_CONTAINS, 0, "__contains__"),
+      SLOT(PK_TUPLE, FW_ITER, 0, "__iter__"), SLOT(PK_TUPLE, FW_GETITEM, 0, "__getitem__"),
+      SLOT(PK_TUPLE, FW_REPR, 0, "__repr__"), SLOT(PK_TUPLE, FW_EQ, 0, "__eq__"),
+      SLOT(PK_TUPLE, FW_LT, 0, "__lt__"), SLOT(PK_TUPLE, FW_LE, 0, "__le__"),
+      SLOT(PK_TUPLE, FW_GT, 0, "__gt__"), SLOT(PK_TUPLE, FW_GE, 0, "__ge__"),
+      SLOT(PK_TUPLE, FW_ARITH, OP_ADD, "__add__"), SLOT(PK_TUPLE, FW_RARITH, OP_ADD, "__radd__"),
+      SLOT(PK_TUPLE, FW_ARITH, OP_MUL, "__mul__"), SLOT(PK_TUPLE, FW_RARITH, OP_MUL, "__rmul__"),
+      SLOT(PK_TUPLE, FW_HASH, 0, "__hash__"),
+
+      SLOT(PK_SET, FW_NEW_EMPTY, 0, "__new__"), SLOT(PK_SET, FW_INIT_FILL, 0, "__init__"),
+      SLOT(PK_SET, FW_LEN, 0, "__len__"), SLOT(PK_SET, FW_CONTAINS, 0, "__contains__"),
+      SLOT(PK_SET, FW_ITER, 0, "__iter__"), SLOT(PK_SET, FW_REPR_NAMED, 0, "__repr__"),
+      SLOT(PK_SET, FW_EQ, 0, "__eq__"), SLOT(PK_SET, FW_LT, 0, "__lt__"),
+      SLOT(PK_SET, FW_LE, 0, "__le__"), SLOT(PK_SET, FW_GT, 0, "__gt__"),
+      SLOT(PK_SET, FW_GE, 0, "__ge__"),
+      SLOT(PK_SET, FW_ARITH, OP_BAND, "__and__"), SLOT(PK_SET, FW_RARITH, OP_BAND, "__rand__"),
+      SLOT(PK_SET, FW_ARITH, OP_BOR, "__or__"), SLOT(PK_SET, FW_RARITH, OP_BOR, "__ror__"),
+      SLOT(PK_SET, FW_ARITH, OP_SUB, "__sub__"), SLOT(PK_SET, FW_RARITH, OP_SUB, "__rsub__"),
+      SLOT(PK_SET, FW_ARITH, OP_BXOR, "__xor__"), SLOT(PK_SET, FW_RARITH, OP_BXOR, "__rxor__")};
+#undef SLOT
+  for (const SlotDesc& sd : SLOTS) {
+    Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
+    n->name = nullptr;
+    n->name = pyl_str_c(vm, sd.name);
+    n->fn = slot_forward;
+    n->user = (void*)&sd;
+    dict_set_str(vm, vm.prim_types[sd.kind]->dict, n->name, v_ptrv(n));
+  }
+  // dict / list / set 不可哈希（CPython：类型上的 __hash__ 是 None）
+  static const PrimKind NO_HASH[] = {PK_DICT, PK_LIST, PK_SET};
+  for (PrimKind k : NO_HASH)
+    dict_set_str(vm, vm.prim_types[k]->dict, pyl_str_c(vm, "__hash__"), VAL_NONE);
+  // 方法表里的每个方法一个蹦床
+  static const PrimKind KINDS[] = {PK_DICT, PK_LIST, PK_TUPLE, PK_SET};
+  for (PrimKind k : KINDS) {
+    Dict* mt = vm.method_tables[k];
+    for (uint32_t i = 0; i < mt->esize; i++) {
+      if (mt->entries[i].k == VAL_UNDEF) continue;
+      Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
+      n->name = nullptr;
+      n->name = (Str*)v_ptr(mt->entries[i].k);
+      n->fn = method_trampoline;
+      n->user = (void*)(uintptr_t)((uint8_t)k + 1);
+      dict_set_str(vm, vm.prim_types[k]->dict, n->name, v_ptrv(n));
+    }
+  }
+  {  // dict.fromkeys：类方法
+    Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
+    n->name = nullptr;
+    n->name = pyl_str_c(vm, "fromkeys");
+    n->fn = m_dict_fromkeys;
+    n->user = nullptr;
+    Wrapper* w = (Wrapper*)gc_alloc(vm, T_WRAPPER, sizeof(Wrapper));
+    w->kind = W_CLASSMETHOD;
+    w->a = v_ptrv(n);
+    w->b = VAL_NONE;
+    dict_set_str(vm, vm.prim_types[PK_DICT]->dict, n->name, v_ptrv(w));
+  }
+}
+
 void rt_register_methods(VM& vm) {
   reg_method(vm, PK_STR, "upper", m_str_upper);
   reg_method(vm, PK_STR, "lower", m_str_lower);
@@ -2255,6 +2565,9 @@ void rt_register_methods(VM& vm) {
   reg_method(vm, PK_SET, "issubset", m_set_issubset);
   reg_method(vm, PK_SET, "issuperset", m_set_issuperset);
   reg_method(vm, PK_SET, "isdisjoint", m_set_isdisjoint);
+  // 内建继承（typing 轮阶段 4）：槽位转发器 + 方法蹦床挂进 dict / list / tuple / set 的类字典
+  //（须在上面四种方法表登记完之后——蹦床按名从方法表取真身）
+  rt_register_payload_types(vm);
 
   reg_method(vm, PK_STR, "encode", m_str_encode);        // v0.10：→ bytes
   reg_method(vm, PK_BYTES, "decode", m_bl_decode);

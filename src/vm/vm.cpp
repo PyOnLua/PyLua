@@ -499,6 +499,11 @@ static void inplace_set_binop(VM& vm, Set* s, Value b, int mode) {  // 0=& 1=- 2
 static void inplace_dict_ior(VM& vm, Dict* d, Value b) {
   // mappingproxy（类 __dict__ 视图）是映射：按底层字典（视图留在调用方的操作数槽上保活）
   if (v_is_ptr(b) && v_ptr(b)->tt == T_MAPPINGPROXY) b = v_ptrv(((MappingProxy*)v_ptr(b))->d);
+  // dict 子类实例（带内建载荷，typing 轮阶段 4）同上，按载荷（实例留在调用方的操作数槽上保活）
+  if (v_is_ptr(b) && v_ptr(b)->tt == T_INSTANCE) {
+    Instance* ib = (Instance*)v_ptr(b);
+    if (ib->payload != VAL_UNDEF && ib->type->payload_kind == PK_DICT) b = ib->payload;
+  }
   if (v_is_ptr(b) && v_ptr(b)->tt == T_DICT) {   // mapping：逐键覆写
     IterGuard ig(vm, b);
     PinGuard pv(vm, VAL_NONE);
@@ -569,6 +574,26 @@ Value pyl_arith_inplace(VM& vm, Op op, Value a, Value b) {
         if (o->tt == T_SET && !((Set*)o)->frozen) { inplace_set_binop(vm, (Set*)o, b, 2); return a; }
         break;
       default: break;
+    }
+    if (o->tt == T_INSTANCE) {
+      // 内建载荷（list / dict / set / tuple 子类，typing 轮阶段 4）：类 MRO 上没有脚本定义的 __iXxx__
+      // 时，原位运算施于载荷——可变种仍是实例本身（CPython：list.__iadd__ / dict.__ior__ /
+      // set.__ior__ 返回 self）；tuple 不可变，结果是新的裸元组（重绑）。对侧同种载荷实例一并
+      // 换成载荷。实例经调用方的操作数槽保活，载荷只作为值传下去
+      Instance* in = (Instance*)o;
+      if (in->payload != VAL_UNDEF) {
+        const char* nm0 = iop_name(op);
+        Value f0 = nm0 ? type_find_attr(vm, in->type, pyl_str_c(vm, nm0)) : VAL_UNDEF;
+        if (!(v_is_ptr(f0) && v_ptr(f0)->tt == T_FUNCTION)) {
+          Value bp = b;
+          if (v_is_ptr(b) && v_ptr(b)->tt == T_INSTANCE) {
+            Instance* ib = (Instance*)v_ptr(b);
+            if (ib->payload != VAL_UNDEF && ib->type->payload_kind == in->type->payload_kind) bp = ib->payload;
+          }
+          Value r = pyl_arith_inplace(vm, op, in->payload, bp);
+          return r == in->payload ? a : r;
+        }
+      }
     }
     if (o->tt == T_INSTANCE) {          // __iXxx__ 优先（CPython 语义：返回值即新绑定）
       const char* nm = iop_name(op);
@@ -1661,6 +1686,7 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
       if (nargs == 1) {
         // mappingproxy（类 __dict__ 视图）：按底层字典拷贝（CPython dict(mp) 同）；视图由实参槽保活
         if (v_is_ptr(a0) && v_ptr(a0)->tt == T_MAPPINGPROXY) a0 = v_ptrv(((MappingProxy*)v_ptr(a0))->d);
+        a0 = pyl_payload(vm, a0, PK_DICT);  // dict 子类实例：按载荷（实例留在实参槽上保活）
         if (v_is_ptr(a0) && v_ptr(a0)->tt == T_DICT) {
           Dict* src = (Dict*)v_ptr(a0);
           PinGuard ps(vm, a0);  // 键可能是实例：dict_set 跑 __hash__ / __eq__，期间源字典须保活
@@ -2569,6 +2595,10 @@ enter_loop:;
                 stack_raise_top(vm.co, fi + nargs + 3, fi + nargs + 2);  // P0：+3 暂存槽清残留（实参区已含 self）
               memmove(vm.co->stack + fi + 2, vm.co->stack + fi + 1, nargs * sizeof(Value));
               vm.co->stack[fi + 1] = b->self;
+              // 被调槽换成被调的原生函数（与上面脚本函数分支同序）：调用约定——原生件经
+              // stack[args_base - 1] 取回自身（插件蹦床、内建继承的槽位转发器 / 方法蹦床依赖它）。
+              // 此前这里留着 Bound 对象，是唯一不守约的调用点
+              vm.co->stack[fi] = b->func;
               Value r = ((Native*)f2)->fn(vm, fi + 1, (int)nargs + 1, nullptr);
               vm.co->stack[fi] = r;
               gc_check_tail(vm);

@@ -1,0 +1,41 @@
+{'a': 1, 'b': 2} 1 2 True ['a', 'b'] ['a', 'b'] 9
+{'b': 2, 'c': 3} True True D 1
+5 True True
+{'b': 2, 'c': 3, 'f': 6} {'g': 7, 'b': 2, 'c': 3}
+{'b': 2, 'c': 3} {'b': 2, 'c': 3} {'b': 2, 'c': 3}
+ior {'x': 0, 'b': 2, 'c': 3}
+update {'b': 2, 'c': 3}
+[1, 2, 3, 4] 2 [2, 3, 4] 4 True [1, 2, 3, 4] 1 2
+True True [1, 2, 3, 4, 9] [1, 2, 3, 4, 1, 2, 3, 4] True
+None None [4, 3] 0 [4, 3]
+(1, 2) 1 2 True (1, 2, 3) (1, 2, 1, 2) True True
+True True True 1-2 key
+S [1, 2, 3, 9] 4 True [1, 2, 3, 9] [1, 2, 9] [2, 3, 9] [1, 3, 9] True
+True True True True
+hash unhashable type: 'S'
+hash unhashable type: 'L'
+hash unhashable type: 'D'
+{} {'a': 1} {'x': 1} {'x': 2} {}
+ov 42 False None False
+conflict ['dict', 'list'] -> multiple bases have instance lay-out conflict
+conflict ['dict', 'str'] -> multiple bases have instance lay-out conflict
+conflict ['dict', 'frozenset'] -> multiple bases have instance lay-out conflict
+['D', 'dict', 'object'] dict dict
+new () ['a']
+{'a': 1}
+{'a': 1} [1, 2] [1]
+{'a': 1} {'a': 1} {'a': 1}
+args -> TypeError: dict expected at most 1 argument, got 2
+targs -> TypeError: tuple expected at most 1 argument, got 2
+objnew -> TypeError: object.__new__(D2) is not safe, use D2.__new__()
+wrong -> TypeError: descriptor 'append' for 'list' objects doesn't apply to a 'D' object
+wrong2 -> TypeError: descriptor '__getitem__' for 'dict' objects doesn't apply to a 'L' object
+[5] True L
+dict_keys ['a'] True True
+4 2 {'a': 0, 'b': 0} {'a': None, 'b': None} ('a', 'b')
+1 1
+{'a': 1, 'b': 2} ['a', 'b'] ['b', 'a']
+map 1
+noseq
+tseq 2
+a None
