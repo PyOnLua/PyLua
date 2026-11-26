@@ -406,7 +406,18 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
   std::error_code ec;
   fs::path dir = fs::path(base) / sub;
   fs::path dest = dir / base_name;
-  if (fs::exists(dest, ec) && zip_cached_file_ok(dest, len, content_crc)) {
+#ifndef _WIN32
+  auto cache_dir_safe = [&](const fs::path& d) -> bool {
+    std::string dp = d.string();
+    struct stat sb;
+    return lstat(dp.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode) && sb.st_uid == geteuid();
+  };
+#endif
+  if (fs::exists(dest, ec) &&
+#ifndef _WIN32
+      cache_dir_safe(dir) &&
+#endif
+      zip_cached_file_ok(dest, len, content_crc)) {
     free(data);
     data = nullptr;  // R12：规范 §8 释放后置空
   } else {
@@ -416,19 +427,17 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
       pyl_error(vm, EXC_IMPORT, "zip: cannot create cache dir '%s'", dir.string().c_str());
     }
 #ifndef _WIN32
-    // 多用户主机：目录名可预测，他人预建的目录不往里写（写进去的文件事后可被换掉）
+    // 多用户主机：目录名可预测，他人预建或符号链接目录不往里写（写进去的文件事后可被换掉）
     {
-      std::string dp = dir.string();
-      struct stat sb;
-      if (stat(dp.c_str(), &sb) != 0 || !S_ISDIR(sb.st_mode) || sb.st_uid != geteuid()) {
+      if (!cache_dir_safe(dir)) {
         free(data);
-        pyl_error(vm, EXC_IMPORT, "zip: unsafe cache dir '%s'", dp.c_str());
+        pyl_error(vm, EXC_IMPORT, "zip: unsafe cache dir '%s'", dir.string().c_str());
       }
       std::error_code pec;
       fs::permissions(dir, fs::perms::owner_all, pec);
       if (pec) {
         free(data);
-        pyl_error(vm, EXC_IMPORT, "zip: cannot protect cache dir '%s'", dp.c_str());
+        pyl_error(vm, EXC_IMPORT, "zip: cannot protect cache dir '%s'", dir.string().c_str());
       }
     }
 #endif
@@ -446,12 +455,15 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
         pyl_error(vm, EXC_IMPORT, "zip: cannot write '%s'", tp.c_str());
       }
       size_t wr = fwrite(data, 1, len, f);
-      fclose(f);
+      int c_rc = fclose(f);
       f = nullptr;  // R12：规范 §8 释放后置空
       free(data);
       data = nullptr;  // R12：规范 §8 释放后置空
-      if (wr != (size_t)len)
+      if (wr != (size_t)len || c_rc != 0) {
+        std::error_code rec;
+        fs::remove(tmpf, rec);
         pyl_error(vm, EXC_IMPORT, "zip: short write '%s'", tp.c_str());
+      }
     }
     fs::rename(tmpf, dest, ec);
     if (ec) {

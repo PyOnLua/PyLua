@@ -881,29 +881,35 @@ static Bytes* iconv_encode(VM& vm, Str* s, const char* enc, Str* encName, ErrMod
     char* outp = out;
     size_t outleft = sizeof out;
     size_t r = iconv(cd, &in, &inleft, &outp, &outleft);
+    int saved_errno = errno;  // 先保存 errno 再写 sb（sb.put 扩容可能覆写 errno，High-12）
     sb.put(vm, out, sizeof out - outleft);
     if (r != (size_t)-1) continue;
-    if (errno == EILSEQ) {
+    if (saved_errno == EILSEQ) {
       if (em == ERR_STRICT) { iconv_close(cd); sb.free_buf(vm); codec_err(vm, EXC_UNICODE_ENC, encName, "encode character", consumed); }
-      // 跳过整个 UTF-8 字符（源是合法 UTF-8，iconv 报错时 *in 停在该字符首字节）：
-      // ignore 无输出 / replace 输出一个 '?'（2026-11-26 实测：原先只跳 1 字节，一个三字节
-      // 的汉字被当成三个非法序列、替换成三个 '?'，与 CPython 不符）
       size_t skip = 1;
       unsigned char lead = (unsigned char)*in;
       if (lead >= 0xC0 && lead < 0xE0) skip = 2;
       else if (lead >= 0xE0 && lead < 0xF0) skip = 3;
       else if (lead >= 0xF0 && lead < 0xF8) skip = 4;
       if (skip > inleft) skip = inleft;
-      if (em == ERR_REPLACE) sb.putc1(vm, '?');
+      if (em == ERR_REPLACE) {
+        char* ro = out;
+        size_t rl = sizeof out;
+        if (iconv(cd, nullptr, nullptr, &ro, &rl) != (size_t)-1)
+          sb.put(vm, out, sizeof out - rl);
+        sb.putc1(vm, '?');
+      }
       in += skip;
       inleft -= skip;
       consumed += (uint32_t)skip;
       continue;
     }
-    // E2BIG = 64 字节缓冲写满：每轮重置 outp/outleft，换一块接着转（2026-11-26，审核报告
-    // 致命 12：原先在此 break，输出超过 64 字节的剩余输入被静默丢弃）；连一个字符都没放下才停
-    if (errno == E2BIG && outleft != sizeof out) continue;
+    if (saved_errno == E2BIG && outleft != sizeof out) continue;
     break;  // EINVAL = 截断，交由结尾
+  }
+  if (inleft > 0) {
+    if (em == ERR_STRICT) { iconv_close(cd); sb.free_buf(vm); codec_err(vm, EXC_UNICODE_ENC, encName, "incomplete sequence", consumed); }
+    if (em == ERR_REPLACE) sb.putc1(vm, '?');
   }
   {  // 冲刷状态转换器（shift 序列）
     char* outp = out;
@@ -935,9 +941,10 @@ static Str* iconv_decode(VM& vm, const uint8_t* p, uint32_t n, const char* enc, 
     char* outp = out;
     size_t outleft = sizeof out;
     size_t r = iconv(cd, &in, &inleft, &outp, &outleft);
+    int saved_errno = errno;  // 先保存 errno 再写 sb（High-12）
     sb.put(vm, out, sizeof out - outleft);
     if (r != (size_t)-1) continue;
-    if (errno == EILSEQ) {
+    if (saved_errno == EILSEQ) {
       if (em == ERR_STRICT) { iconv_close(cd); sb.free_buf(vm); codec_err(vm, EXC_UNICODE_DEC, encName, "decode byte", consumed); }
       if (em == ERR_REPLACE) utf8_put(sb, vm, 0xFFFD);
       in++;
@@ -946,7 +953,7 @@ static Str* iconv_decode(VM& vm, const uint8_t* p, uint32_t n, const char* enc, 
       continue;
     }
     // E2BIG = 缓冲写满，换一块接着转（同 iconv_encode；原先 break 后下方把剩余输入当成截断报错）
-    if (errno == E2BIG && outleft != sizeof out) continue;
+    if (saved_errno == E2BIG && outleft != sizeof out) continue;
     break;  // EINVAL 截断：strict 在此按对齐 CPython 抛错
   }
   if (inleft > 0 && em == ERR_STRICT) {  // 剩余截断序列
