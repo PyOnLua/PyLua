@@ -229,7 +229,8 @@ static void thread_body(std::string mod, std::string qual, std::string args_ser,
       ti->done = true;
       if (ti->wait_wake) wakes.push_back(ti->wait_wake);
       ti->wait_wake = nullptr;
-      // 写端生命周期解绑：曾绑定且归零 → 排空存量后读者得 EOF；唤醒挂起的 arecv
+      // 写端生命周期解绑：曾绑定且归零 → 排空存量后读者得 EOF；唤醒挂起的 arecv；
+      // 同步归还 n_spawn 为在途 cid 预留的 c->refs（High-13：防父线程 GC 先释放 ChanImpl）
       for (int cid : cids) {
         if (ChanImpl* c = chan_find(cid)) {
           if (c->writers > 0) c->writers--;
@@ -237,6 +238,10 @@ static void thread_body(std::string mod, std::string qual, std::string args_ser,
             wakes.push_back(c->wait_wake);
           if (c->writers == 0 && c->ever_bound && c->q.empty())
             c->wait_wake = nullptr;
+          if (--c->refs <= 0) {
+            g_chans.erase(cid);
+            delete c;
+          }
         }
       }
       if (ti->started && --ti->refs <= 0) {
@@ -417,6 +422,9 @@ static Value n_spawn(VM& vm, uint32_t ab, int nargs, Dict*) {
   }
   bool daemon = TARG(4) == VAL_TRUE;
   const char* sd = vm.script_dir ? vm.script_dir : "";
+  // 前置分配 ThreadH（High-13）：避免启线程后再分配 OOM 导致 ThreadImpl 永久泄漏
+  ThreadH* th = (ThreadH*)gc_alloc(vm, T_THREAD, sizeof(ThreadH));
+  th->tid = 0;
   ThreadImpl* ti = nullptr;  // R12：规范 §8 创建即 nullptr
   int tid;
   { std::lock_guard<std::mutex> g(g_m);
@@ -424,25 +432,19 @@ static Value n_spawn(VM& vm, uint32_t ab, int nargs, Dict*) {
     ti = new ThreadImpl();
     ti->daemon = daemon;
     g_threads[tid] = ti;
-    // 写端生命周期绑定：线程结束解绑；归零后读者排空得 EOF（防写端死亡挂死）
+    // 写端生命周期绑定 + 在途 cid 引用预留（High-13：防父线程 GC 先释放 ChanImpl）
     for (int cid : cids)
-      if (ChanImpl* c = chan_find(cid)) { c->writers++; c->ever_bound = true; }
-    // 线程在锁内构造、started 同段置位（2026-11-26，审核报告高危 14 (a)）：原先锁外写
-    // ti->th——pyl_threads_shutdown 在锁外读 th（joinable / detach）、子线程完成路径在锁内
-    // 读 th，都与这次赋值构成数据竞争。子线程的完成路径要先拿 g_m，它看到的 started 恒为 true
+      if (ChanImpl* c = chan_find(cid)) { c->refs++; c->writers++; c->ever_bound = true; }
     ti->th = std::thread(thread_body, std::string(mod->data, mod->len),
                          std::string(qual->data, qual->len),
                          std::string(args_ser->data, args_ser->len),
                          std::move(cids), std::string(sd), ti);
     ti->started = true;
-    // 引用计数 = 2：线程自持 1 + 即将交付的句柄 1。句柄的引用在锁内预留——解锁之后子线程
-    // 可能立刻跑完，完成路径 --refs 只会降到 1，实体留到句柄构造（原先：完成路径先把实体
-    // 释放，随后 mk_thread_handle 查不到 → 误报 "spawn failed"）
+    // 引用计数 = 2：线程自持 1 + 交付给 th 的句柄 1
     ti->refs = 2;
   }
-  Value h = mk_thread_handle(vm, tid, true);
-  if (h == VAL_NONE) pyl_error(vm, EXC_RUNTIME, "spawn failed");
-  return h;
+  th->tid = tid;
+  return v_ptrv(th);
 }
 
 // join(t, timeout_ms) → 是否已结束（阻塞等待）
