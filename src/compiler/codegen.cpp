@@ -383,14 +383,16 @@ struct Codegen {
     for (uint32_t i = 0; i < fs->upvals.size(); i++)
       if (fs->upvals[i].name == name) return (int)i;
     FnState* p = fs->prev;
-    if (!p || p->is_class_body) return -1;
-    LocalVar* lv = p->find_local(name);
-    if (lv) {
-      lv->captured = true;
-      fs->upvals.push_back({name, 1, lv->reg});
-      return (int)fs->upvals.size() - 1;
+    if (!p) return -1;
+    if (!p->is_class_body) {
+      LocalVar* lv = p->find_local(name);
+      if (lv) {
+        lv->captured = true;
+        fs->upvals.push_back({name, 1, lv->reg});
+        return (int)fs->upvals.size() - 1;
+      }
     }
-    int ui = capture_upval(p, name);  // 父级以捕获者身份暴露 name
+    int ui = capture_upval(p, name);  // 父级（含类体透传）以捕获者身份暴露 name
     if (ui < 0) return -1;
     fs->upvals.push_back({name, 0, (uint8_t)(ui + 1)});
     return (int)fs->upvals.size() - 1;
@@ -2110,6 +2112,7 @@ struct Codegen {
           fs->emit(mk_iABC(OP_CALL, f, 1, 0));
           int ad = fs->reg();
           f = gen_await_to(fs, ad, f);
+          uint32_t end = fs->here();  // TryBlock 仅覆盖 await it.__anext__()，不覆盖循环体（High-7）
           fs->emit(mk_iABC(OP_MOVE, val, f, 0));
           store_target(fs, n->a, val);
           if (err.msg.size()) return;
@@ -2121,7 +2124,6 @@ struct Codegen {
             fs->nregs = adep + 1;
           }
           fs->emit(mk_iJ(OP_JMP, (int32_t)(head - fs->here() - 1)));
-          uint32_t end = fs->here();
           uint32_t jexit = fs->emit(mk_iJ(OP_JMP, 0));  // 占位（正常路径恒走异常出口）
           uint32_t handler = fs->here();
           {
