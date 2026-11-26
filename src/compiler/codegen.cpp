@@ -1254,15 +1254,18 @@ struct Codegen {
     p->nprotos = (uint16_t)fs->protos.size();
     memcpy(p->protos, fs->protos.data(), fs->protos.size() * sizeof(Proto*));
     if (fs->upvals.size() + 1 > 255) { *fs->err = {fs->cur_line, "too many upvalues"}; return nullptr; }  // A8：防 uint8 截断
+    // 先拿到 "<env>" 串再分配并填充 upvals，全部字段填齐后再写 p->nupvals：
+    // intern_c 触发 gc_alloc 可能 OOM longjmp，若先写 nupvals 会留半建 Proto 的垃圾 Str*（第二轮审核 Reg-3）
+    Str* env_name = fs->intern_c("<env>");
     p->upvals = (UpvalDesc*)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->upvals.size() + 1) * sizeof(UpvalDesc));
     if (!p->upvals) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }
-    p->nupvals = (uint8_t)(fs->upvals.size() + 1);  // env 0 号
-    p->upvals[0] = {fs->intern_c("<env>"), 0, 0};
+    p->upvals[0] = {env_name, 0, 0};
     for (size_t i = 0; i < fs->upvals.size(); i++) {
       p->upvals[i + 1].name = fs->upvals[i].name;
       p->upvals[i + 1].instack = fs->upvals[i].instack;
       p->upvals[i + 1].idx = fs->upvals[i].idx;
     }
+    p->nupvals = (uint8_t)(fs->upvals.size() + 1);  // env 0 号（全部填充完再写计数）
     p->param_names = (Str**)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (param_names.size() + 1) * sizeof(Str*));
     if (!p->param_names) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }
     p->nparam_names = (uint8_t)param_names.size();
