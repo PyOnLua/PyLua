@@ -612,6 +612,8 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 
   ffi_type* at[65];
   void* av[65];
+  int64_t ks[64];
+  pyl_value argvs[64];
   unsigned char scratch[64][16];        // 每参编组暂存（16B 足容纳最大标量）
   unsigned char* cp_copies[64];         // char_p 实参的 C 拷贝（调用后释放）
   int ncp = 0;
@@ -622,9 +624,8 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 #define CT_CALL_ARG_FAIL(...) do { for (int j = 0; j < ncp; j++) free(cp_copies[j]); \
                                    ct_raise_arg(api, vm, __VA_ARGS__); } while (0)
 
-  // 两趟编组：第一趟只做标量实参（转换助手 ct_arg_float / ct_store_int 自己会抛错——此时还没有
-  // 任何拷贝可漏），第二趟做结构体 / 指针 / 宽字符串实参（会分配拷贝；报错点都带清理）
-  for (int pass = 0; pass < 2; pass++)
+  // 先一次性快照 argtypes / args 并解析 ffi_type（第二轮审核 Reg-5）：
+  // 原两趟各自再调 getitem，自定义 at_list 两趟返回不同类型可同时跳过两趟，留未初始化 av[i] 进 ffi_call
   for (uint32_t i = 0; i < n; i++) {
     int err = 0;
     pyl_value tv = api->getitem(vm, at_list, api->new_int(vm, (int64_t)i), &err);
@@ -634,9 +635,19 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     if (!ok) CT_CALL_FAIL("call_function: bad argtype at %u", i);
     ffi_type* ft = ct_spec_ffi(k);
     if (!ft) CT_CALL_FAIL("call_function: bad argtype kind %lld", (long long)k);
+    ks[i] = k;
     at[i] = ft;
-    pyl_value a = api->getitem(vm, args_list, api->new_int(vm, (int64_t)i), &err);
+    av[i] = NULL;
+    argvs[i] = api->getitem(vm, args_list, api->new_int(vm, (int64_t)i), &err);
     if (err) CT_CALL_FAIL("call_function: args read failed");
+  }
+
+  // 两趟编组：第一趟只做标量实参（转换助手 ct_arg_float / ct_store_int 自己会抛错——此时还没有
+  // 任何拷贝可漏），第二趟做结构体 / 指针 / 宽字符串实参（会分配拷贝；报错点都带清理）
+  for (int pass = 0; pass < 2; pass++)
+  for (uint32_t i = 0; i < n; i++) {
+    int64_t k = ks[i];
+    pyl_value a = argvs[i];
     int scalar = (k < CT_TYPE_ADDR_MIN) && k != K_WCP && k != K_CP && k != K_PTR;
     if (pass == (scalar ? 1 : 0)) continue;  // 不属于本趟
 
