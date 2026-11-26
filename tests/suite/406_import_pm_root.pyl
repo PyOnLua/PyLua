@@ -1,0 +1,34 @@
+# Reg-4: submodule import removes parent package from sys.modules, runs gc.collect(), then raises
+import gc, os, sys
+
+BASE = 'build/_406_pm'
+if not os.path.exists(BASE):
+    os.mkdir(BASE)
+PKG = BASE + os.sep + 'pkg406'
+if not os.path.exists(PKG):
+    os.mkdir(PKG)
+def put(name, text):
+    f = open(name, 'w')
+    f.write(text)
+    f.close()
+put(PKG + os.sep + '__init__.py', 'V = 42\n')
+put(PKG + os.sep + 'sub.py',
+    "import gc, sys\n"
+    "del sys.modules['pkg406']\n"
+    "gc.collect()\n"
+    "for i in range(500): str(i) + 'x'\n"
+    "gc.collect()\n"
+    "raise ValueError('sub fail')\n")
+
+sys.path.insert(0, BASE)
+def run_once():
+    import pkg406
+    # Ensure pkg406 is only referenced by sys.modules inside this call
+    pkg406 = None
+    try:
+        import pkg406.sub
+    except ValueError as e:
+        print("caught", str(e))
+
+run_once()
+print("done", 'pkg406.sub' in sys.modules)

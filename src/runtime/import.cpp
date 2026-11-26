@@ -308,6 +308,7 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
       pseg = pyl_str_c(vm, full.substr(dot + 1).c_str());
       scope.keep(v_ptrv(pseg));
       pm = ensure_package(vm, parent.c_str());
+      scope.keep(v_ptrv(pm));  // 跨模块体执行（可 del sys.modules[parent] + gc.collect()）保活，落点摘属性不悬垂
       pyl_setattr(vm, v_ptrv(pm), pseg, v_ptrv(m));
     }
   }
