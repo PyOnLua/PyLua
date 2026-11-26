@@ -269,6 +269,33 @@ Str* format_value(VM& vm, Value v, Str* spec) {
 }
 
 // ---------------- "fmt % ..."（printf 风格）----------------
+// 整数转换的输出（printf 语义）：符号 + 精度补零 + 数字，再按宽度与 -/0/+/空格 旗标填充。负数
+// 输出"-"加绝对值——CPython 同；此前把负数交给 C 的 %llx/%llo，得到补码（'%x' % -26 →
+// ffffffffffffffe6）。左对齐优先于 0 填充；0 旗标不受精度影响（CPython 同——'%08.3d' % 42 是
+// 00000042；C 的 printf 在给了精度时忽略 0 旗标，这里不跟 C）
+// notneedpin
+static void pct_put_int(VM& vm, StrBuf& sb, const char* digits, uint32_t ndig, bool neg, bool left, bool plus,
+                        bool space, bool zero, int64_t width, int64_t prec, bool upper) {
+  char sign = neg ? '-' : plus ? '+' : space ? ' ' : 0;
+  int64_t zeros = prec > (int64_t)ndig ? prec - (int64_t)ndig : 0;
+  if (zero && !left) {
+    int64_t zw = width - (sign ? 1 : 0) - (int64_t)ndig;
+    if (zw > zeros) zeros = zw;
+  }
+  int64_t body = (sign ? 1 : 0) + zeros + (int64_t)ndig;
+  int64_t pad = width > body ? width - body : 0;
+  if (!left)
+    for (int64_t q = 0; q < pad; q++) sb.putc1(vm, ' ');
+  if (sign) sb.putc1(vm, sign);
+  for (int64_t q = 0; q < zeros; q++) sb.putc1(vm, '0');
+  if (upper)
+    for (uint32_t q = 0; q < ndig; q++)
+      sb.putc1(vm, digits[q] >= 'a' && digits[q] <= 'z' ? (char)(digits[q] - 'a' + 'A') : digits[q]);
+  else
+    sb.put(vm, digits, ndig);
+  if (left)
+    for (int64_t q = 0; q < pad; q++) sb.putc1(vm, ' ');
+}
 // 支持 %s %r %d %i %u? no—：%s %r %d %i %f %F %g %G %e %E %x %X %o %c %%，
 // 标志 [-+ 0<space>#]、宽度、.精度；参数为 tuple 时逐项匹配，否则单值
 Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
@@ -387,6 +414,43 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
       else
         av = v_dblv(dec_to_double(vm, (Decimal*)v_ptr(av)));
     }
+    if (type == 'd' || type == 'i' || type == 'u' || type == 'x' || type == 'X' || type == 'o') {
+      // 整数族：符号 + 绝对值手工排版（int64 与 bigint 同一条路）。此前 bigint 分支只补空格，
+      // 不认 -/0/+/空格 旗标与精度，%X 漏填充
+      char dbuf[32];
+      const char* digits = dbuf;  // R12：规范 §8 创建即初始化
+      uint32_t ndig = 0;
+      bool neg = false;
+      if (v_is_bigint(av)) {
+        neg = ((BigInt*)v_ptr(av))->neg;
+        // bi_to_str / bi_to_base_str 的产物是 fresh 无根 Str；到 put 完之间只有 sb 扩容——不是
+        // GC 点，无需 pin（2026-11-25 起的判据）。返回串自带 '-' 前缀，这里跳过它
+        Str* s = (type == 'd' || type == 'i' || type == 'u') ? bi_to_str(vm, (BigInt*)v_ptr(av))
+                                                             : bi_to_base_str(vm, (BigInt*)v_ptr(av), type == 'o' ? 8 : 16);
+        digits = s->data;
+        ndig = s->len;
+        if (ndig && digits[0] == '-') {
+          digits++;
+          ndig--;
+        }
+      } else {
+        int64_t iv;
+        if (!v_as_int64(vm, av, &iv))
+          pyl_error(vm, EXC_TYPE, "%%%c format: an integer is required", type);
+        neg = iv < 0;
+        uint64_t mag = neg ? ~(uint64_t)iv + 1 : (uint64_t)iv;
+        const char* cf = type == 'x' ? "%llx" : type == 'X' ? "%llX" : type == 'o' ? "%llo" : "%llu";
+        int w = snprintf(dbuf, sizeof(dbuf), cf, (unsigned long long)mag);
+        ndig = (uint32_t)(w < 0 ? 0 : w);
+      }
+      pct_put_int(vm, sb, digits, ndig, neg, left, plus, space, zero, width, prec, type == 'X');
+      continue;
+    }
+    double d;
+    // 浮点类格式（%f / %e / %g）取实数：非数值报 TypeError（2026-11-25，审核报告"高危 4"）——
+    // 此前 v_as_double 静默给 0.0，"%f" % "hello" 得 "0.000000"
+    if (!v_as_double_chk(vm, av, &d))
+      pyl_error(vm, EXC_TYPE, "must be real number, not %s", pyl_type_name(vm, av));
     char spec[48];
     char* sp = spec;
     *sp++ = '%';
@@ -396,10 +460,6 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
     if (zero) *sp++ = '0';
     const char* ctype = nullptr;  // R12：规范 §8 创建即 nullptr
     switch (type) {
-      case 'd': case 'i': case 'u': ctype = "lld"; break;
-      case 'x': ctype = "llx"; break;
-      case 'X': ctype = "llX"; break;
-      case 'o': ctype = "llo"; break;
       case 'f': case 'F': ctype = "lf"; break;
       case 'e': ctype = "le"; break;
       case 'E': ctype = "lE"; break;
@@ -412,43 +472,7 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
     for (const char* q = ctype; *q; q++) *sp++ = *q;
     *sp = 0;
     char buf[512];
-    int n;
-    if (type == 'd' || type == 'i' || type == 'u' || type == 'x' || type == 'X' || type == 'o') {
-      if (v_is_bigint(av)) {  // v0.7：大整数 %d/%i/%u（十进制右对齐）与 %x/%X/%o（进制串）
-        Str* s = nullptr;  // R12：规范 §8 创建即 nullptr
-        if (type == 'd' || type == 'i' || type == 'u') {
-          s = bi_to_str(vm, (BigInt*)v_ptr(av));
-          int64_t pad = width - (int64_t)s->len;
-          while (pad-- > 0) sb.putc1(vm, ' ');
-          sb.put(vm, s->data, s->len);
-          continue;
-        }
-        s = bi_to_base_str(vm, (BigInt*)v_ptr(av), type == 'o' ? 8 : 16);
-        if (type == 'X')  // 大写化（就地复制到 sb 时转换）
-          for (uint32_t q = 0; q < s->len; q++) {
-            char c = s->data[q];
-            if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
-            sb.putc1(vm, c);
-          }
-        else {
-          int64_t pad = width - (int64_t)s->len;
-          while (pad-- > 0) sb.putc1(vm, ' ');
-          sb.put(vm, s->data, s->len);
-        }
-        continue;
-      }
-      int64_t iv;
-      if (!v_as_int64(vm, av, &iv))
-        pyl_error(vm, EXC_TYPE, "%%%c format: an integer is required", type);
-      n = snprintf(buf, sizeof(buf), spec, (long long)iv);
-    } else {
-      double d;
-      // 浮点类格式（%f / %e / %g）取实数：非数值报 TypeError（2026-11-25，审核报告"高危 4"）——
-      // 此前 v_as_double 静默给 0.0，"%f" % "hello" 得 "0.000000"
-      if (!v_as_double_chk(vm, av, &d))
-        pyl_error(vm, EXC_TYPE, "must be real number, not %s", pyl_type_name(vm, av));
-      n = snprintf(buf, sizeof(buf), spec, d);
-    }
+    int n = snprintf(buf, sizeof(buf), spec, d);
     if (n < 0) n = 0;
     if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
     sb.put(vm, buf, (uint32_t)n);
