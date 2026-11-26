@@ -100,6 +100,7 @@ struct Reader {
   const uint8_t* p;
   size_t n, pos = 0;
   bool bad = false;
+  size_t rem() const { return pos <= n ? n - pos : 0; }
   uint8_t r8() { return pos < n ? p[pos++] : (bad = true, 0); }
   uint32_t r32() {
     uint32_t v = 0;
@@ -321,12 +322,12 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
   if (r.r8() && r.rstr(&s, &sl)) modname = pyl_str_new(vm, s, sl, true);
   if (r.bad) return nullptr;
   uint32_t ncode = r.r32();
-  if (r.bad || ncode > 16 * 1024 * 1024) return nullptr;
+  if (r.bad || ncode > 16 * 1024 * 1024 || (size_t)ncode * 8 > r.rem()) return nullptr;
   std::vector<uint32_t> code(ncode), lines(ncode);
   for (uint32_t i = 0; i < ncode && !r.bad; i++) code[i] = r.r32();
   for (uint32_t i = 0; i < ncode && !r.bad; i++) lines[i] = r.r32();
   uint32_t nk = r.r32();
-  if (r.bad || nk > 0x1FFFF) return nullptr;
+  if (r.bad || nk > 0x1FFFF || nk > r.rem()) return nullptr;
   struct KEnt { uint8_t tag; uint64_t u; std::string s; std::vector<uint32_t> bi; };
   std::vector<KEnt> ks(nk);
   for (uint32_t i = 0; i < nk && !r.bad; i++) {
@@ -343,7 +344,7 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
     } else if (ks[i].tag == 4) {  // v0.5 大整数：符号 + 肢数 + 肢
       uint8_t neg = r.r8();
       uint32_t nl = r.r32();
-      if (r.bad || nl > 65536) { r.bad = true; break; }
+      if (r.bad || neg > 1 || nl > 65536 || (size_t)nl * 4 > r.rem()) { r.bad = true; break; }
       ks[i].bi.resize(nl);
       ks[i].u = neg;  // 复用 u 存符号
       for (uint32_t q = 0; q < nl && !r.bad; q++) {
@@ -351,11 +352,13 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
         // 肢基是 10^9（bigint.cpp BI_BASE）：越界肢让后续运算回绕出错值（审核报告致命 22）
         if (r.bad || ks[i].bi[q] >= 1000000000u) { r.bad = true; break; }
       }
+      // 剥离高位零肢（Crit-7）：防止畸形 .plc 构造 limbs=[0] 破坏 BigInt 规范不变量
+      while (!ks[i].bi.empty() && ks[i].bi.back() == 0) ks[i].bi.pop_back();
     }
   }
   // 嵌套 Proto（流式顺序：先于 upvals）
   uint32_t nprotos = r.r32();
-  if (r.bad || nprotos > 4096) return nullptr;
+  if (r.bad || nprotos > 4096 || nprotos > r.rem()) return nullptr;
   std::vector<Proto*> children;
   for (uint32_t i = 0; i < nprotos && !r.bad; i++) {
     Proto* c = deser_proto(vm, r, v2body, v4body, v6body, depth + 1);
@@ -364,7 +367,7 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
   }
   // upvalue 描述符（临时）
   uint32_t nup = r.r32();
-  if (r.bad || nup > 255) return nullptr;
+  if (r.bad || nup > 255 || (size_t)nup * 3 > r.rem()) return nullptr;
   struct UEnt { Str* name; uint8_t instack, idx; };
   std::vector<UEnt> us(nup);
   for (uint32_t i = 0; i < nup && !r.bad; i++) {
@@ -379,7 +382,7 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
   }
   // 参数名（临时）
   uint32_t npn = r.r32();
-  if (r.bad || npn > 255) return nullptr;
+  if (r.bad || npn > 255 || npn > r.rem()) return nullptr;
   std::vector<Str*> pns(npn, nullptr);
   for (uint32_t i = 0; i < npn && !r.bad; i++) {
     if (r.r8()) {
@@ -389,7 +392,7 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
   }
   // 异常表（临时）
   uint32_t ntry = r.r32();
-  if (r.bad || ntry > 4096) return nullptr;
+  if (r.bad || ntry > 4096 || (size_t)ntry * 13 > r.rem()) return nullptr;
   std::vector<TryBlock> tbs(ntry);
   for (uint32_t i = 0; i < ntry && !r.bad; i++) {
     tbs[i].start = r.r32();
@@ -407,7 +410,7 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
   std::vector<Str*> kwos;
   if (v2body && !r.bad) {  // v2+ 追加段：仅关键字形参名
     nkwo = r.r32();
-    if (r.bad || nkwo > 250) return nullptr;
+    if (r.bad || nkwo > 250 || nkwo > r.rem()) return nullptr;
     kwos.resize(nkwo, nullptr);
     for (uint32_t i = 0; i < nkwo && !r.bad; i++) {
       if (r.r8()) {
@@ -428,19 +431,27 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
   }
   if (r.bad) return nullptr;
   // 结构校验（CRC 只保证完整、不保证合法；畸形 .plc 会让 VM 跳飞）
-  // 帧大小下限与编译器的保证对齐（2026-11-26，报告外）：finish_proto 给的是
-  // max(寄存器峰值, 形参数+附加槽+2)，而寄存器峰值恰为"形参数+附加槽+1"时 maxstack 就是它——
-  // `def f(a, b, c): return a` 的 maxstack=4。原先这里要求 +2，这类模块的 .plc 一律被拒收
-  //（import 侧静默回退源码重编；急载名单模块只有 .plc 时直接装载失败）。bind_args 只用到
-  // 形参数+附加槽 个寄存器，+1 已留出余量
   if (numparams > 250 || maxstack > 250 ||
       (uint32_t)numparams + is_vararg + has_kwargs + nkwo + 1 > maxstack)
     return nullptr;
-  // 2026-11-26，审核报告致命 22——仍是结构范围校验，不逐指令校验 op / 寄存器 / 跳转
-  //（已记档的裁定不变）：
-  //  ncode == 0：函数体空。pc 落在多分配的那一格哨兵上，执行的是未初始化内存
-  //  nup == 0：0 号 upvalue 恒为 <env>（VM 取全局无条件读 upvals[0]），编译器恒写 ≥ 1
+  // 2026-11-26，审核报告致命 22 + 第二轮审核 Crit-7：
+  //  ncode == 0 / nup == 0 / 根 nup != 1 / 空形参名 / 子 Proto upval 越界 / 字节码寄存器越界
   if (ncode == 0 || nup == 0) return nullptr;
+  if (depth == 0 && nup != 1) return nullptr;
+  if (pyl_code_reg_bound(code.data(), ncode) > maxstack) return nullptr;
+  for (uint32_t i = 0; i < npn; i++)
+    if (!pns[i]) return nullptr;
+  for (uint32_t i = 0; i < nkwo; i++)
+    if (!kwos[i]) return nullptr;
+  for (Proto* c : children) {
+    for (uint32_t u = 0; u < c->nupvals; u++) {
+      if (c->upvals[u].instack) {
+        if (c->upvals[u].idx >= maxstack) return nullptr;
+      } else {
+        if (c->upvals[u].idx >= nup) return nullptr;
+      }
+    }
+  }
   for (uint32_t i = 0; i < ntry; i++) {
     // handler == ncode 亦越界（pc 越过末指令执行）——>= 收口
     if (tbs[i].start > tbs[i].end || tbs[i].end > ncode || tbs[i].handler >= ncode)
@@ -466,12 +477,16 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
     else if (ks[i].tag == 6)  // v0.10 bytes 常量
       p->k[i] = v_ptrv(pyl_new_bytes(vm, ks[i].s.data(), (uint32_t)ks[i].s.size()));
     else if (ks[i].tag == 5) p->k[i] = pyl_int(vm, (int64_t)ks[i].u);  // v0.5 全域 i64
-    else if (ks[i].tag == 4) {  // v0.5 大整数
-      BigInt* b = (BigInt*)gc_alloc(vm, T_BIGINT, sizeof(BigInt) + ks[i].bi.size() * sizeof(uint32_t));
-      b->neg = (uint8_t)ks[i].u;
-      b->len = (uint32_t)ks[i].bi.size();
-      for (uint32_t q = 0; q < b->len; q++) b->limbs[q] = ks[i].bi[q];
-      p->k[i] = v_ptrv(b);  // 常量已是 canonical（写侧保证）
+    else if (ks[i].tag == 4) {  // v0.5 大整数（经 bi_canonical 归一化，确保满足 BigInt 域不变量）
+      if (ks[i].bi.empty()) {
+        p->k[i] = v_int48(0);
+      } else {
+        BigInt* b = (BigInt*)gc_alloc(vm, T_BIGINT, sizeof(BigInt) + ks[i].bi.size() * sizeof(uint32_t));
+        b->neg = (uint8_t)ks[i].u;
+        b->len = (uint32_t)ks[i].bi.size();
+        for (uint32_t q = 0; q < b->len; q++) b->limbs[q] = ks[i].bi[q];
+        p->k[i] = bi_canonical(vm, b);
+      }
     }
     else p->k[i] = VAL_NONE;
   }
