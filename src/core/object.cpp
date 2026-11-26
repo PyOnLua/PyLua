@@ -1436,41 +1436,49 @@ int pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw) {
 
 // super 代理属性查找：沿 obj 实际类型 MRO 中 cls 之后的区间
 static Value super_getattr(VM& vm, Super* sp, Str* name) {
-  // obj 是实例 → 沿其类型的 MRO；obj 是类 → 沿这个类自己的 MRO（super(Cls, SomeClass)，以及首参
-  // 是 cls 的方法里的零参 super()——__new__/classmethod/元类方法。CPython 同型：把类当作"实例"看
-  // 的属性，查的是类自身的 MRO 而非其元类的 MRO）
+  // 沿 obj 的类型的 MRO，从 sp->cls（起点类：定义当前方法的类，或两参形式的第一个实参）之后查找
+  //（CPython 同型：super() = <super: StartClass, obj>）：
+  //   · obj 是实例 → 沿其类的 MRO（self 上的 super()）
+  //   · obj 是类 → 沿这个类自己的 MRO。零参 super() 里 obj 是"持有当前方法的类的实例"：
+  //       __new__(cls) / classmethod(cls)：obj = 首参 cls（定义在 cls 或其基类里）
+  //       元类方法（如 M.__call__(cls)、M.__new__(mcls)）：obj = 元类 M 本身（n_super 负责），
+  //       沿 M 的 MRO（M, type, object）落到 type 的默认实现
+  // 起点类可能不在这条 MRO 里（M.__new__：起点 M、obj = M、沿 M 自己的 MRO——M 在其中；
+  // 两参 super(M, cls) 且 cls 不是 M：不在）——不在则从头找（CPython 的 super 不要求起点在 MRO 中）
   Type* t = nullptr;
   if (v_is_ptr(sp->obj) && v_ptr(sp->obj)->tt == T_INSTANCE) t = ((Instance*)v_ptr(sp->obj))->type;
   else if (v_is_ptr(sp->obj) && v_ptr(sp->obj)->tt == T_TYPE) t = (Type*)v_ptr(sp->obj);
   if (!t)
     pyl_error(vm, EXC_TYPE, "super(cls, obj): obj is not an instance of cls");
   Value out = VAL_UNDEF;
-  for (uint32_t i = 0; i < t->nmro; i++) {  // nokeep: 命中即返回，至多产出一个绑定方法
-    if (t->mro[i] != sp->cls) continue;
-    for (uint32_t j = i + 1; j < t->nmro; j++) {  // nokeep: 命中即返回，至多产出一个绑定方法
-      Dict* d = t->mro[j]->dict;
-      if (!(d && dict_get_str(vm, d, name, &out))) continue;
-      if (v_is_ptr(out) && v_ptr(out)->tt == T_WRAPPER) {
-        Wrapper* w = (Wrapper*)v_ptr(out);
-        if (w->kind == W_STATICMETHOD) return w->a;  // 不绑定（__new__ 等隐式静态方法经 super 取到）
-        if (w->kind == W_CLASSMETHOD) {  // 绑定到类：obj 是实例则取其类型，是类则就是它
-          Value cls_v = v_is_ptr(sp->obj) && v_ptr(sp->obj)->tt == T_INSTANCE
-                            ? v_ptrv(((Instance*)v_ptr(sp->obj))->type) : sp->obj;
-          return bind_method(vm, cls_v, w->a);
-        }
-        Value args[1] = {sp->obj};  // property：以 obj 调 getter
-        return pyl_call(vm, w->a, args, 1);
+  uint32_t from = 0;                        // 起点类在 MRO 里的下标 + 1；不在则 0
+  for (uint32_t i = 0; i < t->nmro; i++)
+    if (t->mro[i] == sp->cls) { from = i + 1; break; }
+  // 取到的方法绑定到谁：常规是 obj；元类方法里的 super().__call__ 绑定到首参 cls（CPython 实测
+  // f.__self__ is cls——它沿元类的 MRO 找到 type.__call__，却以被实例化的类为 self）
+  Value self_v = v_is_ptr(sp->bind) ? sp->bind : sp->obj;
+  for (uint32_t j = from; j < t->nmro; j++) {  // nokeep: 命中即返回，至多产出一个绑定方法
+    Dict* d = t->mro[j]->dict;
+    if (!(d && dict_get_str(vm, d, name, &out))) continue;
+    if (v_is_ptr(out) && v_ptr(out)->tt == T_WRAPPER) {
+      Wrapper* w = (Wrapper*)v_ptr(out);
+      if (w->kind == W_STATICMETHOD) return w->a;  // 不绑定（__new__ 等隐式静态方法经 super 取到）
+      if (w->kind == W_CLASSMETHOD) {  // 绑定到类：obj 是实例则取其类型，是类则就是它
+        Value cls_v = v_is_ptr(self_v) && v_ptr(self_v)->tt == T_INSTANCE
+                          ? v_ptrv(((Instance*)v_ptr(self_v))->type) : self_v;
+        return bind_method(vm, cls_v, w->a);
       }
-      if (v_is_ptr(out) && (v_ptr(out)->tt == T_FUNCTION || v_ptr(out)->tt == T_NATIVE)) {
-        // 绑定 self（脚本/native 方法）或原值
-        Bound* b = (Bound*)gc_alloc(vm, T_BOUND, sizeof(Bound));
-        b->self = sp->obj;
-        b->func = out;
-        return v_ptrv(b);
-      }
-      return out;
+      Value args[1] = {self_v};  // property：以 self 调 getter
+      return pyl_call(vm, w->a, args, 1);
     }
-    break;
+    if (v_is_ptr(out) && (v_ptr(out)->tt == T_FUNCTION || v_ptr(out)->tt == T_NATIVE)) {
+      // 绑定 self（脚本/native 方法）或原值
+      Bound* b = (Bound*)gc_alloc(vm, T_BOUND, sizeof(Bound));
+      b->self = self_v;
+      b->func = out;
+      return v_ptrv(b);
+    }
+    return out;
   }
   // object.__init__ 空实现落点（2026-11-26）：MRO 中 cls 之后无人定义 __init__ 时，
   // super().__init__() 取 builtins 的 __object_init__（rt_register_core 登记的空 native）绑定 self。

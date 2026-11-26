@@ -1208,8 +1208,11 @@ static Value n_type_init(VM& vm, uint32_t, int nargs, Dict*) {
 static Value n_type_call(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (nargs < 1)
     pyl_error(vm, EXC_TYPE, "descriptor '__call__' of 'type' object needs an argument");
-  Value cls = ARG(0);
+  Value cls = ARG(0);  // 经 super() 调用时绑定的 self 就是 cls（CPython: f.__self__ is cls）
   for (int i = 1; i < nargs; i++) vm.co->stack[args_base + i - 1] = ARG(i);
+  // 这一跳是分派的终点：标记"对 cls 的下一次调用不再分派给元类 __call__"，precall 读到即清空。
+  // 设置到读取之间只有 pyl_call_kw 的压栈（"传不钉"契约：不重入、不抛错），标记不会残留
+  vm.meta_call_skip = cls;
   return pyl_call_kw(vm, cls, vm.co->stack + args_base, (uint32_t)(nargs - 1), kw);
 }
 // prop.setter/getter：经 bind_method 绑定（self=property Wrapper，实参=新访问器）
@@ -2098,50 +2101,71 @@ static Value n_zip(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(out);
 }
 
-// super([cls, obj])：两参精确；零参取当前帧首参（self 或 cls），定义类 = 首参所属类（实例的类型、
-// 或类本身）的 MRO 中"持有当前执行函数"的类。首参是类的情形：__new__、classmethod、元类方法里的
-// 零参 super()——此时沿类自己的 MRO 找（CPython 同型：把类当作"实例"看的属性）
+// super([cls, obj])：两参精确；零参取当前帧首参（self 或 cls），起点类 = "持有当前执行函数"的类，
+// 查找范围与起点的关系见 super_getattr（沿 type(obj) 的 MRO、从起点类之后）。
+// 首参是类的两种情形，持有者所在的范围不同：
+//   · __new__(mcls) / classmethod(cls)：方法定义在首参类自己（或其基类）里 → 先在首参类的 MRO 上找
+//   · 元类方法（如 __call__(cls)，cls 是被实例化的类）：方法定义在首参的元类里 → 再到首参的
+//     元类的 MRO 上找（CPython 的起点由编译期编入的 __class__ 决定，这里按持有者反推）
 static Value n_super(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Type* cls = nullptr;
   Value obj = VAL_NONE;
+  Value bind = VAL_UNDEF;      // 经本代理取到的方法绑定到谁；VAL_UNDEF = 绑定到 obj（常规）
   if (nargs >= 2) {
     if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_TYPE))
       pyl_error(vm, EXC_TYPE, "super() argument 1 must be a class");
     cls = (Type*)v_ptr(ARG(0));
     obj = ARG(1);
   } else {
-    // 零参：当前帧首参 self（实例）或 cls（类）；定义类 = 它的 MRO 中"持有当前执行函数"的类
+    // 零参：当前帧首参 self（实例）或 cls（类）；起点类 = 持有当前执行函数的类
     CallInfo* ci = vm.co->ci;
     Value self = ci->base ? ci->base[0] : VAL_NONE;
-    Type* t = nullptr;
+    Type* t = nullptr;          // 第一搜索范围：首参的类型（实例的类型 / 首参类自己）
+    Type* t2 = nullptr;         // 第二搜索范围：首参的元类（仅首参是类时有）
     if (v_is_ptr(self) && v_ptr(self)->tt == T_INSTANCE) t = ((Instance*)v_ptr(self))->type;
-    else if (v_is_ptr(self) && v_ptr(self)->tt == T_TYPE) t = (Type*)v_ptr(self);
-    else
+    else if (v_is_ptr(self) && v_ptr(self)->tt == T_TYPE) {
+      t = (Type*)v_ptr(self);
+      t2 = t->meta ? t->meta : vm.prim_types[PK_TYPE];
+    } else {
       pyl_error(vm, EXC_RUNTIME, "super(): no self in current frame (use super(Cls, obj))");
+    }
     obj = self;
     Value curfn = ci->func ? *ci->func : VAL_NONE;  // 当前执行 Function
     Str* mname = (ci->proto && ci->proto->name) ? ci->proto->name : nullptr;
     cls = t;  // 回退
-    if (mname && v_is_ptr(curfn) && v_ptr(curfn)->tt == T_FUNCTION) {
-      for (uint32_t i = 0; i < t->nmro; i++) {
-        Dict* d = t->mro[i]->dict;
+    // 在 scope 的 MRO 上找"字典里以 mname 存着 curfn"的类。普通方法：字典里就是当前函数本身；
+    // 建类时被自动包装的（__new__ 的 staticmethod、__init_subclass__ 的 classmethod）比较其内函数
+    auto holder = [&](Type* scope) -> Type* {
+      if (!(mname && v_is_ptr(curfn) && v_ptr(curfn)->tt == T_FUNCTION)) return nullptr;
+      for (uint32_t i = 0; i < scope->nmro; i++) {
+        Dict* d = scope->mro[i]->dict;
         Value v;
         if (d && dict_get_str(vm, d, mname, &v)) {
-          // 普通方法：字典里就是当前函数本身；建类时被自动包装的（__new__ 的 staticmethod、
-          // __init_subclass__ 的 classmethod）比较其内函数
           bool same = v == curfn;
           if (!same && v_is_ptr(v) && v_ptr(v)->tt == T_WRAPPER) same = ((Wrapper*)v_ptr(v))->a == curfn;
-          if (same) {
-            cls = t->mro[i];
-            break;
-          }
+          if (same) return scope->mro[i];
         }
       }
+      return nullptr;
+    };
+    Type* h = holder(t);
+    if (h) {
+      cls = h;                 // 定义在首参类（或其基类）里：obj = 首参（__new__(cls) / classmethod）
+    } else if (t2 && (h = holder(t2))) {
+      // 定义在首参的元类 M 里：obj = M 本身——沿 M 自己的 MRO（M, type, object）找到 type 的默认
+      // 实现（CPython: super() = <super: M, <M object>>）。绑定随槽而异（CPython 实测）：
+      //   super().__call__ 的 __self__ 是首参 cls（被实例化的类）→ bind = 首参
+      //   super().__new__ 的 __self__ 是 type（脚本显式传 mcls）→ 保持绑定到 obj = M，
+      //   n_type_new 的绑定形态只看实参个数，ARG(0) 是 M 还是 type 结果相同
+      cls = h;
+      obj = v_ptrv(t2);
+      if (mname && str_eq(mname, pyl_str_c(vm, "__call__"))) bind = self;
     }
   }
-  Super* sp = (Super*)gc_alloc(vm, T_SUPER, sizeof(Super));
+  Super* sp = (Super*)gc_alloc(vm, T_SUPER, sizeof(Super));  // gc_alloc 不清零：字段逐一初始化
   sp->cls = cls;
   sp->obj = obj;
+  sp->bind = bind;
   return v_ptrv(sp);
 }
 
@@ -2696,6 +2720,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->tb.nofail = 1;     // Traceback 缓冲不抛错扩容（2026-11-24：异常展开期不得再抛）
   vm->mem_err = VAL_NONE;  // 预置 MemoryError 单例：prelude 异常类就绪后由 rt_run_prelude 建
   vm->not_impl = VAL_NONE;  // NotImplemented 单例同上（prelude 就绪后由 rt_run_prelude 取回）
+  vm->meta_call_skip = VAL_UNDEF;  // VM 由 calloc 清零，全零不是 VAL_UNDEF——须显式置"无标记"
   vm->oom_size = 0;
   vm->gc.freeze = 0;
   {
