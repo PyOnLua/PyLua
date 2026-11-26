@@ -322,9 +322,30 @@ static Value dunder_arith(VM& vm, Op op, Value a, Value b) {
     Value f = type_find_attr(vm, ((Instance*)v_ptr(b))->type, pyl_str_c(vm, rnames[idx]));
     if (f != VAL_UNDEF) { Value rargs[2] = {b, a}; Value r = pyl_call(vm, f, rargs, 2); if (!v_is_notimpl(vm, r)) return r; }
   }
-  // 类对象操作符（2026-11-23 ctypes 轮）：近似 CPython 元类操作符——`c_int * 5`
-  // 经类自身 attrs 查 __mul__，以 (cls, n) 显式实参调用（type_find_attr 返回未绑定
-  // 原函数；元类语义由类级函数显式收 cls 首参）。反射侧同理 __rXxx__
+  // 类对象操作符，两层（CPython：C | x 调的是 type(C) 上的 __or__——元类优先于一切）：
+  // ① 元类 MRO 上的运算符：元类覆盖了 __or__/__mul__/… 时拦截类对象的运算（以 (cls, x) 调用；
+  //    type_find_attr 返回未绑定的原函数，显式传 cls）。元类就是 type 时跳过——type 自己的
+  //    默认运算符是原生实现，不在这里查（没有元类的类只多一次指针比较）
+  // ② 类自身 attrs 上的运算符（2026-11-23 ctypes 轮）：`c_int * 5` 经类自身 MRO 查 __mul__——
+  //    本 VM 对"元类运算符"的近似写法，ctypes 依赖它，保留为回落。反射侧同理 __rXxx__
+  auto meta_op = [&](Value cls_v, const char* opname, Value* call_args) -> Value {
+    Type* c = (Type*)v_ptr(cls_v);
+    Type* meta = c->meta ? c->meta : vm.prim_types[PK_TYPE];
+    if (meta == vm.prim_types[PK_TYPE]) return VAL_UNDEF;
+    Value f = type_find_attr(vm, meta, pyl_str_c(vm, opname));
+    if (!(v_is_ptr(f) && (v_ptr(f)->tt == T_FUNCTION || v_ptr(f)->tt == T_NATIVE))) return VAL_UNDEF;
+    Value r = pyl_call(vm, f, call_args, 2);
+    return v_is_notimpl(vm, r) ? VAL_UNDEF : r;
+  };
+  if (v_is_ptr(a) && v_ptr(a)->tt == T_TYPE) {
+    Value r = meta_op(a, lnames[idx], args);
+    if (r != VAL_UNDEF) return r;
+  }
+  if (v_is_ptr(b) && v_ptr(b)->tt == T_TYPE) {
+    Value rargs[2] = {b, a};
+    Value r = meta_op(b, rnames[idx], rargs);
+    if (r != VAL_UNDEF) return r;
+  }
   if (v_is_ptr(a) && v_ptr(a)->tt == T_TYPE) {
     Value f = type_find_attr(vm, (Type*)v_ptr(a), pyl_str_c(vm, lnames[idx]));
     if (f != VAL_UNDEF) {

@@ -929,6 +929,10 @@ PrimKind pyl_prim_kind(VM& vm, Value v);
 // 调用元类 = 建类。不依赖 prim_kind：type 在 VM 里仍带内建类型标记，只是脚本可以继承它
 bool type_is_meta(VM& vm, Type* t);
 Value    type_find_attr(VM& vm, Type* t, Str* name);   // mro 顺序类属性查找，未命中 VAL_UNDEF
+// type.__getattribute__ / __setattr__ 对类对象的默认实现（typing 轮 3c-4）——不分派给元类：
+// 供原生 type.__getattribute__/__setattr__（元类方法里 super() 的落点）与属性路径共用
+Value    type_getattr_default(VM& vm, Value cls, Str* name);
+void     type_setattr_default(VM& vm, Value cls, Str* name, Value v);
 int      pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw);  // IC 消费：1=方法 2=值 3=慢路径（自身不重入）
 int      pyl_pcall(VM& vm, Value f, Value* args, uint32_t nargs, Value* out);  // 0 ok / 1 err(out=exc)
 // 原生保护调用（2026-11-25）：pyl_pcall 同款落点下运行 fn(vm, ud)——fn 内抛错（分配

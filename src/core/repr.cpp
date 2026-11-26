@@ -223,10 +223,36 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       return pyl_str_fmt(vm, "<bound method %s>", inner);
     }
     case T_TYPE: {
+      // 元类覆盖了 __repr__：以它为准（CPython：repr(C) 调 type(C).__repr__(C)）。与上 T_INSTANCE
+      // 的差别：那里返回值要跨递归 pyl_strvalue 的重入所以钉住，这里直接用返回的 str、不重入。
+      // 元类是 type 时其 MRO 上的 __repr__ 是原生实现，不算覆盖（一次指针比较 + 一次字典查找）
+      Type* t = (Type*)o;
+      Type* meta = t->meta ? t->meta : vm.prim_types[PK_TYPE];
+      if (meta != vm.prim_types[PK_TYPE]) {
+        Value f = type_find_attr(vm, meta, pyl_str_c(vm, "__repr__"));
+        if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
+          Value r = pyl_call(vm, f, &v, 1);
+          // 返回值须是 str（CPython：__repr__() must return a str, not int）——不走 pyl_strvalue
+          // 的 __str__ 回落（那样 42 会被印成 '42'）。这里不重入（错误分支只查字典、报错），
+          // 所以不需要像上面 T_INSTANCE 那样钉住返回值
+          if (!(v_is_ptr(r) && v_ptr(r)->tt == T_STR)) {
+            Str* mn = meta->name ? meta->name : nullptr;
+            Str* mname = mn ? mn : pyl_str_c(vm, "?");
+            Str* qn = mname;
+            Value qv;
+            if (meta->dict && dict_get_str(vm, meta->dict, pyl_str_c(vm, "__qualname__"), &qv) &&
+                v_is_ptr(qv) && v_ptr(qv)->tt == T_STR)
+              qn = (Str*)v_ptr(qv);
+            else if (meta->qualname) qn = meta->qualname;
+            pyl_error(vm, EXC_TYPE, "%s.__repr__() must return a str, not %s",
+                      qn->data, pyl_type_name(vm, r));
+          }
+          return (Str*)v_ptr(r);
+        }
+      }
       // CPython 同型：静态（内建）类型只印类名 <class 'int'>；脚本类 <class '模块.限定名'>——模块取
       // 类字典当前的 __module__、限定名取槽位（类字典里有同名条目则以其为准），模块为 builtins
       // 或缺失时不带前缀。两项都动态读取：建类后改 __module__/__qualname__ 会改变 repr
-      Type* t = (Type*)o;
       const char* nm = t->name ? t->name->data : "?";
       if (t->prim_kind != 0xFF || t == vm.object_type) return pyl_str_fmt(vm, "<class '%s'>", nm);
       Value mv, qv;
