@@ -2,6 +2,8 @@
 // 安全约定：所有格式化经 fmt_buf() 封装——snprintf 返回值钳制到缓冲区大小，杜绝越界读。
 
 #include "../pyl.h"
+#include <string>
+#include <vector>
 
 namespace pyl {
 
@@ -269,6 +271,11 @@ Str* format_value(VM& vm, Value v, Str* spec) {
 }
 
 // ---------------- "fmt % ..."（printf 风格）----------------
+// % 格式的宽度 / 精度上限（2026-11-26，中低危清单）：宽度与精度各自不得超过 16 Mi 个字符，超限报
+// ValueError。CPython 的宽度上限是 sys.maxsize（"[%2147483648d]" % 1 真的产出 2GB 字符串）；这里
+// 字符串长度是 uint32，不给超大宽度留爆内存的口子
+static const int64_t PCT_FIELD_MAX = 1 << 24;
+
 // 整数转换的输出（printf 语义）：符号 + 精度补零 + 数字，再按宽度与 -/0/+/空格 旗标填充。负数
 // 输出"-"加绝对值——CPython 同；此前把负数交给 C 的 %llx/%llo，得到补码（'%x' % -26 →
 // ffffffffffffffe6）。左对齐优先于 0 填充；0 旗标不受精度影响（CPython 同——'%08.3d' % 42 是
@@ -296,6 +303,7 @@ static void pct_put_int(VM& vm, StrBuf& sb, const char* digits, uint32_t ndig, b
   if (left)
     for (int64_t q = 0; q < pad; q++) sb.putc1(vm, ' ');
 }
+
 // 支持 %s %r %d %i %u? no—：%s %r %d %i %f %F %g %G %e %E %x %X %o %c %%，
 // 标志 [-+ 0<space>#]、宽度、.精度；参数为 tuple 时逐项匹配，否则单值
 Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
@@ -341,17 +349,26 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
       else if (f == '0') zero = true;
       else break;
     }
+    // 宽度 / 精度带上限并饱和解析（2026-11-26，中低危清单）：此前不设上限——宽度原样拼进 snprintf
+    // 的格式串交给 CRT，"[%2000000000d]" 让 CRT 在栈上开 2GB 直接爆栈、"[%2147483648d]" 回绕成
+    // "无宽度"；"[%-2147483648d]" 的负号是左对齐旗标，宽度本身是正的
     int64_t width = 0;
-    while (i < fmt->len && fmt->data[i] >= '0' && fmt->data[i] <= '9')
-      width = width * 10 + (fmt->data[i++] - '0');
+    while (i < fmt->len && fmt->data[i] >= '0' && fmt->data[i] <= '9') {
+      int64_t d = fmt->data[i++] - '0';
+      width = width > (PCT_FIELD_MAX - d) / 10 ? PCT_FIELD_MAX + 1 : width * 10 + d;
+    }
     int64_t prec = -1;
     if (i < fmt->len && fmt->data[i] == '.') {
       i++;
       prec = 0;
-      while (i < fmt->len && fmt->data[i] >= '0' && fmt->data[i] <= '9')
-        prec = prec * 10 + (fmt->data[i++] - '0');
+      while (i < fmt->len && fmt->data[i] >= '0' && fmt->data[i] <= '9') {
+        int64_t d = fmt->data[i++] - '0';
+        prec = prec > (PCT_FIELD_MAX - d) / 10 ? PCT_FIELD_MAX + 1 : prec * 10 + d;
+      }
     }
     if (i >= fmt->len) pyl_error(vm, EXC_VALUE, "incomplete format");
+    if (width > PCT_FIELD_MAX) pyl_error(vm, EXC_VALUE, "width too large (max %lld)", (long long)PCT_FIELD_MAX);
+    if (prec > PCT_FIELD_MAX) pyl_error(vm, EXC_VALUE, "precision too large (max %lld)", (long long)PCT_FIELD_MAX);
     char type = fmt->data[i];
     Value av;
     if (type == 's' || type == 'r') {
@@ -446,6 +463,8 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
       pct_put_int(vm, sb, digits, ndig, neg, left, plus, space, zero, width, prec, type == 'X');
       continue;
     }
+    // 浮点族：交给 CRT，缓冲按需分配（2026-11-26，中低危清单：此前定长 512 字节——"%600.10f" % 1.5
+    // 的数字部分被静默截掉，只剩 511 个空格）
     double d;
     // 浮点类格式（%f / %e / %g）取实数：非数值报 TypeError（2026-11-25，审核报告"高危 4"）——
     // 此前 v_as_double 静默给 0.0，"%f" % "hello" 得 "0.000000"
@@ -471,11 +490,20 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
     if (prec >= 0) sp += snprintf(sp, sizeof(spec) - (size_t)(sp - spec), ".%lld", (long long)prec);
     for (const char* q = ctype; *q; q++) *sp++ = *q;
     *sp = 0;
+    int need = snprintf(nullptr, 0, spec, d);  // 先问长度：放不下 512 字节就走堆
+    if (need < 0) need = 0;
     char buf[512];
-    int n = snprintf(buf, sizeof(buf), spec, d);
-    if (n < 0) n = 0;
-    if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
-    sb.put(vm, buf, (uint32_t)n);
+    std::vector<char> big;
+    char* out = buf;
+    size_t outsz = sizeof(buf);
+    if (need >= (int)sizeof(buf)) {
+      big.resize((size_t)need + 1);
+      out = big.data();
+      outsz = big.size();
+    }
+    int n = snprintf(out, outsz, spec, d);
+    if (n < 0 || n > need) n = need;
+    sb.put(vm, out, (uint32_t)n);
   }
   if (ai < argc)
     pyl_error(vm, EXC_TYPE, "not all arguments converted during string formatting");
