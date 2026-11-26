@@ -1017,6 +1017,10 @@ Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname,
 bool   pyl_check_syntax(VM& vm, const char* src, uint32_t len, const char* chunkname);  // 仅编译探测（错误输出由调用方重定向 errout 静默）
 bool   pyl_repl_is_expr(VM& vm, const char* src, uint32_t len, const char* chunkname);  // REPL：顶层单表达式判定
 void   pyl_dump_proto(Proto* p, FILE* f, int indent);      // 反汇编
+// 字节码寄存器上界（codegen.cpp；Crit-5 / 门禁 R24）：单条指令 / 整段代码触及的最高寄存器 + 1。
+// finish_proto 据此兜底 maxstack，.plc 反序列化据此校验 maxstack
+int    pyl_inst_reg_hi(Instruction inst);
+int    pyl_code_reg_bound(const Instruction* code, uint32_t n);
 
 // .plc 序列化（compiler/serial.cpp）；plain=true 输出 v2 明文（调试），默认 v3 M6 加密；
 // strip=true 脱敏（source/module_name 泛化、行号清零——防诊断信息泄露，推荐搭配 v3）

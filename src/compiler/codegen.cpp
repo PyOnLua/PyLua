@@ -16,6 +16,54 @@ struct CGError {
   std::string msg;
 };
 
+// 单条指令触及的寄存器上界（不含：返回最高寄存器下标 + 1；不触及寄存器返回 0）。
+// 第二轮审核 Crit-5 / 门禁 R24：maxstack 原先只取 codegen 的水位峰值，十余处 "f + k" 直写
+// （管道、f-string 转换、类基、解包、with/async for/match 等）不抬水位——帧顶低于实际使用的
+// 寄存器，写越帧 / unwind 漏清。现由字节码反推上界，finish_proto 与 .plc 反序列化共用，
+// 新增 codegen 路径无需再手工维护水位。编码约定以 vm.cpp 各 VM_CASE 为准
+int pyl_inst_reg_hi(Instruction inst) {  // notneedpin
+  int a = i_a(inst), b = i_b(inst), c = i_c(inst);
+  auto mx = [](int x, int y) { return x > y ? x : y; };
+  switch ((Op)i_op(inst)) {
+    case OP_JMP:
+      return 0;
+    case OP_LOADK: case OP_LOADI: case OP_LOADNIL: case OP_LOADTRUE: case OP_LOADFALSE:
+    case OP_GETGLOBAL: case OP_SETGLOBAL: case OP_GETUPVAL: case OP_SETUPVAL:
+    case OP_CLOSURE: case OP_RETURN: case OP_CLOSE: case OP_JMPF: case OP_JMPT:
+    case OP_RERAISE: case OP_YIELD: case OP_RESUMEVAL: case OP_NEWSET:
+      return a + 1;
+    case OP_MOVE: case OP_GETFIELD: case OP_SETFIELD: case OP_TRYGETFIELD:
+    case OP_NEG: case OP_BNOT: case OP_NOT: case OP_LEN: case OP_ISNONE:
+    case OP_GETITER: case OP_FORITER: case OP_SETDEF: case OP_SETKWDEF:
+    case OP_LIST_APPEND: case OP_SET_INSERT:
+      return mx(a, b) + 1;
+    case OP_SELF:
+      return mx(a + 1, b) + 1;
+    case OP_RAISE:
+      return (i_k(inst) ? mx(a, b) : a) + 1;
+    case OP_NEWLIST: case OP_NEWTUPLE:
+      return a + b + 1;
+    case OP_NEWDICT:
+      return a + 2 * b + 1;
+    case OP_CALL: case OP_TAILCALL:
+      return mx(a + (b > 0 ? b : 1), c);  // 函数 A + 实参 A+1..A+B-1；C≠0 时 kw 在 R[C-1]
+    case OP_CALL_LIST:
+      return mx(mx(a, b) + 1, c);
+    case OP_CONCAT:
+      return mx(a, c) + 1;  // 源区间 [B, C]
+    default:  // GETTABLE / SETTABLE / TRYGETTABLE / 算术 / 比较 / IN / DICT_INSERT / ISID
+      return mx(mx(a, b), c) + 1;
+  }
+}
+int pyl_code_reg_bound(const Instruction* code, uint32_t n) {  // notneedpin
+  int hi = 0;
+  for (uint32_t i = 0; i < n; i++) {
+    int h = pyl_inst_reg_hi(code[i]);
+    if (h > hi) hi = h;
+  }
+  return hi;
+}
+
 struct UpvalGen { Str* name; uint8_t instack; uint8_t idx; };
 struct LocalVar { Str* name; uint8_t reg; bool captured; };
 struct TryGen { uint32_t start, end, handler; uint8_t depth; uint32_t hend; };
@@ -1289,6 +1337,11 @@ struct Codegen {
     p->has_kwargs = kwarg ? 1 : 0;
     int extra = (vararg ? 1 : 0) + (kwarg ? 1 : 0) + (int)kwonly_names.size();
     int ms = fs->nregs.peak > npos + extra ? fs->nregs.peak : npos + extra + 2;
+    // 字节码反推的寄存器上界（Crit-5 / R24）：水位峰值漏抬的 "f + k" 直写与 try 异常槽一并覆盖
+    int code_hi = pyl_code_reg_bound(fs->code.data(), (uint32_t)fs->code.size());
+    for (const TryGen& tg : fs->tryb)
+      if ((int)tg.depth + 1 > code_hi) code_hi = (int)tg.depth + 1;
+    if (code_hi > ms) ms = code_hi;
     if (ms < 4) ms = 4;
     // 帧大小上限 250（寄存器是 8 位操作数）：原先超了静默夹到 250——形参多时帧顶越过 maxstack，
     // VM 按被夹小的 frame_top 清窗 / 扩栈，写越帧（2026-11-25，审核报告"致命 20 / 高危 22"）。
