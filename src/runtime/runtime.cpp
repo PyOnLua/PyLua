@@ -1269,6 +1269,34 @@ static Value n_type_call(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   vm.meta_call_skip = cls;
   return pyl_call_kw(vm, cls, vm.co->stack + args_base, (uint32_t)(nargs - 1), kw);
 }
+
+// type.__getattribute__(cls, name) / type.__setattr__(cls, name, value) 的默认实现：不分派给元类
+// （元类方法里的 super().__getattribute__ / super().__setattr__ 落到这里）。绑定形态经 super()
+// 时首参是绑定的 self（= cls），实参 (cls, name[, value])；直接形态 type.__getattribute__(C, 'x')
+// 相同。按实参个数取位：2 / 3 个
+static Value n_type_getattribute(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs != 2)
+    pyl_error(vm, EXC_TYPE, "type.__getattribute__() takes exactly 2 arguments (%d given)", nargs);
+  Value cls = ARG(0);
+  if (!(v_is_ptr(cls) && v_ptr(cls)->tt == T_TYPE))
+    pyl_error(vm, EXC_TYPE, "descriptor '__getattribute__' requires a 'type' object but received '%s'",
+              pyl_type_name(vm, cls));
+  if (!(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_STR))
+    pyl_error(vm, EXC_TYPE, "attribute name must be string, not '%s'", pyl_type_name(vm, ARG(1)));
+  return type_getattr_default(vm, cls, (Str*)v_ptr(ARG(1)));
+}
+static Value n_type_setattr(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs != 3)
+    pyl_error(vm, EXC_TYPE, "type.__setattr__() takes exactly 3 arguments (%d given)", nargs);
+  Value cls = ARG(0);
+  if (!(v_is_ptr(cls) && v_ptr(cls)->tt == T_TYPE))
+    pyl_error(vm, EXC_TYPE, "descriptor '__setattr__' requires a 'type' object but received '%s'",
+              pyl_type_name(vm, cls));
+  if (!(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_STR))
+    pyl_error(vm, EXC_TYPE, "attribute name must be string, not '%s'", pyl_type_name(vm, ARG(1)));
+  type_setattr_default(vm, cls, (Str*)v_ptr(ARG(1)), ARG(2));
+  return VAL_NONE;
+}
 // prop.setter/getter：经 bind_method 绑定（self=property Wrapper，实参=新访问器）
 // 返回**新** Wrapper（property 不可变，与 CPython 语义一致）
 static Value n_prop_setter(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -2207,13 +2235,15 @@ static Value n_super(VM& vm, uint32_t args_base, int nargs, Dict*) {
       cls = h;                 // 定义在首参类（或其基类）里：obj = 首参（__new__(cls) / classmethod）
     } else if (t2 && (h = holder(t2))) {
       // 定义在首参的元类 M 里：obj = M 本身——沿 M 自己的 MRO（M, type, object）找到 type 的默认
-      // 实现（CPython: super() = <super: M, <M object>>）。绑定随槽而异（CPython 实测）：
-      //   super().__call__ 的 __self__ 是首参 cls（被实例化的类）→ bind = 首参
-      //   super().__new__ 的 __self__ 是 type（脚本显式传 mcls）→ 保持绑定到 obj = M，
-      //   n_type_new 的绑定形态只看实参个数，ARG(0) 是 M 还是 type 结果相同
+      // 实现（CPython: super() = <super: M, <M object>>）。
       cls = h;
       obj = v_ptrv(t2);
-      if (mname && str_eq(mname, pyl_str_c(vm, "__call__"))) bind = self;
+      // 绑定随槽而异（CPython 实测，2026-11-27）：
+      //   · 对"类实例"的操作——__call__ / __setattr__ / __getattribute__ 等：__self__ 是首参 cls
+      //     （被操作的类）→ bind = 首参
+      //   · __new__：__self__ 是 type（脚本显式传 mcls）→ 保持绑定到 obj = M。n_type_new 的绑定
+      //     形态只看实参个数，ARG(0) 是 M 还是 type 结果相同
+      if (mname && !str_eq(mname, pyl_str_c(vm, "__new__"))) bind = self;
     }
   }
   Super* sp = (Super*)gc_alloc(vm, T_SUPER, sizeof(Super));  // gc_alloc 不清零：字段逐一初始化
@@ -2916,7 +2946,8 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
     // type.__new__ / __init__ / __call__：type 类字典里的原生默认实现（元类方法经 super() 回落到这）
     {
       static const struct { const char* name; NativeFn fn; } TN[] = {
-          {"__new__", n_type_new}, {"__init__", n_type_init}, {"__call__", n_type_call}};
+          {"__new__", n_type_new}, {"__init__", n_type_init}, {"__call__", n_type_call},
+          {"__getattribute__", n_type_getattribute}, {"__setattr__", n_type_setattr}};
       for (auto& e : TN) {
         Native* tn = (Native*)gc_alloc(*vm, T_NATIVE, sizeof(Native));
         tn->name = nullptr;

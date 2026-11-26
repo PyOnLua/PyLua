@@ -1,0 +1,93 @@
+# 431: 元类对类对象的 __repr__ / __setattr__ / __getitem__ / 运算符 / __getattribute__ / __getattr__。
+# 期望输出由 CPython 3.15.2 生成。
+def attempt(label, fn):
+    try:
+        r = fn()
+        print(label, '->', r)
+    except TypeError as e:
+        print(label, '-> TypeError:', e)
+
+log = []
+
+class M(type):
+    def __repr__(cls):
+        return '<special ' + cls.__name__ + '>'
+
+    def __setattr__(cls, name, val):
+        log.append(('setattr', name, val))
+        return super().__setattr__(name, val)
+
+    def __getitem__(cls, k):
+        return ('sub', k)
+
+    def __or__(cls, other):
+        return ('or', other.__name__ if hasattr(other, '__name__') else other)
+
+    def __ror__(cls, other):
+        return ('ror', other)
+
+class C(metaclass=M):
+    x = 1
+
+print(repr(C), str(C))
+C.y = 3
+print(log, C.y, 'y' in C.__dict__)
+print(C[1], C[(int, str)])
+print(C | int, int | C)
+print('%r' % C, f'{C!r}', f'{C}')
+
+class P:
+    pass
+
+attempt('P[1]', lambda: P[1])
+print(repr(P))
+
+class G(type):
+    def __getattribute__(cls, name):
+        if name == 'magic':
+            return 42
+        return super().__getattribute__(name)
+
+class Q(metaclass=G):
+    own = 'own'
+
+print(Q.magic, Q.__name__, Q.own)
+
+class GA(type):
+    def __getattr__(cls, name):
+        if name == 'magic2':
+            return 'via getattr'
+        raise AttributeError(name)
+
+class Q2(metaclass=GA):
+    own = 'o'
+
+print(Q2.magic2, Q2.own, hasattr(Q2, 'magic3'))
+
+# 元类运算符返回 NotImplemented：继续试对侧的元类运算符，再回落到现有的类自身 MRO 运算符
+#（注：普通类 P | int 得到联合类型，依赖 typing 模块，另见 typing 的用例）
+class Left(type):
+    def __or__(cls, other):
+        return NotImplemented
+
+class Right(type):
+    def __ror__(cls, other):
+        return ('Right.ror', other.__name__)
+
+class L(metaclass=Left):
+    pass
+
+class R(metaclass=Right):
+    pass
+
+print(L | R)
+
+# 元类 __repr__ 返回非字符串
+class Bad(type):
+    def __repr__(cls):
+        return 42
+
+class Z(metaclass=Bad):
+    pass
+
+attempt('repr(Z) with non-str __repr__', lambda: repr(Z))

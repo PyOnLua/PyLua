@@ -1778,6 +1778,86 @@ static bool type_is_static(VM& vm, Type* t) {
   return t->prim_kind != 0xFF || t == vm.object_type;
 }
 
+// type.__setattr__(cls, name, value) 的默认实现：直写类字典。**不问元类的 __setattr__**（分派由
+// pyl_setattr 的 T_TYPE 分支负责；元类方法里的 super().__setattr__ 落到这里）。
+// （__name__ / __qualname__ 等槽位的写接管在 typing 轮 3d 接入——现同样落进类字典，读取仍动态生效）
+void type_setattr_default(VM& vm, Value obj, Str* name, Value v) {
+  Type* t = (Type*)v_ptr(obj);
+  if (!t->dict) {
+    t->dict = pyl_new_dict(vm);
+    gc_barrier(vm, (GCObject*)t, v_ptrv(t->dict));  // B2：首建边
+  }
+  dict_set_str(vm, t->dict, name, v);
+}
+
+// type.__getattribute__ 的默认实现：类对象的属性查找，**不问元类的 __getattribute__**（分派由
+// pyl_getattr 的 T_TYPE 分支负责；元类方法里的 super().__getattribute__ 落到这里）。查找顺序同
+// CPython：数据槽位（__name__ / __mro__ 等 getset）→ 类自身 MRO → 合成槽位（__qualname__ /
+// __module__）→ 元类 MRO（类是元类的实例，元类属性经类可见）→ AttributeError
+// 每次调用返回新值（绑定方法等），不缓存
+Value type_getattr_default(VM& vm, Value obj, Str* name) {
+      Type* t = (Type*)v_ptr(obj);
+      if (name == pyl_str_c(vm, "__name__") || str_eq(name, pyl_str_c(vm, "__name__"))) {
+        if (t->name) return v_ptrv(t->name);
+      }
+      {  // __mro__/__bases__/__base__/__dict__：type 上的 getset（先于类字典）
+        Value sv;
+        if (type_getset_attr(vm, t, name, &sv)) return sv;
+      }
+      Value cv = type_find_attr(vm, t, name);
+      if (cv != VAL_UNDEF) {
+        if (v_is_ptr(cv) && v_ptr(cv)->tt == T_WRAPPER) {
+          Wrapper* w = (Wrapper*)v_ptr(cv);
+          if (w->kind == W_CLASSMETHOD) return bind_method(vm, obj, w->a);
+          if (w->kind == W_STATICMETHOD) return w->a;
+          return cv;  // property 对象本身
+        }
+        return cv;
+      }
+      // 合成槽位：__qualname__（CPython 3.13+ 类对象槽位，不在类字典；类字典里若有同名条目上面
+      // 已返回——赋值 C.__qualname__ = ... 现落在类字典，读取仍动态生效）；
+      // 内建类型的 __module__ 恒 'builtins'
+      if (str_eq(name, pyl_str_c(vm, "__qualname__")))
+        return t->qualname ? v_ptrv(t->qualname) : (t->name ? v_ptrv(t->name) : VAL_NONE);
+      if (str_eq(name, pyl_str_c(vm, "__module__")) && type_is_static(vm, t))
+        return v_ptrv(pyl_str_c(vm, "builtins"));
+      // 类自身 MRO 未命中：回落到元类的 MRO（CPython 同型——类是元类的实例，元类属性经类可见；
+      // 类自己的属性优先）。绑定规则：普通方法/原生函数绑定到**这个类**（类是元类的实例）；
+      // 元类上的 classmethod 绑定到**元类自己**（它是元类的类方法，cls 是元类）；staticmethod 原样。
+      // 元类是 type 时其 MRO 为 (type, object)：H.__call__/H.__new__ 等于是 type 的默认实现。
+      // 对实例不可见——实例属性查找只看实例类型的 MRO，不经这里
+      if (t->meta && t->meta != t) {
+        Value mv = type_find_attr(vm, t->meta, name);
+        if (mv != VAL_UNDEF) {
+          if (v_is_ptr(mv) && v_ptr(mv)->tt == T_WRAPPER) {
+            Wrapper* w = (Wrapper*)v_ptr(mv);
+            if (w->kind == W_STATICMETHOD) return w->a;
+            return bind_method(vm, v_ptrv(t->meta), w->a);  // classmethod：绑定到元类
+          }
+          if (v_is_ptr(mv) && (v_ptr(mv)->tt == T_FUNCTION || v_ptr(mv)->tt == T_NATIVE))
+            return bind_method(vm, obj, mv);
+          return mv;
+        }
+      }
+  pyl_error(vm, EXC_ATTRIBUTE, "type object '%s' has no attribute '%s'",
+            t->name ? t->name->data : "?", name->data);
+}
+
+// type_getattr_default 的回调形态：供 pyl_pcall_native 包住（元类 __getattr__ 分派要区分
+// "默认查找未命中"与"查找过程中抛出的其它异常"）
+struct TypeDefaultArgs { Value cls; Str* name; Value out; };
+static void type_getattr_default_cb(VM& vm, void* ud) {
+  TypeDefaultArgs* a = (TypeDefaultArgs*)ud;
+  a->out = type_getattr_default(vm, a->cls, a->name);
+}
+// pyl_pcall_native 的回调不直接返回值：成功结果在 ud->out，这里把它搬到调用的出口
+static Value type_getattr_default_protected(VM& vm, Value cls, Str* name, int* rc) {
+  TypeDefaultArgs da{cls, name, VAL_UNDEF};
+  Value out = VAL_UNDEF;
+  *rc = pyl_pcall_native(vm, type_getattr_default_cb, &da, &out);
+  return *rc == 0 ? da.out : out;   // 成功取 da.out；失败 out 是异常对象
+}
+
 Value pyl_getattr(VM& vm, Value obj, Str* name) {
   // super 代理
   if (v_is_ptr(obj) && v_ptr(obj)->tt == T_SUPER)
@@ -1930,51 +2010,29 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       pyl_error(vm, EXC_ATTRIBUTE, "'range' object has no attribute '%s'", name->data);
     }
     if (o->tt == T_TYPE) {
+      // 元类覆盖了 __getattribute__：以它为准（CPython：C.x 调 type(C).__getattribute__(C, x)）
       Type* t = (Type*)o;
-      if (name == pyl_str_c(vm, "__name__") || str_eq(name, pyl_str_c(vm, "__name__"))) {
-        if (t->name) return v_ptrv(t->name);
-      }
-      {  // __mro__/__bases__/__base__/__dict__：type 上的 getset（先于类字典）
-        Value sv;
-        if (type_getset_attr(vm, t, name, &sv)) return sv;
-      }
-      Value cv = type_find_attr(vm, t, name);
-      if (cv != VAL_UNDEF) {
-        if (v_is_ptr(cv) && v_ptr(cv)->tt == T_WRAPPER) {
-          Wrapper* w = (Wrapper*)v_ptr(cv);
-          if (w->kind == W_CLASSMETHOD) return bind_method(vm, obj, w->a);
-          if (w->kind == W_STATICMETHOD) return w->a;
-          return cv;  // property 对象本身
+      Type* mt = t->meta ? t->meta : vm.prim_types[PK_TYPE];
+      if (mt != vm.prim_types[PK_TYPE]) {
+        Value gf = type_find_attr(vm, mt, pyl_str_c(vm, "__getattribute__"));
+        if (v_is_ptr(gf) && v_ptr(gf)->tt == T_FUNCTION) {
+          Value gargs[2] = {obj, v_ptrv(name)};
+          return pyl_call(vm, gf, gargs, 2);
         }
-        return cv;
-      }
-      // 类自身 MRO 未命中：回落到元类的 MRO（CPython 同型——类是元类的实例，元类属性经类可见；
-      // 类自己的属性优先）。绑定规则：普通方法/原生函数绑定到**这个类**（类是元类的实例）；
-      // 元类上的 classmethod 绑定到**元类自己**（它是元类的类方法，cls 是元类）；staticmethod 原样。
-      // 元类是 type 时其 MRO 为 (type, object)：H.__call__/H.__new__ 等于是 type 的默认实现。
-      // 对实例不可见——实例属性查找只看实例类型的 MRO，不经这里
-      if (t->meta && t->meta != t) {
-        Value mv = type_find_attr(vm, t->meta, name);
-        if (mv != VAL_UNDEF) {
-          if (v_is_ptr(mv) && v_ptr(mv)->tt == T_WRAPPER) {
-            Wrapper* w = (Wrapper*)v_ptr(mv);
-            if (w->kind == W_STATICMETHOD) return w->a;
-            return bind_method(vm, v_ptrv(t->meta), w->a);  // classmethod：绑定到元类
-          }
-          if (v_is_ptr(mv) && (v_ptr(mv)->tt == T_FUNCTION || v_ptr(mv)->tt == T_NATIVE))
-            return bind_method(vm, obj, mv);
-          return mv;
+        // 元类覆盖了 __getattr__：默认查找未命中（AttributeError）时才调它——同实例的 __getattr__。
+        // 默认查找用 pyl_pcall_native 包住：只吞 AttributeError，其它异常原样上抛。只在元类不是
+        // type 且覆盖了 __getattr__ 时才走这条路径（普通类的属性读不受影响）
+        Value hf = type_find_attr(vm, mt, pyl_str_c(vm, "__getattr__"));
+        if (v_is_ptr(hf) && v_ptr(hf)->tt == T_FUNCTION) {
+          int rc;
+          Value dv = type_getattr_default_protected(vm, obj, name, &rc);
+          if (rc == 0) return dv;
+          if (!exc_is(vm, dv, EXC_ATTRIBUTE)) pyl_throw(vm, dv);
+          Value hargs[2] = {obj, v_ptrv(name)};
+          return pyl_call(vm, hf, hargs, 2);
         }
       }
-      // 合成槽位：__qualname__（CPython 3.13+ 类对象槽位，不在类字典；类字典里若有同名条目上面
-      // 已返回——赋值 C.__qualname__ = ... 现落在类字典，读取仍动态生效）；
-      // 内建类型的 __module__ 恒 'builtins'
-      if (str_eq(name, pyl_str_c(vm, "__qualname__")))
-        return t->qualname ? v_ptrv(t->qualname) : (t->name ? v_ptrv(t->name) : VAL_NONE);
-      if (str_eq(name, pyl_str_c(vm, "__module__")) && type_is_static(vm, t))
-        return v_ptrv(pyl_str_c(vm, "builtins"));
-      pyl_error(vm, EXC_ATTRIBUTE, "type object '%s' has no attribute '%s'",
-                t->name ? t->name->data : "?", name->data);
+      return type_getattr_default(vm, obj, name);  // 默认实现（未命中抛 AttributeError）
     }
     if (o->tt == T_MODULE) {
       Module* m = (Module*)o;
@@ -2242,12 +2300,18 @@ void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
                 hk && hk->type_name ? hk->type_name : "plugin");
     }
     if (o->tt == T_TYPE) {
-      Type* t = (Type*)o;
-      if (!t->dict) {
-        t->dict = pyl_new_dict(vm);
-        gc_barrier(vm, (GCObject*)t, v_ptrv(t->dict));  // B2：同上（首建边）
+      // 元类覆盖了 __setattr__：以它为准（CPython：C.x = v 调 type(C).__setattr__(C, 'x', v)；
+      // 其 super().__setattr__ 落到 type 的默认实现 type_setattr_default）。元类是 type 时跳过
+      Type* meta = ((Type*)o)->meta ? ((Type*)o)->meta : vm.prim_types[PK_TYPE];
+      if (meta != vm.prim_types[PK_TYPE]) {
+        Value f = type_find_attr(vm, meta, pyl_str_c(vm, "__setattr__"));
+        if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
+          Value sargs[3] = {obj, v_ptrv(name), v};
+          pyl_call(vm, f, sargs, 3);  // 返回值忽略（CPython：__setattr__ 的返回值被丢弃）
+          return;
+        }
       }
-      dict_set_str(vm, t->dict, name, v);
+      type_setattr_default(vm, obj, name, v);
       return;
     }
   }
@@ -2640,6 +2704,18 @@ Value pyl_getitem(VM& vm, Value obj, Value key) {
         return pyl_call(vm, f, args, 2);
       }
       case T_TYPE: {
+        // 元类覆盖了 __getitem__：以它为准（CPython：C[k] 调 type(C).__getitem__(C, k)——先于
+        // 类自身的 __class_getitem__）。元类是 type 时跳过（其 __getitem__ 是原生实现，不算覆盖）
+        {
+          Type* mt = ((Type*)o)->meta ? ((Type*)o)->meta : vm.prim_types[PK_TYPE];
+          if (mt != vm.prim_types[PK_TYPE]) {
+            Value mf = type_find_attr(vm, mt, pyl_str_c(vm, "__getitem__"));
+            if (v_is_ptr(mf) && v_ptr(mf)->tt == T_FUNCTION) {
+              Value margs[2] = {obj, key};
+              return pyl_call(vm, mf, margs, 2);
+            }
+          }
+        }
         // 类下标 C[key]：CPython 的 type.__getitem__ → 查类自身的 __class_getitem__（隐式类方法，
         // 类体里按普通函数定义、以 cls 为首参）。未定义报 "type 'C' is not subscriptable"（同文案）；
         // 内建类型（list[int] 等）的下标在 types 模块落地后由各自的原生 __class_getitem__ 接入

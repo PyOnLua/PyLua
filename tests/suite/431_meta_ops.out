@@ -1,0 +1,11 @@
+<special C> <special C>
+[('setattr', 'y', 3)] 3 True
+('sub', 1) ('sub', (<class 'int'>, <class 'str'>))
+('or', 'int') ('ror', <class 'int'>)
+<special C> <special C> <special C>
+P[1] -> TypeError: type 'P' is not subscriptable
+<class '__main__.P'>
+42 Q own
+via getattr o False
+('Right.ror', 'L')
+repr(Z) with non-str __repr__ -> TypeError: Bad.__repr__() must return a str, not int
