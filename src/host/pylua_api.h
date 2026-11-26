@@ -904,14 +904,27 @@ class Engine {
     reg_on(vm_->builtins, name, fn, user);
   }
 
-  // 取 asyncio.run（vm_create → vm_bootstrap 已装载 prelude）；缺位返回 VAL_NONE
-  //（如 PYLUA_NO_PRELUDE）——调用方按受保护与否决定报错方式。须在创建协程前
-  // 解析：pyl_str_c 有分配点，不可置于未挂根的协程值之后。
+  // 取 asyncio.run；缺位返回 VAL_NONE（如 PYLUAPATH 无标准库 / PYLUA_NO_PRELUDE）——
+  // 调用方按受保护与否决定报错方式。须在创建协程前解析：pyl_str_c 有分配点，不可置于
+  // 未挂根的协程值之后。
+  // 2026-11-26 asyncio 转懒载：模块表里没有就先导入（asyncio.pyl 已不在启动期急载名单）。
+  // 经内建 __import__ 的受保护调用——导入失败不上抛，按"不可用"处理（try_call_async 仍返回
+  // false）；仍在创建协程之前，上面的时序约束不变。
   Value asyncio_run_fn() {
     Value m;
     if (!dict_get_str(*vm_, vm_->modules, pyl_str_c(*vm_, "asyncio"), &m) ||
-        !(v_is_ptr(m) && v_ptr(m)->tt == T_MODULE))
-      return VAL_NONE;
+        !(v_is_ptr(m) && v_ptr(m)->tt == T_MODULE)) {
+      Value imp;
+      if (!dict_get_str(*vm_, vm_->builtins, pyl_str_c(*vm_, "__import__"), &imp))
+        return VAL_NONE;
+      Value name = v_ptrv(pyl_str_c(*vm_, "asyncio"));
+      PinGuard pname(*vm_, name);  // 跨 pyl_pcall 保活实参（同下方 prun）
+      Value args[1] = {name};
+      Value r;
+      if (pyl_pcall(*vm_, imp, args, 1, &r) != 0 || !v_is_ptr(r) || v_ptr(r)->tt != T_MODULE)
+        return VAL_NONE;
+      m = r;  // 导入成功即已登记 vm.modules（常驻根）
+    }
     Value fn;
     if (!dict_get_str(*vm_, ((Module*)v_ptr(m))->globals,
                   pyl_str_c(*vm_, "run"), &fn))

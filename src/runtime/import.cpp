@@ -362,24 +362,9 @@ Module* pyl_import_module(VM& vm, Str* name) {
       v_is_ptr(cached) && v_ptr(cached)->tt == T_MODULE)
     return (Module*)v_ptr(cached);
 
-  // 点分名：父段为已缓存模块且其属性即子模块（native 子模块，如 os.path）→ 直接返回
-  {
-    std::string full(name->data, name->len);
-    size_t dot = full.rfind('.');
-    if (dot != std::string::npos && dot > 0 && dot + 1 < full.size()) {
-      Str* parent = pyl_str_new(vm, full.data(), (uint32_t)dot, false);
-      Value pv;
-      if (dict_get_str(vm, vm.modules, parent, &pv) &&
-          v_is_ptr(pv) && v_ptr(pv)->tt == T_MODULE) {
-        Str* seg = pyl_str_new(vm, full.c_str() + dot + 1,
-                               (uint32_t)(full.size() - dot - 1), false);
-        Value sub;
-        if (dict_get_str(vm, ((Module*)v_ptr(pv))->globals, seg, &sub) &&
-            v_is_ptr(sub) && v_ptr(sub)->tt == T_MODULE)
-          return (Module*)v_ptr(sub);
-      }
-    }
-  }
+  // 点分名的"父属性即子模块"检查下移到"父包先行"之后（2026-11-26 回归修复：os 由急载原生
+  // 改为懒载脚本前端后，首次 `import os.path` 时父段尚未入表——原检查落空，直落七步探测
+  // 报 No module named 'os.path'）
 
   // 内建脚本模块（懒编译，v0.10）：threads——bootstrap 不加载（控制默认编译足迹，
   // 规避存量 codegen 跨编译单元寄存器基址泄漏），首次 import 时编译+注入 natives
@@ -438,6 +423,33 @@ Module* pyl_import_module(VM& vm, Str* name) {
                     v_is_ptr(pv) && v_ptr(pv)->tt == T_MODULE;
       if (!cached && module_locatable(vm, roots, dots_to_rel(parent.data(), (uint32_t)parent.size())))
         pyl_import_module(vm, pkey);
+      else if (!cached) {
+        // embed 构建：父段是内嵌标准库的懒载模块（os 等——无磁盘文件时七形态均不可寻）
+        // → 经内嵌回退通道导入，下方"父属性即子模块"检查才看得到 os.path。非 embed
+        // 构建恒返回空（等价于原先的跳过）；磁盘可寻时不在本分支（文件形态恒优先）
+        pyl_import_embedded(vm, parent.data());
+      }
+    }
+  }
+
+  // 父段为已入表模块且其属性即子模块（os.path、os.ntpath 这类脚本前端挂接的子模块，
+  // 以及 native 子模块）→ 直接返回。位置在"父包先行"之后：懒载父段（os）此时刚被导入。
+  // 父段不可寻 → 未入表 → 跳过（维持下方空壳包 + 七步探测的原有行为）
+  {
+    std::string full(name->data, name->len);
+    size_t dot = full.rfind('.');
+    if (dot != std::string::npos && dot > 0 && dot + 1 < full.size()) {
+      Str* parent = pyl_str_new(vm, full.data(), (uint32_t)dot, false);
+      Value pv;
+      if (dict_get_str(vm, vm.modules, parent, &pv) &&
+          v_is_ptr(pv) && v_ptr(pv)->tt == T_MODULE) {
+        Str* seg = pyl_str_new(vm, full.c_str() + dot + 1,
+                               (uint32_t)(full.size() - dot - 1), false);
+        Value sub;
+        if (dict_get_str(vm, ((Module*)v_ptr(pv))->globals, seg, &sub) &&
+            v_is_ptr(sub) && v_ptr(sub)->tt == T_MODULE)
+          return (Module*)v_ptr(sub);
+      }
     }
   }
 

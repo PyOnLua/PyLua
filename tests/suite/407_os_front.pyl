@@ -1,4 +1,8 @@
-import os, sys, ntpath
+# 进程内第一次导入就用点号形式（父模块 os 尚未装载——2026-11-26 回归点：os 转懒载后曾报
+# No module named 'os.path'）
+import os.path
+import sys, ntpath
+print('dotted first import:', os.path is ntpath, sys.modules['os.path'] is os.path)
 BS = chr(92)
 P = ['', '.', '..', '/', BS, BS + BS, 'a', 'a/', 'a' + BS, 'a/b', 'a' + BS + 'b', 'C:', 'C:/', 'C:' + BS, 'C:a',
      'C:a' + BS + 'b', 'D:/x/y', 'D:' + BS + 'x' + BS + 'y', BS + 'a' + BS + 'b', '//server/share/f',

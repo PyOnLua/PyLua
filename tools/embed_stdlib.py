@@ -27,17 +27,24 @@ STDLIB = os.path.join(ROOT, "stdlib")
 PRELUDE_CPP = os.path.join(ROOT, "src", "runtime", "prelude.cpp")
 INC_OUT = os.path.join(ROOT, "src", "runtime", "prelude_src.inc")
 
-# 模块清单（与 prelude.cpp STD_EAGER/装载序一一对应——两处同步纪律）
+# 模块清单（脚本标准库全部懒载——2026-11-26 起 bootstrap 不急载任何脚本模块）
 PRELUDE = "_prelude"                                  # builtins 异常类层级（非模块）
-EAGER = [                                             # bootstrap 急载序（依赖序：io 先于 gzip）
-    "itertools", "functools", "contextlib", "dataclasses", "enum", "heapq",
-    "bisect", "operator", "collections", "asyncio", "codecs", "datetime",
+EAGER = []                                            # bootstrap 急载序（已清空；prelude.cpp rt_run_script_modules 为空函数）
+# 懒载名单（2026-11-23 起 >1 项）：bootstrap 不加载，首次 import 自然探测；embed
+# 构建下经 pyl_import_embedded 回退（threads 另有 natives 注入特判挂点）
+LAZY = [  # 懒加载（首次 import 时；decimal/base64/csv=_decimal/_base64/_csv 原生前端）
+    "threads", "ctypes", "locale", "setuptools", "decimal", "base64", "csv",
+    "cProfile", "pstats", "re", "os", "ntpath", "posixpath", "random",
+    # 2026-11-26 由急载转懒载的 21 个（原 STD_EAGER 全部成员）。模块间的 import 边
+    #（gzip→io、pathlib→os/re、csv→io）由 import 语句自然触发，不需要急载序。
+    # 最后两个的依赖已解开：functools 的 native reduce 改挂原生模块 _functools；
+    # 宿主 asyncio_run_fn() 取不到 asyncio 时先导入
+    "functools", "asyncio",
+    "itertools", "contextlib", "dataclasses", "enum", "heapq",
+    "bisect", "operator", "collections", "codecs", "datetime",
     "subprocess", "argparse", "io", "typing", "pathlib", "logging",
     "socket", "gzip", "zipfile",
 ]
-# 懒载名单（2026-11-23 起 >1 项）：bootstrap 不加载，首次 import 自然探测；embed
-# 构建下经 pyl_import_embedded 回退（threads 另有 natives 注入特判挂点）
-LAZY = ["threads", "ctypes", "locale", "setuptools", "decimal", "base64", "csv", "cProfile", "pstats", "re", "os", "ntpath", "posixpath", "random"]  # 懒加载（首次 import 时；decimal/base64/csv=_decimal/_base64/_csv 原生前端）
 ALL_NAMES = [PRELUDE] + EAGER + LAZY
 
 # 旧 prelude.cpp 常量名 → stdlib 文件名
@@ -205,12 +212,12 @@ def c_ident(name: str) -> str:
 def cmd_gen(args):
     if not os.path.isdir(STDLIB):
         raise SystemExit("FATAL: stdlib/ 不存在（先跑 extract 或手工建目录）")
-    # 名单纪律：stdlib/ 出现未登记 .pyl 即报错（新增模块须同步 prelude.cpp 装载序）
+    # 名单纪律：stdlib/ 出现未登记 .pyl 即报错（新增模块须登记进本文件 LAZY）
     stray = [f for f in os.listdir(STDLIB) if f.endswith(".pyl")
              and f[:-4] not in ALL_NAMES]
     if stray:
         raise SystemExit(f"FATAL: stdlib/ 存在未登记模块 {stray}——请先在 prelude.cpp "
-                         f"STD_EAGER/懒载名单登记（两处同步纪律）")
+                         f"本文件的 LAZY 名单登记")
     entries = []  # (name, kind, ident, len)
     for name in ALL_NAMES:
         ident = c_ident(name)

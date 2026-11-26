@@ -305,63 +305,14 @@ Module* pyl_import_embedded(VM& vm, const char* stem) {
   return exec_std_module(vm, stem, p);
 }
 
-Value n_reduce(VM& vm, uint32_t args_base, int nargs, Dict* kw);  // runtime.cpp
-
-void rt_run_script_modules(VM& vm) {
-  if (getenv("PYLUA_NO_PRELUDE")) return;
-  // 急载名单 + 装载序（依赖序：io 先于 gzip 的 import io；zlib native 已先行注册）。
-  // 🔴 与 tools/embed_stdlib.py EAGER 两处同步（新增急载模块改两处）；懒载名单在
-  // embed_stdlib.py LAZY（运行期零登记——import 自然探测，embed 构建经
-  // pyl_import_embedded 回退）。脚本本体见 stdlib/<name>.pyl（源头，勿直接改本文件）
-  static const char* STD_EAGER[] = {
-    "itertools",
-    "functools",
-    "contextlib",   // 2026-11-22 借鉴轮 B：@contextmanager/suppress/closing/ExitStack
-    "dataclasses",  // 2026-11-22 借鉴轮 B：@dataclass + json 三层互转（import json 需后置 zlib——见装载序注）
-    "enum",         // 2026-11-22 借鉴轮 B：Enum/IntEnum（类装饰器形态）
-    "heapq",        // 2026-11-22 借鉴轮 B：list 原地堆
-    "bisect",       // 2026-11-22 借鉴轮 B：有序表二分
-    "operator",     // 2026-11-22 借鉴轮 B：函数式运算符/取件器/attr_accessor
-    "collections",
-    "asyncio",     // v0.8：async/await 核心（无栈协程；I/O 底座 __aio_*/__net_*）
-    "codecs",      // v0.11：encode/decode/lookup/open 形状层（本体在 native codec 底座）
-    "datetime",    // v0.10：timedelta/timezone/datetime（D9 迁语言库）
-    "subprocess",  // v0.11：os.system 直通 + 捕获/隐藏（Python 兼容形状子集）
-    "argparse",    // v0.12：CLI 参数解析（CPython 子集）
-    "io",          // v0.12：StringIO/BytesIO + IOBase 形状（gzip 依赖）
-    "typing",      // v0.12：薄壳 + @typed 校验
-    "pathlib",     // v0.12：Path 路径对象
-    "logging",     // v0.12：日志（级别/格式/轮转）
-    "socket",      // v0.12：同步 TCP（底座 __sock_*）
-    "gzip",        // v0.13：gzip 容器层（over zlib）
-    "zipfile",     // v0.13：zip 读写（底座 __zip_*）
-  };
-  for (const char* name : STD_EAGER) {  // nokeep: 每轮一个标准库模块（常数个），模块对象即产物
-    Value mv0;
-    if (dict_get_str(vm, vm.modules, pyl_str_c(vm, name), &mv0) &&
-        v_is_ptr(mv0) && v_ptr(mv0)->tt == T_MODULE)
-      continue;  // 幂等（pyl_load_stdlib 重入）：已装载跳过
-    run_script_module(vm, name);
-  }
-  // threads 模块懒加载（v0.10）：首次 import threads 时经 import.cpp 挂点编译注入
-  //（pyl_run_threads_module）——不 import 的程序保持 bootstrap 基线编译足迹
-  //（规避存量 codegen 跨编译单元寄存器基址泄漏，tests/await_regs_bug_repro.pyl）
-  // reduce 为 native（性能 + 语义精确）：注入 functools 模块
-  {
-    Value mv;
-    if (dict_get_str(vm, vm.modules, pyl_str_c(vm, "functools"), &mv) &&
-        v_is_ptr(mv) && v_ptr(mv)->tt == T_MODULE) {
-      Module* fm = (Module*)v_ptr(mv);
-      // B 级（2026-11-23 NTH 收口轮同型，本轮补齐）：构造窗挂根 + 先清字段
-      Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-      n->name = nullptr;
-      n->name = pyl_str_c(vm, "reduce");
-      n->fn = n_reduce;
-      n->user = nullptr;
-      dict_set_str(vm, fm->globals, n->name, v_ptrv(n));
-    }
-  }
-}
+// 脚本标准库装载（2026-11-26 起急载名单为空）。
+// 全部脚本模块一律懒载：首次 import 才装载（import 自然探测 + 邻位 .plc 缓存；embed 构建经
+// pyl_import_embedded 回退）。名单在 tools/embed_stdlib.py 的 LAZY。脚本本体见 stdlib/<name>.pyl。
+// 原急载名单最后两个的依赖已解开：
+//   functools：native reduce 改挂原生模块 _functools（rt_register_stdlib），functools.pyl 转出
+//   asyncio：宿主 asyncio_run_fn()（pylua_api.h）取不到时先导入
+// 本函数保留为空：bootstrap 序与 pyl_load_stdlib 的调用点不变。
+void rt_run_script_modules(VM& vm) { (void)vm; }
 
 // threads 懒加载入口（import.cpp 挂点）：解析 threads 脚本 + 注入 natives。
 // 未命中 → 交回 import 磁盘探测（用户 threads.pyl——无 __th_* natives，语义自担）
