@@ -81,6 +81,7 @@ struct Watcher {
 #ifdef _WIN32
   OVERLAPPED ov;       // 重叠 I/O 载体（本结构生命周期 = 挂起期间稳定）
   int aux_fd;          // ACCEPT: 预建 socket；CONNECT: 上下文标记
+  bool closed = false; // aio_close_fd 已关闭所属 socket（destroy 不再对失效句柄调 CancelIoEx，仅等 ABORTED 完成包）
 #endif
 };
 
@@ -579,6 +580,15 @@ int aio_accept(AioState& st, int lfd) {
 
 void aio_close_fd(AioState& st, int fd) {  // notneedpin
 #ifdef _WIN32
+  // 先对仍挂在本 fd 上的 watcher 标记 closed 并取消（在 closesocket 之前调用 CancelIoEx，
+  // 避免 destroy 时对已关闭甚至被他线程复用的句柄调 CancelIoEx；第二轮审核 Reg-6）
+  for (auto& kv : st.pending) {
+    Watcher* w = kv.second;
+    if (w->fd == fd && !w->closed) {
+      w->closed = true;
+      CancelIoEx((HANDLE)(intptr_t)fd, &w->ov);
+    }
+  }
   closesocket((SOCKET)fd);  // 挂起 op 以 ABORTED 完成 → dispatch 静默丢弃
 #else
   auto it = st.fds.find(fd);
@@ -835,30 +845,42 @@ void pyl_aio_destroy(VM& vm) {  // notneedpin
   if (st->ext_wake.load(std::memory_order_relaxed)) return;  // 永久保留
   vm.aio_state = nullptr;
 #ifdef AIO_BACKEND_IOCP
-  // 挂起操作在释放之前先取消，并等它们的完成包出队（2026-11-25，审核报告"致命 14"）：
-  // watcher 里带着 OVERLAPPED 和缓冲区，内核完成（或取消）时会往里写——直接 delete 就是
-  // 让内核写已释放的堆内存。CancelIoEx 成功的请求一定会补发一个 ERROR_OPERATION_ABORTED
-  // 的完成包，把这几个包取走之后内存才真正不再被引用。取消失败（ERROR_NOT_FOUND：请求
-  // 已完成、只是完成包还在队列里没被取走）说明内核侧已经放手，不必等
-  int inflight = 0;
+  // 挂起操作在释放之前先取消，并精确按 OVERLAPPED* 集合等它们的完成包出队（第二轮审核 Reg-6）：
+  // 原先只用 int inflight 计数，若 w1 已完成（CancelIoEx 返回 FALSE 未计入）而 w2 仍在途，
+  // GQCS 取出 w1 的包会错扣 inflight 提前退出并 delete w2（内核 UAF）；同时已 closesocket 的
+  // watcher 不再调 CancelIoEx，直接纳入 wait_ovs 等其 ABORTED 完成包
+  std::vector<OVERLAPPED*> wait_ovs;
   for (auto& kv : st->pending) {
     Watcher* w = kv.second;
-    if (w->fd >= 0 && CancelIoEx((HANDLE)(intptr_t)w->fd, &w->ov)) inflight++;
+    if (w->closed) {
+      wait_ovs.push_back(&w->ov);
+    } else if (w->fd >= 0 && CancelIoEx((HANDLE)(intptr_t)w->fd, &w->ov)) {
+      wait_ovs.push_back(&w->ov);
+    }
   }
   ULONGLONG deadline = GetTickCount64() + 2000;  // 保险丝：取消的完成包理论上即时到达
-  while (inflight > 0 && GetTickCount64() < deadline) {
+  while (!wait_ovs.empty() && GetTickCount64() < deadline) {
     DWORD bytes = 0;
     ULONG_PTR key = 0;
     OVERLAPPED* ov = nullptr;
     BOOL ok = GetQueuedCompletionStatus(st->iocp, &bytes, &key, &ov, 200);
+    (void)ok;
     if (!ov) continue;
-    for (auto& kv : st->pending)
-      if (&kv.second->ov == ov && inflight > 0) { inflight--; break; }
+    for (size_t i = 0; i < wait_ovs.size(); i++) {
+      if (wait_ovs[i] == ov) {
+        wait_ovs.erase(wait_ovs.begin() + (ptrdiff_t)i);
+        break;
+      }
+    }
   }
   for (auto& kv : st->pending) {
-    if (kv.second->op == OP_ACCEPT && kv.second->aux_fd >= 0)
-      closesocket((SOCKET)kv.second->aux_fd);  // 预建的 accept socket 随 watcher 一起收
-    delete kv.second;
+    Watcher* w = kv.second;
+    bool still_in_flight = false;
+    for (OVERLAPPED* p : wait_ovs)
+      if (p == &w->ov) { still_in_flight = true; break; }
+    if (w->op == OP_ACCEPT && w->aux_fd >= 0)
+      closesocket((SOCKET)w->aux_fd);  // 预建的 accept socket 随 watcher 一起收
+    if (!still_in_flight) delete w;    // 极端超时兜底：宁可不释放也不让内核写已释放内存
   }
   if (st->iocp) CloseHandle(st->iocp);
   // 【2026-11-22 批3】WSAStartup 配对：aio_init 每 VM 递增进程级引用计数（Win 内建），
@@ -870,6 +892,8 @@ void pyl_aio_destroy(VM& vm) {  // notneedpin
   // WSACleanup——进程级引用计数被多减一次，之后新建的 VM listen 直接失败
   if (st->wsa_started) WSACleanup();
 #else
+  for (auto& kv : st->pending) delete kv.second;  // POSIX 销毁时释放残留 watcher（防泄漏）
+  st->pending.clear();
   if (st->pollfd >= 0) close(st->pollfd);
   if (st->wake_fd >= 0) close(st->wake_fd);
   if (st->wake_wfd >= 0) close(st->wake_wfd);
