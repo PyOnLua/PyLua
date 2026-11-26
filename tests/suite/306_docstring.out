@@ -1,6 +1,7 @@
 模块级 docstring（2026-11-22 轮次A：脱糖为 __doc__ 全局赋值）。
 Widget 的类 docstring。
-函数内局部 __doc__（对象属性位为已知缺口）。
+模块级 docstring（2026-11-22 轮次A：脱糖为 __doc__ 全局赋值）。
+函数文档串（typing 轮阶段 1：落 Proto.doc，外部可读；函数体内不再局部绑定）。
 Widget:
 Widget 的类 docstring。
 no documentation found for float

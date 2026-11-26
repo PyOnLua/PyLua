@@ -222,7 +222,27 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       }
       return pyl_str_fmt(vm, "<bound method %s>", inner);
     }
-    case T_TYPE: return pyl_str_fmt(vm, "<class '%s'>", ((Type*)o)->name ? ((Type*)o)->name->data : "?");
+    case T_TYPE: {
+      // CPython 同型：静态（内建）类型只印类名 <class 'int'>；脚本类 <class '模块.限定名'>——模块取
+      // 类字典当前的 __module__、限定名取槽位（类字典里有同名条目则以其为准），模块为 builtins
+      // 或缺失时不带前缀。两项都动态读取：建类后改 __module__/__qualname__ 会改变 repr
+      Type* t = (Type*)o;
+      const char* nm = t->name ? t->name->data : "?";
+      if (t->prim_kind != 0xFF || t == vm.object_type) return pyl_str_fmt(vm, "<class '%s'>", nm);
+      Value mv, qv;
+      const char* mod = nullptr;
+      const char* qual = t->qualname ? t->qualname->data : nm;
+      if (t->dict) {
+        if (dict_get_str(vm, t->dict, pyl_str_c(vm, "__module__"), &mv) && v_is_ptr(mv) &&
+            v_ptr(mv)->tt == T_STR && ((Str*)v_ptr(mv))->len)
+          mod = ((Str*)v_ptr(mv))->data;
+        if (dict_get_str(vm, t->dict, pyl_str_c(vm, "__qualname__"), &qv) && v_is_ptr(qv) &&
+            v_ptr(qv)->tt == T_STR)
+          qual = ((Str*)v_ptr(qv))->data;
+      }
+      if (!mod || strcmp(mod, "builtins") == 0) return pyl_str_fmt(vm, "<class '%s'>", qual);
+      return pyl_str_fmt(vm, "<class '%s.%s'>", mod, qual);
+    }
     case T_MODULE: return pyl_str_fmt(vm, "<module '%s'>", ((Module*)o)->name ? ((Module*)o)->name->data : "?");
     case T_COROUTINE: return pyl_str_new(vm, "<generator object>", 19, false);
     case T_ITER: return pyl_str_new(vm, "<iterator>", 10, false);

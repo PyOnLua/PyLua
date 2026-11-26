@@ -1,0 +1,41 @@
+# 422: 类下标 C[key]——类自身的 __class_getitem__（隐式类方法；classmethod 写法同效）。
+# 期望输出由 CPython 3.15.2 生成。
+class Box:
+    def __class_getitem__(cls, item):
+        return (cls.__name__, item)
+
+class BoxCM:
+    @classmethod
+    def __class_getitem__(cls, item):
+        return [cls.__name__, item]
+
+class Sub(Box):
+    pass
+
+print(Box[int], BoxCM[str], Sub[float])
+print(Box[(int, str)], Box[Box[bytes]])
+
+class Named:
+    def __class_getitem__(cls, item):
+        return item
+
+print(Named['x'] == 'x', Named[3])
+
+class NoGetItem:
+    pass
+
+# 注：内建类型的下标（int[str]、list[int]）在 types 模块落地后另有用例
+try:
+    NoGetItem[int]
+except TypeError as e:
+    print('TypeError:', e)
+
+def f():
+    class Local:
+        def __class_getitem__(cls, item):
+            return cls.__qualname__, item
+    return Local
+
+print(f()[None])
+# 建类时普通函数已被包成 classmethod：经类访问得到绑定到类的方法
+print(Box.__class_getitem__(1), Sub.__class_getitem__(2), BoxCM.__class_getitem__('q'))

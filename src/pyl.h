@@ -220,18 +220,33 @@ struct Proto {
   ICSlot* ics;                    // 内联缓存侧表（懒分配，长度 ncode）
   uint8_t numparams; uint8_t ndefaults; uint8_t is_vararg; uint8_t has_kwargs;
   uint8_t maxstack; uint32_t flags;
+  Str* doc;         // 函数文档串（.plc v8+ 追加段；null=无）
+  Str* qualname;    // 限定名（.plc v8+；null=无，如模块 Proto）——GC trav 挂根
+  uint32_t first_line;  // def/class 语句行（.plc v8+；0=未知）
   Str* annot;   // v0.12：注解源码串（ 分隔 name/src 对；null=无注解——GC trav 挂根）
 };
 enum ProtoFlags : uint32_t { PF_GENERATOR = 1, PF_CLASSBODY = 2, PF_VARARGS = 4 };
+// attrs：函数属性字典=__dict__（惰性建；nullptr=从未挂过属性）——__wrapped__/任意属性
+// slots：槽位属性的覆写（__name__/__qualname__/__doc__/__module__；惰性建）。CPython 里这些是
+// 函数对象上的 getset 槽位、不进 __dict__，故与 attrs 分开存
 struct Function { GCObject h; Proto* p; Upvalue** upvals; uint8_t nupvals; List* defaults;
-                  List* kw_defaults; };  // kw_defaults：仅关键字形参默认值（VAL_NONE=必填）
+                  List* kw_defaults; Dict* attrs; Dict* slots; };  // kw_defaults：仅关键字形参默认值（VAL_NONE=必填）
 using NativeFn = Value (*)(VM& vm, uint32_t args_base, int nargs, Dict* kw);  // 索引式栈参数 + 关键字参数
 struct Native   { GCObject h; Str* name; NativeFn fn; void* user; };  // user：宿主绑定层桥接载荷
 struct Bound    { GCObject h; Value self; Value func; };
 enum WrapKind : uint8_t { W_PROPERTY, W_CLASSMETHOD, W_STATICMETHOD };
 struct Wrapper  { GCObject h; uint8_t kind; Value a, b; };  // property: a=fget b=fset; class/static: a=fn
-struct Type     { GCObject h; Str* name; Dict* dict; Type** mro; uint16_t nmro; uint8_t prim_kind; };
-struct Instance { GCObject h; Type* type; Dict* attrs; uint32_t attrs_version; };
+// meta：元类（vm_create 收尾统一置 type，脚本类建类时按基类推导；nullptr 只出现在 vm_create
+// 建立 type 对象之前的窗口）。bases/nbases：直接基类数组（内联在 mro 容量之后；零基类的
+// 脚本类记注入的 object；内建类型不记、按其 MRO 推出）。qualname：限定名（CPython 3.13+ 里是
+// 类对象的槽位，不在类字典；内建类型=类名）。
+// tp_flags：类对象钩子与特性标志（建类时算好，热路径只做位测）。payload_kind：实例携带的
+// 内建载荷种类（0xFF=无）。
+struct Type     { GCObject h; Str* name; Dict* dict; Type** mro; Type* meta; Type** bases; Str* qualname;
+                  uint16_t nmro; uint8_t prim_kind; uint8_t tp_flags; uint8_t payload_kind; uint32_t nbases; };
+enum TypeFlags : uint8_t { TF_HAS_NEW = 1 };  // MRO 里有 object 之外的 __new__：实例化先调 __new__（建类时算）
+// payload：内建载荷（内建类型子类的实例携带一个普通内建值；VAL_UNDEF=无）
+struct Instance { GCObject h; Type* type; Dict* attrs; uint32_t attrs_version; Value payload; };
 struct Module   { GCObject h; Str* name; Dict* globals; };
 struct Iter     { GCObject h; Value src; int64_t pos; uint64_t gen; };
 struct Super    { GCObject h; Type* cls; Value obj; };  // super() 代理：从 cls 之后沿 MRO 查找
@@ -901,6 +916,9 @@ bool     pyl_ne(VM& vm, Value a, Value b, uint32_t dst);
 int      pyl_cmp(VM& vm, Value a, Value b);     // -1/0/1，不可比较时 throw
 int      pyl_cmp(VM& vm, Value a, Value b, uint32_t dst, uint8_t cmpop);  // B 轨
 PrimKind pyl_prim_kind(VM& vm, Value v);
+// 元类判定：类的 MRO 里含 type（type 自身除外——它由内建构造入口接住；object 的 MRO 不含 type）。
+// 调用元类 = 建类。不依赖 prim_kind：type 在 VM 里仍带内建类型标记，只是脚本可以继承它
+bool type_is_meta(VM& vm, Type* t);
 Value    type_find_attr(VM& vm, Type* t, Str* name);   // mro 顺序类属性查找，未命中 VAL_UNDEF
 int      pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw);  // IC 消费：1=方法 2=值 3=慢路径（自身不重入）
 int      pyl_pcall(VM& vm, Value f, Value* args, uint32_t nargs, Value* out);  // 0 ok / 1 err(out=exc)
@@ -952,7 +970,7 @@ Value pyl_call_kw(VM& vm, Value f, Value* args, uint32_t nargs, Dict* kw);
 Value pyl_make_module_fn(VM& vm, Proto* p, Dict* env);  // 模块顶层闭包：proto 包 0 号 upvalue=env 的零参函数（eval/exec/REPL 同型）
 uint32_t pyl_utf8_get(const uint8_t* p, uint32_t avail, uint32_t* adv);  // 快解码码点（容错：截断/非法→adv=1+U+FFFD；codec.cpp）
 Value pyl_type_of(VM& vm, Value v);        // type(x) 单参逻辑（prim_type_call PK_TYPE 复用；2026-11-23 type 改类对象暴露）
-Value pyl_create_class_call(VM& vm, uint32_t args_base, int nargs);  // type(name, bases, dict) 三参建类（__create_class__ 同体）
+Value pyl_create_class_call(VM& vm, uint32_t args_base, int nargs, Dict* kw = nullptr);  // type(name, bases, dict, **kwds) 三参建类（__create_class__ 同体；可重入）
 [[noreturn]] void pyl_throw(VM& vm, Value exc);
 [[noreturn]] void pyl_error(VM& vm, ExcKind kind, const char* fmt, ...) __attribute__((format(printf, 3, 4)));
 // 预置 MemoryError 单例直抛（零分配，2026-11-24）：分配器失败点统一入口——vm.err=
@@ -1029,12 +1047,18 @@ void   pyl_dump_proto(Proto* p, FILE* f, int indent);      // 反汇编
 int    pyl_inst_reg_hi(Instruction inst);
 int    pyl_code_reg_bound(const Instruction* code, uint32_t n);
 
-// .plc 序列化（compiler/serial.cpp）；plain=true 输出 v2 明文（调试），默认 v3 M6 加密；
-// strip=true 脱敏（source/module_name 泛化、行号清零——防诊断信息泄露，推荐搭配 v3）
+// .plc 序列化（compiler/serial.cpp）；plain=true 输出明文（调试），默认 M6 加密；
+// strip=true 脱敏（source/module_name 泛化——防诊断信息泄露，推荐搭配加密）。
+// 版本：明文 8 / 加密 9（v8 起每 Proto 尾部追加 doc、qualname、first_line）；旧 1–7 仍可读
+#define PYL_PLC_VER_PLAIN 8
+#define PYL_PLC_VER_CRYPT 9
 bool pyl_serialize(VM& vm, Proto* p, const char* path, bool plain = false, bool strip = false);
 Proto* pyl_deserialize(VM& vm, const char* path);
 // v0.13：内存源变体（.plz 内 .plc 导入共用；data 归调用方，origin 仅诊断用）
 Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* origin);
+// .plc 版本号（"PyL\0" 之后的 u32）；非 .plc 头或尺寸不足返回 0。邻位缓存据此判新旧：
+// 低于 PYL_PLC_VER_PLAIN 的缓存缺 doc/qualname/first_line，视同陈旧
+uint32_t pyl_plc_version(const uint8_t* data, size_t sz);
 
 // 运行时内置注册（runtime/）
 // 异步 socket 底座（core/aio.cpp，v0.9；v0.10 per-VM 化）：平台最优后端（Win=IOCP /

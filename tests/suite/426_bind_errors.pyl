@@ -1,0 +1,80 @@
+# 426: 实参绑定报错文案（CPython 3.15 同型）：函数名用限定名；缺必填实参列全清单并计数；
+# 先报位置形参、没有才报仅关键字形参。期望输出由 CPython 3.15.2 生成。
+def show(label, fn):
+    try:
+        fn()
+    except TypeError as e:
+        print(label, '->', e)
+
+def p1(a):
+    pass
+
+def p2(a, b):
+    pass
+
+def p3(a, b, c):
+    pass
+
+def k1(*, k):
+    pass
+
+def k2(*, k, m):
+    pass
+
+def k3(*, k, m, n):
+    pass
+
+def mix11(a, *, k):
+    pass
+
+def mix23(a, b, *, k, m, n):
+    pass
+
+def defaults(a, b=1, c=2):
+    pass
+
+def var(a, b, *args):
+    pass
+
+def kwonly_default(a, *, k=1, m):
+    pass
+
+class C:
+    def m(self, a, b):
+        pass
+
+    @staticmethod
+    def sm(x):
+        pass
+
+    @classmethod
+    def cm(cls, x):
+        pass
+
+def outer():
+    def inner(x):
+        pass
+    return inner
+
+show('p1', p1)
+show('p2', p2)
+show('p3', p3)
+show('k1', k1)
+show('k2', k2)
+show('k3', k3)
+show('mix11', mix11)
+show('mix23', mix23)
+show('defaults', defaults)
+show('var', var)
+show('kwonly_default', kwonly_default)
+show('method', C().m)
+show('static', C.sm)
+show('classmethod', C.cm)
+show('nested', outer())
+show('lambda', lambda x: 0)
+show('multiple values', lambda: p2(1, a=2))
+show('method multiple', lambda: C().m(1, a=2))
+show('unexpected kw', lambda: p1(1, z=2))
+show('too many', lambda: p1(1, 2))
+show('too many one', lambda: p2(1, 2, 3))
+show('method too many', lambda: C().m(1, 2, 3))

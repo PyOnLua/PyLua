@@ -1,0 +1,13 @@
+__main__ A B C.D C.D.m.<locals>.E
+<class '__main__.A'> <class '__main__.B'> <class '__main__.C.D'> <class 'int'> <class 'type'> <class 'object'> <class 'ValueError'>
+True True True True
+True True True True None
+True True True True
+__main__ None True False
+__main__ custom.D2 <class '__main__.custom.D2'> False
+__main__ E2 (<class 'object'>,) <class '__main__.E2'>
+builtins int True True
+A B E doc
+f.<locals>.G <class '__main__.f.<locals>.G'>
+<class 'pkg.Renamed'> Renamed pkg
+explicit <class 'explicit.H'>

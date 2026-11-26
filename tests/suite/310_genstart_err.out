@@ -1,5 +1,5 @@
-arity: g2() missing required positional argument: 'b'
+arity: g2() missing 1 required positional argument: 'b'
 dead-after-err
-kwonly: gk() missing required keyword-only argument: 'k'
+kwonly: gk() missing 1 required keyword-only argument: 'k'
 thunk: thud
 alive

@@ -250,6 +250,7 @@ Value pyl_make_exc(VM& vm, ExcKind kind, const char* msg) {  // notneedpin
   in->attrs = nullptr;  // 【审计 P2 2026-11-22】先置空再分配：gc_alloc 不清零——attrs 若是
                         // 垃圾指针，已链入 objects 的半建实例被任何一次回收扫到即遍历野
                         // 指针（precall T_TYPE 路径同型）
+  in->payload = VAL_UNDEF;  // 无内建载荷（内建继承阶段填充）
   in->attrs = pyl_new_dict(vm);
   Value m = v_ptrv(pyl_str_new(vm, msg, (uint32_t)strlen(msg), false));
   Value at = v_ptrv(pyl_new_tuple(vm, &m, 1));
@@ -1238,6 +1239,20 @@ static int push_pyframe(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs,
 
 // 参数绑定：positional/defaults/*args/**kwargs/仅关键字（Python 语义）
 // 帧布局契约：base[0..params) 位置形参 | [params] *args | [params+vararg] **kw | 其后 kwonly 形参
+// "缺必填实参"报错里的名字清单（CPython 同型）：1 个 → 'a'；2 个 → 'a' and 'b'；
+// 3 个起 → 'a', 'b', and 'c'。缓冲区不够时截断
+static void missing_names(char* buf, size_t cap, const char* const* names, uint32_t n) {
+  size_t off = 0;
+  buf[0] = 0;
+  for (uint32_t i = 0; i < n && off + 1 < cap; i++) {
+    const char* sep = (i == 0) ? "" : (i == n - 1 ? (n == 2 ? " and " : ", and ") : ", ");
+    int w = snprintf(buf + off, cap - off, "%s'%s'", sep, names[i]);
+    if (w < 0) break;
+    off += (size_t)w;
+    if (off >= cap) { off = cap - 1; buf[off] = 0; }
+  }
+}
+
 static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, Dict* kw) {
   Coroutine* co = vm.co;
   Proto* p = fn->p;
@@ -1248,12 +1263,13 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
 
   if (nargs > params && !p->is_vararg)
     pyl_error(vm, EXC_TYPE, "%s() takes %u positional argument%s but %u %s given",
-              p->name ? p->name->data : "<function>", params, params == 1 ? "" : "s",
+              p->qualname ? p->qualname->data : (p->name ? p->name->data : "<function>"), params, params == 1 ? "" : "s",
               nargs, nargs == 1 ? "was" : "were");
 
   uint32_t np = nargs < params ? nargs : params;
-  // 快路径：实参恰等于位置形参，无默认/可变/仅关键字——实参已在槽位，零拷贝
-  if (nargs == params && !p->is_vararg && !p->has_kwargs && p->nkwonly == 0 &&
+  // 快路径：实参恰等于位置形参，无默认/可变/仅关键字——实参已在槽位，零拷贝。带关键字实参时不走
+  // （原先漏判 kw：f(1, z=2) 对无形参可匹配的函数被静默接受——多余的关键字实参应在慢路径报错）
+  if (nargs == params && !kw && !p->is_vararg && !p->has_kwargs && p->nkwonly == 0 &&
       (!fn->defaults || fn->defaults->size == 0)) {
     for (uint32_t i = params; i < p->maxstack; i++) co->stack[fb + i] = VAL_UNDEF;
     return;
@@ -1326,7 +1342,7 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
             // 此前静默覆盖（2026-11-25，核实"高危 20"时对照发现：g(1, x=9) 返回 (9, …)）
             if (j < np)
               pyl_error(vm, EXC_TYPE, "%s() got multiple values for argument '%s'",
-                        p->name ? p->name->data : "<function>", name->data);
+                        p->qualname ? p->qualname->data : (p->name ? p->name->data : "<function>"), name->data);
             co->stack[fb + j] = vv;
             matched = true;
             break;
@@ -1347,26 +1363,42 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
           dict_set(vm, (Dict*)v_ptr(co->stack[fb + params + (p->is_vararg ? 1 : 0)]), kk, vv);
         } else {
           pyl_error(vm, EXC_TYPE, "%s() got an unexpected keyword argument '%s'",
-                    p->name ? p->name->data : "<function>", name->data);
+                    p->qualname ? p->qualname->data : (p->name ? p->name->data : "<function>"), name->data);
         }
       }
     }
   }
-  // 位置形参必填复查（kw 匹配之后——纯 kw 调用的 x 等在此已填；哨兵 VAL_UNDEF）
-  for (uint32_t i = 0; i < params; i++) {
-    if (co->stack[fb + i] == VAL_UNDEF) {
+  // 必填实参复查（kw 匹配之后——纯 kw 调用的 x 等在此已填；哨兵 VAL_UNDEF = 必填，VAL_NONE 是
+  // 合法默认值 None）。文案同 CPython：先报缺的位置形参（全部列出），没有才报缺的仅关键字形参
+  {
+    const char* miss[256] = {};
+    uint32_t nmiss = 0;
+    for (uint32_t i = 0; i < params && nmiss < 256; i++) {
+      if (co->stack[fb + i] != VAL_UNDEF) continue;
       const char* pname = "?";
       if (p->param_names && i < p->nparam_names && p->param_names[i]) pname = p->param_names[i]->data;
-      pyl_error(vm, EXC_TYPE, "%s() missing required positional argument: '%s'",
-                p->name ? p->name->data : "<function>", pname);
+      miss[nmiss++] = pname;
     }
-  }
-  for (uint32_t j = 0; j < nkw; j++) {
-    if (co->stack[fb + firstfree + j] == VAL_UNDEF) {  // 必填哨兵 = VAL_UNDEF（VAL_NONE 是合法默认值 None）
+    if (nmiss) {
+      char names[480];
+      missing_names(names, sizeof names, miss, nmiss);
+      pyl_error(vm, EXC_TYPE, "%s() missing %u required positional argument%s: %s",
+                p->qualname ? p->qualname->data : (p->name ? p->name->data : "<function>"),
+                nmiss, nmiss == 1 ? "" : "s", names);
+    }
+    nmiss = 0;
+    for (uint32_t j = 0; j < nkw && nmiss < 256; j++) {
+      if (co->stack[fb + firstfree + j] != VAL_UNDEF) continue;
       const char* kname = "?";
       if (p->kwonly_names && j < p->nkwonly && p->kwonly_names[j]) kname = p->kwonly_names[j]->data;
-      pyl_error(vm, EXC_TYPE, "%s() missing required keyword-only argument: '%s'",
-                p->name ? p->name->data : "<function>", kname);
+      miss[nmiss++] = kname;
+    }
+    if (nmiss) {
+      char names[480];
+      missing_names(names, sizeof names, miss, nmiss);
+      pyl_error(vm, EXC_TYPE, "%s() missing %u required keyword-only argument%s: %s",
+                p->qualname ? p->qualname->data : (p->name ? p->name->data : "<function>"),
+                nmiss, nmiss == 1 ? "" : "s", names);
     }
   }
   for (uint32_t i = firstfree + nkw; i < p->maxstack; i++) co->stack[fb + i] = VAL_UNDEF;
@@ -1662,7 +1694,7 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
       return bytes_ctor(vm, t->prim_kind == PK_BYTEARRAY, args_base, a0, nargs);
     case PK_TYPE: {  // type(x) 取类型 / type(name, bases, dict) 动态建类（2026-11-23：
       // type 改类对象暴露后的构造承接——default 落 VAL_UNDEF 会写空槽，必须显式接住）
-      if (nargs == 3) return pyl_create_class_call(vm, args_base, nargs);
+      if (nargs == 3) return pyl_create_class_call(vm, args_base, nargs, kw);
       if (nargs != 1) pyl_error(vm, EXC_TYPE, "type() takes 1 or 3 arguments");
       return pyl_type_of(vm, a0);
     }
@@ -1744,12 +1776,41 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw) {
       // top 之上建帧）。实例建出即写回栈槽，不入保活表（_tmp）
       // nopin: in 经 instv = v_ptrv(in) 写入 co->stack[func_idx]（栈槽即根），其间没有 GC 点
       PinGuard pt(vm, v_ptrv(t));  // 同一 pin 槽（top=func_idx+nargs+2），守卫形态
-      Instance* in = (Instance*)gc_alloc_tmp(vm, T_INSTANCE, sizeof(Instance));
-      in->type = t;
-      in->attrs_version = 0;  // 未初始化读修复（2026-11-23）：gc_alloc 不清零
-      in->attrs = nullptr;
-      Value instv = v_ptrv(in);
-      co->stack[func_idx] = instv;
+      Value instv;
+      if (t->tp_flags & TF_HAS_NEW) {
+        // 用户自定义了 __new__（隐式静态方法，建类时已包成 staticmethod）：以 (cls, *args, **kwds)
+        // 调用。返回值是本类实例才接着调 __init__；否则原样返回、不调 __init__（CPython type.__call__
+        // 同型）。调用期间 callee 槽仍持有 t（栈根）；结果到手即写回该槽成根
+        Value newf = type_find_attr(vm, t, pyl_str_c(vm, "__new__"));
+        if (v_is_ptr(newf) && v_ptr(newf)->tt == T_WRAPPER) newf = ((Wrapper*)v_ptr(newf))->a;
+        stack_grow(vm, co, func_idx + nargs + 3);
+        for (uint32_t i = nargs; i >= 1; i--)
+          co->stack[func_idx + 1 + i] = co->stack[func_idx + i];  // 实参右移一位，最高写到 func_idx+nargs+1
+        co->stack[func_idx + 1] = v_ptrv(t);
+        Value obj = kw ? pyl_call_kw(vm, newf, co->stack + func_idx + 1, nargs + 1, kw)
+                       : pyl_call(vm, newf, co->stack + func_idx + 1, nargs + 1);
+        co->stack[func_idx] = obj;
+        bool is_inst = false;
+        if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE) {
+          Type* ot = ((Instance*)v_ptr(obj))->type;
+          for (uint32_t i = 0; i < ot->nmro && !is_inst; i++) is_inst = ot->mro[i] == t;
+        }
+        if (!is_inst) {
+          gc_check(vm);
+          return PRE_NATIVE_DONE;
+        }
+        // 实参移回原位（func_idx+1..func_idx+nargs）：下方 __init__ 的移位逻辑按原布局取实参
+        for (uint32_t i = 1; i <= nargs; i++) co->stack[func_idx + i] = co->stack[func_idx + 1 + i];
+        instv = obj;
+      } else {
+        Instance* in = (Instance*)gc_alloc_tmp(vm, T_INSTANCE, sizeof(Instance));
+        in->type = t;
+        in->attrs_version = 0;  // 未初始化读修复（2026-11-23）：gc_alloc 不清零
+        in->attrs = nullptr;
+        in->payload = VAL_UNDEF;  // 无内建载荷（内建继承阶段填充）
+        instv = v_ptrv(in);
+        co->stack[func_idx] = instv;
+      }
       Value init = type_find_attr(vm, t, pyl_str_c(vm, "__init__"));
       if (init != VAL_UNDEF) {
         // __init__(self, ...)：实例作为首参
@@ -1759,7 +1820,9 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw) {
         co->stack[func_idx + 1] = instv;
         if (kw) pyl_call_kw(vm, init, co->stack + func_idx + 1, nargs + 1, kw);
         else pyl_call(vm, init, co->stack + func_idx + 1, nargs + 1);
-      } else if (nargs > 0) {
+      } else if (nargs > 0 && !(t->tp_flags & TF_HAS_NEW)) {
+        // CPython object.__init__ 同型：__new__ 与 __init__ 都没覆盖时多余实参才报错；
+        // 覆盖了 __new__（没覆盖 __init__）则实参全归 __new__ 处理，这里不报
         pyl_error(vm, EXC_TYPE, "%s() takes no arguments", t->name ? t->name->data : "type");
       }
       gc_check(vm);  // 同上：precall 内不截保活表——native 调用窗里截断会放掉它还在用的根
@@ -2519,6 +2582,8 @@ enter_loop:;
       fn->nupvals = child->nupvals;
       fn->defaults = nullptr;
       fn->kw_defaults = nullptr;
+      fn->attrs = nullptr;  // 函数属性字典：惰性建
+      fn->slots = nullptr;  // 槽位属性覆写：惰性建
       fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));
       Function* parent = (Function*)v_ptr(*ci->func);
       // 半建 fn 在 find_open_upval 分配期间无根——分配不触发回收，无需 pin；槽下标经
@@ -3501,6 +3566,8 @@ Value pyl_make_module_fn(VM& vm, Proto* p, Dict* env) {  // notneedpin
   fn->nupvals = 1;
   fn->defaults = nullptr;
   fn->kw_defaults = nullptr;
+  fn->attrs = nullptr;  // 函数属性字典：惰性建
+  fn->slots = nullptr;  // 槽位属性覆写：惰性建
   fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));
   fn->upvals[0] = nullptr;  // 先清槽：gc_alloc 不清零——半建 fn 被回收扫到时不读垃圾
                            // upvals[0]（gc_trav_function 判空化为第二道防线）

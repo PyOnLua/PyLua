@@ -1,0 +1,113 @@
+# 423: 基类表解析——__mro_entries__、__orig_bases__。期望输出由 CPython 3.15.2 生成。
+def attempt(label, fn):
+    try:
+        r = fn()
+        print(label, '->', r)
+    except TypeError as e:
+        print(label, '-> TypeError:', e)
+
+class Base:
+    pass
+
+class Other:
+    pass
+
+class Plain:
+    pass
+
+class Alias:
+    def __init__(self, name):
+        self.name = name
+
+    def __mro_entries__(self, bases):
+        return (Base,)
+
+class ViaInstance(Alias('a')):
+    pass
+
+print(ViaInstance.__bases__ == (Base,), ViaInstance.__orig_bases__[0].name, ViaInstance.__mro__[1] is Base)
+
+class OldStyle:
+    def __mro_entries__(self, bases):
+        return (Base,)
+
+class OldStyleCM:
+    @classmethod
+    def __mro_entries__(cls, bases):
+        return (Base,)
+
+attempt('class hook', lambda: type('E', (OldStyle,), {}).__bases__ == (Base,))
+attempt('class hook classmethod', lambda: type('E2', (OldStyleCM,), {}).__bases__ == (Base,))
+
+calls = []
+# 注：3.15 的 typing.NamedTuple 形参带仅位置标记（typename, fields, /）——本 VM 尚不支持，这里去掉
+def NamedTuple(typename, fields):
+    raise NotImplementedError
+
+def _nmt(bases):
+    calls.append(len(bases))
+    return (Other,)
+
+NamedTuple.__mro_entries__ = _nmt
+class P(NamedTuple):
+    pass
+
+print(P.__bases__ == (Other,), P.__orig_bases__[0] is NamedTuple, calls)
+calls.clear()
+
+class D(Alias('a'), NamedTuple):
+    pass
+
+print(D.__bases__ == (Base, Other), len(D.__orig_bases__), calls)
+
+class Multi:
+    def __mro_entries__(self, bases):
+        return ()
+
+class G(Multi()):
+    pass
+
+print(G.__bases__ == (object,), len(G.__orig_bases__))
+
+class F(Base):
+    pass
+
+print('no replace:', hasattr(F, '__orig_bases__'))
+attempt('int base', lambda: type('X', (42,), {}))
+attempt('plain instance base', lambda: type('X', (object(),), {}))
+attempt('user instance base', lambda: type('X', (Plain(),), {}))
+attempt('class + object()', lambda: type('X', (Base, object()), {}))
+attempt('object() + user instance', lambda: type('X', (object(), Plain()), {}))
+
+class BadRet:
+    def __mro_entries__(self, bases):
+        return 42
+
+attempt('bad mro_entries return', lambda: type('X', (BadRet(),), {}))
+
+class StillBad:
+    def __mro_entries__(self, bases):
+        return (Base, 7)
+
+attempt('mro_entries yields non-class', lambda: type('X', (StillBad(),), {}))
+attempt('hook + non-class left', lambda: type('X', (StillBad(), object()), {}))
+
+class HookOK:
+    def __mro_entries__(self, bases):
+        return (Base,)
+
+attempt('hook then non-class no hook', lambda: type('X', (HookOK(), Plain()), {}))
+# 注：类语句里直接写非类基类（class Y(42):）的报错取决于元类推导，另见阶段 3 的用例
+
+# 钩子里跑回收：建到一半的类与替换后的基类表不能被收掉
+import gc
+class GCHook:
+    def __mro_entries__(self, bases):
+        for i in range(3):
+            gc.collect()
+        return (Base,)
+
+class AfterGC(GCHook()):
+    tag = object()
+
+print(AfterGC.__bases__ == (Base,), AfterGC.tag is not None)

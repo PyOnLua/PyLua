@@ -178,6 +178,8 @@ void rt_run_prelude(VM& vm) {
   fn->nupvals = 1;
   fn->defaults = nullptr;
   fn->kw_defaults = nullptr;  // 字段不归零：漏初始化 = bind_args 解引用垃圾指针（本轮教训）
+  fn->attrs = nullptr;        // 函数属性字典：惰性建（同上，不归零即垃圾指针）
+  fn->slots = nullptr;        // 槽位属性覆写：惰性建（同上）
   fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));
   Upvalue* u = (Upvalue*)gc_alloc(vm, T_UPVAL, sizeof(Upvalue));
   u->closed = v_ptrv(vm.builtins);
@@ -249,6 +251,8 @@ static Module* exec_std_module(VM& vm, const char* name, Proto* p) {
   fn->nupvals = 1;
   fn->defaults = nullptr;
   fn->kw_defaults = nullptr;
+  fn->attrs = nullptr;  // 函数属性字典：惰性建
+  fn->slots = nullptr;  // 槽位属性覆写：惰性建
   fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));
   Upvalue* u = (Upvalue*)gc_alloc(vm, T_UPVAL, sizeof(Upvalue));
   u->closed = v_ptrv(m->globals);

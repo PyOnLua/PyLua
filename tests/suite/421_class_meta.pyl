@@ -1,0 +1,42 @@
+# 421: 类内省（一）——__module__/__qualname__/__mro__/__bases__/__base__/__dict__、类 repr。
+# 期望输出由 CPython 3.15.2 生成。
+class A:
+    pass
+
+class B(A):
+    """doc"""
+
+class C:
+    class D:
+        def m(self):
+            class E:
+                pass
+            return E
+
+print(A.__module__, A.__qualname__, B.__qualname__, C.D.__qualname__, C.D().m().__qualname__)
+print(repr(A), repr(B), repr(C.D), repr(int), repr(type), repr(object), repr(ValueError))
+print(A.__mro__ == (A, object), B.__mro__[0] is B, B.__mro__[1] is A, B.__mro__[2] is object)
+print(A.__bases__ == (object,), B.__bases__ == (A,), A.__base__ is object, B.__base__ is A, object.__base__)
+print(int.__bases__ == (object,), bool.__bases__ == (int,), object.__bases__ == (), type.__bases__ == (object,))
+print(A.__dict__['__module__'], A.__dict__.get('__qualname__'), '__module__' in vars(B), '__qualname__' in vars(B))
+D2 = type('D2', (), {'__qualname__': 'custom.D2'})
+print(D2.__module__, D2.__qualname__, repr(D2), '__qualname__' in D2.__dict__)
+E2 = type('E2', (), {})
+print(E2.__module__, E2.__qualname__, E2.__bases__, repr(E2))
+print(int.__module__, int.__qualname__, int.__mro__ == (int, object), int.__base__ is object)
+print(A.__name__, B.__name__, C.D().m().__name__, B.__doc__)
+
+def f():
+    class G:
+        pass
+    return G
+
+print(f().__qualname__, repr(f()))
+B.__module__ = 'pkg'
+B.__qualname__ = 'Renamed'
+print(repr(B), B.__qualname__, B.__module__)
+
+class H:
+    __module__ = 'explicit'
+
+print(H.__module__, repr(H))

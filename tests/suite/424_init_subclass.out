@@ -1,0 +1,12 @@
+[('Sub', {'foo': 1, 'bar': 2})] {'foo': 1, 'bar': 2} True
+True False
+True False
+{'baz': 3} 3
+True R
+kwds no override -> TypeError: Z.__init_subclass__() takes no keyword arguments
+kwds no override, class stmt -> TypeError: stmt_kwds.<locals>.Q.__init_subclass__() takes no keyword arguments
+[['a', 'b', 'c']]
+[('Outer.Inner', ['Inner', 'Probe', 'object'], '__main__')]
+[('cm', 'CSub'), ('cm', 'CSub2')]
+83 89 True
+True ['__module__', '__firstlineno__'] ['__module__']

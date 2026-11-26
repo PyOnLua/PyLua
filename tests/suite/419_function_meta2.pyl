@@ -1,0 +1,49 @@
+# 419: 函数元数据（二）——__doc__、__qualname__、__firstlineno__（期望输出由 CPython 3.15.2 生成）
+"""module doc"""
+print(__doc__)
+
+def top():
+    """Top doc."""
+    return 1
+
+def nodoc():
+    pass
+
+class C:
+    """Class doc."""
+    def m(self):
+        """method doc"""
+        pass
+
+    class Inner:
+        def im(self):
+            pass
+
+def outer():
+    def inner():
+        pass
+    return inner
+
+def deco(f):
+    return f
+
+@deco
+def decorated():
+    pass
+
+def uses_global_doc():
+    return __doc__
+
+class D:
+    def only_doc(self):
+        """just a doc"""
+
+print(top.__doc__, repr(nodoc.__doc__), D.only_doc.__doc__)
+print(C.__doc__, C.m.__doc__)
+print(top.__qualname__, C.m.__qualname__, C.Inner.im.__qualname__, outer().__qualname__)
+print((lambda: 0).__qualname__, decorated.__qualname__)
+# 注：函数没有 __firstlineno__（CPython 里那是类对象的属性）；函数的首行号在 __code__.co_firstlineno
+print(uses_global_doc(), D().only_doc())
+f = nodoc
+f.__doc__ = 'assigned'
+print(f.__doc__, nodoc.__doc__, '__doc__' in f.__dict__)

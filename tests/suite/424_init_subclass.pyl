@@ -1,0 +1,94 @@
+# 424: __init_subclass__ 与类头关键字参数（3.11+）、类的 __firstlineno__（3.13+）。
+# 期望输出由 CPython 3.15.2 生成。
+def attempt(label, fn):
+    try:
+        r = fn()
+        print(label, '->', r)
+    except TypeError as e:
+        print(label, '-> TypeError:', e)
+
+order = []
+
+class Base:
+    def __init_subclass__(cls, **kw):
+        order.append((cls.__name__, kw))
+        cls.seen = kw
+
+class Sub(Base, foo=1, bar=2):
+    pass
+
+print(order, Sub.seen, Sub.__bases__ == (Base,))
+print('__init_subclass__' in Base.__dict__, '__init_subclass__' in Sub.__dict__)
+print(Sub.__init_subclass__() is None, Sub.__init_subclass__ is Base.__init_subclass__)
+
+class Leaf(Sub, baz=3):
+    pass
+
+print(Leaf.seen, len(order))
+
+# 返回值被忽略（3.13+）
+class Ret:
+    def __init_subclass__(cls):
+        return 'x'
+
+print(Ret.__name__ is not None, type('R', (Ret,), {}).__name__)
+
+# 没有自定义钩子却带关键字参数
+attempt('kwds no override', lambda: type('Z', (), {}, foo=1))
+def stmt_kwds():
+    class Q(foo=1):
+        pass
+    return Q
+attempt('kwds no override, class stmt', stmt_kwds)
+
+# 元组形式：关键字参数按出现顺序
+kwd_order = []
+class Rec:
+    def __init_subclass__(cls, **kw):
+        kwd_order.append(list(kw))
+
+extra = {'b': 2, 'c': 3}
+class WithExpand(Rec, a=1, **extra):
+    pass
+
+print(kwd_order)
+
+# __init_subclass__ 里能看到正在建的类的 MRO / __qualname__ / __orig_bases__
+info = []
+class Probe:
+    def __init_subclass__(cls):
+        info.append((cls.__qualname__, [b.__name__ for b in cls.__mro__], cls.__module__))
+
+class Outer:
+    class Inner(Probe):
+        pass
+
+print(info)
+
+# 继承到的 __init_subclass__ 每次建子类都调用；classmethod 写法同效
+class CM:
+    @classmethod
+    def __init_subclass__(cls, **kw):
+        order.append(('cm', cls.__name__))
+
+class CSub(CM, k=1):
+    pass
+
+class CSub2(CSub):
+    pass
+
+print(order[-2:])
+
+# __firstlineno__
+class Fl:
+    pass
+
+def deco(cls):
+    return cls
+
+@deco
+class Deco:
+    pass
+
+print(Fl.__firstlineno__, Deco.__firstlineno__, Fl.__dict__['__firstlineno__'] is Fl.__firstlineno__)
+print('__firstlineno__' in Sub.__dict__, list(Fl.__dict__)[0:2], list(type('Dyn', (), {}).__dict__)[:1])

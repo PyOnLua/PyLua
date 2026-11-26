@@ -322,6 +322,8 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
   fn->nupvals = 1;
   fn->defaults = nullptr;
   fn->kw_defaults = nullptr;
+  fn->attrs = nullptr;  // 函数属性字典：惰性建
+  fn->slots = nullptr;  // 槽位属性覆写：惰性建
   fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));
   Upvalue* u = (Upvalue*)gc_alloc(vm, T_UPVAL, sizeof(Upvalue));
   u->closed = v_ptrv(m->globals);
@@ -500,7 +502,10 @@ Module* pyl_import_module(VM& vm, Str* name) {
         uint32_t blen = 0;
         char* bc = read_file(plc_path.c_str(), &blen);
         if (bc) {
-          Proto* q = pyl_deserialize_buf(vm, (const uint8_t*)bc, blen, plc_path.c_str());
+          // 版本低于 v8 的缓存缺 doc/qualname/first_line（旧二进制所留）→ 视同陈旧，重编译覆写
+          Proto* q = pyl_plc_version((const uint8_t*)bc, blen) >= PYL_PLC_VER_PLAIN
+                         ? pyl_deserialize_buf(vm, (const uint8_t*)bc, blen, plc_path.c_str())
+                         : nullptr;
           free(bc);
           if (q && !plc_cache_from(q, found))
             q = nullptr;  // 来源不一致（同茎 .pyl/.py 共用 .plc——非本源码所出）→ 视同陈旧

@@ -1,0 +1,39 @@
+# 420: 函数 __code__（最小代码对象）——co_name/co_qualname/co_filename/co_firstlineno/co_argcount。
+# 期望输出由 CPython 3.15.2 生成（repr 含地址，只测首尾）。
+def f(a, b=1):
+    "doc"
+    return a + b
+
+c = f.__code__
+print(c.co_name, c.co_qualname, c.co_argcount, c.co_firstlineno)
+print(c.co_filename.endswith('420_function_code.pyl'), f.__code__ is c)
+print(type(c).__name__)
+
+def g():
+    def h():
+        pass
+    return h
+
+print(g().__code__.co_qualname, g.__code__.co_name)
+print(c.co_filename == g.__code__.co_filename)
+print(repr(c).startswith('<code object f at 0x'), repr(c).endswith(', line 3>'))
+
+# 首行号记首个装饰器所在行（无装饰器=def/class 行）
+def deco(f):
+    return f
+
+@deco
+def decorated1():
+    pass
+
+@deco
+@deco
+def decorated2():
+    pass
+
+class Host:
+    @deco
+    def inner(self):
+        pass
+
+print(decorated1.__code__.co_firstlineno, decorated2.__code__.co_firstlineno, Host.inner.__code__.co_firstlineno)

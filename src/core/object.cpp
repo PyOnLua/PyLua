@@ -1,6 +1,7 @@
 // object.cpp — 对象构造器与值语义：容器、hash/eq/cmp、属性/下标/迭代协议。
 
 #include "../pyl.h"
+#include <vector>
 #ifdef _WIN32
 #include <io.h>           // _write（诊断输出）
 #else
@@ -9,6 +10,19 @@
 #endif
 
 namespace pyl {
+
+// 类对象上的 getset 属性与"静态类型"判定——定义在 pyl_getattr 之前；pyl_trygetattr（更靠前）
+// 也要用，故前置声明
+static bool type_getset_attr(VM& vm, Type* t, Str* name, Value* out);
+static bool type_is_static(VM& vm, Type* t);
+
+// 双下划线名粗筛：函数/类对象上的合成属性全是 dunder 名（最短 7 字节：__doc__、__mro__）。热路径上
+// 普通属性名只做这几字节判断，不做一串 str_eq（每个都是一次驻留表查找）
+static inline bool dunder_name(const Str* n, uint32_t minlen) {
+  uint32_t need = minlen < 2 ? 2 : minlen;
+  return n->len >= need && n->data[0] == '_' && n->data[1] == '_' &&
+         n->data[n->len - 1] == '_' && n->data[n->len - 2] == '_';
+}
 
 // notneedpin
 static uint64_t mix64(uint64_t x) {  // splitmix64 finalizer
@@ -1425,50 +1439,47 @@ int pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw) {  // notneedpin
 
 // super 代理属性查找：沿 obj 实际类型 MRO 中 cls 之后的区间
 static Value super_getattr(VM& vm, Super* sp, Str* name) {
-  Type* start = nullptr;
-  if (v_is_ptr(sp->obj) && v_ptr(sp->obj)->tt == T_INSTANCE) {
-    Type* t = ((Instance*)v_ptr(sp->obj))->type;
-    for (uint32_t i = 0; i < t->nmro; i++) {
-      if (t->mro[i] == sp->cls) {
-        start = t;  // 从 cls 之后继续
-        break;
-      }
-    }
-  }
-  if (!start)
+  // obj 是实例 → 沿其类型的 MRO；obj 是类 → 沿这个类自己的 MRO（super(Cls, SomeClass)，以及首参
+  // 是 cls 的方法里的零参 super()——__new__/classmethod/元类方法。CPython 同型：把类当作"实例"看
+  // 的属性，查的是类自身的 MRO 而非其元类的 MRO）
+  Type* t = nullptr;
+  if (v_is_ptr(sp->obj) && v_ptr(sp->obj)->tt == T_INSTANCE) t = ((Instance*)v_ptr(sp->obj))->type;
+  else if (v_is_ptr(sp->obj) && v_ptr(sp->obj)->tt == T_TYPE) t = (Type*)v_ptr(sp->obj);
+  if (!t)
     pyl_error(vm, EXC_TYPE, "super(cls, obj): obj is not an instance of cls");
   Value out = VAL_UNDEF;
-  Type* t = ((Instance*)v_ptr(sp->obj))->type;
   for (uint32_t i = 0; i < t->nmro; i++) {  // nokeep: 命中即返回，至多产出一个绑定方法
-    if (t->mro[i] == sp->cls) {
-      for (uint32_t j = i + 1; j < t->nmro; j++) {  // nokeep: 命中即返回，至多产出一个绑定方法
-        Dict* d = t->mro[j]->dict;
-        if (d && dict_get_str(vm, d, name, &out)) {
-          // 绑定 self（脚本/native 方法）或原值
-          if (v_is_ptr(out) && (v_ptr(out)->tt == T_FUNCTION || v_ptr(out)->tt == T_NATIVE)) {
-            Bound* b = (Bound*)gc_alloc(vm, T_BOUND, sizeof(Bound));
-            b->self = sp->obj;
-            b->func = out;
-            return v_ptrv(b);
-          }
-          if (v_is_ptr(out) && v_ptr(out)->tt == T_WRAPPER) {
-            Wrapper* w = (Wrapper*)v_ptr(out);
-            if (w->kind == W_PROPERTY) {
-              Value args[1] = {sp->obj};
-              return pyl_call(vm, w->a, args, 1);
-            }
-          }
-          return out;
+    if (t->mro[i] != sp->cls) continue;
+    for (uint32_t j = i + 1; j < t->nmro; j++) {  // nokeep: 命中即返回，至多产出一个绑定方法
+      Dict* d = t->mro[j]->dict;
+      if (!(d && dict_get_str(vm, d, name, &out))) continue;
+      if (v_is_ptr(out) && v_ptr(out)->tt == T_WRAPPER) {
+        Wrapper* w = (Wrapper*)v_ptr(out);
+        if (w->kind == W_STATICMETHOD) return w->a;  // 不绑定（__new__ 等隐式静态方法经 super 取到）
+        if (w->kind == W_CLASSMETHOD) {  // 绑定到类：obj 是实例则取其类型，是类则就是它
+          Value cls_v = v_is_ptr(sp->obj) && v_ptr(sp->obj)->tt == T_INSTANCE
+                            ? v_ptrv(((Instance*)v_ptr(sp->obj))->type) : sp->obj;
+          return bind_method(vm, cls_v, w->a);
         }
+        Value args[1] = {sp->obj};  // property：以 obj 调 getter
+        return pyl_call(vm, w->a, args, 1);
       }
-      break;
+      if (v_is_ptr(out) && (v_ptr(out)->tt == T_FUNCTION || v_ptr(out)->tt == T_NATIVE)) {
+        // 绑定 self（脚本/native 方法）或原值
+        Bound* b = (Bound*)gc_alloc(vm, T_BOUND, sizeof(Bound));
+        b->self = sp->obj;
+        b->func = out;
+        return v_ptrv(b);
+      }
+      return out;
     }
+    break;
   }
   // object.__init__ 空实现落点（2026-11-26）：MRO 中 cls 之后无人定义 __init__ 时，
   // super().__init__() 取 builtins 的 __object_init__（rt_register_core 登记的空 native）绑定 self。
   // 不把 __init__ 放进 object 字典——类调用路径按 type_find_attr 取 __init__，那样每个无
-  // __init__ 的类实例化都会多一次空调用。__new__ 不在此列：本 VM 不支持 __new__，给它一个
-  // 返回 None 的替身比 AttributeError 更糟
+  // __init__ 的类实例化都会多一次空调用。（__new__ 不同：object 字典里有原生实现，实例化路径
+  // 按 TF_HAS_NEW 位测决定走不走，不受影响）
   if (str_eq(name, pyl_str_c(vm, "__init__"))) {
     Value f;
     if (dict_get_str(vm, vm.builtins, pyl_str_c(vm, "__object_init__"), &f)) {
@@ -1509,6 +1520,7 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
     }
     if (o->tt == T_INSTANCE) {
       Instance* in = (Instance*)o;
+      if (dunder_name(name, 9) && str_eq(name, pyl_str_c(vm, "__class__"))) { *out = v_ptrv(in->type); return true; }
       Value cv = type_find_attr(vm, in->type, name);
       if (cv != VAL_UNDEF) {
         if (v_is_ptr(cv) && v_ptr(cv)->tt == T_WRAPPER) {
@@ -1544,11 +1556,43 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
       }
       return false;
     }
+    if (o->tt == T_FUNCTION) {  // 函数属性（与 pyl_getattr 的 T_FUNCTION 分支同序；未命中落方法表）
+      Function* fn = (Function*)o;
+      Value fav;
+      if (fn->slots && dict_get_str(vm, fn->slots, name, &fav)) { *out = fav; return true; }
+      if (dunder_name(name, 7) &&
+          (str_eq(name, pyl_str_c(vm, "__globals__")) || str_eq(name, pyl_str_c(vm, "__module__")) ||
+           str_eq(name, pyl_str_c(vm, "__code__")))) {
+        *out = pyl_getattr(vm, obj, name);  // 数据描述符：先于 __dict__（同 pyl_getattr）
+        return true;
+      }
+      if (fn->attrs && dict_get_str(vm, fn->attrs, name, &fav)) { *out = fav; return true; }
+      if (fn->p->name && str_eq(name, pyl_str_c(vm, "__name__"))) { *out = v_ptrv(fn->p->name); return true; }
+      if (str_eq(name, pyl_str_c(vm, "__annotations__")) || str_eq(name, pyl_str_c(vm, "__dict__")) ||
+          str_eq(name, pyl_str_c(vm, "__doc__")) || str_eq(name, pyl_str_c(vm, "__qualname__"))) {
+        *out = pyl_getattr(vm, obj, name);
+        return true;
+      }
+    }
     if (o->tt == T_TYPE) {
       Type* t = (Type*)o;
       if (t->name && str_eq(name, pyl_str_c(vm, "__name__"))) { *out = v_ptrv(t->name); return true; }
+      {  // __mro__/__bases__/__base__/__dict__：type 上的 getset（同 pyl_getattr）
+        Value sv;
+        if (type_getset_attr(vm, t, name, &sv)) { *out = sv; return true; }
+      }
       Value cv = type_find_attr(vm, t, name);
-      if (cv == VAL_UNDEF) return false;
+      if (cv == VAL_UNDEF) {  // 合成槽位（同 pyl_getattr）
+        if (str_eq(name, pyl_str_c(vm, "__qualname__"))) {
+          *out = t->qualname ? v_ptrv(t->qualname) : (t->name ? v_ptrv(t->name) : VAL_NONE);
+          return true;
+        }
+        if (str_eq(name, pyl_str_c(vm, "__module__")) && type_is_static(vm, t)) {
+          *out = v_ptrv(pyl_str_c(vm, "builtins"));
+          return true;
+        }
+        return false;
+      }
       if (v_is_ptr(cv) && v_ptr(cv)->tt == T_WRAPPER) {
         Wrapper* w = (Wrapper*)v_ptr(cv);
         if (w->kind == W_CLASSMETHOD) { *out = bind_method(vm, obj, w->a); return true; }
@@ -1650,9 +1694,64 @@ bool pyl_trygetitem(VM& vm, Value obj, Value key, Value* out) {
       Value gargs[2] = {obj, key};
       return try_call_swallows(vm, f, gargs, 2, 2, IDX, out);
     }
+    case T_TYPE: {  // 类下标（同 pyl_getitem 的 T_TYPE 分支；未定义 __class_getitem__ → 按缺失处理）
+      Type* t = (Type*)o;
+      Value f = type_find_attr(vm, t, pyl_str_c(vm, "__class_getitem__"));
+      if (f == VAL_UNDEF) return false;
+      static const ExcKind IDX[] = {EXC_KEY, EXC_INDEX};
+      Value gargs[2] = {obj, key};
+      if (v_is_ptr(f) && v_ptr(f)->tt == T_WRAPPER) {
+        Wrapper* w = (Wrapper*)v_ptr(f);
+        bool sm = w->kind == W_STATICMETHOD;
+        return try_call_swallows(vm, w->a, gargs + (sm ? 1 : 0), sm ? 1 : 2, sm ? 1 : 2, IDX, out);
+      }
+      return try_call_swallows(vm, f, gargs, 2, 2, IDX, out);
+    }
     default:
       return false;  // 不可下标（全吞语义：深链中的类型意外按缺失处理）
   }
+}
+
+// 函数的槽位属性：CPython 里是函数对象上的 getset 槽位（__name__/__qualname__/__doc__/
+// __module__/__code__），写入不进 __dict__——本 VM 存进 Function.slots
+static bool func_slot_attr(VM& vm, Str* name) {
+  return str_eq(name, pyl_str_c(vm, "__name__")) || str_eq(name, pyl_str_c(vm, "__qualname__")) ||
+         str_eq(name, pyl_str_c(vm, "__doc__")) || str_eq(name, pyl_str_c(vm, "__module__")) ||
+         str_eq(name, pyl_str_c(vm, "__code__"));
+}
+
+// 类对象上的 getset 属性（CPython：type 上的数据描述符，先于类字典）：__mro__/__bases__/
+// __base__/__dict__。命中返回 true。脚本类的直接基类在建类时记录（Type.bases）；内建类型
+// 不记录，按其 MRO 推出：[int, object] → (object,)、[bool, int, object] → (int,)、object → ()
+static bool type_getset_attr(VM& vm, Type* t, Str* name, Value* out) {
+  if (!dunder_name(name, 7)) return false;  // 普通属性名：免掉下面几次名字比较
+  if (str_eq(name, pyl_str_c(vm, "__class__"))) {  // 类的类型 = 它的元类
+    *out = v_ptrv(t->meta ? t->meta : vm.prim_types[PK_TYPE]);
+    return true;
+  }
+  if (str_eq(name, pyl_str_c(vm, "__dict__"))) { *out = v_ptrv(t->dict); return true; }
+  bool is_mro = str_eq(name, pyl_str_c(vm, "__mro__"));
+  bool is_bases = str_eq(name, pyl_str_c(vm, "__bases__"));
+  bool is_base = str_eq(name, pyl_str_c(vm, "__base__"));
+  if (!is_mro && !is_bases && !is_base) return false;
+  std::vector<Value> vs;
+  if (is_mro) {
+    for (uint32_t i = 0; i < t->nmro; i++) vs.push_back(v_ptrv(t->mro[i]));
+  } else if (t->bases && t->nbases) {
+    for (uint32_t i = 0; i < t->nbases; i++) vs.push_back(v_ptrv(t->bases[i]));
+  } else {
+    uint32_t end = t->nmro;
+    if (t->nmro > 2 && t->mro[t->nmro - 1] == vm.object_type) end--;  // 尾部的 object 不算直接基类
+    for (uint32_t i = 1; i < end; i++) vs.push_back(v_ptrv(t->mro[i]));
+  }
+  if (is_base) { *out = vs.empty() ? VAL_NONE : vs[0]; return true; }
+  *out = v_ptrv(pyl_new_tuple(vm, vs.data(), (uint32_t)vs.size()));
+  return true;
+}
+
+// 静态（内建）类型：CPython 里不是堆类型——repr 只印类名、__module__ 恒 'builtins'
+static bool type_is_static(VM& vm, Type* t) {
+  return t->prim_kind != 0xFF || t == vm.object_type;
 }
 
 Value pyl_getattr(VM& vm, Value obj, Str* name) {
@@ -1663,6 +1762,9 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
     GCObject* o = v_ptr(obj);
     if (o->tt == T_INSTANCE) {
       Instance* in = (Instance*)o;
+      // __class__：类型上的 getset 描述符（CPython 里优先于实例字典）——实例的类型。dunder 粗筛
+      // 后才做名字比较（热路径：普通属性名只多几字节判断）
+      if (dunder_name(name, 9) && str_eq(name, pyl_str_c(vm, "__class__"))) return v_ptrv(in->type);
       Value cv = type_find_attr(vm, in->type, name);
       if (cv != VAL_UNDEF) {
         if (v_is_ptr(cv) && v_ptr(cv)->tt == T_WRAPPER) {
@@ -1708,10 +1810,58 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       pyl_error(vm, EXC_ATTRIBUTE, "'%s' object has no attribute '%s'",
                 pyl_type_name(vm, obj), name->data);
     }
-    if (o->tt == T_FUNCTION) {  // v0.12：函数属性（__name__/__annotations__——未命中回落）
+    if (o->tt == T_FUNCTION) {  // 函数属性：槽位覆写 → attrs（任意属性）→ 合成属性（__dict__/__name__/__annotations__）
       Function* f = (Function*)o;
+      Value fav;
+      if (f->slots && dict_get_str(vm, f->slots, name, &fav)) return fav;
+      // 合成属性全是 dunder 名：非 dunder 名直接落到 attrs → 方法表，不做名字比较
+      if (dunder_name(name, 7) &&
+          (str_eq(name, pyl_str_c(vm, "__globals__")) || str_eq(name, pyl_str_c(vm, "__module__")))) {
+        Value ev = f->nupvals > 0 && f->upvals[0] ? *f->upvals[0]->slot : VAL_NONE;
+        if (str_eq(name, pyl_str_c(vm, "__globals__"))) return v_is_ptr(ev) ? ev : VAL_NONE;
+        if (v_is_ptr(ev) && v_ptr(ev)->tt == T_DICT) {
+          Value mn;
+          if (dict_get_str(vm, (Dict*)v_ptr(ev), pyl_str_c(vm, "__name__"), &mn)) return mn;
+        }
+        return VAL_NONE;
+      }
+      if (dunder_name(name, 7) && str_eq(name, pyl_str_c(vm, "__code__"))) {
+        // 最小代码对象：__prelude__ 动态建的 code 类（内建名 __code_type__）承载。结果缓存在槽位表
+        // ——同一函数每次取到同一对象（CPython 同）；槽位表先建后调，新对象到手即写入已挂根容器
+        Value cv;
+        if (!dict_get_str(vm, vm.builtins, pyl_str_c(vm, "__code_type__"), &cv))
+          pyl_error(vm, EXC_ATTRIBUTE, "'function' object has no attribute '__code__'");
+        if (!f->slots) {
+          f->slots = pyl_new_dict(vm);
+          gc_barrier(vm, o, v_ptrv(f->slots));  // 首建边屏障（同实例 attrs 的 B2）
+        }
+        Value cargs[5];
+        cargs[0] = f->p->name ? v_ptrv(f->p->name) : VAL_NONE;
+        cargs[1] = f->p->qualname ? v_ptrv(f->p->qualname) : cargs[0];
+        cargs[2] = f->p->source ? v_ptrv(f->p->source) : VAL_NONE;  // Proto.source 存的是文件名（回溯同源）
+        cargs[3] = pyl_int(vm, (int64_t)f->p->first_line);
+        cargs[4] = pyl_int(vm, (int64_t)f->p->numparams);
+        Value code = pyl_call(vm, cv, cargs, 5);
+        dict_set_str(vm, f->slots, name, code);
+        return code;
+      }
+      if (f->attrs && dict_get_str(vm, f->attrs, name, &fav)) return fav;
+      if (dunder_name(name, 7)) {  // 余下的合成属性也都是 dunder 名（__globals__/__module__ 同为数据描述符：
+                                   // 第 0 号上值恒为模块全局字典，__module__ 取其 __name__）
+      if (str_eq(name, pyl_str_c(vm, "__dict__"))) {
+        if (!f->attrs) {
+          f->attrs = pyl_new_dict(vm);
+          gc_barrier(vm, o, v_ptrv(f->attrs));  // 首建边屏障（同实例 attrs 的 B2）
+        }
+        return v_ptrv(f->attrs);
+      }
       if (f->p->name && str_eq(name, pyl_str_c(vm, "__name__")))
         return v_ptrv(f->p->name);
+      if (str_eq(name, pyl_str_c(vm, "__doc__")))
+        return f->p->doc ? v_ptrv(f->p->doc) : VAL_NONE;  // 无文档串=None（CPython 同）
+      if (str_eq(name, pyl_str_c(vm, "__qualname__")))
+        return f->p->qualname ? v_ptrv(f->p->qualname)
+                              : (f->p->name ? v_ptrv(f->p->name) : VAL_NONE);
       if (str_eq(name, pyl_str_c(vm, "__annotations__"))) {
         Dict* d = pyl_new_dict(vm);
         Str* a = f->p->annot;  //  分隔 name/src 对（源码串形态——PEP 563 同型）
@@ -1730,6 +1880,7 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
           }
         }
         return v_ptrv(d);  // 无注解=空 dict（CPython 同）；每次新建（低频访问）
+      }
       }
     }
     if (o->tt == T_FILE) {  // v0.12：IOBase 数据属性（未命中回落方法表——属性名非方法名）
@@ -1759,6 +1910,10 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       if (name == pyl_str_c(vm, "__name__") || str_eq(name, pyl_str_c(vm, "__name__"))) {
         if (t->name) return v_ptrv(t->name);
       }
+      {  // __mro__/__bases__/__base__/__dict__：type 上的 getset（先于类字典）
+        Value sv;
+        if (type_getset_attr(vm, t, name, &sv)) return sv;
+      }
       Value cv = type_find_attr(vm, t, name);
       if (cv != VAL_UNDEF) {
         if (v_is_ptr(cv) && v_ptr(cv)->tt == T_WRAPPER) {
@@ -1769,6 +1924,13 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
         }
         return cv;
       }
+      // 合成槽位：__qualname__（CPython 3.13+ 类对象槽位，不在类字典；类字典里若有同名条目上面
+      // 已返回——赋值 C.__qualname__ = ... 现落在类字典，读取仍动态生效）；
+      // 内建类型的 __module__ 恒 'builtins'
+      if (str_eq(name, pyl_str_c(vm, "__qualname__")))
+        return t->qualname ? v_ptrv(t->qualname) : (t->name ? v_ptrv(t->name) : VAL_NONE);
+      if (str_eq(name, pyl_str_c(vm, "__module__")) && type_is_static(vm, t))
+        return v_ptrv(pyl_str_c(vm, "builtins"));
       pyl_error(vm, EXC_ATTRIBUTE, "type object '%s' has no attribute '%s'",
                 t->name ? t->name->data : "?", name->data);
     }
@@ -1996,6 +2158,16 @@ void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
       }
       dict_set_str(vm, in->attrs, name, v);
       in->attrs_version++;  // 形状变化（新键插入）：IC/迭代器失效
+      return;
+    }
+    if (o->tt == T_FUNCTION) {  // 函数属性：槽位属性进 slots，其余进 attrs（= __dict__）
+      Function* fn = (Function*)o;
+      Dict** slotp = func_slot_attr(vm, name) ? &fn->slots : &fn->attrs;
+      if (!*slotp) {
+        *slotp = pyl_new_dict(vm);
+        gc_barrier(vm, o, v_ptrv(*slotp));  // 首建边屏障（同实例 attrs 的 B2）
+      }
+      dict_set_str(vm, *slotp, name, v);
       return;
     }
     if (o->tt == T_MODULE) {
@@ -2417,6 +2589,22 @@ Value pyl_getitem(VM& vm, Value obj, Value key) {
           pyl_error(vm, EXC_TYPE, "'%s' object is not subscriptable", pyl_type_name(vm, obj));
         Value args[2] = {obj, key};
         return pyl_call(vm, f, args, 2);
+      }
+      case T_TYPE: {
+        // 类下标 C[key]：CPython 的 type.__getitem__ → 查类自身的 __class_getitem__（隐式类方法，
+        // 类体里按普通函数定义、以 cls 为首参）。未定义报 "type 'C' is not subscriptable"（同文案）；
+        // 内建类型（list[int] 等）的下标在 types 模块落地后由各自的原生 __class_getitem__ 接入
+        Type* t = (Type*)o;
+        Value f = type_find_attr(vm, t, pyl_str_c(vm, "__class_getitem__"));
+        if (f == VAL_UNDEF)
+          pyl_error(vm, EXC_TYPE, "type '%s' is not subscriptable", t->name ? t->name->data : "?");
+        Value cargs[2] = {obj, key};
+        if (v_is_ptr(f) && v_ptr(f)->tt == T_WRAPPER) {
+          Wrapper* w = (Wrapper*)v_ptr(f);
+          // 建类时普通函数已自动包成 classmethod（CPython 同）；classmethod 显式传 cls，staticmethod 不传
+          return pyl_call(vm, w->a, cargs + (w->kind == W_STATICMETHOD ? 1 : 0), w->kind == W_STATICMETHOD ? 1 : 2);
+        }
+        return pyl_call(vm, f, cargs, 2);
       }
       default:
         pyl_error(vm, EXC_TYPE, "'%s' object is not subscriptable", pyl_type_name(vm, obj));

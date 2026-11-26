@@ -1,0 +1,8 @@
+type M1 M1 type type
+M1 True True
+True True True
+M1 type True True
+conflict -> TypeError: metaclass conflict: the metaclass of a derived class must be a (non-strict) subclass of the metaclasses of all its bases
+explicit ok -> OK MBoth
+explicit not subclass -> TypeError: metaclass conflict: the metaclass of a derived class must be a (non-strict) subclass of the metaclasses of all its bases
+class stmt kwds to init_subclass: [{'extra': 1}] M1

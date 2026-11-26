@@ -1,0 +1,7 @@
+module doc
+Top doc. None just a doc
+Class doc. method doc
+top C.m C.Inner.im outer.<locals>.inner
+<lambda> decorated
+module doc None
+assigned assigned False

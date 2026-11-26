@@ -1,0 +1,16 @@
+[('new', 'A', (1,), {'y': 2}), ('init', 1, 2)] 1 2 True
+False True
+[('new', 'B', (5,), {}), ('init', 5, 0)] B 5
+Other 0
+True 2
+True True
+A True
+TypeError: object.__new__() takes exactly one argument (the type to instantiate)
+42
+TypeError: NoInit.__new__() takes 1 positional argument but 2 were given
+True Mid
+TypeError: A.__new__() missing 1 required positional argument: 'cls'
+TypeError: A.__new__() missing 1 required positional argument: 'cls'
+TypeError: A.__init__() missing 1 required positional argument: 'x'
+TypeError: outer.<locals>.inner() missing 1 required positional argument: 'x'
+TypeError: <lambda>() missing 1 required positional argument: 'x'
