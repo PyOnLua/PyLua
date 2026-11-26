@@ -1681,24 +1681,111 @@ static Value osp_isdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
   std::error_code ec;
   return fs::is_directory(osp_path(arg_str(vm, args_base, 0, "isdir")), ec) ? VAL_TRUE : VAL_FALSE;
 }
-// join(a, b, ...)：'/' 归一拼接（Windows 亦接受 /）；空段忽略；不做根路径重置
+// os.path.join：按 CPython 语义（Windows 照 ntpath.join、POSIX 照 posixpath.join；分隔符归一成 /）。
+// 2026-11-26（中低危清单）：此前"不做根路径重置 + 去尾斜杠"——join("/", "a") 得 'a'、
+// join("C:/x", "D:/y") 得 'C:/x/D:/y'、join("a", "b/") 丢掉尾斜杠
+#ifdef _WIN32
+// 路径段切分，同 ntpath.splitroot（/ 与 \ 都当分隔符）：drv = 盘符（任意单字符 + 冒号）或 UNC /
+// 设备头（两个分隔符开头；主机名或共享名后面没有分隔符时整体是盘符）；root = 至多一个分隔符
+static void osp_splitroot_win(const char* p, uint32_t n, std::string& drv, std::string& root,
+                              std::string& tail) {
+  auto issep = [](char c) { return c == '/' || c == '\\'; };
+  drv.clear();
+  root.clear();
+  tail.clear();
+  if (n >= 1 && issep(p[0])) {
+    if (n >= 2 && issep(p[1])) {
+      int index = -1, index2 = -1;  // 主机名后的分隔符 / 共享名后的分隔符
+      for (uint32_t i = 2; i < n && index < 0; i++)
+        if (issep(p[i])) index = (int)i;
+      for (uint32_t i = (uint32_t)(index + 1); index >= 0 && i < n && index2 < 0; i++)
+        if (issep(p[i])) index2 = (int)i;
+      if (index < 0 || index2 < 0) {  // "//"、"//host"、"//host/share"：整体是盘符
+        drv.assign(p, n);
+        return;
+      }
+      drv.assign(p, (size_t)index2);
+      root.assign(p + index2, 1);
+      tail.assign(p + index2 + 1, n - (size_t)index2 - 1);
+      return;
+    }
+    root.assign(p, 1);  // 有根、无盘符
+    tail.assign(p + 1, n - 1);
+    return;
+  }
+  if (n >= 2 && p[1] == ':') {
+    drv.assign(p, 2);
+    if (n >= 3 && issep(p[2])) {
+      root.assign(p + 2, 1);
+      tail.assign(p + 3, n - 3);
+    } else {
+      tail.assign(p + 2, n - 2);
+    }
+    return;
+  }
+  tail.assign(p, n);
+}
+#endif
 static Value osp_join(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
-  (void)nargs;
   NA1();
-  StrBuf sb;
-  sb.init();
-  pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
+#ifdef _WIN32
+  std::string drv, root, body;
+  auto same_drive = [](const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t q = 0; q < a.size(); q++)
+      if (tolower((unsigned char)a[q]) != tolower((unsigned char)b[q])) return false;
+    return true;
+  };
   for (int i = 0; i < nargs; i++) {
     Str* part = arg_str(vm, args_base, i, "join");
-    if (!part->len) continue;
-    if (sb.len) sb.putc1(vm, '/');
-    uint32_t n = part->len;
-    while (n && (part->data[n - 1] == '/' || part->data[n - 1] == '\\')) n--;  // 去尾斜杠
-    if (n) sb.put(vm, part->data, n);
+    std::string pd, pr, pt;
+    osp_splitroot_win(part->data, part->len, pd, pr, pt);
+    if (i == 0) {
+      drv = pd;
+      root = pr;
+      body = pt;
+      continue;
+    }
+    if (!pr.empty()) {  // 绝对路径（有根）：根与余部换掉；带盘符或原本无盘符时连盘符一起换
+      if (!pd.empty() || drv.empty()) drv = pd;
+      root = pr;
+      body = pt;
+      continue;
+    } else if (!pd.empty() && pd != drv) {  // 相对路径但带盘符
+      if (!same_drive(pd, drv)) {            // 另一个盘：整段换掉
+        drv = pd;
+        root = pr;
+        body = pt;
+        continue;
+      }
+      drv = pd;  // 同一个盘、大小写不同：以本段为准
+    }
+    if (!body.empty() && body.back() != '/' && body.back() != '\\') body += '/';
+    body += pt;
   }
-  Value _sb_r = v_ptrv(sb.finish(vm, false));  // 空输入 → 空串
-  pyl_sb_unregister(vm, &sb);
-  return _sb_r;
+  std::string out = drv;  // 余部非空、无根、盘符不以冒号或分隔符结尾（UNC 头）→ 中间补一个分隔符
+  if (!body.empty() && root.empty() && !drv.empty() && drv.back() != ':' && drv.back() != '/' &&
+      drv.back() != '\\')
+    out += '/';
+  out += root;
+  out += body;
+#else
+  std::string body;
+  for (int i = 0; i < nargs; i++) {
+    Str* part = arg_str(vm, args_base, i, "join");
+    std::string piece;
+    piece.assign(part->data, part->len);
+    if (i == 0) {
+      body = piece;
+      continue;
+    }
+    if (!piece.empty() && piece[0] == '/') body = piece;  // 绝对路径：整段换掉
+    else if (body.empty() || body.back() == '/') body += piece;
+    else body += "/" + piece;
+  }
+  std::string out = body;
+#endif
+  return v_ptrv(pyl_str_new(vm, out.data(), (uint32_t)out.size(), false));
 }
 // 路径切分（'/' 与 '\\' 皆认；末分隔符右侧为 basename）
 static void osp_split(Str* p, uint32_t* sep_pos) {  // notneedpin
