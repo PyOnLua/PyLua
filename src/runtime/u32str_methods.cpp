@@ -423,6 +423,7 @@ static Value m_u32_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 static Value m_u32_replace(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  MNEED(2, "replace");
   U32Str* u = as_u32(vm, MSELF, "replace");
   TArg from(vm, MARG(1), "replace");
   TArg to(vm, MARG(2), "replace");
@@ -572,6 +573,7 @@ static Value m_u32_zfill(VM& vm, uint32_t args_base, int nargs, Dict*) {  // not
   return v_ptrv(out);
 }
 static Value u32_just_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
+  MNEED(1, mode == 0 ? "ljust" : mode == 1 ? "rjust" : "center");
   // mode: 0 ljust（右补）1 rjust（左补）2 center
   U32Str* u = as_u32(vm, MSELF, "ljust");
   int64_t w;

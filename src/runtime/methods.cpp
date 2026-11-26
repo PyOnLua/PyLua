@@ -377,6 +377,7 @@ static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(out);
 }
 static Value m_str_replace(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
+  MNEED(2, "replace");
   Str* s = as_str(vm, MSELF, "replace");
   Str* from = as_str(vm, MARG(1), "replace");
   Str* to = as_str(vm, MARG(2), "replace");
@@ -586,6 +587,7 @@ static Value m_str_zfill(VM& vm, uint32_t args_base, int nargs, Dict*) {  // not
   return v_ptrv(sb.finish(vm, false));
 }
 static Value just_impl(VM& vm, uint32_t args_base, int nargs, int mode) {  // notneedpin
+  MNEED(1, mode == 0 ? "ljust" : mode == 1 ? "rjust" : "center");
   // mode: 0 ljust（右补）1 rjust（左补）2 center
   Str* s = as_str(vm, MSELF, "ljust");
   int64_t w;
@@ -1166,7 +1168,7 @@ static Value m_list_copy(VM& vm, uint32_t args_base, int nargs, Dict*) {  // not
 
 // ---------------- dict ----------------
 static Value m_dict_get(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  (void)nargs;
+  MNEED(1, "get");
   Dict* d = as_dict(vm, MSELF, "get");
   Value out;
   if (dict_get(vm, d, MARG(1), &out)) return out;
@@ -1188,7 +1190,7 @@ static Value m_dict_items(VM& vm, uint32_t args_base, int nargs, Dict*) {  // no
   return v_ptrv(pyl_new_dictview(vm, d, 2));
 }
 static Value m_dict_setdefault(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  (void)nargs;
+  MNEED(1, "setdefault");
   Dict* d = as_dict(vm, MSELF, "setdefault");
   Value out;
   if (dict_get(vm, d, MARG(1), &out)) return out;
@@ -1227,7 +1229,7 @@ static Value m_dict_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 static Value m_dict_pop(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  (void)nargs;
+  MNEED(1, "pop");
   Dict* d = as_dict(vm, MSELF, "pop");
   // 定位一次、按当时的下标删（2026-11-25，审核报告"致命 28"）：原先 dict_get 取出值后 dict_del
   // 重新查找——又跑一遍键的 __hash__ / __eq__，用户代码里 d.clear() + gc.collect() 之后，
@@ -1826,6 +1828,7 @@ static Value m_file_flush(VM& vm, uint32_t args_base, int nargs, Dict*) {  // no
   return VAL_NONE;
 }
 static Value m_file_seek(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
+  MNEED(1, "seek");
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
   int64_t off, whence = 0;
