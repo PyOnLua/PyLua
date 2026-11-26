@@ -1,0 +1,37 @@
+['', 'a', 'b', '-c-d'] ['', 'a', 'b', '-c-d'] ['', 'a', 'b', '-', 'c', 'd', ''] ['a-b-c-d']
+['', 'a', 'b', '-c-d'] ['', 'a', 'b', '-c-d']
+['', 'a', 'b', '-', 'c', 'd', '']
+['a', 'a'] ['a', 'A', 'a', 'A'] ['a', 'A', 'a', 'A'] A
+A A
+['a', 'A', 'a', 'A'] 2
+XAXA XXXX XXXX XAaA XAaA
+X-c-d X-c-d []
+['a', 'A'] ['A']
+None ['', 'a', 'b', '']
+re.error True
+re.error True
+['', '', '', '', '', '', '']
+['aaaaaa']
+['aa', 'aa', 'aa']
+['aa', 'aa', 'aa', '']
+0 'ab' ('ab', 'a') 0 2 (0, 2)
+1 'a' ('a', 'a') 0 1 (0, 1)
+2 'b' ('b', 'a') 1 2 (1, 2)
+3 IndexError no such group
+4294967296 IndexError no such group
+4294967297 IndexError no such group
+18446744073709551616 IndexError no such group
+4294967297 IndexError no such group
+2147483648 IndexError no such group
+-1 IndexError no such group
+-4294967296 IndexError no such group
+IndexError no such group
+a ('b', 'a')
+no such group IndexError
+-h-é-l-l-o -h-é-l-l-o- -h-é-l-l-o-
+['', 'h', 'é', 'l', 'l', 'o', ''] ['', '', '', '', '', ''] [(0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (5, 5)] 6
+['', 'h', 'éllo'] -h-éllo
+['', 'h', 'é', '中', 'l', 'l', 'o', ''] -中-文-测-试-é
+-a-é-中-😀-b ['', '', 'é', '', '中', '', '']
+b'-h-\xc3-\xa9-l-l-o' [b'', b'h', b'\xc3', b'\xa9', b'l', b'l', b'o', b''] 3
+['', 'h', 'é', 'llo'] ['h', 'e', 'l', 'l', 'o'] aAaA

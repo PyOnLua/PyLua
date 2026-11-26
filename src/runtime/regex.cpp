@@ -1170,7 +1170,13 @@ static void re_iter_all(VM& vm, Regex* re, const SubjV& sv,
     uint32_t m0 = (uint32_t)caps[0];
     uint32_t m1 = caps[1] >= (int32_t)m0 ? (uint32_t)caps[1] : m0;
     fn(caps.data(), prog->ngroups);
-    pos = (m1 == m0) ? m1 + 1 : m1;
+    if (m1 == m0) {
+      // 空匹配推进一个字符（2026-11-26，中低危清单）：str 主串按 UTF-8 跳过续字节——原先推进
+      // 一个字节，落点切在多字节字符中间，sub/split 的分段成了坏字符
+      pos = m1 + 1;
+      if (!sv.is_b)
+        while (pos < sv.n && ((unsigned char)sv.p[pos] & 0xC0) == 0x80) pos++;
+    } else pos = m1;
   }
 }
 
