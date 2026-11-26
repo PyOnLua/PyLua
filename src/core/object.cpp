@@ -1780,9 +1780,24 @@ static bool type_is_static(VM& vm, Type* t) {
 
 // type.__setattr__(cls, name, value) 的默认实现：直写类字典。**不问元类的 __setattr__**（分派由
 // pyl_setattr 的 T_TYPE 分支负责；元类方法里的 super().__setattr__ 落到这里）。
-// （__name__ / __qualname__ 等槽位的写接管在 typing 轮 3d 接入——现同样落进类字典，读取仍动态生效）
+// 槽位写接管（CPython 同型）：__name__ / __qualname__ 是类对象上的数据描述符——赋值改槽位、
+// 不进类字典，值须为 str（否则 TypeError: can only assign string to C.__name__, not 'int'）；
+// repr(C) 随之变化。__module__ 相反——它就是普通的类字典条目。
+// __mro__ / __dict__ 只读、__bases__ 只收非空元组：这几项的写拒绝在 3d 后续接入
 void type_setattr_default(VM& vm, Value obj, Str* name, Value v) {
   Type* t = (Type*)v_ptr(obj);
+  bool is_name = str_eq(name, pyl_str_c(vm, "__name__"));
+  bool is_qual = !is_name && str_eq(name, pyl_str_c(vm, "__qualname__"));
+  if (is_name || is_qual) {
+    if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
+      pyl_error(vm, EXC_TYPE, "can only assign string to %s.%s, not '%s'",
+                t->name ? t->name->data : "?", is_name ? "__name__" : "__qualname__",
+                pyl_type_name(vm, v));
+    Str* s = (Str*)v_ptr(v);
+    if (is_name) t->name = s; else t->qualname = s;
+    gc_barrier(vm, (GCObject*)t, v);  // 老年代类挂幼年串：无屏障则下次小回收收走、槽位悬空
+    return;
+  }
   if (!t->dict) {
     t->dict = pyl_new_dict(vm);
     gc_barrier(vm, (GCObject*)t, v_ptrv(t->dict));  // B2：首建边
