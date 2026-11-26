@@ -385,11 +385,12 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
         s = pyl_str_new(vm, s->data, pyl_str_cp_to_byte(s, (uint32_t)prec), false);
         cpn = (uint32_t)prec;
       }
-      // 宽度填充（无 0 填充语义差异：字符串左侧 0 填充仅当 zero 且 !left，Python 同）
+      // 宽度填充：字符串只补空格（CPython 3.12 同——'%05s' % 'ab' 是 '   ab'；0 旗标只对数值生效。
+      // 2026-11-26 顺带对齐：此前右侧对齐时按 0 旗标补 '0'）
       int64_t pad = width - (int64_t)cpn;
       if (pad > 0) {
         if (left) { sb.put(vm, s->data, s->len); for (int64_t q = 0; q < pad; q++) sb.putc1(vm, ' '); }
-        else { char fill = zero ? '0' : ' '; for (int64_t q = 0; q < pad; q++) sb.putc1(vm, fill);
+        else { for (int64_t q = 0; q < pad; q++) sb.putc1(vm, ' ');
                sb.put(vm, s->data, s->len); }
       } else {
         sb.put(vm, s->data, s->len);
