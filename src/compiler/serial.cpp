@@ -511,8 +511,10 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
     uint64_t salt = 0;
     memcpy(&salt, buf + 12, 8);
     size_t cipher_off = 20;
+    // 密文与尾 tag 之间不得有空隙（2026-11-26，中低危清单：原先只拦"放不下"，多出来的字节
+    // 不在认证范围内却被接受）；写成精确相等
     if (plain_len == 0 || plain_len > 64 * 1024 * 1024 ||
-        cipher_off + ((size_t)plain_len + 7) / 8 * 8 + 4 > sz)
+        cipher_off + ((size_t)plain_len + 7) / 8 * 8 + 4 != sz)
       return nullptr;
     uint32_t tag_stored = 0;
     memcpy(&tag_stored, buf + sz - 4, 4);
