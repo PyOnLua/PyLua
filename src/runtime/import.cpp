@@ -687,8 +687,9 @@ static Value n_import(VM& vm, uint32_t args_base, int nargs, Dict*) {
   // pyl_import_module 全程（父包递归、exec_module_proto→pyl_call 常规 GC 点）均
   // 在 name 挂入 modules 之前——钉住全程
   PinGuard pn(vm, v_ptrv(name));
-  if (str_eq(name, pyl_str_c(vm, "__future__"))) {  // v0.12：哑模块（注解恒源码串
-    // 已是本语言语义；import 仅为 CPython 脚本兼容，future 特性不逐项区分）
+  if (str_eq(name, pyl_str_c(vm, "__future__"))) {  // v0.12：哑模块（import 仅为 CPython 脚本兼容，
+    // future 特性不逐项区分）。annotations 的语义由编译器实现：模块顶部有 from __future__ import
+    // annotations 时注解恒为源码串（PEP 563，parser.h 的 future_annotations）；其余注解按 PEP 649 惰性求值
     Value fv;
     if (dict_get_str(vm, vm.modules, name, &fv)) return fv;  // 缓存同对象
     Module* fm = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));

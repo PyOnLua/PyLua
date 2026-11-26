@@ -88,17 +88,34 @@ def _base_ok(v, tn):
     return vn == tn
 
 def _check(v, t, who):
-    if not isinstance(t, str):
-        return
-    for tn in _tnames(t):  # 集合语义：任一类型名匹配即通过（Union/Optional 语义）
-        if _base_ok(v, tn):
+    if isinstance(t, str):  # 源码串形态（字符串注解 / 退回源码串格式）：按类型名检查
+        for tn in _tnames(t):  # 集合语义：任一类型名匹配即通过（Union/Optional 语义）
+            if _base_ok(v, tn):
+                return
+        raise TypeError(who + ': expect ' + t + ', got ' + type(v).__name__)
+    if isinstance(t, type):  # 真实类型对象（PEP 649 求值格式）：isinstance 检查
+        if isinstance(v, t):
             return
-    raise TypeError(who + ': expect ' + t + ', got ' + type(v).__name__)
+        if t is float and isinstance(v, int) and not isinstance(v, bool):
+            return  # int 可当 float 用（与上面类型名口径一致）
+        raise TypeError(who + ': expect ' + t.__name__ + ', got ' + type(v).__name__)
+    # 其它形态（ForwardRef、typing 对象等）：校验留待 typing 落地
 
 def typed(fn):
-    ann = fn.__annotations__
+    """运行时类型标注检查（本系统特有）。注解按 PEP 649 取、装饰时取一次并缓存：先试求值格式
+    （真实类型对象 → isinstance 检查）；注解里有还求不了值的表达式（前向引用、typing 下标形式落地前
+    的写法）则退回源码串格式，按类型名检查。"""
+    from annotationlib import Format, get_annotations
+    try:
+        ann = get_annotations(fn, format=Format.VALUE)
+    except Exception:
+        ann = get_annotations(fn, format=Format.STRING)
     if not ann:
         return fn
+    for t in ann.values():  # typing 对象（Optional[int]、List[...] 等壳）校验器落地前：整份退回源码串
+        if not isinstance(t, (str, type)):
+            ann = get_annotations(fn, format=Format.STRING)
+            break
     names = [k for k in ann if k != 'return']
     def wrapper(*a, **kw):
         for i in range(len(a)):

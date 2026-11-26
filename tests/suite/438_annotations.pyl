@@ -1,0 +1,112 @@
+# 438: 注解模型（PEP 649/749；CPython 3.15.2）。注解惰性求值：取 __annotations__ 时才调 __annotate__(Format.VALUE)
+# 并缓存；源码串 / 前向引用格式经 annotationlib.get_annotations 取（CPython 的 __annotate__ 直调非求值格式会抛
+# NotImplementedError，本解释器原生支持——对拍统一走 get_annotations）。前向引用格式 = 正常求值，名字解析不了
+#（NameError）的整条收成 ForwardRef(源码)。赋值 __annotations__ 即缓存并把 __annotate__ 置 None，del 后重算；
+# __annotate__ 不被子类继承；无注解为 None / 空字典。字符串注解在求值 / 源码串两种格式下都是字符串本身。
+# from __future__ import annotations（PEP 563）见辅助模块 helper_mod_438。期望输出由 CPython 3.15.2 生成。
+import sys
+from annotationlib import Format, ForwardRef, get_annotations
+
+def f(x: int, y: 'Str', *args: tuple, **kw: dict) -> list:
+    ...
+def g():
+    pass
+def late(a: Missing1, b: int):
+    ...
+class Later:
+    pass
+class C:
+    a: int
+    b: 'Str'
+    c: Later
+    def m(self) -> 'C':
+        ...
+class D:
+    pass
+class Sub(C):
+    pass
+
+def attempt(label, fn):
+    try:
+        print(label, '->', fn())
+    except Exception as e:
+        print(label, '->', type(e).__name__ + ':', e)
+
+print(f.__annotations__)
+print(get_annotations(f, format=Format.STRING))
+print(get_annotations(f, format=Format.FORWARDREF))
+print(g.__annotations__, g.__annotate__, get_annotations(g), get_annotations(g, format=Format.STRING))
+attempt('late', lambda: late.__annotations__)
+fr = get_annotations(late, format=Format.FORWARDREF)
+print(type(fr['a']).__name__, fr['a'] == ForwardRef('MISSING1'), fr['a'] == ForwardRef('Missing1'), fr['b'])
+print(fr['a'].__forward_arg__, fr['a'].__forward_module__, fr['a'].__forward_is_argument__,
+      fr['a'].__forward_is_class__)
+attempt('evaluate-missing', lambda: fr['a'].evaluate())
+print(get_annotations(late, format=Format.STRING))
+print(C.__annotations__, C.__annotations__ is C.__annotations__, C.__annotate__ is None)
+print(get_annotations(C, format=Format.STRING))
+print(D.__annotations__, D.__annotate__, '__annotate__' in D.__dict__)
+print(Sub.__annotations__, Sub.__annotate__)
+print(f.__annotate__.__name__, f.__annotate__.__qualname__, C.__annotate__.__qualname__,
+      C.__annotate__.__module__)
+f.__annotations__ = {'q': 1}
+print(f.__annotations__, f.__annotate__)
+del f.__annotations__
+print(f.__annotations__, get_annotations(f))
+C.__annotations__ = {'z': 2}
+print(C.__annotations__, C.__annotate__, get_annotations(C))
+del C.__annotations__
+print(C.__annotations__)
+me = sys.modules['__main__']
+v1: int = 1
+v2: 'Str'
+print(get_annotations(me, format=Format.STRING), me.__annotations__, me.__annotations__ is me.__annotations__)
+me.__annotations__ = {'k': 3}
+print(me.__annotations__, me.__annotate__ is None, get_annotations(me, format=Format.STRING))
+del me.__annotations__
+print(me.__annotations__)
+def outer():
+    T = int
+    def inner(a: T) -> T:
+        ...
+    return inner
+print(outer().__annotations__, outer().__annotate__.__qualname__)
+def deco(fn):
+    return fn
+@deco
+def dec(x: int):
+    ...
+print(dec.__annotations__)
+class WithDoc:
+    """doc"""
+    fld: int = 5
+print(WithDoc.__doc__, WithDoc.fld, WithDoc.__annotations__)
+class InFn:
+    def method(self):
+        loc: int = 1
+        return loc
+print(InFn().method(), InFn.__annotate__)
+class Order:
+    p: int
+    p: str
+print(get_annotations(Order, format=Format.STRING), Order.__annotations__)
+def d0(x: int):
+    ...
+del d0.__annotations__
+print('fn del', d0.__annotations__, d0.__annotate__)
+class E0:
+    x: int
+attempt('cls del uncached', lambda: delattr(E0, '__annotations__'))
+E0.__annotations__
+del E0.__annotations__
+print('cls del cached', E0.__annotations__, E0.__annotate__, '__annotate__' in E0.__dict__)
+class OnTheFly:
+    pass
+OnTheFly.__annotate__ = lambda fmt: {'x': str}
+print(OnTheFly.__annotations__, OnTheFly.__annotate__ is not None)
+for bad in (0, 5):
+    attempt('fmt' + str(bad), lambda: get_annotations(f, format=bad))
+print(Format.VALUE, Format.STRING, Format.FORWARDREF, int(Format.VALUE), Format.STRING == 4, Format(3),
+      str(Format.VALUE), repr(Format(3)))
+import helper_mod_438
+print(helper_mod_438.show())

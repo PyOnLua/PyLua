@@ -2,11 +2,28 @@
 #   层1 CPython 基线：生成 __init__/__repr__/__eq__ + __match_args__（match 位置模式联动）
 #   层2 自动便利对：to_json(**kw) / from_json(s)（嵌套 dataclass 注解递归重建）
 #   层3 json 桥 __json__ 协议：json.dumps(任意 dataclass 实例) 零样板（native 侧配合）
-# 注解为 PEP 563 源码串（不求值）；field(default=...) / field(default_factory=...) 最小集。
+# 注解按 PEP 649 惰性求值（2026-11-27 typing 轮阶段 5）：装饰器取注解用前向引用格式——解析得了的是
+# 真实类型对象，解析不了的名字是 annotationlib.ForwardRef，整条还求不了值的退回源码串（见 _cls_annotations）；
+# field(default=...) / field(default_factory=...) 最小集。
 
 import json as _json
 
 _REGISTRY = {}   # 类名 → 类（from_json 嵌套重建查表；重名后写覆盖——模块限定名待 __module__ 暴露）
+
+def _cls_annotations(cls):
+    """类的注解字典（键=字段名、值=注解）。先按前向引用格式取：前向引用（嵌套 dataclass 定义在后面）
+    不让装饰器报错；注解里有还求不了值的表达式（typing 的下标形式落地前等）则退回源码串格式。"""
+    from annotationlib import Format, get_annotations
+    try:
+        ann = get_annotations(cls, format=Format.FORWARDREF)
+    except Exception:
+        return get_annotations(cls, format=Format.STRING)
+    for t in ann.values():
+        # 值不是"源码串 / 类"就整份退回源码串格式、按名字重建：typing 对象（List[...] 等壳）解释不了；
+        # ForwardRef 多半是 'List[Point]' 这类还没定义的名字，源码串形态才能拆出外层 / 内层
+        if not isinstance(t, (str, type)):
+            return get_annotations(cls, format=Format.STRING)
+    return ann
 
 class field:
     """字段描述标记（类体占位）：default / default_factory。"""
@@ -15,7 +32,7 @@ class field:
         self.default_factory = default_factory
 
 def dataclass(cls):
-    ann = getattr(cls, '__annotations__', None) or {}
+    ann = _cls_annotations(cls)
     fields = list(ann.keys())
     if not fields:
         raise ValueError(cls.__name__ + ': dataclass requires annotated fields')
@@ -104,32 +121,41 @@ def astuple(obj):
 
 # ---- from_json：注解驱动的重建（层2）----
 def _ann_inner(t):
-    """'List[X]'→('List','X')；'Optional[X]'→('Optional','X')；'X'→(None,'X')；裸容器→(None,None)。"""
-    t = t.strip()
-    for wrap in ('List[', 'Optional['):
-        if t.startswith(wrap) and t.endswith(']'):
-            return (wrap[:-1], t[len(wrap):-1].strip())
-    return (None, t)
+    """注解 → (外层包装, 内层)。源码串形态的 'List[X]'→('List','X')、'Optional[X]'→('Optional','X')
+    （typing 下标形式落地前的口径）；其它字符串 / ForwardRef → (None, 名字)；类对象 → (None, 类)；
+    其余 → (None, None)。"""
+    if isinstance(t, str):
+        t = t.strip()
+        for wrap in ('List[', 'Optional['):
+            if t.startswith(wrap) and t.endswith(']'):
+                return (wrap[:-1], t[len(wrap):-1].strip())
+        return (None, t)
+    if isinstance(t, type):
+        return (None, t)
+    if hasattr(t, '__forward_arg__'):
+        return (None, t.__forward_arg__)
+    return (None, None)
 
-def _coerce(v, tname):
-    wrap, inner = _ann_inner(tname)
+def _coerce(v, t):
+    wrap, inner = _ann_inner(t)
     if wrap == 'List':
         return [_coerce(x, inner) for x in v]
     if wrap == 'Optional':
         if v is None:
             return None
         return _coerce(v, inner)
-    if inner and inner in _REGISTRY and isinstance(v, dict):
-        return from_dict(_REGISTRY[inner], v)
+    cls = inner if isinstance(inner, type) else (_REGISTRY.get(inner) if inner else None)
+    if cls is not None and isinstance(v, dict):
+        return from_dict(cls, v)
     return v
 
 def from_dict(cls, d):
     """dict → dataclass 实例（多余键忽略、缺键走默认、嵌套注解递归）。"""
-    ann = getattr(cls, '__annotations__', None) or {}
+    ann = _cls_annotations(cls)
     vals = {}
     for f in cls.__dataclass_fields__:
         if f in d:
-            vals[f] = _coerce(d[f], ann.get(f) or '')
+            vals[f] = _coerce(d[f], ann.get(f))
         elif hasattr(cls, f):
             mk = getattr(cls, f)
             if isinstance(mk, field):

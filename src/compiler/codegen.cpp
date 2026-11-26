@@ -116,6 +116,7 @@ struct FnState {
   std::set<Str*> bound;
   std::set<Str*> global_decl, nonlocal_decl;
   bool is_class_body = false;
+  bool ann_thunk = false;      // 本函数是注解 thunk（typing 轮阶段 5）：允许直接捕获类体父作用域的局部名
   Str* name = nullptr;
   RegWater nregs;
   uint32_t cur_line = 1;
@@ -220,6 +221,11 @@ struct Codegen {
       case NK_Assign:
         for (Node* t : n->kids) bind_name(t);
         collect_bound(n->a, bound, gdecl, nldecl, order);
+        return;
+      case NK_Ann:  // x: T [= v]（PEP 526）：带值才绑定名；注解式与值式按普通表达式下钻
+        if (n->b && !bound.count(n->str)) { bound.insert(n->str); order.push_back(n->str); }
+        collect_bound(n->a, bound, gdecl, nldecl, order);
+        collect_bound(n->b, bound, gdecl, nldecl, order);
         return;
       case NK_AugAssign:
         bind_name(n->a);
@@ -386,7 +392,10 @@ struct Codegen {
       if (fs->upvals[i].name == name) return (int)i;
     FnState* p = fs->prev;
     if (!p) return -1;
-    if (!p->is_class_body) {
+    // 类体父作用域的局部名默认不直接捕获（类体硬作用域边界：类体里的 lambda / 方法体看不到类体名——
+    // CPython 同，`f = lambda: T` 调用时 NameError）。例外=注解 thunk：CPython 的类体 __annotate__ 能看到
+    // 类体名字（`T = str; z: T` 得 str）
+    if (!p->is_class_body || fs->ann_thunk) {
       LocalVar* lv = p->find_local(name);
       if (lv) {
         lv->captured = true;
@@ -1390,7 +1399,7 @@ struct Codegen {
   // 实调），外层变量经捕获读**当前**绑定。不可变默认行为不变；可变默认
   // （b=[]）每调用得新对象（经典可变默认陷阱不复存在）。
   // 旧 .plc 兼容：defaults 元素为裸值（非 T_FUNCTION）时直取
-  int gen_dflt_thunk(FnState* fs, Node* body, const std::vector<Str*>& prefix) {
+  int gen_dflt_thunk(FnState* fs, Node* body, const std::vector<Str*>& prefix, bool ann_thunk = false) {
     FnState child(fs->vm);
     child.prev = fs;
     child.err = &err;
@@ -1399,6 +1408,7 @@ struct Codegen {
     child.name = fs->intern_c("<dflt>");
     child.cur_line = body->line;
     child.cur_col = body->col;
+    child.ann_thunk = ann_thunk;  // 注解 thunk：可直接捕获类体父作用域的局部名（见 capture_upval）
     std::set<Str*> bound, gdecl, nldecl;
     std::vector<Str*> order;
     collect_bound(body, bound, gdecl, nldecl, order);
@@ -1422,6 +1432,79 @@ struct Codegen {
     int dst = fs->reg();
     fs->emit(mk_iABx(OP_CLOSURE, dst, (int)fs->protos.size() - 1));
     return dst;
+  }
+
+  // ============ 注解模型（PEP 649，typing 轮阶段 5） ============
+  // 一条注解 = (名, 源码原文, thunk)：thunk 是无参嵌套函数（同默认值 thunk——捕获定义处的作用域），
+  // 取 __annotations__ 时才调用求值。__ann_add__(ann, 名, 源码, thunk, '所属限定名') 把一条注解登记
+  // 进所属作用域的 __annotate__(format) 函数（ann 为 None 时新建），返回该函数。返回存放结果的寄存器
+  int gen_ann_add(FnState* fs, int t, Str* name, Str* src, Node* expr, const std::string& owner) {
+    int f = fs->reg();
+    int r_ann = fs->reg(), r_name = fs->reg(), r_src = fs->reg();
+    fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__ann_add__"))));
+    if (t < 0) fs->emit(mk_iABC(OP_LOADNIL, r_ann, 0, 0));
+    else fs->emit(mk_iABC(OP_MOVE, r_ann, t, 0));
+    fs->emit(mk_iABx(OP_LOADK, r_name, fs->kstr(name)));
+    fs->emit(mk_iABx(OP_LOADK, r_src, fs->kstr(src)));
+    std::vector<Str*> none;
+    gen_dflt_thunk(fs, expr, none, true);  // thunk 占下一个寄存器
+    if (err.msg.size()) return -1;
+    int r_owner = fs->reg();
+    fs->emit(mk_iABx(OP_LOADK, r_owner, fs->kstr(fs->intern_c(owner.c_str()))));
+    fs->emit(mk_iABC(OP_CALL, f, 6, 0));
+    return f;
+  }
+
+  // 带注解的 def：逐条登记后 fn.__annotate__ = t。形参按定义序、return 殿后（CPython 同）
+  void gen_def_annotate(FnState* fs, Node* e, int nparams_total, int dst) {
+    int base = fs->nregs;
+    std::string owner = fn_qual_prefix(fs) + e->str->data;
+    int t = -1;
+    for (int i = 0; i < nparams_total; i++) {
+      Node* pa = e->kids[i];
+      if (!pa->ann) continue;
+      t = gen_ann_add(fs, t, pa->str, pa->ann_src, pa->ann, owner);
+      if (err.msg.size()) return;
+    }
+    if (e->ann) {
+      t = gen_ann_add(fs, t, fs->intern_c("return"), e->ann_src, e->ann, owner);
+      if (err.msg.size()) return;
+    }
+    // fn.__annotate__ = t；t.__ann_owner__ = fn（所属对象随 ForwardRef 走：解释器调 __annotate__ 时也会重写）
+    fs->emit(mk_iABC(OP_SETFIELD, t, dst, fs->kstr8(fs->intern_c("__annotate__"))));
+    fs->emit(mk_iABC(OP_SETFIELD, dst, t, fs->kstr8(fs->intern_c("__ann_owner__"))));
+    fs->nregs = base;
+  }
+
+  // 注解语句（PEP 526 / 649）。模块与类体：值（若有）照常赋值，然后
+  //   __annotate__ = __ann_add__(__annotate__, '名', '源码', thunk, '所属限定名')
+  //（作用域开头已置 __annotate__ = None；首条被执行的注解语句把它换成函数）。函数体内：裸注解无
+  // 运行时效应，带值只赋值
+  void gen_ann_stmt(FnState* fs, Node* n) {
+    if (n->b) {
+      Node nm{};
+      nm.kind = NK_Name;
+      nm.str = n->str;
+      nm.line = n->line;
+      int v = exp(fs, n->b);
+      if (err.msg.size()) return;
+      store_name(fs, &nm, v);
+    }
+    if (!fs->is_class_body && fs->prev) return;  // 函数体
+    int base = fs->nregs;
+    std::string owner = fs->is_class_body
+                            ? fn_qual_prefix(fs->prev) + (fs->name ? fs->name->data : "")
+                            : std::string();
+    Node an{};
+    an.kind = NK_Name;
+    an.str = fs->intern_c("__annotate__");
+    an.line = n->line;
+    int cur = exp(fs, &an);  // 当前值：None 或已建函数
+    if (err.msg.size()) return;
+    int t = gen_ann_add(fs, cur, n->str, n->ann_src, n->a, owner);
+    if (err.msg.size()) return;
+    store_name(fs, &an, t);
+    fs->nregs = base;
   }
 
   int gen_def(FnState* fs, Node* e, bool bind_name) {
@@ -1582,6 +1665,15 @@ struct Codegen {
       }
       fs->emit(mk_iABC(OP_SETKWDEF, dst, dl, 0));
       fs->nregs = dl + 1;
+    }
+    // 注解（PEP 649）：有注解的 def 在函数对象上挂 __annotate__(format)——求值推迟到取 __annotations__
+    if (e->kind == NK_Def) {
+      bool any = e->ann != nullptr;
+      for (int i = 0; i < nparams_total && !any; i++) any = e->kids[i]->ann != nullptr;
+      if (any) {
+        gen_def_annotate(fs, e, nparams_total, dst);
+        if (err.msg.size()) return 0;
+      }
     }
     if (bind_name && e->kind == NK_Def && e->str) {
       Node nm{};
@@ -2073,6 +2165,10 @@ struct Codegen {
         }
         return;
       case NK_Pass:
+        return;
+      case NK_Ann:  // 注解语句（PEP 649）
+        gen_ann_stmt(fs, n);
+        fs->nregs = base_nregs;
         return;
       case NK_ExprStmt:
         exp(fs, n->a);

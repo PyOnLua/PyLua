@@ -1,0 +1,270 @@
+# annotationlib —— 骨架版（typing 轮阶段 5，2026-11-27）。对外面与 CPython 3.15.2 的 Lib/annotationlib.py 一致：
+# Format / ForwardRef / get_annotations / call_annotate_function / call_evaluate_function / type_repr /
+# annotations_to_string。其余（源码串格式用的 _Stringifier 全套、ForwardRef 的闭包单元与 Union 运算符、
+# get_annotate_from_class_namespace）在阶段 8 随 typing 移植补齐。
+#
+# 与 CPython 的内部差别：CPython 编译器生成的 __annotate__ 只实现求值格式，源码串 / 前向引用格式靠
+# 本模块在运行时拆开函数、换成"查不到的名字都变成 _Stringifier"的全局命名空间重建后再调。本解释器的
+# __annotate__ 由编译器直接生成三种格式（_prelude.pyl 的 __ann_new__），这里直接调用。可见差别：
+#   · 源码串格式返回注解的源码原文（CPython 返回反解析后的规整文本）
+#   · 前向引用格式 = 正常求值，解析不了（NameError）的整条注解收成 ForwardRef(源码)（CPython 能定位到
+#     表达式里解析不了的那一段，如 list[Missing] → list[ForwardRef('Missing')]）
+
+
+class _FormatMember:
+    """Format 的成员：整数语义（可与 int 比较、int() 取值），有名字。"""
+    def __init__(self, name, value):
+        self._name_ = name
+        self._value_ = value
+
+    def __repr__(self):
+        return '<Format.%s: %d>' % (self._name_, self._value_)
+
+    def __str__(self):  # IntEnum 的 str 同 int（3.11+）
+        return '%d' % (self._value_,)
+
+    def __int__(self):
+        return self._value_
+
+    def __index__(self):
+        return self._value_
+
+    def __hash__(self):
+        return hash(self._value_)
+
+    def __eq__(self, other):
+        if isinstance(other, _FormatMember):
+            return self._value_ == other._value_
+        if isinstance(other, int):
+            return self._value_ == other
+        return NotImplemented
+
+    def _cmp(self, other, op):
+        if isinstance(other, _FormatMember):
+            other = other._value_
+        if not isinstance(other, int):
+            return NotImplemented
+        return op(self._value_, other)
+
+    def __lt__(self, other):
+        return self._cmp(other, lambda a, b: a < b)
+
+    def __le__(self, other):
+        return self._cmp(other, lambda a, b: a <= b)
+
+    def __gt__(self, other):
+        return self._cmp(other, lambda a, b: a > b)
+
+    def __ge__(self, other):
+        return self._cmp(other, lambda a, b: a >= b)
+
+
+class _FormatMeta(type):
+    """Format(3) → 成员（枚举类型的调用语义）。"""
+    def __call__(cls, value):
+        for m in cls._members_:
+            if m == value:
+                return m
+        raise ValueError('%s is not a valid Format' % (value,))
+
+
+class Format(metaclass=_FormatMeta):
+    """注解格式（手写的整数枚举，不依赖 enum 模块）。取值同 CPython：VALUE=1、FORWARDREF=3、STRING=4。"""
+    VALUE = _FormatMember('VALUE', 1)
+    VALUE_WITH_FAKE_GLOBALS = _FormatMember('VALUE_WITH_FAKE_GLOBALS', 2)  # CPython 内部格式（对外不可用）
+    FORWARDREF = _FormatMember('FORWARDREF', 3)
+    STRING = _FormatMember('STRING', 4)
+    _members_ = (VALUE, VALUE_WITH_FAKE_GLOBALS, FORWARDREF, STRING)
+
+
+class ForwardRef:
+    """前向引用：注解里的名字（或整条注解）在求值时还解析不了。arg 通常是注解的源码串。
+    owner=所属对象（模块 / 类 / 函数），参与相等判定与 repr；evaluate() 缺命名空间时从它取。"""
+    def __init__(self, arg, *, module=None, owner=None, is_argument=True, is_class=False):
+        if not isinstance(arg, str):
+            raise TypeError('Forward reference must be a string -- got %r' % (arg,))
+        self.__arg__ = arg
+        self.__forward_module__ = module
+        self.__forward_is_argument__ = is_argument
+        self.__forward_is_class__ = is_class
+        self._ForwardRef__owner__ = owner  # 显式写改名后的名字：不依赖类体内的 __名 改名规则
+
+    @property
+    def __forward_arg__(self):
+        return self.__arg__
+
+    @property
+    def __owner__(self):
+        return self._ForwardRef__owner__
+
+    def __eq__(self, other):
+        if not isinstance(other, ForwardRef):
+            return NotImplemented
+        return (self.__arg__ == other.__arg__ and
+                self.__forward_module__ == other.__forward_module__ and
+                self.__forward_is_class__ == other.__forward_is_class__ and
+                self._ForwardRef__owner__ == other._ForwardRef__owner__)
+
+    def __hash__(self):
+        return hash((self.__arg__, self.__forward_module__, self.__forward_is_class__))
+
+    def __repr__(self):
+        extra = []
+        if self.__forward_module__ is not None:
+            extra.append(', module=%r' % (self.__forward_module__,))
+        if self.__forward_is_class__:
+            extra.append(', is_class=True')
+        if self._ForwardRef__owner__ is not None:
+            extra.append(', owner=%r' % (self._ForwardRef__owner__,))
+        return 'ForwardRef(%r%s)' % (self.__arg__, ''.join(extra))
+
+    def _own_globals(self, owner):
+        """所属对象的全局命名空间：函数 → __globals__；类 → 其所在模块的全局表；模块 → __dict__。"""
+        if owner is None:
+            owner = self._ForwardRef__owner__
+        if owner is None:
+            return None
+        import sys
+        if isinstance(owner, type):
+            mod = sys.modules.get(getattr(owner, '__module__', None))
+            return getattr(mod, '__dict__', None) if mod is not None else None
+        if hasattr(owner, '__globals__'):
+            return owner.__globals__
+        if hasattr(owner, '__dict__'):
+            return owner.__dict__
+        return None
+
+    def evaluate(self, *, globals=None, locals=None, type_params=None, owner=None, format=Format.VALUE):
+        """在给定的全局命名空间里求值（缺省取所属对象的）；解析不了照常抛 NameError。
+        format=STRING 返回源码串；format=FORWARDREF 时解析不了返回自身。"""
+        if format == Format.STRING:
+            return self.__arg__
+        if globals is None:
+            globals = self._own_globals(owner)
+        if self.__forward_module__ is not None and globals is None:
+            import sys
+            mod = sys.modules.get(self.__forward_module__)
+            globals = getattr(mod, '__dict__', None) if mod is not None else None
+        try:
+            return eval(self.__arg__, globals)
+        except NameError:
+            if format == Format.FORWARDREF:
+                return self
+            raise
+
+    def copy_with_module(self, module):
+        return ForwardRef(self.__arg__, module=module, owner=self._ForwardRef__owner__,
+                          is_argument=self.__forward_is_argument__, is_class=self.__forward_is_class__)
+
+
+def call_annotate_function(annotate, format, *, owner=None):
+    """调 __annotate__(format)。本解释器的 __annotate__ 原生支持三种格式，无需重建函数；owner 写到它的
+    __ann_owner__ 上（前向引用格式据此给 ForwardRef 带上所属对象）。VALUE_WITH_FAKE_GLOBALS 仅内部使用。"""
+    if format == Format.VALUE_WITH_FAKE_GLOBALS:
+        raise ValueError('The VALUE_WITH_FAKE_GLOBALS format is for internal use only')
+    if owner is not None and not getattr(annotate, '__ann_owner__', None) is owner:
+        try:
+            annotate.__ann_owner__ = owner  # 非函数的可调用对象可能不让设属性：忽略
+        except AttributeError:
+            pass
+    return annotate(format)
+
+
+def call_evaluate_function(evaluate, format, *, owner=None):
+    """ForwardRef.evaluate 的转发形态（typing.get_type_hints 用）：evaluate(evaluate, format=..., owner=...)。"""
+    return evaluate(format=format, owner=owner)
+
+
+def type_repr(value):
+    """值 → 源码串格式用的文本：类 / 函数给"模块.限定名"（builtins 或无模块时不带前缀），... 给 "..."，
+    其余给 repr()。"""
+    if isinstance(value, type):
+        module = getattr(value, '__module__', None)
+        qual = getattr(value, '__qualname__', None) or getattr(value, '__name__', None)
+        if module is None or module == 'builtins':
+            return qual
+        return '%s.%s' % (module, qual)
+    if callable(value) and hasattr(value, '__name__'):
+        module = getattr(value, '__module__', None)
+        qual = getattr(value, '__qualname__', None) or value.__name__
+        if module is None or module == 'builtins':
+            return qual
+        return '%s.%s' % (module, qual)
+    if value is ...:
+        return '...'
+    return repr(value)
+
+
+def annotations_to_string(annotations):
+    """注解字典（值形态）→ 近似的源码串格式字典。恒返回新字典。"""
+    return {n: t if isinstance(t, str) else type_repr(t) for n, t in annotations.items()}
+
+
+def _get_and_call_annotate(obj, format):
+    """取 __annotate__ 并按 format 调用。返回的不保证是新字典（CPython 同）。"""
+    annotate = getattr(obj, '__annotate__', None)
+    if annotate is not None:
+        ann = call_annotate_function(annotate, format, owner=obj)
+        if not isinstance(ann, dict):
+            raise ValueError('%r.__annotate__ returned a non-dict' % (obj,))
+        return ann
+    return None
+
+
+def _get_dunder_annotations(obj):
+    """取 __annotations__ 并核对是字典（函数 / 模块可能没有 → None）。不返回新字典。"""
+    ann = getattr(obj, '__annotations__', None)
+    if ann is None:
+        return None
+    if not isinstance(ann, dict):
+        raise ValueError('%r.__annotations__ is neither a dict nor None' % (obj,))
+    return ann
+
+
+def get_annotations(obj, *, globals=None, locals=None, eval_str=False, format=Format.VALUE):
+    """取 obj（函数 / 类 / 模块）的注解字典，返回新字典。各格式的回落顺序同 CPython：
+      VALUE：先 __annotations__（已算过 / 被赋值），没有再调 __annotate__；
+      FORWARDREF：__annotations__ 取得到就返回它的拷贝，取的时候抛错（前向引用未定义）才调 __annotate__；
+      STRING：先调 __annotate__，没有 __annotate__ 再把 __annotations__ 经 annotations_to_string 转换。
+    eval_str=True 只配合 VALUE：把字符串注解在 obj 的命名空间里求值（本解释器的 eval 不收 locals，类体
+    局部名不参与——与 CPython 的差别）。"""
+    if eval_str and format != Format.VALUE:
+        raise ValueError('eval_str=True is only supported with format=Format.VALUE')
+    if format == Format.VALUE_WITH_FAKE_GLOBALS:
+        raise ValueError('The VALUE_WITH_FAKE_GLOBALS format is for internal use only')
+    if format == Format.VALUE:
+        ann = _get_dunder_annotations(obj)
+        if ann is None:
+            ann = _get_and_call_annotate(obj, format)
+    elif format == Format.FORWARDREF:
+        try:
+            ann = _get_dunder_annotations(obj)
+        except Exception:
+            pass
+        else:
+            if ann is not None:
+                return dict(ann)
+        ann = _get_and_call_annotate(obj, format)
+        if ann is None:
+            ann = _get_dunder_annotations(obj)
+    elif format == Format.STRING:
+        ann = _get_and_call_annotate(obj, format)
+        if ann is not None:
+            return dict(ann)
+        ann = _get_dunder_annotations(obj)
+        if ann is not None:
+            return annotations_to_string(ann)
+    else:
+        raise ValueError('Unsupported format %r' % (format,))
+    if ann is None:
+        if isinstance(obj, type) or callable(obj):
+            return {}
+        raise TypeError('%r does not have annotations' % (obj,))
+    if not ann:
+        return {}
+    if not eval_str:
+        return dict(ann)
+    if globals is None:
+        globals = ForwardRef('')._own_globals(obj)
+    return {key: value if not isinstance(value, str) else eval(value, globals)
+            for key, value in ann.items()}
