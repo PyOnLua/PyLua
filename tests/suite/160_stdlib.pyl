@@ -20,7 +20,7 @@ print(n.timestamp() > 1700000000)
 
 # ---- os.path：字符串操作 + 存在性 ----
 print(os.path.join('a', 'b', 'c'))
-print(os.path.join('a/', '/b'))       # 不做根重置：简单拼接
+print(os.path.join('a/', '/b'))       # 有根的段重置：/b（CPython 同；2026-11-26 起照 ntpath/posixpath 语义）
 print(os.path.basename('/x/y/z.txt'))
 print(os.path.basename('/x/y/'))
 print(os.path.dirname('/x/y/z.txt'))

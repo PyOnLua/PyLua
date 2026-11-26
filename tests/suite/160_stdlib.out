@@ -6,7 +6,7 @@
 datetime
 True
 a/b/c
-a//b
+/b
 z.txt
 
 /x/y
