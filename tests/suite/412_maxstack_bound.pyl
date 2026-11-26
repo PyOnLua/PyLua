@@ -1,0 +1,105 @@
+# Crit-5: maxstack underestimation sites -- each construct writes "f + k" registers above the water mark
+import gc
+
+def pipe_case():
+    def add(a, b=0, *rest, **kw):
+        return a + b + sum(rest) + len(kw)
+    x = 5 |> add
+    y = 5 |> add(1, 2, 3)
+    z = 5 |> add(1, k=1)
+    return (x, y, z)
+print("pipe", pipe_case())
+
+def fstr_case():
+    v = "q"
+    n = 3.14159
+    return f"{v!r}|{n:.2f}|{v=}|{n!s:>6}"
+print("fstr", fstr_case())
+
+class Base1: pass
+class Base2: pass
+def class_case():
+    class K(Base1, Base2):
+        z = 1
+    return K.z, len(K.__mro__) if hasattr(K, "__mro__") else 4
+print("class", class_case()[0])
+
+def unpack_case():
+    a, b, c = [1, 2, 3]
+    p, *q, r = range(6)
+    return a + b + c, p, q, r
+print("unpack", unpack_case())
+
+class CM:
+    def __init__(self, tag, log): self.tag = tag; self.log = log
+    def __enter__(self): self.log.append("in" + self.tag); return self
+    def __exit__(self, t, v, tb): self.log.append("out" + self.tag); return False
+def with_case():
+    log = []
+    for i in range(2):
+        with CM("a", log), CM("b", log):
+            if i == 0:
+                continue
+            gc.collect()
+    try:
+        with CM("c", log):
+            raise ValueError("x")
+    except ValueError:
+        log.append("caught")
+    return log
+print("with", with_case())
+
+def finally_case():
+    out = []
+    for i in range(3):
+        try:
+            if i == 1:
+                break
+        finally:
+            out.append(i)
+    return out
+print("finally", finally_case())
+
+def import_del_case():
+    import os.path
+    from os import path as P, sep
+    d = {"a": 1, "b": 2}
+    del d["a"]
+    class O: pass
+    o = O(); o.x = 1
+    del o.x
+    return P is os.path, len(sep) == 1, d
+print("import_del", import_del_case())
+
+class Pt:
+    __match_args__ = ("x", "y")
+    def __init__(self, x, y): self.x = x; self.y = y
+def match_case(v):
+    match v:
+        case [1, *rest, 9]:
+            return ("seq", rest)
+        case {"k": kk, **others}:
+            return ("map", kk, others)
+        case Pt(0, y):
+            return ("pt0", y)
+        case Pt(x=xx, y=yy) if xx > yy:
+            return ("pt", xx, yy)
+        case _:
+            return ("other",)
+print("match", match_case([1, 2, 3, 9]), match_case({"k": 1, "z": 2}), match_case(Pt(0, 7)), match_case(Pt(5, 1)), match_case(3))
+
+def try_case():
+    res = []
+    for e in (KeyError, ValueError, None):
+        try:
+            if e:
+                raise e("m")
+            res.append("ok")
+        except (KeyError, IndexError) as ex:
+            res.append("k")
+        except ValueError:
+            res.append("v")
+        else:
+            res.append("else")
+    return res
+print("try", try_case())
