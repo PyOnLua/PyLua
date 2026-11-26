@@ -3,3 +3,6 @@ m2 ab None (-1, -1)
 m3 aab a (0, 1)
 m4 a ''
 m5 a ''
+match TypeError
+search TypeError
+fullmatch TypeError

@@ -1475,19 +1475,19 @@ static Value rn_escape(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notne
 
 // ---- Pattern 方法（MSELF = Regex；ARG(0)=self 与模块级 pattern 形位对齐）----
 static Value rm_match(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  need_args(vm, nargs, 1, "match");
+  need_args(vm, nargs, 2, "match");  // 含 self（ARG(0)），ARG(1) 为 subject（第二轮审核 Reg-9）
   Regex* re = as_regex(vm, MSELF);
   subj_check_mix(vm, re, ARG(1));
   return re_do_match(vm, re, ARG(1), 0);
 }
 static Value rm_search(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  need_args(vm, nargs, 1, "search");
+  need_args(vm, nargs, 2, "search");
   Regex* re = as_regex(vm, MSELF);
   subj_check_mix(vm, re, ARG(1));
   return re_do_match(vm, re, ARG(1), 1);
 }
 static Value rm_fullmatch(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  need_args(vm, nargs, 1, "fullmatch");
+  need_args(vm, nargs, 2, "fullmatch");
   Regex* re = as_regex(vm, MSELF);
   subj_check_mix(vm, re, ARG(1));
   return re_do_match(vm, re, ARG(1), 2);
