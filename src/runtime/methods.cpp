@@ -1878,7 +1878,7 @@ static Value m_file_truncate(VM& vm, uint32_t args_base, int nargs, Dict*) {  //
       pyl_error(vm, EXC_TYPE, "truncate size must be int");
   if (sz < 0) pyl_error(vm, EXC_VALUE, "negative truncate size");
 #ifdef _WIN32
-  if (_chsize_s(_fileno(s), (long)sz) != 0)
+  if (_chsize_s(_fileno(s), sz) != 0)
 #else
   if (ftruncate(fileno(s), (off_t)sz) != 0)
 #endif
