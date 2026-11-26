@@ -1023,8 +1023,10 @@ static bool list_contains(Type** list, uint32_t n, Type* t) {  // notneedpin
 // C3 线性化：merge(seq_of_mros, bases)
 static Type** c3_merge(VM& vm, Type*** mros, uint32_t* mro_lens, uint32_t nmros,  // notneedpin
                        Type** bases, uint32_t nbases, uint32_t* out_n) {
-  uint32_t total = nbases;
-  for (uint32_t i = 0; i < nmros; i++) total += mro_lens[i];
+  uint64_t total64 = nbases;
+  for (uint32_t i = 0; i < nmros; i++) total64 += mro_lens[i];
+  if (total64 > 65534) pyl_error(vm, EXC_TYPE, "MRO too large");  // Type::nmro 为 uint16_t，同时防 uint32 溢出
+  uint32_t total = (uint32_t)total64;
   // 结果数组与"各表头下标"同块分配（2026-11-26，审核报告高危 28：heads 原先按基类个数 alloca，
   // 与结果分属两块——并入后每条出口只释放这一块）
   Type** result = (Type**)vm.alloc_fn(
