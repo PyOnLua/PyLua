@@ -539,6 +539,57 @@ struct Parser {
     return n;
   }
 
+    // 形参表合法性（2026-11-26，中低危清单）：CPython 在编译期报 SyntaxError，此前 def 只查"缺省后
+    // 无缺省"与第二个裸 *、lambda 什么都不查——def d(a, a) / def m(*a, *b) / def m(**a, **b) /
+    // lambda a=1, b: 都被静默接受。fn 的前 np 个 kid 是 ArgDef（star = *args，dstar = **kw，
+    // op == 1 = 仅关键字；裸 * 不留节点，以"其后已有仅关键字形参"体现）
+    bool params_ok(Node* fn, size_t np) {
+      bool vararg = false, kwonly = false, kwarg = false, deflt = false;
+      for (size_t i = 0; i < np; i++) {
+        Node* p = fn->kids[i];
+        if (kwarg && !p->dstar) {
+          err = {p->line, "arguments cannot follow var-keyword argument"};
+          return false;
+        }
+        if (p->star) {
+          if (vararg || kwonly) {
+            err = {p->line, "* argument may appear only once"};
+            return false;
+          }
+          vararg = true;
+          continue;
+        }
+        if (p->dstar) {
+          if (kwarg) {
+            err = {p->line, "arguments cannot follow var-keyword argument"};
+            return false;
+          }
+          kwarg = true;
+          continue;
+        }
+        for (size_t j = 0; j < i; j++) {
+          Node* q = fn->kids[j];
+          if (q->star || q->dstar || q->str->len != p->str->len ||
+              memcmp(q->str->data, p->str->data, p->str->len) != 0)
+            continue;
+          std::string msg = "duplicate argument '";
+          msg.append(p->str->data, p->str->len);
+          msg += "' in function definition";
+          err = {p->line, msg};
+          return false;
+        }
+        if (p->op == 1) {
+          kwonly = true;  // 仅关键字形参：缺省可有可无，不受"缺省之后"约束
+        } else if (p->b) {
+          deflt = true;
+        } else if (deflt) {
+          err = {p->line, "non-default argument follows default argument"};
+          return false;
+        }
+      }
+      return true;
+    }
+
   Node* parse_def() {
     advance();  // def
     if (!at(TK_NAME)) { err = {cur().line, "expected function name"}; return nullptr; }
@@ -618,6 +669,7 @@ struct Parser {
       break;
     }
     if (!expect_op(P_RP, "')'")) return nullptr;
+    if (!params_ok(n, n->kids.size())) return nullptr;
     if (at_op(P_ARROW)) {
       advance();
       uint32_t start = cur().src_pos;
@@ -1906,6 +1958,7 @@ struct Parser {
       if (at_op(P_COMMA)) { advance(); continue; }
       break;
     }
+    if (!params_ok(n, n->kids.size())) return nullptr;  // 重名 / 多个 * / 缺省后无缺省（同 def）
     if (!expect_op(P_COLON, "':'")) return nullptr;
     n->b = parse_expr();
     if (!n->b) return nullptr;
