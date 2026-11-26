@@ -1,0 +1,20 @@
+True True True False True
+False False True True
+True M C
+True False
+True True False
+True False
+k instancecheck NotImplemented, FSub() vs F -> TypeError: NotImplemented should not be used in a boolean context
+l instancecheck NotImplemented, 3 vs F -> TypeError: NotImplemented should not be used in a boolean context
+n subclasscheck NotImplemented, SSub vs S -> TypeError: NotImplemented should not be used in a boolean context
+o subclasscheck NotImplemented, int vs S -> TypeError: NotImplemented should not be used in a boolean context
+True False False
+c issubclass(C, (B, 42)) -> TypeError: issubclass() arg 2 must be a class, a tuple of classes, or a union
+d issubclass(C, (C, 42)) True
+f isinstance(3, ()) False
+m isinstance(C, (M, int)) True True
+g isinstance(3, 42) -> TypeError: isinstance() arg 2 must be a type, a tuple of types, or a union
+h isinstance(C, [M]) -> TypeError: isinstance() arg 2 must be a type, a tuple of types, or a union
+i issubclass(42, C) -> TypeError: issubclass() arg 1 must be a class
+j issubclass(C, 42) -> TypeError: issubclass() arg 2 must be a class, a tuple of classes, or a union
+True True True False
