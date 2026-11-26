@@ -1149,7 +1149,7 @@ struct Parser {
       n->star = true;
       return n;
     }
-    auto parse_names = [&]() -> bool {
+    auto parse_names = [&](bool paren) -> bool {
       while (true) {
         if (!at(TK_NAME)) { err = {cur().line, "expected name"}; return false; }
         Str* nm = cur().str;
@@ -1163,17 +1163,22 @@ struct Parser {
         }
         n->names.push_back(nm);
         n->names.push_back(asname);
-        if (at_op(P_COMMA)) { advance(); continue; }
+        // 括号内允许尾随逗号：from m import (a,)（2026-11-26，中低危清单）；括号外仍报错（CPython 同）
+        if (at_op(P_COMMA)) {
+          advance();
+          if (paren && at_op(P_RP)) return true;
+          continue;
+        }
         return true;
       }
     };
     if (at_op(P_LP)) {
       advance();
-      if (!parse_names()) return nullptr;
+      if (!parse_names(true)) return nullptr;
       if (!expect_op(P_RP, "')'")) return nullptr;
       return n;
     }
-    if (!parse_names()) return nullptr;
+    if (!parse_names(false)) return nullptr;
     return n;
   }
 
