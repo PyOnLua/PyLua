@@ -966,8 +966,10 @@ static void ct_clo_run(CtClo* c, void* ret, void** args) {
       v = api->new_int(vm, (int64_t)(sizeof(wchar_t) == 2
                                          ? *(const uint16_t*)p
                                          : *(const uint32_t*)p));
-    } else if (k == K_U64 || k == K_PTR) {
-      v = api->new_int_u64(vm, *(uint64_t*)p);  // K_PTR 曾落 default 成 None（qsort 实证）
+    } else if (k == K_U64) {
+      v = api->new_int_u64(vm, *(uint64_t*)p);
+    } else if (k == K_PTR) {
+      v = api->new_int_u64(vm, (uint64_t)*(uintptr_t*)p);
     } else {
       // 小整数族：按 kind 宽度取值（args[i] 指向窄值本体）
       switch (k) {
@@ -1028,13 +1030,27 @@ static void ct_clo_run(CtClo* c, void* ret, void** args) {
   }
   if (out == PYL_NONE) return;  // 指针族 NULL
   int ok2 = 0;
-  if (c->rspec == K_U64 || c->rspec == K_PTR) {
-    uint64_t u = api->as_int_u64(vm, out, &ok2);
-    if (ok2) *(uint64_t*)ret = u;
-  } else {
-    // 有符号整数族：as_int（负值经 as_int_u64 会 ok=0 → 误清零——qsort compar 实证）
-    int64_t x = api->as_int(vm, out, &ok2);
-    if (ok2) *(uint64_t*)ret = (uint64_t)x;
+  // 按 libffi 闭包返回规范（High-14）：窄于 ffi_arg 的整数须按符号/零扩展写 ffi_sarg/ffi_arg；K_PTR 用 uintptr_t
+  switch (c->rspec) {
+    case K_I8:  { int64_t x = api->as_int(vm, out, &ok2); if (ok2) *(ffi_sarg*)ret = (ffi_sarg)(int8_t)x; break; }
+    case K_I16: { int64_t x = api->as_int(vm, out, &ok2); if (ok2) *(ffi_sarg*)ret = (ffi_sarg)(int16_t)x; break; }
+    case K_I32: { int64_t x = api->as_int(vm, out, &ok2); if (ok2) *(ffi_sarg*)ret = (ffi_sarg)(int32_t)x; break; }
+    case K_I64: { int64_t x = api->as_int(vm, out, &ok2); if (ok2) *(int64_t*)ret = x; break; }
+    case K_U8:  { uint64_t u = api->as_int_u64(vm, out, &ok2); if (ok2) *(ffi_arg*)ret = (ffi_arg)(uint8_t)u; break; }
+    case K_U16: { uint64_t u = api->as_int_u64(vm, out, &ok2); if (ok2) *(ffi_arg*)ret = (ffi_arg)(uint16_t)u; break; }
+    case K_U32: { uint64_t u = api->as_int_u64(vm, out, &ok2); if (ok2) *(ffi_arg*)ret = (ffi_arg)(uint32_t)u; break; }
+    case K_WCHAR: {
+      uint64_t u = api->as_int_u64(vm, out, &ok2);
+      if (ok2) *(ffi_arg*)ret = (ffi_arg)(sizeof(wchar_t) == 2 ? (uint16_t)u : (uint32_t)u);
+      break;
+    }
+    case K_U64: { uint64_t u = api->as_int_u64(vm, out, &ok2); if (ok2) *(uint64_t*)ret = u; break; }
+    case K_PTR: { uint64_t u = api->as_int_u64(vm, out, &ok2); if (ok2) *(uintptr_t*)ret = (uintptr_t)u; break; }
+    default: {
+      int64_t x = api->as_int(vm, out, &ok2);
+      if (ok2) *(ffi_sarg*)ret = (ffi_sarg)x;
+      break;
+    }
   }
 }
 
