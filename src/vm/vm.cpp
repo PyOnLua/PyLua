@@ -3262,6 +3262,23 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
 
   Value r;
   if (co->gen_func != VAL_NONE) {  // 惰性首帧
+    if (vm.err_pending) {
+      // 未启动生成器收到 throw()：直接置 DEAD 并回传注入异常，不进入 push_pyframe/bind_args
+      //（避免在 err_pending==1 时执行默认值 thunk 或进入生成器首帧）
+      co->gen_func = VAL_NONE;
+      co->gen_args = nullptr;
+      stack_shrink_top(co, 0);
+      co->status = CO_DEAD;
+      co->yield_value = vm.err;
+      gc_barrier(vm, (GCObject*)co, co->yield_value);
+      co->err_flag = 1;
+      vm.err_pending = 0;
+      vm.co = rf.caller;
+      vm.co->status = CO_RUNNING;
+      vm.resume_top = rf.prev;
+      *errored = true;
+      return keep_adopt(vm, co->yield_value);
+    }
     // 【审计 P0 2026-11-22】首启 bind_args 错误窗口接管：此刻 vm.co 已切到本协程、
     // rf 已压栈，pyl_error（缺参/坏 kw/默认值 thunk 抛）若落**恢复者** recover，
     // unwind 会按生成器的 ci 链走到 base_ci.prev==nullptr 空写（确定性段错误，
@@ -3273,12 +3290,14 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
     // 空指针解引用与悬挂（分配失败注入复现：落点在 unwind_find）
     jmp_buf jb;
     jmp_buf* volatile saved_recover0 = vm.recover;
+    uint32_t volatile host_calls0 = vm.host_calls;
     uint32_t pause_depth0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
     vm.recover = &jb;
     if (setjmp(jb)) {
       pyl_sb_cleanup(vm, &jb);  // 以本 jmp_buf 为 owner 登记的 StrBuf 一并作废（与 pylV_execute 落点同序）
       pyl_gc_pause_land(vm, pause_depth0);  // 默认值 thunk 里被抛弃的 GcPause 一并作废
       vm.recover = saved_recover0;
+      vm.host_calls = host_calls0;  // 纯宿主层首启 bind_args 抛错时复原 host_calls
       CallInfo* bad = co->ci;  // 半压帧弹出（unwind 同型：upval 关闭+水位收缩+回收）
       if (bad != &co->base_ci) {
         close_upvals_from(vm, bad->base);
@@ -3304,11 +3323,14 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
     co->stack[0] = co->gen_func;
     for (uint32_t i = 0; i < n; i++) co->stack[1 + i] = la->items[i];
     // v0.11 修 async kw 丢弃：kw 曾由 precall 暂驻 [1+n]（栈即根），首帧取出
-    // 进 bind_args 后清槽（防悬挂 Dict 滞留根集）
+    // 进 bind_args 前移存到 co->yield_value 保活（防止默认值 thunk 触发 GC 回收 kw），
+    // push_pyframe 完成后再清回 VAL_NONE（不滞留根集）
     Dict* kw = nullptr;
     if (co->stack_top == 2 + n && v_is_ptr(co->stack[1 + n]) &&
         v_ptr(co->stack[1 + n])->tt == T_DICT) {
       kw = (Dict*)v_ptr(co->stack[1 + n]);
+      co->yield_value = co->stack[1 + n];
+      gc_barrier(vm, (GCObject*)co, co->yield_value);
       co->stack[1 + n] = VAL_NONE;
     }
     stack_shrink_top(co, 1 + n);  // P0：收缩清残留（kw 槽 [1+n] 摘除后的死区）
@@ -3316,6 +3338,7 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
     co->gen_func = VAL_NONE;
     co->gen_args = nullptr;
     push_pyframe(vm, 0, fn, n, kw);
+    co->yield_value = VAL_NONE;
     vm.recover = saved_recover0;
     keep_layer_enter(vm);  // 保活表层水位（见 keep_layer_enter）
     r = pylV_execute(vm, co->ci->proto->code, &co->base_ci);
