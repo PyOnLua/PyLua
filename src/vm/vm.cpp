@@ -35,13 +35,13 @@ static const char* opnames[OP_COUNT] = {
   "TRYGETFIELD","TRYGETTABLE",
   "TAILCALL",
 };
-const char* op_name(Op op) { return op < OP_COUNT ? opnames[op] : "?"; }  // notneedpin
+const char* op_name(Op op) { return op < OP_COUNT ? opnames[op] : "?"; }
 
 // ============================================================
 // 错误通道
 // ============================================================
 // 诊断：1 基第 line 行提取（去 \r\n；超长截断到 outcap-1）
-bool pyl_diag_extract_line(const char* buf, uint32_t len, uint32_t line,  // notneedpin
+bool pyl_diag_extract_line(const char* buf, uint32_t len, uint32_t line,
                            char* out, uint32_t outcap) {
   if (!buf || line == 0 || outcap == 0) return false;
   uint32_t cur = 1, i = 0;
@@ -62,7 +62,7 @@ bool pyl_diag_extract_line(const char* buf, uint32_t len, uint32_t line,  // not
 // 冷路径：首次为该 Proto 分配侧表。分配失败返回 null（不抛——2026-11-24 预置 OOM 单例
 // 轮：IC 是纯优化，此前走 pyl_realloc_checked 抛 MemoryError，而 except 子句入口的
 // __exc_match__ 调用点首次执行即需分配侧表，硬 OOM 下异常处理器根本进不去）
-static ICSlot* ics_alloc(VM& vm, Proto* p) {  // notneedpin
+static ICSlot* ics_alloc(VM& vm, Proto* p) {
   ICSlot* t = (ICSlot*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (size_t)p->ncode * sizeof(ICSlot));
   if (t) {
     memset(t, 0, (size_t)p->ncode * sizeof(ICSlot));
@@ -75,7 +75,7 @@ static ICSlot* ics_alloc(VM& vm, Proto* p) {  // notneedpin
 // p->ics 保持 null、下次调用再试——内存恢复后 IC 自动恢复。
 // 🔴 哑槽必须按"一格"返回、不得再按 pcidx 索引：首版返回 &scratch[pcidx] 越过哑槽
 // 写到 VM 结构体之后的堆内存（POISON 下字典条目被 ICSlot 字段覆盖——动态核验首战抓出）
-static __attribute__((always_inline)) inline ICSlot* ics_at(VM& vm, Proto* p, uint32_t pcidx) {  // notneedpin
+static __attribute__((always_inline)) inline ICSlot* ics_at(VM& vm, Proto* p, uint32_t pcidx) {
   ICSlot* t = p->ics ? p->ics : ics_alloc(vm, p);
   if (!t) {
     vm.ic_scratch = ICSlot{};
@@ -91,18 +91,18 @@ static __attribute__((always_inline)) inline ICSlot* ics_at(VM& vm, Proto* p, ui
 // longjmp 恢复点（pylV_execute/pyl_pcall 的 setjmp 出口）按 owner 匹配清理——
 // 跨 execute 层不误伤（内层吞错时外层半成品仍在用）。同帧局部在 raise→longjmp
 // 路径中内存不被触碰（嵌套调用用栈位于本帧之下），恢复点读取安全
-void pyl_sb_register(VM& vm, StrBuf* sb) {  // notneedpin
+void pyl_sb_register(VM& vm, StrBuf* sb) {
   sb->owner = vm.recover;
   sb->next_active = vm.active_sbs;
   vm.active_sbs = sb;
 }
-void pyl_sb_unregister(VM& vm, StrBuf* sb) {  // notneedpin
+void pyl_sb_unregister(VM& vm, StrBuf* sb) {
   for (StrBuf** l = &vm.active_sbs; *l; l = &(*l)->next_active)
     if (*l == sb) { *l = sb->next_active; break; }
   sb->next_active = nullptr;
   sb->owner = nullptr;
 }
-void pyl_sb_cleanup(VM& vm, jmp_buf* owner) {  // notneedpin
+void pyl_sb_cleanup(VM& vm, jmp_buf* owner) {
   StrBuf** l = &vm.active_sbs;
   while (*l) {
     StrBuf* s = *l;
@@ -124,7 +124,7 @@ void pyl_sb_cleanup(VM& vm, jmp_buf* owner) {  // notneedpin
 // fault 同口径，恒新鲜）；native 溢出场景（pyl_error）顶帧 saved_pc 即发起调用
 // 的指令，在区间内则正确归属。嵌套 try 取 depth 最大者（内层异常槽水位恒更高）。
 // 旧 .plc hend=0 → 区间空恒不命中（安全退化，无隐式链）。
-static Value find_active_exc(VM& vm) {  // notneedpin
+static Value find_active_exc(VM& vm) {
   for (CallInfo* ci = vm.co->ci; ci && ci != &vm.co->base_ci; ci = ci->prev) {
     Proto* p = ci->proto;
     if (!p || !p->tryb) continue;
@@ -146,7 +146,7 @@ static Value find_active_exc(VM& vm) {  // notneedpin
   return VAL_NONE;
 }
 // 异常属性挂接（attrs 惰性建；仅异常路径执行，窗口无安全点——同 pyl_make_exc 形态）
-static void exc_link(VM& vm, Value exc, const char* key, Value val) {  // notneedpin
+static void exc_link(VM& vm, Value exc, const char* key, Value val) {
   Instance* in = (Instance*)v_ptr(exc);
   if (!in->attrs) {
     in->attrs = pyl_new_dict(vm);
@@ -156,7 +156,7 @@ static void exc_link(VM& vm, Value exc, const char* key, Value val) {  // notnee
   // 回收移除而失去理由（2026-11-25）——分配点不是 GC 点
   dict_set_str(vm, in->attrs, pyl_str_c(vm, key), val);
 }
-static bool exc_linked(VM& vm, Value exc, const char* key) {  // notneedpin
+static bool exc_linked(VM& vm, Value exc, const char* key) {
   Instance* in = (Instance*)v_ptr(exc);
   Value d;
   return in->attrs && dict_get_str(vm, in->attrs, pyl_str_c(vm, key), &d);
@@ -175,14 +175,14 @@ extern "C" __declspec(dllimport) unsigned long __stdcall GetCurrentThreadId(void
 #include <pthread.h>
 #define PYL_CUR_TID() ((unsigned long)pthread_self())
 #endif
-void pyl_set_fatal_anchor(jmp_buf* b) {  // notneedpin
+void pyl_set_fatal_anchor(jmp_buf* b) {
   pyl_g_fatal_anchor = b;
   pyl_g_fatal_tid = b ? PYL_CUR_TID() : 0;
 }
 
 // 投递尾段（pyl_throw / pyl_throw_oom 共用）：有恢复点则 longjmp；否则装载期守护锚
 //（CLI 属主线程）转干净致命错，未设锚/跨线程维持原 fail-fast（库形态零影响）
-[[noreturn]] static void throw_deliver(VM& vm) {  // notneedpin
+[[noreturn]] static void throw_deliver(VM& vm) {
   if (vm.recover) longjmp(*vm.recover, 1);
   // 装载期守护锚：bootstrap/编译窗无 execute 帧的致命上抛（OOM 为主）——设锚且
   // 属主线程则转 CLI 干净致命错；未设锚/跨线程维持原 fail-fast（库形态零影响）
@@ -193,7 +193,7 @@ void pyl_set_fatal_anchor(jmp_buf* b) {  // notneedpin
   abort();
 }
 
-[[noreturn]] void pyl_throw(VM& vm, Value exc) {  // notneedpin
+[[noreturn]] void pyl_throw(VM& vm, Value exc) {
   vm.err = exc;
   vm.err_pending = 1;
   // 隐式 __context__：实例异常 + 无既有链 + 正处某 except handler 活跃期 →
@@ -222,7 +222,7 @@ void pyl_set_fatal_anchor(jmp_buf* b) {  // notneedpin
 // 展开路径同步零分配（否则再失败=再 longjmp 回同一落地→同帧重来死循环）：vm.tb
 // 不抛错扩容（StrBuf.nofail）、单例跳过 __traceback__ 快照与本函数的 __context__。
 // 启动窗口（prelude 未跑、单例未建）：回退构造路径，gc.oom 位防互递归
-[[noreturn]] void pyl_throw_oom(VM& vm, size_t size) {  // notneedpin
+[[noreturn]] void pyl_throw_oom(VM& vm, size_t size) {
   if (!v_is_ptr(vm.mem_err)) {
     if (vm.gc.oom) {
       fprintf(stderr, "pylua: out of memory (%llu bytes) — aborting\n", (unsigned long long)size);
@@ -235,7 +235,7 @@ void pyl_set_fatal_anchor(jmp_buf* b) {  // notneedpin
   pyl_throw(vm, vm.mem_err);
 }
 
-Value pyl_make_exc(VM& vm, ExcKind kind, const char* msg) {  // notneedpin
+Value pyl_make_exc(VM& vm, ExcKind kind, const char* msg) {
   Type* t = vm.exc_types[kind];
   if (!t) {
     fprintf(stderr, "pylua internal: exception class #%d not initialized\n%s\n", (int)kind, msg);
@@ -259,7 +259,7 @@ Value pyl_make_exc(VM& vm, ExcKind kind, const char* msg) {  // notneedpin
   return v_ptrv(in);
 }
 
-[[noreturn]] void pyl_error(VM& vm, ExcKind kind, const char* fmt, ...) {  // notneedpin
+[[noreturn]] void pyl_error(VM& vm, ExcKind kind, const char* fmt, ...) {
   char buf[512];
   va_list ap;
   va_start(ap, fmt);
@@ -270,14 +270,14 @@ Value pyl_make_exc(VM& vm, ExcKind kind, const char* msg) {  // notneedpin
   pyl_throw(vm, pyl_make_exc(vm, kind, buf));
 }
 
-static void chk_def(VM& vm, Value v) {  // notneedpin
+static void chk_def(VM& vm, Value v) {
   if (v == VAL_UNDEF) pyl_error(vm, EXC_NAME, "local variable referenced before assignment");
 }
 
 // ============================================================
 // 算术（Python 语义：/ 恒 float、// 地板除、% 符号随除数）
 // ============================================================
-static const char* arith_name(Op op) {  // notneedpin
+static const char* arith_name(Op op) {
   switch (op) {
     case OP_ADD: return "+"; case OP_SUB: return "-"; case OP_MUL: return "*";
     case OP_DIV: return "/"; case OP_IDIV: return "//"; case OP_MOD: return "%";
@@ -356,7 +356,7 @@ static void inplace_list_iadd(VM& vm, List* l, Value b) {
   }
   for (uint32_t i = 0; i < tmp->size; i++) list_push(vm, l, tmp->items[i]);
 }
-static void inplace_list_imul(VM& vm, List* l, Value b) {  // notneedpin
+static void inplace_list_imul(VM& vm, List* l, Value b) {
   int64_t n;
   if (!v_as_int64(vm, b, &n))
     pyl_error(vm, EXC_TYPE, "can't multiply sequence by non-int of type '%s'",
@@ -369,7 +369,7 @@ static void inplace_list_imul(VM& vm, List* l, Value b) {  // notneedpin
   for (int64_t r = 1; r < n; r++)       // 逐轮复制原段（items 扩容安全：list_push 管）
     for (uint32_t i = 0; i < orig; i++) list_push(vm, l, l->items[i]);
 }
-static void inplace_bytearray_iadd(VM& vm, ByteArray* ba, Value b) {  // notneedpin
+static void inplace_bytearray_iadd(VM& vm, ByteArray* ba, Value b) {
   if (v_is_byteslike(b)) {              // bytes/bytearray：直拷
     uint32_t n = v_bl_len(b);
     if ((uint64_t)ba->size + n > 0x7FFFFFFFu)  // uint32 相加回绕后 reserve 不扩容、memcpy 越界
@@ -502,7 +502,7 @@ static void inplace_dict_ior(VM& vm, Dict* d, Value b) {
     dict_set(vm, d, t->items[0], t->items[1]);
   }
 }
-static const char* iop_name(Op op) {  // notneedpin
+static const char* iop_name(Op op) {
   switch (op) {
     case OP_ADD: return "__iadd__"; case OP_SUB: return "__isub__";
     case OP_MUL: return "__imul__"; case OP_DIV: return "__itruediv__";
@@ -569,7 +569,7 @@ Value pyl_arith_inplace(VM& vm, Op op, Value a, Value b) {
 //   - 空序列或 n == 0 直接得空序列（'' * 10**9 此前老老实实循环 n 次，1.7 秒；CPython 0 秒）
 //   - 总量上限用除法判断：原 (uint64_t)len * n 相乘，回绕成小值后绕过检查（b'abcd' * 2^62 得 b''）
 // 不是序列 → VAL_UNDEF，交给调用方走其它路径
-static Value seq_repeat(VM& vm, Value a, int64_t n) {  // notneedpin
+static Value seq_repeat(VM& vm, Value a, int64_t n) {
   GCObject* o = v_ptr(a);
   constexpr uint64_t LIMIT = 0x3FFFFFFFull;
   uint64_t len;
@@ -1082,7 +1082,7 @@ Value pyl_unary(VM& vm, Op op, Value a, uint32_t dst) {
 // 🔴1（2026-11-22 审计定因）：平移改变本协程节点的地址但不改链上位置——realloc 新
 // 块与其他协程栈块地址交错时全局降序被破坏（早退漏关/重复节点/漏平移→悬挂）。
 // 先按旧区间摘段（全走不依赖链序成立——乱序时即为修复面），平移后逐节点降序重插
-static void stack_translate(VM& vm, Coroutine* co, Value* ns, uint32_t nsz) {  // notneedpin
+static void stack_translate(VM& vm, Coroutine* co, Value* ns, uint32_t nsz) {
   // Lua luaD_reallocstack 同型：整块保留 [0, min(旧,新))——旧块 top 之上可存在
   // "先写后抬"实参暂存（调用方 MOVE 写参 → precall raise 的窗口内，无 GC 点），
   // 按 top 截断会静默丢参（shrink 轮曾致 stress 全 suite "bases must be tuple"）。
@@ -1121,11 +1121,11 @@ static void stack_translate(VM& vm, Coroutine* co, Value* ns, uint32_t nsz) {  /
 // 旧栈投毒（法证，PYLUA_GC_POISON 门控）：搬迁后旧块释放前整体填充 0xDD——悬垂
 // 栈指针读写立即显影而非静默复用（poison×294 族手段常驻化；CPython debug
 // allocator 填充 / Lua 硬栈测试同型）。默认关零开销
-static void stack_poison_old(VM& vm, Value* old, uint32_t oldsz) {  // notneedpin
+static void stack_poison_old(VM& vm, Value* old, uint32_t oldsz) {
   if (vm.gc.poison) memset(old, 0xDD, (size_t)oldsz * sizeof(Value));
 }
 
-static void stack_grow(VM& vm, Coroutine* co, uint32_t need) {  // notneedpin
+static void stack_grow(VM& vm, Coroutine* co, uint32_t need) {
   if (need <= co->stacksize) return;
   if (need > PYL_MAX_STACK)
     pyl_error(vm, EXC_RUNTIME, "maximum recursion depth exceeded (stack overflow)");
@@ -1144,14 +1144,14 @@ static void stack_grow(VM& vm, Coroutine* co, uint32_t need) {  // notneedpin
 }
 
 // pyl.h gc_pin 的扩容后端（stack_grow 对外薄封装）
-void stack_ensure(VM& vm, Coroutine* co, uint32_t need) { stack_grow(vm, co, need); }  // notneedpin
+void stack_ensure(VM& vm, Coroutine* co, uint32_t need) { stack_grow(vm, co, need); }
 
 // Lua 5.4 luaD_shrinkstack 移植（⑤收官，2026-11-22）：GC 收尾按帧水位收缩栈内存。
 // inuse = max(stack_top, 活跃帧链 frame_top)；滞回 >3× 才缩到 2×（防抖，Lua 同
 // 参数）；下限 64（初栈规格）。截断段 [nsz, stacksize) 恒 VAL_NONE（dead_wm 不变式
 // 保证）——translate 的幂等 nil 填充无碍。调用点=GC 安全点内（gc_clear_dead_
 // stack_slices），native ABI 全下标/VM 循环 VM_BREAK 重取纪律使其与 grow 同安全级
-void stack_shrink_memory(VM& vm, Coroutine* co) {  // notneedpin
+void stack_shrink_memory(VM& vm, Coroutine* co) {
   uint32_t inuse = co->stack_top;
   for (CallInfo* c = co->ci; c && c != &co->base_ci; c = c->prev)
     if (c->frame_top > inuse) inuse = c->frame_top;
@@ -1171,7 +1171,7 @@ void stack_shrink_memory(VM& vm, Coroutine* co) {  // notneedpin
   if (co->dead_wm > nsz) co->dead_wm = nsz;  // 清水位夹紧（截断段恒 NONE，不变式保持）
 }
 
-static CallInfo* ci_alloc(VM& vm) {  // notneedpin
+static CallInfo* ci_alloc(VM& vm) {
   if (vm.free_cis) {
     CallInfo* ci = vm.free_cis;
     vm.free_cis = ci->next;
@@ -1183,7 +1183,7 @@ static CallInfo* ci_alloc(VM& vm) {  // notneedpin
   if (!ci) pyl_throw_oom(vm, sizeof(CallInfo));
   return ci;
 }
-static void ci_free(VM& vm, CallInfo* ci) {  // notneedpin
+static void ci_free(VM& vm, CallInfo* ci) {
   ci->next = vm.free_cis;
   vm.free_cis = ci;
 }
@@ -1195,7 +1195,7 @@ static void ci_free(VM& vm, CallInfo* ci) {  // notneedpin
 // slot_idx = 槽相对 vm.co->stack 的下标（搬栈平移不变量；2026-11-23 起改传下标而非
 // 裸 Value* 槽指针）。分配后经恒稳 co->stack 重取并重扫——gc_alloc 现不搬栈，这是
 // 无害的稳健写法（历史：emergency 回收时期分配可能触发搬栈，裸槽指针随旧块失效）
-static Upvalue* find_open_upval(VM& vm, uint32_t slot_idx) {  // notneedpin
+static Upvalue* find_open_upval(VM& vm, uint32_t slot_idx) {
   Value* slot = vm.co->stack + slot_idx;
   Upvalue** link = &vm.open_upvals;
   while (*link && (*link)->slot > slot) link = &(*link)->next_open;
@@ -1212,7 +1212,7 @@ static Upvalue* find_open_upval(VM& vm, uint32_t slot_idx) {  // notneedpin
   return u;
 }
 
-static void close_upvals_from(VM& vm, Value* from) {  // notneedpin
+static void close_upvals_from(VM& vm, Value* from) {
   // open_upvals 是全局单链，可能挂着其他（挂起生成器）协程的 upvalue；
   // 不同栈块的指针无序可比，必须限定在当前协程栈区间内判定
   Coroutine* co = vm.co;
@@ -1848,7 +1848,7 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw) {
 // ============================================================
 // 异常回溯：查零开销异常表；命中返回 true 并设置入口状态
 // ============================================================
-static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** base_io,  // notneedpin
+static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** base_io,
                         Proto** proto_io, Instruction** pc_io) {
   // 【隐式不变量声明（2026-11-23 审计）】下方沿途使用/尾端写出的 ci->base 派生
   // 裸指针（base）跨 vm.tb.printfmt / dict_set(__traceback__) 等调用后仍有效，
@@ -1974,157 +1974,12 @@ static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** ba
 #define PYL_COMPUTED_GOTO 1
 #endif
 
-// ---- notneedpin 动态核验（一次性；宏 PYLUA_NOTNEEDPIN_AUDIT，不进 build.sh 任何档）----
-// 进入解释器（=即将执行脚本）时回溯 C 栈：任一返回地址落在带 `// notneedpin` 标记的
-// 函数区间内 = 被判"不会重入"的函数经（直接或间接）调用把执行带进了脚本 → 分类器漏判，
-// 静态分析的兜底验证。区间表由 tools/notneedpin_audit.py 从**本二进制**的 nm 输出与
-// 标记清单生成（RVA），运行期从 PYLUA_AUDIT_RANGES / PYLUA_AUDIT_DIR 指向的文件读取
-//（表不编进二进制——否则自指改变布局）。回溯用 PE x64 展开表（见 pyl_audit_stack）；
-// 一键脚本 tools/notneedpin_audit_run.sh，自带阳性对照
-#ifdef PYLUA_NOTNEEDPIN_AUDIT
-#include <windows.h>
-extern "C" IMAGE_DOS_HEADER __ImageBase;
-static struct { uintptr_t lo, hi; char name[96]; } g_audit_rng[4096];
-static int g_audit_n = -1;
-// 区间表定位：PYLUA_AUDIT_RANGES=<文件>（显式）；或 PYLUA_AUDIT_DIR=<目录> → 按本可执行
-// 文件名取 <目录>\<名>.ranges（静态链接的内核在每个 exe 里地址不同——套件会以子进程
-// 方式调 pyluac，各 exe 必须各用各的表）
-// 🔴 审计构建要么带着表跑，要么不跑。表没加载上时如果只打一行就继续，测试全绿就是
-// 假绿——2026-11-25 实锤：表文件名带多了 .exe，全部 exe 裸跑通过，连报两次"零命中"
-static void pyl_audit_load() {
-  g_audit_n = 0;
-  const char* path = getenv("PYLUA_AUDIT_RANGES");
-  char buf[1024];
-  if (!path) {
-    const char* dir = getenv("PYLUA_AUDIT_DIR");
-    if (!dir) {
-      // 唯一的例外是构建期：那时表还没生成，脚本在这一阶段显式设这个变量
-      if (getenv("PYLUA_AUDIT_OFF")) return;
-      fprintf(stderr, "[audit] audit build but PYLUA_AUDIT_RANGES / PYLUA_AUDIT_DIR unset\n");
-      abort();
-    }
-    char exe[512];
-    DWORD n = GetModuleFileNameA(nullptr, exe, (DWORD)sizeof exe);
-    if (n == 0 || n >= sizeof exe) {
-      fprintf(stderr, "[audit] GetModuleFileNameA failed\n");
-      abort();
-    }
-    const char* base = strrchr(exe, '\\');
-    base = base ? base + 1 : exe;
-    const char* ext = strrchr(base, '.');
-    snprintf(buf, sizeof buf, "%s\\%.*s.ranges", dir, ext ? (int)(ext - base) : (int)strlen(base), base);
-    path = buf;
-  }
-  FILE* f = fopen(path, "r");
-  if (!f) {
-    fprintf(stderr, "[audit] cannot open ranges: %s\n", path);
-    abort();
-  }
-  unsigned long long lo, hi;
-  char name[96];
-  while (fscanf(f, "%llx %llx %95s", &lo, &hi, name) == 3) {
-    if (g_audit_n == 4096) {  // 表比容量大 = 后面的带标记函数都不在核验范围
-      fprintf(stderr, "[audit] range table exceeds 4096 entries\n");
-      abort();
-    }
-    g_audit_rng[g_audit_n].lo = (uintptr_t)lo;
-    g_audit_rng[g_audit_n].hi = (uintptr_t)hi;
-    memcpy(g_audit_rng[g_audit_n].name, name, sizeof name);
-    g_audit_n++;
-  }
-  fclose(f);
-  f = nullptr;
-  if (!g_audit_n) {
-    fprintf(stderr, "[audit] empty range table: %s\n", path);
-    abort();
-  }
-  fprintf(stderr, "[audit] %d marked ranges loaded\n", g_audit_n);
-}
-static void pyl_audit_stack() {
-  if (g_audit_n < 0) pyl_audit_load();
-  if (!g_audit_n) return;
-  // 回溯走 PE x64 的展开表（.pdata/.xdata：每个非叶函数都有，操作系统异常展开用的就是
-  // 它），不依赖帧指针。🔴 2026-11-25 实锤：GCC 15.2 的 mingw-w64 目标上
-  // -fno-omit-frame-pointer 不生成 `mov %rsp,%rbp` 式帧链——先 push rbp、压完被调方
-  // 保存寄存器、sub 之后才 `lea` 出 rbp，[rbp] 里是保存的通用寄存器而不是旧 rbp。首版
-  // 沿 [rbp] 走链在第一步就断，从未检查过任何调用方（零命中全是假阴性）。两个 Rtl 函数
-  // 在 ntdll 里，经 GetProcAddress 取——不改任何构建档的链接行
-  using FnLookup = PRUNTIME_FUNCTION (WINAPI*)(DWORD64, PDWORD64, PUNWIND_HISTORY_TABLE);
-  // 🔴 x64 的 RtlVirtualUnwind 有 8 个参数：末位 ContextPointers 可为空，但必须显式传。
-  // 少传一位时那个槽位是栈上残值，展开器会按"非易失寄存器恢复地址表"往残值指向的地址
-  // 写回指针——首版按 7 参调用，残值落在堆块上，把堆头写坏；症状是命中之后的 abort
-  // 里才冒出 "Invalid heap signature"，看着像 abort 自己出了错
-  using FnUnwind = VOID (WINAPI*)(DWORD, DWORD64, DWORD64, PRUNTIME_FUNCTION, PCONTEXT,
-                                  PVOID*, PULONG64, PKNONVOLATILE_CONTEXT_POINTERS);
-  static FnLookup fn_lookup = nullptr;
-  static FnUnwind fn_unwind = nullptr;
-  static bool resolved = false;
-  if (!resolved) {
-    resolved = true;
-    if (HMODULE h = GetModuleHandleA("ntdll.dll")) {
-      fn_lookup = (FnLookup)(void*)GetProcAddress(h, "RtlLookupFunctionEntry");
-      fn_unwind = (FnUnwind)(void*)GetProcAddress(h, "RtlVirtualUnwind");
-    }
-    if (!fn_lookup || !fn_unwind)
-      fprintf(stderr, "[audit] RtlLookupFunctionEntry/RtlVirtualUnwind unavailable — audit OFF\n");
-  }
-  if (!fn_lookup || !fn_unwind) return;
-  const IMAGE_DOS_HEADER* img = &__ImageBase;
-  const uintptr_t img_size =
-      ((const IMAGE_NT_HEADERS*)((const char*)img + img->e_lfanew))->OptionalHeader.SizeOfImage;
-  const uintptr_t img_i = (uintptr_t)img;
-  CONTEXT ctx;
-  memset(&ctx, 0, sizeof ctx);
-  ctx.ContextFlags = CONTEXT_FULL;
-  RtlCaptureContext(&ctx);
-  ctx.Rip -= 1;  // 理由见循环内
-  bool truncated = true;
-  for (int i = 0; i < 1024; i++) {
-    DWORD64 base = 0;
-    PRUNTIME_FUNCTION fn = fn_lookup(ctx.Rip, &base, nullptr);
-    if (!fn) { truncated = false; break; }  // 叶函数（没有调用过谁，也就不可能把执行带进来）
-    PVOID handler_data = nullptr;
-    ULONG64 establisher = 0;
-    fn_unwind(UNW_FLAG_NHANDLER, base, ctx.Rip, fn, &ctx, &handler_data, &establisher, nullptr);
-    // 现在 ctx.Rip 是调用方里的返回地址；跨模块照常继续（内核 → CRT → 内核回调的路径
-    // 不会在模块边界断掉），只有落在本模块内的地址才去查区间表
-    if (!ctx.Rip) { truncated = false; break; }
-    // 返回地址是"call 的下一条指令"。call 是某函数的最后一条指令时，这个地址恰好等于
-    // 下一个函数的起始地址——按它查展开表、查区间都会算到下一个函数头上。一律按 call
-    // 指令自身（返回地址减 1）算：任何情况下都落在真正做出调用的那个函数里
-    ctx.Rip -= 1;
-    uintptr_t ret = (uintptr_t)ctx.Rip;
-    if (ret < img_i || ret - img_i >= img_size) continue;
-    uintptr_t rva = ret - img_i;
-    int lo = 0, hi = g_audit_n;  // 二分（区间按地址有序、互不重叠）
-    while (lo < hi) {
-      int mid = (lo + hi) / 2;
-      if (rva < g_audit_rng[mid].hi) hi = mid; else lo = mid + 1;
-    }
-    if (lo < g_audit_n && rva >= g_audit_rng[lo].lo) {
-      fprintf(stderr, "[audit] HIT: marked (notneedpin) function `%s` is on the C stack "
-                      "at script entry (frame %d) — reentry classifier missed a path\n",
-              g_audit_rng[lo].name, i);
-      fflush(stderr);
-      abort();
-    }
-  }
-  // 走到上限还没到线程起点 = 更深的那段栈没查过，同样不能当通过
-  if (truncated) {
-    fprintf(stderr, "[audit] stack walk truncated at 1024 frames\n");
-    abort();
-  }
-}
-#else
-static void pyl_audit_stack() {}
-#endif
-
 // 类属性缓存戳（2026-11-25，审核报告"高危 6"）：实例属性内联缓存原先只比实例直接类的字典版本——
 // 改父类属性不动子类版本，子类实例永久命中陈旧缓存：Base.x = 2 之后 Sub().x 还是旧值；给 Base
 // 挂上 property 之后读仍绕过 getter、写仍直进实例字典绕过 setter（CPython 立即生效）。这里把 MRO
 // 上每一级的类字典版本按序揉进一个戳：任何一级变了戳就变。类属性写入一律经 dict_set / dict_del
 //（版本递增）；类体在缓存存在之前就建完了。每级两三条指令，普通类 MRO 长度 2–3
-static inline uint32_t type_mro_stamp(Type* t) {  // notneedpin
+static inline uint32_t type_mro_stamp(Type* t) {
   uint32_t h = 2166136261u;
   for (uint32_t i = 0; i < t->nmro; i++) {
     Type* c = t->mro[i];
@@ -2136,7 +1991,7 @@ static inline uint32_t type_mro_stamp(Type* t) {  // notneedpin
 // 属性指令（GETFIELD / SETFIELD / TRYGETFIELD）的常量名：编译器保证下标处是字符串常量
 //（kstr8 另查 8 位下标不回绕），但手造 / 损坏的 .plc 可以放任何值——强转 (Str*) 即类型混淆
 //（2026-11-25，审核报告"致命 19"的 VM 一侧）。取用的四处统一走这里
-static inline Str* kname(VM& vm, Proto* p, uint32_t idx) {  // notneedpin
+static inline Str* kname(VM& vm, Proto* p, uint32_t idx) {
   Value kv = p->k[idx];
   if (!v_is_ptr(kv) || v_ptr(kv)->tt != T_STR)
     pyl_error(vm, EXC_RUNTIME, "invalid bytecode: attribute name is not a string");
@@ -2144,9 +1999,6 @@ static inline Str* kname(VM& vm, Proto* p, uint32_t idx) {  // notneedpin
 }
 
 static Value pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
-#ifdef PYLUA_NOTNEEDPIN_AUDIT
-  pyl_audit_stack();
-#endif
   vm.reentry_seq++;  // 传不钉契约：自此可能跑脚本（指令尾 gc_check 可重入）
   uint32_t pause_depth0 = vm.pause_n;  // GcPause 登记栈的本层水位：落点弹回这里、出口断言回到这里
   CallInfo* ci = vm.co->ci;
@@ -3102,17 +2954,17 @@ enter_loop:;
 // 结束时表长等于本层水位"就从第一条指令起成立。其余取当前表长：调进来的 native 已入表的对象
 // 不会被内层指令边界放掉。返回后 restore。不做 RAII：生成器经 YIELD 的 longjmp 退出
 // pylV_execute，析构不会跑——pyl_resume 把保存值放进 ResumeFrame，在落点处手工 restore
-static inline void keep_layer_enter(VM& vm) {  // notneedpin
+static inline void keep_layer_enter(VM& vm) {
   if (!(vm.exec_depth || vm.host_calls)) vm.keep_n = 0;  // 纯宿主层
   vm.keep_mark = vm.keep_n;
   vm.exec_depth++;
 }
-static inline void keep_layer_restore(VM& vm, uint32_t mark0, uint32_t depth0) {  // notneedpin
+static inline void keep_layer_restore(VM& vm, uint32_t mark0, uint32_t depth0) {
   vm.exec_depth = depth0;
   vm.keep_mark = mark0;
 }
 // 返回值收养：脚本回到 native（或宿主）手里的指针值入保活表——它可能只存在于调用方的 C 局部
-static inline Value keep_adopt(VM& vm, Value v) {  // notneedpin
+static inline Value keep_adopt(VM& vm, Value v) {
   if (v_is_ptr(v)) gc_keep_push(vm, v_ptr(v));
   return v;
 }
@@ -3182,7 +3034,7 @@ Value pyl_call_kw(VM& vm, Value f, Value* args, uint32_t nargs, Dict* kw) {
 // 抛错 longjmp 回到 setjmp 之后调本函数——GcPause 作废、StrBuf 清理、recover 与 host_calls 按
 // 快照复原、弹掉本层之下全部半压帧、收缩栈顶。不消费 vm.err（调用方自取）。冷路径不内联；
 // 快照由调用帧读取 volatile 后按值传入
-__attribute__((noinline)) void pyl_land_recover(VM& vm, jmp_buf* jb, jmp_buf* saved,  // notneedpin
+__attribute__((noinline)) void pyl_land_recover(VM& vm, jmp_buf* jb, jmp_buf* saved,
                                                 Coroutine* entry_co, CallInfo* entry_ci,
                                                 uint32_t entry_top, uint32_t host_calls0,
                                                 uint32_t pause_depth0) {
@@ -3206,7 +3058,7 @@ __attribute__((noinline)) void pyl_land_recover(VM& vm, jmp_buf* jb, jmp_buf* sa
 
 // pcall 落点恢复（pyl_pcall / pyl_pcall_native 共用）：抛错 longjmp 回到 setjmp 之后
 // 调本函数。冷路径不内联；volatile 快照由调用帧读取后按值传入
-__attribute__((noinline)) static int pcall_land(VM& vm, jmp_buf* jb, jmp_buf* saved,  // notneedpin
+__attribute__((noinline)) static int pcall_land(VM& vm, jmp_buf* jb, jmp_buf* saved,
                                                 Coroutine* entry_co, CallInfo* entry_ci,
                                                 uint32_t entry_top, Value* out,
                                                 uint32_t host_calls0, uint32_t pause_depth0) {
@@ -3269,7 +3121,7 @@ int pyl_pcall_native(VM& vm, void (*fn)(VM&, void*), void* ud, Value* out) {
 // ============================================================
 // _tmp 版本（2026-11-25）：对象建成后由 gc_track_coroutine 挂进协程根链（co_roots 是根），
 // 其间没有 GC 点，不必再入保活表——调度循环与 precall 的生成器分支用它
-Coroutine* pyl_new_coroutine_tmp(VM& vm, Value func, List* args) {  // notneedpin
+Coroutine* pyl_new_coroutine_tmp(VM& vm, Value func, List* args) {
   Coroutine* co = (Coroutine*)gc_alloc_tmp(vm, T_COROUTINE, sizeof(Coroutine));
   // 半建窗防御（2026-11-24 u32str 轮，分配失败注入扫描实锤）：gc_alloc 不清零——下方
   // 初栈分配失败即 longjmp 抛出，对象已在 GC 链上而 base_ci 链指针/值字段全是垃圾；
@@ -3298,7 +3150,7 @@ Coroutine* pyl_new_coroutine_tmp(VM& vm, Value func, List* args) {  // notneedpi
   gc_track_coroutine(vm, (GCObject*)co);  // v0.12 P1-4：协程根链登记（sweep 释放摘除）
   return co;
 }
-Coroutine* pyl_new_coroutine(VM& vm, Value func, List* args) {  // notneedpin
+Coroutine* pyl_new_coroutine(VM& vm, Value func, List* args) {
   Coroutine* co = pyl_new_coroutine_tmp(vm, func, args);
   gc_keep_push(vm, (GCObject*)co);  // 同名函数创建即入保活表（内存管理 §5.7）
   return co;
@@ -3560,7 +3412,7 @@ void pyl_print_exc(VM& vm, Value exc) {
 // 编译并构造模块顶层闭包（env 为模块全局字典）——公共化（runtime.cpp 的
 // compile/eval/exec 内建同型复用；eval 族以"同一 Proto 换 env 重建"实现 code 对象
 // 的 env 无关性）
-Value pyl_make_module_fn(VM& vm, Proto* p, Dict* env) {  // notneedpin
+Value pyl_make_module_fn(VM& vm, Proto* p, Dict* env) {
   Function* fn = (Function*)gc_alloc(vm, T_FUNCTION, sizeof(Function) + sizeof(Upvalue*));
   fn->p = p;
   fn->nupvals = 1;

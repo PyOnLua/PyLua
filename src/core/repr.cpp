@@ -6,7 +6,7 @@ namespace pyl {
 
 static Str* repr_impl(VM& vm, Value v, int depth);
 
-static Str* str_escape(VM& vm, Str* s) {  // notneedpin
+static Str* str_escape(VM& vm, Str* s) {
   char q = '\'';
   bool has_sq = false, has_dq = false;
   for (uint32_t i = 0; i < s->len; i++) {
@@ -36,7 +36,7 @@ static Str* str_escape(VM& vm, Str* s) {  // notneedpin
 }
 
 // bytes repr：b'..'（可打印 ASCII 直书；非打印/非 ASCII → \xHH；CPython 风格）
-static Str* bytes_escape(VM& vm, const uint8_t* p, uint32_t n) {  // notneedpin
+static Str* bytes_escape(VM& vm, const uint8_t* p, uint32_t n) {
   char q = '\'';
   bool has_sq = false, has_dq = false;
   for (uint32_t i = 0; i < n; i++) {

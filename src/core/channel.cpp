@@ -58,7 +58,7 @@ struct ThreadImpl {
   char* buf = nullptr;
   const char* text = "";
   size_t len = 0;
-  ~ThreadImpl() { free(buf); }  // notneedpin
+  ~ThreadImpl() { free(buf); }
   int refs = 0;
   void* wait_wake = nullptr;     // ajoin 登记方的唤醒句柄
 };
@@ -71,11 +71,11 @@ std::map<int, ChanImpl*> g_chans;
 std::map<int, ThreadImpl*> g_threads;
 int g_next_id = 1;
 
-ChanImpl* chan_find(int cid) {  // notneedpin
+ChanImpl* chan_find(int cid) {
   auto it = g_chans.find(cid);
   return it == g_chans.end() ? nullptr : it->second;
 }
-ThreadImpl* thread_find(int tid) {  // notneedpin
+ThreadImpl* thread_find(int tid) {
   auto it = g_threads.find(tid);
   return it == g_threads.end() ? nullptr : it->second;
 }
@@ -679,7 +679,7 @@ void pyl_threads_shutdown(bool join_all) {
 }
 
 // natives 注入 threads 模块（模块由 prelude THREADS_SRC 建立；PYLUA_NO_PRELUDE 时跳过）
-void rt_register_threads(VM& vm) {  // notneedpin
+void rt_register_threads(VM& vm) {
   Value mv;
   if (!dict_get_str(vm, vm.modules, pyl_str_c(vm, "threads"), &mv) ||
       !v_is_ptr(mv) || v_ptr(mv)->tt != T_MODULE)

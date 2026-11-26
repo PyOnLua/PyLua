@@ -18,9 +18,9 @@ namespace pyl {
 
 namespace {
 
-Value dm_arg(VM& vm, uint32_t ab, int i) { return vm.co->stack[ab + i]; }  // notneedpin
+Value dm_arg(VM& vm, uint32_t ab, int i) { return vm.co->stack[ab + i]; }
 
-Value dm_self(VM& vm, uint32_t ab) { return vm.co->stack[ab]; }  // notneedpin
+Value dm_self(VM& vm, uint32_t ab) { return vm.co->stack[ab]; }
 
 // ROUND_*：CPython 形态为字符串常量（decimal.py 传统）——模块面/属性面用名字，
 // native 内部用 mpd 枚举；此处双向映射（int 直收为宽容偏差）
@@ -31,7 +31,6 @@ static const struct { const char* name; int mode; } kRoundModes[] = {
   {"ROUND_HALF_EVEN", MPD_ROUND_HALF_EVEN}, {"ROUND_05UP", MPD_ROUND_05UP},
   {"ROUND_TRUNC", MPD_ROUND_TRUNC},
 };
-// notneedpin
 static int dec_round_from_value(VM& vm, Value v) {  // -1 = 非法
   if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
     Str* s = (Str*)v_ptr(v);
@@ -43,7 +42,7 @@ static int dec_round_from_value(VM& vm, Value v) {  // -1 = 非法
   if (v_as_int64(vm, v, &i) && i >= 0 && i <= MPD_ROUND_TRUNC) return (int)i;
   return -1;
 }
-static const char* dec_round_name(int mode) {  // notneedpin
+static const char* dec_round_name(int mode) {
   for (auto& r : kRoundModes)
     if (r.mode == mode) return r.name;
   return "ROUND_HALF_EVEN";
@@ -65,7 +64,7 @@ DecCtx* opt_ctx(VM& vm, uint32_t ab, int na, Dict* kw, int pos) {
 }
 
 // 可选 rounding 参（ROUND_* 字符串名或 int；None/缺省 → -1 = 不覆写）
-int opt_rounding(VM& vm, uint32_t ab, int na, Dict* kw, int pos) {  // notneedpin
+int opt_rounding(VM& vm, uint32_t ab, int na, Dict* kw, int pos) {
   Value rv;
   bool has = false;
   if (na > pos) { rv = dm_arg(vm, ab, pos); has = true; }
@@ -81,7 +80,7 @@ int opt_rounding(VM& vm, uint32_t ab, int na, Dict* kw, int pos) {  // notneedpi
 }
 
 // 方法操作数：Decimal/int(精确)/float(比较类用) → 值（VAL_UNDEF=不可转）
-Value dm_operand(VM& vm, uint32_t ab, int na, int pos, bool allow_float) {  // notneedpin
+Value dm_operand(VM& vm, uint32_t ab, int na, int pos, bool allow_float) {
   if (na <= pos) return VAL_UNDEF;
   Value v = dm_arg(vm, ab, pos);
   if (v_is_decimal(v) || v_is_int_kind(vm, v) || v_is_bigint(v)) return v;
@@ -283,15 +282,15 @@ static Value dm_is_subnormal(VM& vm, uint32_t ab, int na, Dict* kw) {
 }
 
 // ---------------- SHAPE D：杂项 ----------------
-static Value dm_adjusted(VM& vm, uint32_t ab, int, Dict*) {  // notneedpin
+static Value dm_adjusted(VM& vm, uint32_t ab, int, Dict*) {
   return pyl_int(vm, mpd_adjexp(dec_ptr(dm_self(vm, ab))));
 }
 
-static Value dm_radix(VM& vm, uint32_t, int, Dict*) { return pyl_int(vm, 10); }  // notneedpin
+static Value dm_radix(VM& vm, uint32_t, int, Dict*) { return pyl_int(vm, 10); }
 
 // as_tuple：(sign, digits 元组, exponent)（NaN/Inf：exponent 为 'n'/'F'——CPython 同型；
 // 差异：无 DecimalTuple 具名元组形态，文档记档）
-static Value dm_as_tuple(VM& vm, uint32_t ab, int, Dict*) {  // notneedpin
+static Value dm_as_tuple(VM& vm, uint32_t ab, int, Dict*) {
   Value self = dm_self(vm, ab);
   mpd_t* d = dec_ptr(self);
   Tuple* t = nullptr;
@@ -320,7 +319,7 @@ static Value dm_as_tuple(VM& vm, uint32_t ab, int, Dict*) {  // notneedpin
 
 // as_integer_ratio：完全约化 (num, den)（CPython 3/2 非 15/10——剥尾零只消 10 的
 // 因子对，孤立 5 因子消不掉 → bigint 欧几里得辗转相除真约化）
-static Value dm_as_integer_ratio(VM& vm, uint32_t ab, int, Dict*) {  // notneedpin
+static Value dm_as_integer_ratio(VM& vm, uint32_t ab, int, Dict*) {
   Value self = dm_self(vm, ab);
   mpd_t* d = dec_ptr(self);
   if (mpd_isspecial(d))
@@ -503,7 +502,7 @@ static Value dm_from_float(VM& vm, uint32_t ab, int na, Dict*) {
 }  // namespace
 
 // ---------------- Context 属性拦截 ----------------
-bool dec_ctx_getattr(VM& vm, DecCtx* c, Str* name, Value* out) {  // notneedpin
+bool dec_ctx_getattr(VM& vm, DecCtx* c, Str* name, Value* out) {
   const char* n = name->data;
   if (!strcmp(n, "prec")) { *out = pyl_int(vm, c->prec); return true; }
   if (!strcmp(n, "Emin")) { *out = pyl_int(vm, c->emin); return true; }
@@ -525,7 +524,7 @@ bool dec_ctx_getattr(VM& vm, DecCtx* c, Str* name, Value* out) {  // notneedpin
   return false;  // 落方法表（add/sqrt/__enter__…）
 }
 
-void dec_ctx_setattr(VM& vm, DecCtx* c, Str* name, Value v) {  // notneedpin
+void dec_ctx_setattr(VM& vm, DecCtx* c, Str* name, Value v) {
   const char* n = name->data;
   int64_t i;
   auto want_int = [&](const char* what) -> int64_t {
@@ -678,7 +677,7 @@ Value dec_round_builtin(VM& vm, Value d, int64_t nd, bool has_nd) {
 // ---------------- Context 方法（PK_DECCTX 表）----------------
 namespace {
 
-Value cm_self(VM& vm, uint32_t ab) { return vm.co->stack[ab]; }  // notneedpin
+Value cm_self(VM& vm, uint32_t ab) { return vm.co->stack[ab]; }
 
 // ctx 内建操作：x（+y（+z））→ Decimal（信号计入 ctx 自身）
 #define CM_OP1(NAME, MPCALL)                                        \
@@ -835,7 +834,7 @@ static Value cm_copy(VM& vm, uint32_t ab, int, Dict*) {
   return cv;
 }
 
-static Value cm_clear_flags(VM& vm, uint32_t ab, int, Dict*) {  // notneedpin
+static Value cm_clear_flags(VM& vm, uint32_t ab, int, Dict*) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   if (c->flags) {
     Dict* d = c->flags;
@@ -845,7 +844,7 @@ static Value cm_clear_flags(VM& vm, uint32_t ab, int, Dict*) {  // notneedpin
   return VAL_NONE;
 }
 
-static Value cm_clear_traps(VM& vm, uint32_t ab, int, Dict*) {  // notneedpin
+static Value cm_clear_traps(VM& vm, uint32_t ab, int, Dict*) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   if (c->traps) {
     Dict* d = c->traps;
@@ -883,11 +882,11 @@ static Value cm_create_decimal_from_float(VM& vm, uint32_t ab, int na, Dict*) {
 }
 
 // Etiny()/Etop()
-static Value cm_Etiny(VM& vm, uint32_t ab, int, Dict*) {  // notneedpin
+static Value cm_Etiny(VM& vm, uint32_t ab, int, Dict*) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   return pyl_int(vm, c->emin - (c->prec - 1));
 }
-static Value cm_Etop(VM& vm, uint32_t ab, int, Dict*) {  // notneedpin
+static Value cm_Etop(VM& vm, uint32_t ab, int, Dict*) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   return pyl_int(vm, c->emax - (c->prec - 1));
 }
@@ -947,7 +946,7 @@ static Value cm_number_class(VM& vm, uint32_t ab, int na, Dict*) {
 }
 
 // with 语句：__enter__（暂存旧当前 → self 设为当前）/__exit__（恢复）
-static Value cm_enter(VM& vm, uint32_t ab, int, Dict*) {  // notneedpin
+static Value cm_enter(VM& vm, uint32_t ab, int, Dict*) {
   Value self = cm_self(vm, ab);
   DecCtx* c = dec_as_ctx(self);
   c->saved = v_is_decctx(vm.dec_ctx) ? vm.dec_ctx : VAL_NONE;
@@ -955,7 +954,7 @@ static Value cm_enter(VM& vm, uint32_t ab, int, Dict*) {  // notneedpin
   vm.dec_ctx = self;
   return self;
 }
-static Value cm_exit(VM& vm, uint32_t ab, int, Dict*) {  // notneedpin
+static Value cm_exit(VM& vm, uint32_t ab, int, Dict*) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   if (c->saved != VAL_NONE && v_is_decctx(c->saved)) vm.dec_ctx = c->saved;
   return VAL_FALSE;
@@ -970,7 +969,7 @@ static Value mf_getcontext(VM& vm, uint32_t, int, Dict*) {
   return v_ptrv(dec_ctx_current(vm));
 }
 
-static Value mf_setcontext(VM& vm, uint32_t ab, int na, Dict*) {  // notneedpin
+static Value mf_setcontext(VM& vm, uint32_t ab, int na, Dict*) {
   if (na != 1) pyl_error(vm, EXC_TYPE, "setcontext() takes 1 argument");
   dec_ctx_set_current(vm, dm_arg(vm, ab, 0));
   return VAL_NONE;
@@ -1020,7 +1019,7 @@ static Value mf_use_exceptions(VM& vm, uint32_t ab, int na, Dict*) {
 }
 
 // _set_format_hook(fn)：脚本 __format__ 引擎挂入 prim 类型 dict（strconv.cpp 取）
-static Value mf_set_format_hook(VM& vm, uint32_t ab, int na, Dict*) {  // notneedpin
+static Value mf_set_format_hook(VM& vm, uint32_t ab, int na, Dict*) {
   if (na != 1) pyl_error(vm, EXC_TYPE, "_set_format_hook() takes 1 argument");
   Value fn = dm_arg(vm, ab, 0);
   Type* t = vm.prim_types[PK_DECIMAL];
@@ -1078,7 +1077,7 @@ static Value mf_fmt(VM& vm, uint32_t ab, int na, Dict*) {
   return v_ptrv(pyl_str_new(vm, r.data(), (uint32_t)r.size(), false));
 }
 
-void dm_mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {  // notneedpin
+void dm_mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {
   // B 级构造窗挂根（reg_native 同型纪律）
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
   n->name = nullptr;
@@ -1088,7 +1087,7 @@ void dm_mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {  // notneedpi
   dict_set_str(vm, m->globals, n->name, v_ptrv(n));
 }
 
-void dm_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {  // notneedpin
+void dm_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
   n->name = nullptr;
   n->name = pyl_str_c(vm, name);
@@ -1097,7 +1096,7 @@ void dm_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {  // notneedp
   dict_set_str(vm, vm.method_tables[k], n->name, v_ptrv(n));
 }
 
-Value bigconst(VM& vm, const char* s) {  // notneedpin
+Value bigconst(VM& vm, const char* s) {
   bool ok = false;
   BigInt* b = bi_from_dec(vm, s, (uint32_t)strlen(s), &ok);
   return bi_canonical(vm, b);
@@ -1106,7 +1105,7 @@ Value bigconst(VM& vm, const char* s) {  // notneedpin
 }  // namespace
 
 // ---------------- 模块注册 ----------------
-void rt_register_decimal_core(VM& vm) {  // notneedpin
+void rt_register_decimal_core(VM& vm) {
   Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
   m->name = nullptr;
   m->globals = nullptr;

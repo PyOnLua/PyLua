@@ -1102,11 +1102,10 @@ def main():
     # R22 本地 setjmp 统一走 pyl_land_recover / R23 native 下标读参须做 nargs 校验（2026-11-26 第二轮审计）
     r22 = check_local_setjmp_recover()
     r23 = check_native_nargs()
-    # R13 notneedpin 标记一致性（2026-11-24）：分类器 tools/reentry_map.py 按调用图判定
-    # ——带标记的函数进了重入闭包（标记过期）/孤立标记/REENTRY_CALLS 交叉校验失败 → 报
+    # R13（notneedpin 标记一致性）已退役（2026-11-27，用户裁定）：`// notneedpin` 标记连同
+    # 分类器的标记校验、动态审计一并移除；规则编号不前移，R14 起保持原号
     try:
         import reentry_map
-        r13 = reentry_map.check_marks()
         # R14 冗余 pin（活窗内无 GC 点）：存量冗余 pin 清零后启用（开关在文件头）
         r14 = reentry_map.check_pins() if R14_ENABLED else []
         # R15 字符串键未用 _str 变体（2026-11-25：dict_*_str 整函数不重入）
@@ -1118,12 +1117,11 @@ def main():
         # R19 循环内重入无释放点（2026-11-25 保活表轮）：对照用例同在 r16_r17_controls.py
         r19 = reentry_map.check_keep_loops()
     except Exception as ex:  # 分类器自身异常=门禁失效，按失败处理
-        r13 = [f"[R13 notneedpin] 分类器异常：{ex!r}"]
         r14, r15, r16, r17 = [], [], [], []
         r19 = [f"[R19 循环内重入无释放点] 分类器异常：{ex!r}"]
     print(f"  R5 命中 {len(r5r6)}（R6 已退役）；R7 命中 {len(r7)}；R8 命中 {len(r8)}；"
           f"R9 命中 {len(r9)}；R10 命中 {len(r10)}；R11 命中 {len(r11)}；R12 命中 {len(r12)}；"
-          f"R13 命中 {len(r13)}；R14 命中 {len(r14)}{'' if R14_ENABLED else '（未启用）'}；R15 命中 {len(r15)}；"
+          f"R13 已退役；R14 命中 {len(r14)}{'' if R14_ENABLED else '（未启用）'}；R15 命中 {len(r15)}；"
           f"R16 命中 {len(r16)}；R17 命中 {len(r17)}；R18 命中 {len(r18)}；R19 命中 {len(r19)}；"
           f"R20 命中 {len(r20)}；R21 命中 {len(r21)}；R22 命中 {len(r22)}；R23 命中 {len(r23)}")
     fails.extend(r5r6)
@@ -1133,7 +1131,6 @@ def main():
     fails.extend(r10)
     fails.extend(r11)
     fails.extend(r12)
-    fails.extend(r13)
     fails.extend(r14)
     fails.extend(r15)
     fails.extend(r16)

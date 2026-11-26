@@ -29,8 +29,8 @@ void re_free_prog(void* prog);   // regex.cpp：释放编译产物
 namespace pyl {
 
 // 白位直接用色值 0/1（GC_WHITE0/GC_WHITE1）——不得用位掩码（会与 GC_GRAY=2 撞色）
-static uint8_t g_white(VM& vm) { return vm.gc.current_white & 1; }  // notneedpin
-static uint8_t g_other(VM& vm) { return (vm.gc.current_white ^ 1) & 1; }  // notneedpin
+static uint8_t g_white(VM& vm) { return vm.gc.current_white & 1; }
+static uint8_t g_other(VM& vm) { return (vm.gc.current_white ^ 1) & 1; }
 
 // GC 内部数组扩容（2026-11-25 重做；P2-1 的"失败打印+abort"退役）：全部走 vm.alloc_fn
 //（自定义分配器覆盖全部 VM 内存、故障注入可达）。mid-GC **不抛**的原设计保留（抛错
@@ -43,7 +43,7 @@ static uint8_t g_other(VM& vm) { return (vm.gc.current_white ^ 1) & 1; }  // not
 enum : uint8_t { GC_F_GRAY_OVERFLOW = 1, GC_F_REM_OVERFLOW = 2 };
 
 // 灰栈扩容（冷路径，不内联——gray_push 保持精简）。失败置溢出标志、旧块与容量不变
-__attribute__((noinline)) static bool gray_grow(VM& vm) {  // notneedpin
+__attribute__((noinline)) static bool gray_grow(VM& vm) {
   GC& g = vm.gc;
   uint32_t ncap = g.gray_cap ? g.gray_cap * 2 : 256;
   GCObject** q = (GCObject**)vm.alloc_fn(vm.alloc_ud, g.gray,
@@ -59,7 +59,7 @@ __attribute__((noinline)) static bool gray_grow(VM& vm) {  // notneedpin
 
 // 入栈。false=溢出未入栈：对象已被置灰（mark_obj_gray 先染色后入栈），是"灰色但不在
 // 栈上"的残留，由 propagate_all 排空后的扫堆补标
-static bool gray_push(VM& vm, GCObject* o) {  // notneedpin
+static bool gray_push(VM& vm, GCObject* o) {
   GC& g = vm.gc;
   if (g.gray_n == g.gray_cap && !gray_grow(vm)) return false;
   g.gray[g.gray_n++] = o;
@@ -68,7 +68,7 @@ static bool gray_push(VM& vm, GCObject* o) {  // notneedpin
 
 // 周期开始前的灰栈最小容量保证（首配 256 项；之后只增不减）：拿不到则本次回收整体
 // 跳过——必须排在翻白 / in_minor / 记忆集消费之前，届时什么都还没动
-static bool gc_gray_ready(VM& vm) {  // notneedpin
+static bool gc_gray_ready(VM& vm) {
   if (vm.gc.gray_cap > 0) return true;  // 首配之后只增不减
   if (gray_grow(vm)) return true;
   vm.gc.arr_flags &= (uint8_t)~GC_F_GRAY_OVERFLOW;  // 周期未启动：不留溢出标志
@@ -83,7 +83,7 @@ static void gc_ensure_registry();           // v0.11 ③档注册表惰性初始
 static void report_still_referenced(VM& vm, GCObject* victim);  // 法证反扫（定义近 sweep）
 
 
-static void mark_obj_gray(VM& vm, GCObject* o) {  // notneedpin
+static void mark_obj_gray(VM& vm, GCObject* o) {
 #ifdef PYL_VM_TRACE
   {  // [实验 C] 捕获"指向 objects 链外"的引用（尸体/野指针）——写 marked 前拦截 + 全面反扫引用者
     bool onlist = false;
@@ -146,7 +146,7 @@ static void mark_obj_gray(VM& vm, GCObject* o) {  // notneedpin
   o->marked = (o->marked & ~(uint16_t)0x3u) | GC_GRAY;
   gray_push(vm, o);
 }
-static void gc_mark_value(VM& vm, Value v) {  // notneedpin
+static void gc_mark_value(VM& vm, Value v) {
   if (v_is_ptr(v)) mark_obj_gray(vm, v_ptr(v));
 }
 
@@ -162,7 +162,7 @@ static GcTraverseFn g_gc_trav[T_COUNT];
 static GcFreeFn     g_gc_free[T_COUNT];
 static const char*  g_gc_names[T_COUNT];
 
-[[noreturn]] static void gc_registry_abort(const char* kind, uint8_t tt, const char* why) {  // notneedpin
+[[noreturn]] static void gc_registry_abort(const char* kind, uint8_t tt, const char* why) {
   const char* nm = (tt < T_COUNT && g_gc_names[tt]) ? g_gc_names[tt] : "?";
   fprintf(stderr, "pylua: GC %s dispatch failed: tt=%u name=%s (%s) — aborting\n",
           kind, (unsigned)tt, nm, why);
@@ -171,7 +171,7 @@ static const char*  g_gc_names[T_COUNT];
 
 // 法证（PYLUA_GC_POISON/GC 注册表越界触警时）：反扫持有者 + 帧链定位
 // （abort 路径内执行，常态零开销；16:500 孤例定因工具）
-[[noreturn]] static void gc_registry_abort_forensic(VM& vm, GCObject* o, const char* kind,  // notneedpin
+[[noreturn]] static void gc_registry_abort_forensic(VM& vm, GCObject* o, const char* kind,
                                                     uint8_t tt, const char* why) {
   fprintf(stderr, "pylua: GC %s dispatch failed: tt=%u (%s) at o=%p (%s) — forensic:\n",
           kind, (unsigned)tt, (tt < T_COUNT && g_gc_names[tt]) ? g_gc_names[tt] : "?",
@@ -276,7 +276,7 @@ static const char*  g_gc_names[T_COUNT];
   gc_registry_abort(kind, tt, why);
 }
 
-void gc_register_type(TypeTag tt, const char* name, GcTraverseFn trav, GcFreeFn fre) {  // notneedpin
+void gc_register_type(TypeTag tt, const char* name, GcTraverseFn trav, GcFreeFn fre) {
   if ((unsigned)tt >= (unsigned)T_COUNT) {
     fprintf(stderr, "pylua: gc_register_type tag %d out of range — aborting\n", (int)tt);
     abort();
@@ -286,7 +286,7 @@ void gc_register_type(TypeTag tt, const char* name, GcTraverseFn trav, GcFreeFn 
   g_gc_names[tt] = name;
 }
 
-int gc_registry_missing(char* buf, int cap) {  // notneedpin
+int gc_registry_missing(char* buf, int cap) {
   gc_ensure_registry();
   int n = 0, off = 0;
   for (int t = 0; t < (int)T_COUNT; t++)
@@ -299,12 +299,12 @@ int gc_registry_missing(char* buf, int cap) {  // notneedpin
 }
 
 // ---- traverse 小函数（自 switch case 体逐字抽取；③档集中式裁定：留在 gc.cpp）----
-static void gc_trav_none(VM&, GCObject*) {}  // notneedpin
-static void gc_trav_list(VM& vm, GCObject* o) {  // notneedpin
+static void gc_trav_none(VM&, GCObject*) {}
+static void gc_trav_list(VM& vm, GCObject* o) {
   List* l = (List*)o;
   for (uint32_t i = 0; i < l->size; i++) gc_mark_value(vm, l->items[i]);
 }
-static void gc_trav_dict(VM& vm, GCObject* o) {  // notneedpin
+static void gc_trav_dict(VM& vm, GCObject* o) {
   Dict* d = (Dict*)o;
   for (uint32_t i = 0; i < d->esize; i++) {
     if (d->entries[i].k == VAL_UNDEF) continue;
@@ -312,11 +312,11 @@ static void gc_trav_dict(VM& vm, GCObject* o) {  // notneedpin
     gc_mark_value(vm, d->entries[i].v);
   }
 }
-static void gc_trav_tuple(VM& vm, GCObject* o) {  // notneedpin
+static void gc_trav_tuple(VM& vm, GCObject* o) {
   Tuple* t = (Tuple*)o;
   for (uint32_t i = 0; i < t->len; i++) gc_mark_value(vm, t->items[i]);
 }
-static void gc_trav_proto(VM& vm, GCObject* o) {  // notneedpin
+static void gc_trav_proto(VM& vm, GCObject* o) {
   Proto* p = (Proto*)o;
   if (p->annot) gc_mark_value(vm, v_ptrv(p->annot));  // v0.12 注解串
   if (p->name) gc_mark_value(vm, v_ptrv(p->name));
@@ -347,7 +347,7 @@ static void gc_trav_proto(VM& vm, GCObject* o) {  // notneedpin
     for (uint32_t i = 0; i < p->ncode; i++)
       if (p->ics[i].valid) gc_mark_value(vm, p->ics[i].val);
 }
-static void gc_trav_function(VM& vm, GCObject* o) {  // notneedpin
+static void gc_trav_function(VM& vm, GCObject* o) {
   Function* f = (Function*)o;
   // 判空化（2026-11-23 NTH 收口轮）：v_ptrv(nullptr) 带 0x7FFC 标签=mark 解引用
   // null——半建对象（gc_alloc 不清零+字段后置赋值窗）被回收扫到时曾 AV（N=775
@@ -360,10 +360,9 @@ static void gc_trav_function(VM& vm, GCObject* o) {  // notneedpin
   if (f->attrs) gc_mark_value(vm, v_ptrv(f->attrs));
   if (f->slots) gc_mark_value(vm, v_ptrv(f->slots));
 }
-static void gc_trav_native(VM& vm, GCObject* o) {  // notneedpin
+static void gc_trav_native(VM& vm, GCObject* o) {
   if (((Native*)o)->name) gc_mark_value(vm, v_ptrv(((Native*)o)->name));  // 判空化（2026-11-23，半建窗）
 }
-// notneedpin
 static void gc_trav_file(VM& vm, GCObject* o) {  // v0.11：文本 I/O 编码态挂根（enc/errs 可为 nullptr）
   File* f2 = (File*)o;
   if (f2->enc) gc_mark_value(vm, v_ptrv(f2->enc));
@@ -371,18 +370,18 @@ static void gc_trav_file(VM& vm, GCObject* o) {  // v0.11：文本 I/O 编码态
   if (f2->name) gc_mark_value(vm, v_ptrv(f2->name));     // v0.12：.name/.mode 属性
   if (f2->mode_s) gc_mark_value(vm, v_ptrv(f2->mode_s));
 }
-static void gc_trav_bound(VM& vm, GCObject* o) {  // notneedpin
+static void gc_trav_bound(VM& vm, GCObject* o) {
   Bound* b = (Bound*)o; gc_mark_value(vm, b->self); gc_mark_value(vm, b->func);
 }
-static void gc_trav_wrapper(VM& vm, GCObject* o) {  // notneedpin
+static void gc_trav_wrapper(VM& vm, GCObject* o) {
   Wrapper* w = (Wrapper*)o; gc_mark_value(vm, w->a); gc_mark_value(vm, w->b);
 }
-static void gc_trav_upval(VM& vm, GCObject* o) {  // notneedpin
+static void gc_trav_upval(VM& vm, GCObject* o) {
   Upvalue* u = (Upvalue*)o;
   gc_mark_value(vm, u->closed);
   if (u->slot) gc_mark_value(vm, *u->slot);  // open 值在栈上（栈同为根）
 }
-static void gc_trav_type(VM& vm, GCObject* o) {  // notneedpin
+static void gc_trav_type(VM& vm, GCObject* o) {
   Type* t = (Type*)o;
   if (t->name) gc_mark_value(vm, v_ptrv(t->name));  // 判空化（2026-11-23，半建窗）
   if (t->dict) gc_mark_value(vm, v_ptrv(t->dict));
@@ -393,18 +392,18 @@ static void gc_trav_type(VM& vm, GCObject* o) {  // notneedpin
   for (uint32_t i = 0; i < t->nbases && t->bases; i++)
     if (t->bases[i]) gc_mark_value(vm, v_ptrv(t->bases[i]));
 }
-static void gc_trav_instance(VM& vm, GCObject* o) {  // notneedpin
+static void gc_trav_instance(VM& vm, GCObject* o) {
   Instance* in = (Instance*)o;
   if (in->type) gc_mark_value(vm, v_ptrv(in->type));  // 判空化（2026-11-23，半建窗）
   if (in->attrs) gc_mark_value(vm, v_ptrv(in->attrs));
   if (v_is_ptr(in->payload)) gc_mark_value(vm, in->payload);  // VAL_UNDEF/立即数载荷非指针
 }
-static void gc_trav_module(VM& vm, GCObject* o) {  // notneedpin
+static void gc_trav_module(VM& vm, GCObject* o) {
   Module* m = (Module*)o;
   if (m->name) gc_mark_value(vm, v_ptrv(m->name));  // 判空化（2026-11-23，半建窗）
   if (m->globals) gc_mark_value(vm, v_ptrv(m->globals));
 }
-static void gc_trav_coroutine(VM& vm, GCObject* o) {  // notneedpin
+static void gc_trav_coroutine(VM& vm, GCObject* o) {
   Coroutine* co = (Coroutine*)o;
   for (uint32_t i = 0; i < co->stack_top && i < co->stacksize; i++)
     gc_mark_value(vm, co->stack[i]);
@@ -414,7 +413,7 @@ static void gc_trav_coroutine(VM& vm, GCObject* o) {  // notneedpin
   gc_mark_value(vm, co->yield_value);
   gc_mark_value(vm, co->pending_exc);
 }
-static void gc_trav_iter(VM& vm, GCObject* o) { gc_mark_value(vm, ((Iter*)o)->src); }  // notneedpin
+static void gc_trav_iter(VM& vm, GCObject* o) { gc_mark_value(vm, ((Iter*)o)->src); }
 // Lua 5.4 lgc.c traversethread GCSatomic 分支同型（"clear dead stack slice"）：
 // 每轮 GC 收尾把各协程 [stack_top, stacksize) 死区清 VAL_NONE。sweep 释放对象后
 // 死区残值不回清，则任何未清写的 top 抬升（调用暂存残留再入窗等）都会把陈旧
@@ -423,7 +422,7 @@ static void gc_trav_iter(VM& vm, GCObject* o) { gc_mark_value(vm, ((Iter*)o)->sr
 // 防御。安全前提：GC 安全点处 top 之上无合法活值（实参"先写后抬"两步间无分配
 // 点；GC 只在安全点触发）；open upvalue 指向恒低于所属协程 top（帧几何），
 // TRACE 版带断言核验
-static void gc_clear_dead_stack_slices(VM& vm) {  // notneedpin
+static void gc_clear_dead_stack_slices(VM& vm) {
 #ifdef PYL_VM_TRACE
   for (Upvalue* u = vm.open_upvals; u; u = u->next_open) {
     Value* s = u->slot;
@@ -501,46 +500,46 @@ static void gc_clear_dead_stack_slices(VM& vm) {  // notneedpin
   // None 化——待独立法证轮）。启用前置=REBASE/raw-pointer 全族收口 + ④定位；
   // 届时放开此处调用（建议先限非执行链协程）
 }
-static void gc_trav_set(VM& vm, GCObject* o) {  // notneedpin
+static void gc_trav_set(VM& vm, GCObject* o) {
   // 判空化（2026-11-23，半建窗）：pyl_new_set 先清 items 再建内层 dict——半建 Set
   //（items==nullptr、内层 dict 未建）被回收扫到时这里会遇到空指针
   if (((Set*)o)->items) gc_mark_value(vm, v_ptrv(((Set*)o)->items));
 }
-static void gc_trav_regex(VM& vm, GCObject* o) {  // notneedpin
+static void gc_trav_regex(VM& vm, GCObject* o) {
   gc_mark_value(vm, ((Regex*)o)->pattern);  // Value（str|bytes）
 }
 // decimal Context（v0.15）：flags/traps 两个 Set + with 暂存槽。半建窗判空
 //（dec_ctx_new 先清三字段再逐个建——半建期被回收扫到也安全）
-static void gc_trav_decctx(VM& vm, GCObject* o) {  // notneedpin
+static void gc_trav_decctx(VM& vm, GCObject* o) {
   DecCtx* c = (DecCtx*)o;
   if (c->flags) gc_mark_value(vm, v_ptrv(c->flags));
   if (c->traps) gc_mark_value(vm, v_ptrv(c->traps));
   gc_mark_value(vm, c->saved);  // Value（VAL_NONE/零值常态，mark 自判）
 }
-static void gc_trav_dictview(VM& vm, GCObject* o) { gc_mark_value(vm, v_ptrv(((DictView*)o)->d)); }  // notneedpin
-static void gc_trav_rematch(VM& vm, GCObject* o) {  // notneedpin
+static void gc_trav_dictview(VM& vm, GCObject* o) { gc_mark_value(vm, v_ptrv(((DictView*)o)->d)); }
+static void gc_trav_rematch(VM& vm, GCObject* o) {
   ReMatch* m = (ReMatch*)o;
   gc_mark_value(vm, m->subject);  // Value（str|bytes，v0.11）
   gc_mark_value(vm, v_ptrv(m->re));
 }
-static void gc_trav_super(VM& vm, GCObject* o) {  // notneedpin
+static void gc_trav_super(VM& vm, GCObject* o) {
   Super* sp = (Super*)o;
   gc_mark_value(vm, v_ptrv(sp->cls));
   gc_mark_value(vm, sp->obj);
 }
 // _csv（2026-11-24 csv 轮）：三对象脚本引用。半建窗判空/零值自判（构造点先清再逐个
 // 赋值；reader.fields 行产出后 VAL_NONE 转移态；Value mark 对 NONE/零值自判）
-static void gc_trav_csvdialect(VM& vm, GCObject* o) {  // notneedpin
+static void gc_trav_csvdialect(VM& vm, GCObject* o) {
   CsvDialect* d = (CsvDialect*)o;
   if (d->lineterminator) gc_mark_value(vm, v_ptrv(d->lineterminator));
 }
-static void gc_trav_csvreader(VM& vm, GCObject* o) {  // notneedpin
+static void gc_trav_csvreader(VM& vm, GCObject* o) {
   CsvReader* r = (CsvReader*)o;
   gc_mark_value(vm, r->input_iter);
   gc_mark_value(vm, r->dialect);
   gc_mark_value(vm, r->fields);
 }
-static void gc_trav_csvwriter(VM& vm, GCObject* o) {  // notneedpin
+static void gc_trav_csvwriter(VM& vm, GCObject* o) {
   CsvWriter* w = (CsvWriter*)o;
   gc_mark_value(vm, w->write);
   gc_mark_value(vm, w->dialect);
@@ -659,7 +658,7 @@ static void gc_mark_roots(VM& vm, bool minor) {
 // 扩容失败期间"置了灰却没入栈"的残留（灰色对象要么在栈上、要么是残留，没有第三种：
 // 各相位进入 propagate 前不留灰）。重新入栈；中途再溢出即停，其余留给下一轮。
 // minor 下 OLD 对象不会被置灰（mark_obj_gray 早退），扫全链也只命中幼年残留
-__attribute__((noinline)) static void gc_gray_rescan(VM& vm) {  // notneedpin
+__attribute__((noinline)) static void gc_gray_rescan(VM& vm) {
   for (GCObject* o = vm.gc.objects; o; o = o->next)
     if ((o->marked & 0x3) == GC_GRAY && !gray_push(vm, o)) return;
 }
@@ -685,7 +684,7 @@ static void propagate_all(VM& vm, bool minor) {
 // v1 策略（技术方案 §4.3 允许）：STW 全量三色 Mark-Sweep，无白位翻转协议
 //（翻转是增量 GC 的机制，STW 下徒增边角复杂度）；分代/增量列为 M5 优化项。
 // [实验 B] 释放前反向扫描：谁还引用着待死对象？（直接指认漏标链条）
-static void report_still_referenced(VM& vm, GCObject* victim) {  // notneedpin
+static void report_still_referenced(VM& vm, GCObject* victim) {
   auto refs_value = [&](Value v) -> bool {
     return v_is_ptr(v) && v_ptr(v) == victim;
   };
@@ -794,7 +793,7 @@ static void report_still_referenced(VM& vm, GCObject* victim) {  // notneedpin
 // 幸存者统一重置为当前白（下一轮死候选）并顺带清 GC_REMEMBERED 位
 //（记忆集在本轮标记中已消费；增量 major 期间条目可能被释放——rem_n 于收尾清零）
 // sweep 死亡判定（weakref 清理共用同一谓词——两处独立实现会漂移，v0.12 提取）
-static inline bool gc_is_dying(VM& vm, GCObject* o, bool minor) {  // notneedpin
+static inline bool gc_is_dying(VM& vm, GCObject* o, bool minor) {
   bool dead = minor ? ((o->marked & 0x3) != GC_BLACK)
                     : ((o->marked & 0x3) == g_other(vm));
   if (minor && gc_is_old(o)) dead = false;  // 分代：OLD/TOUCHED 只交 major
@@ -804,7 +803,7 @@ static inline bool gc_is_dying(VM& vm, GCObject* o, bool minor) {  // notneedpin
 // ---- v0.12 P4：__del__ 终结（无复活语义）----
 // 队（alloc_fn 托管；drain 前 GC 不运行——gc 入口先 drain，无回收窗口）
 // 返回 false=扩容拿不到内存、未入队（旧块完好）。调用方据此不终结：对象保活、下轮重试
-static bool finals_push(VM& vm, Value v) {  // notneedpin
+static bool finals_push(VM& vm, Value v) {
   GC& g = vm.gc;
   if (g.finals_n == g.finals_cap) {
     uint32_t ncap = g.finals_cap ? g.finals_cap * 2 : 16;
@@ -821,7 +820,7 @@ static bool finals_push(VM& vm, Value v) {  // notneedpin
 //（B1：复活动作由 sweep 前的 gc_prepare_finalizers 整批执行——mark+propagate 令子图
 // 同活）。再死即真死（不二次终结）。__del__ 内即便存活 self 引用，对象死后 FINALIZED
 // 位恒在——不提供 Lua tobefnz 的复活保证
-static bool gc_obj_finalize_candidate(VM& vm, GCObject* o) {  // notneedpin
+static bool gc_obj_finalize_candidate(VM& vm, GCObject* o) {
   if (o->tt != T_INSTANCE || (o->marked & GC_FINALIZED)) return false;
   Instance* in = (Instance*)o;
   if (!in->type) return false;
@@ -832,7 +831,7 @@ static bool gc_obj_finalize_candidate(VM& vm, GCObject* o) {  // notneedpin
 // "__del__" 预解析（gc_check/gc_full 入口——安全点外无回收窗口）。strtab 撤根后
 // 驻留串可回收（2026-11-22）——本缓存改 gc_mark_roots 显式挂根，仍缓存一次终身
 // 有效；per-VM 字段（threads 每 universe 独立 strtab）
-static void gc_ensure_del_str(VM& vm) {  // notneedpin
+static void gc_ensure_del_str(VM& vm) {
   if (!vm.gc.del_str) vm.gc.del_str = pyl_str_c(vm, "__del__");
 }
 
@@ -845,7 +844,7 @@ static void gc_ensure_del_str(VM& vm) {  // notneedpin
 // 回调不发（垃圾弱引用的回调本就不发，(a) 同口径）；w() 得 None（CPython 3.4+ 同口径：
 // 先把可终结对象连同强引用子图挪回可达，再清指向不可达对象的全部弱引用）。
 // 只在本轮确有复活时调用（无复活则第一遍已覆盖全部情况）
-static void gc_clear_revived_weakrefs(VM& vm, bool minor) {  // notneedpin
+static void gc_clear_revived_weakrefs(VM& vm, bool minor) {
   for (WeakRef* w = vm.weak_head; w; w = w->next) {
     if (gc_is_dying(vm, (GCObject*)w, minor)) continue;
     Value ref = w->referent;
@@ -960,7 +959,7 @@ static void sweep_release(VM& vm, GCObject* o) {
 
 // major 幸存者收尾：统一升 OLD（整程幸存即老年代——Lua fullgc 后同型；此后新分配
 // 才是 NEW）、色重置当前白、old_bytes 记账
-static inline void sweep_survive_major(VM& vm, GCObject* o) {  // notneedpin
+static inline void sweep_survive_major(VM& vm, GCObject* o) {
   // 龄位连同记忆集在列位一起清：major 收尾会把两个缓冲整体丢弃（条目对象届时可能已
   // 释放，不能回去挨个清位），每个幸存对象的在列位只能在这里清——否则它此后再收幼年
   // 值时，写屏障见位以为是重复登记而不登记，漏扫（2026-11-25）
@@ -1002,7 +1001,7 @@ static void sweep_full(VM& vm) {
 // 记忆集登记（t1=remembered / t2=remembered2 共用）。扩容拿不到内存时置 rem_overflow、
 // 返回 false，旧块与计数不变。漏登记的 OLD→幼年边不会丢：下一次 gc_minor 见标志改做
 // 全量标记（gc_minor 入口分流）；major 周期本身全量标记，major_finish 清标志
-__attribute__((noinline)) static bool rem_grow(VM& vm, GCObject*** arr, uint32_t* cap) {  // notneedpin
+__attribute__((noinline)) static bool rem_grow(VM& vm, GCObject*** arr, uint32_t* cap) {
   GC& g = vm.gc;
   uint32_t ncap = *cap ? *cap * 2 : 64;
   GCObject** q = (GCObject**)vm.alloc_fn(vm.alloc_ud, *arr, (size_t)*cap * sizeof(GCObject*),
@@ -1015,7 +1014,7 @@ __attribute__((noinline)) static bool rem_grow(VM& vm, GCObject*** arr, uint32_t
   *cap = ncap;
   return true;
 }
-static bool rem_push(VM& vm, GCObject*** arr, uint32_t* n, uint32_t* cap, GCObject* o) {  // notneedpin
+static bool rem_push(VM& vm, GCObject*** arr, uint32_t* n, uint32_t* cap, GCObject* o) {
   if (*n == *cap && !rem_grow(vm, arr, cap)) return false;
   (*arr)[(*n)++] = o;
   return true;
@@ -1099,7 +1098,7 @@ static void major_atomic(VM& vm) {
   major_finish(vm);
 }
 
-static void major_finish(VM& vm) {  // notneedpin
+static void major_finish(VM& vm) {
   GC& g = vm.gc;
   g.phase = GCS_PAUSE;
   g.rem_n = 0;   // 记忆集作废（major 已全量标记；条目对象可能已释放——双缓冲同清）
@@ -1301,7 +1300,7 @@ void gc_check(VM& vm) {
   }
 }
 
-void gc_barrier(VM& vm, GCObject* holder, Value v) {  // notneedpin
+void gc_barrier(VM& vm, GCObject* holder, Value v) {
   if (!v_is_ptr(v)) return;
   GC& g = vm.gc;
   GCObject* child = v_ptr(v);
@@ -1344,7 +1343,7 @@ void gc_barrier(VM& vm, GCObject* holder, Value v) {  // notneedpin
 // 2026-11-23 执法强化：in_list 由 O(n) 线性扫改为地址有序数组+二分（GUARD 快照
 // 同型，整校 O(n log n)），PYLUA_APICHECK 档每 minor GC 尾常驻（此前仅 trace 档）
 // ——未挂根/悬垂引用的通用探测器常态化（CPython Py_DEBUG 断言文化对照）
-void gc_debug_validate(VM& vm) {  // notneedpin
+void gc_debug_validate(VM& vm) {
   uint32_t n = 0;
   for (GCObject* o = vm.gc.objects; o; o = o->next) n++;
   if (!n) return;
@@ -1536,7 +1535,7 @@ void gc_debug_validate(VM& vm) {  // notneedpin
 // ---------------- 分配 ----------------
 // 不入保活表的分配（2026-11-25 自动挂根）：产物立即写回栈槽 / 容器、其间没有 GC 点的位置
 // 用它（调度循环的指令体与直调 helper，各 *_tmp 构造函数）。其余一律走下面的 gc_alloc
-void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size) {  // notneedpin
+void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size) {
   // 注意：stress 回收不在此处触发——gc_alloc 处于"对象构造中"的不一致窗口，
   // 回收一律经 gc_check() 在指令安全点执行（Lua luaC_checkGC 同型）。
   gc_ensure_registry();  // ③档：对象必经之路——首次分配前注册表就绪（进程一次，幂等）
@@ -1576,7 +1575,7 @@ void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size) {  // notneedpin
 
 // 保活表留位（内存管理 §5.7）：容量不足则倍增，起步 64。调用点在对象分配之前——留位失败时
 // 对象还不存在，不产生半建对象；失败与分配失败同口径（置 oom_pending、抛预置 MemoryError）
-static void gc_keep_reserve(VM& vm) {  // notneedpin
+static void gc_keep_reserve(VM& vm) {
   if (vm.keep_n < vm.keep_cap) return;
   uint32_t ncap = vm.keep_cap ? vm.keep_cap * 2 : 64;
   GCObject** p = (GCObject**)vm.alloc_fn(vm.alloc_ud, vm.keep,
@@ -1590,11 +1589,11 @@ static void gc_keep_reserve(VM& vm) {  // notneedpin
   vm.keep_cap = ncap;
 }
 // 入表（*_tmp 构造函数的原名包装、pyl_call_kw / pyl_resume 的返回值收养也走这里）
-void gc_keep_push(VM& vm, GCObject* o) {  // notneedpin
+void gc_keep_push(VM& vm, GCObject* o) {
   gc_keep_reserve(vm);
   vm.keep[vm.keep_n++] = o;
 }
-void* gc_alloc(VM& vm, TypeTag tt, size_t size) {  // notneedpin
+void* gc_alloc(VM& vm, TypeTag tt, size_t size) {
   gc_keep_reserve(vm);                      // 先留位（见上）
   GCObject* o = (GCObject*)gc_alloc_tmp(vm, tt, size);
   vm.keep[vm.keep_n++] = o;                 // 创建即入保活表
@@ -1605,7 +1604,7 @@ void* gc_alloc(VM& vm, TypeTag tt, size_t size) {  // notneedpin
 // 单例（pyl_throw_oom，零分配）。realloc 语义保证失败时旧块完好（调用方状态不损）；
 // 此前五处热路径（list/dict×2/bytearray/StrBuf）直接覆写指针=失败即丢旧缓冲+崩。
 // 2026-11-24 起不再 emergency 回收重试（用户裁定移除）：分配点不是 GC 点，见 gc_alloc
-void* pyl_realloc_checked(VM& vm, void* p, size_t oldsz, size_t newsz) {  // notneedpin
+void* pyl_realloc_checked(VM& vm, void* p, size_t oldsz, size_t newsz) {
   void* q = vm.alloc_fn(vm.alloc_ud, p, oldsz, newsz);
   if (!q) {
     vm.gc.oom_pending = 1;  // 下一个安全点补一次全量回收
@@ -1618,16 +1617,16 @@ void* pyl_realloc_checked(VM& vm, void* p, size_t oldsz, size_t newsz) {  // not
 // user_pause 为嵌套计数：内层 enable 不结束外层的禁用区。只拦自动回收（gc_check/
 // gc_minor 入口），显式 gc_full 不受影响。零分配、不抛——可在任何上下文调用。
 // 2026-11-25：计数是 uint8，加到 255 封顶——回绕成 0 等于在禁用区里把 GC 打开
-void pyl_gc_disable(VM& vm) { if (vm.gc.user_pause != 0xFF) vm.gc.user_pause++; }  // notneedpin
-void pyl_gc_enable(VM& vm) { if (vm.gc.user_pause) vm.gc.user_pause--; }  // notneedpin
-bool pyl_gc_is_disabled(const VM& vm) { return vm.gc.user_pause != 0; }  // notneedpin
+void pyl_gc_disable(VM& vm) { if (vm.gc.user_pause != 0xFF) vm.gc.user_pause++; }
+void pyl_gc_enable(VM& vm) { if (vm.gc.user_pause) vm.gc.user_pause--; }
+bool pyl_gc_is_disabled(const VM& vm) { return vm.gc.user_pause != 0; }
 
 // ---- 禁 GC 守卫的登记栈（2026-11-25，GcPause；内存管理 §9）----
 // 登记项放在 VM 自己的数组里，不放守卫对象里：longjmp 落点恢复时只读这里，不读已经被抛弃的栈帧。
 // 每项记"入栈时的计数"；出栈与落点恢复都把计数设回这个值——窗口内脚本自己调的 gc.disable() /
 // gc.enable() 不保留。数组按需分配，走 vm.alloc_fn；扩容失败走 pyl_throw_oom（此时还没有登记，
 // 不留半截状态）。三个函数都不重入
-uint32_t pyl_gc_pause_enter(VM& vm) {  // notneedpin
+uint32_t pyl_gc_pause_enter(VM& vm) {
   if (vm.pause_n == vm.pause_cap) {
     uint32_t ncap = vm.pause_cap ? vm.pause_cap * 2 : 16;
     GcPauseRec* p = (GcPauseRec*)vm.alloc_fn(vm.alloc_ud, vm.pauses,
@@ -1646,7 +1645,7 @@ uint32_t pyl_gc_pause_enter(VM& vm) {  // notneedpin
   if (vm.gc.user_pause != 0xFF) vm.gc.user_pause++;
   return vm.pause_n++;
 }
-void pyl_gc_pause_leave(VM& vm, uint32_t idx) {  // notneedpin
+void pyl_gc_pause_leave(VM& vm, uint32_t idx) {
 #ifdef PYLUA_APICHECK
   if (idx + 1 != vm.pause_n) {  // 守卫只能按栈序出栈：被拷贝、构造在堆上，或某个落点多弹 / 少弹
     fprintf(stderr, "[apicheck] GcPause 析构: 登记下标 %u 不是栈顶 %u\n", idx, vm.pause_n);
@@ -1658,7 +1657,7 @@ void pyl_gc_pause_leave(VM& vm, uint32_t idx) {  // notneedpin
     vm.pause_n = idx;
   }
 }
-void pyl_gc_pause_land(VM& vm, uint32_t depth) {  // notneedpin
+void pyl_gc_pause_land(VM& vm, uint32_t depth) {
   if (vm.pause_n > depth) {
     // 被弹的最外层那项入栈前的计数 = 落点所在帧进入守卫之前的计数
     vm.gc.user_pause = (uint8_t)vm.pauses[depth].pause0;
@@ -1696,7 +1695,7 @@ void gc_free_all(VM& vm) {
 // 快照含死者地址是有意设计（先违规悬空才可能命中复用地址）。默认 0 零开销。
 // ③档：释放动作本身已注册表化（gc_free_payload 查 g_gc_free 分派）——本碑契约
 // 对注册的 free 函数同等生效。
-static void gc_guard_snapshot(VM& vm) {  // notneedpin
+static void gc_guard_snapshot(VM& vm) {
   if (!vm.gc.guard) return;
   // 计数→容量→填充→排序（裸数组，alloc_fn 托管；手写排序/二分——内核风格，
   // 亦规避标准库模板在此环境的内联疑点）
@@ -1734,7 +1733,7 @@ static void gc_guard_snapshot(VM& vm) {  // notneedpin
     vm.gc.guard_snap[b] = k;
   }
 }
-static void gc_assert_not_managed(VM& vm, void* p, GCObject* owner) {  // notneedpin
+static void gc_assert_not_managed(VM& vm, void* p, GCObject* owner) {
   const GCObject* const* s = vm.gc.guard_snap;
   uint32_t lo = 0, hi = vm.gc.guard_snap_n;  // 手写二分
   bool hit = false;
@@ -1755,19 +1754,19 @@ static void gc_assert_not_managed(VM& vm, void* p, GCObject* owner) {  // notnee
                                        : "dead address: double-free hazard");
   abort();
 }
-static inline void gc_pf_free(VM& vm, void* p, GCObject* owner) {  // notneedpin
+static inline void gc_pf_free(VM& vm, void* p, GCObject* owner) {
   if (!p) return;
   if (vm.gc.guard) gc_assert_not_managed(vm, p, owner);
   vm.alloc_fn(vm.alloc_ud, p, 0, 0);
 }
 
 // ---- free_payload 小函数（自 switch case 体逐字抽取；free1 lambda → gc_pf_free 直调）----
-static void gc_free_none(VM&, GCObject*) {}  // notneedpin
-static void gc_free_list(VM& vm, GCObject* o) { gc_pf_free(vm, ((List*)o)->items, o); }  // notneedpin
-static void gc_free_dict(VM& vm, GCObject* o) {  // notneedpin
+static void gc_free_none(VM&, GCObject*) {}
+static void gc_free_list(VM& vm, GCObject* o) { gc_pf_free(vm, ((List*)o)->items, o); }
+static void gc_free_dict(VM& vm, GCObject* o) {
   Dict* d = (Dict*)o; gc_pf_free(vm, d->entries, o); gc_pf_free(vm, d->index, o);
 }
-static void gc_free_proto(VM& vm, GCObject* o) {  // notneedpin
+static void gc_free_proto(VM& vm, GCObject* o) {
   Proto* p = (Proto*)o;
   gc_pf_free(vm, p->code, o); gc_pf_free(vm, p->lines, o); gc_pf_free(vm, p->cols, o);
   gc_pf_free(vm, p->k, o); gc_pf_free(vm, p->protos, o); gc_pf_free(vm, p->upvals, o);
@@ -1775,7 +1774,7 @@ static void gc_free_proto(VM& vm, GCObject* o) {  // notneedpin
   gc_pf_free(vm, p->tryb, o); gc_pf_free(vm, p->ics, o);
 }
 // T_FUNCTION/T_TYPE：upvals/mro 数组内联于对象尾部，不单独释放（gc_free_none）
-static void gc_free_coroutine(VM& vm, GCObject* o) {  // notneedpin
+static void gc_free_coroutine(VM& vm, GCObject* o) {
   Coroutine* co = (Coroutine*)o;
   // 先关闭指向本协程栈的所有 open upvalue：栈即将释放，若闭包仍存活
   // （Upvalue 对象被引用），其 slot 会变成悬挂指针——后续 GC 遍历即 UAF
@@ -1812,7 +1811,7 @@ static void gc_free_coroutine(VM& vm, GCObject* o) {  // notneedpin
   CallInfo* ci = co->base_ci.next;
   while (ci) { CallInfo* n = ci->next; ci->next = vm.free_cis; vm.free_cis = ci; ci = n; }
 }
-static void gc_free_file(VM&, GCObject* o) {  // notneedpin
+static void gc_free_file(VM&, GCObject* o) {
   // 文件对象回收兜底：未显式 close 则关闭（防句柄泄漏）
   // v0.12：sys.stdout/stderr（std=1/2）fp 恒 nullptr，实流归进程所有——不在此关
   File* f = (File*)o;
@@ -1821,16 +1820,16 @@ static void gc_free_file(VM&, GCObject* o) {  // notneedpin
     f->fp = nullptr;
   }
 }
-static void gc_free_regex(VM&, GCObject* o) {  // notneedpin
+static void gc_free_regex(VM&, GCObject* o) {
   re_free_prog(((Regex*)o)->prog);  // C++ 编译产物（regex.cpp 导出，类型不外泄）
 }
-static void gc_free_decimal(VM&, GCObject* o) {  // notneedpin
+static void gc_free_decimal(VM&, GCObject* o) {
   dec_free_mpd(((Decimal*)o)->d);  // mpd_t（core/decimal.cpp 导出；mpd_del；禁碰 VM）
 }
-static void gc_free_bytearray(VM& vm, GCObject* o) {  // notneedpin
+static void gc_free_bytearray(VM& vm, GCObject* o) {
   gc_pf_free(vm, ((ByteArray*)o)->data, o);  // 可变字节缓冲（v0.10；Bytes 为内联柔性数组无需释放）
 }
-static void gc_free_csvreader(VM& vm, GCObject* o) {  // notneedpin
+static void gc_free_csvreader(VM& vm, GCObject* o) {
   gc_pf_free(vm, ((CsvReader*)o)->field, o);  // _csv 字段缓冲（2026-11-24；gc_free_bytearray 同型）
 }
 static void gc_free_channel(VM&, GCObject* o) {
@@ -1843,19 +1842,19 @@ static void gc_free_thread(VM&, GCObject* o) {
 // T_PLUGIN（loadlib，v0.12）：句柄式——trav 无子引用（self 禁持脚本值——契约，
 // 见 host/pylua_ext.h）；free 钩子在 sweep 期调用，只许释放插件自身 C 资源、
 // 禁碰 VM（与 gc_free_regex 的 prog delete 同纪律）
-static void gc_trav_plugin(VM&, GCObject*) {}  // notneedpin
-static void gc_free_plugin(VM&, GCObject* o) {  // notneedpin
+static void gc_trav_plugin(VM&, GCObject*) {}
+static void gc_free_plugin(VM&, GCObject* o) {
   PluginObj* po = (PluginObj*)o;
   if (po->hooks && po->hooks->free) po->hooks->free(po->self);
 }
 
 // ---- weakref（v0.12）----
 // 弱语义本体：referent 不追（trav 缺席即不保活——本类型 traverse 只标 callback）
-static void gc_trav_weakref(VM& vm, GCObject* o) {  // notneedpin
+static void gc_trav_weakref(VM& vm, GCObject* o) {
   WeakRef* w = (WeakRef*)o;
   if (w->callback != VAL_NONE) gc_mark_value(vm, w->callback);
 }
-static void gc_free_weakref(VM& vm, GCObject* o) {  // notneedpin
+static void gc_free_weakref(VM& vm, GCObject* o) {
   WeakRef* w = (WeakRef*)o;  // 摘 per-VM 挂链（单链扫除——弱引用量级小）
   WeakRef** link = &vm.weak_head;
   while (*link) {
@@ -1868,7 +1867,7 @@ static void gc_free_weakref(VM& vm, GCObject* o) {  // notneedpin
 }
 // 待 drain 的 (cb, referent) 对入队（alloc_fn 手工管理——VM 禁 vector 纪律）
 // 返回 false=扩容拿不到内存、未入队（旧队完好）。调用方据此不清弱引用、不摘回调
-static bool weak_pending_push(VM& vm, Value cb, Value ref) {  // notneedpin
+static bool weak_pending_push(VM& vm, Value cb, Value ref) {
   if (vm.weak_pending_n == vm.weak_pending_cap) {
     uint32_t nc = vm.weak_pending_cap ? vm.weak_pending_cap * 2 : 8;
     Value* np = (Value*)vm.alloc_fn(vm.alloc_ud, nullptr, 0,
@@ -1948,7 +1947,7 @@ void gc_drain_weak_callbacks(VM& vm) {
 
 // ---- v0.12 P1/P2/P4 新入口 ----
 // P1-4 协程根链登记（pyl_new_coroutine 调用；释放侧 sweep_release 摘除）
-void gc_track_coroutine(VM& vm, GCObject* co) {  // notneedpin
+void gc_track_coroutine(VM& vm, GCObject* co) {
   GC& g = vm.gc;
   if (g.co_roots_n == g.co_roots_cap) {
     uint32_t ncap = g.co_roots_cap ? g.co_roots_cap * 2 : 16;
@@ -2007,7 +2006,7 @@ void gc_free_payload(VM& vm, GCObject* o) {
 }
 
 // ---- 内置类型注册（③档集中式裁定：全部 29 tag 显式注册，枚举序；漏注册在分派点 abort）----
-static void gc_register_builtins() {  // notneedpin
+static void gc_register_builtins() {
   gc_register_type(T_STR,       "str",       gc_trav_none, gc_free_none);  // 柔性数组；驻留摘除走 sweep 特判
   gc_register_type(T_LIST,      "list",      gc_trav_list, gc_free_list);
   gc_register_type(T_DICT,      "dict",      gc_trav_dict, gc_free_dict);
@@ -2047,7 +2046,7 @@ static void gc_register_builtins() {  // notneedpin
   gc_register_type(T_CSVWRITER,  "csvwriter",  gc_trav_csvwriter, gc_free_none);   // 拼行缓冲=局部 StrBuf（SbGuard），无裸资源
 }
 
-static void gc_ensure_registry() {  // notneedpin
+static void gc_ensure_registry() {
   // 进程级一次（C++11 magic static：多 universe 并发首调互斥；init 纯赋值不抛）
   static const bool done = (gc_register_builtins(), true);
   (void)done;

@@ -44,33 +44,33 @@ constexpr Value VAL_FALSE     = (0x7FFEull << 48) | 2;
 constexpr Value VAL_STOPITER  = (0x7FFEull << 48) | 3;  // 迭代耗尽内部哨兵
 constexpr Value VAL_UNDEF     = (0x7FFEull << 48) | 4;  // 未初始化寄存器/已删槽位
 
-inline uint64_t vtag(Value v) { return v >> 48; }  // notneedpin
+inline uint64_t vtag(Value v) { return v >> 48; }
 // 0x7FF8 高位 = 规范化 double NaN（v_dblv 产物）——必须留在 double 域；
 // tagged 域为 0x7FF9..0x7FFF（实际使用的指针/整数/单例 tag 均在此区间）。
 // 若把 0x7FF8 算作 tagged，float('nan')/sqrt(-1) 会变成既非数也非指针的幽灵值。
-inline bool v_is_tagged(Value v) { uint64_t t = vtag(v); return t >= 0x7FF9 && t <= 0x7FFF; }  // notneedpin
-inline bool v_is_double(Value v) { return !v_is_tagged(v); }  // notneedpin
-inline bool v_is_int(Value v)    { return vtag(v) == 0x7FFD; }  // notneedpin
-inline int64_t v_int(Value v)    { return (int64_t)(v << 16) >> 16; }  // notneedpin
-inline bool i_fits48(int64_t i)  { return i >= -(1ll << 47) && i < (1ll << 47); }  // notneedpin
-inline Value v_int48(int64_t i)  { return (0x7FFDull << 48) | ((uint64_t)i & box::PAYLOAD); }  // notneedpin
-inline bool v_is_ptr(Value v)    { return vtag(v) == 0x7FFC; }  // notneedpin
-inline GCObject* v_ptr(Value v)  { return (GCObject*)(v & box::PAYLOAD); }  // notneedpin
-inline Value v_ptrv(const void* p) {  // notneedpin
+inline bool v_is_tagged(Value v) { uint64_t t = vtag(v); return t >= 0x7FF9 && t <= 0x7FFF; }
+inline bool v_is_double(Value v) { return !v_is_tagged(v); }
+inline bool v_is_int(Value v)    { return vtag(v) == 0x7FFD; }
+inline int64_t v_int(Value v)    { return (int64_t)(v << 16) >> 16; }
+inline bool i_fits48(int64_t i)  { return i >= -(1ll << 47) && i < (1ll << 47); }
+inline Value v_int48(int64_t i)  { return (0x7FFDull << 48) | ((uint64_t)i & box::PAYLOAD); }
+inline bool v_is_ptr(Value v)    { return vtag(v) == 0x7FFC; }
+inline GCObject* v_ptr(Value v)  { return (GCObject*)(v & box::PAYLOAD); }
+inline Value v_ptrv(const void* p) {
   uintptr_t a = (uintptr_t)p;
   return (0x7FFCull << 48) | (Value)a;
 }
-inline double v_dbl(Value v)     { return __builtin_bit_cast(double, v); }  // notneedpin
-inline Value v_dblv(double d) {  // notneedpin
+inline double v_dbl(Value v)     { return __builtin_bit_cast(double, v); }
+inline Value v_dblv(double d) {
   uint64_t b = __builtin_bit_cast(uint64_t, d);
   if (((b >> 52) & 0x7FF) == 0x7FF && (b & 0xFFFFFFFFFFFFFull) != 0)
     return 0x7FF8ull << 48;  // NaN 规范化
   return b;
 }
-inline bool v_is_none(Value v) { return v == VAL_NONE; }  // notneedpin
-inline bool v_is_bool(Value v) { return v == VAL_TRUE || v == VAL_FALSE; }  // notneedpin
+inline bool v_is_none(Value v) { return v == VAL_NONE; }
+inline bool v_is_bool(Value v) { return v == VAL_TRUE || v == VAL_FALSE; }
 // 原始真值（不含容器 __len__/__bool__，实例由 VM 层补全）
-inline bool v_truthy_raw(Value v) {  // notneedpin
+inline bool v_truthy_raw(Value v) {
   if (v == VAL_TRUE) return true;
   if (v == VAL_NONE || v == VAL_FALSE) return false;
   if (v_is_int(v)) return v_int(v) != 0;
@@ -106,31 +106,31 @@ enum Op : uint8_t {
   OP_COUNT
 };
 
-inline uint8_t  i_op(Instruction i)   { return i & 0x7F; }  // notneedpin
-inline uint8_t  i_a(Instruction i)    { return (i >> 7) & 0xFF; }  // notneedpin
-inline uint8_t  i_k(Instruction i)    { return (i >> 15) & 1; }  // notneedpin
-inline uint8_t  i_c(Instruction i)    { return (i >> 16) & 0xFF; }  // notneedpin
-inline uint8_t  i_b(Instruction i)    { return (i >> 24) & 0xFF; }  // notneedpin
-inline uint32_t i_bx(Instruction i)   { return (i >> 15) & 0x1FFFF; }  // notneedpin
-inline int32_t  i_sbx(Instruction i)  { return (int32_t)i_bx(i) - 0xFFFF; }  // notneedpin
-inline int32_t  i_sj(Instruction i)   { return ((int32_t)i) >> 7; }  // notneedpin
+inline uint8_t  i_op(Instruction i)   { return i & 0x7F; }
+inline uint8_t  i_a(Instruction i)    { return (i >> 7) & 0xFF; }
+inline uint8_t  i_k(Instruction i)    { return (i >> 15) & 1; }
+inline uint8_t  i_c(Instruction i)    { return (i >> 16) & 0xFF; }
+inline uint8_t  i_b(Instruction i)    { return (i >> 24) & 0xFF; }
+inline uint32_t i_bx(Instruction i)   { return (i >> 15) & 0x1FFFF; }
+inline int32_t  i_sbx(Instruction i)  { return (int32_t)i_bx(i) - 0xFFFF; }
+inline int32_t  i_sj(Instruction i)   { return ((int32_t)i) >> 7; }
 constexpr int   SBX_BIAS = 0xFFFF;
 
-constexpr Instruction mk_iABC(Op op, int a, int b, int c) {  // notneedpin
+constexpr Instruction mk_iABC(Op op, int a, int b, int c) {
   return (Instruction)op | ((a & 0xFF) << 7) | ((c & 0xFF) << 16) | ((b & 0xFF) << 24);
 }
-constexpr Instruction mk_iABCk(Op op, int a, int b, int c, int k = 1) {  // notneedpin
+constexpr Instruction mk_iABCk(Op op, int a, int b, int c, int k = 1) {
   return mk_iABC(op, a, b, c) | ((Instruction)(k & 1) << 15);  // k 位（bit15）：
   // iABC 专用空闲位（iABx/iAsBx 的 Bx 含 bit15——两类指令编码域不交叉）。
   // v0.12 #2：算术指令 k=1 = 原位增强赋值语义（__iXxx__ 协议 + 内建容器原位）
 }
-constexpr Instruction mk_iABx(Op op, int a, uint32_t bx) {  // notneedpin
+constexpr Instruction mk_iABx(Op op, int a, uint32_t bx) {
   return (Instruction)op | ((a & 0xFF) << 7) | ((bx & 0x1FFFF) << 15);  // Bx 与 A 不重叠（bit15 起）
 }
-constexpr Instruction mk_iAsBx(Op op, int a, int32_t sbx) {  // notneedpin
+constexpr Instruction mk_iAsBx(Op op, int a, int32_t sbx) {
   return mk_iABx(op, a, (uint32_t)(sbx + SBX_BIAS));
 }
-constexpr Instruction mk_iJ(Op op, int32_t off) {  // notneedpin
+constexpr Instruction mk_iJ(Op op, int32_t off) {
   return (Instruction)op | (((Instruction)off << 7) & 0xFFFFFF80u);
 }
 const char* op_name(Op op);
@@ -407,7 +407,7 @@ enum : uint8_t {
 // 才置位；minor 的第一轮循环消费时清位；major 的整程清扫给每个幸存对象清位（major 收尾会
 // 把两个缓冲整体丢弃，条目对象届时可能已释放，不能回去挨个清）。见 docs/内存管理.md §3.6
 constexpr uint16_t GC_REM_T1 = (uint16_t)1 << 8;
-inline bool gc_is_old(GCObject* o) { return (o->marked & GC_AGE_MASK) >= AGE_OLD; }  // notneedpin
+inline bool gc_is_old(GCObject* o) { return (o->marked & GC_AGE_MASK) >= AGE_OLD; }
 
 // 增量 major 状态机（v0.10；D7 单线程——安全点交错步进，非并发）：
 // PAUSE 空闲 →（触发）PROPAGATE 分片掏灰栈 → ATOMIC 重扫根+清灰（短 STW）
@@ -497,7 +497,7 @@ struct StrBuf {
   // 只置 failed、put/putc1 丢弃写入——绝不 pyl_error。仅 vm.tb 置位：异常展开期构建
   // Traceback 文本不得再抛（硬 OOM 下再失败=再 longjmp 回同一落地→同帧重来死循环）
   uint8_t nofail, failed;
-  void init() { p = nullptr; len = cap = 0; next_active = nullptr; owner = nullptr;  // notneedpin
+  void init() { p = nullptr; len = cap = 0; next_active = nullptr; owner = nullptr;
                 nofail = failed = 0; }
   void need(VM& vm, uint32_t n);
   void put(VM& vm, const char* s, uint32_t n);
@@ -637,7 +637,7 @@ struct VM {
 VM*   vm_create(void* (*alloc_fn)(void*, void*, size_t, size_t) = nullptr, void* alloc_ud = nullptr);
 void  vm_destroy(VM* vm);
 // NotImplemented 判定（2026-11-26）：dunder 返回值是否为 NotImplemented 单例（prelude 未跑恒假）
-inline bool v_is_notimpl(VM& vm, Value v) { return v_is_ptr(vm.not_impl) && v == vm.not_impl; }  // notneedpin
+inline bool v_is_notimpl(VM& vm, Value v) { return v_is_ptr(vm.not_impl) && v == vm.not_impl; }
 void  vm_bootstrap(VM& vm);                    // 方法表 + 标准库 + prelude（runtime.cpp）
 void* gc_alloc(VM& vm, TypeTag tt, size_t size);        // 创建即入保活表（内存管理 §5.7）
 void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size);    // 不入表：产物立即写回栈 / 容器，其间没有 GC 点
@@ -674,7 +674,7 @@ int   gc_registry_missing(char* buf, int cap); // 未注册 tag 数（0=完整�
 Str*  pyl_str_new(VM& vm, const char* p, uint32_t n, bool intern = false);
 Str*  pyl_str_raw(VM& vm, const char* p, uint32_t n);  // 运行期临时串：不驻留
 void  strtab_remove(VM& vm, Str* s);          // GC sweep 时摘除驻留串
-inline Str* pyl_str_c(VM& vm, const char* s) { return pyl_str_new(vm, s, (uint32_t)strlen(s), true); }  // notneedpin
+inline Str* pyl_str_c(VM& vm, const char* s) { return pyl_str_new(vm, s, (uint32_t)strlen(s), true); }
 Str*  pyl_str_fmt(VM& vm, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
 // 码点计数 / 码点下标→字节偏移（2026-11-24 u32str 轮 Part A：str 填充/strip/格式化由
 // 字节单位改码点单位的公共底座；string.cpp）。cplen 带 ASCII 快路径（无高位字节=
@@ -685,7 +685,7 @@ uint32_t pyl_str_cp_to_byte(Str* s, uint32_t cps);
 // UTF-32 码点串：与 str 文本等价（同文本 == / hash 一致），str(u)·u32str(s) 互转；
 // 任一侧为 u32str 的 + 提升为 u32str。所有构造产物为定长 GC 分配（零裸 malloc）；
 // fresh 产物跨后续分配点须挂根（pyl.h 构造窗纪律——调用方责任）
-inline bool v_is_u32str(Value v) { return v_is_ptr(v) && v_ptr(v)->tt == T_U32STR; }  // notneedpin
+inline bool v_is_u32str(Value v) { return v_is_ptr(v) && v_ptr(v)->tt == T_U32STR; }
 U32Str* pyl_new_u32str(VM& vm, const uint32_t* cps, uint32_t n);       // 码点数组 → u32str（n=0 时 cps 可空）
 // 两段式构造（方法体"先定长分配后填充"用；两步之间不得有分配/重入点——分配即无根对象，
 // len/hash 先清零：半建窗内任何读取见空串）。总量门：n > 2^28 → OverflowError
@@ -718,12 +718,12 @@ int64_t arg_maxsplit(VM& vm, uint32_t args_base, int nargs, int which);
 // encode/decode 公共取参：encoding/errors 位置 + kw 双通道（methods.cpp；str/u32str/bytes 共用）
 void    codec_args(VM& vm, uint32_t args_base, int nargs, Dict* kw,
                    Str* self_name, Str** enc, Str** errs);
-inline uint32_t str_hash(const char* p, uint32_t n) {  // notneedpin
+inline uint32_t str_hash(const char* p, uint32_t n) {
   uint64_t h = 1469598103934665603ull;
   for (uint32_t i = 0; i < n; i++) { h ^= (uint8_t)p[i]; h *= 1099511628211ull; }
   return (uint32_t)(h ^ (h >> 32));
 }
-inline bool str_eq(Str* a, Str* b) {  // notneedpin
+inline bool str_eq(Str* a, Str* b) {
   if (a == b) return true;
   if (a->len != b->len) return false;
   return memcmp(a->data, b->data, a->len) == 0;
@@ -737,7 +737,7 @@ bool    v_as_double_chk(VM& vm, Value v, double* out);  // 受检版：非数值
 bool  v_is_int_kind(VM& vm, Value v);          // int48/bool/Int64
 
 // ---------------- 任意精度整数（core/bigint.cpp，v0.5）----------------
-inline bool v_is_bigint(Value v) {  // notneedpin
+inline bool v_is_bigint(Value v) {
   return v_is_ptr(v) && ((BigInt*)v_ptr(v))->h.tt == T_BIGINT;
 }
 BigInt* bi_of_value(VM& vm, Value v);          // int48/Int64/BigInt → BigInt（借用指针）
@@ -760,10 +760,10 @@ Str*    bi_to_base_str(VM& vm, BigInt* b, int base);  // hex(16)/oct(8)/bin(2) �
 // ---------------- decimal（core/decimal.cpp，v0.15，libmpdec 2.5.1 底座）----------------
 // 一切触 mpd_t 的路径在本 TU；异常类由脚本 decimal.pyl 注册（dec_register_exc），
 // 未注册时 native raise 回落内建异常。语义对齐 CPython 3.12（_decimal 同为 libmpdec 2.5.1）
-inline bool v_is_decimal(Value v) {  // notneedpin
+inline bool v_is_decimal(Value v) {
   return v_is_ptr(v) && ((Decimal*)v_ptr(v))->h.tt == T_DECIMAL;
 }
-inline bool v_is_decctx(Value v) {  // notneedpin
+inline bool v_is_decctx(Value v) {
   return v_is_ptr(v) && ((DecCtx*)v_ptr(v))->h.tt == T_DECCTX;
 }
 void   dec_free_mpd(void* p);                 // GC sweep 调（mpd_del；禁碰 VM）
@@ -879,16 +879,14 @@ const char* pyl_native_doc(const char* owner, const char* name);
 ByteArray* pyl_new_bytearray(VM& vm, const void* p, uint32_t n);
 void    bytearray_reserve(VM& vm, ByteArray* b, uint32_t need);
 void    bytearray_push(VM& vm, ByteArray* b, uint8_t c);
-// notneedpin
 inline bool v_is_byteslike(Value v) {  // bytes | bytearray（承载层等价）
   return v_is_ptr(v) && (v_ptr(v)->tt == T_BYTES || v_ptr(v)->tt == T_BYTEARRAY);
 }
-// notneedpin
 inline const uint8_t* v_bl_data(Value v) {  // 内容访问（两型统一）
   return v_ptr(v)->tt == T_BYTES ? (const uint8_t*)((Bytes*)v_ptr(v))->data
                                  : ((ByteArray*)v_ptr(v))->data;
 }
-inline uint32_t v_bl_len(Value v) {  // notneedpin
+inline uint32_t v_bl_len(Value v) {
   return v_ptr(v)->tt == T_BYTES ? ((Bytes*)v_ptr(v))->len
                                  : ((ByteArray*)v_ptr(v))->size;
 }
@@ -994,7 +992,7 @@ void     pyl_gc_pause_leave(VM& vm, uint32_t idx);
 void     pyl_gc_pause_land(VM& vm, uint32_t depth);
 // 落点所在帧的出口断言（APICHECK 档）：本层之下不该还有没出栈的守卫——有，就是某个 setjmp
 // 落点漏了 pyl_gc_pause_land，那个 VM 的自动回收会被永久停用
-inline void pyl_gc_pause_exit_check(VM& vm, uint32_t depth0, const char* where) {  // notneedpin
+inline void pyl_gc_pause_exit_check(VM& vm, uint32_t depth0, const char* where) {
 #ifdef PYLUA_APICHECK
   if (vm.pause_n != depth0) {
     fprintf(stderr, "[apicheck] %s: 禁 GC 守卫登记残留（%u 项，进入时 %u）——某个 setjmp 落点漏了 "
@@ -1205,7 +1203,7 @@ void* pyl_realloc_checked(VM& vm, void* p, size_t oldsz, size_t newsz);  // 检�
 // 栈顶收缩：[new_top, old_top) 槽清 VAL_NONE。
 // 栈收缩=槽死亡契约：不清则帧间残留死值在后续深调用把 top 推回时落入根扫描区，
 // mark 已回收对象 → UAF 写（stress 必现、常规阈值下偶发——v0.9 T_LIST 悬挂真因）。
-inline void stack_shrink_top(Coroutine* co, uint32_t new_top) {  // notneedpin
+inline void stack_shrink_top(Coroutine* co, uint32_t new_top) {
   uint32_t old = co->stack_top;
 #ifdef PYLUA_APICHECK
   if (new_top > co->stacksize) {  // 栈协议 APICHECK（Lua -DLUA_USE_APICHECK 同型）
@@ -1226,7 +1224,7 @@ inline void stack_shrink_top(Coroutine* co, uint32_t new_top) {  // notneedpin
 // 先写后抬——[old_top, cleared_from) 是实参不得清）；[max(old_top, cleared_from),
 // new_top) 统一清 VAL_NONE 后抬升。一切抬升点必须经此入口：旧分散 bump 曾把
 // 未写槽圈进活窗 → 根扫描标记旧帧残留 → 滞后 UAF（栈协议洞族，16:500 真身）
-inline void stack_raise_top(Coroutine* co, uint32_t new_top, uint32_t cleared_from) {  // notneedpin
+inline void stack_raise_top(Coroutine* co, uint32_t new_top, uint32_t cleared_from) {
   if (new_top <= co->stack_top) return;
 #ifdef PYLUA_APICHECK
   if (new_top > co->stacksize || cleared_from > new_top || co->dead_wm < co->stack_top) {
@@ -1240,7 +1238,7 @@ inline void stack_raise_top(Coroutine* co, uint32_t new_top, uint32_t cleared_fr
   co->stack_top = new_top;
   co->dead_wm = new_top;  // [old_top, cleared_from) 为调用方实参区（已写=可能脏）
 }
-inline uint32_t gc_pin(VM& vm, Value v) {  // notneedpin
+inline uint32_t gc_pin(VM& vm, Value v) {
   Coroutine* co = vm.co;
   // 快路径（2026-11-23 A/B 实测）：容量足时免跨 TU 调 stack_ensure——
   // 钩子咽喉点（cmp/eq/bool 族）每调用双 pin，函数调用开销在排序负载可测
@@ -1250,7 +1248,7 @@ inline uint32_t gc_pin(VM& vm, Value v) {  // notneedpin
   co->dead_wm = co->stack_top;  // pin 槽已写=可能脏（清水位记账）
   return slot;
 }
-inline void gc_unpin(VM& vm, uint32_t slot) {  // notneedpin
+inline void gc_unpin(VM& vm, uint32_t slot) {
   Coroutine* co = vm.co;
 #ifdef PYLUA_APICHECK
   if (slot >= co->stack_top || slot >= co->stacksize) {  // 陈旧 / 越界句柄：错 unpin 致命
@@ -1287,10 +1285,9 @@ inline void gc_unpin(VM& vm, uint32_t slot) {  // notneedpin
 struct PinGuard {
   VM& vm; uint32_t slot;
   PinGuard(VM& vm_, Value v) : vm(vm_), slot(gc_pin(vm_, v)) {}
-  ~PinGuard() { gc_unpin(vm, slot); }  // notneedpin
+  ~PinGuard() { gc_unpin(vm, slot); }
   PinGuard(const PinGuard&) = delete;
   PinGuard& operator=(const PinGuard&) = delete;
-  // notneedpin
   void rebind(Value v) { vm.co->stack[slot] = v; }  // 换值不换槽（元素刷新形态）
 };
 // fresh 容器/对象临时根：T 为 GCObject 派生类型指针（List*/Dict*/Set*/…）
@@ -1298,12 +1295,11 @@ template <typename T>
 struct Rooted {
   VM& vm; T obj; uint32_t slot;
   Rooted(VM& vm_, T o) : vm(vm_), obj(o), slot(gc_pin(vm_, v_ptrv(o))) {}
-  ~Rooted() { gc_unpin(vm, slot); }  // notneedpin
+  ~Rooted() { gc_unpin(vm, slot); }
   Rooted(const Rooted&) = delete;
   Rooted& operator=(const Rooted&) = delete;
-  operator T() const { return obj; }  // notneedpin
+  operator T() const { return obj; }
   T operator->() const { return obj; }
-  // notneedpin
   void rebind(T o2) { obj = o2; vm.co->stack[slot] = v_ptrv(o2); }  // 换持（旧值交 GC）
 };
 // 迭代器+当前元素双根（元素 pin 咽喉点化后保留为纵深防御）：next() 命中即
@@ -1313,7 +1309,7 @@ struct IterGuard {
   IterGuard(VM& vm_, Value src)
       : vm(vm_), it(pyl_getiter(vm_, src)),
         pit(gc_pin(vm_, it)), pelem(gc_pin(vm_, VAL_NONE)) {}
-  ~IterGuard() { gc_unpin(vm, pelem); gc_unpin(vm, pit); }  // notneedpin
+  ~IterGuard() { gc_unpin(vm, pelem); gc_unpin(vm, pit); }
   IterGuard(const IterGuard&) = delete;
   IterGuard& operator=(const IterGuard&) = delete;
   bool next(Value* out) {
@@ -1321,22 +1317,22 @@ struct IterGuard {
     vm.co->stack[pelem] = *out;
     return true;
   }
-  void rebind(Value v) { vm.co->stack[pelem] = v; }  // notneedpin
+  void rebind(Value v) { vm.co->stack[pelem] = v; }
 };
 // StrBuf 登记守卫：根治"多路径出口漏摘登记"（死栈帧滞留活动链 → 后续
 // cleanup 对其 free_buf = SEGV）。早退/bytes 分支 return 前无需手工摘除。
 struct SbGuard {
   VM& vm; StrBuf* sb;
   SbGuard(VM& vm_, StrBuf& s) : vm(vm_), sb(&s) { pyl_sb_register(vm_, sb); }
-  ~SbGuard() { pyl_sb_unregister(vm, sb); }  // notneedpin
+  ~SbGuard() { pyl_sb_unregister(vm, sb); }
   SbGuard(const SbGuard&) = delete;
   SbGuard& operator=(const SbGuard&) = delete;
 };
 // pin 帧水位（零新机制——pin 即栈槽，水位即 stack_top）：批量 pin 一次性
 // 回收，LIFO 配对；gc_pin_frame 之后的一切 pin（含不留句柄式/守卫）由
 // unpin_frame 清 [frame, top) 统一回收。异常路径残留同自愈契约。
-inline uint32_t gc_pin_frame(VM& vm) { return vm.co->stack_top; }  // notneedpin
-inline void gc_unpin_frame(VM& vm, uint32_t frame) { stack_shrink_top(vm.co, frame); }  // notneedpin
+inline uint32_t gc_pin_frame(VM& vm) { return vm.co->stack_top; }
+inline void gc_unpin_frame(VM& vm, uint32_t frame) { stack_shrink_top(vm.co, frame); }
 
 // ============ 作用域根（2026-11-25 去句柄化轮）============
 // 两句话模型：①传出去的不归你管（见上"传不钉"）；②要留的放进作用域。RootScope 构造
@@ -1353,7 +1349,7 @@ struct RootScope {
   struct Slot { uint32_t idx; };
   VM& vm; Coroutine* co; uint32_t wm;
   explicit RootScope(VM& vm_) : vm(vm_), co(vm_.co), wm(co->stack_top) {}
-  ~RootScope() {  // notneedpin
+  ~RootScope() {
 #ifdef PYLUA_APICHECK
     if (vm.co != co || co->stack_top < wm) {  // 协程被切换 / 水位被压到作用域入口之下
       fprintf(stderr, "[apicheck] RootScope 析构: vm.co 变更或水位倒挂 (top %u < wm %u)\n",
@@ -1367,11 +1363,10 @@ struct RootScope {
   RootScope& operator=(const RootScope&) = delete;
   // 两个入口的分工：keep＝钉住不再变，返回原值（可内联取指针）；slot＝开一个会换值的槽，
   // 返回槽句柄（配 set/get）
-  Value keep(Value v) { gc_pin(vm, v); return v; }  // notneedpin
+  Value keep(Value v) { gc_pin(vm, v); return v; }
   Slot slot(Value v) { return Slot{gc_pin(vm, v)}; }      // 可变槽（累加器 / 当前元素）
-  // notneedpin
   void set(Slot s, Value v) { co->stack[s.idx] = v; }     // 换值不换槽
-  Value get(Slot s) const { return co->stack[s.idx]; }  // notneedpin
+  Value get(Slot s) const { return co->stack[s.idx]; }
 };
 
 // ============ 保活表释放点（2026-11-25）============
@@ -1405,8 +1400,8 @@ struct RootScope {
 //      一次、循环内反复放。APICHECK 档断言水位不越过当前调度循环层。
 // 异常路径同守卫契约：longjmp 跳过析构 = 少放一次，外层循环下一个安全点会截断，良性。
 // 详见 docs/内存管理.md §5.7。
-inline uint32_t gc_keep_mark(VM& vm) { return vm.keep_n; }  // notneedpin
-inline void gc_keep_release(VM& vm, uint32_t km) {  // notneedpin
+inline uint32_t gc_keep_mark(VM& vm) { return vm.keep_n; }
+inline void gc_keep_release(VM& vm, uint32_t km) {
 #ifdef PYLUA_APICHECK
   if (km < vm.keep_mark) {  // 越过外层：会放掉别的调用上下文的根
     fprintf(stderr, "[apicheck] gc_keep_release: 水位 %u 越过当前层水位 %u\n", km, vm.keep_mark);
@@ -1415,7 +1410,7 @@ inline void gc_keep_release(VM& vm, uint32_t km) {  // notneedpin
 #endif
   if (vm.keep_n > km) vm.keep_n = km;
 }
-inline void keep_trim(VM& vm) {  // notneedpin
+inline void keep_trim(VM& vm) {
   if (vm.keep_n != vm.keep_mark) vm.keep_n = vm.keep_mark;
 }
 // 指令尾安全点：调度循环 15 处指令体尾部专用（NEWLIST / NEWTUPLE / NEWDICT / NEWSET /
@@ -1438,13 +1433,13 @@ inline void gc_check_tail(VM& vm) {
 // 每个指令体要么有截断，要么在"不重入也不分配"的例外清单里）。
 // 纯宿主层清表（gc_full / gc_minor / gc_check 入口调用，判据见 VM::keep 注释）：没有调度
 // 循环、也没有 native 调用在跑时，表里只可能是宿主层自己建的对象——宿主层不享受保活
-inline void gc_keep_host_flush(VM& vm) {  // notneedpin
+inline void gc_keep_host_flush(VM& vm) {
   if (vm.exec_depth == 0 && vm.host_calls == 0) vm.keep_n = 0;
 }
 struct KeepRelease {
   VM& vm; uint32_t km;
   explicit KeepRelease(VM& vm_) : vm(vm_), km(gc_keep_mark(vm_)) {}
-  ~KeepRelease() { gc_keep_release(vm, km); }  // notneedpin
+  ~KeepRelease() { gc_keep_release(vm, km); }
   KeepRelease(const KeepRelease&) = delete;
   KeepRelease& operator=(const KeepRelease&) = delete;
 };
@@ -1476,7 +1471,7 @@ struct KeepRelease {
 struct GcPause {
   VM& vm; uint32_t idx;
   explicit GcPause(VM& vm_) : vm(vm_), idx(pyl_gc_pause_enter(vm_)) {}
-  ~GcPause() { pyl_gc_pause_leave(vm, idx); }  // notneedpin
+  ~GcPause() { pyl_gc_pause_leave(vm, idx); }
   GcPause(const GcPause&) = delete;
   GcPause& operator=(const GcPause&) = delete;
 };

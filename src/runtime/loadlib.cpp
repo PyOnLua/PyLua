@@ -32,7 +32,7 @@ struct ExtFn {
   void* user;
 };
 
-inline VM& as_vm(pyl_vm* v) { return *(VM*)(void*)v; }  // notneedpin
+inline VM& as_vm(pyl_vm* v) { return *(VM*)(void*)v; }
 
 // ---- trampoline：T_NATIVE.fn 壳 → 插件 pyl_cfun_t ----
 Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
@@ -109,7 +109,7 @@ static Value t_setitem(VM& vm, uint32_t ab, int, Dict*) {
   return VAL_NONE;
 }
 
-static Native* make_thunk(VM& vm, NativeFn fn) {  // notneedpin
+static Native* make_thunk(VM& vm, NativeFn fn) {
   // B 级（2026-11-23）：构造窗挂根 + 先清字段（prot_call 注释已知情，thunk 自身补齐）
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
   n->name = nullptr;
@@ -137,13 +137,13 @@ static pyl_value prot_call(VM& vm, NativeFn thunk, const Value* a, int n, int* r
 // ================= pyl_ApiV1 实现 =================
 
 // —— 实参（仅在本函数/入口调用内有效；实参区在协程栈上有根）——
-static pyl_value x_arg(pyl_vm* v, int i) {  // notneedpin
+static pyl_value x_arg(pyl_vm* v, int i) {
   VM& vm = as_vm(v);
   if (i < 0 || (uint32_t)i >= (uint32_t)vm.ext_nargs) return PYL_UNDEF;
   return vm.co->stack[vm.ext_args_base + (uint32_t)i];
 }
-static int x_nargs(pyl_vm* v) { return as_vm(v).ext_nargs; }  // notneedpin
-static pyl_value x_kwarg(pyl_vm* v, const char* name) {  // notneedpin
+static int x_nargs(pyl_vm* v) { return as_vm(v).ext_nargs; }
+static pyl_value x_kwarg(pyl_vm* v, const char* name) {
   VM& vm = as_vm(v);
   if (!vm.ext_kw || !name) return PYL_UNDEF;
   Value out;
@@ -152,7 +152,7 @@ static pyl_value x_kwarg(pyl_vm* v, const char* name) {  // notneedpin
 }
 
 // —— 类型与判定 ——
-static int x_typeof(pyl_vm*, pyl_value val) {  // notneedpin
+static int x_typeof(pyl_vm*, pyl_value val) {
   Value x = val;
   if (x == VAL_NONE) return PYL_T_NONE;
   if (v_is_bool(x)) return PYL_T_BOOL;
@@ -192,14 +192,12 @@ static int x_truth(pyl_vm* v, pyl_value val, int* err) {
 }
 
 // —— 构造 ——
-static pyl_value x_new_int(pyl_vm* v, int64_t i) { return pyl_int(as_vm(v), i); }  // notneedpin
-// notneedpin
+static pyl_value x_new_int(pyl_vm* v, int64_t i) { return pyl_int(as_vm(v), i); }
 static pyl_value x_new_int_u64(pyl_vm* v, uint64_t u) {  // v2：u64 全正域（超域升 bigint）
   VM& vm = as_vm(v);
   if (u <= (uint64_t)INT64_MAX) return pyl_int(vm, (int64_t)u);
   return bi_canonical(vm, bi_from_u64(vm, u));
 }
-// notneedpin
 static uint64_t x_as_int_u64(pyl_vm* v, pyl_value val, int* ok) {  // v2：u64 正域读回
   Value x = val;
   if (ok) *ok = 1;
@@ -222,23 +220,22 @@ static uint64_t x_as_int_u64(pyl_vm* v, pyl_value val, int* ok) {  // v2：u64 �
   if (ok) *ok = 0;
   return 0;
 }
-// notneedpin
 static pyl_value x_new_float(double d) { return v_dblv(d); }  // 无分配（NaN 归一化）
-static pyl_value x_new_str(pyl_vm* v, const char* s, size_t n) {  // notneedpin
+static pyl_value x_new_str(pyl_vm* v, const char* s, size_t n) {
   VM& vm = as_vm(v);
   if (!s) { s = ""; n = 0; }
   if (n > 0xFFFFFFFFull) pyl_error(vm, EXC_VALUE, "new_str: too long");
   return v_ptrv(pyl_str_new(vm, s, (uint32_t)n, false));
 }
-static pyl_value x_new_bytes(pyl_vm* v, const void* p, size_t n) {  // notneedpin
+static pyl_value x_new_bytes(pyl_vm* v, const void* p, size_t n) {
   VM& vm = as_vm(v);
   if (!p) { p = ""; n = 0; }
   if (n > 0xFFFFFFFFull) pyl_error(vm, EXC_VALUE, "new_bytes: too long");
   return v_ptrv(pyl_new_bytes(vm, p, (uint32_t)n));
 }
-static pyl_value x_new_list(pyl_vm* v) { return v_ptrv(pyl_new_list(as_vm(v))); }  // notneedpin
-static pyl_value x_new_dict(pyl_vm* v) { return v_ptrv(pyl_new_dict(as_vm(v))); }  // notneedpin
-static pyl_value x_new_module(pyl_vm* v, const char* name) {  // notneedpin
+static pyl_value x_new_list(pyl_vm* v) { return v_ptrv(pyl_new_list(as_vm(v))); }
+static pyl_value x_new_dict(pyl_vm* v) { return v_ptrv(pyl_new_dict(as_vm(v))); }
+static pyl_value x_new_module(pyl_vm* v, const char* name) {
   VM& vm = as_vm(v);
   // 先清字段（gc_alloc 不清零）；到返回之间只有分配——不是 GC 点，无需挂根
   //（2026-11-25 起；插件 API 面，宿主随时可调）
@@ -253,7 +250,7 @@ static pyl_value x_new_module(pyl_vm* v, const char* name) {  // notneedpin
 static pyl_value x_new_function(pyl_vm* v, pyl_cfun_t fn, void* user) {
   return v_ptrv(make_ext_native(as_vm(v), (void*)fn, user, nullptr));
 }
-static pyl_value x_new_object(pyl_vm* v, const pyl_obj_hooks* hooks, void* self) {  // notneedpin
+static pyl_value x_new_object(pyl_vm* v, const pyl_obj_hooks* hooks, void* self) {
   VM& vm = as_vm(v);
   if (!hooks || hooks->struct_size < sizeof(pyl_obj_hooks))
     pyl_error(vm, EXC_VALUE, "new_object: bad hooks table");
@@ -264,7 +261,7 @@ static pyl_value x_new_object(pyl_vm* v, const pyl_obj_hooks* hooks, void* self)
 }
 
 // —— 写侧（类型违约直接抛错——Lua arg error 语义；参数自动 pin 规则 a）——
-static int x_list_push(pyl_vm* v, pyl_value l, pyl_value val) {  // notneedpin
+static int x_list_push(pyl_vm* v, pyl_value l, pyl_value val) {
   VM& vm = as_vm(v);
   if (!(v_is_ptr(l) && v_ptr(l)->tt == T_LIST))
     pyl_error(vm, EXC_TYPE, "list_push: not a list");
@@ -283,7 +280,7 @@ static int x_dict_set(pyl_vm* v, pyl_value d, pyl_value k, pyl_value val) {
   dict_set(vm, (Dict*)v_ptr(d), k, val);
   return 0;
 }
-static int x_module_set(pyl_vm* v, pyl_value m, const char* name, pyl_value val) {  // notneedpin
+static int x_module_set(pyl_vm* v, pyl_value m, const char* name, pyl_value val) {
   VM& vm = as_vm(v);
   if (!(v_is_ptr(m) && v_ptr(m)->tt == T_MODULE))
     pyl_error(vm, EXC_TYPE, "module_set: not a module");
@@ -314,20 +311,20 @@ static int x_setitem(pyl_vm* v, pyl_value obj, pyl_value key, pyl_value val,
 }
 
 // —— 读侧（指针有效期至下次 api 调用）——
-static const char* x_str_data(pyl_vm*, pyl_value val, size_t* n) {  // notneedpin
+static const char* x_str_data(pyl_vm*, pyl_value val, size_t* n) {
   if (n) *n = 0;
   if (!(v_is_ptr(val) && v_ptr(val)->tt == T_STR)) return nullptr;
   Str* s = (Str*)v_ptr(val);
   if (n) *n = s->len;  // 字节数口径（len() 是字符数口径——头注双口径警告）
   return s->data;      // 恒 NUL 结尾（string.cpp 分配契约）
 }
-static const void* x_bytes_data(pyl_vm*, pyl_value val, size_t* n) {  // notneedpin
+static const void* x_bytes_data(pyl_vm*, pyl_value val, size_t* n) {
   if (n) *n = 0;
   if (!v_is_byteslike(val)) return nullptr;
   if (n) *n = v_bl_len(val);
   return v_bl_data(val);
 }
-static int64_t x_as_int(pyl_vm* v, pyl_value val, int* ok) {  // notneedpin
+static int64_t x_as_int(pyl_vm* v, pyl_value val, int* ok) {
   int64_t out = 0;
   if (v_as_int64(as_vm(v), val, &out)) {  // int48/bool/Int64；BigInt 恒 false
     if (ok) *ok = 1;
@@ -336,7 +333,7 @@ static int64_t x_as_int(pyl_vm* v, pyl_value val, int* ok) {  // notneedpin
   if (ok) *ok = 0;
   return 0;
 }
-static double x_as_float(pyl_vm*, pyl_value val, int* ok) {  // notneedpin
+static double x_as_float(pyl_vm*, pyl_value val, int* ok) {
   if (ok) *ok = 1;
   Value x = val;
   if (v_is_double(x)) return v_dbl(x);
@@ -399,7 +396,7 @@ static pyl_value x_pcall(pyl_vm* v, pyl_value fn, const pyl_value* args, int n,
   if (err) *err = rc;
   return out;
 }
-static void x_raise(pyl_vm* v, const char* fmt, ...) {  // notneedpin
+static void x_raise(pyl_vm* v, const char* fmt, ...) {
   VM& vm = as_vm(v);
   char buf[512];
   va_list ap;
@@ -408,15 +405,15 @@ static void x_raise(pyl_vm* v, const char* fmt, ...) {  // notneedpin
   va_end(ap);
   pyl_error(vm, EXC_RUNTIME, "%s", buf);  // noreturn（longjmp——调用点须可放弃）
 }
-static void x_raise_value(pyl_vm* v, pyl_value exc) {  // notneedpin
+static void x_raise_value(pyl_vm* v, pyl_value exc) {
   pyl_throw(as_vm(v), exc);  // v2：抛既有异常对象（noreturn——同 x_raise 调用点纪律）
 }
 
 // —— 生命周期 ——
-static int x_pin(pyl_vm* v, pyl_value val) {  // notneedpin
+static int x_pin(pyl_vm* v, pyl_value val) {
   return (int)gc_pin(as_vm(v), val);
 }
-static void x_unpin(pyl_vm* v, int handle) {  // notneedpin
+static void x_unpin(pyl_vm* v, int handle) {
   if (handle < 0) return;
   gc_unpin(as_vm(v), (uint32_t)handle);
 }
@@ -478,7 +475,7 @@ Value pyl_ext_wrap_entry(VM& vm, void* fn, void* user, const char* name) {
 
 // v0.12：new_module 的注册版兄弟（pyl.h 既有声明落地——创建并注册进 vm.modules，
 // 宿主/native 层建模块的统一入口；x_new_module 为"只建不注册"变体）
-Value native_register_module(VM& vm, const char* modname) {  // notneedpin
+Value native_register_module(VM& vm, const char* modname) {
   // B 级（2026-11-23）：构造窗挂根 + 先清字段（宿主建模块统一入口）
   Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
   m->name = nullptr;
@@ -490,7 +487,7 @@ Value native_register_module(VM& vm, const char* modname) {  // notneedpin
   return v_ptrv(m);
 }
 
-void rt_register_loadlib(VM& vm) {  // notneedpin
+void rt_register_loadlib(VM& vm) {
   // B 级（2026-11-23）：构造窗挂根 + 先清字段
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
   n->name = nullptr;
