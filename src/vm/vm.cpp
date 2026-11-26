@@ -2397,15 +2397,20 @@ enter_loop:;
         pyl_setattr(vm, obj, name, val);  // 慢路径（property setter / 新键插入）
         keep_trim(vm);  // 指令边界：截断保活表
         if (in->attrs && in->attrs->esize <= 0xFFFF) {
-          int32_t ei = dict_find_index_str(vm, in->attrs, name);
-          if (ei >= 0) {
-            ic->key1 = (uintptr_t)in | ((uintptr_t)(uint32_t)ei << 48);
-            ic->key2 = (uintptr_t)name;
-            ic->ver1 = ver_type;
-            ic->ver2 = in->attrs->gen;
-            ic->val = VAL_NONE;
-            ic->kind = 4;
-            ic->valid = 1;
+          // 跳过类上定义了 property（T_WRAPPER）的属性：setter 写 self.__dict__[name] 时
+          // 不得回填直写 IC，否则下次赋值绕过 setter；ver1 在 pyl_setattr 之后重取防陈旧
+          Value ta = type_find_attr(vm, in->type, name);
+          if (!(v_is_ptr(ta) && v_ptr(ta)->tt == T_WRAPPER)) {
+            int32_t ei = dict_find_index_str(vm, in->attrs, name);
+            if (ei >= 0) {
+              ic->key1 = (uintptr_t)in | ((uintptr_t)(uint32_t)ei << 48);
+              ic->key2 = (uintptr_t)name;
+              ic->ver1 = type_mro_stamp(in->type);
+              ic->ver2 = in->attrs->gen;
+              ic->val = VAL_NONE;
+              ic->kind = 4;
+              ic->valid = 1;
+            }
           }
         }
         VM_BREAK();
