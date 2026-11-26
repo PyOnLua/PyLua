@@ -1111,7 +1111,12 @@ struct Parser {
     Node* n = nd(NK_ImportFrom);
     // v0.7 相对导入：from . / .. / .mod import ...（点数 = level；rest 可空）
     int level = 0;
-    while (at_op(P_DOT)) level++, advance();
+    // "..." 是单个省略号记号（P_DOT3）= 三个点；from ... import x 合法（2026-11-26，中低危清单：
+    // 此前不认这个记号，报编译期 "expected module name"——CPython 是运行期的 ImportError）
+    while (at_op(P_DOT) || at_op(P_DOT3)) {
+      level += at_op(P_DOT3) ? 3 : 1;
+      advance();
+    }
     n->op = level;  // 相对层级（0 = 绝对）
     std::string mod;
     if (at(TK_NAME)) {
