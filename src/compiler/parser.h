@@ -546,6 +546,19 @@ struct Parser {
           err = {p->line, "arguments cannot follow var-keyword argument"};
           return false;
         }
+        // 重名校验覆盖全部形参（含 *args / **kwargs；第二轮审核 Reg-12c）：
+        // 此前跳过 star/dstar，导致 def f(a, *a) / def f(a, **a) / def f(*a, **a) 被静默放行
+        for (size_t j = 0; j < i; j++) {
+          Node* q = fn->kids[j];
+          if (!q->str || !p->str || q->str->len != p->str->len ||
+              memcmp(q->str->data, p->str->data, p->str->len) != 0)
+            continue;
+          std::string msg = "duplicate argument '";
+          msg.append(p->str->data, p->str->len);
+          msg += "' in function definition";
+          err = {p->line, msg};
+          return false;
+        }
         if (p->star) {
           if (vararg || kwonly) {
             err = {p->line, "* argument may appear only once"};
@@ -561,17 +574,6 @@ struct Parser {
           }
           kwarg = true;
           continue;
-        }
-        for (size_t j = 0; j < i; j++) {
-          Node* q = fn->kids[j];
-          if (q->star || q->dstar || q->str->len != p->str->len ||
-              memcmp(q->str->data, p->str->data, p->str->len) != 0)
-            continue;
-          std::string msg = "duplicate argument '";
-          msg.append(p->str->data, p->str->len);
-          msg += "' in function definition";
-          err = {p->line, msg};
-          return false;
         }
         if (p->op == 1) {
           kwonly = true;  // 仅关键字形参：缺省可有可无，不受"缺省之后"约束
@@ -611,15 +613,20 @@ struct Parser {
     bool defaults_done = false;
     bool vararg_seen = false;      // 已见 *args 或裸 *：其后普通参数为仅关键字
     bool kwonly_mode = false;
+    uint32_t bare_star_line = 0;   // 非 0 表示见过裸 '*'（其后必须有至少一个命名仅关键字形参）
+    uint32_t kwonly_count = 0;
     while (!at_op(P_RP)) {
       if (at_op(P_STAR)) {
+        uint32_t sline = cur().line;
         advance();
         if (at_op(P_COMMA) || at_op(P_RP)) {  // 裸 '*'：仅关键字分隔符
-          if (vararg_seen || kwonly_mode) { err = {cur().line, "multiple '*' in parameters"}; return nullptr; }
+          if (vararg_seen || kwonly_mode) { err = {sline, "multiple '*' in parameters"}; return nullptr; }
           kwonly_mode = true;
+          bare_star_line = sline;
           if (at_op(P_COMMA)) { advance(); continue; }
           break;
         }
+        if (vararg_seen || kwonly_mode) { err = {sline, "* argument may appear only once"}; return nullptr; }
         if (!at(TK_NAME)) { err = {cur().line, "expected name after '*'"}; return nullptr; }
         Node* pa = nd(NK_ArgDef);
         pa->str = cur().str;
@@ -647,7 +654,7 @@ struct Parser {
       if (!at(TK_NAME)) { err = {cur().line, "expected parameter name"}; return nullptr; }
       Node* pa = nd(NK_ArgDef);
       pa->str = cur().str;
-      if (kwonly_mode) pa->op = 1;  // 仅关键字形参标记（codegen/绑定按此分流）
+      if (kwonly_mode) { pa->op = 1; kwonly_count++; }  // 仅关键字形参标记（codegen/绑定按此分流）
       advance();
       if (!cap_annot(pa->str)) return nullptr;  // a: int
       if (at_op(P_ASSIGN)) {
@@ -664,6 +671,10 @@ struct Parser {
       break;
     }
     if (!expect_op(P_RP, "')'")) return nullptr;
+    if (bare_star_line && kwonly_count == 0) {
+      err = {bare_star_line, "named arguments must follow bare *"};
+      return nullptr;
+    }
     if (!params_ok(n, n->kids.size())) return nullptr;
     if (at_op(P_ARROW)) {
       advance();
