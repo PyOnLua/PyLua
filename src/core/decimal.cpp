@@ -94,11 +94,12 @@ void dec_free_mpd(void* p) {  // notneedpin
 void dec_signal_check(VM& vm, DecCtx* c, uint32_t status) {
   status = dec_map_status(status);
   if (status & MPD_Malloc_error) pyl_error(vm, EXC_MEMORY, "decimal: out of memory");
+  PinGuard pc(vm, c ? v_ptrv(c) : VAL_NONE);  // dict_set/dict_get 可重入，保活非当前上下文 c
   for (int i = 0; i < 9; i++) {  // nokeep: 至多 9 轮（信号个数），不跑用户代码
     if (!(status & kSigBits[i])) continue;
     Value cls = dec_exc_cls(vm, i);
     if (cls == VAL_UNDEF) continue;  // 未注册（bootstrap 期/私有 __decimal 边界）
-    if (!c) c = dec_ctx_current(vm);
+    if (!c) { c = dec_ctx_current(vm); pc.rebind(v_ptrv(c)); }
     if (c->flags) {
       PinGuard p(vm, cls);  // dict_set 可重入 GC
       dict_set(vm, c->flags, cls, VAL_TRUE);
@@ -125,9 +126,11 @@ void dec_ctx_build_sets(VM& vm, DecCtx* c) {
   Dict* fl = pyl_new_dict(vm);
   Rooted<Dict*> rf(vm, fl);
   c->flags = fl;
+  gc_barrier(vm, (GCObject*)c, v_ptrv(fl));  // OLD DecCtx 收幼年 flags 字典
   Dict* tr = pyl_new_dict(vm);
   Rooted<Dict*> rt(vm, tr);
   c->traps = tr;
+  gc_barrier(vm, (GCObject*)c, v_ptrv(tr));  // OLD DecCtx 收幼年 traps 字典
   for (int i = 0; i < 9; i++) {  // nokeep: 至多 9 轮（信号个数），每轮只调 dict_set
     Value cls = dec_exc_cls(vm, kSigDictOrder[i]);
     if (cls == VAL_UNDEF) continue;  // 未注册（bootstrap 期）——_use_exceptions 补
@@ -613,8 +616,8 @@ uint64_t dec_hash(VM& vm, Decimal* dec) {
   {
     int64_t k2 = k;
     std::string d2 = digs;
-    while (d2.size() > 330 && k2 > 0) { d2.pop_back(); k2--; }
-    if (d2.size() <= 309) {
+    while (d2.size() > 308 && k2 > 0) { d2.pop_back(); k2--; }
+    if (d2.size() <= 308) {
       DecParsed q2 = p;
       q2.digits = d2;
       BigInt* num = dec_bi_from_parsed(vm, q2, true);
@@ -701,33 +704,14 @@ double dec_to_double(VM& vm, Decimal* dec) {  // notneedpin
   mpd_t* d = dec_ptr(v_ptrv(dec));
   if (mpd_isnan(d)) return std::numeric_limits<double>::quiet_NaN();
   if (mpd_isinfinite(d)) return mpd_sign(d) ? -HUGE_VAL : HUGE_VAL;
+  // 直接走 mpd_to_sci + strtod（High-4）：零 BigInt 分配、精确 IEEE-754 舍入，消除 309+ 位小数
+  // OverflowError 与 1e-300 / 次正规数误下溢为 0.0
   char* scis = mpd_to_sci(d, 1);
   if (!scis) pyl_error(vm, EXC_MEMORY, "decimal: out of memory");
-  DecParsed p = dec_parse_sci(scis);
+  char* end = nullptr;
+  double r = strtod(scis, &end);
   mpd_free(scis);
-  // 整数部分超过 double 范围（≥ 310 位）：直接 ±inf（CPython 同），不去构造巨整数
-  //（巨指数的整数展开有百万位上限，见 dec_bi_from_parsed；2026-11-25，审核报告"致命 17"）
-  {
-    int64_t int_digits = p.exp10 >= 0 ? p.exp10 + (int64_t)p.digits.size()
-                                      : std::max<int64_t>(0, (int64_t)p.digits.size() + p.exp10);
-    if (int_digits > 309) return p.neg ? -HUGE_VAL : HUGE_VAL;
-  }
-  if (p.exp10 >= 0) {
-    BigInt* b = dec_bi_from_parsed(vm, p, false);
-    return bi_to_double(vm, b);
-  }
-  // num / 10^k（双精度近似；>309 位先剥尾位防 bi_to_double 溢出报错）
-  int64_t k = -p.exp10;
-  std::string digs = p.digits;
-  while (digs.size() > 330 && k > 0) { digs.pop_back(); k--; }
-  DecParsed q = p;
-  q.digits = digs;
-  q.exp10 = -k;
-  BigInt* num = dec_bi_from_parsed(vm, q, true);
-  double dn = bi_to_double(vm, num);
-  double dd = k <= 308 ? pow(10.0, (double)k) : HUGE_VAL;
-  double r = (dd == HUGE_VAL) ? (dn / HUGE_VAL) : dn / dd;  // → 0.0（下溢语义）
-  return p.neg ? -r : r;
+  return r;
 }
 
 // ---------------- 一元 / abs ----------------
