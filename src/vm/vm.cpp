@@ -1775,6 +1775,22 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw) {
         co->stack[func_idx] = pyl_create_class_as(vm, v_ptrv(t), func_idx + 1, (int)nargs, kw);
         return PRE_NATIVE_DONE;
       }
+      // 元类覆盖了 __call__（建类时算好的 TF_META_CALL）：实例化先调元类的
+      // __call__(cls, *args, **kwds)。栈上现有布局（被调者槽 = cls，其后是构造实参）正是它要的
+      // 实参形状——右移一格把 cls 挪到首实参位、被调者槽换成钩子，再从 precall 开头重新分派
+      // （同下方 T_BOUND 分支插入 self 的写法；右移最高写到 func_idx+nargs+1，在入口已扩的
+      // 范围内）。默认实现 type.__call__ 经 super() 落到 n_type_call，它以 cls 为被调者再调
+      // pyl_call_kw：那时 meta_call_skip == cls，这一跳不再分派（否则无限递归）
+      if ((t->tp_flags & TF_META_CALL) && vm.meta_call_skip != v_ptrv(t)) {
+        Value cf = type_find_attr(vm, t->meta, pyl_str_c(vm, "__call__"));
+        if (cf != VAL_UNDEF) {
+          memmove(vm.co->stack + func_idx + 2, vm.co->stack + func_idx + 1, nargs * sizeof(Value));
+          vm.co->stack[func_idx + 1] = v_ptrv(t);
+          vm.co->stack[func_idx] = cf;
+          return precall(vm, func_idx, nargs + 1, kw);
+        }
+      }
+      if (v_is_ptr(vm.meta_call_skip)) vm.meta_call_skip = VAL_UNDEF;  // 一次性标记：读到即清
       // UAF 修复（2026-11-23）：下方 stack[func_idx]=instv 会摘除 Type 的唯一
       // 栈根（表达式形态 type('X',(),{})() 直调时 callee 槽即全部引用），
       // 随后 __init__ 内用户代码在指令尾 gc_check 可回收 t → in->type 永久

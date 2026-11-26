@@ -250,7 +250,10 @@ enum TypeFlags : uint8_t { TF_HAS_NEW = 1,     // MRO 里有 object 之外的 __
 struct Instance { GCObject h; Type* type; Dict* attrs; uint32_t attrs_version; Value payload; };
 struct Module   { GCObject h; Str* name; Dict* globals; };
 struct Iter     { GCObject h; Value src; int64_t pos; uint64_t gen; };
-struct Super    { GCObject h; Type* cls; Value obj; };  // super() 代理：从 cls 之后沿 MRO 查找
+// super() 代理：沿 obj 的 MRO 从 cls 之后查找。bind：取到的方法绑定到谁（VAL_UNDEF = 绑定到 obj）。
+// 元类方法里需要它——super().__call__ 沿元类的 MRO 找到 type.__call__，但绑定到方法的首参 cls
+//（被实例化的类；CPython: f.__self__ is cls），而 obj 是元类本身（查找范围的依据）
+struct Super    { GCObject h; Type* cls; Value obj; Value bind; };
 // set / frozenset：条目复用 Dict 键空间（值恒 None）；frozen=1 → frozenset（可哈希、禁改）
 struct Set      { GCObject h; Dict* items; uint8_t frozen; };
 // 可变字节数组（v0.10）：data 由 alloc_fn 管理（gc_free_payload 释放；倍增同 list）
@@ -622,6 +625,13 @@ struct VM {
   uint32_t keep_mark;
   uint32_t exec_depth;
   uint32_t host_calls;
+  // 元类 __call__ 默认实现的一次性跳过标记（typing 轮 3c）：type.__call__(cls, ...) 以 cls 为被调者
+  // 调 pyl_call_kw，precall 的类调用路径读到它后立即清空、不再分派给元类 __call__（否则
+  // super().__call__ 无限递归）。只抑制"默认实现发起的那一跳"——元类 __call__ 里直接写的
+  // cls(...) 不经过 n_type_call，照常分派（CPython 同）。
+  // 生命周期：n_type_call 设置 → pyl_call_kw 压栈（"传不钉"契约：这段不重入、不抛错）→
+  // precall 分派判断处读取并清空。无需跨层保存/恢复
+  Value meta_call_skip;        // VAL_UNDEF = 无
   // 禁 GC 守卫的登记栈（2026-11-25，GcPause）：pauses[0, pause_n)，栈顶是最近进入的守卫。按需分配
   //（第一次 GcPause 才分配），走 vm.alloc_fn（vm_destroy 释放）。放 VM 尾部，理由同上
   GcPauseRec* pauses; uint32_t pause_n, pause_cap;

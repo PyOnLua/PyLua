@@ -1,0 +1,65 @@
+# 428: type 的原生默认实现——type.__new__ / type.__init__ / type.__call__ 可直接调用，
+# 也可经 super() 在元类方法里回落。期望输出由 CPython 3.15.2 生成。
+def attempt(label, fn):
+    try:
+        r = fn()
+        print(label, '-> OK', r)
+    except TypeError as e:
+        print(label, '-> TypeError:', e)
+
+# 直接调用
+T = type.__new__(type, 'T', (), {})
+print(type(T).__name__, T.__name__, T.__bases__, type.__init__(T, 'T', (), {}))
+
+class Base:
+    pass
+
+U = type.__new__(type, 'U', (Base,), {'x': 1})
+print(issubclass(U, Base), U().x, type.__call__(U) is not None)
+
+class WithInit:
+    def __init__(self, a, b=2):
+        self.s = a + b
+
+w = type.__call__(WithInit, 1, b=5)
+print(w.s, type.__call__(WithInit, 3).s)
+
+# 经 super() 回落：元类覆盖了 __new__ / __init__ / __call__
+log = []
+
+class M(type):
+    def __new__(mcls, name, bases, ns, **kw):
+        log.append(('new', mcls.__name__, name, dict(kw)))
+        return super().__new__(mcls, name, bases, ns)
+
+    def __init__(cls, name, bases, ns, **kw):
+        log.append(('init', cls.__name__, dict(kw)))
+        super().__init__(name, bases, ns)
+
+    def __call__(cls, *a, **kw):
+        log.append(('call', cls.__name__, a, dict(kw)))
+        return super().__call__(*a, **kw)
+
+class C(metaclass=M, k=1):
+    def __init__(self, v):
+        self.v = v
+
+c = C(9)
+print(log)
+print(c.v, type(C).__name__, type(c).__name__)
+
+# super().__new__ 返回的类的类型是元类自己
+class N(type):
+    def __new__(mcls, name, bases, ns):
+        cls = super().__new__(mcls, name, bases, ns)
+        cls.tag = 'made'
+        return cls
+
+class D(metaclass=N):
+    pass
+
+print(type(D).__name__, D.tag)
+
+# 参数不足
+attempt('type.__new__ with 3 args', lambda: type.__new__(type, 'X', ()))
+attempt('type.__call__ with 0 args', lambda: type.__call__())

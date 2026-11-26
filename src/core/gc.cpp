@@ -526,6 +526,7 @@ static void gc_trav_super(VM& vm, GCObject* o) {
   Super* sp = (Super*)o;
   gc_mark_value(vm, v_ptrv(sp->cls));
   gc_mark_value(vm, sp->obj);
+  if (v_is_ptr(sp->bind)) gc_mark_value(vm, sp->bind);  // 元类方法里 = 被实例化的类
 }
 // _csv（2026-11-24 csv 轮）：三对象脚本引用。半建窗判空/零值自判（构造点先清再逐个
 // 赋值；reader.fields 行产出后 VAL_NONE 转移态；Value mark 对 NONE/零值自判）
@@ -630,6 +631,8 @@ static void gc_mark_roots(VM& vm, bool minor) {
   if (v_is_ptr(vm.mem_err)) gc_mark_value(vm, vm.mem_err);
   // NotImplemented 单例（2026-11-26）：prelude 脚本实例，协议判定每每解引用——常驻根
   if (v_is_ptr(vm.not_impl)) gc_mark_value(vm, vm.not_impl);
+  // 元类 __call__ 默认实现的一次性跳过标记（typing 轮 3c）：存活期持有被实例化的类——常驻根
+  if (v_is_ptr(vm.meta_call_skip)) gc_mark_value(vm, vm.meta_call_skip);
   // weak_pending/finals 队根挂（审核轮存量洞修复）：gc_clear_weakrefs 在 sweep 前
   // 排队 (cb, referent)——队列此前非根，同轮 sweep 可释放回调闭包（其唯一引用者
   // WeakRef 已清空 callback 字段），下轮 drain 即执行悬垂闭包（stress+poison 下
@@ -756,7 +759,8 @@ static void report_still_referenced(VM& vm, GCObject* victim) {
             || refs_value(v_ptrv(f2->enc)) || refs_value(v_ptrv(f2->errs));
         break;
       }
-      case T_SUPER: hit = (GCObject*)((Super*)o)->cls == victim || refs_value(((Super*)o)->obj); break;  // 2026-11-23 扩
+      case T_SUPER: hit = (GCObject*)((Super*)o)->cls == victim || refs_value(((Super*)o)->obj)
+                           || (v_is_ptr(((Super*)o)->bind) && v_ptr(((Super*)o)->bind) == victim); break;  // 2026-11-23 扩；bind 字段 typing 轮 3c
       case T_REGEX: hit = refs_value(((Regex*)o)->pattern); break;  // 2026-11-23 扩
       case T_REMATCH: hit = refs_value(((ReMatch*)o)->subject)
                           || (GCObject*)((ReMatch*)o)->re == victim; break;  // 2026-11-23 扩
