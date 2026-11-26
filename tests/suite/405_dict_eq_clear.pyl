@@ -1,0 +1,35 @@
+# Reg-2: __eq__ clears dict while returning True across get/set/del/pop
+target = None
+
+class ClearKey:
+    def __hash__(self):
+        return 1
+    def __eq__(self, other):
+        if target is not None:
+            target.clear()
+        return True
+
+# 1. dict_get
+d = {ClearKey(): 1}
+target = d
+print("get", ClearKey() in d, len(d))
+
+# 2. dict_set
+d = {ClearKey(): 1}
+target = d
+d[ClearKey()] = 2
+print("set", len(d))
+
+# 3. dict_del
+d = {ClearKey(): 1}
+target = d
+try:
+    del d[ClearKey()]
+    print("del-ok")
+except KeyError:
+    print("del-keyerr", len(d))
+
+# 4. dict_find_index (via pop)
+d = {ClearKey(): 1}
+target = d
+print("pop", d.pop(ClearKey(), "miss"), len(d))

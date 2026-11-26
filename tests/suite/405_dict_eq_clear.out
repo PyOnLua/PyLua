@@ -1,0 +1,4 @@
+get False 0
+set 1
+del-keyerr 0
+pop miss 0
