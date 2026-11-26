@@ -1365,13 +1365,15 @@ static Value n_min(VM& vm, uint32_t args_base, int nargs, Dict*) {
     while (true) {
       KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前（best 在槽里，不受释放影响）
       if (!pyl_iternext(vm, it, &v)) break;
-      if (pyl_cmp(vm, v, best) < 0) { best = v; scope.set(pin_best, best); }
+      // 严格比较（2026-11-26，中低危清单）：pyl_cmp 对 NaN 返回 2（无序）——原先按 < 0 / > 0 判，
+      // 2 被当成"更大"：max(1.0, nan) 得 nan。无序不参与比较（CPython 同）
+      if (pyl_cmp(vm, v, best) == -1) { best = v; scope.set(pin_best, best); }
     }
     return best;
   }
   Value best = ARG(0);
   for (int i = 1; i < nargs; i++)  // nokeep: 每轮只产出布尔（pyl_cmp），本轮不入表
-    if (pyl_cmp(vm, ARG(i), best) < 0) best = ARG(i);
+    if (pyl_cmp(vm, ARG(i), best) == -1) best = ARG(i);
   return best;
 }
 static Value n_max(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -1387,13 +1389,13 @@ static Value n_max(VM& vm, uint32_t args_base, int nargs, Dict*) {
     while (true) {
       KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前（best 在槽里，不受释放影响）
       if (!pyl_iternext(vm, it, &v)) break;
-      if (pyl_cmp(vm, v, best) > 0) { best = v; scope.set(pin_best, best); }
+      if (pyl_cmp(vm, v, best) == 1) { best = v; scope.set(pin_best, best); }  // 同 n_min：无序不换
     }
     return best;
   }
   Value best = ARG(0);
   for (int i = 1; i < nargs; i++)  // nokeep: 每轮只产出布尔（pyl_cmp），本轮不入表
-    if (pyl_cmp(vm, ARG(i), best) > 0) best = ARG(i);
+    if (pyl_cmp(vm, ARG(i), best) == 1) best = ARG(i);
   return best;
 }
 static Value n_sum(VM& vm, uint32_t args_base, int nargs, Dict*) {
