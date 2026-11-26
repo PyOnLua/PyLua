@@ -223,7 +223,13 @@ static bool is_subtype_of(VM& vm, Type* t, Type* base) {
 
 static bool isinstance_impl(VM& vm, Value obj, Value cls) {
   Type* t = nullptr;
-  if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE) t = ((Instance*)v_ptr(obj))->type;
+  // 类对象：它是其元类的实例——按**元类的** MRO 判定（isinstance(C, M)、isinstance(C, type) 为真；
+  // 与 issubclass 不对称：issubclass(C, M) 为假，那里沿 C 自己的 MRO）
+  if (v_is_ptr(obj) && v_ptr(obj)->tt == T_TYPE) {
+    Type* c = (Type*)v_ptr(obj);
+    t = c->meta ? c->meta : vm.prim_types[PK_TYPE];
+  }
+  else if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE) t = ((Instance*)v_ptr(obj))->type;
   else if (v_is_ptr(obj) && v_ptr(obj)->tt == T_SET && ((Set*)v_ptr(obj))->frozen)
     t = vm.frozenset_type;  // frozenset 不是 set 的实例（与 CPython 一致）
   else t = vm.prim_types[pyl_prim_kind(vm, obj)];
@@ -232,15 +238,45 @@ static bool isinstance_impl(VM& vm, Value obj, Value cls) {
   return false;
 }
 
+// 元类的 __instancecheck__ / __subclasscheck__（CPython 同型：钩子定义在"第二个实参的元类"上，
+// 以 (cls, x) 调用——cls 是被检查的类）。只在 isinstance()/issubclass() 内建入口触发；
+// isinstance_impl 的内部调用者（except 匹配等）不走钩子——那里跑用户代码会破坏异常处理语义。
+// 返回 VAL_UNDEF = 元类未覆盖该钩子，调用方回落到默认判定。
+// 实参在调用帧的栈上（已是根）；钩子函数取自类字典、到手即作被调者压栈，其间无 GC 点
+static Value meta_check_hook(VM& vm, Type* cls, const char* hook, Value x) {
+  Type* meta = cls->meta ? cls->meta : vm.prim_types[PK_TYPE];
+  if (meta == vm.prim_types[PK_TYPE]) return VAL_UNDEF;  // 最常见：元类就是 type，没有覆盖
+  // 沿元类 MRO 取第一个定义。type 自己的默认实现是原生函数——命中脚本函数才算元类覆盖了钩子
+  Value f = type_find_attr(vm, meta, pyl_str_c(vm, hook));
+  if (!(v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION)) return VAL_UNDEF;
+  Value hargs[2] = {v_ptrv(cls), x};
+  Value r = pyl_call(vm, f, hargs, 2);
+  // CPython：钩子返回 NotImplemented 不回落默认判定，而是报这个错（两个钩子都是）
+  if (v_is_notimpl(vm, r))
+    pyl_error(vm, EXC_TYPE, "NotImplemented should not be used in a boolean context");
+  return r;
+}
+
+// 元组形式逐项判定（命中即真）；遇到非类项才报错——命中在前就不报（CPython 同）；空元组为假。
+// 内部调用者（except 匹配等）直接用 isinstance_impl，保持"第二参不是类 → false"的宽松语义
 static Value n_isinstance(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 2);
   Value cls = ARG(1);
   if (v_is_ptr(cls) && v_ptr(cls)->tt == T_TUPLE) {  // isinstance(x, (A, B))
     Tuple* tp = (Tuple*)v_ptr(cls);
-    for (uint32_t i = 0; i < tp->len; i++)
-      if (isinstance_impl(vm, ARG(0), tp->items[i])) return VAL_TRUE;
+    for (uint32_t i = 0; i < tp->len; i++) {
+      Value ci = tp->items[i];
+      if (!(v_is_ptr(ci) && v_ptr(ci)->tt == T_TYPE))
+        pyl_error(vm, EXC_TYPE, "isinstance() arg 2 must be a type, a tuple of types, or a union");
+      if (isinstance_impl(vm, ARG(0), ci)) return VAL_TRUE;
+    }
     return VAL_FALSE;
   }
+  if (!(v_is_ptr(cls) && v_ptr(cls)->tt == T_TYPE))
+    pyl_error(vm, EXC_TYPE, "isinstance() arg 2 must be a type, a tuple of types, or a union");
+  // 元类覆盖了 __instancecheck__：以它的返回值为准
+  if (Value h = meta_check_hook(vm, (Type*)v_ptr(cls), "__instancecheck__", ARG(0)); h != VAL_UNDEF)
+    return pyl_truthy(vm, h) ? VAL_TRUE : VAL_FALSE;
   return isinstance_impl(vm, ARG(0), cls) ? VAL_TRUE : VAL_FALSE;
 }
 
@@ -434,9 +470,27 @@ static Value sock_accept(VM& vm, uint32_t ab, int nargs, Dict*) {
 static Value n_issubclass(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 2);
   Value a = ARG(0), b = ARG(1);
-  if (!(v_is_ptr(a) && v_ptr(a)->tt == T_TYPE) || !(v_is_ptr(b) && v_ptr(b)->tt == T_TYPE))
-    pyl_error(vm, EXC_TYPE, "issubclass() args must be classes");
-  return is_subtype_of(vm, (Type*)v_ptr(a), (Type*)v_ptr(b)) ? VAL_TRUE : VAL_FALSE;
+  // 第一个实参必须是类（CPython 文案）；第二个实参是类或类的元组（元组逐项判定，遇非类项才报错）
+  if (!(v_is_ptr(a) && v_ptr(a)->tt == T_TYPE))
+    pyl_error(vm, EXC_TYPE, "issubclass() arg 1 must be a class");
+  Type* ta = (Type*)v_ptr(a);
+  if (v_is_ptr(b) && v_ptr(b)->tt == T_TUPLE) {
+    Tuple* tp = (Tuple*)v_ptr(b);
+    for (uint32_t i = 0; i < tp->len; i++) {
+      Value bi = tp->items[i];
+      if (!(v_is_ptr(bi) && v_ptr(bi)->tt == T_TYPE))
+        pyl_error(vm, EXC_TYPE, "issubclass() arg 2 must be a class, a tuple of classes, or a union");
+      if (is_subtype_of(vm, ta, (Type*)v_ptr(bi))) return VAL_TRUE;
+    }
+    return VAL_FALSE;
+  }
+  if (!(v_is_ptr(b) && v_ptr(b)->tt == T_TYPE))
+    pyl_error(vm, EXC_TYPE, "issubclass() arg 2 must be a class, a tuple of classes, or a union");
+  // 元类覆盖了 __subclasscheck__：以它的返回值为准
+  if (Value h = meta_check_hook(vm, (Type*)v_ptr(b), "__subclasscheck__", a); h != VAL_UNDEF)
+    return pyl_truthy(vm, h) ? VAL_TRUE : VAL_FALSE;
+  // 沿 a 自己的 MRO（与 isinstance 不对称：issubclass(C, M) 为假，M 是 C 的元类而非基类）
+  return is_subtype_of(vm, ta, (Type*)v_ptr(b)) ? VAL_TRUE : VAL_FALSE;
 }
 
 

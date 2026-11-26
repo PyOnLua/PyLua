@@ -1,0 +1,97 @@
+# 430: isinstance / issubclass 与元类——类对象按元类 MRO 判定（与 issubclass 不对称）、元组形式、
+# 元类钩子 __instancecheck__ / __subclasscheck__、报错文案。期望输出由 CPython 3.15.2 生成。
+def attempt(label, fn):
+    try:
+        r = fn()
+        print(label, '->', r)
+    except TypeError as e:
+        print(label, '-> TypeError:', e)
+
+class M(type):
+    pass
+
+class C(metaclass=M):
+    pass
+
+class Sub(C):
+    pass
+
+class B:
+    pass
+
+c = C()
+
+print(isinstance(C, M), isinstance(Sub, M), isinstance(C, type), isinstance(c, M), isinstance(c, C))
+print(issubclass(C, M), issubclass(Sub, M), issubclass(M, type), issubclass(C, object))
+print(isinstance(C, object), type(C).__name__, type(c).__name__)
+
+class N(M):
+    pass
+
+class D(metaclass=N):
+    pass
+
+print(isinstance(D, M), issubclass(D, M))
+
+# 钩子定义在第二个实参的元类上
+class Check(type):
+    def __instancecheck__(cls, inst):
+        return hasattr(inst, 'spam')
+
+    def __subclasscheck__(cls, sub):
+        return sub.__name__.startswith('S')
+
+class Prot(metaclass=Check):
+    pass
+
+class SThing:
+    spam = 1
+
+class Other:
+    spam = 1
+
+print(isinstance(SThing(), Prot), isinstance(Other(), Prot), isinstance(3, Prot))
+print(issubclass(SThing, Prot), issubclass(Other, Prot))
+
+# 钩子返回 NotImplemented：不回落默认判定，而是报 TypeError（两个钩子都是）
+class FB(type):
+    def __instancecheck__(cls, inst):
+        return NotImplemented
+
+class F(metaclass=FB):
+    pass
+
+class FSub(F):
+    pass
+
+attempt('k instancecheck NotImplemented, FSub() vs F', lambda: isinstance(FSub(), F))
+attempt('l instancecheck NotImplemented, 3 vs F', lambda: isinstance(3, F))
+
+class SB(type):
+    def __subclasscheck__(cls, sub):
+        return NotImplemented
+
+class S(metaclass=SB):
+    pass
+
+class SSub(S):
+    pass
+
+attempt('n subclasscheck NotImplemented, SSub vs S', lambda: issubclass(SSub, S))
+attempt('o subclasscheck NotImplemented, int vs S', lambda: issubclass(int, S))
+
+# 元组形式
+print(issubclass(C, (M, C)), issubclass(C, (B, int)), issubclass(C, ()))
+attempt('c issubclass(C, (B, 42))', lambda: issubclass(C, (B, 42)))
+print('d issubclass(C, (C, 42))', issubclass(C, (C, 42)))
+print('f isinstance(3, ())', isinstance(3, ()))
+print('m isinstance(C, (M, int))', isinstance(C, (M, int)), isinstance(C, (int, M)))
+
+# 报错文案
+attempt('g isinstance(3, 42)', lambda: isinstance(3, 42))
+attempt('h isinstance(C, [M])', lambda: isinstance(C, [M]))
+attempt('i issubclass(42, C)', lambda: issubclass(42, C))
+attempt('j issubclass(C, 42)', lambda: issubclass(C, 42))
+
+# 常规判定不受影响
+print(isinstance(3, int), isinstance('s', (int, str)), issubclass(bool, int), isinstance(frozenset(), set))
