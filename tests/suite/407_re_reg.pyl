@@ -9,3 +9,9 @@ print("m2", m2.group(0), m2.group(1), m2.span(1))
 
 m3 = re.search(r'(a)+ab', 'aab')
 print("m3", m3.group(0), m3.group(1), m3.span(1))
+
+# Reg-8: R_MARK must restore loop_sp on backtrack
+m4 = re.search(r'(a?)*a', 'a')
+print("m4", m4.group(0), repr(m4.group(1)))
+m5 = re.search(r'(a|)*a', 'a')
+print("m5", m5.group(0), repr(m5.group(1)))
