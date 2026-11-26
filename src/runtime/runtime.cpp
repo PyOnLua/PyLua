@@ -159,7 +159,8 @@ static Value n_print(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 
 static Value n_len(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
-  return pyl_int(vm, (int64_t)pyl_len(vm, ARG(0)));
+  // 长度是 uint64（range 可到 2^64）：超过 i64 域升 bigint，不再强转成负数（2026-11-26，中低危清单）
+  return pyl_len_val(vm, pyl_len(vm, ARG(0)));
 }
 
 // type(x) 单参逻辑公共化（2026-11-23：type 改类对象暴露后由 prim_type_call PK_TYPE

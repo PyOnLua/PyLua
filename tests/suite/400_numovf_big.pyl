@@ -1,0 +1,13 @@
+# len(range(...)) 超过 ssize_t：CPython 抛 OverflowError；这里长度按 uint64 计，超过 i64 域升 bigint。
+# 期望值是手推的恒等式（2 的幂之间的相等），不由 CPython 生成。
+print(len(range(-(2**62), 2**62)) == 2**63)
+print(len(range(-2**63 + 1, 2**63 - 1)) == 2**64 - 2)
+print(len(range(2**63 - 1, -2**63, -1)) == 2**64 - 1)
+print(len(range(-2**63, 2**63 - 1, 2)) == 2**63)
+print(len(range(-(2**62), 2**62)) > 0, len(range(2**63 - 1, -2**63, -1)) > len(range(-(2**62), 2**62)))
+# 元素数仍按 i64 域内的 range 正常迭代
+r = range(2**63 - 3, 2**63 - 1)
+print(len(r), r[0], r[1], r[-1], list(r) == [9223372036854775805, 9223372036854775806])
+r = range(-2**63, -2**63 + 3)
+print(len(r), r[2], -2**63 in r, 0 in r)
+print(len(range(-(2**63), 2**63 - 1)) == 2**64 - 1)
