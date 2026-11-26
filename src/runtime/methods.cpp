@@ -1805,9 +1805,20 @@ static Value m_file_writelines(VM& vm, uint32_t args_base, int nargs, Dict*) {
   while (true) {
     KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前
     if (!ig.next(&out)) break;
+    if (v_is_byteslike(out)) {
+      file_check_open(vm, f);
+      fwrite(v_bl_data(out), 1, v_bl_len(out), file_stream(vm, f));
+      continue;
+    }
     Str* s = pyl_strvalue(vm, out);
     file_check_open(vm, f);  // 同 m_file_write：__str__ 里可能关了文件（此前拿到空流照样传给 fwrite）
-    fwrite(s->data, 1, s->len, file_stream(vm, f));
+    FILE* fp = file_stream(vm, f);
+    if (f->enc) {
+      Bytes* b = pyl_codec_encode(vm, s, f->enc, f->errs);
+      fwrite(b->data, 1, b->len, fp);
+    } else {
+      fwrite(s->data, 1, s->len, fp);
+    }
   }
   return VAL_NONE;
 }
