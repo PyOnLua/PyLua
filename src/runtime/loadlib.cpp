@@ -49,11 +49,13 @@ Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   // 用 x_arg / x_kwarg 读到已弹帧的栈基址与不再被挂根的 kw 字典。落地先恢复再重抛
   jmp_buf jb;
   jmp_buf* volatile saved = vm.recover;
-  uint32_t pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
+  Coroutine* volatile co0 = vm.co;
+  CallInfo* volatile ci0 = vm.co->ci;
+  uint32_t volatile top0 = vm.co->stack_top;
+  uint32_t volatile hc0 = vm.host_calls;
+  uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
   if (setjmp(jb)) {
-    pyl_gc_pause_land(vm, pause_d0);  // 插件 / 其调起的脚本里被抛弃的 GcPause 一并作废
-    pyl_sb_cleanup(vm, &jb);  // 本层 recover 下执行的代码登记的 StrBuf
-    vm.recover = saved;
+    pyl_land_recover(vm, &jb, saved, co0, ci0, top0, hc0, pause_d0);
     vm.ext_args_base = save_base;
     vm.ext_nargs = save_n;
     vm.ext_kw = save_kw;

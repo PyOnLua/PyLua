@@ -823,11 +823,12 @@ R21_DELEGATE = {
     "csv_writerow_val": "pyl_land_recover",
     "pyl_ser_dumps": "pyl_land_recover",
     "pyl_ser_loads": "pyl_land_recover",
+    "ext_trampoline": "pyl_land_recover",
 }
 # 被委托函数不在同一文件时：只有这些文件里的委托可以跨文件去找（按 R21_DELEGATE_FILE 定位）。
 # 收窄到具体文件，合成文本的对照用例才不会被真实源码"接力"救成假阴性
 #（serial.cpp：pyl_deserialize 的本地落点；import.cpp：exec_module_proto 的本地落点，2026-11-26）
-R21_CROSS_FILE_FROM = {"pylua_api.h", "serial.cpp", "import.cpp", "methods.cpp", "stdlib.cpp", "csv_mod.cpp", "serialize.cpp"}
+R21_CROSS_FILE_FROM = {"pylua_api.h", "serial.cpp", "import.cpp", "methods.cpp", "stdlib.cpp", "csv_mod.cpp", "serialize.cpp", "loadlib.cpp"}
 R21_DELEGATE_FILE = {"pyl_land_recover": "src/vm/vm.cpp"}
 R21_DELEGATE_MAX_DEPTH = 4
 R21_MIN_FUNCTIONS = 16
@@ -925,6 +926,110 @@ def check_pause_landings():
     return fails
 
 
+# ---- R22（2026-11-26 第二轮审计）：本地 setjmp 落点统一走 pyl_land_recover ----
+# 除 VM 执行主循环（pylV_execute/pyl_resume）、不跑脚本的纯编译/内部反序列化函数、以及 CLI 致命锚外，
+# 所有本地 setjmp 落点必须调 pyl_land_recover（或经 pcall_land 委托），确保 recover/co/ci/stack_top/
+# host_calls/pause_n/StrBuf 七项状态无遗漏恢复。
+R22_ALLOW = {
+    ("vm.cpp", "pylV_execute"): "主调度循环自带完整异常分派与恢复",
+    ("vm.cpp", "pyl_resume"): "协程恢复器自带双 setjmp（yield/异常）与完整栈/host_calls 恢复",
+    ("codegen.cpp", "pyl_compile"): "纯编译期落点，不执行用户脚本",
+    ("codegen.cpp", "pyl_check_syntax"): "纯编译期落点，不执行用户脚本",
+    ("codegen.cpp", "pyl_repl_is_expr"): "纯编译期落点，不执行用户脚本",
+    ("serial.cpp", "pyl_deserialize_buf"): "内部反序列化辅助，不执行用户脚本",
+}
+R22_MIN_FUNCTIONS = 16
+
+
+def local_setjmp_recover_hits(text, fname_short):
+    """R22 判定主体（供 check_local_setjmp_recover 与对照测试调用）。返回 (问题清单, setjmp 函数数)。"""
+    fails, seen = [], 0
+    for h, body in split_functions(text):
+        fn = fn_name_of(h) or "?"
+        code = "\n".join(ln.split("//")[0] for ln in body.split("\n"))
+        if "setjmp(" not in code:
+            continue
+        seen += 1
+        if fname_short in R21_SKIP_FILES or (fname_short, fn) in R22_ALLOW:
+            continue
+        if "pyl_land_recover(" in code or "pcall_land(" in code:
+            continue
+        fails.append(f"{fn}(): 带本地 setjmp，但未调用 pyl_land_recover / pcall_land——"
+                     f"统一走 pyl_land_recover 恢复 recover/co/ci/stack_top/host_calls/pause_n/StrBuf")
+    return fails, seen
+
+
+def check_local_setjmp_recover():
+    """R22（供 trav_check 调用）：本地 setjmp 落点统一走 pyl_land_recover。"""
+    fails, total = [], 0
+    for sub in R21_SCAN:
+        d = ROOT / sub
+        for p in sorted(d.glob("*.cpp")) + sorted(d.glob("*.h")):
+            hits, seen = local_setjmp_recover_hits(p.read_text(encoding="utf-8", errors="replace"), p.name)
+            total += seen
+            rel = p.relative_to(ROOT).as_posix()
+            fails.extend(f"[R22 本地 setjmp 未走 pyl_land_recover] {rel} {h}" for h in hits)
+    if total < R22_MIN_FUNCTIONS:
+        fails.append(f"[R22 本地 setjmp 未走 pyl_land_recover] 全仓只识别出 {total} 个带 setjmp 的函数"
+                     f"（下限 {R22_MIN_FUNCTIONS}）——切分器失灵？更新 R22（fail-closed）")
+    return fails
+
+
+# ---- R23（2026-11-26 第二轮审计）：native 函数下标读参须做 nargs 校验 ----
+# 扫描 src/runtime 与 src/core 中签名为 (VM&, uint32_t args_base/ab, int nargs, ...) 的 native 函数：
+# 若函数体内存在未由同行 nargs/MNARG 守卫保护的 ARG(k)/MARG(k)/TARG(k)/SR_ARG(k)/ZARG(k)/DARG(k)，
+# 则函数必须包含 nargs 最小实参校验（或显式 `// nonargs: 理由` 豁免）。
+R23_SCAN = ("src/runtime", "src/core")
+R23_SIG_RE = re.compile(r"\(\s*VM\s*&\s*\w+\s*,\s*uint32_t\s+(?:args_base|ab)\s*,\s*int\s+nargs\b")
+R23_ARG_RE = re.compile(r"\b(?:ARG|MARG|TARG|SR_ARG|ZARG|DARG)\(\s*(\d+)\s*\)")
+R23_GUARD_RE = re.compile(
+    r"\b(?:NARGC|NA1|NA2|MNEED|MNARG|TNARG|need_args|b_arg_bool|z_opt_int|arg_maxsplit)\b"
+    r"|nargs\s*(?:<|<=|!=|==|>|>=)"
+)
+R23_MIN_FUNCTIONS = 300
+
+
+def native_nargs_hits(text, fname_short):
+    """R23 判定主体（供 check_native_nargs 与对照测试调用）。返回 (问题清单, native 函数数)。"""
+    fails, seen = [], 0
+    for h, body in split_functions(text):
+        if not R23_SIG_RE.search(h):
+            continue
+        seen += 1
+        fn = fn_name_of(h) or "?"
+        if "// nonargs:" in body:
+            continue
+        lines = [ln.split("//")[0] for ln in body.split("\n")]
+        code = "\n".join(lines)
+        min_idx = None
+        for ln in lines:
+            for m in R23_ARG_RE.finditer(ln):
+                k = int(m.group(1))
+                if re.search(rf"\b(?:MNARG\(\s*{k}\s*\)|nargs\s*(?:>|>=)\s*{k}\b)", ln):
+                    continue
+                if min_idx is None or k < min_idx:
+                    min_idx = k
+        if min_idx is not None and not R23_GUARD_RE.search(code):
+            fails.append(f"{fn}(): 读取参数下标 {min_idx} 但函数内缺少 nargs 校验（补 MNEED/NARGC/NA1/NA2/nargs < 检查）")
+    return fails, seen
+
+
+def check_native_nargs():
+    """R23（供 trav_check 调用）：native 下标读参须做 nargs 最小实参校验。"""
+    fails, total = [], 0
+    for sub in R23_SCAN:
+        d = ROOT / sub
+        for p in sorted(d.glob("*.cpp")):
+            hits, seen = native_nargs_hits(p.read_text(encoding="utf-8", errors="replace"), p.name)
+            total += seen
+            rel = p.relative_to(ROOT).as_posix()
+            fails.extend(f"[R23 native 缺 nargs 校验] {rel} {h}" for h in hits)
+    if total < R23_MIN_FUNCTIONS:
+        fails.append(f"[R23 native 缺 nargs 校验] 全仓只识别出 {total} 个 native 函数"
+                     f"（下限 {R23_MIN_FUNCTIONS}）——切分器失灵？更新 R23（fail-closed）")
+    return fails
+
+
 def main():
     h_text = strip_comments(PYL_H.read_text(encoding="utf-8", errors="replace"))
     gc_text = GC_CPP.read_text(encoding="utf-8", errors="replace")
@@ -994,6 +1099,9 @@ def main():
     r20 = check_vm_keep_trim(src_files)
     # R21 每个 setjmp 落点都恢复 GcPause 登记（2026-11-25 禁 GC 守卫轮）：对照同在 r16_r17_controls.py
     r21 = check_pause_landings()
+    # R22 本地 setjmp 统一走 pyl_land_recover / R23 native 下标读参须做 nargs 校验（2026-11-26 第二轮审计）
+    r22 = check_local_setjmp_recover()
+    r23 = check_native_nargs()
     # R13 notneedpin 标记一致性（2026-11-24）：分类器 tools/reentry_map.py 按调用图判定
     # ——带标记的函数进了重入闭包（标记过期）/孤立标记/REENTRY_CALLS 交叉校验失败 → 报
     try:
@@ -1017,7 +1125,7 @@ def main():
           f"R9 命中 {len(r9)}；R10 命中 {len(r10)}；R11 命中 {len(r11)}；R12 命中 {len(r12)}；"
           f"R13 命中 {len(r13)}；R14 命中 {len(r14)}{'' if R14_ENABLED else '（未启用）'}；R15 命中 {len(r15)}；"
           f"R16 命中 {len(r16)}；R17 命中 {len(r17)}；R18 命中 {len(r18)}；R19 命中 {len(r19)}；"
-          f"R20 命中 {len(r20)}；R21 命中 {len(r21)}")
+          f"R20 命中 {len(r20)}；R21 命中 {len(r21)}；R22 命中 {len(r22)}；R23 命中 {len(r23)}")
     fails.extend(r5r6)
     fails.extend(r7)
     fails.extend(r8)
@@ -1034,6 +1142,8 @@ def main():
     fails.extend(r19)
     fails.extend(r20)
     fails.extend(r21)
+    fails.extend(r22)
+    fails.extend(r23)
 
     if fails:
         print("\n==== 未覆盖（需处置：补保护 / 豁免写理由）====")
