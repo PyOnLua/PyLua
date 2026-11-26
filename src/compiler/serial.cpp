@@ -6,6 +6,8 @@
 //        body 即 v2 布局流；tag = crc32(body) ^ crc32(密钥盐化串)（带密完整性）
 
 #include "../pyl.h"
+#include <atomic>
+#include <chrono>
 #include <vector>
 #include <string>
 #include <ctime>
@@ -58,16 +60,25 @@ static void m6_derive(const uint64_t salt, uint32_t k[4]) {
 }
 
 static uint64_t m6_make_salt() {
+  // 不混入地址（2026-11-26，中低危清单）：盐是明文存盘的，混入栈地址等于把栈布局泄露给任何
+  // 拿到 .plc 的人。改成 秒级时间 ^ 单调时钟 ^ 进程内计数——同进程内连续两次也不同
+  static std::atomic<uint64_t> seq{0};
   uint64_t t = (uint64_t)time(nullptr) * 0x9E3779B97F4A7C15ull;
-  uint64_t a = (uintptr_t)&t;
-  return (t ^ a ^ (t >> 17)) | 1ull;  // 恒非零
+  uint64_t h = (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count();
+  uint64_t c = seq.fetch_add(0x9E3779B97F4A7C15ull, std::memory_order_relaxed);
+  return (t ^ h ^ (h >> 29) ^ (c * 3u) ^ (c >> 31)) | 1ull;  // 恒非零
 }
 
-// 就地加/解密（零填充至 8 字节倍数）
+// 就地加/解密（零填充至 8 字节倍数）。块先拷到对齐的局部再运算：缓冲起点没有 4 字节对齐
+// 保证，把 uint8_t* 强转 uint32_t* 是未定义行为（2026-11-26，中低危清单）
 static void m6_crypt(uint8_t* buf, size_t n, uint32_t k[4], bool decrypt) {
   size_t blocks = n / 8;
-  for (size_t b = 0; b < blocks; b++)
-    xtea_crypt_block((uint32_t*)(buf + b * 8), k, decrypt);
+  for (size_t b = 0; b < blocks; b++) {
+    uint32_t v[2];
+    memcpy(v, buf + b * 8, sizeof(v));
+    xtea_crypt_block(v, k, decrypt);
+    memcpy(buf + b * 8, v, sizeof(v));
+  }
 }
 
 struct Writer {
