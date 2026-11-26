@@ -192,6 +192,7 @@ struct Codegen {
   int compr_counter = 0;
   int exp_depth = 0;   // exp / scan_yield 的递归深度（GenGuard）
   int stmt_depth = 0;  // stmt 的递归深度（与表达式分开计：elif 链的层数不该被条件表达式的几层挤占）
+  int bound_depth = 0; // collect_bound 递归深度（Crit-6：防止深嵌套 AST 打爆栈）
 
   Codegen(VM& v, NodeArena& ar, const char* name) : vm(v), arena(ar), chunkname(name) {}
 
@@ -206,7 +207,9 @@ struct Codegen {
   }
   void collect_bound(Node* n, std::set<Str*>& bound, std::set<Str*>& gdecl,
                      std::set<Str*>& nldecl, std::vector<Str*>& order) {
-    if (!n) return;
+    if (!n || err.msg.size()) return;
+    GenGuard gg(bound_depth, &err, n->line);
+    if (!gg.ok) return;
     auto bind_name = [&](Node* t) { bind_name_into(t, bound, order); };
     switch (n->kind) {
       case NK_Block:
@@ -228,11 +231,20 @@ struct Codegen {
         bind_name(n->a);
         collect_bound(n->b, bound, gdecl, nldecl, order);
         return;
-      case NK_If:
-        collect_bound(n->a, bound, gdecl, nldecl, order);
-        for (Node* s : n->kids) collect_bound(s, bound, gdecl, nldecl, order);
-        collect_bound(n->c, bound, gdecl, nldecl, order);
+      case NK_If: {
+        // elif 链迭代展开（Crit-6）：避免长 elif 链递归爆 C 栈
+        for (Node* cur = n; cur; ) {
+          if (cur->kind == NK_If) {
+            collect_bound(cur->a, bound, gdecl, nldecl, order);
+            for (Node* s : cur->kids) collect_bound(s, bound, gdecl, nldecl, order);
+            cur = cur->c;
+          } else {
+            collect_bound(cur, bound, gdecl, nldecl, order);
+            break;
+          }
+        }
         return;
+      }
       case NK_While:
         collect_bound(n->a, bound, gdecl, nldecl, order);
         for (Node* s : n->kids) collect_bound(s, bound, gdecl, nldecl, order);
