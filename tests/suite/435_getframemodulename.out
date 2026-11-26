@@ -1,0 +1,15 @@
+toplevel __main__ __main__
+lib f(0) m | f(1) __main__ | f(2) None
+user f(1) __main__ | f(2) __main__ | f(3) None
+classbody __main__
+arg -1 m
+arg 'x' -> TypeError: 'str' object cannot be interpreted as an integer
+arg None -> TypeError: 'NoneType' object cannot be interpreted as an integer
+arg True __main__
+2args -> TypeError: _getframemodulename() takes at most 1 argument (2 given)
+lambda depth1 __main__
+gen ['__main__', '__main__', None]
+gen from fn ['__main__', '__main__', None]
+module helper_mod_435 __main__
+via base method helper_mod_435 __main__
+tail call sees one frame fewer (TCO): True

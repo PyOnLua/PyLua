@@ -1,0 +1,45 @@
+# 435: sys._getframemodulename(depth)——沿帧链上溯 depth 层，取那一帧函数所在模块名（函数 __module__
+# = 全局表的 __name__）。depth 缺省 0 = 调用它的那一帧；到链头返回 None；负深度留在当前帧；非整数实参、
+# 多余实参报 TypeError；生成器帧接在恢复它的那一帧之下（CPython 同）；类体帧属于所在模块；从别的模块
+# 导入的函数 / 基类方法报定义处模块。期望输出由 CPython 3.15.2 生成。
+# 例外：尾位置的调用被本解释器的 TCO 复用成同一帧，层数比 CPython 少一层——最后一行只断言自身结果。
+import sys
+g = {'sys': sys, '__name__': 'm'}
+exec('def f(depth):\n    return sys._getframemodulename(depth)\n', g)
+f = g['f']
+print('toplevel', sys._getframemodulename(0), sys._getframemodulename())
+print('lib f(0)', f(0), '| f(1)', f(1), '| f(2)', f(2))
+def user(depth):
+    r = f(depth)
+    return r
+print('user f(1)', user(1), '| f(2)', user(2), '| f(3)', user(3))
+class K:
+    print('classbody', sys._getframemodulename(0))
+for bad in (-1, 'x', None, True):
+    try:
+        print('arg', repr(bad), f(bad))
+    except Exception as e:
+        print('arg', repr(bad), '->', type(e).__name__ + ':', e)
+try:
+    sys._getframemodulename(1, 2)
+except Exception as e:
+    print('2args ->', type(e).__name__ + ':', e)
+gl = lambda: sys._getframemodulename(1)
+print('lambda depth1', gl())
+def gen():
+    yield sys._getframemodulename(0)
+    yield sys._getframemodulename(1)
+    yield sys._getframemodulename(9)
+print('gen', list(gen()))
+def outer():
+    return list(gen())
+print('gen from fn', outer())
+import helper_mod_435
+print('module', helper_mod_435.who(0), helper_mod_435.who(1))
+class Sub(helper_mod_435.Base):
+    pass
+print('via base method', Sub().who(0), Sub().who(1))
+def tail(depth):
+    return f(depth)
+r = tail(2)
+print('tail call sees one frame fewer (TCO):', r is None)
