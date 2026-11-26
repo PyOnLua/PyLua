@@ -184,8 +184,14 @@ int main(int argc, char** argv) {
   // 反而破坏既有非 ASCII 路径可用性。一次性 CLI 转换，进程退出即回收
   {
     int inline_idx = 0;
-    for (int i = 1; i < argc; i++)
+    for (int i = 1; i < argc; i++) {
       if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) { inline_idx = i; break; }
+      // 脚本名之后的参数归脚本（可能是路径）：到脚本名为止（与下方主解析同一规则）
+      if (strncmp(argv[i], "-", 1) != 0) break;
+      if ((strcmp(argv[i], "--source-encoding") == 0 || strcmp(argv[i], "--test-suite") == 0) &&
+          i + 1 < argc)
+        i++;
+    }
     if (inline_idx) {
       auto a2u = [](const char* s) -> char* {
         int wn = MultiByteToWideChar(CP_ACP, 0, s, -1, nullptr, 0);
@@ -241,6 +247,9 @@ int main(int argc, char** argv) {
   const char* src_encoding = nullptr;  // v0.11：非 UTF-8 源文件（如 GBK 保存的中文脚本）
   int script_idx = 0, inline_idx = 0;  // v0.12：sys.argv 填充用（参数原样透传给脚本）
   for (int i = 1; i < argc; i++) {
+    // 脚本名之后的参数归脚本（sys.argv 原样透传），不再解释为解释器选项（2026-11-26，中低危清单：
+    // 此前 pylua script.pyl -c "…" 会改去执行 -c 的代码、脚本不跑；--test-suite X 被当成测试目录）
+    if (script) break;
     if (strcmp(argv[i], "--test-suite") == 0 && i + 1 < argc) suite_dir = argv[++i];
     else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) { inline_idx = i; inline_code = argv[++i]; }
     else if (strcmp(argv[i], "--source-encoding") == 0 && i + 1 < argc) src_encoding = argv[++i];
