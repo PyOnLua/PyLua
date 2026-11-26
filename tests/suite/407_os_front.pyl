@@ -1,0 +1,40 @@
+import os, sys, ntpath
+BS = chr(92)
+P = ['', '.', '..', '/', BS, BS + BS, 'a', 'a/', 'a' + BS, 'a/b', 'a' + BS + 'b', 'C:', 'C:/', 'C:' + BS, 'C:a',
+     'C:a' + BS + 'b', 'D:/x/y', 'D:' + BS + 'x' + BS + 'y', BS + 'a' + BS + 'b', '//server/share/f',
+     '/a/./b/../c', 'a//b///c', 'a/../..', '../../x', 'a/b/../..', '.bashrc', 'a/.bashrc', 'a.tar.gz', 'a/b.c/d',
+     'x/', 'x/.', 'C:/a/../../b', 'A:/x', 'a:b']
+FNS = ('normcase', 'isabs', 'split', 'splitdrive', 'splitroot', 'splitext', 'basename', 'dirname', 'normpath')
+print('==', ntpath.__name__, 'sep', repr(ntpath.sep), ntpath.curdir, ntpath.pardir, ntpath.extsep, ntpath.devnull)
+for p in P:
+    print(repr(p), ' | '.join(repr(getattr(ntpath, fn)(p)) for fn in FNS))
+J = [('a', 'b'), ('a' + BS, 'b'), ('a/', 'b'), ('C:' + BS + 'x', 'D:' + BS + 'y'), ('C:' + BS + 'x', 'D:y'),
+     ('C:x', 'y'), ('a', '/b'), ('a', 'B:/b'), ('C:/x', 'c:y'), ('a', '', 'b'), ('a', '.'), ('x',), ('C:', 'a'),
+     ('C:', BS + 'a'), (BS + BS + 'srv' + BS + 's', 'f'), ('a', 'b', '..', 'c'), ('C:/a/', 'b' + BS, 'd')]
+for j in J:
+    print('join', j, repr(ntpath.join(*j)))
+print('commonprefix', ntpath.commonprefix(['abc', 'abd', 'abe']), ntpath.commonprefix([]), ntpath.commonprefix(['ab']))
+for p in ['a/b/c', 'a/x/../c', '.']:
+    print('relpath', repr(p), repr(ntpath.relpath(p)), repr(ntpath.relpath(p, 'a')))
+print('os', os.name, repr(os.sep), repr(os.altsep), repr(os.extsep), repr(os.linesep), repr(os.devnull),
+      repr(os.pathsep), os.curdir, os.pardir, os.path is ntpath, sys.modules['os.path'] is os.path)
+print('fs', os.path.exists('stdlib'), os.path.isfile('stdlib/os.pyl'), os.path.isdir('stdlib'),
+      os.path.isdir('nope'), os.path.getsize('stdlib/os.pyl') > 0, type(os.stat('stdlib').st_mode).__name__,
+      os.stat_result.__name__, os.fspath('a'))
+print('seek', os.SEEK_SET, os.SEEK_CUR, os.SEEK_END)
+print('mt', os.path.getmtime('stdlib/os.pyl') == os.stat('stdlib/os.pyl').st_mtime,
+      os.path.getatime('stdlib/os.pyl') == os.stat('stdlib/os.pyl').st_atime)
+# abspath：不打印绝对路径（机器相关），只验证规范化结果
+for p, tail in [('x/y', BS + 'x' + BS + 'y'), ('./x', BS + 'x'), ('a/../b', BS + 'b'),
+                ('C:/x/../y', 'C:' + BS + 'y'), ('x/', BS + 'x')]:
+    a = os.path.abspath(p)
+    print('abspath', repr(p), a.endswith(tail), a == os.path.normpath(a))
+print('abspath empty = cwd', os.path.abspath('') == os.getcwd())
+try:
+    os.path.join('a', 1)
+except TypeError:
+    print('join TypeError')
+try:
+    os.fspath(3)
+except TypeError:
+    print('fspath TypeError')

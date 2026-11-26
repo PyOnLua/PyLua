@@ -1,0 +1,70 @@
+# cProfile —— 安全点采样剖析器（CPython cProfile.py 同形前端）
+# 双层构成：原生内核 _cProfile（enable/disable/reset/counts——gc_check 安全点采样
+# 顶帧 proto 名直方图，编进宿主）；本文件 = Profile 类与模块级便捷函数。
+# 与 CPython 的差异：采样器只记「函数名 → 样本数」，没有调用次数/调用者/耗时列，
+# 列表见 pstats.Stats.print_stats。
+import _cProfile
+from _cProfile import enable, disable, reset, counts
+import pstats
+
+
+class Profile:
+    # timer/timeunit/subcalls/builtins 形参与 CPython 同名，仅作兼容占位——
+    # 采样器固定按安全点采样，不接受自定义计时器。
+    def __init__(self, timer=None, timeunit=None, subcalls=True, builtins=True):
+        self.enabled = False
+        self.stats = None
+
+    def enable(self):
+        _cProfile.enable()
+        self.enabled = True
+
+    def disable(self):
+        _cProfile.disable()
+        self.enabled = False
+
+    def getstats(self):
+        return _cProfile.counts()
+
+    def create_stats(self):
+        self.disable()
+        self.snapshot_stats()
+
+    def snapshot_stats(self):
+        self.stats = self.getstats()
+
+    def print_stats(self, sort=-1):
+        pstats.Stats(self.getstats()).sort_stats(sort).print_stats()
+
+    def run(self, cmd):
+        import __main__
+        d = __main__.__dict__
+        return self.runctx(cmd, d, d)
+
+    def runctx(self, cmd, globals, locals):
+        self.enable()
+        try:
+            exec(cmd, globals, locals)
+        finally:
+            self.disable()
+        return self
+
+    def runcall(self, func, *args, **kw):
+        self.enable()
+        try:
+            return func(*args, **kw)
+        finally:
+            self.disable()
+
+    def __enter__(self):
+        self.enable()
+        return self
+
+    def __exit__(self, *exc_info):
+        self.disable()
+
+
+# 模块级便捷函数（全局采样器；CPython 这一层是 _lsprof.Profiler 的方法，
+# 这里保持 v0.12 以来的模块级直调形态）
+def print_stats(sort=-1):
+    pstats.Stats(_cProfile.counts()).sort_stats(sort).print_stats()

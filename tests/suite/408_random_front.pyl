@@ -1,0 +1,78 @@
+# 408_random_front（2026-11-26）：random 脚本前端 + _random 内核——Random 类、choices、
+# 各分布的统计量、字符串种子可复现（生成器非梅森旋转，期望输出取本实现）
+import random, sys, math
+def mean(xs):
+    return sum(xs) / len(xs)
+def stdev(xs):
+    m = mean(xs)
+    return (sum((x - m) ** 2 for x in xs) / (len(xs) - 1)) ** 0.5
+def median(xs):
+    xs = sorted(xs)
+    n = len(xs)
+    return xs[n // 2] if n % 2 else (xs[n // 2 - 1] + xs[n // 2]) / 2
+print('mods:', sys.modules['random'].__name__, sys.modules['_random'].__name__)
+random.seed(42)
+a = [random.random() for _ in range(3)]
+random.seed(42)
+b = [random.random() for _ in range(3)]
+print('reproducible:', a == b, all(0.0 <= x < 1.0 for x in a))
+random.seed('hello')
+c = random.random()
+random.seed('hello')
+print('str seed reproducible:', c == random.random())
+print('range:', all(5 <= random.randint(5, 9) <= 9 for _ in range(200)),
+      all(random.randrange(6, 0, -2) in (6, 4, 2) for _ in range(200)),
+      all(random.randrange(10) in range(10) for _ in range(200)))
+print('uniform:', all(2.0 <= random.uniform(2.0, 3.0) < 3.0 for _ in range(500)))
+s = list(range(20))
+random.shuffle(s)
+print('shuffle is permutation:', sorted(s) == list(range(20)))
+print('sample:', len(random.sample(range(100), 7)) == len(set(random.sample(range(100), 7))),
+      sorted(random.sample(range(5), 5)) == list(range(5)))
+print('choice:', random.choice('abc') in 'abc', random.choice([7]) == 7)
+print('getrandbits:', all(0 <= random.getrandbits(9) < 512 for _ in range(300)), random.getrandbits(63) >= 0)
+print('randbytes:', len(random.randbytes(16)) == 16, type(random.randbytes(4)).__name__)
+r = random.choices(['a', 'b', 'c'], weights=[1, 1, 98], k=1000)
+print('choices weighted:', r.count('c') > 900, all(x in ('a', 'b', 'c') for x in r))
+r2 = random.choices(range(4), cum_weights=[1, 2, 3, 100], k=500)
+print('choices cum:', r2.count(3) > 470)
+print('choices equal:', all(x in (1, 2, 3) for x in random.choices([1, 2, 3], k=50)))
+try:
+    random.choices([1, 2], weights=[1])
+except ValueError:
+    print('choices len ValueError')
+try:
+    random.choices([1, 2], weights=[1, 1], cum_weights=[1, 2])
+except TypeError:
+    print('choices both TypeError')
+print('triangular:', all(0.0 <= random.triangular(0.0, 10.0, 2.5) <= 10.0 for _ in range(500)),
+      random.triangular(3.0, 3.0) == 3.0)
+N = 20000
+nv = [random.normalvariate(5.0, 2.0) for _ in range(N)]
+gs = [random.gauss(5.0, 2.0) for _ in range(N)]
+print('normalvariate mean/sd:', abs(mean(nv) - 5.0) < 0.1, abs(stdev(nv) - 2.0) < 0.1)
+print('gauss mean/sd:', abs(mean(gs) - 5.0) < 0.1, abs(stdev(gs) - 2.0) < 0.1)
+ex = [random.expovariate(2.0) for _ in range(N)]
+print('expovariate mean:', abs(mean(ex) - 0.5) < 0.03)
+ln = [random.lognormvariate(0.0, 0.5) for _ in range(N)]
+print('lognormvariate median:', abs(median(ln) - 1.0) < 0.05)
+gm = [random.gammavariate(3.0, 2.0) for _ in range(N)]
+print('gammavariate mean:', abs(mean(gm) - 6.0) < 0.2)
+bv = [random.betavariate(2.0, 5.0) for _ in range(N)]
+print('betavariate mean:', abs(mean(bv) - 2.0 / 7.0) < 0.01)
+vm_ = [random.vonmisesvariate(0.0, 4.0) for _ in range(N)]
+print('vonmises range:', all(0.0 <= t < 2 * math.pi for t in vm_))
+pv = [random.paretovariate(2.0) for _ in range(N)]
+print('paretovariate mean:', abs(mean(pv) - 2.0) < 0.2)
+wb = [random.weibullvariate(1.0, 5.0) for _ in range(N)]
+print('weibullvariate mean:', abs(mean(wb) - 0.9182) < 0.03)
+inst = random.Random(7)
+print('Random class:', 0.0 <= inst.random() < 1.0, 1 <= inst.randint(1, 3) <= 3, inst.randrange(10) in range(10),
+      inst.choice('xy') in 'xy', 0.0 <= inst.uniform(0.0, 1.0) < 1.0, len(inst.sample(range(9), 3)) == 3)
+L = [1, 2, 3]
+print('shuffle returns None:', inst.shuffle(L) is None, sorted(L) == [1, 2, 3])
+try:
+    random.seed([])
+except TypeError:
+    print('seed TypeError')
+print('const:', random.NV_MAGICCONST > 0, abs(random.TWOPI - 6.283185307179586) < 1e-12)

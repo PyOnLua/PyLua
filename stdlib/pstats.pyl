@@ -1,0 +1,84 @@
+# pstats —— 剖析报表（CPython pstats.py 的精简同形前端）
+# 输入是 cProfile 的样本直方图（函数名 → 样本数）。CPython 的五元组
+# (cc, nc, tt, ct, callers) 在这里只有一列样本数，所以：
+#   - sort_stats 的 'calls'/'tottime'/'cumtime' 都按样本数排序；
+#   - strip_dirs/reverse_order 等链式方法保留（名字已是裸函数名，strip_dirs 无事可做）。
+import re
+
+
+class Stats:
+    def __init__(self, *args):
+        self.data = {}
+        for a in args:
+            if isinstance(a, dict):
+                d = a
+            elif hasattr(a, 'getstats'):
+                d = a.getstats()
+            else:
+                raise TypeError('pstats.Stats: expected a Profile or a dict of samples')
+            for k in d:
+                self.data[k] = self.data.get(k, 0) + d[k]
+        self.total = sum(self.data.values())
+        self.sort = 'samples'
+
+    # 链式方法：返回 self
+    def sort_stats(self, key='name'):
+        if key is None or key == -1:
+            key = 'samples'
+        elif isinstance(key, int):
+            # CPython 列号：0/2/3 = 计数·自耗时·累计耗时，1 = 调用者
+            key = 'name' if key == 1 else 'samples'
+        if key not in ('samples', 'name', 'calls', 'tottime', 'cumtime', 'ncalls'):
+            raise ValueError('pstats.Stats.sort_stats: unknown sort key %r' % (key,))
+        self.sort = key
+        return self
+
+    def reverse_order(self):
+        self.sort = '-' + self.sort
+        return self
+
+    def strip_dirs(self):
+        return self
+
+    def get_stats(self):
+        return dict(self.data)
+
+    def _rows(self):
+        if self.sort.lstrip('-') == 'name':
+            rows = sorted(self.data.items(), key=lambda kv: kv[0])
+        else:
+            rows = sorted(self.data.items(), key=lambda kv: -kv[1])
+        if self.sort.startswith('-'):
+            rows.reverse()
+        return rows
+
+    # amount：整数=前 N 行；0~1 的小数=占比前 amount 的行；字符串=只看名字含该子串的行
+    def print_stats(self, *amount):
+        rows = self._rows()
+        if len(amount) == 1:
+            a = amount[0]
+            if isinstance(a, str):
+                rows = [kv for kv in rows if re.search(a, kv[0])]
+            elif isinstance(a, float) and 0.0 < a < 1.0:
+                limit = int(self.total * a)
+                acc = 0
+                cut = []
+                for kv in rows:
+                    cut.append(kv)
+                    acc += kv[1]
+                    if acc >= limit:
+                        break
+                rows = cut
+            elif isinstance(a, int):
+                if a < 0:
+                    a = 0
+                rows = rows[:a]
+        elif len(amount) > 1:
+            raise TypeError('pstats.Stats.print_stats: at most one restriction')
+        if self.total == 0:
+            print('cProfile: no samples (enable() first, run, then print_stats)')
+            return self
+        print('cProfile: %d samples' % (self.total,))
+        for name, n in rows:
+            print('  %6.2f%% %8d  %s' % (100.0 * n / self.total, n, name))
+        return self

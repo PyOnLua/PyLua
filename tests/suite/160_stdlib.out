@@ -5,7 +5,7 @@
 3
 datetime
 True
-a/b/c
+a\b\c
 /b
 z.txt
 

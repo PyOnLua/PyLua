@@ -2322,6 +2322,8 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->prim_types[PK_CSVDIALECT] = new_prim_type(*vm, "Dialect", PK_CSVDIALECT);  // _csv（2026-11-24 csv 轮）
   vm->prim_types[PK_CSVREADER] = new_prim_type(*vm, "reader", PK_CSVREADER);
   vm->prim_types[PK_CSVWRITER] = new_prim_type(*vm, "writer", PK_CSVWRITER);
+  vm->prim_types[PK_REGEX] = new_prim_type(*vm, "Pattern", PK_REGEX);  // re（2026-11-26：此前缺失——type(pat) 返回空指针即崩）
+  vm->prim_types[PK_REMATCH] = new_prim_type(*vm, "Match", PK_REMATCH);
   vm->frozenset_type = new_prim_type(*vm, "frozenset", PK_SET);
   // bool <: int
   vm->prim_types[PK_BOOL] = new_prim_type_with_base(*vm, "bool", PK_BOOL, vm->prim_types[PK_INT]);
@@ -2447,9 +2449,9 @@ void vm_bootstrap(VM& vm) {
   rt_run_prelude(vm);       // 异常类层级（re.error 的基类在此建立）
   rt_register_re(vm);       // re 模块
   rt_register_zlib(vm);     // zlib 模块（v0.13，miniz 底座；error 类同 re 时序）
-  rt_register_decimal_core(vm);  // __decimal 模块（v0.15，libmpdec 底座；信号类由脚本
+  rt_register_decimal_core(vm);  // _decimal 模块（v0.15，libmpdec 底座；信号类由脚本
                                  // decimal.pyl 运行期注册——无 prelude 时序依赖）
-  rt_register_base64_core(vm);   // __base64 模块（编解码内核；base64.pyl 前端懒载）
+  rt_register_base64_core(vm);   // _base64 模块（编解码内核；base64.pyl 前端懒载）
   rt_register_csv(vm);          // _csv 模块（2026-11-24 csv 轮；Error 类同 re/zlib 时序）
   rt_run_script_modules(vm);
 }

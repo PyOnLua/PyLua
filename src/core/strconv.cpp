@@ -120,7 +120,7 @@ Str* format_value(VM& vm, Value v, Str* spec) {
     }
   }
   // v0.15：decimal __format__——prim 类型 dict 钩子（脚本 decimal.pyl 经
-  // __decimal._set_format_hook 挂入；format 引擎在脚本层，数值核心留原生）
+  // _decimal._set_format_hook 挂入；format 引擎在脚本层，数值核心留原生）
   if (v_is_decimal(v)) {
     Value f = VAL_UNDEF;
     Type* t = vm.prim_types[PK_DECIMAL];

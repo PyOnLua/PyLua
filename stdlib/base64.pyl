@@ -1,8 +1,8 @@
 # base64 —— RFC 4648 / Ascii85 编解码（CPython 3.12 对齐）
-# 双层构成（2026-11-24，__decimal 同型分层）：本文件 = 公共 API/参数粘合前端
+# 双层构成（2026-11-24，_decimal 同型分层）：本文件 = 公共 API/参数粘合前端
 #（altchars·validate·urlsafe·map01·adobe 框·wrapcol·pad·旧式文件接口）；编解码
-# 热循环在内置原生模块 __base64（编进宿主，非 .pil——ctypes 同型分层但底座内置）。
-# import base64 触发本文件 → import __base64 缓存命中（bootstrap 期注册）。
+# 热循环在内置原生模块 _base64（编进宿主，非 .pil——ctypes 同型分层但底座内置）。
+# import base64 触发本文件 → import _base64 缓存命中（bootstrap 期注册）。
 #
 # 语义对齐要点（对拍 CPython 3.12）：
 # - b64decode(validate=False) 跳过非字母字符再校验填充（binascii lenient 同型）；
@@ -13,7 +13,7 @@
 # 本就是 ValueError 子类，except ValueError 两侧恒真）；altchars/map01 长度校验
 # 用 ValueError（CPython 为裸 assert）；无 memoryview。
 
-import __base64
+import _base64
 import sys
 
 _b32alphabet = b'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'
@@ -44,7 +44,7 @@ def _bytes_from_decode_data(s):
 
 def b64encode(s, altchars=None):
     _input_type_check(s)
-    return __base64.b64_encode(s, altchars)
+    return _base64.b64_encode(s, altchars)
 
 
 def b64decode(s, altchars=None, validate=False):
@@ -53,7 +53,7 @@ def b64decode(s, altchars=None, validate=False):
         altchars = _bytes_from_decode_data(altchars)
         if len(altchars) != 2:
             raise ValueError('altchars must be a 2-byte string')  # CPython 为 assert
-    return __base64.b64_decode(s, altchars, validate)
+    return _base64.b64_decode(s, altchars, validate)
 
 
 def standard_b64encode(s):
@@ -66,7 +66,7 @@ def standard_b64decode(s):
 
 def urlsafe_b64encode(s):
     _input_type_check(s)
-    return __base64.b64_encode(s, b'-_')
+    return _base64.b64_encode(s, b'-_')
 
 
 def urlsafe_b64decode(s):
@@ -77,7 +77,7 @@ def urlsafe_b64decode(s):
 
 def b32encode(s):
     _input_type_check(s)
-    return __base64.b32_encode(s, _b32alphabet)
+    return _base64.b32_encode(s, _b32alphabet)
 
 
 def b32decode(s, casefold=False, map01=None):
@@ -86,41 +86,41 @@ def b32decode(s, casefold=False, map01=None):
         map01 = _bytes_from_decode_data(map01)
         if len(map01) != 1:
             raise ValueError('map01 must be a 1-byte string')  # CPython 为 assert
-    return __base64.b32_decode(s, _b32alphabet, casefold, map01)
+    return _base64.b32_decode(s, _b32alphabet, casefold, map01)
 
 
 def b32hexencode(s):
     _input_type_check(s)
-    return __base64.b32_encode(s, _b32hexalphabet)
+    return _base64.b32_encode(s, _b32hexalphabet)
 
 
 def b32hexdecode(s, casefold=False):
     s = _bytes_from_decode_data(s)
-    return __base64.b32_decode(s, _b32hexalphabet, casefold, None)
+    return _base64.b32_decode(s, _b32hexalphabet, casefold, None)
 
 
 # ---------------- base16（RFC 4648 §8） ----------------
 
 def b16encode(s):
     _input_type_check(s)
-    return __base64.b16_encode(s)
+    return _base64.b16_encode(s)
 
 
 def b16decode(s, casefold=False):
     s = _bytes_from_decode_data(s)
-    return __base64.b16_decode(s, casefold)
+    return _base64.b16_decode(s, casefold)
 
 
 # ---------------- base85（RFC 1924） ----------------
 
 def b85encode(s):
     _input_type_check(s)
-    return __base64.b85_encode(s)
+    return _base64.b85_encode(s)
 
 
 def b85decode(b):
     b = _bytes_from_decode_data(b)
-    return __base64.b85_decode(b)
+    return _base64.b85_decode(b)
 
 
 # ---------------- Ascii85 ----------------
@@ -131,7 +131,7 @@ def a85encode(b, foldspaces=False, wrapcol=0, pad=False, adobe=False):
         # 预补零至 4 倍数（CPython 内补零的同型前置——z 折叠路径等价：内核只见
         # 对齐数据、不截尾）
         b = b + b'\0' * (-len(b) % 4)
-    encoded = __base64.a85_encode(b, foldspaces)
+    encoded = _base64.a85_encode(b, foldspaces)
     if adobe:
         encoded = b'<~' + encoded + b'~>'
     if wrapcol > 0:
@@ -157,7 +157,7 @@ def a85decode(b, foldspaces=False, adobe=False, ignorechars=b' \t\n\r\v'):
             b = b[2:-2]  # Strip off start/end markers
         else:
             b = b[:-2]
-    return __base64.a85_decode(b, foldspaces, ignorechars)
+    return _base64.a85_decode(b, foldspaces, ignorechars)
 
 
 # ---------------- 整缓冲 + 旧式文件接口 ----------------
@@ -166,14 +166,14 @@ def encodebytes(s):
     _input_type_check(s)
     out = bytearray()
     for i in range(0, len(s), _MAXBINSIZE):
-        out += __base64.b64_encode(s[i:i + _MAXBINSIZE], None)
+        out += _base64.b64_encode(s[i:i + _MAXBINSIZE], None)
         out += b'\n'
     return bytes(out)
 
 
 def decodebytes(s):
     _input_type_check(s)
-    return __base64.b64_decode(s, None, False)
+    return _base64.b64_decode(s, None, False)
 
 
 def encode(input, output=None):
@@ -187,4 +187,4 @@ def encode(input, output=None):
 def decode(input, output=None):
     if output is None:
         output = sys.stdout
-    output.write(__base64.b64_decode(input.read(), None, False))
+    output.write(_base64.b64_decode(input.read(), None, False))

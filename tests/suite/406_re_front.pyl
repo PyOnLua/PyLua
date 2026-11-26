@@ -1,0 +1,34 @@
+# 406_re_front（2026-11-26）：re 脚本前端 + _re 内核——模块级函数经编译缓存、
+# subn、Pattern/Match 类型对象、purge、带标志调已编译模式
+import re, sys
+print('mods:', sys.modules['re'].__name__, sys.modules['_re'].__name__)
+print(re.search(r'\d+', 'ab12cd').group(), re.match(r'a', 'ab'), re.fullmatch(r'a+', 'aaa').group())
+print(re.findall(r'(\w)(\d)', 'a1 b2'), re.split(r'[,;]', 'a,b;c', 1), re.sub(r'a', 'b', 'aba', 1))
+print(re.subn(r'a', 'b', 'abaca'), re.subn(r'a', 'b', 'abaca', 2))
+print(re.sub(r'(\w+) (\w+)', r'\2 \1', 'hi yo'), re.sub(r'\d', lambda m: str(int(m.group()) * 2), 'a1b2'))
+print([m.span() for m in re.finditer(r'\d', 'a1b22')], re.escape('a.b c'), re.I, re.I is re.IGNORECASE)
+print(re.split('a', 'b'), re.findall(r'x*', 'abc'), re.sub('x*', '-', 'abc'))
+try:
+    re.compile('(')
+except re.error as e:
+    print('re.error ok')
+try:
+    re.compile('(', 0)
+except re.error:
+    print('isinstance:', isinstance(e, re.error), isinstance(e, Exception))
+print(re.Pattern, re.Match, type(re.compile('a')) is re.Pattern, isinstance(re.search('a','a'), re.Match))
+p = re.compile('q')
+print(re.search(p, 'xqy').group(), p.search('xqy').group(), p.pattern(), p.groupindex())
+try:
+    re.search(p, 'x', re.I)
+except ValueError:
+    print('flags on compiled: ValueError')
+print(re.search(b'a', b'za').group(), re.search(rb'\d+', b'x7').start())
+import time
+re.purge()
+print(len(re._cache), re.MAXCACHE)
+for i in range(600):
+    re.compile('x%d' % i)
+print('evicted:', len(re._cache) < 512)
+print(type(re.compile('a')).__name__, type(re.search('a', 'a')).__name__)
+print(isinstance(re.compile('a'), re.Pattern), issubclass(re.Pattern, object))

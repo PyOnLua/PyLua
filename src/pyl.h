@@ -318,7 +318,7 @@ enum PrimKind : uint8_t {
   PK_BYTES, PK_BYTEARRAY,  // 尾部追加（v0.10）；bytearray 独立 PK（方法表含 append/extend）
   PK_CHANNEL, PK_THREAD,   // threads 模块（v0.10，尾部追加）
   PK_PLUGIN,               // 二进制扩展对象（loadlib，v0.12，尾部追加）
-  PK_DECIMAL, PK_DECCTX,   // decimal（v0.15，尾部追加；方法表挂 __decimal 模块轮注册）
+  PK_DECIMAL, PK_DECCTX,   // decimal（v0.15，尾部追加；方法表挂 _decimal 模块轮注册）
   PK_U32STR,               // u32str（2026-11-24 u32str 轮，尾部追加；方法表 u32str_methods.cpp）
   PK_CSVDIALECT, PK_CSVREADER, PK_CSVWRITER,  // _csv（2026-11-24 csv 轮，尾部追加；方法表 csv_mod.cpp）
   PK_MAX
@@ -533,7 +533,7 @@ struct VM {
   Dict* method_tables[PK_MAX];   // str/list/dict/tuple/range... 方法表
   Type* exc_types[EXC_KIND_COUNT];
   // decimal（v0.15）：当前 Context（T_DECCTX）+ 9 个信号异常类（脚本 decimal.pyl 经
-  // __decimal._use_exceptions 注册——值存此保 pyl_arith 隐式 context 路径零 dict 查找；
+  // _decimal._use_exceptions 注册——值存此保 pyl_arith 隐式 context 路径零 dict 查找；
   // 根扫描各挂一行/一圈）
   Value dec_ctx;
   Value dec_exc[9];
@@ -1113,8 +1113,8 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry);  // 返�
 void  pyl_zip_destroy(VM& vm);   // vm_destroy：读者 end + 落魄写态 finalize
 void  rt_register_zip(VM& vm);   // zipfile 底座 natives（__zip_* / __zipw_*；core/zip.cpp）
 void  rt_register_zlib(VM& vm);  // zlib 模块（runtime/zlib_mod.cpp）
-void  rt_register_decimal_core(VM& vm);  // __decimal 模块（decimal 核心原语；runtime/decimal_mod.cpp）
-void  rt_register_base64_core(VM& vm);   // __base64 模块（base64 编解码内核；runtime/base64_mod.cpp；前端 stdlib/base64.pyl）
+void  rt_register_decimal_core(VM& vm);  // _decimal 模块（decimal 核心原语；runtime/decimal_mod.cpp）
+void  rt_register_base64_core(VM& vm);   // _base64 模块（base64 编解码内核；runtime/base64_mod.cpp；前端 stdlib/base64.pyl）
 void  rt_register_csv(VM& vm);           // _csv 模块（csv 解析/写出内核；runtime/csv_mod.cpp；前端 stdlib/csv.pyl）
 // _csv 对象面（csv_mod.cpp；core/vm 经此委托，状态机不外泄）：
 //   Dialect 构造（vm.cpp prim_type_call PK_CSVDIALECT 分发）+ 只读属性拦截

@@ -91,8 +91,19 @@ MATH1(exp, exp(x))
 MATH1(log, log(x))
 MATH1(log2, log2(x))
 MATH1(log10, log10(x))
-MATH1(floor, (double)floor(x))
-MATH1(ceil, (double)ceil(x))
+// floor/ceil 返回 int（CPython 同；2026-11-26 修复：原走 MATH1 出 float——math.floor(2.7) 得 2.0，
+// 作列表下标即 TypeError）。inf → OverflowError、nan → ValueError（CPython 同）
+#define MATH1_INT(NAME, FN)                                                      \
+  static Value mm_##NAME(VM& vm, uint32_t args_base, int nargs, Dict*) {  /* notneedpin */ \
+    NA1();                                                                       \
+    double x = argd(vm, args_base, 0);                                           \
+    if (x != x) pyl_error(vm, EXC_VALUE, "cannot convert float NaN to integer"); \
+    if (!(x > -9.3e18 && x < 9.3e18))                                            \
+      pyl_error(vm, EXC_OVERFLOW, "int too large to convert to float");          \
+    return pyl_int(vm, (int64_t)FN(x));                                          \
+  }
+MATH1_INT(floor, floor)
+MATH1_INT(ceil, ceil)
 MATH1(fabs, fabs(x))
 MATH1(asin, asin(x))
 MATH1(acos, acos(x))
@@ -430,7 +441,7 @@ static Value sy_getdefaultencoding(VM& vm, uint32_t args_base, int nargs, Dict*)
   return v_ptrv(pyl_str_c(vm, "utf-8"));  // str 恒 UTF-8（语言不变量）
 }
 
-// v0.13：locale.getpreferredencoding() native 底座（__locale 模块）——系统首选
+// v0.13：locale.getpreferredencoding() native 底座（_locale 模块）——系统首选
 // 编码，进程级缓存（codec.cpp pyl_preferred_encoding；Win=GetACP"cp936" 形态 /
 // POSIX=nl_langinfo(CODESET)）。边界编码契约事实源：文件名/环境变量按该编码与
 // 内部 UTF-8 互转（os 族/open 已按此实现）
@@ -640,30 +651,8 @@ static Value pf_counts(VM& vm, uint32_t, int, Dict*) {  // notneedpin
                pyl_int(vm, (int64_t)kv.second));
   return v_ptrv(d);
 }
-// print_stats(top=20)：样本数降序直出（自研形态——cProfile 的最小观感对应物）
-static Value pf_print_stats(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
-  ProfState* p = prof_get(vm, false);
-  int64_t top = 20;
-  if (nargs >= 1 && !v_as_int64(vm, vm.co->stack[args_base], &top)) top = 20;
-  if (top < 1) top = 1;
-  if (!p || p->total == 0) {
-    fputs("cProfile: no samples (enable() first, run, then print_stats)\n", vm.out);
-    return VAL_NONE;
-  }
-  std::vector<std::pair<uint64_t, const std::string*>> rows;
-  for (auto& kv : p->counts) rows.push_back({kv.second, &kv.first});
-  std::sort(rows.begin(), rows.end(),
-            [](auto& a, auto& b) { return a.first != b.first ? a.first > b.first : *a.second < *b.second; });
-  fprintf(vm.out, "cProfile: %llu samples\n", (unsigned long long)p->total);
-  int64_t shown = 0;
-  for (auto& r : rows) {
-    if (shown++ >= top) break;
-    fprintf(vm.out, "  %6.2f%% %8llu  %s\n",
-            100.0 * (double)r.first / (double)p->total,
-            (unsigned long long)r.first, r.second->c_str());
-  }
-  return VAL_NONE;
-}
+
+// print_stats 在脚本前端（stdlib/cProfile.pyl）——报表是展示逻辑，不占原生。
 
 // ---------------- os（最小集） ----------------
 static Value os_getenv(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
@@ -1700,7 +1689,13 @@ static Value osp_isdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
   std::error_code ec;
   return fs::is_directory(osp_path(arg_str(vm, args_base, 0, "isdir")), ec) ? VAL_TRUE : VAL_FALSE;
 }
-// os.path.join：按 CPython 语义（Windows 照 ntpath.join、POSIX 照 posixpath.join；分隔符归一成 /）。
+
+// ---- os.path 热路径小函数（join/basename/dirname/splitext/abspath）：保留原生 ----
+// 2026-11-26 os 模块外置轮实测：脚本版 join 7.2µs / basename 5.5µs（原生 0.41 / 0.15）——逐字符
+// 循环与切片在 VM 里贵（切片 0.31µs/次）。这五个是 pathlib 等处的高频小函数，留原生并按 CPython
+// 语义（反斜杠输出）；normcase/isabs/split/splitroot/normpath/relpath 等冷函数在 stdlib/ntpath.pyl。
+
+// os.path.join：按 CPython ntpath.join / posixpath.join 语义（2026-11-26 中低危清单修正；同日 os 模块外置轮：
 // 2026-11-26（中低危清单）：此前"不做根路径重置 + 去尾斜杠"——join("/", "a") 得 'a'、
 // join("C:/x", "D:/y") 得 'C:/x/D:/y'、join("a", "b/") 丢掉尾斜杠
 #ifdef _WIN32
@@ -1779,13 +1774,13 @@ static Value osp_join(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notnee
       }
       drv = pd;  // 同一个盘、大小写不同：以本段为准
     }
-    if (!body.empty() && body.back() != '/' && body.back() != '\\') body += '/';
+    if (!body.empty() && body.back() != '\\' && body.back() != '/') body += '\\';
     body += pt;
   }
   std::string out = drv;  // 余部非空、无根、盘符不以冒号或分隔符结尾（UNC 头）→ 中间补一个分隔符
   if (!body.empty() && root.empty() && !drv.empty() && drv.back() != ':' && drv.back() != '/' &&
       drv.back() != '\\')
-    out += '/';
+    out += '\\';  // CPython ntpath.join：分隔符为反斜杠（2026-11-26 起；原为 '/'）
   out += root;
   out += body;
 #else
@@ -1806,54 +1801,121 @@ static Value osp_join(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notnee
 #endif
   return v_ptrv(pyl_str_new(vm, out.data(), (uint32_t)out.size(), false));
 }
-// 路径切分（'/' 与 '\\' 皆认；末分隔符右侧为 basename）
-static void osp_split(Str* p, uint32_t* sep_pos) {  // notneedpin
-  uint32_t last = 0;
-  for (uint32_t i = 0; i < p->len; i++)
-    if (p->data[i] == '/' || p->data[i] == '\\') last = i + 1;
-  *sep_pos = last;
+#ifdef _WIN32
+#define OSP_SEPS "/\\"
+#else
+#define OSP_SEPS "/"
+#endif
+static inline bool osp_issep(char c) {  // notneedpin
+#ifdef _WIN32
+  return c == '/' || c == '\\';
+#else
+  return c == '/';
+#endif
+}
+// basename/dirname 按 CPython ntpath.split / posixpath.split：先切出盘符·根（prefix），
+// 只在余部（tail）里找末分隔符；dirname = prefix + 余部头去尾分隔符（根保留——
+// dirname("C:/a") 得 "C:/"、dirname("/") 得 "/"）。2026-11-26 改（原整串扫描：根与
+// 盘符相对路径算错——basename("a:b") 曾得 "a:b"、dirname("/") 曾得 ""）
+static void osp_tail(Str* p, std::string& prefix, std::string& tail) {  // notneedpin
+#ifdef _WIN32
+  std::string drv, root;
+  osp_splitroot_win(p->data, p->len, drv, root, tail);
+  prefix = drv + root;
+#else
+  tail.clear();
+  if (p->len && p->data[0] == '/') {
+    prefix = "/";
+    tail.assign(p->data + 1, p->len - 1);
+  } else {
+    prefix.clear();
+    tail.assign(p->data, p->len);
+  }
+#endif
 }
 static Value osp_basename(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   NA1();
-  Str* p = arg_str(vm, args_base, 0, "basename");
-  uint32_t s;
-  osp_split(p, &s);
-  return v_ptrv(pyl_str_new(vm, p->data + s, p->len - s, false));
+  std::string prefix, tail;
+  osp_tail(arg_str(vm, args_base, 0, "basename"), prefix, tail);
+  size_t i = tail.find_last_of(OSP_SEPS);
+  std::string out = i == std::string::npos ? tail : tail.substr(i + 1);
+  return v_ptrv(pyl_str_new(vm, out.data(), (uint32_t)out.size(), false));
 }
 static Value osp_dirname(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   NA1();
-  Str* p = arg_str(vm, args_base, 0, "dirname");
-  uint32_t s;
-  osp_split(p, &s);
-  if (s <= 1) return v_ptrv(pyl_str_c(vm, ""));
-  return v_ptrv(pyl_str_new(vm, p->data, s - 1, false));  // 去末分隔符
+  std::string prefix, tail;
+  osp_tail(arg_str(vm, args_base, 0, "dirname"), prefix, tail);
+  size_t i = tail.find_last_of(OSP_SEPS);
+  std::string head = i == std::string::npos ? std::string() : tail.substr(0, i);
+  while (!head.empty() && osp_issep(head.back())) head.pop_back();
+  std::string out = prefix + head;
+  return v_ptrv(pyl_str_new(vm, out.data(), (uint32_t)out.size(), false));
 }
 static Value osp_splitext(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   (void)nargs;
   NA1();
   Str* p = arg_str(vm, args_base, 0, "splitext");
-  uint32_t s;
-  osp_split(p, &s);
-  // basename 内最后一个 '.'（前导 '.' 不算扩展名，如 ".bashrc"）
-  int64_t dot = -1;
-  for (uint32_t i = p->len; i > s; i--)
-    if (p->data[i - 1] == '.') {
-      if (i - 1 == s) break;  // 名首即点：无扩展名
-      dot = i - 1;
+  // 文件名内最后一个 '.'；名首到点之间若全是点（".bashrc"、".."）不算扩展名
+  //（CPython genericpath._splitext；2026-11-26 改——原只排除"点紧跟分隔符"，"..") 曾切成 (".", ".")）
+  size_t sep = p->len;
+  while (sep > 0 && !osp_issep(p->data[sep - 1])) sep--;
+  size_t dot = p->len;
+  while (dot > sep && p->data[dot - 1] != '.') dot--;
+  bool has_ext = false;  // 点之前（文件名内）有非点字符才算扩展名
+  for (size_t i = sep; dot > sep && i < dot - 1; i++)
+    if (p->data[i] != '.') {
+      has_ext = true;
       break;
     }
   Value items[2];
-  if (dot < 0) {
+  if (!has_ext) {
     items[0] = v_ptrv(p);
     items[1] = v_ptrv(pyl_str_c(vm, ""));
   } else {
-    items[0] = v_ptrv(pyl_str_new(vm, p->data, (uint32_t)dot, false));
-    items[1] = v_ptrv(pyl_str_new(vm, p->data + dot, p->len - (uint32_t)dot, false));
+    items[0] = v_ptrv(pyl_str_new(vm, p->data, (uint32_t)(dot - 1), false));
+    items[1] = v_ptrv(pyl_str_new(vm, p->data + dot - 1, p->len - (uint32_t)(dot - 1), false));
   }
   return v_ptrv(pyl_new_tuple(vm, items, 2));
 }
+
+// v0.12：绝对化 + 词法规范化（CPython abspath ≈ normpath(join(cwd, p))）
+// 2026-11-26 对齐 CPython：空串 → 当前目录；去尾分隔符（根 "D:\" / "/" / UNC 头保留——
+// abspath("x/") 得 "...\x"，原样保留 lexically_normal 的尾斜杠）
+static Value osp_abspath(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)nargs;
+  NA1();
+  std::error_code ec;
+  Str* in = arg_str(vm, args_base, 0, "abspath");
+  fs::path p = fs::absolute(osp_path(in->len ? in : pyl_str_c(vm, ".")), ec).lexically_normal();
+#ifdef _WIN32
+  std::string s = wide_result_u8(p.wstring());
+  // CPython ntpath.abspath 输出反斜杠：lexically_normal 产出的 '/' 统一改写（2026-11-26）
+  for (auto& ch : s)
+    if (ch == '/') ch = '\\';
+  // 去尾分隔符到根为止（CPython：abspath("x/") 得 "...\\x"；根 "D:\\"、"\\"、
+  // UNC 头 "\\\\host\\share\\" 保留）。rootlen = 根长度
+  size_t rootlen = 0;
+  if (s.size() >= 2 && s[1] == ':') rootlen = (s.size() >= 3 && s[2] == '\\') ? 3 : 2;
+  else if (s.size() >= 2 && s[0] == '\\' && s[1] == '\\') {
+    rootlen = 2;
+    int n = 0;
+    for (size_t k = 2; k < s.size() && n < 2; k++)
+      if (s[k] == '\\') {
+        n++;
+        rootlen = k + 1;
+      }
+  } else if (!s.empty() && s[0] == '\\')
+    rootlen = 1;
+  while (s.size() > rootlen && s.back() == '\\') s.pop_back();
+#else
+  std::string s = narrow_result_u8(p.string());
+  while (s.size() > 1 && s.back() == '/') s.pop_back();
+#endif
+  return v_ptrv(pyl_str_new(vm, s.data(), (uint32_t)s.size(), false));
+}
+
 static Value osp_getsize(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   NA1();
@@ -1982,20 +2044,7 @@ static Value os_walk(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(out);
 }
 
-// v0.12：绝对化 + 词法规范化（CPython abspath ≈ normpath(join(cwd, p))）
-static Value osp_abspath(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  (void)nargs;
-  NA1();
-  std::error_code ec;
-  fs::path p = fs::absolute(osp_path(arg_str(vm, args_base, 0, "abspath")), ec)
-                   .lexically_normal();
-#ifdef _WIN32
-  std::string s = wide_result_u8(p.wstring());
-#else
-  std::string s = narrow_result_u8(p.string());
-#endif
-  return v_ptrv(pyl_str_new(vm, s.data(), (uint32_t)s.size(), false));
-}
+
 
 // 依赖平台时间与文件系统 API，保留 native）
 
@@ -2060,7 +2109,9 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, time, "gmtime", tm_gmtime);
   mod_fn(vm, time, "mktime", tm_mktime);
 
-  Module* random = new_module(vm, "random");
+  // 模块名 _random（单下划线=原生内核：xorshift64* 的 9 个热小函数）；import random 走
+  // stdlib/random.pyl 前端（原样转出 + CPython random.py 的 Random 类/choices/分布函数）
+  Module* random = new_module(vm, "_random");
   mod_fn(vm, random, "random", rd_random);
   mod_fn(vm, random, "randint", rd_randint);
   mod_fn(vm, random, "seed", rd_seed);
@@ -2210,7 +2261,9 @@ void rt_register_stdlib(VM& vm) {
       init_venv_impl(vm, exe_dir.c_str());  // 无 cfg 时 impl 内部静默返回
   }
 
-  Module* os = new_module(vm, "os");
+  // 模块名 _os（单下划线=原生内核：系统调用 + 平台常量 + os.stat 底座）；import os 走
+  // stdlib/os.pyl 前端（转出内核 + os.path = ntpath/posixpath）。prelude 期直接 import _os
+  Module* os = new_module(vm, "_os");
   mod_fn(vm, os, "getenv", os_getenv);
   {  // 字符串常量（v0.4 修正：原为 0 参函数）
     Value sep = os_sep(vm, 0, 0, nullptr);
@@ -2249,9 +2302,11 @@ void rt_register_stdlib(VM& vm) {
     // 全是不重入的构造）——不是 GC 点，无需挂根（2026-11-25 起）；字段先清（gc_alloc 不清零）
     osp->name = nullptr;
     osp->globals = nullptr;
-    osp->name = pyl_str_c(vm, "os.path");
+    osp->name = pyl_str_c(vm, "_os.path");
     osp->globals = pyl_new_dict(vm);
     dict_set_str(vm, osp->globals, pyl_str_c(vm, "__name__"), v_ptrv(osp->name));
+    // 热小函数（join/basename/dirname/splitext/abspath）与访问文件系统的谓词都在此；
+    // normcase/isabs/split/splitroot/normpath/relpath 等冷函数在 stdlib/ntpath.pyl / posixpath.pyl
     mod_fn(vm, osp, "exists", osp_exists);
     mod_fn(vm, osp, "isfile", osp_isfile);
     mod_fn(vm, osp, "isdir", osp_isdir);
@@ -2260,7 +2315,7 @@ void rt_register_stdlib(VM& vm) {
     mod_fn(vm, osp, "dirname", osp_dirname);
     mod_fn(vm, osp, "splitext", osp_splitext);
     mod_fn(vm, osp, "getsize", osp_getsize);
-    mod_fn(vm, osp, "abspath", osp_abspath);  // v0.12
+    mod_fn(vm, osp, "abspath", osp_abspath);
     dict_set_str(vm, os->globals, pyl_str_c(vm, "path"), v_ptrv(osp));
   }
 
@@ -2289,9 +2344,9 @@ void rt_register_stdlib(VM& vm) {
     mod_fn(vm, sm, "registry", pyl_ser_registry);   // 只读取表（threads 合成基底等）
   }
 
-  {  // v0.13 台账轮：__locale native 底座——系统首选编码事实源（codec.cpp 进程级
+  {  // v0.13 台账轮：_locale native 底座——系统首选编码事实源（codec.cpp 进程级
      // 缓存）；脚本包 stdlib/locale.pyl 薄包装（LAZY 懒载，embed 经清单嵌入）
-    Module* lm = new_module(vm, "__locale");
+    Module* lm = new_module(vm, "_locale");
     mod_fn(vm, lm, "getpreferredencoding", loc_getpreferredencoding);
   }
 
@@ -2312,12 +2367,12 @@ void rt_register_stdlib(VM& vm) {
   }
 
   {  // v0.12：cProfile 采样器（gc_check 安全点采样顶帧 proto 名直方图）
-    Module* pm = new_module(vm, "cProfile");
+    // 模块名 _cProfile（单下划线=原生内核）；import cProfile 走 stdlib/cProfile.pyl 前端
+    Module* pm = new_module(vm, "_cProfile");
     mod_fn(vm, pm, "enable", pf_enable);
     mod_fn(vm, pm, "disable", pf_disable);
     mod_fn(vm, pm, "reset", pf_reset);
     mod_fn(vm, pm, "counts", pf_counts);
-    mod_fn(vm, pm, "print_stats", pf_print_stats);
   }
 
   // v0.13：zipfile 底座 natives——先于 prelude 脚本层（zipfile 模块经全局名消费）。
