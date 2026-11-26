@@ -56,6 +56,8 @@ enum NK : uint8_t {
   NK_ClassPat,                             // 类模式 Point(x=0)：a=类名(点分)；names=属性 kids=模式
   NK_PatAs,                                // as 模式 p as name：a=内层模式 str=捕获名（case 顶层专属）
   NK_Bytes,                                // bytes 字面量（v0.10）：str=字节序列（lexer 已解码转义）
+  NK_Ann,                                  // 注解语句 name: T [= v]（typing 轮阶段 5，PEP 649）：str=名；
+                                            // a=注解表达式；b=值表达式（可null）；ann_src=注解源码原文
 };
 
 struct Node {
@@ -87,6 +89,9 @@ struct Node {
   bool setlike = false;      // NK_Comp：集合推导式标志
   bool async_fn = false;     // NK_Def：async def
   bool async_stmt = false;   // NK_With/NK_For：async with/for（v0.12）
+  Node* ann = nullptr;       // 注解表达式（typing 轮阶段 5，PEP 649）：NK_ArgDef（形参注解）/ NK_Def（返回
+                             // 注解）/ NK_Ann（同 a）。编译成"注解 thunk"——取 __annotations__ 时才求值
+  Str* ann_src = nullptr;    // 注解源码原文（与 ann 配对——源码串格式 Format.STRING 的数据来源）
   Str* annot = nullptr;      // NK_Def（v0.12）：注解源码串（ 分隔 name/src 对，含 return）（v0.8——协程函数，调用产 coroutine；await 语法仅其体内合法）
 };
 

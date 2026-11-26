@@ -311,6 +311,52 @@ class ellipsis:
 Ellipsis = ellipsis()
 del ellipsis
 
+# ---- 注解模型（PEP 649/749，2026-11-27 typing 轮阶段 5）----
+# 编译器给每条注解生成一个 thunk（捕获定义处作用域的嵌套函数），登记进所属作用域的 __annotate__(format)：
+#   · 带注解的 def：__ann_add__(None, 名, 源码, thunk, '所属限定名') 逐条 → fn.__annotate__ = 结果
+#   · 模块 / 类体的 `x: T`：__annotate__ = __ann_add__(__annotate__, 'x', 源码, thunk, '所属限定名')
+#     （作用域开头已置 __annotate__ = None；首条被执行的注解语句把它换成函数）
+# __annotations__ 的惰性求值与缓存在解释器里（object.cpp：首次访问才调 __annotate__(1)，结果缓存；
+# 赋值即替换缓存并把 __annotate__ 置 None；删除后下次重算）。格式值同 annotationlib.Format：
+#   1 = VALUE 求值；4 = STRING 源码原文；3 = FORWARDREF 求值、名字解析不了（NameError）的整条收成
+#   annotationlib.ForwardRef(源码)——CPython 3.15 同型
+def __ann_new__(owner):
+    reg = []
+    me = [None]  # 闭包持有的自引用：__annotate__ 运行时经它读自己身上的 __ann_owner__（所属对象）
+    def __annotate__(format=1):
+        out = {}
+        if format == 4:
+            for name, src, thunk in reg:
+                out[name] = src
+        elif format == 3:
+            # 所属对象（解释器 / annotationlib 在调用前写到本函数的 __ann_owner__ 上）随 ForwardRef 走：
+            # 它参与相等判定与 repr，evaluate() 缺命名空间时也从它取（CPython 同）
+            import annotationlib
+            owner_obj = getattr(me[0], '__ann_owner__', None)
+            for name, src, thunk in reg:
+                try:
+                    out[name] = thunk()
+                except NameError:
+                    out[name] = annotationlib.ForwardRef(src, owner=owner_obj, is_argument=False)
+        elif format == 1:
+            for name, src, thunk in reg:
+                out[name] = thunk()
+        else:
+            raise ValueError('Unsupported format %r' % (format,))
+        return out
+    me[0] = __annotate__
+    __annotate__.__ann_reg__ = reg
+    __annotate__.__qualname__ = owner + '.__annotate__' if owner else '__annotate__'
+    return __annotate__
+
+
+def __ann_add__(ann, name, src, thunk, owner):
+    if ann is None:
+        ann = __ann_new__(owner)
+        ann.__module__ = thunk.__module__
+    ann.__ann_reg__.append((name, src, thunk))
+    return ann
+
 # help()（2026-11-22）：读 __doc__（模块全局/类属性；函数位缺属性承载为已知缺口）
 def help(obj):
     name = getattr(obj, '__name__', None)

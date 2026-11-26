@@ -1082,9 +1082,10 @@ int    pyl_code_reg_bound(const Instruction* code, uint32_t n);
 
 // .plc 序列化（compiler/serial.cpp）；plain=true 输出明文（调试），默认 M6 加密；
 // strip=true 脱敏（source/module_name 泛化——防诊断信息泄露，推荐搭配加密）。
-// 版本：明文 8 / 加密 9（v8 起每 Proto 尾部追加 doc、qualname、first_line）；旧 1–7 仍可读
-#define PYL_PLC_VER_PLAIN 8
-#define PYL_PLC_VER_CRYPT 9
+// 版本：明文 10 / 加密 11（v8 起 .plc 追加 doc、qualname、first_line；v10 起注解改为 thunk 子 proto +
+// __annotate__ 惰性求值——typing 轮阶段 5）。v10 之前的缓存一律拒收（旧注解模型，视同陈旧重编译）
+#define PYL_PLC_VER_PLAIN 10
+#define PYL_PLC_VER_CRYPT 11
 bool pyl_serialize(VM& vm, Proto* p, const char* path, bool plain = false, bool strip = false);
 Proto* pyl_deserialize(VM& vm, const char* path);
 // v0.13：内存源变体（.plz 内 .plc 导入共用；data 归调用方，origin 仅诊断用）

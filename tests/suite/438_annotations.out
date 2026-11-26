@@ -1,0 +1,34 @@
+{'x': <class 'int'>, 'y': 'Str', 'args': <class 'tuple'>, 'kw': <class 'dict'>, 'return': <class 'list'>}
+{'x': 'int', 'y': 'Str', 'args': 'tuple', 'kw': 'dict', 'return': 'list'}
+{'x': <class 'int'>, 'y': 'Str', 'args': <class 'tuple'>, 'kw': <class 'dict'>, 'return': <class 'list'>}
+{} None {} {}
+late -> NameError: name 'Missing1' is not defined
+ForwardRef False False <class 'int'>
+Missing1 None False False
+evaluate-missing -> NameError: name 'Missing1' is not defined
+{'a': 'Missing1', 'b': 'int'}
+{'a': <class 'int'>, 'b': 'Str', 'c': <class '__main__.Later'>} True False
+{'a': 'int', 'b': 'Str', 'c': 'Later'}
+{} None False
+{} None
+__annotate__ f.__annotate__ C.__annotate__ __main__
+{'q': 1} None
+{} {}
+{'z': 2} None {'z': 2}
+{}
+{'v1': 'int', 'v2': 'Str'} {'v1': <class 'int'>, 'v2': 'Str'} True
+{'k': 3} True {'k': '3'}
+{}
+{'a': <class 'int'>, 'return': <class 'int'>} outer.<locals>.inner.__annotate__
+{'x': <class 'int'>}
+doc 5 {'fld': <class 'int'>}
+1 None
+{'p': 'str'} {'p': <class 'str'>}
+fn del {} None
+cls del uncached -> AttributeError: __annotations__
+cls del cached {} None False
+{'x': <class 'str'>} True
+fmt0 -> ValueError: Unsupported format 0
+fmt5 -> ValueError: Unsupported format 5
+1 4 3 1 True 3 1 <Format.FORWARDREF: 3>
+({'a': 'int', 'b': "'X'", 'rest': 'tuple', 'return': 'list'}, {'n': 'int'}, {'a': 'int', 'b': "'X'", 'rest': 'tuple', 'return': 'list'})

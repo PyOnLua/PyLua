@@ -3522,6 +3522,27 @@ Value pyl_make_module_fn(VM& vm, Proto* p, Dict* env) {
   return v_ptrv(fn);
 }
 
+// 主脚本的模块对象登记进 sys.modules['__main__']（CPython 同；typing 轮阶段 5 顺带补——模块级注解要经
+// 模块对象的 __annotations__ 取）。模块的 globals 就是主脚本的全局表，所以 `sys.modules['__main__'].__dict__
+// is globals()` 成立。REPL 多次调用沿用同一 env → 同一模块对象；换了 env 就换登记
+static void register_main_module(VM& vm, Dict* env) {
+  Str* kmain = pyl_str_c(vm, "__main__");
+  Value nm = VAL_UNDEF;
+  if (!dict_get_str(vm, env, pyl_str_c(vm, "__name__"), &nm) || nm != v_ptrv(kmain))
+    return;  // 不是主脚本环境（宿主自带的 env 另有模块名）
+  Value cur = VAL_UNDEF;
+  if (dict_get_str(vm, vm.modules, kmain, &cur) && v_is_ptr(cur) && v_ptr(cur)->tt == T_MODULE &&
+      ((Module*)v_ptr(cur))->globals == env)
+    return;
+  // 构造到登记之间只有分配——不是 GC 点；字段先清（gc_alloc 不清零，半建对象被回收扫到时不读垃圾）
+  Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
+  m->name = nullptr;
+  m->globals = nullptr;
+  m->name = kmain;
+  m->globals = env;
+  dict_set_str(vm, vm.modules, kmain, v_ptrv(m));  // 登记（m 转 modules 生根）
+}
+
 Value pyl_call_string(VM& vm, const char* src, uint32_t len, const char* chunkname) {
   Proto* p = pyl_compile(vm, src, len, chunkname, "__main__");
   if (!p) pyl_error(vm, EXC_VALUE, "compilation failed: %s", chunkname ? chunkname : "<string>");
@@ -3532,6 +3553,7 @@ Value pyl_call_string(VM& vm, const char* src, uint32_t len, const char* chunkna
   Dict* env = pyl_new_dict(vm);
   scope.keep(v_ptrv(env));
   dict_set_str(vm, env, pyl_str_c(vm, "__name__"), v_ptrv(pyl_str_c(vm, "__main__")));
+  register_main_module(vm, env);
   return pyl_call(vm, pyl_make_module_fn(vm, p, env), nullptr, 0);
 }
 
@@ -3544,6 +3566,7 @@ int pyl_run_proto(VM& vm, Proto* p, Dict* env) {
     scope.keep(v_ptrv(env));
     dict_set_str(vm, env, pyl_str_c(vm, "__name__"), v_ptrv(pyl_str_c(vm, "__main__")));
   }
+  register_main_module(vm, env);
   return pyl_run_function(vm, pyl_make_module_fn(vm, p, env));
 }
 
@@ -3557,6 +3580,7 @@ int pyl_run_source_env(VM& vm, const char* src, uint32_t len, const char* chunkn
   Value have;
   if (!dict_get_str(vm, env, pyl_str_c(vm, "__name__"), &have))
     dict_set_str(vm, env, pyl_str_c(vm, "__name__"), v_ptrv(pyl_str_c(vm, "__main__")));
+  register_main_module(vm, env);
   return pyl_run_function(vm, pyl_make_module_fn(vm, p, env));
 }
 
@@ -3569,6 +3593,7 @@ int pyl_run_source(VM& vm, const char* src, uint32_t len, const char* chunkname)
   Dict* env = pyl_new_dict(vm);
   scope.keep(v_ptrv(env));
   dict_set_str(vm, env, pyl_str_c(vm, "__name__"), v_ptrv(pyl_str_c(vm, "__main__")));
+  register_main_module(vm, env);
   return pyl_run_function(vm, pyl_make_module_fn(vm, p, env));
 }
 

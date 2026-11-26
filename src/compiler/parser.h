@@ -26,7 +26,8 @@ struct Parser {
   const char* annot_src = nullptr;  // v0.12：源码串（注解回切；null=子解析场景无注解）
   uint32_t annot_src_len = 0;
   bool in_fn_body = false;      // 2026-11-22 PEP 526：函数体内裸注解语句无运行时效应（丢弃）
-  int ann_stmt_count = 0;       // 模块/类体的注解语句计数（懒注入 __annotations__={} 依据）
+  int ann_stmt_count = 0;       // 模块/类体的注解语句计数（先置 __annotate__ = None 的依据）
+  bool future_annotations = false;  // 模块顶部有 from __future__ import annotations（PEP 563）：注解恒为源码串
 
   Parser(VM& v, std::vector<Token> t, NodeArena& ar, const char* name,
          const char* asrc = nullptr, uint32_t asrc_len = 0)
@@ -109,19 +110,42 @@ struct Parser {
       if (at(TK_INDENT) || at(TK_DEDENT)) { err = {cur().line, "unexpected indent"}; return nullptr; }
       Node* s = parse_statement();
       if (!s) return nullptr;
+      // from __future__ import annotations（PEP 563）：其后全模块的注解恒为源码串（见 ann_node）
+      if (s->kind == NK_ImportFrom && s->str && str_eq(s->str, pyl_str_c(vm, "__future__"))) {
+        for (Str* fn : s->names)
+          if (fn && str_eq(fn, pyl_str_c(vm, "annotations"))) future_annotations = true;
+      }
       m->kids.push_back(s);
     }
     desugar_docstring(m->kids, 0);
-    if (ann_stmt_count > 0) {  // 模块级 PEP 526：懒注入 __annotations__ = {} 全局
-      Node* tgt = nd(NK_Name);
-      tgt->str = pyl_str_c(vm, "__annotations__");
-      Node* de = nd(NK_DictE);
-      Node* a = nd(NK_Assign);
-      a->kids.push_back(tgt);
-      a->a = de;
-      m->kids.insert(m->kids.begin(), a);
-    }
+    if (ann_stmt_count > 0)  // 模块含注解语句（PEP 649）：先置 __annotate__ = None
+      m->kids.insert(m->kids.begin(), mk_annotate_none());
     return m;
+  }
+
+  // PEP 649（typing 轮阶段 5）：作用域含注解语句时先置 __annotate__ = None；每条被执行的注解语句由
+  // codegen 生成 __annotate__ = __ann_add__(__annotate__, 'name', '源码', thunk)——首条把 None 换成
+  // 函数，其后逐条追加。于是 __annotate__ 只含"已执行到"的注解，且求值推迟到取 __annotations__ 时
+  Node* mk_annotate_none() {
+    Node* tgt = nd(NK_Name);
+    tgt->str = pyl_str_c(vm, "__annotate__");
+    Node* a = nd(NK_Assign);
+    a->kids.push_back(tgt);
+    a->a = nd(NK_None);
+    return a;
+  }
+
+  // 注解表达式节点（typing 轮阶段 5）。raw=注解源码原文。PEP 563（from __future__ import annotations）
+  // 下换成源码串字面量——求值格式得到的即源码串（CPython 同）。返回 pair：<表达式节点, 源码串格式用的串>：
+  // 后者默认取原文；字符串字面量注解给字符串本身（CPython 3.15 的源码串格式如此），PEP 563 下仍给原文
+  std::pair<Node*, Str*> ann_node(Node* e, Str* raw) {
+    if (future_annotations) {
+      Node* s = nd(NK_Str);
+      s->str = raw;
+      s->line = e->line;
+      return {s, raw};
+    }
+    return {e, e->kind == NK_Str ? e->str : raw};
   }
 
   Node* parse_block() {
@@ -294,32 +318,17 @@ struct Parser {
     return false;
   }
 
-  // PEP 526：`name: T [ = value ]`——脱糖为 __annotations__['name'] = '<T 源码串>'。
-  // 模块/类体：懒注入 __annotations__ = {} 首语句（parse_module/parse_class 计数触发；
-  // 嵌套类会令外层也带空字典——无害口径）。函数体：裸注解丢弃（CPython 同无运行时
-  // 效应），带值则仅赋值。
-  Node* mk_ann_record(Str* name, Str* anns) {
-    Node* anns_name = nd(NK_Name);
-    anns_name->str = pyl_str_c(vm, "__annotations__");
-    Node* key = nd(NK_Str);
-    key->str = name;
-    Node* sub = nd(NK_Subscript);
-    sub->a = anns_name;
-    sub->b = key;
-    Node* val = nd(NK_Str);
-    val->str = anns;
-    Node* a = nd(NK_Assign);
-    a->kids.push_back(sub);
-    a->a = val;
-    return a;
-  }
+  // 注解语句 `name: T [ = value ]`（PEP 526；typing 轮阶段 5 改按 PEP 649）：保留注解的表达式树与源码
+  // 原文，交给 codegen 编成 NK_Ann——模块/类体里生成 __annotate__ = __ann_add__(…)（求值推迟到取
+  // __annotations__ 时）；函数体里裸注解无运行时效应（CPython 同），带值只做赋值
   Node* parse_annassign() {
     Str* name = cur().str;
     uint32_t nline = cur().line;
     advance();  // name
     advance();  // ':'
     uint32_t start = cur().src_pos;
-    if (!parse_expr()) return nullptr;  // 注解不求值——只回切源码串（v0.12 同型）
+    Node* ann = parse_expr();
+    if (!ann) return nullptr;
     uint32_t end = cur().kind == TK_EOF ? annot_src_len : cur().src_pos;
     Str* anns = pyl_str_c(vm, "");
     if (annot_src && end > start && end <= annot_src_len) {
@@ -329,28 +338,19 @@ struct Parser {
         len--;  // 尾部空白剥离（索引须带 start 基址——曾漏致剥离失效）
       if (len) anns = pyl_str_new(vm, annot_src + start, len, false);
     }
+    Node* a = nd(NK_Ann);
+    a->str = name;
+    a->line = nline;
+    auto an = ann_node(ann, anns);
+    a->a = an.first;
+    a->ann_src = an.second;  // 字符串字面量：给字符串本身
     if (at_op(P_ASSIGN)) {
       advance();
-      Node* value = parse_expr();
-      if (!value) return nullptr;
-      Node* tgt = nd(NK_Name);
-      tgt->str = name;
-      tgt->line = nline;
-      Node* a1 = nd(NK_Assign);
-      a1->kids.push_back(tgt);
-      a1->a = value;
-      if (!in_fn_body) {
-        ann_stmt_count++;
-        Node* blk = nd(NK_Block);
-        blk->kids.push_back(a1);
-        blk->kids.push_back(mk_ann_record(name, anns));
-        return blk;
-      }
-      return a1;  // 函数体：仅赋值（注解丢弃）
+      a->b = parse_expr();
+      if (!a->b) return nullptr;
     }
-    if (in_fn_body) return nd(NK_Pass);
-    ann_stmt_count++;
-    return mk_ann_record(name, anns);
+    if (!in_fn_body) ann_stmt_count++;
+    return a;
   }
 
   Node* parse_simple_statement() {
@@ -615,20 +615,27 @@ struct Parser {
     n->str = cur().str;
     advance();
     if (!expect_op(P_LP, "'('")) return nullptr;
-    // 参数注解 a: int（v0.12：源码串形态保留——PEP 563 同型恒字符串不求值；
-    // 回切 [表达式首 token src_pos, 下一 token src_pos) 的源码原文）
-    struct AnnCap { Str* n; uint32_t s, e; };
-    std::vector<AnnCap> annot_caps;
-    auto cap_annot = [&](Str* pname) -> bool {
-      if (at_op(P_COLON)) {
-        advance();
-        uint32_t start = cur().src_pos;
-        if (!parse_expr()) return false;
-        uint32_t end = cur().kind == TK_EOF ? annot_src_len : cur().src_pos;
-        if (annot_src && end > start && end <= annot_src_len)
-          annot_caps.push_back({pname, start, end});
-        return true;
-      }
+    // 参数注解 a: int（typing 轮阶段 5，PEP 649）：保留表达式树（pa->ann，codegen 编成注解 thunk，
+    // 取 __annotations__ 时才求值）+ 源码原文（pa->ann_src：回切 [表达式首 token src_pos, 下一 token
+    // src_pos) 并去尾随空白——源码串格式的数据来源）
+    auto annot_text = [&](uint32_t start) -> Str* {
+      uint32_t end = cur().kind == TK_EOF ? annot_src_len : cur().src_pos;
+      if (!annot_src || end <= start || end > annot_src_len) return pyl_str_c(vm, "");
+      uint32_t len = end - start;
+      while (len > 0 && (annot_src[start + len - 1] == ' ' || annot_src[start + len - 1] == '\t' ||
+                         annot_src[start + len - 1] == '\n' || annot_src[start + len - 1] == '\r'))
+        len--;  // 去尾随空白（终点=下一 token 起点，含 token 间隙）
+      return len ? pyl_str_new(vm, annot_src + start, len, false) : pyl_str_c(vm, "");
+    };
+    auto cap_annot = [&](Node* pa) -> bool {
+      if (!at_op(P_COLON)) return true;
+      advance();
+      uint32_t start = cur().src_pos;
+      Node* ae = parse_expr();
+      if (!ae) return false;
+      auto an = ann_node(ae, annot_text(start));
+      pa->ann = an.first;
+      pa->ann_src = an.second;  // 字符串字面量：源码串格式给字符串本身（CPython 3.15 同）
       return true;
     };
     bool defaults_done = false;
@@ -653,7 +660,7 @@ struct Parser {
         pa->str = cur().str;
         pa->star = true;
         advance();
-        if (!cap_annot(pa->str)) return nullptr;  // *args: tuple
+        if (!cap_annot(pa)) return nullptr;  // *args: tuple
         n->kids.push_back(pa);
         vararg_seen = true;
         kwonly_mode = true;  // *args 之后同样进入仅关键字区
@@ -667,7 +674,7 @@ struct Parser {
         pa->str = cur().str;
         pa->dstar = true;
         advance();
-        if (!cap_annot(pa->str)) return nullptr;  // **kw: dict
+        if (!cap_annot(pa)) return nullptr;  // **kw: dict
         n->kids.push_back(pa);
         if (at_op(P_COMMA)) { advance(); continue; }
         break;
@@ -677,7 +684,7 @@ struct Parser {
       pa->str = cur().str;
       if (kwonly_mode) { pa->op = 1; kwonly_count++; }  // 仅关键字形参标记（codegen/绑定按此分流）
       advance();
-      if (!cap_annot(pa->str)) return nullptr;  // a: int
+      if (!cap_annot(pa)) return nullptr;  // a: int
       if (at_op(P_ASSIGN)) {
         advance();
         pa->b = parse_expr();
@@ -697,30 +704,16 @@ struct Parser {
       return nullptr;
     }
     if (!params_ok(n, n->kids.size())) return nullptr;
-    if (at_op(P_ARROW)) {
+    if (at_op(P_ARROW)) {  // 返回注解 -> T：表达式树 n->ann + 源码原文 n->ann_src
       advance();
       uint32_t start = cur().src_pos;
-      if (!parse_expr()) return nullptr;
-      uint32_t end = cur().kind == TK_EOF ? annot_src_len : cur().src_pos;
-      if (annot_src && end > start && end <= annot_src_len)
-        annot_caps.push_back({pyl_str_c(vm, "return"), start, end});
+      Node* re = parse_expr();
+      if (!re) return nullptr;
+      auto rn = ann_node(re, annot_text(start));
+      n->ann = rn.first;
+      n->ann_src = rn.second;
     }
-    // 拼装： 分隔的 namesrc 对（源码不会含 ，免转义；CPython __future__
-    // annotations 同为源码串——dict 序=定义序，位置参数可按序对应）
-    if (!annot_caps.empty() && annot_src) {
-      std::string ab;
-      for (const AnnCap& c : annot_caps) {
-        if (!ab.empty()) ab.push_back('');
-        ab.append(c.n->data, c.n->len);
-        ab.push_back('');
-        uint32_t e = c.e;
-        while (e > c.s && (annot_src[e-1] == ' ' || annot_src[e-1] == '\t' ||
-                           annot_src[e-1] == '\n' || annot_src[e-1] == '\r'))
-          e--;  // 去尾随空白（终点=下一 token 起点，含 token 间隙）
-        ab.append(annot_src + c.s, e - c.s);
-      }
-      n->annot = pyl_str_new(vm, ab.data(), (uint32_t)ab.size(), false);
-    }
+    // 形参 / 返回注解已逐个记在节点的 ann / ann_src 上（不再拼源码串——v0.12 的 Proto.annot 形态退役）
     bool saved_fn = in_fn_body;
     in_fn_body = true;  // PEP 526：函数体内裸注解无运行时效应
     Node* blk = parse_block();
@@ -780,15 +773,8 @@ struct Parser {
     if (!blk) return nullptr;
     n->c = blk;
     desugar_docstring(n->c->kids, 0);  // 类 docstring → 类属性 __doc__
-    if (ann_stmt_count > saved_ann) {   // 懒注入 __annotations__ = {}（嵌套类致外层空字典=无害口径）
-      Node* tgt = nd(NK_Name);
-      tgt->str = pyl_str_c(vm, "__annotations__");
-      Node* de = nd(NK_DictE);
-      Node* a = nd(NK_Assign);
-      a->kids.push_back(tgt);
-      a->a = de;
-      n->c->kids.insert(n->c->kids.begin(), a);
-    }
+    if (ann_stmt_count > saved_ann)  // 类体含注解语句：先置 __annotate__ = None（仍是 None 时建类会摘掉它）
+      n->c->kids.insert(n->c->kids.begin(), mk_annotate_none());
     // __module__：CPython 编译器在类体最前面生成 __module__ = __name__（读所在模块的全局名；
     // 落类字典、排第一）。__qualname__ 不在此处——3.13+ 起它是类对象的槽位，由代码生成器经
     // __create_class__ 的第 4 参传入

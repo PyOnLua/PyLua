@@ -648,6 +648,27 @@ static Value n_delattr(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_error(vm, EXC_TYPE, "attribute name must be string");
   // 实例字典 / 模块 globals 删除
   Value obj = ARG(0);
+  // del X.__annotations__（PEP 649，typing 轮阶段 5）：删缓存，同时把 __annotate__ 清成 None——此后得
+  // 空字典（CPython 同；类对象在 type_delattr_default）。函数：没缓存过也不报错；模块：没缓存过 →
+  // AttributeError: __annotations__
+  if (str_eq((Str*)v_ptr(ARG(1)), pyl_str_c(vm, "__annotations__")) && v_is_ptr(obj)) {
+    GCObject* o = v_ptr(obj);
+    if (o->tt == T_FUNCTION) {
+      Function* fn = (Function*)o;
+      if (fn->slots) {
+        dict_del_str(vm, fn->slots, (Str*)v_ptr(ARG(1)));
+        dict_set_str(vm, fn->slots, pyl_str_c(vm, "__annotate__"), VAL_NONE);
+      }
+      return VAL_NONE;
+    }
+    if (o->tt == T_MODULE) {
+      Module* m = (Module*)o;
+      if (!m->globals || !dict_del_str(vm, m->globals, (Str*)v_ptr(ARG(1))))
+        pyl_error(vm, EXC_ATTRIBUTE, "__annotations__");
+      dict_set_str(vm, m->globals, pyl_str_c(vm, "__annotate__"), VAL_NONE);
+      return VAL_NONE;
+    }
+  }
   if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && ((Instance*)v_ptr(obj))->attrs) {
     Instance* in = (Instance*)v_ptr(obj);
     if (dict_del(vm, in->attrs, ARG(1)))
@@ -1546,6 +1567,13 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       orig_bases = (Tuple*)v_ptr(bv);
     }
   }
+  {
+    // 类体含注解语句时解析器在类体开头置 __annotate__ = None（PEP 649）；没有注解语句被执行 → 仍是
+    // None → 摘掉（CPython：这种类的字典里没有 __annotate__，经类对象取得 None）
+    Value av;
+    Str* kann = pyl_str_c(vm, "__annotate__");
+    if (dict_get_str(vm, dict, kann, &av) && av == VAL_NONE) dict_del_str(vm, dict, kann);
+  }
   // 基类校验 + 元类推导（CPython _calculate_meta 同型）：
   //  · 每个基类贡献一个"元类候选"——类基类取其元类；非类基类取它的类型（type(基类)）
   //  · 从候选里挑"是其它所有候选的（非严格）子类"的那个；挑不出 → 元类冲突
@@ -1753,6 +1781,12 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   if (bases->len == 0 && inject_object) t->bases[0] = vm.object_type;
   t->nbases = nb;
   scope.keep(v_ptrv(t));  // 新类挂根——下方可能跑用户脚本（__init_subclass__、元类钩子）
+  {  // 类体带 __annotate__（PEP 649）：所属对象 = 这个类，写到它的 __ann_owner__（随 ForwardRef 走）
+    Value af;
+    if (dict_get_str(vm, dict, pyl_str_c(vm, "__annotate__"), &af) && v_is_ptr(af) &&
+        v_ptr(af)->tt == T_FUNCTION)
+      pyl_setattr(vm, af, pyl_str_c(vm, "__ann_owner__"), v_ptrv(t));
+  }
   if (orig_bases)  // 替换过基类：原始基类表落类字典（CPython 同；未替换则不设该属性）
     dict_set_str(vm, dict, pyl_str_c(vm, "__orig_bases__"), v_ptrv(orig_bases));
   // __class_getitem__ / __init_subclass__：类体里按普通函数定义的，CPython 在建类时自动包成

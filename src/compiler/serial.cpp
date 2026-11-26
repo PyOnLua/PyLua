@@ -552,7 +552,9 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
   memcpy(&ver, buf + 4, 4);
 
   std::vector<uint8_t> body;  // 明文 proto 流
-  if (ver == 3 || ver == 5 || ver == 7 || ver == PYL_PLC_VER_CRYPT) {  // M6 加密：头 12 + 尾 tag 4；plain_len|salt|cipher
+  // 只认当前两个版本（typing 轮阶段 5）：v8/9 及更早的缓存带着旧注解模型（源码串 + 启动即注入
+  // __annotations__ = {}），一律拒收——调用方视同陈旧、重新编译
+  if (ver == PYL_PLC_VER_CRYPT) {  // M6 加密：头 12 + 尾 tag 4；plain_len|salt|cipher
     // 头部下限：salt 占 [12, 20)、密文至少一个 8 字节块（plain_len == 0 已拒）、尾 tag 4 字节
     //（2026-11-26，审核报告致命 22：原先 sz >= 16 就读 salt，16..19 字节的输入越界读 1..4 字节）
     if (sz < 20 + 8 + 4) return nullptr;
@@ -584,7 +586,7 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
     }
     body.assign(plain, plain + plain_len);
     free(plain);
-  } else if (ver == 1 || ver == 2 || ver == 4 || ver == 6 || ver == PYL_PLC_VER_PLAIN) {  // 明文：proto 流 + 尾 4 字节 CRC
+  } else if (ver == PYL_PLC_VER_PLAIN) {  // 明文：proto 流 + 尾 4 字节 CRC
     uint32_t crc_stored = 0;
     memcpy(&crc_stored, buf + sz - 4, 4);
     if (crc_stored != crc32_buf(buf + 8, (size_t)sz - 12)) {

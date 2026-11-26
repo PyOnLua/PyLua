@@ -1649,6 +1649,8 @@ static bool try_call_swallows(VM& vm, Value f, Value* args, uint32_t nargs,
   pyl_throw(vm, r);
 }
 
+static Value module_annotations(VM& vm, Module* m);  // 定义在后（注解模型一节）
+
 bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
   static const ExcKind ATTR[] = {EXC_ATTRIBUTE};
   if (v_is_ptr(obj)) {
@@ -1710,7 +1712,8 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
       }
       if (fn->attrs && dict_get_str(vm, fn->attrs, name, &fav)) { *out = fav; return true; }
       if (fn->p->name && str_eq(name, pyl_str_c(vm, "__name__"))) { *out = v_ptrv(fn->p->name); return true; }
-      if (str_eq(name, pyl_str_c(vm, "__annotations__")) || str_eq(name, pyl_str_c(vm, "__dict__")) ||
+      if (str_eq(name, pyl_str_c(vm, "__annotations__")) || str_eq(name, pyl_str_c(vm, "__annotate__")) ||
+          str_eq(name, pyl_str_c(vm, "__dict__")) ||
           str_eq(name, pyl_str_c(vm, "__doc__")) || str_eq(name, pyl_str_c(vm, "__qualname__"))) {
         *out = pyl_getattr(vm, obj, name);
         return true;
@@ -1766,6 +1769,10 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
     }
     if (o->tt == T_MODULE) {
       Module* m = (Module*)o;
+      if (dunder_name(name, 7) && str_eq(name, pyl_str_c(vm, "__annotations__"))) {  // PEP 649：惰性
+        *out = module_annotations(vm, m);
+        return true;
+      }
       return m->globals && dict_get_str(vm, m->globals, name, out);
     }
     if (o->tt == T_NATIVE || o->tt == T_BOUND) {  // 内建函数 / 绑定方法的名字（与 pyl_getattr 同序）
@@ -1894,7 +1901,80 @@ bool pyl_trygetitem(VM& vm, Value obj, Value key, Value* out) {
 static bool func_slot_attr(VM& vm, Str* name) {
   return str_eq(name, pyl_str_c(vm, "__name__")) || str_eq(name, pyl_str_c(vm, "__qualname__")) ||
          str_eq(name, pyl_str_c(vm, "__doc__")) || str_eq(name, pyl_str_c(vm, "__module__")) ||
-         str_eq(name, pyl_str_c(vm, "__code__"));
+         str_eq(name, pyl_str_c(vm, "__code__")) || str_eq(name, pyl_str_c(vm, "__annotate__")) ||
+         str_eq(name, pyl_str_c(vm, "__annotations__"));
+}
+
+// ---- 注解模型（PEP 649/749，typing 轮阶段 5）----
+// 编译器给每条注解生成 thunk 并登记进所属作用域的 __annotate__(format)（见 _prelude.pyl 的 __ann_add__）；
+// __annotations__ 是惰性的：首次访问才调 __annotate__(Format.VALUE)，结果缓存，赋值即替换缓存并把
+// __annotate__ 置 None，删除后下次重算——CPython 3.14+ 同型
+
+// 函数槽位表取值：无表 / 无此条目 → dflt
+static Value func_slot_value(VM& vm, Function* f, const char* name, Value dflt) {
+  Value v = VAL_UNDEF;
+  if (f->slots) dict_get_str(vm, f->slots, pyl_str_c(vm, name), &v);
+  return v == VAL_UNDEF ? dflt : v;
+}
+
+// __annotate__(Format.VALUE) → 注解字典。ann 为 None / 缺失 → 空字典；否则以格式值 1 调用，结果须是
+// dict。求值抛错原样上抛（调用方因此不缓存）
+static Value call_annotate(VM& vm, Value ann) {
+  if (!v_is_ptr(ann)) return v_ptrv(pyl_new_dict(vm));
+  Value fmt = pyl_int(vm, 1);
+  Value d = pyl_call(vm, ann, &fmt, 1);
+  if (!(v_is_ptr(d) && v_ptr(d)->tt == T_DICT))
+    pyl_error(vm, EXC_TYPE, "__annotate__ must return a dict, not %s", pyl_type_name(vm, d));
+  return d;
+}
+
+// 函数的 __annotations__：槽位表里有（算过或被赋值）就返回它；否则调 __annotate__ 求值，结果写回
+// 槽位表后返回（此后同一对象）。create=false：只查不建（没有 → VAL_UNDEF）
+static Value func_annotations(VM& vm, GCObject* o, Function* f, bool create) {
+  Value d = func_slot_value(vm, f, "__annotations__", VAL_UNDEF);
+  if (d != VAL_UNDEF || !create) return d;
+  d = call_annotate(vm, func_slot_value(vm, f, "__annotate__", VAL_NONE));
+  if (!f->slots) {  // 槽位表先建后写：新字典到手即进已挂根的容器；首建边屏障（同 B2）
+    f->slots = pyl_new_dict(vm);
+    gc_barrier(vm, o, v_ptrv(f->slots));
+  }
+  dict_set_str(vm, f->slots, pyl_str_c(vm, "__annotations__"), d);
+  return d;
+}
+
+// 类的 __annotations__：类字典里有（算过或被赋值）就返回它；否则按类自己字典里的 __annotate__ 求值
+//（没有 / 为 None → 空字典），写回类字典后返回。不继承：子类的类字典里没有就现算
+static Value type_annotations(VM& vm, Type* t) {
+  Str* kann = pyl_str_c(vm, "__annotations__");
+  Value d = VAL_UNDEF;
+  if (t->dict) dict_get_str(vm, t->dict, kann, &d);
+  if (d != VAL_UNDEF) return d;
+  Value ann = VAL_NONE;
+  if (t->dict) dict_get_str(vm, t->dict, pyl_str_c(vm, "__annotate__"), &ann);
+  d = call_annotate(vm, ann);
+  if (!t->dict) {
+    t->dict = pyl_new_dict(vm);
+    gc_barrier(vm, (GCObject*)t, v_ptrv(t->dict));  // B2：首建边
+  }
+  dict_set_str(vm, t->dict, kann, d);
+  return d;
+}
+
+// 模块的 __annotations__：模块全局表里有（算过或被赋值）就返回它；否则按全局表里的 __annotate__ 求值
+//（没有 / 为 None → 空字典），写回全局表后返回
+static Value module_annotations(VM& vm, Module* m) {
+  Str* kann = pyl_str_c(vm, "__annotations__");
+  if (!m->globals) return v_ptrv(pyl_new_dict(vm));
+  Value d = VAL_UNDEF;
+  dict_get_str(vm, m->globals, kann, &d);
+  if (d != VAL_UNDEF) return d;
+  Value ann = VAL_NONE;
+  dict_get_str(vm, m->globals, pyl_str_c(vm, "__annotate__"), &ann);
+  if (v_is_ptr(ann) && v_ptr(ann)->tt == T_FUNCTION)  // 所属对象 = 这个模块（随 ForwardRef 走）
+    pyl_setattr(vm, ann, pyl_str_c(vm, "__ann_owner__"), v_ptrv(m));
+  d = call_annotate(vm, ann);
+  dict_set_str(vm, m->globals, kann, d);
+  return d;
 }
 
 // 类对象上的 getset 属性（CPython：type 上的数据描述符，先于类字典）：__mro__/__bases__/
@@ -1902,6 +1982,16 @@ static bool func_slot_attr(VM& vm, Str* name) {
 // 不记录，按其 MRO 推出：[int, object] → (object,)、[bool, int, object] → (int,)、object → ()
 static bool type_getset_attr(VM& vm, Type* t, Str* name, Value* out) {
   if (!dunder_name(name, 7)) return false;  // 普通属性名：免掉下面几次名字比较
+  if (str_eq(name, pyl_str_c(vm, "__annotate__"))) {  // 只看类自己的字典（不继承：子类得 None，CPython 同）
+    Value av = VAL_NONE;
+    if (t->dict) dict_get_str(vm, t->dict, name, &av);
+    *out = av;
+    return true;
+  }
+  if (str_eq(name, pyl_str_c(vm, "__annotations__"))) {  // PEP 649：惰性求值、缓存进类字典
+    *out = type_annotations(vm, t);
+    return true;
+  }
   if (str_eq(name, pyl_str_c(vm, "__class__"))) {  // 类的类型 = 它的元类
     *out = v_ptrv(t->meta ? t->meta : vm.prim_types[PK_TYPE]);
     return true;
@@ -1980,6 +2070,13 @@ void type_delattr_default(VM& vm, Value obj, Str* name) {
       pyl_error(vm, EXC_ATTRIBUTE, "attribute '%s' of 'type' objects is not writable", name->data);
     if (str_eq(name, pyl_str_c(vm, "__base__"))) pyl_error(vm, EXC_ATTRIBUTE, "readonly attribute");
     if (str_eq(name, pyl_str_c(vm, "__class__"))) pyl_error(vm, EXC_TYPE, "can't delete __class__ attribute");
+    if (str_eq(name, pyl_str_c(vm, "__annotations__"))) {  // PEP 649：删缓存，同时摘掉 __annotate__
+      //（此后得空字典）。还没缓存过 → 没东西可删（CPython 同：AttributeError: __annotations__）
+      if (!(t->dict && dict_del_str(vm, t->dict, name)))
+        pyl_error(vm, EXC_ATTRIBUTE, "__annotations__");
+      dict_del_str(vm, t->dict, pyl_str_c(vm, "__annotate__"));
+      return;
+    }
     static const char* const NODEL[] = {"__name__", "__qualname__", "__bases__", "__module__",
                                         "__doc__", "__type_params__"};
     for (const char* dn : NODEL)
@@ -2010,6 +2107,15 @@ void type_setattr_default(VM& vm, Value obj, Str* name, Value v) {
     Str* s = (Str*)v_ptr(v);
     if (is_name) t->name = s; else t->qualname = s;
     gc_barrier(vm, (GCObject*)t, v);  // 老年代类挂幼年串：无屏障则下次小回收收走、槽位悬空
+    return;
+  }
+  if (str_eq(name, pyl_str_c(vm, "__annotations__"))) {  // 赋值即缓存；__annotate__ 置 None（CPython 同）
+    if (!t->dict) {
+      t->dict = pyl_new_dict(vm);
+      gc_barrier(vm, (GCObject*)t, v_ptrv(t->dict));  // B2：首建边
+    }
+    dict_set_str(vm, t->dict, name, v);
+    dict_set_str(vm, t->dict, pyl_str_c(vm, "__annotate__"), VAL_NONE);
     return;
   }
   if (type_slot_write(vm, obj, name, v)) return;
@@ -2199,25 +2305,10 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       if (str_eq(name, pyl_str_c(vm, "__qualname__")))
         return f->p->qualname ? v_ptrv(f->p->qualname)
                               : (f->p->name ? v_ptrv(f->p->name) : VAL_NONE);
-      if (str_eq(name, pyl_str_c(vm, "__annotations__"))) {
-        Dict* d = pyl_new_dict(vm);
-        Str* a = f->p->annot;  //  分隔 name/src 对（源码串形态——PEP 563 同型）
-        if (a) {
-          uint32_t i = 0;
-          while (i < a->len) {
-            uint32_t j = i;
-            while (j < a->len && a->data[j] != '') j++;
-            Str* kv = pyl_str_new(vm, a->data + i, j - i, true);
-            i = j + 1 <= a->len ? j + 1 : a->len;
-            j = i;
-            while (j < a->len && a->data[j] != '') j++;
-            Str* vv = pyl_str_new(vm, a->data + i, j - i, false);
-            i = j + 1 <= a->len ? j + 1 : a->len;
-            dict_set_str(vm, d, kv, v_ptrv(vv));
-          }
-        }
-        return v_ptrv(d);  // 无注解=空 dict（CPython 同）；每次新建（低频访问）
-      }
+      if (str_eq(name, pyl_str_c(vm, "__annotate__")))  // 槽位表里的值（没挂 → None，CPython 同）
+        return func_slot_value(vm, f, "__annotate__", VAL_NONE);
+      if (str_eq(name, pyl_str_c(vm, "__annotations__")))  // PEP 649：惰性求值并缓存（typing 轮阶段 5）
+        return func_annotations(vm, o, f, true);
       }
     }
     if (o->tt == T_FILE) {  // v0.12：IOBase 数据属性（未命中回落方法表——属性名非方法名）
@@ -2269,6 +2360,8 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
     }
     if (o->tt == T_MODULE) {
       Module* m = (Module*)o;
+      if (dunder_name(name, 7) && str_eq(name, pyl_str_c(vm, "__annotations__")))  // PEP 649：惰性
+        return module_annotations(vm, m);
       Value out;
       if (m->globals && dict_get_str(vm, m->globals, name, &out)) return out;
       pyl_error(vm, EXC_ATTRIBUTE, "module '%s' has no attribute '%s'",
@@ -2526,6 +2619,8 @@ void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
         gc_barrier(vm, o, v_ptrv(*slotp));  // 首建边屏障（同实例 attrs 的 B2）
       }
       dict_set_str(vm, *slotp, name, v);
+      if (str_eq(name, pyl_str_c(vm, "__annotations__")))  // 赋值即缓存；__annotate__ 置 None（CPython 同）
+        dict_set_str(vm, fn->slots, pyl_str_c(vm, "__annotate__"), VAL_NONE);
       return;
     }
     if (o->tt == T_MODULE) {
@@ -2535,6 +2630,8 @@ void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
         gc_barrier(vm, (GCObject*)m, v_ptrv(m->globals));  // B2：同上（首建边）
       }
       dict_set_str(vm, m->globals, name, v);
+      if (str_eq(name, pyl_str_c(vm, "__annotations__")))  // 赋值即缓存；__annotate__ 置 None（CPython 同）
+        dict_set_str(vm, m->globals, pyl_str_c(vm, "__annotate__"), VAL_NONE);
       return;
     }
     if (o->tt == T_PLUGIN) {  // loadlib（v0.12）：写分发进插件钩子；NULL=只读类型

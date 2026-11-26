@@ -2071,7 +2071,8 @@ static bool str_is(const Str* s, const char* c) {
   return s && s->len == strlen(c) && memcmp(s->data, c, s->len) == 0;
 }
 
-// .plc v8/9 往返（typing 轮阶段 1）：doc/qualname/first_line 随 Proto 保存，注解串等旧字段不受影响。
+// .plc v10/11 往返（typing 轮阶段 1 立、阶段 5 改注解模型）：doc/qualname/first_line 随 Proto 保存；
+// 注解是 thunk 子 proto（阶段 5 起，源码串字段退役），往返后 __annotations__ 仍求值出同样的类型对象。
 // 参照=源码直接执行得到的函数；对照=编译 → 序列化（明文/加密）→ 反序列化 → 执行后取同一个函数
 static void test_plc_meta_roundtrip() {
   mark("[plcmeta] enter\n");
@@ -2089,7 +2090,7 @@ static void test_plc_meta_roundtrip() {
   CHECK(p != nullptr);
   if (p) {
     uint32_t pp = gc_pin(*vm, v_ptrv(p));
-    CHECK(p->nprotos == 1);
+    CHECK(p->nprotos == 3);  // f + 两条注解（"a: int"、"-> str"）各一个 thunk，都是模块的子 proto
     const char* paths[2] = {"build/tmp/_plcmeta_plain.plc", "build/tmp/_plcmeta_crypt.plc"};
     uint32_t vers[2] = {PYL_PLC_VER_PLAIN, PYL_PLC_VER_CRYPT};
     CHECK(pyl_serialize(*vm, p, paths[0], true, false));
@@ -2101,7 +2102,7 @@ static void test_plc_meta_roundtrip() {
       size_t hn = fp ? fread(hdr, 1, sizeof hdr, fp) : 0;
       if (fp) fclose(fp);
       CHECK(hn == sizeof hdr);
-      CHECK(pyl_plc_version(hdr, hn) == vers[i]);  // 明文 8 / 加密 9
+      CHECK(pyl_plc_version(hdr, hn) == vers[i]);  // 明文 10 / 加密 11
       Proto* q = pyl_deserialize(*vm, paths[i]);
       CHECK(q != nullptr);
       if (!q) continue;
@@ -2117,7 +2118,22 @@ static void test_plc_meta_roundtrip() {
         CHECK(str_is(qp->doc, "doc of f") && str_is(rp->doc, "doc of f"));
         CHECK(str_is(qp->qualname, "f") && str_is(rp->qualname, "f"));
         CHECK(qp->first_line == 1 && rp->first_line == 1);
-        CHECK(qp->annot != nullptr && rp->annot != nullptr && qp->annot->len == rp->annot->len);
+        {  // 注解（PEP 649）：往返后 __annotations__ 仍求值出同样的类型对象；两份字典条目数一致
+          Value qa = pyl_getattr(*vm, fv, pyl_str_c(*vm, "__annotations__"));
+          uint32_t pqa = gc_pin(*vm, qa);
+          Value ra = pyl_getattr(*vm, refv, pyl_str_c(*vm, "__annotations__"));
+          uint32_t pra = gc_pin(*vm, ra);
+          Value ai = VAL_NONE, ri = VAL_NONE;
+          CHECK(v_is_ptr(qa) && v_ptr(qa)->tt == T_DICT &&
+                dict_get_str(*vm, (Dict*)v_ptr(qa), pyl_str_c(*vm, "a"), &ai) &&
+                v_ptr(ai) == (GCObject*)vm->prim_types[PK_INT]);
+          CHECK(v_is_ptr(ra) && v_ptr(ra)->tt == T_DICT &&
+                dict_get_str(*vm, (Dict*)v_ptr(ra), pyl_str_c(*vm, "return"), &ri) &&
+                v_ptr(ri) == (GCObject*)vm->prim_types[PK_STR]);
+          CHECK(((Dict*)v_ptr(qa))->elive == ((Dict*)v_ptr(ra))->elive);
+          gc_unpin(*vm, pra);
+          gc_unpin(*vm, pqa);
+        }
         CHECK(str_is(qp->name, "f") && qp->ncode == rp->ncode);
       } else {
         CHECK(false);
