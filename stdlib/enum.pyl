@@ -1,6 +1,7 @@
 # enum（2026-11-22 借鉴轮 B）：Enum/IntEnum/Flag 最小集（类装饰器形态）
 # 成员声明：注解+赋值形 `RED: int = 1`（裸注解串值不支持——无 eval）。
-# 与 CPython 差异（metaclass 不可用所致）：Color(1) 值反查改 Color.by_value(1)；
+# 与 CPython 差异（本模块仍是类装饰器形态、未用 metaclass——解释器自 2026-11-27 起已支持
+# metaclass，enum 未重写）：Color(1) 值反查改 Color.by_value(1)；
 # 类不可迭代，用 Color.members()；成员即唯一实例（is 同一性、== 同一性/值等）。
 
 class Enum:
