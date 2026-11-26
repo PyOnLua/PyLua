@@ -2,4 +2,4 @@ def (1, 2, 99, 77)
 fmt E-ok
 file hello world
 sort [1, 2, 3]
-json [1, 2]
+json [1,2]

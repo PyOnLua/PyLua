@@ -1025,18 +1025,18 @@ static Type** c3_merge(VM& vm, Type*** mros, uint32_t* mro_lens, uint32_t nmros,
                        Type** bases, uint32_t nbases, uint32_t* out_n) {
   uint64_t total64 = nbases;
   for (uint32_t i = 0; i < nmros; i++) total64 += mro_lens[i];
-  if (total64 > 65534) pyl_error(vm, EXC_TYPE, "MRO too large");  // Type::nmro 为 uint16_t，同时防 uint32 溢出
-  uint32_t total = (uint32_t)total64;
+  // 结果只收去重后的类型且 Type::nmro 为 uint16_t（含自身 <= 65535），按上界 65535 截断分配并防 uint32 溢出
+  uint32_t cap = total64 > 65535 ? 65535u : (uint32_t)total64;
   // 结果数组与"各表头下标"同块分配（2026-11-26，审核报告高危 28：heads 原先按基类个数 alloca，
   // 与结果分属两块——并入后每条出口只释放这一块）
   Type** result = (Type**)vm.alloc_fn(
       vm.alloc_ud, nullptr, 0,
-      (size_t)(total + 1) * sizeof(Type*) + (size_t)(nmros + 1) * sizeof(uint32_t));
+      (size_t)(cap + 1) * sizeof(Type*) + (size_t)(nmros + 1) * sizeof(uint32_t));
   if (!result)  // 判空批（2026-11-23 NTH 收口轮）：裸分配失败即 null，即刻抛
                 //（此前 null 写——N=2100/2425/3900/4275 崩点实证）
     pyl_error(vm, EXC_MEMORY, "out of memory (C3 MRO merge)");
   uint32_t rn = 0;
-  uint32_t* heads = (uint32_t*)(result + total + 1);
+  uint32_t* heads = (uint32_t*)(result + cap + 1);
   memset(heads, 0, sizeof(uint32_t) * (nmros + 1));
   uint32_t done = 0;
   while (done == 0) {
@@ -1058,6 +1058,10 @@ static Type** c3_merge(VM& vm, Type*** mros, uint32_t* mro_lens, uint32_t nmros,
           if (a2[k] == cand) { if (k > heads[j]) in_tail = true; break; }
       }
       if (in_tail) continue;
+      if (rn >= 65534) {
+        vm.alloc_fn(vm.alloc_ud, result, 0, 0);
+        pyl_error(vm, EXC_TYPE, "MRO too large");
+      }
       result[rn++] = cand;
       done = 0;
       break;
