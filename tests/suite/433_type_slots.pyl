@@ -1,0 +1,68 @@
+# 433: 类对象槽位的写与删（文案同 CPython 3.15.2）：__name__/__qualname__ 是槽位（不进 __dict__）、
+# __dict__/__mro__ 不可写、__base__ 只读、getset 名字不可删、普通条目可删、缺失报 AttributeError、
+# 无文档串的类 __doc__ 为 None、元类覆盖 __setattr__/__delattr__ 时以元类为准。
+def attempt(label, fn):
+    try:
+        r = fn()
+        print(label, '->', r)
+    except Exception as e:
+        print(label, '->', type(e).__name__ + ':', e)
+
+
+class C:
+    """doc"""
+    x = 1
+    __module__ = 'mymod'
+
+
+print(repr(C.__doc__), C.__module__)
+attempt('set name', lambda: setattr(C, '__name__', 'K'))
+print(C.__name__, repr(C), '__name__' in C.__dict__)
+attempt('set qual', lambda: setattr(C, '__qualname__', 'q.K'))
+print(C.__qualname__)
+attempt('name int', lambda: setattr(C, '__name__', 5))
+for n in ('__dict__', '__mro__', '__base__', '__bases__', '__class__'):
+    attempt('set ' + n, lambda: setattr(C, n, None))
+attempt('bases empty', lambda: setattr(C, '__bases__', ()))
+for n in ('__name__', '__qualname__', '__dict__', '__mro__', '__base__', '__bases__', '__class__',
+          '__doc__', '__module__', 'nope'):
+    attempt('del ' + n, lambda: delattr(C, n))
+attempt('del x', lambda: delattr(C, 'x'))
+print(hasattr(C, 'x'), 'x' in C.__dict__)
+C.y = 2
+print(C.y, 'y' in C.__dict__)
+
+
+class D:
+    pass
+
+
+print(repr(D.__doc__), D.__name__ in D.__dict__)
+
+
+class Meta(type):
+    def __setattr__(cls, k, v):
+        print('Meta.__setattr__', k, v)
+        super().__setattr__(k, v * 2)
+
+    def __delattr__(cls, k):
+        print('Meta.__delattr__', k)
+        if k == 'keep':
+            raise AttributeError('refused')
+        super().__delattr__(k)
+
+
+class E(metaclass=Meta):
+    z = 1
+
+
+E.w = 10
+print(E.w, E.__dict__['w'])
+attempt('del keep', lambda: delattr(E, 'keep'))
+delattr(E, 'z')
+print('z' in E.__dict__)
+print(hasattr(type, '__delattr__'), hasattr(type, '__setattr__'))
+attempt('direct', lambda: type.__delattr__(E, 'w'))
+print('w' in E.__dict__)
+attempt('direct set', lambda: type.__setattr__(E, 'v', 3))
+print(E.v, E.__dict__['v'])

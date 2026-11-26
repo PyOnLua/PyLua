@@ -304,11 +304,12 @@ del _WKRef
 del _WKD
 
 # Ellipsis 单例（2026-11-22）：`...` 词法脱糖为名 Ellipsis（parser P_DOT3 → NK_Name）
-class EllipsisType:
+# 类型名 ellipsis（CPython 3.15 的叫法；3.13/3.14 叫 EllipsisType）
+class ellipsis:
     def __repr__(self):
         return 'Ellipsis'
-Ellipsis = EllipsisType()
-del EllipsisType
+Ellipsis = ellipsis()
+del ellipsis
 
 # help()（2026-11-22）：读 __doc__（模块全局/类属性；函数位缺属性承载为已知缺口）
 def help(obj):

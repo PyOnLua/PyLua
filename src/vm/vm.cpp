@@ -497,6 +497,8 @@ static void inplace_set_binop(VM& vm, Set* s, Value b, int mode) {  // 0=& 1=- 2
   }
 }
 static void inplace_dict_ior(VM& vm, Dict* d, Value b) {
+  // mappingproxy（类 __dict__ 视图）是映射：按底层字典（视图留在调用方的操作数槽上保活）
+  if (v_is_ptr(b) && v_ptr(b)->tt == T_MAPPINGPROXY) b = v_ptrv(((MappingProxy*)v_ptr(b))->d);
   if (v_is_ptr(b) && v_ptr(b)->tt == T_DICT) {   // mapping：逐键覆写
     IterGuard ig(vm, b);
     PinGuard pv(vm, VAL_NONE);
@@ -669,6 +671,19 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
     Str* r = str_percent_format(vm, fmt, b);
     U32Str* out = pyl_u32str_from_str(vm, r);
     return v_ptrv(out);
+  }
+  // mappingproxy 参与并集（CPython：mappingproxy 有 __or__/__ror__）：按底层字典。先钉住两个操作数
+  //（视图可能只是调用方手里没有根的临时值——解包后字典全靠它保活），再以解包值递归；另一侧不是
+  // 字典时按解包后的类型名报错（CPython 报的也是 'dict' and 'list'）
+  if (op == OP_BOR && ((v_is_ptr(a) && v_ptr(a)->tt == T_MAPPINGPROXY) ||
+                       (v_is_ptr(b) && v_ptr(b)->tt == T_MAPPINGPROXY))) {
+    PinGuard pa0(vm, a), pb0(vm, b);
+    if (v_is_ptr(a) && v_ptr(a)->tt == T_MAPPINGPROXY) a = v_ptrv(((MappingProxy*)v_ptr(a))->d);
+    if (v_is_ptr(b) && v_ptr(b)->tt == T_MAPPINGPROXY) b = v_ptrv(((MappingProxy*)v_ptr(b))->d);
+    if (!(v_is_ptr(a) && v_ptr(a)->tt == T_DICT && v_is_ptr(b) && v_ptr(b)->tt == T_DICT))
+      pyl_error(vm, EXC_TYPE, "unsupported operand type(s) for |: '%s' and '%s'",
+                pyl_type_name(vm, a), pyl_type_name(vm, b));  // CPython 报的也是解包后的 'dict'
+    return pyl_arith(vm, op, a, b);
   }
   // dict 视图集合运算（仅 keys/items；values 报错）→ 物化 set 后按 set 运算
   if ((op == OP_BOR || op == OP_BAND || op == OP_SUB || op == OP_BXOR) &&
@@ -1644,6 +1659,8 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
       if (nargs > 1) pyl_error(vm, EXC_TYPE, "dict expected at most 1 argument, got %d", nargs);
       Rooted<Dict*> d(vm, pyl_new_dict(vm));  // L3：构造窗守卫化（stress+poison 实证位）
       if (nargs == 1) {
+        // mappingproxy（类 __dict__ 视图）：按底层字典拷贝（CPython dict(mp) 同）；视图由实参槽保活
+        if (v_is_ptr(a0) && v_ptr(a0)->tt == T_MAPPINGPROXY) a0 = v_ptrv(((MappingProxy*)v_ptr(a0))->d);
         if (v_is_ptr(a0) && v_ptr(a0)->tt == T_DICT) {
           Dict* src = (Dict*)v_ptr(a0);
           PinGuard ps(vm, a0);  // 键可能是实例：dict_set 跑 __hash__ / __eq__，期间源字典须保活

@@ -1,0 +1,29 @@
+dict_keys <class 'dict_keys'> builtins
+dict_values <class 'dict_values'> builtins
+dict_items <class 'dict_items'> builtins
+dict_keys <class 'dict_keys'> builtins
+dict_values <class 'dict_values'> builtins
+dict_items <class 'dict_items'> builtins
+property <class 'property'> builtins
+staticmethod <class 'staticmethod'> builtins
+classmethod <class 'classmethod'> builtins
+staticmethod <class 'staticmethod'> builtins
+classmethod <class 'classmethod'> builtins
+slice <class 'slice'> builtins
+super <class 'super'> builtins
+ReferenceType <class 'weakref.ReferenceType'> weakref
+method <class 'method'> builtins
+builtin_function_or_method <class 'builtin_function_or_method'> builtins
+{'a', 'q'} {('a', 1), ('q', 1)} {'a'} True True
+False False False
+mappingproxy True
+False
+True
+True True
+1 2 3
+None 5 None None
+True True
+True
+True True
+True False False False
+Ellipsis <class 'ellipsis'>

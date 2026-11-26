@@ -1,7 +1,6 @@
 # 282_smallfix — 偏差详解小件批量（v0.12 修复轮 2）：#1 dictview isdisjoint/mapping、
-# #4 range 类型对象暴露、#8 WeakValueDictionary。.out 为 pylua 手冻：唯一差异 =
-# view.mapping 返回源 dict 本体（CPython 为 mappingproxy 只读代理——pylua 无该
-# 类型，差异记档已知问题）；其余输出与 CPython 逐字节一致
+# #4 range 类型对象暴露、#8 WeakValueDictionary。.out 由 CPython 3.15.2 生成
+#（2026-11-27：view.mapping 改返回 mappingproxy——此前返回源 dict 本体、与 CPython 有差异）
 d = {'a': 1, 'b': 2}
 ks = d.keys()
 print(ks.isdisjoint({'x', 'y'}), ks.isdisjoint({'b', 'z'}))

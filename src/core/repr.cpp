@@ -162,6 +162,20 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       sb.putc1(vm, '}');
       return sb.finish(vm, false);
     }
+    case T_MAPPINGPROXY: {  // mappingproxy({...})——外层前缀 + 底层字典的 dict repr（CPython 同形）
+      MappingProxy* mp = (MappingProxy*)o;
+      Value dv = v_ptrv(mp->d);
+      PinGuard pself(vm, v);  // 保活视图及底层 d：下面 repr_impl(字典) 会重入（元素的 __repr__）
+      PinGuard pd(vm, dv);
+      Str* inner = repr_impl(vm, dv, depth);  // 字典 repr 自带 "{'k': v, ...}"，深度沿用（替换外层）
+      StrBuf sb;
+      sb.init();
+      SbGuard sbg(vm, sb);  // L3：多路径出口自动摘登记
+      sb.put(vm, "mappingproxy(", 13);
+      sb.put(vm, inner->data, inner->len);
+      sb.put(vm, ")", 1);
+      return sb.finish(vm, false);
+    }
     case T_DICTVIEW: {  // dict_keys([...]) / dict_values([...]) / dict_items([...])（CPython 同形）
       DictView* dv = (DictView*)o;
       Dict* d = dv->d;
@@ -252,9 +266,9 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       }
       // CPython 同型：静态（内建）类型只印类名 <class 'int'>；脚本类 <class '模块.限定名'>——模块取
       // 类字典当前的 __module__、限定名取槽位（类字典里有同名条目则以其为准），模块为 builtins
-      // 或缺失时不带前缀。两项都动态读取：建类后改 __module__/__qualname__ 会改变 repr
+      // 或缺失时不带前缀。两项都动态读取：建类后改 __module__/__qualname__ 会改变 repr。
+      // 静态类型的类字典里带所属模块的（re.Pattern、_csv.reader 等）同样带前缀
       const char* nm = t->name ? t->name->data : "?";
-      if (t->prim_kind != 0xFF || t == vm.object_type) return pyl_str_fmt(vm, "<class '%s'>", nm);
       Value mv, qv;
       const char* mod = nullptr;
       const char* qual = t->qualname ? t->qualname->data : nm;
@@ -262,10 +276,12 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
         if (dict_get_str(vm, t->dict, pyl_str_c(vm, "__module__"), &mv) && v_is_ptr(mv) &&
             v_ptr(mv)->tt == T_STR && ((Str*)v_ptr(mv))->len)
           mod = ((Str*)v_ptr(mv))->data;
-        if (dict_get_str(vm, t->dict, pyl_str_c(vm, "__qualname__"), &qv) && v_is_ptr(qv) &&
+        if (t->prim_kind == 0xFF && t != vm.object_type &&
+            dict_get_str(vm, t->dict, pyl_str_c(vm, "__qualname__"), &qv) && v_is_ptr(qv) &&
             v_ptr(qv)->tt == T_STR)
           qual = ((Str*)v_ptr(qv))->data;
       }
+      if (t->prim_kind != 0xFF || t == vm.object_type) qual = nm;
       if (!mod || strcmp(mod, "builtins") == 0) return pyl_str_fmt(vm, "<class '%s'>", qual);
       return pyl_str_fmt(vm, "<class '%s.%s'>", mod, qual);
     }

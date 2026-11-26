@@ -7,7 +7,7 @@ yo hi a2b4
 ['b'] ['', '', '', ''] -a-b-c-
 re.error ok
 isinstance: True True
-<class 'Pattern'> <class 'Match'> True True
+<class 're.Pattern'> <class 're.Match'> True True
 q q q {}
 flags on compiled: ValueError
 b'a' 1

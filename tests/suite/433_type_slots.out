@@ -1,0 +1,37 @@
+'doc' mymod
+set name -> None
+K <class 'mymod.C'> False
+set qual -> None
+q.K
+name int -> TypeError: can only assign string to K.__name__, not 'int'
+set __dict__ -> AttributeError: attribute '__dict__' of 'type' objects is not writable
+set __mro__ -> AttributeError: attribute '__mro__' of 'type' objects is not writable
+set __base__ -> AttributeError: readonly attribute
+set __bases__ -> TypeError: can only assign tuple to K.__bases__, not NoneType
+set __class__ -> TypeError: __class__ must be set to a class, not 'NoneType' object
+bases empty -> TypeError: can only assign non-empty tuple to K.__bases__, not ()
+del __name__ -> TypeError: cannot delete '__name__' attribute of type 'K'
+del __qualname__ -> TypeError: cannot delete '__qualname__' attribute of type 'K'
+del __dict__ -> AttributeError: attribute '__dict__' of 'type' objects is not writable
+del __mro__ -> AttributeError: attribute '__mro__' of 'type' objects is not writable
+del __base__ -> AttributeError: readonly attribute
+del __bases__ -> TypeError: cannot delete '__bases__' attribute of type 'K'
+del __class__ -> TypeError: can't delete __class__ attribute
+del __doc__ -> TypeError: cannot delete '__doc__' attribute of type 'K'
+del __module__ -> TypeError: cannot delete '__module__' attribute of type 'K'
+del nope -> AttributeError: type object 'K' has no attribute 'nope'
+del x -> None
+False False
+2 True
+None False
+Meta.__setattr__ w 10
+20 20
+Meta.__delattr__ keep
+del keep -> AttributeError: refused
+Meta.__delattr__ z
+False
+True True
+direct -> None
+False
+direct set -> None
+3 3

@@ -1202,8 +1202,12 @@ static Value m_dict_setdefault(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value m_dict_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Dict* d = as_dict(vm, MSELF, "update");
   if (!MNARG(1)) return VAL_NONE;  // update() 不带实参：空操作（CPython 同；2026-11-26，审核报告高危 27——原先读到残留值）
-  if (v_is_ptr(MARG(1)) && v_ptr(MARG(1))->tt == T_DICT) {
-    Dict* src = (Dict*)v_ptr(MARG(1));
+  Value src_v = MARG(1);
+  // mappingproxy（类 __dict__ 视图）是映射：按底层字典（视图留在实参槽上保活）
+  if (v_is_ptr(src_v) && v_ptr(src_v)->tt == T_MAPPINGPROXY)
+    src_v = v_ptrv(((MappingProxy*)v_ptr(src_v))->d);
+  if (v_is_ptr(src_v) && v_ptr(src_v)->tt == T_DICT) {
+    Dict* src = (Dict*)v_ptr(src_v);
     for (uint32_t i = 0; i < src->esize; i++) {
       KeepRelease kr(vm);  // 保活表释放点（2026-11-25）
       if (src->entries[i].k == VAL_UNDEF) continue;
@@ -1282,6 +1286,40 @@ static Value m_dict_copy(VM& vm, uint32_t args_base, int nargs, Dict*) {
     dict_set(vm, out, k, v);
   }
   return v_ptrv(out);
+}
+
+// ---- mappingproxy 的方法（typing 轮 3d-2）：self 是只读视图，把栈上的 self 槽临时换成它包的
+// 底层字典、调对应的 dict 方法、再换回来——逻辑完全复用，不会出现两份实现不一致。
+// 底层字典在调用期间存活：调用者持有视图（栈上），视图的 GC 标记覆盖它。
+// CPython 的 mappingproxy 只有这几个方法 + keys/values/items 视图：update/pop/setdefault/clear
+// 不存在（AttributeError），只读性由此保证
+static Dict* mp_self_dict(VM& vm, Value s) {
+  if (!(v_is_ptr(s) && v_ptr(s)->tt == T_MAPPINGPROXY))
+    pyl_error(vm, EXC_TYPE, "descriptor 'method' of 'mappingproxy' object needs an argument");
+  return ((MappingProxy*)v_ptr(s))->d;
+}
+// 把 self 槽换成底层字典后调 dict 方法 fn。pyl_error 是 longjmp——换回 self 的那步不会执行，
+// 但那一帧随即被丢弃，栈槽的旧值无人再读
+static Value mp_forward(VM& vm, uint32_t args_base, int nargs, Dict* kw,
+                       Value (*fn)(VM&, uint32_t, int, Dict*)) {
+  Dict* d = mp_self_dict(vm, MSELF);
+  vm.co->stack[args_base] = v_ptrv(d);
+  return fn(vm, args_base, nargs, kw);
+}
+static Value m_mp_get(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  return mp_forward(vm, args_base, nargs, kw, m_dict_get);
+}
+static Value m_mp_keys(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  return mp_forward(vm, args_base, nargs, kw, m_dict_keys);
+}
+static Value m_mp_values(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  return mp_forward(vm, args_base, nargs, kw, m_dict_values);
+}
+static Value m_mp_items(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  return mp_forward(vm, args_base, nargs, kw, m_dict_items);
+}
+static Value m_mp_copy(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  return mp_forward(vm, args_base, nargs, kw, m_dict_copy);
 }
 
 // ---------------- tuple / generator ----------------
@@ -2183,10 +2221,19 @@ void rt_register_methods(VM& vm) {
   reg_method(vm, PK_DICT, "clear", m_dict_clear);
   reg_method(vm, PK_DICT, "copy", m_dict_copy);
 
+  // mappingproxy（类 __dict__ 只读视图，typing 轮 3d-2）：只有读方法——没有 update/pop/
+  // setdefault/clear（CPython 同，调用得 AttributeError）
+  reg_method(vm, PK_MAPPINGPROXY, "get", m_mp_get);
+  reg_method(vm, PK_MAPPINGPROXY, "keys", m_mp_keys);
+  reg_method(vm, PK_MAPPINGPROXY, "values", m_mp_values);
+  reg_method(vm, PK_MAPPINGPROXY, "items", m_mp_items);
+  reg_method(vm, PK_MAPPINGPROXY, "copy", m_mp_copy);
+
   reg_method(vm, PK_TUPLE, "index", m_tuple_index);
   reg_method(vm, PK_TUPLE, "count", m_tuple_count);
 
   reg_method(vm, PK_DICTVIEW, "isdisjoint", m_dv_isdisjoint);  // v0.12 偏差#1
+  reg_method(vm, PK_DICTITEMS, "isdisjoint", m_dv_isdisjoint);  // dict_items 与 dict_keys 同有（dict_values 没有）
   reg_method(vm, PK_GENERATOR, "send", m_gen_send);
   reg_method(vm, PK_GENERATOR, "close", m_gen_close);
   reg_method(vm, PK_GENERATOR, "throw", m_gen_throw);
