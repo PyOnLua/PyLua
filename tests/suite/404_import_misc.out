@@ -1,0 +1,15 @@
+1 False
+ValueError 0 True
+False False
+ValueError 1 True
+False False
+ValueError 2 True
+False False
+ValueError 0 True
+False
+ValueError 1 True
+False
+['/a', '//a', '/b', 'a/b/', 'a/b', '', '/', '/', 'a/b/../c', '//other/y', '/', 'a//b/c', 'a/b/c', '/d/e', 'a/', 'http://x/y', '///x/a']
+['C:/b', 'D:/y', 'C:x/y', 'D:y', 'C:b', 'C:/y', '//host/share/a', '//host/share/a', 'C:a', 'C:/b', 'C:', 'D:']
+True True
+True True

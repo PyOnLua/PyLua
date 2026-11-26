@@ -978,8 +978,11 @@ static Value n_input(VM& vm, uint32_t args_base, int nargs, Dict*) {
   StrBuf sb;
   sb.init();
   pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
+  // 读 vm.in（宿主重定向的 stdin；空 = 真 stdin）——此前写死 stdin，与提示的 vm.out 不对称，
+  // 宿主换了输入流也读不到（2026-11-26，中低危清单；同 file_stream 的 std=3 解析）
+  FILE* in = vm.in ? vm.in : stdin;
   int c;
-  while ((c = fgetc(stdin)) != EOF && c != '\n') sb.putc1(vm, (char)c);
+  while ((c = fgetc(in)) != EOF && c != '\n') sb.putc1(vm, (char)c);
   Value _sb_r = v_ptrv(sb.finish(vm, false));
   pyl_sb_unregister(vm, &sb);
   return _sb_r;
