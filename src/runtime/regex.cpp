@@ -1046,6 +1046,11 @@ static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {  // notneedpin
             } else if (y & (1u << 18)) {
               c.caps[2 * g] = (int32_t)sp;
               c.caps[2 * g + 1] = (int32_t)sp;
+            } else {
+              // 贪婪回溯到 k == 0（如 (a+)a / (a)*ab / (a)+ab）：恢复进入 R_REP 前的旧捕获，
+              // 否则残留 k == 1 轮写入的 spans（第二轮审核 Reg-7）
+              c.caps[2 * g] = old0;
+              c.caps[2 * g + 1] = old1;
             }
           }
           if (rex_exec(c, pc + 1, sp + k)) { c.depth--; return true; }
