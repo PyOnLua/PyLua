@@ -559,14 +559,16 @@ restart:
   // 重探计数（2026-11-25，审核报告"致命 10"）：__eq__ 每次调用都改表时重探无法收敛——上限处报错
   if (++tries > 64) pyl_error(vm, EXC_RUNTIME, "dictionary mutated during lookup");
   if (d->elive == 0) return false;  // 键的 __hash__ / 探测中的 __eq__ 把表清空了（dict_clear 释放索引表）
-  const uint32_t gen0 = d->gen;  // 探测期间结构是否被 __eq__ 改动
+  const uint64_t gen0 = d->gen;  // 探测期间结构是否被 __eq__ 改动（64 位不截断）
   uint32_t j = (uint32_t)h & (d->icap - 1);
   while (d->index[j]) {  // nokeep: 探测环每轮只调 pyl_eq 取布尔，本轮不产出对象
     if (d->index[j] != DICT_TOMB) {
       uint32_t ei = d->index[j] - 1;
       Value ek = d->entries[ei].k;
       if (ek != VAL_UNDEF && pyl_eq(vm, ek, k)) {
-        if (d->index[j] == ei + 1 && d->entries[ei].k == ek) {
+        // 先校验 d->gen == gen0（与 d->index 非空）：__eq__ 调 d.clear() 返回 True 时 index 已置空
+        if (d->gen == gen0 && d->index && j < d->icap &&
+            d->index[j] == ei + 1 && d->entries[ei].k == ek) {
           *out = d->entries[ei].v;
           return true;
         }
@@ -591,14 +593,15 @@ restart:
   // 重探计数（2026-11-25，审核报告"致命 10"）：__eq__ 每次调用都改表时重探无法收敛——上限处报错
   if (++tries > 64) pyl_error(vm, EXC_RUNTIME, "dictionary mutated during lookup");
   if (d->icap == 0) dict_rehash(vm, d, 8);  // 键的 __hash__ / 探测中的 __eq__ 把表清空了：重建（空的）索引表
-  const uint32_t gen0 = d->gen;  // 探测期间结构是否被 __eq__ 改动
+  const uint64_t gen0 = d->gen;  // 探测期间结构是否被 __eq__ 改动（64 位不截断）
   uint32_t j = (uint32_t)h & (d->icap - 1);
   while (d->index[j]) {  // nokeep: 探测环每轮只调 pyl_eq 取布尔，本轮不产出对象
     if (d->index[j] != DICT_TOMB) {
       uint32_t ei = d->index[j] - 1;
       Value ek = d->entries[ei].k;
       if (ek != VAL_UNDEF && pyl_eq(vm, ek, k)) {
-        if (d->index[j] == ei + 1 && d->entries[ei].k == ek) {
+        if (d->gen == gen0 && d->index && j < d->icap &&
+            d->index[j] == ei + 1 && d->entries[ei].k == ek) {
           d->entries[ei].v = v;
           d->version++;  // 内容变更：IC 失效
           gc_barrier(vm, (GCObject*)d, v);
@@ -640,14 +643,15 @@ restart:
   // 重探计数（2026-11-25，审核报告"致命 10"）：__eq__ 每次调用都改表时重探无法收敛——上限处报错
   if (++tries > 64) pyl_error(vm, EXC_RUNTIME, "dictionary mutated during lookup");
   if (d->elive == 0) return -1;  // 键的 __hash__ / 探测中的 __eq__ 把表清空了
-  const uint32_t gen0 = d->gen;  // 探测期间结构是否被 __eq__ 改动
+  const uint64_t gen0 = d->gen;  // 探测期间结构是否被 __eq__ 改动（64 位不截断）
   uint32_t j = (uint32_t)h & (d->icap - 1);
   while (d->index[j]) {  // nokeep: 探测环每轮只调 pyl_eq 取布尔，本轮不产出对象
     if (d->index[j] != DICT_TOMB) {
       uint32_t ei = d->index[j] - 1;
       Value ek = d->entries[ei].k;
       if (ek != VAL_UNDEF && pyl_eq(vm, ek, k)) {
-        if (d->index[j] == ei + 1 && d->entries[ei].k == ek) return (int32_t)ei;
+        if (d->gen == gen0 && d->index && j < d->icap &&
+            d->index[j] == ei + 1 && d->entries[ei].k == ek) return (int32_t)ei;
         goto restart;
       }
     }
@@ -668,14 +672,15 @@ restart:
   // 重探计数（2026-11-25，审核报告"致命 10"）：__eq__ 每次调用都改表时重探无法收敛——上限处报错
   if (++tries > 64) pyl_error(vm, EXC_RUNTIME, "dictionary mutated during lookup");
   if (d->elive == 0) return false;  // 键的 __hash__ / 探测中的 __eq__ 把表清空了
-  const uint32_t gen0 = d->gen;  // 探测期间结构是否被 __eq__ 改动
+  const uint64_t gen0 = d->gen;  // 探测期间结构是否被 __eq__ 改动（64 位不截断）
   uint32_t j = (uint32_t)h & (d->icap - 1);
   while (d->index[j]) {  // nokeep: 探测环每轮只调 pyl_eq 取布尔，本轮不产出对象
     if (d->index[j] != DICT_TOMB) {
       uint32_t ei = d->index[j] - 1;
       Value ek = d->entries[ei].k;
       if (ek != VAL_UNDEF && pyl_eq(vm, ek, k)) {
-        if (!(d->index[j] == ei + 1 && d->entries[ei].k == ek)) goto restart;
+        if (!(d->gen == gen0 && d->index && j < d->icap &&
+              d->index[j] == ei + 1 && d->entries[ei].k == ek)) goto restart;
         d->entries[ei].k = VAL_UNDEF;  // 死槽（迭代时跳过；rehash 时压缩）
         d->index[j] = DICT_TOMB;
         d->elive--; d->dead++;
