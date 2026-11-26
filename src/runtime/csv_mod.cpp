@@ -841,11 +841,15 @@ bool csv_reader_next(VM& vm, Value reader, Value* out) {
   CsvDialect* d = (CsvDialect*)v_ptr(r->dialect);
   int64_t limit = csv_field_limit(vm);
   csv_parse_reset(vm, r);
-  Value itv = r->input_iter;  // Value 拷贝（rooted 经 reader）
+  Value my_fields = r->fields;  // 本次迭代专属 List 标识：重入 next(reader) 必经 reset 改写或置 NONE
+  Value itv = r->input_iter;    // Value 拷贝（rooted 经 reader）
   Value lineobj = VAL_NONE;
   while (true) {
     KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取行之前，行处理完放掉 lineobj
-    if (!pyl_iternext(vm, itv, &lineobj)) {
+    bool got = pyl_iternext(vm, itv, &lineobj);
+    if (r->fields != my_fields || !(v_is_ptr(r->fields) && v_ptr(r->fields)->tt == T_LIST))
+      csv_throw(vm, "reentrant call inside csv.reader.__next__");
+    if (!got) {
       // 输入尽头：未完字段按 strict 抛/宽松收尾（CPython Reader_iternext 同型）
       if (r->field_len != 0 || r->state == CSV_IN_QUOTED_FIELD) {
         if (d->strict) csv_throw(vm, "unexpected end of data");
