@@ -559,9 +559,11 @@ Module* pyl_import_module(VM& vm, Str* name) {
     if (is_plz_root(r)) {
       std::string ent = rel + ".pil";
       if (!pyl_zip_locate(vm, r.c_str(), ent.c_str())) continue;
-      char* real = pyl_zip_extract(vm, r.c_str(), ent.c_str());
+      char* real = pyl_zip_extract(vm, r.c_str(), ent.c_str());  // R12：规范 §8——判空后使用
+      if (!real) continue;  // 解包失败（校验不过 / 写盘失败）：换下一个根，不拿空指针建串
       std::string keep(real);
       free(real);
+      real = nullptr;  // R12：规范 §8 释放后置空
       return import_pil_module(vm, name, keep);
     }
     std::error_code ec;
