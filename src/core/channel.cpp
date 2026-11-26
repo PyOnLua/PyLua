@@ -335,7 +335,10 @@ static Value n_send(VM& vm, uint32_t ab, int nargs, Dict*) {
     if (wake) pyl_aio_wake(wake);
     return VAL_TRUE;
   }
-  if (rc == 2) pyl_error(vm, EXC_RUNTIME, "send timeout");
+  if (rc == 2) {
+    std::string().swap(payload);  // 释放超时丢弃的大消息缓冲再 longjmp（High-16）
+    pyl_error(vm, EXC_RUNTIME, "send timeout");
+  }
   return VAL_FALSE;
 }
 

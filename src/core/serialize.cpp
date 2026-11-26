@@ -491,19 +491,22 @@ Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Dict*) {
   // 该 VM 永久禁 GC（无界堆增长，release 尾声 teardown 段错误味）。本地 setjmp
   // 落地统一解冻+重抛；半成品 sb 经登记链由 pyl_sb_cleanup 释放（不读本帧局部
   // ——setjmp 后变更局部读值纪律）；enc/fail_type/深度检的散点解冻已并入落地
+  SerEnc e(vm);
   jmp_buf dz_jb;
   jmp_buf* volatile dz_saved = vm.recover;
-  uint32_t pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
+  Coroutine* volatile dz_co = vm.co;
+  CallInfo* volatile dz_ci = vm.co->ci;
+  uint32_t volatile dz_top = vm.co->stack_top;
+  uint32_t volatile dz_hc = vm.host_calls;
+  uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
   if (setjmp(dz_jb)) {
-    pyl_gc_pause_land(vm, pause_d0);  // __getstate__ 钩子里被抛弃的 GcPause 一并作废
-    vm.recover = dz_saved;
+    pyl_land_recover(vm, &dz_jb, dz_saved, dz_co, dz_ci, dz_top, dz_hc, pause_d0);
     vm.gc.freeze--;
-    pyl_sb_cleanup(vm, &dz_jb);
+    std::unordered_map<GCObject*, uint32_t>().swap(e.memo);
     pyl_throw(vm, vm.err);
   }
   vm.recover = &dz_jb;
   {
-    SerEnc e(vm);
     pyl_sb_register(vm, &e.sb);
     e.enc(SR_ARG(0));
     Str* out = pyl_str_raw(vm, e.sb.p, e.sb.len);  // 登记期分配：OOM 落地经 sb_cleanup 回收
@@ -559,22 +562,25 @@ Value pyl_ser_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   if (!classes) classes = ser_registry(vm);
   Str* s = (Str*)v_ptr(sv);
+  SerDec d(vm, s->data, s->len);
   vm.gc.freeze++;
-  // 【审计 P1 2026-11-22】cls()/__setstate__ 回调可抛：longjmp 曾跳过 freeze-- →
-  // 该 VM 永久禁 GC。本地 setjmp 落地统一解冻+重抛（SerDec::fail 散点解冻已并入）
+  // 【审计 P1 2026-11-22 / High-16】cls()/__setstate__ 回调可抛：统一走 pyl_land_recover
+  // 恢复 recover/co/ci/stack_top/host_calls/pause_n/StrBuf，并解冻 + 释放 d.refs 堆缓冲
   jmp_buf dz_jb;
   jmp_buf* volatile dz_saved = vm.recover;
-  uint32_t pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
+  Coroutine* volatile dz_co = vm.co;
+  CallInfo* volatile dz_ci = vm.co->ci;
+  uint32_t volatile dz_top = vm.co->stack_top;
+  uint32_t volatile dz_hc = vm.host_calls;
+  uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
   if (setjmp(dz_jb)) {
-    pyl_gc_pause_land(vm, pause_d0);  // cls() / __setstate__ 回调里被抛弃的 GcPause 一并作废
-    pyl_sb_cleanup(vm, &dz_jb);  // 落点清 StrBuf（见文件头说明同型：本层 recover 下直接执行的原生钩子会登记）
-    vm.recover = dz_saved;
+    pyl_land_recover(vm, &dz_jb, dz_saved, dz_co, dz_ci, dz_top, dz_hc, pause_d0);
     vm.gc.freeze--;
+    std::vector<Value>().swap(d.refs);
     pyl_throw(vm, vm.err);
   }
   vm.recover = &dz_jb;
   [[maybe_unused]] PinGuard spg(vm, sv);  // L3 守卫化：解码期间保活输入串（longjmp 残留=一帧过度保活，自愈）
-  SerDec d(vm, s->data, s->len);
   Value r = d.dec(classes);
   if (d.i != d.n) d.fail("trailing data");
   vm.gc.freeze--;

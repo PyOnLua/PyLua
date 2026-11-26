@@ -67,6 +67,13 @@ static bool b_arg_bool(VM& vm, uint32_t args_base, int nargs, int i) {
   return pyl_truthy(vm, ARG(i));
 }
 
+// High-16：解码出错走 longjmp 不跑调用方 std::string out 析构，抛前先释放堆缓冲
+template <typename... Args>
+[[noreturn]] static void b_dec_err(VM& vm, std::string& out, const char* fmt, Args... args) {
+  std::string().swap(out);
+  pyl_error(vm, EXC_VALUE, fmt, args...);
+}
+
 // ---------------- b64 ----------------
 
 // 标准表 + '=' 填充；altchars（2 字节）替换表尾 62/63 位（urlsafe 等）
@@ -118,17 +125,17 @@ static void b64_dec(VM& vm, const uint8_t* d, uint32_t n, const uint8_t* alt,  /
   uint32_t leftchar = 0;
   bool padding_started = false;
   if (strict && n > 0 && d[0] == '=')
-    pyl_error(vm, EXC_VALUE, "base64: Leading padding not allowed");
+    b_dec_err(vm, out, "base64: Leading padding not allowed");
   for (uint32_t i = 0; i < n; i++) {
     uint8_t ch = d[i];
     if (ch == '=') {
       padding_started = true;
       if (strict && quad_pos == 0)
-        pyl_error(vm, EXC_VALUE, "base64: Excess padding not allowed");
+        b_dec_err(vm, out, "base64: Excess padding not allowed");
       ++pads;
       if (quad_pos >= 2 && quad_pos + pads >= 4) {
         if (strict && i + 1 < n)
-          pyl_error(vm, EXC_VALUE, "base64: Excess data after padding");
+          b_dec_err(vm, out, "base64: Excess data after padding");
         return;  // done：剩余输入忽略（lenient 同型）
       }
       continue;
@@ -136,11 +143,11 @@ static void b64_dec(VM& vm, const uint8_t* d, uint32_t n, const uint8_t* alt,  /
     int v = tab[ch];
     if (v == 0x7f) {
       if (strict)
-        pyl_error(vm, EXC_VALUE, "base64: Only base64 data is allowed");
+        b_dec_err(vm, out, "base64: Only base64 data is allowed");
       continue;  // lenient：垃圾字符静默跳过，不占 quad 位
     }
     if (strict && padding_started)
-      pyl_error(vm, EXC_VALUE, "base64: Discontinuous padding not allowed");
+      b_dec_err(vm, out, "base64: Discontinuous padding not allowed");
     pads = 0;
     switch (quad_pos) {
       case 0:
@@ -166,11 +173,11 @@ static void b64_dec(VM& vm, const uint8_t* d, uint32_t n, const uint8_t* alt,  /
   }
   if (quad_pos != 0) {
     if (quad_pos == 1)
-      pyl_error(vm, EXC_VALUE,
+      b_dec_err(vm, out,
                 "base64: Invalid base64-encoded string: number of data characters "
                 "(%llu) cannot be 1 more than a multiple of 4",
                 (unsigned long long)(out.size() / 3 * 4 + 1));
-    pyl_error(vm, EXC_VALUE, "base64: Incorrect padding");
+    b_dec_err(vm, out, "base64: Incorrect padding");
   }
 }
 
@@ -201,7 +208,7 @@ static void b32_enc(const uint8_t* d, uint32_t n, const uint8_t* alpha, std::str
 static void b32_dec(VM& vm, const uint8_t* d, uint32_t n, const uint8_t* alpha,  // notneedpin
                     bool casefold, const uint8_t* map01, std::string& out) {
   if (n % 8)
-    pyl_error(vm, EXC_VALUE, "base64: Incorrect padding");
+    b_dec_err(vm, out, "base64: Incorrect padding");
   int8_t tab[256];
   memset(tab, 0x7f, sizeof(tab));
   for (int i = 0; i < 32; i++) tab[alpha[i]] = (int8_t)i;
@@ -214,7 +221,7 @@ static void b32_dec(VM& vm, const uint8_t* d, uint32_t n, const uint8_t* alpha, 
     case 0: case 1: case 3: case 4: case 6:
       break;
     default:
-      pyl_error(vm, EXC_VALUE, "base64: Incorrect padding");
+      b_dec_err(vm, out, "base64: Incorrect padding");
   }
   uint32_t dn = n - padchars;  // 数据字符数 = 8k + r（r ∈ {0,2,4,5,7}）
   out.reserve(((size_t)dn / 8) * 5 + 5);
@@ -229,7 +236,7 @@ static void b32_dec(VM& vm, const uint8_t* d, uint32_t n, const uint8_t* alpha, 
     }
     int v = tab[c];
     if (v == 0x7f)
-      pyl_error(vm, EXC_VALUE, "base64: Non-base32 digit found");
+      b_dec_err(vm, out, "base64: Non-base32 digit found");
     acc = (acc << 5) | (uint32_t)v;
     if (++cnt == 8) {
       for (int s = 32; s >= 0; s -= 8) out.push_back((char)((acc >> s) & 0xff));
@@ -259,7 +266,7 @@ static void b16_enc(const uint8_t* d, uint32_t n, std::string& out) {  // notnee
 // 小写无 casefold 报错）；casefold=True 归大写同域
 static void b16_dec(VM& vm, const uint8_t* d, uint32_t n, bool casefold, std::string& out) {  // notneedpin
   if (n % 2)
-    pyl_error(vm, EXC_VALUE, "base64: Odd-length string");
+    b_dec_err(vm, out, "base64: Odd-length string");
   int8_t tab[256];
   memset(tab, 0x7f, sizeof(tab));
   // 数字 10 个、字母 6 个分别建（2026-11-26，审核报告高危 31：原先字母也循环 10 次，
@@ -273,7 +280,7 @@ static void b16_dec(VM& vm, const uint8_t* d, uint32_t n, bool casefold, std::st
   for (uint32_t i = 0; i < n; i += 2) {
     int hi = tab[d[i]], lo = tab[d[i + 1]];
     if (hi == 0x7f || lo == 0x7f)
-      pyl_error(vm, EXC_VALUE, "base64: Non-base16 digit found");
+      b_dec_err(vm, out, "base64: Non-base16 digit found");
     out.push_back((char)((hi << 4) | lo));
   }
 }
@@ -321,11 +328,11 @@ static void b85_dec(VM& vm, const uint8_t* d, uint32_t n, std::string& out) {  /
     uint8_t ch = i < n ? d[i] : (uint8_t)'~';
     int v = tab[ch];
     if (v == 0x7f)
-      pyl_error(vm, EXC_VALUE, "base64: bad base85 character at position %u", (unsigned)i);
+      b_dec_err(vm, out, "base64: bad base85 character at position %u", (unsigned)i);
     acc = acc * 85 + (uint32_t)v;
     if (++cnt == 5) {
       if (acc > 0xFFFFFFFFull)
-        pyl_error(vm, EXC_VALUE, "base64: base85 overflow in hunk starting at byte %u",
+        b_dec_err(vm, out, "base64: base85 overflow in hunk starting at byte %u",
                   (unsigned)(i >= 4 ? i - 4 : 0));
       for (int s = 24; s >= 0; s -= 8) out.push_back((char)((acc >> s) & 0xff));
       acc = 0;
@@ -397,22 +404,22 @@ static void a85_dec(VM& vm, const uint8_t* d, uint32_t n, bool foldspaces,  // n
         uint64_t acc = 0;
         for (int k = 0; k < 5; k++) acc = acc * 85 + (uint32_t)(curr[k] - 33);
         if (acc > 0xFFFFFFFFull)
-          pyl_error(vm, EXC_VALUE, "base64: Ascii85 overflow");
+          b_dec_err(vm, out, "base64: Ascii85 overflow");
         for (int s = 24; s >= 0; s -= 8) out.push_back((char)((acc >> s) & 0xff));
         cnt = 0;
       }
     } else if (x == 'z') {
       if (cnt)
-        pyl_error(vm, EXC_VALUE, "base64: z inside Ascii85 5-tuple");
+        b_dec_err(vm, out, "base64: z inside Ascii85 5-tuple");
       out.append(4, '\0');
     } else if (foldspaces && x == 'y') {
       if (cnt)
-        pyl_error(vm, EXC_VALUE, "base64: y inside Ascii85 5-tuple");
+        b_dec_err(vm, out, "base64: y inside Ascii85 5-tuple");
       out.append(4, ' ');
     } else if (ign_tab[x]) {
       continue;
     } else {
-      pyl_error(vm, EXC_VALUE, "base64: Non-Ascii85 digit found: %c", (char)x);
+      b_dec_err(vm, out, "base64: Non-Ascii85 digit found: %c", (char)x);
     }
   }
   if (cnt < 4) out.resize(out.size() - (4 - cnt));  // 哨兵补齐量截尾

@@ -71,11 +71,18 @@ static void z_opt_int(VM& vm, Dict* kw, int64_t* out, int nargs, int pos_slot,  
 // 流式 inflate：单流（15/-15）或 gzip 成员体（raw），输出进 out；
 // *consumed 回报输入消耗（gzip 尾部定位用；单流传入 nullptr）
 static void z_inflate_stream(VM& vm, const uint8_t* src, size_t n, int wbits,
-                             std::string& out, size_t* consumed) {
+                             std::string& out, size_t* consumed,
+                             std::string* outer_out = nullptr) {
+  auto cleanup = [&]() {
+    std::string().swap(out);
+    if (outer_out) std::string().swap(*outer_out);
+  };
   mz_stream zs;
   memset(&zs, 0, sizeof(zs));
-  if (mz_inflateInit2(&zs, wbits) != MZ_OK)
+  if (mz_inflateInit2(&zs, wbits) != MZ_OK) {
+    cleanup();
     zthrow(vm, "inflate init failed");
+  }
   zs.next_in = const_cast<mz_uint8*>(src);
   zs.avail_in = (mz_uint32)n;
   char buf[65536];
@@ -85,13 +92,9 @@ static void z_inflate_stream(VM& vm, const uint8_t* src, size_t n, int wbits,
     zs.avail_out = sizeof(buf);
     int rc = mz_inflate(&zs, MZ_NO_FLUSH);
     out.append(buf, sizeof(buf) - zs.avail_out);
-    // 出错路径先放掉已解出的数据再抛（2026-11-26，审核报告高危 38）：报错走 longjmp，std::string
-    // 的析构不执行——一次超限的解压会漏掉 512MB。释放用 std::string().swap(x)（与空串交换，临时
-    // 对象析构时放掉原缓冲）——`x = std::string()` 的移动赋值在本工具链上保留原缓冲（实测
-    // 长度归零、容量仍是 512MB）
     if (out.size() > Z_OUT_MAX) {
       mz_inflateEnd(&zs);
-      std::string().swap(out);
+      cleanup();
       zthrow(vm, "decompressed data too large (limit %llu bytes)", (unsigned long long)Z_OUT_MAX);
     }
     if (rc == MZ_STREAM_END) {
@@ -100,13 +103,13 @@ static void z_inflate_stream(VM& vm, const uint8_t* src, size_t n, int wbits,
       if (zs.avail_out == 0) continue;        // 缓冲满：继续扩
       if (zs.avail_in == 0) {                 // 输入耗尽仍非 STREAM_END：截断
         mz_inflateEnd(&zs);
-        std::string().swap(out);
+        cleanup();
         zthrow(vm, "invalid or truncated data");
       }
       continue;
     } else {
       mz_inflateEnd(&zs);
-      std::string().swap(out);
+      cleanup();
       zthrow(vm, "invalid or corrupted data (inflate rc=%d)", rc);
     }
   }
@@ -117,35 +120,39 @@ static void z_inflate_stream(VM& vm, const uint8_t* src, size_t n, int wbits,
 
 // gzip 多成员解压（wbits=31 通道）：逐成员头解析 + raw inflate + CRC32/ISIZE 尾校验
 static void z_gzip_decompress(VM& vm, const uint8_t* src, size_t n, std::string& out) {
+  auto fail_hdr = [&](const char* msg) {
+    std::string().swap(out);
+    zthrow(vm, "%s", msg);
+  };
   size_t pos = 0;
   while (pos < n) {  // nokeep: 解压循环不产 GC 对象，zthrow 只在出错路径
     if (n - pos < 18 || src[pos] != 0x1f || src[pos + 1] != 0x8b || src[pos + 2] != 8)
-      zthrow(vm, pos == 0 ? "not in gzip format" : "trailing garbage after gzip member");
+      fail_hdr(pos == 0 ? "not in gzip format" : "trailing garbage after gzip member");
     uint8_t flg = src[pos + 3];
     size_t p = pos + 10;  // 魔数2+CM1+FLG1+MTIME4+XFL1+OS1
     if (flg & 4) {  // FEXTRA
-      if (n - p < 2) zthrow(vm, "truncated gzip header (FEXTRA)");
+      if (n - p < 2) fail_hdr("truncated gzip header (FEXTRA)");
       uint32_t xl = src[p] | (src[p + 1] << 8);
-      if (n - p < 2 + xl) zthrow(vm, "truncated gzip header (FEXTRA)");
+      if (n - p < 2 + xl) fail_hdr("truncated gzip header (FEXTRA)");
       p += 2 + xl;
     }
     if (flg & 8) {  // FNAME（z 终止）
       while (p < n && src[p]) p++;
-      if (p >= n) zthrow(vm, "truncated gzip header (FNAME)");
+      if (p >= n) fail_hdr("truncated gzip header (FNAME)");
       p++;
     }
     if (flg & 16) {  // FCOMMENT（z 终止）
       while (p < n && src[p]) p++;
-      if (p >= n) zthrow(vm, "truncated gzip header (FCOMMENT)");
+      if (p >= n) fail_hdr("truncated gzip header (FCOMMENT)");
       p++;
     }
     if (flg & 2) {  // FHCRC
-      if (n - p < 2) zthrow(vm, "truncated gzip header (FHCRC)");
+      if (n - p < 2) fail_hdr("truncated gzip header (FHCRC)");
       p += 2;
     }
     std::string body;
     size_t consumed = 0;
-    z_inflate_stream(vm, src + p, n - p, -15, body, &consumed);
+    z_inflate_stream(vm, src + p, n - p, -15, body, &consumed, &out);
     size_t t = p + consumed;
     // 成员解出之后的任何报错都先放掉 body / out（同上：longjmp 不跑析构，body 可达 256MB）
     auto fail = [&](const char* msg) {
