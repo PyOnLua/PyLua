@@ -1102,13 +1102,15 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   // 水位在重抛前退回（防过度保活）——setjmp 两路出口统一走下方 unpin_frame
   jmp_buf sort_jb;
   jmp_buf* volatile saved_recover = vm.recover;
+  Coroutine* volatile entry_co = vm.co;
+  CallInfo* volatile entry_ci = vm.co->ci;
+  uint32_t volatile entry_top = vm.co->stack_top;
+  uint32_t volatile host_calls0 = vm.host_calls;
   Value pending_exc = VAL_NONE;
-  uint32_t pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
+  uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
   if (setjmp(sort_jb)) {
-    pyl_gc_pause_land(vm, pause_d0);  // key / 比较器里被抛弃的 GcPause 一并作废
-    pyl_sb_cleanup(vm, &sort_jb);  // 落点清 StrBuf（2026-11-25，审核报告"致命 25"）：原生 key / 比较器（如 "{:d}".format）
-    // 在本层 recover 下直接执行时登记的 StrBuf 会留在 active_sbs 里指向死栈帧——第二次同路径调用即挂死
-    vm.recover = saved_recover;
+    pyl_land_recover(vm, &sort_jb, saved_recover, entry_co, entry_ci, entry_top,
+                     host_calls0, pause_d0);
     pending_exc = vm.err;  // volatile 语义经结构成员/参数规避：此值仅在 longjmp 后写一次
   } else {
     vm.recover = &sort_jb;
