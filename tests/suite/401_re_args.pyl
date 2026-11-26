@@ -1,0 +1,45 @@
+import re
+p = re.compile(r"(\w)-(\w)")
+# Pattern.split / re.split 的 maxsplit：位置参（原先读错位置槽、关键字被忽略）
+print(p.split("a-b-c-d", maxsplit=1), p.split("a-b-c-d", 1), p.split("a-b-c-d", 0), p.split("a-b-c-d", -1))
+print(re.split(r"(\w)-(\w)", "a-b-c-d", maxsplit=1), re.split(r"(\w)-(\w)", "a-b-c-d", 1, 0))
+print(re.split(r"(\w)-(\w)", "a-b-c-d", flags=0, maxsplit=2))
+# 关键字 flags / count：re 模块各函数此前完全不读关键字实参
+print(re.findall(r"a", "aAaA"), re.findall(r"a", "aAaA", flags=re.I), re.findall(r"a", "aAaA", 2), re.match(r"a", "Aa", re.I).group())
+print(re.search(r"a", "bA", flags=re.IGNORECASE).group(), re.fullmatch(r"a", "A", flags=re.I).group())
+print([m.group() for m in re.finditer(r"a", "aAaA", flags=re.I)], len(list(re.finditer(r"a", "aAaA"))))
+print(re.sub(r"a", "X", "aAaA"), re.sub(r"a", "X", "aAaA", 0, re.I), re.sub(r"a", "X", "aAaA", flags=re.I), re.sub(r"a", "X", "aAaA", count=1), re.sub(r"a", "X", "aAaA", 1))
+print(p.sub("X", "a-b-c-d", count=1), p.sub("X", "a-b-c-d", 1), p.findall("aA"))
+print(re.compile(r"a", flags=re.I).findall("aA"), re.compile(r"a", re.I).findall("A"))
+print(p.match("A", 0), p.split("a-b", 0))
+# 量词下限大于上限：编译期报错（原先比较时用错了变量，条件恒假）
+for pat in (r"a{5,2}", r"a{3,1}", r"a{0}", r"a{2,}", r"a{2,2}", r"a{,2}"):
+    try:
+        print(re.findall(pat, "aaaaaa"))
+    except re.error as e:
+        print("re.error", "min repeat" in str(e))
+# 组下标：超出组数一律 IndexError（原先先截成 32 位，group(2**32) 返回整段匹配）
+m = re.match(r"(a)(b)", "ab")
+for g in (0, 1, 2, 3, 2**32, 2**32 + 1, 2**64, 2**32 + 1, 2**31, -1, -2**32):
+    try:
+        print(g, repr(m.group(g)), repr(m.group(g, 1)), m.start(g), m.end(g), m.span(g))
+    except IndexError as e:
+        print(g, "IndexError", e)
+try:
+    m.group(2**32)
+except IndexError as e:
+    print("IndexError", e)
+print(re.match(r"(?P<x>a)(b)", "ab").group("x"), re.match(r"(?P<x>a)(b)", "ab").group(2, "x"))
+try:
+    re.match(r"(?P<x>a)", "a").group("y")
+except (IndexError, IndexError) as e:
+    print("no such group", type(e).__name__)
+# 空匹配推进：str 主串按字符推进（原先按字节，分段切在多字节字符中间）
+print(re.sub(r"(?=.)", "-", "héllo"), re.sub(r"", "-", "héllo"), re.sub(r"x*", "-", "héllo"))
+print(re.split(r"", "héllo"), re.findall(r"", "héllo"), [m.span() for m in re.finditer(r"", "hello")], len(re.findall(r"", "héllo")))
+print(re.split(r"", "héllo", maxsplit=2), re.sub(r"", "-", "héllo", count=2))
+print(re.split(r"x*", "hé中llo"), re.sub(r"(?=.)", "-", "中文测试é"))
+print(re.sub(r"(?=.)", "-", "aé中\U0001F600b"), re.split(r"()", "é中"))
+# bytes 主串仍按字节推进
+print(re.sub(rb"(?=.)", b"-", b"h\xc3\xa9llo"), re.split(rb"", b"h\xc3\xa9llo"), len(re.findall(rb"", b"\xc3\xa9")))
+print(re.split(r"(?=.)", "héllo", maxsplit=3), re.findall(r"(?=(.))", "hello"), re.sub(r"a", "X", "aAaA", -1))
