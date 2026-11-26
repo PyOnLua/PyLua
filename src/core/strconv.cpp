@@ -152,14 +152,20 @@ Str* format_value(VM& vm, Value v, Str* spec) {
     }
   }
   int64_t w = 0;
-  while (i < n && sp[i] >= '0' && sp[i] <= '9') { w = w * 10 + (sp[i] - '0'); i++; }
-  if (w > 4096) pyl_error(vm, EXC_VALUE, "Format width too large (%lld)", (long long)w);
+  while (i < n && sp[i] >= '0' && sp[i] <= '9') {
+    if (w <= 4096) w = w * 10 + (sp[i] - '0');
+    i++;
+  }
+  if (w > 4096) pyl_error(vm, EXC_VALUE, "Format width too large");
   width = (int)w;
   if (i < n && sp[i] == '.') {
     i++;
     int64_t pr = 0;
-    while (i < n && sp[i] >= '0' && sp[i] <= '9') { pr = pr * 10 + (sp[i] - '0'); i++; }
-    if (pr > 512) pyl_error(vm, EXC_VALUE, "Format precision too large (%lld)", (long long)pr);
+    while (i < n && sp[i] >= '0' && sp[i] <= '9') {
+      if (pr <= 512) pr = pr * 10 + (sp[i] - '0');
+      i++;
+    }
+    if (pr > 512) pyl_error(vm, EXC_VALUE, "Format precision too large");
     prec = (int)pr;
   }
   if (i < n) type = sp[i];

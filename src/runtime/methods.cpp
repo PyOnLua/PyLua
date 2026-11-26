@@ -908,8 +908,10 @@ Str* str_format_impl(VM& vm, Str* s, uint32_t args_base, int nargs, Dict* kw) {
         for (char c : key)
           if (c < '0' || c > '9') digit = false;
         if (digit) {
+          errno = 0;
           int64_t idx = strtoll(key.c_str(), nullptr, 10);  // 用户索引 0 基 → ARG(idx+1)（ARG0 为 self）
-          if (idx < 0 || idx + 1 >= nargs) pyl_error(vm, EXC_INDEX, "Replacement index out of range");
+          if (errno == ERANGE || idx < 0 || idx >= nargs - 1)
+            pyl_error(vm, EXC_INDEX, "Replacement index out of range");
           v = ARG((uint32_t)idx + 1);
         } else {
           if (!kw || !dict_get_str(vm, kw, pyl_str_new(vm, key.data(), (uint32_t)key.size(), true), &v))
