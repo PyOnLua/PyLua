@@ -159,27 +159,22 @@ struct Parser {
         while (at(TK_NEWLINE)) advance();
       }
       Node* target = nullptr;
-      // @deco 也可修饰 async def / async with / async for（2026-11-26，中低危清单：此前一律报
-      // "decorators may only precede def or class"）
+      // @deco 只能修饰 def / async def / class（第二轮审核 Reg-10：不得放行 async with / async for
+      // 或 async class，否则 target->str == nullptr 且语句节点被包进 NK_Call）
       bool deco_async = false;
       if (at_kw(KW_ASYNC)) {
         advance();
         deco_async = true;
       }
       if (at_kw(KW_DEF)) target = parse_def();
-      else if (at_kw(KW_CLASS)) target = parse_class();
-      else if (deco_async && at_kw(KW_WITH)) target = parse_with();
-      else if (deco_async && at_kw(KW_FOR)) target = parse_for();
+      else if (!deco_async && at_kw(KW_CLASS)) target = parse_class();
       else {
-        err = {cur().line, deco_async ? "expected 'def', 'with' or 'for' after 'async'"
+        err = {cur().line, deco_async ? "expected 'def' after 'async' with decorator"
                                       : "decorators may only precede def or class"};
         return nullptr;
       }
       if (!target) return nullptr;
-      if (deco_async) {
-        if (target->kind == NK_Def) target->async_fn = true;
-        else target->async_stmt = true;
-      }
+      if (deco_async) target->async_fn = true;
       Str* tname = target->str;  // 包装前捕获 def/class 名
       for (int i = (int)decos.size() - 1; i >= 0; i--) {
         Node* call = nd(NK_Call);
