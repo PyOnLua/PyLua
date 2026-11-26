@@ -625,12 +625,18 @@ bool Lexer::lex_fstring_inner(std::vector<FStrPart>& parts, char quote, bool tri
       // 字面段的反斜杠（2026-11-25，审核报告"高危 24"；此前一律报错，CPython 3.12 起允许）：
       // 非 raw 走与普通串同一套转义（含 \n、\t、\u…），raw 的反斜杠与下一个字符成对原样保留
       if (raw) {
-        int n = peekc(1);  // 反斜杠后的字符：成对原样保留
+        int n = peekc(1);
+        // raw f-string 字面段（第二轮审核 Reg-12b）：只对 \\ 与 \" 成对吞下防提前闭串，
+        // 遇到 \{ / \} 仅保留 '\'，把 '{' / '}' 留给下一轮按插值/转义界符处理（CPython: rf"\{x}" → "\1"）
         if (n == -1 || (!triple && n == '\n')) { err = {line, "unterminated string literal"}; return false; }
-        lit.push_back('\\');
-        lit.push_back((char)n);
-        pos += 2;
-        if (n == '\n') line++;
+        if (n == quote || n == '\\') {
+          lit.push_back('\\');
+          lit.push_back((char)n);
+          pos += 2;
+        } else {
+          lit.push_back('\\');
+          pos += 1;
+        }
         continue;
       }
       pos++;
