@@ -1272,6 +1272,7 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
 static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   NA1();
   JCtx ctx;
+  PinGuard pdef(vm, VAL_NONE);  // 跨 default/__json__/__str__ 回调保活 ctx.deflt（第二轮审核 Crit-1）
   yyjson_write_flag wflg = 0;
   if (kw) {
     Value v;
@@ -1281,6 +1282,7 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
         pyl_error(vm, EXC_TYPE, "default must be callable");
       ctx.deflt = v;
       ctx.has_default = true;
+      pdef.rebind(v);
     }
     if (dict_get_str(vm, kw, pyl_str_c(vm, "indent"), &v) && !v_is_none(v)) {
       int64_t n;

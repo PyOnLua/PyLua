@@ -110,6 +110,7 @@ static Value n_print(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Rooted<Str*> rend(vm, end);
   FILE* out = vm.out;  // v0.12：file= 可选（sys.stdout/stderr 或普通文件对象）
   File* outf = nullptr;  // v0.12：编码态文件——print 曾直写 UTF-8 字节绕过 enc（存量修复）
+  PinGuard poutf(vm, VAL_NONE);  // 跨 pyl_strvalue(__str__) 保活 outf（**d 回调清 d 也能防 UAF；第二轮审核 Crit-1）
   bool flush = false;    // v0.12：flush kw（默认 False 行为不变）
   if (kw) {
     Value v;
@@ -124,6 +125,7 @@ static Value n_print(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     if (dict_get_str(vm, kw, pyl_str_c(vm, "file"), &v)) {
       if (v_is_ptr(v) && v_ptr(v)->tt == T_FILE) {
         outf = (File*)v_ptr(v);
+        poutf.rebind(v);
         // 已关闭的文件直接拒绝（2026-11-25，审核报告"致命 27"）：此前不查 closed 也不查空流，
         // print("x", file=f) 在 f.close() 之后静默成功（CPython 抛 ValueError）
         if (outf->closed || !(out = file_stream(vm, outf)))

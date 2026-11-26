@@ -1,0 +1,55 @@
+# Crit-1: OP_CALL_LIST overwrites R(kreg) without rooting kw -> UAF in print/format/sort/json/bind_args
+import gc, json, os
+
+def churn():
+    gc.collect()
+    for i in range(400):
+        str(i) + "x"
+    gc.collect()
+
+# 1. bind_args default-arg thunk with >=2 positional args + kw
+def make_def():
+    churn()
+    return 99
+
+def fn_def(x, y, a=make_def(), b=0):
+    return (x, y, a, b)
+
+print("def", fn_def(1, 2, b=77))
+
+# 2. str.format with >=1 positional arg + kw where __str__ runs gc.collect()
+class EvilFmt:
+    def __str__(self):
+        churn()
+        return "E"
+
+print("fmt", "{a}-{b}".format(0, a=EvilFmt(), b="ok"))
+
+# 3. print(..., file=...) and print(..., **d) where __str__ clears d & runs gc.collect()
+P = "build/_408_print.txt"
+kw_box = {}
+class EvilPrint:
+    def __str__(self):
+        kw_box.clear()
+        churn()
+        return "hello"
+
+f = open(P, "w")
+kw_box["file"] = f
+print(EvilPrint(), "world", **kw_box)
+f.close()
+f = open(P, "r")
+print("file", f.read().strip())
+f.close()
+
+# 4. list.sort(key=inline lambda) where key runs gc.collect()
+xs = [3, 1, 2]
+xs.sort(key=lambda x: (churn(), x)[1])
+print("sort", xs)
+
+# 5. json.dumps(..., default=inline lambda) where default runs gc.collect()
+class Box:
+    def __init__(self, v):
+        self.v = v
+
+print("json", json.dumps([Box(1), Box(2)], default=lambda o: (churn(), o.v)[1]))

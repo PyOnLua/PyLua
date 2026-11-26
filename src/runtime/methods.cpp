@@ -879,6 +879,7 @@ static Value m_str_count(VM& vm, uint32_t args_base, int nargs, Dict*) {  // not
 // str.format 核心（2026-11-24 u32str 轮自 m_str_format 拆出：u32str.format 经 to_str 复用
 // 同一简化语法——{}/{0}/{name}/{:.spec}；不支持 {0.attr} 与 !r）。ARG(0)=self，实参自 1 起
 Str* str_format_impl(VM& vm, Str* s, uint32_t args_base, int nargs, Dict* kw) {
+  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);  // 跨 format_value(__format__/__str__) 保活 kw（第二轮审核 Crit-1）
   StrBuf sb;
   sb.init();
   SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
@@ -1059,6 +1060,7 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   // frame、逐个 gc_pin 不留句柄，unpin_frame 一次清 [pf, top)——setjmp 异常
   // 路径的手工摘除簿记整体退役（两路出口统一退水位）
   uint32_t pf = gc_pin_frame(vm);
+  gc_pin(vm, keyf);  // 跨 key() / __lt__ 回调保活 key 函数（**d 清表 / CALL_LIST 覆盖 kreg 防 UAF；第二轮审核 Crit-1）
   // 四个缓冲建即钉（帧级水位统一回收）：它们要跨下面的 key 函数调用与比较
   //（pyl_call/pyl_cmp——GC 点）。历史：2026-11-24 u32str 轮（emergency 回收时期）曾因
   // "先全部建完再挂根"出过 sorted() 错序，现分配点不再是 GC 点，保留下来只为跨重入
