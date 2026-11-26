@@ -1913,7 +1913,10 @@ static void walk_rows(const fs::path& dir, std::vector<WalkRow>& rows) {
     std::string name = narrow_result_u8(it->path().filename().string());
 #endif
     if (it->is_symlink(e2)) {
-      dirs.push_back(name);               // 链接目录：列出、不递归
+      // 链接：指向目录的进 dirs 且不递归（followlinks=False）；指向文件的进 files（CPython 同。
+      // 2026-11-26，中低危清单：此前任何链接都进 dirs）
+      if (it->is_directory(e2)) dirs.push_back(name);
+      else files.push_back(name);
     } else if (it->is_directory(e2)) {
       dirs.push_back(name);
       descend.push_back(name);
