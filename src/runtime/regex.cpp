@@ -969,10 +969,16 @@ static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {  // notneedpin
         if (rex_exec(c, prog.code_x[pc], sp)) { c.depth--; return true; }
         pc = prog.code_y[pc];
         continue;
-      case R_MARK:  // 循环入口位置
-        c.loop_sp[prog.code_x[pc] & 63u] = (int32_t)sp;
-        pc++;
-        continue;
+      case R_MARK: {  // 循环入口位置：回溯时必须恢复旧值，否则内层迭代改写 loop_sp 后回溯进空分支
+        // 会使 R_PROGRESS 误判推进而无限递归撞深度上限（第二轮审核 Reg-8）
+        const uint32_t id = prog.code_x[pc] & 63u;
+        const int32_t old = c.loop_sp[id];
+        c.loop_sp[id] = (int32_t)sp;
+        if (rex_exec(c, pc + 1, sp)) { c.depth--; return true; }
+        c.loop_sp[id] = old;
+        c.depth--;
+        return false;
+      }
       case R_PROGRESS:  // 体跑完位置没动：这一轮是空迭代——循环到此为止，从出口继续（CPython 同：
         // 空匹配终止循环且算成功，这一轮体里的捕获保留）。不这样判的话零宽分支会无限空转
         if (c.loop_sp[prog.code_x[pc] & 63u] == (int32_t)sp) { pc = prog.code_y[pc]; continue; }
