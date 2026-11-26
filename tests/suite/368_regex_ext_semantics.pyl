@@ -20,6 +20,8 @@ ba = bytearray(b"abc" * 4000)
 def f(mo):
     ba.extend(b"x" * 100)
     return b"z"
+#   2026-11-26：此前关键字实参被忽略（count=3 不生效，4000 次全换、主题涨到 412000）；
+#   re 模块改读关键字后是 3 次替换、主题 12300——期望随之更新
 out = re.sub(b"a", f, ba, count=3)
 print(len(out), out[:8], out[-8:], len(ba))
 ba = bytearray(b"hello world")

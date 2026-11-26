@@ -1228,18 +1228,25 @@ static Value re_arg_pattern(VM& vm, Value v, uint32_t flags) {
     return re_compile_wrapped(vm, v, flags);
   pyl_error(vm, EXC_TYPE, "re pattern must be str, bytes or compiled pattern");
 }
-static uint32_t opt_flags(VM& vm, uint32_t args_base, int nargs, int idx) {  // notneedpin
-  int64_t f = 0;
-  if (nargs > idx && v_as_int64(vm, vm.co->stack[args_base + idx], &f)) return (uint32_t)f;
+// 可选整数实参：位置槽 idx 有值取它，否则看关键字 name（2026-11-26，中低危清单）。re 模块各函数
+// 此前完全不读关键字实参——re.split(p, s, maxsplit=1) / re.findall(p, s, flags=re.I) 被静默忽略
+static int64_t opt_int(VM& vm, uint32_t args_base, int nargs, Dict* kw, int idx, const char* name) {  // notneedpin
+  int64_t v = 0;
+  if (nargs > idx) return v_as_int64(vm, vm.co->stack[args_base + idx], &v) ? v : 0;
+  Value kv;
+  if (kw && dict_get_str(vm, kw, pyl_str_c(vm, name), &kv) && v_as_int64(vm, kv, &v)) return v;
   return 0;
+}
+static uint32_t opt_flags(VM& vm, uint32_t args_base, int nargs, Dict* kw, int idx) {  // notneedpin
+  return (uint32_t)opt_int(vm, args_base, nargs, kw, idx, "flags");
 }
 
 // ---- 模块级（pattern 实参可为 str/bytes 或已编译对象；v0.11）----
-static Value rn_compile(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value rn_compile(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (nargs < 1 || !((v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR) ||
                      v_is_byteslike(ARG(0))))
     pyl_error(vm, EXC_TYPE, "re.compile(pattern, flags=0) expects str or bytes");
-  return re_compile_wrapped(vm, ARG(0), opt_flags(vm, args_base, nargs, 1));
+  return re_compile_wrapped(vm, ARG(0), opt_flags(vm, args_base, nargs, kw, 1));
 }
 // 实参个数下限（2026-11-26，审核报告高危 27）：模块级入口与 Pattern 方法此前不设防——
 // re.search("ab") / re.search() / pat.search() 把调用方寄存器的残留当成模式和主串
@@ -1248,31 +1255,31 @@ static void need_args(VM& vm, int nargs, int n, const char* who) {  // notneedpi
     pyl_error(vm, EXC_TYPE, "%s() missing required argument%s (%d given, need %d)", who,
               n - 1 == 1 ? "" : "s", nargs < 0 ? 0 : nargs, n);
 }
-static Value rn_match(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value rn_match(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   need_args(vm, nargs, 2, "match");
   RootScope s(vm);
-  Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, 2))));
+  Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, kw, 2))));
   subj_check_mix(vm, re, ARG(1));
   return re_do_match(vm, re, ARG(1), 0);
 }
-static Value rn_search(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value rn_search(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   need_args(vm, nargs, 2, "search");
   RootScope s(vm);
-  Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, 2))));
+  Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, kw, 2))));
   subj_check_mix(vm, re, ARG(1));
   return re_do_match(vm, re, ARG(1), 1);
 }
-static Value rn_fullmatch(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value rn_fullmatch(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   need_args(vm, nargs, 2, "fullmatch");
   RootScope s(vm);
-  Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, 2))));
+  Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, kw, 2))));
   subj_check_mix(vm, re, ARG(1));
   return re_do_match(vm, re, ARG(1), 2);
 }
-static Value rn_findall(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value rn_findall(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   need_args(vm, nargs, 2, "findall");
   RootScope s(vm);  // re / out / 临时项槽统一由作用域回收（原三句柄退役，2026-11-25）
-  Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, 2))));
+  Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, kw, 2))));
   subj_check_mix(vm, re, ARG(1));
   Value subj = ARG(1);
   SubjV sv = subj_view(vm, subj, "subject");
@@ -1303,10 +1310,10 @@ static Value rn_findall(VM& vm, uint32_t args_base, int nargs, Dict*) {
   });
   return v_ptrv(out);
 }
-static Value rn_finditer(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value rn_finditer(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   need_args(vm, nargs, 2, "finditer");
   RootScope s(vm);  // re / out / Match 槽统一由作用域回收
-  Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, 2))));
+  Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, kw, 2))));
   subj_check_mix(vm, re, ARG(1));
   Value subj = ARG(1);
   SubjV sv = subj_view(vm, subj, "subject");
@@ -1322,10 +1329,10 @@ static Value rn_finditer(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 // sub(pattern, repl, string, count=0)：repl 为 str|bytes（\0..\9 \\）或 callable(Match)
 // v0.11：bytes pattern → repl/结果均 bytes（与 subject 同型；StrBuf 按字节累积天然通用）
-static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   need_args(vm, nargs, 3, "sub");
   RootScope s(vm);  // re / subj / Match 槽统一由作用域回收
-  Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), 0)));
+  Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, kw, 4))));
   Value repl = ARG(1);
   bool fn_repl = !((v_is_ptr(repl) && v_ptr(repl)->tt == T_STR) || v_is_byteslike(repl));
   subj_check_mix(vm, re, ARG(2));
@@ -1343,8 +1350,8 @@ static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict*) {
     sv = SubjV{(const char*)snap->data, snap->len, sv.is_b};
   }
   SubjV rv = fn_repl ? SubjV{nullptr, 0, sv.is_b} : subj_view(vm, repl, "repl");
-  int64_t count = 0;
-  if (nargs >= 4 && !v_as_int64(vm, ARG(3), &count)) count = 0;
+  // count 在位置 3 或关键字；flags 在位置 4（模块级 pattern, repl, string, count, flags）——此前两者都不读
+  int64_t count = opt_int(vm, args_base, nargs, kw, 3, "count");
   StrBuf sb;
   sb.init();
   SbGuard sbg(vm, sb);  // put 的 OOM/用户异常窗——longjmp 出口兜底；多路径出口自动摘登记
@@ -1352,7 +1359,7 @@ static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict*) {
   s.keep(subj);
   RootScope::Slot pin_m = s.slot(VAL_NONE);
   re_iter_all(vm, re, sv, [&](const int32_t* caps, uint32_t ng) {
-    if (count > 0 && done >= (uint32_t)count) return;
+    if (count < 0 || (count > 0 && done >= (uint64_t)count)) return;  // 0 = 不限；负数 = 零次（同 rn_split）
     sb.put(vm, sv.p + last, (uint32_t)caps[0] - last);
     Value m = make_match(vm, re, subj, caps);
     s.set(pin_m, m);
@@ -1388,15 +1395,16 @@ static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return v_ptrv(sb.finish(vm, false));
 }
-static Value rn_split(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value rn_split(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   need_args(vm, nargs, 2, "split");
   RootScope s(vm);  // re / out / 临时项槽统一由作用域回收
-  Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, 2))));
+  Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, kw, 3))));
   subj_check_mix(vm, re, ARG(1));
   Value subj = ARG(1);
   SubjV sv = subj_view(vm, subj, "subject");
-  int64_t maxsplit = 0;
-  if (nargs >= 4 && !v_as_int64(vm, ARG(3), &maxsplit)) maxsplit = 0;
+  // maxsplit 在位置 2（模块级 pattern, string, maxsplit, flags；方法形 self, string, maxsplit）。
+  // 原先从 ARG(3) 读（那是 flags）、又把 ARG(2) 的 maxsplit 当 flags（2026-11-26，中低危清单）
+  int64_t maxsplit = opt_int(vm, args_base, nargs, kw, 2, "maxsplit");
   List* out = pyl_new_list(vm);
   s.keep(v_ptrv(out));
   RootScope::Slot pin_it = s.slot(VAL_NONE);
@@ -1404,7 +1412,8 @@ static Value rn_split(VM& vm, uint32_t args_base, int nargs, Dict*) {
   bool stop = false;
   re_iter_all(vm, re, sv, [&](const int32_t* caps, uint32_t ng) {
     if (stop) return;
-    if (maxsplit > 0 && nsplits >= (uint32_t)maxsplit) { stop = true; return; }
+    // 0 = 不限；负数 = 零次（CPython 3.12 同：re.split(p, s, -1) 不切、re.sub(p, r, s, -1) 不换）
+    if (maxsplit < 0 || (maxsplit > 0 && nsplits >= (uint64_t)maxsplit)) { stop = true; return; }
     Value piece = subj_slice(vm, subj, (int32_t)last, caps[0]);
     s.set(pin_it, piece);
     list_push(vm, out, piece);
@@ -1466,17 +1475,17 @@ static Value rm_fullmatch(VM& vm, uint32_t args_base, int nargs, Dict*) {
   subj_check_mix(vm, re, ARG(1));
   return re_do_match(vm, re, ARG(1), 2);
 }
-static Value rm_findall(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  return rn_findall(vm, args_base, nargs, nullptr);
+static Value rm_findall(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  return rn_findall(vm, args_base, nargs, kw);
 }
-static Value rm_finditer(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  return rn_finditer(vm, args_base, nargs, nullptr);
+static Value rm_finditer(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  return rn_finditer(vm, args_base, nargs, kw);
 }
-static Value rm_sub(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  return rn_sub(vm, args_base, nargs, nullptr);
+static Value rm_sub(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  return rn_sub(vm, args_base, nargs, kw);
 }
-static Value rm_split(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  return rn_split(vm, args_base, nargs, nullptr);
+static Value rm_split(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  return rn_split(vm, args_base, nargs, kw);
 }
 // Pattern.groupindex() → {名: 组号}（方法形——CPython 为属性，见语言规范 §9a）
 // Pattern.pattern（方法形——CPython 为属性；返回原 str|bytes，v0.11）
