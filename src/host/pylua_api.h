@@ -615,6 +615,7 @@ class Engine {
     Value runf = asyncio_run_fn();
     if (runf == VAL_NONE)
       pyl_error(*vm_, EXC_IMPORT, "asyncio module unavailable (call_async)");
+    PinGuard prun(*vm_, runf);  // 跨下方 f(...) 调用保活 runf（High-15）
     Value f = global_of(module, fn);
     if (f == VAL_NONE)
       pyl_error(*vm_, EXC_NAME, "function '%s.%s' not found", module, fn);
@@ -638,6 +639,7 @@ class Engine {
       last_error_ = "asyncio module unavailable";
       return false;
     }
+    PinGuard prun(*vm_, runf);  // 跨下方 f(...) 调用保活 runf（High-15）
     Value f = global_of(module, fn);
     if (f == VAL_NONE) {
       last_error_ = "function not found: " + std::string(module) + "." + fn;
@@ -706,8 +708,9 @@ class Engine {
       // 实参到 pyl_call 入口复制入栈之间只有分配——不是 GC 点，无需挂根（2026-11-25 起）
       cls_ = pyl_call(*e.vm_, cc, args, 3);
       cls_dict_ = ((Type*)v_ptr(cls_))->dict;
-      // 注册进 builtins：脚本按全局名可见（嵌入早期无模块全局可挂）
+      // 注册进 builtins 并经持久根表保活（High-15：防止脚本删全局类后 MemberBox/CtorBox::owner 悬垂）
       dict_set_str(*e.vm_, e.vm_->builtins, pyl_str_c(*e.vm_, name), cls_);
+      e.hold(cls_);
     }
     Type* type() const { return (Type*)v_ptr(cls_); }
 
