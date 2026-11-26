@@ -233,12 +233,17 @@ static Value tm_time(VM& vm, uint32_t args_base, int nargs, Dict*) { (void)vm; (
 static Value tm_sleep(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
   NA1();
   double sec = argd(vm, args_base, 0);
-  if (sec < 0) sec = 0;
-  if (sec > 3600) sec = 3600;  // 上限防滥用
+  if (!(sec >= 0.0)) sec = 0.0;  // 拦截 NaN 与负数，避免 (DWORD)/(useconds_t) 强转 UB（High-11）
+  if (sec > 3600.0) sec = 3600.0;  // 上限防滥用
 #ifdef _WIN32
   Sleep((DWORD)(sec * 1000.0));
 #else
-  usleep((useconds_t)(sec * 1000000.0));
+  struct timespec ts;
+  ts.tv_sec = (time_t)sec;
+  ts.tv_nsec = (long)((sec - (double)ts.tv_sec) * 1e9);
+  if (ts.tv_nsec < 0) ts.tv_nsec = 0;
+  if (ts.tv_nsec >= 1000000000L) ts.tv_nsec = 999999999L;
+  nanosleep(&ts, nullptr);
 #endif
   return VAL_NONE;
 }

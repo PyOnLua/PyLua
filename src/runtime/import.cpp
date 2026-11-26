@@ -631,9 +631,12 @@ static Value n_import_rel(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (dict_get_str(vm, vm.builtins, pyl_str_c(vm, "__import__"), &fnv)) {
     Value args[1] = {v_ptrv(full)};
     Value out;
-    if (pyl_pcall(vm, fnv, args, 1, &out) == 0 &&
-        v_is_ptr(out) && v_ptr(out)->tt == T_MODULE) {
+    int rc = pyl_pcall(vm, fnv, args, 1, &out);
+    if (rc == 0 && v_is_ptr(out) && v_ptr(out)->tt == T_MODULE) {
       return out;
+    }
+    if (rc != 0 && !exc_is(vm, out, EXC_IMPORT)) {
+      pyl_throw(vm, out);  // 子模块体内 SyntaxError/RuntimeError 等不得吞为 AttributeError（High-11）
     }
   }
   // 尝试二：dots → 基包；getattr item（缺失 → AttributeError）。
@@ -648,9 +651,11 @@ static Value n_import_rel(VM& vm, uint32_t args_base, int nargs, Dict*) {
     Value fnv2;
     if (dict_get_str(vm, vm.builtins, pyl_str_c(vm, "__import__"), &fnv2)) {
       Value bargs[1] = {v_ptrv(base)};
-      if (pyl_pcall(vm, fnv2, bargs, 1, &bmv) == 0 &&
-          v_is_ptr(bmv) && v_ptr(bmv)->tt == T_MODULE)
+      int rc2 = pyl_pcall(vm, fnv2, bargs, 1, &bmv);
+      if (rc2 == 0 && v_is_ptr(bmv) && v_ptr(bmv)->tt == T_MODULE)
         bm = (Module*)v_ptr(bmv);
+      else if (rc2 != 0 && !exc_is(vm, bmv, EXC_IMPORT))
+        pyl_throw(vm, bmv);
     }
     if (!bm) bm = ensure_package(vm, base->data);  // 目录包（无自身 .pyl）
   }
