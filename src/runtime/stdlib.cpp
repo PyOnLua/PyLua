@@ -1177,6 +1177,10 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
     return out;
   }
   if (!v_is_ptr(v)) return yyjson_mut_null(doc);
+  // dict / list / tuple 子类实例（带内建载荷，typing 轮阶段 4）：按载荷编码（CPython：json 把它们当作
+  // 裸容器）。实例换成载荷后只存于本地——钉住它，载荷靠它保活
+  PinGuard pins(vm, v);
+  v = pyl_payload(vm, v, 0xFF);
   PinGuard pin(vm, v);  // v 跨下方各分支的重入（__json__/default/__str__ 钩子、递归）保活
   GCObject* o = v_ptr(v);
   yyjson_mut_val* out = nullptr;

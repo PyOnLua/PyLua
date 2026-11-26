@@ -1,0 +1,97 @@
+# 437: 内建子类的边角（CPython 3.15.2）：更多内建方法（insert / remove / copy / setdefault / popitem /
+# discard / symmetric_difference…）、切片赋值与删除、原位乘、迭代中修改的报错、带元类与 __init_subclass__
+# 的内建子类、子类的子类、与内建函数配合（sorted / zip / sum / min / max / enumerate / join）、跨种类
+# 不相等、tuple 子类作字典键、__hash__ 为 None、经类对象取到的未绑定方法的类型校验。期望输出由 CPython 生成。
+import json
+class L(list): pass
+class T(tuple): pass
+class D(dict): pass
+class S(set): pass
+l = L([5, 3, 1])
+print(l.copy(), type(l.copy()).__name__, l.copy() is not l)
+l.insert(0, 9)
+l.remove(3)
+print(l, l.count(9), l.index(1))
+l[1:3] = [7, 8]
+print(l)
+del l[:1]
+print(l)
+l *= 2
+print(l, type(l).__name__)
+l.clear()
+print(l, bool(l))
+t = T(range(5))
+print(t[1:3], type(t[1:]).__name__, t.count(2), t.index(3), list(reversed(t)))
+d = D()
+print(d.setdefault('k', []), d.setdefault('k', 'x'), d)
+d['j'] = 1
+print(d.popitem() is not None, len(d))
+print(sorted(D(b=2, a=1).items()), sorted(T('ba')), sorted(L('ba')))
+print(list(zip(L([1, 2]), T('ab'))), sum(T((1, 2, 3))), min(L([3, 1, 2])), max(T((4, 5))))
+print(list(enumerate(T('xy'))), '-'.join(L('abc')))
+s = S([1, 2, 3])
+s.discard(9)
+s.remove(2)
+print(sorted(s), s.issubset({1, 2, 3, 4}), s.issuperset({1}), sorted(s.symmetric_difference({1, 5})),
+      s.pop() in (1, 3))
+it = iter(D(a=1))
+print(next(it))
+try:
+    next(it)
+except StopIteration:
+    print('stop')
+dd = D(a=1)
+for k in list(dd):
+    dd[k + '!'] = dd[k] * 2
+print(sorted(dd))
+try:
+    for k in dd:
+        dd['zz'] = 1
+except RuntimeError as e:
+    print('mutated', e)
+for k in L([1, 2, 3]):
+    pass
+print('list iter ok')
+class Meta(type):
+    def __new__(mcls, name, bases, ns, **kw):
+        print('meta new', name)
+        return super().__new__(mcls, name, bases, ns, **kw)
+class MD0(dict):
+    def __init_subclass__(cls, tag, **kw):
+        print('init_subclass', cls.__name__, tag)
+        super().__init_subclass__(**kw)
+class MD(MD0, metaclass=Meta, tag='x'):
+    pass
+print(MD(a=1), MD.__name__, type(MD).__name__)
+class SD(MD, tag='y'):
+    pass
+print(SD(b=2), isinstance(SD(), dict))
+class E(L):
+    def __init__(self, *a):
+        super().__init__(*a)
+        self.n = len(self)
+e = E([1, 2])
+e.append(3)
+print(e, e.n, type(e).__name__, isinstance(e, L))
+def keyf(x):
+    return -x
+print(sorted(L([3, 1, 2]), key=keyf))
+ll = L([3, 1, 2])
+ll.sort(key=keyf)
+print(ll)
+ll.sort(reverse=True)
+print(ll)
+class KL(dict): pass
+print(json.loads(json.dumps(KL(a=L([1, T((2,))])))))
+print(D({'a': 1}) == D(a=1), D(a=1) == T(), L([1]) == T((1,)), L([1]) == [1.0])
+print(hash(T(())) == hash(()), {T((1,)): 'a'}[T((1,))])
+print('get' in dir(D), D.__hash__ is None, callable(T.__hash__), D.__len__.__name__)
+print(S.__mro__[1].__name__, S.__base__.__name__, L.__bases__[0].__name__, E.__mro__[2].__name__)
+print(callable(D.__getitem__), D().get.__self__ is not None, type(D()).__name__)
+for label, fn in (('arity', lambda: D.__getitem__()), ('wrong', lambda: D.__getitem__([1], 0)),
+                  ('newsub', lambda: dict.__new__(L)), ('bare', lambda: type(dict.__new__(dict)).__name__),
+                  ('bare2', lambda: list.__new__(list)), ('fromkeys', lambda: D.fromkeys([1], []))):
+    try:
+        print(label, '->', fn())
+    except TypeError as ex:
+        print(label, '->', TypeError.__name__ + ':', ex)

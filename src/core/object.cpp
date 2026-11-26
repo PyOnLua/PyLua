@@ -842,6 +842,16 @@ uint64_t pyl_hash(VM& vm, Value v) {
     case T_INSTANCE: {
       Instance* in = (Instance*)o;
       Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__hash__"));
+      // 内建载荷（typing 轮阶段 4）：tuple 子类取载荷的哈希——与等值的裸元组同哈希（相等比较按载荷，
+      // 等值必等哈希）；dict / list / set 子类不可哈希（CPython 同）。类里脚本定义的 __hash__ 优先
+      if (in->payload != VAL_UNDEF && !(v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION)) {
+        if (in->type->payload_kind == PK_TUPLE) return pyl_hash(vm, in->payload);
+        pyl_error(vm, EXC_TYPE, "unhashable type: '%s'",
+                  in->type->name ? in->type->name->data : "?");
+      }
+      if (f == VAL_NONE)  // __hash__ = None：类不可哈希（CPython 惯用法）
+        pyl_error(vm, EXC_TYPE, "unhashable type: '%s'",
+                  in->type->name ? in->type->name->data : "?");
       if (v_is_ptr(f) && v_ptr(f)->tt != T_WRAPPER) {
         // 传不钉（2026-11-25）：v 只作为实参传给 pyl_call（入口先压栈成根），调用后不再
         // 解引用——无需 pin；操作数仅存调用方 C 局部同样成立。str/int 键不经此分支
@@ -924,6 +934,19 @@ bool pyl_ne(VM& vm, Value a, Value b) {
   return !pyl_eq(vm, a, b);
 }
 
+// 相等比较用的操作数（typing 轮阶段 4）：带内建载荷、且类 MRO 上没有脚本 __eq__ 的实例 → 载荷；
+// 其余原样。有脚本 __eq__ 的保持实例，交给下面的实例分支去调
+static inline Value payload_for_eq(VM& vm, Value v) {
+  if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) {
+    Instance* in = (Instance*)v_ptr(v);
+    if (in->payload != VAL_UNDEF) {
+      Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__eq__"));
+      if (!(v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION)) return in->payload;
+    }
+  }
+  return v;
+}
+
 bool pyl_eq(VM& vm, Value a, Value b) {
   // decimal 数值相等（v0.15）：置于 a==b 捷径之前（NaN 自等亦 False——CPython 语义）；
   // 跨表示恒精确（int/float 对侧经精确展开）；非数值对（str 等）宽松 False
@@ -967,6 +990,11 @@ bool pyl_eq(VM& vm, Value a, Value b) {
     v_as_int64(vm, a, &ia); v_as_int64(vm, b, &ib);
     return ia == ib;
   }
+  // 内建载荷（dict / list / tuple / set 的子类实例，typing 轮阶段 4）：类 MRO 上没有脚本定义的 __eq__
+  // 时按载荷内容比较——换成载荷后走下面同标签的容器比较；对侧是同种载荷实例时一并换（两个方向
+  // 都成立：d == {...}、{...} == d）。实例经调用方的操作数槽保活，载荷只作为值传出
+  a = payload_for_eq(vm, a);
+  b = payload_for_eq(vm, b);
   if (!v_is_ptr(a) || !v_is_ptr(b)) {
     // 实例与其他：调用 __eq__（左侧优先，右侧反射兜底）
     auto try_eq = [&](Value lhs, Value rhs) -> bool {
@@ -1135,6 +1163,51 @@ bool pyl_eq(VM& vm, Value a, Value b) {
   }
 }
 
+// 内建载荷（typing 轮阶段 4）：kind 种载荷的子类实例 → 载荷；其余原样（kind = 0xFF：任意载荷）。
+// 调用方保证实例在自己持有的槽 / 寄存器上保活——载荷只作为值使用。咽喉点之外的散落判定处用
+//（dict() 构造、** 展开、match 模式、json …）；需要"用户 dunder 优先"语义的地方另有判定
+Value pyl_payload(VM& vm, Value v, uint8_t kind) {
+  (void)vm;
+  if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) {
+    Instance* in = (Instance*)v_ptr(v);
+    if (in->payload != VAL_UNDEF && (kind == 0xFF || in->type->payload_kind == kind)) return in->payload;
+  }
+  return v;
+}
+
+// 有序比较用的操作数（typing 轮阶段 4）：内建载荷实例——sets=true 取 set 子类，否则取 list / tuple
+// 子类——类 MRO 上没有脚本定义的 __lt__ / __le__ / __gt__ / __ge__ 时换成载荷；其余原样
+static inline Value payload_for_order(VM& vm, Value v, bool sets) {
+  if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) {
+    Instance* in = (Instance*)v_ptr(v);
+    uint8_t pk = in->type->payload_kind;
+    bool want = sets ? pk == PK_SET : (pk == PK_LIST || pk == PK_TUPLE);
+    if (want && in->payload != VAL_UNDEF) {
+      for (const char* dn : {"__lt__", "__le__", "__gt__", "__ge__"}) {
+        Value f = type_find_attr(vm, in->type, pyl_str_c(vm, dn));
+        if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) return v;
+      }
+      return in->payload;
+    }
+  }
+  return v;
+}
+
+// a ⊆ b（集合偏序；裸集合与 set 子类共用）。两侧集合与当轮键跨 dict_get 的重入（用户 __eq__ /
+// __hash__ 可能改动集合）钉住
+bool pyl_set_subset(VM& vm, Value a, Value b) {
+  Set* sa = (Set*)v_ptr(a), * sb = (Set*)v_ptr(b);
+  PinGuard pa(vm, a), pb(vm, b), pk(vm, VAL_NONE);
+  Value vo;
+  for (uint32_t i = 0; i < sa->items->esize; i++) {  // nokeep: 每轮只调 dict_get，本轮不产出对象
+    Value k = sa->items->entries[i].k;
+    if (k == VAL_UNDEF) continue;
+    pk.rebind(k);
+    if (!dict_get(vm, sb->items, k, &vo)) return false;
+  }
+  return true;
+}
+
 int pyl_cmp(VM& vm, Value a, Value b) {
   // 返回值约定：-1/0/1；2 = NaN 无序（调用方需将一切有序比较视为 False，Python 语义）
   // decimal 混合比较（v0.15）：跨表示恒精确（int/float 对侧精确展开；不扩 v_is_num
@@ -1204,6 +1277,10 @@ int pyl_cmp(VM& vm, Value a, Value b) {
   }
   // bytes/bytearray 全序（跨类型可比，CPython 一致）；与 str 不可比 → 落到下方 TypeError
   if (v_is_byteslike(a) && v_is_byteslike(b)) return bytes_content_cmp(a, b);
+  // 内建载荷（list / tuple 子类，typing 轮阶段 4）：类 MRO 上没有脚本定义的比较 dunder 时按载荷比较
+  //（与裸值同序）。dict 子类没有序、set 子类是偏序（在带比较符的 B 轨重载里判），不在此列
+  a = payload_for_order(vm, a, false);
+  b = payload_for_order(vm, b, false);
   if (v_is_ptr(a) && v_is_ptr(b) && v_ptr(a)->tt == v_ptr(b)->tt) {
     switch (v_ptr(a)->tt) {
       case T_STR: {
@@ -1543,6 +1620,17 @@ static Value super_getattr(VM& vm, Super* sp, Str* name) {
       return v_ptrv(b);
     }
   }
+  // super().__init_subclass__(**kw) 同型：MRO 中 cls 之后无人定义时的落点（object 的空实现）。首参是
+  // 类（隐式类方法），绑定到它
+  if (str_eq(name, pyl_str_c(vm, "__init_subclass__"))) {
+    Value f;
+    if (dict_get_str(vm, vm.builtins, pyl_str_c(vm, "__object_init_subclass__"), &f)) {
+      Bound* b = (Bound*)gc_alloc(vm, T_BOUND, sizeof(Bound));
+      b->self = v_is_ptr(sp->bind) ? sp->bind : sp->obj;
+      b->func = f;
+      return v_ptrv(b);
+    }
+  }
   pyl_error(vm, EXC_ATTRIBUTE, "super() has no attribute '%s'", name->data);
 }
 
@@ -1679,6 +1767,20 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
     if (o->tt == T_MODULE) {
       Module* m = (Module*)o;
       return m->globals && dict_get_str(vm, m->globals, name, out);
+    }
+    if (o->tt == T_NATIVE || o->tt == T_BOUND) {  // 内建函数 / 绑定方法的名字（与 pyl_getattr 同序）
+      if (dunder_name(name, 7) &&
+          (str_eq(name, pyl_str_c(vm, "__name__")) || str_eq(name, pyl_str_c(vm, "__qualname__")))) {
+        Value fn = o->tt == T_NATIVE ? obj : ((Bound*)o)->func;
+        if (v_is_ptr(fn) && v_ptr(fn)->tt == T_NATIVE && ((Native*)v_ptr(fn))->name) {
+          *out = v_ptrv(((Native*)v_ptr(fn))->name);
+          return true;
+        }
+      }
+      if (o->tt == T_BOUND) {  // 绑定方法 / 绑定内建函数的内省属性
+        if (str_eq(name, pyl_str_c(vm, "__self__"))) { *out = ((Bound*)o)->self; return true; }
+        if (str_eq(name, pyl_str_c(vm, "__func__"))) { *out = ((Bound*)o)->func; return true; }
+      }
     }
   }
   // 原生方法表（含非对象接收者：int/str/list... 的方法）
@@ -2215,6 +2317,13 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       pyl_error(vm, EXC_ATTRIBUTE, "'%s' object has no attribute '%s'", pyl_type_name(vm, obj), name->data);
     }
     if (o->tt == T_NATIVE || o->tt == T_BOUND) {
+      // __name__ / __qualname__：内建函数的名字（绑定方法取被绑定函数的；无名 native 不提供）
+      if (dunder_name(name, 7) &&
+          (str_eq(name, pyl_str_c(vm, "__name__")) || str_eq(name, pyl_str_c(vm, "__qualname__")))) {
+        Value fn = o->tt == T_NATIVE ? obj : ((Bound*)o)->func;
+        if (v_is_ptr(fn) && v_ptr(fn)->tt == T_NATIVE && ((Native*)v_ptr(fn))->name)
+          return v_ptrv(((Native*)v_ptr(fn))->name);
+      }
       // v0.13 台账轮：__doc__ 静态旁表（'x'.find.__doc__ / help）；T_BOUND 借 self
       // 判主优先带主键（str.count/list.count/bytes.count 消歧），未命中维持原语义
       if (str_eq(name, pyl_str_c(vm, "__doc__"))) {
@@ -3458,6 +3567,17 @@ bool pyl_ne(VM& vm, Value a, Value b, uint32_t dst) {
   return r;
 }
 int pyl_cmp(VM& vm, Value a, Value b, uint32_t dst, uint8_t cmpop) {
+  // 集合偏序（CPython set_richcompare）：< / <= / > / >= = 真子集 / 子集 / 真超集 / 超集。集合没有三路
+  // 序，只能在知道比较符的这一层判；裸集合与 set 子类（无脚本比较 dunder）同此。实例经操作数槽保活
+  {
+    Value x = payload_for_order(vm, a, true), y = payload_for_order(vm, b, true);
+    if (v_is_ptr(x) && v_is_ptr(y) && v_ptr(x)->tt == T_SET && v_ptr(y)->tt == T_SET) {
+      bool sub = pyl_set_subset(vm, x, y), sup = pyl_set_subset(vm, y, x);
+      bool t = cmpop == 0 ? sub && !sup : cmpop == 1 ? sub : cmpop == 2 ? sup && !sub : sup;
+      PYL_WB(vm, dst, t ? VAL_TRUE : VAL_FALSE);
+      return t ? 1 : 0;
+    }
+  }
   int c = pyl_cmp(vm, a, b);  // 不可比较抛错时不写（与 OP 旧行为一致：异常直通）
   bool t = cmpop == 0 ? c < 0
          : cmpop == 1 ? (c <= 0 && c != 2)
