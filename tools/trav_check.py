@@ -817,11 +817,15 @@ R21_DELEGATE = {
     "guarded_from": "pyl_land_recover",
     "pyl_deserialize": "pyl_land_recover",
     "exec_module_proto": "pyl_land_recover",  # 模块体抛错的本地落点（import.cpp，摘缓存后重抛）
+    "m_list_sort": "pyl_land_recover",
+    "js_dumps": "pyl_land_recover",
+    "js_loads": "pyl_land_recover",
+    "csv_writerow_val": "pyl_land_recover",
 }
 # 被委托函数不在同一文件时：只有这些文件里的委托可以跨文件去找（按 R21_DELEGATE_FILE 定位）。
 # 收窄到具体文件，合成文本的对照用例才不会被真实源码"接力"救成假阴性
 #（serial.cpp：pyl_deserialize 的本地落点；import.cpp：exec_module_proto 的本地落点，2026-11-26）
-R21_CROSS_FILE_FROM = {"pylua_api.h", "serial.cpp", "import.cpp"}
+R21_CROSS_FILE_FROM = {"pylua_api.h", "serial.cpp", "import.cpp", "methods.cpp", "stdlib.cpp", "csv_mod.cpp"}
 R21_DELEGATE_FILE = {"pyl_land_recover": "src/vm/vm.cpp"}
 R21_DELEGATE_MAX_DEPTH = 4
 R21_MIN_FUNCTIONS = 16

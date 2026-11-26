@@ -553,12 +553,13 @@ static Value csv_writerow_val(VM& vm, Value wself, Value seq) {
   {
     jmp_buf jb;
     jmp_buf* volatile saved = vm.recover;
-    uint32_t pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
+    Coroutine* volatile entry_co = vm.co;
+    CallInfo* volatile entry_ci = vm.co->ci;
+    uint32_t volatile entry_top = vm.co->stack_top;
+    uint32_t volatile host_calls0 = vm.host_calls;
+    uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
     if (setjmp(jb)) {
-      pyl_gc_pause_land(vm, pause_d0);  // 用户 __iter__ 里被抛弃的 GcPause 一并作废
-      pyl_sb_cleanup(vm, &jb);  // 落点清 StrBuf（2026-11-25，审核报告"高危 33"）：原生 __iter__（如 "{:d}".format）在本层
-      // recover 下直接执行时登记的 StrBuf 会留在 active_sbs 里——第二次 writerow 无限循环
-      vm.recover = saved;
+      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, host_calls0, pause_d0);
       if (exc_is(vm, vm.err, EXC_TYPE)) {
         // 清挂起态再转换：csv_throw 经 pyl_call 跑脚本 __init__ 建类实例——
         // 旧 err_pending 若残留会泄漏进嵌套执行（旧错误顶替新异常上抛）
