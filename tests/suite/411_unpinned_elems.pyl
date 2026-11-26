@@ -1,0 +1,113 @@
+import gc
+
+# 1. dict(list_of_list_pairs) where key __hash__ clears the pair list + GC
+pair = []
+class ClearPairKey:
+    def __init__(self, tag):
+        self.tag = tag
+    def __hash__(self):
+        pair.clear()
+        gc.collect()
+        gc.collect()
+        return self.tag
+    def __eq__(self, other):
+        return self.tag == other.tag
+
+pair.append(ClearPairKey(1))
+pair.append("val1")
+d = dict([pair])
+print("dict_pair", list(d.values()))
+
+# 2. d |= other_dict
+class Key:
+    def __init__(self, tag):
+        self.tag = tag
+    def __hash__(self):
+        return self.tag
+    def __eq__(self, other):
+        return self.tag == other.tag
+
+src_d = {Key(1): [10]}
+dst_d = {}
+dst_d |= src_d
+print("dict_ior", len(dst_d))
+
+# 3. list.index / count / remove where __eq__ clears list + GC (returns True directly)
+lst = []
+class ClearListItem:
+    def __eq__(self, other):
+        lst.clear()
+        gc.collect()
+        gc.collect()
+        return getattr(other, "tag", None) == "ref"
+
+class Ref:
+    tag = "ref"
+
+lst.append(ClearListItem())
+print("list_index", lst.index(Ref()))
+lst.append(ClearListItem())
+print("list_count", lst.count(Ref()))
+lst.append(ClearListItem())
+lst.remove(Ref())
+print("list_remove", len(lst))
+
+# 4. set.issubset / issuperset / isdisjoint + ^= ; hooks armed only after operands are built
+s1 = set()
+armed = [False]
+class ClearSetKey:
+    def __init__(self, v):
+        self.v = v
+    def __hash__(self):
+        if armed[0]:
+            armed[0] = False
+            s1.clear()
+            gc.collect()
+            gc.collect()
+        return self.v
+    def __eq__(self, other):
+        if armed[0]:
+            armed[0] = False
+            s1.clear()
+            gc.collect()
+            gc.collect()
+        return self.v == other.v
+
+s1.add(ClearSetKey(5))
+rhs = {ClearSetKey(5)}
+armed[0] = True
+print("issubset", s1.issubset(rhs))
+armed[0] = False
+s1.add(ClearSetKey(5))
+rhs = {ClearSetKey(5)}
+armed[0] = True
+print("issuperset", rhs.issuperset(s1) in (True, False))
+armed[0] = False
+s1.add(ClearSetKey(5))
+rhs = {ClearSetKey(5)}
+armed[0] = True
+print("isdisjoint", s1.isdisjoint(rhs) in (True, False))
+armed[0] = False
+s1.add(ClearSetKey(5))
+rhs = {ClearSetKey(6)}
+armed[0] = True
+s1 ^= rhs
+print("ixor_ok", len(s1) in (1, 2))
+
+# 5. min/max on list where __lt__ clears the list + GC
+ml = []
+class ClearMinItem:
+    def __init__(self, v):
+        self.v = v
+    def __lt__(self, other):
+        ml.clear()
+        gc.collect()
+        gc.collect()
+        return self.v < other.v
+
+ml.append(ClearMinItem(10))
+ml.append(ClearMinItem(3))
+print("min_v", min(ml).v)
+ml.append(ClearMinItem(3))
+ml.append(ClearMinItem(10))
+print("max_v", max(ml).v)

@@ -997,25 +997,36 @@ static Value m_list_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "index");
   (void)nargs;
   List* l = as_list(vm, MSELF, "index");
-  for (uint32_t i = 0; i < l->size; i++)  // nokeep: 每轮只产出布尔（pyl_eq），本轮不入表
-    if (pyl_eq(vm, l->items[i], MARG(1))) return pyl_int(vm, i);
+  PinGuard pe(vm, VAL_NONE);
+  for (uint32_t i = 0; i < l->size; i++) {  // nokeep: 每轮只产出布尔（pyl_eq），本轮不入表
+    Value elem = l->items[i];
+    pe.rebind(elem);
+    if (pyl_eq(vm, elem, MARG(1))) return pyl_int(vm, i);
+  }
   pyl_error(vm, EXC_VALUE, "value not in list");
 }
 static Value m_list_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "count");
   (void)nargs;
   List* l = as_list(vm, MSELF, "count");
+  PinGuard pe(vm, VAL_NONE);
   int64_t c = 0;
-  for (uint32_t i = 0; i < l->size; i++)  // nokeep: 每轮只产出布尔（pyl_eq），本轮不入表
-    if (pyl_eq(vm, l->items[i], MARG(1))) c++;
+  for (uint32_t i = 0; i < l->size; i++) {  // nokeep: 每轮只产出布尔（pyl_eq），本轮不入表
+    Value elem = l->items[i];
+    pe.rebind(elem);
+    if (pyl_eq(vm, elem, MARG(1))) c++;
+  }
   return pyl_int(vm, c);
 }
 static Value m_list_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "remove");
   (void)nargs;
   List* l = as_list(vm, MSELF, "remove");
+  PinGuard pe(vm, VAL_NONE);
   for (uint32_t i = 0; i < l->size; i++) {  // nokeep: 逐元素比较，只取布尔结果
-    if (pyl_eq(vm, l->items[i], MARG(1))) {
+    Value elem = l->items[i];
+    pe.rebind(elem);
+    if (pyl_eq(vm, elem, MARG(1))) {
       // pyl_eq 跑了用户 __eq__：它可能已经改了这张表（清空 / 缩短）。不复查则 (l->size - i - 1)
       // 在 uint32 下回绕成 0xFFFFFFFF，memmove 长度约 34 GB（2026-11-25，审核报告"致命 23"）。
       // 元素已不在表里：视作已删除（CPython 同——不报 "not in list"）
@@ -1636,11 +1647,15 @@ static Value m_set_issubset(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* s = as_set(vm, MSELF, "issubset");
   RootScope scope(vm);
   Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, MARG(1))));
+  RootScope::Slot pk = scope.slot(VAL_NONE);
   Value vo;
   bool sub = true;
   for (uint32_t i = 0; i < s->items->esize; i++) {  // nokeep: 每轮只调 dict_get，本轮不产出对象
+    if (!s->items->entries) break;
     Value k = s->items->entries[i].k;
-    if (k != VAL_UNDEF && !dict_get(vm, o->items, k, &vo)) { sub = false; break; }
+    if (k == VAL_UNDEF) continue;
+    scope.set(pk, k);
+    if (!dict_get(vm, o->items, k, &vo)) { sub = false; break; }
   }
   return sub ? VAL_TRUE : VAL_FALSE;
 }
@@ -1650,11 +1665,15 @@ static Value m_set_issuperset(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* s = as_set(vm, MSELF, "issuperset");
   RootScope scope(vm);
   Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, MARG(1))));
+  RootScope::Slot pk = scope.slot(VAL_NONE);
   Value vo;
   bool sup = true;
   for (uint32_t i = 0; i < o->items->esize; i++) {  // nokeep: 每轮只调 dict_get，本轮不产出对象
+    if (!o->items->entries) break;
     Value k = o->items->entries[i].k;
-    if (k != VAL_UNDEF && !dict_get(vm, s->items, k, &vo)) { sup = false; break; }
+    if (k == VAL_UNDEF) continue;
+    scope.set(pk, k);
+    if (!dict_get(vm, s->items, k, &vo)) { sup = false; break; }
   }
   return sup ? VAL_TRUE : VAL_FALSE;
 }
@@ -1664,11 +1683,15 @@ static Value m_set_isdisjoint(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* s = as_set(vm, MSELF, "isdisjoint");
   RootScope scope(vm);
   Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, MARG(1))));
+  RootScope::Slot pk = scope.slot(VAL_NONE);
   Value vo;
   bool dis = true;
   for (uint32_t i = 0; i < s->items->esize; i++) {  // nokeep: 每轮只调 dict_get，本轮不产出对象
+    if (!s->items->entries) break;
     Value k = s->items->entries[i].k;
-    if (k != VAL_UNDEF && dict_get(vm, o->items, k, &vo)) { dis = false; break; }
+    if (k == VAL_UNDEF) continue;
+    scope.set(pk, k);
+    if (dict_get(vm, o->items, k, &vo)) { dis = false; break; }
   }
   return dis ? VAL_TRUE : VAL_FALSE;
 }

@@ -375,12 +375,11 @@ static void inplace_bytearray_iadd(VM& vm, ByteArray* ba, Value b) {  // notneed
   pyl_error(vm, EXC_TYPE, "can't concat %s to bytearray", pyl_type_name(vm, b));
 }
 static void inplace_set_ior(VM& vm, Set* s, Value b) {
-  Value it = pyl_getiter(vm, b);
-  PinGuard pi(vm, it);
+  IterGuard ig(vm, b);
   Value v;
   while (true) {
     KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
-    if (!pyl_iternext(vm, it, &v)) break;
+    if (!ig.next(&v)) break;
     set_add(vm, s, v);
   }
 }
@@ -390,13 +389,14 @@ static void inplace_set_binop(VM& vm, Set* s, Value b, int mode) {  // 0=& 1=- 2
   RootScope scope(vm);  // o / snap / keep / add 统一由作用域回收（原四个句柄退役）
   Set* o = pyl_new_set(vm, false);
   scope.keep(v_ptrv(o));
-  Value it = pyl_getiter(vm, b);
-  PinGuard pi(vm, it);
-  Value v;
-  while (true) {
-    KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
-    if (!pyl_iternext(vm, it, &v)) break;
-    set_add(vm, o, v);
+  {
+    IterGuard ig(vm, b);
+    Value v;
+    while (true) {
+      KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
+      if (!ig.next(&v)) break;
+      set_add(vm, o, v);
+    }
   }
   if (mode != 2) {
     // B5：快照遍历后删除——原"边删边迭代"下 dict_del 触发 rehash 压缩
@@ -424,15 +424,21 @@ static void inplace_set_binop(VM& vm, Set* s, Value b, int mode) {  // 0=& 1=- 2
     scope.keep(v_ptrv(keep));
     List* add = pyl_new_list(vm);
     scope.keep(v_ptrv(add));
+    PinGuard pk(vm, VAL_NONE);
     for (uint32_t i = 0; i < s->items->esize; i++) {
       KeepRelease kr(vm);  // 保活表释放点
+      if (!s->items->entries) break;
       Value k = s->items->entries[i].k;
-      if (k != VAL_UNDEF && !set_has(vm, o, k)) list_push(vm, keep, k);
+      if (k == VAL_UNDEF) continue;
+      pk.rebind(k);
+      if (!set_has(vm, o, k)) list_push(vm, keep, k);
     }
     for (uint32_t i = 0; i < o->items->esize; i++) {
       KeepRelease kr(vm);  // 保活表释放点
+      if (!o->items->entries) break;
       Value k = o->items->entries[i].k;
       if (k != VAL_UNDEF) {
+        pk.rebind(k);
         Value dummy;
         if (!dict_get(vm, s->items, k, &dummy)) list_push(vm, add, k);
       }
@@ -461,24 +467,24 @@ static void inplace_set_binop(VM& vm, Set* s, Value b, int mode) {  // 0=& 1=- 2
 }
 static void inplace_dict_ior(VM& vm, Dict* d, Value b) {
   if (v_is_ptr(b) && v_ptr(b)->tt == T_DICT) {   // mapping：逐键覆写
-    Value it = pyl_getiter(vm, b);
-    PinGuard pi(vm, it);
+    IterGuard ig(vm, b);
+    PinGuard pv(vm, VAL_NONE);
     Value k;
     while (true) {
       KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
-      if (!pyl_iternext(vm, it, &k)) break;
+      if (!ig.next(&k)) break;
       Value v;
-      dict_get(vm, (Dict*)v_ptr(b), k, &v);
+      if (!dict_get(vm, (Dict*)v_ptr(b), k, &v)) continue;
+      pv.rebind(v);
       dict_set(vm, d, k, v);
     }
     return;
   }
-  Value it = pyl_getiter(vm, b);                 // (k, v) 对迭代
-  PinGuard pi(vm, it);
+  IterGuard ig(vm, b);                           // (k, v) 对迭代
   Value pair;
   while (true) {
     KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
-    if (!pyl_iternext(vm, it, &pair)) break;
+    if (!ig.next(&pair)) break;
     if (!(v_is_ptr(pair) && v_ptr(pair)->tt == T_TUPLE &&
           ((Tuple*)v_ptr(pair))->len == 2))
       pyl_error(vm, EXC_TYPE, "dict update sequence elements must be (key, value) pairs");
@@ -1589,6 +1595,7 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
         } else {
           // dict(iterable_of_pairs)：键值对序列构造（含生成器）
           IterGuard ig(vm, a0);
+          PinGuard pk2(vm, VAL_NONE), pv2(vm, VAL_NONE);
           Value kv;
           while (true) {
             KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
@@ -1598,6 +1605,8 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
               pyl_error(vm, EXC_TYPE, "dict() expects a dict or an iterable of (k, v) pairs");
             Value k2 = v_ptr(kv)->tt == T_TUPLE ? ((Tuple*)v_ptr(kv))->items[0] : ((List*)v_ptr(kv))->items[0];
             Value v2 = v_ptr(kv)->tt == T_TUPLE ? ((Tuple*)v_ptr(kv))->items[1] : ((List*)v_ptr(kv))->items[1];
+            pk2.rebind(k2);  // kv 为可变 list 时，k2.__hash__ 可清空该 list 并 GC
+            pv2.rebind(v2);
             dict_set(vm, d, k2, v2);
           }
         }

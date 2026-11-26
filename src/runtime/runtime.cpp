@@ -1255,7 +1255,7 @@ static Value n_import_star(VM& vm, uint32_t args_base, int nargs, Dict*) {
                 m->name ? m->name->data : "module", pyl_type_name(vm, kv));
     Str* k = (Str*)v_ptr(kv);
     if (k->len == 0 || k->data[0] == '_') continue;
-    dict_set(vm, env, kv, vv);
+    dict_set_str(vm, env, k, vv);
   }
   return VAL_NONE;
 }
@@ -1367,11 +1367,13 @@ static Value n_min(VM& vm, uint32_t args_base, int nargs, Dict*) {
     Value it = pyl_getiter(vm, ARG(0));
     scope.keep(it);
     RootScope::Slot pin_best = scope.slot(VAL_NONE);  // 当前最优槽：换值不换槽
+    RootScope::Slot pin_v = scope.slot(VAL_NONE);     // 当前元素槽：跨 pyl_cmp 重入保活
     if (!pyl_iternext(vm, it, &best)) pyl_error(vm, EXC_VALUE, "min() arg is an empty sequence");
     scope.set(pin_best, best);
     while (true) {
-      KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前（best 在槽里，不受释放影响）
+      KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前（best/v 在槽里，不受释放影响）
       if (!pyl_iternext(vm, it, &v)) break;
+      scope.set(pin_v, v);
       // 严格比较（2026-11-26，中低危清单）：pyl_cmp 对 NaN 返回 2（无序）——原先按 < 0 / > 0 判，
       // 2 被当成"更大"：max(1.0, nan) 得 nan。无序不参与比较（CPython 同）
       if (pyl_cmp(vm, v, best) == -1) { best = v; scope.set(pin_best, best); }
@@ -1391,11 +1393,13 @@ static Value n_max(VM& vm, uint32_t args_base, int nargs, Dict*) {
     Value it = pyl_getiter(vm, ARG(0));
     scope.keep(it);
     RootScope::Slot pin_best = scope.slot(VAL_NONE);  // 当前最优槽：换值不换槽
+    RootScope::Slot pin_v = scope.slot(VAL_NONE);     // 当前元素槽：跨 pyl_cmp 重入保活
     if (!pyl_iternext(vm, it, &best)) pyl_error(vm, EXC_VALUE, "max() arg is an empty sequence");
     scope.set(pin_best, best);
     while (true) {
-      KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前（best 在槽里，不受释放影响）
+      KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前（best/v 在槽里，不受释放影响）
       if (!pyl_iternext(vm, it, &v)) break;
+      scope.set(pin_v, v);
       if (pyl_cmp(vm, v, best) == 1) { best = v; scope.set(pin_best, best); }  // 同 n_min：无序不换
     }
     return best;
