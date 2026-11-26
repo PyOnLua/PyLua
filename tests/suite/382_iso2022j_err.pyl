@@ -35,4 +35,6 @@ try:
 except UnicodeDecodeError:
     strict = 'UnicodeDecodeError'
 dt = time.monotonic() - t0
-print(strict, n_rep > n_ign, dt < 10)
+# 时限 30 秒：空闲实测 5.3 秒，套件六路并行时实测 8.6 秒（原阈值 10 秒在高负载下偶发越线）。
+# 防的是平方级回退（修复前 179 秒），30 秒仍有近 6 倍区分度
+print(strict, n_rep > n_ign, dt < 30)

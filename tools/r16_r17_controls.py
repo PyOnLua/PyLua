@@ -306,7 +306,7 @@ TWO = ("  if (setjmp(rf.jb)) { return y; }\n"      # 生成器 yield 的落点�
        "  uint32_t pause_d0 = vm.pause_n;\n"
        "  if (setjmp(jb)) { pyl_gc_pause_land(vm, pause_d0); return e; }")
 expect("一个函数两个 setjmp：只看恢复之前最近那个（不得报）", r21(TWO), ([], 1))
-DELEGATE = ("__attribute__((noinline)) static int pcall_land(VM& vm, jmp_buf* jb,  // notneedpin\n"
+DELEGATE = ("__attribute__((noinline)) static int pcall_land(VM& vm, jmp_buf* jb,\n"
             "                                                uint32_t pause_depth0) {\n"
             "  pyl_gc_pause_land(vm, pause_depth0);\n  return 1;\n}\n")
 CALLER = "  if (setjmp(jb)) return pcall_land(vm, &jb, 0);\n"
@@ -318,7 +318,7 @@ expect("恢复委托给共用落点函数、被委托方没有恢复（须报）
 expect("委托名单以外的函数不享受委托（须报）",
        len(r21(CALLER, fname="vm.cpp", pre=DELEGATE, fn="someone_else")[0]), 1)
 # 2026-11-26：pcall 的收口动作抽成 pyl_land_recover，委托链可以传递、也可以跨文件
-CHAIN = ("__attribute__((noinline)) void pyl_land_recover(VM& vm, jmp_buf* jb,  // notneedpin\n"
+CHAIN = ("__attribute__((noinline)) void pyl_land_recover(VM& vm, jmp_buf* jb,\n"
          "                                               uint32_t pause_depth0) {\n"
          "  pyl_gc_pause_land(vm, pause_depth0);\n}\n"
          "__attribute__((noinline)) static int pcall_land(VM& vm, jmp_buf* jb) {\n"

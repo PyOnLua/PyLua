@@ -7,7 +7,7 @@
 
 namespace pyl {
 
-static Str* fmt_buf(VM& vm, char* buf, size_t bufsz, const char* fmt, ...) {  // notneedpin
+static Str* fmt_buf(VM& vm, char* buf, size_t bufsz, const char* fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
   int m = vsnprintf(buf, bufsz, fmt, ap);
@@ -17,7 +17,7 @@ static Str* fmt_buf(VM& vm, char* buf, size_t bufsz, const char* fmt, ...) {  //
   return pyl_str_new(vm, buf, (uint32_t)m, false);
 }
 
-Str* int_to_str(VM& vm, int64_t i) {  // notneedpin
+Str* int_to_str(VM& vm, int64_t i) {
   // 整数缓存（str(i) 热点；-16..8191）。驻留串可回收（strtab 撤根，批2）——缓存
   // 经 gc_mark_roots 显式挂根（8208 槽 null 跳过环），随 VM 生命周期安全如故。
   if (i >= -16 && i <= 8191) {
@@ -35,7 +35,7 @@ Str* int_to_str(VM& vm, int64_t i) {  // notneedpin
 }
 
 // 最短往返：从低精度 %g 逐步上调至可精确还原（CPython 同策略）
-Str* dbl_repr(VM& vm, double d) {  // notneedpin
+Str* dbl_repr(VM& vm, double d) {
   if (d != d) return pyl_str_new(vm, "nan", 3, false);
   if (d == (1.0 / 0.0)) return pyl_str_new(vm, "inf", 3, false);
   if (d == -(1.0 / 0.0)) return pyl_str_new(vm, "-inf", 4, false);
@@ -55,7 +55,7 @@ Str* dbl_repr(VM& vm, double d) {  // notneedpin
 // 数字之间。此前 str_to_int64 / str_to_double / bi_from_dec 只是跳过下划线不校验位置——
 // int("___") 得 0、int("_1") 得 1、int("1_") 得 1、int("1__2") 得 12、float("_1") 得 1.0、
 // float("1_.5") 得 1.5（CPython 全部 ValueError）。base 决定哪些字符算数字（16 进制含 a-f）
-bool num_underscores_ok(const char* s, uint32_t n, int base) {  // notneedpin
+bool num_underscores_ok(const char* s, uint32_t n, int base) {
   auto isd = [&](char c) -> bool {
     if (c >= '0' && c <= '9') return c - '0' < base;
     if (base <= 10) return false;
@@ -69,7 +69,7 @@ bool num_underscores_ok(const char* s, uint32_t n, int base) {  // notneedpin
   return true;
 }
 
-bool str_to_int64(const char* s, uint32_t n, int64_t* out) {  // notneedpin
+bool str_to_int64(const char* s, uint32_t n, int64_t* out) {
   if (n == 0) return false;
   if (!num_underscores_ok(s, n, 10)) return false;
   uint32_t i = 0;
@@ -87,7 +87,7 @@ bool str_to_int64(const char* s, uint32_t n, int64_t* out) {  // notneedpin
   return true;
 }
 
-bool str_to_double(const char* s, uint32_t n, double* out) {  // notneedpin
+bool str_to_double(const char* s, uint32_t n, double* out) {
   if (n == 0 || n >= 128) return false;
   if (!num_underscores_ok(s, n, 10)) return false;  // 下划线须夹在两个十进制数字之间（'.' / 'e' 不算）
   char buf[130];
@@ -304,7 +304,6 @@ static const int64_t PCT_FIELD_MAX = 1 << 24;
 // 输出"-"加绝对值——CPython 同；此前把负数交给 C 的 %llx/%llo，得到补码（'%x' % -26 →
 // ffffffffffffffe6）。左对齐优先于 0 填充；0 旗标不受精度影响（CPython 同——'%08.3d' % 42 是
 // 00000042；C 的 printf 在给了精度时忽略 0 旗标，这里不跟 C）
-// notneedpin
 static void pct_put_int(VM& vm, StrBuf& sb, const char* digits, uint32_t ndig, bool neg, bool left, bool plus,
                         bool space, bool zero, int64_t width, int64_t prec, bool upper) {
   char sign = neg ? '-' : plus ? '+' : space ? ' ' : 0;

@@ -118,14 +118,14 @@ struct AioState {
 };
 
 // 懒建 per-VM 状态（仅 owner 线程调用；发送方经注册表互斥锁获得 happens-before）
-AioState* aio_get(VM& vm) {  // notneedpin
+AioState* aio_get(VM& vm) {
   if (!vm.aio_state) vm.aio_state = new AioState();
   return (AioState*)vm.aio_state;
 }
 
 // ---------------- 跨线程唤醒通道 ----------------
 #if !defined(AIO_BACKEND_IOCP)
-void wake_init(AioState& st) {  // notneedpin
+void wake_init(AioState& st) {
   int pfd[2];
   if (pipe(pfd) != 0) return;
   for (int i = 0; i < 2; i++) {
@@ -152,7 +152,7 @@ void wake_init(AioState& st) {  // notneedpin
   // SELECT 后备：poll 时把 wake_fd 计入读集即可
 }
 
-void wake_drain(AioState& st) {  // notneedpin
+void wake_drain(AioState& st) {
   char buf[256];
   while (read(st.wake_fd, buf, sizeof(buf)) > 0) {
   }
@@ -160,7 +160,7 @@ void wake_drain(AioState& st) {  // notneedpin
 #endif  // !IOCP
 
 // ---------------- 初始化 ----------------
-bool aio_init(AioState& st) {  // notneedpin
+bool aio_init(AioState& st) {
   if (st.inited) return true;
 #ifdef AIO_BACKEND_IOCP
   WSADATA wd;
@@ -188,14 +188,14 @@ bool aio_init(AioState& st) {  // notneedpin
   return true;
 }
 
-void ev_push(AioState& st, int token, int status, std::string payload) {  // notneedpin
+void ev_push(AioState& st, int token, int status, std::string payload) {
   st.events.push_back({token, status, std::move(payload)});
 }
 
-void err_push(AioState& st, int token, const char* msg) { ev_push(st, token, 2, msg); }  // notneedpin
+void err_push(AioState& st, int token, const char* msg) { ev_push(st, token, 2, msg); }
 
 // ---------------- socket 基础 ----------------
-int sock_create(AioState& st) {  // notneedpin
+int sock_create(AioState& st) {
   if (!aio_init(st)) return -1;
 #ifdef _WIN32
   SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
@@ -220,7 +220,6 @@ int sock_create(AioState& st) {  // notneedpin
 #endif
 }
 
-// notneedpin
 bool set_blocking_hint_connect(int fd) {  // Win ConnectEx 前置 bind
 #ifdef _WIN32
   struct sockaddr_in a;
@@ -235,7 +234,7 @@ bool set_blocking_hint_connect(int fd) {  // Win ConnectEx 前置 bind
 
 // ---------------- POSIX 就绪型：fd 关注集维护 ----------------
 #ifndef _WIN32
-void fd_rearm(AioState& st, int fd) {  // notneedpin
+void fd_rearm(AioState& st, int fd) {
   FdEntry& e = st.fds[fd];
 #if defined(AIO_BACKEND_EPOLL)
   if (st.pollfd < 0) return;
@@ -259,14 +258,14 @@ void fd_rearm(AioState& st, int fd) {  // notneedpin
   // SELECT 后备：poll 时从 fds 表重建 fd_set，无需注册
 }
 
-void watch_attach(AioState& st, Watcher* w) {  // notneedpin
+void watch_attach(AioState& st, Watcher* w) {
   FdEntry& e = st.fds[w->fd];
   if (w->op == OP_READ || w->op == OP_ACCEPT) e.rd.push_back(w);
   else e.wr.push_back(w);  // OP_CONNECT / OP_WRITE
   fd_rearm(st, w->fd);
 }
 
-static void entry_drop(std::vector<Watcher*>& v, Watcher* w) {  // notneedpin
+static void entry_drop(std::vector<Watcher*>& v, Watcher* w) {
   for (size_t i = 0; i < v.size(); i++)
     if (v[i] == w) {
       v.erase(v.begin() + (long)i);
@@ -274,7 +273,7 @@ static void entry_drop(std::vector<Watcher*>& v, Watcher* w) {  // notneedpin
     }
 }
 
-void watch_detach(AioState& st, Watcher* w) {  // notneedpin
+void watch_detach(AioState& st, Watcher* w) {
   auto it = st.fds.find(w->fd);
   if (it == st.fds.end()) return;
   FdEntry& e = it->second;
@@ -291,7 +290,7 @@ void watch_detach(AioState& st, Watcher* w) {  // notneedpin
 }
 
 // 就绪事件 → 执行一次 syscall 转完成
-void posix_dispatch_ready(AioState& st, Watcher* w) {  // notneedpin
+void posix_dispatch_ready(AioState& st, Watcher* w) {
   int fd = w->fd;
   if (w->op == OP_READ) {
     char buf[65536];
@@ -333,7 +332,7 @@ void posix_dispatch_ready(AioState& st, Watcher* w) {  // notneedpin
 // ---------------- Windows IOCP：完成分发 ----------------
 // 返回 true = 本 watcher 已终结（调用方 erase + delete）；false = 已续发、仍在途
 #ifdef AIO_BACKEND_IOCP
-bool iocp_dispatch(AioState& st, Watcher* w, BOOL ok, DWORD bytes, int wsa_err) {  // notneedpin
+bool iocp_dispatch(AioState& st, Watcher* w, BOOL ok, DWORD bytes, int wsa_err) {
   (void)st;
   int fd = w->fd;
   if (!ok && wsa_err == ERROR_OPERATION_ABORTED) {
@@ -405,9 +404,9 @@ bool iocp_dispatch(AioState& st, Watcher* w, BOOL ok, DWORD bytes, int wsa_err) 
 #endif
 
 // ---------------- 提交接口 ----------------
-int tok_alloc(AioState& st) { return st.next_token++; }  // notneedpin
+int tok_alloc(AioState& st) { return st.next_token++; }
 
-Watcher* watch_new(AioState& st, int fd, AioOp op, int token) {  // notneedpin
+Watcher* watch_new(AioState& st, int fd, AioOp op, int token) {
   // B10：禁对含 std::string 的结构 memset（技术性 UB——换标准库实现/消毒器即炸）；
   // new Watcher{} 已值初始化全部成员，显式赋值逐字段即可
   Watcher* w = new Watcher{};
@@ -467,7 +466,7 @@ int aio_connect(AioState& st, int fd, const char* host, int port) {
 #endif
 }
 
-int aio_recv(AioState& st, int fd, int maxlen) {  // notneedpin
+int aio_recv(AioState& st, int fd, int maxlen) {
   if (!aio_init(st) || maxlen <= 0) return -1;
   int token = tok_alloc(st);
 #ifdef _WIN32
@@ -492,7 +491,7 @@ int aio_recv(AioState& st, int fd, int maxlen) {  // notneedpin
 #endif
 }
 
-int aio_send(AioState& st, int fd, const char* data, uint32_t len) {  // notneedpin
+int aio_send(AioState& st, int fd, const char* data, uint32_t len) {
   if (!aio_init(st)) return -1;
   int token = tok_alloc(st);
 #ifdef _WIN32
@@ -564,7 +563,7 @@ int aio_accept(AioState& st, int lfd) {
 #endif
 }
 
-void aio_close_fd(AioState& st, int fd) {  // notneedpin
+void aio_close_fd(AioState& st, int fd) {
 #ifdef _WIN32
   // 先对仍挂在本 fd 上的 watcher 标记 closed 并取消（在 closesocket 之前调用 CancelIoEx，
   // 避免 destroy 时对已关闭甚至被他线程复用的句柄调 CancelIoEx；第二轮审核 Reg-6）
@@ -600,7 +599,7 @@ void aio_close_fd(AioState& st, int fd) {  // notneedpin
 #endif
 }
 
-int aio_listen(AioState& st, int port) {  // notneedpin
+int aio_listen(AioState& st, int port) {
   int fd = sock_create(st);
   if (fd < 0) return -1;
   struct sockaddr_in sa;
@@ -619,17 +618,17 @@ int aio_listen(AioState& st, int port) {  // notneedpin
   return fd;
 }
 
-int aio_local_port(int fd) {  // notneedpin
+int aio_local_port(int fd) {
   struct sockaddr_in sa;
   socklen_t sl = sizeof(sa);
   if (getsockname(fd, (struct sockaddr*)&sa, &sl) != 0) return 0;
   return ntohs(sa.sin_port);
 }
 
-size_t aio_pending(AioState& st) { return st.pending.size(); }  // notneedpin
+size_t aio_pending(AioState& st) { return st.pending.size(); }
 
 // poll 一批（timeout ms，-1 无限）→ 事件已在 st.events；跨线程唤醒 = 提前返回
-void aio_poll(AioState& st, int timeout_ms) {  // notneedpin
+void aio_poll(AioState& st, int timeout_ms) {
   if (!aio_init(st)) return;
 #ifdef AIO_BACKEND_IOCP
   DWORD ms = timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms;
@@ -753,28 +752,28 @@ void aio_poll(AioState& st, int timeout_ms) {  // notneedpin
 }  // namespace
 
 // ---------------- VM 桥（runtime.cpp 经由；全部 per-VM）----------------
-int pyl_aio_socket(VM& vm) { return sock_create(*aio_get(vm)); }  // notneedpin
-int pyl_aio_listen(VM& vm, int port) { return aio_listen(*aio_get(vm), port); }  // notneedpin
-int pyl_aio_local_port(VM& vm, int fd) {  // notneedpin
+int pyl_aio_socket(VM& vm) { return sock_create(*aio_get(vm)); }
+int pyl_aio_listen(VM& vm, int port) { return aio_listen(*aio_get(vm), port); }
+int pyl_aio_local_port(VM& vm, int fd) {
   (void)vm;
   return aio_local_port(fd);
 }
 int pyl_aio_connect(VM& vm, int fd, const char* host, int port) {
   return aio_connect(*aio_get(vm), fd, host, port);
 }
-int pyl_aio_recv(VM& vm, int fd, int maxlen) {  // notneedpin
+int pyl_aio_recv(VM& vm, int fd, int maxlen) {
   return aio_recv(*aio_get(vm), fd, maxlen);
 }
-int pyl_aio_send(VM& vm, int fd, const char* data, uint32_t len) {  // notneedpin
+int pyl_aio_send(VM& vm, int fd, const char* data, uint32_t len) {
   return aio_send(*aio_get(vm), fd, data, len);
 }
 int pyl_aio_accept(VM& vm, int lfd) { return aio_accept(*aio_get(vm), lfd); }
-void pyl_aio_close(VM& vm, int fd) { aio_close_fd(*aio_get(vm), fd); }  // notneedpin
-size_t pyl_aio_pending(VM& vm) { return aio_pending(*aio_get(vm)); }  // notneedpin
+void pyl_aio_close(VM& vm, int fd) { aio_close_fd(*aio_get(vm), fd); }
+size_t pyl_aio_pending(VM& vm) { return aio_pending(*aio_get(vm)); }
 // poll + 取事件（转脚本 list[tuple(token,status,payload)]；GC pin 由调用方管理）
 // payload：st==2（err）为 str 消息；其余（recv 数据/connect ''/send 计数/accept fd
 // 的十进制串）为 bytes（v0.10 载荷切换——recv 二进制安全）
-void pyl_aio_poll_take(VM& vm, int timeout_ms, List* out) {  // notneedpin
+void pyl_aio_poll_take(VM& vm, int timeout_ms, List* out) {
   AioState& st = *aio_get(vm);
   aio_poll(st, timeout_ms);
   while (!st.events.empty()) {
@@ -794,7 +793,7 @@ void pyl_aio_poll_take(VM& vm, int timeout_ms, List* out) {  // notneedpin
 // 的 pyl_aio_wake 必有有效投递目标（消息不丢失的前置）。返回唤醒句柄（= AioState）：
 // ext_wake 置位后 pyl_aio_destroy 不再释放它，句柄不随 VM 销毁而失效——登记方必须
 // 存句柄而不是 VM*（审核报告致命 13：抄走 VM* 后解锁再唤醒，与目标线程 vm_destroy 竞态）
-void* pyl_aio_warm(VM& vm) {  // notneedpin
+void* pyl_aio_warm(VM& vm) {
   AioState& st = *aio_get(vm);
   aio_init(st);
   st.ext_wake.store(true, std::memory_order_relaxed);
@@ -802,7 +801,7 @@ void* pyl_aio_warm(VM& vm) {  // notneedpin
 }
 
 // 本 VM 的唤醒句柄；未 warm 过（或未建状态）返回 nullptr
-void* pyl_aio_wake_handle(VM& vm) {  // notneedpin
+void* pyl_aio_wake_handle(VM& vm) {
   AioState* st = (AioState*)vm.aio_state;
   return (st && st->ext_wake.load(std::memory_order_relaxed)) ? (void*)st : nullptr;
 }
@@ -810,7 +809,7 @@ void* pyl_aio_wake_handle(VM& vm) {  // notneedpin
 // 跨线程唤醒（任意线程）：目标 VM 阻塞中的 poll 提前返回。契约：仅可唤醒已
 // warm 过的句柄（threads 注册表互斥锁提供 happens-before）；未建底座 = 无阻塞
 // poll 可能 → 返回 false（无害：消息在队列，下次 poll 前的 try_recv 会命中）
-bool pyl_aio_wake(void* wake_handle) {  // notneedpin
+bool pyl_aio_wake(void* wake_handle) {
   AioState* st = (AioState*)wake_handle;
   if (!st || !st->inited) return false;
 #ifdef AIO_BACKEND_IOCP
@@ -825,7 +824,7 @@ bool pyl_aio_wake(void* wake_handle) {  // notneedpin
 
 // vm_destroy 调用（owner 线程）。登记过跨线程唤醒的 VM：句柄与状态永久保留
 // （防"释放与在途唤醒"竞态；一组句柄 + ~200B，进程退出回收），其余完整释放
-void pyl_aio_destroy(VM& vm) {  // notneedpin
+void pyl_aio_destroy(VM& vm) {
   AioState* st = (AioState*)vm.aio_state;
   if (!st) return;
   if (st->ext_wake.load(std::memory_order_relaxed)) return;  // 永久保留
@@ -892,7 +891,7 @@ void pyl_aio_destroy(VM& vm) {  // notneedpin
 // 客户端的低门槛形态）。WSAStartup 为进程级引用计数（Win 内建），独立一次性
 // ensure（不依赖任何 VM 的 aio 底座初始化；magic static 线程安全）。fd 口径同
 // async 族：int；INVALID_SOCKET→int 截断后为 -1（负值即失败哨兵）
-static bool net_ensure_init() {  // notneedpin
+static bool net_ensure_init() {
   static bool ok = [] {
 #if defined(_WIN32)
     WSADATA wd;
@@ -903,7 +902,7 @@ static bool net_ensure_init() {  // notneedpin
   }();
   return ok;
 }
-static void net_close_fd(int fd) {  // notneedpin
+static void net_close_fd(int fd) {
 #ifdef _WIN32
   closesocket((SOCKET)fd);
 #else
@@ -915,7 +914,7 @@ static void net_close_fd(int fd) {  // notneedpin
 #else
 #define NET_SOCK(x) (x)
 #endif
-static int blocking_sock() {  // notneedpin
+static int blocking_sock() {
   if (!net_ensure_init()) return -1;
 #ifdef _WIN32
   SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
@@ -925,7 +924,7 @@ static int blocking_sock() {  // notneedpin
 #endif
 }
 // host:port → sockaddr_in。host 空串 = INADDR_ANY（bind 语义；connect 调用方不传空）
-static bool net_resolve(const char* host, int port, struct sockaddr_in* sa) {  // notneedpin
+static bool net_resolve(const char* host, int port, struct sockaddr_in* sa) {
   memset(sa, 0, sizeof(*sa));
   sa->sin_family = AF_INET;
   sa->sin_port = htons((u_short)port);
@@ -946,7 +945,7 @@ static bool net_resolve(const char* host, int port, struct sockaddr_in* sa) {  /
   freeaddrinfo(res);
   return true;
 }
-int pyl_net_connect(const char* host, int port) {  // notneedpin
+int pyl_net_connect(const char* host, int port) {
   int fd = blocking_sock();
   if (fd < 0) return -1;
   struct sockaddr_in sa;
@@ -957,7 +956,7 @@ int pyl_net_connect(const char* host, int port) {  // notneedpin
   }
   return fd;
 }
-int pyl_net_send(int fd, const char* data, uint32_t len) {  // notneedpin
+int pyl_net_send(int fd, const char* data, uint32_t len) {
 #ifdef _WIN32
   const int send_flags = 0;
 #else
@@ -966,12 +965,12 @@ int pyl_net_send(int fd, const char* data, uint32_t len) {  // notneedpin
   int n = (int)send(NET_SOCK(fd), data, len, send_flags);
   return n < 0 ? -1 : n;  // 阻塞 fd：n==0 罕见（len 0），照实上报
 }
-int pyl_net_recv(int fd, char* buf, int maxlen) {  // notneedpin
+int pyl_net_recv(int fd, char* buf, int maxlen) {
   int n = (int)recv(NET_SOCK(fd), buf, (size_t)maxlen, 0);
   return n < 0 ? -1 : n;  // 0 = 对端有序关闭（脚本层产 b''）
 }
-void pyl_net_close(int fd) { net_close_fd(fd); }  // notneedpin
-int pyl_net_listen(const char* host, int port, int* out_port) {  // notneedpin
+void pyl_net_close(int fd) { net_close_fd(fd); }
+int pyl_net_listen(const char* host, int port, int* out_port) {
   int fd = blocking_sock();
   if (fd < 0) return -1;
   struct sockaddr_in sa;
@@ -989,7 +988,7 @@ int pyl_net_listen(const char* host, int port, int* out_port) {  // notneedpin
   }
   return fd;
 }
-int pyl_net_accept(int lfd) {  // notneedpin
+int pyl_net_accept(int lfd) {
   int fd = (int)accept(NET_SOCK(lfd), nullptr, nullptr);
   return fd < 0 ? -1 : fd;  // INVALID_SOCKET 截断 → -1
 }

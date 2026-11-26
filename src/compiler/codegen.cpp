@@ -21,7 +21,7 @@ struct CGError {
 // （管道、f-string 转换、类基、解包、with/async for/match 等）不抬水位——帧顶低于实际使用的
 // 寄存器，写越帧 / unwind 漏清。现由字节码反推上界，finish_proto 与 .plc 反序列化共用，
 // 新增 codegen 路径无需再手工维护水位。编码约定以 vm.cpp 各 VM_CASE 为准
-int pyl_inst_reg_hi(Instruction inst) {  // notneedpin
+int pyl_inst_reg_hi(Instruction inst) {
   int a = i_a(inst), b = i_b(inst), c = i_c(inst);
   auto mx = [](int x, int y) { return x > y ? x : y; };
   switch ((Op)i_op(inst)) {
@@ -55,7 +55,7 @@ int pyl_inst_reg_hi(Instruction inst) {  // notneedpin
       return mx(mx(a, b), c) + 1;
   }
 }
-int pyl_code_reg_bound(const Instruction* code, uint32_t n) {  // notneedpin
+int pyl_code_reg_bound(const Instruction* code, uint32_t n) {
   int hi = 0;
   for (uint32_t i = 0; i < n; i++) {
     int h = pyl_inst_reg_hi(code[i]);

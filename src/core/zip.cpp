@@ -50,7 +50,7 @@ struct ZipState {
   std::unordered_map<std::string, mz_zip_archive*> writers;  // 路径 → 写态
 };
 
-ZipState* zstate(VM& vm) {  // notneedpin
+ZipState* zstate(VM& vm) {
   if (!vm.zip_state) vm.zip_state = new ZipState();
   return (ZipState*)vm.zip_state;
 }
@@ -90,7 +90,7 @@ static mz_zip_archive* get_reader(VM& vm, const char* path, bool* corrupt) {
 
 // 条目定位 + 提取（共享核）：未命中返回 nullptr 且 *miss=true；
 // 加密/超大/提取失败按 ek 报错。返回 malloc 缓冲（调用方 free）
-static void* extract_entry(VM& vm, mz_zip_archive* arc, const char* zip_path,  // notneedpin
+static void* extract_entry(VM& vm, mz_zip_archive* arc, const char* zip_path,
                            const char* entry, ExcKind ek, bool* miss, uint32_t* out_len) {
   *miss = false;
   int idx = mz_zip_reader_locate_file(arc, entry, nullptr, 0);
@@ -120,7 +120,7 @@ static void* extract_entry(VM& vm, mz_zip_archive* arc, const char* zip_path,  /
 
 #define ARG(i) (vm.co->stack[args_base + (i)])
 
-static Str* z_arg_str(VM& vm, Value v, const char* who) {  // notneedpin
+static Str* z_arg_str(VM& vm, Value v, const char* who) {
   if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "%s expects a str argument", who);
   return (Str*)v_ptr(v);
@@ -211,7 +211,7 @@ static Value zn_read(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 // __zipw_begin(path) → True。已开写/建失败 → ValueError
-static Value zn_wbegin(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
+static Value zn_wbegin(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "__zipw_begin expects (path)");
   Str* p = z_arg_str(vm, ARG(0), "__zipw_begin");
   ZipState* zs = zstate(vm);
@@ -234,7 +234,7 @@ static Value zn_wbegin(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notne
 }
 
 // __zipw_add(path, name, data, level) → True。level 0=stored，1..9=deflate
-static Value zn_wadd(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
+static Value zn_wadd(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs != 4) pyl_error(vm, EXC_TYPE, "__zipw_add expects (path, name, data, level)");
   Str* p = z_arg_str(vm, ARG(0), "__zipw_add");
   Str* e = z_arg_str(vm, ARG(1), "__zipw_add");
@@ -254,7 +254,7 @@ static Value zn_wadd(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneed
 }
 
 // __zipw_end(path) → True（finalize + 落盘中央目录）
-static Value zn_wend(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
+static Value zn_wend(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "__zipw_end expects (path)");
   Str* p = z_arg_str(vm, ARG(0), "__zipw_end");
   ZipState* zs = zstate(vm);
@@ -273,7 +273,7 @@ static Value zn_wend(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneed
 
 // __zip_close(path)：释放该归档的常开读者（ZipFile.close() 调用——Windows 下持句柄
 // 不可删/改文件；未打开则静默）。写态不动（由 __zipw_end 收口）
-static Value zn_close(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
+static Value zn_close(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "__zip_close expects (path)");
   Str* p = z_arg_str(vm, ARG(0), "__zip_close");
   ZipState* zs = zstate(vm);
@@ -285,7 +285,7 @@ static Value zn_close(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notnee
   return VAL_NONE;
 }
 
-static void z_reg_native(VM& vm, const char* name, NativeFn fn) {  // notneedpin
+static void z_reg_native(VM& vm, const char* name, NativeFn fn) {
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
   n->name = nullptr;  // 先清：gc_alloc 不清零，半建对象被回收扫到时不读垃圾字段
   n->name = pyl_str_c(vm, name);
@@ -479,7 +479,7 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
 }
 
 // VM 销毁：读者统一 end、落魄写态 finalize（防半写归档）、释放状态
-void pyl_zip_destroy(VM& vm) {  // notneedpin
+void pyl_zip_destroy(VM& vm) {
   if (!vm.zip_state) return;
   ZipState* zs = (ZipState*)vm.zip_state;
   for (auto& kv : zs->writers) {
@@ -494,7 +494,7 @@ void pyl_zip_destroy(VM& vm) {  // notneedpin
 }
 
 // zipfile 底座 natives 注入（rt_register_stdlib 尾部调用，先于脚本层执行）
-void rt_register_zip(VM& vm) {  // notneedpin
+void rt_register_zip(VM& vm) {
   z_reg_native(vm, "__zip_stat", zn_stat);
   z_reg_native(vm, "__zip_read", zn_read);
   z_reg_native(vm, "__zip_close", zn_close);

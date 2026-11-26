@@ -27,8 +27,8 @@ constexpr uint64_t RE_STEP_LIMIT = 1'000'000;
 constexpr uint32_t RE_DEPTH_LIMIT = 8000;
 
 using Bitmap = std::array<uint8_t, 32>;
-static void bm_add(Bitmap& b, uint8_t c) { b[c >> 3] |= (uint8_t)(1u << (c & 7)); }  // notneedpin
-static bool bm_has(const Bitmap& b, uint8_t c) { return (b[c >> 3] >> (c & 7)) & 1u; }  // notneedpin
+static void bm_add(Bitmap& b, uint8_t c) { b[c >> 3] |= (uint8_t)(1u << (c & 7)); }
+static bool bm_has(const Bitmap& b, uint8_t c) { return (b[c >> 3] >> (c & 7)) & 1u; }
 
 // ---------------- AST ----------------
 struct RNode {
@@ -40,7 +40,7 @@ struct RNode {
   uint32_t mn = 0, mx = 0xFFFFFFFFu;    // REPEAT
   bool lazy = false;
   RNode() = default;
-  explicit RNode(K kk) : k(kk) {}  // notneedpin
+  explicit RNode(K kk) : k(kk) {}
 };
 
 struct RegexProg {
@@ -65,7 +65,7 @@ enum ROp : uint8_t {
 // ---------------- 解析 ----------------
 // 内联标志预扫描：(?ims) 为全局，须位于模式开头（CPython 3.12 语义；
 // 连续多个全局组允许）。跳过字符类与转义。作用域 (?ims:…) 不在此处理。
-static uint32_t prescan_inline_flags(const char* p, uint32_t n, uint32_t base,  // notneedpin
+static uint32_t prescan_inline_flags(const char* p, uint32_t n, uint32_t base,
                                      bool* err, std::string* errmsg) {
   uint32_t f = base;
   uint32_t i = 0;
@@ -136,7 +136,7 @@ struct RParser {
   }
 
   // 作用域 flags 下 CHAR 的 ASCII 折叠（解析期烘焙，发射器不再折）
-  void fold_char_node(RNode& nd) {  // notneedpin
+  void fold_char_node(RNode& nd) {
     if (!(cur_flags & RE_I)) return;
     Bitmap bm{};
     bm_add(bm, (uint8_t)nd.a);
@@ -146,14 +146,14 @@ struct RParser {
     nd.bm = bm;
   }
 
-  bool fail(const std::string& m) {  // notneedpin
+  bool fail(const std::string& m) {
     if (ok) { err = m; ok = false; }
     return false;
   }
-  bool fail(const char* m) { return fail(std::string(m)); }  // notneedpin
+  bool fail(const char* m) { return fail(std::string(m)); }
 
-  int peekc(int off = 0) { return pos + off < n ? (unsigned char)p[pos + off] : -1; }  // notneedpin
-  bool eat(char c) { if (peekc() == c) { pos++; return true; } return false; }  // notneedpin
+  int peekc(int off = 0) { return pos + off < n ? (unsigned char)p[pos + off] : -1; }
+  bool eat(char c) { if (peekc() == c) { pos++; return true; } return false; }
 
   bool parse(RNode& root) {
     root.k = RNode::SEQ;
@@ -189,7 +189,6 @@ struct RParser {
     return false;
   }
 
-  // notneedpin
   static bool node_consumes(const RNode& nd) {  // 量词作用对象须可能消费输入
     switch (nd.k) {
       case RNode::CHAR: case RNode::CLASS: case RNode::ANY:
@@ -225,7 +224,7 @@ struct RParser {
     return true;
   }
 
-  bool parse_counts(uint32_t* mn, uint32_t* mx) {  // notneedpin
+  bool parse_counts(uint32_t* mn, uint32_t* mx) {
     uint32_t a = 0, b = 0;
     bool has = false;
     while (peekc() >= '0' && peekc() <= '9') {
@@ -416,7 +415,6 @@ struct RParser {
     return group_body(out, gidx, true);
   }
 
-  // notneedpin
   bool named_backref(RNode& out) {  // "(?P=" 已消费
     std::string name;
     while (peekc() != ')' && peekc() != -1) name.push_back((char)p[pos++]);
@@ -430,7 +428,7 @@ struct RParser {
     return fail("unknown group name '" + name + "'");
   }
 
-  bool parse_escape(RNode& out, bool in_class) {  // notneedpin
+  bool parse_escape(RNode& out, bool in_class) {
     int e = peekc();
     if (e == -1) return fail("bad escape (end of pattern)");
     pos++;
@@ -491,7 +489,7 @@ struct RParser {
     }
   }
 
-  static int hexval(int c) {  // notneedpin
+  static int hexval(int c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
@@ -499,7 +497,7 @@ struct RParser {
   }
 
   // POSIX 字符类 [:name:]（C locale；word 为 Python 扩展）→ 位图（v0.6）
-  static bool posix_bitmap(const std::string& name, Bitmap& bm) {  // notneedpin
+  static bool posix_bitmap(const std::string& name, Bitmap& bm) {
     auto add_range = [&bm](int lo, int hi) {
       for (int c = lo; c <= hi; c++) bm_add(bm, (uint8_t)c);
     };
@@ -537,7 +535,6 @@ struct RParser {
     return true;
   }
 
-  // notneedpin
   bool parse_class(RNode& out) {  // '[' 已消费
     out.k = RNode::CLASS;
     Bitmap bm{};
@@ -642,26 +639,26 @@ struct RParser {
 struct REmitter {
   RegexProg& prog;
   std::vector<uint32_t> pending_jmps;
-  explicit REmitter(RegexProg& p) : prog(p) {}  // notneedpin
-  uint32_t emit(ROp op, uint32_t x = 0, uint32_t y = 0) {  // notneedpin
+  explicit REmitter(RegexProg& p) : prog(p) {}
+  uint32_t emit(ROp op, uint32_t x = 0, uint32_t y = 0) {
     prog.code_op.push_back((uint8_t)op);
     prog.code_x.push_back(x);
     prog.code_y.push_back(y);
     return (uint32_t)prog.code_op.size() - 1;
   }
   // 单个字符原子：字符类 / 单个字符 / 点号（点号按作用域 DOTALL 分流）
-  static bool is_single_atom(const RNode& n) {  // notneedpin
+  static bool is_single_atom(const RNode& n) {
     return n.k == RNode::CLASS || n.k == RNode::CHAR || n.k == RNode::ANY;
   }
   // 组体（解析器 group_body 的产物可能是"只含一个节点的 SEQ"）：取出真正的单体
-  static const RNode* group_body_atom(const RNode& g) {  // notneedpin
+  static const RNode* group_body_atom(const RNode& g) {
     const RNode* b = g.kids.empty() ? nullptr : &g.kids[0];
     if (b && b->k == RNode::SEQ && b->kids.size() == 1) b = &b->kids[0];
     return b;
   }
   // 节点是否可能零宽匹配（体可能为空的星形循环需要"空迭代即停"的保护，见 R_MARK）：
   // 串联要每一节都可能为空，分支有一支可能为空就算，下限为 0 的量词算，锚点 / 前后顾算
-  static bool node_may_be_empty(const RNode& n) {  // notneedpin
+  static bool node_may_be_empty(const RNode& n) {
     switch (n.k) {
       case RNode::CHAR: case RNode::CLASS: case RNode::ANY: case RNode::BACKREF: return false;
       case RNode::SEQ:
@@ -690,8 +687,7 @@ struct REmitter {
   //     捕获是空串（zero_sets_empty）；(a+) 零次迭代时捕获是前面强制的那一份
   // 编码：x = 类号 << 2 | kind（0 字符类 / 1 任意非换行 / 2 任意）；
   //       y = g | lazy << 16 | mandatory << 17 | zero_sets_empty << 18 | whole_span << 19
-  //（签名保持单行：trav_check R13 只认定义首行或其上一行的 notneedpin 标记）
-  void emit_rep_star(const RNode& child, bool lazy, uint32_t g, bool mand, bool zero_e = false, bool whole = false) {  // notneedpin
+  void emit_rep_star(const RNode& child, bool lazy, uint32_t g, bool mand, bool zero_e = false, bool whole = false) {
     const bool mandatory = mand, zero_sets_empty = zero_e, whole_span = whole;
     uint32_t x = child.a ? 2u : 1u;  // ANY：a=1 即作用域 DOTALL
     if (child.k != RNode::ANY) {
@@ -848,11 +844,11 @@ struct REmitter {
 // 递归回溯；抛错需要 VM——经线程局部槽保存（嵌套 re 调用保存/恢复）。
 // thread_local：一线程一 VM 多 universe 并发 regex 时错误各归各 VM（2026-11-23 审计：
 // 进程级 static 曾使深层回溯超限的 pyl_error 可能打到别的线程的 VM）
-static VM*& re_vm_slot() { static thread_local VM* v = nullptr; return v; }  // notneedpin
+static VM*& re_vm_slot() { static thread_local VM* v = nullptr; return v; }
 struct ReVmGuard {
   VM* saved;
-  explicit ReVmGuard(VM& vm) : saved(re_vm_slot()) { re_vm_slot() = &vm; }  // notneedpin
-  ~ReVmGuard() { re_vm_slot() = saved; }  // notneedpin
+  explicit ReVmGuard(VM& vm) : saved(re_vm_slot()) { re_vm_slot() = &vm; }
+  ~ReVmGuard() { re_vm_slot() = saved; }
 };
 
 struct RexCtx {
@@ -866,7 +862,7 @@ struct RexCtx {
   int32_t loop_sp[64] = {};  // R_MARK：每个"体可能为空"的循环本轮迭代的入口位置（按循环号）
 };
 
-static bool rex_word(uint8_t c) {  // notneedpin
+static bool rex_word(uint8_t c) {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
 }
 
@@ -878,7 +874,7 @@ static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp);
 //（段错误，连 CRASH 横幅都没有），远早于 RE_DEPTH_LIMIT。拆出去之后只有真正执行前后顾的那一层
 // 才占这 4KB；前后顾自身的嵌套另设计数上限。返回 true = 零宽通过
 constexpr uint32_t RE_LOOK_LIMIT = 100;
-static bool rex_look(RexCtx& c, uint32_t pc, uint32_t sp) {  // notneedpin
+static bool rex_look(RexCtx& c, uint32_t pc, uint32_t sp) {
   const RegexProg& prog = *c.prog;
   // 子程序独立执行；正向前顾成功的组捕获保留，失败/负向回滚（CPython 语义）
   const RegexProg& sub = c.prog->subs[prog.code_x[pc]];
@@ -920,7 +916,7 @@ static bool rex_look(RexCtx& c, uint32_t pc, uint32_t sp) {  // notneedpin
   return m != neg;
 }
 
-static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {  // notneedpin
+static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {
   if (++c.steps > RE_STEP_LIMIT || ++c.depth > RE_DEPTH_LIMIT) {
     c.depth--;
     pyl_error(*re_vm_slot(), EXC_RUNTIME,
@@ -1099,7 +1095,7 @@ static bool re_search_from(VM& vm, const RegexProg& prog, const SubjV& s, uint32
 }
 
 // ---- str|bytes 统一辅助（SubjV 定义见匹配驱动段；v0.11）----
-static SubjV subj_view(VM& vm, Value v, const char* who) {  // notneedpin
+static SubjV subj_view(VM& vm, Value v, const char* who) {
   if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
     Str* s = (Str*)v_ptr(v);
     return {s->data, s->len, false};
@@ -1109,14 +1105,14 @@ static SubjV subj_view(VM& vm, Value v, const char* who) {  // notneedpin
   pyl_error(vm, EXC_TYPE, "%s expects str or bytes", who);
 }
 // pattern×subject 混型拒绝（CPython：cannot use a string pattern on a bytes-like object）
-static void subj_check_mix(VM& vm, Regex* re, Value subj) {  // notneedpin
+static void subj_check_mix(VM& vm, Regex* re, Value subj) {
   bool pb = v_is_byteslike(re->pattern), sb = v_is_byteslike(subj);
   if (pb != sb)
     pyl_error(vm, EXC_TYPE, "cannot use a %s pattern on a %s-like object",
               pb ? "bytes" : "string", pb ? "string" : "bytes");
 }
 // 组切片：按 subject 类型产 str|bytes
-static Value subj_slice(VM& vm, Value subj, int32_t a, int32_t b) {  // notneedpin
+static Value subj_slice(VM& vm, Value subj, int32_t a, int32_t b) {
   if (v_is_byteslike(subj)) {
     // bytearray 可变：Match 建立之后它可能被改短（re.sub 的回调里、或 match 之后）——记下的
     // 区间按当前长度夹取，不越界读
@@ -1129,12 +1125,12 @@ static Value subj_slice(VM& vm, Value subj, int32_t a, int32_t b) {  // notneedp
   Str* s = (Str*)v_ptr(subj);
   return v_ptrv(pyl_str_new(vm, s->data + a, (uint32_t)(b - a), false));
 }
-static Value subj_empty(VM& vm, bool is_b) {  // notneedpin
+static Value subj_empty(VM& vm, bool is_b) {
   return is_b ? v_ptrv(pyl_new_bytes(vm, "", 0))
               : v_ptrv(pyl_str_new(vm, "", 0, false));
 }
 
-static Value make_match(VM& vm, Regex* re, Value subject, const int32_t* caps) {  // notneedpin
+static Value make_match(VM& vm, Regex* re, Value subject, const int32_t* caps) {
   uint32_t ng = ((const RegexProg*)re->prog)->ngroups;
   ReMatch* m = (ReMatch*)gc_alloc(vm, T_REMATCH, sizeof(ReMatch) + 2 * (ng + 1) * sizeof(int32_t));
   m->subject = subject;
@@ -1192,14 +1188,14 @@ static void re_iter_all(VM& vm, Regex* re, const SubjV& sv,
 }
 
 // 组切片（v0.11）：按 subject 类型产 str|bytes；未参与组返回 VAL_UNDEF
-static Value match_group_val(VM& vm, ReMatch* m, uint32_t g) {  // notneedpin
+static Value match_group_val(VM& vm, ReMatch* m, uint32_t g) {
   int32_t a = m->spans[2 * g], b = m->spans[2 * g + 1];
   if (a < 0) return VAL_UNDEF;
   return subj_slice(vm, m->subject, a, b);
 }
 
 // 组索引解析：int 直用；str 查命名组表（Pattern.names）
-static bool match_group_index(VM& vm, ReMatch* m, Value v, uint32_t* out) {  // notneedpin
+static bool match_group_index(VM& vm, ReMatch* m, Value v, uint32_t* out) {
   if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
     Str* name = (Str*)v_ptr(v);
     const RegexProg* prog = (const RegexProg*)m->re->prog;
@@ -1222,12 +1218,12 @@ static bool match_group_index(VM& vm, ReMatch* m, Value v, uint32_t* out) {  // 
 #define ARG(i) (vm.co->stack[args_base + (i)])
 #define MSELF ARG(0)
 
-static Regex* as_regex(VM& vm, Value v) {  // notneedpin
+static Regex* as_regex(VM& vm, Value v) {
   if (!(v_is_ptr(v) && v_ptr(v)->tt == T_REGEX))
     pyl_error(vm, EXC_TYPE, "expected compiled regex");
   return (Regex*)v_ptr(v);
 }
-static ReMatch* as_match(VM& vm, Value v) {  // notneedpin
+static ReMatch* as_match(VM& vm, Value v) {
   if (!(v_is_ptr(v) && v_ptr(v)->tt == T_REMATCH))
     pyl_error(vm, EXC_TYPE, "expected regex match object");
   return (ReMatch*)v_ptr(v);
@@ -1247,14 +1243,14 @@ static Value re_arg_pattern(VM& vm, Value v, uint32_t flags) {
 }
 // 可选整数实参：位置槽 idx 有值取它，否则看关键字 name（2026-11-26，中低危清单）。re 模块各函数
 // 此前完全不读关键字实参——re.split(p, s, maxsplit=1) / re.findall(p, s, flags=re.I) 被静默忽略
-static int64_t opt_int(VM& vm, uint32_t args_base, int nargs, Dict* kw, int idx, const char* name) {  // notneedpin
+static int64_t opt_int(VM& vm, uint32_t args_base, int nargs, Dict* kw, int idx, const char* name) {
   int64_t v = 0;
   if (nargs > idx) return v_as_int64(vm, vm.co->stack[args_base + idx], &v) ? v : 0;
   Value kv;
   if (kw && dict_get_str(vm, kw, pyl_str_c(vm, name), &kv) && v_as_int64(vm, kv, &v)) return v;
   return 0;
 }
-static uint32_t opt_flags(VM& vm, uint32_t args_base, int nargs, Dict* kw, int idx) {  // notneedpin
+static uint32_t opt_flags(VM& vm, uint32_t args_base, int nargs, Dict* kw, int idx) {
   return (uint32_t)opt_int(vm, args_base, nargs, kw, idx, "flags");
 }
 
@@ -1268,7 +1264,7 @@ static Value rn_compile(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 }
 // 实参个数下限（2026-11-26，审核报告高危 27）：模块级入口与 Pattern 方法此前不设防——
 // re.search("ab") / re.search() / pat.search() 把调用方寄存器的残留当成模式和主串
-static void need_args(VM& vm, int nargs, int n, const char* who) {  // notneedpin
+static void need_args(VM& vm, int nargs, int n, const char* who) {
   if (nargs < n)
     pyl_error(vm, EXC_TYPE, "%s() missing required argument%s (%d given, need %d)", who,
               n - 1 == 1 ? "" : "s", nargs < 0 ? 0 : nargs, n);
@@ -1450,7 +1446,7 @@ static Value rn_split(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   list_push(vm, out, tail);
   return v_ptrv(out);
 }
-static Value rn_escape(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
+static Value rn_escape(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs < 1 || !((v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR) ||
                      v_is_byteslike(ARG(0))))
     pyl_error(vm, EXC_TYPE, "re.escape expects str or bytes");
@@ -1507,11 +1503,11 @@ static Value rm_split(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 }
 // Pattern.groupindex() → {名: 组号}（方法形——CPython 为属性，见语言规范 §9a）
 // Pattern.pattern（方法形——CPython 为属性；返回原 str|bytes，v0.11）
-static Value rm_pattern(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
+static Value rm_pattern(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   return as_regex(vm, MSELF)->pattern;
 }
-static Value rm_groupindex(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
+static Value rm_groupindex(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Regex* re = as_regex(vm, MSELF);
   const RegexProg* prog = (const RegexProg*)re->prog;
   Dict* d = pyl_new_dict(vm);
@@ -1523,7 +1519,7 @@ static Value rm_groupindex(VM& vm, uint32_t args_base, int nargs, Dict*) {  // n
 }
 
 // ---- Match 方法 ----
-static Value mm_group(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
+static Value mm_group(VM& vm, uint32_t args_base, int nargs, Dict*) {
   ReMatch* m = as_match(vm, MSELF);
   if (nargs <= 2) {  // 无索引（=0）或单索引（int/命名）→ 字符串
     uint32_t g = 0;
@@ -1542,7 +1538,7 @@ static Value mm_group(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notnee
   }
   return v_ptrv(pyl_new_tuple(vm, t->items, t->size));
 }
-static Value mm_groupdict(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
+static Value mm_groupdict(VM& vm, uint32_t args_base, int nargs, Dict*) {
   ReMatch* m = as_match(vm, MSELF);
   const RegexProg* prog = (const RegexProg*)m->re->prog;
   Dict* d = pyl_new_dict(vm);
@@ -1553,7 +1549,7 @@ static Value mm_groupdict(VM& vm, uint32_t args_base, int nargs, Dict*) {  // no
   }
   return v_ptrv(d);
 }
-static Value mm_groups(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
+static Value mm_groups(VM& vm, uint32_t args_base, int nargs, Dict*) {
   ReMatch* m = as_match(vm, MSELF);
   List* t = pyl_new_list(vm);
   for (uint32_t g = 1; g <= m->ngrp; g++) {
@@ -1562,24 +1558,24 @@ static Value mm_groups(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notne
   }
   return v_ptrv(pyl_new_tuple(vm, t->items, t->size));
 }
-static int64_t opt_group_idx(VM& vm, uint32_t args_base, int nargs) {  // notneedpin
+static int64_t opt_group_idx(VM& vm, uint32_t args_base, int nargs) {
   int64_t g = 0;
   if (nargs >= 2 && !v_as_int64(vm, ARG(1), &g)) g = 0;
   return g;
 }
-static Value mm_start(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
+static Value mm_start(VM& vm, uint32_t args_base, int nargs, Dict*) {
   ReMatch* m = as_match(vm, MSELF);
   int64_t g = opt_group_idx(vm, args_base, nargs);
   if (g < 0 || (uint32_t)g > m->ngrp) pyl_error(vm, EXC_INDEX, "no such group");
   return pyl_int(vm, m->spans[2 * (uint32_t)g]);
 }
-static Value mm_end(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
+static Value mm_end(VM& vm, uint32_t args_base, int nargs, Dict*) {
   ReMatch* m = as_match(vm, MSELF);
   int64_t g = opt_group_idx(vm, args_base, nargs);
   if (g < 0 || (uint32_t)g > m->ngrp) pyl_error(vm, EXC_INDEX, "no such group");
   return pyl_int(vm, m->spans[2 * (uint32_t)g + 1]);
 }
-static Value mm_span(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneedpin
+static Value mm_span(VM& vm, uint32_t args_base, int nargs, Dict*) {
   ReMatch* m = as_match(vm, MSELF);
   int64_t g = opt_group_idx(vm, args_base, nargs);
   if (g < 0 || (uint32_t)g > m->ngrp) pyl_error(vm, EXC_INDEX, "no such group");
@@ -1587,7 +1583,7 @@ static Value mm_span(VM& vm, uint32_t args_base, int nargs, Dict*) {  // notneed
   return v_ptrv(pyl_new_tuple(vm, kv, 2));
 }
 
-static void re_mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {  // notneedpin
+static void re_mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {
   // B 级（2026-11-23 NTH 收口轮）：构造窗挂根（reg_native 同型）
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
   n->name = nullptr;  // 先清（2026-11-23）：gc_alloc 不清零，半建对象被回收扫到时不读垃圾字段
@@ -1596,7 +1592,7 @@ static void re_mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {  // no
   n->user = nullptr;
   dict_set_str(vm, m->globals, n->name, v_ptrv(n));
 }
-static void re_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {  // notneedpin
+static void re_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {
   // B 级（2026-11-23 NTH 收口轮）：构造窗挂根（reg_method 同型）
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
   n->name = nullptr;  // 先清（2026-11-23）：gc_alloc 不清零，半建对象被回收扫到时不读垃圾字段
@@ -1609,7 +1605,7 @@ static void re_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {  // n
 }  // namespace
 
 // GC 回收 T_REGEX 时释放 C++ 编译产物（gc.cpp 经此导出，类型不外泄）
-void re_free_prog(void* prog) { delete (RegexProg*)prog; }  // notneedpin
+void re_free_prog(void* prog) { delete (RegexProg*)prog; }
 
 // 编译 + 失败抛 re.error（供模块函数与 re_arg_pattern 复用；非 static 供内部前向引用）
 // v0.11：pat 为 str|bytes（bytes 模式错误消息不带原文——repr 拼接略）

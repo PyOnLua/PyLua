@@ -10,16 +10,17 @@ pylV_execute/->fn(/宿主回调/插件入口）；闭包=调用了闭包内函�
 同名函数合并：任一同名定义会重入则全部算会重入。
 
 用法：
-  python tools/reentry_map.py                 报告 + 校验（标记过期/交叉校验失败则退出 1）
+  python tools/reentry_map.py                 报告 + 交叉校验（REENTRY_CALLS 不在闭包内则退出 1）
   python tools/reentry_map.py --unresolved    另列未解析名字（维护白名单用）
-  python tools/reentry_map.py --suggest       列出未标注的候选（--scope all|external）
-  python tools/reentry_map.py --apply         机械插入 // notneedpin（--scope all|external）
   python tools/reentry_map.py --why 名字…     打印指定函数的判定与原因
-  python tools/reentry_map.py --dump-marked   输出带标记函数（动态核验生成区间表用）：
-                                               每行 文件\t名行\t尾行\t名字（析构带 ~）
+  python tools/reentry_map.py --pins          pin 活窗报告
 
-标记 `// notneedpin` 写在函数定义行行尾（定义行已有注释时放上一行）。trav_check R13
-调用本模块的 check_marks()：标记过期/孤立标记/REENTRY_CALLS 交叉校验。
+trav_check 的 R14/R15/R16/R17/R19 调用本模块的检查函数（check_pins/check_str_sites/
+check_raw_pin_allowlist/check_passthrough/check_keep_loops）。
+
+2026-11-27：`// notneedpin` 标记机制已退役（用户裁定）——标记的机械插入/摘除（--apply/
+--prune）、标注建议（--suggest）、标记清单导出（--dump-marked）与 R13 标记一致性检查
+（check_marks）一并移除。重入分析本身保留：它仍是上述各规则的底座。
 """
 import argparse
 import bisect
@@ -33,16 +34,7 @@ FILES = []
 for d in ("src/core", "src/runtime", "src/vm"):
     FILES += sorted((ROOT / d).glob("*.cpp")) + sorted((ROOT / d).glob("*.h"))
 FILES.append(ROOT / "src/pyl.h")
-MARK = "notneedpin"
 NOSTR = "nostr:"   # R15 豁免注记：`// nostr: 理由`
-
-
-def tag_on(line):
-    """该行是否带标记：`//` 之后的注释内容恰为 notneedpin（行尾标记或独立注释行）。
-    注释/字符串里只是'提到'这个词（如 notneedpin_audit.py、"`// notneedpin` 标记的函数"）
-    不算——否则 R13 孤立标记会把说明文字误报。"""
-    i = line.find("//")
-    return i >= 0 and line[i + 2:].strip() == MARK
 
 
 ROOT_PATTERNS = [
@@ -184,7 +176,7 @@ def check_str_sites():
             if ln < len(f["raw"]) and NOSTR in f["raw"][ln]:
                 continue
             probs.append(f"[R15 字符串键未用变体] {_rel(f['path'])}:{ln + 1} `{c}(...)` 的键显然是"
-                         f" Str*——改用 `{c}_str`（不跑用户代码，可标 notneedpin）；"
+                         f" Str*——改用 `{c}_str`（不跑用户代码）；"
                          f"确需通用路径则行内 `// nostr: 理由`")
     return probs
 
@@ -484,11 +476,6 @@ def analyze(extra_allow=()):
                     calls.append((f["line"] + bisect.bisect_right(nl, m.start() - 1), "?"))
         f["callees"], f["unres"], f["calls"] = callees, unres, calls
         f["strsites"] = strsites
-        rl = f["raw"]
-        marked = tag_on(rl[f["line"]])
-        if not marked and f["line"] > 0:
-            marked = rl[f["line"] - 1].strip().startswith("//") and tag_on(rl[f["line"] - 1])
-        f["marked"] = marked
     re_names, changed = set(), True
     for f in funcs:
         f["re"], f["cause"] = False, None
@@ -1089,40 +1076,17 @@ def load_reentry_calls():
         return []
 
 
-def check_marks():
-    """R13（供 trav_check 调用）：返回问题清单，空=通过。
-    标记过期=带标记却在重入闭包内；孤立标记=标记行没附着在函数定义上；
-    交叉校验=trav_check 手工维护的 REENTRY_CALLS 必须全在闭包内（防根集合漏入口）。"""
-    funcs, re_names = analyze()
-    probs, marked_lines = [], {}
-    for f in funcs:
-        if not f["marked"]:
-            continue
-        marked_lines.setdefault(f["path"], set()).add(f["line"] if MARK in f["raw"][f["line"]] else f["line"] - 1)
-        if f["re"]:
-            probs.append(f"[R13 标记过期] {Path(f['path']).relative_to(ROOT)}:{f['line'] + 1} "
-                         f"{f['name']}() 已在重入闭包内（{f['cause']}）——删除标记或消除重入路径")
-    for p in FILES:
-        for i, ln in enumerate(p.read_text(encoding="utf-8", errors="replace").split("\n")):
-            # 只认标记形态（注释尾恰为 `// notneedpin`）：注释/字符串里"提到"这个词不算
-            if tag_on(ln) and i not in marked_lines.get(str(p), set()):
-                probs.append(f"[R13 孤立标记] {p.relative_to(ROOT)}:{i + 1} 标记未附着在函数定义上")
-    for n in load_reentry_calls():
-        if n not in re_names:
-            probs.append(f"[R13 交叉校验] trav_check REENTRY_CALLS 的 `{n}` 不在重入闭包内——分类器根集合可能漏了入口")
-    return probs
+def check_reentry_calls():
+    """交叉校验（原 R13 里与标记无关的那一半，保留）：返回问题清单，空=通过。
+    trav_check 手工维护的 REENTRY_CALLS 必须全在重入闭包内——防分类器根集合漏了入口。"""
+    _funcs, re_names = analyze()
+    return [f"[R13 交叉校验] trav_check REENTRY_CALLS 的 `{n}` 不在重入闭包内——分类器根集合可能漏了入口"
+            for n in load_reentry_calls() if n not in re_names]
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--suggest", action="store_true")
-    ap.add_argument("--apply", action="store_true",
-                    help="机械插入缺失标记；配 --prune 时同时摘除过期标记。写回前自检"
-                         "「去注释后的非空行序列逐字节一致」")
-    ap.add_argument("--prune", action="store_true", help="与 --apply 同用：摘除过期标记")
-    ap.add_argument("--scope", default="all", choices=["all", "external"])
     ap.add_argument("--unresolved", action="store_true")
-    ap.add_argument("--dump-marked", action="store_true")
     ap.add_argument("--why", nargs="*", default=[], help="打印指定函数名的判定与原因")
     ap.add_argument("--pins", action="store_true",
                     help="pin 活窗报告：列出冗余 pin（活窗内无 GC 点）与不判项，不入检查")
@@ -1131,13 +1095,6 @@ def main():
     funcs, re_names = analyze()
     if args.pins:
         return print_pins(args.pins_all)
-    if args.dump_marked:  # 仅供机器消费（动态核验按"文件 + 行区间"把符号对回定义）
-        for f in funcs:
-            if f["marked"]:
-                fi = func_info(f["header"])
-                dtor = "~" if fi and fi[1] > 0 and f["header"][fi[1] - 1] == "~" else ""
-                print(f"{_rel(f['path'])}\t{f['line'] + 1}\t{f['end'] + 1}\t{dtor}{f['name']}")
-        return 0
     for want in args.why:
         for f in funcs:
             if f["name"] == want:
@@ -1146,13 +1103,8 @@ def main():
     refuncs = [f for f in funcs if f["re"]]
     safe = [f for f in funcs if not f["re"]]
     causes = Counter(f["cause"].split(":")[0] for f in refuncs)
-    marked = [f for f in funcs if f["marked"]]
-    stale = [f for f in marked if f["re"]]
     print(f"函数 {len(funcs)}；会重入 {len(refuncs)}（根 {causes['root']}，经调用 {causes['callee']}，"
           f"未解析 {causes['unres']}，同名合并 {causes['same-name']}）；不重入 {len(safe)}")
-    print(f"已标注 {len(marked)}；过期标注（带标记却在闭包内）{len(stale)}")
-    for f in stale:
-        print(f"  STALE {Path(f['path']).relative_to(ROOT)}:{f['line'] + 1} {f['name']}  ({f['cause']})")
     miss = [n for n in load_reentry_calls() if n not in re_names]
     print(f"交叉校验 REENTRY_CALLS：{len(miss)} 个不在闭包内" + (f" → {miss}" if miss else ""))
     if args.unresolved:
@@ -1162,80 +1114,7 @@ def main():
                 cnt[u] += 1
         print(f"未解析名字 {len(cnt)} 个：")
         print(" ".join(f"{k}:{v}" for k, v in cnt.most_common()))
-    if args.suggest:
-        cand = [f for f in safe if not f["marked"]]
-        if args.scope == "external":
-            cand = [f for f in cand if not f["static"]]
-        print(f"未标注候选（scope={args.scope}）：{len(cand)}")
-        for f in cand:
-            print(f"  {Path(f['path']).relative_to(ROOT)}:{f['line'] + 1} {f['name']}"
-                  f"{'' if not f['static'] else ' [static]'}")
-    if args.apply:
-        cand = [f for f in safe if not f["marked"]]
-        if args.scope == "external":
-            cand = [f for f in cand if not f["static"]]
-        # --prune：带标记却进了重入闭包的（过期标记）机械摘除——标记是工具生成物，靠手改
-        # 几百个标记不现实。摘除与插入同一趟、同一套自检
-        stale = [f for f in funcs if f["marked"] and f["re"]] if args.prune else []
-        by_path = {}
-        for f, kind in [(f, "add") for f in cand] + [(f, "del") for f in stale]:
-            by_path.setdefault(f["path"], []).append((f, kind))
-        n_add = n_del = 0
-
-        def split_eol(s):  # 行尾的 \r（混合行尾的文件里按 \n 切出的行可能带 \r）须原样保留
-            return (s[:-1], "\r") if s.endswith("\r") else (s, "")
-
-        for path, ops in by_path.items():
-            p = Path(path)
-            raw = p.read_bytes()
-            eol = "\r\n" if b"\r\n" in raw else "\n"
-            lines = raw.decode("utf-8").split(eol)
-            before = strip_code(lines)
-            touched = set()
-            done_add = done_del = 0
-            # 行号从后往前：上方插入/删除独立注释行不影响更早函数的下标
-            for f, kind in sorted(ops, key=lambda t: -t[0]["line"]):
-                li = f["line"]
-                if li >= len(lines):
-                    continue
-                # 行号自检：该行的代码必须确实是这个函数的签名（防下标漂移误写）
-                if not re.search(rf"\b{re.escape(f['name'])}\s*\(", before[li]):
-                    print(f"SKIP {p.name}:{li + 1} {f['name']}（行号与签名不符）")
-                    continue
-                standalone = li > 0 and tag_on(lines[li - 1]) and not before[li - 1].strip()
-                if kind == "add":
-                    if li in touched or lines[li].rstrip().endswith("\\"):
-                        continue
-                    indent = re.match(r"\s*", lines[li]).group(0)
-                    # 定义行已有注释 → 标记放上一行（独立注释行）；否则追加行尾（单行函数亦然）
-                    if "//" in lines[li]:
-                        lines.insert(li, indent + "// " + MARK)
-                    else:
-                        body, cr = split_eol(lines[li])
-                        lines[li] = body.rstrip() + "  // " + MARK + cr
-                    touched.add(li)
-                    done_add += 1
-                else:
-                    if standalone:
-                        del lines[li - 1]
-                        done_del += 1
-                    elif tag_on(lines[li]):
-                        body, cr = split_eol(lines[li][:lines[li].find("//")])
-                        lines[li] = body.rstrip() + cr
-                        done_del += 1
-                    else:
-                        print(f"SKIP {p.name}:{li + 1} {f['name']}（找不到标记形态）")
-            after = strip_code(lines)
-            # 自检：只允许差异是纯注释行的增删——去注释后的非空行序列逐字节一致
-            ne = lambda seq: [ln.rstrip() for ln in seq if ln.strip()]
-            if ne(before) != ne(after):
-                print(f"REFUSE {p}: 去注释文本不一致")
-                continue
-            p.write_bytes(eol.join(lines).encode("utf-8"))
-            n_add += done_add
-            n_del += done_del
-        print(f"已插入标记 {n_add} 处" + (f"；已摘除过期标记 {n_del} 处" if args.prune else ""))
-    return 1 if (stale or miss) else 0
+    return 1 if miss else 0
 
 
 if __name__ == "__main__":

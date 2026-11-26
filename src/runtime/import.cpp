@@ -15,7 +15,7 @@ namespace pyl {
 
 // 主脚本所在目录（sys.path[0] 等价；per-VM——由 CLI 在运行脚本前设置；threads
 // spawn 的子 VM 继承主 VM 值，保证子线程 import 用户模块可达，v0.10）
-void pyl_set_script_dir(VM& vm, const char* dir) {  // notneedpin
+void pyl_set_script_dir(VM& vm, const char* dir) {
   if (!dir) return;
   // 悬垂修复（2026-11-23）：alloc-first-swap——先 free 再 malloc 失败早退会
   // 留下悬垂 script_dir（vm_destroy/threads 再调用可达 double-free）。
@@ -50,7 +50,7 @@ void pyl_set_script_dir(VM& vm, const char* dir) {  // notneedpin
 // nativeLibraryDir 两注入形态）。per-VM——threads spawn 的子 VM 不继承（子 VM 重建
 // sys.path；跨 VM 统一请走 PYLUAPATH 环境变量，VM 创建期读取）。sys 未建时静默忽略
 // （bootstrap 前调用——宿主时序自担）
-void pyl_add_path(VM& vm, const char* dir) {  // notneedpin
+void pyl_add_path(VM& vm, const char* dir) {
   if (!dir || !*dir) return;
   Value sv;
   if (!dict_get_str(vm, vm.modules, pyl_str_c(vm, "sys"), &sv) ||
@@ -71,7 +71,7 @@ void pyl_add_path(VM& vm, const char* dir) {  // notneedpin
 }
 
 // 读整个文件（malloc；调用方负责 free）——import 加载与诊断回显共用（pyl.h 导出）
-char* pyl_read_file(const char* path, uint32_t* out_len) {  // notneedpin
+char* pyl_read_file(const char* path, uint32_t* out_len) {
   FILE* f = fopen(path, "rb");
   if (!f) return nullptr;
   fseek(f, 0, SEEK_END);
@@ -88,12 +88,12 @@ char* pyl_read_file(const char* path, uint32_t* out_len) {  // notneedpin
   return buf;
 }
 
-static char* read_file(const char* path, uint32_t* out_len) {  // notneedpin
+static char* read_file(const char* path, uint32_t* out_len) {
   return pyl_read_file(path, out_len);
 }
 
 // 取或建空包 Module（点分父段："a"、"a.b"）
-static Module* ensure_package(VM& vm, const char* pkgname) {  // notneedpin
+static Module* ensure_package(VM& vm, const char* pkgname) {
   Str* key = pyl_str_c(vm, pkgname);
   Value cached;
   if (dict_get_str(vm, vm.modules, key, &cached) &&
@@ -161,7 +161,7 @@ static Module* import_pil_module(VM& vm, Str* name, const std::string& path) {
 
 // v0.13：sys.path 条目为 .plz（zip 归档）文件 → 模块查找走 miniz 读者（core/zip.cpp）。
 // 大小写不敏感；名为 foo.plz 的目录不中（is_regular_file）→ 回落普通目录语义
-static bool is_plz_root(const std::string& r) {  // notneedpin
+static bool is_plz_root(const std::string& r) {
   if (r.size() < 4) return false;
   const char* e = r.c_str() + (r.size() - 4);
   if (e[0] != '.' || (e[1] | 32) != 'p' || (e[2] | 32) != 'l' || (e[3] | 32) != 'z')
@@ -171,7 +171,7 @@ static bool is_plz_root(const std::string& r) {  // notneedpin
 }
 
 // 点分模块名 → 相对路径段（"a.b.c" → "a/b/c"；无点原样）
-static std::string dots_to_rel(const char* s, uint32_t n) {  // notneedpin
+static std::string dots_to_rel(const char* s, uint32_t n) {
   std::string r;
   r.reserve(n);
   for (uint32_t i = 0; i < n; i++) r.push_back(s[i] == '.' ? '/' : s[i]);
@@ -212,7 +212,7 @@ static bool module_locatable(VM& vm, const std::vector<std::string>& roots, cons
 static std::mutex g_plccache_mu;
 static std::unordered_map<std::string, bool> g_plccache_bad_dir;  // dir → 写失败（记忆）
 
-static bool plc_cache_enabled() {  // notneedpin
+static bool plc_cache_enabled() {
   static const bool off = [] {
     const char* e = getenv("PYLUA_NO_PLC_CACHE");
     return e && e[0] == '1';
@@ -233,7 +233,7 @@ static void plc_remember_bad(const std::string& dir) {
 // 源码路径 → 同目录 .plc 路径（foo.pyl/foo.py → foo.plc；__init__ 两后缀同理）。
 // 非源码后缀返回空——调用方须守空值（绝不能把源码本身当缓存路径：deserialize
 // 必败后 serialize 会用字节码覆写用户源文件）
-static std::string plc_neighbor_of(const std::string& src_path) {  // notneedpin
+static std::string plc_neighbor_of(const std::string& src_path) {
   for (const char* ext : SRC_EXTS) {
     size_t el = strlen(ext);
     if (src_path.size() >= el && src_path.compare(src_path.size() - el, el, ext) == 0) {
@@ -250,7 +250,7 @@ static std::string plc_neighbor_of(const std::string& src_path) {  // notneedpin
 // 所出（缓存产自另一形态、该形态其后被删）→ 视同陈旧，重编译覆写。只比 basename
 //（缓存恒为同目录邻位，目录拼法差异不触发）；空源名 / strip 产物 "<script>" =
 // 来源未知 → 不拦（维持旧行为）。纯字符串比较，无分配（GC 窗安全）。
-static bool plc_cache_from(const Proto* q, const std::string& found) {  // notneedpin
+static bool plc_cache_from(const Proto* q, const std::string& found) {
   if (!q->source || !q->source->len) return true;
   const char* s = q->source->data;
   uint32_t sl = q->source->len;
@@ -708,7 +708,7 @@ static Value n_import(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(pyl_import_module(vm, name));
 }
 
-void rt_register_import(VM& vm) {  // notneedpin
+void rt_register_import(VM& vm) {
   // B 级（2026-11-23 NTH 收口轮同型，本轮补齐）：构造窗挂根 + 先清字段
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
   n->name = nullptr;

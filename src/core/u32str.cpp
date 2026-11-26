@@ -12,7 +12,7 @@ namespace pyl {
 // GCObject.size 为 uint32）。拼接/重复先在 uint64 域算总量再入此门
 constexpr uint64_t U32_MAX_LEN = 0x0FFFFFFFull;
 
-U32Str* pyl_u32str_alloc(VM& vm, uint64_t n) {  // notneedpin
+U32Str* pyl_u32str_alloc(VM& vm, uint64_t n) {
   if (n > U32_MAX_LEN) pyl_error(vm, EXC_OVERFLOW, "u32str: result too large");
   U32Str* u = (U32Str*)gc_alloc(vm, T_U32STR, sizeof(U32Str) + (size_t)n * 4);
   u->len = 0;    // 半建窗防御：gc_alloc 不清零——先清 len/hash（trav/free 为 no-op 不读，
@@ -22,7 +22,7 @@ U32Str* pyl_u32str_alloc(VM& vm, uint64_t n) {  // notneedpin
 
 // 收尾：定长 + hash。UTF-8 字节流由码点现场流出（不落缓冲）——与 pyl_u32str_to_str 的
 // 编码分支逐一对应（两处须同步改）
-void pyl_u32str_finalize(U32Str* u, uint32_t n) {  // notneedpin
+void pyl_u32str_finalize(U32Str* u, uint32_t n) {
   u->len = n;
   uint64_t h = 1469598103934665603ull;
   auto put = [&](uint32_t b) { h ^= b; h *= 1099511628211ull; };
@@ -42,7 +42,7 @@ void pyl_u32str_finalize(U32Str* u, uint32_t n) {  // notneedpin
 
 // str → 码点数组（容错解码：非法/截断 → U+FFFD 且恒前进——与 len(s)/s[i] 同口径）。
 // cap 为 out 槽位数；返回写入个数（≤ cap）
-uint32_t u32_decode_str(Str* s, uint32_t* out, uint32_t cap) {  // notneedpin
+uint32_t u32_decode_str(Str* s, uint32_t* out, uint32_t cap) {
   const uint8_t* p = (const uint8_t*)s->data;
   uint32_t n = s->len, i = 0, w = 0;
   // ASCII 快路径
@@ -55,21 +55,21 @@ uint32_t u32_decode_str(Str* s, uint32_t* out, uint32_t cap) {  // notneedpin
   return w;
 }
 
-U32Str* pyl_new_u32str(VM& vm, const uint32_t* cps, uint32_t n) {  // notneedpin
+U32Str* pyl_new_u32str(VM& vm, const uint32_t* cps, uint32_t n) {
   U32Str* u = pyl_u32str_alloc(vm, n);
   if (n) memcpy(u->data, cps, (size_t)n * 4);
   pyl_u32str_finalize(u, n);
   return u;
 }
 
-U32Str* pyl_u32str_from_str(VM& vm, Str* s) {  // notneedpin
+U32Str* pyl_u32str_from_str(VM& vm, Str* s) {
   uint32_t n = pyl_str_cplen(s);
   U32Str* u = pyl_u32str_alloc(vm, n);
   pyl_u32str_finalize(u, u32_decode_str(s, u->data, n));  // 容量取 n（非 u->len——alloc 已清零）
   return u;
 }
 
-Str* pyl_u32str_to_str(VM& vm, U32Str* u) {  // notneedpin
+Str* pyl_u32str_to_str(VM& vm, U32Str* u) {
   uint32_t bytes = 0;
   for (uint32_t i = 0; i < u->len; i++) {
     uint32_t cp = u->data[i];
@@ -102,7 +102,7 @@ Str* pyl_u32str_to_str(VM& vm, U32Str* u) {  // notneedpin
   return s;
 }
 
-U32Str* pyl_u32str_concat(VM& vm, U32Str* a, U32Str* b) {  // notneedpin
+U32Str* pyl_u32str_concat(VM& vm, U32Str* a, U32Str* b) {
   uint64_t total = (uint64_t)a->len + b->len;
   U32Str* out = pyl_u32str_alloc(vm, total);
   if (a->len) memcpy(out->data, a->data, (size_t)a->len * 4);
@@ -112,7 +112,7 @@ U32Str* pyl_u32str_concat(VM& vm, U32Str* a, U32Str* b) {  // notneedpin
 }
 
 // 混合拼接（提升）：a/b 恰一侧为 u32str、另一侧为 str → 结果 u32str
-U32Str* pyl_u32str_concat_mix(VM& vm, Value a, Value b) {  // notneedpin
+U32Str* pyl_u32str_concat_mix(VM& vm, Value a, Value b) {
   bool u_left = v_is_u32str(a);
   U32Str* u = (U32Str*)v_ptr(u_left ? a : b);
   Str* s = (Str*)v_ptr(u_left ? b : a);
@@ -130,7 +130,7 @@ U32Str* pyl_u32str_concat_mix(VM& vm, Value a, Value b) {  // notneedpin
   return out;
 }
 
-U32Str* pyl_u32str_repeat(VM& vm, U32Str* u, int64_t n) {  // notneedpin
+U32Str* pyl_u32str_repeat(VM& vm, U32Str* u, int64_t n) {
   if (n < 0) n = 0;
   uint64_t total = (uint64_t)u->len * (uint64_t)n;
   U32Str* out = pyl_u32str_alloc(vm, total);
@@ -142,7 +142,7 @@ U32Str* pyl_u32str_repeat(VM& vm, U32Str* u, int64_t n) {  // notneedpin
 
 // ---------------- 比较 / 子串（全部零分配）----------------
 // 切片：边界由调用方 slice_bounds 钳位，用无符号计数避免大步长 i += st 有符号溢出 UB（High-5）
-U32Str* pyl_u32str_slice(VM& vm, U32Str* u, int64_t lo, int64_t hi, int64_t st) {  // notneedpin
+U32Str* pyl_u32str_slice(VM& vm, U32Str* u, int64_t lo, int64_t hi, int64_t st) {
   uint32_t cnt = 0;
   if (st > 0) {
     if (lo < hi) cnt = (uint32_t)(((uint64_t)(hi - lo) - 1) / (uint64_t)st + 1);
@@ -162,14 +162,14 @@ U32Str* pyl_u32str_slice(VM& vm, U32Str* u, int64_t lo, int64_t hi, int64_t st) 
   return out;
 }
 
-int u32str_cmp(U32Str* a, U32Str* b) {  // notneedpin
+int u32str_cmp(U32Str* a, U32Str* b) {
   uint32_t mn = a->len < b->len ? a->len : b->len;
   for (uint32_t i = 0; i < mn; i++)
     if (a->data[i] != b->data[i]) return a->data[i] < b->data[i] ? -1 : 1;
   return a->len < b->len ? -1 : a->len > b->len ? 1 : 0;
 }
 
-bool u32str_eq_str(U32Str* u, Str* s) {  // notneedpin
+bool u32str_eq_str(U32Str* u, Str* s) {
   if (u->len != pyl_str_cplen(s)) return false;
   const uint8_t* p = (const uint8_t*)s->data;
   uint32_t i = 0;
@@ -182,7 +182,7 @@ bool u32str_eq_str(U32Str* u, Str* s) {  // notneedpin
   return true;
 }
 
-int u32str_cmp_str(U32Str* u, Str* s) {  // notneedpin
+int u32str_cmp_str(U32Str* u, Str* s) {
   const uint8_t* p = (const uint8_t*)s->data;
   uint32_t n = s->len, i = 0;
   for (uint32_t k = 0; k < u->len; k++) {
@@ -195,7 +195,7 @@ int u32str_cmp_str(U32Str* u, Str* s) {  // notneedpin
   return i < n ? -1 : 0;   // u32str 先耗尽
 }
 
-bool u32str_contains(U32Str* hay, const uint32_t* ne, uint32_t nn) {  // notneedpin
+bool u32str_contains(U32Str* hay, const uint32_t* ne, uint32_t nn) {
   if (nn == 0) return true;
   uint32_t hn = hay->len;
   if (nn > hn) return false;
@@ -210,7 +210,7 @@ bool u32str_contains(U32Str* hay, const uint32_t* ne, uint32_t nn) {  // notneed
   return false;
 }
 
-bool u32str_contains_strneedle(VM& vm, U32Str* hay, Str* ne) {  // notneedpin
+bool u32str_contains_strneedle(VM& vm, U32Str* hay, Str* ne) {
   uint32_t nn = pyl_str_cplen(ne);
   if (nn == 0) return true;
   if (nn > hay->len) return false;
@@ -225,7 +225,7 @@ bool u32str_contains_strneedle(VM& vm, U32Str* hay, Str* ne) {  // notneedpin
 }
 
 // 干草堆为 str：码点起点按字节偏移流式推进，每个起点比对针（首码点预筛）
-bool u32str_in_str(Str* hay, U32Str* ne) {  // notneedpin
+bool u32str_in_str(Str* hay, U32Str* ne) {
   if (ne->len == 0) return true;
   const uint8_t* p = (const uint8_t*)hay->data;
   uint32_t n = hay->len, i = 0;

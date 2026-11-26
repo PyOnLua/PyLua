@@ -69,7 +69,7 @@ const CpEnt WIN_CPS[] = {
   {"cp950", 950}, {"cp949", 949}, {"cp932", 932},
 };
 
-static void norm_name(Str* raw, char* buf, uint32_t cap) {  // notneedpin
+static void norm_name(Str* raw, char* buf, uint32_t cap) {
   uint32_t n = raw->len < cap - 1 ? raw->len : cap - 1;
   for (uint32_t i = 0; i < n; i++) {
     char c = raw->data[i];
@@ -80,7 +80,7 @@ static void norm_name(Str* raw, char* buf, uint32_t cap) {  // notneedpin
   buf[n] = 0;
 }
 
-static ErrMode parse_errors(VM& vm, Str* e) {  // notneedpin
+static ErrMode parse_errors(VM& vm, Str* e) {
   if (!e || (e->len == 6 && memcmp(e->data, "strict", 6) == 0)) return ERR_STRICT;
   if (e->len == 6 && memcmp(e->data, "ignore", 6) == 0) return ERR_IGNORE;
   if (e->len == 7 && memcmp(e->data, "replace", 7) == 0) return ERR_REPLACE;
@@ -89,7 +89,7 @@ static ErrMode parse_errors(VM& vm, Str* e) {  // notneedpin
 
 // 归一名 → 查别名表；未知名：Win 再查代码页表，仍无 → false（LookupError）；
 // POSIX 任意未知名透传 iconv（平台全集能力，iconv_open 失败时才报 LookupError）
-static bool enc_lookup(Str* raw, EncSpec* out) {  // notneedpin
+static bool enc_lookup(Str* raw, EncSpec* out) {
   char buf[32];
   norm_name(raw, buf, sizeof buf);
   for (auto& a : ENC_ALIASES)
@@ -107,7 +107,7 @@ static bool enc_lookup(Str* raw, EncSpec* out) {  // notneedpin
 
 // ---- UTF-8 辅助（encode 侧快解码；v0.13 台账③容错加固：avail 边界 + 非法→1 字节 U+FFFD，
 // str 不变量破口（如历史 ACP 字节直灌）下消灭串尾 ≤3B 过读，恒前进不挂死）----
-static uint32_t utf8_get(const uint8_t* p, uint32_t avail, uint32_t* adv) {  // notneedpin
+static uint32_t utf8_get(const uint8_t* p, uint32_t avail, uint32_t* adv) {
   uint8_t b = p[0];
   if (b < 0x80) { *adv = 1; return b; }
   if (b < 0xC0 || b >= 0xF5) { *adv = 1; return 0xFFFD; }  // 孤连续字节 / 越界前导
@@ -124,9 +124,9 @@ static uint32_t utf8_get(const uint8_t* p, uint32_t avail, uint32_t* adv) {  // 
 // 公共包装（pyl.h 声明；ascii() 内建等消费——不动内部 static 面）。
 // 匿名命名空间内定义=内链不导出，故先收口、pyl 作用域定义、再重开
 }  // namespace（匿名）
-uint32_t pyl_utf8_get(const uint8_t* p, uint32_t avail, uint32_t* adv) { return utf8_get(p, avail, adv); }  // notneedpin
+uint32_t pyl_utf8_get(const uint8_t* p, uint32_t avail, uint32_t* adv) { return utf8_get(p, avail, adv); }
 namespace {
-static void utf8_put(StrBuf& sb, VM& vm, uint32_t cp) {  // notneedpin
+static void utf8_put(StrBuf& sb, VM& vm, uint32_t cp) {
   if (cp < 0x80) sb.putc1(vm, (char)cp);
   else if (cp < 0x800) {
     sb.putc1(vm, (char)(0xC0 | (cp >> 6)));
@@ -145,7 +145,7 @@ static void utf8_put(StrBuf& sb, VM& vm, uint32_t cp) {  // notneedpin
 
 // 严格 UTF-8 校验解码（decode 侧——输入 bytes 不可信）
 // 返回：1=得码点 *adv=字节数；0=非法序列（*adv=该序列应跳过的字节数）
-static int utf8_next(const uint8_t* p, uint32_t avail, uint32_t* cp, uint32_t* adv) {  // notneedpin
+static int utf8_next(const uint8_t* p, uint32_t avail, uint32_t* cp, uint32_t* adv) {
   uint8_t b = p[0];
   uint32_t need;
   if (b < 0x80) { *cp = b; *adv = 1; return 1; }
@@ -176,7 +176,7 @@ struct MbTable {
                   (uint32_t)(sizeof(CT_##tag##_REV_UNI) / sizeof(uint16_t))}
 const MbTable MB_GBK = MBT(GBK), MB_BIG5 = MBT(BIG5), MB_SJIS = MBT(SJIS), MB_GB2 = MBT(GB2);
 
-static const MbTable* tbl_of(EncKind k) {  // notneedpin
+static const MbTable* tbl_of(EncKind k) {
   if (k == ENC_GBK) return &MB_GBK;
   if (k == ENC_BIG5) return &MB_BIG5;
   if (k == ENC_SJIS) return &MB_SJIS;
@@ -186,7 +186,7 @@ static const MbTable* tbl_of(EncKind k) {  // notneedpin
 
 // 表正向：p[0..n) → 码点（GB18030 双字节；四字节另走 gbq_dec）
 // 返回 1=命中（*used=消耗字节数）；0=无效序列（*used=1）
-static int tbl_dec2(const MbTable& t, const uint8_t* p, uint32_t n, uint32_t* uni, uint32_t* used) {  // notneedpin
+static int tbl_dec2(const MbTable& t, const uint8_t* p, uint32_t n, uint32_t* uni, uint32_t* used) {
   uint8_t b1 = p[0];
   if (b1 < 0x80) { *uni = b1; *used = 1; return 1; }             // ASCII 直通
   if (b1 >= 0x80 && t.fwd1[b1 - 0x80]) { *uni = t.fwd1[b1 - 0x80]; *used = 1; return 1; }
@@ -202,7 +202,7 @@ static int tbl_dec2(const MbTable& t, const uint8_t* p, uint32_t n, uint32_t* un
 
 // 表反向：码点 → 编码字节（二分 rev 表；*len=1 单字节（ASCII/单字节区如 SJIS 半角
 // 假名，code<0x100）/ 2 双字节；找不到 false）
-static bool tbl_enc2(const MbTable& t, uint32_t uni, uint8_t out[2], int* len) {  // notneedpin
+static bool tbl_enc2(const MbTable& t, uint32_t uni, uint8_t out[2], int* len) {
   if (uni < 0x80) { out[0] = (uint8_t)uni; *len = 1; return true; }  // ASCII 直通
   if (uni > 0xFFFF) return false;
   // 半开区间二分（2026-11-25，审核报告"致命 11"）：原先是 lo <= hi 闭区间 + hi = mid - 1——目标
@@ -225,12 +225,12 @@ static bool tbl_enc2(const MbTable& t, uint32_t uni, uint8_t out[2], int* len) {
 // GB18030 四字节混合进制：b/d 为 0x30-0x39 十进制位、a/c 为 0x81-0xFE 的 126 进制位，
 // 序号权重 d/c/b/a = 1/10/1260/12600。线性段内 uni ↔ seq 严格线性；seq ↔ b4 经
 // seq_b4 反解——**整数加减不成立**（曾错用 b4_lo+delta，增补平面全错）。
-static uint32_t b4_seq(uint32_t b4) {  // notneedpin
+static uint32_t b4_seq(uint32_t b4) {
   uint32_t a = (b4 >> 24) & 0xFF, b = (b4 >> 16) & 0xFF,
            c = (b4 >> 8) & 0xFF, d = b4 & 0xFF;
   return (d - 0x30) + 10 * (c - 0x81) + 1260 * (b - 0x30) + 12600 * (a - 0x81);
 }
-static uint32_t seq_b4(uint32_t seq) {  // notneedpin
+static uint32_t seq_b4(uint32_t seq) {
   uint32_t d4 = seq % 10;
   seq /= 10;
   uint32_t d3 = seq % 126;
@@ -240,7 +240,7 @@ static uint32_t seq_b4(uint32_t seq) {  // notneedpin
 }
 
 // GB18030 四字节：b4 整数（大端拼接）→ 码点（先线性段[ct_lin.b4_lo 存 seq]，后不规则）
-static bool gbq_dec(uint32_t b4, uint32_t* uni) {  // notneedpin
+static bool gbq_dec(uint32_t b4, uint32_t* uni) {
   uint32_t sq = b4_seq(b4);
   for (size_t i = 0; i < sizeof(CT_GBQ_LIN) / sizeof(ct_lin); i++) {
     const ct_lin& r = CT_GBQ_LIN[i];
@@ -259,7 +259,7 @@ static bool gbq_dec(uint32_t b4, uint32_t* uni) {  // notneedpin
   return false;
 }
 // GB18030 四字节：码点 → b4 整数
-static bool gbq_enc(uint32_t uni, uint32_t* b4) {  // notneedpin
+static bool gbq_enc(uint32_t uni, uint32_t* b4) {
   for (size_t i = 0; i < sizeof(CT_GBQ_LIN) / sizeof(ct_lin); i++) {
     const ct_lin& r = CT_GBQ_LIN[i];
     if (uni >= r.uni_lo && uni <= r.uni_hi) { *b4 = seq_b4(r.b4_lo + (uni - r.uni_lo)); return true; }
@@ -275,7 +275,7 @@ static bool gbq_enc(uint32_t uni, uint32_t* b4) {  // notneedpin
 }
 
 // GB18030 完整表解码（含四字节判定）
-static int gb_dec_full(const uint8_t* p, uint32_t n, uint32_t* uni, uint32_t* used) {  // notneedpin
+static int gb_dec_full(const uint8_t* p, uint32_t n, uint32_t* uni, uint32_t* used) {
   if (p[0] < 0x80) { *uni = p[0]; *used = 1; return 1; }
   if (n >= 4 && p[0] >= 0x81 && p[0] <= 0xFE && p[1] >= 0x30 && p[1] <= 0x39 &&
       p[2] >= 0x81 && p[2] <= 0xFE && p[3] >= 0x30 && p[3] <= 0x39) {
@@ -288,14 +288,14 @@ static int gb_dec_full(const uint8_t* p, uint32_t n, uint32_t* uni, uint32_t* us
   return tbl_dec2(MB_GB2, p, n, uni, used);
 }
 
-[[noreturn]] static void codec_err(VM& vm, ExcKind k, Str* enc, const char* what,  // notneedpin
+[[noreturn]] static void codec_err(VM& vm, ExcKind k, Str* enc, const char* what,
                                    uint32_t pos) {
   pyl_error(vm, k, "'%.*s' codec can't %s (position %u)",
             (int)enc->len, enc->data, what, pos);
 }
 
 // ---- 表族兜底编解码（errors 三态）----
-static Bytes* tbl_encode(VM& vm, Str* s, EncKind k, Str* encName, ErrMode em) {  // notneedpin
+static Bytes* tbl_encode(VM& vm, Str* s, EncKind k, Str* encName, ErrMode em) {
   const MbTable* t = tbl_of(k);
   StrBuf sb;
   sb.init();
@@ -331,7 +331,7 @@ static Bytes* tbl_encode(VM& vm, Str* s, EncKind k, Str* encName, ErrMode em) { 
   return r;
 }
 
-static Str* tbl_decode(VM& vm, const uint8_t* p, uint32_t n, EncKind k, Str* encName, ErrMode em) {  // notneedpin
+static Str* tbl_decode(VM& vm, const uint8_t* p, uint32_t n, EncKind k, Str* encName, ErrMode em) {
   const MbTable* t = tbl_of(k);
   StrBuf sb;
   sb.init();
@@ -361,13 +361,13 @@ static Str* tbl_decode(VM& vm, const uint8_t* p, uint32_t n, EncKind k, Str* enc
 //——原先一律传，iso-2022-jp 因此恒失败（2026-11-26，审核报告高危 15；各页态度为实测）。它们带
 // 状态（ISO-2022 的转义序列），必须按连续段整段转换——逐字符转换每个字都带一套转义序列，与
 // CPython 的输出不同；不可映射的字符被静默换成默认字符、无从得知，只能靠回译比对判定
-static bool cp_no_default_char(uint32_t cp) {  // notneedpin
+static bool cp_no_default_char(uint32_t cp) {
   return (cp >= 50220 && cp <= 50229) || cp == 51932 || cp == 51936 || cp == 54936 ||
          cp == 50273 || (cp >= 57002 && cp <= 57011);
 }
 
 // [src, src + n) 整段编码 → malloc 缓冲。返回 0 成功 / -1 转换失败 / -2 内存不足
-static int win_encode_run(uint32_t cp, const wchar_t* src, int n, char** out, int* out_len) {  // notneedpin
+static int win_encode_run(uint32_t cp, const wchar_t* src, int n, char** out, int* out_len) {
   *out = nullptr;
   *out_len = 0;
   if (n <= 0) {
@@ -393,7 +393,7 @@ static int win_encode_run(uint32_t cp, const wchar_t* src, int n, char** out, in
 
 // 回译比对：[b, b + n) 解回 UTF-16 后与 [src, src + wn) 逐单元相同 ⇔ 无替换地可映射。
 // 解码不带 MB_ERR_INVALID_CHARS——ISO-2022 族不支持该标志（连合法序列都解不回）
-static bool win_roundtrip_eq(uint32_t cp, const char* b, int n, const wchar_t* src, int wn) {  // notneedpin
+static bool win_roundtrip_eq(uint32_t cp, const char* b, int n, const wchar_t* src, int wn) {
   int bn = MultiByteToWideChar((UINT)cp, 0, b, n, nullptr, 0);
   if (bn != wn) return false;
   wchar_t stackbuf[64];
@@ -408,7 +408,7 @@ static bool win_roundtrip_eq(uint32_t cp, const char* b, int n, const wchar_t* s
 }
 
 // [b, b + n) 整段解码 → malloc 的 UTF-16 缓冲。返回 0 成功 / -1 解码失败 / -2 内存不足
-static int win_decode_run(uint32_t cp, const char* b, int n, wchar_t** out, int* out_n) {  // notneedpin
+static int win_decode_run(uint32_t cp, const char* b, int n, wchar_t** out, int* out_n) {
   *out = nullptr;
   *out_n = 0;
   if (n <= 0) {
@@ -441,7 +441,6 @@ static const char kIsoClose[3] = {0x1b, '(', 'B'};  // G0 ← ASCII
 // 片段 [c, c + cn) 解码后回译。有效 ⇔ ① 回译 == 片段；②（日文族）回译 == 片段 + 闭合转义
 //（段未闭合——Windows 解得对，只是回译会补上闭合）；③（韩 / 中族，片段带前缀时）回译 == 去掉
 // 前缀的正文（前缀只是字符集指示、正文是 ASCII）。且文本不含控制字符。返回 1 / 0 / -2（内存不足）
-// notneedpin
 static int win_stateful_try(uint32_t cp, bool jp, const char* c, uint32_t cn, uint32_t prefix_n,
                             wchar_t** out, int* out_n) {
   *out = nullptr;
@@ -488,7 +487,7 @@ static int win_stateful_try(uint32_t cp, bool jp, const char* c, uint32_t cn, ui
   return 1;
 }
 
-static Bytes* win_encode(VM& vm, Str* s, uint32_t cp, Str* encName, ErrMode em) {  // notneedpin
+static Bytes* win_encode(VM& vm, Str* s, uint32_t cp, Str* encName, ErrMode em) {
   // UTF-8 → UTF-16：用自家 utf8_get 逐码点生成、字节偏移随之同步（2026-11-26，审核报告高危 15：
   // 原先用 MultiByteToWideChar 产 UTF-16、再用 utf8_get 同步偏移——两套解码器对非法 UTF-8 的
   // 切分不同，bpos 越过 s->len 后 s->len - bpos 下溢成巨值，越界读 1~4 字节）。每个 UTF-8
@@ -642,7 +641,6 @@ static Bytes* win_encode(VM& vm, Str* s, uint32_t cp, Str* encName, ErrMode em) 
 }
 
 // 带状态代码页的解码（设计见上）。严格模式的 position = 出错字节的偏移
-// notneedpin
 static Str* win_stateful_decode(VM& vm, const uint8_t* p, uint32_t n, uint32_t cp, Str* encName,
                                 ErrMode em) {
   const bool jp = cp >= 50220 && cp <= 50222;  // 日文族：G0 切换；韩 / 中族：G1 + SO / SI
@@ -806,7 +804,7 @@ static Str* win_stateful_decode(VM& vm, const uint8_t* p, uint32_t n, uint32_t c
   return r;
 }
 
-static Str* win_decode(VM& vm, const uint8_t* p, uint32_t n, uint32_t cp, Str* encName, ErrMode em) {  // notneedpin
+static Str* win_decode(VM& vm, const uint8_t* p, uint32_t n, uint32_t cp, Str* encName, ErrMode em) {
   if (cp_no_default_char(cp))  // 带状态代码页：整段解码 + 回译比对（逐字节切分对转义序列不成立）
     return win_stateful_decode(vm, p, n, cp, encName, em);
   // 逐序列：MB2WC + MB_ERR_INVALID_CHARS（单/双字节序列探测——IsDBCSLeadByteEx 判 lead）
@@ -852,7 +850,7 @@ static Str* win_decode(VM& vm, const uint8_t* p, uint32_t n, uint32_t cp, Str* e
 #else
 // POSIX：iconv 不认的 CPython 别名补试一次（2026-11-26，Linux 冒烟发现）：'iso2022_jp' 归一后是
 // "iso2022-jp"，glibc 的 iconv 只认 "ISO-2022-JP" / "ISO2022JP"——在 iso 后面补一个连字符再试
-static const char* posix_iconv_alias(Str* enc, char* buf, uint32_t cap) {  // notneedpin
+static const char* posix_iconv_alias(Str* enc, char* buf, uint32_t cap) {
   norm_name(enc, buf, cap);
   if (strncmp(buf, "iso2022", 7) == 0) {
     size_t n = strlen(buf);
@@ -864,7 +862,7 @@ static const char* posix_iconv_alias(Str* enc, char* buf, uint32_t cap) {  // no
   return buf;
 }
 // ---- POSIX 路径：iconv（返回 nullptr = 转换器不可用 → 上层走表/报 LookupError）----
-static Bytes* iconv_encode(VM& vm, Str* s, const char* enc, Str* encName, ErrMode em) {  // notneedpin
+static Bytes* iconv_encode(VM& vm, Str* s, const char* enc, Str* encName, ErrMode em) {
   iconv_t cd = iconv_open(enc, "UTF-8");
   if (cd == (iconv_t)-1) {
     char alt[32];
@@ -923,7 +921,7 @@ static Bytes* iconv_encode(VM& vm, Str* s, const char* enc, Str* encName, ErrMod
   return b;
 }
 
-static Str* iconv_decode(VM& vm, const uint8_t* p, uint32_t n, const char* enc,  // notneedpin
+static Str* iconv_decode(VM& vm, const uint8_t* p, uint32_t n, const char* enc,
                          Str* encName, ErrMode em) {
   iconv_t cd = iconv_open("UTF-8", enc);
   if (cd == (iconv_t)-1) {
@@ -970,16 +968,16 @@ static Str* iconv_decode(VM& vm, const uint8_t* p, uint32_t n, const char* enc, 
 #endif
 
 // ---- 手写族：变形 UTF 与单字节集 ----
-static void put16(StrBuf& sb, VM& vm, uint32_t v, bool be) {  // notneedpin
+static void put16(StrBuf& sb, VM& vm, uint32_t v, bool be) {
   if (be) { sb.putc1(vm, (char)(v >> 8)); sb.putc1(vm, (char)v); }
   else { sb.putc1(vm, (char)v); sb.putc1(vm, (char)(v >> 8)); }
 }
-static void put32(StrBuf& sb, VM& vm, uint32_t v, bool be) {  // notneedpin
+static void put32(StrBuf& sb, VM& vm, uint32_t v, bool be) {
   if (be) { sb.putc1(vm, (char)(v >> 24)); sb.putc1(vm, (char)(v >> 16)); sb.putc1(vm, (char)(v >> 8)); sb.putc1(vm, (char)v); }
   else { sb.putc1(vm, (char)v); sb.putc1(vm, (char)(v >> 8)); sb.putc1(vm, (char)(v >> 16)); sb.putc1(vm, (char)(v >> 24)); }
 }
 
-static Bytes* enc_utf16(VM& vm, Str* s, bool be, bool bom) {  // notneedpin
+static Bytes* enc_utf16(VM& vm, Str* s, bool be, bool bom) {
   StrBuf sb;
   sb.init();
   if (bom) put16(sb, vm, 0xFEFF, be);
@@ -999,7 +997,7 @@ static Bytes* enc_utf16(VM& vm, Str* s, bool be, bool bom) {  // notneedpin
   return r;
 }
 
-static Bytes* enc_utf32(VM& vm, Str* s, bool be, bool bom) {  // notneedpin
+static Bytes* enc_utf32(VM& vm, Str* s, bool be, bool bom) {
   StrBuf sb;
   sb.init();
   if (bom) put32(sb, vm, 0xFEFF, be);
@@ -1015,7 +1013,7 @@ static Bytes* enc_utf32(VM& vm, Str* s, bool be, bool bom) {  // notneedpin
 }
 
 // utf-16 解码：BOM 仅无后缀名时剥离（'-le'/'-be' 后缀遇 BOM 作 ZWNBSP，同 CPython）
-static Str* dec_utf16(VM& vm, const uint8_t* p, uint32_t n, bool be, bool allowBom,  // notneedpin
+static Str* dec_utf16(VM& vm, const uint8_t* p, uint32_t n, bool be, bool allowBom,
                       Str* encName, ErrMode em) {
   StrBuf sb;
   sb.init();
@@ -1058,7 +1056,7 @@ static Str* dec_utf16(VM& vm, const uint8_t* p, uint32_t n, bool be, bool allowB
   return r;
 }
 
-static Str* dec_utf32(VM& vm, const uint8_t* p, uint32_t n, bool be, bool allowBom,  // notneedpin
+static Str* dec_utf32(VM& vm, const uint8_t* p, uint32_t n, bool be, bool allowBom,
                       Str* encName, ErrMode em) {
   StrBuf sb;
   sb.init();
@@ -1088,7 +1086,7 @@ static Str* dec_utf32(VM& vm, const uint8_t* p, uint32_t n, bool be, bool allowB
   return r;
 }
 
-static Bytes* enc_ascii_latin(VM& vm, Str* s, bool latin, Str* encName, ErrMode em) {  // notneedpin
+static Bytes* enc_ascii_latin(VM& vm, Str* s, bool latin, Str* encName, ErrMode em) {
   StrBuf sb;
   sb.init();
   uint32_t i = 0;
@@ -1106,7 +1104,7 @@ static Bytes* enc_ascii_latin(VM& vm, Str* s, bool latin, Str* encName, ErrMode 
   return r;
 }
 
-static Str* dec_utf8_strict(VM& vm, const uint8_t* p, uint32_t n, Str* encName, ErrMode em) {  // notneedpin
+static Str* dec_utf8_strict(VM& vm, const uint8_t* p, uint32_t n, Str* encName, ErrMode em) {
   StrBuf sb;
   sb.init();
   uint32_t i = 0;
@@ -1129,7 +1127,7 @@ static Str* dec_utf8_strict(VM& vm, const uint8_t* p, uint32_t n, Str* encName, 
 }  // namespace
 
 // ---- 公开入口 ----
-Bytes* pyl_codec_encode(VM& vm, Str* s, Str* enc, Str* errors) {  // notneedpin
+Bytes* pyl_codec_encode(VM& vm, Str* s, Str* enc, Str* errors) {
   ErrMode em = parse_errors(vm, errors);
   EncSpec es;
   if (!enc_lookup(enc, &es))
@@ -1170,7 +1168,7 @@ Bytes* pyl_codec_encode(VM& vm, Str* s, Str* enc, Str* errors) {  // notneedpin
   pyl_error(vm, EXC_VALUE, "unreachable encoding kind");
 }
 
-Str* pyl_codec_decode(VM& vm, const uint8_t* p, uint32_t n, Str* enc, Str* errors) {  // notneedpin
+Str* pyl_codec_decode(VM& vm, const uint8_t* p, uint32_t n, Str* enc, Str* errors) {
   ErrMode em = parse_errors(vm, errors);
   EncSpec es;
   if (!enc_lookup(enc, &es))
@@ -1223,7 +1221,7 @@ Str* pyl_codec_decode(VM& vm, const uint8_t* p, uint32_t n, Str* enc, Str* error
 }
 
 // ---- 内置表探针（恒走表，绕过平台 API——单测/诊断锁兜底路径）----
-bool pyl_codec_tbl_dec(Str* enc, const uint8_t* p, uint32_t* uni) {  // notneedpin
+bool pyl_codec_tbl_dec(Str* enc, const uint8_t* p, uint32_t* uni) {
   char buf[32];
   norm_name(enc, buf, sizeof buf);
   EncKind k;
@@ -1237,7 +1235,7 @@ bool pyl_codec_tbl_dec(Str* enc, const uint8_t* p, uint32_t* uni) {  // notneedp
                             : tbl_dec2(*tbl_of(k), p, 2, uni, &used) == 1;
 }
 
-bool pyl_codec_tbl_enc(Str* enc, uint32_t uni, uint8_t out[4], int* out_len) {  // notneedpin
+bool pyl_codec_tbl_enc(Str* enc, uint32_t uni, uint8_t out[4], int* out_len) {
   char buf[32];
   norm_name(enc, buf, sizeof buf);
   if (strcmp(buf, "gb18030") == 0) {
@@ -1269,7 +1267,7 @@ bool pyl_codec_tbl_enc(Str* enc, uint32_t uni, uint8_t out[4], int* out_len) {  
 //   POSIX：按 preferred 编码字节级转码（UTF-8/ascii locale 直通零拷贝，否则 iconv 尽力）
 // 纯 C 缓冲签名（无 VM/GC 依赖）：结果 malloc、调用方 free
 
-const char* pyl_preferred_encoding() {  // notneedpin
+const char* pyl_preferred_encoding() {
   // 进程级缓存（2026-11-24 裁定）：magic static 线程安全幂等，系统值进程内不变
 #ifdef _WIN32
   static const std::string name = [] {
@@ -1287,7 +1285,7 @@ const char* pyl_preferred_encoding() {  // notneedpin
 }
 
 #ifdef _WIN32
-wchar_t* pyl_u8_to_wide(const char* s, uint32_t n) {  // notneedpin
+wchar_t* pyl_u8_to_wide(const char* s, uint32_t n) {
   int wn = MultiByteToWideChar(CP_UTF8, 0, s, (int)n, nullptr, 0);
   if (wn < 0 || (wn == 0 && n > 0)) return nullptr;
   wchar_t* w = (wchar_t*)malloc(sizeof(wchar_t) * ((size_t)wn + 1));
@@ -1296,7 +1294,7 @@ wchar_t* pyl_u8_to_wide(const char* s, uint32_t n) {  // notneedpin
   w[wn] = 0;
   return w;
 }
-char* pyl_wide_to_u8(const wchar_t* w, uint32_t wn) {  // notneedpin
+char* pyl_wide_to_u8(const wchar_t* w, uint32_t wn) {
   int un = WideCharToMultiByte(CP_UTF8, 0, w, (int)wn, nullptr, 0, nullptr, nullptr);
   if (un < 0 || (un == 0 && wn > 0)) return nullptr;
   char* u = (char*)malloc((size_t)un + 1);
@@ -1305,7 +1303,7 @@ char* pyl_wide_to_u8(const wchar_t* w, uint32_t wn) {  // notneedpin
   u[un] = 0;
   return u;
 }
-char* pyl_acp_to_u8(const char* s) {  // notneedpin
+char* pyl_acp_to_u8(const char* s) {
   // ACP（如 cp936）→ UTF-8（NUL 结尾）：CLI -c 实参转换同型收编；失败 nullptr 调用方回退原文
   int wn = MultiByteToWideChar(CP_ACP, 0, s, -1, nullptr, 0);
   if (wn <= 0) return nullptr;
@@ -1317,13 +1315,13 @@ char* pyl_acp_to_u8(const char* s) {  // notneedpin
   return u;
 }
 #else
-static bool pref_utf8_like() {  // notneedpin
+static bool pref_utf8_like() {
   const char* n = pyl_preferred_encoding();
   return strcmp(n, "UTF-8") == 0 || strcmp(n, "utf8") == 0 || strcmp(n, "utf-8") == 0 ||
          strcmp(n, "ANSI_X3.4-1968") == 0 || strcmp(n, "US-ASCII") == 0;
 }
 // iconv 尽力转换：EILSEQ 替换 rep、EINVAL 截断保留已转部分（边界层永不抛错挂死）
-static char* bconv(const char* s, size_t n, const char* from, const char* to, const char* rep) {  // notneedpin
+static char* bconv(const char* s, size_t n, const char* from, const char* to, const char* rep) {
   iconv_t cd = iconv_open(to, from);
   if (cd == (iconv_t)-1) return nullptr;
   std::string out;
@@ -1347,11 +1345,11 @@ static char* bconv(const char* s, size_t n, const char* from, const char* to, co
   res[out.size()] = 0;
   return res;
 }
-bool pyl_boundary_is_utf8() { return pref_utf8_like(); }  // notneedpin
-char* pyl_boundary_to_u8(const char* s, size_t n) {  // notneedpin
+bool pyl_boundary_is_utf8() { return pref_utf8_like(); }
+char* pyl_boundary_to_u8(const char* s, size_t n) {
   return bconv(s, n, pyl_preferred_encoding(), "UTF-8", "\xEF\xBF\xBD");
 }
-char* pyl_boundary_from_u8(const char* s, size_t n) {  // notneedpin
+char* pyl_boundary_from_u8(const char* s, size_t n) {
   return bconv(s, n, "UTF-8", pyl_preferred_encoding(), "?");
 }
 #endif

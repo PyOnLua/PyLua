@@ -39,7 +39,7 @@ namespace pyl {
 #endif
 #else
 // 默认构建（无内嵌）：恒 miss → 文件装载
-static int pyl_embedded_std(const char*, const char**, uint32_t*,  // notneedpin
+static int pyl_embedded_std(const char*, const char**, uint32_t*,
                             const unsigned char**, uint32_t*) {
   return 0;
 }
@@ -47,7 +47,7 @@ static int pyl_embedded_std(const char*, const char**, uint32_t*,  // notneedpin
 
 // ---- sys.path → 查找根（import.cpp 同源语义的轻量副本：bootstrap 期与
 // pyl_load_stdlib 后期调用共用——读活表，PYLUAPATH 拆分项/宿主注入即时生效）----
-static bool stdlib_is_plz(const std::string& r) {  // notneedpin
+static bool stdlib_is_plz(const std::string& r) {
   if (r.size() < 4) return false;
   const char* e = r.c_str() + r.size() - 4;
   if (e[0] != '.' || (e[1] | 32) != 'p' || (e[2] | 32) != 'l' || (e[3] | 32) != 'z')
@@ -56,7 +56,7 @@ static bool stdlib_is_plz(const std::string& r) {  // notneedpin
   return fs::is_regular_file(r, ec);  // ec 重载：抛异常重载在 -fno-exceptions 下 std::terminate（审核报告高危 29）
 }
 
-static void stdlib_roots(VM& vm, std::vector<std::string>& roots) {  // notneedpin
+static void stdlib_roots(VM& vm, std::vector<std::string>& roots) {
   Value sv;
   if (dict_get_str(vm, vm.modules, pyl_str_c(vm, "sys"), &sv) &&
       v_is_ptr(sv) && v_ptr(sv)->tt == T_MODULE) {

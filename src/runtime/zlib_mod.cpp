@@ -43,7 +43,7 @@ constexpr uint64_t Z_OUT_MAX = 256ull * 1024 * 1024;  // 单次解压输出上�
   pyl_error(vm, EXC_VALUE, "zlib: %s", msg);
 }
 
-static void z_arg_bytes(VM& vm, Value v, const uint8_t** d, uint32_t* n, const char* who) {  // notneedpin
+static void z_arg_bytes(VM& vm, Value v, const uint8_t** d, uint32_t* n, const char* who) {
   if (!v_is_byteslike(v))
     pyl_error(vm, EXC_TYPE, "%s expects bytes-like data", who);
   *d = v_bl_data(v);
@@ -51,7 +51,7 @@ static void z_arg_bytes(VM& vm, Value v, const uint8_t** d, uint32_t* n, const c
 }
 
 // kw 覆盖（位置参缺省时查同名 kw；js_dumps 惯用法）
-static void z_opt_int(VM& vm, Dict* kw, int64_t* out, int nargs, int pos_slot,  // notneedpin
+static void z_opt_int(VM& vm, Dict* kw, int64_t* out, int nargs, int pos_slot,
                       uint32_t args_base, const char* name, int64_t dflt) {
   *out = dflt;
   if (nargs > pos_slot) {
@@ -289,7 +289,7 @@ static Value zn_decompress(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 }
 
 // crc32(data, value=0) / adler32(data, value=1)——数值与 CPython 恒等
-static Value zn_crc32(VM& vm, uint32_t args_base, int nargs, Dict* kw) {  // notneedpin
+static Value zn_crc32(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "zlib.crc32(data, value=0)");
   const uint8_t* d = nullptr;  // R12：规范 §8 创建即 nullptr
   uint32_t dn;
@@ -299,7 +299,7 @@ static Value zn_crc32(VM& vm, uint32_t args_base, int nargs, Dict* kw) {  // not
   return pyl_int(vm, (int64_t)(uint32_t)mz_crc32((mz_ulong)(uint32_t)v, d, dn));
 }
 
-static Value zn_adler32(VM& vm, uint32_t args_base, int nargs, Dict* kw) {  // notneedpin
+static Value zn_adler32(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "zlib.adler32(data, value=1)");
   const uint8_t* d = nullptr;  // R12：规范 §8 创建即 nullptr
   uint32_t dn;
@@ -309,7 +309,7 @@ static Value zn_adler32(VM& vm, uint32_t args_base, int nargs, Dict* kw) {  // n
   return pyl_int(vm, (int64_t)(uint32_t)mz_adler32((mz_ulong)(uint32_t)v, d, dn));
 }
 
-static void z_mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {  // notneedpin
+static void z_mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {
   // B 级（2026-11-23 NTH 收口轮）：构造窗挂根（reg_native 同型）
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
   n->name = nullptr;  // 先清（2026-11-23）：gc_alloc 不清零，半建对象被回收扫到时不读垃圾字段
