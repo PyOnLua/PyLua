@@ -1,0 +1,42 @@
+20976898 20975874 4199682 272635138 138417410
+4199682 37770530 541087042 71324962
+4216066 4216066 4386
+21762 20770 21762
+21762 21762
+5378 2155896066
+4354 1073763586 1073763586
+1073763586 1073763586 1073763586
+20866 20866 20866
+22914 153858 22914
+23810 21762
+21376 21376
+22272 22272
+20802
+22044 22400 22400
+22044 22044
+22044
+1073763848
+4354
+NoneType call -> None
+subclass bool -> TypeError: type 'bool' is not an acceptable base type
+subclass range -> TypeError: type 'range' is not an acceptable base type
+subclass memoryview -> TypeError: type 'memoryview' is not an acceptable base type
+subclass type({}.keys()) -> TypeError: type 'dict_keys' is not an acceptable base type
+subclass re.Pattern -> TypeError: type 're.Pattern' is not an acceptable base type
+subclass re.Match -> TypeError: type 're.Match' is not an acceptable base type
+subclass mappingproxy -> TypeError: type 'mappingproxy' is not an acceptable base type
+subclass generator -> TypeError: type 'generator' is not an acceptable base type
+subclass ellipsis -> TypeError: type 'ellipsis' is not an acceptable base type
+set int.foo -> TypeError: cannot set 'foo' attribute of immutable type 'int'
+del int.to_bytes -> TypeError: cannot set 'to_bytes' attribute of immutable type 'int'
+set object.x -> TypeError: cannot set 'x' attribute of immutable type 'object'
+set ValueError.x -> TypeError: cannot set 'x' attribute of immutable type 'ValueError'
+del ValueError.x -> TypeError: cannot set 'x' attribute of immutable type 'ValueError'
+set str via type -> TypeError: cannot set 'x' attribute of immutable type 'str'
+set script class -> 1
+set name int -> TypeError: cannot set '__name__' attribute of immutable type 'int'
+mv+list -> TypeError: type 'memoryview' is not an acceptable base type
+list+mv -> TypeError: type 'memoryview' is not an acceptable base type
+dict+str -> TypeError: multiple bases have instance lay-out conflict
+dict+frozenset -> TypeError: multiple bases have instance lay-out conflict
+22044

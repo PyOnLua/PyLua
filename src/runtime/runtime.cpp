@@ -82,6 +82,7 @@ static Type* new_prim_type(VM& vm, const char* name, PrimKind kind) {
   t->dict = pyl_new_dict(vm);
   t->prim_kind = (uint8_t)kind;
   t->tp_flags = 0;
+  t->vm_flags = 0;
   t->payload_kind = 0xFF;
   t->mro = (Type**)((char*)t + sizeof(Type));
   t->mro[0] = t;
@@ -104,6 +105,7 @@ static Type* new_prim_type_with_base(VM& vm, const char* name, PrimKind kind, Ty
   t->dict = pyl_new_dict(vm);
   t->prim_kind = (uint8_t)kind;
   t->tp_flags = 0;
+  t->vm_flags = 0;
   t->payload_kind = 0xFF;
   t->mro = (Type**)((char*)t + sizeof(Type));
   t->mro[0] = t;
@@ -1607,18 +1609,39 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       bool is_cls = v_is_ptr(bi) && v_ptr(bi)->tt == T_TYPE;
       if (is_cls) {
         Type* b = (Type*)v_ptr(bi);
-        // 布局冲突先判（CPython 同序）：类基类带来的内建布局出现两种 → "multiple bases have
-        // instance lay-out conflict"——先于"该内建类型不可继承"的报错
+        // ① BASETYPE 位未置的基类（内建：bool/range/slice/memoryview/re.Pattern/Match/
+        //    mappingproxy/dict 视图/generator/NoneType；脚本类：ellipsis——prelude 特例 4354）
+        //    → CPython 同文案；先于布局冲突（CPython type_new 同序：实测两种基类序均先报本错）。
+        //    正常脚本类（22044/1073763848）恒带 BASETYPE 位，不受影响
+        if (b != vm.prim_types[PK_TYPE] && b != vm.object_type && !(b->tp_flags & TFC_BASETYPE)) {
+          // 全名（带所属模块）：CPython tp_name 含点（re.Pattern）；引擎 OWNED 表的 __module__
+          // 同源合成。无模块或缺名回退裸名
+          Str* mod = nullptr;
+          Value mv2;
+          if (b->dict && dict_get_str(vm, b->dict, pyl_str_c(vm, "__module__"), &mv2) &&
+              v_is_ptr(mv2) && v_ptr(mv2)->tt == T_STR &&
+              !str_eq((Str*)v_ptr(mv2), pyl_str_c(vm, "builtins")))
+            mod = (Str*)v_ptr(mv2);  // builtins 模块的类型 CPython tp_name 无点 → 报裸名
+          if (mod)
+            pyl_error(vm, EXC_TYPE, "type '%.*s.%s' is not an acceptable base type",
+                      (int)mod->len, mod->data, b->name ? b->name->data : "?");
+          pyl_error(vm, EXC_TYPE, "type '%s' is not an acceptable base type",
+                    b->name ? b->name->data : "?");
+        }
+        // ② 布局冲突：类基类带来的内建布局出现两种 → "multiple bases have instance lay-out
+        // conflict"（(dict,str) 双 acceptable 基类即报本错——CPython 同）
         uint8_t lay = (b == vm.prim_types[PK_TYPE] || b == vm.object_type) ? 0xFF : type_layout_base(vm, b);
         if (lay != 0xFF) {
           if (layout != 0xFF && layout != lay)
             pyl_error(vm, EXC_TYPE, "multiple bases have instance lay-out conflict");
           layout = lay;
         }
-        // 类基类：type（元类）、脚本类，以及可继承的内建类型（dict / list / tuple / set——typing 轮
-        // 阶段 4：实例携带该种内建值作载荷）；其余内建类型暂不可继承
+        // ③ BASETYPE 已置、布局无冲突，但本引擎载荷层尚不支持的继承（int/str/bytes/float/
+        // bytearray/frozenset/super/property/Decimal/csv.Dialect 等——CPython 允许、引擎暂缓）
+        // → 引擎限制文案（记档偏差）
         if (b->prim_kind != 0xFF && b != vm.prim_types[PK_TYPE] && type_payload_base(vm, b) == 0xFF)
-          pyl_error(vm, EXC_TYPE, "cannot inherit from builtin type '%s'", b->name ? b->name->data : "?");
+          pyl_error(vm, EXC_TYPE, "cannot inherit from builtin type '%s'",
+                    b->name ? b->name->data : "?");
       } else if (orig_bases) {
         pyl_error(vm, EXC_TYPE, "type() doesn't support MRO entry resolution; use types.new_class()");
       }
@@ -1779,7 +1802,8 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   t->qualname = nullptr;             // 下方确定后再写
   t->bases = nullptr;                // 先空后填（计数最后写——半建窗内 trav 判空化）
   t->nbases = 0;
-  t->tp_flags = 0;
+  t->tp_flags = 22044;   // CPython 脚本类 __flags__：INLINE_VALUES|MANAGED_WEAKREF|MANAGED_DICT|HEAPTYPE|BASETYPE|READY|HAVE_GC
+  t->vm_flags = 0;
   t->payload_kind = pk;  // 0xFF = 无内建载荷
   t->mro = (Type**)((char*)t + sizeof(Type));
   t->mro[0] = t;
@@ -1794,6 +1818,16 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   for (uint32_t i = 0; i < bases->len; i++) t->bases[i] = (Type*)v_ptr(bases->items[i]);
   if (bases->len == 0 && inject_object) t->bases[0] = vm.object_type;
   t->nbases = nb;
+  // 类型标志轮：异常族的用户子类带 BASE_EXC_SUBCLASS 位（CPython exception heap type 实测
+  // 1073763848 = BASE_EXC_SUBCLASS|MANAGED_WEAKREF|HEAPTYPE|BASETYPE|READY|HAVE_GC）。判据 =
+  // MRO 上任一基类已带该位。prelude 期的异常类父链尚无此位（prelude 统一改赋在 rt_run_prelude
+  // 尾兜底）；用户类建时父类（prelude 异常类）已带位 → 命中本分支
+  for (uint32_t i = 0; i < t->nmro; i++) {
+    if (t->mro[i]->tp_flags & (1UL << 30)) {  // Py_TPFLAGS_BASE_EXC_SUBCLASS
+      t->tp_flags = 1073763848;
+      break;
+    }
+  }
   scope.keep(v_ptrv(t));  // 新类挂根——下方可能跑用户脚本（__init_subclass__、元类钩子）
   {  // 类体带 __annotate__（PEP 649）：所属对象 = 这个类，写到它的 __ann_owner__（随 ForwardRef 走）
     Value af;
@@ -1833,7 +1867,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       Type* b = t->mro[i];
       Value v;
       if (b->dict && dict_get_str(vm, b->dict, kn, &v)) {
-        if (b != vm.object_type) t->tp_flags |= TF_HAS_NEW;
+        if (b != vm.object_type) t->vm_flags |= TF_HAS_NEW;
         break;
       }
     }
@@ -1918,7 +1952,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       Value v;
       if (t->meta->mro[i]->dict && dict_get_str(vm, t->meta->mro[i]->dict, pyl_str_c(vm, "__call__"), &v)) {
         if (t->meta->mro[i] != tp && v_is_ptr(v) && v_ptr(v)->tt == T_FUNCTION)
-          t->tp_flags |= TF_META_CALL;
+          t->vm_flags |= TF_META_CALL;
         break;  // 只看 MRO 上第一个定义者
       }
     }
@@ -3133,7 +3167,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
     obj->name = pyl_str_c(*vm, "object");
     obj->dict = pyl_new_dict(*vm);
     obj->prim_kind = 0xFF;
-    obj->tp_flags = 0;
+    obj->tp_flags = 5378;   // CPython object.__flags__：STATIC_BUILTIN|IMMUTABLETYPE|BASETYPE|READY
     obj->payload_kind = 0xFF;
     obj->mro = (Type**)((char*)obj + sizeof(Type));
     obj->mro[0] = obj;
@@ -3162,6 +3196,38 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
     }
     vm->frozenset_type->qualname = vm->frozenset_type->name;
     obj->qualname = obj->name;
+    // __flags__ 值表（类型标志轮）：每个内建类型赋 CPython 3.15.2 实测的 Py_TPFLAGS 位集——
+    // `X.__flags__` 直读该值（type_getset_attr），BASETYPE 位驱动建类可继承判定，IMMUTABLETYPE
+    // 位驱动类型对象属性写删拦截。位构成全部由参考解释器逐类型实测。无 CPython 锚点的引擎
+    // 私有类型（u32str/Channel/Thread/plugin/iterator/file）取相近语义位集并记档（已知问题.md
+    // 类型标志节）。BASETYPE=可子类化位：int/str/bytes/float/bytearray/frozenset/Decimal 等
+    // 带位（CPython 允许继承）但本引擎载荷层尚不支持（报引擎限制文案）；bool/range/slice/
+    // memoryview/re.Pattern/Match/mappingproxy/dict 视图/generator/u32str 等不带位（CPython
+    // 亦拒）→ 建类即报 CPython 文案
+    {
+      static const struct { PrimKind k; uint32_t f; } TF_VALUE[] = {
+          {PK_NONE, 4354},          {PK_BOOL, 20975874},       {PK_INT, 20976898},
+          {PK_FLOAT, 4199682},      {PK_STR, 272635138},       {PK_LIST, 37770530},
+          {PK_DICT, 541087042},     {PK_TUPLE, 71324962},      {PK_RANGE, 4386},
+          {PK_FUNCTION, 153858},    {PK_NATIVEFN, 22914},      {PK_BOUND, 22914},
+          {PK_GENERATOR, 20866},    {PK_TYPE, 2155896066},     {PK_MODULE, 21762},
+          {PK_ITER, 20738},         {PK_SET, 4216066},         {PK_FILE, 22272},
+          {PK_REGEX, 21376},        {PK_REMATCH, 21376},       {PK_DICTVIEW, 20866},
+          {PK_BYTES, 138417410},    {PK_BYTEARRAY, 4199682},   {PK_CHANNEL, 20738},
+          {PK_THREAD, 20738},       {PK_PLUGIN, 20738},        {PK_DECIMAL, 22272},
+          {PK_DECCTX, 22272},       {PK_U32STR, 20770},        {PK_CSVDIALECT, 22044},
+          {PK_CSVREADER, 22400},    {PK_CSVWRITER, 22400},     {PK_MAPPINGPROXY, 20802},
+          {PK_DICTVALUES, 20866},   {PK_DICTITEMS, 20866},     {PK_PROPERTY, 21762},
+          {PK_CLASSMETHOD, 21762},  {PK_STATICMETHOD, 21762},  {PK_SLICE, 20738},
+          {PK_SUPER, 21762},        {PK_WEAKREF, 23810},       {PK_METHOD, 22914},
+          {PK_MEMVIEW, 20770},
+      };
+      for (const auto& e : TF_VALUE) {
+        Type* t = vm->prim_types[e.k];
+        if (t) t->tp_flags = e.f;
+      }
+      vm->frozenset_type->tp_flags = 4216066;  // frozenset（与 set 同值——CPython 实测）
+    }
     // 类运算符（typing 轮阶段 7）：一切内建类型的 __or__/__ror__（int | str → types.UnionType）；
     // 可下标的容器再加 __class_getitem__（list[int] → types.GenericAlias）
     {

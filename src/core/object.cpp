@@ -2514,6 +2514,10 @@ static bool type_getset_attr(VM& vm, Type* t, Str* name, Value* out) {
     *out = v_ptrv(t->meta ? t->meta : vm.prim_types[PK_TYPE]);
     return true;
   }
+  if (str_eq(name, pyl_str_c(vm, "__flags__"))) {  // Py_TPFLAGS 位集（类型标志轮；CPython 逐位同值）
+    *out = pyl_int(vm, (int64_t)t->tp_flags);
+    return true;
+  }
   if (str_eq(name, pyl_str_c(vm, "__dict__"))) {
     // 类 __dict__ 是只读视图（CPython mappingproxy）：C.__dict__['x'] 可读、C.__dict__['x'] = 1
     // 报 TypeError；活视图（随后给类加属性，视图里看得见）。每次访问返回新视图对象
@@ -2602,6 +2606,11 @@ static bool type_slot_write(VM& vm, Value obj, Str* name, Value v) {
 //（__module__ / __doc__ 在本解释器是类字典条目，照样拒绝——CPython 删不掉它们）
 void type_delattr_default(VM& vm, Value obj, Str* name) {
   Type* t = (Type*)v_ptr(obj);
+  // IMMUTABLETYPE（类型标志轮）：静态内建类型不可删属性。CPython 文案恒用 "cannot set"
+  //（删除路径也报 set——实测 quirk，逐字对齐）
+  if ((t->tp_flags & TFC_IMMUTABLETYPE) && !(t->tp_flags & TFC_HEAPTYPE))
+    pyl_error(vm, EXC_TYPE, "cannot set '%s' attribute of immutable type '%s'",
+              name->data, t->name ? t->name->data : "?");
   if (dunder_name(name, 7)) {
     if (str_eq(name, pyl_str_c(vm, "__dict__")) || str_eq(name, pyl_str_c(vm, "__mro__")))
       pyl_error(vm, EXC_ATTRIBUTE, "attribute '%s' of 'type' objects is not writable", name->data);
@@ -2634,6 +2643,11 @@ void type_delattr_default(VM& vm, Value obj, Str* name) {
 // __mro__ / __dict__ 不可写、__base__ 只读、__bases__ / __class__ 赋值未实做：见 type_slot_write
 void type_setattr_default(VM& vm, Value obj, Str* name, Value v) {
   Type* t = (Type*)v_ptr(obj);
+  // IMMUTABLETYPE（类型标志轮）：静态内建类型不可写属性（__name__ 槽位写同样先拦——CPython
+  // type.__setattr__ 的 immutable 检查先于一切槽位处理）
+  if ((t->tp_flags & TFC_IMMUTABLETYPE) && !(t->tp_flags & TFC_HEAPTYPE))
+    pyl_error(vm, EXC_TYPE, "cannot set '%s' attribute of immutable type '%s'",
+              name->data, t->name ? t->name->data : "?");
   bool is_name = str_eq(name, pyl_str_c(vm, "__name__"));
   bool is_qual = !is_name && str_eq(name, pyl_str_c(vm, "__qualname__"));
   if (is_name || is_qual) {

@@ -208,6 +208,30 @@ void rt_run_prelude(VM& vm) {
       abort();
     }
   }
+  // 类型标志轮：内建异常类与 ellipsis 在 CPython 是静态类型——prelude 以脚本类建（默认堆类
+  // 位集 22044），此处按 CPython 3.15.2 实测值改赋。异常族 = STATIC_BUILTIN|IMMUTABLETYPE|
+  // BASETYPE|READY|HAVE_GC|BASE_EXC_SUBCLASS（1073763586：__flags__/类型属性写删拦截/可继承
+  // 位三项对齐）；ellipsis = STATIC_BUILTIN|IMMUTABLETYPE|READY（4354）。此后脚本里
+  // `ValueError.foo = 1` 报 CPython 同款 immutable TypeError；用户类继承异常不受影响
+  //（建类仍 22044 堆位集——CPython 用户类同）。MRO 判据 = 链上含 BaseException 类型对象
+  {
+    Type* base_exc = vm.exc_types[EXC_BASE];
+    for (uint32_t i = 0; i < vm.builtins->esize; i++) {  // 🔴esize 非 ecap：ecap 尾段是未初始化
+      if (vm.builtins->entries[i].k == VAL_UNDEF) continue;  // 垃圾槽（gc_alloc 不清零）——
+      Value cv = vm.builtins->entries[i].v;                  // 读垃圾 Entry 在子 VM 堆上必炸
+      if (!(v_is_ptr(cv) && v_ptr(cv)->tt == T_TYPE)) continue;
+      Type* t = (Type*)v_ptr(cv);
+      bool is_exc = false;
+      for (uint32_t m = 0; m < t->nmro; m++)
+        if (t->mro[m] == base_exc) { is_exc = true; break; }
+      if (is_exc) t->tp_flags = 1073763586;
+    }
+    // ellipsis：类名在 prelude 里已 del——经 Ellipsis 单例反查其类型
+    Value ev;
+    if (dict_get_str(vm, vm.builtins, pyl_str_c(vm, "Ellipsis"), &ev) && v_is_ptr(ev) &&
+        v_ptr(ev)->tt == T_INSTANCE)
+      ((Instance*)v_ptr(ev))->type->tp_flags = 4354;
+  }
   // 预置 MemoryError 单例（2026-11-24）：分配器失败时零分配直抛（pyl_throw_oom）——
   // 现场构造异常在硬 OOM 下再分配即败。复用 pyl_make_exc（构造窗 pin 内含）；
   // vm.mem_err 即根（gc_mark_roots），赋值即挂根。CPython PyExc_MemoryError /
