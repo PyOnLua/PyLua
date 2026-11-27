@@ -2237,24 +2237,25 @@ void rt_register_stdlib(VM& vm) {
     dict_set_str(vm, sys->globals, pyl_str_c(vm, "stdin"), v_ptrv(si));
   }
   // v0.12：sys 属性面（CPython 对齐）——modules 活字典 / version 串 / version_info
-  // 元组（3.12.16=语言兼容级别；2026-11-24 裁定改报 3.12，原 3.10.0 废止）/
+  // 元组（3.15.2=语言兼容级别；2026-11-27 typing 轮裁定改报 3.15.2，对齐 typing 移植基准，
+  // 推翻 2026-11-24 的 3.12.16）/
   // platform（win32=CPython Windows 同值）/ maxsize（int64 上限，CPython 64 位同值）/
   // byteorder / executable（解释器自身路径）
   dict_set_str(vm, sys->globals, pyl_str_c(vm, "modules"), v_ptrv(vm.modules));
   {  // NTH 存量案：值串裸跨 "version" 键首现分配窗
-    Str* vs = pyl_str_c(vm, "3.12.16 (PyOnLua v" PYLUA_VERSION ")");
+    Str* vs = pyl_str_c(vm, "3.15.2 (PyOnLua v" PYLUA_VERSION ")");
     dict_set_str(vm, sys->globals, pyl_str_c(vm, "version"), v_ptrv(vs));
   }
   {
     Str* fin = pyl_str_c(vm, "final");
-    Value vi5[5] = { pyl_int(vm, 3), pyl_int(vm, 12), pyl_int(vm, 16),
+    Value vi5[5] = { pyl_int(vm, 3), pyl_int(vm, 15), pyl_int(vm, 2),
                      v_ptrv(fin), pyl_int(vm, 0) };
     Tuple* vi = pyl_new_tuple(vm, vi5, 5);
     dict_set_str(vm, sys->globals, pyl_str_c(vm, "version_info"), v_ptrv(vi));
   }
   {  // sys.pylua_version_info——项目自身版本三元组（PyPy sys.pypy_version_info 同型）。
-     // version_info 报 3.12.16=语言兼容级别（2026-11-24 裁定，推翻 v0.12 的 3.10.0
-     // 旧裁定；库代码 >= (3,x) 门控按 py3 通过）；此处从 PYLUA_VERSION 宏运行期解析保单一来源
+     // version_info 报 3.15.2=语言兼容级别（2026-11-27 裁定，推翻 2026-11-24 的 3.12.16；
+     // 库代码 >= (3,x) 门控按 py3 通过）；此处从 PYLUA_VERSION 宏运行期解析保单一来源
     int vmaj = 0, vmin = 0, vpat = 0;
     std::sscanf(PYLUA_VERSION, "%d.%d.%d", &vmaj, &vmin, &vpat);
     Value pv3[3] = { pyl_int(vm, vmaj), pyl_int(vm, vmin), pyl_int(vm, vpat) };
