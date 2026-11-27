@@ -1895,13 +1895,16 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
     }
   }
   // 类对象钩子标志位（建类时算一次，操作类对象的热路径只做位测）：元类覆盖了 __call__ → 实例化
-  // 先调元类的 __call__(cls, *args, **kwds)。"覆盖" = 沿元类 MRO 找到的定义者不是 type
+  // 先调元类的 __call__(cls, *args, **kwds)。"覆盖" = 沿元类 MRO 找到的定义者不是 type，且值是脚本
+  // 函数——内建类型/内建函数赋给 __call__ 是静态方法（_TypedDictMeta.__call__ = dict），不覆盖
+  // type.__call__ 的 C 槽，实例化仍走默认 type.__call__（CPython 同）
   if (t->meta && t->meta != vm.prim_types[PK_TYPE]) {
     Type* tp = vm.prim_types[PK_TYPE];
     for (uint32_t i = 0; i < t->meta->nmro; i++) {
       Value v;
       if (t->meta->mro[i]->dict && dict_get_str(vm, t->meta->mro[i]->dict, pyl_str_c(vm, "__call__"), &v)) {
-        if (t->meta->mro[i] != tp) t->tp_flags |= TF_META_CALL;
+        if (t->meta->mro[i] != tp && v_is_ptr(v) && v_ptr(v)->tt == T_FUNCTION)
+          t->tp_flags |= TF_META_CALL;
         break;  // 只看 MRO 上第一个定义者
       }
     }
