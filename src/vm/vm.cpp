@@ -1979,7 +1979,7 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw) {
       // （同下方 T_BOUND 分支插入 self 的写法；右移最高写到 func_idx+nargs+1，在入口已扩的
       // 范围内）。默认实现 type.__call__ 经 super() 落到 n_type_call，它以 cls 为被调者再调
       // pyl_call_kw：那时 meta_call_skip == cls，这一跳不再分派（否则无限递归）
-      if ((t->tp_flags & TF_META_CALL) && vm.meta_call_skip != v_ptrv(t)) {
+      if ((t->vm_flags & TF_META_CALL) && vm.meta_call_skip != v_ptrv(t)) {
         Value cf = type_find_attr(vm, t->meta, pyl_str_c(vm, "__call__"));
         if (cf != VAL_UNDEF) {
           memmove(vm.co->stack + func_idx + 2, vm.co->stack + func_idx + 1, nargs * sizeof(Value));
@@ -1998,7 +1998,7 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw) {
       // nopin: in 经 instv = v_ptrv(in) 写入 co->stack[func_idx]（栈槽即根），其间没有 GC 点
       PinGuard pt(vm, v_ptrv(t));  // 同一 pin 槽（top=func_idx+nargs+2），守卫形态
       Value instv;
-      if (t->tp_flags & TF_HAS_NEW) {
+      if (t->vm_flags & TF_HAS_NEW) {
         // 用户自定义了 __new__（隐式静态方法，建类时已包成 staticmethod）：以 (cls, *args, **kwds)
         // 调用。返回值是本类实例才接着调 __init__；否则原样返回、不调 __init__（CPython type.__call__
         // 同型）。调用期间 callee 槽仍持有 t（栈根）；结果到手即写回该槽成根
@@ -2041,7 +2041,7 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw) {
         co->stack[func_idx + 1] = instv;
         if (kw) pyl_call_kw(vm, init, co->stack + func_idx + 1, nargs + 1, kw);
         else pyl_call(vm, init, co->stack + func_idx + 1, nargs + 1);
-      } else if (nargs > 0 && !(t->tp_flags & TF_HAS_NEW)) {
+      } else if (nargs > 0 && !(t->vm_flags & TF_HAS_NEW)) {
         // CPython object.__init__ 同型：__new__ 与 __init__ 都没覆盖时多余实参才报错；
         // 覆盖了 __new__（没覆盖 __init__）则实参全归 __new__ 处理，这里不报
         pyl_error(vm, EXC_TYPE, "%s() takes no arguments", t->name ? t->name->data : "type");

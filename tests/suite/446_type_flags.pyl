@@ -1,0 +1,67 @@
+# 446: 类型标志机制（CPython Py_TPFLAGS 对拍基线 3.15.2）：__flags__ 逐类型位值（内建/脚本类/
+# 异常族/ellipsis）、脚本类与用户异常子类的堆位集、BASETYPE 驱动的不可子类化文案、
+# IMMUTABLETYPE 的属性写删拦截（CPython 删除路径也报 "cannot set"）、type(None)() 实例化、
+# 双内建基类的判定序。期望输出由 CPython 3.15.2 生成。
+# 🔴不进对拍的引擎偏差：slice/super/property/classmethod/staticmethod 的内建名字绑的是构造
+# 函数而非类型对象（既有绑定偏差）——__flags__ 经实例内省 type(x) 取；class X(int) 等
+# 载荷层暂缓的继承报引擎限制文案。
+import re, csv, decimal, types
+from types import MappingProxyType
+
+def attempt(label, fn):
+    try:
+        r = fn()
+        print(label, '->', r)
+    except Exception as e:
+        print(label, '->', type(e).__name__ + ':', e)
+
+class C0:
+    def m(self): pass
+
+print(int.__flags__, bool.__flags__, float.__flags__, str.__flags__, bytes.__flags__)
+print(bytearray.__flags__, list.__flags__, dict.__flags__, tuple.__flags__)
+print(set.__flags__, frozenset.__flags__, range.__flags__)
+print(type(super(C0, C0())).__flags__, memoryview.__flags__, type(property(C0.m)).__flags__)
+print(type(classmethod(C0.m)).__flags__, type(staticmethod(C0.m)).__flags__)
+print(object.__flags__, type.__flags__)
+print(type(None).__flags__, Exception.__flags__, ValueError.__flags__)
+print(BaseException.__flags__, OSError.__flags__, RuntimeError.__flags__)
+print(type({}.keys()).__flags__, type({}.items()).__flags__, type((i for i in [])).__flags__)
+print(type(len).__flags__, type(lambda: 0).__flags__, type('a'.upper).__flags__)
+import weakref
+print(type(weakref.ref(C0)).__flags__, type(types).__flags__)
+print(re.Pattern.__flags__, re.Match.__flags__)
+print(decimal.Decimal.__flags__, decimal.Context.__flags__)
+print(type(C0.__dict__).__flags__)
+print(csv.Dialect.__flags__, type(csv.reader([])).__flags__, type(csv.writer(__import__('io').StringIO())).__flags__)
+print(C0.__flags__, type('Dyn', (), {}).__flags__)
+class SubC(C0): pass
+print(SubC.__flags__)
+class SubErr(ValueError): pass
+print(SubErr.__flags__)
+print(type(...).__flags__)
+attempt('NoneType call', lambda: type(None)())
+for base in ('bool', 'range', 'memoryview', 'type({}.keys())'):
+    attempt('subclass ' + base, lambda b=base: exec('class X6(%s): pass' % b))
+attempt('subclass re.Pattern', lambda: type('X', (re.Pattern,), {}))
+attempt('subclass re.Match', lambda: type('X', (re.Match,), {}))
+attempt('subclass mappingproxy', lambda: type('X', (type(C0.__dict__),), {}))
+attempt('subclass generator', lambda: type('X', (type((i for i in [])),), {}))
+attempt('subclass ellipsis', lambda: type('X', (type(...),), {}))
+attempt('set int.foo', lambda: exec('int.foo = 1'))
+attempt('del int.to_bytes', lambda: exec('del int.to_bytes'))
+attempt('set object.x', lambda: exec('object.x = 1'))
+attempt('set ValueError.x', lambda: exec('ValueError.x = 1'))
+attempt('del ValueError.x', lambda: exec('del ValueError.x'))
+attempt('set str via type', lambda: type.__setattr__(str, 'x', 1))
+attempt('set script class', lambda: exec('C0.zz = 1') or C0.zz)
+attempt('set name int', lambda: exec("int.__name__ = 'nnn'"))
+attempt('mv+list', lambda: type('X', (memoryview, list), {}))
+attempt('list+mv', lambda: type('X', (list, memoryview), {}))
+attempt('dict+str', lambda: type('X', (dict, str), {}))
+attempt('dict+frozenset', lambda: type('X', (dict, frozenset), {}))
+class Meta(type):
+    pass
+class WithMeta(metaclass=Meta):
+    pass
+print(WithMeta.__flags__)

@@ -251,12 +251,23 @@ struct Wrapper  { GCObject h; uint8_t kind; Value a, b; };  // property: a=fget 
 // 建立 type 对象之前的窗口）。bases/nbases：直接基类数组（内联在 mro 容量之后；零基类的
 // 脚本类记注入的 object；内建类型不记、按其 MRO 推出）。qualname：限定名（CPython 3.13+ 里是
 // 类对象的槽位，不在类字典；内建类型=类名）。
-// tp_flags：类对象钩子与特性标志（建类时算好，热路径只做位测）。payload_kind：实例携带的
-// 内建载荷种类（0xFF=无）。
+// tp_flags：CPython Py_TPFLAGS 对齐的公开标志位（u32；建类时算好，热路径只做位测；
+// __flags__ 属性直读——位值与 CPython 3.15.2 逐位一致）。脚本类 = 22044（INLINE_VALUES|
+// MANAGED_WEAKREF|MANAGED_DICT|HEAPTYPE|BASETYPE|READY|HAVE_GC——布局位仅指 __flags__
+// 数值对齐，不代表本引擎内部布局）。内建类型逐类型赋 CPython 实测值（见 runtime.cpp
+// vm_create 的 TF_VALUE 表）；prelude 异常类/ellipsis 在 rt_run_prelude 尾特例赋静态值。
+// payload_kind：实例携带的内建载荷种类（0xFF=无）。vm_flags：引擎私有位（不进 __flags__）。
 struct Type     { GCObject h; Str* name; Dict* dict; Type** mro; Type* meta; Type** bases; Str* qualname;
-                  uint16_t nmro; uint8_t prim_kind; uint8_t tp_flags; uint8_t payload_kind; uint32_t nbases; };
-enum TypeFlags : uint8_t { TF_HAS_NEW = 1,     // MRO 里有 object 之外的 __new__：实例化先调 __new__（建类时算）
-                          TF_META_CALL = 2 };  // 元类覆盖了 __call__：实例化先调元类的 __call__（建类时算）
+                  uint16_t nmro; uint8_t prim_kind; uint8_t payload_kind; uint32_t tp_flags; uint32_t vm_flags; uint32_t nbases; };
+// CPython Py_TPFLAGS 位值（Include/object.h 3.15.2 逐条对抄；仅取有观察面/判定面的）
+enum PyTypeFlagsC : uint32_t {
+  TFC_BASETYPE     = 1UL << 10,  // 可被子类化（n_create_class 建类判定；缺位 → "type 'X' is not an acceptable base type"）
+  TFC_IMMUTABLETYPE = 1UL << 8,  // 类型对象不可写删属性（type_setattr/delattr_default 拦截）
+  TFC_HEAPTYPE     = 1UL << 9,   // 动态建类
+};
+// 引擎内部位（不进 __flags__；与 CPython 位域分离，避免位值冲突）
+enum VMTypeFlags : uint32_t { TF_HAS_NEW = 1,     // MRO 里有 object 之外的 __new__：实例化先调 __new__（建类时算）
+                              TF_META_CALL = 2 };  // 元类覆盖了 __call__：实例化先调元类的 __call__（建类时算）
 // payload：内建载荷（内建类型子类的实例携带一个普通内建值；VAL_UNDEF=无）
 struct Instance { GCObject h; Type* type; Dict* attrs; uint32_t attrs_version; Value payload; };
 struct Module   { GCObject h; Str* name; Dict* globals; };
