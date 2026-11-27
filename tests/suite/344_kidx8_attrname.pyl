@@ -1,23 +1,24 @@
-# 致命 19：属性指令的常量名下标走 8 位 C 字段。
-# 函数里属性名之前已有 ≥ 256 个常量时，下标回绕到别的常量——VM 再强转 (Str*) 即类型混淆
-#（修复前：300 个大整数字面量之后访问 math.pi，访问冲突崩溃）。现在报明确的编译错误。
-def gen(n):
+# 致命 19（已根治，2026-11-27 typing 轮阶段 8）：属性指令的名字常量下标原走 8 位 C 字段——
+# 函数/模块里属性名之前已有 ≥256 个常量时下标回绕，VM 强转 (Str*) 类型混淆/崩溃。现经 OP_EXTEND
+#（EXTENDED_ARG 同型）把名字常量下标扩到 17 位：属性名下标 ≥256 时正常编译并运行。
+# 模块体是最典型场景（模块级赋值是全局、不占函数局部槽，常量池照常累积 ≥256）。
+import math
+
+def mk(n):
     return ("import math\n" + "".join("t%d = %d\n" % (i, 10**20 + i) for i in range(n)) +
             "print(math.pi)\n")
-compile(gen(100), "<ok>", "exec")
+
+compile(mk(100), "<ok>", "exec")
 print("ctl compiled")
-for form in ("math.pi", "obj.attr"):
-    src = ("import math\n" + "".join("t%d = %d\n" % (i, 10**20 + i) for i in range(300)) +
-           "print(%s)\n" % form)
-    try:
-        compile(src, "<big>", "exec")
-        print(form, "compiled (unexpected)")
-    except SyntaxError as ex:
-        print(form, "->", type(ex).__name__)
-src = ("def f():\n" + "".join("    t%d = %d\n" % (i, 10**20 + i) for i in range(300)) +
-       "    return math.pi\n")
-try:
-    compile(src, "<fn>", "exec")
-    print("fn compiled (unexpected)")
-except SyntaxError as ex:
-    print("fn ->", type(ex).__name__)
+
+# 模块级：300 个大整数字面量之后访问 math.pi —— 编译并正确运行（宽下标 GETFIELD）
+ns = {}
+exec(mk(300), ns)
+
+# 模块级：300 常量后 obj.attr 读写（SETFIELD/GETFIELD 都走宽下标）
+src = ("import math\n" + "".join("t%d = %d\n" % (i, 10**20 + i) for i in range(300)) +
+       "class O: pass\n"
+       "o = O()\n"
+       "o.attr = 42\n"
+       "print(o.attr)\n")
+exec(src, ns)

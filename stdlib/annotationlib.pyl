@@ -221,6 +221,15 @@ def _get_dunder_annotations(obj):
     return ann
 
 
+def get_annotate_from_class_namespace(obj):
+    """从类体命名空间字典取 __annotate__ 函数（metaclass.__new__ 里用）。
+    没有 __annotate__ 就取 __annotate_func__，都没有返回 None。CPython 同名。"""
+    try:
+        return obj["__annotate__"]
+    except KeyError:
+        return obj.get("__annotate_func__", None)
+
+
 def get_annotations(obj, *, globals=None, locals=None, eval_str=False, format=Format.VALUE):
     """取 obj（函数 / 类 / 模块）的注解字典，返回新字典。各格式的回落顺序同 CPython：
       VALUE：先 __annotations__（已算过 / 被赋值），没有再调 __annotate__；

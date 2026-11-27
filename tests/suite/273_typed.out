@@ -9,4 +9,4 @@ caught3: l: expect List, got str
 1
 caught4: return: expect str, got int
 42
-True List
+True typing.List
