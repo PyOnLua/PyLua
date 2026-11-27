@@ -2798,9 +2798,20 @@ static Value n_object_init_subclass(VM& vm, uint32_t args_base, int nargs, Dict*
   return VAL_NONE;
 }
 
+// __generic_base__()：typing.Generic——带类型参数的类（class C[T]:，PEP 695）的隐式基类，代码生成在
+// 基类表末尾调它。typing 按需导入（只有泛型类才走到这里；CPython 的 __build_class__ 同样在这时导入）
+static Value n_generic_base(VM& vm, uint32_t, int, Dict*) {
+  Module* m = pyl_import_module(vm, pyl_str_c(vm, "typing"));
+  Value g = VAL_UNDEF;
+  if (!m || !pyl_trygetattr(vm, v_ptrv(m), pyl_str_c(vm, "Generic"), &g))
+    pyl_error(vm, EXC_IMPORT, "generic classes need typing.Generic (cannot import typing)");
+  return g;
+}
+
 void rt_register_core(VM& vm) {
   reg_native(vm, "__object_init__", n_object_init);
   reg_native(vm, "__object_init_subclass__", n_object_init_subclass);
+  reg_native(vm, "__generic_base__", n_generic_base);
   reg_native(vm, "print", n_print);
   reg_native(vm, "len", n_len);
   // type 暴露为类对象（2026-11-23）：原 reg_native 覆盖致 print(type) 报内建函数、

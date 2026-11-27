@@ -145,3 +145,11 @@ class TypeVar:
         return self._name
     def __or__(self, other):
         return self
+
+
+# ---- 泛型基类（typing 轮阶段 6，骨架）----
+# 带类型参数的类（`class C[T]:`，PEP 695）由解释器隐式挂上这个基类（排在显式基类之后；CPython 同）。
+# __class_getitem__、__orig_bases__、与类型参数对象的完整配合随 typing 移植（阶段 8）补齐
+class Generic:
+    __slots__ = ()
+

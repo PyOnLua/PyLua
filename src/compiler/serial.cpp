@@ -219,6 +219,8 @@ static void ser_proto(Writer& w, Proto* p, bool strip) {
   if (p->doc) { w.w8(1); w.wstr(p->doc->data, p->doc->len); } else w.w8(0);
   if (p->qualname) { w.w8(1); w.wstr(p->qualname->data, p->qualname->len); } else w.w8(0);
   w.w32(p->first_line);
+  // v12+ 追加段：nposonly（`/` 之前的仅位置形参数个数，PEP 570）
+  w.w8(p->nposonly);
 }
 
 bool pyl_serialize(VM& vm, Proto* p, const char* path, bool plain, bool strip) {
@@ -433,9 +435,10 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
       else r.bad = true;
     }
   }
-  std::string doc_s, qual_s;  // v8+ 追加段：doc、qualname、first_line
+  std::string doc_s, qual_s;  // v8+ 追加段：doc、qualname、first_line；v12+：nposonly
   bool has_doc = false, has_qual = false;
   uint32_t first_line = 0;
+  uint8_t nposonly = 0;
   if (v8body && !r.bad) {
     has_doc = r.r8() != 0;
     if (has_doc && !r.bad) {
@@ -452,10 +455,11 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
       }
     }
     if (!r.bad) first_line = r.r32();
+    if (!r.bad) nposonly = r.r8();  // v12+
   }
   if (r.bad) return nullptr;
   // 结构校验（CRC 只保证完整、不保证合法；畸形 .plc 会让 VM 跳飞）
-  if (numparams > 250 || maxstack > 250 ||
+  if (numparams > 250 || maxstack > 250 || nposonly > numparams ||
       (uint32_t)numparams + is_vararg + has_kwargs + nkwo + 1 > maxstack)
     return nullptr;
   // 2026-11-26，审核报告致命 22 + 第二轮审核 Crit-7：
@@ -496,6 +500,7 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
   if (has_doc) p->doc = pyl_str_new(vm, doc_s.data(), (uint32_t)doc_s.size(), false);
   if (has_qual) p->qualname = pyl_str_new(vm, qual_s.data(), (uint32_t)qual_s.size(), true);
   p->first_line = first_line;
+  p->nposonly = nposonly;
   memcpy(p->code, code.data(), (size_t)ncode * sizeof(uint32_t));
   memcpy(p->lines, lines.data(), (size_t)ncode * sizeof(uint32_t));
   for (uint32_t i = 0; i < nk; i++) {

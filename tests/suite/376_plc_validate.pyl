@@ -1,5 +1,5 @@
 # 376_plc_validate — 审核报告致命 22：.plc 反序列化的结构校验（PyOnLua 特有口径，期望手工核验冻结）。
-# 下列 .plc 由本脚本按明文 v10 容器现造（2026-11-27 随 .plc 版本升级：含 v8 起的 proto 尾段）（PyL\0 | 版本 | proto 流 | CRC32），每个放进子进程导入：
+# 下列 .plc 由本脚本按明文 v12 容器现造（2026-11-27 随 .plc 版本升级：含 v8 起的 doc/qualname/first_line 与 v12 起的 nposonly 尾段）（PyL\0 | 版本 | proto 流 | CRC32），每个放进子进程导入：
 #  - base：合法文件，打印 7——证明手造格式与解析体对得上；limb_ok：合法肢（< 10^9）的大整数常量
 #  - short16..19：加密容器截到 16..19 字节（salt 读到偏移 20）——拒收，不越界读
 #  - zerocode：ncode = 0（修复前执行的是多分配那格未初始化内存）
@@ -24,7 +24,7 @@ CLOSURE, CALL, RETURN = 21, 22, 24
 RAISE = 56
 
 
-VER_PLAIN, VER_CRYPT = 10, 11   # .plc 版本（typing 轮阶段 5 起；更低的缓存一律拒收）
+VER_PLAIN, VER_CRYPT = 12, 13   # .plc 版本（typing 轮阶段 6 起：Proto 尾段多一字节 nposonly；更低的一律拒收）
 
 
 def u32(v):
@@ -97,6 +97,7 @@ def enc(code, k, protos, nup, ntry, maxstack, name):
     out += b'\x00'            # 无 doc（v8+）
     out += b'\x00'            # 无 qualname（v8+）
     out += u32(0)             # first_line（v8+）
+    out += b'\x00'            # nposonly（v12+：`/` 之前的仅位置形参数个数）
     return bytes(out)
 
 

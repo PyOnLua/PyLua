@@ -1,0 +1,36 @@
+(1, 2, 3, 4, 5) (1, 2, 3, 4, 5)
+po-kw -> TypeError: po() got some positional-only arguments passed as keyword arguments: 'a'
+po-miss -> TypeError: po() missing 1 required positional argument: 'b'
+multi -> TypeError: f_po() got some positional-only arguments passed as keyword arguments: 'a, b'
+with-kw -> (1, {'a': 9, 'z': 8})
+kw-miss -> TypeError: g_po() missing 1 required positional argument: 'a'
+dflt -> (1, 5)
+dup -> TypeError: h_po() got multiple values for argument 'b'
+leak: False False
+(T,) True function f 3
+T T None () typing.NoDefault False False typing
+['T', 'U', 'Ts', 'P'] True TypeVarTuple ParamSpec typing.NoDefault typing.NoDefault
+[('T', <class 'int'>, typing.NoDefault, False), ('D', None, <class 'str'>, True), ('E', <class 'int'>, <class 'float'>, True), ('G', None, 'Later', True)]
+() False
+T <class 'str'> ()
+T
+{'x': T, 'return': <class 'list'>} True
+dec dec (T,) 7
+10 T outer2.<locals>.h
+T (T,) type C True (<class 'typing.Generic'>,) 5 ()
+Generic typing
+() False
+T T
+() (<class '__main__.C'>,)
+syn 0 -> SyntaxError: duplicate type parameter 'T'
+syn 1 -> SyntaxError: non-default type parameter 'Ts' follows default type parameter
+syn 2 -> SyntaxError: non-default type parameter 'U' follows default type parameter
+syn 3 -> SyntaxError: non-default type parameter 'U' follows default type parameter
+syn 4 -> SyntaxError: Type parameter list cannot be empty
+syn 5 -> SyntaxError: Type parameter list cannot be empty
+syn 6 -> rc=0
+syn 7 -> SyntaxError: / may appear only once
+syn 8 -> SyntaxError: / must be ahead of *
+syn 9 -> SyntaxError: parameters cannot follow var-keyword parameter
+syn 10 -> SyntaxError: / must be ahead of *
+syn 11 -> rc=0

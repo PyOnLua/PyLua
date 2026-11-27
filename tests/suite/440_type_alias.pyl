@@ -1,0 +1,39 @@
+# 440: 类型别名语句 type X = 值 / type X[T, …] = 值（PEP 695）；CPython 3.15.2。
+# · `type` 是软关键字：后跟名字且再后是 `=` 或 `[` 才算别名语句，其余场合仍是普通名字（type(x)、type = 5、
+#   注解语句、类体 / 函数体里定义别名）
+# · 别名对象是 TypeAliasType：__name__ / __qualname__（repr 用限定名）/ __module__ / __type_params__ /
+#   __parameters__；右值惰性——首次取 __value__ 才求值并缓存，求值抛错则不缓存；evaluate_value() 显式求值
+# · 不在对拍里的：别名上的下标与并集（X[int]、X | int）要等 typing 落地。期望输出由 CPython 3.15.2 生成。
+type X = int
+type Z = undefined_name
+print(X, repr(X), X.__name__, X.__qualname__, X.__value__, X.__module__, X.__type_params__,
+      type(X).__name__, X is X, X == X)
+try:
+    Z.__value__
+except NameError as e:
+    print(type(e).__name__, e)
+type Counter = int
+type Pair = tuple
+print(Counter.__value__, Pair.__value__)
+t1 = type(X).__name__
+t2 = type(3).__name__
+print(t1, t2, type(type(X)).__name__)
+counter: int = 0
+class K:
+    type Alias = str
+    type G[T] = tuple
+    x: int = 1
+print(K.Alias, K.Alias.__value__, K.Alias.__qualname__, K.G, K.G.__qualname__, K.G.__parameters__, K.x)
+def fn():
+    type L = bytes
+    return L
+print(fn(), fn().__value__, fn().__module__, fn().__qualname__)
+type Y[T] = (T, int)
+print(Y, Y.__type_params__, Y.__value__, Y.__value__[0] is Y.__type_params__[0], Y.__parameters__)
+print(callable(X), X.evaluate_value() is X.__value__, X.__reduce__())
+type = 5
+print(type)
+del type
+print(type(1).__name__)
+type Q = "Later"
+print(Q.__value__)

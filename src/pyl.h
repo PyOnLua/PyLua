@@ -221,7 +221,11 @@ struct Proto {
   TryBlock* tryb; uint16_t ntry;
   ICSlot* ics;                    // 内联缓存侧表（懒分配，长度 ncode）
   uint8_t numparams; uint8_t ndefaults; uint8_t is_vararg; uint8_t has_kwargs;
-  uint8_t maxstack; uint32_t flags;
+  uint8_t maxstack;
+  uint8_t nposonly;   // param_names 开头的仅位置形参数（`/` 之前，PEP 570；.plc v12+ 尾段）。占原 maxstack
+                      // 后填充字节里的一个（proto 按 memset 0 建，缺省 0）
+  uint8_t pad_[2];
+  uint32_t flags;
   Str* doc;         // 函数文档串（.plc v8+ 追加段；null=无）
   Str* qualname;    // 限定名（.plc v8+；null=无，如模块 Proto）——GC trav 挂根
   uint32_t first_line;  // def/class 语句行（.plc v8+；0=未知）
@@ -1082,10 +1086,11 @@ int    pyl_code_reg_bound(const Instruction* code, uint32_t n);
 
 // .plc 序列化（compiler/serial.cpp）；plain=true 输出明文（调试），默认 M6 加密；
 // strip=true 脱敏（source/module_name 泛化——防诊断信息泄露，推荐搭配加密）。
-// 版本：明文 10 / 加密 11（v8 起 .plc 追加 doc、qualname、first_line；v10 起注解改为 thunk 子 proto +
-// __annotate__ 惰性求值——typing 轮阶段 5）。v10 之前的缓存一律拒收（旧注解模型，视同陈旧重编译）
-#define PYL_PLC_VER_PLAIN 10
-#define PYL_PLC_VER_CRYPT 11
+// 版本：明文 12 / 加密 13（v8 起 .plc 追加 doc、qualname、first_line；v10 起注解改为 thunk 子 proto +
+// __annotate__ 惰性求值——typing 轮阶段 5；v12 起 Proto 尾段追加 nposonly——阶段 6 仅位置参数）。
+// 低于当前版本的缓存一律拒收（旧语义，视同陈旧重编译）
+#define PYL_PLC_VER_PLAIN 12
+#define PYL_PLC_VER_CRYPT 13
 bool pyl_serialize(VM& vm, Proto* p, const char* path, bool plain = false, bool strip = false);
 Proto* pyl_deserialize(VM& vm, const char* path);
 // v0.13：内存源变体（.plz 内 .plc 导入共用；data 归调用方，origin 仅诊断用）

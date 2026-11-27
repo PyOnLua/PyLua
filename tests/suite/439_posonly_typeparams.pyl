@@ -1,0 +1,140 @@
+# 439: 仅位置参数 `/`（PEP 570）与类型参数语法（PEP 695/696）的 def / class 部分；CPython 3.15.2。
+# · `/` 之前的形参不按名匹配关键字实参：没有 **kw 时报错（名字列全），有 **kw 时落进字典
+# · def f[T](…)/ class C[T]: 的类型参数在独立的"类型参数作用域"里创建，函数体 / 类体 / 注解经上值看到它们，
+#   不泄漏到外层；f.__type_params__ / C.__type_params__ 是类型参数元组（无类型参数为 ()；方法不继承）
+# · 类型参数对象：TypeVar（__name__ / __bound__ / __constraints__ / __default__ / has_default()）、
+#   TypeVarTuple（*Ts）、ParamSpec（**P）；没有默认值时 __default__ 是 typing.NoDefault
+# · 泛型类隐式继承 typing.Generic（排在显式基类之后）
+# · 语法错误走子进程比对 stderr 的 SyntaxError 行（本解释器 exec 抛的 SyntaxError 不带具体消息）。
+# 已知差别（不在对拍里）：泛型函数的 __annotate__.__qualname__ 本解释器是 "f.__annotate__"，
+# CPython 3.15 是 "__annotate__"。期望输出由 CPython 3.15.2 生成。
+import os
+import subprocess
+import sys
+
+def attempt(label, fn):
+    try:
+        print(label, '->', fn())
+    except Exception as e:
+        print(label, '->', type(e).__name__ + ':', e)
+
+# ---- 仅位置参数 ----
+def po(a, b, /, c, d=4, *, e):
+    return (a, b, c, d, e)
+print(po(1, 2, 3, e=5), po(1, 2, c=3, e=5))
+def f_po(a, b, /, c):
+    return (a, b, c)
+def g_po(a, /, **kw):
+    return (a, kw)
+def h_po(a, /, b=2):
+    return (a, b)
+for label, fn in (('po-kw', lambda: po(1, a=2, c=3, e=5)), ('po-miss', lambda: po(1, c=3, e=5)),
+                  ('multi', lambda: f_po(b=2, c=3, a=1)), ('with-kw', lambda: g_po(1, a=9, z=8)),
+                  ('kw-miss', lambda: g_po(a=9)), ('dflt', lambda: h_po(1, b=5)),
+                  ('dup', lambda: h_po(1, 2, b=5))):
+    attempt(label, fn)
+
+# ---- 类型参数：def ----
+def f[T](x: T) -> T:
+    return x
+print('leak:', 'T' in globals(), 'x' in globals())
+def g[T, U: T, *Ts, **P](x: U, *args: int, **kw: int):
+    return x
+def b[T: int, D = str, E: int = float, G = "Later"](x):
+    return x
+print(f.__type_params__, f.__type_params__ is f.__type_params__, type(f).__name__, f.__qualname__, f(3))
+T = f.__type_params__[0]
+print(repr(T), T.__name__, T.__bound__, T.__constraints__, T.__default__, T.has_default(),
+      T.__covariant__, T.__module__)
+tp = g.__type_params__
+print([repr(t) for t in tp], tp[1].__bound__ is tp[0], type(tp[2]).__name__, type(tp[3]).__name__,
+      tp[2].__default__, tp[3].__default__)
+tb = b.__type_params__
+print([(repr(t), t.__bound__, t.__default__, t.has_default()) for t in tb])
+def plain():
+    pass
+print(plain.__type_params__, '__type_params__' in plain.__dict__)
+T = str
+def k[T]():
+    return [T, [x for x in (1,)]]
+def k2():
+    return T
+print(repr(k()[0]), repr(k2()), k2.__type_params__)
+def outer[T]():
+    def inner():
+        return T
+    return inner
+print(repr(outer()()))
+def ann[T](x: T) -> list:
+    ...
+print(ann.__annotations__, ann.__type_params__[0] is ann.__annotations__['x'])
+def deco(fn):
+    return fn
+@deco
+def dec[T](x: T):
+    return x
+print(dec.__name__, dec.__qualname__, dec.__type_params__, dec(7))
+def outer2():
+    y = 10
+    def h[T](x: T):
+        return (x, y, T)
+    return h
+print(outer2()(1)[1], repr(outer2()(1)[2]), outer2().__qualname__)
+
+# ---- 类型参数：class ----
+class C[T]:
+    X = T
+    def m(self, v: T) -> T:
+        return v
+print(C.X, C.__type_params__, type(C).__name__, C.__qualname__, '__type_params__' in C.__dict__,
+      C.__bases__, C().m(5), C.m.__type_params__)
+print(C.__mro__[1].__name__, C.__mro__[1].__module__)
+class Plain:
+    pass
+print(Plain.__type_params__, '__type_params__' in Plain.__dict__)
+class M[T]:
+    Y = [T]
+    def inner(self):
+        return T
+print(repr(M.Y[0]), repr(M().inner()))
+class Sub(C):
+    pass
+print(Sub.__type_params__, Sub.__bases__)
+
+# ---- 语法错误（子进程，取 stderr 的 SyntaxError 行）----
+BASE = 'build/_439'
+if not os.path.exists('build'):
+    os.mkdir('build')
+if not os.path.exists(BASE):
+    os.mkdir(BASE)
+EXT = '.py' if os.path.basename(sys.executable).lower().startswith('python') else '.pyl'
+SNIPPETS = [
+    'def q[T, T](): pass',
+    'def q[T = int, *Ts](): pass',
+    'class Q[T = int, U]: pass',
+    'type Q[T = int, U] = int',
+    'def q[](): pass',
+    'class Q[]: pass',
+    'def q[*T](): pass',
+    'def q(a, /, /): pass',
+    'def q(*, a, /): pass',
+    'def q(**k, /): pass',
+    'def q(*a, /): pass',
+    'def q(a, /): return (a,)',
+]
+# subprocess 只收字符串命令；路径按 os.sep 拼（Windows 经 cmd /c 启动，不认正斜杠——同用例 376）
+EXE = sys.executable.replace('/', os.sep)
+for i, src in enumerate(SNIPPETS):
+    path = BASE + os.sep + 's' + str(i) + EXT
+    fh = open(path, 'w')
+    fh.write(src + '\n')
+    fh.close()
+    r = subprocess.run(EXE + ' ' + path, capture_output=True)
+    out = r.stdout
+    err = r.stderr
+    if isinstance(out, bytes):
+        out = out.decode('utf-8', 'replace')
+    if isinstance(err, bytes):
+        err = err.decode('utf-8', 'replace')
+    lines = [ln.strip() for ln in (out + err).splitlines() if ln.strip().startswith('SyntaxError')]
+    print('syn', i, '->', lines[0] if lines else ('rc=%d' % r.returncode))

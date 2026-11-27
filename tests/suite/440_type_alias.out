@@ -1,0 +1,11 @@
+X X X X <class 'int'> __main__ () TypeAliasType True True
+NameError name 'undefined_name' is not defined
+<class 'int'> <class 'tuple'>
+TypeAliasType int type
+K.Alias <class 'str'> K.Alias K.G K.G (T,) 1
+fn.<locals>.L <class 'bytes'> __main__ fn.<locals>.L
+Y (T,) (T, <class 'int'>) True (T,)
+False True X
+5
+int
+Later

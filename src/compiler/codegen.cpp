@@ -117,6 +117,7 @@ struct FnState {
   std::set<Str*> global_decl, nonlocal_decl;
   bool is_class_body = false;
   bool ann_thunk = false;      // 本函数是注解 thunk（typing 轮阶段 5）：允许直接捕获类体父作用域的局部名
+  bool tp_wrapper = false;     // 本函数是带类型参数的 def / class 的匿名包装（阶段 6）：其中的 def / class 照常编译
   Str* name = nullptr;
   RegWater nregs;
   uint32_t cur_line = 1;
@@ -226,6 +227,10 @@ struct Codegen {
         if (n->b && !bound.count(n->str)) { bound.insert(n->str); order.push_back(n->str); }
         collect_bound(n->a, bound, gdecl, nldecl, order);
         collect_bound(n->b, bound, gdecl, nldecl, order);
+        return;
+      case NK_TypeAlias:  // type X = 值（PEP 695）：绑定别名名；右值按普通表达式下钻（类型参数属包装作用域）
+        if (!bound.count(n->str)) { bound.insert(n->str); order.push_back(n->str); }
+        collect_bound(n->a, bound, gdecl, nldecl, order);
         return;
       case NK_AugAssign:
         bind_name(n->a);
@@ -1292,12 +1297,14 @@ struct Codegen {
   static std::string fn_qual_prefix(const FnState* fs) {
     if (!fs || !fs->prev) return std::string();  // 模块层
     std::string own = fn_qual_prefix(fs->prev);
-    if (fs->name) own += fs->name->data;
+    if (!fs->name) return own;  // 匿名层（类型参数包装、thunk）：不贡献层级
+    own += fs->name->data;
     return own + (fs->is_class_body ? "." : ".<locals>.");
   }
 
   Proto* finish_proto(FnState* fs, const char* name_c, int npos, Node* vararg, Node* kwarg,
-                      std::vector<Str*>& param_names, std::vector<Str*>& kwonly_names) {
+                      std::vector<Str*>& param_names, std::vector<Str*>& kwonly_names, int nposonly = 0) {
+    // nposonly：param_names 里开头几个是仅位置的（`/` 之前；PEP 570）——关键字实参不按名匹配它们
     // 限定名串在 gc_alloc 之前驻留：半建 Proto 不持未挂根的临时值（模块 Proto 与无名件无限定名）
     Str* qual = nullptr;
     if (fs->name && fs->prev) qual = pyl_str_c(fs->vm, (fn_qual_prefix(fs->prev) + fs->name->data).c_str());
@@ -1363,6 +1370,7 @@ struct Codegen {
     if (!p->kwonly_names) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }
     p->nkwonly = (uint8_t)kwonly_names.size();
     memcpy(p->kwonly_names, kwonly_names.data(), kwonly_names.size() * sizeof(Str*));
+    p->nposonly = (uint8_t)nposonly;
     p->tryb = (TryBlock*)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->tryb.size() + 1) * sizeof(TryBlock));
     if (!p->tryb) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }
     p->ntry = (uint16_t)fs->tryb.size();
@@ -1405,7 +1413,7 @@ struct Codegen {
     child.err = &err;
     child.chunkname = fs->chunkname;
     child.source = fs->source;
-    child.name = fs->intern_c("<dflt>");
+    child.name = nullptr;  // 匿名层：不贡献 __qualname__ 层级（其中若再嵌 lambda，限定名同 CPython）
     child.cur_line = body->line;
     child.cur_col = body->col;
     child.ann_thunk = ann_thunk;  // 注解 thunk：可直接捕获类体父作用域的局部名（见 capture_upval）
@@ -1507,7 +1515,143 @@ struct Codegen {
     fs->nregs = base;
   }
 
+  // ============ 类型参数（PEP 695，typing 轮阶段 6） ============
+  // 类型参数作用域 = 一个匿名包装函数 w（prev = 定义处作用域）：类型参数名是 w 的局部，
+  //   T = __type_var__('T', 上界 thunk | None, 默认值 thunk | None)   # 另有 __param_spec__ / __type_var_tuple__
+  // 上界 / 默认值是 thunk，取属性时才求值（CPython 同）。带类型参数的 def / class / type 别名都在 w 里
+  // 照常编译：类型参数经上值捕获，注解 thunk、默认值 thunk 也落在 w 里。与 CPython 的内部差别：类型参数
+  // 对象在定义处就建（CPython 首次用到才建）
+  bool gen_tp_scope(FnState* fs, Node* e, FnState& w) {
+    w.prev = fs;
+    w.err = &err;
+    w.chunkname = fs->chunkname;
+    w.source = fs->source;
+    w.name = nullptr;  // 匿名：不贡献 __qualname__ 层级
+    w.tp_wrapper = true;
+    w.cur_line = e->line;
+    w.cur_col = e->col;
+    std::set<Str*> bound, gdecl, nldecl;
+    std::vector<Str*> order;
+    for (Node* tp : e->tparams) {
+      if (!bound.count(tp->str)) { bound.insert(tp->str); order.push_back(tp->str); }
+      collect_bound(tp->a, bound, gdecl, nldecl, order);  // 上界 / 默认值里的海象等
+      collect_bound(tp->b, bound, gdecl, nldecl, order);
+    }
+    w.bound = bound;
+    w.global_decl = gdecl;
+    w.nonlocal_decl = nldecl;
+    for (Str* s : order) {
+      if (gdecl.count(s) || nldecl.count(s)) continue;
+      w.locals.push_back({s, (uint8_t)w.locals.size(), false});
+    }
+    w.nregs = (int)w.locals.size();
+    std::vector<Str*> none;
+    for (Node* tp : e->tparams) {
+      const char* helper = tp->dstar ? "__param_spec__" : tp->star ? "__type_var_tuple__" : "__type_var__";
+      int f = w.reg();
+      w.emit(mk_iABx(OP_GETGLOBAL, f, w.kstr(w.intern_c(helper))));
+      int rn = w.reg();
+      w.emit(mk_iABx(OP_LOADK, rn, w.kstr(tp->str)));
+      uint32_t nargs = 1;
+      // 实参依次占 f+1、f+2…：thunk 由 gen_dflt_thunk 落在"下一个寄存器"，所以有 thunk 时不预占
+      if (!tp->star) {  // 上界：TypeVar / ParamSpec 恒占一位（没有则 None）；TypeVarTuple 没有
+        if (tp->a) gen_dflt_thunk(&w, tp->a, none);
+        else w.emit(mk_iABC(OP_LOADNIL, w.reg(), 0, 0));
+        if (err.msg.size()) return false;
+        nargs++;
+      }
+      if (tp->star || tp->b) {  // 默认值：TypeVarTuple 恒占一位（没有则 None）；其余有才传
+        if (tp->b) gen_dflt_thunk(&w, tp->b, none);
+        else w.emit(mk_iABC(OP_LOADNIL, w.reg(), 0, 0));
+        if (err.msg.size()) return false;
+        nargs++;
+      }
+      w.emit(mk_iABC(OP_CALL, f, (int)nargs + 1, 0));
+      w.emit(mk_iABC(OP_MOVE, w.find_local(tp->str)->reg, f, 0));  // T = __type_var__(…)
+      w.nregs = (int)w.locals.size();
+    }
+    return true;
+  }
+
+  // 在类型参数作用域 w 里：(T, …) = __type_params__(T, …)。返回存放结果的寄存器
+  int gen_tp_tuple(FnState& w, Node* e) {
+    int f = w.reg();
+    w.emit(mk_iABx(OP_GETGLOBAL, f, w.kstr(w.intern_c("__type_params__"))));
+    for (Node* tp : e->tparams) {
+      int r = w.reg();
+      w.emit(mk_iABC(OP_MOVE, r, w.find_local(tp->str)->reg, 0));
+    }
+    w.emit(mk_iABC(OP_CALL, f, (int)e->tparams.size() + 1, 0));
+    return f;
+  }
+
+  // 包装函数收尾：return v；在定义处建闭包并立即调用，返回存放结果的寄存器
+  int gen_tp_finish(FnState* fs, FnState& w, int v) {
+    w.emit(mk_iABC(OP_RETURN, v, 0, 0));
+    std::vector<Str*> no_params, no_kwonly;
+    Proto* p = finish_proto(&w, "<typeparams>", 0, nullptr, nullptr, no_params, no_kwonly);
+    if (!p) return 0;
+    fs->protos.push_back(p);
+    int dst = fs->reg();
+    fs->emit(mk_iABx(OP_CLOSURE, dst, (int)fs->protos.size() - 1));
+    fs->emit(mk_iABC(OP_CALL, dst, 1, 0));
+    return dst;
+  }
+
+  // 带类型参数的 def / class（def f[T](…) / class C[T]:）：
+  //   def <包装>():
+  //       T = __type_var__(…) …
+  //       def f(…): …                 # 内层照常编译
+  //       f.__type_params__ = (T, …)
+  //       return f
+  // 返回值即函数 / 类对象（装饰器作用在它上面）
+  int gen_with_tparams(FnState* fs, Node* e, bool bind_name) {
+    FnState w(fs->vm);
+    if (!gen_tp_scope(fs, e, w)) return 0;
+    int v = e->kind == NK_Def ? gen_def(&w, e, bind_name) : gen_class(&w, e, bind_name);
+    if (err.msg.size()) return 0;
+    int f = gen_tp_tuple(w, e);
+    w.emit(mk_iABC(OP_SETFIELD, f, v, w.kstr8(w.intern_c("__type_params__"))));
+    return gen_tp_finish(fs, w, v);
+  }
+
+  // 类型别名语句 type X[T, …] = 值（PEP 695）：X = __type_alias__('X', 右值 thunk, '限定名', (T, …))。
+  // 右值是 thunk——取 __value__ 时才求值；带类型参数时右值 thunk 与类型参数都在包装作用域里。
+  // 限定名按定义处作用域算（类体里 "K.Alias"、函数里 "fn.<locals>.L"）——别名对象的 repr 用它（CPython 同）
+  // 返回存放别名对象的寄存器
+  int gen_type_alias(FnState* fs, Node* n) {
+    std::vector<Str*> none;
+    // 限定名 = 定义处作用域给其内部定义用的前缀（模块层空、类体 "K."、函数 "fn.<locals>.…"）+ 别名名
+    std::string qual = fn_qual_prefix(fs) + n->str->data;
+    if (n->tparams.empty()) {
+      int f = fs->reg();
+      fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__type_alias__"))));
+      int rn = fs->reg();
+      fs->emit(mk_iABx(OP_LOADK, rn, fs->kstr(n->str)));
+      gen_dflt_thunk(fs, n->a, none);  // 右值 thunk 占下一个寄存器
+      if (err.msg.size()) return 0;
+      int rq = fs->reg();
+      fs->emit(mk_iABx(OP_LOADK, rq, fs->kstr(fs->intern_c(qual.c_str()))));
+      fs->emit(mk_iABC(OP_CALL, f, 4, 0));
+      return f;
+    }
+    FnState w(fs->vm);
+    if (!gen_tp_scope(fs, n, w)) return 0;
+    int f = w.reg();
+    w.emit(mk_iABx(OP_GETGLOBAL, f, w.kstr(w.intern_c("__type_alias__"))));
+    int rn = w.reg();
+    w.emit(mk_iABx(OP_LOADK, rn, w.kstr(n->str)));
+    gen_dflt_thunk(&w, n->a, none);  // 右值 thunk 占下一个寄存器
+    if (err.msg.size()) return 0;
+    int rq = w.reg();
+    w.emit(mk_iABx(OP_LOADK, rq, w.kstr(w.intern_c(qual.c_str()))));
+    gen_tp_tuple(w, n);  // 类型参数表占再下一个寄存器
+    w.emit(mk_iABC(OP_CALL, f, 5, 0));
+    return gen_tp_finish(fs, w, f);
+  }
+
   int gen_def(FnState* fs, Node* e, bool bind_name) {
+    if (!e->tparams.empty() && !fs->tp_wrapper) return gen_with_tparams(fs, e, bind_name);  // def f[T](…)
     int nparams_total = (int)e->ival;
     Node* vararg = nullptr, * kwarg = nullptr;
     int npos = 0;
@@ -1600,8 +1744,11 @@ struct Codegen {
     for (int i = nparams_total; i < (int)e->kids.size(); i++) scan_yield(e->kids[i], has_yield);
     if (has_yield) child.flags |= PF_GENERATOR;
 
+    int nposonly = 0;  // `/` 之前的位置形参数（它们排在 param_names 最前）
+    for (int i = 0; i < nparams_total; i++)
+      if (e->kids[i]->posonly) nposonly++;
     Proto* p = finish_proto(&child, e->kind == NK_Lambda ? "<lambda>" : (e->str ? e->str->data : "<fn>"),
-                            npos, vararg, kwarg, param_names, kwonly_names);
+                            npos, vararg, kwarg, param_names, kwonly_names, nposonly);
     if (!p) return 0;  // 判空批（2026-11-23）：同 <dflt> 路径
     fs->protos.push_back(p);
     int pi = (int)fs->protos.size() - 1;
@@ -1687,6 +1834,7 @@ struct Codegen {
 
   // ============ class ============
   int gen_class(FnState* fs, Node* e, bool bind_name) {
+    if (!e->tparams.empty() && !fs->tp_wrapper) return gen_with_tparams(fs, e, bind_name);  // class C[T]:
     // 类体 proto
     FnState child(fs->vm);
     child.prev = fs;
@@ -1751,6 +1899,16 @@ struct Codegen {
     for (Node* k : e->kids) {
       if (k->kwarg || k->dstar) nkw++;
       else pos.push_back(k);
+    }
+    Node gcall{}, gname{};  // 泛型类（PEP 695）隐式继承 typing.Generic，排在显式基类之后（CPython 同）；
+    if (!e->tparams.empty()) {  // __generic_base__ = 取 typing.Generic 的内建辅助
+      gname.kind = NK_Name;
+      gname.str = fs->intern_c("__generic_base__");
+      gname.line = e->line;
+      gcall.kind = NK_Call;
+      gcall.a = &gname;
+      gcall.line = e->line;
+      pos.push_back(&gcall);
     }
     // bases tuple：值放 dst+2..，NEWTUPLE 结果在 dst+1
     if (dst + 2 + (int)pos.size() + (nkw ? 6 : 0) > 250) { *fs->err = {e->line, "too many bases"}; return 0; }  // A4：含基址
@@ -2170,6 +2328,17 @@ struct Codegen {
         gen_ann_stmt(fs, n);
         fs->nregs = base_nregs;
         return;
+      case NK_TypeAlias: {  // 类型别名语句 type X = 值（PEP 695）：X = __type_alias__(…)
+        int v = gen_type_alias(fs, n);
+        if (err.msg.size()) return;
+        Node nm{};
+        nm.kind = NK_Name;
+        nm.str = n->str;
+        nm.line = n->line;
+        store_name(fs, &nm, v);
+        fs->nregs = base_nregs;
+        return;
+      }
       case NK_ExprStmt:
         exp(fs, n->a);
         fs->nregs = base_nregs;
