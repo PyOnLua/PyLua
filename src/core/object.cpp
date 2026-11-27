@@ -1510,6 +1510,15 @@ static Value bind_method(VM& vm, Value self, Value func) {
 // 返回 kind：1=METHOD（raw 未绑定函数/native，需现场 bind self）
 //           2=VALUE（raw 为最终值）
 //           3=SLOW（property/classmethod/type/module 等低频路径，走 pyl_getattr）
+
+// 内建值的类字典回落（typing 轮阶段 4 起，__len__/__contains__ 等槽位转发器与 __hash__=None 挂在
+// 内建类型的类字典里；frozenset 的只读方法族同）：方法表未命中后由下方三处属性路径回落。
+// 返回 raw=类字典里的原值（Native=未绑定、None=不可哈希的 __hash__），调用方按值类型决定绑定与否
+static bool builtin_clsdict_lookup(VM& vm, PrimKind k, Str* name, Value* raw) {
+  Type* t = vm.prim_types[k];
+  return t && t->dict && dict_get_str(vm, t->dict, name, raw);
+}
+
 int pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw) {
   if (v_is_ptr(obj)) {
     GCObject* o = v_ptr(obj);
@@ -1549,6 +1558,13 @@ int pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw) {
       if (dict_get_str(vm, vm.method_tables[k], name, &out)) {
         *raw = out;
         return 1;  // bind self=obj
+      }
+    }
+    {  // 槽位转发器 / 类字典（阶段 4）：__len__ 等绑定、__hash__=None 是值
+      Value cv;
+      if (builtin_clsdict_lookup(vm, k, name, &cv)) {
+        *raw = cv;
+        return v_is_none(cv) ? 2 : 1;
       }
     }
     return 3;
@@ -1797,6 +1813,13 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
     Value mv;
     if (dict_get_str(vm, vm.method_tables[k], name, &mv)) {
       *out = bind_method(vm, obj, mv);
+      return true;
+    }
+  }
+  {  // 槽位转发器 / 类字典（阶段 4）
+    Value cv;
+    if (builtin_clsdict_lookup(vm, k, name, &cv)) {
+      *out = v_is_none(cv) ? cv : bind_method(vm, obj, cv);
       return true;
     }
   }
@@ -2480,6 +2503,10 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
   if (vm.method_tables[k]) {
     Value out;
     if (dict_get_str(vm, vm.method_tables[k], name, &out)) return bind_method(vm, obj, out);
+  }
+  {  // 槽位转发器 / 类字典（阶段 4）：__len__ 等绑定、__hash__=None 直接返回
+    Value cv;
+    if (builtin_clsdict_lookup(vm, k, name, &cv)) return v_is_none(cv) ? cv : bind_method(vm, obj, cv);
   }
   pyl_error(vm, EXC_ATTRIBUTE, "'%s' object has no attribute '%s'",
             pyl_type_name(vm, obj), name->data);
