@@ -1,0 +1,97 @@
+# 447 迭代器语义（2026-11-28 迭代器语义轮）：map/filter/zip 惰性化 + iter 哨兵形 +
+# zip(strict=)。期望输出由 CPython 3.12.8 生成（addtest --cpython）。
+import sys
+from itertools import count
+
+
+def expect_ve(fn, label):
+    try:
+        fn()
+        print(label, 'NO-ERR')
+    except ValueError as e:
+        print(label, str(e))
+
+
+def expect_te(fn, label):
+    try:
+        fn()
+        print(label, 'NO-ERR')
+    except TypeError as e:
+        print(label, str(e))
+
+
+print(type(map(str, [1])).__name__, type(filter(None, [1])).__name__)
+print(type(zip()).__name__, type(iter(lambda: 1, None)).__name__)
+
+print(list(map(lambda x: x * x, range(5))))
+m = map(str, count())
+print([next(m) for _ in range(3)])
+
+print(list(map(lambda a, b: a + b, [1, 2, 3], [10, 20])))
+
+print(list(zip('ab', (1, 2))))
+print(list(zip()), list(zip([1])))
+z = zip([1, 2], [3, 4])
+print(next(z), next(z))
+try:
+    next(z)
+    print('NO-STOP')
+except StopIteration:
+    print('stop ok')
+
+print(list(filter(None, [0, 2, None, '', 3])))
+print(list(filter(lambda x: x > 1, [1, 2, 3])))
+
+expect_ve(lambda: list(zip([1], [2, 3], strict=True)), 'A')
+expect_ve(lambda: list(zip([1, 2], [3], strict=True)), 'B')
+expect_ve(lambda: list(zip([1, 2], [3, 4], [5], strict=True)), 'P1')
+expect_ve(lambda: list(zip([1], [2], [3, 4], strict=True)), 'P2')
+expect_ve(lambda: list(zip([1, 2], [3], [4, 5], strict=True)), 'P3')
+expect_ve(lambda: list(zip([1], [2, 3], [4, 5, 6], [7, 8, 9, 10], strict=True)), 'P4')
+expect_ve(lambda: list(zip([1, 2, 3], [2, 3], [4, 5], strict=True)), 'P5')
+expect_ve(lambda: list(zip([1, 2, 3], [2], [4], strict=True)), 'C')
+print('EQ:', list(zip([1, 2], [3, 4], [5, 6], strict=True)))
+print('EQ1:', list(zip([1], [2], [3], strict=True)))
+
+n = [0]
+
+
+def f():
+    n[0] += 1
+    return 99 if n[0] == 3 else n[0]
+
+
+print('D:', list(iter(f, 99)))
+expect_te(lambda: iter(1, None), 'T')
+expect_te(lambda: map(), 'M')
+expect_te(lambda: map(str), 'M1')
+expect_te(lambda: filter(), 'F')
+expect_te(lambda: filter(1), 'F1')
+expect_te(lambda: iter(lambda x: x, 1, 2), 'I3')
+
+expect_te(lambda: list(zip([1], [2], True)), 'POS')
+
+m2 = map(str, [1])
+print('ID:', iter(m2) is m2, list(m2), list(m2))
+
+print('IN:', 2 in filter(lambda x: x % 2 == 0, range(10)), '1' in map(str, [1]),
+      1 in map(str, [1]))
+
+print('SI:', list(map(lambda x: next(iter([])), [1, 2])))
+
+print('BOOL:', bool(map(str, [])), bool(filter(None, [])))
+
+expect_te(lambda: len(map(str, [1])), 'LEN')
+
+
+def gen():
+    yield 1
+    yield 2
+
+
+expect_ve(lambda: list(zip(gen(), [1, 2, 3], strict=True)), 'GEN')
+
+print('NEST:', list(map(str, map(lambda x: x * 2, range(6))))[:3])
+it = map(lambda x: x * 10, range(100))
+print('PARTIAL:', next(it), next(it), next(it))
+print('OK')

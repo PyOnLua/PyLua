@@ -106,6 +106,7 @@ static void mark_obj_gray(VM& vm, GCObject* o) {
           case T_INSTANCE: { Instance* in2 = (Instance*)h; if (v_is_ptr(v_ptrv(in2->type)) && v_ptr(v_ptrv(in2->type)) == o) fld = "type"; else if (in2->attrs == (Dict*)o) fld = "attrs"; else if (v_is_ptr(in2->payload) && v_ptr(in2->payload) == o) fld = "payload"; break; }
           case T_MODULE: { Module* m2 = (Module*)h; if (m2->globals == (Dict*)o) fld = "globals"; break; }
           case T_ITER: { Iter* it2 = (Iter*)h; if (v_is_ptr(it2->src) && v_ptr(it2->src) == o) fld = "src"; break; }
+          case T_NATITER: { NatIter* ni2 = (NatIter*)h; if (v_is_ptr(ni2->fn) && v_ptr(ni2->fn) == o) fld = "fn"; else if (v_is_ptr(ni2->sentinel) && v_ptr(ni2->sentinel) == o) fld = "sentinel"; else { Value* its2 = ni_its(ni2); for (int32_t i2 = 0; i2 < ni2->n; i2++) if (v_is_ptr(its2[i2]) && v_ptr(its2[i2]) == o) { fld = "its"; break; } } break; }
           case T_DICTVIEW: { DictView* dv = (DictView*)h; if (v_ptr(v_ptrv(dv->d)) == o) fld = "d"; break; }
           case T_MAPPINGPROXY: { MappingProxy* mp = (MappingProxy*)h; if (v_ptr(v_ptrv(mp->d)) == o) fld = "d"; break; }
       case T_MEMVIEW: { MemView* mv = (MemView*)h; if (v_is_ptr(mv->owner) && v_ptr(mv->owner) == o) fld = "owner"; break; }
@@ -416,6 +417,14 @@ static void gc_trav_coroutine(VM& vm, GCObject* o) {
   gc_mark_value(vm, co->pending_exc);
 }
 static void gc_trav_iter(VM& vm, GCObject* o) { gc_mark_value(vm, ((Iter*)o)->src); }
+// 惰性原生迭代器（2026-11-28 迭代器语义轮）：fn/sentinel/its[] 全是 Value——逐个挂根
+static void gc_trav_natiter(VM& vm, GCObject* o) {
+  NatIter* it = (NatIter*)o;
+  gc_mark_value(vm, it->fn);
+  gc_mark_value(vm, it->sentinel);
+  Value* its = ni_its(it);
+  for (int32_t i = 0; i < it->n; i++) gc_mark_value(vm, its[i]);
+}
 // Lua 5.4 lgc.c traversethread GCSatomic 分支同型（"clear dead stack slice"）：
 // 每轮 GC 收尾把各协程 [stack_top, stacksize) 死区清 VAL_NONE。sweep 释放对象后
 // 死区残值不回清，则任何未清写的 top 抬升（调用暂存残留再入窗等）都会把陈旧
@@ -771,6 +780,12 @@ static void report_still_referenced(VM& vm, GCObject* victim) {
                           || (GCObject*)((ReMatch*)o)->re == victim; break;  // 2026-11-23 扩
       case T_NATIVE: hit = refs_value(v_ptrv(((Native*)o)->name)); break;  // 2026-11-23 扩
       case T_ITER: hit = refs_value(((Iter*)o)->src); break;  // 2026-11-23 扩
+      case T_NATITER: {  // 2026-11-28 迭代器语义轮：fn/sentinel/its 任一引用即命中
+        NatIter* ni = (NatIter*)o;
+        hit = refs_value(ni->fn) || refs_value(ni->sentinel);
+        if (!hit) { Value* its = ni_its(ni); for (int32_t i = 0; i < ni->n && !hit; i++) hit = refs_value(its[i]); }
+        break;
+      }
       case T_DICTVIEW: hit = (GCObject*)((DictView*)o)->d == victim; break;  // 2026-11-23 扩
       case T_MAPPINGPROXY: hit = (GCObject*)((MappingProxy*)o)->d == victim; break;  // typing 轮 3d-2
       case T_MEMVIEW: hit = v_is_ptr(((MemView*)o)->owner) && v_ptr(((MemView*)o)->owner) == victim; break;  // 本次轮
@@ -2047,6 +2062,7 @@ static void gc_register_builtins() {
   gc_register_type(T_MODULE,    "module",    gc_trav_module, gc_free_none);
   gc_register_type(T_COROUTINE, "coroutine", gc_trav_coroutine, gc_free_coroutine);
   gc_register_type(T_ITER,      "iter",      gc_trav_iter, gc_free_none);
+  gc_register_type(T_NATITER,   "natiter",   gc_trav_natiter, gc_free_none);  // 2026-11-28 迭代器语义轮
   gc_register_type(T_SUPER,     "super",     gc_trav_super, gc_free_none);
   gc_register_type(T_SET,       "set",       gc_trav_set, gc_free_none);
   gc_register_type(T_FILE,      "file",      gc_trav_file, gc_free_file);

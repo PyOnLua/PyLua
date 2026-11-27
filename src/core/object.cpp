@@ -1864,6 +1864,14 @@ static PrimKind prim_kind(VM& vm, Value v) {
     }
     case T_MAPPINGPROXY: return PK_MAPPINGPROXY;
     case T_MEMVIEW: return PK_MEMVIEW;  // memoryview（本次轮）
+    case T_NATITER: {  // 惰性原生迭代器（2026-11-28）：kind 分流出四个类型对象（CPython 同名）
+      switch (((NatIter*)v_ptr(v))->kind) {
+        case 1: return PK_MAP;
+        case 2: return PK_FILTER;
+        case 3: return PK_ZIP;
+        default: return PK_CALLABLEITER;
+      }
+    }
     case T_BYTES: return PK_BYTES;
     case T_BYTEARRAY: return PK_BYTEARRAY;
     case T_CHANNEL: return PK_CHANNEL;   // threads（v0.10）
@@ -1944,6 +1952,13 @@ const char* pyl_type_name(VM& vm, Value v) {
                                        : ((DictView*)o)->kind == 1 ? "dict_values" : "dict_items";
     case T_MAPPINGPROXY: return "mappingproxy";
     case T_MEMVIEW: return "memoryview";  // 本次轮
+    case T_NATITER:  // 惰性原生迭代器（2026-11-28）：CPython 同名（len/serialize 等报错文案用）
+      switch (((NatIter*)o)->kind) {
+        case 1: return "map";
+        case 2: return "filter";
+        case 3: return "zip";
+        default: return "callable_iterator";
+      }
     default: return "object";
   }
 }
@@ -4228,6 +4243,7 @@ Value pyl_getiter(VM& vm, Value v) {
       case T_ITER: return v;  // 迭代器幂等（iter(iter(x)) is 同对象——CPython 语义；
                               // 曾误入容器分支再包 Iter{src=旧Iter} 坏壳：首轮即耗尽——
                               // GETITER(for 显式 iter() 实参/yield from 源)路径必炸，v0.12 修）
+      case T_NATITER: return v;  // 惰性原生迭代器（2026-11-28）：同幂等语义
       case T_LIST: case T_TUPLE: case T_DICT: case T_STR: case T_RANGE:
       case T_BYTES: case T_BYTEARRAY: case T_U32STR: {  // bytes 族迭代产 int（0..255，CPython 语义）；
         Iter* it = (Iter*)gc_alloc(vm, T_ITER, sizeof(Iter));  // u32str：pos=码点下标（2026-11-24）
@@ -4387,6 +4403,11 @@ bool pyl_iternext(VM& vm, Value iter, Value* out) {
   if (!v_is_ptr(iter)) pyl_error(vm, EXC_TYPE, "'%s' object is not an iterator", pyl_type_name(vm, iter));
   GCObject* o = v_ptr(iter);
   if (o->tt == T_ITER) return iter_builtin_next(vm, (Iter*)o, out);
+  if (o->tt == T_NATITER) {  // 惰性原生迭代器（2026-11-28）：map/filter/zip/callable 单步推进。
+    // 本体跨多次重入（fn/谓词/子迭代器 __next__ 都跑用户代码）——PinGuard 钉住
+    PinGuard pi(vm, iter);
+    return natiter_next(vm, iter, out);
+  }
   if (o->tt == T_FILE) {  // for line in f：行迭代（耗尽后不再复位；v0.11 统一走
     Value line = file_readline_value(vm, (File*)o);  // 按模式版——binary 产 bytes、enc 解码）
     if (line == VAL_UNDEF) return false;

@@ -996,66 +996,36 @@ struct ScratchMem {
 // 个数上限：暂存数组以 uint32 计容量，封顶 2^24 个（单个数组 ≤ 128MB）
 constexpr int SCRATCH_MAX_N = 1 << 24;
 
+static Value nat_make(VM& vm, uint8_t kind, uint8_t strict, Value fn, Value sentinel,
+                      int32_t n, const Value* its);  // 定义在 n_iter 前（natiter_next 邻位）
+
 static Value n_map(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  NARGC(nargs, 2);  // fn + 至少一个可迭代；多位对齐 zip（最短耗尽）
+  if (nargs < 2)  // fn + 至少一个可迭代（CPython 文案实测带句尾点）
+    pyl_error(vm, EXC_TYPE, "map() must have at least two arguments.");
   int nits = nargs - 1;
   if (nits > SCRATCH_MAX_N) pyl_error(vm, EXC_TYPE, "map() too many iterables");
-  ScratchMem isc, vsc;
+  ScratchMem isc;
   Value* iters = (Value*)isc.get(vm, (size_t)nits * sizeof(Value));
-  RootScope s(vm);  // 迭代器（变长）/ out 由作用域回收；每轮的各迭代器产出另开轮内作用域
-  // 逐个入作用域（2026-11-24 GC 中止定谳轮，n_zip 同型）：getiter 可跑用户 __iter__——
-  // 后位迭代器创建窗会收走前位 fresh 迭代器（原"iters 集元组"整建后才挂根同窗）
+  RootScope s(vm);  // 迭代器（变长）由作用域回收；构造 NatIter 前最后一个分配是 gc_alloc——
+  // 逐个入作用域（2026-11-24 GC 中止定谳轮先例）：getiter 可跑用户 __iter__——
+  // 后位迭代器创建窗会收走前位 fresh 迭代器
   for (int i = 0; i < nits; i++) {  // nokeep: 每轮一个迭代器（个数为界），已由 s.keep 显式挂根
     iters[i] = pyl_getiter(vm, ARG(i + 1));
     s.keep(iters[i]);
   }
-  List* out = pyl_new_list(vm);
-  s.keep(v_ptrv(out));
-  Value* vals = (Value*)vsc.get(vm, (size_t)nits * sizeof(Value));
-  while (true) {
-    KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前，轮末放掉本轮入表的项
-    int got = 0;
-    RootScope iter(vm);  // 本轮各迭代器的产出：后续 iternext/调用/装填均可能触发 GC；轮末回收
-    for (; got < nits; got++) {  // nokeep: 所在外层循环每轮有 KeepRelease；这里一轮一个迭代器（个数为界）
-      if (!pyl_iternext(vm, iters[got], &vals[got])) break;
-      iter.keep(vals[got]);
-    }
-    if (got < nits) break;
-    Value r = pyl_call(vm, ARG(0), vals, nits);
-    // 微冗余摘除（2026-11-23 pin 审计）：r 到 push 间零 GC 点，list_push 扩容窗
-    // 内部已自钉 v（object.cpp 同族）——原 pr 钉为双重覆盖
-    list_push(vm, out, r);
-  }
+  Value r = nat_make(vm, 1, 0, ARG(0), VAL_NONE, nits, iters);
   isc.release(vm);
-  vsc.release(vm);
-  return v_ptrv(out);
+  return r;
 }
 
 static Value n_filter(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  NARGC(nargs, 2);
-  Value pred = ARG(0);  // None = 恒真过滤（CPython 同）
-  RootScope s(vm);  // 迭代器 / out 由作用域回收；每轮的 v / r 另开轮内作用域
+  if (nargs != 2)
+    pyl_error(vm, EXC_TYPE, "filter expected 2 arguments, got %d", nargs);
+  Value pred = ARG(0);  // None = 完整真值过滤（推进逻辑见 natiter_next）
+  RootScope s(vm);
   Value it = pyl_getiter(vm, ARG(1));
-  s.keep(it);
-  List* out = pyl_new_list(vm);
-  s.keep(v_ptrv(out));
-  Value v;
-  while (true) {
-    KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前，轮末放掉 v / r 等本轮入表项
-    if (!pyl_iternext(vm, it, &v)) break;
-    RootScope iter(vm);  // truthy 判定可重入 __bool__ → v 须跨它保活；轮末回收
-    iter.keep(v);
-    bool keep;
-    if (pred == VAL_NONE) {
-      keep = pyl_truthy(vm, v);  // 完整语义（容器空/自定义 __bool__；raw 版指针恒真）
-    } else {
-      Value r = pyl_call(vm, pred, &v, 1);
-      iter.keep(r);
-      keep = pyl_truthy(vm, r);
-    }
-    if (keep) list_push(vm, out, v);
-  }
-  return v_ptrv(out);
+  s.keep(it);  // getiter 可跑用户 __iter__——建 NatIter 前先挂根
+  return nat_make(vm, 2, 0, pred, VAL_NONE, 1, &it);
 }
 
 static Value n_pow(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -1189,9 +1159,151 @@ static Value n_slice(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(pyl_new_slice(vm, flags, v[0], v[1], v[2]));
 }
 
+// ---------------- 惰性原生迭代器（2026-11-28 迭代器语义轮） ----------------
+// map/filter/zip/iter(callable, sentinel) 共用 T_NATITER 载体（结构注见 pyl.h）。
+// CPython 3.12.8 探针定谳的语义：
+// · map(func, *iters)——nargs≥2（"map() must have at least two arguments."，句尾带点）；
+//   单源 func(item)、多源 func(*items)；最短源耗尽即停
+// · filter(pred, it)——恰 2 参（"filter expected 2 arguments, got N"）；pred=None 按完整真值
+//   过滤（实例 __bool__/__len__ 照走）
+// · zip(*iters, strict=False)——strict 仅关键字；strict 长度不齐报错两支（CPython 3.12 源码
+//   定谳，_plural = (idx==1 ? " " : "s 1-")）：
+//     失败下标 i>0 → 短侧报错不扫其余："zip() argument {i+1} is shorter than argument{s} {1|1-i}"
+//     失败下标 i==0 → 按序扫其余，首个仍产出 j 即长侧："zip() argument {j+1} is longer than
+//     argument{s} {1|1-j}"；全耗尽 = 正常结束
+// · iter(fn, sentinel)——"iter(object, sentinel): object must be callable"；产值 == sentinel 即停
+// 函数/谓词抛 StopIteration = 耗尽（CPython list(map(lambda x: next(iter([])), [1,2])) 实测得
+// [] 不传播——消费端把该 StopIteration 视作迭代结束）
+static Value nat_make(VM& vm, uint8_t kind, uint8_t strict, Value fn, Value sentinel,
+                      int32_t n, const Value* its) {
+  NatIter* it = (NatIter*)gc_alloc(vm, T_NATITER,
+                                   sizeof(NatIter) + sizeof(Value) * (size_t)(n > 0 ? n : 0));
+  it->kind = kind;
+  it->strict = strict;
+  it->fn = fn;
+  it->sentinel = sentinel;
+  it->n = n;
+  Value* p = ni_its(it);
+  for (int32_t i = 0; i < n; i++) p[i] = its[i];
+  return v_ptrv(it);
+}
+
+// 单步推进。self 由调用方（pyl_iternext）PinGuard 钉住；取出的中间值逐个 keep——嵌套
+// map(map(...)) 的 fresh 中间值跨下一轮子迭代器推进（用户 __next__ 重入）必须保活
+bool natiter_next(VM& vm, Value self, Value* out) {
+  NatIter* it = (NatIter*)v_ptr(self);
+  Value* its = ni_its(it);
+  RootScope s(vm);
+  switch (it->kind) {
+    case 1: {  // map
+      if (it->n == 1) {
+        Value a;
+        if (!pyl_iternext(vm, its[0], &a)) return false;
+        s.keep(a);
+        Value r;
+        int rc = pyl_pcall(vm, it->fn, &a, 1, &r);
+        if (rc) {
+          if (exc_is(vm, r, EXC_STOPITER)) return false;  // 函数抛 StopIteration = 耗尽
+          pyl_throw(vm, r);
+        }
+        *out = r;
+        return true;
+      }
+      ScratchMem sc;
+      Value* args = (Value*)sc.get(vm, (size_t)it->n * sizeof(Value));
+      for (int32_t i = 0; i < it->n; i++) {
+        if (!pyl_iternext(vm, its[i], &args[i])) { sc.release(vm); return false; }
+        s.keep(args[i]);  // 先保活再拉下一个（拉取可跑用户 __next__）
+      }
+      Value r;
+      int rc = pyl_pcall(vm, it->fn, args, (uint32_t)it->n, &r);
+      sc.release(vm);
+      if (rc) {
+        if (exc_is(vm, r, EXC_STOPITER)) return false;
+        pyl_throw(vm, r);
+      }
+      *out = r;
+      return true;
+    }
+    case 2: {  // filter
+      while (true) {
+        Value a;
+        if (!pyl_iternext(vm, its[0], &a)) return false;
+        s.keep(a);
+        bool keep;
+        if (it->fn == VAL_NONE) {
+          keep = pyl_truthy(vm, a);  // None = 完整真值过滤（CPython 同）
+        } else {
+          Value r;
+          int rc = pyl_pcall(vm, it->fn, &a, 1, &r);
+          if (rc) {
+            if (exc_is(vm, r, EXC_STOPITER)) return false;
+            pyl_throw(vm, r);
+          }
+          s.keep(r);
+          keep = pyl_truthy(vm, r);
+        }
+        if (keep) { *out = a; return true; }
+      }
+    }
+    case 3: {  // zip
+      if (it->n == 0) return false;  // zip()：零源恒空迭代器（CPython 同）
+      ScratchMem sc;
+      Value d0 = VAL_NONE;  // n==0（zip()）的占位——空元组构造不读内容
+      Value* args = it->n ? (Value*)sc.get(vm, (size_t)it->n * sizeof(Value)) : &d0;
+      int32_t failed = -1;
+      for (int32_t i = 0; i < it->n; i++) {
+        if (!pyl_iternext(vm, its[i], &args[i])) { failed = i; break; }
+        s.keep(args[i]);
+      }
+      if (failed >= 0) {
+        sc.release(vm);
+        if (!it->strict) return false;
+        if (failed > 0) {  // 短侧：CPython 立即报错、不扫其余（3.12 bltinmodule.c 同型）
+          if (failed == 1)
+            pyl_error(vm, EXC_VALUE, "zip() argument %d is shorter than argument %d", failed + 1, failed);
+          pyl_error(vm, EXC_VALUE, "zip() argument %d is shorter than arguments 1-%d", failed + 1, failed);
+        }
+        for (int32_t j = 1; j < it->n; j++) {  // 长侧：按序扫，首个仍产出者即报
+          Value extra;
+          if (pyl_iternext(vm, its[j], &extra)) {
+            if (j == 1)
+              pyl_error(vm, EXC_VALUE, "zip() argument %d is longer than argument %d", j + 1, j);
+            pyl_error(vm, EXC_VALUE, "zip() argument %d is longer than arguments 1-%d", j + 1, j);
+          }
+        }
+        return false;  // 其余全耗尽 → 正常结束（CPython 同）
+      }
+      *out = v_ptrv(pyl_new_tuple(vm, args, (uint32_t)it->n));
+      sc.release(vm);
+      return true;
+    }
+    default: {  // callable iterator：fn() == sentinel 即停（== 走 pyl_eq 全语义）
+      Value d0 = VAL_NONE;
+      Value r;
+      int rc = pyl_pcall(vm, it->fn, &d0, 0, &r);
+      if (rc) {
+        if (exc_is(vm, r, EXC_STOPITER)) return false;
+        pyl_throw(vm, r);
+      }
+      s.keep(r);
+      if (pyl_eq(vm, r, it->sentinel)) return false;
+      *out = r;
+      return true;
+    }
+  }
+}
+
+static Value n_callable(VM& vm, uint32_t args_base, int nargs, Dict*);
+
 static Value n_iter(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  NARGC(nargs, 1);
-  return pyl_getiter(vm, ARG(0));
+  if (nargs == 1) return pyl_getiter(vm, ARG(0));
+  if (nargs == 2) {  // iter(callable, sentinel)（2026-11-28 迭代器语义轮）：产值 == sentinel 即停
+    if (n_callable(vm, args_base, 1, nullptr) != VAL_TRUE)
+      pyl_error(vm, EXC_TYPE, "iter(object, sentinel): object must be callable");
+    return nat_make(vm, 4, 0, ARG(0), ARG(1), 0, nullptr);
+  }
+  pyl_error(vm, EXC_TYPE, "iter expected at most 2 arguments, got %d", nargs);
 }
 
 static Value n_next(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -2295,35 +2407,32 @@ static Value n_all(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return VAL_TRUE;
 }
-static Value n_zip(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  if (nargs == 0) return v_ptrv(pyl_new_list(vm));
+static Value n_zip(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  bool strict = false;
+  if (kw && kw->esize) {  // strict 仅关键字（CPython 位置传 True 由可迭代检查报 "'bool' object is not iterable"）
+    for (uint32_t i = 0; i < kw->esize; i++) {  // nokeep: 键/值只读名与真值，不入新容器
+      if (kw->entries[i].k == VAL_UNDEF) continue;
+      Value k = kw->entries[i].k, kv = kw->entries[i].v;
+      if (v_is_ptr(k) && v_ptr(k)->tt == T_STR && str_eq((Str*)v_ptr(k), pyl_str_c(vm, "strict"))) {
+        strict = pyl_truthy(vm, kv);  // 非常规真值对象走 __bool__（CPython PyObject_IsTrue 同型）
+      } else {
+        Str* sn = v_is_ptr(k) && v_ptr(k)->tt == T_STR ? (Str*)v_ptr(k) : nullptr;
+        pyl_error(vm, EXC_TYPE, "zip() got an unexpected keyword argument '%.*s'",
+                  sn ? (int)sn->len : 1, sn ? sn->data : "?");
+      }
+    }
+  }
   if (nargs > SCRATCH_MAX_N) pyl_error(vm, EXC_TYPE, "zip() too many iterables");
-  ScratchMem isc, vsc;
-  Value* iters = (Value*)isc.get(vm, (size_t)nargs * sizeof(Value));  // 暂存走堆（同 n_map）
-  RootScope s(vm);  // 迭代器（变长）/ out 由作用域回收；每轮的各迭代器产出另开轮内作用域
-  // 逐个入作用域（2026-11-24 GC 中止定谳轮，对齐 n_map）：getiter 可跑用户 __iter__——
-  // 后位迭代器创建窗会收走前位 fresh 迭代器（原"iters 集元组"整建后才挂根同窗）
+  ScratchMem isc;
+  Value* iters = nargs ? (Value*)isc.get(vm, (size_t)nargs * sizeof(Value)) : nullptr;
+  RootScope s(vm);
   for (int i = 0; i < nargs; i++) {  // nokeep: 每轮一个迭代器（个数为界），已由 s.keep 显式挂根
     iters[i] = pyl_getiter(vm, ARG(i));
     s.keep(iters[i]);
   }
-  List* out = pyl_new_list(vm);
-  s.keep(v_ptrv(out));
-  Value* vals = (Value*)vsc.get(vm, (size_t)nargs * sizeof(Value));
-  while (true) {
-    KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
-    int got = 0;
-    RootScope iter(vm);  // 本轮产出：后续 iternext（用户 __next__）/ 元组 ctor 均可触发 GC；轮末回收
-    for (; got < nargs; got++) {  // nokeep: 所在外层循环每轮有 KeepRelease；这里一轮一个迭代器（个数为界）
-      if (!pyl_iternext(vm, iters[got], &vals[got])) break;
-      iter.keep(vals[got]);
-    }
-    if (got < nargs) break;
-    list_push(vm, out, v_ptrv(pyl_new_tuple(vm, vals, (uint32_t)nargs)));
-  }
+  Value r = nat_make(vm, 3, strict ? 1 : 0, VAL_NONE, VAL_NONE, nargs, iters);
   isc.release(vm);
-  vsc.release(vm);
-  return v_ptrv(out);
+  return r;
 }
 
 // super([cls, obj])：两参精确；零参取当前帧首参（self 或 cls），起点类 = "持有当前执行函数"的类，
@@ -3140,6 +3249,11 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->prim_types[PK_WEAKREF] = new_prim_type(*vm, "ReferenceType", PK_WEAKREF);
   vm->prim_types[PK_METHOD] = new_prim_type(*vm, "method", PK_METHOD);  // 脚本函数的绑定方法
   vm->prim_types[PK_MEMVIEW] = new_prim_type(*vm, "memoryview", PK_MEMVIEW);  // 本次轮
+  // 惰性原生迭代器四型（2026-11-28 迭代器语义轮）——CPython 同名类型对象；方法表为空
+  vm->prim_types[PK_MAP] = new_prim_type(*vm, "map", PK_MAP);
+  vm->prim_types[PK_FILTER] = new_prim_type(*vm, "filter", PK_FILTER);
+  vm->prim_types[PK_ZIP] = new_prim_type(*vm, "zip", PK_ZIP);
+  vm->prim_types[PK_CALLABLEITER] = new_prim_type(*vm, "callable_iterator", PK_CALLABLEITER);
   // 带所属模块的内建类型（CPython：repr 是 <class 're.Pattern'>、__module__ 是 're'）：类字典里的
   // __module__ 条目先于内建类型恒 'builtins' 的合成值
   static const struct { PrimKind k; const char* mod; } OWNED[] = {
@@ -3221,6 +3335,8 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
           {PK_CLASSMETHOD, 21762},  {PK_STATICMETHOD, 21762},  {PK_SLICE, 20738},
           {PK_SUPER, 21762},        {PK_WEAKREF, 23810},       {PK_METHOD, 22914},
           {PK_MEMVIEW, 20770},
+          {PK_MAP, 546050},         {PK_FILTER, 546050},       {PK_ZIP, 546050},
+          {PK_CALLABLEITER, 545154},  // 惰性原生迭代器四型（2026-11-28，CPython 3.12.8 实测）
       };
       for (const auto& e : TF_VALUE) {
         Type* t = vm->prim_types[e.k];
