@@ -14,17 +14,22 @@ class partial:
         merged.update(kw2)
         return self._fn(*self._a, *a2, **merged)
 class _LruWrapper:  # C9：收 kwargs + maxsize 淘汰 + cache_info（原无界且拒 kw）
-    def __init__(self, fn, maxsize):
+    def __init__(self, fn, maxsize, typed=False):
         self._fn = fn
         self._maxsize = maxsize
+        self._typed = typed
         self._cache = {}
         self._order = []
         self._hits = 0
         self._misses = 0
+    def _key(self, a, items):
+        if self._typed:
+            return (tuple((x, type(x)) for x in a), tuple((k, v, type(v)) for k, v in items))
+        return (a, tuple(items))
     def __call__(self, *a, **kw):
         items = list(kw.items())
         items.sort()
-        key = (a, tuple(items))
+        key = self._key(a, items)
         if key in self._cache:
             self._hits = self._hits + 1
             return self._cache[key]
@@ -43,9 +48,9 @@ class _LruWrapper:  # C9：收 kwargs + maxsize 淘汰 + cache_info（原无界�
         self._order = []
         self._hits = 0
         self._misses = 0
-def lru_cache(fn=None, maxsize=128):
+def lru_cache(fn=None, maxsize=128, typed=False):
     def deco(f):
-        return _LruWrapper(f, maxsize)
+        return _LruWrapper(f, maxsize, typed)
     if fn is None:
         return deco
     return deco(fn)
@@ -71,10 +76,29 @@ def cmp_to_key(cmp):
     （键对象经实例字段持 cmp——类体方法不闭包捕获外层局部名，存量作用域行为）"""
     return lambda ob: _CmpKey(ob, cmp)
 
-def wraps(wrapped):
-    """CPython 兼容占位：函数对象暂不可挂任意属性（承载基建缺口），
-    本装饰器为恒等 no-op——装饰面可用，属性复制待缺口补齐后启用。"""
+def wraps(wrapped, assigned=('__module__', '__name__', '__qualname__', '__doc__'),
+          updated=('__dict__',)):
+    """CPython 语义：把 wrapped 的元数据复制到 wrapper（assigned=覆盖；updated=字典合并）。
+    函数对象已支持挂属性（阶段 1 的 Function.attrs）与槽位覆写（阶段 5 的 __name__ 等）。"""
     def deco(wrapper):
+        for attr in assigned:
+            try:
+                v = getattr(wrapped, attr)
+            except AttributeError:
+                pass
+            else:
+                try:
+                    setattr(wrapper, attr, v)
+                except (AttributeError, TypeError):
+                    pass
+        for attr in updated:
+            try:
+                d = getattr(wrapped, attr)
+            except AttributeError:
+                continue
+            d2 = getattr(wrapper, attr, None)
+            if isinstance(d, dict) and isinstance(d2, dict):
+                d2.update(d)
         return wrapper
     return deco
 

@@ -104,16 +104,42 @@ class deque:
         return len(self._q) - self._h
     def __iter__(self):
         return iter(list(self._q[self._h:]))
-def namedtuple(name, fields):
+def namedtuple(name, fields, *, rename=False, defaults=None, module=None):
     if isinstance(fields, str):
         fl = fields.replace(',', ' ').split()
     else:
         fl = list(fields)
-    def __init__(self, *vals):
-        if len(vals) != len(fl):
-            raise TypeError(name + ' expects ' + str(len(fl)) + ' values')
+    if rename:  # 非法字段名（关键字/重复/非标识符）改名 _N（N 从 0，CPython 同）
+        import keyword
+        def _isident(s):
+            if not s:
+                return False
+            if not (('a' <= s[0] <= 'z') or ('A' <= s[0] <= 'Z') or s[0] == '_'):
+                return False
+            for c in s[1:]:
+                if not (('a' <= c <= 'z') or ('A' <= c <= 'Z') or ('0' <= c <= '9') or c == '_'):
+                    return False
+            return True
+        seen = set()
         for i in range(len(fl)):
-            setattr(self, fl[i], vals[i])
+            f = fl[i]
+            if (not _isident(f) or keyword.iskeyword(f) or f.startswith('_') or f in seen):
+                fl[i] = '_' + str(i)
+            seen.add(fl[i])
+    def __init__(self, *vals, **kw):
+        if len(vals) > len(fl):
+            raise TypeError(name + ' expects at most ' + str(len(fl)) + ' values')
+        # 缺省值：defaults 给最后 len(defaults) 个字段
+        given = list(vals)
+        ndef = len(defaults) if defaults is not None else 0
+        for i in range(len(fl)):
+            if i < len(vals):
+                v = vals[i]
+            elif len(fl) - i <= ndef:
+                v = defaults[ndef - (len(fl) - i)]
+            else:
+                raise TypeError(name + ' missing ' + str(len(fl) - len(vals)) + ' required positional argument(s)')
+            setattr(self, fl[i], v)
     def __repr__(self):
         parts = []
         for f in fl:
@@ -156,7 +182,30 @@ def namedtuple(name, fields):
           '__iter__': __iter__, '__len__': __len__, '__getitem__': __getitem__,
           '_replace': _replace,
           '_make': classmethod(lambda cls, it: cls(*list(it)))}
+    if module is not None:
+        ns['__module__'] = module
     return __create_class__(name, (), ns)
+
+
+class OrderedDict(dict):
+    """保持插入序的字典（本解释器 dict 已是插入序，故是 dict 子类，补 CPython 的 move_to_end 等）。"""
+    def move_to_end(self, key, last=True):
+        v = self[key]
+        del self[key]
+        self[key] = v
+
+    def popitem(self, last=True):
+        if not self:
+            raise KeyError('dictionary is empty')
+        k = (list(self.keys())[-1] if last else list(self.keys())[0])
+        v = self[k]
+        del self[k]
+        return (k, v)
+
+    def __repr__(self):
+        if not self:
+            return 'OrderedDict()'
+        return 'OrderedDict(' + repr(dict(self)) + ')'
 
 # ---- 2026-11-22 借鉴轮 B 补件：Counter 算术族 ----
 def _ctr_merge(a, b, keep, combine):

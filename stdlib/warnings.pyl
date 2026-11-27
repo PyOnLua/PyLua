@@ -1,0 +1,81 @@
+# warnings —— 警告框架（CPython _py_warnings.py 的裁剪版；typing 轮阶段 7）
+# 与 CPython 的差别（记档）：①输出无文件名 / 行号（无 sys._getframe，只有 _getframemodulename）——
+# 格式为 "类别名: 消息"；②过滤器只支持 action 的 ignore/default/error/always，不做 message/module 匹配；
+# ③DeprecationWarning 不做"仅 __main__ 显示"的模块级默认过滤（default 即显示）。typing 的弃用路径
+# 只需 warn/_deprecated/catch_warnings 能工作，功能不受影响。
+import sys
+
+# 异常类在 _prelude（Warning/UserWarning/DeprecationWarning/... 11 类）
+_filters = [('default', None)]  # (action, category)
+
+
+def _match(action, category):
+    for act, cat in reversed(_filters):
+        if cat is not None and not issubclass(category, cat):
+            continue
+        return act
+    return 'default'
+
+
+def warn(message, category=UserWarning, stacklevel=1):
+    action = _match(None, category)
+    if action == 'ignore':
+        return
+    if action == 'error':
+        raise category(message)
+    print('%s: %s' % (category.__name__, message), file=sys.stderr)
+
+
+def _deprecated(name, *, remove=(3, 0), alternative=None):
+    warn('%s is deprecated and slated for removal in Python %d.%d%s' %
+         (name, remove[0], remove[1],
+          ('; use %s instead' % alternative if alternative else '')),
+         DeprecationWarning, stacklevel=3)
+
+
+def simplefilter(action, category=Warning, lineno=0, append=False):
+    if append:
+        _filters.append((action, category))
+    else:
+        _filters.insert(0, (action, category))
+
+
+def filterwarnings(action, message='', category=Warning, module='', lineno=0, append=False):
+    simplefilter(action, category, append=append)
+
+
+def resetwarnings():
+    _filters[:] = [('default', None)]
+
+
+def formatwarning(message, category, filename, lineno, line=None):
+    return '%s: %s' % (category.__name__, message)
+
+
+def showwarning(message, category, filename, lineno, file=None, line=None):
+    if file is None:
+        file = sys.stderr
+    print('%s: %s' % (category.__name__, message), file=file)
+
+
+class catch_warnings:
+    """上下文管理器：进入时保存过滤器、可选追加 action/category；退出恢复。"""
+    def __init__(self, *, record=False, module=None, action=None, category=Warning):
+        self._module = module
+        self._action = action
+        self._category = category
+        self._saved = None
+
+    def __enter__(self):
+        self._saved = list(_filters)
+        if self._action is not None:
+            _filters.insert(0, (self._action, self._category))
+        return self
+
+    def __exit__(self, *exc):
+        _filters[:] = self._saved
+        return False
+
+
+defaultaction = 'default'
+filters = _filters
