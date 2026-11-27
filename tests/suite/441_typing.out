@@ -1,0 +1,22 @@
+typing.List[int] typing.Dict[str, int] int | None int | str typing.Any
+True
+typing.Callable[[int], str]
+~T +T_co ~U ~V
+(<class 'int'>, <class 'str'>) <class 'int'> False
+~T | int list[~T]
+__main__.Box[int] (~T,) True
+{'x': <class 'int'>, 'y': <class 'str'>, 'return': <class 'bool'>}
+{'a': <class 'int'>, 'b': <class 'str'>}
+{'x': typing.List[int], 'return': str | None}
+{'x': <class 'int'>, 'y': typing.List[str]}
+Pt(x=1, y=2) ('x', 'y') 1
+{'name': <class 'str'>, 'year': <class 'int'>} {'name': 'x', 'year': 1}
+UserId <class 'int'>
+True True
+<class 'list'> (<class 'int'>,)
+<class 'typing.Union'> (<class 'int'>, <class 'str'>)
+<class 'typing.Union'>
+<class 'typing.Union'> (<class 'int'>, <class 'NoneType'>)
+x
+1 a
+{'x': typing.ClassVar[int]} typing.Final[int] typing.Literal[1, 2, 'a'] typing.Annotated[int, 'm'] typing.TypeGuard[int]
