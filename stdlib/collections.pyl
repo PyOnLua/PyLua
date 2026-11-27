@@ -177,14 +177,20 @@ def namedtuple(name, fields, *, rename=False, defaults=None, module=None):
         if kw:
             raise ValueError('Got unexpected field names: ' + str(list(kw.keys())))
         return type(self)(*vals)
-    ns = {'__init__': __init__, '__repr__': __repr__, '__eq__': __eq__, '__hash__': __hash__,
+    def __new__(_cls, *args, **kwargs):
+        # Python 函数形态的 __new__（CPython namedtuple 的 __new__ 同样是脚本函数）——typing 的
+        # _make_nmtuple 要在 `nm_tpl.__new__.__annotate__` 上挂字段注解，内建 __new__ 不支持设属性。
+        # tuple 子类：载荷 = 位置实参一次建好（阶段 4 内建继承）；字段默认值由 __init__ 补到实例属性。
+        return tuple.__new__(_cls, args)
+    ns = {'__init__': __init__, '__new__': __new__, '__repr__': __repr__, '__eq__': __eq__,
+          '__hash__': __hash__,
           '_fields': tuple(fl), '_asdict': _asdict,
           '__iter__': __iter__, '__len__': __len__, '__getitem__': __getitem__,
           '_replace': _replace,
           '_make': classmethod(lambda cls, it: cls(*list(it)))}
     if module is not None:
         ns['__module__'] = module
-    return __create_class__(name, (), ns)
+    return __create_class__(name, (tuple,), ns)
 
 
 class OrderedDict(dict):
