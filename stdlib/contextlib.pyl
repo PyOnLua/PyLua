@@ -1,6 +1,28 @@
 # contextlib（2026-11-22 借鉴轮 B）：@contextmanager / suppress / closing /
 # ExitStack / nullcontext —— with 语句的函数式入口与组合工具（D9 脚本库）
 
+class AbstractContextManager:
+    """抽象基类：__enter__/__exit__ 的最小实现（typing.ContextManager 的 origin）。"""
+    __slots__ = ()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return None
+
+
+class AbstractAsyncContextManager:
+    """异步上下文管理器的抽象基类（typing.AsyncContextManager 的 origin）。"""
+    __slots__ = ()
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return None
+
+
 class _GeneratorContextManager:
     def __init__(self, gen):
         self._gen = gen
