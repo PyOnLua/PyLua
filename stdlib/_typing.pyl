@@ -9,6 +9,12 @@ TypeVarTuple = __TypeVarTuple__
 TypeAliasType = __TypeAliasType__
 NoDefault = __NoDefault__
 
+import types
+# CPython 3.15：typing.Union 与 types.UnionType 是同一个类（C 的 _typing.Union）——这里直接指向它，
+# 保证 isinstance(int | str, Union) 为真、get_origin/get_args 命中（阶段 8 起）。Union[int, str]
+# 的下标由 types.UnionType.__class_getitem__ 提供。
+Union = types.UnionType
+
 
 def _idfunc(x):
     return x
@@ -48,18 +54,6 @@ class ParamSpecKwargs:
         return self.__origin__.__name__ + '.kwargs'
 
 
-class Union:
-    """Union[int, str] → types.UnionType（折叠）。typing.Union 的本体（类）。"""
-    def __class_getitem__(cls, args):
-        import types
-        if isinstance(args, tuple):
-            return types._make_union(*args)
-        return types._make_union(args)
-
-    def __repr__(self):
-        return 'typing.Union'
-
-
 class Generic:
     """泛型基类：class C(Generic[T]) 的基，Generic[int] 是泛型别名。"""
     def __class_getitem__(cls, args):
@@ -82,8 +76,5 @@ class Generic:
 Generic.__name__ = 'Generic'
 Generic.__qualname__ = 'Generic'
 Generic.__module__ = 'typing'
-Union.__name__ = 'Union'
-Union.__qualname__ = 'Union'
-Union.__module__ = 'typing'
 ParamSpecArgs.__name__ = 'ParamSpecArgs'
 ParamSpecKwargs.__name__ = 'ParamSpecKwargs'

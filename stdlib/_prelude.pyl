@@ -370,6 +370,15 @@ class __NoDefaultType__:
 __NoDefault__ = __NoDefaultType__()
 
 
+def _thunk_value(t):
+    # 上界/默认值两种来源：PEP 695 语法由编译器传 thunk（<dflt> 函数，取属性时才求值）；直接
+    # typing.TypeVar(bound=…/default=…) 传的是值（类型对象等）。thunk 是 function——调用求值，
+    # 其余原样返回。
+    if t is not None and type(t).__name__ == 'function':
+        return t()
+    return t
+
+
 class __TypeVar__:
     """类型变量（PEP 695 语法建的，或 typing.TypeVar(...) 建的）。按对象身份比较 / 哈希（默认语义）。"""
     def __init__(self, name, *constraints, bound=None, default=None, covariant=False, contravariant=False):
@@ -385,11 +394,12 @@ class __TypeVar__:
 
     @property
     def __bound__(self):
-        return self._bound_thunk() if self._bound_thunk is not None else None
+        return _thunk_value(self._bound_thunk)
 
     @property
     def __default__(self):
-        return self._default_thunk() if self._default_thunk is not None else __NoDefault__
+        d = _thunk_value(self._default_thunk)
+        return d if d is not None else __NoDefault__
 
     def has_default(self):
         return self._default_thunk is not None
@@ -431,7 +441,8 @@ class __ParamSpec__:
 
     @property
     def __default__(self):
-        return self._default_thunk() if self._default_thunk is not None else __NoDefault__
+        d = _thunk_value(self._default_thunk)
+        return d if d is not None else __NoDefault__
 
     def has_default(self):
         return self._default_thunk is not None
@@ -461,7 +472,8 @@ class __TypeVarTuple__:
 
     @property
     def __default__(self):
-        return self._default_thunk() if self._default_thunk is not None else __NoDefault__
+        d = _thunk_value(self._default_thunk)
+        return d if d is not None else __NoDefault__
 
     def has_default(self):
         return self._default_thunk is not None
