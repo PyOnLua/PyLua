@@ -1795,6 +1795,10 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
     }
     if (o->tt == T_MODULE) {
       Module* m = (Module*)o;
+      if (dunder_name(name, 8) && str_eq(name, pyl_str_c(vm, "__dict__"))) {  // 模块命名空间（CPython 同）
+        *out = v_ptrv(m->globals);
+        return true;
+      }
       if (dunder_name(name, 7) && str_eq(name, pyl_str_c(vm, "__annotations__"))) {  // PEP 649：惰性
         *out = module_annotations(vm, m);
         return true;
@@ -2430,6 +2434,8 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
     }
     if (o->tt == T_MODULE) {
       Module* m = (Module*)o;
+      if (dunder_name(name, 8) && str_eq(name, pyl_str_c(vm, "__dict__")))  // 模块命名空间（CPython 同）
+        return v_ptrv(m->globals);
       if (dunder_name(name, 7) && str_eq(name, pyl_str_c(vm, "__annotations__")))  // PEP 649：惰性
         return module_annotations(vm, m);
       Value out;
