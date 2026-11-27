@@ -165,6 +165,8 @@ enum TypeTag : uint8_t {
               // owner 以 Value 持有（trav 挂根），data 是基数据区偏移快照——bytearray 导出计数
               //（exports>0 禁一切变长，CPython 同款 BufferError）保证块不搬移，bytes 本身
               // 不可变 → 指针恒有效
+  T_NATITER,  // 惰性原生迭代器（2026-11-28 迭代器语义轮，尾部追加）：map/filter/zip/
+              // iter(callable, sentinel) 四型共用——kind 分派见 NatIter 结构注
   T_COUNT
 };
 
@@ -272,6 +274,20 @@ enum VMTypeFlags : uint32_t { TF_HAS_NEW = 1,     // MRO 里有 object 之外的
 struct Instance { GCObject h; Type* type; Dict* attrs; uint32_t attrs_version; Value payload; };
 struct Module   { GCObject h; Str* name; Dict* globals; };
 struct Iter     { GCObject h; Value src; int64_t pos; uint64_t gen; };
+// 惰性原生迭代器（2026-11-28 迭代器语义轮，尾部追加）：map/filter/zip/iter(callable, sentinel)
+// 的共用载体——CPython 四个专有迭代器折成一个 tag + kind 分派；类型名经 PK 分流出 map /
+// filter / zip / callable_iterator 四个类型对象（type(map(...)) 报 'map'，CPython 同）。
+// its 尾部内联 n 个子迭代器（map n≥1 / filter 恒 1 / zip 0..N / callable 0）；fn、sentinel
+// 按 kind 取用（fn/sentinel/its 全是 Value——trav 挂根）；strict 仅 zip。
+// 耗尽后恒停（不复位）；函数/谓词抛 StopIteration = 耗尽信号（CPython list(map(...)) 实测
+// 吞掉不传播——消费端把该 StopIteration 视作迭代结束）
+struct NatIter  { GCObject h; uint8_t kind;   // 1=map 2=filter 3=zip 4=callable
+                  uint8_t strict;             // zip strict=（关键字实参，CPython 位置传 True 走可迭代检查报错）
+                  Value fn;                   // map 变换 / filter 谓词（VAL_NONE=真值过滤）/ callable
+                  Value sentinel;             // callable 形的停止值（== 比较）
+                  int32_t n;                  // 子迭代器个数
+                  Value its[]; };
+inline Value* ni_its(NatIter* it) { return (Value*)((char*)it + sizeof(NatIter)); }
 // super() 代理：沿 obj 的 MRO 从 cls 之后查找。bind：取到的方法绑定到谁（VAL_UNDEF = 绑定到 obj）。
 // 元类方法里需要它——super().__call__ 沿元类的 MRO 找到 type.__call__，但绑定到方法的首参 cls
 //（被实例化的类；CPython: f.__self__ is cls），而 obj 是元类本身（查找范围的依据）
@@ -398,6 +414,8 @@ enum PrimKind : uint8_t {
   PK_METHOD,  // 脚本函数的绑定方法（T_BOUND 且 func 是 T_FUNCTION）；内建函数的绑定方法仍是
               // PK_BOUND（= builtin_function_or_method，与 PK_NATIVEFN 同一个类型对象）
   PK_MEMVIEW,  // memoryview（本次轮，尾部追加；方法表 methods.cpp）
+  PK_MAP, PK_FILTER, PK_ZIP, PK_CALLABLEITER,  // 惰性原生迭代器四型（2026-11-28 迭代器语义轮；
+               // 类型名 map/filter/zip/callable_iterator——CPython 同名；方法表空）
   PK_MAX
 };
 
@@ -1070,6 +1088,9 @@ void  pyl_delitem(VM& vm, Value obj, Value key);
 
 Value pyl_getiter(VM& vm, Value v);                        // 迭代器/可迭代对象
 bool  pyl_iternext(VM& vm, Value iter, Value* out);        // false=耗尽；实例 __next__ 经此调用
+// 惰性原生迭代器（T_NATITER，2026-11-28 迭代器语义轮）单步推进——定义在 runtime.cpp（用
+// ScratchMem/pyl_pcall）。self 由调用方 PinGuard 钉住（fn/谓词/子迭代器 __next__ 跨重入）
+bool  natiter_next(VM& vm, Value self, Value* out);
 Value pyl_getiter(VM& vm, Value v, uint32_t dst);          // B 轨
 bool  pyl_iternext(VM& vm, Value iter, Value* out, uint32_t dst);  // B 轨：命中写 out
 
