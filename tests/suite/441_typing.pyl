@@ -1,0 +1,84 @@
+# 441: typing 包核心 + 高级面（CPython 3.15.2 对拍；typing 轮阶段 8/9）。
+# 覆盖：泛型别名 / Union / TypeVar / Generic / get_type_hints（含字符串注解）/ NamedTuple /
+# TypedDict / NewType / Protocol 运行时 / get_origin·get_args / cast·overload·Final·ClassVar·Literal·Annotated·TypeGuard。
+import typing
+from typing import (List, Dict, Optional, Union, Any, Callable, TypeVar, Generic,
+                    get_type_hints, get_origin, get_args, NamedTuple, TypedDict,
+                    NewType, Protocol, runtime_checkable, cast, overload, Final,
+                    ClassVar, Literal, Annotated, TypeGuard)
+
+# 泛型别名
+print(List[int], Dict[str, int], Optional[int], Union[int, str], Any)
+print(Union[int, str] == Union[str, int])
+print(Callable[[int], str])
+
+# TypeVar
+T = TypeVar('T')
+U = TypeVar('U', int, str)
+V = TypeVar('V', bound=int)
+T_co = TypeVar('T_co', covariant=True)
+print(repr(T), repr(T_co), repr(U), repr(V))
+print(U.__constraints__, V.__bound__, T.__infer_variance__)
+print(repr(T | int), repr(list[T]))
+
+# Generic 类
+class Box(Generic[T]):
+    def __init__(self, v): self.v = v
+print(Box[int], Box.__parameters__, Box[int].__origin__ is Box)
+
+# get_type_hints
+def f(x: int, y: str = 'a') -> bool: return True
+print(get_type_hints(f))
+class Base:
+    a: int
+    def m(self, x: List[int]) -> Optional[str]: ...
+class Sub(Base):
+    b: str = 'x'
+print(get_type_hints(Sub))
+print(get_type_hints(Sub.m))
+class S:
+    x: 'int'
+    y: 'List[str]'
+print(get_type_hints(S))
+
+# NamedTuple
+class Pt(NamedTuple):
+    x: int
+    y: int = 0
+print(Pt(1, 2), Pt._fields, Pt(1, 2)[0])
+
+# TypedDict
+class Movie(TypedDict):
+    name: str
+    year: int
+print(Movie.__annotations__, Movie(name='x', year=1))
+
+# NewType
+UserId = NewType('UserId', int)
+print(UserId.__name__, UserId.__supertype__)
+
+# Protocol 运行时
+@runtime_checkable
+class HasLen(Protocol):
+    def __len__(self) -> int: ...
+class Impl:
+    def __len__(self): return 3
+print(isinstance(Impl(), HasLen), isinstance([], HasLen))
+
+# get_origin / get_args
+print(get_origin(List[int]), get_args(List[int]))
+print(get_origin(Union[int, str]), get_args(Union[int, str]))
+print(get_origin(int | str))
+print(get_origin(Optional[int]), get_args(Optional[int]))
+
+# 杂项
+print(cast(int, 'x'))
+@overload
+def ov(x: int) -> int: ...
+@overload
+def ov(x: str) -> str: ...
+def ov(x): return x
+print(ov(1), ov('a'))
+class CF:
+    x: ClassVar[int] = 0
+print(get_type_hints(CF), Final[int], Literal[1, 2, 'a'], Annotated[int, 'm'], TypeGuard[int])
