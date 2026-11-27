@@ -281,9 +281,16 @@ class GenericAlias:
 
 
 class UnionType:
-    """int | str 之类联合类型（只能经 | 产生，不直接构造——CPython 同）。"""
+    """int | str 之类联合类型（只能经 | 产生，不直接构造——CPython 同）。CPython 3.15 里 typing.Union
+    与 types.UnionType 是同一个类（C 的 _typing.Union）；_typing.pyl 里 `Union = types.UnionType`。"""
     def __init__(self, *args):
         raise TypeError("cannot create 'typing.Union' instances")
+
+    def __class_getitem__(cls, args):
+        # Union[int, str] → _make_union（折叠）；Union[int] → int
+        if isinstance(args, tuple):
+            return _make_union(*args)
+        return _make_union(args)
 
     def __or__(self, other):
         return _make_union(self, other)
