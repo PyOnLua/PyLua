@@ -1388,6 +1388,8 @@ static Value js_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   NA1();
   Str* s = nullptr;  // R12：规范 §8 创建即 nullptr
+  if (v_is_memview(ARG(0)))
+    pyl_error(vm, EXC_TYPE, "the JSON object must be str, bytes or bytearray, not memoryview");
   if (v_is_byteslike(ARG(0))) {
     // v0.11：收 bytes/bytearray——BOM 嗅探（CPython 语义），无 BOM 默认 UTF-8。
     // utf-16/32 嗅探后统一走无后缀名（解码器自识别方向并剥 BOM）；

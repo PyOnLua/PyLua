@@ -1,0 +1,90 @@
+# 444: bytearray 导出计数门禁与 released 语义（CPython 3.15.2 对拍）：视图存在期间
+# append/extend/+=/del/变长切片赋值/*= 抛 BufferError 且对象不变；同长切片赋值与内容写
+# 放行；release 后恢复；同一基对象多视图共享计数；bytes 基对象无计数概念。
+def attempt(label, fn):
+    try:
+        r = fn()
+        print(label, '->', r)
+    except Exception as e:
+        print(label, '->', type(e).__name__ + ':', e)
+
+b = bytearray(b'abcdef')
+m = memoryview(b)
+attempt('append', lambda: b.append(49))
+attempt('extend', lambda: b.extend(b'xy'))
+attempt('iadd', lambda: exec("b += b'z'"))
+attempt('iadd empty', lambda: exec("b += b''"))
+attempt('del item', lambda: exec("del b[0]"))
+attempt('del slice', lambda: exec("del b[1:3]"))
+attempt('grow assign', lambda: exec("b[0:1] = b'AB'"))
+attempt('imul', lambda: exec("b *= 2"))
+attempt('imul 1', lambda: exec("b *= 1"))
+attempt('same assign', lambda: exec("b[0:2] = b'AB'"))
+attempt('content set', lambda: exec("b[0] = 65"))
+print('after:', bytes(b))
+m.release()
+b.append(49)
+print('after release append:', bytes(b))
+b += b'z'
+print('after release iadd:', bytes(b))
+
+b2 = bytearray(b'ab')
+m1 = memoryview(b2)
+m2 = memoryview(m1)          # 共享基对象：两份导出
+m3 = m1[0:1]                 # 切片也是一份导出
+attempt('two views append', lambda: b2.append(1))
+m1.release()
+attempt('one left append', lambda: b2.append(1))
+m2.release()
+attempt('slice left append', lambda: b2.append(1))
+m3.release()
+b2.append(1)
+print('all released:', bytes(b2))
+
+c = bytearray(b'abc')
+mc = memoryview(c)
+cc = mc.toreadonly()         # 派生视图各持一份导出
+attempt('derived append', lambda: c.append(1))
+mc.release()
+attempt('derived-only append', lambda: c.append(1))
+cc.release()
+c.append(1)
+print('derived all released:', bytes(c))
+
+d = bytearray(b'abc')
+md = memoryview(d)
+md[0] = 88                   # 内容写放行
+print('content write via view:', bytes(d))
+md[0:2] = b'XY'              # 同长放行
+print('same-len via view:', bytes(d))
+attempt('cross view grow', lambda: exec("md[0:2] = b'ABC'"))
+md.release()
+
+# released 视图的完整禁区
+r = memoryview(b'abcdef')
+r.release()
+attempt('rel tobytes', lambda: r.tobytes())
+attempt('rel tolist', lambda: r.tolist())
+attempt('rel idx', lambda: r[0])
+attempt('rel setitem', lambda: exec("r[0] = 1"))
+attempt('rel slice', lambda: r[0:2])
+attempt('rel len', lambda: len(r))
+attempt('rel bool', lambda: bool(r))
+attempt('rel iter', lambda: list(r))
+attempt('rel contains', lambda: 97 in r)
+attempt('rel cast', lambda: r.cast('B'))
+attempt('rel toreadonly', lambda: r.toreadonly())
+attempt('rel hex', lambda: r.hex())
+attempt('rel enter', lambda: r.__enter__())
+attempt('rel nbytes', lambda: r.nbytes)
+attempt('rel obj', lambda: r.obj)
+attempt('rel format', lambda: r.format)
+attempt('rel ctor', lambda: memoryview(r))
+attempt('rel count', lambda: r.count(97))
+print('rel eq:', r == r, r != r)
+r.release()
+print('rel re-release ok')
+try:
+    print('rel repr prefix:', repr(r)[:9])
+except Exception as e:
+    print('repr fail', e)

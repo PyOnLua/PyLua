@@ -162,6 +162,13 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       sb.putc1(vm, '}');
       return sb.finish(vm, false);
     }
+    case T_MEMVIEW: {  // <memory at 0x...> / <released memory at 0x...>（CPython 同形；str 同 repr）。
+                       // %p 本工具链无 0x 前缀——显式 0x%llx（历史坑记档）
+      MemView* mv = (MemView*)o;
+      return mv->released
+                 ? pyl_str_fmt(vm, "<released memory at 0x%llx>", (unsigned long long)(uintptr_t)o)
+                 : pyl_str_fmt(vm, "<memory at 0x%llx>", (unsigned long long)(uintptr_t)o);
+    }
     case T_MAPPINGPROXY: {  // mappingproxy({...})——外层前缀 + 底层字典的 dict repr（CPython 同形）
       MappingProxy* mp = (MappingProxy*)o;
       Value dv = v_ptrv(mp->d);

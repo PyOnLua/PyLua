@@ -1,0 +1,45 @@
+append -> BufferError: Existing exports of data: object cannot be re-sized
+extend -> BufferError: Existing exports of data: object cannot be re-sized
+iadd -> BufferError: Existing exports of data: object cannot be re-sized
+iadd empty -> None
+del item -> BufferError: Existing exports of data: object cannot be re-sized
+del slice -> BufferError: Existing exports of data: object cannot be re-sized
+grow assign -> BufferError: Existing exports of data: object cannot be re-sized
+imul -> BufferError: Existing exports of data: object cannot be re-sized
+imul 1 -> None
+same assign -> None
+content set -> None
+after: b'ABcdef'
+after release append: b'ABcdef1'
+after release iadd: b'ABcdef1z'
+two views append -> BufferError: Existing exports of data: object cannot be re-sized
+one left append -> BufferError: Existing exports of data: object cannot be re-sized
+slice left append -> BufferError: Existing exports of data: object cannot be re-sized
+all released: b'ab\x01'
+derived append -> BufferError: Existing exports of data: object cannot be re-sized
+derived-only append -> BufferError: Existing exports of data: object cannot be re-sized
+derived all released: b'abc\x01'
+content write via view: b'Xbc'
+same-len via view: b'XYc'
+cross view grow -> ValueError: memoryview assignment: lvalue and rvalue have different structures
+rel tobytes -> ValueError: operation forbidden on released memoryview object
+rel tolist -> ValueError: operation forbidden on released memoryview object
+rel idx -> ValueError: operation forbidden on released memoryview object
+rel setitem -> ValueError: operation forbidden on released memoryview object
+rel slice -> ValueError: operation forbidden on released memoryview object
+rel len -> ValueError: operation forbidden on released memoryview object
+rel bool -> ValueError: operation forbidden on released memoryview object
+rel iter -> ValueError: operation forbidden on released memoryview object
+rel contains -> ValueError: operation forbidden on released memoryview object
+rel cast -> ValueError: operation forbidden on released memoryview object
+rel toreadonly -> ValueError: operation forbidden on released memoryview object
+rel hex -> ValueError: operation forbidden on released memoryview object
+rel enter -> ValueError: operation forbidden on released memoryview object
+rel nbytes -> ValueError: operation forbidden on released memoryview object
+rel obj -> ValueError: operation forbidden on released memoryview object
+rel format -> ValueError: operation forbidden on released memoryview object
+rel ctor -> ValueError: operation forbidden on released memoryview object
+rel count -> ValueError: operation forbidden on released memoryview object
+rel eq: True False
+rel re-release ok
+rel repr prefix: <released

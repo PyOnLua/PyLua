@@ -2218,10 +2218,61 @@ static void test_gc_full_midprop() {
   mark("[gfull] done\n");
 }
 
+// memoryview（本次轮）GC 不变式：①视图死亡归还 bytearray 导出计数（GC 收走未 release 的
+// 视图后 bytearray 恢复可变长）；②trav 挂根 owner——bytearray 仅经视图可达时不被收、
+// 内容完好；③导出期 bytearray 变长被门禁拦住（BufferError）
+static void test_memview_gc() {
+  mark("[memview] enter\n");
+  VM* vm = vm_create();
+  const char* src =
+      "import gc\n"
+      "b = bytearray(b'abcdef')\n"
+      "m = memoryview(b)\n"
+      "try:\n"
+      "    b.append(49)\n"
+      "    print('WRONG-append')\n"
+      "except BufferError:\n"
+      "    print('blocked')\n"
+      "m = None\n"
+      "gc.collect()\n"
+      "b.append(49)\n"
+      "print('resumed', bytes(b))\n"
+      "holder = [memoryview(bytearray(b'xyz'))]\n"
+      "gc.collect()\n"
+      "gc.collect()\n"
+      "print(holder[0].obj is not None, holder[0][0], bytes(holder[0].obj), len(holder[0]))\n"
+      "c = bytearray(b'ab')\n"
+      "views = [memoryview(c), memoryview(c)[0:1], memoryview(c).toreadonly()]\n"
+      "try:\n"
+      "    c.append(1)\n"
+      "except BufferError:\n"
+      "    print('three-view blocked')\n"
+      "views = None\n"
+      "gc.collect()\n"
+      "c.append(1)\n"
+      "print('three released', bytes(c))\n";
+  FILE* cap = tmpfile();
+  vm->out = cap;
+  int rc = pyl_run_source(*vm, src, (uint32_t)strlen(src), "<memview-test>");
+  CHECK(rc == 0);
+  fflush(cap);
+  char buf[512] = {0};
+  fseek(cap, 0, SEEK_SET);
+  size_t gn = fread(buf, 1, sizeof buf - 1, cap);
+  (void)gn;
+  fclose(cap);
+  CHECK(strstr(buf, "blocked") == buf);
+  CHECK(strstr(buf, "resumed b'abcdef1'") != nullptr);   // 49='1'：计数归还后 append 生效
+  CHECK(strstr(buf, "True 120 b'xyz' 3") != nullptr);    // bytearray 仅经视图可达：内容完好
+  CHECK(strstr(buf, "three-view blocked") != nullptr);
+  CHECK(strstr(buf, "three released b'ab\\x01'") != nullptr);  // append(1)=字节 0x01（repr 转义）
+  vm_destroy(vm);
+  mark("[memview] done\n");
+}
+
 // 审核报告致命 18：分配失败留下的"计数非零、指针为空"的 Proto 被遍历时不崩。
 // 构造点（finish_proto / alloc_proto）已改成"指针到手才写计数"，这里是遍历侧的兜底
-static void test_half_built_proto() {
-  mark("[hproto] enter\n");
+static void test_half_built_proto() {  mark("[hproto] enter\n");
   VM* vm = vm_create();
   Proto* p = (Proto*)gc_alloc(*vm, T_PROTO, sizeof(Proto));
   memset((char*)p + sizeof(GCObject), 0, sizeof(Proto) - sizeof(GCObject));
@@ -2288,6 +2339,7 @@ int main(int argc, char** argv) {
     {"half_built_proto", test_half_built_proto},
     {"function_attrs", test_function_attrs},
     {"plc_meta_roundtrip", test_plc_meta_roundtrip},
+    {"memview_gc", test_memview_gc},
   };
   for (const Entry& e : T) {
     bool run = argc <= 1;

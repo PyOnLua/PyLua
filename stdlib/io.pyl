@@ -130,7 +130,7 @@ class BytesIO(IOBase):
         IOBase.__init__(self)
         if initial_bytes is None:
             initial_bytes = b''
-        if not isinstance(initial_bytes, bytes) and not isinstance(initial_bytes, bytearray):
+        if not isinstance(initial_bytes, (bytes, bytearray, memoryview)):
             raise TypeError('BytesIO expects bytes')
         self._b = bytes(initial_bytes)
         self._p = 0

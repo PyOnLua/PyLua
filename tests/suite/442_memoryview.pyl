@@ -1,0 +1,62 @@
+# 442: memoryview 基础语义（CPython 3.15.2 对拍）：构造与 TypeError 文案、属性族、
+# int/负数/越界索引、切片（含负步长/步长 2）派生视图、迭代、contains、eq/hash、
+# 排序 TypeError、视图×视图结构不等、writable 不可哈希、bytes 哈希一致。
+# 注：repr 含地址，不打印；type(m).__module__ 为 builtins。
+def attempt(label, fn):
+    try:
+        r = fn()
+        print(label, '->', r)
+    except Exception as e:
+        print(label, '->', type(e).__name__ + ':', e)
+
+m = memoryview(b'abcdef')
+print(type(m).__name__, type(m).__module__, type(m).__qualname__)
+attempt('ctor dict', lambda: memoryview({}))
+attempt('ctor str', lambda: memoryview('ab'))
+attempt('ctor none', lambda: memoryview())
+attempt('ctor two', lambda: memoryview(b'a', b'b'))
+print(len(m), bool(m), bool(memoryview(b'')), m[0], m[5], m[-1], m[-6])
+attempt('idx 6', lambda: m[6])
+attempt('idx -7', lambda: m[-7])
+attempt('idx str', lambda: m['a'])
+attempt('idx float', lambda: m[0.0])
+print(list(m), 98 in m, 120 in m)
+s1 = m[1:4]
+print(len(s1), s1[0], s1[-1], list(s1))
+s2 = m[::2]
+print(len(s2), list(s2), s2.strides, s2.c_contiguous)
+s3 = m[::-1]
+print(list(s3), s3.strides, s3.c_contiguous, s3.contiguous)
+print(m == b'abcdef', m == bytearray(b'abcdef'), m == m, m[0:3] == memoryview(b'abc'))
+print(m == m[0:2], m != b'abc', m == 'abcdef', 'abcdef' == m)
+attempt('lt', lambda: m < m)
+try:
+    m <= m
+except TypeError as e:
+    print('le -> TypeError (operator text engine-wide, class checked)')
+try:
+    m > b'abc'
+except TypeError as e:
+    print('gt -> TypeError (operator text engine-wide, class checked)')
+m2 = memoryview(b'abcdef')
+print(hash(m) == hash(b'abcdef'), hash(m2) == hash(m), hash(m[::2]) == hash(b'ace'))
+ba_mv = memoryview(bytearray(b'abc'))
+attempt('hash writable', lambda: hash(ba_mv))
+attempt('hash fmt h', lambda: hash(memoryview(b'ab').cast('h')))
+v = memoryview(b'abcdef')
+v.release()
+print('rel eq self:', v == v, 'rel ne:', v != b'abcdef')
+v2 = memoryview(b'abcdef')
+v2.release()
+print('rel eq rel:', v == v2, 'rel ne rel:', v != v2)
+print(m.obj is not None, m.format, m.itemsize, m.ndim, m.shape, m.strides)
+print(m.suboffsets, m.readonly, m.nbytes, m.c_contiguous, m.f_contiguous, m.contiguous)
+ba = bytearray(b'xyz')
+bm = memoryview(ba)
+print(bm.readonly, bm.obj is ba, bm.nbytes, bm.format)
+print(list(bm), bm == b'xyz', b'xyz' == bm, bm == bytearray(b'xyz'))
+e = memoryview(b'')
+print(len(e), bool(e), list(e), e == b'', e.tobytes())
+print(memoryview(b'abc').obj is not None)
+print(isinstance(m, memoryview), isinstance(ba, memoryview), type(m) is not type(ba))
+print(memoryview(m).obj is m.obj, len(memoryview(m)), memoryview(m) == m)

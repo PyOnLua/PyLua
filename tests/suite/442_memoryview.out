@@ -1,0 +1,32 @@
+memoryview builtins memoryview
+ctor dict -> TypeError: memoryview: a bytes-like object is required, not 'dict'
+ctor str -> TypeError: memoryview: a bytes-like object is required, not 'str'
+ctor none -> TypeError: memoryview() missing required argument 'object' (pos 1)
+ctor two -> TypeError: memoryview() takes at most 1 argument (2 given)
+6 True False 97 102 102 97
+idx 6 -> IndexError: index out of bounds on dimension 1
+idx -7 -> IndexError: index out of bounds on dimension 1
+idx str -> TypeError: memoryview: invalid slice key
+idx float -> TypeError: memoryview: invalid slice key
+[97, 98, 99, 100, 101, 102] True False
+3 98 100 [98, 99, 100]
+3 [97, 99, 101] (2,) False
+[102, 101, 100, 99, 98, 97] (-1,) False False
+True True True True
+False True False False
+lt -> TypeError: '<' not supported between instances of 'memoryview' and 'memoryview'
+le -> TypeError (operator text engine-wide, class checked)
+gt -> TypeError (operator text engine-wide, class checked)
+True True True
+hash writable -> ValueError: cannot hash writable memoryview object
+hash fmt h -> ValueError: memoryview: hashing is restricted to formats 'B', 'b' or 'c'
+rel eq self: True rel ne: True
+rel eq rel: False rel ne rel: True
+True B 1 1 (6,) (1,)
+() True 6 True True True
+False True 3 B
+[120, 121, 122] True True True
+0 False [] True b''
+True
+True False True
+True 6 True

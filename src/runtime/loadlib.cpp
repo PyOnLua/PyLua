@@ -318,11 +318,23 @@ static const char* x_str_data(pyl_vm*, pyl_value val, size_t* n) {
   if (n) *n = s->len;  // 字节数口径（len() 是字符数口径——头注双口径警告）
   return s->data;      // 恒 NUL 结尾（string.cpp 分配契约）
 }
-static const void* x_bytes_data(pyl_vm*, pyl_value val, size_t* n) {
+static const void* x_bytes_data(pyl_vm* v, pyl_value val, size_t* n) {
   if (n) *n = 0;
-  if (!v_is_byteslike(val)) return nullptr;
-  if (n) *n = v_bl_len(val);
-  return v_bl_data(val);
+  if (v_is_byteslike(val)) {
+    if (n) *n = v_bl_len(val);
+    return v_bl_data(val);
+  }
+  // memoryview 轮：视图同收。ABI 面无报错通道——released/非连续一律 nullptr（插件按
+  // "不接受"处理，与其它非字节类型同径）；正常视图零拷贝直通
+  if (v_is_memview(val)) {
+    VM& vm = as_vm(v);
+    const uint8_t* p = nullptr;  // R12
+    uint32_t ln;
+    if (!pyl_buffer_view(vm, val, &p, &ln)) return nullptr;
+    if (n) *n = ln;
+    return p;
+  }
+  return nullptr;
 }
 static int64_t x_as_int(pyl_vm* v, pyl_value val, int* ok) {
   int64_t out = 0;

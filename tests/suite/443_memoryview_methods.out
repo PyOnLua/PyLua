@@ -1,0 +1,47 @@
+b'abcdef' [97, 98, 99, 100, 101, 102] 616263646566
+61:62:63:64:65:66 6162:6364:6566 6162:6364:6566 61:6263646566 6162636465:66
+6564636261 65:6463:6261 6564:6362:61 6564:636261 656463:6261
+hex sep2 -> ValueError: sep must be length 1.
+hex sep ba -> TypeError: sep must be str or bytes.
+b'abcdef' b'abcdef' b'abcdef'
+tobytes X -> ValueError: order must be 'C', 'F' or 'A'
+tobytes int -> TypeError: tobytes() argument 'order' must be str or None, not int
+I 4 8 2 [50462976, 117835012] True
+@h 1 [25185]
+2 (2, 3) (3, 1) [[0, 1, 2], [3, 4, 5]]
+b'\x00\x03\x01\x04\x02\x05' b'\x00\x01\x02\x03\x04\x05' False
+[b'a', b'b', b'c', b'd', b'e', b'f']
+[False, True, False] True
+(6,)
+0 () True 67305985
+len 0dim -> TypeError: 0-dim memory has no length
+bool 0dim -> TypeError: 0-dim memory has no length
+cast zeros -> ValueError: memoryview.cast(): elements of shape must be integers > 0
+cast neg -> ValueError: memoryview.cast(): elements of shape must be integers > 0
+cast str-elem -> TypeError: memoryview.cast(): elements of shape must be integers
+cast int -> TypeError: shape must be a list or a tuple
+cast empty prod -> TypeError: memoryview: product(shape) * itemsize != buffer size
+cast nd-nd -> TypeError: memoryview: cast must be 1D -> ND or ND -> 1D
+cast X -> ValueError: memoryview: destination format must be a native format prefixed with an optional '@'
+cast =B -> ValueError: memoryview: destination format must be a native format prefixed with an optional '@'
+cast BI -> ValueError: memoryview: destination format must be a native format prefixed with an optional '@'
+cast mult -> TypeError: memoryview: length is not a multiple of itemsize
+cast strided -> TypeError: memoryview: casts are restricted to C-contiguous views
+cast fmt int -> TypeError: cast() argument 'format' must be str, not int
+cast nofmt -> TypeError: cast() missing required argument 'format' (pos 1)
+(6,)
+1 0 2 0
+index start miss -> ValueError: memoryview.index(x): x not found
+index missing -> ValueError: memoryview.index(x): x not found
+count 0dim -> TypeError: invalid indexing of 0-dim memory
+index 0dim -> TypeError: invalid lookup on 0-dim memory
+True True True
+[102, 101, 100, 99, 98, 97] [98, 99, 100]
+toreadonly indep release: 97
+len released -> ValueError: operation forbidden on released memoryview object
+ctx same: True 97
+after ctx -> ValueError: operation forbidden on released memoryview object
+release inside with ok, b intact: b'abcdef'
+double release ok
+hash cached after release: True
+hash fresh released -> ValueError: operation forbidden on released memoryview object

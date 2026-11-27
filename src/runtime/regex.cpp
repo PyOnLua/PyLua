@@ -1095,11 +1095,18 @@ static bool re_search_from(VM& vm, const RegexProg& prog, const SubjV& s, uint32
 }
 
 // ---- str|bytes 统一辅助（SubjV 定义见匹配驱动段；v0.11）----
+// 🔴 memoryview 轮偏差：re 主串不收 memoryview（CPython 收）。原因：SubjV 持裸指针横跨
+// re.sub 的脚本回调——回调里 mv.release() 会让基 bytearray 恢复变长（realloc 搬移）→
+// 悬垂。CPython 靠 buffer 重导出计数（PyObject_GetBuffer 增 mv.exports → release 抛
+// BufferError）挡住，本引擎视图无此机制。后补形态=subj_view 物化拷贝并经调用方 RootScope
+// 槽挂根。str/match 等无回调入口本可直收，统一拒收避免两套口径
 static SubjV subj_view(VM& vm, Value v, const char* who) {
   if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
     Str* s = (Str*)v_ptr(v);
     return {s->data, s->len, false};
   }
+  if (v_is_memview(v))
+    pyl_error(vm, EXC_TYPE, "%s: memoryview is not supported (use bytes(mv))", who);
   if (v_is_byteslike(v))
     return {(const char*)v_bl_data(v), v_bl_len(v), true};
   pyl_error(vm, EXC_TYPE, "%s expects str or bytes", who);

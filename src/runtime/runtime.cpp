@@ -386,6 +386,15 @@ static Value aio_send(VM& vm, uint32_t ab, int nargs, Dict*) {
     if (tok < 0) pyl_error(vm, EXC_IO, "cannot start send");
     return pyl_int(vm, tok);
   }
+  {  // memoryview 轮：视图同收（C 连续限定；released ValueError）
+    const uint8_t* p = nullptr;  // R12
+    uint32_t n;
+    if (pyl_buffer_view(vm, dv, &p, &n)) {
+      int tok = pyl_aio_send(vm, (int)fd, (const char*)p, n);
+      if (tok < 0) pyl_error(vm, EXC_IO, "cannot start send");
+      return pyl_int(vm, tok);
+    }
+  }
   pyl_error(vm, EXC_TYPE, "send expects (fd, str|bytes)");
 }
 static Value aio_accept(VM& vm, uint32_t ab, int nargs, Dict*) {
@@ -442,8 +451,13 @@ static Value sock_send(VM& vm, uint32_t ab, int nargs, Dict*) {
   } else if (v_is_byteslike(dv)) {
     p = (const char*)v_bl_data(dv);
     len = v_bl_len(dv);
-  } else {
-    pyl_error(vm, EXC_TYPE, "send expects (fd, str|bytes)");
+  } else {  // memoryview 轮：视图同收（C 连续限定；released ValueError）
+    const uint8_t* bp = nullptr;  // R12
+    uint32_t bn;
+    if (!pyl_buffer_view(vm, dv, &bp, &bn))
+      pyl_error(vm, EXC_TYPE, "send expects (fd, str|bytes)");
+    p = (const char*)bp;
+    len = bn;
   }
   int n = pyl_net_send((int)fd, p, len);
   if (n < 0) pyl_error(vm, EXC_IO, "send failed");
@@ -3091,6 +3105,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->prim_types[PK_SUPER] = new_prim_type(*vm, "super", PK_SUPER);
   vm->prim_types[PK_WEAKREF] = new_prim_type(*vm, "ReferenceType", PK_WEAKREF);
   vm->prim_types[PK_METHOD] = new_prim_type(*vm, "method", PK_METHOD);  // 脚本函数的绑定方法
+  vm->prim_types[PK_MEMVIEW] = new_prim_type(*vm, "memoryview", PK_MEMVIEW);  // 本次轮
   // 带所属模块的内建类型（CPython：repr 是 <class 're.Pattern'>、__module__ 是 're'）：类字典里的
   // __module__ 条目先于内建类型恒 'builtins' 的合成值
   static const struct { PrimKind k; const char* mod; } OWNED[] = {
@@ -3208,6 +3223,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
       {PK_LIST, "list"}, {PK_DICT, "dict"}, {PK_TUPLE, "tuple"}, {PK_RANGE, "range"},
       {PK_SET, "set"}, {PK_BYTES, "bytes"}, {PK_BYTEARRAY, "bytearray"},
       {PK_U32STR, "u32str"},  // 2026-11-24 u32str 轮
+      {PK_MEMVIEW, "memoryview"},  // 本次轮
     };
     for (auto& e : PT)
       dict_set_str(*vm, vm->builtins, pyl_str_c(*vm, e.name), v_ptrv(vm->prim_types[e.k]));
