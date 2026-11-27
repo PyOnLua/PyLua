@@ -1389,6 +1389,42 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
     }
   }
   if (kw && kw->elive) {
+    // 仅位置形参（`/` 之前，PEP 570）不按名匹配关键字实参：没有 **kw 时报错（命中名排序后列全，
+    // CPython 同文案 "'a, b'"）；有 **kw 时这样的关键字落进 **kw（下方循环从 nposonly 起按名匹配）
+    if (p->nposonly && !p->has_kwargs) {
+      const char* hits[256] = {};
+      uint32_t nhits = 0;
+      for (uint32_t i = 0; i < kw->esize && nhits < 256; i++) {
+        if (kw->entries[i].k == VAL_UNDEF) continue;
+        Value kk = kw->entries[i].k;
+        if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR)) continue;  // 非串键交给下方循环报错
+        for (uint32_t j = 0; j < p->nposonly && j < p->nparam_names; j++)
+          if (p->param_names[j] == (Str*)v_ptr(kk) || str_eq(p->param_names[j], (Str*)v_ptr(kk))) {
+            hits[nhits++] = ((Str*)v_ptr(kk))->data;
+            break;
+          }
+      }
+      if (nhits) {
+        for (uint32_t i = 1; i < nhits; i++) {  // 插入排序（名字个数 ≤ 形参数）：CPython 按名字序列出
+          const char* h = hits[i];
+          uint32_t k = i;
+          while (k > 0 && strcmp(hits[k - 1], h) > 0) { hits[k] = hits[k - 1]; k--; }
+          hits[k] = h;
+        }
+        char joined[480];
+        size_t jl = 0;
+        for (uint32_t i = 0; i < nhits && jl + 2 < sizeof joined; i++) {
+          if (i) { joined[jl++] = ','; joined[jl++] = ' '; }
+          size_t l = strlen(hits[i]);
+          if (l > sizeof joined - jl - 1) l = sizeof joined - jl - 1;
+          memcpy(joined + jl, hits[i], l);
+          jl += l;
+        }
+        joined[jl] = 0;
+        pyl_error(vm, EXC_TYPE, "%s() got some positional-only arguments passed as keyword arguments: '%s'",
+                  p->qualname ? p->qualname->data : (p->name ? p->name->data : "<function>"), joined);
+      }
+    }
     for (uint32_t i = 0; i < kw->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
       if (kw->entries[i].k == VAL_UNDEF) continue;
       Value kk = kw->entries[i].k, vv = kw->entries[i].v;
@@ -1397,7 +1433,7 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
       Str* name = (Str*)v_ptr(kk);
       bool matched = false;
       if (p->param_names) {
-        for (uint32_t j = 0; j < params && j < p->nparam_names; j++) {
+        for (uint32_t j = p->nposonly; j < params && j < p->nparam_names; j++) {
           if (p->param_names[j] == name || str_eq(p->param_names[j], name)) {
             // 该形参已被位置实参填上：关键字再给一次是调用错误（CPython 同报 TypeError）——
             // 此前静默覆盖（2026-11-25，核实"高危 20"时对照发现：g(1, x=9) 返回 (9, …)）

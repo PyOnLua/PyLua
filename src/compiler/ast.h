@@ -58,6 +58,8 @@ enum NK : uint8_t {
   NK_Bytes,                                // bytes 字面量（v0.10）：str=字节序列（lexer 已解码转义）
   NK_Ann,                                  // 注解语句 name: T [= v]（typing 轮阶段 5，PEP 649）：str=名；
                                             // a=注解表达式；b=值表达式（可null）；ann_src=注解源码原文
+  NK_TypeAlias,                            // 类型别名语句 type X[T, …] = 值（阶段 6，PEP 695）：str=名；a=值
+                                            // 表达式；tparams=类型参数表（右值惰性：codegen 编成 thunk）
 };
 
 struct Node {
@@ -92,6 +94,9 @@ struct Node {
   Node* ann = nullptr;       // 注解表达式（typing 轮阶段 5，PEP 649）：NK_ArgDef（形参注解）/ NK_Def（返回
                              // 注解）/ NK_Ann（同 a）。编译成"注解 thunk"——取 __annotations__ 时才求值
   Str* ann_src = nullptr;    // 注解源码原文（与 ann 配对——源码串格式 Format.STRING 的数据来源）
+  bool posonly = false;      // NK_ArgDef：`/` 之前的位置形参（仅位置，PEP 570；typing 轮阶段 6）
+  std::vector<Node*> tparams;  // NK_Def / NK_Class：类型参数表（PEP 695）。每项是 NK_ArgDef：str=名，
+                               // star=TypeVarTuple（*Ts），dstar=ParamSpec（**P），a=上界（可null），b=默认值（可null）
   Str* annot = nullptr;      // NK_Def（v0.12）：注解源码串（ 分隔 name/src 对，含 return）（v0.8——协程函数，调用产 coroutine；await 语法仅其体内合法）
 };
 

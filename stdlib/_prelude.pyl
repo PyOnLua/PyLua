@@ -357,6 +357,156 @@ def __ann_add__(ann, name, src, thunk, owner):
     ann.__ann_reg__.append((name, src, thunk))
     return ann
 
+# ---- 类型参数对象（PEP 695 / 696，2026-11-27 typing 轮阶段 6）----
+# 带类型参数的 def / class 由编译器编成一个匿名包装函数（= 类型参数作用域），其中逐个建类型参数对象：
+#   T = __type_var__('T', 上界 thunk | None, 默认值 thunk | None)；*Ts → __type_var_tuple__；**P → __param_spec__
+# 上界 / 默认值是 thunk，取属性时才求值（CPython 同）；没有默认值时 __default__ 是 NoDefault、has_default()
+# 为 False。三个类先定义在这里（内建名 __TypeVar__ 等）；阶段 8 移植 typing 时由 typing.TypeVar 等指向它们
+class __NoDefaultType__:
+    def __repr__(self):
+        return 'typing.NoDefault'
+
+
+__NoDefault__ = __NoDefaultType__()
+
+
+class __TypeVar__:
+    """类型变量（PEP 695 语法建的，或 typing.TypeVar(...) 建的）。按对象身份比较 / 哈希（默认语义）。"""
+    def __init__(self, name, *constraints, bound=None, default=None, covariant=False, contravariant=False):
+        self.__name__ = name
+        self.__constraints__ = constraints
+        self._bound_thunk = bound
+        self._default_thunk = default
+        self.__covariant__ = covariant
+        self.__contravariant__ = contravariant
+
+    def __repr__(self):
+        return self.__name__
+
+    @property
+    def __bound__(self):
+        return self._bound_thunk() if self._bound_thunk is not None else None
+
+    @property
+    def __default__(self):
+        return self._default_thunk() if self._default_thunk is not None else __NoDefault__
+
+    def has_default(self):
+        return self._default_thunk is not None
+
+    def evaluate_bound(self):
+        return self.__bound__
+
+    def evaluate_constraints(self):
+        return self.__constraints__
+
+    def evaluate_default(self):
+        return self.__default__
+
+
+class __ParamSpec__:
+    """参数规格 **P（PEP 612）。"""
+    def __init__(self, name, default=None, *, bound=None):
+        self.__name__ = name
+        self._default_thunk = default
+
+    def __repr__(self):
+        return self.__name__
+
+    @property
+    def __default__(self):
+        return self._default_thunk() if self._default_thunk is not None else __NoDefault__
+
+    def has_default(self):
+        return self._default_thunk is not None
+
+    def evaluate_default(self):
+        return self.__default__
+
+
+class __TypeVarTuple__:
+    """类型变量元组 *Ts（PEP 646）。"""
+    def __init__(self, name, default=None):
+        self.__name__ = name
+        self._default_thunk = default
+
+    def __repr__(self):
+        return self.__name__
+
+    @property
+    def __default__(self):
+        return self._default_thunk() if self._default_thunk is not None else __NoDefault__
+
+    def has_default(self):
+        return self._default_thunk is not None
+
+    def evaluate_default(self):
+        return self.__default__
+
+
+def __type_var__(name, bound=None, default=None):
+    return __TypeVar__(name, bound=bound, default=default)
+
+
+def __param_spec__(name, bound=None, default=None):
+    return __ParamSpec__(name, default)
+
+
+def __type_var_tuple__(name, default=None):
+    return __TypeVarTuple__(name, default)
+
+
+def __type_params__(*items):
+    return items
+
+
+# ---- 类型别名对象（type X = 值 / type X[T] = 值，PEP 695）----
+# 编译器脱糖为 X = __type_alias__('X', 右值 thunk, (T, …))。右值惰性：首次取 __value__ 才求值并缓存
+# （求值抛错则不缓存，下次重试——CPython 同）。下标（X[int]）、并集（X | int）等随 typing 移植（阶段 8）
+class __TypeAliasType__:
+    def __init__(self, name, value_thunk, qualname=None, type_params=()):
+        self.__name__ = name
+        self.__qualname__ = qualname if qualname is not None else name
+        self._thunk = value_thunk
+        self._value = __NoDefault__
+        self.__type_params__ = type_params
+
+    def evaluate_value(self):
+        if self._value is __NoDefault__:
+            self._value = self._thunk()
+        return self._value
+
+    @property
+    def __value__(self):
+        return self.evaluate_value()
+
+    @property
+    def __parameters__(self):
+        return self.__type_params__
+
+    def __reduce__(self):
+        return self.__qualname__  # 同 CPython：按限定名引用（pickle 以外无意义）
+
+    def __repr__(self):
+        return self.__qualname__  # 3.13+ 只印限定名（类体里 "K.Alias"）；泛型别名不印参数
+
+
+def __type_alias__(name, value_thunk, qualname=None, type_params=()):
+    a = __TypeAliasType__(name, value_thunk, qualname, type_params)
+    a.__module__ = value_thunk.__module__
+    return a
+
+
+# 这几个类对外的名字与所属模块同 typing（CPython：type(T) 是 typing.TypeVar、T.__module__ 是 'typing'）。
+# 阶段 8 移植 typing 时 typing.TypeVar 等直接指向这里的目标对象
+for _cls, _nm in ((__TypeVar__, 'TypeVar'), (__ParamSpec__, 'ParamSpec'), (__TypeVarTuple__, 'TypeVarTuple'),
+                  (__NoDefaultType__, 'NoDefault'), (__TypeAliasType__, 'TypeAliasType')):
+    _cls.__name__ = _nm
+    _cls.__qualname__ = _nm
+    _cls.__module__ = 'typing'
+del _cls
+del _nm
+
 # help()（2026-11-22）：读 __doc__（模块全局/类属性；函数位缺属性承载为已知缺口）
 def help(obj):
     name = getattr(obj, '__name__', None)

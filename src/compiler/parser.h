@@ -354,6 +354,11 @@ struct Parser {
   }
 
   Node* parse_simple_statement() {
+    // 类型别名语句 type X = 值 / type X[T] = 值（PEP 695，typing 轮阶段 6）：`type` 是软关键字——后跟名字、
+    // 再后是 `=` 或 `[` 才算；否则 `type` 仍是普通名字（type(x)、type = 5、type: int = … 都照旧）
+    if (at(TK_NAME) && cur().str == pyl_str_c(vm, "type") && peek().kind == TK_NAME &&
+        peek(2).kind == TK_OP && (peek(2).op == P_ASSIGN || peek(2).op == P_LB))
+      return parse_type_alias();
     // PEP 526 注解语句（2026-11-22 借鉴轮 B，dataclass 地基）：`name: T` / `name: T = v`
     if (at(TK_NAME) && peek().kind == TK_OP && peek().op == P_COLON)
       return parse_annassign();
@@ -399,9 +404,23 @@ struct Parser {
     if (at_kw(KW_FROM)) return parse_import_from();
     if (at_kw(KW_DEL)) {
       advance();
+      Node* t = parse_target_list();
+      if (!t) return nullptr;  // A1：目标列取失败即失败（原样返回会让 codegen 解引用空 a）
+      if (t->kind == NK_TupleE) {  // del a, b：逐个目标各一条 del（2026-11-27 补——此前报"cannot delete this target"）
+        Node* blk = nd(NK_Block);
+        blk->line = t->line;
+        for (Node* k : t->kids) {
+          if (k->star) { err = {k->line, "cannot delete starred"}; return nullptr; }  // 文案同 CPython
+          Node* d = nd(NK_Del);
+          d->a = k;
+          d->line = t->line;
+          blk->kids.push_back(d);
+        }
+        return blk;
+      }
       Node* n = nd(NK_Del);
-      n->a = parse_target_list();
-      if (!n->a) return nullptr;  // A1：目标列取失败即失败（原样返回会让 codegen 解引用空 a）
+      n->a = t;
+      n->line = t->line;
       return n;
     }
     if (at_kw(KW_ASSERT)) {
@@ -564,7 +583,7 @@ struct Parser {
       for (size_t i = 0; i < np; i++) {
         Node* p = fn->kids[i];
         if (kwarg && !p->dstar) {
-          err = {p->line, "arguments cannot follow var-keyword argument"};
+          err = {p->line, "parameters cannot follow var-keyword parameter"};  // 文案同 CPython 3.15
           return false;
         }
         // 重名校验覆盖全部形参（含 *args / **kwargs；第二轮审核 Reg-12c）：
@@ -574,7 +593,7 @@ struct Parser {
           if (!q->str || !p->str || q->str->len != p->str->len ||
               memcmp(q->str->data, p->str->data, p->str->len) != 0)
             continue;
-          std::string msg = "duplicate argument '";
+          std::string msg = "duplicate parameter '";
           msg.append(p->str->data, p->str->len);
           msg += "' in function definition";
           err = {p->line, msg};
@@ -582,7 +601,7 @@ struct Parser {
         }
         if (p->star) {
           if (vararg || kwonly) {
-            err = {p->line, "* argument may appear only once"};
+            err = {p->line, "* may appear only once"};
             return false;
           }
           vararg = true;
@@ -590,7 +609,7 @@ struct Parser {
         }
         if (p->dstar) {
           if (kwarg) {
-            err = {p->line, "arguments cannot follow var-keyword argument"};
+            err = {p->line, "parameters cannot follow var-keyword parameter"};
             return false;
           }
           kwarg = true;
@@ -601,7 +620,7 @@ struct Parser {
         } else if (p->b) {
           deflt = true;
         } else if (deflt) {
-          err = {p->line, "non-default argument follows default argument"};
+          err = {p->line, "parameter without a default follows parameter with a default"};
           return false;
         }
       }
@@ -614,6 +633,7 @@ struct Parser {
     Node* n = nd(NK_Def);
     n->str = cur().str;
     advance();
+    if (at_op(P_LB) && !parse_type_params(n)) return nullptr;  // def f[T](…)（PEP 695）
     if (!expect_op(P_LP, "'('")) return nullptr;
     // 参数注解 a: int（typing 轮阶段 5，PEP 649）：保留表达式树（pa->ann，codegen 编成注解 thunk，
     // 取 __annotations__ 时才求值）+ 源码原文（pa->ann_src：回切 [表达式首 token src_pos, 下一 token
@@ -640,9 +660,12 @@ struct Parser {
     };
     bool defaults_done = false;
     bool vararg_seen = false;      // 已见 *args 或裸 *：其后普通参数为仅关键字
+    bool kwarg_seen = false;       // 已见 **kwargs：其后不能再有参数（`/` 等也是——CPython 报 var-keyword 文案）
     bool kwonly_mode = false;
     uint32_t bare_star_line = 0;   // 非 0 表示见过裸 '*'（其后必须有至少一个命名仅关键字形参）
     uint32_t kwonly_count = 0;
+    uint32_t npos = 0;             // 到目前为止的位置形参数（`/` 之前至少要有一个）
+    bool slash_seen = false;       // `/` 只能出现一次
     while (!at_op(P_RP)) {
       if (at_op(P_STAR)) {
         uint32_t sline = cur().line;
@@ -654,7 +677,7 @@ struct Parser {
           if (at_op(P_COMMA)) { advance(); continue; }
           break;
         }
-        if (vararg_seen || kwonly_mode) { err = {sline, "* argument may appear only once"}; return nullptr; }
+        if (vararg_seen || kwonly_mode) { err = {sline, "* may appear only once"}; return nullptr; }
         if (!at(TK_NAME)) { err = {cur().line, "expected name after '*'"}; return nullptr; }
         Node* pa = nd(NK_ArgDef);
         pa->str = cur().str;
@@ -676,6 +699,20 @@ struct Parser {
         advance();
         if (!cap_annot(pa)) return nullptr;  // **kw: dict
         n->kids.push_back(pa);
+        kwarg_seen = true;
+        if (at_op(P_COMMA)) { advance(); continue; }
+        break;
+      }
+      if (at_op(P_SLASH)) {  // `/`：其前的位置形参是仅位置的（PEP 570）。报错顺序同 CPython 3.15
+        uint32_t sline = cur().line;
+        if (slash_seen) { err = {sline, "/ may appear only once"}; return nullptr; }
+        if (kwarg_seen) { err = {sline, "parameters cannot follow var-keyword parameter"}; return nullptr; }
+        if (vararg_seen || kwonly_mode) { err = {sline, "/ must be ahead of *"}; return nullptr; }
+        if (npos == 0) { err = {sline, "invalid syntax"}; return nullptr; }
+        slash_seen = true;
+        advance();
+        for (Node* pa : n->kids)
+          if (!pa->star && !pa->dstar) pa->posonly = true;
         if (at_op(P_COMMA)) { advance(); continue; }
         break;
       }
@@ -683,6 +720,7 @@ struct Parser {
       Node* pa = nd(NK_ArgDef);
       pa->str = cur().str;
       if (kwonly_mode) { pa->op = 1; kwonly_count++; }  // 仅关键字形参标记（codegen/绑定按此分流）
+      else npos++;
       advance();
       if (!cap_annot(pa)) return nullptr;  // a: int
       if (at_op(P_ASSIGN)) {
@@ -691,7 +729,7 @@ struct Parser {
         if (!pa->b) return nullptr;
         defaults_done = true;
       } else if (defaults_done && !kwonly_mode) {
-        err = {cur().line, "non-default argument follows default argument"};
+        err = {cur().line, "parameter without a default follows parameter with a default"};
         return nullptr;
       }
       n->kids.push_back(pa);
@@ -700,7 +738,7 @@ struct Parser {
     }
     if (!expect_op(P_RP, "')'")) return nullptr;
     if (bare_star_line && kwonly_count == 0) {
-      err = {bare_star_line, "named arguments must follow bare *"};
+      err = {bare_star_line, "named parameters must follow bare *"};
       return nullptr;
     }
     if (!params_ok(n, n->kids.size())) return nullptr;
@@ -725,12 +763,72 @@ struct Parser {
     return n;
   }
 
+  // type X = 值 / type X[T, …] = 值（PEP 695）：NK_TypeAlias（str=名，a=值表达式，tparams=类型参数表）。
+  // 脱糖在 codegen：X = __type_alias__('X', 右值 thunk, 类型参数表)——右值取 __value__ 时才求值（CPython 同）
+  Node* parse_type_alias() {
+    uint32_t nline = cur().line;
+    advance();  // type
+    Node* n = nd(NK_TypeAlias);
+    n->line = nline;
+    n->str = cur().str;
+    advance();
+    if (at_op(P_LB) && !parse_type_params(n)) return nullptr;
+    if (!expect_op(P_ASSIGN, "'='")) return nullptr;
+    n->a = parse_expr();
+    if (!n->a) return nullptr;
+    return n;
+  }
+
+  // 类型参数表 `[T, U: 上界, *Ts, **P, D = 默认值]`（PEP 695，typing 轮阶段 6）：def / class 名之后。
+  // 每项存进 n->tparams（NK_ArgDef：str=名，star=TypeVarTuple，dstar=ParamSpec，a=上界，b=默认值）。
+  // 重名是语法错误（文案同 CPython）；带默认值之后不能再跟无默认值的（PEP 696 规则）
+  bool parse_type_params(Node* n) {
+    advance();  // '['
+    if (at_op(P_RB)) { err = {cur().line, "Type parameter list cannot be empty"}; return false; }  // 文案同 CPython
+    bool seen_default = false;
+    while (!at_op(P_RB)) {
+      Node* tp = nd(NK_ArgDef);
+      if (at_op(P_DSTAR)) { tp->dstar = true; advance(); }
+      else if (at_op(P_STAR)) { tp->star = true; advance(); }
+      if (!at(TK_NAME)) { err = {cur().line, "expected type parameter name"}; return false; }
+      tp->str = cur().str;
+      for (Node* q : n->tparams)
+        if (q->str == tp->str) {
+          err = {cur().line, std::string("duplicate type parameter '") + tp->str->data + "'"};
+          return false;
+        }
+      advance();
+      if (at_op(P_COLON)) {  // 上界
+        advance();
+        tp->a = parse_expr();
+        if (!tp->a) return false;
+      }
+      if (at_op(P_ASSIGN)) {  // 默认值（PEP 696）
+        advance();
+        tp->b = parse_expr();
+        if (!tp->b) return false;
+      }
+      n->tparams.push_back(tp);
+      // 带默认值的类型参数之后不能再跟无默认值的（任何种类；文案同 CPython）
+      if (tp->b) seen_default = true;
+      else if (seen_default) {
+        err = {cur().line, std::string("non-default type parameter '") + tp->str->data +
+                              "' follows default type parameter"};
+        return false;
+      }
+      if (at_op(P_COMMA)) { advance(); continue; }
+      break;
+    }
+    return expect_op(P_RB, "']'");
+  }
+
   Node* parse_class() {
     advance();
     if (!at(TK_NAME)) { err = {cur().line, "expected class name"}; return nullptr; }
     Node* n = nd(NK_Class);
     n->str = cur().str;
     advance();
+    if (at_op(P_LB) && !parse_type_params(n)) return nullptr;  // class C[T]:（PEP 695）
     if (at_op(P_LP)) {
       advance();
       while (!at_op(P_RP)) {
@@ -2001,6 +2099,17 @@ struct Parser {
         advance();
         n->kids.push_back(pa);
         star_seen = true;
+        if (at_op(P_COMMA)) { advance(); continue; }
+        break;
+      }
+      if (at_op(P_SLASH)) {  // lambda a, /, b: …（PEP 570）：`/` 之前的位置形参是仅位置的
+        uint32_t sline = cur().line;
+        if (star_seen) { err = {sline, "/ must be ahead of *"}; return nullptr; }
+        bool any = false;
+        for (Node* pa : n->kids)
+          if (!pa->star && !pa->dstar) { any = true; pa->posonly = true; }
+        if (!any) { err = {sline, "invalid syntax"}; return nullptr; }
+        advance();
         if (at_op(P_COMMA)) { advance(); continue; }
         break;
       }

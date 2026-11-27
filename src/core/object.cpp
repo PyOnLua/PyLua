@@ -1713,6 +1713,7 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
       if (fn->attrs && dict_get_str(vm, fn->attrs, name, &fav)) { *out = fav; return true; }
       if (fn->p->name && str_eq(name, pyl_str_c(vm, "__name__"))) { *out = v_ptrv(fn->p->name); return true; }
       if (str_eq(name, pyl_str_c(vm, "__annotations__")) || str_eq(name, pyl_str_c(vm, "__annotate__")) ||
+          str_eq(name, pyl_str_c(vm, "__type_params__")) ||
           str_eq(name, pyl_str_c(vm, "__dict__")) ||
           str_eq(name, pyl_str_c(vm, "__doc__")) || str_eq(name, pyl_str_c(vm, "__qualname__"))) {
         *out = pyl_getattr(vm, obj, name);
@@ -1902,7 +1903,7 @@ static bool func_slot_attr(VM& vm, Str* name) {
   return str_eq(name, pyl_str_c(vm, "__name__")) || str_eq(name, pyl_str_c(vm, "__qualname__")) ||
          str_eq(name, pyl_str_c(vm, "__doc__")) || str_eq(name, pyl_str_c(vm, "__module__")) ||
          str_eq(name, pyl_str_c(vm, "__code__")) || str_eq(name, pyl_str_c(vm, "__annotate__")) ||
-         str_eq(name, pyl_str_c(vm, "__annotations__"));
+         str_eq(name, pyl_str_c(vm, "__annotations__")) || str_eq(name, pyl_str_c(vm, "__type_params__"));
 }
 
 // ---- 注解模型（PEP 649/749，typing 轮阶段 5）----
@@ -1990,6 +1991,13 @@ static bool type_getset_attr(VM& vm, Type* t, Str* name, Value* out) {
   }
   if (str_eq(name, pyl_str_c(vm, "__annotations__"))) {  // PEP 649：惰性求值、缓存进类字典
     *out = type_annotations(vm, t);
+    return true;
+  }
+  if (str_eq(name, pyl_str_c(vm, "__type_params__"))) {  // PEP 695：只看类自己的字典（不继承）；没有 → 空元组
+    Value tv = VAL_UNDEF;
+    if (t->dict) dict_get_str(vm, t->dict, name, &tv);
+    if (tv == VAL_UNDEF) tv = v_ptrv(pyl_new_tuple(vm, nullptr, 0));
+    *out = tv;
     return true;
   }
   if (str_eq(name, pyl_str_c(vm, "__class__"))) {  // 类的类型 = 它的元类
@@ -2307,6 +2315,8 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
                               : (f->p->name ? v_ptrv(f->p->name) : VAL_NONE);
       if (str_eq(name, pyl_str_c(vm, "__annotate__")))  // 槽位表里的值（没挂 → None，CPython 同）
         return func_slot_value(vm, f, "__annotate__", VAL_NONE);
+      if (str_eq(name, pyl_str_c(vm, "__type_params__")))  // PEP 695：带类型参数的 def 才有；其余空元组
+        return func_slot_value(vm, f, "__type_params__", v_ptrv(pyl_new_tuple(vm, nullptr, 0)));
       if (str_eq(name, pyl_str_c(vm, "__annotations__")))  // PEP 649：惰性求值并缓存（typing 轮阶段 5）
         return func_annotations(vm, o, f, true);
       }

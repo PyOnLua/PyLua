@@ -2071,7 +2071,7 @@ static bool str_is(const Str* s, const char* c) {
   return s && s->len == strlen(c) && memcmp(s->data, c, s->len) == 0;
 }
 
-// .plc v10/11 往返（typing 轮阶段 1 立、阶段 5 改注解模型）：doc/qualname/first_line 随 Proto 保存；
+// .plc v12/13 往返（typing 轮阶段 1 立、阶段 5 改注解模型、阶段 6 加 nposonly）：doc/qualname/first_line 随 Proto 保存；
 // 注解是 thunk 子 proto（阶段 5 起，源码串字段退役），往返后 __annotations__ 仍求值出同样的类型对象。
 // 参照=源码直接执行得到的函数；对照=编译 → 序列化（明文/加密）→ 反序列化 → 执行后取同一个函数
 static void test_plc_meta_roundtrip() {
@@ -2102,7 +2102,7 @@ static void test_plc_meta_roundtrip() {
       size_t hn = fp ? fread(hdr, 1, sizeof hdr, fp) : 0;
       if (fp) fclose(fp);
       CHECK(hn == sizeof hdr);
-      CHECK(pyl_plc_version(hdr, hn) == vers[i]);  // 明文 10 / 加密 11
+      CHECK(pyl_plc_version(hdr, hn) == vers[i]);  // 明文 12 / 加密 13
       Proto* q = pyl_deserialize(*vm, paths[i]);
       CHECK(q != nullptr);
       if (!q) continue;
