@@ -1,0 +1,152 @@
+# abc —— 抽象基类（CPython abc.py 同形的裁剪版；typing 轮阶段 7）
+# 走 _py_abc 纯脚本路线（本解释器无 _abc C 模块）。ABCMeta 的 __instancecheck__/__subclasscheck__
+# 由解释器的 isinstance/issubclass 元类钩子（阶段 3c-3）调用。与 CPython 的差别：
+# ①__subclasscheck__ 不做"已注册类的子类"递归（无 __subclasses__，记档）；②WeakSet 是弱引用但
+# 死亡回调依赖 GC（同 WeakKeyDictionary）；③实例化带抽象方法的类不阻止（__abstractmethods__ 检查待补）。
+
+from _weakrefset import WeakSet
+
+
+def abstractmethod(funcobj):
+    """标记抽象方法的装饰器（须配 ABCMeta 元类）。"""
+    funcobj.__isabstractmethod__ = True
+    return funcobj
+
+
+# abstractclassmethod / abstractstaticmethod / abstractproperty（CPython 3.11+ 已弃用，typing 不用）
+# 不提供：本解释器 classmethod/staticmethod/property 是内建类型、不可继承（阶段 3d-3），
+# 无法像 CPython 那样做它们的子类。等价写法 classmethod(abstractmethod(f)) 可用。
+
+
+def get_cache_token():
+    """ABC 缓存令牌（每次 register 变化）。"""
+    return ABCMeta._abc_invalidation_counter
+
+
+class ABCMeta(type):
+    """抽象基类的元类：收集 __abstractmethods__、支持 register 虚拟子类、覆盖 isinstance/issubclass。"""
+
+    _abc_invalidation_counter = 0
+
+    def __new__(mcls, name, bases, namespace, /, **kwargs):
+        cls = super().__new__(mcls, name, bases, namespace, **kwargs)
+        abstracts = {n for n, v in namespace.items()
+                     if getattr(v, '__isabstractmethod__', False)}
+        for base in bases:
+            for n in getattr(base, '__abstractmethods__', ()):
+                v = getattr(cls, n, None)
+                if getattr(v, '__isabstractmethod__', False):
+                    abstracts.add(n)
+        cls.__abstractmethods__ = frozenset(abstracts)
+        cls._abc_registry = WeakSet()
+        cls._abc_cache = WeakSet()
+        cls._abc_negative_cache = WeakSet()
+        cls._abc_negative_cache_version = ABCMeta._abc_invalidation_counter
+        return cls
+
+    def register(cls, subclass):
+        """把 subclass 登记为虚拟子类（返回 subclass，可作类装饰器）。"""
+        if not isinstance(subclass, type):
+            raise TypeError('Can only register classes')
+        if issubclass(subclass, cls):
+            return subclass  # 已是子类
+        if issubclass(cls, subclass):
+            raise RuntimeError('Refusing to create an inheritance cycle')
+        cls._abc_registry.add(subclass)
+        ABCMeta._abc_invalidation_counter += 1
+        return subclass
+
+    def __subclasshook__(cls, subclass):
+        # 默认没有钩子：返回 NotImplemented（CPython 的 type.__subclasshook__ 同型）
+        return NotImplemented
+
+    def __subclasscheck__(cls, subclass):
+        """issubclass(subclass, cls) 的覆盖。"""
+        if not isinstance(subclass, type):
+            raise TypeError('issubclass() arg 1 must be a class')
+        if subclass in cls._abc_cache:
+            return True
+        if cls._abc_negative_cache_version < ABCMeta._abc_invalidation_counter:
+            cls._abc_negative_cache = WeakSet()
+            cls._abc_negative_cache_version = ABCMeta._abc_invalidation_counter
+        elif subclass in cls._abc_negative_cache:
+            return False
+        ok = cls.__subclasshook__(subclass)
+        if ok is not NotImplemented:
+            if ok:
+                cls._abc_cache.add(subclass)
+            else:
+                cls._abc_negative_cache.add(subclass)
+            return ok
+        if cls in getattr(subclass, '__mro__', ()):
+            cls._abc_cache.add(subclass)
+            return True
+        for rcls in cls._abc_registry:
+            if issubclass(subclass, rcls):
+                cls._abc_cache.add(subclass)
+                return True
+        # 注册类的子类（递归）：list 注册到 MutableSequence → 经此是 Sequence 的虚拟子类
+        for scls in cls.__subclasses__():
+            if issubclass(subclass, scls):
+                cls._abc_cache.add(subclass)
+                return True
+        cls._abc_negative_cache.add(subclass)
+        return False
+
+    def __instancecheck__(cls, instance):
+        """isinstance(instance, cls) 的覆盖。"""
+        try:
+            subclass = instance.__class__
+        except AttributeError:
+            subclass = type(instance)
+        if subclass in cls._abc_cache:
+            return True
+        subtype = type(instance)
+        if subtype is subclass:
+            if (cls._abc_negative_cache_version == ABCMeta._abc_invalidation_counter and
+                    subclass in cls._abc_negative_cache):
+                return False
+            return cls.__subclasscheck__(subclass)
+        return any(cls.__subclasscheck__(c) for c in (subclass, subtype))
+
+    def _dump_registry(cls, file=None):
+        print('Class: %s.%s' % (cls.__module__, cls.__qualname__), file=file)
+        print('Inv. counter: %r' % get_cache_token(), file=file)
+        for name in cls.__dict__:
+            if name.startswith('_abc_'):
+                value = getattr(cls, name)
+                if isinstance(value, WeakSet):
+                    value = set(value)
+                print('%s: %r' % (name, value), file=file)
+
+    def _abc_registry_clear(cls):
+        cls._abc_registry.clear()
+
+    def _abc_caches_clear(cls):
+        cls._abc_cache.clear()
+        cls._abc_negative_cache.clear()
+
+
+from _weakrefset import WeakSet  # noqa: E402（ABCMeta 的 __new__ 在建类时经全局名取它）
+
+
+def update_abstractmethods(cls):
+    """重算抽象方法集合（类建好后增删抽象方法时用）。"""
+    if not hasattr(cls, '__abstractmethods__'):
+        return cls
+    abstracts = set()
+    for scls in cls.__bases__:
+        for name in getattr(scls, '__abstractmethods__', ()):
+            value = getattr(cls, name, None)
+            if getattr(value, '__isabstractmethod__', False):
+                abstracts.add(name)
+    for name, value in cls.__dict__.items():
+        if getattr(value, '__isabstractmethod__', False):
+            abstracts.add(name)
+    cls.__abstractmethods__ = frozenset(abstracts)
+    return cls
+
+
+class ABC(metaclass=ABCMeta):
+    """标准 ABC 基类（继承它 + @abstractmethod 定义抽象方法）。"""
+    __slots__ = ()

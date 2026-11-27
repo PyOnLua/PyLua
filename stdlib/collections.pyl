@@ -1,3 +1,8 @@
+import _collections_abc
+import sys
+abc = _collections_abc
+sys.modules['collections.abc'] = _collections_abc  # collections.abc 是 _collections_abc 的别名（CPython 3.15 同）
+
 class Counter:
     def __init__(self, it=None):
         self._d = {}

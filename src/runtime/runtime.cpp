@@ -2808,6 +2808,76 @@ static Value n_generic_base(VM& vm, uint32_t, int, Dict*) {
   return g;
 }
 
+// 内建容器的 __class_getitem__（typing 轮阶段 7）：list[int] → types.GenericAlias(list, (int,))。
+// 实参 (cls, key)——pyl_getitem 的 T_TYPE 分支以 (C, key) 调用；dict[str, int] 的 key 是 (str, int) 元组
+static Value n_class_getitem(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs < 2) pyl_error(vm, EXC_TYPE, "__class_getitem__() requires 2 arguments");
+  Value cls = ARG(0), key = ARG(1);
+  Module* tm = pyl_import_module(vm, pyl_str_c(vm, "types"));
+  Value GA = VAL_UNDEF;
+  if (!tm || !pyl_trygetattr(vm, v_ptrv(tm), pyl_str_c(vm, "GenericAlias"), &GA))
+    pyl_error(vm, EXC_IMPORT, "generic aliases need types.GenericAlias (cannot import types)");
+  Value args[2] = {cls, key};
+  return pyl_call(vm, GA, args, 2);
+}
+
+// 类的 __or__ / __ror__（typing 轮阶段 7）：int | str → types.UnionType（经 types._make_union 折叠）。
+// 反射形态的实参是 (b, a)，故 ror 里取 (ARG(1), ARG(0))
+static Value n_type_or(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs < 2) pyl_error(vm, EXC_TYPE, "__or__() requires 2 arguments");
+  Module* tm = pyl_import_module(vm, pyl_str_c(vm, "types"));
+  Value mk = VAL_UNDEF;
+  if (!tm || !pyl_trygetattr(vm, v_ptrv(tm), pyl_str_c(vm, "_make_union"), &mk))
+    pyl_error(vm, EXC_IMPORT, "unions need types._make_union (cannot import types)");
+  Value args[2] = {ARG(0), ARG(1)};
+  return pyl_call(vm, mk, args, 2);
+}
+static Value n_type_ror(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs < 2) pyl_error(vm, EXC_TYPE, "__ror__() requires 2 arguments");
+  Module* tm = pyl_import_module(vm, pyl_str_c(vm, "types"));
+  Value mk = VAL_UNDEF;
+  if (!tm || !pyl_trygetattr(vm, v_ptrv(tm), pyl_str_c(vm, "_make_union"), &mk))
+    pyl_error(vm, EXC_IMPORT, "unions need types._make_union (cannot import types)");
+  Value args[2] = {ARG(1), ARG(0)};
+  return pyl_call(vm, mk, args, 2);
+}
+
+// type.__subclasses__()：直接子类列表（typing 轮阶段 7；ABCMeta.__subclasscheck__ 的间接虚拟子类
+// 判定依赖它）。遍历 GC 对象链找 bases 含 cls 的类——脚本类的 bases 在建类时记录；内建类型不记
+// bases（其脚本子类有 bases、能反查到）
+static Value n_type_subclasses(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs < 1) pyl_error(vm, EXC_TYPE, "__subclasses__() requires an argument");
+  Value self = ARG(0);
+  if (!(v_is_ptr(self) && v_ptr(self)->tt == T_TYPE))
+    pyl_error(vm, EXC_TYPE, "descriptor '__subclasses__' of 'type' object needs an argument");
+  Type* cls = (Type*)v_ptr(self);
+  List* out = pyl_new_list(vm);  // 遍历中无 GC 点（list_push 只分配、不回收），无需挂根
+  for (GCObject* o = vm.gc.objects; o; o = o->next) {
+    if (o->tt != T_TYPE || (Type*)o == cls) continue;
+    Type* t = (Type*)o;
+    if (t->bases && t->nbases)
+      for (uint32_t i = 0; i < t->nbases; i++)
+        if (t->bases[i] == cls) {
+          list_push(vm, out, v_ptrv(t));
+          break;
+        }
+  }
+  return v_ptrv(out);
+}
+
+// object.__hash__（typing 轮阶段 7）：默认哈希槽位——int/str/float 经 object MRO 有 __hash__，
+// 使 _collections_abc.Hashable 的 _check_methods(int, '__hash__') 成立；list/dict/set 的
+// __hash__ = None（阶段 4）覆盖它。函数 / 内建函数的 __call__ 同理（Callable 判定）
+static Value n_hash_slot(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs < 1) pyl_error(vm, EXC_TYPE, "__hash__() requires an argument");
+  return pyl_int(vm, (int64_t)pyl_hash(vm, ARG(0)));
+}
+static Value n_call_slot(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  if (nargs < 1) pyl_error(vm, EXC_TYPE, "__call__() requires an argument");
+  Value self = ARG(0);
+  return pyl_call_kw(vm, self, vm.co->stack + args_base + 1, (uint32_t)(nargs - 1), kw);
+}
+
 void rt_register_core(VM& vm) {
   reg_native(vm, "__object_init__", n_object_init);
   reg_native(vm, "__object_init_subclass__", n_object_init_subclass);
@@ -3074,6 +3144,33 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
     }
     vm->frozenset_type->qualname = vm->frozenset_type->name;
     obj->qualname = obj->name;
+    // 类运算符（typing 轮阶段 7）：一切内建类型的 __or__/__ror__（int | str → types.UnionType）；
+    // 可下标的容器再加 __class_getitem__（list[int] → types.GenericAlias）
+    {
+      static const PrimKind GENERIC[] = {PK_LIST, PK_DICT, PK_TUPLE, PK_SET, PK_TYPE};
+      auto hang = [&](Type* t, const char* name, NativeFn fn) {
+        Native* n = (Native*)gc_alloc(*vm, T_NATIVE, sizeof(Native));
+        n->name = nullptr;
+        n->name = pyl_str_c(*vm, name);
+        n->fn = fn;
+        n->user = nullptr;
+        dict_set_str(*vm, t->dict, n->name, v_ptrv(n));
+      };
+      for (int k = 0; k < PK_MAX; k++) {
+        Type* t = vm->prim_types[k];
+        if (!t) continue;
+        hang(t, "__or__", n_type_or);
+        hang(t, "__ror__", n_type_ror);
+      }
+      hang(vm->frozenset_type, "__or__", n_type_or);
+      hang(vm->frozenset_type, "__ror__", n_type_ror);
+      for (PrimKind k : GENERIC) hang(vm->prim_types[k], "__class_getitem__", n_class_getitem);
+      hang(vm->frozenset_type, "__class_getitem__", n_class_getitem);
+      // object.__hash__（Hashable 判定经 MRO）+ 函数 / 内建函数 __call__（Callable 判定）
+      hang(obj, "__hash__", n_hash_slot);
+      hang(vm->prim_types[PK_FUNCTION], "__call__", n_call_slot);
+      hang(vm->prim_types[PK_NATIVEFN], "__call__", n_call_slot);  // PK_BOUND 别名 PK_NATIVEFN
+    }
     // object.__new__：object 类字典里的原生方法（用户 __new__ 经 super().__new__(cls) 落到这）
     {
       Native* on = (Native*)gc_alloc(*vm, T_NATIVE, sizeof(Native));
@@ -3089,7 +3186,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
       static const struct { const char* name; NativeFn fn; } TN[] = {
           {"__new__", n_type_new}, {"__init__", n_type_init}, {"__call__", n_type_call},
           {"__getattribute__", n_type_getattribute}, {"__setattr__", n_type_setattr},
-          {"__delattr__", n_type_delattr}};
+          {"__delattr__", n_type_delattr}, {"__subclasses__", n_type_subclasses}};
       for (auto& e : TN) {
         Native* tn = (Native*)gc_alloc(*vm, T_NATIVE, sizeof(Native));
         tn->name = nullptr;

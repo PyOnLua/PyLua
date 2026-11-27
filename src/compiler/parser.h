@@ -1965,31 +1965,71 @@ struct Parser {
         advance();
         return n;
       }
-      case TK_STRING: {
-        bool byts = t.byts != 0;
-        Str* s = t.str;
+      case TK_STRING:
+      case TK_FSTRING: {
+        // 字符串 / f-string 字面量 + 隐式相邻拼接（CPython 语义：str 与 f-string 可互拼，结果含
+        // f-string 即 f-string；bytes 只能与 bytes 拼）。typing.py 等大量用 f"…" "…" 折行
+        bool is_fstr = (t.kind == TK_FSTRING);
+        bool byts = (t.kind == TK_STRING && t.byts != 0);
+        std::vector<FStrPart> parts;
+        Str* s = nullptr;  // 纯 str 拼接结果（is_fstr == false 时用）
+        if (is_fstr) parts = t.fparts;
+        else s = t.str;
         advance();
-        while (at(TK_STRING) && (cur().byts != 0) == byts) {  // 隐式拼接须同族
-          StrBuf sb;
-          sb.init();
-          sb.put(vm, s->data, s->len);
-          sb.put(vm, cur().str->data, cur().str->len);
-          s = sb.finish(vm, false);
-          advance();
+        auto merge_lit = [&](Str* x) {  // 把纯字面量 x 并入 parts 尾部（与前一个纯 lit 合并）
+          if (!parts.empty() && parts.back().expr.empty() && parts.back().eq.empty()) {
+            StrBuf sb;
+            sb.init();
+            if (parts.back().lit) sb.put(vm, parts.back().lit->data, parts.back().lit->len);
+            if (x) sb.put(vm, x->data, x->len);
+            parts.back().lit = sb.finish(vm, false);
+          } else {
+            FStrPart p{};
+            p.lit = x;
+            parts.push_back(p);
+          }
+        };
+        while (true) {
+          if (at(TK_FSTRING) && !byts) {
+            if (!is_fstr) {  // "a" f"b"：普通串转成 f-string 的字面量首段
+              FStrPart p{};
+              p.lit = s;
+              parts.push_back(p);
+              is_fstr = true;
+              s = nullptr;
+            }
+            for (FStrPart& p : cur().fparts) {
+              if (p.expr.empty() && p.eq.empty()) merge_lit(p.lit);
+              else parts.push_back(p);
+            }
+            advance();
+          } else if (at(TK_STRING) && (cur().byts != 0) == byts) {
+            Str* t2 = cur().str;
+            if (is_fstr) merge_lit(t2);
+            else {  // 普通 str 拼接（同族）
+              StrBuf sb;
+              sb.init();
+              sb.put(vm, s->data, s->len);
+              sb.put(vm, t2->data, t2->len);
+              s = sb.finish(vm, false);
+            }
+            advance();
+          } else {
+            break;
+          }
         }
         if (byts) {  // b'..'：lexer 已解码转义，字节序列即 str 载荷（v0.10）
           Node* n = nd(NK_Bytes);
           n->str = s;
           return n;
         }
+        if (is_fstr) {
+          Node* n = nd(NK_FStr);
+          n->fparts = std::move(parts);
+          return n;
+        }
         Node* n = nd(NK_Str);
         n->str = s;
-        return n;
-      }
-      case TK_FSTRING: {
-        Node* n = nd(NK_FStr);
-        n->fparts = t.fparts;
-        advance();
         return n;
       }
       case TK_NAME: {
