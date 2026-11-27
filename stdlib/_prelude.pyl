@@ -381,16 +381,30 @@ def _thunk_value(t):
 
 class __TypeVar__:
     """类型变量（PEP 695 语法建的，或 typing.TypeVar(...) 建的）。按对象身份比较 / 哈希（默认语义）。"""
-    def __init__(self, name, *constraints, bound=None, default=None, covariant=False, contravariant=False):
+    def __init__(self, name, *constraints, bound=None, default=None, covariant=False, contravariant=False,
+                 infer_variance=False):
         self.__name__ = name
         self.__constraints__ = constraints
         self._bound_thunk = bound
         self._default_thunk = default
         self.__covariant__ = covariant
         self.__contravariant__ = contravariant
+        self.__infer_variance__ = infer_variance
 
     def __repr__(self):
-        return self.__name__
+        # CPython typevar_repr：infer_variance → 裸名；否则前缀 +（协变）/ -（逆变）/ ~（无方差标记）
+        if self.__infer_variance__:
+            return self.__name__
+        v = '+' if self.__covariant__ else ('-' if self.__contravariant__ else '~')
+        return v + self.__name__
+
+    def __or__(self, other):
+        import types
+        return types._make_union(self, other)
+
+    def __ror__(self, other):
+        import types
+        return types._make_union(other, self)
 
     @property
     def __bound__(self):
@@ -439,6 +453,14 @@ class __ParamSpec__:
     def __repr__(self):
         return self.__name__
 
+    def __or__(self, other):
+        import types
+        return types._make_union(self, other)
+
+    def __ror__(self, other):
+        import types
+        return types._make_union(other, self)
+
     @property
     def __default__(self):
         d = _thunk_value(self._default_thunk)
@@ -470,6 +492,14 @@ class __TypeVarTuple__:
     def __repr__(self):
         return self.__name__
 
+    def __or__(self, other):
+        import types
+        return types._make_union(self, other)
+
+    def __ror__(self, other):
+        import types
+        return types._make_union(other, self)
+
     @property
     def __default__(self):
         d = _thunk_value(self._default_thunk)
@@ -492,7 +522,8 @@ class __TypeVarTuple__:
 
 
 def __type_var__(name, bound=None, default=None):
-    return __TypeVar__(name, bound=bound, default=default)
+    # PEP 695 类型参数：infer_variance=True（CPython INTRINSIC_TYPEVAR 同），repr 是裸名
+    return __TypeVar__(name, bound=bound, default=default, infer_variance=True)
 
 
 def __param_spec__(name, bound=None, default=None):
