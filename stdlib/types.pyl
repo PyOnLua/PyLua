@@ -1,0 +1,312 @@
+# types —— 内建类型的名字（CPython types.py 同形的裁剪版；typing 轮阶段 7）
+# 与 CPython 的差别（见 docs/已知问题.md）：GenericAlias / UnionType 在阶段 8 随解释器的内建类型下标
+#（list[int]）与并集（int | str）一起补；FrameType / TracebackType / CellType / GetSetDescriptorType /
+# MemberDescriptorType / WrapperDescriptorType / MethodDescriptorType 等本解释器无对应对象，不提供。
+import sys
+
+# 类型别名：type(...) 在阶段 3d-3 起如实（本解释器的类型对象）
+def _f():
+    pass
+FunctionType = type(_f)
+LambdaType = FunctionType
+CodeType = type(_f.__code__)
+MappingProxyType = type(type.__dict__)
+BuiltinFunctionType = type(len)
+BuiltinMethodType = type([].append)
+ModuleType = type(sys)
+NoneType = type(None)
+EllipsisType = type(Ellipsis)
+NotImplementedType = type(NotImplemented)
+
+class _C:
+    def _m(self):
+        pass
+MethodType = type(_C()._m)
+
+def _g():
+    yield 1
+GeneratorType = type(_g())
+
+async def _c():
+    pass
+_c = _c()
+CoroutineType = type(_c)
+_c.close()
+
+async def _ag():
+    yield
+_ag = _ag()
+AsyncGeneratorType = type(_ag)
+
+del sys, _f, _g, _C, _c, _ag
+
+
+class SimpleNamespace:
+    """一个把属性当命名空间访问的简单对象（CPython 的 sys.implementation 同型）。"""
+    def __init__(self, **kwargs):
+        for k, v in kwargs.items():
+            setattr(self, k, v)
+
+    def __repr__(self):
+        d = vars(self)
+        items = sorted(d.items())
+        parts = [k + '=' + repr(v) for k, v in items if not k.startswith('_')]
+        return 'namespace(' + ', '.join(parts) + ')'
+
+    def __eq__(self, other):
+        if isinstance(other, SimpleNamespace):
+            return vars(self) == vars(other)
+        return NotImplemented
+
+
+def resolve_bases(bases):
+    """PEP 560：把基类里的非类对象经 __mro_entries__ 展开成元组。"""
+    new_bases = list(bases)
+    updated = False
+    shift = 0
+    for i, base in enumerate(bases):
+        if isinstance(base, type):
+            continue
+        if not hasattr(base, '__mro_entries__'):
+            continue
+        new_base = base.__mro_entries__(bases)
+        updated = True
+        if not isinstance(new_base, tuple):
+            raise TypeError('__mro_entries__ must return a tuple')
+        new_bases[i + shift:i + shift + 1] = list(new_base)
+        shift += len(new_base) - 1
+    if not updated:
+        return bases
+    return tuple(new_bases)
+
+
+def _calculate_meta(meta, bases):
+    """最派生的元类（CPython 同文案的元类冲突判定）。"""
+    winner = meta
+    for base in bases:
+        base_meta = type(base)
+        if issubclass(winner, base_meta):
+            continue
+        if issubclass(base_meta, winner):
+            winner = base_meta
+            continue
+        raise TypeError('metaclass conflict: '
+                        'the metaclass of a derived class '
+                        'must be a (non-strict) subclass '
+                        'of the metaclasses of all its bases')
+    return winner
+
+
+def prepare_class(name, bases=(), kwds=None):
+    """返回 (元类, 命名空间, 去掉了 metaclass 的 kwds)。__prepare__ 本解释器不做，恒普通字典。"""
+    if kwds is None:
+        kwds = {}
+    else:
+        kwds = dict(kwds)
+    if 'metaclass' in kwds:
+        meta = kwds.pop('metaclass')
+    else:
+        meta = type(bases[0]) if bases else type
+    if isinstance(meta, type):
+        meta = _calculate_meta(meta, bases)
+    ns = {}
+    return meta, ns, kwds
+
+
+def new_class(name, bases=(), kwds=None, exec_body=None):
+    """用合适的元类动态建类（PEP 3115）。"""
+    resolved_bases = resolve_bases(bases)
+    meta, ns, kwds = prepare_class(name, resolved_bases, kwds)
+    if exec_body is not None:
+        exec_body(ns)
+    if resolved_bases is not bases:
+        ns['__orig_bases__'] = bases
+    return meta(name, resolved_bases, ns, **kwds)
+
+
+def get_original_bases(cls, /):
+    """类在 __mro_entries__ 改写之前的原始基类（无改写则 __bases__）。"""
+    try:
+        return cls.__dict__.get('__orig_bases__', cls.__bases__)
+    except AttributeError:
+        raise TypeError(
+            "Expected an instance of type, not %r" % type(cls).__name__
+        ) from None
+
+
+class DynamicClassAttribute:
+    """把类上的属性访问路由到 __getattr__ 的描述符（enum 等用；本解释器描述符协议不完整，
+    __get__/__set__/__delete__ 在类属性位置上不会自动触发——见 docs/已知问题.md）。"""
+    def __init__(self, fget=None, fset=None, fdel=None, doc=None):
+        self.fget = fget
+        self.fset = fset
+        self.fdel = fdel
+        self.__doc__ = doc or getattr(fget, '__doc__', None)
+        self.overwrite_doc = doc is None
+        self.__isabstractmethod__ = bool(getattr(fget, '__isabstractmethod__', False))
+
+    def __get__(self, instance, ownerclass=None):
+        if instance is None:
+            if self.__isabstractmethod__:
+                return self
+            raise AttributeError()
+        elif self.fget is None:
+            raise AttributeError('unreadable attribute')
+        return self.fget(instance)
+
+    def __set__(self, instance, value):
+        if self.fset is None:
+            raise AttributeError("can't set attribute")
+        self.fset(instance, value)
+
+    def __delete__(self, instance):
+        if self.fdel is None:
+            raise AttributeError("can't delete attribute")
+        self.fdel(instance)
+
+    def getter(self, fget):
+        result = type(self)(fget, self.fset, self.fdel, self.__doc__)
+        result.overwrite_doc = self.overwrite_doc
+        return result
+
+    def setter(self, fset):
+        result = type(self)(self.fget, fset, self.fdel, self.__doc__)
+        result.overwrite_doc = self.overwrite_doc
+        return result
+
+    def deleter(self, fdel):
+        result = type(self)(self.fget, self.fset, fdel, self.__doc__)
+        result.overwrite_doc = self.overwrite_doc
+        return result
+
+
+def coroutine(func):
+    """把普通生成器函数转成协程（本解释器 async/await 已内建，此装饰器只做透传）。"""
+    if not callable(func):
+        raise TypeError('types.coroutine() expects a callable')
+    import functools
+
+    @functools.wraps(func)
+    def wrapped(*args, **kwargs):
+        return func(*args, **kwargs)
+
+    return wrapped
+
+
+# ---- GenericAlias / UnionType（typing 轮阶段 7）----
+# list[int] 由内建容器的 __class_getitem__（原生）建 GenericAlias；int | str 由类的 __or__（原生）建 UnionType。
+# 与 CPython 的差别：UnionType 的折叠只做"类型子类 + 去重"（不含 GenericAlias 的 origin 子类等复杂情形，
+# 阶段 8 typing 移植时由 typing 自己的 Union 处理）；tuple[()] 空元组特例未做；GenericAlias 二次下标仅
+# origin 是 type 时成立（其余报 "not a generic class"）。
+
+def _union_fold(flat):
+    """扁平化后的去重（CPython 的 Union 折叠只去重、不做子类吸收——int | object 保持两项）。
+    剩一个就是它本身（int | int == int）。"""
+    out = []
+    for a in flat:
+        if a not in out:
+            out.append(a)
+    if len(out) == 1:
+        return out[0]
+    return tuple(out)
+
+
+def _make_union(*args):
+    flat = []
+    for a in args:
+        if a is None:
+            a = NoneType  # int | None → int | NoneType（CPython 同）
+        if isinstance(a, UnionType):
+            flat.extend(a.__args__)
+        else:
+            flat.append(a)
+    folded = _union_fold(flat)
+    if isinstance(folded, tuple):
+        u = object.__new__(UnionType)
+        u.__args__ = folded
+        u.__parameters__ = ()
+        return u
+    return folded  # 折叠成单个类型
+
+
+def _type_repr(a):
+    """泛型参数 / 并集成员的显示：类用类名（NoneType 显示 'None'），Ellipsis 用 '...'，其余 repr。"""
+    if isinstance(a, type):
+        return 'None' if a is NoneType else a.__name__
+    if a is Ellipsis:
+        return '...'
+    return repr(a)
+
+
+class GenericAlias:
+    """list[int] 之类泛型别名（origin=内建容器，args=参数元组）。"""
+    def __init__(self, origin, args):
+        self.__origin__ = origin
+        self.__args__ = args if isinstance(args, tuple) else (args,)
+        self.__parameters__ = ()
+        # __module__ 转发到 origin（list[int].__module__ == 'builtins'）；实例 attrs 先于类字典的 'types'
+        self.__module__ = getattr(origin, '__module__', 'builtins')
+
+    def __getattr__(self, name):
+        # 未定义的属性转发到 origin（CPython 同：list[int].append / .__module__ / .__len__）
+        return getattr(self.__origin__, name)
+
+    def __getitem__(self, args):
+        # 二次下标：仅当 origin 是 type（type[int]）时成立
+        if self.__origin__ is type:
+            args2 = args if isinstance(args, tuple) else (args,)
+            return GenericAlias(type, (self,) + args2)
+        raise TypeError('%r is not a generic class' % (self,))
+
+    def __repr__(self):
+        return self.__origin__.__name__ + '[' + ', '.join(_type_repr(a) for a in self.__args__) + ']'
+
+    def __eq__(self, other):
+        if isinstance(other, GenericAlias):
+            return self.__origin__ is other.__origin__ and self.__args__ == other.__args__
+        return NotImplemented
+
+    def __hash__(self):
+        return hash((self.__origin__, self.__args__))
+
+    def __or__(self, other):
+        return _make_union(self, other)
+
+    def __ror__(self, other):
+        return _make_union(other, self)
+
+
+class UnionType:
+    """int | str 之类联合类型（只能经 | 产生，不直接构造——CPython 同）。"""
+    def __init__(self, *args):
+        raise TypeError("cannot create 'typing.Union' instances")
+
+    def __or__(self, other):
+        return _make_union(self, other)
+
+    def __ror__(self, other):
+        return _make_union(other, self)
+
+    def __getitem__(self, args):
+        args2 = args if isinstance(args, tuple) else (args,)
+        return GenericAlias(self, args2)
+
+    def __repr__(self):
+        return ' | '.join(_type_repr(a) for a in self.__args__)
+
+    def __eq__(self, other):
+        if isinstance(other, UnionType):
+            return sorted(self.__args__, key=repr) == sorted(other.__args__, key=repr)
+        return NotImplemented
+
+    def __hash__(self):
+        return hash(frozenset(self.__args__))
+
+
+# Union 类对外报 typing.Union（CPython 同：type(int | str).__name__ == 'Union'、__module__ == 'typing'）
+UnionType.__name__ = 'Union'
+UnionType.__qualname__ = 'Union'
+UnionType.__module__ = 'typing'
+
+
+__all__ = [n for n in list(globals()) if not n.startswith('_')]

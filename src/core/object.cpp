@@ -852,7 +852,8 @@ uint64_t pyl_hash(VM& vm, Value v) {
       if (f == VAL_NONE)  // __hash__ = None：类不可哈希（CPython 惯用法）
         pyl_error(vm, EXC_TYPE, "unhashable type: '%s'",
                   in->type->name ? in->type->name->data : "?");
-      if (v_is_ptr(f) && v_ptr(f)->tt != T_WRAPPER) {
+      if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {  // 只调脚本 __hash__（object.__hash__ 是原生
+                                                         // 槽位——identity hash 由下方 mix64 直接给）
         // 传不钉（2026-11-25）：v 只作为实参传给 pyl_call（入口先压栈成根），调用后不再
         // 解引用——无需 pin；操作数仅存调用方 C 局部同样成立。str/int 键不经此分支
         Value r = pyl_call(vm, f, &v, 1);

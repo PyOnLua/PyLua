@@ -1,0 +1,44 @@
+# _weakrefset —— WeakSet（CPython _weakrefset C 模块的纯脚本等价；typing 轮阶段 7）
+# 基于 weakref.WeakKeyDictionary（prelude 提供）：集合成员弱引用、不保活；成员须可哈希（类对象）
+import weakref
+
+
+class WeakSet:
+    def __init__(self, data=None):
+        self._d = weakref.WeakKeyDictionary()
+        if data is not None:
+            self.update(data)
+
+    def add(self, item):
+        self._d[item] = None
+
+    def update(self, other):
+        for x in other:
+            self._d[x] = None
+
+    def remove(self, item):
+        del self._d[item]
+
+    def discard(self, item):
+        try:
+            del self._d[item]
+        except KeyError:
+            pass
+
+    def __contains__(self, item):
+        try:
+            return item in self._d
+        except TypeError:
+            return False  # 不可哈希：不在集合里
+
+    def __iter__(self):
+        return iter(self._d.keys())
+
+    def __len__(self):
+        return len(self._d)
+
+    def clear(self):
+        self._d = weakref.WeakKeyDictionary()
+
+    def copy(self):
+        return WeakSet(self)
