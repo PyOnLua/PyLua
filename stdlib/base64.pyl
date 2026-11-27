@@ -11,7 +11,7 @@
 #   （末块追加空块仅 adobe 且放不下 ~> 时——CPython 3.12 逐语句同型）。
 # 已知偏差（详见 docs/已知问题.md）：错误直接 ValueError（CPython binascii.Error
 # 本就是 ValueError 子类，except ValueError 两侧恒真）；altchars/map01 长度校验
-# 用 ValueError（CPython 为裸 assert）；无 memoryview。
+# 用 ValueError（CPython 为裸 assert）。
 
 import _base64
 import sys
@@ -23,14 +23,14 @@ _MAXLINESIZE = 76
 
 
 def _input_type_check(s):
-    # 编码侧：仅收 bytes-like（CPython 同型——str 不收）
-    if type(s) is not bytes and type(s) is not bytearray:
+    # 编码侧：仅收 bytes-like（CPython 同型——str 不收；memoryview 轮收视图）
+    if type(s) is not bytes and type(s) is not bytearray and type(s) is not memoryview:
         raise TypeError('a bytes-like object is required')
 
 
 def _bytes_from_decode_data(s):
     # 解码侧：bytes-like 直通；str 须纯 ASCII；其余 TypeError
-    if type(s) is bytes or type(s) is bytearray:
+    if type(s) is bytes or type(s) is bytearray or type(s) is memoryview:
         return s
     if isinstance(s, str):
         try:

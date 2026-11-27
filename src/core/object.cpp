@@ -259,6 +259,424 @@ MappingProxy* pyl_new_mappingproxy(VM& vm, Dict* d) {
   return m;
 }
 
+// ---------------- memoryview（本次轮）----------------
+// 1 维 'B' 视图。导出计数在全部字段写完之后递增（gc_alloc 可能 OOM 抛出——先增后败会把
+// bytearray 永久锁死）。1 维步长 1：C/F 连续标志按 CPython 判据恒置（stride==itemsize）
+MemView* pyl_new_memview(VM& vm, Value owner) {
+  GCObject* o = v_ptr(owner);
+  const uint8_t* d = nullptr;  // R12
+  uint32_t n;
+  uint8_t ro;
+  if (o->tt == T_BYTES) {
+    Bytes* b = (Bytes*)o;
+    d = (const uint8_t*)b->data;
+    n = b->len;
+    ro = 1;
+  } else {
+    ByteArray* b = (ByteArray*)o;
+    d = b->data;
+    n = b->size;
+    ro = 0;
+  }
+  MemView* m = (MemView*)gc_alloc(vm, T_MEMVIEW, sizeof(MemView) + 2 * sizeof(int64_t));
+  m->owner = owner;
+  m->data = d;
+  m->hash = 0;
+  m->len = n;
+  m->itemsize = 1;
+  m->ndim = 1;
+  m->fmt = 'B';
+  m->at_prefix = 0;
+  m->readonly = ro;
+  m->released = 0;
+  m->hash_ok = 0;
+  m->contig = 3;  // C|F（1 维 stride==itemsize 判据恒真，空视图同）
+  mv_shape(m)[0] = (int64_t)n;
+  mv_strides(m)[0] = 1;
+  if (o->tt == T_BYTEARRAY) ((ByteArray*)o)->exports++;
+  return m;
+}
+
+// 原生格式码 → 元素字节数（Windows x64 LLP64：l/L=4、n/N=8；CPython _struct native_table 同）。
+// 返回 0 = 非原生格式码（cast 校验用）。'Zf'/'Zd' 不收——本引擎无 complex 值，fmt 单字符也
+// 容不下第二字符（偏差记档：cast 处显式拒收）
+uint32_t mv_itemsize_of(uint8_t fmt) {
+  switch (fmt) {
+    case 'B': case 'b': case 'c': case '?': return 1;
+    case 'h': case 'H': case 'e': return 2;
+    case 'i': case 'I': case 'l': case 'L': case 'f': return 4;
+    case 'q': case 'Q': case 'n': case 'N': case 'd': case 'P': return 8;
+    default: return 0;
+  }
+}
+
+// IEEE binary16 ↔ double（'e' 格式；CPython PyFloat_Pack2/Unpack2 同型）
+static double mv_half_to_double(uint16_t h) {
+  uint32_t sign = h >> 15, ex = (h >> 10) & 0x1F, fr = h & 0x3FF;
+  double v;
+  if (ex == 0) v = ldexp((double)fr, -24);                       // 非规约（含 ±0）
+  else if (ex == 31) v = fr ? (double)NAN : (double)HUGE_VAL;    // inf/NaN
+  else v = ldexp((double)(fr | 0x400), ex - 25);
+  return sign ? -v : v;
+}
+static uint16_t mv_double_to_half(double d, bool* overflow) {
+  *overflow = false;
+  if (d != d) return 0x7E00;  // NaN → quiet NaN（CPython 同）
+  uint32_t sign = (d < 0 || (d == 0 && std::signbit(d))) ? 0x8000u : 0;
+  double a = fabs(d);
+  if (a == 0) return (uint16_t)sign;
+  int e;
+  (void)frexp(a, &e);  // a = m * 2^e, m ∈ [0.5, 1)；仅取指数
+  if (e > 16) { *overflow = true; return 0; }  // ≥ 2^17 越界（进位窗在下方二次判）
+  if (e < -24) return (uint16_t)sign;          // < 半个非规约格点 → ±0（round-half-even）
+  if (e < -13) {                               // 非规约域：按 2^-24 格点直接取整
+    double s = ldexp(a, 24);
+    uint32_t q = (uint32_t)s;
+    double rem = s - (double)q;
+    if (rem > 0.5 || (rem == 0.5 && (q & 1))) q++;
+    if (q >= 0x400) return (uint16_t)(sign | (1u << 10));  // 舍入升入规约最小值 2^-14
+    return (uint16_t)(sign | q);
+  }
+  double s = ldexp(a, 11 - e);                 // 规约域：11 位尾数格点，round-half-even
+  uint32_t q = (uint32_t)s;
+  double rem = s - (double)q;
+  if (rem > 0.5 || (rem == 0.5 && (q & 1))) q++;
+  if (q == 0x800) { q = 0x400; e++; }          // 尾数进位归一（65520.0 → 溢出例）
+  if (e > 16) { *overflow = true; return 0; }
+  return (uint16_t)(sign | ((uint32_t)(e + 14) << 10) | (q & 0x3FF));
+}
+
+// 整型族按小端读 size 字节（宿主恒 x64 小端；显式逐字节与平台无关）
+static int64_t mv_load_int(const uint8_t* p, uint32_t size, bool is_signed) {
+  uint64_t u = 0;
+  for (uint32_t i = 0; i < size; i++) u |= (uint64_t)p[i] << (8 * i);
+  if (!is_signed) return (int64_t)(size == 8 ? u : (u & ((1ull << (8 * size)) - 1)));
+  if (size == 8) return (int64_t)u;
+  uint64_t s = 1ull << (8 * size - 1);
+  return (int64_t)((u ^ s) - s);
+}
+static void mv_store_int(uint8_t* p, uint32_t size, uint64_t u) {
+  for (uint32_t i = 0; i < size; i++) p[i] = (uint8_t)(u >> (8 * i));
+}
+
+Value mv_unpack_one(VM& vm, const uint8_t* p, uint8_t fmt, uint32_t itemsize) {
+  switch (fmt) {
+    case 'B': return pyl_int(vm, mv_load_int(p, itemsize, false));
+    case 'b': case 'h': case 'i': case 'l': case 'q': case 'n':
+      return pyl_int(vm, mv_load_int(p, itemsize, true));
+    case 'H': case 'I': case 'L': case 'Q': case 'N':
+      return pyl_int(vm, mv_load_int(p, itemsize, false));
+    case 'P': return pyl_int(vm, mv_load_int(p, itemsize, false));
+    case '?': return *p ? VAL_TRUE : VAL_FALSE;
+    case 'c': return v_ptrv(pyl_new_bytes(vm, p, 1));
+    case 'f': { float f; memcpy(&f, p, 4); return pyl_float(vm, (double)f); }
+    case 'd': { double v; memcpy(&v, p, 8); return pyl_float(vm, v); }
+    case 'e': { uint16_t h; memcpy(&h, p, 2); return pyl_float(vm, mv_half_to_double(h)); }
+    default:  // 'Zf'/'Zd'（无 complex）与 x/s/p：CPython unpack_single 同款文案
+      pyl_error(vm, EXC_NOT_IMPL, "memoryview: format %c not supported", (char)fmt);
+  }
+}
+
+// 有符号整型族取值并判界：v_as_int64 快路径；BigInt 走精确比较 + bi_canonical 降级
+static int64_t mv_pack_int(VM& vm, Value v, uint8_t fmt, int64_t lo, int64_t hi) {
+  int64_t x;
+  if (v_as_int64(vm, v, &x)) {
+    if (x < lo || x > hi)
+      pyl_error(vm, EXC_VALUE, "memoryview: invalid value for format '%c'", (char)fmt);
+    return x;
+  }
+  if (v_is_bigint(v)) {
+    BigInt* b = (BigInt*)v_ptr(v);
+    if (bi_cmp_i64(b, lo) < 0 || bi_cmp_i64(b, hi) > 0)
+      pyl_error(vm, EXC_VALUE, "memoryview: invalid value for format '%c'", (char)fmt);
+    Value canon = bi_canonical(vm, b);  // 已判在 i64 界内 → 必产 int48/Int64
+    if (!v_as_int64(vm, canon, &x))
+      pyl_error(vm, EXC_VALUE, "memoryview: invalid value for format '%c'", (char)fmt);
+    return x;
+  }
+  pyl_error(vm, EXC_TYPE, "memoryview: invalid type for format '%c'", (char)fmt);
+}
+
+void mv_pack_one(VM& vm, uint8_t* p, uint8_t fmt, uint32_t itemsize, Value v) {
+  switch (fmt) {
+    case 'b': case 'h': case 'i': case 'l': case 'q': case 'n': {
+      int64_t lo = fmt == 'b' ? -128 : fmt == 'h' ? -32768
+                 : (fmt == 'i' || fmt == 'l') ? (int64_t)-0x80000000ll : (int64_t)0x8000000000000000ull;
+      int64_t hi = fmt == 'b' ? 127 : fmt == 'h' ? 32767
+                 : (fmt == 'i' || fmt == 'l') ? (int64_t)0x7FFFFFFFll : (int64_t)0x7FFFFFFFFFFFFFFFull;
+      mv_store_int(p, itemsize, (uint64_t)mv_pack_int(vm, v, fmt, lo, hi));
+      return;
+    }
+    case 'B': case 'H': case 'I': case 'L': {
+      uint32_t sz = fmt == 'B' ? 1 : fmt == 'H' ? 2 : 4;
+      uint64_t u;
+      int64_t x;
+      if (v_as_int64(vm, v, &x)) {
+        if (x < 0 || (sz == 8 ? false : x > (int64_t)((1ull << (8 * sz)) - 1)))
+          pyl_error(vm, EXC_VALUE, "memoryview: invalid value for format '%c'", (char)fmt);
+        u = (uint64_t)x;
+      } else if (v_is_bigint(v)) {
+        BigInt* b = (BigInt*)v_ptr(v);
+        if (!bi_as_u64(b, &u) || (sz == 4 && u > 0xFFFFFFFFull) || (sz == 2 && u > 0xFFFFull) ||
+            (sz == 1 && u > 0xFFull))
+          pyl_error(vm, EXC_VALUE, "memoryview: invalid value for format '%c'", (char)fmt);
+      } else {
+        pyl_error(vm, EXC_TYPE, "memoryview: invalid type for format '%c'", (char)fmt);
+      }
+      mv_store_int(p, sz, u);
+      return;
+    }
+    case 'Q': case 'N': {  // 8 字节无符号：i64 快路径 + BigInt 正域读回
+      uint64_t u;
+      int64_t x;
+      if (v_as_int64(vm, v, &x)) {
+        if (x < 0) pyl_error(vm, EXC_VALUE, "memoryview: invalid value for format '%c'", (char)fmt);
+        u = (uint64_t)x;
+      } else if (v_is_bigint(v)) {
+        BigInt* b = (BigInt*)v_ptr(v);
+        if (!bi_as_u64(b, &u))
+          pyl_error(vm, EXC_VALUE, "memoryview: invalid value for format '%c'", (char)fmt);
+      } else {
+        pyl_error(vm, EXC_TYPE, "memoryview: invalid type for format '%c'", (char)fmt);
+      }
+      mv_store_int(p, 8, u);
+      return;
+    }
+    case 'P': {
+      int64_t x;
+      if (!v_as_int64(vm, v, &x))
+        pyl_error(vm, EXC_TYPE, "memoryview: invalid type for format 'P'");
+      mv_store_int(p, 8, (uint64_t)x);
+      return;
+    }
+    case '?': *p = pyl_truthy(vm, v) ? 1 : 0; return;
+    case 'c': {
+      if (!(v_is_ptr(v) && v_ptr(v)->tt == T_BYTES))
+        pyl_error(vm, EXC_TYPE, "memoryview: invalid type for format 'c'");
+      Bytes* b = (Bytes*)v_ptr(v);
+      if (b->len != 1)
+        pyl_error(vm, EXC_VALUE, "memoryview: invalid value for format 'c'");
+      *p = (uint8_t)b->data[0];
+      return;
+    }
+    case 'f': case 'd': {
+      double d;
+      if (!v_as_double_chk(vm, v, &d))
+        pyl_error(vm, EXC_TYPE, "memoryview: invalid type for format '%c'", (char)fmt);
+      if (fmt == 'd') memcpy(p, &d, 8);
+      else { float f = (float)d; memcpy(p, &f, 4); }
+      return;
+    }
+    case 'e': {
+      double d;
+      if (!v_as_double_chk(vm, v, &d))
+        pyl_error(vm, EXC_TYPE, "memoryview: invalid type for format 'e'");
+      bool ovf;
+      uint16_t h = mv_double_to_half(d, &ovf);
+      if (ovf) pyl_error(vm, EXC_OVERFLOW, "float too large to pack with e format");
+      memcpy(p, &h, 2);
+      return;
+    }
+    default:
+      pyl_error(vm, EXC_NOT_IMPL, "memoryview: format %c not supported", (char)fmt);
+  }
+}
+
+// 消费端统一解包：bytes|bytearray|memoryview → 数据指针 + 字节数。视图走 C 连续判定
+//（CPython PyBUF_SIMPLE 同款：非连续 BufferError、released ValueError）
+bool pyl_buffer_view(VM& vm, Value v, const uint8_t** data, uint32_t* len) {
+  if (!v_is_ptr(v)) return false;
+  uint8_t tt = v_ptr(v)->tt;
+  if (tt == T_BYTES) {
+    *data = (const uint8_t*)((Bytes*)v_ptr(v))->data;
+    *len = ((Bytes*)v_ptr(v))->len;
+    return true;
+  }
+  if (tt == T_BYTEARRAY) {
+    *data = ((ByteArray*)v_ptr(v))->data;
+    *len = ((ByteArray*)v_ptr(v))->size;
+    return true;
+  }
+  if (tt == T_MEMVIEW) {
+    MemView* m = (MemView*)v_ptr(v);
+    if (m->released)
+      pyl_error(vm, EXC_VALUE, "operation forbidden on released memoryview object");
+    if (!(m->contig & 1))
+      pyl_error(vm, EXC_BUFFER, "memoryview: underlying buffer is not C-contiguous");
+    *data = m->data;
+    *len = m->len * m->itemsize;
+    return true;
+  }
+  return false;
+}
+
+// ---------------- memoryview 咽喉点共用（本次轮）----------------
+static inline MemView* mv_of(Value v) { return (MemView*)v_ptr(v); }
+void mv_check_live(VM& vm, MemView* m) {  // 非 static：methods.cpp 方法族共用（pyl.h 声明）
+  if (m->released)
+    pyl_error(vm, EXC_VALUE, "operation forbidden on released memoryview object");
+}
+// CPython init_flags 同型：0 维=全置（含标量位）；1 维=C/F iff shape[0]==1 或
+// strides[0]==itemsize（空视图 stride 2 亦非连续——CPython 同）；ND 按标准判据，
+// 任一维 0 元素（len==0）→ 两序恒连续（PyBuffer_IsContiguous len==0 特例）
+uint8_t mv_contig_of(uint8_t ndim, uint32_t itemsize, const int64_t* shape,
+                            const int64_t* strides) {
+  if (ndim == 0) return 1 | 2 | 4;
+  if (ndim == 1)
+    return (shape[0] == 1 || strides[0] == (int64_t)itemsize) ? (uint8_t)(1 | 2) : (uint8_t)0;
+  for (uint32_t i = 0; i < ndim; i++)
+    if (shape[i] == 0) return 1 | 2;
+  bool c = true, f = true;
+  int64_t csuf = itemsize, fpref = itemsize;
+  for (int i = (int)ndim - 1; i >= 0; i--) {
+    if (strides[i] != csuf) c = false;
+    csuf *= shape[i];
+  }
+  for (uint32_t i = 0; i < ndim; i++) {
+    if (strides[i] != fpref) f = false;
+    fpref *= shape[i];
+  }
+  return (uint8_t)((c ? 1 : 0) | (f ? 2 : 0));
+}
+// 派生视图（切片/cast/toreadonly/memoryview(mv) 共用）：共享同一基对象、重算连续位；导出计数
+// 在全部字段写完后递增（alloc 失败不锁死基对象）
+Value mv_derive(VM& vm, MemView* m, const uint8_t* data, uint32_t len, uint8_t readonly,
+                       const int64_t* shape, const int64_t* strides) {
+  MemView* nm = (MemView*)gc_alloc(vm, T_MEMVIEW, sizeof(MemView) + 2 * sizeof(int64_t) * m->ndim);
+  nm->owner = m->owner;
+  nm->data = data;
+  nm->hash = 0;
+  nm->len = len;
+  nm->itemsize = m->itemsize;
+  nm->ndim = m->ndim;
+  nm->fmt = m->fmt;
+  nm->at_prefix = m->at_prefix;
+  nm->readonly = readonly;
+  nm->released = 0;
+  nm->hash_ok = 0;
+  nm->contig = mv_contig_of(m->ndim, m->itemsize, shape, strides);
+  memcpy(mv_shape(nm), shape, sizeof(int64_t) * m->ndim);
+  memcpy(mv_strides(nm), strides, sizeof(int64_t) * m->ndim);
+  if (v_is_ptr(m->owner) && v_ptr(m->owner)->tt == T_BYTEARRAY)
+    ((ByteArray*)v_ptr(m->owner))->exports++;
+  return v_ptrv(nm);
+}
+// dim 维负回绕 + 越界检查 → 元素地址（CPython lookup_dimension 同型；维号 1 基）
+static const uint8_t* mv_elem_ptr(VM& vm, MemView* m, int64_t idx, int dim) {
+  int64_t n = mv_shape(m)[dim];
+  if (idx < 0) idx += n;
+  if (idx < 0 || idx >= n)
+    pyl_error(vm, EXC_INDEX, "index out of bounds on dimension %d", dim + 1);
+  return m->data + mv_strides(m)[dim] * idx;
+}
+// 逻辑 C 序第 k 个元素的地址（1 维；k 已在 [0,len)）——迭代/哈希/tobytes 共用
+const uint8_t* mv_elem1(MemView* m, int64_t k) {  // 非 static：methods.cpp 共用
+  return m->data + mv_strides(m)[0] * k;
+}
+// 视图 C 序拉平后的字节哈希（连续=整段 str_hash；跨步=逐字节 FNV 同常数折叠——
+// 结果 == 同内容 bytes 的哈希，CPython Py_HashBuffer 同型）
+static uint32_t mv_hash_bytes(MemView* m) {
+  uint32_t isz = m->itemsize, n = m->len;
+  if (m->contig & 1) return str_hash((const char*)m->data, n * isz);
+  uint64_t h = 1469598103934665603ull;
+  for (uint32_t i = 0; i < n; i++) {
+    const uint8_t* p = mv_elem1(m, (int64_t)i);
+    for (uint32_t j = 0; j < isz; j++) { h ^= p[j]; h *= 1099511628211ull; }
+  }
+  return (uint32_t)(h ^ (h >> 32));
+}
+// `...` 判定（0 维视图索引用）：内建单例 Ellipsis 的同一性
+static bool mv_is_ellipsis(VM& vm, Value key) {
+  Value ev;
+  if (!dict_get_str(vm, vm.builtins, pyl_str_c(vm, "Ellipsis"), &ev)) return false;
+  return key == ev;
+}
+// C 序扁平下标 k → 元素地址（ND 逐维取商余；1 维直算）
+const uint8_t* mv_flat_addr(MemView* m, int64_t k) {  // 非 static：methods.cpp 共用
+  if (m->ndim == 1) return m->data + mv_strides(m)[0] * k;
+  int64_t rest = m->len;
+  const uint8_t* p = m->data;
+  for (int d = 0; d < m->ndim; d++) {
+    rest /= mv_shape(m)[d];
+    int64_t idx = k / rest;
+    k -= idx * rest;
+    p += mv_strides(m)[d] * idx;
+  }
+  return p;
+}
+// 视图×视图按元素比较（released 恒等语义由调用方处理）：结构（ndim+各维）不等 → False；
+// 同构非 '?' 非浮点且双侧 C 连续 → 整段 memcmp（整型/'c' 字节相等=值相等）；否则逐元素
+// 解包 pyl_eq（'?' 非零即真、浮点 NaN 恒不等、异构 cast('b')=='B'——CPython unpack 语义）
+static bool mv_eq_impl(VM& vm, MemView* x, MemView* y) {
+  if (x->ndim != y->ndim) return false;
+  for (uint32_t i = 0; i < x->ndim; i++)
+    if (mv_shape(x)[i] != mv_shape(y)[i]) return false;
+  if (x->len == 0) return true;
+  bool fast = x->fmt == y->fmt && x->itemsize == y->itemsize && x->fmt != '?' &&
+              x->fmt != 'f' && x->fmt != 'd' && x->fmt != 'e' && (x->contig & 1) && (y->contig & 1);
+  if (fast) return memcmp(x->data, y->data, (size_t)x->len * x->itemsize) == 0;
+  for (uint32_t i = 0; i < x->len; i++) {  // nokeep: 逐元素比较只产出布尔；unpack 产纯值
+                                            //（int/bytes/float/bool），pyl_eq 不重入用户代码
+    Value ea = mv_unpack_one(vm, mv_flat_addr(x, (int64_t)i), x->fmt, x->itemsize);
+    Value eb = mv_unpack_one(vm, mv_flat_addr(y, (int64_t)i), y->fmt, y->itemsize);
+    if (!pyl_eq(vm, ea, eb)) return false;
+  }
+  return true;
+}
+// 视图 × bytes/bytearray：bytes 视作 'B'/itemsize 1/1 维/shape[0]=n（CPython 取 PyBUF 后
+// equiv_structure 同型）；fmt 非 'B'（cast('b')/('c')）结构即不同 → False（与 CPython 逐项
+// 比较结果一致）
+static bool mv_eq_buffer(VM& vm, MemView* x, Value other) {
+  uint32_t n = v_bl_len(other);
+  if (x->ndim != 1 || x->fmt != 'B' || x->itemsize != 1 || (uint64_t)mv_shape(x)[0] != n)
+    return false;
+  if (x->len == 0) return true;
+  if (x->contig & 1) return memcmp(x->data, v_bl_data(other), n) == 0;
+  for (uint32_t i = 0; i < x->len; i++) {  // nokeep: 逐元素比较只产出布尔（同 mv_eq_impl）
+    Value ea = mv_unpack_one(vm, mv_elem1(x, (int64_t)i), x->fmt, x->itemsize);
+    if (!pyl_eq(vm, ea, pyl_int(vm, v_bl_data(other)[i]))) return false;
+  }
+  return true;
+}
+// 数据属性 getset 读（obj/nbytes/itemsize/format/readonly/ndim/shape/strides/suboffsets/
+// c_contiguous/f_contiguous/contiguous）：命中写 *out 返回 true；未命中 false（落方法表）。
+// released 后一律 ValueError（CPython getset 前置 CHECK_RELEASED 同款；pyl_trygetattr 的
+// 吞错名单只有 AttributeError，ValueError 自然上抛——hasattr 行为同 CPython）
+static bool mv_getset(VM& vm, MemView* m, Str* name, Value* out) {
+  if (m->released)
+    pyl_error(vm, EXC_VALUE, "operation forbidden on released memoryview object");
+  if (str_eq(name, pyl_str_c(vm, "obj"))) { *out = m->owner; return true; }
+  if (str_eq(name, pyl_str_c(vm, "nbytes"))) {
+    *out = pyl_int(vm, (int64_t)m->len * (int64_t)m->itemsize);
+    return true;
+  }
+  if (str_eq(name, pyl_str_c(vm, "itemsize"))) { *out = pyl_int(vm, m->itemsize); return true; }
+  if (str_eq(name, pyl_str_c(vm, "format"))) {
+    char f[2] = {(char)m->fmt, 0};
+    *out = m->at_prefix ? v_ptrv(pyl_str_fmt(vm, "@%s", f))
+                        : v_ptrv(pyl_str_new(vm, f, 1, false));
+    return true;
+  }
+  if (str_eq(name, pyl_str_c(vm, "readonly"))) { *out = m->readonly ? VAL_TRUE : VAL_FALSE; return true; }
+  if (str_eq(name, pyl_str_c(vm, "ndim"))) { *out = pyl_int(vm, m->ndim); return true; }
+  if (str_eq(name, pyl_str_c(vm, "shape")) || str_eq(name, pyl_str_c(vm, "strides"))) {
+    const int64_t* arr = str_eq(name, pyl_str_c(vm, "shape")) ? mv_shape(m) : mv_strides(m);
+    Value elems[64];
+    for (uint32_t i = 0; i < m->ndim; i++) elems[i] = pyl_int(vm, arr[i]);
+    *out = v_ptrv(pyl_new_tuple(vm, elems, m->ndim));
+    return true;
+  }
+  if (str_eq(name, pyl_str_c(vm, "suboffsets"))) {
+    Value dummy[1];
+    *out = v_ptrv(pyl_new_tuple(vm, dummy, 0));  // 恒空元组（本引擎无 PIL 导出者）
+    return true;
+  }
+  if (str_eq(name, pyl_str_c(vm, "c_contiguous"))) { *out = (m->contig & 1) ? VAL_TRUE : VAL_FALSE; return true; }
+  if (str_eq(name, pyl_str_c(vm, "f_contiguous"))) { *out = (m->contig & 2) ? VAL_TRUE : VAL_FALSE; return true; }
+  if (str_eq(name, pyl_str_c(vm, "contiguous"))) { *out = (m->contig & 7) ? VAL_TRUE : VAL_FALSE; return true; }
+  return false;
+}
+
 static const char* MAPPINGPROXY_RO_MSG = "'mappingproxy' object does not support item assignment";
 
 // mappingproxy 的读操作全部转发给底层字典：各咽喉点入口先把视图解包成 Dict 值，再走 T_DICT 的
@@ -380,7 +798,14 @@ void bytearray_reserve(VM& vm, ByteArray* b, uint32_t need) {
   b->cap = nc;
 }
 
+void bytearray_check_resize(VM& vm, const ByteArray* b) {
+  if (b->exports)
+    pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
+}
+
 void bytearray_push(VM& vm, ByteArray* b, uint8_t c) {
+  if (b->exports)  // append 恒变长——导出期直接禁（fresh/临时对象 exports=0 不受影响）
+    bytearray_check_resize(vm, b);
   bytearray_reserve(vm, b, b->size + 1);
   b->data[b->size++] = c;
 }
@@ -389,6 +814,7 @@ ByteArray* pyl_new_bytearray(VM& vm, const void* p, uint32_t n) {
   ByteArray* b = (ByteArray*)gc_alloc(vm, T_BYTEARRAY, sizeof(ByteArray));
   b->data = nullptr;
   b->size = b->cap = 0;
+  b->exports = 0;  // 导出计数（本次轮 memoryview；gc_alloc 不清零）——唯一创建点
   if (n) {
     bytearray_reserve(vm, b, n);
     memcpy(b->data, p, n);
@@ -878,6 +1304,19 @@ uint64_t pyl_hash(VM& vm, Value v) {
       return dec_hash(vm, (Decimal*)o);
     case T_BYTEARRAY:
       pyl_error(vm, EXC_TYPE, "unhashable type: 'bytearray'");  // 可变容器（同 list/set）
+    case T_MEMVIEW: {  // memoryview（本次轮）：CPython memory_hash 同款——哈希缓存先于一切
+                       // 检查（release 后仍可取已算哈希）；可写/非字节格式拒绝
+      MemView* m = (MemView*)o;
+      if (m->hash_ok) return m->hash;
+      mv_check_live(vm, m);
+      if (!m->readonly)
+        pyl_error(vm, EXC_VALUE, "cannot hash writable memoryview object");
+      if (m->fmt != 'B' && m->fmt != 'b' && m->fmt != 'c')
+        pyl_error(vm, EXC_VALUE, "memoryview: hashing is restricted to formats 'B', 'b' or 'c'");
+      m->hash = mv_hash_bytes(m);
+      m->hash_ok = 1;
+      return m->hash;
+    }
     default: return hash_plain(vm, v);  // str/int64/bigint/range/bytes/u32str + identity 族
   }
 }
@@ -1058,8 +1497,21 @@ bool pyl_eq(VM& vm, Value a, Value b) {
       pb.rebind(v_ptrv(sb));
       return pyl_eq(vm, a, v_ptrv(sb));
     }
-    return try_eq_one(b, a);
-  }
+      // memoryview ↔ bytes 族 / 视图 ↔ 视图（跨标签时另一侧必为 bytes 族）——CPython
+      // memory_richcompare 同型：released 走恒等；结构不同恒 False；同构按元素值比较
+      if (oa->tt == T_MEMVIEW || ob->tt == T_MEMVIEW) {
+        if (oa->tt == T_MEMVIEW && ob->tt == T_MEMVIEW) {
+          MemView* x = (MemView*)oa, * y = (MemView*)ob;
+          if (x->released || y->released) return a == b;  // 恒等（CPython 同）
+          return mv_eq_impl(vm, x, y);
+        }
+        MemView* x = oa->tt == T_MEMVIEW ? (MemView*)oa : (MemView*)ob;
+        Value other = oa->tt == T_MEMVIEW ? b : a;
+        if (x->released) return false;
+        return mv_eq_buffer(vm, x, other);
+      }
+      return try_eq_one(b, a);
+    }
   switch (oa->tt) {
     case T_STR: return str_eq((Str*)oa, (Str*)ob);
     case T_U32STR: {  // 码点数组逐位（2026-11-24 u32str 轮）
@@ -1068,6 +1520,11 @@ bool pyl_eq(VM& vm, Value a, Value b) {
     }
     case T_BYTES: case T_BYTEARRAY:  // v0.11 修：bytearray 同族曾漏（落 default 恒 False；
       return bytes_content_eq(a, b);  // 跨型已在上文 556 行处理，cmp 侧本就覆盖）
+    case T_MEMVIEW: {  // 视图×视图（released 恒等——CPython 同）
+      MemView* x = (MemView*)oa, * y = (MemView*)ob;
+      if (x->released || y->released) return a == b;
+      return mv_eq_impl(vm, x, y);
+    }
     case T_RANGE: {  // v0.11 修：CPython 按三元组相等（曾落 default 恒 False）
       Range* x = (Range*)oa, * y = (Range*)ob;
       return x->start == y->start && x->stop == y->stop && x->step == y->step;
@@ -1406,6 +1863,7 @@ static PrimKind prim_kind(VM& vm, Value v) {
       return dk == 1 ? PK_DICTVALUES : dk == 2 ? PK_DICTITEMS : PK_DICTVIEW;
     }
     case T_MAPPINGPROXY: return PK_MAPPINGPROXY;
+    case T_MEMVIEW: return PK_MEMVIEW;  // memoryview（本次轮）
     case T_BYTES: return PK_BYTES;
     case T_BYTEARRAY: return PK_BYTEARRAY;
     case T_CHANNEL: return PK_CHANNEL;   // threads（v0.10）
@@ -1485,6 +1943,7 @@ const char* pyl_type_name(VM& vm, Value v) {
       return ((DictView*)o)->kind == 0 ? "dict_keys"
                                        : ((DictView*)o)->kind == 1 ? "dict_values" : "dict_items";
     case T_MAPPINGPROXY: return "mappingproxy";
+    case T_MEMVIEW: return "memoryview";  // 本次轮
     default: return "object";
   }
 }
@@ -1805,6 +2264,9 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
       }
       return m->globals && dict_get_str(vm, m->globals, name, out);
     }
+    if (o->tt == T_MEMVIEW) {  // 数据 getset（本次轮；未命中落方法表）
+      if (mv_getset(vm, (MemView*)o, name, out)) return true;
+    }
     if (o->tt == T_NATIVE || o->tt == T_BOUND) {  // 内建函数 / 绑定方法的名字（与 pyl_getattr 同序）
       if (dunder_name(name, 7) &&
           (str_eq(name, pyl_str_c(vm, "__name__")) || str_eq(name, pyl_str_c(vm, "__qualname__")))) {
@@ -1895,6 +2357,18 @@ bool pyl_trygetitem(VM& vm, Value obj, Value key, Value* out) {
       if (idx < 0) idx += (int64_t)n;
       if (idx < 0 || idx >= (int64_t)n) return false;
       *out = pyl_int(vm, v_bl_data(obj)[idx]);
+      return true;
+    }
+    case T_MEMVIEW: {  // 视图索引（全吞同 bytes：仅 1 维 int 命中直产；其余 false → 调用方
+                       // 落 pyl_getitem 走完整语义报错——released/0 维/ND 的 ValueError 等
+                       // 由那条路径给出，CPython 文案不损失）
+      MemView* m = (MemView*)o;
+      if (m->released || m->ndim != 1) return false;
+      if (!v_as_int64(vm, key, &idx)) return false;
+      int64_t n = mv_shape(m)[0];
+      if (idx < 0) idx += n;
+      if (idx < 0 || idx >= n) return false;
+      *out = mv_unpack_one(vm, mv_elem1(m, idx), m->fmt, m->itemsize);
       return true;
     }
     case T_RANGE: {
@@ -2446,6 +2920,10 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
     if (o->tt == T_DICTVIEW) {  // v0.12：视图 mapping 属性（反查源字典，CPython 3.10+）
       if (str_eq(name, pyl_str_c(vm, "mapping")))  // 是源字典的只读视图，不是字典本身（CPython 同）
         return v_ptrv(pyl_new_mappingproxy(vm, ((DictView*)o)->d));
+    }
+    if (o->tt == T_MEMVIEW) {  // 数据 getset（本次轮；未命中落方法表——tobytes 等）
+      Value gv;
+      if (mv_getset(vm, (MemView*)o, name, &gv)) return gv;
     }
     if (o->tt == T_PLUGIN) {  // loadlib（v0.12）：属性分发进插件钩子（方法=现场造函数值）
       PluginObj* po = (PluginObj*)o;
@@ -3011,6 +3489,7 @@ static void bytearray_assign_slice(VM& vm, ByteArray* b, Slice* sl, Value val) {
     uint64_t new_size = (uint64_t)lo + vlen + keep_tail;
     if (new_size > 0x3FFFFFFF) pyl_error(vm, EXC_OVERFLOW, "bytearray too large");
     uint32_t need = (uint32_t)new_size;
+    if (need != n) bytearray_check_resize(vm, b);  // 本轮：同长赋值放行（CPython growth==0 同）
     bytearray_reserve(vm, b, need ? need : 1);
     if (keep_tail) memmove(b->data + lo + vlen, b->data + hi, (size_t)keep_tail);
     const uint8_t* src = tmp ? tmp->data : v_bl_data(val);
@@ -3035,10 +3514,19 @@ static void bytearray_del_slice(VM& vm, ByteArray* b, Slice* sl) {
   uint32_t n = b->size;
   if (st == 1) {  // 连续区间删除
     if (lo >= hi) return;
+    bytearray_check_resize(vm, b);  // 本轮：删非空区间=变长（导出期禁）
     memmove(b->data + lo, b->data + hi, (size_t)(n - (uint32_t)hi));
     b->size = n - (uint32_t)(hi - lo);
     return;
   }
+  // 步长路径：先数在界内将被删的槽数，有删才设门禁（全越界=无变化，放行）
+  uint32_t scnt0 = slice_count(lo, hi, st);
+  uint32_t hit0 = 0;
+  for (uint32_t k = 0; k < scnt0; k++) {
+    int64_t i = lo + (int64_t)((__int128)k * (__int128)st);
+    if (i >= 0 && i < (int64_t)n) hit0++;
+  }
+  if (hit0) bytearray_check_resize(vm, b);
   bool* drop = (bool*)pyl_realloc_checked(vm, nullptr, 0, n ? n : 1);
   memset(drop, 0, n ? n : 1);
   uint32_t scnt = slice_count(lo, hi, st);
@@ -3152,6 +3640,71 @@ Value pyl_getitem(VM& vm, Value obj, Value key) {
         pyl_error(vm, EXC_TYPE, "%s indices must be integers or slices, not %s",
                   pyl_type_name(vm, obj), pyl_type_name(vm, key));
       }
+      case T_MEMVIEW: {  // memoryview（本次轮）：CPython memory_item 同型
+        MemView* m = mv_of(obj);
+        mv_check_live(vm, m);
+        if (m->ndim == 0) {  // 0 维：() → 元素；... → 自身；其余 TypeError
+          if (v_is_ptr(key) && v_ptr(key)->tt == T_TUPLE && ((Tuple*)v_ptr(key))->len == 0)
+            return mv_unpack_one(vm, m->data, m->fmt, m->itemsize);
+          if (mv_is_ellipsis(vm, key)) return obj;
+          pyl_error(vm, EXC_TYPE, "invalid indexing of 0-dim memory");
+        }
+        if (v_as_int64(vm, key, &idx)) {
+          if (m->ndim != 1)
+            pyl_error(vm, EXC_NOT_IMPL, "multi-dimensional sub-views are not implemented");
+          const uint8_t* p = mv_elem_ptr(vm, m, idx, 0);
+          return mv_unpack_one(vm, p, m->fmt, m->itemsize);
+        }
+        if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE) {
+          // dim 0 切片 → 派生视图共享基（offset/stride 调整；ND 只动 dim 0——CPython init_slice 同）
+          Slice* sl = (Slice*)v_ptr(key);
+          int64_t lo, hi, st;
+          slice_bounds(vm, (int64_t)mv_shape(m)[0], sl, &lo, &hi, &st);
+          int64_t cnt = slice_count(lo, hi, st);
+          int64_t shape64[64], strides64[64];
+          int64_t rest = 1;
+          for (int i = 0; i < m->ndim; i++) {
+            shape64[i] = mv_shape(m)[i];
+            strides64[i] = mv_strides(m)[i];
+            if (i > 0) rest *= mv_shape(m)[i];
+          }
+          shape64[0] = cnt;
+          strides64[0] = mv_strides(m)[0] * st;
+          return mv_derive(vm, m, m->data + mv_strides(m)[0] * lo,
+                           (uint32_t)(cnt * rest), m->readonly, shape64, strides64);
+        }
+        if (v_is_ptr(key) && v_ptr(key)->tt == T_TUPLE) {
+          Tuple* tk = (Tuple*)v_ptr(key);
+          bool all_int = true, any_slice = false;
+          for (uint32_t i = 0; i < tk->len; i++) {
+            if (v_is_ptr(tk->items[i]) && v_ptr(tk->items[i])->tt == T_SLICE) {
+              any_slice = true;
+              all_int = false;
+            } else if (!v_is_int_kind(vm, tk->items[i])) {
+              all_int = false;
+            }
+          }
+          if (any_slice)
+            pyl_error(vm, EXC_NOT_IMPL, "multi-dimensional slicing is not implemented");
+          if (all_int) {
+            if (tk->len < m->ndim)
+              pyl_error(vm, EXC_NOT_IMPL, "sub-views are not implemented");
+            if (tk->len > m->ndim)
+              pyl_error(vm, EXC_TYPE, "cannot index %d-dimension view with %u-element tuple",
+                        (int)m->ndim, tk->len);
+            const uint8_t* p = m->data;
+            for (uint32_t i = 0; i < tk->len; i++) {
+              int64_t di;
+              if (!v_as_int64(vm, tk->items[i], &di))
+                pyl_error(vm, EXC_TYPE, "memoryview: invalid slice key");
+              p = mv_elem_ptr(vm, m, di, (int)i);
+            }
+            return mv_unpack_one(vm, p, m->fmt, m->itemsize);
+          }
+          pyl_error(vm, EXC_TYPE, "memoryview: invalid slice key");
+        }
+        pyl_error(vm, EXC_TYPE, "memoryview: invalid slice key");
+      }
       case T_INSTANCE: {
         Instance* in = (Instance*)o;
         Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__getitem__"));
@@ -3240,6 +3793,116 @@ void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
       pyl_error(vm, EXC_TYPE, "'%s' object does not support item assignment",
                 pyl_type_name(vm, obj));
     }
+    if (o->tt == T_MEMVIEW) {  // memoryview（本次轮）：CPython memory_ass_sub 同型（检查顺序同）
+      MemView* m = (MemView*)o;
+      mv_check_live(vm, m);
+      if (m->readonly)  // 先于值检查（CPython 同序）
+        pyl_error(vm, EXC_TYPE, "cannot modify read-only memory");
+      if (m->ndim == 0) {  // 0 维：... 或 () → 写单元素
+        if (mv_is_ellipsis(vm, key) ||
+            (v_is_ptr(key) && v_ptr(key)->tt == T_TUPLE && ((Tuple*)v_ptr(key))->len == 0)) {
+          mv_pack_one(vm, (uint8_t*)m->data, m->fmt, m->itemsize, v);
+          return;
+        }
+        pyl_error(vm, EXC_TYPE, "invalid indexing of 0-dim memory");
+      }
+      if (v_is_ptr(key) && v_ptr(key)->tt == T_TUPLE) {
+        Tuple* tk = (Tuple*)v_ptr(key);
+        bool all_int = true, any_slice = false;
+        for (uint32_t i = 0; i < tk->len; i++) {
+          if (v_is_ptr(tk->items[i]) && v_ptr(tk->items[i])->tt == T_SLICE) {
+            any_slice = true;
+            all_int = false;
+          } else if (!v_is_int_kind(vm, tk->items[i])) {
+            all_int = false;
+          }
+        }
+        if (any_slice)
+          pyl_error(vm, EXC_NOT_IMPL,
+                    "memoryview slice assignments are currently restricted to ndim = 1");
+        if (all_int) {
+          if (tk->len < m->ndim)
+            pyl_error(vm, EXC_NOT_IMPL, "sub-views are not implemented");
+          if (tk->len > m->ndim)
+            pyl_error(vm, EXC_TYPE, "cannot index %d-dimension view with %u-element tuple",
+                      (int)m->ndim, tk->len);
+          uint8_t* p = (uint8_t*)m->data;
+          for (uint32_t i = 0; i < tk->len; i++) {
+            int64_t di;
+            if (!v_as_int64(vm, tk->items[i], &di))
+              pyl_error(vm, EXC_TYPE, "memoryview: invalid slice key");
+            p = (uint8_t*)mv_elem_ptr(vm, m, di, (int)i);
+          }
+          mv_pack_one(vm, p, m->fmt, m->itemsize, v);
+          return;
+        }
+        pyl_error(vm, EXC_TYPE, "memoryview: invalid slice key");
+      }
+      if (v_as_int64(vm, key, &idx)) {
+        if (m->ndim != 1)
+          pyl_error(vm, EXC_NOT_IMPL, "sub-views are not implemented");
+        uint8_t* p = (uint8_t*)mv_elem_ptr(vm, m, idx, 0);
+        mv_pack_one(vm, p, m->fmt, m->itemsize, v);
+        return;
+      }
+      if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE && m->ndim == 1) {
+        // 1 维切片赋值：rvalue 须 buffer 且结构等价（格式/itemsize/ndim/shape[0]）——
+        // 视图永不扩缩（CPython equiv_structure 同款；不同构 ValueError）
+        Slice* sl = (Slice*)v_ptr(key);
+        int64_t lo, hi, st;
+        slice_bounds(vm, (int64_t)mv_shape(m)[0], sl, &lo, &hi, &st);
+        int64_t cnt = slice_count(lo, hi, st);
+        const uint8_t* rdata = nullptr;  // R12
+        uint32_t rlen;
+        int64_t rstride = 1;
+        if (v_is_memview(v)) {
+          MemView* rm = mv_of(v);
+          mv_check_live(vm, rm);
+          if (!(rm->contig & 1))
+            pyl_error(vm, EXC_BUFFER, "memoryview: underlying buffer is not C-contiguous");
+          if (rm->fmt != m->fmt || rm->itemsize != m->itemsize || rm->ndim != m->ndim ||
+              mv_shape(rm)[0] != cnt)
+            pyl_error(vm, EXC_VALUE,
+                      "memoryview assignment: lvalue and rvalue have different structures");
+          if (v_is_ptr(rm->owner) && rm->owner == m->owner) {  // 同基：先物化（防自拷覆盖）。
+            // 物化后到拷贝循环之间无收集点（memcpy/报错 longjmp）——无需 pin（R14 核实）
+            Bytes* tb = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + (size_t)(rm->len * rm->itemsize));
+            for (uint32_t i2 = 0; i2 < rm->len; i2++)
+              memcpy(tb->data + i2 * rm->itemsize, mv_elem1(rm, (int64_t)i2), rm->itemsize);
+            tb->len = rm->len * rm->itemsize;
+            tb->hash = str_hash(tb->data, tb->len);
+            rdata = (const uint8_t*)tb->data;
+          } else {
+            rdata = rm->data;
+            rstride = mv_strides(rm)[0];
+          }
+          rlen = rm->len;
+        } else if (v_is_byteslike(v)) {
+          rlen = v_bl_len(v);
+          rdata = v_bl_data(v);
+          if (m->fmt != 'B' || m->itemsize != 1 || rlen != (uint32_t)cnt)
+            pyl_error(vm, EXC_VALUE,
+                      "memoryview assignment: lvalue and rvalue have different structures");
+        } else {
+          pyl_error(vm, EXC_TYPE, "a bytes-like object is required, not '%s'",
+                    pyl_type_name(vm, v));
+        }
+        (void)rlen;
+        if (m->itemsize == 1 && rstride == 1 && (m->contig & 1) &&
+            mv_strides(m)[0] == 1) {  // 双侧连续：整段 memmove（重叠安全）
+          memmove((uint8_t*)m->data + lo, rdata, (size_t)cnt);
+        } else {
+          for (int64_t i = 0; i < cnt; i++)
+            memcpy((uint8_t*)m->data + mv_strides(m)[0] * (lo + i), rdata + rstride * i,
+                   m->itemsize);
+        }
+        return;
+      }
+      if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE && m->ndim != 1)
+        pyl_error(vm, EXC_NOT_IMPL,
+                  "memoryview slice assignments are currently restricted to ndim = 1");
+      pyl_error(vm, EXC_TYPE, "memoryview: invalid slice key");
+    }
     if (o->tt == T_INSTANCE) {
       Instance* in = (Instance*)o;
       Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__setitem__"));
@@ -3282,6 +3945,7 @@ void pyl_delitem(VM& vm, Value obj, Value key) {
         if (idx < 0) idx += b->size;
         if (idx < 0 || idx >= (int64_t)b->size)
           pyl_error(vm, EXC_INDEX, "bytearray index out of range");
+        bytearray_check_resize(vm, b);  // 本轮：删一字节=变长（导出期禁）
         memmove(b->data + idx, b->data + idx + 1, b->size - (uint32_t)idx - 1);
         b->size--;
         return;
@@ -3293,6 +3957,8 @@ void pyl_delitem(VM& vm, Value obj, Value key) {
       pyl_error(vm, EXC_TYPE, "bytearray indices must be integers, not %s",
                 pyl_type_name(vm, key));
     }
+    if (o->tt == T_MEMVIEW)  // 视图不可删元素（CPython memory_ass_sub 同款文案）
+      pyl_error(vm, EXC_TYPE, "cannot delete memory");
     if (o->tt == T_DICT) {
       if (dict_del(vm, (Dict*)o, key)) return;
       Str* r = pyl_repr(vm, key);
@@ -3324,6 +3990,12 @@ bool pyl_truthy(VM& vm, Value v) {
     case T_BYTES: return ((Bytes*)o)->len != 0;
     case T_U32STR: return ((U32Str*)o)->len != 0;  // 2026-11-24 u32str 轮
     case T_BYTEARRAY: return ((ByteArray*)o)->size != 0;
+    case T_MEMVIEW: {  // bool = len>0（0 维抛"no length"——CPython 无 nb_bool 走 mp_length 同型）
+      MemView* m = (MemView*)o;
+      mv_check_live(vm, m);
+      if (m->ndim == 0) pyl_error(vm, EXC_TYPE, "0-dim memory has no length");
+      return mv_shape(m)[0] != 0;
+    }
     case T_DECIMAL: return dec_truthy((Decimal*)o);  // v0.15：仅零值 False（NaN/Inf 真）
     case T_INSTANCE: {
       Instance* in = (Instance*)o;
@@ -3360,6 +4032,12 @@ uint64_t pyl_len(VM& vm, Value v) {
       case T_SET: return ((Set*)o)->items->elive;
       case T_DICTVIEW: return ((DictView*)o)->d->elive;
       case T_MAPPINGPROXY: return ((MappingProxy*)o)->d->elive;  // 转发底层字典
+      case T_MEMVIEW: {  // shape[0]（ND 也不报错——CPython memory_length 同）；0 维 TypeError
+        MemView* m = (MemView*)o;
+        mv_check_live(vm, m);
+        if (m->ndim == 0) pyl_error(vm, EXC_TYPE, "0-dim memory has no length");
+        return (uint64_t)mv_shape(m)[0];
+      }
       case T_INSTANCE: {
         Instance* in = (Instance*)o;
         Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__len__"));
@@ -3562,6 +4240,20 @@ Value pyl_getiter(VM& vm, Value v) {
       case T_FILE:    // 文件即自身迭代器（耗尽语义同 Python）
       case T_COROUTINE: return v;  // 生成器即迭代器
       case T_CSVREADER: return v;  // _csv.reader 即自身迭代器（2026-11-24 csv 轮）
+      case T_MEMVIEW: {  // 视图迭代（本次轮）：released/0 维/ND/不支持格式 → iter() 时报
+        MemView* m = (MemView*)v_ptr(v);
+        mv_check_live(vm, m);
+        if (m->ndim == 0) pyl_error(vm, EXC_TYPE, "invalid indexing of 0-dim memory");
+        if (m->ndim > 1)
+          pyl_error(vm, EXC_NOT_IMPL, "multi-dimensional sub-views are not implemented");
+        if (!mv_itemsize_of(m->fmt))
+          pyl_error(vm, EXC_NOT_IMPL, "memoryview: unsupported format %c", (char)m->fmt);
+        Iter* it = (Iter*)gc_alloc(vm, T_ITER, sizeof(Iter));
+        it->src = v;  // 持视图值（GC 经 Iter 标记视图 → 视图标记基对象）
+        it->pos = 0;
+        it->gen = 0;
+        return v_ptrv(it);
+      }
       case T_INSTANCE: {
         Instance* in = (Instance*)o;
         Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__iter__"));
@@ -3622,6 +4314,14 @@ static bool iter_builtin_next(VM& vm, Iter* it, Value* out) {
       uint32_t n = v_bl_len(it->src);
       if (it->pos >= (int64_t)n) return false;
       *out = pyl_int(vm, v_bl_data(it->src)[it->pos++]);
+      return true;
+    }
+    case T_MEMVIEW: {  // 视图逐元素（按 fmt 解包；release 后下一轮 ValueError——CPython 同）
+      MemView* m = (MemView*)v_ptr(it->src);
+      mv_check_live(vm, m);
+      if (it->pos >= (int64_t)m->len) return false;
+      *out = mv_unpack_one(vm, mv_elem1(m, it->pos), m->fmt, m->itemsize);
+      it->pos++;
       return true;
     }
     case T_DICT: {

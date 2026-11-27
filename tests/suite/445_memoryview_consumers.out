@@ -1,0 +1,15 @@
+b'abc123' bytearray(b'abc123') abc123
+b'ace' b'ace' bytearray(b'ace') [97, 99, 101]
+BufferError: memoryview: underlying buffer is not C-contiguous
+True 3473062748 0
+b'YWJjMTIz' b'abc123'
+b'YWNl'
+b'hello' 1 b'el'
+b'filedata'
+1f8b08
+abc123
+BufferError: memoryview: underlying buffer is not C-contiguous
+json TypeError: the JSON object must be str, bytes or bytearray, not memoryview
+json TypeError: the JSON object must be str, bytes or bytearray, not memoryview
+True
+6

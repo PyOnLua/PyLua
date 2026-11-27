@@ -394,12 +394,14 @@ static void inplace_list_imul(VM& vm, List* l, Value b) {
 static void inplace_bytearray_iadd(VM& vm, ByteArray* ba, Value b) {
   if (v_is_byteslike(b)) {              // bytes/bytearray：直拷
     uint32_t n = v_bl_len(b);
+    if (ba->exports && n)  // 本轮：导出期禁变长（+= 空段放行——CPython ba += b'' 同）
+      bytearray_check_resize(vm, ba);
     if ((uint64_t)ba->size + n > 0x7FFFFFFFu)  // uint32 相加回绕后 reserve 不扩容、memcpy 越界
       pyl_error(vm, EXC_MEMORY, "bytearray too large");
     bytearray_reserve(vm, ba, ba->size + n);
     // 源指针必须在 reserve 之后取（2026-11-25，审核报告"致命 8"）：b 就是 ba 自己时（ba += ba）
     // reserve 重分配并释放旧块，此前缓存的 p 指向已释放内存——≥64KB 的块释放后页面被撤销，读即崩。
-    // 同 m_ba_extend。CPython 对 ba += ba 抛 BufferError（缓冲区导出计数），本实现无此概念，保持翻倍语义
+    // 同 m_ba_extend。ba += ba 且被导出时走上方门禁抛 BufferError（CPython 同）
     if (n) memcpy(ba->data + ba->size, v_bl_data(b), n);
     ba->size += n;
     return;
@@ -553,6 +555,19 @@ Value pyl_arith_inplace(VM& vm, Op op, Value a, Value b) {
         break;
       case OP_MUL:
         if (o->tt == T_LIST) { inplace_list_imul(vm, (List*)o, b); return a; }
+        if (o->tt == T_BYTEARRAY) {
+          // ba *= n：导出期且实际变长 → BufferError（CPython _canresize；n≤0 或空序列=清空也变长）。
+          // 其余情况落下方 pyl_arith 建新对象重绑（与旧行为一致）
+          ByteArray* ba = (ByteArray*)o;
+          if (ba->exports) {
+            int64_t n;
+            if (v_as_int64(vm, b, &n)) {
+              uint64_t len = ba->size;
+              uint64_t total = (n <= 0 || len == 0) ? 0 : (uint64_t)n * len;
+              if (total != ba->size) bytearray_check_resize(vm, ba);
+            }
+          }
+        }
         break;
       // 集合原位运算只对可变集做（2026-11-25，审核报告"高危 2"）：frozenset 原先也进这些分支——
       // &=-、^= 经 dict_del 绕过不可变保护，把冻结集合原地改了（作字典键的 frozenset 被改后查不到）；
@@ -1552,9 +1567,31 @@ static Value bytes_ctor(VM& vm, bool mut, uint32_t args_base, Value a0, int narg
     return mut ? v_ptrv(pyl_new_bytearray(vm, s->data, s->len))
                : v_ptrv(pyl_new_bytes(vm, s->data, s->len));
   }
-  if (v_is_byteslike(a0))
-    return mut ? v_ptrv(pyl_new_bytearray(vm, v_bl_data(a0), v_bl_len(a0)))
-               : v_ptrv(pyl_new_bytes(vm, v_bl_data(a0), v_bl_len(a0)));
+  if (v_is_memview(a0)) {
+    // memoryview 轮：bytes()/bytearray() 对视图跨步也收——C 序拉平拷贝（CPython bytes(mv)
+    // 实测收 strided；released ValueError）
+    MemView* mv = (MemView*)v_ptr(a0);
+    if (mv->released)
+      pyl_error(vm, EXC_VALUE, "operation forbidden on released memoryview object");
+    uint32_t n = mv->len * mv->itemsize;
+    if (mv->contig & 1) {
+      if (mut) return v_ptrv(pyl_new_bytearray(vm, mv->data, n));
+      return v_ptrv(pyl_new_bytes(vm, mv->data, n));
+    }
+    ByteArray* tmp = pyl_new_bytearray(vm, nullptr, 0);
+    bytearray_reserve(vm, tmp, n ? n : 1);
+    for (uint32_t i = 0; i < mv->len; i++)
+      memcpy(tmp->data + (size_t)i * mv->itemsize, mv_flat_addr(mv, (int64_t)i), mv->itemsize);
+    tmp->size = n;
+    if (mut) return v_ptrv(tmp);
+    return v_ptrv(pyl_new_bytes(vm, tmp->data, n));
+  }
+  {  // buffer 协议拷贝（bytes/bytearray 直通；视图 C 连续限定——zlib/base64 等消费端同判）
+    const uint8_t* d = nullptr;  // R12
+    uint32_t n;
+    if (pyl_buffer_view(vm, a0, &d, &n))
+      return mut ? v_ptrv(pyl_new_bytearray(vm, d, n)) : v_ptrv(pyl_new_bytes(vm, d, n));
+  }
   int64_t n;
   if (v_as_int64(vm, a0, &n)) {
     if (n < 0) pyl_error(vm, EXC_VALUE, "negative count");
@@ -1589,6 +1626,57 @@ static Value bytes_ctor(VM& vm, bool mut, uint32_t args_base, Value a0, int narg
     }
   }
   return mut ? v_ptrv(b) : v_ptrv(pyl_new_bytes(vm, b->data, b->size));
+}
+
+// memoryview(obj)（本次轮）：bytes|bytearray → 1 维 'B' 视图；memoryview → 共享同一基对象
+// 的第二份导出（CPython 托管缓冲共享同型，.obj 指向原基）。其余 TypeError（CPython 同文案）
+static Value mv_ctor(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  if (nargs > 1)
+    pyl_error(vm, EXC_TYPE, "memoryview() takes at most 1 argument (%d given)", nargs);
+  Value a0 = nargs == 1 ? vm.co->stack[args_base] : VAL_UNDEF;
+  if (kw && kw->esize) {
+    for (uint32_t i = 0; i < kw->ecap; i++) {
+      if (kw->entries[i].k == VAL_UNDEF) continue;
+      Value k = kw->entries[i].k, kv = kw->entries[i].v;
+      if (v_is_ptr(k) && v_ptr(k)->tt == T_STR && str_eq((Str*)v_ptr(k), pyl_str_c(vm, "object"))) {
+        if (nargs == 1)
+          pyl_error(vm, EXC_TYPE, "memoryview() got multiple values for argument 'object'");
+        a0 = kv;
+      } else {
+        Str* sn = v_is_ptr(k) && v_ptr(k)->tt == T_STR ? (Str*)v_ptr(k) : nullptr;
+        pyl_error(vm, EXC_TYPE, "memoryview() got an unexpected keyword argument '%.*s'",
+                  sn ? (int)sn->len : 1, sn ? sn->data : "?");
+      }
+    }
+  }
+  if (a0 == VAL_UNDEF)
+    pyl_error(vm, EXC_TYPE, "memoryview() missing required argument 'object' (pos 1)");
+  if (v_is_memview(a0)) {
+    MemView* src = (MemView*)v_ptr(a0);
+    if (src->released)
+      pyl_error(vm, EXC_VALUE, "operation forbidden on released memoryview object");
+    MemView* m = (MemView*)gc_alloc(vm, T_MEMVIEW,
+                                    sizeof(MemView) + 2 * sizeof(int64_t) * src->ndim);
+    m->owner = src->owner;
+    m->data = src->data;
+    m->hash = 0;
+    m->len = src->len;
+    m->itemsize = src->itemsize;
+    m->ndim = src->ndim;
+    m->fmt = src->fmt;
+    m->at_prefix = src->at_prefix;
+    m->readonly = src->readonly;
+    m->released = 0;
+    m->hash_ok = 0;
+    m->contig = src->contig;
+    memcpy(mv_shape(m), mv_shape(src), sizeof(int64_t) * src->ndim * 2);
+    if (v_is_ptr(src->owner) && v_ptr(src->owner)->tt == T_BYTEARRAY)
+      ((ByteArray*)v_ptr(src->owner))->exports++;  // 全字段写完再计数（alloc 失败不锁死）
+    return v_ptrv(m);
+  }
+  if (v_is_byteslike(a0)) return v_ptrv(pyl_new_memview(vm, a0));
+  pyl_error(vm, EXC_TYPE, "memoryview: a bytes-like object is required, not '%s'",
+            pyl_type_name(vm, a0));
 }
 
 static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict* kw = nullptr) {
@@ -1666,7 +1754,7 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
       if (nargs == 0) return v_ptrv(pyl_str_new(vm, "", 0, false));
       // v0.11：str(bytes, encoding[, errors]) → 按编码解码（CPython 同形；
       // bytes 无 encoding 的 repr 形态为既有记录在案的差异）
-      if (nargs >= 2 && v_is_byteslike(a0)) {
+      if (nargs >= 2 && (v_is_byteslike(a0) || v_is_memview(a0))) {
         Value ve = vm.co->stack[args_base + 1];
         if (!(v_is_ptr(ve) && v_ptr(ve)->tt == T_STR))
           pyl_error(vm, EXC_TYPE, "str() decoding of bytes requires str encoding");
@@ -1677,8 +1765,15 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
             pyl_error(vm, EXC_TYPE, "str() errors must be str");
           errs = (Str*)v_ptr(vr);
         }
-        return v_ptrv(pyl_codec_decode(vm, v_bl_data(a0), v_bl_len(a0),
-                                       (Str*)v_ptr(ve), errs));
+        const uint8_t* d = nullptr;  // R12
+        uint32_t n;
+        if (v_is_memview(a0) && !(((MemView*)v_ptr(a0))->contig & 1)) {
+          // 视图非连续：CPython PyUnicode_FromEncodedObject 专款 TypeError（非 BufferError）
+          pyl_error(vm, EXC_TYPE, "decoding to str: need a bytes-like object, memoryview found");
+        }
+        if (!pyl_buffer_view(vm, a0, &d, &n))  // 视图：C 连续限定 + released 检查（本轮）
+          pyl_error(vm, EXC_TYPE, "str() argument must be str or bytes-like");
+        return v_ptrv(pyl_codec_decode(vm, d, n, (Str*)v_ptr(ve), errs));
       }
       return v_ptrv(pyl_strvalue(vm, a0));
     case PK_BOOL:
@@ -1793,6 +1888,8 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
     }
     case PK_BYTES: case PK_BYTEARRAY:  // bytes()/bytearray()（v0.10）
       return bytes_ctor(vm, t->prim_kind == PK_BYTEARRAY, args_base, a0, nargs);
+    case PK_MEMVIEW:  // memoryview(obj)（本次轮；kw 仅 object=）
+      return mv_ctor(vm, args_base, nargs, kw);
     case PK_TYPE: {  // type(x) 取类型 / type(name, bases, dict) 动态建类（2026-11-23：
       // type 改类对象暴露后的构造承接——default 落 VAL_UNDEF 会写空槽，必须显式接住）
       if (nargs == 3) return pyl_create_class_call(vm, args_base, nargs, kw);

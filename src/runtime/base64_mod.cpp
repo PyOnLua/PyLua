@@ -37,10 +37,13 @@ static const char* KB85 =
 static const char* KHEX = "0123456789ABCDEF";
 
 static void b_need(VM& vm, Value v, const uint8_t** d, uint32_t* n, const char* who) {
-  if (!v_is_byteslike(v))
-    pyl_error(vm, EXC_TYPE, "base64: %s expects bytes-like data", who);
-  *d = v_bl_data(v);
-  *n = v_bl_len(v);
+  // memoryview 轮：视图同收（C 连续限定；released ValueError）
+  const uint8_t* p = nullptr;  // R12
+  if (pyl_buffer_view(vm, v, &p, n)) {
+    *d = p;
+    return;
+  }
+  pyl_error(vm, EXC_TYPE, "base64: %s expects bytes-like data", who);
 }
 
 // 可选 bytes 参（None → nullptr；altchars/map01/ignorechars——1-2 字节小参或
@@ -50,10 +53,10 @@ static const uint8_t* b_opt_bytes(VM& vm, Value v, uint32_t* n, const char* who)
     *n = 0;
     return nullptr;
   }
-  if (!v_is_byteslike(v))
-    pyl_error(vm, EXC_TYPE, "base64: %s expects bytes-like data", who);
-  *n = v_bl_len(v);
-  return v_bl_data(v);
+  // memoryview 轮：视图同收（C 连续限定；released ValueError）
+  const uint8_t* p = nullptr;  // R12
+  if (pyl_buffer_view(vm, v, &p, n)) return p;
+  pyl_error(vm, EXC_TYPE, "base64: %s expects bytes-like data", who);
 }
 
 // 内核统一 kw 拒绝（私有底座仅位置参——async kw 静默丢弃教训，显式报错）

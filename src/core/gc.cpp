@@ -108,6 +108,7 @@ static void mark_obj_gray(VM& vm, GCObject* o) {
           case T_ITER: { Iter* it2 = (Iter*)h; if (v_is_ptr(it2->src) && v_ptr(it2->src) == o) fld = "src"; break; }
           case T_DICTVIEW: { DictView* dv = (DictView*)h; if (v_ptr(v_ptrv(dv->d)) == o) fld = "d"; break; }
           case T_MAPPINGPROXY: { MappingProxy* mp = (MappingProxy*)h; if (v_ptr(v_ptrv(mp->d)) == o) fld = "d"; break; }
+      case T_MEMVIEW: { MemView* mv = (MemView*)h; if (v_is_ptr(mv->owner) && v_ptr(mv->owner) == o) fld = "owner"; break; }
           case T_PROTO: { Proto* p2 = (Proto*)h; if ((GCObject*)p2->name == o) fld = "name"; else if ((GCObject*)p2->source == o) fld = "source"; else if ((GCObject*)p2->module_name == o) fld = "module_name"; else if ((GCObject*)p2->doc == o) fld = "doc"; else if ((GCObject*)p2->qualname == o) fld = "qualname"; else if ((GCObject*)p2->annot == o) fld = "annot"; for (uint32_t i2 = 0; i2 < p2->nk && !fld; i2++) if (v_is_ptr(p2->k[i2]) && v_ptr(p2->k[i2]) == o) fld = "k"; if (!fld && p2->ics) for (uint32_t i2 = 0; i2 < p2->ncode && !fld; i2++) if (p2->ics[i2].valid && v_is_ptr(p2->ics[i2].val) && v_ptr(p2->ics[i2].val) == o) fld = "ic.val"; if (!fld) for (uint32_t i2 = 0; i2 < p2->nprotos && !fld; i2++) if ((GCObject*)p2->protos[i2] == o) fld = "protos"; break; }
           case T_FUNCTION: { Function* f2 = (Function*)h; if ((GCObject*)f2->p == o) fld = "p"; else if (f2->defaults && (GCObject*)f2->defaults == o) fld = "defaults"; else if (f2->kw_defaults && (GCObject*)f2->kw_defaults == o) fld = "kw_defaults"; else if (f2->attrs && (GCObject*)f2->attrs == o) fld = "attrs"; else if (f2->slots && (GCObject*)f2->slots == o) fld = "slots"; else for (uint32_t i2 = 0; i2 < f2->nupvals && !fld; i2++) if ((GCObject*)f2->upvals[i2] == o) fld = "upvals"; break; }
           case T_TYPE: { Type* t3 = (Type*)h; if ((GCObject*)t3->dict == o) fld = "dict"; else if ((GCObject*)t3->name == o) fld = "name"; else if (t3->meta == (Type*)o) fld = "meta"; else if ((GCObject*)t3->qualname == o) fld = "qualname"; else { for (uint32_t i2 = 0; i2 < t3->nmro && !fld; i2++) if ((GCObject*)t3->mro[i2] == o) fld = "mro"; for (uint32_t i2 = 0; t3->bases && i2 < t3->nbases && !fld; i2++) if ((GCObject*)t3->bases[i2] == o) fld = "bases"; } break; }
@@ -519,6 +520,8 @@ static void gc_trav_decctx(VM& vm, GCObject* o) {
 }
 static void gc_trav_dictview(VM& vm, GCObject* o) { gc_mark_value(vm, v_ptrv(((DictView*)o)->d)); }
 static void gc_trav_mappingproxy(VM& vm, GCObject* o) { gc_mark_value(vm, v_ptrv(((MappingProxy*)o)->d)); }
+// memoryview（本次轮）：owner 挂根——视图活着 ⇒ 基对象必活（释放钩子据此才可归还导出计数）
+static void gc_trav_memview(VM& vm, GCObject* o) { gc_mark_value(vm, ((MemView*)o)->owner); }
 static void gc_trav_rematch(VM& vm, GCObject* o) {
   ReMatch* m = (ReMatch*)o;
   gc_mark_value(vm, m->subject);  // Value（str|bytes，v0.11）
@@ -770,6 +773,7 @@ static void report_still_referenced(VM& vm, GCObject* victim) {
       case T_ITER: hit = refs_value(((Iter*)o)->src); break;  // 2026-11-23 扩
       case T_DICTVIEW: hit = (GCObject*)((DictView*)o)->d == victim; break;  // 2026-11-23 扩
       case T_MAPPINGPROXY: hit = (GCObject*)((MappingProxy*)o)->d == victim; break;  // typing 轮 3d-2
+      case T_MEMVIEW: hit = v_is_ptr(((MemView*)o)->owner) && v_ptr(((MemView*)o)->owner) == victim; break;  // 本次轮
       case T_BOUND: {
         Bound* b = (Bound*)o;
         hit = refs_value(b->self) || refs_value(b->func);
@@ -1836,6 +1840,17 @@ static void gc_free_decimal(VM&, GCObject* o) {
 static void gc_free_bytearray(VM& vm, GCObject* o) {
   gc_pf_free(vm, ((ByteArray*)o)->data, o);  // 可变字节缓冲（v0.10；Bytes 为内联柔性数组无需释放）
 }
+// memoryview（本次轮）：归还基对象的导出计数。🔴链序不变式：视图必后建于基对象（视图持有
+// owner 引用，不存在反序构造），objects 链按分配序排列且各清扫路径（minor 分区重链/major
+// 原地摘除/gc_free_all）都保序 → 死亡视图先于基对象释放。投毒档（PYLUA_GC_POISON）下若
+// 不变式破，基对象 tt 已是 0xFF ≠ T_BYTEARRAY，此处 fail-closed 跳过（与 gc_free_coroutine
+// 关闭 upvalue 的同类不变式同型，apicheck 断言见 traverse 侧）
+static void gc_free_memview(VM& vm, GCObject* o) {
+  MemView* m = (MemView*)o;
+  if (!v_is_ptr(m->owner)) return;
+  GCObject* own = v_ptr(m->owner);
+  if (own->tt == T_BYTEARRAY) ((ByteArray*)own)->exports--;
+}
 static void gc_free_csvreader(VM& vm, GCObject* o) {
   gc_pf_free(vm, ((CsvReader*)o)->field, o);  // _csv 字段缓冲（2026-11-24；gc_free_bytearray 同型）
 }
@@ -2052,6 +2067,7 @@ static void gc_register_builtins() {
   gc_register_type(T_CSVREADER,  "csvreader",  gc_trav_csvreader, gc_free_csvreader);
   gc_register_type(T_CSVWRITER,  "csvwriter",  gc_trav_csvwriter, gc_free_none);   // 拼行缓冲=局部 StrBuf（SbGuard），无裸资源
   gc_register_type(T_MAPPINGPROXY, "mappingproxy", gc_trav_mappingproxy, gc_free_none);  // typing 轮 3d-2：类 __dict__ 只读视图
+  gc_register_type(T_MEMVIEW, "memview", gc_trav_memview, gc_free_memview);  // 本次轮：owner 挂根 + 导出计数归还
 }
 
 static void gc_ensure_registry() {

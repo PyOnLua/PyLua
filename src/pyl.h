@@ -161,6 +161,10 @@ enum TypeTag : uint8_t {
               //（writerow 拼行调 write）——CPython _csv.c 同型三对象；方法表挂 csv_mod.cpp
   T_MAPPINGPROXY,  // 类的 __dict__ / vars(cls) 的只读视图（typing 轮 3d-2，尾部追加）：
               // 包一个 Dict*，读操作全部转发、写操作报 TypeError——CPython mappingproxy 同型
+  T_MEMVIEW,  // 内存视图 memoryview（本次轮，尾部追加）：零拷贝共享 bytes/bytearray 数据面；
+              // owner 以 Value 持有（trav 挂根），data 是基数据区偏移快照——bytearray 导出计数
+              //（exports>0 禁一切变长，CPython 同款 BufferError）保证块不搬移，bytes 本身
+              // 不可变 → 指针恒有效
   T_COUNT
 };
 
@@ -263,8 +267,11 @@ struct Iter     { GCObject h; Value src; int64_t pos; uint64_t gen; };
 struct Super    { GCObject h; Type* cls; Value obj; Value bind; };
 // set / frozenset：条目复用 Dict 键空间（值恒 None）；frozen=1 → frozenset（可哈希、禁改）
 struct Set      { GCObject h; Dict* items; uint8_t frozen; };
-// 可变字节数组（v0.10）：data 由 alloc_fn 管理（gc_free_payload 释放；倍增同 list）
-struct ByteArray { GCObject h; uint8_t* data; uint32_t size; uint32_t cap; };
+// 可变字节数组（v0.10）：data 由 alloc_fn 管理（gc_free_payload 释放；倍增同 list）。
+// exports（本次轮 memoryview 轮）：活动视图导出计数——>0 时一切变长操作（append/extend/
+// +=/delitem/变长切片赋值）抛 BufferError（CPython bytearray _canresize 同款契约）；
+// 同长度内容写不受限。视图 GC 死亡/显式 release 归还计数
+struct ByteArray { GCObject h; uint8_t* data; uint32_t size; uint32_t cap; uint32_t exports; };
 // 文件对象（open()）：fp 归属本对象；GC 兜底 close（gc_free_payload）；
 // binary=1（'b' 模式）→ read/readline 产 bytes、write 收 str|bytes（v0.10）
 // enc/errs：v0.11 多编码文本 I/O（nullptr = utf-8 透明快路径；读经 pyl_codec_decode/写经 encode）
@@ -283,6 +290,27 @@ struct DictView { GCObject h; Dict* d; uint8_t kind; };
 // 类 __dict__ 的只读视图（types.MappingProxyType 同型）：包一个 Dict*，读操作转发、写操作报
 // TypeError。随源字典变动（活视图）
 struct MappingProxy { GCObject h; Dict* d; };
+// 内存视图（memoryview，本次轮）：owner 恒指向 bytes|bytearray（建视图时唯一两类导出者；
+// CPython 的 memoryview(memoryview) 共享同一托管缓冲，这里折算成对同一基对象的第二份导出）。
+// data 为基数据区视图首地址快照；len=逻辑元素数（Πshape，非字节跨度）；shape/strides 尾部
+// 内联（cast 可产 ND 视图，最多 64 维；suboffsets 恒无——本引擎无 PIL 导出者）。hash 缓存
+// 与 CPython 同款（release 后仍可取；值=同内容 bytes 的哈希）。released 后除 repr/恒等 eq/
+// 再 release 外一律 ValueError（CPython 同）
+struct MemView {
+  GCObject h; Value owner; const uint8_t* data;
+  uint64_t hash;      // 缓存哈希（hash_ok=0 时无效）
+  uint32_t len;       // 逻辑元素数 = Πshape
+  uint32_t itemsize;  // 每元素字节数（'B'=1）
+  uint8_t ndim;       // 0..64
+  uint8_t fmt;        // 格式码字符（'B'…'d'）
+  uint8_t at_prefix;  // format 串带 '@' 前缀（cast('@h') 保留，CPython 同）
+  uint8_t readonly;   // 1=只读（基为 bytes 或 toreadonly() 产物）；setitem 前置检查
+  uint8_t released;
+  uint8_t hash_ok;
+  uint8_t contig;     // 位 1=C 连续 2=F 连续 4=标量(ndim 0)——建/切片/cast 时算好，热路径位测
+};
+inline int64_t* mv_shape(MemView* m) { return (int64_t*)((char*)m + sizeof(MemView)); }
+inline int64_t* mv_strides(MemView* m) { return (int64_t*)((char*)m + sizeof(MemView)) + m->ndim; }
 // threads 模块（v0.10）：句柄式 GC 对象——实体（队列/线程）在进程级 native 注册表
 //（core/channel.cpp），GC 对象只持 int id，回收时减引用。队列内容为 serialize 编码
 // 字节（GC 不可见 → 零 GC 协调）；跨 VM 传递 = spawn 时按 id 注入子 VM
@@ -358,6 +386,7 @@ enum PrimKind : uint8_t {
   PK_SLICE, PK_SUPER, PK_WEAKREF,  // slice / super / 弱引用对象——此前 prim_kind 落 PK_NONE，type() 报 NoneType
   PK_METHOD,  // 脚本函数的绑定方法（T_BOUND 且 func 是 T_FUNCTION）；内建函数的绑定方法仍是
               // PK_BOUND（= builtin_function_or_method，与 PK_NATIVEFN 同一个类型对象）
+  PK_MEMVIEW,  // memoryview（本次轮，尾部追加；方法表 methods.cpp）
   PK_MAX
 };
 
@@ -366,7 +395,10 @@ enum ExcKind : uint8_t {
   EXC_BASE = 0, EXC_EXCEPTION, EXC_TYPE, EXC_VALUE, EXC_NAME, EXC_ATTRIBUTE,
   EXC_KEY, EXC_INDEX, EXC_ZERODIV, EXC_OVERFLOW, EXC_ARITH, EXC_STOPITER,
   EXC_RUNTIME, EXC_ASSERT, EXC_IO, EXC_IMPORT,
-  EXC_LOOKUP, EXC_UNICODE_ENC, EXC_UNICODE_DEC, EXC_MEMORY, EXC_KIND_COUNT
+  EXC_LOOKUP, EXC_UNICODE_ENC, EXC_UNICODE_DEC, EXC_MEMORY,
+  EXC_NOT_IMPL,  // NotImplementedError（本次轮 memoryview：多维子视图/不支持格式——CPython 同款）
+  EXC_BUFFER,    // BufferError（本次轮 memoryview：bytearray 导出计数门禁）
+  EXC_KIND_COUNT
 };
 
 // ============================================================
@@ -908,8 +940,18 @@ const char* pyl_native_doc(const char* owner, const char* name);
 ByteArray* pyl_new_bytearray(VM& vm, const void* p, uint32_t n);
 void    bytearray_reserve(VM& vm, ByteArray* b, uint32_t need);
 void    bytearray_push(VM& vm, ByteArray* b, uint8_t c);
+// 导出计数门禁（memoryview 轮）：bytearray 被视图导出期间禁止变长（CPython _canresize 同款
+// BufferError）；同长度内容写不受限。调用方只在确要改变 size 时调用
+void    bytearray_check_resize(VM& vm, const ByteArray* b);
 inline bool v_is_byteslike(Value v) {  // bytes | bytearray（承载层等价）
   return v_is_ptr(v) && (v_ptr(v)->tt == T_BYTES || v_ptr(v)->tt == T_BYTEARRAY);
+}
+inline bool v_is_memview(Value v) {  // memoryview（本次轮）——单独判据，勿并入 v_is_byteslike
+  return v_is_ptr(v) && v_ptr(v)->tt == T_MEMVIEW;  //（后者是 eq/cmp/slice 的"切片产同型"语义域）
+}
+inline bool v_is_buffer(Value v) {  // bytes | bytearray | memoryview（buffer 协议接受域）
+  return v_is_ptr(v) && (v_ptr(v)->tt == T_BYTES || v_ptr(v)->tt == T_BYTEARRAY ||
+                         v_ptr(v)->tt == T_MEMVIEW);
 }
 inline const uint8_t* v_bl_data(Value v) {  // 内容访问（两型统一）
   return v_ptr(v)->tt == T_BYTES ? (const uint8_t*)((Bytes*)v_ptr(v))->data
@@ -922,6 +964,29 @@ inline uint32_t v_bl_len(Value v) {
 DictView* pyl_new_dictview(VM& vm, Dict* d, uint8_t kind);  // 0 keys/1 values/2 items
 MappingProxy* pyl_new_mappingproxy(VM& vm, Dict* d);         // 类 __dict__ 的只读视图
 Set*    pyl_dictview_as_set(VM& vm, DictView* v);           // keys/items 物化（调用方挂根）
+// ---------------- memoryview（本次轮）----------------
+// 1 维 'B' 视图：owner=bytes（只读）|bytearray（可写，导出计数 +1）。调用方保证 owner 已挂根
+MemView* pyl_new_memview(VM& vm, Value owner);
+// 供 mv_ctor / cast / slice 复用的元素解包（unpack_single）：按 fmt 读一个元素产脚本值
+//（整型族→int、'c'→单字节 bytes、'?'→bool、'f d e'→float；x/s/p 与 'Zf'/'Zd'（无
+//  complex）→ NotImplementedError，CPython 同款文案）
+Value mv_unpack_one(VM& vm, const uint8_t* p, uint8_t fmt, uint32_t itemsize);
+// 元素写入（pack_single）：按 fmt 校验并写 *p；错误文案同 CPython（invalid type/value for format）
+void mv_pack_one(VM& vm, uint8_t* p, uint8_t fmt, uint32_t itemsize, Value v);
+// 原生格式码 → 元素字节数（0=非原生；cast 校验用；'Zf'/'Zd' 不收——无 complex）
+uint32_t mv_itemsize_of(uint8_t fmt);
+// —— 咽喉点/方法族共用（object.cpp 定义；memview 轮）——
+void mv_check_live(VM& vm, MemView* m);          // released → ValueError（CPython CHECK_RELEASED）
+const uint8_t* mv_elem1(MemView* m, int64_t k);  // 1 维第 k 元素地址（k 已在界内）
+const uint8_t* mv_flat_addr(MemView* m, int64_t k);  // C 序扁平下标 → 元素地址（ND 逐维商余）
+uint8_t mv_contig_of(uint8_t ndim, uint32_t itemsize, const int64_t* shape,
+                     const int64_t* strides);    // CPython init_flags 同型连续位
+Value mv_derive(VM& vm, MemView* m, const uint8_t* data, uint32_t len, uint8_t readonly,
+                const int64_t* shape, const int64_t* strides);  // 派生视图（切片/cast/toreadonly）
+// 消费端统一解包（bytes|bytearray|memoryview → 数据指针+字节数）：视图要求 C 连续
+//（非连续 BufferError，CPython PyBUF_SIMPLE 同判）、released → ValueError；
+// 返回 false = 非 buffer 对象（调用方自行报 TypeError）
+bool pyl_buffer_view(VM& vm, Value v, const uint8_t** data, uint32_t* len);
 
 uint64_t pyl_hash(VM& vm, Value v);
 // ============ B 轨写回（2026-11-23）：重入调用族的结果写回收进被调函数 ============

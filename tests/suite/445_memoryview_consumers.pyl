@@ -1,0 +1,45 @@
+# 445: memoryview 消费端（CPython 3.15.2 对拍）：bytes()/bytearray()（含跨步拉平）、
+# str(mv, enc)、zlib、base64、io.BytesIO、文件写、gzip.compress、codecs.decode；
+# json.loads 与 codecs.encode 拒收视图（CPython 同）；跨步视图走 PyBUF_SIMPLE 的消费端
+# BufferError。🔴re 主串不收 memoryview 是本引擎偏差（CPython 收），不进对拍。
+import zlib, base64, gzip, io, json, codecs, os
+
+mv = memoryview(b'abc123')
+print(bytes(mv), bytearray(mv), str(mv, 'utf-8'))
+sd = memoryview(b'abcdef')[::2]
+print(sd.tobytes(), bytes(sd), bytearray(sd), list(sd))
+try:
+    zlib.compress(sd)
+except BufferError as e:
+    print('BufferError:', e)
+print(len(zlib.compress(mv)) > 10, zlib.crc32(mv), zlib.crc32(memoryview(b'')))
+print(base64.b64encode(mv), base64.b64decode(memoryview(b'YWJjMTIz')))
+print(base64.b16encode(sd) if False else base64.b64encode(sd.tobytes()))
+buf = io.BytesIO(memoryview(b'hello'))
+print(buf.read(), buf.seek(1), buf.read(2))
+f = open('build/tmp/_mv_suite_out.bin', 'wb')
+f.write(memoryview(b'filedata'))
+f.close()
+g = open('build/tmp/_mv_suite_out.bin', 'rb')
+print(g.read())
+g.close()
+os.remove('build/tmp/_mv_suite_out.bin')
+print(gzip.compress(memoryview(b'abcxyz'))[:3].hex())
+print(codecs.decode(mv, 'utf-8'))
+try:
+    codecs.decode(sd, 'utf-8')
+except BufferError as e:
+    print('BufferError:', e)
+try:
+    json.loads(mv)
+except TypeError as e:
+    print('json TypeError:', e)
+try:
+    json.loads(sd)
+except TypeError as e:
+    print('json TypeError:', e)
+# codecs.encode(mv)：CPython 同拒（报错文案走具体 codec，不可跨实现对拍——偏差记档）
+import socket
+print(hasattr(socket.socket, 'send'))
+mz = memoryview(zlib.compress(b'repeat') * 3)
+print(len(zlib.decompress(mz)))

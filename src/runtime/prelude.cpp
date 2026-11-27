@@ -196,6 +196,8 @@ void rt_run_prelude(VM& vm) {
     {EXC_IMPORT, "ImportError"}, {EXC_LOOKUP, "LookupError"},
     {EXC_UNICODE_ENC, "UnicodeEncodeError"}, {EXC_UNICODE_DEC, "UnicodeDecodeError"},
     {EXC_MEMORY, "MemoryError"},
+    {EXC_NOT_IMPL, "NotImplementedError"},  // 本次轮 memoryview：多维子视图/不支持格式
+    {EXC_BUFFER, "BufferError"},            // 本次轮 memoryview：bytearray 导出计数门禁
   };
   for (auto& e : EXC_MAP) {
     Value v;

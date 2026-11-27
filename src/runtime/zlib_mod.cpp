@@ -44,10 +44,13 @@ constexpr uint64_t Z_OUT_MAX = 256ull * 1024 * 1024;  // 单次解压输出上�
 }
 
 static void z_arg_bytes(VM& vm, Value v, const uint8_t** d, uint32_t* n, const char* who) {
-  if (!v_is_byteslike(v))
-    pyl_error(vm, EXC_TYPE, "%s expects bytes-like data", who);
-  *d = v_bl_data(v);
-  *n = v_bl_len(v);
+  // memoryview 轮：视图同收（C 连续限定，CPython PyBUF_SIMPLE 同判；released ValueError）
+  const uint8_t* p = nullptr;  // R12
+  if (pyl_buffer_view(vm, v, &p, n)) {
+    *d = p;
+    return;
+  }
+  pyl_error(vm, EXC_TYPE, "%s expects bytes-like data", who);
 }
 
 // kw 覆盖（位置参缺省时查同名 kw；js_dumps 惯用法）

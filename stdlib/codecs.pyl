@@ -3,7 +3,9 @@
 # GBK/Big5/Shift-JIS/GB18030 内置表 + 平台透传名）；lookup 的 CodecInfo 为
 # 最小形状（name/encode/decode 四字段，CPython 六字段子集）。
 def encode(obj, encoding='utf-8', errors='strict'):
-    """obj(str|bytes 族) → 编码 bytes（str 经 encode；bytes 族校验后透传）"""
+    """obj(str|bytes 族) → 编码 bytes（str 经 encode；bytes 族校验后透传）。
+    🔴 CPython 的 codecs.encode 只收 str（bytes 也 TypeError）——bytes 透传是本引擎
+    既有偏差，维持不动；memoryview 不收（CPython 同拒）"""
     if isinstance(obj, str):
         return obj.encode(encoding, errors)
     if isinstance(obj, (bytes, bytearray)):
@@ -11,9 +13,14 @@ def encode(obj, encoding='utf-8', errors='strict'):
     raise TypeError('encode() argument must be str or bytes-like')
 
 def decode(obj, encoding='utf-8', errors='strict'):
-    """obj(bytes 族|str) → 解码 str（bytes 族经 decode；str 透传）"""
+    """obj(bytes 族|str) → 解码 str（bytes 族经 decode；str 透传；memoryview 轮收视图）。
+    视图须 C 连续（CPython 走 PyBUF_SIMPLE 同判——跨步 BufferError）"""
     if isinstance(obj, (bytes, bytearray)):
         return obj.decode(encoding, errors)
+    if isinstance(obj, memoryview):
+        if not obj.c_contiguous:
+            raise BufferError('memoryview: underlying buffer is not C-contiguous')
+        return bytes(obj).decode(encoding, errors)
     if isinstance(obj, str):
         return obj
     raise TypeError('decode() argument must be bytes-like or str')
