@@ -2306,7 +2306,10 @@ static Value slot_forward(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   }
   Value self = ARG(0);
   if (sd->fw == FW_INIT_FILL) return payload_init_fill(vm, sd, args_base, nargs, kw);
-  Value p = payload_self(vm, self, sd->kind, nm);
+  Value p;
+  // frozenset 本身的只读方法（__len__/__contains__/…）：self 即载荷（frozen set 不可变、且不可继承）
+  if (v_is_ptr(self) && v_ptr(self)->tt == T_SET && ((Set*)v_ptr(self))->frozen) p = self;
+  else p = payload_self(vm, self, sd->kind, nm);
   switch (sd->fw) {
     case FW_LEN: return pyl_len_val(vm, pyl_len(vm, p));
     case FW_CONTAINS: need(2); return pyl_contains(vm, ARG(1), p) ? VAL_TRUE : VAL_FALSE;
@@ -2442,6 +2445,26 @@ static void rt_register_payload_types(VM& vm) {
   static const PrimKind NO_HASH[] = {PK_DICT, PK_LIST, PK_SET};
   for (PrimKind k : NO_HASH)
     dict_set_str(vm, vm.prim_types[k]->dict, pyl_str_c(vm, "__hash__"), VAL_NONE);
+  // frozenset 的只读方法族 + __hash__（可哈希）——kind 复用 PK_SET（frozenset 与 set 同种类，
+  // 但不可继承）；slot_forward 对 frozen self 直接以 self 为载荷（见上文）
+  static const SlotDesc FSET[] = {
+      {FW_LEN, PK_SET, 0, "__len__"}, {FW_CONTAINS, PK_SET, 0, "__contains__"},
+      {FW_ITER, PK_SET, 0, "__iter__"}, {FW_REPR, PK_SET, 0, "__repr__"},
+      {FW_EQ, PK_SET, 0, "__eq__"}, {FW_LT, PK_SET, 0, "__lt__"},
+      {FW_LE, PK_SET, 0, "__le__"}, {FW_GT, PK_SET, 0, "__gt__"},
+      {FW_GE, PK_SET, 0, "__ge__"}, {FW_HASH, PK_SET, 0, "__hash__"},
+      {FW_ARITH, PK_SET, OP_BAND, "__and__"}, {FW_RARITH, PK_SET, OP_BAND, "__rand__"},
+      {FW_ARITH, PK_SET, OP_BOR, "__or__"}, {FW_RARITH, PK_SET, OP_BOR, "__ror__"},
+      {FW_ARITH, PK_SET, OP_SUB, "__sub__"}, {FW_RARITH, PK_SET, OP_SUB, "__rsub__"},
+      {FW_ARITH, PK_SET, OP_BXOR, "__xor__"}, {FW_RARITH, PK_SET, OP_BXOR, "__rxor__"}};
+  for (const SlotDesc& sd : FSET) {
+    Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
+    n->name = nullptr;
+    n->name = pyl_str_c(vm, sd.name);
+    n->fn = slot_forward;
+    n->user = (void*)&sd;
+    dict_set_str(vm, vm.frozenset_type->dict, n->name, v_ptrv(n));
+  }
   // 方法表里的每个方法一个蹦床
   static const PrimKind KINDS[] = {PK_DICT, PK_LIST, PK_TUPLE, PK_SET};
   for (PrimKind k : KINDS) {

@@ -507,6 +507,50 @@ for _cls, _nm in ((__TypeVar__, 'TypeVar'), (__ParamSpec__, 'ParamSpec'), (__Typ
 del _cls
 del _nm
 
+# sentinel()（2026-11-27，typing 轮阶段 7）：CPython 3.13+ 内建——每次调用返回唯一对象（同名两次不相等、
+# 按身份比较），repr 是名字（或 repr= 自定义），__name__ 是名字、__module__ 是调用方模块。typing 用它。
+# 类型经 __create_class__ 动态建（类名须是 sentinel）；类绑在内建名 __sentinel_cls__，不留在 builtins
+def _sentinel_init(self, name, module, repr):
+    self.__name__ = name
+    self.__module__ = module
+    self.__sentinel_repr__ = repr
+
+
+def _sentinel_repr(self):
+    r = self.__sentinel_repr__
+    return r if r is not None else self.__name__
+
+
+def _sentinel_copy(self):
+    return self
+
+
+def _sentinel_deepcopy(self, memo):
+    return self
+
+
+__sentinel_cls__ = __create_class__('sentinel', (), {
+    '__init__': _sentinel_init, '__repr__': _sentinel_repr,
+    '__copy__': _sentinel_copy, '__deepcopy__': _sentinel_deepcopy,
+    '__doc__': 'Create a unique sentinel object with the given name.',
+})
+del _sentinel_init
+del _sentinel_repr
+del _sentinel_copy
+del _sentinel_deepcopy
+
+
+def sentinel(name, /, *, repr=None):
+    """Create a unique sentinel object with the given name."""
+    # 报错文案同 CPython 3.15（None 特判为 "None"，其余用类型名）
+    if not isinstance(name, str):
+        raise TypeError("sentinel() argument 1 must be str, not " + (name is None and 'None' or type(name).__name__))
+    if repr is not None and not isinstance(repr, str):
+        raise TypeError("sentinel() argument 'repr' must be str or None, not " +
+                        (repr is None and 'None' or type(repr).__name__))
+    import sys
+    return __sentinel_cls__(name, sys._getframemodulename(1), repr)
+
 # help()（2026-11-22）：读 __doc__（模块全局/类属性；函数位缺属性承载为已知缺口）
 def help(obj):
     name = getattr(obj, '__name__', None)
