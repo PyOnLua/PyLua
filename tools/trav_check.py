@@ -739,6 +739,7 @@ R20_ALLOW = {
     "SETKWDEF": "写关键字默认值引用 + 屏障",
     "ISID": "值位比较",
     "ISNONE": "与 None 比较",
+    "EXTEND": "只改局部 ext 累积变量（EXTENDED_ARG 同型：不重入、不分配）",
     "RESUMEVAL": "读 resume_arg",
     "LIST_APPEND": "list_push：载荷 realloc 不是 GC 对象",
     "JMP": "只改 pc",

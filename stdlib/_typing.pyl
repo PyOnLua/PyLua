@@ -1,0 +1,89 @@
+# _typing —— typing 的底层类型对象（CPython typevarobject.c / unionobject.c 的脚本等价；typing 轮阶段 8）
+# 类型参数对象（TypeVar / ParamSpec / TypeVarTuple / TypeAliasType / NoDefault）已在 _prelude
+#（阶段 6 的 __TypeVar__ 等内建名），这里 re-export 成 typing 的公开名。Generic / Union / _idfunc /
+# ParamSpecArgs / ParamSpecKwargs 是本模块提供。
+
+TypeVar = __TypeVar__
+ParamSpec = __ParamSpec__
+TypeVarTuple = __TypeVarTuple__
+TypeAliasType = __TypeAliasType__
+NoDefault = __NoDefault__
+
+
+def _idfunc(x):
+    return x
+
+
+class ParamSpecArgs:
+    """P.args：参数规格的位置参数部分。"""
+    def __init__(self, origin):
+        self.__origin__ = origin
+
+    def __eq__(self, other):
+        if not isinstance(other, ParamSpecArgs):
+            return NotImplemented
+        return self.__origin__ is other.__origin__
+
+    def __hash__(self):
+        return hash(self.__origin__)
+
+    def __repr__(self):
+        return self.__origin__.__name__ + '.args'
+
+
+class ParamSpecKwargs:
+    """P.kwargs：参数规格的关键字参数部分。"""
+    def __init__(self, origin):
+        self.__origin__ = origin
+
+    def __eq__(self, other):
+        if not isinstance(other, ParamSpecKwargs):
+            return NotImplemented
+        return self.__origin__ is other.__origin__
+
+    def __hash__(self):
+        return hash(self.__origin__)
+
+    def __repr__(self):
+        return self.__origin__.__name__ + '.kwargs'
+
+
+class Union:
+    """Union[int, str] → types.UnionType（折叠）。typing.Union 的本体（类）。"""
+    def __class_getitem__(cls, args):
+        import types
+        if isinstance(args, tuple):
+            return types._make_union(*args)
+        return types._make_union(args)
+
+    def __repr__(self):
+        return 'typing.Union'
+
+
+class Generic:
+    """泛型基类：class C(Generic[T]) 的基，Generic[int] 是泛型别名。"""
+    def __class_getitem__(cls, args):
+        # CPython 的 C Generic.__class_getitem__ 委托 typing._generic_class_getitem
+        #（typevarobject.c:generic_class_getitem）→ 返回 typing._GenericAlias（非 types.GenericAlias）。
+        import typing
+        return typing._generic_class_getitem(cls, args)
+
+    def __init_subclass__(cls, *args, **kwds):
+        # CPython 的 C Generic.__init_subclass__ 委托回 typing._generic_init_subclass
+        #（typevarobject.c:generic_init_subclass）——那里做 __parameters__ 收集与
+        # "不能从裸 Generic 继承"等校验。这里同样懒 import 转交，避免 _typing↔typing 循环。
+        import typing
+        return typing._generic_init_subclass(cls, *args, **kwds)
+
+    def __repr__(self):
+        return 'typing.Generic'
+
+
+Generic.__name__ = 'Generic'
+Generic.__qualname__ = 'Generic'
+Generic.__module__ = 'typing'
+Union.__name__ = 'Union'
+Union.__qualname__ = 'Union'
+Union.__module__ = 'typing'
+ParamSpecArgs.__name__ = 'ParamSpecArgs'
+ParamSpecKwargs.__name__ = 'ParamSpecKwargs'

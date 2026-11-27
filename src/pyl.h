@@ -103,6 +103,7 @@ enum Op : uint8_t {
   OP_ISNONE,  // R[A] = (R[B] is None)（空安全操作符支撑，v0.3.4）
   OP_TRYGETFIELD, OP_TRYGETTABLE,  // ??. 全吞取值：miss → None（v0.3.5）
   OP_TAILCALL,  // v0.12 尾调用（语言级 TCO）：return f(...) 帧复用不压 CallInfo
+  OP_EXTEND,    // 属性指令名字常量下标的高位（EXTENDED_ARG 同型：ext = ext<<8 | C；紧邻前置属性指令）
   OP_COUNT
 };
 

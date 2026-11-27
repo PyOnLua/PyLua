@@ -403,6 +403,22 @@ class __TypeVar__:
     def evaluate_default(self):
         return self.__default__
 
+    def __typing_subst__(self, arg):
+        # CPython typevar.c 委托 typing._typevar_subst（替换 T → arg；arg 须是类型）
+        import typing
+        return typing._typevar_subst(self, arg)
+
+    def __typing_prepare_subst__(self, alias, args):
+        # CPython typevar.c typevar_typing_prepare_subst 同型（未委托 typing）：下标里已有本变量
+        # 的实参 → 原样返回；恰缺本变量且有默认值 → 补默认；否则 Too few arguments
+        params = alias.__parameters__
+        i = params.index(self)
+        if i < len(args):
+            return args
+        if i == len(args) and self.has_default():
+            return args + (self.__default__,)
+        raise TypeError('Too few arguments for %r' % (alias,))
+
 
 class __ParamSpec__:
     """参数规格 **P（PEP 612）。"""
@@ -422,6 +438,16 @@ class __ParamSpec__:
 
     def evaluate_default(self):
         return self.__default__
+
+    def __typing_subst__(self, arg):
+        # CPython paramspec.c 委托 typing._paramspec_subst
+        import typing
+        return typing._paramspec_subst(self, arg)
+
+    def __typing_prepare_subst__(self, alias, args):
+        # CPython paramspec.c 委托 typing._paramspec_prepare_subst
+        import typing
+        return typing._paramspec_prepare_subst(self, alias, args)
 
 
 class __TypeVarTuple__:
@@ -443,6 +469,15 @@ class __TypeVarTuple__:
     def evaluate_default(self):
         return self.__default__
 
+    def __typing_subst__(self, arg):
+        # CPython typevartuple.c 同型：裸 TypeVarTuple 的替换不支持
+        raise TypeError('Substitution of bare TypeVarTuple is not supported')
+
+    def __typing_prepare_subst__(self, alias, args):
+        # CPython typevartuple.c 委托 typing._typevartuple_prepare_subst
+        import typing
+        return typing._typevartuple_prepare_subst(self, alias, args)
+
 
 def __type_var__(name, bound=None, default=None):
     return __TypeVar__(name, bound=bound, default=default)
@@ -458,6 +493,16 @@ def __type_var_tuple__(name, default=None):
 
 def __type_params__(*items):
     return items
+
+
+def __generic_orig_bases__(cls, type_params):
+    # PEP 695 泛型类 class C[T]: 的 __orig_bases__——CPython 设 __bases__=(…, Generic)、
+    # __orig_bases__=(…, Generic[T…])（Generic[T…] 是 typing._GenericAlias）。把末尾隐式 Generic
+    # 基类换成参数化的 Generic[T…]；typing._generic_init_subclass 据此收集 __parameters__。
+    import typing
+    bases = list(cls.__bases__)
+    bases[-1] = typing.Generic[type_params]
+    cls.__orig_bases__ = tuple(bases)
 
 
 # ---- 类型别名对象（type X = 值 / type X[T] = 值，PEP 695）----

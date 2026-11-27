@@ -1682,6 +1682,14 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
     if (o->tt == T_INSTANCE) {
       Instance* in = (Instance*)o;
       if (dunder_name(name, 9) && str_eq(name, pyl_str_c(vm, "__class__"))) { *out = v_ptrv(in->type); return true; }
+      if (dunder_name(name, 8) && str_eq(name, pyl_str_c(vm, "__dict__"))) {  // 实例属性字典（同 pyl_getattr）
+        if (!in->attrs) {
+          in->attrs = pyl_new_dict(vm);
+          gc_barrier(vm, o, v_ptrv(in->attrs));
+        }
+        *out = v_ptrv(in->attrs);
+        return true;
+      }
       Value cv = type_find_attr(vm, in->type, name);
       if (cv != VAL_UNDEF) {
         if (v_is_ptr(cv) && v_ptr(cv)->tt == T_WRAPPER) {
@@ -2240,6 +2248,15 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       // __class__：类型上的 getset 描述符（CPython 里优先于实例字典）——实例的类型。dunder 粗筛
       // 后才做名字比较（热路径：普通属性名只多几字节判断）
       if (dunder_name(name, 9) && str_eq(name, pyl_str_c(vm, "__class__"))) return v_ptrv(in->type);
+      // __dict__：实例属性字典（CPython 同：恒直返 attrs 字典，不经 __getattr__——typing 的
+      // _BaseGenericAlias.__getattr__ 用 `'__origin__' in self.__dict__`，落到 __getattr__ 即无限递归）
+      if (dunder_name(name, 8) && str_eq(name, pyl_str_c(vm, "__dict__"))) {
+        if (!in->attrs) {
+          in->attrs = pyl_new_dict(vm);
+          gc_barrier(vm, o, v_ptrv(in->attrs));  // 首建边屏障（同函数 attrs 的 B2）
+        }
+        return v_ptrv(in->attrs);
+      }
       Value cv = type_find_attr(vm, in->type, name);
       if (cv != VAL_UNDEF) {
         if (v_is_ptr(cv) && v_ptr(cv)->tt == T_WRAPPER) {

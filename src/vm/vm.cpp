@@ -34,6 +34,7 @@ static const char* opnames[OP_COUNT] = {
   "ISNONE",
   "TRYGETFIELD","TRYGETTABLE",
   "TAILCALL",
+  "EXTEND",
 };
 const char* op_name(Op op) { return op < OP_COUNT ? opnames[op] : "?"; }
 
@@ -2130,6 +2131,7 @@ static Value pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
   Instruction* pc = pc0;
   jmp_buf rec;
   jmp_buf* saved_recover = vm.recover;
+  uint32_t ext = 0;  // OP_EXTEND 累积的属性名常量下标高位（紧邻属性指令读取后清零）
 
   if (setjmp(rec)) {
     // 本层之下被 longjmp 抛弃的帧里来不及析构的 GcPause 一并作废，禁 GC 计数恢复到进入时的值
@@ -2152,6 +2154,7 @@ static Value pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
   }
 
 enter_loop:;
+  ext = 0;  // 重入循环（首进 / longjmp 后 unwind 回跳）复位 EXTEND 累积——不依赖 volatile 快照语义
 
 #ifdef PYL_COMPUTED_GOTO
 #define VM_DISPATCH(op) goto *disp[op]
@@ -2183,6 +2186,7 @@ enter_loop:;
     &&L_ISNONE,
     &&L_TRYGETFIELD, &&L_TRYGETTABLE,
     &&L_TAILCALL,
+    &&L_EXTEND,
   };
 #endif
 
@@ -2321,7 +2325,8 @@ enter_loop:;
     VM_CASE(GETFIELD) {
       Value obj = R(i_b(inst));
       chk_def(vm, obj);
-      Str* name = kname(vm, proto, i_c(inst));
+      uint32_t kx = (ext << 8) | i_c(inst); ext = 0;  // EXTEND 高位拼低 8 位；随即清零
+      Str* name = kname(vm, proto, kx);
       // 指纹：kind1(方法)=类型级（与实例无关）；kind2(值)=实例级（值随实例/时间变化）
       uintptr_t fp_m, fp_v;
       uint32_t ver_type = 0, ver_attrs = 0;
@@ -2412,10 +2417,17 @@ enter_loop:;
       keep_trim(vm);  // 指令边界：截断保活表（2026-11-25）
       VM_BREAK();
     }
+    VM_CASE(EXTEND) {
+      // 属性指令名字常量下标的高位字节（EXTENDED_ARG 同型）。编译器保证其紧邻前置一条
+      // 属性指令（GETFIELD/SETFIELD/SELF/TRYGETFIELD），该指令读取后立即清零 ext。
+      ext = (ext << 8) | i_c(inst);
+      VM_BREAK();
+    }
     VM_CASE(SETFIELD) {
       Value obj = R(i_b(inst));
       chk_def(vm, obj);
-      Str* name = kname(vm, proto, i_c(inst));
+      uint32_t kx = (ext << 8) | i_c(inst); ext = 0;  // EXTEND 高位拼低 8 位；随即清零
+      Str* name = kname(vm, proto, kx);
       Value val = R(i_a(inst));
       // v0.6：实例属性写 IC（kind4，与 GETFIELD 同型）——命中直写 entries[下标]
       //（覆写语义：不 bump version/gen；新键/删除 → gen 失效回落慢路径）
@@ -2484,7 +2496,8 @@ enter_loop:;
     VM_CASE(SELF) {
       chk_def(vm, R(i_b(inst)));
       R(i_a(inst) + 1) = R(i_b(inst));
-      pyl_getattr(vm, base[i_b(inst)], kname(vm, proto, i_c(inst)), i_a(inst));  // B 轨 dst
+      uint32_t kx = (ext << 8) | i_c(inst); ext = 0;
+      pyl_getattr(vm, base[i_b(inst)], kname(vm, proto, kx), i_a(inst));  // B 轨 dst
       keep_trim(vm);  // 指令边界：截断保活表（2026-11-25）
       VM_BREAK();
     }
@@ -2925,7 +2938,8 @@ enter_loop:;
     VM_CASE(NOT) { pyl_truthy(vm, base[i_b(inst)], i_a(inst), true); keep_trim(vm); } VM_BREAK();  // B 轨 dst（invert=true 写反转布尔）
     VM_CASE(ISNONE) R(i_a(inst)) = R(i_b(inst)) == VAL_NONE ? VAL_TRUE : VAL_FALSE; VM_BREAK();
     VM_CASE(TRYGETFIELD) {  // ??. 全吞取属性：None/缺失 → None；其他异常照常上抛
-      Str* name = kname(vm, proto, i_c(inst));
+      uint32_t kx = (ext << 8) | i_c(inst); ext = 0;  // EXTEND 高位拼低 8 位；随即清零
+      Str* name = kname(vm, proto, kx);
       Value out;
       uint32_t _a = i_a(inst);
       pyl_trygetattr(vm, base[i_b(inst)], name, &out, _a);  // B 轨 dst（ok?out:None）

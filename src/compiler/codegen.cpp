@@ -179,6 +179,19 @@ struct FnState {
       *err = {cur_line, "too many constants before an attribute name (8-bit index; limit 255 per function)"};
     return idx;
   }
+  // 属性指令（GETFIELD/SETFIELD/SELF/TRYGETFIELD）名字常量下标：>255 时前置 OP_EXTEND 携带高位
+  //（EXTEND 链 ext = ext<<8 | C 累积、最高位组先发），低 8 位进属性指令的 C 字段。返回属性指令下标。
+  uint32_t kname_op(Op op, int a, int b, Str* s) {
+    int kx = kstr(s);
+    int low = kx & 0xFF, high = kx >> 8;
+    if (high >= 0x100) {  // kx > 0xFFFF：9 位高位拆两字节（理论路径；常量池上限 0x1FFFF）
+      emit(mk_iABC(OP_EXTEND, 0, 0, (high >> 8) & 0xFF));
+      emit(mk_iABC(OP_EXTEND, 0, 0, high & 0xFF));
+    } else if (high) {
+      emit(mk_iABC(OP_EXTEND, 0, 0, high));
+    }
+    return emit(mk_iABC(op, a, b, low));
+  }
   int kint(int64_t i) { return kconst(pyl_int(vm, i)); }
   LocalVar* find_local(Str* name) {
     for (int i = (int)locals.size() - 1; i >= 0; i--)
@@ -625,7 +638,7 @@ struct Codegen {
       case NK_Attribute: {
         int obj = exp(fs, e->a);
         if (err.msg.size()) return 0;
-        fs->emit(mk_iABC(OP_GETFIELD, obj, obj, fs->kstr8(e->str)));
+        fs->kname_op(OP_GETFIELD, obj, obj, e->str);
         return obj;
       }
       case NK_OptAttr: {  // a?.b：a 为 None → None；op=1（a??.b）→ 缺属性亦 None
@@ -1900,24 +1913,28 @@ struct Codegen {
       if (k->kwarg || k->dstar) nkw++;
       else pos.push_back(k);
     }
-    Node gcall{}, gname{};  // 泛型类（PEP 695）隐式继承 typing.Generic，排在显式基类之后（CPython 同）；
-    if (!e->tparams.empty()) {  // __generic_base__ = 取 typing.Generic 的内建辅助
-      gname.kind = NK_Name;
-      gname.str = fs->intern_c("__generic_base__");
-      gname.line = e->line;
-      gcall.kind = NK_Call;
-      gcall.a = &gname;
-      gcall.line = e->line;
-      pos.push_back(&gcall);
-    }
+    // 泛型类（PEP 695）隐式继承 typing.Generic[T…]（_GenericAlias），排在显式基类之后（CPython 同：
+    // class C[T] → __bases__=(Generic,)、__orig_bases__=(Generic[T],)）。基类表里放参数化别名——create_class
+    // 的 __mro_entries__ 钩子把它展开回 Generic、原始参数化形态落 __orig_bases__，__init_subclass__ 据此
+    // 收集 __parameters__（放裸 Generic 则无 __orig_bases__，走错分支）。别名先算进"紧接显式基类之后"的槽。
+    bool has_gb = !e->tparams.empty();
+    size_t nbases = pos.size() + (has_gb ? 1 : 0);
     // bases tuple：值放 dst+2..，NEWTUPLE 结果在 dst+1
-    if (dst + 2 + (int)pos.size() + (nkw ? 6 : 0) > 250) { *fs->err = {e->line, "too many bases"}; return 0; }  // A4：含基址
+    if (dst + 2 + (int)nbases + (nkw ? 6 : 0) > 250) { *fs->err = {e->line, "too many bases"}; return 0; }  // A4：含基址
     for (size_t i = 0; i < pos.size(); i++) {
       exp_to(fs, pos[i], dst + 2 + (int)i);
       if (err.msg.size()) return 0;
       fs->nregs = dst + 3 + (int)i;
     }
-    fs->emit(mk_iABC(OP_NEWTUPLE, dst + 1, (int)pos.size(), 0));
+    if (has_gb) {  // 隐式基类占 dst+2+pos.size()（显式基类之后的首个槽；直接指定，不靠 reg()——
+      int gbreg = dst + 2 + (int)pos.size();               //   基类区从 dst+2 起，reg() 在 0 显式基类时只到 dst+1）
+      fs->nregs = gbreg + 1;
+      fs->emit(mk_iABx(OP_GETGLOBAL, gbreg, fs->kstr(fs->intern_c("__generic_base__"))));
+      fs->emit(mk_iABC(OP_CALL, gbreg, 1, 0));             // gbreg = typing.Generic
+      int tp = gen_tp_tuple(*fs, e);                       // tp = (T, …)（寄存器在 gbreg 之上）
+      fs->emit(mk_iABC(OP_GETTABLE, gbreg, gbreg, tp));    // gbreg = Generic[T…]
+    }
+    fs->emit(mk_iABC(OP_NEWTUPLE, dst + 1, (int)nbases, 0));
     if (fs->nregs < dst + 2) fs->nregs = dst + 2;
     // 关键字字典 kd（kd+1 值、kd+2 键）；没有关键字实参时不建，调用处传 None
     int kd = 0;
@@ -2112,7 +2129,7 @@ struct Codegen {
       case NK_Attribute: {
         int obj = exp(fs, t->a);
         if (err.msg.size()) return;
-        fs->emit(mk_iABC(OP_SETFIELD, val_reg, obj, fs->kstr8(t->str)));
+        fs->kname_op(OP_SETFIELD, val_reg, obj, t->str);
         fs->nregs = obj + 1;
         return;
       }

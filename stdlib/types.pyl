@@ -251,6 +251,10 @@ class GenericAlias:
         # 未定义的属性转发到 origin（CPython 同：list[int].append / .__module__ / .__len__）
         return getattr(self.__origin__, name)
 
+    def __mro_entries__(self, bases):
+        # 作基类时展开为 (origin,)——class IO(Generic[T]) 的基类解析（CPython types.GenericAlias 同）
+        return (self.__origin__,)
+
     def __getitem__(self, args):
         # 二次下标：仅当 origin 是 type（type[int]）时成立
         if self.__origin__ is type:
