@@ -1,0 +1,37 @@
+# bench_arith — 算术/比较快路径前置 A/B 专用（2026-11-28 批次1a）
+# 函数级局部变量（不涉模块级 GLOBAL IC 路径）；值域全程 int48 / double 界内。
+import time
+
+def int_loop(n):
+    acc = 0
+    for i in range(n):
+        acc = acc + 3          # ADD int48×int48
+        acc = acc - 1          # SUB
+        acc = acc * 2          # MUL
+        if acc > 1000000000:   # ISGT int48（1e9 < 2^47）
+            acc = acc - 1000000000
+    return acc
+
+def dbl_loop(n):
+    acc = 1.0
+    for i in range(n):
+        acc = acc + 0.5        # ADD double×double
+        acc = acc - 0.25       # SUB
+        acc = acc * 0.999999   # MUL
+        if acc < 500000.0:
+            acc = acc + 1.0
+    return acc
+
+int_loop(100000)               # 预热（侧表、栈容量）
+dbl_loop(100000)
+best_i = 1e9
+best_d = 1e9
+ci = 0
+cd = 0.0
+for _ in range(3):
+    t0 = time.time(); ci = int_loop(8000000); dt = time.time() - t0
+    if dt < best_i: best_i = dt
+    t0 = time.time(); cd = dbl_loop(8000000); dt = time.time() - t0
+    if dt < best_d: best_d = dt
+print('int %.4f %d' % (best_i, ci))
+print('dbl %.4f %r' % (best_d, cd))
