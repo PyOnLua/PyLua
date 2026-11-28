@@ -1,0 +1,24 @@
+class C:
+    def m(self):
+        return "cls"
+
+def probe(o):
+    return o.m()          # 单一调用点——kind1 IC 缓存位
+
+c = C()
+r1 = probe(c)             # 首调：kind1 缓存（Type* + mro 戳）
+c.m = lambda: "inst"      # 实例遮蔽（新键 → attrs gen++，但 kind1 不看 gen）
+r2 = probe(c)             # 正确应得 "inst"
+del c.m                   # 去遮蔽
+r3 = probe(c)             # 应回 "cls"
+print(r1, r2, r3)
+class C:
+    def m(self):
+        return "cls"
+
+c = C()
+c.m = lambda: "inst"
+w = c.m
+print(type(w))
+print(w())
+print(c.m())
