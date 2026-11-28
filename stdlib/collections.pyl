@@ -156,8 +156,8 @@ def namedtuple(name, fields, *, rename=False, defaults=None, module=None):
                 if getattr(self, f) != getattr(other, f):
                     return False
             return True
-        except Exception:
-            return False
+        except AttributeError:
+            return False  # other 缺字段（异型对象）按不等；其余异常放行（CPython tuple eq 同向）
     def __hash__(self):
         return hash(tuple([getattr(self, f) for f in fl]))
     def __iter__(self):   # 2026-11-22 补件：可迭代/长度/下标/替换/构造

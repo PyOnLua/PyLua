@@ -199,8 +199,7 @@ def _format_decimal(self, spec):
     # 数值渲染转发 _decimal._fmt（mpd 文法同构子集：[sign][#][width][,][.prec][type]）；
     # fill/align/零填充在脚本层收口（符号后补零语义 + 特值空格——mpd 零旗标行为不合）
     sub = p['sign'] + ('#' if p['alt'] else '')
-    if not p['zero'] and p['align']:
-        pass  # 显式 fill/align 也脚本侧处理（统一路径，减少 mpd 文法差异面）
+    # 显式 fill/align 不入 sub——脚本侧统一收口（见下方 p['align'] 分支，减少 mpd 文法差异面）
     sub += ',' if p['comma'] else ''
     if p['prec'] is not None:
         sub += '.' + str(p['prec'])

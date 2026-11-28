@@ -80,6 +80,7 @@ class _SubParsers:
         self.map = {}
         self.help = help
     def add_parser(self, name, help=None, description=None):
+        # help 形参按 CPython API 形状收下；当前 format_help 只列子命令名、未逐命令展开（记档）
         child = ArgumentParser(prog=self._parser.prog + ' ' + name,
                                description=description)
         self.map[name] = child

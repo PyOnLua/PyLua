@@ -43,7 +43,7 @@ def heappop(heap):
 
 def heappushpop(heap, x):
     if heap and heap[0] < x:
-        r, x = heap[0], x
+        r = heap[0]
         heap[0] = x
         _siftup(heap, 0)
         return r
