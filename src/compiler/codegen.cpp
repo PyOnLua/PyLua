@@ -574,6 +574,10 @@ struct Codegen {
           fs->nregs = callee + 1;
           return callee;
         }
+        {  // 批次5C-C0：纯字面量子集先试折（护栏见 fold_const 头注）
+          Value fv;
+          if (fold_const(e, &fv)) return emit_const_value(fs, fv);
+        }
         int a = exp(fs, e->a);
         if (err.msg.size()) return 0;
         int b = exp(fs, e->b);
@@ -583,6 +587,10 @@ struct Codegen {
         return a;
       }
       case NK_UnaryOp: {
+        {  // 批次5C-C0
+          Value fv;
+          if (fold_const(e, &fv)) return emit_const_value(fs, fv);
+        }
         int a = exp(fs, e->a);
         if (err.msg.size()) return 0;
         if (e->op == P_PLUS) return a;
@@ -609,6 +617,10 @@ struct Codegen {
         return r;
       }
       case NK_Compare: {
+        {  // 批次5C-C0：单比较纯字面量
+          Value fv;
+          if (fold_const(e, &fv)) return emit_const_value(fs, fv);
+        }
         int left = exp(fs, e->a);
         if (err.msg.size()) return 0;
         if (e->ops.size() == 1) {
@@ -873,6 +885,183 @@ struct Codegen {
     if (err.msg.size()) return;
     if (r != want) fs->emit(mk_iABC(OP_MOVE, want, r, 0));
     if (fs->nregs <= want) fs->nregs = want + 1;
+  }
+
+  // ---- 常量折叠（2026-11-28 批次5C-C0；CPython flowgraph.c fold_const_binop 同型）----
+  // 纯字面量子集求值：两侧均折得值 → pyl_arith/pyl_cmp 一次算出入常量池。白名单外的
+  // 组合一律不折（照发运行时指令——错误语义/求值序/可重入面全保持）：
+  //   · 会抛的形态不折：除/模零（int 与 double 0）、~i64 域外、负数索引比较序细节、NaN
+  //   · 会挂死/巨分配的不折：整幂 |底|>2^32 或 exp∉[0,64] 或位宽积>128；移位 ∉[0,63]；
+  //     MUL 结果粗检 >2^62；str/bytes 重复 n>4096 或结果 >1MB
+  //   · 仅认 int/double/str/bytes/bool/None 字面量与其 NEG/BNOT/单比较——名字/f-string/
+  //     元组/实例不可折（可绑定或可重入）
+  //   · Bytes 结果挂 compile_roots（余量 <200 才折，防 256 上限击穿——NK_Bytes 同型）
+  bool fold_const(const Node* n, Value* out, int depth = 0) {
+    // 深度护栏（🔴左深字面量链 a+a+... 2 万项会先于 GenGuard 保护的 exp() 在本递归打爆
+    // C 栈——套件 347 add 段实锤静默崩）：64 层外的子树不折（正常表达式常量远浅于此）
+    if (depth > 64) return false;
+    switch (n->kind) {
+      case NK_Num:
+        // op==2 是大整数字面量（str=数字串 ival=进制，非 double！）——不折（走原常量路径）。
+        // op==0 int：canonical 化——ival 越 int48 域必须 pyl_int 装箱 Int64，v_int48 直接
+        // 截断（2^62 折成 0 → b'x' * 2**62 得空串，套件 362 实锤）
+        if (n->op == 2) return false;
+        if (n->op != 0) { *out = v_dblv(n->dval); return true; }
+        *out = i_fits48(n->ival) ? v_int48(n->ival) : pyl_int(vm, n->ival);
+        return true;
+      case NK_Str:
+        *out = v_ptrv(n->str);
+        return true;
+      case NK_True: *out = VAL_TRUE; return true;
+      case NK_False: *out = VAL_FALSE; return true;
+      case NK_None: *out = VAL_NONE; return true;
+      case NK_Bytes:
+        if (vm.compile_roots_n >= 200) return false;
+        *out = v_ptrv(pyl_new_bytes(vm, n->str->data, n->str->len));
+        vm.compile_roots[vm.compile_roots_n++] = *out;
+        return true;
+      case NK_UnaryOp: {
+        Value v;
+        if (n->op == P_PLUS) return fold_const(n->a, out, depth + 1);
+        if (n->op != P_MINUS && n->op != P_BNOT) return false;  // not 字面量折叠留给比较链
+        if (!fold_const(n->a, &v, depth + 1)) return false;
+        if (v_is_double(v)) {
+          if (n->op != P_MINUS) return false;
+          *out = v_dblv(-v_dbl(v));
+          return true;
+        }
+        if (!v_is_int(v)) return false;
+        int64_t x = v_int(v);
+        if (n->op == P_MINUS) {
+          if (x == INT64_MIN) return false;  // -(-2^63) 升 bigint：留运行时
+          *out = pyl_int(vm, -x);  // int48 域外自动装箱 Int64（恒定值，池支持）
+          return true;
+        }
+        if (x < -(1ll << 31) || x > (1ll << 31) - 1) return false;  // ~域
+        *out = v_int48(~x);
+        return true;
+      }
+      case NK_BinOp: {
+        if (n->op == P_AT || n->op == P_QQ) return false;
+        Value a, b;
+        if (!fold_const(n->a, &a, depth + 1) || !fold_const(n->b, &b, depth + 1)) return false;
+        Op op = pop_to_op(n->op);
+        bool ai = v_is_int(a), bi = v_is_int(b);
+        bool ad = v_is_double(a), bd = v_is_double(b);
+        bool as = v_is_ptr(a) && v_ptr(a)->tt == T_STR;
+        bool bs = v_is_ptr(b) && v_ptr(b)->tt == T_STR;
+        bool aby = v_is_ptr(a) && v_ptr(a)->tt == T_BYTES;
+        bool bby = v_is_ptr(b) && v_ptr(b)->tt == T_BYTES;
+        // 数值域（int/double 两两混合）：除族零守卫（int 0 与 double 0.0 都抛）。
+        // 位运算族（<< >> & | ^）Python 语义要求两侧 int——float 形态是运行时 TypeError，
+        // 且 pyl_arith 的 float 位运算路径会失控分配（1.5<<1.0 编译期 OOM 实锤）：不折
+        if ((op == OP_SHL || op == OP_SHR || op == OP_BAND || op == OP_BOR || op == OP_BXOR) &&
+            !(ai && bi))
+          return false;
+        if ((ai || ad) && (bi || bd)) {
+          if ((op == OP_DIV || op == OP_IDIV || op == OP_MOD) &&
+              (bi && v_int(b) == 0) && (bd ? v_dbl(b) == 0.0 : true))
+            return false;
+          if ((op == OP_DIV || op == OP_IDIV || op == OP_MOD) && bd && v_dbl(b) == 0.0)
+            return false;
+          if (op == OP_POW && ai && bi) {
+            int64_t base = v_int(a), ex = v_int(b);
+            if (base > (1ll << 32) || base < -(1ll << 32) || ex < 0 || ex > 64) return false;
+            unsigned __int128 mag = base < 0 ? (unsigned __int128)(-(base + 1)) + 1
+                                             : (unsigned __int128)base;
+            if (mag > 1) {
+              unsigned bits = 0;
+              while (mag) { bits++; mag >>= 1; }
+              if ((unsigned __int128)bits * (unsigned)ex > 128) return false;
+            }
+          } else if (op == OP_POW && (ad || bd)) {
+            // 浮点幂：inf/nan 结果无妨（恒定值）；巨数照算——double 溢出自身=inf 不挂死
+          }
+          if ((op == OP_SHL || op == OP_SHR) && bi) {
+            int64_t sh = v_int(b);
+            if (sh < 0 || sh > 63) return false;
+          }
+          if (op == OP_MUL && ai && bi) {
+            int64_t x = v_int(a), y = v_int(b);
+            unsigned __int128 ux = x < 0 ? (unsigned __int128)(-(x + 1)) + 1 : (unsigned __int128)x;
+            unsigned __int128 uy = y < 0 ? (unsigned __int128)(-(y + 1)) + 1 : (unsigned __int128)y;
+            if (x != 0 && y != 0 && ux * uy > (unsigned __int128)(1ull << 62)) return false;
+          }
+          *out = pyl_arith(vm, op, a, b);
+          return true;
+        }
+        // 文本域：str+str / bytes+bytes 拼接；str*n / bytes*n（与 n*str / n*bytes）重复
+        if (op == OP_ADD) {
+          if ((as && bs) || (aby && bby)) {
+            *out = pyl_arith(vm, op, a, b);
+            return true;
+          }
+          return false;
+        }
+        if (op == OP_MUL) {
+          Value sv = VAL_NONE;
+          int64_t cnt = 0;
+          if ((as || aby) && bi) { sv = a; cnt = v_int(b); }
+          else if ((bs || bby) && ai) { sv = b; cnt = v_int(a); }
+          if (v_is_ptr(sv)) {
+            uint64_t unit = ((Str*)v_ptr(sv))->len;  // Bytes 同型布局（len 字段同偏移）
+            if (cnt <= 0) {  // cnt<=0 恒空串；按文本侧自身类型取同型空
+              *out = as || bs ? v_ptrv(pyl_str_new(vm, "", 0, false))
+                              : v_ptrv(pyl_new_bytes(vm, "", 0));
+              return true;
+            }
+            if (cnt > 4096 || unit * (uint64_t)cnt > (1u << 20)) return false;
+            *out = pyl_arith(vm, op, a, b);
+            return true;
+          }
+        }
+        return false;
+      }
+      case NK_Compare: {
+        if (n->ops.size() != 1) return false;  // 链式不折（中途求值语义）
+        Value a, b;
+        if (!fold_const(n->a, &a, depth + 1) || !fold_const(n->kids[0], &b, depth + 1)) return false;
+        auto numeric = [](Value v) { return v_is_int(v) || v_is_double(v); };
+        auto textual = [](Value v) {
+          return v_is_ptr(v) && (v_ptr(v)->tt == T_STR || v_ptr(v)->tt == T_BYTES);
+        };
+        bool ok = (numeric(a) && numeric(b)) ||
+                  (v_is_ptr(a) && v_ptr(a)->tt == T_STR && v_is_ptr(b) && v_ptr(b)->tt == T_STR) ||
+                  (v_is_ptr(a) && v_ptr(a)->tt == T_BYTES && v_is_ptr(b) && v_ptr(b)->tt == T_BYTES);
+        if (!ok) return false;
+        int c = pyl_cmp(vm, a, b, 0);
+        if (c == 2) return false;  // NaN 无序：留运行时
+        bool r;
+        switch (n->ops[0]) {
+          case P_LT: r = c < 0; break;
+          case P_LE: r = c <= 0; break;
+          case P_GT: r = c > 0; break;
+          case P_GE: r = c >= 0; break;
+          case P_EQ: r = c == 0; break;
+          case P_NE: r = c != 0; break;
+          default: return false;
+        }
+        *out = r ? VAL_TRUE : VAL_FALSE;
+        return true;
+      }
+      default:
+        return false;
+    }
+  }
+  // 折叠结果发射：bool/None 走专用指令免常量池；int 小值 LOADI；其余入池 LOADK
+  int emit_const_value(FnState* fs, Value v) {
+    int dst = fs->reg();
+    if (v == VAL_TRUE) { fs->emit(mk_iABC(OP_LOADTRUE, dst, 0, 0)); return dst; }
+    if (v == VAL_FALSE) { fs->emit(mk_iABC(OP_LOADFALSE, dst, 0, 0)); return dst; }
+    if (v == VAL_NONE) { fs->emit(mk_iABC(OP_LOADNIL, dst, 0, 0)); return dst; }
+    if (v_is_int(v)) {
+      int64_t i = v_int(v);
+      if (i >= -65535 && i <= 65535) { fs->emit(mk_iAsBx(OP_LOADI, dst, (int32_t)i)); return dst; }
+      fs->emit(mk_iABx(OP_LOADK, dst, fs->kint(i)));
+      return dst;
+    }
+    fs->emit(mk_iABx(OP_LOADK, dst, fs->kconst(v)));
+    return dst;
   }
 
   static Op pop_to_op(int op) {
