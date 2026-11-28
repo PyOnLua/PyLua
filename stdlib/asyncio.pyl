@@ -193,24 +193,39 @@ class _EventLoop:
     def call_at(self, when, callback, *args):
         h = Handle(callback, args, self)
         h._when = when
-        self._scheduled.append(h)
+        # C8（2026-11-28 互操作规范审计轮）：按 _when 有序插入（二分定位）——
+        # _run_once 原先每 tick 线性重扫全部 _scheduled 并重建 rest 列表
+        sched = self._scheduled
+        lo, hi = 0, len(sched)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if sched[mid]._when <= when:
+                lo = mid + 1
+            else:
+                hi = mid
+        sched.insert(lo, h)
         return h
     def _run_once(self):
         if _threads_drain is not None:
             _threads_drain()   # threads（v0.10）：收割就绪的线程/channel 等待（非阻塞）
         now = self.time()
-        rest = []
-        nearest = None         # C13：未到期 timer 的最近时刻——分区循环顺带求出
-        for h in self._scheduled:
-            if h._cancelled:
-                continue
-            if h._when <= now:
-                self._ready.append(h)
-            else:
-                rest.append(h)
-                if nearest is None or h._when < nearest:
-                    nearest = h._when
-        self._scheduled = rest
+        nearest = None         # C13：未到期 timer 的最近时刻
+        sched = self._scheduled
+        i = 0
+        n = len(sched)
+        while i < n and sched[i]._when <= now:
+            i += 1
+        if i:
+            # 到期前缀整体摘除（已按 _when 有序）；取消者丢弃（原语义同）
+            for k in range(i):
+                h = sched[k]
+                if not h._cancelled:
+                    self._ready.append(h)
+            del sched[:i]
+        while sched and sched[0]._cancelled:
+            del sched[0]
+        if sched:
+            nearest = sched[0]._when
         self._compact_ready()
         if self._ri >= len(self._ready):
             # 空转点（v0.9）：有挂起的 async socket 操作 → 底层 poll（平台最优
