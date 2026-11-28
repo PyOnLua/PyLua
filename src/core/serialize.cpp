@@ -58,7 +58,7 @@ struct SerEnc {
     sb.put(vm, s->data, s->len);
   }
   void put_hex(const uint8_t* p, uint32_t n) {
-    static const char* H = "0123456789abcdef";
+    const char* H = PYL_HEX_LC;
     char buf[16];
     int bn = snprintf(buf, sizeof buf, "%u", n);
     sb.put(vm, buf, (uint32_t)bn);
@@ -291,10 +291,9 @@ struct SerDec {
     return {ln, i};
   }
   uint32_t hex_val(uint8_t c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    fail("bad hex");
+    int v = pyl_hexval(c);
+    if (v < 0) fail("bad hex");
+    return (uint32_t)v;
   }
   Bytes* dec_hex(uint32_t nbytes) {
     if (nbytes > 0x7FFFFFFFu) fail("length overflows input");  // A10：防 nbytes*2 回绕

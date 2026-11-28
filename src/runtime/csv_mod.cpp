@@ -62,20 +62,6 @@ enum CsvState : uint8_t {
   pyl_error(vm, EXC_VALUE, "_csv: %s", msg);
 }
 
-static inline uint32_t csv_utf8_enc(uint32_t cp, char out[4]) {
-  if (cp < 0x80) { out[0] = (char)cp; return 1; }
-  if (cp < 0x800) {
-    out[0] = (char)(0xC0 | (cp >> 6)); out[1] = (char)(0x80 | (cp & 0x3F)); return 2;
-  }
-  if (cp < 0x10000) {
-    out[0] = (char)(0xE0 | (cp >> 12)); out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
-    out[2] = (char)(0x80 | (cp & 0x3F)); return 3;
-  }
-  out[0] = (char)(0xF0 | (cp >> 18)); out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
-  out[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); out[3] = (char)(0x80 | (cp & 0x3F));
-  return 4;
-}
-
 // PyNumber_Check 近似（QUOTE_NONNUMERIC 判定）：bool/int/BigInt/float/Decimal
 static bool csv_is_numeric(Value v) {
   if (v_is_bool(v) || v_is_int(v) || v_is_double(v) || v_is_bigint(v)) return true;
@@ -351,7 +337,7 @@ static void csv_add_char(VM& vm, CsvReader* r, uint32_t c, const uint8_t* src,
     r->field_blen += adv;
   } else {
     char nb[4];
-    uint32_t bn = csv_utf8_enc(c, nb);
+    uint32_t bn = pyl_utf8_enc(nb, c);
     memcpy(r->field + r->field_blen, nb, bn);
     r->field_blen += bn;
   }
@@ -443,8 +429,8 @@ static void csv_process_char(VM& vm, CsvReader* r, CsvDialect* d, uint32_t c,
         r->state = CSV_IN_FIELD;
       } else {
         char db[5], qb[5];
-        uint32_t dn = csv_utf8_enc(d->delimiter, db);
-        uint32_t qn = csv_utf8_enc(d->quotechar, qb);
+        uint32_t dn = pyl_utf8_enc(db, d->delimiter);
+        uint32_t qn = pyl_utf8_enc(qb, d->quotechar);
         db[dn] = 0; qb[qn] = 0;
         csv_throw(vm, "'%s' expected after '%s'", db, qb);
       }
@@ -475,7 +461,7 @@ static void csv_j_put(VM& vm, CsvJoin* j, bool copy, const char* p, uint32_t n) 
 
 static void csv_j_putcp(VM& vm, CsvJoin* j, bool copy, uint32_t cp) {
   char b[4];
-  uint32_t n = csv_utf8_enc(cp, b);
+  uint32_t n = pyl_utf8_enc(b, cp);
   csv_j_put(vm, j, copy, b, n);
 }
 
@@ -521,7 +507,7 @@ static void csv_join_field(VM& vm, CsvDialect* d, CsvJoin* j, Str* field,
     if (copy_phase) csv_j_putcp(vm, j, copy_phase, d->quotechar);
     else {
       char b[4];
-      uint32_t qn = csv_utf8_enc(d->quotechar, b);
+      uint32_t qn = pyl_utf8_enc(b, d->quotechar);
       j->len += 2 * qn;  // 首尾两引号（measure 只计数——首引号由 copy 相位按终态补发）
     }
   }
@@ -812,17 +798,17 @@ bool csv_dialect_getattr(VM& vm, CsvDialect* d, Str* name, Value* out) {
   char buf[4];
   if (!strcmp(n, "delimiter")) {
     if (d->delimiter == kCsvNotSet) { *out = VAL_NONE; return true; }
-    *out = v_ptrv(pyl_str_new(vm, buf, csv_utf8_enc(d->delimiter, buf), false));
+    *out = v_ptrv(pyl_str_new(vm, buf, pyl_utf8_enc(buf, d->delimiter), false));
     return true;
   }
   if (!strcmp(n, "quotechar")) {
     if (d->quotechar == kCsvNotSet) { *out = VAL_NONE; return true; }
-    *out = v_ptrv(pyl_str_new(vm, buf, csv_utf8_enc(d->quotechar, buf), false));
+    *out = v_ptrv(pyl_str_new(vm, buf, pyl_utf8_enc(buf, d->quotechar), false));
     return true;
   }
   if (!strcmp(n, "escapechar")) {
     if (d->escapechar == kCsvNotSet) { *out = VAL_NONE; return true; }
-    *out = v_ptrv(pyl_str_new(vm, buf, csv_utf8_enc(d->escapechar, buf), false));
+    *out = v_ptrv(pyl_str_new(vm, buf, pyl_utf8_enc(buf, d->escapechar), false));
     return true;
   }
   if (!strcmp(n, "lineterminator")) { *out = v_ptrv(d->lineterminator); return true; }

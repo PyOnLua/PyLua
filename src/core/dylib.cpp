@@ -17,6 +17,8 @@
 #include <vector>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 namespace pyl {
 
@@ -62,13 +64,14 @@ void* pyl_dylib_open(const char* path, char* errbuf, int errcap) {
   }
   void* h = nullptr;
 #ifdef _WIN32
-  wchar_t w[1024];
-  int wn = MultiByteToWideChar(CP_UTF8, 0, path, -1, w, 1024);
-  if (wn <= 0) {
+  // 宽转换唯一通道（pyl_u8_to_wide，堆分配——不再受 1024 栈缓冲上限）
+  wchar_t* w = pyl_u8_to_wide(path, (uint32_t)strlen(path));
+  if (!w) {
     if (errbuf && errcap > 0) snprintf(errbuf, errcap, "path too long");
     return nullptr;
   }
   h = (void*)LoadLibraryW(w);
+  free(w);
   if (!h && errbuf && errcap > 0) {
     DWORD e = GetLastError();
     const char* msg =

@@ -436,13 +436,12 @@ BigInt* bi_from_base(VM& vm, int base, const char* digits, uint32_t n) {
   BigInt* r = bi_alloc(vm, 2, false);
   r->len = 0;
   for (uint32_t i = 0; i < n; i++) {
-    int d;
     char c = digits[i];
-    if (c >= '0' && c <= '9') d = c - '0';
-    else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
-    else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
-    else if (c == '_') continue;
-    else break;
+    int d = pyl_hexval(c);
+    if (d < 0) {
+      if (c == '_') continue;
+      break;
+    }
     if (d >= base) break;
     uint64_t carry = d;
     for (uint32_t j = 0; j < r->len; j++) {
@@ -816,7 +815,7 @@ Value big_bnot(VM& vm, BigInt* a) {
 // bigint → hex/oct 字符串（无符号部分；符号前缀 '-'; v0.7 供 %x/%o）
 Str* bi_to_base_str(VM& vm, BigInt* b, int base) {  // base 16/8/2（%x/%o 与 hex()/oct()/bin()）
   if (b->len == 0) return pyl_str_c(vm, "0");
-  static const char* HEX = "0123456789abcdef";
+  const char* HEX = PYL_HEX_LC;
   std::vector<uint32_t> bits = bi_to_bits(b);
   std::string out;
   if (base == 16) {

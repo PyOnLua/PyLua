@@ -127,20 +127,8 @@ static uint32_t utf8_get(const uint8_t* p, uint32_t avail, uint32_t* adv) {
 uint32_t pyl_utf8_get(const uint8_t* p, uint32_t avail, uint32_t* adv) { return utf8_get(p, avail, adv); }
 namespace {
 static void utf8_put(StrBuf& sb, VM& vm, uint32_t cp) {
-  if (cp < 0x80) sb.putc1(vm, (char)cp);
-  else if (cp < 0x800) {
-    sb.putc1(vm, (char)(0xC0 | (cp >> 6)));
-    sb.putc1(vm, (char)(0x80 | (cp & 0x3F)));
-  } else if (cp < 0x10000) {
-    sb.putc1(vm, (char)(0xE0 | (cp >> 12)));
-    sb.putc1(vm, (char)(0x80 | ((cp >> 6) & 0x3F)));
-    sb.putc1(vm, (char)(0x80 | (cp & 0x3F)));
-  } else {
-    sb.putc1(vm, (char)(0xF0 | (cp >> 18)));
-    sb.putc1(vm, (char)(0x80 | ((cp >> 12) & 0x3F)));
-    sb.putc1(vm, (char)(0x80 | ((cp >> 6) & 0x3F)));
-    sb.putc1(vm, (char)(0x80 | (cp & 0x3F)));
-  }
+  char b[4];
+  sb.put(vm, b, pyl_utf8_enc(b, cp));
 }
 
 // 严格 UTF-8 校验解码（decode 侧——输入 bytes 不可信）

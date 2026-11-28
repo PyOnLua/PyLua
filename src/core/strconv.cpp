@@ -557,11 +557,7 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
         if (!v_as_int64(vm, av, &cp) || cp < 0 || cp > 0x10FFFF)
           pyl_error(vm, EXC_TYPE, "%%c requires int or single-char str");
         char ub[4];
-        uint32_t n = 0;
-        if (cp < 0x80) ub[n++] = (char)cp;
-        else if (cp < 0x800) { ub[n++] = (char)(0xC0 | (cp >> 6)); ub[n++] = (char)(0x80 | (cp & 0x3F)); }
-        else if (cp < 0x10000) { ub[n++] = (char)(0xE0 | (cp >> 12)); ub[n++] = (char)(0x80 | ((cp >> 6) & 0x3F)); ub[n++] = (char)(0x80 | (cp & 0x3F)); }
-        else { ub[n++] = (char)(0xF0 | (cp >> 18)); ub[n++] = (char)(0x80 | ((cp >> 12) & 0x3F)); ub[n++] = (char)(0x80 | ((cp >> 6) & 0x3F)); ub[n++] = (char)(0x80 | (cp & 0x3F)); }
+        uint32_t n = pyl_utf8_enc(ub, (uint32_t)cp);
         sb.put(vm, ub, n);
       }
       continue;

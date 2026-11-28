@@ -507,12 +507,7 @@ struct RParser {
     }
   }
 
-  static int hexval(int c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-  }
+  static int hexval(int c) { return pyl_hexval(c); }
 
   // POSIX 字符类 [:name:]（C locale；word 为 Python 扩展）→ 位图（v0.6）
   static bool posix_bitmap(const std::string& name, Bitmap& bm) {

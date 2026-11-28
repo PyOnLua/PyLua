@@ -34,7 +34,7 @@ static const char* KB64 =
 static const char* KB85 =
     "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;"
     "<=>?@^_`{|}~";
-static const char* KHEX = "0123456789ABCDEF";
+static constexpr const char* KHEX = PYL_HEX_UC;
 
 static void b_need(VM& vm, Value v, const uint8_t** d, uint32_t* n, const char* who) {
   // memoryview 轮：视图同收（C 连续限定；released ValueError）
