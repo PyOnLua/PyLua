@@ -1,14 +1,12 @@
-import enum as _enum
-from enum import enum, IntEnum
-@enum
-class Color:
-    RED: int = 1
-    GREEN: int = 2
+from enum import Enum, IntEnum
+class Color(Enum):
+    RED = 1
+    GREEN = 2
 print(Color.RED, repr(Color.GREEN))
 print(Color.RED.name, Color.RED.value)
-print(Color.RED is Color.by_value(1), Color.by_name('GREEN') is Color.GREEN)
-print(Color.RED == 1, Color.RED == Color.RED)
-print([m.name for m in Color.members()])
+print(Color.RED is Color(1), Color['GREEN'] is Color.GREEN)
+print(Color.RED == Color.RED, Color.RED is not Color.GREEN)
+print([m.name for m in Color])
 match Color.GREEN:
     case Color.RED:
         print('red')

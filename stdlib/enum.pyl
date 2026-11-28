@@ -1,80 +1,324 @@
-# enum（2026-11-22 借鉴轮 B）：Enum/IntEnum/Flag 最小集（类装饰器形态）
-# 成员声明：注解+赋值形 `RED: int = 1`（裸注解串值不支持——无 eval）。
-# 与 CPython 差异（本模块仍是类装饰器形态、未用 metaclass——解释器自 2026-11-27 起已支持
-# metaclass，enum 未重写）：Color(1) 值反查改 Color.by_value(1)；
-# 类不可迭代，用 Color.members()；成员即唯一实例（is 同一性、== 同一性/值等）。
+# enum（2026-11-28 enum 轮：metaclass 重写——CPython 3.12 语义对拍，探针 A1–A20）
+# 结构：EnumMeta(type) 挂值反查/名字反查/迭代/len/成员测试/赋值拦截/类级 __members__ 兜底；
+# Enum.__init_subclass__ 在建类期把类属性转换为成员（CPython 是 EnumMeta.__new__，本解释器
+# 等价钩子）；成员 = object.__new__(cls) 单例，_name_/_value_ 属性 + name/value property。
+# 本解释器特有边界（与 CPython 的差）：
+# · IntEnum/IntFlag 非 int 载荷子类（载荷层继承暂缓=引擎限制）——int 语义经 dunder 补齐
+#   （str/int()/==/序/算术转 int）；成员 hash 与 int 同值（__hash__ 显式转值）
+# · 类级 Color.name / Color.value 取到 property 对象本身（本解释器类级 property 不调 fget；
+#   CPython DynamicClassAttribute 返回类名/None）——成员级 .name/.value 正常
+# · serialization 走通用实例路径
+# member 转换用 type.__setattr__ 直写（绕开 EnumMeta.__setattr__ 的成员拦截）
 
-class Enum:
-    """基类（仅作 isinstance 标记；成员由 @enum 装饰器构造）。"""
-    pass
+class _Auto:
+    """auto() 哨兵实例（转换期由 _generate_next_value_ 换真值——CPython auto 同型）。"""
 
-def _finish(cls, is_int):
-    def _repr(self):
-        return cls.__name__ + '.' + self.name
-    def _eq(self, other):
-        if self is other:
-            return True
-        if is_int and isinstance(other, int):
-            return self.value == other
-        if type(self) is type(other):
-            return self is other   # 成员唯一实例：同名即同对象
-        return False
-    def _lt(self, other):
-        if is_int and isinstance(other, int):
-            return self.value < other
-        if type(self) is type(other):
-            return self.value < other.value
-        raise TypeError("'<' not supported between enum members of different types")
-    def _hash(self):
-        return hash(self.value) if is_int else id(self)
-    cls.__repr__ = _repr
-    cls.__str__ = _repr
-    cls.__eq__ = _eq
-    cls.__lt__ = _lt
-    cls.__hash__ = _hash
+_auto_sentinel = _Auto()
 
-def enum(cls):
-    """类装饰器：注解成员物化为单例实例。"""
-    ann = getattr(cls, '__annotations__', None) or {}
-    names = [k for k in ann.keys() if not k.startswith('_')]
-    if not names:
-        raise ValueError(cls.__name__ + ': enum 成员须为注解+赋值形（RED: int = 1）')
-    vals = []
-    for k in names:
-        if not hasattr(cls, k):
-            raise ValueError(cls.__name__ + '.' + k + ': 枚举成员须带值（= 赋值）')
-        v = getattr(cls, k)
-        if v in vals:
-            raise ValueError('duplicate value ' + repr(v) + ' in ' + cls.__name__)
-        vals.append(v)
-    is_int = True
-    for v in vals:
-        if not isinstance(v, int):
-            is_int = False
-    members = []
-    for k, v in zip(names, vals):
-        m = cls()          # 基类无参构造（Enum 基类 __init__ 不存在 → 默认）
-        m.name = k
-        m.value = v
-        setattr(cls, k, m)
-        members.append(m)
-    cls._members_ = members
-    def by_value(v):
-        for m in cls._members_:
-            if m.value == v:
+
+def auto():
+    return _auto_sentinel
+
+
+class EnumMeta(type):
+    # 成员值反查（Color(1)）+ 成员透传（Color.RED is Color.RED 自然成立——单例）
+    def __call__(cls, value, *args, **kwds):
+        if isinstance(value, cls):
+            return value
+        if not args and not kwds:
+            try:
+                if value in cls._value2member_map_:
+                    return cls._value2member_map_[value]
+            except TypeError:
+                pass  # 不可哈希值（CPython 同：走 _missing_ 再 ValueError）
+            m = cls._missing_(value)
+            if m is not None:
                 return m
-        raise ValueError(repr(v) + ' is not a valid ' + cls.__name__)
-    def by_name(nm):
-        for m in cls._members_:
-            if m.name == nm:
-                return m
-        raise KeyError(nm)
-    cls.by_value = classmethod(lambda self_, v: by_value(v))
-    cls.by_name = classmethod(lambda self_, nm: by_name(nm))
-    cls.members = classmethod(lambda self_: list(cls._members_))
-    _finish(cls, is_int)
+        raise ValueError('%r is not a valid %s' % (value, cls.__name__))
+
+    def __getitem__(cls, name):
+        try:
+            return cls._member_map_[name]
+        except KeyError:
+            raise KeyError(name)
+
+    def __iter__(cls):  # 仅规范成员（别名排除——CPython _member_names_ 同型）
+        return iter([cls._member_map_[n] for n in cls._member_names_])
+
+    def __len__(cls):
+        return len(cls._member_names_)
+
+    def __contains__(cls, member):
+        if isinstance(member, cls):
+            return member._name_ in cls._member_map_
+        try:
+            return member in cls._value2member_map_  # 按值（CPython 3.12 实测：1 in X → True）
+        except TypeError:
+            return False
+
+    def __repr__(cls):
+        return '<enum %r>' % cls.__name__
+
+    def __setattr__(cls, name, value):
+        if name in cls._member_map_:
+            raise AttributeError("cannot reassign member %r" % name)
+        super().__setattr__(name, value)  # 经 super() 绑定形态：首参 cls 自动带上（type.__setattr__）
+
+    def __getattr__(cls, name):
+        # 类级 __members__（CPython DynamicClassAttribute 的类形态——本解释器类级 property
+        # 不调 fget，从元类兜）
+        if name == '__members__':
+            return dict(cls._member_map_)
+        raise AttributeError("%s object has no attribute '%s'" % (cls.__name__, name))
+
+
+class Enum(metaclass=EnumMeta):
+    _member_names_ = []           # 规范成员名（定义序）
+    _member_map_ = {}             # 名 → 成员（含别名）
+    _value2member_map_ = {}       # 值 → 成员（反查缓存）
+
+    @staticmethod
+    def _generate_next_value_(name, start, count, last_values):
+        return count + 1  # auto 起始 1、按已转换成员数递增（CPython 3.12 实测同型）
+
+    @classmethod
+    def _missing_(cls, value):
+        return None  # 值缺位兜底（Flag 覆写做位复合）
+
+    @property
+    def name(self):
+        return self._name_
+
+    @property
+    def value(self):
+        return self._value_
+
+    def __str__(self):
+        return '%s.%s' % (type(self).__name__, self._name_)
+
+    def __repr__(self):
+        return '<%s.%s: %r>' % (type(self).__name__, self._name_, self._value_)
+
+    def __init_subclass__(cls, **kwds):
+        # 成员转换（建类期）：类字典保序；跳过 dunder/_ 开头/函数/property/类
+        names = []
+        for k in cls.__dict__:
+            if (k.startswith('__') and k.endswith('__')) or k.startswith('_'):
+                continue
+            v = cls.__dict__[k]
+            # property/classmethod/staticmethod 在本解释器是内建函数形态（非类型对象）——
+            # isinstance 会报 "arg 2 must be a type"；property 对象不可调用，按类型名判；
+            # 包装对象与函数由 callable() 统一过滤
+            if type(v).__name__ == 'property' or isinstance(v, type) or callable(v):
+                continue
+            names.append(k)
+        cls._member_names_ = []
+        cls._member_map_ = {}
+        cls._value2member_map_ = {}
+        cls._last_values_ = []
+        for k in names:
+            v = cls.__dict__[k]
+            if isinstance(v, _Auto):
+                v = cls._generate_next_value_(k, 1, len(cls._member_names_), cls._last_values_)
+            obj = object.__new__(cls)  # 成员单例（不经 cls()——那会撞 EnumMeta.__call__ 反查）
+            obj._name_ = k
+            obj._value_ = v
+            alias = None
+            try:
+                if v in cls._value2member_map_:
+                    alias = cls._value2member_map_[v]
+            except TypeError:
+                pass  # 不可哈希值恒为规范成员
+            type.__setattr__(cls, k, obj if alias is None else alias)  # 直写绕开成员拦截
+            cls._member_map_[k] = obj if alias is None else alias
+            if alias is None:
+                cls._member_names_.append(k)
+                cls._last_values_.append(v)
+                try:
+                    cls._value2member_map_[v] = obj
+                except TypeError:
+                    pass
+
+
+class IntEnum(Enum):
+    # int 兼容层（非 int 载荷——dunder 补齐；比较/算术转 _value_，与 CPython IntEnum 同结果）
+    @staticmethod
+    def _generate_next_value_(name, start, count, last_values):
+        return count + 1
+
+    def __str__(self):
+        return str(self._value_)  # CPython 3.12：IntEnum str = int str
+
+    def __int__(self):
+        return self._value_
+
+    def __eq__(self, other):
+        return self._value_ == other
+
+    def __ne__(self, other):
+        return self._value_ != other
+
+    def __lt__(self, other):
+        if isinstance(other, IntEnum):
+            return self._value_ < other._value_
+        return self._value_ < other
+
+    def __le__(self, other):
+        if isinstance(other, IntEnum):
+            return self._value_ <= other._value_
+        return self._value_ <= other
+
+    def __gt__(self, other):
+        if isinstance(other, IntEnum):
+            return self._value_ > other._value_
+        return self._value_ > other
+
+    def __ge__(self, other):
+        if isinstance(other, IntEnum):
+            return self._value_ >= other._value_
+        return self._value_ >= other
+
+    def __add__(self, other):
+        return self._value_ + other
+
+    def __sub__(self, other):
+        return self._value_ - other
+
+    def __mul__(self, other):
+        return self._value_ * other
+
+    def __floordiv__(self, other):
+        return self._value_ // other
+
+    def __mod__(self, other):
+        return self._value_ % other
+
+    def __truediv__(self, other):
+        return self._value_ / other
+
+    def __pow__(self, other):
+        return self._value_ ** other
+
+    def __neg__(self):
+        return -self._value_
+
+    def __pos__(self):
+        return +self._value_
+
+    def __abs__(self):
+        return abs(self._value_)
+
+    def __index__(self):
+        return self._value_
+
+    def __hash__(self):
+        return hash(self._value_)  # 🔴本引擎哈希域偏差：脚本哈希经 mix64 再散列且裸 int 哈希
+                                   # 非恒等——hash(成员) ≠ hash(1)（CPython 相等），{1: 'x'}[成员]
+                                   # miss（记档 docs/已知问题.md；裸 int 哈希恒等化待独立轮）
+
+
+class StrEnum(Enum):
+    def __str__(self):
+        return str(self._value_)  # CPython 3.12：str 成员即值
+
+    def __eq__(self, other):
+        return self._value_ == other  # SE.A == 'apple'（CPython str 语义同型）
+
+    def __ne__(self, other):
+        return self._value_ != other
+
+    def __hash__(self):
+        return hash(self._value_)  # 同 IntEnum.__hash__ 的哈希域偏差记档
+
+
+class Flag(Enum):
+    @staticmethod
+    def _generate_next_value_(name, start, count, last_values):
+        return 2 ** count  # 位标志 auto = 2 的幂（1,2,4…——CPython 3.11+ 同）
+
+    def __bool__(self):
+        return bool(self._value_)  # 零值复合假（CPython F(0) 同）
+
+    @classmethod
+    def _missing_(cls, value):
+        # 位复合（CPython Flag._missing_ 同型）：mask 域内才复合；name=None 的伪成员
+        if not isinstance(value, int):
+            return None
+        mask = 0
+        for n in cls._member_names_:
+            mask |= cls._member_map_[n]._value_
+        if value < 0:
+            value = value & mask  # ~R 走这里（补域内取反）
+        if value & mask != value:
+            return None
+        obj = object.__new__(cls)
+        obj._name_ = None
+        obj._value_ = value
+        return obj
+
+    def _flag_names_(self):
+        names = []
+        for n in type(self)._member_names_:
+            mv = type(self)._member_map_[n]._value_
+            if mv and (self._value_ & mv) == mv:
+                names.append(n)
+        return names
+
+    def __str__(self):
+        if self._name_ is not None:
+            return '%s.%s' % (type(self).__name__, self._name_)
+        ns = self._flag_names_()
+        if not ns:
+            return '%s.0' % type(self).__name__
+        return '%s.%s' % (type(self).__name__, '|'.join(ns))
+
+    def __repr__(self):
+        if self._name_ is not None:
+            return '<%s.%s: %r>' % (type(self).__name__, self._name_, self._value_)
+        return '<%s: %r>' % (self.__str__(), self._value_)  # 复合：<F.R|G: 3>（CPython 同型）
+
+    def __or__(self, other):
+        if isinstance(other, Flag):
+            return type(self)._missing_(self._value_ | other._value_)
+        return type(self)._missing_(self._value_ | other)
+
+    def __ror__(self, other):
+        return type(self)._missing_(other | self._value_)
+
+    def __and__(self, other):
+        if isinstance(other, Flag):
+            return type(self)._missing_(self._value_ & other._value_)
+        return type(self)._missing_(self._value_ & other)
+
+    def __rand__(self, other):
+        return type(self)._missing_(other & self._value_)
+
+    def __xor__(self, other):
+        if isinstance(other, Flag):
+            return type(self)._missing_(self._value_ ^ other._value_)
+        return type(self)._missing_(self._value_ ^ other)
+
+    def __rxor__(self, other):
+        return type(self)._missing_(other ^ self._value_)
+
+    def __invert__(self):
+        return type(self)._missing_(~self._value_)  # 负值由 _missing_ 折回 mask 域内
+
+
+class IntFlag(Flag, IntEnum):
+    # int 语义层（str/int/eq/序/算术 → int）承 IntEnum；位运算复合形态承 Flag。
+    # str 覆写为 int 形（MRO 上 Flag.__str__ 在前——CPython IntFlag str = int str 实测同型）
+    def __str__(self):
+        return str(self._value_)
+
+
+def unique(cls):
+    # 别名检查（CPython unique 同型文案）：'duplicate values found in <enum 'Y'>: Q -> P'。
+    # 转换后重复值已折叠成别名（在 _member_map_ 但不在 _member_names_）——扫别名得 dup->canonical
+    dups = []
+    for n in cls._member_map_:
+        if n not in cls._member_names_:
+            dups.append('%s -> %s' % (n, cls._member_map_[n]._name_))
+    if dups:
+        raise ValueError("duplicate values found in <enum %r>: %s" % (cls.__name__, ', '.join(dups)))
     return cls
-
-def IntEnum(cls):
-    """int 混入语义：==/</hash 与 int 值互通。"""
-    return enum(cls)
