@@ -2,6 +2,7 @@
 // 覆盖：M1 NaN-Boxing 往返、容器语义、手写字节码 fib（VM 内核验收）。
 
 #include "pyl.h"
+#include "core/strfind.h"     // str 搜索原语（2026-11-28 fastsearch 移植对拍）
 #include "host/pylua_api.h"   // 嵌入 API（Engine hold 根表单测，v0.13）
 #include <cstdio>
 #include <cstring>
@@ -2297,6 +2298,133 @@ static void test_half_built_proto() {  mark("[hproto] enter\n");
   mark("[hproto] done\n");
 }
 
+// ---- strfind（CPython 3.15.2 fastsearch 移植）对朴素参照的逐例对拍 ----
+// 参照实现：三模式朴素搜索，入口守卫与 fastsearch 约定一致（n<m、COUNT 上限 0、
+// 空针 → -1；COUNT 非重叠）。random 小矩阵 + 全字节值矩阵 + 结构化大案（强制
+// default_find / two_way 直入 / adaptive 中切 / 周期针记忆化各分支）。
+static uint32_t fs_rnd() {
+  static uint32_t st = 0x12345678u;
+  st = st * 1664525u + 1013904223u;
+  return st >> 8;
+}
+static int64_t fs_naive(const char* s, int64_t n, const char* p, int64_t m,
+                        int64_t maxcount, int mode) {
+  using namespace strfind;
+  if (n < m || (mode == FAST_COUNT && maxcount == 0)) return -1;
+  if (m <= 0) return -1;
+  if (m == 1) {
+    if (mode == FAST_SEARCH) {
+      for (int64_t i = 0; i < n; i++)
+        if (s[i] == p[0]) return i;
+      return -1;
+    }
+    if (mode == FAST_RSEARCH) {
+      for (int64_t i = n - 1; i >= 0; i--)
+        if (s[i] == p[0]) return i;
+      return -1;
+    }
+    int64_t cnt = 0;
+    for (int64_t i = 0; i < n; i++) {
+      if (s[i] == p[0]) {
+        cnt++;
+        if (cnt == maxcount) return maxcount;
+      }
+    }
+    return cnt;
+  }
+  if (mode == FAST_SEARCH) {
+    for (int64_t i = 0; i + m <= n; i++)
+      if (memcmp(s + i, p, (size_t)m) == 0) return i;
+    return -1;
+  }
+  if (mode == FAST_RSEARCH) {
+    for (int64_t i = n - m; i >= 0; i--)
+      if (memcmp(s + i, p, (size_t)m) == 0) return i;
+    return -1;
+  }
+  int64_t cnt = 0, i = 0;
+  while (i + m <= n) {
+    if (memcmp(s + i, p, (size_t)m) == 0) {
+      cnt++;
+      if (cnt == maxcount) return maxcount;
+      i += m;
+    } else i++;
+  }
+  return cnt;
+}
+static void test_str_fastsearch() {
+  using namespace strfind;
+  static char hay[64000], nd[24000];
+  const char* abc4 = "ab\0c";
+
+  // 1) 小矩阵：字母表含 NUL，n≤48 × m≤16 × 三模式 × maxcount 限时变体
+  for (int t = 0; t < 1200; t++) {
+    int64_t n = fs_rnd() % 49;
+    int64_t m = fs_rnd() % 17;
+    for (int64_t i = 0; i < n; i++) hay[i] = abc4[fs_rnd() % 4];
+    for (int64_t i = 0; i < m; i++) nd[i] = abc4[fs_rnd() % 4];
+    for (int mode = 0; mode < 3; mode++) {
+      int64_t mc = (fs_rnd() % 3 == 0) ? 1 + (int64_t)(fs_rnd() % 3) : INT64_MAX;
+      CHECK(fastsearch(hay, n, nd, m, mc, mode) == fs_naive(hay, n, nd, m, mc, mode));
+    }
+  }
+  // 2) 全字节值矩阵（高字节→char 符号位路径、布隆/表下标抬宽）
+  for (int t = 0; t < 800; t++) {
+    int64_t n = fs_rnd() % 49;
+    int64_t m = fs_rnd() % 13;
+    for (int64_t i = 0; i < n; i++) hay[i] = (char)(fs_rnd() & 0xff);
+    for (int64_t i = 0; i < m; i++) nd[i] = (char)(fs_rnd() & 0xff);
+    for (int mode = 0; mode < 3; mode++)
+      CHECK(fastsearch(hay, n, nd, m, INT64_MAX, mode) ==
+            fs_naive(hay, n, nd, m, INT64_MAX, mode));
+  }
+  // 3) 结构化大案——分派分支各强制覆盖（对照 CPython FASTSEARCH 分派条件）
+  struct Case { const char* name; int64_t n, m; int hay_kind, nd_kind; };
+  // hay_kind/nd_kind：0='a'*k  1='ab'*(k/2) 2=('a'*100+'b')*(k/101) 3='a'*(k-1)+'b'
+  static const Case cases[] = {
+    {"two_way_direct_periodic", 60000, 100, 1, 1},      // 3m<n 直入 two_way 周期针
+    {"two_way_direct_aperiodic", 60000, 100, 1, 3},     // 直入 two_way 非周期
+    {"two_way_tiny_m", 31000, 6, 0, 1},                 // n≥30000 小针直入 two_way
+    {"adaptive_aperiodic", 30600, 11000, 2, 3},         // 3m≥n 走 adaptive，中途切 two_way
+    {"adaptive_periodic", 30600, 11000, 1, 1},          // adaptive→two_way 周期记忆化
+    {"adaptive_first_hit", 30600, 11000, 0, 0},         // adaptive 首探即命中
+    {"default_mid", 20000, 60, 2, 3},                   // m<100&&n<30000 → default_find
+    {"default_m5", 40000, 5, 2, 1},                     // m<6 → default_find
+  };
+  for (const Case& c : cases) {
+    auto fill = [](char* d, int64_t k, int kind) {
+      if (kind == 0) memset(d, 'a', (size_t)k);
+      else if (kind == 1) {
+        for (int64_t i = 0; i < k; i++) d[i] = (i & 1) ? 'b' : 'a';
+      } else if (kind == 2) {
+        for (int64_t i = 0; i < k; i++) d[i] = (i % 101 == 100) ? 'b' : 'a';
+      } else {
+        memset(d, 'a', (size_t)(k - 1));
+        d[k - 1] = 'b';
+      }
+    };
+    fill(hay, c.n, c.hay_kind);
+    fill(nd, c.m, c.nd_kind);
+    for (int mode = 0; mode < 3; mode++) {
+      int64_t mc = mode == FAST_COUNT ? (int64_t)(fs_rnd() % 7) : INT64_MAX;
+      int64_t got = fastsearch(hay, c.n, nd, c.m, mc, mode);
+      int64_t want = fs_naive(hay, c.n, nd, c.m, mc, mode);
+      if (got != want) printf("  case %s mode=%d mc=%lld got=%lld want=%lld\n",
+                              c.name, mode, (long long)mc, (long long)got,
+                              (long long)want);
+      CHECK(got == want);
+    }
+  }
+  // 4) 边界：单字符 NUL 针（线性路径）、count 上限 0、m>n
+  memset(hay, 'x', 600);
+  hay[7] = hay[500] = '\0';
+  CHECK(find_char(hay, 600, '\0') == 7);
+  CHECK(rfind_char(hay, 600, '\0') == 500);
+  CHECK(fastsearch(hay, 600, "\0", 1, INT64_MAX, FAST_COUNT) == 2);
+  CHECK(fastsearch("abc", 3, "abcd", 4, INT64_MAX, FAST_SEARCH) == -1);
+  CHECK(fastsearch("abc", 3, "abc", 3, 0, FAST_COUNT) == -1);
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
@@ -2345,6 +2473,7 @@ int main(int argc, char** argv) {
     {"function_attrs", test_function_attrs},
     {"plc_meta_roundtrip", test_plc_meta_roundtrip},
     {"memview_gc", test_memview_gc},
+    {"str_fastsearch", test_str_fastsearch},
   };
   for (const Entry& e : T) {
     bool run = argc <= 1;
