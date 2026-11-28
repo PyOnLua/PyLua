@@ -1431,6 +1431,38 @@ struct Codegen {
     return dst;
   }
 
+  // 不可变常量默认值（2026-11-28 批次5A-A9）：在 def 处求值一次入 defaults，不走 thunk。
+  // v0.11 的"默认值每次调用时求值"对不可变常量无可观察差异（每次求值结果相同），而运行时对
+  // defaults 里的裸值本就直取（旧 .plc 兼容路径）。省掉：每个 def 一个 thunk 闭包、每次缺参
+  // 调用一次完整调用（缺 4 个字面量默认参的调用比全给实参慢 4 倍，CPython 两者无差）。
+  // 认：数值/str/bytes 字面量、None/True/False、数值字面量的一元 +/-/~、全由这些组成的元组。
+  // 不认：可变字面量（[]/{}/{}/set()——每调用须得新对象）、名字（可引用更早的形参/外层变量，
+  // 须读调用期绑定）、调用、f-string、属性——一律仍走 thunk
+  static bool is_const_default(const Node* n) {
+    switch (n->kind) {
+      case NK_Num: case NK_Str: case NK_Bytes:
+      case NK_None: case NK_True: case NK_False:
+        return true;
+      case NK_UnaryOp:
+        return n->op != KW_NOT && n->a && n->a->kind == NK_Num;
+      case NK_TupleE:
+        for (const Node* k : n->kids)
+          if (!k || k->star || !is_const_default(k)) return false;
+        return true;
+      default:
+        return false;
+    }
+  }
+  // 默认值入表：不可变常量就地求值到寄存器，其余编译为 thunk（gen_dflt_thunk）
+  int gen_dflt_value(FnState* fs, Node* body, const std::vector<Str*>& prefix) {
+    if (is_const_default(body)) {
+      int r = exp(fs, body);
+      if (err.msg.size()) return 0;
+      return r;
+    }
+    return gen_dflt_thunk(fs, body, prefix);
+  }
+
   // ============ 注解模型（PEP 649，typing 轮阶段 5） ============
   // 一条注解 = (名, 源码原文, thunk)：thunk 是无参嵌套函数（同默认值 thunk——捕获定义处的作用域），
   // 取 __annotations__ 时才调用求值。__ann_add__(ann, 名, 源码, thunk, '所属限定名') 把一条注解登记
@@ -1761,9 +1793,10 @@ struct Codegen {
         if (pa->star || pa->dstar) break;
         if (pa->op == 1) break;
         if (pa->b) {
-          // v0.11：默认值调用期求值 thunk（前缀 = 更早的位置形参，可被引用）
+          // v0.11：默认值调用期求值 thunk（前缀 = 更早的位置形参，可被引用）；不可变常量免
+          // thunk 就地求值（批次5A-A9，见 is_const_default）
           std::vector<Str*> prefix(param_names.begin(), param_names.begin() + i);
-          int r = gen_dflt_thunk(fs, pa->b, prefix);
+          int r = gen_dflt_value(fs, pa->b, prefix);
           if (err.msg.size()) return 0;
           fs->emit(mk_iABC(OP_LIST_APPEND, dl, r, 0));
         }
@@ -1797,8 +1830,8 @@ struct Codegen {
       fs->emit(mk_iABC(OP_LIST_APPEND, dl, mr, 0));
       for (Node* pa : kwonlys) {
         if (!pa->b) continue;
-        // v0.11：kwonly 默认值 thunk（前缀 = 全部位置形参——此时均已绑定）
-        int r = gen_dflt_thunk(fs, pa->b, param_names);
+        // v0.11：kwonly 默认值 thunk（前缀 = 全部位置形参——此时均已绑定）；不可变常量免 thunk
+        int r = gen_dflt_value(fs, pa->b, param_names);
         if (err.msg.size()) return 0;
         fs->emit(mk_iABC(OP_LIST_APPEND, dl, r, 0));
       }

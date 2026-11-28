@@ -1,0 +1,109 @@
+# 469 — 默认参语义（2026-11-28 批次5A-A9：不可变常量默认值免 thunk，在 def 处求值一次入 defaults）
+# A 段（可移植形态）期望值由 CPython 3.15.2 生成；B 段是本引擎的语言语义（v0.11 裁定：默认值可引用
+# 更早的形参、外层名字读调用期绑定、可变默认每调用得新对象——JS/Ruby 同型，CPython 不接受或行为不同），
+# 期望值取自本引擎。常量默认值无论在 def 处求值还是每次调用求值结果相同（不可变）——A 段即其回归锁。
+
+
+def f(a, b=1, c=-2, d=2.5, e=-1.5, s='x', n=None, t=True, q=False, by=b'ab', tp=(1, 'a', -3),
+      emp=(), big=123456789012345678901234567890):
+    return (a, b, c, d, e, s, n, t, q, by, tp, emp, big)
+
+
+print(f(0))
+print(f(0, 9))
+print(f(0, 9, 8, 7, 6, 'y', 'N', False, True, b'cd', (2,), (1, 2), 1))
+
+
+def kw(*, a=1, b='q', c=(), d=-3, e=None, f=2.5, g=(None, True)):
+    return (a, b, c, d, e, f, g)
+
+
+print(kw(), kw(a=5), kw(f=1.5, g=()))
+
+
+def u(x=-7, y=~5, z=+3, w=~(1 << 40)):
+    return (x, y, z, w)
+
+
+print(u())
+print(u(1, 2, 3, 4))
+
+
+def big2(x=123456789012345678901234567890, y=1e300, z=-0.0, v=0.1):
+    return (x, y, repr(z), repr(v))
+
+
+print(big2())
+
+
+class C:
+    def m(self, a=1, b='s'):
+        return (a, b)
+
+    @staticmethod
+    def sm(a=1, b=2):
+        return (a, b)
+
+
+print(C().m(), C().m(2), C().m(2, 't'), C.sm(), C.sm(5))
+lam = lambda a, b=3, c='z': (a, b, c)
+print(lam(1), lam(1, 2), lam(1, 2, 3))
+
+
+def t1(a=(1), b=((2)), c=(((3))), d=(1, (2, 3))):
+    return (a, b, c, d)
+
+
+print(t1(), t1(9, 8, 7, ()))
+print('A-end')
+# ---- B 段：本引擎语言语义 ----
+n = [0]
+
+
+def side():
+    n[0] += 1
+    return n[0]
+
+
+def g(a, b=a + 1, c=(a, a * 2)):  # 引用更早的形参：调用期求值
+    return (a, b, c)
+
+
+print(g(5), g(1), g(1, 50))
+y = 10
+
+
+def h(x=y):  # 外层变量：调用期读当前绑定
+    return x
+
+
+print(h())
+y = 20
+print(h())
+
+
+def m(a, b=[], c={}, d=set()):  # 可变默认：每调用新对象
+    b.append(a)
+    c[a] = 1
+    d.add(a)
+    return (list(b), dict(c), sorted(d))
+
+
+print(m(1), m(2))
+
+
+def s2(a=side()):  # 带副作用的默认：每次调用求值
+    return a
+
+
+print(s2(), s2(), n[0])
+
+
+def nested(a=1):
+    def inner(b=a):  # inner 的默认引用 outer 的形参 a（调用期）
+        return b
+    return inner
+
+
+print(nested(7)(), nested()(), nested(3)(99))
+print([f(i)[1:4] for i in range(3)], tuple(u(i)[0] for i in range(2)))
