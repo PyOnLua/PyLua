@@ -330,7 +330,10 @@ static bool cls_check_rec(VM& vm, Value x, Value cls, bool sub_mode, int depth) 
     PinGuard pg(vm, cls);
     Tuple* tp = (Tuple*)v_ptr(cls);
     for (uint32_t i = 0; i < tp->len; i++)
-      if (cls_check_rec(vm, x, tp->items[i], sub_mode, depth + 1)) return true;
+      // nokeep: 实参间接成根——x 源自 n_isinstance/n_issubclass 的实参槽（恒在 [0,top)），
+      // 元素项经被钉容器遍历标记；成员项钩子在更深层的 pyl_call 里自管
+      if (cls_check_rec(vm, x, tp->items[i], sub_mode, depth + 1))  // nokeep: x 在调用帧实参槽（[0,top) 恒根）、元素项经被钉容器遍历标记
+        return true;
     return false;
   }
   if (is_union_value(vm, cls)) {
@@ -341,7 +344,8 @@ static bool cls_check_rec(VM& vm, Value x, Value cls, bool sub_mode, int depth) 
       PinGuard pa(vm, av);
       Tuple* tp = (Tuple*)v_ptr(av);
       for (uint32_t i = 0; i < tp->len; i++)
-        if (cls_check_rec(vm, x, tp->items[i], sub_mode, depth + 1)) return true;
+        if (cls_check_rec(vm, x, tp->items[i], sub_mode, depth + 1))  // nokeep: x 在调用帧实参槽（[0,top) 恒根）、元素项经被钉容器遍历标记
+          return true;
     }
     return false;
   }
