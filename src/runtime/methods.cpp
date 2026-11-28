@@ -64,13 +64,6 @@ static uint32_t uc_dec(const char* p, const char* end, uint32_t* adv) {
   if ((b & 0xF8) == 0xF0 && end - p >= 4) { *adv = 4; return ((b & 0x07) << 18) | ((p[1] & 0x3F) << 12) | ((p[2] & 0x3F) << 6) | (p[3] & 0x3F); }
   *adv = 1; return 0xFFFD;
 }
-static uint32_t uc_enc(char* buf, uint32_t cp) {
-  if (cp < 0x80) { buf[0] = (char)cp; return 1; }
-  if (cp < 0x800) { buf[0] = (char)(0xC0 | (cp >> 6)); buf[1] = (char)(0x80 | (cp & 0x3F)); return 2; }
-  if (cp < 0x10000) { buf[0] = (char)(0xE0 | (cp >> 12)); buf[1] = (char)(0x80 | ((cp >> 6) & 0x3F)); buf[2] = (char)(0x80 | (cp & 0x3F)); return 3; }
-  buf[0] = (char)(0xF0 | (cp >> 18)); buf[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
-  buf[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); buf[3] = (char)(0x80 | (cp & 0x3F)); return 4;
-}
 // mode：0=upper 1=lower 2=title 专属回落 upper（title() 词首：title 映射优先，无则 upper）
 static void case_put(VM& vm, StrBuf& sb, uint32_t cp, int mode) {
   uint32_t fl;
@@ -85,14 +78,14 @@ static void case_put(VM& vm, StrBuf& sb, uint32_t cp, int mode) {
     if (fs) { sb.put(vm, fs, fl); return; }
     uint32_t t = pyl_uni_title1(cp);
     if (t != 0xFFFFFFFF) {
-      char b[4]; uint32_t n = uc_enc(b, t); sb.put(vm, b, n); return;
+      char b[4]; uint32_t n = pyl_utf8_enc(b, t); sb.put(vm, b, n); return;
     }
     const char* fu = pyl_uni_upper_full(cp, &fl);
     if (fu) { sb.put(vm, fu, fl); return; }
   }
   uint32_t m = mode == 1 ? pyl_uni_lower1(cp) : pyl_uni_upper1(cp);
   char b[4];
-  uint32_t n = uc_enc(b, m);
+  uint32_t n = pyl_utf8_enc(b, m);
   sb.put(vm, b, n);
 }
 // 向后是否还有 cased 字符（final sigma 判定：Unicode 语义=跳过 Case_Ignorable 后
@@ -114,7 +107,7 @@ static void case_put_lower_ctx(VM& vm, StrBuf& sb, uint32_t cp, const char* p,
                                uint32_t adv, const char* e, bool prev_cased) {
   if (cp == 0x3A3) {
     char b[4];
-    uint32_t n = uc_enc(b, (prev_cased && !has_cased_after(p + adv, e)) ? 0x3C2 : 0x3C3);
+    uint32_t n = pyl_utf8_enc(b, (prev_cased && !has_cased_after(p + adv, e)) ? 0x3C2 : 0x3C3);
     sb.put(vm, b, n);
     return;
   }
@@ -669,7 +662,7 @@ static Value m_str_title(VM& vm, uint32_t args_base, int nargs, Dict*) {
       prev_cased = true;
     } else {
       char b[4];
-      uint32_t n = uc_enc(b, cp);
+      uint32_t n = pyl_utf8_enc(b, cp);
       sb.put(vm, b, n);
       prev_cased = false;
     }
@@ -717,13 +710,13 @@ static Value m_str_swapcase(VM& vm, uint32_t args_base, int nargs, Dict*) {
       case_put_lower_ctx(vm, sb, cp, p, adv, e, prev_cased);   // Σ final 语境同
     else if (pyl_uni_case_istitle(cp)) {   // Lt（ǅ 等）：swap 语义保持原样
       char b[4];
-      uint32_t n = uc_enc(b, cp);
+      uint32_t n = pyl_utf8_enc(b, cp);
       sb.put(vm, b, n);
     } else if (pyl_uni_case_cased(cp)) {
       case_put(vm, sb, cp, 0);
     } else {
       char b[4];
-      uint32_t n = uc_enc(b, cp);
+      uint32_t n = pyl_utf8_enc(b, cp);
       sb.put(vm, b, n);
     }
     if (!(cp >= 0x300 && cp <= 0x36F)) prev_cased = pyl_uni_case_cased(cp);
@@ -1596,7 +1589,7 @@ static Value m_mv_hex(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   Bytes* flat = mv_to_bytes_flat(vm, m, false);
   // flat 持有期间只有 StrBuf 扩容（纯分配，失败 longjmp）——无收集点，无需 pin（R14 核实）
-  static const char* H = "0123456789abcdef";
+  const char* H = PYL_HEX_LC;
   StrBuf sb;
   sb.init();
   SbGuard sbg(vm, sb);
@@ -2448,7 +2441,7 @@ static Value m_bl_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 static Value m_bl_hex(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Value self = MSELF;
-  static const char* H = "0123456789abcdef";
+  const char* H = PYL_HEX_LC;
   StrBuf sb;
   sb.init();
   SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
@@ -2540,12 +2533,7 @@ static Value m_bytes_fromhex(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "fromhex() takes exactly one argument");
   Str* s = as_str(vm, ARG(0), "fromhex");
   ByteArray* b = pyl_new_bytearray(vm, nullptr, 0);
-  auto hexv = [](char c) -> int {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-  };
+  auto hexv = [](char c) -> int { return pyl_hexval(c); };
   uint32_t i = 0;
   int hi = -1;  // 半字节累积（空格分隔字节：CPython 允许 ASCII 空白作字节界）
   while (i < s->len) {

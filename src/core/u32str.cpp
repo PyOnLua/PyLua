@@ -21,21 +21,15 @@ U32Str* pyl_u32str_alloc(VM& vm, uint64_t n) {
 }
 
 // 收尾：定长 + hash。UTF-8 字节流由码点现场流出（不落缓冲）——与 pyl_u32str_to_str 的
-// 编码分支逐一对应（两处须同步改）
+// 哈希的 UTF-8 字节序列与 to_str 产出一致（编码实身 pyl_utf8_enc）
 void pyl_u32str_finalize(U32Str* u, uint32_t n) {
   u->len = n;
   uint64_t h = 1469598103934665603ull;
   auto put = [&](uint32_t b) { h ^= b; h *= 1099511628211ull; };
   for (uint32_t i = 0; i < n; i++) {
-    uint32_t cp = u->data[i];
-    if (cp < 0x80) put(cp);
-    else if (cp < 0x800) { put(0xC0 | (cp >> 6)); put(0x80 | (cp & 0x3F)); }
-    else if (cp < 0x10000) {
-      put(0xE0 | (cp >> 12)); put(0x80 | ((cp >> 6) & 0x3F)); put(0x80 | (cp & 0x3F));
-    } else {
-      put(0xF0 | (cp >> 18)); put(0x80 | ((cp >> 12) & 0x3F));
-      put(0x80 | ((cp >> 6) & 0x3F)); put(0x80 | (cp & 0x3F));
-    }
+    char b[4];
+    uint32_t nb = pyl_utf8_enc(b, u->data[i]);
+    for (uint32_t k = 0; k < nb; k++) put((uint32_t)(uint8_t)b[k]);
   }
   u->hash = (uint32_t)(h ^ (h >> 32));
 }
@@ -81,23 +75,8 @@ Str* pyl_u32str_to_str(VM& vm, U32Str* u) {
   s->len = bytes;
   s->hash = u->hash;
   uint32_t w = 0;
-  for (uint32_t i = 0; i < u->len; i++) {
-    uint32_t cp = u->data[i];
-    if (cp < 0x80) s->data[w++] = (char)cp;
-    else if (cp < 0x800) {
-      s->data[w++] = (char)(0xC0 | (cp >> 6));
-      s->data[w++] = (char)(0x80 | (cp & 0x3F));
-    } else if (cp < 0x10000) {
-      s->data[w++] = (char)(0xE0 | (cp >> 12));
-      s->data[w++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-      s->data[w++] = (char)(0x80 | (cp & 0x3F));
-    } else {
-      s->data[w++] = (char)(0xF0 | (cp >> 18));
-      s->data[w++] = (char)(0x80 | ((cp >> 12) & 0x3F));
-      s->data[w++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-      s->data[w++] = (char)(0x80 | (cp & 0x3F));
-    }
-  }
+  for (uint32_t i = 0; i < u->len; i++)
+    w += pyl_utf8_enc(s->data + w, u->data[i]);
   s->data[w] = 0;
   return s;
 }

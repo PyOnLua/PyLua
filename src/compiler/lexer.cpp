@@ -266,12 +266,8 @@ bool Lexer::lex_number(Token& t) {
     while (true) {
       int c = peekc();
       if (c == '_') { pos++; continue; }
-      int d;
-      if (c >= '0' && c <= '9') d = c - '0';
-      else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
-      else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
-      else break;
-      if (d >= base) break;
+      int d = pyl_hexval(c);
+      if (d < 0 || d >= base) break;
       digits.push_back((char)c);
       if (!over) {
         if (v > (UINT64_MAX - (uint64_t)d) / (uint64_t)base) over = true;  // 超 u64：仍收数字
@@ -340,12 +336,7 @@ bool Lexer::lex_number(Token& t) {
   return true;
 }
 
-static int hexval(int c) {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-  return -1;
-}
+static int hexval(int c) { return pyl_hexval(c); }
 
 // 转义解码，写入 buf（普通串 / f-string 字面段共用——2026-11-25 起字面段也走转义）。
 // byts：bytes 字面量语境（\x / 八进制直塞字节，\u / \U 原样保留）
@@ -412,19 +403,7 @@ bool Lexer::read_escape(std::string& buf, bool byts) {
         err = {line, "unicode escape out of range"}; return false;
       }
       char ub[4];
-      if (cp < 0x80) ub[0] = (char)cp, buf.append(ub, 1);
-      else if (cp < 0x800) {
-        ub[0] = (char)(0xC0 | (cp >> 6)); ub[1] = (char)(0x80 | (cp & 0x3F));
-        buf.append(ub, 2);
-      } else if (cp < 0x10000) {
-        ub[0] = (char)(0xE0 | (cp >> 12)); ub[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
-        ub[2] = (char)(0x80 | (cp & 0x3F));
-        buf.append(ub, 3);
-      } else {
-        ub[0] = (char)(0xF0 | (cp >> 18)); ub[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
-        ub[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); ub[3] = (char)(0x80 | (cp & 0x3F));
-        buf.append(ub, 4);
-      }
+      buf.append(ub, pyl_utf8_enc(ub, cp));
       break;
     }
     default:

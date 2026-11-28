@@ -800,15 +800,7 @@ static Value n_chr(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!v_as_int64(vm, ARG(0), &i) || i < 0 || i > 0x10FFFF)
     pyl_error(vm, EXC_VALUE, "chr() arg not in range(0x110000)");
   char buf[5];
-  uint32_t n = 0;
-  if (i < 0x80) buf[n++] = (char)i;
-  else if (i < 0x800) { buf[n++] = (char)(0xC0 | (i >> 6)); buf[n++] = (char)(0x80 | (i & 0x3F)); }
-  else if (i < 0x10000) {
-    buf[n++] = (char)(0xE0 | (i >> 12)); buf[n++] = (char)(0x80 | ((i >> 6) & 0x3F)); buf[n++] = (char)(0x80 | (i & 0x3F));
-  } else {
-    buf[n++] = (char)(0xF0 | (i >> 18)); buf[n++] = (char)(0x80 | ((i >> 12) & 0x3F));
-    buf[n++] = (char)(0x80 | ((i >> 6) & 0x3F)); buf[n++] = (char)(0x80 | (i & 0x3F));
-  }
+  uint32_t n = pyl_utf8_enc(buf, (uint32_t)i);
   return v_ptrv(pyl_str_new(vm, buf, n, false));
 }
 

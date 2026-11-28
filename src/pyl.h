@@ -1112,6 +1112,26 @@ Value pyl_call(VM& vm, Value f, Value* args, uint32_t nargs);      // 通用调�
 Value pyl_call_kw(VM& vm, Value f, Value* args, uint32_t nargs, Dict* kw);
 Value pyl_make_module_fn(VM& vm, Proto* p, Dict* env);  // 模块顶层闭包：proto 包 0 号 upvalue=env 的零参函数（eval/exec/REPL 同型）
 uint32_t pyl_utf8_get(const uint8_t* p, uint32_t avail, uint32_t* adv);  // 快解码码点（容错：截断/非法→adv=1+U+FFFD；codec.cpp）
+// 码点 → UTF-8（1-4 字节，返回字节数）。仅接受合法码点（≤0x10FFFF、非代理）——
+// 上限校验/错误处理归调用方；全仓编码副本（methods/codec/u32str/csv/lexer/strconv/runtime）唯一实身
+inline uint32_t pyl_utf8_enc(char* buf, uint32_t cp) {
+  if (cp < 0x80) { buf[0] = (char)cp; return 1; }
+  if (cp < 0x800) { buf[0] = (char)(0xC0 | (cp >> 6)); buf[1] = (char)(0x80 | (cp & 0x3F)); return 2; }
+  if (cp < 0x10000) { buf[0] = (char)(0xE0 | (cp >> 12)); buf[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                      buf[2] = (char)(0x80 | (cp & 0x3F)); return 3; }
+  buf[0] = (char)(0xF0 | (cp >> 18)); buf[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+  buf[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); buf[3] = (char)(0x80 | (cp & 0x3F));
+  return 4;
+}
+// 十六进制小工具（全仓 hexval×6 份/表×5 张的唯一实身；bigint/serialize/methods/base64/lexer/regex 共用）
+inline constexpr char PYL_HEX_LC[17] = "0123456789abcdef";   // 值→小写字符
+inline constexpr char PYL_HEX_UC[17] = "0123456789ABCDEF";   // 值→大写字符（base64.b16 输出恒大写）
+inline int pyl_hexval(int c) {  // 字符→值；非法返回 -1
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
 Value pyl_type_of(VM& vm, Value v);        // type(x) 单参逻辑（prim_type_call PK_TYPE 复用；2026-11-23 type 改类对象暴露）
 Value pyl_create_class_call(VM& vm, uint32_t args_base, int nargs, Dict* kw = nullptr);  // type(name, bases, dict, **kwds) 三参建类（__create_class__ 同体；可重入）
 // 调用元类 = 建类：meta 是被直接调用的元类（M('C', (), {})）——它的身份参与元类推导，新类的元类即它
