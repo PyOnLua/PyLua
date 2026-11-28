@@ -93,8 +93,9 @@ class Random:
     # ---- 以下为脚本层（CPython random.py 同算法）----
     def randbytes(self, n):
         "Generate n random bytes."
-        g = _random.getrandbits
-        return bytes([g(8) for _ in range(n)])
+        # A3（2026-11-28）：改调内核批量 randbytes——原先每字节一次 getrandbits(8)
+        # 跨界调用（n 字节 = n 次），现单次调用内核循环填充
+        return _random.randbytes(n)
 
     def choices(self, population, weights=None, cum_weights=None, k=1):
         """Return a k sized list of population elements chosen with replacement.
