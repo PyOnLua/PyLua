@@ -2092,21 +2092,9 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       pyl_call_kw(vm, fn, &cv, 1, kwds);
     }
   }
-  // 类对象钩子标志位（建类时算一次，操作类对象的热路径只做位测）：元类覆盖了 __call__ → 实例化
-  // 先调元类的 __call__(cls, *args, **kwds)。"覆盖" = 沿元类 MRO 找到的定义者不是 type，且值是脚本
-  // 函数——内建类型/内建函数赋给 __call__ 是静态方法（_TypedDictMeta.__call__ = dict），不覆盖
-  // type.__call__ 的 C 槽，实例化仍走默认 type.__call__（CPython 同）
-  if (t->meta && t->meta != vm.prim_types[PK_TYPE]) {
-    Type* tp = vm.prim_types[PK_TYPE];
-    for (uint32_t i = 0; i < t->meta->nmro; i++) {
-      Value v;
-      if (t->meta->mro[i]->dict && dict_get_str(vm, t->meta->mro[i]->dict, pyl_str_c(vm, "__call__"), &v)) {
-        if (t->meta->mro[i] != tp && v_is_ptr(v) && v_ptr(v)->tt == T_FUNCTION)
-          t->vm_flags |= TF_META_CALL;
-        break;  // 只看 MRO 上第一个定义者
-      }
-    }
-  }
+  // 元类 __call__ 分派标志已退役（H-4，2026-11-28）：TF_META_CALL 建类末尾才置位——
+  // __init_subclass__ 内的 cls() 看不到（跳过元类 __call__）；建类后 M.__call__ = fn 动态
+  // 增删也失步。precall T_TYPE 分支现改为现场沿元类 MRO 直查（带自定义元类的类极少）
   // 元类只覆盖 __init__：默认造类完成后补调 meta.__init__(cls, name, bases, ns, **kwds)
   //（CPython type.__call__ 同型：type.__new__ 建类+__init_subclass__ 之后才走 __init__）
   if (pending_initf != VAL_UNDEF) {

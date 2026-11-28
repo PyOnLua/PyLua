@@ -2034,22 +2034,39 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw, uint32_t
         co->stack[func_idx] = prim_type_call(vm, t, func_idx + 1, (int)nargs, kw);
         return PRE_NATIVE_DONE;
       }
-      // 元类覆盖了 __call__（建类时算好的 TF_META_CALL）：先调元类的 __call__(cls, *args,
-      // **kwds)。🔴分派须先于下方"元类=建类"早退——二级元类（class M(type, metaclass=MM) 的
-      // MM.__call__）在 M 上同时满足 type_is_meta 与 TF_META_CALL，早退在前则 MM.__call__
-      // 永远走不到（CPython：M(...) 分派 type(M).__call__）。栈上现有布局（被调者槽 = cls，
-      // 其后是构造实参）正是钩子要的实参形状——右移一格把 cls 挪到首实参位、被调者槽换成
-      // 钩子，再从 precall 开头重新分派（同 T_BOUND 分支插入 self 的写法；右移最高写到
-      // func_idx+nargs+1，在入口已扩的范围内）。默认实现 type.__call__ 经 super() 落到
-      // n_type_call，它以 cls 为被调者再调 pyl_call_kw：那时 skip_meta_call 为真，这一跳
-      // 不再分派（否则无限递归）
-      if ((t->vm_flags & TF_META_CALL) && !skip_meta_call) {
-        Value cf = type_find_attr(vm, t->meta, pyl_str_c(vm, "__call__"));
-        if (cf != VAL_UNDEF) {
-          memmove(vm.co->stack + func_idx + 2, vm.co->stack + func_idx + 1, nargs * sizeof(Value));
-          vm.co->stack[func_idx + 1] = v_ptrv(t);
-          vm.co->stack[func_idx] = cf;
-          return precall(vm, func_idx, nargs + 1, kw, hops + 1);
+      // 元类覆盖了 __call__：先调元类的 __call__。现场沿元类 MRO 找第一个定义者（H-4：弃
+      // 建类末尾置位的 TF_META_CALL——__init_subclass__ 内 cls() 看不到、建类后动态增删
+      // __call__ 失步）。🔴分派须先于下方"元类=建类"早退——二级元类（class M(type,
+      // metaclass=MM) 的 MM.__call__）在 M 上同时满足 type_is_meta，早退在前则 MM.__call__
+      // 永远走不到（CPython：M(...) 分派 type(M).__call__）。默认实现 type.__call__ 经
+      // super() 落到 n_type_call，它以 cls 为被调者再调 pyl_call_kw：那时 skip_meta_call
+      // 为真，这一跳不再分派（否则无限递归）。分派形状按 CPython lookup_maybe_method：
+      // 脚本函数 unbound——右移一格把 cls 挪到首实参位（右移最高写到 func_idx+nargs+1，
+      // 在入口已扩的范围内）；非函数可调用（dict / 内建函数——描述符语义不绑 self）原样
+      // 换被调者、不插 cls（实测 3.15：M.__call__ = dict; D() → {}）
+      Type* mt = t->meta ? t->meta : vm.prim_types[PK_TYPE];
+      if (mt != vm.prim_types[PK_TYPE] && !skip_meta_call) {
+        Value cf = VAL_UNDEF;
+        Type* definer = nullptr;
+        for (uint32_t i = 0; i < mt->nmro; i++) {
+          if (mt->mro[i]->dict && dict_get_str(vm, mt->mro[i]->dict, pyl_str_c(vm, "__call__"), &cf)) {
+            definer = mt->mro[i];
+            break;
+          }
+        }
+        if (cf != VAL_UNDEF && v_is_ptr(cf) && definer != vm.prim_types[PK_TYPE] &&
+            definer != vm.object_type) {
+          uint8_t cft = v_ptr(cf)->tt;
+          if (cft == T_FUNCTION) {
+            memmove(vm.co->stack + func_idx + 2, vm.co->stack + func_idx + 1, nargs * sizeof(Value));
+            vm.co->stack[func_idx + 1] = v_ptrv(t);
+            vm.co->stack[func_idx] = cf;
+            return precall(vm, func_idx, nargs + 1, kw, hops + 1);
+          }
+          if (cft == T_TYPE || cft == T_NATIVE || cft == T_BOUND || cft == T_INSTANCE) {
+            co->stack[func_idx] = cf;
+            return precall(vm, func_idx, nargs, kw, hops + 1);
+          }
         }
       }
       // 元类（class M(type)）：调用它 = 建类——实参 (name, bases, ns, **kwds) 交给建类入口，

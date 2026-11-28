@@ -268,8 +268,10 @@ enum PyTypeFlagsC : uint32_t {
   TFC_HEAPTYPE     = 1UL << 9,   // 动态建类
 };
 // 引擎内部位（不进 __flags__；与 CPython 位域分离，避免位值冲突）
-enum VMTypeFlags : uint32_t { TF_HAS_NEW = 1,     // MRO 里有 object 之外的 __new__：实例化先调 __new__（建类时算）
-                              TF_META_CALL = 2 };  // 元类覆盖了 __call__：实例化先调元类的 __call__（建类时算）
+enum VMTypeFlags : uint32_t { TF_HAS_NEW = 1 };  // MRO 里有 object 之外的 __new__：实例化先调 __new__（建类时算）
+// 元类 __call__ 分派不再用静态位（2026-11-28 H-4）：建类末尾才置位会漏 __init_subclass__
+// 内的 cls()，元类动态增删 __call__ 后失步——precall 现场沿元类 MRO 直查（带自定义元类的
+// 类极少、MRO 浅，无热点代价）
 // payload：内建载荷（内建类型子类的实例携带一个普通内建值；VAL_UNDEF=无）
 struct Instance { GCObject h; Type* type; Dict* attrs; uint32_t attrs_version; Value payload; };
 struct Module   { GCObject h; Str* name; Dict* globals; };
