@@ -213,6 +213,18 @@ static Value mm_isinf(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NA1();
   return (v_is_double(ARG(0)) && (v_dbl(ARG(0)) == HUGE_VAL || v_dbl(ARG(0)) == -HUGE_VAL)) ? VAL_TRUE : VAL_FALSE;
 }
+static Value mm_isfinite(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  // E4 顺修（2026-11-28）：random._seed_to_int 的 float 路径依赖本函数——此前缺失，
+  // random.seed(3.75) 一直 AttributeError。家族风格同 isnan/isinf（bool 判定不抛）
+  NA1();
+  Value a = ARG(0);
+  if (v_is_double(a)) {
+    double d = v_dbl(a);
+    return (d == d && d != HUGE_VAL && d != -HUGE_VAL) ? VAL_TRUE : VAL_FALSE;
+  }
+  int64_t x;
+  return (v_as_int64(vm, a, &x) || v_is_bigint(a)) ? VAL_TRUE : VAL_FALSE;
+}
 
 // ---------------- time ----------------
 static double now_sec() {
@@ -287,11 +299,23 @@ static Value rd_randint(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return pyl_int(vm, (int64_t)((uint64_t)lo + rng_next() % span));
 }
 static Value rd_seed(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  // v0.12：无参 seed() 用时间熵（CPython 语义）；0 视为重新默认播种
+  // v0.12：无参 seed() 用时间熵（CPython 语义）；0 视为重新默认播种。
+  // E4（2026-11-28 互操作规范审计轮）：非 int 实参原先静默改用状态块地址熵播种
+  //（序列不可预期且无提示）——改报 TypeError；str/float 播种由 random.pyl 前端
+  // 哈希成 int 后调本内核（CPython seed 收任意可哈希值，由上层处理同型）
   if (nargs >= 1) {
     int64_t s;
-    if (!v_as_int64(vm, ARG(0), &s)) s = (int64_t)(uintptr_t)&rng_state;
-    rng_state = (uint64_t)s ? (uint64_t)s : 0x9E3779B97F4A7C15ull;
+    if (v_as_int64(vm, ARG(0), &s)) {
+      rng_state = (uint64_t)s ? (uint64_t)s : 0x9E3779B97F4A7C15ull;
+    } else {
+      // u64 正域补充（str 多项式哈希可落 [2^63, 2^64)，超 i64 正域成 BigInt）
+      uint64_t u;
+      if (v_is_bigint(ARG(0)) && bi_as_u64((BigInt*)v_ptr(ARG(0)), &u))
+        rng_state = u ? u : 0x9E3779B97F4A7C15ull;
+      else
+        pyl_error(vm, EXC_TYPE,
+                  "seed expects int (str/float seeding is handled by the random front-end)");
+    }
   } else {
     rng_state = (uint64_t)(now_sec() * 1e6) ^ (uint64_t)(uintptr_t)&rng_state;
     if (!rng_state) rng_state = 0x9E3779B97F4A7C15ull;
@@ -2112,6 +2136,7 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, math, "fmod", mm_fmod);
   mod_fn(vm, math, "isnan", mm_isnan);
   mod_fn(vm, math, "isinf", mm_isinf);
+  mod_fn(vm, math, "isfinite", mm_isfinite);  // E4 顺修：random float 种子路径依赖
   mod_num(vm, math, "pi", 3.141592653589793);
   mod_num(vm, math, "e", 2.718281828459045);
   mod_num(vm, math, "inf", HUGE_VAL);
