@@ -18,20 +18,9 @@ namespace fs = std::filesystem;
 
 using namespace pyl;
 
+// 整文件读入唯一实身 = pyl_read_file（import.cpp；判空口径 2026-11-26 高危 37 同款）
 static char* read_file(const char* path, uint32_t* out_len) {
-  FILE* f = fopen(path, "rb");
-  if (!f) return nullptr;
-  fseek(f, 0, SEEK_END);
-  long sz = ftell(f);
-  fseek(f, 0, SEEK_SET);
-  if (sz < 0 || sz > 64 * 1024 * 1024) { fclose(f); return nullptr; }
-  char* buf = (char*)malloc((size_t)sz + 1);
-  if (!buf) { fclose(f); return nullptr; }
-  size_t rd = fread(buf, 1, (size_t)sz, f);
-  buf[rd] = 0;
-  fclose(f);
-  *out_len = (uint32_t)rd;
-  return buf;
+  return pyl_read_file(path, out_len);
 }
 
 // 行尾归一（去 \r）：tmpfile 为二进制模式，与文本期望比对前统一

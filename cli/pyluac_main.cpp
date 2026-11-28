@@ -23,33 +23,23 @@ int main(int argc, char** argv) {
     fprintf(stderr, "usage: pyluac [-d] [--plain] [--strip] [-o out.plc] file.pyl|file.py\n");
     return 2;
   }
-  FILE* f = fopen(file, "rb");
-  if (!f) {
+  // 整文件读入唯一实身 = pyl_read_file（判空口径 2026-11-26 高危 37 同款）；
+  // 预检 fopen 仅为保住 "cannot open" 与 "cannot read" 两条文案的分野
+  FILE* pf = fopen(file, "rb");
+  if (!pf) {
     fprintf(stderr, "pyluac: cannot open %s\n", file);
     return 2;
   }
-  fseek(f, 0, SEEK_END);
-  long sz = ftell(f);
-  fseek(f, 0, SEEK_SET);
-  // 与 pylua_main.cpp 的 read_file 同口径判空（2026-11-26，审核报告高危 37）：原先都不判——
-  // 管道上 ftell = -1，malloc(0) 之后 fread(buf, 1, (size_t)-1, f) 堆溢出
-  if (sz < 0 || sz > 64 * 1024 * 1024) {
-    fclose(f);
+  fclose(pf);
+  uint32_t rd = 0;
+  char* buf = pyl_read_file(file, &rd);
+  if (!buf) {
     fprintf(stderr, "pyluac: cannot read %s\n", file);
     return 2;
   }
-  char* buf = (char*)malloc((size_t)sz + 1);
-  if (!buf) {
-    fclose(f);
-    fprintf(stderr, "pyluac: out of memory\n");
-    return 2;
-  }
-  size_t rd = fread(buf, 1, (size_t)sz, f);
-  buf[rd] = 0;
-  fclose(f);
 
   VM* vm = vm_create();
-  Proto* p = pyl_compile(*vm, buf, (uint32_t)rd, file, "__main__");
+  Proto* p = pyl_compile(*vm, buf, rd, file, "__main__");
   if (!p) {
     vm_destroy(vm);
     return 1;
