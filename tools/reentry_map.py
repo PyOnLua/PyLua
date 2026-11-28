@@ -34,6 +34,9 @@ FILES = []
 for d in ("src/core", "src/runtime", "src/vm"):
     FILES += sorted((ROOT / d).glob("*.cpp")) + sorted((ROOT / d).glob("*.h"))
 FILES.append(ROOT / "src/pyl.h")
+# src 根目录的内部实现头（nat_args.h 等）：不扫的话其中的宏进不了宏表——ARG 类
+# 宏解析失败会把使用它的函数保守判重入（2026-11-28 重构轮 osp_join/arg_str 误报实证）
+FILES += sorted(p for p in (ROOT / "src").glob("*.h") if p.name != "pyl.h")
 NOSTR = "nostr:"   # R15 豁免注记：`// nostr: 理由`
 
 

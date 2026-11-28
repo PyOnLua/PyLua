@@ -72,6 +72,7 @@ void* pyl_dylib_open(const char* path, char* errbuf, int errcap) {
   }
   h = (void*)LoadLibraryW(w);
   free(w);
+  w = nullptr;  // R12：释放后置空
   if (!h && errbuf && errcap > 0) {
     DWORD e = GetLastError();
     const char* msg =
