@@ -1,0 +1,57 @@
+# 批次3a FORITER range 快路径冒烟——与 iter_builtin_next 逐形态对拍
+fails = 0
+def chk(name, got, want):
+    global fails
+    if got != want:
+        fails += 1
+        print("FAIL " + name + " got=" + repr(got) + " want=" + repr(want))
+
+chk("basic", [i for i in range(5)], [0, 1, 2, 3, 4])
+chk("start_stop", [i for i in range(2, 7)], [2, 3, 4, 5, 6])
+chk("step3", [i for i in range(1, 10, 3)], [1, 4, 7])
+chk("step_neg", [i for i in range(5, 0, -2)], [5, 3, 1])
+chk("empty", [i for i in range(0)], [])
+chk("empty2", [i for i in range(5, 2)], [])
+chk("empty_neg", [i for i in range(0, 5, -1)], [])
+chk("single", [i for i in range(3, 4)], [3])
+acc = 0
+for i in range(1000):          # 传统 for 形态（同快路径）
+    acc += i
+chk("sum", acc, 499500)
+# 大值/负步长边界（__int128 值域）
+chk("big_val", [i for i in range((1 << 62), (1 << 62) + 3)], [1 << 62, (1 << 62) + 1, (1 << 62) + 2])
+chk("neg_start", [i for i in range(-5, 1)], [-5, -4, -3, -2, -1, 0])
+# 迭代中 break（快路径耗尽前退出）
+out = []
+for i in range(100):
+    if i == 3:
+        break
+    out.append(i)
+chk("break", out, [0, 1, 2])
+# 循环变量循环后残留值（CPython 语义：末值-步进）
+last = -1
+for last in range(4):
+    pass
+chk("leak_last", last, 3)
+# 嵌套 range 循环
+m = []
+for i in range(3):
+    for j in range(2):
+        m.append((i, j))
+chk("nested", m, [(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1)])
+# enumerate/zip 混用（非 range 迭代器走原路径不回归）
+chk("mixed", [t for t in zip(range(3), "abc")], [(0, "a"), (1, "b"), (2, "c")])
+# 手工 iter(range) 也走同快路径（GETITER 包 Range）
+it = iter(range(2, 8, 2))
+chk("manual_iter", [next(it), next(it), next(it)], [2, 4, 6])
+# for-else（耗尽正常走 else）
+for i in range(3):
+    pass
+else:
+    chk("for_else", 1, 1)
+# int48 越界值（罕见分支：Int64 装箱走恒稳写）
+big_list = []
+for i in range((1 << 47) - 2, (1 << 47) + 1):
+    big_list.append(i - ((1 << 47) - 2))
+chk("int48_edge", big_list, [0, 1, 2])
+print("foriter_smoke: " + str(fails) + " failures")
