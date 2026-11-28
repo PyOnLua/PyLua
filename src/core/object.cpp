@@ -2643,21 +2643,24 @@ static bool type_slot_write(VM& vm, Value obj, Str* name, Value v) {
     // 同基类表重新赋值 = no-op（NamedTupleMeta 建类时把 _NamedTuple 标记基换成 tuple，再 reassign 到
     // 已经相同的 (tuple,) 上）。CPython 支持任意合法换基；本解释器 MRO 内联在 Type 分配块里、换基要
     // 重排存储，暂只放行"相同基类表"这一种，其余照旧报不支持。
-    std::vector<Type*> cur;
+    //（H-9：原实现建 std::vector<Type*> cur 后无条件 pyl_error——longjmp 越过析构即泄漏；
+    //改为无中间容器的逐位直查）
+    uint32_t nb;
     if (t->bases && t->nbases) {
-      for (uint32_t i = 0; i < t->nbases; i++) cur.push_back(t->bases[i]);
+      nb = t->nbases;
     } else {
-      uint32_t end = t->nmro;
-      if (t->nmro > 2 && t->mro[t->nmro - 1] == vm.object_type) end--;  // 尾部的 object 不算直接基类
-      for (uint32_t i = 1; i < end; i++) cur.push_back(t->mro[i]);
+      nb = t->nmro;
+      if (t->nmro > 2 && t->mro[t->nmro - 1] == vm.object_type) nb--;  // 尾部的 object 不算直接基类
+      nb -= 1;  // mro[0] 是自身
     }
-    if (nt->len == cur.size()) {
-      bool same = true;
-      for (uint32_t i = 0; i < nt->len; i++)
-        if (!(v_is_ptr(nt->items[i]) && v_ptr(nt->items[i])->tt == T_TYPE &&
-              (Type*)v_ptr(nt->items[i]) == cur[i])) { same = false; break; }
-      if (same) return true;
+    bool same = nt->len == nb;
+    for (uint32_t i = 0; same && i < nb; i++) {
+      Type* b = (t->bases && t->nbases) ? t->bases[i] : t->mro[1 + i];
+      if (!(v_is_ptr(nt->items[i]) && v_ptr(nt->items[i])->tt == T_TYPE &&
+            (Type*)v_ptr(nt->items[i]) == b))
+        same = false;
     }
+    if (same) return true;
     pyl_error(vm, EXC_TYPE, "assignment to %s.__bases__ is not supported", tname);
   }
   if (str_eq(name, pyl_str_c(vm, "__class__"))) {
