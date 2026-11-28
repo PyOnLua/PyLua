@@ -236,7 +236,7 @@ class stat_result:
         return 10
 os.stat_result = stat_result
 def _os_stat(p):
-    return os.stat_result(os.__os_stat(p))
+    return os.stat_result(os._os_stat(p))
 os.stat = _os_stat
 del _os_stat
 del stat_result

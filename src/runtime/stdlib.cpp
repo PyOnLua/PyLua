@@ -1008,7 +1008,7 @@ static Value os_chdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 
-// v0.12：__os_stat(path)——10 元组底座（mode/ino/dev/nlink/uid/gid/size/atime/mtime/
+// v0.12：_os_stat(path)——10 元组底座（E3：__os_stat 更名单下划线）（mode/ino/dev/nlink/uid/gid/size/atime/mtime/
 // ctime）；os.stat 形状层（stat_result 属性访问）在 prelude 包装。Windows 字段按
 // CRT _stat64 语义（ino 恒 0、uid/gid 恒 0——CPython Windows 同）
 static Value os_raw_stat(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -2351,7 +2351,7 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, os, "getpid", os_getpid);                     // v0.12 补全
   mod_fn(vm, os, "walk", os_walk);
   mod_fn(vm, os, "chdir", os_chdir);       // v0.12
-  mod_fn(vm, os, "__os_stat", os_raw_stat);  // v0.12：底座（os.stat 形状层在 prelude）
+  mod_fn(vm, os, "_os_stat", os_raw_stat);   // v0.12 底座（os.stat 形状层在 prelude）；E3（2026-11-28）：单下划线私有名——dunder 形态会泄漏进公共面被误当协议
   mod_fn(vm, os, "utime", os_utime);       // v0.12
   {  // v0.12：SEEK 常量（io 模块同款；f.seek whence 值）
     dict_set_str(vm, os->globals, pyl_str_c(vm, "SEEK_SET"), pyl_int(vm, 0));
