@@ -130,15 +130,8 @@ class Task(Future):
                 r = self._coro.throw(CancelledError())   # 就绪期取消：throw 开场
             else:
                 r = self._coro.send(v)
-        except CancelledError as e:   # 先于 Exception：CancelledError 属 BaseException 不被下支捕获
-            self.set_exception(e)    # 任务取消终结
-            self._cancelled = True   # C12：状态位随终结置位（Task 经 throw/cancel 路径不经 Future.cancel）
-            return
-        except Exception as e:        # 协程终结于异常 → Task 失败
-            self.set_exception(e)
-            return
-        except BaseException as e:   # C12：GeneratorExit 等非 Exception 终结不再穿出打断循环
-            self.set_exception(e)
+        except BaseException as e:   # 协程终结于异常 → _settle 分派（取消位/Task 失败）
+            self._settle(e)
             return
         self._post(r)
     def _post(self, r):
@@ -160,19 +153,20 @@ class Task(Future):
         if e is not None:
             try:
                 r = self._coro.throw(e)  # 注入 await 点（异常穿透；含被取消 fut 的 CancelledError）
-            except CancelledError as e2:
-                self.set_exception(e2)   # 取消注入未被协程捕获 → 任务取消终结
-                self._cancelled = True   # C12：状态位随终结置位
-                return
-            except Exception as e2:
-                self.set_exception(e2)
-                return
-            except BaseException as e2:  # C12：非 Exception 终结兜底
-                self.set_exception(e2)
+            except BaseException as e2:
+                self._settle(e2)
                 return
             self._post(r)               # 三态同 send：捕获后续跑 / 挂新 Future / return
             return
         self.__step(fut.result())
+
+    def _settle(self, e):
+        """协程终结于异常的统一收口（__step/__wakeup 共用）：一律 set_exception——
+        GeneratorExit 等非 Exception 终结也不穿出打断事件循环（C12）；CancelledError
+        额外置 _cancelled（C12：Task 经 throw/cancel 路径不经 Future.cancel，状态位随终结置位）。"""
+        self.set_exception(e)
+        if isinstance(e, CancelledError):
+            self._cancelled = True
 
 # ---------- base_events.py：事件循环（_ready FIFO + _scheduled 定时器堆语义）----------
 class _EventLoop:
@@ -432,29 +426,30 @@ def _aio_dispatch(ev):
 def sock_close(fd):
     __net_close(fd)
 
+def _aio_wait(tok, kind):
+    """aio 完成令牌登记 + 返回挂起 Future（connect/recv/send/accept 四路共用；
+    native 侧完成后经 _aio_complete 按 st/kind 落值或置 OSError）"""
+    fut = get_event_loop().create_future()
+    _AIO_REG[tok] = (fut, kind)
+    return fut
+
 async def open_connection(host, port):
     """TCP 连接（底层 ConnectEx/非阻塞 connect）；返回 sock（int fd）"""
     sfd = __net_socket()
     tok = __net_connect(sfd, host, port)
-    fut = get_event_loop().create_future()
-    _AIO_REG[tok] = (fut, 'connect')
-    await fut
+    await _aio_wait(tok, 'connect')
     return sfd
 
 async def sock_recv(fd, maxlen=65536):
     """接收一次（完成时返回 bytes；EOF 返回 b''）"""
     tok = __net_recv(fd, maxlen)
-    fut = get_event_loop().create_future()
-    _AIO_REG[tok] = (fut, 'recv')
-    return await fut
+    return await _aio_wait(tok, 'recv')
 
 async def sock_sendall(fd, data):
     """全部发出（IOCP WSASend 全量重叠 / POSIX 先同步试发+残余 watch）；
     data: str|bytes（str 按 UTF-8 字节原样发）"""
     tok = __net_send(fd, data)
-    fut = get_event_loop().create_future()
-    _AIO_REG[tok] = (fut, 'send')
-    return await fut
+    return await _aio_wait(tok, 'send')
 
 def start_server(port=0):
     """环回监听（安全默认：仅 127.0.0.1）；返回 (listener_fd, 实际端口)"""
@@ -466,9 +461,7 @@ def start_server(port=0):
 async def sock_accept(lfd):
     """接受一个连接；返回 conn fd"""
     tok = __net_accept(lfd)
-    fut = get_event_loop().create_future()
-    _AIO_REG[tok] = (fut, 'accept')
-    return await fut
+    return await _aio_wait(tok, 'accept')
 
 # ---- streams（v0.11）：fd 的文本/字节流封装（CPython StreamReader/Writer 形状子集）----
 class StreamReader:
