@@ -25,6 +25,9 @@ namespace {
 constexpr uint32_t RE_I = 2, RE_S = 4, RE_M = 8;
 constexpr uint64_t RE_STEP_LIMIT = 1'000'000;
 constexpr uint32_t RE_DEPTH_LIMIT = 8000;
+// 解析期嵌套深度帽（CPython re._parser MAXDEPTH 同位；3.12 取 200）：解析/发射/AST 析构
+// 的递归深度同源于嵌套层级——'('*3000 一类模式曾打爆 1MB C 栈（访问冲突，无异常）
+constexpr uint32_t RE_PARSE_MAXDEPTH = 200;
 
 using Bitmap = std::array<uint8_t, 32>;
 static void bm_add(Bitmap& b, uint8_t c) { b[c >> 3] |= (uint8_t)(1u << (c & 7)); }
@@ -115,6 +118,7 @@ struct RParser {
   const char* p;
   uint32_t n, pos = 0;
   uint32_t ngroups = 0;
+  uint32_t pdepth = 0;   // parse_atom 活递归深度（P0：嵌套护栏）
   uint32_t flags;        // 外部 flags 参数
   uint32_t cur_flags;    // 当前作用域生效 flags（全局内联并入；(?i:...) 压栈切换）
   bool ok = true;
@@ -252,7 +256,18 @@ struct RParser {
     return true;
   }
 
+  // 嵌套护栏（2026-11-28 全量审查 P0）：计活递归深度——顺序原子进出配对不累计，仅
+  // 嵌套组/前后顾/注释链累计；发射器 node() 与 RNode 析构的递归深度同受此帽约束
   bool parse_atom(RNode& out) {
+    if (++pdepth > RE_PARSE_MAXDEPTH) {
+      pdepth--;
+      return fail("sorry, too many nested parentheses");
+    }
+    bool r = parse_atom_impl(out);
+    pdepth--;
+    return r;
+  }
+  bool parse_atom_impl(RNode& out) {
     int c = peekc();
     if (c == '(') {
       pos++;
