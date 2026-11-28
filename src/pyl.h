@@ -107,7 +107,12 @@ enum Op : uint8_t {
   OP_ISNONE,  // R[A] = (R[B] is None)（空安全操作符支撑，v0.3.4）
   OP_TRYGETFIELD, OP_TRYGETTABLE,  // ??. 全吞取值：miss → None（v0.3.5）
   OP_TAILCALL,  // v0.12 尾调用（语言级 TCO）：return f(...) 帧复用不压 CallInfo
-  OP_EXTEND,    // 属性指令名字常量下标的高位（EXTENDED_ARG 同型：ext = ext<<8 | C；紧邻前置属性指令）
+  OP_EXTEND,
+  // 批次5C-C5（2026-11-29，尾加；.plc 版本随之 bump）：f-string 插值转换超指令——
+  // 免 GETGLOBAL str/repr + CALL 三连。TOSTR = str(x) 快路径（str 直通/int/double 直排，
+  // 其余 pyl_strvalue）；TOREPR = repr(x)（int/double 直排，其余 pyl_repr）
+  OP_TOSTR,
+  OP_TOREPR,    // 属性指令名字常量下标的高位（EXTENDED_ARG 同型：ext = ext<<8 | C；紧邻前置属性指令）
   OP_COUNT
 };
 
@@ -1345,8 +1350,8 @@ int    pyl_code_reg_bound(const Instruction* code, uint32_t n);
 // 版本：明文 12 / 加密 13（v8 起 .plc 追加 doc、qualname、first_line；v10 起注解改为 thunk 子 proto +
 // __annotate__ 惰性求值——typing 轮阶段 5；v12 起 Proto 尾段追加 nposonly——阶段 6 仅位置参数）。
 // 低于当前版本的缓存一律拒收（旧语义，视同陈旧重编译）
-#define PYL_PLC_VER_PLAIN 12
-#define PYL_PLC_VER_CRYPT 13
+#define PYL_PLC_VER_PLAIN 14  // 批次5C-C5 起尾加新指令族（TOSTR/TOREPR）：旧缓存双门拒绝自愈重编
+#define PYL_PLC_VER_CRYPT 15  // 同步 bump（与旧 PLAIN=13 拉开——防旧密档撞新明文版本号）
 bool pyl_serialize(VM& vm, Proto* p, const char* path, bool plain = false, bool strip = false);
 Proto* pyl_deserialize(VM& vm, const char* path);
 // v0.13：内存源变体（.plz 内 .plc 导入共用；data 归调用方，origin 仅诊断用）

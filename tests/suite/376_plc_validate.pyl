@@ -24,7 +24,7 @@ CLOSURE, CALL, RETURN = 21, 22, 24
 RAISE = 56
 
 
-VER_PLAIN, VER_CRYPT = 12, 13   # .plc 版本（typing 轮阶段 6 起：Proto 尾段多一字节 nposonly；更低的一律拒收）
+VER_PLAIN, VER_CRYPT = 14, 15   # .plc 版本（批次5C-C5 起 12/13→14/15：尾加 TOSTR/TOREPR 指令族；更低的一律拒收）
 
 
 def u32(v):
