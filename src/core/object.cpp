@@ -1389,7 +1389,7 @@ uint64_t pyl_hash(VM& vm, Value v) {
     }
     case T_INSTANCE: {
       Instance* in = (Instance*)o;
-      Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__hash__"));
+      Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_HASH));
       // 内建载荷（typing 轮阶段 4）：tuple 子类取载荷的哈希——与等值的裸元组同哈希（相等比较按载荷，
       // 等值必等哈希）；dict / list / set 子类不可哈希（CPython 同）。类里脚本定义的 __hash__ 优先
       if (in->payload != VAL_UNDEF && !(v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION)) {
@@ -1490,7 +1490,7 @@ bool pyl_ne(VM& vm, Value a, Value b) {
   for (int i = 0; i < 2; i++) {  // nokeep: 至多 2 轮（两侧操作数），只取布尔结果
     Value lhs = pair[i][0];
     if (v_is_ptr(lhs) && v_ptr(lhs)->tt == T_INSTANCE) {
-      Value f = type_find_attr(vm, ((Instance*)v_ptr(lhs))->type, pyl_str_c(vm, "__ne__"));
+      Value f = type_find_attr(vm, ((Instance*)v_ptr(lhs))->type, pyl_rstr(vm, RID_NE));
       if (f != VAL_UNDEF) {
         Value args[2] = {lhs, pair[i][1]};
         // a/b 跨这次调用后仍供对侧/回落比较使用：由调用方栈或保活表保活（本函数无释放点）
@@ -1509,7 +1509,7 @@ static inline Value payload_for_eq(VM& vm, Value v) {
   if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) {
     Instance* in = (Instance*)v_ptr(v);
     if (in->payload != VAL_UNDEF) {
-      Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__eq__"));
+      Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_EQ));
       if (!(v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION)) return in->payload;
     }
   }
@@ -1569,7 +1569,7 @@ bool pyl_eq(VM& vm, Value a, Value b) {
     auto try_eq = [&](Value lhs, Value rhs) -> bool {
       if (v_is_ptr(lhs) && v_ptr(lhs)->tt == T_INSTANCE) {
         Instance* in = (Instance*)v_ptr(lhs);
-        Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__eq__"));
+        Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_EQ));
         if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
           Value args[2] = {lhs, rhs};
           // 传不钉（2026-11-25）：双侧操作数只作为实参传出（入口压栈成根），调用后
@@ -1592,7 +1592,7 @@ bool pyl_eq(VM& vm, Value a, Value b) {
     auto try_eq_one = [&](Value lhs, Value rhs) -> bool {
       if (v_is_ptr(lhs) && v_ptr(lhs)->tt == T_INSTANCE) {
         Instance* in = (Instance*)v_ptr(lhs);
-        Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__eq__"));
+        Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_EQ));
         if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
           Value args[2] = {lhs, rhs};
           Value r = pyl_call(vm, f, args, 2);  // 传不钉：同 try_eq
@@ -1709,7 +1709,7 @@ bool pyl_eq(VM& vm, Value a, Value b) {
       PinGuard pa(vm, a), pb(vm, b);  // try_eq_inst(a,b) 返回假时仍需给 try_eq_inst(b,a) 使用
       auto try_eq_inst = [&](Value lhs, Value rhs) -> bool {
         Instance* in = (Instance*)v_ptr(lhs);
-        Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__eq__"));
+        Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_EQ));
         if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
           Value args[2] = {lhs, rhs};
           Value r = pyl_call(vm, f, args, 2);
@@ -1775,8 +1775,8 @@ static inline Value payload_for_order(VM& vm, Value v, bool sets) {
     uint8_t pk = in->type->payload_kind;
     bool want = sets ? pk == PK_SET : (pk == PK_LIST || pk == PK_TUPLE);
     if (want && in->payload != VAL_UNDEF) {
-      for (const char* dn : {"__lt__", "__le__", "__gt__", "__ge__"}) {
-        Value f = type_find_attr(vm, in->type, pyl_str_c(vm, dn));
+      for (Rid rid : {RID_LT, RID_LE, RID_GT, RID_GE}) {  // 驻留缓存直取（批次5B-B1）
+        Value f = type_find_attr(vm, in->type, pyl_rstr(vm, rid));
         if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) return v;
       }
       return in->payload;
@@ -1811,10 +1811,10 @@ static int instance_cmp_chain(VM& vm, Value a, Value b, uint8_t cmpop, bool* han
              (v_is_ptr(b) && v_ptr(b)->tt == T_INSTANCE);
   if (!*handled) return 0;
   PinGuard pa(vm, a), pb(vm, b);
-  auto try_dunder = [&](Value self, Value other, const char* name, Value* rv) -> bool {
+  auto try_dunder = [&](Value self, Value other, Rid rid, Value* rv) -> bool {
     if (!(v_is_ptr(self) && v_ptr(self)->tt == T_INSTANCE)) return false;  // 反射侧可能是裸值
     Instance* i2 = (Instance*)v_ptr(self);
-    Value f = type_find_attr(vm, i2->type, pyl_str_c(vm, name));
+    Value f = type_find_attr(vm, i2->type, pyl_rstr(vm, rid));  // 驻留缓存（批次5B-B1）
     if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
       Value args[2] = {self, other};
       *rv = pyl_call(vm, f, args, 2);
@@ -1823,18 +1823,18 @@ static int instance_cmp_chain(VM& vm, Value a, Value b, uint8_t cmpop, bool* han
     return false;
   };
   Value r, e;
-  if (try_dunder(a, b, "__lt__", &r) && v_truthy_raw(r)) return -1;
-  if (try_dunder(a, b, "__gt__", &r) && v_truthy_raw(r)) return 1;
-  if (try_dunder(b, a, "__lt__", &r) && v_truthy_raw(r)) return 1;   // 反射：a>b ⇔ b<a
-  if (try_dunder(b, a, "__gt__", &r) && v_truthy_raw(r)) return -1;  // 反射：a<b ⇔ b>a
-  if (try_dunder(a, b, "__le__", &r)) {
+  if (try_dunder(a, b, RID_LT, &r) && v_truthy_raw(r)) return -1;
+  if (try_dunder(a, b, RID_GT, &r) && v_truthy_raw(r)) return 1;
+  if (try_dunder(b, a, RID_LT, &r) && v_truthy_raw(r)) return 1;   // 反射：a>b ⇔ b<a
+  if (try_dunder(b, a, RID_GT, &r) && v_truthy_raw(r)) return -1;  // 反射：a<b ⇔ b>a
+  if (try_dunder(a, b, RID_LE, &r)) {
     if (!v_truthy_raw(r)) return 1;  // a<=b 假 ⇒ a>b
-    bool he = try_dunder(a, b, "__eq__", &e);
+    bool he = try_dunder(a, b, RID_EQ, &e);
     return (he && v_truthy_raw(e)) ? 0 : -1;
   }
-  if (try_dunder(a, b, "__ge__", &r)) {
+  if (try_dunder(a, b, RID_GE, &r)) {
     if (!v_truthy_raw(r)) return -1;  // a>=b 假 ⇒ a<b
-    bool he = try_dunder(a, b, "__eq__", &e);
+    bool he = try_dunder(a, b, RID_EQ, &e);
     return (he && v_truthy_raw(e)) ? 0 : 1;
   }
   static const char* CMP_OPS[] = {"<", "<=", ">", ">="};
@@ -2270,7 +2270,7 @@ static Value super_getattr(VM& vm, Super* sp, Str* name) {
   // 不把 __init__ 放进 object 字典——类调用路径按 type_find_attr 取 __init__，那样每个无
   // __init__ 的类实例化都会多一次空调用。（__new__ 不同：object 字典里有原生实现，实例化路径
   // 按 TF_HAS_NEW 位测决定走不走，不受影响）
-  if (str_eq(name, pyl_str_c(vm, "__init__"))) {
+  if (str_eq(name, pyl_rstr(vm, RID_INIT))) {
     Value f;
     if (dict_get_str(vm, vm.builtins, pyl_str_c(vm, "__object_init__"), &f)) {
       Bound* b = (Bound*)gc_alloc(vm, T_BOUND, sizeof(Bound));
@@ -2323,8 +2323,8 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
     }
     if (o->tt == T_INSTANCE) {
       Instance* in = (Instance*)o;
-      if (dunder_name(name, 9) && str_eq(name, pyl_str_c(vm, "__class__"))) { *out = v_ptrv(in->type); return true; }
-      if (dunder_name(name, 8) && str_eq(name, pyl_str_c(vm, "__dict__"))) {  // 实例属性字典（同 pyl_getattr）
+      if (dunder_name(name, 9) && str_eq(name, pyl_rstr(vm, RID_CLASS))) { *out = v_ptrv(in->type); return true; }
+      if (dunder_name(name, 8) && str_eq(name, pyl_rstr(vm, RID_DICT))) {  // 实例属性字典（同 pyl_getattr）
         if (!in->attrs) {
           in->attrs = pyl_new_dict(vm);
           gc_barrier(vm, o, v_ptrv(in->attrs));
@@ -2360,7 +2360,7 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
         Value av;
         if (dict_get_str(vm, in->attrs, name, &av)) { *out = av; return true; }
       }
-      Value ga = type_find_attr(vm, in->type, pyl_str_c(vm, "__getattr__"));
+      Value ga = type_find_attr(vm, in->type, pyl_rstr(vm, RID_GETATTR));
       if (ga != VAL_UNDEF) {
         Value gargs[2] = {obj, v_ptrv(name)};  // 未绑定函数：显式传 self
         return try_call_swallows(vm, ga, gargs, 2, 1, ATTR, out);
@@ -2381,7 +2381,7 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
       if (fn->p->name && str_eq(name, pyl_str_c(vm, "__name__"))) { *out = v_ptrv(fn->p->name); return true; }
       if (str_eq(name, pyl_str_c(vm, "__annotations__")) || str_eq(name, pyl_str_c(vm, "__annotate__")) ||
           str_eq(name, pyl_str_c(vm, "__type_params__")) ||
-          str_eq(name, pyl_str_c(vm, "__dict__")) ||
+          str_eq(name, pyl_rstr(vm, RID_DICT)) ||
           str_eq(name, pyl_str_c(vm, "__doc__")) || str_eq(name, pyl_str_c(vm, "__qualname__"))) {
         *out = pyl_getattr(vm, obj, name);
         return true;
@@ -2437,7 +2437,7 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
     }
     if (o->tt == T_MODULE) {
       Module* m = (Module*)o;
-      if (dunder_name(name, 8) && str_eq(name, pyl_str_c(vm, "__dict__"))) {  // 模块命名空间（CPython 同）
+      if (dunder_name(name, 8) && str_eq(name, pyl_rstr(vm, RID_DICT))) {  // 模块命名空间（CPython 同）
         *out = v_ptrv(m->globals);
         return true;
       }
@@ -2449,7 +2449,7 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
       if (m->globals && dict_get_str(vm, m->globals, name, &mv)) { *out = mv; return true; }
       // PEP 562 模块级 __getattr__（M-1）：未命中时以 (name,) 调用；AttributeError 吞成 false
       Value mg;
-      if (m->globals && dict_get_str(vm, m->globals, pyl_str_c(vm, "__getattr__"), &mg)) {
+      if (m->globals && dict_get_str(vm, m->globals, pyl_rstr(vm, RID_GETATTR), &mg)) {
         Value gargs[1] = {v_ptrv(name)};
         return try_call_swallows(vm, mg, gargs, 1, 1, ATTR, out);
       }
@@ -2580,7 +2580,7 @@ bool pyl_trygetitem(VM& vm, Value obj, Value key, Value* out) {
     }
     case T_INSTANCE: {
       Instance* in = (Instance*)o;
-      Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__getitem__"));
+      Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_GETITEM));
       if (f == VAL_UNDEF) return false;
       static const ExcKind IDX[] = {EXC_KEY, EXC_INDEX};
       Value gargs[2] = {obj, key};
@@ -2707,7 +2707,7 @@ static bool type_getset_attr(VM& vm, Type* t, Str* name, Value* out) {
     *out = tv;
     return true;
   }
-  if (str_eq(name, pyl_str_c(vm, "__class__"))) {  // 类的类型 = 它的元类
+  if (str_eq(name, pyl_rstr(vm, RID_CLASS))) {  // 类的类型 = 它的元类
     *out = v_ptrv(t->meta ? t->meta : vm.prim_types[PK_TYPE]);
     return true;
   }
@@ -2715,7 +2715,7 @@ static bool type_getset_attr(VM& vm, Type* t, Str* name, Value* out) {
     *out = pyl_int(vm, (int64_t)t->tp_flags);
     return true;
   }
-  if (str_eq(name, pyl_str_c(vm, "__dict__"))) {
+  if (str_eq(name, pyl_rstr(vm, RID_DICT))) {
     // 类 __dict__ 是只读视图（CPython mappingproxy）：C.__dict__['x'] 可读、C.__dict__['x'] = 1
     // 报 TypeError；活视图（随后给类加属性，视图里看得见）。每次访问返回新视图对象
     //（CPython: C.__dict__ is C.__dict__ 为 False）。字典惰性建：没有就先建空表
@@ -2759,7 +2759,7 @@ static bool type_slot_write(VM& vm, Value obj, Str* name, Value v) {
   if (!dunder_name(name, 7)) return false;
   Type* t = (Type*)v_ptr(obj);
   const char* tname = t->name ? t->name->data : "?";
-  if (str_eq(name, pyl_str_c(vm, "__dict__")) || str_eq(name, pyl_str_c(vm, "__mro__")))
+  if (str_eq(name, pyl_rstr(vm, RID_DICT)) || str_eq(name, pyl_str_c(vm, "__mro__")))
     pyl_error(vm, EXC_ATTRIBUTE, "attribute '%s' of 'type' objects is not writable", name->data);
   if (str_eq(name, pyl_str_c(vm, "__base__"))) pyl_error(vm, EXC_ATTRIBUTE, "readonly attribute");
   if (str_eq(name, pyl_str_c(vm, "__bases__"))) {
@@ -2791,7 +2791,7 @@ static bool type_slot_write(VM& vm, Value obj, Str* name, Value v) {
     if (same) return true;
     pyl_error(vm, EXC_TYPE, "assignment to %s.__bases__ is not supported", tname);
   }
-  if (str_eq(name, pyl_str_c(vm, "__class__"))) {
+  if (str_eq(name, pyl_rstr(vm, RID_CLASS))) {
     if (!(v_is_ptr(v) && v_ptr(v)->tt == T_TYPE))
       pyl_error(vm, EXC_TYPE, "__class__ must be set to a class, not '%s' object", pyl_type_name(vm, v));
     pyl_error(vm, EXC_TYPE, "__class__ assignment to a class object is not supported");
@@ -2812,10 +2812,10 @@ void type_delattr_default(VM& vm, Value obj, Str* name) {
     pyl_error(vm, EXC_TYPE, "cannot set '%s' attribute of immutable type '%s'",
               name->data, t->name ? t->name->data : "?");
   if (dunder_name(name, 7)) {
-    if (str_eq(name, pyl_str_c(vm, "__dict__")) || str_eq(name, pyl_str_c(vm, "__mro__")))
+    if (str_eq(name, pyl_rstr(vm, RID_DICT)) || str_eq(name, pyl_str_c(vm, "__mro__")))
       pyl_error(vm, EXC_ATTRIBUTE, "attribute '%s' of 'type' objects is not writable", name->data);
     if (str_eq(name, pyl_str_c(vm, "__base__"))) pyl_error(vm, EXC_ATTRIBUTE, "readonly attribute");
-    if (str_eq(name, pyl_str_c(vm, "__class__"))) pyl_error(vm, EXC_TYPE, "can't delete __class__ attribute");
+    if (str_eq(name, pyl_rstr(vm, RID_CLASS))) pyl_error(vm, EXC_TYPE, "can't delete __class__ attribute");
     if (str_eq(name, pyl_str_c(vm, "__annotations__"))) {  // PEP 649：删缓存，同时摘掉 __annotate__
       //（此后得空字典）。还没缓存过 → 没东西可删（CPython 同：AttributeError: __annotations__）
       if (!(t->dict && dict_del_str(vm, t->dict, name)))
@@ -2958,10 +2958,10 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       Instance* in = (Instance*)o;
       // __class__：类型上的 getset 描述符（CPython 里优先于实例字典）——实例的类型。dunder 粗筛
       // 后才做名字比较（热路径：普通属性名只多几字节判断）
-      if (dunder_name(name, 9) && str_eq(name, pyl_str_c(vm, "__class__"))) return v_ptrv(in->type);
+      if (dunder_name(name, 9) && str_eq(name, pyl_rstr(vm, RID_CLASS))) return v_ptrv(in->type);
       // __dict__：实例属性字典（CPython 同：恒直返 attrs 字典，不经 __getattr__——typing 的
       // _BaseGenericAlias.__getattr__ 用 `'__origin__' in self.__dict__`，落到 __getattr__ 即无限递归）
-      if (dunder_name(name, 8) && str_eq(name, pyl_str_c(vm, "__dict__"))) {
+      if (dunder_name(name, 8) && str_eq(name, pyl_rstr(vm, RID_DICT))) {
         if (!in->attrs) {
           in->attrs = pyl_new_dict(vm);
           gc_barrier(vm, o, v_ptrv(in->attrs));  // 首建边屏障（同函数 attrs 的 B2）
@@ -2994,7 +2994,7 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
         Value out;
         if (dict_get_str(vm, in->attrs, name, &out)) return out;
       }
-      Value ga = type_find_attr(vm, in->type, pyl_str_c(vm, "__getattr__"));
+      Value ga = type_find_attr(vm, in->type, pyl_rstr(vm, RID_GETATTR));
       if (ga != VAL_UNDEF) {
         Value gargs[2] = {obj, v_ptrv(name)};  // 未绑定函数：显式传 self
         return pyl_call(vm, ga, gargs, 2);
@@ -3052,7 +3052,7 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       if (f->attrs && dict_get_str(vm, f->attrs, name, &fav)) return fav;
       if (dunder_name(name, 7)) {  // 余下的合成属性也都是 dunder 名（__globals__/__module__ 同为数据描述符：
                                    // 第 0 号上值恒为模块全局字典，__module__ 取其 __name__）
-      if (str_eq(name, pyl_str_c(vm, "__dict__"))) {
+      if (str_eq(name, pyl_rstr(vm, RID_DICT))) {
         if (!f->attrs) {
           f->attrs = pyl_new_dict(vm);
           gc_barrier(vm, o, v_ptrv(f->attrs));  // 首建边屏障（同实例 attrs 的 B2）
@@ -3117,7 +3117,7 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
         // 元类覆盖了 __getattr__：默认查找未命中（AttributeError）时才调它——同实例的 __getattr__。
         // 默认查找用 pyl_pcall_native 包住：只吞 AttributeError，其它异常原样上抛。只在元类不是
         // type 且覆盖了 __getattr__ 时才走这条路径（普通类的属性读不受影响）
-        Value hf = type_find_attr(vm, mt, pyl_str_c(vm, "__getattr__"));
+        Value hf = type_find_attr(vm, mt, pyl_rstr(vm, RID_GETATTR));
         if (v_is_ptr(hf) && v_ptr(hf)->tt == T_FUNCTION) {
           int rc;
           Value dv = type_getattr_default_protected(vm, obj, name, &rc);
@@ -3131,7 +3131,7 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
     }
     if (o->tt == T_MODULE) {
       Module* m = (Module*)o;
-      if (dunder_name(name, 8) && str_eq(name, pyl_str_c(vm, "__dict__")))  // 模块命名空间（CPython 同）
+      if (dunder_name(name, 8) && str_eq(name, pyl_rstr(vm, RID_DICT)))  // 模块命名空间（CPython 同）
         return v_ptrv(m->globals);
       if (dunder_name(name, 7) && str_eq(name, pyl_str_c(vm, "__annotations__")))  // PEP 649：惰性
         return module_annotations(vm, m);
@@ -3139,7 +3139,7 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       if (m->globals && dict_get_str(vm, m->globals, name, &out)) return out;
       // PEP 562 模块级 __getattr__（M-1）：未命中时以 (name,) 调用（CPython module_getattro 同型）
       Value mg;
-      if (m->globals && dict_get_str(vm, m->globals, pyl_str_c(vm, "__getattr__"), &mg)) {
+      if (m->globals && dict_get_str(vm, m->globals, pyl_rstr(vm, RID_GETATTR), &mg)) {
         Value gargs[1] = {v_ptrv(name)};
         return pyl_call(vm, mg, gargs, 1);
       }
@@ -3970,7 +3970,7 @@ Value pyl_getitem(VM& vm, Value obj, Value key) {
       }
       case T_INSTANCE: {
         Instance* in = (Instance*)o;
-        Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__getitem__"));
+        Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_GETITEM));
         if (f == VAL_UNDEF)
           pyl_error(vm, EXC_TYPE, "'%s' object is not subscriptable", pyl_type_name(vm, obj));
         Value args[2] = {obj, key};
@@ -3982,7 +3982,7 @@ Value pyl_getitem(VM& vm, Value obj, Value key) {
         {
           Type* mt = ((Type*)o)->meta ? ((Type*)o)->meta : vm.prim_types[PK_TYPE];
           if (mt != vm.prim_types[PK_TYPE]) {
-            Value mf = type_find_attr(vm, mt, pyl_str_c(vm, "__getitem__"));
+            Value mf = type_find_attr(vm, mt, pyl_rstr(vm, RID_GETITEM));
             if (v_is_ptr(mf) && v_ptr(mf)->tt == T_FUNCTION) {
               Value margs[2] = {obj, key};
               return pyl_call(vm, mf, margs, 2);
@@ -4271,7 +4271,7 @@ void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
     }
     if (o->tt == T_INSTANCE) {
       Instance* in = (Instance*)o;
-      Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__setitem__"));
+      Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_SETITEM));
       if (f == VAL_UNDEF)
         pyl_error(vm, EXC_TYPE, "'%s' object does not support item assignment", pyl_type_name(vm, obj));
       Value args[3] = {obj, key, v};
@@ -4353,7 +4353,7 @@ void pyl_delitem(VM& vm, Value obj, Value key) {
     }
     if (o->tt == T_INSTANCE) {
       Instance* in = (Instance*)o;
-      Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__delitem__"));
+      Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_DELITEM));
       if (f != VAL_UNDEF) {
         Value args[2] = {obj, key};
         pyl_call(vm, f, args, 2);
@@ -4387,12 +4387,12 @@ bool pyl_truthy(VM& vm, Value v) {
     case T_DECIMAL: return dec_truthy((Decimal*)o);  // v0.15：仅零值 False（NaN/Inf 真）
     case T_INSTANCE: {
       Instance* in = (Instance*)o;
-      Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__bool__"));
+      Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_BOOL));
       if (f != VAL_UNDEF) {
         // 传不钉（2026-11-25）：v 只作为实参传出，调用后不再解引用——无需 pin
         return v_truthy_raw(pyl_call(vm, f, &v, 1));
       }
-      f = type_find_attr(vm, in->type, pyl_str_c(vm, "__len__"));
+      f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_LEN));
       if (f != VAL_UNDEF) {
         Value r = pyl_call(vm, f, &v, 1);  // 传不钉：同上
         int64_t n;
@@ -4431,7 +4431,7 @@ uint64_t pyl_len(VM& vm, Value v) {
         // len(类) 走 type(类).__len__ 同型（EnumMeta.__len__ 计成员数）
         Type* t = (Type*)o;
         if (t->meta && t->meta != t) {
-          Value f = type_find_attr(vm, t->meta, pyl_str_c(vm, "__len__"));
+          Value f = type_find_attr(vm, t->meta, pyl_rstr(vm, RID_LEN));
           if (f != VAL_UNDEF) {
             Value args[1] = {v};  // 传不钉：v 只作实参传出
             Value r = pyl_call(vm, f, args, 1);
@@ -4443,7 +4443,7 @@ uint64_t pyl_len(VM& vm, Value v) {
       }
       case T_INSTANCE: {
         Instance* in = (Instance*)o;
-        Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__len__"));
+        Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_LEN));
         if (f != VAL_UNDEF) {
           // 传不钉（2026-11-25）：v 只作为实参传出；下方 v_as_int64 不重入，函数尾的
           // pyl_type_name(vm, v) 解引用之前没有 GC 点——无需 pin
@@ -4592,7 +4592,7 @@ bool pyl_contains(VM& vm, Value item, Value container) {
         // CPython (cls, member) 同型；NotImplemented/无钩子回落迭代（经元类 __iter__）
         Type* t = (Type*)o;
         if (t->meta && t->meta != t) {
-          Value f = type_find_attr(vm, t->meta, pyl_str_c(vm, "__contains__"));
+          Value f = type_find_attr(vm, t->meta, pyl_rstr(vm, RID_CONTAINS));
           if (f != VAL_UNDEF) {
             Value args[2] = {container, item};  // 传不钉：双侧只作实参传出
             Value r = pyl_call(vm, f, args, 2);
@@ -4603,7 +4603,7 @@ bool pyl_contains(VM& vm, Value item, Value container) {
       }
       case T_INSTANCE: {
         Instance* in = (Instance*)o;
-        Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__contains__"));
+        Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_CONTAINS));
         if (f != VAL_UNDEF) {
           Value args[2] = {container, item};
           // 传不钉（2026-11-25）：双侧操作数只作为实参传出，调用后不再解引用——无需 pin
@@ -4687,7 +4687,7 @@ Value pyl_getiter(VM& vm, Value v) {
       }
       case T_INSTANCE: {
         Instance* in = (Instance*)o;
-        Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__iter__"));
+        Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_ITER));
         if (f != VAL_UNDEF) {
           // 传不钉（2026-11-25）：v 只作为实参传出，调用后只看返回值 r——无需 pin
           //（v 仅存调用方 C 局部的宿主直调面同样成立；容器支线零开销）
@@ -4697,7 +4697,7 @@ Value pyl_getiter(VM& vm, Value v) {
           pyl_error(vm, EXC_TYPE, "__iter__ returned non-iterator of type '%s'", pyl_type_name(vm, r));
         }
         // 无 __iter__ 但有 __next__：自身即迭代器（宽松处理）
-        Value n = type_find_attr(vm, in->type, pyl_str_c(vm, "__next__"));
+        Value n = type_find_attr(vm, in->type, pyl_rstr(vm, RID_NEXT));
         if (n != VAL_UNDEF) return v;
         break;
       }
@@ -4706,7 +4706,7 @@ Value pyl_getiter(VM& vm, Value v) {
         // 是给实例用的，不参此路径）。t->meta 与 t 同体（type 自身）时无元类可查
         Type* t = (Type*)o;
         if (t->meta && t->meta != t) {
-          Value f = type_find_attr(vm, t->meta, pyl_str_c(vm, "__iter__"));
+          Value f = type_find_attr(vm, t->meta, pyl_rstr(vm, RID_ITER));
           if (f != VAL_UNDEF) {
             Value args[1] = {v};
             Value r = pyl_call(vm, f, args, 1);  // 传不钉：v 只作实参传出
@@ -4869,7 +4869,7 @@ bool pyl_iternext(VM& vm, Value iter, Value* out) {
   }
   if (o->tt == T_INSTANCE) {
     Instance* in = (Instance*)o;
-    Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__next__"));
+    Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_NEXT));
     if (f == VAL_UNDEF) pyl_error(vm, EXC_TYPE, "'%s' object is not an iterator", pyl_type_name(vm, iter));
     // 传不钉（2026-11-25）：iter 只作为实参传给 pyl_pcall（入口先压栈成根），之后不再
     // 解引用——iter 仅存调用方 C 局部同样成立；返回值经出参交调用方、异常在 vm.err（根）

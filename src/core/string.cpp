@@ -75,6 +75,23 @@ void strtab_remove(VM& vm, Str* s) {
   }
 }
 
+// Rid 名表（批次5B-B1 驻留缓存；与 pyl.h enum Rid 逐一对应——尾加同步）
+const char* pyl_rid_name(Rid rid) {
+  static const char* const N[RID_COUNT] = {
+    "__eq__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__",
+    "__hash__", "__str__", "__repr__", "__iter__", "__next__", "__len__", "__bool__", "__call__",
+    "__getitem__", "__setitem__", "__delitem__", "__contains__",
+    "__init__", "__new__", "__getattr__", "__class__", "__dict__",
+    "__add__", "__sub__", "__mul__", "__truediv__", "__floordiv__", "__mod__", "__pow__",
+    "__and__", "__or__", "__xor__", "__lshift__", "__rshift__",
+    "__radd__", "__rsub__", "__rmul__", "__rtruediv__", "__rfloordiv__", "__rmod__", "__rpow__",
+    "__rand__", "__ror__", "__rxor__", "__rlshift__", "__rrshift__",
+    "__iadd__", "__isub__", "__imul__", "__itruediv__", "__ifloordiv__", "__imod__", "__ipow__",
+    "__iand__", "__ior__", "__ixor__", "__ilshift__", "__irshift__",
+  };
+  return N[rid];
+}
+
 Str* pyl_str_new(VM& vm, const char* p, uint32_t n, bool intern) {
   uint32_t hash = str_hash(p, n);
   if (intern || n <= 40) {

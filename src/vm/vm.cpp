@@ -349,12 +349,13 @@ static const char* arith_name(Op op) {
 static Value dunder_arith(VM& vm, Op op, Value a, Value b) {
   // idx 7-11：位运算 dunder（2026-11-22 补齐——原先仅 __iXxx__ 原位变体存在，
   // 普通 a & b 不走协议直接 TypeError；r 变体与 CPython 对齐）
-  static const char* lnames[] = {"__add__","__sub__","__mul__","__truediv__","__floordiv__",
-                                 "__mod__","__pow__",
-                                 "__and__","__or__","__xor__","__lshift__","__rshift__"};
-  static const char* rnames[] = {"__radd__","__rsub__","__rmul__","__rtruediv__","__rfloordiv__",
-                                 "__rmod__","__rpow__",
-                                 "__rand__","__ror__","__rxor__","__rlshift__","__rrshift__"};
+  // 名字经驻留缓存直取（批次5B-B1）：热路径每次算术的实例分派免 strtab 探测
+  static const Rid lrids[] = {RID_ADD, RID_SUB, RID_MUL, RID_TRUEDIV, RID_FLOORDIV,
+                              RID_MOD, RID_POW,
+                              RID_BAND, RID_BOR, RID_BXOR, RID_LSHIFT, RID_RSHIFT};
+  static const Rid rrids[] = {RID_RADD, RID_RSUB, RID_RMUL, RID_RTRUEDIV, RID_RFLOORDIV,
+                              RID_RMOD, RID_RPOW,
+                              RID_RAND, RID_ROR, RID_RXOR, RID_RLSHIFT, RID_RRSHIFT};
   int idx = -1;
   switch (op) {
     case OP_ADD: idx = 0; break; case OP_SUB: idx = 1; break; case OP_MUL: idx = 2; break;
@@ -370,14 +371,14 @@ static Value dunder_arith(VM& vm, Op op, Value a, Value b) {
   // 实现——继续试对侧反射，而非把单例当结果。a/b 跨前一次调用后仍要作实参：二者在调用方栈上或
   // 保活表里（创建即入表，本函数无释放点），无需另钉
   if (v_is_ptr(a) && v_ptr(a)->tt == T_INSTANCE) {
-    Value f = type_find_attr(vm, ((Instance*)v_ptr(a))->type, pyl_str_c(vm, lnames[idx]));
+    Value f = type_find_attr(vm, ((Instance*)v_ptr(a))->type, pyl_rstr(vm, lrids[idx]));
     if (f != VAL_UNDEF) {
       Value r = pyl_call(vm, f, args, 2);
       if (!v_is_notimpl(vm, r)) return r;
     }
   }
   if (v_is_ptr(b) && v_ptr(b)->tt == T_INSTANCE) {
-    Value f = type_find_attr(vm, ((Instance*)v_ptr(b))->type, pyl_str_c(vm, rnames[idx]));
+    Value f = type_find_attr(vm, ((Instance*)v_ptr(b))->type, pyl_rstr(vm, rrids[idx]));
     if (f != VAL_UNDEF) { Value rargs[2] = {b, a}; Value r = pyl_call(vm, f, rargs, 2); if (!v_is_notimpl(vm, r)) return r; }
   }
   // 类对象操作符，两层（CPython：C | x 调的是 type(C) 上的 __or__——元类优先于一切）：
@@ -386,33 +387,33 @@ static Value dunder_arith(VM& vm, Op op, Value a, Value b) {
   //    默认运算符是原生实现，不在这里查（没有元类的类只多一次指针比较）
   // ② 类自身 attrs 上的运算符（2026-11-23 ctypes 轮）：`c_int * 5` 经类自身 MRO 查 __mul__——
   //    本 VM 对"元类运算符"的近似写法，ctypes 依赖它，保留为回落。反射侧同理 __rXxx__
-  auto meta_op = [&](Value cls_v, const char* opname, Value* call_args) -> Value {
+  auto meta_op = [&](Value cls_v, Rid opname, Value* call_args) -> Value {
     Type* c = (Type*)v_ptr(cls_v);
     Type* meta = c->meta ? c->meta : vm.prim_types[PK_TYPE];
     if (meta == vm.prim_types[PK_TYPE]) return VAL_UNDEF;
-    Value f = type_find_attr(vm, meta, pyl_str_c(vm, opname));
+    Value f = type_find_attr(vm, meta, pyl_rstr(vm, opname));
     if (!(v_is_ptr(f) && (v_ptr(f)->tt == T_FUNCTION || v_ptr(f)->tt == T_NATIVE))) return VAL_UNDEF;
     Value r = pyl_call(vm, f, call_args, 2);
     return v_is_notimpl(vm, r) ? VAL_UNDEF : r;
   };
   if (v_is_ptr(a) && v_ptr(a)->tt == T_TYPE) {
-    Value r = meta_op(a, lnames[idx], args);
+    Value r = meta_op(a, lrids[idx], args);
     if (r != VAL_UNDEF) return r;
   }
   if (v_is_ptr(b) && v_ptr(b)->tt == T_TYPE) {
     Value rargs[2] = {b, a};
-    Value r = meta_op(b, rnames[idx], rargs);
+    Value r = meta_op(b, rrids[idx], rargs);
     if (r != VAL_UNDEF) return r;
   }
   if (v_is_ptr(a) && v_ptr(a)->tt == T_TYPE) {
-    Value f = type_find_attr(vm, (Type*)v_ptr(a), pyl_str_c(vm, lnames[idx]));
+    Value f = type_find_attr(vm, (Type*)v_ptr(a), pyl_rstr(vm, lrids[idx]));
     if (f != VAL_UNDEF) {
       Value r = pyl_call(vm, f, args, 2);
       if (!v_is_notimpl(vm, r)) return r;
     }
   }
   if (v_is_ptr(b) && v_ptr(b)->tt == T_TYPE) {
-    Value f = type_find_attr(vm, (Type*)v_ptr(b), pyl_str_c(vm, rnames[idx]));
+    Value f = type_find_attr(vm, (Type*)v_ptr(b), pyl_rstr(vm, rrids[idx]));
     if (f != VAL_UNDEF) { Value rargs[2] = {b, a}; Value r = pyl_call(vm, f, rargs, 2); if (!v_is_notimpl(vm, r)) return r; }
   }
   return VAL_UNDEF;
@@ -604,16 +605,16 @@ static void inplace_dict_ior(VM& vm, Dict* d, Value b) {
     dict_set(vm, d, t->items[0], t->items[1]);
   }
 }
-static const char* iop_name(Op op) {
+static Rid iop_rid(Op op) {  // 原位 dunder 名（批次5B-B1：改返 Rid 走驻留缓存）
   switch (op) {
-    case OP_ADD: return "__iadd__"; case OP_SUB: return "__isub__";
-    case OP_MUL: return "__imul__"; case OP_DIV: return "__itruediv__";
-    case OP_IDIV: return "__ifloordiv__"; case OP_MOD: return "__imod__";
-    case OP_POW: return "__ipow__";
-    case OP_BAND: return "__iand__"; case OP_BOR: return "__ior__";
-    case OP_BXOR: return "__ixor__"; case OP_SHL: return "__ilshift__";
-    case OP_SHR: return "__irshift__";
-    default: return nullptr;
+    case OP_ADD: return RID_IADD; case OP_SUB: return RID_ISUB;
+    case OP_MUL: return RID_IMUL; case OP_DIV: return RID_ITRUEDIV;
+    case OP_IDIV: return RID_IFLOORDIV; case OP_MOD: return RID_IMOD;
+    case OP_POW: return RID_IPOW;
+    case OP_BAND: return RID_IAND; case OP_BOR: return RID_IOR;
+    case OP_BXOR: return RID_IXOR; case OP_SHL: return RID_ILSHIFT;
+    case OP_SHR: return RID_IRSHIFT;
+    default: return RID_COUNT;  // 无对应（调用方判 RID_COUNT）
   }
 }
 Value pyl_arith_inplace(VM& vm, Op op, Value a, Value b) {
@@ -669,8 +670,8 @@ Value pyl_arith_inplace(VM& vm, Op op, Value a, Value b) {
       // 换成载荷。实例经调用方的操作数槽保活，载荷只作为值传下去
       Instance* in = (Instance*)o;
       if (in->payload != VAL_UNDEF) {
-        const char* nm0 = iop_name(op);
-        Value f0 = nm0 ? type_find_attr(vm, in->type, pyl_str_c(vm, nm0)) : VAL_UNDEF;
+        Rid r0 = iop_rid(op);
+        Value f0 = r0 == RID_COUNT ? VAL_UNDEF : type_find_attr(vm, in->type, pyl_rstr(vm, r0));
         if (!(v_is_ptr(f0) && v_ptr(f0)->tt == T_FUNCTION)) {
           Value bp = b;
           if (v_is_ptr(b) && v_ptr(b)->tt == T_INSTANCE) {
@@ -683,9 +684,9 @@ Value pyl_arith_inplace(VM& vm, Op op, Value a, Value b) {
       }
     }
     if (o->tt == T_INSTANCE) {          // __iXxx__ 优先（CPython 语义：返回值即新绑定）
-      const char* nm = iop_name(op);
-      if (nm) {
-        Value f = type_find_attr(vm, ((Instance*)o)->type, pyl_str_c(vm, nm));
+      Rid ir = iop_rid(op);
+      if (ir != RID_COUNT) {
+        Value f = type_find_attr(vm, ((Instance*)o)->type, pyl_rstr(vm, ir));
         if (f != VAL_UNDEF && v_is_ptr(f)) {
           // 传不钉（2026-11-25）：a/b/f 只作为实参传出，调用后不再解引用——无需 pin
           Value args[2] = {a, b};
@@ -2100,7 +2101,7 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw, uint32_t
         Value cf = VAL_UNDEF;
         Type* definer = nullptr;
         for (uint32_t i = 0; i < mt->nmro; i++) {
-          if (mt->mro[i]->dict && dict_get_str(vm, mt->mro[i]->dict, pyl_str_c(vm, "__call__"), &cf)) {
+          if (mt->mro[i]->dict && dict_get_str(vm, mt->mro[i]->dict, pyl_rstr(vm, RID_CALL), &cf)) {
             definer = mt->mro[i];
             break;
           }
@@ -2140,7 +2141,7 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw, uint32_t
         // 用户自定义了 __new__（隐式静态方法，建类时已包成 staticmethod）：以 (cls, *args, **kwds)
         // 调用。返回值是本类实例才接着调 __init__；否则原样返回、不调 __init__（CPython type.__call__
         // 同型）。调用期间 callee 槽仍持有 t（栈根）；结果到手即写回该槽成根
-        Value newf = type_find_attr(vm, t, pyl_str_c(vm, "__new__"));
+        Value newf = type_find_attr(vm, t, pyl_rstr(vm, RID_NEW));
         if (v_is_ptr(newf) && v_ptr(newf)->tt == T_WRAPPER) newf = ((Wrapper*)v_ptr(newf))->a;
         stack_grow(vm, co, func_idx + nargs + 3);
         for (uint32_t i = nargs; i >= 1; i--)
@@ -2170,7 +2171,7 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw, uint32_t
         instv = v_ptrv(in);
         co->stack[func_idx] = instv;
       }
-      Value init = type_find_attr(vm, t, pyl_str_c(vm, "__init__"));
+      Value init = type_find_attr(vm, t, pyl_rstr(vm, RID_INIT));
       if (init != VAL_UNDEF) {
         // __init__(self, ...)：实例作为首参
         stack_grow(vm, co, func_idx + nargs + 3);
@@ -2189,7 +2190,7 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw, uint32_t
     }
     case T_INSTANCE: {
       Instance* in = (Instance*)o;
-      Value c = type_find_attr(vm, in->type, pyl_str_c(vm, "__call__"));
+      Value c = type_find_attr(vm, in->type, pyl_rstr(vm, RID_CALL));
       if (c == VAL_UNDEF)
         pyl_error(vm, EXC_TYPE, "'%s' object is not callable", pyl_type_name(vm, f));
       Value self = f;
