@@ -549,13 +549,27 @@ void find_window_args(VM& vm, uint32_t args_base, int nargs, int64_t n,
   if (e0 > n) e0 = n;
   *st = s0; *en = e0;
 }
-// startswith/endswith：接受 str 或 tuple（任一命中即真）；v0.13 补 start/end 窗（码点单位）
-static bool str_prefix_match_w(Str* s, Value arg, bool front, int64_t st, int64_t en) {
+// find 族 / startswith 族窗口取参 + 码点→字节区间（2026-11-28 批次5A）。快路径：未给 start/end
+// 且调用方声明整串可用（whole_ok）时，字节区间直接取整串——跳过 sf_cplen 与 sf_cp_to_byte 步行
+// 到尾。原先 find 族每次三趟全串（码点计数、码点步行、fastsearch），startswith 同构；
+// 1MB 串上 2 万次 startswith('x') 实测 15 秒（CPython 0.3 毫秒）。快路径下 st=en=0：
+// 空针分支要读 en（返回窗内码点数），故空针不得走快路径；en<st 守卫在 0/0 下恒不命中，正确
+static void find_window(Str* s, VM& vm, uint32_t args_base, int nargs, const char* who,
+                        bool whole_ok, int64_t* st, int64_t* en, uint32_t* bs, uint32_t* be) {
+  *st = 0; *en = 0; *bs = 0; *be = s->len;
+  if (whole_ok && !MNARG(2) && !MNARG(3)) return;
+  find_window_args(vm, args_base, nargs, sf_cplen(s), who, st, en);
+  *bs = sf_cp_to_byte(s, 0, *st);
+  *be = sf_cp_to_byte(s, *bs, *en - *st);
+}
+// startswith/endswith：接受 str 或 tuple（任一命中即真）；v0.13 补 start/end 窗（码点单位）。
+// bs/be=窗口的字节区间，由调用方算一次（元组实参不逐候选重算）；st/en=码点窗口，
+// 仅剩 en<st 守卫在用（start 超长时空串也须 False，见 find_window_args 头注）
+static bool str_prefix_match_w(Str* s, Value arg, bool front, int64_t st, int64_t en,
+                               uint32_t bs, uint32_t be) {
+  if (en < st) return false;
   if (!(v_is_ptr(arg) && v_ptr(arg)->tt == T_STR)) return false;
   Str* p = (Str*)v_ptr(arg);
-  if (en < st) return false;  // start>len 窗（2026-11-28 随 ADJUST_INDICES 对齐补——空针也须 False）
-  uint32_t bs = sf_cp_to_byte(s, 0, st);
-  uint32_t be = sf_cp_to_byte(s, bs, en - st);
   if ((int64_t)p->len > (int64_t)(be - bs)) return false;
   return front ? memcmp(s->data + bs, p->data, p->len) == 0
                : memcmp(s->data + be - p->len, p->data, p->len) == 0;
@@ -564,31 +578,31 @@ static Value m_str_startswith(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "startswith");
   Str* s = as_str(vm, MSELF, "startswith");
   Value a = MARG(1);
-  int64_t st, en;
-  find_window_args(vm, args_base, nargs, sf_cplen(s), "startswith", &st, &en);
+  int64_t st, en; uint32_t bs, be;
+  find_window(s, vm, args_base, nargs, "startswith", true, &st, &en, &bs, &be);
   if (v_is_ptr(a) && v_ptr(a)->tt == T_TUPLE) {
     Tuple* tp = (Tuple*)v_ptr(a);
     for (uint32_t i = 0; i < tp->len; i++)
-      if (str_prefix_match_w(s, tp->items[i], true, st, en)) return VAL_TRUE;
+      if (str_prefix_match_w(s, tp->items[i], true, st, en, bs, be)) return VAL_TRUE;
     return VAL_FALSE;
   }
   as_str(vm, a, "startswith");  // 非 str 且非 tuple → TypeError
-  return str_prefix_match_w(s, a, true, st, en) ? VAL_TRUE : VAL_FALSE;
+  return str_prefix_match_w(s, a, true, st, en, bs, be) ? VAL_TRUE : VAL_FALSE;
 }
 static Value m_str_endswith(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "endswith");
   Str* s = as_str(vm, MSELF, "endswith");
   Value a = MARG(1);
-  int64_t st, en;
-  find_window_args(vm, args_base, nargs, sf_cplen(s), "endswith", &st, &en);
+  int64_t st, en; uint32_t bs, be;
+  find_window(s, vm, args_base, nargs, "endswith", true, &st, &en, &bs, &be);
   if (v_is_ptr(a) && v_ptr(a)->tt == T_TUPLE) {
     Tuple* tp = (Tuple*)v_ptr(a);
     for (uint32_t i = 0; i < tp->len; i++)
-      if (str_prefix_match_w(s, tp->items[i], false, st, en)) return VAL_TRUE;
+      if (str_prefix_match_w(s, tp->items[i], false, st, en, bs, be)) return VAL_TRUE;
     return VAL_FALSE;
   }
   as_str(vm, a, "endswith");
-  return str_prefix_match_w(s, a, false, st, en) ? VAL_TRUE : VAL_FALSE;
+  return str_prefix_match_w(s, a, false, st, en, bs, be) ? VAL_TRUE : VAL_FALSE;
 }
 static Value m_str_removeprefix(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "removeprefix");
@@ -874,14 +888,14 @@ static Value m_str_islower(VM& vm, uint32_t args_base, int nargs, Dict*) { retur
 // CPython 3.15.2 同型分派）接管正反两向；ASCII 快路径与 str_cp_scan_fwd/back
 // 随之退役——字节级搜索对非 ASCII 同样安全（UTF-8 自同步：合法针首字节不可能
 // 是续字节，全字匹配必落码点边界），命中偏移统一经 sf_count_cp 折算码点下标。
-static int64_t str_find_impl(Str* s, Str* sub, int64_t st, int64_t en, bool rev) {
+static int64_t str_find_impl(Str* s, Str* sub, int64_t st, int64_t en, uint32_t bs, uint32_t be,
+                             bool rev) {
   if (sub->len == 0) {
     if (en < st) return -1;
     return rev ? en : st;
   }
-  if (en <= st) return -1;
-  uint32_t bs = sf_cp_to_byte(s, 0, st);
-  uint32_t be = sf_cp_to_byte(s, bs, en - st);
+  // 窗空（原判 en<=st：en<=st 时 find_window 的 be 必等于 bs；窗口越过串尾同理）
+  if (be <= bs) return -1;
   int64_t r = strfind::fastsearch(s->data + bs, (int64_t)(be - bs), sub->data,
                                   (int64_t)sub->len, INT64_MAX,
                                   rev ? strfind::FAST_RSEARCH : strfind::FAST_SEARCH);
@@ -892,17 +906,17 @@ static Value m_str_find(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "find");
   Str* s = as_str(vm, MSELF, "find");
   Str* sub = as_str(vm, MARG(1), "find");
-  int64_t st, en;
-  find_window_args(vm, args_base, nargs, sf_cplen(s), "find", &st, &en);
-  return pyl_int(vm, str_find_impl(s, sub, st, en, false));
+  int64_t st, en; uint32_t bs, be;
+  find_window(s, vm, args_base, nargs, "find", sub->len != 0, &st, &en, &bs, &be);
+  return pyl_int(vm, str_find_impl(s, sub, st, en, bs, be, false));
 }
 static Value m_str_rfind(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "rfind");
   Str* s = as_str(vm, MSELF, "rfind");
   Str* sub = as_str(vm, MARG(1), "rfind");
-  int64_t st, en;
-  find_window_args(vm, args_base, nargs, sf_cplen(s), "rfind", &st, &en);
-  return pyl_int(vm, str_find_impl(s, sub, st, en, true));
+  int64_t st, en; uint32_t bs, be;
+  find_window(s, vm, args_base, nargs, "rfind", sub->len != 0, &st, &en, &bs, &be);
+  return pyl_int(vm, str_find_impl(s, sub, st, en, bs, be, true));
 }
 static Value m_str_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Value r = m_str_find(vm, args_base, nargs, nullptr);
@@ -918,12 +932,10 @@ static Value m_str_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "count");
   Str* s = as_str(vm, MSELF, "count");
   Str* sub = as_str(vm, MARG(1), "count");
-  int64_t st, en;
-  find_window_args(vm, args_base, nargs, sf_cplen(s), "count", &st, &en);
+  int64_t st, en; uint32_t bs, be;
+  find_window(s, vm, args_base, nargs, "count", sub->len != 0, &st, &en, &bs, &be);
   if (en < st) return pyl_int(vm, 0);
   if (sub->len == 0) return pyl_int(vm, en - st + 1);  // CPython：空针=窗内码点数+1
-  uint32_t bs = sf_cp_to_byte(s, 0, st);
-  uint32_t be = sf_cp_to_byte(s, bs, en - st);
   // 2026-11-28 str 快速搜索轮：字节级 fastsearch FAST_COUNT（非重叠）。计数无
   // 码点折算；n<m 时返回 -1（不可能命中）归零
   int64_t r = strfind::fastsearch(s->data + bs, (int64_t)(be - bs), sub->data,
