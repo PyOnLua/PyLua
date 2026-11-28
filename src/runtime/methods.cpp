@@ -2035,12 +2035,17 @@ static Value m_set_pop(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Set* s = as_set(vm, MSELF, "pop");
   set_check_mutable(vm, s, "pop");
-  for (uint32_t i = 0; i < s->items->esize; i++) {  // nokeep: 按下标删，全程不跑用户代码
-    Value k = s->items->entries[i].k;
+  // 自 head 游标起扫（2026-11-28 批次5A-A2）：不变式"其下全死、head<esize ⇒ entries[head] 存活"
+  //（pyl.h Dict 注）⇒ 首轮即命中，均摊 O(1)。取出顺序不变（仍是条目序里最先存活的元素，
+  // 常见形态下与 CPython 同：set(range(n)).pop() 得 0）。原自下标 0 扫：死槽在扫描方向堆积，
+  // 排空 O(n²)（2 万元素实测 17ms，且随规模平方增长）
+  Dict* it = s->items;
+  for (uint32_t i = it->head; i < it->esize; i++) {  // nokeep: 按下标删，全程不跑用户代码
+    Value k = it->entries[i].k;
     if (k == VAL_UNDEF) continue;
     // 按下标删，不重入（同 m_dict_pop）——原先 dict_del 重新跑键的 __hash__，用户代码期间
     // 元素可能被回收后原样返回；现在没有 GC 点可跨，取出的元素不需要钉
-    dict_del_at(vm, s->items, i);
+    dict_del_at(vm, it, i);
     return k;
   }
   pyl_error(vm, EXC_KEY, "'pop from an empty set'");

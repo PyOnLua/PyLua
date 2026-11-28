@@ -309,7 +309,43 @@ void gc_debug_validate(VM& vm) {
           }
         }
       }
-      why = "dict entry dangling";
+      // 索引表账目审计（2026-11-28 批次5A-A2）：占用槽 = elive、墓碑 = dead、非空槽 ≤ 半表
+      //（不变式 elive+dead ≤ icap/2，见 object.cpp dict_after_delete）。探测环（dict_get/
+      // dict_set/dict_del…的 while (d->index[j])）靠空槽终止——表满即死循环。尾部回收轮的
+      // 插删交错压力探针曾把表填满（gdb 现场卡在 dict_get 探测环），此后由本审计常驻执法
+      const char* why_idx = nullptr;
+      if (!bad) {
+        // 条目区两头不变式（pyl.h Dict 注）：[0,head) 全死；head ≤ esize；head<esize ⇒ 首末条目皆
+        // 存活——set.pop 自 head 取、dict.popitem 自尾取的 O(1) 前提
+        for (uint32_t i = 0; i < d->head && !why_idx; i++)
+          if (d->entries[i].k != VAL_UNDEF) why_idx = "dict head: live entry below head";
+        if (!why_idx && d->head > d->esize) why_idx = "dict head > esize";
+        if (!why_idx && d->head < d->esize &&
+            (d->entries[d->head].k == VAL_UNDEF || d->entries[d->esize - 1].k == VAL_UNDEF))
+          why_idx = "dict head/tail entry dead (head<esize)";
+      }
+      uint32_t occ = 0, tomb = 0;
+      if (!bad && !why_idx) {
+        for (uint32_t j = 0; j < d->icap && !why_idx; j++) {
+          uint32_t sl = d->index[j];
+          if (sl == 0xFFFFFFFFu) tomb++;
+          else if (sl) {
+            occ++;
+            if (sl > d->esize || d->entries[sl - 1].k == VAL_UNDEF)
+              why_idx = "dict index slot -> dead/out-of-range entry";
+          }
+        }
+        if (!why_idx && (occ != d->elive || tomb != d->dead || d->elive + d->dead > d->icap / 2))
+          why_idx = "dict index accounting (occ!=elive / tomb!=dead / elive+dead>icap/2)";
+      }
+      if (why_idx) {
+        bad = true;
+        int tn2 = snprintf(tb, sizeof(tb),
+            "[gc]   detail: dict=%p icap=%u occ=%u tomb=%u elive=%u dead=%u esize=%u ecap=%u head=%u\n",
+            (void*)d, d->icap, occ, tomb, d->elive, d->dead, d->esize, d->ecap, d->head);
+        if (tn2 > 0) _write(2, tb, (unsigned)tn2);
+      }
+      why = why_idx ? why_idx : "dict entry dangling";
     } else if (o->tt == T_LIST || o->tt == T_TUPLE) {
       // 法证版：T_LIST(items 指针) / T_TUPLE(内联 items)；报 bad 项原始值 + payload 头
       List* l = (List*)o;

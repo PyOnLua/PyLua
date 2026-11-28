@@ -1,0 +1,16 @@
+1 dict OK len=3
+1 set OK len=3
+2 dict OK len=12
+2 set OK len=12
+3 dict OK len=11
+3 set OK len=11
+4 dict OK len=11
+4 set OK len=11
+5 dict OK len=5
+5 set OK len=5
+6 dict OK len=4
+6 set OK len=4
+drain set 20000 0
+drain dict 199990000 0
+drain K 12497500 0
+setpop order: 9 [1, 2] 0
