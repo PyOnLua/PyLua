@@ -2300,6 +2300,13 @@ static Value m_file_read(VM& vm, uint32_t args_base, int nargs, Dict*) {
   SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
   char buf[8192];
   FILE* fp = file_stream(vm, f);
+  if (f->rbuf_on && f->rbuf_pos < f->rbuf_len) {  // B4：软件缓冲未排空——先取（readlines 激活过的文件）
+    uint32_t take = f->rbuf_len - f->rbuf_pos;
+    if (n >= 0 && take > (uint64_t)n) take = (uint32_t)n;
+    sb.put(vm, f->rbuf + f->rbuf_pos, take);
+    f->rbuf_pos += take;
+    if (n >= 0) n -= (int64_t)take;
+  }
   if (n < 0) {  // 全量
     size_t r;
     while ((r = fread(buf, 1, sizeof(buf), fp)) > 0) sb.put(vm, buf, (uint32_t)r);
@@ -2452,6 +2459,12 @@ static Value m_file_seek(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_error(vm, EXC_TYPE, "seek whence must be int");
   if (whence < 0 || whence > 2) pyl_error(vm, EXC_VALUE, "invalid whence");
   FILE* fp = file_stream(vm, f);
+  if (f->rbuf_on) {
+    // B4：软件缓冲协同——SEEK_CUR 须从逻辑位置起算（底层流位置在块读之后，未消费量先行扣减）；
+    // SEEK_SET/END 是绝对寻位，直接丢弃缓冲
+    if (whence == 1 && f->rbuf_len > f->rbuf_pos) off -= (int64_t)(f->rbuf_len - f->rbuf_pos);
+    f->rbuf_len = f->rbuf_pos = 0;
+  }
   if (file_seek64(fp, off, (int)whence) != 0)
     pyl_os_error(vm, errno);  // OSError errno 接线（2026-11-28）： EINVAL 族照带
   return pyl_int(vm, file_tell64(fp));
@@ -2460,7 +2473,10 @@ static Value m_file_tell(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
-  return pyl_int(vm, file_tell64(file_stream(vm, f)));
+  // B4：软件缓冲里的未消费量不属于逻辑位置（二进制：字节精确）——扣减
+  int64_t pending = (f->rbuf_on && f->rbuf_len > f->rbuf_pos)
+                        ? (int64_t)(f->rbuf_len - f->rbuf_pos) : 0;
+  return pyl_int(vm, file_tell64(file_stream(vm, f)) - pending);
 }
 static Value m_file_enter(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
