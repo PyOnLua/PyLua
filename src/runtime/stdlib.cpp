@@ -2046,74 +2046,21 @@ static Dict* make_environ(VM& vm) {
   return d;
 }
 
-// walk_rows：纯 C++ 递归物化（目录句柄存活期间不产 GC 对象——listdir 纪律）；
-// 符号链接目录列出但不递归（CPython followlinks=False 口径）
-struct WalkRow { std::string root; std::vector<std::string> dirs, files; };
-static void walk_rows(const fs::path& dir, std::vector<WalkRow>& rows) {
-  std::vector<std::string> files, dirs, descend;
-  std::error_code ec;
-  for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {  // nokeep: 纯 C++ 目录遍历，不产 GC 对象（wide_result_u8 只转码）
-    std::error_code e2;
-#ifdef _WIN32
-    std::wstring wname = it->path().filename().wstring();
-    std::string name = wide_result_u8(wname);
-#else
-    std::string name = narrow_result_u8(it->path().filename().string());
-#endif
-    if (it->is_symlink(e2)) {
-      // 链接：指向目录的进 dirs 且不递归（followlinks=False）；指向文件的进 files（CPython 同。
-      // 2026-11-26，中低危清单：此前任何链接都进 dirs）
-      if (it->is_directory(e2)) dirs.push_back(name);
-      else files.push_back(name);
-    } else if (it->is_directory(e2)) {
-      dirs.push_back(name);
-      descend.push_back(name);
-    } else {
-      files.push_back(name);
-    }
-  }
-  std::sort(dirs.begin(), dirs.end());
-  std::sort(files.begin(), files.end());
-#ifdef _WIN32
-  rows.push_back(WalkRow{wide_result_u8(dir.wstring()), dirs, files});
-#else
-  rows.push_back(WalkRow{narrow_result_u8(dir.string()), dirs, files});
-#endif
-#ifdef _WIN32
-  // nokeep: 纯 C++ 目录遍历，不产 GC 对象（见函数头注）
-  for (auto& s : descend) walk_rows(dir / fs::path(u8s_to_wide(s)), rows);
-#else
-  // nokeep: 同上
-  for (auto& s : descend) walk_rows(dir / fs::path(u8s_to_narrow(s)), rows);
-#endif
-}
-// os.walk(top)：自顶向下 (root, dirs, files) 元组列表；访问失败子树跳过（onerror=None）
-static Value os_walk(VM& vm, uint32_t args_base, int nargs, Dict*) {
+// D1（2026-11-28 互操作规范审计轮）：os.walk 递归编排迁 stdlib/os.pyl 脚本层
+//（决策表"IO 密集业务→pyl"）——原生侧只保留薄原语：listdir/isdir/_os_stat。
+// islink 为迁移配套新增薄封装（脚本层区分"链接目录列出不递归"（followlinks=False
+// 口径）与真目录递归——无 islink 则链接环会无限递归）
+static Value os_islink(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   NA1();
-  Str* toparg = arg_str(vm, args_base, 0, "walk");
-  fs::path top = osp_path(toparg);
-  std::error_code dec;
-  if (!fs::is_directory(top, dec))  // ec 重载（审核报告高危 29）
-    pyl_os_error(vm, dec ? ec_errno(dec) : ENOTDIR, toparg);
-  std::vector<WalkRow> rows;
-  walk_rows(top, rows);
-  List* out = pyl_new_list(vm);
-  for (auto& r : rows) {
-    List* dl = pyl_new_list(vm);
-    List* fl = pyl_new_list(vm);
-    for (auto& d : r.dirs) list_push(vm, dl, v_ptrv(pyl_str_new(vm, d.data(), (uint32_t)d.size(), false)));
-    for (auto& f : r.files) list_push(vm, fl, v_ptrv(pyl_str_new(vm, f.data(), (uint32_t)f.size(), false)));
-    Value items[3] = {v_ptrv(pyl_str_new(vm, r.root.data(), (uint32_t)r.root.size(), false)),
-                      v_ptrv(dl), v_ptrv(fl)};
-    list_push(vm, out, v_ptrv(pyl_new_tuple(vm, items, 3)));  // ctor 窗会收走 fresh 根路径串
-  }
-  return v_ptrv(out);
+  std::error_code ec;
+  return fs::is_symlink(osp_path(arg_str(vm, args_base, 0, "islink")), ec)
+             ? VAL_TRUE
+             : VAL_FALSE;
 }
 
 
 
-// 依赖平台时间与文件系统 API，保留 native）
 
 // 本进程可执行文件所在目录（v0.14 抽出共用）：sys.prefix 基点 + Win sys.path
 // 默认第三槽（<exe目录>/Lib）。取不到 → "."（相对语义兜底）
@@ -2349,7 +2296,7 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, os, "rmdir", os_rmdir);
   mod_fn(vm, os, "rename", os_rename);
   mod_fn(vm, os, "getpid", os_getpid);                     // v0.12 补全
-  mod_fn(vm, os, "walk", os_walk);
+  mod_fn(vm, os, "islink", os_islink);     // D1（2026-11-28）：walk 迁脚本的配套薄原语
   mod_fn(vm, os, "chdir", os_chdir);       // v0.12
   mod_fn(vm, os, "_os_stat", os_raw_stat);   // v0.12 底座（os.stat 形状层在 prelude）；E3（2026-11-28）：单下划线私有名——dunder 形态会泄漏进公共面被误当协议
   mod_fn(vm, os, "utime", os_utime);       // v0.12
