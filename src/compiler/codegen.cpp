@@ -169,16 +169,9 @@ struct FnState {
     return (int)k.size() - 1;
   }
   int kstr(Str* s) { return kconst(v_ptrv(s)); }
-  // 属性指令（GETFIELD / SETFIELD / TRYGETFIELD）的常量下标：名字走 8 位 C 字段，mk_iABC 截成
-  // c & 0xFF。常量池允许 0x1FFFF 项——下标 ≥ 256 时回绕到别的常量，VM 再强转 (Str*) 即类型
-  // 混淆（300 个大整数字面量之后访问 math.pi：访问冲突崩溃；2026-11-25，审核报告"致命 19"）。
-  // 超界报编译错
-  int kstr8(Str* s) {
-    int idx = kstr(s);
-    if (idx > 255 && err && err->msg.empty())
-      *err = {cur_line, "too many constants before an attribute name (8-bit index; limit 255 per function)"};
-    return idx;
-  }
+  // 属性指令名字常量：kstr8 已退役（2026-11-28 H-8）——8 位 C 字段 + >255 编译错的形态在
+  // 常量超 255 的函数里误报 SyntaxError（带注解/泛型函数及 with/yield from/match 等语法糖
+  // 全中招）；一律走 kname_op 自动前置 OP_EXTEND。常量池回绕混淆的背景见"致命 19"备注
   // 属性指令（GETFIELD/SETFIELD/SELF/TRYGETFIELD）名字常量下标：>255 时前置 OP_EXTEND 携带高位
   //（EXTEND 链 ext = ext<<8 | C 累积、最高位组先发），低 8 位进属性指令的 C 字段。返回属性指令下标。
   uint32_t kname_op(Op op, int a, int b, Str* s) {
@@ -646,7 +639,7 @@ struct Codegen {
         if (err.msg.size()) return 0;
         if (e->op == 1) {  // 全吞：单指令（None 接收者/缺失归一为 None）
           int dst = fs->reg();
-          fs->emit(mk_iABC(OP_TRYGETFIELD, dst, obj, fs->kstr8(e->str)));
+          fs->kname_op(OP_TRYGETFIELD, dst, obj, e->str);
           fs->nregs = dst + 1;
           return dst;
         }
@@ -657,7 +650,7 @@ struct Codegen {
         fs->emit(mk_iABC(OP_LOADNIL, dst, 0, 0));
         uint32_t jend = fs->emit(mk_iJ(OP_JMP, 0));
         fs->set_sbx(jget, OP_JMPF, isn, (int32_t)(fs->here() - jget - 1));
-        fs->emit(mk_iABC(OP_GETFIELD, dst, obj, fs->kstr8(e->str)));
+        fs->kname_op(OP_GETFIELD, dst, obj, e->str);
         fs->code[jend] = mk_iJ(OP_JMP, (int32_t)(fs->here() - jend - 1));
         fs->nregs = dst + 1;
         return dst;
@@ -846,7 +839,7 @@ struct Codegen {
           int depth = a + 1;  // 异常槽：[depth, maxstack) 全为本表达式死临时
           fs->nregs = depth + 1;
           uint32_t head = fs->here();
-          fs->emit(mk_iABC(OP_GETFIELD, r, it, fs->kstr8(fs->intern_c("send"))));
+          fs->kname_op(OP_GETFIELD, r, it, fs->intern_c("send"));
           fs->emit(mk_iABC(OP_MOVE, r + 1, v, 0));  // Bound 方法：唯一实参 = v（首轮 None）
           fs->emit(mk_iABC(OP_CALL, r, 2, 0));      // 子生成器异常照常穿透
           uint32_t post = fs->here();
@@ -864,7 +857,7 @@ struct Codegen {
           fs->emit(mk_iABC(OP_MOVE, v + 1, it, 0));
           fs->emit(mk_iABC(OP_CALL, v, 2, 0));
           uint32_t jdead = fs->emit(mk_iAsBx(OP_JMPF, v, 0));  // 子生成器已死 → 原样上抛
-          fs->emit(mk_iABC(OP_GETFIELD, r, it, fs->kstr8(fs->intern_c("throw"))));
+          fs->kname_op(OP_GETFIELD, r, it, fs->intern_c("throw"));
           fs->emit(mk_iABC(OP_MOVE, r + 1, depth, 0));
           fs->emit(mk_iABC(OP_CALL, r, 2, 0));  // r = it.throw(exc)；捕获后继续 → 复用三态
           fs->emit(mk_iJ(OP_JMP, (int32_t)(post - fs->here() - 1)));
@@ -1119,7 +1112,7 @@ struct Codegen {
       int callee = fs->reg();
       uint32_t jend;
       if (oa->op == 1) {  // 全吞：TRYGETFIELD 自带 None/缺失归一，仅需对结果判 None 跳过调用
-        fs->emit(mk_iABC(OP_TRYGETFIELD, callee, obj, fs->kstr8(oa->str)));
+        fs->kname_op(OP_TRYGETFIELD, callee, obj, oa->str);
         int isn = fs->reg();
         fs->emit(mk_iABC(OP_ISNONE, isn, callee, 0));
         uint32_t jcall = fs->emit(mk_iAsBx(OP_JMPF, isn, 0));
@@ -1133,7 +1126,7 @@ struct Codegen {
         fs->emit(mk_iABC(OP_LOADNIL, callee, 0, 0));
         jend = fs->emit(mk_iJ(OP_JMP, 0));
         fs->set_sbx(jcall, OP_JMPF, isn, (int32_t)(fs->here() - jcall - 1));
-        fs->emit(mk_iABC(OP_GETFIELD, callee, obj, fs->kstr8(oa->str)));
+        fs->kname_op(OP_GETFIELD, callee, obj, oa->str);
       }
       // 关键字 / * / ** 实参（2026-11-25，审核报告"高危 20"）：原先一律按位置直写——
       // c?.m(q=1) 的 q=1 成了位置实参，c?.n(*[1, 2]) 把列表整个传了进去。接收者非 None 时
@@ -1492,8 +1485,8 @@ struct Codegen {
       if (err.msg.size()) return;
     }
     // fn.__annotate__ = t；t.__ann_owner__ = fn（所属对象随 ForwardRef 走：解释器调 __annotate__ 时也会重写）
-    fs->emit(mk_iABC(OP_SETFIELD, t, dst, fs->kstr8(fs->intern_c("__annotate__"))));
-    fs->emit(mk_iABC(OP_SETFIELD, dst, t, fs->kstr8(fs->intern_c("__ann_owner__"))));
+    fs->kname_op(OP_SETFIELD, t, dst, fs->intern_c("__annotate__"));
+    fs->kname_op(OP_SETFIELD, dst, t, fs->intern_c("__ann_owner__"));
     fs->nregs = base;
   }
 
@@ -1627,7 +1620,7 @@ struct Codegen {
     int v = e->kind == NK_Def ? gen_def(&w, e, bind_name) : gen_class(&w, e, bind_name);
     if (err.msg.size()) return 0;
     int f = gen_tp_tuple(w, e);
-    w.emit(mk_iABC(OP_SETFIELD, f, v, w.kstr8(w.intern_c("__type_params__"))));
+    w.kname_op(OP_SETFIELD, f, v, w.intern_c("__type_params__"));
     return gen_tp_finish(fs, w, v);
   }
 
@@ -2236,8 +2229,8 @@ struct Codegen {
       // mgr.__exit__(None, None, None)：GETFIELD 已绑定 self，三 None 参数；
       // async with → __aexit__ + await（break/continue/return 内联链同样 await 化）
       int f = fs->reg();
-      fs->emit(mk_iABC(OP_GETFIELD, f, fc.with_local,
-                       fs->kstr8(fs->intern_c(fc.with_async ? "__aexit__" : "__exit__"))));
+      fs->kname_op(OP_GETFIELD, f, fc.with_local,
+                   fs->intern_c(fc.with_async ? "__aexit__" : "__exit__"));
       fs->emit(mk_iABC(OP_LOADNIL, f + 1, 0, 0));
       fs->emit(mk_iABC(OP_LOADNIL, f + 2, 0, 0));
       fs->emit(mk_iABC(OP_LOADNIL, f + 3, 0, 0));
@@ -2296,7 +2289,7 @@ struct Codegen {
     int depth = a + 1;  // 异常槽：[depth, maxstack) 全为本表达式死临时（it 低于 depth 存活）
     fs->nregs = depth + 1;
     uint32_t head = fs->here();
-    fs->emit(mk_iABC(OP_GETFIELD, r, it, fs->kstr8(fs->intern_c("send"))));
+    fs->kname_op(OP_GETFIELD, r, it, fs->intern_c("send"));
     fs->emit(mk_iABC(OP_MOVE, r + 1, v, 0));  // Bound 方法：self 已绑，唯一实参 = v
     fs->emit(mk_iABC(OP_CALL, r, 2, 0));  // 异常照常穿透（含子协程死亡后的 throw 路径）
     uint32_t post = fs->here();
@@ -2314,7 +2307,7 @@ struct Codegen {
     fs->emit(mk_iABC(OP_MOVE, v + 1, it, 0));
     fs->emit(mk_iABC(OP_CALL, v, 2, 0));
     uint32_t jdead = fs->emit(mk_iAsBx(OP_JMPF, v, 0));  // 子协程已死 → 原样上抛
-    fs->emit(mk_iABC(OP_GETFIELD, r, it, fs->kstr8(fs->intern_c("throw"))));
+    fs->kname_op(OP_GETFIELD, r, it, fs->intern_c("throw"));
     fs->emit(mk_iABC(OP_MOVE, r + 1, depth, 0));
     fs->emit(mk_iABC(OP_CALL, r, 2, 0));  // r = it.throw(exc)；其自身异常穿透至外层
     fs->emit(mk_iJ(OP_JMP, (int32_t)(post - fs->here() - 1)));  // 复用三态后处理
@@ -2442,7 +2435,7 @@ struct Codegen {
           int src = exp(fs, n->b);
           if (err.msg.size()) return;
           int it = fs->reg();
-          fs->emit(mk_iABC(OP_GETFIELD, it, src, fs->kstr8(fs->intern_c("__aiter__"))));
+          fs->kname_op(OP_GETFIELD, it, src, fs->intern_c("__aiter__"));
           fs->emit(mk_iABC(OP_CALL, it, 1, 0));
           int val = fs->reg();
           uint8_t adep = (uint8_t)(val + 1 > (int)fs->locals.size() ? val + 1
@@ -2456,7 +2449,7 @@ struct Codegen {
           fs->tryb.push_back({head, 0, 0, adep});
           size_t tb_idx = fs->tryb.size() - 1;
           int f = fs->reg();
-          fs->emit(mk_iABC(OP_GETFIELD, f, it, fs->kstr8(fs->intern_c("__anext__"))));
+          fs->kname_op(OP_GETFIELD, f, it, fs->intern_c("__anext__"));
           fs->emit(mk_iABC(OP_CALL, f, 1, 0));
           int ad = fs->reg();
           f = gen_await_to(fs, ad, f);
@@ -2654,7 +2647,7 @@ struct Codegen {
           Str* nm = n->names[i];
           Str* asname = n->names[i + 1];
           int f = fs->reg();
-          fs->emit(mk_iABC(OP_GETFIELD, f, mod, fs->kstr8(nm)));
+          fs->kname_op(OP_GETFIELD, f, mod, nm);
           Node tgt{};
           tgt.kind = NK_Name;
           tgt.str = asname ? asname : nm;
@@ -2793,11 +2786,11 @@ struct Codegen {
       int obj = exp(fs, t->a);
       if (err.msg.size()) return;
       int cur = fs->reg();
-      fs->emit(mk_iABC(OP_GETFIELD, cur, obj, fs->kstr8(t->str)));
+      fs->kname_op(OP_GETFIELD, cur, obj, t->str);
       int rhs = exp(fs, n->b);
       if (err.msg.size()) return;
       fs->emit(mk_iABCk(pop_to_op(n->op), cur, cur, rhs));  // k=1：原位（v0.12 #2）
-      fs->emit(mk_iABC(OP_SETFIELD, cur, obj, fs->kstr8(t->str)));
+      fs->kname_op(OP_SETFIELD, cur, obj, t->str);
       fs->nregs = obj + 1;
       return;
     }
@@ -2978,7 +2971,7 @@ struct Codegen {
         int npos = (int)pat->ival;
         if (npos > 0) {  // ma = cls.__match_args__（类型属性）
           ma = fs->reg();
-          fs->emit(mk_iABC(OP_GETFIELD, ma, cls, fs->kstr8(fs->intern_c("__match_args__"))));
+          fs->kname_op(OP_GETFIELD, ma, cls, fs->intern_c("__match_args__"));
         }
         size_t total = pat->names.size() + (size_t)npos;
         for (size_t i = 0; i < total; i++) {
@@ -3172,8 +3165,7 @@ struct Codegen {
     fs->try_depth++;  // v0.12 TCO：with 体同 try 排除尾调用
     // val = mgr.__enter__()：GETFIELD 绑定 self，无参调用；async → __aenter__ + await
     int f = fs->reg();
-    fs->emit(mk_iABC(OP_GETFIELD, f, wl,
-                     fs->kstr8(fs->intern_c(is_async ? "__aenter__" : "__enter__"))));
+    fs->kname_op(OP_GETFIELD, f, wl, fs->intern_c(is_async ? "__aenter__" : "__enter__"));
     fs->emit(mk_iABC(OP_CALL, f, 1, 0));
     if (is_async) {
       int ad = fs->reg();
@@ -3215,8 +3207,7 @@ struct Codegen {
     fs->nregs = sup + 1;
     {
       int f2 = fs->reg();
-      fs->emit(mk_iABC(OP_GETFIELD, f2, wl,
-                       fs->kstr8(fs->intern_c(is_async ? "__aexit__" : "__exit__"))));
+      fs->kname_op(OP_GETFIELD, f2, wl, fs->intern_c(is_async ? "__aexit__" : "__exit__"));
       // exc_type = type(exc)（经 builtin type() 取类型对象）
       int t = fs->reg();
       fs->emit(mk_iABx(OP_GETGLOBAL, t, fs->kstr(fs->intern_c("type"))));
