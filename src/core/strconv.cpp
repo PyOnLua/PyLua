@@ -284,7 +284,10 @@ Str* format_value(VM& vm, Value v, Str* spec) {
       double d = v_as_double(vm, v);
       if (zflag && d == 0.0) d = 0.0;  // z 旗标：-0.0 归一（赋 +0.0 清符号位）
       if (prec < 0) prec = 6;
-      char b[640];
+      // P1（2026-11-28 全量审查）：640 字节在"大指数×高精度"下不够——'{:.330f}'.format(1e308)
+      // 需 640 字符，被 fmt_buf 钳制静默截尾。理论上界 = 309 位整数 + 点 + 512 精度上限 + 符号
+      // + NUL ≈ 824；1024 覆盖全部合法 spec 域
+      char b[1024];
       // '#' 备选形式走 printf 旗标（%#.0f→"3."、%#g→保尾零；'#e' 仅补 '.'）。E/G 直接
       // 复用字母；F 沿用小写 f——数位相同，仅 inf/nan 大小写之别（msvcrt 无 %F）
       char fb[8]; uint32_t fq = 0;
@@ -302,7 +305,7 @@ Str* format_value(VM& vm, Value v, Str* spec) {
         pyl_error(vm, EXC_VALUE, "Unknown format code '%%' for object of type '%s'", pyl_type_name(vm, v));
       if (zflag && d == 0.0) d = 0.0;  // 同 f 族
       if (prec < 0) prec = 6;
-      char b[640];
+      char b[1024];  // 同 f 族：×100 多一位整数，825 上界仍在 1024 内
       char fb[10]; uint32_t fq = 0;
       fb[fq++] = '%';
       if (alt) fb[fq++] = '#';
