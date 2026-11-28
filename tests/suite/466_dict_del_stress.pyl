@@ -1,0 +1,154 @@
+# 466 — dict/set 删除路径随机压力（2026-11-28 批次5A-A2：dict_del_at 哈希重探 / head 游标 / 尾部死槽回收）
+# 混合键类型（int/str/tuple/float/自定义 __hash__ 强碰撞/frozenset），随机 add/pop/remove/discard/
+# popitem/排空，途中触发扩容与压缩 rehash；每步核对 len，周期性核对全量成员关系与值。
+# 模型键用 repr(k)——frozenset 元素按升序构造，相等集合的 repr 才一致（本引擎 repr 序随插入序）。
+# 期望值由 CPython 3.15.2 生成。
+# 另：set.pop 取出顺序须保持"条目序里最先存活的元素"（常见形态与 CPython 同）。
+
+
+class K:
+    def __init__(self, v):
+        self.v = v
+
+    def __hash__(self):
+        return hash(self.v) & 0xFF  # 只留 8 位：大量碰撞，探测链很长
+
+    def __eq__(self, o):
+        return isinstance(o, K) and o.v == self.v
+
+    def __repr__(self):
+        return 'K(%r)' % (self.v,)
+
+
+def key(i, m):
+    t = i % m
+    if t == 0:
+        return i
+    if t == 1:
+        return 's%d' % (i // m)
+    if t == 2:
+        return (i // m, 't')
+    if t == 3:
+        return float(i) + 0.5
+    if t == 4:
+        return K(i // m)
+    if t == 5:
+        # 元素按升序构造：相等的集合 repr 才一致（本引擎 repr 序随插入序、CPython 随哈希槽——
+        # (1,4) 与 (4,1) 在本引擎是两个 repr，拿 repr 当模型键会误报）
+        a, b = i % 7, i // m
+        return frozenset((a, b)) if a <= b else frozenset((b, a))
+    return K(i)
+
+
+def check(d, ref, m, where):
+    if len(d) != len(ref):
+        return 'LEN %s: %d vs %d' % (where, len(d), len(ref))
+    for i in range(500):
+        k = key(i, m)
+        got = k in d
+        want = repr(k) in ref
+        if got != want:
+            return 'MEMB %s: %r in d = %s, want %s' % (where, k, got, want)
+        if want and not isinstance(d, set):
+            v = d[k]
+            if v != ref[repr(k)]:
+                return 'VAL %s: %r -> %r, want %r' % (where, k, v, ref[repr(k)])
+    return None
+
+
+out = []
+for m in (1, 2, 3, 4, 5, 6):
+    for mode in ('dict', 'set'):
+        isdict = mode == 'dict'
+        d = {} if isdict else set()
+        ref = {}
+        s = 12345 + m * 7
+        err = None
+        for step in range(4000):
+            s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+            op = s % 12
+            k = key((s >> 8) % 500, m)
+            rk = repr(k)
+            if op < 6:
+                if isdict:
+                    d[k] = step
+                else:
+                    d.add(k)
+                ref[rk] = step
+            elif op < 8:
+                if rk in ref:
+                    if isdict:
+                        v = d.pop(k)
+                        if v != ref[rk]:
+                            err = 'POPVAL step %d' % step
+                            break
+                    else:
+                        d.remove(k)
+                    del ref[rk]
+                else:
+                    if isdict:
+                        got = d.pop(k, 'DFLT')
+                    else:
+                        d.discard(k)
+                        got = None
+                    if isdict and got != 'DFLT':
+                        err = 'POPMISS step %d' % step
+                        break
+            elif op < 10:
+                if ref:
+                    if isdict:
+                        k2, v2 = d.popitem()
+                        rk2 = repr(k2)
+                    else:
+                        k2 = d.pop()
+                        rk2 = repr(k2)
+                    if rk2 not in ref:
+                        err = 'POPITEM-UNKNOWN step %d %r' % (step, k2)
+                        break
+                    del ref[rk2]
+                elif (isdict and d.pop(k, 'X') != 'X') or (not isdict and len(d)):
+                    err = 'NONEMPTY step %d' % step
+                    break
+            elif op == 10 and ref:
+                # 排空一半（set.pop / dict.popitem 走 dict_del_at；途中触发压缩 rehash）
+                for _ in range(len(ref) // 2):
+                    if isdict:
+                        k2, v2 = d.popitem()
+                    else:
+                        k2 = d.pop()
+                    del ref[repr(k2)]
+            if len(d) != len(ref):
+                err = 'LEN step %d' % step
+                break
+            if step % 97 == 0:
+                err = check(d, ref, m, 'step %d' % step)
+                if err:
+                    break
+        if not err:
+            err = check(d, ref, m, 'final')
+        out.append('%d %s %s' % (m, mode, err or 'OK len=%d' % len(d)))
+# 纯排空（基准形态）+ 大表
+big = set(range(20000))
+n = 0
+while big:
+    big.pop()
+    n += 1
+out.append('drain set %d %s' % (n, len(big)))
+bigd = {}
+for i in range(20000):
+    bigd['k%d' % i] = i
+acc = 0
+for i in range(20000):
+    acc += bigd.pop('k%d' % i)
+out.append('drain dict %d %s' % (acc, len(bigd)))
+bigk = {}
+for i in range(5000):
+    bigk[K(i)] = i
+acc = 0
+while bigk:
+    k2, v2 = bigk.popitem()
+    acc += v2
+out.append('drain K %d %s' % (acc, len(bigk)))
+print('\n'.join(out))
+x = {9, 2, 1}
+print("setpop order:", x.pop(), sorted(x), set(range(10)).pop())

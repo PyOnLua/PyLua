@@ -142,9 +142,13 @@ Tuple* pyl_new_tuple(VM& vm, const Value* items, uint32_t n) {
   return t;
 }
 Dict* pyl_new_dict_tmp(VM& vm) {
+  // head 游标占 elive 后的对齐填充，sizeof(Dict) 仍为 72（2026-11-28 实测 elive@32、index@40）。
+  // 勿在此加 static_assert(sizeof(Dict)==72)：tools/reentry_map.py 关键字表无 static_assert，
+  // 会把它当未解析调用 → 本函数判重入 → gc_alloc/pyl_throw_oom 整簇翻红、R19 连锁误报 193 项
   Dict* d = (Dict*)gc_alloc_tmp(vm, T_DICT, sizeof(Dict));
   d->entries = nullptr; d->index = nullptr;
   d->ecap = d->esize = d->elive = d->icap = d->dead = 0;
+  d->head = 0;
   d->gen = 0;
   d->version = 0;  // 未初始化读修复（2026-11-23）：gc_alloc 不清零，此前漏初始化
   d->generic = 0;  // 同上：条目块无哈希备注区（首个备注键入表时才转布局）
@@ -970,6 +974,7 @@ static void dict_rehash(VM& vm, Dict* d, uint32_t new_ecap) {
   if (d->index) vm.alloc_fn(vm.alloc_ud, d->index, d->icap * sizeof(uint32_t), 0);
   d->entries = ne; d->ecap = new_ecap; d->esize = n; d->elive = n;
   d->index = ni; d->icap = nicap; d->dead = 0;
+  d->head = 0;    // 条目已压实：[0, esize) 全存活
   d->gen++;
 }
 
@@ -983,9 +988,75 @@ void dict_clear(VM& vm, Dict* d) {
   if (d->index) vm.alloc_fn(vm.alloc_ud, d->index, d->icap * sizeof(uint32_t), 0);
   d->index = nullptr;
   d->ecap = d->esize = d->elive = d->icap = d->dead = 0;
+  d->head = 0;
   d->generic = 0;
   d->gen++;      // 结构变化：进行中的迭代器失效
   d->version++;  // 内容变化：内联缓存失效
+}
+
+// 下标删时定位索引槽（2026-11-28 批次5A-A2）。原先对整张索引表线性扫（"下标→槽没有反查
+// 表"）：大表排空 O(n²)——2 万元素 dict 逐键 pop 实测 0.15s（CPython 0.0006s）。
+// 小表（≤ DICT_TOMB_SCAN_ICAP 槽）仍全表扫：几十纳秒、可向量化，比取哈希再探测还便宜
+//（小字典 pop 基准回退 13% 的教训）。大表走哈希重探：槽位由 home=(uint32_t)h & (icap-1)
+// 起线性探测的第一个可用位决定，槽只会 空→占用 / 占用→墓碑（或墓碑→占用），探测链上空槽
+// 永不出现在占用槽之前 → 自 home 走到"指向本条目的槽"必先于任何空槽。
+// 哈希取法（都不跑用户代码——dict_del_at 的"全程不重入"契约不动）：备注键读备注区里入表
+// 时记下的哈希（dict_set/dict_rehash 都写）；其余键 hash_plain（与入表的 pyl_hash 数值
+// 口径逐分支相同）。链断（口径不符的防御分支）回退全表扫。返回 true=已立墓碑
+constexpr uint32_t DICT_TOMB_SCAN_ICAP = 128;
+static bool dict_tomb_slot(VM& vm, Dict* d, uint32_t ei) {
+  if (d->icap <= DICT_TOMB_SCAN_ICAP) {
+    for (uint32_t j = 0; j < d->icap; j++)
+      if (d->index[j] == ei + 1) { d->index[j] = DICT_TOMB; return true; }
+    return false;
+  }
+  Value k = d->entries[ei].k;
+  uint64_t h = (d->generic && key_needs_memo(k)) ? dict_memo(d)[ei] : hash_plain(vm, k);
+  const uint32_t mask = d->icap - 1;
+  uint32_t j = (uint32_t)h & mask;
+  for (uint32_t n = 0; n < d->icap; n++) {
+    uint32_t s = d->index[j];
+    if (s == ei + 1) { d->index[j] = DICT_TOMB; return true; }
+    if (!s) break;
+    j = (j + 1) & mask;
+  }
+  for (j = 0; j < d->icap; j++)  // 兜底：全表找指向本条目的索引槽
+    if (d->index[j] == ei + 1) { d->index[j] = DICT_TOMB; return true; }
+  return false;
+}
+
+// 条目区两头整理（2026-11-28 批次5A-A2）。条目数组追加式、下标 ≥ esize 的槽无人引用（索引表里
+// 它们已是墓碑；GC 遍历/序列化/校验都以 esize 为界且只看活条目）。与 head 游标（pyl.h Dict 注）
+// 配套：set.pop 自 head 取、dict.popitem 自尾取——两头都不再重扫死槽，每槽至多越过一次，均摊
+// O(1)。原 set.pop 自首扫死前缀 / popitem 自尾扫死后缀，排空 O(n²)。尾部回收止于 head：保住
+// "head<esize ⇒ 首末条目皆存活"。dead 不随回收减：它自本轮起计"索引表墓碑数"（见下）
+static inline void dict_trim_tail(Dict* d) {
+  while (d->esize > d->head && d->entries[d->esize - 1].k == VAL_UNDEF) d->esize--;
+}
+
+// 删除后的整理（dict_del / dict_del_at / dict_del_str 三处删除点共用；ei=刚删的条目下标）。
+// 不变式一（条目区，见 pyl.h Dict 注）：[0,head) 全死；head<esize ⇒ entries[head] 与
+// entries[esize-1] 皆存活。头部条目被删时游标越过其后的死槽。
+// 不变式二：**elive + dead ≤ icap / 2**——索引表非空槽（占用+墓碑）至多半表，探测环必遇空槽。
+// 基线由"墓碑数 ≤ 死条目数 ≤ esize ≤ ecap ≤ icap/2"天然成立；尾部回收后 esize 不再给墓碑数
+// 设上限（条目数组永不满 → 永不扩容重建），插删交错下墓碑+占用槽可填满整表，探测环
+// while (d->index[j]) 遇不到空槽即死循环（压力探针实锤：一串 popitem 之后再 pop 卡死）。
+// 故显式守护：越线即压缩重建（同容量 rehash 丢弃全部墓碑）。原"dead > elive && dead > 8"
+// 的条目区整理规则保留（插入侧的另一半见 dict_guard_tombs）
+static inline void dict_after_delete(VM& vm, Dict* d, uint32_t ei) {
+  if (ei == d->head)
+    while (d->head < d->esize && d->entries[d->head].k == VAL_UNDEF) d->head++;
+  dict_trim_tail(d);
+  if ((d->dead > d->elive && d->dead > 8) || d->elive + d->dead > d->icap / 2)
+    dict_rehash(vm, d, d->ecap);
+}
+
+// 插入前的墓碑守护（dict_set / dict_set_str）：同一不变式 elive+dead ≤ icap/2 的另一半。
+// 删除后 elive+dead 可恰好到线，随后只插不删时 elive 继续涨——而条目数组经尾部回收后永不满、
+// "满则扩容重建"不再触发，再插即越线直至填满。dead==0 时 elive ≤ ecap ≤ icap/2 恒成立，
+// 直接放行（常规路径零成本）；否则将达半表即先压缩重建（丢墓碑，不跑用户代码）
+static inline void dict_guard_tombs(VM& vm, Dict* d) {
+  if (d->dead && d->elive + d->dead >= d->icap / 2) dict_rehash(vm, d, d->ecap);
 }
 
 // 按条目下标删除（2026-11-25，审核报告"致命 28"）。dict.pop / set.pop 原先"先 dict_get 定位、
@@ -995,14 +1066,13 @@ void dict_clear(VM& vm, Dict* d) {
 // 没有跑过用户代码）；失效的下标（已死 / 越界）静默忽略
 void dict_del_at(VM& vm, Dict* d, uint32_t ei) {
   if (ei >= d->esize || d->entries[ei].k == VAL_UNDEF) return;
-  for (uint32_t j = 0; j < d->icap; j++)  // 找指向本条目的索引槽，立墓碑（下标→槽没有反查表，线性扫）
-    if (d->index[j] == ei + 1) { d->index[j] = DICT_TOMB; break; }
+  dict_tomb_slot(vm, d, ei);
   d->entries[ei].k = VAL_UNDEF;  // 死槽（迭代时跳过；rehash 时压缩）
   d->elive--;
   d->dead++;
   d->gen++;
   d->version++;
-  if (d->dead > d->elive && d->dead > 8) dict_rehash(vm, d, d->ecap);  // 与 dict_del 同阈值
+  dict_after_delete(vm, d, ei);
 }
 
 // 条目块转成带备注区的布局（既有序量都不是备注键——它们的备注位留 0 不读）。
@@ -1067,6 +1137,7 @@ restart:
   // 重探计数（2026-11-25，审核报告"致命 10"）：__eq__ 每次调用都改表时重探无法收敛——上限处报错
   if (++tries > 64) pyl_error(vm, EXC_RUNTIME, "dictionary mutated during lookup");
   if (d->icap == 0) dict_rehash(vm, d, 8);  // 键的 __hash__ / 探测中的 __eq__ 把表清空了：重建（空的）索引表
+  dict_guard_tombs(vm, d);  // 非空槽将达半表先压缩（墓碑不变式的插入半边，见其头注）
   const uint64_t gen0 = d->gen;  // 探测期间结构是否被 __eq__ 改动（64 位不截断）
   uint32_t j = (uint32_t)h & (d->icap - 1);
   while (d->index[j]) {  // nokeep: 探测环每轮只调 pyl_eq 取布尔，本轮不产出对象
@@ -1160,7 +1231,7 @@ restart:
         d->elive--; d->dead++;
         d->gen++;
         d->version++;
-        if (d->dead > d->elive && d->dead > 8) dict_rehash(vm, d, d->ecap);
+        dict_after_delete(vm, d, ei);
         return true;
       }
     }
@@ -1215,6 +1286,7 @@ int32_t dict_find_index_str(VM& vm, Dict* d, Str* k) {
 }
 void dict_set_str(VM& vm, Dict* d, Str* k, Value v) {
   if (d->ecap == 0) dict_rehash(vm, d, 8);
+  dict_guard_tombs(vm, d);  // 本路径落位可复用墓碑、不靠条目数组满来重建——守护尤须在探测之前
   uint32_t slot;
   int32_t ei = dict_probe_str(d, k, &slot);
   Value kv = v_ptrv(k);
@@ -1228,6 +1300,9 @@ void dict_set_str(VM& vm, Dict* d, Str* k, Value v) {
   // 落位：探测环上第一个空槽或墓碑（探测核未命中 ⇒ 环上必有）
   uint32_t j = k->hash & (d->icap - 1);
   while (d->index[j] && d->index[j] != DICT_TOMB) j = (j + 1) & (d->icap - 1);
+  // 复用墓碑槽：dead 自批次5A-A2 起计"索引表墓碑数"（见 dict_after_delete），占用化即减一
+  //——唯一一处墓碑→占用的转换（apicheck 档 dict 索引账目审计 tomb==dead 实锤漏账）
+  if (d->index[j]) d->dead--;
   d->entries[d->esize] = {kv, v};  // 键是 str：非备注键，不写备注区
   d->index[j] = d->esize + 1;
   d->esize++; d->elive++;
@@ -1245,7 +1320,7 @@ bool dict_del_str(VM& vm, Dict* d, Str* k) {
   d->elive--; d->dead++;
   d->gen++;
   d->version++;
-  if (d->dead > d->elive && d->dead > 8) dict_rehash(vm, d, d->ecap);
+  dict_after_delete(vm, d, (uint32_t)ei);
   return true;
 }
 bool set_add_str(VM& vm, Set* s, Str* k) {

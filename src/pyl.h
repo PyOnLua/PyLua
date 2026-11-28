@@ -196,6 +196,12 @@ struct Entry     { Value k; Value v; };
 // 条目按下标平行），记"备注键"入表时算好的哈希。只有含备注键（见 object.cpp key_needs_memo）
 // 的字典才转成这个布局，普通字典零开销；占 version 之后的尾部填充，sizeof(Dict) 不变
 struct Dict      { GCObject h; Entry* entries; uint32_t ecap; uint32_t esize; uint32_t elive;
+                   // head：首个可能存活的条目下标（[0,head) 全死；head<esize ⇒ entries[head] 与
+                   // entries[esize-1] 均存活）。set.pop 自此起扫、dict.popitem 自尾取——两头的
+                   // 死槽各自不再重扫，均摊 O(1)（2026-11-28 批次5A-A2；占 elive 后的对齐填充，
+                   // sizeof(Dict) 不变）。维护点：pyl_new_dict / dict_clear / dict_rehash 置 0，
+                   // dict_after_delete 前移
+                   uint32_t head;
                    uint32_t* index; uint32_t icap; uint32_t dead; uint64_t gen; uint32_t version;
                    uint8_t generic; };
 // version：内容版本（set/del ++），内联缓存失效依据

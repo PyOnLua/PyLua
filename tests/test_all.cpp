@@ -2352,6 +2352,128 @@ static int64_t fs_naive(const char* s, int64_t n, const char* p, int64_t m,
   }
   return cnt;
 }
+// dict 删除路径整理（2026-11-28 批次5A-A2）：dict_del_at 哈希重探 / head 游标 / 尾部死槽回收 /
+// 墓碑不变式。逐操作核对两组不变式（判据同 gc_debug_validate 的字典审计——那边只在 apicheck
+// 档跑，这里 release 档的单测也常跑）：
+//  ① 条目区：[0,head) 全死；head ≤ esize；head<esize ⇒ entries[head] 与 entries[esize-1] 存活
+//     （set.pop 自 head 取 / dict.popitem 自尾取的均摊 O(1) 前提）
+//  ② 索引表：占用槽 = elive、墓碑 = dead、elive+dead ≤ icap/2（探测环靠空槽终止；插删交错下
+//     墓碑填满整表即死循环——本轮实施中实锤过，头号回归点）
+// 场景：通用插入/按键删/按下标删+交错插入/popitem 排空/set.pop 排空（保持条目序）/
+//       字符串键变体（复用墓碑槽 dead 须减）/元组备注键（dict_del_at 读备注区哈希）
+static void test_dict_del_cursor() {
+  mark("[ddc] enter\n");
+  FailAlloc fa; fa.fail = 0;
+  VM* vm = vm_create(fa_alloc, &fa);
+  auto audit = [&](Dict* d) {
+    bool ok = d->head <= d->esize;
+    for (uint32_t i = 0; ok && i < d->head; i++) ok = d->entries[i].k == VAL_UNDEF;
+    if (ok && d->head < d->esize)
+      ok = d->entries[d->head].k != VAL_UNDEF && d->entries[d->esize - 1].k != VAL_UNDEF;
+    uint32_t occ = 0, tomb = 0;
+    for (uint32_t j = 0; j < d->icap; j++) {
+      uint32_t sl = d->index[j];
+      if (sl == 0xFFFFFFFFu) tomb++;  // DICT_TOMB（object.cpp 内部常量）
+      else if (sl) {
+        occ++;
+        ok = ok && sl <= d->esize && d->entries[sl - 1].k != VAL_UNDEF;
+      }
+    }
+    ok = ok && occ == d->elive && tomb == d->dead && d->elive + d->dead <= d->icap / 2;
+    CHECK(ok);
+  };
+  // A. 通用路径：3000 个 int 键逐个插入（多次扩容重建）
+  Dict* d = pyl_new_dict(*vm);
+  uint32_t p_d = gc_pin(*vm, v_ptrv(d));
+  for (int i = 0; i < 3000; i++) { dict_set(*vm, d, v_int48(i * 7), v_int48(i)); audit(d); }
+  CHECK(d->elive == 3000);
+  // B. 按键删：隔三删一
+  for (int i = 0; i < 3000; i += 3) { CHECK(dict_del(*vm, d, v_int48(i * 7))); audit(d); }
+  CHECK(d->elive == 2000);
+  // C. 再插（扩容重建、墓碑清零）
+  for (int i = 0; i < 1500; i++) { dict_set(*vm, d, v_int48(100000 + i), v_int48(i)); audit(d); }
+  CHECK(d->elive == 3500);
+  // D. 按下标删（dict.pop 路径：定位一次 + dict_del_at）+ 交错插入（墓碑累积、触发半表守护）
+  for (int i = 1; i < 3000; i += 3) {
+    int32_t ei = dict_find_index(*vm, d, v_int48(i * 7));
+    CHECK(ei >= 0);
+    dict_del_at(*vm, d, (uint32_t)ei);
+    audit(d);
+    if (i % 2) { dict_set(*vm, d, v_int48(200000 + i), v_int48(i)); audit(d); }
+  }
+  // E. popitem 排空：尾部不堆死槽 ⇒ 末位即活条目
+  while (d->elive) {
+    int64_t i = (int64_t)d->esize - 1;
+    CHECK(i >= 0 && d->entries[i].k != VAL_UNDEF);
+    dict_del_at(*vm, d, (uint32_t)i);
+    audit(d);
+  }
+  // 排空后：死条目 ≤ 8 时不触发压缩（与改动前同）——不要求 esize 归零，只要求"其下全死"的
+  // head 走到 esize（elive==0 ⇒ head<esize 不可能，因为 head<esize 时 entries[head] 须存活）
+  CHECK(d->elive == 0 && d->head == d->esize);
+  // F. set.pop 排空：自 head 取，保持条目序里最先存活的元素（set(range(n)).pop() 依次 0,1,2…）
+  for (int i = 0; i < 500; i++) dict_set(*vm, d, v_int48(i), v_int48(i));
+  audit(d);
+  for (int expect = 0; expect < 500; expect++) {
+    CHECK(d->head < d->esize && d->entries[d->head].k == v_int48(expect));
+    dict_del_at(*vm, d, d->head);
+    audit(d);
+  }
+  CHECK(d->elive == 0);
+  // D2. 插入侧半表守护（dict_guard_tombs）：尾部排空一半——条目数组已收缩、墓碑全留在索引表
+  //     里（elive+dead 恰在半表线之下）——之后只插不删，越线时须先压缩重建。去掉该守护本段
+  //     即红（阳性验证过）；没有它表也不会填满（负载至多 75% 即扩容重建），红的是半表不变式
+  Dict* d2 = pyl_new_dict(*vm);
+  uint32_t p_d2 = gc_pin(*vm, v_ptrv(d2));
+  for (int i = 0; i < 2000; i++) dict_set(*vm, d2, v_int48(300000 + i), v_int48(i));
+  for (int i = 0; i < 1000; i++) {  // popitem 式自尾删 1000：恰好不触发"dead > elive"压缩
+    CHECK(d2->entries[d2->esize - 1].k != VAL_UNDEF);
+    dict_del_at(*vm, d2, d2->esize - 1);
+  }
+  audit(d2);
+  CHECK(d2->elive == 1000 && d2->dead == 1000 && d2->esize == 1000);
+  for (int i = 0; i < 1500; i++) { dict_set(*vm, d2, v_int48(400000 + i), v_int48(i)); audit(d2); }
+  CHECK(d2->elive == 2500);
+  // G. 字符串键变体：落位复用墓碑槽（dead 须随之减）；插入侧半表守护在探测之前
+  List* keep = pyl_new_list(*vm);
+  uint32_t p_keep = gc_pin(*vm, v_ptrv(keep));
+  Dict* s = pyl_new_dict(*vm);
+  uint32_t p_s = gc_pin(*vm, v_ptrv(s));
+  Str* names[64];
+  for (int i = 0; i < 64; i++) {
+    names[i] = pyl_str_fmt(*vm, "k%d", i);
+    list_push(*vm, keep, v_ptrv(names[i]));
+  }
+  for (int round = 0; round < 60; round++) {
+    for (int i = 0; i < 64; i++) { dict_set_str(*vm, s, names[i], v_int48(i)); audit(s); }
+    int lo = (round % 2) * 32;
+    for (int i = lo; i < lo + 32; i++) { CHECK(dict_del_str(*vm, s, names[i])); audit(s); }
+  }
+  CHECK(s->elive == 32);
+  // H. 元组备注键：dict_del_at 读备注区哈希重探（新建等值元组定位——不跑用户代码）
+  Dict* t = pyl_new_dict(*vm);
+  uint32_t p_t = gc_pin(*vm, v_ptrv(t));
+  auto tup = [&](int i) {
+    Value kv[2] = {v_int48(i / 10), v_int48(i % 10)};
+    return v_ptrv(pyl_new_tuple(*vm, kv, 2));
+  };
+  for (int i = 0; i < 300; i++) {
+    Value key = tup(i);
+    list_push(*vm, keep, key);
+    dict_set(*vm, t, key, v_int48(i));
+    audit(t);
+  }
+  CHECK(t->generic == 1 && t->elive == 300);
+  for (int i = 0; i < 300; i++) {
+    int32_t ei = dict_find_index(*vm, t, tup(i));
+    CHECK(ei >= 0);
+    dict_del_at(*vm, t, (uint32_t)ei);
+    audit(t);
+  }
+  CHECK(t->elive == 0);
+  (void)p_d; (void)p_d2; (void)p_keep; (void)p_s; (void)p_t;
+  mark("[ddc] done\n");
+}
 static void test_str_fastsearch() {
   using namespace strfind;
   static char hay[64000], nd[24000];
@@ -2474,6 +2596,7 @@ int main(int argc, char** argv) {
     {"plc_meta_roundtrip", test_plc_meta_roundtrip},
     {"memview_gc", test_memview_gc},
     {"str_fastsearch", test_str_fastsearch},
+    {"dict_del_cursor", test_dict_del_cursor},
   };
   for (const Entry& e : T) {
     bool run = argc <= 1;
