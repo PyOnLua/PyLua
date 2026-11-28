@@ -1533,7 +1533,7 @@ static Bytes* mv_to_bytes_flat(VM& vm, MemView* m, bool fortran) {
   Bytes* out = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + (size_t)total);
   out->len = (uint32_t)total;
   if (m->len == 0) {
-    out->hash = str_hash(out->data, 0);
+    out->hash = 0;  // 惰性（批次5B-B3）
     return out;
   }
   if ((m->contig & 1) && !fortran) {
@@ -1559,7 +1559,7 @@ static Bytes* mv_to_bytes_flat(VM& vm, MemView* m, bool fortran) {
       memcpy(w + (size_t)i * m->itemsize, p, m->itemsize);
     }
   }
-  out->hash = str_hash(out->data, out->len);
+  out->hash = 0;  // 惰性（批次5B-B3）
   return out;
 }
 // ND 嵌套 tolist：递归子层与 unpack 只做纯分配（gc_alloc/list_push 扩容不收集；分配失败

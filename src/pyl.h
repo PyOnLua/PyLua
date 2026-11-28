@@ -521,6 +521,10 @@ enum : uint8_t {
 // 才置位；minor 的第一轮循环消费时清位；major 的整程清扫给每个幸存对象清位（major 收尾会
 // 把两个缓冲整体丢弃，条目对象届时可能已释放，不能回去挨个清）。见 docs/内存管理.md §3.6
 constexpr uint16_t GC_REM_T1 = (uint16_t)1 << 8;
+// 惰性哈希就绪位（2026-11-28 批次5B-B3）：Str 原生串 / Bytes 的 hash 字段"已算出"标志。
+// GC 对 marked 的全部写入是掩码式（位 9 幸存——GC_INTERNED 位 5 同型先例；gc_alloc 全量
+// 赋值天然清 0 = 未算）。驻留串（pyl_str_new 全路径）恒急算不受此位约束
+constexpr uint16_t GC_HASH_OK = (uint16_t)1 << 9;
 inline bool gc_is_old(GCObject* o) { return (o->marked & GC_AGE_MASK) >= AGE_OLD; }
 
 // 增量 major 状态机（v0.10；D7 单线程——安全点交错步进，非并发）：
@@ -886,6 +890,22 @@ inline uint32_t str_hash(const char* p, uint32_t n) {
   uint64_t h = 1469598103934665603ull;
   for (uint32_t i = 0; i < n; i++) { h ^= (uint8_t)p[i]; h *= 1099511628211ull; }
   return (uint32_t)(h ^ (h >> 32));
+}
+// 惰性哈希取值（批次5B-B3）：flag 未置则现算并置。纯内存写、非 GC 点、无用户代码——任何
+// 语境可调。驻留串的 hash 恒已算（构造即算），此函数对其是直通
+inline uint32_t str_hash_lazy(Str* s) {
+  if (!(s->h.marked & GC_HASH_OK)) {
+    s->hash = str_hash(s->data, s->len);
+    s->h.marked |= GC_HASH_OK;
+  }
+  return s->hash;
+}
+inline uint32_t bytes_hash_lazy(Bytes* b) {
+  if (!(b->h.marked & GC_HASH_OK)) {
+    b->hash = str_hash(b->data, b->len);
+    b->h.marked |= GC_HASH_OK;
+  }
+  return b->hash;
 }
 inline bool str_eq(Str* a, Str* b) {
   if (a == b) return true;

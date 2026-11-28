@@ -205,7 +205,7 @@ static Value zn_read(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!mz_zip_reader_extract_to_mem(arc, (mz_uint)idx, b->data, st.m_uncomp_size, 0))
     pyl_error(vm, EXC_VALUE, "zip: extract failed for '%s' in '%s' (%s)", e->data, p->data,
               mz_zip_get_error_string(mz_zip_get_last_error(arc)));
-  b->hash = str_hash(b->data, len);
+  b->hash = 0;  // 惰性（批次5B-B3）
   return v_ptrv(b);
 }
 

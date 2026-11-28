@@ -815,7 +815,7 @@ Value file_readline_value(VM& vm, File* f) {
 // ---------------- bytes / bytearray（v0.10）----------------
 Bytes* pyl_new_bytes(VM& vm, const void* p, uint32_t n) {
   Bytes* b = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + n);
-  b->hash = str_hash((const char*)p, n);
+  b->hash = 0;  // 惰性（批次5B-B3）
   b->len = n;
   if (n) memcpy(b->data, p, n);
   return b;
@@ -834,7 +834,7 @@ Bytes* pyl_bytes_concat(VM& vm, const void* a, uint32_t an,
   if (an) memcpy(out->data, a, an);
   if (bn) memcpy(out->data + an, b, bn);
   out->len = n;
-  out->hash = str_hash(out->data, out->len);
+  out->hash = 0;  // 惰性（批次5B-B3）
   return out;
 }
 
@@ -933,7 +933,7 @@ static uint64_t hash_plain(VM& vm, Value v) {
   if (!v_is_ptr(v)) return mix64(v);
   GCObject* o = v_ptr(v);
   switch (o->tt) {
-    case T_STR: return ((Str*)o)->hash;
+    case T_STR: return str_hash_lazy((Str*)o);  // 惰性（批次5B-B3）
     case T_INT64: return mix64((uint64_t)((Int64*)o)->v);
     case T_BIGINT: {  // 肢字节 FNV-1a + 符号（表示域互斥 → 无跨表示一致哈希要求）
       BigInt* b = (BigInt*)o;
@@ -955,7 +955,7 @@ static uint64_t hash_plain(VM& vm, Value v) {
       }
       return (uint32_t)(h ^ (h >> 32));
     }
-    case T_BYTES: return ((Bytes*)o)->hash;
+    case T_BYTES: return bytes_hash_lazy((Bytes*)o);  // 惰性（批次5B-B3）
     case T_U32STR: return ((U32Str*)o)->hash;  // 同文本 str 同值（键/元素互通）
     default: return mix64((uintptr_t)o);  // 函数/原生/模块等：identity
   }
@@ -1284,7 +1284,7 @@ Value dict_or_none(VM& vm, Dict* d, Value k) {
 // 路径的键位拷贝 + restart 重验。返回条目下标（-1 未命中）；slot 回带命中的索引槽
 static int32_t dict_probe_str(Dict* d, Str* k, uint32_t* slot) {
   if (d->elive == 0) return -1;
-  uint32_t j = k->hash & (d->icap - 1);
+  uint32_t j = str_hash_lazy(k) & (d->icap - 1);  // 惰性（批次5B-B3；两处：probe/set 落位
   while (d->index[j]) {
     if (d->index[j] != DICT_TOMB) {
       uint32_t ei = d->index[j] - 1;
@@ -1327,7 +1327,7 @@ void dict_set_str(VM& vm, Dict* d, Str* k, Value v) {
   }
   if (d->esize == d->ecap) dict_rehash(vm, d, d->ecap * 2);
   // 落位：探测环上第一个空槽或墓碑（探测核未命中 ⇒ 环上必有）
-  uint32_t j = k->hash & (d->icap - 1);
+  uint32_t j = str_hash_lazy(k) & (d->icap - 1);  // 惰性（批次5B-B3；两处：probe/set 落位
   while (d->index[j] && d->index[j] != DICT_TOMB) j = (j + 1) & (d->icap - 1);
   // 复用墓碑槽：dead 自批次5A-A2 起计"索引表墓碑数"（见 dict_after_delete），占用化即减一
   //——唯一一处墓碑→占用的转换（apicheck 档 dict 索引账目审计 tomb==dead 实锤漏账）
@@ -3530,7 +3530,7 @@ static Value slice_container(VM& vm, Value obj, Slice* sl) {
         if (i >= 0 && i < (int64_t)n) out->data[w++] = (char)src[i];
       }
       out->len = w;
-      out->hash = str_hash(out->data, w);
+      out->hash = 0;  // 惰性（批次5B-B3）
       return v_ptrv(out);
     }
     ByteArray* out = pyl_new_bytearray(vm, nullptr, 0);
@@ -4238,7 +4238,7 @@ void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
             for (uint32_t i2 = 0; i2 < rm->len; i2++)
               memcpy(tb->data + i2 * rm->itemsize, mv_elem1(rm, (int64_t)i2), rm->itemsize);
             tb->len = rm->len * rm->itemsize;
-            tb->hash = str_hash(tb->data, tb->len);
+            tb->hash = 0;  // 惰性（批次5B-B3）
             rdata = (const uint8_t*)tb->data;
           } else {
             rdata = rm->data;

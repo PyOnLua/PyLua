@@ -727,7 +727,7 @@ static Value seq_repeat(VM& vm, Value a, int64_t n) {
       for (uint64_t off = 0; off < (uint64_t)n; off++)
         memcpy(out->data + off * len, v_bl_data(a), (size_t)len);
       out->len = (uint32_t)total;
-      out->hash = str_hash(out->data, out->len);
+      out->hash = 0;  // 惰性（批次5B-B3）
       return v_ptrv(out);
     }
     case T_BYTEARRAY: {
@@ -1711,7 +1711,7 @@ static Value bytes_ctor(VM& vm, bool mut, uint32_t args_base, Value a0, int narg
     Bytes* b = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + (size_t)n);
     if (n) memset(b->data, 0, (size_t)n);
     b->len = (uint32_t)n;
-    b->hash = str_hash(b->data, b->len);
+    b->hash = 0;  // 惰性（批次5B-B3）
     return v_ptrv(b);
   }
   // 迭代组装：先入 bytearray（跨迭代挂根），immutable 收尾一次转 Bytes

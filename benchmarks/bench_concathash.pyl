@@ -1,0 +1,73 @@
+# bench_concathash — str/bytes 构建密集（B3 惰性哈希收益面）A/B 专用
+# 拼接产物/form at 产物/bytes 构造均不再急算 FNV；作键时才算。
+import time
+
+N = 200000
+
+
+def best_of(fn):
+    best = 1e9
+    r = None
+    for _ in range(3):
+        t0 = time.time()
+        r = fn()
+        dt = time.time() - t0
+        if dt < best:
+            best = dt
+    return best, r
+
+
+def concat_build():
+    acc = 0
+    for i in range(N):
+        s = 'v%06d' % i + 'x' * 60
+        acc += len(s)
+    return acc
+
+
+def fmt_build():
+    acc = 0
+    for i in range(N // 2):
+        s = '%s-%06d' % ('y' * 60, i)
+        acc += len(s)
+    return acc
+
+
+def bytes_build():
+    acc = 0
+    for i in range(N // 2):
+        b = ('v%06d' % i).encode() + b'x' * 60
+        acc += len(b)
+    return acc
+
+
+def split_build():
+    src = ','.join(['item%05d' % (i % 97) for i in range(2000)])
+    acc = 0
+    for _ in range(150):
+        parts = src.split(',')
+        acc += len(parts)
+    return acc
+
+
+def keyed_use():
+    d = {}
+    for i in range(50000):
+        d['key%06d' % i + 'p' * 50] = i
+    acc = 0
+    for i in range(0, 50000, 7):
+        acc += d.get('key%06d' % i + 'p' * 50, -1)
+    return acc + len(d)
+
+
+t, c1 = best_of(concat_build)
+print('concat100k=%.6f' % t)
+t, c2 = best_of(fmt_build)
+print('fmt50k=%.6f' % t)
+t, c3 = best_of(bytes_build)
+print('bytes50k=%.6f' % t)
+t, c4 = best_of(split_build)
+print('split150=%.6f' % t)
+t, c5 = best_of(keyed_use)
+print('keyed50k=%.6f' % t)
+print('chk=%d.%d.%d.%d.%d' % (c1, c2, c3, c4, c5))
