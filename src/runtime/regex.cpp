@@ -28,6 +28,9 @@ constexpr uint32_t RE_DEPTH_LIMIT = 8000;
 // 解析期嵌套深度帽（CPython re._parser MAXDEPTH 同位；3.12 取 200）：解析/发射/AST 析构
 // 的递归深度同源于嵌套层级——'('*3000 一类模式曾打爆 1MB C 栈（访问冲突，无异常）
 constexpr uint32_t RE_PARSE_MAXDEPTH = 200;
+// 发射总量门：单量词限 10 万但嵌套乘积无界——1e6 指令（~12MB prog）远超真实模式，
+// 越界即 40 字节炸弹型模式（(?:(?:a{100000}){100000})）
+constexpr uint32_t RE_PROG_MAX = 1'000'000;
 
 using Bitmap = std::array<uint8_t, 32>;
 static void bm_add(Bitmap& b, uint8_t c) { b[c >> 3] |= (uint8_t)(1u << (c & 7)); }
@@ -654,8 +657,20 @@ struct RParser {
 struct REmitter {
   RegexProg& prog;
   std::vector<uint32_t> pending_jmps;
+  bool ok = true;
+  std::string err;
   explicit REmitter(RegexProg& p) : prog(p) {}
   uint32_t emit(ROp op, uint32_t x = 0, uint32_t y = 0) {
+    // P1（2026-11-28 全量审查）：{m,n} 逐份展开的总量门——单量词限 10 万（parse_counts）
+    // 但嵌套乘积无界（实测 (?:(?:a{10000}){10000}) 的 1e7 份 0.088s 编完=无上限实锤），
+    // 40 字节模式可要求 10^10 指令：编译期挂死/OOM（-fno-exceptions 下分配失败=terminate）。
+    // 置旗不直抛（发射中途 pyl_error 的 longjmp 会跳过驱动处的 delete prog——OOM 泄漏纪律）；
+    // 越界后不再入列（返回当前 size 兜底，半成品 prog 整体作废）
+    if (ok && prog.code_op.size() >= RE_PROG_MAX) {
+      err = "regex program too large";
+      ok = false;
+    }
+    if (!ok) return (uint32_t)prog.code_op.size();
     prog.code_op.push_back((uint8_t)op);
     prog.code_x.push_back(x);
     prog.code_y.push_back(y);
@@ -744,6 +759,11 @@ struct REmitter {
         REmitter se(sub);
         se.node(nd.kids[0]);
         se.emit(R_MATCH);
+        if (!se.ok) {  // 子程序越界 → 传播（半成品 sub 直接弃置，不入 subs）
+          ok = false;
+          if (err.empty()) err = se.err;
+          return;
+        }
         prog.subs.push_back(std::move(sub));
         emit(R_LOOK, (uint32_t)prog.subs.size() - 1, nd.a);
         return;
@@ -1644,20 +1664,22 @@ Value re_compile_wrapped(VM& vm, Value pat, uint32_t flags) {
   SubjV pv = subj_view(vm, pat, "pattern");
   RParser parser(pv.p, pv.n, flags);
   RNode ast;
-  if (!parser.parse(ast)) {
+  // 解析失败 / 发射越界的统一报错口（re.error 优先，_re 未加载时回落 ValueError）
+  auto throw_re_error = [&](const std::string& msg) {
     Value mv, cls;
     if (dict_get_str(vm, vm.modules, pyl_str_c(vm, "_re"), &mv) && v_is_ptr(mv) &&
         v_ptr(mv)->tt == T_MODULE &&
         dict_get_str(vm, ((Module*)v_ptr(mv))->globals, pyl_str_c(vm, "error"), &cls) &&
         v_is_ptr(cls) && v_ptr(cls)->tt == T_TYPE) {
-      std::string msg = parser.err;
-      if (!pv.is_b) msg += " in pattern: " + std::string(pv.p, pv.n);
-      Value args[1] = {v_ptrv(pyl_str_new(vm, msg.data(), (uint32_t)msg.size(), false))};
+      std::string m = msg;
+      if (!pv.is_b) m += " in pattern: " + std::string(pv.p, pv.n);
+      Value args[1] = {v_ptrv(pyl_str_new(vm, m.data(), (uint32_t)m.size(), false))};
       Value inst = pyl_call(vm, cls, args, 1);
       pyl_throw(vm, inst);
     }
-    pyl_error(vm, EXC_VALUE, "invalid regex: %s", parser.err.c_str());
-  }
+    pyl_error(vm, EXC_VALUE, "invalid regex: %s", msg.c_str());
+  };
+  if (!parser.parse(ast)) throw_re_error(parser.err);
   // OOM 泄漏重排（2026-11-23）：原顺序先 new RegexProg 再 gc_alloc——gc_alloc 失败
   // 的 MemoryError longjmp 会跳过 delete（prog 永久泄漏）。先建 GC 宿主（挂根），
   // C++ 编译产物后建即挂入，无跨分配窗。
@@ -1673,6 +1695,10 @@ Value re_compile_wrapped(VM& vm, Value pat, uint32_t flags) {
   REmitter em(*prog);
   em.node(ast);
   em.emit(R_MATCH);
+  if (!em.ok) {  // 发射总量越界（RE_PROG_MAX）：半成品 prog 先释放再报（裸 new 无根）
+    delete prog;
+    throw_re_error(em.err);
+  }
   re->pattern = pat;
   re->flags = flags;
   re->prog = prog;
