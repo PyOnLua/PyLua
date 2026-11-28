@@ -398,6 +398,7 @@ static int64_t mv_pack_int(VM& vm, Value v, uint8_t fmt, int64_t lo, int64_t hi)
 }
 
 void mv_pack_one(VM& vm, uint8_t* p, uint8_t fmt, uint32_t itemsize, Value v) {
+  // 下标写专用入口见 mv_setitem_pack：'?' 的 pyl_truthy 会跑用户 __bool__（真重入）
   switch (fmt) {
     case 'b': case 'h': case 'i': case 'l': case 'q': case 'n': {
       int64_t lo = fmt == 'b' ? -128 : fmt == 'h' ? -32768
@@ -480,6 +481,20 @@ void mv_pack_one(VM& vm, uint8_t* p, uint8_t fmt, uint32_t itemsize, Value v) {
     default:
       pyl_error(vm, EXC_NOT_IMPL, "memoryview: format %c not supported", (char)fmt);
   }
+}
+
+// memoryview 下标写收口：'?' 的 pyl_truthy 会执行用户 __bool__（真重入点）——回调内可
+// mv.release()+del ba[:]+extend 放掉旧缓冲，返回后按陈旧 p 写入即悬垂写。先求值再验活：
+// released 抛 ValueError 不再触碰 p；未释放则视图自持 exports，resize 被 BufferError 挡住，
+// p 仍有效（iter_builtin_next 的每轮验活同型）
+static void mv_setitem_pack(VM& vm, MemView* m, uint8_t* p, Value v) {
+  if (m->fmt == '?') {
+    bool b = pyl_truthy(vm, v);
+    mv_check_live(vm, m);
+    *p = b ? 1 : 0;
+    return;
+  }
+  mv_pack_one(vm, p, m->fmt, m->itemsize, v);
 }
 
 // 消费端统一解包：bytes|bytearray|memoryview → 数据指针 + 字节数。视图走 C 连续判定
@@ -3864,7 +3879,7 @@ void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
       if (m->ndim == 0) {  // 0 维：... 或 () → 写单元素
         if (mv_is_ellipsis(vm, key) ||
             (v_is_ptr(key) && v_ptr(key)->tt == T_TUPLE && ((Tuple*)v_ptr(key))->len == 0)) {
-          mv_pack_one(vm, (uint8_t*)m->data, m->fmt, m->itemsize, v);
+          mv_setitem_pack(vm, m, (uint8_t*)m->data, v);
           return;
         }
         pyl_error(vm, EXC_TYPE, "invalid indexing of 0-dim memory");
@@ -3896,7 +3911,7 @@ void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
               pyl_error(vm, EXC_TYPE, "memoryview: invalid slice key");
             p = (uint8_t*)mv_elem_ptr(vm, m, di, (int)i);
           }
-          mv_pack_one(vm, p, m->fmt, m->itemsize, v);
+          mv_setitem_pack(vm, m, p, v);
           return;
         }
         pyl_error(vm, EXC_TYPE, "memoryview: invalid slice key");
@@ -3905,7 +3920,7 @@ void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
         if (m->ndim != 1)
           pyl_error(vm, EXC_NOT_IMPL, "sub-views are not implemented");
         uint8_t* p = (uint8_t*)mv_elem_ptr(vm, m, idx, 0);
-        mv_pack_one(vm, p, m->fmt, m->itemsize, v);
+        mv_setitem_pack(vm, m, p, v);
         return;
       }
       if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE && m->ndim == 1) {

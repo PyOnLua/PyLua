@@ -1481,6 +1481,8 @@ static Value m_mv_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
     KeepRelease kr(vm);  // want 可为带 __eq__ 的实例——pyl_eq 真重入
     Value e = mv_unpack_one(vm, mv_elem1(m, (int64_t)i), m->fmt, m->itemsize);
     if (pyl_eq(vm, e, want)) hit++;
+    // __eq__ 重入可 release 本视图（data 已置空）——下轮先验活再取元素（悬垂读防线）
+    mv_check_live(vm, m);
   }
   return pyl_int(vm, hit);
 }
@@ -1511,6 +1513,7 @@ static Value m_mv_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
     KeepRelease kr(vm);  // want 可为带 __eq__ 的实例——pyl_eq 真重入
     Value e = mv_unpack_one(vm, mv_elem1(m, i), m->fmt, m->itemsize);
     if (pyl_eq(vm, e, want)) return pyl_int(vm, i);
+    mv_check_live(vm, m);  // 同 m_mv_count：重入释放后下轮先验活
   }
   pyl_error(vm, EXC_VALUE, "memoryview.index(x): x not found");
 }
