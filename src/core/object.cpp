@@ -3774,8 +3774,23 @@ Value pyl_getitem(VM& vm, Value obj, Value key) {
           }
           shape64[0] = cnt;
           strides64[0] = mv_strides(m)[0] * st;
-          return mv_derive(vm, m, m->data + mv_strides(m)[0] * lo,
-                           (uint32_t)(cnt * rest), m->readonly, shape64, strides64);
+          // L-1：cnt==0（如 memoryview(b'')[::-1] 算出 lo=-1）不得按 lo 偏移——data-1 是
+          // 越界指针算术 UB；空视图保持 data 原位。strides[0]*st / strides[0]*lo 同加回绕
+          // 检查（有符号 64 位乘法溢出 UB；步长域受 nbytes 约束本不可达，fail-closed）
+          {
+            int64_t sd = mv_strides(m)[0];
+            if (sd != 0 && ((sd > 0 && (st > INT64_MAX / sd || st < INT64_MIN / sd)) ||
+                            (sd < 0 && (st < INT64_MAX / sd || st > INT64_MIN / sd))))
+              pyl_error(vm, EXC_OVERFLOW, "memoryview slice stride overflow");
+            const uint8_t* base = m->data;
+            if (cnt != 0) {
+              if (sd != 0 && ((sd > 0 && (lo > INT64_MAX / sd || lo < INT64_MIN / sd)) ||
+                              (sd < 0 && (lo < INT64_MAX / sd || lo > INT64_MIN / sd))))
+                pyl_error(vm, EXC_OVERFLOW, "memoryview slice offset overflow");
+              base += sd * lo;
+            }
+            return mv_derive(vm, m, base, (uint32_t)(cnt * rest), m->readonly, shape64, strides64);
+          }
         }
         if (v_is_ptr(key) && v_ptr(key)->tt == T_TUPLE) {
           Tuple* tk = (Tuple*)v_ptr(key);
