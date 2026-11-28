@@ -1,0 +1,53 @@
+# bench_heapq — B5 前后对照（旧脚本=全量 sorted + 线性 merge；新=有界堆 + 堆化 merge）
+import time
+import heapq
+
+
+def best_of(fn):
+    best = 1e9
+    r = None
+    for _ in range(3):
+        t0 = time.time()
+        r = fn()
+        dt = time.time() - t0
+        if dt < best:
+            best = dt
+    return best, r
+
+
+s = 42
+data = []
+for _ in range(500000):
+    s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+    data.append(s % 100000)
+roads = [sorted(data[i::8]) for i in range(8)]
+
+
+def nl10():
+    return sum(heapq.nlargest(10, data))
+
+
+def ns10():
+    return sum(heapq.nsmallest(10, data))
+
+
+def nl1000():
+    return sum(heapq.nlargest(1000, data, key=lambda x: x % 9973))
+
+
+def mg():
+    acc = 0
+    for x in heapq.merge(*roads):
+        acc += 1
+    return acc
+
+
+t, c1 = best_of(nl10)
+print('nl10_500k=%.6f' % t)
+t, c2 = best_of(ns10)
+print('ns10_500k=%.6f' % t)
+t, c3 = best_of(nl1000)
+print('nl1k_key=%.6f' % t)
+t, c4 = best_of(mg)
+print('merge8x62k=%.6f' % t)
+print('chk=%d.%d.%d.%d' % (c1, c2, c3, c4))
