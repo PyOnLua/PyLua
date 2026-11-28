@@ -1,0 +1,40 @@
+# genericpath —— 路径模块公共子集（CPython genericpath.py 的同构移植；2026-11-28
+# .pyl 重构轮自 ntpath/posixpath 抽取两处逐字重复）。归此的部分：
+#   _check_str（str 路径校验——本实现系统边界统一按 str/UTF-8，bytes 报 TypeError）、
+#   commonprefix、时间戳三件（经 _os.stat 取）。
+# exists/isfile/isdir/getsize/join 等高频小函数在原生 _os.path 内核，不在此。
+# 消费方：ntpath/posixpath（显式 import——本仓 from m import * 跳过下划线名）。
+import _os as os
+
+
+def _check_str(func, *args):
+    for a in args:
+        if not isinstance(a, str):
+            raise TypeError('%s() argument must be str, not %s' % (func, type(a).__name__))
+
+
+def commonprefix(m):
+    "Given a list of pathnames, returns the longest common leading component."
+    if not m:
+        return ''
+    s1 = min(m)
+    s2 = max(m)
+    for i, c in enumerate(s1):
+        if c != s2[i]:
+            return s1[:i]
+    return s1
+
+
+def getmtime(filename):
+    "Return the last modification time of a file, reported by os.stat()."
+    return os.stat(filename).st_mtime
+
+
+def getatime(filename):
+    "Return the last access time of a file, reported by os.stat()."
+    return os.stat(filename).st_atime
+
+
+def getctime(filename):
+    "Return the metadata change time of a file, reported by os.stat()."
+    return os.stat(filename).st_ctime
