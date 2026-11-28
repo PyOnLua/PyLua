@@ -1,0 +1,55 @@
+# bench_defcall — 带默认参函数的缺参调用 A/B 专用（2026-11-28 批次5A-A9）
+# call_dflt：四个字面量默认参、每次调用缺四个 → 现状每次缺参都调一个 thunk 闭包；
+# call_full：同形参全给实参（对照，本轮不应变化）；def200k：def 语句本身（每次执行为默认值建闭包）。
+import time
+
+N = 1000000
+
+
+def f(a, b=1, c=None, d='x', e=2.5):
+    return b
+
+
+def g(a, b, c, d, e):
+    return b
+
+
+def call_f(n):
+    acc = 0
+    for i in range(n):
+        acc += f(i)
+    return acc
+
+
+def call_g(n):
+    acc = 0
+    for i in range(n):
+        acc += g(i, 1, None, 'x', 2.5)
+    return acc
+
+
+def best_of(fn):
+    best = 1e9
+    for _ in range(3):
+        t0 = time.time()
+        r = fn(N)
+        dt = time.time() - t0
+        if dt < best:
+            best = dt
+    return best, r
+
+
+def def_loop(n):
+    for i in range(n // 5):
+        def h(x=1, y=2):
+            return x
+    return 0
+
+
+t_def, r1 = best_of(call_f)
+t_full, r2 = best_of(call_g)
+t_d, r3 = best_of(def_loop)
+print('call_dflt1M=%.6f' % t_def)
+print('call_full1M=%.6f' % t_full)
+print('def200k=%.6f' % t_d)
+print('chk=%d.%d.%d' % (r1, r2, r3))

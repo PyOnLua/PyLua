@@ -1,0 +1,60 @@
+# bench_bytesfind — bytes 族子串搜索 A/B 专用（2026-11-28 批次5A-A8）
+# 5MB 随机字母；长针只在末尾出现（in / find 的最坏形态），短针 zz / qq 的 count / split。
+import time
+
+ALPHA = 'abcdefghijklmnopqrstuvwxyz'
+
+
+def mk(n):
+    out = []
+    s = 987654321
+    for _ in range(n):
+        s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+        out.append(ALPHA[s % 26])
+    return ''.join(out).encode('ascii')
+
+
+hay = mk(5000000) + b'needle_tail'
+needle = b'needle_tail'
+
+best = 1e9
+for _ in range(3):
+    t0 = time.time()
+    found = needle in hay
+    dt = time.time() - t0
+    if dt < best:
+        best = dt
+t_in = best
+
+best = 1e9
+for _ in range(3):
+    t0 = time.time()
+    pos = hay.find(needle)
+    dt = time.time() - t0
+    if dt < best:
+        best = dt
+t_find = best
+
+best = 1e9
+for _ in range(3):
+    t0 = time.time()
+    cnt = hay.count(b'zz')
+    dt = time.time() - t0
+    if dt < best:
+        best = dt
+t_count = best
+
+best = 1e9
+for _ in range(3):
+    t0 = time.time()
+    parts = hay.split(b'qq')
+    dt = time.time() - t0
+    if dt < best:
+        best = dt
+t_split = best
+
+print('in5M=%.6f' % t_in)
+print('find5M=%.6f' % t_find)
+print('count_zz=%.6f' % t_count)
+print('split_qq=%.6f' % t_split)
+print('chk=%s.%d.%d.%d' % (found, pos, cnt, len(parts)))

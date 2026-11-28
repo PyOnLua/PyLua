@@ -1,0 +1,36 @@
+# bench_sum — 内建 sum() 累加 A/B 专用（2026-11-28 批次5A-A5）
+# 整数与浮点各 100 万元素；手写循环作对照（不走 sum，本轮不应变化）。
+# 浮点元素全是 x/1024（二进制精确），总和也在 2^53 内——朴素累加与补偿求和结果逐位相同，
+# 校验值才能双侧一致。补偿求和改变结果的用例在 tests，不在这里。
+import time
+
+N = 1000000
+ints = list(range(N))
+floats = [x / 1024.0 for x in ints]
+
+
+def best_of(fn, src):
+    best = 1e9
+    for _ in range(3):
+        t0 = time.time()
+        r = fn(src)
+        dt = time.time() - t0
+        if dt < best:
+            best = dt
+    return best, r
+
+
+def loop_sum(src):
+    acc = 0
+    for x in src:
+        acc += x
+    return acc
+
+
+ti, ri = best_of(sum, ints)
+tf, rf = best_of(sum, floats)
+tl, rl = best_of(loop_sum, ints)
+print('sum_int1M=%.6f' % ti)
+print('sum_flt1M=%.6f' % tf)
+print('loop_int1M=%.6f' % tl)
+print('chk=%d.%r' % (ri + rl, rf))

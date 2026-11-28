@@ -1,0 +1,56 @@
+# bench_deque — collections.deque 头部操作 / pop / 迭代 A/B 专用（2026-11-28 批次5A-A7）
+# appendleft：空队列连续头插；pop_after_popleft：先左出一半再右出一半（现状每次 pop 先全量拷贝）；
+# iter：剩 1000 个元素时迭代 2000 遍（现状每遍拷贝一份）。
+import time
+from collections import deque
+
+N = 50000
+
+
+def t_appendleft():
+    t0 = time.time()
+    d = deque()
+    for i in range(N):
+        d.appendleft(i)
+    dt = time.time() - t0
+    return dt, d
+
+
+def t_pop_after_popleft():
+    d = deque(range(N))
+    for i in range(N // 2):
+        d.popleft()
+    t0 = time.time()
+    for i in range(N // 2 - 1000):
+        d.pop()
+    dt = time.time() - t0
+    return dt, d
+
+
+def t_iter(d):
+    t0 = time.time()
+    acc = 0
+    for _ in range(2000):
+        for x in d:
+            acc += 1
+    dt = time.time() - t0
+    return dt, acc
+
+
+b1 = 1e9
+b2 = 1e9
+b3 = 1e9
+for _ in range(3):
+    dt, d = t_appendleft()
+    if dt < b1:
+        b1 = dt
+    dt, d = t_pop_after_popleft()
+    if dt < b2:
+        b2 = dt
+    dt, acc = t_iter(d)
+    if dt < b3:
+        b3 = dt
+print('appendleft50k=%.6f' % b1)
+print('pop_after_popleft=%.6f' % b2)
+print('iter1000x2000=%.6f' % b3)
+print('chk=%d.%d' % (acc, len(d)))
