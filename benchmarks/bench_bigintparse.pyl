@@ -1,0 +1,32 @@
+# bench_bigintparse — BigInt 十进制解析 A/B 专用（2026-11-28 批次5A-A6）
+# 10 万位一次（越 int64 走 bigint）+ 1 万位×10（中等规模）。
+import sys
+import time
+
+try:
+    sys.set_int_max_str_digits(0)  # CPython 3.11+ 默认 4300 位上限；本引擎无此限制
+except AttributeError:
+    pass
+
+
+def digits(n):
+    out = []
+    s = 987654321
+    for _ in range(n):
+        s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+        out.append('0123456789'[s % 10])
+    return ''.join(out)
+
+
+big = digits(100000)
+med = digits(10000)
+t0 = time.time()
+x = int(big)
+t_big = time.time() - t0
+t0 = time.time()
+for _ in range(10):
+    y = int(med)
+t_med = time.time() - t0
+print('int100k=%.6f' % t_big)
+print('int10kx10=%.6f' % t_med)
+print('chk=%d.%d' % (x % 1000000007, y % 1000000007))

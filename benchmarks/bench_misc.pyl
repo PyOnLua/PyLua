@@ -1,0 +1,65 @@
+# bench_misc — A10 三小项 A/B 专用（2026-11-28 批次5A-A10）
+# lit12：12 元素列表字面量（现状 8→16 两次分配）；repeat：list * 10；iadd：list += list；
+# startswith：1MB 串上判定一个不存在的短前缀（现状每次全串数码点 + 两次码点换算；基线约 1.5 秒）。
+import time
+
+
+def best_of(fn):
+    best = 1e9
+    for _ in range(3):
+        t0 = time.time()
+        r = fn()
+        dt = time.time() - t0
+        if dt < best:
+            best = dt
+    return best, r
+
+
+def lit12():
+    acc = 0
+    for i in range(300000):
+        a = [i, i + 1, i + 2, i + 3, i + 4, i + 5, i + 6, i + 7, i + 8, i + 9, i + 10, i + 11]
+        acc += len(a)
+    return acc
+
+
+src = list(range(1000))
+
+
+def repeat():
+    acc = 0
+    for _ in range(3000):
+        b = src * 10
+        acc += len(b)
+    return acc
+
+
+def iadd():
+    acc = 0
+    for _ in range(3000):
+        b = list(src)
+        b += src
+        acc += len(b)
+    return acc
+
+
+s = 'a' * 1000000 + 'b'
+
+
+def startswith():
+    acc = 0
+    for _ in range(2000):
+        if s.startswith('zz'):
+            acc += 1
+    return acc
+
+
+t1, c1 = best_of(lit12)
+t2, c2 = best_of(repeat)
+t3, c3 = best_of(iadd)
+t4, c4 = best_of(startswith)
+print('lit12x300k=%.6f' % t1)
+print('repeat3k=%.6f' % t2)
+print('iadd3k=%.6f' % t3)
+print('startswith2k=%.6f' % t4)
+print('chk=%d.%d.%d.%d' % (c1, c2, c3, c4))

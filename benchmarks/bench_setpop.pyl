@@ -1,0 +1,47 @@
+# bench_setpop — dict.pop / set.pop 排空 A/B 专用（2026-11-28 批次5A-A2）
+# 大表排空是主体；小字典单键 pop 是常态对照（确认无回退）。
+import time
+
+N = 20000
+
+
+def drain_set():
+    s = set(range(N))
+    t0 = time.time()
+    while s:
+        s.pop()
+    return time.time() - t0
+
+
+def drain_dict():
+    d = {}
+    for i in range(N):
+        d[i] = i
+    t0 = time.time()
+    for i in range(N):
+        d.pop(i)
+    return time.time() - t0
+
+
+def small():
+    best = 1e9
+    for _ in range(3):
+        acc = 0
+        t0 = time.time()
+        for i in range(200000):
+            dd = {'a': 1, 'b': 2}
+            dd.pop('b')
+            acc += dd['a']
+        dt = time.time() - t0
+        if dt < best:
+            best = dt
+    return best, acc
+
+
+t_set = min(drain_set() for _ in range(3))
+t_dict = min(drain_dict() for _ in range(3))
+t_small, acc = small()
+print('setpop20k=%.6f' % t_set)
+print('dictpop20k=%.6f' % t_dict)
+print('popsmall200k=%.6f' % t_small)
+print('chk=%d' % acc)

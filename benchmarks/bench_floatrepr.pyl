@@ -1,0 +1,31 @@
+# bench_floatrepr — float→str 最短往返 A/B 专用（2026-11-28 批次5A-A1）
+# repr 主体：非整值 double（多数需 16–17 位有效数字才往返）。
+import time
+
+
+def make(n):
+    a = []
+    s = 987654321
+    for _ in range(n):
+        s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+        a.append((s % 1000003) / 7.0)
+    return a
+
+
+def repr_all(xs):
+    n = 0
+    for x in xs:
+        n += len(repr(x))
+    return n
+
+
+xs = make(100000)
+best = 1e9
+for _ in range(3):
+    t0 = time.time()
+    n = repr_all(xs)
+    dt = time.time() - t0
+    if dt < best:
+        best = dt
+print('repr100k=%.6f' % best)
+print('chk=%d.%s' % (n, repr(xs[7])))

@@ -1,0 +1,51 @@
+# bench_sortgallop — Timsort galloping A/B 专用（2026-11-28 批次5A-A4）
+# 形态一：大段有序 + 尾部 100 个随机值（归并极不平衡，gallop 主战场）；
+# 形态二：1% 位置打断升序（run 长度相近，归并大致平衡——对照项，gallop 不应有明显回退）。
+import time
+
+N = 1000000
+
+
+def rnd(s):
+    return (s * 1103515245 + 12345) & 0x7FFFFFFF
+
+
+def shape1():
+    a = list(range(N))
+    s = 12345
+    for _ in range(100):
+        s = rnd(s)
+        a.append(s % N)
+    return a
+
+
+def shape2():
+    a = list(range(N))
+    s = 777
+    for _ in range(N // 100):
+        s = rnd(s)
+        a[s % N] = -((s >> 7) % 1000)
+    return a
+
+
+def bench(src):
+    best = 1e9
+    chk = None
+    for _ in range(3):
+        w = list(src)
+        t0 = time.time()
+        w.sort()
+        dt = time.time() - t0
+        if dt < best:
+            best = dt
+            chk = sum(w) & 0xFFFFFFFF
+    return best, chk
+
+
+s1 = shape1()
+s2 = shape2()
+t1, c1 = bench(s1)
+t2, c2 = bench(s2)
+print('sorted_plus100=%.6f' % t1)
+print('disp1pct=%.6f' % t2)
+print('chk=%d.%d' % (c1, c2))

@@ -1,0 +1,51 @@
+# bench_research — re.search 字面前缀跳跃 / sub(count=) 早停 A/B 专用（2026-11-28 批次5A-A3）
+# 主串 2MB 随机字母，needle 只在末尾出现一次：search 的最坏形态（逐起点失配到结尾）。
+import re
+import time
+
+ALPHA = 'abcdefghijklmnopqrstuvwxyz'
+
+
+def mk(n):
+    out = []
+    s = 987654321
+    for _ in range(n):
+        s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+        out.append(ALPHA[s % 26])
+    return ''.join(out)
+
+
+text = mk(2000000) + 'zzzzzzzzzzneedle_tail'
+pat = re.compile('needle_([a-z]+)')
+best = 1e9
+for _ in range(3):
+    t0 = time.time()
+    m = pat.search(text)
+    dt = time.time() - t0
+    if dt < best:
+        best = dt
+t_search = best
+
+body = text[:1000000]
+best = 1e9
+for _ in range(3):
+    t0 = time.time()
+    out = re.sub('[aeiou]', '*', body, count=10)
+    dt = time.time() - t0
+    if dt < best:
+        best = dt
+t_sub = best
+
+best = 1e9
+for _ in range(3):
+    t0 = time.time()
+    parts = re.split('q', body, maxsplit=5)
+    dt = time.time() - t0
+    if dt < best:
+        best = dt
+t_split = best
+
+print('search2M=%.6f' % t_search)
+print('sub10=%.6f' % t_sub)
+print('split5=%.6f' % t_split)
+print('chk=%d.%s.%d.%d' % (m.start(), m.group(1), len(out), len(parts)))
