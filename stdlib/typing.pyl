@@ -4038,11 +4038,14 @@ def typed(fn):
         if not isinstance(t, (str, type)):
             ann = get_annotations(fn, format=Format.STRING)
             break
-    names = [k for k in ann if k != 'return']
+    # L-4：位置实参按**声明序形参名**对齐（注解字典只含已标注形参——def f(x, y: int) 按
+    # "注解序"对位会把 a[0] 即 x 错按 y 的注解校验）。Proto 的形参名表经 __param_names__ 取
+    pnames = __param_names__(fn)
     def wrapper(*a, **kw):
-        for i in range(len(a)):
-            if i < len(names) and names[i] in ann:
-                _check(a[i], ann[names[i]], names[i])
+        for i in range(min(len(a), len(pnames))):
+            n = pnames[i]
+            if n in ann:
+                _check(a[i], ann[n], n)
         for k in kw:
             if k in ann:
                 _check(kw[k], ann[k], k)
