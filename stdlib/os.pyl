@@ -7,13 +7,69 @@ import sys
 import _os
 
 from _os import (getenv, sep, system, remove, getcwd, listdir, mkdir, rmdir,
-                 rename, getpid, walk, chdir, utime, environ, name, pathsep,
+                 rename, getpid, chdir, utime, environ, name, pathsep,
                  curdir, pardir, SEEK_SET, SEEK_CUR, SEEK_END)
 # prelude 挂到内核上的 os.stat 形状层（stat_result 类 + 包装函数）
 stat = _os.stat
 stat_result = _os.stat_result
 # E3（2026-11-28）：底座不再公共转出（原 __os_stat 公共名零消费者，实测核查）——
 # 内核私有名 _os_stat，仅 prelude 形状层内部使用
+
+
+def walk(top):
+    """自顶向下遍历目录树，物化为 (root, dirs, files) 元组列表（本引擎形态，
+    非生成器；pathlib glob ** 为主要消费者）。
+
+    D1（2026-11-28 互操作规范审计轮）：自原生迁入脚本层（决策表"IO 密集
+    业务→pyl"——原生侧约 60 行递归编排，薄原语 listdir/isdir/islink/_os_stat
+    留内核）。语义逐点保持原实现：
+    - followlinks 恒 False——链接目录列入 dirs 但不递归、链接文件入 files
+      （需 islink 区分，否则链接环无限递归）
+    - 访问失败的子树静默跳过（onerror=None 口径）
+    - dirs/files 逐层排序（listdir 内核已排序，sort 为双保险）
+    - 子代 root 用平台首选分隔符续接；尾随分隔符直接续接（fs::path 同型）
+    """
+    if not isinstance(top, str):
+        raise TypeError('walk() argument must be str, not %s' % (type(top).__name__,))
+    st = stat(top)  # 缺失路径由此带 errno 报 FileNotFoundError
+    if st.st_mode & 0xF000 != 0x4000:
+        raise NotADirectoryError(20, 'Not a directory', top)
+
+    def join_root(root, name):
+        if root and (root[-1] == sep or root[-1] == '/'):
+            return root + name
+        return root + sep + name
+
+    out = []
+
+    def rec(root):
+        try:
+            names = _os.listdir(root)
+        except OSError:
+            return  # 子树访问失败跳过
+        dirs = []
+        files = []
+        descend = []
+        for name in names:
+            p = join_root(root, name)
+            if _os.islink(p):
+                if path.isdir(p):
+                    dirs.append(name)  # 链接目录：列出但不递归
+                else:
+                    files.append(name)
+            elif path.isdir(p):
+                dirs.append(name)
+                descend.append(p)
+            else:
+                files.append(name)
+        dirs.sort()
+        files.sort()
+        out.append((root, dirs, files))
+        for p in descend:
+            rec(p)
+
+    rec(top)
+    return out
 
 if name == 'nt':
     import ntpath as path
