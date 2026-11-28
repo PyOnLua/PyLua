@@ -43,6 +43,10 @@ constexpr Value VAL_TRUE      = (0x7FFEull << 48) | 1;
 constexpr Value VAL_FALSE     = (0x7FFEull << 48) | 2;
 constexpr Value VAL_STOPITER  = (0x7FFEull << 48) | 3;  // 迭代耗尽内部哨兵
 constexpr Value VAL_UNDEF     = (0x7FFEull << 48) | 4;  // 未初始化寄存器/已删槽位
+// 批次2（2026-11-28）：OP_SELF 无绑定形态的 A+1 哨兵——CALL/TAILCALL 入口 k=1 时
+// 检测并消费（callee 下移一格吃掉），仅存活于 SELF→CALL 两指令窗的寄存器暂存区，
+// 不入常量池/不序列化/不出现在任何用户可见位置
+constexpr Value VAL_NOSELF    = (0x7FFEull << 48) | 5;
 
 inline uint64_t vtag(Value v) { return v >> 48; }
 // 0x7FF8 高位 = 规范化 double NaN（v_dblv 产物）——必须留在 double 域；

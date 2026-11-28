@@ -1,0 +1,51 @@
+# bench_selfcall — 免 Bound 方法调用超指令 A/B 专用（2026-11-28 批次2）
+# 类方法/原生方法密集调用（绑定热路径）；裸函数调用做对照。
+import time
+
+class Point:
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+    def shift(self, dx, dy):
+        self.x = self.x + dx
+        self.y = self.y + dy
+        return self.x + self.y
+
+def method_loop(n):
+    p = Point(1, 2)
+    acc = 0
+    for i in range(n):
+        acc += p.shift(i & 7, i & 3)      # SELF+CALL k=1（脚本方法）
+    return acc
+
+def native_loop(n):
+    li = []
+    acc = 0
+    for i in range(n):
+        li.append(i & 1023)               # SELF+CALL k=1（原生方法）
+        acc += li[i & 1023]
+    return acc
+
+def plain_loop(n):                          # 对照：裸函数调用（无 SELF 参与）
+    def add3(a, b, c, d):
+        return a + b + c + d
+    acc = 0
+    for i in range(n):
+        acc += add3(i & 7, i & 3, 1, 2)
+    return acc
+
+method_loop(100000)
+native_loop(100000)
+plain_loop(100000)
+bm = bn = bp = 1e9
+cm = cn = cp = 0
+for _ in range(3):
+    t0 = time.time(); cm = method_loop(1500000); dt = time.time() - t0
+    if dt < bm: bm = dt
+    t0 = time.time(); cn = native_loop(1000000); dt = time.time() - t0
+    if dt < bn: bn = dt
+    t0 = time.time(); cp = plain_loop(2000000); dt = time.time() - t0
+    if dt < bp: bp = dt
+print('meth %.4f %d' % (bm, cm))
+print('nativ %.4f %d' % (bn, cn))
+print('plain %.4f %d' % (bp, cp))
