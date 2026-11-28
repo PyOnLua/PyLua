@@ -1419,6 +1419,10 @@ static Value m_mv_release(VM& vm, uint32_t args_base, int nargs, Dict*) {
     m->released = 1;
     if (v_is_ptr(m->owner) && v_ptr(m->owner)->tt == T_BYTEARRAY)
       ((ByteArray*)v_ptr(m->owner))->exports--;
+    // 清陈旧引用：data 不可再指向基缓冲（released 后一律 ValueError，CPython 同——
+    // 实测 3.15.2 mv.obj 亦 raise），owner 清空后 gc_free_memview 也不会二次递减
+    m->owner = VAL_NONE;
+    m->data = nullptr;
   }
   return VAL_NONE;
 }
