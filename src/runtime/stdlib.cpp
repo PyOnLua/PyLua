@@ -401,6 +401,27 @@ static Value rd_getrandbits(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_error(vm, EXC_VALUE, "getrandbits: k must be in 1..63");
   return pyl_int(vm, (int64_t)(rng_next() >> (64 - k)));
 }
+// randbytes(n)（A3，互操作规范审计轮 2026-11-28）：批量产 n 随机字节。脚本层原先
+// bytes([getrandbits(8) for _ in range(n)])——每字节一次跨界调用；内核单次调用
+// 内循环填充，每轮 rng_next 出 8 字节小端（序列与 CPython Mersenne 本就不同源）
+static Value rd_randbytes(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NA1();
+  int64_t n;
+  if (!v_as_int64(vm, ARG(0), &n) || n < 0)
+    pyl_error(vm, EXC_VALUE, "randbytes: n must be >= 0");
+  if (n > 0x7FFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "randbytes: too large");
+  ByteArray* b = pyl_new_bytearray(vm, nullptr, 0);
+  bytearray_reserve(vm, b, (uint32_t)n);
+  uint32_t filled = 0;
+  while (filled < (uint64_t)n) {
+    uint64_t r = rng_next();
+    uint32_t chunk = (uint64_t)n - filled < 8 ? (uint32_t)((uint64_t)n - filled) : 8;
+    for (uint32_t k = 0; k < chunk; k++) b->data[filled + k] = (uint8_t)(r >> (8 * k));
+    filled += chunk;
+  }
+  b->size = (uint32_t)n;
+  return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
+}
 
 // ---------------- sys ----------------
 static Value sy_exit(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -2164,6 +2185,7 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, random, "uniform", rd_uniform);
   mod_fn(vm, random, "sample", rd_sample);
   mod_fn(vm, random, "getrandbits", rd_getrandbits);
+  mod_fn(vm, random, "randbytes", rd_randbytes);
 
   Module* sys = new_module(vm, "sys");
   mod_fn(vm, sys, "exit", sy_exit);
