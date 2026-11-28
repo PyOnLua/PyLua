@@ -1931,6 +1931,8 @@ struct Codegen {
       for (Node* tp : e->tparams) any_star = any_star || tp->star;
       int tp = gen_tp_tuple(*fs, e, any_star);             // tp = (T, …)（寄存器在 gbreg 之上）
       fs->emit(mk_iABC(OP_GETTABLE, gbreg, gbreg, tp));    // gbreg = Generic[T…]
+      fs->nregs = gbreg + 1;  // L-2：tp 消费完回退水位——不回退则无关键字实参的泛型类
+                              // 在 ~118 个类型参数时即触发 too many registers（上限 250）
     }
     fs->emit(mk_iABC(OP_NEWTUPLE, dst + 1, (int)nbases, 0));
     if (fs->nregs < dst + 2) fs->nregs = dst + 2;
