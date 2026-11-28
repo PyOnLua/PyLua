@@ -3,7 +3,7 @@ import serialize
 import asyncio
 
 class Closed(Exception):
-    'channel 已关闭且已排空（recv 侧 EOF）'
+    """channel 已关闭且已排空（recv 侧 EOF）。"""
 
 # v0.11 实例跨 VM：类还原走 serialize VM 级全局注册表（serialize.register 维护，
 # loads 缺省自动查表；threads 无独立注册入口）。worker 模块级类另经
@@ -19,7 +19,7 @@ def _cls_table(m):
     return t
 
 def channel(cap=0):
-    '创建 channel（cap>0 有界：满则 send 等待至腾位/超时）'
+    """创建 channel（cap>0 有界：满则 send 等待至腾位/超时）。"""
     return __th_channel(cap)
 
 def _to_ms(timeout):
@@ -27,10 +27,12 @@ def _to_ms(timeout):
     return -1 if timeout is None else int(timeout * 1000)
 
 def send(ch, v, timeout=None):
+    """向 channel 发送一个值（经 serialize 拷贝；有界满则等待）。"""
     if not __th_send(ch, serialize.dumps(v), _to_ms(timeout)):
         raise ValueError('send on closed channel')
 
 def recv(ch, timeout=None):
+    """阻塞接收一个值；关闭抛 Closed、超时抛 RuntimeError。"""
     ms = _to_ms(timeout)
     r = __th_recv(ch, ms)
     if r is None:
@@ -40,15 +42,18 @@ def recv(ch, timeout=None):
     return serialize.loads(r)
 
 def try_recv(ch):
+    """非阻塞接收：无消息/关闭/超时皆返回 None。"""
     r = __th_recv(ch, 0)
     if r is None or r is False:
         return None
     return serialize.loads(r)
 
 def close(ch):
+    """关闭 channel（接收侧排空后收到 Closed）。"""
     __th_close(ch)
 
 def spawn(ref, args=(), channels=(), daemon=False):
+    """以 'module.func' 引用起新线程（每线程独立 VM，传值模型）。"""
     i = ref.rfind('.')
     if i <= 0 or i == len(ref) - 1:
         raise ValueError("spawn expects 'module.func' reference")
@@ -58,6 +63,7 @@ def spawn(ref, args=(), channels=(), daemon=False):
                       list(channels), daemon)
 
 def join(t, timeout=None):
+    """等待线程结束并取回结果（超时/失败抛 RuntimeError）。"""
     ms = _to_ms(timeout)
     if not __th_join(t, ms):
         raise RuntimeError('join timeout')
@@ -70,12 +76,10 @@ def join(t, timeout=None):
     return serialize.loads(payload)
 
 def is_alive(t):
+    """线程是否仍在运行。"""
     return __th_alive(t)
 
-# C14：曾在此处存在一版 _WATCH/_drain/_waiting/async ajoin 的先行定义（随后即被
-# 下方实现整体覆写——纯死代码，且 async def 形态恰是下述 bootstrap 约束所禁），
-# 已删；live 实现自下方 _WATCH 起
-# 设计：本模块**零 async def**——arecv/ajoin 为纯同步函数，直接返回（可能已完成
+# 设计约束（C14）：本模块**零 async def**——arecv/ajoin 为纯同步函数，直接返回（可能已完成
 # 的）Future：就绪路径立即 set_result/set_exception（await 一拍后恢复）；挂起路径
 # 登记 _WATCH[obj] = (fut, kind)，由 _drain 在事件循环轮首做结果变换并完成 Future。
 # 目标函数调用经 native __th_call 展开、接线经 __th_wrap_list——均为压缩 bootstrap
@@ -112,7 +116,7 @@ asyncio._threads_drain = _drain
 asyncio._threads_waiting = _waiting
 
 def arecv(ch):
-    'await 接收：channel 有消息或关闭（threads.Closed）时恢复（返回 Future）'
+    """await 接收：channel 有消息或关闭（threads.Closed）时恢复（返回 Future）。"""
     r = __th_watch(ch)
     fut = asyncio.get_event_loop().create_future()
     if r is None:
@@ -124,7 +128,7 @@ def arecv(ch):
     return fut
 
 def ajoin(t):
-    'await 等待线程结束并返回其结果（返回 Future；失败以 RuntimeError 传播）'
+    """await 等待线程结束并返回其结果（返回 Future；失败以 RuntimeError 传播）。"""
     r = __th_watch(t)
     fut = asyncio.get_event_loop().create_future()
     if r is None:
