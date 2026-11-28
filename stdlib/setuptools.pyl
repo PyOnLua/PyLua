@@ -134,6 +134,27 @@ def _default_include_dirs():
 # ---- 依赖扫描（源 + 传递闭包的本地 #include "..."；尖括号系统头不追）----
 # find 族 start/end 与码点单位已由 2026-11-24 修复轮统一——偏移算术直通。
 
+def _iter_includes(text):
+    """扫描文本中的本地 #include "..." 形态，逐个产出被包含路径（滤 <...> 系统
+    头与非常规形态的误报：#include 与引号之间须无实义字符且不跨行）。"""
+    i = 0
+    while True:
+        i = text.find('#include', i)
+        if i < 0:
+            return
+        j = text.find('"', i + 8)
+        if j < 0:
+            return
+        seg = text[i + 8:j]
+        if seg.strip() == '' and '\n' not in seg:
+            k = text.find('"', j + 1)
+            if k >= 0:
+                yield text[j + 1:k]
+                i = k + 1
+                continue
+        i += 8
+
+
 def _scan_deps(sources, include_dirs):
     seen = set()
     stack = list(sources)
@@ -150,28 +171,13 @@ def _scan_deps(sources, include_dirs):
             f.close()
         except OSError:
             continue
-        i = 0
-        while True:
-            i = text.find('#include', i)
-            if i < 0:
-                break
-            j = text.find('"', i + 8)
-            if j < 0:
-                break
-            seg = text[i + 8:j]
-            if seg.strip() == '' and '\n' not in seg:  # #include " 本地形态（滤误报）
-                k = text.find('"', j + 1)
-                if k >= 0:
-                    inc = text[j + 1:k]
-                    # 候选序与 C 编译器一致：源文件目录 → -I 目录
-                    for d in [os.path.dirname(p)] + include_dirs:
-                        cand = os.path.join(d, inc) if d else inc
-                        if os.path.isfile(cand):
-                            stack.append(cand)
-                            break
-                    i = k + 1
-                    continue
-            i += 8
+        for inc in _iter_includes(text):
+            # 候选序与 C 编译器一致：源文件目录 → -I 目录
+            for d in [os.path.dirname(p)] + include_dirs:
+                cand = os.path.join(d, inc) if d else inc
+                if os.path.isfile(cand):
+                    stack.append(cand)
+                    break
     return order
 
 
@@ -192,51 +198,29 @@ def _is_fresh(out, deps):
 # ---- 命令行构造与构建 ----
 
 def _cmdline(cc, ext, out, incs):
-    toks = [cc['path']]
-    if cc['family'] == 'msvc':
-        toks.append('/LD')
-        toks.append('/O2')
-        for d in incs:
-            toks.append('/I' + d)
-        for m in ext.define_macros:
-            toks.append('/D' + m)
-        for s in ext.sources:
-            toks.append(s)
-        for a in ext.extra_compile_args:
-            toks.append(a)
-        for a in ext.extra_link_args:
-            toks.append(a)
+    msvc = cc['family'] == 'msvc'
+    pre = ['/LD', '/O2'] if msvc else ['-O2', '-shared', '-fPIC']
+    di, dm = ('/I', '/D') if msvc else ('-I', '-D')
+    # 共通段：头目录/宏/源/附加参数（两族仅旗标前缀不同）
+    mid = ([di + d for d in incs]
+           + [dm + m for m in ext.define_macros]
+           + list(ext.sources)
+           + list(ext.extra_compile_args)
+           + list(ext.extra_link_args))
+    if msvc:
         # /Fo 用正斜杠且不以 \ 收尾（CRT 命令行解析中 \" 是转义引号——尾反斜杠
         # 会吞掉收尾引号）；.obj 收进产物目录不散落 CWD
         od = (os.path.dirname(out) or '.').replace(os.sep, '/')
-        toks.append('/Fo:' + od + '/')
-        toks.append('/Fe:' + out)
+        toks = [cc['path']] + pre + mid + ['/Fo:' + od + '/', '/Fe:' + out]
         if ext.library_dirs or ext.libraries:
             toks.append('/link')
-            for d in ext.library_dirs:
-                toks.append('/LIBPATH:' + d)
-            for l in ext.libraries:
-                toks.append(l + '.lib')
+            toks.extend(['/LIBPATH:' + d for d in ext.library_dirs])
+            toks.extend([l + '.lib' for l in ext.libraries])
     else:
-        toks.append('-O2')
-        toks.append('-shared')
-        toks.append('-fPIC')
-        for d in incs:
-            toks.append('-I' + d)
-        for m in ext.define_macros:
-            toks.append('-D' + m)
-        for s in ext.sources:
-            toks.append(s)
-        for a in ext.extra_compile_args:
-            toks.append(a)
-        for a in ext.extra_link_args:
-            toks.append(a)
-        for d in ext.library_dirs:
-            toks.append('-L' + d)
-        for l in ext.libraries:
-            toks.append('-l' + l)
-        toks.append('-o')
-        toks.append(out)
+        toks = ([cc['path']] + pre + mid
+                + ['-L' + d for d in ext.library_dirs]
+                + ['-l' + l for l in ext.libraries]
+                + ['-o', out])
     return ' '.join([_q(t) for t in toks])
 
 
