@@ -161,19 +161,12 @@ def namedtuple(name, fields, *, rename=False, defaults=None, module=None):
         fl = list(fields)
     if rename:  # 非法字段名（关键字/重复/非标识符）改名 _N（N 从 0，CPython 同）
         import keyword
-        def _isident(s):
-            if not s:
-                return False
-            if not (('a' <= s[0] <= 'z') or ('A' <= s[0] <= 'Z') or s[0] == '_'):
-                return False
-            for c in s[1:]:
-                if not (('a' <= c <= 'z') or ('A' <= c <= 'Z') or ('0' <= c <= '9') or c == '_'):
-                    return False
-            return True
+        # A2（2026-11-28）：改用原生 str.isidentifier（镜像词法器规则——此前脚本
+        # 逐字符手写仅认 ASCII，非 ASCII 合法字段名会被误改 _N）
         seen = set()
         for i in range(len(fl)):
             f = fl[i]
-            if (not _isident(f) or keyword.iskeyword(f) or f.startswith('_') or f in seen):
+            if (not f.isidentifier() or keyword.iskeyword(f) or f.startswith('_') or f in seen):
                 fl[i] = '_' + str(i)
             seen.add(fl[i])
     def __init__(self, *vals, **kw):

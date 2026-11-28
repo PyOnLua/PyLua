@@ -149,6 +149,26 @@ static Value m_str_upper(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* s = as_str(vm, MSELF, "upper");
   return v_ptrv(str_map_case(vm, s, 0));   // v0.12 #5：码点级 full case mapping
 }
+// isidentifier（A2，互操作规范审计轮）：镜像本引擎词法器标识符规则（lexer.cpp:35）——
+// 首字符 ASCII 字母/_/任意非 ASCII 码点（词法层按字节 ≥0x80 放行），续字符追加数字。
+// collections.namedtuple 的 rename 分支此前用脚本逐字符手写（仅 ASCII——与词法器
+// 相悖，非 ASCII 合法字段名会被误改 _N）
+static Value m_str_isidentifier(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)args_base; (void)nargs;
+  Str* s = as_str(vm, MSELF, "isidentifier");
+  if (s->len == 0) return VAL_FALSE;
+  uint32_t i = 0;
+  const char* e = s->data + s->len;
+  while (i < s->len) {
+    uint32_t adv;
+    uint32_t cp = uc_dec(s->data + i, e, &adv);
+    bool ok = (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') || cp == '_' ||
+              (cp >= 0x80) || (i > 0 && cp >= '0' && cp <= '9');
+    if (!ok) return VAL_FALSE;
+    i += adv;
+  }
+  return VAL_TRUE;
+}
 static Value m_str_lower(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Str* s = as_str(vm, MSELF, "lower");
@@ -3218,6 +3238,7 @@ void rt_register_methods(VM& vm) {
   rt_register_payload_types(vm);
 
   reg_method(vm, PK_STR, "encode", m_str_encode);        // v0.10：→ bytes
+  reg_method(vm, PK_STR, "isidentifier", m_str_isidentifier);  // A2（2026-11-28）：镜像词法器规则
   reg_method(vm, PK_BYTES, "decode", m_bl_decode);
   reg_method(vm, PK_BYTES, "hex", m_bl_hex);
   reg_method(vm, PK_BYTES, "find", m_bl_find);         // v0.13 find 族补齐（字节单位）
