@@ -818,57 +818,12 @@ struct Codegen {
           return gen_await_to(fs, dst, src);
         }
 
-        if (e->op == 1) {  // yield from X（v0.12 重写，偏差详解 #3）：await 脱糖同型——
-          // it = __yf_iter(X)（生成器/带 send 对象原样，普通 iterable 壳归一）；
-          // 循环 r = it.send(v) + __co_alive 三态：活 → v = (yield r)（send 透传：
-          // 外层 send 值经 v 转投子生成器）；死 → 表达式值 = r（return 值捕获）。
-          // TryBlock handler：外层 throw/close 注入时子生成器仍活 → it.throw(exc)
-          // 转投（嵌套委托链逐层透传）；已死 → RERAISE。原"循环逐项 yield + RESUMEVAL
-          // 丢弃 + 恒 None"形态（send 不透传/返回值不捕获两偏差）就此废除。
+        if (e->op == 1) {  // yield from X：与 await 同一委托序列（gen_yf_seq；
+          // v0.12 偏差详解 #3 重写——send 透传/return 捕获/throw 转投三语义就位）
           int dst = fs->reg();
           int src = exp(fs, e->a);
           if (err.msg.size()) return 0;
-          int it = fs->reg();
-          fs->emit(mk_iABx(OP_GETGLOBAL, it, fs->kstr(fs->intern_c("__yf_iter"))));
-          fs->emit(mk_iABC(OP_MOVE, it + 1, src, 0));
-          fs->emit(mk_iABC(OP_CALL, it, 2, 0));
-          int v = fs->reg();
-          fs->emit(mk_iABC(OP_LOADNIL, v, 0, 0));
-          int r = fs->reg();
-          int a = fs->reg();
-          int depth = a + 1;  // 异常槽：[depth, maxstack) 全为本表达式死临时
-          fs->nregs = depth + 1;
-          uint32_t head = fs->here();
-          fs->kname_op(OP_GETFIELD, r, it, fs->intern_c("send"));
-          fs->emit(mk_iABC(OP_MOVE, r + 1, v, 0));  // Bound 方法：唯一实参 = v（首轮 None）
-          fs->emit(mk_iABC(OP_CALL, r, 2, 0));      // 子生成器异常照常穿透
-          uint32_t post = fs->here();
-          fs->emit(mk_iABx(OP_GETGLOBAL, a, fs->kstr(fs->intern_c("__co_alive"))));
-          fs->emit(mk_iABC(OP_MOVE, a + 1, it, 0));
-          fs->emit(mk_iABC(OP_CALL, a, 2, 0));
-          uint32_t jdone = fs->emit(mk_iAsBx(OP_JMPF, a, 0));
-          fs->emit(mk_iABC(OP_YIELD, r, 0, 0));      // 逐项产出（挂起值上浮）
-          fs->emit(mk_iABC(OP_RESUMEVAL, v, 0, 0));  // 外层 send 值 → 转投子生成器
-          fs->emit(mk_iJ(OP_JMP, (int32_t)(head - fs->here() - 1)));
-          uint32_t end = fs->here();
-          // ---- 注入异常 handler ----（临时槽用 v/r/a——均低于 depth，不得触碰异常槽）
-          uint32_t handler = fs->here();
-          fs->emit(mk_iABx(OP_GETGLOBAL, v, fs->kstr(fs->intern_c("__co_alive"))));
-          fs->emit(mk_iABC(OP_MOVE, v + 1, it, 0));
-          fs->emit(mk_iABC(OP_CALL, v, 2, 0));
-          uint32_t jdead = fs->emit(mk_iAsBx(OP_JMPF, v, 0));  // 子生成器已死 → 原样上抛
-          fs->kname_op(OP_GETFIELD, r, it, fs->intern_c("throw"));
-          fs->emit(mk_iABC(OP_MOVE, r + 1, depth, 0));
-          fs->emit(mk_iABC(OP_CALL, r, 2, 0));  // r = it.throw(exc)；捕获后继续 → 复用三态
-          fs->emit(mk_iJ(OP_JMP, (int32_t)(post - fs->here() - 1)));
-          uint32_t hdead = fs->here();
-          fs->set_sbx(jdead, OP_JMPF, v, (int32_t)(hdead - jdead - 1));
-          fs->emit(mk_iABC(OP_RERAISE, depth, 0, 0));
-          fs->tryb.push_back({head, end, handler, (uint8_t)depth, fs->here()});
-          fs->set_sbx(jdone, OP_JMPF, a, (int32_t)(fs->here() - jdone - 1));
-          fs->emit(mk_iABC(OP_MOVE, dst, r, 0));     // yield from 值 = 子生成器 return 值
-          fs->nregs = depth + 1;
-          return dst;
+          return gen_yf_seq(fs, dst, src, "__yf_iter");
         }
         int dst = fs->reg();
         if (e->a) {
@@ -2281,13 +2236,16 @@ struct Codegen {
     emit_finally_layer(fs, fs->finallies.size() - 1);
   }
 
-  // gen_await_to(fs, dst, src)：await 脱糖（寄存器序列见 NK_Yield op==2 原注释）。
-  // v0.12 抽参：async with（__aenter__/__aexit__ 后 await）与 async for
-  //（__anext__ 后 await）复用同一序列——注入异常透传 TryBlock 语义一致。
-  int gen_await_to(FnState* fs, int dst, int src) {
-    fs->flags |= PF_GENERATOR;   // async 语句出现即生成器化（await 宽松口径同）
+  // gen_yf_seq(fs, dst, src, iter_helper)：yield from / await 共用委托序列
+  //（v0.12 偏差详解 #3 重写形态；两入口仅归一助手名不同：__yf_iter / __await_iter）。
+  // it = 助手(src)（生成器/带 send 对象原样，普通 iterable 壳归一）；
+  // 循环 r = it.send(v) + __co_alive 三态：活 → v = (yield r)（send 透传：外层
+  // send 值经 v 转投子生成器）；死 → 表达式值 = r（return 值捕获）。
+  // TryBlock handler：外层 throw/close 注入时子生成器仍活 → it.throw(exc)
+  // 转投（嵌套委托链逐层透传）；已死 → RERAISE。dst/src 已由调用方分配就位。
+  int gen_yf_seq(FnState* fs, int dst, int src, const char* iter_helper) {
     int it = fs->reg();
-    fs->emit(mk_iABx(OP_GETGLOBAL, it, fs->kstr(fs->intern_c("__await_iter"))));
+    fs->emit(mk_iABx(OP_GETGLOBAL, it, fs->kstr(fs->intern_c(iter_helper))));
     fs->emit(mk_iABC(OP_MOVE, it + 1, src, 0));
     fs->emit(mk_iABC(OP_CALL, it, 2, 0));
     int v = fs->reg();
@@ -2298,15 +2256,15 @@ struct Codegen {
     fs->nregs = depth + 1;
     uint32_t head = fs->here();
     fs->kname_op(OP_GETFIELD, r, it, fs->intern_c("send"));
-    fs->emit(mk_iABC(OP_MOVE, r + 1, v, 0));  // Bound 方法：self 已绑，唯一实参 = v
-    fs->emit(mk_iABC(OP_CALL, r, 2, 0));  // 异常照常穿透（含子协程死亡后的 throw 路径）
+    fs->emit(mk_iABC(OP_MOVE, r + 1, v, 0));  // Bound 方法：self 已绑，唯一实参 = v（首轮 None）
+    fs->emit(mk_iABC(OP_CALL, r, 2, 0));      // 子生成器/协程异常照常穿透
     uint32_t post = fs->here();
     fs->emit(mk_iABx(OP_GETGLOBAL, a, fs->kstr(fs->intern_c("__co_alive"))));
     fs->emit(mk_iABC(OP_MOVE, a + 1, it, 0));
     fs->emit(mk_iABC(OP_CALL, a, 2, 0));
     uint32_t jdone = fs->emit(mk_iAsBx(OP_JMPF, a, 0));
-    fs->emit(mk_iABC(OP_YIELD, r, 0, 0));      // 挂起值上浮（Future / 嵌套链）
-    fs->emit(mk_iABC(OP_RESUMEVAL, v, 0, 0));  // loop send 回的结果 → 转投子协程
+    fs->emit(mk_iABC(OP_YIELD, r, 0, 0));      // 挂起值上浮（逐项产出 / Future / 嵌套链）
+    fs->emit(mk_iABC(OP_RESUMEVAL, v, 0, 0));  // 外层 send 值 / loop send 回的结果 → 转投子侧
     fs->emit(mk_iJ(OP_JMP, (int32_t)(head - fs->here() - 1)));
     uint32_t end = fs->here();
     // ---- 注入异常 handler ----（临时槽用 v/r/a——均低于 depth，不得触碰异常槽）
@@ -2314,19 +2272,27 @@ struct Codegen {
     fs->emit(mk_iABx(OP_GETGLOBAL, v, fs->kstr(fs->intern_c("__co_alive"))));
     fs->emit(mk_iABC(OP_MOVE, v + 1, it, 0));
     fs->emit(mk_iABC(OP_CALL, v, 2, 0));
-    uint32_t jdead = fs->emit(mk_iAsBx(OP_JMPF, v, 0));  // 子协程已死 → 原样上抛
+    uint32_t jdead = fs->emit(mk_iAsBx(OP_JMPF, v, 0));  // 子侧已死 → 原样上抛
     fs->kname_op(OP_GETFIELD, r, it, fs->intern_c("throw"));
     fs->emit(mk_iABC(OP_MOVE, r + 1, depth, 0));
     fs->emit(mk_iABC(OP_CALL, r, 2, 0));  // r = it.throw(exc)；其自身异常穿透至外层
-    fs->emit(mk_iJ(OP_JMP, (int32_t)(post - fs->here() - 1)));  // 复用三态后处理
+    fs->emit(mk_iJ(OP_JMP, (int32_t)(post - fs->here() - 1)));  // 捕获后继续 → 复用三态
     uint32_t hdead = fs->here();
     fs->set_sbx(jdead, OP_JMPF, v, (int32_t)(hdead - jdead - 1));
     fs->emit(mk_iABC(OP_RERAISE, depth, 0, 0));
     fs->tryb.push_back({head, end, handler, (uint8_t)depth, fs->here()});
     fs->set_sbx(jdone, OP_JMPF, a, (int32_t)(fs->here() - jdone - 1));
-    fs->emit(mk_iABC(OP_MOVE, dst, r, 0));     // await 值 = 子协程 return 值
+    fs->emit(mk_iABC(OP_MOVE, dst, r, 0));     // 表达式值 = 子侧 return 值
     fs->nregs = depth + 1;
     return dst;
+  }
+
+  // gen_await_to(fs, dst, src)：await 脱糖（寄存器序列 = gen_yf_seq）。
+  // v0.12 抽参：async with（__aenter__/__aexit__ 后 await）与 async for
+  //（__anext__ 后 await）复用同一序列——注入异常透传 TryBlock 语义一致。
+  int gen_await_to(FnState* fs, int dst, int src) {
+    fs->flags |= PF_GENERATOR;   // async 语句出现即生成器化（await 宽松口径同）
+    return gen_yf_seq(fs, dst, src, "__await_iter");
   }
 
   // ============ 语句 ============
