@@ -204,11 +204,6 @@ static void z_raw_deflate_f(VM& vm, const uint8_t* d, uint32_t dn, mz_uint flags
   zthrow(vm, "raw deflate failed");
 }
 
-static void z_raw_deflate(VM& vm, const uint8_t* d, uint32_t dn, int lvl, std::string& out) {
-  mz_uint flags = tdefl_create_comp_flags_from_zip_params(lvl, -15, 0);
-  z_raw_deflate_f(vm, d, dn, flags, out);
-}
-
 // compress(data, level=-1, wbits=15)：15=zlib 头 / -15=raw / 31=gzip 容器（mtime=0，
 // 对齐 CPython 3.11+ 语义——头 10 字节 + raw deflate + LE CRC32 + LE ISIZE）
 static Value zn_compress(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
