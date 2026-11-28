@@ -1692,7 +1692,9 @@ static Value mv_ctor(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     pyl_error(vm, EXC_TYPE, "memoryview() takes at most 1 argument (%d given)", nargs);
   Value a0 = nargs == 1 ? vm.co->stack[args_base] : VAL_UNDEF;
   if (kw && kw->esize) {
-    for (uint32_t i = 0; i < kw->ecap; i++) {
+    // P1（2026-11-28 全量审查）：原遍历界是 ecap——[esize,ecap) 是分配器未清零尾段，垃圾
+    // 值呈指针形态时 v_is_ptr 通过→野指针读（项目铁律"dict 遍历一律 esize"，全仓唯一违例点）
+    for (uint32_t i = 0; i < kw->esize; i++) {
       if (kw->entries[i].k == VAL_UNDEF) continue;
       Value k = kw->entries[i].k, kv = kw->entries[i].v;
       if (v_is_ptr(k) && v_ptr(k)->tt == T_STR && str_eq((Str*)v_ptr(k), pyl_str_c(vm, "object"))) {
