@@ -1226,9 +1226,10 @@ static Value m_dict_setdefault(VM& vm, uint32_t args_base, int nargs, Dict*) {
   dict_set(vm, d, MARG(1), def);
   return def;
 }
-static Value m_dict_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_dict_update(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Dict* d = as_dict(vm, MSELF, "update");
-  if (!MNARG(1)) return VAL_NONE;  // update() 不带实参：空操作（CPython 同；2026-11-26，审核报告高危 27——原先读到残留值）
+  // P1（2026-11-28 全量审查）：kw 形参原先未接——d.update(x=1) 静默丢全部关键字实参
+  if (MNARG(1)) {  // 位置实参（映射/键值对序列）在前，关键字实参后应用（CPython dict.update 同序）
   Value src_v = MARG(1);
   // mappingproxy（类 __dict__ 视图）是映射：按底层字典（视图留在实参槽上保活）
   if (v_is_ptr(src_v) && v_ptr(src_v)->tt == T_MAPPINGPROXY)
@@ -1257,6 +1258,19 @@ static Value m_dict_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
         pyl_error(vm, EXC_TYPE, "update expects (k, v) pairs");
       Tuple* t = (Tuple*)v_ptr(kv);
       dict_set(vm, d, t->items[0], t->items[1]);
+    }
+  }
+  }  // MNARG(1) 位置实参分支收口
+  // 关键字实参：与上面映射分支同款防重入（dict_set 跑键 __hash__/__eq__ 期间用户代码
+  // 可改写 kw——逐条按位拷出钉住；遍历一律 esize）
+  if (kw) {
+    for (uint32_t i = 0; i < kw->esize; i++) {
+      KeepRelease kr(vm);
+      if (kw->entries[i].k == VAL_UNDEF) continue;
+      Value k = kw->entries[i].k, v = kw->entries[i].v;
+      PinGuard pk(vm, k);
+      PinGuard pv(vm, v);
+      dict_set(vm, d, k, v);
     }
   }
   return VAL_NONE;
