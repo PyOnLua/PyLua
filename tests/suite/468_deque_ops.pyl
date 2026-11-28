@@ -1,0 +1,112 @@
+# 468 — collections.deque 随机操作序列对拍（2026-11-28 批次5A-A7：appendleft 头部预留空位、pop/extend 免全量拷贝）
+# 模型用 list（两端操作）；每步核对 len 与全量内容；带 maxlen 的逐出语义一并核对。
+# 已知缺口（在册 P2，未入本用例）：带 maxlen 时 extend/extendleft 不逐出，与 CPython 有差——
+# 故 maxlen 试验里不出这两步。期望值由 CPython 3.15.2 生成。
+from collections import deque
+
+
+def trial(maxlen, steps, seed):
+    d = deque(maxlen=maxlen) if maxlen is not None else deque()
+    m = []
+    out = []
+    s = seed
+    for i in range(steps):
+        s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+        op = s % 12
+        x = (s >> 8) % 1000
+        if maxlen is not None and (op == 8 or op == 9):
+            op = x % 3
+        if op < 3:
+            d.append(x)
+            m.append(x)
+        elif op < 6:
+            d.appendleft(x)
+            m.insert(0, x)
+        elif op == 6:
+            try:
+                v = d.pop()
+                out.append('pop %s' % (v,))
+                if v != m.pop():
+                    out.append('MISMATCH pop')
+            except IndexError:
+                out.append('pop IndexError')
+                if m:
+                    out.append('MISMATCH pop-empty')
+        elif op == 7:
+            try:
+                v = d.popleft()
+                out.append('popleft %s' % (v,))
+                if v != m.pop(0):
+                    out.append('MISMATCH popleft')
+            except IndexError:
+                out.append('popleft IndexError')
+                if m:
+                    out.append('MISMATCH popleft-empty')
+        elif op == 8:
+            xs = [x, x + 1, x + 2]
+            d.extend(xs)
+            m.extend(xs)
+        elif op == 9:
+            xs = [x, x + 1]
+            d.extendleft(xs)
+            for y in xs:
+                m.insert(0, y)
+        elif op == 10:
+            n = x % 7 - 3
+            d.rotate(n)
+            if m:
+                k = n % len(m)
+                m = m[-k:] + m[:-k] if k else m
+        else:
+            if x % 5 == 0:
+                d.clear()
+                m = []
+        # CPython 语义：append 超限丢最左（最旧）；appendleft 丢最右
+        if maxlen is not None and len(m) > maxlen:
+            m = m[1:] if op < 3 else m[:-1]
+        if len(d) != len(m):
+            out.append('MISMATCH len step %d: %d vs %d' % (i, len(d), len(m)))
+            break
+        got = list(d)
+        if got != m:
+            out.append('MISMATCH items step %d' % i)
+            break
+        if i % 50 == 0:
+            out.append('at %d len %d first %s last %s' % (i, len(d), got[0] if got else None, got[-1] if got else None))
+    out.append('final len=%d items=%s' % (len(d), list(d)))
+    return out
+
+
+allout = []
+for maxlen in (None, 1, 3, 7):
+    for seed in (1, 22, 333):
+        allout += trial(maxlen, 600, seed * 7919)
+d = deque()
+for i in range(3000):
+    d.appendleft(i)
+items = list(d)
+allout.append('head3000 %s %s %d' % (items[:3], items[-2:], len(items)))
+p = [d.pop() for _ in range(5)]
+q = [d.popleft() for _ in range(5)]
+allout.append('drain %s %s %d' % (p, q, len(d)))
+d = deque(range(50))
+a = [d.popleft() for _ in range(10)]
+b = [d.pop() for _ in range(10)]
+d.appendleft(-1)
+d.extend([-2, -3])
+allout.append('mix %s %s %s %d' % (a[:3], b[:3], list(d)[:4], len(d)))
+d = deque(maxlen=3)
+for i in range(6):
+    d.appendleft(i)
+allout.append('maxleft %s' % (list(d),))
+d = deque()
+try:
+    d.pop()
+except IndexError as e:
+    out = 'pop-empty %s' % (e,)
+try:
+    d.popleft()
+except IndexError as e:
+    out += ' popleft-empty %s' % (e,)
+allout.append(out)
+print('\n'.join(allout))

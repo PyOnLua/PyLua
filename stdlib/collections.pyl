@@ -100,7 +100,11 @@ class defaultdict:
     def get(self, k, d=None):
         return self._d.get(k, d)
 class deque:
-    # C13：头索引实现——appendleft/popleft 均摊 O(1)（原 insert(0)/pop(0) 为 O(n)）；
+    # C13：头索引实现——popleft 推进 _h，头部有空位（_h>0）时 appendleft 直接落空位。
+    # 2026-11-28 批次5A-A7：_h==0（无空位）时一次预留一段头部空位（半长、至少 8 个）再落位
+    # ——此后连续头插均 O(1)，那次整体搬移被后续 k 次头插摊平（原恒 insert(0)：连续头插
+    # O(n²)，5 万次实测 0.145s，CPython 0.0008s）。pop/extend 不再先 _live() 全量拷贝
+    #（_live 只留给 popleft 的半阈值压缩与 rotate）。
     # maxlen（bounded）——append 族超限先逐出对端
     def __init__(self, it=None, maxlen=None):
         self._q = list(it) if it is not None else []
@@ -117,14 +121,17 @@ class deque:
     def appendleft(self, x):
         if self.maxlen is not None and len(self) >= self.maxlen:
             self.pop()
+        if self._h == 0:
+            k = len(self._q) // 2
+            if k < 8:
+                k = 8
+            self._q = [None] * k + self._q
+            self._h = k
         self._h = self._h - 1
-        if self._h >= 0:
-            self._q[self._h] = x
-        else:
-            self._q.insert(0, x)
-            self._h = 0
+        self._q[self._h] = x
     def pop(self):
-        self._live()
+        if self._h >= len(self._q):
+            raise IndexError('pop from an empty deque')
         return self._q.pop()
     def popleft(self):
         if self._h >= len(self._q):
@@ -135,7 +142,6 @@ class deque:
             self._live()
         return v
     def extend(self, it):
-        self._live()
         self._q.extend(it)
     def extendleft(self, it):
         for x in it:

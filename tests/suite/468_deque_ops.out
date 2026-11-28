@@ -1,0 +1,1369 @@
+at 0 len 1 first 381 last 381
+pop 132
+popleft 602
+pop 608
+popleft 568
+popleft 754
+pop 285
+at 50 len 18 first 49 last 420
+pop 301
+popleft 451
+pop 583
+popleft 790
+popleft 868
+at 100 len 68 first 770 last 591
+pop 169
+popleft 793
+pop 718
+popleft 445
+pop 336
+popleft 679
+pop 311
+popleft 91
+at 150 len 20 first 759 last 68
+popleft 759
+popleft 880
+pop 452
+popleft 658
+pop 242
+pop 280
+pop 741
+popleft 215
+pop 328
+popleft 338
+at 200 len 22 first 506 last 574
+pop 574
+pop 787
+popleft 111
+popleft 256
+popleft 925
+popleft 438
+popleft 959
+popleft 589
+pop 295
+at 250 len 59 first 942 last 603
+popleft 851
+pop 514
+pop 327
+pop 559
+popleft 733
+popleft 939
+pop 11
+popleft 944
+at 300 len 6 first 11 last 297
+pop 321
+popleft 338
+pop 827
+pop 607
+pop 350
+pop 136
+at 350 len 31 first 663 last 76
+popleft 379
+popleft 235
+popleft 711
+at 400 len 32 first 826 last 144
+pop 144
+pop 141
+popleft 721
+pop 702
+pop 71
+popleft 312
+popleft 934
+at 450 len 25 first 321 last 578
+popleft 321
+popleft 171
+pop 210
+popleft 539
+pop 212
+pop 660
+popleft 388
+popleft 93
+popleft 997
+at 500 len 62 first 396 last 92
+popleft 979
+popleft 719
+pop 971
+popleft 706
+popleft 133
+pop 804
+popleft 661
+popleft 119
+pop 207
+popleft 670
+at 550 len 22 first 391 last 390
+popleft 580
+pop 151
+popleft 48
+popleft 336
+pop 127
+popleft 688
+pop 176
+popleft 150
+pop 409
+popleft 785
+final len=56 items=[695, 196, 195, 784, 676, 149, 350, 959, 564, 496, 537, 536, 953, 768, 89, 265, 934, 212, 970, 707, 601, 600, 56, 622, 660, 911, 618, 737, 321, 43, 888, 889, 890, 390, 542, 110, 391, 392, 581, 606, 607, 608, 523, 135, 8, 989, 674, 535, 536, 140, 935, 92, 779, 780, 781, 906]
+popleft IndexError
+at 0 len 0 first None last None
+pop 178
+pop 627
+popleft 176
+pop 260
+popleft 869
+pop 612
+pop 199
+at 50 len 36 first 148 last 284
+pop 730
+pop 652
+pop 191
+popleft 176
+popleft 518
+pop 985
+pop 889
+at 100 len 7 first 441 last 807
+pop 757
+popleft 370
+pop 412
+pop 371
+popleft 15
+pop 849
+popleft 620
+pop 628
+pop 22
+pop 318
+at 150 len 40 first 133 last 886
+pop 886
+pop 821
+popleft 287
+pop 774
+popleft 7
+pop 271
+pop 340
+popleft 703
+popleft 274
+pop 220
+popleft 920
+at 200 len 74 first 555 last 921
+pop 27
+popleft 346
+popleft 112
+pop 92
+popleft 680
+pop 227
+pop 209
+popleft 926
+popleft 698
+popleft 40
+at 250 len 15 first 491 last 895
+pop 895
+pop 912
+pop 11
+popleft 471
+pop 910
+popleft 491
+popleft 668
+popleft 939
+at 300 len 8 first 528 last 940
+popleft 811
+pop 730
+pop 193
+pop 357
+popleft 389
+pop 268
+pop 924
+pop 757
+popleft 198
+at 350 len 8 first 0 last 754
+popleft 479
+pop 125
+popleft 966
+pop 254
+popleft 849
+popleft 970
+pop 516
+pop 125
+pop 149
+popleft 311
+pop 345
+popleft 772
+popleft 271
+at 400 len 39 first 427 last 832
+pop 317
+popleft 762
+pop 976
+popleft 503
+popleft 166
+at 450 len 13 first 841 last 967
+pop 967
+pop 24
+popleft 496
+popleft 290
+popleft 841
+pop 777
+pop 419
+pop 52
+popleft 542
+popleft 137
+pop 733
+popleft 5
+at 500 len 46 first 4 last 178
+popleft 311
+pop 414
+pop 4
+popleft 697
+pop 955
+popleft 459
+popleft 248
+pop 161
+popleft 150
+at 550 len 75 first 250 last 959
+pop 959
+popleft 300
+pop 146
+popleft 129
+pop 487
+pop 31
+pop 413
+pop 412
+popleft 517
+final len=113 items=[516, 637, 251, 650, 649, 632, 420, 419, 218, 549, 383, 230, 248, 457, 546, 167, 166, 250, 611, 130, 149, 82, 594, 680, 734, 58, 53, 295, 841, 240, 297, 419, 300, 136, 789, 485, 484, 535, 339, 340, 341, 523, 892, 820, 541, 165, 15, 532, 908, 997, 781, 782, 783, 31, 22, 23, 301, 718, 495, 823, 265, 83, 704, 918, 747, 417, 418, 542, 133, 332, 199, 557, 558, 559, 156, 178, 387, 994, 890, 736, 150, 151, 152, 26, 425, 398, 432, 362, 736, 17, 779, 217, 554, 746, 254, 255, 256, 97, 360, 17, 443, 102, 103, 104, 5, 741, 742, 743, 365, 172, 411, 873, 97]
+at 0 len 1 first 214 last 214
+pop 923
+popleft 987
+pop 126
+pop 598
+popleft 139
+pop 173
+popleft 755
+pop 350
+pop 526
+at 50 len 22 first 189 last 525
+popleft 189
+popleft 641
+popleft 968
+popleft 207
+popleft 250
+at 100 len 21 first 734 last 936
+popleft 734
+popleft 716
+pop 481
+popleft 715
+popleft 849
+popleft 77
+popleft 761
+popleft 212
+at 150 len 62 first 686 last 281
+popleft 33
+popleft 151
+pop 621
+popleft 556
+pop 277
+pop 457
+popleft 35
+popleft 683
+pop 975
+at 200 len 6 first 48 last 195
+pop 864
+popleft 48
+pop 344
+pop 553
+pop 202
+popleft 965
+popleft 499
+at 250 len 11 first 0 last 785
+popleft 785
+pop 116
+pop 449
+pop 494
+popleft 206
+popleft 138
+pop 819
+at 300 len 24 first 441 last 435
+pop 854
+pop 49
+pop 98
+popleft 907
+pop 970
+popleft 950
+pop 252
+pop 24
+popleft 787
+popleft 971
+pop 782
+at 350 len 15 first 451 last 848
+popleft 451
+pop 77
+popleft 327
+pop 363
+popleft 433
+pop 480
+popleft 432
+popleft 77
+pop 799
+popleft 721
+pop 44
+popleft 706
+at 400 len 27 first 252 last 43
+pop 432
+pop 983
+pop 246
+popleft 589
+pop 71
+popleft 282
+pop 116
+popleft 402
+pop 389
+at 450 len 65 first 35 last 120
+popleft 35
+popleft 423
+pop 642
+pop 907
+popleft 113
+at 500 len 13 first 183 last 358
+pop 440
+pop 726
+popleft 287
+pop 540
+popleft 787
+popleft 891
+pop 619
+at 550 len 51 first 523 last 413
+popleft 523
+pop 959
+popleft 914
+pop 516
+popleft 547
+pop 7
+popleft 177
+popleft 351
+pop 186
+popleft 869
+popleft 42
+final len=87 items=[739, 870, 622, 352, 353, 427, 426, 444, 45, 500, 608, 607, 361, 1, 829, 6, 886, 885, 707, 13, 12, 423, 788, 789, 225, 224, 581, 430, 866, 782, 781, 435, 440, 247, 211, 394, 509, 297, 186, 185, 412, 441, 782, 252, 131, 387, 290, 85, 857, 909, 358, 99, 183, 439, 683, 682, 444, 445, 446, 188, 589, 19, 20, 21, 26, 91, 133, 413, 596, 646, 647, 648, 441, 945, 946, 947, 178, 988, 989, 990, 868, 858, 859, 860, 658, 77, 656]
+at 0 len 1 first 381 last 381
+pop 132
+popleft 658
+pop 608
+popleft 65
+popleft 902
+pop 285
+at 50 len 0 first None last None
+pop 450
+popleft IndexError
+pop 583
+popleft IndexError
+popleft 660
+at 100 len 1 first 589 last 589
+pop 169
+popleft IndexError
+pop 718
+popleft IndexError
+pop 664
+popleft 784
+pop 16
+popleft 56
+at 150 len 1 first 178 last 178
+popleft 178
+popleft 293
+pop 127
+popleft 345
+pop 933
+pop 286
+pop 214
+popleft IndexError
+pop 337
+popleft IndexError
+at 200 len 1 first 506 last 506
+pop 572
+pop 787
+popleft IndexError
+popleft 62
+popleft 717
+popleft 438
+popleft 837
+popleft 507
+pop 295
+at 250 len 0 first None last None
+popleft 995
+pop 747
+pop 327
+pop 410
+popleft 297
+popleft 693
+pop 943
+popleft IndexError
+at 300 len 1 first 11 last 11
+pop 321
+popleft IndexError
+pop 261
+pop 160
+pop 689
+pop 136
+at 350 len 0 first None last None
+popleft 379
+popleft 755
+popleft 303
+at 400 len 1 first 826 last 826
+pop 67
+pop 721
+popleft IndexError
+pop 180
+pop 146
+popleft 312
+popleft 723
+at 450 len 1 first 578 last 578
+popleft 578
+popleft 210
+pop 762
+popleft 660
+pop 381
+pop 387
+popleft IndexError
+popleft 9
+popleft 922
+at 500 len 1 first 396 last 396
+popleft 629
+popleft 718
+pop 706
+popleft 133
+popleft 600
+pop 661
+popleft IndexError
+popleft 618
+pop 207
+popleft IndexError
+at 550 len 1 first 580 last 580
+popleft 110
+pop 151
+popleft 135
+popleft 674
+pop 127
+popleft IndexError
+pop 350
+popleft 409
+pop 784
+popleft IndexError
+final len=1 items=[695]
+popleft IndexError
+at 0 len 0 first None last None
+pop 771
+pop 627
+popleft 456
+pop 483
+popleft 975
+pop 612
+pop 100
+at 50 len 1 first 147 last 147
+pop 730
+pop 92
+pop 175
+popleft IndexError
+popleft 517
+pop 254
+pop 944
+at 100 len 1 first 441 last 441
+pop 802
+popleft 65
+pop 668
+pop 15
+popleft IndexError
+pop 862
+popleft 432
+pop 159
+pop 489
+pop 318
+at 150 len 1 first 133 last 133
+pop 133
+pop 286
+popleft IndexError
+pop 7
+popleft 944
+pop 271
+pop 702
+popleft IndexError
+popleft 709
+pop 554
+popleft 920
+at 200 len 0 first None last None
+pop 118
+popleft 14
+popleft 296
+pop 92
+popleft IndexError
+pop 437
+pop 209
+popleft 215
+popleft 485
+popleft 912
+at 250 len 1 first 491 last 491
+pop 491
+pop 777
+pop 471
+popleft IndexError
+pop 910
+popleft 711
+popleft 449
+popleft 939
+at 300 len 0 first None last None
+popleft 671
+pop 730
+pop 193
+pop 880
+popleft 241
+pop 780
+pop 924
+pop 757
+popleft 966
+at 350 len 1 first 0 last 0
+popleft 0
+pop 125
+popleft IndexError
+pop 849
+popleft IndexError
+popleft 125
+pop 904
+pop 803
+pop 149
+popleft IndexError
+pop 771
+popleft IndexError
+popleft 839
+at 400 len 1 first 427 last 427
+pop 317
+popleft 762
+pop 503
+popleft 834
+popleft 908
+at 450 len 1 first 841 last 841
+pop 841
+pop 495
+popleft IndexError
+popleft 301
+popleft 823
+pop 777
+pop 484
+pop 52
+popleft IndexError
+popleft 133
+pop 4
+popleft IndexError
+at 500 len 0 first None last None
+popleft 387
+pop 240
+pop 295
+popleft 697
+pop 459
+popleft IndexError
+popleft 362
+pop 161
+popleft 17
+at 550 len 1 first 250 last 250
+pop 250
+popleft 746
+pop 457
+popleft 17
+pop 419
+pop 649
+pop 251
+pop 516
+popleft IndexError
+final len=1 items=[873]
+at 0 len 1 first 214 last 214
+pop 986
+popleft IndexError
+pop 126
+pop 598
+popleft IndexError
+pop 173
+popleft 117
+pop 687
+pop 189
+at 50 len 0 first None last None
+popleft IndexError
+popleft 3
+popleft 645
+popleft 207
+popleft 936
+at 100 len 1 first 734 last 734
+popleft 622
+popleft 845
+pop 481
+popleft IndexError
+popleft 234
+popleft 9
+popleft 802
+popleft 34
+at 150 len 1 first 281 last 281
+popleft 33
+popleft 931
+pop 621
+popleft IndexError
+pop 35
+pop 457
+popleft IndexError
+popleft 460
+pop 975
+at 200 len 1 first 48 last 48
+pop 864
+popleft IndexError
+pop 552
+pop 328
+pop 314
+popleft 293
+popleft 939
+at 250 len 1 first 785 last 785
+popleft 531
+pop 116
+pop 449
+pop 165
+popleft 206
+popleft 962
+pop 819
+at 300 len 1 first 433 last 433
+pop 854
+pop 276
+pop 776
+popleft 949
+pop 970
+popleft IndexError
+pop 179
+pop 787
+popleft 787
+popleft 971
+pop 782
+at 350 len 0 first None last None
+popleft IndexError
+pop 537
+popleft 327
+pop 432
+popleft 546
+pop 480
+popleft IndexError
+popleft 359
+pop 148
+popleft 721
+pop 705
+popleft IndexError
+at 400 len 1 first 252 last 252
+pop 432
+pop 983
+pop 246
+popleft 71
+pop 282
+popleft IndexError
+pop 632
+popleft 831
+pop 389
+at 450 len 0 first None last None
+popleft IndexError
+popleft 423
+pop 510
+pop 907
+popleft 857
+at 500 len 1 first 358 last 358
+pop 185
+pop 440
+popleft 891
+pop 581
+popleft 224
+popleft 12
+pop 619
+at 550 len 1 first 413 last 413
+popleft 413
+pop 959
+popleft IndexError
+pop 547
+popleft IndexError
+pop 829
+popleft 177
+popleft 426
+pop 186
+popleft 77
+popleft 656
+final len=0 items=[]
+at 0 len 1 first 381 last 381
+pop 132
+popleft 602
+pop 608
+popleft 489
+popleft 682
+pop 285
+at 50 len 2 first 329 last 418
+pop 450
+popleft 418
+pop 583
+popleft 741
+popleft 883
+at 100 len 3 first 323 last 589
+pop 169
+popleft 793
+pop 718
+popleft 445
+pop 664
+popleft 784
+pop 16
+popleft 18
+at 150 len 3 first 60 last 178
+popleft 60
+popleft 178
+pop 127
+popleft 164
+pop 676
+pop 286
+pop 214
+popleft 280
+pop 337
+popleft 739
+at 200 len 3 first 506 last 328
+pop 572
+pop 787
+popleft 328
+popleft 62
+popleft 657
+popleft 438
+popleft 668
+popleft 588
+pop 295
+at 250 len 2 first 417 last 601
+popleft 995
+pop 747
+pop 327
+pop 410
+popleft 733
+popleft 693
+pop 943
+popleft 939
+at 300 len 2 first 11 last 11
+pop 321
+popleft 305
+pop 825
+pop 160
+pop 689
+pop 136
+at 350 len 2 first 940 last 74
+popleft 379
+popleft 418
+popleft 755
+at 400 len 3 first 826 last 245
+pop 960
+pop 826
+popleft 721
+pop 67
+pop 69
+popleft 312
+popleft 126
+at 450 len 3 first 843 last 578
+popleft 843
+popleft 629
+pop 631
+popleft 946
+pop 660
+pop 387
+popleft 381
+popleft 598
+popleft 922
+at 500 len 3 first 396 last 183
+popleft 183
+popleft 629
+pop 706
+popleft 970
+popleft 971
+pop 212
+popleft 661
+popleft 660
+pop 207
+popleft 321
+at 550 len 3 first 390 last 888
+popleft 888
+pop 151
+popleft 110
+popleft 89
+pop 127
+popleft 536
+pop 176
+popleft 92
+pop 784
+popleft 149
+final len=3 items=[695, 779, 195]
+popleft IndexError
+at 0 len 0 first None last None
+pop 771
+pop 627
+popleft 456
+pop 762
+popleft 483
+pop 612
+pop 100
+at 50 len 3 first 975 last 147
+pop 730
+pop 887
+pop 175
+popleft 191
+popleft 273
+pop 254
+pop 944
+at 100 len 3 first 441 last 34
+pop 70
+popleft 196
+pop 65
+pop 668
+popleft 15
+pop 849
+popleft 862
+pop 432
+pop 549
+pop 318
+at 150 len 3 first 133 last 332
+pop 332
+pop 286
+popleft 3
+pop 331
+popleft 944
+pop 271
+pop 702
+popleft 954
+popleft 340
+pop 554
+popleft 163
+at 200 len 2 first 920 last 709
+pop 118
+popleft 168
+popleft 14
+pop 92
+popleft 111
+pop 437
+pop 209
+popleft 698
+popleft 485
+popleft 85
+at 250 len 3 first 491 last 912
+pop 912
+pop 346
+pop 571
+popleft 471
+pop 910
+popleft 491
+popleft 711
+popleft 782
+at 300 len 2 first 939 last 449
+popleft 449
+pop 730
+pop 193
+pop 774
+popleft 594
+pop 780
+pop 924
+pop 757
+popleft 198
+at 350 len 3 first 0 last 730
+popleft 730
+pop 125
+popleft 966
+pop 252
+popleft 849
+popleft 707
+pop 904
+pop 803
+pop 149
+popleft 74
+pop 771
+popleft 692
+popleft 245
+at 400 len 3 first 427 last 973
+pop 317
+popleft 762
+pop 503
+popleft 834
+popleft 165
+at 450 len 3 first 841 last 541
+pop 541
+pop 495
+popleft 820
+popleft 301
+popleft 718
+pop 777
+pop 484
+pop 52
+popleft 789
+popleft 542
+pop 4
+popleft 156
+at 500 len 1 first 733 last 733
+popleft 736
+pop 387
+pop 240
+popleft 697
+pop 841
+popleft 459
+popleft 425
+pop 161
+popleft 736
+at 550 len 3 first 250 last 149
+pop 149
+popleft 217
+pop 166
+popleft 457
+pop 419
+pop 649
+pop 31
+pop 516
+popleft 251
+final len=3 items=[487, 873, 97]
+at 0 len 1 first 214 last 214
+pop 986
+popleft 253
+pop 126
+pop 598
+popleft 29
+pop 173
+popleft 21
+pop 687
+pop 386
+at 50 len 2 first 189 last 22
+popleft 189
+popleft 79
+popleft 134
+popleft 920
+popleft 698
+at 100 len 3 first 734 last 936
+popleft 936
+popleft 51
+pop 481
+popleft 845
+popleft 688
+popleft 761
+popleft 91
+popleft 289
+at 150 len 3 first 818 last 281
+popleft 882
+popleft 873
+pop 621
+popleft 112
+pop 277
+pop 457
+popleft 207
+popleft 191
+pop 975
+at 200 len 3 first 48 last 195
+pop 864
+popleft 376
+pop 552
+pop 342
+pop 314
+popleft 843
+popleft 820
+at 250 len 3 first 489 last 785
+popleft 450
+pop 116
+pop 449
+pop 165
+popleft 206
+popleft 140
+pop 819
+at 300 len 3 first 440 last 433
+pop 854
+pop 433
+pop 276
+popleft 907
+pop 970
+popleft 949
+pop 252
+pop 787
+popleft 787
+popleft 971
+pop 782
+at 350 len 2 first 488 last 848
+popleft 488
+pop 537
+popleft 327
+pop 432
+popleft 546
+pop 480
+popleft 361
+popleft 875
+pop 347
+popleft 414
+pop 705
+popleft 887
+at 400 len 2 first 252 last 42
+pop 432
+pop 983
+pop 246
+popleft 864
+pop 588
+popleft 282
+pop 114
+popleft 632
+pop 389
+at 450 len 2 first 512 last 120
+popleft 512
+popleft 273
+pop 510
+pop 907
+popleft 387
+at 500 len 3 first 782 last 358
+pop 185
+pop 682
+popleft 440
+pop 866
+popleft 430
+popleft 224
+pop 619
+at 550 len 3 first 26 last 413
+popleft 26
+pop 959
+popleft 133
+pop 885
+popleft 547
+pop 7
+popleft 945
+popleft 441
+pop 186
+popleft 858
+popleft 739
+final len=2 items=[658, 656]
+at 0 len 1 first 381 last 381
+pop 132
+popleft 602
+pop 608
+popleft 489
+popleft 49
+pop 285
+at 50 len 6 first 754 last 418
+pop 450
+popleft 496
+pop 583
+popleft 741
+popleft 903
+at 100 len 7 first 483 last 589
+pop 169
+popleft 793
+pop 718
+popleft 445
+pop 664
+popleft 336
+pop 16
+popleft 596
+at 150 len 7 first 31 last 879
+popleft 31
+popleft 759
+pop 127
+popleft 178
+pop 796
+pop 286
+pop 214
+popleft 817
+pop 337
+popleft 483
+at 200 len 7 first 506 last 328
+pop 572
+pop 787
+popleft 676
+popleft 280
+popleft 14
+popleft 438
+popleft 717
+popleft 588
+pop 295
+at 250 len 6 first 924 last 601
+popleft 619
+pop 747
+pop 327
+pop 410
+popleft 733
+popleft 693
+pop 943
+popleft 96
+at 300 len 4 first 11 last 11
+pop 321
+popleft 305
+pop 825
+pop 160
+pop 689
+pop 136
+at 350 len 6 first 605 last 74
+popleft 379
+popleft 883
+popleft 614
+at 400 len 7 first 826 last 983
+pop 303
+pop 755
+popleft 721
+pop 345
+pop 69
+popleft 312
+popleft 627
+at 450 len 7 first 71 last 578
+popleft 71
+popleft 629
+pop 723
+popleft 126
+pop 660
+pop 387
+popleft 381
+popleft 563
+popleft 9
+at 500 len 7 first 396 last 92
+popleft 753
+popleft 922
+pop 706
+popleft 971
+popleft 133
+pop 56
+popleft 661
+popleft 934
+pop 207
+popleft 660
+at 550 len 7 first 390 last 888
+popleft 321
+pop 151
+popleft 542
+popleft 89
+pop 127
+popleft 536
+pop 176
+popleft 911
+pop 784
+popleft 618
+final len=7 items=[695, 523, 92, 149, 409, 779, 195]
+popleft IndexError
+at 0 len 0 first None last None
+pop 771
+pop 627
+popleft 674
+pop 866
+popleft 483
+pop 612
+pop 100
+at 50 len 7 first 975 last 147
+pop 730
+pop 186
+pop 175
+popleft 191
+popleft 946
+pop 254
+pop 944
+at 100 len 4 first 441 last 807
+pop 807
+popleft 441
+pop 70
+pop 196
+popleft 15
+pop 849
+popleft 862
+pop 432
+pop 65
+pop 318
+at 150 len 7 first 133 last 332
+pop 332
+pop 286
+popleft 668
+pop 581
+popleft 822
+pop 271
+pop 702
+popleft 944
+popleft 954
+pop 554
+popleft 664
+at 200 len 6 first 290 last 331
+pop 118
+popleft 168
+popleft 163
+pop 92
+popleft 920
+pop 437
+pop 209
+popleft 369
+popleft 698
+popleft 85
+at 250 len 7 first 491 last 912
+pop 912
+pop 485
+pop 11
+popleft 471
+pop 910
+popleft 491
+popleft 668
+popleft 711
+at 300 len 5 first 139 last 528
+popleft 528
+pop 730
+pop 193
+pop 774
+popleft 449
+pop 780
+pop 924
+pop 757
+popleft 198
+at 350 len 6 first 0 last 752
+popleft 479
+pop 125
+popleft 0
+pop 252
+popleft 849
+popleft 707
+pop 904
+pop 803
+pop 149
+popleft 125
+pop 771
+popleft 516
+popleft 310
+at 400 len 7 first 427 last 973
+pop 317
+popleft 762
+pop 503
+popleft 385
+popleft 15
+at 450 len 7 first 841 last 997
+pop 997
+pop 495
+popleft 820
+popleft 165
+popleft 532
+pop 777
+pop 484
+pop 52
+popleft 789
+popleft 918
+pop 4
+popleft 136
+at 500 len 5 first 133 last 733
+popleft 736
+pop 199
+pop 994
+popleft 697
+pop 387
+popleft 459
+popleft 425
+pop 161
+popleft 240
+at 550 len 7 first 250 last 149
+pop 149
+popleft 156
+pop 166
+popleft 457
+pop 419
+pop 649
+pop 31
+pop 516
+popleft 251
+final len=7 items=[5, 741, 365, 172, 487, 873, 97]
+at 0 len 1 first 214 last 214
+pop 986
+popleft 372
+pop 126
+pop 598
+popleft 139
+pop 173
+popleft 754
+pop 687
+pop 117
+at 50 len 6 first 189 last 436
+popleft 189
+popleft 127
+popleft 968
+popleft 172
+popleft 698
+at 100 len 7 first 734 last 936
+popleft 814
+popleft 622
+pop 481
+popleft 527
+popleft 51
+popleft 442
+popleft 234
+popleft 802
+at 150 len 7 first 848 last 281
+popleft 289
+popleft 873
+pop 621
+popleft 112
+pop 277
+pop 457
+popleft 207
+popleft 34
+pop 975
+at 200 len 5 first 48 last 195
+pop 864
+popleft 48
+pop 552
+pop 342
+pop 314
+popleft 843
+popleft 663
+at 250 len 7 first 768 last 785
+popleft 450
+pop 116
+pop 449
+pop 165
+popleft 206
+popleft 379
+pop 819
+at 300 len 7 first 279 last 433
+pop 854
+pop 433
+pop 440
+popleft 907
+pop 970
+popleft 949
+pop 252
+pop 787
+popleft 787
+popleft 971
+pop 782
+at 350 len 6 first 217 last 848
+popleft 217
+pop 537
+popleft 327
+pop 432
+popleft 361
+pop 480
+popleft 546
+popleft 813
+pop 347
+popleft 887
+pop 705
+popleft 359
+at 400 len 6 first 252 last 42
+pop 432
+pop 983
+pop 246
+popleft 393
+pop 588
+popleft 282
+pop 114
+popleft 632
+pop 389
+at 450 len 6 first 561 last 120
+popleft 561
+popleft 646
+pop 510
+pop 907
+popleft 113
+at 500 len 7 first 85 last 358
+pop 185
+pop 682
+popleft 440
+pop 891
+popleft 188
+popleft 99
+pop 619
+at 550 len 7 first 866 last 413
+popleft 866
+pop 959
+popleft 358
+pop 885
+popleft 547
+pop 7
+popleft 19
+popleft 829
+pop 186
+popleft 426
+popleft 739
+final len=6 items=[133, 441, 945, 858, 658, 656]
+head3000 [2999, 2998, 2997] [1, 0] 3000
+drain [0, 1, 2, 3, 4] [2999, 2998, 2997, 2996, 2995] 2990
+mix [0, 1, 2] [49, 48, 47] [-1, 10, 11, 12] 33
+maxleft [5, 4, 3]
+pop-empty pop from an empty deque popleft-empty pop from an empty deque
