@@ -1,9 +1,9 @@
-print closed: ValueError('I/O operation on closed file',)
-write closed: ValueError('I/O operation on closed file',)
+print closed: ValueError('I/O operation on closed file')
+write closed: ValueError('I/O operation on closed file')
 f: b'' g: b'GG'
-print mid: ValueError('I/O operation on closed file',)
+print mid: ValueError('I/O operation on closed file')
 f2: b'a '
-writelines: ValueError('I/O operation on closed file',)
+writelines: ValueError('I/O operation on closed file')
 f3: b''
 normal: b'abcd\r\n'
 done

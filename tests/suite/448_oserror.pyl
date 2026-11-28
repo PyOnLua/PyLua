@@ -1,0 +1,52 @@
+# 448 OSError errno 接线（2026-11-28）：native 抛点按 errno 映射 CPython 子类 +
+# errno/strerror/filename 属性 + [Errno …] 消息形态 + OSError(…) 脚本构造的子类自动映射。
+# 期望输出由 CPython 3.12.8 生成（addtest --cpython）。
+# 🔴locale 边界：native 段的 strerror 文案随系统 locale（CPython-Win 是 FormatMessage 中文、
+# CPython-POSIX 与本实现是 CRT 英文）——native 段只断言 类型/errno/filename 结构；str/args
+# 文案只在脚本构造段断言（两侧确定）。Windows 的 [WinError …] 形态不实现（记档偏差）。
+import os
+
+
+def expect(fn, *args):
+    try:
+        fn(*args)
+        print('NO-ERR')
+    except OSError as e:
+        print(type(e).__name__, '|', e.errno, '|', e.filename)
+
+
+expect(os.remove, 'no_such_file_for_oserror_test.txt')
+expect(os.listdir, 'no_such_dir_for_oserror_test')
+expect(os.rmdir, 'no_such_dir_for_oserror_test')
+expect(os.mkdir, 'stdlib')  # 已存在目录（仓库根下恒在）
+expect(os.chdir, 'no_such_dir_for_oserror_test')
+
+try:
+    open('no_such_dir_for_oserror_test/file.txt')
+    print('NO-ERR')
+except OSError as e:
+    print(type(e).__name__, '|', e.errno, '|', e.filename)
+
+try:
+    raise OSError(2, 'msg', 'f')
+except OSError as e:
+    print(type(e).__name__, '|', repr(e.args), '|', e.filename, '|', str(e))
+
+try:
+    raise OSError('plain')
+except OSError as e:
+    print(type(e).__name__, '|', repr(e.args), '|', str(e), '|', repr(e), '|', e.filename)
+
+try:
+    raise OSError(13, 'no permission')
+except PermissionError as e:
+    print('auto-pick-perm:', type(e).__name__, e.errno, str(e), e.filename)
+
+try:
+    raise FileNotFoundError(2, 'No such file or directory', 'x.txt')
+except OSError as e:
+    print('direct-sub:', type(e).__name__, repr(e.args), e.filename, str(e), e.errno)
+
+print(issubclass(FileNotFoundError, OSError), IOError is OSError)
+print(repr(OSError()), repr(OSError('plain')), repr(ValueError('a', 'b')))
+print('OK')

@@ -427,6 +427,11 @@ enum ExcKind : uint8_t {
   EXC_LOOKUP, EXC_UNICODE_ENC, EXC_UNICODE_DEC, EXC_MEMORY,
   EXC_NOT_IMPL,  // NotImplementedError（本次轮 memoryview：多维子视图/不支持格式——CPython 同款）
   EXC_BUFFER,    // BufferError（本次轮 memoryview：bytearray 导出计数门禁）
+  // OSError 细分子类（2026-11-28 OSError errno 接线轮，尾部追加）：native 抛点按 errno
+  // 映射选类（pyl_os_error）；类本体在 _prelude，EXC_MAP 注册进 exc_types
+  EXC_FILENOTFOUND, EXC_FILEEXISTS, EXC_PERMISSION, EXC_INTERRUPT, EXC_ISADIR,
+  EXC_NOTADIR, EXC_CHILDPROCESS, EXC_PROCESSLOOKUP, EXC_BROKENPIPE, EXC_CONNRESET,
+  EXC_CONNABORTED, EXC_CONNREFUSED, EXC_BLOCKINGIO, EXC_TIMEOUT,
   EXC_KIND_COUNT
 };
 
@@ -1147,6 +1152,11 @@ inline void pyl_gc_pause_exit_check(VM& vm, uint32_t depth0, const char* where) 
 // 维持原 fail-fast。b 须为存活期覆盖装载+首执行的静态/堆帧缓冲
 void pyl_set_fatal_anchor(jmp_buf* b);
 Value pyl_make_exc(VM& vm, ExcKind kind, const char* msg);
+// OSError 带 errno 抛出（2026-11-28 OSError errno 接线轮）：按 errno 映射 CPython 子类
+//（FileNotFoundError/PermissionError/…，errnomap 同表；无映射落 OSError），实例带
+// errno/strerror 属性 + args=(errno, strerror)，filename 非 NULL 时再带 filename 属性。
+// 消息文本 = strerror(eno)（与 CPython 的 os.strerror 同源文案）
+[[noreturn]] void pyl_os_error(VM& vm, int eno, Str* filename = nullptr);
 Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored);
 Coroutine* pyl_new_coroutine(VM& vm, Value func, List* args);
 Coroutine* pyl_new_coroutine_tmp(VM& vm, Value func, List* args);

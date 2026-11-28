@@ -62,6 +62,13 @@ static void mod_num(VM& vm, Module* m, const char* name, double v) {
 }
 
 #define ARG(i) (vm.co->stack[args_base + (i)])
+// fs error_code → generic errno（2026-11-28 OSError 接线轮）：default_error_condition 把
+// Win32 错误码映射进 generic 类别（ENOENT/EACCES/…）；实现未映射时（类别不符）落 EIO
+// 兜底——CPython 的 OSError.errno 恒是 POSIX 域值，绝不透出 win32 裸码
+static int ec_errno(const std::error_code& ec) {
+  std::error_condition c = ec.default_error_condition();
+  return (int)(c.category() == std::generic_category() ? c.value() : EIO);
+}
 #define NA1() do { if (nargs < 1) pyl_error(vm, EXC_TYPE, "missing argument"); } while (0)
 // 两参函数的最少实参数（2026-11-26，审核报告高危 27：原先只查 NA1() 却读 ARG(1)——缺参时把残留值当第二个参数）
 #define NA2() do { if (nargs < 2) pyl_error(vm, EXC_TYPE, "missing argument (need 2 arguments)"); } while (0)
@@ -977,7 +984,7 @@ static Value os_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
 #else
   if (remove(path_narrow(p).c_str()) != 0)
 #endif
-    pyl_error(vm, EXC_IO, "cannot remove '%s'", p->data);
+    pyl_os_error(vm, errno, p);  // OSError errno 接线（2026-11-28）：FileNotFoundError 族 + errno/strerror/filename
   return VAL_NONE;
 }
 // v0.12：os.chdir——工作目录切换（失败 OSError；CPython 同族）
@@ -991,7 +998,7 @@ static Value os_chdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
 #else
   if (chdir(path_narrow(p).c_str()) != 0)
 #endif
-    pyl_error(vm, EXC_IO, "cannot chdir to '%s'", p->data);
+    pyl_os_error(vm, errno, p);
   return VAL_NONE;
 }
 
@@ -1010,7 +1017,7 @@ static Value os_raw_stat(VM& vm, uint32_t args_base, int nargs, Dict*) {
   struct stat st;
   if (stat(path_narrow(p).c_str(), &st) != 0)
 #endif
-    pyl_error(vm, EXC_IO, "cannot stat '%s'", p->data);
+    pyl_os_error(vm, errno, p);
   Value t[10] = {
       pyl_int(vm, (int64_t)st.st_mode),  pyl_int(vm, (int64_t)st.st_ino),
       pyl_int(vm, (int64_t)st.st_dev),   pyl_int(vm, (int64_t)st.st_nlink),
@@ -1052,7 +1059,7 @@ static Value os_utime(VM& vm, uint32_t args_base, int nargs, Dict*) {
 #else
   if (utime(path_narrow(p).c_str(), bp) != 0)
 #endif
-    pyl_error(vm, EXC_IO, "cannot utime '%s'", p->data);
+    pyl_os_error(vm, errno, p);
   return VAL_NONE;
 }
 
@@ -1640,7 +1647,7 @@ static Value os_getcwd(VM& vm, uint32_t, int, Dict*) {
 #else
   std::string s = narrow_result_u8(fs::current_path(ec).string());
 #endif
-  if (ec) pyl_error(vm, EXC_IO, "getcwd failed");
+  if (ec) pyl_os_error(vm, ec_errno(ec));
   return v_ptrv(pyl_str_new(vm, s.data(), (uint32_t)s.size(), false));
 }
 static Value os_listdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -1652,7 +1659,7 @@ static Value os_listdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
 #else
   fs::path fp = dirarg ? fs::path(path_narrow(dirarg)) : fs::path(".");
 #endif
-  if (!fs::is_directory(fp, ec)) pyl_error(vm, EXC_IO, "listdir: not a directory '%s'", dir);
+  if (!fs::is_directory(fp, ec)) pyl_os_error(vm, ec ? ec_errno(ec) : ENOTDIR, dirarg);
   Rooted<List*> l(vm, pyl_new_list(vm));
   std::vector<std::string> names;  // 目录句柄存活期间不产生 GC 对象 → 先收集再入表
   for (fs::directory_iterator it(fp, ec), end; !ec && it != end; it.increment(ec)) {  // nokeep: 只做路径转码并建串，建出的串随即入列表
@@ -1662,7 +1669,7 @@ static Value os_listdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
     names.push_back(narrow_result_u8(it->path().filename().string()));
 #endif
   }
-  if (ec) pyl_error(vm, EXC_IO, "listdir failed '%s'", dir);
+  if (ec) pyl_os_error(vm, ec_errno(ec), dirarg);
   std::sort(names.begin(), names.end());  // 平台序不稳定 → 排序保证可测
   for (auto& n : names) list_push(vm, l, v_ptrv(pyl_str_new(vm, n.data(), (uint32_t)n.size(), false)));
   return v_ptrv(l);
@@ -1670,25 +1677,27 @@ static Value os_listdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value os_mkdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   NA1();
+  Str* pdir = arg_str(vm, args_base, 0, "mkdir");
   std::error_code ec;
 #ifdef _WIN32
-  if (!fs::create_directory(fs::path(path_wide(arg_str(vm, args_base, 0, "mkdir"))), ec) || ec)
+  if (!fs::create_directory(fs::path(path_wide(pdir)), ec) || ec)
 #else
-  if (!fs::create_directory(fs::path(path_narrow(arg_str(vm, args_base, 0, "mkdir"))), ec) || ec)
+  if (!fs::create_directory(fs::path(path_narrow(pdir)), ec) || ec)
 #endif
-    pyl_error(vm, EXC_IO, "mkdir failed");
+    pyl_os_error(vm, ec ? ec_errno(ec) : EEXIST, pdir);  // 返回 false 且 ec 空 = 已存在 → EEXIST（CPython 同）
   return VAL_NONE;
 }
 static Value os_rmdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   NA1();
+  Str* pdir = arg_str(vm, args_base, 0, "rmdir");
   std::error_code ec;
 #ifdef _WIN32
-  if (!fs::remove(fs::path(path_wide(arg_str(vm, args_base, 0, "rmdir"))), ec) || ec)
+  if (!fs::remove(fs::path(path_wide(pdir)), ec) || ec)
 #else
-  if (!fs::remove(fs::path(path_narrow(arg_str(vm, args_base, 0, "rmdir"))), ec) || ec)
+  if (!fs::remove(fs::path(path_narrow(pdir)), ec) || ec)
 #endif
-    pyl_error(vm, EXC_IO, "rmdir failed");
+    pyl_os_error(vm, ec ? ec_errno(ec) : ENOENT, pdir);  // false 且 ec 空 = 不存在 → ENOENT（CPython FileNotFoundError 同）
   return VAL_NONE;
 }
 static Value os_rename(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -1703,7 +1712,7 @@ static Value os_rename(VM& vm, uint32_t args_base, int nargs, Dict*) {
   fs::path a(path_narrow(arg_str(vm, args_base, 0, "rename"))), b(path_narrow(arg_str(vm, args_base, 1, "rename")));
 #endif
   fs::rename(a, b, ec);
-  if (ec) pyl_error(vm, EXC_IO, "rename failed");
+  if (ec) pyl_os_error(vm, ec_errno(ec), arg_str(vm, args_base, 0, "rename"));
   return VAL_NONE;
 }
 // os.path（Module 子对象）
@@ -1968,7 +1977,7 @@ static Value osp_getsize(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NA1();
   std::error_code ec;
   uintmax_t sz = fs::file_size(osp_path(arg_str(vm, args_base, 0, "getsize")), ec);
-  if (ec) pyl_error(vm, EXC_IO, "getsize failed");
+  if (ec) pyl_os_error(vm, ec_errno(ec), arg_str(vm, args_base, 0, "getsize"));
   return pyl_int(vm, (int64_t)sz);
 }
 // ---- v0.12 补全：getpid / environ 快照 / walk / abspath / 常量 ----
@@ -2075,7 +2084,7 @@ static Value os_walk(VM& vm, uint32_t args_base, int nargs, Dict*) {
   fs::path top = osp_path(toparg);
   std::error_code dec;
   if (!fs::is_directory(top, dec))  // ec 重载（审核报告高危 29）
-    pyl_error(vm, EXC_IO, "walk: not a directory '%s'", toparg->data);
+    pyl_os_error(vm, dec ? ec_errno(dec) : ENOTDIR, toparg);
   std::vector<WalkRow> rows;
   walk_rows(top, rows);
   List* out = pyl_new_list(vm);

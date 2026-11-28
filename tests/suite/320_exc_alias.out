@@ -1,5 +1,5 @@
 alias: True
-native caught by OSError: OSError True
+native caught by OSError: FileNotFoundError True
 UnsupportedOperation: True True
 TimeoutError: True
-legacy except IOError still works: OSError
+legacy except IOError still works: FileNotFoundError
