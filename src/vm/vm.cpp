@@ -423,6 +423,13 @@ static Value dunder_arith(VM& vm, Op op, Value a, Value b) {
 // id 不变、别名可见）；instance 走 __iXxx__ 优先（返回值即新绑定）；数值与不可变
 // 类型（str/bytes/tuple）回落 pyl_arith 重绑（现状路径，零语义变化）。
 static void inplace_list_iadd(VM& vm, List* l, Value b) {
+  // 源是 list/tuple（精确类型，无用户代码）：一次预留 + memcpy（list_extend_bulk 带写屏障）
+  //——2026-11-28 批次5A-A10②。其余可迭代对象走物化吸收：先逐个收进临时表再并入（防 l += l
+  // 自吸收：直接迭代源会在 push 扩容中悬挂/越读新元素成环）
+  if (v_is_ptr(b) && (v_ptr(b)->tt == T_LIST || v_ptr(b)->tt == T_TUPLE)) {
+    list_extend_bulk(vm, l, b);
+    return;
+  }
   // 物化吸收（防 l += l 自吸收：直接迭代源会在 push 扩容中悬挂/越读新元素成环）
   Rooted<List*> tmp(vm, pyl_new_list(vm));
   Value it = pyl_getiter(vm, b);
@@ -445,8 +452,15 @@ static void inplace_list_imul(VM& vm, List* l, Value b) {
   if ((double)l->size * (double)n > 1.0e8)
     pyl_error(vm, EXC_OVERFLOW, "sequence repeat too large");
   uint32_t orig = l->size;
-  for (int64_t r = 1; r < n; r++)       // 逐轮复制原段（items 扩容安全：list_push 管）
-    for (uint32_t i = 0; i < orig; i++) list_push(vm, l, l->items[i]);
+  // 一次预留 + 自前缀倍增拷贝（2026-11-28 批次5A-A10②）：复制的是表内已有的引用——不产生
+  // 新的 (持有者, 子对象) 边，分代记忆集与三色不变式的登记状态不变，免写屏障
+  uint32_t total = orig * (uint32_t)n;
+  list_reserve(vm, l, total);
+  while (l->size < total) {
+    uint32_t chunk = l->size < total - l->size ? l->size : total - l->size;
+    memcpy(l->items + l->size, l->items, (size_t)chunk * sizeof(Value));
+    l->size += chunk;
+  }
 }
 static void inplace_bytearray_iadd(VM& vm, ByteArray* ba, Value b) {
   if (v_is_byteslike(b)) {              // bytes/bytearray：直拷
@@ -738,18 +752,39 @@ static Value seq_repeat(VM& vm, Value a, int64_t n) {
     case T_U32STR:  // 总量界检在 repeat 内
       return v_ptrv(pyl_u32str_repeat(vm, (U32Str*)o, n));
     case T_LIST: {
+      // 按 total 一次预留 + 倍增拷贝（2026-11-28 批次5A-A10②；CPython list_repeat 同型）：
+      // 原 list_push 双重循环逐元素扩容+屏障。新建表免写屏障（同 NEWLIST：NEW 龄白色、其间无 GC 点）
       List* l = (List*)o;
       List* tmp = pyl_new_list(vm);
-      for (int64_t k = 0; k < n; k++)  // 不跑用户代码：无 GC 点
-        for (uint32_t i = 0; i < l->size; i++) list_push(vm, tmp, l->items[i]);
+      if (total) {
+        list_reserve(vm, tmp, (uint32_t)total);
+        memcpy(tmp->items, l->items, (size_t)len * sizeof(Value));
+        tmp->size = (uint32_t)len;
+        while (tmp->size < total) {  // 自前缀倍增：只读已写好的 [0, size)，写到 [size, …)
+          uint64_t chunk = tmp->size < total - tmp->size ? tmp->size : total - tmp->size;
+          memcpy(tmp->items + tmp->size, tmp->items, (size_t)chunk * sizeof(Value));
+          tmp->size += (uint32_t)chunk;
+        }
+      }
       return v_ptrv(tmp);
     }
     case T_TUPLE: {
+      // 直接建结果元组（原经临时 list 逐元素 push 再拷入元组）；倍增拷贝同上
       Tuple* t = (Tuple*)o;
-      List* tmp = pyl_new_list(vm);
-      for (int64_t k = 0; k < n; k++)
-        for (uint32_t i = 0; i < t->len; i++) list_push(vm, tmp, t->items[i]);
-      return v_ptrv(pyl_new_tuple(vm, tmp->items, tmp->size));
+      Tuple* out = (Tuple*)gc_alloc(vm, T_TUPLE, sizeof(Tuple) + (size_t)total * sizeof(Value));
+      out->len = (uint32_t)total;
+      out->hash_ok = 0;
+      out->hash = 0;
+      if (total) {
+        memcpy(out->items, t->items, (size_t)len * sizeof(Value));
+        uint64_t sz = len;
+        while (sz < total) {
+          uint64_t chunk = sz < total - sz ? sz : total - sz;
+          memcpy(out->items + sz, out->items, (size_t)chunk * sizeof(Value));
+          sz += chunk;
+        }
+      }
+      return v_ptrv(out);
     }
     default: return VAL_UNDEF;
   }
@@ -2802,12 +2837,20 @@ enter_loop:;
     }
 
     VM_CASE(NEWLIST) {
-      // 构造到写回之间只有 push 扩容——不搬栈、不是 GC 点；源操作数与写回都经缓存 base。
-      // 指令体产物一律走 _tmp：建出即写回寄存器，入保活表只是开销（2026-11-25）
+      // 构造到写回之间只有 reserve 扩容——不搬栈、不是 GC 点；源操作数与写回都经缓存 base。
+      // 指令体产物一律走 _tmp：建出即写回寄存器，入保活表只是开销（2026-11-25）。
+      // 按 N 一次预留 + memcpy（2026-11-28 批次5A-A10②；Lua NEWTABLE 构造器预分配 /
+      // CPython BUILD_LIST 精确分配）：原 N 次 list_push 逐个扩容 8→16→32… 且每元素一次
+      // 写屏障调用。新建表是 NEW 龄 + 白色——屏障的两个条件（黑持有者 / 老年代持有者）都不
+      // 成立，其间又无 GC 点，屏障必然空转：免调（NEWTUPLE 的 memcpy 同型）
       List* l = pyl_new_list_tmp(vm);
       uint32_t n = i_b(inst);
-      for (uint32_t i = 0; i < n; i++) list_push(vm, l, R(i_a(inst) + 1 + i));
-      R(i_a(inst)) = v_ptrv(l);
+      if (n) {
+        list_reserve(vm, l, n);
+        memcpy(l->items, vm.co->ci->base + i_a(inst) + 1, n * sizeof(Value));
+        l->size = n;
+      }
+      vm.co->ci->base[i_a(inst)] = v_ptrv(l);
       gc_check_tail(vm);
       VM_BREAK();
     }

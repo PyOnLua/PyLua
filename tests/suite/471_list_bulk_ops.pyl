@@ -1,0 +1,178 @@
+# 471 — 列表批量操作（2026-11-28 批次5A-A10②：列表字面量按 N 预留、list*n / tuple*n / += / extend / *= 走 memcpy）
+# 覆盖：字面量各尺寸与星号展开、list*n / n*list / tuple*n（0/负/大 n、独立副本、浅拷贝）、+= 与 extend 的
+# 各种源类型（list/tuple/range/str/dict/set/生成器，含自吸收）、*=、夹带 gc.collect() 的老年代持有者场景。
+# 顺带锁定存量缺陷修复：基线上 e.extend(e)（列表扩展自身）无限增长直至 OOM 崩溃。
+# 期望值由 CPython 3.15.2 生成。
+# 新 exe 对基线 exe、对 CPython 三方输出须一致。夹带 gc.collect() 制造"老年代持有者收幼年对象"。
+import gc
+
+
+def rng(seed):
+    s = [seed]
+
+    def nxt():
+        s[0] = (s[0] * 1103515245 + 12345) & 0x7FFFFFFF
+        return s[0]
+    return nxt
+
+
+r = rng(7)
+out = []
+# 1) 列表字面量：各尺寸、嵌套、星号展开、生成式
+for n in range(0, 21):
+    xs = [r() % 100 for _ in range(n)]
+    lit = eval('[' + ','.join(str(x) for x in xs) + ']') if False else list(xs)
+    out.append((n, len(lit), sum(lit), lit == xs))
+lit0 = []
+lit1 = [1]
+lit8 = [1, 2, 3, 4, 5, 6, 7, 8]
+lit9 = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+lit12 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+lit16 = list(range(16))
+lit17 = list(range(17))
+lit200 = list(range(200))
+out.append((lit0, lit1, lit8[-1], lit9[-1], lit12[-1], lit16[-1], lit17[-1], lit200[-1], sum(lit200)))
+# 字面量建出后再 append（预留容量后的后续扩容）
+lit12.append(13)
+lit8.extend([9, 10])
+lit1 *= 3
+out.append((lit12[-2:], lit8, lit1))
+# 别名：字面量元素是同一对象的引用
+o = [1, 2]
+a = [o, o, o]
+o.append(3)
+out.append(a)
+# 字面量里的星号展开（走 __extend）
+y = [7, 8]
+z = [1, *y, 9, *(10, 11), *range(12, 14), *[15, 16]]
+out.append(z)
+z2 = [0, *[]]
+out.append(z2)
+z3 = [*y]
+out.append(z3)
+# 2) list * n / n * list / tuple * n：0、1、负数、大 n
+base = [1, 'a', None, (2, 3)]
+out.append((base * 0, base * 1, base * -3, 0 * base, 3 * base, base * 2))
+out.append((tuple(base) * 0, tuple(base) * 3, 2 * tuple(base), () * 5))
+big = list(range(1000)) * 100
+out.append((len(big), big[:3], big[-3:], sum(big), big[999], big[1000], big[99999]))
+tbig = tuple(range(300)) * 50
+out.append((len(tbig), tbig[0], tbig[299], tbig[300], tbig[-1]))
+# 结果是独立副本（不共享缓冲）：改源不影响结果，改结果不影响源
+src = [1, 2, 3]
+cp = src * 2
+src.append(4)
+cp[0] = 99
+out.append((src, cp))
+one = [5] * 4
+one[1] = 6
+out.append(one)
+# 嵌套列表的浅拷贝语义
+nest = [[0]] * 3
+nest[0].append(1)
+out.append(nest)
+# 3) l += 各种源
+l = [1, 2]
+l += [3, 4]
+out.append(l)
+l += (5, 6)
+out.append(l)
+l += range(7, 9)
+out.append(l)
+l += 'ab'
+out.append(l)
+l += {'k': 1}
+out.append(l)
+l += set([])
+out.append(l)
+l += (x for x in range(10, 12))
+out.append(l)
+l += []
+out.append(l)
+# 自吸收
+s = [1, 2, 3]
+s += s
+out.append(s)
+s += s
+out.append(s)
+s2 = [1, 2]
+s2 += s2 * 1
+out.append(s2)
+s3 = list(range(100))
+s3 += s3
+out.append((len(s3), s3[0], s3[99], s3[100], s3[199]))
+t = [1, 2]
+t += tuple(t)
+out.append(t)
+# += 后继续 append / 切片赋值 / 别名可见
+al = [0]
+bl = al
+al += [1, 2]
+out.append((al, bl, al is bl))
+al.append(3)
+out.append(bl)
+# 4) extend 的各种源
+e = []
+e.extend([1, 2])
+e.extend((3,))
+e.extend(range(4, 6))
+e.extend('xy')
+e.extend({'a': 1, 'b': 2})
+e.extend(set([9]))
+e.extend([])
+e.extend(x for x in (10, 11))
+out.append(e)
+e2 = [1, 2, 3]
+e2.extend(e2)
+out.append(e2)
+e3 = list(range(50))
+e3.extend(e3[10:20])
+out.append((len(e3), e3[49], e3[50], e3[59]))
+out.append(e3[60:])
+# 5) *=
+m = [1, 2, 3]
+m *= 1
+out.append(m)
+m *= 2
+out.append(m)
+m *= 0
+out.append(m)
+m2 = [1, 2]
+m2 *= 5
+out.append(m2)
+m3 = []
+m3 *= 1000
+out.append(m3)
+m4 = [1]
+m4 *= 3
+m4[0] = 9
+out.append(m4)
+m5 = list(range(1000))
+m5 *= 20
+out.append((len(m5), sum(m5), m5[999], m5[1000], m5[-1]))
+# 6) GC 交织：老年代持有者收幼年对象（写屏障路径）；结果在多次回收后仍完好
+gc.collect()
+old = [{'v': i} for i in range(20)]
+gc.collect()
+gc.collect()
+young = [{'v': 100 + i} for i in range(30)]
+old += young
+old.extend([{'v': 200}, {'v': 201}])
+gc.collect()
+out.append((len(old), sorted([x['v'] for x in old])[:5], sorted([x['v'] for x in old])[-3:], old[20]['v'], old[-1]['v']))
+del young
+gc.collect()
+out.append((len(old), old[25]['v'], sum(x['v'] for x in old)))
+keep = [list(range(10)) * 5 for _ in range(50)]
+gc.collect()
+out.append((len(keep), sum(len(k) for k in keep), keep[49][-1], keep[0][10]))
+# 增量标记窗口中：大量小对象 + 批量扩展交替
+acc = []
+for i in range(300):
+    part = [{'i': i, 'j': j} for j in range(10)]
+    acc += part
+    if i % 50 == 0:
+        gc.collect()
+out.append((len(acc), acc[0]['j'], acc[-1]['i'], acc[-1]['j'], acc[1234]['i']))
+print(out)
+print('done', len(out))

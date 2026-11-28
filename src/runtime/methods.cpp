@@ -1040,6 +1040,12 @@ static Value m_list_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "extend");
   (void)nargs;
   List* l = as_list(vm, MSELF, "extend");
+  // 源是 list/tuple（精确类型，无用户代码）：一次预留 + memcpy（list_extend_bulk 带写屏障；
+  // 2026-11-28 批次5A-A10②）。其余可迭代对象走下方逐元素路径
+  if (v_is_ptr(MARG(1)) && (v_ptr(MARG(1))->tt == T_LIST || v_ptr(MARG(1))->tt == T_TUPLE)) {
+    list_extend_bulk(vm, l, MARG(1));
+    return VAL_NONE;
+  }
   // R6 同类窗收编（2026-11-24 csv 轮审计）：裸 it（容器源=现造 T_ITER / 脚本 __iter__
   // 现造迭代器）无根跨 iternext——__next__ 内的 gc_check 可扫
   IterGuard ig(vm, MARG(1));
