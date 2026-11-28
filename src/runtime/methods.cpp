@@ -1969,12 +1969,14 @@ static void set_drop_update(VM& vm, Set* s, Value arg, bool drop_if_in_o) {
 static Value m_set_intersection_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* s = as_set(vm, MSELF, "intersection_update");
   set_check_mutable(vm, s, "intersection_update");
+  // nokeep: 释放点在 set_drop_update 入口（本轮 o/drop 取值之前）
   for (int a = 1; a < nargs; a++) set_drop_update(vm, s, ARG(a), false);
   return VAL_NONE;
 }
 static Value m_set_difference_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* s = as_set(vm, MSELF, "difference_update");
   set_check_mutable(vm, s, "difference_update");
+  // nokeep: 释放点在 set_drop_update 入口（本轮 o/drop 取值之前）
   for (int a = 1; a < nargs; a++) set_drop_update(vm, s, ARG(a), true);
   return VAL_NONE;
 }
