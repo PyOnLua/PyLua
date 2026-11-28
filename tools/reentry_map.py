@@ -116,7 +116,16 @@ DeleteFileW CreateProcessW GetExitCodeProcess GetTempPathW GetTempFileNameW fork
 WIFEXITED WTERMSIG WIFSIGNALED WEXITSTATUS dup2 execl readfd _wremove _wchdir _wstat64 _wutime
 unsafe_yyjson_get_next wcschr FreeEnvironmentStringsW GetEnvironmentStringsW
 ChanImpl AioState ThreadImpl ZipState RNode RParser REmitter RegexProg ProfState
+# gc 法证/trace 冷路径（gc_forensic.cpp）：_write/snprintf 纯打印，模板仿函数只做
+# 指针比对不重入（2026-11-28 gc 轮：#ifdef 内联改函数调用后被判 unres:f，毒化
+# mark_obj_gray→gc_barrier→dict_set_str→…→gc_alloc 全链 568 函数——R19 连锁误报）
+gc_trace_mark_dead forensic_each_ref
 """.split())
+# 豁免叶：具名函数但按"调用点不产生重入边"处理（与 EXTERNAL_MORE 的区别：那些是
+# 未解析名；这些是图内真函数）。gc 法证/trace 冷路径——_write/snprintf 纯打印、
+# 模板仿函数只做指针比对，构造上不重入（2026-11-28 gc 轮：#ifdef 内联改函数调用
+# 后被判重入，毒化 mark_obj_gray→gc_barrier→…→gc_alloc 全链 568 函数致 R19 连锁误报）
+EXEMPT_LEAF = set("gc_trace_mark_dead forensic_each_ref".split())
 LAMBDA_DEF_RE = r"(?:\bauto\s+|\b[{,;(]\s*)%s\s*=\s*\[[^\]]*\]\s*\("
 # 条件重入函数：键是 str/int 时不跑用户代码，只有实例键才走 __hash__/__eq__。
 # 值=键实参在调用实参里的下标。调用点键实参"显然为 str/int"则不算重入边（见 evident_key）。
@@ -464,6 +473,8 @@ def analyze(extra_allow=()):
                         strsites.append((ln, c))
                     continue
             for e in expand(c, macros):
+                if e in EXEMPT_LEAF:
+                    continue
                 if e in names:
                     callees.add(e)
                     calls.append((f["line"] + bisect.bisect_right(nl, m.start() - 1), e))
