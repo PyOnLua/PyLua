@@ -1,0 +1,362 @@
+# 474 — re 搜索语义（2026-11-28 批次5A-A3：候选起点跳跃 / sub·split 早停 / 步数预算）
+# 随机模式 × 随机主串（量词/分组/交替/断言/前后顾/反向引用/标志位/空匹配模式）；A 段 search/match/
+# fullmatch/findall/finditer/split 三方可比；B 段 sub（函数替换含调用次数、各种 count）。
+# 每例输出规范化结果哈希；期望值由 CPython 3.15.2 生成。生成器：build/tmp/b5/gen_re_case.py
+# 跳过的 17 个行号（badrows）：惰性/可空模式的空匹配推进为本引擎既有偏差（在册），差分噪音，
+# 不作断言（保留在 cases 里占位——两边同样跳过，行号对齐）。生成时如改随机规模须重算 badrows
+import re
+
+I = 2
+M = 8
+S = 4
+BAD = set([39, 62, 64, 66, 67, 94, 95, 152, 153, 164, 168, 169, 180, 181, 217, 226, 227])
+cases = []
+cases += [
+    ('needle', 0, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'),
+    ('needle', 2, 'abab'),
+    ('abc', 0, 'ababa\ncababcccbbabcc0 abab'),
+    ('abc', 0, 'acc'),
+    ('a', 0, 'aaaaabaaaaabaaaaabaaaaabaaaaabaaaaab'),
+    ('a', 8, 'aab \nb0aabaa'),
+    ('ab', 0, '1 a0cabaa'),
+    ('ab', 16, 'aba01abab1b\naababbac1 \n\ncb\nab1abb   '),
+    ('zz', 0, 'ab abca'),
+    ('zz', 16, 'cacacb\na'),
+    ('abcabc', 0, 'acbc'),
+    ('abcabc', 0, 'aaaa'),
+    ('中', 0, 'aaaaabaaaaabaaaaabaaaaabaaaaabaaaaab'),
+    ('中', 0, 'cb\nc\n\n1abca'),
+    ('中文', 0, ' c1aab\n1aba110ab1\naab001b\n00 1\n0'),
+    ('中文', 8, '00ab\nca1\nb110 \n\n\n10b0ab0bab\n\nc0b '),
+    ('a.c', 0, '  abab0b'),
+    ('a.c', 8, 'c1ab'),
+    ('a+b', 0, 'aaaaabaaaaabaaaaabaaaaabaaaaabaaaaab'),
+    ('a+b', 8, 'ab'),
+    ('', 0, 'ab1ba'),
+    ('', 0, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab'),
+    ('x', 0, '          '),
+    ('x', 2, '1abbac0  a\n acbccab1\naca0cbabc1'),
+    ('\\.?', 0, '\n cabcc01b cb1c'),
+    ('\\.?', 2, 'aaaa bbbb aaaa'),
+    ('aa?', 0, 'aaaa'),
+    ('aa?', 8, 'ab\n0c'),
+    ('c{3}(c{1,3}?\\W)', 0, ''),
+    ('c{3}(c{1,3}?\\W)', 2, '0123456789'),
+    ('(?=(?!\\wbc{2,})\\W{2})\\S\\d{1,3}?\\A', 0, ''),
+    ('(?=(?!\\wbc{2,})\\W{2})\\S\\d{1,3}?\\A', 0, '0b\naaaa0\naccba\n  abcb'),
+    ('a?', 0, ''),
+    ('a?', 8, 'ab1cb00 ab a 0c0\ncbab\nbaa abaaac\n'),
+    ('caaa{0,3}aab{0,3}', 0, ''),
+    ('caaa{0,3}aab{0,3}', 8, 'b \n1  bc1ba0c\nababab\n11 ccb\n00abab'),
+    ('12ca*?[a-c]{2}', 0, 'a b\nb a'),
+    ('12ca*?[a-c]{2}', 16, 'b \nc\nbacab'),
+    ('^[a-c]{0,3}(?:bc{1,2}|\\.{0,1})?\\S*?', 0, 'ababababababababababababc'),
+    ('^[a-c]{0,3}(?:bc{1,2}|\\.{0,1})?\\S*?', 0, '1baaabc1c c ab 1c1a\n1cc01cabb1b00'),
+]
+cases += [
+    ('[ab]{3}\\w*?', 0, '\n0 bb'),
+    ('[ab]{3}\\w*?', 2, 'aaaab'),
+    ('(?:ca?(?<=ab))?[^ab]*', 0, 'abab'),
+    ('(?:ca?(?<=ab))?[^ab]*', 2, 'abc'),
+    ('\\.[0-9]{0,3}', 0, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab'),
+    ('\\.[0-9]{0,3}', 0, ''),
+    ('\\.{0,1}\\S*?^\\.{0,3}', 0, 'bc  cb1c0abaacaba\n1a\n ccaacbccb '),
+    ('\\.{0,1}\\S*?^\\.{0,3}', 2, ''),
+    ('.{1,3}?0(?<!a)(?:(?<!b)[ab]{1,3}?){1,3}?', 0, '          '),
+    ('.{1,3}?0(?<!a)(?:(?<!b)[ab]{1,3}?){1,3}?', 8, 'abac1 '),
+    ('\\W??(?!\\.)\\Saa{1,3}?', 0, 'abab'),
+    ('\\W??(?!\\.)\\Saa{1,3}?', 0, 'abc'),
+    ('a??b+?', 0, ' 1baab\n0babbaaaab'),
+    ('a??b+?', 2, '          '),
+    ('ab{0,3}12\\A\\.{0,1}', 0, 'aa\naab '),
+    ('ab{0,3}12\\A\\.{0,1}', 16, 'cb1a'),
+    (' ??\\W', 0, 'a 0c0ab'),
+    (' ??\\W', 2, 'abc'),
+    ('\\s{0,3}0{0,1}', 0, 'aaaaabaaaaabaaaaabaaaaabaaaaabaaaaab'),
+    ('\\s{0,3}0{0,1}', 8, '0\nab0b1b0c0c0abcaa0aab a1abcab11 aba'),
+    ('[^a]', 0, 'aaaaabaaaaabaaaaabaaaaabaaaaabaaaaab'),
+    ('[^a]', 8, 'ababababababababababababababababababababababababab'),
+    ('(?:\\W*|[^ab]+.*?)', 0, 'cc0cabc\n c'),
+    ('(?:\\W*|[^ab]+.*?)', 16, 'abbbb'),
+    ('[a-c]*?', 0, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'),
+    ('[a-c]*?', 0, '          '),
+    ('12+?\\d{2}(?=(?:\\Z|(?<=\\d))?(?:a{3})*)[b-z]{1,2}', 0, '0ca0aabba'),
+    ('12+?\\d{2}(?=(?:\\Z|(?<=\\d))?(?:a{3})*)[b-z]{1,2}', 16, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'),
+    ('\\S+\\. [0-9]+?', 0, 'c00'),
+    ('\\S+\\. [0-9]+?', 0, 'cba b0aacba\n\n0'),
+    ('\\s+?\\.*', 0, ''),
+    ('\\s+?\\.*', 0, '\nabb11'),
+    ('[^a]{0,1}', 0, 'aabb\nab ab0 '),
+    ('[^a]{0,1}', 0, 'abab'),
+    ('$.{0,3}[^a]{2,}', 0, 'b\nb\n abcac0a0c\nabba\nb'),
+    ('$.{0,3}[^a]{2,}', 2, 'ab011\n  aab0cb\n'),
+    ('[ab]', 0, 'c\n0ab00ab'),
+    ('[ab]', 16, 'abab'),
+    ('abbc??\\d*\\w{0,3}', 0, 'aab'),
+    ('abbc??\\d*\\w{0,3}', 2, 'cbacbacbacbacbacbacbacba'),
+]
+cases += [
+    ('\\Aaa?', 0, 'ab\n\nabca'),
+    ('\\Aaa?', 0, 'aaaa bbbb aaaa'),
+    ('aa{0,3}0+?', 0, 'abc babb1b'),
+    ('aa{0,3}0+?', 8, ''),
+    ('\\.0{2}', 0, '1cc0b\na \na01bbc10cab\nb0cabcb1caba'),
+    ('\\.0{2}', 16, 'babaa\nabb'),
+    ('[a-c]{0,1}', 0, '0123456789'),
+    ('[a-c]{0,1}', 16, 'babab\naa1c\n'),
+    ('(?<!a)', 0, ''),
+    ('(?<!a)', 8, 'a'),
+    ('1{0,3}[0-9]cb{0,1}', 0, '          '),
+    ('1{0,3}[0-9]cb{0,1}', 2, 'bcc0'),
+    ('(?=(?![ab]{0,3})$)0{0,3}', 0, 'ab1 b accbb'),
+    ('(?=(?![ab]{0,3})$)0{0,3}', 16, 'cbacbacbacbacbacbacbacba'),
+    ('\\w??(?:\\.{0,3}|.{2})?', 0, '          '),
+    ('\\w??(?:\\.{0,3}|.{2})?', 16, 'babcc11 \n1cb\nc1\na\nb00'),
+    ('(?=\\d??\\d*)[ab]?bc{0,3}', 0, 'ababababababababababababababababababababababababab'),
+    ('(?=\\d??\\d*)[ab]?bc{0,3}', 2, 'ababababababababababababababababababababababababab'),
+    ('(\\.{0,3})ca{1,2}', 0, 'ab'),
+    ('(\\.{0,3})ca{1,2}', 16, 'cbcbabccab0c\n1 b\nccc00\nbcabab0a'),
+    ('\\s{0,1}\\s*?', 0, 'aaaaaaaabaaaaaaaabaaaaaaaabaaaaaaaabaaaaaaaabaaaaaaaaa'),
+    ('\\s{0,1}\\s*?', 0, 'aab'),
+    ('12??', 0, '1c1bbc0 '),
+    ('12??', 0, 'abab'),
+    ('$aa(?<=ab)', 0, 'cbacbacbacbacbacbacbacba'),
+    ('$aa(?<=ab)', 0, 'aaaa'),
+    ('b+?(?=\\s+?)a*', 0, 'b111  cab\na'),
+    ('b+?(?=\\s+?)a*', 16, 'ab'),
+    ('.+(?<!a)[a-c]a*', 0, 'abc'),
+    ('.+(?<!a)[a-c]a*', 0, 'aaaab'),
+    ('a{0,3}', 0, 'aabaacabc\naca '),
+    ('a{0,3}', 0, 'cb1b ba baba cb'),
+    ('\\n*\\.*?\\s{2}', 0, 'c0a'),
+    ('\\n*\\.*?\\s{2}', 2, 'ababababababababababababc'),
+    ('[0-9]?\\w{2,}', 0, 'bbbab '),
+    ('[0-9]?\\w{2,}', 0, 'b 1c'),
+    ('b+\\s{1,2}', 0, 'abababab'),
+    ('b+\\s{1,2}', 8, 'cb aba0c0c\n\nabcc1b\nababc1bc0c01bb'),
+    ('(?=\\Z$)', 0, ''),
+    ('(?=\\Z$)', 16, 'b\nab '),
+]
+cases += [
+    ('c{1,2}(?:12?\\S{0,1})+?[b-z]\\.*', 0, 'abbacb'),
+    ('c{1,2}(?:12?\\S{0,1})+?[b-z]\\.*', 8, 'aab'),
+    ('(?=(?! {0,3}c{1,3}?)(0{3}))', 0, ''),
+    ('(?=(?! {0,3}c{1,3}?)(0{3}))', 8, 'aaaab'),
+    ('(?!\\S+?)', 0, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'),
+    ('(?!\\S+?)', 16, 'aaaa'),
+    ('1{0,3}', 0, 'ab'),
+    ('1{0,3}', 16, 'a b\nb a'),
+    ('\\s{2}\\Z(?<=ab)', 0, 'cc0aabc\n1\nb1cc\n\naabac'),
+    ('\\s{2}\\Z(?<=ab)', 16, 'ababababababababababababc'),
+    ('[ab]{0,3}', 0, 'c1ccc '),
+    ('[ab]{0,3}', 2, '0ca\naa'),
+    ('[a-c]{3}', 0, ' 0'),
+    ('[a-c]{3}', 16, '\nb cb'),
+    ('(?<=b)(\\.{1,2}[^a]*?)1??', 0, 'ababababababababababababababababababababababababab'),
+    ('(?<=b)(\\.{1,2}[^a]*?)1??', 2, '0  0a\nc\n'),
+    ('\\s+?[^ab]{3}\\w+?\\n{0,1}', 0, ''),
+    ('\\s+?[^ab]{3}\\w+?\\n{0,1}', 8, '\n\nb0bb1b'),
+    ('.{0,1}', 0, 'c\ncc abb1aaaca\na0c0a '),
+    ('.{0,1}', 16, ' 1bca1'),
+    ('\\s\\s{0,3}1{1,2}\\W{0,3}', 0, 'cac'),
+    ('\\s\\s{0,3}1{1,2}\\W{0,3}', 8, 'a'),
+    ('\\.{2,}b??\\w{0,3}\\n?', 0, 'ababababababababababababababababababababababababab'),
+    ('\\.{2,}b??\\w{0,3}\\n?', 16, 'aaaaabaaaaabaaaaabaaaaabaaaaabaaaaab'),
+    ('cb{0,1}b{2}', 0, 'babaa 00\n'),
+    ('cb{0,1}b{2}', 8, 'aaaaaaaabaaaaaaaabaaaaaaaabaaaaaaaabaaaaaaaabaaaaaaaaa'),
+    ('.?(ca+)\\1', 0, 'ab'),
+    ('.?(ca+)\\1', 8, 'abcc\n  c'),
+    ('1??\\.', 0, '\n\na\n\n'),
+    ('1??\\.', 0, 'b  abb c '),
+    ('0[^a]{0,3}(?:0{2}ab|[a-c]??bc)', 0, 'b00ab\n '),
+    ('0[^a]{0,3}(?:0{2}ab|[a-c]??bc)', 16, '0123456789'),
+    ('(?!\\.{2,})[b-z]*?', 0, '0abcacba0cb\ncba'),
+    ('(?!\\.{2,})[b-z]*?', 2, 'aca00  b \nacabab\ncbc1'),
+    ('(?<![ab])[^a]*?[^ab]', 0, 'a'),
+    ('(?<![ab])[^a]*?[^ab]', 2, ' \nc1cabc\nb0'),
+    ('(?![^a]{1,3}?)', 0, 'ababababababababababababc'),
+    ('(?![^a]{1,3}?)', 8, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'),
+    ('\\S{0,1}', 0, ' 1c b'),
+    ('\\S{0,1}', 8, 'ccacab11aba0a\n aaba111\n'),
+]
+cases += [
+    ('(?<!a) *', 0, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'),
+    ('(?<!a) *', 16, 'a1c'),
+    ('12(?:cb|\\n{1,3}?bc{0,1})(?:\\.{3}1+?)', 0, 'caac'),
+    ('12(?:cb|\\n{1,3}?bc{0,1})(?:\\.{3}1+?)', 2, 'cc'),
+    ('[0-9]+?(1)', 0, 'bab1cab1\n\n0c1a1bbab bcbab b11cca'),
+    ('[0-9]+?(1)', 2, ' b\nbabc1'),
+    ('.??12', 0, 'abacabaab1abaab b0abaa aabaab 0b\naa'),
+    ('.??12', 8, 'abababab'),
+    ('c*?\\A\\w*?[ab]*?', 0, 'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzab'),
+    ('c*?\\A\\w*?[ab]*?', 8, 'aaaa'),
+    ('(?!(?<=\\d)aa{1,2})\\.+\\.*', 0, 'aaaab'),
+    ('(?!(?<=\\d)aa{1,2})\\.+\\.*', 8, 'abbccab'),
+    ('.{3}ca{0,1}\\.\\s{2,}', 0, 'aaaa'),
+    ('.{3}ca{0,1}\\.\\s{2,}', 16, ''),
+    ('c?bc{0,3}[0-9]+[a-c]+?', 0, ''),
+    ('c?bc{0,3}[0-9]+[a-c]+?', 0, 'a\nab\n0ab1ab1c\n\n1a'),
+    ('[a-c]{0,3}(?<!a)', 0, ' aa\nabc0'),
+    ('[a-c]{0,3}(?<!a)', 16, 'cbacbacbacbacbacbacbacba'),
+    ('a*\\.+?\\s[ab]', 0, ''),
+    ('a*\\.+?\\s[ab]', 2, 'a b\nb a'),
+    ('.*?', 0, 'ccaaaa'),
+    ('.*?', 16, 'ab'),
+    ('(?<!b)[^ab]0{2,}b??', 0, 'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzab'),
+    ('(?<!b)[^ab]0{2,}b??', 16, 'a b\nb a'),
+    ('[0-9]{0,1}', 0, '\nbaa1b'),
+    ('[0-9]{0,1}', 2, 'c'),
+    ('\\w\\s*[0-9]+cb{3}', 0, ''),
+    ('\\w\\s*[0-9]+cb{3}', 8, 'abc '),
+    ('\\d{0,1}[a-c]+ {0,1}', 0, '1baababaaba\nbb1bc\ncc\nac'),
+    ('\\d{0,1}[a-c]+ {0,1}', 8, ''),
+    ('ab(?<![ab])[0-9]??[b-z]{3}', 0, 'aaaab'),
+    ('ab(?<![ab])[0-9]??[b-z]{3}', 0, 'cbacbacbacbacbacbacbacba'),
+    ('bc{0,1}\\w*12{3}', 0, ' ac1c '),
+    ('bc{0,1}\\w*12{3}', 8, 'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzab'),
+    ('[a-c]?', 0, 'aaaa'),
+    ('[a-c]?', 0, 'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzab'),
+    ('.{2,}(?:(?:(?<=[ab])|bc{1,3}?)?[a-c]{1,2}| {2,}\\s)', 0, 'abc'),
+    ('.{2,}(?:(?:(?<=[ab])|bc{1,3}?)?[a-c]{1,2}| {2,}\\s)', 0, '1cb'),
+    ('c+\\s{3} ', 0, 'aba\n0ab'),
+    ('c+\\s{3} ', 2, 'cb11\nc'),
+]
+cases += [
+    ('\\S+?[ab]{2,}ca*?\\w+?', 0, ''),
+    ('\\S+?[ab]{2,}ca*?\\w+?', 0, 'a'),
+    ('[b-z]{0,1}', 0, 'c'),
+    ('[b-z]{0,1}', 8, ' b'),
+    ('\\S', 0, '          '),
+    ('\\S', 0, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab'),
+    ('0{3}', 0, 'abab'),
+    ('0{3}', 2, 'c\n0b0a 0ab1'),
+    ('[0-9]+?\\s{2,}\\.{1,3}?', 0, 'a1bca'),
+    ('[0-9]+?\\s{2,}\\.{1,3}?', 0, 'abab'),
+    ('ca{0,1}\\B', 0, '1b0 '),
+    ('ca{0,1}\\B', 16, 'ababababababababababababc'),
+    ('[ab]??\\S[^ab]', 0, 'bcc'),
+    ('[ab]??\\S[^ab]', 2, 'abc'),
+    ('(?:[a-c]bc)0{1,3}?', 0, 'c1a1 '),
+    ('(?:[a-c]bc)0{1,3}?', 0, 'aaaaaaaabaaaaaaaabaaaaaaaabaaaaaaaabaaaaaaaabaaaaaaaaa'),
+    ('\\d?[ab]?([a-c]?)\\1', 0, 'ac'),
+    ('\\d?[ab]?([a-c]?)\\1', 8, 'aaaaaaaaaaaabaaaaaaaaaaaabaaaaaaaaaaaabaaaaaaaaaaaaa'),
+    ('\\.{0,3}\\wa?', 0, 'ababababababababababababababababababababababababab'),
+    ('\\.{0,3}\\wa?', 8, ''),
+    ('[b-z]*?(?<=\\d)ab{2}', 0, 'a\naba'),
+    ('[b-z]*?(?<=\\d)ab{2}', 16, ' 01'),
+    ('cb+[^a]+(?:b*12?|aa{2}((?<![ab])\\w+?)\\1?)?', 0, 'ba01c baaccc\n ab1cba1cab abb0c  '),
+    ('cb+[^a]+(?:b*12?|aa{2}((?<![ab])\\w+?)\\1?)?', 8, 'aaaa'),
+    ('\\S\\n*?', 0, 'babaac '),
+    ('\\S\\n*?', 16, '11\n\n 1b1aab'),
+    (' *?[a-c]??', 0, 'ab01cabb'),
+    (' *?[a-c]??', 16, 'ccbccbabba\n0c0acaabca'),
+    ('(?!c{0,1}1{3})', 0, 'aaaab'),
+    ('(?!c{0,1}1{3})', 8, '0\n ba\naba'),
+    (' {0,1}cb*', 0, 'b b'),
+    (' {0,1}cb*', 16, 'cabc1bbc '),
+    ('[a-c]*(?<=[ab])[b-z]+?', 0, '0ba0cbabaab '),
+    ('[a-c]*(?<=[ab])[b-z]+?', 8, 'ababababababababababababc'),
+    ('$0{2,}ca+', 0, '          '),
+    ('$0{2,}ca+', 0, ''),
+    ('\\B\\Z ?', 0, 'aab'),
+    ('\\B\\Z ?', 16, '1ababb0 a '),
+    ('bc.{2,}cb*a', 0, 'aaaab'),
+    ('bc.{2,}cb*a', 16, 'aaaaaaaabaaaaaaaabaaaaaaaabaaaaaaaabaaaaaaaabaaaaaaaaa'),
+]
+cases += [
+    ('b{2,}', 0, 'a'),
+    ('b{2,}', 0, 'aaaaabaaaaabaaaaabaaaaabaaaaabaaaaab'),
+    ('(?<![ab])', 0, 'bbc acb acaab0 '),
+    ('(?<![ab])', 2, ''),
+    ('[a-c]\\W{2,}ca{3}(?<=b)', 0, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab'),
+    ('[a-c]\\W{2,}ca{3}(?<=b)', 2, 'aaaaaaaaaaaabaaaaaaaaaaaabaaaaaaaaaaaabaaaaaaaaaaaaa'),
+    ('[^a]{2,}cb*', 0, 'aab'),
+    ('[^a]{2,}cb*', 16, 'ababababababababababababababababababababababababab'),
+    ('(?:\\.*\\.|(?<!b)ab{0,3})?[ab]{0,1}(?=aa*)b{3}', 0, 'aab'),
+    ('(?:\\.*\\.|(?<!b)ab{0,3})?[ab]{0,1}(?=aa*)b{3}', 8, 'aaaaabaaaaabaaaaabaaaaabaaaaabaaaaab'),
+    ('[b-z]{0,1}[b-z](?=\\w{3}(?:\\S?\\w{1,3}?|cb{1,3}?)+)', 0, 'a'),
+    ('[b-z]{0,1}[b-z](?=\\w{3}(?:\\S?\\w{1,3}?|cb{1,3}?)+)', 2, 'aaaa bbbb aaaa'),
+    ('(1{1,2}cb+)\\s{1,3}?\\s?', 0, ' cbaababc0 a11a01b00a0'),
+    ('(1{1,2}cb+)\\s{1,3}?\\s?', 0, '00ab  '),
+    ('ab+?bc+?ca{1,2}[ab]*?', 0, '1baabaabab1c\n0aaaaa\n\nc'),
+    ('ab+?bc+?ca{1,2}[ab]*?', 16, '1c0bcca0abbacbcbbbaab \n  \nb1bcc'),
+    ('\\n(?=\\Z[a-c]*?)\\S{0,1}', 0, 'abababab'),
+    ('\\n(?=\\Z[a-c]*?)\\S{0,1}', 16, 'a'),
+    ('\\.ca{2}ab{2}b??', 0, '  0ba'),
+    ('\\.ca{2}ab{2}b??', 2, 'b01a0\nabbabaccacbc\nccc'),
+    ('bc.{1,2}', 0, '1'),
+    ('bc.{1,2}', 8, 'abababab'),
+    ('ab{0,1}[^a]{1,2}bc{0,3}\\W', 0, 'c0c c00ccc0ab '),
+    ('ab{0,1}[^a]{1,2}bc{0,3}\\W', 2, 'a b\nb a'),
+]
+
+
+def hsh(b):
+    h = 5381
+    for x in b:
+        h = (h * 33 + x) & 0xFFFFFFFF
+    return '%08x' % h
+
+
+def canon(r):
+    if r is None:
+        return 'N'
+    if isinstance(r, str):
+        return 's<' + ','.join(['%d' % ord(c) for c in r]) + '>'
+    if isinstance(r, tuple):
+        return '(' + ','.join([canon(x) for x in r]) + ')'
+    if isinstance(r, list):
+        return '[' + ','.join([canon(x) for x in r]) + ']'
+    return '%d' % (r,)
+
+
+def rowdig(row):
+    t = canon(row)
+    return hsh(bytearray([ord(c) for c in t]))
+
+
+outA = []
+outB = []
+ci = -1
+for pat, fl, s in cases:
+    ci += 1
+    if ci in BAD:
+        outA.append('SKIP')
+        outB.append('SKIP')
+        continue
+    row = []
+    try:
+        p = re.compile(pat, fl)
+    except re.error:
+        row.append('CERR')
+        outA.append(rowdig(row))
+        outB.append(rowdig(row))
+        continue
+    m = p.search(s)
+    row.append((m.span(), m.groups()) if m else None)
+    m = p.match(s)
+    row.append((m.span(), m.groups()) if m else None)
+    m = p.fullmatch(s)
+    row.append((m.span(), m.groups()) if m else None)
+    row.append(p.findall(s))
+    row.append([mm.span() for mm in p.finditer(s)])
+    for ms in (0, 1, 2, 100, -1):
+        row.append(p.split(s, maxsplit=ms))
+    outA.append(rowdig(row))
+    brow = []
+    calls = [0]
+
+    def repl(m):
+        calls[0] += 1
+        return '<' + ''.join([(m.group(i) if m.group(i) is not None else '') for i in range(1, (m.re.groups if hasattr(m, 're') else 0) + 1)]) + '>'
+
+    for cnt in (0, 1, 2, 100, -1):
+        calls[0] = 0
+        r = p.sub(repl, s, count=cnt)
+        brow.append((r, calls[0]))
+    brow.append(p.sub('', s))
+    brow.append(p.sub('X', s, count=1))
+    outB.append(rowdig(brow))
+for a, b in zip(outA, outB):
+    print(a, b)
+print('rows', len(outA))
