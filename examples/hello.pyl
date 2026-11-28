@@ -1,3 +1,4 @@
+# hello.pyl —— 入门演示：类/方法、递归函数、f-string、列表推导式
 class Greeter:
     def __init__(self, name):
         self.name = name

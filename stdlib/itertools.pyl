@@ -1,12 +1,15 @@
 def count(start=0, step=1):
+    """等差无限序列：start 起、步长 step。"""
     while True:
         yield start
         start = start + step
 def chain(*its):
+    """串联多个可迭代对象，依次穷尽。"""
     for it in its:
         for x in it:
             yield x
 def islice(it, *args):
+    """迭代器切片：islice(it, stop) / (it, start, stop[, step])。"""
     n = len(args)
     if n == 1:
         start, stop, step = 0, args[0], 1
@@ -45,6 +48,7 @@ def islice(it, *args):
             yield x
         i = i + 1
 def repeat(obj, times=None):
+    """重复产出 obj（times=None 无限）。"""
     if times is None:
         while True:
             yield obj
@@ -52,6 +56,7 @@ def repeat(obj, times=None):
         for _ in range(times):
             yield obj
 def cycle(it):
+    """无限循环迭代（首遍惰性收存元素）。"""
     saved = []  # C8：惰性收存（CPython 同型）——cycle(count()) 不再全量物化挂死
     for x in it:
         saved.append(x)
@@ -60,11 +65,13 @@ def cycle(it):
         for x in saved:
             yield x
 def takewhile(pred, it):
+    """pred 为真期间产出，首个假即止。"""
     for x in it:
         if not pred(x):
             return
         yield x
 def dropwhile(pred, it):
+    """跳过 pred 为真的前缀，其后全部产出。"""
     dropping = True
     for x in it:
         if dropping and pred(x):
@@ -72,10 +79,12 @@ def dropwhile(pred, it):
         dropping = False
         yield x
 def filterfalse(pred, it):
+    """产出 pred(x) 为假的元素。"""
     for x in it:
         if not pred(x):
             yield x
 def zip_longest(*its, fillvalue=None):
+    """对齐拉链：短侧以 fillvalue 补齐，直到全部耗尽。"""
     iters = [iter(x) for x in its]
     _miss = ('__zl__',)  # C2：内部哨兵——真值恰等于 fillvalue 的元素不再被误判耗尽
     while True:
@@ -92,6 +101,7 @@ def zip_longest(*its, fillvalue=None):
             return
         yield tuple(vals)
 def accumulate(it, func=None):
+    """累计序列（func=None 用加法；首元素为初值）。"""
     _unset = ('__acc__',)  # C8：哨兵初值——首元素为 None 不再被吞
     total = _unset
     for x in it:
@@ -103,9 +113,11 @@ def accumulate(it, func=None):
             total = func(total, x)
         yield total
 def starmap(func, it):
+    """解包映射：对每个 args 产出 func(*args)。"""
     for args in it:
         yield func(*args)
 def product(*its):
+    """笛卡尔积（各输入物化为池，递归展开）。"""
     pools = [list(p) for p in its]
     if not pools:
         yield ()
@@ -124,6 +136,7 @@ def product(*its):
 
 # ---- 2026-11-22 借鉴轮 B 补件 ----
 def permutations(it, r=None):
+    """排列 P(n, r)（r=None 即全排列；CPython cycles 算法同型）。"""
     pool = list(it)
     n = len(pool)
     if r is None:
@@ -148,6 +161,7 @@ def permutations(it, r=None):
             return
 
 def combinations(it, r):
+    """组合 C(n, r)（字典序产出）。"""
     pool = list(it)
     n = len(pool)
     if r > n:
@@ -166,6 +180,7 @@ def combinations(it, r):
         yield tuple(pool[i] for i in idx)
 
 def combinations_with_replacement(it, r):
+    """可重组合 C(n+r-1, r)（元素可重复选）。"""
     pool = list(it)
     n = len(pool)
     if not n and r:
@@ -196,6 +211,7 @@ def groupby(it, key=None):
         yield (k, xs)
 
 def tee(it, n=2):
+    """一分为 n 个独立迭代器（共享缓冲按各自游标回放）。"""
     buf = []
     class _Tee:
         def __init__(self, shared, idx):
@@ -216,6 +232,7 @@ def tee(it, n=2):
 _PAIRWISE_SENTINEL = []   # 私有哨兵（语言内建无 object 名）
 
 def pairwise(it):
+    """相邻对序列 (x0,x1), (x1,x2), …。"""
     prev = _PAIRWISE_SENTINEL
     for x in it:
         if prev is not _PAIRWISE_SENTINEL:
