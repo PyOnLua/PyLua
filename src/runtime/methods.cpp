@@ -2303,6 +2303,23 @@ static Value m_file_flush(VM& vm, uint32_t args_base, int nargs, Dict*) {
   fflush(file_stream(vm, f));
   return VAL_NONE;
 }
+// P1（2026-11-28 全量审查）：Windows LLP64 的 long 是 32 位——fseek(fp,(long)off)/ftell 对
+// >2GB 偏移静默回绕（seek 定到错误位置后写入=数据破坏；tell 同型）。_WIN32 用
+// _fseeki64/_ftelli64（CPython 同款）；POSIX 侧 off_t 64 位走 fseeko/ftello
+static int file_seek64(FILE* fp, int64_t off, int whence) {
+#ifdef _WIN32
+  return _fseeki64(fp, off, whence);
+#else
+  return fseeko(fp, (off_t)off, whence);
+#endif
+}
+static int64_t file_tell64(FILE* fp) {
+#ifdef _WIN32
+  return _ftelli64(fp);
+#else
+  return (int64_t)ftello(fp);
+#endif
+}
 static Value m_file_seek(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "seek");
   File* f = as_file(vm, MSELF);
@@ -2313,15 +2330,15 @@ static Value m_file_seek(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_error(vm, EXC_TYPE, "seek whence must be int");
   if (whence < 0 || whence > 2) pyl_error(vm, EXC_VALUE, "invalid whence");
   FILE* fp = file_stream(vm, f);
-  if (fseek(fp, (long)off, (int)whence) != 0)
+  if (file_seek64(fp, off, (int)whence) != 0)
     pyl_os_error(vm, errno);  // OSError errno 接线（2026-11-28）： EINVAL 族照带
-  return pyl_int(vm, (int64_t)ftell(fp));
+  return pyl_int(vm, file_tell64(fp));
 }
 static Value m_file_tell(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
-  return pyl_int(vm, (int64_t)ftell(file_stream(vm, f)));
+  return pyl_int(vm, file_tell64(file_stream(vm, f)));
 }
 static Value m_file_enter(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
@@ -2376,7 +2393,7 @@ static Value m_file_truncate(VM& vm, uint32_t args_base, int nargs, Dict*) {
   FILE* s = file_stream(vm, f);
   if (!s) pyl_error(vm, EXC_IO, "truncate: no underlying stream");
   fflush(s);
-  int64_t sz = (int64_t)ftell(s);  // 缺省=当前位置
+  int64_t sz = file_tell64(s);  // 缺省=当前位置（64 位：见 file_seek64 注）
   // 方法的 nargs 含 self：原先写 nargs >= 1，无参调用也成立——把残留的寄存器当成 size
   //（2026-11-26，审核报告高危 27）
   if (MNARG(1) && !v_is_none(MARG(1)))
