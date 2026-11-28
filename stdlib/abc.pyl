@@ -1,8 +1,10 @@
 # abc —— 抽象基类（CPython abc.py 同形的裁剪版；typing 轮阶段 7）
 # 走 _py_abc 纯脚本路线（本解释器无 _abc C 模块）。ABCMeta 的 __instancecheck__/__subclasscheck__
 # 由解释器的 isinstance/issubclass 元类钩子（阶段 3c-3）调用。与 CPython 的差别：
-# ①__subclasscheck__ 不做"已注册类的子类"递归（无 __subclasses__，记档）；②WeakSet 是弱引用但
-# 死亡回调依赖 GC（同 WeakKeyDictionary）；③实例化带抽象方法的类不阻止（__abstractmethods__ 检查待补）。
+# ①__subclasscheck__ 的"已注册类的子类"递归经 cls.__subclasses__()（2026-11-28 M-4 起为父类
+#   弱引用表——记档旧注释"无 __subclasses__"已过期）；②WeakSet 是弱引用但死亡回调依赖 GC
+#  （同 WeakKeyDictionary）；③实例化带抽象方法的类不阻止（__abstractmethods__ 检查未做，
+#   SupportsInt() 可直接实例化——已记入 docs/已知问题.md）。
 
 from _weakrefset import WeakSet
 
