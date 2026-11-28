@@ -1,12 +1,12 @@
 sort 0 caught: unmatched '{' in format
 sort 1 caught: unmatched '{' in format
 sort 2 caught: unmatched '{' in format
-json 0 caught: join expects str
-json 1 caught: join expects str
-json 2 caught: join expects str
-ser 0 caught: join expects str
-ser 1 caught: join expects str
-ser 2 caught: join expects str
+json 0 caught: join() argument must be str, not set
+json 1 caught: join() argument must be str, not set
+json 2 caught: join() argument must be str, not set
+ser 0 caught: join() argument must be str, not A
+ser 1 caught: join() argument must be str, not A
+ser 2 caught: join() argument must be str, not A
 csv 0 caught: Unknown format code 'd' for object of type 'Boom'
 csv 1 caught: Unknown format code 'd' for object of type 'Boom'
 csv 2 caught: Unknown format code 'd' for object of type 'Boom'

@@ -1598,7 +1598,12 @@ static Value tm_mktime(VM& vm, uint32_t args_base, int nargs, Dict*) {
 namespace fs = std::filesystem;
 static Str* arg_str(VM& vm, uint32_t args_base, int i, const char* who) {
   if (!(v_is_ptr(ARG(i)) && v_ptr(ARG(i))->tt == T_STR))
-    pyl_error(vm, EXC_TYPE, "%s expects str", who);
+    // E2（2026-11-28 互操作规范审计轮）：与脚本侧 ntpath/posixpath 的 _check_str
+    // 同文（CPython genericpath "func() argument must be str, not X" 形）——原先
+    // "join expects str" 与同命名空间 relpath()/normcase() 的文案两制并存，
+    // 报哪种取决于函数落在哪层。os.path 只收 str 为既有裁定（不虚标 bytes/PathLike）
+    pyl_error(vm, EXC_TYPE, "%s() argument must be str, not %s", who,
+              pyl_type_name(vm, ARG(i)));
   return (Str*)v_ptr(ARG(i));
 }
 // ---- v0.13 台账④：路径边界层（编码驱动，内部恒 UTF-8 → OS 原生表示）----
