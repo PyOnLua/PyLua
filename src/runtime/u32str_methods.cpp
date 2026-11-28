@@ -684,6 +684,24 @@ static Value m_u32_isupper(VM& vm, uint32_t args_base, int nargs, Dict*) { retur
 static Value m_u32_islower(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_u32_isXX(vm, args_base, nargs, nullptr, 5); }
 static Value m_u32_istitle(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_u32_isXX(vm, args_base, nargs, nullptr, 7); }
 
+// isidentifier（A2 对等补齐，2026-11-28）：镜像词法器标识符规则——与 str 侧
+// m_str_isidentifier 同口径（首字符 ASCII 字母/_/非 ASCII 码点，续字符追加数字）。
+// 324 用例断言 str/u32str 公开方法名集合逐一对等，str 侧新增须同步到本表
+static Value m_u32_isidentifier(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)args_base; (void)nargs;
+  U32Str* u = as_u32(vm, MSELF, "isidentifier");
+  uint32_t n = u->len;
+  if (n == 0) return VAL_FALSE;
+  const uint32_t* p = u->data;
+  for (uint32_t i = 0; i < n; i++) {
+    uint32_t c = p[i];
+    bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' ||
+              c >= 0x80 || (i > 0 && c >= '0' && c <= '9');
+    if (!ok) return VAL_FALSE;
+  }
+  return VAL_TRUE;
+}
+
 // ---- format / encode：经 to_str 复用 str 的同语法引擎，产物提升回 u32str / bytes ----
 static Value m_u32_format(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   U32Str* u = as_u32(vm, MSELF, "format");
@@ -734,6 +752,7 @@ void rt_register_u32str_methods(VM& vm) {
   reg_method(vm, PK_U32STR, "isdigit", m_u32_isdigit);
   reg_method(vm, PK_U32STR, "isalpha", m_u32_isalpha);
   reg_method(vm, PK_U32STR, "isalnum", m_u32_isalnum);
+  reg_method(vm, PK_U32STR, "isidentifier", m_u32_isidentifier);  // A2 对等补齐
   reg_method(vm, PK_U32STR, "isspace", m_u32_isspace);
   reg_method(vm, PK_U32STR, "isupper", m_u32_isupper);
   reg_method(vm, PK_U32STR, "islower", m_u32_islower);
