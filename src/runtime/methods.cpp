@@ -2622,9 +2622,13 @@ static Value payload_peer(VM& vm, Value v, uint8_t kind) {
 // __new__(cls[, iterable])：cls 是内建类型自身 → 裸的空容器（dict.__new__(dict) 得 {}）；是其子类 →
 // 带载荷的实例。cls 取实参里最后一个类对象（super().__new__(cls) 的绑定 self 也是类，后者才是目标）
 static Value payload_new(VM& vm, const SlotDesc* sd, uint32_t args_base, int nargs) {
+  // cls 按位置取（M-3：原先扫全实参取"最后一个类对象"——dict.__new__(SD, dict) 取到
+  // 第二个 dict 返回裸 {} 而非 SD 实例）。ARG(0) 是实例（绑定 self）时取 ARG(1)
+  int off = 0;
+  if (nargs > 0 && v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_INSTANCE) off = 1;
   Type* cls = nullptr;
-  for (int i = 0; i < nargs; i++)
-    if (v_is_ptr(ARG(i)) && v_ptr(ARG(i))->tt == T_TYPE) cls = (Type*)v_ptr(ARG(i));
+  if (nargs > off && v_is_ptr(ARG(off)) && v_ptr(ARG(off))->tt == T_TYPE)
+    cls = (Type*)v_ptr(ARG(off));
   Type* bt = vm.prim_types[sd->kind];
   const char* bn = payload_owner(vm, sd->kind);
   if (!cls || (cls != bt && cls->payload_kind != sd->kind))
@@ -2729,7 +2733,8 @@ static Value slot_forward(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     case FW_REPR_NAMED: {
       Str* r = pyl_repr(vm, p);
       if (!v_is_ptr(self) || v_ptr(self)->tt != T_INSTANCE) return v_ptrv(r);
-      return v_ptrv(pyl_str_fmt(vm, "%s(%s)", ((Instance*)v_ptr(self))->type->name->data, r->data));
+      Type* st = ((Instance*)v_ptr(self))->type;
+      return v_ptrv(pyl_str_fmt(vm, "%s(%s)", st->name ? st->name->data : "?", r->data));  // M-3：name 判空
     }
     case FW_EQ: need(2); return pyl_eq(vm, p, payload_peer(vm, ARG(1), sd->kind)) ? VAL_TRUE : VAL_FALSE;
     case FW_LT: case FW_LE: case FW_GT: case FW_GE: {

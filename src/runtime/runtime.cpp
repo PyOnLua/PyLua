@@ -1396,16 +1396,47 @@ static Value n_staticmethod(VM& vm, uint32_t args_base, int nargs, Dict*) {
 // 到 self（类或实例），self 占 ARG(0)，故不固定按下标取。挂进 object 的类字典（不进内建：实例化
 // 路径按 TF_HAS_NEW 位测决定走不走 __new__，不受此登记影响）
 static Value n_object_new(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  // cls 按位置取（M-3：原先扫全实参取"最后一个类对象"——object.__new__(A, B) 会建出 B 的
+  // 实例而非报错）。绑定形态两判：ARG(0) 是实例/超对象（precall 插入的 self）→ 取 ARG(1)；
+  // ARG(0) 与 ARG(1) 是同一类对象 → super().__new__(cls) 的类绑定（zero-arg super 把
+  // __new__ 的首参 cls 绑成 self，显式实参再传一遍——两槽同指针）——cls 取 ARG(1)
+  int cidx = 0;
+  if (nargs > 0 && v_is_ptr(ARG(0)) &&
+      (v_ptr(ARG(0))->tt == T_INSTANCE || v_ptr(ARG(0))->tt == T_SUPER))
+    cidx = 1;
+  else if (nargs >= 2 && v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_TYPE &&
+           v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_TYPE && v_ptr(ARG(0)) == v_ptr(ARG(1)))
+    cidx = 1;
   Type* t = nullptr;
-  int extra = 0;  // 既非类对象、也不是"下标 0 的绑定 self"的实参
-  for (int i = 0; i < nargs; i++) {
-    if (v_is_ptr(ARG(i)) && v_ptr(ARG(i))->tt == T_TYPE) t = (Type*)v_ptr(ARG(i));
-    else if (!(i == 0 && v_is_ptr(ARG(i)) && v_ptr(ARG(i))->tt == T_INSTANCE)) extra++;
+  if (nargs > cidx && v_is_ptr(ARG(cidx)) && v_ptr(ARG(cidx))->tt == T_TYPE)
+    t = (Type*)v_ptr(ARG(cidx));
+  int extra = nargs - (cidx + 1);  // cls 之外的实参
+  if (!t) {
+    if (nargs <= cidx)
+      pyl_error(vm, EXC_TYPE, "object.__new__(): not enough arguments");
+    // CPython 怪文案：占位名 X（实测 3.15 逐字）
+    pyl_error(vm, EXC_TYPE, "object.__new__(X): X is not a type object (%s)",
+              pyl_type_name(vm, ARG(cidx)));
   }
-  if (!t)
-    pyl_error(vm, EXC_TYPE, "object.__new__(): not enough arguments");
-  if (extra)  // 多余实参只在 __new__/__init__ 都未覆盖时被上面的类调用路径放过；直接调用即报
-    pyl_error(vm, EXC_TYPE, "object.__new__() takes exactly one argument (the type to instantiate)");
+  if (extra) {
+    // 多余实参的取舍（CPython object_new 同型，3.15 实测定界）：覆盖了 __new__ → 直调
+    // object.__new__ 报错（实参本应给覆盖版）；仅覆盖 __init__ → 放行（实参归 __init__）；
+    // 都未覆盖 → "%s() takes no arguments"
+    bool has_new = false, has_init = false;
+    for (uint32_t i = 0; i < t->nmro && !(has_new && has_init); i++) {
+      Value v;
+      if (!t->mro[i]->dict) continue;
+      if (!has_new && dict_get_str(vm, t->mro[i]->dict, pyl_str_c(vm, "__new__"), &v))
+        has_new = t->mro[i] != vm.object_type;
+      if (!has_init && dict_get_str(vm, t->mro[i]->dict, pyl_str_c(vm, "__init__"), &v))
+        has_init = t->mro[i] != vm.object_type;
+    }
+    if (has_new)
+      pyl_error(vm, EXC_TYPE,
+                "object.__new__() takes exactly one argument (the type to instantiate)");
+    if (!has_init)
+      pyl_error(vm, EXC_TYPE, "%s() takes no arguments", t->name ? t->name->data : "object");
+  }
   if (t->prim_kind != 0xFF || t->payload_kind != 0xFF)  // 内建类型及其带载荷的子类都不能经 object 建实例
     pyl_error(vm, EXC_TYPE, "object.__new__(%s) is not safe, use %s.__new__()",
               t->name ? t->name->data : "?", t->name ? t->name->data : "?");
