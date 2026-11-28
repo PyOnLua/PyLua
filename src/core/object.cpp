@@ -4550,24 +4550,23 @@ bool pyl_contains(VM& vm, Value item, Value container) {
           if (!v_as_int64(vm, item, &bv) || bv < 0 || bv > 255)
             pyl_error(vm, EXC_VALUE, "byte must be in range(0, 256)");
           uint8_t needle = (uint8_t)bv;
-          const uint8_t* d = v_bl_data(container);
-          uint32_t n = v_bl_len(container);
-          for (uint32_t i = 0; i < n; i++)
-            if (d[i] == needle) return true;
-          return false;
+          // 2026-11-28 批次5A-A8：strfind::find_char（n>40 且非 NUL 走 memchr；CPython
+          // bytes.__contains__ 的整数针同样走 memchr）
+          return strfind::find_char((const char*)v_bl_data(container),
+                                    (int64_t)v_bl_len(container), (char)needle) >= 0;
         }
         if (!v_is_byteslike(item))
           pyl_error(vm, EXC_TYPE, "'in <bytes>' requires bytes-like object as left operand, not %s",
                     pyl_type_name(vm, item));
-        const uint8_t* hay = v_bl_data(container);
         uint32_t hn = v_bl_len(container);
-        const uint8_t* ne = v_bl_data(item);
         uint32_t nn = v_bl_len(item);
         if (nn == 0) return true;
         if (nn > hn) return false;
-        for (uint32_t i = 0; i + nn <= hn; i++)
-          if (hay[i] == ne[0] && memcmp(hay + i, ne, nn) == 0) return true;
-        return false;
+        // 2026-11-28 批次5A-A8：朴素逐位 memcmp → strfind::fastsearch（CPython bytes 与 str
+        // 共用 stringlib；str 侧见上方 T_STR 分支）
+        return strfind::fastsearch((const char*)v_bl_data(container), (int64_t)hn,
+                                   (const char*)v_bl_data(item), (int64_t)nn, INT64_MAX,
+                                   strfind::FAST_SEARCH) >= 0;
       }
       case T_RANGE: {
         Range* r = (Range*)o;

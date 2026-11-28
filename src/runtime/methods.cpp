@@ -2597,6 +2597,9 @@ static void bl_needle(VM& vm, Value v, const char* who,
   }
   pyl_error(vm, EXC_TYPE, "%s: expected bytes-like or int in range(256)", who);
 }
+// 2026-11-28 批次5A-A8：朴素逐位 memcmp → strfind::fastsearch（CPython bytes 与 str 共用
+// stringlib 的同一份 fastsearch；str 侧已于 eb112df 接入）。fastsearch 返回相对窗口起点的
+// 偏移——须加回 st 得绝对下标（find(b'b', 1) 对 b'ab' 得 1 而非 0）
 static int64_t bl_find_impl(Value self, const uint8_t* nd, uint32_t nlen,
                             int64_t st, int64_t en, bool rev) {
   if (nlen == 0) {
@@ -2604,15 +2607,10 @@ static int64_t bl_find_impl(Value self, const uint8_t* nd, uint32_t nlen,
     return rev ? en : st;
   }
   if (en <= st) return -1;
-  const uint8_t* sd = v_bl_data(self);
-  if (!rev) {
-    for (int64_t i = st; i + (int64_t)nlen <= en; i++)
-      if (memcmp(sd + i, nd, nlen) == 0) return i;
-  } else {
-    for (int64_t i = en - (int64_t)nlen; i >= st; i--)
-      if (memcmp(sd + i, nd, nlen) == 0) return i;
-  }
-  return -1;
+  int64_t r = strfind::fastsearch((const char*)v_bl_data(self) + st, en - st, (const char*)nd,
+                                  (int64_t)nlen, INT64_MAX,
+                                  rev ? strfind::FAST_RSEARCH : strfind::FAST_SEARCH);
+  return r < 0 ? -1 : r + st;
 }
 static Value m_bl_find(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "find");
@@ -2651,11 +2649,10 @@ static Value m_bl_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
   find_window_args(vm, args_base, nargs, (int64_t)v_bl_len(self), "count", &st, &en);
   if (en < st) return pyl_int(vm, 0);
   if (nlen == 0) return pyl_int(vm, en - st + 1);  // CPython：空针=窗内字节数+1
-  const uint8_t* sd = v_bl_data(self);
-  int64_t cnt = 0;
-  for (int64_t i = st; i + (int64_t)nlen <= en; i++)
-    if (memcmp(sd + i, nd, nlen) == 0) { cnt++; i += (int64_t)nlen - 1; }
-  return pyl_int(vm, cnt);
+  // 非重叠计数（2026-11-28 批次5A-A8：strfind FAST_COUNT；n<m 时返回 -1 归零）
+  int64_t r = strfind::fastsearch((const char*)v_bl_data(self) + st, en - st, (const char*)nd,
+                                  (int64_t)nlen, INT64_MAX, strfind::FAST_COUNT);
+  return pyl_int(vm, r < 0 ? 0 : r);
 }
 // ---- bytes/bytearray 批量方法族（A1，互操作规范审计轮 2026-11-28）----
 // 决策表"高频小函数→C++"：bytes 此前缺 join/replace/upper/lower/startswith/
@@ -2727,22 +2724,28 @@ static Value m_bl_replace(VM& vm, uint32_t args_base, int nargs, Dict*) {
     if (v_ptr(self)->tt == T_BYTEARRAY) return v_ptrv(b);
     return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
   }
+  // 非空旧串（2026-11-28 批次5A-A8）：fastsearch 定位下一处命中，命中之间的未改写段整段 memcpy
+  // ——原逐字节 memcmp 试配 + bytearray_push 逐字节拷贝
+  auto put = [&](const uint8_t* p, uint32_t n) {  // 段拷入累积缓冲（64 位需求量防回绕 + reserve 后取针）
+    uint64_t need = (uint64_t)b->size + n;
+    if (need > 0x7FFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "bytearray too large");
+    bytearray_reserve(vm, b, (uint32_t)need);
+    if (n) memcpy(b->data + b->size, p, n);
+    b->size += n;
+  };
   while (i < sl) {
-    if ((count < 0 || done < count) && i + olen <= sl &&
-        memcmp(sd + i, od, olen) == 0) {
-      if (nlen) {
-        uint64_t need = (uint64_t)b->size + nlen;
-        if (need > 0x7FFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "bytearray too large");
-        bytearray_reserve(vm, b, (uint32_t)need);
-        memcpy(b->data + b->size, nd, nlen);
-        b->size += nlen;
-      }
-      i += olen;
-      done++;
-    } else {
-      bytearray_push(vm, b, sd[i]);
-      i++;
+    int64_t hit = -1;
+    if (count < 0 || done < count)
+      hit = strfind::fastsearch((const char*)sd + i, (int64_t)sl - (int64_t)i, (const char*)od,
+                                (int64_t)olen, INT64_MAX, strfind::FAST_SEARCH);
+    if (hit < 0) {  // 无更多命中（或已达 count 上限）：余段整体拷入
+      put(sd + i, sl - i);
+      break;
     }
+    put(sd + i, (uint32_t)hit);
+    put(nd, nlen);
+    i += (uint32_t)hit + olen;
+    done++;
   }
   if (v_ptr(self)->tt == T_BYTEARRAY) return v_ptrv(b);
   return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
@@ -2870,11 +2873,15 @@ static Value m_bl_split(VM& vm, uint32_t args_base, int nargs, Dict*) {
       return v_ptrv(out);
     }
     uint32_t st = i;
-    while (i + spl <= sl && memcmp(sd + i, spd, spl) != 0) i++;
-    if (i + spl > sl) {  // 无更多定界：余段入列
+    // 2026-11-28 批次5A-A8：逐位 memcmp 试配 → strfind FAST_SEARCH 定位下一处分隔符
+    int64_t hit = strfind::fastsearch((const char*)sd + i, (int64_t)sl - (int64_t)i,
+                                      (const char*)spd, (int64_t)spl, INT64_MAX,
+                                      strfind::FAST_SEARCH);
+    if (hit < 0) {  // 无更多定界：余段入列
       list_push(vm, out, bl_ret(vm, self, sd + st, sl - st));
       return v_ptrv(out);
     }
+    i += (uint32_t)hit;
     list_push(vm, out, bl_ret(vm, self, sd + st, i - st));
     i += spl;
     cuts++;
