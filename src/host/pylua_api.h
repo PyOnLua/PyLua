@@ -96,6 +96,13 @@ template <typename T>
 struct Conv<std::vector<T>> {
   static Value to(VM& vm, const std::vector<T>& v) {
     Rooted<List*> l(vm, pyl_new_list(vm));  // 容器跨填装保活
+    if (!v.empty()) {  // 批量预分配（2026-11-28 批次3c）：已知元素数一次到位，
+      // 免倍增 realloc 的对数轮次与累计 ~2n 槽搬运——数值元素（Conv 无分配）时
+      // 循环退化为纯直写
+      l->items = (Value*)pyl_realloc_checked(vm, l->items, 0,
+                                             (size_t)v.size() * sizeof(Value));
+      l->cap = (uint32_t)v.size();
+    }
     for (const T& e : v) list_push(vm, l, Conv<T>::to(vm, e));
     return v_ptrv(l);
   }
