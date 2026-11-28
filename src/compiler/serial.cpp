@@ -94,6 +94,10 @@ struct Writer {
     w32(n);
     for (uint32_t i = 0; i < n; i++) w8((uint8_t)p[i]);
   }
+  // 可空 Str*（序列化侧样板：null 标志字节 + 长度前缀串）
+  void wstr_opt(Str* s) {
+    if (s) { w8(1); wstr(s->data, s->len); } else w8(0);
+  }
 };
 
 struct Reader {
@@ -128,7 +132,7 @@ struct Reader {
 // 消息需要，如 "f() takes..."）
 static void ser_proto(Writer& w, Proto* p, bool strip) {
   // 名称/源名/模块名（可空）
-  if (p->name) { w.w8(1); w.wstr(p->name->data, p->name->len); } else w.w8(0);
+  w.wstr_opt(p->name);
   if (p->source) {
     w.w8(1);
     if (strip) w.wstr("<script>", 8);
@@ -183,7 +187,7 @@ static void ser_proto(Writer& w, Proto* p, bool strip) {
   w.w32(p->nupvals);
   for (uint32_t i = 0; i < p->nupvals; i++) {
     UpvalDesc& d = p->upvals[i];
-    if (d.name) { w.w8(1); w.wstr(d.name->data, d.name->len); } else w.w8(0);
+    w.wstr_opt(d.name);
     w.w8(d.instack);
     w.w8(d.idx);
   }
@@ -191,7 +195,7 @@ static void ser_proto(Writer& w, Proto* p, bool strip) {
   w.w32(p->nparam_names);
   for (uint32_t i = 0; i < p->nparam_names; i++) {
     Str* s = p->param_names[i];
-    if (s) { w.w8(1); w.wstr(s->data, s->len); } else w.w8(0);
+    w.wstr_opt(s);
   }
   // 异常表（v6+ 追加 hend：handler 区间终点——raise-from 隐式 __context__ 判据）
   w.w32(p->ntry);
@@ -211,13 +215,13 @@ static void ser_proto(Writer& w, Proto* p, bool strip) {
   w.w32(p->nkwonly);
   for (uint32_t i = 0; i < p->nkwonly; i++) {
     Str* s = p->kwonly_names ? p->kwonly_names[i] : nullptr;
-    if (s) { w.w8(1); w.wstr(s->data, s->len); } else w.w8(0);
+    w.wstr_opt(s);
   }
   // v4+ 追加段：注解源码串（null 标志 + str）
-  if (p->annot) { w.w8(1); w.wstr(p->annot->data, p->annot->len); } else w.w8(0);
+  w.wstr_opt(p->annot);
   // v8+ 追加段：doc（null 标志 + str）、qualname（null 标志 + str）、first_line（u32）
-  if (p->doc) { w.w8(1); w.wstr(p->doc->data, p->doc->len); } else w.w8(0);
-  if (p->qualname) { w.w8(1); w.wstr(p->qualname->data, p->qualname->len); } else w.w8(0);
+  w.wstr_opt(p->doc);
+  w.wstr_opt(p->qualname);
   w.w32(p->first_line);
   // v12+ 追加段：nposonly（`/` 之前的仅位置形参数个数，PEP 570）
   w.w8(p->nposonly);
@@ -313,19 +317,29 @@ static Proto* alloc_proto(VM& vm, uint32_t ncode, uint32_t nk, uint32_t nprotos,
   return p;
 }
 
+// 可空 interned Str* 读（r8 标志 + rstr）；rstr 失败自置 bad，返回 nullptr
+static Str* rstr_opt(VM& vm, Reader& r) {
+  if (!r.r8()) return nullptr;
+  char* s; uint32_t sl;
+  return r.rstr(&s, &sl) ? pyl_str_new(vm, s, sl, true) : nullptr;
+}
+// 可空 std::string 读（r8 标志 + rstr→assign）
+static void rstr_opt_std(Reader& r, bool* has, std::string* out) {
+  *has = r.r8() != 0;
+  if (!*has || r.bad) return;
+  char* s; uint32_t l;
+  if (r.rstr(&s, &l)) out->assign(s, l);
+  else r.bad = true;
+}
+
 static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6body, bool v8body, int depth) {
   // A3：嵌套 Proto 深度上限——crafted 深链可在递归 deser 中打爆 C 栈（仅结构/
   // 范围校验，不逐指令校验 op/寄存器/跳转——已知问题记档：畸形 .plc 未定义行为）
   static constexpr int MAX_PROTO_DEPTH = 200;
   if (depth > MAX_PROTO_DEPTH) return nullptr;
-  char* s;
-  uint32_t sl;
-  Str* name = nullptr;
-  if (r.r8() && r.rstr(&s, &sl)) name = pyl_str_new(vm, s, sl, true);
-  Str* source = nullptr;
-  if (r.r8() && r.rstr(&s, &sl)) source = pyl_str_new(vm, s, sl, true);
-  Str* modname = nullptr;
-  if (r.r8() && r.rstr(&s, &sl)) modname = pyl_str_new(vm, s, sl, true);
+  Str* name = rstr_opt(vm, r);
+  Str* source = rstr_opt(vm, r);
+  Str* modname = rstr_opt(vm, r);
   if (r.bad) return nullptr;
   uint32_t ncode = r.r32();
   if (r.bad || ncode > 16 * 1024 * 1024 || (size_t)ncode * 8 > r.rem()) return nullptr;
@@ -377,12 +391,8 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
   struct UEnt { Str* name; uint8_t instack, idx; };
   std::vector<UEnt> us(nup);
   for (uint32_t i = 0; i < nup && !r.bad; i++) {
-    if (r.r8()) {
-      if (!r.rstr(&s, &sl)) break;
-      us[i].name = pyl_str_new(vm, s, sl, true);
-    } else {
-      us[i].name = nullptr;
-    }
+    us[i].name = rstr_opt(vm, r);
+    if (r.bad) break;
     us[i].instack = r.r8();
     us[i].idx = r.r8();
   }
@@ -391,10 +401,8 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
   if (r.bad || npn > 255 || npn > r.rem()) return nullptr;
   std::vector<Str*> pns(npn, nullptr);
   for (uint32_t i = 0; i < npn && !r.bad; i++) {
-    if (r.r8()) {
-      if (!r.rstr(&s, &sl)) break;
-      pns[i] = pyl_str_new(vm, s, sl, true);
-    }
+    pns[i] = rstr_opt(vm, r);
+    if (r.bad) break;
   }
   // 异常表（临时）
   uint32_t ntry = r.r32();
@@ -419,41 +427,20 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
     if (r.bad || nkwo > 250 || nkwo > r.rem()) return nullptr;
     kwos.resize(nkwo, nullptr);
     for (uint32_t i = 0; i < nkwo && !r.bad; i++) {
-      if (r.r8()) {
-        if (!r.rstr(&s, &sl)) break;
-        kwos[i] = pyl_str_new(vm, s, sl, true);
-      }
+      kwos[i] = rstr_opt(vm, r);
+      if (r.bad) break;
     }
   }
   std::string annot_s;  // v4+ 追加段：注解源码串
   bool has_annot = false;
-  if (v4body && !r.bad) {
-    has_annot = r.r8() != 0;
-    if (has_annot && !r.bad) {
-      char* as; uint32_t al;
-      if (r.rstr(&as, &al)) annot_s.assign(as, al);
-      else r.bad = true;
-    }
-  }
+  if (v4body && !r.bad) rstr_opt_std(r, &has_annot, &annot_s);
   std::string doc_s, qual_s;  // v8+ 追加段：doc、qualname、first_line；v12+：nposonly
   bool has_doc = false, has_qual = false;
   uint32_t first_line = 0;
   uint8_t nposonly = 0;
   if (v8body && !r.bad) {
-    has_doc = r.r8() != 0;
-    if (has_doc && !r.bad) {
-      char* ds; uint32_t dl;
-      if (r.rstr(&ds, &dl)) doc_s.assign(ds, dl);
-      else r.bad = true;
-    }
-    if (!r.bad) {
-      has_qual = r.r8() != 0;
-      if (has_qual && !r.bad) {
-        char* qs; uint32_t ql;
-        if (r.rstr(&qs, &ql)) qual_s.assign(qs, ql);
-        else r.bad = true;
-      }
-    }
+    rstr_opt_std(r, &has_doc, &doc_s);
+    if (!r.bad) rstr_opt_std(r, &has_qual, &qual_s);
     if (!r.bad) first_line = r.r32();
     if (!r.bad) nposonly = r.r8();  // v12+
   }

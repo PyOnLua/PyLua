@@ -527,47 +527,45 @@ static Value m_str_removesuffix(VM& vm, uint32_t args_base, int nargs, Dict*) {
     return v_ptrv(pyl_str_new(vm, s->data, s->len - p->len, false));
   return v_ptrv(s);
 }
-static Value m_str_partition(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  MNEED(1, "partition");
+// partition/rpartition 公共体（u32_partition_impl 同型参数化）：rev=true 自右向左
+// 找分隔符；未命中返回 (s, '', '') / ('', '', s)——CPython 同
+static Value str_partition_impl(VM& vm, uint32_t args_base, int nargs, bool rev) {
+  const char* who = rev ? "rpartition" : "partition";
+  MNEED(1, who);
   (void)nargs;
-  Str* s = as_str(vm, MSELF, "partition");
-  Str* sep = as_str(vm, MARG(1), "partition");
+  Str* s = as_str(vm, MSELF, who);
+  Str* sep = as_str(vm, MARG(1), who);
   if (sep->len == 0) pyl_error(vm, EXC_VALUE, "empty separator");
-  for (uint32_t i = 0; i + sep->len <= s->len; i++) {
-    if (memcmp(s->data + i, sep->data, sep->len) == 0) {
-      // 构造窗（2026-11-23）：三 fresh 切片互为无根窗（后建者分配点可收先建者）
-      Str* p0 = pyl_str_new(vm, s->data, i, false);
-      Str* p1 = pyl_str_new(vm, s->data + i, sep->len, false);
-      Str* p2 = pyl_str_new(vm, s->data + i + sep->len, s->len - i - sep->len, false);
-      Value parts[3] = {v_ptrv(p0), v_ptrv(p1), v_ptrv(p2)};
-      Value tv = v_ptrv(pyl_new_tuple(vm, parts, 3));
-      return tv;
-    }
+  int64_t found = -1;
+  if (rev) {
+    for (int64_t i = (int64_t)s->len - (int64_t)sep->len; i >= 0; i--)
+      if (memcmp(s->data + i, sep->data, sep->len) == 0) { found = i; break; }
+  } else {
+    for (uint32_t i = 0; i + sep->len <= s->len; i++)
+      if (memcmp(s->data + i, sep->data, sep->len) == 0) { found = i; break; }
   }
-  Value parts[3] = {v_ptrv(s), v_ptrv(pyl_str_new(vm, "", 0, false)),
-                    v_ptrv(pyl_str_new(vm, "", 0, false))};
+  const char* a = "";  // 空段基址（pyl_str_new(vm, "", 0) 同型）
+  const char* b = "";
+  const char* c = "";
+  uint32_t an = 0, bn = 0, cn = 0;
+  if (found < 0) {
+    if (rev) { c = s->data; cn = s->len; } else { a = s->data; an = s->len; }
+  } else {
+    a = s->data; an = (uint32_t)found;
+    b = sep->data; bn = sep->len;
+    c = s->data + found + sep->len; cn = s->len - (uint32_t)found - sep->len;
+  }
+  // 构造窗（2026-11-23）：三 fresh 切片互为无根窗（后建者分配点可收先建者）
+  Value parts[3] = {v_ptrv(pyl_str_new(vm, a, an, false)),
+                    v_ptrv(pyl_str_new(vm, b, bn, false)),
+                    v_ptrv(pyl_str_new(vm, c, cn, false))};
   return v_ptrv(pyl_new_tuple(vm, parts, 3));
 }
+static Value m_str_partition(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  return str_partition_impl(vm, args_base, nargs, false);
+}
 static Value m_str_rpartition(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  MNEED(1, "rpartition");
-  (void)nargs;
-  Str* s = as_str(vm, MSELF, "rpartition");
-  Str* sep = as_str(vm, MARG(1), "rpartition");
-  if (sep->len == 0) pyl_error(vm, EXC_VALUE, "empty separator");
-  for (int64_t i = (int64_t)s->len - (int64_t)sep->len; i >= 0; i--) {
-    if (memcmp(s->data + i, sep->data, sep->len) == 0) {
-      // 构造窗（2026-11-23）：三 fresh 切片互为无根窗——同 partition
-      Str* p0 = pyl_str_new(vm, s->data, (uint32_t)i, false);
-      Str* p1 = pyl_str_new(vm, s->data + i, sep->len, false);
-      Str* p2 = pyl_str_new(vm, s->data + i + sep->len, s->len - (uint32_t)i - sep->len, false);
-      Value parts[3] = {v_ptrv(p0), v_ptrv(p1), v_ptrv(p2)};
-      Value tv = v_ptrv(pyl_new_tuple(vm, parts, 3));
-      return tv;
-    }
-  }
-  Value parts[3] = {v_ptrv(pyl_str_new(vm, "", 0, false)),
-                    v_ptrv(pyl_str_new(vm, "", 0, false)), v_ptrv(s)};
-  return v_ptrv(pyl_new_tuple(vm, parts, 3));
+  return str_partition_impl(vm, args_base, nargs, true);
 }
 // 填充对齐家族
 static Value m_str_zfill(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -1910,17 +1908,10 @@ static Value m_set_clear(VM& vm, uint32_t args_base, int nargs, Dict*) {
   dict_clear(vm, s->items);  // 同 m_dict_clear：原先逐个 dict_del 触发压缩 rehash 后漏删
   return VAL_NONE;
 }
+static Set* set_copy_of(VM& vm, Set* s);  // 定义在"产新集合族"段
 static Value m_set_copy(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
-  Set* s = as_set(vm, MSELF, "copy");
-  Rooted<Set*> out(vm, pyl_new_set(vm, s->frozen != 0));  // L3：构造窗挂根
-  for (uint32_t i = 0; i < s->items->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
-    Value k = s->items->entries[i].k;
-    if (k == VAL_UNDEF) continue;
-    PinGuard pk(vm, k);  // dict_set 跑键的 __hash__ / __eq__ 期间，源集合里的这个元素可能被用户代码删掉
-    dict_set(vm, out->items, k, VAL_NONE);
-  }
-  return v_ptrv(out);
+  return v_ptrv(set_copy_of(vm, as_set(vm, MSELF, "copy")));
 }
 // update 族：合并 ARG(1..n) 全部 iterable（frozen 结果走 dict_set 绕过写保护）
 static void set_absorb(VM& vm, Set* s, Value itv) {
@@ -1951,54 +1942,40 @@ static Value m_set_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
   for (int i = 1; i < nargs; i++) set_absorb(vm, s, ARG(i));  // nokeep: 每轮一个实参；释放点在 set_absorb 的循环里
   return VAL_NONE;
 }
+// update 族的"按谓词删元素"公共体：drop_if_in_o=true 差集（在 o 中→删）、
+// false 交集补（不在 o 中→删）。两阶段先收集再删：dict_del 触发压缩，
+// 迭代中直接删会漏（同 dict_clear 教训）
+static void set_drop_update(VM& vm, Set* s, Value arg, bool drop_if_in_o) {
+  KeepRelease kr(vm);  // 保活表释放点：本轮 o / drop 的表项轮末放掉（先于它，scope 已把栈槽收回）
+  RootScope scope(vm);  // 本轮 o/drop 批量挂根，循环体末统一回收
+  Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, arg)));
+  List* drop = pyl_new_list(vm);
+  scope.keep(v_ptrv(drop));
+  Value vo;
+  for (uint32_t i = 0; i < s->items->esize; i++) {
+    KeepRelease kr2(vm);  // 保活表释放点
+    Value k = s->items->entries[i].k;
+    if (k == VAL_UNDEF) continue;
+    // 钉住 k 再查 o：dict_get 跑键的 __hash__ / __eq__，用户代码期间 s 可能被清空，
+    // 之后 list_push 进 drop 的就是已释放的键（下一阶段 dict_del 再用它即悬垂）
+    PinGuard pk(vm, k);
+    if (dict_get(vm, o->items, k, &vo) == drop_if_in_o) list_push(vm, drop, k);
+  }
+  for (uint32_t i = 0; i < drop->size; i++) {
+    KeepRelease kr2(vm);  // 保活表释放点
+    dict_del(vm, s->items, drop->items[i]);
+  }
+}
 static Value m_set_intersection_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* s = as_set(vm, MSELF, "intersection_update");
   set_check_mutable(vm, s, "intersection_update");
-  for (int a = 1; a < nargs; a++) {
-    KeepRelease kr(vm);  // 保活表释放点：本轮 o / drop 的表项轮末放掉（先于它，scope 已把栈槽收回）
-    RootScope scope(vm);  // 本轮 o/drop 批量挂根，循环体末统一回收
-    Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, ARG(a))));
-    List* drop = pyl_new_list(vm);
-    scope.keep(v_ptrv(drop));
-    Value vo;
-    for (uint32_t i = 0; i < s->items->esize; i++) {
-      KeepRelease kr2(vm);  // 保活表释放点
-      Value k = s->items->entries[i].k;
-      if (k == VAL_UNDEF) continue;
-      // 钉住 k 再查 o：dict_get 跑键的 __hash__ / __eq__，用户代码期间 s 可能被清空，
-      // 之后 list_push 进 drop 的就是已释放的键（下一阶段 dict_del 再用它即悬垂）
-      PinGuard pk(vm, k);
-      if (!dict_get(vm, o->items, k, &vo)) list_push(vm, drop, k);
-    }
-    for (uint32_t i = 0; i < drop->size; i++) {
-      KeepRelease kr2(vm);  // 保活表释放点
-      dict_del(vm, s->items, drop->items[i]);
-    }
-  }
+  for (int a = 1; a < nargs; a++) set_drop_update(vm, s, ARG(a), false);
   return VAL_NONE;
 }
 static Value m_set_difference_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* s = as_set(vm, MSELF, "difference_update");
   set_check_mutable(vm, s, "difference_update");
-  for (int a = 1; a < nargs; a++) {
-    KeepRelease kr(vm);  // 保活表释放点：本轮 o / drop 的表项轮末放掉
-    RootScope scope(vm);  // 本轮 o/drop 批量挂根，循环体末统一回收
-    Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, ARG(a))));
-    List* drop = pyl_new_list(vm);
-    scope.keep(v_ptrv(drop));
-    Value vo;
-    for (uint32_t i = 0; i < s->items->esize; i++) {
-      KeepRelease kr2(vm);  // 保活表释放点
-      Value k = s->items->entries[i].k;
-      if (k == VAL_UNDEF) continue;
-      PinGuard pk(vm, k);  // 同 m_set_intersection_update：钉住 k 再查 o
-      if (dict_get(vm, o->items, k, &vo)) list_push(vm, drop, k);
-    }
-    for (uint32_t i = 0; i < drop->size; i++) {
-      KeepRelease kr2(vm);  // 保活表释放点
-      dict_del(vm, s->items, drop->items[i]);
-    }
-  }
+  for (int a = 1; a < nargs; a++) set_drop_update(vm, s, ARG(a), true);
   return VAL_NONE;
 }
 static Value m_set_symdiff_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -2105,23 +2082,28 @@ static Value m_set_symdiff(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, MARG(1))));  // 挂根：pyl_arith 集合环有重入
   return pyl_arith(vm, OP_BXOR, v_ptrv(s), v_ptrv(o));
 }
+// 谓词公共体：遍历 a 的元素查 b——want_in=true 要求全部在（子集/超集）、false
+// 要求全部不在（不相交）；首个违例即假（调用方负责 coerce_setarg 实参挂根）
+static bool set_all_in(VM& vm, Set* a, Set* b, bool want_in) {
+  RootScope scope(vm);
+  RootScope::Slot pk = scope.slot(VAL_NONE);
+  Value vo;
+  for (uint32_t i = 0; i < a->items->esize; i++) {  // nokeep: 每轮只调 dict_get，本轮不产出对象
+    if (!a->items->entries) break;
+    Value k = a->items->entries[i].k;
+    if (k == VAL_UNDEF) continue;
+    scope.set(pk, k);
+    if (dict_get(vm, b->items, k, &vo) != want_in) return false;
+  }
+  return true;
+}
 static Value m_set_issubset(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "issubset");
   (void)nargs;
   Set* s = as_set(vm, MSELF, "issubset");
   RootScope scope(vm);
   Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, MARG(1))));
-  RootScope::Slot pk = scope.slot(VAL_NONE);
-  Value vo;
-  bool sub = true;
-  for (uint32_t i = 0; i < s->items->esize; i++) {  // nokeep: 每轮只调 dict_get，本轮不产出对象
-    if (!s->items->entries) break;
-    Value k = s->items->entries[i].k;
-    if (k == VAL_UNDEF) continue;
-    scope.set(pk, k);
-    if (!dict_get(vm, o->items, k, &vo)) { sub = false; break; }
-  }
-  return sub ? VAL_TRUE : VAL_FALSE;
+  return set_all_in(vm, s, o, true) ? VAL_TRUE : VAL_FALSE;
 }
 static Value m_set_issuperset(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "issuperset");
@@ -2129,17 +2111,7 @@ static Value m_set_issuperset(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* s = as_set(vm, MSELF, "issuperset");
   RootScope scope(vm);
   Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, MARG(1))));
-  RootScope::Slot pk = scope.slot(VAL_NONE);
-  Value vo;
-  bool sup = true;
-  for (uint32_t i = 0; i < o->items->esize; i++) {  // nokeep: 每轮只调 dict_get，本轮不产出对象
-    if (!o->items->entries) break;
-    Value k = o->items->entries[i].k;
-    if (k == VAL_UNDEF) continue;
-    scope.set(pk, k);
-    if (!dict_get(vm, s->items, k, &vo)) { sup = false; break; }
-  }
-  return sup ? VAL_TRUE : VAL_FALSE;
+  return set_all_in(vm, o, s, true) ? VAL_TRUE : VAL_FALSE;
 }
 static Value m_set_isdisjoint(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "isdisjoint");
@@ -2147,17 +2119,7 @@ static Value m_set_isdisjoint(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* s = as_set(vm, MSELF, "isdisjoint");
   RootScope scope(vm);
   Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, MARG(1))));
-  RootScope::Slot pk = scope.slot(VAL_NONE);
-  Value vo;
-  bool dis = true;
-  for (uint32_t i = 0; i < s->items->esize; i++) {  // nokeep: 每轮只调 dict_get，本轮不产出对象
-    if (!s->items->entries) break;
-    Value k = s->items->entries[i].k;
-    if (k == VAL_UNDEF) continue;
-    scope.set(pk, k);
-    if (dict_get(vm, o->items, k, &vo)) { dis = false; break; }
-  }
-  return dis ? VAL_TRUE : VAL_FALSE;
+  return set_all_in(vm, s, o, false) ? VAL_TRUE : VAL_FALSE;
 }
 
 // ---------------- file ----------------
