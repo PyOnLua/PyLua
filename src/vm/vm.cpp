@@ -3403,6 +3403,10 @@ enter_loop:;
                 // 罕见越界：pyl_int 分配可搬栈——恒稳写（R(_b)=pyl_int(...) 在 C++17
                 // 右先左后序下 lhs 经陈旧 base，REBASE 审计同型陷阱）
                 vm.co->ci->base[_b] = pyl_int(vm, iv);
+                // pyl_int 入了保活表：值已在栈寄存器（栈即根），边界前截断——与下方通用
+                // 出口同律。漏这一句 release 档只是多留一项到下次截断，apicheck 档则违反
+                // 指令边界不变式 keep_n==keep_mark（批次3a 存量；套件 461 big_val 段实锤）
+                keep_trim(vm);
               }
               it->pos += 1;
               pc += 1;
