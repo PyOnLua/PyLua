@@ -16,13 +16,32 @@ def islice(it, *args):
         start, stop, step = args[0], args[1], args[2]
     else:
         raise TypeError('islice expects 1-3 range args')
-    if step <= 0:
-        raise ValueError('step must be positive')
+    # P1（2026-11-28 全量审查）：三处对齐 CPython——①原 `for x in it` 先拉元素再判 stop，
+    # list(islice(it,1)) 后 next(it) 得 3（应 2，多消费底层一个元素）；②负 start/stop 原被
+    # 静默吞；③stop=None（3 参形态的"迭代到耗尽"）原在 i>=stop 处 TypeError
+    if step is None:
+        step = 1
+    if not isinstance(step, int) or step <= 0:
+        raise ValueError('Step for islice() must be a positive integer or None.')
+    for v in (start, stop):
+        if v is not None and (not isinstance(v, int) or v < 0):
+            raise ValueError('Indices for islice() must be None or an integer: 0 <= x <= sys.maxsize.')
+    it = iter(it)
+    if start is not None:
+        skipped = 0
+        while skipped < start:
+            try:
+                next(it)
+            except StopIteration:
+                return
+            skipped = skipped + 1
     i = 0
-    for x in it:
-        if i >= stop:
+    while stop is None or i < stop:  # 先判界再拉取：达 stop 即停，不预取下一个
+        try:
+            x = next(it)
+        except StopIteration:
             return
-        if i >= start and (i - start) % step == 0:
+        if i % step == 0:
             yield x
         i = i + 1
 def repeat(obj, times=None):
