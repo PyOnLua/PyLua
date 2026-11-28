@@ -43,12 +43,25 @@ static uint8_t g_other(VM& vm) { return (vm.gc.current_white ^ 1) & 1; }
 // arr_flags 位定义（占 GC 结构体对齐填充）
 enum : uint8_t { GC_F_GRAY_OVERFLOW = 1, GC_F_REM_OVERFLOW = 2 };
 
+// GC 内部数组的统一扩容（冷路径，一律不内联）：容量倍增（0 → seed），走 vm.alloc_fn
+// realloc。elemsz 允许是"每条目多字"（weak_pending 成对 Value 传 2*sizeof(Value)）。
+// 返回 nullptr=拿不到内存（旧块/计数不动）；失败策略归调用方（置溢出标志 / 返 false
+// 保活重试）。抛错档（keep/pauses/co_roots）不走这里——统一走 pyl_realloc_checked
+__attribute__((noinline)) static void* gc_arr_grow(VM& vm, void* arr, uint32_t cap,
+                                                   uint32_t* ncap_out, size_t elemsz,
+                                                   uint32_t seed) {
+  uint32_t ncap = cap ? cap * 2 : seed;
+  void* q = vm.alloc_fn(vm.alloc_ud, arr, (size_t)cap * elemsz, (size_t)ncap * elemsz);
+  *ncap_out = ncap;
+  return q;
+}
+
 // 灰栈扩容（冷路径，不内联——gray_push 保持精简）。失败置溢出标志、旧块与容量不变
 __attribute__((noinline)) static bool gray_grow(VM& vm) {
   GC& g = vm.gc;
-  uint32_t ncap = g.gray_cap ? g.gray_cap * 2 : 256;
-  GCObject** q = (GCObject**)vm.alloc_fn(vm.alloc_ud, g.gray,
-      (size_t)g.gray_cap * sizeof(GCObject*), (size_t)ncap * sizeof(GCObject*));
+  uint32_t ncap;
+  GCObject** q = (GCObject**)gc_arr_grow(vm, g.gray, g.gray_cap, &ncap,
+                                         sizeof(GCObject*), 256);
   if (!q) {
     g.arr_flags |= GC_F_GRAY_OVERFLOW;
     return false;
@@ -860,9 +873,8 @@ static void gc_rescan_coroutines(VM& vm, bool atomic) {
 static bool finals_push(VM& vm, Value v) {
   GC& g = vm.gc;
   if (g.finals_n == g.finals_cap) {
-    uint32_t ncap = g.finals_cap ? g.finals_cap * 2 : 16;
-    Value* q = (Value*)vm.alloc_fn(vm.alloc_ud, g.finals, (size_t)g.finals_cap * sizeof(Value),
-                                   (size_t)ncap * sizeof(Value));
+    uint32_t ncap;
+    Value* q = (Value*)gc_arr_grow(vm, g.finals, g.finals_cap, &ncap, sizeof(Value), 16);
     if (!q) return false;
     g.finals = q;
     g.finals_cap = ncap;
@@ -1070,9 +1082,8 @@ static void sweep_full(VM& vm) {
 // 全量标记（gc_minor 入口分流）；major 周期本身全量标记，major_finish 清标志
 __attribute__((noinline)) static bool rem_grow(VM& vm, GCObject*** arr, uint32_t* cap) {
   GC& g = vm.gc;
-  uint32_t ncap = *cap ? *cap * 2 : 64;
-  GCObject** q = (GCObject**)vm.alloc_fn(vm.alloc_ud, *arr, (size_t)*cap * sizeof(GCObject*),
-                                         (size_t)ncap * sizeof(GCObject*));
+  uint32_t ncap;
+  GCObject** q = (GCObject**)gc_arr_grow(vm, *arr, *cap, &ncap, sizeof(GCObject*), 64);
   if (!q) {
     g.arr_flags |= GC_F_REM_OVERFLOW;
     return false;
@@ -1647,14 +1658,8 @@ void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size) {
 static void gc_keep_reserve(VM& vm) {
   if (vm.keep_n < vm.keep_cap) return;
   uint32_t ncap = vm.keep_cap ? vm.keep_cap * 2 : 64;
-  GCObject** p = (GCObject**)vm.alloc_fn(vm.alloc_ud, vm.keep,
-                                         (size_t)vm.keep_cap * sizeof(GCObject*),
-                                         (size_t)ncap * sizeof(GCObject*));
-  if (!p) {
-    vm.gc.oom_pending = 1;
-    pyl_throw_oom(vm, (size_t)ncap * sizeof(GCObject*));
-  }
-  vm.keep = p;
+  vm.keep = (GCObject**)pyl_realloc_checked(vm, vm.keep,
+      (size_t)vm.keep_cap * sizeof(GCObject*), (size_t)ncap * sizeof(GCObject*));
   vm.keep_cap = ncap;
 }
 // 入表（*_tmp 构造函数的原名包装、pyl_call_kw / pyl_resume 的返回值收养也走这里）
@@ -1698,14 +1703,8 @@ bool pyl_gc_is_disabled(const VM& vm) { return vm.gc.user_pause != 0; }
 uint32_t pyl_gc_pause_enter(VM& vm) {
   if (vm.pause_n == vm.pause_cap) {
     uint32_t ncap = vm.pause_cap ? vm.pause_cap * 2 : 16;
-    GcPauseRec* p = (GcPauseRec*)vm.alloc_fn(vm.alloc_ud, vm.pauses,
-                                             (size_t)vm.pause_cap * sizeof(GcPauseRec),
-                                             (size_t)ncap * sizeof(GcPauseRec));
-    if (!p) {
-      vm.gc.oom_pending = 1;
-      pyl_throw_oom(vm, (size_t)ncap * sizeof(GcPauseRec));
-    }
-    vm.pauses = p;
+    vm.pauses = (GcPauseRec*)pyl_realloc_checked(vm, vm.pauses,
+        (size_t)vm.pause_cap * sizeof(GcPauseRec), (size_t)ncap * sizeof(GcPauseRec));
     vm.pause_cap = ncap;
   }
   GcPauseRec& r = vm.pauses[vm.pause_n];
@@ -1951,14 +1950,12 @@ static void gc_free_weakref(VM& vm, GCObject* o) {
 // 返回 false=扩容拿不到内存、未入队（旧队完好）。调用方据此不清弱引用、不摘回调
 static bool weak_pending_push(VM& vm, Value cb, Value ref) {
   if (vm.weak_pending_n == vm.weak_pending_cap) {
-    uint32_t nc = vm.weak_pending_cap ? vm.weak_pending_cap * 2 : 8;
-    Value* np = (Value*)vm.alloc_fn(vm.alloc_ud, nullptr, 0,
-                                    (size_t)nc * 2 * sizeof(Value));
+    // 每条目成对 Value（callback, ref）→ elemsz=2*sizeof(Value)；realloc 全量搬旧块
+    //（原先手工前缀拷贝+释放——语义等价，死条目本就不被读）
+    uint32_t nc;
+    Value* np = (Value*)gc_arr_grow(vm, vm.weak_pending, vm.weak_pending_cap, &nc,
+                                    2 * sizeof(Value), 8);
     if (!np) return false;  // 2026-11-25：此前 gc_arr_grow_abort（打印+abort）
-    if (vm.weak_pending_n)
-      memcpy(np, vm.weak_pending, (size_t)vm.weak_pending_n * 2 * sizeof(Value));
-    if (vm.weak_pending)
-      vm.alloc_fn(vm.alloc_ud, vm.weak_pending, 0, 0);
     vm.weak_pending = np;
     vm.weak_pending_cap = nc;
   }
