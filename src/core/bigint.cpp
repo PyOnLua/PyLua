@@ -428,8 +428,68 @@ bool bi_as_u64(BigInt* b, uint64_t* out) {
   return true;
 }
 
+// r = r * mult + add 的全肢乘加（原位）：limbs[0..len)，返回越出最高肢的进位。肢 < 10^9 < 2^30、
+// mult ≤ 2^32 ⇒ 乘积加进位 < 2^63，64 位内不溢出。mult 为编译期常量时（base=10 的 9 位组）
+// 除法/取模被换成乘移——逐位路径对变量 base 是每肢一次 64 位硬件除法
+static inline uint64_t bi_muladd_limbs(uint32_t* limbs, uint32_t len, uint64_t mult, uint64_t add) {
+  uint64_t carry = add;
+  for (uint32_t j = 0; j < len; j++) {
+    uint64_t cur = (uint64_t)limbs[j] * mult + carry;
+    limbs[j] = (uint32_t)(cur % BI_BASE);
+    carry = cur / BI_BASE;
+  }
+  return carry;
+}
+
 BigInt* bi_from_base(VM& vm, int base, const char* digits, uint32_t n) {
-  // 逐位 r = r*base + d（乘加均在肢上原位；扩肢重分配）
+  if (base == 10) {
+    // 十进制分组（2026-11-28 批次5A-A6；CPython longobject.c long_from_non_binary_base 的
+    // convwidth 同型）：9 位一组（10^9−1 < 2^30 < BI_BASE），每组一次全肢乘加 r = r·10^9 + 组值
+    // ——全肢遍历次数降到 1/9。原逐位路径 O(n²)：10 万位实测 1.0s（CPython 0.044s）。
+    // 肢容量按 n/9+1 预留（n 位十进制数的肢数上界：值 < 10^n < (10^9)^(n/9+1)），不再每进
+    // 一肢重分配一次。非法字符/越界数字处停止，规则同逐位路径（调用方已做完整校验）
+    const uint32_t cap = n / 9 + 2;
+    BigInt* r = bi_alloc(vm, cap, false);
+    r->len = 0;
+    auto put = [&](uint64_t v) {  // 追加一肢（进位 < mult ≤ 10^9，恒一肢放得下）
+      if (r->len < cap) {
+        r->limbs[r->len++] = (uint32_t)v;
+        return;
+      }
+      BigInt* nr = bi_alloc(vm, r->len + 1, false);  // 容量外——理论上不可达，防御性扩容
+      memcpy(nr->limbs, r->limbs, r->len * sizeof(uint32_t));
+      nr->limbs[r->len] = (uint32_t)v;
+      r = nr;
+    };
+    uint64_t chunk = 0;
+    uint32_t cd = 0;
+    auto flush9 = [&]() {
+      uint64_t carry = bi_muladd_limbs(r->limbs, r->len, 1000000000ull, chunk);
+      if (carry) put(carry);
+      chunk = 0;
+      cd = 0;
+    };
+    for (uint32_t i = 0; i < n; i++) {
+      char c = digits[i];
+      int d = pyl_hexval(c);
+      if (d < 0) {
+        if (c == '_') continue;
+        break;
+      }
+      if (d >= 10) break;
+      chunk = chunk * 10 + (uint64_t)d;
+      if (++cd == 9) flush9();
+    }
+    if (cd) {  // 末尾不足 9 位的一组
+      uint64_t mult = 1;
+      for (uint32_t k = 0; k < cd; k++) mult *= 10;
+      uint64_t carry = bi_muladd_limbs(r->limbs, r->len, mult, chunk);
+      if (carry) put(carry);
+    }
+    bi_trim(r);
+    return r;
+  }
+  // 其它进制：逐位 r = r*base + d（乘加均在肢上原位；扩肢重分配）
   BigInt* r = bi_alloc(vm, 2, false);
   r->len = 0;
   for (uint32_t i = 0; i < n; i++) {
@@ -440,12 +500,7 @@ BigInt* bi_from_base(VM& vm, int base, const char* digits, uint32_t n) {
       break;
     }
     if (d >= base) break;
-    uint64_t carry = d;
-    for (uint32_t j = 0; j < r->len; j++) {
-      uint64_t cur = (uint64_t)r->limbs[j] * base + carry;
-      r->limbs[j] = (uint32_t)(cur % BI_BASE);
-      carry = cur / BI_BASE;
-    }
+    uint64_t carry = bi_muladd_limbs(r->limbs, r->len, (uint64_t)base, (uint64_t)d);
     if (carry) {
       BigInt* nr = bi_alloc(vm, r->len + 1, false);
       memcpy(nr->limbs, r->limbs, r->len * sizeof(uint32_t));
