@@ -94,6 +94,12 @@ class ForwardRef:
         return self.__arg__
 
     @property
+    def __resolved_str__(self):
+        # STRING 格式的已解析串（M-2；3.15 C 实现同形——typing.evaluate_forward_ref 读它）。
+        # 本实现的 ForwardRef 恒由源码串构造：解析串就是 arg 本身
+        return self.__arg__
+
+    @property
     def __forward_code__(self):
         # CPython 同名：eagerly 编译前向引用的代码（类型 code；本解释器 compile 返回函数——仅作兼容
         # 访问，evaluate 仍走 eval）。typing._make_forward_ref 建 ForwardRef 时访问它来"提前编译"。

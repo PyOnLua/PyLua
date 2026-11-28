@@ -894,7 +894,21 @@ Str* str_format_impl(VM& vm, Str* s, uint32_t args_base, int nargs, Dict* kw) {
       KeepRelease kr(vm);
       uint32_t j = i + 1;
       std::string key, spec;
-      while (j < s->len && s->data[j] != '}' && s->data[j] != ':') { key.push_back(s->data[j]); j++; }
+      char conv = 0;  // 转换符（M-2：CPython 的 !r/!s/!a，位于说明串之前——typing 弃用模板用 {name!r}）
+      while (j < s->len && s->data[j] != '}' && s->data[j] != ':' && s->data[j] != '!') {
+        key.push_back(s->data[j]);
+        j++;
+      }
+      if (j < s->len && s->data[j] == '!') {
+        if (j + 1 >= s->len || s->data[j + 1] == '}' || s->data[j + 1] == ':')
+          pyl_error(vm, EXC_VALUE, "unmatched '{' in format spec");
+        if (s->data[j + 1] != 'r' && s->data[j + 1] != 's' && s->data[j + 1] != 'a')
+          pyl_error(vm, EXC_VALUE, "Unknown conversion specifier %c", s->data[j + 1]);
+        conv = (char)s->data[j + 1];
+        j += 2;
+        if (j >= s->len || (s->data[j] != '}' && s->data[j] != ':'))
+          pyl_error(vm, EXC_VALUE, "expected ':' after conversion specifier");
+      }
       if (j < s->len && s->data[j] == ':') {
         j++;
         while (j < s->len && s->data[j] != '}') { spec.push_back(s->data[j]); j++; }
@@ -919,6 +933,19 @@ Str* str_format_impl(VM& vm, Str* s, uint32_t args_base, int nargs, Dict* kw) {
             pyl_error(vm, EXC_KEY, "'%s'", key.c_str());
         }
       }
+        // 转换符先于说明串应用（CPython：format(repr(v), spec)——!r 后接对齐说明串作用于
+        // repr 串）。!s/!a 经 builtins 的 str/ascii 调用（可跑用户 __str__——本轮 KeepRelease 内）
+        if (conv) {
+          if (conv == 'r') {
+            v = v_ptrv(pyl_repr(vm, v));
+          } else {
+            Value cfn;
+            if (!dict_get_str(vm, vm.builtins, pyl_str_c(vm, conv == 's' ? "str" : "ascii"), &cfn))
+              pyl_error(vm, EXC_NAME, "name '%s' is not defined", conv == 's' ? "str" : "ascii");
+            Value cargs[1] = {v};
+            v = pyl_call(vm, cfn, cargs, 1);
+          }
+        }
         // 说明串与格式化产物都要跨 format_value（可经 __format__ 钩子跑用户代码——GC
         // 点）保活；说明串在用完之前仅 C 局部持有（驻留表非 GC 根）
         Rooted<Str*> spec_s(vm, pyl_str_new(vm, spec.data(), (uint32_t)spec.size(), false));
