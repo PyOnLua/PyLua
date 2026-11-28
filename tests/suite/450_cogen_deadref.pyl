@@ -1,0 +1,45 @@
+# 450_cogen_deadref — 死亡生成器不再钉住返回值可达图(2026-11-28 协程回收轮·提交1)。
+# 生成器耗尽后即使仍被引用(死而被引用),返回值只活在消费方:except 块丢弃
+# StopIteration 后,返回对象只剩弱引用,gc.collect() 照常收走——CPython 同构
+# (耗尽生成器 frame 已清空,不持有返回值)。同时校验死而被引用的生成器本体
+# 仍存活(被引用即活,提交2 的回收语义不得误收)。
+import gc
+import weakref
+
+stress = hasattr(gc, 'stress_on')
+if stress:
+    gc.stress_on()
+
+
+class Obj:
+    pass
+
+
+def gen(box):
+    yield 1
+    b = Obj()
+    box.append(weakref.ref(b))
+    return b
+
+
+def run():
+    box = []
+    g = gen(box)
+    next(g)
+    try:
+        next(g)
+    except StopIteration:
+        pass
+    return box, g  # g 保留引用:死而被引用的场景本体
+
+
+box, g = run()
+gc.collect()
+print(box[0]() is None)
+
+rg = weakref.ref(g)
+gc.collect()
+print(rg() is g)  # 死而被引用:本体必须存活
+
+if stress:
+    gc.stress_off()
