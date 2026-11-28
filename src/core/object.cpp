@@ -135,6 +135,35 @@ void list_push(VM& vm, List* l, Value v) {
   l->items[l->size++] = v;
   gc_barrier(vm, (GCObject*)l, v);
 }
+// 一次性预留容量（2026-11-28 批次5A-A10②）：容量不足时按 need 一次分配到位（不翻倍）——
+// 调用方已知元素数的批量填充（列表字面量、list*n、list+=list/tuple）免逐个扩容搬迁
+//（list_push 的 8→16→32… 各是一次 realloc+memcpy）。仅分配、不是 GC 点；失败抛 MemoryError、
+// 旧块完好（pyl_realloc_checked）
+void list_reserve(VM& vm, List* l, uint32_t need) {
+  if (need <= l->cap) return;
+  l->items = (Value*)pyl_realloc_checked(vm, l->items, (size_t)l->cap * sizeof(Value),
+                                         (size_t)need * sizeof(Value));
+  l->cap = need;
+}
+// 原位批量追加（l += list/tuple、extend(list/tuple)、[*y]）：预留后 memcpy，逐元素过写屏障
+// ——l 可能是老年代（记忆集）或增量标记中的黑对象，屏障不可省（持 OLD/BLACK 的首元素登记后，
+// 余下元素在屏障入口的 GC_REM_T1 判定处即返回）。src 须是 T_LIST 或 T_TUPLE（调用方判定；
+// 其它可迭代对象走逐元素路径）。源数据指针在 list_reserve **之后**取：l += l 自吸收时 realloc
+// 会搬移 items；此时源区与目的区在同一块内首尾相接、不重叠，memcpy 合法
+void list_extend_bulk(VM& vm, List* l, Value src) {
+  GCObject* so = v_ptr(src);
+  auto src_of = [&]() -> const Value* {
+    return so->tt == T_LIST ? ((List*)so)->items : ((Tuple*)so)->items;
+  };
+  uint32_t n = so->tt == T_LIST ? ((List*)so)->size : ((Tuple*)so)->len;
+  if (!n) return;
+  list_reserve(vm, l, l->size + n);
+  const Value* sp = src_of();
+  Value* dst = l->items + l->size;
+  memcpy(dst, sp, (size_t)n * sizeof(Value));
+  for (uint32_t i = 0; i < n; i++) gc_barrier(vm, (GCObject*)l, dst[i]);
+  l->size += n;
+}
 Tuple* pyl_new_tuple(VM& vm, const Value* items, uint32_t n) {
   Tuple* t = (Tuple*)gc_alloc(vm, T_TUPLE, sizeof(Tuple) + n * sizeof(Value));
   t->len = n; t->hash_ok = 0; t->hash = 0;

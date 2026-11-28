@@ -2198,6 +2198,12 @@ static Value n_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_LIST))
     pyl_error(vm, EXC_TYPE, "__extend expects list");
   List* l = (List*)v_ptr(ARG(0));
+  // 源是 list/tuple（精确类型，无用户代码）：一次预留 + memcpy（list_extend_bulk 带写屏障；
+  // 2026-11-28 批次5A-A10②）。其余可迭代对象走下方逐元素路径
+  if (v_is_ptr(ARG(1)) && (v_ptr(ARG(1))->tt == T_LIST || v_ptr(ARG(1))->tt == T_TUPLE)) {
+    list_extend_bulk(vm, l, ARG(1));
+    return VAL_NONE;
+  }
   // it/out 仅 C 局部持有，跨 pyl_iternext 重入（__next__ 内的 gc_check）——IterGuard
   // 双根（next 刷新元素槽）。n_sum/n_any/n_all 同型
   IterGuard ig(vm, ARG(1));

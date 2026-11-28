@@ -923,6 +923,8 @@ Value  dec_round_builtin(VM& vm, Value d, int64_t nd, bool has_nd);  // round(d[
 List*   pyl_new_list(VM& vm);
 List*   pyl_new_list_tmp(VM& vm);
 void    list_push(VM& vm, List* l, Value v);
+void    list_reserve(VM& vm, List* l, uint32_t need);    // 一次性预留容量（已知元素数的批量填充）
+void    list_extend_bulk(VM& vm, List* l, Value src);   // 原位批量追加（src=T_LIST|T_TUPLE，带写屏障）
 Tuple*  pyl_new_tuple(VM& vm, const Value* items, uint32_t n);
 Dict*   pyl_new_dict(VM& vm);
 Dict*   pyl_new_dict_tmp(VM& vm);
