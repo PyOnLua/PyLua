@@ -1,0 +1,45 @@
+# bench_array — 类型化数组 vs list 存储收益（2026-11-28 批次3b）
+# 百万元素 append+求和：array('q') 原生 8B/元素（无 GC 装箱）对照 list 8B Value。
+import time
+from array import array
+
+def arr_fill(n):
+    a = array('q')
+    for i in range(n):
+        a.append(i)
+    return a
+
+def list_fill(n):
+    l = []
+    for i in range(n):
+        l.append(i)
+    return l
+
+def arr_sum(a):
+    s = 0
+    for x in a:
+        s += x
+    return s
+
+def list_sum(l):
+    s = 0
+    for x in l:
+        s += x
+    return s
+
+arr_fill(100000); list_fill(100000)
+a = arr_fill(1000000)
+l = list_fill(1000000)
+chk = arr_sum(a)
+ba = bl = sa = sl = 1e9
+for _ in range(3):
+    t0 = time.time(); arr_fill(1000000); dt = time.time() - t0
+    if dt < ba: ba = dt
+    t0 = time.time(); list_fill(1000000); dt = time.time() - t0
+    if dt < bl: bl = dt
+    t0 = time.time(); s1 = arr_sum(a); dt = time.time() - t0
+    if dt < sa: sa = dt
+    t0 = time.time(); s2 = list_sum(l); dt = time.time() - t0
+    if dt < sl: sl = dt
+assert(s1 == chk and s2 == chk)
+print('afill %.4f  lfill %.4f  asum %.4f  lsum %.4f  %d' % (ba, bl, sa, sl, chk))

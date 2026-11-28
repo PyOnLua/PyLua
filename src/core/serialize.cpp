@@ -145,6 +145,13 @@ struct SerEnc {
         put_hex(b->data, b->size);
         break;
       }
+      case T_ARRAY: {  // 2026-11-28 批次3b：'y' + 型码字符 + hex 数据面
+        Array* a = (Array*)o;
+        sb.putc1(vm, 'y');
+        sb.putc1(vm, arr_typecode_char(a));
+        put_hex(a->data, (uint32_t)((size_t)a->size * arr_itemsize(a)));
+        break;
+      }
       case T_RANGE: {  // Ri<a>ei<b>ei<c>ee（不可变，无 memo）
         Range* r = (Range*)o;
         sb.putc1(vm, 'R');
@@ -369,6 +376,23 @@ struct SerDec {
         Value hb = v_ptrv(dec_hex(ln));
         ByteArray* b = pyl_new_bytearray(vm, v_bl_data(hb), ln);  // 紧邻的一次分配：无 GC 点
         r = v_ptrv(b);
+        break;
+      }
+      case 'y': {  // 2026-11-28 批次3b：array（型码 + hex 数据面）
+        i++;
+        char tc = s[i++];
+        auto [ln, at] = len_colon();
+        (void)at;
+        Value hb = v_ptrv(dec_hex(ln));
+        Array* a = pyl_new_array(vm, tc);
+        uint8_t isz = arr_itemsize(a);
+        if (ln % isz != 0) fail("bad array bytes");
+        if (ln) {
+          a->data = (uint8_t*)pyl_realloc_checked(vm, nullptr, 0, ln);  // 紧邻一次分配：无 GC 点
+          a->cap = a->size = ln / isz;
+          memcpy(a->data, v_bl_data(hb), ln);
+        }
+        r = v_ptrv(a);
         break;
       }
       case 'R': {

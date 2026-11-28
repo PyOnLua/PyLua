@@ -509,6 +509,12 @@ bool pyl_buffer_view(VM& vm, Value v, const uint8_t** data, uint32_t* len) {
     *len = m->len * m->itemsize;
     return true;
   }
+  if (tt == T_ARRAY) {  // 2026-11-28 批次3b：tobytes/frombytes 消费端同收（零拷贝读）
+    Array* a = (Array*)v_ptr(v);
+    *data = a->data;
+    *len = (uint32_t)((size_t)a->size * arr_itemsize(a));
+    return true;
+  }
   return false;
 }
 
@@ -1320,6 +1326,8 @@ uint64_t pyl_hash(VM& vm, Value v) {
       return dec_hash(vm, (Decimal*)o);
     case T_BYTEARRAY:
       pyl_error(vm, EXC_TYPE, "unhashable type: 'bytearray'");  // 可变容器（同 list/set）
+    case T_ARRAY:
+      pyl_error(vm, EXC_TYPE, "unhashable type: 'array'");  // 可变容器（2026-11-28 批次3b）
     case T_MEMVIEW: {  // memoryview（本次轮）：CPython memory_hash 同款——哈希缓存先于一切
                        // 检查（release 后仍可取已算哈希）；可写/非字节格式拒绝
       MemView* m = (MemView*)o;
@@ -1544,6 +1552,11 @@ bool pyl_eq(VM& vm, Value a, Value b) {
     case T_RANGE: {  // v0.11 修：CPython 按三元组相等（曾落 default 恒 False）
       Range* x = (Range*)oa, * y = (Range*)ob;
       return x->start == y->start && x->stop == y->stop && x->step == y->step;
+    }
+    case T_ARRAY: {  // 2026-11-28 批次3b：== 按元素值（跨型码——CPython array('i',[1])==array('q',[1]) 为 True）
+      if (ob->tt != T_ARRAY) return false;  // array == 非 array 恒 False（CPython 同）
+      PinGuard pa(vm, a), pb(vm, b);  // 元素装箱 arr_get_elem 可递归入 __eq__/GC
+      return arr_eq(vm, (Array*)oa, (Array*)ob);
     }
     case T_LIST: {
       List* la = (List*)oa, * lb = (List*)ob;
@@ -1869,6 +1882,7 @@ static PrimKind prim_kind(VM& vm, Value v) {
     case T_DICT: return PK_DICT;
     case T_TUPLE: return PK_TUPLE;
     case T_RANGE: return PK_RANGE;
+    case T_ARRAY: return PK_ARRAY;  // 2026-11-28 批次3b
     case T_INT64: return PK_INT;
     case T_BIGINT: return PK_INT;  // 语义上是 int（type()/isinstance 报 int）
     case T_FUNCTION: return PK_FUNCTION;
@@ -1942,6 +1956,7 @@ const char* pyl_type_name(VM& vm, Value v) {
     case T_DICT: return "dict";
     case T_TUPLE: return "tuple";
     case T_RANGE: return "range";
+    case T_ARRAY: return "array";  // 2026-11-28 批次3b
     case T_INT64: return "int";
     case T_BIGINT: return "int";
     case T_DECIMAL: return "Decimal";  // v0.15（type(d).__name__ 同名——prim 类型对象名）
@@ -2063,6 +2078,18 @@ int pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw) {
       return 3;  // __getattr__ / AttributeError 慢路径
     }
     if (o->tt == T_TYPE || o->tt == T_MODULE) return 3;
+    if (o->tt == T_ARRAY) {  // 2026-11-28 批次3b：数据属性（GETFIELD IC 走 kind2；方法落下方方法表）
+      Array* a = (Array*)o;
+      if (str_eq(name, pyl_str_c(vm, "typecode"))) {
+        char c = arr_typecode_char(a);
+        *raw = v_ptrv(pyl_str_new(vm, &c, 1, true));
+        return 2;
+      }
+      if (str_eq(name, pyl_str_c(vm, "itemsize"))) {
+        *raw = pyl_int(vm, arr_itemsize(a));
+        return 2;
+      }
+    }
     PrimKind k = prim_kind(vm, obj);
     if (vm.method_tables[k]) {
       Value out;
@@ -2964,6 +2991,14 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       if (str_eq(name, pyl_str_c(vm, "step"))) return pyl_int(vm, r->step);
       pyl_error(vm, EXC_ATTRIBUTE, "'range' object has no attribute '%s'", name->data);
     }
+    if (o->tt == T_ARRAY) {  // 2026-11-28 批次3b：数据属性（CPython 同为属性非方法；未命中落方法表）
+      Array* a = (Array*)o;
+      if (str_eq(name, pyl_str_c(vm, "typecode"))) {
+        char c = arr_typecode_char(a);
+        return v_ptrv(pyl_str_new(vm, &c, 1, true));
+      }
+      if (str_eq(name, pyl_str_c(vm, "itemsize"))) return pyl_int(vm, arr_itemsize(a));
+    }
     if (o->tt == T_TYPE) {
       // 元类覆盖了 __getattribute__：以它为准（CPython：C.x 调 type(C).__getattribute__(C, x)）
       Type* t = (Type*)o;
@@ -3720,6 +3755,21 @@ Value pyl_getitem(VM& vm, Value obj, Value key) {
         }
         pyl_error(vm, EXC_TYPE, "range indices must be integers, not %s", pyl_type_name(vm, key));
       }
+      case T_ARRAY: {  // 2026-11-28 批次3b：int 下标元素装箱 / slice 同型码新数组
+        Array* a = (Array*)o;
+        if (v_as_int64(vm, key, &idx)) {
+          if (idx < 0) idx += a->size;
+          if (idx < 0 || idx >= (int64_t)a->size)
+            pyl_error(vm, EXC_INDEX, "array index out of range");
+          return arr_get_elem(vm, a, (uint32_t)idx);
+        }
+        if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE) {
+          int64_t lo, hi, st;
+          slice_bounds(vm, (int64_t)a->size, (Slice*)v_ptr(key), &lo, &hi, &st);
+          return v_ptrv(arr_slice(vm, a, lo, hi, st));
+        }
+        pyl_error(vm, EXC_TYPE, "array indices must be integers, not %s", pyl_type_name(vm, key));
+      }
       case T_BYTES: case T_BYTEARRAY: {  // 字节级索引：int → 0..255；slice → 同型
         if (v_as_int64(vm, key, &idx)) {
           uint32_t n = v_bl_len(obj);
@@ -3856,6 +3906,94 @@ Value pyl_getitem(VM& vm, Value obj, Value key) {
   pyl_error(vm, EXC_TYPE, "'%s' object is not subscriptable", pyl_type_name(vm, obj));
 }
 
+// array 切片赋值（2026-11-28 批次3b）：step==1 可变长（同型码 array 直拷贝快路径，
+// 其余可迭代先物化再逐元素转换——__index__/float 转换可重入，物化后无重入窗）；
+// step≠1 须等长（CPython：attempt to assign array of size X to extended slice of size Y）
+static void arr_assign_slice_impl(VM& vm, Array* a, Slice* sl, Value val) {
+  int64_t lo, hi, st;
+  slice_bounds(vm, (int64_t)a->size, sl, &lo, &hi, &st);
+  uint8_t isz = arr_itemsize(a);
+  if (st == 1) {
+    if (v_is_ptr(val) && v_ptr(val)->tt == T_ARRAY && ((Array*)v_ptr(val))->tc == a->tc) {
+      Array* src = (Array*)v_ptr(val);
+      int64_t n_old = hi - lo;
+      if (a->exports)  // 变长前置门禁（等长替换可过——统一走 resize 判定）
+        if ((int64_t)src->size != n_old)
+          pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
+      arr_reserve(vm, a, (uint32_t)((int64_t)a->size - n_old + (int64_t)src->size));
+      memmove(a->data + (size_t)(lo + (int64_t)src->size) * isz, a->data + (size_t)hi * isz,
+              (size_t)((int64_t)a->size - hi) * isz);
+      memcpy(a->data + (size_t)lo * isz, src->data, (size_t)src->size * isz);
+      a->size = (uint32_t)((int64_t)a->size - n_old + (int64_t)src->size);
+      return;
+    }
+    Rooted<List*> src(vm, pyl_new_list(vm));
+    IterGuard ig(vm, val);
+    Value out;
+    while (true) {
+      KeepRelease kr(vm);
+      if (!ig.next(&out)) break;
+      list_push(vm, src, out);
+    }
+    int64_t n_old = hi - lo;
+    arr_reserve(vm, a, (uint32_t)((int64_t)a->size - n_old + (int64_t)src->size));
+    memmove(a->data + (size_t)(lo + (int64_t)src->size) * isz, a->data + (size_t)hi * isz,
+            (size_t)((int64_t)a->size - hi) * isz);
+    a->size = (uint32_t)((int64_t)a->size - n_old + (int64_t)src->size);
+    for (uint32_t i = 0; i < src->size; i++)
+      arr_set_elem(vm, a, (uint32_t)lo + i, src->items[i]);
+    return;
+  }
+  // 步长切片：等长替换
+  int64_t n = 0;
+  for (int64_t i = lo; st > 0 ? i < hi : i > hi; i += st) n++;
+  Rooted<List*> src(vm, pyl_new_list(vm));
+  if (v_is_ptr(val) && v_ptr(val)->tt == T_ARRAY) {
+    Array* s2 = (Array*)v_ptr(val);
+    for (uint32_t i = 0; i < s2->size; i++) list_push(vm, src, arr_get_elem(vm, s2, i));
+  } else {
+    IterGuard ig(vm, val);
+    Value out;
+    while (true) {
+      KeepRelease kr(vm);
+      if (!ig.next(&out)) break;
+      list_push(vm, src, out);
+    }
+  }
+  if ((int64_t)src->size != n)
+    pyl_error(vm, EXC_VALUE, "attempt to assign array of size %d to extended slice of size %d",
+              (int)src->size, (int)n);
+  uint32_t j = 0;
+  for (int64_t i = lo; st > 0 ? i < hi : i > hi; i += st)
+    arr_set_elem(vm, a, (uint32_t)i, src->items[j++]);
+}
+
+// array 切片删除（2026-11-28 批次3b）：保非选中段前移压缩
+static void arr_del_slice_impl(VM& vm, Array* a, Slice* sl) {
+  int64_t lo, hi, st;
+  slice_bounds(vm, (int64_t)a->size, sl, &lo, &hi, &st);
+  if (a->exports)
+    pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
+  uint8_t isz = arr_itemsize(a);
+  if (st == 1) {
+    memmove(a->data + (size_t)lo * isz, a->data + (size_t)hi * isz,
+            (size_t)((int64_t)a->size - hi) * isz);
+    a->size = (uint32_t)((int64_t)a->size - (hi - lo));
+    return;
+  }
+  uint32_t w = 0;
+  for (int64_t i = 0; i < (int64_t)a->size; i++) {
+    bool sel = (st > 0) ? (i >= lo && i < hi && (i - lo) % st == 0)
+                        : (i > hi && i <= lo && (lo - i) % (-st) == 0);
+    if (!sel) {
+      if (w != (uint32_t)i)
+        memcpy(a->data + (size_t)w * isz, a->data + (size_t)i * isz, isz);
+      w++;
+    }
+  }
+  a->size = w;
+}
+
 void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
   if (v_is_mappingproxy(obj))
     pyl_error(vm, EXC_TYPE, "%s", MAPPINGPROXY_RO_MSG);  // 只读视图：不解包（解包即变成可写）
@@ -3877,6 +4015,21 @@ void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
         return;
       }
       pyl_error(vm, EXC_TYPE, "list indices must be integers, not %s", pyl_type_name(vm, key));
+    }
+    if (o->tt == T_ARRAY) {  // 2026-11-28 批次3b
+      Array* a = (Array*)o;
+      if (v_as_int64(vm, key, &idx)) {
+        if (idx < 0) idx += a->size;
+        if (idx < 0 || idx >= (int64_t)a->size)
+          pyl_error(vm, EXC_INDEX, "array assignment index out of range");
+        arr_set_elem(vm, a, (uint32_t)idx, v);
+        return;
+      }
+      if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE) {
+        arr_assign_slice_impl(vm, a, (Slice*)v_ptr(key), v);
+        return;
+      }
+      pyl_error(vm, EXC_TYPE, "array indices must be integers, not %s", pyl_type_name(vm, key));
     }
     if (o->tt == T_DICT) {
       dict_set(vm, (Dict*)o, key, v);
@@ -4065,6 +4218,27 @@ void pyl_delitem(VM& vm, Value obj, Value key) {
       pyl_error(vm, EXC_TYPE, "bytearray indices must be integers, not %s",
                 pyl_type_name(vm, key));
     }
+    if (o->tt == T_ARRAY) {  // 2026-11-28 批次3b：int 下标 / 切片删除
+      Array* a = (Array*)o;
+      int64_t idx;
+      if (v_as_int64(vm, key, &idx)) {
+        if (idx < 0) idx += a->size;
+        if (idx < 0 || idx >= (int64_t)a->size)
+          pyl_error(vm, EXC_INDEX, "array index out of range");
+        if (a->exports)
+          pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
+        uint8_t isz = arr_itemsize(a);
+        memmove(a->data + (size_t)idx * isz, a->data + (size_t)(idx + 1) * isz,
+                (size_t)((int64_t)a->size - idx - 1) * isz);
+        a->size--;
+        return;
+      }
+      if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE) {
+        arr_del_slice_impl(vm, a, (Slice*)v_ptr(key));
+        return;
+      }
+      pyl_error(vm, EXC_TYPE, "array indices must be integers, not %s", pyl_type_name(vm, key));
+    }
     if (o->tt == T_MEMVIEW)  // 视图不可删元素（CPython memory_ass_sub 同款文案）
       pyl_error(vm, EXC_TYPE, "cannot delete memory");
     if (o->tt == T_DICT) {
@@ -4098,6 +4272,7 @@ bool pyl_truthy(VM& vm, Value v) {
     case T_BYTES: return ((Bytes*)o)->len != 0;
     case T_U32STR: return ((U32Str*)o)->len != 0;  // 2026-11-24 u32str 轮
     case T_BYTEARRAY: return ((ByteArray*)o)->size != 0;
+    case T_ARRAY: return ((Array*)o)->size != 0;  // 2026-11-28 批次3b：bool = len>0（CPython 同）
     case T_MEMVIEW: {  // bool = len>0（0 维抛"no length"——CPython 无 nb_bool 走 mp_length 同型）
       MemView* m = (MemView*)o;
       mv_check_live(vm, m);
@@ -4133,6 +4308,7 @@ uint64_t pyl_len(VM& vm, Value v) {
       case T_U32STR: return ((U32Str*)o)->len;  // 码点数直读 O(1)——u32str 的核心收益（2026-11-24）
       case T_BYTES: return ((Bytes*)o)->len;      // 字节数（str 为码点数——语义域分离）
       case T_BYTEARRAY: return ((ByteArray*)o)->size;
+      case T_ARRAY: return ((Array*)o)->size;  // 元素计（2026-11-28 批次3b）
       case T_LIST: return ((List*)o)->size;
       case T_DICT: return ((Dict*)o)->elive;
       case T_TUPLE: return ((Tuple*)o)->len;
@@ -4299,6 +4475,14 @@ bool pyl_contains(VM& vm, Value item, Value container) {
         if (i > r->start || i <= r->stop) return false;
         return ((__int128)r->start - (__int128)i) % (-(__int128)r->step) == 0;
       }
+      case T_ARRAY: {  // 2026-11-28 批次3b：按元素值
+        Array* a = (Array*)o;
+        for (uint32_t i = 0; i < a->size; i++) {
+          KeepRelease kr(vm);  // R19：元素装箱/pyl_eq 可重入分配（水位在本轮取值之前）
+          if (arr_elem_eq(vm, a, i, item)) return true;
+        }
+        return false;
+      }
       case T_TYPE: {  // 类对象成员测试（2026-11-28 enum 轮）：元类 __contains__ 协议——
         // CPython (cls, member) 同型；NotImplemented/无钩子回落迭代（经元类 __iter__）
         Type* t = (Type*)o;
@@ -4355,6 +4539,12 @@ Value pyl_getiter(VM& vm, Value v) {
         Iter* it = (Iter*)gc_alloc(vm, T_ITER, sizeof(Iter));  // u32str：pos=码点下标（2026-11-24）
         it->src = v; it->pos = 0;
         it->gen = (o->tt == T_DICT) ? ((Dict*)o)->gen : 0;
+        return v_ptrv(it);
+      }
+      case T_ARRAY: {  // 2026-11-28 批次3b：逐元素装箱
+        Iter* it = (Iter*)gc_alloc(vm, T_ITER, sizeof(Iter));
+        it->src = v; it->pos = 0;
+        it->gen = 0;
         return v_ptrv(it);
       }
       case T_SET: {  // 直接迭代内部键表：与 dict 迭代失效语义一致（增删即失效）
@@ -4521,6 +4711,13 @@ static bool iter_builtin_next(VM& vm, Iter* it, Value* out) {
       uint64_t cnt = range_count(r);
       if ((uint64_t)it->pos >= cnt) return false;
       *out = pyl_int(vm, r->start + it->pos * r->step);
+      it->pos += 1;
+      return true;
+    }
+    case T_ARRAY: {  // 2026-11-28 批次3b：逐元素装箱
+      Array* a = (Array*)o;
+      if (it->pos >= (int64_t)a->size) return false;
+      *out = arr_get_elem(vm, a, (uint32_t)it->pos);
       it->pos += 1;
       return true;
     }

@@ -1,0 +1,134 @@
+# 批次3b array 模块 CPython 对拍（同脚本双跑）
+from array import array
+
+fails = 0
+def chk(name, got, want):
+    global fails
+    if got != want:
+        fails += 1
+        print("FAIL " + name + " got=" + repr(got) + " want=" + repr(want))
+
+# 构造/型码/长度
+a = array('i', [1, 2, 3])
+chk("repr", repr(a), "array('i', [1, 2, 3])")
+chk("len", len(a), 3)
+chk("tc", a.typecode, 'i')
+chk("isz", a.itemsize, 4)
+chk("empty", repr(array('d')), "array('d')")
+b = array('h', range(4))
+chk("range_init", b.tolist(), [0, 1, 2, 3])
+chk("bytes_init", array('h', b'\x01\x00\x02\x00').tolist(), [1, 2])
+chk("gen_init", array('i', (x * 2 for x in range(3))).tolist(), [0, 2, 4])
+
+# 下标/切片
+chk("get0", a[0], 1)
+chk("getneg", a[-1], 3)
+chk("slice", a[1:], array('i', [2, 3]))
+chk("slice2", a[::2].tolist(), [1, 3])
+chk("slice_neg", a[::-1].tolist(), [3, 2, 1])
+a2 = array('i', [1, 2, 3])
+a2[1] = 99
+chk("set", a2.tolist(), [1, 99, 3])
+a3 = array('i', [1, 2, 3, 4])
+a3[1:3] = array('i', [9, 9, 9])
+chk("setsl_extend", a3.tolist(), [1, 9, 9, 9, 4])
+a4 = array('i', [1, 2, 3, 4])
+a4[::2] = array('i', [7, 8])
+chk("setsl_step", a4.tolist(), [7, 2, 8, 4])
+a5 = array('i', [1, 2, 3, 4])
+del a5[1:3]
+chk("delsl", a5.tolist(), [1, 4])
+a6 = array('i', [1, 2, 3])
+del a6[0]
+chk("del0", a6.tolist(), [2, 3])
+
+# 等值（跨型码按值）
+chk("eq_same", array('i', [1, 2]) == array('i', [1, 2]), True)
+chk("eq_cross", array('i', [1, 2]) == array('q', [1, 2]), True)
+chk("eq_bb", array('b', [1, 2]) == array('B', [1, 2]), True)
+chk("eq_list", array('i', [1, 2]) == [1, 2], False)
+chk("eq_len", array('i', [1]) == array('i', [1, 2]), False)
+chk("eq_f", array('f', [1.5]) == array('d', [1.5]), True)
+
+# 拼接/重复/包含
+chk("add", (array('i', [1]) + array('i', [2])).tolist(), [1, 2])
+chk("mul", (array('i', [1, 2]) * 2).tolist(), [1, 2, 1, 2])
+chk("mul0", (array('i', [1]) * 0).tolist(), [])
+chk("in", 1 in array('i', [1, 2]), True)
+chk("notin", 3 in array('i', [1, 2]), False)
+chk("bool", (bool(array('i')), bool(array('i', [1]))), (False, True))
+
+# 方法族
+m = array('i', [5, 6, 7])
+chk("count", m.count(6), 1)
+chk("index", m.index(7), 2)
+m.insert(1, 9)
+chk("insert", m.tolist(), [5, 9, 6, 7])
+chk("pop", m.pop(), 7)
+chk("pop0", m.pop(0), 5)
+m.remove(9)
+chk("remove", m.tolist(), [6])
+m.extend(array('i', [8, 9]))
+chk("extend", m.tolist(), [6, 8, 9])
+m.extend([10])
+chk("extend_list", m.tolist(), [6, 8, 9, 10])
+m.reverse()
+chk("reverse", m.tolist(), [10, 9, 8, 6])
+tb = array('b', [65, 66])
+chk("tobytes", tb.tobytes(), b'AB')
+fb = array('h')
+fb.frombytes(b'\x01\x00\x02\x00')
+chk("frombytes", fb.tolist(), [1, 2])
+fl = array('i')
+fl.fromlist([3, 4])
+chk("fromlist", fl.tolist(), [3, 4])
+chk("tolist", array('f', [1, 2]).tolist(), [1.0, 2.0])
+bi = array('i', [5, 6]).buffer_info()
+chk("bi_len", bi[1], 2)
+chk("bi_addr", bi[0] > 0, True)
+chk("bi_istuple", isinstance(bi, tuple), True)
+
+# 数值域/浮点
+chk("d_repr", repr(array('d', [0.5])), "array('d', [0.5])")
+chk("f_round", array('f', [1.1]).tolist(), [1.100000023841858])
+chk("q_big", array('q', [2 ** 62]).tolist(), [4611686018427387904])
+chk("Q_huge", array('Q', [2 ** 63]).tolist(), [9223372036854775808])
+af = array('f', [1.5])
+af.append(2)
+chk("f_app_int", af.tolist(), [1.5, 2.0])
+ai = array('i', [1])
+ai.append(True)
+chk("i_app_bool", ai.tolist(), [1, 1])
+
+# 迭代
+chk("iter", [x for x in array('i', [7, 8])], [7, 8])
+chk("iter_twice", (list(array('i', [1])) + list(array('i', [2]))), [1, 2])
+chk("zip", [t for t in zip(array('i', [1, 2]), "ab")], [(1, "a"), (2, "b")])
+
+# 异常族（类型断言）
+def et(f):
+    try:
+        f()
+    except Exception as e:
+        return type(e).__name__
+    return "no-raise"
+chk("e_oob", et(lambda: array('i', [1])[5]), "IndexError")
+chk("e_badtc", et(lambda: array('x')), "ValueError")
+chk("e_flt2int", et(lambda: array('i').append(1.5)), "TypeError")
+chk("e_negB", et(lambda: array('B').append(-1)), "OverflowError")
+chk("e_ovfb", et(lambda: array('b').append(300)), "OverflowError")
+chk("e_ovfb2", et(lambda: array('b').append(-300)), "OverflowError")
+chk("e_negQ", et(lambda: array('Q').append(-1)), "OverflowError")
+chk("e_add_tc", et(lambda: array('i', [1]) + array('l', [1])), "TypeError")
+chk("e_add_int", et(lambda: array('i', [1]) + 1), "TypeError")
+chk("e_pop", et(lambda: array('i').pop()), "IndexError")
+chk("e_pop_i", et(lambda: array('i', [1]).pop(5)), "IndexError")
+chk("e_remove", et(lambda: array('i', [1, 2]).remove(3)), "ValueError")
+chk("e_fb_mult", et(lambda: array('i').frombytes(b'abc')), "ValueError")
+chk("e_hash", et(lambda: hash(array('i'))), "TypeError")
+def step_assign():
+    a = array('i', [1, 2, 3])
+    a[::2] = array('i', [7])
+chk("e_step_assign", et(step_assign), "ValueError")
+
+print("array_diff: " + str(fails) + " failures")
