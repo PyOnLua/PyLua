@@ -1,0 +1,51 @@
+# bench_sort — sort Timsort 化 A/B 专用（2026-11-28 批次4）
+# 三形态：近有序（20 次扰动）/ 整体逆序 / 随机——Timsort 收益主战场在前两者。
+import time
+
+def nearly_sorted(n):
+    a = list(range(n))
+    s = 555
+    for _ in range(20):
+        s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+        i = s % n
+        s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+        j = s % n
+        a[i], a[j] = a[j], a[i]
+    return a
+
+def reversed_input(n):
+    return list(range(n, 0, -1))
+
+def random_input(n, mod):
+    a = []
+    s = 987654321
+    for _ in range(n):
+        s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+        a.append(s % mod)
+    return a
+
+def bench(fn, src):
+    best = 1e9
+    chk = None
+    for _ in range(3):
+        work = list(src)
+        t0 = time.time()
+        fn(work)
+        dt = time.time() - t0
+        if dt < best:
+            best = dt
+            chk = sum(work) & 0xFFFFFFFF
+    return best, chk
+
+n = 200000
+s1 = nearly_sorted(n)
+s2 = reversed_input(n)
+s3 = random_input(n, n * 10)
+a1, c1 = bench(lambda l: l.sort(), s1)
+a2, c2 = bench(lambda l: l.sort(), s2)
+a3, c3 = bench(lambda l: l.sort(), s3)
+a4, c4 = bench(lambda l: l.sort(key=lambda x: -x), s3)
+assert(c1 == (sum(s1) & 0xFFFFFFFF))
+assert(c2 == (sum(s2) & 0xFFFFFFFF))
+assert(c3 == (sum(s3) & 0xFFFFFFFF) and c4 == c3)
+print('nearly %.4f  rever %.4f  random %.4f  keyrd %.4f  %d' % (a1, a2, a3, a4, c1))
