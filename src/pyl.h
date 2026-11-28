@@ -171,6 +171,9 @@ enum TypeTag : uint8_t {
               // 不可变 → 指针恒有效
   T_NATITER,  // 惰性原生迭代器（2026-11-28 迭代器语义轮，尾部追加）：map/filter/zip/
               // iter(callable, sentinel) 四型共用——kind 分派见 NatIter 结构注
+  T_ARRAY,  // 类型化数组 array.array（2026-11-28 批次3b，尾部追加）：typecode 决定的
+            // 连续原生存储（int8..uint64/float32/float64，非 Value 装箱）；布局同 ByteArray
+            //（指针+size/cap+导出计数），data 无脚本引用（trav no-op）；方法表 array_mod.cpp
   T_COUNT
 };
 
@@ -307,6 +310,9 @@ struct Set      { GCObject h; Dict* items; uint8_t frozen; };
 // +=/delitem/变长切片赋值）抛 BufferError（CPython bytearray _canresize 同款契约）；
 // 同长度内容写不受限。视图 GC 死亡/显式 release 归还计数
 struct ByteArray { GCObject h; uint8_t* data; uint32_t size; uint32_t cap; uint32_t exports; };
+// array.array：tc 为型码索引（'b'..'d' 十二型，'u' 弃用不实现——见 array_mod.cpp 表）；
+// size/cap 以元素计（字节数 = size * itemsize）；exports 同 ByteArray 导出门禁
+struct Array     { GCObject h; uint8_t* data; uint32_t size; uint32_t cap; uint32_t exports; uint8_t tc; };
 // 文件对象（open()）：fp 归属本对象；GC 兜底 close（gc_free_payload）；
 // binary=1（'b' 模式）→ read/readline 产 bytes、write 收 str|bytes（v0.10）
 // enc/errs：v0.11 多编码文本 I/O（nullptr = utf-8 透明快路径；读经 pyl_codec_decode/写经 encode）
@@ -424,6 +430,7 @@ enum PrimKind : uint8_t {
   PK_MEMVIEW,  // memoryview（本次轮，尾部追加；方法表 methods.cpp）
   PK_MAP, PK_FILTER, PK_ZIP, PK_CALLABLEITER,  // 惰性原生迭代器四型（2026-11-28 迭代器语义轮；
                // 类型名 map/filter/zip/callable_iterator——CPython 同名；方法表空）
+  PK_ARRAY,  // array.array（2026-11-28 批次3b，尾部追加；方法表 array_mod.cpp）
   PK_MAX
 };
 
@@ -989,6 +996,21 @@ char* pyl_boundary_from_u8(const char* s, size_t n);  // UTF-8 → preferred（E
 // 消歧（如 str.count/list.count/bytes.count），裸名回退。T_BOUND 经 self 判主。
 const char* pyl_native_doc(const char* owner, const char* name);
 ByteArray* pyl_new_bytearray(VM& vm, const void* p, uint32_t n);
+// array（2026-11-28 批次3b）：型码字符 → 对象；元素读写/等值/型码表见 array_mod.cpp
+Array*      pyl_new_array(VM& vm, char tc);
+Value       arr_get_elem(VM& vm, Array* a, uint32_t i);
+void        arr_set_elem(VM& vm, Array* a, uint32_t i, Value v);
+uint8_t     arr_itemsize(const Array* a);
+char        arr_typecode_char(const Array* a);
+void        arr_reserve(VM& vm, Array* a, uint32_t need_elems);
+bool        arr_eq(VM& vm, Array* a, Array* b);
+bool        arr_elem_eq(VM& vm, Array* a, uint32_t i, Value v);
+Str*        arr_repr(VM& vm, Array* a);
+Array*      arr_concat(VM& vm, Array* a, Array* b);
+Array*      arr_repeat(VM& vm, Array* a, int64_t n);
+Array*      arr_slice(VM& vm, Array* a, int64_t lo, int64_t hi, int64_t st);
+Value       arr_type_construct(VM& vm, uint32_t args_base, int nargs, Dict* kw);
+void        rt_register_array_core(VM& vm);   // array 模块（runtime/array_mod.cpp）
 void    bytearray_reserve(VM& vm, ByteArray* b, uint32_t need);
 void    bytearray_push(VM& vm, ByteArray* b, uint8_t c);
 // 导出计数门禁（memoryview 轮）：bytearray 被视图导出期间禁止变长（CPython _canresize 同款

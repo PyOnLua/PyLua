@@ -1,0 +1,10 @@
+import serialize
+from array import array
+a = array('i', [1, 2, 3])
+b = array('d', [0.5, 1.5])
+s = serialize.dumps({"ai": a, "bd": b})
+r = serialize.loads(s)
+assert(r["ai"] == a and r["bd"] == b and r["ai"].typecode == 'i')
+r["ai"].append(4)
+assert(r["ai"].tolist() == [1, 2, 3, 4])
+print("arr_ser: ok")

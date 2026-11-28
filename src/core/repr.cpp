@@ -229,6 +229,8 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       Slice* s = (Slice*)o;
       return pyl_str_fmt(vm, "slice(%lld, %lld, %lld)", (long long)s->lo, (long long)s->hi, (long long)s->st);
     }
+    case T_ARRAY:
+      return arr_repr(vm, (Array*)o);  // array('i', [1, 2, 3])——2026-11-28 批次3b
     case T_FUNCTION: {
       Function* f = (Function*)o;
       return pyl_str_fmt(vm, "<function %s at %p>", f->p->name ? f->p->name->data : "<lambda>", (void*)o);

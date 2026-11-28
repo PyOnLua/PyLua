@@ -1422,6 +1422,9 @@ static void gc_free_decimal(VM&, GCObject* o) {
 static void gc_free_bytearray(VM& vm, GCObject* o) {
   gc_pf_free(vm, ((ByteArray*)o)->data, o);  // 可变字节缓冲（v0.10；Bytes 为内联柔性数组无需释放）
 }
+static void gc_free_array(VM& vm, GCObject* o) {
+  gc_pf_free(vm, ((Array*)o)->data, o);  // array.array 数据面（2026-11-28 批次3b；ByteArray 同型）
+}
 // memoryview（本次轮）：归还基对象的导出计数。🔴链序不变式：视图必后建于基对象（视图持有
 // owner 引用，不存在反序构造），objects 链按分配序排列且各清扫路径（minor 分区重链/major
 // 原地摘除/gc_free_all）都保序 → 死亡视图先于基对象释放。投毒档（PYLUA_GC_POISON）下若
@@ -1639,6 +1642,7 @@ static void gc_register_builtins() {
   gc_register_type(T_BIGINT,    "bigint",    gc_trav_none, gc_free_none);  // 肢柔性数组
   gc_register_type(T_BYTES,     "bytes",     gc_trav_none, gc_free_none);  // 内联柔性数组
   gc_register_type(T_BYTEARRAY, "bytearray", gc_trav_none, gc_free_bytearray);
+  gc_register_type(T_ARRAY,     "array",     gc_trav_none, gc_free_array);  // 2026-11-28 批次3b：数据面 raw 字节
   gc_register_type(T_CHANNEL,   "channel",   gc_trav_none, gc_free_channel);  // 句柄式：实体在 native 注册表
   gc_register_type(T_THREAD,    "thread",    gc_trav_none, gc_free_thread);
   gc_register_type(T_WEAKREF,   "weakref",   gc_trav_weakref, gc_free_weakref);  // v0.12

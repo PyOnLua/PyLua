@@ -973,6 +973,18 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
       if (r != VAL_UNDEF) return r;
     }
   }
+  // array 拼接/重复（2026-11-28 批次3b）：+ 仅同型码数组（异型报 CPython 文案）；* 按整数
+  if (op == OP_ADD && v_is_ptr(a) && v_ptr(a)->tt == T_ARRAY) {
+    if (!(v_is_ptr(b) && v_ptr(b)->tt == T_ARRAY))
+      pyl_error(vm, EXC_TYPE, "can only append array (not \"%s\") to array", pyl_type_name(vm, b));
+    return v_ptrv(arr_concat(vm, (Array*)v_ptr(a), (Array*)v_ptr(b)));
+  }
+  if (op == OP_MUL && v_is_ptr(a) && v_ptr(a)->tt == T_ARRAY) {
+    int64_t n;
+    if (!v_as_int64(vm, b, &n))
+      pyl_error(vm, EXC_TYPE, "can't multiply array by non-int");
+    return v_ptrv(arr_repeat(vm, (Array*)v_ptr(a), n));
+  }
   if (op >= OP_BAND && op <= OP_SHR) {  // 位运算仅整数
     if (v_is_bigint(a) || v_is_bigint(b)) {  // v0.7：& | ^ 走 bigint 补码位运算；移位既有路径
       if (op == OP_BAND || op == OP_BOR || op == OP_BXOR)
@@ -1949,6 +1961,8 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
       return bytes_ctor(vm, t->prim_kind == PK_BYTEARRAY, args_base, a0, nargs);
     case PK_MEMVIEW:  // memoryview(obj)（本次轮；kw 仅 object=）
       return mv_ctor(vm, args_base, nargs, kw);
+    case PK_ARRAY:  // array.array(typecode[, initializer])（2026-11-28 批次3b）
+      return arr_type_construct(vm, args_base, nargs, kw);
     case PK_TYPE: {  // type(x) 取类型 / type(name, bases, dict) 动态建类（2026-11-23：
       // type 改类对象暴露后的构造承接——default 落 VAL_UNDEF 会写空槽，必须显式接住）
       if (nargs == 3) return pyl_create_class_call(vm, args_base, nargs, kw);
