@@ -1,4 +1,5 @@
 
+import functools
 import time
 
 _US_DAY = 86400000000  # 一日微秒数（int48 界外→堆 Int64，精确）
@@ -24,6 +25,7 @@ def _civil_from_days(z):
     m = mp + (3 if mp < 10 else -9)
     return (y + (1 if m <= 2 else 0), m, d)
 
+@functools.total_ordering
 class timedelta:
     """时间差：内部 _us 总微秒（int）。days/seconds/microseconds 构造期物化
     （只读约定——@property 类体内触编译缺陷，规避）"""
@@ -78,12 +80,8 @@ class timedelta:
         return other._us
     def __lt__(self, other):
         return self._us < self._ck(other, '<')
-    def __le__(self, other):
-        return self._us <= self._ck(other, '<=')
-    def __gt__(self, other):
-        return self._us > self._ck(other, '>')
-    def __ge__(self, other):
-        return self._us >= self._ck(other, '>=')
+    # __le__/__gt__/__ge__ 由 @functools.total_ordering 从 __lt__/__eq__ 合成
+    # （异型比较的 TypeError 经 __lt__→_ck 原样传播，与显式四连等价）
     def __str__(self):
         us = self._us
         if us == 0:
@@ -156,6 +154,7 @@ def now(tz=None):
 def fromtimestamp(ts, tz=None):
     return datetime.fromtimestamp(ts, tz)
 
+@functools.total_ordering
 class datetime:
     """naive（tz=None，墙钟本地系）或 aware（固定偏移 tz）。内部字段即公历分量"""
     def __init__(self, year, month, day, hour=0, minute=0, second=0,
@@ -279,12 +278,7 @@ class datetime:
         return other._total_us()
     def __lt__(self, other):
         return self._total_us() < self._ck(other, '<')
-    def __le__(self, other):
-        return self._total_us() <= self._ck(other, '<=')
-    def __gt__(self, other):
-        return self._total_us() > self._ck(other, '>')
-    def __ge__(self, other):
-        return self._total_us() >= self._ck(other, '>=')
+    # __le__/__gt__/__ge__ 同上由 total_ordering 合成（naive/aware 混比的 TypeError 在 _ck 抛出）
     def __str__(self):
         head = '%04d-%02d-%02d %02d:%02d:%02d' % (
             self.year, self.month, self.day, self.hour, self.minute, self.second)
