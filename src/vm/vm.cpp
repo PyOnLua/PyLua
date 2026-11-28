@@ -2734,10 +2734,55 @@ enter_loop:;
       VM_BREAK();
     }
     VM_CASE(SELF) {
-      chk_def(vm, R(i_b(inst)));
-      R(i_a(inst) + 1) = R(i_b(inst));
+      // 批次2（2026-11-28）复活 v0.2 占位死码：obj.m(args) 方法调用超指令——取方法并保
+      // self 同帧（A=裸方法免 Bound 分配，A+1=self；CALL k=1 布局）。IC 与 GETFIELD kind1
+      // 同型（Type*+mro 戳+实例 attrs 代——遮蔽修复配套）；无绑定形态（实例值/慢路径产物）
+      // A+1 置 VAL_NOSELF 哨兵，CALL 入口 k=1 检测后 callee 下移吃掉——两形态共用 CALL
+      // 全部下游（IC 形状 1/2 直达，免 Bound 形状 3/4 的分配与解包）
+      Value obj = R(i_b(inst));
+      chk_def(vm, obj);
       uint32_t kx = (ext << 8) | i_c(inst); ext = 0;
-      pyl_getattr(vm, base[i_b(inst)], kname(vm, proto, kx), i_a(inst));  // B 轨 dst
+      Str* name = kname(vm, proto, kx);
+      uintptr_t fp_m;
+      uint32_t ver_type = 0, ver_attrs = 0;
+      if (v_is_ptr(obj)) {
+        GCObject* o = v_ptr(obj);
+        if (o->tt == T_INSTANCE) {
+          Instance* in = (Instance*)o;
+          fp_m = (uintptr_t)in->type;
+          ver_type = type_mro_stamp(in->type);
+          ver_attrs = in->attrs ? in->attrs->gen : 0;
+        } else {
+          fp_m = (uintptr_t)o->tt << 8;  // 原生类型方法表/属性运行期不变
+        }
+      } else {
+        fp_m = (uintptr_t)vtag(obj) << 40;
+      }
+      ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
+      if (ic->valid && ic->kind == 1 && ic->key1 == fp_m &&
+          ic->key2 == (uintptr_t)name && ic->ver1 == ver_type &&
+          ic->ver2 == ver_attrs) {
+        R(i_a(inst)) = ic->val;   // 裸方法（无 Bound）
+        R(i_a(inst) + 1) = obj;   // self 就位
+        VM_BREAK();
+      }
+      Value raw;
+      int kind = pyl_lookup_attr(vm, obj, name, &raw);
+      if (kind == 1) {  // 类路径函数/native：绑定形态。写回经恒稳 ci（首执行 ics_at 侧表
+        // 分配可为 GC 点搬栈——R() 的缓存 base 在此不可信；与 GETFIELD 同纪律）
+        vm.co->ci->base[i_a(inst)] = raw;
+        vm.co->ci->base[i_a(inst) + 1] = obj;
+        ic->key1 = fp_m; ic->key2 = (uintptr_t)name;
+        ic->ver1 = ver_type; ic->ver2 = ver_attrs;
+        ic->val = raw; ic->kind = 1; ic->valid = 1;
+        gc_barrier(vm, (GCObject*)proto, raw);
+      } else if (kind == 2) {  // 实例值/类值：无绑定（CPython：值调用不传 self）
+        vm.co->ci->base[i_a(inst)] = raw;
+        vm.co->ci->base[i_a(inst) + 1] = VAL_NOSELF;
+      } else {  // property/classmethod/staticmethod/__getattr__ 等慢路径：全语义取值后无绑定
+        pyl_getattr(vm, obj, name, i_a(inst));  // B 轨 dst 写回（含异常）
+        vm.co->ci->base[i_a(inst) + 1] = VAL_NOSELF;
+      }
       keep_trim(vm);  // 指令边界：截断保活表（2026-11-25）
       VM_BREAK();
     }
@@ -2828,9 +2873,17 @@ enter_loop:;
     }
     VM_CASE(CALL) {
       uint32_t fi = (uint32_t)(base - vm.co->stack) + i_a(inst);  // 相对→绝对
+      uint32_t nargs = (uint32_t)i_b(inst) - 1;
+      // 批次2 SELF 布局归一化（k=1）：A=callee，A+1=self 或 VAL_NOSELF 哨兵，实参自 A+2。
+      // B=kids+2：绑定形态 nargs=B-1 已含 self（A+1 计入实参，无需调整、零移动——热路径）；
+      // 无绑定哨兵形态实参整体下移一格吃掉哨兵（罕见路径付一次小 memmove；callee 与
+      // 结果落点保持在 A——RETURN/native 收尾按 A 读）。下游（IC/precall/异常）零改动
+      if (i_k(inst) && vm.co->stack[fi + 1] == VAL_NOSELF) {
+        memmove(vm.co->stack + fi + 1, vm.co->stack + fi + 2, (size_t)(nargs - 1) * sizeof(Value));
+        nargs -= 1;
+      }
       Value callee = vm.co->stack[fi];
       chk_def(vm, callee);
-      uint32_t nargs = (uint32_t)i_b(inst) - 1;
       // CALL 点单态 IC（kind=4）：key1=被调者（BOUND 记内层函数）指针，key2=形状。
       // 命中校验 tt + 生成器标志（地址复用亦安全：路径行为由对象自身字段决定）
       ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
@@ -2969,9 +3022,16 @@ enter_loop:;
     }
     VM_CASE(TAILCALL) {  // v0.12 语言级 TCO：return f(...) 帧复用不压 CallInfo（Lua 同型）
       uint32_t fi = (uint32_t)(base - vm.co->stack) + i_a(inst);
+      uint32_t nargs = (uint32_t)i_b(inst) - 1;
+      // 批次2 SELF 布局归一化（k=1，同 CALL）：绑定形态 callee 即裸函数+self 首参
+      //（nargs=B-1 已含 self）——下方 Bound 解包环零跳直达；无绑定哨兵实参下移吃掉
+      //（callee/结果保持在 A——native 分支结果落 [fi] 由下条 RETURN 按 A 收尾）
+      if (i_k(inst) && vm.co->stack[fi + 1] == VAL_NOSELF) {
+        memmove(vm.co->stack + fi + 1, vm.co->stack + fi + 2, (size_t)(nargs - 1) * sizeof(Value));
+        nargs -= 1;
+      }
       Value fv = vm.co->stack[fi];
       chk_def(vm, fv);
-      uint32_t nargs = (uint32_t)i_b(inst) - 1;
       Dict* kw = nullptr;
       if (i_c(inst) != 0 && R(i_c(inst) - 1) != VAL_NONE) {
         kw = (Dict*)v_ptr(R(i_c(inst) - 1));

@@ -1,0 +1,134 @@
+# 批次2 OP_SELF 方法调用超指令冒烟——语义矩阵（CPython 对拍同脚本）
+fails = 0
+def chk(name, got, want):
+    global fails
+    if got != want:
+        fails += 1
+        print("FAIL " + name + " got=" + repr(got) + " want=" + repr(want))
+
+class Base:
+    def m(self, x=0):
+        return ("base", x)
+    def rec(self, n):                 # 尾调用形态（TAILCALL k 路径）
+        if n <= 0:
+            return "done"
+        return self.rec(n - 1)
+
+class Sub(Base):
+    def m(self, x=0):                 # 覆写+继承
+        return ("sub", x)
+    def add(self, a, b):
+        return a + b
+
+s = Sub()
+chk("method1", s.add(1, 2), 3)
+chk("method0", s.m(), ("sub", 0))
+chk("method_kw_default", s.m(5), ("sub", 5))
+chk("inherited", isinstance(s, Base), True)
+b = Base()
+chk("base_call", b.m(1), ("base", 1))
+chk("tailcall_k", s.rec(900), "done")   # 深尾调用——SELF+TAILCALL 帧复用
+
+# 原生方法（list/dict/str——SELF 命中 method_tables）
+li = [3, 1, 2]
+chk("native_append", (li.append(4), li), (None, [3, 1, 2, 4]))
+chk("native_sort", (li.sort(), li), (None, [1, 2, 3, 4]))
+chk("native_count", li.count(3), 1)
+st = "abc"
+chk("str_upper", st.upper(), "ABC")
+d = {"k": 1}
+chk("dict_get", d.get("k"), 1)
+chk("dict_get_dflt", d.get("z", 9), 9)
+
+# 实例值遮蔽（无绑定形态——哨兵路径）：值/函数都不传 self
+class Holder:
+    def m(self):
+        return "cls-method"
+h = Holder()
+h.val = 42
+chk("inst_val", h.val, 42)
+h.m = lambda: "inst-fn"
+chk("inst_shadow_fn", h.m(), "inst-fn")
+del h.m
+chk("unshadow", h.m(), "cls-method")
+
+# property / staticmethod / classmethod（kind3 慢路径——哨兵路径）
+class Mix:
+    @property
+    def p(self):
+        return "prop"
+    @staticmethod
+    def sm(a):
+        return ("sm", a)
+    @classmethod
+    def cm(cls, a):
+        return ("cm", cls.__name__, a)
+mx = Mix()
+chk("property", mx.p, "prop")
+chk("staticmethod", mx.sm(7), ("sm", 7))
+chk("classmethod", mx.cm(8), ("cm", "Mix", 8))
+
+# __getattr__ 提供的可调用（kind3）
+class Dyn:
+    def __getattr__(self, name):
+        def f(v):
+            return (name, v)
+        return f
+dy = Dyn()
+chk("getattr_callable", dy.anything(5), ("anything", 5))
+
+# 生成器方法 / super / 内建子类载荷
+class Gen:
+    def nums(self, n):
+        for i in range(n):
+            yield i
+chk("gen_method", list(Gen().nums(3)), [0, 1, 2])
+
+class MyList(list):
+    def total(self):
+        t = 0
+        for v in self:
+            t += v
+        return t
+ml = MyList([1, 2, 3])
+chk("payload_sub", ml.total(), 6)
+chk("payload_native", ml.append(4) or len(ml), 4)
+
+# super().__init__ 链
+class A2:
+    def __init__(self):
+        self.x = 1
+class B2(A2):
+    def __init__(self):
+        super().__init__()
+        self.x += 10
+chk("super_init", B2().x, 11)
+
+# 异步方法（async def 方法）
+class AsyncC:
+    async def fetch(self, v):
+        return v * 2
+import asyncio
+chk("async_method", asyncio.run(AsyncC().fetch(21)), 42)
+
+# 方法调用密集混排（IC 多形态切换压力）
+def churn(o, n):
+    acc = 0
+    for i in range(n):
+        acc += o.add(i, 1)
+    return acc
+chk("churn", churn(s, 100), 5050)
+
+# del 类方法后 __getattr__ 兜底 + 报错文案
+class Err:
+    def __getattr__(self, name):
+        raise AttributeError("no " + name)
+e = Err()
+try:
+    e.missing(1)
+    fails += 1
+    print("FAIL missing_no_raise")
+except AttributeError as ex:
+    chk("attr_err", "no missing" in str(ex), True)
+
+print("self_smoke: " + str(fails) + " failures")

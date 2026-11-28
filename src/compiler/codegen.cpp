@@ -1121,6 +1121,28 @@ struct Codegen {
       if (a->dstar) has_dstar = true;
     }
     bool has_kw = !e->names.empty() || has_dstar;
+    // 批次2（2026-11-28）：obj.m(args) 方法调用超指令——SELF 取方法+保 self 同帧（A=B=obj：
+    // 方法落 obj、self 落 obj+1、实参自 obj+2），CALL k=1。免 Bound 分配与解包 memmove；
+    // 绑定形态 CALL IC 直落形状 1/2。条件：纯属性访问 callee（?. 链走上方 OptAttr 分支）、
+    // 纯位置实参、寄存器界内（self 多占一格）
+    if (e->a->kind == NK_Attribute && !has_kw && !has_star) {
+      Node* at = e->a;
+      int obj = exp(fs, at->a);
+      if (err.msg.size()) return 0;
+      if (obj + 2 + (int)e->kids.size() <= 250) {
+        fs->nregs = obj + 2;  // obj+1 预留 self
+        fs->kname_op(OP_SELF, obj, obj, at->str);
+        for (size_t i = 0; i < e->kids.size(); i++) {
+          fs->nregs = obj + 3 + (int)i;
+          exp_to(fs, e->kids[i], obj + 2 + (int)i);
+          if (err.msg.size()) return 0;
+        }
+        fs->nregs = obj + 2 + (int)e->kids.size();
+        fs->emit(mk_iABCk(OP_CALL, obj, (int)e->kids.size() + 2, 0, 1));  // k=1：A+1=self/哨兵
+        fs->nregs = obj + 1;
+        return obj;
+      }
+    }
     int callee = exp(fs, e->a);
     if (err.msg.size()) return 0;
     if (!has_kw && !has_star && callee + 1 + (int)e->kids.size() <= 250) {
