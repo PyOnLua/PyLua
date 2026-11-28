@@ -1862,7 +1862,9 @@ static void gc_free_bytearray(VM& vm, GCObject* o) {
 // 关闭 upvalue 的同类不变式同型，apicheck 断言见 traverse 侧）
 static void gc_free_memview(VM& vm, GCObject* o) {
   MemView* m = (MemView*)o;
-  if (!v_is_ptr(m->owner)) return;
+  // 已显式 release 的视图在 m_mv_release 里递减过 exports 并清了 owner/data——
+  // 此处再减即双重递减（下溢锁死 bytearray / 提前清零放行 resize 致存活视图悬垂）
+  if (m->released || !v_is_ptr(m->owner)) return;
   GCObject* own = v_ptr(m->owner);
   if (own->tt == T_BYTEARRAY) ((ByteArray*)own)->exports--;
 }
