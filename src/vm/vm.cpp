@@ -2555,8 +2555,13 @@ enter_loop:;
         fp_m = fp_v = (uintptr_t)vtag(obj) << 40;
       }
       ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
+      // kind1 陈旧性修复（2026-11-28 批次2 前置）：命中须加验 ver2=实例 attrs 形状代——
+      // 原先只验 Type*+mro 戳，kind1 缓存后实例新增同名遮蔽属性（attrs gen++）IC 不失效，
+      // 持续返回类方法（实测 c.m=c.m 遮蔽后 probe(c) 仍打 cls，CPython 打 inst）。原生
+      // 接收者 ver_attrs 恒 0 不受影响
       if (ic->valid && ic->kind == 1 && ic->key1 == fp_m &&
-          ic->key2 == (uintptr_t)name && ic->ver1 == ver_type) {
+          ic->key2 == (uintptr_t)name && ic->ver1 == ver_type &&
+          ic->ver2 == ver_attrs) {
         // 绑定方法建出即写回寄存器，其间没有 GC 点——不入保活表（指令体产物一律 _tmp）
         Bound* b = (Bound*)gc_alloc_tmp(vm, T_BOUND, sizeof(Bound));
         b->self = obj;
@@ -2596,6 +2601,7 @@ enter_loop:;
         b->func = raw;
         vm.co->ci->base[i_a(inst)] = v_ptrv(b);
         ic->key1 = fp_m; ic->key2 = (uintptr_t)name; ic->ver1 = ver_type;
+        ic->ver2 = ver_attrs;  // 陈旧性修复配套：实例形状代一并入键（命中侧校验）
         ic->val = raw; ic->kind = 1; ic->valid = 1;
         gc_barrier(vm, (GCObject*)proto, raw);
       } else if (kind == 2) {

@@ -2036,18 +2036,19 @@ int pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw) {
       Instance* in = (Instance*)o;
       Value cv = type_find_attr(vm, in->type, name);
       if (cv != VAL_UNDEF) {
-        if (v_is_ptr(cv) && (v_ptr(cv)->tt == T_FUNCTION || v_ptr(cv)->tt == T_NATIVE)) {
-          *raw = cv;
-          return 1;  // 方法（脚本函数或 native，含宿主绑定）：bind self
-        }
         if (v_is_ptr(cv) && v_ptr(cv)->tt == T_WRAPPER) return 3;  // property/class/static
-        // 普通值：实例 attrs 优先（CPython 语义）
+        // 实例 attrs 先于类方法 bind（CPython：函数是非数据描述符，实例字典优先；
+        // 原先函数类路径先行——c.m = fn 的实例遮蔽失效，2026-11-28 批次2 前置修复）
         if (in->attrs) {
           Value out;
           if (dict_get_str(vm, in->attrs, name, &out)) {
             *raw = out;
             return 2;
           }
+        }
+        if (v_is_ptr(cv) && (v_ptr(cv)->tt == T_FUNCTION || v_ptr(cv)->tt == T_NATIVE)) {
+          *raw = cv;
+          return 1;  // 方法（脚本函数或 native，含宿主绑定）：bind self
         }
         *raw = cv;
         return 2;
@@ -2847,13 +2848,14 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
           if (w->kind == W_CLASSMETHOD) return bind_method(vm, v_ptrv(in->type), w->a);
           return w->a;  // staticmethod
         }
-        if (v_is_ptr(cv) && (v_ptr(cv)->tt == T_FUNCTION || v_ptr(cv)->tt == T_NATIVE))
-          return bind_method(vm, obj, cv);
-        // 普通值：实例 attrs 优先（CPython 语义）
+        // 实例 attrs 先于类方法 bind（CPython：函数非数据描述符，实例字典优先；
+        // 同 pyl_lookup_attr 2026-11-28 修复——两路语义必须一致）
         if (in->attrs) {
           Value out;
           if (dict_get_str(vm, in->attrs, name, &out)) return out;
         }
+        if (v_is_ptr(cv) && (v_ptr(cv)->tt == T_FUNCTION || v_ptr(cv)->tt == T_NATIVE))
+          return bind_method(vm, obj, cv);
         return cv;
       }
       if (in->attrs) {
