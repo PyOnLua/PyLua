@@ -750,24 +750,33 @@ class _FuncPtr(object):
         self._name = name
         self.argtypes = ()
         self.restype = c_int  # CPython 默认：c_int
+        # 固定参/返回值 spec 缓存（B2）：argtypes/restype 常在创建后被整体重绑，
+        # 元组不可变重绑必换对象——用对象同一性判缓存失效
+        self._ats_key = None
+        self._spec_fixed = []
+        self._rs_key = None
+        self._rspec = _K_VOID
 
     def __call__(self, *args):
-        specs = []
+        ats = self.argtypes
+        if self._ats_key is not ats:
+            self._spec_fixed = [_spec_of(t) for t in ats]
+            self._ats_key = ats
+        specs = list(self._spec_fixed)  # 变参分支会 append，须复制
+        if self._rs_key is not self.restype:
+            self._rspec = _spec_of(self.restype) if self.restype is not None else _K_VOID
+            self._rs_key = self.restype
         norm = []
-        for t in self.argtypes:
-            specs.append(_spec_of(t))
         nfixed = -1
-        extra = args[len(self.argtypes):]
         for i, a in enumerate(args):
-            if i < len(specs):
+            if i < len(ats):
                 spec = specs[i]
             else:
                 spec, a = _auto_arg(a)  # 变参：按值自判型
                 specs.append(spec)
-                nfixed = len(self.argtypes)
+                nfixed = len(ats)
             norm.append(_norm_arg(spec, a))
-        rs = _spec_of(self.restype) if self.restype is not None else _K_VOID
-        out = _ctypes.call_function(self._addr, specs, rs, norm, nfixed)
+        out = _ctypes.call_function(self._addr, specs, self._rspec, norm, nfixed)
         return _wrap_ret(self.restype, out)
 
 
@@ -944,12 +953,10 @@ class _CallablePtr(_CData):
     _size_ = 8
 
 
-def _mk_cfp_init(ats, rs, dp):
+def _mk_cfp_init(specs, rspec, dp):
+    # specs/rspec 由 CFUNCTYPE 工厂在类型创建时算好（每类型一次；CPython 亦在
+    # 类型创建时定 libffi cif），原先每个实例 _init 都重算一遍
     def _init(self, fn):
-        specs = []
-        for t in ats:
-            specs.append(_spec_of(t))
-        rspec = _spec_of(rs) if rs is not None else _K_VOID
         box, code = _ctypes.make_closure(rspec, specs, fn, dp)
         self._box = box
         self._addr = code  # 代码地址：作为实参传出即函数指针
@@ -968,8 +975,10 @@ def CFUNCTYPE(restype, *argtypes):
         res = cb(*cargs)
         return _to_raw_ret(restype, res)
 
+    specs = [_spec_of(t) for t in argtypes]
+    rspec = _spec_of(restype) if restype is not None else _K_VOID
     return type("_CFuncPtr", (_CallablePtr,), {
-        "__init__": _mk_cfp_init(argtypes, restype, _disp),
+        "__init__": _mk_cfp_init(specs, rspec, _disp),
         "__module__": "ctypes",
         "_rs_": restype,
         "_ats_": argtypes,
