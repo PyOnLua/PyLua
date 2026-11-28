@@ -1,4 +1,4 @@
-Color.RED Color.GREEN
+Color.RED <Color.GREEN: 2>
 RED 1
 True True
 True True

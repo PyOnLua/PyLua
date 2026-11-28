@@ -1040,7 +1040,9 @@ bool     pyl_eq(VM& vm, Value a, Value b, uint32_t dst);          // B 轨：结
 bool     pyl_ne(VM& vm, Value a, Value b, uint32_t dst);
 // cmpop（dst 重载的 bool 映射，Lua luaT_order 同型收编）：0=ISLT(c<0) 1=ISLE
 //（c<=0&&c!=2）2=ISGT（c>0&&c!=2）3=ISGE（c>=0&&c!=2）；c==2=NaN 无序一律 False
-int      pyl_cmp(VM& vm, Value a, Value b);     // -1/0/1，不可比较时 throw
+int      pyl_cmp(VM& vm, Value a, Value b, uint8_t cmpop = 0);     // -1/0/1，不可比较时 throw；
+                                            // cmpop（0='<',1='<=',2='>',3='>='）只用于实例无
+                                            // 排序钩子时的 TypeError 文案（2026-11-28 enum 轮）
 bool     pyl_set_subset(VM& vm, Value a, Value b);  // a ⊆ b（集合偏序；两侧须是 T_SET）
 Value    pyl_payload(VM& vm, Value v, uint8_t kind);  // kind 种内建载荷的子类实例 → 载荷；0xFF = 任意（typing 轮阶段 4）
 int      pyl_cmp(VM& vm, Value a, Value b, uint32_t dst, uint8_t cmpop);  // B 轨

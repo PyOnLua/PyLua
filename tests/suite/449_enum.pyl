@@ -1,0 +1,95 @@
+# 449 enum metaclass 重写（2026-11-28 enum 轮）：CPython 3.12 语义对拍（探针 A1–A20 集）。
+# 期望输出由 CPython 3.12.8 生成（addtest --cpython）。
+from enum import Enum, IntEnum, Flag, IntFlag, StrEnum, auto, unique
+
+
+def expect_ve(fn):
+    try:
+        fn()
+        print('NO-ERR')
+    except ValueError as e:
+        print(str(e))
+
+
+def expect_ae(fn):
+    try:
+        fn()
+        print('NO-ERR')
+    except AttributeError as e:
+        print(str(e))
+
+
+def expect_te(fn):
+    try:
+        fn()
+        print('NO-ERR')
+    except TypeError as e:
+        print(str(e))
+
+
+def expect_ke(fn):
+    try:
+        fn()
+        print('NO-ERR')
+    except KeyError as e:
+        print(str(e))
+
+
+class C(Enum):
+    A = auto()
+    B = auto()
+    Z = 9
+
+
+class F(Flag):
+    R = auto()
+    G = auto()
+    B = auto()
+
+
+class X(Enum):
+    A = 1
+    B = 1
+
+
+class IC(IntEnum):
+    A = 1
+    B = 3
+
+
+class SE(StrEnum):
+    A = 'apple'
+
+
+class IF(IntFlag):
+    R = auto()
+    W = auto()
+
+
+print('A1', C.A.value, C.B.value, C.Z.value)
+print('A2', F.R.value, F.G.value, F.B.value, (F.R | F.G).value)
+print('A3', X.B is X.A, list(X), X.__members__)
+print('A4', str(C.A), repr(C.A))
+print('A5', str(IC.A), repr(IC.A), IC.A < IC.B, IC.A == 1, int(IC.B), IC.B + 1)
+print('A6', str(SE.A), repr(SE.A), SE.A == 'apple')
+print('A7', bool(C.A), (X.A in X, 'A' in X, 1 in X))
+expect_ve(lambda: C(99))
+expect_ke(lambda: X['NOPE'])
+print('A10', X(1) is X.A, X['A'] is X.A, len(X))
+expect_ve(lambda: unique(X))  # 别名检查（转换后 A/B 折叠——B -> A）
+print('A12', X.A.name, X.A.value, C.__name__)
+expect_ae(lambda: setattr(X, 'B', 5))
+print('A13-done')
+print('A14', isinstance(C.A, C), isinstance(C.A, Enum))
+print('A15', [m.name for m in C], len(C), C.A in C)
+print('A16', IF.R.value, (IF.R | IF.W).value, int(IF.R | IF.W), str(~IF.R), str(IF.R))
+print('A17', IC.A + 1)
+print('A18', C.A == C.A, C.A != C.B)
+expect_te(lambda: C.A < C.B)
+print('A20', F.R in F, str(F(1)), str(F(3)), bool(F(0)), repr(F(1)), repr(F(3)))
+print('A21', repr(X), repr(Enum))
+print('A22', IC.A - 3, IC.A * 2, IC.B // 2, IC.A % 2, IC.B > 2, IC.A <= 1)
+print('A23', IF.R & IF.W, (IF.R ^ IF.W).value, (~F.G).value)
+print('A24', IC.A in {IC.A: 'x'}, IC.A in [1], 1 in [IC.A])
+print('A25', list(C), sorted([IC.B, IC.A])[0].name)
+print('OK')

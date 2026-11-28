@@ -1285,6 +1285,11 @@ uint64_t pyl_hash(VM& vm, Value v) {
         Value r = pyl_call(vm, f, &v, 1);
         int64_t i;
         if (v_as_int64(vm, r, &i)) return mix64((uint64_t)i);
+        // 🔴记档（2026-11-28 enum 轮）：脚本 __hash__ 返回值经 mix64 再散列——本引擎哈希域
+        // 与 CPython 不同（裸 int 也是 mix64 非 CPython 的恒等 hash(n)==n）。值等价类
+        // （IntEnum 成员 == 1）因此 hash 不对齐：{1: 'x'}[IC.A] 必 miss（CPython True）。
+        // 曾试"脚本哈希原样"对齐——暴露 356/410 的字典重入/跨型碰撞存量问题 + 需裸 int
+        // 哈希恒等化配套（引擎级变更，须独立轮做性能 A/B + 套件重基线），回退此记档
       }
       return mix64((uintptr_t)o);  // 默认 identity hash
     }
@@ -1666,7 +1671,49 @@ bool pyl_set_subset(VM& vm, Value a, Value b) {
   return true;
 }
 
-int pyl_cmp(VM& vm, Value a, Value b) {
+// 实例富比较链（2026-11-28 enum 轮，自 pyl_cmp 同 tag 分支抽出并扩到跨型/裸值）：
+// __lt__ → __gt__ → 反射(__lt__/__gt__) → __le__ → __ge__（__eq__ 收尾判等）→ 无钩子
+// TypeError（CPython "'<' not supported between instances of 'A' and 'B'"——原先无钩子
+// 恒返回 0（视同全等），enum 成员/dataclass(eq only) 的排序被静默放行成"相等"）。
+// 钩子返回假期间可能清空外层容器并触发 GC，后续钩子仍解引用 a/b —— 入口钉住两者。
+// handled=false = 双方都不是实例（调用方继续走容器/u32str/尾路径）
+static int instance_cmp_chain(VM& vm, Value a, Value b, uint8_t cmpop, bool* handled) {
+  *handled = (v_is_ptr(a) && v_ptr(a)->tt == T_INSTANCE) ||
+             (v_is_ptr(b) && v_ptr(b)->tt == T_INSTANCE);
+  if (!*handled) return 0;
+  PinGuard pa(vm, a), pb(vm, b);
+  auto try_dunder = [&](Value self, Value other, const char* name, Value* rv) -> bool {
+    if (!(v_is_ptr(self) && v_ptr(self)->tt == T_INSTANCE)) return false;  // 反射侧可能是裸值
+    Instance* i2 = (Instance*)v_ptr(self);
+    Value f = type_find_attr(vm, i2->type, pyl_str_c(vm, name));
+    if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
+      Value args[2] = {self, other};
+      *rv = pyl_call(vm, f, args, 2);
+      return !v_is_notimpl(vm, *rv);  // NotImplemented（2026-11-26）：本侧未实现，视同无此钩子
+    }
+    return false;
+  };
+  Value r, e;
+  if (try_dunder(a, b, "__lt__", &r) && v_truthy_raw(r)) return -1;
+  if (try_dunder(a, b, "__gt__", &r) && v_truthy_raw(r)) return 1;
+  if (try_dunder(b, a, "__lt__", &r) && v_truthy_raw(r)) return 1;   // 反射：a>b ⇔ b<a
+  if (try_dunder(b, a, "__gt__", &r) && v_truthy_raw(r)) return -1;  // 反射：a<b ⇔ b>a
+  if (try_dunder(a, b, "__le__", &r)) {
+    if (!v_truthy_raw(r)) return 1;  // a<=b 假 ⇒ a>b
+    bool he = try_dunder(a, b, "__eq__", &e);
+    return (he && v_truthy_raw(e)) ? 0 : -1;
+  }
+  if (try_dunder(a, b, "__ge__", &r)) {
+    if (!v_truthy_raw(r)) return -1;  // a>=b 假 ⇒ a<b
+    bool he = try_dunder(a, b, "__eq__", &e);
+    return (he && v_truthy_raw(e)) ? 0 : 1;
+  }
+  static const char* CMP_OPS[] = {"<", "<=", ">", ">="};
+  pyl_error(vm, EXC_TYPE, "'%s' not supported between instances of '%s' and '%s'",
+            CMP_OPS[cmpop < 4 ? cmpop : 0], pyl_type_name(vm, a), pyl_type_name(vm, b));
+}
+
+int pyl_cmp(VM& vm, Value a, Value b, uint8_t cmpop) {
   // 返回值约定：-1/0/1；2 = NaN 无序（调用方需将一切有序比较视为 False，Python 语义）
   // decimal 混合比较（v0.15）：跨表示恒精确（int/float 对侧精确展开；不扩 v_is_num
   // ——避免数值门控全仓涟漪）；NaN 有序比较的信号语义（默认陷阱→InvalidOperation
@@ -1773,39 +1820,15 @@ int pyl_cmp(VM& vm, Value a, Value b) {
         nb = len_of(b);
         return na < nb ? -1 : na > nb ? 1 : 0;
       }
-      case T_INSTANCE: {
-        // 链式 try_dunder（__lt__ → __gt__ → 反射 → __le__ → __ge__ → __eq__）：前一次钩子
-        // 返回假期间可能清空外层容器并触发 GC，后续钩子仍解引用 a/b —— 入口钉住两者
-        PinGuard pa(vm, a), pb(vm, b);
-        auto try_dunder = [&](Value self, Value other, const char* name, Value* rv) -> bool {
-          Instance* i2 = (Instance*)v_ptr(self);
-          Value f = type_find_attr(vm, i2->type, pyl_str_c(vm, name));
-          if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
-            Value args[2] = {self, other};
-            *rv = pyl_call(vm, f, args, 2);
-            return !v_is_notimpl(vm, *rv);  // NotImplemented（2026-11-26）：本侧未实现，视同无此钩子
-          }
-          return false;
-        };
-        Value r, e;
-        if (try_dunder(a, b, "__lt__", &r) && v_truthy_raw(r)) return -1;
-        if (try_dunder(a, b, "__gt__", &r) && v_truthy_raw(r)) return 1;
-        if (try_dunder(b, a, "__lt__", &r) && v_truthy_raw(r)) return 1;   // 反射：a>b ⇔ b<a
-        if (try_dunder(b, a, "__gt__", &r) && v_truthy_raw(r)) return -1;  // 反射：a<b ⇔ b>a
-        if (try_dunder(a, b, "__le__", &r)) {
-          if (!v_truthy_raw(r)) return 1;  // a<=b 假 ⇒ a>b
-          bool he = try_dunder(a, b, "__eq__", &e);
-          return (he && v_truthy_raw(e)) ? 0 : -1;
-        }
-        if (try_dunder(a, b, "__ge__", &r)) {
-          if (!v_truthy_raw(r)) return -1;  // a>=b 假 ⇒ a<b
-          bool he = try_dunder(a, b, "__eq__", &e);
-          return (he && v_truthy_raw(e)) ? 0 : 1;
-        }
-        return 0;
-      }
       default: break;
     }
+  }
+  {  // 实例富比较链（2026-11-28 enum 轮重构）：任意一侧是实例即进——同型/跨型/实例 vs 裸值。
+    // 原先只在双 ptr 同 tag 时进链，IC.B > 2 这类裸值比较曾直落 TypeError（CPython 富比较
+    // 协议：左 __lt__/__gt__ → 右反射 → __le__/__ge__ → 无钩子 TypeError）
+    bool handled = false;
+    int c = instance_cmp_chain(vm, a, b, cmpop, &handled);
+    if (handled) return c;
   }
   // u32str ↔ str 跨类型码点序（2026-11-24 u32str 轮；零分配）。置于此处：合法比较
   // 路径零成本——只在即将报 TypeError 时判一次
@@ -1919,7 +1942,8 @@ const char* pyl_type_name(VM& vm, Value v) {
       return (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) ? "method" : "builtin_function_or_method";
     }
     case T_COROUTINE: return "generator";
-    case T_TYPE: return ((Type*)o)->name ? ((Type*)o)->name->data : "type";
+    case T_TYPE: return "type";  // 类对象在错误文案里报 'type'（CPython len(int)/iter(int) 同型；
+                                 // 2026-11-28 enum 轮对齐——原报类名）
     case T_MODULE: {
       Module* m = (Module*)o;
       snprintf(buf, 96, "module '%s'", m->name ? m->name->data : "?");
@@ -4067,6 +4091,20 @@ uint64_t pyl_len(VM& vm, Value v) {
         if (m->ndim == 0) pyl_error(vm, EXC_TYPE, "0-dim memory has no length");
         return (uint64_t)mv_shape(m)[0];
       }
+      case T_TYPE: {  // 类对象 len（2026-11-28 enum 轮）：元类 __len__ 协议——CPython
+        // len(类) 走 type(类).__len__ 同型（EnumMeta.__len__ 计成员数）
+        Type* t = (Type*)o;
+        if (t->meta && t->meta != t) {
+          Value f = type_find_attr(vm, t->meta, pyl_str_c(vm, "__len__"));
+          if (f != VAL_UNDEF) {
+            Value args[1] = {v};  // 传不钉：v 只作实参传出
+            Value r = pyl_call(vm, f, args, 1);
+            int64_t n;
+            if (v_as_int64(vm, r, &n)) return (uint64_t)n;
+          }
+        }
+        break;
+      }
       case T_INSTANCE: {
         Instance* in = (Instance*)o;
         Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__len__"));
@@ -4206,6 +4244,19 @@ bool pyl_contains(VM& vm, Value item, Value container) {
         if (i > r->start || i <= r->stop) return false;
         return ((__int128)r->start - (__int128)i) % (-(__int128)r->step) == 0;
       }
+      case T_TYPE: {  // 类对象成员测试（2026-11-28 enum 轮）：元类 __contains__ 协议——
+        // CPython (cls, member) 同型；NotImplemented/无钩子回落迭代（经元类 __iter__）
+        Type* t = (Type*)o;
+        if (t->meta && t->meta != t) {
+          Value f = type_find_attr(vm, t->meta, pyl_str_c(vm, "__contains__"));
+          if (f != VAL_UNDEF) {
+            Value args[2] = {container, item};  // 传不钉：双侧只作实参传出
+            Value r = pyl_call(vm, f, args, 2);
+            if (!v_is_notimpl(vm, r)) return v_truthy_raw(r);
+          }
+        }
+        break;  // 回落到迭代
+      }
       case T_INSTANCE: {
         Instance* in = (Instance*)o;
         Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__contains__"));
@@ -4299,6 +4350,29 @@ Value pyl_getiter(VM& vm, Value v) {
         Value n = type_find_attr(vm, in->type, pyl_str_c(vm, "__next__"));
         if (n != VAL_UNDEF) return v;
         break;
+      }
+      case T_TYPE: {  // 类对象迭代（2026-11-28 enum 轮）：元类 __iter__ 协议——CPython
+        // iter(类) 走 type(类).__iter__ 同型；属性按元类 MRO 查（类自身字典的 __iter__
+        // 是给实例用的，不参此路径）。t->meta 与 t 同体（type 自身）时无元类可查
+        Type* t = (Type*)o;
+        if (t->meta && t->meta != t) {
+          Value f = type_find_attr(vm, t->meta, pyl_str_c(vm, "__iter__"));
+          if (f != VAL_UNDEF) {
+            Value args[1] = {v};
+            Value r = pyl_call(vm, f, args, 1);  // 传不钉：v 只作实参传出
+            bool ok = false;
+            if (v_is_ptr(r)) {
+              uint8_t rt = v_ptr(r)->tt;
+              if (rt == T_ITER || rt == T_NATITER || rt == T_COROUTINE || rt == T_FILE ||
+                  rt == T_CSVREADER || rt == T_INSTANCE ||
+                  rt == T_MEMVIEW)  // T_INSTANCE/T_MEMVIEW 的 __next__ 校验交给 pyl_iternext
+                ok = true;
+            }
+            if (ok) return r;
+            pyl_error(vm, EXC_TYPE, "__iter__ returned non-iterator of type '%s'", pyl_type_name(vm, r));
+          }
+        }
+        pyl_error(vm, EXC_TYPE, "'%s' object is not iterable", pyl_type_name(vm, v));
       }
       default: break;
     }
@@ -4490,7 +4564,7 @@ int pyl_cmp(VM& vm, Value a, Value b, uint32_t dst, uint8_t cmpop) {
       return t ? 1 : 0;
     }
   }
-  int c = pyl_cmp(vm, a, b);  // 不可比较抛错时不写（与 OP 旧行为一致：异常直通）
+  int c = pyl_cmp(vm, a, b, cmpop);  // 不可比较抛错时不写（与 OP 旧行为一致：异常直通）
   bool t = cmpop == 0 ? c < 0
          : cmpop == 1 ? (c <= 0 && c != 2)
          : cmpop == 2 ? (c > 0 && c != 2)
