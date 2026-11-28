@@ -213,6 +213,7 @@ struct ICSlot {
   Value val;
   uint32_t ver1, ver2;
   uint8_t kind;   // 0 空 1 FIELD_METHOD(需现场 bind) 2 FIELD_VALUE 3 GLOBAL 4 FIELD_SLOT(entry-index)
+                  // 5 GLOBAL_SLOT(全局名 entries 下标缓存——同键覆写不失效，gen 变才失效；2026-11-28 批次1c)
   uint8_t valid;
 };
 
