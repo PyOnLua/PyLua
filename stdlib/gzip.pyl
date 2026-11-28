@@ -22,18 +22,24 @@ def decompress(data):
     except zlib.error as e:
         raise BadGzipFile(str(e))
 
-class _GzReader:   # gzip.open('rb')：整缓冲解压，包 BytesIO（带 name）
-    def __init__(self, path):
-        f = _bopen(path, 'rb')
-        b = f.read()
-        f.close()
-        self.name = path
-        self._buf = io.BytesIO(decompress(b))
-        self.closed = False  # C15：公开 closed 属性（原 _closed——f.closed 即 AttributeError）
+class _GzWrapBase:
+    """gzip 读写包装公共底座：closed 旗标（C15：公开属性——原 _closed 时 f.closed
+    即 AttributeError）+ 上下文管理样板。"""
+    def __init__(self):
+        self.closed = False
+    def __enter__(self):
+        return self
+    def __exit__(self, *e):
+        self.close()
+        return False
+
+class _GzReadBase(_GzWrapBase):
+    """读侧公共：整缓冲形态——read/readline/readlines/seek/tell/迭代全部委托 _buf
+    （BytesIO/StringIO 同形）。close 连带关闭 _buf（close 后再读按底层缓冲报错）。"""
     def readable(self):
         return True
     def seekable(self):
-        return True  # C15：底座 BytesIO 本就可 seek（整缓冲形态）
+        return True  # 底座 BytesIO/StringIO 本就可 seek（整缓冲形态；CPython 文本包装同）
     def writable(self):
         return False
     def read(self, size=-1):
@@ -51,18 +57,22 @@ class _GzReader:   # gzip.open('rb')：整缓冲解压，包 BytesIO（带 name�
     def close(self):
         self._buf.close()
         self.closed = True
-    def __enter__(self):
-        return self
-    def __exit__(self, *e):
-        self.close()
-        return False
 
-class _GzWriter:   # gzip.open('wb')：缓冲全量、close 一次落盘（v0.13 无流式分块）
+class _GzReader(_GzReadBase):   # gzip.open('rb')：整缓冲解压，包 BytesIO（带 name）
+    def __init__(self, path):
+        _GzReadBase.__init__(self)
+        f = _bopen(path, 'rb')
+        b = f.read()
+        f.close()
+        self.name = path
+        self._buf = io.BytesIO(decompress(b))
+
+class _GzWriter(_GzWrapBase):   # gzip.open('wb')：缓冲全量、close 一次落盘（v0.13 无流式分块）
     def __init__(self, path, compresslevel=9):
+        _GzWrapBase.__init__(self)
         self._path = path
         self._lvl = compresslevel
         self._b = bytearray()
-        self.closed = False
     def writable(self):
         return True
     def write(self, data):
@@ -77,49 +87,21 @@ class _GzWriter:   # gzip.open('wb')：缓冲全量、close 一次落盘（v0.13
         f = _bopen(self._path, 'wb')
         f.write(compress(bytes(self._b), self._lvl))
         f.close()
-    def __enter__(self):
-        return self
-    def __exit__(self, *e):
-        self.close()
-        return False
 
-class _GzTextReader:  # C15：gzip.open('rt')——整缓冲解压 + 解码包 StringIO
+class _GzTextReader(_GzReadBase):  # C15：gzip.open('rt')——整缓冲解压 + 解码包 StringIO
     def __init__(self, path, encoding='utf-8'):
+        _GzReadBase.__init__(self)
         r = _GzReader(path)
         self.name = path
         self._buf = io.StringIO(r.read().decode(encoding))
         r.close()
-        self.closed = False
-    def readable(self):
-        return True
-    def writable(self):
-        return False
-    def read(self, size=-1):
-        return self._buf.read(size)
-    def readline(self, size=-1):
-        return self._buf.readline(size)
-    def readlines(self, hint=-1):
-        return self._buf.readlines(hint)
-    def seek(self, *a):
-        return self._buf.seek(*a)
-    def tell(self):
-        return self._buf.tell()
-    def __iter__(self):
-        return iter(self._buf.readlines())
-    def close(self):
-        self.closed = True
-    def __enter__(self):
-        return self
-    def __exit__(self, *e):
-        self.close()
-        return False
 
-class _GzTextWriter:  # C15：gzip.open('wt')——编码后走 _GzWriter
+class _GzTextWriter(_GzWrapBase):  # C15：gzip.open('wt')——编码后走 _GzWriter
     def __init__(self, path, encoding='utf-8', compresslevel=9):
+        _GzWrapBase.__init__(self)
         self._w = _GzWriter(path, compresslevel)
         self._enc = encoding
         self.name = path
-        self.closed = False
     def writable(self):
         return True
     def write(self, s):
@@ -129,11 +111,6 @@ class _GzTextWriter:  # C15：gzip.open('wt')——编码后走 _GzWriter
     def close(self):
         self._w.close()
         self.closed = True
-    def __enter__(self):
-        return self
-    def __exit__(self, *e):
-        self.close()
-        return False
 
 def open(path, mode='rb', compresslevel=9, encoding='utf-8'):
     if mode == 'rb':
