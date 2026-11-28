@@ -8,6 +8,7 @@
 #include <set>
 #include <algorithm>
 #include <cstring>
+#include <unordered_map>
 
 namespace pyl {
 
@@ -126,6 +127,11 @@ struct FnState {
   uint32_t flags = 0;
   std::vector<LoopCtx> loops;
   std::vector<FinallyCtx> finallies;
+  // 常量池去重索引（批次5B-B6）：池 ≥64 项才建（O(nk²) 只在 typing.pyl 这类大池函数上发生；
+  // 小函数保持零分配线性）。键 = Value 位型（u64 唯一：int48 标签位与合法 double 的 NaN
+  // 规范化互斥、指针按地址）——与线性扫的 k[i]==v 位比较严格等价
+  std::unordered_map<uint64_t, uint32_t> kmap;
+  bool kmap_on = false;
   int try_depth = 0;  // v0.12 TCO
   Str* annot = nullptr;  // v0.12：def 节点注解串透传（finish_proto 落 Proto）：活跃 try（含 except-only）深度——尾调用识别的排除项
                        //（tailcall 切 proto 后 pc 不在旧 tryb 区间，except 捕获语义会漂移）
@@ -160,12 +166,22 @@ struct FnState {
     return nregs++;
   }
   int kconst(Value v) {
-    for (uint32_t i = 0; i < k.size(); i++) {
-      if (v_is_ptr(v)) { if (k[i] == v) return (int)i; }
-      else if (k[i] == v) return (int)i;
+    if (kmap_on) {  // 批次5B-B6：大池哈希去重（等价性见字段注）
+      auto it = kmap.find((uint64_t)v);
+      if (it != kmap.end()) return (int)it->second;
+    } else {
+      for (uint32_t i = 0; i < k.size(); i++) {
+        if (v_is_ptr(v)) { if (k[i] == v) return (int)i; }
+        else if (k[i] == v) return (int)i;
+      }
     }
     if (k.size() >= 0x1FFFF) { *err = {cur_line, "too many constants"}; return 0; }
+    if (!kmap_on && k.size() >= 64) {  // 阈值建索引：回填既有项
+      kmap_on = true;
+      for (uint32_t i = 0; i < k.size(); i++) kmap[(uint64_t)k[i]] = i;
+    }
     k.push_back(v);
+    if (kmap_on) kmap[(uint64_t)v] = (uint32_t)(k.size() - 1);
     return (int)k.size() - 1;
   }
   int kstr(Str* s) { return kconst(v_ptrv(s)); }

@@ -24,6 +24,7 @@
 #include <map>
 #include <cstring>
 #include <atomic>
+#include <cstddef>  // offsetof（批次5B-B7：IOCP 完成包反查）
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -640,12 +641,11 @@ void aio_poll(AioState& st, int timeout_ms) {
     if (!ov) break;  // 超时/空
     if (ov == &st.wake_ov) break;  // 跨线程唤醒：立即返回（事件可能为空）
     ms = 0;          // 本批后续不再等待
-    // ov → watcher（线性扫——挂起规模小；watcher 在 ABORTED 完成到达前不释放，
-    // ov 指向稳定）
-    Watcher* w = nullptr;
-    for (auto& kv : st.pending)
-      if (&kv.second->ov == ov) { w = kv.second; break; }
-    if (!w) continue;
+    // ov → watcher（批次5B-B7：offsetof 反查 O(1)——原线性扫 pending，挂起量大时每完成
+    // 包 O(n)。wake_ov 已在前特判；crafted 外来 ov 落到 pending 外的野指针——IOCP 完成
+    // 包只可能来自本端口提交的 Watcher，原线性扫找不到时 continue，反查版同理校验 token）
+    Watcher* w = (Watcher*)((char*)ov - offsetof(Watcher, ov));
+    if (!st.pending.count(w->token) || st.pending[w->token] != w) continue;
     int werr = ok ? 0 : GetLastError();
     if (!iocp_dispatch(st, w, ok, bytes, werr)) continue;  // 已续发：watcher 仍在途
     st.pending.erase(w->token);
