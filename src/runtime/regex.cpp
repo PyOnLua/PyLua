@@ -10,6 +10,7 @@
 
 #include "../pyl.h"
 #include "../nat_args.h"
+#include "../core/strfind.h"  // search 的字面前缀定位（2026-11-28 批次5A-A3）
 #include <vector>
 #include <array>
 #include <string>
@@ -58,6 +59,17 @@ struct RegexProg {
   std::vector<std::pair<std::string, uint32_t>> names;  // 命名组 名→组号
   uint32_t ngroups = 0;
   uint32_t flags = 0;
+  // 编译期信息（2026-11-28 批次5A-A3；CPython SRE_OP_INFO 同型）：search 的候选起点跳跃。
+  // 由 re_compute_info 自 AST 求得，全部保守——拿不准就少给（少给只是慢，多给会漏匹配）。
+  // 只有主程序有（前后顾子程序不做搜索）
+  uint32_t min_len = 0;            // 任何匹配至少消费的字节数（反向引用/断言/条件组按 0 计：下界）
+  std::vector<uint8_t> prefix;     // 每个匹配必以之开头的字面前缀（可空）
+  Bitmap first_set{};              // 无前缀时的首字节候选集
+  bool has_first_set = false;
+  bool literal = false;            // 整个模式是纯字面量且无捕获组：search 免进匹配器
+  // 预算模式（批次5A-A3）：false = 搜索总额预算（无零宽结构的模式，单起点成本有界）；
+  // true = 每起点重置（含断言/反向引用等，单起点成本无界——累计制会误伤，见 RexCtx 注）
+  bool per_start_reset = true;
 };
 
 enum ROp : uint8_t {
@@ -871,6 +883,153 @@ struct REmitter {
   }
 };
 
+// ---------------- 编译期信息（2026-11-28 批次5A-A3；CPython SRE_OP_INFO 同型）----------------
+// 供 re_search_from 做候选起点跳跃（见其头注）。全部保守：拿不准就少给——少给只是慢，
+// 多给会漏匹配。忽略大小写在解析期已把 CHAR 烘焙为 CLASS（REmitter::node 的 CHAR 分支），
+// 故 AST 里的 CHAR 恒为精确字节，前缀无需再看标志位
+constexpr uint64_t RE_MINLEN_CAP = 0xFFFFFFFFull;
+// 任何匹配至少消费的字节数：反向引用 / 锚点 / 断言 / 条件组按 0 计（下界），结果饱和到 u32。
+// 另判定"含零宽结构"（锚点/断言/反向引用/条件组）——这些模式下候选起点跳跃会让病态回溯的
+// 触顶报错（392_lookbudget 防线）被绕开：(?<=a+)b 对 'a'*n 的 first_set 是 {'b'}，全串无 b
+// 时直接跳出、后顾从不执行，n 再大也不报错。跳跃只为提速，安全门优先
+static uint64_t node_min_len(const RNode& n, bool* has_zero_width) {
+  switch (n.k) {
+    case RNode::CHAR: case RNode::CLASS: case RNode::ANY: return 1;
+    case RNode::SEQ: {
+      uint64_t s = 0;
+      for (auto& k : n.kids) {
+        s += node_min_len(k, has_zero_width);
+        if (s > RE_MINLEN_CAP) return RE_MINLEN_CAP;
+      }
+      return s;
+    }
+    case RNode::ALT: {  // 至少走一支：取各支最小
+      uint64_t m = RE_MINLEN_CAP;
+      for (auto& k : n.kids) {
+        uint64_t v = node_min_len(k, has_zero_width);
+        if (v < m) m = v;
+      }
+      return n.kids.empty() ? 0 : m;
+    }
+    case RNode::GROUP: return n.kids.empty() ? 0 : node_min_len(n.kids[0], has_zero_width);
+    case RNode::REPEAT: {
+      uint64_t c = n.kids.empty() ? 0 : node_min_len(n.kids[0], has_zero_width);
+      uint64_t m = (uint64_t)n.mn * c;
+      return m > RE_MINLEN_CAP ? RE_MINLEN_CAP : m;
+    }
+    case RNode::BACKREF: case RNode::COND: case RNode::LOOK:
+      *has_zero_width = true;
+      return 0;
+    case RNode::BOL: case RNode::EOL: case RNode::BOI: case RNode::EOI: case RNode::WB: case RNode::NWB:
+      *has_zero_width = true;
+      return 0;
+    default: return 0;
+  }
+}
+// 字面前缀：沿"必选路径"下钻。返回 false = 到此无法继续确定（分支 / 可选 / 反向引用 / 断言等），
+// out 里已收集的部分仍然成立
+static bool collect_prefix(const RNode& n, std::vector<uint8_t>& out) {
+  switch (n.k) {
+    case RNode::CHAR:
+      out.push_back((uint8_t)n.a);
+      return true;
+    case RNode::SEQ:
+      for (auto& k : n.kids)
+        if (!collect_prefix(k, out)) return false;
+      return true;
+    case RNode::GROUP: {
+      const RNode* b = REmitter::group_body_atom(n);
+      return b && collect_prefix(*b, out);
+    }
+    case RNode::REPEAT:
+      // mn ≥ 1：第一份必选，收集它的前缀；其后既可能是第二份的开头也可能是后继，无法继续确定。
+      // mn == 0：整个量词可跳过，后继可从任意状态开始——什么都不收集
+      if (n.mn >= 1 && !n.kids.empty()) collect_prefix(n.kids[0], out);
+      return false;
+    default: return false;
+  }
+}
+// 首字节候选集：并入 set；返回"本节点是否可能零宽"（为零宽时后继的首字节也是候选）。
+// 反向引用 / 点号置全集（等同无信息）
+static void bm_fill(Bitmap& b) {
+  for (int i = 0; i < 32; i++) b[i] = 0xFF;
+}
+static bool first_set_walk(const RNode& n, Bitmap& set) {
+  switch (n.k) {
+    case RNode::CHAR:
+      bm_add(set, (uint8_t)n.a);
+      return false;
+    case RNode::CLASS:
+      for (int i = 0; i < 256; i++)
+        if (bm_has(n.bm, (uint8_t)i)) bm_add(set, (uint8_t)i);
+      return false;
+    case RNode::ANY:
+      bm_fill(set);
+      return false;
+    case RNode::SEQ: {  // 逐节并入，遇到必选节即止
+      for (auto& k : n.kids)
+        if (!first_set_walk(k, set)) return false;
+      return true;
+    }
+    case RNode::ALT: {  // 任一支可能零宽即可能零宽
+      bool may = false;
+      for (auto& k : n.kids) may |= first_set_walk(k, set);
+      return may;
+    }
+    case RNode::GROUP: {
+      const RNode* b = REmitter::group_body_atom(n);
+      return b ? first_set_walk(*b, set) : true;
+    }
+    case RNode::REPEAT:  // mn == 0：可跳过
+      return n.kids.empty() || first_set_walk(n.kids[0], set) || n.mn == 0;
+    case RNode::BACKREF:
+      bm_fill(set);
+      return true;
+    case RNode::COND: {  // 条件组：yes / no 两支都有可能走
+      bool may = false;
+      for (auto& k : n.kids) may |= first_set_walk(k, set);
+      return may;
+    }
+    default: return true;  // 锚点 / 断言：零宽，无首字节
+  }
+}
+static bool all_literal(const RNode& n, uint64_t& cnt) {
+  if (n.k == RNode::CHAR) {
+    cnt++;
+    return true;
+  }
+  if (n.k != RNode::SEQ) return false;
+  for (auto& k : n.kids)
+    if (!all_literal(k, cnt)) return false;
+  return true;
+}
+static void re_compute_info(RegexProg& prog, const RNode& ast) {
+  bool has_zw = false;
+  uint64_t ml = node_min_len(ast, &has_zw);
+  prog.min_len = ml > RE_MINLEN_CAP ? (uint32_t)RE_MINLEN_CAP : (uint32_t)ml;
+  collect_prefix(ast, prog.prefix);
+  // 最小长度为 0 = 模式可能在任意位置零宽匹配：字面前缀/首字节集会跳过这些位置——
+  // 一律不启用（保守但正确；空匹配模式罕见，逐起点本就快）。纯字面量模式 min_len 恒 > 0。
+  // 含零宽结构（锚点/断言/反向引用/条件组）同样不启用：候选跳跃会让病态回溯的触顶报错被
+  // 绕开（392_lookbudget 防线：(?<=a+)b 对 'a'*n 的 first_set={b}，全串无 b 直接跳出）
+  if (prog.min_len == 0 || has_zw) {
+    prog.prefix.clear();
+    prog.has_first_set = false;
+    prog.literal = false;
+    return;
+  }
+  prog.per_start_reset = false;  // 无零宽结构：启用总额预算（见 RexCtx 注）
+  Bitmap fs{};
+  first_set_walk(ast, fs);
+  int bits = 0;
+  for (int i = 0; i < 256; i++) bits += bm_has(fs, (uint8_t)i) ? 1 : 0;
+  prog.first_set = fs;
+  prog.has_first_set = bits > 0 && bits < 256;  // min_len>0 且无零宽结构（上方早退保证）
+  uint64_t cnt = 0;
+  prog.literal = !prog.prefix.empty() && prog.ngroups == 0 && all_literal(ast, cnt) &&
+                 cnt == prog.prefix.size();
+}
+
 // ---------------- 执行器 ----------------
 // 递归回溯；抛错需要 VM——经线程局部槽保存（嵌套 re 调用保存/恢复）。
 // thread_local：一线程一 VM 多 universe 并发 regex 时错误各归各 VM（2026-11-23 审计：
@@ -893,6 +1052,14 @@ struct RexCtx {
   bool full_anchor = false;  // P1（2026-11-28 全量审查）：fullmatch——R_MATCH 仅在 sp==n 处接受，
                              // 回溯自然转向更长分支（等价编译期 R_MATCH 前置 R_EOI，免重编译）
   int32_t loop_sp[64] = {};  // R_MARK：每个"体可能为空"的循环本轮迭代的入口位置（按循环号）
+  // 步数预算两段（2026-11-28 批次5A-A3）：单起点上限 RE_STEP_LIMIT 照旧（steps 自 step_base 起算）；
+  // step_total 是整次搜索的总额外预算（仅无零宽结构的模式启用，见 RegexProg::per_start_reset：
+  // 含断言/反向引用的模式单起点成本无界——变宽后顾 O(pos²)，累计制会在中等主串上把合法工作量
+  // 误判为病态，368/392 的 400×a 用例实锤；这类维持旧的每起点重置）。
+  // 原先每起点重置的问题：各起点都差一点不到上限的模式可耗 起点数×上限 步（ReDoS 窗）
+  uint64_t step_base = 0;
+  uint64_t step_total = UINT64_MAX;
+  bool per_start_reset = true;  // 由 search 驱动按 prog->per_start_reset 设置
 };
 
 static bool rex_word(uint8_t c) {
@@ -921,6 +1088,10 @@ static bool rex_look(RexCtx& c, uint32_t pc, uint32_t sp) {
   bool m = false;
   RexCtx sc = c;  // 共享 caps/subject；步数预算累计
   sc.full_anchor = false;  // fullmatch 的到尾判定只作用于主程序（前瞻子程序独立验收）
+  // 总额预算不带入子程序（2026-11-28 批次5A-A3）：变宽后顾本身就是 O(sp²) 的合法工作量，
+  // 记入 step_total 会在中等长度主串上误伤（368/392 的 400×a 用例实锤）。子程序仍受单起点
+  // RE_STEP_LIMIT 约束——主上下文的 steps 随写回继续累计，总额度耗尽时由外层触发
+  sc.step_total = UINT64_MAX;
   sc.prog = &sub;
   if (!behind) {
     sc.steps = c.steps; sc.depth = c.depth;
@@ -951,7 +1122,9 @@ static bool rex_look(RexCtx& c, uint32_t pc, uint32_t sp) {
 }
 
 static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {
-  if (++c.steps > RE_STEP_LIMIT || ++c.depth > RE_DEPTH_LIMIT) {
+  // 单起点上限（steps 自 step_base 起算）+ 总额预算（per_start_reset 族无总额——见 RexCtx 注）
+  if (++c.steps - c.step_base > RE_STEP_LIMIT || (!c.per_start_reset && c.steps > c.step_total) ||
+      ++c.depth > RE_DEPTH_LIMIT) {
     c.depth--;
     pyl_error(*re_vm_slot(), EXC_RUNTIME,
               "regex backtrack/depth limit exceeded (pathological pattern?)");
@@ -1111,23 +1284,73 @@ static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {
 struct SubjV { const char* p; uint32_t n; bool is_b; };
 
 // ---------------- 匹配驱动 ----------------
+// 整次搜索的总额外步数预算 = RE_STEP_LIMIT + RE_STEP_PER_POS × 候选起点数（见 re_search_from）。
+// 自然文本上常见模式每起点只要几步到几十步；均摊超过千步的模式本就病态
+constexpr uint64_t RE_STEP_PER_POS = 1024;
+
 // search：自 start 逐起点；首指令 BOI（^ 无 M）时仅起点 0 可能成功
 //（v0.11：入参 str|bytes 视图——引擎本按字节匹配）
+// 候选起点跳跃（2026-11-28 批次5A-A3；CPython SRE(search) 的 INFO 块同型）：
+//   · 主串剩余不足 min_len → 直接判空；最晚起点相应收缩（limit）
+//   · 有字面前缀 → strfind::fastsearch（eb112df 移植）直接定位下一处候选，不逐起点调匹配器
+//   · 无前缀但有首字节候选集 → 按位图跳过
+//   · 纯字面量模式（无捕获组）→ 不进匹配器
+// 引擎按字节匹配；前缀首字节若是 UTF-8 多字节序列的首字节则不可能是续字节，命中处必是码点边界。
+// 步数预算：每起点的 RE_STEP_LIMIT 照旧，另加整次搜索的总额外预算——原先每起点重置，
+// 各起点都差一点不到上限的模式可耗 起点数×上限 步（ReDoS 窗）
 static bool re_search_from(VM& vm, const RegexProg& prog, const SubjV& s, uint32_t start, int32_t* caps) {
   ReVmGuard g(vm);
-  bool anchored = !prog.code_op.empty() && prog.code_op[0] == R_BOI;
+  if (start > s.n) start = s.n;
+  const uint32_t plen = (uint32_t)prog.prefix.size();
+  if (s.n - start < prog.min_len) return false;
+  if (prog.literal) {  // 纯字面量：整段匹配即前缀本身（ngroups == 0，caps 仅 2 槽）
+    int64_t r = strfind::fastsearch(s.p + start, (int64_t)(s.n - start), (const char*)prog.prefix.data(),
+                                    (int64_t)plen, INT64_MAX, strfind::FAST_SEARCH);
+    if (r < 0) return false;
+    caps[0] = (int32_t)(start + r);
+    caps[1] = (int32_t)(start + r + plen);
+    return true;
+  }
+  const bool anchored = !prog.code_op.empty() && prog.code_op[0] == R_BOI;
+  // 最晚候选起点：空匹配合法（min_len 为 0 或模式可能零宽匹配时最晚起点就是 n）。前缀跳
+  // 过的定位本身保证 pos ≤ n（fastsearch 的窗口），仅需防越过后按情形夹回：零宽可能 → n；
+  // 否则 n - min_len（min_len ≥ 1 时模式必然消费字符）
+  const bool may_empty = prog.min_len == 0;
+  const uint32_t limit = may_empty ? s.n : s.n - prog.min_len;
   RexCtx ctx;
   ctx.s = (const uint8_t*)s.p;
   ctx.n = s.n;
   ctx.prog = &prog;
   ctx.caps = caps;
-  for (uint32_t pos = start; pos <= s.n; pos++) {
+  ctx.per_start_reset = prog.per_start_reset;
+  if (!prog.per_start_reset)
+    ctx.step_total = RE_STEP_LIMIT + RE_STEP_PER_POS * (uint64_t)(limit - start + 1);
+  uint32_t pos = start;
+  while (pos <= limit) {
+    if (!anchored) {
+      if (plen) {
+        int64_t r = strfind::fastsearch(s.p + pos, (int64_t)(s.n - pos), (const char*)prog.prefix.data(),
+                                        (int64_t)plen, INT64_MAX, strfind::FAST_SEARCH);
+        if (r < 0) return false;
+        pos += (uint32_t)r;
+        if (pos > limit) return false;
+      } else if (prog.has_first_set) {
+        while (pos <= limit && !bm_has(prog.first_set, (uint8_t)s.p[pos])) pos++;
+        if (pos > limit) return false;
+      }
+    }
     for (uint32_t i = 0; i < 2 * (prog.ngroups + 1); i++) caps[i] = -1;
     caps[0] = (int32_t)pos;
-    ctx.steps = 0;
+    if (prog.per_start_reset) {
+      ctx.steps = 0;  // 旧语义：每起点一份预算（单起点成本无界的模式）
+      ctx.step_base = 0;
+    } else {
+      ctx.step_base = ctx.steps;  // steps 累计不重置（总额预算族）
+    }
     ctx.depth = 0;
     if (rex_exec(ctx, 0, pos)) return true;
     if (anchored) return false;
+    pos++;
   }
   return false;
 }
@@ -1191,6 +1414,7 @@ static Value re_do_match(VM& vm, Regex* re, Value subj, int mode) {
   SubjV sv = subj_view(vm, subj, "subject");
   std::vector<int32_t> caps(2 * (prog->ngroups + 1));
   bool ok = false;
+  if (sv.n < prog->min_len) return VAL_NONE;  // 放不下最小匹配（批次5A-A3）
   if (mode == 0 || mode == 2) {
     ReVmGuard g(vm);
     RexCtx ctx;
@@ -1211,9 +1435,11 @@ static Value re_do_match(VM& vm, Regex* re, Value subj, int mode) {
   return make_match(vm, re, subj, caps.data());
 }
 
-// 全部匹配迭代（findall/finditer/sub/split 共用）；空匹配推进 +1（CPython 语义）
+// 全部匹配迭代（findall/finditer/sub/split 共用）；空匹配推进 +1（CPython 语义）。
+// 回调返回 false = 不再需要后续匹配，立即停止扫描（2026-11-28 批次5A-A3）：sub 达到 count、
+// split 达到 maxsplit 之后余下主串本就整体拼回，原先却仍逐轮搜索到结尾
 static void re_iter_all(VM& vm, Regex* re, const SubjV& sv,
-                        const std::function<void(const int32_t*, uint32_t)>& fn) {
+                        const std::function<bool(const int32_t*, uint32_t)>& fn) {
   const RegexProg* prog = (const RegexProg*)re->prog;
   std::vector<int32_t> caps(2 * (prog->ngroups + 1));
   uint32_t pos = 0;
@@ -1223,7 +1449,7 @@ static void re_iter_all(VM& vm, Regex* re, const SubjV& sv,
     if (!re_search_from(vm, *prog, sv, pos, caps.data())) break;
     uint32_t m0 = (uint32_t)caps[0];
     uint32_t m1 = caps[1] >= (int32_t)m0 ? (uint32_t)caps[1] : m0;
-    fn(caps.data(), prog->ngroups);
+    if (!fn(caps.data(), prog->ngroups)) break;
     if (m1 == m0) {
       // 空匹配推进一个字符（2026-11-26，中低危清单）：str 主串按 UTF-8 跳过续字节——原先推进
       // 一个字节，落点切在多字节字符中间，sub/split 的分段成了坏字符
@@ -1353,6 +1579,7 @@ static Value rn_findall(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     }
     s.set(pin_it, item);  // push 前临时根
     list_push(vm, out, item);
+    return true;
   });
   return v_ptrv(out);
 }
@@ -1370,6 +1597,7 @@ static Value rn_finditer(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     Value m = make_match(vm, re, subj, caps);
     s.set(pin_m, m);
     list_push(vm, out, m);
+    return true;
   });
   return v_ptrv(out);
 }
@@ -1404,8 +1632,9 @@ static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   uint32_t last = 0, done = 0;
   s.keep(subj);
   RootScope::Slot pin_m = s.slot(VAL_NONE);
-  re_iter_all(vm, re, sv, [&](const int32_t* caps, uint32_t ng) {
-    if (count < 0 || (count > 0 && done >= (uint64_t)count)) return;  // 0 = 不限；负数 = 零次（同 rn_split）
+  re_iter_all(vm, re, sv, [&](const int32_t* caps, uint32_t ng) -> bool {
+    // 0 = 不限；负数 = 零次（同 rn_split）。已达上限：余下主串由循环后的 tail 拼回——停止扫描
+    if (count < 0 || (count > 0 && done >= (uint64_t)count)) return false;
     sb.put(vm, sv.p + last, (uint32_t)caps[0] - last);
     Value m = make_match(vm, re, subj, caps);
     s.set(pin_m, m);
@@ -1432,6 +1661,7 @@ static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     }
     done++;
     last = caps[1] >= caps[0] ? (uint32_t)caps[1] : (uint32_t)caps[0];
+    return count <= 0 || done < (uint64_t)count;  // 够数即停：不再找下一个匹配
   });
   if (sv.n > last) sb.put(vm, sv.p + last, sv.n - last);
   if (sv.is_b) {  // bytes 模式：缓冲直转 bytes
@@ -1455,11 +1685,10 @@ static Value rn_split(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   s.keep(v_ptrv(out));
   RootScope::Slot pin_it = s.slot(VAL_NONE);
   uint32_t last = 0, nsplits = 0;
-  bool stop = false;
-  re_iter_all(vm, re, sv, [&](const int32_t* caps, uint32_t ng) {
-    if (stop) return;
-    // 0 = 不限；负数 = 零次（CPython 3.12 同：re.split(p, s, -1) 不切、re.sub(p, r, s, -1) 不换）
-    if (maxsplit < 0 || (maxsplit > 0 && nsplits >= (uint64_t)maxsplit)) { stop = true; return; }
+  re_iter_all(vm, re, sv, [&](const int32_t* caps, uint32_t ng) -> bool {
+    // 0 = 不限；负数 = 零次（CPython 3.12 同：re.split(p, s, -1) 不切、re.sub(p, r, s, -1) 不换）。
+    // 已达上限：余下主串是循环后的 tail——停止扫描
+    if (maxsplit < 0 || (maxsplit > 0 && nsplits >= (uint64_t)maxsplit)) return false;
     Value piece = subj_slice(vm, subj, (int32_t)last, caps[0]);
     s.set(pin_it, piece);
     list_push(vm, out, piece);
@@ -1472,6 +1701,7 @@ static Value rn_split(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     }
     nsplits++;
     last = caps[1] >= caps[0] ? (uint32_t)caps[1] : (uint32_t)caps[0];
+    return maxsplit <= 0 || nsplits < (uint64_t)maxsplit;  // 够数即停
   });
   Value tail = subj_slice(vm, subj, (int32_t)last, (int32_t)sv.n);
   s.set(pin_it, tail);
@@ -1660,6 +1890,7 @@ Value re_compile_wrapped(VM& vm, Value pat, uint32_t flags) {
     delete prog;
     throw_re_error(em.err);
   }
+  re_compute_info(*prog, ast);  // search 的候选起点跳跃信息（批次5A-A3）
   re->pattern = pat;
   re->flags = flags;
   re->prog = prog;
