@@ -3484,6 +3484,29 @@ Coroutine* pyl_new_coroutine(VM& vm, Value func, List* args) {
   return co;
 }
 
+// 生成器/协程死亡出口公共体（pyl_resume 四处：未启动 throw 注入 / 首帧 bind_args
+// 错误 / 未捕获错误传播 / 正常耗尽）：置 DEAD、值挂 barrier、切回恢复者、死亡即清
+// 三连、收养值返回。err=true 走错误路径（err_flag=1、errored 复位、*errored=true）
+static Value co_die_exit(VM& vm, Coroutine* co, Coroutine* caller, ResumeFrame* prev,
+                         Value val, bool err, bool* errored) {
+  co->status = CO_DEAD;
+  co->yield_value = val;
+  gc_barrier(vm, (GCObject*)co, val);
+  co->err_flag = err ? 1 : 0;
+  if (err) vm.err_pending = 0;
+  vm.co = caller;
+  vm.co->status = CO_RUNNING;
+  vm.resume_top = prev;
+  *errored = err;
+  // 死亡即清（2026-11-28 协程回收轮·提交1）：收养后返回值只活在调用方——被引用的
+  // 死生成器不再钉住返回值可达图；pending_exc/resume_arg 同清（死后无读点，已核实）
+  Value r = keep_adopt(vm, co->yield_value);
+  co->yield_value = VAL_NONE;
+  co->pending_exc = VAL_NONE;
+  co->resume_arg = VAL_NONE;
+  return r;
+}
+
 Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
   // 「传不钉」契约（2026-11-25）：到下方 `co->resume_arg = arg` 之前不得有任何重入
   //（arg 写入协程字段才成根——gc_trav_coroutine 扫它）。此前只许 pyl_error / pyl_make_exc
@@ -3548,22 +3571,7 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
       co->gen_func = VAL_NONE;
       co->gen_args = nullptr;
       stack_shrink_top(co, 0);
-      co->status = CO_DEAD;
-      co->yield_value = vm.err;
-      gc_barrier(vm, (GCObject*)co, co->yield_value);
-      co->err_flag = 1;
-      vm.err_pending = 0;
-      vm.co = rf.caller;
-      vm.co->status = CO_RUNNING;
-      vm.resume_top = rf.prev;
-      *errored = true;
-      // 死亡即清（2026-11-28 协程回收轮·提交1）：收养后返回值只活在调用方——被引用的
-      // 死生成器不再钉住返回值可达图；pending_exc/resume_arg 同清（死后无读点，已核实）
-      Value r_dead = keep_adopt(vm, co->yield_value);
-      co->yield_value = VAL_NONE;
-      co->pending_exc = VAL_NONE;
-      co->resume_arg = VAL_NONE;
-      return r_dead;
+      return co_die_exit(vm, co, rf.caller, rf.prev, vm.err, true, errored);
     }
     // 【审计 P0 2026-11-22】首启 bind_args 错误窗口接管：此刻 vm.co 已切到本协程、
     // rf 已压栈，pyl_error（缺参/坏 kw/默认值 thunk 抛）若落**恢复者** recover，
@@ -3592,21 +3600,8 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
         stack_shrink_top(co, (uint32_t)(bad->func - co->stack));
         ci_free(vm, bad);
       }
-      co->status = CO_DEAD;
-      co->yield_value = vm.err;
-      gc_barrier(vm, (GCObject*)co, co->yield_value);
-      co->err_flag = 1;
-      vm.err_pending = 0;
-      vm.co = rf.caller;
-      vm.co->status = CO_RUNNING;
-      vm.resume_top = rf.prev;
-      *errored = true;
-      // 死亡即清（同上提交1）：首帧错误值收养后即清
-      Value r_dead = keep_adopt(vm, co->yield_value);
-      co->yield_value = VAL_NONE;
-      co->pending_exc = VAL_NONE;
-      co->resume_arg = VAL_NONE;
-      return r_dead;  // 首帧出错在进入调度之前，层水位没切过，不用恢复
+      // 首帧出错在进入调度之前，层水位没切过，不用恢复
+      return co_die_exit(vm, co, rf.caller, rf.prev, vm.err, true, errored);
     }
     List* la = co->gen_args;
     uint32_t n = la ? la->size : 0;
@@ -3639,37 +3634,10 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
     r = pylV_execute(vm, co->pc, &co->base_ci);
     keep_layer_restore(vm, rf.keep_mark0, rf.exec_depth0);
   }
-  if (vm.err_pending) {  // 未捕获错误经生成器边界向恢复者传播
-    co->status = CO_DEAD;
-    co->yield_value = vm.err;
-    gc_barrier(vm, (GCObject*)co, co->yield_value);  // v0.10
-    co->err_flag = 1;
-    vm.err_pending = 0;
-    vm.co = rf.caller;
-    vm.co->status = CO_RUNNING;
-    vm.resume_top = rf.prev;
-    *errored = true;
-    // 死亡即清（同上提交1）：错误值收养后即清
-    Value r_dead = keep_adopt(vm, co->yield_value);
-    co->yield_value = VAL_NONE;
-    co->pending_exc = VAL_NONE;
-    co->resume_arg = VAL_NONE;
-    return r_dead;
-  }
-  // 正常 return：生成器耗尽
-  co->status = CO_DEAD;
-  co->yield_value = r;
-  gc_barrier(vm, (GCObject*)co, r);  // v0.10
-  co->err_flag = 0;
-  vm.co = rf.caller;
-  vm.co->status = CO_RUNNING;
-  vm.resume_top = rf.prev;
-  *errored = false;
-  // 死亡即清（同上提交1）：返回值已由 r 收养，死生成器不再钉住返回值可达图
-  co->yield_value = VAL_NONE;
-  co->pending_exc = VAL_NONE;
-  co->resume_arg = VAL_NONE;
-  return keep_adopt(vm, r);
+  if (vm.err_pending)  // 未捕获错误经生成器边界向恢复者传播
+    return co_die_exit(vm, co, rf.caller, rf.prev, vm.err, true, errored);
+  // 正常 return：生成器耗尽（返回值已由收养方持有，死生成器不再钉住可达图）
+  return co_die_exit(vm, co, rf.caller, rf.prev, r, false, errored);
 }
 
 // ============================================================
