@@ -1,0 +1,44 @@
+# 453_cogen_churn — 生成器翻搅下的回收正确性(2026-11-28 协程回收轮)。
+# 大量创建/部分消费/耗尽/弃置交错,弱引用计数核验回收量精确:300 轮各留一个
+# 活口(末轮活口仍被引用),其余 299 个必须收走——多收=活口误收(235 族症状),
+# 少收=回收失效。翻搅收进函数作用域:模块级寄存器滞留(既有口径,内存管理.md
+# §回收语义)会多保活一个死生成器,函数返回即释放,计数才与 CPython 对齐。
+import gc
+import weakref
+
+
+def gen(n, tag):
+    acc = []
+    for i in range(n):
+        acc.append(tag)
+        yield acc, i
+
+
+def churn():
+    alive = None
+    refs = []
+    for round_ in range(300):
+        for k in range(40):
+            g = gen(5, round_)
+            if k == 0:
+                if alive is not None:
+                    refs.append(weakref.ref(alive))  # 上一轮活口本轮弃置
+                alive = g
+            next(g)
+            try:
+                next(g)
+            except StopIteration:
+                pass
+        for _ in range(3):
+            try:
+                next(alive)
+            except StopIteration:
+                alive = gen(9, round_)
+    refs.append(weakref.ref(alive))
+    return refs
+
+
+refs = churn()
+gc.collect()
+print('dead refs collected:', sum(1 for r in refs if r() is None), '/', len(refs))
+print('done', True)

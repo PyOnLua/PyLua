@@ -5,7 +5,8 @@
 // v1 策略：minor STW（幼年分代 + 写屏障记忆集），major STW 全量；
 // 压测模式每次分配做完整回收。M5+ 预留 major 增量化。
 // v0.12 P1-P4（对标 Lua 5.4）：AGE 龄化两轮晋升 + minor 分区清扫（幼年=链头段，
-// 幸存分区重链）+ co_roots 协程根链 + resume 去龄/增量重灰 + 步进参数化
+// 幸存分区重链）+ co_roots 协程弱枚举（2026-11-28 回收轮：可达才重扫，仿 Lua
+// grayagain；运行链 vm.co/prev 显式根）+ 步进参数化
 // （minor_frac_pct/stepmul_pct，gc.set_threshold）+ __del__ 终结（无复活语义）。
 
 #include "../pyl.h"
@@ -220,8 +221,9 @@ static const char*  g_gc_names[T_COUNT];
     }
   }
   {  // 根集数组/协程值字段反扫（2026-11-23 N=757 案扩）：对象图与栈槽均无持有者时，
-     // 悬垂引用只能位于根集裸数组（co_roots/open_upvals/compile_roots/small_int_strs/
-     // strtab/finals/weak_pending）或协程五值字段（gen_func/gen_args/resume_arg/
+     // 悬垂引用只能位于根集裸数组（open_upvals/compile_roots/small_int_strs/
+     // strtab/finals/weak_pending；co_roots 2026-11-28 起是弱枚举，sweep_release
+     // 同步摘除——悬挂即摘除缺口）或协程五值字段（gen_func/gen_args/resume_arg/
      // yield_value/pending_exc——gc_trav_coroutine 同口径）
     {  // 协程五值字段（协程活而字段悬垂=零命中签名）
       Coroutine* cs[65]; int nc = 0;
@@ -589,24 +591,16 @@ static void gc_mark_roots(VM& vm, bool minor) {
 #endif
   for (uint32_t i = 0; i < vm.main_co.stack_top && i < vm.main_co.stacksize; i++)
     gc_mark_value(vm, vm.main_co.stack[i]);
-  // ============ 协程永续重扫（2026-11-22 结构化，Lua 5.4 lgc.c traversethread →
-  // grayagain 同型）============
-  // 结构规则：协程栈无写屏障 → 根扫描对全部协程**直接遍历栈，与龄/色解耦**。
-  // 235 族根因（法证轮定案）由此从"被补偿"变"结构上不可能"：原三重补偿
-  //（co_roots 黑亦强制重灰 + B3 挂起不晋升 + touch 去龄同清色）全部退役——
-  // 去龄事件原地 OLD→SURVIVAL 破坏"幼年=链头前缀"不变式 → 协程滞留老年代区
-  // 物理位 → sweep_young 边界扫描失配 → 颜色复位遗漏 → black 残留 → 整栈失扫
-  // → 栈上幼年值被 minor 误收（got 读已释放内存）。龄/色不再门控重扫后，残留/
-  // 滞留与否均不影响正确性。
-  // 纪律：① mark_obj_gray(co) 保**对象本体**入活集（直接遍历只标栈内容不标
-  // 本体；其 OLD/黑早退=已安全，幂等）；② 执行链环（原 v0.12 P1"OLD 运行协程
-  // 栈保扫"）整体退役——链上协程同在 co_roots，无条件遍历已覆盖；③ minor 与
-  // major（start+atomic 两次）共用本循环——增量窗口内 resume/栈写的收敛点
-  // 本就在 atomic 重扫。
-  for (uint32_t i = 0; i < vm.gc.co_roots_n; i++) {
-    GCObject* co = vm.gc.co_roots[i];
-    mark_obj_gray(vm, co);        // 对象本体存活（幂等早退=已安全）
-    traverse_obj(vm, co, false);  // 栈内容：每轮直接重扫（龄/色无关）
+  // ============ 运行链显式根（2026-11-28 协程回收轮）============
+  // vm.co 与 co->prev 恢复链此前不是任何 GC 边（rf.caller 是 C 栈局部、prev 不入
+  // trav），存活全靠旧结构规则"co_roots 全员每轮标活"。co_roots 改弱枚举后，这里
+  // 是运行中/挂起在恢复链上的协程的结构保证——被恢复方的 Value 虽按"可达性链
+  // 不变式"钉在恢复者栈槽（MSELF/ARG/R(A)/pin），恢复者自身的存活从此处闭环。
+  // main_co 非堆对象（栈已直扫），链上遇到即止。
+  if (vm.co && vm.co != &vm.main_co) {
+    mark_obj_gray(vm, (GCObject*)vm.co);
+    for (Coroutine* p = vm.co->prev; p && p != &vm.main_co; p = p->prev)
+      mark_obj_gray(vm, (GCObject*)p);
   }
   if (vm.builtins) gc_mark_value(vm, v_ptrv(vm.builtins));
   for (uint32_t i = 0; i < vm.compile_roots_n; i++)  // 编译期常量挂根（NK_Bytes 窗口）
@@ -829,6 +823,37 @@ static inline bool gc_is_dying(VM& vm, GCObject* o, bool minor) {
   return dead;
 }
 
+// ============ 协程弱枚举重扫（2026-11-28 回收轮，Lua 5.4 grayagain 语义）============
+// 承袭 2026-11-22 永续重扫的 235 保证、把"全员"收窄为"活者"：协程栈无写屏障
+// → 凡活着的协程每轮直接遍历栈、与龄/色解耦（去龄/滞留/黑残留不再影响正确性
+// ——235 族根因的免疫面）。co_roots 自此是**弱枚举**：不再标活任何成员，协程
+// 本体活性交常规可达性标记；不可达协程（挂起即弃/死/OLD）随 sweep 回收
+//（gc_free_coroutine 关 open upvalue→放栈→CallInfo 归池），此前"永不成回收"
+// 是有意取舍、就此作废（用户裁定 2026-11-28：仿 Lua 可达才重扫）。
+// 相位义务三档（与 weakref 判活同构——propagate 后、sweep 前用 gc_is_dying）：
+//   gc_minor（atomic=false）：全量 traverse 但**不标本体**——OLD 本体 minor 判死
+//     谓词本不成立（收不走，无需标），幼年本体由常规标记覆盖（引用边可见）；
+//     标本体反而会把不可达协程标黑，致盲 major atomic 的过滤（minor 与增量
+//     major 交错运行，gc.cpp:1104 状态机注释）。栈上幼年值的保护不靠本体标记
+//     而靠 traverse——235 保证等价保留。
+//   major_start：不枚举（正常传播建立可达性；增量窗口内 resume/栈写的收敛点
+//     在 atomic）。
+//   major_atomic（atomic=true）：灰栈已空、标记完备。!gc_is_dying 才 mark+traverse
+//     ——活协程栈的收敛重扫（235 收敛点原位保留）；dying 者保持旧白，交
+//     sweep_full 收走。CO_DEAD 三档全跳：死亡即清字段（提交 72cf981）后无可
+//     保护内容，本体活性交常规标记（被引用则活）。
+// 未引用挂起生成器回收时**静默释放**（不跑 finally/GeneratorExit，用户裁定
+// 2026-11-28——仿 Lua；与 CPython close-on-collect 的偏差记档已知问题.md）。
+static void gc_rescan_coroutines(VM& vm, bool atomic) {
+  for (uint32_t i = 0; i < vm.gc.co_roots_n; i++) {
+    Coroutine* co = (Coroutine*)vm.gc.co_roots[i];
+    if (co->status == CO_DEAD) continue;
+    if (atomic && gc_is_dying(vm, (GCObject*)co, false)) continue;
+    if (atomic) mark_obj_gray(vm, (GCObject*)co);  // 幂等早退=已安全
+    traverse_obj(vm, (GCObject*)co, false);  // 栈内容：直接重扫（龄/色无关）
+  }
+}
+
 // ---- v0.12 P4：__del__ 终结（无复活语义）----
 // 队（alloc_fn 托管；drain 前 GC 不运行——gc 入口先 drain，无回收窗口）
 // 返回 false=扩容拿不到内存、未入队（旧块完好）。调用方据此不终结：对象保活、下轮重试
@@ -969,6 +994,19 @@ static void sweep_release(VM& vm, GCObject* o) {
       }
       }
   if (o->tt == T_COROUTINE) {  // P1-4：协程根链摘除（swap-remove；协程量级小）
+#ifdef PYLUA_APICHECK
+    {  // 2026-11-28 回收轮：运行链协程永不可回收——vm.co/prev 链是结构根（gc_mark_roots）
+      Coroutine* dying = (Coroutine*)o;
+      for (Coroutine* p = vm.co; p; p = (p == &vm.main_co) ? nullptr : p->prev) {
+        if (p == dying) {
+          fprintf(stderr,
+                  "[apicheck] sweep_release: 运行链协程被回收 co=%p status=%u\n",
+                  (void*)o, (unsigned)((Coroutine*)o)->status);
+          abort();
+        }
+      }
+    }
+#endif
     GC& g = vm.gc;
     for (uint32_t i = 0; i < g.co_roots_n; i++)
       if (g.co_roots[i] == o) { g.co_roots[i] = g.co_roots[--g.co_roots_n]; break; }
@@ -1119,6 +1157,7 @@ static bool major_start(VM& vm) {
 
 static void major_atomic(VM& vm) {
   gc_mark_roots(vm, false);  // 重扫根：增量窗口内被栈新引用的对象补灰
+  gc_rescan_coroutines(vm, true);  // 弱枚举收敛点：活协程重扫，不可达者交 sweep_full
   propagate_all(vm, false);
   gc_clear_dead_stack_slices(vm);  // Lua ② atomic 死区清写（sweep 释放后残值不再可被圈回活窗）
   gc_clear_weakrefs(vm, false);  // v0.12 weakref：本轮将死 referent 清空（sweep 前）
@@ -1237,6 +1276,7 @@ void gc_minor(VM& vm) {
   g.in_minor = 1;
   g.gray_n = 0;
   gc_mark_roots(vm, true);
+  gc_rescan_coroutines(vm, false);  // 弱枚举：全量 traverse 保栈上幼年值，不标本体（防致盲 atomic 过滤）
   // TOUCHED 双缓冲（v0.12 P1 补丁，Lua touched1/touched2 同型）：t1=本轮新触碰、
   // t2=上轮触碰。OLD 容器新写入的 SURVIVAL 子对象须连续两轮重扫（至其晋升 OLD），
   // 单轮重扫会令其在 TOUCH 消费后的下一个 minor 裸奔——被误收（weakref r 悬空真因）

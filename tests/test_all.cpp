@@ -1070,6 +1070,10 @@ static void test_gc_coroots_oom() {
   uint32_t p_mk = gc_pin(*vm, mk);
   CHECK(pyl_pcall(*vm, mk, nullptr, 0, &out) == 0);  // 预热：栈容量/帧链就绪
   CHECK(v_is_ptr(out) && v_ptr(out)->tt == T_COROUTINE);
+  // 2026-11-28 协程回收轮：不可达协程随 sweep 摘出 co_roots（弱枚举）——out 是裸 C
+  // 局部非根，热身协程会在后续调用内的 minor 被收走，co_roots_n 随之缩容，白盒前提
+  // "cap=n ⇒ 下次登记必扩容"失守（扩容永不发生、hit 恒假）。钉住热身者稳定前提。
+  uint32_t p_warm = gc_pin(*vm, out);
   bool hit = false;
   for (long k = 1; k <= 8 && !hit; k++) {
     uint32_t cap = vm->gc.co_roots_cap = vm->gc.co_roots_n;  // 白盒：下一次登记必扩容
@@ -1085,6 +1089,7 @@ static void test_gc_coroots_oom() {
   CHECK(pyl_pcall(*vm, mk, nullptr, 0, &out) == 0);  // 内存恢复后 VM 仍可用
   CHECK(v_is_ptr(out) && v_ptr(out)->tt == T_COROUTINE);
   gc_unpin(*vm, p_mk);
+  gc_unpin(*vm, p_warm);
   gc_unpin(*vm, p_env);
   vm_destroy(vm);
   mark("[gco] done\n");

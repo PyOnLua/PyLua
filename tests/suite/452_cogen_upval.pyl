@@ -1,0 +1,61 @@
+# 452_cogen_upval — 协程回收时其栈上 open upvalue 正确关闭(2026-11-28 协程回收轮)。
+# gc_free_coroutine 的既有路径:先把指向本协程栈的 open upvalue 落值(u->closed=*slot)
+# 再放栈——生成器被回收后,跨出其帧的闭包仍读到正确值;yield from 中途弃链
+# 挂起的嵌套生成器整链回收无崩溃。CPython 同构(cell 独立于 frame 清理)。
+import gc
+import weakref
+
+
+def gen():
+    x = [42]
+    def get():
+        return x
+    yield get
+    yield x
+
+
+def run():
+    g = gen()
+    get = next(g)  # g 挂起,x 在 g 的帧上;get 闭包持 g 栈内 open upvalue
+    return get, weakref.ref(g)
+
+
+get, rg = run()
+gc.collect()
+print(rg() is None)
+print(get() == [42])
+
+
+def inner():
+    yield 1
+    yield 2
+
+
+def outer():
+    yield 0
+    v = yield from inner()
+    yield v
+
+
+def run2():
+    g = outer()
+    next(g)  # 0
+    next(g)  # 1 —— 经 yield from 挂在 inner 里
+    return weakref.ref(g)
+
+
+r2 = run2()
+gc.collect()
+print(r2() is None)
+
+# 复活路径不受影响:同型生成器保持引用时闭包照常
+def run3():
+    g = gen()
+    get = next(g)
+    return g, get
+
+
+g3, get3 = run3()
+gc.collect()
+print(get3() == [42])
+print(list(g3))

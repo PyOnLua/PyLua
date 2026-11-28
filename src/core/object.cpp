@@ -4555,6 +4555,9 @@ bool pyl_iternext(VM& vm, Value iter, Value* out) {
     return true;
   }
   if (o->tt == T_COROUTINE) {
+    // 本分支不设 PinGuard（与 T_NATITER 不同形，2026-11-28 回收轮核定）：resume 期间
+    // 协程即 vm.co——gc_mark_roots 的运行链显式根保活；resume 返回到 status 读点
+    // 之间无 GC 点。若此窗口未来插入分配/重入，须先钉 iter（FORITER 槽位即根）。
     Coroutine* co = (Coroutine*)o;
     if (co->status == CO_DEAD) return false;
     bool errored = false;

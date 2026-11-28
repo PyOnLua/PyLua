@@ -1,0 +1,61 @@
+# 451_cogen_reclaim — 不可达协程随 GC 回收(2026-11-28 协程回收轮·提交2)。
+# co_roots 弱枚举(Lua grayagain 语义:可达才重扫):耗尽/挂起即弃/从未启动的
+# 生成器,丢引用后 gc.collect() 收走——与 CPython 同构(此前实现永不回收,
+# 用户裁定改仿 Lua)。活的挂起生成器不受影响(291_gc_age 另行覆盖)。
+# 回收时静默释放(不跑 finally/GeneratorExit),记档已知问题.md。
+# 显式 gc.collect():引用计数即时回收(CPython)与安全点回收(本实现)的既有
+# 口径差,同 333_keep_semantics。
+import gc
+import weakref
+
+stress = hasattr(gc, 'stress_on')
+if stress:
+    gc.stress_on()
+
+
+def gen(n):
+    for i in range(n):
+        yield i
+
+
+def exhausted():
+    g = gen(2)
+    for _ in g:
+        pass
+    return weakref.ref(g)
+
+
+def suspended():
+    g = gen(10)
+    next(g)
+    return weakref.ref(g)
+
+
+def never_started():
+    g = gen(3)
+    return weakref.ref(g)
+
+
+ra = exhausted()
+rb = suspended()
+rc = never_started()
+gc.collect()
+print(ra() is None)
+print(rb() is None)
+print(rc() is None)
+
+# 存活者跨回收照常恢复
+def live():
+    g = gen(4)
+    next(g)
+    return g, weakref.ref(g)
+
+
+g, rg = live()
+gc.collect()
+print(rg() is g)
+print(next(g))
+print(list(g))
+
+if stress:
+    gc.stress_off()
