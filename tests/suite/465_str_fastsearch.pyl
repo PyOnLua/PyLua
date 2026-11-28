@@ -1,0 +1,24 @@
+# 465 — str 搜索族 fastsearch（2026-11-28：CPython 3.15.2 fastsearch 移植收口）
+# find/rfind/index/rindex/count/split/rsplit/partition/rpartition/replace/in 全形态，
+# 含周期长针（two-way 分支）、窗口参数、非 ASCII；期望值由 CPython 3.15.2 生成
+s = "a,bb,ccc,,dd,a" * 50
+u = "苹果，香蕉，苹果梨，" * 30
+big = ("ab" * 20000) + "结尾"
+print(s.find(","), s.rfind(","), s.find(",", 7), s.rfind(",", 0, 100))
+print(s.index("ccc"), u.index("香蕉"), u.rindex("苹果"))
+print(s.count(","), s.count(",,", 0, 40), u.count("苹果"), big.count("ab" * 40))
+print(s.split(",", 3), s.rsplit(",", 3)[0], len(s.split(",")), len(big.split("ab")))
+print(u.split("，", 2), u.rsplit("苹果", 1)[0])
+print(s.partition(",,"), s.rpartition("a"))
+print(u.partition("香蕉"), big.rpartition("结尾")[0][-3:])
+print(s.replace(",,", ";"), s.replace("a", "你", 4))
+print(big.replace("ab" * 41, "ZZ"), "aaa".replace("aa", "b"))
+print("香蕉" in u, "苹果梨" in u, "不存在" in u, "" in u)
+print("结尾" in big, ("ab" * 41) in big, ("ab" * 40 + "c") in big)
+print(big.find("结尾"), big.rfind("结尾"), big.find("ab" * 41 + "c"))
+try:
+    s.index("zz")
+except ValueError as e:
+    print("VE", e)
+print("你好世界".find("世"), "你好世界".rfind("界"), "你好".count("好"))
+print("abc".startswith("", 4), "abc".find("", 4), "abc".count("", 4), "abc".find("", 3))
