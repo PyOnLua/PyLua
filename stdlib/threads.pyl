@@ -22,13 +22,16 @@ def channel(cap=0):
     '创建 channel（cap>0 有界：满则 send 等待至腾位/超时）'
     return __th_channel(cap)
 
+def _to_ms(timeout):
+    """timeout 秒 → native 侧毫秒参数（None → -1 恒等待）。"""
+    return -1 if timeout is None else int(timeout * 1000)
+
 def send(ch, v, timeout=None):
-    ms = -1 if timeout is None else int(timeout * 1000)
-    if not __th_send(ch, serialize.dumps(v), ms):
+    if not __th_send(ch, serialize.dumps(v), _to_ms(timeout)):
         raise ValueError('send on closed channel')
 
 def recv(ch, timeout=None):
-    ms = -1 if timeout is None else int(timeout * 1000)
+    ms = _to_ms(timeout)
     r = __th_recv(ch, ms)
     if r is None:
         raise Closed('channel closed')
@@ -55,7 +58,7 @@ def spawn(ref, args=(), channels=(), daemon=False):
                       list(channels), daemon)
 
 def join(t, timeout=None):
-    ms = -1 if timeout is None else int(timeout * 1000)
+    ms = _to_ms(timeout)
     if not __th_join(t, ms):
         raise RuntimeError('join timeout')
     r = __th_result(t)

@@ -11,6 +11,9 @@
 #     表达式里解析不了的那一段，如 list[Missing] → list[ForwardRef('Missing')]）
 
 
+import operator
+
+
 class _FormatMember:
     """Format 的成员：整数语义（可与 int 比较、int() 取值），有名字。"""
     def __init__(self, name, value):
@@ -47,16 +50,16 @@ class _FormatMember:
         return op(self._value_, other)
 
     def __lt__(self, other):
-        return self._cmp(other, lambda a, b: a < b)
+        return self._cmp(other, operator.lt)
 
     def __le__(self, other):
-        return self._cmp(other, lambda a, b: a <= b)
+        return self._cmp(other, operator.le)
 
     def __gt__(self, other):
-        return self._cmp(other, lambda a, b: a > b)
+        return self._cmp(other, operator.gt)
 
     def __ge__(self, other):
-        return self._cmp(other, lambda a, b: a >= b)
+        return self._cmp(other, operator.ge)
 
 
 class _FormatMeta(type):

@@ -222,15 +222,8 @@ def _format_decimal(self, spec):
                 if len(body) < p['width']:
                     body = s + '0' * (p['width'] - len(body)) + rest
         else:
-            fill = p['fill']
-            align = p['align'] if p['align'] else '>'
-            width = p['width']
-            if len(body) < width:
-                pad = fill * (width - len(body))
-                body = (pad + body) if align == '>' else \
-                       (body + pad if align == '<' else
-                        fill * ((width - len(body)) // 2) + body +
-                        fill * (width - len(body) - (width - len(body)) // 2))
+            # 显式 fill/align（或零旗标被显式对齐覆盖）的宽度填充：与 _pad 同三态
+            body = _pad(body, p, isneg, '>')
     return body
 
 _decimal._set_format_hook(_format_decimal)
