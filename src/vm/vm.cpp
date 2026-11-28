@@ -3370,6 +3370,34 @@ enter_loop:;
       if (vm.prof) prof_sample(vm);
       Value out;
       uint32_t _b = i_b(inst);
+      // 批次3a（2026-11-28）range 数值快路径：Iter{src=T_RANGE} 免 pyl_iternext 调用链
+      // 直取。值判据与 iter_builtin_next 同数学（value=start+pos*step 128 位算，
+      // 越过 stop 即耗尽）；int48 界内 v_int48 免装箱零分配（无 GC 点——R() 直写安全）
+      {
+        Value itv = R(i_a(inst));
+        if (v_is_ptr(itv) && v_ptr(itv)->tt == T_ITER) {
+          Iter* it = (Iter*)v_ptr(itv);
+          if (v_is_ptr(it->src) && v_ptr(it->src)->tt == T_RANGE) {
+            Range* r = (Range*)v_ptr(it->src);
+            __int128 v = (__int128)r->start + (__int128)it->pos * (__int128)r->step;
+            bool done = r->step > 0 ? v >= (__int128)r->stop : v <= (__int128)r->stop;
+            if (!done) {
+              int64_t iv = (int64_t)v;
+              if (i_fits48(iv)) {
+                R(_b) = v_int48(iv);  // 免装箱（无 GC 点——R() 直写安全）
+              } else {
+                // 罕见越界：pyl_int 分配可搬栈——恒稳写（R(_b)=pyl_int(...) 在 C++17
+                // 右先左后序下 lhs 经陈旧 base，REBASE 审计同型陷阱）
+                vm.co->ci->base[_b] = pyl_int(vm, iv);
+              }
+              it->pos += 1;
+              pc += 1;
+              VM_BREAK();
+            }
+            // 耗尽：落入下方通用路径（保持单一出口——JMP exit 协议不变）
+          }
+        }
+      }
       if (pyl_iternext(vm, R(i_a(inst)), &out, _b)) {  // B 轨 dst：命中写 out（shrink 轮实踩位）
         pc += 1;  // 有值：跳过随后的 JMP，进入循环体
       }

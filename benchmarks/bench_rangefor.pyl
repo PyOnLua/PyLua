@@ -1,0 +1,26 @@
+# bench_rangefor — FORITER range 数值快路径 A/B 专用（2026-11-28 批次3a）
+import time
+
+def range_loop(n):
+    acc = 0
+    for i in range(n):        # FORITER 快路径
+        acc += i
+    return acc
+
+def list_loop(li):            # 对照：list 迭代（走原 pyl_iternext 路径）
+    acc = 0
+    for x in li:
+        acc += x
+    return acc
+
+range_loop(100000)
+li = list(range(3000000))
+br = bl = 1e9
+cr = cl = 0
+for _ in range(3):
+    t0 = time.time(); cr = range_loop(3000000); dt = time.time() - t0
+    if dt < br: br = dt
+    t0 = time.time(); cl = list_loop(li); dt = time.time() - t0
+    if dt < bl: bl = dt
+print('range %.4f %d' % (br, cr))
+print('list  %.4f %d' % (bl, cl))
