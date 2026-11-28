@@ -44,16 +44,24 @@ class _CData(object):
     _kind_ = _K_VOID
     _size_ = 0
 
-    def __init__(self, value=None, _addr=None, _box=None):
-        if _addr is not None:
-            self._box = _box
-            self._addr = _addr
-            self._keep = None
-            return
-        b, a = _ctypes.make_buffer(max(self._sizeof_(), 1))
+    def _init_view(self, _addr, _box):
+        """外部视图初始化（_addr/_box 由持有方给定）——各族 __init__ 共用样板。"""
+        self._box = _box
+        self._addr = _addr
+        self._keep = None
+
+    def _init_alloc(self, size):
+        """自分配初始化：make_buffer 分配真 C 内存并挂 keepalive 盒。"""
+        b, a = _ctypes.make_buffer(size)
         self._box = b
         self._addr = a
         self._keep = None
+
+    def __init__(self, value=None, _addr=None, _box=None):
+        if _addr is not None:
+            self._init_view(_addr, _box)
+            return
+        self._init_alloc(max(self._sizeof_(), 1))
         if value is not None:
             self._set_value(value)
 
@@ -247,13 +255,19 @@ def _type_align(t):
     return a
 
 
+def _require_fields(cls, what):
+    """布局计算前置：取 _fields_ 声明，缺声明即报错（what='class'/'union' 为报错前缀）。"""
+    declared = getattr(cls, "_fields_", None)
+    if declared is None:
+        raise TypeError(what + " " + cls.__name__ + " must define _fields_")
+    return declared
+
+
 def _ensure_layout(cls, union=False):
     lay = getattr(cls, "_layout_", None)
     if lay is not None and lay.get("cls") is cls:
         return lay  # 自身已算（缓存命中；继承的基类布局须重算——lay["cls"] 记属主）
-    declared = getattr(cls, "_fields_", None)
-    if declared is None:
-        raise TypeError("class " + cls.__name__ + " must define _fields_")
+    declared = _require_fields(cls, "class")
 
     # 基类链：getattr 的 mro 语义天然给出"最近已布局基类"（首次调用时 _layout_
     # 非 None 只可能来自基类）；追加语义——声明列表与基类已处理列表同一对象 ⇒
@@ -421,14 +435,9 @@ class Structure(_CData):
         _box = kw.get("_box") if kw else None
         lay = _ensure_layout(type(self))
         if _addr is not None:
-            self._box = _box
-            self._addr = _addr
-            self._keep = None
+            self._init_view(_addr, _box)
             return
-        b, a = _ctypes.make_buffer(lay["size"])
-        self._box = b
-        self._addr = a
-        self._keep = None
+        self._init_alloc(lay["size"])
         if len(args) > len(lay["all"]):
             raise TypeError("too many initializers for " + type(self).__name__)
         for name, v in zip(lay["all"], args):
@@ -445,14 +454,9 @@ class Union(Structure):
         _box = kw.get("_box") if kw else None
         lay = _union_layout(type(self))
         if _addr is not None:
-            self._box = _box
-            self._addr = _addr
-            self._keep = None
+            self._init_view(_addr, _box)
             return
-        b, a = _ctypes.make_buffer(lay["size"])
-        self._box = b
-        self._addr = a
-        self._keep = None
+        self._init_alloc(lay["size"])
         if args:
             setattr(self, lay["names"][0], args[0])
 
@@ -465,9 +469,7 @@ def _union_layout(cls):
     lay = getattr(cls, "_layout_", None)
     if lay is not None and lay.get("cls") is cls:
         return lay
-    declared = getattr(cls, "_fields_", None)
-    if declared is None:
-        raise TypeError("union " + cls.__name__ + " must define _fields_")
+    declared = _require_fields(cls, "union")
     names = []
     finfo = {}
     max_size = 0
@@ -514,15 +516,10 @@ class _Array(_CData, _ArrayTypeMarker):
 
     def __init__(self, *vals, _addr=None, _box=None):
         if _addr is not None:
-            self._box = _box
-            self._addr = _addr
-            self._keep = None
+            self._init_view(_addr, _box)
             return
         lay = getattr(type(self), "_layout_")
-        b, a = _ctypes.make_buffer(lay["size"])
-        self._box = b
-        self._addr = a
-        self._keep = None
+        self._init_alloc(lay["size"])
         if vals:
             if len(vals) > 1:
                 for i, v in enumerate(vals):
@@ -607,14 +604,9 @@ class _Pointer(_CData):
 
     def __init__(self, value=None, _addr=None, _box=None):
         if _addr is not None:
-            self._box = _box
-            self._addr = _addr
-            self._keep = None
+            self._init_view(_addr, _box)
             return
-        b, a = _ctypes.make_buffer(8)
-        self._box = b
-        self._addr = a
-        self._keep = None
+        self._init_alloc(8)
         self.value = value
 
     def _raw(self):
