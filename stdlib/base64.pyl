@@ -139,21 +139,16 @@ def a85encode(b, foldspaces=False, wrapcol=0, pad=False, adobe=False):
         chunks = [encoded[i:i + wrapcol] for i in range(0, len(encoded), wrapcol)]
         if adobe and len(chunks[-1]) + 2 > wrapcol:
             chunks.append(b'')
-        out = bytearray()
-        for k in range(len(chunks)):
-            if k:
-                out += b'\n'
-            out += chunks[k]
-        encoded = bytes(out)
+        encoded = b'\n'.join(chunks)   # B4（2026-11-28）：bytes.join 原生（原逐块 bytearray += 粘合）
     return encoded
 
 
 def a85decode(b, foldspaces=False, adobe=False, ignorechars=b' \t\n\r\v'):
     b = _bytes_from_decode_data(b)
     if adobe:
-        if b[-2:] != b'~>':
+        if not b.endswith(b'~>'):     # B4：切片比较改原生 endswith/startswith
             raise ValueError('Ascii85 encoded byte sequences must end with ~>')
-        if b[:2] == b'<~':
+        if b.startswith(b'<~'):
             b = b[2:-2]  # Strip off start/end markers
         else:
             b = b[:-2]
@@ -164,11 +159,12 @@ def a85decode(b, foldspaces=False, adobe=False, ignorechars=b' \t\n\r\v'):
 
 def encodebytes(s):
     _input_type_check(s)
-    out = bytearray()
-    for i in range(0, len(s), _MAXBINSIZE):
-        out += _base64.b64_encode(s[i:i + _MAXBINSIZE], None)
-        out += b'\n'
-    return bytes(out)
+    # B4（2026-11-28）：块表 + bytes.join 原生粘合（原逐块 bytearray += 累积）；
+    # 尾部 b'' 哨兵保证输出以 \n 结尾（CPython encodebytes 同形），空输入仍产 b''
+    out = [_base64.b64_encode(s[i:i + _MAXBINSIZE], None)
+           for i in range(0, len(s), _MAXBINSIZE)]
+    out.append(b'')
+    return b'\n'.join(out)
 
 
 def decodebytes(s):
