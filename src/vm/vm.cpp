@@ -3444,7 +3444,8 @@ int pyl_pcall_native(VM& vm, void (*fn)(VM&, void*), void* ud, Value* out) {
 // ============================================================
 // 协程 / 生成器
 // ============================================================
-// _tmp 版本（2026-11-25）：对象建成后由 gc_track_coroutine 挂进协程根链（co_roots 是根），
+// _tmp 版本（2026-11-25）：对象建成后由 gc_track_coroutine 挂进协程弱枚举
+// （co_roots 2026-11-28 回收轮起不再标活成员——枚举给重扫/摘除用，活性交可达性），
 // 其间没有 GC 点，不必再入保活表——调度循环与 precall 的生成器分支用它
 Coroutine* pyl_new_coroutine_tmp(VM& vm, Value func, List* args) {
   Coroutine* co = (Coroutine*)gc_alloc_tmp(vm, T_COROUTINE, sizeof(Coroutine));
