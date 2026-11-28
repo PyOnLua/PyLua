@@ -2666,16 +2666,42 @@ enter_loop:;
       VM_BREAK();
     }
     VM_CASE(GETTABLE) {
-      chk_def(vm, R(i_b(inst)));
-      chk_def(vm, R(i_c(inst)));
-      pyl_getitem(vm, base[i_b(inst)], base[i_c(inst)], i_a(inst));  // B 轨 dst
+      // 批次1b 下标快路径：T_LIST + int48 下标 OP 体直取——负下标折算/越界报错文案与
+      // pyl_getitem 逐字一致；非 int48 键（bool/Int64/bigint/切片）与其它容器回落原路
+      //（UNDEF 操作数不入快路径，慢路径 chk_def 照常拦截）
+      Value ov = base[i_b(inst)], kv = base[i_c(inst)];
+      if (v_is_ptr(ov) && v_ptr(ov)->tt == T_LIST && v_is_int(kv)) {
+        List* l = (List*)v_ptr(ov);
+        int64_t idx = v_int(kv);
+        if (idx < 0) idx += l->size;
+        if (idx < 0 || idx >= (int64_t)l->size)
+          pyl_error(vm, EXC_INDEX, "list index out of range");
+        R(i_a(inst)) = l->items[idx];
+      } else {
+        chk_def(vm, R(i_b(inst)));
+        chk_def(vm, R(i_c(inst)));
+        pyl_getitem(vm, ov, kv, i_a(inst));  // B 轨 dst
+      }
       keep_trim(vm);  // 指令边界：截断保活表（2026-11-25）
       VM_BREAK();
     }
     VM_CASE(SETTABLE) {
-      chk_def(vm, R(i_a(inst)));
-      chk_def(vm, R(i_b(inst)));
-      pyl_setitem(vm, R(i_a(inst)), R(i_b(inst)), R(i_c(inst)));
+      // 批次1b 下标快路径：T_LIST + int48 下标直写 + gc_barrier（照抄 pyl_setitem 语义，
+      // 报错文案逐字一致）；非 int48 键与其它容器回落原路
+      Value ov = R(i_a(inst)), kv = R(i_b(inst)), vv = R(i_c(inst));
+      if (v_is_ptr(ov) && v_ptr(ov)->tt == T_LIST && v_is_int(kv)) {
+        List* l = (List*)v_ptr(ov);
+        int64_t idx = v_int(kv);
+        if (idx < 0) idx += l->size;
+        if (idx < 0 || idx >= (int64_t)l->size)
+          pyl_error(vm, EXC_INDEX, "list assignment index out of range");
+        l->items[idx] = vv;
+        gc_barrier(vm, (GCObject*)l, vv);
+      } else {
+        chk_def(vm, R(i_a(inst)));
+        chk_def(vm, R(i_b(inst)));
+        pyl_setitem(vm, ov, kv, vv);
+      }
       keep_trim(vm);  // 指令边界：截断保活表（2026-11-25）
       VM_BREAK();
     }
