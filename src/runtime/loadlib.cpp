@@ -500,13 +500,7 @@ Value native_register_module(VM& vm, const char* modname) {
 }
 
 void rt_register_loadlib(VM& vm) {
-  // B 级（2026-11-23）：构造窗挂根 + 先清字段
-  Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-  n->name = nullptr;
-  n->name = pyl_str_c(vm, "loadlib");
-  n->fn = n_loadlib;
-  n->user = nullptr;
-  dict_set_str(vm, vm.builtins, n->name, v_ptrv(n));
+  pyl_reg_native(vm, vm.builtins, "loadlib", n_loadlib);
 }
 
 }  // namespace pyl

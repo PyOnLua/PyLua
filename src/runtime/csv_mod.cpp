@@ -18,6 +18,7 @@
 //（object.cpp pyl_iternext 分支）PinGuard 钉 reader 后进入——契约不自行摘根。
 
 #include "../pyl.h"
+#include "../nat_args.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -27,8 +28,6 @@
 namespace pyl {
 
 namespace {
-
-#define ARG(i) (vm.co->stack[args_base + (i)])
 
 constexpr uint32_t kCsvNotSet = 0xFFFFFFFFu;  // 未设码点（CPython NOT_SET=(Py_UCS4)-1）
 constexpr uint32_t kCsvEol = 0xFFFFFFFEu;     // 行界哨兵（CPython EOL=(Py_UCS4)-2）
@@ -42,24 +41,14 @@ enum CsvState : uint8_t {
   CSV_EAT_CRNL, CSV_AFTER_ESCAPED_CRNL
 };
 
-// ---------------- 抛错（zlib zthrow 同型：类从 vm.modules["_csv"].globals 取） ----------------
+// ---------------- 抛错（公共实身 pyl_throw_module_exc；printf 包装留本地） ----------------
 [[noreturn]] static void csv_throw(VM& vm, const char* fmt, ...) {
   char msg[256];
   va_list ap;
   va_start(ap, fmt);
   vsnprintf(msg, sizeof(msg), fmt, ap);
   va_end(ap);
-  Value cls = VAL_NONE;
-  Value mv = VAL_NONE;
-  if (dict_get_str(vm, vm.modules, pyl_str_c(vm, "_csv"), &mv) &&
-      v_is_ptr(mv) && v_ptr(mv)->tt == T_MODULE)
-    dict_get_str(vm, ((Module*)v_ptr(mv))->globals, pyl_str_c(vm, "Error"), &cls);
-  if (v_is_ptr(cls) && v_ptr(cls)->tt == T_TYPE) {
-    Value args[1] = {v_ptrv(pyl_str_new(vm, msg, (uint32_t)strlen(msg), false))};
-    Value inst = pyl_call(vm, cls, args, 1);  // 传不钉：实参在 pyl_call 入口压栈成根
-    pyl_throw(vm, inst);
-  }
-  pyl_error(vm, EXC_VALUE, "_csv: %s", msg);
+  pyl_throw_module_exc(vm, "_csv", "Error", "_csv: %s", msg);
 }
 
 // PyNumber_Check 近似（QUOTE_NONNUMERIC 判定）：bool/int/BigInt/float/Decimal
@@ -766,21 +755,11 @@ static Value csv_w_writerows(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 
 // ---------------- 注册 ----------------
 static void csv_mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {
-  Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-  n->name = nullptr;  // 先清：gc_alloc 不清零，半建对象被回收扫到时不读垃圾字段
-  n->name = pyl_str_c(vm, name);
-  n->fn = fn;
-  n->user = nullptr;
-  dict_set_str(vm, m->globals, n->name, v_ptrv(n));
+  pyl_reg_native(vm, m->globals, name, fn);
 }
 
 static void csv_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {
-  Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-  n->name = nullptr;
-  n->name = pyl_str_c(vm, name);
-  n->fn = fn;
-  n->user = nullptr;
-  dict_set_str(vm, vm.method_tables[k], n->name, v_ptrv(n));
+  reg_method(vm, k, name, fn);  // 唯一实身（methods.cpp）
 }
 
 }  // namespace
@@ -870,14 +849,7 @@ bool csv_reader_next(VM& vm, Value reader, Value* out) {
 
 // ---------------- 模块注册（vm_bootstrap；re/zlib 同区——Error 类依赖 _prelude） ----------------
 void rt_register_csv(VM& vm) {
-  Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
-  m->name = nullptr;
-  m->globals = nullptr;
-  Rooted<Module*> rm(vm, m);
-  m->name = pyl_str_c(vm, "_csv");
-  m->globals = pyl_new_dict(vm);
-  dict_set_str(vm, m->globals, pyl_str_c(vm, "__name__"), v_ptrv(m->name));
-  dict_set_str(vm, vm.modules, m->name, v_ptrv(m));
+  Module* m = (Module*)v_ptr(native_register_module(vm, "_csv"));
 
   // QUOTE_* 常量（quote_styles[] 同序 0..5）
   static const struct { const char* n; int v; } kQuotes[] = {

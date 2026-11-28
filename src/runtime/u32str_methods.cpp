@@ -7,20 +7,9 @@
 // 调用约定同 methods.cpp：ARG(0) 恒为 self，真实参数自 ARG(1) 起。
 
 #include "../pyl.h"
+#include "../nat_args.h"
 
 namespace pyl {
-
-#define ARG(i) (vm.co->stack[args_base + (i)])
-#define MSELF ARG(0)
-#define MARG(n) ARG(n)
-#define MNARG(n) ((nargs - 1) >= (n))
-// 实参个数下限（2026-11-26，审核报告高危 27；同 methods.cpp）
-#define MNEED(k, name)                                                     \
-  do {                                                                     \
-    if ((nargs - 1) < (k))                                                 \
-      pyl_error(vm, EXC_TYPE, "%s() takes at least %d argument%s (%d given)", name, \
-                (int)(k), (k) == 1 ? "" : "s", (nargs - 1) < 0 ? 0 : nargs - 1); \
-  } while (0)
 
 static U32Str* as_u32(VM& vm, Value v, const char* who) {
   if (!v_is_u32str(v))

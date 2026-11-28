@@ -18,6 +18,7 @@
 // 安全）。内核仅位置参（私有底座，前端全位置调用）；kw 显式拒绝防静默丢弃。
 
 #include "../pyl.h"
+#include "../nat_args.h"
 
 #include <cstdint>
 #include <cstring>
@@ -26,8 +27,6 @@
 namespace pyl {
 
 namespace {
-
-#define ARG(i) (vm.co->stack[args_base + (i)])
 
 static const char* KB64 =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -585,26 +584,14 @@ static Value ka85_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 }
 
 static void b_mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {
-  // 构造窗挂根（z_mod_fn 同型）
-  Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-  n->name = nullptr;  // 先清：gc_alloc 不清零，半建对象被回收扫到时不读垃圾字段
-  n->name = pyl_str_c(vm, name);
-  n->fn = fn;
-  n->user = nullptr;
-  dict_set_str(vm, m->globals, n->name, v_ptrv(n));
+  pyl_reg_native(vm, m->globals, name, fn);
 }
 
 }  // namespace
 
 void rt_register_base64_core(VM& vm) {
   // _decimal 同型注册（rt_register_decimal_core 形状）
-  Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
-  m->name = nullptr;
-  m->globals = nullptr;
-  m->name = pyl_str_c(vm, "_base64");
-  m->globals = pyl_new_dict(vm);
-  dict_set_str(vm, m->globals, pyl_str_c(vm, "__name__"), v_ptrv(m->name));
-  dict_set_str(vm, vm.modules, m->name, v_ptrv(m));
+  Module* m = (Module*)v_ptr(native_register_module(vm, "_base64"));
 
   b_mod_fn(vm, m, "b64_encode", kb64_encode);
   b_mod_fn(vm, m, "b64_decode", kb64_decode);

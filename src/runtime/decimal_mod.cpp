@@ -1078,22 +1078,11 @@ static Value mf_fmt(VM& vm, uint32_t ab, int na, Dict*) {
 }
 
 void dm_mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {
-  // B 级构造窗挂根（reg_native 同型纪律）
-  Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-  n->name = nullptr;
-  n->name = pyl_str_c(vm, name);
-  n->fn = fn;
-  n->user = nullptr;
-  dict_set_str(vm, m->globals, n->name, v_ptrv(n));
+  pyl_reg_native(vm, m->globals, name, fn);
 }
 
 void dm_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {
-  Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-  n->name = nullptr;
-  n->name = pyl_str_c(vm, name);
-  n->fn = fn;
-  n->user = nullptr;
-  dict_set_str(vm, vm.method_tables[k], n->name, v_ptrv(n));
+  reg_method(vm, k, name, fn);  // 唯一实身（methods.cpp）
 }
 
 Value bigconst(VM& vm, const char* s) {
@@ -1106,13 +1095,7 @@ Value bigconst(VM& vm, const char* s) {
 
 // ---------------- 模块注册 ----------------
 void rt_register_decimal_core(VM& vm) {
-  Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
-  m->name = nullptr;
-  m->globals = nullptr;
-  m->name = pyl_str_c(vm, "_decimal");
-  m->globals = pyl_new_dict(vm);
-  dict_set_str(vm, m->globals, pyl_str_c(vm, "__name__"), v_ptrv(m->name));
-  dict_set_str(vm, vm.modules, m->name, v_ptrv(m));
+  Module* m = (Module*)v_ptr(native_register_module(vm, "_decimal"));
 
   // Decimal/Context 类型对象（prim_types——type(d)/isinstance/构造器同源）
   dict_set_str(vm, m->globals, pyl_str_c(vm, "Decimal"),
@@ -1206,15 +1189,7 @@ void rt_register_decimal_core(VM& vm) {
   for (auto& e : kCtxMethods) dm_method(vm, PK_DECCTX, e.n, e.f);
 
   // from_float：类级方法（prim 类型 dict——Decimal.from_float(0.1)）
-  {
-    Type* t = vm.prim_types[PK_DECIMAL];
-    Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-    n->name = nullptr;
-    n->name = pyl_str_c(vm, "from_float");
-    n->fn = dm_from_float;
-    n->user = nullptr;
-    dict_set_str(vm, t->dict, n->name, v_ptrv(n));
-  }
+  pyl_reg_native(vm, vm.prim_types[PK_DECIMAL]->dict, "from_float", dm_from_float);
 }
 
 }  // namespace pyl

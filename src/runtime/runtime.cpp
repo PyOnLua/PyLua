@@ -3,6 +3,7 @@
 // （M1 阶段先保证 vm_create 可用；prelude 在编译器就绪后接入。）
 
 #include "../pyl.h"
+#include "../nat_args.h"
 #include <vector>
 #include <string>
 #include <algorithm>
@@ -28,8 +29,7 @@
 
 namespace pyl {
 
-// native 便捷访问宏：索引式读栈参数（防扩容搬移）
-#define ARG(i) (vm.co->stack[args_base + (i)])
+// native 便捷访问宏：索引式读栈参数（防扩容搬移）——ARG 见 nat_args.h
 // B11：错误消息用注册名——剥 n_（natives）/__th_（threads natives）内部前缀，
 // 原先 __func__ 直出（用户见到 "n_len() takes..." 内部符号）
 #define NARGC(n, lo) do { \
@@ -3043,15 +3043,7 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 
 // ---------------- 注册 ----------------
 static Native* reg_native(VM& vm, const char* name, NativeFn fn) {
-  // 字段先清（gc_alloc 不清零，半建对象被回收扫到时不读垃圾字段）；到入 builtins 之间
-  // 只有分配——不是 GC 点，无需挂根（2026-11-25 起）
-  Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-  n->name = nullptr;
-  n->name = pyl_str_c(vm, name);
-  n->fn = fn;
-  n->user = nullptr;
-  dict_set_str(vm, vm.builtins, n->name, v_ptrv(n));
-  return n;  // n 已由 builtins 生根
+  return pyl_reg_native(vm, vm.builtins, name, fn);
 }
 
 // object.__init__ 空实现（2026-11-26）：super().__init__() 在 MRO 中无人定义 __init__ 时的落点

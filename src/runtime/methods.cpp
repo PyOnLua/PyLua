@@ -2,6 +2,7 @@
 // 调用约定（precall T_BOUND 展开）：ARG(0) 恒为 self，真实参数自 ARG(1) 起。
 
 #include "../pyl.h"
+#include "../nat_args.h"
 #include <string>
 #ifdef _WIN32
 #include <io.h>           // _fileno / _isatty
@@ -12,19 +13,6 @@
 #endif
 
 namespace pyl {
-
-#define ARG(i) (vm.co->stack[args_base + (i)])
-#define MSELF ARG(0)          // 绑定方法：self 占 ARG(0)
-#define MARG(n) ARG(n)        // 第一实参即 ARG(1)（MARG(1)）
-#define MNARG(n) ((nargs - 1) >= (n))
-// 实参个数下限（2026-11-26，审核报告高危 27）：方法表不带元数、检查全靠函数体——漏检的方法
-// 按下标读到实参区之外（调用方寄存器的残留值）。MNEED(k, 名)：除 self 外至少 k 个实参
-#define MNEED(k, name)                                                     \
-  do {                                                                     \
-    if ((nargs - 1) < (k))                                                 \
-      pyl_error(vm, EXC_TYPE, "%s() takes at least %d argument%s (%d given)", name, \
-                (int)(k), (k) == 1 ? "" : "s", (nargs - 1) < 0 ? 0 : nargs - 1); \
-  } while (0)
 
 static Str* as_str(VM& vm, Value v, const char* who) {
   if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
@@ -44,14 +32,36 @@ static Dict* as_dict(VM& vm, Value v, const char* who) {
 
 // 方法表登记（2026-11-24 u32str 轮起对 u32str_methods.cpp 开放——声明见 pyl.h）
 void reg_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {
-  // 字段先清（gc_alloc 不清零）；到入 method_tables 之间只有分配——不是 GC 点，无需挂根
-  //（2026-11-25 起，reg_native 同型）
+  pyl_reg_native(vm, vm.method_tables[k], name, fn);
+}
+
+// 建 Native 并登记进任意 Dict 的唯一实身（字段先清：gc_alloc 不清零，半建对象被回收
+// 扫到时不读垃圾字段；到入 target 之间只有分配——不是 GC 点，无需挂根，2026-11-25 起）
+Native* pyl_reg_native(VM& vm, Dict* target, const char* name, NativeFn fn, void* user) {
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
   n->name = nullptr;
   n->name = pyl_str_c(vm, name);
   n->fn = fn;
-  n->user = nullptr;
-  dict_set_str(vm, vm.method_tables[k], n->name, v_ptrv(n));
+  n->user = user;
+  dict_set_str(vm, target, n->name, v_ptrv(n));
+  return n;  // n 已由 target 生根
+}
+
+// 抛模块级异常类实例（声明注释见 pyl.h）
+[[noreturn]] void pyl_throw_module_exc(VM& vm, const char* mod, const char* cls,
+                                       const char* fallback_fmt, const char* msg,
+                                       const char* exc_msg) {
+  Value mv, c;
+  if (dict_get_str(vm, vm.modules, pyl_str_c(vm, mod), &mv) && v_is_ptr(mv) &&
+      v_ptr(mv)->tt == T_MODULE &&
+      dict_get_str(vm, ((Module*)v_ptr(mv))->globals, pyl_str_c(vm, cls), &c) &&
+      v_is_ptr(c) && v_ptr(c)->tt == T_TYPE) {
+    const char* m = exc_msg ? exc_msg : msg;
+    Value args[1] = {v_ptrv(pyl_str_new(vm, m, (uint32_t)strlen(m), false))};
+    Value inst = pyl_call(vm, c, args, 1);  // 传不钉：实参在 pyl_call 入口压栈成根
+    pyl_throw(vm, inst);
+  }
+  pyl_error(vm, EXC_VALUE, fallback_fmt, msg);
 }
 
 // ---------------- str ----------------
@@ -2875,14 +2885,8 @@ static void rt_register_payload_types(VM& vm) {
       SLOT(PK_SET, FW_ARITH, OP_SUB, "__sub__"), SLOT(PK_SET, FW_RARITH, OP_SUB, "__rsub__"),
       SLOT(PK_SET, FW_ARITH, OP_BXOR, "__xor__"), SLOT(PK_SET, FW_RARITH, OP_BXOR, "__rxor__")};
 #undef SLOT
-  for (const SlotDesc& sd : SLOTS) {
-    Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-    n->name = nullptr;
-    n->name = pyl_str_c(vm, sd.name);
-    n->fn = slot_forward;
-    n->user = (void*)&sd;
-    dict_set_str(vm, vm.prim_types[sd.kind]->dict, n->name, v_ptrv(n));
-  }
+  for (const SlotDesc& sd : SLOTS)
+    pyl_reg_native(vm, vm.prim_types[sd.kind]->dict, sd.name, slot_forward, (void*)&sd);
   // dict / list / set 不可哈希（CPython：类型上的 __hash__ 是 None）
   static const PrimKind NO_HASH[] = {PK_DICT, PK_LIST, PK_SET};
   for (PrimKind k : NO_HASH)
@@ -2899,14 +2903,8 @@ static void rt_register_payload_types(VM& vm) {
       {FW_ARITH, PK_SET, OP_BOR, "__or__"}, {FW_RARITH, PK_SET, OP_BOR, "__ror__"},
       {FW_ARITH, PK_SET, OP_SUB, "__sub__"}, {FW_RARITH, PK_SET, OP_SUB, "__rsub__"},
       {FW_ARITH, PK_SET, OP_BXOR, "__xor__"}, {FW_RARITH, PK_SET, OP_BXOR, "__rxor__"}};
-  for (const SlotDesc& sd : FSET) {
-    Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-    n->name = nullptr;
-    n->name = pyl_str_c(vm, sd.name);
-    n->fn = slot_forward;
-    n->user = (void*)&sd;
-    dict_set_str(vm, vm.frozenset_type->dict, n->name, v_ptrv(n));
-  }
+  for (const SlotDesc& sd : FSET)
+    pyl_reg_native(vm, vm.frozenset_type->dict, sd.name, slot_forward, (void*)&sd);
   // 方法表里的每个方法一个蹦床
   static const PrimKind KINDS[] = {PK_DICT, PK_LIST, PK_TUPLE, PK_SET};
   for (PrimKind k : KINDS) {
@@ -3070,15 +3068,7 @@ void rt_register_methods(VM& vm) {
   reg_method(vm, PK_BYTEARRAY, "append", m_ba_append);
   reg_method(vm, PK_BYTEARRAY, "extend", m_ba_extend);
   // bytes.fromhex：类方法形态（挂类型 dict，非实例方法表）
-  {
-    // B 级（2026-11-23 NTH 收口轮同型，本轮补齐）：构造窗挂根 + 先清字段
-    Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-    n->name = nullptr;
-    n->name = pyl_str_c(vm, "fromhex");
-    n->fn = m_bytes_fromhex;
-    n->user = nullptr;
-    dict_set_str(vm, vm.prim_types[PK_BYTES]->dict, n->name, v_ptrv(n));
-  }
+  pyl_reg_native(vm, vm.prim_types[PK_BYTES]->dict, "fromhex", m_bytes_fromhex);
   reg_method(vm, PK_FILE, "read", m_file_read);
   reg_method(vm, PK_FILE, "readline", m_file_readline);
   reg_method(vm, PK_FILE, "readlines", m_file_readlines);
