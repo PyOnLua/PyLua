@@ -67,6 +67,23 @@ static void* default_alloc(void* ud, void* ptr, size_t osize, size_t nsize) {
 // ---------------- 基础类型对象 ----------------
 // mro 数组为 Type 块内联分配（GC 遍历只读 [0,nmro)）——容量多留 1 槽给
 // object 根类尾接（vm_create 内统一追加；不重分配）
+
+// 基类子类表登记（M-4）：b 持 cls 的弱引用——弱引用不保活（__subclasses__() 不复活
+// 死类），建类钩子全部成功后才调用（半成品废类不进表）。b 为 OLD 对象时 list_push
+// 内部的写屏障覆盖新元素；首建表走显式 barrier
+static void register_subclass(VM& vm, Type* b, Type* cls) {
+  if (!b->subclasses_wrefs) {
+    b->subclasses_wrefs = pyl_new_list(vm);
+    gc_barrier(vm, (GCObject*)b, v_ptrv(b->subclasses_wrefs));
+  }
+  WeakRef* w = (WeakRef*)gc_alloc(vm, T_WEAKREF, sizeof(WeakRef));
+  w->referent = v_ptrv(cls);
+  w->callback = VAL_NONE;
+  w->next = vm.weak_head;
+  vm.weak_head = w;
+  list_push(vm, b->subclasses_wrefs, v_ptrv(w));
+}
+
 static Type* new_prim_type(VM& vm, const char* name, PrimKind kind) {
   Type* t = (Type*)gc_alloc(vm, T_TYPE, sizeof(Type) + 2 * sizeof(Type*));
   // 先清字段（2026-11-23）：gc_alloc 不清零且对象已链入 objects——半建对象被回收
@@ -78,6 +95,7 @@ static Type* new_prim_type(VM& vm, const char* name, PrimKind kind) {
   t->bases = nullptr;
   t->nbases = 0;
   t->qualname = nullptr;
+  t->subclasses_wrefs = nullptr;  // M-4
   t->name = pyl_str_c(vm, name);
   t->dict = pyl_new_dict(vm);
   t->prim_kind = (uint8_t)kind;
@@ -101,6 +119,7 @@ static Type* new_prim_type_with_base(VM& vm, const char* name, PrimKind kind, Ty
   t->bases = nullptr;
   t->nbases = 0;
   t->qualname = nullptr;
+  t->subclasses_wrefs = nullptr;  // M-4：下方登记到 base 的表（内建父子关系 bool→int 可反查）
   t->name = pyl_str_c(vm, name);
   t->dict = pyl_new_dict(vm);
   t->prim_kind = (uint8_t)kind;
@@ -111,6 +130,7 @@ static Type* new_prim_type_with_base(VM& vm, const char* name, PrimKind kind, Ty
   t->mro[0] = t;
   t->mro[1] = base;
   t->nmro = 2;
+  register_subclass(vm, base, t);  // freeze 窗内分配（无回收）
   return t;
 }
 
@@ -2007,6 +2027,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   t->qualname = nullptr;             // 下方确定后再写
   t->bases = nullptr;                // 先空后填（计数最后写——半建窗内 trav 判空化）
   t->nbases = 0;
+  t->subclasses_wrefs = nullptr;     // M-4：末尾钩子全部成功后登记（见函数尾）
   t->tp_flags = 22044;   // CPython 脚本类 __flags__：INLINE_VALUES|MANAGED_WEAKREF|MANAGED_DICT|HEAPTYPE|BASETYPE|READY|HAVE_GC
   t->vm_flags = 0;
   t->payload_kind = pk;  // 0xFF = 无内建载荷
@@ -2161,6 +2182,9 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
     Value iargs[4] = {v_ptrv(t), v_ptrv(name), v_ptrv(bases), v_ptrv(dict)};
     pyl_call_kw(vm, pending_initf, iargs, 4, hook_kwds);
   }
+  // 子类登记（M-4）：钩子全部成功后写入各直接基类的弱引用表——半成品废类（__init_subclass__/
+  // 元类 __init__ 抛错）不进表；弱引用不保活，死类经 GC 清空后 __subclasses__() 自动不可见
+  for (uint32_t i = 0; i < t->nbases; i++) register_subclass(vm, t->bases[i], t);
   // 回收交给 CALL handler 的 gc_check（t 自 scope.keep 起已挂根，上面的脚本调用期间不会被回收）
   return v_ptrv(t);
 }
@@ -3094,25 +3118,29 @@ static Value n_type_ror(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return pyl_call(vm, mk, args, 2);
 }
 
-// type.__subclasses__()：直接子类列表（typing 轮阶段 7；ABCMeta.__subclasscheck__ 的间接虚拟子类
-// 判定依赖它）。遍历 GC 对象链找 bases 含 cls 的类——脚本类的 bases 在建类时记录；内建类型不记
-// bases（其脚本子类有 bases、能反查到）
+// type.__subclasses__()：直接子类列表（M-4 重写：原实现裸扫全堆 vm.gc.objects——强引用
+// 复活待回收死类（GCS_PROPAGATE 途中调用捞出 otherwhite）、__init_subclass__ 失败的半成品
+// 废类也被反查命中。现从父类的弱引用表取活 referent，顺带压实死条目；ABCMeta 的虚拟子类
+// 判定与 enum 依赖此面）
 static Value n_type_subclasses(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "__subclasses__() requires an argument");
   Value self = ARG(0);
   if (!(v_is_ptr(self) && v_ptr(self)->tt == T_TYPE))
     pyl_error(vm, EXC_TYPE, "descriptor '__subclasses__' of 'type' object needs an argument");
   Type* cls = (Type*)v_ptr(self);
-  List* out = pyl_new_list(vm);  // 遍历中无 GC 点（list_push 只分配、不回收），无需挂根
-  for (GCObject* o = vm.gc.objects; o; o = o->next) {
-    if (o->tt != T_TYPE || (Type*)o == cls) continue;
-    Type* t = (Type*)o;
-    if (t->bases && t->nbases)
-      for (uint32_t i = 0; i < t->nbases; i++)
-        if (t->bases[i] == cls) {
-          list_push(vm, out, v_ptrv(t));
-          break;
-        }
+  List* out = pyl_new_list(vm);
+  if (List* wl = cls->subclasses_wrefs) {
+    // 遍历中无用户代码（list_push 只分配不回收），无需挂根；原地压实死弱引用（CPython 惰性清除）
+    uint32_t w = 0;
+    for (uint32_t i = 0; i < wl->size; i++) {
+      Value r = wl->items[i];
+      if (v_is_ptr(r) && v_ptr(r)->tt == T_WEAKREF &&
+          v_is_ptr(((WeakRef*)v_ptr(r))->referent)) {
+        wl->items[w++] = r;
+        list_push(vm, out, ((WeakRef*)v_ptr(r))->referent);
+      }
+    }
+    wl->size = w;
   }
   return v_ptrv(out);
 }
@@ -3370,6 +3398,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
     obj->bases = nullptr;
     obj->nbases = 0;
     obj->qualname = nullptr;
+    obj->subclasses_wrefs = nullptr;  // M-4
     obj->name = pyl_str_c(*vm, "object");
     obj->dict = pyl_new_dict(*vm);
     obj->prim_kind = 0xFF;

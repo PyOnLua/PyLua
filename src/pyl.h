@@ -260,7 +260,8 @@ struct Wrapper  { GCObject h; uint8_t kind; Value a, b; };  // property: a=fget 
 // vm_create 的 TF_VALUE 表）；prelude 异常类/ellipsis 在 rt_run_prelude 尾特例赋静态值。
 // payload_kind：实例携带的内建载荷种类（0xFF=无）。vm_flags：引擎私有位（不进 __flags__）。
 struct Type     { GCObject h; Str* name; Dict* dict; Type** mro; Type* meta; Type** bases; Str* qualname;
-                  uint16_t nmro; uint8_t prim_kind; uint8_t payload_kind; uint32_t tp_flags; uint32_t vm_flags; uint32_t nbases; };
+                  uint16_t nmro; uint8_t prim_kind; uint8_t payload_kind; uint32_t tp_flags; uint32_t vm_flags; uint32_t nbases;
+                  List* subclasses_wrefs; };  // M-4：直接子类的弱引用表（type.__subclasses__ 数据源；不保活）
 // CPython Py_TPFLAGS 位值（Include/object.h 3.15.2 逐条对抄；仅取有观察面/判定面的）
 enum PyTypeFlagsC : uint32_t {
   TFC_BASETYPE     = 1UL << 10,  // 可被子类化（n_create_class 建类判定；缺位 → "type 'X' is not an acceptable base type"）

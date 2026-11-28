@@ -394,6 +394,9 @@ static void gc_trav_type(VM& vm, GCObject* o) {
   if (t->qualname) gc_mark_value(vm, v_ptrv(t->qualname));
   for (uint32_t i = 0; i < t->nbases && t->bases; i++)
     if (t->bases[i]) gc_mark_value(vm, v_ptrv(t->bases[i]));
+  // M-4：子类弱引用表——强标 List 与 WeakRef 对象本身（WeakRef.trav 不追 referent，
+  // 弱语义保持：死子类可回收）
+  if (t->subclasses_wrefs) gc_mark_value(vm, v_ptrv(t->subclasses_wrefs));
 }
 static void gc_trav_instance(VM& vm, GCObject* o) {
   Instance* in = (Instance*)o;
