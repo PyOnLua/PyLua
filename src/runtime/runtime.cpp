@@ -1709,11 +1709,13 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       needed = base_mro_entries(vm, bases->items[i]) != VAL_UNDEF;
     }
     if (needed) {
-      // items 里的元素都经 ARG(1) 或 scope 的栈上挂根槽保活（KeepRelease 只截临时保活表，
-      // 不动这些槽），脚本调用期间不会被回收
-      std::vector<Value> items(bases->items, bases->items + bases->len);
-      std::ptrdiff_t pos = 0;  // 原始第 i 个基类在 items 里的当前位置（此前的替换会移动元素）
-      for (uint32_t i = 0; i < bases->len; i++, pos++) {
+      // 两趟法（H-9）：原 std::vector<Value> items 跨钩子调用与 pyl_error——longjmp 越过
+      // 析构泄漏堆。第一趟只跑钩子（每个钩子收到的都是原始基类表——CPython 同），结果经
+      // scope.keep 钉住；第二趟数尺寸再拼接（ScratchMem 登记链，任何抛错出口由落点释放）
+      ScratchMem repsm;
+      Value* reps = (Value*)repsm.get(vm, (size_t)bases->len * sizeof(Value));
+      for (uint32_t i = 0; i < bases->len; i++) {
+        reps[i] = VAL_UNDEF;
         KeepRelease kr(vm);  // 每轮一次属性查找 + 一次钩子调用（均可重入）：本轮临时根出轮即放；
                              // 钩子结果经 scope.keep 钉在栈槽上，跨轮存活
         Value me = base_mro_entries(vm, bases->items[i]);
@@ -1722,12 +1724,23 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
         scope.keep(r);
         if (!(v_is_ptr(r) && v_ptr(r)->tt == T_TUPLE))
           pyl_error(vm, EXC_TYPE, "type() doesn't support MRO entry resolution; use types.new_class()");
-        Tuple* nt = (Tuple*)v_ptr(r);
-        items.erase(items.begin() + pos);
-        items.insert(items.begin() + pos, nt->items, nt->items + nt->len);
-        pos += (std::ptrdiff_t)nt->len - 1;
+        reps[i] = r;
       }
-      Tuple* eff = pyl_new_tuple(vm, items.data(), (uint32_t)items.size());
+      uint64_t total = 0;  // 替换后的基类总数（钩子返回的元组可膨胀）
+      for (uint32_t i = 0; i < bases->len; i++)
+        total += reps[i] == VAL_UNDEF ? 1 : ((Tuple*)v_ptr(reps[i]))->len;
+      if (total > (uint64_t)SCRATCH_MAX_N) pyl_error(vm, EXC_TYPE, "too many base classes");
+      ScratchMem osm;
+      Value* items = (Value*)osm.get(vm, (size_t)total * sizeof(Value));
+      uint32_t n = 0;
+      for (uint32_t i = 0; i < bases->len; i++) {
+        if (reps[i] == VAL_UNDEF) items[n++] = bases->items[i];
+        else {
+          Tuple* nt = (Tuple*)v_ptr(reps[i]);
+          for (uint32_t j = 0; j < nt->len; j++) items[n++] = nt->items[j];
+        }
+      }
+      Tuple* eff = pyl_new_tuple(vm, items, n);
       scope.keep(v_ptrv(eff));
       bases = eff;
       orig_bases = (Tuple*)v_ptr(bv);
@@ -1751,7 +1764,12 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   Value meta_factory = VAL_UNDEF;  // 显式 metaclass= 不是类对象（类工厂）：建类 = 调用它
   Value pending_initf = VAL_UNDEF;  // 元类只覆盖 __init__：默认造类路径末尾补调（见分派块）
   {
-    std::vector<Value> cands;
+    // 元类候选表（H-9）：原 std::vector<Value> cands 跨 8 处 pyl_error（class C(1): pass 每次
+    // 必泄）——改 ScratchMem 数组（登记链，任何抛错出口由落点释放）。容量 = 基类数 + metaclass=
+    // + called_as 至多三项富余
+    ScratchMem candm;
+    Value* cands = (Value*)candm.get(vm, ((size_t)bases->len + 3) * sizeof(Value));
+    uint32_t ncands = 0;
     Value nonclass = VAL_UNDEF;
     bool any_conflict = false;
     uint8_t layout = 0xFF;  // 类基类带来的内建布局（已带载荷的脚本类照搬；内建类型取其种类）
@@ -1805,7 +1823,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
           any_conflict = true;
         }
       }
-      if (v_is_ptr(mv) && v_ptr(mv)->tt == T_TYPE) cands.push_back(mv);
+      if (v_is_ptr(mv) && v_ptr(mv)->tt == T_TYPE) cands[ncands++] = mv;
     }
     if (any_conflict)
       pyl_error(vm, EXC_TYPE, "metaclass conflict: the metaclass of a derived class must be a "
@@ -1819,7 +1837,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
     Value mk = VAL_UNDEF;
     bool has_meta_kw = kwds0 && dict_get_str(vm, kwds0, pyl_str_c(vm, "metaclass"), &mk);
     if (has_meta_kw) {
-      if (v_is_ptr(mk) && v_ptr(mk)->tt == T_TYPE) cands.push_back(mk);
+      if (v_is_ptr(mk) && v_ptr(mk)->tt == T_TYPE) cands[ncands++] = mk;
       else meta_factory = mk;
     }
     // hook_kwds：转交给钩子的类关键字参数 = 原字典去掉 metaclass=（CPython：元类的 __new__/__init__
@@ -1830,20 +1848,26 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       Dict* copy = pyl_new_dict(vm);
       scope.keep(v_ptrv(copy));
       for (uint32_t i = 0; i < kwds0->esize; i++) {  // nokeep: 类关键字参数有界；元素直写已挂根的 copy
+        // 经 __create_class__ 第 5 参传入的字典可带自定义键：dict_set 跑键的 __hash__/__eq__
+        // 期间用户代码可清空/改写源字典——复查 entries 再逐项钉住（m_dict_copy 同款）
+        if (!kwds0->entries) break;
         if (kwds0->entries[i].k == VAL_UNDEF) continue;
-        dict_set(vm, copy, kwds0->entries[i].k, kwds0->entries[i].v);
+        Value k = kwds0->entries[i].k, vv = kwds0->entries[i].v;
+        PinGuard pk(vm, k);
+        PinGuard pv(vm, vv);
+        dict_set(vm, copy, k, vv);
       }
       dict_del_str(vm, copy, pyl_str_c(vm, "metaclass"));
       hook_kwds = copy;
     }
     if (hook_kwds && !hook_kwds->elive) hook_kwds = nullptr;  // 空字典视同无关键字参数
     // 被直接调用的元类也是候选（M('C', (), {})）：与 metaclass= 同台判定
-    if (v_is_ptr(called_as) && v_ptr(called_as)->tt == T_TYPE) cands.push_back(called_as);
+    if (v_is_ptr(called_as) && v_ptr(called_as)->tt == T_TYPE) cands[ncands++] = called_as;
     // 选元类：是其它所有候选的非严格子类
-    for (size_t i = 0; i < cands.size() && !meta; i++) {
+    for (uint32_t i = 0; i < ncands && !meta; i++) {
       Type* c = (Type*)v_ptr(cands[i]);
       bool ok = true;
-      for (size_t j = 0; j < cands.size() && ok; j++) {
+      for (uint32_t j = 0; j < ncands && ok; j++) {
         if (i == j) continue;
         Type* o = (Type*)v_ptr(cands[j]);
         bool sub = false;
@@ -1854,7 +1878,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       if (ok) meta = c;
     }
     if (!meta) {
-      if (meta_factory == VAL_UNDEF && !cands.empty())
+      if (meta_factory == VAL_UNDEF && ncands > 0)
         pyl_error(vm, EXC_TYPE, "metaclass conflict: the metaclass of a derived class must be a "
                                 "(non-strict) subclass of the metaclasses of all its bases");
       // metaclass= 是可调用对象而非类（类工厂）：建类 = 调用 factory(name, bases, ns, **kwds)，
@@ -2067,8 +2091,13 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
         Dict* copy = pyl_new_dict(vm);
         scope.keep(v_ptrv(copy));
         for (uint32_t i = 0; i < kwds->esize; i++) {  // nokeep: 类关键字参数有界；元素直写已挂根的 copy，不产生临时根
+          // 同 hook_kwds 拷贝（H-9）：自定义键的 __hash__/__eq__ 可清空/改写源字典——复查 + 钉住
+          if (!kwds->entries) break;
           if (kwds->entries[i].k == VAL_UNDEF) continue;
-          dict_set(vm, copy, kwds->entries[i].k, kwds->entries[i].v);
+          Value k = kwds->entries[i].k, vv = kwds->entries[i].v;
+          PinGuard pk(vm, k);
+          PinGuard pv(vm, vv);
+          dict_set(vm, copy, k, vv);
         }
         dict_del_str(vm, copy, pyl_str_c(vm, "metaclass"));
         kwds = copy->elive ? copy : nullptr;
