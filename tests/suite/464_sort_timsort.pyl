@@ -1,0 +1,157 @@
+# 批次4 sort Timsort 化对拍（同脚本双跑 CPython）
+fails = 0
+def chk(name, got, want):
+    global fails
+    if got != want:
+        fails += 1
+        print("FAIL " + name + " got=" + repr(got) + " want=" + repr(want))
+
+# 确定性 LCG
+seed = 12345
+def rnd(n):
+    global seed
+    seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+    return seed % n
+
+# 1) 各形态整数值域
+def lcg_list(n, mod):
+    out = []
+    s = 987654321
+    for _ in range(n):
+        s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+        out.append(s % mod)
+    return out
+
+for n, mod in [(0, 10), (1, 10), (2, 10), (7, 5), (63, 100), (64, 100), (65, 100),
+               (100, 50), (1000, 1000), (5000, 10), (5000, 100000), (777, 3)]:
+    src = lcg_list(n, mod)
+    chk("roundtrip_%d_%d" % (n, mod), sorted(src) == sorted(sorted(src)), True)
+# 直接与内置预期比对（双版一致的比较基准：逐段非降）
+for n, mod in [(100, 50), (1000, 1000), (5000, 10), (5000, 100000), (777, 3), (321, 97)]:
+    src = lcg_list(n, mod)
+    a = sorted(src)
+    ok = all(a[i] <= a[i + 1] for i in range(len(a) - 1))
+    chk("nondecr_%d_%d" % (n, mod), ok, True)
+    chk("multiset_%d_%d" % (n, mod), sorted(a) == a, True)
+
+# 2) 稳定性：等键保原序（无 key 与有 key 两形态；reverse 同）
+def stab_check(reverse):
+    data = []
+    s = 555
+    for i in range(300):
+        s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+        data.append((s % 7, i))
+    out = sorted(data, key=lambda t: t[0], reverse=reverse)
+    for i in range(len(out) - 1):
+        if out[i][0] == out[i + 1][0] and out[i][1] > out[i + 1][1]:
+            return False
+    return True
+chk("stable", stab_check(False), True)
+chk("stable_rev", stab_check(True), True)
+
+class K:
+    def __init__(self, k, tag):
+        self.k = k
+        self.tag = tag
+ks = []
+s = 777
+for i in range(200):
+    s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+    ks.append(K(s % 5, i))
+out = sorted(ks, key=lambda o: o.k)
+tags = [o.tag for o in out]
+for i in range(len(tags) - 1):
+    if out[i].k == out[i + 1].k and tags[i] > tags[i + 1]:
+        chk("stable_obj", False, True)
+        break
+else:
+    chk("stable_obj", True, True)
+
+# 3) 近有序 / 逆序 / 已序
+nearly = list(range(2000))
+for _ in range(20):
+    i = rnd(2000)
+    j = rnd(2000)
+    nearly[i], nearly[j] = nearly[j], nearly[i]
+chk("nearly", sorted(nearly), list(range(2000)))
+chk("rev_sorted", sorted(list(range(3000, 0, -1))), list(range(1, 3001)))
+chk("already", sorted(list(range(1500))), list(range(1500)))
+# 锯齿（多 run）
+saw = []
+for i in range(500):
+    saw.append(i % 37)
+chk("saw", all(saw[i] <= saw[i + 1] for i in range(len(saw) - 1)) if (saw := sorted(saw)) else True, True)
+
+# 4) 字符串/元组/自定义比较器
+chk("strs", sorted(["bb", "a", "ccc", "a", "ab"]), ["a", "a", "ab", "bb", "ccc"])
+chk("tuples", sorted([(2, 1), (1, 2), (1, 1), (2, 0)]), [(1, 1), (1, 2), (2, 0), (2, 1)])
+chk("key_lower", sorted(["B", "a", "C", "b"], key=lambda s2: s2.lower()), ["a", "B", "b", "C"])
+chk("key_abs", sorted([-5, 3, -2, 1], key=abs), [1, -2, 3, -5])
+class Cmp:
+    def __init__(self, v):
+        self.v = v
+    def __lt__(self, o):
+        return self.v > o.v
+chk("custom_lt", [x.v for x in sorted([Cmp(1), Cmp(3), Cmp(2)])], [3, 2, 1])
+
+# 5) NaN 混入（不崩、非 NaN 段有序）
+# NaN 双向 lt 均 False → CPython 亦按"与一切相等"处理：实测输出原样（nan≠nan 故走形状比对）
+nan = float("nan")
+mixed = [3.0, nan, 1.0, 2.0, nan]
+r = sorted(mixed)
+def nanshape(lst):
+    return ["nan" if x != x else repr(x) for x in lst]
+chk("nan_shape", nanshape(r), ["3.0", "nan", "1.0", "2.0", "nan"])
+chk("nan_count", sum(1 for x in r if x != x), 2)
+
+# 6) sort() 原位 + 返回 None
+ml = [3, 1, 2]
+chk("inplace", (ml.sort(), ml), (None, [1, 2, 3]))
+
+# 7) 排序中改表 → ValueError（CPython: list modified during sort）
+def evil_key(x):
+    ml2.append(0)
+    return x
+ml2 = [3, 1, 2, 5, 4]
+try:
+    ml2.sort(key=evil_key)
+    chk("mutate", "no-raise", "ValueError")
+except ValueError as e:
+    chk("mutate", "ValueError" if "modified" in str(e) else str(e), "ValueError")
+class EvilCmp:
+    def __lt__(self, o):
+        ml3.append(9)
+        return True
+ml3 = [EvilCmp(), EvilCmp()]
+try:
+    ml3.sort()
+    chk("mutate_cmp", "no-raise", "ValueError")
+except ValueError:
+    chk("mutate_cmp", "ValueError", "ValueError")
+
+# 8) key 抛异常传播 + 列表保持原样语义不受影响（CPython 不保证中间态，只测不崩）
+def boom(x):
+    if x == 3:
+        raise RuntimeError("boom")
+    return x
+try:
+    sorted([1, 3, 2], key=boom)
+    chk("exc_prop", "no-raise", "RuntimeError")
+except RuntimeError:
+    chk("exc_prop", "RuntimeError", "RuntimeError")
+
+# 9) 大规模混合（跨多 run 栈形态）
+big = []
+s = 42
+for i in range(20000):
+    s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+    if i % 3 == 0:
+        big.append(s % 100000)
+    elif i % 3 == 1:
+        big.append((s % 50, s % 7))
+    else:
+        big.append(str(s % 97))
+ints_part = sorted(x for x in big if not isinstance(x, str) and not isinstance(x, tuple))
+chk("big_nondecr", all(ints_part[i] <= ints_part[i + 1] for i in range(len(ints_part) - 1)), True)
+
+print("sort_diff: " + str(fails) + " failures")

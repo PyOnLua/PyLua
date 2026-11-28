@@ -1175,36 +1175,123 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       keys[i] = keyf == VAL_NONE ? items[i] : pyl_call(vm, keyf, &items[i], 1);
       if (l->size != sz) pyl_error(vm, EXC_VALUE, "list modified during sort");
     }
-    Value* src_i = items;
-    Value* src_k = keys;
-    Value* dst_i = titem;
-    Value* dst_k = tkey;
-    for (uint32_t width = 1; width < sz; width *= 2) {  // nokeep: 本函数带本地 setjmp（禁 RAII）；比较只产出布尔
-      for (uint32_t lo = 0; lo < sz; lo += width * 2) {  // nokeep: 本函数带本地 setjmp（禁 RAII）；比较只产出布尔
-        uint32_t mid = lo + width < sz ? lo + width : sz;
-        uint32_t hi = lo + width * 2 < sz ? lo + width * 2 : sz;
-        uint32_t i = lo, j = mid, k = lo;
-        while (i < mid && j < hi) {  // nokeep: 本函数带本地 setjmp（禁 RAII）；比较只产出布尔
-          int c = pyl_cmp(vm, src_k[i], src_k[j]);
-          if (l->size != sz) pyl_error(vm, EXC_VALUE, "list modified during sort");
-          // P1（2026-11-28 全量审查）：稳定排序要求键相等（c==0）恒取左——reverse 分支原为
-          // c > 0，等键时取右把相等元素的相对顺序反转了（sorted(..., reverse=True) 与 CPython
-          // 对拍不符）。reverse 只该反转"谁前谁后"的判定，不动等值取左
-          bool take_left = (c == 2) || (reverse ? c >= 0 : c <= 0);  // NaN 无序按相等：取左保稳定
-          dst_i[k] = take_left ? src_i[i] : src_i[j];
-          dst_k[k] = take_left ? src_k[i] : src_k[j];
-          k++;
-          if (take_left) i++; else j++;
+    // ---- Timsort 主干（2026-11-28 批次4）：run 检测 + minrun + 二分插入扩展 + run 栈自然归并
+    //（无 gallop——正确性与近有序 O(n) 不依赖它；宽度倍增归并就此退役）。稳定/key 缓存/
+    // 改动检测协议全保留：dcmp 每次比较后照查尺寸哨兵；等值恒取左（含 NaN c==2 按 0 处理）
+    auto dcmp = [&](Value a, Value b) -> int {
+      int c = pyl_cmp(vm, a, b);
+      if (l->size != sz) pyl_error(vm, EXC_VALUE, "list modified during sort");
+      return (c == 2) ? 0 : (reverse ? -c : c);  // d<0 = a 应在 b 前；NaN 无序按相等
+    };
+    // 二分插入：[lo,mid) 已序，扩展到 hi（等值插在其后——首个 d(keys[m],vk)>0 位）
+    auto binsort_range = [&](uint32_t lo, uint32_t mid, uint32_t hi) {
+      for (uint32_t i3 = mid; i3 < hi; i3++) {  // nokeep: 本地 setjmp 禁 RAII；比较只产出布尔
+        Value vi = items[i3], vk = keys[i3];
+        uint32_t a = lo, b = i3;
+        while (a < b) {  // nokeep: 同上
+          uint32_t m = a + (b - a) / 2;
+          if (dcmp(keys[m], vk) > 0) b = m; else a = m + 1;
         }
-        while (i < mid) { dst_i[k] = src_i[i]; dst_k[k] = src_k[i]; k++; i++; }
-        while (j < hi) { dst_i[k] = src_i[j]; dst_k[k] = src_k[j]; k++; j++; }
+        if (a != i3) {
+          memmove(items + a + 1, items + a, (i3 - a) * sizeof(Value));
+          memmove(keys + a + 1, keys + a, (i3 - a) * sizeof(Value));
+          items[a] = vi; keys[a] = vk;
+        }
       }
-      Value* sw = nullptr;  // R12：规范 §8 创建即 nullptr
-      sw = src_i; src_i = dst_i; dst_i = sw;
-      sw = src_k; src_k = dst_k; dst_k = sw;
+    };
+    // run 栈：merge_collapse 不变式保证深度 ≤ ~log_φ(n)+1（n<2^49 时 85 上限，CPython 同值）
+    uint32_t run_start[85];
+    uint32_t run_len[85];
+    int nruns = 0;
+    // 相邻 run 归并：小侧入 titem/tkey 暂存，大侧原位（等值取左/尾并等值取 B——稳定）
+    auto merge_runs = [&](int n) {
+      uint32_t lo = run_start[n];
+      uint32_t lenA = run_len[n], lenB = run_len[n + 1];
+      uint32_t mi = lo + lenA, hi = mi + lenB;
+      if (lenA <= lenB) {
+        memcpy(titem, items + lo, lenA * sizeof(Value));
+        memcpy(tkey, keys + lo, lenA * sizeof(Value));
+        uint32_t a = 0, b = mi, k = lo;
+        while (a < lenA && b < hi) {  // nokeep: 本地 setjmp 禁 RAII；比较只产出布尔
+          if (dcmp(tkey[a], keys[b]) <= 0) { items[k] = titem[a]; keys[k] = tkey[a]; a++; }
+          else { items[k] = items[b]; keys[k] = keys[b]; b++; }
+          k++;
+        }
+        while (a < lenA) { items[k] = titem[a]; keys[k] = tkey[a]; a++; k++; }
+        // B 剩余段原位（k..hi 与 b..hi 对齐），无需搬
+      } else {
+        memcpy(titem, items + mi, lenB * sizeof(Value));
+        memcpy(tkey, keys + mi, lenB * sizeof(Value));
+        uint32_t a = mi, b = lenB, k = hi;
+        while (a > lo && b > 0) {  // nokeep: 同上
+          if (dcmp(keys[a - 1], tkey[b - 1]) > 0) { k--; a--; items[k] = items[a]; keys[k] = keys[a]; }
+          else { k--; b--; items[k] = titem[b]; keys[k] = tkey[b]; }  // 等值取 B：A 留前
+        }
+        while (b > 0) { k--; b--; items[k] = titem[b]; keys[k] = tkey[b]; }
+        // A 剩余头部原位
+      }
+      run_len[n] = lenA + lenB;
+      for (int m2 = n + 1; m2 + 1 < nruns; m2++) {  // 栈压缩
+        run_start[m2] = run_start[m2 + 1];
+        run_len[m2] = run_len[m2 + 1];
+      }
+    };
+    // minrun（CPython 同式）：n<64 整段一次 binsort；否则取高 6 位 + 低位非零进位 → [32,64]
+    uint32_t minrun = sz;
+    if (sz >= 64) {
+      uint32_t n2 = sz, r = 0;
+      while (n2 >= 64) { r |= n2 & 1; n2 >>= 1; }
+      minrun = n2 + r;
+    }
+    uint32_t pos = 0;
+    while (pos < sz) {  // nokeep: 本地 setjmp 禁 RAII；比较只产出布尔
+      if (pos + 1 == sz) { run_start[nruns] = pos; run_len[nruns] = 1; nruns++; pos++; }
+      else {
+        int d0 = dcmp(keys[pos], keys[pos + 1]);
+        uint32_t endp = pos + 1;
+        if (d0 <= 0) {  // 非严格升（相等续跑——稳定）
+          while (endp + 1 < sz && dcmp(keys[endp], keys[endp + 1]) <= 0) endp++;  // nokeep: 同上
+          endp++;
+        } else {  // 严格降 → 原地反转（相等不得入反转段——否则破坏稳定）
+          while (endp + 1 < sz && dcmp(keys[endp], keys[endp + 1]) > 0) endp++;  // nokeep: 同上
+          endp++;
+          for (uint32_t x = pos, y = endp - 1; x < y; x++, y--) {
+            Value wi = items[x], wk = keys[x];
+            items[x] = items[y]; keys[x] = keys[y];
+            items[y] = wi; keys[y] = wk;
+          }
+        }
+        uint32_t want = (sz - pos < minrun) ? sz - pos : minrun;
+        uint32_t rlen = endp - pos;
+        if (rlen < want) {
+          binsort_range(pos, endp, pos + want);
+          rlen = want;
+        }
+        run_start[nruns] = pos; run_len[nruns] = rlen; nruns++;
+        pos += rlen;
+      }
+      // merge_collapse（CPython 同式不变式：维持栈顶三/四个 run 的长度平衡）
+      while (nruns > 1) {
+        int n = nruns - 2;
+        if ((n > 0 && run_len[n - 1] <= run_len[n] + run_len[n + 1]) ||
+            (n > 1 && run_len[n - 2] <= run_len[n - 1] + run_len[n])) {
+          if (run_len[n - 1] < run_len[n + 1]) --n;
+        } else if (n < 0 || run_len[n] <= run_len[n + 1]) {
+          ;
+        } else break;
+        merge_runs(n);
+        nruns--;
+      }
+    }
+    // 收尾强制归并（merge_force_collapse）
+    while (nruns > 1) {
+      int n = nruns - 2;
+      if (n > 0 && run_len[n - 1] < run_len[n + 1]) --n;
+      merge_runs(n);
+      nruns--;
     }
     if (l->size != sz) pyl_error(vm, EXC_VALUE, "list modified during sort");
-    memcpy(l->items, src_i, sz * sizeof(Value));  // 写回（l->items 现取：全程未跨用户代码缓存）
+    memcpy(l->items, items, sz * sizeof(Value));  // 写回（l->items 现取：全程未跨用户代码缓存）
     vm.recover = saved_recover;
   }
   gc_unpin_frame(vm, pf);  // 正常/异常两路统一退水位（List 本体交 GC）
