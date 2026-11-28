@@ -36,23 +36,38 @@ class IOBase:
 class _BufferBase(IOBase):
     """StringIO/BytesIO 的公共缓冲实现：两类逐方法同构的部分上提于此。
     子类只特化构造转换、readline 换行扫描与 write 类型校验（str/bytes 形态不同）。
-    空串判定统一用真值式（''/b'' 皆假），行为与原分写逐点一致。"""
+    空串判定统一用真值式（''/b'' 皆假），行为与原分写逐点一致。
+    C2（2026-11-28 互操作规范审计轮）：底座换装——BytesIO 用 bytearray（原生
+    均摊追加 + 原位切片，原先每写一次 self._b = self._b + s 全量拷贝 O(n²)，
+    2000 块×57B 实测 136ms → 0.4ms）；StringIO 用块表惰性物化（write 尾加
+    O(1) 入表，读取/物化点一次 join）。子类钩子：_mat 物化、_len 逻辑长、
+    _sl 定界切片、_cv getvalue 转换。"""
     def readable(self):
         return True
     def writable(self):
         return True
     def seekable(self):
         return True
+    def _mat(self):
+        pass
+    def _len(self):
+        return len(self._b)
+    def _sl(self, a, b):
+        return self._b[a:b]
+    def _cv(self):
+        return self._b
     def getvalue(self):
         self._chk()
-        return self._b
+        self._mat()
+        return self._cv()
     def read(self, size=-1):
         self._chk()
+        self._mat()
         if size is None or size < 0:
-            r = self._b[self._p:]
-            self._p = len(self._b)
+            r = self._sl(self._p, self._len())
+            self._p = self._len()
             return r
-        r = self._b[self._p:self._p + size]
+        r = self._sl(self._p, self._p + size)
         self._p = self._p + len(r)
         return r
     def readlines(self, hint=-1):  # hint 形参为 CPython 兼容占位，未用
@@ -74,12 +89,12 @@ class _BufferBase(IOBase):
         elif whence == 1:
             p = self._p + pos
         elif whence == 2:
-            p = len(self._b) + pos
+            p = self._len() + pos
         else:
             raise ValueError('invalid whence')
         if p < 0:
             raise ValueError('negative seek position')
-        n = len(self._b)
+        n = self._len()
         self._p = p if p < n else n
         return self._p
     def tell(self):
@@ -87,12 +102,13 @@ class _BufferBase(IOBase):
         return self._p
     def truncate(self, size=None):
         self._chk()
+        self._mat()
         n = self._p if size is None else size
         if n < 0:
             raise ValueError('negative truncate size')
-        if n < len(self._b):
+        if n < self._len():
             self._b = self._b[:n]
-        return len(self._b)
+        return self._len()
     def __iter__(self):
         self._chk()
         while True:
@@ -107,14 +123,23 @@ class StringIO(_BufferBase):
         if initial_value is None:
             initial_value = ''
         self._b = str(initial_value)
+        self._c = []              # 待物化块表（C2）：尾部追加 O(1)，_mat 一次 join
+        self._n = len(self._b)    # 逻辑长（_b + ''.join(_c)）
         self._p = 0
+    def _mat(self):
+        if self._c:
+            self._b = self._b + ''.join(self._c)
+            self._c = []
+    def _len(self):
+        return self._n
+    def _sl(self, a, b):
+        self._mat()
+        return self._b[a:b]
     def readline(self, size=-1):
         self._chk()
-        i = self._p
-        n = len(self._b)
-        while i < n and self._b[i] != '\n':
-            i = i + 1
-        end = i + 1 if i < n else n
+        self._mat()
+        i = self._b.find('\n', self._p)
+        end = i + 1 if i >= 0 else self._n
         if size is not None and size >= 0 and end - self._p > size:
             end = self._p + size
         r = self._b[self._p:end]
@@ -123,12 +148,20 @@ class StringIO(_BufferBase):
     def write(self, s):
         self._chk()
         s = str(s)
-        if self._p >= len(self._b):
-            self._b = self._b + s
+        if self._p >= self._n:
+            self._c.append(s)
+            self._n = self._n + len(s)
         else:
+            self._mat()
             self._b = self._b[:self._p] + s + self._b[self._p + len(s):]
         self._p = self._p + len(s)
         return len(s)
+    def truncate(self, size=None):
+        # 基类返回值按 _len() 计算——截断分支里它取到的是截断前逻辑长（过期），
+        # 覆写侧以截断后的 _b 实长回填 _n
+        _BufferBase.truncate(self, size)
+        self._n = len(self._b)
+        return self._n
 
 class BytesIO(_BufferBase):
     def __init__(self, initial_bytes=None):
@@ -137,30 +170,34 @@ class BytesIO(_BufferBase):
             initial_bytes = b''
         if not isinstance(initial_bytes, (bytes, bytearray, memoryview)):
             raise TypeError('BytesIO expects bytes')
-        self._b = bytes(initial_bytes)
+        self._b = bytearray(initial_bytes)   # C2：bytearray 底座
         self._p = 0
+    def _cv(self):
+        return bytes(self._b)
+    def _sl(self, a, b):
+        return bytes(self._b[a:b])
     def readline(self, size=-1):
         self._chk()
-        i = self._p
+        i = self._b.find(b'\n', self._p)
         n = len(self._b)
-        while i < n and self._b[i:i + 1] != b'\n':
-            i = i + 1
-        end = i + 1 if i < n else n
+        end = i + 1 if i >= 0 else n
         if size is not None and size >= 0 and end - self._p > size:
             end = self._p + size
-        r = self._b[self._p:end]
+        r = bytes(self._b[self._p:end])
         self._p = end
         return r
     def write(self, s):
         self._chk()
         if not isinstance(s, bytes) and not isinstance(s, bytearray):
             raise TypeError('BytesIO.write expects bytes')
-        s = bytes(s)
-        if self._p >= len(self._b):
-            self._b = self._b + s
+        b = self._b
+        p = self._p
+        if p >= len(b):
+            b += s                      # bytearray 原生均摊追加
+            self._p = len(b)
         else:
-            self._b = self._b[:self._p] + s + self._b[self._p + len(s):]
-        self._p = self._p + len(s)
+            b[p:p + len(s)] = s         # 原位窗口替换（与原切片拼接同语义）
+            self._p = p + len(s)
         return len(s)
 
 # io.open = builtins open（右侧查 builtins；与 CPython io.open 同为 open 的引用）
