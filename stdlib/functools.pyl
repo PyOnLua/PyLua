@@ -1,7 +1,7 @@
 # functools —— 函数工具（CPython functools.py 同形前端）
 # 双层构成：原生内核 _functools（reduce——性能与 GC 语义精确）；本文件 = partial/lru_cache/
 # wraps/singledispatch 等脚本层，并转出 reduce。懒载（2026-11-26）：首次 import 才装载。
-from _functools import reduce
+from _functools import reduce, lru_cache as _lru_native
 
 
 class partial:
@@ -13,42 +13,13 @@ class partial:
         merged = dict(self._kw)
         merged.update(kw2)
         return self._fn(*self._a, *a2, **merged)
-class _LruWrapper:  # C9：收 kwargs + maxsize 淘汰 + cache_info（原无界且拒 kw）
-    def __init__(self, fn, maxsize, typed=False):
-        self._fn = fn
-        self._maxsize = maxsize
-        self._typed = typed
-        self._cache = {}
-        self._hits = 0
-        self._misses = 0
-    def _key(self, a, items):
-        if self._typed:
-            return (tuple((x, type(x)) for x in a), tuple((k, v, type(v)) for k, v in items))
-        return (a, tuple(items))
-    def __call__(self, *a, **kw):
-        items = list(kw.items())
-        items.sort()
-        key = self._key(a, items)
-        if key in self._cache:
-            self._hits = self._hits + 1
-            return self._cache[key]
-        self._misses = self._misses + 1
-        r = self._fn(*a, **kw)
-        self._cache[key] = r
-        # 淘汰：按 dict 插入序取最老键（原 _order 副表 pop(0) 每次溢出 O(maxsize)
-        # 整体搬移；与 re 编译缓存同口径——插入序 FIFO，不做命中重排）
-        if self._maxsize is not None and len(self._cache) > self._maxsize:
-            del self._cache[next(iter(self._cache))]
-        return r
-    def cache_info(self):
-        return (self._hits, self._misses, len(self._cache), self._maxsize)
-    def cache_clear(self):
-        self._cache = {}
-        self._hits = 0
-        self._misses = 0
+# lru_cache 原生内核（2026-11-28 批次5B-B8）：_functools.lru_cache 构造 T_LRU 包装——
+# 真 LRU（命中 O(1) 重排到尾 + 有界淘汰摘头，用户裁定 2026-11-29 对齐 CPython）；
+# cache_info/cache_clear/__wrapped__ 由内核提供。原脚本 _LruWrapper 是 FIFO（命中不重排）
+# ——语义就此对齐 CPython（差分对拍依据）
 def lru_cache(fn=None, maxsize=128, typed=False):
     def deco(f):
-        return _LruWrapper(f, maxsize, typed)
+        return _lru_native(f, maxsize, typed)
     if fn is None:
         return deco
     return deco(fn)

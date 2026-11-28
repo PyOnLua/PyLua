@@ -174,6 +174,9 @@ enum TypeTag : uint8_t {
   T_ARRAY,  // 类型化数组 array.array（2026-11-28 批次3b，尾部追加）：typecode 决定的
             // 连续原生存储（int8..uint64/float32/float64，非 Value 装箱）；布局同 ByteArray
             //（指针+size/cap+导出计数），data 无脚本引用（trav no-op）；方法表 array_mod.cpp
+  T_LRU,    // lru_cache 原生内核（2026-11-28 批次5B-B8，尾部追加）：functools.lru_cache 的
+            // 真 LRU 包装对象（命中 O(1) 重排 + 有界淘汰）；precall T_LRU 分派进 lru_call；
+            // 结构/语义见 LruCache 注（lru_mod.cpp 持方法表）
   T_COUNT
 };
 
@@ -324,6 +327,14 @@ struct ByteArray { GCObject h; uint8_t* data; uint32_t size; uint32_t cap; uint3
 // array.array：tc 为型码索引（'b'..'d' 十二型，'u' 弃用不实现——见 array_mod.cpp 表）；
 // size/cap 以元素计（字节数 = size * itemsize）；exports 同 ByteArray 导出门禁
 struct Array     { GCObject h; uint8_t* data; uint32_t size; uint32_t cap; uint32_t exports; uint8_t tc; };
+// lru_cache 原生内核（2026-11-28 批次5B-B8）：真 LRU——命中 O(1) 摘挂重排到尾、有界淘汰
+// 摘头。槽位数组（LruSlot）是 vm.alloc_fn 托管的裸数组，trav 逐槽挂 key/val（Dict 条目
+// 区同型）；free_list 串接空槽（free_head，-1 尽）。map：键元组 → v_int48(槽下标)。
+// maxsize<0 = 无界。调用路径见 precall T_LRU → lru_call（lru_mod.cpp）
+struct LruSlot   { Value key, val; int32_t prev, next; };
+struct LruCache  { GCObject h; Value fn; int64_t maxsize; uint8_t typed;
+                   uint64_t hits, misses; Dict* map; LruSlot* slots;
+                   uint32_t cap, count; int32_t head, tail, free_head; };
 // 文件对象（open()）：fp 归属本对象；GC 兜底 close（gc_free_payload）；
 // binary=1（'b' 模式）→ read/readline 产 bytes、write 收 str|bytes（v0.10）
 // enc/errs：v0.11 多编码文本 I/O（nullptr = utf-8 透明快路径；读经 pyl_codec_decode/写经 encode）
@@ -447,6 +458,8 @@ enum PrimKind : uint8_t {
   PK_MAP, PK_FILTER, PK_ZIP, PK_CALLABLEITER,  // 惰性原生迭代器四型（2026-11-28 迭代器语义轮；
                // 类型名 map/filter/zip/callable_iterator——CPython 同名；方法表空）
   PK_ARRAY,  // array.array（2026-11-28 批次3b，尾部追加；方法表 array_mod.cpp）
+  PK_LRU,    // functools._lru_cache_wrapper（批次5B-B8；类型对象经 lru_mod 暴露不进 builtins；
+             // 方法表 cache_info/cache_clear 在 lru_mod.cpp；调用不经方法表面经 precall T_LRU）
   PK_MAX
 };
 
@@ -1083,6 +1096,8 @@ Array*      arr_repeat(VM& vm, Array* a, int64_t n);
 Array*      arr_slice(VM& vm, Array* a, int64_t lo, int64_t hi, int64_t st);
 Value       arr_type_construct(VM& vm, uint32_t args_base, int nargs, Dict* kw);
 void        rt_register_array_core(VM& vm);   // array 模块（runtime/array_mod.cpp）
+Value       lru_call(VM& vm, uint32_t func_idx, int nargs, Dict* kw);  // precall T_LRU 分派（runtime/lru_mod.cpp；批次5B-B8）
+void        rt_register_lru(VM& vm);          // lru_cache 内核（runtime/lru_mod.cpp）
 void    bytearray_reserve(VM& vm, ByteArray* b, uint32_t need);
 void    bytearray_push(VM& vm, ByteArray* b, uint8_t c);
 // 导出计数门禁（memoryview 轮）：bytearray 被视图导出期间禁止变长（CPython _canresize 同款
