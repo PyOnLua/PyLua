@@ -3959,7 +3959,7 @@ def _split_top(s):
         parts.append(cur)
     return parts
 
-def _tnames(t):
+def _tnames_uncached(t):
     t = t.strip()
     if len(t) >= 2 and t[0] == t[-1] and t[0] in (chr(34), chr(39)):
         t = t[1:-1].strip()
@@ -3985,6 +3985,20 @@ def _tnames(t):
             names |= _tnames(part.strip())
         return names
     return {t}
+
+# @typed 的 wrapper 每次调用都对同一注解串重复走 _tnames→_split_top 逐字符解析
+#（互操作规范 §5：确认瓶颈后消除重复计算，实测约 12µs/次）。按注解串 memo；
+# 递归子调用同样命中缓存。调用方只读迭代返回集，不得原地修改。
+_tn_cache = {}
+
+def _tnames(t):
+    r = _tn_cache.get(t)
+    if r is None:
+        r = _tnames_uncached(t)
+        if len(_tn_cache) >= 1024:
+            _tn_cache.clear()
+        _tn_cache[t] = r
+    return r
 
 _KNOWN = {'int', 'str', 'float', 'bool', 'list', 'dict', 'tuple', 'set', 'frozenset',
           'bytes', 'bytearray', 'None', 'Any', 'object', 'Callable', 'List', 'Dict',
