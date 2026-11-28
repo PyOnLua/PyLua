@@ -2502,6 +2502,209 @@ static Value m_bl_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
     if (memcmp(sd + i, nd, nlen) == 0) { cnt++; i += (int64_t)nlen - 1; }
   return pyl_int(vm, cnt);
 }
+// ---- bytes/bytearray 批量方法族（A1，互操作规范审计轮 2026-11-28）----
+// 决策表"高频小函数→C++"：bytes 此前缺 join/replace/upper/lower/startswith/
+// endswith/split，脚本层 8 处逐字节/切片比较 workaround。语义对齐 CPython：
+//   upper/lower 仅映射 ASCII 字母（bytes 语义，非 ASCII 字节原样）；
+//   join 元素收 bytes 族、返回分隔符同型（bytes 分隔符 → bytes，bytearray → bytearray）；
+//   replace 空旧串沿用本引擎 str.replace 既有口径（原样返回拷贝）；
+//   startswith/endswith 收 bytes 族或其元组（byte 单位窗；不收 int/memoryview）；
+//   split 空白/定界两型 + maxsplit，段型跟随 self。
+// 返回型跟随 self（CPython 同型：bytearray 方法产 bytearray）。
+static Value bl_ret(VM& vm, Value self, const uint8_t* p, uint32_t n) {
+  if (v_ptr(self)->tt == T_BYTEARRAY) return v_ptrv(pyl_new_bytearray(vm, p, n));
+  return v_ptrv(pyl_new_bytes(vm, p, n));
+}
+// 段拷入累积缓冲（同 m_ba_extend 快路径：64 位需求量防回绕 + reserve 后取针）
+static void bl_push(VM& vm, ByteArray* b, Value v) {
+  uint32_t n = v_bl_len(v);
+  uint64_t need = (uint64_t)b->size + n;
+  if (need > 0x7FFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "bytearray too large");
+  bytearray_reserve(vm, b, (uint32_t)need);
+  if (n) memcpy(b->data + b->size, v_bl_data(v), n);
+  b->size += n;
+}
+static Value m_bl_upper(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)args_base; (void)nargs;
+  Value self = MSELF;
+  ByteArray* b = pyl_new_bytearray(vm, v_bl_data(self), v_bl_len(self));
+  for (uint32_t i = 0; i < b->size; i++)
+    if (b->data[i] >= 'a' && b->data[i] <= 'z') b->data[i] = (uint8_t)(b->data[i] - 32);
+  if (v_ptr(self)->tt == T_BYTEARRAY) return v_ptrv(b);
+  return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
+}
+static Value m_bl_lower(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)args_base; (void)nargs;
+  Value self = MSELF;
+  ByteArray* b = pyl_new_bytearray(vm, v_bl_data(self), v_bl_len(self));
+  for (uint32_t i = 0; i < b->size; i++)
+    if (b->data[i] >= 'A' && b->data[i] <= 'Z') b->data[i] = (uint8_t)(b->data[i] + 32);
+  if (v_ptr(self)->tt == T_BYTEARRAY) return v_ptrv(b);
+  return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
+}
+static Value m_bl_replace(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  MNEED(2, "replace");
+  Value self = MSELF;
+  uint8_t o1, n1; const uint8_t* od; const uint8_t* nd; uint32_t olen, nlen;
+  bl_needle(vm, MARG(1), "replace", &od, &olen, &o1);
+  bl_needle(vm, MARG(2), "replace", &nd, &nlen, &n1);
+  int64_t count = -1;
+  if (MNARG(3) && !v_as_int64(vm, MARG(3), &count))
+    pyl_error(vm, EXC_TYPE, "replace count must be int");
+  const uint8_t* sd = v_bl_data(self);  // self 栈根 + 非搬移 GC：跨分配稳定（同 str.replace）
+  uint32_t sl = v_bl_len(self);
+  ByteArray* b = pyl_new_bytearray(vm, nullptr, 0);
+  uint32_t i = 0;
+  int64_t done = 0;
+  if (olen == 0) {
+    // 空旧串（CPython 语义）：每字节前插入 to、末尾再补一次；count 限插入次数
+    //（''→'x'；'ab'→'-a-b-'；count=1 → '-ab'）——不沿用本引擎 str.replace 的
+    //"原样返回"旧口径（str 侧待专项对齐，见审计轮记档）
+    while (true) {
+      if (count < 0 || done < count) {
+        for (uint32_t k = 0; k < nlen; k++) bytearray_push(vm, b, nd[k]);
+        done++;
+      }
+      if (i >= sl) break;
+      bytearray_push(vm, b, sd[i]);
+      i++;
+    }
+    if (v_ptr(self)->tt == T_BYTEARRAY) return v_ptrv(b);
+    return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
+  }
+  while (i < sl) {
+    if ((count < 0 || done < count) && i + olen <= sl &&
+        memcmp(sd + i, od, olen) == 0) {
+      if (nlen) {
+        uint64_t need = (uint64_t)b->size + nlen;
+        if (need > 0x7FFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "bytearray too large");
+        bytearray_reserve(vm, b, (uint32_t)need);
+        memcpy(b->data + b->size, nd, nlen);
+        b->size += nlen;
+      }
+      i += olen;
+      done++;
+    } else {
+      bytearray_push(vm, b, sd[i]);
+      i++;
+    }
+  }
+  if (v_ptr(self)->tt == T_BYTEARRAY) return v_ptrv(b);
+  return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
+}
+static Value m_bl_join(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  MNEED(1, "join");
+  (void)nargs;
+  Value self = MSELF;
+  Value sep = v_ptrv(pyl_new_bytes(vm, v_bl_data(self), v_bl_len(self)));  // 分隔符快照（self 若为 bytearray，迭代源回调不得污染分隔符语义）
+  ByteArray* b = pyl_new_bytearray(vm, nullptr, 0);
+  IterGuard ig(vm, MARG(1));  // 迭代器+元素双根（同 m_str_join：生成器源跨 resume）
+  bool first = true;
+  uint32_t idx = 0;
+  Value out;
+  while (true) {
+    KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
+    if (!ig.next(&out)) break;
+    if (!first) bl_push(vm, b, sep);
+    first = false;
+    if (!v_is_byteslike(out))
+      pyl_error(vm, EXC_TYPE, "sequence item %u: expected a bytes-like object, %s found",
+                idx, pyl_type_name(vm, out));
+    bl_push(vm, b, out);  // out 经 ig 持根；bl_push 内 reserve 后重新取针
+    idx++;
+  }
+  if (v_ptr(self)->tt == T_BYTEARRAY) return v_ptrv(b);
+  return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
+}
+// 前缀/后缀判定（byte 单位窗；元素须 bytes 族——int/memoryview 不收，异于 find 族）
+static bool bl_prefix_match(Value self, Value pfx, bool front, int64_t st, int64_t en) {
+  if (!v_is_byteslike(pfx)) return false;  // 类型校验由调用方先行
+  uint32_t pl = v_bl_len(pfx);
+  if ((int64_t)pl > en - st) return false;
+  const uint8_t* sd = v_bl_data(self);
+  return front ? memcmp(sd + st, v_bl_data(pfx), pl) == 0
+               : memcmp(sd + en - pl, v_bl_data(pfx), pl) == 0;
+}
+static Value bl_startswith_impl(VM& vm, uint32_t args_base, int nargs, bool front) {
+  const char* who = front ? "startswith" : "endswith";
+  MNEED(1, who);
+  Value self = MSELF;
+  Value a = MARG(1);
+  int64_t st, en;
+  find_window_args(vm, args_base, nargs, (int64_t)v_bl_len(self), who, &st, &en);
+  if (v_is_ptr(a) && v_ptr(a)->tt == T_TUPLE) {
+    Tuple* tp = (Tuple*)v_ptr(a);
+    for (uint32_t i = 0; i < tp->len; i++) {
+      if (!v_is_byteslike(tp->items[i]))
+        pyl_error(vm, EXC_TYPE, "%s first arg must be bytes or a tuple of bytes, not %s",
+                  who, pyl_type_name(vm, tp->items[i]));
+      if (bl_prefix_match(self, tp->items[i], front, st, en)) return VAL_TRUE;
+    }
+    return VAL_FALSE;
+  }
+  if (!v_is_byteslike(a))
+    pyl_error(vm, EXC_TYPE, "%s first arg must be bytes or a tuple of bytes, not %s",
+              who, pyl_type_name(vm, a));
+  return bl_prefix_match(self, a, front, st, en) ? VAL_TRUE : VAL_FALSE;
+}
+static Value m_bl_startswith(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  return bl_startswith_impl(vm, args_base, nargs, true);
+}
+static Value m_bl_endswith(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  return bl_startswith_impl(vm, args_base, nargs, false);
+}
+static Value m_bl_split(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  Value self = MSELF;
+  List* out = pyl_new_list(vm);
+  const uint8_t* sd = v_bl_data(self);  // self 栈根 + 非搬移：跨分配稳定（同 str.split）
+  uint32_t sl = v_bl_len(self);
+  int64_t maxsplit = arg_maxsplit(vm, args_base, nargs, 2);
+  bool by_sep = MNARG(1) && MARG(1) != VAL_NONE;
+  if (!by_sep) {  // 空白切（ASCII 空白集）
+    auto isws = [](uint8_t c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+                                       c == 0x0b || c == 0x0c; };
+    uint32_t i = 0;
+    int64_t cuts = 0;
+    while (i < sl) {
+      while (i < sl && isws(sd[i])) i++;
+      if (i >= sl) break;
+      uint32_t st = i;
+      if (maxsplit >= 0 && cuts >= maxsplit) {  // 上限：余段整体入列（去尾空白）
+        uint32_t end = sl;
+        while (end > st && isws(sd[end - 1])) end--;
+        if (end > st) list_push(vm, out, bl_ret(vm, self, sd + st, end - st));
+        return v_ptrv(out);
+      }
+      while (i < sl && !isws(sd[i])) i++;
+      list_push(vm, out, bl_ret(vm, self, sd + st, i - st));
+      cuts++;
+    }
+    return v_ptrv(out);
+  }
+  Value sep = MARG(1);
+  if (!v_is_byteslike(sep))
+    pyl_error(vm, EXC_TYPE, "split: separator must be bytes-like");
+  uint32_t spl = v_bl_len(sep);
+  if (spl == 0) pyl_error(vm, EXC_VALUE, "empty separator");
+  const uint8_t* spd = v_bl_data(sep);
+  uint32_t i = 0;
+  int64_t cuts = 0;
+  while (true) {
+    if (maxsplit >= 0 && cuts >= maxsplit) {
+      list_push(vm, out, bl_ret(vm, self, sd + i, sl - i));
+      return v_ptrv(out);
+    }
+    uint32_t st = i;
+    while (i + spl <= sl && memcmp(sd + i, spd, spl) != 0) i++;
+    if (i + spl > sl) {  // 无更多定界：余段入列
+      list_push(vm, out, bl_ret(vm, self, sd + st, sl - st));
+      return v_ptrv(out);
+    }
+    list_push(vm, out, bl_ret(vm, self, sd + st, i - st));
+    i += spl;
+    cuts++;
+  }
+}
 // bytes.fromhex('6162') → b'ab'（注册进 bytes 类型 dict——类方法形态）
 static Value m_bytes_fromhex(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "fromhex() takes exactly one argument");
@@ -3022,6 +3225,13 @@ void rt_register_methods(VM& vm) {
   reg_method(vm, PK_BYTES, "index", m_bl_index);
   reg_method(vm, PK_BYTES, "rindex", m_bl_rindex);
   reg_method(vm, PK_BYTES, "count", m_bl_count);
+  reg_method(vm, PK_BYTES, "upper", m_bl_upper);       // A1（2026-11-28）：批量方法族
+  reg_method(vm, PK_BYTES, "lower", m_bl_lower);
+  reg_method(vm, PK_BYTES, "startswith", m_bl_startswith);
+  reg_method(vm, PK_BYTES, "endswith", m_bl_endswith);
+  reg_method(vm, PK_BYTES, "replace", m_bl_replace);
+  reg_method(vm, PK_BYTES, "split", m_bl_split);
+  reg_method(vm, PK_BYTES, "join", m_bl_join);
   reg_method(vm, PK_BYTEARRAY, "decode", m_bl_decode);
   reg_method(vm, PK_BYTEARRAY, "hex", m_bl_hex);
   reg_method(vm, PK_BYTEARRAY, "find", m_bl_find);
@@ -3029,6 +3239,13 @@ void rt_register_methods(VM& vm) {
   reg_method(vm, PK_BYTEARRAY, "index", m_bl_index);
   reg_method(vm, PK_BYTEARRAY, "rindex", m_bl_rindex);
   reg_method(vm, PK_BYTEARRAY, "count", m_bl_count);
+  reg_method(vm, PK_BYTEARRAY, "upper", m_bl_upper);
+  reg_method(vm, PK_BYTEARRAY, "lower", m_bl_lower);
+  reg_method(vm, PK_BYTEARRAY, "startswith", m_bl_startswith);
+  reg_method(vm, PK_BYTEARRAY, "endswith", m_bl_endswith);
+  reg_method(vm, PK_BYTEARRAY, "replace", m_bl_replace);
+  reg_method(vm, PK_BYTEARRAY, "split", m_bl_split);
+  reg_method(vm, PK_BYTEARRAY, "join", m_bl_join);
   reg_method(vm, PK_BYTEARRAY, "append", m_ba_append);
   reg_method(vm, PK_BYTEARRAY, "extend", m_ba_extend);
   // bytes.fromhex：类方法形态（挂类型 dict，非实例方法表）

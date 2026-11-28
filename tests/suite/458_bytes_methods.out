@@ -1,0 +1,24 @@
+b'HELLO, WORLD! 123 ~' b'hello, world! 123 ~'
+bytearray(b'HELLO, WORLD! 123 ~') bytearray(b'hello, world! 123 ~')
+bytes bytearray
+b'a+b+c' b'bbbba'
+bytearray(b'a+b')
+b'x' b'abc'
+b'x' b'-a-b-' b'-ab' b'-a-b-'
+b'a-b-c' b'xy'
+bytearray(b'a-b')
+b'\x00-\x01-\x02-\x03-\x04'
+True False True True False
+True True True
+True False
+True
+True False True
+[b'a', b'bb', b'c'] [b'a', b'b', b'', b'c'] [b'a', b'b,c']
+[] [b'', b''] []
+[bytearray(b'a'), bytearray(b'b')] [bytearray(b'a'), bytearray(b'b')]
+bytearray
+TypeError: True
+ValueError: empty separator
+join TypeError ok
+b'x+y'
+True

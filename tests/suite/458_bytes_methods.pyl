@@ -1,0 +1,41 @@
+# 458_bytes_methods（2026-11-28 互操作规范审计轮 A1）：bytes/bytearray 批量方法族
+# join/replace/upper/lower/startswith/endswith/split——此前 bytes 缺这七族，脚本层只能
+# 逐字节扫描/切片比较 workaround。全用例与 CPython 3.15.2 对拍生成。
+b = bytes(range(97, 123))  # b'abcdefghijklmnopqrstuvwxyz'
+B = b'Hello, World! 123 ~'
+print(B.upper(), B.lower())
+print(bytearray(B).upper(), bytearray(B).lower())
+print(type(b.upper()).__name__, type(bytearray(B).upper()).__name__)
+print(b'a-b-c'.replace(b'-', b'+'), b'aaa'.replace(b'a', b'bb', 2))
+print(bytearray(b'a-b').replace(b'-', b'+'))
+print(b''.replace(b'', b'x'), b'abc'.replace(b'x', b'y'))
+print(b''.replace(b'', b'x'), b'ab'.replace(b'', b'-'), b'ab'.replace(b'', b'-', 1), b'ab'.replace(b'', b'-', 3))
+print(b'-'.join([b'a', b'b', b'c']), b''.join((b'x', b'y')))
+print(bytearray(b'-').join([b'a', b'b']))
+print(b'-'.join([bytes([i]) for i in range(5)]))
+print(b'abc'.startswith(b'a'), b'abc'.startswith(b'b'), b'abc'.startswith(b''), b'abc'.startswith(b'abc'), b'abc'.startswith(b'abcd'))
+print(b'abc'.endswith(b'c'), b'abc'.endswith(b''), b'abc'.endswith(b'abc'))
+print(b'abc'.startswith((b'x', b'a')), b'abc'.startswith((b'x', b'y')))
+print(b'abc'.endswith((b'x', b'c')))
+print(b'abcabc'.startswith(b'c', 2), b'abcabc'.startswith(b'c', 1), b'abcabc'.endswith(b'c', 0, 3))
+print(b'  a bb  c '.split(), b'a,b,,c'.split(b','), b'a,b,c'.split(b',', 1))
+print(b''.split(), b','.split(b','), b'   '.split())
+print(bytearray(b'a b').split(), bytearray(b'a,b').split(b','))
+print(type(bytearray(b'a b').split()[0]).__name__)
+try:
+    b'a'.startswith(97)
+except TypeError as e:
+    print('TypeError:', 'startswith' in str(e))
+try:
+    b'a,b'.split(b'')
+except ValueError as e:
+    print('ValueError:', str(e))
+try:
+    b'-'.join([1, 2])
+except TypeError:
+    print('join TypeError ok')
+def gen():
+    yield b'x'
+    yield b'y'
+print(b'+'.join(gen()))
+print(bytes([200, 232]).upper() == bytes([200, 232]))
