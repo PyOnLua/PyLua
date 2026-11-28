@@ -3,6 +3,8 @@
 // 铁律：调度循环内不得创建非平凡析构局部对象（longjmp 穿越）。
 
 #include "../pyl.h"
+#include <errno.h>  // pyl_os_error：errno→子类映射 + strerror 文案（2026-11-28 OSError 接线轮）
+#include <string.h>  // strerror
 #ifdef _WIN32
 #include <io.h>           // _write（traceback / 调试输出）
 #else
@@ -269,6 +271,61 @@ Value pyl_make_exc(VM& vm, ExcKind kind, const char* msg) {
   if (n < 0) n = 0;
   if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
   pyl_throw(vm, pyl_make_exc(vm, kind, buf));
+}
+
+// OSError 带 errno 抛出（2026-11-28 OSError errno 接线轮）。CPython Objects/exceptions.c
+// 同型三件事：
+// · errno → 细分子类（errnomap 同表：ENOENT→FileNotFoundError、EACCES/EPERM→PermissionError、
+//   EEXIST→FileExistsError、EINTR/EISDIR/ENOTDIR/ECHILD/ESRCH/EPIPE/ECONN*/EAGAIN 族/
+//   ETIMEDOUT；无映射落 OSError 基类）
+// · 实例属性：errno=int、strerror=str；args=(errno, strerror)（CPython oserror_init：filename
+//   从 args 剔除、单独落 filename 属性——prelude 的 OSError.__str__ 据此拼 "[Errno …] …: '…'"）
+// · filename 非 NULL 时再带 filename 属性；不设则实例读类属性 None（prelude OSError.filename）
+// 构造序列同 pyl_make_exc：各步只有分配、非 GC 点（emergency GC 已退役），无需挂根。
+// 调用方必须在失败点就地取 errno（全局 errno / ec.default_error_condition().value()）——
+// 本函数内部的 strerror/字符串构造不得回改调用方的 errno 读数
+[[noreturn]] void pyl_os_error(VM& vm, int eno, Str* filename) {
+  ExcKind kind = EXC_IO;
+  switch (eno) {
+    case ENOENT: kind = EXC_FILENOTFOUND; break;
+    case EEXIST: kind = EXC_FILEEXISTS; break;
+    case EACCES: case EPERM: kind = EXC_PERMISSION; break;
+    case EINTR: kind = EXC_INTERRUPT; break;
+    case EISDIR: kind = EXC_ISADIR; break;
+    case ENOTDIR: kind = EXC_NOTADIR; break;
+    case ECHILD: kind = EXC_CHILDPROCESS; break;
+    case ESRCH: kind = EXC_PROCESSLOOKUP; break;
+    case EPIPE: kind = EXC_BROKENPIPE; break;
+    case ECONNRESET: kind = EXC_CONNRESET; break;
+    case ECONNABORTED: kind = EXC_CONNABORTED; break;
+    case ECONNREFUSED: kind = EXC_CONNREFUSED; break;
+    case EAGAIN:  // EWOULDBLOCK==EAGAIN（Win CRT / POSIX 同值——不可重复 case）
+    case EALREADY: case EINPROGRESS: kind = EXC_BLOCKINGIO; break;
+    case ETIMEDOUT: kind = EXC_TIMEOUT; break;
+    default: break;  // 其余 errno 落 OSError 基类（CPython errnomap 未命中同型）
+  }
+  Type* t = vm.exc_types[kind];
+  if (!t) {  // exc_types 缺项 = fail-fast（prelude 漏定义同款处置）
+    fprintf(stderr, "pylua internal: exception class #%d not initialized\n", (int)kind);
+    fflush(stderr);
+    abort();
+  }
+  const char* stext = strerror(eno);
+  Instance* in = (Instance*)gc_alloc(vm, T_INSTANCE, sizeof(Instance));
+  in->type = t;
+  in->attrs_version = 0;
+  in->attrs = nullptr;
+  in->payload = VAL_UNDEF;
+  in->attrs = pyl_new_dict(vm);
+  Value serr = v_ptrv(pyl_str_new(vm, stext, (uint32_t)strlen(stext), false));
+  Value ev[2] = {pyl_int(vm, eno), serr};
+  Value at = v_ptrv(pyl_new_tuple(vm, ev, 2));
+  dict_set_str(vm, in->attrs, pyl_str_c(vm, "args"), at);
+  dict_set_str(vm, in->attrs, pyl_str_c(vm, "errno"), pyl_int(vm, eno));
+  dict_set_str(vm, in->attrs, pyl_str_c(vm, "strerror"), serr);
+  if (filename) dict_set_str(vm, in->attrs, pyl_str_c(vm, "filename"), v_ptrv(filename));
+  vm.gc.oom = 0;  // P1-1：异常构造成功——恢复正常 OOM 处理（同 pyl_make_exc）
+  pyl_throw(vm, v_ptrv(in));
 }
 
 static void chk_def(VM& vm, Value v) {

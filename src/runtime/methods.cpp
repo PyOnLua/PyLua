@@ -2250,7 +2250,7 @@ static Value m_file_seek(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (whence < 0 || whence > 2) pyl_error(vm, EXC_VALUE, "invalid whence");
   FILE* fp = file_stream(vm, f);
   if (fseek(fp, (long)off, (int)whence) != 0)
-    pyl_error(vm, EXC_IO, "seek failed");
+    pyl_os_error(vm, errno);  // OSError errno 接线（2026-11-28）： EINVAL 族照带
   return pyl_int(vm, (int64_t)ftell(fp));
 }
 static Value m_file_tell(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -2324,7 +2324,7 @@ static Value m_file_truncate(VM& vm, uint32_t args_base, int nargs, Dict*) {
 #else
   if (ftruncate(fileno(s), (off_t)sz) != 0)
 #endif
-    pyl_error(vm, EXC_IO, "truncate failed");
+    pyl_os_error(vm, errno);  // OSError errno 接线（2026-11-28）
   return pyl_int(vm, sz);
 }
 

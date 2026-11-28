@@ -1,5 +1,5 @@
-OSError: listdir: not a directory 'no_such_dir_xyz'
-OSError: getsize failed
-OSError: mkdir failed
-OSError: mkdir failed
+FileNotFoundError: [Errno 2] No such file or directory: 'no_such_dir_xyz'
+FileNotFoundError: [Errno 2] No such file or directory: 'no_such_file_xyz'
+FileExistsError: [Errno 17] File exists: 'src'
+FileExistsError: [Errno 17] File exists: 'build/tmp/_e1'
 False

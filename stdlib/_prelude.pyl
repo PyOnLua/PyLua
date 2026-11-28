@@ -7,9 +7,13 @@ class BaseException:
         if len(self.args) == 0:
             return ''
         return str(tuple(self.args))
-    def __repr__(self):  # C16：CPython 形态 E('x')/E()（原 <E object>）
+    def __repr__(self):  # C16：CPython 形态 E('x')/E()（原 <E object>）。单参 = 名+repr(参数)（无
+                         # 元组括号/尾逗号——CPython BaseException_repr 对 nargs==1 特判，2026-11-28
+                         # OSError 轮对拍抓出的存量偏差）；多参 = 名+元组 repr（CPython 同）
         if len(self.args) == 0:
             return type(self).__name__ + '()'
+        if len(self.args) == 1:
+            return type(self).__name__ + '(' + repr(self.args[0]) + ')'
         return type(self).__name__ + repr(tuple(self.args))
     def __getattr__(self, name):  # raise-from（v0.13）：因果链三属性缺省
         if name == '__cause__' or name == '__context__':
@@ -30,7 +34,42 @@ class ImportError(Exception):
 class IndexError(Exception):
     pass
 class OSError(Exception):
-    pass
+    # 2026-11-28 OSError errno 接线轮。CPython Objects/exceptions.c oserror_init/__str__ 同型：
+    # · filename 类属性缺省 None（实例未设时读类属性——CPython e.filename 恒可读同型）
+    # · __new__：OSError 自身按 (int, str) 形态的 errno 查 __os_errnomap__（native 建，见
+    #   prelude.cpp）自动选子类——OSError(2,'x') 产 FileNotFoundError（CPython 同型）；子类
+    #   直接构造或非该形态走 object.__new__ 原类
+    # · __init__：(errno, strerror[, filename...]) 形态——filename 从 args 剔除、单独落
+    #   filename 属性（CPython oserror_init 注释同款"for compatibility purposes"）；filename
+    #   为 None 时保持全量 args（3.12 实测：OSError(2,'msg',None).args == (2,'msg',None)）
+    # · __str__：args 前两元是 (int, str) 时 "[Errno E] msg[: 'filename']"；否则回退基类形态
+    filename = None
+    def __new__(cls, *args):
+        if cls is OSError and len(args) >= 2:
+            if isinstance(args[0], int) and isinstance(args[1], str):
+                sub = __os_errnomap__.get(args[0])
+                if sub is not None:
+                    return sub(*args)
+        return object.__new__(cls)
+    def __init__(self, *args):
+        if len(args) >= 2 and isinstance(args[0], int) and isinstance(args[1], str):
+            self.errno = args[0]
+            self.strerror = args[1]
+            rest = args[2:]
+            if rest:
+                self.filename = rest[0]
+                if rest[0] is not None:
+                    args = args[:2]
+        BaseException.__init__(self, *args)
+    def __str__(self):
+        a = self.args
+        if len(a) >= 2 and isinstance(a[0], int) and isinstance(a[1], str):
+            s = '[Errno ' + str(a[0]) + '] ' + a[1]
+            fn = getattr(self, 'filename', None)
+            if fn is not None:
+                s += ': ' + repr(fn)
+            return s
+        return BaseException.__str__(self)
 # v0.13 台账⑤：IOError=OSError 别名（CPython 3 语义；此前层级是反的
 # OSError(IOError)——except OSError 接不住 native EXC_IO 抛点）
 IOError = OSError

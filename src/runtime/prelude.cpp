@@ -17,6 +17,7 @@
 // 幂等：rt_run_prelude/rt_run_script_modules 经缓存去重，pyl_load_stdlib 可重入。
 
 #include "../pyl.h"
+#include <errno.h>  // errnomap 表键（2026-11-28 OSError 接线轮）
 #include <string>
 #include <vector>
 #include <filesystem>
@@ -198,6 +199,15 @@ void rt_run_prelude(VM& vm) {
     {EXC_MEMORY, "MemoryError"},
     {EXC_NOT_IMPL, "NotImplementedError"},  // 本次轮 memoryview：多维子视图/不支持格式
     {EXC_BUFFER, "BufferError"},            // 本次轮 memoryview：bytearray 导出计数门禁
+    // OSError 细分子类（2026-11-28 OSError errno 接线轮）：类本体 _prelude 已有——这里
+    // 只登记 exc_types 查表项（native pyl_os_error 按 errno 选类用）
+    {EXC_FILENOTFOUND, "FileNotFoundError"}, {EXC_FILEEXISTS, "FileExistsError"},
+    {EXC_PERMISSION, "PermissionError"},     {EXC_INTERRUPT, "InterruptedError"},
+    {EXC_ISADIR, "IsADirectoryError"},       {EXC_NOTADIR, "NotADirectoryError"},
+    {EXC_CHILDPROCESS, "ChildProcessError"}, {EXC_PROCESSLOOKUP, "ProcessLookupError"},
+    {EXC_BROKENPIPE, "BrokenPipeError"},     {EXC_CONNRESET, "ConnectionResetError"},
+    {EXC_CONNABORTED, "ConnectionAbortedError"}, {EXC_CONNREFUSED, "ConnectionRefusedError"},
+    {EXC_BLOCKINGIO, "BlockingIOError"},     {EXC_TIMEOUT, "TimeoutError"},
   };
   for (auto& e : EXC_MAP) {
     Value v;
@@ -207,6 +217,29 @@ void rt_run_prelude(VM& vm) {
       fprintf(stderr, "pylua: FATAL prelude missing exception class %s\n", e.name);
       abort();
     }
+  }
+  // OSError errno→子类映射表（2026-11-28 接线轮）：CPython errnomap 同表（CRT errno 键、
+  // prelude 类对象值）。OSError.__new__（脚本）按 errno 查表自动选子类——OSError(2,'x')
+  // 产 FileNotFoundError（CPython 同型）。构造无分配窗风险（dict 直建），挂 builtins 供
+  // 脚本层取用；Prelude 先于一切用户代码，OSError 首次构造时必然已就位
+  {
+    static const struct { int eno; ExcKind k; } ERRNOMAP[] = {
+        {ENOENT, EXC_FILENOTFOUND},   {EEXIST, EXC_FILEEXISTS},
+        {EACCES, EXC_PERMISSION},     {EPERM, EXC_PERMISSION},
+        {EINTR, EXC_INTERRUPT},       {EISDIR, EXC_ISADIR},
+        {ENOTDIR, EXC_NOTADIR},       {ECHILD, EXC_CHILDPROCESS},
+        {ESRCH, EXC_PROCESSLOOKUP},   {EPIPE, EXC_BROKENPIPE},
+        {ECONNRESET, EXC_CONNRESET},  {ECONNABORTED, EXC_CONNABORTED},
+        {ECONNREFUSED, EXC_CONNREFUSED}, {EAGAIN, EXC_BLOCKINGIO},
+        {EALREADY, EXC_BLOCKINGIO},   {EINPROGRESS, EXC_BLOCKINGIO},
+        {ETIMEDOUT, EXC_TIMEOUT},
+    };
+    Dict* m = pyl_new_dict(vm);
+    for (auto& e : ERRNOMAP) {
+      Type* t = vm.exc_types[e.k];
+      if (t) dict_set(vm, m, pyl_int(vm, e.eno), v_ptrv(t));
+    }
+    dict_set_str(vm, vm.builtins, pyl_str_c(vm, "__os_errnomap__"), v_ptrv(m));
   }
   // 类型标志轮：内建异常类与 ellipsis 在 CPython 是静态类型——prelude 以脚本类建（默认堆类
   // 位集 22044），此处按 CPython 3.15.2 实测值改赋。异常族 = STATIC_BUILTIN|IMMUTABLETYPE|

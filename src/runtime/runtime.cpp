@@ -2889,11 +2889,11 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
               (xbin ? _O_BINARY : _O_TEXT);
     int fd = _wopen(wpath.c_str(), ofl, _S_IREAD | _S_IWRITE);
     if (fd < 0)
-      pyl_error(vm, EXC_IO, "cannot open '%s' (mode '%s'): file exists", path->data, mode_c);
+      pyl_os_error(vm, errno, path);  // OSError errno 接线（2026-11-28）：'x' 撞已存在 → FileExistsError 族
     fp = _wfdopen(fd, xbin ? (xplus ? L"w+b" : L"wb") : (xplus ? L"w+" : L"w"));
     if (!fp) {
       _close(fd);  // 句柄泄漏修复（2026-11-23）：fdopen 失败须先收 fd 再抛
-      pyl_error(vm, EXC_IO, "cannot open '%s' (mode '%s')", path->data, mode_c);
+      pyl_os_error(vm, errno, path);
     }
   } else {
     fp = _wfopen(wpath.c_str(), wmode);
@@ -2907,18 +2907,18 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
               (xbin ? _O_BINARY : _O_TEXT);
     int fd = open(path->data, ofl, _S_IREAD | _S_IWRITE);
     if (fd < 0)
-      pyl_error(vm, EXC_IO, "cannot open '%s' (mode '%s'): file exists", path->data, mode_c);
+      pyl_os_error(vm, errno, path);
     fp = fdopen(fd, xbin ? (xplus ? "w+b" : "wb") : (xplus ? "w+" : "w"));
     if (!fp) {
       close(fd);  // 句柄泄漏修复（2026-11-23）：fdopen 失败须先收 fd 再抛
-      pyl_error(vm, EXC_IO, "cannot open '%s' (mode '%s')", path->data, mode_c);
+      pyl_os_error(vm, errno, path);
     }
   } else {
     fp = fopen(path->data, mode_c);
   }
 #endif
   if (!fp)
-    pyl_error(vm, EXC_IO, "cannot open '%s' (mode '%s')", path->data, mode_c);
+    pyl_os_error(vm, errno, path);
   return v_ptrv(pyl_new_file(vm, fp, writable, binary, enc_name, errs_name, path, mode_s));
 }
 

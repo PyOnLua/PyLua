@@ -1,0 +1,13 @@
+FileNotFoundError | 2 | no_such_file_for_oserror_test.txt
+FileNotFoundError | 2 | no_such_dir_for_oserror_test
+FileNotFoundError | 2 | no_such_dir_for_oserror_test
+FileExistsError | 17 | stdlib
+FileNotFoundError | 2 | no_such_dir_for_oserror_test
+FileNotFoundError | 2 | no_such_dir_for_oserror_test/file.txt
+FileNotFoundError | (2, 'msg') | f | [Errno 2] msg: 'f'
+OSError | ('plain',) | plain | OSError('plain') | None
+auto-pick-perm: PermissionError 13 [Errno 13] no permission None
+direct-sub: FileNotFoundError (2, 'No such file or directory') x.txt [Errno 2] No such file or directory: 'x.txt' 2
+True True
+OSError() OSError('plain') ValueError('a', 'b')
+OK
