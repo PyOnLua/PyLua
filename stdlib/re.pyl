@@ -9,7 +9,7 @@
 #   - 标志只有 I/S/M；subn 的替换次数由同一模式的 findall 计出（匹配走两遍）。
 import _re
 
-from _re import compile, escape, error
+from _re import compile as _re_compile, escape, error
 
 # 标志（值即原生引擎位）
 I = IGNORECASE = _re.I
@@ -43,16 +43,12 @@ def _compile(pattern, flags):
     try:
         p = _cache.get(key)
     except TypeError:  # 不可哈希的 pattern（如 bytearray）：不缓存
-        return compile(pattern, flags)
+        return _re_compile(pattern, flags)
     if p is not None:
-        # 命中：挪到队尾（LRU 近似——CPython 只保证"最久未插入者"先淘汰）
-        try:
-            _cache_order.remove(key)
-            _cache_order.append(key)
-        except ValueError:
-            pass
+        # 命中：直接返回，不按命中重排（CPython 同形——只保证"最久未插入者"先淘汰；
+        # 原先的 remove(key) 每次命中都要 O(缓存上限) 线性扫描，512 档即 512 次比较）
         return p
-    p = compile(pattern, flags)
+    p = _re_compile(pattern, flags)
     if len(_cache) >= MAXCACHE:
         # 淘汰最久未命中的一批（整清一半，避免每次插入都淘汰）
         for k in _cache_order[:MAXCACHE // 2]:
@@ -116,3 +112,10 @@ def finditer(pattern, string, flags=0):
     "Return an iterator over all non-overlapping matches in the\n" \
     "string.  For each match, the iterator returns a Match object."
     return _compile(pattern, flags).finditer(string)
+
+
+def compile(pattern, flags=0):
+    "Compile a regular expression pattern, returning a Pattern object."
+    # CPython 同形：re.compile 也走 _compile 缓存（原先转出的是裸 _re.compile，
+    # 同 pattern 重复编译每次重编——406 的 600 次淘汰断言因此一直空转）
+    return _compile(pattern, flags)
