@@ -584,6 +584,15 @@ static const uint8_t* mv_elem_ptr(VM& vm, MemView* m, int64_t idx, int dim) {
     pyl_error(vm, EXC_INDEX, "index out of bounds on dimension %d", dim + 1);
   return m->data + mv_strides(m)[dim] * idx;
 }
+// 同上但返回单维字节偏移：多维元组下标须逐维累加偏移——每维从 data 重算会只剩末维
+//（mv[1,2] 读成 ba[2] 的丢偏移缺陷）；strides[dim]*idx 有界（≤ nbytes）无回绕
+static ptrdiff_t mv_dim_offset(VM& vm, MemView* m, int64_t idx, int dim) {
+  int64_t n = mv_shape(m)[dim];
+  if (idx < 0) idx += n;
+  if (idx < 0 || idx >= n)
+    pyl_error(vm, EXC_INDEX, "index out of bounds on dimension %d", dim + 1);
+  return (ptrdiff_t)(mv_strides(m)[dim] * idx);
+}
 // 逻辑 C 序第 k 个元素的地址（1 维；k 已在 [0,len)）——迭代/哈希/tobytes 共用
 const uint8_t* mv_elem1(MemView* m, int64_t k) {  // 非 static：methods.cpp 共用
   return m->data + mv_strides(m)[0] * k;
@@ -3775,7 +3784,7 @@ Value pyl_getitem(VM& vm, Value obj, Value key) {
               int64_t di;
               if (!v_as_int64(vm, tk->items[i], &di))
                 pyl_error(vm, EXC_TYPE, "memoryview: invalid slice key");
-              p = mv_elem_ptr(vm, m, di, (int)i);
+              p += mv_dim_offset(vm, m, di, (int)i);
             }
             return mv_unpack_one(vm, p, m->fmt, m->itemsize);
           }
@@ -3909,7 +3918,7 @@ void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
             int64_t di;
             if (!v_as_int64(vm, tk->items[i], &di))
               pyl_error(vm, EXC_TYPE, "memoryview: invalid slice key");
-            p = (uint8_t*)mv_elem_ptr(vm, m, di, (int)i);
+            p += mv_dim_offset(vm, m, di, (int)i);
           }
           mv_setitem_pack(vm, m, p, v);
           return;
