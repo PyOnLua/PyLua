@@ -1,0 +1,35 @@
+# bench_globalloop — GLOBAL IC 槽位化 A/B 专用（2026-11-28 批次1c）
+# 全部逻辑在模块级：循环体读写全局名（kind3 值缓存在旧版每轮因 SETGLOBAL 失效重填）
+import time
+
+def timed():
+    t0 = time.time()
+    run(10000000)
+    return time.time() - t0
+
+def run(n):  # 仅计时函数；热路径本体在模块级（下方）
+    pass
+
+acc = 0
+limit = 10000000
+scale = 3
+t0 = time.time()
+for i in range(limit):
+    acc = acc + scale          # 读 acc/scale（GETGLOBAL）+ 写 acc（SETGLOBAL）
+dt_mod = time.time() - t0
+
+# 函数级对照（全局经 upval，不涉模块级 SETGLOBAL 每轮失效路径）
+def f(n):
+    a = 0
+    for i in range(n):
+        a = a + scale2
+    return a
+
+scale2 = 3
+f(100000)
+best_f = 1e9
+for _ in range(3):
+    t0 = time.time(); chk = f(10000000); dt = time.time() - t0
+    if dt < best_f: best_f = dt
+print('mod %.4f %d' % (dt_mod, acc))
+print('fn  %.4f %d' % (best_f, chk))

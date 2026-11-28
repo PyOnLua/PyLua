@@ -2455,8 +2455,21 @@ enter_loop:;
       Function* fn = (Function*)v_ptr(*ci->func);
       Dict* env = (Dict*)v_ptr(*fn->upvals[0]->slot);
       Str* name = (Str*)v_ptr(proto->k[i_bx(inst)]);
-      // IC：env+name+双版本 命中直取
       ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
+      // 批次1c 槽位化 IC（kind5 GLOBAL_SLOT）：缓存 entries 下标而非值——同键覆写只 bump
+      // version 不动 gen（dict_set 覆写路径原地写 entries[ei].v），IC 持续命中直读槽位，
+      // 写后值即刻可见。根治"模块级循环写全局每轮整表失效重填 + 老 Proto←幼年值记忆集
+      // 反复登记"。契约=object.cpp dict_find_index 头注：下标在 gen 不变期间位置稳定
+      //（新键插入/删除/引发的 rehash 才递增 gen，届时 IC 失效重探一次即恢复）
+      if (env && ic->valid && ic->kind == 5 && ic->ver1 == (uint32_t)env->gen &&
+          ic->key2 == (uintptr_t)name) {
+        uint32_t ei = (uint32_t)(ic->key1 >> 48);
+        if (ei < env->esize && env->entries[ei].k == v_ptrv(name)) {
+          R(i_a(inst)) = env->entries[ei].v;
+          VM_BREAK();
+        }
+      }
+      // IC：env+name+双版本 命中直取（kind3 值缓存——builtins 回退命中的驻留形态）
       if (ic->valid && ic->kind == 3 && ic->key1 == (uintptr_t)env &&
           ic->key2 == (uintptr_t)name && ic->ver1 == env->version &&
           ic->ver2 == vm.builtins->version) {
@@ -2465,14 +2478,23 @@ enter_loop:;
       }
       Value out;
       if (env && dict_get_str(vm, env, name, &out)) {
-        ic->key1 = (uintptr_t)env;
-        ic->key2 = (uintptr_t)name;
-        ic->ver1 = env->version;
-        ic->ver2 = vm.builtins->version;
-        ic->val = out;
-        ic->kind = 3;
-        ic->valid = 1;
-        gc_barrier(vm, (GCObject*)proto, out);
+        int32_t ei = (env->esize <= 0xFFFF) ? dict_find_index_str(vm, env, name) : -1;
+        if (ei >= 0) {  // 槽位化回填（key1 高 16 位下标 | 低 48 位 env 指针；不持 GC 引用免 barrier）
+          ic->key1 = (uintptr_t)env | ((uintptr_t)(uint32_t)ei << 48);
+          ic->key2 = (uintptr_t)name;
+          ic->ver1 = (uint32_t)env->gen;
+          ic->kind = 5;
+          ic->valid = 1;
+        } else {
+          ic->key1 = (uintptr_t)env;
+          ic->key2 = (uintptr_t)name;
+          ic->ver1 = env->version;
+          ic->ver2 = vm.builtins->version;
+          ic->val = out;
+          ic->kind = 3;
+          ic->valid = 1;
+          gc_barrier(vm, (GCObject*)proto, out);
+        }
         R(i_a(inst)) = out;
       } else if (dict_get_str(vm, vm.builtins, name, &out)) {
         ic->key1 = (uintptr_t)env;
