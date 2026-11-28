@@ -440,7 +440,7 @@ static Value kb64_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (nargs > 1) {
     alt = b_opt_bytes(vm, ARG(1), &an, "b64_encode altchars");
     if (alt && an != 2)
-      pyl_error(vm, EXC_VALUE, "base64: altchars must be a 2-byte string");
+      pyl_error(vm, EXC_VALUE, "altchars must be a 2-byte string");
   }
   std::string out;
   b64_enc(d, n, alt, out);
@@ -460,7 +460,7 @@ static Value kb64_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (nargs > 1) {
     alt = b_opt_bytes(vm, ARG(1), &an, "b64_decode altchars");
     if (alt && an != 2)
-      pyl_error(vm, EXC_VALUE, "base64: altchars must be a 2-byte string");
+      pyl_error(vm, EXC_VALUE, "altchars must be a 2-byte string");
   }
   std::string out;
   b64_dec(vm, d, n, alt, strict, out);
@@ -500,7 +500,7 @@ static Value kb32_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (nargs > 3) {
     map01 = b_opt_bytes(vm, ARG(3), &mn, "b32_decode map01");
     if (map01 && mn != 1)
-      pyl_error(vm, EXC_VALUE, "base64: map01 must be a 1-byte string");
+      pyl_error(vm, EXC_VALUE, "map01 must be a 1-byte string");
   }
   std::string out;
   b32_dec(vm, d, n, alpha, casefold, map01, out);
