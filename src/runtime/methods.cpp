@@ -1622,7 +1622,10 @@ static Value m_mv_cast(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       pyl_error(vm, EXC_VALUE, "memoryview: number of dimensions must not exceed 64");
     if (m->ndim != 1 && nsh != 1)
       pyl_error(vm, EXC_TYPE, "memoryview: cast must be 1D -> ND or ND -> 1D");
-    // 逐元素取 int（>0 校验）；乘积 == nbytes / itemsize
+    // 逐元素取 int（>0 校验）；乘积 == nbytes / itemsize。
+    // 🔴累乘前按除法查回绕：274177×67280421310721 = 2^64+1 回绕成 1 可绕过等值
+    // 检查伪造巨型 strides（tolist 越界读 0xC0000005）。CPython 对超 SSIZE_MAX 报
+    // ValueError "memoryview.cast(): product(shape) > SSIZE_MAX"——对齐同款
     uint64_t prod = 1;
     for (uint32_t i = 0; i < nsh; i++) {
       Value e = v_ptr(shp)->tt == T_LIST ? ((List*)v_ptr(shp))->items[i]
@@ -1632,9 +1635,12 @@ static Value m_mv_cast(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
         pyl_error(vm, EXC_TYPE, "memoryview.cast(): elements of shape must be integers");
       if (v <= 0)
         pyl_error(vm, EXC_VALUE, "memoryview.cast(): elements of shape must be integers > 0");
+      if (prod > (uint64_t)INT64_MAX / (uint64_t)v)
+        pyl_error(vm, EXC_VALUE, "memoryview.cast(): product(shape) > SSIZE_MAX");
       prod *= (uint64_t)v;
     }
-    if (prod * ditem != nbytes)
+    // 除法式等值判定（乘法式在 prod 边界仍可回绕）
+    if (nbytes % ditem != 0 || nbytes / ditem != prod)
       pyl_error(vm, EXC_TYPE, "memoryview: product(shape) * itemsize != buffer size");
     ndim = nsh ? (uint8_t)nsh : 0;
     if (nsh == 0) {  // [] → 0 维（len 元素数=1）
