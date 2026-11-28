@@ -524,45 +524,57 @@ bool dec_ctx_getattr(VM& vm, DecCtx* c, Str* name, Value* out) {
   return false;  // 落方法表（add/sqrt/__enter__…）
 }
 
-void dec_ctx_setattr(VM& vm, DecCtx* c, Str* name, Value v) {
-  const char* n = name->data;
+// 六个标量字段的"校验+赋值"公共体：dec_ctx_setattr 与 dec_ctx_construct 同口径
+//（2026-11-26 审核报告高危 34 的根因就是两处校验失同步——构造器漏 Emin/Emax 范围
+// 检查；收敛为单一实身后不再失同步）。flags/traps 语义两处不同（setattr 整体替换
+// vs 构造器逐键拷入），留在各自调用方。返回 false = name 不是标量字段
+static bool dec_ctx_set_scalar(VM& vm, DecCtx* c, const char* n, Value v) {
   int64_t i;
-  auto want_int = [&](const char* what) -> int64_t {
-    if (!v_as_int64(vm, v, &i))
-      pyl_error(vm, EXC_TYPE, "'%s' must be an integer", what);
-    return i;
-  };
   if (!strcmp(n, "prec")) {
-    int64_t p = want_int("prec");
-    if (p < 1 || p > MPD_MAX_PREC)
+    if (!v_as_int64(vm, v, &i))
+      pyl_error(vm, EXC_TYPE, "'prec' must be an integer");
+    if (i < 1 || i > MPD_MAX_PREC)
       pyl_error(vm, EXC_VALUE, "valid prec range is [1, MAX_PREC]");
-    c->prec = p;
+    c->prec = i;
   } else if (!strcmp(n, "Emin")) {
-    int64_t e = want_int("Emin");
-    if (e > 0 || e < MPD_MIN_EMIN)
+    if (!v_as_int64(vm, v, &i))
+      pyl_error(vm, EXC_TYPE, "'Emin' must be an integer");
+    if (i > 0 || i < MPD_MIN_EMIN)
       pyl_error(vm, EXC_VALUE, "valid Emin range is [MIN_EMIN, 0]");
-    c->emin = e;
+    c->emin = i;
   } else if (!strcmp(n, "Emax")) {
-    int64_t e = want_int("Emax");
-    if (e < 0 || e > MPD_MAX_EMAX)
+    if (!v_as_int64(vm, v, &i))
+      pyl_error(vm, EXC_TYPE, "'Emax' must be an integer");
+    if (i < 0 || i > MPD_MAX_EMAX)
       pyl_error(vm, EXC_VALUE, "valid Emax range is [0, MAX_EMAX]");
-    c->emax = e;
+    c->emax = i;
   } else if (!strcmp(n, "rounding")) {
     int r = dec_round_from_value(vm, v);
     if (r < 0)
       pyl_error(vm, EXC_VALUE, "rounding must be one of the ROUND_* constants");
     c->round = (uint8_t)r;
   } else if (!strcmp(n, "clamp")) {
-    int64_t cl = want_int("clamp");
-    if (cl != 0 && cl != 1)
+    if (!v_as_int64(vm, v, &i))
+      pyl_error(vm, EXC_TYPE, "'clamp' must be an integer");
+    if (i != 0 && i != 1)
       pyl_error(vm, EXC_VALUE, "valid clamp values are 0 and 1");
-    c->clamp = (uint8_t)cl;
+    c->clamp = (uint8_t)i;
   } else if (!strcmp(n, "capitals")) {
-    int64_t ca = want_int("capitals");
-    if (ca != 0 && ca != 1)
+    if (!v_as_int64(vm, v, &i))
+      pyl_error(vm, EXC_TYPE, "'capitals' must be an integer");
+    if (i != 0 && i != 1)
       pyl_error(vm, EXC_VALUE, "valid capitals values are 0 and 1");
-    c->capitals = (uint8_t)ca;
-  } else if (!strcmp(n, "flags") || !strcmp(n, "traps")) {
+    c->capitals = (uint8_t)i;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+void dec_ctx_setattr(VM& vm, DecCtx* c, Str* name, Value v) {
+  const char* n = name->data;
+  if (dec_ctx_set_scalar(vm, c, n, v)) return;
+  if (!strcmp(n, "flags") || !strcmp(n, "traps")) {
     if (!(v_is_ptr(v) && v_ptr(v)->tt == T_DICT))
       pyl_error(vm, EXC_TYPE, "'%s' must be a dict (signal -> bool)", n);
     if (!strcmp(n, "flags")) c->flags = (Dict*)v_ptr(v);
@@ -592,45 +604,12 @@ Value dec_ctx_construct(VM& vm, uint32_t ab, int na, Dict* kw) {
   Value cv = dec_ctx_new_value(vm);  // 默认 preset + 全键 flags/traps
   PinGuard pc(vm, cv);
   DecCtx* c = dec_as_ctx(cv);
-  auto intval = [&](int i, int64_t* out) -> bool {
-    if (vals[i] == VAL_UNDEF || v_is_none(vals[i])) return false;
-    if (!v_as_int64(vm, vals[i], out))
-      pyl_error(vm, EXC_TYPE, "'%s' must be an integer", kNames[i]);
-    return true;
-  };
-  int64_t iv;
-  if (intval(0, &iv)) {
-    if (iv < 1 || iv > MPD_MAX_PREC)
-      pyl_error(vm, EXC_VALUE, "valid prec range is [1, MAX_PREC]");
-    c->prec = iv;
-  }
-  if (vals[1] != VAL_UNDEF && !v_is_none(vals[1])) {
-    int r = dec_round_from_value(vm, vals[1]);
-    if (r < 0)
-      pyl_error(vm, EXC_VALUE, "rounding must be one of the ROUND_* constants");
-    c->round = (uint8_t)r;
-  }
-  // Emin / Emax 的范围校验与 setattr 同口径（2026-11-26，审核报告高危 34：构造器原先直接赋值，
-  // Context(Emin=5)、Context(Emax=-1) 被接受——CPython 报 ValueError）
-  if (intval(2, &iv)) {
-    if (iv > 0 || iv < MPD_MIN_EMIN)
-      pyl_error(vm, EXC_VALUE, "valid Emin range is [MIN_EMIN, 0]");
-    c->emin = iv;
-  }
-  if (intval(3, &iv)) {
-    if (iv < 0 || iv > MPD_MAX_EMAX)
-      pyl_error(vm, EXC_VALUE, "valid Emax range is [0, MAX_EMAX]");
-    c->emax = iv;
-  }
-  if (intval(4, &iv)) {
-    if (iv != 0 && iv != 1)
-      pyl_error(vm, EXC_VALUE, "valid capitals values are 0 and 1");
-    c->capitals = (uint8_t)iv;
-  }
-  if (intval(5, &iv)) {
-    if (iv != 0 && iv != 1)
-      pyl_error(vm, EXC_VALUE, "valid clamp values are 0 and 1");
-    c->clamp = (uint8_t)iv;
+  // 标量六字段（kNames[0..5]：prec/rounding/Emin/Emax/capitals/clamp）——校验+赋值
+  // 与 setattr 同口径单一实身（dec_ctx_set_scalar；2026-11-26 高危 34 修法收敛）
+  for (int i = 0; i < 6; i++) {  // nokeep: 每轮只做校验赋值，本轮不产出对象
+    Value fv = vals[i];
+    if (fv == VAL_UNDEF || v_is_none(fv)) continue;
+    dec_ctx_set_scalar(vm, c, kNames[i], fv);
   }
   // flags/traps：从给定 dict 拷入（键=信号类）
   for (int fi = 6; fi <= 7; fi++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象

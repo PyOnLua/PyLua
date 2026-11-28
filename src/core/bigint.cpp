@@ -389,9 +389,8 @@ BigInt* bi_of_value(VM& vm, Value v) {
   pyl_error(vm, EXC_TYPE, "expected int, got '%s'", pyl_type_name(vm, v));
 }
 
-BigInt* bi_from_i64(VM& vm, int64_t v) {
-  bool neg = v < 0;
-  uint64_t m = neg ? (uint64_t)(-(v + 1)) + 1 : (uint64_t)v;  // INT64_MIN 安全
+// 幅收集公共体（i64/u64 两构造器的三肢循环同体）
+static BigInt* bi_from_mag(VM& vm, uint64_t m, bool neg) {
   if (m == 0) return bi_alloc(vm, 0, false);
   uint32_t buf[3];
   uint32_t n = 0;
@@ -404,19 +403,17 @@ BigInt* bi_from_i64(VM& vm, int64_t v) {
   return b;
 }
 
+BigInt* bi_from_i64(VM& vm, int64_t v) {
+  bool neg = v < 0;
+  uint64_t m = neg ? (uint64_t)(-(v + 1)) + 1 : (uint64_t)v;  // INT64_MIN 安全
+  return bi_from_mag(vm, m, neg);
+}
+
 // u64 正域（2026-11-23 ctypes 轮）：>INT64_MAX 时唯一的整数构造通道（宿主内供
 // new_int_u64 ABI 槽）；≤INT64_MAX 收敛 bi_from_i64 同径
 BigInt* bi_from_u64(VM& vm, uint64_t v) {
   if (v <= (uint64_t)INT64_MAX) return bi_from_i64(vm, (int64_t)v);
-  uint32_t buf[3];
-  uint32_t n = 0;
-  while (v) {
-    buf[n++] = (uint32_t)(v % BI_BASE);
-    v /= BI_BASE;
-  }
-  BigInt* b = bi_alloc(vm, n, false);
-  memcpy(b->limbs, buf, n * sizeof(uint32_t));
-  return b;
+  return bi_from_mag(vm, v, false);
 }
 
 // u64 正域读回（as_int_u64 ABI 槽内供）：负值/超 [0,2^64) 返回 false
