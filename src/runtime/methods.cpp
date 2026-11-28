@@ -3,6 +3,7 @@
 
 #include "../pyl.h"
 #include "../nat_args.h"
+#include "../core/strfind.h"  // str 子串搜索原语（2026-11-28 CPython 3.15.2 fastsearch 移植）
 #include <string>
 #ifdef _WIN32
 #include <io.h>           // _fileno / _isatty
@@ -242,9 +243,10 @@ static void split_by_sep(VM& vm, List* out, Str* s, Str* sep, int64_t maxsplit) 
         list_push(vm, out, v_ptrv(pyl_str_new(vm, s->data + start, s->len - start, false)));
       return;
     }
-    int64_t found = -1;
-    for (uint32_t i = start; i + sep->len <= s->len; i++)
-      if (memcmp(s->data + i, sep->data, sep->len) == 0) { found = i; break; }
+    int64_t found = strfind::fastsearch(s->data + start, (int64_t)s->len - (int64_t)start,
+                                        sep->data, (int64_t)sep->len, INT64_MAX,
+                                        strfind::FAST_SEARCH);
+    if (found >= 0) found += start;
     if (found < 0) {
       list_push(vm, out, v_ptrv(pyl_str_new(vm, s->data + start, s->len - start, false)));
       return;
@@ -295,8 +297,9 @@ static void rsplit_by_sep(VM& vm, List* out, Str* s, Str* sep, int64_t maxsplit)
       break;
     }
     int64_t found = -1;
-    for (int64_t i = end - (int64_t)sep->len; i >= 0; i--)
-      if (memcmp(s->data + i, sep->data, sep->len) == 0) { found = i; break; }
+    if (end >= (int64_t)sep->len)
+      found = strfind::fastsearch(s->data, end, sep->data, (int64_t)sep->len,
+                                  INT64_MAX, strfind::FAST_RSEARCH);
     if (found < 0) {
       list_push(vm, rev, v_ptrv(pyl_str_new(vm, s->data, (uint32_t)end, false)));
       break;
@@ -358,19 +361,32 @@ static Value m_str_join(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "join");
   (void)nargs;
   Str* s = as_str(vm, MSELF, "join");
-  StrBuf sb;
-  sb.init();
-  SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
-  IterGuard ig(vm, MARG(1));  // L3：迭代器+元素双根（构造窗三 pin 守卫化）
+  // 两遍法（2026-11-28 用户裁定，m_u32_join 同形）：第一遍迭代归一入 Rooted 保活表
+  // 并测总量——pyl_strvalue 可重入（实例 __str__ 跑用户代码），元素跨迭代分配由
+  // parts 保活（替代旧单遍 ig.rebind 顶替链）；第二遍单次预置容量后纯 memcpy，
+  // 拷贝相零分配零 GC 窗
+  IterGuard ig(vm, MARG(1));  // L3：迭代器+元素双根
+  Rooted<List*> parts(vm, pyl_new_list(vm));
+  uint64_t total = 0;
   bool first = true;
   Value out;
   while (true) {
-    KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前，轮末放掉 out / piece
+    KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前（piece 已入 parts）
     if (!ig.next(&out)) break;
-    if (!first) sb.put(vm, s->data, s->len);
-    first = false;
     Str* piece = pyl_strvalue(vm, out);
-    ig.rebind(v_ptrv(piece));  // piece 顶替元素入根（sb.put 扩容 OOM 窗亦护）
+    list_push(vm, parts, v_ptrv(piece));
+    if (!first && s->len) total += s->len;
+    first = false;
+    total += piece->len;
+  }
+  if (total > 0x7FFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "join result too large");
+  StrBuf sb;
+  sb.init();
+  SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
+  sb.need(vm, (uint32_t)total);  // 单次预置——后续 put 均为纯拷贝
+  for (uint32_t i = 0; i < parts->size; i++) {
+    Str* piece = (Str*)v_ptr(parts->items[i]);
+    if (i && s->len) sb.put(vm, s->data, s->len);
     sb.put(vm, piece->data, piece->len);
   }
   return v_ptrv(sb.finish(vm, false));
@@ -408,23 +424,32 @@ static Value m_str_replace(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (MNARG(3)) {
     if (!v_as_int64(vm, MARG(3), &count)) pyl_error(vm, EXC_TYPE, "replace count must be int");
   }
+  // 🔴 引擎有意分歧（2026-11-28 用户裁定）：空 from 返回原串，不随 CPython 的
+  // "每个码点边界（含两端）插 to"（'abc'.replace('','X')='XaXbXcX'）；该等价能力
+  // 由具名方法 insert_boundaries 提供（见下方）。差分模糊 fs1 须排除空 from 形态。
   if (from->len == 0) return v_ptrv(s);
+  // 2026-11-28 str 快速搜索轮：CPython stringlib replace 同型两段式——先 FAST_COUNT
+  // 定匹配数（count=0/零命中/针长于主串 → 原串返回，免逐字节复制），再按
+  // FAST_SEARCH 命中跳段拷贝（非重叠，与计数口一致）
+  int64_t maxcount = count < 0 ? INT64_MAX : count;
+  int64_t matches = strfind::fastsearch(s->data, (int64_t)s->len, from->data,
+                                        (int64_t)from->len, maxcount,
+                                        strfind::FAST_COUNT);
+  if (matches <= 0) return v_ptrv(s);
   StrBuf sb;
   sb.init();
   SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
   uint32_t i = 0;
-  int64_t done = 0;
-  while (i < s->len) {
-    if ((count < 0 || done < count) &&
-        i + from->len <= s->len && memcmp(s->data + i, from->data, from->len) == 0) {
-      sb.put(vm, to->data, to->len);
-      i += from->len;
-      done++;
-    } else {
-      sb.putc1(vm, s->data[i]);
-      i++;
-    }
+  for (int64_t done = 0; done < matches; done++) {
+    int64_t hit = strfind::fastsearch(s->data + i, (int64_t)s->len - (int64_t)i,
+                                      from->data, (int64_t)from->len, INT64_MAX,
+                                      strfind::FAST_SEARCH);
+    int64_t b = i + hit;  // matches>0 保证命中（两模式非重叠推进一致）
+    sb.put(vm, s->data + i, (uint32_t)(b - i));
+    sb.put(vm, to->data, to->len);
+    i = (uint32_t)(b + from->len);
   }
+  sb.put(vm, s->data + i, s->len - i);
   return v_ptrv(sb.finish(vm, false));
 }
 // ---- find 族支撑（v0.13 台账①②修复轮）：str 码点单位 + start/end 生效 ----
@@ -439,13 +464,8 @@ static uint32_t sf_utf8_step(const char* p, const char* end) {
     if (((unsigned char)p[i] & 0xC0) != 0x80) return 1;
   return need;
 }
-// 反向取上一码点起点（floor=窗头不越过；续字节逆聚最长 4——容错下与正向步进仅在
-// >3 连续续字节的病态输入上有出入，恒前进不挂死）
-static uint32_t sf_prev_cp(const char* p, uint32_t bo, uint32_t floor) {
-  uint32_t n = 1;
-  while (n < 4 && bo - n > floor && ((unsigned char)p[bo - n] & 0xC0) == 0x80) n++;
-  return bo - n;
-}
+// （2026-11-28 str 快速搜索轮）sf_prev_cp 随 str_cp_scan_back 退役删除；
+// sf_mem_ascii 随 find/count 的 ASCII 快路径退役删除（fastsearch 全覆盖）。
 static int64_t sf_cplen(Str* s) {
   // ASCII 快路径（同 object.cpp str_cplen）：无高位字节时字节数即码点数
   for (uint32_t i = 0; i < s->len; i++)
@@ -466,10 +486,47 @@ static uint32_t sf_cp_to_byte(Str* s, uint32_t from, int64_t cps) {
   while (cps > 0 && bo < s->len) { bo += sf_utf8_step(s->data + bo, e); cps--; }
   return bo;
 }
-static bool sf_mem_ascii(const char* p, uint32_t n) {
-  for (uint32_t i = 0; i < n; i++)
-    if ((unsigned char)p[i] >= 0x80) return false;
-  return true;
+// 字节区间内码点数（UTF-8 续字节 0b10xxxxxx 不计）：字节级 fastsearch 命中偏移
+// → 码点下标的折算（一遍、分支弱依赖）
+static int64_t sf_count_cp(const char* p, const char* e) {
+  int64_t cps = 0;
+  while (p < e) {
+    if (((unsigned char)*p & 0xC0) != 0x80) cps++;
+    p++;
+  }
+  return cps;
+}
+// insert_boundaries 核心（2026-11-28 用户裁定新增，引擎专有方法）：每个码点边界
+// （含两端，共 cps+1 槽）插 to，count 限插点数（负=全插、0=原串返回）。
+// 语义 ≡ CPython 的 s.replace('', to, count)——replace 本体对空 from 维持"返回
+// 原串"的有意分歧，该等价能力由此具名方法独家提供。
+static Value str_insert_boundaries(VM& vm, Str* s, Str* to, int64_t count) {
+  int64_t maxc = count < 0 ? INT64_MAX : count;
+  if (maxc <= 0 || to->len == 0) return v_ptrv(s);
+  int64_t cps = pyl_str_cplen(s);
+  if (maxc > cps + 1) maxc = cps + 1;
+  StrBuf sb;
+  sb.init();
+  SbGuard sbg(vm, sb);  // L3：多路径出口自动摘登记
+  sb.put(vm, to->data, to->len);  // 头边界（槽 0；maxc>=1 已保证）
+  uint32_t bo = 0;
+  const char* e = s->data + s->len;
+  for (int64_t i = 0; i < cps; i++) {  // 码点 i 之后的槽 = i+1
+    uint32_t step = sf_utf8_step(s->data + bo, e);
+    sb.put(vm, s->data + bo, step);
+    bo += step;
+    if (i + 2 <= maxc) sb.put(vm, to->data, to->len);
+  }
+  return v_ptrv(sb.finish(vm, false));
+}
+static Value m_str_insert_boundaries(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  MNEED(1, "insert_boundaries");
+  Str* s = as_str(vm, MSELF, "insert_boundaries");
+  Str* to = as_str(vm, MARG(1), "insert_boundaries");
+  int64_t count = -1;
+  if (MNARG(2) && !v_as_int64(vm, MARG(2), &count))
+    pyl_error(vm, EXC_TYPE, "insert_boundaries: count must be int");
+  return str_insert_boundaries(vm, s, to, count);
 }
 // find 族 start/end 取参 + 切片钳位（n=主单位长度：str 码点 / bytes 字节 / u32str 码点）
 void find_window_args(VM& vm, uint32_t args_base, int nargs, int64_t n,
@@ -484,7 +541,10 @@ void find_window_args(VM& vm, uint32_t args_base, int nargs, int64_t n,
   if (s0 < 0) s0 += n;
   if (e0 < 0) e0 += n;
   if (s0 < 0) s0 = 0;
-  if (s0 > n) s0 = n;
+  // 2026-11-28 对齐 CPython ADJUST_INDICES（unicodeobject.c）：正 start 不钳到 n。
+  // start>len 时由各消费者的 en<st 守卫出 -1/0/False（差分模糊 fs1 揭示：空针
+  // find('',4) 须 -1、count('',4) 须 0、startswith('',4) 须 False——旧钳位会误报
+  // 3/1/True；非空针两种钳位同出 -1，无行为差）
   if (e0 < 0) e0 = 0;
   if (e0 > n) e0 = n;
   *st = s0; *en = e0;
@@ -493,6 +553,7 @@ void find_window_args(VM& vm, uint32_t args_base, int nargs, int64_t n,
 static bool str_prefix_match_w(Str* s, Value arg, bool front, int64_t st, int64_t en) {
   if (!(v_is_ptr(arg) && v_ptr(arg)->tt == T_STR)) return false;
   Str* p = (Str*)v_ptr(arg);
+  if (en < st) return false;  // start>len 窗（2026-11-28 随 ADJUST_INDICES 对齐补——空针也须 False）
   uint32_t bs = sf_cp_to_byte(s, 0, st);
   uint32_t be = sf_cp_to_byte(s, bs, en - st);
   if ((int64_t)p->len > (int64_t)(be - bs)) return false;
@@ -556,14 +617,11 @@ static Value str_partition_impl(VM& vm, uint32_t args_base, int nargs, bool rev)
   Str* s = as_str(vm, MSELF, who);
   Str* sep = as_str(vm, MARG(1), who);
   if (sep->len == 0) pyl_error(vm, EXC_VALUE, "empty separator");
-  int64_t found = -1;
-  if (rev) {
-    for (int64_t i = (int64_t)s->len - (int64_t)sep->len; i >= 0; i--)
-      if (memcmp(s->data + i, sep->data, sep->len) == 0) { found = i; break; }
-  } else {
-    for (uint32_t i = 0; i + sep->len <= s->len; i++)
-      if (memcmp(s->data + i, sep->data, sep->len) == 0) { found = i; break; }
-  }
+  // 2026-11-28 str 快速搜索轮：两向朴素扫描 → fastsearch（切片基址为字节偏移，
+  // 无码点折算）
+  int64_t found = strfind::fastsearch(s->data, (int64_t)s->len, sep->data,
+                                      (int64_t)sep->len, INT64_MAX,
+                                      rev ? strfind::FAST_RSEARCH : strfind::FAST_SEARCH);
   const char* a = "";  // 空段基址（pyl_str_new(vm, "", 0) 同型）
   const char* b = "";
   const char* c = "";
@@ -811,30 +869,11 @@ static Value m_str_isspace(VM& vm, uint32_t args_base, int nargs, Dict*) { retur
 static Value m_str_isupper(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 4); }
 static Value m_str_istitle(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 7); }  // v0.12 #5（此前未注册）
 static Value m_str_islower(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 5); }
-// 码点域正/反向扫描（[bs,be) 字节窗，st0/en 为对应码点下标；返回码点下标或 -1）
-static int64_t str_cp_scan_fwd(Str* s, uint32_t bs, uint32_t be, Str* sub, int64_t st0) {
-  uint32_t bo = bs;
-  int64_t cp = st0;
-  while ((int64_t)bo + (int64_t)sub->len <= (int64_t)be) {
-    if (memcmp(s->data + bo, sub->data, sub->len) == 0) return cp;
-    bo += sf_utf8_step(s->data + bo, s->data + be);
-    cp++;
-  }
-  return -1;
-}
-static int64_t str_cp_scan_back(Str* s, uint32_t bs, uint32_t be, Str* sub, int64_t en) {
-  uint32_t bo = be;
-  int64_t cp = en;  // be 边界对应码点下标 en（正向步进构造，自洽）
-  while (bo > bs) {
-    uint32_t prev = sf_prev_cp(s->data, bo, bs);
-    cp--;
-    if ((int64_t)prev + (int64_t)sub->len <= (int64_t)be &&
-        memcmp(s->data + prev, sub->data, sub->len) == 0) return cp;
-    bo = prev;
-  }
-  return -1;
-}
-// find 语义核心（str 全码点单位；空针=CPython 钳位边界语义）
+// find 语义核心（str 全码点单位；空针=CPython 钳位边界语义）。
+// 2026-11-28 str 快速搜索轮：字节级 strfind::fastsearch（BMH+布隆/长针 two-way，
+// CPython 3.15.2 同型分派）接管正反两向；ASCII 快路径与 str_cp_scan_fwd/back
+// 随之退役——字节级搜索对非 ASCII 同样安全（UTF-8 自同步：合法针首字节不可能
+// 是续字节，全字匹配必落码点边界），命中偏移统一经 sf_count_cp 折算码点下标。
 static int64_t str_find_impl(Str* s, Str* sub, int64_t st, int64_t en, bool rev) {
   if (sub->len == 0) {
     if (en < st) return -1;
@@ -843,18 +882,11 @@ static int64_t str_find_impl(Str* s, Str* sub, int64_t st, int64_t en, bool rev)
   if (en <= st) return -1;
   uint32_t bs = sf_cp_to_byte(s, 0, st);
   uint32_t be = sf_cp_to_byte(s, bs, en - st);
-  // ASCII 快路径：窗与针全 ASCII 时字节距离==码点距离（memcmp 域零换算成本）
-  if (sf_mem_ascii(s->data + bs, be - bs) && sf_mem_ascii(sub->data, sub->len)) {
-    if (!rev) {
-      for (uint32_t i = bs; (int64_t)i + (int64_t)sub->len <= (int64_t)be; i++)
-        if (memcmp(s->data + i, sub->data, sub->len) == 0) return st + (i - bs);
-    } else {
-      for (int64_t i = (int64_t)be - (int64_t)sub->len; i >= (int64_t)bs; i--)
-        if (memcmp(s->data + i, sub->data, sub->len) == 0) return st + (i - (int64_t)bs);
-    }
-    return -1;
-  }
-  return rev ? str_cp_scan_back(s, bs, be, sub, en) : str_cp_scan_fwd(s, bs, be, sub, st);
+  int64_t r = strfind::fastsearch(s->data + bs, (int64_t)(be - bs), sub->data,
+                                  (int64_t)sub->len, INT64_MAX,
+                                  rev ? strfind::FAST_RSEARCH : strfind::FAST_SEARCH);
+  if (r < 0) return -1;
+  return st + sf_count_cp(s->data + bs, s->data + bs + r);
 }
 static Value m_str_find(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "find");
@@ -892,18 +924,11 @@ static Value m_str_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (sub->len == 0) return pyl_int(vm, en - st + 1);  // CPython：空针=窗内码点数+1
   uint32_t bs = sf_cp_to_byte(s, 0, st);
   uint32_t be = sf_cp_to_byte(s, bs, en - st);
-  int64_t cnt = 0;
-  if (sf_mem_ascii(s->data + bs, be - bs) && sf_mem_ascii(sub->data, sub->len)) {
-    for (uint32_t i = bs; (int64_t)i + (int64_t)sub->len <= (int64_t)be; i++)
-      if (memcmp(s->data + i, sub->data, sub->len) == 0) { cnt++; i += sub->len - 1; }
-    return pyl_int(vm, cnt);
-  }
-  uint32_t bo = bs;
-  while ((int64_t)bo + (int64_t)sub->len <= (int64_t)be) {
-    if (memcmp(s->data + bo, sub->data, sub->len) == 0) { cnt++; bo += sub->len; }
-    else bo += sf_utf8_step(s->data + bo, s->data + be);
-  }
-  return pyl_int(vm, cnt);
+  // 2026-11-28 str 快速搜索轮：字节级 fastsearch FAST_COUNT（非重叠）。计数无
+  // 码点折算；n<m 时返回 -1（不可能命中）归零
+  int64_t r = strfind::fastsearch(s->data + bs, (int64_t)(be - bs), sub->data,
+                                  (int64_t)sub->len, INT64_MAX, strfind::FAST_COUNT);
+  return pyl_int(vm, r < 0 ? 0 : r);
 }
 // str.format 核心（2026-11-24 u32str 轮自 m_str_format 拆出：u32str.format 经 to_str 复用
 // 同一简化语法——{}/{0}/{name}/{:.spec}；不支持 {0.attr} 与 !r）。ARG(0)=self，实参自 1 起
@@ -2703,23 +2728,43 @@ static Value m_bl_join(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "join");
   (void)nargs;
   Value self = MSELF;
-  Value sep = v_ptrv(pyl_new_bytes(vm, v_bl_data(self), v_bl_len(self)));  // 分隔符快照（self 若为 bytearray，迭代源回调不得污染分隔符语义）
-  ByteArray* b = pyl_new_bytearray(vm, nullptr, 0);
-  IterGuard ig(vm, MARG(1));  // 迭代器+元素双根（同 m_str_join：生成器源跨 resume）
+  // 两遍法（2026-11-28 用户裁定，str/u32str join 同形）：分隔符快照显式入根（旧版
+  // 裸局部跨迭代——self 为 bytearray 时迭代回调本就不得污染快照，顺带补上保活）；
+  // 第一遍校验+测总量入 Rooted 表；第二遍单次 reserve 后纯 memcpy
+  Rooted<Bytes*> sep(vm, pyl_new_bytes(vm, v_bl_data(self), v_bl_len(self)));
+  IterGuard ig(vm, MARG(1));  // 迭代器+元素双根（生成器源跨 resume）
+  Rooted<List*> parts(vm, pyl_new_list(vm));
+  uint64_t total = 0;
   bool first = true;
   uint32_t idx = 0;
   Value out;
   while (true) {
     KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
     if (!ig.next(&out)) break;
-    if (!first) bl_push(vm, b, sep);
-    first = false;
     if (!v_is_byteslike(out))
       pyl_error(vm, EXC_TYPE, "sequence item %u: expected a bytes-like object, %s found",
                 idx, pyl_type_name(vm, out));
-    bl_push(vm, b, out);  // out 经 ig 持根；bl_push 内 reserve 后重新取针
+    if (!first && sep->len) total += sep->len;
+    first = false;
+    total += v_bl_len(out);
+    list_push(vm, parts, out);  // bytes-like 元素入根表（旧版靠 ig 持当前元素）
     idx++;
   }
+  if (total > 0x7FFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "bytearray too large");
+  ByteArray* b = pyl_new_bytearray(vm, nullptr, 0);
+  bytearray_reserve(vm, b, (uint32_t)total);  // 单次预置——拷贝相零再分配（owner 裸针同 bl_replace 范式）
+  uint32_t w = 0;
+  for (uint32_t i = 0; i < parts->size; i++) {
+    Value pv = parts->items[i];
+    if (i && sep->len) {
+      memcpy(b->data + w, sep->data, sep->len);
+      w += sep->len;
+    }
+    uint32_t n = v_bl_len(pv);
+    memcpy(b->data + w, v_bl_data(pv), n);
+    w += n;
+  }
+  b->size = w;
   if (v_ptr(self)->tt == T_BYTEARRAY) return v_ptrv(b);
   return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
 }
@@ -3222,6 +3267,7 @@ void rt_register_methods(VM& vm) {
   reg_method(vm, PK_STR, "index", m_str_index);
   reg_method(vm, PK_STR, "rindex", m_str_rindex);
   reg_method(vm, PK_STR, "replace", m_str_replace);
+  reg_method(vm, PK_STR, "insert_boundaries", m_str_insert_boundaries);  // 引擎专有：≡CPython s.replace('', to, count)
   reg_method(vm, PK_STR, "startswith", m_str_startswith);
   reg_method(vm, PK_STR, "endswith", m_str_endswith);
   reg_method(vm, PK_STR, "removeprefix", m_str_removeprefix);

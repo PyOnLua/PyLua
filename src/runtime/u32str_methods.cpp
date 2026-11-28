@@ -344,6 +344,37 @@ static Value m_u32_join(VM& vm, uint32_t args_base, int nargs, Dict*) {
   pyl_u32str_finalize(out, w);
   return v_ptrv(out);
 }
+// insert_boundaries（2026-11-28 用户裁定新增，引擎专有方法，str 侧同日新增）：
+// 每个码点边界（含两端，共 len+1 槽）插 to，count 限插点数（负=全插、0=原串返回）。
+// 语义 ≡ CPython 的 s.replace('', to, count)——replace 本体对空 from 维持"返回原串"
+// 的引擎分歧（str 侧同款），该等价能力由此具名方法提供
+static Value m_u32_insert_boundaries(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  MNEED(1, "insert_boundaries");
+  U32Str* u = as_u32(vm, MSELF, "insert_boundaries");
+  TArg to(vm, MARG(1), "insert_boundaries");  // str|u32str → (p, n)（栈缓冲或临时入根）
+  int64_t count = -1;
+  if (MNARG(2) && !v_as_int64(vm, MARG(2), &count))
+    pyl_error(vm, EXC_TYPE, "insert_boundaries: count must be int");
+  int64_t maxc = count < 0 ? INT64_MAX : count;
+  if (maxc <= 0 || to.n == 0) return v_ptrv(u);
+  int64_t cps = u->len;
+  if (maxc > cps + 1) maxc = cps + 1;
+  U32Str* out = pyl_u32str_alloc(vm, (uint64_t)cps + (uint64_t)to.n * (uint64_t)maxc);
+  uint32_t w = 0;
+  if (maxc >= 1) {
+    memcpy(out->data, to.p, (size_t)to.n * 4);  // 头边界（槽 0）
+    w += to.n;
+  }
+  for (int64_t i = 0; i < cps; i++) {  // 码点 i 之后的槽 = i+1
+    out->data[w++] = u->data[i];
+    if (i + 2 <= maxc) {
+      memcpy(out->data + w, to.p, (size_t)to.n * 4);
+      w += to.n;
+    }
+  }
+  pyl_u32str_finalize(out, w);
+  return v_ptrv(out);
+}
 
 // ---- find 族（全码点单位；窗 [st,en) 由 find_window_args 钳位）----
 // 空针 = CPython 钳位边界语义：find('')==start / rfind('')==end
@@ -730,6 +761,7 @@ void rt_register_u32str_methods(VM& vm) {
   reg_method(vm, PK_U32STR, "rsplit", m_u32_rsplit);
   reg_method(vm, PK_U32STR, "splitlines", m_u32_splitlines);
   reg_method(vm, PK_U32STR, "join", m_u32_join);
+  reg_method(vm, PK_U32STR, "insert_boundaries", m_u32_insert_boundaries);  // 引擎专有：≡CPython s.replace('', to, count)
   reg_method(vm, PK_U32STR, "find", m_u32_find);
   reg_method(vm, PK_U32STR, "rfind", m_u32_rfind);
   reg_method(vm, PK_U32STR, "index", m_u32_index);

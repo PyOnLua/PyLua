@@ -1,6 +1,7 @@
 // object.cpp — 对象构造器与值语义：容器、hash/eq/cmp、属性/下标/迭代协议。
 
 #include "../pyl.h"
+#include "strfind.h"  // str 子串搜索原语（2026-11-28 fastsearch 移植；in 运算符 T_STR 分支）
 #include <vector>
 #ifdef _WIN32
 #include <io.h>           // _write（诊断输出）
@@ -4420,10 +4421,11 @@ bool pyl_contains(VM& vm, Value item, Value container) {
         Str* hay = (Str*)o, * ne = (Str*)v_ptr(item);
         if (ne->len == 0) return true;
         if (ne->len > hay->len) return false;
-        // Windows 无 memmem：朴素搜索（短模式，可接受）
-        for (uint32_t i = 0; i + ne->len <= hay->len; i++)
-          if (hay->data[i] == ne->data[0] && memcmp(hay->data + i, ne->data, ne->len) == 0) return true;
-        return false;
+        // 2026-11-28 str 快速搜索轮：朴素扫描 → strfind::fastsearch（"短模式可
+        // 接受"的旧取舍就此升级；n<m 已在上行拦截，此处必有 n>=m）
+        return strfind::fastsearch(hay->data, (int64_t)hay->len, ne->data,
+                                   (int64_t)ne->len, INT64_MAX,
+                                   strfind::FAST_SEARCH) >= 0;
       }
       case T_U32STR: {  // 针：str | u32str（2026-11-24 u32str 轮）
         U32Str* hay = (U32Str*)o;
