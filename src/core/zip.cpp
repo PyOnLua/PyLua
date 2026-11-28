@@ -10,6 +10,7 @@
 // EXC_VALUE（脚本层转 BadZipFile/ValueError）。
 
 #include "../pyl.h"
+#include "../nat_args.h"
 #include "miniz.h"
 
 #include <cstdio>
@@ -117,8 +118,6 @@ static void* extract_entry(VM& vm, mz_zip_archive* arc, const char* zip_path,
 }
 
 // ---------------- zipfile 模块底座 natives（挂 builtins，脚本层转语义）----------------
-
-#define ARG(i) (vm.co->stack[args_base + (i)])
 
 static Str* z_arg_str(VM& vm, Value v, const char* who) {
   if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
@@ -286,12 +285,7 @@ static Value zn_close(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 static void z_reg_native(VM& vm, const char* name, NativeFn fn) {
-  Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-  n->name = nullptr;  // 先清：gc_alloc 不清零，半建对象被回收扫到时不读垃圾字段
-  n->name = pyl_str_c(vm, name);
-  n->fn = fn;
-  n->user = nullptr;
-  dict_set_str(vm, vm.builtins, n->name, v_ptrv(n));
+  pyl_reg_native(vm, vm.builtins, name, fn);
 }
 
 }  // namespace

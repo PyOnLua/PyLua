@@ -694,15 +694,8 @@ void rt_register_threads(VM& vm) {
       {"__th_call", n_call},       {"__th_wrap_list", n_wrap_list},
       {"__th_mod_classes", n_mod_classes},  // v0.11 实例跨 VM：模块级类收集
   };
-  for (auto& e : FNS) {
-    Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-    n->name = nullptr;  // 先清（2026-11-24 R11）：gc_alloc 不清零，半建对象被回收扫到时
-                        // 不读垃圾字段（methods.cpp reg_method 同型）
-    n->name = pyl_str_c(vm, e.name);
-    n->fn = e.fn;
-    n->user = nullptr;
-    dict_set_str(vm, m->globals, n->name, v_ptrv(n));
-  }
+  for (auto& e : FNS)
+    pyl_reg_native(vm, m->globals, e.name, e.fn);
 }
 
 }  // namespace pyl

@@ -6,6 +6,7 @@
 // 各模块构造为 Module 对象并预填 vm.modules（import 命中缓存）。
 
 #include "../pyl.h"
+#include "../nat_args.h"
 #include <cmath>
 #include <ctime>
 #include <string>
@@ -33,26 +34,11 @@ namespace pyl {
 
 // ---------------- 模块注册助手 ----------------
 static Module* new_module(VM& vm, const char* name) {
-  // 构造到注册进 modules 之间只有分配——不是 GC 点，无需挂根（2026-11-25 起）；
-  // 字段先清：gc_alloc 不清零，半建对象被回收扫到时不读垃圾字段（R11）
-  Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
-  m->name = nullptr;
-  m->globals = nullptr;
-  m->name = pyl_str_c(vm, name);
-  m->globals = pyl_new_dict(vm);
-  Str* kname = pyl_str_c(vm, "__name__");
-  dict_set_str(vm, m->globals, kname, v_ptrv(m->name));
-  dict_set_str(vm, vm.modules, m->name, v_ptrv(m));  // 注册（m 转 modules 生根）
-  return m;
+  // 建并注册进 vm.modules 的统一入口（loadlib.cpp native_register_module 唯一实身）
+  return (Module*)v_ptr(native_register_module(vm, name));
 }
 static void mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {
-  // 同 new_module：字段先清（gc_alloc 不清零）；到入 m->globals 之间只有分配
-  Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-  n->name = nullptr;
-  n->name = pyl_str_c(vm, name);
-  n->fn = fn;
-  n->user = nullptr;
-  dict_set_str(vm, m->globals, n->name, v_ptrv(n));
+  pyl_reg_native(vm, m->globals, name, fn);
 }
 static void mod_num(VM& vm, Module* m, const char* name, double v) {
   // 先界检后转换：inf/nan 直接 (int64_t) 是 UB（math.inf 常量会走到这里）
@@ -61,7 +47,6 @@ static void mod_num(VM& vm, Module* m, const char* name, double v) {
   dict_set_str(vm, m->globals, pyl_str_c(vm, name), val);
 }
 
-#define ARG(i) (vm.co->stack[args_base + (i)])
 // fs error_code → generic errno（2026-11-28 OSError 接线轮）：default_error_condition 把
 // Win32 错误码映射进 generic 类别（ENOENT/EACCES/…）；实现未映射时（类别不符）落 EIO
 // 兜底——CPython 的 OSError.errno 恒是 POSIX 域值，绝不透出 win32 裸码
@@ -2386,15 +2371,9 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, json, "dumps", js_dumps);
   mod_fn(vm, json, "loads", js_loads);
 
-  {  // subprocess 底座入 builtins（v0.11；prelude SUBPROCESS_SRC 经全局名消费，
-     // 同 __net_* 口径——模块私有 native 以 __ 前缀挂 builtins）
-    Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-    n->name = nullptr;  // 先清：gc_alloc 不清零，半建对象被回收扫到时不读垃圾字段
-    n->name = pyl_str_c(vm, "__sub_spawn");
-    n->fn = sub_spawn;
-    n->user = nullptr;
-    dict_set_str(vm, vm.builtins, n->name, v_ptrv(n));
-  }
+  // subprocess 底座入 builtins（v0.11；prelude SUBPROCESS_SRC 经全局名消费，
+  // 同 __net_* 口径——模块私有 native 以 __ 前缀挂 builtins）
+  pyl_reg_native(vm, vm.builtins, "__sub_spawn", sub_spawn);
 
   {  // v0.11：serialize 迁 native（serialize.cpp；协议 v2 s 字节口径，错误消息同脚本版）
     Module* sm = new_module(vm, "serialize");

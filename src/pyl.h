@@ -807,6 +807,15 @@ constexpr uint32_t U32_STACK_CPS = 64;  // 文本实参归一的栈缓冲容量�
 Value   u32str_ctor(VM& vm, uint32_t args_base, int nargs, Dict* kw);   // u32str(...) 构造承接
 void    rt_register_u32str_methods(VM& vm);                             // 方法表（runtime/u32str_methods.cpp）
 void    reg_method(VM& vm, PrimKind k, const char* name, NativeFn fn);  // 方法表登记（methods.cpp）
+// 建.Native 并登记进任意 Dict（builtins/模块 globals/类字典…）——native 登记唯一实身
+//（reg_method/reg_native/mod_fn 族与散点块的公共底座；返回已由 target 生根的 Native）
+Native* pyl_reg_native(VM& vm, Dict* target, const char* name, NativeFn fn, void* user = nullptr);
+// 抛模块级异常类实例：类从 vm.modules[mod].globals[cls] 取，调用 cls(msg) 后 pyl_throw；
+// 模块未加载/缺类时回落 ValueError(fallback_fmt, msg)。exc_msg 缺省同 msg（re 路径
+// 回落消息不带 pattern 上下文时显式分传）。zthrow/csv_throw/throw_re_error 的公共实身
+[[noreturn]] void pyl_throw_module_exc(VM& vm, const char* mod, const char* cls,
+                                       const char* fallback_fmt, const char* msg,
+                                       const char* exc_msg = nullptr);
 // str.format 核心（methods.cpp；u32str.format 经 to_str 复用同一语法）
 Str*    str_format_impl(VM& vm, Str* fmt, uint32_t args_base, int nargs, Dict* kw);
 // find 族 start/end 取参 + 切片钳位（n = 主单位长度）；maxsplit 取参（methods.cpp；str/u32str 共用）

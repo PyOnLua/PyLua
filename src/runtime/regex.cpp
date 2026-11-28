@@ -9,6 +9,7 @@
 // 内核禁异常：解析/编译错误经 fail() 布尔通道传播（err 字符串带出）。
 
 #include "../pyl.h"
+#include "../nat_args.h"
 #include <vector>
 #include <array>
 #include <string>
@@ -1261,7 +1262,6 @@ static bool match_group_index(VM& vm, ReMatch* m, Value v, uint32_t* out) {
 }
 
 // ---------------- re 模块 natives ----------------
-#define ARG(i) (vm.co->stack[args_base + (i)])
 #define MSELF ARG(0)
 
 static Regex* as_regex(VM& vm, Value v) {
@@ -1616,22 +1616,10 @@ static Value mm_span(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 static void re_mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {
-  // B 级（2026-11-23 NTH 收口轮）：构造窗挂根（reg_native 同型）
-  Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-  n->name = nullptr;  // 先清（2026-11-23）：gc_alloc 不清零，半建对象被回收扫到时不读垃圾字段
-  n->name = pyl_str_c(vm, name);
-  n->fn = fn;
-  n->user = nullptr;
-  dict_set_str(vm, m->globals, n->name, v_ptrv(n));
+  pyl_reg_native(vm, m->globals, name, fn);
 }
 static void re_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {
-  // B 级（2026-11-23 NTH 收口轮）：构造窗挂根（reg_method 同型）
-  Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-  n->name = nullptr;  // 先清（2026-11-23）：gc_alloc 不清零，半建对象被回收扫到时不读垃圾字段
-  n->name = pyl_str_c(vm, name);
-  n->fn = fn;
-  n->user = nullptr;
-  dict_set_str(vm, vm.method_tables[k], n->name, v_ptrv(n));
+  reg_method(vm, k, name, fn);  // 唯一实身（methods.cpp）
 }
 
 }  // namespace
@@ -1645,20 +1633,12 @@ Value re_compile_wrapped(VM& vm, Value pat, uint32_t flags) {
   SubjV pv = subj_view(vm, pat, "pattern");
   RParser parser(pv.p, pv.n, flags);
   RNode ast;
-  // 解析失败 / 发射越界的统一报错口（re.error 优先，_re 未加载时回落 ValueError）
+  // 解析失败 / 发射越界的统一报错口（公共实身 pyl_throw_module_exc；bytes 模式
+  // 错误消息不带原文——回落消息恒不带 pattern 上下文，故 exc_msg 显式分传）
   auto throw_re_error = [&](const std::string& msg) {
-    Value mv, cls;
-    if (dict_get_str(vm, vm.modules, pyl_str_c(vm, "_re"), &mv) && v_is_ptr(mv) &&
-        v_ptr(mv)->tt == T_MODULE &&
-        dict_get_str(vm, ((Module*)v_ptr(mv))->globals, pyl_str_c(vm, "error"), &cls) &&
-        v_is_ptr(cls) && v_ptr(cls)->tt == T_TYPE) {
-      std::string m = msg;
-      if (!pv.is_b) m += " in pattern: " + std::string(pv.p, pv.n);
-      Value args[1] = {v_ptrv(pyl_str_new(vm, m.data(), (uint32_t)m.size(), false))};
-      Value inst = pyl_call(vm, cls, args, 1);
-      pyl_throw(vm, inst);
-    }
-    pyl_error(vm, EXC_VALUE, "invalid regex: %s", msg.c_str());
+    std::string m = msg;
+    if (!pv.is_b) m += " in pattern: " + std::string(pv.p, pv.n);
+    pyl_throw_module_exc(vm, "_re", "error", "invalid regex: %s", msg.c_str(), m.c_str());
   };
   if (!parser.parse(ast)) throw_re_error(parser.err);
   // OOM 泄漏重排（2026-11-23）：原顺序先 new RegexProg 再 gc_alloc——gc_alloc 失败
@@ -1687,15 +1667,8 @@ Value re_compile_wrapped(VM& vm, Value pat, uint32_t flags) {
 }
 
 void rt_register_re(VM& vm) {
-  // B 级（2026-11-23 NTH 收口轮同型，本轮补齐）：构造窗挂根 + 先清字段
-  Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
-  m->name = nullptr;
-  m->globals = nullptr;
-  Rooted<Module*> rm(vm, m);
-  m->name = pyl_str_c(vm, "_re");
-  m->globals = pyl_new_dict(vm);
-  dict_set_str(vm, m->globals, pyl_str_c(vm, "__name__"), v_ptrv(m->name));
-  dict_set_str(vm, vm.modules, m->name, v_ptrv(m));
+  // 建并注册（native_register_module 唯一实身；注册进 vm.modules 即生根）
+  Module* m = (Module*)v_ptr(native_register_module(vm, "_re"));
 
   // re.error（继承 Exception；编译错误抛其实例）
   {

@@ -710,19 +710,8 @@ static Value n_import(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 void rt_register_import(VM& vm) {
-  // B 级（2026-11-23 NTH 收口轮同型，本轮补齐）：构造窗挂根 + 先清字段
-  Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-  n->name = nullptr;
-  n->name = pyl_str_c(vm, "__import__");
-  n->fn = n_import;
-  n->user = nullptr;
-  dict_set_str(vm, vm.builtins, n->name, v_ptrv(n));
-  Native* nr = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-  nr->name = nullptr;
-  nr->name = pyl_str_c(vm, "__import_rel__");  // v0.7 相对 from . import x
-  nr->fn = n_import_rel;
-  nr->user = nullptr;
-  dict_set_str(vm, vm.builtins, nr->name, v_ptrv(nr));
+  pyl_reg_native(vm, vm.builtins, "__import__", n_import);
+  pyl_reg_native(vm, vm.builtins, "__import_rel__", n_import_rel);  // v0.7 相对 from . import x
 }
 
 }  // namespace pyl
