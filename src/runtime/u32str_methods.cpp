@@ -561,7 +561,10 @@ static Value m_u32_zfill(VM& vm, uint32_t args_base, int nargs, Dict*) {
   U32Str* u = as_u32(vm, MSELF, "zfill");
   int64_t w;
   if (!v_as_int64(vm, MARG(1), &w)) pyl_error(vm, EXC_TYPE, "zfill width must be int");
-  if (w <= (int64_t)u->len || w > 4096) return v_ptrv(u);
+  // P1（2026-11-28 全量审查）：w > 4096 静默返原串 → 16 Mi 域内正确填充、超限报错
+  //（str 侧 methods.cpp 同改；上限对齐 % 路径 PCT_FIELD_MAX）
+  if (w <= (int64_t)u->len) return v_ptrv(u);
+  if (w > (1 << 24)) pyl_error(vm, EXC_VALUE, "width too large (max %d)", 1 << 24);
   bool neg = u->len > 0 && (u->data[0] == '-' || u->data[0] == '+');
   uint32_t body = u->len - (neg ? 1 : 0), pad = (uint32_t)(w - (int64_t)u->len);
   U32Str* out = pyl_u32str_alloc(vm, (uint64_t)u->len + pad);
@@ -586,7 +589,9 @@ static Value u32_just_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
     fill = f.p[0];
   }
   (void)nargs;
-  if (w <= (int64_t)u->len || w > 4096) return v_ptrv(u);
+  // P1（2026-11-28 全量审查）：同上——4096 静默截断改 16 Mi 域 + 超限报错
+  if (w <= (int64_t)u->len) return v_ptrv(u);
+  if (w > (1 << 24)) pyl_error(vm, EXC_VALUE, "width too large (max %d)", 1 << 24);
   int64_t pad = w - (int64_t)u->len;
   int64_t left = mode == 0 ? 0 : mode == 1 ? pad : pad / 2 + (pad & w & 1);
   U32Str* out = pyl_u32str_alloc(vm, (uint64_t)w);

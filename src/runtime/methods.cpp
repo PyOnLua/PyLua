@@ -575,7 +575,11 @@ static Value m_str_zfill(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!v_as_int64(vm, MARG(1), &w)) pyl_error(vm, EXC_TYPE, "zfill width must be int");
   // 宽度按码点（2026-11-24 u32str 轮 Part A：此前误比字节数——"中".zfill(3) 不补零）
   uint32_t cplen = pyl_str_cplen(s);
-  if (w <= (int64_t)cplen || w > 4096) return v_ptrv(s);
+  // P1（2026-11-28 全量审查）：原 w > 4096 静默返回原串——'9'.zfill(5000) 得 '9'（CPython
+  // 产出 5000 字符）。上限对齐 % 路径（PCT_FIELD_MAX = 16 Mi，strconv.cpp:301）：域内正确
+  // 填充，超限报同款 ValueError
+  if (w <= (int64_t)cplen) return v_ptrv(s);
+  if (w > (1 << 24)) pyl_error(vm, EXC_VALUE, "width too large (max %d)", 1 << 24);
   bool neg = s->len > 0 && (s->data[0] == '-' || s->data[0] == '+');
   char sign = neg ? s->data[0] : 0;
   StrBuf sb;
@@ -606,7 +610,10 @@ static Value just_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
   }
   (void)nargs;
   uint32_t cplen = pyl_str_cplen(s);  // 宽度按码点（同 zfill：此前误比字节数）
-  if (w <= (int64_t)cplen || w > 4096) return v_ptrv(s);
+  // P1（2026-11-28 全量审查）：同 zfill——w > 4096 静默返回原串改为 16 Mi 域内正确填充、
+  // 超限报错（对齐 % 路径 PCT_FIELD_MAX 口径）
+  if (w <= (int64_t)cplen) return v_ptrv(s);
+  if (w > (1 << 24)) pyl_error(vm, EXC_VALUE, "width too large (max %d)", 1 << 24);
   StrBuf sb;
   sb.init();
   SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
