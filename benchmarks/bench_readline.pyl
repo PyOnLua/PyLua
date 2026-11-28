@@ -1,0 +1,86 @@
+# bench_readline — 文件逐行读（B4 二进制块读 + memchr）A/B：二进制行为主，文本行为回归对照
+import time
+
+
+def best_of(fn):
+    best = 1e9
+    r = None
+    for _ in range(3):
+        t0 = time.time()
+        r = fn()
+        dt = time.time() - t0
+        if dt < best:
+            best = dt
+    return best, r
+
+
+def gen(path, n, linelen, vary):
+    s = 42
+    f = open(path, 'wb')
+    for i in range(n):
+        s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+        L = linelen + (s % vary if vary else 0)
+        f.write(('L%06d ' % i).encode() + b'a' * L + b'\n')
+    f.close()
+
+
+gen('build/tmp/b5/rlb_long.bin', 20000, 200, 0)
+gen('build/tmp/b5/rlb_short.bin', 200000, 12, 8)
+gen('build/tmp/b5/rlb_mid.bin', 50000, 60, 40)
+
+
+def readlines_all(path):
+    f = open(path, 'rb')
+    ls = f.readlines()
+    f.close()
+    return len(ls)
+
+
+def iterate_lines(path):
+    acc = 0
+    n = 0
+    f = open(path, 'rb')
+    for line in f:
+        acc += len(line)
+        n += 1
+    f.close()
+    return (n, acc)
+
+
+def readline_loop_then_read(path):
+    f = open(path, 'rb')
+    acc = 0
+    n = 0
+    while True:
+        line = f.readline()
+        if not line:
+            break
+        acc += len(line)
+        n += 1
+    tail = f.read()
+    f.close()
+    return (n, acc, len(tail))
+
+
+def mixed_read_lines(path):
+    f = open(path, 'rb')
+    head = f.read(500)   # 块读与 read 的游标交接
+    acc = len(head)
+    while True:
+        line = f.readline()
+        if not line:
+            break
+        acc += len(line)
+    f.close()
+    return acc
+
+
+t, c1 = best_of(lambda: readlines_all('build/tmp/b5/rlb_long.bin'))
+print('rl20k_long=%.6f' % t)
+t, c2 = best_of(lambda: iterate_lines('build/tmp/b5/rlb_short.bin'))
+print('iter200k_short=%.6f' % t)
+t, c3 = best_of(lambda: readline_loop_then_read('build/tmp/b5/rlb_mid.bin'))
+print('rl50k_mid=%.6f' % t)
+t, c4 = best_of(lambda: mixed_read_lines('build/tmp/b5/rlb_mid.bin'))
+print('mixed=%.6f' % t)
+print('chk=%d.%s.%s.%d' % (c1, c2, c3, c4))

@@ -330,7 +330,12 @@ struct Array     { GCObject h; uint8_t* data; uint32_t size; uint32_t cap; uint3
 // std（v0.12）：1=sys.stdout 2=sys.stderr——fp 恒 nullptr，实流运行时解析 vm.out/
 // vm.errout（suite 捕获重定向兼容）；禁显式 close、GC free 钩子跳过 fclose
 struct File     { GCObject h; FILE* fp; uint8_t writable; uint8_t closed; uint8_t binary;
-                  Str* enc; Str* errs; uint8_t std; Str* name; Str* mode_s; };
+                  Str* enc; Str* errs; uint8_t std; Str* name; Str* mode_s;
+                  // 二进制读软件缓冲（2026-11-28 批次5B-B4；CPython BufferedReader 同型收缩版）：
+                  // 首次二进制 readline 激活（rbuf_on=1），此后 read 族先排空再 fread、seek 丢弃、
+                  // tell 扣减未消费量——永不 fseek 回退（每行一次 fseek 会作废 CRT 缓冲，实测 +833%）。
+                  // 文本模式不激活（CRT 的 CRLF 翻译使字节数≠字符数，tell/seek 数学失效）
+                  uint8_t rbuf_on; uint32_t rbuf_len; uint32_t rbuf_pos; char rbuf[8192]; };
 // 正则（re 模块）：prog → C++ RegexProg（编译产物；GC 回收时 delete）
 // pattern 为 Value（str|bytes，v0.11——bytes 模式产 bytes 组；repr/属性原样）
 struct Regex    { GCObject h; Value pattern; uint32_t flags; void* prog; };

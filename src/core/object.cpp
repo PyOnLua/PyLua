@@ -252,6 +252,9 @@ File* pyl_new_file(VM& vm, FILE* fp, bool writable, bool binary, Str* enc, Str* 
   f->std = 0;      // v0.12：open() 恒普通流（1/2 = sys.stdout/stderr 专用）
   f->name = name;    // v0.12：.name/.mode 属性（trav 同步挂根）
   f->mode_s = mode_s;
+  f->rbuf_on = 0;  // B4：二进制读软件缓冲——惰性激活（gc_alloc 不清零，显式置初值）
+  f->rbuf_len = 0;
+  f->rbuf_pos = 0;
   return f;
 }
 
@@ -739,16 +742,52 @@ static inline bool v_is_mappingproxy(Value v) {
   return v_is_ptr(v) && v_ptr(v)->tt == T_MAPPINGPROXY;
 }
 
+// 二进制读软件缓冲的填充（批次5B-B4）：rbuf 空时 fread 一块。EOF 后 len 恒 0（幂等）
+static void file_rbuf_fill(VM& vm, File* f) {
+  if (f->rbuf_pos < f->rbuf_len) return;
+  FILE* fp = file_stream(vm, f);
+  f->rbuf_len = fp ? (uint32_t)fread(f->rbuf, 1, sizeof f->rbuf, fp) : 0;
+  f->rbuf_pos = 0;
+}
+
+// 块读一行（2026-11-28 批次5B-B4；CPython _buffered_readline 同型）：软件缓冲内 memchr 定位
+// '\n'，余量留缓冲由后续 read 族排空——永不 fseek 回退（每行一次 fseek 作废 CRT 缓冲，
+// 实测 +833% 回归）。仅二进制且非 std 流（文本模式的 CRT CRLF 翻译使 tell/seek 数学失效，
+// 正确解=软件换行层，独立成项）。返回 false=不适用（sb 未动，调用方走原 fgetc 路径）
+static bool file_readline_block(VM& vm, File* f, StrBuf& sb) {
+  if (!f->binary || f->std) return false;
+  f->rbuf_on = 1;  // 激活：此后 read/seek/tell 走缓冲协同路径
+  while (true) {
+    if (f->rbuf_pos < f->rbuf_len) {
+      char* base = f->rbuf + f->rbuf_pos;
+      uint32_t avail = f->rbuf_len - f->rbuf_pos;
+      void* nl = memchr(base, '\n', avail);
+      if (nl) {
+        uint32_t n = (uint32_t)((char*)nl - base) + 1;  // 含换行
+        sb.put(vm, base, n);
+        f->rbuf_pos += n;
+        return true;
+      }
+      sb.put(vm, base, avail);  // 本块无换行：全量带走，继续填
+      f->rbuf_pos = f->rbuf_len = 0;
+    }
+    file_rbuf_fill(vm, f);
+    if (f->rbuf_len == 0) return true;  // EOF
+  }
+}
+
 // 逐字符读行（文本模式 CRT 已把 CRLF 归一为 \n；\r 单独成行也按行界）
 Str* file_readline(VM& vm, File* f) {
   if (f->closed || !file_stream(vm, f)) return nullptr;
   StrBuf sb;
   sb.init();
   pyl_sb_register(vm, &sb);  // P1-2：putc1 仅 OOM 窗可抛——登记兜底（与下方 _value 同型）
-  int c;
-  while ((c = fgetc(file_stream(vm, f))) != EOF) {
-    sb.putc1(vm, (char)c);
-    if (c == '\n') break;
+  if (!file_readline_block(vm, f, sb)) {
+    int c;
+    while ((c = fgetc(file_stream(vm, f))) != EOF) {
+      sb.putc1(vm, (char)c);
+      if (c == '\n') break;
+    }
   }
   if (sb.len == 0) {
     sb.free_buf(vm);
@@ -782,10 +821,13 @@ Value file_readline_value(VM& vm, File* f) {
   sb.init();
   pyl_sb_register(vm, &sb);  // P1-2：utf-16/32 报错与 codec 解码失败均在 free_buf 前
                              // raise——longjmp 出口兜底（此前确定性泄漏）
-  int c;
-  while ((c = fgetc(file_stream(vm, f))) != EOF) {
-    sb.putc1(vm, (char)c);
-    if (c == '\n') break;
+  FILE* fp = file_stream(vm, f);
+  if (!file_readline_block(vm, f, sb)) {  // 批次5B-B4：二进制软件缓冲；文本/stdin 回落
+    int c;
+    while ((c = fgetc(fp)) != EOF) {
+      sb.putc1(vm, (char)c);
+      if (c == '\n') break;
+    }
   }
   if (sb.len == 0) {
     sb.free_buf(vm);
