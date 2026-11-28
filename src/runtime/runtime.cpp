@@ -764,18 +764,6 @@ static Value n_delattr(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 
-static Value n_range(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  NARGC(nargs, 1);
-  int64_t a[3] = {0, 0, 1};
-  if (nargs > 3) pyl_error(vm, EXC_TYPE, "range() takes at most 3 arguments");
-  for (int i = 0; i < nargs; i++) {
-    if (!v_as_int64(vm, ARG(i), &a[i]))
-      pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer", pyl_type_name(vm, ARG(i)));
-  }
-  if (nargs == 1) return v_ptrv(pyl_new_range(vm, 0, a[0], 1));
-  return v_ptrv(pyl_new_range(vm, a[0], a[1], nargs >= 3 ? a[2] : 1));
-}
-
 static Value n_abs(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
   if (v_is_decimal(ARG(0))) return dec_abs(vm, ARG(0));  // v0.15

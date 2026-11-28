@@ -91,19 +91,6 @@ static uint32_t utf8_decode(const char* p, const char* end, uint32_t* adv) {
   *adv = need;
   return cp;
 }
-static uint32_t utf8_encode(char* buf, uint32_t cp) {
-  if (cp < 0x80) { buf[0] = (char)cp; return 1; }
-  if (cp < 0x800) {
-    buf[0] = (char)(0xC0 | (cp >> 6)); buf[1] = (char)(0x80 | (cp & 0x3F)); return 2;
-  }
-  if (cp < 0x10000) {
-    buf[0] = (char)(0xE0 | (cp >> 12)); buf[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
-    buf[2] = (char)(0x80 | (cp & 0x3F)); return 3;
-  }
-  buf[0] = (char)(0xF0 | (cp >> 18)); buf[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
-  buf[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); buf[3] = (char)(0x80 | (cp & 0x3F));
-  return 4;
-}
 static uint32_t str_cplen(Str* s) {
   // ASCII 快路径：无高位字节时字节数即码点数（常见热点）
   uint32_t n = s->len;

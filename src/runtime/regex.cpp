@@ -1327,20 +1327,6 @@ static Value rn_match(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   subj_check_mix(vm, re, ARG(1));
   return re_do_match(vm, re, ARG(1), 0);
 }
-static Value rn_search(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
-  need_args(vm, nargs, 2, "search");
-  RootScope s(vm);
-  Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, kw, 2))));
-  subj_check_mix(vm, re, ARG(1));
-  return re_do_match(vm, re, ARG(1), 1);
-}
-static Value rn_fullmatch(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
-  need_args(vm, nargs, 2, "fullmatch");
-  RootScope s(vm);
-  Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, kw, 2))));
-  subj_check_mix(vm, re, ARG(1));
-  return re_do_match(vm, re, ARG(1), 2);
-}
 static Value rn_findall(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   need_args(vm, nargs, 2, "findall");
   RootScope s(vm);  // re / out / 临时项槽统一由作用域回收（原三句柄退役，2026-11-25）
