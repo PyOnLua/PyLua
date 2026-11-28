@@ -3491,6 +3491,12 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
 #endif
   if (co->status == CO_RUNNING)
     pyl_error(vm, EXC_VALUE, "generator already executing");
+  // P0（2026-11-28 全量审查）：CO_NORMAL = 该协程正 resume 别的协程、自身挂在其恢复链上
+  //（vm.co 被切走时置 CO_NORMAL）。此刻再 resume 它 = 重入活跃执行上下文：prev 被覆盖断链、
+  // 未 yield 过的协程 pc==nullptr 重放首启分支即空指针解引用（6 行交叉生成器 0xc0000005）。
+  // CPython 同场景 ValueError: generator already executing（gen_send_ex 查 running 态）
+  if (co->status == CO_NORMAL)
+    pyl_error(vm, EXC_VALUE, "generator already executing");
   if (co->status == CO_DEAD) {
     *errored = true;
     return pyl_make_exc(vm, EXC_STOPITER, "");
