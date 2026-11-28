@@ -7,6 +7,14 @@ ZIP_DEFLATED = 8
 class BadZipFile(Exception):
     pass
 
+
+def _zip_call(fn, *a):
+    """native zip 调用的 ValueError → BadZipFile 统一映射（stat/read/writestr/close 等调用点共用）。"""
+    try:
+        return fn(*a)
+    except ValueError as e:
+        raise BadZipFile(str(e))
+
 class ZipInfo:
     def __init__(self, name, method=0, crc=0, csize=0, usize=0, date_time=(1980, 1, 1, 0, 0, 0)):
         self.filename = name
@@ -29,22 +37,16 @@ class ZipFile:
         if mode == 'r':
             if not os.path.exists(path):
                 raise IOError("No such file: '%s'" % path)
-            try:
-                rows = __zip_stat(path)
-            except ValueError as e:
-                raise BadZipFile(str(e))
+            rows = _zip_call(__zip_stat, path)
             for r in rows:
                 name, method, crc, csize, usize, dt = r
                 self._names.append(name)
                 self._infos[name] = ZipInfo(name, method, crc, csize, usize, dt)
         elif mode == 'w':
-            try:
-                __zipw_begin(path)
-            except ValueError as e:
-                raise BadZipFile(str(e))
+            _zip_call(__zipw_begin, path)
         else:
             raise ValueError("ZipFile mode must be 'r' or 'w'")
-    def _chk_open(self):
+    def _chk(self):
         if self._closed:
             raise ValueError('I/O operation on closed file')
     def namelist(self):
@@ -56,18 +58,15 @@ class ZipFile:
             raise KeyError("There is no item named '%s' in the archive" % name)
         return self._infos[name]
     def read(self, name):
-        self._chk_open()
+        self._chk()
         if self._mode != 'r':
             raise ValueError("read() requires mode 'r'")
-        try:
-            b = __zip_read(self._p, name)
-        except ValueError as e:
-            raise BadZipFile(str(e))
+        b = _zip_call(__zip_read, self._p, name)
         if b is None:
             raise KeyError("There is no item named '%s' in the archive" % name)
         return b
     def writestr(self, name, data, compress_type=ZIP_STORED):
-        self._chk_open()
+        self._chk()
         if self._mode != 'w':
             raise ValueError("writestr() requires mode 'w'")
         if compress_type == ZIP_STORED:
@@ -78,12 +77,9 @@ class ZipFile:
             raise ValueError('compress_type must be ZIP_STORED or ZIP_DEFLATED')
         if isinstance(data, str):
             data = data.encode('utf-8')
-        try:
-            __zipw_add(self._p, name, bytes(data), lvl)
-        except ValueError as e:
-            raise BadZipFile(str(e))
+        _zip_call(__zipw_add, self._p, name, bytes(data), lvl)
     def write(self, path, arcname=None):
-        self._chk_open()
+        self._chk()
         if arcname is None:
             arcname = path.replace('\\', '/')  # CPython：保留相对目录（规范化分隔符/去 ./）
             if arcname.startswith('./'):
@@ -99,10 +95,7 @@ class ZipFile:
         if self._mode == 'r':
             __zip_close(self._p)  # 释放常开读者（Windows 持句柄不可删/改文件）
         else:
-            try:
-                __zipw_end(self._p)
-            except ValueError as e:
-                raise BadZipFile(str(e))
+            _zip_call(__zipw_end, self._p)
     def __enter__(self):
         return self
     def __exit__(self, *e):
