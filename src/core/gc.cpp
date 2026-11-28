@@ -479,6 +479,8 @@ static void gc_mark_roots(VM& vm, bool minor) {
     mark_obj_gray(vm, (GCObject*)vm.diag_cache_path);
   for (int i = 0; i < 8208; i++)  // str(i) 整数缓存（-16..8191；槽稀疏 null 跳过，幂等早退出）
     if (vm.small_int_strs[i]) mark_obj_gray(vm, (GCObject*)vm.small_int_strs[i]);
+  for (int i = 0; i < RID_COUNT; i++)  // 驻留名缓存（批次5B-B1；同上——显式根，槽稀疏跳过）
+    if (vm.reserved[i]) mark_obj_gray(vm, (GCObject*)vm.reserved[i]);
   gc_mark_value(vm, vm.err);
   // 预置 MemoryError 单例（2026-11-24）：分配失败零分配直抛的异常对象——常驻根
   if (v_is_ptr(vm.mem_err)) gc_mark_value(vm, vm.mem_err);

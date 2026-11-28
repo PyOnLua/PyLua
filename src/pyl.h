@@ -629,6 +629,22 @@ struct ResumeFrame {
 // 抛弃的栈帧
 struct GcPauseRec { jmp_buf* owner; uint32_t pause0; };
 
+// 驻留名静态缓存的键（2026-11-28 批次5B-B1）：内核热路径 dunder/协议名 → vm.reserved 下标。
+// 名表见 string.cpp pyl_rid_name。新增名字尾加（RID_COUNT 为哨兵）
+enum Rid : uint8_t {
+  RID_EQ, RID_NE, RID_LT, RID_LE, RID_GT, RID_GE,
+  RID_HASH, RID_STR, RID_REPR, RID_ITER, RID_NEXT, RID_LEN, RID_BOOL, RID_CALL,
+  RID_GETITEM, RID_SETITEM, RID_DELITEM, RID_CONTAINS,
+  RID_INIT, RID_NEW, RID_GETATTR, RID_CLASS, RID_DICT,
+  RID_ADD, RID_SUB, RID_MUL, RID_TRUEDIV, RID_FLOORDIV, RID_MOD, RID_POW,
+  RID_BAND, RID_BOR, RID_BXOR, RID_LSHIFT, RID_RSHIFT,
+  RID_RADD, RID_RSUB, RID_RMUL, RID_RTRUEDIV, RID_RFLOORDIV, RID_RMOD, RID_RPOW,
+  RID_RAND, RID_ROR, RID_RXOR, RID_RLSHIFT, RID_RRSHIFT,
+  RID_IADD, RID_ISUB, RID_IMUL, RID_ITRUEDIV, RID_IFLOORDIV, RID_IMOD, RID_IPOW,
+  RID_IAND, RID_IOR, RID_IXOR, RID_ILSHIFT, RID_IRSHIFT,
+  RID_COUNT
+};
+
 struct VM {
   // 分配器
   void* (*alloc_fn)(void* ud, void* ptr, size_t osize, size_t nsize);
@@ -690,6 +706,11 @@ struct VM {
   uint8_t scratch_i;
   Str* small_int_strs[8208];     // str(i) 整数缓存（-16..8191；gc_mark_roots 显式挂根
                                   // ——strtab 撤根后驻留串可回收，撤此根缓存即悬垂）
+  // 驻留名静态缓存（2026-11-28 批次5B-B1）：内核热路径的 dunder/协议名。pyl_str_c 每次
+  // = strlen+FNV+strtab 探测；此表惰性填充一次后零成本直取（int_to_str 缓存同型）。
+  // gc_mark_roots 显式挂根（同上——strtab 撤根后驻留串可回收）。VM 由 calloc 构造：
+  // 数组零初始化，空槽 null 跳过
+  Str* reserved[RID_COUNT];
   StrBuf tb;                     // traceback 收集缓冲
   StrBuf* active_sbs;            // P1-2：活动 StrBuf 登记链头（异常出口确定性清理）
   // 诊断回显缓存（unwind 首帧源码行；同文件反复报错免重复 IO——vm_destroy 释放）
@@ -791,6 +812,17 @@ Str*  pyl_str_new(VM& vm, const char* p, uint32_t n, bool intern = false);
 Str*  pyl_str_raw(VM& vm, const char* p, uint32_t n);  // 运行期临时串：不驻留
 void  strtab_remove(VM& vm, Str* s);          // GC sweep 时摘除驻留串
 inline Str* pyl_str_c(VM& vm, const char* s) { return pyl_str_new(vm, s, (uint32_t)strlen(s), true); }
+const char* pyl_rid_name(Rid rid);  // Rid→字面名（string.cpp 名表；B1 驻留缓存用）
+// 驻留名直取（2026-11-28 批次5B-B1）：惰性填充——首次未命中时走一次 pyl_str_c（分配语境
+// 与调用方原先直接写 pyl_str_c 完全相同，无新增约束）；此后零成本直取
+inline Str* pyl_rstr(VM& vm, Rid rid) {
+  Str* s = vm.reserved[rid];
+  if (!s) {
+    s = pyl_str_c(vm, pyl_rid_name(rid));
+    vm.reserved[rid] = s;
+  }
+  return s;
+}
 Str*  pyl_str_fmt(VM& vm, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
 // 码点计数 / 码点下标→字节偏移（2026-11-24 u32str 轮 Part A：str 填充/strip/格式化由
 // 字节单位改码点单位的公共底座；string.cpp）。cplen 带 ASCII 快路径（无高位字节=

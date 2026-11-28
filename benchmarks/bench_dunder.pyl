@@ -1,0 +1,122 @@
+# bench_dunder — 实例 dunder 分派密集（B1 驻留名缓存 + B2 MRO 戳缓存）A/B 专用
+# 对象键 dict（__hash__/__eq__ 默认身份版经 pyl_hash/pyl_eq 现查）、实例比较排序、
+# __len__/__bool__/__getitem__/__contains__、方法调用对照（SELF+GETFIELD 走 IC，量 MRO 戳成本）。
+import time
+
+N = 2000000
+
+
+class P:
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+
+    def dist2(self):
+        return self.x * self.x + self.y * self.y
+
+
+class Q:
+    def __init__(self, v):
+        self.v = v
+
+    def __hash__(self):
+        return self.v
+
+    def __eq__(self, o):
+        return isinstance(o, Q) and o.v == self.v
+
+    def __len__(self):
+        return self.v
+
+    def __getitem__(self, i):
+        return self.v + i
+
+    def __contains__(self, x):
+        return x == self.v
+
+
+def best_of(fn):
+    best = 1e9
+    r = None
+    for _ in range(3):
+        t0 = time.time()
+        r = fn()
+        dt = time.time() - t0
+        if dt < best:
+            best = dt
+    return best, r
+
+
+qs = [Q(i % 500) for i in range(2000)]
+d = {}
+for q in qs:
+    d[q] = q.v
+
+
+def objkey_lookup():
+    acc = 0
+    for _ in range(2000):
+        for q in qs:
+            if q in d:
+                acc += 1
+    return acc
+
+
+def objkey_insert():
+    acc = 0
+    for _ in range(200):
+        t = {}
+        for q in qs:
+            t[q] = 1
+        acc += len(t)
+    return acc
+
+
+ps = [P(i % 97, i % 89) for i in range(2000)]
+
+
+def sort_instances():
+    s = 0
+    for _ in range(20):
+        s0 = 12345
+        rk = []
+        for i in range(2000):
+            s0 = (s0 * 1103515245 + 12345) & 0x7FFFFFFF
+            rk.append(s0 % 10000)
+        xs2 = [P(rk[i], rk[(i + 7) % 2000]) for i in range(2000)]
+        xs = sorted(xs2, key=lambda p: p.dist2())
+        s += xs[0].x
+    return s
+
+
+def magic_ops():
+    acc = 0
+    for _ in range(2000):
+        for q in qs:
+            acc += len(q)
+            acc += q[3]
+            if 5 in q:
+                acc += 1
+    return acc
+
+
+def method_calls():
+    acc = 0
+    for _ in range(1000):
+        for p in ps[:2000]:
+            acc += p.dist2()
+            acc += p.x
+    return acc
+
+
+t, c1 = best_of(objkey_lookup)
+print('objkey_lookup=%.6f' % t)
+t, c2 = best_of(objkey_insert)
+print('objkey_insert=%.6f' % t)
+t, c3 = best_of(sort_instances)
+print('sort_inst=%.6f' % t)
+t, c4 = best_of(magic_ops)
+print('magic_len_geti=%.6f' % t)
+t, c5 = best_of(method_calls)
+print('method_calls=%.6f' % t)
+print('chk=%d.%d.%s.%d.%d' % (c1, c2, c3, c4, c5))
