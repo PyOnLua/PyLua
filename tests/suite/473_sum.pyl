@@ -1,0 +1,110 @@
+# 473 — 内建 sum() 语义（2026-11-28 批次5A-A5：整数快路径 + 浮点 Neumaier 补偿求和）
+# I 段整数域：int48 域内累加、越界晋升 Int64/BigInt、负数、bool、初值、生成器/元组/range 源、
+#   中途混入浮点/非数值。F 段浮点域：宽量级随机、灾难性抵消、[0.1]*n、Int64/BigInt 元素、inf/nan、
+#   初值为 int/float/bool、空输入。期望值由 CPython 3.15.2 生成（builtin_sum 的补偿求和即参照）。
+
+
+def lcg(seed):
+    s = [seed]
+
+    def nxt():
+        s[0] = (s[0] * 1103515245 + 12345) & 0x7FFFFFFF
+        return s[0]
+    return nxt
+
+
+r = lcg(11)
+B47 = 1 << 47
+out = []
+# ---- I 段 ----
+for n in (0, 1, 2, 7, 100, 3000):
+    xs = [r() % 1000 for _ in range(n)]
+    out.append(sum(xs))
+    out.append(sum(xs, -5))
+    out.append(sum(tuple(xs)))
+    out.append(sum(x for x in xs))
+    out.append(sum(xs, 2.5 if n % 2 else 0))
+xs = [B47 - 5, 3, 4, -10, B47 * 3, -(B47 * 2), 1]
+out.append(sum(xs))
+out.append(sum(xs, 10 ** 30))
+out.append(sum([B47 - 1, 1]))
+out.append(sum([-(B47) + 1, -1]))
+out.append(sum([10 ** 19, 10 ** 19, 1]))
+out.append(sum([2 ** 62, 2 ** 62, 2 ** 62]))
+out.append(sum(range(-B47, B47, B47 // 2)))
+out.append(sum([True, False, True]))
+out.append(sum([True, 1, False, 2]))
+out.append(sum([1, 2], True))
+out.append(sum([1.5, 2, 0.5]))
+out.append(sum([1, 2, 3], 0.0))
+out.append(sum([2, 3], 0.5))
+out.append(sum([]))
+out.append(sum([], 7))
+out.append(sum([], 2.5))
+out.append(sum([], False))
+out.append(sum(iter([])))
+out.append(sum(range(10)))
+out.append(sum(range(0, 10, 3), 100))
+out.append(sum(set([1, 2, 3])) == 6)
+out.append(sum([1, 2.0, 3]))
+out.append(sum([B47, 1.0, 1]))
+for bad in ([1, 'a'], ['a'], [[1], 2], [1, None]):
+    try:
+        out.append(sum(bad))
+    except TypeError as e:
+        out.append('TE')
+out.append(sum([[1], [2]], []))
+out.append(sum([(1,), (2,)], ()))
+# 未入本用例的既有差异：CPython 对 str/bytes 初值的 sum 专门报 TypeError（"sum() can't sum
+# strings/bytes"），本引擎照常拼接
+out.append(sum(range(100000)))
+out.append(sum([B47 - 1] * 3))
+print('I', out)
+# ---- F 段 ----
+f = []
+for n in (1, 2, 3, 10, 100, 1000, 10000):
+    f.append(sum([0.1] * n))
+    f.append(sum([0.1] * n, 0.0))
+    f.append(sum([0.1] * n, 1000.0))
+f.append(sum([1e16, 1, 1, 1]))
+f.append(sum([1e16, 1.0, 1, 1.0]))
+f.append(sum([1e16] + [1.0] * 100 + [-1e16]))
+f.append(sum([1e9, 1e-7, -1e9] * 20))
+f.append(sum([1e100, 1.0, -1e100, 1.0]))
+f.append(sum([-0.0, 0.0, -0.0]))
+f.append(repr(sum([-0.0, -0.0])))
+f.append(repr(sum([-0.0], -0.0)))
+f.append(sum([float('inf'), 1.0, 2.0]))
+f.append(sum([1.0, float('-inf'), 1e308]))
+f.append(repr(sum([float('nan'), 1.0])))
+f.append(repr(sum([1.0], float('nan'))))
+f.append(repr(sum([float('inf'), float('-inf')])))
+f.append(sum([float('inf'), 1.0], float('-inf')))
+for n in (5, 50, 500, 5000):
+    for lo, hi in ((-1, 1), (-1e9, 1e9), (-1e-9, 1e-9), (-1e300, 1e300)):
+        xs = []
+        for _ in range(n):
+            m = (r() % 2000000) / 1000000.0 - 1.0
+            xs.append(m * hi)
+        f.append(sum(xs))
+        f.append(sum(xs, 0.5))
+f.append(sum([0.1, 2 ** 60, 0.1]))
+f.append(sum([0.1, 10 ** 30, 0.1]))
+f.append(sum([1.5, 2 ** 47, 1.5]))
+f.append(sum([0.1, True, 0.1, False]))
+f.append(sum([0.1, 1, 0.1]))
+f.append(sum([2.5, [1], 3.5]) if False else sum([[1], [2]], []) == [1, 2])
+f.append(sum([1.0, 2, 3.0], 1))
+f.append(sum([1.0, 2, 3.0], True))
+f.append(sum([2, 3.0], False))
+try:
+    f.append(sum([1.0, 10 ** 400]))
+except OverflowError:
+    f.append('OE')
+try:
+    f.append(sum([1.0, 'x']))
+except TypeError:
+    f.append('TE')
+f.append(sum(x * 0.1 for x in range(1, 200)))
+f.append(sum([0.1] * 3, sum([0.1] * 3)))
+print('F', f)
