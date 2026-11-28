@@ -101,6 +101,8 @@ static Type* new_prim_type(VM& vm, const char* name, PrimKind kind) {
   t->prim_kind = (uint8_t)kind;
   t->tp_flags = 0;
   t->vm_flags = 0;
+  t->mro_stamp = 0;
+  t->mro_epoch = 0;  // B2：gc_alloc 不清零（批次5B-B2）
   t->payload_kind = 0xFF;
   t->mro = (Type**)((char*)t + sizeof(Type));
   t->mro[0] = t;
@@ -125,6 +127,8 @@ static Type* new_prim_type_with_base(VM& vm, const char* name, PrimKind kind, Ty
   t->prim_kind = (uint8_t)kind;
   t->tp_flags = 0;
   t->vm_flags = 0;
+  t->mro_stamp = 0;
+  t->mro_epoch = 0;  // B2：gc_alloc 不清零（批次5B-B2）
   t->payload_kind = 0xFF;
   t->mro = (Type**)((char*)t + sizeof(Type));
   t->mro[0] = t;
@@ -2032,6 +2036,8 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   t->nbases = 0;
   t->subclasses_wrefs = nullptr;     // M-4：末尾钩子全部成功后登记（见函数尾）
   t->tp_flags = 22044;   // CPython 脚本类 __flags__：INLINE_VALUES|MANAGED_WEAKREF|MANAGED_DICT|HEAPTYPE|BASETYPE|READY|HAVE_GC
+  t->mro_stamp = 0;
+  t->mro_epoch = 0;  // B2：gc_alloc 不清零（批次5B-B2）
   t->vm_flags = 0;
   t->payload_kind = pk;  // 0xFF = 无内建载荷
   t->mro = (Type**)((char*)t + sizeof(Type));
@@ -2188,6 +2194,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   // 子类登记（M-4）：钩子全部成功后写入各直接基类的弱引用表——半成品废类（__init_subclass__/
   // 元类 __init__ 抛错）不进表；弱引用不保活，死类经 GC 清空后 __subclasses__() 自动不可见
   for (uint32_t i = 0; i < t->nbases; i++) register_subclass(vm, t->bases[i], t);
+  vm.type_dict_epoch++;  // B2：建类尾部的后置写入（__module__/__qualname__/__orig_bases__ 等）收口
   // 回收交给 CALL handler 的 gc_check（t 自 scope.keep 起已挂根，上面的脚本调用期间不会被回收）
   return v_ptrv(t);
 }
