@@ -1094,9 +1094,15 @@ struct Codegen {
         fs->emit(mk_iABC(OP_LIST_APPEND, lreg, r, 0));
         // A4：值已入列表即消费——仅高水位时回落复用临时槽（解锁 250+ 实参；常规
         // 调用保持原水位不动——存量 codegen 对参数区上方的活跃寄存器有隐式依赖，
-        // 无条件下沉在 threads+stress 下致值损坏，见审核轮复盘）
-        if (fs->nregs > 200)
-          fs->nregs = fs->nregs > lreg + 1 ? lreg + 1 : fs->nregs;
+        // 无条件下沉在 threads+stress 下致值损坏，见审核轮复盘）。
+        // P1（2026-11-28 全量审查）：回落下限不得低于 kreg+1——kwargs 先行时 kreg 就在
+        // lreg+1，深表达式推高水位后回落到 lreg+1，下一个位置实参的临时槽直写 kreg 覆写
+        // kwargs 字典槽（CALL_LIST 读到垃圾：实测 200 局部 + f(**d, 深表达式, 普通参) 报
+        // "TypeError: **kwargs argument must be a dict"=错代码）
+        if (fs->nregs > 200) {
+          int floor = kw_made ? kreg + 1 : lreg + 1;
+          fs->nregs = fs->nregs > floor ? floor : fs->nregs;
+        }
       }
     }
     return kw_made ? kreg + 1 : 0;
