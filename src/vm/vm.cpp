@@ -1958,7 +1958,13 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
   return VAL_UNDEF;
 }
 
-static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw) {
+// hops：precall 内部转发（T_BOUND 插 self / wrapper 解包 / 元类 __call__ / 实例 __call__）的
+// 递归层数——转发不压 CallInfo 帧，自环（C.__call__ = c; c()）在 -O2 下成纯循环：nargs 每轮
+// +1、每次 memmove 全量实参 → O(N²) 搬到 PYL_MAX_STACK 数分钟死挂而非 RecursionError。
+// 真实的包装层数是个位数；限 1000 跳，超限按 CPython 文案报调用递归超深
+static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw, uint32_t hops = 0) {
+  if (hops > 1000)
+    pyl_error(vm, EXC_RUNTIME, "maximum recursion depth exceeded while calling a Python object");
   Coroutine* co = vm.co;
   stack_grow(vm, co, func_idx + nargs + 2 + 64);
   // 参数区必须计入 stack_top：native 内部再调 pyl_call 时以 stack_top 为起点，
@@ -1985,7 +1991,7 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw) {
       memmove(vm.co->stack + func_idx + 2, vm.co->stack + func_idx + 1, nargs * sizeof(Value));
       vm.co->stack[func_idx + 1] = b->self;
       vm.co->stack[func_idx] = b->func;
-      return precall(vm, func_idx, nargs + 1, kw);
+      return precall(vm, func_idx, nargs + 1, kw, hops + 1);
     }
     case T_FUNCTION: {
       Function* fn = (Function*)o;
@@ -2013,7 +2019,7 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw) {
       Wrapper* w = (Wrapper*)o;
       if (w->kind == W_CLASSMETHOD || w->kind == W_STATICMETHOD) {
         co->stack[func_idx] = w->a;
-        return precall(vm, func_idx, nargs, kw);
+        return precall(vm, func_idx, nargs, kw, hops + 1);
       }
       pyl_error(vm, EXC_TYPE, "'property' object is not callable");
     }
@@ -2042,7 +2048,7 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw) {
           memmove(vm.co->stack + func_idx + 2, vm.co->stack + func_idx + 1, nargs * sizeof(Value));
           vm.co->stack[func_idx + 1] = v_ptrv(t);
           vm.co->stack[func_idx] = cf;
-          return precall(vm, func_idx, nargs + 1, kw);
+          return precall(vm, func_idx, nargs + 1, kw, hops + 1);
         }
       }
       if (v_is_ptr(vm.meta_call_skip)) vm.meta_call_skip = VAL_UNDEF;  // 一次性标记：读到即清
@@ -2116,7 +2122,7 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw) {
       for (uint32_t i = nargs; i >= 1; i--)
         co->stack[func_idx + 1 + i] = co->stack[func_idx + i];
       co->stack[func_idx + 1] = self;
-      return precall(vm, func_idx, nargs + 1, kw);
+      return precall(vm, func_idx, nargs + 1, kw, hops + 1);
     }
     default:
       pyl_error(vm, EXC_TYPE, "'%s' object is not callable", pyl_type_name(vm, f));
