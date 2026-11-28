@@ -3548,7 +3548,13 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
       vm.co->status = CO_RUNNING;
       vm.resume_top = rf.prev;
       *errored = true;
-      return keep_adopt(vm, co->yield_value);
+      // 死亡即清（2026-11-28 协程回收轮·提交1）：收养后返回值只活在调用方——被引用的
+      // 死生成器不再钉住返回值可达图；pending_exc/resume_arg 同清（死后无读点，已核实）
+      Value r_dead = keep_adopt(vm, co->yield_value);
+      co->yield_value = VAL_NONE;
+      co->pending_exc = VAL_NONE;
+      co->resume_arg = VAL_NONE;
+      return r_dead;
     }
     // 【审计 P0 2026-11-22】首启 bind_args 错误窗口接管：此刻 vm.co 已切到本协程、
     // rf 已压栈，pyl_error（缺参/坏 kw/默认值 thunk 抛）若落**恢复者** recover，
@@ -3586,7 +3592,12 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
       vm.co->status = CO_RUNNING;
       vm.resume_top = rf.prev;
       *errored = true;
-      return keep_adopt(vm, co->yield_value);  // 首帧出错在进入调度之前，层水位没切过，不用恢复
+      // 死亡即清（同上提交1）：首帧错误值收养后即清
+      Value r_dead = keep_adopt(vm, co->yield_value);
+      co->yield_value = VAL_NONE;
+      co->pending_exc = VAL_NONE;
+      co->resume_arg = VAL_NONE;
+      return r_dead;  // 首帧出错在进入调度之前，层水位没切过，不用恢复
     }
     List* la = co->gen_args;
     uint32_t n = la ? la->size : 0;
@@ -3629,7 +3640,12 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
     vm.co->status = CO_RUNNING;
     vm.resume_top = rf.prev;
     *errored = true;
-    return keep_adopt(vm, co->yield_value);
+    // 死亡即清（同上提交1）：错误值收养后即清
+    Value r_dead = keep_adopt(vm, co->yield_value);
+    co->yield_value = VAL_NONE;
+    co->pending_exc = VAL_NONE;
+    co->resume_arg = VAL_NONE;
+    return r_dead;
   }
   // 正常 return：生成器耗尽
   co->status = CO_DEAD;
@@ -3640,6 +3656,10 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
   vm.co->status = CO_RUNNING;
   vm.resume_top = rf.prev;
   *errored = false;
+  // 死亡即清（同上提交1）：返回值已由 r 收养，死生成器不再钉住返回值可达图
+  co->yield_value = VAL_NONE;
+  co->pending_exc = VAL_NONE;
+  co->resume_arg = VAL_NONE;
   return keep_adopt(vm, r);
 }
 
