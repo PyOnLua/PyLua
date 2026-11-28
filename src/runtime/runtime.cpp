@@ -1211,7 +1211,7 @@ bool natiter_next(VM& vm, Value self, Value* out) {
       }
       ScratchMem sc;
       Value* args = (Value*)sc.get(vm, (size_t)it->n * sizeof(Value));
-      for (int32_t i = 0; i < it->n; i++) {
+      for (int32_t i = 0; i < it->n; i++) {  // nokeep: 取出值逐个 s.keep 挂根（RootScope s 本函数级回收）
         if (!pyl_iternext(vm, its[i], &args[i])) { sc.release(vm); return false; }
         s.keep(args[i]);  // 先保活再拉下一个（拉取可跑用户 __next__）
       }
@@ -1228,7 +1228,7 @@ bool natiter_next(VM& vm, Value self, Value* out) {
     case 2: {  // filter
       while (true) {
         Value a;
-        if (!pyl_iternext(vm, its[0], &a)) return false;
+        if (!pyl_iternext(vm, its[0], &a)) return false;  // nokeep: 取出即 s.keep（RootScope s 本函数级回收）
         s.keep(a);
         bool keep;
         if (it->fn == VAL_NONE) {
@@ -1252,7 +1252,7 @@ bool natiter_next(VM& vm, Value self, Value* out) {
       Value d0 = VAL_NONE;  // n==0（zip()）的占位——空元组构造不读内容
       Value* args = it->n ? (Value*)sc.get(vm, (size_t)it->n * sizeof(Value)) : &d0;
       int32_t failed = -1;
-      for (int32_t i = 0; i < it->n; i++) {
+      for (int32_t i = 0; i < it->n; i++) {  // nokeep: 取出值逐个 s.keep 挂根（RootScope s 本函数级回收）
         if (!pyl_iternext(vm, its[i], &args[i])) { failed = i; break; }
         s.keep(args[i]);
       }
@@ -1266,6 +1266,7 @@ bool natiter_next(VM& vm, Value self, Value* out) {
         }
         for (int32_t j = 1; j < it->n; j++) {  // 长侧：按序扫，首个仍产出者即报
           Value extra;
+          // nokeep: extra 只判"是否仍有产出"即弃（布尔用途，产出值不入任何容器）
           if (pyl_iternext(vm, its[j], &extra)) {
             if (j == 1)
               pyl_error(vm, EXC_VALUE, "zip() argument %d is longer than argument %d", j + 1, j);
