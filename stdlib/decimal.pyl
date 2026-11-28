@@ -66,7 +66,7 @@ def localcontext(ctx=None):
     return _LocalCM(ctx)
 
 # ---------------- __format__ 引擎（脚本层；数值渲染原生 _decimal._fmt） ----------------
-def _parse_spec(spec):
+def _parse_spec_impl(spec):
     # [[fill]align][sign][#][0][minwidth][,][.prec][type]（CPython 格式规范文法）
     i = 0
     n = len(spec)
@@ -120,6 +120,19 @@ def _parse_spec(spec):
         raise ValueError('Invalid format specifier: ' + spec)
     return {'fill': fill, 'align': align, 'sign': sign, 'alt': alt, 'zero': zero,
             'comma': comma, 'width': width, 'prec': prec, 'type': typ}
+
+# C5（2026-11-28 互操作规范审计轮）：spec 串 memo——每次 __format__ 原先全量重解析；
+# 唯一调用点 _format_decimal 只读不写返回表（共享安全）。容量护栏超限整体清空
+_spec_cache = {}
+
+def _parse_spec(spec):
+    p = _spec_cache.get(spec)
+    if p is None:
+        p = _parse_spec_impl(spec)
+        if len(_spec_cache) >= 256:
+            _spec_cache.clear()
+        _spec_cache[spec] = p
+    return p
 
 def _is_special(d):
     return d.is_nan() or d.is_infinite()
@@ -213,6 +226,11 @@ def _format_decimal(self, spec):
                 body = body.replace(',', '')
                 s = body[0] if body and body[0] in '+-' else ''
                 rest = body[len(s):]
+                # C5：零填充一阶批量补足（原逐零前插+整串重分组为近二次方）；
+                # 补零跨三位组可能新增逗号，残留 while 至多再补几轮（谓词不变）
+                need = p['width'] - len(_group(s + rest))
+                if need > 0:
+                    rest = '0' * need + rest
                 while len(_group(s + rest)) < p['width']:
                     rest = '0' + rest
                 body = _group(s + rest)
