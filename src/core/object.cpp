@@ -2325,7 +2325,15 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
         *out = module_annotations(vm, m);
         return true;
       }
-      return m->globals && dict_get_str(vm, m->globals, name, out);
+      Value mv;
+      if (m->globals && dict_get_str(vm, m->globals, name, &mv)) { *out = mv; return true; }
+      // PEP 562 模块级 __getattr__（M-1）：未命中时以 (name,) 调用；AttributeError 吞成 false
+      Value mg;
+      if (m->globals && dict_get_str(vm, m->globals, pyl_str_c(vm, "__getattr__"), &mg)) {
+        Value gargs[1] = {v_ptrv(name)};
+        return try_call_swallows(vm, mg, gargs, 1, 1, ATTR, out);
+      }
+      return false;
     }
     if (o->tt == T_MEMVIEW) {  // 数据 getset（本次轮；未命中落方法表）
       if (mv_getset(vm, (MemView*)o, name, out)) return true;
@@ -3000,6 +3008,12 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
         return module_annotations(vm, m);
       Value out;
       if (m->globals && dict_get_str(vm, m->globals, name, &out)) return out;
+      // PEP 562 模块级 __getattr__（M-1）：未命中时以 (name,) 调用（CPython module_getattro 同型）
+      Value mg;
+      if (m->globals && dict_get_str(vm, m->globals, pyl_str_c(vm, "__getattr__"), &mg)) {
+        Value gargs[1] = {v_ptrv(name)};
+        return pyl_call(vm, mg, gargs, 1);
+      }
       pyl_error(vm, EXC_ATTRIBUTE, "module '%s' has no attribute '%s'",
                 m->name ? m->name->data : "?", name->data);
     }
