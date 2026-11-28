@@ -1471,6 +1471,11 @@ static Value n_type_call(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (nargs < 1)
     pyl_error(vm, EXC_TYPE, "descriptor '__call__' of 'type' object needs an argument");
   Value cls = ARG(0);  // 经 super() 调用时绑定的 self 就是 cls（CPython: f.__self__ is cls）
+  // 首参必须是类（H-3）：type.__call__(非类) 此前会把 cls 槽直接换成该值再调用——
+  // type.__call__(lambda:99) 返回 99、且下方 meta_call_skip 残留成常驻 GC 根泄漏
+  if (!(v_is_ptr(cls) && v_ptr(cls)->tt == T_TYPE))
+    pyl_error(vm, EXC_TYPE, "descriptor '__call__' requires a 'type' object but received a '%s'",
+              pyl_type_name(vm, cls));
   for (int i = 1; i < nargs; i++) vm.co->stack[args_base + i - 1] = ARG(i);
   // 这一跳是分派的终点：标记"对 cls 的下一次调用不再分派给元类 __call__"，precall 读到即清空。
   // 设置到读取之间只有 pyl_call_kw 的压栈（"传不钉"契约：不重入、不抛错），标记不会残留

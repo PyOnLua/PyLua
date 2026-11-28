@@ -2025,24 +2025,25 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw, uint32_t
     }
     case T_TYPE: {
       Type* t = (Type*)o;
+      // 一次性标记先读后清（H-3）：所有后续出口（prim 构造/建类/实例化）统一在入口消费，
+      // 不再遗留脏标记（此前 prim 分支与建类早退读不到下方的清除点——flag 常驻即 GC 根
+      // 泄漏）。n_type_call 设置到此处读取之间只有压栈（"传不钉"），不会被中途偷读
+      bool skip_meta_call = vm.meta_call_skip == f;
+      vm.meta_call_skip = VAL_UNDEF;
       if (t->prim_kind != 0xFF) {
         co->stack[func_idx] = prim_type_call(vm, t, func_idx + 1, (int)nargs, kw);
         return PRE_NATIVE_DONE;
       }
-      // 元类（class M(type)）：调用它 = 建类——实参 (name, bases, ns, **kwds) 交给建类入口，
-      // 由它推导元类并分派 __call__/__new__/__init__（CPython 里这是元类 __call__ 的职责；
-      // type 自己的 prim_kind 是 PK_TYPE，由上面 prim_type_call 的 PK_TYPE 分支接住）
-      if (type_is_meta(vm, t)) {
-        co->stack[func_idx] = pyl_create_class_as(vm, v_ptrv(t), func_idx + 1, (int)nargs, kw);
-        return PRE_NATIVE_DONE;
-      }
-      // 元类覆盖了 __call__（建类时算好的 TF_META_CALL）：实例化先调元类的
-      // __call__(cls, *args, **kwds)。栈上现有布局（被调者槽 = cls，其后是构造实参）正是它要的
-      // 实参形状——右移一格把 cls 挪到首实参位、被调者槽换成钩子，再从 precall 开头重新分派
-      // （同下方 T_BOUND 分支插入 self 的写法；右移最高写到 func_idx+nargs+1，在入口已扩的
-      // 范围内）。默认实现 type.__call__ 经 super() 落到 n_type_call，它以 cls 为被调者再调
-      // pyl_call_kw：那时 meta_call_skip == cls，这一跳不再分派（否则无限递归）
-      if ((t->vm_flags & TF_META_CALL) && vm.meta_call_skip != v_ptrv(t)) {
+      // 元类覆盖了 __call__（建类时算好的 TF_META_CALL）：先调元类的 __call__(cls, *args,
+      // **kwds)。🔴分派须先于下方"元类=建类"早退——二级元类（class M(type, metaclass=MM) 的
+      // MM.__call__）在 M 上同时满足 type_is_meta 与 TF_META_CALL，早退在前则 MM.__call__
+      // 永远走不到（CPython：M(...) 分派 type(M).__call__）。栈上现有布局（被调者槽 = cls，
+      // 其后是构造实参）正是钩子要的实参形状——右移一格把 cls 挪到首实参位、被调者槽换成
+      // 钩子，再从 precall 开头重新分派（同 T_BOUND 分支插入 self 的写法；右移最高写到
+      // func_idx+nargs+1，在入口已扩的范围内）。默认实现 type.__call__ 经 super() 落到
+      // n_type_call，它以 cls 为被调者再调 pyl_call_kw：那时 skip_meta_call 为真，这一跳
+      // 不再分派（否则无限递归）
+      if ((t->vm_flags & TF_META_CALL) && !skip_meta_call) {
         Value cf = type_find_attr(vm, t->meta, pyl_str_c(vm, "__call__"));
         if (cf != VAL_UNDEF) {
           memmove(vm.co->stack + func_idx + 2, vm.co->stack + func_idx + 1, nargs * sizeof(Value));
@@ -2051,7 +2052,13 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw, uint32_t
           return precall(vm, func_idx, nargs + 1, kw, hops + 1);
         }
       }
-      if (v_is_ptr(vm.meta_call_skip)) vm.meta_call_skip = VAL_UNDEF;  // 一次性标记：读到即清
+      // 元类（class M(type)）：调用它 = 建类——实参 (name, bases, ns, **kwds) 交给建类入口，
+      // 由它推导元类并分派 __call__/__new__/__init__（CPython 里这是元类 __call__ 的职责；
+      // type 自己的 prim_kind 是 PK_TYPE，由上面 prim_type_call 的 PK_TYPE 分支接住）
+      if (type_is_meta(vm, t)) {
+        co->stack[func_idx] = pyl_create_class_as(vm, v_ptrv(t), func_idx + 1, (int)nargs, kw);
+        return PRE_NATIVE_DONE;
+      }
       // UAF 修复（2026-11-23）：下方 stack[func_idx]=instv 会摘除 Type 的唯一
       // 栈根（表达式形态 type('X',(),{})() 直调时 callee 槽即全部引用），
       // 随后 __init__ 内用户代码在指令尾 gc_check 可回收 t → in->type 永久
