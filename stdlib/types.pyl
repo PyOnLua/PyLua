@@ -196,8 +196,53 @@ def coroutine(func):
 # ---- GenericAlias / UnionType（typing 轮阶段 7）----
 # list[int] 由内建容器的 __class_getitem__（原生）建 GenericAlias；int | str 由类的 __or__（原生）建 UnionType。
 # 与 CPython 的差别：UnionType 的折叠只做"类型子类 + 去重"（不含 GenericAlias 的 origin 子类等复杂情形，
-# 阶段 8 typing 移植时由 typing 自己的 Union 处理）；tuple[()] 空元组特例未做；GenericAlias 二次下标仅
-# origin 是 type 时成立（其余报 "not a generic class"）。
+# 阶段 8 typing 移植时由 typing 自己的 Union 处理）；tuple[()] 空元组特例未做。
+
+def _free_params(items):
+    """收集自由类型参数（H-7）：TypeVar/ParamSpec/TypeVarTuple（判据=有 __typing_subst__，
+    prelude 三类都挂）按出现序去重；别名（有 __args__）递归收集。list[T].__parameters__
+    == (T,)、Dict[str, list[T]] 经 typing 侧 _collect_type_parameters 读本值不丢 T。"""
+    out = []
+    for a in items:
+        if hasattr(a, '__typing_subst__'):
+            if a not in out:
+                out.append(a)
+        elif hasattr(a, '__args__'):
+            for p in _free_params(a.__args__):
+                if p not in out:
+                    out.append(p)
+    return tuple(out)
+
+
+def _subst_arg(a, table):
+    """按下标实参表替换类型参数（H-7 特化）：参数本体查表；并集/别名成员递归替换后按同型重建。"""
+    if hasattr(a, '__typing_subst__'):
+        return table.get(a, a)
+    if isinstance(a, UnionType):
+        return _make_union(*[_subst_arg(x, table) for x in a.__args__])
+    if hasattr(a, '__args__'):
+        org = getattr(a, '__origin__', None)
+        if org is not None:
+            cls = type(a)
+            try:
+                return cls(org, tuple(_subst_arg(x, table) for x in a.__args__))
+            except TypeError:
+                return a  # 构造签名不符的别名原样保留
+    return a
+
+
+def _subst_check(self, params, args):
+    """特化下标的实参校验（CPython 文案：少=expected at least、多=expected 精确数）。"""
+    if not isinstance(args, tuple):
+        args = (args,)
+    if len(args) < len(params):
+        raise TypeError('Too few arguments for %r; actual %d, expected at least %d'
+                        % (self, len(args), len(params)))
+    if len(args) > len(params):
+        raise TypeError('Too many arguments for %r; actual %d, expected %d'
+                        % (self, len(args), len(params)))
+    return args
+
 
 def _union_fold(flat):
     """扁平化后的去重（CPython 的 Union 折叠只去重、不做子类吸收——int | object 保持两项）。
@@ -224,7 +269,7 @@ def _make_union(*args):
     if isinstance(folded, tuple):
         u = object.__new__(UnionType)
         u.__args__ = folded
-        u.__parameters__ = ()
+        u.__parameters__ = _free_params(folded)
         return u
     return folded  # 折叠成单个类型
 
@@ -243,7 +288,7 @@ class GenericAlias:
     def __init__(self, origin, args):
         self.__origin__ = origin
         self.__args__ = args if isinstance(args, tuple) else (args,)
-        self.__parameters__ = ()
+        self.__parameters__ = _free_params(self.__args__)  # H-7：收集自由参数（原硬编码 ()）
         # __module__ 转发到 origin（list[int].__module__ == 'builtins'）；实例 attrs 先于类字典的 'types'
         self.__module__ = getattr(origin, '__module__', 'builtins')
 
@@ -256,11 +301,17 @@ class GenericAlias:
         return (self.__origin__,)
 
     def __getitem__(self, args):
-        # 二次下标：仅当 origin 是 type（type[int]）时成立
+        # 二次下标（H-7）：按 __parameters__ 特化替换（list[T][int] → list[int]）；
+        # 无自由参数报 CPython 同文案。type[int] 的套娃形态（origin 是 type）维持原特例
         if self.__origin__ is type:
             args2 = args if isinstance(args, tuple) else (args,)
             return GenericAlias(type, (self,) + args2)
-        raise TypeError('%r is not a generic class' % (self,))
+        params = self.__parameters__
+        if not params:
+            raise TypeError('%r is not a generic class' % (self,))
+        args = _subst_check(self, params, args)
+        table = dict(zip(params, args))
+        return GenericAlias(self.__origin__, tuple(_subst_arg(a, table) for a in self.__args__))
 
     def __repr__(self):
         return self.__origin__.__name__ + '[' + ', '.join(_type_repr(a) for a in self.__args__) + ']'
@@ -298,20 +349,33 @@ class UnionType:
     def __ror__(self, other):
         return _make_union(other, self)
 
-    def __getitem__(self, args):
-        args2 = args if isinstance(args, tuple) else (args,)
-        return GenericAlias(self, args2)
-
     def __repr__(self):
         return ' | '.join(_type_repr(a) for a in self.__args__)
 
     def __eq__(self, other):
-        if isinstance(other, UnionType):
-            return sorted(self.__args__, key=repr) == sorted(other.__args__, key=repr)
-        return NotImplemented
+        # H-7 交换律：按集合相等（同名不同 TypeVar 的 repr 排序会假阳性/假阴性——T1|T2 vs T2|T1
+        # 曾为 False 而 hash 恒 True）；成员不可哈希时退回双向互含判定
+        if not isinstance(other, UnionType):
+            return NotImplemented
+        try:
+            return frozenset(self.__args__) == frozenset(other.__args__)
+        except TypeError:
+            return (all(any(x == y for y in other.__args__) for x in self.__args__) and
+                    all(any(x == y for x in self.__args__) for y in other.__args__))
 
     def __hash__(self):
         return hash(frozenset(self.__args__))
+
+    def __getitem__(self, args):
+        # 特化下标（H-7）：按 __parameters__ 替换成员（(int | T)[str] → int | str）；
+        # 无自由参数报 CPython 同文案（此前错造 GenericAlias(self, args)，repr 时
+        # 'Union' object has no attribute '__name__' 崩）
+        params = self.__parameters__
+        if not params:
+            raise TypeError('%r is not a generic class' % (self,))
+        args = _subst_check(self, params, args)
+        table = dict(zip(params, args))
+        return _make_union(*[_subst_arg(a, table) for a in self.__args__])
 
 
 # Union 类对外报 typing.Union（CPython 同：type(int | str).__name__ == 'Union'、__module__ == 'typing'）
