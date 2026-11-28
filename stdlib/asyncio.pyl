@@ -469,42 +469,40 @@ class StreamReader:
         self._fd = fd
         self._enc = encoding
         self._err = errors
-        self._buf = b''
+        self._buf = bytearray()   # C3（2026-11-28）：bytearray 底座——逐包 _buf + b 全量拷贝改均摊追加
         self._eof = False
     async def read(self, n=-1):
         """读至 EOF 全量（n 忽略，简化）；encoding 非空产 str"""
-        out = bytearray(self._buf)
-        self._buf = b''
+        out = self._buf          # 直接接管现缓冲（省一次首拷贝），换新空表
+        self._buf = bytearray()
         while True:
             b = await sock_recv(self._fd)
             if b == b'':
                 self._eof = True
                 break
-            out.extend(b)
+            out += b
         data = bytes(out)
         if self._enc is not None:
             return data.decode(self._enc, self._err)
         return data
     async def readline(self):
         """行读（多字节编码 trail 域不含 0x0A，字节行界安全；utf-16/32 不适用）"""
-        while b'\n' not in self._buf and not self._eof:
+        while self._buf.find(b'\n') < 0 and not self._eof:
             b = await sock_recv(self._fd)
             if b == b'':
                 self._eof = True
                 break
-            self._buf = self._buf + b
-        i = 0
-        while i < len(self._buf) and self._buf[i:i+1] != b'\n':
-            i += 1
-        if i >= len(self._buf):
+            self._buf += b
+        i = self._buf.find(b'\n')
+        if i < 0:
             line = self._buf
-            self._buf = b''
+            self._buf = bytearray()
         else:
             line = self._buf[:i+1]
-            self._buf = self._buf[i+1:]
+            del self._buf[:i+1]
         if self._enc is not None:
             return line.decode(self._enc, self._err)
-        return line
+        return bytes(line)
 
 class StreamWriter:
     def __init__(self, fd, encoding=None, errors='strict'):
