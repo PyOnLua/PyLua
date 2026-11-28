@@ -3060,20 +3060,43 @@ enter_loop:;
     VM_CASE(CLOSE) close_upvals_from(vm, base + i_a(inst)); VM_BREAK();
 
     VM_CASE(ADD) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
-      if (i_k(inst)) pyl_arith_inplace(vm, OP_ADD, base[i_b(inst)], base[i_c(inst)], _a);
-      else            pyl_arith(vm, OP_ADD, base[i_b(inst)], base[i_c(inst)], _a);
+      // 批次1a 算术快路径前置：int48×int48 / double×double OP 体直算（k 位原位变体同入——
+      // pyl_arith_inplace 对非指针操作数恒回落 pyl_arith，同语义）。前置条件与瀑布各前置
+      // 分支互斥（序列拼接/集合运算/decimal 均需指针操作数），未命中回落原路，语义零变化
+      Value bv = base[i_b(inst)], cv = base[i_c(inst)];
+      if (v_is_int(bv) && v_is_int(cv) && i_fits48(v_int(bv) + v_int(cv)))
+        R(_a) = v_int48(v_int(bv) + v_int(cv));  // 两 int48 之和恒在 i64 域
+      else if (v_is_double(bv) && v_is_double(cv))
+        R(_a) = v_dblv(v_dbl(bv) + v_dbl(cv));
+      else if (i_k(inst)) pyl_arith_inplace(vm, OP_ADD, bv, cv, _a);
+      else                pyl_arith(vm, OP_ADD, bv, cv, _a);
       keep_trim(vm);  // 指令边界：截断保活表（2026-11-25）
-      } VM_BREAK();
+    } VM_BREAK();
     VM_CASE(SUB) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
-      if (i_k(inst)) pyl_arith_inplace(vm, OP_SUB, base[i_b(inst)], base[i_c(inst)], _a);
-      else            pyl_arith(vm, OP_SUB, base[i_b(inst)], base[i_c(inst)], _a);
+      Value bv = base[i_b(inst)], cv = base[i_c(inst)];  // 批次1a 快路径前置（同 ADD）
+      if (v_is_int(bv) && v_is_int(cv) && i_fits48(v_int(bv) - v_int(cv)))
+        R(_a) = v_int48(v_int(bv) - v_int(cv));
+      else if (v_is_double(bv) && v_is_double(cv))
+        R(_a) = v_dblv(v_dbl(bv) - v_dbl(cv));
+      else if (i_k(inst)) pyl_arith_inplace(vm, OP_SUB, bv, cv, _a);
+      else                pyl_arith(vm, OP_SUB, bv, cv, _a);
       keep_trim(vm);  // 指令边界：截断保活表（2026-11-25）
-      } VM_BREAK();
+    } VM_BREAK();
     VM_CASE(MUL) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
-      if (i_k(inst)) pyl_arith_inplace(vm, OP_MUL, base[i_b(inst)], base[i_c(inst)], _a);
-      else            pyl_arith(vm, OP_MUL, base[i_b(inst)], base[i_c(inst)], _a);
+      Value bv = base[i_b(inst)], cv = base[i_c(inst)];  // 批次1a 快路径前置（同 ADD）
+      bool _fast = false;
+      if (v_is_int(bv) && v_is_int(cv)) {
+        __int128 r = (__int128)v_int(bv) * v_int(cv);  // 两 int48 积可达 ~2^94：128 位判界，界外回落
+        if (r >= -(__int128)(1ll << 47) && r < (__int128)(1ll << 47)) { R(_a) = v_int48((int64_t)r); _fast = true; }
+      } else if (v_is_double(bv) && v_is_double(cv)) {
+        R(_a) = v_dblv(v_dbl(bv) * v_dbl(cv)); _fast = true;
+      }
+      if (!_fast) {
+        if (i_k(inst)) pyl_arith_inplace(vm, OP_MUL, bv, cv, _a);
+        else           pyl_arith(vm, OP_MUL, bv, cv, _a);
+      }
       keep_trim(vm);  // 指令边界：截断保活表（2026-11-25）
-      } VM_BREAK();
+    } VM_BREAK();
     VM_CASE(DIV) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
       if (i_k(inst)) pyl_arith_inplace(vm, OP_DIV, base[i_b(inst)], base[i_c(inst)], _a);
       else            pyl_arith(vm, OP_DIV, base[i_b(inst)], base[i_c(inst)], _a);
@@ -3167,12 +3190,44 @@ enter_loop:;
     }
 
     // pyl_cmp 返回 2 = NaN 无序：四个有序比较一律 False（Python 语义；==/!= 走 pyl_eq）
-    VM_CASE(ISEQ) { pyl_eq(vm, base[i_b(inst)], base[i_c(inst)], i_a(inst)); keep_trim(vm); VM_BREAK(); }  // B 轨 dst
-    VM_CASE(ISNE) { pyl_ne(vm, base[i_b(inst)], base[i_c(inst)], i_a(inst)); keep_trim(vm); VM_BREAK(); }  // B 轨 dst
-    VM_CASE(ISLT) { pyl_cmp(vm, base[i_b(inst)], base[i_c(inst)], i_a(inst), 0); keep_trim(vm); VM_BREAK(); }  // B 轨 dst（cmpop=0）
-    VM_CASE(ISLE) { pyl_cmp(vm, base[i_b(inst)], base[i_c(inst)], i_a(inst), 1); keep_trim(vm); VM_BREAK(); }  // B 轨 dst（cmpop=1）
-    VM_CASE(ISGT) { pyl_cmp(vm, base[i_b(inst)], base[i_c(inst)], i_a(inst), 2); keep_trim(vm); VM_BREAK(); }  // B 轨 dst（cmpop=2）
-    VM_CASE(ISGE) { pyl_cmp(vm, base[i_b(inst)], base[i_c(inst)], i_a(inst), 3); keep_trim(vm); VM_BREAK(); }  // B 轨 dst（cmpop=3）
+    // 批次1a 比较快路径：int48×int48 直比返回单例（True==1 等跨型等值、双精度含 NaN 无序、
+    // 指针类型走 __eq__/富比较——单例/非 int48 均不入此路，回落 pyl_eq/pyl_cmp 原路）
+    VM_CASE(ISEQ) {
+      Value bv = base[i_b(inst)], cv = base[i_c(inst)];
+      if (v_is_int(bv) && v_is_int(cv)) R(i_a(inst)) = v_int(bv) == v_int(cv) ? VAL_TRUE : VAL_FALSE;
+      else pyl_eq(vm, bv, cv, i_a(inst));  // B 轨 dst
+      keep_trim(vm); VM_BREAK();
+    }
+    VM_CASE(ISNE) {
+      Value bv = base[i_b(inst)], cv = base[i_c(inst)];
+      if (v_is_int(bv) && v_is_int(cv)) R(i_a(inst)) = v_int(bv) != v_int(cv) ? VAL_TRUE : VAL_FALSE;
+      else pyl_ne(vm, bv, cv, i_a(inst));  // B 轨 dst
+      keep_trim(vm); VM_BREAK();
+    }
+    VM_CASE(ISLT) {
+      Value bv = base[i_b(inst)], cv = base[i_c(inst)];
+      if (v_is_int(bv) && v_is_int(cv)) R(i_a(inst)) = v_int(bv) < v_int(cv) ? VAL_TRUE : VAL_FALSE;
+      else pyl_cmp(vm, bv, cv, i_a(inst), 0);  // B 轨 dst（cmpop=0）
+      keep_trim(vm); VM_BREAK();
+    }
+    VM_CASE(ISLE) {
+      Value bv = base[i_b(inst)], cv = base[i_c(inst)];
+      if (v_is_int(bv) && v_is_int(cv)) R(i_a(inst)) = v_int(bv) <= v_int(cv) ? VAL_TRUE : VAL_FALSE;
+      else pyl_cmp(vm, bv, cv, i_a(inst), 1);  // B 轨 dst（cmpop=1）
+      keep_trim(vm); VM_BREAK();
+    }
+    VM_CASE(ISGT) {
+      Value bv = base[i_b(inst)], cv = base[i_c(inst)];
+      if (v_is_int(bv) && v_is_int(cv)) R(i_a(inst)) = v_int(bv) > v_int(cv) ? VAL_TRUE : VAL_FALSE;
+      else pyl_cmp(vm, bv, cv, i_a(inst), 2);  // B 轨 dst（cmpop=2）
+      keep_trim(vm); VM_BREAK();
+    }
+    VM_CASE(ISGE) {
+      Value bv = base[i_b(inst)], cv = base[i_c(inst)];
+      if (v_is_int(bv) && v_is_int(cv)) R(i_a(inst)) = v_int(bv) >= v_int(cv) ? VAL_TRUE : VAL_FALSE;
+      else pyl_cmp(vm, bv, cv, i_a(inst), 3);  // B 轨 dst（cmpop=3）
+      keep_trim(vm); VM_BREAK();
+    }
     VM_CASE(ISID) R(i_a(inst)) = R(i_b(inst)) == R(i_c(inst)) ? VAL_TRUE : VAL_FALSE; VM_BREAK();
 
     VM_CASE(JMP) pc += i_sj(inst); continue;
