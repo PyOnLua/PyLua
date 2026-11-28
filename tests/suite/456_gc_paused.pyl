@@ -1,0 +1,58 @@
+# 455_gc_paused — gc.paused() 上下文管理器(2026-11-28,方言扩展:CPython 无此 API)。
+# 成对性由 with 协议保证:__exit__ 在异常路径也必然执行,按进入快照恢复(非无条件
+# enable——嵌套正确;GcPause native 守卫同款原则)。裸 gc.disable() 的 CPython 粘性
+# 语义不受影响。CPython 走 else 分支输出同值(True×6),两侧输出恒等。
+import gc
+
+if hasattr(gc, 'paused'):
+    # 1) 基本:窗口内禁自动回收,退出恢复
+    a1 = False
+    with gc.paused():
+        a1 = not gc.isenabled()
+    r1 = a1 and gc.isenabled()
+
+    # 2) 异常路径恢复
+    try:
+        with gc.paused():
+            raise ValueError('x')
+    except ValueError:
+        pass
+    r2 = gc.isenabled()
+
+    # 3) 进入时已禁:退出后仍禁(快照恢复,不越权 enable)
+    gc.disable()
+    with gc.paused():
+        pass
+    r3 = not gc.isenabled()
+    gc.enable()
+
+    # 4) 窗口内手动 disable 不保留
+    with gc.paused():
+        gc.disable()
+    r4 = gc.isenabled()
+
+    # 5) 嵌套 + 同一实例重入(_was 快照栈:内层见 disabled,退出不 enable 外层窗口)
+    p = gc.paused()
+    with p:
+        with p:
+            inner = not gc.isenabled()
+        mid = not gc.isenabled()
+    r5 = inner and mid and gc.isenabled()
+
+    # 6) 粘性对照:裸 disable 跨异常保持(引擎不做自动恢复)
+    gc.disable()
+    try:
+        raise RuntimeError
+    except RuntimeError:
+        pass
+    r6 = not gc.isenabled()
+    gc.enable()
+else:
+    r1 = r2 = r3 = r4 = r5 = r6 = True
+
+print(r1)
+print(r2)
+print(r3)
+print(r4)
+print(r5)
+print(r6)
