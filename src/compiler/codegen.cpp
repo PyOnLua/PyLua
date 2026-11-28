@@ -1431,22 +1431,24 @@ struct Codegen {
         if (err.msg.size()) return 0;
         if (part.conv == 'r') {
           int f = fs->reg();
-          fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("repr"))));
-          fs->emit(mk_iABC(OP_MOVE, f + 1, v, 0));
-          fs->emit(mk_iABC(OP_CALL, f, 2, 0));
+          fs->emit(mk_iABC(OP_TOREPR, f, v, 0));  // 批次5C-C5：超指令免 GETGLOBAL+CALL
           v = f;
           fs->nregs = f + 1;
         } else if (part.conv == 's' || part.conv == 'a' ||
                    (part.conv == 0 && part.spec.empty())) {
           // 无转换且无规格 → str()；'!a'（ascii）v1 等同 str；有规格时直接 format(v, spec)（v 保持原类型）
           // v0.7 自文档默认 repr（CPython 语义：f'{y=}' → "y='hi'"；有 spec 时仍 format）
-          const char* fn = (part.conv == 0 && part.eq.size()) ? "repr" : "str";
-          int f = fs->reg();
-          fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c(fn))));
-          fs->emit(mk_iABC(OP_MOVE, f + 1, v, 0));
-          fs->emit(mk_iABC(OP_CALL, f, 2, 0));
-          v = f;
-          fs->nregs = f + 1;
+          if (part.conv == 0 && part.eq.size()) {
+            int f = fs->reg();
+            fs->emit(mk_iABC(OP_TOREPR, f, v, 0));  // {y=} 自文档：repr
+            v = f;
+            fs->nregs = f + 1;
+          } else {
+            int f = fs->reg();
+            fs->emit(mk_iABC(OP_TOSTR, f, v, 0));  // str()
+            v = f;
+            fs->nregs = f + 1;
+          }
         }
         if (part.spec.size()) {
           int f = fs->reg();

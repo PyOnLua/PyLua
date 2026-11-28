@@ -37,6 +37,8 @@ static const char* opnames[OP_COUNT] = {
   "TRYGETFIELD","TRYGETTABLE",
   "TAILCALL",
   "EXTEND",
+  "TOSTR",
+  "TOREPR",
 };
 const char* op_name(Op op) { return op < OP_COUNT ? opnames[op] : "?"; }
 
@@ -2437,6 +2439,8 @@ enter_loop:;
     &&L_TRYGETFIELD, &&L_TRYGETTABLE,
     &&L_TAILCALL,
     &&L_EXTEND,
+    &&L_TOSTR,
+    &&L_TOREPR,
   };
 #endif
 
@@ -2699,6 +2703,31 @@ enter_loop:;
       // 属性指令名字常量下标的高位字节（EXTENDED_ARG 同型）。编译器保证其紧邻前置一条
       // 属性指令（GETFIELD/SETFIELD/SELF/TRYGETFIELD），该指令读取后立即清零 ext。
       ext = (ext << 8) | i_c(inst);
+      VM_BREAK();
+    }
+    VM_CASE(TOSTR) {  // 批次5C-C5：f-string/str() 插值转换（iABC：A=dst B=src）
+      Value v = R(i_b(inst));
+      if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
+        R(i_a(inst)) = v;  // str 直通（无 GC 点）
+        VM_BREAK();
+      }
+      Str* s = nullptr;  // R12：创建即 nullptr
+      if (v_is_int(v)) s = int_to_str(vm, v_int(v));
+      else if (v_is_double(v)) s = dbl_repr(vm, v_dbl(v));
+      else s = pyl_strvalue(vm, v);  // 可重入（实例 __str__）——B 轨 dst
+      // pyl_strvalue 后 base 可能陈旧：恒稳写（与 GETFIELD kind3 同型）
+      vm.co->ci->base[i_a(inst)] = v_ptrv(s);
+      keep_trim(vm);  // 指令边界：截断保活表
+      VM_BREAK();
+    }
+    VM_CASE(TOREPR) {  // 批次5C-C5：repr 插值
+      Value v = R(i_b(inst));
+      Str* s = nullptr;  // R12：创建即 nullptr
+      if (v_is_int(v)) s = int_to_str(vm, v_int(v));
+      else if (v_is_double(v)) s = dbl_repr(vm, v_dbl(v));
+      else s = pyl_repr(vm, v);  // 可重入——B 轨 dst
+      vm.co->ci->base[i_a(inst)] = v_ptrv(s);
+      keep_trim(vm);
       VM_BREAK();
     }
     VM_CASE(SETFIELD) {

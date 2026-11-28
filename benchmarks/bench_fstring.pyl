@@ -1,0 +1,51 @@
+# bench_fstring — C5 A/B 专用：f-string 插值密集
+import time
+
+N = 300000
+
+
+def best_of(fn):
+    best = 1e9
+    r = None
+    for _ in range(3):
+        t0 = time.time()
+        r = fn()
+        dt = time.time() - t0
+        if dt < best:
+            best = dt
+    return best, r
+
+
+def mixed():
+    acc = 0
+    a, b, c = 1, 2.5, 'xy'
+    for i in range(N):
+        s = f'{a}|{b}|{c}|{i}'
+        acc += len(s)
+    return acc
+
+
+def int_only():
+    acc = 0
+    for i in range(N):
+        s = f'v={i}'
+        acc += len(s)
+    return acc
+
+
+def str_passthrough():
+    acc = 0
+    k = 'key'
+    for i in range(N):
+        s = f'{k}-{k}'
+        acc += len(s)
+    return acc
+
+
+t, c1 = best_of(mixed)
+print('fstr_mixed=%.6f' % t)
+t, c2 = best_of(int_only)
+print('fstr_int=%.6f' % t)
+t, c3 = best_of(str_passthrough)
+print('fstr_str=%.6f' % t)
+print('chk=%d.%d.%d' % (c1, c2, c3))
