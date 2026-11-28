@@ -1712,6 +1712,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   Type* meta = nullptr;
   Dict* hook_kwds = nullptr;        // 转交给元类钩子与 __init_subclass__ 的类关键字参数（去掉 metaclass=）
   Value meta_factory = VAL_UNDEF;  // 显式 metaclass= 不是类对象（类工厂）：建类 = 调用它
+  Value pending_initf = VAL_UNDEF;  // 元类只覆盖 __init__：默认造类路径末尾补调（见分派块）
   {
     std::vector<Value> cands;
     Value nonclass = VAL_UNDEF;
@@ -1851,23 +1852,22 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
         }
       }
     }
-    if (newf != VAL_UNDEF || initf != VAL_UNDEF) {
+    if (newf != VAL_UNDEF) {
       // 实参 (meta, name, bases, ns) 压在 VM 栈上——跨钩子调用期间栈槽即根
       Value cargs[4] = {v_ptrv(meta), v_ptrv(name), v_ptrv(bases), v_ptrv(dict)};
-      Value cls;
-      if (newf != VAL_UNDEF) {
-        cls = pyl_call_kw(vm, newf, cargs, 4, hook_kwds);
-        scope.keep(cls);  // __init__ 调用期间保活
-      } else {
-        cls = pyl_create_class_call(vm, args_base, nargs, kw);  // 没覆盖 __new__：type.__new__ 的默认路径
-        scope.keep(cls);
-      }
+      Value cls = pyl_call_kw(vm, newf, cargs, 4, hook_kwds);
+      scope.keep(cls);  // __init__ 调用期间保活
       if (initf != VAL_UNDEF) {
         Value iargs[4] = {cls, v_ptrv(name), v_ptrv(bases), v_ptrv(dict)};
         pyl_call_kw(vm, initf, iargs, 4, hook_kwds);
       }
       return cls;
     }
+    // 只覆盖 __init__：🔴不得重入 pyl_create_class_call——类语句第 5 参仍带 metaclass= 会
+    // 再次推导出同一元类无限 C 递归（class C(metaclass=M) 爆栈）；直接调形态还会丢
+    // called_as 令 type(C) 退化为 type。落下方默认造类（meta 已正确推导），末尾补 __init__
+    scope.keep(initf);
+    pending_initf = initf;
   }
   uint32_t nmros = bases->len;
   // object 根类注入（2026-11-23）：零基类视作继承 object——自定义类 MRO 尾恒 object
@@ -2069,6 +2069,12 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
         break;  // 只看 MRO 上第一个定义者
       }
     }
+  }
+  // 元类只覆盖 __init__：默认造类完成后补调 meta.__init__(cls, name, bases, ns, **kwds)
+  //（CPython type.__call__ 同型：type.__new__ 建类+__init_subclass__ 之后才走 __init__）
+  if (pending_initf != VAL_UNDEF) {
+    Value iargs[4] = {v_ptrv(t), v_ptrv(name), v_ptrv(bases), v_ptrv(dict)};
+    pyl_call_kw(vm, pending_initf, iargs, 4, hook_kwds);
   }
   // 回收交给 CALL handler 的 gc_check（t 自 scope.keep 起已挂根，上面的脚本调用期间不会被回收）
   return v_ptrv(t);
