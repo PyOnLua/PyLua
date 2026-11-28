@@ -121,19 +121,39 @@ def astuple(obj):
 
 # ---- from_json：注解驱动的重建（层2）----
 def _ann_inner(t):
-    """注解 → (外层包装, 内层)。源码串形态的 'List[X]'→('List','X')、'Optional[X]'→('Optional','X')
-    （typing 下标形式落地前的口径）；其它字符串 / ForwardRef → (None, 名字)；类对象 → (None, 类)；
-    其余 → (None, None)。"""
+    """注解 → (外层包装, 内层)。源码串形态的 'List[X]'→('List','X')、'Optional[X]'→('Optional','X')；
+    值形态（L-4）：list[X]（泛型别名）→('List', X)、X | None（两元并集含 NoneType）→('Optional', X)。
+    其它字符串 / ForwardRef → (None, 名字)；类对象 → (None, 类)；其余 → (None, None)。"""
     if isinstance(t, str):
         t = t.strip()
-        for wrap in ('List[', 'Optional['):
+        for wrap in ('List[', 'Optional[', 'list['):
             if t.startswith(wrap) and t.endswith(']'):
-                return (wrap[:-1], t[len(wrap):-1].strip())
+                return ('List' if wrap != 'Optional[' else 'Optional', t[len(wrap):-1].strip())
+        # 'X | None' / 'None | X'（顶层两元、无嵌套括号——L-4）
+        if ' | ' in t and '[' not in t:
+            parts = [p.strip() for p in t.split(' | ')]
+            if len(parts) == 2:
+                if parts[1] == 'None':
+                    return ('Optional', parts[0])
+                if parts[0] == 'None':
+                    return ('Optional', parts[1])
         return (None, t)
     if isinstance(t, type):
         return (None, t)
     if hasattr(t, '__forward_arg__'):
         return (None, t.__forward_arg__)
+    org = getattr(t, '__origin__', None)
+    args = getattr(t, '__args__', None)
+    if org is not None and args:
+        if org is list:
+            return ('List', args[0])
+        import types as _types
+        if isinstance(t, _types.UnionType) and len(args) == 2:
+            a, b = args
+            if a is type(None):
+                return ('Optional', b)
+            if b is type(None):
+                return ('Optional', a)
     return (None, None)
 
 def _coerce(v, t):

@@ -1717,6 +1717,22 @@ static Type** c3_merge(VM& vm, Type*** mros, uint32_t* mro_lens, uint32_t nmros,
 // __create_class__(name, bases_tuple, dict[, qualname]) → Type
 static Dict* caller_env(VM& vm);  // n_create_class 补 __module__ 用（定义在下方 globals() 处）
 
+// __param_names__(fn) → tuple[str]：位置形参名按声明序（Proto::param_names——含仅位置段；
+// vararg/kwonly 不在内）。非脚本函数返回 ()。@typed 的位置实参对齐用（L-4：注解字典只含
+// 已标注形参，def f(x, y:int) 按"注解序"对位会把 a[0] 错按 y 的注解校验）
+static Value n_param_names(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NARGC(nargs, 1);
+  Value f = ARG(0);
+  if (!(v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION))
+    return v_ptrv(pyl_new_tuple(vm, nullptr, 0));
+  Function* fn = (Function*)v_ptr(f);
+  Value elems[256];  // numparams 是 uint8；填值到建元组之间无 GC 点
+  uint32_t n = fn->p->nparam_names;
+  if (n > 256) n = 256;
+  for (uint32_t i = 0; i < n; i++) elems[i] = v_ptrv(fn->p->param_names[i]);
+  return v_ptrv(pyl_new_tuple(vm, elems, n));
+}
+
 // 基类的 __mro_entries__（CPython type.__new__ 同型）：**非类**的基类对象上取到该属性即视为钩子——
 // 按普通属性绑定语义取值（实例绑定 self、函数/模块上的属性原样），调用时只传基类表。类对象作基类
 // 不解析；取不到返回 VAL_UNDEF
@@ -3227,6 +3243,7 @@ void rt_register_core(VM& vm) {
   reg_native(vm, "__prop_setter__", n_prop_setter);
   reg_native(vm, "__prop_getter__", n_prop_getter);
   reg_native(vm, "__create_class__", n_create_class);
+  reg_native(vm, "__param_names__", n_param_names);  // L-4：@typed 位置实参对齐
   reg_native(vm, "__exc_match__", n_exc_match);
   reg_native(vm, "__extend", n_extend);
   reg_native(vm, "__merge", n_merge);
