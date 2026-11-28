@@ -3435,6 +3435,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->prim_types[PK_ZIP] = new_prim_type(*vm, "zip", PK_ZIP);
   vm->prim_types[PK_CALLABLEITER] = new_prim_type(*vm, "callable_iterator", PK_CALLABLEITER);
   vm->prim_types[PK_ARRAY] = new_prim_type(*vm, "array", PK_ARRAY);  // 2026-11-28 批次3b（array 模块暴露，不进 builtins）
+  vm->prim_types[PK_LRU] = new_prim_type(*vm, "_lru_cache_wrapper", PK_LRU);  // 批次5B-B8（lru_mod 暴露，不进 builtins）
   // 带所属模块的内建类型（CPython：repr 是 <class 're.Pattern'>、__module__ 是 're'）：类字典里的
   // __module__ 条目先于内建类型恒 'builtins' 的合成值
   static const struct { PrimKind k; const char* mod; } OWNED[] = {
@@ -3688,6 +3689,7 @@ void vm_bootstrap(VM& vm) {
   rt_register_base64_core(vm);   // _base64 模块（编解码内核；base64.pyl 前端懒载）
   rt_register_csv(vm);          // _csv 模块（2026-11-24 csv 轮；Error 类同 re/zlib 时序）
   rt_register_array_core(vm);   // array 模块（2026-11-28 批次3b；类型化数组）
+  rt_register_lru(vm);         // lru_cache 原生内核（批次5B-B8；挂 _functools.lru_cache）
   rt_run_script_modules(vm);
 }
 

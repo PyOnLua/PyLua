@@ -2030,6 +2030,7 @@ static PrimKind prim_kind(VM& vm, Value v) {
     case T_TUPLE: return PK_TUPLE;
     case T_RANGE: return PK_RANGE;
     case T_ARRAY: return PK_ARRAY;  // 2026-11-28 批次3b
+    case T_LRU: return PK_LRU;  // lru_cache 包装（批次5B-B8）
     case T_INT64: return PK_INT;
     case T_BIGINT: return PK_INT;  // 语义上是 int（type()/isinstance 报 int）
     case T_FUNCTION: return PK_FUNCTION;
@@ -2208,9 +2209,12 @@ int pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw) {
             return 2;
           }
         }
-        if (v_is_ptr(cv) && (v_ptr(cv)->tt == T_FUNCTION || v_ptr(cv)->tt == T_NATIVE)) {
+        if (v_is_ptr(cv) && (v_ptr(cv)->tt == T_FUNCTION || v_ptr(cv)->tt == T_NATIVE ||
+                             v_ptr(cv)->tt == T_LRU)) {
           *raw = cv;
-          return 1;  // 方法（脚本函数或 native，含宿主绑定）：bind self
+          return 1;  // 方法（脚本函数或 native，含宿主绑定）：bind self。
+                     // T_LRU 同入（批次5B-B8）：CPython wrapper 实现描述符 __get__——实例方法
+                     // 装饰 lru_cache 时 self 经 Bound 进实参首槽（缓存键含 self、跨实例共享）
         }
         *raw = cv;
         return 2;
@@ -2225,6 +2229,13 @@ int pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw) {
       return 3;  // __getattr__ / AttributeError 慢路径
     }
     if (o->tt == T_TYPE || o->tt == T_MODULE) return 3;
+    if (o->tt == T_LRU) {  // 批次5B-B8：__wrapped__ 数据属性（GETFIELD IC 走 kind2）
+      if (str_eq(name, pyl_str_c(vm, "__wrapped__"))) {
+        *raw = ((LruCache*)o)->fn;
+        return 2;
+      }
+      return 3;
+    }
     if (o->tt == T_ARRAY) {  // 2026-11-28 批次3b：数据属性（GETFIELD IC 走 kind2；方法落下方方法表）
       Array* a = (Array*)o;
       if (str_eq(name, pyl_str_c(vm, "typecode"))) {
@@ -3139,6 +3150,9 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       if (str_eq(name, pyl_str_c(vm, "stop"))) return pyl_int(vm, r->stop);
       if (str_eq(name, pyl_str_c(vm, "step"))) return pyl_int(vm, r->step);
       pyl_error(vm, EXC_ATTRIBUTE, "'range' object has no attribute '%s'", name->data);
+    }
+    if (o->tt == T_LRU) {  // 批次5B-B8：__wrapped__（未命中落方法表——cache_info/cache_clear）
+      if (str_eq(name, pyl_str_c(vm, "__wrapped__"))) return ((LruCache*)o)->fn;
     }
     if (o->tt == T_ARRAY) {  // 2026-11-28 批次3b：数据属性（CPython 同为属性非方法；未命中落方法表）
       Array* a = (Array*)o;

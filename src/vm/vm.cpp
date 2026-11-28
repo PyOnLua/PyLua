@@ -2038,6 +2038,11 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw, uint32_t
       co->stack[func_idx] = r;
       return PRE_NATIVE_DONE;
     }
+    case T_LRU: {  // lru_cache 包装（批次5B-B8）：键查/淘汰/重排全在内核，结果直回
+      Value r = lru_call(vm, func_idx, (int)nargs, kw);
+      co->stack[func_idx] = r;
+      return PRE_NATIVE_DONE;
+    }
     case T_BOUND: {
       Bound* b = (Bound*)o;
       memmove(vm.co->stack + func_idx + 2, vm.co->stack + func_idx + 1, nargs * sizeof(Value));

@@ -1427,6 +1427,21 @@ static void gc_free_bytearray(VM& vm, GCObject* o) {
 static void gc_free_array(VM& vm, GCObject* o) {
   gc_pf_free(vm, ((Array*)o)->data, o);  // array.array 数据面（2026-11-28 批次3b；ByteArray 同型）
 }
+// lru_cache 内核（批次5B-B8）：fn/map 挂根 + 槽位数组逐槽 key/val（Dict 条目区同型；
+// free 链槽的 key/val 恒 VAL_UNDEF——归还即清，无死值可扫）
+static void gc_trav_lru(VM& vm, GCObject* o) {
+  LruCache* c = (LruCache*)o;
+  gc_mark_value(vm, c->fn);
+  gc_mark_value(vm, v_ptrv(c->map));
+  for (uint32_t i = 0; i < c->cap; i++) {
+    if (c->slots[i].key == VAL_UNDEF) continue;
+    gc_mark_value(vm, c->slots[i].key);
+    gc_mark_value(vm, c->slots[i].val);
+  }
+}
+static void gc_free_lru(VM& vm, GCObject* o) {
+  gc_pf_free(vm, ((LruCache*)o)->slots, o);  // 槽位数组（map 是 GC 对象，sweep 统一回收）
+}
 // memoryview（本次轮）：归还基对象的导出计数。🔴链序不变式：视图必后建于基对象（视图持有
 // owner 引用，不存在反序构造），objects 链按分配序排列且各清扫路径（minor 分区重链/major
 // 原地摘除/gc_free_all）都保序 → 死亡视图先于基对象释放。投毒档（PYLUA_GC_POISON）下若
@@ -1645,6 +1660,7 @@ static void gc_register_builtins() {
   gc_register_type(T_BYTES,     "bytes",     gc_trav_none, gc_free_none);  // 内联柔性数组
   gc_register_type(T_BYTEARRAY, "bytearray", gc_trav_none, gc_free_bytearray);
   gc_register_type(T_ARRAY,     "array",     gc_trav_none, gc_free_array);  // 2026-11-28 批次3b：数据面 raw 字节
+  gc_register_type(T_LRU,       "_lru_cache_wrapper", gc_trav_lru, gc_free_lru);  // 批次5B-B8
   gc_register_type(T_CHANNEL,   "channel",   gc_trav_none, gc_free_channel);  // 句柄式：实体在 native 注册表
   gc_register_type(T_THREAD,    "thread",    gc_trav_none, gc_free_thread);
   gc_register_type(T_WEAKREF,   "weakref",   gc_trav_weakref, gc_free_weakref);  // v0.12
