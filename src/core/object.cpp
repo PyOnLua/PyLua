@@ -2317,7 +2317,13 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
       }
       if (o->tt == T_BOUND) {  // 绑定方法 / 绑定内建函数的内省属性
         if (str_eq(name, pyl_str_c(vm, "__self__"))) { *out = ((Bound*)o)->self; return true; }
-        if (str_eq(name, pyl_str_c(vm, "__func__"))) { *out = ((Bound*)o)->func; return true; }
+        // __func__ 仅脚本方法（method）有；原生绑定方法（builtin_function_or_method）无——
+        // CPython 同。裸暴露 T_NATIVE 会绕过方法分发器的 MSELF 类型/nargs 保证（段错误）
+        if (str_eq(name, pyl_str_c(vm, "__func__")) && v_is_ptr(((Bound*)o)->func) &&
+            v_ptr(((Bound*)o)->func)->tt == T_FUNCTION) {
+          *out = ((Bound*)o)->func;
+          return true;
+        }
       }
     }
   }
@@ -3042,7 +3048,11 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       //（= 模块对象），本 VM 的内建函数没有模块绑定，不提供
       if (o->tt == T_BOUND) {
         if (str_eq(name, pyl_str_c(vm, "__self__"))) return ((Bound*)o)->self;
-        if (str_eq(name, pyl_str_c(vm, "__func__"))) return ((Bound*)o)->func;
+        // __func__ 仅脚本方法有（builtin_function_or_method 无——CPython 同；裸 T_NATIVE
+        // 绕过分发器类型保证会段错误；getattr 与 trygetattr 两路同改）
+        if (str_eq(name, pyl_str_c(vm, "__func__")) && v_is_ptr(((Bound*)o)->func) &&
+            v_ptr(((Bound*)o)->func)->tt == T_FUNCTION)
+          return ((Bound*)o)->func;
       }
     }
   }
