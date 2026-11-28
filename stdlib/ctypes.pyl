@@ -279,7 +279,7 @@ def _ensure_layout(cls, union=False):
     bit_unit_size = 0
     bit_pos = 0
 
-    def new_scalar_member(ft, want_off):
+    def new_scalar_member(ft):
         # 标量/复合成员：对齐落位
         nonlocal size, align, bit_unit_off, bit_pos
         s, a, spec, wrap = _field_size_align(ft)
@@ -329,7 +329,7 @@ def _ensure_layout(cls, union=False):
                 names.append(fname)
             bit_pos += fbits
         else:
-            off = new_scalar_member(ft, 0)
+            off = new_scalar_member(ft)
             if fname:
                 s2, a2, spec2, wrap2 = _field_size_align(ft)
                 finfo[fname] = (off, spec2, wrap2, 0, 0, ft)

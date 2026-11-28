@@ -17,6 +17,8 @@ def _cls_annotations(cls):
     try:
         ann = get_annotations(cls, format=Format.FORWARDREF)
     except Exception:
+        # 防御性回落：注解求值链上可能抛引擎侧未归类的错（property/求值器），
+        # 收窄会把"降级为源码串"变成装饰器直接崩——宽捕获是有意为之
         return get_annotations(cls, format=Format.STRING)
     for t in ann.values():
         # 值不是"源码串 / 类"就整份退回源码串格式、按名字重建：typing 对象（List[...] 等壳）解释不了；
