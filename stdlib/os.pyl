@@ -1,5 +1,5 @@
 # os —— 操作系统接口（CPython os.py 同形前端）
-# 双层构成：原生内核 _os（系统调用 + 平台常量 + __os_stat 底座；prelude 在引导期
+# 双层构成：原生内核 _os（系统调用 + 平台常量 + _os_stat 底座；prelude 在引导期
 # 直接用 _os 并挂上 os.stat / os.stat_result）；本文件把内核原样转出，并按平台把
 # os.path 指向 ntpath / posixpath 脚本模块（CPython 同型）。
 # 转出一律是"同一个原生函数对象的再绑定"，调用开销与直用内核相同。
@@ -12,7 +12,8 @@ from _os import (getenv, sep, system, remove, getcwd, listdir, mkdir, rmdir,
 # prelude 挂到内核上的 os.stat 形状层（stat_result 类 + 包装函数）
 stat = _os.stat
 stat_result = _os.stat_result
-__os_stat = _os.__os_stat  # stat 的原生底座（内核私有名的转出，保持 v0.12 以来的可见性）
+# E3（2026-11-28）：底座不再公共转出（原 __os_stat 公共名零消费者，实测核查）——
+# 内核私有名 _os_stat，仅 prelude 形状层内部使用
 
 if name == 'nt':
     import ntpath as path
