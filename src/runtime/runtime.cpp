@@ -2500,12 +2500,63 @@ static Value n_sum(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Value it = pyl_getiter(vm, ARG(0)), v;
   scope.keep(it);
   RootScope::Slot pin_acc = scope.slot(acc);  // 累加器槽：换值不换槽
+  // 快路径（2026-11-28 批次5A-A5，CPython builtin_sum 同型）：由初值定累加域，免去每元素一次
+  // pyl_arith 分派。初值 int48 → __int128 整数累加（元素 int48/bool），累加值留在 int48 域内
+  // 零装箱；初值 double → double 累加 + Neumaier 改进 Kahan–Babuška 补偿（元素 double/int48/
+  // bool）——朴素逐项相加的 sum([0.1]*10) 得 0.9999999999999999，CPython 得 1.0，现与 CPython
+  // 逐位一致。假设被打破（整数越出 int48 域 / 异类元素）即把累加值写回 acc、带着当前元素
+  // 切到通用模式（pyl_arith 负责 Int64/BigInt 晋升与混合运算）。每轮的保活表释放点与原实现
+  // 同型：水位在取值之前、覆盖到当前元素并入为止
+  int mode = v_is_int(acc) ? 1 : (v_is_double(acc) ? 2 : 0);
+  __int128 is = mode == 1 ? v_int(acc) : 0;
+  double hi = mode == 2 ? v_dbl(acc) : 0.0, lo = 0.0;  // CompensatedSum：hi 累加值、lo 丢失低位补偿
   while (true) {
     KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
     if (!pyl_iternext(vm, it, &v)) break;
+    bool from_int = false;  // 本轮由整数快路径回落（CPython：其后结果若已是 float，接续浮点补偿路径）
+    if (mode == 1) {
+      __int128 b;
+      if (v_is_int(v)) b = v_int(v);
+      else if (v == VAL_TRUE) b = 1;
+      else if (v == VAL_FALSE) b = 0;
+      else b = 0, mode = 0;  // 异类元素
+      __int128 ns = is + b;
+      if (mode == 1 && !i_fits48((int64_t)ns)) mode = 0;  // 越界：is 仍是 int48，交 pyl_arith 晋升
+      else if (mode == 1) { is = ns; continue; }
+      acc = v_int48((int64_t)is);
+      scope.set(pin_acc, acc);
+      from_int = true;
+    } else if (mode == 2) {
+      double x;
+      if (v_is_double(v)) x = v_dbl(v);
+      else if (v_is_int(v)) x = (double)v_int(v);
+      else if (v == VAL_TRUE) x = 1.0;
+      else if (v == VAL_FALSE) x = 0.0;
+      else if (v_is_bigint(v) || (v_is_ptr(v) && v_ptr(v)->tt == T_INT64))
+        x = v_as_double(vm, v);  // CPython PyLong_Check：整数一律转 double 入补偿累加（超界抛 OverflowError）
+      else x = 0.0, mode = 0;  // 其它类型：回落通用（pyl_arith 做运算符分派）
+      if (mode == 2) {
+        double t = hi + x;  // cs_add（Neumaier）：大者减和加小者，得丢失的低位
+        lo += (fabs(hi) >= fabs(x)) ? (hi - t) + x : (x - t) + hi;
+        hi = t;
+        continue;
+      }
+      // cs_to_double：补偿非零且有限才并回（NaN/inf 不污染结果）
+      acc = v_dblv((lo != 0.0 && std::isfinite(lo)) ? hi + lo : hi);
+      scope.set(pin_acc, acc);
+    }
     acc = pyl_arith(vm, OP_ADD, acc, v);
     scope.set(pin_acc, acc);
+    // CPython builtin_sum 的两个快路径是顺序的两段：整数段因浮点元素退出时，0 + x 已是
+    // float，随即进入浮点补偿段（sum([0.1]*10) 得 1.0 靠的正是这一衔接）。浮点段退出后不再回
+    if (from_int && v_is_double(acc)) {
+      mode = 2;
+      hi = v_dbl(acc);
+      lo = 0.0;
+    }
   }
+  if (mode == 1) return v_int48((int64_t)is);  // 恒在 int48 域内
+  if (mode == 2) return v_dblv((lo != 0.0 && std::isfinite(lo)) ? hi + lo : hi);
   return acc;
 }
 static Value n_any(VM& vm, uint32_t args_base, int nargs, Dict*) {
