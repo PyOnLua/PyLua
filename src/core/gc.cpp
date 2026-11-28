@@ -1997,31 +1997,40 @@ void gc_clear_weakrefs(VM& vm, bool minor) {
     gc_clear_revived_weakrefs(vm, minor);  // 排在本条之前、当时还是垃圾的弱引用：补清
   }
 }
-// drain（gc_check / gc_full 入口）：cb(referent)。freeze 守卫——编译/序列化等 freeze
-// 窗内不跑回调（窗内不该出现用户代码；队中未 drain 的对因此无回收窗口），队列延迟至
-// 下个 gc_check。pyl_pcall 吞错（CPython 同口径：回调异常不外传）。先清零计数防重入双跑
-void gc_drain_weak_callbacks(VM& vm) {
-  if (!vm.weak_pending_n || vm.gc.freeze) return;
+// drain 公共骨架（weak 回调 / __del__ 终结器同型）：备栈 → freeze 守卫 → 摘队清零
+// → 逐条 body → 释队（R12）→ freeze--。早退检查（队空/freeze 中）归调用方。body 用
+// 普通模板参数（编译期单态化，无 std::function 间接）；循环里的 skip 以 return 表达
+template <typename Body>
+static void gc_drain_queue(VM& vm, Value** queue, uint32_t* qn, uint32_t* qcap, Body body) {
   // 窗外先备好栈容量：栈只增不减，备好后窗内每轮 pcall 调用帧恒走快路径；扩容若
-  // 失败落在 freeze 窗之外，是普通 OOM 路径（窗内已不设 pin——见下方循环）
+  // 失败落在 freeze 窗之外，是普通 OOM 路径（窗内不设 pin——传不钉契约见各调用方）
   stack_ensure(vm, vm.co, vm.co->stack_top + 2);
   vm.gc.freeze++;
-  uint32_t n = vm.weak_pending_n;
-  Value* q = vm.weak_pending;
-  vm.weak_pending_n = 0;
-  vm.weak_pending = nullptr;  // drain 中新入队（不可能——回调内 GC 被 freeze 屏蔽）转下轮
-  vm.weak_pending_cap = 0;
-  for (uint32_t i = 0; i < n; i++) {
+  uint32_t n = *qn;
+  Value* q = *queue;
+  *qn = 0;  // 先清零计数防重入双跑；drain 中新入队（不可能——freeze 屏蔽）转下轮
+  *queue = nullptr;
+  *qcap = 0;
+  for (uint32_t i = 0; i < n; i++) body(vm, q, i);
+  vm.alloc_fn(vm.alloc_ud, q, 0, 0);
+  q = nullptr;  // R12：规范 §8 释放后置空
+  vm.gc.freeze--;
+}
+
+// drain（gc_check / gc_full 入口）：cb(referent)。freeze 守卫——编译/序列化等 freeze
+// 窗内不跑回调（窗内不该出现用户代码；队中未 drain 的对因此无回收窗口），队列延迟至
+// 下个 gc_check。pyl_pcall 吞错（CPython 同口径：回调异常不外传）
+void gc_drain_weak_callbacks(VM& vm) {
+  if (!vm.weak_pending_n || vm.gc.freeze) return;
+  gc_drain_queue(vm, &vm.weak_pending, &vm.weak_pending_n, &vm.weak_pending_cap,
+                 [](VM& vm, Value* q, uint32_t i) {
     Value cb = q[i * 2], ref = q[i * 2 + 1];
-    if (!v_is_ptr(cb) || v_ptr(cb)->tt >= T_COUNT) continue;  // [隔离D2] 僵尸cb跳过
+    if (!v_is_ptr(cb) || v_ptr(cb)->tt >= T_COUNT) return;  // [隔离D2] 僵尸cb跳过
     // 传不钉（2026-11-25）：cb/ref 只作为实参传给 pyl_pcall（入口先压栈成根），之后
     // 不再解引用——无需 pin（freeze 窗内本就没有回收）
     Value out;
     pyl_pcall(vm, cb, &ref, 1, &out);
-  }
-  vm.alloc_fn(vm.alloc_ud, q, 0, 0);
-  q = nullptr;  // R12：规范 §8 释放后置空
-  vm.gc.freeze--;
+  });
 }
 
 // ---- v0.12 P1/P2/P4 新入口 ----
@@ -2046,34 +2055,25 @@ void gc_track_coroutine(VM& vm, GCObject* co) {
 
 // P4 __del__ drain（gc_check/gc_full 入口，weak 回调之后）：pyl_pcall 吞错
 //（CPython 同口径：终结器异常不外传不打印）。freeze 守卫（同 weak drain——freeze
-// 窗内不跑用户代码）防重入；先清零计数
-//（drain 中新入队转下轮——回调内 GC 被 freeze 屏蔽，实际不可能）
+// 窗内不跑用户代码）防重入
 // 窗内零可抛点（2026-11-25）：① "__del__" 用预解析 del_str——窗内 pyl_str_c 会 intern，
-//    strtab 扩容失败抛错即越过 freeze--；② 栈容量在 freeze++ 之前备好（同 weak drain）
+//    strtab 扩容失败抛错即越过 freeze--（del_str 在骨架备栈之前确保）；② 栈容量在
+//    freeze++ 之前备好（gc_drain_queue 骨架）
 void gc_drain_finalizers(VM& vm) {
   if (!vm.gc.finals_n || vm.gc.freeze) return;
   gc_ensure_del_str(vm);
-  stack_ensure(vm, vm.co, vm.co->stack_top + 2);
-  vm.gc.freeze++;
-  uint32_t n = vm.gc.finals_n;
-  Value* q = vm.gc.finals;
-  vm.gc.finals_n = 0;
-  vm.gc.finals = nullptr;
-  vm.gc.finals_cap = 0;
-  for (uint32_t i = 0; i < n; i++) {
+  gc_drain_queue(vm, &vm.gc.finals, &vm.gc.finals_n, &vm.gc.finals_cap,
+                 [](VM& vm, Value* q, uint32_t i) {
     Value inst = q[i];
-    if (!v_is_ptr(inst) || v_ptr(inst)->tt != T_INSTANCE) continue;
+    if (!v_is_ptr(inst) || v_ptr(inst)->tt != T_INSTANCE) return;
     Instance* in = (Instance*)v_ptr(inst);
-    if (!in->type) continue;
+    if (!in->type) return;
     Value del = type_find_attr(vm, in->type, vm.gc.del_str);  // 预解析（入口已确保非空）
-    if (del == VAL_UNDEF || !v_is_ptr(del)) continue;
+    if (del == VAL_UNDEF || !v_is_ptr(del)) return;
     // 传不钉（2026-11-25）：inst/del 只作为实参传给 pyl_pcall（入口先压栈成根）——无需 pin
     Value out;
     pyl_pcall(vm, del, &inst, 1, &out);
-  }
-  vm.alloc_fn(vm.alloc_ud, q, 0, 0);  // 队列数组走 alloc_fn（2026-11-25 起与 finals_push 配对）
-  q = nullptr;  // R12：规范 §8 释放后置空
-  vm.gc.freeze--;
+  });
 }
 
 void gc_free_payload(VM& vm, GCObject* o) {
