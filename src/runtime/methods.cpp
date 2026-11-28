@@ -1159,7 +1159,10 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
         while (i < mid && j < hi) {  // nokeep: 本函数带本地 setjmp（禁 RAII）；比较只产出布尔
           int c = pyl_cmp(vm, src_k[i], src_k[j]);
           if (l->size != sz) pyl_error(vm, EXC_VALUE, "list modified during sort");
-          bool take_left = (c == 2) || (reverse ? c > 0 : c <= 0);  // NaN 无序按相等：取左保稳定
+          // P1（2026-11-28 全量审查）：稳定排序要求键相等（c==0）恒取左——reverse 分支原为
+          // c > 0，等键时取右把相等元素的相对顺序反转了（sorted(..., reverse=True) 与 CPython
+          // 对拍不符）。reverse 只该反转"谁前谁后"的判定，不动等值取左
+          bool take_left = (c == 2) || (reverse ? c >= 0 : c <= 0);  // NaN 无序按相等：取左保稳定
           dst_i[k] = take_left ? src_i[i] : src_i[j];
           dst_k[k] = take_left ? src_k[i] : src_k[j];
           k++;
