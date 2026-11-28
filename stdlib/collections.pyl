@@ -33,6 +33,50 @@ class Counter:
         return items[:n]
     def keys(self):
         return self._d.keys()
+    # ---- 2026-11-22 借鉴轮 B 补件：算术/集合族（值 ≤0 不入结果——CPython 语义）----
+    def __add__(self, other):
+        return _ctr_merge(self, other, 'both', '+')
+    def __sub__(self, other):
+        return _ctr_merge(self, other, 'left', '-')
+    def __and__(self, other):
+        out = Counter()
+        for k in self.keys():
+            if k in other:
+                v = min(self[k], other[k])
+                if v > 0:
+                    out[k] = v
+        return out
+    def __or__(self, other):
+        out = Counter()
+        for k in self.keys():
+            out[k] = self[k]
+        for k in other.keys():
+            if k not in self._d:
+                out[k] = other[k]
+            else:
+                out[k] = max(self[k], other[k])
+        return out
+    def subtract(self, it):
+        if hasattr(it, 'keys'):
+            for k in it.keys():
+                v = self._d.get(k, 0) - it[k]
+                if v > 0:
+                    self._d[k] = v
+                else:
+                    self._d.pop(k, None)
+        else:
+            for x in it:
+                v = self._d.get(x, 0) - 1
+                if v > 0:
+                    self._d[x] = v
+                else:
+                    self._d.pop(x, None)
+    def elements(self):
+        for k in self._d.keys():
+            for _ in range(self._d[k]):
+                yield k
+    def __repr__(self):
+        return 'Counter(' + repr(self._d) + ')'
 class defaultdict:
     def __init__(self, factory=None):  # 无参构造不再必炸（缺键 KeyError，CPython 同）
         self.default_factory = factory  # 公开属性名（CPython 同名）
@@ -56,17 +100,23 @@ class defaultdict:
     def get(self, k, d=None):
         return self._d.get(k, d)
 class deque:
-    # C13：头索引实现——appendleft/popleft 均摊 O(1)（原 insert(0)/pop(0) 为 O(n)）
-    def __init__(self, it=None):
+    # C13：头索引实现——appendleft/popleft 均摊 O(1)（原 insert(0)/pop(0) 为 O(n)）；
+    # maxlen（bounded）——append 族超限先逐出对端
+    def __init__(self, it=None, maxlen=None):
         self._q = list(it) if it is not None else []
         self._h = 0
+        self.maxlen = maxlen
     def _live(self):
         if self._h:
             self._q = self._q[self._h:]
             self._h = 0
     def append(self, x):
+        if self.maxlen is not None and len(self) >= self.maxlen:
+            self.popleft()
         self._q.append(x)
     def appendleft(self, x):
+        if self.maxlen is not None and len(self) >= self.maxlen:
+            self.pop()
         self._h = self._h - 1
         if self._h >= 0:
             self._q[self._h] = x
@@ -230,83 +280,6 @@ def _ctr_merge(a, b, keep, combine):
             if v > 0:
                 out[k] = v
     return out
-
-def _ctr_and(a, b):
-    out = Counter()
-    for k in a.keys():
-        if k in b:
-            v = min(a[k], b[k])
-            if v > 0:
-                out[k] = v
-    return out
-
-def _ctr_or(a, b):
-    out = Counter()
-    for k in a.keys():
-        out[k] = a[k]
-    for k in b.keys():
-        if k not in a:
-            out[k] = b[k]
-        else:
-            out[k] = max(a[k], b[k])
-    return out
-
-Counter.__add__ = lambda a, b: _ctr_merge(a, b, 'both', '+')
-Counter.__sub__ = lambda a, b: _ctr_merge(a, b, 'left', '-')
-def _ctr_and_m(a, b):
-    return _ctr_and(a, b)
-def _ctr_or_m(a, b):
-    return _ctr_or(a, b)
-Counter.__and__ = _ctr_and_m
-Counter.__or__ = _ctr_or_m
-
-def _ctr_subtract(self, it):
-    if hasattr(it, 'keys'):
-        for k in it.keys():
-            v = self._d.get(k, 0) - it[k]
-            if v > 0:
-                self._d[k] = v
-            else:
-                self._d.pop(k, None)
-    else:
-        for x in it:
-            v = self._d.get(x, 0) - 1
-            if v > 0:
-                self._d[x] = v
-            else:
-                self._d.pop(x, None)
-Counter.subtract = _ctr_subtract
-
-def _ctr_elements(self):
-    for k in self._d.keys():
-        for _ in range(self._d[k]):
-            yield k
-Counter.elements = _ctr_elements
-
-def _ctr_repr(self):
-    return 'Counter(' + repr(self._d) + ')'
-Counter.__repr__ = _ctr_repr
-
-# deque maxlen（bounded）
-def _dq_init(self, it=None, maxlen=None):
-    deque.__orig_init__(self, it)
-    self.maxlen = maxlen
-deque.__orig_init__ = deque.__init__
-deque.__init__ = _dq_init
-
-def _dq_append(self, x):
-    if self.maxlen is not None and len(self) >= self.maxlen:
-        self.popleft()
-    deque.__orig_append__(self, x)
-deque.__orig_append__ = deque.append
-deque.append = _dq_append
-
-def _dq_appendleft(self, x):
-    if self.maxlen is not None and len(self) >= self.maxlen:
-        self.pop()
-    deque.__orig_appendleft__(self, x)
-deque.__orig_appendleft__ = deque.appendleft
-deque.appendleft = _dq_appendleft
 
 class ChainMap:
     """多 dict 链查（写永远落首层；parents 视图）。"""
