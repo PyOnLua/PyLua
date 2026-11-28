@@ -1586,10 +1586,13 @@ struct Codegen {
     return true;
   }
 
-  // 在类型参数作用域 w 里：(T, …) = __type_params__(T, …)。返回存放结果的寄存器
-  int gen_tp_tuple(FnState& w, Node* e) {
+  // 在类型参数作用域 w 里：(T, …) = __type_params__(T, …)。返回存放结果的寄存器。
+  // wrap_unpack：给 class 的隐式 Generic[…] 下标用——*Ts 项经 __unpack_type_params__ 包成
+  // Unpack[Ts]（H-6；__type_params__ / f.__type_params__ 保持裸 Ts）
+  int gen_tp_tuple(FnState& w, Node* e, bool wrap_unpack = false) {
     int f = w.reg();
-    w.emit(mk_iABx(OP_GETGLOBAL, f, w.kstr(w.intern_c("__type_params__"))));
+    w.emit(mk_iABx(OP_GETGLOBAL, f,
+                   w.kstr(w.intern_c(wrap_unpack ? "__unpack_type_params__" : "__type_params__"))));
     for (Node* tp : e->tparams) {
       int r = w.reg();
       w.emit(mk_iABC(OP_MOVE, r, w.find_local(tp->str)->reg, 0));
@@ -1931,7 +1934,9 @@ struct Codegen {
       fs->nregs = gbreg + 1;
       fs->emit(mk_iABx(OP_GETGLOBAL, gbreg, fs->kstr(fs->intern_c("__generic_base__"))));
       fs->emit(mk_iABC(OP_CALL, gbreg, 1, 0));             // gbreg = typing.Generic
-      int tp = gen_tp_tuple(*fs, e);                       // tp = (T, …)（寄存器在 gbreg 之上）
+      bool any_star = false;                               // *Ts 项：Generic[Unpack[Ts]]（H-6）
+      for (Node* tp : e->tparams) any_star = any_star || tp->star;
+      int tp = gen_tp_tuple(*fs, e, any_star);             // tp = (T, …)（寄存器在 gbreg 之上）
       fs->emit(mk_iABC(OP_GETTABLE, gbreg, gbreg, tp));    // gbreg = Generic[T…]
     }
     fs->emit(mk_iABC(OP_NEWTUPLE, dst + 1, (int)nbases, 0));

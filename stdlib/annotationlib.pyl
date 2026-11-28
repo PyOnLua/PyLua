@@ -190,14 +190,16 @@ def call_evaluate_function(evaluate, format, *, owner=None):
 
 def type_repr(value):
     """值 → 源码串格式用的文本：类 / 函数给"模块.限定名"（builtins 或无模块时不带前缀），... 给 "..."，
-    其余给 repr()。"""
+    其余给 repr()。函数类限定同 3.15（type/FunctionType/BuiltinFunctionType）——宽 callable 分支
+    会把 Unpack[Ts] 这类可调用别名按 __name__ 印成 "typing.Unpack" 丢参数（H-6 实测定界）。"""
     if isinstance(value, type):
         module = getattr(value, '__module__', None)
         qual = getattr(value, '__qualname__', None) or getattr(value, '__name__', None)
         if module is None or module == 'builtins':
             return qual
         return '%s.%s' % (module, qual)
-    if callable(value) and hasattr(value, '__name__'):
+    import types as _types
+    if isinstance(value, (_types.FunctionType, _types.BuiltinFunctionType)):
         module = getattr(value, '__module__', None)
         qual = getattr(value, '__qualname__', None) or value.__name__
         if module is None or module == 'builtins':
