@@ -15,6 +15,105 @@ def _split_parts(s):
         parts.append(cur)
     return parts
 
+
+def _glob_seg_rx(seg):
+    """单段通配（* ? [..]）→ 正则体：* 不跨 /；[..] 内首 ! 转 ^；无配对 ] 的 [ 按字面。"""
+    import re as _re
+    out = []
+    i = 0
+    while i < len(seg):
+        c = seg[i]
+        if c == '*':
+            if i + 1 < len(seg) and seg[i + 1] == '*':
+                out.append('.*')
+                i += 2
+            else:
+                out.append('[^/]*')
+                i += 1
+        elif c == '?':
+            out.append('[^/]')
+            i += 1
+        elif c == '[':
+            j = seg.find(']', i + 1)
+            if j < 0:
+                out.append(_re.escape(c))
+                i += 1
+            else:
+                body = seg[i + 1:j]
+                if body.startswith('!'):
+                    body = '^' + body[1:]
+                out.append('[' + body + ']')
+                i = j + 1
+        else:
+            out.append(_re.escape(c))
+            i += 1
+    return ''.join(out)
+
+
+def _glob_full_rx(segs):
+    """段表 → 整体正则体。'**' 段 = 零或多层目录（(?:[^/]+/)*，CPython glob 语义——
+    **/*.txt 含根层）；C7：** 作尾段时改编译 (?:[^/]+/)*[^/]*——原尾 / 使任何候选
+    （无尾 /）不匹配，p.glob('**') 恒空。"""
+    parts = []
+    for si, s in enumerate(segs):
+        if s == '**':
+            if si == len(segs) - 1:
+                parts.append('(?:[^/]+/)*[^/]*')
+            else:
+                parts.append('(?:[^/]+/)*')   # 自含尾 /
+        else:
+            parts.append(_glob_seg_rx(s))
+    full = ''
+    for i, prt in enumerate(parts):
+        if i > 0 and parts[i - 1] != '(?:[^/]+/)*':
+            full += '/'                    # 普通段间补分隔（** 段自带尾 /）
+        full += prt
+    return full
+
+
+def _glob_walk(base, rx):
+    """** 形态：os.walk 全树枚举（dirs.sort 保稳定序），相对路径按整体正则筛。"""
+    for root, dirs, files in os.walk(base):
+        dirs.sort()
+        names = sorted(dirs + files)
+        for nm in names:
+            if root == base:
+                cand = nm
+            else:
+                cand = root[len(base):].replace(os.sep, '/').lstrip('/') + '/' + nm
+            if rx.match(cand):
+                yield Path(base + '/' + cand)
+
+
+def _glob_levels(base, segs):
+    """非 ** 形态：逐层 listdir（排序）+ 段正则筛——中间层只留目录、末层收集全匹配。"""
+    import re as _re
+    cur = ['']
+    for k, sg in enumerate(segs):
+        rxs = _re.compile('^' + _glob_seg_rx(sg) + '$')
+        nxt = []
+        for d in cur:
+            try:
+                entries = sorted(os.listdir(base + '/' + d if d else base))
+            except OSError:
+                continue
+            for e in entries:
+                p = (d + '/' + e) if d else e
+                if not rxs.match(e):
+                    continue
+                if k == len(segs) - 1:
+                    nxt.append(p)
+                else:
+                    try:
+                        if os.path.isdir(base + '/' + p):
+                            nxt.append(p)
+                    except OSError:
+                        pass
+        cur = nxt
+    for p in cur:
+        yield Path((base + '/' + p) if base else p)
+
+
 class Path:
     def __init__(self, *args):
         raw = []
@@ -64,92 +163,13 @@ class Path:
 
     def glob(self, pattern):  # v0.12 #10：* ? [..] 不跨 /；** 段=递归含零层
         import re as _re
-        def seg_rx(seg):
-            out = []
-            i = 0
-            while i < len(seg):
-                c = seg[i]
-                if c == '*':
-                    if i + 1 < len(seg) and seg[i + 1] == '*':
-                        out.append('.*')
-                        i += 2
-                    else:
-                        out.append('[^/]*')
-                        i += 1
-                elif c == '?':
-                    out.append('[^/]')
-                    i += 1
-                elif c == '[':
-                    j = seg.find(']', i + 1)
-                    if j < 0:
-                        out.append(_re.escape(c))
-                        i += 1
-                    else:
-                        body = seg[i + 1:j]
-                        if body.startswith('!'):
-                            body = '^' + body[1:]
-                        out.append('[' + body + ']')
-                        i = j + 1
-                else:
-                    out.append(_re.escape(c))
-                    i += 1
-            return ''.join(out)
         base = str(self)
         segs = pattern.split('/')
-        # '**' 段 = 零或多层目录（(?:[^/]+/)*，CPython glob 语义——**/*.txt 含根层）；
-        # C7：** 作尾段时改编译 (?:[^/]+/)*[^/]*——原尾 / 使任何候选（无尾 /）不匹配，
-        # p.glob('**') 恒空
-        parts = []
-        for si, s in enumerate(segs):
-            if s == '**':
-                if si == len(segs) - 1:
-                    parts.append('(?:[^/]+/)*[^/]*')
-                else:
-                    parts.append('(?:[^/]+/)*')   # 自含尾 /
-            else:
-                parts.append(seg_rx(s))
-        full = ''
-        for i, prt in enumerate(parts):
-            if i > 0 and parts[i - 1] != '(?:[^/]+/)*':
-                full += '/'                    # 普通段间补分隔（** 段自带尾 /）
-            full += prt
-        rx = _re.compile('^' + full + '$')
         if '**' in pattern:
-            for root, dirs, files in os.walk(base):
-                dirs.sort()
-                names = sorted(dirs + files)
-                for nm in names:
-                    if root == base:
-                        cand = nm
-                    else:
-                        cand = root[len(base):].replace(os.sep, '/').lstrip('/') + '/' + nm
-                    if rx.match(cand):
-                        yield Path(base + '/' + cand)
+            rx = _re.compile('^' + _glob_full_rx(segs) + '$')
+            yield from _glob_walk(base, rx)
         else:
-            cur = ['']
-            for k, sg in enumerate(segs):
-                rxs = _re.compile('^' + seg_rx(sg) + '$')
-                nxt = []
-                for d in cur:
-                    try:
-                        entries = sorted(os.listdir(base + '/' + d if d else base))
-                    except OSError:
-                        continue
-                    for e in entries:
-                        p = (d + '/' + e) if d else e
-                        if not rxs.match(e):
-                            continue
-                        if k == len(segs) - 1:
-                            nxt.append(p)
-                        else:
-                            try:
-                                if os.path.isdir(base + '/' + p):
-                                    nxt.append(p)
-                            except OSError:
-                                pass
-                cur = nxt
-            for p in cur:
-                yield Path((base + '/' + p) if base else p)
+            yield from _glob_levels(base, segs)
 
     def __truediv__(self, other):
         if isinstance(other, str) and (other.startswith('/') or other.startswith('\\')):
