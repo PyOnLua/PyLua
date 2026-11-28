@@ -538,6 +538,82 @@ static pyl_value f_setfield(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   }
 }
 
+// setfields_many(addr, kind, stride, values) → None —— 标量数组批量写（B1，互操作
+// 规范审计轮 2026-11-28：脚本层 _conv_in 预转换后一次跨界；数组初始化原先每元素
+// 一次 setfield 跨界，上限 1<<20 元素 = 百万次）。仅收数值/标量 kind；指针/字符串
+// kind（K_PTR/K_CP/K_WCP）由脚本层逐元素回退
+static pyl_value f_setfields_many(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                                  int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  if (nargs != 4) api->raise(vm, "setfields_many expects (addr, kind, stride, values)");
+  int64_t addr = ct_arg_int(api, vm, 0, "setfields_many");
+  int64_t kind = ct_arg_int(api, vm, 1, "setfields_many");
+  int64_t stride = ct_arg_int(api, vm, 2, "setfields_many");
+  if (stride <= 0) api->raise(vm, "setfields_many: bad stride");
+  pyl_value vals = api->arg(vm, 3);
+  int err = 0;
+  int64_t n = api->len(vm, vals, &err);
+  if (err || n < 0) api->raise(vm, "setfields_many: values must be a sequence");
+  if (n > (1 << 20)) api->raise(vm, "setfields_many: too many values");
+  unsigned char* base = (unsigned char*)(uintptr_t)addr;
+  for (int64_t i = 0; i < n; i++) {
+    pyl_value v = api->getitem(vm, vals, api->new_int(vm, i), &err);
+    if (err) api->raise(vm, "setfields_many: values read failed at %lld", (long long)i);
+    unsigned char* p = base + i * stride;
+    if (kind == K_F32) {
+      int ok = 0;
+      double d = api->as_float(vm, v, &ok);
+      if (!ok) ct_raise_arg(api, vm, "setfields_many: expected number");
+      *(float*)p = (float)d;
+    } else if (kind == K_F64) {
+      int ok = 0;
+      double d = api->as_float(vm, v, &ok);
+      if (!ok) ct_raise_arg(api, vm, "setfields_many: expected number");
+      *(double*)p = d;
+    } else {
+      ct_store_int(api, vm, v, (int)kind, p, "setfields_many");
+    }
+  }
+  return PYL_NONE;
+}
+
+// getfields_many(addr, kind, stride, n) → list —— 标量数组批量读（B1；__iter__ 原先
+// 每元素一次 getfield 跨界）。kind 限定同 setfields_many 的数值/标量域
+static pyl_value f_getfields_many(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                                  int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  if (nargs != 4) api->raise(vm, "getfields_many expects (addr, kind, stride, n)");
+  int64_t addr = ct_arg_int(api, vm, 0, "getfields_many");
+  int64_t kind = ct_arg_int(api, vm, 1, "getfields_many");
+  int64_t stride = ct_arg_int(api, vm, 2, "getfields_many");
+  int64_t n = ct_arg_int(api, vm, 3, "getfields_many");
+  if (stride <= 0) api->raise(vm, "getfields_many: bad stride");
+  if (n < 0 || n > (1 << 20)) api->raise(vm, "getfields_many: bad n");
+  unsigned char* base = (unsigned char*)(uintptr_t)addr;
+  pyl_value out = api->new_list(vm);
+  for (int64_t i = 0; i < n; i++) {
+    unsigned char* p = base + i * stride;
+    switch (kind) {
+      case K_I8: api->list_push(vm, out, api->new_int(vm, *(int8_t*)p)); break;
+      case K_U8: api->list_push(vm, out, api->new_int(vm, *(uint8_t*)p)); break;
+      case K_I16: api->list_push(vm, out, api->new_int(vm, *(int16_t*)p)); break;
+      case K_U16: api->list_push(vm, out, api->new_int(vm, *(uint16_t*)p)); break;
+      case K_I32: api->list_push(vm, out, api->new_int(vm, *(int32_t*)p)); break;
+      case K_U32: api->list_push(vm, out, api->new_int(vm, (int64_t)*(uint32_t*)p)); break;
+      case K_I64: api->list_push(vm, out, api->new_int(vm, *(int64_t*)p)); break;
+      case K_U64: api->list_push(vm, out, api->new_int_u64(vm, *(uint64_t*)p)); break;
+      case K_F32: api->list_push(vm, out, api->new_float((double)*(float*)p)); break;
+      case K_F64: api->list_push(vm, out, api->new_float(*(double*)p)); break;
+      case K_WCHAR:
+        api->list_push(vm, out, api->new_int(vm, (int64_t)(sizeof(wchar_t) == 2
+                                                              ? *(uint16_t*)p : *(uint32_t*)p)));
+        break;
+      default: api->raise(vm, "getfields_many: bad kind %lld", (long long)kind);
+    }
+  }
+  return out;
+}
+
 // read_bytes(addr, offset, n) → bytes；write_bytes(addr, offset, bytes) → None
 static pyl_value f_read_bytes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                               int nargs, pyl_kw* kw, void* user) {
@@ -1293,6 +1369,8 @@ pyl_value pyl_module__ctypes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   api->module_set(vm, m, "make_struct", api->new_function(vm, f_make_struct, NULL));
   api->module_set(vm, m, "getfield", api->new_function(vm, f_getfield, NULL));
   api->module_set(vm, m, "setfield", api->new_function(vm, f_setfield, NULL));
+  api->module_set(vm, m, "setfields_many", api->new_function(vm, f_setfields_many, NULL));   // B1
+  api->module_set(vm, m, "getfields_many", api->new_function(vm, f_getfields_many, NULL));   // B1
   api->module_set(vm, m, "read_bytes", api->new_function(vm, f_read_bytes, NULL));
   api->module_set(vm, m, "write_bytes", api->new_function(vm, f_write_bytes, NULL));
   api->module_set(vm, m, "memset_addr", api->new_function(vm, f_memset_addr, NULL));

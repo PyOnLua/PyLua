@@ -509,6 +509,13 @@ class _ArrayTypeMarker(object):
     pass
 
 
+# B1（2026-11-28 互操作规范审计轮）：标量元素 kind 集——批量通道（setfields_many/
+# getfields_many 单次跨界）适用域；指针/字符串 kind（K_PTR/K_CP/K_WCP）与结构体元素
+# 数组逐元素回退
+_BULK_KINDS = frozenset((_K_I8, _K_U8, _K_I16, _K_U16, _K_I32, _K_U32,
+                         _K_I64, _K_U64, _K_F32, _K_F64, _K_WCHAR))
+
+
 class _Array(_CData, _ArrayTypeMarker):
     _length_ = 0
     _elem_cls_ = None
@@ -518,21 +525,35 @@ class _Array(_CData, _ArrayTypeMarker):
         if _addr is not None:
             self._init_view(_addr, _box)
             return
-        lay = getattr(type(self), "_layout_")
+        cls = type(self)
+        lay = getattr(cls, "_layout_")
         self._init_alloc(lay["size"])
-        if vals:
-            if len(vals) > 1:
-                for i, v in enumerate(vals):
-                    self[i] = v
-            else:
-                value = vals[0]
-                if isinstance(value, (bytes, bytearray)):
-                    _ctypes.write_bytes(a, 0, bytes(value))
-                elif isinstance(value, (int, float)):
-                    self[0] = value
-                else:
-                    for i, v in enumerate(value):
-                        self[i] = v
+        if not vals:
+            return
+        if len(vals) > 1:
+            items = vals
+        else:
+            value = vals[0]
+            if isinstance(value, (bytes, bytearray)):
+                # 存量 bug 修复（B1 顺修）：原为未定义名 a → NameError
+                _ctypes.write_bytes(self._addr, 0, bytes(value))
+                return
+            if isinstance(value, (int, float)):
+                self[0] = value
+                return
+            items = value
+        ec = cls._elem_cls_
+        if getattr(ec, "_layout_", None) is None and ec._kind_ in _BULK_KINDS:
+            # 标量元素：_conv_in 预转换 + 一次跨界批量写（原先每元素一次 setfield）
+            n = cls._length_
+            if len(items) > n:
+                raise IndexError("array index out of range")
+            stride = lay["size"] // n
+            _ctypes.setfields_many(self._addr, ec._kind_, stride,
+                                   [ec._conv_in(v) for v in items])
+        else:
+            for i, v in enumerate(items):
+                self[i] = v
 
     def __len__(self):
         return type(self)._length_
@@ -568,8 +589,18 @@ class _Array(_CData, _ArrayTypeMarker):
         _ctypes.setfield(a, 0, ec._kind_, ec._conv_in(v))
 
     def __iter__(self):
-        for i in range(type(self)._length_):
-            yield self[i]
+        cls = type(self)
+        n = cls._length_
+        ec = cls._elem_cls_
+        if getattr(ec, "_layout_", None) is None and ec._kind_ in _BULK_KINDS:
+            # 标量元素：一次跨界批量读 + 脚本侧 _conv_out（原先每元素一次 getfield）
+            lay = getattr(cls, "_layout_")
+            stride = lay["size"] // n
+            for v in _ctypes.getfields_many(self._addr, ec._kind_, stride, n):
+                yield ec._conv_out(v)
+        else:
+            for i in range(n):
+                yield self[i]
 
 
 def _mk_array(elem, n):
