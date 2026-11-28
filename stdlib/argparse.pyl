@@ -156,17 +156,7 @@ class ArgumentParser:
             self._defaults[k] = kw[k]
 
     def _store(self, ns, a, value):
-        if a.type is not None:
-            try:
-                value = a.type(value)
-            except (ValueError, TypeError):
-                who = a.names[0] if a.is_option else a.dest
-                self.error("argument %s: invalid value: '%s'" % (who, value))
-        if a.choices is not None and value not in a.choices:
-            who = a.names[0] if a.is_option else a.dest
-            valid = ', '.join([repr(c) for c in a.choices])
-            self.error("argument %s: invalid choice: '%s' (choose from %s)"
-                       % (who, value, valid))
+        value = self._store_single(ns, a, value)  # type 转换 + choices 校验与单值路径同构
         if a.action == 'append':
             cur = getattr(ns, a.dest, None)
             if not isinstance(cur, list):
@@ -246,6 +236,44 @@ class ArgumentParser:
                        % (who, value, valid))
         return value
 
+    def _maybe_help(self, a):
+        if a.action == 'help':
+            print(self.format_help())
+            sys.exit(0)
+
+    def _handle_option(self, ns, a, argv, i, inline=None):
+        """选项 token 公共路径：help 动作 → 取值/nargs 消费 → 无值动作。
+        返回推进后的下标 i。inline 为 '--name=value' 的内联值（短选项恒 None）；
+        nargs 下仅 '?' 收内联值，其余拒显式 '='（CPython 同）。"""
+        n = len(argv)
+        self._maybe_help(a)
+        if a.takes_value():
+            if a.nargs is not None:
+                if inline is not None:
+                    if a.nargs != '?':
+                        self.error("argument %s: ignored explicit argument '%s'"
+                                   % (a.names[0], inline))
+                    self._store_nargs(ns, a, [inline])
+                    return i + 1
+                vals, i = self._take_nargs(argv, i + 1, a)
+                self._store_nargs(ns, a, vals)
+                return i
+            if inline is not None:
+                value = inline
+                i += 1
+            elif i + 1 < n:
+                value = argv[i + 1]
+                i += 2
+            else:
+                self.error('argument %s: expected one argument' % a.names[0])
+            self._store(ns, a, value)
+            return i
+        if inline is not None:
+            self.error("argument %s: ignored explicit argument '%s'"
+                       % (a.names[0], inline))
+        self._fire(ns, a)
+        return i + 1
+
     def _fire(self, ns, a):
         if a.action == 'store_true':
             ns._set(a.dest, True)
@@ -295,37 +323,8 @@ class ArgumentParser:
                 key = '--' + name
                 if key not in self._opts_by_name:
                     self.error('unrecognized arguments: %s' % tok)
-                a = self._opts_by_name[key]
-                if a.action == 'help':
-                    print(self.format_help())
-                    sys.exit(0)
-                if a.takes_value():
-                    if a.nargs is not None and eq == '=' and a.nargs != '?':
-                        self.error("argument %s: ignored explicit argument '%s'"
-                                   % (a.names[0], inline))
-                    if a.nargs is not None:
-                        if eq == '=':
-                            vals = [inline]
-                            i += 1
-                        else:
-                            vals, i = self._take_nargs(argv, i + 1, a)
-                        self._store_nargs(ns, a, vals)
-                        continue
-                    if eq == '=':
-                        value = inline
-                        i += 1
-                    elif i + 1 < n:
-                        value = argv[i + 1]
-                        i += 2
-                    else:
-                        self.error('argument %s: expected one argument' % a.names[0])
-                    self._store(ns, a, value)
-                else:
-                    if eq == '=':
-                        self.error("argument %s: ignored explicit argument '%s'"
-                                   % (a.names[0], inline))
-                    self._fire(ns, a)
-                    i += 1
+                i = self._handle_option(ns, self._opts_by_name[key], argv, i,
+                                        inline if eq == '=' else None)
                 continue
             if not only_pos and tok.startswith('-') and len(tok) > 1 \
                     and not _is_negative_number(tok):
@@ -341,31 +340,12 @@ class ArgumentParser:
                     if clustered:
                         for ch in tok[1:]:
                             a = self._opts_by_name['-' + ch]
-                            if a.action == 'help':
-                                print(self.format_help())
-                                sys.exit(0)
+                            self._maybe_help(a)
                             self._fire(ns, a)
                         i += 1
                         continue
                     self.error('unrecognized arguments: %s' % tok)
-                a = self._opts_by_name[tok]
-                if a.action == 'help':
-                    print(self.format_help())
-                    sys.exit(0)
-                if a.takes_value():
-                    if a.nargs is not None:
-                        vals, i = self._take_nargs(argv, i + 1, a)
-                        self._store_nargs(ns, a, vals)
-                        continue
-                    if i + 1 < n:
-                        value = argv[i + 1]
-                        i += 2
-                    else:
-                        self.error('argument %s: expected one argument' % a.names[0])
-                    self._store(ns, a, value)
-                else:
-                    self._fire(ns, a)
-                    i += 1
+                i = self._handle_option(ns, self._opts_by_name[tok], argv, i)
                 continue
             # 位置参数（含子命令委派——位置槽耗尽后首个剩余 token）
             if pi < len(self._positionals):
