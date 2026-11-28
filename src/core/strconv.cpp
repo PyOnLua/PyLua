@@ -41,6 +41,9 @@ Str* dbl_repr(VM& vm, double d) {
   if (d == -(1.0 / 0.0)) return pyl_str_new(vm, "-inf", 4, false);
   char buf[64];
   // 先界检后转换：对超大 double 直接 (int64_t) 转换是 UB
+  // P3（2026-11-28 全量审查）：-0.0 走此分支会丢符号（(int64_t)(-0.0)=0）——repr(-0.0)
+  // 得 '0.0'（CPython '-0.0'），'{:+}'.format(-0.0) 连带得 '+0.0'
+  if (d == 0.0 && std::signbit(d)) return pyl_str_new(vm, "-0.0", 4, false);
   if (fabs(d) < 1e16 && d == (double)(int64_t)d)
     return fmt_buf(vm, buf, sizeof(buf), "%lld.0", (long long)(int64_t)d);
   for (int prec = 1; prec <= 17; prec++) {
@@ -137,20 +140,28 @@ Str* format_value(VM& vm, Value v, Str* spec) {
   // 轮 Part A：此前 fill 只取首字节——spec 里的非 ASCII 填充符落进 type 位报非法说明符）
   const char* fillp = " ";
   uint32_t filln = 1;
-  char align = 0;
+  char align = 0, sign = 0, group = 0;
+  bool alt = false, zero = false, zflag = false;
   int width = 0, prec = -1;
   char type = 0;
   const char* sp = spec->data;
   uint32_t n = spec->len, i = 0;
-  if (n >= 1 && (sp[0] == '<' || sp[0] == '>' || sp[0] == '^')) {
+  if (n >= 1 && (sp[0] == '<' || sp[0] == '>' || sp[0] == '^' || sp[0] == '=')) {
     align = sp[0]; i = 1;
   } else if (n >= 2) {
     uint32_t fadv;
     pyl_utf8_get((const uint8_t*)sp, n, &fadv);  // 首码点字节数（容错：非法→1）
-    if (fadv < n && (sp[fadv] == '<' || sp[fadv] == '>' || sp[fadv] == '^')) {
+    if (fadv < n && (sp[fadv] == '<' || sp[fadv] == '>' || sp[fadv] == '^' || sp[fadv] == '=')) {
       fillp = sp; filln = fadv; align = sp[fadv]; i = fadv + 1;
     }
   }
+  // P1（2026-11-28 全量审查）：说明符全谱 [[fill]align][sign][z][#][0][width][,|_][.prec][type]
+  //（此前缺 sign/z/#/0/=/,/_——'{:05d}'.format(42) 产出 '   42'、'{:+d}' 直接报错）。
+  // 语义与报错文案按本机 CPython 3.12 探针逐条对齐（build/_probe_fmt.py）
+  if (i < n && (sp[i] == '+' || sp[i] == '-' || sp[i] == ' ')) { sign = sp[i]; i++; }
+  if (i < n && sp[i] == 'z') { zflag = true; i++; }  // 3.12+：-0.0 归一为 0.0（仅 float 值）
+  if (i < n && sp[i] == '#') { alt = true; i++; }
+  if (i < n && sp[i] == '0') { zero = true; i++; }   // 0 填充；单独 '0' = 宽 0 的 0 填充（no-op）
   int64_t w = 0;
   while (i < n && sp[i] >= '0' && sp[i] <= '9') {
     if (w <= 4096) w = w * 10 + (sp[i] - '0');
@@ -158,6 +169,10 @@ Str* format_value(VM& vm, Value v, Str* spec) {
   }
   if (w > 4096) pyl_error(vm, EXC_VALUE, "Format width too large");
   width = (int)w;
+  while (i < n && (sp[i] == ',' || sp[i] == '_')) {
+    if (group && group != sp[i]) pyl_error(vm, EXC_VALUE, "Cannot specify both ',' and '_'.");
+    group = sp[i]; i++;
+  }
   if (i < n && sp[i] == '.') {
     i++;
     int64_t pr = 0;
@@ -168,7 +183,10 @@ Str* format_value(VM& vm, Value v, Str* spec) {
     if (pr > 512) pyl_error(vm, EXC_VALUE, "Format precision too large");
     prec = (int)pr;
   }
-  if (i < n) type = sp[i];
+  if (i < n) type = sp[i++];
+  if (i != n)  // P3 连带：type 后多余字符原被静默吞（'5dx' 只看 'd'）
+    pyl_error(vm, EXC_VALUE, "Invalid format specifier '%.*s' for object of type '%s'",
+              (int)spec->len, spec->data, pyl_type_name(vm, v));
 
   Str* body = nullptr;
   int64_t iv = 0;
@@ -177,6 +195,29 @@ Str* format_value(VM& vm, Value v, Str* spec) {
   // "Unknown format code 'd' for object of type 'int'"（"{:20d}".format(2**63)）
   bool is_big = !is_int && v_is_bigint(v);
   BigInt* bi = is_big ? (BigInt*)v_ptr(v) : nullptr;
+  bool numeric = is_int || is_big || v_is_double(v);
+  if (!numeric) {
+    // 字符串族组合校验（CPython formatters_unicode 同文案；'#' 对 str 合法但无效果）
+    if (sign) pyl_error(vm, EXC_VALUE, "Sign not allowed in string format specifier");
+    if (zflag) pyl_error(vm, EXC_VALUE, "Negative zero coercion (z) not allowed in string format specifier");
+    if (group == ',') pyl_error(vm, EXC_VALUE, "Cannot specify ',' with 's'.");
+    if (group == '_') pyl_error(vm, EXC_VALUE, "Cannot specify '_' with 's'.");
+    if (align == '=' && !zero)
+      pyl_error(vm, EXC_VALUE, "'=' alignment not allowed in string format specifier");
+    // 0 旗标对 str：填充 '0' + 左对齐（CPython '05s'→'a0000'；'=' 若因 0 旗标产生则降级 '<'）
+    if (zero) { fillp = "0"; filln = 1; if (align == '=' || !align) align = '<'; }
+    // 's' 只收文本值（str/u32str）——list/实例等照 CPython 报 Unknown format code
+    if (type == 's' && !(v_is_ptr(v) &&
+                         (v_ptr(v)->tt == T_STR || v_ptr(v)->tt == T_U32STR)))
+      pyl_error(vm, EXC_VALUE, "Unknown format code 's' for object of type '%s'", pyl_type_name(vm, v));
+  } else {
+    if (type == 's')  // 数值 + 显式 's'：CPython 报错（此前静默按 str() 出）
+      pyl_error(vm, EXC_VALUE, "Unknown format code 's' for object of type '%s'", pyl_type_name(vm, v));
+    if (zflag && !v_is_double(v))
+      pyl_error(vm, EXC_VALUE, "Negative zero coercion (z) not allowed in integer format specifier");
+    // 0 旗标对数值：填充 '0' + '=' 对齐（显式对齐已给时仅换填充符——'<05d'→'30000'）
+    if (zero) { fillp = "0"; filln = 1; if (!align) align = '='; }
+  }
   switch (type) {
     case 0:
     case 's': {
@@ -237,27 +278,99 @@ Str* format_value(VM& vm, Value v, Str* spec) {
       body = pyl_str_new(vm, b, m, false);
       break;
     }
-    case 'f': case 'F': case 'g': case 'e': {
-      if (!v_is_double(v) && !is_int)
+    case 'f': case 'F': case 'g': case 'G': case 'e': case 'E': {
+      if (!v_is_double(v) && !is_int && !is_big)
         pyl_error(vm, EXC_VALUE, "Unknown format code '%c' for object of type '%s'", type, pyl_type_name(vm, v));
       double d = v_as_double(vm, v);
+      if (zflag && d == 0.0) d = 0.0;  // z 旗标：-0.0 归一（赋 +0.0 清符号位）
       if (prec < 0) prec = 6;
       char b[640];
-      const char* f = (type == 'f' || type == 'F') ? "%.*f" : (type == 'e' ? "%.*e" : "%.*g");
-      body = fmt_buf(vm, b, sizeof(b), f, prec, d);
+      // '#' 备选形式走 printf 旗标（%#.0f→"3."、%#g→保尾零；'#e' 仅补 '.'）。E/G 直接
+      // 复用字母；F 沿用小写 f——数位相同，仅 inf/nan 大小写之别（msvcrt 无 %F）
+      char fb[8]; uint32_t fq = 0;
+      fb[fq++] = '%';
+      if (alt) fb[fq++] = '#';
+      fb[fq++] = '.'; fb[fq++] = '*';
+      fb[fq++] = type == 'F' ? 'f' : type;
+      fb[fq] = 0;
+      body = fmt_buf(vm, b, sizeof(b), fb, prec, d);
       break;
     }
     case '%': {
       double d;
       if (!v_as_double_chk(vm, v, &d))  // 同上：非数值不得静默当 0.0；报错口径同上方 'f'/'g'/'e' 分支
         pyl_error(vm, EXC_VALUE, "Unknown format code '%%' for object of type '%s'", pyl_type_name(vm, v));
+      if (zflag && d == 0.0) d = 0.0;  // 同 f 族
       if (prec < 0) prec = 6;
       char b[640];
-      body = fmt_buf(vm, b, sizeof(b), "%.*f%%", prec, d * 100.0);
+      char fb[10]; uint32_t fq = 0;
+      fb[fq++] = '%';
+      if (alt) fb[fq++] = '#';
+      fb[fq++] = '.'; fb[fq++] = '*'; fb[fq++] = 'f'; fb[fq++] = '%'; fb[fq++] = '%';
+      fb[fq] = 0;
+      body = fmt_buf(vm, b, sizeof(b), fb, prec, d * 100.0);
       break;
     }
     default:
-      pyl_error(vm, EXC_VALUE, "Invalid format specifier '%c'", type);
+      pyl_error(vm, EXC_VALUE, "Unknown format code '%c' for object of type '%s'", type, pyl_type_name(vm, v));
+  }
+
+  // ---- 数值后处理（P1 全量审查）：sign 前缀 / '#' 前缀 / 分组 / '=' 零垫 ----
+  // body 形如 [-]数字[.小数][e±exp][%]（x/X/o/b 分支的 '-' 亦在首位）。拆成
+  // 前缀 P（sign+alt）/ 数字段 D / 尾段 R 分立拼装：'=' 对齐的插垫点与 '#' 前缀都
+  // 要求落在符号之后、数字之前
+  uint32_t split = 0;  // '=' 对齐插垫点 = P 的字节数（str 恒 0）
+  if (numeric && (sign || group || alt || zflag || align == '=')) {
+    // z 旗标 × 默认型（无 type 字母）：body 来自 str() 未经 f 族分支的归一——
+    // '-0.0' 形态（至少一位数字且无非零数字）去负号
+    if (zflag && v_is_double(v) && body->len && body->data[0] == '-') {
+      bool nz = false, has_dig = false;
+      for (uint32_t q = 1; q < body->len; q++) {
+        char c = body->data[q];
+        if (c >= '0' && c <= '9') { has_dig = true; if (c != '0') { nz = true; break; } }
+      }
+      if (has_dig && !nz) body = pyl_str_new(vm, body->data + 1, body->len - 1, false);
+    }
+    bool base4 = type == 'x' || type == 'X' || type == 'o' || type == 'b';
+    if (group == ',' && base4)
+      pyl_error(vm, EXC_VALUE, "Cannot specify ',' with '%c'.", type);
+    uint32_t per = base4 ? 4 : 3;  // x/o/b 的 '_' 按 4 位一组（CPython 实测 '_x'→'12_3456'）
+    uint32_t s0 = body->len && body->data[0] == '-' ? 1 : 0;
+    uint32_t dend = s0;  // 数字段终点：首个非数字（'.' / 'e' / 'E' / 尾 '%'）
+    while (dend < body->len && body->data[dend] >= '0' && body->data[dend] <= '9') dend++;
+    std::string P, D(body->data + s0, dend - s0), R(body->data + dend, body->len - dend);
+    if (s0) P = "-";
+    else if (sign == '+') P = "+";
+    else if (sign == ' ') P = " ";
+    if (alt && base4) P += type == 'x' ? "0x" : type == 'X' ? "0X" : type == 'o' ? "0o" : "0b";
+    // '=' + '0' 填充的垫零在数字段前。带分组时取最小 d' ≥ |D| 使 d' + floor((d'-1)/per)
+    // + |P| + |R| ≥ width（垫完整体重分组，总宽可超 width）——CPython 实测怪癖：
+    // '08,d'%1234='0,001,234' 且 '09,d' 同串、'012,.1f'%1234.5='00,001,234.5'（12 探针点拟合）
+    if (align == '=' && filln == 1 && fillp[0] == '0' && width > 0) {
+      int64_t need = (int64_t)width - (int64_t)P.size() - (int64_t)R.size();
+      int64_t cur = (int64_t)D.size() + (group && D.size() ? (int64_t)((D.size() - 1) / per) : 0);
+      if (cur < need) {
+        if (!group) {
+          D.insert(0, (size_t)(need - (int64_t)D.size()), '0');
+        } else {
+          size_t dp = D.size();
+          while ((int64_t)(dp + (dp - 1) / per) < need) dp++;  // need ≤ 4096，增量循环可忽略
+          D.insert(0, dp - D.size(), '0');
+        }
+      }
+    }
+    if (group && D.size()) {
+      std::string G;
+      G.reserve(D.size() + D.size() / per);
+      for (size_t q = 0; q < D.size(); q++) {
+        if (q && (D.size() - q) % per == 0) G.push_back(group);
+        G.push_back(D[q]);
+      }
+      D.swap(G);
+    }
+    std::string all = P + D + R;
+    body = pyl_str_new(vm, all.data(), (uint32_t)all.size(), false);
+    split = (uint32_t)P.size();
   }
 
   // 宽度按码点（2026-11-24 u32str 轮 Part A：此前比字节数——'{:5}'.format('中文') 不补位；
@@ -270,11 +383,16 @@ Str* format_value(VM& vm, Value v, Str* spec) {
   sb.init();
   pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
   uint32_t pad = (uint32_t)width - cpn;
-  bool right = is_int || is_big || v_is_double(v);  // 整数（含 bigint）与浮点缺省右对齐
+  bool right = numeric;  // 整数（含 bigint）与浮点缺省右对齐
   auto putfill = [&](uint32_t cnt) {
     for (uint32_t q = 0; q < cnt; q++) sb.put(vm, fillp, filln);
   };
-  if (align == '>' || (align == 0 && right)) {
+  if (align == '=') {
+    // '=' 只可能数值（str 已在上方拒绝/降级）：垫在 sign+前缀 之后、数字之前
+    sb.put(vm, body->data, split);
+    putfill(pad);
+    sb.put(vm, body->data + split, body->len - split);
+  } else if (align == '>' || (align == 0 && right)) {
     putfill(pad);
     sb.put(vm, body->data, body->len);
   } else if (align == '^') {
