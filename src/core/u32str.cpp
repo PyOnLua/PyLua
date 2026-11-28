@@ -74,6 +74,7 @@ Str* pyl_u32str_to_str(VM& vm, U32Str* u) {
   Str* s = (Str*)gc_alloc(vm, T_STR, sizeof(Str) + bytes + 1);
   s->len = bytes;
   s->hash = u->hash;
+  s->h.marked |= GC_HASH_OK;  // B3：继承已算哈希（u32str 恒急算）
   uint32_t w = 0;
   for (uint32_t i = 0; i < u->len; i++)
     w += pyl_utf8_enc(s->data + w, u->data[i]);

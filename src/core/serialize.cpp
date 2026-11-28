@@ -315,7 +315,7 @@ struct SerDec {
     for (uint32_t k = 0; k < nbytes; k++)
       b->data[k] = (char)(hex_val((uint8_t)s[i + 2 * k]) * 16 + hex_val((uint8_t)s[i + 2 * k + 1]));
     i += nbytes * 2;
-    b->hash = str_hash(b->data, nbytes);
+    b->hash = 0;  // 惰性（批次5B-B3）
     return b;
   }
 

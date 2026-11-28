@@ -159,7 +159,7 @@ uint32_t pyl_str_cp_to_byte(Str* s, uint32_t cps) {
 // 运行期临时串（拼接/format 产物）：不驻留、不查池——直建（≤40B 强制驻留会撑爆驻留池）
 Str* pyl_str_raw(VM& vm, const char* p, uint32_t n) {
   Str* s = (Str*)gc_alloc(vm, T_STR, sizeof(Str) + n + 1);
-  s->hash = str_hash(p, n);
+  s->hash = 0;  // 惰性（批次5B-B3）：hash 就绪由 GC_HASH_OK 标记，首触经 str_hash_lazy
   s->len = n;
   memcpy(s->data, p, n);
   s->data[n] = 0;
