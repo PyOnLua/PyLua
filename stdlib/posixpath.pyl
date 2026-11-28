@@ -1,11 +1,13 @@
 # posixpath —— POSIX 路径操作（CPython posixpath.py 的移植；import os 后即 os.path）
 # 分层同 ntpath.pyl：join/basename/dirname/splitext/abspath 与文件系统谓词是原生 _os.path
-# 内核（高频小函数留原生），其余纯字符串逻辑与常量在本文件。
+# 内核（高频小函数留原生），其余纯字符串逻辑与常量在本文件；
+# commonprefix/_check_str/时间戳三件在 genericpath（CPython 同型分层，2026-11-28 抽取）。
 # 与 CPython 的差异：只收 str 路径（bytes 路径报 TypeError）；没有 islink/samefile/realpath；
 # 没有 expanduser/expandvars。
 import _os as os
 
 from _os.path import exists, isfile, isdir, getsize, join, basename, dirname, splitext, abspath
+from genericpath import _check_str, commonprefix, getmtime, getatime, getctime
 
 curdir = '.'
 pardir = '..'
@@ -14,12 +16,6 @@ sep = '/'
 pathsep = ':'
 defpath = '/bin:/usr/bin'
 devnull = '/dev/null'
-
-
-def _check_str(func, *args):
-    for a in args:
-        if not isinstance(a, str):
-            raise TypeError('%s() argument must be str, not %s' % (func, type(a).__name__))
 
 
 def normcase(s):
@@ -87,18 +83,6 @@ def normpath(path):
     return path or '.'
 
 
-def commonprefix(m):
-    "Given a list of pathnames, returns the longest common leading component."
-    if not m:
-        return ''
-    s1 = min(m)
-    s2 = max(m)
-    for i, c in enumerate(s1):
-        if c != s2[i]:
-            return s1[:i]
-    return s1
-
-
 def relpath(path, start=None):
     """Return a relative version of a path."""
     _check_str('relpath', path)
@@ -114,19 +98,3 @@ def relpath(path, start=None):
     if not rel_list:
         return curdir
     return join(*rel_list)
-
-
-# 时间戳三件（CPython genericpath：经 os.stat 取）
-def getmtime(filename):
-    "Return the last modification time of a file, reported by os.stat()."
-    return os.stat(filename).st_mtime
-
-
-def getatime(filename):
-    "Return the last access time of a file, reported by os.stat()."
-    return os.stat(filename).st_atime
-
-
-def getctime(filename):
-    "Return the metadata change time of a file, reported by os.stat()."
-    return os.stat(filename).st_ctime

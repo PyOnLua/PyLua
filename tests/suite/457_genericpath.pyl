@@ -1,0 +1,18 @@
+# 457: genericpath 公共层（.pyl 重构轮抽取）——commonprefix/时间戳三件 + os.path 再导出同一性
+import os
+import os.path
+import genericpath
+
+print(os.path.commonprefix is genericpath.commonprefix)
+print(genericpath.commonprefix(['/home/foo/bar', '/home/baz', '/home/xyz']))
+print(genericpath.commonprefix(['flap', 'flense', 'flame']))
+print(genericpath.commonprefix([]))
+print(genericpath.commonprefix(['x']))
+f = open('build/tmp/_gp_case.txt', 'w')
+f.write('data')
+f.close()
+print(genericpath.getmtime('build/tmp/_gp_case.txt') > 0)
+print(os.path.getatime('build/tmp/_gp_case.txt') > 0)
+print(os.path.getctime('build/tmp/_gp_case.txt') > 0)
+os.remove('build/tmp/_gp_case.txt')
+print(os.path.exists('build/tmp/_gp_case.txt'))
