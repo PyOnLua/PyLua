@@ -2805,6 +2805,7 @@ static bool type_slot_write(VM& vm, Value obj, Str* name, Value v) {
 // __bases__ / __module__ / __doc__ / __type_params__ 是类对象上的数据描述符，删除报 TypeError
 //（__module__ / __doc__ 在本解释器是类字典条目，照样拒绝——CPython 删不掉它们）
 void type_delattr_default(VM& vm, Value obj, Str* name) {
+  vm.type_dict_epoch++;  // B2：同 type_setattr_default
   Type* t = (Type*)v_ptr(obj);
   // IMMUTABLETYPE（类型标志轮）：静态内建类型不可删属性。CPython 文案恒用 "cannot set"
   //（删除路径也报 set——实测 quirk，逐字对齐）
@@ -2842,6 +2843,7 @@ void type_delattr_default(VM& vm, Value obj, Str* name) {
 // repr(C) 随之变化。__module__ 相反——它就是普通的类字典条目。
 // __mro__ / __dict__ 不可写、__base__ 只读、__bases__ / __class__ 赋值未实做：见 type_slot_write
 void type_setattr_default(VM& vm, Value obj, Str* name, Value v) {
+  vm.type_dict_epoch++;  // B2：类字典可能变更——全 Type 的 MRO 戳缓存失效（含槽位直写路径，过失效无害）
   Type* t = (Type*)v_ptr(obj);
   // IMMUTABLETYPE（类型标志轮）：静态内建类型不可写属性（__name__ 槽位写同样先拦——CPython
   // type.__setattr__ 的 immutable 检查先于一切槽位处理）

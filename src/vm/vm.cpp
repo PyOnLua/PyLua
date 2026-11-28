@@ -2339,13 +2339,22 @@ static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** ba
 // 挂上 property 之后读仍绕过 getter、写仍直进实例字典绕过 setter（CPython 立即生效）。这里把 MRO
 // 上每一级的类字典版本按序揉进一个戳：任何一级变了戳就变。类属性写入一律经 dict_set / dict_del
 //（版本递增）；类体在缓存存在之前就建完了。每级两三条指令，普通类 MRO 长度 2–3
-static inline uint32_t type_mro_stamp(Type* t) {
-  uint32_t h = 2166136261u;
-  for (uint32_t i = 0; i < t->nmro; i++) {
-    Type* c = t->mro[i];
-    h = (h ^ (c && c->dict ? c->dict->version : 0)) * 16777619u;
+// 批次5B-B2：戳缓存于 Type——原实现每条实例属性指令（GETFIELD/SETFIELD/SELF，含 IC 命中）
+// 都重算 O(MRO)。全局纪元 vm.type_dict_epoch 在类字典变更点递增（type_setattr_default /
+// type_delattr_default / create_class 尾；mappingproxy 只读、exec 拒非 T_DICT——脚本旁路
+// 闭合，勘察核实），不符才重算。CPython tp_version_tag 的保守全局纪元同型。写回 Type 的
+// 两个字段不是 GC 点，无重入窗
+static inline uint32_t type_mro_stamp(VM& vm, Type* t) {
+  if (t->mro_epoch != vm.type_dict_epoch) {
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0; i < t->nmro; i++) {
+      Type* c = t->mro[i];
+      h = (h ^ (c && c->dict ? c->dict->version : 0)) * 16777619u;
+    }
+    t->mro_stamp = h;
+    t->mro_epoch = vm.type_dict_epoch;
   }
-  return h;
+  return t->mro_stamp;
 }
 
 // 属性指令（GETFIELD / SETFIELD / TRYGETFIELD）的常量名：编译器保证下标处是字符串常量
@@ -2595,7 +2604,7 @@ enter_loop:;
           Type* t = in->type;
           fp_m = (uintptr_t)t;
           fp_v = (uintptr_t)in;
-          ver_type = type_mro_stamp(t);
+          ver_type = type_mro_stamp(vm, t);
           // v0.6：实例值 IC 失效依据 attrs->gen（形状代）——覆写不失效，读写交替不再抖动
           ver_attrs = in->attrs ? in->attrs->gen : 0;
         } else {
@@ -2698,7 +2707,7 @@ enter_loop:;
       if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE) {
         Instance* in = (Instance*)v_ptr(obj);
         Type* t = in->type;
-        uint32_t ver_type = type_mro_stamp(t);
+        uint32_t ver_type = type_mro_stamp(vm, t);
         ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
         uint32_t ver_gen = in->attrs ? in->attrs->gen : 0;
         if (ic->valid && ic->kind == 4 &&
@@ -2729,7 +2738,7 @@ enter_loop:;
             if (ei >= 0) {
               ic->key1 = (uintptr_t)in | ((uintptr_t)(uint32_t)ei << 48);
               ic->key2 = (uintptr_t)name;
-              ic->ver1 = type_mro_stamp(in->type);
+              ic->ver1 = type_mro_stamp(vm, in->type);
               ic->ver2 = in->attrs->gen;
               ic->val = VAL_NONE;
               ic->kind = 4;
@@ -2800,7 +2809,7 @@ enter_loop:;
         if (o->tt == T_INSTANCE) {
           Instance* in = (Instance*)o;
           fp_m = (uintptr_t)in->type;
-          ver_type = type_mro_stamp(in->type);
+          ver_type = type_mro_stamp(vm, in->type);
           ver_attrs = in->attrs ? in->attrs->gen : 0;
         } else {
           fp_m = (uintptr_t)o->tt << 8;  // 原生类型方法表/属性运行期不变

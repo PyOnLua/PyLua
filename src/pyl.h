@@ -275,6 +275,11 @@ struct Wrapper  { GCObject h; uint8_t kind; Value a, b; };  // property: a=fget 
 // payload_kind：实例携带的内建载荷种类（0xFF=无）。vm_flags：引擎私有位（不进 __flags__）。
 struct Type     { GCObject h; Str* name; Dict* dict; Type** mro; Type* meta; Type** bases; Str* qualname;
                   uint16_t nmro; uint8_t prim_kind; uint8_t payload_kind; uint32_t tp_flags; uint32_t vm_flags; uint32_t nbases;
+                  // MRO 戳缓存（2026-11-28 批次5B-B2）：type_dict_epoch 全局纪元在类字典任一
+                  // 变更点递增（type_setattr/delattr_default、create_class 尾），不符才重算
+                  // O(MRO) 戳——原实现每条实例属性指令（含 IC 命中）都重算。分配点须清零
+                  //（gc_alloc 不清零；mro_epoch 垃圾值碰巧等于当前纪元=用垃圾戳）
+                  uint32_t mro_stamp; uint32_t mro_epoch;
                   List* subclasses_wrefs; };  // M-4：直接子类的弱引用表（type.__subclasses__ 数据源；不保活）
 // CPython Py_TPFLAGS 位值（Include/object.h 3.15.2 逐条对抄；仅取有观察面/判定面的）
 enum PyTypeFlagsC : uint32_t {
@@ -711,6 +716,8 @@ struct VM {
   // gc_mark_roots 显式挂根（同上——strtab 撤根后驻留串可回收）。VM 由 calloc 构造：
   // 数组零初始化，空槽 null 跳过
   Str* reserved[RID_COUNT];
+  uint32_t type_dict_epoch;      // 类字典全局纪元（批次5B-B2）：变更点递增→Type 的 MRO 戳缓存失效。
+                                  // calloc 零起；回绕到缓存的 mro_epoch 时恰多一次重算，无正确性影响
   StrBuf tb;                     // traceback 收集缓冲
   StrBuf* active_sbs;            // P1-2：活动 StrBuf 登记链头（异常出口确定性清理）
   // 诊断回显缓存（unwind 首帧源码行；同文件反复报错免重复 IO——vm_destroy 释放）
