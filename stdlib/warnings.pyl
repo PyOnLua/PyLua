@@ -10,7 +10,9 @@ _filters = [('default', None)]  # (action, category)
 
 
 def _match(action, category):
-    for act, cat in reversed(_filters):
+    # 过滤表正序匹配（M-2 修正：simplefilter 插在表首=最高优先级——原 reversed 迭代令
+    # catch_warnings+simplefilter('ignore') 永远压不过表尾的 default，弃用警告刷屏）
+    for act, cat in _filters:
         if cat is not None and not issubclass(category, cat):
             continue
         return act
@@ -23,14 +25,26 @@ def warn(message, category=UserWarning, stacklevel=1):
         return
     if action == 'error':
         raise category(message)
+    # DeprecationWarning 默认只在 __main__ 显示（CPython 默认过滤表同款；M-2）：
+    # _deprecated 的 stacklevel=3 把归属框对准调用方——typing 内部弃用路径默认不显形
+    if action == 'default' and issubclass(category, DeprecationWarning):
+        try:
+            mod = sys._getframemodulename(stacklevel + 1)
+        except Exception:
+            mod = None
+        if mod != '__main__':
+            return
     print('%s: %s' % (category.__name__, message), file=sys.stderr)
 
 
-def _deprecated(name, *, remove=(3, 0), alternative=None):
-    warn('%s is deprecated and slated for removal in Python %d.%d%s' %
-         (name, remove[0], remove[1],
-          ('; use %s instead' % alternative if alternative else '')),
-         DeprecationWarning, stacklevel=3)
+def _deprecated(name, message='{name!r} is deprecated and slated for removal in Python {remove}', *,
+                remove=(3, 0), alternative=None):
+    # M-2：对齐 3.15 签名——message 是 {name!r}/{remove} 模板（typing 惰性导出传自定义全文）；
+    # alternative 是本实现的历史扩展（CPython 无），仅默认模板下附加 "; use … instead"
+    msg = message.format(name=name, remove='%d.%d' % (remove[0], remove[1]))
+    if alternative and '{name!r}' in message:
+        msg += '; use %s instead' % (alternative,)
+    warn(msg, DeprecationWarning, stacklevel=3)
 
 
 def simplefilter(action, category=Warning, lineno=0, append=False):

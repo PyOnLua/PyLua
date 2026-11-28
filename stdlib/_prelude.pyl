@@ -21,6 +21,14 @@ class BaseException:
         if name == '__suppress_context__':
             return False
         raise AttributeError(type(self).__name__ + " object has no attribute '" + name + "'")
+    def add_note(self, note):  # PEP 678（M-2）：追加备注到 __notes__；typing 的 add_note 调用点需要
+        if not isinstance(note, str):
+            raise TypeError("add_note() argument must be str, not %s" % type(note).__name__)
+        nl = getattr(self, '__notes__', None)
+        if nl is None:
+            self.__notes__ = [note]
+        else:
+            nl.append(note)
 class Exception(BaseException):
     pass
 class ArithmeticError(Exception):
