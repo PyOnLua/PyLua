@@ -104,6 +104,11 @@ print(serialize.loads(serialize.dumps(u32str(''))) == '', repr(serialize.dumps(u
 names = sorted(n for n in dir(u) if not n.startswith('_'))
 print(len(names), names)
 print(set(n for n in dir(T) if not n.startswith('_')) == set(names), set(dir(u)) - set(dir(T)), set(dir(T)) - set(dir(u)))
+# insert_boundaries（2026-11-28 引擎专有，str/u32str 同语义：≡CPython s.replace('', to, count)）
+for h, t, c in [('a你b', 'X', -1), ('a你b', 'X', 2), ('abc', '+', 0), ('', 'Q', -1),
+                ('你好', '', 5), ('ab', 'XY', 99), ('你', '你', 1)]:
+    print(str(u32str(h).insert_boundaries(t, c)) == h.insert_boundaries(t, c),
+          str(u32str(h).insert_boundaries(t, c)))
 print(bool(u.find.__doc__), bool(u.count.__doc__), u.find.__doc__.split('\n')[0])
 # 构造窗（split/partition/join/replace/center 的高频分配——GC stress + poison 下验证）
 import gc
