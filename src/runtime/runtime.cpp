@@ -437,9 +437,12 @@ static Value aio_connect(VM& vm, uint32_t ab, int nargs, Dict*) {
 static Value aio_recv(VM& vm, uint32_t ab, int nargs, Dict*) {
   NARGC(nargs, 2);
   int64_t fd, n;
+  // P1（2026-11-28 全量审查）：与同步版 sock_recv 同口径的尺寸门——原先 n 只查类型，
+  // 脚本可控 maxlen 直接进 aio 层的巨型 resize（-fno-exceptions 下分配失败=terminate），
+  // n ≥ 2^31 还被 (int) 截断成静默错误的接收长度
   if (!v_as_int64(vm, vm.co->stack[ab], &fd) ||
-      !v_as_int64(vm, vm.co->stack[ab + 1], &n))
-    pyl_error(vm, EXC_TYPE, "recv expects (fd, int)");
+      !v_as_int64(vm, vm.co->stack[ab + 1], &n) || n < 1 || n > 64 * 1024 * 1024)
+    pyl_error(vm, EXC_TYPE, "recv expects (fd, size 1..64M)");
   int tok = pyl_aio_recv(vm, (int)fd, (int)n);
   if (tok < 0) pyl_error(vm, EXC_IO, "cannot start recv");
   return pyl_int(vm, tok);
