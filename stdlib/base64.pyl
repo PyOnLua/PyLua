@@ -24,12 +24,13 @@ _MAXLINESIZE = 76
 
 def _input_type_check(s):
     # 编码侧：仅收 bytes-like（CPython 同型——str 不收；memoryview 轮收视图）
+    # E1（2026-11-28）：文案补 not-X 尾（CPython 同文 "…required, not 'str'"）
     if type(s) is not bytes and type(s) is not bytearray and type(s) is not memoryview:
-        raise TypeError('a bytes-like object is required')
+        raise TypeError("a bytes-like object is required, not '" + type(s).__name__ + "'")
 
 
 def _bytes_from_decode_data(s):
-    # 解码侧：bytes-like 直通；str 须纯 ASCII；其余 TypeError
+    # 解码侧：bytes-like 直通；str 须纯 ASCII；其余 TypeError（E1：补 not-X 尾）
     if type(s) is bytes or type(s) is bytearray or type(s) is memoryview:
         return s
     if isinstance(s, str):
@@ -37,13 +38,19 @@ def _bytes_from_decode_data(s):
             return s.encode('ascii')
         except ValueError:
             raise ValueError('string argument should contain only ASCII characters')
-    raise TypeError('argument should be a bytes-like object or ASCII string')
+    raise TypeError("argument should be a bytes-like object or ASCII string, not '" + type(s).__name__ + "'")
 
 
 # ---------------- base64（RFC 4648 §4） ----------------
 
 def b64encode(s, altchars=None):
     _input_type_check(s)
+    # E1（2026-11-28）：altchars 校责与 b64decode 同点同文——原先 encode 侧漏检，
+    # 报错落在内核层带 "base64: " 前缀，与 decode 的前端文案分叉
+    if altchars is not None:
+        altchars = _bytes_from_decode_data(altchars)
+        if len(altchars) != 2:
+            raise ValueError('altchars must be a 2-byte string')  # CPython 为 assert
     return _base64.b64_encode(s, altchars)
 
 
