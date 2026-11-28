@@ -2474,6 +2474,86 @@ static void test_dict_del_cursor() {
   (void)p_d; (void)p_d2; (void)p_keep; (void)p_s; (void)p_t;
   mark("[ddc] done\n");
 }
+// float 最短往返 repr（2026-11-28 批次5A-A1）：std::to_chars 取最短数字串 + CPython
+// format_float_short('r') 的排版规则。对照表 tests/float_repr_table.inc 由 CPython 3.15.2 生成
+//（位模式 → repr 文本；覆盖排版阈值邻域、整值补 .0、次正规、极值、17 位整值、随机位型）。
+// 另对 20 万随机位型做性质检查：可 strtod 往返；非指数形态必含 '.'；指数恰为 e± 至少两位。
+// 旧实现（%g 逐精度试往返）在 ≥1e16 的整值上偏离 CPython：'10000000000000002' 而非
+// '1.0000000000000002e+16'——对照表锁定这一类
+static void test_float_repr() {
+  mark("[frp] enter\n");
+  FailAlloc fa; fa.fail = 0;
+  VM* vm = vm_create(fa_alloc, &fa);
+  auto repr_of = [&](double d, char* out) -> int {
+    Str* s = pyl_repr(*vm, v_dblv(d));
+    int n = s->len < 78 ? (int)s->len : 78;
+    memcpy(out, s->data, (size_t)n);
+    out[n] = 0;
+    return (int)s->len;
+  };
+  struct Ent { uint64_t bits; const char* want; };
+  static const Ent T[] = {
+#include "float_repr_table.inc"
+  };
+  char got[80];
+  int bad = 0;
+  for (const Ent& e : T) {
+    double d;
+    uint64_t b = e.bits;
+    memcpy(&d, &b, 8);
+    repr_of(d, got);
+    if (strcmp(got, e.want) != 0) {
+      if (bad < 8)
+        printf("FAIL float_repr bits=%016llx got=%s want=%s\n", (unsigned long long)e.bits, got, e.want);
+      bad++;
+    }
+  }
+  CHECK(bad == 0);
+  CHECK(sizeof(T) / sizeof(T[0]) > 900);
+  repr_of(__builtin_inf(), got);
+  CHECK(strcmp(got, "inf") == 0);
+  repr_of(-__builtin_inf(), got);
+  CHECK(strcmp(got, "-inf") == 0);
+  repr_of(__builtin_nan(""), got);
+  CHECK(strcmp(got, "nan") == 0);
+  double nz = -0.0;
+  repr_of(nz, got);
+  CHECK(strcmp(got, "-0.0") == 0);
+  uint64_t x = 0x9E3779B97F4A7C15ull;
+  int rt_bad = 0, dot_bad = 0, exp_bad = 0, tested = 0;
+  for (int i = 0; i < 200000; i++) {
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    double d;
+    memcpy(&d, &x, 8);
+    if (d != d || d > 1.7e308 || d < -1.7e308) continue;
+    tested++;
+    int n = repr_of(d, got);
+    double back = strtod(got, nullptr);
+    if (!(back == d)) rt_bad++;
+    const char* ep = strchr(got, 'e');
+    if (!ep) {
+      if (!strchr(got, '.')) dot_bad++;
+    } else {
+      const char* p = ep + 1;
+      if (*p != '+' && *p != '-') {
+        exp_bad++;
+      } else {
+        p++;
+        int c = 0;
+        while (*p >= '0' && *p <= '9') { c++; p++; }
+        if (*p != 0 || c < 2 || c > 3 || (c == 3 && ep[2] == '0')) exp_bad++;
+      }
+    }
+    if (n == 0) exp_bad++;
+  }
+  CHECK(tested > 190000);
+  CHECK(rt_bad == 0);
+  CHECK(dot_bad == 0);
+  CHECK(exp_bad == 0);
+  mark("[frp] done\n");
+}
 static void test_str_fastsearch() {
   using namespace strfind;
   static char hay[64000], nd[24000];
@@ -2597,6 +2677,7 @@ int main(int argc, char** argv) {
     {"memview_gc", test_memview_gc},
     {"str_fastsearch", test_str_fastsearch},
     {"dict_del_cursor", test_dict_del_cursor},
+    {"float_repr", test_float_repr},
   };
   for (const Entry& e : T) {
     bool run = argc <= 1;

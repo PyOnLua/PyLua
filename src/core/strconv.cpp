@@ -2,6 +2,7 @@
 // 安全约定：所有格式化经 fmt_buf() 封装——snprintf 返回值钳制到缓冲区大小，杜绝越界读。
 
 #include "../pyl.h"
+#include <charconv>
 #include <string>
 #include <vector>
 
@@ -34,7 +35,12 @@ Str* int_to_str(VM& vm, int64_t i) {
   return fmt_buf(vm, buf, sizeof(buf), "%lld", (long long)i);
 }
 
-// 最短往返：从低精度 %g 逐步上调至可精确还原（CPython 同策略）
+// 最短往返（2026-11-28 批次5A-A1 重写）：std::to_chars（libstdc++ ≥ 11 即 Ryu，MSVC ≥ 16.4
+// 同）一次取最短数字串，再按 CPython format_float_short('r') 的规则排版（pystrtod.c）：十进制
+// 点位置 ≤16 且 >−4 用定点，否则科学计数、指数 "%+.2d"；ADD_DOT_0——非指数形态的整值补 ".0"
+//（1.0 → '1.0'、1e16 → '1e+16'、1e15 → '1000000000000000.0'、1e-5 → '1e-05'）。
+// 原实现从精度 1 到 17 逐个 snprintf+strtod 试往返——那是 CPython 3.1 之前的旧策；全精度
+// double 每个要十几轮，10 万次 repr 实测 0.98s（CPython 0.027s）。
 Str* dbl_repr(VM& vm, double d) {
   if (d != d) return pyl_str_new(vm, "nan", 3, false);
   if (d == (1.0 / 0.0)) return pyl_str_new(vm, "inf", 3, false);
@@ -46,12 +52,72 @@ Str* dbl_repr(VM& vm, double d) {
   if (d == 0.0 && std::signbit(d)) return pyl_str_new(vm, "-0.0", 4, false);
   if (fabs(d) < 1e16 && d == (double)(int64_t)d)
     return fmt_buf(vm, buf, sizeof(buf), "%lld.0", (long long)(int64_t)d);
-  for (int prec = 1; prec <= 17; prec++) {
-    snprintf(buf, sizeof(buf), "%.*g", prec, d);
-    if (strtod(buf, nullptr) == d) break;
+  // 科学计数取最短数字串：[-]d[.ddd]e±XX（digits 最多 17 位）
+  char sci[48];
+  std::to_chars_result r = std::to_chars(sci, sci + sizeof sci, d, std::chars_format::scientific);
+  if (r.ec != std::errc()) {  // 缓冲区远大于任何 double 的最短表示——理论不可达，防御性回落
+    snprintf(buf, sizeof(buf), "%.17g", d);
+    buf[sizeof(buf) - 1] = 0;
+    return pyl_str_new(vm, buf, (uint32_t)strlen(buf), false);
   }
-  buf[sizeof(buf) - 1] = 0;
-  return pyl_str_new(vm, buf, (uint32_t)strlen(buf), false);
+  *r.ptr = 0;
+  const char* q = sci;
+  bool neg = *q == '-';
+  if (neg) q++;
+  char digits[24];
+  int n = 0;
+  while (*q && *q != 'e') {
+    if (*q != '.') digits[n++] = *q;
+    q++;
+  }
+  int exp10 = 0;
+  if (*q == 'e') {  // 指数：符号 + 至少两位数字
+    bool eneg = *++q == '-';
+    if (*q == '+' || *q == '-') q++;
+    while (*q >= '0' && *q <= '9') exp10 = exp10 * 10 + (*q++ - '0');
+    if (eneg) exp10 = -exp10;
+  }
+  int decpt = exp10 + 1;  // 值 = 0.digits × 10^decpt（CPython dtoa 的 decpt 口径）
+  const bool use_exp = decpt <= -4 || decpt > 16;
+  int exp = 0;
+  if (use_exp) {
+    exp = decpt - 1;
+    decpt = 1;
+  }
+  // 输出是虚拟数字串 digits 向两侧补零后的 [vstart, vend) 切片；非指数 + ADD_DOT_0 时至少
+  // 多一位（整值补 ".0"）
+  const long vend = (!use_exp && n <= decpt) ? (long)decpt + 1 : (n > decpt ? n : decpt);
+  uint32_t p = 0;
+  if (neg) buf[p++] = '-';
+  if (decpt <= 0) {  // 前导 "0." + (−decpt) 个零
+    buf[p++] = '0';
+    buf[p++] = '.';
+    for (long i = 0; i < -(long)decpt; i++) buf[p++] = '0';
+  }
+  if (0 < decpt && decpt <= n) {  // 小数点落在数字串内
+    memcpy(buf + p, digits, (size_t)decpt);
+    p += (uint32_t)decpt;
+    buf[p++] = '.';
+    memcpy(buf + p, digits + decpt, (size_t)(n - decpt));
+    p += (uint32_t)(n - decpt);
+  } else {
+    memcpy(buf + p, digits, (size_t)n);
+    p += (uint32_t)n;
+  }
+  if (n < decpt) {  // 右侧补零到整值，再接小数部分
+    for (long i = n; i < (long)decpt; i++) buf[p++] = '0';
+    buf[p++] = '.';
+    for (long i = decpt; i < vend; i++) buf[p++] = '0';
+  } else {
+    for (long i = n; i < vend; i++) buf[p++] = '0';
+  }
+  if (buf[p - 1] == '.') p--;  // 指数形态下数字串后紧跟的小数点去掉（"1.e+16" → "1e+16"）
+  if (use_exp) {
+    buf[p++] = 'e';
+    int k = snprintf(buf + p, sizeof buf - p, "%+.2d", exp);  // 整数格式化，与 locale 无关
+    p += (uint32_t)(k > 0 ? k : 0);
+  }
+  return pyl_str_new(vm, buf, p, false);
 }
 
 // 数字串里下划线的位置校验（2026-11-25，审核报告"高危 12"）。Python 规则：下划线只能夹在两个
