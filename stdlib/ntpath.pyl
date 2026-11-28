@@ -45,8 +45,8 @@ def splitroot(p):
     """
     _check_str('splitroot', p)
     normp = p.replace('/', '\\')
-    if normp[:1] == '\\':
-        if normp[1:2] == '\\':
+    if normp.startswith('\\'):
+        if normp.startswith('\\', 1):
             start = 8 if normp[:8].upper() == '\\\\?\\UNC\\' else 2
             index = normp.find('\\', start)
             if index == -1:
@@ -56,8 +56,8 @@ def splitroot(p):
                 return (p, '', '')
             return (p[:index2], p[index2:index2 + 1], p[index2 + 1:])
         return ('', p[:1], p[1:])
-    if normp[1:2] == ':':
-        if normp[2:3] == '\\':
+    if normp.startswith(':', 1):
+        if normp.startswith('\\', 2):
             return (p[:2], p[2:3], p[3:])
         return (p[:2], '', p[2:])
     return ('', '', p)

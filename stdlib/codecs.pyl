@@ -3,9 +3,10 @@
 # GBK/Big5/Shift-JIS/GB18030 内置表 + 平台透传名）；lookup 的 CodecInfo 为
 # 最小形状（name/encode/decode 四字段，CPython 六字段子集）。
 def encode(obj, encoding='utf-8', errors='strict'):
-    """obj(str|bytes 族) → 编码 bytes（str 经 encode；bytes 族校验后透传）。
-    🔴 CPython 的 codecs.encode 只收 str（bytes 也 TypeError）——bytes 透传是本引擎
-    既有偏差，维持不动；memoryview 不收（CPython 同拒）"""
+    """obj(str|bytes 族) → 编码 bytes（str 经 encode；bytes 族校验后透传；
+    memoryview 不收）"""
+    # 🔴 台账（公共 docstring 只写行为，实现偏差记注释）：CPython 的
+    # codecs.encode 只收 str（bytes 也 TypeError）——bytes 透传是本引擎既有偏差，维持不动
     if isinstance(obj, str):
         return obj.encode(encoding, errors)
     if isinstance(obj, (bytes, bytearray)):
