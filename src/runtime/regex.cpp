@@ -874,6 +874,8 @@ struct RexCtx {
   uint64_t steps = 0;
   uint32_t depth = 0;
   uint32_t look_depth = 0;  // 嵌套前后顾层数（见 rex_look）
+  bool full_anchor = false;  // P1（2026-11-28 全量审查）：fullmatch——R_MATCH 仅在 sp==n 处接受，
+                             // 回溯自然转向更长分支（等价编译期 R_MATCH 前置 R_EOI，免重编译）
   int32_t loop_sp[64] = {};  // R_MARK：每个"体可能为空"的循环本轮迭代的入口位置（按循环号）
 };
 
@@ -902,6 +904,7 @@ static bool rex_look(RexCtx& c, uint32_t pc, uint32_t sp) {
   for (uint32_t i = 0; i < ncap && i < 512; i++) snap[i] = c.caps[i];
   bool m = false;
   RexCtx sc = c;  // 共享 caps/subject；步数预算累计
+  sc.full_anchor = false;  // fullmatch 的到尾判定只作用于主程序（前瞻子程序独立验收）
   sc.prog = &sub;
   if (!behind) {
     sc.steps = c.steps; sc.depth = c.depth;
@@ -1077,6 +1080,10 @@ static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {
         return false;
       }
       case R_MATCH:
+        if (c.full_anchor && sp != c.n) {  // fullmatch：未到尾即拒绝本路径，继续回溯
+          c.depth--;
+          return false;
+        }
         c.caps[1] = (int32_t)sp;
         c.depth--;
         return true;
@@ -1175,10 +1182,12 @@ static Value re_do_match(VM& vm, Regex* re, Value subj, int mode) {
     ctx.n = sv.n;
     ctx.prog = prog;
     ctx.caps = caps.data();
+    ctx.full_anchor = (mode == 2);  // fullmatch：R_MATCH 处到尾判定（此前首个匹配即判负，
+                                    // 'a|aa' fullmatch 'aa' 误报 None——不回溯取长分支）
     for (uint32_t i = 0; i < caps.size(); i++) caps[i] = -1;
     caps[0] = 0;
     if (rex_exec(ctx, 0, 0))
-      ok = (mode == 2) ? ((uint32_t)caps[1] == sv.n) : true;
+      ok = true;  // mode 2 的到尾已由 full_anchor 保证（caps[1] 必 == n）
   } else {
     ok = re_search_from(vm, *prog, sv, 0, caps.data());
   }
