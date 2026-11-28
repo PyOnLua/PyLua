@@ -780,3 +780,38 @@ def _code_repr(self):
 __code_type__ = __create_class__('code', (), {'__init__': _code_init, '__repr__': _code_repr})
 del _code_init
 del _code_repr
+
+# gc.paused() 上下文管理器（2026-11-28，方言扩展——CPython 无此 API，用户须手写
+# contextlib.contextmanager；此处不 import contextlib：脚本模块懒载纪律，prelude
+# 强载会拖慢启动）。语义：with 内禁自动回收，__exit__ 按进入快照恢复——
+# - 快照恢复而非无条件 enable：进入时本就 disabled 则退出后仍 disabled（嵌套
+#   正确；GcPause native 守卫"按记下的值恢复"同款原则）
+# - 窗口内脚本自己调的 gc.disable()/gc.enable() 不保留（同 GcPause 语义）
+# - 异常路径 __exit__ 必然执行，成对性由 with 协议保证
+# - 裸 gc.disable() 保持粘性不受影响（CPython 同口径，引擎不做自动恢复）
+# - 同一实例可重入（_was 快照栈）
+import gc
+
+class _GcPaused:
+    def __init__(self):
+        self._was = []
+    def __enter__(self):
+        was = gc.isenabled()
+        self._was.append(was)
+        if was:  # 已禁用时不再叠加（计数器模型下这格无人归还——观测态本就达标）
+            gc.disable()
+        return self
+    def __exit__(self, *exc):
+        # 收敛循环而非单次 enable：user_pause 是嵌套计数（非 CPython 布尔开关），
+        # 窗口体里手动调过的 gc.disable() 会加格——把"观测态"归位到进入快照
+        # （双向不保留，GcPause native 守卫语义）。循环必终止：enable 严格降计数、
+        # disable 至多补一格
+        was = self._was.pop()
+        while gc.isenabled() != was:
+            if was:
+                gc.enable()
+            else:
+                gc.disable()
+        return False
+gc.paused = _GcPaused
+del _GcPaused
