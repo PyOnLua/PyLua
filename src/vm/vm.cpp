@@ -39,6 +39,7 @@ static const char* opnames[OP_COUNT] = {
   "EXTEND",
   "TOSTR",
   "TOREPR",
+  "FCMPLT", "FCMPLE", "FCMPGT", "FCMPGE", "FCMPEQ", "FCMPNE",
 };
 const char* op_name(Op op) { return op < OP_COUNT ? opnames[op] : "?"; }
 
@@ -2441,6 +2442,7 @@ enter_loop:;
     &&L_EXTEND,
     &&L_TOSTR,
     &&L_TOREPR,
+    &&L_FCMPLT, &&L_FCMPLE, &&L_FCMPGT, &&L_FCMPGE, &&L_FCMPEQ, &&L_FCMPNE,
   };
 #endif
 
@@ -2703,6 +2705,95 @@ enter_loop:;
       // 属性指令名字常量下标的高位字节（EXTENDED_ARG 同型）。编译器保证其紧邻前置一条
       // 属性指令（GETFIELD/SETFIELD/SELF/TRYGETFIELD），该指令读取后立即清零 ext。
       ext = (ext << 8) | i_c(inst);
+      VM_BREAK();
+    }
+    // 批次5C-C1：比较+跳转融合（skip-next）。真 → pc+=1 跳过紧随 JMPF；假 → R(C)=FALSE
+    // 落入 JMPF（其 chk_def 需 R(C) 非 UNDEF——快速路径布尔未物化，🔴假路径必须显式写
+    // FALSE，否则循环退出那一拍 NameError）。慢路径逐字对照 ISLT/ISLE/ISGT/ISGE/ISEQ/
+    // ISNE（cmpop 0-3 / pyl_eq / pyl_ne 的 dst 重载，不自创）：比较可重入（实例 __lt__/
+    // __eq__ 跑用户代码搬栈）——恒稳 vm.co->ci->base 读回 + keep_trim 边界
+    VM_CASE(FCMPLT) {
+      Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
+      bool t;
+      if (v_is_int(av) && v_is_int(bv2)) t = v_int(av) < v_int(bv2);
+      else {
+        pyl_cmp(vm, av, bv2, i_c(inst), 0);  // B 轨 dst（ISLT 同款 cmpop=0）
+        base = vm.co->ci->base;  // 重取（用户 __lt__ 可搬栈）
+        t = base[i_c(inst)] == VAL_TRUE;
+      }
+      if (t) { pc += 1; keep_trim(vm); VM_BREAK(); }
+      base[i_c(inst)] = VAL_FALSE;
+      keep_trim(vm);
+      VM_BREAK();
+    }
+    VM_CASE(FCMPLE) {
+      Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
+      bool t;
+      if (v_is_int(av) && v_is_int(bv2)) t = v_int(av) <= v_int(bv2);
+      else {
+        pyl_cmp(vm, av, bv2, i_c(inst), 1);
+        base = vm.co->ci->base;
+        t = base[i_c(inst)] == VAL_TRUE;
+      }
+      if (t) { pc += 1; keep_trim(vm); VM_BREAK(); }
+      base[i_c(inst)] = VAL_FALSE;
+      keep_trim(vm);
+      VM_BREAK();
+    }
+    VM_CASE(FCMPGT) {
+      Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
+      bool t;
+      if (v_is_int(av) && v_is_int(bv2)) t = v_int(av) > v_int(bv2);
+      else {
+        pyl_cmp(vm, av, bv2, i_c(inst), 2);
+        base = vm.co->ci->base;
+        t = base[i_c(inst)] == VAL_TRUE;
+      }
+      if (t) { pc += 1; keep_trim(vm); VM_BREAK(); }
+      base[i_c(inst)] = VAL_FALSE;
+      keep_trim(vm);
+      VM_BREAK();
+    }
+    VM_CASE(FCMPGE) {
+      Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
+      bool t;
+      if (v_is_int(av) && v_is_int(bv2)) t = v_int(av) >= v_int(bv2);
+      else {
+        pyl_cmp(vm, av, bv2, i_c(inst), 3);
+        base = vm.co->ci->base;
+        t = base[i_c(inst)] == VAL_TRUE;
+      }
+      if (t) { pc += 1; keep_trim(vm); VM_BREAK(); }
+      base[i_c(inst)] = VAL_FALSE;
+      keep_trim(vm);
+      VM_BREAK();
+    }
+    VM_CASE(FCMPEQ) {
+      Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
+      bool t;
+      if (v_is_int(av) && v_is_int(bv2)) t = v_int(av) == v_int(bv2);
+      else {
+        pyl_eq(vm, av, bv2, i_c(inst));  // B 轨 dst（ISEQ 同款）
+        base = vm.co->ci->base;
+        t = base[i_c(inst)] == VAL_TRUE;
+      }
+      if (t) { pc += 1; keep_trim(vm); VM_BREAK(); }
+      base[i_c(inst)] = VAL_FALSE;
+      keep_trim(vm);
+      VM_BREAK();
+    }
+    VM_CASE(FCMPNE) {
+      Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
+      bool t;
+      if (v_is_int(av) && v_is_int(bv2)) t = v_int(av) != v_int(bv2);
+      else {
+        pyl_ne(vm, av, bv2, i_c(inst));  // B 轨 dst（ISNE 同款）
+        base = vm.co->ci->base;
+        t = base[i_c(inst)] == VAL_TRUE;
+      }
+      if (t) { pc += 1; keep_trim(vm); VM_BREAK(); }
+      base[i_c(inst)] = VAL_FALSE;
+      keep_trim(vm);
       VM_BREAK();
     }
     VM_CASE(TOSTR) {  // 批次5C-C5：f-string/str() 插值转换（iABC：A=dst B=src）

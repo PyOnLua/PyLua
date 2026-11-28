@@ -1082,6 +1082,38 @@ struct Codegen {
     }
   }
 
+  // ---- 比较跳转融合（批次5C-C1；Lua LTI skip-next 同型）----
+  // 仅语句级 if/while 的"比较直接喂 JMPF"形态：发 FCMP{dir} A=left B=right（C=慢路径
+  // dst 临时）+ 紧随原 JMPF 的占位一条（FCMP 成立 pc+=2 跳过它）。返回 JMPF 占位下标
+  // ——补丁语义与原 JMPF 完全一致（set_sbx 回填 continue/exit 目标）。
+  // 条件形态判定：NK_Compare 单比较、操作符 ∈ 六向、两侧是可寄存器化的表达式。
+  // negate（not in / is not）不融合；链式比较不融合。
+  bool try_fused_cmp_jmp(FnState* fs, Node* cond, uint32_t* jf_out, int* cond_reg) {
+    if (!cond || cond->kind != NK_Compare || cond->ops.size() != 1) return false;
+    int op = cond->ops[0];
+    Op fo;
+    switch (op) {
+      case P_LT: fo = OP_FCMPLT; break;
+      case P_LE: fo = OP_FCMPLE; break;
+      case P_GT: fo = OP_FCMPGT; break;
+      case P_GE: fo = OP_FCMPGE; break;
+      case P_EQ: fo = OP_FCMPEQ; break;
+      case P_NE: fo = OP_FCMPNE; break;
+      default: return false;
+    }
+    int left = exp(fs, cond->a);
+    if (err.msg.size()) return false;
+    int right = exp(fs, cond->kids[0]);
+    if (err.msg.size()) return false;
+    int tmp = fs->reg();  // 慢路径 dst 临时（快路径不写）
+    *cond_reg = tmp;
+    fs->emit(mk_iABC(fo, left, right, tmp));
+    // 占位：与 JMPF 同宽（iAsBx）——补丁逻辑复用 set_sbx(jf, OP_JMPF, tmp, ...)
+    // 占位指令本身永远被 FCMP 的 pc+=2 跳过（成立）或 pc+=1 执行（不成立——真跳出口）
+    *jf_out = fs->emit(mk_iAsBx(OP_JMPF, tmp, 0));
+    return true;
+  }
+
   void emit_cmp(FnState* fs, int op, int dst, int a, int b) {
     Op o;
     bool negate = false;
@@ -2638,9 +2670,18 @@ struct Codegen {
       }
       case NK_While: {
         uint32_t head = fs->here();
-        int c = exp(fs, n->a);
-        if (err.msg.size()) return;
-        uint32_t jexit = fs->emit(mk_iAsBx(OP_JMPF, c, 0));
+        int c;
+        uint32_t jexit;
+        int fused_reg = -1;
+        if (try_fused_cmp_jmp(fs, n->a, &jexit, &fused_reg)) {  // 批次5C-C1：比较喂跳转融合
+          if (err.msg.size()) return;
+          c = fused_reg;  // 占位 JMPF 的被测寄存器 = 慢路径 dst（不成立时执行且恒 FALSE）  // 占位；回填仍走 set_sbx(jexit, OP_JMPF, …)
+        } else {
+          if (err.msg.size()) return;
+          c = exp(fs, n->a);
+          if (err.msg.size()) return;
+          jexit = fs->emit(mk_iAsBx(OP_JMPF, c, 0));
+        }
         fs->loops.push_back({head, {}});
         for (Node* s : n->kids) {
           stmt(fs, s);

@@ -113,6 +113,10 @@ enum Op : uint8_t {
   // 其余 pyl_strvalue）；TOREPR = repr(x)（int/double 直排，其余 pyl_repr）
   OP_TOSTR,
   OP_TOREPR,    // 属性指令名字常量下标的高位（EXTENDED_ARG 同型：ext = ext<<8 | C；紧邻前置属性指令）
+  // 批次5C-C1（2026-11-29，尾加）：比较+跳转融合——skip-next 语义（比较成立则 pc+=2
+  // 跳过紧随的 JMP 进循环体，否则 pc+=1 落入 JMP 出口）。iABC{A=left B=right
+  // C=慢路径 dst 临时寄存器}；快路径 int48×int48 直比免布尔物化与 JMPF 分派
+  OP_FCMPLT, OP_FCMPLE, OP_FCMPGT, OP_FCMPGE, OP_FCMPEQ, OP_FCMPNE,
   OP_COUNT
 };
 
