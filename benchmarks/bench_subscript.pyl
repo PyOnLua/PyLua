@@ -1,0 +1,21 @@
+# bench_subscript — T_LIST 下标快路径 A/B 专用（2026-11-28 批次1b）
+# GETTABLE/SETTABLE 密集；下标 0..63 界内非负；读写同值隔离语义差异。
+import time
+
+def sub_loop(n):
+    li = list(range(64))
+    acc = 0
+    for i in range(n):
+        j = i & 63
+        x = li[j]      # GETTABLE int48
+        li[j] = x      # SETTABLE int48
+        acc += 1
+    return acc + li[0]
+
+sub_loop(100000)               # 预热
+best = 1e9
+chk = 0
+for _ in range(3):
+    t0 = time.time(); chk = sub_loop(10000000); dt = time.time() - t0
+    if dt < best: best = dt
+print('sub %.4f %d' % (best, chk))
