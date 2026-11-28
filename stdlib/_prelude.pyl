@@ -617,6 +617,24 @@ class __TypeAliasType__:
     def __repr__(self):
         return self.__qualname__  # 3.13+ 只印限定名（类体里 "K.Alias"）；泛型别名不印参数
 
+    def __or__(self, other):
+        # type X = … 的别名可进并集（CPython TypeAliasType 或运算走 UnionType 构造）
+        import types
+        return types._make_union(self, other)
+
+    def __ror__(self, other):
+        import types
+        return types._make_union(other, self)
+
+    def __getitem__(self, args):
+        # 泛型别名下标（H-5）：X[int] → typing._GenericAlias(别名本体, args)——__origin__ 是别名
+        # 自身（CPython 实测 Vec[int].__origin__ is Vec）。非泛型别名报 CPython 同文案；
+        # 元数不校验（3.15 实测 Vec[int, str] 不报错）
+        if not self.__type_params__:
+            raise TypeError('Only generic type aliases are subscriptable')
+        import typing
+        return typing._GenericAlias(self, args)
+
 
 def __type_alias__(name, value_thunk, qualname=None, type_params=()):
     a = __TypeAliasType__(name, value_thunk, qualname, type_params)
