@@ -416,56 +416,58 @@ static inline uint64_t bi_muladd_limbs(uint32_t* limbs, uint32_t len, uint64_t m
   return carry;
 }
 
+// 字面量数字值（0-35）：pyl_hexval 只到 f，base 17..36 需 a-z 全段
+static inline int lit_digit(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'Z') return c - 'A' + 10;
+  return -1;
+}
+
 BigInt* bi_from_base(VM& vm, int base, const char* digits, uint32_t n) {
   if (base == 10) {
-    // 十进制分组：9 位一组（10^9−1 < 2^30 < BI_BASE），每组一次全肢乘加 r = r·10^9 + 组值——全肢遍历次数降到 1/9。
-    const uint32_t cap = n / 9 + 2;
-    BigInt* r = bi_alloc(vm, cap, false);
-    r->len = 0;
-    auto put = [&](uint64_t v) {  // 追加一肢（进位 < mult ≤ 10^9，恒一肢放得下）
-      if (r->len < cap) {
-        r->limbs[r->len++] = (uint32_t)v;
-        return;
-      }
-      BigInt* nr = bi_alloc(vm, r->len + 1, false);  // 容量外——理论上不可达，防御性扩容
-      memcpy(nr->limbs, r->limbs, r->len * sizeof(uint32_t));
-      nr->limbs[r->len] = (uint32_t)v;
-      r = nr;
-    };
-    uint64_t chunk = 0;
-    uint32_t cd = 0;
-    auto flush9 = [&]() {
-      uint64_t carry = bi_muladd_limbs(r->limbs, r->len, 1000000000ull, chunk);
-      if (carry) put(carry);
-      chunk = 0;
-      cd = 0;
-    };
+    // BI_BASE == 10^9：十进制从右向左每 9 位直填一肢——O(n)，无需逐组全肢乘加（旧版 O(n²)）
+    uint32_t end = 0;  // 有效前缀终点（跳过 '_'；非法/超基数字截断）
     for (uint32_t i = 0; i < n; i++) {
       char c = digits[i];
-      int d = pyl_hexval(c);
+      int d = lit_digit(c);
       if (d < 0) {
         if (c == '_') continue;
         break;
       }
       if (d >= 10) break;
-      chunk = chunk * 10 + (uint64_t)d;
-      if (++cd == 9) flush9();
+      end = i + 1;
     }
-    if (cd) {  // 末尾不足 9 位的一组
-      uint64_t mult = 1;
-      for (uint32_t k = 0; k < cd; k++) mult *= 10;
-      uint64_t carry = bi_muladd_limbs(r->limbs, r->len, mult, chunk);
-      if (carry) put(carry);
+    const uint32_t cap = end / 9 + 2;
+    BigInt* r = bi_alloc(vm, cap, false);
+    uint32_t len = 0, limb = 0, mult = 1, group = 0;
+    for (uint32_t i = end; i-- > 0;) {
+      char c = digits[i];
+      int d = lit_digit(c);
+      if (d < 0) continue;  // '_'（非 '_' 的非法字符已被前缀截断排除）
+      limb += (uint32_t)d * mult;
+      mult *= 10;
+      if (++group == 9) {
+        if (len < cap) r->limbs[len++] = limb;
+        limb = 0;
+        mult = 1;
+        group = 0;
+      }
     }
+    if (group && len < cap) r->limbs[len++] = limb;
+    r->len = len;
     bi_trim(r);
     return r;
   }
-  // 其它进制：逐位 r = r*base + d（乘加均在肢上原位；扩肢重分配）
-  BigInt* r = bi_alloc(vm, 2, false);
+  // 其它进制：逐位 r = r*base + d（乘加均在肢上原位）；按位宽预分配总肢数，扩肢为防御分支
+  uint32_t bits = 1;
+  while (bits < 31 && ((uint32_t)1 << bits) < (uint32_t)base) bits++;
+  uint32_t cap = (uint32_t)(((uint64_t)n * bits) / 30 + 2);
+  BigInt* r = bi_alloc(vm, cap, false);
   r->len = 0;
   for (uint32_t i = 0; i < n; i++) {
     char c = digits[i];
-    int d = pyl_hexval(c);
+    int d = lit_digit(c);
     if (d < 0) {
       if (c == '_') continue;
       break;
@@ -473,18 +475,69 @@ BigInt* bi_from_base(VM& vm, int base, const char* digits, uint32_t n) {
     if (d >= base) break;
     uint64_t carry = bi_muladd_limbs(r->limbs, r->len, (uint64_t)base, (uint64_t)d);
     if (carry) {
-      BigInt* nr = bi_alloc(vm, r->len + 1, false);
-      memcpy(nr->limbs, r->limbs, r->len * sizeof(uint32_t));
-      nr->limbs[r->len] = (uint32_t)carry;
-      r = nr;
+      if (r->len < cap) {
+        r->limbs[r->len++] = (uint32_t)carry;
+      } else {
+        uint32_t oldlen = r->len;
+        BigInt* nr = bi_alloc(vm, oldlen + 1, false);
+        memcpy(nr->limbs, r->limbs, oldlen * sizeof(uint32_t));
+        nr->limbs[oldlen] = (uint32_t)carry;
+        nr->len = oldlen + 1;
+        r = nr;
+        cap = r->len;
+      }
     }
   }
   bi_trim(r);
   return r;
 }
 
-BigInt* bi_from_dec(VM& vm, const char* s, uint32_t n, bool* ok) {
+// int(str, base)：完整校验（符号/前后空白/前缀/下划线/非法尾字符），base 0 按前缀推断
+BigInt* bi_from_int_literal(VM& vm, const char* s, uint32_t n, int base, bool* ok) {
   *ok = false;
+  uint32_t b = 0, e = n;
+  auto sp = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'; };
+  while (b < e && sp(s[b])) b++;
+  while (e > b && sp(s[e - 1])) e--;
+  bool neg = false;
+  if (b < e && (s[b] == '+' || s[b] == '-')) { neg = s[b] == '-'; b++; }
+  if (base == 0) {
+    base = 10;
+    if (e - b >= 2 && s[b] == '0') {
+      char p = (char)(s[b + 1] | 0x20);
+      if (p == 'x') { base = 16; b += 2; }
+      else if (p == 'o') { base = 8; b += 2; }
+      else if (p == 'b') { base = 2; b += 2; }
+    }
+  } else if (base == 16 && e - b >= 2 && s[b] == '0' && (s[b + 1] | 0x20) == 'x') {
+    b += 2;
+  } else if (base == 8 && e - b >= 2 && s[b] == '0' && (s[b + 1] | 0x20) == 'o') {
+    b += 2;
+  } else if (base == 2 && e - b >= 2 && s[b] == '0' && (s[b + 1] | 0x20) == 'b') {
+    b += 2;
+  }
+  if (base < 2 || base > 36 || b >= e) return nullptr;
+  bool any = false, prev_us = false;
+  for (uint32_t i = b; i < e; i++) {
+    char c = s[i];
+    if (c == '_') {
+      if (!any || prev_us || i + 1 >= e) return nullptr;  // 首/尾/连续下划线非法
+      prev_us = true;
+      continue;
+    }
+    int d = lit_digit(c);
+    if (d < 0 || d >= base) return nullptr;
+    any = true;
+    prev_us = false;
+  }
+  if (!any) return nullptr;
+  BigInt* r = bi_from_base(vm, base, s + b, e - b);
+  if (neg && r->len) r->neg = 1;
+  *ok = true;
+  return r;
+}
+
+BigInt* bi_from_dec(VM& vm, const char* s, uint32_t n, bool* ok) {  *ok = false;
   uint32_t i = 0;
   bool neg = false;
   if (n > 0 && (s[0] == '+' || s[0] == '-')) { neg = s[0] == '-'; i = 1; }
