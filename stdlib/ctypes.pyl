@@ -438,10 +438,20 @@ class Structure(_CData):
             self._init_view(_addr, _box)
             return
         self._init_alloc(lay["size"])
-        if len(args) > len(lay["all"]):
+        names = lay["all"]
+        if len(args) > len(names):
             raise TypeError("too many initializers for " + type(self).__name__)
-        for name, v in zip(lay["all"], args):
+        for name, v in zip(names, args):
             setattr(self, name, v)
+        # 关键字字段初始化（CPython Structure(*args, **kw) 同型；旧版静默忽略）
+        for k in kw:
+            if k in ("_addr", "_box"):
+                continue
+            if k not in names:
+                raise TypeError(type(self).__name__ + " has no field " + repr(k))
+            if names.index(k) < len(args):
+                raise TypeError(type(self).__name__ + " got multiple values for field " + repr(k))
+            setattr(self, k, kw[k])
 
     @classmethod
     def _sizeof_(cls):
@@ -457,8 +467,16 @@ class Union(Structure):
             self._init_view(_addr, _box)
             return
         self._init_alloc(lay["size"])
+        if len(args) > 1:
+            raise TypeError("too many initializers for " + type(self).__name__)
         if args:
             setattr(self, lay["names"][0], args[0])
+        for k in kw:
+            if k in ("_addr", "_box"):
+                continue
+            if k not in lay["names"]:
+                raise TypeError(type(self).__name__ + " has no field " + repr(k))
+            setattr(self, k, kw[k])
 
     @classmethod
     def _sizeof_(cls):
@@ -764,16 +782,25 @@ def byref(obj):
 
 
 def cast(obj, typ):
+    if not (isinstance(typ, type) and issubclass(typ, _CData)):
+        raise TypeError("cast target must be a ctypes type")
     a = _raw_of(obj)
     if a is None:
         raise TypeError("cast source must be pointer-like")
-    if isinstance(typ, type) and issubclass(typ, _CData):
+    keep = obj._obj if isinstance(obj, _ByRef) else obj  # byref：保活目标实例
+    # 结构/数组：视图共享目标地址（惰性布局类先算布局；旧版只查 _layout_ → 子类/未布局类退化）
+    if issubclass(typ, Union):
+        lay = _union_layout(typ)
+    elif issubclass(typ, Structure):
+        lay = _ensure_layout(typ)
+    else:
         lay = getattr(typ, "_layout_", None)
-        if lay is not None:
-            return typ(None, _addr=a, _box=obj._box)
-        t = typ(None, _addr=a, _box=obj._box)  # 标量包装（共享视图）
-        return t
-    raise TypeError("cast target must be a ctypes type")
+    if lay is not None:
+        return typ(None, _addr=a, _box=getattr(keep, "_box", None))
+    # 指针/标量：新实例自身存"指针值 a"（旧版按视图构造 → _raw 把目标内存当指针 → 解引用崩溃）
+    p = typ(a)
+    p._keep = keep
+    return p
 
 
 # ============================================================ 函数与库
@@ -1028,11 +1055,11 @@ WINFUNCTYPE = CFUNCTYPE  # x64 调用约定扁平化
 def sizeof(t):
     if isinstance(t, _CData):
         return type(t)._sizeof_()
+    if isinstance(t, type) and issubclass(t, _CData):
+        return t._sizeof_()  # 走类自身的布局计算（旧版先取继承的 _layout_ → 子类返回基类大小）
     lay = getattr(t, "_layout_", None)
     if lay is not None:
         return lay["size"]
-    if isinstance(t, type) and issubclass(t, _CData):
-        return t._sizeof_()
     raise TypeError("sizeof expects a ctypes type or instance")
 
 
