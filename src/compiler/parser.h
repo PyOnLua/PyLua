@@ -1908,6 +1908,8 @@ struct Parser {
         bool byts = (t.kind == TK_STRING && t.byts != 0);
         std::vector<FStrPart> parts;
         Str* s = nullptr;  // 纯 str 拼接结果（is_fstr == false 时用）
+        StrBuf cat;        // 相邻普通串累积缓冲（循环外复用——旧版每步新建并复制全前缀 O(N²)）
+        bool cat_used = false;
         if (is_fstr) parts = t.fparts;
         else s = t.str;
         advance();
@@ -1927,6 +1929,7 @@ struct Parser {
         while (true) {
           if (at(TK_FSTRING) && !byts) {
             if (!is_fstr) {  // "a" f"b"：普通串转成 f-string 的字面量首段
+              if (cat_used) { s = cat.finish(vm, false); cat_used = false; }
               FStrPart p{};
               p.lit = s;
               parts.push_back(p);
@@ -1941,18 +1944,16 @@ struct Parser {
           } else if (at(TK_STRING) && (cur().byts != 0) == byts) {
             Str* t2 = cur().str;
             if (is_fstr) merge_lit(t2);
-            else {  // 普通 str 拼接（同族）
-              StrBuf sb;
-              sb.init();
-              sb.put(vm, s->data, s->len);
-              sb.put(vm, t2->data, t2->len);
-              s = sb.finish(vm, false);
+            else {  // 普通 str 拼接（同族）：复用单个 StrBuf 累积
+              if (!cat_used) { cat.init(); if (s) cat.put(vm, s->data, s->len); cat_used = true; }
+              cat.put(vm, t2->data, t2->len);
             }
             advance();
           } else {
             break;
           }
         }
+        if (cat_used) { s = cat.finish(vm, false); cat_used = false; }
         if (byts) {
           Node* n = nd(NK_Bytes);
           n->str = s;
