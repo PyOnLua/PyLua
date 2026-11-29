@@ -205,8 +205,10 @@ def _format_decimal(self, spec):
         body = str(self)  # sci 形态（空类型 = str 同型）
         if p['comma']:
             raise ValueError("Comma not allowed with '' type")
+        if isneg:  # body 已自带负号；再走 _fmt_sign 会重复前缀（'--1.5'）
+            return _pad(body, p, isneg, '>')  # 数值默认右对齐（CPython repr 同型）
         body = _fmt_sign(body, p, isneg)
-        return _pad(body, p, isneg)
+        return _pad(body, p, isneg, '>')
     if typ == 'n':
         typ = 'g'  # 无 locale 数字分组（偏差记档）
     # 数值渲染转发 _decimal._fmt（mpd 文法同构子集：[sign][#][width][,][.prec][type]）；
