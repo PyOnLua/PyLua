@@ -3379,6 +3379,13 @@ struct Codegen {
     uint32_t j_after = fs->emit(mk_iJ(OP_JMP, 0));
     uint32_t handler = fs->here();
     fs->tryb[tb_idx].handler = handler;
+    // finally 存在时，handler（except 子句）与 else 整体再包一层 TryBlock：
+    // 旧版只在各路径末尾内联 finally，except/else 中途抛错直接把异常交给外层 → finally 完全不执行。
+    size_t outer_idx = 0;
+    if (has_finally) {
+      fs->tryb.push_back({handler, 0, 0, depth});
+      outer_idx = fs->tryb.size() - 1;
+    }
     // 依次匹配 handler（临时寄存器从 depth+1 起，异常值常驻 R[depth]）
     fs->exc_regs.push_back(depth);
     fs->nregs = depth + 1;
@@ -3413,23 +3420,14 @@ struct Codegen {
         if (err.msg.size()) return;
         fs->nregs = depth + 1;
       }
-      if (has_finally) {
-        emit_finally_last(fs);
-        if (err.msg.size()) return;
-        fs->nregs = depth + 1;
-      }
+      // finally 统一由公共出口/外层异常处理器执行（不再各子句内联：否则子句抛错时漏执行且路径重复）
       clause_exits.push_back(fs->emit(mk_iJ(OP_JMP, 0)));
       if (j_body != 0xFFFFFFFF)
         // （顺次执行点），TRUE 跳 +0、FALSE 亦落入体内——任何子句恒"匹配"（首个子句吞全部异常，__exc_match__ 形同虚设）。
         fs->set_sbx(j_body, OP_JMPF, (uint8_t)j_reg,
                                     (int32_t)(fs->here() - j_body - 1));
     }
-    // 无匹配：finally 后重抛（try/finally 无 except 时同样必须重抛）
-    if (has_finally) {
-      emit_finally_last(fs);
-      if (err.msg.size()) return;
-      fs->nregs = depth + 1;
-    }
+    // 无匹配：重抛；finally 由外层处理器统一执行
     fs->emit(mk_iABC(OP_RERAISE, depth, 0, 0));
     fs->exc_regs.pop_back();
     fs->tryb[tb_idx].hend = fs->here();  // handler 区间终点（RERAISE 后合并点；else/正常路径在区间外）
@@ -3441,14 +3439,22 @@ struct Codegen {
         if (err.msg.size()) return;
       }
     }
+    uint32_t common_exit = fs->here();  // except 子句完成 + else 完成 + 正常路径的公共汇合点
     if (has_finally) {
-      emit_finally_last(fs);
-      if (err.msg.size()) return;
+      fs->tryb[outer_idx].end = common_exit;  // 外层保护域：handler + else（不含收尾本身）
+      emit_finally_last(fs);                  // 正常/子句完成：执行一次
+      uint32_t j_end = fs->emit(mk_iJ(OP_JMP, 0));
+      uint32_t outer_handler = fs->here();
+      fs->tryb[outer_idx].handler = outer_handler;
+      emit_finally_last(fs);                  // except/else 抛错：执行 finally 后重抛
+      fs->emit(mk_iABC(OP_RERAISE, depth, 0, 0));
+      fs->tryb[outer_idx].hend = fs->here();
       fs->finallies.pop_back();
+      fs->code[j_end] = mk_iJ(OP_JMP, (int32_t)(fs->here() - j_end - 1));
     }
     fs->try_depth--;
     for (uint32_t ce : clause_exits)
-      fs->code[ce] = mk_iJ(OP_JMP, (int32_t)(fs->here() - ce - 1));
+      fs->code[ce] = mk_iJ(OP_JMP, (int32_t)(common_exit - ce - 1));
   }
 
   // with A, B: body ≡ with A: with B: body（CPython 语义）
