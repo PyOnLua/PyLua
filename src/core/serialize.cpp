@@ -405,12 +405,11 @@ struct SerDec {
       }
       case 'u': {  // tuple：不作 refs 根
         i++;
-        std::vector<Value> items;
-        // nokeep: 入口已 gc.freeze，窗内不发生回收；tuple 元素只在这个 GC 看不见的 vector 里，
-        // 放掉表项反而危险
-        while (peek() != 'e') items.push_back(dec(classes));
+        // 用 GC 容器收集（旧 std::vector 在 dec 抛错 longjmp 时析构被跳过 → 泄漏）
+        List* l = pyl_new_list(vm);
+        while (peek() != 'e') list_push(vm, l, dec(classes));
         i++;
-        r = v_ptrv(pyl_new_tuple(vm, items.data(), (uint32_t)items.size()));
+        r = v_ptrv(pyl_new_tuple(vm, l->items, l->size));
         break;
       }
       case 'd': {
