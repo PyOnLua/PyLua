@@ -199,6 +199,8 @@ assert round(9223372036854775807, -1) == 9223372036854775810
 assert round(-9223372036854775808, -1) == -9223372036854775810
 import math
 assert math.floor(9.25e18) == 9250000000000000000
+assert len(str(math.factorial(100))) == 158  # P-10：大整数累乘安全点回收后仍正确
+assert math.factorial(100) % 10 ** 24 == 0 and math.factorial(100) % 10 ** 25 != 0
 from decimal import Decimal
 assert hash(Decimal('100000000000000000000000.0')) == hash(10 ** 23)
 assert hash(Decimal('1E2000000')) == hash(10 ** 2000000)
@@ -311,6 +313,33 @@ od['b'] = 2
 od['c'] = 3
 od.move_to_end('c', last=False)
 assert list(od.keys()) == ['c', 'a', 'b']
+od2 = OrderedDict()
+od2['x'] = 1
+od2['y'] = 2
+assert od2.popitem() == ('y', 2)
+od2['z'] = 3
+assert od2.popitem(last=False) == ('x', 1)
+
+import heapq
+assert list(heapq.merge([3, 1], [4, 2], reverse=True)) == [4, 3, 2, 1]
+assert list(heapq.merge([2, 1], [2, 0], reverse=True)) == [2, 2, 1, 0]
+
+from pathlib import Path
+pp = Path('a/b/c')
+assert str(pp.parent) == 'a/b' and str(pp.parent.parent) == 'a'
+assert str(Path('a').parent) == '.'
+
+import csv
+cbuf = io.StringIO()
+cw = csv.DictWriter(cbuf, fieldnames=['a', 'b'])
+cw.writeheader()
+cw.writerow({'a': 1, 'b': 2})
+assert cbuf.getvalue().startswith('a,b')
+try:
+    cw.writerow({'a': 1, 'z': 9})
+    assert False
+except ValueError:
+    pass
 
 from enum import IntEnum, Flag
 
