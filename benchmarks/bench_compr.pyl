@@ -1,0 +1,52 @@
+# bench_compr — C4 推导式内联 A/B 专用
+import time
+
+N = 200000
+
+
+def best_of(fn):
+    best = 1e9
+    r = None
+    for _ in range(3):
+        t0 = time.time()
+        r = fn()
+        dt = time.time() - t0
+        if dt < best:
+            best = dt
+    return best, r
+
+
+base = 100  # 外层变量直读（内联收益核心路径）
+
+
+def list_comp():
+    return [x + base for x in range(N)]
+
+
+def list_comp_plain():
+    return [x * 2 for x in range(N)]
+
+
+def dict_comp():
+    return {x: x % 7 for x in range(N // 2)}
+
+
+def nested_comp():
+    return [[y * z for y in range(6)] for z in range(N // 400)]
+
+
+def comp_filter():
+    return [x for x in range(N) if x % 3 == 0]
+
+
+t, c1 = best_of(list_comp)
+print('compr_outer=%.6f' % t)
+t, c2 = best_of(list_comp_plain)
+print('compr_plain=%.6f' % t)
+t, c3 = best_of(dict_comp)
+print('compr_dict=%.6f' % t)
+t, c4 = best_of(nested_comp)
+print('compr_nested=%.6f' % t)
+t, c5 = best_of(comp_filter)
+print('compr_filter=%.6f' % t)
+print('chk=%d.%d.%d' % (len(c1), len(c2), sum(v % 7 for v in c3.values())))

@@ -126,6 +126,7 @@ struct FnState {
   bool is_class_body = false;
   bool ann_thunk = false;      // 本函数是注解 thunk（typing 轮阶段 5）：允许直接捕获类体父作用域的局部名
   bool tp_wrapper = false;     // 本函数是带类型参数的 def / class 的匿名包装（阶段 6）：其中的 def / class 照常编译
+  int compr_depth = 0;         // 批次5C-C4：当前打开的内联推导式层数（≥2 时更深者回落闭包旧路径）
   Str* name = nullptr;
   RegWater nregs;
   uint32_t cur_line = 1;
@@ -2262,9 +2263,99 @@ struct Codegen {
   }
 
   // ============ 推导式 ============
+  // 批次5C-C4：内联兜底判定——本层作用域（元素 + 各 for/if 子句）含 yield/await（NK_Yield，
+  // op=2 为 parser 的 await 脱糖同节点）、海象或 Lambda → 闭包旧路径。海象保持闭包 quirk
+  // （绑定不入外层函数局部——内联下 store_name 会落 SETGLOBAL 偏离基线行为，兜底最稳）。
+  // 🔴Lambda 必须兜底：内联的追加目标局部循环后摘除、寄存器让给临时槽，而体内 lambda 的
+  // 开上值仍指着该槽（闭包模型里子帧退出即关上值，内联后无子帧可关）——冒烟实锤 lambda
+  // 读到后续 print 的临时值。类体不走内联：内联直读父局部会绕过类体硬作用域边界（类体名
+  // 对推导式不可见——capture_upval 同一规则的直读旁路）。
+  // 🔴入口必须显式走元素+子句（根节点本身就是 NK_Comp，通用下钻会把它当嵌套作用域跳过）
+  static bool compr_node_fallback(Node* n) {  // 不进入 NK_Comp——嵌套推导式由其自身判定
+    if (!n) return false;
+    switch (n->kind) {
+      case NK_Yield: case NK_Walrus: case NK_Lambda:
+        return true;
+      case NK_Comp: case NK_Def: case NK_Class:
+        return false;
+      default: break;
+    }
+    if (compr_node_fallback(n->a) || compr_node_fallback(n->b) ||
+        compr_node_fallback(n->c) || compr_node_fallback(n->d))
+      return true;
+    for (Node* k : n->kids)
+      if (compr_node_fallback(k)) return true;
+    return false;
+  }
+  bool compr_scope_fallback(Node* e) {
+    if (compr_node_fallback(e->a)) return true;
+    for (Node* cl : e->kids)
+      if (compr_node_fallback(cl)) return true;
+    return false;
+  }
+
+  // 批次5C-C4（PEP 709 型）：list/set/dict 推导式内联进父函数——免子 FnState+CLOSURE+CALL，
+  // 外层名字从上值捕获变直读父局部。@acc 与循环目标变父层寄存器：
+  // - 目标名已是父局部 → 遮蔽（旧值存临时，循环后恢复——PEP 709 save/restore 语义）
+  // - 目标名非父局部 → 追加父局部（循环后摘除；仅内联推导式会中途追加 locals——嵌套 LIFO 保序）
+  // 元素表达式与条件直接经 compr_loops 编进父流（C3 的 FORPREP/FORLOOP 骨架原样复用）
+  int gen_compr_inline(FnState* fs, Node* e, bool is_dict) {
+    std::vector<Node*> targets;
+    for (Node* cl : e->kids)
+      if (cl->kind == NK_CompFor) collect_targets(cl->a, targets);
+    struct Shadow { uint8_t reg; uint8_t save_reg; };
+    std::vector<Shadow> shadows;
+    std::vector<Str*> appended;
+    std::vector<Str*> ungdecl;  // 临时摘除 global_decl 的目标名（循环后恢复全局性）
+    int acc = fs->reg();
+    std::set<Str*> b1;
+    std::vector<Str*> o1;
+    for (Node* t : targets) {
+      o1.clear();
+      b1.clear();
+      bind_name_into(t, b1, o1);  // 目标名直接收集（同闭包路径——collect_bound 不处理表达式节点）
+      for (Str* s : o1) {
+        // 🔴global_decl 优先于 find_local（resolve 首查）——模块级赋值目标全在 global_decl
+        // （模块作用域=全局），不摘除则推导式目标落 SETGLOBAL（冒烟实锤：循环变量直接改写
+        // 同名全局）。CPython 3.12 PEP 709 同语义：推导式目标是外层帧快速局部，非全局
+        if (fs->global_decl.count(s)) {
+          fs->global_decl.erase(s);
+          ungdecl.push_back(s);
+        }
+        LocalVar* lv = fs->find_local(s);
+        if (lv) {  // 遮蔽：旧值存临时（槽位复用——上值捕获透明）
+          uint8_t reg = lv->reg;
+          int sr = fs->reg();
+          fs->emit(mk_iABC(OP_MOVE, sr, reg, 0));
+          shadows.push_back({reg, (uint8_t)sr});
+        } else {   // 追加新局部（reg = 新水位槽；循环后摘除）
+          int r = fs->reg();
+          fs->locals.push_back({s, (uint8_t)r, false});
+          appended.push_back(s);
+        }
+      }
+    }
+    if (is_dict) fs->emit(mk_iABC(OP_NEWDICT, acc, 0, 0));
+    else if (e->setlike) fs->emit(mk_iABC(OP_NEWSET, acc, 0, 0));
+    else fs->emit(mk_iABC(OP_NEWLIST, acc, 0, 0));
+    fs->compr_depth++;
+    compr_loops(fs, e, 0, acc);
+    fs->compr_depth--;
+    if (err.msg.size()) return 0;
+    for (size_t i = shadows.size(); i-- > 0; )  // 逆序恢复遮蔽槽
+      fs->emit(mk_iABC(OP_MOVE, shadows[i].reg, shadows[i].save_reg, 0));
+    for (size_t i = appended.size(); i-- > 0; )  // 逆序摘除追加局部（嵌套内联 LIFO 保序）
+      fs->locals.pop_back();
+    for (Str* s : ungdecl) fs->global_decl.insert(s);  // 恢复全局性（推导式目标不改变外层绑定性质）
+    return acc;
+  }
+
   int gen_compr(FnState* fs, Node* e) {
     bool is_gen = e->star;
     bool is_dict = e->paren_tuple;
+    // 批次5C-C4：list/set/dict 推导式优先内联（生成器表达式保持闭包——须独立帧；深度 ≥3 回落）
+    if (!is_gen && !fs->is_class_body && fs->compr_depth < 2 && !compr_scope_fallback(e))
+      return gen_compr_inline(fs, e, is_dict);
     char nm[32];
     snprintf(nm, sizeof(nm), "<compr%d>", compr_counter++);
     FnState child(fs->vm);
