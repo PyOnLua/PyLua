@@ -3967,6 +3967,12 @@ def _tnames_uncached(t):
         return set()
     if t in ('Any', 'object', '...'):
         return {'Any'}
+    parts = _split_top(t)
+    if len(parts) > 1:  # 顶层 '|'（及顶层逗号）：先拆联合再逐支解析（旧版先找 '[' → 截成 {'list'}）
+        names = set()
+        for part in parts:
+            names |= _tnames(part.strip())
+        return names
     i = t.find('[')
     if i > 0 and t.endswith(']'):
         head = t[:i].strip()

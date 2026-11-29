@@ -285,6 +285,8 @@ def _type_repr(a):
 
 class GenericAlias:
     """list[int] 之类泛型别名（origin=内建容器，args=参数元组）。"""
+    __unpacked__ = False  # CPython GenericAlias 公开属性（get_type_hints/annotationlib 读取）
+
     def __init__(self, origin, args):
         self.__origin__ = origin
         self.__args__ = args if isinstance(args, tuple) else (args,)
@@ -295,6 +297,10 @@ class GenericAlias:
     def __getattr__(self, name):
         # 未定义的属性转发到 origin（CPython 同：list[int].append / .__module__ / .__len__）
         return getattr(self.__origin__, name)
+
+    def __call__(self, *args, **kw):
+        # list[int]([1]) → list([1])（CPython GenericAlias 可调用，转发 origin）
+        return self.__origin__(*args, **kw)
 
     def __mro_entries__(self, bases):
         # 作基类时展开为 (origin,)——class IO(Generic[T]) 的基类解析（CPython types.GenericAlias 同）
