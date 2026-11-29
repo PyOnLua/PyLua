@@ -453,6 +453,8 @@ Module* pyl_import_module(VM& vm, Str* name) {
         free(src);
         pyl_error(vm, EXC_IMPORT, "compilation failed for module '%s'", name->data);
       }
+      free(src);  // 源码已消费：先释放再落 .plc（序列化 OOM longjmp 不再泄漏）
+      src = nullptr;
       // 尝试写邻位 .plc（目录可写性只判一次：失败即 memo，进程内不再尝试）
       if (!from_archive && !plc_path.empty() && plc_cache_enabled()) {
         size_t sl = found.find_last_of("/\\");
@@ -462,9 +464,10 @@ Module* pyl_import_module(VM& vm, Str* name) {
           if (!ok) plc_remember_bad(dir);  // 只读目录/权限——记住，不再反复试
         }
       }
+    } else {
+      free(src);
+      src = nullptr;
     }
-    free(src);
-    src = nullptr;  // R12：规范 §8 释放后置空
     std::string pkgdir;
     if (is_pkg) {  // __path__ = 目录包根（按末个 '/' 截断——.pyl/.py 两后缀通吃）
       size_t sl = found.rfind('/');
