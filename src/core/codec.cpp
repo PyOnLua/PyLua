@@ -699,11 +699,26 @@ static Str* win_stateful_decode(VM& vm, const uint8_t* p, uint32_t n, uint32_t c
     uint32_t seg_end = pos + 1;  // 本段到下一个控制字节之前（起点自身若是控制字节，算在本段开头）
     while (seg_end < n && p[seg_end] != 0x1b && p[seg_end] != 0x0e && p[seg_end] != 0x0f) seg_end++;
     uint32_t lim = seg_end - pos;
+    // 指数探测上界：坏字节密集时把"整段尝试"从 O(剩余长度) 降为 O(常数)，
+    // 避免每个坏字节都复制/转码整个剩余段（O(n²)）。命中长度在字符边界内二分即可。
+    if (lim > 256) {
+      uint32_t k = 0;
+      while (k < lim) {
+        uint32_t nxt = k == 0 ? 256 : (k * 2 < lim ? k * 2 : lim);
+        if (attempt(pos, nxt, false) == 1) {
+          k = nxt;
+          if (k == lim) break;
+        } else {
+          lim = nxt;  // 上界：最大有效前缀 ≤ nxt
+          break;
+        }
+      }
+    }
     if (attempt(pos, lim, true) == 1) {
-      scan_state(pos, seg_end);
-      pos = seg_end;
+      scan_state(pos, pos + lim);
+      pos += lim;
       // 段边界续解：下一字节是控制字节。日文族自带模式切换、不需前缀；韩 / 中族后续的 SO 要靠 G1 指示
-      if (!jp) set_carry_mid();
+      if (!jp || pos < seg_end) set_carry_mid();
       continue;
     }
     // 段内有错：找最大有效前缀。
