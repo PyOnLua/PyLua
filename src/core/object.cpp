@@ -2252,6 +2252,11 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
             Value gargs[1] = {obj};
             return try_call_swallows(vm, w->a, gargs, 1, 1, ATTR, out);
           }
+          // 非数据描述符（classmethod/staticmethod/普通函数）优先级低于实例字典（CPython 同）
+          if (in->attrs) {
+            Value av;
+            if (dict_get_str(vm, in->attrs, name, &av)) { *out = av; return true; }
+          }
           if (w->kind == W_CLASSMETHOD) { *out = bind_method(vm, v_ptrv(in->type), w->a); return true; }
           *out = w->a;  // staticmethod / property 对象本身
           return true;
