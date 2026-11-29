@@ -95,8 +95,16 @@ Value lru_call(VM& vm, uint32_t func_idx, int nargs, Dict* kw) {
     }
   }
   c->misses++;
+  if (c->maxsize == 0)  // maxsize=0：CPython 不缓存任何结果（旧版总会留下 1 项）
+    return pyl_call_kw(vm, c->fn, vm.co->stack + func_idx + 1, (uint32_t)nargs, kw);
   Value r = pyl_call_kw(vm, c->fn, vm.co->stack + func_idx + 1, (uint32_t)nargs, kw);
   if (v_is_ptr(r)) gc_keep_push(vm, v_ptr(r));  // 结果跨下方 map 插入窗
+  {
+    // 递归重入同键：内层调用已把同键槽位写入 map；外层再插会覆盖槽下标，
+    // 旧槽滞留链表（count 失真、淘汰链损坏）。检测到即直接返回外层结果。
+    Value exist;
+    if (dict_get(vm, c->map, key, &exist)) return r;
+  }
   // 淘汰（有界且满）：摘头 + map 删键。dict_del 可重入（实例键 __eq__）——淘汰槽的 key先入保活表再删
   if (c->maxsize >= 0 && c->count >= (uint64_t)c->maxsize && c->head >= 0) {
     int32_t victim = c->head;
@@ -157,8 +165,9 @@ static Value m_lru_cache_info(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)args_base;
   (void)nargs;
   LruCache* c = (LruCache*)v_ptr(MSELF);
+  // CPython CacheInfo 字段序：(hits, misses, maxsize, currsize)
   Value kv[4] = {pyl_int(vm, (int64_t)c->hits), pyl_int(vm, (int64_t)c->misses),
-                 pyl_int(vm, (int64_t)c->count), pyl_int(vm, c->maxsize)};
+                 pyl_int(vm, c->maxsize), pyl_int(vm, (int64_t)c->count)};
   return v_ptrv(pyl_new_tuple(vm, kv, 4));
 }
 
