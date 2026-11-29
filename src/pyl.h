@@ -124,6 +124,15 @@ enum Op : uint8_t {
   // 原位变体（k 位在 iAsBx 编码中与 Bx 位重叠不可用——**+= 形态语义（__iXxx__ 优先）
   // 需独立操作码**；数值操作数两路恒同（inplace 对非指针恒回落 pyl_arith）
   OP_IADDI, OP_ISUBI, OP_IMULI,
+  // 批次5C-C3（2026-11-29，尾加）：range 循环寄存器化（Lua FORPREP/FORLOOP 同型）——
+  // 每循环入口省 Range+Iter 两次 GC 分配。FORPREP iAsBx {A=源槽 sBx=空循环跳转偏移}：
+  // 源=T_RANGE 则 A..A+2 落 cur/stop/step 三状态槽（数值模式）并做空循环短路；
+  // 否则 pyl_getiter 物化 Iter 入 A（通用模式——range 重绑/自定义 __iter__ 照常）。
+  // FORLOOP iABC {A=状态块 B=循环变量槽}：数值模式 int48 直步进（__int128 越界升箱恒稳写）；
+  // 通用模式 pyl_iternext。有值 pc+=1 跳过紧随的 JMP exit 进循环体、耗尽落入该 JMP（skip-next
+  // 协议同 FORITER/C1 融合比较——FORLOOP 后必须紧跟一条 JMP）；回边挂 prof_sample（cProfile
+  // 采样安全点）
+  OP_FORPREP, OP_FORLOOP,
   OP_COUNT
 };
 
