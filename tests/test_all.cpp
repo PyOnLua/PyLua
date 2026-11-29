@@ -2627,6 +2627,20 @@ static void test_str_fastsearch() {
   CHECK(fastsearch("abc", 3, "abc", 3, 0, FAST_COUNT) == -1);
 }
 
+static void test_str_slice_bounds() {
+  // P-3 回归：lo > hi 的正向切片必须为空串（hi-lo 为负，旧快路径按 uint32 巨长分配）
+  VM* vm = vm_create();
+  Dict* env = pyl_new_dict(*vm);
+  uint32_t pe = gc_pin(*vm, v_ptrv(env));
+  auto run = [&](const char* s) {
+    return pyl_run_source_env(*vm, s, (uint32_t)strlen(s), "<slice-test>", env);
+  };
+  CHECK(run("s = 'abcde'\nassert s[5:2] == ''\nassert s[4:2] == ''\nassert s[0:5] == 'abcde'\n") == 0);
+  CHECK(run("s = 'a' + '中' * 3 + 'b'\nassert s[1:4] == '中' * 3\nassert s[4:1] == ''\n") == 0);
+  gc_unpin(*vm, pe);
+  vm_destroy(vm);
+}
+
 static uint32_t test_crc32(const uint8_t* p, size_t n) {
   uint32_t c = 0xFFFFFFFFu;
   for (size_t i = 0; i < n; i++) {
@@ -2850,6 +2864,7 @@ int main(int argc, char** argv) {
     {"plc_meta_roundtrip", test_plc_meta_roundtrip},
     {"memview_gc", test_memview_gc},
     {"str_fastsearch", test_str_fastsearch},
+    {"str_slice_bounds", test_str_slice_bounds},
     {"dict_del_cursor", test_dict_del_cursor},
     {"float_repr", test_float_repr},
     {"bytecode_audit_bounds", test_bytecode_audit_bounds},
