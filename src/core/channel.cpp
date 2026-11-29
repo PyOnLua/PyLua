@@ -399,7 +399,9 @@ static Value n_spawn(VM& vm, uint32_t ab, int nargs, Dict*) {
   th->tid = 0;
   ThreadImpl* ti = nullptr;  // R12：规范 §8 创建即 nullptr
   int tid;
+  bool spawn_fail = false;
   { std::lock_guard<std::mutex> g(g_m);
+    std::vector<int> tcids = cids;  // 线程实参副本：构造失败时 cids 仍可用于回滚
     tid = g_next_id++;
     ti = new ThreadImpl();
     ti->daemon = daemon;
@@ -407,14 +409,37 @@ static Value n_spawn(VM& vm, uint32_t ab, int nargs, Dict*) {
     // 写端生命周期绑定 + 在途 cid 引用预留
     for (int cid : cids)
       if (ChanImpl* c = chan_find(cid)) { c->refs++; c->writers++; c->ever_bound = true; }
+#ifdef __cpp_exceptions
+    try {
+      ti->th = std::thread(thread_body, std::string(mod->data, mod->len),
+                           std::string(qual->data, qual->len),
+                           std::string(args_ser->data, args_ser->len),
+                           std::move(tcids), std::string(sd), ti);
+    } catch (...) {
+      spawn_fail = true;
+      // 回滚：写端计数/引用与注册表项（旧版异常穿透后 writers 永久锁死）
+      for (int cid : cids)
+        if (ChanImpl* c = chan_find(cid)) {
+          if (c->writers > 0) c->writers--;
+          if (c->refs > 0) c->refs--;
+        }
+      g_threads.erase(tid);
+      delete ti;
+      ti = nullptr;
+    }
+#else
     ti->th = std::thread(thread_body, std::string(mod->data, mod->len),
                          std::string(qual->data, qual->len),
                          std::string(args_ser->data, args_ser->len),
-                         std::move(cids), std::string(sd), ti);
-    ti->started = true;
-    // 引用计数 = 2：线程自持 1 + 交付给 th 的句柄 1
-    ti->refs = 2;
+                         std::move(tcids), std::string(sd), ti);
+#endif
+    if (!spawn_fail) {
+      ti->started = true;
+      // 引用计数 = 2：线程自持 1 + 交付给 th 的句柄 1
+      ti->refs = 2;
+    }
   }
+  if (spawn_fail) pyl_error(vm, EXC_RUNTIME, "cannot start thread");
   th->tid = tid;
   return v_ptrv(th);
 }
