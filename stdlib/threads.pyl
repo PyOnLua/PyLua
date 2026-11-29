@@ -81,7 +81,8 @@ def is_alive(t):
 
 # 设计约束（C14）：本模块**零 async def**——arecv/ajoin 为纯同步函数，直接返回（可能已完成
 # 的）Future：就绪路径立即 set_result/set_exception（await 一拍后恢复）；挂起路径
-# 登记 _WATCH[obj] = (fut, kind)，由 _drain 在事件循环轮首做结果变换并完成 Future。
+# 登记 _WATCH[obj] = [(fut, kind), ...]（同一 channel/thread 可多等待者，旧版单槽覆盖 →
+# 先注册者永久挂死），由 _drain 在事件循环轮首做结果变换并完成 Future。
 # 目标函数调用经 native __th_call 展开、接线经 __th_wrap_list——均为压缩 bootstrap
 # 末模块的编译足迹（规避存量 codegen 跨编译单元寄存器基址泄漏缺陷，
 # 见 tests/await_regs_bug_repro.pyl；模块内 async def/星号调用/推导式会把泄漏
@@ -90,24 +91,42 @@ _WATCH = {}
 
 def _drain():
     for obj in list(_WATCH.keys()):
-        ent = _WATCH.pop(obj)
-        fut, kind = ent[0], ent[1]
-        if fut.done():
+        ent = _WATCH.get(obj)
+        if not ent:
+            _WATCH.pop(obj, None)
+            continue
+        # 已取消/已完成的等待者先摘除（Task.cancel 会取消其 Future，事件迟到时不再写入）
+        while ent and ent[0][0].done():
+            ent.pop(0)
+        if not ent:
+            _WATCH.pop(obj, None)
             continue
         r = __th_watch(obj)
         if r is None:
-            _WATCH[obj] = ent
             continue
+        fut, kind = ent[0][0], ent[0][1]
         if kind == 'c':
             if r is False:
-                fut.set_exception(Closed('channel closed'))
+                exc = Closed('channel closed')
+                _WATCH.pop(obj, None)
+                for f, k in ent:
+                    if not f.done():
+                        f.set_exception(exc)
             else:
-                fut.set_result(serialize.loads(r))
+                ent.pop(0)  # 一条消息只唤醒一个等待者；其余继续等
+                if not ent:
+                    _WATCH.pop(obj, None)
+                if not fut.done():
+                    fut.set_result(serialize.loads(r))
         else:
-            if not r[0]:
-                fut.set_exception(RuntimeError('thread failed: ' + r[1]))
-            else:
-                fut.set_result(serialize.loads(r[1]))
+            _WATCH.pop(obj, None)  # 线程终结：所有等待者同结果
+            for f, k in ent:
+                if f.done():
+                    continue
+                if not r[0]:
+                    f.set_exception(RuntimeError('thread failed: ' + r[1]))
+                else:
+                    f.set_result(serialize.loads(r[1]))
 
 def _waiting():
     return len(_WATCH) > 0
@@ -116,13 +135,14 @@ asyncio._threads_drain = _drain
 asyncio._threads_waiting = _waiting
 
 def arecv(ch):
-    """await 接收：channel 有消息或关闭（threads.Closed）时恢复（返回 Future）。"""
+    """await 接收：channel 有消息或关闭（threads.Closed）时恢复（返回 Future）。
+    就绪即关闭/失败同样返回已置异常的 Future——同步 raise 会在 gather() 建任务前炸穿调用方。"""
     r = __th_watch(ch)
     fut = asyncio.get_event_loop().create_future()
     if r is None:
-        _WATCH[ch] = (fut, 'c')
+        _WATCH.setdefault(ch, []).append((fut, 'c'))
     elif r is False:
-        raise Closed('channel closed')
+        fut.set_exception(Closed('channel closed'))
     else:
         fut.set_result(serialize.loads(r))
     return fut
@@ -132,9 +152,9 @@ def ajoin(t):
     r = __th_watch(t)
     fut = asyncio.get_event_loop().create_future()
     if r is None:
-        _WATCH[t] = (fut, 't')
+        _WATCH.setdefault(t, []).append((fut, 't'))
     elif not r[0]:
-        raise RuntimeError('thread failed: ' + r[1])
+        fut.set_exception(RuntimeError('thread failed: ' + r[1]))
     else:
         fut.set_result(serialize.loads(r[1]))
     return fut
