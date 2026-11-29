@@ -39,7 +39,8 @@ def islice(it, *args):
                 return
             skipped = skipped + 1
     i = 0
-    while stop is None or i < stop:  # 先判界再拉取：达 stop 即停，不预取下一个
+    limit = None if stop is None else stop - start  # 游标从 start 起算：上界须扣掉已跳过的 start
+    while limit is None or i < limit:  # 先判界再拉取：达 stop 即停，不预取下一个
         try:
             x = next(it)
         except StopIteration:
