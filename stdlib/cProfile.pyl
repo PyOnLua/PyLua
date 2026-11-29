@@ -44,7 +44,17 @@ class Profile:
     def runctx(self, cmd, globals, locals):
         self.enable()
         try:
-            exec(cmd, globals, locals)
+            if globals is locals:
+                exec(cmd, globals)
+            else:
+                # PyLua exec() 尚无独立 locals 形参：以 globals 副本 + locals 覆盖执行，
+                # 再把结果回写（cProfile.run() 走同 dict 路径，此分支仅为 runctx 兼容近似）
+                env = dict(globals)
+                env.update(locals)
+                exec(cmd, env)
+                for k in env:
+                    if k in locals or k not in globals:
+                        locals[k] = env[k]
         finally:
             self.disable()
         return self
