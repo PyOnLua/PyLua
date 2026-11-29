@@ -987,16 +987,9 @@ static void re_compute_info(RegexProg& prog, const RNode& ast) {
                  cnt == prog.prefix.size();
 }
 
-// ---------------- 执行器 ----
-// 递归回溯；抛错需要 VM——经线程局部槽保存（嵌套 re 调用保存/恢复）。
-static VM*& re_vm_slot() { static thread_local VM* v = nullptr; return v; }
-struct ReVmGuard {
-  VM* saved;
-  explicit ReVmGuard(VM& vm) : saved(re_vm_slot()) { re_vm_slot() = &vm; }
-  ~ReVmGuard() { re_vm_slot() = saved; }
-};
-
+// ---------------- 执行器 ----------------
 struct RexCtx {
+  VM* vm = nullptr;  // 报错入口（显式传递；旧 thread_local+ReVmGuard 在 longjmp 后留悬垂指针）
   const uint8_t* s;
   uint32_t n;
   const RegexProg* prog;
@@ -1026,7 +1019,7 @@ static bool rex_look(RexCtx& c, uint32_t pc, uint32_t sp) {
   bool neg = prog.code_y[pc] & 1, behind = prog.code_y[pc] & 2;
   uint32_t ncap = 2 * (c.prog->ngroups + 1);
   if (c.look_depth >= RE_LOOK_LIMIT)
-    pyl_error(*re_vm_slot(), EXC_RUNTIME, "regex lookaround nesting too deep");
+    pyl_error(*c.vm, EXC_RUNTIME, "regex lookaround nesting too deep");
   c.look_depth++;
   int32_t snap[512];
   for (uint32_t i = 0; i < ncap && i < 512; i++) snap[i] = c.caps[i];
@@ -1067,7 +1060,7 @@ static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {
   if (++c.steps - c.step_base > RE_STEP_LIMIT || (!c.per_start_reset && c.steps > c.step_total) ||
       ++c.depth > RE_DEPTH_LIMIT) {
     c.depth--;
-    pyl_error(*re_vm_slot(), EXC_RUNTIME,
+    pyl_error(*c.vm, EXC_RUNTIME,
               "regex backtrack/depth limit exceeded (pathological pattern?)");
   }
   const RegexProg& prog = *c.prog;
@@ -1220,7 +1213,6 @@ struct SubjV { const char* p; uint32_t n; bool is_b; };
 constexpr uint64_t RE_STEP_PER_POS = 1024;
 
 static bool re_search_from(VM& vm, const RegexProg& prog, const SubjV& s, uint32_t start, int32_t* caps) {
-  ReVmGuard g(vm);
   if (start > s.n) start = s.n;
   const uint32_t plen = (uint32_t)prog.prefix.size();
   if (s.n - start < prog.min_len) return false;
@@ -1237,6 +1229,7 @@ static bool re_search_from(VM& vm, const RegexProg& prog, const SubjV& s, uint32
   const bool may_empty = prog.min_len == 0;
   const uint32_t limit = may_empty ? s.n : s.n - prog.min_len;
   RexCtx ctx;
+  ctx.vm = &vm;
   ctx.s = (const uint8_t*)s.p;
   ctx.n = s.n;
   ctx.prog = &prog;
@@ -1330,8 +1323,8 @@ static Value re_do_match(VM& vm, Regex* re, Value subj, int mode) {
   bool ok = false;
   if (sv.n < prog->min_len) return VAL_NONE;
   if (mode == 0 || mode == 2) {
-    ReVmGuard g(vm);
     RexCtx ctx;
+    ctx.vm = &vm;
     ctx.s = (const uint8_t*)sv.p;
     ctx.n = sv.n;
     ctx.prog = prog;
