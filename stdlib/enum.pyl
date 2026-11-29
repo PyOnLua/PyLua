@@ -178,26 +178,52 @@ class IntEnum(Enum):
             return self._value_ >= other._value_
         return self._value_ >= other
 
+    @staticmethod
+    def _iv(o):
+        return o._value_ if isinstance(o, IntEnum) else o
+
     def __add__(self, other):
-        return self._value_ + other
+        return self._value_ + IntEnum._iv(other)
 
     def __sub__(self, other):
-        return self._value_ - other
+        return self._value_ - IntEnum._iv(other)
 
     def __mul__(self, other):
-        return self._value_ * other
+        return self._value_ * IntEnum._iv(other)
 
     def __floordiv__(self, other):
-        return self._value_ // other
+        return self._value_ // IntEnum._iv(other)
 
     def __mod__(self, other):
-        return self._value_ % other
+        return self._value_ % IntEnum._iv(other)
 
     def __truediv__(self, other):
-        return self._value_ / other
+        return self._value_ / IntEnum._iv(other)
 
     def __pow__(self, other):
-        return self._value_ ** other
+        return self._value_ ** IntEnum._iv(other)
+
+    # 反射算子：int +/× 成员时左操作数 NotImplemented → 落到这里（旧版缺失 → TypeError）
+    def __radd__(self, other):
+        return IntEnum._iv(other) + self._value_
+
+    def __rsub__(self, other):
+        return IntEnum._iv(other) - self._value_
+
+    def __rmul__(self, other):
+        return IntEnum._iv(other) * self._value_
+
+    def __rfloordiv__(self, other):
+        return IntEnum._iv(other) // self._value_
+
+    def __rmod__(self, other):
+        return IntEnum._iv(other) % self._value_
+
+    def __rtruediv__(self, other):
+        return IntEnum._iv(other) / self._value_
+
+    def __rpow__(self, other):
+        return IntEnum._iv(other) ** self._value_
 
     def __neg__(self):
         return -self._value_
@@ -251,9 +277,14 @@ class Flag(Enum):
             value = value & mask  # ~R 走这里（补域内取反）
         if value & mask != value:
             return None
+        # 复合结果已是既有成员（R|R、符号组合）→ 返回规范单例（旧版每次新建 → 恒等/相等失败）
+        m = cls._value2member_map_.get(value)
+        if m is not None:
+            return m
         obj = object.__new__(cls)
         obj._name_ = None
         obj._value_ = value
+        cls._value2member_map_[value] = obj  # 伪成员缓存：同值复合结果恒为同一对象（CPython _create_pseudo_member_ 同型）
         return obj
 
     def _flag_names_(self):
