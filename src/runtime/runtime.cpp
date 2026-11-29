@@ -1040,7 +1040,7 @@ struct ScratchMem {
 constexpr int SCRATCH_MAX_N = 1 << 24;
 
 static Value nat_make(VM& vm, uint8_t kind, uint8_t strict, Value fn, Value sentinel,
-                      int32_t n, const Value* its);  // 定义在 n_iter 前（natiter_next 邻位）
+                      int32_t n, const Value* its, int64_t aux = 0);  // 定义在 n_iter 前
 
 static Value n_map(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs < 2)  // fn + 至少一个可迭代（CPython 文案实测带句尾点）
@@ -1218,13 +1218,17 @@ static Value n_slice(VM& vm, uint32_t args_base, int nargs, Dict*) {
 // 函数/谓词抛 StopIteration = 耗尽（CPython list(map(lambda x: next(iter([])), [1,2])) 实测得
 // [] 不传播——消费端把该 StopIteration 视作迭代结束）
 static Value nat_make(VM& vm, uint8_t kind, uint8_t strict, Value fn, Value sentinel,
-                      int32_t n, const Value* its) {
-  NatIter* it = (NatIter*)gc_alloc(vm, T_NATITER,
-                                   sizeof(NatIter) + sizeof(Value) * (size_t)(n > 0 ? n : 0));
+                      int32_t n, const Value* its, int64_t aux) {
+  size_t total = sizeof(NatIter) + sizeof(Value) * (size_t)(n > 0 ? n : 0);
+  NatIter* it = (NatIter*)gc_alloc(vm, T_NATITER, total);
+  // 半建窗防御（pyl_new_coroutine_tmp 同范式）：gc_alloc 不清零且对象已上 GC 链，字段
+  // 写全之前若被 trav 扫到，n/its 是垃圾会越界。清零后 n=0 → trav 空转
+  memset((char*)it + sizeof(GCObject), 0, total - sizeof(GCObject));
   it->kind = kind;
   it->strict = strict;
   it->fn = fn;
   it->sentinel = sentinel;
+  it->aux = aux;   // 批次5E-#7：enumerate 下一序号 / reversed 当前下标
   it->n = n;
   Value* p = ni_its(it);
   for (int32_t i = 0; i < n; i++) p[i] = its[i];
@@ -1321,6 +1325,35 @@ bool natiter_next(VM& vm, Value self, Value* out) {
       *out = v_ptrv(pyl_new_tuple(vm, args, (uint32_t)it->n));
       sc.release(vm);
       return true;
+    }
+    case 5: {  // enumerate（批次5E-#7 惰性化）：its[0]=子迭代器，aux=下一序号
+      Value a;
+      if (!pyl_iternext(vm, its[0], &a)) return false;
+      s.keep(a);
+      int64_t idx = it->aux;
+      if (idx == INT64_MAX)  // CPython：序号越过 int64 报错
+        pyl_error(vm, EXC_OVERFLOW, "enumerate counter overflow");
+      it->aux = idx + 1;
+      Value kv[2] = {pyl_int(vm, idx), a};
+      s.keep(kv[0]);  // pyl_int 超 int48 会分配——建 tuple 前挂根
+      *out = v_ptrv(pyl_new_tuple(vm, kv, 2));
+      return true;
+    }
+    case 6: {  // reversed（批次5E-#7 惰性化）：its[0]=定宽序列，aux=当前下标（-1=耗尽）
+      int64_t idx = it->aux;
+      if (idx < 0) return false;
+      it->aux = idx - 1;
+      Value seq = its[0];
+      GCObject* o = v_ptr(seq);
+      // 每次取都按当前长度校验（CPython list_reverseiterator 同）：迭代中途缩容
+      // （del/pop/clear）会让下标越界，直读 items[idx] 即读已释放或垃圾区
+      switch (o->tt) {
+        case T_LIST: { List* L = (List*)o; if (idx >= (int64_t)L->size) return false; *out = L->items[idx]; return true; }
+        case T_TUPLE: { Tuple* T = (Tuple*)o; if (idx >= (int64_t)T->len) return false; *out = T->items[idx]; return true; }
+        case T_BYTES: { Bytes* B = (Bytes*)o; if (idx >= (int64_t)B->len) return false; *out = v_int48(B->data[idx]); return true; }
+        case T_BYTEARRAY: { ByteArray* A = (ByteArray*)o; if (idx >= (int64_t)A->size) return false; *out = v_int48(A->data[idx]); return true; }
+        default: return false;  // 构造时只放行四种（见 n_reversed）
+      }
     }
     default: {  // callable iterator：fn() == sentinel 即停（== 走 pyl_eq 全语义）
       Value d0 = VAL_NONE;
@@ -2394,10 +2427,33 @@ static Value n_sorted(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   pyl_call_kw(vm, sortm, nullptr, 0, kw);
   return v_ptrv(l);
 }
+// reversed（批次5E-#7 惰性化）：定宽内建序列（list/tuple/bytes/bytearray）返回**惰性**
+// 反向迭代器（下标从 len-1 递减，每次 O(1)），不再整体物化+反转——无限/巨源与 CPython 同型
+// 可用（原实现对巨大源直接 OOM、对无限源永不返回）。其余类型（str 需码点寻址、range 长度可
+// 超 int64、dict/set/生成器/自定义）保持原急切物化路径，行为零变化（只优化、不收窄可接受域）
 static Value n_reversed(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
+  Value src = ARG(0);
+  int64_t len = -1;
+  if (v_is_ptr(src)) {
+    GCObject* o = v_ptr(src);
+    switch (o->tt) {
+      case T_LIST:      len = (int64_t)((List*)o)->size; break;
+      case T_TUPLE:     len = (int64_t)((Tuple*)o)->len; break;
+      case T_BYTES:     len = (int64_t)((Bytes*)o)->len; break;
+      case T_BYTEARRAY: len = (int64_t)((ByteArray*)o)->size; break;
+      default: break;
+    }
+  }
+  if (len >= 0) {
+    RootScope s(vm);  // keepin: nat_make 内的 gc_alloc 可触发 GC（分配补救/周期性），
+                      // 分类器视 gc_alloc 为不重入故判"无 GC 点"，但 src 是栈上实参
+                      // 之外唯一的活引用——保住才能跨分配
+    s.keep(src);  // 序列跨 gc_alloc 挂根
+    return nat_make(vm, 6, 0, VAL_NONE, VAL_NONE, 1, &src, len - 1);
+  }
   Rooted<List*> l(vm, pyl_new_list(vm));  // 迭代源可为生成器：跨 resume 挂根
-  IterGuard ig(vm, ARG(0));  // 同 n_sorted：迭代器+当前元素双根
+  IterGuard ig(vm, src);  // 同 n_sorted：迭代器+当前元素双根
   Value out;
   while (true) {
     KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
@@ -2413,20 +2469,19 @@ static Value n_reversed(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return v_ptrv(l);
 }
+// enumerate（批次5E-#7 惰性化）：返回**惰性**迭代器，产出与 CPython 同型（(index, value) 元组）。
+// 🔴顺带对齐：start 非整数 → TypeError（原为静默 start=0；CPython "%s object cannot be
+// interpreted as an integer"）
 static Value n_enumerate(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
   int64_t start = 0;
-  if (nargs >= 2 && !v_as_int64(vm, ARG(1), &start)) start = 0;
-  Rooted<List*> out(vm, pyl_new_list(vm));
-  IterGuard ig(vm, ARG(0));  // it 挂根（2026-11-24 csv 轮审计：n_sorted/reversed 同修收编）
-  Value v;
-  while (true) {
-    KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
-    if (!ig.next(&v)) break;
-    Value kv[2] = {pyl_int(vm, start++), v};
-    list_push(vm, out, v_ptrv(pyl_new_tuple(vm, kv, 2)));
-  }
-  return v_ptrv(out);
+  if (nargs >= 2 && !v_as_int64(vm, ARG(1), &start))
+    pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer",
+              pyl_type_name(vm, ARG(1)));
+  RootScope s(vm);
+  Value it = pyl_getiter(vm, ARG(0));
+  s.keep(it);  // getiter 可跑用户 __iter__——建 NatIter 前先挂根
+  return nat_make(vm, 5, 0, VAL_NONE, VAL_NONE, 1, &it, start);
 }
 // min/max 共体（2026-11-26）：补 key=（按键比较、返回原值）与 default=（仅单可迭代形参——
 // 空序列返回之；多参形参给了报 TypeError）。原先两参被静默丢弃（min(xs, key=f) 退化成原值比较）。

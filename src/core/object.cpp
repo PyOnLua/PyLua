@@ -2155,6 +2155,8 @@ const char* pyl_type_name(VM& vm, Value v) {
         case 1: return "map";
         case 2: return "filter";
         case 3: return "zip";
+        case 5: return "enumerate";   // 批次5E-#7（本函数只供错误文案/诊断，不走 PrimKind）
+        case 6: return "reversed";    // 批次5E-#7
         default: return "callable_iterator";
       }
     default: return "object";
