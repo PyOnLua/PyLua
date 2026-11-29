@@ -953,7 +953,9 @@ struct ScratchMem {
   alignas(8) char inline_buf[1024];
   StrBuf sb;
   bool heap = false;
+  VM* vm_ = nullptr;
   void* get(VM& vm, size_t bytes) {
+    vm_ = &vm;
     if (bytes <= sizeof(inline_buf)) return inline_buf;
     sb.init();
     pyl_sb_register(vm, &sb);
@@ -967,6 +969,9 @@ struct ScratchMem {
     sb.free_buf(vm);
     heap = false;
   }
+  // 正常出口自动摘除登记：漏 release 会让 active_sbs 留下指向已销毁栈帧的悬垂项。
+  // longjmp 不跑析构——该路径由 pyl_sb_cleanup(owner) 统一摘除/释放。
+  ~ScratchMem() { if (vm_) release(*vm_); }
 };
 // 个数上限：暂存数组以 uint32 计容量，封顶 2^24 个（单个数组 ≤ 128MB）
 constexpr int SCRATCH_MAX_N = 1 << 24;
