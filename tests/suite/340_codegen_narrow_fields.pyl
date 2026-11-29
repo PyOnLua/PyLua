@@ -26,7 +26,7 @@ def gen(n):
 compile(gen(16000), "<ok>", "exec")
 print("ctl compiled")
 try:
-    compile(gen(17000), "<big>", "exec")
+    compile(gen(25000), "<big>", "exec")  # 5C-C2 后 x+1 省一条 LOADI，17000 已容不下又要越界：25000（新旧行为都在界外）
     print("big compiled (unexpected)")
 except SyntaxError as ex:
     print("big:", ex)

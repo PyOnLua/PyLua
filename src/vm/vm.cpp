@@ -40,6 +40,7 @@ static const char* opnames[OP_COUNT] = {
   "TOSTR",
   "TOREPR",
   "FCMPLT", "FCMPLE", "FCMPGT", "FCMPGE", "FCMPEQ", "FCMPNE",
+  "ADDI", "SUBI", "MULI", "IADDI", "ISUBI", "IMULI",
 };
 const char* op_name(Op op) { return op < OP_COUNT ? opnames[op] : "?"; }
 
@@ -2443,6 +2444,8 @@ enter_loop:;
     &&L_TOSTR,
     &&L_TOREPR,
     &&L_FCMPLT, &&L_FCMPLE, &&L_FCMPGT, &&L_FCMPGE, &&L_FCMPEQ, &&L_FCMPNE,
+    &&L_ADDI, &&L_SUBI, &&L_MULI,
+    &&L_IADDI, &&L_ISUBI, &&L_IMULI,
   };
 #endif
 
@@ -3365,6 +3368,122 @@ enter_loop:;
     }
     VM_CASE(CLOSE) close_upvals_from(vm, base + i_a(inst)); VM_BREAK();
 
+    // 批次5C-C2：立即数算术（iAsBx：A=dst B=src sBx=立即数 ±65535；k=1 原位语义同
+    // ADD 的 k 位）。快路径 int48 直算（越界回落后慢路径物化 v_int48(sBx) 走 pyl_arith）
+    VM_CASE(ADDI) {
+      uint32_t _a = i_a(inst);
+      Value bv = base[i_a(inst)];  // A=src+dst（B 字段是 iAsBx 立即数编码的一部分）
+      int64_t imm = i_sbx(inst);
+      bool done = false;
+      if (v_is_int(bv)) {
+        __int128 rr = (__int128)v_int(bv) + imm;
+        if (i_fits48((int64_t)rr)) { R(_a) = v_int48((int64_t)rr); done = true; }
+      } else if (v_is_double(bv)) {
+        R(_a) = v_dblv(v_dbl(bv) + (double)imm);
+        done = true;
+      }
+      if (done) { keep_trim(vm); VM_BREAK(); }
+      Value iv = v_int48(imm);  // 慢路径右操作数（±65535 恒在 int48 域）
+      pyl_arith(vm, OP_ADD, bv, iv, _a);  // 🔴k 位在 iAsBx 中=立即数 bit0，读它=按立即数奇偶误分派（base*0 曾跑成 base*=0）——原位走 IADDI
+      keep_trim(vm);
+      VM_BREAK();
+    }
+    VM_CASE(SUBI) {
+      uint32_t _a = i_a(inst);
+      Value bv = base[i_a(inst)];  // A=src+dst（B 字段是 iAsBx 立即数编码的一部分）
+      int64_t imm = i_sbx(inst);
+      bool done = false;
+      if (v_is_int(bv)) {
+        __int128 rr = (__int128)v_int(bv) - imm;
+        if (i_fits48((int64_t)rr)) { R(_a) = v_int48((int64_t)rr); done = true; }
+      } else if (v_is_double(bv)) {
+        R(_a) = v_dblv(v_dbl(bv) - (double)imm);
+        done = true;
+      }
+      if (done) { keep_trim(vm); VM_BREAK(); }
+      Value iv = v_int48(imm);
+      pyl_arith(vm, OP_SUB, bv, iv, _a);  // 🔴k 位不可读（同 ADDI）——原位走 ISUBI
+      keep_trim(vm);
+      VM_BREAK();
+    }
+    VM_CASE(MULI) {
+      uint32_t _a = i_a(inst);
+      Value bv = base[i_a(inst)];  // A=src+dst（B 字段是 iAsBx 立即数编码的一部分）
+      int64_t imm = i_sbx(inst);
+      bool done = false;
+      if (v_is_int(bv)) {
+        // 位宽护栏：|a|*|imm| > 2^62 不走 int48 直算（落慢路径升 bigint）
+        int64_t x = v_int(bv);
+        unsigned __int128 ux = x < 0 ? (unsigned __int128)(-(x + 1)) + 1 : (unsigned __int128)x;
+        unsigned __int128 ui = imm < 0 ? (unsigned __int128)(-imm) : (unsigned __int128)imm;
+        if (x == 0 || imm == 0 || ux * ui <= (1ull << 62)) {
+          __int128 rr = (__int128)x * imm;
+          if (i_fits48((int64_t)rr)) { R(_a) = v_int48((int64_t)rr); done = true; }
+        }
+      } else if (v_is_double(bv)) {
+        R(_a) = v_dblv(v_dbl(bv) * (double)imm);
+        done = true;
+      }
+      if (done) { keep_trim(vm); VM_BREAK(); }
+      Value iv = v_int48(imm);
+      pyl_arith(vm, OP_MUL, bv, iv, _a);  // 🔴k 位不可读（同 ADDI）——原位走 IMULI
+      keep_trim(vm);
+      VM_BREAK();
+    }
+    // 原位变体（批次5C-C2）：k 位不可用（iAsBx 的 bit15 与 Bx 重叠）——独立操作码。
+    // 数值操作数两路恒同（pyl_arith_inplace 对非指针恒回落 pyl_arith）；指针操作数
+    //（容器/实例）走 pyl_arith_inplace 的 __iXxx__ 优先协议
+    VM_CASE(IADDI) {
+      uint32_t _a = i_a(inst);
+      Value bv = base[i_a(inst)];  // A=src+dst
+      Value iv = v_int48(i_sbx(inst));
+      if (v_is_int(bv)) {
+        __int128 rr = (__int128)v_int(bv) + i_sbx(inst);
+        if (i_fits48((int64_t)rr)) { R(_a) = v_int48((int64_t)rr); keep_trim(vm); VM_BREAK(); }
+      } else if (v_is_double(bv)) {
+        R(_a) = v_dblv(v_dbl(bv) + (double)i_sbx(inst));
+        keep_trim(vm); VM_BREAK();
+      }
+      pyl_arith_inplace(vm, OP_ADD, bv, iv, _a);
+      keep_trim(vm);
+      VM_BREAK();
+    }
+    VM_CASE(ISUBI) {
+      uint32_t _a = i_a(inst);
+      Value bv = base[i_a(inst)];  // A=src+dst
+      Value iv = v_int48(i_sbx(inst));
+      if (v_is_int(bv)) {
+        __int128 rr = (__int128)v_int(bv) - i_sbx(inst);
+        if (i_fits48((int64_t)rr)) { R(_a) = v_int48((int64_t)rr); keep_trim(vm); VM_BREAK(); }
+      } else if (v_is_double(bv)) {
+        R(_a) = v_dblv(v_dbl(bv) - (double)i_sbx(inst));
+        keep_trim(vm); VM_BREAK();
+      }
+      pyl_arith_inplace(vm, OP_SUB, bv, iv, _a);
+      keep_trim(vm);
+      VM_BREAK();
+    }
+    VM_CASE(IMULI) {
+      uint32_t _a = i_a(inst);
+      Value bv = base[i_a(inst)];  // A=src+dst
+      Value iv = v_int48(i_sbx(inst));
+      if (v_is_int(bv)) {
+        int64_t x = v_int(bv);
+        int64_t imm = i_sbx(inst);
+        unsigned __int128 ux = x < 0 ? (unsigned __int128)(-(x + 1)) + 1 : (unsigned __int128)x;
+        unsigned __int128 ui = imm < 0 ? (unsigned __int128)(-imm) : (unsigned __int128)imm;
+        if (x == 0 || imm == 0 || ux * ui <= (1ull << 62)) {
+          __int128 rr = (__int128)x * imm;
+          if (i_fits48((int64_t)rr)) { R(_a) = v_int48((int64_t)rr); keep_trim(vm); VM_BREAK(); }
+        }
+      } else if (v_is_double(bv)) {
+        R(_a) = v_dblv(v_dbl(bv) * (double)i_sbx(inst));
+        keep_trim(vm); VM_BREAK();
+      }
+      pyl_arith_inplace(vm, OP_MUL, bv, iv, _a);
+      keep_trim(vm);
+      VM_BREAK();
+    }
     VM_CASE(ADD) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
       // 批次1a 算术快路径前置：int48×int48 / double×double OP 体直算（k 位原位变体同入——
       // pyl_arith_inplace 对非指针操作数恒回落 pyl_arith，同语义）。前置条件与瀑布各前置

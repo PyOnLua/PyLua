@@ -1,4 +1,4 @@
-  File "<big>", line 17002
+  File "<big>", line 25002
             x = x + 1
     ^
     SyntaxError: jump offset out of range (function too large)
