@@ -104,6 +104,9 @@ U32Str* pyl_u32str_concat_mix(VM& vm, Value a, Value b) {
 
 U32Str* pyl_u32str_repeat(VM& vm, U32Str* u, int64_t n) {
   if (n < 0) n = 0;
+  // 乘法前做上界判定：uint64 回绕可绕过 U32_MAX_LEN 检查 → memcpy 越界写
+  if (u->len && (uint64_t)n > U32_MAX_LEN / u->len)
+    pyl_error(vm, EXC_OVERFLOW, "u32str: result too large");
   uint64_t total = (uint64_t)u->len * (uint64_t)n;
   U32Str* out = pyl_u32str_alloc(vm, total);
   for (uint64_t off = 0; off < total; off += u->len)
