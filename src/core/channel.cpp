@@ -12,6 +12,12 @@
 #include <cstring>
 #include <cstdlib>
 #include <algorithm>
+#ifdef _WIN32
+#include <process.h>
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
 
 namespace pyl {
 
@@ -32,8 +38,16 @@ struct ChanImpl {
   bool ever_bound = false;
 };
 
+struct ThreadImpl;
+static void thread_detach_impl(ThreadImpl* t);  // 定义在 thread_body 后（析构兜底）
+
 struct ThreadImpl {
-  std::thread th;
+#ifdef _WIN32
+  HANDLE th = nullptr;         // 原生线程句柄（std::thread 构造失败会终止进程；原生 API 返回错误码）
+#else
+  pthread_t th;
+  bool th_valid = false;
+#endif
   bool done = false;
   bool ok = false;             // true: 文本=结果编码；false: 文本=异常文本
   bool daemon = false;
@@ -43,10 +57,12 @@ struct ThreadImpl {
   char* buf = nullptr;
   const char* text = "";
   size_t len = 0;
-  ~ThreadImpl() { free(buf); }
+  ~ThreadImpl() { free(buf); thread_detach_impl(this); }
   int refs = 0;
   std::vector<void*> wait_wakes;  // 多个 ajoin 等待 VM 的唤醒句柄
 };
+static bool thread_joinable_impl(ThreadImpl* t);
+static void thread_join_impl(ThreadImpl* t);
 
 // 进程级注册表（全部操作持 g_m）
 std::mutex g_m;
@@ -222,7 +238,7 @@ static void thread_body(std::string mod, std::string qual, std::string args_ser,
         for (auto& kv : g_threads)
           if (kv.second == ti) { tid = kv.first; break; }
         if (tid) g_threads.erase(tid);
-        if (ti->th.joinable()) ti->th.detach();
+        if (thread_joinable_impl(ti)) thread_detach_impl(ti);
         delete ti;
         ti = nullptr;
       }
@@ -232,6 +248,55 @@ static void thread_body(std::string mod, std::string qual, std::string args_ser,
   g_chan_cv.notify_all();  // 同步 recv 等待者（EOF 可取）
   for (void* wk : wakes) pyl_aio_wake(wk);
 }
+
+// 原生线程创建：返回错误码而非 std::thread 的异常终止；失败路径可回滚 writers/refs
+struct ThreadStart {
+  std::string mod, qual, args_ser, script_dir;
+  std::vector<int> cids;
+  ThreadImpl* ti;
+};
+#ifdef _WIN32
+static unsigned __stdcall thread_entry(void* p) {
+  ThreadStart* a = (ThreadStart*)p;
+  thread_body(std::move(a->mod), std::move(a->qual), std::move(a->args_ser),
+              std::move(a->cids), std::move(a->script_dir), a->ti);
+  delete a;
+  return 0;
+}
+static bool thread_create(ThreadImpl* ti, ThreadStart* a) {
+  uintptr_t h = _beginthreadex(nullptr, 0, thread_entry, a, 0, nullptr);
+  if (!h) { delete a; return false; }
+  ti->th = (HANDLE)h;
+  return true;
+}
+static bool thread_joinable_impl(ThreadImpl* t) { return t->th != nullptr; }
+static void thread_detach_impl(ThreadImpl* t) {
+  if (t->th) { CloseHandle(t->th); t->th = nullptr; }
+}
+static void thread_join_impl(ThreadImpl* t) {
+  if (t->th) { WaitForSingleObject(t->th, INFINITE); CloseHandle(t->th); t->th = nullptr; }
+}
+#else
+static void* thread_entry(void* p) {
+  ThreadStart* a = (ThreadStart*)p;
+  thread_body(std::move(a->mod), std::move(a->qual), std::move(a->args_ser),
+              std::move(a->cids), std::move(a->script_dir), a->ti);
+  delete a;
+  return nullptr;
+}
+static bool thread_create(ThreadImpl* ti, ThreadStart* a) {
+  if (pthread_create(&ti->th, nullptr, thread_entry, a) != 0) { delete a; return false; }
+  ti->th_valid = true;
+  return true;
+}
+static bool thread_joinable_impl(ThreadImpl* t) { return t->th_valid; }
+static void thread_detach_impl(ThreadImpl* t) {
+  if (t->th_valid) { pthread_detach(t->th); t->th_valid = false; }
+}
+static void thread_join_impl(ThreadImpl* t) {
+  if (t->th_valid) { pthread_join(t->th, nullptr); t->th_valid = false; }
+}
+#endif
 
 // ---------------- natives（__th_ 前缀；threads 模块注入） ----
 static Value n_channel(VM& vm, uint32_t ab, int nargs, Dict*) {
@@ -400,40 +465,39 @@ static Value n_spawn(VM& vm, uint32_t ab, int nargs, Dict*) {
   ThreadImpl* ti = nullptr;  // R12：规范 §8 创建即 nullptr
   int tid;
   bool spawn_fail = false;
+  // 实参盒先备好（分配失败发生在任何计数变更之前；线程入口负责 delete）
+  ThreadStart* st = new ThreadStart{std::string(mod->data, mod->len),
+                                    std::string(qual->data, qual->len),
+                                    std::string(args_ser->data, args_ser->len),
+                                    std::string(sd), cids, nullptr};
   { std::lock_guard<std::mutex> g(g_m);
-    std::vector<int> tcids = cids;  // 线程实参副本：构造失败时 cids 仍可用于回滚
     tid = g_next_id++;
     ti = new ThreadImpl();
     ti->daemon = daemon;
+    st->ti = ti;
     g_threads[tid] = ti;
     // 写端生命周期绑定 + 在途 cid 引用预留
+    std::vector<std::pair<int, bool>> prev_ever;  // 失败回滚：恢复 ever_bound（防误判 EOF）
+    prev_ever.reserve(cids.size());
     for (int cid : cids)
-      if (ChanImpl* c = chan_find(cid)) { c->refs++; c->writers++; c->ever_bound = true; }
-#ifdef __cpp_exceptions
-    try {
-      ti->th = std::thread(thread_body, std::string(mod->data, mod->len),
-                           std::string(qual->data, qual->len),
-                           std::string(args_ser->data, args_ser->len),
-                           std::move(tcids), std::string(sd), ti);
-    } catch (...) {
+      if (ChanImpl* c = chan_find(cid)) {
+        prev_ever.push_back({cid, c->ever_bound});
+        c->refs++; c->writers++; c->ever_bound = true;
+      }
+    if (!thread_create(ti, st)) {
       spawn_fail = true;
-      // 回滚：写端计数/引用与注册表项（旧版异常穿透后 writers 永久锁死）
-      for (int cid : cids)
-        if (ChanImpl* c = chan_find(cid)) {
+      st = nullptr;  // thread_create 已释放
+      // 回滚：写端计数/引用/绑定标记与注册表项（旧版创建失败后 writers 永久锁死）
+      for (auto& pe : prev_ever)
+        if (ChanImpl* c = chan_find(pe.first)) {
           if (c->writers > 0) c->writers--;
           if (c->refs > 0) c->refs--;
+          c->ever_bound = pe.second;
         }
       g_threads.erase(tid);
       delete ti;
       ti = nullptr;
-    }
-#else
-    ti->th = std::thread(thread_body, std::string(mod->data, mod->len),
-                         std::string(qual->data, qual->len),
-                         std::string(args_ser->data, args_ser->len),
-                         std::move(tcids), std::string(sd), ti);
-#endif
-    if (!spawn_fail) {
+    } else {
       ti->started = true;
       // 引用计数 = 2：线程自持 1 + 交付给 th 的句柄 1
       ti->refs = 2;
@@ -619,7 +683,7 @@ void pyl_thread_unref(int tid) {
   if (--t->refs <= 0) {
     if (t->done) {  // 完成路径不会再触碰（done 置位于同一锁内）——安全清理
       g_threads.erase(tid);
-      if (t->th.joinable()) t->th.detach();
+      if (thread_joinable_impl(t)) thread_detach_impl(t);
       delete t;
     }
     // 未 done：由完成路径自清（refs==0 分支）
@@ -655,9 +719,9 @@ void pyl_threads_shutdown(bool join_all) {
   g_chan_cv.notify_all();
   g_thread_cv.notify_all();
   for (ThreadImpl* t : ts) {
-    if (t->th.joinable()) {
-      if (join_all && !t->daemon) t->th.join();
-      else t->th.detach();
+    if (thread_joinable_impl(t)) {
+      if (join_all && !t->daemon) thread_join_impl(t);  // nokeep: 原生线程 join，不执行脚本/GC
+      else thread_detach_impl(t);                       // nokeep: 原生线程 detach
     }
     // ThreadImpl 不释放：daemon 完成路径可能仍在读（seized 已挡住状态写，但指针本身需存活至线程退出）——shutdown 后一次性泄漏（进程退出场景，量级=线程数）
   }
