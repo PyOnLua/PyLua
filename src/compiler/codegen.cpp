@@ -220,6 +220,25 @@ struct Codegen {
       for (Node* k : t->kids) bind_name_into(k, bound, order);
     }
   }
+  // 推导式内的海象目标绑定到**包含作用域**（PEP 572）：只收集 NK_Walrus 目标，
+  // 不收集 for 目标（那是推导式自身作用域）；不进入嵌套 lambda/def/class。
+  static void collect_comp_walrus(Node* n, std::set<Str*>& bound,
+                                  std::vector<Str*>& order, int depth = 0) {
+    if (!n || depth > 64) return;
+    switch (n->kind) {
+      case NK_Lambda: case NK_Def: case NK_Class: return;
+      case NK_Walrus:
+        bind_name_into(n->a, bound, order);
+        collect_comp_walrus(n->b, bound, order, depth + 1);
+        return;
+      default: break;
+    }
+    collect_comp_walrus(n->a, bound, order, depth + 1);
+    collect_comp_walrus(n->b, bound, order, depth + 1);
+    collect_comp_walrus(n->c, bound, order, depth + 1);
+    collect_comp_walrus(n->d, bound, order, depth + 1);
+    for (Node* k : n->kids) collect_comp_walrus(k, bound, order, depth + 1);
+  }
   void collect_bound(Node* n, std::set<Str*>& bound, std::set<Str*>& gdecl,
                      std::set<Str*>& nldecl, std::vector<Str*>& order) {
     if (!n || err.msg.size()) return;
@@ -340,8 +359,13 @@ struct Codegen {
         for (Node* e = n; e; ) {
           Node* next = e->a;
           switch (e->kind) {
-            case NK_Lambda: case NK_Def: case NK_Class: case NK_Comp: case NK_ArgDef:
-              next = nullptr;  // 嵌套作用域：不下钻（连同其左孩子——NK_Comp 的 a 是元素表达式）
+            case NK_Lambda: case NK_Def: case NK_Class: case NK_ArgDef:
+              next = nullptr;  // 嵌套作用域：不下钻
+              break;
+            case NK_Comp:
+              // 推导式自身是嵌套作用域（不收集 for 目标），但海象目标绑定到包含作用域
+              collect_comp_walrus(e, bound, order);
+              next = nullptr;
               break;
             case NK_Walrus:
               collect_bound(e, bound, gdecl, nldecl, order);  // 走上面的专项分支：绑定目标名
