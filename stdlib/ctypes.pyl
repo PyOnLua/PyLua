@@ -536,7 +536,10 @@ class _Array(_CData, _ArrayTypeMarker):
             value = vals[0]
             if isinstance(value, (bytes, bytearray)):
                 # 存量 bug 修复（B1 顺修）：原为未定义名 a → NameError
-                _ctypes.write_bytes(self._addr, 0, bytes(value))
+                data = bytes(value)
+                if len(data) > lay["size"]:
+                    raise ValueError("bytes too long")  # 越界写 C 堆防护
+                _ctypes.write_bytes(self._addr, 0, data)
                 return
             if isinstance(value, (int, float)):
                 self[0] = value
@@ -1083,7 +1086,10 @@ def create_string_buffer(init, size=None):
     cls = _mk_array(c_char, size)
     buf = cls()
     if init is not None:
-        _ctypes.write_bytes(buf._addr, 0, bytes(init) + b"\x00")
+        data = bytes(init)
+        if len(data) > size:
+            raise ValueError("byte string too long")  # 旧版直接写 len+1 字节 → C 堆越界
+        _ctypes.write_bytes(buf._addr, 0, data)  # 缓冲 calloc 零初始化：无需额外写 NUL
     return buf
 
 
