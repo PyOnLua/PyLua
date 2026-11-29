@@ -71,18 +71,10 @@ class Counter:
     def subtract(self, it):
         if hasattr(it, 'keys'):
             for k in it.keys():
-                v = self._d.get(k, 0) - it[k]
-                if v > 0:
-                    self._d[k] = v
-                else:
-                    self._d.pop(k, None)
+                self._d[k] = self._d.get(k, 0) - it[k]  # 原地减法保留 0/负值（CPython 同）
         else:
             for x in it:
-                v = self._d.get(x, 0) - 1
-                if v > 0:
-                    self._d[x] = v
-                else:
-                    self._d.pop(x, None)
+                self._d[x] = self._d.get(x, 0) - 1
     def elements(self):
         for k in self._d.keys():
             for _ in range(self._d[k]):
@@ -319,7 +311,7 @@ def _ctr_merge(a, b, keep, combine):
             if v > 0:
                 out[k] = v
         for k in b.keys():
-            if k not in a:
+            if k not in a and b[k] > 0:  # 仅 b 的键也须滤非正值（CPython Counter.__add__）
                 out[k] = b[k]
     else:
         for k in a.keys():
