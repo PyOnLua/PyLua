@@ -477,7 +477,14 @@ class _CallableGenericAlias(GenericAlias):
         elif not _is_param_expr(t_args):
             raise TypeError(f"Expected a list of types, an ellipsis, "
                             f"ParamSpec, or Concatenate. Got {t_args}")
-        return super().__new__(cls, origin, args)
+        # PyLua：GenericAlias 是脚本类（__init__ 存字段），object.__new__ 不收构造实参。
+        # 直接建实例并规范化初始化；__init__ 置空避免基类用未规范化 args 覆盖。
+        obj = object.__new__(cls)
+        GenericAlias.__init__(obj, origin, args)
+        return obj
+
+    def __init__(self, origin, args):
+        pass
 
     def __repr__(self):
         if len(self.__args__) == 2 and _is_param_expr(self.__args__[0]):
@@ -903,6 +910,9 @@ class ValuesView(MappingView, Collection):
 ValuesView.register(dict_values)
 
 
+_POP_MISSING = object()  # 模块级哨兵：PyLua 默认实参在调用期求值，类体作用域名不可见
+
+
 class MutableMapping(Mapping):
     """A MutableMapping is a generic container for associating
     key/value pairs.
@@ -924,7 +934,7 @@ class MutableMapping(Mapping):
 
     __marker = object()
 
-    def pop(self, key, default=__marker):
+    def pop(self, key, default=_POP_MISSING):
         '''D.pop(k[,d]) -> v, remove specified key and return the corresponding
         value.  If key is not found, d is returned if given, otherwise
         KeyError is raised.
@@ -932,7 +942,7 @@ class MutableMapping(Mapping):
         try:
             value = self[key]
         except KeyError:
-            if default is self.__marker:
+            if default is _POP_MISSING:
                 raise
             return default
         else:
