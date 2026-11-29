@@ -74,15 +74,20 @@ MATH1(exp, exp(x))
 MATH1(log, log(x))
 MATH1(log2, log2(x))
 MATH1(log10, log10(x))
-// floor/ceil 返回 int。inf → OverflowError、nan → ValueError（CPython 同）
+// floor/ceil 返回 int。inf → OverflowError、nan → ValueError（CPython 同）；超 i64 域升 bigint
 #define MATH1_INT(NAME, FN)                                                      \
   static Value mm_##NAME(VM& vm, uint32_t args_base, int nargs, Dict*) {                \
     NA1();                                                                       \
     double x = argd(vm, args_base, 0);                                           \
     if (x != x) pyl_error(vm, EXC_VALUE, "cannot convert float NaN to integer"); \
-    if (!(x > -9.3e18 && x < 9.3e18))                                            \
-      pyl_error(vm, EXC_OVERFLOW, "int too large to convert to float");          \
-    return pyl_int(vm, (int64_t)FN(x));                                          \
+    if (x == HUGE_VAL || x == -HUGE_VAL) pyl_error(vm, EXC_OVERFLOW, "cannot convert float infinity to integer"); \
+    double y = FN(x);                                                            \
+    if (y >= -9223372036854775808.0 && y < 9223372036854775808.0)                \
+      return pyl_int(vm, (int64_t)y);                                            \
+    char buf[400];                                                               \
+    snprintf(buf, sizeof buf, "%.0f", y);                                        \
+    bool ok = false;                                                             \
+    return bi_canonical(vm, bi_from_dec(vm, buf, (uint32_t)strlen(buf), &ok));   \
   }
 MATH1_INT(floor, floor)
 MATH1_INT(ceil, ceil)
