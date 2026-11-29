@@ -800,15 +800,9 @@ void gc_full(VM& vm) {
   major_start(vm);
   propagate_all(vm, false);
   major_atomic(vm);  // 根重扫 + 掏灰 + 整程清扫 + 收尾（一步到位）
-  {
-    for (GCObject* o = g.objects; o; o = o->next) {
-      if (g_gc_trav[o->tt] == gc_trav_none) continue;
-      o->marked = (o->marked & ~GC_AGE_MASK) | AGE_TOUCHED;
-      // 登记失败即停（免得逐个对象去撞分配）：rem_overflow 让下轮 minor 再做一次全量——与本登记要达到的效果等价。登记成功才置在列位
-      if (!rem_push(vm, &g.remembered, &g.rem_n, &g.rem_cap, o)) break;
-      o->marked |= GC_REM_T1;
-    }
-  }
+  // 全量回收后全堆已是 AGE_OLD，且不存在 OLD→幼年边（幼年对象也已升龄）；
+  // 旧版把全堆容器重新塞进 remembered 并置 TOUCHED——此后连续两次 minor 退化为全堆遍历。
+  // 分代写屏障会在真实 OLD→幼年写入时按需登记。
   gc_drain_weak_callbacks(vm);
   gc_drain_finalizers(vm);
 #if defined(PYL_VM_TRACE) || defined(PYLUA_APICHECK)
