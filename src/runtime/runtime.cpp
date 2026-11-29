@@ -907,7 +907,7 @@ static Value n_round(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       if (a < 0.5) return pyl_int(vm, 0);  // 含 -0.5 < x < 0：得 int 0（CPython 同）
       if (a >= 9007199254740992.0) {       // 2^53 起：无小数部分，按整数原值返回
         if (a < 9223372036854775808.0) return pyl_int(vm, (int64_t)d);
-        char buf[32];
+        char buf[400];  // double 最大 ~309 位十进制 + 符号/终止符（旧 32 字节截断 1e50）
         snprintf(buf, sizeof buf, "%.0f", d);  // 整数值：展开精确
         bool ok = false;
         return bi_canonical(vm, bi_from_dec(vm, buf, (uint32_t)strlen(buf), &ok));
@@ -942,7 +942,17 @@ static Value n_round(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     uint64_t a = i < 0 ? -(uint64_t)i : (uint64_t)i;
     uint64_t q = a / (uint64_t)p, r = a % (uint64_t)p;
     if (2 * r > (uint64_t)p || (2 * r == (uint64_t)p && (q & 1))) q++;
-    return pyl_int(vm, i < 0 ? -(int64_t)q * p : (int64_t)q * p);
+    uint64_t mag = q * (uint64_t)p;  // q*p ≤ a+p < 2^64（p ≤ 1e18）——恒不溢出
+    if (i >= 0) {
+      if (mag <= (uint64_t)INT64_MAX) return pyl_int(vm, (int64_t)mag);
+    } else {
+      if (mag <= 9223372036854775808ull)  // 2^63：负域多一个可用值
+        return pyl_int(vm, mag == 9223372036854775808ull ? INT64_MIN : -(int64_t)mag);
+    }
+    char buf[32];
+    int bn = snprintf(buf, sizeof buf, i < 0 ? "-%llu" : "%llu", (unsigned long long)mag);
+    bool bok = false;
+    return bi_canonical(vm, bi_from_dec(vm, buf, (uint32_t)bn, &bok));
   }
   pyl_error(vm, EXC_TYPE, "round() argument must be a number");
 }
