@@ -3839,23 +3839,10 @@ Value pyl_getitem(VM& vm, Value obj, Value key) {
 }
 
 static void arr_assign_slice_impl(VM& vm, Array* a, Slice* sl, Value val) {
-  int64_t lo, hi, st;
-  slice_bounds(vm, (int64_t)a->size, sl, &lo, &hi, &st);
   uint8_t isz = arr_itemsize(a);
-  if (st == 1) {
-    if (v_is_ptr(val) && v_ptr(val)->tt == T_ARRAY && ((Array*)v_ptr(val))->tc == a->tc) {
-      Array* src = (Array*)v_ptr(val);
-      int64_t n_old = hi - lo;
-      if (a->exports)  // 变长前置门禁（等长替换可过——统一走 resize 判定）
-        if ((int64_t)src->size != n_old)
-          pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
-      arr_reserve(vm, a, (uint32_t)((int64_t)a->size - n_old + (int64_t)src->size));
-      memmove(a->data + (size_t)(lo + (int64_t)src->size) * isz, a->data + (size_t)hi * isz,
-              (size_t)((int64_t)a->size - hi) * isz);
-      memcpy(a->data + (size_t)lo * isz, src->data, (size_t)src->size * isz);
-      a->size = (uint32_t)((int64_t)a->size - n_old + (int64_t)src->size);
-      return;
-    }
+  if (!(v_is_ptr(val) && v_ptr(val)->tt == T_ARRAY && ((Array*)v_ptr(val))->tc == a->tc)) {
+    // 非 array 源：先物化——迭代器可重入（__iter__/__next__ 清空或改动 a），
+    // 边界必须在物化后按当前长度重算，否则 (size - hi) 下溢成巨量 memmove。
     Rooted<List*> src(vm, pyl_new_list(vm));
     IterGuard ig(vm, val);
     Value out;
@@ -3864,37 +3851,67 @@ static void arr_assign_slice_impl(VM& vm, Array* a, Slice* sl, Value val) {
       if (!ig.next(&out)) break;
       list_push(vm, src, out);
     }
-    int64_t n_old = hi - lo;
-    arr_reserve(vm, a, (uint32_t)((int64_t)a->size - n_old + (int64_t)src->size));
-    memmove(a->data + (size_t)(lo + (int64_t)src->size) * isz, a->data + (size_t)hi * isz,
-            (size_t)((int64_t)a->size - hi) * isz);
-    a->size = (uint32_t)((int64_t)a->size - n_old + (int64_t)src->size);
-    for (uint32_t i = 0; i < src->size; i++)
-      arr_set_elem(vm, a, (uint32_t)lo + i, src->items[i]);
+    int64_t lo, hi, st;
+    slice_bounds(vm, (int64_t)a->size, sl, &lo, &hi, &st);
+    if (st == 1) {
+      int64_t n_old = hi - lo;
+      int64_t need = (int64_t)a->size - n_old + (int64_t)src->size;
+      if (need < 0 || need > 0x7FFFFFFF) pyl_error(vm, EXC_OVERFLOW, "array size overflow");
+      // 导出门禁：变长即拒绝（等长替换可过——与 resize 判定同口径）
+      if (a->exports && need != (int64_t)a->size)
+        pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
+      arr_reserve(vm, a, (uint32_t)need);
+      memmove(a->data + (size_t)(lo + (int64_t)src->size) * isz, a->data + (size_t)hi * isz,
+              (size_t)((int64_t)a->size - hi) * isz);
+      a->size = (uint32_t)need;
+      for (uint32_t i = 0; i < src->size; i++)
+        arr_set_elem(vm, a, (uint32_t)lo + i, src->items[i]);
+      return;
+    }
+    // 步长切片：等长替换
+    int64_t n = (int64_t)slice_count(lo, hi, st);
+    if ((int64_t)src->size != n)
+      pyl_error(vm, EXC_VALUE, "attempt to assign array of size %d to extended slice of size %d",
+                (int)src->size, (int)n);
+    uint32_t j = 0;
+    for (int64_t i = lo; st > 0 ? i < hi : i > hi; i += st)
+      arr_set_elem(vm, a, (uint32_t)i, src->items[j++]);
     return;
   }
-  // 步长切片：等长替换
-  int64_t n = 0;
-  for (int64_t i = lo; st > 0 ? i < hi : i > hi; i += st) n++;
-  Rooted<List*> src(vm, pyl_new_list(vm));
-  if (v_is_ptr(val) && v_ptr(val)->tt == T_ARRAY) {
-    Array* s2 = (Array*)v_ptr(val);
-    for (uint32_t i = 0; i < s2->size; i++) list_push(vm, src, arr_get_elem(vm, s2, i));
-  } else {
-    IterGuard ig(vm, val);
-    Value out;
-    while (true) {
-      KeepRelease kr(vm);
-      if (!ig.next(&out)) break;
-      list_push(vm, src, out);
-    }
+  // 同型 array 源：无用户代码，边界可先算
+  Array* src = (Array*)v_ptr(val);
+  int64_t lo, hi, st;
+  slice_bounds(vm, (int64_t)a->size, sl, &lo, &hi, &st);
+  if (st == 1) {
+    int64_t n_old = hi - lo;
+    int64_t need = (int64_t)a->size - n_old + (int64_t)src->size;
+    if (need < 0 || need > 0x7FFFFFFF) pyl_error(vm, EXC_OVERFLOW, "array size overflow");
+    if (a->exports && need != (int64_t)a->size)
+      pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
+    arr_reserve(vm, a, (uint32_t)need);
+    memmove(a->data + (size_t)(lo + (int64_t)src->size) * isz, a->data + (size_t)hi * isz,
+            (size_t)((int64_t)a->size - hi) * isz);
+    memmove(a->data + (size_t)lo * isz, src->data, (size_t)src->size * isz);  // memmove：src==a 自赋值重叠安全
+    a->size = (uint32_t)need;
+    return;
   }
+  // 步长切片：等长替换（src==a 时先物化，否则边写边读会污染尚未读取的源元素）
+  int64_t n = (int64_t)slice_count(lo, hi, st);
   if ((int64_t)src->size != n)
     pyl_error(vm, EXC_VALUE, "attempt to assign array of size %d to extended slice of size %d",
               (int)src->size, (int)n);
+  if (src == a) {
+    // 自赋值物化：本作用域无 GC 安全点（arr_get_elem 只装箱数值、list_push 只扩容），无需挂根
+    List* tmp = pyl_new_list(vm);
+    for (uint32_t i = 0; i < src->size; i++) list_push(vm, tmp, arr_get_elem(vm, a, i));
+    uint32_t j = 0;
+    for (int64_t i = lo; st > 0 ? i < hi : i > hi; i += st)
+      arr_set_elem(vm, a, (uint32_t)i, tmp->items[j++]);
+    return;
+  }
   uint32_t j = 0;
   for (int64_t i = lo; st > 0 ? i < hi : i > hi; i += st)
-    arr_set_elem(vm, a, (uint32_t)i, src->items[j++]);
+    arr_set_elem(vm, a, (uint32_t)i, arr_get_elem(vm, src, j++));
 }
 
 static void arr_del_slice_impl(VM& vm, Array* a, Slice* sl) {
@@ -3909,10 +3926,12 @@ static void arr_del_slice_impl(VM& vm, Array* a, Slice* sl) {
     a->size = (uint32_t)((int64_t)a->size - (hi - lo));
     return;
   }
+  // 步长绝对值取无符号域：st == INT64_MIN 时 -st 是有符号溢出 UB
+  uint64_t ast = (uint64_t)(-(st + 1)) + 1;
   uint32_t w = 0;
   for (int64_t i = 0; i < (int64_t)a->size; i++) {
     bool sel = (st > 0) ? (i >= lo && i < hi && (i - lo) % st == 0)
-                        : (i > hi && i <= lo && (lo - i) % (-st) == 0);
+                        : (i > hi && i <= lo && (uint64_t)(lo - i) % ast == 0);
     if (!sel) {
       if (w != (uint32_t)i)
         memcpy(a->data + (size_t)w * isz, a->data + (size_t)i * isz, isz);
