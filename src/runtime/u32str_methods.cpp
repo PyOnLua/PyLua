@@ -100,7 +100,8 @@ static bool has_cased_after(const uint32_t* q, const uint32_t* e) {
 static uint32_t case_emit(const uint32_t* p, uint32_t n, uint32_t i, int mode, bool prev_cased,
                           uint32_t* out) {
   uint32_t cp = p[i];
-  bool has_after = has_cased_after(p + i + 1, p + n);
+  // final sigma 语境只在 Σ 上需要"后文是否还有 cased"；旧版对每个字符都扫后缀 → O(n²)
+  bool has_after = (cp == 0x3A3) ? has_cased_after(p + i + 1, p + n) : false;
   uint32_t tmp[3];
   uint32_t* o = out ? out : tmp;
   switch (mode) {
