@@ -210,24 +210,63 @@ def groupby(it, key=None):
     for k, xs in groups:
         yield (k, xs)
 
+_TEE_CHUNK = 57   # 缓冲截断粒度（CPython LINKCELLS 同值，itertoolsmodule.c:728）
+
+def _tee_trim(sh):
+    """把共享缓冲里所有分支都已看过的整块前段丢掉（CPython 块链表"走完即跳"的脚本等价）。
+
+    本引擎无引用计数，改用"最小游标"判定：所有分支的绝对游标最小值为 m，则
+    [base, m) 谁都不会再读，按 _TEE_CHUNK 整块截断。分支数通常 2，扫描成本可忽略，
+    且只在跨块时触发（见 __next__ 的守卫）。"""
+    buf = sh[1]
+    base = sh[2]
+    m = None
+    for t in sh[3]:
+        p = t._i
+        if m is None or p < m:
+            m = p
+    if m is None or m <= base:
+        return
+    drop = (m - base) // _TEE_CHUNK * _TEE_CHUNK
+    if drop:
+        del buf[:drop]
+        sh[2] = base + drop
+
+class _Tee:
+    """共享缓冲 + 绝对游标（_i）。缓冲前段按 _TEE_CHUNK 整块回收——原实现单个 list
+    从不截断，只消费一个分支时全部元素永久驻留（10 万元素实测）。"""
+    __slots__ = ('_sh', '_i')
+    def __init__(self, sh, idx):
+        self._sh = sh
+        self._i = idx
+    def __iter__(self):
+        return self
+    def __next__(self):
+        sh = self._sh
+        buf = sh[1]
+        pos = self._i - sh[2]
+        if pos >= len(buf):
+            buf.append(next(sh[0]))
+            if self._i - sh[4] >= _TEE_CHUNK:   # 跨块才扫描（每块一次，非每元素）
+                sh[4] = self._i
+                _tee_trim(sh)
+                pos = self._i - sh[2]           # 🔴trim 平移了 base，pos 必须重算
+        v = buf[pos]
+        self._i += 1
+        return v
+
 def tee(it, n=2):
-    """一分为 n 个独立迭代器（共享缓冲按各自游标回放）。"""
-    buf = []
-    class _Tee:
-        def __init__(self, shared, idx):
-            self._it = shared[0]
-            self._buf = shared[1]
-            self._i = idx
-        def __iter__(self):
-            return self
-        def __next__(self):
-            if self._i >= len(self._buf):
-                self._buf.append(next(self._it))
-            v = self._buf[self._i]
-            self._i += 1
-            return v
-    shared = [iter(it), buf]
-    return tuple(_Tee(shared, i) for i in range(n))
+    """一分为 n 个独立迭代器（共享缓冲按各自游标回放；已消费前段按块回收）。"""
+    if n < 0:
+        raise ValueError("n cannot be negative")   # CPython 同文案（itertoolsmodule.c）
+    if n == 0:
+        return ()              # CPython：n=0 返回空元组且不消费源
+    # [源迭代器, 缓冲, 缓冲首元素绝对下标, 分支表, 上次整理游标]
+    sh = [iter(it), [], 0, [], 0]
+    ts = tuple(_Tee(sh, 0) for _ in range(n))
+    for t in ts:
+        sh[3].append(t)
+    return ts
 
 _PAIRWISE_SENTINEL = []   # 私有哨兵（语言内建无 object 名）
 
