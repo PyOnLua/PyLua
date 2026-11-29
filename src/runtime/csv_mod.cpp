@@ -1,21 +1,4 @@
-// csv_mod.cpp — _csv 模块（2026-11-24 csv 轮，CPython Modules/_csv.c 移植）。
-// 双层构成（_base64/_decimal 同型分层）：本文件 = reader 九态解析机 + writer 两遍
-// join + Dialect 校验/方言注册表；公共 API 形状（Dialect 脚本类/DictReader/
-// DictWriter/Sniffer）在 stdlib/csv.pyl 前端。模块名 _csv（CPython 同名；import csv
-// 走脚本前端 → import _csv 缓存命中）。
-// 语义对齐 CPython 3.12：
-//   - reader 九态机逐态移植（START_RECORD…AFTER_ESCAPED_CRNL），kCsvEol 为行界哨兵
-//     （与真实码点同一 process 通道——ESCAPED/ESCAPE_IN 引号态的 EOL→'\n' 语义由
-//     该态自处理）；字段上限按码点计（field_len 计字符/field_blen 计字节）；
-//   - writer 两遍 join（measure/copy 同 _csv.c join_append_data 两相位——QUOTED
-//     决策在扫描期翻转，首引号仅 copy 相位发出；StrBuf 自扩无需预尺寸）；
-//   - 错误文案逐条对齐（field larger than field limit / new-line character seen
-//     in unquoted field… / unexpected end of data / '%s' expected after '%s' /
-//     iterator should return strings… / need to escape, but no escapechar set）。
-// GC 纪律（R5b/R9/R10/R11/R12 + P3/P4）：局部裸指针声明即初始化；gc_alloc 后先清
-// 全部引用字段再 Rooted；fresh 串跨 list_push/pyl_call 前 PinGuard；StrBuf 一律
-// SbGuard；字段缓冲倍增只走 pyl_realloc_checked；csv_reader_next 由调用方
-//（object.cpp pyl_iternext 分支）PinGuard 钉 reader 后进入——契约不自行摘根。
+// csv_mod.cpp — _csv 模块。
 
 #include "../pyl.h"
 #include "../nat_args.h"
@@ -41,7 +24,7 @@ enum CsvState : uint8_t {
   CSV_EAT_CRNL, CSV_AFTER_ESCAPED_CRNL
 };
 
-// ---------------- 抛错（公共实身 pyl_throw_module_exc；printf 包装留本地） ----------------
+// ---------------- 抛错（公共实身 pyl_throw_module_exc；printf 包装留本地） ----
 [[noreturn]] static void csv_throw(VM& vm, const char* fmt, ...) {
   char msg[256];
   va_list ap;
@@ -98,10 +81,9 @@ static bool csv_cp_in_lt(CsvDialect* d, uint32_t c) {
   return false;
 }
 
-// ---------------- Dialect 构造（CPython dialect_new 同型） ----------------
+// ---------------- Dialect 构造（CPython dialect_new 同型） ----
 
-// 单码点 str 取值（_set_char / _set_char_or_none 文案对齐；VAL_UNDEF=未给——
-// allow_none 时等同 None，必填位由调用方先行替换默认值）
+// 单码点 str 取值（_set_char / _set_char_or_none 文案对齐；VAL_UNDEF=未给——allow_none 时等同 None，必填位由调用方先行替换默认值）
 static uint32_t csv_set_char(VM& vm, Value v, const char* name, bool allow_none) {
   if (v == VAL_UNDEF || v_is_none(v)) {
     if (allow_none) return kCsvNotSet;
@@ -182,7 +164,6 @@ static Value csv_base_resolve(VM& vm, Value base) {
 }
 
 // core：base（VAL_UNDEF=纯默认）+ kw 八名覆盖 → 新建 CsvDialect。
-// native 实例且零覆盖 → 原样返回（CPython 复用语义）
 static Value csv_make_dialect(VM& vm, Value base, Dict* kw) {
   if (v_is_ptr(base) && v_ptr(base)->tt == T_CSVDIALECT && !csv_kw_any_of_eight(kw))
     return base;
@@ -191,7 +172,7 @@ static Value csv_make_dialect(VM& vm, Value base, Dict* kw) {
   // 取值序：kw 覆盖 > base 属性（trygetattr）> 内置默认（CPython DIALECT_GETATTR 同序）
   Value v[8] = {VAL_UNDEF, VAL_UNDEF, VAL_UNDEF, VAL_UNDEF,
                 VAL_UNDEF, VAL_UNDEF, VAL_UNDEF, VAL_UNDEF};
-  RootScope scope(vm);  // 取值窗：各字段的 fresh 串进作用域，函数末统一回收（原 vp[8] 句柄数组退役）
+  RootScope scope(vm);
   static const char* kNames[8] = {"delimiter", "doublequote", "escapechar", "lineterminator",
                                   "quotechar", "quoting", "skipinitialspace", "strict"};
   bool from_kw[8] = {false, false, false, false, false, false, false, false};
@@ -201,8 +182,7 @@ static Value csv_make_dialect(VM& vm, Value base, Dict* kw) {
     if (!from_kw[i] && base != VAL_UNDEF) {
       Value tmp = VAL_NONE;
       v[i] = VAL_UNDEF;
-      // native Dialect base 走拦截函数直读（pyl_trygetattr 只认 INSTANCE/TYPE/
-      // MODULE+方法表——native 数据属性梯不在其内，误信即全默认）
+      // native Dialect base 走拦截函数直读（pyl_trygetattr 只认 INSTANCE/TYPE/ MODULE+方法表——native 数据属性梯不在其内，误信即全默认）
       if (v_is_ptr(base) && v_ptr(base)->tt == T_CSVDIALECT) {
         if (csv_dialect_getattr(vm, (CsvDialect*)v_ptr(base),
                                 pyl_str_c(vm, kNames[i]), &tmp))
@@ -211,9 +191,7 @@ static Value csv_make_dialect(VM& vm, Value base, Dict* kw) {
         v[i] = tmp;
       }
     }
-    // 取值即钉（2026-11-24 自审）：native base 的字符属性经 csv_dialect_getattr 现造
-    // fresh 串——要跨后续轮次的校验（pyl_truthy 可重入——GC 点）保活。"数组承载的
-    // fresh 值"是 R5/R9 的共同盲区（规则只认局部变量赋值与 pyl_new_tuple 实参数组）
+    // 取值即钉：native base 的字符属性经 csv_dialect_getattr 现造fresh 串
     keep(i);
   }
   // 内置默认（显式 None 不替换——交由 csv_set_char 按各字段规则报错）
@@ -257,8 +235,7 @@ static Value csv_make_dialect(VM& vm, Value base, Dict* kw) {
   return v_ptrv(d);  // 取值窗由作用域回收（d 由 rd 钉至返回）
 }
 
-// reader/writer/Dialect()/register_dialect 共用入口：[dialect] 位置参 + "dialect" kw +
-// 缺省 "excel"（注册表名）→ csv_make_dialect
+// reader/writer/Dialect/register_dialect 共用入口
 static Value csv_resolve_dialect(VM& vm, uint32_t args_base, int nargs, int dial_slot,
                                  Dict* kw, bool has_dial, bool dflt_excel) {
   csv_kw_check(vm, kw, "dialect");
@@ -273,15 +250,12 @@ static Value csv_resolve_dialect(VM& vm, uint32_t args_base, int nargs, int dial
   return csv_make_dialect(vm, base, kw);
 }
 
-// ---------------- reader 状态机 ----------------
+// ---------------- reader 状态机 ----
 
 static void csv_parse_reset(VM& vm, CsvReader* r) {
   // 字段表逐行重建：fresh list 即刻入 reader 字段位
   r->fields = v_ptrv(pyl_new_list(vm));
-  // 🔴写屏（2026-11-24 自审补漏）：reader 迭代多轮后可已 OLD——逐行新建的幼年 fields
-  // 仅经本字段可达，缺屏则行中 minor GC（输入源为 StringIO/生成器时 resume 内 gc_check）
-  // 即扫走 → list_push 写尸。stress（安全点全量 GC）与短命 reader 用例均不显影——
-  // 分代洞须 OLD 持有者 + 行中 GC 点才现形（与 csv_reader_fn 工厂三处写屏同型）
+  // 🔴写屏：reader 迭代多轮后可已 OLD
   gc_barrier(vm, (GCObject*)r, r->fields);
   r->field_len = 0;
   r->field_blen = 0;
@@ -313,9 +287,7 @@ static void csv_add_char(VM& vm, CsvReader* r, uint32_t c, const uint8_t* src,
   if ((int64_t)r->field_len >= limit)
     csv_throw(vm, "field larger than field limit (%ld)", (long)limit);
   if ((uint64_t)r->field_blen + 4 > r->field_cap) {
-    // 容量按 64 位算并设硬上限（2026-11-26，审核报告高危 33）：原先 field_cap * 2 是 uint32_t，
-    // ≥ 2^31 时回绕成 0——分配器按新尺寸 0 释放旧块并返回空，抛 MemoryError 后 r->field 悬垂，
-    // 回收钩子再次 free
+    // 容量按 64 位算并设硬上限
     uint64_t nc = r->field_cap ? (uint64_t)r->field_cap * 2 : 4096;
     if (nc > 0x7FFFFFFFull) csv_throw(vm, "field too large");
     r->field = (uint8_t*)pyl_realloc_checked(vm, r->field, r->field_cap, (uint32_t)nc);
@@ -333,8 +305,7 @@ static void csv_add_char(VM& vm, CsvReader* r, uint32_t c, const uint8_t* src,
   r->field_len++;
 }
 
-// _csv.c parse_process_char 逐态移植（含 kCsvEol 哨兵——行界与转义态的 EOL→'\n'
-// 语义在各态内自处理）
+// _csv.c parse_process_char 逐态移植（含 kCsvEol 哨兵——行界与转义态的 EOL→'\n'语义在各态内自处理）
 static void csv_process_char(VM& vm, CsvReader* r, CsvDialect* d, uint32_t c,
                              const uint8_t* src, uint32_t adv, int64_t limit) {
   switch (r->state) {
@@ -435,7 +406,7 @@ static void csv_process_char(VM& vm, CsvReader* r, CsvDialect* d, uint32_t c,
   }
 }
 
-// ---------------- writer 两遍 join（_csv.c join_append_data 同型） ----------------
+// ---------------- writer 两遍 join（_csv.c join_append_data 同型） ----
 
 struct CsvJoin {
   StrBuf* sb = nullptr;  // 拼装目标（SbGuard 登记；measure 相位只计数不写）
@@ -454,8 +425,7 @@ static void csv_j_putcp(VM& vm, CsvJoin* j, bool copy, uint32_t cp) {
   csv_j_put(vm, j, copy, b, n);
 }
 
-// 单字段单相位（_csv.c join_append_data 同型）：measure 相位定 quoted/长度，
-// copy 相位发首引号与字节。field=nullptr 表 None 字段（零字节直通）
+// 单字段单相位（_csv.c join_append_data 同型）：measure 相位定 quoted/长度，copy 相位发首引号与字节。
 static void csv_join_field(VM& vm, CsvDialect* d, CsvJoin* j, Str* field,
                            bool* quoted, bool copy_phase) {
   if (j->num_fields > 0) csv_j_putcp(vm, j, copy_phase, d->delimiter);
@@ -503,7 +473,6 @@ static void csv_join_field(VM& vm, CsvDialect* d, CsvJoin* j, Str* field,
 }
 
 // 单字段封装（空字段+空格分隔符规则 + measure→copy 两相位 + num_fields 递增）。
-// 逐字段两相位与 CPython join_append 逐字段 measure/copy 同构（quoted 翻转语义一致）
 static void csv_join_append(VM& vm, CsvDialect* d, CsvJoin* j, Str* field, bool quoted) {
   uint32_t flen = field ? field->len : 0;
   if (!flen && d->delimiter == ' ' && d->skipinitialspace) {
@@ -518,7 +487,7 @@ static void csv_join_append(VM& vm, CsvDialect* d, CsvJoin* j, Str* field, bool 
   j->num_fields++;
 }
 
-// writerow 主体（wself=T_CSVWRITER；返回 write() 返回值）
+// writerow 主体（wself=T_CSVWRITER；返回 write 返回值）
 static Value csv_writerow_val(VM& vm, Value wself, Value seq) {
   CsvWriter* w = (CsvWriter*)v_ptr(wself);
   CsvDialect* d = (CsvDialect*)v_ptr(w->dialect);
@@ -536,8 +505,7 @@ static Value csv_writerow_val(VM& vm, Value wself, Value seq) {
     if (setjmp(jb)) {
       pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, host_calls0, pause_d0);
       if (exc_is(vm, vm.err, EXC_TYPE)) {
-        // 清挂起态再转换：csv_throw 经 pyl_call 跑脚本 __init__ 建类实例——
-        // 旧 err_pending 若残留会泄漏进嵌套执行（旧错误顶替新异常上抛）
+        // 清挂起态再转换：csv_throw 经 pyl_call 跑脚本 __init__ 建类实例——旧 err_pending 若残留会泄漏进嵌套执行（旧错误顶替新异常上抛）
         vm.err = VAL_NONE;
         vm.err_pending = 0;
         csv_throw(vm, "iterable expected, not %s", pyl_type_name(vm, seq));
@@ -559,8 +527,7 @@ static Value csv_writerow_val(VM& vm, Value wself, Value seq) {
     IterGuard ig(vm, it);  // 迭代器+当前元素双根（元素槽兼承 strvalue 产物）
     Value fv = VAL_NONE;
     while (true) {
-      // 保活表释放点（2026-11-25）：水位在本轮取值之前。上面的 setjmp 块已闭合（vm.recover
-      // 已还原），这里的 RAII 与同作用域的 IterGuard 同域
+      // 保活表释放点：水位在本轮取值之前。
       KeepRelease kr(vm);
       if (!ig.next(&fv)) break;
       bool quoted = false;
@@ -601,15 +568,13 @@ static Value csv_writerow_val(VM& vm, Value wself, Value seq) {
   return pyl_call(vm, wv, args, 1);
 }
 
-// ---------------- 模块函数 ----------------
+// ---------------- 模块函数 ----
 
 static Value csv_reader_fn(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "reader() expects an iterable");
   if (nargs > 2) pyl_error(vm, EXC_TYPE, "reader() takes at most 2 arguments");
   Value dial = csv_resolve_dialect(vm, args_base, nargs, 1, kw, nargs > 1, true);
-  // 🔴构造窗（stress 实证）：dial（自定义构造返回的 fresh Dialect——R5b 静态盲区：
-  // 工具只认 pyl_new_* 字面形态）与 it（容器源时 getiter 现造的 fresh T_ITER，
-  // 非 ARG(0) 同对象）均仅 C 局部，跨下方 gc_alloc/pyl_new_list 分配点必须钉住
+  // 🔴构造窗（stress 实证）
   PinGuard dpin(vm, dial);
   Value it = pyl_getiter(vm, ARG(0));  // 非可迭代 → TypeError（CPython 同）
   CsvReader* r = (CsvReader*)gc_alloc(vm, T_CSVREADER, sizeof(CsvReader));
@@ -732,7 +697,7 @@ static Value csv_field_size_limit_fn(VM& vm, uint32_t args_base, int nargs, Dict
   return pyl_int(vm, old);
 }
 
-// ---------------- 方法（PK_CSVWRITER） ----------------
+// ---------------- 方法（PK_CSVWRITER） ----
 
 static Value csv_w_writerow(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (kw && kw->elive) pyl_error(vm, EXC_TYPE, "writerow() takes no keyword arguments");
@@ -746,14 +711,14 @@ static Value csv_w_writerows(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   IterGuard ig(vm, ARG(1));  // 外层行迭代（行元素槽跨 writerow 重入钉住）
   Value row = VAL_NONE;
   while (true) {
-    KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前
+    KeepRelease kr(vm);
     if (!ig.next(&row)) break;
     csv_writerow_val(vm, ARG(0), row);
   }
   return VAL_NONE;
 }
 
-// ---------------- 注册 ----------------
+// ---------------- 注册 ----
 static void csv_mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {
   pyl_reg_native(vm, m->globals, name, fn);
 }
@@ -811,7 +776,7 @@ bool csv_reader_next(VM& vm, Value reader, Value* out) {
   Value itv = r->input_iter;    // Value 拷贝（rooted 经 reader）
   Value lineobj = VAL_NONE;
   while (true) {
-    KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取行之前，行处理完放掉 lineobj
+    KeepRelease kr(vm);
     bool got = pyl_iternext(vm, itv, &lineobj);
     if (r->fields != my_fields || !(v_is_ptr(r->fields) && v_ptr(r->fields)->tt == T_LIST))
       csv_throw(vm, "reentrant call inside csv.reader.__next__");
@@ -847,7 +812,7 @@ bool csv_reader_next(VM& vm, Value reader, Value* out) {
   return true;
 }
 
-// ---------------- 模块注册（vm_bootstrap；re/zlib 同区——Error 类依赖 _prelude） ----------------
+// ---------------- 模块注册（vm_bootstrap；re/zlib 同区——Error 类依赖 _prelude） ----
 void rt_register_csv(VM& vm) {
   Module* m = (Module*)v_ptr(native_register_module(vm, "_csv"));
 
@@ -885,8 +850,7 @@ void rt_register_csv(VM& vm) {
     if (dict_get_str(vm, vm.builtins, kcc, &cc) && vm.exc_types[EXC_EXCEPTION]) {
       Value bases[1] = {v_ptrv(vm.exc_types[EXC_EXCEPTION])};
       Value args[3];
-      // 实参到 pyl_call 入口复制入栈之间只有分配——不是 GC 点，无需挂根（传不钉）；
-      // cls 到入表之间只有 pyl_str_c 分配与不重入的 dict_set_str
+      // 实参到 pyl_call 入口复制入栈之间只有分配——不是 GC 点，无需挂根（传不钉）
       args[0] = v_ptrv(pyl_str_c(vm, "Error"));
       args[1] = v_ptrv(pyl_new_tuple(vm, bases, 1));
       args[2] = v_ptrv(pyl_new_dict(vm));

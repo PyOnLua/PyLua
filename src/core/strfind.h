@@ -1,32 +1,4 @@
-// strfind.h — str 子串搜索原语（2026-11-28 str 快速搜索轮）。
-// CPython 3.15.2 Objects/stringlib/fastsearch.h 逐函数移植（PSF 许可），
-// 供 methods.cpp（str 搜索九方法）与 object.cpp（in 运算符 T_STR 分支）共用。
-// 仅此一处承载字节级搜索算法；u32str/bytes/bytearray 族与 regex.cpp 自有引擎不经此。
-//
-// 算法分派（CPython FASTSEARCH 同型）：
-//   - m<=1 → find_char / rfind_char / count_char（单字符特化，memchr 加速）；
-//   - 正向且 n<2500 ‖ (m<100 && n<30000) ‖ m<6 → default_find
-//     （Boyer-Moore/Horspool 混血：末字符对齐 + 64 位布隆筛 + gap 跳）；
-//   - 正向且 3m<n → two_way（Crochemore-Perrin 1991，最坏 O(n)、最好 O(n/k)，
-//     64 槽 uint8 压缩坏字符表 + 周期针记忆化窗口）；
-//   - 其余正向 → adaptive_find（default_find 起步，命中字符累计超 m/4 且余量
-//     >2000 时预测 two_way 启动成本可回收，中途切换）；
-//   - 反向恒走 default_rfind（布隆 + skip 反向变体，CPython 同型不做 two-way）。
-//
-// 对译约定（CPython → 本文件）：
-//   Py_ssize_t→int64_t；STRINGLIB_CHAR→char（表下标/布隆一律 (uint8_t) 抬宽，
-//   位与只看低位、符号不进语义）；STRINGLIB() 宏前缀剥离（find_char/default_find/…）；
-//   MAX_SHIFT→SHIFT_MAX；STRINGLIB_BLOOM_*→bloom_add/bloom_test；
-//   断言转注释（工程无 assert 依赖；不变式原文保留在 _two_way/_preprocess 处）。
-// 差异两处（有意）：
-//   1) 布隆掩码 uint64_t 定宽 64——Windows LLP64 下 CPython 按 LONG_BIT=32 会退化
-//      到 32 位宽；布隆宽不进结果语义，纯性能；
-//   2) find_char 化简为 1 字节字符形态：memchr 候选循环的按 sizeof(char) 对齐
-//      折减为恒等、命中即真命中。'\0' 针保留守卫走线性尾循环（str 可含 U+0000）。
-// 返回约定（CPython 原注释）：FAST_COUNT 在不可能命中（n<m 或 maxcount==0）时
-// 返回 -1 而非 0——调用方须归零；FAST_SEARCH/FAST_RSEARCH 未命中返回 -1。
-// 边界：default_find 的 ss[i+1] 读受 i+1<=w 钳制最高到 s[n-1]，全程不读 s[n]
-// （CPython 源头注释的 s[n] 警告对本形态不成立）；调用方无需尾哨兵。
+// strfind.h — str 子串搜索原语。
 #ifndef PYL_STRFIND_H
 #define PYL_STRFIND_H
 
@@ -41,10 +13,9 @@ inline constexpr int FAST_COUNT = 0;
 inline constexpr int FAST_SEARCH = 1;
 inline constexpr int FAST_RSEARCH = 2;
 
-// ---- 单字符特化（CPython find_char / rfind_char / count_char）----
+// ---- 单字符特化（CPython find_char / rfind_char / count_char） ----
 
-// find_char：单字符正向。n>40 且 ch!='\0' 时 memchr 一次；'\0' 针走线性
-// （memchr 对 0 字节假阳性失控——CPython needle!=0 守卫同因）。
+// find_char：单字符正向。
 inline int64_t find_char(const char* s, int64_t n, char ch) {
   constexpr int64_t MEMCHR_CUT_OFF = 40;
   if (n > MEMCHR_CUT_OFF && ch != '\0') {
@@ -57,8 +28,7 @@ inline int64_t find_char(const char* s, int64_t n, char ch) {
   return -1;
 }
 
-// rfind_char：单字符反向。Windows CRT 无 memrchr，按 CPython 无 HAVE_MEMRCHR
-// 的尾循环形态直译。
+// rfind_char：单字符反向。Windows CRT 无 memrchr，按 CPython 无 HAVE_MEMRCHR的尾循环形态直译。
 inline int64_t rfind_char(const char* s, int64_t n, char ch) {
   for (int64_t i = n - 1; i >= 0; i--)
     if (s[i] == ch) return i;
@@ -84,7 +54,7 @@ inline int64_t count_char_no_maxcount(const char* s, int64_t n, char p0) {
   return count;
 }
 
-// ---- 布隆筛（CPython STRINGLIB_BLOOM_*；位与只看低 6 位，符号不进语义）----
+// ---- 布隆筛（CPython STRINGLIB_BLOOM_*；位与只看低 6 位，符号不进语义） ----
 
 inline constexpr int BLOOM_WIDTH = 64;
 inline uint64_t bloom_add(uint64_t mask, char ch) {
@@ -97,7 +67,6 @@ inline bool bloom_test(uint64_t mask, char ch) {
 // ---- Two-Way（Crochemore-Perrin）：词法因子分解 + 周期记忆化窗口 ----
 
 // lex_search（CPython _lex_search）：字典序最大后缀搜索，兼得右半周期。
-//   等价于 max(needle[i:] for i in range(len+1))，invert_alphabet 取反序。
 inline int64_t lex_search(const char* needle, int64_t len_needle,
                           int64_t* return_period, int invert_alphabet) {
   int64_t max_suffix = 0;
@@ -133,8 +102,7 @@ inline int64_t lex_search(const char* needle, int64_t len_needle,
   return max_suffix;
 }
 
-// factorize（CPython _factorize）：临界因子分解 needle=(left)+(right)，切口处
-// 局部周期=全局周期（Critical Factorization Theorem）。取正反两序字典切割的后者。
+// factorize（CPython _factorize）
 inline int64_t factorize(const char* needle, int64_t len_needle,
                          int64_t* return_period) {
   int64_t cut1, period1, cut2, period2, cut, period;
@@ -172,8 +140,7 @@ inline void preprocess(const char* needle, int64_t len_needle, prework* p) {
   p->needle = needle;
   p->len_needle = len_needle;
   p->cut = factorize(needle, len_needle, &(p->period));
-  // 不变式（CPython assert）：period + cut <= len_needle；周期针时
-  // cut <= len/2 且 cut < period。
+  // 不变式（CPython assert）：period + cut <= len_needle
   p->is_periodic = (0 == memcmp(needle, needle + p->period, (size_t)p->cut));
   if (!p->is_periodic) {
     // 周期下界
@@ -198,10 +165,7 @@ inline void preprocess(const char* needle, int64_t len_needle, prework* p) {
     p->table[(uint8_t)needle[i] & TABLE_MASK] = (shift_t)(len_needle - 1 - i);
 }
 
-// two_way（CPython _two_way）：主匹配机。周期针走带 memory 的窗口循环
-// （左半失配跳 period 并记忆，避免周期针上的二次方回退）；非周期针走普通
-// 窗口循环（左半失配跳 max(gap,period)）。goto 控制流按源码原样保留——
-// periodic 分支的 memory 语义极易在重构中改错。
+// two_way（CPython _two_way）：主匹配机。
 inline int64_t two_way(const char* haystack, int64_t len_haystack, prework* p) {
   const int64_t len_needle = p->len_needle;
   const int64_t cut = p->cut;
@@ -319,7 +283,7 @@ inline int64_t two_way_count(const char* haystack, int64_t len_haystack,
   }
 }
 
-// ---- BMH/布隆主循环（CPython default_find / adaptive_find / default_rfind）----
+// ---- BMH/布隆主循环（CPython default_find / adaptive_find / default_rfind） ----
 
 inline int64_t default_find(const char* s, int64_t n, const char* p, int64_t m,
                             int64_t maxcount, int mode) {
@@ -391,8 +355,7 @@ inline int64_t adaptive_find(const char* s, int64_t n, const char* p, int64_t m,
         i = i + mlast;
         continue;
       }
-      // 部分命中累计：匹配字符数超 m/4 且余量 >2000 时，预测 two_way 的
-      // O(m) 预处理成本可回收，中途切换（保证最坏线性）
+      // 部分命中累计：匹配字符数超 m/4 且余量 >2000 时，预测 two_way 的O(m) 预处理成本可回收，中途切换（保证最坏线性）
       hits += j + 1;
       if (hits > m / 4 && w - i > 2000) {
         if (mode == FAST_SEARCH) {
@@ -444,7 +407,7 @@ inline int64_t default_rfind(const char* s, int64_t n, const char* p, int64_t m,
   return -1;
 }
 
-// ---- 入口（CPython FASTSEARCH 分派逻辑）----
+// ---- 入口（CPython FASTSEARCH 分派逻辑） ----
 
 inline int64_t fastsearch(const char* s, int64_t n, const char* p, int64_t m,
                           int64_t maxcount, int mode) {
@@ -462,8 +425,7 @@ inline int64_t fastsearch(const char* s, int64_t n, const char* p, int64_t m,
     if (n < 2500 || (m < 100 && n < 30000) || m < 6) {
       return default_find(s, n, p, m, maxcount, mode);
     } else if ((m >> 2) * 3 < (n >> 2)) {
-      // 33% 阈值（防溢出移位形态同 CPython）：针占比足够小时，two_way 的
-      // O(m) 预处理成本必然回收
+      // 33% 阈值（防溢出移位形态同 CPython）：针占比足够小时，two_way 的O(m) 预处理成本必然回收
       if (mode == FAST_SEARCH) return two_way_find(s, n, p, m);
       return two_way_count(s, n, p, m, maxcount);
     }

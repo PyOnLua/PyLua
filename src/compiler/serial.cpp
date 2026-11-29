@@ -1,9 +1,4 @@
-// serial.cpp — .plc 字节码序列化/反序列化（技术方案 §6.4，M6 加密）。
-// 格式版本：
-//   v1 = 明文，旧 Proto 布局（历史文件兼容读取）
-//   v2 = 明文，新 Proto 布局（含 kwonly 段）；调试/可读用途
-//   v3 = M6 加密：magic|ver|plain_len(u32)|salt(u64)|XTEA(body)|tag(u32)
-//        body 即 v2 布局流；tag = crc32(body) ^ crc32(密钥盐化串)（带密完整性）
+// serial.cpp — .plc 字节码序列化/反序列化。
 
 #include "../pyl.h"
 #include <atomic>
@@ -14,7 +9,7 @@
 
 namespace pyl {
 
-// ---------------- CRC32（IEEE，查表免生成——逐位多项式，文件小可接受） ----------------
+// ---------------- CRC32（IEEE，查表免生成——逐位多项式，文件小可接受） ----
 static uint32_t crc32_buf(const uint8_t* p, size_t n) {
   uint32_t c = 0xFFFFFFFFu;
   for (size_t i = 0; i < n; i++) {
@@ -25,7 +20,7 @@ static uint32_t crc32_buf(const uint8_t* p, size_t n) {
   return c ^ 0xFFFFFFFFu;
 }
 
-// ---------------- XTEA-32 与内嵌密钥（M6）----------------
+// ---------------- XTEA-32 与内嵌密钥 ----
 // 威胁模型：抬高逆向门槛（防随手提取/篡改字节码），非对抗确定性逆向工程。
 static const uint32_t M6_KEY[4] = {0x5C1A9E77u, 0x3B64F0D2u, 0x8E27AD51u, 0x6F09C4B3u};
 
@@ -60,8 +55,7 @@ static void m6_derive(const uint64_t salt, uint32_t k[4]) {
 }
 
 static uint64_t m6_make_salt() {
-  // 不混入地址（2026-11-26，中低危清单）：盐是明文存盘的，混入栈地址等于把栈布局泄露给任何
-  // 拿到 .plc 的人。改成 秒级时间 ^ 单调时钟 ^ 进程内计数——同进程内连续两次也不同
+  // 不混入地址：盐是明文存盘的，混入栈地址等于把栈布局泄露给任何拿到 .plc 的人。
   static std::atomic<uint64_t> seq{0};
   uint64_t t = (uint64_t)time(nullptr) * 0x9E3779B97F4A7C15ull;
   uint64_t h = (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count();
@@ -69,8 +63,7 @@ static uint64_t m6_make_salt() {
   return (t ^ h ^ (h >> 29) ^ (c * 3u) ^ (c >> 31)) | 1ull;  // 恒非零
 }
 
-// 就地加/解密（零填充至 8 字节倍数）。块先拷到对齐的局部再运算：缓冲起点没有 4 字节对齐
-// 保证，把 uint8_t* 强转 uint32_t* 是未定义行为（2026-11-26，中低危清单）
+// 就地加/解密（零填充至 8 字节倍数）。
 static void m6_crypt(uint8_t* buf, size_t n, uint32_t k[4], bool decrypt) {
   size_t blocks = n / 8;
   for (size_t b = 0; b < blocks; b++) {
@@ -126,10 +119,8 @@ struct Reader {
   }
 };
 
-// ---------------- 序列化 ----------------
-// strip：脱敏输出（--strip）——source→"<script>"、module_name→"<module>"、
-// 行号表清零（保持向量形状，格式版本不变）；name（函数名）保留（运行期错误
-// 消息需要，如 "f() takes..."）
+// ---------------- 序列化 ----
+// strip：脱敏输出（--strip）——source→"<script>"、module_name→"<module>"、行号表清零（保持向量形状，格式版本不变）
 static void ser_proto(Writer& w, Proto* p, bool strip) {
   // 名称/源名/模块名（可空）
   w.wstr_opt(p->name);
@@ -161,18 +152,15 @@ static void ser_proto(Writer& w, Proto* p, bool strip) {
       w.w8(3);
       w.wstr(s->data, s->len);
     } else if (v_is_ptr(v) && v_ptr(v)->tt == T_INT64) {
-      // v0.5 tag5：全域 i64 常量（原落 tag0 占位 → .plc 往返丢真，附带修复）
       w.w8(5);
       w.w64((uint64_t)((Int64*)v_ptr(v))->v);
     } else if (v_is_bigint(v)) {
-      // v0.5 tag4：大整数常量（符号 + 肢；base 10^9）
       BigInt* b = (BigInt*)v_ptr(v);
       w.w8(4);
       w.w8(b->neg);
       w.w32(b->len);
       for (uint32_t q = 0; q < b->len; q++) w.w32(b->limbs[q]);
     } else if (v_is_ptr(v) && v_ptr(v)->tt == T_BYTES) {
-      // v0.10 tag6：bytes 常量（b'' 字面量；裸字节同 str tag3 形态）
       Bytes* b = (Bytes*)v_ptr(v);
       w.w8(6);
       w.wstr(b->data, b->len);
@@ -231,7 +219,7 @@ bool pyl_serialize(VM& vm, Proto* p, const char* path, bool plain, bool strip) {
   (void)vm;
   Writer w;
   w.b.push_back('P'); w.b.push_back('y'); w.b.push_back('L'); w.b.push_back(0);
-  w.w32(plain ? PYL_PLC_VER_PLAIN : PYL_PLC_VER_CRYPT);  // 版本：8=明文（调试），9=M6 加密（默认）；v6+ 异常表追加 hend（旧 1-5 可读，hend 缺省 0=无隐式 context 退化）；v8+ 每 Proto 尾部追加 doc/qualname/first_line（旧档缺省空/0）
+  w.w32(plain ? PYL_PLC_VER_PLAIN : PYL_PLC_VER_CRYPT);
   size_t body_off = w.b.size();  // body 起点（proto 流）
   ser_proto(w, p, strip);
   std::vector<uint8_t> out;
@@ -264,15 +252,14 @@ bool pyl_serialize(VM& vm, Proto* p, const char* path, bool plain, bool strip) {
   return wr == out.size();
 }
 
-// ---------------- 反序列化 ----------------
+// ---------------- 反序列化 ----
 static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6body, bool v8body, int depth = 0);
 
 static Proto* alloc_proto(VM& vm, uint32_t ncode, uint32_t nk, uint32_t nprotos,
                           uint32_t nupvals, uint32_t nparams, uint32_t ntry, uint32_t nkwo) {
   Proto* p = (Proto*)gc_alloc(vm, T_PROTO, sizeof(Proto));
   memset((char*)p + sizeof(GCObject), 0, sizeof(Proto) - sizeof(GCObject));
-  // 八个数组先分配到局部、全部到手后再成对写入"指针 + 计数"（2026-11-26，审核报告致命 18）：
-  // 原先先写全部计数再逐个分配，任一失败返回 nullptr，留下"计数非零、指针为空"的半建对象
+  // 八个数组先分配到局部、全部到手后再成对写入"指针 + 计数"：原先先写全部计数再逐个分配，任一失败返回 nullptr，留下"计数非零、指针为空"的半建对象
   Instruction* code = (Instruction*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (ncode + 1) * sizeof(Instruction));
   uint32_t* lines = (uint32_t*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (ncode + 1) * sizeof(uint32_t));
   Value* k = (Value*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (nk + 1) * sizeof(Value));
@@ -281,7 +268,7 @@ static Proto* alloc_proto(VM& vm, uint32_t ncode, uint32_t nk, uint32_t nprotos,
   Str** param_names = (Str**)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (nparams + 1) * sizeof(Str*));
   TryBlock* tryb = (TryBlock*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (ntry + 1) * sizeof(TryBlock));
   Str** kwonly_names = (Str**)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (nkwo + 1) * sizeof(Str*));
-  // A10：分配失败判空（自定义分配器可返 null；直 memcpy 即空指针写）。数组尚未挂到 p 上，逐个释放
+  // 分配失败判空（自定义分配器可返 null；直 memcpy 即空指针写）。数组尚未挂到 p 上，逐个释放
   if (!code || !lines || !k || !protos || !upvals || !param_names || !tryb || !kwonly_names) {
     vm.alloc_fn(vm.alloc_ud, code, 0, 0);
     vm.alloc_fn(vm.alloc_ud, lines, 0, 0);
@@ -333,8 +320,7 @@ static void rstr_opt_std(Reader& r, bool* has, std::string* out) {
 }
 
 static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6body, bool v8body, int depth) {
-  // A3：嵌套 Proto 深度上限——crafted 深链可在递归 deser 中打爆 C 栈（仅结构/
-  // 范围校验，不逐指令校验 op/寄存器/跳转——已知问题记档：畸形 .plc 未定义行为）
+  // 嵌套 Proto 深度上限——crafted 深链可在递归 deser 中打爆 C 栈（仅结构/范围校验，不逐指令校验 op/寄存器/跳转——已知问题记档：畸形 .plc 未定义行为）
   static constexpr int MAX_PROTO_DEPTH = 200;
   if (depth > MAX_PROTO_DEPTH) return nullptr;
   Str* name = rstr_opt(vm, r);
@@ -357,11 +343,11 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
       char* kp; uint32_t kl;
       if (!r.rstr(&kp, &kl)) break;
       ks[i].s.assign(kp, kl);
-    } else if (ks[i].tag == 6) {  // v0.10 bytes：裸字节（复用 s 载体）
+    } else if (ks[i].tag == 6) {
       char* kp; uint32_t kl;
       if (!r.rstr(&kp, &kl)) break;
       ks[i].s.assign(kp, kl);
-    } else if (ks[i].tag == 4) {  // v0.5 大整数：符号 + 肢数 + 肢
+    } else if (ks[i].tag == 4) {
       uint8_t neg = r.r8();
       uint32_t nl = r.r32();
       if (r.bad || neg > 1 || nl > 65536 || (size_t)nl * 4 > r.rem()) { r.bad = true; break; }
@@ -369,10 +355,10 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
       ks[i].u = neg;  // 复用 u 存符号
       for (uint32_t q = 0; q < nl && !r.bad; q++) {
         ks[i].bi[q] = r.r32();
-        // 肢基是 10^9（bigint.cpp BI_BASE）：越界肢让后续运算回绕出错值（审核报告致命 22）
+        // 肢基是 10^9（bigint.cpp BI_BASE）：越界肢让后续运算回绕出错值
         if (r.bad || ks[i].bi[q] >= 1000000000u) { r.bad = true; break; }
       }
-      // 剥离高位零肢（Crit-7）：防止畸形 .plc 构造 limbs=[0] 破坏 BigInt 规范不变量
+      // 剥离高位零肢：防止畸形 .plc 构造 limbs=[0] 破坏 BigInt 规范不变量
       while (!ks[i].bi.empty() && ks[i].bi.back() == 0) ks[i].bi.pop_back();
     }
   }
@@ -449,8 +435,6 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
   if (numparams > 250 || maxstack > 250 || nposonly > numparams ||
       (uint32_t)numparams + is_vararg + has_kwargs + nkwo + 1 > maxstack)
     return nullptr;
-  // 2026-11-26，审核报告致命 22 + 第二轮审核 Crit-7：
-  //  ncode == 0 / nup == 0 / 根 nup != 1 / 空形参名 / 子 Proto upval 越界 / 字节码寄存器越界
   if (ncode == 0 || nup == 0) return nullptr;
   if (depth == 0 && nup != 1) return nullptr;
   if (pyl_code_reg_bound(code.data(), ncode) > maxstack) return nullptr;
@@ -478,11 +462,11 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
   }
   // 组装
   Proto* p = alloc_proto(vm, ncode, nk, nprotos, nup, npn, ntry, nkwo);
-  if (!p) return nullptr;  // A10：分配失败
+  if (!p) return nullptr;  // 分配失败
   p->name = name;
   p->source = source;
   p->module_name = modname;
-  if (has_annot) p->annot = pyl_str_new(vm, annot_s.data(), (uint32_t)annot_s.size(), true);  // v0.12
+  if (has_annot) p->annot = pyl_str_new(vm, annot_s.data(), (uint32_t)annot_s.size(), true);
   // v8：文档串不驻留（可能很长、只读）；限定名驻留（短、常比较）
   if (has_doc) p->doc = pyl_str_new(vm, doc_s.data(), (uint32_t)doc_s.size(), false);
   if (has_qual) p->qualname = pyl_str_new(vm, qual_s.data(), (uint32_t)qual_s.size(), true);
@@ -494,10 +478,10 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
     if (ks[i].tag == 1) p->k[i] = pyl_int(vm, (int64_t)ks[i].u);
     else if (ks[i].tag == 2) p->k[i] = v_dblv(__builtin_bit_cast(double, ks[i].u));
     else if (ks[i].tag == 3) p->k[i] = v_ptrv(pyl_str_new(vm, ks[i].s.data(), (uint32_t)ks[i].s.size(), true));
-    else if (ks[i].tag == 6)  // v0.10 bytes 常量
+    else if (ks[i].tag == 6)
       p->k[i] = v_ptrv(pyl_new_bytes(vm, ks[i].s.data(), (uint32_t)ks[i].s.size()));
-    else if (ks[i].tag == 5) p->k[i] = pyl_int(vm, (int64_t)ks[i].u);  // v0.5 全域 i64
-    else if (ks[i].tag == 4) {  // v0.5 大整数（经 bi_canonical 归一化，确保满足 BigInt 域不变量）
+    else if (ks[i].tag == 5) p->k[i] = pyl_int(vm, (int64_t)ks[i].u);
+    else if (ks[i].tag == 4) {
       if (ks[i].bi.empty()) {
         p->k[i] = v_int48(0);
       } else {
@@ -534,8 +518,6 @@ uint32_t pyl_plc_version(const uint8_t* data, size_t sz) {
   return ver;
 }
 
-// v0.13：buffer 变体——.plz 内 .plc 导入通道（import.cpp）与文件版共用解析体。
-// data 归调用方所有（只读）；origin 仅用于完整性失败时的诊断消息（路径或 zip 条目名）
 Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* origin) {
   if (sz < 16 || sz > 64 * 1024 * 1024) return nullptr;
   const uint8_t* buf = data;
@@ -544,19 +526,15 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
   memcpy(&ver, buf + 4, 4);
 
   std::vector<uint8_t> body;  // 明文 proto 流
-  // 只认当前两个版本（typing 轮阶段 5）：v8/9 及更早的缓存带着旧注解模型（源码串 + 启动即注入
-  // __annotations__ = {}），一律拒收——调用方视同陈旧、重新编译
-  if (ver == PYL_PLC_VER_CRYPT) {  // M6 加密：头 12 + 尾 tag 4；plain_len|salt|cipher
-    // 头部下限：salt 占 [12, 20)、密文至少一个 8 字节块（plain_len == 0 已拒）、尾 tag 4 字节
-    //（2026-11-26，审核报告致命 22：原先 sz >= 16 就读 salt，16..19 字节的输入越界读 1..4 字节）
+  // 只认当前两个版本：v8/9 及更早的缓存带着旧注解模型（源码串 + 启动即注入__annotations__ = {}），一律拒收——调用方视同陈旧、重新编译
+  if (ver == PYL_PLC_VER_CRYPT) {
     if (sz < 20 + 8 + 4) return nullptr;
     uint32_t plain_len = 0;
     memcpy(&plain_len, buf + 8, 4);
     uint64_t salt = 0;
     memcpy(&salt, buf + 12, 8);
     size_t cipher_off = 20;
-    // 密文与尾 tag 之间不得有空隙（2026-11-26，中低危清单：原先只拦"放不下"，多出来的字节
-    // 不在认证范围内却被接受）；写成精确相等
+    // 密文与尾 tag 之间不得有空隙；写成精确相等
     if (plain_len == 0 || plain_len > 64 * 1024 * 1024 ||
         cipher_off + ((size_t)plain_len + 7) / 8 * 8 + 4 != sz)
       return nullptr;
@@ -590,12 +568,7 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
     return nullptr;
   }
   Reader r{body.data(), body.size(), 0, false};
-  // 【审计 P1 2026-11-22】反序列化全程 freeze：半建 Proto 树仅存于 C++ 局部
-  //（name/source/常量/子 Proto 向量），任一分配失败触发的紧急 gc_full 会把整棵
-  // 半建树当垃圾扫走——重试成功后装入已释放指针（Lua lundump 是增量锚定：子
-  // Proto 即建即挂父链）。deser 内部无 gc_check 安全点、失败走 nullptr 返回，
-  // freeze 即足够；唯一 longjmp 源是 OOM pyl_error——经本地 setjmp 先解冻再
-  // 重抛（core/serialize.cpp 同型纪律）
+  // 【审计 P1 2026-11-22】反序列化全程 freeze
   vm.gc.freeze++;
   jmp_buf dz_jb;
   jmp_buf* volatile dz_saved = vm.recover;
@@ -625,8 +598,6 @@ Proto* pyl_deserialize(VM& vm, const char* path) {
   size_t rd = fread(buf, 1, (size_t)sz, f);
   fclose(f);
   if (rd != (size_t)sz) { free(buf); return nullptr; }
-  // 本地落点（2026-11-26，审核报告高危 38）：pyl_deserialize_buf 内部抛错（OOM）走 longjmp、跳过
-  // 下面的 free——一次漏掉整个文件（上限 64MB）。落点先按 pyl_pcall 同款收口、释放、再重抛
   jmp_buf jb;
   jmp_buf* volatile saved = vm.recover;
   Coroutine* volatile entry_co = vm.co;

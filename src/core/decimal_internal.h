@@ -1,14 +1,11 @@
-// ============================================================================
-// decimal 内部共享层（core/decimal.cpp 与 runtime/decimal_mod.cpp 共用；勿外泄）
-// ============================================================================
+// ---- decimal 内部共享层（core/decimal.cpp 与 runtime/decimal_mod.cpp 共用；勿外泄） ----
 #pragma once
 #include <cstdint>
 #include <string>
 
 #include "../pyl.h"
 
-// 🔴 相对路径引入（勿经 -I）：libmpdec 目录含内部头 io.h，进全局 include 路径会
-// 遮蔽 CRT <io.h>（同名互撞——2026-11-24 实证：gc.cpp _write 编译失败）
+// 🔴 相对路径引入（勿经 -I）：libmpdec 目录含内部头 io.h，进全局 include 路径会遮蔽 CRT <io.h>
 extern "C" {
 #include "../../third_party/libmpdec/mpdecimal.h"
 }

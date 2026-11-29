@@ -1,5 +1,4 @@
 // gc_internal.h — gc.cpp 与 gc_forensic.cpp 的内部共享声明（不入 embed kit）。
-// 法证/调试工具全部下沉 gc_forensic.cpp；本头只做链接，不引入新语义。
 #ifndef PYL_GC_INTERNAL_H
 #define PYL_GC_INTERNAL_H
 
@@ -10,11 +9,10 @@ namespace pyl {
 // gc.cpp 定义：类型注册表名表（gc_register_type 填写；法证输出读取）
 extern const char* g_gc_names[T_COUNT];
 
-// gc_forensic.cpp 定义：注册表分派失败法证（traverse/free_payload 咽喉调用，
-// abort 前打印持有者反扫/帧链/根集定位）
+// gc_forensic.cpp 定义：注册表分派失败法证（traverse/free_payload 咽喉调用，abort 前打印持有者反扫/帧链/根集定位）
 [[noreturn]] void gc_registry_abort_forensic(VM& vm, GCObject* o, const char* kind,
                                              uint8_t tt, const char* why);
-// gc_forensic.cpp 定义：漏标反扫（gc.cpp sweep [实验 B] 与 abort 法证共用）
+// gc_forensic.cpp 定义：漏标反扫
 void report_still_referenced(VM& vm, GCObject* victim);
 // gc_forensic.cpp 定义：堆引用完整性校验（apicheck 档每 minor 尾执法）
 void gc_debug_validate(VM& vm);

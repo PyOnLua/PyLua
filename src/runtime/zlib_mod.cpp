@@ -1,9 +1,4 @@
-// zlib_mod.cpp — zlib 模块（v0.13，miniz 3.1.2 底座）。
-// compress/decompress（wbits 15/-15/31/47，CPython 3.11+ 签名）、crc32/adler32、
-// zlib.error（自定义类，仿 re 模块 __create_class__ 先例）。
-// gzip 容器（wbits=31/47）头尾解析在本层：mz_inflate 流式（可回报输入消耗量——
-// 尾部 CRC/ISIZE 定位与多成员拼接所需）；tdefl/tinfl 单发 API 无消耗量回报，不适用。
-// 压缩字节与官方 zlib 不同（DEFLATE 标准互操作不受影响；测试只断言 roundtrip/crc）。
+// zlib_mod.cpp — zlib 模块。
 
 #include "../pyl.h"
 #include "../nat_args.h"
@@ -59,8 +54,7 @@ static void z_opt_int(VM& vm, Dict* kw, int64_t* out, int nargs, int pos_slot,
   }
 }
 
-// 流式 inflate：单流（15/-15）或 gzip 成员体（raw），输出进 out；
-// *consumed 回报输入消耗（gzip 尾部定位用；单流传入 nullptr）
+// 流式 inflate：单流（15/-15）或 gzip 成员体（raw），输出进 out
 static void z_inflate_stream(VM& vm, const uint8_t* src, size_t n, int wbits,
                              std::string& out, size_t* consumed,
                              std::string* outer_out = nullptr) {
@@ -159,8 +153,6 @@ static void z_gzip_decompress(VM& vm, const uint8_t* src, size_t n, std::string&
     if (crc != (uint32_t)mz_crc32(0, (const mz_uint8*)body.data(), body.size()))
       fail("CRC check failed");
     if (isize != (uint32_t)body.size()) fail("length check failed");
-    // 多成员的总量上限（2026-11-26，审核报告高危 33）：z_inflate_stream 只管单个成员，原先
-    // 逐成员 append 对总量没有限制——3 个 90MB 的成员解出 283MB，越过 256MB 上限
     if (out.size() + body.size() > Z_OUT_MAX) {
       std::string().swap(body);
       std::string().swap(out);
@@ -171,7 +163,7 @@ static void z_gzip_decompress(VM& vm, const uint8_t* src, size_t n, std::string&
   }
 }
 
-// ---------------- 模块函数 ----------------
+// ---------------- 模块函数 ----
 
 // raw deflate（flags 由调用方定——窗口尺寸；保守上界起步，失败倍增重试）
 static void z_raw_deflate_f(VM& vm, const uint8_t* d, uint32_t dn, mz_uint flags,
@@ -192,8 +184,7 @@ static void z_raw_deflate_f(VM& vm, const uint8_t* d, uint32_t dn, mz_uint flags
   zthrow(vm, "raw deflate failed");
 }
 
-// compress(data, level=-1, wbits=15)：15=zlib 头 / -15=raw / 31=gzip 容器（mtime=0，
-// 对齐 CPython 3.11+ 语义——头 10 字节 + raw deflate + LE CRC32 + LE ISIZE）
+// compress(data, level=-1, wbits=15)
 static Value zn_compress(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (nargs < 1)
     pyl_error(vm, EXC_TYPE, "zlib.compress(data, level=-1, wbits=15)");
@@ -226,8 +217,7 @@ static Value zn_compress(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     free(buf);
     return v;
   }
-  int win = gz ? -15 : (int)wbits;  // raw 窗口（9..15 用 mz_compress2 固定 15——
-                                     // 窗口差异只影响压缩字节，不断言）
+  int win = gz ? -15 : (int)wbits;  // raw 窗口（9..15 用 mz_compress2 固定 15——窗口差异只影响压缩字节，不断言）
   mz_uint flags = tdefl_create_comp_flags_from_zip_params(lvl, win, 0);
   z_raw_deflate_f(vm, d, dn, flags, out);
   if (gz) {  // gzip 容器（RFC 1952；FLG=0、mtime=0、OS=255）
@@ -302,8 +292,7 @@ static void z_mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {
 }  // namespace
 
 void rt_register_zlib(VM& vm) {
-  // 建并注册（native_register_module 注册进 vm.modules 即生根——跨下面
-  // __create_class__ 脚本调用存活；其余构造在各自用完之前只有分配，不是 GC 点）
+  // 建并注册（native_register_module 注册进 vm.modules 即生根——跨下面__create_class__ 脚本调用存活；其余构造在各自用完之前只有分配，不是 GC 点）
   Module* m = (Module*)v_ptr(native_register_module(vm, "zlib"));
 
   // zlib.error（继承 Exception；压缩/解压失败抛其实例——仿 re.error）
@@ -329,4 +318,3 @@ void rt_register_zlib(VM& vm) {
 }
 
 }  // namespace pyl
-

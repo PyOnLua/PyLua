@@ -1,9 +1,4 @@
-// lru_mod.cpp — functools.lru_cache 原生内核（2026-11-28 批次5B-B8）。
-// 真 LRU（对齐 CPython _functools._lru_cache_wrapper，用户裁定 2026-11-29）：命中 O(1)
-// 摘挂重排到尾、有界淘汰摘头。键 = args 元组（有 kw 时追加排序后的 (名,值) 对、typed 时
-// 追加实参类型）——与旧脚本版 _LruWrapper 的键构造逐点等价（差分对拍依据）。
-// 调用路径：precall 的 T_LRU 分派进 lru_call（被调者仍是栈上 func_idx 槽——栈即根，
-// map 插入/槽扩容的分配窗不悬垂）。方法面：cache_info / cache_clear / __wrapped__。
+// lru_mod.cpp — functools.lru_cache 原生内核。
 
 #include "../pyl.h"
 #include "../nat_args.h"
@@ -12,8 +7,7 @@ namespace pyl {
 
 namespace {
 
-// 槽位数组扩容（×2，起 16）：vm.alloc_fn 托管（gc_free 同型释放）；Value 是位型 memcpy 安全
-//（非搬移 GC；扩容点不是 GC 点）。失败抛 MemoryError，旧块完好
+// 槽位数组扩容（×2，起 16）：vm.alloc_fn 托管（gc_free 同型释放）
 void lru_slots_grow(VM& vm, LruCache* c) {
   uint32_t nc = c->cap ? c->cap * 2 : 16;
   LruSlot* ns = (LruSlot*)pyl_realloc_checked(vm, c->slots, (size_t)c->cap * sizeof(LruSlot),
@@ -44,9 +38,7 @@ void lru_link_tail(LruCache* c, int32_t s) {
   c->tail = s;
 }
 
-// 键构造（调用方已确保 key 元组入保活表——跨 map 插入的分配窗）：
-//   位置实参 [ + 排序后的 (名, 值) 对 ] [ + typed: 每实参的类型对象 ]
-// kw 排序按键名字典序（strcmp；名字唯一无并列）
+// 键构造（调用方已确保 key 元组入保活表——跨 map 插入的分配窗）
 Value lru_make_key(VM& vm, uint32_t args_base, int nargs, Dict* kw, bool typed) {
   uint32_t nkw = (kw && kw->elive) ? kw->elive : 0;
   uint32_t extra = typed ? (uint32_t)nargs + nkw : 0;  // CPython：args 与 kw 值的类型都入键
@@ -59,10 +51,7 @@ Value lru_make_key(VM& vm, uint32_t args_base, int nargs, Dict* kw, bool typed) 
   Coroutine* co = v.co;
   for (int i = 0; i < nargs; i++) t->items[i] = co->stack[args_base + (uint32_t)i];
   if (nkw) {
-    // CPython 3.15 C 内核同型（_functoolsmodule.c make_key）：kwargs 按 dict 插入序平铺
-    //（不排序——旧纯 Python make_key 才排序；3.15 实测 g(1,k=9,m=8) 与 g(1,m=8,k=9)
-    // 是两个条目），前置 kwd_mark 哨兵分隔 args 与 kwargs（防 (a,b) 撞 (a,kwd,b)）。
-    // 哨兵 = VAL_UNDEF——用户值域不含内部未定义单例
+    // CPython 3.15 C 内核同型（_functoolsmodule.c make_key）
     t->items[nargs] = VAL_UNDEF;  // kwd_mark
     uint32_t m = 0;
     for (uint32_t ei = 0; ei < kw->esize; ei++) {
@@ -108,8 +97,7 @@ Value lru_call(VM& vm, uint32_t func_idx, int nargs, Dict* kw) {
   c->misses++;
   Value r = pyl_call_kw(vm, c->fn, vm.co->stack + func_idx + 1, (uint32_t)nargs, kw);
   if (v_is_ptr(r)) gc_keep_push(vm, v_ptr(r));  // 结果跨下方 map 插入窗
-  // 淘汰（有界且满）：摘头 + map 删键。dict_del 可重入（实例键 __eq__）——淘汰槽的 key
-  // 先入保活表再删
+  // 淘汰（有界且满）：摘头 + map 删键。dict_del 可重入（实例键 __eq__）——淘汰槽的 key先入保活表再删
   if (c->maxsize >= 0 && c->count >= (uint64_t)c->maxsize && c->head >= 0) {
     int32_t victim = c->head;
     Value vkey = c->slots[victim].key;
@@ -191,8 +179,7 @@ static Value m_lru_cache_clear(VM& vm, uint32_t args_base, int nargs, Dict*) {
 void rt_register_lru(VM& vm) {
   reg_method(vm, PK_LRU, "cache_info", m_lru_cache_info);
   reg_method(vm, PK_LRU, "cache_clear", m_lru_cache_clear);
-  // 类型对象在 runtime.cpp 建（new_prim_type 是那里的 static）；lru_cache 工厂挂
-  // _functools 模块（模块本体在 stdlib.cpp 建于先——经 pyl_reg_native 补挂）
+  // 类型对象在 runtime.cpp 建（new_prim_type 是那里的 static）
   Value fmv;
   if (dict_get_str(vm, vm.modules, pyl_str_c(vm, "_functools"), &fmv) && v_is_ptr(fmv) &&
       v_ptr(fmv)->tt == T_MODULE)

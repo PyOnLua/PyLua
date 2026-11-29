@@ -1,12 +1,5 @@
-// ============================================================================
-// _decimal 模块（v0.15，libmpdec 2.5.1 底座）——runtime/decimal_mod.cpp
-// ============================================================================
-// 内置原生核心（编译进宿主，非 .pil；2026-11-24 裁定）：Decimal/Context 值类型构造、
-// PK_DECIMAL/PK_DECCTX 方法表、getcontext/setcontext、异常类注册通道（_use_exceptions
-// ——脚本 decimal.pyl 定义 9 类信号异常后注册，未注册时 core 层回落内建异常）、
-// 格式化原语（_sci/_eng/_fmt——format 引擎在脚本层）。
-// 模块名 _decimal（双下划线=私有底座）；import decimal 走 stdlib/decimal.pyl 前端
-//（ctypes 同型分层，但底座内置不外置）。
+// ---- _decimal 模块——runtime/decimal_mod.cpp ----
+// 内置原生核心：Decimal/Context 值类型构造、PK_DECIMAL/PK_DECCTX 方法表、getcontext/setcontext、异常类注册通道（_use_exceptions——脚本 decimal.pyl 定义 9 类信号异常后注册，未注册时 core 层回落内建异常）、格式化原语（_sci/_eng/_fmt——format 引擎在脚本层）。模块名 _decimal（双下划线=私有底座）；import decimal 走 stdlib/decimal.pyl 前端（ctypes 同型分层，但底座内置不外置）。
 // ============================================================================
 #include <cstdio>
 #include <cstring>
@@ -22,8 +15,7 @@ Value dm_arg(VM& vm, uint32_t ab, int i) { return vm.co->stack[ab + i]; }
 
 Value dm_self(VM& vm, uint32_t ab) { return vm.co->stack[ab]; }
 
-// ROUND_*：CPython 形态为字符串常量（decimal.py 传统）——模块面/属性面用名字，
-// native 内部用 mpd 枚举；此处双向映射（int 直收为宽容偏差）
+// ROUND_*：CPython 形态为字符串常量（decimal.py 传统）——模块面/属性面用名字，native 内部用 mpd 枚举
 static const struct { const char* name; int mode; } kRoundModes[] = {
   {"ROUND_UP", MPD_ROUND_UP}, {"ROUND_DOWN", MPD_ROUND_DOWN},
   {"ROUND_CEILING", MPD_ROUND_CEILING}, {"ROUND_FLOOR", MPD_ROUND_FLOOR},
@@ -97,10 +89,6 @@ Value dm_finish(VM& vm, DecCtx* c, mpd_t* r, uint32_t status) {
   return rv;
 }
 
-// x[, y[, z]] 操作数 → 精确 mpd。操作数的根进调用方的作用域（RootScope& scope）——
-// 出参句柄 pin[3] 与 dm_ops_unpin 退役（2026-11-25 去句柄化轮）：报错/早退路径不再
-// 逐个摘根（已入作用域的槽由异常落点清）。调用方形态：
-//   RootScope scope(vm); OpSlots s = dm_ops(vm, scope, ab, na, n, flag);
 struct OpSlots {
   Value v[3];
   mpd_t* m[3];
@@ -121,7 +109,7 @@ OpSlots dm_ops(VM& vm, RootScope& scope, uint32_t ab, int na, int count, bool al
   return s;
 }
 
-// ---------------- SHAPE A：一元 + 可选 ctx ----------------
+// ---------------- SHAPE A：一元 + 可选 ctx ----
 #define DM_UNARY(NAME, MPCALL)                                                  \
   static Value dm_##NAME(VM& vm, uint32_t ab, int na, Dict* kw) {               \
     Value self = dm_self(vm, ab);                                               \
@@ -153,7 +141,7 @@ DM_UNARY(plus,     mpd_qplus(r, dec_ptr(self), &mc, &st))
 DM_UNARY(minus,    mpd_qminus(r, dec_ptr(self), &mc, &st))
 DM_UNARY(apply,    mpd_qplus(r, dec_ptr(self), &mc, &st))  // 旧名别名
 
-// ---------------- SHAPE B：二元 + 可选 ctx ----------------
+// ---------------- SHAPE B：二元 + 可选 ctx ----
 #define DM_BIN(NAME, MPCALL)                                                   \
   static Value dm_##NAME(VM& vm, uint32_t ab, int na, Dict* kw) {              \
     Value self = dm_self(vm, ab);                                              \
@@ -187,7 +175,7 @@ static Value dm_copy_sign(VM& vm, uint32_t ab, int na, Dict*) {
   Value self = dm_self(vm, ab);
   RootScope scope(vm);  // 操作数的根进作用域
   OpSlots s = dm_ops(vm, scope, ab, na, 1, false);
-  if (s.n < 1) pyl_error(vm, EXC_TYPE, "missing required argument");  // 缺参即报错：此前把空操作数直接交给 libmpdec（2026-11-25，审核报告"致命 30"）
+  if (s.n < 1) pyl_error(vm, EXC_TYPE, "missing required argument");
   mpd_t* r = dec_mpd_new_checked(vm);
   uint32_t st = 0;
   mpd_qcopy(r, dec_ptr(self), &st);
@@ -198,13 +186,12 @@ static Value dm_copy_sign(VM& vm, uint32_t ab, int na, Dict*) {
 // logical_invert（一元，无 ctx 溢出？有 ctx——IBM spec logical 族走 ctx prec）
 DM_UNARY(logical_invert, mpd_qinvert(r, dec_ptr(self), &mc, &st))
 
-// compare（→ int -1/0/1；NaN 信号语义——CPython compare 是 quiet？3.12：compare
-// signals on NaN（InvalidOperation）——用 qcompare_signal）
+// compare（→ int -1/0/1；NaN 信号语义——CPython compare 是 quiet？3.12：compare signals on NaN（InvalidOperation）——用 qcompare_signal）
 static Value dm_compare(VM& vm, uint32_t ab, int na, Dict* kw) {
   Value self = dm_self(vm, ab);
   RootScope scope(vm);  // 操作数的根进作用域
   OpSlots s = dm_ops(vm, scope, ab, na, 1, true);  // float 允许（比较精确）
-  if (s.n < 1) pyl_error(vm, EXC_TYPE, "missing required argument");  // 缺参即报错：此前把空操作数直接交给 libmpdec（2026-11-25，审核报告"致命 30"）
+  if (s.n < 1) pyl_error(vm, EXC_TYPE, "missing required argument");
   DecCtx* c = opt_ctx(vm, ab, na, kw, s.n + 1);
   mpd_context_t mc = dec_mpdctx(c);
   uint32_t st = 0;
@@ -220,7 +207,7 @@ static Value dm_compare_total_impl(VM& vm, uint32_t ab, int na, bool mag) {
   Value self = dm_self(vm, ab);
   RootScope scope(vm);  // 操作数的根进作用域
   OpSlots s = dm_ops(vm, scope, ab, na, 1, false);
-  if (s.n < 1) pyl_error(vm, EXC_TYPE, "missing required argument");  // 缺参即报错：此前把空操作数直接交给 libmpdec（2026-11-25，审核报告"致命 30"）
+  if (s.n < 1) pyl_error(vm, EXC_TYPE, "missing required argument");
   mpd_t* res = dec_mpd_new_checked(vm);
   if (mag) mpd_compare_total_mag(res, dec_ptr(self), s.m[0]);
   else mpd_compare_total(res, dec_ptr(self), s.m[0]);
@@ -241,7 +228,7 @@ static Value dm_compare_signal(VM& vm, uint32_t ab, int na, Dict* kw) {
   Value self = dm_self(vm, ab);
   RootScope scope(vm);  // 操作数的根进作用域
   OpSlots s = dm_ops(vm, scope, ab, na, 1, true);
-  if (s.n < 1) pyl_error(vm, EXC_TYPE, "missing required argument");  // 缺参即报错：此前把空操作数直接交给 libmpdec（2026-11-25，审核报告"致命 30"）
+  if (s.n < 1) pyl_error(vm, EXC_TYPE, "missing required argument");
   DecCtx* c = opt_ctx(vm, ab, na, kw, s.n + 1);
   mpd_context_t mc = dec_mpdctx(c);
   mpd_t* rr = dec_mpd_new_checked(vm);
@@ -257,7 +244,7 @@ static Value dm_compare_signal(VM& vm, uint32_t ab, int na, Dict* kw) {
   return pyl_int(vm, (int64_t)cr);
 }
 
-// ---------------- SHAPE C：谓词 ----------------
+// ---------------- SHAPE C：谓词 ----
 #define DM_PRED(NAME, COND)                                  \
   static Value dm_##NAME(VM& vm, uint32_t ab, int, Dict*) {  \
     Value self = dm_self(vm, ab);                            \
@@ -281,15 +268,14 @@ static Value dm_is_subnormal(VM& vm, uint32_t ab, int na, Dict* kw) {
   return mpd_issubnormal(dec_ptr(self), &mc) ? VAL_TRUE : VAL_FALSE;
 }
 
-// ---------------- SHAPE D：杂项 ----------------
+// ---------------- SHAPE D：杂项 ----
 static Value dm_adjusted(VM& vm, uint32_t ab, int, Dict*) {
   return pyl_int(vm, mpd_adjexp(dec_ptr(dm_self(vm, ab))));
 }
 
 static Value dm_radix(VM& vm, uint32_t, int, Dict*) { return pyl_int(vm, 10); }
 
-// as_tuple：(sign, digits 元组, exponent)（NaN/Inf：exponent 为 'n'/'F'——CPython 同型；
-// 差异：无 DecimalTuple 具名元组形态，文档记档）
+// as_tuple：(sign, digits 元组, exponent)（NaN/Inf：exponent 为 'n'/'F'——CPython 同型；差异：无 DecimalTuple 具名元组形态，文档记档）
 static Value dm_as_tuple(VM& vm, uint32_t ab, int, Dict*) {
   Value self = dm_self(vm, ab);
   mpd_t* d = dec_ptr(self);
@@ -317,8 +303,7 @@ static Value dm_as_tuple(VM& vm, uint32_t ab, int, Dict*) {
   return v_ptrv(t);
 }
 
-// as_integer_ratio：完全约化 (num, den)（CPython 3/2 非 15/10——剥尾零只消 10 的
-// 因子对，孤立 5 因子消不掉 → bigint 欧几里得辗转相除真约化）
+// as_integer_ratio
 static Value dm_as_integer_ratio(VM& vm, uint32_t ab, int, Dict*) {
   Value self = dm_self(vm, ab);
   mpd_t* d = dec_ptr(self);
@@ -328,14 +313,10 @@ static Value dm_as_integer_ratio(VM& vm, uint32_t ab, int, Dict*) {
   if (!scis) pyl_error(vm, EXC_MEMORY, "decimal: out of memory");
   DecParsed p = dec_parse_sci(scis);
   mpd_free(scis);
-  // 巨指数护栏（2026-11-25，审核报告"致命 17"）：分母串按 10^k 现造，k 来自用户输入
-  //（Decimal("1E-100000000000").as_integer_ratio()）——std::string 分配失败在 -fno-exceptions 下
-  // 只能 std::terminate。超过百万位抛 OverflowError
   if (p.exp10 > 1000000 || p.exp10 < -1000000)
     pyl_error(vm, EXC_OVERFLOW, "decimal: exponent too large for as_integer_ratio");
   int64_t k = p.exp10 < 0 ? -p.exp10 : 0;
-  // 正指数：值 = digits × 10^exp10，本身就是整数——分子补零、分母为 1。此前把正指数直接丢掉：
-  // Decimal("1E+5").as_integer_ratio() 得 (1, 1)，CPython 是 (100000, 1)
+  // 正指数：值 = digits × 10^exp10，本身就是整数——分子补零、分母为 1。
   std::string nstr = (p.neg ? "-" : "") + p.digits +
                      (p.exp10 > 0 ? std::string((size_t)p.exp10, '0') : "");
   bool okn = false, okd = false;
@@ -350,8 +331,7 @@ static Value dm_as_integer_ratio(VM& vm, uint32_t ab, int, Dict*) {
   }
   if (!okn || !okd) pyl_error(vm, EXC_VALUE, "ratio conversion failed");
   if (k > 0 && num->len != 0) {
-    // gcd(|num|, 10^k)：辗转相除（OP_MOD 在非负对上余数恒非负）。循环体内只有
-    // big_arith（不重入）——没有 GC 点，中间值无需 pin
+    // gcd(|num|, 10^k)：辗转相除（OP_MOD 在非负对上余数恒非负）。
     Value a = num->neg ? big_arith(vm, OP_MUL, num, bi_from_i64(vm, -1)) : v_ptrv(num);
     Value b = v_ptrv(den);
     auto is_zero = [](Value v) {
@@ -398,8 +378,7 @@ static Value dm_to_eng_string(VM& vm, uint32_t ab, int na, Dict* kw) {
   return v_ptrv(pyl_str_new(vm, r.data(), (uint32_t)r.size(), false));
 }
 
-// quantize(exp[, rounding[, context]])——legacy 兼容：第二位参为 Context 时直接作 ctx
-//（CPython _decimal 同型）
+// quantize(exp[, rounding[, context]])——legacy 兼容：第二位参为 Context 时直接作 ctx（CPython _decimal 同型）
 static Value dm_quantize(VM& vm, uint32_t ab, int na, Dict* kw) {
   Value self = dm_self(vm, ab);
   RootScope scope(vm);  // 操作数的根进作用域
@@ -421,8 +400,7 @@ static Value dm_quantize(VM& vm, uint32_t ab, int na, Dict* kw) {
   return dm_finish(vm, c, r, st);
 }
 
-// to_integral_value(rounding=None, context=None)（无信号；rounding 缺省=ctx 舍入；
-// legacy：位置 Context 直认）
+// to_integral_value(rounding=None, context=None)（无信号；rounding 缺省=ctx 舍入；legacy：位置 Context 直认）
 static Value dm_to_integral_value(VM& vm, uint32_t ab, int na, Dict* kw) {
   Value self = dm_self(vm, ab);
   DecCtx* c = nullptr;
@@ -501,7 +479,7 @@ static Value dm_from_float(VM& vm, uint32_t ab, int na, Dict*) {
 
 }  // namespace
 
-// ---------------- Context 属性拦截 ----------------
+// ---------------- Context 属性拦截 ----
 bool dec_ctx_getattr(VM& vm, DecCtx* c, Str* name, Value* out) {
   const char* n = name->data;
   if (!strcmp(n, "prec")) { *out = pyl_int(vm, c->prec); return true; }
@@ -511,8 +489,7 @@ bool dec_ctx_getattr(VM& vm, DecCtx* c, Str* name, Value* out) {
   if (!strcmp(n, "clamp")) { *out = pyl_int(vm, c->clamp); return true; }
   if (!strcmp(n, "capitals")) { *out = pyl_int(vm, c->capitals); return true; }
   if (!strcmp(n, "flags") || !strcmp(n, "traps")) {
-    // 先判指针再装盒（2026-11-26，审核报告高危 34）：原先 v_ptrv(指针) 之后才用 v_is_ptr 判——
-    // v_is_ptr 只看标签，空指针照样通过，返回的是包着 nullptr 的值
+    // 先判指针再装盒：原先 v_ptrv(指针) 之后才用 v_is_ptr 判——v_is_ptr 只看标签，空指针照样通过，返回的是包着 nullptr 的值
     Dict* sd = !strcmp(n, "flags") ? c->flags : c->traps;
     if (sd) *out = v_ptrv(sd);
     else {
@@ -524,10 +501,7 @@ bool dec_ctx_getattr(VM& vm, DecCtx* c, Str* name, Value* out) {
   return false;  // 落方法表（add/sqrt/__enter__…）
 }
 
-// 六个标量字段的"校验+赋值"公共体：dec_ctx_setattr 与 dec_ctx_construct 同口径
-//（2026-11-26 审核报告高危 34 的根因就是两处校验失同步——构造器漏 Emin/Emax 范围
-// 检查；收敛为单一实身后不再失同步）。flags/traps 语义两处不同（setattr 整体替换
-// vs 构造器逐键拷入），留在各自调用方。返回 false = name 不是标量字段
+// 六个标量字段的"校验+赋值"公共体：dec_ctx_setattr 与 dec_ctx_construct 同口径。
 static bool dec_ctx_set_scalar(VM& vm, DecCtx* c, const char* n, Value v) {
   int64_t i;
   if (!strcmp(n, "prec")) {
@@ -585,8 +559,7 @@ void dec_ctx_setattr(VM& vm, DecCtx* c, Str* name, Value v) {
   }
 }
 
-// Context 构造器：Context(prec=None, rounding=None, Emin=None, Emax=None,
-//                        capitals=None, clamp=None, flags=None, traps=None)
+// Context 构造器：Context(prec=None, rounding=None, Emin=None, Emax=None, capitals=None, clamp=None, flags=None, traps=None)
 Value dec_ctx_construct(VM& vm, uint32_t ab, int na, Dict* kw) {
   static const char* kNames[8] = {
     "prec", "rounding", "Emin", "Emax", "capitals", "clamp", "flags", "traps",
@@ -604,8 +577,7 @@ Value dec_ctx_construct(VM& vm, uint32_t ab, int na, Dict* kw) {
   Value cv = dec_ctx_new_value(vm);  // 默认 preset + 全键 flags/traps
   PinGuard pc(vm, cv);
   DecCtx* c = dec_as_ctx(cv);
-  // 标量六字段（kNames[0..5]：prec/rounding/Emin/Emax/capitals/clamp）——校验+赋值
-  // 与 setattr 同口径单一实身（dec_ctx_set_scalar；2026-11-26 高危 34 修法收敛）
+  // 标量六字段（kNames[0..5]：prec/rounding/Emin/Emax/capitals/clamp）——校验+赋值与 setattr 同口径单一实身
   for (int i = 0; i < 6; i++) {  // nokeep: 每轮只做校验赋值，本轮不产出对象
     Value fv = vals[i];
     if (fv == VAL_UNDEF || v_is_none(fv)) continue;
@@ -629,7 +601,7 @@ Value dec_ctx_construct(VM& vm, uint32_t ab, int na, Dict* kw) {
   return cv;
 }
 
-// round(d[, n])：无 n → to_integral_value(HALF_EVEN)；有 n → quantize(1e-n, HALF_EVEN)
+// round(d[, n])：无 n → to_integral_value(HALF_EVEN)
 Value dec_round_builtin(VM& vm, Value d, int64_t nd, bool has_nd) {
   DecCtx* cur = dec_ctx_current(vm);
   mpd_context_t mc = dec_mpdctx(cur);
@@ -653,7 +625,7 @@ Value dec_round_builtin(VM& vm, Value d, int64_t nd, bool has_nd) {
   return dm_finish(vm, cur, r, st);
 }
 
-// ---------------- Context 方法（PK_DECCTX 表）----------------
+// ---------------- Context 方法（PK_DECCTX 表） ----
 namespace {
 
 Value cm_self(VM& vm, uint32_t ab) { return vm.co->stack[ab]; }
@@ -757,7 +729,7 @@ static Value cm_divmod(VM& vm, uint32_t ab, int na, Dict*) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   RootScope scope(vm);  // 操作数的根进作用域
   OpSlots s = dm_ops(vm, scope, ab, na, 2, false);
-  if (s.n < 2) pyl_error(vm, EXC_TYPE, "missing required argument");  // 缺参即报错：此前把空操作数直接交给 libmpdec（2026-11-25，审核报告"致命 30"）
+  if (s.n < 2) pyl_error(vm, EXC_TYPE, "missing required argument");
   mpd_context_t mc = dec_mpdctx(c);
   mpd_t* q = dec_mpd_new_checked(vm);
   mpd_t* r = dec_mpd_new_checked(vm);
@@ -778,7 +750,7 @@ static Value cm_ceilfloor(VM& vm, uint32_t ab, int na, bool ceil) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   RootScope scope(vm);  // 操作数的根进作用域
   OpSlots s = dm_ops(vm, scope, ab, na, 1, false);
-  if (s.n < 1) pyl_error(vm, EXC_TYPE, "missing required argument");  // 缺参即报错：此前把空操作数直接交给 libmpdec（2026-11-25，审核报告"致命 30"）
+  if (s.n < 1) pyl_error(vm, EXC_TYPE, "missing required argument");
   mpd_context_t mc = dec_mpdctx(c);
   mc.round = ceil ? MPD_ROUND_CEILING : MPD_ROUND_FLOOR;
   mpd_t* r = dec_mpd_new_checked(vm);
@@ -860,7 +832,7 @@ static Value cm_create_decimal_from_float(VM& vm, uint32_t ab, int na, Dict*) {
   return dm_finish(vm, c, rr, st);
 }
 
-// Etiny()/Etop()
+// Etiny/Etop
 static Value cm_Etiny(VM& vm, uint32_t ab, int, Dict*) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   return pyl_int(vm, c->emin - (c->prec - 1));
@@ -895,7 +867,7 @@ static Value cm_to_sci_string(VM& vm, uint32_t ab, int na, Dict*) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   RootScope scope(vm);  // 操作数的根进作用域
   OpSlots s = dm_ops(vm, scope, ab, na, 1, false);
-  if (s.n < 1) pyl_error(vm, EXC_TYPE, "missing required argument");  // 缺参即报错：此前把空操作数直接交给 libmpdec（2026-11-25，审核报告"致命 30"）
+  if (s.n < 1) pyl_error(vm, EXC_TYPE, "missing required argument");
   char* str = mpd_to_sci(s.m[0], c->capitals);
   if (!str) pyl_error(vm, EXC_MEMORY, "decimal: out of memory");
   std::string r(str);
@@ -906,7 +878,7 @@ static Value cm_to_eng_string(VM& vm, uint32_t ab, int na, Dict*) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   RootScope scope(vm);  // 操作数的根进作用域
   OpSlots s = dm_ops(vm, scope, ab, na, 1, false);
-  if (s.n < 1) pyl_error(vm, EXC_TYPE, "missing required argument");  // 缺参即报错：此前把空操作数直接交给 libmpdec（2026-11-25，审核报告"致命 30"）
+  if (s.n < 1) pyl_error(vm, EXC_TYPE, "missing required argument");
   char* str = mpd_to_eng(s.m[0], c->capitals);
   if (!str) pyl_error(vm, EXC_MEMORY, "decimal: out of memory");
   std::string r(str);
@@ -918,7 +890,7 @@ static Value cm_number_class(VM& vm, uint32_t ab, int na, Dict*) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   RootScope scope(vm);  // 操作数的根进作用域
   OpSlots s = dm_ops(vm, scope, ab, na, 1, false);
-  if (s.n < 1) pyl_error(vm, EXC_TYPE, "missing required argument");  // 缺参即报错：此前把空操作数直接交给 libmpdec（2026-11-25，审核报告"致命 30"）
+  if (s.n < 1) pyl_error(vm, EXC_TYPE, "missing required argument");
   mpd_context_t mc = dec_mpdctx(c);
   const char* r = mpd_class(s.m[0], &mc);
   return v_ptrv(pyl_str_c(vm, r));
@@ -941,7 +913,7 @@ static Value cm_exit(VM& vm, uint32_t ab, int, Dict*) {
 
 }  // namespace
 
-// ---------------- 模块函数 ----------------
+// ---------------- 模块函数 ----
 namespace {
 
 static Value mf_getcontext(VM& vm, uint32_t, int, Dict*) {
@@ -982,8 +954,7 @@ static Value mf_copy_context(VM& vm, uint32_t ab, int na, Dict*) {
   return cv;
 }
 
-// _use_exceptions(Clamped, InvalidOperation, DivisionByZero, Inexact, Rounded,
-//                  Subnormal, Overflow, Underflow, FloatOperation)
+// _use_exceptions(Clamped, InvalidOperation, DivisionByZero, Inexact, Rounded, Subnormal, Overflow, Underflow, FloatOperation)
 static Value mf_use_exceptions(VM& vm, uint32_t ab, int na, Dict*) {
   if (na != 9)
     pyl_error(vm, EXC_TYPE, "_use_exceptions() takes 9 signal classes");
@@ -1038,7 +1009,6 @@ static Value mf_eng(VM& vm, uint32_t ab, int na, Dict*) {
 }
 
 // _fmt(d, fmtstr)：mpd_qformat 原语（printf 型 spec——脚本组装 ".2f" 等传入）。
-// 语法错 → ValueError（非信号——spec 是调用方错误，不属运算语义）
 static Value mf_fmt(VM& vm, uint32_t ab, int na, Dict*) {
   if (na < 2 || !v_is_decimal(dm_arg(vm, ab, 0)) ||
       !(v_is_ptr(dm_arg(vm, ab, 1)) && v_ptr(dm_arg(vm, ab, 1))->tt == T_STR))
@@ -1072,7 +1042,7 @@ Value bigconst(VM& vm, const char* s) {
 
 }  // namespace
 
-// ---------------- 模块注册 ----------------
+// ---------------- 模块注册 ----
 void rt_register_decimal_core(VM& vm) {
   Module* m = (Module*)v_ptr(native_register_module(vm, "_decimal"));
 
@@ -1082,8 +1052,7 @@ void rt_register_decimal_core(VM& vm) {
   dict_set_str(vm, m->globals, pyl_str_c(vm, "Context"),
            v_ptrv(vm.prim_types[PK_DECCTX]));
 
-  // ROUND_*（= mpd 舍入模式序数；ctx.rounding 同域）
-  // ROUND_*：字符串常量（CPython decimal.py 传统形态——名字即值）
+  // ROUND_*（= mpd 舍入模式序数；ctx.rounding 同域）ROUND_*：字符串常量（CPython decimal.py 传统形态——名字即值）
   for (auto& r : kRoundModes)
     dict_set_str(vm, m->globals, pyl_str_c(vm, r.name), v_ptrv(pyl_str_c(vm, r.name)));
 
@@ -1137,8 +1106,7 @@ void rt_register_decimal_core(VM& vm) {
   };
   for (auto& e : kDecMethods) dm_method(vm, PK_DECIMAL, e.n, e.f);
 
-  // real/imag（属性形态——方法表位由 getattr 直读分支处理；此处挂零参方法兜底）
-  // 注意：real/imag 走 object.cpp T_DECIMAL 属性分支（值语义），无方法表项
+  // real/imag（属性形态——方法表位由 getattr 直读分支处理；此处挂零参方法兜底）注意
 
   // Context 方法表（PK_DECCTX）
   static const MEntry kCtxMethods[] = {

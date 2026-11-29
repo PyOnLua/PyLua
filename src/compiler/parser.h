@@ -1,6 +1,4 @@
 // parser.h — 递归下降（语句）+ Pratt（表达式）解析器（header-only）。
-// NK_Try 布局：kids=body；a=handler 链头（Handler.d=下一个）；c=orelse；b=finally。
-// NK_Def/Lambda：kids = [参数 ArgDef × ival] + body 语句。
 #pragma once
 #include "ast.h"
 #include <new>
@@ -12,8 +10,7 @@ struct ParseError {
   std::string msg;
 };
 
-// A2：解析递归深度护栏——嵌套括号/列表/pattern/块过深在解析期报错（防 C 栈溢出；
-// CPython 同型限制。RAII 出栈，早退路径不漏减）
+// 解析递归深度护栏——嵌套括号/列表/pattern/块过深在解析期报错（防 C 栈溢出；CPython 同型限制。RAII 出栈，早退路径不漏减）
 struct NestGuard { int& d; ~NestGuard() { --d; } };
 
 struct Parser {
@@ -23,16 +20,16 @@ struct Parser {
   NodeArena& arena;
   ParseError err;
   std::string chunkname;
-  const char* annot_src = nullptr;  // v0.12：源码串（注解回切；null=子解析场景无注解）
+  const char* annot_src = nullptr;
   uint32_t annot_src_len = 0;
-  bool in_fn_body = false;      // 2026-11-22 PEP 526：函数体内裸注解语句无运行时效应（丢弃）
+  bool in_fn_body = false;
   int ann_stmt_count = 0;       // 模块/类体的注解语句计数（先置 __annotate__ = None 的依据）
   bool future_annotations = false;  // 模块顶部有 from __future__ import annotations（PEP 563）：注解恒为源码串
 
   Parser(VM& v, std::vector<Token> t, NodeArena& ar, const char* name,
          const char* asrc = nullptr, uint32_t asrc_len = 0)
       : vm(v), toks(std::move(t)), arena(ar), chunkname(name ? name : "<string>"),
-        annot_src(asrc), annot_src_len(asrc_len) {}  // v0.12：注解原文回切
+        annot_src(asrc), annot_src_len(asrc_len) {}
 
   Token& cur() { return toks[p]; }
   Token& peek(int n = 1) { return toks[p + n < toks.size() ? p + n : toks.size() - 1]; }
@@ -41,8 +38,7 @@ struct Parser {
   bool at_op(Pop o) { return cur().kind == TK_OP && cur().op == o; }
   void advance() { if (cur().kind != TK_EOF) p++; }
 
-  // A2：递归深度（NestGuard 出栈）。thread_local 跨实例共享——f-string 表达式
-  // 由独立子 Parser 解析，各自为 0 会漏计跨层嵌套
+  // 递归深度（NestGuard 出栈）。
   inline static thread_local int depth = 0;
   static constexpr int MAX_NEST = 250;
   bool nest_enter(const char* what) {
@@ -53,8 +49,6 @@ struct Parser {
     }
     return true;
   }
-  // 失败时不覆盖已有错误（2026-11-25，审核报告"高危 17"）：深层嵌套已被 nest_enter 记成
-  //"too many nested …"，外层若在此无条件改成 "expected ')'"，护栏消息就被盖掉
   bool expect_op(Pop o, const char* what) {
     if (at_op(o)) { advance(); return true; }
     if (!err.msg.size()) err = {cur().line, std::string("expected ") + what};
@@ -74,9 +68,7 @@ struct Parser {
     return n;
   }
 
-  // docstring 脱糖（2026-11-22）：体首语句为纯字符串字面量 → __doc__ = "..."
-  // 赋值（模块=全局 / 类=类属性 / 函数=局部绑定——CPython 位点；f-string/bytes 不算）。
-  // 函数对象的 f.__doc__ 属性位依赖"函数属性承载"基建（现缺），记为已知缺口。
+  // docstring 脱糖：体首语句为纯字符串字面量 → __doc__ = "..."赋值（模块=全局 / 类=类属性 / 函数=局部绑定——CPython 位点；f-string/bytes 不算）。函数对象的 f.__doc__ 属性位依赖"函数属性承载"基建（现缺），记为已知缺口。
   void desugar_docstring(std::vector<Node*>& kids, size_t start) {
     if (kids.size() <= start) return;
     Node* s = kids[start];
@@ -91,9 +83,7 @@ struct Parser {
     kids[start] = n;
   }
 
-  // 函数 docstring：CPython 里文档串是代码对象的常量、不作为语句执行（函数体内引用 __doc__
-  // 取到的是模块全局 __doc__）。原先脱糖成局部绑定 __doc__ = "..."，外部读不到 f.__doc__；
-  // 现记到函数节点（Node.doc）并从体里摘除，codegen 落 Proto.doc
+  // 函数 docstring：CPython 里文档串是代码对象的常量、不作为语句执行（函数体内引用 __doc__取到的是模块全局 __doc__）。
   void capture_docstring(Node* fn, size_t start) {
     std::vector<Node*>& kids = fn->kids;
     if (kids.size() <= start) return;
@@ -123,9 +113,7 @@ struct Parser {
     return m;
   }
 
-  // PEP 649（typing 轮阶段 5）：作用域含注解语句时先置 __annotate__ = None；每条被执行的注解语句由
-  // codegen 生成 __annotate__ = __ann_add__(__annotate__, 'name', '源码', thunk)——首条把 None 换成
-  // 函数，其后逐条追加。于是 __annotate__ 只含"已执行到"的注解，且求值推迟到取 __annotations__ 时
+  // PEP 649：作用域含注解语句时先置 __annotate__ = None
   Node* mk_annotate_none() {
     Node* tgt = nd(NK_Name);
     tgt->str = pyl_str_c(vm, "__annotate__");
@@ -135,9 +123,7 @@ struct Parser {
     return a;
   }
 
-  // 注解表达式节点（typing 轮阶段 5）。raw=注解源码原文。PEP 563（from __future__ import annotations）
-  // 下换成源码串字面量——求值格式得到的即源码串（CPython 同）。返回 pair：<表达式节点, 源码串格式用的串>：
-  // 后者默认取原文；字符串字面量注解给字符串本身（CPython 3.15 的源码串格式如此），PEP 563 下仍给原文
+  // 注解表达式节点。raw=注解源码原文。
   std::pair<Node*, Str*> ann_node(Node* e, Str* raw) {
     if (future_annotations) {
       Node* s = nd(NK_Str);
@@ -195,8 +181,6 @@ struct Parser {
         while (at(TK_NEWLINE)) advance();
       }
       Node* target = nullptr;
-      // @deco 只能修饰 def / async def / class（第二轮审核 Reg-10：不得放行 async with / async for
-      // 或 async class，否则 target->str == nullptr 且语句节点被包进 NK_Call）
       bool deco_async = false;
       if (at_kw(KW_ASYNC)) {
         advance();
@@ -213,7 +197,6 @@ struct Parser {
       if (deco_async) target->async_fn = true;
       if (!decos.empty()) {
         // 首行号（函数的 co_firstlineno、类的 __firstlineno__）记首个装饰器所在行（CPython 3.9+ 同）。
-        // parse_class 已按 class 行注入了 __firstlineno__ 赋值，这里改写它的字面量
         target->deco_line = decos[0]->line;
         if (target->kind == NK_Class && target->c && target->c->kids.size() > 1) {
           Node* fa = target->c->kids[1];
@@ -228,8 +211,7 @@ struct Parser {
         call->line = decos[i]->line;
         target = call;
       }
-      // 脱糖为赋值：name = deco(...)(def/class)。原实现直接返回 Call 当语句，
-      // codegen 无对应分支（"bad stmt node"），且 def/class 名从未绑定——装饰器从未生效
+      // 脱糖为赋值：name = deco(...)(def/class)。
       Node* nm = nd(NK_Name);
       nm->str = tname;
       nm->line = target->line;
@@ -248,7 +230,7 @@ struct Parser {
         case KW_CLASS: return parse_class();
         case KW_TRY: return parse_try();
         case KW_WITH: return parse_with();
-        case KW_ASYNC: {  // v0.8 async def；v0.12 增 async with/for
+        case KW_ASYNC: {
           advance();
           if (at_kw(KW_DEF)) {
             Node* d = parse_def();
@@ -274,8 +256,7 @@ struct Parser {
         default: break;
       }
     }
-    // match 软关键字：NAME("match") 且同行深度 0 处有 ':' → match 语句；
-    // 否则是普通表达式（match(x) 调用 / match=1 赋值不受扰）
+    // match 软关键字：NAME("match") 且同行深度 0 处有 ':' → match 语句
     if (at_name_kw("match") && match_stmt_ahead()) return parse_match();
     Node* b = nd(NK_Block);
     while (true) {
@@ -290,10 +271,7 @@ struct Parser {
     return b;
   }
 
-  // LHS 语境判定（v0.7）：本逻辑行深度 0 处有 '=' / 增强赋值 → 目标语境
-  //（parse_target_list 支持嵌套星号解包目标）；否则表达式语句（全运算符）。
-  // '=' 恒为独立 P_ASSIGN（==/!=/<=/>= 为别 op）；括号内（默认参/字典/切片/lambda）
-  // depth>0 跳过；';' 后属下一语句
+  // LHS 语境判定：本逻辑行深度 0 处有 '=' / 增强赋值 → 目标语境（parse_target_list 支持嵌套星号解包目标）
   bool stmt_is_assignment() {
     int depth = 0;
     for (size_t i = p; i < toks.size(); i++) {
@@ -318,9 +296,7 @@ struct Parser {
     return false;
   }
 
-  // 注解语句 `name: T [ = value ]`（PEP 526；typing 轮阶段 5 改按 PEP 649）：保留注解的表达式树与源码
-  // 原文，交给 codegen 编成 NK_Ann——模块/类体里生成 __annotate__ = __ann_add__(…)（求值推迟到取
-  // __annotations__ 时）；函数体里裸注解无运行时效应（CPython 同），带值只做赋值
+  // 注解语句 `name: T [ = value ]`
   Node* parse_annassign() {
     Str* name = cur().str;
     uint32_t nline = cur().line;
@@ -354,12 +330,11 @@ struct Parser {
   }
 
   Node* parse_simple_statement() {
-    // 类型别名语句 type X = 值 / type X[T] = 值（PEP 695，typing 轮阶段 6）：`type` 是软关键字——后跟名字、
-    // 再后是 `=` 或 `[` 才算；否则 `type` 仍是普通名字（type(x)、type = 5、type: int = … 都照旧）
+    // 类型别名语句 type X = 值 / type X[T] = 值
     if (at(TK_NAME) && cur().str == pyl_str_c(vm, "type") && peek().kind == TK_NAME &&
         peek(2).kind == TK_OP && (peek(2).op == P_ASSIGN || peek(2).op == P_LB))
       return parse_type_alias();
-    // PEP 526 注解语句（2026-11-22 借鉴轮 B，dataclass 地基）：`name: T` / `name: T = v`
+    // PEP 526 注解语句：`name: T` / `name: T = v`
     if (at(TK_NAME) && peek().kind == TK_OP && peek().op == P_COLON)
       return parse_annassign();
     if (at_kw(KW_PASS)) { advance(); return nd(NK_Pass); }
@@ -405,8 +380,8 @@ struct Parser {
     if (at_kw(KW_DEL)) {
       advance();
       Node* t = parse_target_list();
-      if (!t) return nullptr;  // A1：目标列取失败即失败（原样返回会让 codegen 解引用空 a）
-      if (t->kind == NK_TupleE) {  // del a, b：逐个目标各一条 del（2026-11-27 补——此前报"cannot delete this target"）
+      if (!t) return nullptr;  // 目标列取失败即失败（原样返回会让 codegen 解引用空 a）
+      if (t->kind == NK_TupleE) {
         Node* blk = nd(NK_Block);
         blk->line = t->line;
         for (Node* k : t->kids) {
@@ -431,7 +406,6 @@ struct Parser {
       if (at_op(P_COMMA)) { advance(); n->b = parse_expr(); }
       return n;
     }
-    // v0.8：async/await 已实现——原报错移除（async def 走语句分支，await 走表达式层）
     Node* lhs = stmt_is_assignment() ? parse_target_list() : parse_exprlist();
     if (!lhs) return nullptr;
     if (at_op(P_ASSIGN)) {
@@ -449,8 +423,8 @@ struct Parser {
         return n;
       }
     }
-    if (at_op(P_AUG_QQ)) {  // x ??= v（2026-11-22）：None 时回填默认。
-      advance();            // 读侧走空安全形态（o?.a / o?.[k]）——缺键/缺属性得 None 而非抛错，
+    if (at_op(P_AUG_QQ)) {
+      advance();            // 读侧走空安全形态（o?.a / o?.[k]）——缺键/缺属性得 None 而非抛错
       Node* val = parse_expr();  // 与 ?. 家族语义衔接；写侧常规赋值。目标对象表达式双求值（文档记录）
       if (!val) return nullptr;
       Node* read = nullptr;
@@ -510,7 +484,7 @@ struct Parser {
   Node* parse_if() {
     advance();
     Node* n = nd(NK_If);
-    n->a = at_walrus() ? parse_walrus() : parse_expr();  // v0.7：if n := f():
+    n->a = at_walrus() ? parse_walrus() : parse_expr();
     if (!n->a) return nullptr;
     Node* blk = parse_block();
     if (!blk) return nullptr;
@@ -539,7 +513,7 @@ struct Parser {
   Node* parse_while() {
     advance();
     Node* n = nd(NK_While);
-    n->a = at_walrus() ? parse_walrus() : parse_expr();  // v0.7：while chunk := f():
+    n->a = at_walrus() ? parse_walrus() : parse_expr();
     if (!n->a) return nullptr;
     Node* blk = parse_block();
     if (!blk) return nullptr;
@@ -574,10 +548,6 @@ struct Parser {
     return n;
   }
 
-    // 形参表合法性（2026-11-26，中低危清单）：CPython 在编译期报 SyntaxError，此前 def 只查"缺省后
-    // 无缺省"与第二个裸 *、lambda 什么都不查——def d(a, a) / def m(*a, *b) / def m(**a, **b) /
-    // lambda a=1, b: 都被静默接受。fn 的前 np 个 kid 是 ArgDef（star = *args，dstar = **kw，
-    // op == 1 = 仅关键字；裸 * 不留节点，以"其后已有仅关键字形参"体现）
     bool params_ok(Node* fn, size_t np) {
       bool vararg = false, kwonly = false, kwarg = false, deflt = false;
       for (size_t i = 0; i < np; i++) {
@@ -586,8 +556,6 @@ struct Parser {
           err = {p->line, "parameters cannot follow var-keyword parameter"};  // 文案同 CPython 3.15
           return false;
         }
-        // 重名校验覆盖全部形参（含 *args / **kwargs；第二轮审核 Reg-12c）：
-        // 此前跳过 star/dstar，导致 def f(a, *a) / def f(a, **a) / def f(*a, **a) 被静默放行
         for (size_t j = 0; j < i; j++) {
           Node* q = fn->kids[j];
           if (!q->str || !p->str || q->str->len != p->str->len ||
@@ -635,9 +603,7 @@ struct Parser {
     advance();
     if (at_op(P_LB) && !parse_type_params(n)) return nullptr;  // def f[T](…)（PEP 695）
     if (!expect_op(P_LP, "'('")) return nullptr;
-    // 参数注解 a: int（typing 轮阶段 5，PEP 649）：保留表达式树（pa->ann，codegen 编成注解 thunk，
-    // 取 __annotations__ 时才求值）+ 源码原文（pa->ann_src：回切 [表达式首 token src_pos, 下一 token
-    // src_pos) 并去尾随空白——源码串格式的数据来源）
+    // 参数注解 a: int：保留表达式树（pa->ann，codegen 编成注解 thunk，取 __annotations__ 时才求值）+ 源码原文（pa->ann_src：回切 [表达式首 token src_pos, 下一 token src_pos) 并去尾随空白——源码串格式的数据来源）
     auto annot_text = [&](uint32_t start) -> Str* {
       uint32_t end = cur().kind == TK_EOF ? annot_src_len : cur().src_pos;
       if (!annot_src || end <= start || end > annot_src_len) return pyl_str_c(vm, "");
@@ -751,7 +717,7 @@ struct Parser {
       n->ann = rn.first;
       n->ann_src = rn.second;
     }
-    // 形参 / 返回注解已逐个记在节点的 ann / ann_src 上（不再拼源码串——v0.12 的 Proto.annot 形态退役）
+    // 形参 / 返回注解已逐个记在节点的 ann / ann_src 上
     bool saved_fn = in_fn_body;
     in_fn_body = true;  // PEP 526：函数体内裸注解无运行时效应
     Node* blk = parse_block();
@@ -764,7 +730,6 @@ struct Parser {
   }
 
   // type X = 值 / type X[T, …] = 值（PEP 695）：NK_TypeAlias（str=名，a=值表达式，tparams=类型参数表）。
-  // 脱糖在 codegen：X = __type_alias__('X', 右值 thunk, 类型参数表)——右值取 __value__ 时才求值（CPython 同）
   Node* parse_type_alias() {
     uint32_t nline = cur().line;
     advance();  // type
@@ -779,9 +744,7 @@ struct Parser {
     return n;
   }
 
-  // 类型参数表 `[T, U: 上界, *Ts, **P, D = 默认值]`（PEP 695，typing 轮阶段 6）：def / class 名之后。
-  // 每项存进 n->tparams（NK_ArgDef：str=名，star=TypeVarTuple，dstar=ParamSpec，a=上界，b=默认值）。
-  // 重名是语法错误（文案同 CPython）；带默认值之后不能再跟无默认值的（PEP 696 规则）
+  // 类型参数表 `[T, U: 上界, *Ts, **P, D = 默认值]`：def / class 名之后。
   bool parse_type_params(Node* n) {
     advance();  // '['
     if (at_op(P_RB)) { err = {cur().line, "Type parameter list cannot be empty"}; return false; }  // 文案同 CPython
@@ -832,9 +795,7 @@ struct Parser {
     if (at_op(P_LP)) {
       advance();
       while (!at_op(P_RP)) {
-        // 类头（3.11+）：普通表达式是基类；name=value 与 **expr 是类关键字参数——与调用实参同一
-        // 套节点标记（值节点 kwarg / dstar，名字进 names），代码生成时汇成字典、经 __create_class__
-        // 第 5 参传给 __init_subclass__（metaclass= 由元类阶段处理）
+        // 类头（3.11+）：普通表达式是基类
         if (at_op(P_STAR)) {
           err = {cur().line, "iterable unpacking in class bases is not supported"};
           return nullptr;
@@ -873,9 +834,7 @@ struct Parser {
     desugar_docstring(n->c->kids, 0);  // 类 docstring → 类属性 __doc__
     if (ann_stmt_count > saved_ann)  // 类体含注解语句：先置 __annotate__ = None（仍是 None 时建类会摘掉它）
       n->c->kids.insert(n->c->kids.begin(), mk_annotate_none());
-    // __module__：CPython 编译器在类体最前面生成 __module__ = __name__（读所在模块的全局名；
-    // 落类字典、排第一）。__qualname__ 不在此处——3.13+ 起它是类对象的槽位，由代码生成器经
-    // __create_class__ 的第 4 参传入
+    // __module__：CPython 编译器在类体最前面生成 __module__ = __name__（读所在模块的全局名；落类字典、排第一）。
     {
       Node* ma = nd(NK_Assign);
       Node* mt = nd(NK_Name);
@@ -885,8 +844,7 @@ struct Parser {
       ma->kids.push_back(mt);
       ma->a = mn;
       n->c->kids.insert(n->c->kids.begin(), ma);
-      // __firstlineno__（3.13+）：class 语句所在行——CPython 编译器同样在类体里生成这条赋值
-      // （排在 __module__ 之后；装饰器不计——记的是 class 关键字所在行）
+      // __firstlineno__（3.13+）
       Node* fa = nd(NK_Assign);
       Node* ft = nd(NK_Name);
       ft->str = pyl_str_c(vm, "__firstlineno__");
@@ -972,16 +930,14 @@ struct Parser {
     return n;
   }
 
-  // ============ 模式匹配（v0.4）============
+  // ============ 模式匹配============
   // 软关键字判定：当前 NAME 与给定串相同
   bool at_name_kw(const char* s) {
     if (cur().kind != TK_NAME || !cur().str) return false;
     Str* t = cur().str;
     return t->len == strlen(s) && memcmp(t->data, s, t->len) == 0;
   }
-  // "match" 后续 token 扫描：同一逻辑行内、括号深度 0 处出现 ':' 且其后（跳换行）
-  // 是 'case' → match 语句。match(x) 调用、match = 1、以及 A6 修复的
-  // "match = lambda x: x"（lambda 形参冒号后非 case）均不触发（CPython 同型判定）。
+  // "match" 后续 token 扫描：同一逻辑行内、括号深度 0 处出现 ':' 且其后（跳换行）是 'case' → match 语句。
   bool match_stmt_ahead() {
     size_t i = p + 1;
     int depth = 0;
@@ -1042,10 +998,6 @@ struct Parser {
   }
 
   // 模式：或 p1|p2（最低优先级）。
-  // 捕获名集合按「顶层 | 的每一支」独立（CPython 语义）：支内一切嵌套（含嵌套 |、
-  // 类模式实参、映射值、*rest）共享该支集合；同支重复捕获 → SyntaxError（v0.7）
-  // as 模式包装：or 模式后跟 `as name`（PEP 634；顶层与嵌套位同语义——
-  // `case [int() as a] as whole` 合法；同支重名经 pat_capture 检测）
   Node* wrap_as_pattern(Node* top, std::vector<Str*>* caps) {
     if (!at_kw(KW_AS)) return top;
     advance();
@@ -1112,7 +1064,7 @@ struct Parser {
     if (at_op(P_LB)) return parse_pattern_seq(caps, '[');
     if (at_op(P_LP)) {
       advance();
-      if (at_op(P_RP)) {  // ()：空序列模式
+      if (at_op(P_RP)) {  // 空序列模式
         advance();
         return nd(NK_PatSeq);
       }
@@ -1126,7 +1078,7 @@ struct Parser {
   }
 
   Node* parse_pattern_seq(std::vector<Str*>* caps, char open) {
-    advance();  // [ 或 (
+    advance();  // [ 或
     if (open == '[' && at_op(P_RB)) {
       advance();
       return nd(NK_PatSeq);  // []：空序列
@@ -1160,7 +1112,7 @@ struct Parser {
   }
   // *rest（序列中段捕获；rest 为 NAME 或 _）
   Node* parse_pattern_star_elem(std::vector<Str*>* caps) {
-    advance();  // *
+    advance();
     if (!at(TK_NAME)) { err = {cur().line, "expected name after '*' in pattern"}; return nullptr; }
     Node* nm = nd(NK_Name);
     nm->str = cur().str;
@@ -1203,7 +1155,7 @@ struct Parser {
         advance();
         e = at;
       }
-      if (at_op(P_LP)) {  // 类模式：位置实参（按 __match_args__ 映射）+ 关键字实参（v0.7 扩展位置）
+      if (at_op(P_LP)) {
         advance();
         Node* cp = nd(NK_ClassPat);
         cp->a = e;
@@ -1239,7 +1191,7 @@ struct Parser {
     return nullptr;
   }
 
-  // 映射模式键：字面量（str/int[大整数]/-int/None/True/False）→ 常量节点（v0.7 扩展）
+  // 映射模式键：字面量（str/int[大整数]/-int/None/True/False）→ 常量节点
   Node* parse_map_key() {
     if (at(TK_STRING)) return parse_atom();
     if (at(TK_INT)) return parse_atom();
@@ -1257,10 +1209,9 @@ struct Parser {
     return nullptr;
   }
 
-  // {"k": p, 1: q, **rest}：字面量键（部分匹配）；**rest 捕获剩余键子 dict（v0.7）
-  // 表示：kids = NK_Pair{a=键常量节点, b=值模式}；b = rest 目标 NK_Name（可 null；_ 不绑定）
+  // {"k": p, 1: q, **rest}：字面量键（部分匹配）
   Node* parse_pattern_map(std::vector<Str*>* caps) {
-    advance();  // {
+    advance();
     Node* n = nd(NK_PatMap);
     if (!at_op(P_RC)) {
       while (true) {
@@ -1308,7 +1259,7 @@ struct Parser {
       im->str = cur().str;
       advance();
       while (at_op(P_DOT) && peek().kind == TK_NAME) {  // 点分模块名：import a.b.c
-        advance();  // .
+        advance();
         if (!at(TK_NAME)) { err = {cur().line, "expected module name after '.'"}; return nullptr; }
         Str* seg = cur().str;
         advance();
@@ -1333,10 +1284,7 @@ struct Parser {
   Node* parse_import_from() {
     advance();
     Node* n = nd(NK_ImportFrom);
-    // v0.7 相对导入：from . / .. / .mod import ...（点数 = level；rest 可空）
     int level = 0;
-    // "..." 是单个省略号记号（P_DOT3）= 三个点；from ... import x 合法（2026-11-26，中低危清单：
-    // 此前不认这个记号，报编译期 "expected module name"——CPython 是运行期的 ImportError）
     while (at_op(P_DOT) || at_op(P_DOT3)) {
       level += at_op(P_DOT3) ? 3 : 1;
       advance();
@@ -1387,7 +1335,7 @@ struct Parser {
         }
         n->names.push_back(nm);
         n->names.push_back(asname);
-        // 括号内允许尾随逗号：from m import (a,)（2026-11-26，中低危清单）；括号外仍报错（CPython 同）
+        // 括号内允许尾随逗号：from m import (a,)；括号外仍报错（CPython 同）
         if (at_op(P_COMMA)) {
           advance();
           if (paren && at_op(P_RP)) return true;
@@ -1425,8 +1373,6 @@ struct Parser {
   }
 
   // 目标元素：'*name' 星号解包目标（star 标记；至多一个，codegen 校验）。
-  // v0.7：'[...]'/'(...)' 在目标语境按嵌套解包目标解析（元素可含 *name），
-  // 不再走表达式列表解析（其不容 '*'）
   Node* parse_star_or_postfix() {
     if (at_op(P_STAR)) {
       advance();
@@ -1443,12 +1389,9 @@ struct Parser {
 
   // 目标语境 [...]：元素 = parse_star_or_postfix（无推导式语义）
   Node* parse_target_bracket() {
-    // 嵌套护栏（2026-11-25，审核报告"高危 17"）：与 parse_postfix_expr 的括号护栏同型——
-    // 目标语境的括号互相递归（parse_star_or_postfix ↔ 本函数 / parse_target_paren）此前没有护栏，
-    // 20 万层 [[[…]]] = 1 在解析期打爆 C 栈
     if (!nest_enter("target brackets")) return nullptr;
     NestGuard ng_tb{depth};
-    advance();  // [
+    advance();
     Node* t = nd(NK_ListE);
     if (at_op(P_RB)) { advance(); return t; }
     while (true) {
@@ -1466,8 +1409,8 @@ struct Parser {
   Node* parse_target_paren() {
     if (!nest_enter("target parentheses")) return nullptr;  // 同 parse_target_bracket
     NestGuard ng_tp{depth};
-    advance();  // (
-    if (at_op(P_RP)) { advance(); return nd(NK_TupleE); }  // () 空元组目标（= 必须丢弃 0 值）
+    advance();
+    if (at_op(P_RP)) { advance(); return nd(NK_TupleE); }  // 空元组目标（= 必须丢弃 0 值）
     Node* first = parse_star_or_postfix();
     if (!first) return nullptr;
     if (!at_op(P_COMMA)) {
@@ -1518,7 +1461,7 @@ struct Parser {
     return parse_expr();
   }
 
-  // := 海象前视：NAME ':' '='（lexer 出两个独立 token；v0.7）
+  // := 海象前视：NAME ':' '='
   bool at_walrus() {
     return cur().kind == TK_NAME && peek().kind == TK_OP && peek().op == P_COLON &&
            peek(2).kind == TK_OP && peek(2).op == P_ASSIGN;
@@ -1531,8 +1474,8 @@ struct Parser {
     tgt->line = cur().line;
     n->a = tgt;
     advance();  // name
-    advance();  // :
-    advance();  // =
+    advance();
+    advance();
     n->b = parse_ternary();
     if (!n->b) return nullptr;
     n->line = tgt->line;
@@ -1542,10 +1485,6 @@ struct Parser {
   Node* parse_expr() { return parse_ternary(); }
 
   // x |> f(args) ⟺ f(x, args...)：管道值注入为右侧调用首个位置实参（PyLua 扩展）。
-  // 优先级：介于 ?? 与三元之间（比算术/比较/or/?? 更松——与算术混用需括号）
-  // v0.7：入口先探海象（NAME ':' '=' 三连 token 在表达式语境无他解）——
-  // 列表/实参/推导式条件等裸海象随之合法；语句级裸 x := 5 与 CPython 同被拒绝
-  //（stmt_is_assignment 把 '=' 判进目标语境，解析停在 ':' 报 expected newline）
   Node* parse_ternary() {
     if (!nest_enter("expressions")) return nullptr;
     NestGuard ng_expr{depth};
@@ -1629,9 +1568,7 @@ struct Parser {
     }
     return left;
   }
-  // await 层（v0.8）：'await x' 优先级低于 not（not await x 合法）、高于比较；
-  // 仅在 async def 体内语义正确——非协程函数中出现为运行期错误（无挂起点则
-  // 生成器化后 yield 到顶层；v1 以文档口径约束，不做跨函数校验）
+  // await 层：'await x' 优先级低于 not（not await x 合法）、高于比较
   Node* parse_await() {
     if (at_kw(KW_AWAIT)) {
       if (!nest_enter("expressions")) return nullptr;
@@ -1640,7 +1577,7 @@ struct Parser {
       Node* n = nd(NK_Yield);
       n->op = 2;  // await 专用脱糖（codegen）
       n->a = parse_await();  // await await x 合法（右结合）
-      if (!n->a) return nullptr;  // A2：保序首错（深度护栏消息不被后续覆写）
+      if (!n->a) return nullptr;  // 保序首错（深度护栏消息不被后续覆写）
       return n;
     }
     return parse_comparison();
@@ -1653,7 +1590,7 @@ struct Parser {
       n->op = KW_NOT;
       advance();
       n->a = parse_not();
-      if (!n->a) return nullptr;  // A2：保序首错
+      if (!n->a) return nullptr;  // 保序首错
       return n;
     }
     return parse_await();
@@ -1752,7 +1689,7 @@ struct Parser {
       n->op = cur().op;
       advance();
       n->a = parse_factor();
-      if (!n->a) return nullptr;  // A2：保序首错
+      if (!n->a) return nullptr;  // 保序首错
       return n;
     }
     return parse_power();
@@ -1760,8 +1697,6 @@ struct Parser {
   Node* parse_power() {
     Node* base = parse_postfix_expr();
     if (base && at_op(P_DSTAR)) {
-      // 右结合的幂塔按树深递归（parse_factor ↔ 本函数互相递归），此前没有护栏——
-      // 20 万层 2**2**… 在解析期打爆 C 栈（2026-11-25，审核报告"高危 17"）
       if (!nest_enter("expressions")) return nullptr;
       NestGuard ng_pw{depth};
       Node* n = nd(NK_BinOp);
@@ -1854,8 +1789,8 @@ struct Parser {
         advance();
         Node* n = nd(NK_Call);
         n->a = e;
-        bool seen_kw = false;  // 关键字实参后禁普通位置实参（CPython SyntaxError；
-        while (!at_op(P_RP)) {  // 否则 kw 尾置假设被打破 → 静默错位解释）
+        bool seen_kw = false;  // 关键字实参后禁普通位置实参
+        while (!at_op(P_RP)) {  // 否则 kw 尾置假设被打破 → 静默错位解释
           if (at_op(P_STAR)) {
             advance();
             Node* arg = parse_expr();
@@ -1883,7 +1818,7 @@ struct Parser {
             Node* arg = parse_expr();
             if (!arg) return nullptr;
             if (at_kw(KW_FOR) && !arg->unpack && !arg->dstar)
-              arg = parse_compr(arg, true, false, false);  // 生成器作实参：'(' 已由调用吃掉
+              arg = parse_compr(arg, true, false, false);  // 生成器作实参：'
             n->kids.push_back(arg);
           }
           if (at_op(P_COMMA)) { advance(); continue; }
@@ -1954,7 +1889,7 @@ struct Parser {
       case TK_INT: {
         Node* n = nd(NK_Num);
         n->ival = t.ival;
-        n->op = (t.op == 2) ? 2 : 0;  // v0.5：op=2 大整数字面量（str=数字串，ival=进制）
+        n->op = (t.op == 2) ? 2 : 0;
         if (t.op == 2) n->str = t.str;
         advance();
         return n;
@@ -1968,8 +1903,7 @@ struct Parser {
       }
       case TK_STRING:
       case TK_FSTRING: {
-        // 字符串 / f-string 字面量 + 隐式相邻拼接（CPython 语义：str 与 f-string 可互拼，结果含
-        // f-string 即 f-string；bytes 只能与 bytes 拼）。typing.py 等大量用 f"…" "…" 折行
+        // 字符串 / f-string 字面量 + 隐式相邻拼接（CPython 语义：str 与 f-string 可互拼，结果含f-string 即 f-string；bytes 只能与 bytes 拼）。typing.py 等大量用 f"…" "…" 折行
         bool is_fstr = (t.kind == TK_FSTRING);
         bool byts = (t.kind == TK_STRING && t.byts != 0);
         std::vector<FStrPart> parts;
@@ -2019,7 +1953,7 @@ struct Parser {
             break;
           }
         }
-        if (byts) {  // b'..'：lexer 已解码转义，字节序列即 str 载荷（v0.10）
+        if (byts) {
           Node* n = nd(NK_Bytes);
           n->str = s;
           return n;
@@ -2072,7 +2006,7 @@ struct Parser {
         switch (t.op) {
           case P_LP: {
             advance();
-            if (at_walrus()) {  // (x := expr)（v0.7）
+            if (at_walrus()) {
               Node* w = parse_walrus();
               if (!w) return nullptr;
               if (!expect_op(P_RP, "')'")) return nullptr;
@@ -2116,7 +2050,7 @@ struct Parser {
           }
           case P_LB: return parse_list_or_comp();
           case P_LC: return parse_dict_or_comp();
-          case P_DOT3:  // ... → Ellipsis 单例名（2026-11-22；真身在 _prelude 脚本层）
+          case P_DOT3:
             advance();
             {
               Node* n = nd(NK_Name);
@@ -2139,7 +2073,7 @@ struct Parser {
     Node* n = nd(NK_Lambda);
     bool star_seen = false;  // *args/裸* 之后 → 后续具名参为仅关键字（与 def 同语义）
     while (!at_op(P_COLON) && !at(TK_NEWLINE) && !at(TK_EOF)) {
-      if (at_op(P_STAR) || at_op(P_DSTAR)) {  // lambda *args/**kwargs（2026-11-22 放开；同 def 的 ArgDef 标志）
+      if (at_op(P_STAR) || at_op(P_DSTAR)) {
         bool ds = at_op(P_DSTAR);
         advance();
         if (!at(TK_NAME)) { err = {cur().line, "expected parameter name"}; return nullptr; }
@@ -2186,7 +2120,7 @@ struct Parser {
     return n;
   }
 
-  // 显示位元素（2026-11-22）：[*x] / {*x} / (a, *x) 星号解包——unpack 标记随元素节点（与 NK_Comp.star 解耦）
+  // 显示位元素：[*x] / {*x} / (a, *x) 星号解包——unpack 标记随元素节点（与 NK_Comp.star 解耦）
   Node* parse_display_elem() {
     if (at_op(P_STAR)) {
       advance();

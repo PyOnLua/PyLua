@@ -1,6 +1,4 @@
-// runtime.cpp — VM 生命周期与核心内置函数（print/len/type/...）、
-// 方法表注册、__create_class__（C3 MRO）。prelude/stdlib/import 见各独立文件。
-// （M1 阶段先保证 vm_create 可用；prelude 在编译器就绪后接入。）
+// runtime.cpp — VM 生命周期与核心内置函数（print/len/type/...）、方法表注册、__create_class__（C3 MRO）。
 
 #include "../pyl.h"
 #include "../nat_args.h"
@@ -8,7 +6,7 @@
 #include <string>
 #include <algorithm>
 #ifdef _WIN32
-#include <fcntl.h>      // v0.12：open('x') 的 O_CREAT|O_EXCL 独占创建
+#include <fcntl.h>
 #include <io.h>
 #include <sys/stat.h>
 #else
@@ -29,9 +27,7 @@
 
 namespace pyl {
 
-// native 便捷访问宏：索引式读栈参数（防扩容搬移）——ARG 见 nat_args.h
-// B11：错误消息用注册名——剥 n_（natives）/__th_（threads natives）内部前缀，
-// 原先 __func__ 直出（用户见到 "n_len() takes..." 内部符号）
+// native 便捷访问宏：索引式读栈参数（防扩容搬移）
 #define NARGC(n, lo) do { \
   if (nargs < (lo)) { \
     const char* fn_ = __func__; \
@@ -41,14 +37,7 @@ namespace pyl {
   } \
 } while (0)
 
-// PYLUA_ALLOC_FAIL_NTH 故障注入（2026-11-22，测试专用）：本 VM 第 N 次分配返回
-// NULL 一次后自动关闭——OOM/MemoryError 路径的可验证性钩子（配 303 用例
-// 与 NTH 扫描矩阵）。计数在 vm.gc.alloc_fail_nth（2026-11-23 per-VM 化）：vm_create
-// 读环境初始化；默认分配器路径 alloc_ud 强制指回 vm，经 ud 取 VM 递减——每 VM
-// 独立计数，消旧进程级 static 的多 VM 无锁交错
-// PYLUA_ALLOC_FAIL_HARD=N（2026-11-25）：第 N 次分配**起持续失败**——硬 OOM 的可验证
-// 性钩子（FAIL_NTH 只失败一次，到不了"补回收也拿不到内存"的路径）。threads 子 VM
-// 内部自建、只能经环境变量注入。GC 内部数组 2026-11-25 起同走 alloc_fn，一并可注入
+// PYLUA_ALLOC_FAIL_NTH 故障注入
 static void* default_alloc(void* ud, void* ptr, size_t osize, size_t nsize) {
   (void)osize;
   if (nsize == 0) { free(ptr); return nullptr; }  // 释放不消耗计数
@@ -64,13 +53,10 @@ static void* default_alloc(void* ud, void* ptr, size_t osize, size_t nsize) {
   return realloc(ptr, nsize);
 }
 
-// ---------------- 基础类型对象 ----------------
-// mro 数组为 Type 块内联分配（GC 遍历只读 [0,nmro)）——容量多留 1 槽给
-// object 根类尾接（vm_create 内统一追加；不重分配）
+// ---------------- 基础类型对象 ----
+// mro 数组为 Type 块内联分配（GC 遍历只读 [0,nmro)）——容量多留 1 槽给object 根类尾接（vm_create 内统一追加；不重分配）
 
-// 基类子类表登记（M-4）：b 持 cls 的弱引用——弱引用不保活（__subclasses__() 不复活
-// 死类），建类钩子全部成功后才调用（半成品废类不进表）。b 为 OLD 对象时 list_push
-// 内部的写屏障覆盖新元素；首建表走显式 barrier
+// 基类子类表登记：b 持 cls 的弱引用——弱引用不保活（__subclasses__ 不复活死类），建类钩子全部成功后才调用（半成品废类不进表）。
 static void register_subclass(VM& vm, Type* b, Type* cls) {
   if (!b->subclasses_wrefs) {
     b->subclasses_wrefs = pyl_new_list(vm);
@@ -86,8 +72,7 @@ static void register_subclass(VM& vm, Type* b, Type* cls) {
 
 static Type* new_prim_type(VM& vm, const char* name, PrimKind kind) {
   Type* t = (Type*)gc_alloc(vm, T_TYPE, sizeof(Type) + 2 * sizeof(Type*));
-  // 先清字段（2026-11-23）：gc_alloc 不清零且对象已链入 objects——半建对象被回收
-  // 扫到时不读垃圾字段（trav 判空化为第二道防线）
+  // 先清字段：gc_alloc 不清零且对象已链入 objects——半建对象被回收扫到时不读垃圾字段（trav 判空化为第二道防线）
   t->name = nullptr;
   t->dict = nullptr;
   t->nmro = 0;
@@ -95,14 +80,14 @@ static Type* new_prim_type(VM& vm, const char* name, PrimKind kind) {
   t->bases = nullptr;
   t->nbases = 0;
   t->qualname = nullptr;
-  t->subclasses_wrefs = nullptr;  // M-4
+  t->subclasses_wrefs = nullptr;
   t->name = pyl_str_c(vm, name);
   t->dict = pyl_new_dict(vm);
   t->prim_kind = (uint8_t)kind;
   t->tp_flags = 0;
   t->vm_flags = 0;
   t->mro_stamp = 0;
-  t->mro_epoch = 0;  // B2：gc_alloc 不清零（批次5B-B2）
+  t->mro_epoch = 0;
   t->payload_kind = 0xFF;
   t->mro = (Type**)((char*)t + sizeof(Type));
   t->mro[0] = t;
@@ -112,8 +97,7 @@ static Type* new_prim_type(VM& vm, const char* name, PrimKind kind) {
 
 static Type* new_prim_type_with_base(VM& vm, const char* name, PrimKind kind, Type* base) {
   Type* t = (Type*)gc_alloc(vm, T_TYPE, sizeof(Type) + 3 * sizeof(Type*));
-  // 先清字段（2026-11-24 R11）：现仅 vm_create（freeze 窗）调用，防御未来调用点
-  //（new_prim_type 同型；trav 判空化的构造点对偶）
+  // 先清字段：现仅 vm_create（freeze 窗）调用，防御未来调用点（new_prim_type 同型；trav 判空化的构造点对偶）
   t->name = nullptr;
   t->dict = nullptr;
   t->nmro = 0;
@@ -121,14 +105,14 @@ static Type* new_prim_type_with_base(VM& vm, const char* name, PrimKind kind, Ty
   t->bases = nullptr;
   t->nbases = 0;
   t->qualname = nullptr;
-  t->subclasses_wrefs = nullptr;  // M-4：下方登记到 base 的表（内建父子关系 bool→int 可反查）
+  t->subclasses_wrefs = nullptr;
   t->name = pyl_str_c(vm, name);
   t->dict = pyl_new_dict(vm);
   t->prim_kind = (uint8_t)kind;
   t->tp_flags = 0;
   t->vm_flags = 0;
   t->mro_stamp = 0;
-  t->mro_epoch = 0;  // B2：gc_alloc 不清零（批次5B-B2）
+  t->mro_epoch = 0;
   t->payload_kind = 0xFF;
   t->mro = (Type**)((char*)t + sizeof(Type));
   t->mro[0] = t;
@@ -138,18 +122,17 @@ static Type* new_prim_type_with_base(VM& vm, const char* name, PrimKind kind, Ty
   return t;
 }
 
-// ---------------- 内置函数 ----------------
+// ---------------- 内置函数 ----
 static Value n_print(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
-  // sep/end 在 C 层经 sb.put/codec_encode 消费之前可能仅存 C 局部，而下面的循环要跨
-  // pyl_strvalue（用户 __str__ 重入——GC 点）；驻留表非根，建即钉。kw 覆写经 rebind 换持
+  // sep/end 在 C 层经 sb.put/codec_encode 消费之前可能仅存 C 局部
   Str* sep = pyl_str_new(vm, " ", 1, true);
   Str* end = pyl_str_new(vm, "\n", 1, true);
   Rooted<Str*> rsep(vm, sep);
   Rooted<Str*> rend(vm, end);
-  FILE* out = vm.out;  // v0.12：file= 可选（sys.stdout/stderr 或普通文件对象）
-  File* outf = nullptr;  // v0.12：编码态文件——print 曾直写 UTF-8 字节绕过 enc（存量修复）
-  PinGuard poutf(vm, VAL_NONE);  // 跨 pyl_strvalue(__str__) 保活 outf（**d 回调清 d 也能防 UAF；第二轮审核 Crit-1）
-  bool flush = false;    // v0.12：flush kw（默认 False 行为不变）
+  FILE* out = vm.out;
+  File* outf = nullptr;
+  PinGuard poutf(vm, VAL_NONE);  // 跨 pyl_strvalue(__str__) 保活 outf
+  bool flush = false;
   if (kw) {
     Value v;
     if (dict_get_str(vm, kw, pyl_str_c(vm, "sep"), &v) && v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
@@ -164,8 +147,6 @@ static Value n_print(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       if (v_is_ptr(v) && v_ptr(v)->tt == T_FILE) {
         outf = (File*)v_ptr(v);
         poutf.rebind(v);
-        // 已关闭的文件直接拒绝（2026-11-25，审核报告"致命 27"）：此前不查 closed 也不查空流，
-        // print("x", file=f) 在 f.close() 之后静默成功（CPython 抛 ValueError）
         if (outf->closed || !(out = file_stream(vm, outf)))
           pyl_error(vm, EXC_VALUE, "I/O operation on closed file");
       }
@@ -175,8 +156,7 @@ static Value n_print(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   }
   auto put = [&](Str* s) {  // enc==null（含 sys 流）快路径与旧行为逐字节一致
     if (outf) {
-      // 下面的 pyl_strvalue 会跑用户 __str__：其间文件可能被 close()——缓存的 out 已被 fclose 释放，
-      // 继续写就是 UAF（实测：后面的实参写进了回调里新打开的另一个文件）。每次落笔前复查并重取流
+      // 下面的 pyl_strvalue 会跑用户 __str__：其间文件可能被 close——缓存的 out 已被 fclose 释放，继续写就是 UAF。
       if (outf->closed || !(out = file_stream(vm, outf)))
         pyl_error(vm, EXC_VALUE, "I/O operation on closed file");
     }
@@ -199,7 +179,7 @@ static Value n_print(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 
 static Value n_len(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
-  // 长度是 uint64（range 可到 2^64）：超过 i64 域升 bigint，不再强转成负数（2026-11-26，中低危清单）
+  // 长度是 uint64（range 可到 2^64）：超过 i64 域升 bigint，不再强转成负数
   return pyl_len_val(vm, pyl_len(vm, ARG(0)));
 }
 
@@ -220,8 +200,7 @@ static uint8_t type_layout_base(VM& vm, Type* t) {
   return t->prim_kind != 0xFF ? t->prim_kind : 0xFF;
 }
 
-// 类作为基类时贡献的内建载荷种类（typing 轮阶段 4）：已带载荷的脚本类照搬；可继承的内建类型
-//（dict / list / tuple / set——frozenset 虽与 set 同种类但不开放）给它的种类；其余 0xFF
+// 类作为基类时贡献的内建载荷种类：已带载荷的脚本类照搬
 static uint8_t type_payload_base(VM& vm, Type* t) {
   if (!t) return 0xFF;
   if (t->payload_kind != 0xFF) return t->payload_kind;
@@ -235,8 +214,6 @@ static uint8_t type_payload_base(VM& vm, Type* t) {
   }
 }
 
-// type(x) 单参逻辑公共化（2026-11-23：type 改类对象暴露后由 prim_type_call PK_TYPE
-// 承接构造——range 偏差详解 #4 同病理同修法；原 n_type native 注册退役删除）
 Value pyl_type_of(VM& vm, Value v) {
   if (v_is_ptr(v) && v_ptr(v)->tt == T_TYPE) {
     Type* t = (Type*)v_ptr(v);
@@ -249,8 +226,7 @@ Value pyl_type_of(VM& vm, Value v) {
     return v_ptrv(((Instance*)v_ptr(v))->type);
   return v_ptrv(vm.prim_types[k]);
 }
-// type(name, bases, dict) 三参动态建类（CPython metaclass 通路）：与 __create_class__
-// 同体（n_create_class 校验/C3/分配原样复用；实参已驻 args_base 起）
+// type(name, bases, dict) 三参动态建类（CPython metaclass 通路）
 static Value n_create_class(VM&, uint32_t, int, Dict*);
 Value pyl_create_class_call(VM& vm, uint32_t args_base, int nargs, Dict* kw) {  // 可重入（__mro_entries__/__init_subclass__ 跑脚本）
   return n_create_class(vm, args_base, nargs, kw);
@@ -261,8 +237,7 @@ static Value n_repr(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
   return v_ptrv(pyl_repr(vm, ARG(0)));
 }
-// "str" 不再注册 native：builtins["str"] 保持类型对象（isinstance/str() 两用；
-// 构造语义由 prim_type_call PK_STR 承担，与原 n_str 等价）
+// "str" 不再注册 native
 
 static bool is_subtype_of(VM& vm, Type* t, Type* base) {
   for (uint32_t i = 0; i < t->nmro; i++)
@@ -272,8 +247,7 @@ static bool is_subtype_of(VM& vm, Type* t, Type* base) {
 
 static bool isinstance_impl(VM& vm, Value obj, Value cls) {
   Type* t = nullptr;
-  // 类对象：它是其元类的实例——按**元类的** MRO 判定（isinstance(C, M)、isinstance(C, type) 为真；
-  // 与 issubclass 不对称：issubclass(C, M) 为假，那里沿 C 自己的 MRO）
+  // 类对象：它是其元类的实例——按**元类的** MRO 判定（isinstance(C, M)、isinstance(C, type) 为真；与 issubclass 不对称：issubclass(C, M) 为假，那里沿 C 自己的 MRO）
   if (v_is_ptr(obj) && v_ptr(obj)->tt == T_TYPE) {
     Type* c = (Type*)v_ptr(obj);
     t = c->meta ? c->meta : vm.prim_types[PK_TYPE];
@@ -287,11 +261,7 @@ static bool isinstance_impl(VM& vm, Value obj, Value cls) {
   return false;
 }
 
-// 元类的 __instancecheck__ / __subclasscheck__（CPython 同型：钩子定义在"第二个实参的元类"上，
-// 以 (cls, x) 调用——cls 是被检查的类）。只在 isinstance()/issubclass() 内建入口触发；
-// isinstance_impl 的内部调用者（except 匹配等）不走钩子——那里跑用户代码会破坏异常处理语义。
-// 返回 VAL_UNDEF = 元类未覆盖该钩子，调用方回落到默认判定。
-// 实参在调用帧的栈上（已是根）；钩子函数取自类字典、到手即作被调者压栈，其间无 GC 点
+// 元类的 __instancecheck__ / __subclasscheck__（CPython 同型：钩子定义在"第二个实参的元类"上，以 (cls, x) 调用——cls 是被检查的类）。只在 isinstance/issubclass 内建入口触发；isinstance_impl 的内部调用者（except 匹配等）不走钩子——那里跑用户代码会破坏异常处理语义。返回 VAL_UNDEF = 元类未覆盖该钩子，调用方回落到默认判定。实参在调用帧的栈上（已是根）；钩子函数取自类字典、到手即作被调者压栈，其间无 GC 点
 static Value meta_check_hook(VM& vm, Type* cls, const char* hook, Value x) {
   Type* meta = cls->meta ? cls->meta : vm.prim_types[PK_TYPE];
   if (meta == vm.prim_types[PK_TYPE]) return VAL_UNDEF;  // 最常见：元类就是 type，没有覆盖
@@ -306,8 +276,7 @@ static Value meta_check_hook(VM& vm, Type* cls, const char* hook, Value x) {
   return r;
 }
 
-// 第二实参是否并集实例（types.UnionType 的实例——只能经 `|` 产生，存在即意味着 types 模块
-// 已加载；只查 sys.modules，不做导入副作用）
+// 第二实参是否并集实例（types.UnionType 的实例——只能经 `|` 产生，存在即意味着 types 模块已加载；只查 sys.modules，不做导入副作用）
 static bool is_union_value(VM& vm, Value v) {
   if (!(v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE)) return false;
   if (!vm.modules) return false;
@@ -321,12 +290,7 @@ static bool is_union_value(VM& vm, Value v) {
   return v_is_ptr(ut) && v_ptr(ut) == (GCObject*)((Instance*)v_ptr(v))->type;
 }
 
-// isinstance/issubclass 统一递归判定（CPython type_isinstance_base / type_issubclass_base 同型）：
-// · 元组 → 逐项递归（空为假，命中即真——命中在前则后面的坏项不报）
-// · 并集实例 → __args__ 逐成员递归
-// · 类 → 元类钩子优先，回落默认判定（isinstance 沿实例类型 MRO / issubclass 沿自身 MRO）
-// · 其余对象 → 其类上的 __instancecheck__/__subclasscheck__（typing.Sequence 等——3.9+ 语义）
-// 容器跨递归 PinGuard 钉住：成员项钩子是用户代码
+// isinstance/issubclass 统一递归判定（CPython type_isinstance_base / type_issubclass_base 同型）
 static bool cls_check_rec(VM& vm, Value x, Value cls, bool sub_mode, int depth) {
   if (depth > 20)  // CPython 深层嵌套元组走 RecursionError；20 层远超真实用法
     pyl_error(vm, EXC_RUNTIME, "maximum recursion depth exceeded");
@@ -382,9 +346,8 @@ static Value n_isinstance(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return cls_check_rec(vm, ARG(0), ARG(1), false, 0) ? VAL_TRUE : VAL_FALSE;
 }
 
-// ---------------- await 支撑（v0.8：async/await）----------------
-// __await_iter(v)：await 目标归一为可 send 的协程——
-// coroutine → 自身；实例有 __await__ → 调用其结果（须再为 coroutine）；否则 TypeError
+// ---------------- await 支撑 ----
+// __await_iter(v)：await 目标归一为可 send 的协程——coroutine → 自身
 static Value n_await_iter(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
   Value v = ARG(0);
@@ -401,8 +364,7 @@ static Value n_await_iter(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   pyl_error(vm, EXC_TYPE, "object %s can't be awaited", pyl_type_name(vm, v));
 }
-// __co_alive(co)：协程是否未终结（send 三态判定：返回值 + alive → yield 值；
-// 返回值 + !alive → return 值——现有 send 通道不区分两者，await 脱糖依赖此判别）
+// __co_alive(co)
 static Value n_co_alive(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
   Value v = ARG(0);
@@ -411,7 +373,7 @@ static Value n_co_alive(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return ((Coroutine*)v_ptr(v))->status != CO_DEAD ? VAL_TRUE : VAL_FALSE;
 }
 
-// ---------------- async socket 底座 natives（v0.9：core/aio.cpp 桥；v0.10 per-VM）----------------
+// ---------------- async socket 底座 natives ----
 static Value aio_socket(VM& vm, uint32_t, int, Dict*) {
   return pyl_int(vm, pyl_aio_socket(vm));
 }
@@ -441,9 +403,6 @@ static Value aio_connect(VM& vm, uint32_t ab, int nargs, Dict*) {
 static Value aio_recv(VM& vm, uint32_t ab, int nargs, Dict*) {
   NARGC(nargs, 2);
   int64_t fd, n;
-  // P1（2026-11-28 全量审查）：与同步版 sock_recv 同口径的尺寸门——原先 n 只查类型，
-  // 脚本可控 maxlen 直接进 aio 层的巨型 resize（-fno-exceptions 下分配失败=terminate），
-  // n ≥ 2^31 还被 (int) 截断成静默错误的接收长度
   if (!v_as_int64(vm, vm.co->stack[ab], &fd) ||
       !v_as_int64(vm, vm.co->stack[ab + 1], &n) || n < 1 || n > 64 * 1024 * 1024)
     pyl_error(vm, EXC_TYPE, "recv expects (fd, size 1..64M)");
@@ -463,7 +422,7 @@ static Value aio_send(VM& vm, uint32_t ab, int nargs, Dict*) {
     if (tok < 0) pyl_error(vm, EXC_IO, "cannot start send");
     return pyl_int(vm, tok);
   }
-  if (v_is_byteslike(dv)) {  // bytes 族（v0.10）
+  if (v_is_byteslike(dv)) {
     int tok = pyl_aio_send(vm, (int)fd, (const char*)v_bl_data(dv), v_bl_len(dv));
     if (tok < 0) pyl_error(vm, EXC_IO, "cannot start send");
     return pyl_int(vm, tok);
@@ -508,7 +467,7 @@ static Value aio_poll_take(VM& vm, uint32_t ab, int nargs, Dict*) {
   return v_ptrv(out);
 }
 
-// ---------------- 同步 socket natives（v0.12：prelude socket 模块底座，aio.cpp）----------------
+// ---------------- 同步 socket natives ----
 static Value sock_connect(VM& vm, uint32_t ab, int nargs, Dict*) {
   NARGC(nargs, 2);
   int64_t port;
@@ -595,8 +554,7 @@ static Value n_issubclass(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return cls_check_rec(vm, a, b, true, 0) ? VAL_TRUE : VAL_FALSE;
 }
 
-
-// ---------------- match/case 支撑 natives（v0.4；compiler/codegen.cpp gen_pattern 消费）----------------
+// ---------------- match/case 支撑 natives ----
 // 序列模式：list/tuple 且 nmin ≤ len ≤ (nmax<0 ? ∞ : nmax) → 原序列 | None
 static Value mn_match_seq(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 3);
@@ -620,8 +578,7 @@ static Value mn_match_map(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Value v = pyl_payload(vm, ARG(0), PK_DICT);  // dict 子类实例：按载荷
   return (v_is_ptr(v) && v_ptr(v)->tt == T_DICT) ? v : VAL_NONE;
 }
-// 类模式属性取值：命中 → 值；缺失（AttributeError/KeyError/IndexError 等"缺失"类）→
-// 驻留哨兵串（codegen LOADK 同一驻留串后 ISID 比对）；其他异常照常上抛（窗口原则）
+// 类模式属性取值：命中 → 值
 static Value mn_match_attr(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 2);
   if (!(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_STR))
@@ -630,7 +587,7 @@ static Value mn_match_attr(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (pyl_trygetattr(vm, ARG(0), (Str*)v_ptr(ARG(1)), &out)) return out;
   return v_ptrv(pyl_str_c(vm, "@__match_missing__"));
 }
-// 映射 **rest：d 去除排除键后的子 dict（v0.7；排除键不在 d 中时忽略）
+// 映射 **rest：d 去除排除键后的子 dict
 static Value mn_match_rest(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 2);
   Value dv = pyl_payload(vm, ARG(0), PK_DICT);  // dict 子类实例：按载荷（实例留在实参槽上保活）
@@ -642,9 +599,6 @@ static Value mn_match_rest(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Rooted<Dict*> out(vm, pyl_new_dict(vm));  // 构造窗：pyl_eq 实例键重入
   for (uint32_t i = 0; i < d->esize; i++) {  // nokeep: 逐元素比较，只取布尔结果
     if (d->entries[i].k == VAL_UNDEF) continue;
-    // 键、值在进入本轮时按位拷出并钉住（2026-11-25，审核报告"致命 28"）：下面的 pyl_eq 跑用户
-    // __eq__，其间 d 可能被改写、重排——原先后面还按旧下标读 entries[i].v，rest 里混进别的
-    // 条目或未初始化的槽；条目被删的话键、值随 GC 回收后被存进 out
     Value k = d->entries[i].k, v = d->entries[i].v;
     PinGuard pk(vm, k);
     PinGuard pv(vm, v);
@@ -655,8 +609,7 @@ static Value mn_match_rest(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return v_ptrv(out);
 }
-// 位置类模式：__match_args__[i]；越界 → TypeError（CPython 同消息形态，v0.7）
-// args: (cls, tuple, i, npos)——npos = 位置模式总数（消息中的 given）
+// 位置类模式：__match_args__[i]
 static Value mn_match_posattr(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs != 4 || !(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_TUPLE))
     pyl_error(vm, EXC_TYPE, "__match_posattr expects (cls, tuple, int, int)");
@@ -727,9 +680,7 @@ static Value n_delattr(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_error(vm, EXC_TYPE, "attribute name must be string");
   // 实例字典 / 模块 globals 删除
   Value obj = ARG(0);
-  // del X.__annotations__（PEP 649，typing 轮阶段 5）：删缓存，同时把 __annotate__ 清成 None——此后得
-  // 空字典（CPython 同；类对象在 type_delattr_default）。函数：没缓存过也不报错；模块：没缓存过 →
-  // AttributeError: __annotations__
+  // del X.__annotations__
   if (str_eq((Str*)v_ptr(ARG(1)), pyl_str_c(vm, "__annotations__")) && v_is_ptr(obj)) {
     GCObject* o = v_ptr(obj);
     if (o->tt == T_FUNCTION) {
@@ -751,7 +702,7 @@ static Value n_delattr(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && ((Instance*)v_ptr(obj))->attrs) {
     Instance* in = (Instance*)v_ptr(obj);
     if (dict_del(vm, in->attrs, ARG(1)))
-      in->attrs_version++;  // 形状变化：IC 失效（v0.6 补——原漏 bump，删后旧值 IC 可命中）
+      in->attrs_version++;
     return VAL_NONE;
   }
   if (v_is_ptr(obj) && v_ptr(obj)->tt == T_FUNCTION) {  // 函数属性字典（无该属性报错，CPython 同）
@@ -770,8 +721,8 @@ static Value n_delattr(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 static Value n_abs(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
-  if (v_is_decimal(ARG(0))) return dec_abs(vm, ARG(0));  // v0.15
-  if (v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_INSTANCE) {  // __abs__ 派发（v0.10）
+  if (v_is_decimal(ARG(0))) return dec_abs(vm, ARG(0));
+  if (v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_INSTANCE) {
     Instance* in = (Instance*)v_ptr(ARG(0));
     Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__abs__"));
     if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
@@ -781,14 +732,14 @@ static Value n_abs(VM& vm, uint32_t args_base, int nargs, Dict*) {
     }
   }
   if (v_is_double(ARG(0))) return v_dblv(fabs(v_dbl(ARG(0))));
-  if (v_is_bigint(ARG(0))) {  // v0.5：|bigint|（去符号；可能降回 i64）
+  if (v_is_bigint(ARG(0))) {
     BigInt* b = (BigInt*)v_ptr(ARG(0));
     if (!b->neg) return ARG(0);
     return big_arith(vm, OP_MUL, b, bi_from_i64(vm, -1));
   }
   int64_t i;
   if (v_as_int64(vm, ARG(0), &i)) {
-    if (i == INT64_MIN) {  // |−2^63| 超 i64 界 → bigint（v0.5）
+    if (i == INT64_MIN) {
       BigInt* b = bi_from_i64(vm, INT64_MIN);
       b->neg = 0;  // from_i64 随源置负 → 取绝对值清符号
       return bi_canonical(vm, b);
@@ -825,7 +776,6 @@ static Value n_ord(VM& vm, uint32_t args_base, int nargs, Dict*) {
     for (uint32_t i = 1; i < need; i++) cp = (cp << 6) | ((unsigned char)p[i] & 0x3F);
     adv = need;
   }
-  // 只收单个字符（2026-11-26，中低危清单）：ord("abc") 此前静默取首字符得 97（CPython TypeError）
   if (s->len == 0 || p + adv != e)
     pyl_error(vm, EXC_TYPE, "ord() expected a character, but string of length %d found", (int)s->len);
   return pyl_int(vm, cp);
@@ -840,8 +790,7 @@ static Value n_divmod(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static const double ROUND_P10[23] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
                                      1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
 
-// 无符号十进制整数串原地舍入到 10^m 的倍数（舍入到偶）：截断位与其后各位同"恰半"比——过半进位、
-// 恰半看前位奇偶。调用电：float 慢域（|x| ≥ 2^53 的整数值）与 bigint 的负 ndigits
+// 无符号十进制整数串原地舍入到 10^m 的倍数（舍入到偶）：截断位与其后各位同"恰半"比——过半进位、恰半看前位奇偶。
 static void round_dec_intstr(std::string& b, int64_t m) {
   int64_t n = (int64_t)b.size();
   if (m >= n) { b.assign("0"); return; }
@@ -859,13 +808,7 @@ static void round_dec_intstr(std::string& b, int64_t m) {
   b.append((size_t)m, '0');
 }
 
-// float 按十进制位舍入到偶（2026-11-26；x 有限非零，nd = 保留的小数位，可为负）。
-// 快域用 x 的精确值做整数运算：x = M·2^(t-53)（M 为 53 位尾数整数），x·10^nd = M·5^nd·2^(t-53+nd)、
-// nd < 0 时 x/10^|nd| = M·2^(t-53-|nd|)/5^|nd|——商与余数判半偶；商 < 2^53 且 |nd| ≤ 22 时操作数均
-// 精确可表，一次 IEEE 除/乘即正确舍入（不经"先乘 10^n 再取整"的二次舍入：0.125·100 在 double 里
-// 恰是 12.5、2.675·100 却是 267.49999999999997——两种都得对）。
-// 慢域（商 ≥ 2^53 或 |nd| > 22）：nd ≥ 0 走 printf 正确舍入的十进制展开 + strtod（repr 最短往返
-// 所依赖的同一对）；nd < 0 时 |x| 必为整数值，按精确十进制整数串逐位舍入再 strtod
+// float 按十进制位舍入到偶。
 static double round_float(double x, int nd) {
   double a = fabs(x);
   int t;
@@ -933,19 +876,13 @@ static double round_float(double x, int nd) {
   return copysign(strtod(digits.c_str(), nullptr), x);
 }
 
-// round(number[, ndigits])（2026-11-26 对齐 CPython；原为"×10^n 加 0.5 取整"的简化版——
-// round(2.5) 得 3.0 而非 int 2、round(0.125, 2) 得 0.13、round(1450, -2) 得 1500、round(10**20)
-// 报 TypeError、ndigits 只收位置参）：
-//   无 ndigits → 整数（float 舍入到偶；|x| ≥ 2^63 经十进制串转 bigint）
-//   有 ndigits → 与 number 同型（float 仍 float、int/bigint 仍整数），按 10^-ndigits 位舍入到偶
-// 实例先走 __round__ 钩子；Decimal 走 decimal 内核（v0.15 语义不变）
 static Value n_round(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   NARGC(nargs, 1);
   Value x = ARG(0);
   Value ndv = VAL_NONE;
   if (nargs >= 2) ndv = ARG(1);
   else if (kw) dict_get_str(vm, kw, pyl_str_c(vm, "ndigits"), &ndv);
-  if (v_is_decimal(x)) {  // v0.15：__round__ 语义（HALF_EVEN；n 位 quantize）
+  if (v_is_decimal(x)) {
     int64_t dnd = 0;
     bool dhas = ndv != VAL_NONE && v_as_int64(vm, ndv, &dnd);
     return dec_round_builtin(vm, x, dnd, dhas);
@@ -1010,13 +947,8 @@ static Value n_round(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   pyl_error(vm, EXC_TYPE, "round() argument must be a number");
 }
 
-// ---- A2 六内建（2026-11-22）：map/filter（急切列表口径，与 zip/enumerate 一致）、
-// pow（三参模幂）、hex/oct/bin（i64 与 bigint 统一经 bi_to_base_str）----
+// ---- A2 六内建：map/filter（急切列表口径，与 zip/enumerate 一致）、pow（三参模幂）、hex/oct/bin（i64 与 bigint 统一经 bi_to_base_str）
 
-// 按实参个数 / 基类个数开的暂存数组（2026-11-26，审核报告高危 28）：原先直接按个数 alloca——
-// map / zip / __create_class__ 的实参可达十几万，主线程 2MB 的 C 栈当场溢出。小块（≤ 1KB）仍走
-// 栈上定长缓冲；大块走堆并挂到 StrBuf 登记链（同 SbGuard）：任何抛错出口由落点的
-// pyl_sb_cleanup 释放，正常出口 release()；登记之后 need 失败（OOM）同样由落点收尾
 struct ScratchMem {
   alignas(8) char inline_buf[1024];
   StrBuf sb;
@@ -1043,15 +975,14 @@ static Value nat_make(VM& vm, uint8_t kind, uint8_t strict, Value fn, Value sent
                       int32_t n, const Value* its, int64_t aux = 0);  // 定义在 n_iter 前
 
 static Value n_map(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  if (nargs < 2)  // fn + 至少一个可迭代（CPython 文案实测带句尾点）
+  if (nargs < 2)
     pyl_error(vm, EXC_TYPE, "map() must have at least two arguments.");
   int nits = nargs - 1;
   if (nits > SCRATCH_MAX_N) pyl_error(vm, EXC_TYPE, "map() too many iterables");
   ScratchMem isc;
   Value* iters = (Value*)isc.get(vm, (size_t)nits * sizeof(Value));
-  RootScope s(vm);  // 迭代器（变长）由作用域回收；构造 NatIter 前最后一个分配是 gc_alloc——
-  // 逐个入作用域（2026-11-24 GC 中止定谳轮先例）：getiter 可跑用户 __iter__——
-  // 后位迭代器创建窗会收走前位 fresh 迭代器
+  RootScope s(vm);  // 迭代器（变长）由作用域回收；构造 NatIter 前最后一个分配是 gc_alloc
+  // 逐个入作用域：getiter 可跑用户 __iter__——后位迭代器创建窗会收走前位 fresh 迭代器
   for (int i = 0; i < nits; i++) {  // nokeep: 每轮一个迭代器（个数为界），已由 s.keep 显式挂根
     iters[i] = pyl_getiter(vm, ARG(i + 1));
     s.keep(iters[i]);
@@ -1078,8 +1009,6 @@ static Value n_pow(VM& vm, uint32_t args_base, int nargs, Dict*) {
   int64_t xi, yi, mi;
   bool all_i64 =
       v_as_int64(vm, ARG(0), &xi) && v_as_int64(vm, ARG(1), &yi) && v_as_int64(vm, ARG(2), &mi);
-  // 快路径只走非负底数：负底数的奇偶次幂要按 Python % 取符号（pow(-2, 3, 5) = 2），原先取
-  // |xi| 丢了符号得 3——改走 BigInt 路径（OP_MOD 已是 Python 语义；2026-11-26，审核报告高危 30）
   if (all_i64 && xi >= 0) {
     if (mi == 0) pyl_error(vm, EXC_VALUE, "pow() 3rd argument cannot be 0");
     if (yi < 0)
@@ -1092,7 +1021,7 @@ static Value n_pow(VM& vm, uint32_t args_base, int nargs, Dict*) {
       b = (uint64_t)((unsigned __int128)b * b % m);
       yi >>= 1;
     }
-    if (mi < 0 && r != 0) return pyl_int(vm, (int64_t)r + mi);  // 结果落 (m, 0]
+    if (mi < 0 && r != 0) return pyl_int(vm, (int64_t)r + mi);  // 结果落
     return pyl_int(vm, (int64_t)r);
   }
   // bigint 路径：平方-取模循环（x/mod 任意大；指数须可落非负 i64）。负底数的小整数也走这里
@@ -1117,8 +1046,7 @@ static Value n_pow(VM& vm, uint32_t args_base, int nargs, Dict*) {
     }
     yb >>= 1;
   }
-  // 出口统一取模并规范化：指数为 0 时循环不执行，初值 1 既未按模数归号（pow(-7, 0, -3) 须得 -2）
-  // 也是未规范化的 BigInt（== 1 为假、hash 不同）。循环跑过时再取一次模是幂等的
+  // 出口统一取模并规范化：指数为 0 时循环不执行
   BigInt* res = bi_of_value(vm, big_arith(vm, OP_MOD, r, mod));
   return bi_canonical(vm, res);
 }
@@ -1128,7 +1056,7 @@ static Str* base_prefixed(VM& vm, Str* digits, const char* pfx) {
   bool neg = digits->len > 0 && digits->data[0] == '-';
   StrBuf sb;
   sb.init();
-  pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
+  pyl_sb_register(vm, &sb);
   if (neg) sb.putc1(vm, '-');
   sb.put(vm, pfx, 2);
   sb.put(vm, digits->data + (neg ? 1 : 0), digits->len - (neg ? 1 : 0));
@@ -1182,8 +1110,7 @@ static Value n_format(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value n_slice(VM& vm, uint32_t args_base, int nargs, Dict*) {
   int64_t v[3] = {0, 0, 1};
   uint8_t flags = 0;
-  // Python 位置约定：slice(stop) / slice(start, stop[, step])；
-  // 下标路径（gen_slice_sub）恒传 3 参（缺省为 None），不受影响
+  // Python 位置约定：slice(stop) / slice(start, stop[, step])
   if (nargs == 1) {
     if (ARG(0) != VAL_NONE) {
       flags |= 2;  // 单参 = stop
@@ -1202,41 +1129,26 @@ static Value n_slice(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(pyl_new_slice(vm, flags, v[0], v[1], v[2]));
 }
 
-// ---------------- 惰性原生迭代器（2026-11-28 迭代器语义轮） ----------------
+// ---------------- 惰性原生迭代器 ----
 // map/filter/zip/iter(callable, sentinel) 共用 T_NATITER 载体（结构注见 pyl.h）。
-// CPython 3.12.8 探针定谳的语义：
-// · map(func, *iters)——nargs≥2（"map() must have at least two arguments."，句尾带点）；
-//   单源 func(item)、多源 func(*items)；最短源耗尽即停
-// · filter(pred, it)——恰 2 参（"filter expected 2 arguments, got N"）；pred=None 按完整真值
-//   过滤（实例 __bool__/__len__ 照走）
-// · zip(*iters, strict=False)——strict 仅关键字；strict 长度不齐报错两支（CPython 3.12 源码
-//   定谳，_plural = (idx==1 ? " " : "s 1-")）：
-//     失败下标 i>0 → 短侧报错不扫其余："zip() argument {i+1} is shorter than argument{s} {1|1-i}"
-//     失败下标 i==0 → 按序扫其余，首个仍产出 j 即长侧："zip() argument {j+1} is longer than
-//     argument{s} {1|1-j}"；全耗尽 = 正常结束
-// · iter(fn, sentinel)——"iter(object, sentinel): object must be callable"；产值 == sentinel 即停
-// 函数/谓词抛 StopIteration = 耗尽（CPython list(map(lambda x: next(iter([])), [1,2])) 实测得
-// [] 不传播——消费端把该 StopIteration 视作迭代结束）
 static Value nat_make(VM& vm, uint8_t kind, uint8_t strict, Value fn, Value sentinel,
                       int32_t n, const Value* its, int64_t aux) {
   size_t total = sizeof(NatIter) + sizeof(Value) * (size_t)(n > 0 ? n : 0);
   NatIter* it = (NatIter*)gc_alloc(vm, T_NATITER, total);
-  // 半建窗防御（pyl_new_coroutine_tmp 同范式）：gc_alloc 不清零且对象已上 GC 链，字段
-  // 写全之前若被 trav 扫到，n/its 是垃圾会越界。清零后 n=0 → trav 空转
+  // 半建窗防御（pyl_new_coroutine_tmp 同范式）：gc_alloc 不清零且对象已上 GC 链，字段写全之前若被 trav 扫到，n/its 是垃圾会越界。
   memset((char*)it + sizeof(GCObject), 0, total - sizeof(GCObject));
   it->kind = kind;
   it->strict = strict;
   it->fn = fn;
   it->sentinel = sentinel;
-  it->aux = aux;   // 批次5E-#7：enumerate 下一序号 / reversed 当前下标
+  it->aux = aux;
   it->n = n;
   Value* p = ni_its(it);
   for (int32_t i = 0; i < n; i++) p[i] = its[i];
   return v_ptrv(it);
 }
 
-// 单步推进。self 由调用方（pyl_iternext）PinGuard 钉住；取出的中间值逐个 keep——嵌套
-// map(map(...)) 的 fresh 中间值跨下一轮子迭代器推进（用户 __next__ 重入）必须保活
+// 单步推进。self 由调用方（pyl_iternext）PinGuard 钉住
 bool natiter_next(VM& vm, Value self, Value* out) {
   NatIter* it = (NatIter*)v_ptr(self);
   Value* its = ni_its(it);
@@ -1294,9 +1206,9 @@ bool natiter_next(VM& vm, Value self, Value* out) {
       }
     }
     case 3: {  // zip
-      if (it->n == 0) return false;  // zip()：零源恒空迭代器（CPython 同）
+      if (it->n == 0) return false;  // zip：零源恒空迭代器（CPython 同）
       ScratchMem sc;
-      Value d0 = VAL_NONE;  // n==0（zip()）的占位——空元组构造不读内容
+      Value d0 = VAL_NONE;  // n==0（zip）的占位——空元组构造不读内容
       Value* args = it->n ? (Value*)sc.get(vm, (size_t)it->n * sizeof(Value)) : &d0;
       int32_t failed = -1;
       for (int32_t i = 0; i < it->n; i++) {  // nokeep: 取出值逐个 s.keep 挂根（RootScope s 本函数级回收）
@@ -1326,7 +1238,7 @@ bool natiter_next(VM& vm, Value self, Value* out) {
       sc.release(vm);
       return true;
     }
-    case 5: {  // enumerate（批次5E-#7 惰性化）：its[0]=子迭代器，aux=下一序号
+    case 5: {
       Value a;
       if (!pyl_iternext(vm, its[0], &a)) return false;
       s.keep(a);
@@ -1339,14 +1251,13 @@ bool natiter_next(VM& vm, Value self, Value* out) {
       *out = v_ptrv(pyl_new_tuple(vm, kv, 2));
       return true;
     }
-    case 6: {  // reversed（批次5E-#7 惰性化）：its[0]=定宽序列，aux=当前下标（-1=耗尽）
+    case 6: {
       int64_t idx = it->aux;
       if (idx < 0) return false;
       it->aux = idx - 1;
       Value seq = its[0];
       GCObject* o = v_ptr(seq);
-      // 每次取都按当前长度校验（CPython list_reverseiterator 同）：迭代中途缩容
-      // （del/pop/clear）会让下标越界，直读 items[idx] 即读已释放或垃圾区
+      // 每次取都按当前长度校验（CPython list_reverseiterator 同）
       switch (o->tt) {
         case T_LIST: { List* L = (List*)o; if (idx >= (int64_t)L->size) return false; *out = L->items[idx]; return true; }
         case T_TUPLE: { Tuple* T = (Tuple*)o; if (idx >= (int64_t)T->len) return false; *out = T->items[idx]; return true; }
@@ -1355,7 +1266,7 @@ bool natiter_next(VM& vm, Value self, Value* out) {
         default: return false;  // 构造时只放行四种（见 n_reversed）
       }
     }
-    default: {  // callable iterator：fn() == sentinel 即停（== 走 pyl_eq 全语义）
+    default: {  // callable iterator：fn == sentinel 即停（== 走 pyl_eq 全语义）
       Value d0 = VAL_NONE;
       Value r;
       int rc = pyl_pcall(vm, it->fn, &d0, 0, &r);
@@ -1375,7 +1286,7 @@ static Value n_callable(VM& vm, uint32_t args_base, int nargs, Dict*);
 
 static Value n_iter(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs == 1) return pyl_getiter(vm, ARG(0));
-  if (nargs == 2) {  // iter(callable, sentinel)（2026-11-28 迭代器语义轮）：产值 == sentinel 即停
+  if (nargs == 2) {
     if (n_callable(vm, args_base, 1, nullptr) != VAL_TRUE)
       pyl_error(vm, EXC_TYPE, "iter(object, sentinel): object must be callable");
     return nat_make(vm, 4, 0, ARG(0), ARG(1), 0, nullptr);
@@ -1409,7 +1320,7 @@ static Value n_callable(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
 }
 
-// ---------------- 装饰器三件套（脚本级 property/classmethod/staticmethod） ----------------
+// ---------------- 装饰器三件套（脚本级 property/classmethod/staticmethod） ----
 static Value n_property(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Value fget = nargs >= 1 ? ARG(0) : VAL_NONE;
   Value fset = nargs >= 2 ? ARG(1) : VAL_NONE;
@@ -1435,15 +1346,8 @@ static Value n_staticmethod(VM& vm, uint32_t args_base, int nargs, Dict*) {
   w->b = VAL_NONE;
   return v_ptrv(w);
 }
-// object.__new__(cls)：建 cls 的空实例（attrs 惰性、无内建载荷）——用户 __new__ 里
-// super().__new__(cls) 的落点。目标取实参里的第一个类对象：经 super()/实例访问时本函数会被绑定
-// 到 self（类或实例），self 占 ARG(0)，故不固定按下标取。挂进 object 的类字典（不进内建：实例化
-// 路径按 TF_HAS_NEW 位测决定走不走 __new__，不受此登记影响）
+// object.__new__(cls)：建 cls 的空实例（attrs 惰性、无内建载荷）——用户 __new__ 里super.__new__(cls) 的落点。
 static Value n_object_new(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  // cls 按位置取（M-3：原先扫全实参取"最后一个类对象"——object.__new__(A, B) 会建出 B 的
-  // 实例而非报错）。绑定形态两判：ARG(0) 是实例/超对象（precall 插入的 self）→ 取 ARG(1)；
-  // ARG(0) 与 ARG(1) 是同一类对象 → super().__new__(cls) 的类绑定（zero-arg super 把
-  // __new__ 的首参 cls 绑成 self，显式实参再传一遍——两槽同指针）——cls 取 ARG(1)
   int cidx = 0;
   if (nargs > 0 && v_is_ptr(ARG(0)) &&
       (v_ptr(ARG(0))->tt == T_INSTANCE || v_ptr(ARG(0))->tt == T_SUPER))
@@ -1458,14 +1362,12 @@ static Value n_object_new(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!t) {
     if (nargs <= cidx)
       pyl_error(vm, EXC_TYPE, "object.__new__(): not enough arguments");
-    // CPython 怪文案：占位名 X（实测 3.15 逐字）
+    // CPython 怪文案：占位名 X
     pyl_error(vm, EXC_TYPE, "object.__new__(X): X is not a type object (%s)",
               pyl_type_name(vm, ARG(cidx)));
   }
   if (extra) {
-    // 多余实参的取舍（CPython object_new 同型，3.15 实测定界）：覆盖了 __new__ → 直调
-    // object.__new__ 报错（实参本应给覆盖版）；仅覆盖 __init__ → 放行（实参归 __init__）；
-    // 都未覆盖 → "%s() takes no arguments"
+    // 多余实参的取舍：覆盖了 __new__ → 直调object.__new__ 报错（实参本应给覆盖版）
     bool has_new = false, has_init = false;
     for (uint32_t i = 0; i < t->nmro && !(has_new && has_init); i++) {
       Value v;
@@ -1492,22 +1394,13 @@ static Value n_object_new(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(in);
 }
 
-// ---- type 的原生默认实现（挂在 type 的类字典；元类方法里 super().__new__/__init__/__call__ 的落点）----
-// 调用约定同 CPython：__new__(mcls, name, bases, ns, **kwds) → 类；__init__(cls, name, bases, ns, **kwds)
-// → None；__call__(cls, *args, **kwds) → 实例。本步只挂默认实现：它们直接复用现有的建类/实例化路径，
-// 行为不变——"建类 = 调用元类"的接入在下一步
+// ---- type 的原生默认实现（挂在 type 的类字典；元类方法里 super.__new__/__init__/__call__ 的落点） ----
+// 调用约定同 CPython：__new__(mcls, name, bases, ns, **kwds) → 类
 static Value n_create_class(VM&, uint32_t, int, Dict*);
 
 static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, Value called_as,
                                bool dispatch);
-// type.__new__(mcls, name, bases, ns, **kwds)：实参原样交给建类函数（元类由 mcls 决定；类关键字参数
-// 照常转交 __init_subclass__）。dispatch=false：本函数就是元类 __new__ 分派的终点（super().__new__
-// 落到这里），直接造类，否则无限递归。
-// 两种调用形态的栈布局不同（同 n_object_new 的处理，不固定按下标取）：
-//   绑定形态 super().__new__(mcls, name, bases, ns)：ARG(0) 是绑定的 self（= type），其后 4 个实参
-//   直接形态 type.__new__(mcls, name, bases, ns)：4 个实参，无 self
-// 靠实参个数区分（两种形态下首参都可能是 type 自己，不能按值判）。已知精度损失：绑定形态下多传
-// 一个实参也是 5 个，无法与正确调用区分（CPython 报 takes exactly 3 arguments (4 given)）
+// type.__new__(mcls, name, bases, ns, **kwds)
 static Value n_type_new(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (nargs == 0) pyl_error(vm, EXC_TYPE, "type.__new__(): not enough arguments");
   uint32_t off = 0;                      // (mcls, name, bases, ns) 的起始下标
@@ -1517,7 +1410,7 @@ static Value n_type_new(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Value mcls = ARG(off);
   if (!(v_is_ptr(mcls) && v_ptr(mcls)->tt == T_TYPE))
     pyl_error(vm, EXC_TYPE, "type.__new__(X): X is not a type object (%s)", pyl_type_name(vm, mcls));
-  {  // mcls 必须是 type 的子类（CPython: type.__new__(int): int is not a subtype of type）
+  {
     Type* tp = vm.prim_types[PK_TYPE];
     Type* m = (Type*)v_ptr(mcls);
     bool sub = false;
@@ -1529,8 +1422,7 @@ static Value n_type_new(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return create_class_impl(vm, args_base + off + 1, nargs - off - 1, kw, mcls, false);
 }
 
-// type.__init__(cls, name, bases, ns, **kwds)：默认实现什么都不做。参数个数校验同 CPython
-// （cls 可省略：type.__init__(name, bases, ns) 也收；直接形态 3/4 个、绑定形态多一个 self）
+// type.__init__(cls, name, bases, ns, **kwds)：默认实现什么都不做。
 static Value n_type_init(VM& vm, uint32_t, int nargs, Dict*) {
   if (nargs == 0)
     pyl_error(vm, EXC_TYPE, "descriptor '__init__' of 'type' object needs an argument");
@@ -1539,29 +1431,22 @@ static Value n_type_init(VM& vm, uint32_t, int nargs, Dict*) {
   return VAL_NONE;
 }
 
-// type.__call__(cls, *args, **kwds)：实例化 cls。栈上 args_base 处正好是"被调者 cls + 构造实参"的
-// 布局——把实参左移一格覆盖 cls 槽后，对 cls 做一次同步调用（pyl_call_kw 内部走 precall 的类调用
-// 路径并驱动到完成；native 里不能用"压帧返回"的形态）
+// type.__call__(cls, *args, **kwds)：实例化 cls。
 static Value n_type_call(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (nargs < 1)
     pyl_error(vm, EXC_TYPE, "descriptor '__call__' of 'type' object needs an argument");
-  Value cls = ARG(0);  // 经 super() 调用时绑定的 self 就是 cls（CPython: f.__self__ is cls）
-  // 首参必须是类（H-3）：type.__call__(非类) 此前会把 cls 槽直接换成该值再调用——
-  // type.__call__(lambda:99) 返回 99、且下方 meta_call_skip 残留成常驻 GC 根泄漏
+  Value cls = ARG(0);  // 经 super 调用时绑定的 self 就是 cls（CPython: f.__self__ is cls）
+  // 首参必须是类：type.__call__(非类) 此前会把 cls 槽直接换成该值再调用
   if (!(v_is_ptr(cls) && v_ptr(cls)->tt == T_TYPE))
     pyl_error(vm, EXC_TYPE, "descriptor '__call__' requires a 'type' object but received a '%s'",
               pyl_type_name(vm, cls));
   for (int i = 1; i < nargs; i++) vm.co->stack[args_base + i - 1] = ARG(i);
   // 这一跳是分派的终点：标记"对 cls 的下一次调用不再分派给元类 __call__"，precall 读到即清空。
-  // 设置到读取之间只有 pyl_call_kw 的压栈（"传不钉"契约：不重入、不抛错），标记不会残留
   vm.meta_call_skip = cls;
   return pyl_call_kw(vm, cls, vm.co->stack + args_base, (uint32_t)(nargs - 1), kw);
 }
 
-// type.__getattribute__(cls, name) / type.__setattr__(cls, name, value) 的默认实现：不分派给元类
-// （元类方法里的 super().__getattribute__ / super().__setattr__ 落到这里）。绑定形态经 super()
-// 时首参是绑定的 self（= cls），实参 (cls, name[, value])；直接形态 type.__getattribute__(C, 'x')
-// 相同。按实参个数取位：2 / 3 个
+// type.__getattribute__(cls, name) / type.__setattr__(cls, name, value) 的默认实现
 static Value n_type_getattribute(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs != 2)
     pyl_error(vm, EXC_TYPE, "type.__getattribute__() takes exactly 2 arguments (%d given)", nargs);
@@ -1598,8 +1483,7 @@ static Value n_type_delattr(VM& vm, uint32_t args_base, int nargs, Dict*) {
   type_delattr_default(vm, cls, (Str*)v_ptr(ARG(1)));
   return VAL_NONE;
 }
-// prop.setter/getter：经 bind_method 绑定（self=property Wrapper，实参=新访问器）
-// 返回**新** Wrapper（property 不可变，与 CPython 语义一致）
+// prop.setter/getter
 static Value n_prop_setter(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 2);
   Value self = ARG(0);
@@ -1631,9 +1515,7 @@ static Value n_input(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   StrBuf sb;
   sb.init();
-  pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
-  // 读 vm.in（宿主重定向的 stdin；空 = 真 stdin）——此前写死 stdin，与提示的 vm.out 不对称，
-  // 宿主换了输入流也读不到（2026-11-26，中低危清单；同 file_stream 的 std=3 解析）
+  pyl_sb_register(vm, &sb);
   FILE* in = vm.in ? vm.in : stdin;
   int c;
   while ((c = fgetc(in)) != EOF && c != '\n') sb.putc1(vm, (char)c);
@@ -1642,9 +1524,7 @@ static Value n_input(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return _sb_r;
 }
 
-// quit()/exit()（2026-11-24）：sys.exit 同型进程级硬退出（stdlib.cpp sy_exit 同体；
-// CPython site.Quitter 差距同其注记——不可 except 捕获，顶层语义等价）。REPL 主要
-// 消费位；无分配先于 exit，无构造窗
+// quit/exit：sys.exit 同型进程级硬退出（stdlib.cpp sy_exit 同体；CPython site.Quitter 差距同其注记——不可 except 捕获，顶层语义等价）。REPL 主要消费位；无分配先于 exit，无构造窗
 static Value n_quit(VM& vm, uint32_t args_base, int nargs, Dict*) {
   int64_t code = 0;
   if (nargs >= 1) v_as_int64(vm, vm.co->stack[args_base], &code);  // None/非int → 0
@@ -1664,7 +1544,7 @@ static Value n_exc_match(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return isinstance_impl(vm, exc, cls) ? VAL_TRUE : VAL_FALSE;
 }
 
-// ---------------- C3 MRO 与 __create_class__ ----------------
+// ---------------- C3 MRO 与 __create_class__ ----
 static bool list_contains(Type** list, uint32_t n, Type* t) {
   for (uint32_t i = 0; i < n; i++)
     if (list[i] == t) return true;
@@ -1678,13 +1558,10 @@ static Type** c3_merge(VM& vm, Type*** mros, uint32_t* mro_lens, uint32_t nmros,
   for (uint32_t i = 0; i < nmros; i++) total64 += mro_lens[i];
   // 结果只收去重后的类型且 Type::nmro 为 uint16_t（含自身 <= 65535），按上界 65535 截断分配并防 uint32 溢出
   uint32_t cap = total64 > 65535 ? 65535u : (uint32_t)total64;
-  // 结果数组与"各表头下标"同块分配（2026-11-26，审核报告高危 28：heads 原先按基类个数 alloca，
-  // 与结果分属两块——并入后每条出口只释放这一块）
   Type** result = (Type**)vm.alloc_fn(
       vm.alloc_ud, nullptr, 0,
       (size_t)(cap + 1) * sizeof(Type*) + (size_t)(nmros + 1) * sizeof(uint32_t));
-  if (!result)  // 判空批（2026-11-23 NTH 收口轮）：裸分配失败即 null，即刻抛
-                //（此前 null 写——N=2100/2425/3900/4275 崩点实证）
+  if (!result)
     pyl_error(vm, EXC_MEMORY, "out of memory (C3 MRO merge)");
   uint32_t rn = 0;
   uint32_t* heads = (uint32_t*)(result + cap + 1);
@@ -1735,11 +1612,9 @@ static Type** c3_merge(VM& vm, Type*** mros, uint32_t* mro_lens, uint32_t nmros,
 }
 
 // __create_class__(name, bases_tuple, dict[, qualname]) → Type
-static Dict* caller_env(VM& vm);  // n_create_class 补 __module__ 用（定义在下方 globals() 处）
+static Dict* caller_env(VM& vm);  // n_create_class 补 __module__ 用（定义在下方 globals 处）
 
-// __param_names__(fn) → tuple[str]：位置形参名按声明序（Proto::param_names——含仅位置段；
-// vararg/kwonly 不在内）。非脚本函数返回 ()。@typed 的位置实参对齐用（L-4：注解字典只含
-// 已标注形参，def f(x, y:int) 按"注解序"对位会把 a[0] 错按 y 的注解校验）
+// __param_names__(fn) → tuple[str]
 static Value n_param_names(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
   Value f = ARG(0);
@@ -1753,9 +1628,7 @@ static Value n_param_names(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(pyl_new_tuple(vm, elems, n));
 }
 
-// 基类的 __mro_entries__（CPython type.__new__ 同型）：**非类**的基类对象上取到该属性即视为钩子——
-// 按普通属性绑定语义取值（实例绑定 self、函数/模块上的属性原样），调用时只传基类表。类对象作基类
-// 不解析；取不到返回 VAL_UNDEF
+// 基类的 __mro_entries__（CPython type.__new__ 同型）
 static Value base_mro_entries(VM& vm, Value b) {  // 可重入：属性查找可触发脚本 __getattr__
   if (v_is_ptr(b) && v_ptr(b)->tt == T_TYPE) return VAL_UNDEF;
   Value me;
@@ -1763,12 +1636,7 @@ static Value base_mro_entries(VM& vm, Value b) {  // 可重入：属性查找可
   return me;
 }
 
-// 本函数会跑用户脚本——基类的 __mro_entries__、基类的 __init_subclass__：跨这些调用存活的本地
-// 新对象（替换后的基类表、新建的类）一律经 RootScope 挂根；栈上的实参本身已是根。
-// called_as：被直接调用的元类（M('C', (), {})）——它作为候选参与元类推导，于是 type(M('C',(),{}))
-// 得 M；类语句与三参 type() 传 VAL_UNDEF（只按基类与 metaclass= 推导）。
-// dispatch：推导出的元类覆盖了 __new__/__init__ 时是否分派给它们。type.__new__ 的默认实现传 false
-// ——它就是分派的终点（super().__new__ 落到这里），再分派会无限递归
+// 本函数会跑用户脚本——基类的 __mro_entries__、基类的 __init_subclass__
 static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, Value called_as,
                                bool dispatch);
 static Value n_create_class(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
@@ -1788,9 +1656,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   Tuple* bases = (Tuple*)v_ptr(ARG(1));
   Dict* dict = (Dict*)v_ptr(ARG(2));
   RootScope scope(vm);
-  // ① __mro_entries__：基类表里的对象若取到 __mro_entries__，以 (原始基类表) 调用，用其返回的类元组
-  //    替换该基类——每个钩子收到的都是原始基类表，替换进来的条目不再处理（CPython 同）。发生过
-  //    替换时原始基类表落为新类的 __orig_bases__；替换成空元组则类退回继承 object
+  // ① __mro_entries__
   Tuple* orig_bases = nullptr;
   {
     Value bv = ARG(1);
@@ -1800,15 +1666,12 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       needed = base_mro_entries(vm, bases->items[i]) != VAL_UNDEF;
     }
     if (needed) {
-      // 两趟法（H-9）：原 std::vector<Value> items 跨钩子调用与 pyl_error——longjmp 越过
-      // 析构泄漏堆。第一趟只跑钩子（每个钩子收到的都是原始基类表——CPython 同），结果经
-      // scope.keep 钉住；第二趟数尺寸再拼接（ScratchMem 登记链，任何抛错出口由落点释放）
+      // 两趟法：原 std::vector<Value> items 跨钩子调用与 pyl_error——longjmp 越过析构泄漏堆。
       ScratchMem repsm;
       Value* reps = (Value*)repsm.get(vm, (size_t)bases->len * sizeof(Value));
       for (uint32_t i = 0; i < bases->len; i++) {
         reps[i] = VAL_UNDEF;
-        KeepRelease kr(vm);  // 每轮一次属性查找 + 一次钩子调用（均可重入）：本轮临时根出轮即放；
-                             // 钩子结果经 scope.keep 钉在栈槽上，跨轮存活
+        KeepRelease kr(vm);  // 每轮一次属性查找 + 一次钩子调用（均可重入）：本轮临时根出轮即放
         Value me = base_mro_entries(vm, bases->items[i]);
         if (me == VAL_UNDEF) continue;
         Value r = pyl_call(vm, me, &bv, 1);
@@ -1838,26 +1701,18 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
     }
   }
   {
-    // 类体含注解语句时解析器在类体开头置 __annotate__ = None（PEP 649）；没有注解语句被执行 → 仍是
-    // None → 摘掉（CPython：这种类的字典里没有 __annotate__，经类对象取得 None）
+    // 类体含注解语句时解析器在类体开头置 __annotate__ = None（PEP 649）
     Value av;
     Str* kann = pyl_str_c(vm, "__annotate__");
     if (dict_get_str(vm, dict, kann, &av) && av == VAL_NONE) dict_del_str(vm, dict, kann);
   }
-  // 基类校验 + 元类推导（CPython _calculate_meta 同型）：
-  //  · 每个基类贡献一个"元类候选"——类基类取其元类；非类基类取它的类型（type(基类)）
-  //  · 从候选里挑"是其它所有候选的（非严格）子类"的那个；挑不出 → 元类冲突
-  //  · 显式 metaclass= 只是多一个候选，与基类候选同台判定（不是"指定即生效"）
-  // 文案同 CPython 3.15：解析过基类表仍留非类 → "type() doesn't support MRO entry
-  // resolution"；没解析过的非类基类——它的类型是 object 报 "bases must be types"，否则元类冲突
+  // 基类校验 + 元类推导（CPython _calculate_meta 同型）：· 每个基类贡献一个"元类候选"——类基类取其元类
   Type* meta = nullptr;
   Dict* hook_kwds = nullptr;        // 转交给元类钩子与 __init_subclass__ 的类关键字参数（去掉 metaclass=）
   Value meta_factory = VAL_UNDEF;  // 显式 metaclass= 不是类对象（类工厂）：建类 = 调用它
   Value pending_initf = VAL_UNDEF;  // 元类只覆盖 __init__：默认造类路径末尾补调（见分派块）
   {
-    // 元类候选表（H-9）：原 std::vector<Value> cands 跨 8 处 pyl_error（class C(1): pass 每次
-    // 必泄）——改 ScratchMem 数组（登记链，任何抛错出口由落点释放）。容量 = 基类数 + metaclass=
-    // + called_as 至多三项富余
+    // 元类候选表：原 std::vector<Value> cands 跨 8 处 pyl_error（class C(1): pass 每次必泄）
     ScratchMem candm;
     Value* cands = (Value*)candm.get(vm, ((size_t)bases->len + 3) * sizeof(Value));
     uint32_t ncands = 0;
@@ -1869,13 +1724,9 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       bool is_cls = v_is_ptr(bi) && v_ptr(bi)->tt == T_TYPE;
       if (is_cls) {
         Type* b = (Type*)v_ptr(bi);
-        // ① BASETYPE 位未置的基类（内建：bool/range/slice/memoryview/re.Pattern/Match/
-        //    mappingproxy/dict 视图/generator/NoneType；脚本类：ellipsis——prelude 特例 4354）
-        //    → CPython 同文案；先于布局冲突（CPython type_new 同序：实测两种基类序均先报本错）。
-        //    正常脚本类（22044/1073763848）恒带 BASETYPE 位，不受影响
+        // ① BASETYPE 位未置的基类（内建：bool/range/slice/memoryview/re.Pattern/Match/ mappingproxy/dict 视图/generator/NoneType；脚本类：ellipsis——prelude 特例 4354）→ CPython 同文案；先于布局冲突。正常脚本类（22044/1073763848）恒带 BASETYPE 位，不受影响
         if (b != vm.prim_types[PK_TYPE] && b != vm.object_type && !(b->tp_flags & TFC_BASETYPE)) {
-          // 全名（带所属模块）：CPython tp_name 含点（re.Pattern）；引擎 OWNED 表的 __module__
-          // 同源合成。无模块或缺名回退裸名
+          // 全名（带所属模块）：CPython tp_name 含点（re.Pattern）
           Str* mod = nullptr;
           Value mv2;
           if (b->dict && dict_get_str(vm, b->dict, pyl_str_c(vm, "__module__"), &mv2) &&
@@ -1888,17 +1739,14 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
           pyl_error(vm, EXC_TYPE, "type '%s' is not an acceptable base type",
                     b->name ? b->name->data : "?");
         }
-        // ② 布局冲突：类基类带来的内建布局出现两种 → "multiple bases have instance lay-out
-        // conflict"（(dict,str) 双 acceptable 基类即报本错——CPython 同）
+        // ② 布局冲突：类基类带来的内建布局出现两种 → "multiple bases have instance lay-out conflict"（(dict,str) 双 acceptable 基类即报本错——CPython 同）
         uint8_t lay = (b == vm.prim_types[PK_TYPE] || b == vm.object_type) ? 0xFF : type_layout_base(vm, b);
         if (lay != 0xFF) {
           if (layout != 0xFF && layout != lay)
             pyl_error(vm, EXC_TYPE, "multiple bases have instance lay-out conflict");
           layout = lay;
         }
-        // ③ BASETYPE 已置、布局无冲突，但本引擎载荷层尚不支持的继承（int/str/bytes/float/
-        // bytearray/frozenset/super/property/Decimal/csv.Dialect 等——CPython 允许、引擎暂缓）
-        // → 引擎限制文案（记档偏差）
+        // ③ BASETYPE 已置、布局无冲突
         if (b->prim_kind != 0xFF && b != vm.prim_types[PK_TYPE] && type_payload_base(vm, b) == 0xFF)
           pyl_error(vm, EXC_TYPE, "cannot inherit from builtin type '%s'",
                     b->name ? b->name->data : "?");
@@ -1921,8 +1769,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
                               "(non-strict) subclass of the metaclasses of all its bases");
     if (nonclass != VAL_UNDEF)
       pyl_error(vm, EXC_TYPE, "bases must be types; got '%s'", pyl_type_name(vm, nonclass));
-    // 显式 metaclass=：从类关键字参数里读出，作为候选参与判定。它是类对象才进候选表；
-    // 不是类（可调用对象=类工厂）留给元类调用阶段
+    // 显式 metaclass=：从类关键字参数里读出，作为候选参与判定。它是类对象才进候选表；不是类（可调用对象=类工厂）留给元类调用阶段
     Dict* kwds0 = kw;
     if (!kwds0 && nargs >= 5 && v_is_ptr(ARG(4)) && v_ptr(ARG(4))->tt == T_DICT) kwds0 = (Dict*)v_ptr(ARG(4));
     Value mk = VAL_UNDEF;
@@ -1931,16 +1778,13 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       if (v_is_ptr(mk) && v_ptr(mk)->tt == T_TYPE) cands[ncands++] = mk;
       else meta_factory = mk;
     }
-    // hook_kwds：转交给钩子的类关键字参数 = 原字典去掉 metaclass=（CPython：元类的 __new__/__init__
-    // 与 __init_subclass__ 都收不到 metaclass 本身）。原字典是用户可见的实参对象，不就地改——建副本。
-    // 副本经 scope 挂根（跨钩子调用存活）；没有 metaclass= 时直接用原字典
+    // hook_kwds：转交给钩子的类关键字参数 = 原字典去掉 metaclass=（CPython：元类的 __new__/__init__与 __init_subclass__ 都收不到 metaclass 本身）。原字典是用户可见的实参对象，不就地改——建副本。副本经 scope 挂根（跨钩子调用存活）；没有 metaclass= 时直接用原字典
     hook_kwds = kwds0;
     if (has_meta_kw) {
       Dict* copy = pyl_new_dict(vm);
       scope.keep(v_ptrv(copy));
       for (uint32_t i = 0; i < kwds0->esize; i++) {  // nokeep: 类关键字参数有界；元素直写已挂根的 copy
-        // 经 __create_class__ 第 5 参传入的字典可带自定义键：dict_set 跑键的 __hash__/__eq__
-        // 期间用户代码可清空/改写源字典——复查 entries 再逐项钉住（m_dict_copy 同款）
+        // 经 __create_class__ 第 5 参传入的字典可带自定义键
         if (!kwds0->entries) break;
         if (kwds0->entries[i].k == VAL_UNDEF) continue;
         Value k = kwds0->entries[i].k, vv = kwds0->entries[i].v;
@@ -1952,7 +1796,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       hook_kwds = copy;
     }
     if (hook_kwds && !hook_kwds->elive) hook_kwds = nullptr;  // 空字典视同无关键字参数
-    // 被直接调用的元类也是候选（M('C', (), {})）：与 metaclass= 同台判定
+    // 被直接调用的元类也是候选（M('C',, {})）：与 metaclass= 同台判定
     if (v_is_ptr(called_as) && v_ptr(called_as)->tt == T_TYPE) cands[ncands++] = called_as;
     // 选元类：是其它所有候选的非严格子类
     for (uint32_t i = 0; i < ncands && !meta; i++) {
@@ -1972,8 +1816,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       if (meta_factory == VAL_UNDEF && ncands > 0)
         pyl_error(vm, EXC_TYPE, "metaclass conflict: the metaclass of a derived class must be a "
                                 "(non-strict) subclass of the metaclasses of all its bases");
-      // metaclass= 是可调用对象而非类（类工厂）：建类 = 调用 factory(name, bases, ns, **kwds)，
-      // 返回什么类语句的结果就是什么；不推导元类、不调 __init_subclass__（CPython 同）
+      // metaclass= 是可调用对象而非类（类工厂）：建类 = 调用 factory(name, bases, ns, **kwds)，返回什么类语句的结果就是什么
       if (dispatch && meta_factory != VAL_UNDEF) {
         Value fargs[3] = {v_ptrv(name), v_ptrv(bases), v_ptrv(dict)};
         return pyl_call_kw(vm, meta_factory, fargs, 3, hook_kwds);
@@ -1981,13 +1824,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       meta = vm.prim_types[PK_TYPE];  // 无候选
     }
   }
-  // 分派给元类（CPython type.__call__ 建类部分同型）：元类覆盖了 __new__ 或 __init__ 时，
-  //   cls = meta.__new__(meta, name, bases, ns, **kwds)；再 meta.__init__(cls, name, bases, ns, **kwds)。
-  // "覆盖" = 沿 meta 的 MRO 找到的定义者不是 type。没覆盖（绝大多数类：元类就是 type）只多一次指针
-  // 比较，走下方默认造类代码。dispatch=false（type.__new__ 的默认实现）是分派的终点，不再分派。
-  // 类关键字参数整体交给两个钩子；其中转交 __init_subclass__ 的那一份由 super().__new__ 进入的
-  // 默认造类代码处理（类语句形态去掉 metaclass=）。__init_subclass__ 的调用在默认造类代码里，
-  // 所以覆盖了 __new__ 的元类若不调 super().__new__，基类的 __init_subclass__ 不会被调用（CPython 同）
+  // 分派给元类（CPython type.__call__ 建类部分同型）
   if (dispatch && meta && meta != vm.prim_types[PK_TYPE]) {
     Type* tp = vm.prim_types[PK_TYPE];
     Value newf = VAL_UNDEF, initf = VAL_UNDEF;
@@ -2015,19 +1852,14 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       }
       return cls;
     }
-    // 只覆盖 __init__：🔴不得重入 pyl_create_class_call——类语句第 5 参仍带 metaclass= 会
-    // 再次推导出同一元类无限 C 递归（class C(metaclass=M) 爆栈）；直接调形态还会丢
-    // called_as 令 type(C) 退化为 type。落下方默认造类（meta 已正确推导），末尾补 __init__
+    // 只覆盖 __init__：🔴不得重入 pyl_create_class_call
     scope.keep(initf);
     pending_initf = initf;
   }
   uint32_t nmros = bases->len;
-  // object 根类注入（2026-11-23）：零基类视作继承 object——自定义类 MRO 尾恒 object
-  //（与 prim 类型 mro 尾接配套；显式 class A(object) 走同一通路）
+  // object 根类注入：零基类视作继承 object——自定义类 MRO 尾恒 object（与 prim 类型 mro 尾接配套；显式 class A(object) 走同一通路）
   bool inject_object = (bases->len == 0) && vm.object_type != nullptr;
   if (inject_object) nmros = 1;
-  // 三张基类表走登记的堆缓冲（2026-11-26，审核报告高危 28：原先按基类个数 alloca，十几万个
-  // 基类即打爆 C 栈）；c3_merge 抛错与下方 MRO 失败的出口都由落点释放
   ScratchMem scratch;
   if (nmros > (uint32_t)SCRATCH_MAX_N) pyl_error(vm, EXC_TYPE, "too many base classes");
   // 布局按对齐排序：mros（8）、base_arr（8）、mro_lens（4）
@@ -2053,8 +1885,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   scratch.release(vm);  // 三张表已消费完
   if (!merged && nmros > 0)
     pyl_error(vm, EXC_TYPE, "Cannot create a consistent method resolution order (MRO) for class '%s'", name->data);
-  // 内建载荷种类（typing 轮阶段 4）：MRO 里的可继承内建类型（dict / list / tuple / set）或已带载荷的
-  // 脚本基类——实例携带该种内建值。至多一种（基类校验处已按 CPython 同序判过布局冲突）
+  // 内建载荷种类：MRO 里的可继承内建类型（dict / list / tuple / set）或已带载荷的脚本基类——实例携带该种内建值。
   uint8_t pk = 0xFF;
   for (uint32_t i = 0; i < merged_n && pk == 0xFF; i++) pk = type_payload_base(vm, merged[i]);
   // 直接基类数组（__bases__）内联在 mro 容量之后；零基类的脚本类记注入的 object（CPython 同）
@@ -2067,10 +1898,10 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   t->qualname = nullptr;             // 下方确定后再写
   t->bases = nullptr;                // 先空后填（计数最后写——半建窗内 trav 判空化）
   t->nbases = 0;
-  t->subclasses_wrefs = nullptr;     // M-4：末尾钩子全部成功后登记（见函数尾）
-  t->tp_flags = 22044;   // CPython 脚本类 __flags__：INLINE_VALUES|MANAGED_WEAKREF|MANAGED_DICT|HEAPTYPE|BASETYPE|READY|HAVE_GC
+  t->subclasses_wrefs = nullptr;
+  t->tp_flags = 22044;
   t->mro_stamp = 0;
-  t->mro_epoch = 0;  // B2：gc_alloc 不清零（批次5B-B2）
+  t->mro_epoch = 0;
   t->vm_flags = 0;
   t->payload_kind = pk;  // 0xFF = 无内建载荷
   t->mro = (Type**)((char*)t + sizeof(Type));
@@ -2086,10 +1917,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   for (uint32_t i = 0; i < bases->len; i++) t->bases[i] = (Type*)v_ptr(bases->items[i]);
   if (bases->len == 0 && inject_object) t->bases[0] = vm.object_type;
   t->nbases = nb;
-  // 类型标志轮：异常族的用户子类带 BASE_EXC_SUBCLASS 位（CPython exception heap type 实测
-  // 1073763848 = BASE_EXC_SUBCLASS|MANAGED_WEAKREF|HEAPTYPE|BASETYPE|READY|HAVE_GC）。判据 =
-  // MRO 上任一基类已带该位。prelude 期的异常类父链尚无此位（prelude 统一改赋在 rt_run_prelude
-  // 尾兜底）；用户类建时父类（prelude 异常类）已带位 → 命中本分支
+  // 类型标志轮：异常族的用户子类带 BASE_EXC_SUBCLASS 位。
   for (uint32_t i = 0; i < t->nmro; i++) {
     if (t->mro[i]->tp_flags & (1UL << 30)) {  // Py_TPFLAGS_BASE_EXC_SUBCLASS
       t->tp_flags = 1073763848;
@@ -2097,7 +1925,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
     }
   }
   scope.keep(v_ptrv(t));  // 新类挂根——下方可能跑用户脚本（__init_subclass__、元类钩子）
-  {  // 类体带 __annotate__（PEP 649）：所属对象 = 这个类，写到它的 __ann_owner__（随 ForwardRef 走）
+  {  // 类体带 __annotate__（PEP 649）：所属对象 = 这个类
     Value af;
     if (dict_get_str(vm, dict, pyl_str_c(vm, "__annotate__"), &af) && v_is_ptr(af) &&
         v_ptr(af)->tt == T_FUNCTION)
@@ -2105,8 +1933,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   }
   if (orig_bases)  // 替换过基类：原始基类表落类字典（CPython 同；未替换则不设该属性）
     dict_set_str(vm, dict, pyl_str_c(vm, "__orig_bases__"), v_ptrv(orig_bases));
-  // __class_getitem__ / __init_subclass__：类体里按普通函数定义的，CPython 在建类时自动包成
-  // classmethod（隐式类方法——经类访问得到绑定到类的方法；二者调用约定都以 cls 为首参）
+  // __class_getitem__ / __init_subclass__
   for (const char* dn : {"__class_getitem__", "__init_subclass__"}) {
     Str* kd = pyl_str_c(vm, dn);
     Value fv;
@@ -2118,9 +1945,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       dict_set_str(vm, dict, kd, v_ptrv(w));  // 新包装对象到手即写入已挂根的字典，其间无 GC 点
     }
   }
-  // __new__：类体里按普通函数定义的，CPython 在建类时自动包成 staticmethod（隐式静态方法：以 cls
-  // 为首参、访问时不绑定）。MRO 里有 object 之外的 __new__ 定义 → 置 TF_HAS_NEW，实例化路径只做
-  // 一次位测（object 类字典里的默认实现不算——否则每个类的实例化都会多一次调用）
+  // __new__：类体里按普通函数定义的，CPython 在建类时自动包成 staticmethod（隐式静态方法：以 cls为首参、访问时不绑定）。
   {
     Str* kn = pyl_str_c(vm, "__new__");
     Value fv;
@@ -2140,9 +1965,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       }
     }
   }
-  // 限定名槽位（__qualname__）：class 语句经第 4 参传入（编译期算出的 Outer.<locals>.C）；
-  // 动态建类（type(name, bases, ns) 等）取命名空间里的 __qualname__，都没有则等于类名
-  // （CPython type.__new__ 同型）
+  // 限定名槽位（__qualname__）：class 语句经第 4 参传入（编译期算出的 Outer.<locals>.C）
   {
     Value q = nargs >= 4 ? ARG(3) : VAL_UNDEF;
     if (!(v_is_ptr(q) && v_ptr(q)->tt == T_STR)) {
@@ -2155,8 +1978,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       }
     }
     t->qualname = (v_is_ptr(q) && v_ptr(q)->tt == T_STR) ? (Str*)v_ptr(q) : name;
-    // 类字典缺 __module__ 时补调用方模块名（class 语句的类体首部已带 __module__ = __name__；
-    // 这里兜住动态建类）。调用方环境取不到就不写
+    // 类字典缺 __module__ 时补调用方模块名（class 语句的类体首部已带 __module__ = __name__；这里兜住动态建类）。
     Value have;
     Str* kmod = pyl_str_c(vm, "__module__");
     if (!dict_get_str(vm, dict, kmod, &have)) {
@@ -2165,13 +1987,9 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       if (cenv && dict_get_str(vm, cenv, pyl_str_c(vm, "__name__"), &mn)) dict_set_str(vm, dict, kmod, mn);
     }
   }
-  // ② __init_subclass__：沿新类的 MRO（跳过自身）取第一个自带者——隐式类方法，以 (cls, **kwds)
-  //    调用；返回值忽略（CPython 3.13+ 起不再要求 None）。没有自定义钩子却带了类关键字参数 →
-  //    TypeError（CPython type.__new__ 同型："Z.__init_subclass__() takes no keyword arguments"）
+  // ② __init_subclass__：沿新类的 MRO（跳过自身）取第一个自带者——隐式类方法，以 (cls, **kwds)调用
   {
-    // 类语句经第 5 参传 kwds 字典；三参 type(name, bases, dict, **kwds) 经关键字实参字典 kw 传入。
-    // CPython 的差别：类语句里的 metaclass= 只用于推导、不转交 __init_subclass__；type(..., metaclass=X)
-    // 动态形式下它会原样留在 kwds 里一并转交（实测行为，照此）
+    // 类语句经第 5 参传 kwds 字典
     Dict* kwds = kw;
     bool from_stmt = false;
     if (!kwds && nargs >= 5 && v_is_ptr(ARG(4)) && v_ptr(ARG(4))->tt == T_DICT) {
@@ -2185,7 +2003,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
         Dict* copy = pyl_new_dict(vm);
         scope.keep(v_ptrv(copy));
         for (uint32_t i = 0; i < kwds->esize; i++) {  // nokeep: 类关键字参数有界；元素直写已挂根的 copy，不产生临时根
-          // 同 hook_kwds 拷贝（H-9）：自定义键的 __hash__/__eq__ 可清空/改写源字典——复查 + 钉住
+          // 同 hook_kwds 拷贝：自定义键的 __hash__/__eq__ 可清空/改写源字典——复查 + 钉住
           if (!kwds->entries) break;
           if (kwds->entries[i].k == VAL_UNDEF) continue;
           Value k = kwds->entries[i].k, vv = kwds->entries[i].v;
@@ -2215,19 +2033,13 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       pyl_call_kw(vm, fn, &cv, 1, kwds);
     }
   }
-  // 元类 __call__ 分派标志已退役（H-4，2026-11-28）：TF_META_CALL 建类末尾才置位——
-  // __init_subclass__ 内的 cls() 看不到（跳过元类 __call__）；建类后 M.__call__ = fn 动态
-  // 增删也失步。precall T_TYPE 分支现改为现场沿元类 MRO 直查（带自定义元类的类极少）
-  // 元类只覆盖 __init__：默认造类完成后补调 meta.__init__(cls, name, bases, ns, **kwds)
-  //（CPython type.__call__ 同型：type.__new__ 建类+__init_subclass__ 之后才走 __init__）
   if (pending_initf != VAL_UNDEF) {
     Value iargs[4] = {v_ptrv(t), v_ptrv(name), v_ptrv(bases), v_ptrv(dict)};
     pyl_call_kw(vm, pending_initf, iargs, 4, hook_kwds);
   }
-  // 子类登记（M-4）：钩子全部成功后写入各直接基类的弱引用表——半成品废类（__init_subclass__/
-  // 元类 __init__ 抛错）不进表；弱引用不保活，死类经 GC 清空后 __subclasses__() 自动不可见
+  // 子类登记：钩子全部成功后写入各直接基类的弱引用表——半成品废类（__init_subclass__/元类 __init__ 抛错）不进表
   for (uint32_t i = 0; i < t->nbases; i++) register_subclass(vm, t->bases[i], t);
-  vm.type_dict_epoch++;  // B2：建类尾部的后置写入（__module__/__qualname__/__orig_bases__ 等）收口
+  vm.type_dict_epoch++;
   // 回收交给 CALL handler 的 gc_check（t 自 scope.keep 起已挂根，上面的脚本调用期间不会被回收）
   return v_ptrv(t);
 }
@@ -2238,18 +2050,15 @@ static Value n_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_LIST))
     pyl_error(vm, EXC_TYPE, "__extend expects list");
   List* l = (List*)v_ptr(ARG(0));
-  // 源是 list/tuple（精确类型，无用户代码）：一次预留 + memcpy（list_extend_bulk 带写屏障；
-  // 2026-11-28 批次5A-A10②）。其余可迭代对象走下方逐元素路径
   if (v_is_ptr(ARG(1)) && (v_ptr(ARG(1))->tt == T_LIST || v_ptr(ARG(1))->tt == T_TUPLE)) {
     list_extend_bulk(vm, l, ARG(1));
     return VAL_NONE;
   }
-  // it/out 仅 C 局部持有，跨 pyl_iternext 重入（__next__ 内的 gc_check）——IterGuard
-  // 双根（next 刷新元素槽）。n_sum/n_any/n_all 同型
+  // it/out 仅 C 局部持有，跨 pyl_iternext 重入（__next__ 内的 gc_check）——IterGuard双根（next 刷新元素槽）。
   IterGuard ig(vm, ARG(1));
   Value out;
   while (true) {
-    KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前
+    KeepRelease kr(vm);
     if (!ig.next(&out)) break;
     list_push(vm, l, out);
   }
@@ -2268,8 +2077,7 @@ static Value n_merge(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Dict* dst = (Dict*)v_ptr(ARG(0)), * src = (Dict*)v_ptr(src_v);
   for (uint32_t i = 0; i < src->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
     if (src->entries[i].k == VAL_UNDEF) continue;
-    // 键、值先按位拷出并钉住：dict_set 跑键的 __hash__ / __eq__ 期间，源字典里的这个条目可能被
-    // 用户代码删掉（同 m_dict_update）
+    // 键、值先按位拷出并钉住：dict_set 跑键的 __hash__ / __eq__ 期间，源字典里的这个条目可能被用户代码删掉（同 m_dict_update）
     Value k = src->entries[i].k, v = src->entries[i].v;
     PinGuard pk(vm, k);
     PinGuard pv(vm, v);
@@ -2283,7 +2091,7 @@ static Value n_unpack(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!v_as_int64(vm, ARG(1), &n) || n < 0 || n > 255)
     pyl_error(vm, EXC_TYPE, "invalid unpack count");
   Rooted<List*> l(vm, pyl_new_list(vm));  // 构造窗：迭代源可为生成器/实例
-  IterGuard ig(vm, ARG(0));  // it 挂根（2026-11-24 csv 轮审计：n_sorted/reversed 同修收编）
+  IterGuard ig(vm, ARG(0));
   Value out;
   while (true) {
     KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
@@ -2306,14 +2114,14 @@ static Value n_unpack_ex(VM& vm, uint32_t args_base, int nargs, Dict*) {
       before < 0 || after < 0 || before > 255 || after > 255 || before + after > 255)
     pyl_error(vm, EXC_TYPE, "invalid unpack counts");
   Rooted<List*> l(vm, pyl_new_list(vm));  // 构造窗：迭代源可为生成器/实例
-  IterGuard ig(vm, ARG(0));  // it 挂根（2026-11-24 csv 轮审计收编）
+  IterGuard ig(vm, ARG(0));
   Value out;
   while (true) {
     KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
     if (!ig.next(&out)) break;
     list_push(vm, l, out);
   }
-  // unpin 后移（2026-11-23）：head/tail 建 tuple 前l->items 仍被读——撤钉过早
+  // unpin 后移：head/tail 建 tuple 前l->items 仍被读——撤钉过早
   if ((int64_t)l->size < before + after)
     pyl_error(vm, EXC_VALUE, "not enough values to unpack (expected at least %lld, got %u)",
               (long long)(before + after), l->size);
@@ -2321,7 +2129,7 @@ static Value n_unpack_ex(VM& vm, uint32_t args_base, int nargs, Dict*) {
   for (int64_t i = before; i < (int64_t)l->size - after; i++)
     list_push(vm, mid, l->items[i]);
   Tuple* head = pyl_new_tuple(vm, l->items, (uint32_t)before);
-  Tuple* tail = pyl_new_tuple(vm, l->items + l->size - after, (uint32_t)after);  // ctor 窗会收走 head；
+  Tuple* tail = pyl_new_tuple(vm, l->items + l->size - after, (uint32_t)after);  // ctor 窗会收走 head
   Value parts[3] = {v_ptrv(head), v_ptrv(mid), v_ptrv(tail)};
   Value r = v_ptrv(pyl_new_tuple(vm, parts, 3));
   return r;
@@ -2333,8 +2141,8 @@ static Value n_import_star(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "__import_star__ expects module name");
   RootScope scope(vm);
-  // 相对名新建产物无根（2026-11-23，n_import 同型）——跨 pyl_import_module 的脚本执行保活
-  Str* rname = (Str*)v_ptr(scope.keep(v_ptrv(pyl_resolve_import(vm, (Str*)v_ptr(ARG(0))))));  // v0.7 相对名
+  // 相对名新建产物无根——跨 pyl_import_module 的脚本执行保活
+  Str* rname = (Str*)v_ptr(scope.keep(v_ptrv(pyl_resolve_import(vm, (Str*)v_ptr(ARG(0))))));
   Module* m = pyl_import_module(vm, rname);
   CallInfo* ci = vm.co->ci;
   if (!ci || !ci->func || !v_is_ptr(*ci->func) || v_ptr(*ci->func)->tt != T_FUNCTION)
@@ -2349,8 +2157,7 @@ static Value n_import_star(VM& vm, uint32_t args_base, int nargs, Dict*) {
   for (uint32_t i = 0; i < src->esize; i++) {  // nokeep: 每轮只调 dict_set（键恒为 str，不跑用户代码），本轮不产出对象
     Value kv = src->entries[i].k, vv = src->entries[i].v;  // 先按位拷出，再判型
     if (kv == VAL_UNDEF) continue;
-    // 键必须是字符串（2026-11-25，审核报告"致命 26"）：模块字典可被 vars(m)[1] = 2 改出非 str 键，
-    // 此前直接强转 Str* 再读 k->len——把 int 1 的位型当指针解引用，段错误。CPython 这里抛 TypeError
+    // 键必须是字符串：模块字典可被 vars(m)[1] = 2 改出非 str 键，此前直接强转 Str* 再读 k->len——把 int 1 的位型当指针解引用，段错误。
     if (!(v_is_ptr(kv) && v_ptr(kv)->tt == T_STR))
       pyl_error(vm, EXC_TYPE, "Key in %s.__dict__ must be str, not %s",
                 m->name ? m->name->data : "module", pyl_type_name(vm, kv));
@@ -2361,8 +2168,7 @@ static Value n_import_star(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 
-// functools.reduce：f, iterable[, initializer]（stdlib.cpp rt_register_stdlib 挂原生模块 _functools，
-// functools.pyl 前端转出——2026-11-26 起；原为 prelude.cpp 启动期注入 functools 模块，故非 static）
+// functools.reduce：f, iterable[, initializer]
 Value n_reduce(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 2);
   Value f = ARG(0);
@@ -2374,7 +2180,7 @@ Value n_reduce(VM& vm, uint32_t args_base, int nargs, Dict*) {
   scope.keep(it);
   RootScope::Slot pin_acc = scope.slot(VAL_NONE);  // 累加器槽：换值不换槽
   while (true) {
-    KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前，轮末放掉 v / 调用产物
+    KeepRelease kr(vm);
     if (!pyl_iternext(vm, it, &v)) break;
     if (!has_acc) { acc = v; has_acc = true; scope.set(pin_acc, acc); continue; }
     Value args2[2] = {acc, v};
@@ -2391,8 +2197,7 @@ static Value n_delitem(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 
-// __delglobal__(name)：删除当前模块 env 中的绑定（codegen NK_Del 全局路径）
-// 调用帧 ci->func 即调用方 Function（native 不压帧），其 upvals[0] 为模块 env
+// __delglobal__(name)
 static Value n_delglobal(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
@@ -2408,13 +2213,11 @@ static Value n_delglobal(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 
-// ---------------- 迭代类内置 ----------------
+// ---------------- 迭代类内置 ----
 static Value n_sorted(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   NARGC(nargs, 1);
   Rooted<List*> l(vm, pyl_new_list(vm));  // 迭代源可为生成器：跨 resume 挂根
-  // 迭代器+当前元素双根：迭代器（容器源会现造 T_ITER / 脚本 __iter__ 亦现造）与当前
-  // 元素在 next 之后可能仅存 C 局部，而下一轮 pyl_iternext 会重入（__next__ 内的
-  // gc_check）。reversed 同型
+  // 迭代器+当前元素双根：迭代器（容器源会现造 T_ITER / 脚本 __iter__ 亦现造）与当前元素在 next 之后可能仅存 C 局部
   IterGuard ig(vm, ARG(0));
   Value out;
   while (true) {
@@ -2427,11 +2230,7 @@ static Value n_sorted(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   pyl_call_kw(vm, sortm, nullptr, 0, kw);
   return v_ptrv(l);
 }
-// _count_elements(mapping, iterable)（批次5E-#2）：脚本层逐元素 `d[x] = d.get(x,0)+1`
-// 是 1 次方法解析 + 2 次哈希查找；本内核每元素 1 次哈希。CPython 的 _collectionsmodule.c
-// _count_elements 同型分层（collections.Counter.update 的 C 快路径）。
-// 只收 T_DICT（Counter._d 恒为普通 dict）——非 dict 直接报错而非退通用路径：本引擎没有
-// dict 子类覆写 __setitem__ 的形态，收紧边界比含混回落安全
+// _count_elements(mapping, iterable)：脚本层逐元素 `d[x] = d.get(x,0)+1`是 1 次方法解析 + 2 次哈希查找
 Value n_count_elements(VM& vm, uint32_t args_base, int nargs, Dict*) {  // 非 static：stdlib.cpp 挂 _collections
   NARGC(nargs, 2);
   Value mv = ARG(0);
@@ -2456,10 +2255,7 @@ Value n_count_elements(VM& vm, uint32_t args_base, int nargs, Dict*) {  // 非 s
   }
   return mv;
 }
-// reversed（批次5E-#7 惰性化）：定宽内建序列（list/tuple/bytes/bytearray）返回**惰性**
-// 反向迭代器（下标从 len-1 递减，每次 O(1)），不再整体物化+反转——无限/巨源与 CPython 同型
-// 可用（原实现对巨大源直接 OOM、对无限源永不返回）。其余类型（str 需码点寻址、range 长度可
-// 超 int64、dict/set/生成器/自定义）保持原急切物化路径，行为零变化（只优化、不收窄可接受域）
+// reversed：定宽内建序列（list/tuple/bytes/bytearray）返回**惰性**反向迭代器（下标从 len-1 递减，每次 O(1)）
 static Value n_reversed(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
   Value src = ARG(0);
@@ -2476,8 +2272,7 @@ static Value n_reversed(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   if (len >= 0) {
     RootScope s(vm);  // keepin: nat_make 内的 gc_alloc 可触发 GC（分配补救/周期性），
-                      // 分类器视 gc_alloc 为不重入故判"无 GC 点"，但 src 是栈上实参
-                      // 之外唯一的活引用——保住才能跨分配
+                      // 分类器视 gc_alloc 为不重入故判"无 GC 点"，但 src 是栈上实参之外唯一的活引用——保住才能跨分配
     s.keep(src);  // 序列跨 gc_alloc 挂根
     return nat_make(vm, 6, 0, VAL_NONE, VAL_NONE, 1, &src, len - 1);
   }
@@ -2498,9 +2293,7 @@ static Value n_reversed(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return v_ptrv(l);
 }
-// enumerate（批次5E-#7 惰性化）：返回**惰性**迭代器，产出与 CPython 同型（(index, value) 元组）。
-// 🔴顺带对齐：start 非整数 → TypeError（原为静默 start=0；CPython "%s object cannot be
-// interpreted as an integer"）
+// enumerate：返回**惰性**迭代器，产出与 CPython 同型（(index, value) 元组）。
 static Value n_enumerate(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
   int64_t start = 0;
@@ -2512,9 +2305,7 @@ static Value n_enumerate(VM& vm, uint32_t args_base, int nargs, Dict*) {
   s.keep(it);  // getiter 可跑用户 __iter__——建 NatIter 前先挂根
   return nat_make(vm, 5, 0, VAL_NONE, VAL_NONE, 1, &it, start);
 }
-// min/max 共体（2026-11-26）：补 key=（按键比较、返回原值）与 default=（仅单可迭代形参——
-// 空序列返回之；多参形参给了报 TypeError）。原先两参被静默丢弃（min(xs, key=f) 退化成原值比较）。
-// 跨轮值一律 slot + set（KeepRelease 规则②）；本轮产出（v / kv）由保活表保到轮末
+// min/max 共体：补 key=（按键比较、返回原值）与 default=（仅单可迭代形参——空序列返回之；多参形参给了报 TypeError）。
 static Value minmax_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, bool is_max) {
   const char* fname = is_max ? "max" : "min";
   if (nargs == 0) pyl_error(vm, EXC_TYPE, "%s expected at least 1 argument", fname);
@@ -2549,8 +2340,7 @@ static Value minmax_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, bool i
       scope.set(pin_v, v);
       kv = has_key ? pyl_call(vm, keyf, &v, 1) : v;
       scope.set(pin_kv, kv);
-      // 严格比较（2026-11-26，中低危清单）：pyl_cmp 对 NaN 返回 2（无序）——原先按 < 0 / > 0 判，
-      // 2 被当成更大：max(1.0, nan) 得 nan。无序不参与比较（CPython 同）
+      // 严格比较：pyl_cmp 对 NaN 返回 2（无序）
       int c = pyl_cmp(vm, kv, scope.get(pin_kbest));
       if (is_max ? c == 1 : c == -1) {
         scope.set(pin_best, v);
@@ -2591,13 +2381,6 @@ static Value n_sum(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Value it = pyl_getiter(vm, ARG(0)), v;
   scope.keep(it);
   RootScope::Slot pin_acc = scope.slot(acc);  // 累加器槽：换值不换槽
-  // 快路径（2026-11-28 批次5A-A5，CPython builtin_sum 同型）：由初值定累加域，免去每元素一次
-  // pyl_arith 分派。初值 int48 → __int128 整数累加（元素 int48/bool），累加值留在 int48 域内
-  // 零装箱；初值 double → double 累加 + Neumaier 改进 Kahan–Babuška 补偿（元素 double/int48/
-  // bool）——朴素逐项相加的 sum([0.1]*10) 得 0.9999999999999999，CPython 得 1.0，现与 CPython
-  // 逐位一致。假设被打破（整数越出 int48 域 / 异类元素）即把累加值写回 acc、带着当前元素
-  // 切到通用模式（pyl_arith 负责 Int64/BigInt 晋升与混合运算）。每轮的保活表释放点与原实现
-  // 同型：水位在取值之前、覆盖到当前元素并入为止
   int mode = v_is_int(acc) ? 1 : (v_is_double(acc) ? 2 : 0);
   __int128 is = mode == 1 ? v_int(acc) : 0;
   double hi = mode == 2 ? v_dbl(acc) : 0.0, lo = 0.0;  // CompensatedSum：hi 累加值、lo 丢失低位补偿
@@ -2638,8 +2421,7 @@ static Value n_sum(VM& vm, uint32_t args_base, int nargs, Dict*) {
     }
     acc = pyl_arith(vm, OP_ADD, acc, v);
     scope.set(pin_acc, acc);
-    // CPython builtin_sum 的两个快路径是顺序的两段：整数段因浮点元素退出时，0 + x 已是
-    // float，随即进入浮点补偿段（sum([0.1]*10) 得 1.0 靠的正是这一衔接）。浮点段退出后不再回
+    // CPython builtin_sum 的两个快路径是顺序的两段
     if (from_int && v_is_double(acc)) {
       mode = 2;
       hi = v_dbl(acc);
@@ -2676,7 +2458,7 @@ static Value n_all(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 static Value n_zip(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   bool strict = false;
-  if (kw && kw->esize) {  // strict 仅关键字（CPython 位置传 True 由可迭代检查报 "'bool' object is not iterable"）
+  if (kw && kw->esize) {
     for (uint32_t i = 0; i < kw->esize; i++) {  // nokeep: 键/值只读名与真值，不入新容器
       if (kw->entries[i].k == VAL_UNDEF) continue;
       Value k = kw->entries[i].k, kv = kw->entries[i].v;
@@ -2702,12 +2484,7 @@ static Value n_zip(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return r;
 }
 
-// super([cls, obj])：两参精确；零参取当前帧首参（self 或 cls），起点类 = "持有当前执行函数"的类，
-// 查找范围与起点的关系见 super_getattr（沿 type(obj) 的 MRO、从起点类之后）。
-// 首参是类的两种情形，持有者所在的范围不同：
-//   · __new__(mcls) / classmethod(cls)：方法定义在首参类自己（或其基类）里 → 先在首参类的 MRO 上找
-//   · 元类方法（如 __call__(cls)，cls 是被实例化的类）：方法定义在首参的元类里 → 再到首参的
-//     元类的 MRO 上找（CPython 的起点由编译期编入的 __class__ 决定，这里按持有者反推）
+// super([cls, obj])：两参精确
 static Value n_super(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Type* cls = nullptr;
   Value obj = VAL_NONE;
@@ -2734,8 +2511,7 @@ static Value n_super(VM& vm, uint32_t args_base, int nargs, Dict*) {
     Value curfn = ci->func ? *ci->func : VAL_NONE;  // 当前执行 Function
     Str* mname = (ci->proto && ci->proto->name) ? ci->proto->name : nullptr;
     cls = t;  // 回退
-    // 在 scope 的 MRO 上找"字典里以 mname 存着 curfn"的类。普通方法：字典里就是当前函数本身；
-    // 建类时被自动包装的（__new__ 的 staticmethod、__init_subclass__ 的 classmethod）比较其内函数
+    // 在 scope 的 MRO 上找"字典里以 mname 存着 curfn"的类。
     auto holder = [&](Type* scope) -> Type* {
       if (!(mname && v_is_ptr(curfn) && v_ptr(curfn)->tt == T_FUNCTION)) return nullptr;
       for (uint32_t i = 0; i < scope->nmro; i++) {
@@ -2753,15 +2529,9 @@ static Value n_super(VM& vm, uint32_t args_base, int nargs, Dict*) {
     if (h) {
       cls = h;                 // 定义在首参类（或其基类）里：obj = 首参（__new__(cls) / classmethod）
     } else if (t2 && (h = holder(t2))) {
-      // 定义在首参的元类 M 里：obj = M 本身——沿 M 自己的 MRO（M, type, object）找到 type 的默认
-      // 实现（CPython: super() = <super: M, <M object>>）。
+      // 定义在首参的元类 M 里：obj = M 本身
       cls = h;
       obj = v_ptrv(t2);
-      // 绑定随槽而异（CPython 实测，2026-11-27）：
-      //   · 对"类实例"的操作——__call__ / __setattr__ / __getattribute__ 等：__self__ 是首参 cls
-      //     （被操作的类）→ bind = 首参
-      //   · __new__：__self__ 是 type（脚本显式传 mcls）→ 保持绑定到 obj = M。n_type_new 的绑定
-      //     形态只看实参个数，ARG(0) 是 M 还是 type 结果相同
       if (mname && !str_eq(mname, pyl_str_c(vm, "__new__"))) bind = self;
     }
   }
@@ -2772,12 +2542,10 @@ static Value n_super(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(sp);
 }
 
-// ---------------- 反射与动态执行内建（2026-11-23） ----------------
+// ---------------- 反射与动态执行内建 ----
 // dir / globals / vars / ascii / assert_ / compile / eval / exec。
-// 零新 Op、零 .plc 影响（builtins 为运行时 dict；GETGLOBAL miss 回落 builtins 现成）。
 
-// 当前脚本调用方的模块 env dict。native 执行期 vm.co->ci 即脚本调用方帧
-//（n_super 零参同型依据）；沿 prev 链回溯覆盖"native 调 native"嵌套
+// 当前脚本调用方的模块 env dict。
 static Dict* caller_env(VM& vm) {
   for (CallInfo* ci = vm.co->ci; ci; ci = ci->prev) {
     if (!ci->func || !v_is_ptr(*ci->func) || v_ptr(*ci->func)->tt != T_FUNCTION) continue;
@@ -2796,8 +2564,7 @@ static Value n_globals(VM& vm, uint32_t, int nargs, Dict*) {
   return v_ptrv(env);
 }
 
-// vars([obj])：无参≡globals()；Instance→attrs / Module→globals / Type→dict（活引用，
-// 改动直接反映——CPython __dict__ 同感）。__dict__ 属性语法位不提供（已知差异记档）
+// vars([obj])：无参≡globals
 static Value n_vars(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs == 0) {
     Dict* env = caller_env(vm);
@@ -2831,9 +2598,7 @@ static Value n_vars(VM& vm, uint32_t args_base, int nargs, Dict*) {
   pyl_error(vm, EXC_TYPE, "vars() argument must have __dict__");
 }
 
-// dir(obj)：聚合各命名面键为排序去重 List。与 CPython 差异：无参形式不支持
-//（无 locals 可枚举）；不调 __dir__ 钩子（仓内无此协议）；非 str 键跳过
-//（vars() 改造过的 dict 可能有）；内建类型列注册方法面子集
+// dir(obj)：聚合各命名面键为排序去重 List。
 static void dir_collect(std::vector<Value>& out, Dict* d) {
   if (!d) return;
   for (uint32_t i = 0; i < d->esize; i++) {
@@ -2891,15 +2656,13 @@ static Value n_dir(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(out);
 }
 
-// ascii(obj)：repr 后非 ASCII 码点转义（\xXX / \uXXXX / \UXXXXXXXX 小写十六进制，
-// CPython 同形）；repr 已转义 <0x20/0x7F（repr.cpp str_escape）。StrBuf 为纯 C 缓冲
-//（vm.alloc_fn 直配，不是 GC 点）——r 的消费在 finish 的首次 GC 分配前完成
+// ascii(obj)：repr 后非 ASCII 码点转义（\xXX / \uXXXX / \UXXXXXXXX 小写十六进制，CPython 同形）
 static Value n_ascii(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
   Str* r = pyl_repr(vm, ARG(0));
   StrBuf sb;
   sb.init();
-  pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
+  pyl_sb_register(vm, &sb);
   uint32_t i = 0;
   while (i < r->len) {
     uint32_t adv;
@@ -2920,10 +2683,7 @@ static Value n_ascii(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return _sb_r;
 }
 
-// assert_(v[, msg])——Lua assert 函数语义（Python 生态口径）。assert 是关键字、
-// 表达式位不可达（parser "unexpected keyword in expression"），函数名带下划线避让
-//（2026-11-23 用户裁定换名）。真值原样返回；假值：msg 为异常实例→原样上抛、
-// 其他→AssertionError(str(msg))、缺省→AssertionError（Lua 默认文案）
+// assert_(v[, msg])——Lua assert 函数语义（Python 生态口径）。
 static Value n_assert(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
   if (pyl_truthy(vm, ARG(0))) return ARG(0);
@@ -2941,9 +2701,7 @@ static Value n_assert(VM& vm, uint32_t args_base, int nargs, Dict*) {
   pyl_error(vm, EXC_ASSERT, "assertion failed!");
 }
 
-// 编译失败 → 脚本层 SyntaxError（_prelude 类；pyl_compile 已打 stderr 诊断，异常
-// 只携粗粒度消息）。prelude 未跑（类缺失）兜底 ValueError。构造经 pyl_call
-//（类可调用），上抛走 pyl_throw（OP_RAISE 同型；vm.err 先置再分配 __context__）
+// 编译失败 → 脚本层 SyntaxError（_prelude 类；pyl_compile 已打 stderr 诊断，异常只携粗粒度消息）。
 static void raise_syntax(VM& vm, const char* chunk) {
   Value cls;
   if (dict_get_str(vm, vm.builtins, pyl_str_c(vm, "SyntaxError"), &cls) &&
@@ -2957,10 +2715,7 @@ static void raise_syntax(VM& vm, const char* chunk) {
   pyl_error(vm, EXC_VALUE, "SyntaxError: compilation failed (%s)", chunk);
 }
 
-// eval/exec 公共段：源（str 按 mode 即时编译 / 编译产物函数校验）+ env 解析
-//（globals 须 dict，缺省=调用方模块 env；无 locals 参数——Proto 无局部名表，
-// 公开差异记档）。GC：gc_alloc 不触发回收（回收仅在显式 gc_check 点）——
-// proto/fn/env 间的 C 局部窗口安全；pyl_call 压参后 fn 及其引用链驻栈生根
+// eval/exec 公共段：源（str 按 mode 即时编译 / 编译产物函数校验）+ env 解析（globals 须 dict，缺省=调用方模块 env；无 locals 参数——Proto 无局部名表，公开差异记档）。GC：gc_alloc 不触发回收（回收仅在显式 gc_check 点）——proto/fn/env 间的 C 局部窗口安全；pyl_call 压参后 fn 及其引用链驻栈生根
 static Proto* eval_src_or_fn(VM& vm, Value srcv, bool eval_mode, const char* chunk) {
   if (v_is_ptr(srcv) && v_ptr(srcv)->tt == T_STR) {
     Str* src = (Str*)v_ptr(srcv);
@@ -2970,8 +2725,7 @@ static Proto* eval_src_or_fn(VM& vm, Value srcv, bool eval_mode, const char* chu
   }
   if (v_is_ptr(srcv) && v_ptr(srcv)->tt == T_FUNCTION) {
     Function* fn = (Function*)v_ptr(srcv);
-    // 仅收编译产物（模块顶层闭包 nupvals==1）：普通用户函数 proto 可有额外
-    // 捕获 upval，pyl_make_module_fn 造 1-upval 壳执行会 OOB 读
+    // 仅收编译产物（模块顶层闭包 nupvals==1）：普通用户函数 proto 可有额外捕获 upval，pyl_make_module_fn 造 1-upval 壳执行会 OOB 读
     if (fn->nupvals != 1 || !fn->p || fn->p->nupvals != 1)
       pyl_error(vm, EXC_TYPE, "argument must be a compiled chunk or str");
     return fn->p;
@@ -2989,9 +2743,7 @@ static Dict* eval_env(VM& vm, Value gv) {
   return (Dict*)v_ptr(gv);
 }
 
-// compile(source, filename, mode) → 零参模块函数（env=新空 dict；eval/exec 以
-// "同一 Proto 换 env 重建"复执行——code 对象 env 无关性）。三参必填（CPython 同型
-// 签名）。mode：'exec' / 'eval'（单表达式）/ 'single'（≡exec，REPL 交互语义不提供）
+// compile(source, filename, mode) → 零参模块函数（env=新空 dict；eval/exec 以"同一 Proto 换 env 重建"复执行——code 对象 env 无关性）。三参必填（CPython 同型签名）。mode：'exec' / 'eval'（单表达式）/ 'single'（≡exec，REPL 交互语义不提供）
 static Value n_compile(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 3);
   if (!(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_STR))
@@ -3041,18 +2793,17 @@ static Value n_exec(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 
-// ---------------- open() / 文件构造 ----------------
-// open(path, mode='r')：mode 支持 r/w/a + 可选 b/+（'x' 暂不支持）；
-// encoding 参数接受 utf-8/None（字符串按字节透明存取，UTF-8 天然兼容）
+// ---------------- open / 文件构造 ----
+// open(path, mode='r')：mode 支持 r/w/a + 可选 b/+（'x' 暂不支持）
 static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   NARGC(nargs, 1);
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "open() expects file path str");
   Str* path = (Str*)v_ptr(ARG(0));
   char mode_c[8] = "r";
-  Str* enc_name = nullptr;   // v0.11：非 UTF-8 文本 I/O 编码态（nullptr = 透明快路径）
+  Str* enc_name = nullptr;
   Str* errs_name = nullptr;
-  Str* mode_s = pyl_str_c(vm, "r");  // v0.12：.mode 属性（用户原始串）
+  Str* mode_s = pyl_str_c(vm, "r");
   if (nargs >= 2) {
     if (!(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_STR))
       pyl_error(vm, EXC_TYPE, "open() mode must be str");
@@ -3064,7 +2815,7 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
         case 'r': has_r = 1; break;
         case 'w': has_w = 1; break;
         case 'a': has_a = 1; break;
-        case 'x': has_x = 1; break;  // v0.12：独占创建（CRT "wx" 扩展；存在则失败）
+        case 'x': has_x = 1; break;
         case '+': has_plus = 1; break;
         case 'b': case 't': has_b |= (m->data[i] == 'b'); break;
         default: pyl_error(vm, EXC_VALUE, "invalid mode: '%c'", m->data[i]);
@@ -3079,8 +2830,8 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     if (has_x) *p++ = 'x';  // C11 fopen 扩展：独占创建（MSVC/glibc 均支持）
     *p = 0;
   }
-  bool nl_empty = false;  // 2026-11-24 csv 轮：newline='' 生效位（见下方 CRT 模式修正）
-  if (kw) {  // encoding/errors（v0.11 多编码：任意 pyl_codec 支持名；utf-8/None 保持透明快路径）
+  bool nl_empty = false;
+  if (kw) {
     Value enc;
     if (dict_get_str(vm, kw, pyl_str_c(vm, "encoding"), &enc)) {
       if (v_is_ptr(enc) && v_ptr(enc)->tt == T_STR) {
@@ -3100,9 +2851,6 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       if (v_is_ptr(enc) && v_ptr(enc)->tt == T_STR) errs_name = (Str*)v_ptr(enc);
       else if (!v_is_none(enc)) pyl_error(vm, EXC_TYPE, "open() errors must be str or None");
     }
-    // v0.12：兼容参数收下（行为差异见已知问题.md）——buffering（CRT 缓冲，忽略）；
-    // newline（CRT 文本模式已归一 CRLF→LF，值校验后忽略）；closefd（路径形态恒 True，
-    // False 与 CPython 同报错）；opener 不支持（给了 TypeError）
     if (dict_get_str(vm, kw, pyl_str_c(vm, "buffering"), &enc)) {
       if (!v_is_none(enc) && !v_is_int(enc) && !v_is_ptr(enc))
         pyl_error(vm, EXC_TYPE, "buffering must be int or None");
@@ -3125,10 +2873,6 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     if (dict_get_str(vm, kw, pyl_str_c(vm, "opener"), &enc) && !v_is_none(enc))
       pyl_error(vm, EXC_TYPE, "opener is not supported");
   }
-  // 2026-11-24 csv 轮：newline='' 生效——无转译模式（CPython 同义：读写均不做行界
-  // 翻译）。底层按二进制打开（CRT 文本模式写侧 \n→\r\n，会致 csv.writer 默认 \r\n
-  // 终结符落盘成 \r\r\n）；binary/writable 先于追加求值——File.binary 保持 false
-  //（脚本面维持文本语义，read 产 str）
   bool binary = strchr(mode_c, 'b') != nullptr;
   bool writable = strchr(mode_c, 'w') != nullptr || strchr(mode_c, 'a') != nullptr ||
                   strchr(mode_c, '+') != nullptr;
@@ -3138,7 +2882,6 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   }
   FILE* fp = nullptr;  // R12：规范 §8 创建即 nullptr
 #ifdef _WIN32
-  // v0.13 台账④：宽通道（窄 fopen 按 ACP 误读 UTF-8 路径 → 中文文件名打不开）
   std::wstring wpath;
   if (wchar_t* wt = pyl_u8_to_wide(path->data, path->len)) {
     wpath.assign(wt, wcslen(wt));
@@ -3148,26 +2891,26 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   }
   wchar_t wmode[8] = L"";
   for (size_t i = 0; i < strlen(mode_c) && i < 7; i++) wmode[i] = (wchar_t)mode_c[i];
-  if (strchr(mode_c, 'x')) {  // v0.12 'x'：O_CREAT|O_EXCL 原子独占（msvcrt 对 "wbx"
-    // 位置敏感不可靠）→ _wopen + _wfdopen；存在 → IOError（CPython FileExistsError 族）
+  if (strchr(mode_c, 'x')) {
+    // 位置敏感不可靠
     bool xplus = strchr(mode_c, '+') != nullptr;
     bool xbin = strchr(mode_c, 'b') != nullptr;
     int ofl = _O_CREAT | _O_EXCL | (xplus ? _O_RDWR : _O_WRONLY) |
               (xbin ? _O_BINARY : _O_TEXT);
     int fd = _wopen(wpath.c_str(), ofl, _S_IREAD | _S_IWRITE);
     if (fd < 0)
-      pyl_os_error(vm, errno, path);  // OSError errno 接线（2026-11-28）：'x' 撞已存在 → FileExistsError 族
+      pyl_os_error(vm, errno, path);
     fp = _wfdopen(fd, xbin ? (xplus ? L"w+b" : L"wb") : (xplus ? L"w+" : L"w"));
     if (!fp) {
-      _close(fd);  // 句柄泄漏修复（2026-11-23）：fdopen 失败须先收 fd 再抛
+      _close(fd);
       pyl_os_error(vm, errno, path);
     }
   } else {
     fp = _wfopen(wpath.c_str(), wmode);
   }
 #else
-  if (strchr(mode_c, 'x')) {  // v0.12 'x'：O_CREAT|O_EXCL 原子独占（msvcrt 对 "wbx"
-    // 位置敏感不可靠）→ _open + fdopen；存在 → IOError（CPython FileExistsError 族）
+  if (strchr(mode_c, 'x')) {
+    // 位置敏感不可靠
     bool xplus = strchr(mode_c, '+') != nullptr;
     bool xbin = strchr(mode_c, 'b') != nullptr;
     int ofl = _O_CREAT | _O_EXCL | (xplus ? _O_RDWR : _O_WRONLY) |
@@ -3177,7 +2920,7 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       pyl_os_error(vm, errno, path);
     fp = fdopen(fd, xbin ? (xplus ? "w+b" : "wb") : (xplus ? "w+" : "w"));
     if (!fp) {
-      close(fd);  // 句柄泄漏修复（2026-11-23）：fdopen 失败须先收 fd 再抛
+      close(fd);
       pyl_os_error(vm, errno, path);
     }
   } else {
@@ -3189,23 +2932,18 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return v_ptrv(pyl_new_file(vm, fp, writable, binary, enc_name, errs_name, path, mode_s));
 }
 
-// ---------------- 注册 ----------------
+// ---------------- 注册 ----
 static Native* reg_native(VM& vm, const char* name, NativeFn fn) {
   return pyl_reg_native(vm, vm.builtins, name, fn);
 }
 
-// object.__init__ 空实现（2026-11-26）：super().__init__() 在 MRO 中无人定义 __init__ 时的落点
-//（CPython object.__init__）。以 __object_init__ 之名登记 builtins（即根），由 object.cpp
-// super_getattr 按需绑定——不入 object 字典：类调用路径按 type_find_attr 取 __init__，入字典
-// 会让每个无 __init__ 类的实例化多一次空调用
+// object.__init__ 空实现：super.__init__ 在 MRO 中无人定义 __init__ 时的落点（CPython object.__init__）。
 static Value n_object_init(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)vm; (void)args_base; (void)nargs;
   return VAL_NONE;
 }
 
-// object.__init_subclass__ 空实现（typing 轮阶段 4 顺带补）：super().__init_subclass__(**kw) 沿 MRO 走到
-// 头时的落点（CPython object.__init_subclass__：不带参数是空操作，带了关键字参数报错）。以
-// __object_init_subclass__ 之名登记 builtins，由 super_getattr 按需绑定——同上不入 object 字典
+// object.__init_subclass__ 空实现
 static Value n_object_init_subclass(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (kw && kw->elive > 0) {
     Value cls = nargs > 0 ? ARG(0) : VAL_NONE;
@@ -3217,8 +2955,7 @@ static Value n_object_init_subclass(VM& vm, uint32_t args_base, int nargs, Dict*
   return VAL_NONE;
 }
 
-// __generic_base__()：typing.Generic——带类型参数的类（class C[T]:，PEP 695）的隐式基类，代码生成在
-// 基类表末尾调它。typing 按需导入（只有泛型类才走到这里；CPython 的 __build_class__ 同样在这时导入）
+// __generic_base__：typing.Generic——带类型参数的类（class C[T]:，PEP 695）的隐式基类，代码生成在基类表末尾调它。
 static Value n_generic_base(VM& vm, uint32_t, int, Dict*) {
   Module* m = pyl_import_module(vm, pyl_str_c(vm, "typing"));
   Value g = VAL_UNDEF;
@@ -3227,8 +2964,7 @@ static Value n_generic_base(VM& vm, uint32_t, int, Dict*) {
   return g;
 }
 
-// 内建容器的 __class_getitem__（typing 轮阶段 7）：list[int] → types.GenericAlias(list, (int,))。
-// 实参 (cls, key)——pyl_getitem 的 T_TYPE 分支以 (C, key) 调用；dict[str, int] 的 key 是 (str, int) 元组
+// 内建容器的 __class_getitem__：list[int] → types.GenericAlias(list, (int,))。
 static Value n_class_getitem(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs < 2) pyl_error(vm, EXC_TYPE, "__class_getitem__() requires 2 arguments");
   Value cls = ARG(0), key = ARG(1);
@@ -3240,8 +2976,7 @@ static Value n_class_getitem(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return pyl_call(vm, GA, args, 2);
 }
 
-// 类的 __or__ / __ror__（typing 轮阶段 7）：int | str → types.UnionType（经 types._make_union 折叠）。
-// 反射形态的实参是 (b, a)，故 ror 里取 (ARG(1), ARG(0))
+// 类的 __or__ / __ror__：int | str → types.UnionType（经 types._make_union 折叠）。
 static Value n_type_or(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs < 2) pyl_error(vm, EXC_TYPE, "__or__() requires 2 arguments");
   Module* tm = pyl_import_module(vm, pyl_str_c(vm, "types"));
@@ -3261,10 +2996,6 @@ static Value n_type_ror(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return pyl_call(vm, mk, args, 2);
 }
 
-// type.__subclasses__()：直接子类列表（M-4 重写：原实现裸扫全堆 vm.gc.objects——强引用
-// 复活待回收死类（GCS_PROPAGATE 途中调用捞出 otherwhite）、__init_subclass__ 失败的半成品
-// 废类也被反查命中。现从父类的弱引用表取活 referent，顺带压实死条目；ABCMeta 的虚拟子类
-// 判定与 enum 依赖此面）
 static Value n_type_subclasses(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "__subclasses__() requires an argument");
   Value self = ARG(0);
@@ -3288,9 +3019,6 @@ static Value n_type_subclasses(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(out);
 }
 
-// object.__hash__（typing 轮阶段 7）：默认哈希槽位——int/str/float 经 object MRO 有 __hash__，
-// 使 _collections_abc.Hashable 的 _check_methods(int, '__hash__') 成立；list/dict/set 的
-// __hash__ = None（阶段 4）覆盖它。函数 / 内建函数的 __call__ 同理（Callable 判定）
 static Value n_hash_slot(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "__hash__() requires an argument");
   return pyl_int(vm, (int64_t)pyl_hash(vm, ARG(0)));
@@ -3307,20 +3035,18 @@ void rt_register_core(VM& vm) {
   reg_native(vm, "__generic_base__", n_generic_base);
   reg_native(vm, "print", n_print);
   reg_native(vm, "len", n_len);
-  // type 暴露为类对象（2026-11-23）：原 reg_native 覆盖致 print(type) 报内建函数、
-  // issubclass(type, object)/isinstance(x, type) 不可用——range 偏差详解 #4 同病理
-  // 同修法（构造语义移 prim_type_call PK_TYPE；type(x) 原样，另解锁 type(n,b,d) 建类）
+  // type 暴露为类对象：原 reg_native 覆盖致 print(type) 报内建函数、issubclass(type, object)/isinstance(x, type) 不可用——range 偏差详解 #4 同病理同修法（构造语义移 prim_type_call PK_TYPE；type(x) 原样，另解锁 type(n,b,d) 建类）
   dict_set_str(vm, vm.builtins, pyl_str_c(vm, "type"), v_ptrv(vm.prim_types[PK_TYPE]));
   reg_native(vm, "repr", n_repr);
   reg_native(vm, "isinstance", n_isinstance);
-  reg_native(vm, "__match_seq", mn_match_seq);    // match 序列模式（v0.4）
+  reg_native(vm, "__match_seq", mn_match_seq);
   reg_native(vm, "__match_map", mn_match_map);
-  reg_native(vm, "__match_rest", mn_match_rest);  // match 映射 **rest（v0.7）
+  reg_native(vm, "__match_rest", mn_match_rest);
   reg_native(vm, "__match_attr", mn_match_attr);
-  reg_native(vm, "__match_posattr", mn_match_posattr);  // match 位置类模式（v0.7）
-  reg_native(vm, "__await_iter", n_await_iter);  // await 目标归一（v0.8）
-  reg_native(vm, "__co_alive", n_co_alive);      // send 三态判定（v0.8）
-  reg_native(vm, "__net_socket", aio_socket);    // async socket 底座（v0.9，aio.cpp）
+  reg_native(vm, "__match_posattr", mn_match_posattr);
+  reg_native(vm, "__await_iter", n_await_iter);
+  reg_native(vm, "__co_alive", n_co_alive);
+  reg_native(vm, "__net_socket", aio_socket);
   reg_native(vm, "__net_listen", aio_listen);
   reg_native(vm, "__net_port", aio_port);
   reg_native(vm, "__net_connect", aio_connect);
@@ -3330,7 +3056,7 @@ void rt_register_core(VM& vm) {
   reg_native(vm, "__net_close", aio_close);
   reg_native(vm, "__aio_pending", aio_pending);
   reg_native(vm, "__aio_poll_take", aio_poll_take);
-  reg_native(vm, "__sock_connect", sock_connect);  // 同步 socket 底座（v0.12）
+  reg_native(vm, "__sock_connect", sock_connect);
   reg_native(vm, "__sock_send", sock_send);
   reg_native(vm, "__sock_recv", sock_recv);
   reg_native(vm, "__sock_close", sock_close);
@@ -3366,7 +3092,7 @@ void rt_register_core(VM& vm) {
   reg_native(vm, "__prop_setter__", n_prop_setter);
   reg_native(vm, "__prop_getter__", n_prop_getter);
   reg_native(vm, "__create_class__", n_create_class);
-  reg_native(vm, "__param_names__", n_param_names);  // L-4：@typed 位置实参对齐
+  reg_native(vm, "__param_names__", n_param_names);
   reg_native(vm, "__exc_match__", n_exc_match);
   reg_native(vm, "__extend", n_extend);
   reg_native(vm, "__merge", n_merge);
@@ -3390,7 +3116,7 @@ void rt_register_core(VM& vm) {
   reg_native(vm, "hex", n_hex);
   reg_native(vm, "oct", n_oct);
   reg_native(vm, "bin", n_bin);
-  // 反射与动态执行（2026-11-23）
+  // 反射与动态执行
   reg_native(vm, "dir", n_dir);
   reg_native(vm, "globals", n_globals);
   reg_native(vm, "vars", n_vars);
@@ -3401,20 +3127,17 @@ void rt_register_core(VM& vm) {
   reg_native(vm, "exec", n_exec);
 }
 
-// ---------------- 生命周期 ----------------
+// ---------------- 生命周期 ----
 VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc_ud_param) {
   VM* vm = (VM*)calloc(1, sizeof(VM));
-  // 判空（2026-11-25，审核报告"高危 8"）：此前直接写 vm->alloc_fn——分配失败即空指针写；
-  // channel.cpp 的子 VM 创建处本就有 if (!vm) 分支，只是永远到不了
   if (!vm) return nullptr;
   vm->alloc_fn = alloc_fn_param ? alloc_fn_param : default_alloc;
-  // 默认分配器时 ud 强制指回 vm（default_alloc 的 NTH 注入按 VM 计数需要；宿主
-  // 自定义 alloc_fn 的 ud 语义不变——旧默认分配器本就忽略 ud，无人依赖）
+  // 默认分配器时 ud 强制指回 vm（default_alloc 的 NTH 注入按 VM 计数需要；宿主自定义 alloc_fn 的 ud 语义不变——旧默认分配器本就忽略 ud，无人依赖）
   vm->alloc_ud = alloc_fn_param ? alloc_ud_param : (void*)vm;
   vm->out = stdout;
   vm->errout = stderr;
   vm->tb.init();
-  vm->tb.nofail = 1;     // Traceback 缓冲不抛错扩容（2026-11-24：异常展开期不得再抛）
+  vm->tb.nofail = 1;     // Traceback 缓冲不抛错扩容
   vm->mem_err = VAL_NONE;  // 预置 MemoryError 单例：prelude 异常类就绪后由 rt_run_prelude 建
   vm->not_impl = VAL_NONE;  // NotImplemented 单例同上（prelude 就绪后由 rt_run_prelude 取回）
   vm->meta_call_skip = VAL_UNDEF;  // VM 由 calloc 清零，全零不是 VAL_UNDEF——须显式置"无标记"
@@ -3433,11 +3156,10 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   }
   const char* stress = getenv("PYLUA_GC_STRESS");
   vm->gc.stress = (stress && stress[0] == '1') ? 1 : 0;
-  const char* guard = getenv("PYLUA_GC_GUARD");  // v0.11：free_payload 越权释放护栏
+  const char* guard = getenv("PYLUA_GC_GUARD");
   vm->gc.guard = (guard && guard[0] == '1') ? 1 : 0;
-  const char* poison = getenv("PYLUA_GC_POISON");  // v0.11 ③档：尸体投毒法证
+  const char* poison = getenv("PYLUA_GC_POISON");
   vm->gc.poison = (poison && poison[0] == '1') ? 1 : 0;
-  // v0.12 P3 步进参数（默认等价旧行为：25%=total/4 幼年阈值；50%=债/2 步进预算）
   vm->gc.minor_frac_pct = 25;
   vm->gc.stepmul_pct = 50;
 #ifdef PYL_GC_STRESS_DEFAULT
@@ -3445,7 +3167,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
 #endif
   vm->main_co.stacksize = 4096;
   vm->main_co.stack = (Value*)vm->alloc_fn(vm->alloc_ud, nullptr, 0, 4096 * sizeof(Value));
-  if (!vm->main_co.stack) {  // 判空批（2026-11-23）：极早期窗（异常类未建）直接 fail-fast
+  if (!vm->main_co.stack) {
     fprintf(stderr, "pylua: fatal: out of memory (%u bytes, initial stack)\n",
             4096u * (unsigned)sizeof(Value));
     abort();
@@ -3461,8 +3183,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
 
   vm->gc.freeze++;
   vm->builtins = pyl_new_dict(*vm);
-  // builtins.__name__（CPython：内建命名空间是个名为 builtins 的模块）。预置脚本直接以本字典为
-  // 全局环境执行，其类体首部的 __module__ = __name__ 据此得到 'builtins'（内建异常类的模块名）
+  // builtins.__name__（CPython：内建命名空间是个名为 builtins 的模块）。
   dict_set_str(*vm, vm->builtins, pyl_str_c(*vm, "__name__"), v_ptrv(pyl_str_c(*vm, "builtins")));
   vm->compile_roots_n = 0;  // 编译期常量挂根（pyl.h 注；数组内容只读 [0,n)）
   vm->modules = pyl_new_dict(*vm);
@@ -3485,26 +3206,24 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->prim_types[PK_ITER] = new_prim_type(*vm, "iterator", PK_ITER);
   vm->prim_types[PK_SET] = new_prim_type(*vm, "set", PK_SET);
   vm->prim_types[PK_FILE] = new_prim_type(*vm, "file", PK_FILE);
-  vm->prim_types[PK_BYTES] = new_prim_type(*vm, "bytes", PK_BYTES);          // v0.10
+  vm->prim_types[PK_BYTES] = new_prim_type(*vm, "bytes", PK_BYTES);
   vm->prim_types[PK_BYTEARRAY] = new_prim_type(*vm, "bytearray", PK_BYTEARRAY);
-  vm->prim_types[PK_CHANNEL] = new_prim_type(*vm, "Channel", PK_CHANNEL);      // threads（v0.10）
+  vm->prim_types[PK_CHANNEL] = new_prim_type(*vm, "Channel", PK_CHANNEL);
   vm->prim_types[PK_THREAD] = new_prim_type(*vm, "Thread", PK_THREAD);
-  vm->prim_types[PK_PLUGIN] = new_prim_type(*vm, "plugin", PK_PLUGIN);         // loadlib（v0.12）
-                                                                        //（repr/报错另有钩子 type_name——type(c) 为通用名，已知 quirk 记档）
-  vm->prim_types[PK_DECIMAL] = new_prim_type(*vm, "Decimal", PK_DECIMAL);      // decimal（v0.15）
+  vm->prim_types[PK_PLUGIN] = new_prim_type(*vm, "plugin", PK_PLUGIN);
+  vm->prim_types[PK_DECIMAL] = new_prim_type(*vm, "Decimal", PK_DECIMAL);
   vm->prim_types[PK_DECCTX] = new_prim_type(*vm, "Context", PK_DECCTX);
-  vm->prim_types[PK_U32STR] = new_prim_type(*vm, "u32str", PK_U32STR);        // u32str（2026-11-24 u32str 轮）
-  vm->prim_types[PK_CSVDIALECT] = new_prim_type(*vm, "Dialect", PK_CSVDIALECT);  // _csv（2026-11-24 csv 轮）
+  vm->prim_types[PK_U32STR] = new_prim_type(*vm, "u32str", PK_U32STR);
+  vm->prim_types[PK_CSVDIALECT] = new_prim_type(*vm, "Dialect", PK_CSVDIALECT);
   vm->prim_types[PK_CSVREADER] = new_prim_type(*vm, "reader", PK_CSVREADER);
   vm->prim_types[PK_CSVWRITER] = new_prim_type(*vm, "writer", PK_CSVWRITER);
   vm->prim_types[PK_MAPPINGPROXY] = new_prim_type(*vm, "mappingproxy", PK_MAPPINGPROXY);  // 类 __dict__ 只读视图（typing 轮 3d-2）
-  vm->prim_types[PK_REGEX] = new_prim_type(*vm, "Pattern", PK_REGEX);  // re（2026-11-26：此前缺失——type(pat) 返回空指针即崩）
+  vm->prim_types[PK_REGEX] = new_prim_type(*vm, "Pattern", PK_REGEX);
   vm->prim_types[PK_REMATCH] = new_prim_type(*vm, "Match", PK_REMATCH);
-  // 字典视图三类型（typing 轮 3d-3）：PK_DICTVIEW 此前没登记——type({}.keys()) 取到空指针即崩
+  // 字典视图三类型（typing 轮 3d-3）：PK_DICTVIEW 此前没登记——type({}.keys) 取到空指针即崩
   vm->prim_types[PK_DICTVIEW] = new_prim_type(*vm, "dict_keys", PK_DICTVIEW);
   vm->prim_types[PK_DICTVALUES] = new_prim_type(*vm, "dict_values", PK_DICTVALUES);
   vm->prim_types[PK_DICTITEMS] = new_prim_type(*vm, "dict_items", PK_DICTITEMS);
-  // 此前 prim_kind 落 PK_NONE、type() 把它们报成 NoneType 的几种对象
   vm->prim_types[PK_PROPERTY] = new_prim_type(*vm, "property", PK_PROPERTY);
   vm->prim_types[PK_CLASSMETHOD] = new_prim_type(*vm, "classmethod", PK_CLASSMETHOD);
   vm->prim_types[PK_STATICMETHOD] = new_prim_type(*vm, "staticmethod", PK_STATICMETHOD);
@@ -3513,15 +3232,14 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->prim_types[PK_WEAKREF] = new_prim_type(*vm, "ReferenceType", PK_WEAKREF);
   vm->prim_types[PK_METHOD] = new_prim_type(*vm, "method", PK_METHOD);  // 脚本函数的绑定方法
   vm->prim_types[PK_MEMVIEW] = new_prim_type(*vm, "memoryview", PK_MEMVIEW);  // 本次轮
-  // 惰性原生迭代器四型（2026-11-28 迭代器语义轮）——CPython 同名类型对象；方法表为空
+  // 惰性原生迭代器四型——CPython 同名类型对象；方法表为空
   vm->prim_types[PK_MAP] = new_prim_type(*vm, "map", PK_MAP);
   vm->prim_types[PK_FILTER] = new_prim_type(*vm, "filter", PK_FILTER);
   vm->prim_types[PK_ZIP] = new_prim_type(*vm, "zip", PK_ZIP);
   vm->prim_types[PK_CALLABLEITER] = new_prim_type(*vm, "callable_iterator", PK_CALLABLEITER);
-  vm->prim_types[PK_ARRAY] = new_prim_type(*vm, "array", PK_ARRAY);  // 2026-11-28 批次3b（array 模块暴露，不进 builtins）
-  vm->prim_types[PK_LRU] = new_prim_type(*vm, "_lru_cache_wrapper", PK_LRU);  // 批次5B-B8（lru_mod 暴露，不进 builtins）
-  // 带所属模块的内建类型（CPython：repr 是 <class 're.Pattern'>、__module__ 是 're'）：类字典里的
-  // __module__ 条目先于内建类型恒 'builtins' 的合成值
+  vm->prim_types[PK_ARRAY] = new_prim_type(*vm, "array", PK_ARRAY);
+  vm->prim_types[PK_LRU] = new_prim_type(*vm, "_lru_cache_wrapper", PK_LRU);
+  // 带所属模块的内建类型（CPython：repr 是 <class 're.Pattern'>、__module__ 是 're'）
   static const struct { PrimKind k; const char* mod; } OWNED[] = {
       {PK_REGEX, "re"},         {PK_REMATCH, "re"},         {PK_DECIMAL, "decimal"},
       {PK_DECCTX, "decimal"},   {PK_WEAKREF, "weakref"},    {PK_CSVDIALECT, "_csv"},
@@ -3532,9 +3250,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->frozenset_type = new_prim_type(*vm, "frozenset", PK_SET);
   // bool <: int
   vm->prim_types[PK_BOOL] = new_prim_type_with_base(*vm, "bool", PK_BOOL, vm->prim_types[PK_INT]);
-  // object 根类（2026-11-23）：一切 Type 的公共尾。prim 类型 mro 尾接（容量已在
-  // new_prim_type 预留；PK_BOUND 别名 PK_NATIVEFN 去重防二次越界写）+ n_create_class
-  // 零基类注入配套 → isinstance(x, object) / issubclass(AnyType, object) 对一切值成立
+  // object 根类：一切 Type 的公共尾。
   {
     Type* obj = (Type*)gc_alloc(*vm, T_TYPE, sizeof(Type) + sizeof(Type*));
     obj->name = nullptr;  // 先清（gc_alloc 不清零；下两行是分配点）
@@ -3544,11 +3260,11 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
     obj->bases = nullptr;
     obj->nbases = 0;
     obj->qualname = nullptr;
-    obj->subclasses_wrefs = nullptr;  // M-4
+    obj->subclasses_wrefs = nullptr;
     obj->name = pyl_str_c(*vm, "object");
     obj->dict = pyl_new_dict(*vm);
     obj->prim_kind = 0xFF;
-    obj->tp_flags = 5378;   // CPython object.__flags__：STATIC_BUILTIN|IMMUTABLETYPE|BASETYPE|READY
+    obj->tp_flags = 5378;
     obj->payload_kind = 0xFF;
     obj->mro = (Type**)((char*)obj + sizeof(Type));
     obj->mro[0] = obj;
@@ -3577,14 +3293,6 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
     }
     vm->frozenset_type->qualname = vm->frozenset_type->name;
     obj->qualname = obj->name;
-    // __flags__ 值表（类型标志轮）：每个内建类型赋 CPython 3.15.2 实测的 Py_TPFLAGS 位集——
-    // `X.__flags__` 直读该值（type_getset_attr），BASETYPE 位驱动建类可继承判定，IMMUTABLETYPE
-    // 位驱动类型对象属性写删拦截。位构成全部由参考解释器逐类型实测。无 CPython 锚点的引擎
-    // 私有类型（u32str/Channel/Thread/plugin/iterator/file）取相近语义位集并记档（已知问题.md
-    // 类型标志节）。BASETYPE=可子类化位：int/str/bytes/float/bytearray/frozenset/Decimal 等
-    // 带位（CPython 允许继承）但本引擎载荷层尚不支持（报引擎限制文案）；bool/range/slice/
-    // memoryview/re.Pattern/Match/mappingproxy/dict 视图/generator/u32str 等不带位（CPython
-    // 亦拒）→ 建类即报 CPython 文案
     {
       static const struct { PrimKind k; uint32_t f; } TF_VALUE[] = {
           {PK_NONE, 4354},          {PK_BOOL, 20975874},       {PK_INT, 20976898},
@@ -3602,18 +3310,17 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
           {PK_CLASSMETHOD, 21762},  {PK_STATICMETHOD, 21762},  {PK_SLICE, 20738},
           {PK_SUPER, 21762},        {PK_WEAKREF, 23810},       {PK_METHOD, 22914},
           {PK_MEMVIEW, 20770},
-          {PK_ARRAY, 22304},  // array.array（2026-11-28 批次3b；CPython 3.12.8 实测——无 BASETYPE）
+          {PK_ARRAY, 22304},
           {PK_MAP, 546050},         {PK_FILTER, 546050},       {PK_ZIP, 546050},
-          {PK_CALLABLEITER, 545154},  // 惰性原生迭代器四型（2026-11-28，CPython 3.12.8 实测）
+          {PK_CALLABLEITER, 545154},
       };
       for (const auto& e : TF_VALUE) {
         Type* t = vm->prim_types[e.k];
         if (t) t->tp_flags = e.f;
       }
-      vm->frozenset_type->tp_flags = 4216066;  // frozenset（与 set 同值——CPython 实测）
+      vm->frozenset_type->tp_flags = 4216066;
     }
-    // 类运算符（typing 轮阶段 7）：一切内建类型的 __or__/__ror__（int | str → types.UnionType）；
-    // 可下标的容器再加 __class_getitem__（list[int] → types.GenericAlias）
+    // 类运算符：一切内建类型的 __or__/__ror__（int | str → types.UnionType）
     {
       static const PrimKind GENERIC[] = {PK_LIST, PK_DICT, PK_TUPLE, PK_SET, PK_TYPE};
       auto hang = [&](Type* t, const char* name, NativeFn fn) {
@@ -3639,7 +3346,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
       hang(vm->prim_types[PK_FUNCTION], "__call__", n_call_slot);
       hang(vm->prim_types[PK_NATIVEFN], "__call__", n_call_slot);  // PK_BOUND 别名 PK_NATIVEFN
     }
-    // object.__new__：object 类字典里的原生方法（用户 __new__ 经 super().__new__(cls) 落到这）
+    // object.__new__：object 类字典里的原生方法（用户 __new__ 经 super.__new__(cls) 落到这）
     {
       Native* on = (Native*)gc_alloc(*vm, T_NATIVE, sizeof(Native));
       on->name = nullptr;
@@ -3649,7 +3356,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
       on->fn = n_object_new;
       dict_set_str(*vm, obj->dict, on->name, v_ptrv(on));
     }
-    // type.__new__ / __init__ / __call__：type 类字典里的原生默认实现（元类方法经 super() 回落到这）
+    // type.__new__ / __init__ / __call__：type 类字典里的原生默认实现（元类方法经 super 回落到这）
     {
       static const struct { const char* name; NativeFn fn; } TN[] = {
           {"__new__", n_type_new}, {"__init__", n_type_init}, {"__call__", n_type_call},
@@ -3666,13 +3373,13 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
       }
     }
   }
-  // 基础类型作为可调用对象暴露到 builtins（list()/int()/str()...）
+  // 基础类型作为可调用对象暴露到 builtins（list/int/str...）
   {
     static const struct { PrimKind k; const char* name; } PT[] = {
       {PK_INT, "int"}, {PK_FLOAT, "float"}, {PK_STR, "str"}, {PK_BOOL, "bool"},
       {PK_LIST, "list"}, {PK_DICT, "dict"}, {PK_TUPLE, "tuple"}, {PK_RANGE, "range"},
       {PK_SET, "set"}, {PK_BYTES, "bytes"}, {PK_BYTEARRAY, "bytearray"},
-      {PK_U32STR, "u32str"},  // 2026-11-24 u32str 轮
+      {PK_U32STR, "u32str"},
       {PK_MEMVIEW, "memoryview"},  // 本次轮
     };
     for (auto& e : PT)
@@ -3689,13 +3396,6 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
 
 void vm_destroy(VM* vm) {
   if (!vm) return;
-  // 2026-11-22 关停补 drain（Lua lua_close callallpendingfinalizers 对齐）：已入队的
-  // __del__ 在 VM 尚完整时执行完（此前 gc_free_all 直接丢队列）。只 drain 已排队者——
-  // 不补跑周期分离新尸体（终结级联在关停期不做全量分离，保守面）；循环终止性：
-  // 入队仅经 gc_prepare_finalizers（周期内），drain 期 freeze 屏蔽一切周期
-  // gc.freeze > 0 时不 drain（2026-11-25，审核报告"高危 8"）：gc_drain_finalizers 在 freeze 期
-  // 直接返回、不清队列，上面的循环会永远转下去。能带着 freeze 走到这里，只可能是宿主在
-  // 终结器 / 弱回调执行期间重入销毁——那种情况下不执行终结器，队列随 VM 一起丢弃
   if (vm->gc.freeze) {
     vm->gc.finals_n = 0;
   } else {
@@ -3704,41 +3404,38 @@ void vm_destroy(VM* vm) {
   pyl_threads_note_vm_destroy(*vm);  // threads：清除指向本 VM 的等待登记（先于 aio 释放）
   pyl_aio_destroy(*vm);  // aio 底座（per-VM；登记过跨线程唤醒的保留句柄）
   free(vm->script_dir);  // import 查找根（spawn 子 VM 继承时 malloc）
-  if (vm->weak_pending) {  // weakref 待 drain 队列（v0.12；VM 销毁不执行回调）
+  if (vm->weak_pending) {
     vm->alloc_fn(vm->alloc_ud, vm->weak_pending, 0, 0);
     vm->weak_pending = nullptr;
   }
-  prof_destroy(*vm);      // cProfile 采样器状态（v0.12）
-  pyl_zip_destroy(*vm);   // .plz 归档读者缓存+写态（v0.13；落魄写态 finalize）
-  // 释放所有 GC 对象（含子结构）——统一走 gc_free_all（v0.11：曾内联第三份
-  // free 循环，绕开护栏屏蔽与链头推进纪律）
+  prof_destroy(*vm);
+  pyl_zip_destroy(*vm);
+  // 释放所有 GC 对象（含子结构）——统一走 gc_free_all
   vm->keep_n = 0;  // 保活表项指向的对象即将全部释放——先清表，不让它留悬挂项
   gc_free_all(*vm);
   vm->alloc_fn(vm->alloc_ud, vm->main_co.stack, vm->main_co.stacksize * sizeof(Value), 0);
-  // GC 内部数组（2026-11-25 起同走 alloc_fn：自定义分配器覆盖全部 VM 内存，故障注入
-  // 可达；此前裸 realloc/free 对二者都不可见）
   vm->alloc_fn(vm->alloc_ud, vm->strtab, 0, 0);
   vm->strtab = nullptr;
   vm->alloc_fn(vm->alloc_ud, vm->gc.gray, 0, 0);
   vm->gc.gray = nullptr;
   vm->alloc_fn(vm->alloc_ud, vm->gc.remembered, 0, 0);
   vm->gc.remembered = nullptr;
-  vm->alloc_fn(vm->alloc_ud, vm->gc.remembered2, 0, 0);  // v0.12 P1 补丁：TOUCHED t2 双缓冲
+  vm->alloc_fn(vm->alloc_ud, vm->gc.remembered2, 0, 0);
   vm->gc.remembered2 = nullptr;
-  vm->alloc_fn(vm->alloc_ud, vm->gc.co_roots, 0, 0);  // v0.12 P1-4：协程根链
+  vm->alloc_fn(vm->alloc_ud, vm->gc.co_roots, 0, 0);
   vm->gc.co_roots = nullptr;
-  vm->alloc_fn(vm->alloc_ud, vm->gc.finals, 0, 0);    // v0.12 P4：__del__ 终结队列（VM 销毁不执行终结器）
+  vm->alloc_fn(vm->alloc_ud, vm->gc.finals, 0, 0);
   vm->gc.finals = nullptr;
-  vm->alloc_fn(vm->alloc_ud, vm->keep, 0, 0);  // 2026-11-25：保活表（创建即入表，内存管理 §5.7）
+  vm->alloc_fn(vm->alloc_ud, vm->keep, 0, 0);
   vm->keep = nullptr;
-  vm->alloc_fn(vm->alloc_ud, vm->pauses, 0, 0);  // 2026-11-25：禁 GC 守卫的登记栈（GcPause）
+  vm->alloc_fn(vm->alloc_ud, vm->pauses, 0, 0);
   vm->pauses = nullptr;
-  if (vm->gc.guard_snap) {  // P2-2（2026-11-22 审计）：护栏快照数组——alloc_fn 族
+  if (vm->gc.guard_snap) {
     vm->alloc_fn(vm->alloc_ud, (void*)vm->gc.guard_snap, 0, 0);
     vm->gc.guard_snap = nullptr;
   }
   free(vm->diag_cache_buf);  // 诊断回显缓存（malloc 缓冲）
-  {  // 主协程的 CallInfo 链（2026-11-25，审核报告"高危 8"）：正常收尾时 pcall_land 已把帧弹空、
+  {
      // 帧进了 free_cis；脚本执行中被销毁则链上还挂着帧——下面只释放 free_cis，这一段泄漏
     CallInfo* c = vm->main_co.base_ci.next;
     vm->main_co.base_ci.next = nullptr;
@@ -3764,18 +3461,16 @@ void vm_bootstrap(VM& vm) {
   rt_register_methods(vm);
   rt_register_stdlib(vm);
   rt_register_import(vm);
-  rt_register_loadlib(vm);   // loadlib 内建（v0.12 二进制扩展库）
+  rt_register_loadlib(vm);
   rt_run_prelude(vm);       // 异常类层级（re.error 的基类在此建立）
   rt_register_re(vm);       // re 模块
-  rt_register_zlib(vm);     // zlib 模块（v0.13，miniz 底座；error 类同 re 时序）
-  rt_register_decimal_core(vm);  // _decimal 模块（v0.15，libmpdec 底座；信号类由脚本
-                                 // decimal.pyl 运行期注册——无 prelude 时序依赖）
+  rt_register_zlib(vm);
+  rt_register_decimal_core(vm);
   rt_register_base64_core(vm);   // _base64 模块（编解码内核；base64.pyl 前端懒载）
-  rt_register_csv(vm);          // _csv 模块（2026-11-24 csv 轮；Error 类同 re/zlib 时序）
-  rt_register_array_core(vm);   // array 模块（2026-11-28 批次3b；类型化数组）
-  rt_register_lru(vm);         // lru_cache 原生内核（批次5B-B8；挂 _functools.lru_cache）
+  rt_register_csv(vm);
+  rt_register_array_core(vm);
+  rt_register_lru(vm);
   rt_run_script_modules(vm);
 }
 
 }  // namespace pyl
-

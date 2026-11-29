@@ -1,11 +1,4 @@
-// codec.cpp — 多编码转换底座（v0.11，用户裁定三段混合路线）。
-// ① 平台支持全集 → 系统 API：Win = MultiByteToWideChar/WideCharToMultiByte（经 UTF-16
-//   中转，先例 stdlib.cpp subprocess）；POSIX = iconv（任意名透传）。
-// ② 平台不支持（Android bionic 无 CJK、glibc 静态缺 gconv）→ 内置四表兜底：
-//   iconv_open 失败运行期回退 codec_tables.inc（GBK/Big5/Shift-JIS/GB18030 全量）。
-// ③ 变形 UTF（utf-16/32 ±LE/BE ±BOM）与 ascii/latin-1 恒手写：无表、全平台行为统一。
-// errors 三态（strict/ignore/replace）自实现，不依赖 glibc //IGNORE 扩展。
-// 路线矩阵与已知差异见 docs/已知问题.md v0.11 节。
+// codec.cpp — 多编码转换底座。
 
 #include "../pyl.h"
 #include <cerrno>
@@ -87,8 +80,7 @@ static ErrMode parse_errors(VM& vm, Str* e) {
   pyl_error(vm, EXC_VALUE, "bad errors value '%.*s'", (int)e->len, e->data);
 }
 
-// 归一名 → 查别名表；未知名：Win 再查代码页表，仍无 → false（LookupError）；
-// POSIX 任意未知名透传 iconv（平台全集能力，iconv_open 失败时才报 LookupError）
+// 归一名 → 查别名表
 static bool enc_lookup(Str* raw, EncSpec* out) {
   char buf[32];
   norm_name(raw, buf, sizeof buf);
@@ -105,8 +97,7 @@ static bool enc_lookup(Str* raw, EncSpec* out) {
 #endif
 }
 
-// ---- UTF-8 辅助（encode 侧快解码；v0.13 台账③容错加固：avail 边界 + 非法→1 字节 U+FFFD，
-// str 不变量破口（如历史 ACP 字节直灌）下消灭串尾 ≤3B 过读，恒前进不挂死）----
+// ---- UTF-8 辅助（encode 侧快解码；v0.13 台账③容错加固：avail 边界 + 非法→1 字节 U+FFFD，str 不变量破口（如历史 ACP 字节直灌）下消灭串尾 ≤3B 过读，恒前进不挂死）
 static uint32_t utf8_get(const uint8_t* p, uint32_t avail, uint32_t* adv) {
   uint8_t b = p[0];
   if (b < 0x80) { *adv = 1; return b; }
@@ -121,8 +112,7 @@ static uint32_t utf8_get(const uint8_t* p, uint32_t avail, uint32_t* adv) {
                    : (((uint32_t)b & 0x07) << 18) | (((uint32_t)p[1] & 0x3F) << 12) |
                      (((uint32_t)p[2] & 0x3F) << 6) | (p[3] & 0x3F);
 }
-// 公共包装（pyl.h 声明；ascii() 内建等消费——不动内部 static 面）。
-// 匿名命名空间内定义=内链不导出，故先收口、pyl 作用域定义、再重开
+// 公共包装（pyl.h 声明；ascii 内建等消费——不动内部 static 面）。
 }  // namespace（匿名）
 uint32_t pyl_utf8_get(const uint8_t* p, uint32_t avail, uint32_t* adv) { return utf8_get(p, avail, adv); }
 namespace {
@@ -131,8 +121,7 @@ static void utf8_put(StrBuf& sb, VM& vm, uint32_t cp) {
   sb.put(vm, b, pyl_utf8_enc(b, cp));
 }
 
-// 严格 UTF-8 校验解码（decode 侧——输入 bytes 不可信）
-// 返回：1=得码点 *adv=字节数；0=非法序列（*adv=该序列应跳过的字节数）
+// 严格 UTF-8 校验解码（decode 侧——输入 bytes 不可信）返回：1=得码点 *adv=字节数
 static int utf8_next(const uint8_t* p, uint32_t avail, uint32_t* cp, uint32_t* adv) {
   uint8_t b = p[0];
   uint32_t need;
@@ -154,7 +143,7 @@ static int utf8_next(const uint8_t* p, uint32_t avail, uint32_t* cp, uint32_t* a
   return 1;
 }
 
-// ---- 内置表查询（codec_tables.inc）----
+// ---- 内置表查询（codec_tables.inc） ----
 struct MbTable {
   const uint16_t* fwd1; const ct_lead* leads; const uint16_t* fwd;
   const uint16_t* rev_uni; const uint16_t* rev_code; uint32_t rev_n;
@@ -172,8 +161,7 @@ static const MbTable* tbl_of(EncKind k) {
   return nullptr;
 }
 
-// 表正向：p[0..n) → 码点（GB18030 双字节；四字节另走 gbq_dec）
-// 返回 1=命中（*used=消耗字节数）；0=无效序列（*used=1）
+// 表正向：p[0..n) → 码点（GB18030 双字节；四字节另走 gbq_dec）返回 1=命中（*used=消耗字节数）；0=无效序列（*used=1）
 static int tbl_dec2(const MbTable& t, const uint8_t* p, uint32_t n, uint32_t* uni, uint32_t* used) {
   uint8_t b1 = p[0];
   if (b1 < 0x80) { *uni = b1; *used = 1; return 1; }             // ASCII 直通
@@ -188,14 +176,10 @@ static int tbl_dec2(const MbTable& t, const uint8_t* p, uint32_t n, uint32_t* un
   return 1;
 }
 
-// 表反向：码点 → 编码字节（二分 rev 表；*len=1 单字节（ASCII/单字节区如 SJIS 半角
-// 假名，code<0x100）/ 2 双字节；找不到 false）
+// 表反向：码点 → 编码字节（二分 rev 表；*len=1 单字节（ASCII/单字节区如 SJIS 半角假名，code<0x100）/ 2 双字节；找不到 false）
 static bool tbl_enc2(const MbTable& t, uint32_t uni, uint8_t out[2], int* len) {
   if (uni < 0x80) { out[0] = (uint8_t)uni; *len = 1; return true; }  // ASCII 直通
   if (uni > 0xFFFF) return false;
-  // 半开区间二分（2026-11-25，审核报告"致命 11"）：原先是 lo <= hi 闭区间 + hi = mid - 1——目标
-  // 小于首项时 mid == 0，hi 在 uint32 下回绕成 0xFFFFFFFF，下一轮读 rev_uni[0x7FFFFFFF] 直接段错误
-  //（"\u00a0".encode("gb18030") 必崩：首项是 U+00A4，U+0080..U+00A3 全在它之前）
   uint32_t lo = 0, hi = t.rev_n;
   while (lo < hi) {
     uint32_t mid = lo + (hi - lo) / 2;
@@ -210,9 +194,7 @@ static bool tbl_enc2(const MbTable& t, uint32_t uni, uint8_t out[2], int* len) {
   return false;
 }
 
-// GB18030 四字节混合进制：b/d 为 0x30-0x39 十进制位、a/c 为 0x81-0xFE 的 126 进制位，
-// 序号权重 d/c/b/a = 1/10/1260/12600。线性段内 uni ↔ seq 严格线性；seq ↔ b4 经
-// seq_b4 反解——**整数加减不成立**（曾错用 b4_lo+delta，增补平面全错）。
+// GB18030 四字节混合进制
 static uint32_t b4_seq(uint32_t b4) {
   uint32_t a = (b4 >> 24) & 0xFF, b = (b4 >> 16) & 0xFF,
            c = (b4 >> 8) & 0xFF, d = b4 & 0xFF;
@@ -282,7 +264,7 @@ static int gb_dec_full(const uint8_t* p, uint32_t n, uint32_t* uni, uint32_t* us
             (int)enc->len, enc->data, what, pos);
 }
 
-// ---- 表族兜底编解码（errors 三态）----
+// ---- 表族兜底编解码（errors 三态） ----
 static Bytes* tbl_encode(VM& vm, Str* s, EncKind k, Str* encName, ErrMode em) {
   const MbTable* t = tbl_of(k);
   StrBuf sb;
@@ -343,12 +325,8 @@ static Str* tbl_decode(VM& vm, const uint8_t* p, uint32_t n, EncKind k, Str* enc
 }
 
 #ifdef _WIN32
-// ---- Win 路径：经 UTF-16 中转（逐码点循环——非热路径，简单正确优先）----
+// ---- Win 路径：经 UTF-16 中转（逐码点循环——非热路径，简单正确优先） ----
 
-// 不接受 lpUsedDefaultChar 的代码页（ISO-2022 / EUC / GB18030 族）：传了即 ERROR_INVALID_PARAMETER
-//——原先一律传，iso-2022-jp 因此恒失败（2026-11-26，审核报告高危 15；各页态度为实测）。它们带
-// 状态（ISO-2022 的转义序列），必须按连续段整段转换——逐字符转换每个字都带一套转义序列，与
-// CPython 的输出不同；不可映射的字符被静默换成默认字符、无从得知，只能靠回译比对判定
 static bool cp_no_default_char(uint32_t cp) {
   return (cp >= 50220 && cp <= 50229) || cp == 51932 || cp == 51936 || cp == 54936 ||
          cp == 50273 || (cp >= 57002 && cp <= 57011);
@@ -379,8 +357,7 @@ static int win_encode_run(uint32_t cp, const wchar_t* src, int n, char** out, in
   return 0;
 }
 
-// 回译比对：[b, b + n) 解回 UTF-16 后与 [src, src + wn) 逐单元相同 ⇔ 无替换地可映射。
-// 解码不带 MB_ERR_INVALID_CHARS——ISO-2022 族不支持该标志（连合法序列都解不回）
+// 回译比对：[b, b + n) 解回 UTF-16 后与 [src, src + wn) 逐单元相同 ⇔ 无替换地可映射。解码不带 MB_ERR_INVALID_CHARS——ISO-2022 族不支持该标志（连合法序列都解不回）
 static bool win_roundtrip_eq(uint32_t cp, const char* b, int n, const wchar_t* src, int wn) {
   int bn = MultiByteToWideChar((UINT)cp, 0, b, n, nullptr, 0);
   if (bn != wn) return false;
@@ -419,16 +396,10 @@ static int win_decode_run(uint32_t cp, const char* b, int n, wchar_t** out, int*
 }
 
 // ---- 带状态代码页（ISO-2022 族）的解码 ----
-// 转义序列跨字节，逐字节切分不成立；Windows 的解码器每次调用都从初始状态开始，而且对非法 /
-// 残缺的转义会把字节原样透传成字符、对从段中间开始的片段按 ASCII 乱解（两者恰好都能"回译
-// 一致"）。所以：整段解码、严格性靠"回译一致 + 文本不含控制字符"；出错时在控制字节
-//（ESC / SO / SI）之前切成自包含的段逐段定位，段内续解时把字符集指示（KR / CN 另加 SO）
-// 作为前缀补上。以上行为均为实测（见 tools 之外的探针记录：提交说明）
+// 转义序列跨字节，逐字节切分不成立
 static const char kIsoClose[3] = {0x1b, '(', 'B'};  // G0 ← ASCII
 
-// 片段 [c, c + cn) 解码后回译。有效 ⇔ ① 回译 == 片段；②（日文族）回译 == 片段 + 闭合转义
-//（段未闭合——Windows 解得对，只是回译会补上闭合）；③（韩 / 中族，片段带前缀时）回译 == 去掉
-// 前缀的正文（前缀只是字符集指示、正文是 ASCII）。且文本不含控制字符。返回 1 / 0 / -2（内存不足）
+// 片段 [c, c + cn) 解码后回译。有效 ⇔ ① 回译 == 片段；②（日文族）回译 == 片段 + 闭合转义（段未闭合——Windows 解得对，只是回译会补上闭合）；③（韩 / 中族，片段带前缀时）回译 == 去掉前缀的正文（前缀只是字符集指示、正文是 ASCII）。且文本不含控制字符。返回 1 / 0 / -2（内存不足）
 static int win_stateful_try(uint32_t cp, bool jp, const char* c, uint32_t cn, uint32_t prefix_n,
                             wchar_t** out, int* out_n) {
   *out = nullptr;
@@ -476,10 +447,6 @@ static int win_stateful_try(uint32_t cp, bool jp, const char* c, uint32_t cn, ui
 }
 
 static Bytes* win_encode(VM& vm, Str* s, uint32_t cp, Str* encName, ErrMode em) {
-  // UTF-8 → UTF-16：用自家 utf8_get 逐码点生成、字节偏移随之同步（2026-11-26，审核报告高危 15：
-  // 原先用 MultiByteToWideChar 产 UTF-16、再用 utf8_get 同步偏移——两套解码器对非法 UTF-8 的
-  // 切分不同，bpos 越过 s->len 后 s->len - bpos 下溢成巨值，越界读 1~4 字节）。每个 UTF-8
-  // 字节至多产 1 个单元，容量按字节数取
   size_t cap = s->len ? s->len : 1;
   wchar_t* w = (wchar_t*)malloc(sizeof(wchar_t) * cap);
   uint32_t* u8s = (uint32_t*)malloc(sizeof(uint32_t) * cap);  // 各单元所属码点的起始字节（异常 position 用）
@@ -560,8 +527,7 @@ static Bytes* win_encode(VM& vm, Str* s, uint32_t cp, Str* encName, ErrMode em) 
       } else if (em == ERR_STRICT) {
         fail_enc(first_bad);
       } else if (em == ERR_IGNORE) {
-        // ignore：可映射的码点紧凑成一个整段再转换——被忽略字符两侧的字符同属一段转义序列
-        //（CPython 同此）
+        // ignore：可映射的码点紧凑成一个整段再转换——被忽略字符两侧的字符同属一段转义序列（CPython 同此）
         int n2 = 0;
         for (int i = 0; i < wn; i += unit_len(i))
           if (mappable_at(i)) n2 += unit_len(i);
@@ -684,7 +650,7 @@ static Str* win_stateful_decode(VM& vm, const uint8_t* p, uint32_t n, uint32_t c
     free(w);
     return rc;
   };
-  // 扫一段已确认有效的字节，更新续解状态。转义序列 3 或 4 字节（ESC 后接 "$" 与 "( ) * +" 之一为 4）
+  // 扫一段已确认有效的字节，更新续解状态。转义序列 3 或 4 字节（ESC 后接 "$" 与 " * +" 之一为 4）
   auto scan_state = [&](uint32_t from, uint32_t to) {
     for (uint32_t i = from; i < to;) {
       uint8_t b = p[i];
@@ -726,8 +692,7 @@ static Str* win_stateful_decode(VM& vm, const uint8_t* p, uint32_t n, uint32_t c
     }
   };
   uint32_t pos = 0;
-  bool fast = true;  // 只在起点试整个余量（全有效的输入一步到位）；之后逐段处理——每个坏字节之后
-                     // 再试整个余量是平方级的（20 万随机字节要跑三分钟）
+  bool fast = true;  // 只在起点试整个余量（全有效的输入一步到位）
   while (pos < n) {
     if (fast && attempt(pos, n - pos, true) == 1) break;
     fast = false;
@@ -741,8 +706,7 @@ static Str* win_stateful_decode(VM& vm, const uint8_t* p, uint32_t n, uint32_t c
       if (!jp) set_carry_mid();
       continue;
     }
-    // 段内有错：找最大有效前缀。有效性对长度不单调（2 字节 JIS 切在奇数字节必败、偶数字节有效），
-    // 在每个探测点附近 ±3 字节邻域内试探对齐边界，避免二分误将合法更长前缀裁掉（第二轮审核 Reg-12a）
+    // 段内有错：找最大有效前缀。
     auto probe_near = [&](uint32_t m, uint32_t lo_excl, uint32_t hi_excl) -> uint32_t {
       if (m > lo_excl && m < hi_excl && attempt(pos, m, false) == 1) return m;
       for (uint32_t d = 1; d <= 3; d++) {
@@ -804,8 +768,7 @@ static Str* win_decode(VM& vm, const uint8_t* p, uint32_t n, uint32_t cp, Str* e
     int seqlen;
     if (cp == 54936 && b >= 0x81 && b <= 0xFE && i + 1 < n &&
         p[i + 1] >= 0x30 && p[i + 1] <= 0x39) {
-      // GB18030 四字节序列（b2/b4 为 0x30-0x39 十进制位）——IsDBCSLeadByteEx 只识
-      // DBCS，四字节会被误判 2 字节 → MB2WC 报非法。残缺尾按 1 字节走报错/替换
+      // GB18030 四字节序列（b2/b4 为 0x30-0x39 十进制位）
       seqlen = (i + 3 < n && p[i + 2] >= 0x81 && p[i + 2] <= 0xFE &&
                 p[i + 3] >= 0x30 && p[i + 3] <= 0x39) ? 4 : 1;
     } else {
@@ -836,8 +799,7 @@ static Str* win_decode(VM& vm, const uint8_t* p, uint32_t n, uint32_t cp, Str* e
   return r;
 }
 #else
-// POSIX：iconv 不认的 CPython 别名补试一次（2026-11-26，Linux 冒烟发现）：'iso2022_jp' 归一后是
-// "iso2022-jp"，glibc 的 iconv 只认 "ISO-2022-JP" / "ISO2022JP"——在 iso 后面补一个连字符再试
+// POSIX：iconv 不认的 CPython 别名补试一次
 static const char* posix_iconv_alias(Str* enc, char* buf, uint32_t cap) {
   norm_name(enc, buf, cap);
   if (strncmp(buf, "iso2022", 7) == 0) {
@@ -849,7 +811,7 @@ static const char* posix_iconv_alias(Str* enc, char* buf, uint32_t cap) {
   }
   return buf;
 }
-// ---- POSIX 路径：iconv（返回 nullptr = 转换器不可用 → 上层走表/报 LookupError）----
+// ---- POSIX 路径：iconv（返回 nullptr = 转换器不可用 → 上层走表/报 LookupError） ----
 static Bytes* iconv_encode(VM& vm, Str* s, const char* enc, Str* encName, ErrMode em) {
   iconv_t cd = iconv_open(enc, "UTF-8");
   if (cd == (iconv_t)-1) {
@@ -867,7 +829,7 @@ static Bytes* iconv_encode(VM& vm, Str* s, const char* enc, Str* encName, ErrMod
     char* outp = out;
     size_t outleft = sizeof out;
     size_t r = iconv(cd, &in, &inleft, &outp, &outleft);
-    int saved_errno = errno;  // 先保存 errno 再写 sb（sb.put 扩容可能覆写 errno，High-12）
+    int saved_errno = errno;
     sb.put(vm, out, sizeof out - outleft);
     if (r != (size_t)-1) continue;
     if (saved_errno == EILSEQ) {
@@ -927,7 +889,7 @@ static Str* iconv_decode(VM& vm, const uint8_t* p, uint32_t n, const char* enc,
     char* outp = out;
     size_t outleft = sizeof out;
     size_t r = iconv(cd, &in, &inleft, &outp, &outleft);
-    int saved_errno = errno;  // 先保存 errno 再写 sb（High-12）
+    int saved_errno = errno;
     sb.put(vm, out, sizeof out - outleft);
     if (r != (size_t)-1) continue;
     if (saved_errno == EILSEQ) {
@@ -938,7 +900,7 @@ static Str* iconv_decode(VM& vm, const uint8_t* p, uint32_t n, const char* enc,
       consumed++;
       continue;
     }
-    // E2BIG = 缓冲写满，换一块接着转（同 iconv_encode；原先 break 后下方把剩余输入当成截断报错）
+    // BIG = 缓冲写满，换一块接着转
     if (saved_errno == E2BIG && outleft != sizeof out) continue;
     break;  // EINVAL 截断：strict 在此按对齐 CPython 抛错
   }
@@ -1092,8 +1054,7 @@ static Bytes* enc_ascii_latin(VM& vm, Str* s, bool latin, Str* encName, ErrMode 
   return r;
 }
 
-// 首个 ≥0x80 字节的下标（无则 n）——SWAR 按 size_t 块扫（CPython find_first_nonascii 同型，
-// unicodeobject.c:5040）。非对齐读经 memcpy 落单条 load
+// 首个 ≥0x80 字节的下标（无则 n）
 static uint32_t find_first_nonascii(const uint8_t* p, uint32_t n) {
   const size_t mask = (size_t)0x8080808080808080ull;
   uint32_t i = 0;
@@ -1111,9 +1072,6 @@ static uint32_t find_first_nonascii(const uint8_t* p, uint32_t n) {
 }
 
 static Str* dec_utf8_strict(VM& vm, const uint8_t* p, uint32_t n, Str* encName, ErrMode em) {
-  // 批次5E-#5（CPython ascii_decode 同型，unicodeobject.c:5154/5339）：str 内部即 UTF-8，
-  // 全 ASCII 直接一次拷贝——免逐字节 utf8_next + utf8_put + 再整体拷一次；含非 ASCII 时
-  // 前缀与每段连续 ASCII 也批量拷，只有真正的多字节序列走逐码点校验
   uint32_t a = find_first_nonascii(p, n);
   if (a == n) return pyl_str_raw(vm, (const char*)p, n);  // 纯 ASCII 快路径
   StrBuf sb;
@@ -1172,8 +1130,7 @@ Bytes* pyl_codec_encode(VM& vm, Str* s, Str* enc, Str* errors) {
 #endif
     }
     case ENC_GB18030:
-      // 恒走内置表（全平台统一）：Win CP 54936 的 WC2MB 对增补平面四字节支持不全
-      //（实测 Win10：'😀'.encode 报不可映射），且内置表与 CPython gb18030 完全同源
+      // 恒走内置表（全平台统一）：Win CP 54936 的 WC2MB 对增补平面四字节支持不全，且内置表与 CPython gb18030 完全同源
       return tbl_encode(vm, s, ENC_GB18030, enc, em);
     case ENC_PLATFORM:
 #ifdef _WIN32
@@ -1192,7 +1149,7 @@ Str* pyl_codec_decode(VM& vm, const uint8_t* p, uint32_t n, Str* enc, Str* error
   if (!enc_lookup(enc, &es))
     pyl_error(vm, EXC_LOOKUP, "unknown encoding: %.*s", (int)enc->len, enc->data);
   switch (es.kind) {
-    case ENC_UTF8:     return dec_utf8_strict(vm, p, n, enc, em);  // v0.10 直通无校验 → 补 strict
+    case ENC_UTF8:     return dec_utf8_strict(vm, p, n, enc, em);
     case ENC_UTF16:    return dec_utf16(vm, p, n, false, true, enc, em);
     case ENC_UTF16LE:  return dec_utf16(vm, p, n, false, false, enc, em);
     case ENC_UTF16BE:  return dec_utf16(vm, p, n, true, false, enc, em);
@@ -1238,7 +1195,7 @@ Str* pyl_codec_decode(VM& vm, const uint8_t* p, uint32_t n, Str* enc, Str* error
   pyl_error(vm, EXC_VALUE, "unreachable encoding kind");
 }
 
-// ---- 内置表探针（恒走表，绕过平台 API——单测/诊断锁兜底路径）----
+// ---- 内置表探针（恒走表，绕过平台 API——单测/诊断锁兜底路径） ----
 bool pyl_codec_tbl_dec(Str* enc, const uint8_t* p, uint32_t* uni) {
   char buf[32];
   norm_name(enc, buf, sizeof buf);
@@ -1279,14 +1236,11 @@ bool pyl_codec_tbl_enc(Str* enc, uint32_t uni, uint8_t out[4], int* out_len) {
   return true;
 }
 
-// ---- 进程边界转码（v0.13 台账③④）：编码驱动，内部恒 UTF-8 ----
-// 系统边界（文件名/环境变量等）↔ pyl str(UTF-8) 的唯一通道，实现归口本文件：
-//   Windows：宽字符 API 中转（UTF-16，flag=0 尽力转换 U+FFFD——永不挂死不硬失败）
-//   POSIX：按 preferred 编码字节级转码（UTF-8/ascii locale 直通零拷贝，否则 iconv 尽力）
-// 纯 C 缓冲签名（无 VM/GC 依赖）：结果 malloc、调用方 free
+// ---- 进程边界转码：编码驱动，内部恒 UTF-8 ----
+// 系统边界（文件名/环境变量等）↔ pyl str(UTF-8) 的唯一通道
 
 const char* pyl_preferred_encoding() {
-  // 进程级缓存（2026-11-24 裁定）：magic static 线程安全幂等，系统值进程内不变
+  // 进程级缓存：magic static 线程安全幂等，系统值进程内不变
 #ifdef _WIN32
   static const std::string name = [] {
     char buf[32];
@@ -1353,7 +1307,7 @@ static char* bconv(const char* s, size_t n, const char* from, const char* to, co
     out.append(buf, sizeof buf - outleft);
     if (r != (size_t)-1) continue;
     if (errno == EILSEQ) { out.append(rep); in++; inleft--; continue; }
-    if (errno == E2BIG && outleft != sizeof buf) continue;  // 缓冲写满：换一块接着转（原先 break → 进程边界转码被截断）
+    if (errno == E2BIG && outleft != sizeof buf) continue;
     break;  // EINVAL 截断 / 缓冲连一个字符都放不下
   }
   iconv_close(cd);
@@ -1373,4 +1327,3 @@ char* pyl_boundary_from_u8(const char* s, size_t n) {
 #endif
 
 }  // namespace pyl
-

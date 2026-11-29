@@ -1,15 +1,14 @@
 // methods.cpp — 内建类型方法表：str / list / dict / tuple / generator。
-// 调用约定（precall T_BOUND 展开）：ARG(0) 恒为 self，真实参数自 ARG(1) 起。
 
 #include "../pyl.h"
 #include "../nat_args.h"
-#include "../core/strfind.h"  // str 子串搜索原语（2026-11-28 CPython 3.15.2 fastsearch 移植）
+#include "../core/strfind.h"
 #include <string>
 #ifdef _WIN32
 #include <io.h>           // _fileno / _isatty
 #else
 #include <unistd.h>
-#define _fileno fileno    // POSIX：原先无条件包含 <io.h>，g++ 下编不过（2026-11-26 实测）
+#define _fileno fileno
 #define _isatty isatty
 #endif
 
@@ -31,13 +30,12 @@ static Dict* as_dict(VM& vm, Value v, const char* who) {
   return (Dict*)v_ptr(v);
 }
 
-// 方法表登记（2026-11-24 u32str 轮起对 u32str_methods.cpp 开放——声明见 pyl.h）
+// 方法表登记
 void reg_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {
   pyl_reg_native(vm, vm.method_tables[k], name, fn);
 }
 
-// 建 Native 并登记进任意 Dict 的唯一实身（字段先清：gc_alloc 不清零，半建对象被回收
-// 扫到时不读垃圾字段；到入 target 之间只有分配——不是 GC 点，无需挂根，2026-11-25 起）
+// 建 Native 并登记进任意 Dict 的唯一实身
 Native* pyl_reg_native(VM& vm, Dict* target, const char* name, NativeFn fn, void* user) {
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
   n->name = nullptr;
@@ -65,8 +63,7 @@ Native* pyl_reg_native(VM& vm, Dict* target, const char* name, NativeFn fn, void
   pyl_error(vm, EXC_VALUE, fallback_fmt, msg);
 }
 
-// ---------------- str ----------------
-// ---- Unicode 大小写（v0.12 #5）：码点级 utf8 工具 + 映射底座 ----
+// ---------------- str ---------------- ---- Unicode 大小写：码点级 utf8 工具 + 映射底座
 static uint32_t uc_dec(const char* p, const char* end, uint32_t* adv) {
   unsigned char b = (unsigned char)*p;
   if (b < 0x80) { *adv = 1; return b; }
@@ -75,7 +72,7 @@ static uint32_t uc_dec(const char* p, const char* end, uint32_t* adv) {
   if ((b & 0xF8) == 0xF0 && end - p >= 4) { *adv = 4; return ((b & 0x07) << 18) | ((p[1] & 0x3F) << 12) | ((p[2] & 0x3F) << 6) | (p[3] & 0x3F); }
   *adv = 1; return 0xFFFD;
 }
-// mode：0=upper 1=lower 2=title 专属回落 upper（title() 词首：title 映射优先，无则 upper）
+// mode：0=upper 1=lower 2=title 专属回落 upper（title 词首：title 映射优先，无则 upper）
 static void case_put(VM& vm, StrBuf& sb, uint32_t cp, int mode) {
   uint32_t fl;
   if (mode == 0) {
@@ -99,9 +96,7 @@ static void case_put(VM& vm, StrBuf& sb, uint32_t cp, int mode) {
   uint32_t n = pyl_utf8_enc(b, m);
   sb.put(vm, b, n);
 }
-// 向后是否还有 cased 字符（final sigma 判定：Unicode 语义=跳过 Case_Ignorable 后
-// 首个字符 cased 才算——遇非 ignorable 非 cased（如空格）即停；近似跳组合记号
-// 0x300-0x36F 区，更偏门 ignorable 记档不处理）
+// 向后是否还有 cased 字符（final sigma 判定：Unicode 语义=跳过 Case_Ignorable 后首个字符 cased 才算——遇非 ignorable 非 cased（如空格）即停；近似跳组合记号0x300-0x36F 区，更偏门 ignorable 记档不处理）
 static bool has_cased_after(const char* p, const char* e) {
   while (p < e) {
     uint32_t adv;
@@ -128,7 +123,7 @@ static void case_put_lower_ctx(VM& vm, StrBuf& sb, uint32_t cp, const char* p,
 static Str* str_map_case(VM& vm, Str* s, int mode) {
   StrBuf sb;
   sb.init();
-  SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
+  SbGuard sbg(vm, sb);
   const char* p = s->data;
   const char* e = p + s->len;
   bool prev_cased = false;
@@ -148,12 +143,9 @@ static Str* str_map_case(VM& vm, Str* s, int mode) {
 static Value m_str_upper(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Str* s = as_str(vm, MSELF, "upper");
-  return v_ptrv(str_map_case(vm, s, 0));   // v0.12 #5：码点级 full case mapping
+  return v_ptrv(str_map_case(vm, s, 0));
 }
-// isidentifier（A2，互操作规范审计轮）：镜像本引擎词法器标识符规则（lexer.cpp:35）——
-// 首字符 ASCII 字母/_/任意非 ASCII 码点（词法层按字节 ≥0x80 放行），续字符追加数字。
-// collections.namedtuple 的 rename 分支此前用脚本逐字符手写（仅 ASCII——与词法器
-// 相悖，非 ASCII 合法字段名会被误改 _N）
+// isidentifier（A2，互操作规范审计轮）
 static Value m_str_isidentifier(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)args_base; (void)nargs;
   Str* s = as_str(vm, MSELF, "isidentifier");
@@ -173,12 +165,8 @@ static Value m_str_isidentifier(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value m_str_lower(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Str* s = as_str(vm, MSELF, "lower");
-  return v_ptrv(str_map_case(vm, s, 1));   // v0.12 #5
+  return v_ptrv(str_map_case(vm, s, 1));
 }
-// strip 家族：mode 1=左 2=右 3=两侧；chars 缺省为空白集（ASCII 空白——此处按字节判与
-// 按码点判等价：多字节序列的续字节恒 ≥0x80，不落空白集）。
-// chars 给定时按**码点**成员匹配（2026-11-24 u32str 轮 Part A：此前按字节——
-// '二甲'.strip('丁') 把 '二' 的首字节（与 '丁' 同为 0xE4）当成员剥掉，产非法 UTF-8）
 static Str* strip_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
   Str* s = as_str(vm, MSELF, "strip");
   uint32_t b = 0, e = s->len;
@@ -194,8 +182,7 @@ static Str* strip_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
       }
       return false;
     };
-    // 左：整序列前进（uc_dec 恒 adv≥1，不挂死）；右：先回退到末码点起点
-    //（续字节逆聚，上限 4——非法序列下与正向步进同样"恒前进"）
+    // 左：整序列前进（uc_dec 恒 adv≥1，不挂死）；右：先回退到末码点起点（续字节逆聚，上限 4——非法序列下与正向步进同样"恒前进"）
     if (mode & 1)
       while (b < e) {
         uint32_t adv;
@@ -361,17 +348,13 @@ static Value m_str_join(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "join");
   (void)nargs;
   Str* s = as_str(vm, MSELF, "join");
-  // 两遍法（2026-11-28 用户裁定，m_u32_join 同形）：第一遍迭代归一入 Rooted 保活表
-  // 并测总量——pyl_strvalue 可重入（实例 __str__ 跑用户代码），元素跨迭代分配由
-  // parts 保活（替代旧单遍 ig.rebind 顶替链）；第二遍单次预置容量后纯 memcpy，
-  // 拷贝相零分配零 GC 窗
   IterGuard ig(vm, MARG(1));  // L3：迭代器+元素双根
   Rooted<List*> parts(vm, pyl_new_list(vm));
   uint64_t total = 0;
   bool first = true;
   Value out;
   while (true) {
-    KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前（piece 已入 parts）
+    KeepRelease kr(vm);
     if (!ig.next(&out)) break;
     Str* piece = pyl_strvalue(vm, out);
     list_push(vm, parts, v_ptrv(piece));
@@ -382,7 +365,7 @@ static Value m_str_join(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (total > 0x7FFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "join result too large");
   StrBuf sb;
   sb.init();
-  SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
+  SbGuard sbg(vm, sb);
   sb.need(vm, (uint32_t)total);  // 单次预置——后续 put 均为纯拷贝
   for (uint32_t i = 0; i < parts->size; i++) {
     Str* piece = (Str*)v_ptr(parts->items[i]);
@@ -397,7 +380,7 @@ static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Dict*) {
   List* out = pyl_new_list(vm);
   StrBuf sb;
   sb.init();
-  SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
+  SbGuard sbg(vm, sb);
   for (uint32_t i = 0; i < s->len; i++) {
     char c = s->data[i];
     if (c == '\r' || c == '\n') {
@@ -424,13 +407,8 @@ static Value m_str_replace(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (MNARG(3)) {
     if (!v_as_int64(vm, MARG(3), &count)) pyl_error(vm, EXC_TYPE, "replace count must be int");
   }
-  // 🔴 引擎有意分歧（2026-11-28 用户裁定）：空 from 返回原串，不随 CPython 的
-  // "每个码点边界（含两端）插 to"（'abc'.replace('','X')='XaXbXcX'）；该等价能力
-  // 由具名方法 insert_boundaries 提供（见下方）。差分模糊 fs1 须排除空 from 形态。
+  // 🔴 引擎有意分歧：空 from 返回原串，不随 CPython 的"每个码点边界（含两端）插 to"（'abc'.replace('','X')='XaXbXcX'）
   if (from->len == 0) return v_ptrv(s);
-  // 2026-11-28 str 快速搜索轮：CPython stringlib replace 同型两段式——先 FAST_COUNT
-  // 定匹配数（count=0/零命中/针长于主串 → 原串返回，免逐字节复制），再按
-  // FAST_SEARCH 命中跳段拷贝（非重叠，与计数口一致）
   int64_t maxcount = count < 0 ? INT64_MAX : count;
   int64_t matches = strfind::fastsearch(s->data, (int64_t)s->len, from->data,
                                         (int64_t)from->len, maxcount,
@@ -438,7 +416,7 @@ static Value m_str_replace(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (matches <= 0) return v_ptrv(s);
   StrBuf sb;
   sb.init();
-  SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
+  SbGuard sbg(vm, sb);
   uint32_t i = 0;
   for (int64_t done = 0; done < matches; done++) {
     int64_t hit = strfind::fastsearch(s->data + i, (int64_t)s->len - (int64_t)i,
@@ -452,9 +430,8 @@ static Value m_str_replace(VM& vm, uint32_t args_base, int nargs, Dict*) {
   sb.put(vm, s->data + i, s->len - i);
   return v_ptrv(sb.finish(vm, false));
 }
-// ---- find 族支撑（v0.13 台账①②修复轮）：str 码点单位 + start/end 生效 ----
-// 容错步进：非法/截断 UTF-8 → 1 字节前进（与 object.cpp utf8_decode 同策略，
-// str 不变量破口下恒前进不挂死）
+// ---- find 族支撑：str 码点单位 + start/end 生效 ----
+// 容错步进：非法/截断 UTF-8 → 1 字节前进（与 object.cpp utf8_decode 同策略，str 不变量破口下恒前进不挂死）
 static uint32_t sf_utf8_step(const char* p, const char* end) {
   unsigned char c = (unsigned char)*p;
   if (c < 0x80) return 1;
@@ -464,8 +441,6 @@ static uint32_t sf_utf8_step(const char* p, const char* end) {
     if (((unsigned char)p[i] & 0xC0) != 0x80) return 1;
   return need;
 }
-// （2026-11-28 str 快速搜索轮）sf_prev_cp 随 str_cp_scan_back 退役删除；
-// sf_mem_ascii 随 find/count 的 ASCII 快路径退役删除（fastsearch 全覆盖）。
 static int64_t sf_cplen(Str* s) {
   // ASCII 快路径（同 object.cpp str_cplen）：无高位字节时字节数即码点数
   for (uint32_t i = 0; i < s->len; i++)
@@ -486,8 +461,7 @@ static uint32_t sf_cp_to_byte(Str* s, uint32_t from, int64_t cps) {
   while (cps > 0 && bo < s->len) { bo += sf_utf8_step(s->data + bo, e); cps--; }
   return bo;
 }
-// 字节区间内码点数（UTF-8 续字节 0b10xxxxxx 不计）：字节级 fastsearch 命中偏移
-// → 码点下标的折算（一遍、分支弱依赖）
+// 字节区间内码点数（UTF-8 续字节 0b10xxxxxx 不计）：字节级 fastsearch 命中偏移→ 码点下标的折算（一遍、分支弱依赖）
 static int64_t sf_count_cp(const char* p, const char* e) {
   int64_t cps = 0;
   while (p < e) {
@@ -496,10 +470,7 @@ static int64_t sf_count_cp(const char* p, const char* e) {
   }
   return cps;
 }
-// insert_boundaries 核心（2026-11-28 用户裁定新增，引擎专有方法）：每个码点边界
-// （含两端，共 cps+1 槽）插 to，count 限插点数（负=全插、0=原串返回）。
-// 语义 ≡ CPython 的 s.replace('', to, count)——replace 本体对空 from 维持"返回
-// 原串"的有意分歧，该等价能力由此具名方法独家提供。
+// insert_boundaries 核心：每个码点边界（含两端，共 cps+1 槽）插 to，count 限插点数（负=全插、0=原串返回）。
 static Value str_insert_boundaries(VM& vm, Str* s, Str* to, int64_t count) {
   int64_t maxc = count < 0 ? INT64_MAX : count;
   if (maxc <= 0 || to->len == 0) return v_ptrv(s);
@@ -541,19 +512,11 @@ void find_window_args(VM& vm, uint32_t args_base, int nargs, int64_t n,
   if (s0 < 0) s0 += n;
   if (e0 < 0) e0 += n;
   if (s0 < 0) s0 = 0;
-  // 2026-11-28 对齐 CPython ADJUST_INDICES（unicodeobject.c）：正 start 不钳到 n。
-  // start>len 时由各消费者的 en<st 守卫出 -1/0/False（差分模糊 fs1 揭示：空针
-  // find('',4) 须 -1、count('',4) 须 0、startswith('',4) 须 False——旧钳位会误报
-  // 3/1/True；非空针两种钳位同出 -1，无行为差）
   if (e0 < 0) e0 = 0;
   if (e0 > n) e0 = n;
   *st = s0; *en = e0;
 }
-// find 族 / startswith 族窗口取参 + 码点→字节区间（2026-11-28 批次5A）。快路径：未给 start/end
-// 且调用方声明整串可用（whole_ok）时，字节区间直接取整串——跳过 sf_cplen 与 sf_cp_to_byte 步行
-// 到尾。原先 find 族每次三趟全串（码点计数、码点步行、fastsearch），startswith 同构；
-// 1MB 串上 2 万次 startswith('x') 实测 15 秒（CPython 0.3 毫秒）。快路径下 st=en=0：
-// 空针分支要读 en（返回窗内码点数），故空针不得走快路径；en<st 守卫在 0/0 下恒不命中，正确
+// find 族 / startswith 族窗口取参 + 码点→字节区间。
 static void find_window(Str* s, VM& vm, uint32_t args_base, int nargs, const char* who,
                         bool whole_ok, int64_t* st, int64_t* en, uint32_t* bs, uint32_t* be) {
   *st = 0; *en = 0; *bs = 0; *be = s->len;
@@ -562,9 +525,7 @@ static void find_window(Str* s, VM& vm, uint32_t args_base, int nargs, const cha
   *bs = sf_cp_to_byte(s, 0, *st);
   *be = sf_cp_to_byte(s, *bs, *en - *st);
 }
-// startswith/endswith：接受 str 或 tuple（任一命中即真）；v0.13 补 start/end 窗（码点单位）。
-// bs/be=窗口的字节区间，由调用方算一次（元组实参不逐候选重算）；st/en=码点窗口，
-// 仅剩 en<st 守卫在用（start 超长时空串也须 False，见 find_window_args 头注）
+// startswith/endswith：接受 str 或 tuple（任一命中即真）
 static bool str_prefix_match_w(Str* s, Value arg, bool front, int64_t st, int64_t en,
                                uint32_t bs, uint32_t be) {
   if (en < st) return false;
@@ -622,8 +583,7 @@ static Value m_str_removesuffix(VM& vm, uint32_t args_base, int nargs, Dict*) {
     return v_ptrv(pyl_str_new(vm, s->data, s->len - p->len, false));
   return v_ptrv(s);
 }
-// partition/rpartition 公共体（u32_partition_impl 同型参数化）：rev=true 自右向左
-// 找分隔符；未命中返回 (s, '', '') / ('', '', s)——CPython 同
+// partition/rpartition 公共体（u32_partition_impl 同型参数化）：rev=true 自右向左找分隔符
 static Value str_partition_impl(VM& vm, uint32_t args_base, int nargs, bool rev) {
   const char* who = rev ? "rpartition" : "partition";
   MNEED(1, who);
@@ -631,8 +591,6 @@ static Value str_partition_impl(VM& vm, uint32_t args_base, int nargs, bool rev)
   Str* s = as_str(vm, MSELF, who);
   Str* sep = as_str(vm, MARG(1), who);
   if (sep->len == 0) pyl_error(vm, EXC_VALUE, "empty separator");
-  // 2026-11-28 str 快速搜索轮：两向朴素扫描 → fastsearch（切片基址为字节偏移，
-  // 无码点折算）
   int64_t found = strfind::fastsearch(s->data, (int64_t)s->len, sep->data,
                                       (int64_t)sep->len, INT64_MAX,
                                       rev ? strfind::FAST_RSEARCH : strfind::FAST_SEARCH);
@@ -647,7 +605,7 @@ static Value str_partition_impl(VM& vm, uint32_t args_base, int nargs, bool rev)
     b = sep->data; bn = sep->len;
     c = s->data + found + sep->len; cn = s->len - (uint32_t)found - sep->len;
   }
-  // 构造窗（2026-11-23）：三 fresh 切片互为无根窗（后建者分配点可收先建者）
+  // 构造窗：三 fresh 切片互为无根窗（后建者分配点可收先建者）
   Value parts[3] = {v_ptrv(pyl_str_new(vm, a, an, false)),
                     v_ptrv(pyl_str_new(vm, b, bn, false)),
                     v_ptrv(pyl_str_new(vm, c, cn, false))};
@@ -666,18 +624,15 @@ static Value m_str_zfill(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* s = as_str(vm, MSELF, "zfill");
   int64_t w;
   if (!v_as_int64(vm, MARG(1), &w)) pyl_error(vm, EXC_TYPE, "zfill width must be int");
-  // 宽度按码点（2026-11-24 u32str 轮 Part A：此前误比字节数——"中".zfill(3) 不补零）
   uint32_t cplen = pyl_str_cplen(s);
-  // P1（2026-11-28 全量审查）：原 w > 4096 静默返回原串——'9'.zfill(5000) 得 '9'（CPython
-  // 产出 5000 字符）。上限对齐 % 路径（PCT_FIELD_MAX = 16 Mi，strconv.cpp:301）：域内正确
-  // 填充，超限报同款 ValueError
+  // P1：原 w > 4096 静默返回原串——'9'.zfill(5000) 得 '9'（CPython产出 5000 字符）。
   if (w <= (int64_t)cplen) return v_ptrv(s);
   if (w > (1 << 24)) pyl_error(vm, EXC_VALUE, "width too large (max %d)", 1 << 24);
   bool neg = s->len > 0 && (s->data[0] == '-' || s->data[0] == '+');
   char sign = neg ? s->data[0] : 0;
   StrBuf sb;
   sb.init();
-  SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
+  SbGuard sbg(vm, sb);
   if (sign) sb.putc1(vm, sign);
   for (int64_t i = 0; i < w - (int64_t)cplen; i++) sb.putc1(vm, '0');
   sb.put(vm, s->data + (neg ? 1 : 0), s->len - (neg ? 1 : 0));
@@ -689,9 +644,6 @@ static Value just_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
   Str* s = as_str(vm, MSELF, "ljust");
   int64_t w;
   if (!v_as_int64(vm, MARG(1), &w)) pyl_error(vm, EXC_TYPE, "width must be int");
-  // 填充符：恰 1 码点（1-4 字节整序列复制；2026-11-24 u32str 轮 Part A：此前只取
-  // 首字节——'x'.ljust(5, '中') 补出 4 个孤立 0xE4，且多字符填充符不报错）。实参转换
-  // 期的校验先于宽度判断（CPython convert_uc4 同序：width ≤ len 时非法填充符照抛）
   const char* fillp = " ";
   uint32_t filln = 1;
   if (MNARG(2)) {
@@ -702,14 +654,13 @@ static Value just_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
     filln = f->len;
   }
   (void)nargs;
-  uint32_t cplen = pyl_str_cplen(s);  // 宽度按码点（同 zfill：此前误比字节数）
-  // P1（2026-11-28 全量审查）：同 zfill——w > 4096 静默返回原串改为 16 Mi 域内正确填充、
-  // 超限报错（对齐 % 路径 PCT_FIELD_MAX 口径）
+  uint32_t cplen = pyl_str_cplen(s);
+  // P1：同 zfill——w > 4096 静默返回原串改为 16 Mi 域内正确填充、超限报错（对齐 % 路径 PCT_FIELD_MAX 口径）
   if (w <= (int64_t)cplen) return v_ptrv(s);
   if (w > (1 << 24)) pyl_error(vm, EXC_VALUE, "width too large (max %d)", 1 << 24);
   StrBuf sb;
   sb.init();
-  SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
+  SbGuard sbg(vm, sb);
   int64_t pad = w - (int64_t)cplen;
   auto putfill = [&](int64_t n) {
     for (int64_t i = 0; i < n; i++) sb.put(vm, fillp, filln);
@@ -721,10 +672,7 @@ static Value just_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
     putfill(pad);
     sb.put(vm, s->data, s->len);
   } else {
-    // 左补位 = pad/2 + (pad & width & 1)：CPython unicode_center 同式——奇数余量的
-    // 落侧随 width 奇偶（'ab'.center(5) → '**ab*'；'abc'.center(6) → '*abc**'）。
-    // 此前恒 pad/2（右多一），与 CPython 不符。🔴 format 的 ^ 对齐在 CPython 是另一条
-    // 规则（恒 pad/2，strconv.cpp）——同名"居中"两处规则不同，勿统一
+    // 左补位 = pad/2 + (pad & width & 1)
     int64_t left = pad / 2 + (pad & w & 1);
     putfill(left);
     sb.put(vm, s->data, s->len);
@@ -743,11 +691,11 @@ static Value m_str_center(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 // 大小写变换与判定（ASCII 语义；非 ASCII 字节原样）
 static Value m_str_title(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  (void)nargs;   // v0.12 #5：词首 titlecase（title 专属映射优先，Lt 特例如 Ǆ→ǅ；
-  Str* s = as_str(vm, MSELF, "title");   // 无则 upper），词内 lower；cased 判定 Unicode 级
+  (void)nargs;
+  Str* s = as_str(vm, MSELF, "title");   // 无则 upper
   StrBuf sb;
   sb.init();
-  SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
+  SbGuard sbg(vm, sb);
   const char* p = s->data;
   const char* e = p + s->len;
   bool prev_cased = false;
@@ -771,12 +719,12 @@ static Value m_str_title(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(sb.finish(vm, false));
 }
 static Value m_str_capitalize(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  (void)nargs;   // v0.12 #5：首码点 upper（full）+ 其余 lower（full）
+  (void)nargs;
   Str* s = as_str(vm, MSELF, "capitalize");
   if (s->len == 0) return v_ptrv(pyl_str_new(vm, "", 0, false));
   StrBuf sb;
   sb.init();
-  SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
+  SbGuard sbg(vm, sb);
   const char* p = s->data;
   const char* e = p + s->len;
   bool first = true;
@@ -795,11 +743,11 @@ static Value m_str_capitalize(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(sb.finish(vm, false));
 }
 static Value m_str_swapcase(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  (void)nargs;   // v0.12 #5：cased 字符取反形态（upper 形态→lower full；其余 cased→upper full）
+  (void)nargs;
   Str* s = as_str(vm, MSELF, "swapcase");
   StrBuf sb;
   sb.init();
-  SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
+  SbGuard sbg(vm, sb);
   const char* p = s->data;
   const char* e = p + s->len;
   bool prev_cased = false;
@@ -824,8 +772,7 @@ static Value m_str_swapcase(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return v_ptrv(sb.finish(vm, false));
 }
-// is* 判定（空串恒 False；isdigit/alpha/alnum/space 维持 ASCII 范围——Unicode 数值/
-// 字母判定非本轮范围记档；isupper/islower/istitle 为 Unicode 码点级，v0.12 #5）
+// is* 判定
 static Value m_str_isXX(VM& vm, uint32_t args_base, int nargs, Dict*, int which) {
   (void)nargs;
   Str* s = as_str(vm, MSELF, "isdigit");
@@ -881,13 +828,8 @@ static Value m_str_isalpha(VM& vm, uint32_t args_base, int nargs, Dict*) { retur
 static Value m_str_isalnum(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 2); }
 static Value m_str_isspace(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 3); }
 static Value m_str_isupper(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 4); }
-static Value m_str_istitle(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 7); }  // v0.12 #5（此前未注册）
+static Value m_str_istitle(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 7); }
 static Value m_str_islower(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 5); }
-// find 语义核心（str 全码点单位；空针=CPython 钳位边界语义）。
-// 2026-11-28 str 快速搜索轮：字节级 strfind::fastsearch（BMH+布隆/长针 two-way，
-// CPython 3.15.2 同型分派）接管正反两向；ASCII 快路径与 str_cp_scan_fwd/back
-// 随之退役——字节级搜索对非 ASCII 同样安全（UTF-8 自同步：合法针首字节不可能
-// 是续字节，全字匹配必落码点边界），命中偏移统一经 sf_count_cp 折算码点下标。
 static int64_t str_find_impl(Str* s, Str* sub, int64_t st, int64_t en, uint32_t bs, uint32_t be,
                              bool rev) {
   if (sub->len == 0) {
@@ -936,30 +878,26 @@ static Value m_str_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
   find_window(s, vm, args_base, nargs, "count", sub->len != 0, &st, &en, &bs, &be);
   if (en < st) return pyl_int(vm, 0);
   if (sub->len == 0) return pyl_int(vm, en - st + 1);  // CPython：空针=窗内码点数+1
-  // 2026-11-28 str 快速搜索轮：字节级 fastsearch FAST_COUNT（非重叠）。计数无
-  // 码点折算；n<m 时返回 -1（不可能命中）归零
   int64_t r = strfind::fastsearch(s->data + bs, (int64_t)(be - bs), sub->data,
                                   (int64_t)sub->len, INT64_MAX, strfind::FAST_COUNT);
   return pyl_int(vm, r < 0 ? 0 : r);
 }
-// str.format 核心（2026-11-24 u32str 轮自 m_str_format 拆出：u32str.format 经 to_str 复用
-// 同一简化语法——{}/{0}/{name}/{:.spec}；不支持 {0.attr} 与 !r）。ARG(0)=self，实参自 1 起
+// str.format 核心。ARG(0)=self，实参自 1 起
 Str* str_format_impl(VM& vm, Str* s, uint32_t args_base, int nargs, Dict* kw) {
-  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);  // 跨 format_value(__format__/__str__) 保活 kw（第二轮审核 Crit-1）
+  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
   StrBuf sb;
   sb.init();
-  SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
+  SbGuard sbg(vm, sb);
   int auto_idx = 1;  // ARG(0)=self
   uint32_t i = 0;
   while (i < s->len) {
     if (s->data[i] == '{') {
       if (i + 1 < s->len && s->data[i + 1] == '{') { sb.putc1(vm, '{'); i += 2; continue; }
-      // 保活表释放点（2026-11-25）：一个占位符一轮——format_value（可经 __format__ 跑用户
-      // 代码）的说明串与产物在分支结束时放掉；不放在循环体顶部，免得每个字面字符都付一次
+      // 保活表释放点：一个占位符一轮——format_value（可经 __format__ 跑用户代码）的说明串与产物在分支结束时放掉
       KeepRelease kr(vm);
       uint32_t j = i + 1;
       std::string key, spec;
-      char conv = 0;  // 转换符（M-2：CPython 的 !r/!s/!a，位于说明串之前——typing 弃用模板用 {name!r}）
+      char conv = 0;
       while (j < s->len && s->data[j] != '}' && s->data[j] != ':' && s->data[j] != '!') {
         key.push_back(s->data[j]);
         j++;
@@ -998,8 +936,7 @@ Str* str_format_impl(VM& vm, Str* s, uint32_t args_base, int nargs, Dict* kw) {
             pyl_error(vm, EXC_KEY, "'%s'", key.c_str());
         }
       }
-        // 转换符先于说明串应用（CPython：format(repr(v), spec)——!r 后接对齐说明串作用于
-        // repr 串）。!s/!a 经 builtins 的 str/ascii 调用（可跑用户 __str__——本轮 KeepRelease 内）
+        // 转换符先于说明串应用（CPython：format(repr(v), spec)——!r 后接对齐说明串作用于repr 串）。
         if (conv) {
           if (conv == 'r') {
             v = v_ptrv(pyl_repr(vm, v));
@@ -1011,8 +948,7 @@ Str* str_format_impl(VM& vm, Str* s, uint32_t args_base, int nargs, Dict* kw) {
             v = pyl_call(vm, cfn, cargs, 1);
           }
         }
-        // 说明串与格式化产物都要跨 format_value（可经 __format__ 钩子跑用户代码——GC
-        // 点）保活；说明串在用完之前仅 C 局部持有（驻留表非 GC 根）
+        // 说明串与格式化产物都要跨 format_value（可经 __format__ 钩子跑用户代码——GC点）保活
         Rooted<Str*> spec_s(vm, pyl_str_new(vm, spec.data(), (uint32_t)spec.size(), false));
         Str* sv = format_value(vm, v, spec_s);
         sb.put(vm, sv->data, sv->len);
@@ -1029,7 +965,7 @@ static Value m_str_format(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return v_ptrv(str_format_impl(vm, as_str(vm, MSELF, "format"), args_base, nargs, kw));
 }
 
-// ---------------- list ----------------
+// ---------------- list ----
 static Value m_list_append(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "append");
   (void)nargs;
@@ -1040,14 +976,11 @@ static Value m_list_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "extend");
   (void)nargs;
   List* l = as_list(vm, MSELF, "extend");
-  // 源是 list/tuple（精确类型，无用户代码）：一次预留 + memcpy（list_extend_bulk 带写屏障；
-  // 2026-11-28 批次5A-A10②）。其余可迭代对象走下方逐元素路径
   if (v_is_ptr(MARG(1)) && (v_ptr(MARG(1))->tt == T_LIST || v_ptr(MARG(1))->tt == T_TUPLE)) {
     list_extend_bulk(vm, l, MARG(1));
     return VAL_NONE;
   }
-  // R6 同类窗收编（2026-11-24 csv 轮审计）：裸 it（容器源=现造 T_ITER / 脚本 __iter__
-  // 现造迭代器）无根跨 iternext——__next__ 内的 gc_check 可扫
+  // R6 同类窗收编：裸 it（容器源=现造 T_ITER / 脚本 __iter__现造迭代器）无根跨 iternext——__next__ 内的 gc_check 可扫
   IterGuard ig(vm, MARG(1));
   Value out;
   while (true) {
@@ -1060,9 +993,7 @@ static Value m_list_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static void list_make_room(VM& vm, List* l) {
   if (l->size == l->cap) {
     uint32_t nc = l->cap ? l->cap * 2 : 8;
-    // 纪律修复（2026-11-23）：裸 realloc 失败即覆写旧 items（泄漏不可恢复）+
-    // cap 已抬升 → 后续 nullptr 偏移写。改走 pyl_realloc_checked（失败抛 MemoryError，
-    // 旧块契约保全；list_push 同型）
+    // 纪律修复：裸 realloc 失败即覆写旧 items（泄漏不可恢复）+ cap 已抬升 → 后续 nullptr 偏移写。
     l->items = (Value*)pyl_realloc_checked(vm, l->items, l->cap * sizeof(Value), nc * sizeof(Value));
     l->cap = nc;
   }
@@ -1128,9 +1059,6 @@ static Value m_list_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
     Value elem = l->items[i];
     pe.rebind(elem);
     if (pyl_eq(vm, elem, MARG(1))) {
-      // pyl_eq 跑了用户 __eq__：它可能已经改了这张表（清空 / 缩短）。不复查则 (l->size - i - 1)
-      // 在 uint32 下回绕成 0xFFFFFFFF，memmove 长度约 34 GB（2026-11-25，审核报告"致命 23"）。
-      // 元素已不在表里：视作已删除（CPython 同——不报 "not in list"）
       if (i >= l->size) return VAL_NONE;
       memmove(l->items + i, l->items + i + 1, (l->size - i - 1) * sizeof(Value));
       l->size--;
@@ -1163,19 +1091,8 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   }
   uint32_t sz = l->size;
   if (sz < 2) return VAL_NONE;
-  // 【审计 P0 2026-11-22】键缓存+归并缓冲全数改 pinned GC List：key 函数与比较器
-  // __lt__ 在指令边界打 gc_check，裸 malloc 数组里的 Value 无根即被收（307
-  // cmp_to_key 压测崩真因——奇数趟 src=titem/tkey 时值仅存于裸数组）。items 亦
-  // 快照入 List：keyf/比较器中途变更列表时算法全程不触 l->items，写回前以尺寸
-  // 哨兵检测（增删必改尺寸），CPython "list modified during sort" 同型
-  // 【2026-11-23 水位化】四 pin 句柄收编为单水位（余量迁移轮①）：分配前取
-  // frame、逐个 gc_pin 不留句柄，unpin_frame 一次清 [pf, top)——setjmp 异常
-  // 路径的手工摘除簿记整体退役（两路出口统一退水位）
   uint32_t pf = gc_pin_frame(vm);
-  gc_pin(vm, keyf);  // 跨 key() / __lt__ 回调保活 key 函数（**d 清表 / CALL_LIST 覆盖 kreg 防 UAF；第二轮审核 Crit-1）
-  // 四个缓冲建即钉（帧级水位统一回收）：它们要跨下面的 key 函数调用与比较
-  //（pyl_call/pyl_cmp——GC 点）。历史：2026-11-24 u32str 轮（emergency 回收时期）曾因
-  // "先全部建完再挂根"出过 sorted() 错序，现分配点不再是 GC 点，保留下来只为跨重入
+  gc_pin(vm, keyf);  // 跨 key / __lt__ 回调保活 key 函数
   List* snap = pyl_new_list(vm);
   gc_pin(vm, v_ptrv(snap));
   List* keys_l = pyl_new_list(vm);
@@ -1195,8 +1112,7 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Value* titem = ti->items;
   Value* tkey = tk->items;
   memcpy(items, l->items, sz * sizeof(Value));  // 快照（此处无用户代码窗口）
-  // key 函数/比较器可能抛异常（longjmp）：缓冲为 GC 托管 List（无需手清），
-  // 水位在重抛前退回（防过度保活）——setjmp 两路出口统一走下方 unpin_frame
+  // key 函数/比较器可能抛异常（longjmp）：缓冲为 GC 托管 List（无需手清），水位在重抛前退回（防过度保活）——setjmp 两路出口统一走下方 unpin_frame
   jmp_buf sort_jb;
   jmp_buf* volatile saved_recover = vm.recover;
   Coroutine* volatile entry_co = vm.co;
@@ -1212,15 +1128,13 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   } else {
     vm.recover = &sort_jb;
     // nokeep: 本函数带本地 setjmp（禁 RAII）。更要注意：下面把 key 直接写进缓冲 List、没有
-    // 写屏障（已知问题.md：List 晋升后会收走年轻 key）——pyl_call 收养进保活表的 key 恰好
-    // 掩护了它。修那处之前不能在这里放掉表项
+    // 写屏障（已知问题.md：List 晋升后会收走年轻 key）——pyl_call 收养进保活表的 key 恰好掩护了它。
     for (uint32_t i = 0; i < sz; i++) {
       keys[i] = keyf == VAL_NONE ? items[i] : pyl_call(vm, keyf, &items[i], 1);
       if (l->size != sz) pyl_error(vm, EXC_VALUE, "list modified during sort");
     }
-    // ---- Timsort 主干（2026-11-28 批次4）：run 检测 + minrun + 二分插入扩展 + run 栈自然归并
-    //（无 gallop——正确性与近有序 O(n) 不依赖它；宽度倍增归并就此退役）。稳定/key 缓存/
-    // 改动检测协议全保留：dcmp 每次比较后照查尺寸哨兵；等值恒取左（含 NaN c==2 按 0 处理）
+    // ---- Timsort 主干：run 检测 + minrun + 二分插入扩展 + run 栈自然归并 ----
+    // 。稳定/key 缓存/改动检测协议全保留：dcmp 每次比较后照查尺寸哨兵；等值恒取左（含 NaN c==2 按 0 处理）
     auto dcmp = [&](Value a, Value b) -> int {
       int c = pyl_cmp(vm, a, b);
       if (l->size != sz) pyl_error(vm, EXC_VALUE, "list modified during sort");
@@ -1355,7 +1269,7 @@ static Value m_list_copy(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(out);
 }
 
-// ---------------- dict ----------------
+// ---------------- dict ----
 static Value m_dict_get(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "get");
   Dict* d = as_dict(vm, MSELF, "get");
@@ -1389,7 +1303,6 @@ static Value m_dict_setdefault(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 static Value m_dict_update(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Dict* d = as_dict(vm, MSELF, "update");
-  // P1（2026-11-28 全量审查）：kw 形参原先未接——d.update(x=1) 静默丢全部关键字实参
   if (MNARG(1)) {  // 位置实参（映射/键值对序列）在前，关键字实参后应用（CPython dict.update 同序）
   Value src_v = MARG(1);
   // mappingproxy（类 __dict__ 视图）是映射：按底层字典（视图留在实参槽上保活）
@@ -1399,11 +1312,8 @@ static Value m_dict_update(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (v_is_ptr(src_v) && v_ptr(src_v)->tt == T_DICT) {
     Dict* src = (Dict*)v_ptr(src_v);
     for (uint32_t i = 0; i < src->esize; i++) {
-      KeepRelease kr(vm);  // 保活表释放点（2026-11-25）
+      KeepRelease kr(vm);
       if (src->entries[i].k == VAL_UNDEF) continue;
-      // 键、值先按位拷出并钉住（2026-11-25，审核报告"致命 28"）：下面 dict_set 会跑键的
-      // __hash__ / __eq__——用户代码期间可能把这个条目从 src 删掉，只存在于 C 局部里的值
-      // 随 GC 被回收后存进 d
       Value k = src->entries[i].k, v = src->entries[i].v;
       PinGuard pk(vm, k);
       PinGuard pv(vm, v);
@@ -1422,8 +1332,7 @@ static Value m_dict_update(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     }
   }
   }  // MNARG(1) 位置实参分支收口
-  // 关键字实参：与上面映射分支同款防重入（dict_set 跑键 __hash__/__eq__ 期间用户代码
-  // 可改写 kw——逐条按位拷出钉住；遍历一律 esize）
+  // 关键字实参：与上面映射分支同款防重入（dict_set 跑键 __hash__/__eq__ 期间用户代码可改写 kw——逐条按位拷出钉住；遍历一律 esize）
   if (kw) {
     for (uint32_t i = 0; i < kw->esize; i++) {
       KeepRelease kr(vm);
@@ -1439,11 +1348,7 @@ static Value m_dict_update(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 static Value m_dict_pop(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "pop");
   Dict* d = as_dict(vm, MSELF, "pop");
-  // 定位一次、按当时的下标删（2026-11-25，审核报告"致命 28"）：原先 dict_get 取出值后 dict_del
-  // 重新查找——又跑一遍键的 __hash__ / __eq__，用户代码里 d.clear() + gc.collect() 之后，
-  // 取出的值已被回收，原样返回给调用方（投毒档得 <object>）。
-  // 定位之后不再有用户代码：dict_del_at 不重入、分配点不是 GC 点，返回值由调用指令直接写回
-  // 寄存器——取出的值不需要钉
+  // 定位一次、按当时的下标删：原先 dict_get 取出值后 dict_del重新查找
   int32_t ei = dict_find_index(vm, d, MARG(1));  // 本函数唯一一次用户代码
   if (ei >= 0) {
     Value vv = d->entries[ei].v;
@@ -1460,8 +1365,7 @@ static Value m_dict_popitem(VM& vm, uint32_t args_base, int nargs, Dict*) {
   for (int64_t i = (int64_t)d->esize - 1; i >= 0; i--) {  // nokeep: 按下标删 + 建元组，全程不跑用户代码
     if (d->entries[i].k == VAL_UNDEF) continue;
     Value kv[2] = {d->entries[i].k, d->entries[i].v};
-    // 按下标删，不再跑键的 __hash__（同 m_dict_pop）——原先为了跨那次重入而钉住 kv，
-    // 现在没有 GC 点可跨（trav_check R14）
+    // 按下标删，不再跑键的 __hash__（同 m_dict_pop）
     dict_del_at(vm, d, (uint32_t)i);
     return v_ptrv(pyl_new_tuple(vm, kv, 2));
   }
@@ -1470,8 +1374,6 @@ static Value m_dict_popitem(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value m_dict_clear(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Dict* d = as_dict(vm, MSELF, "clear");
-  // 直接释放（2026-11-25）：原先按下标遍历逐个 dict_del——删到第 10 个触发压缩 rehash，
-  // 下标越过被搬走的幸存条目，≥10 个元素的字典只删掉一半（见 dict_clear 注释）
   dict_clear(vm, d);
   return VAL_NONE;
 }
@@ -1481,8 +1383,7 @@ static Value m_dict_copy(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Rooted<Dict*> out(vm, pyl_new_dict(vm));  // L3：构造窗挂根（实例键 __hash__/__eq__ 重入）
   for (uint32_t i = 0; i < d->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
     if (d->entries[i].k == VAL_UNDEF) continue;
-    // 键、值先按位拷出并钉住：dict_set 跑键的 __hash__ / __eq__ 期间，源字典里的这个条目
-    // 可能被用户代码删掉（同 m_dict_update）
+    // 键、值先按位拷出并钉住：dict_set 跑键的 __hash__ / __eq__ 期间，源字典里的这个条目可能被用户代码删掉（同 m_dict_update）
     Value k = d->entries[i].k, v = d->entries[i].v;
     PinGuard pk(vm, k);
     PinGuard pv(vm, v);
@@ -1491,18 +1392,14 @@ static Value m_dict_copy(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(out);
 }
 
-// ---- mappingproxy 的方法（typing 轮 3d-2）：self 是只读视图，把栈上的 self 槽临时换成它包的
+// ---- mappingproxy 的方法（typing 轮 3d-2）：self 是只读视图，把栈上的 self 槽临时换成它包的 ----
 // 底层字典、调对应的 dict 方法、再换回来——逻辑完全复用，不会出现两份实现不一致。
-// 底层字典在调用期间存活：调用者持有视图（栈上），视图的 GC 标记覆盖它。
-// CPython 的 mappingproxy 只有这几个方法 + keys/values/items 视图：update/pop/setdefault/clear
-// 不存在（AttributeError），只读性由此保证
 static Dict* mp_self_dict(VM& vm, Value s) {
   if (!(v_is_ptr(s) && v_ptr(s)->tt == T_MAPPINGPROXY))
     pyl_error(vm, EXC_TYPE, "descriptor 'method' of 'mappingproxy' object needs an argument");
   return ((MappingProxy*)v_ptr(s))->d;
 }
-// 把 self 槽换成底层字典后调 dict 方法 fn。pyl_error 是 longjmp——换回 self 的那步不会执行，
-// 但那一帧随即被丢弃，栈槽的旧值无人再读
+// 把 self 槽换成底层字典后调 dict 方法 fn。
 static Value mp_forward(VM& vm, uint32_t args_base, int nargs, Dict* kw,
                        Value (*fn)(VM&, uint32_t, int, Dict*)) {
   Dict* d = mp_self_dict(vm, MSELF);
@@ -1525,15 +1422,14 @@ static Value m_mp_copy(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return mp_forward(vm, args_base, nargs, kw, m_dict_copy);
 }
 
-// ---------------- memoryview（本次轮）----------------
+// ---------------- memoryview（本次轮） ----
 // C 序（fortran=true 时列主序）拉平为新 Bytes：tobytes/hex 的公共底座。
-// 1 维 C/F 同序（逻辑下标序）；连续 1 维整段 memcpy 快路径
 static Bytes* mv_to_bytes_flat(VM& vm, MemView* m, bool fortran) {
   uint64_t total = (uint64_t)m->len * m->itemsize;
   Bytes* out = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + (size_t)total);
   out->len = (uint32_t)total;
   if (m->len == 0) {
-    out->hash = 0;  // 惰性（批次5B-B3）
+    out->hash = 0;
     return out;
   }
   if ((m->contig & 1) && !fortran) {
@@ -1559,11 +1455,10 @@ static Bytes* mv_to_bytes_flat(VM& vm, MemView* m, bool fortran) {
       memcpy(w + (size_t)i * m->itemsize, p, m->itemsize);
     }
   }
-  out->hash = 0;  // 惰性（批次5B-B3）
+  out->hash = 0;
   return out;
 }
-// ND 嵌套 tolist：递归子层与 unpack 只做纯分配（gc_alloc/list_push 扩容不收集；分配失败
-// 走 longjmp）——本层 l 持有期间无收集点，无需 pin（R14 核实）
+// ND 嵌套 tolist：递归子层与 unpack 只做纯分配（gc_alloc/list_push 扩容不收集；分配失败走 longjmp）
 static Value mv_tolist_rec(VM& vm, MemView* m, int dim, const uint8_t* base) {
   List* l = pyl_new_list(vm);
   int64_t n = mv_shape(m)[dim];
@@ -1621,8 +1516,7 @@ static Value m_mv_release(VM& vm, uint32_t args_base, int nargs, Dict*) {
     m->released = 1;
     if (v_is_ptr(m->owner) && v_ptr(m->owner)->tt == T_BYTEARRAY)
       ((ByteArray*)v_ptr(m->owner))->exports--;
-    // 清陈旧引用：data 不可再指向基缓冲（released 后一律 ValueError，CPython 同——
-    // 实测 3.15.2 mv.obj 亦 raise），owner 清空后 gc_free_memview 也不会二次递减
+    // 清陈旧引用：data 不可再指向基缓冲，owner 清空后 gc_free_memview 也不会二次递减
     m->owner = VAL_NONE;
     m->data = nullptr;
   }
@@ -1644,7 +1538,7 @@ static Value m_mv_enter(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value m_mv_exit(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return m_mv_release(vm, args_base, nargs, nullptr);
 }
-// 显式 dunder 属性访问的包装（m.__len__() 等；协议运算走 object.cpp 咽喉点不经方法表）
+// 显式 dunder 属性访问的包装（m.__len__ 等；协议运算走 object.cpp 咽喉点不经方法表）
 static Value m_mv_dunder_len(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   return pyl_int(vm, (int64_t)pyl_len(vm, MSELF));
@@ -1719,8 +1613,7 @@ static Value m_mv_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   pyl_error(vm, EXC_VALUE, "memoryview.index(x): x not found");
 }
-// hex(sep=None, bytes_per_sep=1)：非连续先 C 序拉平（CPython 同）；组边界——bps>0 自右数、
-// bps<0 自左数，|bps| >= nbytes 无分隔（CPython pystrhex 同款）
+// hex(sep=None, bytes_per_sep=1)：非连续先 C 序拉平（CPython 同）
 static Value m_mv_hex(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MemView* m = (MemView*)v_ptr(MSELF);
   mv_check_live(vm, m);
@@ -1753,8 +1646,7 @@ static Value m_mv_hex(VM& vm, uint32_t args_base, int nargs, Dict*) {
   SbGuard sbg(vm, sb);
   uint32_t n = flat->len;
   for (uint32_t i = 0; i < n; i++) {
-    // sep 在字节 i 之前输出 = "i-1 之后的组边界"。bps>0 自右数：i-1 之后剩 n-i 字节须整组；
-    // bps<0 自左数：i 是整组首位（i % 组距 == 0）。|组距| >= n 无分隔（CPython pystrhex 同款）
+    // sep 在字节 i 之前输出 = "i-1 之后的组边界"。
     if (sep >= 0 && i > 0 && bps != 0) {
       uint64_t a = bps < 0 ? (uint64_t)-bps : (uint64_t)bps;
       if (a < n) {
@@ -1768,8 +1660,7 @@ static Value m_mv_hex(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return v_ptrv(sb.finish(vm, false));
 }
-// cast(format[, shape])：新视图共享基（self 不动）。校验序同 CPython cast_to_1D/cast_to_ND；
-// 'Zf'/'Zd' 与 x/s/p 在"原生格式"检查处拒收（本引擎无 complex——偏差记档）
+// cast(format[, shape])：新视图共享基（self 不动）。
 static Value m_mv_cast(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   MemView* m = (MemView*)v_ptr(MSELF);
   mv_check_live(vm, m);
@@ -1827,10 +1718,7 @@ static Value m_mv_cast(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       pyl_error(vm, EXC_VALUE, "memoryview: number of dimensions must not exceed 64");
     if (m->ndim != 1 && nsh != 1)
       pyl_error(vm, EXC_TYPE, "memoryview: cast must be 1D -> ND or ND -> 1D");
-    // 逐元素取 int（>0 校验）；乘积 == nbytes / itemsize。
-    // 🔴累乘前按除法查回绕：274177×67280421310721 = 2^64+1 回绕成 1 可绕过等值
-    // 检查伪造巨型 strides（tolist 越界读 0xC0000005）。CPython 对超 SSIZE_MAX 报
-    // ValueError "memoryview.cast(): product(shape) > SSIZE_MAX"——对齐同款
+    // 逐元素取 int（>0 校验）
     uint64_t prod = 1;
     for (uint32_t i = 0; i < nsh; i++) {
       Value e = v_ptr(shp)->tt == T_LIST ? ((List*)v_ptr(shp))->items[i]
@@ -1891,7 +1779,7 @@ static Value m_mv_cast(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return v_ptrv(r);
 }
 
-// ---------------- tuple / generator ----------------
+// ---------------- tuple / generator ----
 static Value m_tuple_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "index");
   (void)nargs;
@@ -1926,14 +1814,13 @@ static bool exc_is_genexit(VM& vm, Value exc) {
     if (in->type->mro[i] == (Type*)v_ptr(cls)) return true;
   return false;
 }
-// dict 视图 isdisjoint（v0.12 偏差#1）：物化为 set 后判交集空（keys/items；
-// values 视图无此方法——CPython 同为 AttributeError）
+// dict 视图 isdisjoint：物化为 set 后判交集空（keys/items；values 视图无此方法——CPython 同为 AttributeError）
 static Value m_dv_isdisjoint(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs != 2) pyl_error(vm, EXC_TYPE, "isdisjoint() takes exactly one argument");
   DictView* v = (DictView*)v_ptr(MSELF);
   if (v->kind == 1)
     pyl_error(vm, EXC_ATTRIBUTE, "'dict_values' object has no attribute 'isdisjoint'");
-  RootScope scope(vm);  // 视图 / 物化 set 的根（原四个句柄退役）
+  RootScope scope(vm);
   scope.keep(v_ptrv(v));
   Set* s = pyl_dictview_as_set(vm, v);   // 物化（返回前挂根，pyl.h 契约）
   scope.keep(v_ptrv(s));
@@ -1943,7 +1830,7 @@ static Value m_dv_isdisjoint(VM& vm, uint32_t args_base, int nargs, Dict*) {
   IterGuard ig(vm, vm.co->stack[args_base + 1]);  // 参数（ARG(0)=self）
   Value elem;
   while (true) {
-    KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前
+    KeepRelease kr(vm);
     if (!ig.next(&elem)) break;
     if (pyl_contains(vm, elem, sv)) { dis = false; break; }
   }
@@ -1955,7 +1842,7 @@ static Value m_gen_send(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_error(vm, EXC_TYPE, "send: expected generator");
   bool err;
   Value r = pyl_resume(vm, (Coroutine*)v_ptr(MSELF), MNARG(1) ? MARG(1) : VAL_NONE, &err);
-  if (err) pyl_throw(vm, r);  // v0.8 修复：异常穿透（原吞错为返回值——await 链依赖）
+  if (err) pyl_throw(vm, r);
   return r;
 }
 static Value m_gen_close(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -2000,7 +1887,7 @@ static Value m_gen_throw(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return r;
 }
 
-// ---------------- set ----------------
+// ---------------- set ----
 static Set* as_set(VM& vm, Value v, const char* who) {
   if (!(v_is_ptr(v) && v_ptr(v)->tt == T_SET))
     pyl_error(vm, EXC_TYPE, "%s: expected set, got '%s'", who, pyl_type_name(vm, v));
@@ -2041,16 +1928,12 @@ static Value m_set_pop(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Set* s = as_set(vm, MSELF, "pop");
   set_check_mutable(vm, s, "pop");
-  // 自 head 游标起扫（2026-11-28 批次5A-A2）：不变式"其下全死、head<esize ⇒ entries[head] 存活"
-  //（pyl.h Dict 注）⇒ 首轮即命中，均摊 O(1)。取出顺序不变（仍是条目序里最先存活的元素，
-  // 常见形态下与 CPython 同：set(range(n)).pop() 得 0）。原自下标 0 扫：死槽在扫描方向堆积，
-  // 排空 O(n²)（2 万元素实测 17ms，且随规模平方增长）
+  // 自 head 游标起扫：不变式"其下全死、head<esize ⇒ entries[head] 存活"（pyl.h Dict 注）⇒ 首轮即命中，均摊 O(1)。
   Dict* it = s->items;
   for (uint32_t i = it->head; i < it->esize; i++) {  // nokeep: 按下标删，全程不跑用户代码
     Value k = it->entries[i].k;
     if (k == VAL_UNDEF) continue;
-    // 按下标删，不重入（同 m_dict_pop）——原先 dict_del 重新跑键的 __hash__，用户代码期间
-    // 元素可能被回收后原样返回；现在没有 GC 点可跨，取出的元素不需要钉
+    // 按下标删，不重入（同 m_dict_pop）
     dict_del_at(vm, it, i);
     return k;
   }
@@ -2060,7 +1943,7 @@ static Value m_set_clear(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Set* s = as_set(vm, MSELF, "clear");
   set_check_mutable(vm, s, "clear");
-  dict_clear(vm, s->items);  // 同 m_dict_clear：原先逐个 dict_del 触发压缩 rehash 后漏删
+  dict_clear(vm, s->items);
   return VAL_NONE;
 }
 static Set* set_copy_of(VM& vm, Set* s);  // 定义在"产新集合族"段
@@ -2070,21 +1953,17 @@ static Value m_set_copy(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 // update 族：合并 ARG(1..n) 全部 iterable（frozen 结果走 dict_set 绕过写保护）
 static void set_absorb(VM& vm, Set* s, Value itv) {
-  // 目标集合可能是 C 局部新建（coerce/union）：Rooted 跨迭代挂根；IterGuard
-  // 护 fresh T_ITER/元素（L3 守卫化——生成器 resume/实例键重入均覆盖）
+  // 目标集合可能是 C 局部新建（coerce/union）：Rooted 跨迭代挂根
   Rooted<Set*> rs(vm, s);
   IterGuard ig(vm, itv);
   Value out;
   while (true) {
-    KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前
+    KeepRelease kr(vm);
     if (!ig.next(&out)) break;
     dict_set(vm, s->items, out, VAL_NONE);
   }
 }
 // 非 set 参数物化为临时集合（交集/差集/比较族接受任意可迭代，CPython 语义）。
-// 2026-11-25：返回 Set 的 Value（参数本身是 set 时原样返回）——fresh 产物跨后续
-// dict_get/dict_set 的实例键重入须有根，调用方一律放进作用域根（RootScope::keep）
-// 后再取指针；原"出参句柄 pin_out（0=未钉）"与调用方的逐出口摘根退役
 static Value coerce_setarg(VM& vm, Value v) {
   if (v_is_ptr(v) && v_ptr(v)->tt == T_SET) return v;
   Rooted<Set*> t(vm, pyl_new_set(vm, false));  // 先挂根再 absorb（absorb 分配点不悬窗）
@@ -2097,9 +1976,7 @@ static Value m_set_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
   for (int i = 1; i < nargs; i++) set_absorb(vm, s, ARG(i));  // nokeep: 每轮一个实参；释放点在 set_absorb 的循环里
   return VAL_NONE;
 }
-// update 族的"按谓词删元素"公共体：drop_if_in_o=true 差集（在 o 中→删）、
-// false 交集补（不在 o 中→删）。两阶段先收集再删：dict_del 触发压缩，
-// 迭代中直接删会漏（同 dict_clear 教训）
+// update 族的"按谓词删元素"公共体：drop_if_in_o=true 差集（在 o 中→删）、false 交集补（不在 o 中→删）。
 static void set_drop_update(VM& vm, Set* s, Value arg, bool drop_if_in_o) {
   KeepRelease kr(vm);  // 保活表释放点：本轮 o / drop 的表项轮末放掉（先于它，scope 已把栈槽收回）
   RootScope scope(vm);  // 本轮 o/drop 批量挂根，循环体末统一回收
@@ -2111,8 +1988,7 @@ static void set_drop_update(VM& vm, Set* s, Value arg, bool drop_if_in_o) {
     KeepRelease kr2(vm);  // 保活表释放点
     Value k = s->items->entries[i].k;
     if (k == VAL_UNDEF) continue;
-    // 钉住 k 再查 o：dict_get 跑键的 __hash__ / __eq__，用户代码期间 s 可能被清空，
-    // 之后 list_push 进 drop 的就是已释放的键（下一阶段 dict_del 再用它即悬垂）
+    // 钉住 k 再查 o：dict_get 跑键的 __hash__ / __eq__，用户代码期间 s 可能被清空，之后 list_push 进 drop 的就是已释放的键
     PinGuard pk(vm, k);
     if (dict_get(vm, o->items, k, &vo) == drop_if_in_o) list_push(vm, drop, k);
   }
@@ -2141,8 +2017,7 @@ static Value m_set_symdiff_update(VM& vm, uint32_t args_base, int nargs, Dict*) 
   set_check_mutable(vm, s, "symmetric_difference_update");
   RootScope scope(vm);  // o/drop/add 批量挂根，函数末统一回收
   Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, MARG(1))));
-  // s Δ o = (s−o) ∪ (o−s)：两份名单都按"原始 s"判定后再执行，
-  // 否则先删共享元素会导致 o 侧把它们当作"不在 s"而加回
+  // s Δ o = (s−o) ∪ (o−s)：两份名单都按"原始 s"判定后再执行，否则先删共享元素会导致 o 侧把它们当作"不在 s"而加回
   List* drop = pyl_new_list(vm);   // s 中与 o 共享 → 删
   scope.keep(v_ptrv(drop));
   List* add = pyl_new_list(vm);    // o 中不在 s → 加
@@ -2157,11 +2032,11 @@ static Value m_set_symdiff_update(VM& vm, uint32_t args_base, int nargs, Dict*) 
   for (uint32_t i = 0; i < o->items->esize; i++) {  // nokeep: 每轮只调 dict_get，本轮不产出对象
     Value k = o->items->entries[i].k;
     if (k == VAL_UNDEF) continue;
-    PinGuard pk(vm, k);  // 同上：查 s 期间 o 可能被改
+    PinGuard pk(vm, k);
     if (!dict_get(vm, s->items, k, &vo)) list_push(vm, add, k);
   }
   for (uint32_t i = 0; i < drop->size; i++) {
-    KeepRelease kr(vm);  // 保活表释放点（2026-11-25）
+    KeepRelease kr(vm);
     dict_del(vm, s->items, drop->items[i]);
   }
   for (uint32_t i = 0; i < add->size; i++) {
@@ -2239,8 +2114,7 @@ static Value m_set_symdiff(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, MARG(1))));  // 挂根：pyl_arith 集合环有重入
   return pyl_arith(vm, OP_BXOR, v_ptrv(s), v_ptrv(o));
 }
-// 谓词公共体：遍历 a 的元素查 b——want_in=true 要求全部在（子集/超集）、false
-// 要求全部不在（不相交）；首个违例即假（调用方负责 coerce_setarg 实参挂根）
+// 谓词公共体：遍历 a 的元素查 b——want_in=true 要求全部在（子集/超集）、false要求全部不在（不相交）
 static bool set_all_in(VM& vm, Set* a, Set* b, bool want_in) {
   RootScope scope(vm);
   RootScope::Slot pk = scope.slot(VAL_NONE);
@@ -2279,7 +2153,7 @@ static Value m_set_isdisjoint(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return set_all_in(vm, s, o, false) ? VAL_TRUE : VAL_FALSE;
 }
 
-// ---------------- file ----------------
+// ---------------- file ----
 static File* as_file(VM& vm, Value v) {
   if (!(v_is_ptr(v) && v_ptr(v)->tt == T_FILE))
     pyl_error(vm, EXC_TYPE, "expected file object, got '%s'", pyl_type_name(vm, v));
@@ -2297,10 +2171,10 @@ static Value m_file_read(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_error(vm, EXC_TYPE, "read size must be non-negative int");
   StrBuf sb;
   sb.init();
-  SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
+  SbGuard sbg(vm, sb);
   char buf[8192];
   FILE* fp = file_stream(vm, f);
-  if (f->rbuf_on && f->rbuf_pos < f->rbuf_len) {  // B4：软件缓冲未排空——先取（readlines 激活过的文件）
+  if (f->rbuf_on && f->rbuf_pos < f->rbuf_len) {
     uint32_t take = f->rbuf_len - f->rbuf_pos;
     if (n >= 0 && take > (uint64_t)n) take = (uint32_t)n;
     sb.put(vm, f->rbuf + f->rbuf_pos, take);
@@ -2319,12 +2193,12 @@ static Value m_file_read(VM& vm, uint32_t args_base, int nargs, Dict*) {
       n -= (int64_t)r;
     }
   }
-  if (f->binary) {  // 'b' 模式 → bytes（v0.10；文本模式 CRT 已转译 CRLF）
+  if (f->binary) {
     Bytes* b = pyl_new_bytes(vm, sb.p, sb.len);
     sb.free_buf(vm);
     return v_ptrv(b);
   }
-  if (f->enc) {  // v0.11 非 UTF-8 文本：读字节 → 解码（全量 read 支持 utf-16/32 含 BOM）
+  if (f->enc) {
     Str* s = pyl_codec_decode(vm, (const uint8_t*)sb.p, sb.len, f->enc, f->errs);
     sb.free_buf(vm);
     return v_ptrv(s);
@@ -2359,11 +2233,11 @@ static Value m_file_write(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!f->writable) pyl_error(vm, EXC_IO, "file not writable");
   Value dv = MARG(1);
   FILE* fp = file_stream(vm, f);
-  if (v_is_byteslike(dv)) {  // bytes 族（v0.10；'b' 模式典型）
+  if (v_is_byteslike(dv)) {
     size_t w = fwrite(v_bl_data(dv), 1, v_bl_len(dv), fp);
     return pyl_int(vm, (int64_t)w);
   }
-  {  // memoryview 轮：视图同收（C 连续限定；released ValueError——CPython write 收 buffer 同）
+  {
     const uint8_t* p = nullptr;  // R12
     uint32_t n;
     if (pyl_buffer_view(vm, dv, &p, &n)) {
@@ -2372,14 +2246,11 @@ static Value m_file_write(VM& vm, uint32_t args_base, int nargs, Dict*) {
     }
   }
   Str* s = pyl_strvalue(vm, dv);
-  // pyl_strvalue 跑了用户 __str__：其间文件可能被 close()——上面的 fp 已被 fclose 释放，继续写就是
-  // UAF（实测：本该写给 f 的内容写进了回调里新打开的 g）。每次落笔前复查并重取流
-  //（2026-11-25，审核报告"致命 27"；CPython 同样抛 ValueError）
   file_check_open(vm, f);
   fp = file_stream(vm, f);
-  if (f->enc) {  // v0.11 非 UTF-8 文本写：编码后落盘（utf-16/32 每次 write 均带 BOM——
-    // 构造窗（2026-11-23）：__str__ 产物 s 无根跨 encode 分配窗——钉住
-    Bytes* b = pyl_codec_encode(vm, s, f->enc, f->errs);  // 建议整文件单次 write，文档化差异）
+  if (f->enc) {
+    // 构造窗：__str__ 产物 s 无根跨 encode 分配窗——钉住
+    Bytes* b = pyl_codec_encode(vm, s, f->enc, f->errs);  // 建议整文件单次 write，文档化差异
     size_t w2 = fwrite(b->data, 1, b->len, fp);
     return pyl_int(vm, (int64_t)w2);
   }
@@ -2395,7 +2266,7 @@ static Value m_file_writelines(VM& vm, uint32_t args_base, int nargs, Dict*) {
   IterGuard ig(vm, MARG(1));  // L3：fresh T_ITER/元素跨 pyl_strvalue（__str__ 重入）双根
   Value out;
   while (true) {
-    KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前
+    KeepRelease kr(vm);
     if (!ig.next(&out)) break;
     if (v_is_byteslike(out)) {
       file_check_open(vm, f);
@@ -2403,7 +2274,7 @@ static Value m_file_writelines(VM& vm, uint32_t args_base, int nargs, Dict*) {
       continue;
     }
     Str* s = pyl_strvalue(vm, out);
-    file_check_open(vm, f);  // 同 m_file_write：__str__ 里可能关了文件（此前拿到空流照样传给 fwrite）
+    file_check_open(vm, f);
     FILE* fp = file_stream(vm, f);
     if (f->enc) {
       Bytes* b = pyl_codec_encode(vm, s, f->enc, f->errs);
@@ -2417,7 +2288,7 @@ static Value m_file_writelines(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value m_file_close(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   File* f = as_file(vm, MSELF);
-  if (f->std) return VAL_NONE;  // v0.12：sys.stdout/stderr 恒开（进程生命期）
+  if (f->std) return VAL_NONE;
   if (!f->closed && f->fp) {
     fclose(f->fp);
     f->fp = nullptr;
@@ -2432,9 +2303,7 @@ static Value m_file_flush(VM& vm, uint32_t args_base, int nargs, Dict*) {
   fflush(file_stream(vm, f));
   return VAL_NONE;
 }
-// P1（2026-11-28 全量审查）：Windows LLP64 的 long 是 32 位——fseek(fp,(long)off)/ftell 对
-// >2GB 偏移静默回绕（seek 定到错误位置后写入=数据破坏；tell 同型）。_WIN32 用
-// _fseeki64/_ftelli64（CPython 同款）；POSIX 侧 off_t 64 位走 fseeko/ftello
+// P1：Windows LLP64 的 long 是 32 位
 static int file_seek64(FILE* fp, int64_t off, int whence) {
 #ifdef _WIN32
   return _fseeki64(fp, off, whence);
@@ -2460,20 +2329,19 @@ static Value m_file_seek(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (whence < 0 || whence > 2) pyl_error(vm, EXC_VALUE, "invalid whence");
   FILE* fp = file_stream(vm, f);
   if (f->rbuf_on) {
-    // B4：软件缓冲协同——SEEK_CUR 须从逻辑位置起算（底层流位置在块读之后，未消费量先行扣减）；
-    // SEEK_SET/END 是绝对寻位，直接丢弃缓冲
+    // 软件缓冲协同——SEEK_CUR 须从逻辑位置起算（底层流位置在块读之后，未消费量先行扣减）；SEEK_SET/END 是绝对寻位，直接丢弃缓冲
     if (whence == 1 && f->rbuf_len > f->rbuf_pos) off -= (int64_t)(f->rbuf_len - f->rbuf_pos);
     f->rbuf_len = f->rbuf_pos = 0;
   }
   if (file_seek64(fp, off, (int)whence) != 0)
-    pyl_os_error(vm, errno);  // OSError errno 接线（2026-11-28）： EINVAL 族照带
+    pyl_os_error(vm, errno);
   return pyl_int(vm, file_tell64(fp));
 }
 static Value m_file_tell(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
-  // B4：软件缓冲里的未消费量不属于逻辑位置（二进制：字节精确）——扣减
+  // 软件缓冲里的未消费量不属于逻辑位置（二进制：字节精确）——扣减
   int64_t pending = (f->rbuf_on && f->rbuf_len > f->rbuf_pos)
                         ? (int64_t)(f->rbuf_len - f->rbuf_pos) : 0;
   return pyl_int(vm, file_tell64(file_stream(vm, f)) - pending);
@@ -2488,7 +2356,7 @@ static Value m_file_exit(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return m_file_close(vm, args_base, nargs, nullptr);
 }
 
-// ---------------- v0.12：IOBase 方法补全 ----------------
+// ---------------- v0.12：IOBase 方法补全 ----
 static Value m_file_fileno(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   File* f = as_file(vm, MSELF);
@@ -2532,8 +2400,6 @@ static Value m_file_truncate(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!s) pyl_error(vm, EXC_IO, "truncate: no underlying stream");
   fflush(s);
   int64_t sz = file_tell64(s);  // 缺省=当前位置（64 位：见 file_seek64 注）
-  // 方法的 nargs 含 self：原先写 nargs >= 1，无参调用也成立——把残留的寄存器当成 size
-  //（2026-11-26，审核报告高危 27）
   if (MNARG(1) && !v_is_none(MARG(1)))
     if (!v_as_int64(vm, MARG(1), &sz))
       pyl_error(vm, EXC_TYPE, "truncate size must be int");
@@ -2543,13 +2409,12 @@ static Value m_file_truncate(VM& vm, uint32_t args_base, int nargs, Dict*) {
 #else
   if (ftruncate(fileno(s), (off_t)sz) != 0)
 #endif
-    pyl_os_error(vm, errno);  // OSError errno 接线（2026-11-28）
+    pyl_os_error(vm, errno);
   return pyl_int(vm, sz);
 }
 
-// ---------------- bytes / bytearray（v0.10；v0.11 encode/decode 多编码化）----------------
-// encode/decode 公共取参：encoding/errors 位置 + kw 双通道（v0.11 多编码；
-// 修掉旧版 check_utf8_kw 只认 kw、位置参数被静默忽略的坑）
+// ---------------- bytes / bytearray ----
+// encode/decode 公共取参：encoding/errors 位置 + kw 双通道
 void codec_args(VM& vm, uint32_t args_base, int nargs, Dict* kw,
                 Str* self_name, Str** enc, Str** errs) {
   *enc = pyl_str_c(vm, "utf-8");
@@ -2589,7 +2454,7 @@ static Value m_bl_hex(VM& vm, uint32_t args_base, int nargs, Dict*) {
   const char* H = PYL_HEX_LC;
   StrBuf sb;
   sb.init();
-  SbGuard sbg(vm, sb);  // L3（2026-11-23）：多路径出口自动摘登记
+  SbGuard sbg(vm, sb);
   for (uint32_t i = 0; i < v_bl_len(self); i++) {
     uint8_t d = v_bl_data(self)[i];
     sb.putc1(vm, H[d >> 4]);
@@ -2597,9 +2462,8 @@ static Value m_bl_hex(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return v_ptrv(sb.finish(vm, false));
 }
-// ---- bytes/bytearray find 族（v0.13 台账轮补齐）：全字节单位，CPython 同义 ----
-// 取针：bytes-like → 指针；int（0..255）→ 单字节（CPython b'abc'.find(98) 形态）；
-// memoryview 轮：视图同收（C 连续限定；released ValueError）
+// ---- bytes/bytearray find 族：全字节单位，CPython 同义 ----
+// 取针：bytes-like → 指针
 static void bl_needle(VM& vm, Value v, const char* who,
                       const uint8_t** nd, uint32_t* nlen, uint8_t* one) {
   if (v_is_byteslike(v)) { *nd = v_bl_data(v); *nlen = v_bl_len(v); return; }
@@ -2613,9 +2477,6 @@ static void bl_needle(VM& vm, Value v, const char* who,
   }
   pyl_error(vm, EXC_TYPE, "%s: expected bytes-like or int in range(256)", who);
 }
-// 2026-11-28 批次5A-A8：朴素逐位 memcmp → strfind::fastsearch（CPython bytes 与 str 共用
-// stringlib 的同一份 fastsearch；str 侧已于 eb112df 接入）。fastsearch 返回相对窗口起点的
-// 偏移——须加回 st 得绝对下标（find(b'b', 1) 对 b'ab' 得 1 而非 0）
 static int64_t bl_find_impl(Value self, const uint8_t* nd, uint32_t nlen,
                             int64_t st, int64_t en, bool rev) {
   if (nlen == 0) {
@@ -2665,20 +2526,12 @@ static Value m_bl_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
   find_window_args(vm, args_base, nargs, (int64_t)v_bl_len(self), "count", &st, &en);
   if (en < st) return pyl_int(vm, 0);
   if (nlen == 0) return pyl_int(vm, en - st + 1);  // CPython：空针=窗内字节数+1
-  // 非重叠计数（2026-11-28 批次5A-A8：strfind FAST_COUNT；n<m 时返回 -1 归零）
   int64_t r = strfind::fastsearch((const char*)v_bl_data(self) + st, en - st, (const char*)nd,
                                   (int64_t)nlen, INT64_MAX, strfind::FAST_COUNT);
   return pyl_int(vm, r < 0 ? 0 : r);
 }
-// ---- bytes/bytearray 批量方法族（A1，互操作规范审计轮 2026-11-28）----
-// 决策表"高频小函数→C++"：bytes 此前缺 join/replace/upper/lower/startswith/
-// endswith/split，脚本层 8 处逐字节/切片比较 workaround。语义对齐 CPython：
-//   upper/lower 仅映射 ASCII 字母（bytes 语义，非 ASCII 字节原样）；
-//   join 元素收 bytes 族、返回分隔符同型（bytes 分隔符 → bytes，bytearray → bytearray）；
-//   replace 空旧串沿用本引擎 str.replace 既有口径（原样返回拷贝）；
-//   startswith/endswith 收 bytes 族或其元组（byte 单位窗；不收 int/memoryview）；
-//   split 空白/定界两型 + maxsplit，段型跟随 self。
-// 返回型跟随 self（CPython 同型：bytearray 方法产 bytearray）。
+// ---- bytes/bytearray 批量方法族 ----
+// 决策表"高频小函数→C++"
 static Value bl_ret(VM& vm, Value self, const uint8_t* p, uint32_t n) {
   if (v_ptr(self)->tt == T_BYTEARRAY) return v_ptrv(pyl_new_bytearray(vm, p, n));
   return v_ptrv(pyl_new_bytes(vm, p, n));
@@ -2725,9 +2578,7 @@ static Value m_bl_replace(VM& vm, uint32_t args_base, int nargs, Dict*) {
   uint32_t i = 0;
   int64_t done = 0;
   if (olen == 0) {
-    // 空旧串（CPython 语义）：每字节前插入 to、末尾再补一次；count 限插入次数
-    //（''→'x'；'ab'→'-a-b-'；count=1 → '-ab'）——不沿用本引擎 str.replace 的
-    //"原样返回"旧口径（str 侧待专项对齐，见审计轮记档）
+    // 空旧串（CPython 语义）：每字节前插入 to、末尾再补一次
     while (true) {
       if (count < 0 || done < count) {
         for (uint32_t k = 0; k < nlen; k++) bytearray_push(vm, b, nd[k]);
@@ -2740,8 +2591,6 @@ static Value m_bl_replace(VM& vm, uint32_t args_base, int nargs, Dict*) {
     if (v_ptr(self)->tt == T_BYTEARRAY) return v_ptrv(b);
     return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
   }
-  // 非空旧串（2026-11-28 批次5A-A8）：fastsearch 定位下一处命中，命中之间的未改写段整段 memcpy
-  // ——原逐字节 memcmp 试配 + bytearray_push 逐字节拷贝
   auto put = [&](const uint8_t* p, uint32_t n) {  // 段拷入累积缓冲（64 位需求量防回绕 + reserve 后取针）
     uint64_t need = (uint64_t)b->size + n;
     if (need > 0x7FFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "bytearray too large");
@@ -2770,9 +2619,6 @@ static Value m_bl_join(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "join");
   (void)nargs;
   Value self = MSELF;
-  // 两遍法（2026-11-28 用户裁定，str/u32str join 同形）：分隔符快照显式入根（旧版
-  // 裸局部跨迭代——self 为 bytearray 时迭代回调本就不得污染快照，顺带补上保活）；
-  // 第一遍校验+测总量入 Rooted 表；第二遍单次 reserve 后纯 memcpy
   Rooted<Bytes*> sep(vm, pyl_new_bytes(vm, v_bl_data(self), v_bl_len(self)));
   IterGuard ig(vm, MARG(1));  // 迭代器+元素双根（生成器源跨 resume）
   Rooted<List*> parts(vm, pyl_new_list(vm));
@@ -2889,7 +2735,6 @@ static Value m_bl_split(VM& vm, uint32_t args_base, int nargs, Dict*) {
       return v_ptrv(out);
     }
     uint32_t st = i;
-    // 2026-11-28 批次5A-A8：逐位 memcmp 试配 → strfind FAST_SEARCH 定位下一处分隔符
     int64_t hit = strfind::fastsearch((const char*)sd + i, (int64_t)sl - (int64_t)i,
                                       (const char*)spd, (int64_t)spl, INT64_MAX,
                                       strfind::FAST_SEARCH);
@@ -2949,8 +2794,6 @@ static Value m_ba_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
     uint32_t n = v_bl_len(src);
     if (b->exports && n)  // 本轮：导出期禁变长（空段 extend 不变长，放行——CPython 同）
       bytearray_check_resize(vm, b);
-    // 需求量按 64 位算（2026-11-26，审核报告高危 28）：b->size + n 两个操作数都是 uint32_t，
-    // 合计 ≥ 4GB 时回绕成小值 → 不扩容就 memcpy 越界。bytearray_reserve 的上限随之生效
     uint64_t need = (uint64_t)b->size + n;
     if (need > 0x7FFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "bytearray too large");
     bytearray_reserve(vm, b, (uint32_t)need);
@@ -2959,10 +2802,10 @@ static Value m_ba_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
     return VAL_NONE;
   }
   PinGuard pin(vm, MSELF);  // 迭代源可为生成器：跨 resume 挂根（接收者防御钉）
-  IterGuard ig(vm, src);  // it 挂根（同 m_list_extend——2026-11-24 csv 轮审计收编）
+  IterGuard ig(vm, src);
   Value out;
   while (true) {
-    KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前
+    KeepRelease kr(vm);
     if (!ig.next(&out)) break;
     int64_t v;
     if (!v_as_int64(vm, out, &v) || v < 0 || v > 255)
@@ -2973,15 +2816,8 @@ static Value m_ba_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 
-// ============================================================
-// 内建继承（typing 轮阶段 4）：dict / list / tuple / set 的子类
-// ============================================================
-// 子类实例携带一个该种内建值作载荷（Instance.payload）。内建类型的类字典里挂两种原生件，子类经 MRO
-// 继承（脚本类里的覆盖排在 MRO 前面，自动优先；各咽喉点本来就走 type_find_attr）：
-//   · 槽位转发器（__len__ / __getitem__ / __iter__ / __or__ …）：把同一操作施加到载荷
-//   · 方法蹦床（append / get / …，即方法表里已有的方法）：校验 self 后把实参槽换成载荷、转调真身
-//     （内建方法体一行不改）
-// 描述符经 Native.user 带入；被调槽（调用约定）：stack[args_base - 1] 是本 Native
+// ---- 内建继承：dict / list / tuple / set 的子类 ----
+// 子类实例携带一个该种内建值作载荷（Instance.payload）。
 enum : uint8_t {
   FW_LEN, FW_CONTAINS, FW_ITER, FW_GETITEM, FW_SETITEM, FW_DELITEM,
   FW_REPR, FW_REPR_NAMED,  // 后者：set 子类的 repr 带类名，S({1, 2})
@@ -2998,8 +2834,7 @@ static const char* payload_owner(VM& vm, uint8_t kind) {
   return t && t->name ? t->name->data : "?";
 }
 
-// 内建方法可见的 self：该内建类型的裸值，或其子类实例（换成载荷）。类型不符 → CPython 同型
-// "descriptor 'append' for 'list' objects doesn't apply to a 'D' object"
+// 内建方法可见的 self：该内建类型的裸值，或其子类实例（换成载荷）。
 static Value payload_self(VM& vm, Value self, uint8_t kind, const char* mname) {
   if (v_is_ptr(self) && v_ptr(self)->tt == T_INSTANCE) {
     Instance* in = (Instance*)v_ptr(self);
@@ -3023,11 +2858,8 @@ static Value payload_peer(VM& vm, Value v, uint8_t kind) {
   return v;
 }
 
-// __new__(cls[, iterable])：cls 是内建类型自身 → 裸的空容器（dict.__new__(dict) 得 {}）；是其子类 →
-// 带载荷的实例。cls 取实参里最后一个类对象（super().__new__(cls) 的绑定 self 也是类，后者才是目标）
+// __new__(cls[, iterable])：cls 是内建类型自身 → 裸的空容器（dict.__new__(dict) 得 {}）
 static Value payload_new(VM& vm, const SlotDesc* sd, uint32_t args_base, int nargs) {
-  // cls 按位置取（M-3：原先扫全实参取"最后一个类对象"——dict.__new__(SD, dict) 取到
-  // 第二个 dict 返回裸 {} 而非 SD 实例）。ARG(0) 是实例（绑定 self）时取 ARG(1)
   int off = 0;
   if (nargs > 0 && v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_INSTANCE) off = 1;
   Type* cls = nullptr;
@@ -3068,8 +2900,7 @@ static Value payload_new(VM& vm, const SlotDesc* sd, uint32_t args_base, int nar
   return v_ptrv(in);
 }
 
-// __init__(self, *args, **kw)：有实参时按内建构造器的规则建一个临时容器（报错文案同 dict(...)），
-// 并入载荷（CPython dict_update_common 同型：填充已有对象，不换）
+// __init__(self, *args, **kw)
 static Value payload_init_fill(VM& vm, const SlotDesc* sd, uint32_t args_base, int nargs, Dict* kw) {
   Value p = payload_self(vm, ARG(0), sd->kind, "__init__");
   if (nargs == 1 && !kw) return VAL_NONE;
@@ -3115,7 +2946,7 @@ static Value slot_forward(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
                 payload_owner(vm, sd->kind), k - 1, k == 2 ? "" : "s");
   };
   if (nargs < 1) {
-    if (sd->fw == FW_GETITEM)  // CPython 3.15 的下标 wrapper 缺参按 "unbound method" 报，其余槽位按 descriptor
+    if (sd->fw == FW_GETITEM)  // CPython 3.15 的下标 wrapper 缺参按 "unbound method" 报
       pyl_error(vm, EXC_TYPE, "unbound method %s.%s() needs an argument", payload_owner(vm, sd->kind), nm);
     pyl_error(vm, EXC_TYPE, "descriptor '%s' of '%s' object needs an argument", nm,
               payload_owner(vm, sd->kind));
@@ -3138,7 +2969,7 @@ static Value slot_forward(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       Str* r = pyl_repr(vm, p);
       if (!v_is_ptr(self) || v_ptr(self)->tt != T_INSTANCE) return v_ptrv(r);
       Type* st = ((Instance*)v_ptr(self))->type;
-      return v_ptrv(pyl_str_fmt(vm, "%s(%s)", st->name ? st->name->data : "?", r->data));  // M-3：name 判空
+      return v_ptrv(pyl_str_fmt(vm, "%s(%s)", st->name ? st->name->data : "?", r->data));
     }
     case FW_EQ: need(2); return pyl_eq(vm, p, payload_peer(vm, ARG(1), sd->kind)) ? VAL_TRUE : VAL_FALSE;
     case FW_LT: case FW_LE: case FW_GT: case FW_GE: {
@@ -3158,7 +2989,7 @@ static Value slot_forward(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       bool r = sd->fw == FW_LT ? sub && !sup : sd->fw == FW_LE ? sub : sd->fw == FW_GT ? sup && !sub : sup;
       return r ? VAL_TRUE : VAL_FALSE;
     }
-    case FW_HASH: return pyl_int(vm, (int64_t)pyl_hash(vm, p));  // 属性形态；hash() 本身见 pyl_hash
+    case FW_HASH: return pyl_int(vm, (int64_t)pyl_hash(vm, p));  // 属性形态；hash 本身见 pyl_hash
     case FW_ARITH: case FW_RARITH: {
       need(2);
       Value o = payload_peer(vm, ARG(1), sd->kind);
@@ -3169,8 +3000,6 @@ static Value slot_forward(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 }
 
 // 方法表方法的蹦床（类字典里的 append / get / …）：self 换成载荷后转调真身（按名从方法表取）。
-// 实例离开实参槽后靠这枚钉跨真身内的重入（排序的 key、用户 __hash__ …）保活。
-// Native.user 直接编码载荷种类（值 = 种类 + 1，零分配）
 static Value method_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Value cv = vm.co->stack[args_base - 1];  // 被调槽（调用约定）
   if (!v_is_ptr(cv) || v_ptr(cv)->tt != T_NATIVE || ((Native*)v_ptr(cv))->fn != method_trampoline)
@@ -3256,8 +3085,7 @@ static void rt_register_payload_types(VM& vm) {
   static const PrimKind NO_HASH[] = {PK_DICT, PK_LIST, PK_SET};
   for (PrimKind k : NO_HASH)
     dict_set_str(vm, vm.prim_types[k]->dict, pyl_str_c(vm, "__hash__"), VAL_NONE);
-  // frozenset 的只读方法族 + __hash__（可哈希）——kind 复用 PK_SET（frozenset 与 set 同种类，
-  // 但不可继承）；slot_forward 对 frozen self 直接以 self 为载荷（见上文）
+  // frozenset 的只读方法族 + __hash__（可哈希）——kind 复用 PK_SET（frozenset 与 set 同种类，但不可继承）
   static const SlotDesc FSET[] = {
       {FW_LEN, PK_SET, 0, "__len__"}, {FW_CONTAINS, PK_SET, 0, "__contains__"},
       {FW_ITER, PK_SET, 0, "__iter__"}, {FW_REPR, PK_SET, 0, "__repr__"},
@@ -3334,7 +3162,7 @@ void rt_register_methods(VM& vm) {
   reg_method(vm, PK_STR, "isspace", m_str_isspace);
   reg_method(vm, PK_STR, "isupper", m_str_isupper);
   reg_method(vm, PK_STR, "islower", m_str_islower);
-  reg_method(vm, PK_STR, "istitle", m_str_istitle);  // v0.12 #5
+  reg_method(vm, PK_STR, "istitle", m_str_istitle);
   reg_method(vm, PK_STR, "format", m_str_format);
 
   reg_method(vm, PK_LIST, "append", m_list_append);
@@ -3360,8 +3188,7 @@ void rt_register_methods(VM& vm) {
   reg_method(vm, PK_DICT, "clear", m_dict_clear);
   reg_method(vm, PK_DICT, "copy", m_dict_copy);
 
-  // mappingproxy（类 __dict__ 只读视图，typing 轮 3d-2）：只有读方法——没有 update/pop/
-  // setdefault/clear（CPython 同，调用得 AttributeError）
+  // mappingproxy（类 __dict__ 只读视图，typing 轮 3d-2）
   reg_method(vm, PK_MAPPINGPROXY, "get", m_mp_get);
   reg_method(vm, PK_MAPPINGPROXY, "keys", m_mp_keys);
   reg_method(vm, PK_MAPPINGPROXY, "values", m_mp_values);
@@ -3389,7 +3216,7 @@ void rt_register_methods(VM& vm) {
   reg_method(vm, PK_TUPLE, "index", m_tuple_index);
   reg_method(vm, PK_TUPLE, "count", m_tuple_count);
 
-  reg_method(vm, PK_DICTVIEW, "isdisjoint", m_dv_isdisjoint);  // v0.12 偏差#1
+  reg_method(vm, PK_DICTVIEW, "isdisjoint", m_dv_isdisjoint);
   reg_method(vm, PK_DICTITEMS, "isdisjoint", m_dv_isdisjoint);  // dict_items 与 dict_keys 同有（dict_values 没有）
   reg_method(vm, PK_GENERATOR, "send", m_gen_send);
   reg_method(vm, PK_GENERATOR, "close", m_gen_close);
@@ -3412,20 +3239,19 @@ void rt_register_methods(VM& vm) {
   reg_method(vm, PK_SET, "issubset", m_set_issubset);
   reg_method(vm, PK_SET, "issuperset", m_set_issuperset);
   reg_method(vm, PK_SET, "isdisjoint", m_set_isdisjoint);
-  // 内建继承（typing 轮阶段 4）：槽位转发器 + 方法蹦床挂进 dict / list / tuple / set 的类字典
-  //（须在上面四种方法表登记完之后——蹦床按名从方法表取真身）
+  // 内建继承：槽位转发器 + 方法蹦床挂进 dict / list / tuple / set 的类字典（须在上面四种方法表登记完之后——蹦床按名从方法表取真身）
   rt_register_payload_types(vm);
 
-  reg_method(vm, PK_STR, "encode", m_str_encode);        // v0.10：→ bytes
-  reg_method(vm, PK_STR, "isidentifier", m_str_isidentifier);  // A2（2026-11-28）：镜像词法器规则
+  reg_method(vm, PK_STR, "encode", m_str_encode);
+  reg_method(vm, PK_STR, "isidentifier", m_str_isidentifier);
   reg_method(vm, PK_BYTES, "decode", m_bl_decode);
   reg_method(vm, PK_BYTES, "hex", m_bl_hex);
-  reg_method(vm, PK_BYTES, "find", m_bl_find);         // v0.13 find 族补齐（字节单位）
+  reg_method(vm, PK_BYTES, "find", m_bl_find);
   reg_method(vm, PK_BYTES, "rfind", m_bl_rfind);
   reg_method(vm, PK_BYTES, "index", m_bl_index);
   reg_method(vm, PK_BYTES, "rindex", m_bl_rindex);
   reg_method(vm, PK_BYTES, "count", m_bl_count);
-  reg_method(vm, PK_BYTES, "upper", m_bl_upper);       // A1（2026-11-28）：批量方法族
+  reg_method(vm, PK_BYTES, "upper", m_bl_upper);
   reg_method(vm, PK_BYTES, "lower", m_bl_lower);
   reg_method(vm, PK_BYTES, "startswith", m_bl_startswith);
   reg_method(vm, PK_BYTES, "endswith", m_bl_endswith);
@@ -3461,16 +3287,15 @@ void rt_register_methods(VM& vm) {
   reg_method(vm, PK_FILE, "tell", m_file_tell);
   reg_method(vm, PK_FILE, "__enter__", m_file_enter);
   reg_method(vm, PK_FILE, "__exit__", m_file_exit);
-  reg_method(vm, PK_FILE, "fileno", m_file_fileno);    // v0.12 IOBase 补全
+  reg_method(vm, PK_FILE, "fileno", m_file_fileno);
   reg_method(vm, PK_FILE, "readable", m_file_readable);
   reg_method(vm, PK_FILE, "writable", m_file_writable);
   reg_method(vm, PK_FILE, "seekable", m_file_seekable);
   reg_method(vm, PK_FILE, "isatty", m_file_isatty);
   reg_method(vm, PK_FILE, "truncate", m_file_truncate);
 
-  // u32str 方法表（2026-11-24 u32str 轮；方法体在 runtime/u32str_methods.cpp）
+  // u32str 方法表
   rt_register_u32str_methods(vm);
 }
 
 }  // namespace pyl
-

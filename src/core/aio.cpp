@@ -1,21 +1,4 @@
-// aio.cpp — 异步 socket 底座（v0.9 路径 A → v0.10 per-VM 化）：独立运行时的系统 I/O 框架接入。
-// 平台矩阵（编译期选择，各平台最优）：
-//   Windows  → IOCP（完成型：ConnectEx/AcceptEx/WSARecv/WSASend + GetQueuedCompletionStatus）
-//   Linux/Android → epoll（LT；就绪后由本层执行一次 syscall 转完成）
-//   macOS/iOS/BSD → kqueue（LT；同上）
-//   其余 POSIX   → select 后备
-// 统一出口（与 asyncio 注入契约对齐）：一切挂起操作 = Watcher(token)，完成/
-// 就绪归一为事件 {token, status, payload} 入队，`__aio_poll_take(timeout)` 取走。
-//   status 0=ok / 1=eof / 2=err；payload：recv=数据(字节原样入 str)、send=字节数、
-//   accept=connfd 十进制串、connect=''、err=消息。
-// 线程纪律（D7，v0.10 修订）：VM 单线程不变；底座状态 per-VM（每 VM 独立 IOCP/epoll
-// 句柄与事件队列，多 VM 各 poll 各的，零锁）。新增跨线程唤醒 pyl_aio_wake（按
-// pyl_aio_warm 返回的句柄，不碰目标 VM 结构体）：
-//   Win=PQCS 投递 wake_ov 哨兵 / POSIX=self-pipe 注册进 poller——供 threads 模块
-//   （channel/线程完成）唤醒本 VM 阻塞中的 poll（任意线程可调；目标须先 pyl_aio_warm）。
-// 生命周期：状态懒建（首次 I/O 操作 / warm），vm_destroy → pyl_aio_destroy 释放；
-//   登记过跨线程唤醒的 VM 保留句柄与状态不释放（防释放与在途唤醒竞态；进程退出回收）。
-// 限制：IPv4 + SOCK_STREAM；host 解析为同步 getaddrinfo（少量阻塞，文档注明）。
+// aio.cpp — 异步 socket 底座：独立运行时的系统 I/O 框架接入。
 
 #include "../pyl.h"
 #include <string>
@@ -24,7 +7,7 @@
 #include <map>
 #include <cstring>
 #include <atomic>
-#include <cstddef>  // offsetof（批次5B-B7：IOCP 完成包反查）
+#include <cstddef>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -86,9 +69,7 @@ struct Watcher {
 #endif
 };
 
-struct FdEntry {  // POSIX 就绪型：同 fd 的读写关注合并注册；每侧可挂多个 watcher
-                   //（2026-11-26：原先是单槽——同一监听套接字上并发的多个 accept 只有最后登记的
-                   // 会得到分发，其余永远挂着；IOCP 侧无此限制）
+struct FdEntry {
   std::vector<Watcher*> rd;
   std::vector<Watcher*> wr;
 };
@@ -104,7 +85,7 @@ struct AioState {
   LPFN_CONNECTEX connect_ex = nullptr;
   LPFN_ACCEPTEX accept_ex = nullptr;
   OVERLAPPED wake_ov{};              // 跨线程唤醒哨兵（PQCS 载体；GQCS 侧识别即返回）
-  bool wsa_started = false;          // 本 VM 确实调成了 WSAStartup（destroy 才配对 WSACleanup；2026-11-25）
+  bool wsa_started = false;
 #endif
 #if defined(AIO_BACKEND_EPOLL) || defined(AIO_BACKEND_KQUEUE)
   int pollfd = -1;
@@ -113,8 +94,7 @@ struct AioState {
   int wake_fd = -1;                  // self-pipe 读端（注册进 poller；唤醒写 wake_wfd）
   int wake_wfd = -1;                 // 写端（非阻塞：满 = 已有未取唤醒，达成语义）
 #endif
-  // 登记过跨线程唤醒（warm）后置 true：destroy 保留句柄与状态不释放——防"释放与
-  // 在途 PQCS/write"竞态（仅用过 threads 的 VM 有此保留；进程退出回收）
+  // 登记过跨线程唤醒（warm）后置 true
   std::atomic<bool> ext_wake{false};
 };
 
@@ -124,7 +104,7 @@ AioState* aio_get(VM& vm) {
   return (AioState*)vm.aio_state;
 }
 
-// ---------------- 跨线程唤醒通道 ----------------
+// ---------------- 跨线程唤醒通道 ----
 #if !defined(AIO_BACKEND_IOCP)
 void wake_init(AioState& st) {
   int pfd[2];
@@ -160,7 +140,7 @@ void wake_drain(AioState& st) {
 }
 #endif  // !IOCP
 
-// ---------------- 初始化 ----------------
+// ---------------- 初始化 ----
 bool aio_init(AioState& st) {
   if (st.inited) return true;
 #ifdef AIO_BACKEND_IOCP
@@ -195,7 +175,7 @@ void ev_push(AioState& st, int token, int status, std::string payload) {
 
 void err_push(AioState& st, int token, const char* msg) { ev_push(st, token, 2, msg); }
 
-// ---------------- socket 基础 ----------------
+// ---------------- socket 基础 ----
 int sock_create(AioState& st) {
   if (!aio_init(st)) return -1;
 #ifdef _WIN32
@@ -233,7 +213,7 @@ bool set_blocking_hint_connect(int fd) {  // Win ConnectEx 前置 bind
 #endif
 }
 
-// ---------------- POSIX 就绪型：fd 关注集维护 ----------------
+// ---------------- POSIX 就绪型：fd 关注集维护 ----
 #ifndef _WIN32
 void fd_rearm(AioState& st, int fd) {
   FdEntry& e = st.fds[fd];
@@ -248,8 +228,7 @@ void fd_rearm(AioState& st, int fd) {
   if (ev.events) epoll_ctl(st.pollfd, EPOLL_CTL_ADD, fd, &ev);
 #elif defined(AIO_BACKEND_KQUEUE)
   if (st.pollfd < 0) return;
-  // 两个过滤器分别按当前队列状态 EV_ADD / EV_DELETE 单独提交（High-12）：
-  // 某侧清空而另一侧仍有等待者时，也必须撤销已空侧，否则 EVFILT_WRITE 持续就绪致忙等空转
+  // 两个过滤器分别按当前队列状态 EV_ADD / EV_DELETE 单独提交：某侧清空而另一侧仍有等待者时，也必须撤销已空侧，否则 EVFILT_WRITE 持续就绪致忙等空转
   struct kevent ch;
   EV_SET(&ch, fd, EVFILT_READ, e.rd.empty() ? EV_DELETE : EV_ADD, 0, 0, nullptr);
   kevent(st.pollfd, &ch, 1, nullptr, 0, nullptr);
@@ -280,8 +259,7 @@ void watch_detach(AioState& st, Watcher* w) {
   FdEntry& e = it->second;
   entry_drop(e.rd, w);
   entry_drop(e.wr, w);
-  // 最后一个 watcher 摘除时也必须先从 poller 注销再摘表项（2026-11-26，审核报告高危 13）：
-  // 原先直接 erase，epoll / kqueue 里的注册残留——监听套接字恒可读，aio_poll 从此永不阻塞
+  // 最后一个 watcher 摘除时也必须先从 poller 注销再摘表项
   if (e.rd.empty() && e.wr.empty()) {
     fd_rearm(st, w->fd);
     st.fds.erase(w->fd);
@@ -330,15 +308,13 @@ void posix_dispatch_ready(AioState& st, Watcher* w) {
 }
 #endif  // !_WIN32
 
-// ---------------- Windows IOCP：完成分发 ----------------
+// ---------------- Windows IOCP：完成分发 ----
 // 返回 true = 本 watcher 已终结（调用方 erase + delete）；false = 已续发、仍在途
 #ifdef AIO_BACKEND_IOCP
 bool iocp_dispatch(AioState& st, Watcher* w, BOOL ok, DWORD bytes, int wsa_err) {
   (void)st;
   int fd = w->fd;
   if (!ok && wsa_err == ERROR_OPERATION_ABORTED) {
-    // close 触发：脚本 REG 无此 token（close 已处理）→ 静默丢弃。预建的 accept socket 随之关掉
-    //（2026-11-26，审核报告高危 13：原先直接 return，每次取消的 accept 泄漏一个句柄）
     if (w->op == OP_ACCEPT && w->aux_fd >= 0) closesocket((SOCKET)w->aux_fd);
     return true;
   }
@@ -360,8 +336,6 @@ bool iocp_dispatch(AioState& st, Watcher* w, BOOL ok, DWORD bytes, int wsa_err) 
         err_push(st, w->token, "send failed");
         break;
       }
-      // sendall 语义（2026-11-26，审核报告高危 13）：w->want 累计已发；未发完的余量续发，
-      // 完成包到齐才上报总字节数（原先只上报单次 WSASend 的 bytes，不比较、不续发）
       w->want += (int)bytes;
       if (w->want >= 0 && (size_t)w->want < w->buf.size()) {
         WSABUF wb;
@@ -384,8 +358,7 @@ bool iocp_dispatch(AioState& st, Watcher* w, BOOL ok, DWORD bytes, int wsa_err) 
         break;
       }
       int c = w->aux_fd;
-      // 选项值是 SOCKET（x64 上 8 字节）：原先传 int fd 的地址与 sizeof(int)，WSAEFAULT
-      //（实测 optlen=4 → 10014），且不检查返回值。失败即关掉已接受的连接并报错
+      // 选项值是 SOCKET（x64 上 8 字节）：原先传 int fd 的地址与 sizeof(int)，WSAEFAULT，且不检查返回值。
       SOCKET listener = (SOCKET)fd;
       if (setsockopt((SOCKET)c, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT,
                      (char*)&listener, sizeof(listener)) == SOCKET_ERROR) {
@@ -404,12 +377,11 @@ bool iocp_dispatch(AioState& st, Watcher* w, BOOL ok, DWORD bytes, int wsa_err) 
 }
 #endif
 
-// ---------------- 提交接口 ----------------
+// ---------------- 提交接口 ----
 int tok_alloc(AioState& st) { return st.next_token++; }
 
 Watcher* watch_new(AioState& st, int fd, AioOp op, int token) {
-  // B10：禁对含 std::string 的结构 memset（技术性 UB——换标准库实现/消毒器即炸）；
-  // new Watcher{} 已值初始化全部成员，显式赋值逐字段即可
+  // 禁对含 std::string 的结构 memset（技术性 UB——换标准库实现/消毒器即炸）
   Watcher* w = new Watcher{};
   w->fd = fd;
   w->op = op;
@@ -566,8 +538,6 @@ int aio_accept(AioState& st, int lfd) {
 
 void aio_close_fd(AioState& st, int fd) {
 #ifdef _WIN32
-  // 先对仍挂在本 fd 上的 watcher 标记 closed 并取消（在 closesocket 之前调用 CancelIoEx，
-  // 避免 destroy 时对已关闭甚至被他线程复用的句柄调 CancelIoEx；第二轮审核 Reg-6）
   for (auto& kv : st.pending) {
     Watcher* w = kv.second;
     if (w->fd == fd && !w->closed) {
@@ -579,7 +549,7 @@ void aio_close_fd(AioState& st, int fd) {
 #else
   auto it = st.fds.find(fd);
   if (it != st.fds.end()) {
-    std::vector<Watcher*> kill = it->second.rd;  // 拷贝出该 fd 的全部 watcher（随后摘表项）：
+    std::vector<Watcher*> kill = it->second.rd;  // 拷贝出该 fd 的全部 watcher（随后摘表项）
     kill.insert(kill.end(), it->second.wr.begin(),  // 就绪型无 abort 事件——直接释放并从 pending 摘除
                 it->second.wr.end());
     st.fds.erase(it);
@@ -641,9 +611,7 @@ void aio_poll(AioState& st, int timeout_ms) {
     if (!ov) break;  // 超时/空
     if (ov == &st.wake_ov) break;  // 跨线程唤醒：立即返回（事件可能为空）
     ms = 0;          // 本批后续不再等待
-    // ov → watcher（批次5B-B7：offsetof 反查 O(1)——原线性扫 pending，挂起量大时每完成
-    // 包 O(n)。wake_ov 已在前特判；crafted 外来 ov 落到 pending 外的野指针——IOCP 完成
-    // 包只可能来自本端口提交的 Watcher，原线性扫找不到时 continue，反查版同理校验 token）
+    // ov → watcher
     Watcher* w = (Watcher*)((char*)ov - offsetof(Watcher, ov));
     if (!st.pending.count(w->token) || st.pending[w->token] != w) continue;
     int werr = ok ? 0 : GetLastError();
@@ -660,17 +628,13 @@ void aio_poll(AioState& st, int timeout_ms) {
   int timeout = timeout_ms < 0 ? -1 : timeout_ms;
   int n = epoll_wait(st.pollfd, evs, 64, timeout);
   for (int i = 0; i < n; i++) {
-    // 先拷进局部变量再入队：epoll_event 是 packed 结构，GCC 14 起不允许把它的字段绑定到引用
-    //（pair 的初始化列表形参是 const T&）——原先直接 push_back({evs[i].data.fd, ...}) 编不过
+    // 先拷进局部变量再入队：epoll_event 是 packed 结构，GCC 14 起不允许把它的字段绑定到引用（pair 的初始化列表形参是 const T&）
     int fd = evs[i].data.fd;
     if (fd == st.wake_fd) { wake_drain(st); continue; }
-    // EPOLLERR / EPOLLHUP 不带 IN/OUT 也会上报：视为读写两侧都就绪，让对应的 syscall 取到
-    // 真实的错误（连接被拒 / 对端复位）——原先忽略，失败的 connect 永不完成
-    //（2026-11-26，审核报告高危 13）
     bool bad = (evs[i].events & (EPOLLERR | EPOLLHUP)) != 0;
     bool wr = bad || (evs[i].events & EPOLLOUT);
     bool rd = bad || (evs[i].events & EPOLLIN);
-    // B9：每兴趣恰一条（原 rd&&!wr 分支重复入队同一读 watcher，rd&&wr 三条）
+    // 每兴趣恰一条（原 rd&&!wr 分支重复入队同一读 watcher，rd&&wr 三条）
     if (rd) ready.push_back({fd, false});
     if (wr) ready.push_back({fd, true});
   }
@@ -695,7 +659,7 @@ void aio_poll(AioState& st, int timeout_ms) {
   std::vector<int> fds;
   for (auto& kv : st.fds) {
     int fd = kv.first;
-    // select 的 fd_set 是固定位图：越界的 fd 无法关注，直接按错误完成（原先 FD_SET 越界写栈）
+    // select 的 fd_set 是固定位图：越界的 fd 无法关注，直接按错误完成
     if (fd < 0 || fd >= FD_SETSIZE) {
       for (Watcher* w : kv.second.rd) err_push(st, w->token, "fd >= FD_SETSIZE (select backend)");
       for (Watcher* w : kv.second.wr) err_push(st, w->token, "fd >= FD_SETSIZE (select backend)");
@@ -712,7 +676,7 @@ void aio_poll(AioState& st, int timeout_ms) {
   }
   struct timeval tv;
   if (timeout_ms >= 0) {
-    tv.tv_sec = timeout_ms / 1000;              // B9：单位修正（原 /1000000——60000ms 变 0 秒忙转）
+    tv.tv_sec = timeout_ms / 1000;
     tv.tv_usec = timeout_ms % 1000 * 1000;
   }
   int n = select(maxfd + 1, &rs, &ws, nullptr,
@@ -727,8 +691,7 @@ void aio_poll(AioState& st, int timeout_ms) {
   for (auto& r : ready) {
     auto it = st.fds.find(r.first);
     if (it == st.fds.end()) continue;
-    // 该侧的全部 watcher 逐个推进（拷贝一份：分发中会摘除）。电平触发下一次还会再报，
-    // 取不到的（EAGAIN）留在表里等下次
+    // 该侧的全部 watcher 逐个推进（拷贝一份：分发中会摘除）。电平触发下一次还会再报，取不到的（EAGAIN）留在表里等下次
     std::vector<Watcher*> ws = r.second ? it->second.wr : it->second.rd;
     for (Watcher* w : ws) {
       auto cur = st.fds.find(r.first);
@@ -751,7 +714,7 @@ void aio_poll(AioState& st, int timeout_ms) {
 
 }  // namespace
 
-// ---------------- VM 桥（runtime.cpp 经由；全部 per-VM）----------------
+// ---------------- VM 桥（runtime.cpp 经由；全部 per-VM） ----
 int pyl_aio_socket(VM& vm) { return sock_create(*aio_get(vm)); }
 int pyl_aio_listen(VM& vm, int port) { return aio_listen(*aio_get(vm), port); }
 int pyl_aio_local_port(VM& vm, int fd) {
@@ -770,9 +733,7 @@ int pyl_aio_send(VM& vm, int fd, const char* data, uint32_t len) {
 int pyl_aio_accept(VM& vm, int lfd) { return aio_accept(*aio_get(vm), lfd); }
 void pyl_aio_close(VM& vm, int fd) { aio_close_fd(*aio_get(vm), fd); }
 size_t pyl_aio_pending(VM& vm) { return aio_pending(*aio_get(vm)); }
-// poll + 取事件（转脚本 list[tuple(token,status,payload)]；GC pin 由调用方管理）
-// payload：st==2（err）为 str 消息；其余（recv 数据/connect ''/send 计数/accept fd
-// 的十进制串）为 bytes（v0.10 载荷切换——recv 二进制安全）
+// poll + 取事件（转脚本 list[tuple(token,status,payload)]；GC pin 由调用方管理）payload
 void pyl_aio_poll_take(VM& vm, int timeout_ms, List* out) {
   AioState& st = *aio_get(vm);
   aio_poll(st, timeout_ms);
@@ -789,10 +750,7 @@ void pyl_aio_poll_take(VM& vm, int timeout_ms, List* out) {
   }
 }
 
-// 登记跨线程等待前调用（owner 线程）：确保底座与唤醒通道就绪——此后任意线程
-// 的 pyl_aio_wake 必有有效投递目标（消息不丢失的前置）。返回唤醒句柄（= AioState）：
-// ext_wake 置位后 pyl_aio_destroy 不再释放它，句柄不随 VM 销毁而失效——登记方必须
-// 存句柄而不是 VM*（审核报告致命 13：抄走 VM* 后解锁再唤醒，与目标线程 vm_destroy 竞态）
+// 登记跨线程等待前调用（owner 线程）：确保底座与唤醒通道就绪——此后任意线程的 pyl_aio_wake 必有有效投递目标（消息不丢失的前置）。
 void* pyl_aio_warm(VM& vm) {
   AioState& st = *aio_get(vm);
   aio_init(st);
@@ -806,9 +764,7 @@ void* pyl_aio_wake_handle(VM& vm) {
   return (st && st->ext_wake.load(std::memory_order_relaxed)) ? (void*)st : nullptr;
 }
 
-// 跨线程唤醒（任意线程）：目标 VM 阻塞中的 poll 提前返回。契约：仅可唤醒已
-// warm 过的句柄（threads 注册表互斥锁提供 happens-before）；未建底座 = 无阻塞
-// poll 可能 → 返回 false（无害：消息在队列，下次 poll 前的 try_recv 会命中）
+// 跨线程唤醒（任意线程）：目标 VM 阻塞中的 poll 提前返回。
 bool pyl_aio_wake(void* wake_handle) {
   AioState* st = (AioState*)wake_handle;
   if (!st || !st->inited) return false;
@@ -822,18 +778,14 @@ bool pyl_aio_wake(void* wake_handle) {
 #endif
 }
 
-// vm_destroy 调用（owner 线程）。登记过跨线程唤醒的 VM：句柄与状态永久保留
-// （防"释放与在途唤醒"竞态；一组句柄 + ~200B，进程退出回收），其余完整释放
+// vm_destroy 调用（owner 线程）。
 void pyl_aio_destroy(VM& vm) {
   AioState* st = (AioState*)vm.aio_state;
   if (!st) return;
   if (st->ext_wake.load(std::memory_order_relaxed)) return;  // 永久保留
   vm.aio_state = nullptr;
 #ifdef AIO_BACKEND_IOCP
-  // 挂起操作在释放之前先取消，并精确按 OVERLAPPED* 集合等它们的完成包出队（第二轮审核 Reg-6）：
-  // 原先只用 int inflight 计数，若 w1 已完成（CancelIoEx 返回 FALSE 未计入）而 w2 仍在途，
-  // GQCS 取出 w1 的包会错扣 inflight 提前退出并 delete w2（内核 UAF）；同时已 closesocket 的
-  // watcher 不再调 CancelIoEx，直接纳入 wait_ovs 等其 ABORTED 完成包
+  // 挂起操作在释放之前先取消，并精确按 OVERLAPPED* 集合等它们的完成包出队
   std::vector<OVERLAPPED*> wait_ovs;
   for (auto& kv : st->pending) {
     Watcher* w = kv.second;
@@ -868,13 +820,6 @@ void pyl_aio_destroy(VM& vm) {
     if (!still_in_flight) delete w;    // 极端超时兜底：宁可不释放也不让内核写已释放内存
   }
   if (st->iocp) CloseHandle(st->iocp);
-  // 【2026-11-22 批3】WSAStartup 配对：aio_init 每 VM 递增进程级引用计数（Win 内建），
-  // 此处配对递减——嵌入方 create/destroy 循环不再累积 WSA 引用。有意不配对的两路：
-  // ext_wake 永久保留路径（上方 return，与其句柄同寿）；同步底座 net_ensure_init
-  //（magic-static 进程寿命）。宿主独立使用 Winsock 不受扰（引用计数制）。
-  // 🔴 只在本 VM 确实调成过 WSAStartup 时才配对（2026-11-25，审核报告"致命 14"）：pyl_aio_close /
-  // pyl_aio_pending 只经 aio_get 懒建状态、不走 aio_init，这种 VM 从未 WSAStartup，此前照样
-  // WSACleanup——进程级引用计数被多减一次，之后新建的 VM listen 直接失败
   if (st->wsa_started) WSACleanup();
 #else
   for (auto& kv : st->pending) delete kv.second;  // POSIX 销毁时释放残留 watcher（防泄漏）
@@ -886,11 +831,8 @@ void pyl_aio_destroy(VM& vm) {
   delete st;
 }
 
-// ---------------- 同步（阻塞）socket 底座（v0.12：prelude "socket" 脚本模块专用）----------------
-// 与 async 族完全隔离：不经 AioState/IOCP——阻塞 fd 直调系统 API（CLI 工具/简单
-// 客户端的低门槛形态）。WSAStartup 为进程级引用计数（Win 内建），独立一次性
-// ensure（不依赖任何 VM 的 aio 底座初始化；magic static 线程安全）。fd 口径同
-// async 族：int；INVALID_SOCKET→int 截断后为 -1（负值即失败哨兵）
+// ---------------- 同步（阻塞）socket 底座 ----
+// 与 async 族完全隔离：不经 AioState/IOCP——阻塞 fd 直调系统 API（CLI 工具/简单客户端的低门槛形态）。
 static bool net_ensure_init() {
   static bool ok = [] {
 #if defined(_WIN32)

@@ -1,21 +1,4 @@
-// base64_mod.cpp — _base64 模块（2026-11-24，纯自研编解码内核）。
-// 双层构成（_decimal 同型分层）：本文件 = 六族编解码热循环（b64 / b32·b32hex /
-// b16 / b85 / a85 字节级 encode/decode）；公共 API 与参数粘合（altchars·validate·
-// urlsafe·map01·adobe 框·wrapcol·pad·旧式文件接口）在 stdlib/base64.pyl 前端。
-// 模块名 _base64（双下划线=私有底座）；import base64 走脚本前端 → import
-// _base64 缓存命中（bootstrap 期注册，embed 形态亦稳）。
-// 语义对齐 CPython 3.12 Lib/base64.py + binascii.a2b_base64(strict_mode=)：
-//   - b64_decode lenient 模式跳过非字母字符（含换行/垃圾）再校验填充；strict
-//     模式五类专用报错（前导/多余/尾部数据/垃圾字符/不连续填充——逐条对齐
-//     binascii.c）；'=' 于 quad 位 0/1 在 lenient 下跳过、位 2/3 补满即收尾；
-//   - b32 padchars∈{0,1,3,4,6}；b16 输出恒大写、解码双大小写恒收（casefold
-//     参数兼容保留——unhexlify 本就双收，效果同 CPython）；
-//   - b85 解码尾部 '~' 自动补齐（RFC 1924 表）；a85 z 折叠（恒开，CPython
-//     a85encode 同型）/y(foldspaces)/'u'×4 哨兵截尾。
-// 错误统一 ValueError（CPython 的 binascii.Error 本就是 ValueError 子类——前端
-// except ValueError 两侧恒真），消息带 base64: 前缀。
-// 输出经 std::string 中转、函数尾单次 pyl_new_bytes（无跨分配点裸指针——GC 移动
-// 安全）。内核仅位置参（私有底座，前端全位置调用）；kw 显式拒绝防静默丢弃。
+// base64_mod.cpp — _base64 模块。
 
 #include "../pyl.h"
 #include "../nat_args.h"
@@ -45,8 +28,7 @@ static void b_need(VM& vm, Value v, const uint8_t** d, uint32_t* n, const char* 
   pyl_error(vm, EXC_TYPE, "base64: %s expects bytes-like data", who);
 }
 
-// 可选 bytes 参（None → nullptr；altchars/map01/ignorechars——1-2 字节小参或
-// ignorechars 短表，读后即弃不跨分配）
+// 可选 bytes 参（None → nullptr；altchars/map01/ignorechars——1-2 字节小参或ignorechars 短表，读后即弃不跨分配）
 static const uint8_t* b_opt_bytes(VM& vm, Value v, uint32_t* n, const char* who) {
   if (v_is_none(v)) {
     *n = 0;
@@ -69,14 +51,13 @@ static bool b_arg_bool(VM& vm, uint32_t args_base, int nargs, int i) {
   return pyl_truthy(vm, ARG(i));
 }
 
-// High-16：解码出错走 longjmp 不跑调用方 std::string out 析构，抛前先释放堆缓冲
 template <typename... Args>
 [[noreturn]] static void b_dec_err(VM& vm, std::string& out, const char* fmt, Args... args) {
   std::string().swap(out);
   pyl_error(vm, EXC_VALUE, fmt, args...);
 }
 
-// ---------------- b64 ----------------
+// ---------------- b64 ----
 
 // 标准表 + '=' 填充；altchars（2 字节）替换表尾 62/63 位（urlsafe 等）
 static void b64_enc(const uint8_t* d, uint32_t n, const uint8_t* alt, std::string& out) {
@@ -110,9 +91,7 @@ static void b64_enc(const uint8_t* d, uint32_t n, const uint8_t* alt, std::strin
   }
 }
 
-// binascii.a2b_base64 同型（strict_mode=validate）：lenient 跳垃圾字符；
-// '=' 位 2/3 补满 quad 即收尾（剩余输入忽略）；位 0/1 跳过；结束残留 quad_pos==1
-// 报字符数、==2/3 报 Incorrect padding。altchars 先映射回标准表位 62/63。
+// binascii.a2b_base64 同型（strict_mode=validate）：lenient 跳垃圾字符
 static void b64_dec(VM& vm, const uint8_t* d, uint32_t n, const uint8_t* alt,
                     bool strict, std::string& out) {
   int8_t tab[256];
@@ -183,7 +162,7 @@ static void b64_dec(VM& vm, const uint8_t* d, uint32_t n, const uint8_t* alt,
   }
 }
 
-// ---------------- b32 / b32hex（共用，alphabet 32 字节表参数） ----------------
+// ---------------- b32 / b32hex（共用，alphabet 32 字节表参数） ----
 
 static void b32_enc(const uint8_t* d, uint32_t n, const uint8_t* alpha, std::string& out) {
   static const int PADCHARS[5] = {0, 6, 4, 3, 1};  // leftover 字节 → '=' 数
@@ -205,8 +184,7 @@ static void b32_enc(const uint8_t* d, uint32_t n, const uint8_t* alpha, std::str
   }
 }
 
-// casefold 扫描中归大写；map01（仅标准表前端使用）：'0'→'O'、'1'→指定字节
-//（CPython maketrans(b'01', b'O'+map01) 同型）；padchars∈{0,1,3,4,6}
+// casefold 扫描中归大写
 static void b32_dec(VM& vm, const uint8_t* d, uint32_t n, const uint8_t* alpha,
                     bool casefold, const uint8_t* map01, std::string& out) {
   if (n % 8)
@@ -254,7 +232,7 @@ static void b32_dec(VM& vm, const uint8_t* d, uint32_t n, const uint8_t* alpha,
   }
 }
 
-// ---------------- b16 ----------------
+// ---------------- b16 ----
 
 static void b16_enc(const uint8_t* d, uint32_t n, std::string& out) {
   out.reserve((size_t)n * 2);
@@ -264,15 +242,12 @@ static void b16_enc(const uint8_t* d, uint32_t n, std::string& out) {
   }
 }
 
-// casefold=False 仅收 0-9A-F（CPython b16decode 正则 [^0-9A-F] 校验同型——
-// 小写无 casefold 报错）；casefold=True 归大写同域
+// casefold=False 仅收 0-9A-F（CPython b16decode 正则 [^0-9A-F] 校验同型——小写无 casefold 报错）
 static void b16_dec(VM& vm, const uint8_t* d, uint32_t n, bool casefold, std::string& out) {
   if (n % 2)
     b_dec_err(vm, out, "base64: Odd-length string");
   int8_t tab[256];
   memset(tab, 0x7f, sizeof(tab));
-  // 数字 10 个、字母 6 个分别建（2026-11-26，审核报告高危 31：原先字母也循环 10 次，
-  // 把 G..J 一并映射成 16..19——b16decode(b"GG") 得 b'\x10'，CPython 报 Non-base16 digit found）
   for (int i = 0; i < 10; i++) tab['0' + i] = (int8_t)i;
   for (int i = 0; i < 6; i++) {
     tab['A' + i] = (int8_t)(10 + i);
@@ -287,7 +262,7 @@ static void b16_dec(VM& vm, const uint8_t* d, uint32_t n, bool casefold, std::st
   }
 }
 
-// ---------------- b85（RFC 1924） ----------------
+// ---------------- b85（RFC 1924） ----
 
 static void b85_emit(std::string& out, uint32_t w) {
   char c[5];
@@ -344,7 +319,7 @@ static void b85_dec(VM& vm, const uint8_t* d, uint32_t n, std::string& out) {
   if (padding) out.resize(out.size() - padding);
 }
 
-// ---------------- a85（Ascii85） ----------------
+// ---------------- a85（Ascii85） ----
 
 static void a85_emit(std::string& out, uint32_t w) {
   char c[5];
@@ -355,9 +330,7 @@ static void a85_emit(std::string& out, uint32_t w) {
   out.append(c, 5);
 }
 
-// foldnuls 恒开（CPython a85encode 同型——全零 4 元组 → 'z'）；foldspaces 时
-// 0x20202020 → 'y'；尾组内部零补齐+截尾（pad=False 语义——pad 由前端预补输入
-// 实现，见 base64.pyl）；截尾前 z/y 还原为 5 字符组（CPython 同型）
+// foldnuls 恒开（CPython a85encode 同型——全零 4 元组 → 'z'）
 static void a85_enc(const uint8_t* d, uint32_t n, bool foldspaces, std::string& out) {
   out.reserve(((size_t)n + 3) / 4 * 5 + 5);
   uint32_t i = 0;
@@ -427,7 +400,7 @@ static void a85_dec(VM& vm, const uint8_t* d, uint32_t n, bool foldspaces,
   if (cnt < 4) out.resize(out.size() - (4 - cnt));  // 哨兵补齐量截尾
 }
 
-// ---------------- 模块函数（NativeFn 包装，仅位置参） ----------------
+// ---------------- 模块函数（NativeFn 包装，仅位置参） ----
 
 static Value kb64_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   b_no_kw(vm, kw);
@@ -450,7 +423,7 @@ static Value kb64_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 static Value kb64_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   b_no_kw(vm, kw);
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "base64: b64_decode(data, altchars=None, validate=False)");
-  // 先求可重入 bool 参数，再取 bytearray 裸指针（Crit-11：__bool__ 可扩容搬迁 bytearray->data）
+  // 先求可重入 bool 参数，再取 bytearray 裸指针
   bool strict = b_arg_bool(vm, args_base, nargs, 2);
   const uint8_t* d = nullptr;  // R12：规范 §8 创建即 nullptr
   uint32_t n;

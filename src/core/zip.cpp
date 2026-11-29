@@ -1,13 +1,4 @@
-// zip.cpp — .plz（zip 归档）import 通道与 zipfile 模块底座（v0.13，miniz 3.1.2）。
-// 容器层全走 mz_zip_reader/writer API（不手写 EOCD/中央目录解析）：
-//   - 读者 per-VM 缓存持常开 mz_zip_archive（mtime+size 失效重开；VM 销毁统一 end）
-//   - .pil-in-.plz 解包缓存：PYLUAPLZCACHE（缺省 %TEMP%/pylua_plz）下按
-//     "zip路径|条目" 散列 + 内容 crc + 长度 建子目录，tmp+rename 原子落盘，跨运行复用
-//     （复用前核对内容）
-//   - 写态 per-VM map（mz_zip_writer）；close/vm_destroy finalize
-// 错误双语义：import 通道（pyl_zip_read_entry/locate/extract）报 EXC_IMPORT
-//（sys.path 上的坏 .plz 必须显式可诊断，不静默跳过）；zipfile 底座 natives 报
-// EXC_VALUE（脚本层转 BadZipFile/ValueError）。
+// zip.cpp — .plz（zip 归档）import 通道与 zipfile 模块底座。
 
 #include "../pyl.h"
 #include "../nat_args.h"
@@ -56,8 +47,7 @@ ZipState* zstate(VM& vm) {
   return (ZipState*)vm.zip_state;
 }
 
-// 取或重开读者。文件不可访问 → false（探测路径的"未命中"）；
-// 存在但 mz 解不开（非 zip/损坏）→ *corrupt 置 true（调用方按各自语义报错）
+// 取或重开读者。文件不可访问 → false（探测路径的"未命中"）
 static mz_zip_archive* get_reader(VM& vm, const char* path, bool* corrupt) {
   *corrupt = false;
   ZipState* zs = zstate(vm);
@@ -77,9 +67,7 @@ static mz_zip_archive* get_reader(VM& vm, const char* path, bool* corrupt) {
   ZipArc za;
   za.mtime = mtime;
   za.fsize = fsize;
-  // 必须在 map 节点内原地 init：mz 内部 state 持有指回宿主 mz_zip_archive 的回指针
-  //（m_pZip）——先栈上 init 再拷入会使回指针悬空（central dir 首读幸存、后续 extract
-  // 经回指针读错 FILE* → "file read failed"）
+  // 必须在 map 节点内原地 init
   auto ins = zs->readers.emplace(path, za);
   if (!mz_zip_reader_init_file(&ins.first->second.arc, path, 0)) {
     zs->readers.erase(ins.first);
@@ -89,8 +77,7 @@ static mz_zip_archive* get_reader(VM& vm, const char* path, bool* corrupt) {
   return &ins.first->second.arc;
 }
 
-// 条目定位 + 提取（共享核）：未命中返回 nullptr 且 *miss=true；
-// 加密/超大/提取失败按 ek 报错。返回 malloc 缓冲（调用方 free）
+// 条目定位 + 提取（共享核）：未命中返回 nullptr 且 *miss=true
 static void* extract_entry(VM& vm, mz_zip_archive* arc, const char* zip_path,
                            const char* entry, ExcKind ek, bool* miss, uint32_t* out_len) {
   *miss = false;
@@ -117,7 +104,7 @@ static void* extract_entry(VM& vm, mz_zip_archive* arc, const char* zip_path,
   return data;
 }
 
-// ---------------- zipfile 模块底座 natives（挂 builtins，脚本层转语义）----------------
+// ---------------- zipfile 模块底座 natives（挂 builtins，脚本层转语义） ----
 
 static Str* z_arg_str(VM& vm, Value v, const char* who) {
   if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
@@ -125,8 +112,7 @@ static Str* z_arg_str(VM& vm, Value v, const char* who) {
   return (Str*)v_ptr(v);
 }
 
-// __zip_stat(path) → [(name, method, crc, csize, usize, (y,m,d,H,M,S)), ...]
-//（mtime 在 C 侧 localtime 展开——脚本层免历法换算）。文件缺失/非 zip → ValueError
+// __zip_stat(path) → [(name, method, crc, csize, usize, (y,m,d,H,M,S)), ...]（mtime 在 C 侧 localtime 展开——脚本层免历法换算）。文件缺失/非 zip → ValueError
 static Value zn_stat(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "__zip_stat expects (path)");
   Str* p = z_arg_str(vm, ARG(0), "__zip_stat");
@@ -135,18 +121,12 @@ static Value zn_stat(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!arc)
     pyl_error(vm, EXC_VALUE, "zip: '%s' is not a readable zip archive", p->data);
   List* out = pyl_new_list(vm);
-  // 循环内只有分配（串/元组/push 扩容）——不是 GC 点，out 与 row 无需 pin（2026-11-25 起）
+  // 循环内只有分配（串/元组/push 扩容）——不是 GC 点，out 与 row 无需 pin
   mz_uint n = mz_zip_reader_get_num_files(arc);
   for (mz_uint i = 0; i < n; i++) {
     mz_zip_archive_file_stat st;
     if (!mz_zip_reader_file_stat(arc, i, &st))
       pyl_error(vm, EXC_VALUE, "zip: stat failed in '%s'", p->data);
-    // m_time 为 unix time_t（miniz 3.1.2 stat 侧 mz_zip_dos_to_time_t 已把中央
-    // 目录 DOS 位域换算完毕——miniz.c:4328 同源）。A9 曾误判为原样 DOS 位域做二次
-    // 位域展开：time_t 位模式当日历字段 → 垃圾值随机落入合法区间（hour 命中
-    // 0..23 概率 24/32，字段每 ~38 分钟跳变）→ suite 296 flaky 假绿后翻红。
-    // C 侧 localtime 展开本地历法字段（CPython zip date_time 同为本地时）。线程安全变体
-    //（2026-11-26，审核报告高危 16：localtime 返回的静态缓冲，多 VM 并发读取 infrolist 时互踩）
     time_t tt = (time_t)st.m_time;
     struct tm tmbuf;
 #ifdef _WIN32
@@ -184,9 +164,6 @@ static Value zn_read(VM& vm, uint32_t args_base, int nargs, Dict*) {
   mz_zip_archive* arc = get_reader(vm, p->data, &corrupt);
   if (!arc)
     pyl_error(vm, EXC_VALUE, "zip: '%s' is not a readable zip archive", p->data);
-  // 先建结果对象、再就地解压进它的数据区（2026-11-26，审核报告高危 38）：原先解到 malloc 的
-  // 临时块再拷进对象，建对象时内存不足抛错走 longjmp、跳过 free——一次漏掉整条目（上限 256MB）。
-  // 现在没有临时块：各项校验照旧，顺序同 extract_entry
   int idx = mz_zip_reader_locate_file(arc, e->data, nullptr, 0);
   if (idx < 0) return VAL_NONE;  // 未命中
   mz_zip_archive_file_stat st;
@@ -205,7 +182,7 @@ static Value zn_read(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!mz_zip_reader_extract_to_mem(arc, (mz_uint)idx, b->data, st.m_uncomp_size, 0))
     pyl_error(vm, EXC_VALUE, "zip: extract failed for '%s' in '%s' (%s)", e->data, p->data,
               mz_zip_get_error_string(mz_zip_get_last_error(arc)));
-  b->hash = 0;  // 惰性（批次5B-B3）
+  b->hash = 0;
   return v_ptrv(b);
 }
 
@@ -214,8 +191,7 @@ static Value zn_wbegin(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "__zipw_begin expects (path)");
   Str* p = z_arg_str(vm, ARG(0), "__zipw_begin");
   ZipState* zs = zstate(vm);
-  // 同路径常开读者会挡写者初始化（miniz 写句柄与读句柄不共存）——先释放；
-  // 语义即"开写作废读快照"，finalize 后读者按 mtime/size 失效自然重开
+  // 同路径常开读者会挡写者初始化（miniz 写句柄与读句柄不共存）——先释放
   auto rit = zs->readers.find(std::string(p->data, p->len));
   if (rit != zs->readers.end()) {
     mz_zip_reader_end(&rit->second.arc);
@@ -246,7 +222,7 @@ static Value zn_wadd(VM& vm, uint32_t args_base, int nargs, Dict*) {
   auto it = zs->writers.find(std::string(p->data, p->len));
   if (it == zs->writers.end())
     pyl_error(vm, EXC_VALUE, "zip: '%s' is not open for writing", p->data);
-  mz_uint fl = (mz_uint)level;  // A9：miniz 低字节即压缩档（0=STORED，1..9 分级；原恒 DEFAULT 档）
+  mz_uint fl = (mz_uint)level;  // miniz 低字节即压缩档（0=STORED，1..9 分级；原恒 DEFAULT 档）
   if (!mz_zip_writer_add_mem(it->second, e->data, v_bl_data(ARG(2)), v_bl_len(ARG(2)), fl))
     pyl_error(vm, EXC_VALUE, "zip: add '%s' to '%s' failed", e->data, p->data);
   return VAL_TRUE;
@@ -270,8 +246,7 @@ static Value zn_wend(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_TRUE;
 }
 
-// __zip_close(path)：释放该归档的常开读者（ZipFile.close() 调用——Windows 下持句柄
-// 不可删/改文件；未打开则静默）。写态不动（由 __zipw_end 收口）
+// __zip_close(path)：释放该归档的常开读者（ZipFile.close 调用——Windows 下持句柄不可删/改文件；未打开则静默）。
 static Value zn_close(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "__zip_close expects (path)");
   Str* p = z_arg_str(vm, ARG(0), "__zip_close");
@@ -290,10 +265,9 @@ static void z_reg_native(VM& vm, const char* name, NativeFn fn) {
 
 }  // namespace
 
-// ---------------- import 通道（EXC_IMPORT 语义；import.cpp 消费）----------------
+// ---------------- import 通道（EXC_IMPORT 语义；import.cpp 消费） ----
 
 // 读条目为 malloc 缓冲（调用方 free；同 pyl_read_file 契约）。
-// 未命中（条目不存在）返回 nullptr；归档损坏/条目加密/超大 → EXC_IMPORT
 char* pyl_zip_read_entry(VM& vm, const char* zip_path, const char* entry, uint32_t* out_len) {
   bool corrupt = false;
   mz_zip_archive* arc = get_reader(vm, zip_path, &corrupt);
@@ -322,9 +296,7 @@ bool pyl_zip_locate(VM& vm, const char* zip_path, const char* entry) {
   return mz_zip_reader_locate_file(arc, entry, nullptr, 0) >= 0;
 }
 
-// 条目名防线（zip slip）：只收相对路径——各级分量非空、不是 "." / ".."、不含反斜杠、
-// 盘符冒号与控制字符。解包目标是"缓存目录 / 末级分量"：fs::path::operator/ 遇绝对路径会
-// 整体替换，末级分量过检后目标必落在缓存目录内
+// 条目名防线（zip slip）：只收相对路径——各级分量非空、不是 "." / ".."、不含反斜杠、盘符冒号与控制字符。
 static bool zip_entry_name_ok(const char* entry) {
   if (!*entry) return false;
   for (const char* p = entry;;) {
@@ -341,8 +313,7 @@ static bool zip_entry_name_ok(const char* entry) {
   }
 }
 
-// 复用前核对：已存在的缓存文件必须与归档内容逐位一致（大小 + CRC32）。缓存目录名由可
-// 预测的 CRC32 构成——被预置或篡改过的文件不得交给动态加载器
+// 复用前核对：已存在的缓存文件必须与归档内容逐位一致（大小 + CRC32）。
 static bool zip_cached_file_ok(const fs::path& dest, uint32_t len, uint32_t crc) {
   std::string p = dest.string();
   FILE* f = fopen(p.c_str(), "rb");
@@ -365,8 +336,6 @@ static bool zip_cached_file_ok(const fs::path& dest, uint32_t len, uint32_t crc)
 }
 
 // .pil-in-.plz：条目解包到缓存目录，返回真实路径（malloc；调用方 free）。
-// 目录名 = crc32("zip路径|条目") + 内容 crc32 + 长度——归档原地更新后条目内容一变即换目录，
-// 不再命中陈旧 .pil；tmp+rename 原子落盘；已存在（跨运行缓存）的文件先核对内容再复用
 char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
   uint32_t len = 0;
   char* data = pyl_zip_read_entry(vm, zip_path, entry, &len);
@@ -436,8 +405,6 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
     }
 #endif
     fs::path tmpf = dest;
-    // 临时名 = pid + 进程内自增序号（2026-11-26，审核报告高危 16：原先只带 pid——同进程多线程
-    // 解同一 .plz 条目时写同一个临时文件，先完成者的 rename 因对方仍持有句柄而失败）
     static std::atomic<uint64_t> tmp_seq{0};
     tmpf += ".tmp" + std::to_string((unsigned)ZIP_GETPID()) + "_" +
             std::to_string(tmp_seq.fetch_add(1, std::memory_order_relaxed));
@@ -498,4 +465,3 @@ void rt_register_zip(VM& vm) {
 }
 
 }  // namespace pyl
-

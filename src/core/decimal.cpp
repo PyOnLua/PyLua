@@ -1,26 +1,5 @@
-// ============================================================================
-// decimal 核心值类型（v0.15，libmpdec 2.5.1 底座）——core/decimal.cpp
-// ============================================================================
-// 分层（2026-11-24 裁定）：一切触 mpd_t 的路径在 core 层（性能核心，内置宿主）；
-// 异常层级/localcontext/format 引擎在 stdlib/decimal.pyl 前端。异常类经
-// _use_exceptions 注册进 vm.dec_exc（pyl_arith 隐式 context 路径零 dict 查找），
-// 未注册时 raise 回落内建异常（私有 _decimal 模块边界，文档记档）。
-//
-// 语义对齐 CPython 3.12（其 _decimal 同为 libmpdec 2.5.1；对拍 2026-11-24 钉死）：
-// - traps/flags = 信号类→bool 映射（T_DICT 直存，九键恒在；[sig]=True/False 翻值）
-// - Decimal op int 精确不舍入；op float 一律 TypeError；比较与 float/int 恒精确
-// - qNaN：== 恒 False（安静）；有序比较信号 InvalidOperation（默认陷阱 → raise）
-// - sNaN：任何运算/== 信号 InvalidOperation；raise args=([cls],)
-// - //：floor；%：符号随被除数（mpd_qdivmod 截断对 + Python 符号修正）
-// - int()：截断向零；float()：经 bigint（超界 OverflowError）
-// - hash：与本项目 float/int 哈希体系对齐（eq ⇒ hash 相等，mix64 体系——CPython
-//   的 2^61-1 模体系数值不同但不变式相同；>4e18 整值与 float 哈希分歧为存量 quirk）
-//
-// GC 契约：Decimal.d = mpd_t*（malloc 侧，GC 不可见）——gc_free_decimal→dec_free_mpd
-//（= mpd_del，禁碰 VM）；DecCtx.flags/traps/saved 为脚本引用（gc_trav_decctx 标记，
-// 半建窗判空契约见 gc.cpp）。构造窗纪律：GC 宿主先建挂根（字段先清），mpd 载荷后
-// 建即挂入（re_compile_wrapped OOM 教训同型）；返回前产物 pin 过 dec_signal_check
-//（其 dict_set/raise 路径可重入 GC）。
+// ---- decimal 核心值类型——core/decimal.cpp ----
+// 分层：一切触 mpd_t 的路径在 core 层（性能核心，内置宿主）
 // ============================================================================
 #include <cmath>
 #include <cstdio>
@@ -41,7 +20,7 @@ static uint64_t dec_mix64(uint64_t x) {
   return x;
 }
 
-// ---------------- 信号体系 ----------------
+// ---------------- 信号体系 ----
 const uint32_t kSigBits[9] = {
   MPD_Clamped, MPD_Invalid_operation, MPD_Division_by_zero, MPD_Inexact,
   MPD_Rounded, MPD_Subnormal, MPD_Overflow, MPD_Underflow, 0,
@@ -110,7 +89,7 @@ void dec_signal_check(VM& vm, DecCtx* c, uint32_t status) {
   }
 }
 
-// ---------------- Context ----------------
+// ---------------- Context ----
 mpd_context_t dec_mpdctx(DecCtx* c) {
   mpd_context_t mc;
   memset(&mc, 0, sizeof mc);
@@ -136,9 +115,6 @@ void dec_ctx_build_sets(VM& vm, DecCtx* c) {
     if (cls == VAL_UNDEF) continue;  // 未注册（bootstrap 期）——_use_exceptions 补
     PinGuard p(vm, cls);
     dict_set(vm, c->flags, cls, VAL_FALSE);
-    // traps 也是全 9 个信号齐全（缺省 False；三个缺省陷阱由 dec_ctx_default_traps 置 True）
-    //——CPython 同此：len(ctx.traps) == 9、ctx.traps[decimal.Inexact] 为 False
-    //（2026-11-26，审核报告高危 34：原先只有三个 True，其余键缺失 → KeyError）
     dict_set(vm, c->traps, cls, VAL_FALSE);
   }
 }
@@ -159,7 +135,7 @@ DecCtx* dec_ctx_alloc(VM& vm) {
   c->traps = nullptr;
   c->saved = VAL_NONE;
   Rooted<DecCtx*> rc(vm, c);
-  // CPython getcontext() 缺省 preset（decimal.py DEFAULT + 三陷阱）
+  // CPython getcontext 缺省 preset（decimal.py DEFAULT + 三陷阱）
   c->prec = 28;
   c->emax = 999999;
   c->emin = -999999;
@@ -196,7 +172,7 @@ void dec_ctx_after_register(VM& vm) {
   }
 }
 
-// ---------------- 值构造 ----------------
+// ---------------- 值构造 ----
 mpd_t* dec_mpd_new_checked(VM& vm) {
   mpd_t* m = mpd_qnew();
   if (!m) pyl_error(vm, EXC_MEMORY, "decimal: out of memory");
@@ -246,9 +222,7 @@ Value dec_from_int_exact(VM& vm, Value v) {
   return dec_from_cstr_exact(vm, buf);
 }
 
-// 非数值对 → VAL_UNDEF；Decimal/int 系/float → 精确 mpd（float 亦精确——比较/构造用）。
-// int/float 侧会新建 Decimal——调用方一律把返回值放进作用域根（RootScope::slot）后
-// 再取 mpd；原"出参句柄 pin（0=未钉）"与各消费函数的逐出口摘根退役（2026-11-25）
+// 非数值对 → VAL_UNDEF
 Value dec_operand_or_null(VM& vm, Value v) {
   if (v_is_decimal(v)) return v;
   if (v_is_int_kind(vm, v) || v_is_bigint(v)) return dec_from_int_exact(vm, v);
@@ -256,8 +230,7 @@ Value dec_operand_or_null(VM& vm, Value v) {
   return VAL_UNDEF;
 }
 
-// float → 精确 Decimal：f = m*2^e = k*2^(e-53)（k=m*2^53 精确）；
-// s=e-53 ≥ 0 → k*2^s；s < 0 → k*5^|s| × 10^-|s|（二进制分数恒有限十进制）
+// float → 精确 Decimal：f = m*2^e = k*2^(e-53)（k=m*2^53 精确）
 Value dec_from_double_exact(VM& vm, double f) {
   if (f != f) {
     mpd_t* m = dec_mpd_new_checked(vm);
@@ -367,7 +340,7 @@ Value dec_construct(VM& vm, Value arg, DecCtx* use_ctx) {
             pyl_type_name(vm, arg));
 }
 
-// ---------------- sci 串解析 ----------------
+// ---------------- sci 串解析 ----
 DecParsed dec_parse_sci(const char* s) {
   DecParsed r{};
   const char* p = s;
@@ -395,7 +368,7 @@ DecParsed dec_parse_sci(const char* s) {
   return r;
 }
 
-// ---------------- 算术 ----------------
+// ---------------- 算术 ----
 static const char* dec_arith_name(Op op) {
   switch (op) {
     case OP_ADD: return "+"; case OP_SUB: return "-"; case OP_MUL: return "*";
@@ -447,9 +420,7 @@ Value dec_arith(VM& vm, Op op, Value a, Value b) {
     case OP_POW: mpd_qpow(r, L, R, &mc, &status); break;
     case OP_IDIV:
     case OP_MOD: {
-      // 🔴 IBM spec 语义（CPython decimal 对拍 2026-11-24 实证：-7 % 2 = -1、
-      // -7 // 2 = -3）——divide-integer 截断向零、余数符号随被除数；与 Python int
-      // 的 floor 语义不同（spec 高于 int 惯例），勿做符号修正
+      // 🔴 IBM spec 语义——divide-integer 截断向零、余数符号随被除数
       mpd_t* q = dec_mpd_new_checked(vm);
       mpd_t* rr = dec_mpd_new_checked(vm);
       uint32_t st2 = 0;
@@ -503,7 +474,7 @@ Value dec_divmod(VM& vm, Value a, Value b) {
   return v_ptrv(t);
 }
 
-// ---------------- 比较 ----------------
+// ---------------- 比较 ----
 bool dec_eq_values(VM& vm, Value a, Value b) {
   RootScope scope(vm);  // 操作数的根进作用域（原值 / int·float 精确转的新建 Decimal）
   Value va = scope.keep(dec_operand_or_null(vm, a));
@@ -560,23 +531,17 @@ int dec_cmp_values(VM& vm, Value a, Value b) {
   return cr;
 }
 
-// ---------------- 哈希 ----------------
-// eq ⇒ hash 相等（dict 一致性；与本项目 float/int mix64 体系对齐）：
-// - 整值 → 精确 bigint → pyl_hash（三整数表示同值同哈希）
-// - 非整值：精确双探针（d 的 double 值精确回转 == d）→ pyl_hash(double) 分支复制
-// - 其余 → 规范形 FNV（相等值规范形相同：尾零剥离后 digits+k 唯一）
+// ---------------- 哈希 ----
+// eq ⇒ hash 相等（dict 一致性；与本项目 float/int mix64 体系对齐）
 static BigInt* dec_bi_from_parsed(VM& vm, const DecParsed& p, bool keep_frac) {
   std::string s;
   if (p.neg) s.push_back('-');
   if (p.exp10 >= 0) {
-    // 巨指数护栏（2026-11-25，审核报告"致命 17"）：exp10 来自用户输入（Decimal("1E+100000000000")），
-    // 按它分配 std::string 在 -fno-exceptions 下分配失败只能 std::terminate——进程直接消失，没有任何
-    // 报错（float / int / hash 三个入口实测如此）。展开后超过百万位就抛 OverflowError，交给脚本
     constexpr int64_t DEC_MAX_EXPAND_DIGITS = 1000000;
     if (p.exp10 > DEC_MAX_EXPAND_DIGITS - (int64_t)p.digits.size())
       pyl_error(vm, EXC_OVERFLOW, "decimal: exponent too large to expand to an integer");
     s += p.digits + std::string((size_t)p.exp10, '0');
-  } else if (!keep_frac) {  // 截断（int() 语义）
+  } else if (!keep_frac) {  // 截断（int 语义）
     int64_t k = -p.exp10;
     if ((size_t)k >= p.digits.size()) s += "0";
     else s += p.digits.substr(0, p.digits.size() - (size_t)k);
@@ -608,11 +573,6 @@ uint64_t dec_hash(VM& vm, Decimal* dec) {
   int64_t k = -p.exp10;
   std::string digs = p.digits;
   while (k > 0 && digs.size() > 1 && digs.back() == '0') { digs.pop_back(); k--; }
-  // 精确双探针：dv = num/10^k（近似）；decimal(dv 的精确展开) == d ⟺ d 是 double 值
-  //（num/k 均取剥零后的 digs——'2.50' 与 '2.5' 归一同途）
-  // 位数控在 double 范围内（2026-11-25，审核报告"致命 17"）：此前把未剥位的 digits 整个交给
-  // bi_to_double——超过 309 位的小数 hash() 抛 OverflowError（CPython 正常）。先按 330 位剥尾
-  //（同 dec_to_double）；整数部分本身就超过 309 位时不可能等于某个 double 值，跳过探针
   {
     int64_t k2 = k;
     std::string d2 = digs;
@@ -650,7 +610,7 @@ uint64_t dec_hash(VM& vm, Decimal* dec) {
   return (uint32_t)(h ^ (h >> 32));
 }
 
-// ---------------- str / repr / 真值 / 强转 ----------------
+// ---------------- str / repr / 真值 / 强转 ----
 std::string dec_sci_str_ctx(VM& vm, mpd_t* d, bool eng) {
   DecCtx* c = dec_ctx_current(vm);
   char* s = eng ? mpd_to_eng(d, c->capitals) : mpd_to_sci(d, c->capitals);
@@ -696,7 +656,7 @@ Value dec_to_int(VM& vm, Decimal* dec) {
   if (!scis) pyl_error(vm, EXC_MEMORY, "decimal: out of memory");
   DecParsed p = dec_parse_sci(scis);
   mpd_free(scis);
-  BigInt* b = dec_bi_from_parsed(vm, p, false);  // 截断向零（CPython int() 语义）
+  BigInt* b = dec_bi_from_parsed(vm, p, false);  // 截断向零（CPython int 语义）
   return bi_canonical(vm, b);
 }
 
@@ -704,8 +664,7 @@ double dec_to_double(VM& vm, Decimal* dec) {
   mpd_t* d = dec_ptr(v_ptrv(dec));
   if (mpd_isnan(d)) return std::numeric_limits<double>::quiet_NaN();
   if (mpd_isinfinite(d)) return mpd_sign(d) ? -HUGE_VAL : HUGE_VAL;
-  // 直接走 mpd_to_sci + strtod（High-4）：零 BigInt 分配、精确 IEEE-754 舍入，消除 309+ 位小数
-  // OverflowError 与 1e-300 / 次正规数误下溢为 0.0
+  // 直接走 mpd_to_sci + strtod
   char* scis = mpd_to_sci(d, 1);
   if (!scis) pyl_error(vm, EXC_MEMORY, "decimal: out of memory");
   char* end = nullptr;
@@ -714,7 +673,7 @@ double dec_to_double(VM& vm, Decimal* dec) {
   return r;
 }
 
-// ---------------- 一元 / abs ----------------
+// ---------------- 一元 / abs ----
 Value dec_unary(VM& vm, Op op, Value a) {
   if (!v_is_decimal(a))
     pyl_error(vm, EXC_TYPE, "bad operand type for unary -: 'decimal.Decimal'");

@@ -1,10 +1,4 @@
-// bigint.cpp — 任意精度整数（v0.5，D8 "bignum 列远期" 落地）。
-// 表示：base 10^9 小端肢（uint32_t）+ 独立符号位；规范化（无前导零肢，零 = len 0）。
-// 选 base 10^9：十进制 I/O（字面量/str）免进制转换，且全部中间积 < 10^18
-// 落在 uint64（含 Knuth D 除法的 qhat 估计与两肢检验）。
-// 不变量：|v| 在 i64 界内的整数永不以 BigInt 存在（bi_canonical 统一降级为
-// int48/Int64）→ 三种整数表示取值域互斥（eq/比较/哈希据此简化）。
-// 乘法 O(n²) 教科书（Karatsuba 列远期）。纯 C 路径无 GC 安全点 → 借用指针全程有效。
+// bigint.cpp — 任意精度整数。
 
 #include "../pyl.h"
 #include <vector>
@@ -16,9 +10,7 @@ namespace {
 
 constexpr uint32_t BI_BASE = 1000000000u;  // 10^9
 
-// 超大幂/左移护栏（v0.11 廉价堵洞）：结果位数估算达此限即入口抛 OverflowError——
-// O(n²) 乘法下 2**10**8 量级是小时级假死且紧密循环不可中断；1e8 bit 处 CPython
-// （Karatsuba）也要 10s+/百 MB 级，日常对拍（175_bigint）不受影响。Karatsuba 落地后可放宽。
+// 超大幂/左移护栏：结果位数估算达此限即入口抛 OverflowError——O(n²) 乘法下 2**10**8 量级是小时级假死且紧密循环不可中断
 constexpr uint64_t BI_MAX_BITS = 100000000ull;  // 1e8 bit ≈ 12.5MB / 三千万位十进制
 
 uint64_t bi_bitlen(uint64_t x) {  // 位长（入口护栏估算用，每次调用一趟 ≤64 迭代）
@@ -61,12 +53,7 @@ bool bi_as_i64_signed(const BigInt* b, int64_t* out) {
     return false;
   }
   if (b->len == 3) {
-    // 3 肢：幅度 ∈ [10^18, 10^27)。int64 装得下的那一截（[10^18, 2^63)）同样必须规范化回 int
-    //（2026-11-25，核实代理顺带发现、不在审核报告里）：此前只认 2 肢以内，(1 << 62)、
-    //(10**19)//2、2**63-1、abs(-(1 << 62)) 这类值留在 BigInt 表示里——与同一数值的 int 表示
-    // == 和 hash 都不相等、字典里成两个键、math.gcd / random.randrange 报 TypeError
-    //（"三整数表示同值同哈希"的互斥域不变量被打破）。幅度 < 10^9 × 10^18 = 10^27，
-    // 128 位累加不回绕
+    // 3 肢：幅度 ∈ [10^18, 10^27)。int64 装得下的那一截（[10^18, 2^63)）同样必须规范化回 int：此前只认 2 肢以内，(1 << 62)、(10**19)//2、2**63-1、abs(-(1 << 62)) 这类值留在 BigInt 表示里——与同一数值的 int 表示== 和 hash 都不相等、字典里成两个键、math.gcd / random.randrange 报 TypeError（"三整数表示同值同哈希"的互斥域不变量被打破）。幅度 < 10^9 × 10^18 = 10^27，128 位累加不回绕
     const unsigned __int128 B2 = (unsigned __int128)BI_BASE * BI_BASE;
     unsigned __int128 m = (unsigned __int128)b->limbs[2] * B2 +
                           (unsigned __int128)b->limbs[1] * BI_BASE + b->limbs[0];
@@ -123,8 +110,8 @@ BigInt* usub(VM& vm, const BigInt* a, const BigInt* b) {
   return r;
 }
 
-// ---- 乘法（v0.11 #19：Karatsuba 分治 + 教科书基线）----
-constexpr uint32_t KARA_CUT = 24;  // 阈值（肢）：低于此教科书更快；bench 实测标定
+// ---- 乘法 ----
+constexpr uint32_t KARA_CUT = 24;
 
 static BigInt* umul_kara(VM& vm, const BigInt* a, const BigInt* b);
 
@@ -160,8 +147,7 @@ static BigInt* limb_slice(VM& vm, const BigInt* x, uint32_t lo, uint32_t hi) {
   bi_trim(r);
   return r;
 }
-// r[off..] += x（进位传播；调用方保证 off+x->len < r->len 且留余量——
-// 逐段累加的总和恒 < B^r->len，进位链数学上不越界）
+// r[off..] += x（进位传播；调用方保证 off+x->len < r->len 且留余量——逐段累加的总和恒 < B^r->len，进位链数学上不越界）
 static void add_into(BigInt* r, uint32_t off, const BigInt* x) {
   uint32_t carry = 0, i = 0;
   for (; i < x->len; i++) {
@@ -177,7 +163,6 @@ static void add_into(BigInt* r, uint32_t off, const BigInt* x) {
 }
 
 // Karatsuba：z = z2·B²ᵐ + (z1−z2−z0)·Bᵐ + z0，三递归半乘。
-// z1−z0−z2 = al·bh + ah·bl ≥ 0（数学恒非负 → 两次无符号 usub 安全，无有符号中间量）
 static BigInt* umul_kara(VM& vm, const BigInt* a, const BigInt* b) {
   if (a->len < KARA_CUT || b->len < KARA_CUT) return umul_base(vm, a, b);
   uint32_t m = (a->len > b->len ? a->len : b->len) / 2;
@@ -201,16 +186,13 @@ static BigInt* umul_kara(VM& vm, const BigInt* a, const BigInt* b) {
 
 BigInt* umul(VM& vm, const BigInt* a, const BigInt* b) {
   if (a->len >= KARA_CUT && b->len >= KARA_CUT) {
-    // 原整体 freeze 窗已删（2026-11-24 移除 emergency GC）：分配点不再是 GC 点，裸
-    // 局部跨 bi_alloc 无需防护。同型窗（dc_divmod/udivmod/pow/shift/bits/bitwise）一并
-    // 删除——其中"窗内分配失败 longjmp 跳过 freeze--、此后 GC 永久关闭"的隐患随之消失
+    // 原整体 freeze 窗已删：分配点不再是 GC 点，裸局部跨 bi_alloc 无需防护。
     return umul_kara(vm, a, b);
   }
   return umul_base(vm, a, b);
 }
 
-// 幅度 × 小整数（m < 10^9）。keep_extra：为除法规范化保留顶肢（不 trim，
-// 使 limbs[len-1+1] 位置仍属已写域）
+// 幅度 × 小整数（m < 10^9）。
 BigInt* umul_small(VM& vm, const BigInt* a, uint32_t m, bool keep_extra) {
   BigInt* r = bi_alloc(vm, a->len + 1, false);
   uint64_t carry = 0;
@@ -226,13 +208,9 @@ BigInt* umul_small(VM& vm, const BigInt* a, uint32_t m, bool keep_extra) {
 }
 
 // 幅度除法（Knuth D，base 10^9；qhat 估计与两肢检验中间量 < 10^18 落 uint64）
-// ---- D&C 分治除法（v0.11 #19 补；Burnikel-Ziegler 同族，O(M(n)·log n)）----
+// ---- D&C 分治除法 ----
 void udivmod(VM& vm, const BigInt* a, const BigInt* b, BigInt** q_out, BigInt** r_out);
-// 自证不变式：q_hi = ⌊u_hi/v⌋, r_hi = u_hi mod v；则
-//   u = q_hi·v·B^h + (r_hi·B^h + u_lo) ⇒ 商 = q_hi·B^h + ⌊u_mid/v⌋，
-//   u_mid = r_hi·B^h + u_lo < 2v·B^h ⇒ q_lo ≤ 2B^h−1（h+1 肢内）。
-// 递归：u_hi/u_mid 规模 ~m/2；乘减走 Karatsuba umul。base：m ≤ 2n 一次 Knuth D。
-// 递归中间量均为裸局部（原整树 freeze 入口包裹——2026-11-24 删除，分配点不再是 GC 点）。
+// 自证不变式：q_hi = ⌊u_hi/v⌋, r_hi = u_hi mod v
 static void dc_divmod_rec(VM& vm, const BigInt* a, const BigInt* b, BigInt** q_out, BigInt** r_out) {
   uint32_t m = a->len, n = b->len;
   if (m <= 2 * n) {  // base：一次 Knuth D（udivmod 内部自规范化）
@@ -299,7 +277,7 @@ void udivmod(VM& vm, const BigInt* a, const BigInt* b, BigInt** q_out, BigInt** 
     *r_out = r;
     return;
   }
-  if (b->len >= 32 && a->len > 2 * b->len) {  // v0.11：大数走 D&C 分治
+  if (b->len >= 32 && a->len > 2 * b->len) {
     dc_divmod(vm, a, b, q_out, r_out);
     return;
   }
@@ -409,8 +387,7 @@ BigInt* bi_from_i64(VM& vm, int64_t v) {
   return bi_from_mag(vm, m, neg);
 }
 
-// u64 正域（2026-11-23 ctypes 轮）：>INT64_MAX 时唯一的整数构造通道（宿主内供
-// new_int_u64 ABI 槽）；≤INT64_MAX 收敛 bi_from_i64 同径
+// u64 正域：>INT64_MAX 时唯一的整数构造通道（宿主内供new_int_u64 ABI 槽）
 BigInt* bi_from_u64(VM& vm, uint64_t v) {
   if (v <= (uint64_t)INT64_MAX) return bi_from_i64(vm, (int64_t)v);
   return bi_from_mag(vm, v, false);
@@ -428,9 +405,7 @@ bool bi_as_u64(BigInt* b, uint64_t* out) {
   return true;
 }
 
-// r = r * mult + add 的全肢乘加（原位）：limbs[0..len)，返回越出最高肢的进位。肢 < 10^9 < 2^30、
-// mult ≤ 2^32 ⇒ 乘积加进位 < 2^63，64 位内不溢出。mult 为编译期常量时（base=10 的 9 位组）
-// 除法/取模被换成乘移——逐位路径对变量 base 是每肢一次 64 位硬件除法
+// r = r * mult + add 的全肢乘加（原位）
 static inline uint64_t bi_muladd_limbs(uint32_t* limbs, uint32_t len, uint64_t mult, uint64_t add) {
   uint64_t carry = add;
   for (uint32_t j = 0; j < len; j++) {
@@ -443,11 +418,7 @@ static inline uint64_t bi_muladd_limbs(uint32_t* limbs, uint32_t len, uint64_t m
 
 BigInt* bi_from_base(VM& vm, int base, const char* digits, uint32_t n) {
   if (base == 10) {
-    // 十进制分组（2026-11-28 批次5A-A6；CPython longobject.c long_from_non_binary_base 的
-    // convwidth 同型）：9 位一组（10^9−1 < 2^30 < BI_BASE），每组一次全肢乘加 r = r·10^9 + 组值
-    // ——全肢遍历次数降到 1/9。原逐位路径 O(n²)：10 万位实测 1.0s（CPython 0.044s）。
-    // 肢容量按 n/9+1 预留（n 位十进制数的肢数上界：值 < 10^n < (10^9)^(n/9+1)），不再每进
-    // 一肢重分配一次。非法字符/越界数字处停止，规则同逐位路径（调用方已做完整校验）
+    // 十进制分组：9 位一组（10^9−1 < 2^30 < BI_BASE），每组一次全肢乘加 r = r·10^9 + 组值——全肢遍历次数降到 1/9。
     const uint32_t cap = n / 9 + 2;
     BigInt* r = bi_alloc(vm, cap, false);
     r->len = 0;
@@ -533,7 +504,7 @@ Str* bi_to_str(VM& vm, BigInt* b) {
   int w = snprintf(tmp, sizeof(tmp), "%u", b->limbs[b->len - 1]);
   StrBuf sb;
   sb.init();
-  pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
+  pyl_sb_register(vm, &sb);
   if (b->neg) sb.putc1(vm, '-');
   sb.put(vm, tmp, (uint32_t)w);
   for (uint32_t i = b->len - 1; i-- > 0;) {
@@ -578,8 +549,7 @@ int bi_cmp_i64(BigInt* b, int64_t v) {
 
 Value big_pow_i(VM& vm, int64_t base, int64_t exp) {
   if (exp < 0) pyl_error(vm, EXC_VALUE, "negative exponent");
-  // 护栏：结果位数 ≈ bitlen(|base|)×exp；|base|≤1 恒等不拦（1**10**9 恒 1）。
-  // 2**10**7=1e7 bit 合法（77s 慢跑属文档预警），2**10**8 起入口即抛。
+  // 护栏：结果位数 ≈ bitlen(|base|)×exp
   uint64_t m = base < 0 ? -(uint64_t)base : (uint64_t)base;
   if (m > 1 && (uint64_t)exp >= BI_MAX_BITS / bi_bitlen(m))
     pyl_error(vm, EXC_OVERFLOW, "integer power result too large (over 100000000 bits)");
@@ -675,9 +645,7 @@ namespace {
 // 2^32 肢转换（实现于下方位运算区；右移位截断复用）
 std::vector<uint32_t> bi_to_bits(const BigInt* b);
 BigInt* bits_to_bi(VM& vm, const std::vector<uint32_t>& v);
-// 右移位截断（v0.11）：转 2^32 肢丢低位再转回——省 2^n 幂构造与 Knuth D
-//（两段 O(n²) 紧循环 vs 幂 O(M(n)log n)+除法 O(n·m)）；负数地板语义：
-// -|a| >> n = -⌈|a|/2^n⌉（丢位非零则无符号商 +1）
+// 右移位截断：转 2^32 肢丢低位再转回——省 2^n 幂构造与 Knuth D（两段 O(n²) 紧循环 vs 幂 O(M(n)log n)+除法 O(n·m)）
 BigInt* shift_right_bits(VM& vm, const BigInt* a, uint64_t n) {
   std::vector<uint32_t> bits = bi_to_bits(a);
   uint64_t drop = n >> 5, rem = n & 31;
@@ -729,12 +697,8 @@ Value big_shift(VM& vm, BigInt* a, int64_t n, bool left) {
     if (a->neg && r->len) r->neg = 1;
     return bi_canonical(vm, r);
   }
-  // 右移巨 n short-circuit：n ≥ 全部位数上界（30/肢）时商恒 0（正）/ -1（负，地板
-  // 语义）——不再先算 2^n 再整除（1 >> 10**7 曾为此付 77s 幂价才得 0）
+  // 右移巨 n short-circuit
   if ((uint64_t)n >= 30ull * a->len) return pyl_int(vm, a->neg ? -1 : 0);
-  // 右移分派（v0.11）：小 n 走幂+Knuth D（除数 2^n 肢数小，O(商×除数) 远优——
-  // 1Mbit>>65 实测位截断反慢百倍）；大 n 走 2^32 位截断（转换两段 O(n²) 恒定，
-  // Knuth D 随除数线性变差）。阈值 4096 bit ≈ 除数 137 肢交叉点
   if ((uint64_t)n <= 4096) {
     BigInt* p2 = bi_of_value(vm, big_pow_i(vm, 2, n));
     BigInt *q, *r;
@@ -745,14 +709,10 @@ Value big_shift(VM& vm, BigInt* a, int64_t n, bool left) {
   return bi_canonical(vm, q);
 }
 
-// ---------------- 位运算（v0.7：& | ^ ~ 与 %x/%o）----------------
+// ---------------- 位运算 ----
 // base 10^9 肢无法直接按位运算 → 转 base 2^32 肢计算后转回（转换 O(n²)，可接受）。
-// 负数按 Python 无限二补码语义，用恒等式归一到无符号位运算（m = -n-1 ≥ 0）：
-//   p&n = p - uand(p, m)   p|n = -(m - uand(m, p) + 1)   p^n = -(uxor(p, m) + 1)
-//   n&n = -(uand(ma, mb) + 1)   n|n 同式   n^n = uxor(ma, mb)
 namespace {
-// 幅度 → base 2^32 小端肢。 limbs 为 base-1e9 小端 → 自高位肢起
-// value = value*1e9 + limb（MSB-first 竖式；低位先做会把低位肢推高——曾错）
+// 幅度 → base 2^32 小端肢。
 std::vector<uint32_t> bi_to_bits(const BigInt* b) {
   std::vector<uint32_t> out;
   for (uint32_t i = b->len; i-- > 0;) {
@@ -770,14 +730,9 @@ std::vector<uint32_t> bi_to_bits(const BigInt* b) {
   return out;
 }
 
-// base 2^32 小端肢（幅度）→ BigInt：自高位起 value = value*2^32 + limb
-// v0.11 修：预分配单次 bi_alloc（原 while(carry) 每进一位全量重分配+拷贝 →
-// O(n²) 内存且 freeze 下全部滞留，1Mbit 右移实测 ~2.2GB 爆 OOM；v0.7 小数未暴露）。
-// 原 freeze 窗已删（2026-11-24 移除 emergency GC，分配点不再是 GC 点）
 BigInt* bits_to_bi(VM& vm, const std::vector<uint32_t>& v) {
   if (v.empty()) return bi_alloc(vm, 0, false);
-  // 容量上界：每 10^9 肢容 log2(10^9)≈29.9 bit——分母取 29 才安全（曾误用 30，
-  // 6251 肢越界写 23 肢 → 堆损坏静默 abort）
+  // 容量上界：每 10^9 肢容 log2(10^9)≈29.9 bit——分母取 29 才安全（曾误用 30，6251 肢越界写 23 肢 → 堆损坏静默 abort）
   uint32_t cap = (uint32_t)(v.size() * 32 / 29 + 2);
   BigInt* r = bi_alloc(vm, cap, false);
   uint32_t len = 0;
@@ -835,8 +790,7 @@ static Value big_bitwise(VM& vm, Op op, BigInt* a, BigInt* b) {
     return bi_canonical(vm, bits_to_bi(vm, res));
   }
   if (an && bn) {
-    // 实证恒等式（CPython 对拍）：x&y = -(ma|mb)-1；x|y = -(ma&mb)-1；x^y = ma^mb
-    //（ma=-x-1, mb=-y-1；由 x&y = ~(~x|~y)、x|y = ~(~x&~y) 推得）
+    // 实证恒等式（CPython 对拍）：x&y = -(ma|mb)-1
     int sel = op == OP_BAND ? 1 : op == OP_BOR ? 0 : 2;  // AND 用 or-bits、OR 用 and-bits
     std::vector<uint32_t> u = u_bits(bi_to_bits(ma), bi_to_bits(mb), sel);
     if (op == OP_BXOR) return bi_canonical(vm, bits_to_bi(vm, u));
@@ -864,8 +818,8 @@ Value big_bnot(VM& vm, BigInt* a) {
   return big_arith(vm, OP_MUL, bi_of_value(vm, s1), bi_from_i64(vm, -1));
 }
 
-// bigint → hex/oct 字符串（无符号部分；符号前缀 '-'; v0.7 供 %x/%o）
-Str* bi_to_base_str(VM& vm, BigInt* b, int base) {  // base 16/8/2（%x/%o 与 hex()/oct()/bin()）
+// bigint → hex/oct 字符串
+Str* bi_to_base_str(VM& vm, BigInt* b, int base) {  // base 16/8/2（%x/%o 与 hex/oct/bin）
   if (b->len == 0) return pyl_str_c(vm, "0");
   const char* HEX = PYL_HEX_LC;
   std::vector<uint32_t> bits = bi_to_bits(b);
@@ -903,7 +857,7 @@ Str* bi_to_base_str(VM& vm, BigInt* b, int base) {  // base 16/8/2（%x/%o 与 h
   }
   StrBuf sb;
   sb.init();
-  pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
+  pyl_sb_register(vm, &sb);
   if (b->neg) sb.putc1(vm, '-');
   sb.put(vm, out.data(), (uint32_t)out.size());
   Str* _sb_r = sb.finish(vm, false);
@@ -912,4 +866,3 @@ Str* bi_to_base_str(VM& vm, BigInt* b, int base) {  // base 16/8/2（%x/%o 与 h
 }
 
 }  // namespace pyl
-

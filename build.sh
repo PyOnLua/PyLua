@@ -3,7 +3,7 @@
 #   + 嵌入分发双形态：build/libpylua.a（静态）/ build/pylua.dll|libpylua.so（动态）
 #   + build/embed-kit/（第三方头件包：include/{pyl.h,host/*} + lib/*）
 #   + 嵌入示例门禁（examples/*.cpp 编译运行）
-# 用法：./build.sh [release|debug|apicheck|asan|trace] [embed]（embed = 内嵌标准库，见下方「内嵌标准库」段）
+# 用法：./build.sh [release|debug|apicheck|trace] [embed]（embed = 内嵌标准库，见下方「内嵌标准库」段）
 # 依赖：yyjson 0.13.0 + miniz 3.1.2 + libmpdec 2.5.1（vendored，构建期校验；见 third_party/*/README.md）
 # （libuv 曾于 v0.7 引入、v0.8.1 移除——asyncio 为纯脚本无栈实现，无外部 I/O 依赖）
 # 
@@ -15,43 +15,19 @@ cd "$(dirname "$0")"
 
 CXX="${CXX:-g++}"
 CC_="${CC:-gcc}"
-MODE="${1:-release}"   # release | debug | apicheck | asan | trace
+MODE="${1:-release}"   # release | debug | apicheck | trace
 EMBED="${2:-}"         # embed = 内嵌标准库；缺省空 = 纯文件装载（缺省形态）
+case "$MODE" in
+  release|debug|apicheck|trace|check) ;;
+  *) echo "usage: ./build.sh [release|debug|apicheck|trace|check] [embed]" >&2; exit 1 ;;
+esac
 if [ -n "$3" ] || { [ -n "$EMBED" ] && [ "$EMBED" != "embed" ]; }; then
-  echo "usage: ./build.sh [release|debug|apicheck|asan|trace] [embed]" >&2; exit 1
+  echo "usage: ./build.sh [release|debug|apicheck|trace|check] [embed]" >&2; exit 1
 fi
 OPT="-O2"; [ "$MODE" = "debug" ] && OPT="-O0 -g"
-SAN=""; ASAN_LIB=""     # 仅 asan 档非空（见下方档位块）；其余档恒空 = 零影响
-# apicheck 档（2026-11-22，Lua -DLUA_USE_APICHECK 同型）：栈协议/GC 不变式断言族全开
-# ——发布零影响（全 #ifdef），回归一次复现即定位（./build.sh apicheck）
+# apicheck 档（Lua -DLUA_USE_APICHECK 同型）：栈协议/GC 不变式断言族全开
 if [ "$MODE" = "apicheck" ]; then OPT="-O1 -g -DPYLUA_APICHECK"; fi
 if [ "$MODE" = "trace" ]; then OPT="-O1 -g -DPYLUA_APICHECK -DPYL_VM_TRACE"; fi  # 法证临时档（勿提交）
-# asan 档（2026-11-24，AddressSanitizer 内存错误检测）：纯 ASan 不叠 APICHECK（用户裁定：
-# 归因干净；需要合体档手改一行叠 -DPYLUA_APICHECK 即可）。分配底座 realloc/free 直通
-# （default_alloc 无 arena/自由链路，sweep 即真 free）⇒ ASan 原生拦截即覆盖 GC 全生命周期
-# ——use-after-sweep 直接报 heap-use-after-free 带 alloc/free 双栈，quarantine 缓解"尸体
-# 地址复用成活对象"的堆布局掩盖。🔴用户裁定（2026-11-24）：本档默认不跑——不进默认
-# 验收矩阵，仅明确要求时构建执行（性能：每访存插桩+红区+隔离区，典型 2~3× 慢、2~3× 内存）。
-# 边界（裁定）：vendored C 库（yyjson/miniz/libmpdec）不插桩——三处维持纯 $OPT；插件
-# DLL（_ctypes.pil/testext/ctypes_demo+libffi，自带 dlmalloc）不插桩；pylua.dll 与
-# embed-kit 本档跳过（防 ASan 依赖混入发布物）。libasan 随编译器发行版分发（非独立库）：
-# scoop gcc 与 MSYS2 mingw64(msvcrt) 环境 gcc 均不含（实证 15.2/16.2 零 asan 文件）——
-# MSYS2 的 GCC ASan 补丁只在 UCRT64 环境，须如
-#   CXX=~/scoop/apps/msys2/current/ucrt64/bin/g++ \
-#   CC=~/scoop/apps/msys2/current/ucrt64/bin/gcc ./build.sh asan
-# （该工具链不在 PATH：ASAN_LIB 连带 -static-libgcc/-static-libstdc++ 保证 exe 自含）
-if [ "$MODE" = "asan" ]; then
-  OPT="-O1 -g"; SAN="-fsanitize=address -fno-omit-frame-pointer"
-  ASAN_LIB="-static-libasan -static-libgcc -static-libstdc++"
-  # 快速失败探针（-print-file-name 找不到时回显裸名）：当前 CXX 无 libasan 即给出可操作提示，
-  # 免链接期才撞 "cannot find -lasan"
-  if [ "$("$CXX" -print-file-name=libasan.a)" = "libasan.a" ]; then
-    echo "FATAL: $CXX 不带 libasan（libasan 随编译器发行版分发，非独立可装库）。" >&2
-    echo "  asan 档须用 MSYS2 ucrt64 工具链（GCC ASan 补丁仅在 UCRT64 环境），例如：" >&2
-    echo "  CXX=\$HOME/scoop/apps/msys2/current/ucrt64/bin/g++ CC=\$HOME/scoop/apps/msys2/current/ucrt64/bin/gcc ./build.sh asan" >&2
-    exit 1
-  fi
-fi
 if [ "$MODE" = "check" ]; then  # 静态检查档（2026-11-23 计划 L4）：只跑 trav_check 不编译
   python tools/trav_check.py || exit 1
   echo "== check: trav_check PASS =="
@@ -74,7 +50,7 @@ if [ "$MODE" = "check" ]; then  # 静态检查档（2026-11-23 计划 L4）：�
   fi
   exit 0
 fi
-CXXFLAGS="-std=c++20 -fno-exceptions -fno-rtti -Wall -Wextra -Wno-unused-parameter -Wno-maybe-uninitialized -Wno-clobbered -Wno-unused-function $OPT $SAN"
+CXXFLAGS="-std=c++20 -fno-exceptions -fno-rtti -Wall -Wextra -Wno-unused-parameter -Wno-maybe-uninitialized -Wno-clobbered -Wno-unused-function $OPT"
 # 🔴 勿把 third_party/libmpdec 加进 INC：其内部头 io.h 与 CRT <io.h> 同名互撞
 #（gc.cpp 的 _write 曾被遮蔽）——decimal 侧经相对路径引 mpdecimal.h（decimal_internal.h）
 INC="-Isrc -Ithird_party/yyjson -Ithird_party/miniz"
@@ -158,21 +134,9 @@ done
 OBJS=$(find build/obj -name '*.o' | sort)
 
 # ---- 三可执行（链接同一组对象）----
-$CXX $CXXFLAGS $INC -o build/pylua  cli/pylua_main.cpp  $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $NET_LIBS $ASAN_LIB
-$CXX $CXXFLAGS $INC -o build/pyluac cli/pyluac_main.cpp $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $NET_LIBS $ASAN_LIB
-$CXX $CXXFLAGS $INC -o build/tests  tests/test_all.cpp  $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $NET_LIBS $ASAN_LIB
-
-# ---- ASan canary 自检（仅 asan 档，秒级属构建自证非测试档）：故意 UAF 必须报出 ----
-# 检测力阳性证明（防"未插桩假绿"——阳性测试才揪得出豁免过松）；canary 未报出 =
-# 工具链未生效，构建红灯。产物落 build/tmp，不入常规交付物。
-if [ "$MODE" = "asan" ]; then
-  "$CC_" $SAN -o build/tmp/asan_canary tools/asan_canary.c
-  if build/tmp/asan_canary 2>&1 | grep -q "ERROR: AddressSanitizer"; then
-    echo "== asan canary: PASS（UAF 报出，检测力自证）=="
-  else
-    echo "FAIL: asan canary 未报出 UAF（工具链未生效？）" >&2; exit 1
-  fi
-fi
+$CXX $CXXFLAGS $INC -o build/pylua  cli/pylua_main.cpp  $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $NET_LIBS
+$CXX $CXXFLAGS $INC -o build/pyluac cli/pyluac_main.cpp $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $NET_LIBS
+$CXX $CXXFLAGS $INC -o build/tests  tests/test_all.cpp  $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $NET_LIBS
 
 # ---- ctypes 二进制底座插件 _ctypes.pil（2026-11-23 轮）：libffi 3.4.8 vendored ----
 # 剪枝集见 third_party/libffi/README.md：Win x64 = ffiw64.c+win64.S（ffi64.c 在 win
@@ -209,11 +173,6 @@ if [ "$MINGW" = 1 ]; then DEMO_EXT=dll; else DEMO_EXT=so; fi
 
 # ---- 嵌入分发：静态库 + 动态库（第三方宿主两种引入形态）----
 ar rcs build/libpylua.a $OBJS build/yyjson.o build/miniz.o $MPD_OBJS
-if [ "$MODE" = "asan" ]; then
-  # asan 档跳过动态库与 embed-kit：插桩对象链出的 DLL/kit 带 ASan 运行时依赖，非发布
-  # 产物（静态库照建——下方 embed 示例门禁消费；边界见顶部档位块注释）
-  echo "note: asan 档跳过 pylua.dll/embed-kit（ASan 依赖不混入发布物；libpylua.a 照建）"
-else
 if [ "$MINGW" = 1 ]; then
   # DLL 自含 CRT（-static-libgcc -static-libstdc++）免目标机装运行时；默认可见性全导出
   $CXX -shared -fPIC $OPT -static-libgcc -static-libstdc++ \
@@ -284,13 +243,10 @@ EMBED_GEN_FLAGS=--plc-only 纯字节码无明文源码形态）。.inc 存在本
 MSVC 暂不支持（存量不兼容）；限 GCC/Clang（MinGW-w64 验证）。
 EOF
 
-fi  # 外层 asan 跳过守卫收口（包住 pylua.dll 与 embed-kit 两段）
-
 # ---- 嵌入示例门禁（编译 + 运行；链接 build/libpylua.a 兼作静态库门禁）----
-# apiguard_demo（2026-11-26）：实参个数 / self 校验 / 返回值挂根 / __main__ 环境挂根
 for demo in embed_demo stlconv_demo trycall_demo asyncio_embed_demo asyncio_host_demo vmcycle_demo apiguard_demo; do
   $CXX $CXXFLAGS $INC -o "build/$demo" "examples/$demo.cpp" \
-      build/libpylua.a $NET_LIBS -static-libgcc -static-libstdc++ $ASAN_LIB
+      build/libpylua.a $NET_LIBS -static-libgcc -static-libstdc++
   "./build/$demo" | grep -q "OK" && echo "example $demo: OK"
 done
 
@@ -298,8 +254,4 @@ done
 # 纯 C、仅含 src/host/pylua_ext.h（公共 ABI）——与宿主零符号耦合；.pil 为约定
 # 扩展名（Windows 下即 dll、POSIX 下即 so，加载器按完整路径不挑扩展名）
 "$CC_" $OPT -shared -fPIC -Isrc tests/ext/testext.c -o build/testext.pil
-if [ "$MODE" = "asan" ]; then
-  echo "== OK: pylua/pyluac/tests（asan 档）+ testext.pil + Lib/_ctypes.pil + libpylua.a（dll/embed-kit 跳过）=="
-else
-  echo "== OK: pylua/pyluac/tests/testext.pil + Lib/_ctypes.pil + libpylua.a + $DYLIB + embed-kit =="
-fi
+echo "== OK: pylua/pyluac/tests/testext.pil + Lib/_ctypes.pil + libpylua.a + $DYLIB + embed-kit =="

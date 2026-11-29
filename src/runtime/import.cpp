@@ -1,6 +1,4 @@
-// import.cpp — 模块加载：sys.path 查找（目录与 .plz zip 归档对称）、.pyl/.plc/.pil
-// 三轮探测、模块缓存、循环导入（部分初始化模块）。__import__(name) native：编译
-// .pyl（或反序列化 .plc）并以独立模块字典为全局环境执行。
+// import.cpp — 模块加载：sys.path 查找（目录与 .plz zip 归档对称）、.pyl/.plc/.pil三轮探测、模块缓存、循环导入（部分初始化模块）。
 
 #include "../pyl.h"
 #include <string>
@@ -13,19 +11,16 @@ namespace fs = std::filesystem;
 
 namespace pyl {
 
-// 主脚本所在目录（sys.path[0] 等价；per-VM——由 CLI 在运行脚本前设置；threads
-// spawn 的子 VM 继承主 VM 值，保证子线程 import 用户模块可达，v0.10）
+// 主脚本所在目录
 void pyl_set_script_dir(VM& vm, const char* dir) {
   if (!dir) return;
-  // 悬垂修复（2026-11-23）：alloc-first-swap——先 free 再 malloc 失败早退会
-  // 留下悬垂 script_dir（vm_destroy/threads 再调用可达 double-free）。
+  // 悬垂修复：alloc-first-swap
   size_t n = strlen(dir);
   char* d = (char*)malloc(n + 1);
   if (!d) return;  // OOM：保留旧值
   memcpy(d, dir, n + 1);
   free(vm.script_dir);
   vm.script_dir = d;
-  // v0.12：反射进 sys.path[0]（import 数据源；spawn 子 VM 继承同路径生效）
   Value sv;
   if (dict_get_str(vm, vm.modules, pyl_str_c(vm, "sys"), &sv) &&
       v_is_ptr(sv) && v_ptr(sv)->tt == T_MODULE) {
@@ -45,11 +40,7 @@ void pyl_set_script_dir(VM& vm, const char* dir) {
   }
 }
 
-// 宿主注入库路径（v0.14，iOS/Android 随包资源位主入口；桌面亦可）：追加至 sys.path
-// 尾部（字面查重；可多次调用——iOS bundle 资源位 + Frameworks、Android filesDir +
-// nativeLibraryDir 两注入形态）。per-VM——threads spawn 的子 VM 不继承（子 VM 重建
-// sys.path；跨 VM 统一请走 PYLUAPATH 环境变量，VM 创建期读取）。sys 未建时静默忽略
-// （bootstrap 前调用——宿主时序自担）
+// 宿主注入库路径：追加至 sys.path尾部（字面查重；可多次调用——iOS bundle 资源位 + Frameworks、Android filesDir + nativeLibraryDir 两注入形态）。per-VM——threads spawn 的子 VM 不继承（子 VM 重建sys.path；跨 VM 统一请走 PYLUAPATH 环境变量，VM 创建期读取）。sys 未建时静默忽略（bootstrap 前调用——宿主时序自担）
 void pyl_add_path(VM& vm, const char* dir) {
   if (!dir || !*dir) return;
   Value sv;
@@ -99,10 +90,8 @@ static Module* ensure_package(VM& vm, const char* pkgname) {
   if (dict_get_str(vm, vm.modules, key, &cached) &&
       v_is_ptr(cached) && v_ptr(cached)->tt == T_MODULE)
     return (Module*)v_ptr(cached);
-  // 构造序列之间只有分配（gc_alloc/pyl_new_dict/dict_set_str）——不是 GC 点，无需挂根
-  //（2026-11-25 起；原"构造窗水位式挂根"随 emergency 回收移除而退役）
   Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
-  m->name = nullptr;  // 先清（2026-11-23）：半建对象任何一次回收扫到都不读垃圾字段
+  m->name = nullptr;
   m->globals = nullptr;
   m->name = key;
   m->globals = pyl_new_dict(vm);
@@ -111,10 +100,6 @@ static Module* ensure_package(VM& vm, const char* pkgname) {
   return m;
 }
 
-// v0.12 二进制扩展库加载（.pil，语义仿 Lua 5.4 package.loadlib）：加载动态库 →
-// 入口 pyl_module_<点换下划线>（import a.b → a/b.pil + pyl_module_a_b）→ 期望
-// 返回 T_MODULE → 入 modules 缓存 + 父包挂接。与 .pyl 不同：无部分初始化——
-// 二进制入口同步完成，无循环导入窗口。库进程级去重永不卸载（core/dylib.cpp）。
 static Module* import_pil_module(VM& vm, Str* name, const std::string& path) {
   char errbuf[256];
   void* lib = pyl_dylib_open(path.c_str(), errbuf, (int)sizeof errbuf);
@@ -136,7 +121,7 @@ static Module* import_pil_module(VM& vm, Str* name, const std::string& path) {
               path.c_str(), PYL_ABI_VERSION);
   // 经 loadlib 同一包装路径调用入口（ExtFn 盒 + 保护调用——入口内 raise 照常上抛）
   Value entry = pyl_ext_wrap_entry(vm, fn, nullptr, sym.c_str());
-  // 传不钉（2026-11-25）：entry 只作为被调函数传给 pyl_pcall（入口先压栈成根）
+  // 传不钉：entry 只作为被调函数传给 pyl_pcall（入口先压栈成根）
   Value out;
   int rc = pyl_pcall(vm, entry, nullptr, 0, &out);
   if (rc) pyl_throw(vm, out);
@@ -159,15 +144,13 @@ static Module* import_pil_module(VM& vm, Str* name, const std::string& path) {
   return m;
 }
 
-// v0.13：sys.path 条目为 .plz（zip 归档）文件 → 模块查找走 miniz 读者（core/zip.cpp）。
-// 大小写不敏感；名为 foo.plz 的目录不中（is_regular_file）→ 回落普通目录语义
 static bool is_plz_root(const std::string& r) {
   if (r.size() < 4) return false;
   const char* e = r.c_str() + (r.size() - 4);
   if (e[0] != '.' || (e[1] | 32) != 'p' || (e[2] | 32) != 'l' || (e[3] | 32) != 'z')
     return false;
   std::error_code ec;
-  return fs::is_regular_file(r, ec);  // ec 重载（审核报告高危 29）：抛异常重载在本构建下 std::terminate
+  return fs::is_regular_file(r, ec);
 }
 
 // 点分模块名 → 相对路径段（"a.b.c" → "a/b/c"；无点原样）
@@ -178,13 +161,10 @@ static std::string dots_to_rel(const char* s, uint32_t n) {
   return r;
 }
 
-// 源码后缀（序即优先级，七步探测的源码层）：.pyl 原生 / .py Python 兼容后缀
-//（同 .pyl 方言、同一编译器；源码层内殿后——陈旧 .plc 不遮蔽较新 .py）
+// 源码后缀（序即优先级，七步探测的源码层）：.pyl 原生 / .py Python 兼容后缀（同 .pyl 方言、同一编译器；源码层内殿后——陈旧 .plc 不遮蔽较新 .py）
 static const char* const SRC_EXTS[] = {".pyl", ".py"};
 
-// 名字可寻性探测（v0.14）：七形态存在性（文件级，不读内容不执行）——父包先行
-// 判定用。父可寻 → 真导入（其 __init__ 异常照常上抛）；不可寻 → ensure_package
-// 空壳回退（旧"子目录模块无父文件"语义保持）
+// 名字可寻性探测：七形态存在性（文件级，不读内容不执行）——父包先行判定用。
 static bool module_locatable(VM& vm, const std::vector<std::string>& roots, const std::string& rel) {
   const std::string cands[7] = { rel + ".pyl", rel + ".py", rel + ".plc", rel + ".pil",
                                  rel + "/__init__.pyl", rel + "/__init__.py", rel + "/__init__.plc" };
@@ -196,19 +176,14 @@ static bool module_locatable(VM& vm, const std::vector<std::string>& roots, cons
         continue;
       }
       std::error_code ec;
-      if (fs::is_regular_file(r + "/" + c, ec)) return true;  // ec 重载（审核报告高危 29）
+      if (fs::is_regular_file(r + "/" + c, ec)) return true;
     }
   }
   return false;
 }
 
-// ---- 邻位 .plc 缓存（v0.14：CPython __pycache__ 同型，同目录同名）----
-// 命中 .pyl/.py 源码时：邻位 .plc 新鲜（mtime >= 源码）→ 直接反序列化执行（快路径，
-// 省编译）；陈旧/缺失/来源不一致 → 编译执行内存 Proto，并尝试把 .plc 写到同目录。
-// 纪律（用户裁定）：目录可写性只判一次——写失败即 memo 该目录，进程内不再尝试；
-// PYLUA_NO_PLC_CACHE=1 全局关（env 只读一次）。坏 .plc（CRC/版本/半截/第三方工具
-// 产物）自愈：deser 失败回落重编译并覆写。成功无需 memo——新鲜检查天然短路后续写。
-// 进程级表（threads 多 VM 并发 import）加锁；探测序不变（源码优先，字节码轮语义不动）。
+// ---- 邻位 .plc 缓存 ----
+// 命中 .pyl/.py 源码时：邻位 .plc 新鲜（mtime >= 源码）→ 直接反序列化执行（快路径，省编译）
 static std::mutex g_plccache_mu;
 static std::unordered_map<std::string, bool> g_plccache_bad_dir;  // dir → 写失败（记忆）
 
@@ -231,8 +206,6 @@ static void plc_remember_bad(const std::string& dir) {
 }
 
 // 源码路径 → 同目录 .plc 路径（foo.pyl/foo.py → foo.plc；__init__ 两后缀同理）。
-// 非源码后缀返回空——调用方须守空值（绝不能把源码本身当缓存路径：deserialize
-// 必败后 serialize 会用字节码覆写用户源文件）
 static std::string plc_neighbor_of(const std::string& src_path) {
   for (const char* ext : SRC_EXTS) {
     size_t el = strlen(ext);
@@ -245,11 +218,7 @@ static std::string plc_neighbor_of(const std::string& src_path) {
   return std::string();
 }
 
-// 邻位缓存来源一致性（同茎 .pyl/.py 共用同目录 .plc）：.plc 持久化源文件名
-//（serial.cpp ser_proto），其 basename 须等于当前命中的源码——不一致 = 非本源码
-// 所出（缓存产自另一形态、该形态其后被删）→ 视同陈旧，重编译覆写。只比 basename
-//（缓存恒为同目录邻位，目录拼法差异不触发）；空源名 / strip 产物 "<script>" =
-// 来源未知 → 不拦（维持旧行为）。纯字符串比较，无分配（GC 窗安全）。
+// 邻位缓存来源一致性（同茎 .pyl/.py 共用同目录 .plc）
 static bool plc_cache_from(const Proto* q, const std::string& found) {
   if (!q->source || !q->source->len) return true;
   const char* s = q->source->data;
@@ -263,20 +232,15 @@ static bool plc_cache_from(const Proto* q, const std::string& found) {
   return sl - sb == fbase.size() && memcmp(s + sb, fbase.data(), fbase.size()) == 0;
 }
 
-// .pyl/.plc 共用装载序列（v0.13 抽出）：部分初始化模块先入缓存（循环导入：对方
-// 拿到部分填充的 globals）→ 父包挂接 → 包装为 1-upvalue 函数（closed=globals）执行。
-// v0.14：file（找到的文件路径→__file__）/pkgdir（目录包→__path__；仅 __init__ 形
-// 态传入）——均在模块入缓存后设置（m 经 modules 根可达，分配安全）
 static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
                                  const char* file = nullptr, const char* pkgdir = nullptr) {
-  // 装载器挂根（作用域统一回收）：name/p 为裸传参，m/fn 在入根之前仅存 C 局部——它们
-  // 都要跨下面的模块体执行（pyl_call——GC 点）。setg 进作用域的是 __file__/__path__ 这类临时键
+  // 装载器挂根（作用域统一回收）：name/p 为裸传参，m/fn 在入根之前仅存 C 局部——它们都要跨下面的模块体执行（pyl_call——GC 点）。
   RootScope scope(vm);
   scope.keep(v_ptrv(name));
   scope.keep(v_ptrv(p));
   Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
   scope.keep(v_ptrv(m));
-  m->name = nullptr;  // 先清（2026-11-23）：gc_alloc 不清零，半建对象被回收扫到时不读垃圾字段
+  m->name = nullptr;
   m->globals = nullptr;
   auto setg = [&](const char* kn, Value vv) {  // 临时键进作用域
     Str* k = pyl_str_c(vm, kn);
@@ -308,14 +272,14 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
       pseg = pyl_str_c(vm, full.substr(dot + 1).c_str());
       scope.keep(v_ptrv(pseg));
       pm = ensure_package(vm, parent.c_str());
-      scope.keep(v_ptrv(pm));  // 跨模块体执行（可 del sys.modules[parent] + gc.collect()）保活，落点摘属性不悬垂
+      scope.keep(v_ptrv(pm));  // 跨模块体执行（可 del sys.modules[parent] + gc.collect）保活
       pyl_setattr(vm, v_ptrv(pm), pseg, v_ptrv(m));
     }
   }
   Function* fn = (Function*)gc_alloc(vm, T_FUNCTION, sizeof(Function) + sizeof(Upvalue*));
   scope.keep(v_ptrv(fn));
   fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));  // 数组指针先定（后经它预清）
-  fn->p = nullptr;       // 先清（2026-11-23）：gc_alloc 不清零，半建对象被回收扫到时不读垃圾字段
+  fn->p = nullptr;
   fn->nupvals = 0;       // 计数字段先行归零（垃圾上界=trav 越界读；upvals[0] 预空配 trav 判空）
   fn->upvals[0] = nullptr;
   fn->p = p;
@@ -330,10 +294,7 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
   u->slot = &u->closed;
   u->next_open = nullptr;
   fn->upvals[0] = u;
-  // 本地落点（2026-11-26，中低危清单）：模块体抛错走 longjmp——模块上面已先注册进 modules（循环
-  // 导入需要），失败后留在缓存里，下次 import 静默拿到半初始化模块。落点先把它从缓存和父包上摘掉
-  // 再重抛（CPython 同：初始化失败的模块不留在 sys.modules）。name / m / pm / pseg 仍在 scope 的
-  // 根里（本帧未退出，出口由外层落点按水位回收）
+  // 本地落点：模块体抛错走 longjmp——模块上面已先注册进 modules（循环导入需要），失败后留在缓存里，下次 import 静默拿到半初始化模块。
   jmp_buf jb;
   jmp_buf* volatile saved = vm.recover;
   Coroutine* volatile entry_co = vm.co;
@@ -364,12 +325,9 @@ Module* pyl_import_module(VM& vm, Str* name) {
       v_is_ptr(cached) && v_ptr(cached)->tt == T_MODULE)
     return (Module*)v_ptr(cached);
 
-  // 点分名的"父属性即子模块"检查下移到"父包先行"之后（2026-11-26 回归修复：os 由急载原生
-  // 改为懒载脚本前端后，首次 `import os.path` 时父段尚未入表——原检查落空，直落七步探测
-  // 报 No module named 'os.path'）
+  // 点分名的"父属性即子模块"检查下移到"父包先行"之后
 
-  // 内建脚本模块（懒编译，v0.10）：threads——bootstrap 不加载（控制默认编译足迹，
-  // 规避存量 codegen 跨编译单元寄存器基址泄漏），首次 import 时编译+注入 natives
+  // 内建脚本模块：threads——bootstrap 不加载（控制默认编译足迹，规避存量 codegen 跨编译单元寄存器基址泄漏），首次 import 时编译+注入 natives
   if (name->len == 7 && memcmp(name->data, "threads", 7) == 0) {
     pyl_run_threads_module(vm);
     Value tv;
@@ -378,13 +336,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
       return (Module*)v_ptr(tv);
   }
 
-  // 查找路径：脚本目录（chunkname 所在目录，sys.path[0] 语义）→ PYLUAPATH → 四平台
-  // 默认序（v0.14：. / Lib / Win=<exe目录>/Lib·POSIX=/usr/lib/pylua<版本>；移动端
-  // 无系统槽，宿主 pyl_add_path 注入——见 stdlib.cpp sys.path 构建段）
-  // 点分名 a.b → a/b.pyl（子目录模块）或 a/b/__init__.pyl（目录包，v0.14）
   std::string rel = dots_to_rel(name->data, name->len);
-  // v0.12：sys.path 真数据源——运行期 sys.path.append/remove 即时生效（脚本目录已
-  // 由 pyl_set_script_dir 反射为 sys.path[0]；PYLUAPATH 拆分项/lib 在 sys 构建期入列）
   std::vector<std::string> roots;
   {
     Value sv;
@@ -409,10 +361,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
     }
   }
 
-  // 父包先行（v0.14，CPython 同序）：import a.b 先真导入 a——a/__init__ 得以
-  // 先于子模块执行；a 七形态均不可寻 → 跳过（exec_module_proto 内 ensure_package
-  // 空壳回退，旧"子目录模块无父文件"语义不变）。父 __init__ 异常照常上抛。
-  // 递归终结：父名先入缓存（部分初始化——循环导入 a/__init__ 反取 a.b 成立）。
+  // 父包先行：import a.b 先真导入 a——a/__init__ 得以先于子模块执行
   {
     std::string full(name->data, name->len);
     size_t dot = full.rfind('.');
@@ -426,17 +375,13 @@ Module* pyl_import_module(VM& vm, Str* name) {
       if (!cached && module_locatable(vm, roots, dots_to_rel(parent.data(), (uint32_t)parent.size())))
         pyl_import_module(vm, pkey);
       else if (!cached) {
-        // embed 构建：父段是内嵌标准库的懒载模块（os 等——无磁盘文件时七形态均不可寻）
-        // → 经内嵌回退通道导入，下方"父属性即子模块"检查才看得到 os.path。非 embed
-        // 构建恒返回空（等价于原先的跳过）；磁盘可寻时不在本分支（文件形态恒优先）
+        // embed 构建：父段是内嵌标准库的懒载模块（os 等——无磁盘文件时七形态均不可寻）→ 经内嵌回退通道导入，下方"父属性即子模块"检查才看得到 os.path。
         pyl_import_embedded(vm, parent.data());
       }
     }
   }
 
-  // 父段为已入表模块且其属性即子模块（os.path、os.ntpath 这类脚本前端挂接的子模块，
-  // 以及 native 子模块）→ 直接返回。位置在"父包先行"之后：懒载父段（os）此时刚被导入。
-  // 父段不可寻 → 未入表 → 跳过（维持下方空壳包 + 七步探测的原有行为）
+  // 父段为已入表模块且其属性即子模块（os.path、os.ntpath 这类脚本前端挂接的子模块，以及 native 子模块）→ 直接返回。
   {
     std::string full(name->data, name->len);
     size_t dot = full.rfind('.');
@@ -455,22 +400,12 @@ Module* pyl_import_module(VM& vm, Str* name) {
     }
   }
 
-  // 七步探测（v0.14：__init__ 包轮前置，包优先于同缀模块文件——CPython 惯例；
-  // FS 与 .plz 归档对称同序；每步遍历全部 roots；.py = Python 兼容后缀，源码层内
-  // 殿后——.pyl 任何形态恒先于 .py，源码层恒先于字节码）：
-  //   ① a/__init__.pyl（目录包源码）
-  //   ② a.pyl 源码（源码优先——开发树不被旧 .plc 遮蔽）
-  //   ③ a/__init__.py（目录包源码，Python 兼容后缀）
-  //   ④ a.py 源码（Python 兼容后缀）
-  //   ⑤ a/__init__.plc（目录包字节码）
-  //   ⑥ a.plc 字节码（无 __pycache__ 式新鲜度校验——分发者保证内容；坏版本/CRC
-  //     已由反序列化校验拒绝，stderr 注记后按未命中继续，不遮蔽后续 root）
-  //   ⑦ a.pil 二进制扩展（无包形态；.plz 内条目经解包缓存目录转真实路径）
+  // 七步探测：① a/__init__.pyl（目录包源码）② a.pyl 源码（源码优先——开发树不被旧 .plc 遮蔽）③ a/__init__.py（目录包源码，Python 兼容后缀）④ a.py 源码（Python 兼容后缀）⑤ a/__init__.plc（目录包字节码）⑥ a.plc 字节码（无 __pycache__ 式新鲜度校验——分发者保证内容；坏版本/CRC已由反序列化校验拒绝，stderr 注记后按未命中继续，不遮蔽后续 root）⑦ a.pil 二进制扩展（无包形态；.plz 内条目经解包缓存目录转真实路径）
   char* src = nullptr;
   uint32_t len = 0;
   std::string found;
   bool is_pkg = false;
-  bool from_archive = false;  // v0.14：.plz 内源码不做邻位缓存（归档不可写）
+  bool from_archive = false;
   for (const char* ext : SRC_EXTS) {  // ①-④ 源码：两后缀 × 两形态 // nokeep: zip 查找 / 读取不跑用户代码（分类器保守判重入）
     for (int form = 0; form < 2 && !src; form++) {  // 0=目录包（包优先） 1=模块文件 // nokeep: zip 查找 / 读取不跑用户代码（分类器保守判重入）
       std::string ent = form == 0 ? rel + "/__init__" + ext : rel + ext;
@@ -485,17 +420,13 @@ Module* pyl_import_module(VM& vm, Str* name) {
     if (src) break;
   }
   if (src) {
-    // 包的 module_name 加尾点（"demo."）：pyl_resolve_import 去末段得基包 "demo"——
-    // __init__ 内 from . import x 解析为 demo.x（CPython __package__ 语义的零格式
-    // 实现；__name__ 仍为 "demo"，仅相对导入定基用）
+    // 包的 module_name 加尾点（"demo."）
     std::string mn(name->data, name->len);
     if (is_pkg) mn.push_back('.');
-    // v0.14 邻位 .plc 缓存（仅 FS root）：新鲜（mtime >= 源码）→ 反序列化快路径
-    //（省编译；module_name 一并重锚——第三方工具产的 .plc 亦可正确相对导入）
     Proto* p = nullptr;
     std::string plc_path = from_archive ? std::string() : plc_neighbor_of(found);
     std::error_code e1, e2;
-    if (!from_archive && !plc_path.empty() && fs::is_regular_file(plc_path, e1)) {  // ec 重载（审核报告高危 29）
+    if (!from_archive && !plc_path.empty() && fs::is_regular_file(plc_path, e1)) {
       auto tp = fs::last_write_time(plc_path, e1);   // .plc mtime
       auto ty = fs::last_write_time(found, e2);      // 源码 mtime
       if (!e1 && !e2 && tp >= ty) {                  // 陈旧判据：plc < 源码（用户口径）
@@ -560,8 +491,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
         if (!p) continue;
         // p 到装入模块体（exec_module_proto——跑脚本）之前仅存 C 局部：先钉住
         PinGuard pq(vm, v_ptrv(p));
-        // module_name 重锚：pyluac 恒盖 "__main__"——导入语境须还原为模块名（包加
-        // 尾点），否则 .plc 内相对导入错解到顶层（存量缺口顺带闭合）
+        // module_name 重锚：pyluac 恒盖 "__main__"——导入语境须还原为模块名（包加尾点），否则 .plc 内相对导入错解到顶层
         std::string mn(name->data, name->len);
         if (pkg) mn.push_back('.');
         p->module_name = pyl_str_new(vm, mn.data(), (uint32_t)mn.size(), false);
@@ -585,12 +515,10 @@ Module* pyl_import_module(VM& vm, Str* name) {
       return import_pil_module(vm, name, keep);
     }
     std::error_code ec;
-    if (fs::is_regular_file(cand, ec))  // ec 重载（审核报告高危 29）
+    if (fs::is_regular_file(cand, ec))
       return import_pil_module(vm, name, cand);
   }
-  // 内嵌懒载回退（2026-11-23 ctypes 轮）：embed 构建下 LAZY 名单模块（threads/
-  // ctypes…）无磁盘文件也可 import——七步探测全落空才到此（文件形态恒优先）。
-  // 仅顶层名（内嵌形态无包语义；threads 特判在前已处理）
+  // 内嵌懒载回退：embed 构建下 LAZY 名单模块（threads/ ctypes…）无磁盘文件也可 import——七步探测全落空才到此（文件形态恒优先）。
   if (!memchr(name->data, '.', name->len)) {
     Module* em = pyl_import_embedded(vm, name->data);
     if (em) return em;
@@ -598,10 +526,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
   pyl_error(vm, EXC_IMPORT, "No module named '%s'", name->data);
 }
 
-// 相对导入解析（v0.7）：name 以 '.' 开头 → 按当前执行 Proto 的 module_name 定基包。
-// level 1 = 自身所在包（module 去末段）；level n 再上溯 n-1 级。__main__/空 → 顶层
-//（脚本目录语义，PyLua 扩展：CPython 在 __main__ 报 "no known parent package"）。
-// 非相对名原样返回（指针透传，调用方无需释放）。
+// 相对导入解析：name 以 '.' 开头 → 按当前执行 Proto 的 module_name 定基包。
 Str* pyl_resolve_import(VM& vm, Str* name) {
   if (!name->len || name->data[0] != '.') return name;
   int level = 0;
@@ -635,7 +560,7 @@ static Value n_import_rel(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_error(vm, EXC_TYPE, "__import_rel__ expects (str, str)");
   Str* dots = (Str*)v_ptr(vm.co->stack[args_base]);        // "." × level
   Str* item = (Str*)v_ptr(vm.co->stack[args_base + 1]);
-  RootScope scope(vm);  // item / full / base 三个新建名跨各自的重入保活（原三个句柄两条出口退役）
+  RootScope scope(vm);
   scope.keep(v_ptrv(item));
   // full = dots + item → 绝对名
   std::string di(dots->data, dots->len);
@@ -653,11 +578,10 @@ static Value n_import_rel(VM& vm, uint32_t args_base, int nargs, Dict*) {
       return out;
     }
     if (rc != 0 && !exc_is(vm, out, EXC_IMPORT)) {
-      pyl_throw(vm, out);  // 子模块体内 SyntaxError/RuntimeError 等不得吞为 AttributeError（High-11）
+      pyl_throw(vm, out);  // 子模块体内 SyntaxError/RuntimeError 等不得吞为 AttributeError
     }
   }
-  // 尝试二：dots → 基包；getattr item（缺失 → AttributeError）。
-  // 基包先试真实导入（pkg.pyl），失败回落空包 Module（目录包无自身文件）
+  // 尝试二：dots → 基包
   Str* base = pyl_resolve_import(vm, pyl_str_new(vm, dots->data, dots->len, false));
   scope.keep(v_ptrv(base));
   Module* bm = nullptr;
@@ -682,18 +606,15 @@ static Value n_import_rel(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value n_import(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs < 1 || !(v_is_ptr(vm.co->stack[args_base]) && v_ptr(vm.co->stack[args_base])->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "__import__ expects module name");
-  Str* name = pyl_resolve_import(vm, (Str*)v_ptr(vm.co->stack[args_base]));  // v0.7 相对名
-  // 相对名新建产物无根（2026-11-23，n_import_rel 588-590 同型）：pyl_str_c 首驻留 /
-  // pyl_import_module 全程（父包递归、exec_module_proto→pyl_call 常规 GC 点）均
-  // 在 name 挂入 modules 之前——钉住全程
+  Str* name = pyl_resolve_import(vm, (Str*)v_ptr(vm.co->stack[args_base]));
+  // 相对名新建产物无根：pyl_str_c 首驻留 / pyl_import_module 全程（父包递归、exec_module_proto→pyl_call 常规 GC 点）均在 name 挂入 modules 之前——钉住全程
   PinGuard pn(vm, v_ptrv(name));
-  if (str_eq(name, pyl_str_c(vm, "__future__"))) {  // v0.12：哑模块（import 仅为 CPython 脚本兼容，
-    // future 特性不逐项区分）。annotations 的语义由编译器实现：模块顶部有 from __future__ import
-    // annotations 时注解恒为源码串（PEP 563，parser.h 的 future_annotations）；其余注解按 PEP 649 惰性求值
+  if (str_eq(name, pyl_str_c(vm, "__future__"))) {
+    // future 特性不逐项区分
     Value fv;
     if (dict_get_str(vm, vm.modules, name, &fv)) return fv;  // 缓存同对象
     Module* fm = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
-    fm->name = nullptr;  // 先清字段（2026-11-23 纪律）：gc_alloc 不清零
+    fm->name = nullptr;
     fm->globals = nullptr;
     fm->name = name;
     fm->globals = pyl_new_dict(vm);
@@ -711,8 +632,7 @@ static Value n_import(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 void rt_register_import(VM& vm) {
   pyl_reg_native(vm, vm.builtins, "__import__", n_import);
-  pyl_reg_native(vm, vm.builtins, "__import_rel__", n_import_rel);  // v0.7 相对 from . import x
+  pyl_reg_native(vm, vm.builtins, "__import_rel__", n_import_rel);
 }
 
 }  // namespace pyl
-
