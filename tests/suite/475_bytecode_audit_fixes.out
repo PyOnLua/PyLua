@@ -1,0 +1,30 @@
+  File "<string>", line 35001
+        a = 1
+    ^
+    SyntaxError: jump offset out of range (function too large)
+  File "<string>", line 1
+    [[[[x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1,x+1],[x+1,x+1,x+1,x
+    ^
+    SyntaxError: jump offset out of range (function too large)
+C1_SYNTAX [True, True]
+C2_MAX: True [9223372036854775806]
+C2_MIN: True [-9223372036854775807]
+C2_SPAN: True 4
+C3_GEN: [[12], [12]]
+C3_LAM: [2, 2]
+C3_DEEP3: [[[1]], [[2]]]
+C4_OK: True False False 2
+H1_EXTEND: 777
+H2_MOD: [1, 2, 3]
+H2_GEN: [1, 2, 3]
+H2_AFTER_MOD: [1, 2, 3]
+H2_UPVAL: [4, 5]
+H2_CLS: [10, 20, 30]
+H2_MULTI: [(10, 1), (10, 2), (20, 1), (20, 2)] y_after: [10, 20]
+H2_FWD_NAMEERR: True
+H2_SHADOW_EXC: ([99, 99], 99)
+H3_TYPEERR: (1 |> 2) + 3
+H3_TYPEERR: 1 |> 2
+H3_VALID: 14
+M2_GEN_IN_COMP: [[12], [12]]
+M2_CONTAINERS: 1 1 1 1 1 [1, 2, 3] [1, 2, 3]

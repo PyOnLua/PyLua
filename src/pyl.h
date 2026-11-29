@@ -107,19 +107,18 @@ enum Op : uint8_t {
   OP_ISNONE,  // R[A] = (R[B] is None)（空安全操作符支撑，v0.3.4）
   OP_TRYGETFIELD, OP_TRYGETTABLE,  // ??. 全吞取值：miss → None（v0.3.5）
   OP_TAILCALL,  // v0.12 尾调用（语言级 TCO）：return f(...) 帧复用不压 CallInfo
-  OP_EXTEND,
+  OP_EXTEND,    // 属性指令名字常量下标的高位（EXTENDED_ARG 同型：ext = ext<<8 | C；紧邻前置属性指令）
   // 批次5C-C5（2026-11-29，尾加；.plc 版本随之 bump）：f-string 插值转换超指令——
   // 免 GETGLOBAL str/repr + CALL 三连。TOSTR = str(x) 快路径（str 直通/int/double 直排，
   // 其余 pyl_strvalue）；TOREPR = repr(x)（int/double 直排，其余 pyl_repr）
   OP_TOSTR,
-  OP_TOREPR,    // 属性指令名字常量下标的高位（EXTENDED_ARG 同型：ext = ext<<8 | C；紧邻前置属性指令）
+  OP_TOREPR,
   // 批次5C-C1（2026-11-29，尾加）：比较+跳转融合——skip-next 语义（比较成立则 pc+=2
   // 跳过紧随的 JMP 进循环体，否则 pc+=1 落入 JMP 出口）。iABC{A=left B=right
   // C=慢路径 dst 临时寄存器}；快路径 int48×int48 直比免布尔物化与 JMPF 分派
   OP_FCMPLT, OP_FCMPLE, OP_FCMPGT, OP_FCMPGE, OP_FCMPEQ, OP_FCMPNE,
-    // 批次5C-C2（2026-11-29，尾加）：立即数算术——sBx 直装立即数（±65535），免 LOADI
-  // + 算术两条。k=1 原位语义（与 ADD 的 k 位一致）；慢路径按 k 分派 pyl_arith_inplace /
-  // pyl_arith（物化 v_int48(sBx) 作右操作数——越 int48 的常量码侧回落普通 ADD）
+  // 批次5C-C2（2026-11-29，尾加）：立即数算术——iAsBx 直装立即数（±65535），免 LOADI
+  // + 算术两条；慢路径物化 v_int48(sBx) 作右操作数走 pyl_arith（越 int48 的常量码侧回落普通 ADD）
   OP_ADDI, OP_SUBI, OP_MULI,
   // 原位变体（k 位在 iAsBx 编码中与 Bx 位重叠不可用——**+= 形态语义（__iXxx__ 优先）
   // 需独立操作码**；数值操作数两路恒同（inplace 对非指针恒回落 pyl_arith）
@@ -1370,8 +1369,8 @@ int    pyl_code_reg_bound(const Instruction* code, uint32_t n);
 // 版本：明文 12 / 加密 13（v8 起 .plc 追加 doc、qualname、first_line；v10 起注解改为 thunk 子 proto +
 // __annotate__ 惰性求值——typing 轮阶段 5；v12 起 Proto 尾段追加 nposonly——阶段 6 仅位置参数）。
 // 低于当前版本的缓存一律拒收（旧语义，视同陈旧重编译）
-#define PYL_PLC_VER_PLAIN 14  // 批次5C-C5 起尾加新指令族（TOSTR/TOREPR）：旧缓存双门拒绝自愈重编
-#define PYL_PLC_VER_CRYPT 15  // 同步 bump（与旧 PLAIN=13 拉开——防旧密档撞新明文版本号）
+#define PYL_PLC_VER_PLAIN 16  // 覆盖 5C-C1/C2/C3 新增 14 条指令与 MOVE/DICT_INSERT k=1 扩展
+#define PYL_PLC_VER_CRYPT 17  // 同步 bump（避免旧版 VM 读取新指令）
 bool pyl_serialize(VM& vm, Proto* p, const char* path, bool plain = false, bool strip = false);
 Proto* pyl_deserialize(VM& vm, const char* path);
 // v0.13：内存源变体（.plz 内 .plc 导入共用；data 归调用方，origin 仅诊断用）

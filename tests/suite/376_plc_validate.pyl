@@ -24,7 +24,7 @@ CLOSURE, CALL, RETURN = 21, 22, 24
 RAISE = 56
 
 
-VER_PLAIN, VER_CRYPT = 14, 15   # .plc 版本（批次5C-C5 起 12/13→14/15：尾加 TOSTR/TOREPR 指令族；更低的一律拒收）
+VER_PLAIN, VER_CRYPT = 16, 17   # .plc 版本（覆盖 5C 新增指令集与 k=1 扩展；更低的一律拒收）
 
 
 def u32(v):

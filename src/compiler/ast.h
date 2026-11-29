@@ -80,11 +80,10 @@ struct Node {
   std::vector<Str*> names;   // kwargs 名 / global 名
   std::vector<int> ops;      // Compare 运算符序列
   std::vector<FStrPart> fparts;  // NK_FStr 部件
-  bool star = false, dstar = false;  // 调用 */** 或参数 */；NK_Comp: star=生成器表达式标志
-  bool unpack = false;               // 调用实参 * 展开（独立于 star——防与推导式
-                                     // 生成器标志撞车：f(*[x for ...]) 曾被误判为
-                                     // 生成器实参直通 → 星号丢失+列表推导式变惰性
-                                     // 生成器+下游崩溃，v0.11 修复）
+  bool star = false, dstar = false;  // 调用 */**、函数形参 */**、解包赋值目标 *x、或 NK_Comp 生成器标志
+  bool unpack = false;               // 表达式/调用实参/容器显示位的 * 展开标志（与 NK_Comp.star 解耦：
+                                     // 避免 f(*[x for ...])、[(y for y in ...)]、{(y for ...): 1} 等把
+                                     // 生成器标志 star 误判为星号解包）
   bool kwarg = false;                // 调用实参是 name=value 的值节点（名字在 NK_Call::names，按出现序）。
                                      // 独立标记：关键字实参可以出现在 *xs / **d 之前（2026-11-25）
   bool paren_tuple = false;  // 显式括号 tuple（单元素 (x,)）；NK_Comp 上复用为 dict comp 标志
