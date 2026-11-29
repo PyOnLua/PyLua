@@ -1346,7 +1346,7 @@ struct Codegen {
     bool has_kw = !e->names.empty() || has_dstar;
     if (e->a->kind == NK_Attribute && !has_kw && !has_star) {
       Node* at = e->a;
-      int obj = exp(fs, at->a);
+      int obj = exp(fs, at->a);  // 只求值一次（旧版超界回退到通用路径会二次求值接收者）
       if (err.msg.size()) return 0;
       if (obj + 2 + (int)e->kids.size() <= 250) {
         fs->nregs = obj + 2;  // obj+1 预留 self
@@ -1361,6 +1361,19 @@ struct Codegen {
         fs->nregs = obj + 1;
         return obj;
       }
+      // 寄存器不足以走 SELF 快路径：复用已求值的接收者走 GETFIELD + 实参表慢路径（不再二次求值）
+      int f = fs->reg();
+      if (err.msg.size()) return 0;
+      fs->nregs = obj + 1;
+      fs->kname_op(OP_GETFIELD, f, obj, at->str);
+      int lreg = fs->reg();
+      if (err.msg.size()) return 0;
+      fs->emit(mk_iABC(OP_NEWLIST, lreg, 0, 0));
+      int c_op = gen_args_slow(fs, e, lreg);
+      if (err.msg.size()) return 0;
+      fs->emit(mk_iABC(OP_CALL_LIST, f, lreg, c_op));
+      fs->nregs = f + 1;
+      return f;
     }
     int callee = exp(fs, e->a);
     if (err.msg.size()) return 0;
