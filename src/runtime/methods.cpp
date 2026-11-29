@@ -1657,7 +1657,7 @@ static Value m_mv_hex(VM& vm, uint32_t args_base, int nargs, Dict*) {
   for (uint32_t i = 0; i < n; i++) {
     // sep 在字节 i 之前输出 = "i-1 之后的组边界"。
     if (sep >= 0 && i > 0 && bps != 0) {
-      uint64_t a = bps < 0 ? (uint64_t)-bps : (uint64_t)bps;
+      uint64_t a = bps < 0 ? (uint64_t)(-(bps + 1)) + 1 : (uint64_t)bps;  // INT64_MIN 取负是 UB
       if (a < n) {
         bool boundary = bps > 0 ? ((uint64_t)(n - i) % a == 0) : ((uint64_t)i % a == 0);
         if (boundary) sb.putc1(vm, (char)sep);
