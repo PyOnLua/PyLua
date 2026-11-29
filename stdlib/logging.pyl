@@ -133,16 +133,23 @@ class RotatingFileHandler(FileHandler):
         return sz + len(message) + 1 > self.maxBytes
     def doRollover(self):
         self.stream.close()
-        if self.backupCount > 0:
-            for i in range(self.backupCount - 1, 0, -1):
-                src = '%s.%d' % (self._filename, i)
-                dst = '%s.%d' % (self._filename, i + 1)
-                if os.path.exists(src):
-                    os.rename(src, dst)
-            os.rename(self._filename, self._filename + '.1')
-        else:
-            os.remove(self._filename)
-        self._reopen()
+        try:
+            if self.backupCount > 0:
+                for i in range(self.backupCount - 1, 0, -1):
+                    src = '%s.%d' % (self._filename, i)
+                    dst = '%s.%d' % (self._filename, i + 1)
+                    if os.path.exists(src):
+                        if os.path.exists(dst):
+                            os.remove(dst)  # Windows rename 不覆盖已存在目标（旧版 FileExistsError）
+                        os.rename(src, dst)
+                dst1 = self._filename + '.1'
+                if os.path.exists(dst1):
+                    os.remove(dst1)
+                os.rename(self._filename, dst1)
+            else:
+                os.remove(self._filename)
+        finally:
+            self._reopen()  # 轮转失败也不留已关闭流（原路径中途抛错后 stream 永久关闭）
     def emit(self, message):
         if self.shouldRollover(message):
             self.doRollover()

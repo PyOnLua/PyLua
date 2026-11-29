@@ -250,6 +250,7 @@ class Path:
         if os.path.isdir(self._s):
             if exist_ok:
                 return
+            raise FileExistsError("File exists: '%s'" % str(self))  # 旧版静默返回（exist_ok=False 应报错）
         elif self.exists():  # C7 杂项：存在的是文件——CPython FileExistsError（原静默返回）
             raise OSError("File exists: '%s'" % str(self))
         if parents:  # v0.12 #10：逐层建（os 无 makedirs）
