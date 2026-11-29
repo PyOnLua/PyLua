@@ -897,6 +897,7 @@ Str* str_format_impl(VM& vm, Str* s, uint32_t args_base, int nargs, Dict* kw) {
       KeepRelease kr(vm);
       uint32_t j = i + 1;
       std::string key, spec;
+      CxxGuard<std::string> gkey(vm, &key), gspec(vm, &spec);  // longjmp 时析构（H14）
       char conv = 0;
       while (j < s->len && s->data[j] != '}' && s->data[j] != ':' && s->data[j] != '!') {
         key.push_back(s->data[j]);

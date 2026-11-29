@@ -19,6 +19,15 @@ namespace pyl {
 
 class VM;
 
+// longjmp 清理项：C++ 容器/OS 句柄在 pyl_error longjmp 时析构被跳过——按 owner jmp_buf 登记，
+// 落点统一执行 fn（析构/close/free）。正常出口由 CxxGuard 析构注销（不重复执行）。
+struct JmpCleanup {
+  void (*fn)(void* p, VM& vm);
+  void* p;
+  jmp_buf* owner;
+  JmpCleanup* next;
+};
+
 // ---- §3 值与内存表示：NaN-Boxing（技术方案 §3.1） ----
 using Value = uint64_t;
 struct GCObject;
@@ -545,7 +554,8 @@ struct VM {
   Str* reserved[RID_COUNT];
   uint32_t type_dict_epoch;
   StrBuf tb;                     // traceback 收集缓冲
-  StrBuf* active_sbs;            // P1-2：活动 StrBuf 登记链头（异常出口确定性清理）
+  StrBuf* active_sbs;         // P1-2：活动 StrBuf 登记链头（异常出口确定性清理）
+  JmpCleanup* cxx_cleanups;   // H14：C++ 容器/句柄 longjmp 确定性清理链
   // 诊断回显缓存（unwind 首帧源码行；同文件反复报错免重复 IO——vm_destroy 释放）
   Str* diag_cache_path;
   char* diag_cache_buf;
@@ -1140,6 +1150,27 @@ void stack_shrink_memory(VM& vm, Coroutine* co);
 void pyl_sb_register(VM& vm, StrBuf* sb);
 void pyl_sb_unregister(VM& vm, StrBuf* sb);
 void pyl_sb_cleanup(VM& vm, jmp_buf* owner);
+// H14：C++ 容器/OS 句柄 longjmp 确定性清理（登记项由栈上 CxxGuard 持有）
+void pyl_cxx_register(VM& vm, JmpCleanup* c);
+void pyl_cxx_unregister(VM& vm, JmpCleanup* c);
+void pyl_cxx_cleanup(VM& vm, jmp_buf* owner);
+template <typename T>
+struct CxxGuard {
+  VM& vm;
+  T* obj;
+  JmpCleanup c;
+  static void destroy(void* p, VM&) { static_cast<T*>(p)->~T(); }
+  CxxGuard(VM& v, T* o) : vm(v), obj(o) {
+    c.fn = &destroy;
+    c.p = o;
+    c.owner = nullptr;
+    c.next = nullptr;
+    pyl_cxx_register(v, &c);
+  }
+  ~CxxGuard() { pyl_cxx_unregister(vm, &c); }
+  CxxGuard(const CxxGuard&) = delete;
+  CxxGuard& operator=(const CxxGuard&) = delete;
+};
 void* pyl_realloc_checked(VM& vm, void* p, size_t oldsz, size_t newsz);
 // 栈顶收缩：[new_top, old_top) 槽清 VAL_NONE。栈收缩=槽死亡契约：不清则帧间残留死值在后续深调用把 top 推回时落入根扫描区，mark 已回收对象 → UAF 写。
 inline void stack_shrink_top(Coroutine* co, uint32_t new_top) {

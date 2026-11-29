@@ -827,6 +827,16 @@ static const char* posix_iconv_alias(Str* enc, char* buf, uint32_t cap) {
   return buf;
 }
 // ---- POSIX 路径：iconv（返回 nullptr = 转换器不可用 → 上层走表/报 LookupError） ----
+// H14：longjmp 时销毁（iconv_close / StrBuf free_buf）；正常出口同样走析构（幂等）
+struct IconvAuto {
+  iconv_t cd;
+  ~IconvAuto() { if (cd != (iconv_t)-1) iconv_close(cd); }
+};
+struct SbAutoFree {
+  StrBuf* sb;
+  VM* vm;
+  ~SbAutoFree() { sb->free_buf(*vm); }
+};
 static Bytes* iconv_encode(VM& vm, Str* s, const char* enc, Str* encName, ErrMode em) {
   iconv_t cd = iconv_open(enc, "UTF-8");
   if (cd == (iconv_t)-1) {
@@ -834,8 +844,12 @@ static Bytes* iconv_encode(VM& vm, Str* s, const char* enc, Str* encName, ErrMod
     cd = iconv_open(posix_iconv_alias(encName, alt, sizeof alt), "UTF-8");
   }
   if (cd == (iconv_t)-1) return nullptr;
+  IconvAuto ia{cd};
+  CxxGuard<IconvAuto> giai(vm, &ia);
   StrBuf sb;
   sb.init();
+  SbAutoFree saf{&sb, &vm};
+  CxxGuard<SbAutoFree> gsaf(vm, &saf);
   char* in = (char*)s->data;
   size_t inleft = s->len;
   char out[64];
@@ -848,7 +862,7 @@ static Bytes* iconv_encode(VM& vm, Str* s, const char* enc, Str* encName, ErrMod
     sb.put(vm, out, sizeof out - outleft);
     if (r != (size_t)-1) continue;
     if (saved_errno == EILSEQ) {
-      if (em == ERR_STRICT) { iconv_close(cd); sb.free_buf(vm); codec_err(vm, EXC_UNICODE_ENC, encName, "encode character", consumed); }
+      if (em == ERR_STRICT) { codec_err(vm, EXC_UNICODE_ENC, encName, "encode character", consumed); }
       size_t skip = 1;
       unsigned char lead = (unsigned char)*in;
       if (lead >= 0xC0 && lead < 0xE0) skip = 2;
@@ -871,7 +885,7 @@ static Bytes* iconv_encode(VM& vm, Str* s, const char* enc, Str* encName, ErrMod
     break;  // EINVAL = 截断，交由结尾
   }
   if (inleft > 0) {
-    if (em == ERR_STRICT) { iconv_close(cd); sb.free_buf(vm); codec_err(vm, EXC_UNICODE_ENC, encName, "incomplete sequence", consumed); }
+    if (em == ERR_STRICT) { codec_err(vm, EXC_UNICODE_ENC, encName, "incomplete sequence", consumed); }
     if (em == ERR_REPLACE) sb.putc1(vm, '?');
   }
   {  // 冲刷状态转换器（shift 序列）
@@ -880,7 +894,6 @@ static Bytes* iconv_encode(VM& vm, Str* s, const char* enc, Str* encName, ErrMod
     if (iconv(cd, nullptr, nullptr, &outp, &outleft) != (size_t)-1)
       sb.put(vm, out, sizeof out - outleft);
   }
-  iconv_close(cd);
   Bytes* b = pyl_new_bytes(vm, sb.p, sb.len);
   sb.free_buf(vm);
   return b;
@@ -894,8 +907,12 @@ static Str* iconv_decode(VM& vm, const uint8_t* p, uint32_t n, const char* enc,
     cd = iconv_open("UTF-8", posix_iconv_alias(encName, alt, sizeof alt));
   }
   if (cd == (iconv_t)-1) return nullptr;
+  IconvAuto ia{cd};
+  CxxGuard<IconvAuto> giai(vm, &ia);
   StrBuf sb;
   sb.init();
+  SbAutoFree saf{&sb, &vm};
+  CxxGuard<SbAutoFree> gsaf(vm, &saf);
   char* in = (char*)p;
   size_t inleft = n;
   char out[64];
@@ -908,7 +925,7 @@ static Str* iconv_decode(VM& vm, const uint8_t* p, uint32_t n, const char* enc,
     sb.put(vm, out, sizeof out - outleft);
     if (r != (size_t)-1) continue;
     if (saved_errno == EILSEQ) {
-      if (em == ERR_STRICT) { iconv_close(cd); sb.free_buf(vm); codec_err(vm, EXC_UNICODE_DEC, encName, "decode byte", consumed); }
+      if (em == ERR_STRICT) { codec_err(vm, EXC_UNICODE_DEC, encName, "decode byte", consumed); }
       if (em == ERR_REPLACE) utf8_put(sb, vm, 0xFFFD);
       in++;
       inleft--;
@@ -920,12 +937,9 @@ static Str* iconv_decode(VM& vm, const uint8_t* p, uint32_t n, const char* enc,
     break;  // EINVAL 截断：strict 在此按对齐 CPython 抛错
   }
   if (inleft > 0 && em == ERR_STRICT) {  // 剩余截断序列
-    iconv_close(cd);
-    sb.free_buf(vm);
     codec_err(vm, EXC_UNICODE_DEC, encName, "decode byte", consumed);
   }
   if (inleft > 0 && em == ERR_REPLACE) utf8_put(sb, vm, 0xFFFD);
-  iconv_close(cd);
   Str* s2 = pyl_str_raw(vm, sb.p, sb.len);
   sb.free_buf(vm);
   return s2;
