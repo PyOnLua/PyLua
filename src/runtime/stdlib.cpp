@@ -174,10 +174,16 @@ static Value mm_factorial(VM& vm, uint32_t args_base, int nargs, Dict*) {
   int64_t v;
   if (!v_as_int64(vm, ARG(0), &v)) pyl_error(vm, EXC_TYPE, "factorial expects int");
   if (v < 0) pyl_error(vm, EXC_VALUE, "factorial() not defined for negative values");
-  if (v > 20) {  // 超 i64 界走 bigint 累乘（无 GC 点）
+  if (v > 20) {  // 超 i64 界走 bigint 累乘；周期性安全点回收中间大整数（旧版全链常驻 → O(v² log v) 峰值）
     Value b = v_ptrv(bi_from_i64(vm, 1));
-    for (int64_t i = 2; i <= v; i++)
-      b = big_arith(vm, OP_MUL, bi_of_value(vm, b), bi_from_i64(vm, i));
+    PinGuard pb(vm, b);
+    for (int64_t i = 2; i <= v; i++) {
+      KeepRelease kr(vm);  // 每轮释放临时根（gc_check 安全点前）
+      Value nb = big_arith(vm, OP_MUL, bi_of_value(vm, b), bi_from_i64(vm, i));
+      pb.rebind(nb);
+      b = nb;
+      if ((i & 127) == 0) gc_check(vm);
+    }
     return b;
   }
   int64_t r = 1;
