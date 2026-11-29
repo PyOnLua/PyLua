@@ -830,14 +830,12 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs) 
     if (te[0]) DeleteFileW(te);
   }
   Value dummy = v_ptrv(pyl_str_new(vm, "", 0, false));
-  PinGuard po(vm, rawo ? v_ptrv(rawo) : dummy);  // 解码可分配：两份原始串跨解码保活
-  PinGuard pe(vm, rawe ? v_ptrv(rawe) : dummy);
-  Value out = v_ptrv(rawo ? (enc ? pyl_codec_decode(vm, (const uint8_t*)rawo->data, rawo->len, enc, errs)
+  Value out = rawo ? v_ptrv(enc ? pyl_codec_decode(vm, (const uint8_t*)rawo->data, rawo->len, enc, errs)
                                  : rawo)
-                          : dummy);
-  Value errv = v_ptrv(rawe ? (enc ? pyl_codec_decode(vm, (const uint8_t*)rawe->data, rawe->len, enc, errs)
+                          : dummy;
+  Value errv = rawe ? v_ptrv(enc ? pyl_codec_decode(vm, (const uint8_t*)rawe->data, rawe->len, enc, errs)
                                  : rawe)
-                           : dummy);
+                           : dummy;
   // notupin: out/errv 产自 pyl_codec_decode（不重入）；到元组构造之间无 GC 点
   Value items[3] = {pyl_int(vm, rc), out, errv};
   return v_ptrv(pyl_new_tuple(vm, items, 3));
@@ -905,14 +903,12 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs) 
   }
   // 句柄已关/临时文件已删，再解码（编码错误 longjmp 不再泄漏 fd/文件）
   Value dummy = v_ptrv(pyl_str_new(vm, "", 0, false));
-  PinGuard po(vm, rawo ? v_ptrv(rawo) : dummy);
-  PinGuard pe(vm, rawe ? v_ptrv(rawe) : dummy);
-  Value out = v_ptrv(rawo ? (enc ? pyl_codec_decode(vm, (const uint8_t*)rawo->data, rawo->len, enc, errs)
+  Value out = rawo ? v_ptrv(enc ? pyl_codec_decode(vm, (const uint8_t*)rawo->data, rawo->len, enc, errs)
                                  : rawo)
-                          : dummy);
-  Value errv = v_ptrv(rawe ? (enc ? pyl_codec_decode(vm, (const uint8_t*)rawe->data, rawe->len, enc, errs)
+                          : dummy;
+  Value errv = rawe ? v_ptrv(enc ? pyl_codec_decode(vm, (const uint8_t*)rawe->data, rawe->len, enc, errs)
                                  : rawe)
-                           : dummy);
+                           : dummy;
   // notupin: out/errv 产自 pyl_codec_decode（不重入）；到元组构造之间无 GC 点
   Value items[3] = {pyl_int(vm, rc), out, errv};
   return v_ptrv(pyl_new_tuple(vm, items, 3));
