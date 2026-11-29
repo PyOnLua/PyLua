@@ -1,5 +1,6 @@
 import _collections_abc
 import sys
+from _collections import _count_elements  # 批次5E-#2：原生计数内核（CPython 同名分层）
 abc = _collections_abc
 sys.modules['collections.abc'] = _collections_abc  # collections.abc 是 _collections_abc 的别名（CPython 3.15 同）
 
@@ -23,8 +24,9 @@ class Counter:
             for k in it.keys():
                 self._d[k] = self._d.get(k, 0) + it[k]
             return
-        for x in it:
-            self._d[x] = self._d.get(x, 0) + 1
+        # 批次5E-#2：原生计数（CPython Counter.update 的 _count_elements 快路径）——
+        # 每元素 1 次哈希，替代脚本层 .get 方法解析 + 2 次查找
+        _count_elements(self._d, it)
     def most_common(self, n=None):
         items = list(self._d.items())
         items.sort(key=lambda kv: kv[1], reverse=True)
@@ -33,6 +35,16 @@ class Counter:
         return items[:n]
     def keys(self):
         return self._d.keys()
+    # 批次5E-#2 顺带补齐：等值（CPython Counter 是 dict 子类，与 Counter/dict 均按计数字典比；
+    # 缺失计为 0、空 Counter 与空 dict 相等——3.15.2 实测）。原实现无 __eq__ 走身份比较
+    def __eq__(self, other):
+        if isinstance(other, Counter):
+            return self._d == other._d
+        if isinstance(other, dict):
+            return self._d == other
+        return False
+    def __ne__(self, other):
+        return not self.__eq__(other)
     # ---- 2026-11-22 借鉴轮 B 补件：算术/集合族（值 ≤0 不入结果——CPython 语义）----
     def __add__(self, other):
         return _ctr_merge(self, other, 'both', '+')
