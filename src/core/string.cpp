@@ -88,6 +88,7 @@ Str* pyl_str_new(VM& vm, const char* p, uint32_t n, bool intern) {
     if (vm.strtab_cap == 0 || vm.strtab_used * 4 >= vm.strtab_cap * 3) strtab_grow(vm);
     Str* s = (Str*)gc_alloc(vm, T_STR, sizeof(Str) + n + 1);
     s->hash = hash;
+    s->h.marked |= GC_HASH_OK;  // 建时已算哈希：免首次 pyl_hash 重算
     s->len = n;
     memcpy(s->data, p, n);
     s->data[n] = 0;
@@ -100,6 +101,7 @@ Str* pyl_str_new(VM& vm, const char* p, uint32_t n, bool intern) {
   }
   Str* s = (Str*)gc_alloc(vm, T_STR, sizeof(Str) + n + 1);
   s->hash = hash;
+  s->h.marked |= GC_HASH_OK;
   s->len = n;
   memcpy(s->data, p, n);
   s->data[n] = 0;
