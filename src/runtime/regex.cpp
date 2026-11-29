@@ -710,6 +710,7 @@ struct REmitter {
     emit(R_REP, x, y);
   }
   void node(const RNode& nd) {
+    if (!ok) return;  // 发射已越界：半成品指令流不再回填（旧版向 code_op[size()] 写 → 堆越界）
     switch (nd.k) {
       case RNode::CHAR:  // I 折叠已在解析期烘焙为 CLASS
         emit(R_CHAR, nd.a);
@@ -754,9 +755,12 @@ struct REmitter {
         size_t wm = pending_jmps.size();
         for (size_t i = 0; i + 1 < nd.kids.size(); i++) {  // nokeep: 正则编译器不跑用户代码（分类器保守判重入）
           uint32_t sp = emit(R_SPLIT);
+          if (!ok) return;
           uint32_t b1 = (uint32_t)prog.code_op.size();
           node(nd.kids[i]);
-          pending_jmps.push_back(emit(R_JMP));  // 回填至整体之后
+          if (!ok) return;
+          pending_jmps.push_back(emit(R_JMP));
+          if (!ok) return;  // 回填至整体之后
           uint32_t next = (uint32_t)prog.code_op.size();
           prog.code_op[sp] = R_SPLIT;
           prog.code_x[sp] = b1;
@@ -770,10 +774,14 @@ struct REmitter {
       }
       case RNode::COND: {  // 组参与过 → yes 直落；否则跳 no
         uint32_t cp = emit(R_COND, nd.a);
+        if (!ok) return;
         node(nd.kids[0]);
+        if (!ok) return;
         uint32_t j = emit(R_JMP);
+        if (!ok) return;
         prog.code_y[cp] = (uint32_t)prog.code_op.size();
         node(nd.kids[1]);  // 无 no 时空 SEQ（零指令）
+        if (!ok) return;
         prog.code_x[j] = (uint32_t)prog.code_op.size();
         return;
       }
@@ -813,10 +821,13 @@ struct REmitter {
           const bool may_empty = node_may_be_empty(child) && nloops < 64;
           const uint32_t lid = may_empty ? nloops++ : 0;
           uint32_t sp = emit(R_SPLIT);
+          if (!ok) return;
           uint32_t body = (uint32_t)prog.code_op.size();  // 分支入口 = R_MARK 本身
           if (may_empty) emit(R_MARK, lid);
           node(child);
+          if (!ok) return;
           uint32_t prog_i = may_empty ? emit(R_PROGRESS, lid) : 0;
+          if (may_empty && !ok) return;
           emit(R_JMP, sp);
           uint32_t outp = (uint32_t)prog.code_op.size();
           if (may_empty) prog.code_y[prog_i] = outp;  // 空迭代 → 循环到此为止，从出口继续
@@ -825,8 +836,10 @@ struct REmitter {
         } else {  // 可选份链
           for (uint32_t i = nd.mn; i < nd.mx; i++) {  // nokeep: 正则编译器不跑用户代码（分类器保守判重入）
             uint32_t sp = emit(R_SPLIT);
+            if (!ok) return;
             uint32_t body = (uint32_t)prog.code_op.size();
             node(child);
+            if (!ok) return;
             uint32_t after = (uint32_t)prog.code_op.size();
             if (nd.lazy) { prog.code_x[sp] = after; prog.code_y[sp] = body; }
             else { prog.code_x[sp] = body; prog.code_y[sp] = after; }
