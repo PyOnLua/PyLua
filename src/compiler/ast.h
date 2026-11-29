@@ -102,8 +102,7 @@ struct NodeArena {
       used = 0;
     }
     Node* n = &blocks.back()[used++];
-    new (n) Node();
-    return n;
+    return n;  // make_unique<Node[]> 已值初始化（NSDMI 生效）；再 placement-new 是冗余
   }
   void reset() { blocks.clear(); used = 0; }
 };
