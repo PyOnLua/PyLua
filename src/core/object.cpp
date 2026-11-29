@@ -2849,6 +2849,11 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
             Value args[1] = {obj};
             return pyl_call(vm, w->a, args, 1);
           }
+          // 实例 attrs 先于类上非数据描述符（classmethod/staticmethod；CPython 同）
+          if (in->attrs) {
+            Value out;
+            if (dict_get_str(vm, in->attrs, name, &out)) return out;
+          }
           if (w->kind == W_CLASSMETHOD) return bind_method(vm, v_ptrv(in->type), w->a);
           return w->a;  // staticmethod
         }
