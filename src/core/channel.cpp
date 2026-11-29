@@ -388,6 +388,7 @@ static Value n_recv(VM& vm, uint32_t ab, int nargs, Dict*) {
   int cid = ((Channel*)v_ptr(chv))->cid;
   int rc;  // 0 got / 1 eof / 2 timeout
   std::string payload;
+  CxxGuard<std::string> gpayload(vm, &payload);  // pyl_str_new OOM longjmp（消息可达 MB 级）
   {
     std::unique_lock<std::mutex> lk(g_m);
     ChanImpl* c = chan_find(cid);
@@ -451,6 +452,7 @@ static Value n_spawn(VM& vm, uint32_t ab, int nargs, Dict*) {
     pyl_error(vm, EXC_TYPE, "spawn channels must be a list");
   List* chs = (List*)v_ptr(chl);
   std::vector<int> cids;
+  CxxGuard<std::vector<int>> gcids(vm, &cids);  // 下方 gc_alloc/启动失败 pyl_error 可 longjmp
   for (uint32_t i = 0; i < chs->size; i++) {
     Value v = chs->items[i];
     if (!(v_is_ptr(v) && v_ptr(v)->tt == T_CHANNEL))
@@ -556,6 +558,7 @@ static Value n_result(VM& vm, uint32_t ab, int nargs, Dict*) {
     pyl_error(vm, EXC_TYPE, "result expects a thread");
   int tid = ((ThreadH*)v_ptr(tv))->tid;
   bool ok; std::string payload;
+  CxxGuard<std::string> gpayload2(vm, &payload);  // 结果文本跨 pyl_str_new/pyl_new_tuple
   { std::lock_guard<std::mutex> g(g_m);
     ThreadImpl* t = thread_find(tid);
     if (!t || !t->done) return VAL_NONE;
@@ -578,6 +581,7 @@ static Value n_watch(VM& vm, uint32_t ab, int nargs, Dict*) {
     int cid = ((Channel*)v_ptr(obj))->cid;
     int rc;  // 0 payload / 1 eof / 3 registered
     std::string payload;
+    CxxGuard<std::string> gpayload4(vm, &payload);  // 消息跨 pyl_str_new OOM
     { std::lock_guard<std::mutex> g(g_m);
       ChanImpl* c = chan_find(cid);
       if (!c) rc = 1;
@@ -597,6 +601,7 @@ static Value n_watch(VM& vm, uint32_t ab, int nargs, Dict*) {
   int tid = ((ThreadH*)v_ptr(obj))->tid;
   bool ok = false, have = false;
   std::string payload;
+  CxxGuard<std::string> gpayload3(vm, &payload);
   { std::lock_guard<std::mutex> g(g_m);
     ThreadImpl* t = thread_find(tid);
     if (t && t->done) { ok = t->ok; payload.assign(t->text, t->len); have = true; }

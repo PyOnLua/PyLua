@@ -65,10 +65,12 @@ static void stdlib_roots(VM& vm, std::vector<std::string>& roots) {
 static Proto* probe_stdlib_file(VM& vm, const char* stem,
                                 const char* chunk, const char* modname) {
   std::vector<std::string> roots;
+  CxxGuard<std::vector<std::string>> groots(vm, &roots);  // 下方编译/反序列化可 longjmp
   stdlib_roots(vm, roots);
   const char* exts[2] = {".pyl", ".plc"};
   for (const char* ext : exts) {  // nokeep: zip 查找 / 读取不跑用户代码（分类器保守判重入）
     std::string ent = std::string(stem) + ext;
+    CxxGuard<std::string> gent(vm, &ent);
     for (auto& r : roots) {  // nokeep: zip 查找 / 读取不跑用户代码（分类器保守判重入）
       bool z = stdlib_is_plz(r);
       uint32_t len = 0;

@@ -876,7 +876,9 @@ Str* bi_to_base_str(VM& vm, BigInt* b, int base) {  // base 16/8/2（%x/%o 与 h
   if (b->len == 0) return pyl_str_c(vm, "0");
   const char* HEX = PYL_HEX_LC;
   std::vector<uint32_t> bits = bi_to_bits(b);
+  CxxGuard<std::vector<uint32_t>> gbits(vm, &bits);  // 位串可达 len*4 字节；下方 sb 分配可 longjmp
   std::string out;
+  CxxGuard<std::string> gout(vm, &out);
   if (base == 16) {
     bool started = false;
     for (uint32_t i = bits.size(); i-- > 0;) {

@@ -465,6 +465,7 @@ class Engine {
       return 2;
     }
     std::string src((size_t)sz, 0);
+    CxxGuard<std::string> gsrc(*vm_, &src);  // 编译/执行 OOM longjmp 时释放源缓冲
     size_t rd = fread(src.data(), 1, (size_t)sz, f);
     fclose(f);
     f = nullptr;  // R12：规范 §8 释放后置空

@@ -194,6 +194,7 @@ Value dec_from_cstr_exact(VM& vm, const char* s) {
   const char* e = s + strlen(s);
   while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\n' || e[-1] == '\r')) e--;
   std::string stripped(s, (size_t)(e - s));
+  CxxGuard<std::string> gstripped(vm, &stripped);
   mpd_qset_string_exact(m, stripped.c_str(), &status);
   status = dec_map_status(status);
   if (status & MPD_Conversion_syntax) {
@@ -261,6 +262,7 @@ Value dec_from_double_exact(VM& vm, double f) {
   Str* ds = bi_to_str(vm, bi_of_value(vm, out));
   Rooted<Str*> rds(vm, ds);
   std::string digs(ds->data, ds->len);
+  CxxGuard<std::string> gdigs(vm, &digs);
   int64_t scale = s < 0 ? -s : 0;
   // 规范形：k 的 2 因子使积带尾零——剥至最简（'0.5' 而非 '0.5000...0'；CPython 同）
   while (scale > 0 && digs.size() > 1 && digs.back() == '0') {
@@ -270,6 +272,7 @@ Value dec_from_double_exact(VM& vm, double f) {
   char buf[32];
   snprintf(buf, sizeof buf, "%lld", (long long)scale);
   std::string str = (neg ? "-" : "") + digs + (scale > 0 ? "E-" + std::string(buf) : "");
+  CxxGuard<std::string> gstr2(vm, &str);
   return dec_from_cstr_exact(vm, str.c_str());
 }
 
@@ -294,6 +297,7 @@ Value dec_construct(VM& vm, Value arg, DecCtx* use_ctx) {
     if (o->tt == T_STR) {
       Str* s = (Str*)o;
       std::string t(s->data, s->len);
+      CxxGuard<std::string> gt(vm, &t);  // 非法字面量路径 longjmp 不跑析构
       return dec_from_cstr_exact(vm, t.c_str());
     }
     if (o->tt == T_TUPLE) {  // (sign, (d0,d1,...), exponent)（as_tuple 往返）
@@ -308,6 +312,7 @@ Value dec_construct(VM& vm, Value arg, DecCtx* use_ctx) {
         pyl_error(vm, EXC_VALUE, "Invalid digits for Decimal construction");
       Tuple* dg = (Tuple*)v_ptr(dv);
       std::string ds;
+      CxxGuard<std::string> gds(vm, &ds);
       for (uint32_t i = 0; i < dg->len; i++) {
         int64_t d;
         if (!v_as_int64(vm, dg->items[i], &d) || d < 0 || d > 9)
@@ -333,6 +338,7 @@ Value dec_construct(VM& vm, Value arg, DecCtx* use_ctx) {
       char eb[32];
       snprintf(eb, sizeof eb, "%lld", (long long)ex);
       std::string str = (sign ? "-" : "") + ds + "E" + eb;
+      CxxGuard<std::string> gstr(vm, &str);
       return dec_from_cstr_exact(vm, str.c_str());
     }
   }
@@ -535,6 +541,7 @@ int dec_cmp_values(VM& vm, Value a, Value b) {
 // eq ⇒ hash 相等（dict 一致性；与本项目 float/int mix64 体系对齐）
 static BigInt* dec_bi_from_parsed(VM& vm, const DecParsed& p, bool keep_frac) {
   std::string s;
+  CxxGuard<std::string> gs(vm, &s);  // 展开可达 400 万位；bi_from_dec OOM 可 longjmp
   if (p.neg) s.push_back('-');
   if (p.exp10 >= 0) {
     constexpr int64_t DEC_MAX_EXPAND_DIGITS = 4000000;
@@ -569,6 +576,7 @@ uint64_t dec_hash(VM& vm, Decimal* dec) {
   if (p.exp10 < 0) {
     int64_t k = -p.exp10;
     std::string digs0 = p.digits;
+    CxxGuard<std::string> gdigs0(vm, &digs0);
     while (k > 0 && digs0.size() > 1 && digs0.back() == '0') { digs0.pop_back(); k--; }
     if (k == 0) {
       DecParsed q = p;
@@ -586,6 +594,7 @@ uint64_t dec_hash(VM& vm, Decimal* dec) {
   }
   int64_t k = -p.exp10;
   std::string digs = p.digits;
+  CxxGuard<std::string> gdigs(vm, &digs);
   while (k > 0 && digs.size() > 1 && digs.back() == '0') { digs.pop_back(); k--; }
   {
     int64_t k2 = k;
