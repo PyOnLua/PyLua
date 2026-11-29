@@ -201,6 +201,7 @@ struct FnState {
 struct Codegen {
   VM& vm;
   NodeArena& arena;
+  NodeArena sub_arena;  // f-string 子表达式解析区：随编译单元析构（thread_local 版会永不释放）
   const char* chunkname;
   CGError err;
   int compr_counter = 0;
@@ -1373,8 +1374,7 @@ struct Codegen {
       err = {line, "invalid f-string expression: " + lex.err.msg};
       return nullptr;
     }
-    // 复盘：曾改为 Codegen 成员（每编译单元析构）以修无界增长
-    static thread_local NodeArena sub_arena;
+    // 每编译单元独立 arena：析构即释放 f-string 子表达式的 Node 块（旧版 static thread_local 无界泄漏）
     Parser ps(vm, std::move(toks), sub_arena, chunkname);
     Node* n = ps.parse_expr();
     if (ps.err.msg.size()) {
