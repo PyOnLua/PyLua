@@ -119,7 +119,11 @@ class deque:
     #（_live 只留给 popleft 的半阈值压缩与 rotate）。
     # maxlen（bounded）——append 族超限先逐出对端
     def __init__(self, it=None, maxlen=None):
+        if maxlen is not None and maxlen < 0:
+            raise ValueError('maxlen must be non-negative')
         self._q = list(it) if it is not None else []
+        if maxlen is not None and len(self._q) > maxlen:
+            self._q = self._q[-maxlen:] if maxlen else []  # 初始序列按 maxlen 截尾（CPython 同）
         self._h = 0
         self.maxlen = maxlen
     def _live(self):
@@ -127,10 +131,14 @@ class deque:
             self._q = self._q[self._h:]
             self._h = 0
     def append(self, x):
+        if self.maxlen is not None and self.maxlen == 0:
+            return  # maxlen=0：丢弃所有入队元素
         if self.maxlen is not None and len(self) >= self.maxlen:
             self.popleft()
         self._q.append(x)
     def appendleft(self, x):
+        if self.maxlen is not None and self.maxlen == 0:
+            return
         if self.maxlen is not None and len(self) >= self.maxlen:
             self.pop()
         if self._h == 0:
@@ -154,7 +162,15 @@ class deque:
             self._live()
         return v
     def extend(self, it):
+        if self.maxlen is None:
+            self._q.extend(it)
+            return
+        if self.maxlen == 0:
+            return
         self._q.extend(it)
+        self._live()
+        if len(self._q) > self.maxlen:
+            self._q = self._q[-self.maxlen:]  # 超限保留尾部（CPython bounded deque）
     def extendleft(self, it):
         for x in it:
             self.appendleft(x)
