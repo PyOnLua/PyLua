@@ -121,6 +121,9 @@ Value lru_call(VM& vm, uint32_t func_idx, int nargs, Dict* kw) {
   if (c->free_head >= 0) c->slots[c->free_head].prev = -1;
   c->slots[slot].key = key;
   c->slots[slot].val = r;
+  // 槽位数组不被 GC 遍历持有者单独登记：老年代缓存写幼年键/值须补写屏障（否则下轮 minor 误收）
+  gc_barrier(vm, (GCObject*)c, key);
+  gc_barrier(vm, (GCObject*)c, r);
   lru_link_tail(c, slot);
   c->count++;
   dict_set(vm, c->map, key, v_int48(slot));  // 槽下标恒 < 2^31（扩容 ×2 起 16，2^31 槽不可能）
