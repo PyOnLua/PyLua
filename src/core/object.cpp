@@ -1575,7 +1575,9 @@ bool pyl_eq(VM& vm, Value a, Value b) {
         MemView* x = oa->tt == T_MEMVIEW ? (MemView*)oa : (MemView*)ob;
         Value other = oa->tt == T_MEMVIEW ? b : a;
         if (x->released) return false;
-        return mv_eq_buffer(vm, x, other);
+        // 视图只与 bytes/bytearray 按内容比较；其余类型回落反射（旧版未校验即按 ByteArray 解包 → 越界读/崩溃）
+        if (v_is_byteslike(other)) return mv_eq_buffer(vm, x, other);
+        return try_eq_one(b, a);
       }
       return try_eq_one(b, a);
     }
