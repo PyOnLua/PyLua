@@ -1323,7 +1323,7 @@ static Value n_callable(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Value v = ARG(0);
   if (!v_is_ptr(v)) return VAL_FALSE;
   switch (v_ptr(v)->tt) {
-    case T_NATIVE: case T_FUNCTION: case T_BOUND: case T_TYPE: case T_WRAPPER:
+    case T_NATIVE: case T_FUNCTION: case T_BOUND: case T_TYPE: case T_WRAPPER: case T_LRU:
       // property 对象不可调用（precall 同判）；classmethod/staticmethod 包装可调用
       if (v_ptr(v)->tt == T_WRAPPER && ((Wrapper*)v_ptr(v))->kind == W_PROPERTY)
         return VAL_FALSE;
