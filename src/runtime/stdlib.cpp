@@ -816,27 +816,28 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs) 
     pyl_sb_unregister(vm, &sb);
     return _sb_r;
   };
-  // out/errv 仅存 C 局部直到元组构造；其间只有读回/解码/关句柄（不跑用户代码）——没有GC 点，无需 pin
-  Value out = v_ptrv(pyl_str_new(vm, "", 0, false));
-  Value errv = v_ptrv(pyl_str_new(vm, "", 0, false));
+  // 先读回并关闭句柄/删临时文件，再做解码——解码可抛（longjmp 跳过后续 CloseHandle/DeleteFile）
+  Str* rawo = nullptr;
+  Str* rawe = nullptr;
   if (ho != INVALID_HANDLE_VALUE) {
-    if (mode & 1) {
-      Str* raw = readback(ho);
-      out = v_ptrv(enc ? pyl_codec_decode(vm, (const uint8_t*)raw->data, raw->len, enc, errs)
-                       : raw);
-    }
+    if (mode & 1) rawo = readback(ho);
     CloseHandle(ho);
     if (to[0]) DeleteFileW(to);
   }
   if (he != INVALID_HANDLE_VALUE) {
-    if (mode & 2) {
-      Str* raw = readback(he);
-      errv = v_ptrv(enc ? pyl_codec_decode(vm, (const uint8_t*)raw->data, raw->len, enc, errs)
-                        : raw);
-    }
+    if (mode & 2) rawe = readback(he);
     CloseHandle(he);
     if (te[0]) DeleteFileW(te);
   }
+  Value dummy = v_ptrv(pyl_str_new(vm, "", 0, false));
+  PinGuard po(vm, rawo ? v_ptrv(rawo) : dummy);  // 解码可分配：两份原始串跨解码保活
+  PinGuard pe(vm, rawe ? v_ptrv(rawe) : dummy);
+  Value out = v_ptrv(rawo ? (enc ? pyl_codec_decode(vm, (const uint8_t*)rawo->data, rawo->len, enc, errs)
+                                 : rawo)
+                          : dummy);
+  Value errv = v_ptrv(rawe ? (enc ? pyl_codec_decode(vm, (const uint8_t*)rawe->data, rawe->len, enc, errs)
+                                 : rawe)
+                           : dummy);
   // notupin: out/errv 产自 pyl_codec_decode（不重入）；到元组构造之间无 GC 点
   Value items[3] = {pyl_int(vm, rc), out, errv};
   return v_ptrv(pyl_new_tuple(vm, items, 3));
@@ -890,26 +891,28 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs) 
     return _sb_r;
   };
   // out/errv 仅存 C 局部直到元组构造；其间只有读回/解码/关句柄（不跑用户代码）——没有GC 点，无需 pin
-  Value out = v_ptrv(pyl_str_new(vm, "", 0, false));
-  Value errv = v_ptrv(pyl_str_new(vm, "", 0, false));
+  Str* rawo = nullptr;
+  Str* rawe = nullptr;
   if (fo >= 0) {
-    if (mode & 1) {
-      Str* raw = readfd(fo);
-      out = v_ptrv(enc ? pyl_codec_decode(vm, (const uint8_t*)raw->data, raw->len, enc, errs)
-                       : raw);
-    }
+    if (mode & 1) rawo = readfd(fo);
     close(fo);
     if (po[0]) unlink(po);
   }
   if (fe >= 0) {
-    if (mode & 2) {
-      Str* raw = readfd(fe);
-      errv = v_ptrv(enc ? pyl_codec_decode(vm, (const uint8_t*)raw->data, raw->len, enc, errs)
-                        : raw);
-    }
+    if (mode & 2) rawe = readfd(fe);
     close(fe);
     if (pe[0]) unlink(pe);
   }
+  // 句柄已关/临时文件已删，再解码（编码错误 longjmp 不再泄漏 fd/文件）
+  Value dummy = v_ptrv(pyl_str_new(vm, "", 0, false));
+  PinGuard po(vm, rawo ? v_ptrv(rawo) : dummy);
+  PinGuard pe(vm, rawe ? v_ptrv(rawe) : dummy);
+  Value out = v_ptrv(rawo ? (enc ? pyl_codec_decode(vm, (const uint8_t*)rawo->data, rawo->len, enc, errs)
+                                 : rawo)
+                          : dummy);
+  Value errv = v_ptrv(rawe ? (enc ? pyl_codec_decode(vm, (const uint8_t*)rawe->data, rawe->len, enc, errs)
+                                 : rawe)
+                           : dummy);
   // notupin: out/errv 产自 pyl_codec_decode（不重入）；到元组构造之间无 GC 点
   Value items[3] = {pyl_int(vm, rc), out, errv};
   return v_ptrv(pyl_new_tuple(vm, items, 3));
