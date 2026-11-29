@@ -106,6 +106,31 @@ void pyl_sb_cleanup(VM& vm, jmp_buf* owner) {
     }
   }
 }
+void pyl_cxx_register(VM& vm, JmpCleanup* c) {
+  c->owner = vm.recover;
+  c->next = vm.cxx_cleanups;
+  vm.cxx_cleanups = c;
+}
+void pyl_cxx_unregister(VM& vm, JmpCleanup* c) {
+  for (JmpCleanup** l = &vm.cxx_cleanups; *l; l = &(*l)->next)
+    if (*l == c) { *l = c->next; break; }
+  c->next = nullptr;
+  c->owner = nullptr;
+}
+void pyl_cxx_cleanup(VM& vm, jmp_buf* owner) {
+  JmpCleanup** l = &vm.cxx_cleanups;
+  while (*l) {
+    JmpCleanup* c = *l;
+    if (c->owner == owner) {
+      *l = c->next;
+      c->fn(c->p, vm);  // 析构/close/free —— 必须在对象仍活着时执行
+      c->next = nullptr;
+      c->owner = nullptr;
+    } else {
+      l = &c->next;
+    }
+  }
+}
 
 // ---------------- raise-from：异常因果链 ----
 // 隐式 __context__ 判据 = pc ∈ [tb->handler, tb->hend)：子句体仅经 unwind 落入（静态不可达跳过）→ 区间内 ⟺ 该 try 的 except 正在处理异常（异常值常驻R[tb->depth]）。顶帧 pc = saved_pc-1（分发循环每指令刷新——与 unwind_find 的fault 同口径，恒新鲜）；native 溢出场景（pyl_error）顶帧 saved_pc 即发起调用的指令，在区间内则正确归属。嵌套 try 取 depth 最大者（内层异常槽水位恒更高）。旧 .plc hend=0 → 区间空恒不命中（安全退化，无隐式链）。
@@ -2270,6 +2295,7 @@ static Value pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
     // 本层之下被 longjmp 抛弃的帧里来不及析构的 GcPause 一并作废，禁 GC 计数恢复到进入时的值
     pyl_gc_pause_land(vm, pause_depth0);
     pyl_sb_cleanup(vm, &rec);  // P1-2：本层登记的半成品 StrBuf 确定性释放（先于回溯）
+    pyl_cxx_cleanup(vm, &rec);  // H14：本层 C++ 容器/句柄
     // 🔴内联 resume 边界不能在此无条件弹掉
     if (unwind_find(vm, entry_ci, &ci, &base, &proto, &pc)) { keep_trim(vm); goto enter_loop; }
     vm.inl_n = inl_n0;  // 本层整体退出：池水位与伪 resume_top 一并复原
@@ -3784,6 +3810,7 @@ __attribute__((noinline)) void pyl_land_recover(VM& vm, jmp_buf* jb, jmp_buf* sa
   // 本层之下被 longjmp 抛弃的帧里来不及析构的 GcPause 一并作废（禁 GC 计数恢复到进入时的值）
   pyl_gc_pause_land(vm, pause_depth0);
   pyl_sb_cleanup(vm, jb);  // P1-2：本层登记的半成品 StrBuf（native 域 sb 场景）
+  pyl_cxx_cleanup(vm, jb);  // H14：本层 C++ 容器/句柄清理
   vm.recover = saved;
   vm.host_calls = host_calls0;  // 纯宿主层的 native 调用计数按快照复原（longjmp 会跳过 pyl_call_kw 的恢复）
   if (vm.co == entry_co) {  // 防御：协程切换病理下不动（resume 侧自管）
@@ -3970,6 +3997,7 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
     vm.recover = &jb;
     if (setjmp(jb)) {
       pyl_sb_cleanup(vm, &jb);  // 以本 jmp_buf 为 owner 登记的 StrBuf 一并作废（与 pylV_execute 落点同序）
+      pyl_cxx_cleanup(vm, &jb);
       pyl_gc_pause_land(vm, pause_depth0);  // 默认值 thunk 里被抛弃的 GcPause 一并作废
       vm.recover = saved_recover0;
       vm.host_calls = host_calls0;  // 纯宿主层首启 bind_args 抛错时复原 host_calls
