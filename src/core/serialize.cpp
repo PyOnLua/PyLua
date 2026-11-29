@@ -407,7 +407,7 @@ struct SerDec {
         i++;
         // 用 GC 容器收集（旧 std::vector 在 dec 抛错 longjmp 时析构被跳过 → 泄漏）
         List* l = pyl_new_list(vm);
-        while (peek() != 'e') list_push(vm, l, dec(classes));
+        while (peek() != 'e') { KeepRelease kr(vm); list_push(vm, l, dec(classes)); }
         i++;
         r = v_ptrv(pyl_new_tuple(vm, l->items, l->size));
         break;
