@@ -3788,7 +3788,7 @@ enter_loop:;
       }
       // 通用模式：R[A] = FORPREP 物化的迭代器（T_ITER / 实例 / 惰性迭代器等——
       // pyl_iternext 按位型内部分派，与旧 FORITER 完全同律）
-      Value out;
+      Value out = VAL_NONE;
       if (pyl_iternext(vm, itv, &out, _b)) {  // B 轨 dst：命中写 out（shrink 轮实踩位）
         pc += 1;  // 有值：跳过随后的 JMP（exit）
       }
