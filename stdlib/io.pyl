@@ -153,7 +153,10 @@ class StringIO(_BufferBase):
             self._n = self._n + len(s)
         else:
             self._mat()
-            self._b = self._b[:self._p] + s + self._b[self._p + len(s):]
+            end = self._p + len(s)
+            self._b = self._b[:self._p] + s + self._b[end:]
+            if end > self._n:
+                self._n = end  # 覆盖写越过原尾部：逻辑长必须随之增长（旧版漏更新 → read 截断）
         self._p = self._p + len(s)
         return len(s)
     def truncate(self, size=None):
