@@ -65,10 +65,12 @@ class ZipFile:
         if b is None:
             raise KeyError("There is no item named '%s' in the archive" % name)
         return b
-    def writestr(self, name, data, compress_type=ZIP_STORED):
+    def writestr(self, name, data, compress_type=None):
         self._chk()
         if self._mode != 'w':
             raise ValueError("writestr() requires mode 'w'")
+        if compress_type is None:
+            compress_type = self._compression  # CPython：缺省沿用 ZipFile 的 compression（旧版恒 STORED）
         if compress_type == ZIP_STORED:
             lvl = 0
         elif compress_type == ZIP_DEFLATED:
@@ -85,8 +87,10 @@ class ZipFile:
             if arcname.startswith('./'):
                 arcname = arcname[2:]
         f = open(path, 'rb')
-        b = f.read()
-        f.close()
+        try:
+            b = f.read()
+        finally:
+            f.close()  # 读异常也不泄漏句柄
         self.writestr(arcname, b, self._compression)
     def close(self):
         if self._closed:

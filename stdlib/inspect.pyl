@@ -16,16 +16,16 @@ def _mro(t):
 
 
 def getattr_static(obj, attr, default=_sentinel):
-    """不触发动态查找的属性取值：沿类（或元类）MRO 的类字典找原始值，再查实例字典。"""
+    """不触发动态查找的属性取值：实例字典优先，再沿类（或元类）MRO 的类字典找原始值。"""
     is_class = isinstance(obj, type)
+    # 实例字典（CPython 同：实例属性覆盖类属性；旧版先查类 → 返回类上的旧值）
+    if not is_class:
+        d = getattr(obj, '__dict__', None)
+        if d is not None and attr in d:
+            return d[attr]
     # 类字典链
     for klass in _mro(obj if is_class else type(obj)):
         d = getattr(klass, '__dict__', None)
-        if d is not None and attr in d:
-            return d[attr]
-    # 实例字典
-    if not is_class:
-        d = getattr(obj, '__dict__', None)
         if d is not None and attr in d:
             return d[attr]
     if default is not _sentinel:

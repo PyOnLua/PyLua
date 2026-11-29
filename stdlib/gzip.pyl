@@ -62,8 +62,10 @@ class _GzReader(_GzReadBase):   # gzip.open('rb')：整缓冲解压，包 BytesI
     def __init__(self, path):
         _GzReadBase.__init__(self)
         f = _bopen(path, 'rb')
-        b = f.read()
-        f.close()
+        try:
+            b = f.read()
+        finally:
+            f.close()  # 读/解码异常也不泄漏句柄
         self.name = path
         self._buf = io.BytesIO(decompress(b))
 
@@ -85,16 +87,20 @@ class _GzWriter(_GzWrapBase):   # gzip.open('wb')：缓冲全量、close 一次�
             return
         self.closed = True
         f = _bopen(self._path, 'wb')
-        f.write(compress(bytes(self._b), self._lvl))
-        f.close()
+        try:
+            f.write(compress(bytes(self._b), self._lvl))
+        finally:
+            f.close()  # 压缩/写入异常也不泄漏句柄
 
 class _GzTextReader(_GzReadBase):  # C15：gzip.open('rt')——整缓冲解压 + 解码包 StringIO
     def __init__(self, path, encoding='utf-8'):
         _GzReadBase.__init__(self)
         r = _GzReader(path)
         self.name = path
-        self._buf = io.StringIO(r.read().decode(encoding))
-        r.close()
+        try:
+            self._buf = io.StringIO(r.read().decode(encoding))
+        finally:
+            r.close()  # 解码异常也不泄漏内层 reader
 
 class _GzTextWriter(_GzWrapBase):  # C15：gzip.open('wt')——编码后走 _GzWriter
     def __init__(self, path, encoding='utf-8', compresslevel=9):
