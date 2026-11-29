@@ -66,6 +66,15 @@ static Str* bytes_escape(VM& vm, const uint8_t* p, uint32_t n) {
   return sb.finish(vm, false);
 }
 
+// dunder 返回值收口：__repr__/__str__ 必须返回 str（CPython 同；u32str 为内部文本形态，转 str）。
+// 旧版直接 pyl_strvalue(r) 会：非 str 实例 → 再次进 __repr__ → C 栈无限递归 SIGSEGV。
+static Str* dunder_text(VM& vm, Value r, const char* which) {
+  if (v_is_ptr(r) && v_ptr(r)->tt == T_STR) return (Str*)v_ptr(r);
+  if (v_is_ptr(r) && v_ptr(r)->tt == T_U32STR)
+    return pyl_u32str_to_str(vm, (U32Str*)v_ptr(r));
+  pyl_error(vm, EXC_TYPE, "%s returned non-string (type %s)", which, pyl_type_name(vm, r));
+}
+
 static Str* repr_impl(VM& vm, Value v, int depth) {
   if (depth > 20) return pyl_str_new(vm, "...", 3, false);
   if (v == VAL_NONE) return pyl_str_new(vm, "None", 4, true);
@@ -377,8 +386,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       if (f != VAL_UNDEF) {
         // 传不钉：v 只作为实参传出，调用后不再解引用——无需 pin。
         Value r = pyl_call(vm, f, &v, 1);
-        PinGuard rp(vm, r);  // r 仅存 C 局部——跨递归 pyl_strvalue 的 __str__ 重入保活
-        return pyl_strvalue(vm, r);  // （__repr__ 返回实例形态）
+        return dunder_text(vm, r, "__repr__");  // 收口前后无 GC 安全点（类型检查/可选转码）
       }
       return pyl_str_fmt(vm, "<%s object at %p>", pyl_type_name(vm, v), (void*)o);
     }
@@ -397,14 +405,16 @@ Str* pyl_strvalue(VM& vm, Value v) {
     return dec_to_str(vm, (Decimal*)v_ptr(v));
   if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) {
     Instance* in = (Instance*)v_ptr(v);
+    const char* which = "__str__";
     Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__str__"));
-    if (f == VAL_UNDEF) f = type_find_attr(vm, in->type, pyl_str_c(vm, "__repr__"));
+    if (f == VAL_UNDEF) {
+      which = "__repr__";
+      f = type_find_attr(vm, in->type, pyl_str_c(vm, "__repr__"));
+    }
     if (f != VAL_UNDEF) {
-      // 传不钉：v 只作为实参传出，调用后不再解引用——无需 pin（str 快路径与本分支前均零开销）。返回值 r 跨递归重入继续使用——需要根
+      // 传不钉：v 只作为实参传出，调用后不再解引用——无需 pin（str 快路径与本分支前均零开销）
       Value r = pyl_call(vm, f, &v, 1);
-      PinGuard rp(vm, r);  // r 仅存 C 局部——跨递归 pyl_strvalue 的 __str__ 重入保活
-      if (v_is_ptr(r) && v_ptr(r)->tt == T_STR) return (Str*)v_ptr(r);
-      return pyl_strvalue(vm, r);
+      return dunder_text(vm, r, which);  // 收口前后无 GC 安全点（类型检查/可选转码）
     }
   }
   return repr_impl(vm, v, 0);
