@@ -3101,6 +3101,12 @@ enter_loop:;
         ci->base = co->stack + fi + 1;
         ci->saved_pc = p->code;
         ci->frame_top = fi + 1 + p->maxstack;
+        // 尾调用切入更小 maxstack：收缩旧帧高槽（保留实参区，vararg 实参可超 maxstack）
+        {
+          uint32_t keep_end = fi + 1 + nargs;
+          uint32_t shrink_to = keep_end > ci->frame_top ? keep_end : ci->frame_top;
+          if (shrink_to < co->stack_top) stack_shrink_top(co, shrink_to);
+        }
         stack_raise_top(co, ci->frame_top, fi + 1 + nargs);  // P0 抬升契约清窗
         bind_args(vm, fi, fn, nargs, kw);
         proto = p;
