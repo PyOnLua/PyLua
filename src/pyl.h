@@ -428,7 +428,8 @@ struct GC {
   size_t old_bytes;
   const GCObject** guard_snap;   // 护栏周期快照
   uint32_t guard_snap_n, guard_snap_cap;  // 非平凡析构成员；回收入口重建，二分查
-  uint32_t minor_count;
+  uint32_t minor_count;          // 累计 GC 次数（诊断/trace 用）
+  uint32_t minor_since_major;    // 上次 major 之后的 minor 次数（自动 major 触发阈值）
   // 增量 major
   uint8_t phase;                 // GCPhase：PAUSE=空闲
   GCObject* sweep_cur;           // SWEEP 游标（null=完）

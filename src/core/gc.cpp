@@ -758,6 +758,7 @@ static void major_finish(VM& vm) {
   g.young_seen = 0;
   g.step_debt = 0;
   g.minor_count++;
+  g.minor_since_major = 0;  // 阈值只数"上次 major 之后的 minor"：旧版用累计数 → ≥16 后每轮 minor 立即触发 major
   g.live_bytes_last_major = g.total_bytes;
 }
 
@@ -867,6 +868,7 @@ void gc_minor(VM& vm) {
   g.young_bytes = 0;
   g.young_seen = 0;
   g.minor_count++;
+  g.minor_since_major++;
   gc_drain_weak_callbacks(vm);
   gc_drain_finalizers(vm);
 }
@@ -910,7 +912,7 @@ void gc_check(VM& vm) {
     gc_minor(vm);
     // major 触发：存活量翻倍或 minor 累计达阈值 → 启动增量周期（非整程 STW）
     if (g.total_bytes > g.live_bytes_last_major * 2 ||
-        (g.minor_count >= 16 && g.total_bytes > 1024 * 1024)) {
+        (g.minor_since_major >= 16 && g.total_bytes > 1024 * 1024)) {
       major_start(vm);
     }
   }
