@@ -2541,6 +2541,7 @@ static Value call_annotate(VM& vm, Value ann) {
 
 // 函数的 __annotations__：槽位表里有（算过或被赋值）就返回它
 static Value func_annotations(VM& vm, GCObject* o, Function* f, bool create) {
+  PinGuard po(vm, v_ptrv(o));  // call_annotate 可重入（用户 __annotate__）→ f->slots 重取前须保活宿主
   Value d = func_slot_value(vm, f, "__annotations__", VAL_UNDEF);
   if (d != VAL_UNDEF || !create) return d;
   d = call_annotate(vm, func_slot_value(vm, f, "__annotate__", VAL_NONE));
@@ -2554,6 +2555,7 @@ static Value func_annotations(VM& vm, GCObject* o, Function* f, bool create) {
 
 // 类的 __annotations__：类字典里有（算过或被赋值）就返回它
 static Value type_annotations(VM& vm, Type* t) {
+  PinGuard pt(vm, v_ptrv(t));  // call_annotate 可重入 → t->dict 重取前须保活类对象
   Str* kann = pyl_str_c(vm, "__annotations__");
   Value d = VAL_UNDEF;
   if (t->dict) dict_get_str(vm, t->dict, kann, &d);
@@ -2571,6 +2573,7 @@ static Value type_annotations(VM& vm, Type* t) {
 
 // 模块的 __annotations__：模块全局表里有（算过或被赋值）就返回它
 static Value module_annotations(VM& vm, Module* m) {
+  PinGuard pm(vm, v_ptrv(m));  // call_annotate 可重入 → m->globals 重取前须保活模块
   Str* kann = pyl_str_c(vm, "__annotations__");
   if (!m->globals) return v_ptrv(pyl_new_dict(vm));
   Value d = VAL_UNDEF;
@@ -2893,6 +2896,7 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
         return VAL_NONE;
       }
       if (dunder_name(name, 7) && str_eq(name, pyl_str_c(vm, "__code__"))) {
+        PinGuard pf(vm, v_ptrv(f));  // 构造 code 对象的 pyl_call 可重入 → f->slots 重取前须保活
         // 最小代码对象：__prelude__ 动态建的 code 类（内建名 __code_type__）承载。
         Value cv;
         if (!dict_get_str(vm, vm.builtins, pyl_str_c(vm, "__code_type__"), &cv))
