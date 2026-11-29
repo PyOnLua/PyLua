@@ -1092,11 +1092,41 @@ static Bytes* enc_ascii_latin(VM& vm, Str* s, bool latin, Str* encName, ErrMode 
   return r;
 }
 
+// 首个 ≥0x80 字节的下标（无则 n）——SWAR 按 size_t 块扫（CPython find_first_nonascii 同型，
+// unicodeobject.c:5040）。非对齐读经 memcpy 落单条 load
+static uint32_t find_first_nonascii(const uint8_t* p, uint32_t n) {
+  const size_t mask = (size_t)0x8080808080808080ull;
+  uint32_t i = 0;
+  while (i + sizeof(size_t) <= n) {
+    size_t u;
+    memcpy(&u, p + i, sizeof(size_t));
+    if (u & mask) {
+      for (uint32_t k = 0; k < (uint32_t)sizeof(size_t); k++)
+        if (p[i + k] & 0x80) return i + k;
+    }
+    i += (uint32_t)sizeof(size_t);
+  }
+  while (i < n && !(p[i] & 0x80)) i++;
+  return i;
+}
+
 static Str* dec_utf8_strict(VM& vm, const uint8_t* p, uint32_t n, Str* encName, ErrMode em) {
+  // 批次5E-#5（CPython ascii_decode 同型，unicodeobject.c:5154/5339）：str 内部即 UTF-8，
+  // 全 ASCII 直接一次拷贝——免逐字节 utf8_next + utf8_put + 再整体拷一次；含非 ASCII 时
+  // 前缀与每段连续 ASCII 也批量拷，只有真正的多字节序列走逐码点校验
+  uint32_t a = find_first_nonascii(p, n);
+  if (a == n) return pyl_str_raw(vm, (const char*)p, n);  // 纯 ASCII 快路径
   StrBuf sb;
   sb.init();
-  uint32_t i = 0;
+  if (a) sb.put(vm, (const char*)p, a);
+  uint32_t i = a;
   while (i < n) {
+    if (!(p[i] & 0x80)) {  // ASCII 连续段批量拷贝
+      uint32_t j = find_first_nonascii(p + i, n - i);
+      sb.put(vm, (const char*)(p + i), j);
+      i += j;
+      continue;
+    }
     uint32_t cp, adv;
     if (utf8_next(p + i, n - i, &cp, &adv)) {
       utf8_put(sb, vm, cp);
