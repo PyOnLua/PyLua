@@ -117,6 +117,13 @@ enum Op : uint8_t {
   // 跳过紧随的 JMP 进循环体，否则 pc+=1 落入 JMP 出口）。iABC{A=left B=right
   // C=慢路径 dst 临时寄存器}；快路径 int48×int48 直比免布尔物化与 JMPF 分派
   OP_FCMPLT, OP_FCMPLE, OP_FCMPGT, OP_FCMPGE, OP_FCMPEQ, OP_FCMPNE,
+    // 批次5C-C2（2026-11-29，尾加）：立即数算术——sBx 直装立即数（±65535），免 LOADI
+  // + 算术两条。k=1 原位语义（与 ADD 的 k 位一致）；慢路径按 k 分派 pyl_arith_inplace /
+  // pyl_arith（物化 v_int48(sBx) 作右操作数——越 int48 的常量码侧回落普通 ADD）
+  OP_ADDI, OP_SUBI, OP_MULI,
+  // 原位变体（k 位在 iAsBx 编码中与 Bx 位重叠不可用——**+= 形态语义（__iXxx__ 优先）
+  // 需独立操作码**；数值操作数两路恒同（inplace 对非指针恒回落 pyl_arith）
+  OP_IADDI, OP_ISUBI, OP_IMULI,
   OP_COUNT
 };
 

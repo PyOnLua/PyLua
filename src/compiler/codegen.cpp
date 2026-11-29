@@ -32,6 +32,9 @@ int pyl_inst_reg_hi(Instruction inst) {
     case OP_GETGLOBAL: case OP_SETGLOBAL: case OP_GETUPVAL: case OP_SETUPVAL:
     case OP_CLOSURE: case OP_RETURN: case OP_CLOSE: case OP_JMPF: case OP_JMPT:
     case OP_RERAISE: case OP_YIELD: case OP_RESUMEVAL: case OP_NEWSET:
+    case OP_ADDI: case OP_SUBI: case OP_MULI:  // 批次5C-C2：iAsBx 立即数——仅 A 是寄存器
+    case OP_IADDI: case OP_ISUBI: case OP_IMULI:
+    case OP_TOSTR: case OP_TOREPR:  // 批次5C-C5：iABC 双操作数
       return a + 1;
     case OP_MOVE: case OP_GETFIELD: case OP_SETFIELD: case OP_TRYGETFIELD:
     case OP_NEG: case OP_BNOT: case OP_NOT: case OP_LEN: case OP_ISNONE:
@@ -577,6 +580,18 @@ struct Codegen {
         {  // 批次5C-C0：纯字面量子集先试折（护栏见 fold_const 头注）
           Value fv;
           if (fold_const(e, &fv)) return emit_const_value(fs, fv);
+        }
+        {  // 批次5C-C2：右操作数为 int 字面量 → 立即数算术（免 LOADI+寄存器）
+          if ((e->op == P_PLUS || e->op == P_MINUS || e->op == P_STAR) &&
+              e->b && e->b->kind == NK_Num && e->b->op == 0 &&
+              e->b->ival >= -65535 && e->b->ival <= 65535) {
+            int a = exp(fs, e->a);
+            if (err.msg.size()) return 0;
+            Op io = e->op == P_PLUS ? OP_ADDI : e->op == P_MINUS ? OP_SUBI : OP_MULI;
+            fs->emit(mk_iAsBx(io, a, (int32_t)e->b->ival));
+            fs->nregs = a + 1;
+            return a;
+          }
         }
         int a = exp(fs, e->a);
         if (err.msg.size()) return 0;
@@ -3052,9 +3067,19 @@ struct Codegen {
         case Res::UPVAL: fs->emit(mk_iABC(OP_GETUPVAL, cur, r.idx + 1, 0)); break;
         case Res::GLOBAL: fs->emit(mk_iABx(OP_GETGLOBAL, cur, fs->kstr(t->str))); break;
       }
-      int rhs = exp(fs, n->b);
-      if (err.msg.size()) return;
-      fs->emit(mk_iABCk(pop_to_op(n->op), cur, cur, rhs));  // k=1：原位（v0.12 #2）
+      // 批次5C-C2：RHS 为 int 字面量（±65535）且 op ∈ {+,-,*} → 原位立即数变体
+      //（IADDI/ISUBI/IMULI——k 位在 iAsBx 中与 Bx 重叠不可用，独立操作码承载
+      // "__iXxx__ 优先"语义）；其余形态走原 LOADK+算术 k=1 两发
+      if ((n->op == P_PLUS || n->op == P_MINUS || n->op == P_STAR) &&
+          n->b && n->b->kind == NK_Num && n->b->op == 0 &&
+          n->b->ival >= -65535 && n->b->ival <= 65535) {
+        Op io = n->op == P_PLUS ? OP_IADDI : n->op == P_MINUS ? OP_ISUBI : OP_IMULI;
+        fs->emit(mk_iAsBx(io, cur, (int32_t)n->b->ival));
+      } else {
+        int rhs = exp(fs, n->b);
+        if (err.msg.size()) return;
+        fs->emit(mk_iABCk(pop_to_op(n->op), cur, cur, rhs));  // k=1：原位（v0.12 #2）
+      }
       store_name(fs, t, cur);
       fs->nregs = cur + 1;
       return;
@@ -3064,9 +3089,19 @@ struct Codegen {
       if (err.msg.size()) return;
       int cur = fs->reg();
       fs->kname_op(OP_GETFIELD, cur, obj, t->str);
-      int rhs = exp(fs, n->b);
-      if (err.msg.size()) return;
-      fs->emit(mk_iABCk(pop_to_op(n->op), cur, cur, rhs));  // k=1：原位（v0.12 #2）
+      // 批次5C-C2：RHS 为 int 字面量（±65535）且 op ∈ {+,-,*} → 原位立即数变体
+      //（IADDI/ISUBI/IMULI——k 位在 iAsBx 中与 Bx 重叠不可用，独立操作码承载
+      // "__iXxx__ 优先"语义）；其余形态走原 LOADK+算术 k=1 两发
+      if ((n->op == P_PLUS || n->op == P_MINUS || n->op == P_STAR) &&
+          n->b && n->b->kind == NK_Num && n->b->op == 0 &&
+          n->b->ival >= -65535 && n->b->ival <= 65535) {
+        Op io = n->op == P_PLUS ? OP_IADDI : n->op == P_MINUS ? OP_ISUBI : OP_IMULI;
+        fs->emit(mk_iAsBx(io, cur, (int32_t)n->b->ival));
+      } else {
+        int rhs = exp(fs, n->b);
+        if (err.msg.size()) return;
+        fs->emit(mk_iABCk(pop_to_op(n->op), cur, cur, rhs));  // k=1：原位（v0.12 #2）
+      }
       fs->kname_op(OP_SETFIELD, cur, obj, t->str);
       fs->nregs = obj + 1;
       return;
@@ -3078,9 +3113,19 @@ struct Codegen {
       if (err.msg.size()) return;
       int cur = fs->reg();
       fs->emit(mk_iABC(OP_GETTABLE, cur, obj, key));
-      int rhs = exp(fs, n->b);
-      if (err.msg.size()) return;
-      fs->emit(mk_iABCk(pop_to_op(n->op), cur, cur, rhs));  // k=1：原位（v0.12 #2）
+      // 批次5C-C2：RHS 为 int 字面量（±65535）且 op ∈ {+,-,*} → 原位立即数变体
+      //（IADDI/ISUBI/IMULI——k 位在 iAsBx 中与 Bx 重叠不可用，独立操作码承载
+      // "__iXxx__ 优先"语义）；其余形态走原 LOADK+算术 k=1 两发
+      if ((n->op == P_PLUS || n->op == P_MINUS || n->op == P_STAR) &&
+          n->b && n->b->kind == NK_Num && n->b->op == 0 &&
+          n->b->ival >= -65535 && n->b->ival <= 65535) {
+        Op io = n->op == P_PLUS ? OP_IADDI : n->op == P_MINUS ? OP_ISUBI : OP_IMULI;
+        fs->emit(mk_iAsBx(io, cur, (int32_t)n->b->ival));
+      } else {
+        int rhs = exp(fs, n->b);
+        if (err.msg.size()) return;
+        fs->emit(mk_iABCk(pop_to_op(n->op), cur, cur, rhs));  // k=1：原位（v0.12 #2）
+      }
       fs->emit(mk_iABC(OP_SETTABLE, obj, key, cur));
       fs->nregs = obj + 1;
       return;
