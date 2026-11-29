@@ -7,6 +7,17 @@ import sys
 
 # 异常类在 _prelude（Warning/UserWarning/DeprecationWarning/... 11 类）
 _filters = [('default', None)]  # (action, category)
+_record_log = None            # catch_warnings(record=True) 的活动记录表（旧版完全忽略 record）
+
+
+class WarningMessage:
+    def __init__(self, message, category, filename='<unknown>', lineno=0, line=None, file=None):
+        self.message = message
+        self.category = category
+        self.filename = filename
+        self.lineno = lineno
+        self.line = line
+        self.file = file
 
 
 def _match(action, category):
@@ -34,6 +45,9 @@ def warn(message, category=UserWarning, stacklevel=1):
             mod = None
         if mod != '__main__':
             return
+    if _record_log is not None:  # 记录模式：收集而不打印（catch_warnings(record=True)）
+        _record_log.append(WarningMessage(message, category))
+        return
     print('%s: %s' % (category.__name__, message), file=sys.stderr)
 
 
@@ -73,21 +87,29 @@ def showwarning(message, category, filename, lineno, file=None, line=None):
 
 
 class catch_warnings:
-    """上下文管理器：进入时保存过滤器、可选追加 action/category；退出恢复。"""
+    """上下文管理器：进入时保存过滤器、可选追加 action/category；record=True 时返回记录表。"""
     def __init__(self, *, record=False, module=None, action=None, category=Warning):
         self._module = module
         self._action = action
         self._category = category
         self._saved = None
+        self._record = record
+        self._saved_log = None
 
     def __enter__(self):
+        global _record_log
         self._saved = list(_filters)
+        self._saved_log = _record_log
+        if self._record:
+            _record_log = []
         if self._action is not None:
             _filters.insert(0, (self._action, self._category))
-        return self
+        return _record_log if self._record else self
 
     def __exit__(self, *exc):
+        global _record_log
         _filters[:] = self._saved
+        _record_log = self._saved_log
         return False
 
 

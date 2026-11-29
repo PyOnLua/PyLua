@@ -1738,9 +1738,8 @@ struct Codegen {
         if (err.msg.size()) return false;
         nargs++;
       }
-      if (tp->star || tp->b) {  // 默认值：TypeVarTuple 恒占一位（没有则 None）；其余有才传
-        if (tp->b) gen_dflt_thunk(&w, tp->b, none);
-        else w.emit(mk_iABC(OP_LOADNIL, w.reg(), 0, 0));
+      if (tp->b) {  // 默认值：仅显式给出时传（TypeVarTuple 无默认也不能塞 None 占位——哨兵语义）
+        gen_dflt_thunk(&w, tp->b, none);
         if (err.msg.size()) return false;
         nargs++;
       }
