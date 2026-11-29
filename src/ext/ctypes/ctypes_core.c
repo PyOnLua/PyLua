@@ -654,12 +654,16 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   void* av[65];
   int64_t ks[64];
   pyl_value argvs[64];
+  int apins[64];                       // argvs 临时根句柄：自定义序列 __getitem__ 可触发 GC
+  int napins = 0;
   unsigned char scratch[64][16];        // 每参编组暂存（16B 足容纳最大标量）
   unsigned char* cp_copies[64];         // char_p 实参的 C 拷贝（调用后释放）
   int ncp = 0;
-#define CT_CALL_FAIL(...) do { for (int j = 0; j < ncp; j++) free(cp_copies[j]); \
+#define CT_CALL_UNPIN() do { for (int j = napins - 1; j >= 0; j--) api->unpin(vm, apins[j]); \
+                             napins = 0; } while (0)
+#define CT_CALL_FAIL(...) do { CT_CALL_UNPIN(); for (int j = 0; j < ncp; j++) free(cp_copies[j]); \
                                api->raise(vm, __VA_ARGS__); } while (0)
-#define CT_CALL_ARG_FAIL(...) do { for (int j = 0; j < ncp; j++) free(cp_copies[j]); \
+#define CT_CALL_ARG_FAIL(...) do { CT_CALL_UNPIN(); for (int j = 0; j < ncp; j++) free(cp_copies[j]); \
                                    ct_raise_arg(api, vm, __VA_ARGS__); } while (0)
 
   // 先一次性快照 argtypes / args 并解析 ffi_type
@@ -677,6 +681,7 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     av[i] = NULL;
     argvs[i] = api->getitem(vm, args_list, api->new_int(vm, (int64_t)i), &err);
     if (err) CT_CALL_FAIL("call_function: args read failed");
+    apins[napins++] = api->pin(vm, argvs[i]);  // 后续 __getitem__ 分配可触发 GC：已取得的实参须挂根
   }
 
   // 两趟编组：第一趟只做标量实参（转换助手 ct_arg_float / ct_store_int 自己会抛错——此时还没有任何拷贝可漏）
@@ -762,6 +767,7 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     }
   }
 
+  CT_CALL_UNPIN();  // 编组完成：argvs 已不再被读取（ffi_call 只用 av[] 的原始指针）
   ffi_type* rt = (rspec == K_VOID) ? &ffi_type_void : ct_spec_ffi(rspec);
   if (!rt) CT_CALL_FAIL("call_function: bad restype");
 
@@ -1014,8 +1020,8 @@ static void ct_clo_run(CtClo* c, void* ret, void** args) {
   pyl_value cargs[2] = {c->callable, raw};
   int err = 0;
   pyl_value out = api->pcall(vm, c->wrapper, cargs, 2, &err);
-  api->unpin(vm, hp);
   if (err) {
+    api->unpin(vm, hp);
     // 诊断可开（PYLUA_CTYPES_VERBOSE=1）；缺省静默——suite 比较 2>&1 合流不被污染
     if (getenv("PYLUA_CTYPES_VERBOSE"))
       fprintf(stderr, "ctypes: exception in callback — returning zero\n");
@@ -1023,9 +1029,11 @@ static void ct_clo_run(CtClo* c, void* ret, void** args) {
     return;
   }
   // 返回值按 rspec 写回
-  if (c->rspec == K_VOID) return;
+  if (c->rspec == K_VOID) { api->unpin(vm, hp); return; }
   if (c->rspec >= CT_TYPE_ADDR_MIN) {
     CtType* t = (CtType*)(uintptr_t)c->rspec;
+    int ho = api->pin(vm, out);  // 返回列表跨 getitem 分配窗（GC 可收走）
+    api->unpin(vm, hp);
     if (api->type(vm, out) == PYL_T_LIST) {  // [box, addr]
       int e2 = 0;
       pyl_value av2 = api->getitem(vm, out, api->new_int(vm, 1), &e2);
@@ -1039,8 +1047,10 @@ static void ct_clo_run(CtClo* c, void* ret, void** args) {
         }
       }
     }
+    api->unpin(vm, ho);
     return;
   }
+  api->unpin(vm, hp);
   if (c->rspec == K_F32) {
     int ok2 = 0;
     double d = api->as_float(vm, out, &ok2);
