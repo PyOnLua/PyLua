@@ -93,12 +93,8 @@ class ExitStack:
     def __enter__(self):
         return self
     def push(self, x):
-        if hasattr(x, '__exit__'):
-            self._cbs.append(x)
-            self._args.append(None)
-        else:
-            self._cbs.append(x)
-            self._args.append(())  # 回调占位（callback() 实参另存）
+        self._cbs.append(x)
+        self._args.append(((), {}))  # 统一 (args, kwargs)：push 的回调无实参（旧版 () 导致 arg[0] IndexError）
         return x
     def callback(self, cb, *a, **kw):
         self._cbs.append(cb)
@@ -110,17 +106,19 @@ class ExitStack:
     def __exit__(self, et, ev, tb):
         suppressed = False
         pending = ev
+        err = None
         while len(self._cbs):
             x = self._cbs.pop()
             arg = self._args.pop()
             try:
-                if isinstance(x, ExitStack) or hasattr(x, '__exit__') and arg is None:
+                if hasattr(x, '__exit__'):
                     r = x.__exit__(et if not suppressed else None,
                                   None if suppressed else pending, None)
                 else:
                     x(*(arg[0]), **(arg[1]))
                     r = False
             except BaseException as e:
+                err = e  # 回调异常不吞：全部回调跑完后重抛（CPython 同型）
                 suppressed = False
                 pending = e
                 et = type(e)
@@ -129,6 +127,8 @@ class ExitStack:
                 suppressed = True
         self._cbs = []
         self._args = []
+        if err is not None:
+            raise err
         return suppressed
     def close(self):
         self.__exit__(None, None, None)
