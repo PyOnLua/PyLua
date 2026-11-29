@@ -4341,20 +4341,14 @@ bool pyl_contains(VM& vm, Value item, Value container) {
           }
           return false;
         }
-        // items：item 需为 (k, v) 二元组
+        // items：item 需为 (k, v) 二元组；按键 O(1) 查找后比值（旧版线性扫全表 → O(N)）
         if (!(v_is_ptr(item) && v_ptr(item)->tt == T_TUPLE && ((Tuple*)v_ptr(item))->len == 2))
           return false;
         Tuple* t = (Tuple*)v_ptr(item);
         Value out;
-        for (uint32_t i = 0; i < v->d->esize; i++) {  // nokeep: 逐元素比较，只取布尔结果
-          if (v->d->entries[i].k == VAL_UNDEF) continue;
-          Value ek = v->d->entries[i].k;
-          PinGuard pk(vm, ek);
-          if (pyl_eq(vm, ek, t->items[0]) && dict_get(vm, v->d, ek, &out) &&
-              pyl_eq(vm, out, t->items[1]))
-            return true;
-        }
-        return false;
+        if (!dict_get(vm, v->d, t->items[0], &out)) return false;
+        PinGuard po(vm, out);  // pyl_eq 可跑用户 __eq__/GC：取出的值须保活
+        return pyl_eq(vm, out, t->items[1]);
       }
       case T_LIST: {
         List* l = (List*)o;
