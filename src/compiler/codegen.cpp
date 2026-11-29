@@ -26,7 +26,7 @@ int pyl_inst_reg_hi(Instruction inst) {
   int a = i_a(inst), b = i_b(inst), c = i_c(inst);
   auto mx = [](int x, int y) { return x > y ? x : y; };
   switch ((Op)i_op(inst)) {
-    case OP_JMP:
+    case OP_JMP: case OP_EXTEND:  // OP_EXTEND 的 C 为常量池高位字节，不触及寄存器
       return 0;
     case OP_LOADK: case OP_LOADI: case OP_LOADNIL: case OP_LOADTRUE: case OP_LOADFALSE:
     case OP_GETGLOBAL: case OP_SETGLOBAL: case OP_GETUPVAL: case OP_SETUPVAL:
@@ -34,7 +34,6 @@ int pyl_inst_reg_hi(Instruction inst) {
     case OP_RERAISE: case OP_YIELD: case OP_RESUMEVAL: case OP_NEWSET:
     case OP_ADDI: case OP_SUBI: case OP_MULI:  // 批次5C-C2：iAsBx 立即数——仅 A 是寄存器
     case OP_IADDI: case OP_ISUBI: case OP_IMULI:
-    case OP_TOSTR: case OP_TOREPR:  // 批次5C-C5：iABC 双操作数
       return a + 1;
     case OP_FORPREP:  // 批次5C-C3：数值模式 A..A+2 三状态槽（通用模式仅 A）——足迹 a+3
       return a + 3;
@@ -44,6 +43,7 @@ int pyl_inst_reg_hi(Instruction inst) {
     case OP_NEG: case OP_BNOT: case OP_NOT: case OP_LEN: case OP_ISNONE:
     case OP_GETITER: case OP_FORITER: case OP_SETDEF: case OP_SETKWDEF:
     case OP_LIST_APPEND: case OP_SET_INSERT:
+    case OP_TOSTR: case OP_TOREPR:  // 批次5C-C5：iABC 双操作数（A=dst B=src）
       return mx(a, b) + 1;
     case OP_SELF:
       return mx(a + 1, b) + 1;
@@ -58,7 +58,7 @@ int pyl_inst_reg_hi(Instruction inst) {
     case OP_CALL_LIST:
       return mx(mx(a, b) + 1, c);
     case OP_CONCAT:
-      return mx(a, c) + 1;  // 源区间 [B, C]
+      return mx(a, mx(b, c)) + 1;  // 源区间 [B, C]
     default:  // GETTABLE / SETTABLE / TRYGETTABLE / 算术 / 比较 / IN / DICT_INSERT / ISID
       return mx(mx(a, b), c) + 1;
   }
@@ -602,7 +602,9 @@ struct Codegen {
         if (err.msg.size()) return 0;
         int b = exp(fs, e->b);
         if (err.msg.size()) return 0;
-        fs->emit(mk_iABC(pop_to_op(e->op), a, a, b));
+        Op bop = pop_to_op(e->op);
+        if (bop == OP_COUNT) { *fs->err = {e->line, "internal: unsupported binary operator"}; return 0; }
+        fs->emit(mk_iABC(bop, a, a, b));
         fs->nregs = b + 1;
         return a;
       }
@@ -797,13 +799,13 @@ struct Codegen {
         int dst = fs->reg();
         bool has_star = false;
         for (Node* el : e->kids)
-          if (el->star) { has_star = true; break; }
+          if (el->unpack) { has_star = true; break; }
         if (has_star) {  // {*x, ...}：经 list 增量装填后 set() 转换（2026-11-22）
           if (e->kids.size() > 250) { *fs->err = {e->line, "set literal too long"}; return 0; }
           int save = fs->nregs;
           fs->emit(mk_iABC(OP_NEWLIST, dst, 0, 0));
           for (Node* k : e->kids) {
-            if (k->star) {
+            if (k->unpack) {
               int f = fs->reg();
               fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__extend"))));
               fs->emit(mk_iABC(OP_MOVE, f + 1, dst, 0));
@@ -962,10 +964,11 @@ struct Codegen {
         return true;
       }
       case NK_BinOp: {
-        if (n->op == P_AT || n->op == P_QQ) return false;
+        if (n->op == P_AT || n->op == P_QQ || n->op == P_PIPE) return false;
         Value a, b;
         if (!fold_const(n->a, &a, depth + 1) || !fold_const(n->b, &b, depth + 1)) return false;
         Op op = pop_to_op(n->op);
+        if (op == OP_COUNT) return false;
         bool ai = v_is_int(a), bi = v_is_int(b);
         bool ad = v_is_double(a), bd = v_is_double(b);
         bool as = v_is_ptr(a) && v_ptr(a)->tt == T_STR;
@@ -1098,7 +1101,7 @@ struct Codegen {
       case P_BXOR: return OP_BXOR;
       case P_SHL: return OP_SHL;
       case P_SHR: return OP_SHR;
-      default: return OP_ADD;
+      default: return OP_COUNT;
     }
   }
 
@@ -1159,7 +1162,7 @@ struct Codegen {
     if (dst + 1 + (int)e->kids.size() > 250) { *fs->err = {e->line, "literal too long"}; return 0; }
     bool has_star = false;
     for (Node* k : e->kids)
-      if (k->star) { has_star = true; break; }
+      if (k->unpack) { has_star = true; break; }
     if (!has_star) {
       int save = fs->nregs;
       for (size_t i = 0; i < e->kids.size(); i++) {
@@ -1177,7 +1180,7 @@ struct Codegen {
     int save = fs->nregs;
     fs->emit(mk_iABC(OP_NEWLIST, dst, 0, 0));
     for (Node* k : e->kids) {
-      if (k->star) {
+      if (k->unpack) {
         int f = fs->reg();
         fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__extend"))));
         fs->emit(mk_iABC(OP_MOVE, f + 1, dst, 0));
@@ -1706,7 +1709,7 @@ struct Codegen {
         return n->op != KW_NOT && n->a && n->a->kind == NK_Num;
       case NK_TupleE:
         for (const Node* k : n->kids)
-          if (!k || k->star || !is_const_default(k)) return false;
+          if (!k || k->unpack || !is_const_default(k)) return false;
         return true;
       default:
         return false;
@@ -2157,8 +2160,8 @@ struct Codegen {
     child.emit(mk_iABC(OP_NEWDICT, dd, 0, 0));
     for (size_t i = 0; i < child.locals.size(); i++) {
       child.emit(mk_iABx(OP_LOADK, dd + 1, child.kstr(child.locals[i].name)));
-      child.emit(mk_iABC(OP_MOVE, dd + 2, child.locals[i].reg, 0));
-      child.emit(mk_iABC(OP_DICT_INSERT, dd, dd + 1, dd + 2));
+      child.emit(mk_iABCk(OP_MOVE, dd + 2, child.locals[i].reg, 0));   // k=1：允许原样搬运 VAL_UNDEF
+      child.emit(mk_iABCk(OP_DICT_INSERT, dd, dd + 1, dd + 2));        // k=1：值为 VAL_UNDEF 时跳过插入
     }
     child.emit(mk_iABC(OP_RETURN, dd, 0, 0));
     std::vector<Str*> no_params;
@@ -2263,90 +2266,147 @@ struct Codegen {
   }
 
   // ============ 推导式 ============
-  // 批次5C-C4：内联兜底判定——本层作用域（元素 + 各 for/if 子句）含 yield/await（NK_Yield，
-  // op=2 为 parser 的 await 脱糖同节点）、海象或 Lambda → 闭包旧路径。海象保持闭包 quirk
-  // （绑定不入外层函数局部——内联下 store_name 会落 SETGLOBAL 偏离基线行为，兜底最稳）。
-  // 🔴Lambda 必须兜底：内联的追加目标局部循环后摘除、寄存器让给临时槽，而体内 lambda 的
-  // 开上值仍指着该槽（闭包模型里子帧退出即关上值，内联后无子帧可关）——冒烟实锤 lambda
-  // 读到后续 print 的临时值。类体不走内联：内联直读父局部会绕过类体硬作用域边界（类体名
-  // 对推导式不可见——capture_upval 同一规则的直读旁路）。
-  // 🔴入口必须显式走元素+子句（根节点本身就是 NK_Comp，通用下钻会把它当嵌套作用域跳过）
-  static bool compr_node_fallback(Node* n) {  // 不进入 NK_Comp——嵌套推导式由其自身判定
+  // 批次5C-C4：内联兜底判定——本层作用域（元素 + 各 for/if 子句 + 可达嵌套推导式）含
+  // yield/await（NK_Yield）、海象、Lambda/Def/Class 或内嵌生成器表达式 → 闭包旧路径。
+  // 🔴只要子树存在可能捕获本层循环目标并逃逸出本循环的闭包（如生成器表达式、[[lambda: x ...]]），
+  // 外层必须同步回退闭包路径，否则内联局部槽在循环结束或复用后无帧可关，开上值读到陈旧/污染槽位。
+  static bool compr_node_fallback(Node* n, int depth = 0) {
     if (!n) return false;
+    if (depth > 64) return true;
     switch (n->kind) {
-      case NK_Yield: case NK_Walrus: case NK_Lambda:
+      case NK_Yield: case NK_Walrus: case NK_Lambda: case NK_Def: case NK_Class:
         return true;
-      case NK_Comp: case NK_Def: case NK_Class:
+      case NK_Comp:
+        if (n->star) return true;  // 内嵌生成器表达式创建逃逸协程闭包
+        break;                     // list/set/dict 嵌套推导式继续递归，防其内含 lambda/生成器
+      default: break;
+    }
+    if (compr_node_fallback(n->a, depth + 1) || compr_node_fallback(n->b, depth + 1) ||
+        compr_node_fallback(n->c, depth + 1) || compr_node_fallback(n->d, depth + 1))
+      return true;
+    for (Node* k : n->kids)
+      if (compr_node_fallback(k, depth + 1)) return true;
+    return false;
+  }
+  static bool compr_pure_name_target(Node* t, bool in_seq = false) {
+    if (!t) return false;
+    if (t->kind == NK_Name) return in_seq || !t->star;
+    if (t->kind == NK_TupleE || t->kind == NK_ListE) {
+      for (Node* k : t->kids)
+        if (!compr_pure_name_target(k, true)) return false;
+      return true;
+    }
+    return false;
+  }
+  static bool expr_uses_any_of(Node* n, const std::set<Str*>& names, int depth = 0) {
+    if (!n || names.empty()) return false;
+    if (depth > 64) return true;
+    switch (n->kind) {
+      case NK_Def: case NK_Class:
+        return false;
+      case NK_Name:
+        return names.count(n->str) != 0;
+      case NK_FStr:
+        for (const FStrPart& fp : n->fparts)
+          if (!fp.expr.empty()) return true;
         return false;
       default: break;
     }
-    if (compr_node_fallback(n->a) || compr_node_fallback(n->b) ||
-        compr_node_fallback(n->c) || compr_node_fallback(n->d))
+    if (expr_uses_any_of(n->a, names, depth + 1) || expr_uses_any_of(n->b, names, depth + 1) ||
+        expr_uses_any_of(n->c, names, depth + 1) || expr_uses_any_of(n->d, names, depth + 1))
       return true;
     for (Node* k : n->kids)
-      if (compr_node_fallback(k)) return true;
+      if (expr_uses_any_of(k, names, depth + 1)) return true;
     return false;
   }
   bool compr_scope_fallback(Node* e) {
+    if (e->kids.empty() || e->kids[0]->kind != NK_CompFor) return true;
     if (compr_node_fallback(e->a)) return true;
     for (Node* cl : e->kids)
       if (compr_node_fallback(cl)) return true;
+    // 前向引用检查（[y for x in [1,2] for y in y] 等）：若后续子句使用了尚未绑定的更晚
+    // 目标名，则内联无法区分外层同名遮蔽与自身未绑定状态，回退闭包路径以保持 NameError
+    std::set<Str*> all_targets;
+    std::vector<Str*> tmp_ord;
+    for (Node* cl : e->kids) {
+      if (cl->kind == NK_CompFor) {
+        if (!compr_pure_name_target(cl->a)) return true;
+        bind_name_into(cl->a, all_targets, tmp_ord);
+      }
+    }
+    std::set<Str*> bound_so_far;
+    for (size_t ci = 0; ci < e->kids.size(); ci++) {
+      Node* cl = e->kids[ci];
+      if (cl->kind == NK_CompFor) {
+        if (ci > 0) {
+          std::set<Str*> unbound;
+          for (Str* s : all_targets)
+            if (!bound_so_far.count(s)) unbound.insert(s);
+          if (!unbound.empty() && expr_uses_any_of(cl->b, unbound)) return true;
+        }
+        tmp_ord.clear();
+        bind_name_into(cl->a, bound_so_far, tmp_ord);
+      } else if (cl->kind == NK_CompIf) {
+        std::set<Str*> unbound;
+        for (Str* s : all_targets)
+          if (!bound_so_far.count(s)) unbound.insert(s);
+        if (!unbound.empty() && expr_uses_any_of(cl->a, unbound)) return true;
+      }
+    }
     return false;
   }
 
   // 批次5C-C4（PEP 709 型）：list/set/dict 推导式内联进父函数——免子 FnState+CLOSURE+CALL，
-  // 外层名字从上值捕获变直读父局部。@acc 与循环目标变父层寄存器：
-  // - 目标名已是父局部 → 遮蔽（旧值存临时，循环后恢复——PEP 709 save/restore 语义）
-  // - 目标名非父局部 → 追加父局部（循环后摘除；仅内联推导式会中途追加 locals——嵌套 LIFO 保序）
-  // 元素表达式与条件直接经 compr_loops 编进父流（C3 的 FORPREP/FORLOOP 骨架原样复用）
+  // 外层名字从上值捕获变直读父局部。先在外围作用域求值最外层可迭代对象，再分配新临时局部槽
+  // 压入 fs->locals 末尾实现词法遮蔽（不原位覆写外层同名局部变量，避免闭包与异常展开破坏）。
   int gen_compr_inline(FnState* fs, Node* e, bool is_dict) {
+    int acc = fs->reg();
+    if (is_dict) fs->emit(mk_iABC(OP_NEWDICT, acc, 0, 0));
+    else if (e->setlike) fs->emit(mk_iABC(OP_NEWSET, acc, 0, 0));
+    else fs->emit(mk_iABC(OP_NEWLIST, acc, 0, 0));
+    fs->cur_line = e->kids[0]->line;
+    fs->cur_col = e->kids[0]->col;
+    int src0 = exp(fs, e->kids[0]->b);
+    if (err.msg.size()) return 0;
+    fs->nregs = src0 + 3;  // 首层 FORPREP 状态块 src0..src0+2
+    int val0 = fs->reg();  // 首层循环变量值槽（目标局部槽分配于其上方）
     std::vector<Node*> targets;
     for (Node* cl : e->kids)
       if (cl->kind == NK_CompFor) collect_targets(cl->a, targets);
-    struct Shadow { uint8_t reg; uint8_t save_reg; };
-    std::vector<Shadow> shadows;
-    std::vector<Str*> appended;
+    std::set<Str*> seen_targets;
     std::vector<Str*> ungdecl;  // 临时摘除 global_decl 的目标名（循环后恢复全局性）
-    int acc = fs->reg();
+    size_t locals_base = fs->locals.size();
+    int first_target_reg = fs->nregs;
     std::set<Str*> b1;
     std::vector<Str*> o1;
     for (Node* t : targets) {
       o1.clear();
       b1.clear();
-      bind_name_into(t, b1, o1);  // 目标名直接收集（同闭包路径——collect_bound 不处理表达式节点）
+      bind_name_into(t, b1, o1);
       for (Str* s : o1) {
-        // 🔴global_decl 优先于 find_local（resolve 首查）——模块级赋值目标全在 global_decl
-        // （模块作用域=全局），不摘除则推导式目标落 SETGLOBAL（冒烟实锤：循环变量直接改写
-        // 同名全局）。CPython 3.12 PEP 709 同语义：推导式目标是外层帧快速局部，非全局
+        if (!seen_targets.insert(s).second) continue;
         if (fs->global_decl.count(s)) {
           fs->global_decl.erase(s);
           ungdecl.push_back(s);
         }
-        LocalVar* lv = fs->find_local(s);
-        if (lv) {  // 遮蔽：旧值存临时（槽位复用——上值捕获透明）
-          uint8_t reg = lv->reg;
-          int sr = fs->reg();
-          fs->emit(mk_iABC(OP_MOVE, sr, reg, 0));
-          shadows.push_back({reg, (uint8_t)sr});
-        } else {   // 追加新局部（reg = 新水位槽；循环后摘除）
-          int r = fs->reg();
-          fs->locals.push_back({s, (uint8_t)r, false});
-          appended.push_back(s);
-        }
+        int r = fs->reg();
+        fs->locals.push_back({s, (uint8_t)r, false});
       }
     }
-    if (is_dict) fs->emit(mk_iABC(OP_NEWDICT, acc, 0, 0));
-    else if (e->setlike) fs->emit(mk_iABC(OP_NEWSET, acc, 0, 0));
-    else fs->emit(mk_iABC(OP_NEWLIST, acc, 0, 0));
-    fs->compr_depth++;
-    compr_loops(fs, e, 0, acc);
-    fs->compr_depth--;
+    if (!err.msg.size()) {
+      fs->compr_depth++;
+      compr_loops(fs, e, 0, acc, src0, val0);
+      fs->compr_depth--;
+    }
+    bool any_cap = false;
+    for (size_t i = locals_base; i < fs->locals.size(); i++)
+      if (fs->locals[i].captured) { any_cap = true; break; }
+    if (any_cap && !err.msg.size())
+      fs->emit(mk_iABC(OP_CLOSE, first_target_reg, 0, 0));
+    fs->locals.resize(locals_base);
+    for (Str* s : ungdecl) fs->global_decl.insert(s);
     if (err.msg.size()) return 0;
-    for (size_t i = shadows.size(); i-- > 0; )  // 逆序恢复遮蔽槽
-      fs->emit(mk_iABC(OP_MOVE, shadows[i].reg, shadows[i].save_reg, 0));
-    for (size_t i = appended.size(); i-- > 0; )  // 逆序摘除追加局部（嵌套内联 LIFO 保序）
-      fs->locals.pop_back();
-    for (Str* s : ungdecl) fs->global_decl.insert(s);  // 恢复全局性（推导式目标不改变外层绑定性质）
+    fs->nregs = acc + 1;
     return acc;
   }
 
@@ -2356,6 +2416,14 @@ struct Codegen {
     // 批次5C-C4：list/set/dict 推导式优先内联（生成器表达式保持闭包——须独立帧；深度 ≥3 回落）
     if (!is_gen && !fs->is_class_body && fs->compr_depth < 2 && !compr_scope_fallback(e))
       return gen_compr_inline(fs, e, is_dict);
+    if (e->kids.empty() || e->kids[0]->kind != NK_CompFor) {
+      *fs->err = {e->line, "internal: invalid comprehension"};
+      return 0;
+    }
+    int dst = fs->reg();
+    fs->nregs = dst + 2;  // 预留 dst(闭包) 与 dst+1(最外层可迭代对象实参)
+    exp_to(fs, e->kids[0]->b, dst + 1);
+    if (err.msg.size()) return 0;
     char nm[32];
     snprintf(nm, sizeof(nm), "<compr%d>", compr_counter++);
     FnState child(fs->vm);
@@ -2366,35 +2434,48 @@ struct Codegen {
     child.name = fs->intern_c(nm);
     child.cur_line = e->line;
     child.cur_col = e->col;
-    // 局部：@acc + 各 for 目标
-    child.locals.push_back({fs->intern_c("@acc"), 0, false});
+    // 局部：@iter0(形参 0) + @acc(槽 1) + 去重后的各 for 目标
+    Str* p0 = fs->intern_c("@iter0");
+    child.locals.push_back({p0, 0, false});
+    child.locals.push_back({fs->intern_c("@acc"), 1, false});
     std::vector<Node*> targets;
     for (Node* cl : e->kids)
       if (cl->kind == NK_CompFor) collect_targets(cl->a, targets);
+    std::set<Str*> seen_t;
     for (Node* t : targets) {
       std::set<Str*> b1;
       std::vector<Str*> o1;
       bind_name_into(t, b1, o1);  // 目标名直接收集（collect_bound 不处理表达式节点）
-      for (Str* s : o1) child.locals.push_back({s, (uint8_t)child.locals.size(), false});
+      for (Str* s : o1) {
+        if (!seen_t.insert(s).second) continue;
+        child.locals.push_back({s, (uint8_t)child.locals.size(), false});
+      }
     }
+    if (child.locals.size() > 245) { *fs->err = {e->line, "too many local variables"}; return 0; }
+    child.bound.insert(p0);
     child.bound.insert(fs->intern_c("@acc"));
     child.nregs = (int)child.locals.size();
-    int acc = 0;
+    int acc = 1;
     if (is_dict) child.emit(mk_iABC(OP_NEWDICT, acc, 0, 0));
     else if (e->setlike) child.emit(mk_iABC(OP_NEWSET, acc, 0, 0));
     else child.emit(mk_iABC(OP_NEWLIST, acc, 0, 0));
-    compr_loops(&child, e, 0, acc);
+    int src0 = child.reg();
+    child.nregs = src0 + 3;
+    int val0 = child.reg();
+    child.emit(mk_iABC(OP_MOVE, src0, 0, 0));
+    compr_loops(&child, e, 0, acc, src0, val0);
     if (err.msg.size()) return 0;
     child.emit(mk_iABC(OP_RETURN, acc, 0, 0));
     if (is_gen) child.flags |= PF_GENERATOR;
-    std::vector<Str*> no_params;
+    std::vector<Str*> comp_params = {p0};
     std::vector<Str*> no_kwonly;
-    Proto* p = finish_proto(&child, nm, 0, nullptr, nullptr, no_params, no_kwonly);
+    Proto* p = finish_proto(&child, nm, 1, nullptr, nullptr, comp_params, no_kwonly);
     if (!p) return 0;  // 判空批（2026-11-23）：同 <dflt> 路径
     fs->protos.push_back(p);
-    int dst = fs->reg();
     fs->emit(mk_iABx(OP_CLOSURE, dst, (int)fs->protos.size() - 1));
-    fs->emit(mk_iABC(OP_CALL, dst, 1, 0));
+    if (fs->nregs < dst + 2) fs->nregs = dst + 2;
+    fs->emit(mk_iABC(OP_CALL, dst, 2, 0));
+    fs->nregs = dst + 1;
     return dst;
   }
   void collect_targets(Node* t, std::vector<Node*>& out) {
@@ -2403,7 +2484,7 @@ struct Codegen {
       for (Node* k : t->kids) collect_targets(k, out);
     else out.push_back(t);
   }
-  void compr_loops(FnState* fs, Node* e, size_t ci, int acc) {
+  void compr_loops(FnState* fs, Node* e, size_t ci, int acc, int pre_src = -1, int pre_val = -1) {
     if (err.msg.size()) return;
     if (ci >= e->kids.size()) {
       // 核心：产出元素
@@ -2431,14 +2512,17 @@ struct Codegen {
         fs->emit(mk_iABC(OP_DICT_INSERT, acc, kreg, vreg));
         fs->nregs = wm;
       } else if (e->setlike) {  // set comp
+        int wm = fs->nregs;
         int r = exp(fs, e->a);
         if (err.msg.size()) return;
         fs->emit(mk_iABC(OP_SET_INSERT, acc, r, 0));
-        fs->nregs = r + 1;
+        fs->nregs = wm;
       } else {
+        int wm = fs->nregs;
         int r = exp(fs, e->a);
         if (err.msg.size()) return;
         fs->emit(mk_iABC(OP_LIST_APPEND, acc, r, 0));
+        fs->nregs = wm;
       }
       return;
     }
@@ -2446,11 +2530,18 @@ struct Codegen {
     if (cl->kind == NK_CompFor) {
       fs->cur_line = cl->line;
       fs->cur_col = cl->col;
-      int src = exp(fs, cl->b);
-      if (err.msg.size()) return;
-      // 批次5C-C3：源槽即状态块首槽（同 NK_For——FORPREP 原地改写，exp 恒产临时槽）
-      fs->nregs = src + 3;
-      int val = fs->reg();
+      bool use_pre = (ci == 0 && pre_src >= 0);
+      int src, val;
+      if (use_pre) {
+        src = pre_src;
+        val = pre_val;
+      } else {
+        src = exp(fs, cl->b);
+        if (err.msg.size()) return;
+        // 批次5C-C3：源槽即状态块首槽（同 NK_For——FORPREP 原地改写，exp 恒产临时槽）
+        fs->nregs = src + 3;
+        val = fs->reg();
+      }
       uint32_t jprep = fs->emit(mk_iAsBx(OP_FORPREP, src, 0));  // sBx 占位
       uint32_t head = fs->here();
       fs->emit(mk_iABC(OP_FORLOOP, src, val, 0));
@@ -2458,10 +2549,11 @@ struct Codegen {
       store_target(fs, cl->a, val);
       if (err.msg.size()) return;
       compr_loops(fs, e, ci + 1, acc);
+      if (err.msg.size()) return;
       fs->emit(mk_iJ(OP_JMP, (int32_t)(head - fs->here() - 1)));
       fs->code[jexit] = mk_iJ(OP_JMP, (int32_t)(fs->here() - jexit - 1));
-      fs->code[jprep] = mk_iAsBx(OP_FORPREP, src, (int32_t)(fs->here() - jprep - 1));
-      fs->nregs = src;  // 状态块已死（原 it 复位语义同型）
+      fs->set_sbx(jprep, OP_FORPREP, src, (int32_t)(fs->here() - jprep - 1));
+      if (!use_pre) fs->nregs = src;  // 状态块已死（首层在目标局部之下，不回退水位）
     } else if (cl->kind == NK_CompIf) {
       fs->cur_line = cl->line;
       fs->cur_col = cl->col;
@@ -2906,7 +2998,7 @@ struct Codegen {
         }
         fs->emit(mk_iJ(OP_JMP, (int32_t)(head - fs->here() - 1)));
         fs->code[jexit] = mk_iJ(OP_JMP, (int32_t)(fs->here() - jexit - 1));
-        fs->code[jprep] = mk_iAsBx(OP_FORPREP, src, (int32_t)(fs->here() - jprep - 1));
+        fs->set_sbx(jprep, OP_FORPREP, src, (int32_t)(fs->here() - jprep - 1));
         if (n->c) {
           for (Node* s : n->c->kids) {
             stmt(fs, s);
@@ -3875,10 +3967,34 @@ void pyl_dump_proto(Proto* p, FILE* f, int indent) {
   }
   for (uint32_t i = 0; i < p->ncode; i++) {
     Instruction inst = p->code[i];
+    Op op = (Op)i_op(inst);
+    uint32_t ln = p->lines ? p->lines[i] : 0;
     for (int q = 0; q < indent + 2; q++) fputc(' ', f);
-    fprintf(f, "%4u  L%-4u %-12s A=%-3d B=%-3d C=%-3d\n", i,
-            p->lines ? p->lines[i] : 0, op_name((Op)i_op(inst)),
-            (int)i_a(inst), (int)i_b(inst), (int)i_c(inst));
+    switch (op) {
+      case OP_JMP:
+        fprintf(f, "%4u  L%-4u %-12s sJ=%-6d (-> %lld)\n", i, ln, op_name(op),
+                (int)i_sj(inst), (long long)i + 1 + i_sj(inst));
+        break;
+      case OP_LOADK: case OP_GETGLOBAL: case OP_SETGLOBAL: case OP_CLOSURE:
+        fprintf(f, "%4u  L%-4u %-12s A=%-3d Bx=%-6u\n", i, ln, op_name(op),
+                (int)i_a(inst), (unsigned)i_bx(inst));
+        break;
+      case OP_JMPF: case OP_JMPT: case OP_FORPREP:
+        fprintf(f, "%4u  L%-4u %-12s A=%-3d sBx=%-6d (-> %lld)\n", i, ln, op_name(op),
+                (int)i_a(inst), (int)i_sbx(inst), (long long)i + 1 + i_sbx(inst));
+        break;
+      case OP_LOADI:
+      case OP_ADDI: case OP_SUBI: case OP_MULI:
+      case OP_IADDI: case OP_ISUBI: case OP_IMULI:
+        fprintf(f, "%4u  L%-4u %-12s A=%-3d sBx=%-6d\n", i, ln, op_name(op),
+                (int)i_a(inst), (int)i_sbx(inst));
+        break;
+      default:
+        fprintf(f, "%4u  L%-4u %-12s A=%-3d B=%-3d C=%-3d%s\n", i, ln, op_name(op),
+                (int)i_a(inst), (int)i_b(inst), (int)i_c(inst),
+                i_k(inst) ? " k=1" : "");
+        break;
+    }
   }
   for (uint32_t i = 0; i < p->nprotos; i++) pyl_dump_proto(p->protos[i], f, indent + 4);
 }

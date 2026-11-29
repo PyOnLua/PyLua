@@ -2627,6 +2627,180 @@ static void test_str_fastsearch() {
   CHECK(fastsearch("abc", 3, "abc", 3, 0, FAST_COUNT) == -1);
 }
 
+static uint32_t test_crc32(const uint8_t* p, size_t n) {
+  uint32_t c = 0xFFFFFFFFu;
+  for (size_t i = 0; i < n; i++) {
+    c ^= p[i];
+    for (int k = 0; k < 8; k++)
+      c = (c >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(c & 1)));
+  }
+  return c ^ 0xFFFFFFFFu;
+}
+
+static void test_bytecode_audit_bounds() {
+  mark("[bcaudit] enter\n");
+  // H-1: pyl_inst_reg_hi 对 OP_EXTEND / OP_TOSTR / OP_TOREPR 寄存器上界
+  CHECK(pyl_inst_reg_hi(mk_iABC(OP_EXTEND, 0, 0, 250)) == 0);
+  CHECK(pyl_inst_reg_hi(mk_iABC(OP_TOSTR, 0, 120, 0)) == 121);
+  CHECK(pyl_inst_reg_hi(mk_iABC(OP_TOREPR, 5, 200, 0)) == 201);
+
+  VM* vm = vm_create();
+  FILE* saved_err = vm->errout;
+  FILE* cap = tmpfile();
+  if (cap) vm->errout = cap;
+
+  // C-1: OP_FORPREP 17 位 sBx 越界必须于编译期报错返回 nullptr，不得回绕为负向野跳转
+  {
+    std::string for_big = "for x in range(0):\n";
+    for_big.reserve(for_big.size() + 35000 * 10);
+    for (int i = 0; i < 35000; i++) for_big += "    a = 1\n";
+    CHECK(pyl_compile(*vm, for_big.data(), (uint32_t)for_big.size(), "<for_c1>", "m") == nullptr);
+
+    std::string inner = "[";
+    for (int i = 0; i < 50; i++) inner += (i ? ",x+1" : "x+1");
+    inner += "]";
+    std::string mid = "[";
+    for (int i = 0; i < 30; i++) { if (i) mid += ","; mid += inner; }
+    mid += "]";
+    std::string comp_big = "[";
+    for (int i = 0; i < 30; i++) { if (i) comp_big += ","; comp_big += mid; }
+    comp_big += " for x in range(0)]";
+    CHECK(pyl_compile(*vm, comp_big.data(), (uint32_t)comp_big.size(), "<comp_c1>", "m") == nullptr);
+  }
+
+  // H-1: 篡改 .plc 中 OP_TOSTR 的 B 操作数越过 maxstack，pyl_deserialize_buf 须拒绝
+  {
+    const char* src = "def f(x):\n    return f'{x}'\n";
+    Proto* p = pyl_compile(*vm, src, (uint32_t)strlen(src), "<tostr_plc>", "m");
+    CHECK(p != nullptr && p->nprotos >= 1);
+    if (p && p->nprotos >= 1) {
+      uint32_t pp = gc_pin(*vm, v_ptrv(p));
+      Instruction orig = 0;
+      Proto* fp0 = p->protos[0];
+      for (uint32_t i = 0; i < fp0->ncode; i++) {
+        if ((Op)i_op(fp0->code[i]) == OP_TOSTR) { orig = fp0->code[i]; break; }
+      }
+      CHECK(orig != 0);
+      const char* path = "build/tmp/_bc_tostr_plain.plc";
+      CHECK(pyl_serialize(*vm, p, path, true, false));
+      FILE* fp = fopen(path, "rb");
+      CHECK(fp != nullptr);
+      if (fp && orig != 0) {
+        fseek(fp, 0, SEEK_END);
+        long sz = ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        std::vector<uint8_t> buf((size_t)sz);
+        size_t rd = fread(buf.data(), 1, (size_t)sz, fp);
+        fclose(fp);
+        CHECK(rd == (size_t)sz && sz > 16);
+        Proto* good = pyl_deserialize_buf(*vm, buf.data(), buf.size(), "<tostr_good>");
+        CHECK(good != nullptr);
+        uint8_t pat[4] = {
+          (uint8_t)(orig & 0xFF), (uint8_t)((orig >> 8) & 0xFF),
+          (uint8_t)((orig >> 16) & 0xFF), (uint8_t)((orig >> 24) & 0xFF)
+        };
+        size_t hit = 0;
+        for (size_t i = 8; i + 8 <= buf.size(); i++) {
+          if (buf[i] == pat[0] && buf[i + 1] == pat[1] &&
+              buf[i + 2] == pat[2] && buf[i + 3] == pat[3]) {
+            hit = i;
+            break;
+          }
+        }
+        CHECK(hit > 0);
+        if (hit > 0) {
+          uint32_t bad_inst = mk_iABC(OP_TOSTR, i_a(orig), 200, 0);
+          buf[hit]     = (uint8_t)(bad_inst & 0xFF);
+          buf[hit + 1] = (uint8_t)((bad_inst >> 8) & 0xFF);
+          buf[hit + 2] = (uint8_t)((bad_inst >> 16) & 0xFF);
+          buf[hit + 3] = (uint8_t)((bad_inst >> 24) & 0xFF);
+          uint32_t crc = test_crc32(buf.data() + 8, buf.size() - 12);
+          buf[buf.size() - 4] = (uint8_t)(crc & 0xFF);
+          buf[buf.size() - 3] = (uint8_t)((crc >> 8) & 0xFF);
+          buf[buf.size() - 2] = (uint8_t)((crc >> 16) & 0xFF);
+          buf[buf.size() - 1] = (uint8_t)((crc >> 24) & 0xFF);
+          Proto* rej = pyl_deserialize_buf(*vm, buf.data(), buf.size(), "<tostr_bad>");
+          CHECK(rej == nullptr);
+        }
+      } else if (fp) {
+        fclose(fp);
+      }
+      remove(path);
+      gc_unpin(*vm, pp);
+    }
+  }
+
+  // M-1: 非法 op（84/99/127）、越界 LOADK / GETGLOBAL / CLOSURE 与 OP_EXTEND 溢出均须安全报错返回
+  {
+    auto run_bad_inst = [&](const Instruction* insns, uint32_t n) {
+      vm->gc.freeze++;
+      Proto* p = (Proto*)gc_alloc(*vm, T_PROTO, sizeof(Proto));
+      memset((char*)p + sizeof(GCObject), 0, sizeof(Proto) - sizeof(GCObject));
+      p->code = (Instruction*)vm->alloc_fn(vm->alloc_ud, nullptr, 0, n * sizeof(Instruction));
+      p->lines = (uint32_t*)vm->alloc_fn(vm->alloc_ud, nullptr, 0, n * sizeof(uint32_t));
+      memcpy(p->code, insns, n * sizeof(Instruction));
+      for (uint32_t i = 0; i < n; i++) p->lines[i] = 1;
+      p->ncode = n;
+      p->maxstack = 4;
+      p->nupvals = 1;
+      p->upvals = (UpvalDesc*)vm->alloc_fn(vm->alloc_ud, nullptr, 0, sizeof(UpvalDesc));
+      p->upvals[0] = {nullptr, 0, 0};
+      Dict* env = pyl_new_dict(*vm);
+      Function* fn = (Function*)gc_alloc(*vm, T_FUNCTION, sizeof(Function) + sizeof(Upvalue*));
+      fn->p = p;
+      fn->nupvals = 1;
+      fn->defaults = nullptr;
+      fn->kw_defaults = nullptr;
+      fn->attrs = nullptr;
+      fn->slots = nullptr;
+      fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));
+      Upvalue* u = (Upvalue*)gc_alloc(*vm, T_UPVAL, sizeof(Upvalue));
+      u->closed = v_ptrv(env);
+      u->slot = &u->closed;
+      u->next_open = nullptr;
+      fn->upvals[0] = u;
+      vm->gc.freeze--;
+      Value out = VAL_NONE;
+      int rc = pyl_pcall(*vm, v_ptrv(fn), nullptr, 0, &out);
+      CHECK(rc != 0);
+    };
+    Instruction bad_op84[]  = { (Instruction)84, mk_iABC(OP_RETURN, 0, 0, 0) };
+    Instruction bad_op99[]  = { (Instruction)99, mk_iABC(OP_RETURN, 0, 0, 0) };
+    Instruction bad_op127[] = { (Instruction)127, mk_iABC(OP_RETURN, 0, 0, 0) };
+    Instruction bad_loadk[] = { mk_iABx(OP_LOADK, 0, 50), mk_iABC(OP_RETURN, 0, 0, 0) };
+    Instruction bad_gglob[] = { mk_iABx(OP_GETGLOBAL, 0, 50), mk_iABC(OP_RETURN, 0, 0, 0) };
+    Instruction bad_clos[]  = { mk_iABx(OP_CLOSURE, 0, 5), mk_iABC(OP_RETURN, 0, 0, 0) };
+    Instruction bad_ext[]   = {
+      mk_iABC(OP_EXTEND, 0, 0, 1), mk_iABC(OP_EXTEND, 0, 0, 2),
+      mk_iABC(OP_EXTEND, 0, 0, 3), mk_iABC(OP_EXTEND, 0, 0, 4),
+      mk_iABC(OP_RETURN, 0, 0, 0)
+    };
+    run_bad_inst(bad_op84, 2);
+    run_bad_inst(bad_op99, 2);
+    run_bad_inst(bad_op127, 2);
+    run_bad_inst(bad_loadk, 2);
+    run_bad_inst(bad_gglob, 2);
+    run_bad_inst(bad_clos, 2);
+    run_bad_inst(bad_ext, 5);
+  }
+
+  // M-2: 合法的容器星号解包报错在嵌套生成器下保持精准拒绝
+  {
+    const char* bad_star[] = {
+      "[*x for x in [[1]]]",
+      "{*x for x in [[1]]}",
+      "(*x for x in [[1]])",
+      "(*[1])",
+    };
+    for (const char* s : bad_star)
+      CHECK(pyl_compile(*vm, s, (uint32_t)strlen(s), "<bad_star>", "m") == nullptr);
+  }
+
+  vm->errout = saved_err;
+  if (cap) fclose(cap);
+  vm_destroy(vm);
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
@@ -2678,6 +2852,7 @@ int main(int argc, char** argv) {
     {"str_fastsearch", test_str_fastsearch},
     {"dict_del_cursor", test_dict_del_cursor},
     {"float_repr", test_float_repr},
+    {"bytecode_audit_bounds", test_bytecode_audit_bounds},
   };
   for (const Entry& e : T) {
     bool run = argc <= 1;

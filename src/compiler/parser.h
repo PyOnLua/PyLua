@@ -1512,6 +1512,7 @@ struct Parser {
       if (!e) return nullptr;
       if (e->kind != NK_Name) { err = {e->line, "starred assignment target must be a name"}; return nullptr; }
       e->star = true;
+      e->unpack = true;
       return e;
     }
     return parse_expr();
@@ -1881,7 +1882,7 @@ struct Parser {
             if (seen_kw) { err = {cur().line, "positional argument follows keyword argument"}; return nullptr; }
             Node* arg = parse_expr();
             if (!arg) return nullptr;
-            if (at_kw(KW_FOR) && !arg->star && !arg->dstar)
+            if (at_kw(KW_FOR) && !arg->unpack && !arg->dstar)
               arg = parse_compr(arg, true, false, false);  // 生成器作实参：'(' 已由调用吃掉
             n->kids.push_back(arg);
           }
@@ -2099,8 +2100,18 @@ struct Parser {
               if (!expect_op(P_RP, "')'")) return nullptr;
               return tup;
             }
-            if (at_kw(KW_FOR)) return parse_compr(first, true);  // 生成器表达式
+            if (at_kw(KW_FOR)) {
+              if (first->unpack) {
+                err = {cur().line, "iterable unpacking cannot be used in comprehension"};
+                return nullptr;
+              }
+              return parse_compr(first, true);  // 生成器表达式
+            }
             if (!expect_op(P_RP, "')'")) return nullptr;
+            if (first->unpack) {
+              err = {first->line, "can't use starred expression here"};
+              return nullptr;
+            }
             return first;
           }
           case P_LB: return parse_list_or_comp();
@@ -2175,13 +2186,13 @@ struct Parser {
     return n;
   }
 
-  // 显示位元素（2026-11-22）：[*x] / {*x} / (a, *x) 星号解包——star 标记随元素节点
+  // 显示位元素（2026-11-22）：[*x] / {*x} / (a, *x) 星号解包——unpack 标记随元素节点（与 NK_Comp.star 解耦）
   Node* parse_display_elem() {
     if (at_op(P_STAR)) {
       advance();
       Node* inner = parse_expr();
       if (!inner) return nullptr;
-      inner->star = true;
+      inner->unpack = true;
       return inner;
     }
     return parse_expr();
@@ -2195,7 +2206,7 @@ struct Parser {
     }
     Node* first = parse_display_elem();
     if (!first) return nullptr;
-    if (first->star && at_kw(KW_FOR)) {
+    if (first->unpack && at_kw(KW_FOR)) {
       err = {cur().line, "iterable unpacking cannot be used in comprehension"};
       return nullptr;
     }
@@ -2254,7 +2265,7 @@ struct Parser {
     }
     Node* k = parse_display_elem();
     if (!k) return nullptr;
-    if (k->star && at_op(P_COLON)) { err = {cur().line, "invalid starred key"}; return nullptr; }
+    if (k->unpack && at_op(P_COLON)) { err = {cur().line, "invalid starred key"}; return nullptr; }
     if (at_op(P_COLON)) {  // dict 路径
       advance();
       Node* v = parse_expr();
@@ -2297,6 +2308,10 @@ struct Parser {
       return n;
     }
     // set 路径：{expr, ...} / {expr for ...} / {*x, ...}（星号元素=集合解包）
+    if (k->unpack && at_kw(KW_FOR)) {
+      err = {cur().line, "iterable unpacking cannot be used in comprehension"};
+      return nullptr;
+    }
     if (at_kw(KW_FOR)) return parse_compr(k, false, false, true, true);
     Node* n = nd(NK_SetE);
     n->kids.push_back(k);

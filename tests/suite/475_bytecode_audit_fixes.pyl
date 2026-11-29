@@ -1,0 +1,207 @@
+# 475_bytecode_audit_fixes: 字节码致命(C-1..C-4)与高危(H-1..H-3)回归测试
+
+# --- C-1: FORPREP 17 位 sBx 超限报 SyntaxError 而不崩溃 ---
+_c1_in = "[" + ",".join(["x+1"] * 50) + "]"
+_c1_mid = "[" + ",".join([_c1_in] * 30) + "]"
+_c1_comp = "[" + ",".join([_c1_mid] * 30) + "]"
+c1_res = []
+for src in (
+    "for x in range(0):\n" + "    a = 1\n" * 35000,
+    "[" + _c1_comp + " for x in range(0)]",
+):
+    try:
+        exec(src)
+        c1_res.append(False)
+    except SyntaxError as e:
+        c1_res.append(isinstance(e, SyntaxError))
+print("C1_SYNTAX", c1_res)
+
+# --- C-2: FORLOOP 在 INT64_MAX / INT64_MIN 邻域无符号回绕与死循环 ---
+r_max = []
+for x in range(2**63 - 2, 2**63 - 1, 2):
+    r_max.append(x)
+    assert len(r_max) <= 5
+r_min = []
+for x in range(-2**63 + 1, -2**63, -2):
+    r_min.append(x)
+    assert len(r_min) <= 5
+r_span = []
+for x in range(-2**63, 2**63 - 1, 2**62):
+    r_span.append(x)
+print("C2_MAX:", r_max == list(range(2**63 - 2, 2**63 - 1, 2)), r_max)
+print("C2_MIN:", r_min == list(range(-2**63 + 1, -2**63, -2)), r_min)
+print("C2_SPAN:", r_span == list(range(-2**63, 2**63 - 1, 2**62)), len(r_span))
+
+# --- C-3: PEP 709 推导式内嵌生成器/嵌套闭包不致 open upvalue 寄存器污染 ---
+def _id(v):
+    return v
+
+def c3_gen_in_comp():
+    gs = [_id(y + x for y in [10]) for x in [1, 2]]
+    z = 999
+    return [list(g) for g in gs]
+
+def c3_lam_in_nested():
+    fs = [[lambda: x for _ in [1]] for x in [1, 2]]
+    z = 888
+    return [fn[0]() for fn in fs]
+
+def c3_deep3():
+    return [[[x for _ in [1]] for _ in [1]] for x in [1, 2]]
+
+print("C3_GEN:", c3_gen_in_comp())
+print("C3_LAM:", c3_lam_in_nested())
+print("C3_DEEP3:", c3_deep3())
+
+# --- C-4: VAL_UNDEF 未赋值局部/闭包变量不得泄漏入容器/表达式/返回值；类体缺席槽跳过 ---
+def c4_cases():
+    def u_dict_key():
+        d = {x: 1}
+        if False:
+            x = 1
+        return d
+    def u_dict_val():
+        d = {1: x}
+        if False:
+            x = 1
+        return d
+    def u_set():
+        s = {x}
+        if False:
+            x = 1
+        return s
+    def u_list():
+        l = [x]
+        if False:
+            x = 1
+        return l
+    def u_tuple():
+        t = (x,)
+        if False:
+            x = 1
+        return t
+    def u_fstr():
+        s = f"{x}"
+        if False:
+            x = 1
+        return s
+    def u_eq():
+        r = (x == x)
+        if False:
+            x = 1
+        return r
+    def u_while():
+        while x != 5:
+            return True
+        if False:
+            x = 5
+        return False
+    def u_ret():
+        if False:
+            x = 1
+        return x
+    def u_upval():
+        def inner():
+            return {y: 1}
+        if False:
+            y = 1
+        return inner()
+
+    funcs = (u_dict_key, u_dict_val, u_set, u_list, u_tuple, u_fstr, u_eq, u_while, u_ret, u_upval)
+    ok = True
+    for fn in funcs:
+        try:
+            fn()
+            print("C4_LEAK:", fn.__name__)
+            ok = False
+        except NameError:
+            pass
+    return ok
+
+class C4Cls:
+    if False:
+        x = 1
+    y = 2
+
+assert type(None)() is None
+try:
+    type((i for i in []))()
+    assert False, "generator type should not be instantiable"
+except TypeError:
+    pass
+
+print("C4_OK:", c4_cases(), "x" in C4Cls.__dict__, hasattr(C4Cls, "x"), C4Cls.y)
+
+# --- H-1: >64,000 常量函数 + OP_EXTEND 属性读取不再误报 too many registers ---
+class H1Obj:
+    attr = 777
+
+def test_h1():
+    parts = ["def big_fn(o):"]
+    # 66,000 个互异常量跨越 kx > 0xFFFF（触发两段 OP_EXTEND），每组 ≤100 避开单字面量 250 上限
+    for base in range(100000, 166000, 100):
+        nums = ",".join(str(base + j) for j in range(100))
+        parts.append("    _ = (" + nums + ")")
+    parts.append("    return o.attr")
+    ns = {}
+    exec("\n".join(parts), ns)
+    return ns["big_fn"](H1Obj())
+
+print("H1_EXTEND:", test_h1())
+
+# --- H-2: 推导式最外层 iterable 作用域、多子句前向引用、外层闭包与异常展开保护 ---
+x = [1, 2, 3]
+print("H2_MOD:", [x for x in x])
+print("H2_GEN:", list(x for x in x))
+print("H2_AFTER_MOD:", x)
+
+def h2_upval():
+    x = [4, 5]
+    def inner():
+        return [x for x in x]
+    return inner()
+print("H2_UPVAL:", h2_upval())
+
+class H2Cls:
+    xs = [1, 2, 3]
+    ys = [v * 10 for v in xs]
+print("H2_CLS:", H2Cls.ys)
+
+y = [10, 20]
+print("H2_MULTI:", [(x, y) for x in y for y in [1, 2]], "y_after:", y)
+
+try:
+    exec("def _bad_fwd():\n    y = [10, 20]\n    return [y for x in [1, 2] for y in y]\n_bad_fwd()")
+    print("H2_FWD_UNEXPECTED")
+except NameError:
+    print("H2_FWD_NAMEERR: True")
+
+def h2_closure_and_exc():
+    x = 99
+    g = lambda: x
+    r = [g() for x in [1, 2]]
+    try:
+        [1 // x for x in [2, 0]]
+    except ZeroDivisionError:
+        pass
+    return r, x
+
+print("H2_SHADOW_EXC:", h2_closure_and_exc())
+
+# --- H-3: fold_const 不将管道运算符 |> 误折叠为 + ---
+for src in ("(1 |> 2) + 3", "1 |> 2"):
+    try:
+        eval(src)
+        print("H3_FOLDED_BUG:", src)
+    except TypeError:
+        print("H3_TYPEERR:", src)
+print("H3_VALID:", (1 |> (lambda v: v + 10)) + 3)
+
+# --- M-2: 生成器标志与星号解包 unpack 标志解耦 ---
+print("M2_GEN_IN_COMP:", [list(g) for g in [(y + x for y in [10]) for x in [1, 2]]])
+m2_l = [(i for i in [1, 2, 3])]
+m2_t = ((i for i in [1, 2, 3]),)
+m2_s = {(i for i in [1, 2, 3])}
+m2_d = {(i for i in [1, 2]): 99}
+m2_f = (lambda *a: len(a))((i for i in [1, 2]) for _ in [1])
+print("M2_CONTAINERS:", len(m2_l), len(m2_t), len(m2_s), len(m2_d), m2_f, list(m2_l[0]), list(m2_t[0]))

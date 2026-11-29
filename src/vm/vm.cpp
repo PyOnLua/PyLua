@@ -2010,9 +2010,15 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
       if (nargs != 1) pyl_error(vm, EXC_TYPE, "type() takes 1 or 3 arguments");
       return pyl_type_of(vm, a0);
     }
-    default: break;
+    case PK_NONE: {
+      if (nargs != 0 || (kw && kw->elive))
+        pyl_error(vm, EXC_TYPE, "NoneType takes no arguments");
+      return VAL_NONE;
+    }
+    default:
+      pyl_error(vm, EXC_TYPE, "cannot create '%s' instances",
+                t->name ? t->name->data : "object");
   }
-  return VAL_UNDEF;
 }
 
 // hops：precall 内部转发（T_BOUND 插 self / wrapper 解包 / 元类 __call__ / 实例 __call__）的
@@ -2371,6 +2377,8 @@ static inline uint32_t type_mro_stamp(VM& vm, Type* t) {
 //（kstr8 另查 8 位下标不回绕），但手造 / 损坏的 .plc 可以放任何值——强转 (Str*) 即类型混淆
 //（2026-11-25，审核报告"致命 19"的 VM 一侧）。取用的四处统一走这里
 static inline Str* kname(VM& vm, Proto* p, uint32_t idx) {
+  if (idx >= p->nk)
+    pyl_error(vm, EXC_RUNTIME, "invalid bytecode: constant index out of range");
   Value kv = p->k[idx];
   if (!v_is_ptr(kv) || v_ptr(kv)->tt != T_STR)
     pyl_error(vm, EXC_RUNTIME, "invalid bytecode: attribute name is not a string");
@@ -2422,7 +2430,9 @@ enter_loop:;
 #endif
 
 #ifdef PYL_COMPUTED_GOTO
-  static void* disp[OP_COUNT] = {
+  static_assert(OP_COUNT == 84, "sync disp[] and 128-slot padding");
+#define BAD8 &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode
+  static void* disp[128] = {
     &&L_MOVE, &&L_LOADK, &&L_LOADI, &&L_LOADNIL, &&L_LOADTRUE, &&L_LOADFALSE,
     &&L_GETGLOBAL, &&L_SETGLOBAL, &&L_GETUPVAL, &&L_SETUPVAL,
     &&L_GETFIELD, &&L_SETFIELD, &&L_GETTABLE, &&L_SETTABLE, &&L_SELF,
@@ -2448,7 +2458,10 @@ enter_loop:;
     &&L_ADDI, &&L_SUBI, &&L_MULI,
     &&L_IADDI, &&L_ISUBI, &&L_IMULI,
     &&L_FORPREP, &&L_FORLOOP,
+    BAD8, BAD8, BAD8, BAD8, BAD8,
+    &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode,
   };
+#undef BAD8
 #endif
 
 #define R(i) base[i]
@@ -2519,8 +2532,18 @@ enter_loop:;
   switch_dispatch:
     switch (op) {
 #endif
-    VM_CASE(MOVE) R(i_a(inst)) = R(i_b(inst)); VM_BREAK();
-    VM_CASE(LOADK) R(i_a(inst)) = proto->k[i_bx(inst)]; VM_BREAK();
+    VM_CASE(MOVE) {
+      Value v = R(i_b(inst));
+      if (v == VAL_UNDEF && !i_k(inst)) chk_def(vm, v);
+      R(i_a(inst)) = v;
+      VM_BREAK();
+    }
+    VM_CASE(LOADK) {
+      uint32_t bx = i_bx(inst);
+      if (bx >= proto->nk) pyl_error(vm, EXC_RUNTIME, "invalid bytecode: constant index out of range");
+      R(i_a(inst)) = proto->k[bx];
+      VM_BREAK();
+    }
     VM_CASE(LOADI) R(i_a(inst)) = v_int48(i_sbx(inst)); VM_BREAK();
     VM_CASE(LOADNIL) R(i_a(inst)) = VAL_NONE; VM_BREAK();
     VM_CASE(LOADTRUE) R(i_a(inst)) = VAL_TRUE; VM_BREAK();
@@ -2529,7 +2552,7 @@ enter_loop:;
     VM_CASE(GETGLOBAL) {
       Function* fn = (Function*)v_ptr(*ci->func);
       Dict* env = (Dict*)v_ptr(*fn->upvals[0]->slot);
-      Str* name = (Str*)v_ptr(proto->k[i_bx(inst)]);
+      Str* name = kname(vm, proto, i_bx(inst));
       ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
       // 批次1c 槽位化 IC（kind5 GLOBAL_SLOT）：缓存 entries 下标而非值——同键覆写只 bump
       // version 不动 gen（dict_set 覆写路径原地写 entries[ei].v），IC 持续命中直读槽位，
@@ -2594,7 +2617,9 @@ enter_loop:;
     }
     VM_CASE(GETUPVAL) {
       Function* fn = (Function*)v_ptr(*ci->func);
-      R(i_a(inst)) = *fn->upvals[i_b(inst)]->slot;
+      Value v = *fn->upvals[i_b(inst)]->slot;
+      chk_def(vm, v);
+      R(i_a(inst)) = v;
       VM_BREAK();
     }
     VM_CASE(SETUPVAL) {
@@ -2709,6 +2734,8 @@ enter_loop:;
     VM_CASE(EXTEND) {
       // 属性指令名字常量下标的高位字节（EXTENDED_ARG 同型）。编译器保证其紧邻前置一条
       // 属性指令（GETFIELD/SETFIELD/SELF/TRYGETFIELD），该指令读取后立即清零 ext。
+      if (ext > 0xFFFFu)
+        pyl_error(vm, EXC_RUNTIME, "invalid bytecode: extended operand overflow");
       ext = (ext << 8) | i_c(inst);
       VM_BREAK();
     }
@@ -2803,6 +2830,7 @@ enter_loop:;
     }
     VM_CASE(TOSTR) {  // 批次5C-C5：f-string/str() 插值转换（iABC：A=dst B=src）
       Value v = R(i_b(inst));
+      chk_def(vm, v);
       if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
         R(i_a(inst)) = v;  // str 直通（无 GC 点）
         VM_BREAK();
@@ -2818,6 +2846,7 @@ enter_loop:;
     }
     VM_CASE(TOREPR) {  // 批次5C-C5：repr 插值
       Value v = R(i_b(inst));
+      chk_def(vm, v);
       Str* s = nullptr;  // R12：创建即 nullptr
       if (v_is_int(v)) s = int_to_str(vm, v_int(v));
       else if (v_is_double(v)) s = dbl_repr(vm, v_dbl(v));
@@ -3014,6 +3043,8 @@ enter_loop:;
         for (uint32_t i = 0; i < n; i++) {  // B 轨：操作数经恒稳 ci 重取（重入可搬栈）
           Value k = ci->base[i_a(inst) + 1 + i * 2];
           Value v = ci->base[i_a(inst) + 2 + i * 2];
+          chk_def(vm, k);
+          chk_def(vm, v);
           dict_set(vm, d, k, v);
         }
         gc_unpin(vm, pin);
@@ -3030,8 +3061,23 @@ enter_loop:;
       gc_check_tail(vm);
       VM_BREAK();
     }
-    VM_CASE(DICT_INSERT) { dict_set(vm, (Dict*)v_ptr(R(i_a(inst))), R(i_b(inst)), R(i_c(inst))); keep_trim(vm); } VM_BREAK();
-    VM_CASE(SET_INSERT) { set_add(vm, (Set*)v_ptr(R(i_a(inst))), R(i_b(inst))); keep_trim(vm); } VM_BREAK();
+    VM_CASE(DICT_INSERT) {
+      Value kv = R(i_b(inst)), vv = R(i_c(inst));
+      if (!(i_k(inst) && vv == VAL_UNDEF)) {
+        chk_def(vm, kv);
+        chk_def(vm, vv);
+        dict_set(vm, (Dict*)v_ptr(R(i_a(inst))), kv, vv);
+      }
+      keep_trim(vm);
+      VM_BREAK();
+    }
+    VM_CASE(SET_INSERT) {
+      Value ev = R(i_b(inst));
+      chk_def(vm, ev);
+      set_add(vm, (Set*)v_ptr(R(i_a(inst))), ev);
+      keep_trim(vm);
+      VM_BREAK();
+    }
     VM_CASE(SETDEF) {
       Function* fn = (Function*)v_ptr(R(i_a(inst)));
       fn->defaults = (List*)v_ptr(R(i_b(inst)));
@@ -3046,7 +3092,9 @@ enter_loop:;
     }
 
     VM_CASE(CLOSURE) {
-      Proto* child = proto->protos[i_bx(inst)];
+      uint32_t bx = i_bx(inst);
+      if (bx >= proto->nprotos) pyl_error(vm, EXC_RUNTIME, "invalid bytecode: proto index out of range");
+      Proto* child = proto->protos[bx];
       Function* fn = (Function*)gc_alloc_tmp(vm, T_FUNCTION, sizeof(Function) + child->nupvals * sizeof(Upvalue*));
       fn->p = child;
       fn->nupvals = child->nupvals;
@@ -3325,7 +3373,7 @@ enter_loop:;
     }
     VM_CASE(RETURN) {
       Value result = R(i_a(inst));
-      if (result == VAL_UNDEF) result = VAL_NONE;
+      chk_def(vm, result);
       close_upvals_from(vm, base);
       CallInfo* done = ci;
       Coroutine* co = vm.co;
@@ -3370,8 +3418,8 @@ enter_loop:;
     }
     VM_CASE(CLOSE) close_upvals_from(vm, base + i_a(inst)); VM_BREAK();
 
-    // 批次5C-C2：立即数算术（iAsBx：A=dst B=src sBx=立即数 ±65535；k=1 原位语义同
-    // ADD 的 k 位）。快路径 int48 直算（越界回落后慢路径物化 v_int48(sBx) 走 pyl_arith）
+    // 批次5C-C2：立即数算术（iAsBx：A=src+dst sBx=立即数 ±65535；无独立 k 位，
+    // 原位增强语义由独立操作码 IADDI/ISUBI/IMULI 承担）。快路径 int48 直算（越界回落后慢路径物化 v_int48(sBx) 走 pyl_arith）
     VM_CASE(ADDI) {
       uint32_t _a = i_a(inst);
       Value bv = base[i_a(inst)];  // A=src+dst（B 字段是 iAsBx 立即数编码的一部分）
@@ -3777,8 +3825,13 @@ enter_loop:;
           if (step > 0 ? cur >= stop : cur <= stop) { keep_trim(vm); VM_BREAK(); }
           vm.co->ci->base[_b] = itv;
           __int128 nc = (__int128)cur + (__int128)step;
-          int64_t niv = (int64_t)nc;
-          vm.co->ci->base[_a] = i_fits48(niv) ? v_int48(niv) : pyl_int(vm, niv);  // 恒稳写
+          if (step > 0 ? nc >= (__int128)stop : nc <= (__int128)stop) {
+            // 下一轮必耗尽（含 nc 越 INT64_MAX/INT64_MIN 的回绕边界）：直接置 cur=stop，免溢出与多余装箱
+            vm.co->ci->base[_a] = vm.co->ci->base[_a + 1];
+          } else {
+            int64_t niv = (int64_t)nc;  // 数学保证 INT64_MIN < nc < INT64_MAX
+            vm.co->ci->base[_a] = i_fits48(niv) ? v_int48(niv) : pyl_int(vm, niv);  // 恒稳写
+          }
           pc += 1;
           keep_trim(vm);
           VM_BREAK();
@@ -3845,7 +3898,10 @@ enter_loop:;
     }
     VM_CASE(RESUMEVAL) R(i_a(inst)) = vm.co->resume_arg; VM_BREAK();
 
-#ifndef PYL_COMPUTED_GOTO
+#ifdef PYL_COMPUTED_GOTO
+  bad_opcode:
+    pyl_error(vm, EXC_RUNTIME, "invalid opcode %d", (int)op);
+#else
     default:
       pyl_error(vm, EXC_RUNTIME, "invalid opcode %d", (int)op);
     }  // switch
