@@ -355,7 +355,8 @@ struct SerDec {
       }
       case 'y': {
         i++;
-        char tc = s[i++];
+        char tc = (char)peek();  // 先判界（旧版 s[i++] 越过末字节 → 越界读）
+        i++;
         auto [ln, at] = len_colon();
         (void)at;
         Value hb = v_ptrv(dec_hex(ln));
