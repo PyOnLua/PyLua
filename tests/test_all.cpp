@@ -14,6 +14,8 @@
 #define _write(fd, buf, n) write((fd), (buf), (n))
 #endif
 
+#include "regress_cases.inc"  // 本轮修复的回归脚本（P-3/H1..H14/S-*/P-6/P-7/P-9）
+
 // 崩溃安全标记：绕过 stdio 缓冲直写 fd
 static void mark(const char* s) { _write(2, s, (unsigned int)strlen(s)); }
 
@@ -50,6 +52,14 @@ static int g_fail = 0, g_pass = 0;
 #define CHECK(cond) do { \
   if (cond) { g_pass++; } else { g_fail++; printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } \
 } while (0)
+
+// 回归脚本执行：新 VM 跑一段带 assert 的源码（失败即非 0，脚本异常会打 traceback）
+static int run_regress_src(const char* src) {
+  VM* vm = vm_create();
+  int rc = pyl_run_source(*vm, src, (uint32_t)strlen(src), "<regress>");
+  vm_destroy(vm);
+  return rc;
+}
 
 static void test_value() {
   mark("[v] enter\n");
@@ -2641,6 +2651,41 @@ static void test_str_slice_bounds() {
   vm_destroy(vm);
 }
 
+// 本轮修复回归（C-1/2/4/5/10/18：memoryview 比较/切片、数组切片与重入、多维视图哈希、ctypes 越界）
+static void test_regress_memory() {
+  mark("[rg-mem] enter\n");
+  CHECK(run_regress_src(kRegressMemory) == 0);
+  mark("[rg-mem] done\n");
+}
+
+// 本轮修复回归（H1 match *rest / H2 finally / H4 推导式海象 / H5 PEP479 / H6 repr / H7 TCO / H8 code）
+static void test_regress_control() {
+  mark("[rg-ctl] enter\n");
+  CHECK(run_regress_src(kRegressControl) == 0);
+  mark("[rg-ctl] done\n");
+}
+
+// 本轮修复回归（H9 lru / H10 filter / H11 数值 / H13 Decimal 哈希 / P-5 items / P-6 int base / P-9 case+后顾）
+static void test_regress_runtime() {
+  mark("[rg-rt] enter\n");
+  CHECK(run_regress_src(kRegressRuntime) == 0);
+  mark("[rg-rt] done\n");
+}
+
+// 本轮修复回归（S-3..S-16 标准库语义 + S-14 ctypes + S-16 typing/gzip/zipfile）
+static void test_regress_stdlib() {
+  mark("[rg-lib] enter\n");
+  CHECK(run_regress_src(kRegressStdlib) == 0);
+  mark("[rg-lib] done\n");
+}
+
+// 本轮修复回归（H12：多等待者 channel 唤醒 + 就绪异常 Future）
+static void test_regress_concurrency() {
+  mark("[rg-conc] enter\n");
+  CHECK(run_regress_src(kRegressConcurrency) == 0);
+  mark("[rg-conc] done\n");
+}
+
 static uint32_t test_crc32(const uint8_t* p, size_t n) {
   uint32_t c = 0xFFFFFFFFu;
   for (size_t i = 0; i < n; i++) {
@@ -2865,6 +2910,11 @@ int main(int argc, char** argv) {
     {"memview_gc", test_memview_gc},
     {"str_fastsearch", test_str_fastsearch},
     {"str_slice_bounds", test_str_slice_bounds},
+    {"regress_memory", test_regress_memory},
+    {"regress_control", test_regress_control},
+    {"regress_runtime", test_regress_runtime},
+    {"regress_stdlib", test_regress_stdlib},
+    {"regress_concurrency", test_regress_concurrency},
     {"dict_del_cursor", test_dict_del_cursor},
     {"float_repr", test_float_repr},
     {"bytecode_audit_bounds", test_bytecode_audit_bounds},
