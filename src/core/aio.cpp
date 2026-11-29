@@ -685,8 +685,16 @@ void aio_poll(AioState& st, int timeout_ms) {
   for (int fd : bad_fds) {
     auto it = st.fds.find(fd);
     if (it == st.fds.end()) continue;
-    for (Watcher* w : it->second.rd) { st.pending.erase(w->token); delete w; }
-    for (Watcher* w : it->second.wr) { st.pending.erase(w->token); delete w; }
+    for (Watcher* w : it->second.rd) {
+      st.pending.erase(w->token);
+      delete w;
+      w = nullptr;
+    }
+    for (Watcher* w : it->second.wr) {
+      st.pending.erase(w->token);
+      delete w;
+      w = nullptr;
+    }
     st.fds.erase(it);
   }
   if (st.wake_fd >= 0 && st.wake_fd < FD_SETSIZE) {  // 唤醒管道读端常驻读集
