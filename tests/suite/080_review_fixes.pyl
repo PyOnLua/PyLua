@@ -40,7 +40,9 @@ except ValueError as e:
 print(o3.log)
 
 # --- 空容器反转（原为无符号下溢段错误）---
-print(reversed([]))
+# 批次5E-#7 起 reversed 对标量序列返回惰性迭代器（CPython 同型），print 结果不再是列表，
+# 故取 list() 消费后比较（空集仍覆盖"下标 -1 不下溢"这条回归）
+print(list(reversed([])))
 l0 = []
 l0.reverse()
 print('empty reverse ok', l0)

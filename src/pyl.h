@@ -330,10 +330,12 @@ struct Iter     { GCObject h; Value src; int64_t pos; uint64_t gen; };
 // 按 kind 取用（fn/sentinel/its 全是 Value——trav 挂根）；strict 仅 zip。
 // 耗尽后恒停（不复位）；函数/谓词抛 StopIteration = 耗尽信号（CPython list(map(...)) 实测
 // 吞掉不传播——消费端把该 StopIteration 视作迭代结束）
-struct NatIter  { GCObject h; uint8_t kind;   // 1=map 2=filter 3=zip 4=callable
+struct NatIter  { GCObject h; uint8_t kind;   // 1=map 2=filter 3=zip 4=callable 5=enumerate 6=reversed
                   uint8_t strict;             // zip strict=（关键字实参，CPython 位置传 True 走可迭代检查报错）
                   Value fn;                   // map 变换 / filter 谓词（VAL_NONE=真值过滤）/ callable
                   Value sentinel;             // callable 形的停止值（== 比较）
+                  // 批次5E-#7：enumerate 的下一序号 / reversed 的当前下标（-1=耗尽）
+                  int64_t aux;
                   int32_t n;                  // 子迭代器个数
                   Value its[]; };
 inline Value* ni_its(NatIter* it) { return (Value*)((char*)it + sizeof(NatIter)); }
