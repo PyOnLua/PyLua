@@ -134,7 +134,7 @@ void arr_set_elem(VM& vm, Array* a, uint32_t i, Value v) {
     memcpy(p, &u, d.isz);
     return;
   }
-  int64_t smin = -(d.isz >= 8 ? ((int64_t)1 << 62) * 2 : ((int64_t)1 << (d.isz * 8 - 1)));
+  int64_t smin = (d.isz >= 8) ? INT64_MIN : -((int64_t)1 << (d.isz * 8 - 1));
   int64_t smax = (d.isz >= 8) ? INT64_MAX : ((int64_t)1 << (d.isz * 8 - 1)) - 1;
   if (x > smax) pyl_error(vm, EXC_OVERFLOW, "%s is greater than maximum", d.cname);
   if (x < smin) pyl_error(vm, EXC_OVERFLOW, "%s is less than minimum", d.cname);
@@ -150,6 +150,7 @@ bool arr_eq(VM& vm, Array* a, Array* b) {
   if (a == b) return true;
   if (a->size != b->size) return false;
   for (uint32_t i = 0; i < a->size; i++) {
+    if (i >= a->size || i >= b->size) return false;  // pyl_eq 可跑用户 __eq__ 并缩容任一表
     KeepRelease kr(vm);  // R19：元素装箱/pyl_eq __eq__ 可重入分配（水位在本轮取值之前）
     if (!pyl_eq(vm, arr_get_elem(vm, a, i), arr_get_elem(vm, b, i))) return false;
   }
@@ -265,6 +266,7 @@ static Value m_arr_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
     if (en > (int64_t)a->size) en = a->size;
   }
   for (int64_t i = st; i < en; i++) {
+    if (i < 0 || (uint32_t)i >= a->size) break;  // __eq__ 重入缩容：边界已失效
     KeepRelease kr(vm);  // R19：元素装箱/pyl_eq 可重入分配
     if (arr_elem_eq(vm, a, (uint32_t)i, MARG(1))) return pyl_int(vm, i);
   }
@@ -314,6 +316,7 @@ static Value m_arr_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
   for (uint32_t i = 0; i < a->size; i++) {
     KeepRelease kr(vm);  // R19：元素装箱/pyl_eq 可重入分配
     if (arr_elem_eq(vm, a, i, MARG(1))) {
+      if (i >= a->size) break;  // __eq__ 重入缩容：目标元素已被移走
       uint8_t isz = arr_itemsize(a);
       memmove(a->data + (size_t)i * isz, a->data + (size_t)(i + 1) * isz,
               (size_t)(a->size - i - 1) * isz);
@@ -327,6 +330,7 @@ static Value m_arr_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 static Value m_arr_reverse(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Array* a = (Array*)v_ptr(MSELF);
+  if (a->size < 2) return VAL_NONE;  // 空/单元素：旧版 a->size-1 无符号下溢 → 越界读写
   uint8_t isz = arr_itemsize(a);
   uint8_t tmp[8];
   for (uint32_t i = 0, j = a->size - 1; i < j; i++, j--) {
