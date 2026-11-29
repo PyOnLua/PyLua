@@ -54,6 +54,8 @@ struct RegexProg {
   Bitmap first_set{};              // 无前缀时的首字节候选集
   bool has_first_set = false;
   bool literal = false;            // 整个模式是纯字面量且无捕获组：search 免进匹配器
+  uint32_t fixed_len = 0;          // 定长模式：每次匹配消费的字节数（is_fixed）
+  bool is_fixed = false;           // 后顾据此直算唯一起点，免逐位置枚举 O(n²)
   // 预算模式：false = 搜索总额预算（无零宽结构的模式，单起点成本有界）
   bool per_start_reset = true;
 };
@@ -641,6 +643,49 @@ struct RParser {
   }
 };
 
+// 节点是否定长（所有匹配消费相同字节数）；是则写 *out
+static bool node_fixed_len(const RNode& n, uint32_t* out) {
+  switch (n.k) {
+    case RNode::CHAR: case RNode::CLASS: case RNode::ANY: *out = 1; return true;
+    case RNode::BACKREF: case RNode::COND: return false;
+    case RNode::SEQ: {
+      uint64_t s = 0;
+      for (const RNode& k : n.kids) {
+        uint32_t v = 0;
+        if (!node_fixed_len(k, &v)) return false;
+        s += v;
+        if (s > 0xFFFFFFu) return false;
+      }
+      *out = (uint32_t)s;
+      return true;
+    }
+    case RNode::ALT: {
+      if (n.kids.empty()) { *out = 0; return true; }
+      uint32_t v0 = 0;
+      if (!node_fixed_len(n.kids[0], &v0)) return false;
+      for (size_t i = 1; i < n.kids.size(); i++) {
+        uint32_t v = 0;
+        if (!node_fixed_len(n.kids[i], &v) || v != v0) return false;
+      }
+      *out = v0;
+      return true;
+    }
+    case RNode::GROUP:
+      if (n.kids.empty()) { *out = 0; return true; }
+      return node_fixed_len(n.kids[0], out);
+    case RNode::REPEAT: {
+      if (n.mx == 0xFFFFFFFFu || n.mn != n.mx) return false;
+      uint32_t c = 0;
+      if (!node_fixed_len(n.kids[0], &c)) return false;
+      uint64_t s = (uint64_t)c * n.mn;
+      if (s > 0xFFFFFFu) return false;
+      *out = (uint32_t)s;
+      return true;
+    }
+    default: *out = 0; return true;  // 锚点/前后顾：零宽
+  }
+}
+
 // ---------------- 发射 ----
 struct REmitter {
   RegexProg& prog;
@@ -738,6 +783,13 @@ struct REmitter {
           return;
         }
         prog.subs.push_back(std::move(sub));
+        {
+          uint32_t fl = 0;
+          if (node_fixed_len(nd.kids[0], &fl)) {
+            prog.subs.back().is_fixed = true;
+            prog.subs.back().fixed_len = fl;
+          }
+        }
         emit(R_LOOK, (uint32_t)prog.subs.size() - 1, nd.a);
         return;
       }
@@ -1033,8 +1085,18 @@ static bool rex_look(RexCtx& c, uint32_t pc, uint32_t sp) {
     m = rex_exec(sc, 0, sp);
     c.steps = sc.steps;
   } else {
-    // 后顾：任意起点尝试，要求子匹配恰在 sp 结束（变宽后顾为本引擎扩展）
-    for (uint32_t st = 0; st <= sp && !m; st++) {
+    // 后顾：定长子模式唯一起点 sp-len（旧版每个位置枚举并拷贝 caps → O(n²)）；
+    // 变宽后顾为本引擎扩展，仍需逐位置尝试。
+    uint32_t st_begin = 0, st_end = sp;
+    if (sub.is_fixed) {
+      if ((uint32_t)sp >= sub.fixed_len) {
+        st_begin = st_end = sp - sub.fixed_len;
+      } else {
+        st_begin = 1;
+        st_end = 0;  // 空区间：不可能匹配
+      }
+    }
+    for (uint32_t st = st_begin; st <= st_end && !m; st++) {
       int32_t snap2[512];
       for (uint32_t i = 0; i < ncap && i < 512; i++) snap2[i] = c.caps[i];
       sc.steps = c.steps; sc.depth = c.depth;
