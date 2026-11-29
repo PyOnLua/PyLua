@@ -1655,6 +1655,24 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
     }
     case PK_INT: {
       if (nargs == 0) return pyl_int(vm, 0);
+      if (nargs >= 2) {  // int(str, base)：旧版完全忽略 base，非十进制字面量一律按 base 10 报错
+        if (nargs > 2) pyl_error(vm, EXC_TYPE, "int() takes at most 2 arguments");
+        if (!(v_is_ptr(a0) && v_ptr(a0)->tt == T_STR))
+          pyl_error(vm, EXC_TYPE, "int() can't convert non-string with explicit base");
+        int64_t base = 0;
+        if (!v_as_int64(vm, vm.co->stack[args_base + 1], &base))
+          pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer",
+                    pyl_type_name(vm, vm.co->stack[args_base + 1]));
+        if (base != 0 && (base < 2 || base > 36))
+          pyl_error(vm, EXC_VALUE, "int() base must be >= 2 and <= 36, or 0");
+        Str* s = (Str*)v_ptr(a0);
+        bool ok = false;
+        BigInt* b = bi_from_int_literal(vm, s->data, s->len, (int)base, &ok);
+        if (!ok)
+          pyl_error(vm, EXC_VALUE, "invalid literal for int() with base %lld: '%s'",
+                    (long long)base, s->data);
+        return bi_canonical(vm, b);
+      }
       if (v_is_int(a0)) return a0;
       if (v_is_bigint(a0)) return a0;
       if (v_is_decimal(a0)) return dec_to_int(vm, (Decimal*)v_ptr(a0));

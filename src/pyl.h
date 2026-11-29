@@ -700,6 +700,7 @@ BigInt* bi_from_u64(VM& vm, uint64_t v);       // u64 正域（>INT64_MAX 唯一
 bool    bi_as_u64(BigInt* b, uint64_t* out);   // u64 正域读回（as_int_u64 槽内供；负/超域 false）
 BigInt* bi_from_dec(VM& vm, const char* s, uint32_t n, bool* ok);   // 十进制（含 ± 与 _）
 BigInt* bi_from_base(VM& vm, int base, const char* digits, uint32_t n);  // 2/8/10/16 无符号数字串
+BigInt* bi_from_int_literal(VM& vm, const char* s, uint32_t n, int base, bool* ok);  // int(str, base) 全串校验
 Str*    bi_to_str(VM& vm, BigInt* b);
 double  bi_to_double(VM& vm, BigInt* b);       // |v|≥1.8e308 抛 OverflowError
 Value   bi_canonical(VM& vm, BigInt* b);       // fits i64 → pyl_int；否则 BigInt 值
