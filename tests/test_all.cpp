@@ -753,6 +753,50 @@ static void test_bigint_oom() {
   mark("[bo] done\n");
 }
 
+// H14 清理登记表端到端：上面各 native 在 longjmp 落点由 CxxGuard 释放 C++ 容器/句柄。
+// 这里在"首个分配即失败"的硬 OOM 下逐个调用这些路径，锁三件事：不崩（清理不重复释放/不碰已弃栈）、
+// 抛的是 MemoryError 单例、落点恢复后 VM 仍可正常运行。泄漏量本身依赖 C++ 堆计数（不可移植），
+// 由人工用 build.sh + 分配失败扫描（tools/nth_sweep.py）复核，不在此断言。
+static void test_h14_oom_cleanup() {
+  mark("[h14] enter\n");
+  FailAlloc fa; fa.fail = 0;
+  VM* vm = vm_create(fa_alloc, &fa);
+  Dict* env = pyl_new_dict(*vm);
+  auto run = [&](const char* s) {
+    return pyl_run_source_env(*vm, s, (uint32_t)strlen(s), "<h14-oom>", env);
+  };
+  CHECK(run(
+            "import re, zlib, json, array\n"
+            "from decimal import Decimal\n"
+            "pat = re.compile('(a)(b)')\n"
+            "EVS = '1' + '+1' * 2000\n"
+            "def rx(): return re.search(pat, 'ab')\n"
+            "def dec(): return Decimal('1234567890123456789012345678901234567890.5')\n"
+            "def zl():\n"
+            "    return zlib.decompress(b'\\x1f\\x8b\\x08\\x00\\x00\\x00\\x00\\x00\\x00\\xff' + b'x' * 64)\n"
+            "def js(): return json.dumps({'k%03d' % i: [i] * 4 for i in range(200)}, sort_keys=True)\n"
+            "def ar(): return repr(array.array('i', list(range(2000))))\n"
+            "def hx(): return hex(1 << 20000)\n"
+            "def ev(): return eval(EVS)\n"
+            "def im():\n"
+            "    import absent_module_h14\n") == 0);
+  const char* names[] = {"rx", "dec", "zl", "js", "ar", "hx", "ev", "im"};
+  for (const char* nm : names) {
+    Value f;
+    CHECK(dict_get(*vm, env, v_ptrv(pyl_str_c(*vm, nm)), &f));
+    Value out;
+    (void)pyl_pcall(*vm, f, nullptr, 0, &out);  // 预热（zl/im 正常抛非 MemoryError；模块导入入缓存）
+    fa.fail = 1;
+    int rc = pyl_pcall(*vm, f, nullptr, 0, &out);
+    fa.fail = 0;
+    CHECK(rc == 1);
+    CHECK(out == vm->mem_err);
+    CHECK(run("assert 1 + 1 == 2\n") == 0);
+  }
+  vm_destroy(vm);
+  mark("[h14] done\n");
+}
+
 // 内联缓存侧表分配失败不抛 + 哑槽不得越界（2026-11-24；动态核验首战抓出的越界写）：
 // ics_at 在侧表分配失败时返回一格哑槽。首版返回 `&scratch[pcidx]`——指令下标 ≥1 的
 // 回填越过哑槽写到 VM 结构体之后（下标 1 正好覆盖紧随其后的 mem_err）。回归锁：
@@ -2887,6 +2931,7 @@ int main(int argc, char** argv) {
     {"strbuf_nofail", test_strbuf_nofail},
     {"oom_uncaught", test_oom_uncaught},
     {"bigint_oom", test_bigint_oom},
+    {"h14_oom_cleanup", test_h14_oom_cleanup},
     {"oom_pending", test_oom_pending_gc},
     {"ics_scratch_oom", test_ics_scratch_oom},
     {"gc_gray_skip", test_gc_gray_skip},

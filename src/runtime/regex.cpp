@@ -1382,6 +1382,7 @@ static Value re_do_match(VM& vm, Regex* re, Value subj, int mode) {
   const RegexProg* prog = (const RegexProg*)re->prog;
   SubjV sv = subj_view(vm, subj, "subject");
   std::vector<int32_t> caps(2 * (prog->ngroups + 1));
+  CxxGuard<std::vector<int32_t>> gcaps(vm, &caps);
   bool ok = false;
   if (sv.n < prog->min_len) return VAL_NONE;
   if (mode == 0 || mode == 2) {
@@ -1403,11 +1404,12 @@ static Value re_do_match(VM& vm, Regex* re, Value subj, int mode) {
   return make_match(vm, re, subj, caps.data());
 }
 
-// 全部匹配迭代（findall/finditer/sub/split 共用）
-static void re_iter_all(VM& vm, Regex* re, const SubjV& sv,
-                        const std::function<bool(const int32_t*, uint32_t)>& fn) {
+// 全部匹配迭代（findall/finditer/sub/split 共用；模板接收 lambda，免 std::function 类型擦除临时体）
+template <typename F>
+static void re_iter_all(VM& vm, Regex* re, const SubjV& sv, const F& fn) {
   const RegexProg* prog = (const RegexProg*)re->prog;
   std::vector<int32_t> caps(2 * (prog->ngroups + 1));
+  CxxGuard<std::vector<int32_t>> gcaps(vm, &caps);
   uint32_t pos = 0;
   while (pos <= sv.n) {
     // 保活表释放点：一个匹配一轮——回调里建的 Match 对象与回调产物在轮末放掉
@@ -1807,10 +1809,13 @@ void re_free_prog(void* prog) { delete (RegexProg*)prog; }
 Value re_compile_wrapped(VM& vm, Value pat, uint32_t flags) {
   SubjV pv = subj_view(vm, pat, "pattern");
   RParser parser(pv.p, pv.n, flags);
+  CxxGuard<RParser> gparser(vm, &parser);
   RNode ast;
+  CxxGuard<RNode> gast(vm, &ast);
   // 解析失败 / 发射越界的统一报错口（公共实身 pyl_throw_module_exc；bytes 模式错误消息不带原文——回落消息恒不带 pattern 上下文，故 exc_msg 显式分传）
   auto throw_re_error = [&](const std::string& msg) {
     std::string m = msg;
+    CxxGuard<std::string> gm(vm, &m);
     if (!pv.is_b) m += " in pattern: " + std::string(pv.p, pv.n);
     pyl_throw_module_exc(vm, "_re", "error", "invalid regex: %s", msg.c_str(), m.c_str());
   };
@@ -1820,21 +1825,28 @@ Value re_compile_wrapped(VM& vm, Value pat, uint32_t flags) {
   re->pattern = VAL_NONE;  // 先清字段（trav 安全）
   re->prog = nullptr;
   Rooted<Regex*> rre(vm, re);
+  struct ProgOwner {
+    RegexProg* p = nullptr;
+    ~ProgOwner() { delete p; }
+  } po;
+  CxxGuard<ProgOwner> gpo(vm, &po);
   RegexProg* prog = new RegexProg();
+  po.p = prog;
   prog->flags = parser.cur_flags;  // 含内联全局标志
   prog->ngroups = parser.ngroups;
   prog->names = parser.names;
   REmitter em(*prog);
+  CxxGuard<REmitter> gem(vm, &em);  // pending_jmps/err 随 longjmp 出口释放
   em.node(ast);
   em.emit(R_MATCH);
-  if (!em.ok) {  // 发射总量越界（RE_PROG_MAX）：半成品 prog 先释放再报（裸 new 无根）
-    delete prog;
+  if (!em.ok) {  // 发射总量越界（RE_PROG_MAX）：半成品 prog 由 ProgOwner 在 longjmp 出口释放
     throw_re_error(em.err);
   }
   re_compute_info(*prog, ast);
   re->pattern = pat;
   re->flags = flags;
   re->prog = prog;
+  po.p = nullptr;  // 所有权移交 Regex（GC free 回调 delete）
   return v_ptrv(re);
 }
 

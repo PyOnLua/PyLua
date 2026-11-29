@@ -493,10 +493,12 @@ static Value loc_getpreferredencoding(VM& vm, uint32_t args_base, int nargs, Dic
 
 static bool init_venv_impl(VM& vm, const char* root) {
   std::string cfg_path = std::string(root) + "/pyvenv.cfg";
+  CxxGuard<std::string> gcfg(vm, &cfg_path);  // 下方 sys 落表会分配/触发 GC（OOM longjmp）
   uint32_t len = 0;
   char* txt = pyl_read_file(cfg_path.c_str(), &len);
   if (!txt) return false;  // 非 venv 目录——静默（启动探测的常态路径）
   std::string home;
+  CxxGuard<std::string> ghome(vm, &home);
   bool include_system = false;
   {
     std::string body(txt, len);
@@ -522,6 +524,7 @@ static bool init_venv_impl(VM& vm, const char* root) {
   namespace fs = std::filesystem;
   const char* TAILS[2] = {"Lib/site-packages", "lib/site-packages"};
   std::vector<std::string> adds;
+  CxxGuard<std::vector<std::string>> gadds(vm, &adds);
   // 每 root 只取首个命中形态：大小写不敏感 FS（Win）下 Lib/ 与 lib/ 同目录，多形态同命中会把同一 site-packages 加两遍（字面查重拦不住大小写异形）
   std::error_code fec;
   for (const char* t : TAILS) {
@@ -577,6 +580,7 @@ static Value sys_init_venv(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_error(vm, EXC_TYPE, "_init_venv expects str path");
   Str* root = (Str*)v_ptr(ARG(0));
   std::string r(root->data, root->len);
+  CxxGuard<std::string> gr(vm, &r);  // init_venv_impl 落表分配可 longjmp
   if (!init_venv_impl(vm, r.c_str()))
     pyl_error(vm, EXC_VALUE, "_init_venv: no pyvenv.cfg under '%s'", r.c_str());
   return VAL_NONE;
@@ -1184,6 +1188,7 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
         RootScope scope(vm);
         struct KV { Str* k; Value key; };
         std::vector<KV> kvs;
+        CxxGuard<std::vector<KV>> gkvs(vm, &kvs);  // 值递归/strvalue 重入可 longjmp
         kvs.reserve(d->elive);
         for (uint32_t k = 0; k < d->esize; k++) {
           KeepRelease kr(vm);  // 保活表释放点：一个条目一轮（键与键串已由 scope 显式挂根）
@@ -1558,9 +1563,11 @@ static Value os_listdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
 #else
   fs::path fp = dirarg ? fs::path(path_narrow(dirarg)) : fs::path(".");
 #endif
+  CxxGuard<fs::path> gfp(vm, &fp);
   if (!fs::is_directory(fp, ec)) pyl_os_error(vm, ec ? ec_errno(ec) : ENOTDIR, dirarg);
   Rooted<List*> l(vm, pyl_new_list(vm));
   std::vector<std::string> names;  // 目录句柄存活期间不产生 GC 对象 → 先收集再入表
+  CxxGuard<std::vector<std::string>> gnames(vm, &names);  // 入表分配可 longjmp（名单可达 MB 级）
   for (fs::directory_iterator it(fp, ec), end; !ec && it != end; it.increment(ec)) {  // nokeep: 只做路径转码并建串，建出的串随即入列表
 #ifdef _WIN32
     names.push_back(wide_result_u8(it->path().filename().wstring()));

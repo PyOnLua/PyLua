@@ -2737,6 +2737,7 @@ static Proto* eval_src_or_fn(VM& vm, Value srcv, bool eval_mode, const char* chu
   if (v_is_ptr(srcv) && v_ptr(srcv)->tt == T_STR) {
     Str* src = (Str*)v_ptr(srcv);
     std::string source(src->data, src->len);
+    CxxGuard<std::string> gsource(vm, &source);  // pyl_compile 语法错/编译 OOM 走 longjmp
     if (eval_mode) source = "return (" + source + ")";
     return pyl_compile(vm, source.data(), (uint32_t)source.size(), chunk, "__main__");
   }

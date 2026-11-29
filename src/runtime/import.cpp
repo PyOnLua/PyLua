@@ -107,6 +107,7 @@ static Module* import_pil_module(VM& vm, Str* name, const std::string& path) {
     pyl_error(vm, EXC_IMPORT, "loadlib: could not load library '%s': %s",
               path.c_str(), errbuf[0] ? errbuf : "unknown error");
   std::string sym = "pyl_module_";
+  CxxGuard<std::string> gsym(vm, &sym);  // 符号探测/入口执行失败 longjmp
   for (uint32_t i = 0; i < name->len; i++)
     sym.push_back(name->data[i] == '.' ? '_' : name->data[i]);
   void* fn = pyl_dylib_sym(lib, sym.c_str());
@@ -133,10 +134,12 @@ static Module* import_pil_module(VM& vm, Str* name, const std::string& path) {
   {
     // 父包挂接：与 .pyl 路径同待遇（import a.b 绑定 a 的语义基础）
     std::string full(name->data, name->len);
+    CxxGuard<std::string> gfull(vm, &full);  // ensure_package 递归导入可 longjmp
     size_t dot = full.rfind('.');
     if (dot != std::string::npos) {
       std::string parent = full.substr(0, dot);
       std::string seg = full.substr(dot + 1);
+      CxxGuard<std::string> gparent(vm, &parent), gseg(vm, &seg);
       Module* pm = ensure_package(vm, parent.c_str());
       pyl_setattr(vm, v_ptrv(pm), pyl_str_c(vm, seg.c_str()), out);
     }
@@ -266,9 +269,11 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
   {
     // 父包挂接：a.b 加载后，包 a 获得 attr b（import a.b 绑定 a 的语义基础）
     std::string full(name->data, name->len);
+    CxxGuard<std::string> gfull3(vm, &full);  // ensure_package 递归导入/pyl_setattr 可 longjmp
     size_t dot = full.rfind('.');
     if (dot != std::string::npos) {
       std::string parent = full.substr(0, dot);
+      CxxGuard<std::string> gparent3(vm, &parent);
       pseg = pyl_str_c(vm, full.substr(dot + 1).c_str());
       scope.keep(v_ptrv(pseg));
       pm = ensure_package(vm, parent.c_str());
@@ -415,6 +420,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
   for (const char* ext : SRC_EXTS) {  // ①-④ 源码：两后缀 × 两形态 // nokeep: zip 查找 / 读取不跑用户代码（分类器保守判重入）
     for (int form = 0; form < 2 && !src; form++) {  // 0=目录包（包优先） 1=模块文件 // nokeep: zip 查找 / 读取不跑用户代码（分类器保守判重入）
       std::string ent = form == 0 ? rel + "/__init__" + ext : rel + ext;
+      CxxGuard<std::string> gent(vm, &ent);  // zip 读取/解包失败可抛
       for (auto& r : roots) {  // nokeep: zip 查找 / 读取不跑用户代码（分类器保守判重入）
         from_archive = is_plz_root(r);
         src = from_archive
@@ -467,6 +473,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
       if (!from_archive && !plc_path.empty() && plc_cache_enabled()) {
         size_t sl = found.find_last_of("/\\");
         std::string dir = sl == std::string::npos ? std::string(".") : found.substr(0, sl);
+        CxxGuard<std::string> gdir(vm, &dir);
         if (!plc_dir_remembered_bad(dir)) {
           bool ok = pyl_serialize(vm, p, plc_path.c_str(), false, false);  // v7 加密，保行号
           if (!ok) plc_remember_bad(dir);  // 只读目录/权限——记住，不再反复试
@@ -555,6 +562,7 @@ Str* pyl_resolve_import(VM& vm, Str* name) {
   if (ci && ci->proto && ci->proto->module_name) mod = ci->proto->module_name->data;
   std::string base;
   std::string m(mod ? mod : "");
+  CxxGuard<std::string> gbase(vm, &base), gm(vm, &m);
   if (!m.empty() && m != "__main__") {
     size_t last = m.rfind('.');
     base = last == std::string::npos ? "" : m.substr(0, last);
@@ -565,6 +573,7 @@ Str* pyl_resolve_import(VM& vm, Str* name) {
   }
   std::string rest(name->data + level, name->len - level);
   std::string full;
+  CxxGuard<std::string> grest(vm, &rest), gfull(vm, &full);
   if (base.empty()) full = rest;
   else full = rest.empty() ? base : base + "." + rest;
   if (full.empty())
