@@ -145,6 +145,15 @@ static bool exc_linked(VM& vm, Value exc, const char* key) {
   Value d;
   return in->attrs && dict_get_str(vm, in->attrs, pyl_str_c(vm, key), &d);
 }
+// PEP 479：StopIteration 逃出生成器/协程帧 → RuntimeError（原异常挂 __cause__/__context__）。
+// 旧版内联 resume 直接原样上抛，而 list() 走 pyl_resume 时又被 pyl_iternext 当耗尽吞掉——两条消费路径行为不一致。
+static Value gen_stopiter_to_runtime(VM& vm, Value exc) {
+  if (!exc_is(vm, exc, EXC_STOPITER)) return exc;
+  Value re = pyl_make_exc(vm, EXC_RUNTIME, "generator raised StopIteration");
+  exc_link(vm, re, "__cause__", exc);
+  exc_link(vm, re, "__context__", exc);
+  return re;
+}
 
 // ---- 装载期守护锚 ----
 // CLI 顶层一次性锚：recover==null 的致命上抛（bootstrap/编译窗 OOM）跳回 CLI 干净致命错出口。
@@ -2039,6 +2048,7 @@ static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** ba
     if (ci == &vm.co->base_ci && vm.inl_top && vm.inl_top->gen == vm.co) {
       InlineResume* ir = vm.inl_top;
       Coroutine* gen = vm.co;
+      vm.err = gen_stopiter_to_runtime(vm, vm.err);  // PEP 479：内联路径同 pyl_resume 口径
       gen->status = CO_DEAD;
       gen->err_flag = 1;
       gen->yield_value = vm.err;
@@ -3851,6 +3861,7 @@ Coroutine* pyl_new_coroutine(VM& vm, Value func, List* args) {
 // 生成器/协程死亡出口公共体（pyl_resume 四处：未启动 throw 注入 / 首帧 bind_args错误 / 未捕获错误传播 / 正常耗尽）
 static Value co_die_exit(VM& vm, Coroutine* co, Coroutine* caller, ResumeFrame* prev,
                          Value val, bool err, bool* errored) {
+  if (err) val = gen_stopiter_to_runtime(vm, val);  // PEP 479：生成器体内逃出的 StopIteration
   co->status = CO_DEAD;
   co->yield_value = val;
   gc_barrier(vm, (GCObject*)co, val);
