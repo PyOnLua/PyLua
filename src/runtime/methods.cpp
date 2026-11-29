@@ -1112,6 +1112,8 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Value* titem = ti->items;
   Value* tkey = tk->items;
   memcpy(items, l->items, sz * sizeof(Value));  // 快照（此处无用户代码窗口）
+  // 建表期间的分配可触发 minor 把 snap 晋升为老年代：快照写入须补写屏障
+  for (uint32_t i = 0; i < sz; i++) gc_barrier(vm, (GCObject*)snap, items[i]);
   // key 函数/比较器可能抛异常（longjmp）：缓冲为 GC 托管 List（无需手清），水位在重抛前退回（防过度保活）——setjmp 两路出口统一走下方 unpin_frame
   jmp_buf sort_jb;
   jmp_buf* volatile saved_recover = vm.recover;
@@ -1131,6 +1133,8 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     // 写屏障（已知问题.md：List 晋升后会收走年轻 key）——pyl_call 收养进保活表的 key 恰好掩护了它。
     for (uint32_t i = 0; i < sz; i++) {
       keys[i] = keyf == VAL_NONE ? items[i] : pyl_call(vm, keyf, &items[i], 1);
+      // keys_l 可能在 key 回调触发的 minor 中被晋升：写入年轻 key 须补屏障
+      gc_barrier(vm, (GCObject*)keys_l, keys[i]);
       if (l->size != sz) pyl_error(vm, EXC_VALUE, "list modified during sort");
     }
     // ---- Timsort 主干：run 检测 + minrun + 二分插入扩展 + run 栈自然归并 ----
@@ -1186,6 +1190,11 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
         }
         while (b > 0) { k--; b--; items[k] = titem[b]; keys[k] = tkey[b]; }
         // A 剩余头部原位
+      }
+      // 归并跨表搬移：年轻值可能从已登记的源表进入未登记的目标表——整段补写屏障
+      for (uint32_t m3 = lo; m3 < hi; m3++) {
+        gc_barrier(vm, (GCObject*)snap, items[m3]);
+        gc_barrier(vm, (GCObject*)keys_l, keys[m3]);
       }
       run_len[n] = lenA + lenB;
       for (int m2 = n + 1; m2 + 1 < nruns; m2++) {  // 栈压缩
