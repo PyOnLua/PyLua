@@ -3219,7 +3219,10 @@ struct Codegen {
             }
             continue;  // 星号自身必匹配（长度检查已过）
           }
-          fs->emit(mk_iAsBx(OP_LOADI, idx, pos));
+          // 星号前的元素按正向下标；星号后的元素按负向下标（旧版沿用 pos → 错取星后剩余段开头）
+          int p = pos;
+          if (star_i >= 0 && (int)i > star_i) p = (int)i - star_i - 1 - nafter;
+          fs->emit(mk_iAsBx(OP_LOADI, idx, p));
           fs->emit(mk_iABC(OP_GETTABLE, idx, f, idx));
           gen_pattern(fs, el, idx, fails);
           if (err.msg.size()) return;
