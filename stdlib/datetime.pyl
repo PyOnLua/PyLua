@@ -186,6 +186,8 @@ class datetime:
         return us
     @staticmethod
     def _from_total_us(us, tz):
+        if tz is not None:
+            us = us + getattr(tz, '_offset', 0)  # aware：绝对微秒 → 当地墙钟（旧版漏加回 → 整体偏移一个时区）
         days, rem = divmod(us, _US_DAY)
         y, m, d = _civil_from_days(days)
         secs, mus = divmod(rem, 1000000)
