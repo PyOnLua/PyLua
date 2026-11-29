@@ -936,7 +936,8 @@ static uint64_t hash_plain(VM& vm, Value v) {
 
 // 扩容/压缩：重建条目块与索引表。不跑用户代码（见哈希备注注）；新块建好才释放旧块——分配失败抛错时字典原样
 static void dict_rehash(VM& vm, Dict* d, uint32_t new_ecap) {
-  while (new_ecap <= d->esize) new_ecap *= 2;
+  // 容量只需覆盖存活条目（压实后 esize=elive）；按 esize 判会因尾部存活墓碑而多余翻倍
+  while (new_ecap <= d->elive) new_ecap *= 2;
   Entry* oe = d->entries;
   uint64_t* om = dict_memo(d);
   uint32_t nicap = 8;
