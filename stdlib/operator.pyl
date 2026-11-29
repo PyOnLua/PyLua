@@ -81,10 +81,14 @@ abs_ = _abs_impl
 pow = pow_
 countOf = count_of
 indexOf = index_of
-def index(a):  # CPython operator.index：只收整数语义对象（__index__）
-    if isinstance(a, float):
-        raise TypeError("'float' object cannot be interpreted as an integer")
-    return int(a)
+def index(a):  # CPython operator.index：只收整数语义对象（int/bool/__index__）
+    if isinstance(a, bool):
+        return 1 if a else 0
+    if isinstance(a, int):
+        return a
+    if getattr(type(a), '__index__', None) is not None:
+        return a.__index__()
+    raise TypeError("'" + type(a).__name__ + "' object cannot be interpreted as an integer")
 def inv(a): return ~a                 # invert 的别名
 def getitem(ob, k): return ob[k]
 def call(ob, *a, **kw): return ob(*a, **kw)
