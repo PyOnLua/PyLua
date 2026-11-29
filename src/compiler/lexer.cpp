@@ -13,16 +13,18 @@ Lexer::Lexer(VM& v, const char* s, uint32_t n, const char* name)
     pos = 3;
     col_origin = 3;  // 行 1 列号起点偏移（BOM 不计列）
   }
+  line_starts.reserve(64);
+  line_starts.push_back(col_origin);
+  for (uint32_t i = col_origin; i < n; i++)
+    if (s[i] == '\n') line_starts.push_back(i + 1);
 }
 
-// 当前列号（1 基）：自 pos 回扫至行首（\n 或 col_origin）；O(行长)，仅诊断路径
+// 当前列号（1 基）：二分定位行首（O(log 行数)）
 uint16_t Lexer::tok_col() {
-  uint32_t p = pos;
-  uint32_t c = 1;
-  while (p > col_origin && src[p - 1] != '\n') {
-    p--;
-    c++;
-  }
+  if (line_starts.empty() || pos < line_starts[0]) return 1;
+  auto it = std::upper_bound(line_starts.begin(), line_starts.end(), pos);
+  uint32_t start = *(it - 1);
+  uint32_t c = pos - start + 1;
   return (uint16_t)(c > 0xFFFF ? 0xFFFF : c);
 }
 
