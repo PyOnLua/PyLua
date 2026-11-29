@@ -2224,6 +2224,9 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw, uint32_t
 // ============================================================
 // 异常回溯：查零开销异常表；命中返回 true 并设置入口状态
 // ============================================================
+// 前向声明（定义在调度循环出口；unwind_find 的内联边界与批次5D 切回点先用到）
+static inline void keep_layer_restore(VM& vm, uint32_t mark0, uint32_t depth0);
+
 static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** base_io,
                         Proto** proto_io, Instruction** pc_io) {
   // 【隐式不变量声明（2026-11-23 审计）】下方沿途使用/尾端写出的 ci->base 派生
@@ -2235,6 +2238,29 @@ static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** ba
   for (;;) {
     CallInfo* ci = vm.co->ci;
     if (ci == entry_ci) return false;  // 本层 execute 责任边界
+    // 批次5D：内联 resume 边界——本 co 是被内联的生成器且帧已全弹到 base_ci，说明异常
+    // 逃出了生成器。置生成器 DEAD（yield_value 存异常，同 co_die_exit 错误路径），切回
+    // 调用方，err_pending 保持 1 继续在调用方帧链上找 handler（找不到就弹到 entry_ci 上抛）
+    if (ci == &vm.co->base_ci && vm.inl_top && vm.inl_top->gen == vm.co) {
+      InlineResume* ir = vm.inl_top;
+      Coroutine* gen = vm.co;
+      gen->status = CO_DEAD;
+      gen->err_flag = 1;
+      gen->yield_value = vm.err;
+      gc_barrier(vm, (GCObject*)gen, gen->yield_value);
+      gen->pending_exc = VAL_NONE;
+      gen->resume_arg = VAL_NONE;
+      gen->gen_func = VAL_NONE;
+      gen->gen_args = nullptr;
+      vm.inl_n--;
+      vm.inl_top = ir->prev;
+      vm.resume_top = ir->rf.prev;
+      Coroutine* caller = gen->prev;
+      caller->status = CO_RUNNING;
+      vm.co = caller;
+      keep_layer_restore(vm, ir->rf.keep_mark0, ir->rf.exec_depth0);
+      continue;  // 回到循环顶部：ci 取调用方当前帧，继续 unwind
+    }
     Proto* p = ci->proto;
     if (p) {
       uint32_t fault = (uint32_t)(ci->saved_pc - p->code) - 1;
@@ -2385,9 +2411,59 @@ static inline Str* kname(VM& vm, Proto* p, uint32_t idx) {
   return (Str*)v_ptr(kv);
 }
 
+// 内联 resume 准入（2026-11-29，批次5D）：for/FORITER 消费的迭代器可否原地 resume。
+// 只放行**已启动**的纯脚本生成器（pc 非空、状态 SUSPENDED、无 throw/close 待注入）：
+// 首帧 bind_args（含默认值 thunk / 半压帧回滚）风险面太大，留原 pyl_resume 嵌套路径
+// ——N 元素只付 1 次，收益几乎不减。true 时在 *ir 填好边界并已完成切换
+static inline bool inl_resume_begin(VM& vm, Coroutine* g, Instruction* pc_at, uint8_t reg,
+                                    InlineResume** ir_out) {
+  if (g->status != CO_SUSPENDED || !g->pc || g->pending_exc != VAL_NONE) return false;
+  if (vm.inl_n >= (uint32_t)(sizeof(vm.inl_pool) / sizeof(vm.inl_pool[0]))) return false;
+  if (g->gen_func != VAL_NONE) return false;  // 首帧（懒启动未消费）留原嵌套路径
+  InlineResume* ir = &vm.inl_pool[vm.inl_n++];
+  ir->prev = vm.inl_top;
+  ir->gen = g;
+  ir->caller_pc = pc_at;
+  ir->reg = reg;
+  ir->rf.prev = vm.resume_top;
+  ir->rf.native_depth = vm.native_depth;
+  ir->rf.co = g;
+  ir->rf.caller = vm.co;
+  ir->rf.keep_mark0 = vm.keep_mark;
+  ir->rf.exec_depth0 = vm.exec_depth;
+  vm.resume_top = &ir->rf;
+  vm.inl_top = ir;
+  g->prev = vm.co;
+  vm.co->status = CO_NORMAL;
+  g->status = CO_RUNNING;
+  vm.co = g;
+  g->resume_arg = VAL_NONE;
+  *ir_out = ir;
+  return true;
+}
+
+// 内联 resume 切回（生成器 yield / 耗尽 / 异常三种出口共用）。返回后调用方帧已恢复，
+// 由调用方把 pc/base/ci 三个局部重新对齐：pc_at 已在 begin 时存好
+// has_value=true → 命中：值写回 R[reg]、pc 前进一格跳过 JMP；false → 耗尽：pc 停住落入 JMP
+static inline void inl_resume_end(VM& vm, InlineResume* ir, bool has_value, Value v) {
+  Coroutine* g = ir->gen;
+  vm.inl_n--;
+  vm.inl_top = ir->prev;
+  vm.resume_top = ir->rf.prev;
+  Coroutine* caller = g->prev;
+  caller->status = CO_RUNNING;
+  vm.co = caller;
+  keep_layer_restore(vm, ir->rf.keep_mark0, ir->rf.exec_depth0);
+  if (has_value) caller->ci->base[ir->reg] = v;  // 跨 co 栈写：值即将由调用方帧持有
+}
+
 static Value pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
   vm.reentry_seq++;  // 传不钉契约：自此可能跑脚本（指令尾 gc_check 可重入）
   uint32_t pause_depth0 = vm.pause_n;  // GcPause 登记栈的本层水位：落点弹回这里、出口断言回到这里
+  // 内联 resume 池的本层水位（批次5D）：longjmp 会跳过内联切回点的 inl_n--，落点按此行恢复
+  uint32_t inl_n0 = vm.inl_n;
+  InlineResume* inl_top0 = vm.inl_top;
+  ResumeFrame* resume_top0 = vm.resume_top;
   CallInfo* ci = vm.co->ci;
   Proto* proto = ci->proto;
   Value* base = ci->base;
@@ -2400,7 +2476,14 @@ static Value pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
     // 本层之下被 longjmp 抛弃的帧里来不及析构的 GcPause 一并作废，禁 GC 计数恢复到进入时的值
     pyl_gc_pause_land(vm, pause_depth0);
     pyl_sb_cleanup(vm, &rec);  // P1-2：本层登记的半成品 StrBuf 确定性释放（先于回溯）
+    // 🔴内联 resume 边界不能在此无条件弹掉（批次5D 首版实锤）：生成器内 try 捕获的异常
+    // 同样 longjmp 到这里，unwind 命中生成器自己的 handler 后内联仍有效——无条件清 pool
+    // 会让随后的 YIELD 走 longjmp 分支去跳一个从未 setjmp 过的 jb（段错误）。
+    // 由 unwind_find 的内联边界分支负责"穿过边界时弹出"，此处只在整体失败退出时复原
     if (unwind_find(vm, entry_ci, &ci, &base, &proto, &pc)) { keep_trim(vm); goto enter_loop; }
+    vm.inl_n = inl_n0;  // 本层整体退出：池水位与伪 resume_top 一并复原
+    vm.inl_top = inl_top0;
+    vm.resume_top = resume_top0;
     vm.recover = saved_recover;
     vm.err_pending = 1;
     pyl_gc_pause_exit_check(vm, pause_depth0, "pylV_execute");
@@ -3407,6 +3490,24 @@ enter_loop:;
         if (tn > 0) { if (tn > (int)sizeof(tb) - 1) tn = (int)sizeof(tb) - 1; _write(2, tb, (unsigned)tn); }
       }
 #endif
+      // 批次5D：内联 resume 的生成器耗尽——帧已全弹到 base_ci，切回调用方（等价 FORITER
+      // 返回 false：pc 停在 caller_pc，落入紧随的 JMP exit）。返回值不用（for 耗尽无值）
+      if (co->ci == &co->base_ci && vm.inl_top && vm.inl_top->gen == co) {
+        InlineResume* ir = vm.inl_top;
+        co->status = CO_DEAD;
+        co->err_flag = 0;
+        co->yield_value = VAL_NONE;
+        co->pending_exc = VAL_NONE;
+        co->resume_arg = VAL_NONE;
+        co->gen_func = VAL_NONE;
+        co->gen_args = nullptr;
+        inl_resume_end(vm, ir, false, VAL_NONE);
+        ci = vm.co->ci;
+        base = ci->base;
+        proto = ci->proto;
+        pc = ir->caller_pc;
+        VM_BREAK();
+      }
       if (co->ci == entry_ci || co->ci == &co->base_ci) {
         vm.recover = saved_recover;
         pyl_gc_pause_exit_check(vm, pause_depth0, "pylV_execute");
@@ -3763,6 +3864,18 @@ enter_loop:;
           }
         }
       }
+      // 批次5D：纯脚本生成器内联 resume——免嵌套调度循环 + setjmp/longjmp（每元素一次）
+      {
+        Value itv = R(i_a(inst));
+        if (v_is_ptr(itv) && v_ptr(itv)->tt == T_COROUTINE) {
+          Coroutine* g = (Coroutine*)v_ptr(itv);
+          InlineResume* ir = nullptr;
+          if (inl_resume_begin(vm, g, pc, _b, &ir)) {
+            pc = g->pc;  // 从挂起点续跑（VM_BREAK 的 SYNC 重取 ci/base/proto 为生成器帧）
+            VM_BREAK();
+          }
+        }
+      }
       if (pyl_iternext(vm, R(i_a(inst)), &out, _b)) {  // B 轨 dst：命中写 out（shrink 轮实踩位）
         pc += 1;  // 有值：跳过随后的 JMP，进入循环体
       }
@@ -3841,6 +3954,17 @@ enter_loop:;
       }
       // 通用模式：R[A] = FORPREP 物化的迭代器（T_ITER / 实例 / 惰性迭代器等——
       // pyl_iternext 按位型内部分派，与旧 FORITER 完全同律）
+      {
+        // 批次5D：纯脚本生成器内联 resume（同 FORITER 分支）
+        if (v_is_ptr(itv) && v_ptr(itv)->tt == T_COROUTINE) {
+          Coroutine* g = (Coroutine*)v_ptr(itv);
+          InlineResume* ir = nullptr;
+          if (inl_resume_begin(vm, g, pc, _b, &ir)) {
+            pc = g->pc;  // 从挂起点续跑（VM_BREAK 的 SYNC 重取 ci/base/proto）
+            VM_BREAK();
+          }
+        }
+      }
       Value out = VAL_NONE;
       if (pyl_iternext(vm, itv, &out, _b)) {  // B 轨 dst：命中写 out（shrink 轮实踩位）
         pc += 1;  // 有值：跳过随后的 JMP（exit）
@@ -3890,6 +4014,18 @@ enter_loop:;
       co->yield_value = R(i_a(inst));
       gc_barrier(vm, (GCObject*)co, co->yield_value);  // OLD 挂起协程持幼年值（v0.10）
       co->err_flag = 0;
+      // 批次5D：内联 resume——不 longjmp，原地切回调用方帧继续同一调度循环
+      if (vm.inl_top && vm.inl_top->gen == co && vm.resume_top == &vm.inl_top->rf) {
+        InlineResume* ir = vm.inl_top;
+        Value yv = co->yield_value;
+        co->yield_value = VAL_NONE;  // 交棒：值由调用方帧持有（先取后清，见 inl_resume_end）
+        inl_resume_end(vm, ir, true, yv);
+        ci = vm.co->ci;  // 调用方帧（原 FORITER/FORLOOP 所在 ci）
+        base = ci->base;
+        proto = ci->proto;
+        pc = ir->caller_pc + 1;  // 命中：跳过紧随的 JMP，进入循环体
+        VM_BREAK();
+      }
       Coroutine* caller = co->prev;
       caller->status = CO_RUNNING;
       vm.co = caller;

@@ -675,6 +675,22 @@ struct ResumeFrame {
   uint32_t keep_mark0, exec_depth0;
 };
 
+// 内联 resume 边界（2026-11-29，批次5D）：for/FORITER 消费**已启动**的纯脚本生成器时，
+// 不压 ResumeFrame + setjmp + 嵌套 pylV_execute，而在当前调度循环里原地切 vm.co/pc/ci。
+// 每取一个元素省一次 setjmp/longjmp + 一次嵌套调度循环进出。
+// 🔴必须放 VM 池（不能放 VM_CASE 块局部）：continue/goto 后块作用域结束，栈槽会被后续
+// 指令复用——而切回点是"后来的指令"，届时读到的是垃圾。同 GcPauseRec 的池化理由
+// （2026-11-25 GcPause 轮）。
+// 🔴生命周期与 longjmp：池用栈式 inl_n 分配，longjmp 跳过的 pop 由调度循环落点按
+// 进入时的 inl_n0 恢复（同 pause_n 处理）
+struct InlineResume {
+  InlineResume* prev;      // 外层内联（嵌套 for 消费生成器 LIFO）
+  ResumeFrame rf;          // 伪 ResumeFrame：jb 不用，仅 native_depth/co/caller/keep 语义
+  Coroutine* gen;          // 被内联的生成器
+  Instruction* caller_pc;  // 调用方 FORITER/FORLOOP 执行时的 pc（已指向紧随的 JMP exit）
+  uint8_t reg;             // 调用方接收槽（命中写 R[reg]）
+};
+
 // 禁 GC 守卫的登记项（2026-11-25，GcPause；内存管理 §9）：记"入栈时的计数"与登记时的恢复点
 //（只用于诊断）。登记项放在 VM 自己的数组里，不放守卫对象里——落点恢复时不读已被 longjmp
 // 抛弃的栈帧
@@ -751,6 +767,10 @@ struct VM {
   // 协程机制
   ResumeFrame* resume_top;
   uint32_t native_depth;         // pyl_call 嵌套深度（跨 native yield 守卫）
+  // 内联 resume（2026-11-29，批次5D）：池 + 栈式深度（见 InlineResume 注）
+  InlineResume* inl_top;
+  uint32_t inl_n;
+  InlineResume inl_pool[16];
   uint32_t call_depth_max;
                                   // 调用尾闸门据此判定——采样以安全点为节拍，启用期不得跳过
   char scratch[2][96];           // 类型名等临时缓冲
