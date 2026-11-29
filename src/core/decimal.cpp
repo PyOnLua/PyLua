@@ -537,7 +537,7 @@ static BigInt* dec_bi_from_parsed(VM& vm, const DecParsed& p, bool keep_frac) {
   std::string s;
   if (p.neg) s.push_back('-');
   if (p.exp10 >= 0) {
-    constexpr int64_t DEC_MAX_EXPAND_DIGITS = 1000000;
+    constexpr int64_t DEC_MAX_EXPAND_DIGITS = 4000000;
     if (p.exp10 > DEC_MAX_EXPAND_DIGITS - (int64_t)p.digits.size())
       pyl_error(vm, EXC_OVERFLOW, "decimal: exponent too large to expand to an integer");
     s += p.digits + std::string((size_t)p.exp10, '0');
@@ -565,6 +565,20 @@ uint64_t dec_hash(VM& vm, Decimal* dec) {
   DecParsed p = dec_parse_sci(scis);
   mpd_free(scis);
   if (p.special) return dec_mix64(0x7FF0000000000000ull);  // 防御（Inf 已处理）
+  // 小数形但实为整数（尾零）：先归一到 bigint 哈希，否则 '...000.0' 与同值 int 哈希不等
+  if (p.exp10 < 0) {
+    int64_t k = -p.exp10;
+    std::string digs0 = p.digits;
+    while (k > 0 && digs0.size() > 1 && digs0.back() == '0') { digs0.pop_back(); k--; }
+    if (k == 0) {
+      DecParsed q = p;
+      q.digits = digs0;
+      q.exp10 = 0;
+      BigInt* b = dec_bi_from_parsed(vm, q, false);
+      Rooted<BigInt*> rb(vm, b);
+      return pyl_hash(vm, bi_canonical(vm, b));
+    }
+  }
   if (p.exp10 >= 0) {  // 整值 → bigint → pyl_hash
     BigInt* b = dec_bi_from_parsed(vm, p, false);
     Rooted<BigInt*> rb(vm, b);
