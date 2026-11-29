@@ -3392,6 +3392,18 @@ static Value slice_container(VM& vm, Value obj, Slice* sl) {
     uint32_t cplen = str_cplen(s);
     int64_t lo, hi, st;
     slice_bounds(vm, (int64_t)cplen, sl, &lo, &hi, &st);
+    if (st == 1) {
+      // 连续正向切片：只分配结果（旧版对整串解码并分配 12*len 的偏移表——长串单次切片即巨量内存）
+      if (hi <= lo) return v_ptrv(pyl_str_new(vm, "", 0, false));  // b[5:2]：lo>hi 时 hi-lo 为负，直接空串
+      if (cplen == s->len)  // 纯 ASCII：字节 == 码点，直达
+        return v_ptrv(pyl_str_new(vm, s->data + (size_t)lo, (uint32_t)(hi - lo), false));
+      const char* p = s->data, * e = s->data + s->len;
+      uint32_t cp = 0;
+      while (cp < (uint32_t)lo && p < e) { uint32_t adv; utf8_decode(p, e, &adv); p += adv; cp++; }
+      const char* b0 = p;
+      while (cp < (uint32_t)hi && p < e) { uint32_t adv; utf8_decode(p, e, &adv); p += adv; cp++; }
+      return v_ptrv(pyl_str_new(vm, b0, (uint32_t)(p - b0), false));
+    }
     uint32_t scnt = slice_count(lo, hi, st);
     uint32_t cnt = cplen ? cplen : 1;
     size_t blk_bytes = (size_t)cnt * (sizeof(const char*) + sizeof(uint32_t));
