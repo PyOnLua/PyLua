@@ -231,10 +231,8 @@ Set* pyl_new_set(VM& vm, bool frozen) {
 bool set_add(VM& vm, Set* s, Value v) {
   if (s->frozen)
     pyl_error(vm, EXC_ATTRIBUTE, "'frozenset' object has no attribute 'add'");
-  Value out;
-  if (dict_get(vm, s->items, v, &out)) return false;
-  dict_set(vm, s->items, v, VAL_NONE);
-  return true;
+  // 批次5F-#6：单趟查找即插入（原 dict_get 未命中再 dict_set = 同键两遍哈希两遍探测）
+  return dict_add_if_absent(vm, s->items, v, VAL_NONE);
 }
 bool set_has(VM& vm, Set* s, Value v) {
   Value out;
@@ -1196,6 +1194,55 @@ restart:
     j = (j + 1) & (d->icap - 1);
   }
   return false;
+}
+// 查找即插入（2026-11-29 批次5F-#6）。set.add 原形是 dict_get + dict_set：对同一个键算两遍
+// pyl_hash、探两遍索引表（对象键的 __hash__ 还得现查类型槽）。本原语单趟完成：未命中则插入
+// 并返回 true；命中返回 false 且**不写值**（set 的值恒 VAL_NONE，无需覆盖与 barrier）。
+// 骨架逐行照搬 dict_set（重入重探上限 / gen 世代校验 / 墓碑守护 / 备注键布局 / 双 barrier 同律），
+// 唯一差异是"命中"分支从"覆写值 + return"变成"return false"
+bool dict_add_if_absent(VM& vm, Dict* d, Value k, Value v) {
+  if (d->ecap == 0) dict_rehash(vm, d, 8);
+  uint64_t h = pyl_hash(vm, k);
+  uint32_t tries = 0;
+
+restart:
+  // 重探计数（同 dict_set）：__eq__ 每次调用都改表时重探无法收敛——上限处报错
+  if (++tries > 64) pyl_error(vm, EXC_RUNTIME, "dictionary mutated during lookup");
+  if (d->icap == 0) dict_rehash(vm, d, 8);  // 键的 __hash__ / 探测中的 __eq__ 把表清空了：重建
+  dict_guard_tombs(vm, d);  // 非空槽将达半表先压缩（墓碑不变式的插入半边）
+  const uint64_t gen0 = d->gen;  // 探测期间结构是否被 __eq__ 改动（64 位不截断）
+  uint32_t j = (uint32_t)h & (d->icap - 1);
+  while (d->index[j]) {  // nokeep: 探测环每轮只调 pyl_eq 取布尔，本轮不产出对象
+    if (d->index[j] != DICT_TOMB) {
+      uint32_t ei = d->index[j] - 1;
+      Value ek = d->entries[ei].k;
+      if (ek != VAL_UNDEF && pyl_eq(vm, ek, k)) {
+        if (d->gen == gen0 && d->index && j < d->icap &&
+            d->index[j] == ei + 1 && d->entries[ei].k == ek)
+          return false;  // 已存在（值不动）
+        goto restart;    // __eq__ 再入改了结构——按现态重探
+      }
+    }
+    // pyl_eq 返回 false 也可能改了结构（rehash 换了 index 数组）：手里的 j 已不对，重探
+    if (d->gen != gen0) goto restart;
+    j = (j + 1) & (d->icap - 1);
+  }
+  if (d->esize == d->ecap) {
+    dict_rehash(vm, d, d->ecap * 2);
+    j = (uint32_t)h & (d->icap - 1);
+    while (d->index[j]) j = (j + 1) & (d->icap - 1);
+  }
+  // 备注键首次入表：条目块转成带备注区的布局（失败抛错时 d 未动）
+  if (key_needs_memo(k) && !d->generic) dict_make_generic(vm, d);
+  d->entries[d->esize] = {k, v};
+  if (d->generic) dict_memo(d)[d->esize] = h;  // 备注键：记下入表时的哈希（非备注键的位不读）
+  d->index[j] = d->esize + 1;
+  d->esize++; d->elive++;
+  d->gen++;    // 新键 = 尺寸变化：进行中的迭代器失效（Python RuntimeError 语义）
+  d->version++;
+  gc_barrier(vm, (GCObject*)d, k);
+  gc_barrier(vm, (GCObject*)d, v);
+  return true;
 }
 void dict_set(VM& vm, Dict* d, Value k, Value v) {
   // 首插/扩容的 rehash 自 2026-11-25 起不跑用户代码（见哈希备注注）——原先跨它的

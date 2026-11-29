@@ -1054,6 +1054,9 @@ Dict*   pyl_new_dict_tmp(VM& vm);
 bool    dict_get(VM& vm, Dict* d, Value k, Value* out);
 int32_t dict_find_index(VM& vm, Dict* d, Value k);  // entries 下标；-1 未命中（v0.6；gen 不变期间有效）
 void    dict_set(VM& vm, Dict* d, Value k, Value v);   // 覆盖或插入（保序）
+// 查找即插入（2026-11-29 批次5F）：单趟探测——未命中插入并返回 true，命中返回 false 且值不动。
+// set.add 原走 dict_get + dict_set，对同一键算两遍哈希、探两遍表
+bool    dict_add_if_absent(VM& vm, Dict* d, Value k, Value v);
 bool    dict_del(VM& vm, Dict* d, Value k);
 void    dict_clear(VM& vm, Dict* d);  // 清空：释放条目块与索引表（不跑用户代码、不分配）
 void    dict_del_at(VM& vm, Dict* d, uint32_t ei);  // 按条目下标删（不重入；ei 须是当前活条目）
