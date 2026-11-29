@@ -18,6 +18,9 @@ class partial:
 # cache_info/cache_clear/__wrapped__ 由内核提供。原脚本 _LruWrapper 是 FIFO（命中不重排）
 # ——语义就此对齐 CPython（差分对拍依据）
 def lru_cache(fn=None, maxsize=128, typed=False):
+    # @lru_cache(128)：首参是 maxsize 而非被装饰函数（CPython 同名形态）
+    if fn is not None and not callable(fn):
+        maxsize, fn = fn, None
     def deco(f):
         return _lru_native(f, maxsize, typed)
     if fn is None:
