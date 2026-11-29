@@ -590,12 +590,14 @@ const uint8_t* mv_elem1(MemView* m, int64_t k) {  // 非 static：methods.cpp �
   return m->data + mv_strides(m)[0] * k;
 }
 // 视图 C 序拉平后的字节哈希（连续=整段 str_hash；跨步=逐字节 FNV 同常数折叠——结果 == 同内容 bytes 的哈希，CPython Py_HashBuffer 同型）
+const uint8_t* mv_flat_addr(MemView* m, int64_t k);  // 定义见下（多维 C 序寻址）
 static uint32_t mv_hash_bytes(MemView* m) {
   uint32_t isz = m->itemsize, n = m->len;
   if (m->contig & 1) return str_hash((const char*)m->data, n * isz);
   uint64_t h = 1469598103934665603ull;
   for (uint32_t i = 0; i < n; i++) {
-    const uint8_t* p = mv_elem1(m, (int64_t)i);
+    // 多维非连续视图须按 C 序拉平寻址；mv_elem1 只对 1 维成立（旧版越界读）
+    const uint8_t* p = mv_flat_addr(m, (int64_t)i);
     for (uint32_t j = 0; j < isz; j++) { h ^= p[j]; h *= 1099511628211ull; }
   }
   return (uint32_t)(h ^ (h >> 32));
