@@ -13,6 +13,7 @@ TimeoutError = TimeoutError
 # 对拍验收见 tests/suite/230（与 CPython 3.12 asyncio 同脚本逐行一致）。
 
 import time
+import heapq
 
 # ---------- events.py：Handle / TimerHandle（回调抽象；cancel 后静默跳过）----------
 class Handle:
@@ -173,7 +174,8 @@ class _EventLoop:
     def __init__(self):
         self._ready = []              # Handle FIFO（append 尾进 + _ri 游标读——C13 免 pop(0) 搬移）
         self._ri = 0                  # 读游标（已消费前缀；过半即压缩）
-        self._scheduled = []          # TimerHandle 列表（heap 语义：每次取 _when 最小）
+        self._scheduled = []          # 定时器最小堆 (when, seq, Handle)；取消惰性摘除
+        self._timer_seq = 0
         self._stopping = False
         self._running = False
     def time(self):
@@ -193,17 +195,9 @@ class _EventLoop:
     def call_at(self, when, callback, *args):
         h = Handle(callback, args, self)
         h._when = when
-        # C8（2026-11-28 互操作规范审计轮）：按 _when 有序插入（二分定位）——
-        # _run_once 原先每 tick 线性重扫全部 _scheduled 并重建 rest 列表
-        sched = self._scheduled
-        lo, hi = 0, len(sched)
-        while lo < hi:
-            mid = (lo + hi) // 2
-            if sched[mid]._when <= when:
-                lo = mid + 1
-            else:
-                hi = mid
-        sched.insert(lo, h)
+        # 最小堆：旧版有序 list 的二分+insert 是 O(n) 搬移
+        self._timer_seq = self._timer_seq + 1
+        heapq.heappush(self._scheduled, (when, self._timer_seq, h))
         return h
     def _run_once(self):
         if _threads_drain is not None:
@@ -211,21 +205,14 @@ class _EventLoop:
         now = self.time()
         nearest = None         # C13：未到期 timer 的最近时刻
         sched = self._scheduled
-        i = 0
-        n = len(sched)
-        while i < n and sched[i]._when <= now:
-            i += 1
-        if i:
-            # 到期前缀整体摘除（已按 _when 有序）；取消者丢弃（原语义同）
-            for k in range(i):
-                h = sched[k]
-                if not h._cancelled:
-                    self._ready.append(h)
-            del sched[:i]
-        while sched and sched[0]._cancelled:
-            del sched[0]
+        while sched and sched[0][0] <= now:
+            when, seq, h = heapq.heappop(sched)
+            if not h._cancelled:
+                self._ready.append(h)
+        while sched and sched[0][2]._cancelled:  # 惰性取消：只清堆顶
+            heapq.heappop(sched)
         if sched:
-            nearest = sched[0]._when
+            nearest = sched[0][0]
         self._compact_ready()
         if self._ri >= len(self._ready):
             # 空转点（v0.9）：有挂起的 async socket 操作 → 底层 poll（平台最优
@@ -503,11 +490,13 @@ class StreamReader:
         self._enc = encoding
         self._err = errors
         self._buf = bytearray()   # C3（2026-11-28）：bytearray 底座——逐包 _buf + b 全量拷贝改均摊追加
+        self._scan = 0            # 已扫描到换行的位置（旧版每次 readline 从 0 重扫）
         self._eof = False
     async def read(self, n=-1):
         """读至 EOF 全量（n 忽略，简化）；encoding 非空产 str"""
         out = self._buf          # 直接接管现缓冲（省一次首拷贝），换新空表
         self._buf = bytearray()
+        self._scan = 0
         while True:
             b = await sock_recv(self._fd)
             if b == b'':
@@ -520,19 +509,24 @@ class StreamReader:
         return data
     async def readline(self):
         """行读（多字节编码 trail 域不含 0x0A，字节行界安全；utf-16/32 不适用）"""
-        while self._buf.find(b'\n') < 0 and not self._eof:
+        while self._buf.find(b'\n', self._scan) < 0 and not self._eof:
             b = await sock_recv(self._fd)
             if b == b'':
                 self._eof = True
                 break
+            self._scan = len(self._buf)  # 新数据从旧尾开始找
             self._buf += b
-        i = self._buf.find(b'\n')
+        i = self._buf.find(b'\n', self._scan)
         if i < 0:
             line = self._buf
             self._buf = bytearray()
+            self._scan = 0
         else:
             line = self._buf[:i+1]
             del self._buf[:i+1]
+            self._scan = self._scan - (i + 1)
+            if self._scan < 0:
+                self._scan = 0
         if self._enc is not None:
             return line.decode(self._enc, self._err)
         return bytes(line)
