@@ -488,7 +488,12 @@ int aio_send(AioState& st, int fd, const char* data, uint32_t len) {
   return token;
 #else
   // 先同步尝试一次（非阻塞）：全发完立即完成；部分/EAGAIN 转残余 watcher
-  ssize_t n = len ? send(fd, data, len, MSG_NOSIGNAL) : 0;
+  ssize_t n;
+  do { n = len ? send(fd, data, len, MSG_NOSIGNAL) : 0; } while (n < 0 && errno == EINTR);
+  if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+    err_push(st, token, strerror(errno));  // 真错误（EBADF/EPIPE…）立即完成，旧版注册 watcher 永久挂起
+    return token;
+  }
   if (n >= 0 && (uint32_t)n == len) {
     ev_push(st, token, 0, std::to_string(len));
     return token;
@@ -662,18 +667,27 @@ void aio_poll(AioState& st, int timeout_ms) {
   FD_ZERO(&ws);
   int maxfd = 0;
   std::vector<int> fds;
+  std::vector<int> bad_fds;  // 越界 fd：先推错，循环后摘除 watcher（旧版每次 poll 重复推错且永不释放）
   for (auto& kv : st.fds) {
     int fd = kv.first;
     // select 的 fd_set 是固定位图：越界的 fd 无法关注，直接按错误完成
     if (fd < 0 || fd >= FD_SETSIZE) {
       for (Watcher* w : kv.second.rd) err_push(st, w->token, "fd >= FD_SETSIZE (select backend)");
       for (Watcher* w : kv.second.wr) err_push(st, w->token, "fd >= FD_SETSIZE (select backend)");
+      bad_fds.push_back(fd);
       continue;
     }
     if (!kv.second.rd.empty()) FD_SET(fd, &rs);
     if (!kv.second.wr.empty()) FD_SET(fd, &ws);
     if (fd > maxfd) maxfd = fd;
     fds.push_back(fd);
+  }
+  for (int fd : bad_fds) {
+    auto it = st.fds.find(fd);
+    if (it == st.fds.end()) continue;
+    for (Watcher* w : it->second.rd) { st.pending.erase(w->token); delete w; }
+    for (Watcher* w : it->second.wr) { st.pending.erase(w->token); delete w; }
+    st.fds.erase(it);
   }
   if (st.wake_fd >= 0 && st.wake_fd < FD_SETSIZE) {  // 唤醒管道读端常驻读集
     FD_SET(st.wake_fd, &rs);
