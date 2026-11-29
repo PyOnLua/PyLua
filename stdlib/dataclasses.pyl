@@ -52,6 +52,8 @@ def dataclass(cls):
         for k in kw:
             if k not in ann:
                 raise TypeError(_nm + '() got an unexpected keyword argument ' + repr(k))
+            if k in given:  # 位置 + 关键字重复（旧版静默覆盖）
+                raise TypeError(_nm + '() got multiple values for argument ' + repr(k))
             given[k] = kw[k]
         for f in fields:
             if f in given:
