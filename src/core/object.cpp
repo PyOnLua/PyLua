@@ -4060,6 +4060,7 @@ void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
             tb->len = rm->len * rm->itemsize;
             tb->hash = 0;
             rdata = (const uint8_t*)tb->data;
+            rstride = rm->itemsize;  // 物化区按元素紧排：跨步 = itemsize（旧版恒 1 → 多字节型错位读）
           } else {
             rdata = rm->data;
             rstride = mv_strides(rm)[0];
@@ -4076,12 +4077,12 @@ void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
                     pyl_type_name(vm, v));
         }
         (void)rlen;
-        if (m->itemsize == 1 && rstride == 1 && (m->contig & 1) &&
-            mv_strides(m)[0] == 1) {  // 双侧连续：整段 memmove（重叠安全）
+        if (st == 1 && m->itemsize == 1 && rstride == 1 && (m->contig & 1) &&
+            mv_strides(m)[0] == 1) {  // 双侧连续且正向：整段 memmove（重叠安全）
           memmove((uint8_t*)m->data + lo, rdata, (size_t)cnt);
         } else {
           for (int64_t i = 0; i < cnt; i++)
-            memcpy((uint8_t*)m->data + mv_strides(m)[0] * (lo + i), rdata + rstride * i,
+            memcpy((uint8_t*)m->data + mv_strides(m)[0] * (lo + i * st), rdata + rstride * i,
                    m->itemsize);
         }
         return;
