@@ -433,6 +433,7 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
   if (r.bad) return nullptr;
   // 结构校验（CRC 只保证完整、不保证合法；畸形 .plc 会让 VM 跳飞）
   if (numparams > 250 || maxstack > 250 || nposonly > numparams ||
+      is_vararg > 1 || has_kwargs > 1 || npn != numparams ||
       (uint32_t)numparams + is_vararg + has_kwargs + nkwo + 1 > maxstack)
     return nullptr;
   if (ncode == 0 || nup == 0) return nullptr;
@@ -459,6 +460,38 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
     if (v6body && tbs[i].hend > ncode) return nullptr;
     // 进处理器时写 base[depth]（异常对象槽）：depth 必须落在帧内
     if (tbs[i].depth >= maxstack) return nullptr;
+  }
+  // 自身 upvalue 描述符校验（子 proto 的描述符已在上方按父帧校验）
+  for (uint32_t i = 0; i < nup; i++) {
+    if (us[i].instack > 1) return nullptr;
+    if (us[i].instack ? us[i].idx >= maxstack : us[i].idx >= nup) return nullptr;
+  }
+  // 指令级校验：常量/子 proto/upvalue 下标与跳转目标必须落在分配域内。
+  // VM 运行时只校验 LOADK/CLOSURE/属性名；upvalue 与跳转目标缺失校验会让畸形 .plc 越界。
+  for (uint32_t i = 0; i < ncode; i++) {
+    Instruction inst = code[i];
+    switch ((Op)i_op(inst)) {
+      case OP_LOADK: case OP_GETGLOBAL: case OP_SETGLOBAL:
+        if (i_bx(inst) >= nk) return nullptr;
+        break;
+      case OP_CLOSURE:
+        if (i_bx(inst) >= nprotos) return nullptr;
+        break;
+      case OP_GETUPVAL: case OP_SETUPVAL:
+        if (i_b(inst) >= nup) return nullptr;
+        break;
+      case OP_JMP: {
+        int64_t t = (int64_t)i + 1 + i_sj(inst);
+        if (t < 0 || t >= (int64_t)ncode) return nullptr;
+        break;
+      }
+      case OP_JMPF: case OP_JMPT: case OP_FORPREP: {
+        int64_t t = (int64_t)i + 1 + i_sbx(inst);
+        if (t < 0 || t >= (int64_t)ncode) return nullptr;
+        break;
+      }
+      default: break;
+    }
   }
   // 组装
   Proto* p = alloc_proto(vm, ncode, nk, nprotos, nup, npn, ntry, nkwo);
