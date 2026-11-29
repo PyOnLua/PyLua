@@ -72,30 +72,63 @@ def wraps(wrapped, assigned=('__module__', '__name__', '__qualname__', '__doc__'
     return deco
 
 def total_ordering(cls):
-    """已定义一个比较根（__lt__ 或 __gt__ 或 __le__ 或 __ge__，含 __eq__）
-    → 补齐其余三件（CPython 同名装饰器语义）。"""
+    """已定义至少一个比较根（__lt__/__le__/__gt__/__ge__）→ 补齐其余三件
+    （CPython functools.total_ordering 同型转换表：不是简单取反，等值分量必须显式参与）。"""
     has = lambda n: getattr(cls, n, None) is not None
+
+    def _gt_from_lt(s, o):
+        r = s.__lt__(o)
+        return r if r is NotImplemented else (not r and s != o)
+    def _le_from_lt(s, o):
+        r = s.__lt__(o)
+        return r if r is NotImplemented else (r or s == o)
+    def _ge_from_lt(s, o):
+        r = s.__lt__(o)
+        return r if r is NotImplemented else (not r)
+
+    def _ge_from_le(s, o):
+        r = s.__le__(o)
+        return r if r is NotImplemented else (not r or s == o)
+    def _lt_from_le(s, o):
+        r = s.__le__(o)
+        return r if r is NotImplemented else (r and s != o)
+    def _gt_from_le(s, o):
+        r = s.__le__(o)
+        return r if r is NotImplemented else (not r)
+
+    def _lt_from_gt(s, o):
+        r = s.__gt__(o)
+        return r if r is NotImplemented else (not r and s != o)
+    def _ge_from_gt(s, o):
+        r = s.__gt__(o)
+        return r if r is NotImplemented else (r or s == o)
+    def _le_from_gt(s, o):
+        r = s.__gt__(o)
+        return r if r is NotImplemented else (not r)
+
+    def _le_from_ge(s, o):
+        r = s.__ge__(o)
+        return r if r is NotImplemented else (not r or s == o)
+    def _gt_from_ge(s, o):
+        r = s.__ge__(o)
+        return r if r is NotImplemented else (r and s != o)
+    def _lt_from_ge(s, o):
+        r = s.__ge__(o)
+        return r if r is NotImplemented else (not r)
+
     if has('__lt__'):
-        def _gt(s, o): return not (s.__lt__(o) or s == o)
-        def _le(s, o): return s.__lt__(o) or s == o
-        def _ge(s, o): return not s.__lt__(o)
+        table = [('__gt__', _gt_from_lt), ('__le__', _le_from_lt), ('__ge__', _ge_from_lt)]
     elif has('__le__'):
-        def _gt(s, o): return not s.__le__(o)
-        def _le(s, o): return s.__le__(o)
-        def _ge(s, o): return s == o or not s.__le__(o)
+        table = [('__ge__', _ge_from_le), ('__lt__', _lt_from_le), ('__gt__', _gt_from_le)]
     elif has('__gt__'):
-        def _gt(s, o): return s.__gt__(o)
-        def _le(s, o): return s == o or not s.__gt__(o)
-        def _ge(s, o): return not (s.__gt__(o) or s == o)
+        table = [('__lt__', _lt_from_gt), ('__ge__', _ge_from_gt), ('__le__', _le_from_gt)]
     elif has('__ge__'):
-        def _gt(s, o): return not (s.__ge__(o) and s == o)
-        def _le(s, o): return s == o or not s.__ge__(o)
-        def _ge(s, o): return s.__ge__(o)
+        table = [('__le__', _le_from_ge), ('__gt__', _gt_from_ge), ('__lt__', _lt_from_ge)]
     else:
         raise ValueError("total_ordering requires one of __lt__/__le__/__gt__/__ge__")
-    if not has('__gt__'): setattr(cls, '__gt__', _gt)
-    if not has('__le__'): setattr(cls, '__le__', _le)
-    if not has('__ge__'): setattr(cls, '__ge__', _ge)
+    for name, fn in table:
+        if not has(name):
+            setattr(cls, name, fn)
     return cls
 
 class _Dispatch:
