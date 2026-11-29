@@ -293,17 +293,17 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       return pyl_str_fmt(vm, "<class '%s.%s'>", mod, qual);
     }
     case T_MODULE: return pyl_str_fmt(vm, "<module '%s'>", ((Module*)o)->name ? ((Module*)o)->name->data : "?");
-    case T_COROUTINE: return pyl_str_new(vm, "<generator object>", 19, false);
+    case T_COROUTINE: return pyl_str_new(vm, "<generator object>", 18, false);
     case T_ITER: return pyl_str_new(vm, "<iterator>", 10, false);
     case T_NATITER: {
         // 本仓迭代器 repr 惯例同 <iterator>，地址不可断言
       switch (((NatIter*)o)->kind) {
-        case 1: return pyl_str_new(vm, "<map object>", 13, false);
+        case 1: return pyl_str_new(vm, "<map object>", 12, false);
         case 2: return pyl_str_new(vm, "<filter object>", 15, false);
         case 3: return pyl_str_new(vm, "<zip object>", 12, false);
         case 5: return pyl_str_new(vm, "<enumerate object>", 18, false);
         case 6: return pyl_str_new(vm, "<reversed object>", 17, false);
-        default: return pyl_str_new(vm, "<callable_iterator object>", 27, false);
+        default: return pyl_str_new(vm, "<callable_iterator object>", 26, false);
       }
     }
     case T_SUPER: return pyl_str_new(vm, "<super>", 7, false);
@@ -326,7 +326,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
     case T_THREAD:
       return pyl_str_fmt(vm, "<Thread id=%d>", ((ThreadH*)o)->tid);
     case T_CSVDIALECT:
-      return pyl_str_new(vm, "<_csv.Dialect object>", 20, false);
+      return pyl_str_new(vm, "<_csv.Dialect object>", 21, false);
     case T_CSVREADER:
       return pyl_str_fmt(vm, "<_csv.reader object at %p>", (void*)o);
     case T_CSVWRITER:
