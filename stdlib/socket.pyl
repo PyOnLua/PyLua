@@ -18,8 +18,9 @@ class socket:
             data = data.encode()
         total = 0
         n = len(data)
+        mv = memoryview(data)  # 切片视图 O(1)：旧版 data[total:] 每次复制剩余全部
         while total < n:
-            k = __sock_send(self.fd, data[total:])
+            k = __sock_send(self.fd, mv[total:])
             if k <= 0:
                 raise IOError('socket send failed')
             total += k

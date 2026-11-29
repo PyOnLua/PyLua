@@ -149,14 +149,24 @@ class Path:
             self.suffix = ''
             self.stem = last
         # parent：''. / '.' / '/' 自亲（CPython 同）；'a' → '.'（'.' 又自亲——递归必止）
+        self._parent_cache = None  # 惰性构造：旧版 __init__ 递归建全祖先链 → 深路径 O(D²)
+
+    @property
+    def parent(self):
+        if self._parent_cache is not None:
+            return self._parent_cache
+        pl = self.parts
+        abs = self._abs
+        rest = pl[1:] if abs else pl
         if len(rest) == 0:
-            self.parent = self
+            self._parent_cache = self
         else:
             pretail = rest[:len(rest) - 1]
             if len(pretail) > 0:
-                self.parent = Path('/' + '/'.join(pretail)) if abs else Path('/'.join(pretail))
+                self._parent_cache = Path('/' + '/'.join(pretail)) if abs else Path('/'.join(pretail))
             else:
-                self.parent = Path('/') if abs else Path('.')
+                self._parent_cache = Path('/') if abs else Path('.')
+        return self._parent_cache
 
     def resolve(self):  # v0.12 #10：绝对化（CPython 另展开符号链接——差异记档）
         return Path(os.path.abspath(str(self)))

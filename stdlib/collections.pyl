@@ -292,7 +292,9 @@ class OrderedDict(dict):
     def popitem(self, last=True):
         if not self:
             raise KeyError('dictionary is empty')
-        k = (list(self.keys())[-1] if last else list(self.keys())[0])
+        if last:
+            return dict.popitem(self)  # 内建 dict 插入序：LIFO 即尾部（免 list(keys()) O(n)）
+        k = next(iter(self))  # 首键：iter 游标 O(1)
         v = self[k]
         del self[k]
         return (k, v)
