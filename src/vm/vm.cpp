@@ -41,6 +41,7 @@ static const char* opnames[OP_COUNT] = {
   "TOREPR",
   "FCMPLT", "FCMPLE", "FCMPGT", "FCMPGE", "FCMPEQ", "FCMPNE",
   "ADDI", "SUBI", "MULI", "IADDI", "ISUBI", "IMULI",
+  "FORPREP", "FORLOOP",
 };
 const char* op_name(Op op) { return op < OP_COUNT ? opnames[op] : "?"; }
 
@@ -2446,6 +2447,7 @@ enter_loop:;
     &&L_FCMPLT, &&L_FCMPLE, &&L_FCMPGT, &&L_FCMPGE, &&L_FCMPEQ, &&L_FCMPNE,
     &&L_ADDI, &&L_SUBI, &&L_MULI,
     &&L_IADDI, &&L_ISUBI, &&L_IMULI,
+    &&L_FORPREP, &&L_FORLOOP,
   };
 #endif
 
@@ -3717,6 +3719,80 @@ enter_loop:;
         pc += 1;  // 有值：跳过随后的 JMP，进入循环体
       }
       keep_trim(vm);  // 指令边界：截断保活表（2026-11-25）
+      VM_BREAK();  // 耗尽：落入下一条 JMP（exit）
+    }
+
+    VM_CASE(FORPREP) {  // iAsBx {A=源槽 sBx=空循环出口偏移}——批次5C-C3 range 寄存器化
+      // 数值模式：源 T_RANGE → R[A..A+2] 落 cur/stop/step（int48 免装箱，越界 pyl_int 恒稳写），
+      // 空循环（step>0 ? start>=stop : start<=stop，判据与 FORITER range 快路径同数学）
+      // → pc += sBx 直达出口。通用模式：pyl_getiter 物化 Iter 入 R[A]（B 轨 dst）——
+      // range 重绑 / 自定义 __iter__ / 列表·字符串等一律照旧，正确性由此保住
+      uint32_t _a = i_a(inst);
+      Value srcv = R(_a);
+      chk_def(vm, srcv);
+      if (v_is_ptr(srcv) && v_ptr(srcv)->tt == T_RANGE) {
+        Range* r = (Range*)v_ptr(srcv);
+        if (r->step > 0 ? r->start >= r->stop : r->start <= r->stop) {
+          pc += i_sbx(inst);  // 空循环：直达出口
+          keep_trim(vm); VM_BREAK();
+        }
+        // 三状态槽写回：pyl_int 可分配可搬栈——一律经 ci->base 恒稳写（FORITER 越界同律）
+        int64_t vs[3] = {r->start, r->stop, r->step};
+        for (int i = 0; i < 3; i++)
+          vm.co->ci->base[_a + i] = i_fits48(vs[i]) ? v_int48(vs[i]) : pyl_int(vm, vs[i]);
+        keep_trim(vm); VM_BREAK();
+      }
+      pyl_getiter(vm, srcv, _a);  // B 轨 dst
+      keep_trim(vm);
+      VM_BREAK();
+    }
+    VM_CASE(FORLOOP) {  // iABC {A=状态块 B=循环变量槽}——批次5C-C3；后随一条 JMP exit
+      // （skip-next：有值 pc+=1 进循环体，耗尽落入该 JMP——FORITER 同协议）
+      if (vm.prof) prof_sample(vm);  // 回边采样（FORITER 同律：热循环唯一安全点）
+      uint32_t _a = i_a(inst), _b = i_b(inst);
+      Value itv = R(_a);
+      // 模式判据：cur 为 int48 / Int64 箱 ⟺ 数值模式（FORPREP 数值形态落定；pyl_getiter
+      // 产物恒非数值——iter(int) 在其层已 TypeError，实例/惰性迭代器等均非数值位型）。
+      // 🔴不得判 T_ITER：pyl_getiter 对带 __next__ 的实例可原样返回实例本身（冒烟实锤——
+      // 误判 T_ITER 会让自定义迭代器静默零圈）
+      if (v_is_int(itv) || (v_is_ptr(itv) && v_ptr(itv)->tt == T_INT64)) {
+        // 数值模式：R[A]=cur R[A+1]=stop R[A+2]=step（FORPREP 落定）
+        Value stopv = R(_a + 1), stepv = R(_a + 2);
+        if (v_is_int(itv) && v_is_int(stopv) && v_is_int(stepv)) {
+          int64_t cur = v_int(itv), stop = v_int(stopv), step = v_int(stepv);
+          if (step > 0 ? cur >= stop : cur <= stop) { keep_trim(vm); VM_BREAK(); }  // 耗尽：落 JMP exit
+          R(_b) = itv;  // 循环变量 = cur 原值（位型搬运；先于下行 pyl_int，无搬栈风险）
+          // cur/step 均在 int48 域（|v| < 2^47）——int64 直加恒不溢出，免 __int128
+          int64_t niv = cur + step;
+          if (i_fits48(niv)) R(_a) = v_int48(niv);  // 快路径无 GC 点（纯 R() 写）——keep_trim 免（FORITER 快路径同律）
+          else vm.co->ci->base[_a] = pyl_int(vm, niv);  // 升箱恒稳写（可搬栈——FORITER 越界同律）
+          pc += 1;  // 有值：跳过随后的 JMP（exit）
+          VM_BREAK();
+        }
+        // 箱化慢路径（cur/stop/step 任一 Int64 箱）：v_as_int64 读，比较步进同上。
+        // FORPREP 只落 int48/Int64，v_as_int64 失败=状态损坏（不可达）——防御按耗尽退出
+        int64_t cur, stop, step;
+        if (v_as_int64(vm, itv, &cur) && v_as_int64(vm, R(_a + 1), &stop) &&
+            v_as_int64(vm, R(_a + 2), &step)) {
+          if (step > 0 ? cur >= stop : cur <= stop) { keep_trim(vm); VM_BREAK(); }
+          vm.co->ci->base[_b] = itv;
+          __int128 nc = (__int128)cur + (__int128)step;
+          int64_t niv = (int64_t)nc;
+          vm.co->ci->base[_a] = i_fits48(niv) ? v_int48(niv) : pyl_int(vm, niv);  // 恒稳写
+          pc += 1;
+          keep_trim(vm);
+          VM_BREAK();
+        }
+        keep_trim(vm);  // 防御：状态损坏按耗尽退出（pc 不动 → 落入 JMP exit）
+        VM_BREAK();
+      }
+      // 通用模式：R[A] = FORPREP 物化的迭代器（T_ITER / 实例 / 惰性迭代器等——
+      // pyl_iternext 按位型内部分派，与旧 FORITER 完全同律）
+      Value out;
+      if (pyl_iternext(vm, itv, &out, _b)) {  // B 轨 dst：命中写 out（shrink 轮实踩位）
+        pc += 1;  // 有值：跳过随后的 JMP（exit）
+      }
+      keep_trim(vm);
       VM_BREAK();  // 耗尽：落入下一条 JMP（exit）
     }
 

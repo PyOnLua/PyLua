@@ -36,6 +36,10 @@ int pyl_inst_reg_hi(Instruction inst) {
     case OP_IADDI: case OP_ISUBI: case OP_IMULI:
     case OP_TOSTR: case OP_TOREPR:  // 批次5C-C5：iABC 双操作数
       return a + 1;
+    case OP_FORPREP:  // 批次5C-C3：数值模式 A..A+2 三状态槽（通用模式仅 A）——足迹 a+3
+      return a + 3;
+    case OP_FORLOOP:  // 批次5C-C3：读状态块 A..A+2、写循环变量 B
+      return mx(a + 2, b) + 1;
     case OP_MOVE: case OP_GETFIELD: case OP_SETFIELD: case OP_TRYGETFIELD:
     case OP_NEG: case OP_BNOT: case OP_NOT: case OP_LEN: case OP_ISNONE:
     case OP_GETITER: case OP_FORITER: case OP_SETDEF: case OP_SETKWDEF:
@@ -2353,18 +2357,20 @@ struct Codegen {
       fs->cur_col = cl->col;
       int src = exp(fs, cl->b);
       if (err.msg.size()) return;
-      int it = fs->reg();
+      // 批次5C-C3：源槽即状态块首槽（同 NK_For——FORPREP 原地改写，exp 恒产临时槽）
+      fs->nregs = src + 3;
       int val = fs->reg();
-      fs->emit(mk_iABC(OP_GETITER, it, src, 0));
+      uint32_t jprep = fs->emit(mk_iAsBx(OP_FORPREP, src, 0));  // sBx 占位
       uint32_t head = fs->here();
-      fs->emit(mk_iABC(OP_FORITER, it, val, 0));
+      fs->emit(mk_iABC(OP_FORLOOP, src, val, 0));
       uint32_t jexit = fs->emit(mk_iJ(OP_JMP, 0));
       store_target(fs, cl->a, val);
       if (err.msg.size()) return;
       compr_loops(fs, e, ci + 1, acc);
       fs->emit(mk_iJ(OP_JMP, (int32_t)(head - fs->here() - 1)));
       fs->code[jexit] = mk_iJ(OP_JMP, (int32_t)(fs->here() - jexit - 1));
-      fs->nregs = it;
+      fs->code[jprep] = mk_iAsBx(OP_FORPREP, src, (int32_t)(fs->here() - jprep - 1));
+      fs->nregs = src;  // 状态块已死（原 it 复位语义同型）
     } else if (cl->kind == NK_CompIf) {
       fs->cur_line = cl->line;
       fs->cur_col = cl->col;
@@ -2791,11 +2797,13 @@ struct Codegen {
         }
         int src = exp(fs, n->b);
         if (err.msg.size()) return;
-        int it = fs->reg();
-        int val = fs->reg();
-        fs->emit(mk_iABC(OP_GETITER, it, src, 0));
+        // 批次5C-C3：源槽即状态块首槽（FORPREP 原地改写 R[src..src+2]=cur/stop/step 或
+        // R[src]=Iter；exp 恒产临时槽，无局部被覆写风险）——预留两状态槽后取循环变量槽
+        fs->nregs = src + 3;
+        int val = fs->reg();  // = src+3
+        uint32_t jprep = fs->emit(mk_iAsBx(OP_FORPREP, src, 0));  // sBx 占位（空循环/出口偏移）
         uint32_t head = fs->here();
-        fs->emit(mk_iABC(OP_FORITER, it, val, 0));
+        fs->emit(mk_iABC(OP_FORLOOP, src, val, 0));
         uint32_t jexit = fs->emit(mk_iJ(OP_JMP, 0));
         store_target(fs, n->a, val);
         if (err.msg.size()) return;
@@ -2807,6 +2815,7 @@ struct Codegen {
         }
         fs->emit(mk_iJ(OP_JMP, (int32_t)(head - fs->here() - 1)));
         fs->code[jexit] = mk_iJ(OP_JMP, (int32_t)(fs->here() - jexit - 1));
+        fs->code[jprep] = mk_iAsBx(OP_FORPREP, src, (int32_t)(fs->here() - jprep - 1));
         if (n->c) {
           for (Node* s : n->c->kids) {
             stmt(fs, s);
