@@ -205,7 +205,19 @@ class datetime:
         if mus >= 1000000:  # C10：四舍五入进位（原可产出 microsecond=1000000）
             whole = whole + 1
             mus = mus - 1000000
+        elif mus < 0:       # 负小数（如 -0.5）：借位到上一秒
+            whole = whole - 1
+            mus = mus + 1000000
         if tz is None:
+            if whole < 0:
+                # Windows CRT localtime 不接受负时间戳：按纪元本地偏移手算（DST 近似取纪元时偏移）
+                lt0 = time.localtime(0)
+                off = ((_days_from_civil(lt0['year'], lt0['month'], lt0['day'])
+                        - _days_from_civil(1970, 1, 1)) * 86400
+                       + lt0['hour'] * 3600 + lt0['minute'] * 60 + lt0['second'])
+                days, rem = divmod(whole + off, 86400)
+                y, mo, d = _civil_from_days(days)
+                return cls(y, mo, d, rem // 3600, (rem // 60) % 60, rem % 60, mus, None)
             lt = time.localtime(whole)
             return cls(lt['year'], lt['month'], lt['day'], lt['hour'],
                        lt['minute'], lt['second'], mus, None)
@@ -272,6 +284,8 @@ class datetime:
         if (self.tzinfo is None) != (other.tzinfo is None):
             return False
         return self._total_us() == other._total_us()
+    def __hash__(self):
+        return hash(self._total_us())  # eq ⇒ hash 相等（绝对微秒归一，naive/aware 各自一致）
     def _ck(self, other, op):
         if not isinstance(other, datetime):
             raise TypeError("'" + op + "' not supported between instances of 'datetime' and '" + type(other).__name__ + "'")
