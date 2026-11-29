@@ -219,6 +219,7 @@ Value pyl_make_exc(VM& vm, ExcKind kind, const char* msg) {
   in->attrs_version = 0;
   in->attrs = nullptr;
   in->payload = VAL_UNDEF;  // 无内建载荷（内建继承阶段填充）
+  in->host = nullptr;
   in->attrs = pyl_new_dict(vm);
   Value m = v_ptrv(pyl_str_new(vm, msg, (uint32_t)strlen(msg), false));
   Value at = v_ptrv(pyl_new_tuple(vm, &m, 1));
@@ -1987,6 +1988,7 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw, uint32_t
         in->attrs_version = 0;
         in->attrs = nullptr;
         in->payload = VAL_UNDEF;  // 无内建载荷（内建继承阶段填充）
+        in->host = nullptr;
         instv = v_ptrv(in);
         co->stack[func_idx] = instv;
       }

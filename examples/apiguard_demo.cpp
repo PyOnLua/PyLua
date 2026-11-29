@@ -82,19 +82,16 @@ res.append(check(Vec2.length, 'abc'))        # 非实例：字符串
 res.append(check(Vec2.length, Other()))      # 另一个（未绑定）类的实例
 res.append(check(Vec2.__init__, 42))         # 构造器：self 不是实例
 res.append(check(Vec2.length, [1, 2]))       # 非实例：列表
-old = v.__ptr
-v.__ptr = 'bad'
-res.append(check(v.length))                  # __ptr 不是整数
-v.__ptr = old
-res.append(check(v.length))                  # 复原
+v.__ptr = 'bad'                              # 脚本可写属性不再影响宿主指针（C-15：句柄移出 attrs）
+res.append(check(v.length))                  # 宿主对象仍完好
 def getres():
     return res
 )");
   std::vector<std::string> res = eng.call<std::vector<std::string>>("getres");
   const char* want[] = {"ok 25.0", "TypeError", "TypeError", "TypeError", "TypeError", "TypeError",
-                        "TypeError", "ok 25.0"};
-  expect(res.size() == 8, "self count", std::to_string(res.size()));
-  for (size_t i = 0; i < res.size() && i < 8; i++) {
+                        "ok 25.0"};
+  expect(res.size() == 7, "self count", std::to_string(res.size()));
+  for (size_t i = 0; i < res.size() && i < 7; i++) {
     std::string w = want[i];
     expect(res[i] == w, "self case", std::to_string(i) + " want " + w + " got " + res[i]);
   }

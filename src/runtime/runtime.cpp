@@ -1396,6 +1396,7 @@ static Value n_object_new(VM& vm, uint32_t args_base, int nargs, Dict*) {
   in->attrs_version = 0;  // gc_alloc 不清零：字段逐一初始化
   in->attrs = nullptr;
   in->payload = VAL_UNDEF;
+  in->host = nullptr;
   return v_ptrv(in);
 }
 
