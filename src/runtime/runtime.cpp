@@ -2427,6 +2427,35 @@ static Value n_sorted(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   pyl_call_kw(vm, sortm, nullptr, 0, kw);
   return v_ptrv(l);
 }
+// _count_elements(mapping, iterable)（批次5E-#2）：脚本层逐元素 `d[x] = d.get(x,0)+1`
+// 是 1 次方法解析 + 2 次哈希查找；本内核每元素 1 次哈希。CPython 的 _collectionsmodule.c
+// _count_elements 同型分层（collections.Counter.update 的 C 快路径）。
+// 只收 T_DICT（Counter._d 恒为普通 dict）——非 dict 直接报错而非退通用路径：本引擎没有
+// dict 子类覆写 __setitem__ 的形态，收紧边界比含混回落安全
+Value n_count_elements(VM& vm, uint32_t args_base, int nargs, Dict*) {  // 非 static：stdlib.cpp 挂 _collections
+  NARGC(nargs, 2);
+  Value mv = ARG(0);
+  if (!v_is_ptr(mv) || v_ptr(mv)->tt != T_DICT)
+    pyl_error(vm, EXC_TYPE, "_count_elements: mapping must be a dict");
+  Dict* mp = (Dict*)v_ptr(mv);
+  Rooted<Dict*> pm(vm, mp);            // dict 跨迭代（元素 __hash__/__eq__ 可重入）挂根
+  RootScope scope(vm);
+  RootScope::Slot pin = scope.slot(VAL_NONE);  // 累加产物槽（pyl_arith 可分配）
+  IterGuard ig(vm, ARG(1));            // 迭代器 + 当前元素双根（元素 __hash__ 可分配）
+  Value k;
+  while (true) {
+    KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
+    if (!ig.next(&k)) break;
+    Value cur;
+    if (dict_get(vm, pm, k, &cur)) {   // 1 次哈希探询
+      scope.set(pin, pyl_arith(vm, OP_ADD, cur, v_int48(1)));  // 值可能是任何数（mapping 累计形态）
+      dict_set(vm, pm, k, scope.get(pin));
+    } else {
+      dict_set(vm, pm, k, v_int48(1));  // 缺失直接放 1（CPython 缓存 fast_int 1 同义）
+    }
+  }
+  return mv;
+}
 // reversed（批次5E-#7 惰性化）：定宽内建序列（list/tuple/bytes/bytearray）返回**惰性**
 // 反向迭代器（下标从 len-1 递减，每次 O(1)），不再整体物化+反转——无限/巨源与 CPython 同型
 // 可用（原实现对巨大源直接 OOM、对无限源永不返回）。其余类型（str 需码点寻址、range 长度可

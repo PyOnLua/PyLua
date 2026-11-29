@@ -2109,6 +2109,7 @@ static std::string current_exe_dir() {
 }
 
 Value n_reduce(VM& vm, uint32_t args_base, int nargs, Dict* kw);  // runtime.cpp：挂 _functools.reduce
+Value n_count_elements(VM& vm, uint32_t args_base, int nargs, Dict* kw);  // 批次5E-#2：挂 _collections
 
 void rt_register_stdlib(VM& vm) {
   Module* math = new_module(vm, "math");
@@ -2393,6 +2394,12 @@ void rt_register_stdlib(VM& vm) {
      // 急载的 functools 模块注入，functools 转懒载后启动期模块表里没有它，故改挂独立原生模块）
     Module* ft = new_module(vm, "_functools");
     mod_fn(vm, ft, "reduce", n_reduce);
+  }
+
+  {  // _collections（批次5E-#2）：原生 _count_elements——CPython 同名分层
+     // （_collectionsmodule.c 的 C 快路径，collections.Counter.update 消费）
+    Module* colm = new_module(vm, "_collections");
+    mod_fn(vm, colm, "_count_elements", n_count_elements);
   }
 
   Module* gcm = new_module(vm, "gc");
