@@ -1608,6 +1608,7 @@ struct Codegen {
   // 默认值 thunk：默认表达式编译为闭包
   int gen_dflt_thunk(FnState* fs, Node* body, const std::vector<Str*>& prefix, bool ann_thunk = false) {
     FnState child(fs->vm);
+    CxxGuard<FnState> gfn(fs->vm, &child);
     child.prev = fs;
     child.err = &err;
     child.chunkname = fs->chunkname;
@@ -1816,6 +1817,7 @@ struct Codegen {
   // 带类型参数的 def / class（def f[T](…) / class C[T]:）
   int gen_with_tparams(FnState* fs, Node* e, bool bind_name) {
     FnState w(fs->vm);
+    CxxGuard<FnState> gfw(fs->vm, &w);
     if (!gen_tp_scope(fs, e, w)) return 0;
     int v = e->kind == NK_Def ? gen_def(&w, e, bind_name) : gen_class(&w, e, bind_name);
     if (err.msg.size()) return 0;
@@ -1842,6 +1844,7 @@ struct Codegen {
       return f;
     }
     FnState w(fs->vm);
+    CxxGuard<FnState> gfw(fs->vm, &w);
     if (!gen_tp_scope(fs, n, w)) return 0;
     int f = w.reg();
     w.emit(mk_iABx(OP_GETGLOBAL, f, w.kstr(w.intern_c("__type_alias__"))));
@@ -1874,6 +1877,7 @@ struct Codegen {
       *fs->err = {e->line, "too many parameters"}; return 0;
     }
     FnState child(fs->vm);
+    CxxGuard<FnState> gfn(fs->vm, &child);
     child.prev = fs;
     child.err = &err;
     child.chunkname = fs->chunkname;
@@ -2036,6 +2040,7 @@ struct Codegen {
     if (!e->tparams.empty() && !fs->tp_wrapper) return gen_with_tparams(fs, e, bind_name);  // class C[T]
     // 类体 proto
     FnState child(fs->vm);
+    CxxGuard<FnState> gfn(fs->vm, &child);
     child.prev = fs;
     child.err = &err;
     child.chunkname = fs->chunkname;
@@ -2321,6 +2326,7 @@ struct Codegen {
     char nm[32];
     snprintf(nm, sizeof(nm), "<compr%d>", compr_counter++);
     FnState child(fs->vm);
+    CxxGuard<FnState> gfn(fs->vm, &child);
     child.prev = fs;
     child.err = &err;
     child.chunkname = fs->chunkname;
@@ -3585,6 +3591,7 @@ struct Codegen {
   // ============ 顶层 ============
   Proto* compile_toplevel(Node* mod, const char* modname) {
     FnState fs(vm);
+    CxxGuard<FnState> gfs(vm, &fs);
     fs.err = &err;
     fs.chunkname = chunkname;
     fs.source = pyl_str_c(vm, chunkname);
@@ -3668,7 +3675,6 @@ bool pyl_repl_is_expr(VM& vm, const char* src, uint32_t len, const char* chunkna
 }
 
 bool pyl_check_syntax(VM& vm, const char* src, uint32_t len, const char* chunkname) {
-  SrcNewlineNorm norm(src, len);
   Parser::depth = 0;  // 上次编译若被 OOM longjmp 打断
   vm.compile_roots_n = 0;  // 同 pyl_compile：codegen 亦填 compile_roots，每次复位
   vm.gc.freeze++;
@@ -3684,16 +3690,23 @@ bool pyl_check_syntax(VM& vm, const char* src, uint32_t len, const char* chunkna
     pyl_throw(vm, vm.err);
   }
   vm.recover = &dz_jb;
+  SrcNewlineNorm norm(src, len);
+  CxxGuard<SrcNewlineNorm> gnorm(vm, &norm);
   Lexer lex(vm, src, len, chunkname ? chunkname : "<string>");
+  CxxGuard<Lexer> glex(vm, &lex);
   std::vector<Token> toks = lex.run();
+  CxxGuard<std::vector<Token>> gtoks(vm, &toks);
   bool ok = toks.size() > 0 && lex.err.msg.empty();
   if (ok) {
     NodeArena arena;
+    CxxGuard<NodeArena> garena(vm, &arena);
     Parser ps(vm, std::move(toks), arena, chunkname);
+    CxxGuard<Parser> gps(vm, &ps);
     Node* mod = ps.parse_module();
     ok = mod != nullptr && ps.err.msg.empty();
     if (ok) {
       Codegen cg(vm, arena, chunkname ? chunkname : "<string>");
+      CxxGuard<Codegen> gcg(vm, &cg);
       Proto* p = cg.compile_toplevel(mod, "__check__");
       ok = p != nullptr && cg.err.msg.empty();
     }
@@ -3720,7 +3733,6 @@ static void syn_diag(VM& vm, const char* src, uint32_t srclen, const char* chunk
 }
 
 Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname, const char* modname) {
-  SrcNewlineNorm norm(src, len);
   Parser::depth = 0;  // 上次编译若被 OOM longjmp 打断
   const char* chunk = chunkname ? chunkname : "<string>";
   // 【审计 P2 2026-11-22】每次编译复位 compile_roots
@@ -3738,8 +3750,12 @@ Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname,
     pyl_throw(vm, vm.err);
   }
   vm.recover = &dz_jb;
+  SrcNewlineNorm norm(src, len);  // 置于落点之后：OOM longjmp 时由 CxxGuard 释放其 std::string
+  CxxGuard<SrcNewlineNorm> gnorm(vm, &norm);
   Lexer lex(vm, src, len, chunk);
+  CxxGuard<Lexer> glex(vm, &lex);
   std::vector<Token> toks = lex.run();
+  CxxGuard<std::vector<Token>> gtoks(vm, &toks);
   if (lex.err.msg.size()) {
     vm.gc.freeze--;
     vm.recover = dz_saved;
@@ -3748,7 +3764,9 @@ Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname,
     return nullptr;
   }
   NodeArena arena;
+  CxxGuard<NodeArena> garena(vm, &arena);
   Parser ps(vm, std::move(toks), arena, chunkname, src, len);
+  CxxGuard<Parser> gps(vm, &ps);
   Node* mod = ps.parse_module();
   // 吞错族根治——子解析失败但语句节点非空返回（如 return *）时 err 已置位
   if (!mod || ps.err.msg.size()) {
@@ -3762,6 +3780,7 @@ Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname,
     return nullptr;
   }
   Codegen cg(vm, arena, chunk);
+  CxxGuard<Codegen> gcg(vm, &cg);
   Proto* p = cg.compile_toplevel(mod, modname ? modname : "__main__");
   if (!p || cg.err.msg.size()) {
     vm.gc.freeze--;

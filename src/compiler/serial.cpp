@@ -330,12 +330,14 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
   uint32_t ncode = r.r32();
   if (r.bad || ncode > 16 * 1024 * 1024 || (size_t)ncode * 8 > r.rem()) return nullptr;
   std::vector<uint32_t> code(ncode), lines(ncode);
+  CxxGuard<std::vector<uint32_t>> gcode(vm, &code), glines(vm, &lines);
   for (uint32_t i = 0; i < ncode && !r.bad; i++) code[i] = r.r32();
   for (uint32_t i = 0; i < ncode && !r.bad; i++) lines[i] = r.r32();
   uint32_t nk = r.r32();
   if (r.bad || nk > 0x1FFFF || nk > r.rem()) return nullptr;
   struct KEnt { uint8_t tag; uint64_t u; std::string s; std::vector<uint32_t> bi; };
   std::vector<KEnt> ks(nk);
+  CxxGuard<std::vector<KEnt>> gks(vm, &ks);
   for (uint32_t i = 0; i < nk && !r.bad; i++) {
     ks[i].tag = r.r8();
     if (ks[i].tag == 1 || ks[i].tag == 2 || ks[i].tag == 5) ks[i].u = r.r64();
@@ -366,6 +368,7 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
   uint32_t nprotos = r.r32();
   if (r.bad || nprotos > 4096 || nprotos > r.rem()) return nullptr;
   std::vector<Proto*> children;
+  CxxGuard<std::vector<Proto*>> gchildren(vm, &children);
   for (uint32_t i = 0; i < nprotos && !r.bad; i++) {
     Proto* c = deser_proto(vm, r, v2body, v4body, v6body, v8body, depth + 1);
     if (!c) return nullptr;
@@ -376,6 +379,7 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
   if (r.bad || nup > 255 || (size_t)nup * 3 > r.rem()) return nullptr;
   struct UEnt { Str* name; uint8_t instack, idx; };
   std::vector<UEnt> us(nup);
+  CxxGuard<std::vector<UEnt>> gus(vm, &us);
   for (uint32_t i = 0; i < nup && !r.bad; i++) {
     us[i].name = rstr_opt(vm, r);
     if (r.bad) break;
@@ -386,6 +390,7 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
   uint32_t npn = r.r32();
   if (r.bad || npn > 255 || npn > r.rem()) return nullptr;
   std::vector<Str*> pns(npn, nullptr);
+  CxxGuard<std::vector<Str*>> gpns(vm, &pns);
   for (uint32_t i = 0; i < npn && !r.bad; i++) {
     pns[i] = rstr_opt(vm, r);
     if (r.bad) break;
@@ -394,6 +399,7 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
   uint32_t ntry = r.r32();
   if (r.bad || ntry > 4096 || (size_t)ntry * 13 > r.rem()) return nullptr;
   std::vector<TryBlock> tbs(ntry);
+  CxxGuard<std::vector<TryBlock>> gtbs(vm, &tbs);
   for (uint32_t i = 0; i < ntry && !r.bad; i++) {
     tbs[i].start = r.r32();
     tbs[i].end = r.r32();
@@ -408,6 +414,7 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
   uint32_t flags = r.r32();
   uint32_t nkwo = 0;
   std::vector<Str*> kwos;
+  CxxGuard<std::vector<Str*>> gkwos(vm, &kwos);
   if (v2body && !r.bad) {  // v2+ 追加段：仅关键字形参名
     nkwo = r.r32();
     if (r.bad || nkwo > 250 || nkwo > r.rem()) return nullptr;
@@ -418,9 +425,11 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
     }
   }
   std::string annot_s;  // v4+ 追加段：注解源码串
+  CxxGuard<std::string> gannot(vm, &annot_s);
   bool has_annot = false;
   if (v4body && !r.bad) rstr_opt_std(r, &has_annot, &annot_s);
   std::string doc_s, qual_s;  // v8+ 追加段：doc、qualname、first_line；v12+：nposonly
+  CxxGuard<std::string> gdoc(vm, &doc_s), gqual(vm, &qual_s);
   bool has_doc = false, has_qual = false;
   uint32_t first_line = 0;
   uint8_t nposonly = 0;
@@ -559,6 +568,7 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
   memcpy(&ver, buf + 4, 4);
 
   std::vector<uint8_t> body;  // 明文 proto 流
+  CxxGuard<std::vector<uint8_t>> gbody(vm, &body);
   // 只认当前两个版本：v8/9 及更早的缓存带着旧注解模型（源码串 + 启动即注入__annotations__ = {}），一律拒收——调用方视同陈旧、重新编译
   if (ver == PYL_PLC_VER_CRYPT) {
     if (sz < 20 + 8 + 4) return nullptr;
