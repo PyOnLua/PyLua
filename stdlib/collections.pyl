@@ -203,20 +203,32 @@ def namedtuple(name, fields, *, rename=False, defaults=None, module=None):
             if (not f.isidentifier() or keyword.iskeyword(f) or f.startswith('_') or f in seen):
                 fl[i] = '_' + str(i)
             seen.add(fl[i])
-    def __init__(self, *vals, **kw):
+    def _gather(vals, kw):
+        # 位置/关键字合并 + defaults 落位（CPython namedtuple.__new__ 同型）
         if len(vals) > len(fl):
             raise TypeError(name + ' expects at most ' + str(len(fl)) + ' values')
-        # 缺省值：defaults 给最后 len(defaults) 个字段
-        given = list(vals)
+        for k in kw:
+            if k not in fl:
+                raise TypeError(name + ' got an unexpected keyword argument ' + repr(k))
         ndef = len(defaults) if defaults is not None else 0
+        out = []
         for i in range(len(fl)):
+            f = fl[i]
             if i < len(vals):
-                v = vals[i]
+                if f in kw:
+                    raise TypeError(name + ' got multiple values for argument ' + repr(f))
+                out.append(vals[i])
+            elif f in kw:
+                out.append(kw[f])
             elif len(fl) - i <= ndef:
-                v = defaults[ndef - (len(fl) - i)]
+                out.append(defaults[i - (len(fl) - ndef)])
             else:
-                raise TypeError(name + ' missing ' + str(len(fl) - len(vals)) + ' required positional argument(s)')
-            setattr(self, fl[i], v)
+                raise TypeError(name + ' missing required argument ' + repr(f))
+        return out
+
+    def __init__(self, *vals, **kw):
+        for f, v in zip(fl, _gather(vals, kw)):
+            setattr(self, f, v)
     def __repr__(self):
         parts = []
         for f in fl:
@@ -257,8 +269,8 @@ def namedtuple(name, fields, *, rename=False, defaults=None, module=None):
     def __new__(_cls, *args, **kwargs):
         # Python 函数形态的 __new__（CPython namedtuple 的 __new__ 同样是脚本函数）——typing 的
         # _make_nmtuple 要在 `nm_tpl.__new__.__annotate__` 上挂字段注解，内建 __new__ 不支持设属性。
-        # tuple 子类：载荷 = 位置实参一次建好（阶段 4 内建继承）；字段默认值由 __init__ 补到实例属性。
-        return tuple.__new__(_cls, args)
+        # tuple 子类：载荷 = 位置/关键字/defaults 合并后的完整字段值（旧版只装 args → 关键字与缺省值丢失）
+        return tuple.__new__(_cls, tuple(_gather(args, kwargs)))
     ns = {'__init__': __init__, '__new__': __new__, '__repr__': __repr__, '__eq__': __eq__,
           '__hash__': __hash__,
           '_fields': tuple(fl), '_asdict': _asdict,
@@ -275,7 +287,15 @@ class OrderedDict(dict):
     def move_to_end(self, key, last=True):
         v = self[key]
         del self[key]
+        if last:
+            self[key] = v
+            return
+        # last=False：重建插入序使 key 居首（dict 无前插原语）
+        items = list(self.items())
+        self.clear()
         self[key] = v
+        for k2, v2 in items:
+            self[k2] = v2
 
     def popitem(self, last=True):
         if not self:
