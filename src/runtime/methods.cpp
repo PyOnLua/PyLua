@@ -2906,6 +2906,7 @@ static Value payload_new(VM& vm, const SlotDesc* sd, uint32_t args_base, int nar
   in->attrs_version = 0;  // gc_alloc 不清零：字段逐一初始化
   in->attrs = nullptr;
   in->payload = payload;
+  in->host = nullptr;
   return v_ptrv(in);
 }
 

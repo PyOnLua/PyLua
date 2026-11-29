@@ -267,17 +267,12 @@ static inline Instance* host_self(VM& vm, Value self, Type* owner, const char* w
             on.c_str(), tn.c_str());
 }
 
-// 成员函数：self=ARG0（__ptr 句柄），实参 ARG1..N
+// 成员函数：self=ARG0（宿主指针存 Instance::host，脚本不可写），实参 ARG1..N
 template <typename T>
 static T* self_ptr(VM& vm, uint32_t ab, Type* owner) {
   Instance* in = host_self(vm, vm.co->stack[ab], owner, "native method");
-  Value h;
-  if (!in->attrs || !dict_get_str(vm, in->attrs, pyl_str_c(vm, "__ptr"), &h))
-    pyl_error(vm, EXC_TYPE, "missing native object handle");
-  int64_t p;
-  if (!v_as_int64(vm, h, &p))
-    pyl_error(vm, EXC_TYPE, "native object handle must be an int, got %s", pyl_type_name(vm, h));
-  return (T*)(uintptr_t)p;
+  if (!in->host) pyl_error(vm, EXC_TYPE, "missing native object handle");
+  return (T*)in->host;
 }
 
 template <typename T, typename Ret, typename... Args, size_t... I>
@@ -669,8 +664,8 @@ class Engine {
           in->attrs = pyl_new_dict(vm);
           gc_barrier(vm, (GCObject*)in, v_ptrv(in->attrs));
         }
-        dict_set_str(vm, in->attrs, pyl_str_c(vm, "__ptr"),
-                 pyl_int(vm, (int64_t)(uintptr_t)obj));
+        // 宿主指针放 Instance::host：不再暴露为脚本可写属性 __ptr（旧版可被改写 → 任意指针读写）
+        in->host = obj;
         return VAL_NONE;
       };
       void* box = new CtorBox{&eng_, type()};

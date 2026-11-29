@@ -233,7 +233,7 @@ enum PyTypeFlagsC : uint32_t {
 };
 // 引擎内部位（不进 __flags__；与 CPython 位域分离，避免位值冲突）
 enum VMTypeFlags : uint32_t { TF_HAS_NEW = 1 };  // MRO 里有 object 之外的 __new__：实例化先调 __new__（建类时算）
-struct Instance { GCObject h; Type* type; Dict* attrs; uint32_t attrs_version; Value payload; };
+struct Instance { GCObject h; Type* type; Dict* attrs; uint32_t attrs_version; Value payload; void* host; };
 struct Module   { GCObject h; Str* name; Dict* globals; };
 struct Iter     { GCObject h; Value src; int64_t pos; uint64_t gen; };
 struct NatIter  { GCObject h; uint8_t kind;   // 1=map 2=filter 3=zip 4=callable 5=enumerate 6=reversed
