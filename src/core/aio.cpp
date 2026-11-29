@@ -318,6 +318,11 @@ bool iocp_dispatch(AioState& st, Watcher* w, BOOL ok, DWORD bytes, int wsa_err) 
     if (w->op == OP_ACCEPT && w->aux_fd >= 0) closesocket((SOCKET)w->aux_fd);
     return true;
   }
+  if (w->closed) {
+    // aio_close_fd 已 closesocket(fd)：迟到的完成包不得再对可能被 OS 复用的句柄发 WSASend/setsockopt
+    if (w->op == OP_ACCEPT && w->aux_fd >= 0) closesocket((SOCKET)w->aux_fd);
+    return true;
+  }
   switch (w->op) {
     case OP_CONNECT:
       if (!ok) err_push(st, w->token, "connect failed");
