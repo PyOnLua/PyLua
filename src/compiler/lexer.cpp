@@ -1,6 +1,4 @@
 // lexer.cpp — 缩进敏感词法分析实现。
-// 规则：Tab = 前进到 8 的倍数列；同文件混用空格/Tab 宽容处理（按列宽计算）；
-// 括号内换行与反斜杠续行不产生 NEWLINE；f-string 解析为 字面量+表达式源码+规格。
 
 #include "lexer.h"
 #include <algorithm>
@@ -46,8 +44,6 @@ void Lexer::handle_indentation(std::vector<Token>& out) {
     while (true) {
       int c = peekc();
       if (c == ' ') { col += 1; pos++; }
-      // Tab 计 4 列（用户裁定，v0.11）：一个 Tab 与 4 个空格完全等价（原为
-      // CPython 同款 8 列制对齐）；"2 空格 + Tab" = 6 列，非对齐取整
       else if (c == '\t') { col += 4; pos++; }
       else break;
     }
@@ -94,8 +90,6 @@ std::vector<Token> Lexer::run() {
       if (pos == before && peekc() == -1) {
         // EOF：补齐
         if (!last_was_newline) {
-          // src_pos=pos：PEP 526 语句注解以 NEWLINE 终止（2026-11-22 借鉴轮 B；
-          // v0.12 def 参注解终止符为 ')'/','，不受影响）
           Token t{}; t.kind = TK_NEWLINE; t.line = line; t.src_pos = pos; out.push_back(t);
           last_was_newline = true;
         }
@@ -110,8 +104,7 @@ std::vector<Token> Lexer::run() {
     }
     int c = peekc();
     if (c == -1) {
-      // EOF 且括号未闭合：88 行守卫（paren_depth==0）不满足 →
-      // 必须在此报错，否则 at_line_start 循环死转（预存在缺陷，v0.4 修复）
+      // EOF 且括号未闭合：88 行守卫（paren_depth==0）不满足 →必须在此报错，否则 at_line_start 循环死转
       if (paren_depth > 0) {
         static const char* OPEN_PAREN[3] = {"'(' was never closed",
                                             "'[' was never closed",
@@ -150,7 +143,7 @@ std::vector<Token> Lexer::run() {
     Token t{};
     t.line = line;
     t.col = tok_col();  // token 起始列（诊断）
-    t.src_pos = pos;    // v0.12：注解源码回切
+    t.src_pos = pos;
     // 字符串前缀（r/f/rf/fr/b/rb/br）
     bool raw = false, fstr = false, byts = false;
     if ((c == 'r' || c == 'f' || c == 'b' || c == 'R' || c == 'F' || c == 'B') &&
@@ -191,7 +184,7 @@ std::vector<Token> Lexer::run() {
       out.push_back(t);
       continue;
     }
-    if (c == '.' && peekc(1) >= '0' && peekc(1) <= '9') {  // .5 / .5e3 字面量（2026-11-25，审核报告"高危 24"）
+    if (c == '.' && peekc(1) >= '0' && peekc(1) <= '9') {
       if (!lex_number(t)) return {};
       last_was_newline = false;
       out.push_back(t);
@@ -285,7 +278,7 @@ bool Lexer::lex_number(Token& t) {
       t.ival = (int64_t)v;
       return true;
     }
-    // 超 i64 界：大整数字面量（v0.5；op=2 标记 + 数字串 + 进制，codegen 解析为常量）
+    // 超 i64 界：大整数字面量
     t.kind = TK_INT;
     t.op = 2;
     t.ival = base;
@@ -324,7 +317,7 @@ bool Lexer::lex_number(Token& t) {
   }
   int64_t v = 0;
   if (!str_to_int64(s.data(), (uint32_t)s.size(), &v) || v < 0) {
-    // 超 i64 界：大整数字面量（v0.5；原按 float 兜底静默丢精度）
+    // 超 i64 界：大整数字面量
     t.kind = TK_INT;
     t.op = 2;
     t.ival = 10;
@@ -338,8 +331,7 @@ bool Lexer::lex_number(Token& t) {
 
 static int hexval(int c) { return pyl_hexval(c); }
 
-// 转义解码，写入 buf（普通串 / f-string 字面段共用——2026-11-25 起字面段也走转义）。
-// byts：bytes 字面量语境（\x / 八进制直塞字节，\u / \U 原样保留）
+// 转义解码，写入 buf。byts：bytes 字面量语境（\x / 八进制直塞字节，\u / \U 原样保留）
 bool Lexer::read_escape(std::string& buf, bool byts) {
   int e = getc_();
   switch (e) {
@@ -353,7 +345,7 @@ bool Lexer::read_escape(std::string& buf, bool byts) {
     case 'b': buf.push_back('\b'); break;
     case 'f': buf.push_back('\f'); break;
     case 'v': buf.push_back('\v'); break;
-    case 'z': {  // v0.12 续行转义（Lua \z 同型）：跳过其后全部空白（含换行——长串排版糖）
+    case 'z': {
       int c2 = peekc();
       while (c2 == ' ' || c2 == '\t' || c2 == '\r' || c2 == '\n') {
         if (c2 == '\n') line++;
@@ -363,7 +355,7 @@ bool Lexer::read_escape(std::string& buf, bool byts) {
       break;
     }
     case '\n': line++; break;  // 串内 \<LF> 续行：两字符都不入串
-    case '\r':  // 串内 \<CRLF> 续行（2026-11-25，审核报告"高危 24"；此前只认 \n，报 unknown escape）
+    case '\r':
       if (peekc() == '\n') pos++;
       line++;
       break;
@@ -371,9 +363,7 @@ bool Lexer::read_escape(std::string& buf, bool byts) {
       int h1 = hexval(getc_()), h2 = hexval(getc_());
       if (h1 < 0 || h2 < 0) { err = {line, "invalid \\x escape"}; return false; }
       uint32_t cp = (uint32_t)(h1 * 16 + h2);
-      // 语境分流：bytes 字面量直塞字节（b'\xff' 即 0xFF，CPython 同）；
-      // str 字面量 \xNN 是码点 U+00NN——≥0x80 须 UTF-8 编码（曾直塞单字节，
-      // 破坏"str 恒合法 UTF-8"不变量；v0.11 多编码轮修正，与 \u/\U 路径同型）
+      // 语境分流：bytes 字面量直塞字节（b'\xff' 即 0xFF，CPython 同）
       if (byts || cp < 0x80) {
         buf.push_back((char)cp);
       } else {
@@ -383,8 +373,6 @@ bool Lexer::read_escape(std::string& buf, bool byts) {
       break;
     }
     case 'u': case 'U': {
-      // bytes 字面量不认 \u / \U：反斜杠与字母原样保留（CPython 同：b"\u0041" 是 6 字节
-      // b'\\u0041'）。此前照 str 路径解码成 'A'（2026-11-25，审核报告"高危 24"）
       if (byts) {
         buf.push_back('\\');
         buf.push_back((char)e);
@@ -397,8 +385,7 @@ bool Lexer::read_escape(std::string& buf, bool byts) {
         if (h < 0) { err = {line, "invalid unicode escape"}; return false; }
         cp = cp * 16 + (uint32_t)h;
       }
-      // A5：拒绝非法码点（>0x10FFFF 与代理对）——防产出非最短/非法 UTF-8，
-      // 破坏"str 恒合法 UTF-8"不变量（CPython 同报 SyntaxError；bytes 語境 \u 在上方已原样返回）
+      // 拒绝非法码点（>0x10FFFF 与代理对）
       if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
         err = {line, "unicode escape out of range"}; return false;
       }
@@ -410,12 +397,12 @@ bool Lexer::read_escape(std::string& buf, bool byts) {
       if (e >= '0' && e <= '7') {  // 八进制 \NNN（至多 3 位；'\0' 同路径，"\070"=chr(0o70)）
         int v = e - '0', n = 1;
         while (n < 3 && peekc() >= '0' && peekc() <= '7') { v = v * 8 + (getc_() - '0'); n++; }
-        if (v > 0xFF) { err = {line, "octal escape out of range"}; return false; }  // A5
+        if (v > 0xFF) { err = {line, "octal escape out of range"}; return false; }
         uint32_t cp = (uint32_t)v;
         if (byts || cp < 0x80) {
           buf.push_back((char)cp);  // bytes 直塞字节 / ASCII 同形
         } else {
-          // A5：str 语境 \NNN 是码点 U+0NNN——≥0x80 须 UTF-8 编码（\x 路径同型）
+          // str 语境 \NNN 是码点 U+0NNN——≥0x80 须 UTF-8 编码（\x 路径同型）
           char ub[2] = { (char)(0xC0 | (cp >> 6)), (char)(0x80 | (cp & 0x3F)) };
           buf.append(ub, 2);
         }
@@ -458,9 +445,7 @@ bool Lexer::lex_string(Token& t, bool raw, bool fstr, bool byts) {
       if (!read_escape(buf, byts)) return false;
       continue;
     }
-    // raw 串：反斜杠与紧随的字符成对原样保留（CPython 的词法规则）——r"a\"b" 是 a\"b（引号不结束
-    // 字符串）、r"a\\" 是 a 加两个反斜杠（第二个反斜杠吞掉的是第一个的配对，后面的引号照常结束）。
-    // 2026-11-26（中低危清单）：此前只推入反斜杠，r"a\"b" 在 \" 处提前结束
+    // raw 串：反斜杠与紧随的字符成对原样保留（CPython 的词法规则）
     if (c == '\\' && raw) {
       int n = getc_();
       if (n == -1 || (!triple && (n == '\n' || n == '\r'))) {
@@ -479,8 +464,6 @@ bool Lexer::lex_string(Token& t, bool raw, bool fstr, bool byts) {
   return true;
 }
 
-// f-string 内部：字面量 {expr[:spec][!conv]} 字面量 ...
-// raw：rf"…" 前缀（2026-11-25 起传入——此前进 f-string 时丢掉 raw 标志）
 bool Lexer::lex_fstring_inner(std::vector<FStrPart>& parts, char quote, bool triple, bool raw) {
   std::string lit;
   while (true) {
@@ -498,13 +481,13 @@ bool Lexer::lex_fstring_inner(std::vector<FStrPart>& parts, char quote, bool tri
     }
     if (c == '\n') { line++; lit.push_back('\n'); pos++; continue; }
     if (c == '{') {
-      if (peekc(1) == '{') { lit.push_back('{'); pos += 2; continue; }  // {{ 转义：入一个 {（2026-11-25 起；原入两个）
+      if (peekc(1) == '{') { lit.push_back('{'); pos += 2; continue; }
       pos++;  // 进入表达式
       // 读表达式源码到深度0的 '}' 或 ':'；支持嵌套括号与字符串中的 ':'/'}'
       std::string expr;
       int depth = 0;
       char instr = 0;
-      bool esc = false;  // A5：串内反斜杠奇偶追踪（'\\'' 的被转义反斜杠不得再转义引号）
+      bool esc = false;  // 串内反斜杠奇偶追踪（'\\'' 的被转义反斜杠不得再转义引号）
       while (true) {
         int e = peekc();
         if (e == -1 || e == '\n') { err = {line, "unterminated f-string expression"}; return false; }
@@ -519,16 +502,14 @@ bool Lexer::lex_fstring_inner(std::vector<FStrPart>& parts, char quote, bool tri
         if (e == '\'' || e == '"') { instr = (char)e; esc = false; expr.push_back((char)e); pos++; continue; }
         if (e == '(' || e == '[' || e == '{') { depth++; expr.push_back((char)e); pos++; continue; }
         if (e == ')' || e == ']') { depth--; expr.push_back((char)e); pos++; continue; }
-        if (e == '}') {  // 括号深度内的 '}'（字典 / 集合字面量）：减深度，不是表达式结束
-          //（2026-11-25，审核报告"高危 24"：此前只加不减，f"{ {1: 2} }" 报 unterminated）
+        if (e == '}') {
           if (depth == 0) break;
           depth--;
           expr.push_back((char)e);
           pos++;
           continue;
         }
-        // depth 0 的 "!r/s/a" 紧跟 ':' 或 '}' → 转换分隔符，表达式到此为止
-        //（"!=" 后随 '='，不受影响）
+        // depth 0 的 "!r/s/a" 紧跟 ':' 或 '}' → 转换分隔符，表达式到此为止（"!=" 后随 '='，不受影响）
         if (e == '!' && depth == 0) {
           int c1 = peekc(1), c2 = peekc(2);
           if ((c1 == 'r' || c1 == 's' || c1 == 'a') && (c2 == ':' || c2 == '}' || c2 == -1))
@@ -543,9 +524,6 @@ bool Lexer::lex_fstring_inner(std::vector<FStrPart>& parts, char quote, bool tri
       lit.clear();
       p.expr = expr;
       p.conv = 0;
-      // v0.7 自文档 {expr=}：expr 尾（跳空白）为 '=' 且其前为表达式字符
-      //（名/数字/右括号/引号——排除 ==/<=/>=/!= 等比较尾），则 '=' 及其后空格
-      // 全部转为回显文本（CPython 语义：f'{x = }' → "x = " + str(x)）
       {
         size_t el = expr.size(), eqp = el;
         while (eqp > 0 && (expr[eqp - 1] == ' ' || expr[eqp - 1] == '\t')) eqp--;
@@ -601,12 +579,9 @@ bool Lexer::lex_fstring_inner(std::vector<FStrPart>& parts, char quote, bool tri
     }
     if (c == '}' && peekc(1) == '}') { lit.push_back('}'); pos += 2; continue; }  // }} 转义：入一个 }
     if (c == '\\') {
-      // 字面段的反斜杠（2026-11-25，审核报告"高危 24"；此前一律报错，CPython 3.12 起允许）：
-      // 非 raw 走与普通串同一套转义（含 \n、\t、\u…），raw 的反斜杠与下一个字符成对原样保留
       if (raw) {
         int n = peekc(1);
-        // raw f-string 字面段（第二轮审核 Reg-12b）：只对 \\ 与 \" 成对吞下防提前闭串，
-        // 遇到 \{ / \} 仅保留 '\'，把 '{' / '}' 留给下一轮按插值/转义界符处理（CPython: rf"\{x}" → "\1"）
+        // raw f-string 字面段
         if (n == -1 || (!triple && n == '\n')) { err = {line, "unterminated string literal"}; return false; }
         if (n == quote || n == '\\') {
           lit.push_back('\\');

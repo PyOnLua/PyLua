@@ -1,21 +1,4 @@
-// array_mod.cpp — array 类型化数组模块（2026-11-28 批次3b）。
-// CPython array 对齐（3.15.2 语义；'u' 型码已弃用不实现——弃用功能裁定）：typecode
-// 'bBhHiIlLqQfd' 十二型连续原生存储（int8..uint64/float32/float64——非 Value 装箱，
-// 数值密集负载免逐元素 GC 压力）。结构同 ByteArray（指针+size/cap 元素计+导出计数门禁）；
-// data 无脚本引用（trav no-op，free 钩子放数据面）。
-// 语义要点（CPython 3.12.8 实测锚定）：
-//   - == 按元素值跨型码比较（array('i',[1]) == array('q',[1]) 为 True——非 memcmp）；
-//   - 'l'/'L' itemsize = sizeof(long)（Windows=4，CPython 同）；'q'/'Q'=8；
-//   - 整型写溢出文案 "signed char is greater than maximum" 族 / 负数入无符号
-//     "can't convert negative int to unsigned"；浮点入整型 TypeError
-//     "'float' object cannot be interpreted as an integer"；
-//   - + 仅同型码（异码 TypeError: bad argument type for built-in operation）；
-//   - 报 IndexError "array index out of range" / ValueError "array.remove(x): x not in array"
-//     / "bytes length not a multiple of item size" / "bad typecode (must be b, B, ...)"；
-//   - 不可哈希（unhashable type: 'array'）；
-//   - 'Q' 域超 i64（如 2**63）装箱 bigint（bi_from_u64 通道）。
-// 模块构成：`import array` → array（类型对象，isinstance/构造经 prim_type_call PK_ARRAY
-// 分支）+ typecodes 串。方法表经 reg_method 挂本文件（csv_mod 同型）。
+// array_mod.cpp — array 类型化数组模块。
 
 #include "../pyl.h"
 #include "../nat_args.h"
@@ -28,7 +11,7 @@ namespace pyl {
 
 namespace {
 
-// ---- 型码表 -------------------------------------------------------------
+// ---- 型码表 ----
 // cname 用于溢出报错文案（CPython _array_deserialize 域名同源）
 struct ArrTcDef { char code; uint8_t isz; uint8_t is_float; uint8_t is_signed; const char* cname; };
 static const ArrTcDef k_tcs[] = {
@@ -88,7 +71,7 @@ static inline int64_t arr_load_i64(const Array* a, uint32_t i) {
   return v;
 }
 
-// ---- 元素读写（object.cpp getitem/setitem/迭代共用） ----------------------
+// ---- 元素读写（object.cpp getitem/setitem/迭代共用） ----
 
 Value arr_get_elem(VM& vm, Array* a, uint32_t i) {
   const ArrTcDef& d = k_tcs[a->tc];
@@ -175,7 +158,7 @@ bool arr_eq(VM& vm, Array* a, Array* b) {
 
 namespace {
 
-// ---- 方法（MSELF=Array*） -----------------------------------------------
+// ---- 方法（MSELF=Array*） ----
 
 static Value m_arr_append(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "append");
@@ -361,8 +344,7 @@ static Value m_arr_buffer_info(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(pyl_new_tuple(vm, kv, 2));
 }
 
-// typecode / itemsize 只读属性：经方法表登记为无参方法返回值（CPython 是数据属性，
-// 本引擎 prim 类型属性面走方法表先例——range.start 同思路走 getattr 拦截，此处取方法形态）
+// typecode / itemsize 只读属性
 static Value m_arr_typecode(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Array* a = (Array*)v_ptr(MSELF);
   return v_ptrv(pyl_str_new(vm, &k_tcs[a->tc].code, 1, true));

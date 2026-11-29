@@ -1,10 +1,4 @@
-// gc_forensic.cpp — GC 法证/调试工具集（自 gc.cpp 下沉，2026-11-28 gc 专项轮）：
-//   · gc_registry_abort / gc_registry_abort_forensic — 注册表分派失败 abort 路径
-//   · report_still_referenced — 漏标反扫（gc.cpp sweep [实验 B] 与 abort 法证共用）
-//   · gc_debug_validate — 堆引用完整性校验（apicheck 档每 minor 尾执法）
-//   · gc_trace_mark_dead — mark_obj_gray 的尸体反扫 [实验 C]（trace 档专用）
-// 全部 abort/调试冷路径，release 常态零执行；字段清单与 gc_trav_* 同口径维护
-//（新增类型四处同步：gc_trav_* / 反扫枚举 / gc_debug_validate / gc_free_*）。
+// gc_forensic.cpp — GC 法证/调试工具集：· gc_registry_abort / gc_registry_abort_forensic — 注册表分派失败 abort 路径· report_still_referenced — 漏标反扫· gc_debug_validate — 堆引用完整性校验（apicheck 档每 minor 尾执法）· gc_trace_mark_dead — mark_obj_gray 的尸体反扫 [实验 C]（trace 档专用）全部 abort/调试冷路径，release 常态零执行；字段清单与 gc_trav_* 同口径维护（新增类型四处同步：gc_trav_* / 反扫枚举 / gc_debug_validate / gc_free_*）。
 
 #include "../pyl.h"
 #include "gc_internal.h"
@@ -25,8 +19,7 @@ namespace pyl {
   abort();
 }
 
-// 法证（PYLUA_GC_POISON/GC 注册表越界触警时）：反扫持有者 + 帧链定位
-// （abort 路径内执行，常态零开销；16:500 孤例定因工具）
+// 法证（PYLUA_GC_POISON/GC 注册表越界触警时）：反扫持有者 + 帧链定位（abort 路径内执行，常态零开销；16:500 孤例定因工具）
 [[noreturn]] void gc_registry_abort_forensic(VM& vm, GCObject* o, const char* kind,
                                                     uint8_t tt, const char* why) {
   fprintf(stderr, "pylua: GC %s dispatch failed: tt=%u (%s) at o=%p (%s) — forensic:\n",
@@ -38,8 +31,8 @@ namespace pyl {
   fprintf(stderr, "  [forensic] onlist=%d marked=%u size=%u\n",
           (int)onlist, (unsigned)(o->marked & 0x3f), o->size);
   report_still_referenced(vm, o);  // 活 holder 引用反扫（LEAK-PATH）
-  {  // [临时法证③档] 全协程栈反扫（挂起生成器经 T_COROUTINE 保守根被 traverse；
-    // main_co 内嵌于 VM 不在链上，单独扫）
+  {
+    // main_co 内嵌于 VM 不在链上，单独扫
     Coroutine* targets[64]; int nt = 0;
     targets[nt++] = &vm.main_co;
     for (GCObject* x = vm.gc.objects; x && nt < 64; x = x->next)
@@ -57,7 +50,7 @@ namespace pyl {
       }
     }
   }
-  {  // [临时法证③档] 帧链：定位槽位归属帧与指令位（定因后撤）
+  {
     Coroutine* co = vm.co;
     fprintf(stderr, "  [forensic] co=%s status=%d frames:\n",
             co == &vm.main_co ? "main" : "other", (int)co->status);
@@ -72,11 +65,8 @@ namespace pyl {
       if (ci == &co->base_ci) break;
     }
   }
-  {  // 根集数组/协程值字段反扫（2026-11-23 N=757 案扩）：对象图与栈槽均无持有者时，
-     // 悬垂引用只能位于根集裸数组（open_upvals/compile_roots/small_int_strs/
-     // strtab/finals/weak_pending；co_roots 2026-11-28 起是弱枚举，sweep_release
-     // 同步摘除——悬挂即摘除缺口）或协程五值字段（gen_func/gen_args/resume_arg/
-     // yield_value/pending_exc——gc_trav_coroutine 同口径）
+  {
+     // 悬垂引用只能位于根集裸数组或协程五值字段（gen_func/gen_args/resume_arg/ yield_value/pending_exc——gc_trav_coroutine 同口径）
     {  // 协程五值字段（协程活而字段悬垂=零命中签名）
       Coroutine* cs[65]; int nc = 0;
       cs[nc++] = &vm.main_co;
@@ -133,12 +123,7 @@ namespace pyl {
   gc_registry_abort(kind, tt, why);
 }
 
-//（翻转是增量 GC 的机制，STW 下徒增边角复杂度）；分代/增量列为 M5 优化项。
-// 反扫字段枚举（report_still_referenced 与 gc_trace_mark_dead 的公共实身）：
-// 对 h 的全部 GC 引用字段调 f(字段名, 目标)；f 返回 true 即短路（首个命中）。
-// Value 字段先判 v_is_ptr；typed-ptr 字段直传（null 恒不等于非空 victim，无需判空）。
-// 冷路径（abort/trace 专用）；清单为两原实现的并集——新增类型与 gc_trav_* 同步
-// 维护（gc_debug_validate 另有带 why-文案的清单，见其函数体）
+// （翻转是增量 GC 的机制，STW 下徒增边角复杂度）
 template <class F>
 static bool forensic_each_ref(GCObject* h, F&& f) {
   switch (h->tt) {
@@ -170,8 +155,6 @@ static bool forensic_each_ref(GCObject* h, F&& f) {
   return false;
 }
 
-// [实验 B] 释放前反向扫描：谁还引用着待死对象？（直接指认漏标链条；字段枚举
-// = forensic_each_ref 公共实身——两份反扫器同清单，LEAK-PATH 附 via 字段名）
 void report_still_referenced(VM& vm, GCObject* victim) {
   for (GCObject* o = vm.gc.objects; o; o = o->next) {
     if (o == victim) continue;
@@ -191,10 +174,6 @@ void report_still_referenced(VM& vm, GCObject* victim) {
   }
 }
 
-// 压测调试：验证堆内引用完整性（对象字段指向的对象仍在对象链上）。
-// 2026-11-23 执法强化：in_list 由 O(n) 线性扫改为地址有序数组+二分（GUARD 快照
-// 同型，整校 O(n log n)），PYLUA_APICHECK 档每 minor GC 尾常驻（此前仅 trace 档）
-// ——未挂根/悬垂引用的通用探测器常态化（CPython Py_DEBUG 断言文化对照）
 void gc_debug_validate(VM& vm) {
   uint32_t n = 0;
   for (GCObject* o = vm.gc.objects; o; o = o->next) n++;
@@ -309,14 +288,10 @@ void gc_debug_validate(VM& vm) {
           }
         }
       }
-      // 索引表账目审计（2026-11-28 批次5A-A2）：占用槽 = elive、墓碑 = dead、非空槽 ≤ 半表
-      //（不变式 elive+dead ≤ icap/2，见 object.cpp dict_after_delete）。探测环（dict_get/
-      // dict_set/dict_del…的 while (d->index[j])）靠空槽终止——表满即死循环。尾部回收轮的
-      // 插删交错压力探针曾把表填满（gdb 现场卡在 dict_get 探测环），此后由本审计常驻执法
+      // 索引表账目审计：占用槽 = elive、墓碑 = dead、非空槽 ≤ 半表（不变式 elive+dead ≤ icap/2，见 object.cpp dict_after_delete）。探测环（dict_get/ dict_set/dict_del…的 while (d->index[j])）靠空槽终止——表满即死循环。尾部回收轮的插删交错压力探针曾把表填满（gdb 现场卡在 dict_get 探测环），此后由本审计常驻执法
       const char* why_idx = nullptr;
       if (!bad) {
-        // 条目区两头不变式（pyl.h Dict 注）：[0,head) 全死；head ≤ esize；head<esize ⇒ 首末条目皆
-        // 存活——set.pop 自 head 取、dict.popitem 自尾取的 O(1) 前提
+        // 条目区两头不变式（pyl.h Dict 注）
         for (uint32_t i = 0; i < d->head && !why_idx; i++)
           if (d->entries[i].k != VAL_UNDEF) why_idx = "dict head: live entry below head";
         if (!why_idx && d->head > d->esize) why_idx = "dict head > esize";
@@ -406,8 +381,7 @@ void gc_debug_validate(VM& vm) {
       return;
     }
   }
-  // 保活表（2026-11-25）：表里的每一项都必须还活在堆链上。某条回收路径漏标保活表时，被
-  // 收走的对象会留在表里，下一次标记就是释放后使用——在这里拦下并指认
+  // 保活表：表里的每一项都必须还活在堆链上。某条回收路径漏标保活表时，被收走的对象会留在表里，下一次标记就是释放后使用——在这里拦下并指认
   for (uint32_t i = 0; i < vm.keep_n; i++) {
     if (in_list(vm.keep[i])) continue;
     char kb[160];
@@ -422,7 +396,7 @@ void gc_debug_validate(VM& vm) {
 
 #ifdef PYL_VM_TRACE
 void gc_trace_mark_dead(VM& vm, GCObject* o) {
-  {  // [实验 C] 捕获"指向 objects 链外"的引用（尸体/野指针）——写 marked 前拦截 + 全面反扫引用者
+  {
     bool onlist = false;
     for (GCObject* x = vm.gc.objects; x; x = x->next)
       if (x == o) { onlist = true; break; }

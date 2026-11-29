@@ -1,6 +1,4 @@
-// codegen.cpp — AST → 寄存器字节码：两遍扫描（绑定名预收集，函数级作用域）、
-// LEGB/upvalue 捕获（class body 为捕获屏障）、零开销异常表、finally 内联复制、
-// 推导式/with/装饰器脱糖。寄存器分配：Lua 式水位法（locals 低寄存器，临时高水位）。
+// codegen.cpp — AST → 寄存器字节码：两遍扫描（绑定名预收集，函数级作用域）、LEGB/upvalue 捕获（class body 为捕获屏障）、零开销异常表、finally 内联复制、推导式/with/装饰器脱糖。寄存器分配：Lua 式水位法（locals 低寄存器，临时高水位）。
 
 #include "../pyl.h"
 #include "ast.h"
@@ -18,10 +16,6 @@ struct CGError {
 };
 
 // 单条指令触及的寄存器上界（不含：返回最高寄存器下标 + 1；不触及寄存器返回 0）。
-// 第二轮审核 Crit-5 / 门禁 R24：maxstack 原先只取 codegen 的水位峰值，十余处 "f + k" 直写
-// （管道、f-string 转换、类基、解包、with/async for/match 等）不抬水位——帧顶低于实际使用的
-// 寄存器，写越帧 / unwind 漏清。现由字节码反推上界，finish_proto 与 .plc 反序列化共用，
-// 新增 codegen 路径无需再手工维护水位。编码约定以 vm.cpp 各 VM_CASE 为准
 int pyl_inst_reg_hi(Instruction inst) {
   int a = i_a(inst), b = i_b(inst), c = i_c(inst);
   auto mx = [](int x, int y) { return x > y ? x : y; };
@@ -32,18 +26,18 @@ int pyl_inst_reg_hi(Instruction inst) {
     case OP_GETGLOBAL: case OP_SETGLOBAL: case OP_GETUPVAL: case OP_SETUPVAL:
     case OP_CLOSURE: case OP_RETURN: case OP_CLOSE: case OP_JMPF: case OP_JMPT:
     case OP_RERAISE: case OP_YIELD: case OP_RESUMEVAL: case OP_NEWSET:
-    case OP_ADDI: case OP_SUBI: case OP_MULI:  // 批次5C-C2：iAsBx 立即数——仅 A 是寄存器
+    case OP_ADDI: case OP_SUBI: case OP_MULI:
     case OP_IADDI: case OP_ISUBI: case OP_IMULI:
       return a + 1;
-    case OP_FORPREP:  // 批次5C-C3：数值模式 A..A+2 三状态槽（通用模式仅 A）——足迹 a+3
+    case OP_FORPREP:
       return a + 3;
-    case OP_FORLOOP:  // 批次5C-C3：读状态块 A..A+2、写循环变量 B
+    case OP_FORLOOP:
       return mx(a + 2, b) + 1;
     case OP_MOVE: case OP_GETFIELD: case OP_SETFIELD: case OP_TRYGETFIELD:
     case OP_NEG: case OP_BNOT: case OP_NOT: case OP_LEN: case OP_ISNONE:
     case OP_GETITER: case OP_FORITER: case OP_SETDEF: case OP_SETKWDEF:
     case OP_LIST_APPEND: case OP_SET_INSERT:
-    case OP_TOSTR: case OP_TOREPR:  // 批次5C-C5：iABC 双操作数（A=dst B=src）
+    case OP_TOSTR: case OP_TOREPR:
       return mx(a, b) + 1;
     case OP_SELF:
       return mx(a + 1, b) + 1;
@@ -54,12 +48,12 @@ int pyl_inst_reg_hi(Instruction inst) {
     case OP_NEWDICT:
       return a + 2 * b + 1;
     case OP_CALL: case OP_TAILCALL:
-      return mx(a + (b > 0 ? b : 1), c);  // 函数 A + 实参 A+1..A+B-1；C≠0 时 kw 在 R[C-1]
+      return mx(a + (b > 0 ? b : 1), c);
     case OP_CALL_LIST:
       return mx(mx(a, b) + 1, c);
     case OP_CONCAT:
       return mx(a, mx(b, c)) + 1;  // 源区间 [B, C]
-    default:  // GETTABLE / SETTABLE / TRYGETTABLE / 算术 / 比较 / IN / DICT_INSERT / ISID
+    default:
       return mx(mx(a, b), c) + 1;
   }
 }
@@ -81,9 +75,9 @@ struct LoopCtx {
 };
 struct FinallyCtx {
   Node* body = nullptr;   // finally 块（内联副本）
-  int with_local = -1;    // with：管理器所在寄存器（exit 调用；2026-11-25 起是水位临时寄存器，不进 locals）
-  bool with_async = false;  // async with：exit 调用 __aexit__ + await（v0.12）
-  int loop_depth = 0;     // 压栈时的循环嵌套深度（fs->loops.size()）：break/continue 只内联本循环内的层
+  int with_local = -1;
+  bool with_async = false;
+  int loop_depth = 0;     // 压栈时的循环嵌套深度（fs->loops.size）：break/continue 只内联本循环内的层
 };
 
 // 寄存器水位：v 当前值，peak 历史高点（maxstack 依据——语句间复位不丢失高点）
@@ -94,10 +88,6 @@ struct RegWater {
   int operator++(int) { int r = v++; if (v > peak) peak = v; return r; }
 };
 
-// codegen 递归深度护栏（2026-11-25，审核报告"高危 17"）：左倾的表达式树（长加法链、长 or/and 链）
-// 与 elif 链在解析端是循环，AST 却按树深递归（exp / stmt / scan_yield）——实测 5000 层还能过、
-// 10000 层打爆 2MB 栈。解析器的 MAX_NEST 管不到这种形态。上限 2000：留足余量（工作线程的栈
-// 可能比主线程小），也远高于正常源码会出现的深度
 constexpr int GEN_MAX_DEPTH = 2000;
 struct GenGuard {
   int& d;
@@ -124,9 +114,9 @@ struct FnState {
   std::set<Str*> bound;
   std::set<Str*> global_decl, nonlocal_decl;
   bool is_class_body = false;
-  bool ann_thunk = false;      // 本函数是注解 thunk（typing 轮阶段 5）：允许直接捕获类体父作用域的局部名
-  bool tp_wrapper = false;     // 本函数是带类型参数的 def / class 的匿名包装（阶段 6）：其中的 def / class 照常编译
-  int compr_depth = 0;         // 批次5C-C4：当前打开的内联推导式层数（≥2 时更深者回落闭包旧路径）
+  bool ann_thunk = false;
+  bool tp_wrapper = false;
+  int compr_depth = 0;
   Str* name = nullptr;
   RegWater nregs;
   uint32_t cur_line = 1;
@@ -135,14 +125,11 @@ struct FnState {
   uint32_t flags = 0;
   std::vector<LoopCtx> loops;
   std::vector<FinallyCtx> finallies;
-  // 常量池去重索引（批次5B-B6）：池 ≥64 项才建（O(nk²) 只在 typing.pyl 这类大池函数上发生；
-  // 小函数保持零分配线性）。键 = Value 位型（u64 唯一：int48 标签位与合法 double 的 NaN
-  // 规范化互斥、指针按地址）——与线性扫的 k[i]==v 位比较严格等价
+  // 常量池去重索引：池 ≥64 项才建（O(nk²) 只在 typing.pyl 这类大池函数上发生；小函数保持零分配线性）。
   std::unordered_map<uint64_t, uint32_t> kmap;
   bool kmap_on = false;
-  int try_depth = 0;  // v0.12 TCO
-  Str* annot = nullptr;  // v0.12：def 节点注解串透传（finish_proto 落 Proto）：活跃 try（含 except-only）深度——尾调用识别的排除项
-                       //（tailcall 切 proto 后 pc 不在旧 tryb 区间，except 捕获语义会漂移）
+  int try_depth = 0;
+  Str* annot = nullptr;
   std::vector<int> exc_regs;      // 当前异常值寄存器栈（bare raise 用）
   CGError* err = nullptr;
   Str* doc = nullptr;         // 函数文档串（Node.doc → Proto.doc）
@@ -159,9 +146,6 @@ struct FnState {
     return (uint32_t)code.size() - 1;
   }
   uint32_t here() const { return (uint32_t)code.size(); }
-  // 回填 sBx 编码的跳转（2026-11-25，审核报告"高危 22"）。sBx 是 17 位有符号（-65535..65536），
-  // mk_iAsBx 直接 & 0x1FFFF——超范围静默回绕，条件跳转跳进指令流中间（6.8 万条指令的 if 体
-  // 访问冲突崩溃）。越界记语法错误，编译收尾统一带出；占位指令原样留着（这份产物不会运行）
   void set_sbx(uint32_t at, Op op, int a, int32_t sbx) {
     if (sbx < -65535 || sbx > 65536) {
       if (err && err->msg.empty()) *err = {cur_line, "jump offset out of range (function too large)"};
@@ -174,7 +158,7 @@ struct FnState {
     return nregs++;
   }
   int kconst(Value v) {
-    if (kmap_on) {  // 批次5B-B6：大池哈希去重（等价性见字段注）
+    if (kmap_on) {
       auto it = kmap.find((uint64_t)v);
       if (it != kmap.end()) return (int)it->second;
     } else {
@@ -193,11 +177,7 @@ struct FnState {
     return (int)k.size() - 1;
   }
   int kstr(Str* s) { return kconst(v_ptrv(s)); }
-  // 属性指令名字常量：kstr8 已退役（2026-11-28 H-8）——8 位 C 字段 + >255 编译错的形态在
-  // 常量超 255 的函数里误报 SyntaxError（带注解/泛型函数及 with/yield from/match 等语法糖
-  // 全中招）；一律走 kname_op 自动前置 OP_EXTEND。常量池回绕混淆的背景见"致命 19"备注
-  // 属性指令（GETFIELD/SETFIELD/SELF/TRYGETFIELD）名字常量下标：>255 时前置 OP_EXTEND 携带高位
-  //（EXTEND 链 ext = ext<<8 | C 累积、最高位组先发），低 8 位进属性指令的 C 字段。返回属性指令下标。
+  // 属性指令名字常量：kstr8 已退役
   uint32_t kname_op(Op op, int a, int b, Str* s) {
     int kx = kstr(s);
     int low = kx & 0xFF, high = kx >> 8;
@@ -226,7 +206,7 @@ struct Codegen {
   int compr_counter = 0;
   int exp_depth = 0;   // exp / scan_yield 的递归深度（GenGuard）
   int stmt_depth = 0;  // stmt 的递归深度（与表达式分开计：elif 链的层数不该被条件表达式的几层挤占）
-  int bound_depth = 0; // collect_bound 递归深度（Crit-6：防止深嵌套 AST 打爆栈）
+  int bound_depth = 0; // collect_bound 递归深度
 
   Codegen(VM& v, NodeArena& ar, const char* name) : vm(v), arena(ar), chunkname(name) {}
 
@@ -270,12 +250,12 @@ struct Codegen {
         collect_bound(n->a, bound, gdecl, nldecl, order);
         collect_bound(n->b, bound, gdecl, nldecl, order);
         return;
-      case NK_Walrus:  // v0.7：海象在当前函数绑定目标名（推导式内泄漏为 PyLua quirk）
+      case NK_Walrus:
         bind_name(n->a);
         collect_bound(n->b, bound, gdecl, nldecl, order);
         return;
       case NK_If: {
-        // elif 链迭代展开（Crit-6）：避免长 elif 链递归爆 C 栈
+        // elif 链迭代展开：避免长 elif 链递归爆 C 栈
         for (Node* cur = n; cur; ) {
           if (cur->kind == NK_If) {
             collect_bound(cur->a, bound, gdecl, nldecl, order);
@@ -355,11 +335,7 @@ struct Codegen {
         }
         return;
       default: {
-        // 表达式节点：下钻找海象目标（2026-11-25，审核报告"高危 23"）。原先这里直接 return，
-        // 表达式里的 (n := …) 不进绑定集 → store_name 落到 SETGLOBAL，函数局部变量泄漏成全局
-        //（if (n := len(xs)) > 0: 之后的 n 是全局，应为局部）。不进入嵌套作用域：lambda /
-        // def / 类体 / 参数默认值 / 推导式（推导式内泄漏是既有 quirk，不变）。
-        // 左孩子（n->a）用循环走：长加法链 / 属性链 / 一元链都是左倾树，按树深递归会打爆 C 栈
+        // 表达式节点：下钻找海象目标。
         for (Node* e = n; e; ) {
           Node* next = e->a;
           switch (e->kind) {
@@ -403,7 +379,7 @@ struct Codegen {
           order.push_back(p->str);
         }
         return;
-      case NK_PatMap: {  // v0.7：kids = NK_Pair{a=键常量, b=值模式}；b = **rest 目标
+      case NK_PatMap: {
         for (Node* k : p->kids) collect_pat_captures(k->b, bound, order);
         if (p->b && !(p->b->str->len == 1 && p->b->str->data[0] == '_') && !bound.count(p->b->str)) {
           bound.insert(p->b->str);
@@ -420,16 +396,13 @@ struct Codegen {
   }
 
   // ============ upvalue 捕获 ============
-  // fs = 捕获者。instack=1 仅出现在直接捕获父帧局部时（idx=父帧寄存器号）；
-  // 间接捕获为透传 {instack=0, idx=父 proto upval 槽位（含 env 偏移 +1）}。
+  // fs = 捕获者。
   int capture_upval(FnState* fs, Str* name) {
     for (uint32_t i = 0; i < fs->upvals.size(); i++)
       if (fs->upvals[i].name == name) return (int)i;
     FnState* p = fs->prev;
     if (!p) return -1;
-    // 类体父作用域的局部名默认不直接捕获（类体硬作用域边界：类体里的 lambda / 方法体看不到类体名——
-    // CPython 同，`f = lambda: T` 调用时 NameError）。例外=注解 thunk：CPython 的类体 __annotate__ 能看到
-    // 类体名字（`T = str; z: T` 得 str）
+    // 类体父作用域的局部名默认不直接捕获（类体硬作用域边界：类体里的 lambda / 方法体看不到类体名——CPython 同，`f = lambda: T` 调用时 NameError）。例外=注解 thunk：CPython 的类体 __annotate__ 能看到类体名字（`T = str; z: T` 得 str）
     if (!p->is_class_body || fs->ann_thunk) {
       LocalVar* lv = p->find_local(name);
       if (lv) {
@@ -468,7 +441,7 @@ struct Codegen {
     switch (e->kind) {
       case NK_Num: {
         int dst = fs->reg();
-        if (e->op == 2) {  // v0.5 大整数字面量（str=数字串，ival=进制）→ 常量
+        if (e->op == 2) {
           BigInt* b = bi_from_base(vm, (int)e->ival, e->str->data, e->str->len);
           fs->emit(mk_iABx(OP_LOADK, dst, fs->kconst(bi_canonical(vm, b))));
           return dst;
@@ -486,11 +459,8 @@ struct Codegen {
         fs->emit(mk_iABx(OP_LOADK, dst, fs->kstr(e->str)));
         return dst;
       }
-      case NK_Bytes: {  // b'..' 常量（v0.10；转义已在词法层解码为字节序列）
+      case NK_Bytes: {
         int dst = fs->reg();
-        // 2026-11-22 poison×294 族修复：编译期 Bytes 在 finish_proto 前仅存 FnState.k
-        //（C++ 向量，GC 不可见）——固定数组挂根（零分配路径，见 VM.compile_roots 注；
-        // 首版 dict 去重方案实测反而放大触发率，弃）
         Value bv = v_ptrv(pyl_new_bytes(vm, e->str->data, e->str->len));
         if (vm.compile_roots_n < 256) vm.compile_roots[vm.compile_roots_n++] = bv;
         fs->emit(mk_iABx(OP_LOADK, dst, fs->kconst(bv)));
@@ -582,11 +552,11 @@ struct Codegen {
           fs->nregs = callee + 1;
           return callee;
         }
-        {  // 批次5C-C0：纯字面量子集先试折（护栏见 fold_const 头注）
+        {
           Value fv;
           if (fold_const(e, &fv)) return emit_const_value(fs, fv);
         }
-        {  // 批次5C-C2：右操作数为 int 字面量 → 立即数算术（免 LOADI+寄存器）
+        {
           if ((e->op == P_PLUS || e->op == P_MINUS || e->op == P_STAR) &&
               e->b && e->b->kind == NK_Num && e->b->op == 0 &&
               e->b->ival >= -65535 && e->b->ival <= 65535) {
@@ -609,7 +579,7 @@ struct Codegen {
         return a;
       }
       case NK_UnaryOp: {
-        {  // 批次5C-C0
+        {
           Value fv;
           if (fold_const(e, &fv)) return emit_const_value(fs, fv);
         }
@@ -639,7 +609,7 @@ struct Codegen {
         return r;
       }
       case NK_Compare: {
-        {  // 批次5C-C0：单比较纯字面量
+        {
           Value fv;
           if (fold_const(e, &fv)) return emit_const_value(fs, fv);
         }
@@ -708,7 +678,7 @@ struct Codegen {
       case NK_OptCall: {  // f?.(args)：f 为 None → None 且实参不求值（仅位置实参）
         int callee = exp(fs, e->a);
         if (err.msg.size()) return 0;
-        // A4：实参直写 callee+1.. 须含基址校验绝对寄存器顶（iABC 8 位字段 + 250 帧上限）
+        // 实参直写 callee+1.. 须含基址校验绝对寄存器顶（iABC 8 位字段 + 250 帧上限）
         if (callee + 1 + (int)e->kids.size() > 250) {
           *fs->err = {e->line, "too many arguments"}; return 0;
         }
@@ -775,7 +745,7 @@ struct Codegen {
         if (e->kids.size() > 127) { *fs->err = {e->line, "dict literal too long"}; return 0; }
         fs->emit(mk_iABC(OP_NEWDICT, dst, 0, 0));
         for (Node* pr : e->kids) {
-          if (pr->star) {  // {**m}：__merge(dst, m)（2026-11-22；m 须为 dict）
+          if (pr->star) {
             int f = fs->reg();
             fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__merge"))));
             fs->emit(mk_iABC(OP_MOVE, f + 1, dst, 0));
@@ -800,7 +770,7 @@ struct Codegen {
         bool has_star = false;
         for (Node* el : e->kids)
           if (el->unpack) { has_star = true; break; }
-        if (has_star) {  // {*x, ...}：经 list 增量装填后 set() 转换（2026-11-22）
+        if (has_star) {
           if (e->kids.size() > 250) { *fs->err = {e->line, "set literal too long"}; return 0; }
           int save = fs->nregs;
           fs->emit(mk_iABC(OP_NEWLIST, dst, 0, 0));
@@ -861,15 +831,14 @@ struct Codegen {
       }
       case NK_Yield: {
         fs->flags |= PF_GENERATOR;
-        if (e->op == 2) {  // await X（v0.8 专用脱糖——不复用 yield-from 的偏差路径）
+        if (e->op == 2) {
           int dst = fs->reg();
           int src = exp(fs, e->a);
           if (err.msg.size()) return 0;
           return gen_await_to(fs, dst, src);
         }
 
-        if (e->op == 1) {  // yield from X：与 await 同一委托序列（gen_yf_seq；
-          // v0.12 偏差详解 #3 重写——send 透传/return 捕获/throw 转投三语义就位）
+        if (e->op == 1) {  // yield from X：与 await 同一委托序列
           int dst = fs->reg();
           int src = exp(fs, e->a);
           if (err.msg.size()) return 0;
@@ -890,7 +859,7 @@ struct Codegen {
         return gen_compr(fs, e);
       case NK_FStr:
         return gen_fstr(fs, e);
-      case NK_Walrus: {  // (x := v)：值为表达式结果；副作用绑定 x（v0.7）
+      case NK_Walrus: {
         int v = exp(fs, e->b);
         if (err.msg.size()) return 0;
         store_name(fs, e->a, v);
@@ -909,24 +878,14 @@ struct Codegen {
     if (fs->nregs <= want) fs->nregs = want + 1;
   }
 
-  // ---- 常量折叠（2026-11-28 批次5C-C0；CPython flowgraph.c fold_const_binop 同型）----
-  // 纯字面量子集求值：两侧均折得值 → pyl_arith/pyl_cmp 一次算出入常量池。白名单外的
-  // 组合一律不折（照发运行时指令——错误语义/求值序/可重入面全保持）：
-  //   · 会抛的形态不折：除/模零（int 与 double 0）、~i64 域外、负数索引比较序细节、NaN
-  //   · 会挂死/巨分配的不折：整幂 |底|>2^32 或 exp∉[0,64] 或位宽积>128；移位 ∉[0,63]；
-  //     MUL 结果粗检 >2^62；str/bytes 重复 n>4096 或结果 >1MB
-  //   · 仅认 int/double/str/bytes/bool/None 字面量与其 NEG/BNOT/单比较——名字/f-string/
-  //     元组/实例不可折（可绑定或可重入）
-  //   · Bytes 结果挂 compile_roots（余量 <200 才折，防 256 上限击穿——NK_Bytes 同型）
+  // ---- 常量折叠 ----
+  // 纯字面量子集求值：两侧均折得值 → pyl_arith/pyl_cmp 一次算出入常量池。
   bool fold_const(const Node* n, Value* out, int depth = 0) {
-    // 深度护栏（🔴左深字面量链 a+a+... 2 万项会先于 GenGuard 保护的 exp() 在本递归打爆
-    // C 栈——套件 347 add 段实锤静默崩）：64 层外的子树不折（正常表达式常量远浅于此）
+    // 深度护栏：64 层外的子树不折（正常表达式常量远浅于此）
     if (depth > 64) return false;
     switch (n->kind) {
       case NK_Num:
         // op==2 是大整数字面量（str=数字串 ival=进制，非 double！）——不折（走原常量路径）。
-        // op==0 int：canonical 化——ival 越 int48 域必须 pyl_int 装箱 Int64，v_int48 直接
-        // 截断（2^62 折成 0 → b'x' * 2**62 得空串，套件 362 实锤）
         if (n->op == 2) return false;
         if (n->op != 0) { *out = v_dblv(n->dval); return true; }
         *out = i_fits48(n->ival) ? v_int48(n->ival) : pyl_int(vm, n->ival);
@@ -976,8 +935,6 @@ struct Codegen {
         bool aby = v_is_ptr(a) && v_ptr(a)->tt == T_BYTES;
         bool bby = v_is_ptr(b) && v_ptr(b)->tt == T_BYTES;
         // 数值域（int/double 两两混合）：除族零守卫（int 0 与 double 0.0 都抛）。
-        // 位运算族（<< >> & | ^）Python 语义要求两侧 int——float 形态是运行时 TypeError，
-        // 且 pyl_arith 的 float 位运算路径会失控分配（1.5<<1.0 编译期 OOM 实锤）：不折
         if ((op == OP_SHL || op == OP_SHR || op == OP_BAND || op == OP_BOR || op == OP_BXOR) &&
             !(ai && bi))
           return false;
@@ -1105,12 +1062,8 @@ struct Codegen {
     }
   }
 
-  // ---- 比较跳转融合（批次5C-C1；Lua LTI skip-next 同型）----
-  // 仅语句级 if/while 的"比较直接喂 JMPF"形态：发 FCMP{dir} A=left B=right（C=慢路径
-  // dst 临时）+ 紧随原 JMPF 的占位一条（FCMP 成立 pc+=2 跳过它）。返回 JMPF 占位下标
-  // ——补丁语义与原 JMPF 完全一致（set_sbx 回填 continue/exit 目标）。
-  // 条件形态判定：NK_Compare 单比较、操作符 ∈ 六向、两侧是可寄存器化的表达式。
-  // negate（not in / is not）不融合；链式比较不融合。
+  // ---- 比较跳转融合 ----
+  // 仅语句级 if/while 的"比较直接喂 JMPF"形态
   bool try_fused_cmp_jmp(FnState* fs, Node* cond, uint32_t* jf_out, int* cond_reg) {
     if (!cond || cond->kind != NK_Compare || cond->ops.size() != 1) return false;
     int op = cond->ops[0];
@@ -1131,8 +1084,7 @@ struct Codegen {
     int tmp = fs->reg();  // 慢路径 dst 临时（快路径不写）
     *cond_reg = tmp;
     fs->emit(mk_iABC(fo, left, right, tmp));
-    // 占位：与 JMPF 同宽（iAsBx）——补丁逻辑复用 set_sbx(jf, OP_JMPF, tmp, ...)
-    // 占位指令本身永远被 FCMP 的 pc+=2 跳过（成立）或 pc+=1 执行（不成立——真跳出口）
+    // 占位：与 JMPF 同宽（iAsBx）
     *jf_out = fs->emit(mk_iAsBx(OP_JMPF, tmp, 0));
     return true;
   }
@@ -1158,7 +1110,7 @@ struct Codegen {
   }
 
   int emit_seq(FnState* fs, Node* e, int dst, bool is_tuple) {
-    // A4：元素直写 dst+1.. 含基址校验（原只查元素数，dst>0 时可越 250 帧上限）
+    // 元素直写 dst+1.. 含基址校验（原只查元素数，dst>0 时可越 250 帧上限）
     if (dst + 1 + (int)e->kids.size() > 250) { *fs->err = {e->line, "literal too long"}; return 0; }
     bool has_star = false;
     for (Node* k : e->kids)
@@ -1175,8 +1127,7 @@ struct Codegen {
       fs->nregs = save > dst + 1 ? save : dst + 1;
       return dst;
     }
-    // 星号解包形态（2026-11-22）：NEWLIST(0) 增量装填（普通元素 LIST_APPEND，
-    // *expr 走 __extend 内建）；tuple/set 结果经内建转换（零新 Op）
+    // 星号解包形态：NEWLIST(0) 增量装填（普通元素 LIST_APPEND，*expr 走 __extend 内建）
     int save = fs->nregs;
     fs->emit(mk_iABC(OP_NEWLIST, dst, 0, 0));
     for (Node* k : e->kids) {
@@ -1251,11 +1202,7 @@ struct Codegen {
     return f;
   }
 
-  // 慢路径实参装载（gen_call / 管道 / ?. 调用三处共用；2026-11-25 抽出）：位置实参（含 * 展开）
-  // 追加进 lreg 的 List，关键字实参与 ** 展开进 kreg 的 Dict。返回 CALL_LIST 的 C 操作数
-  //（0 = 无关键字实参）。关键字实参按值节点上的 kwarg 标记识别（2026-11-25，审核报告"高危 20"）：
-  // 原先按"关键字固定在 kids 尾部 names.size() 个"对齐——h(a=1, **d)、h(a=1, *xs) 里排在
-  // ** / * 之前的 a=1 被当成位置实参
+  // 慢路径实参装载：位置实参（含 * 展开）追加进 lreg 的 List，关键字实参与 ** 展开进 kreg 的 Dict。
   int gen_args_slow(FnState* fs, Node* args, int lreg) {
     int kreg = 0;
     bool kw_made = false;
@@ -1282,7 +1229,7 @@ struct Codegen {
         int r = exp(fs, a);
         if (err.msg.size()) return 0;
         int f = fs->reg();
-        fs->nregs = f + 3;  // 同上
+        fs->nregs = f + 3;
         fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__merge"))));
         fs->emit(mk_iABC(OP_MOVE, f + 1, kreg, 0));
         fs->emit(mk_iABC(OP_MOVE, f + 2, r, 0));
@@ -1307,13 +1254,7 @@ struct Codegen {
         int r = exp(fs, a);
         if (err.msg.size()) return 0;
         fs->emit(mk_iABC(OP_LIST_APPEND, lreg, r, 0));
-        // A4：值已入列表即消费——仅高水位时回落复用临时槽（解锁 250+ 实参；常规
-        // 调用保持原水位不动——存量 codegen 对参数区上方的活跃寄存器有隐式依赖，
-        // 无条件下沉在 threads+stress 下致值损坏，见审核轮复盘）。
-        // P1（2026-11-28 全量审查）：回落下限不得低于 kreg+1——kwargs 先行时 kreg 就在
-        // lreg+1，深表达式推高水位后回落到 lreg+1，下一个位置实参的临时槽直写 kreg 覆写
-        // kwargs 字典槽（CALL_LIST 读到垃圾：实测 200 局部 + f(**d, 深表达式, 普通参) 报
-        // "TypeError: **kwargs argument must be a dict"=错代码）
+        // 值已入列表即消费——仅高水位时回落复用临时槽（解锁 250+ 实参；常规调用保持原水位不动——存量 codegen 对参数区上方的活跃寄存器有隐式依赖，无条件下沉在 threads+stress 下致值损坏，见审核轮复盘）。P1：回落下限不得低于 kreg+1——kwargs 先行时 kreg 就在lreg+1，深表达式推高水位后回落到 lreg+1，下一个位置实参的临时槽直写 kreg 覆写kwargs 字典槽
         if (fs->nregs > 200) {
           int floor = kw_made ? kreg + 1 : lreg + 1;
           fs->nregs = fs->nregs > floor ? floor : fs->nregs;
@@ -1349,9 +1290,6 @@ struct Codegen {
         fs->set_sbx(jcall, OP_JMPF, isn, (int32_t)(fs->here() - jcall - 1));
         fs->kname_op(OP_GETFIELD, callee, obj, oa->str);
       }
-      // 关键字 / * / ** 实参（2026-11-25，审核报告"高危 20"）：原先一律按位置直写——
-      // c?.m(q=1) 的 q=1 成了位置实参，c?.n(*[1, 2]) 把列表整个传了进去。接收者非 None 时
-      // 走与普通调用相同的慢路径装载；None 时照旧整体 None、实参不求值
       bool complex_args = !e->names.empty();
       for (Node* a : e->kids)
         if (a->unpack || a->dstar) complex_args = true;
@@ -1381,10 +1319,6 @@ struct Codegen {
       if (a->dstar) has_dstar = true;
     }
     bool has_kw = !e->names.empty() || has_dstar;
-    // 批次2（2026-11-28）：obj.m(args) 方法调用超指令——SELF 取方法+保 self 同帧（A=B=obj：
-    // 方法落 obj、self 落 obj+1、实参自 obj+2），CALL k=1。免 Bound 分配与解包 memmove；
-    // 绑定形态 CALL IC 直落形状 1/2。条件：纯属性访问 callee（?. 链走上方 OptAttr 分支）、
-    // 纯位置实参、寄存器界内（self 多占一格）
     if (e->a->kind == NK_Attribute && !has_kw && !has_star) {
       Node* at = e->a;
       int obj = exp(fs, at->a);
@@ -1429,8 +1363,6 @@ struct Codegen {
 
   // ============ f-string ============
   Node* parse_subexpr(const std::string& src, uint32_t line) {
-    // 去首尾空白（2026-11-25，审核报告"高危 24"）：f"{ 1 }" / f"{ {1: 2} }" 的表达式原文带
-    // 前导空白，交给新 Lexer 就成了 INDENT——报 invalid f-string expression: unexpected token
     size_t b = src.find_first_not_of(" \t\r\n");
     std::string body = b == std::string::npos ? std::string() : src.substr(b);
     while (!body.empty() && (body.back() == ' ' || body.back() == '\t' || body.back() == '\r' || body.back() == '\n'))
@@ -1441,10 +1373,7 @@ struct Codegen {
       err = {line, "invalid f-string expression: " + lex.err.msg};
       return nullptr;
     }
-    // A7 复盘：曾改为 Codegen 成员（每编译单元析构）以修无界增长——但存量 codegen
-    // 存在对节点生命的隐式超窗依赖（静态 arena 的旧节点垫底掩盖之；tests/
-    // await_regs_bug_repro.pyl 同族），析构后地址复用即值损坏（threads+stress 必现）。
-    // 正确性优先：保留 static 形态，增长问题记档已知问题待根治
+    // 复盘：曾改为 Codegen 成员（每编译单元析构）以修无界增长
     static thread_local NodeArena sub_arena;
     Parser ps(vm, std::move(toks), sub_arena, chunkname);
     Node* n = ps.parse_expr();
@@ -1473,7 +1402,7 @@ struct Codegen {
         fs->nregs = start + cnt + 1;  // 占位后推进水位，防表达式求值覆盖
         cnt++;
       }
-      if (part.eq.size()) {  // v0.7 自文档：{expr=} → 'expr=' 原文回显 + 值
+      if (part.eq.size()) {
         fs->emit(mk_iABx(OP_LOADK, start + cnt,
                          fs->kstr(pyl_str_new(vm, part.eq.data(), (uint32_t)part.eq.size(), false))));
         fs->nregs = start + cnt + 1;
@@ -1486,13 +1415,12 @@ struct Codegen {
         if (err.msg.size()) return 0;
         if (part.conv == 'r') {
           int f = fs->reg();
-          fs->emit(mk_iABC(OP_TOREPR, f, v, 0));  // 批次5C-C5：超指令免 GETGLOBAL+CALL
+          fs->emit(mk_iABC(OP_TOREPR, f, v, 0));
           v = f;
           fs->nregs = f + 1;
         } else if (part.conv == 's' || part.conv == 'a' ||
                    (part.conv == 0 && part.spec.empty())) {
-          // 无转换且无规格 → str()；'!a'（ascii）v1 等同 str；有规格时直接 format(v, spec)（v 保持原类型）
-          // v0.7 自文档默认 repr（CPython 语义：f'{y=}' → "y='hi'"；有 spec 时仍 format）
+          // 无转换且无规格 → str
           if (part.conv == 0 && part.eq.size()) {
             int f = fs->reg();
             fs->emit(mk_iABC(OP_TOREPR, f, v, 0));  // {y=} 自文档：repr
@@ -1500,7 +1428,7 @@ struct Codegen {
             fs->nregs = f + 1;
           } else {
             int f = fs->reg();
-            fs->emit(mk_iABC(OP_TOSTR, f, v, 0));  // str()
+            fs->emit(mk_iABC(OP_TOSTR, f, v, 0));  // str
             v = f;
             fs->nregs = f + 1;
           }
@@ -1517,7 +1445,7 @@ struct Codegen {
         fs->emit(mk_iABC(OP_MOVE, start + cnt, v, 0));
         cnt++;
       }
-      if (start + cnt > 250) { *fs->err = {e->line, "f-string too long"}; return 0; }  // A4：含基址
+      if (start + cnt > 250) { *fs->err = {e->line, "f-string too long"}; return 0; }  // 含基址
     }
     if (cnt == 0) {
       fs->emit(mk_iABx(OP_LOADK, dst, fs->kstr(fs->intern_c(""))));
@@ -1542,9 +1470,7 @@ struct Codegen {
     for (Node* k : n->kids) scan_yield(k, found);
   }
 
-  // 限定名前缀（CPython __qualname__ 同型）：fs 的子项名字前面要接的串。模块层无前缀；函数的
-  // 子项 "f.<locals>."；类体的子项 "C."。自 FnState 链现算（finish_proto 自底向上调用，
-  // 父 Proto 尚未建成）；thunk（"<dflt>"）等无名件不贡献层级
+  // 限定名前缀（CPython __qualname__ 同型）：fs 的子项名字前面要接的串。
   static std::string fn_qual_prefix(const FnState* fs) {
     if (!fs || !fs->prev) return std::string();  // 模块层
     std::string own = fn_qual_prefix(fs->prev);
@@ -1555,14 +1481,10 @@ struct Codegen {
 
   Proto* finish_proto(FnState* fs, const char* name_c, int npos, Node* vararg, Node* kwarg,
                       std::vector<Str*>& param_names, std::vector<Str*>& kwonly_names, int nposonly = 0) {
-    // nposonly：param_names 里开头几个是仅位置的（`/` 之前；PEP 570）——关键字实参不按名匹配它们
-    // 限定名串在 gc_alloc 之前驻留：半建 Proto 不持未挂根的临时值（模块 Proto 与无名件无限定名）
+    // nposonly：param_names 里开头几个是仅位置的（`/` 之前；PEP 570）
     Str* qual = nullptr;
     if (fs->name && fs->prev) qual = pyl_str_c(fs->vm, (fn_qual_prefix(fs->prev) + fs->name->data).c_str());
-    // 窄字段上界（2026-11-25，审核报告"高危 22"）：原先直接强转截断——子函数 / try 块超过 65535 个
-    // 只标记前 65535 个（多出来的不被 GC 标记，OP_CLOSURE 仍会访问 ⇒ UAF）；参数名表 / 仅关键字
-    // 参数数 / 位置参数数是 8 位，超过 255 同样回绕。检查必须在 gc_alloc 之前：gc_alloc 不清零，
-    // 半建 Proto 留在堆上会被 GC 遍历
+    // 窄字段上界：原先直接强转截断——子函数 / try 块超过 65535 个只标记前 65535 个（多出来的不被 GC 标记，OP_CLOSURE 仍会访问 ⇒ UAF）
     if (fs->protos.size() > 0xFFFF || fs->tryb.size() > 0xFFFF ||
         param_names.size() > 255 || kwonly_names.size() > 255 || npos < 0 || npos > 255) {
       *fs->err = {fs->cur_line, "too many nested functions, try blocks or parameters in one function"};
@@ -1576,20 +1498,18 @@ struct Codegen {
     p->doc = fs->doc;
     p->qualname = qual;
     p->first_line = fs->first_line;
-    p->annot = fs->annot;  // v0.12：注解源码串（GC trav 挂根）
-    // 各数组一律"指针到手才写计数"（2026-11-26，审核报告致命 18）：原先先写计数再分配，
-    // 失败留下"计数非零、指针为空"的半建 Proto；现在失败的半建对象计数恒 0
+    p->annot = fs->annot;
     p->code = (Instruction*)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->code.size() + 1) * sizeof(Instruction));
-    if (!p->code) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }  // A10
+    if (!p->code) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }
     p->ncode = (uint32_t)fs->code.size();
     memcpy(p->code, fs->code.data(), fs->code.size() * sizeof(Instruction));
     p->lines = (uint32_t*)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->lines.size() + 1) * sizeof(uint32_t));
-    if (!p->lines) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }  // A10
+    if (!p->lines) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }
     memcpy(p->lines, fs->lines.data(), fs->lines.size() * sizeof(uint32_t));
     // 列号表（诊断；仅源码编译路径存在——.plc 反序列化侧恒 nullptr，运行时须判空）
     if (!fs->cols.empty()) {
       p->cols = (uint16_t*)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->cols.size() + 1) * sizeof(uint16_t));
-      if (!p->cols) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }  // 判空批（2026-11-23）：裸分配返 NULL 即空指针写
+      if (!p->cols) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }
       memcpy(p->cols, fs->cols.data(), fs->cols.size() * sizeof(uint16_t));
     }
     p->k = (Value*)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->k.size() + 1) * sizeof(Value));
@@ -1600,9 +1520,7 @@ struct Codegen {
     if (!p->protos) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }
     p->nprotos = (uint16_t)fs->protos.size();
     memcpy(p->protos, fs->protos.data(), fs->protos.size() * sizeof(Proto*));
-    if (fs->upvals.size() + 1 > 255) { *fs->err = {fs->cur_line, "too many upvalues"}; return nullptr; }  // A8：防 uint8 截断
-    // 先拿到 "<env>" 串再分配并填充 upvals，全部字段填齐后再写 p->nupvals：
-    // intern_c 触发 gc_alloc 可能 OOM longjmp，若先写 nupvals 会留半建 Proto 的垃圾 Str*（第二轮审核 Reg-3）
+    if (fs->upvals.size() + 1 > 255) { *fs->err = {fs->cur_line, "too many upvalues"}; return nullptr; }  // 防 uint8 截断
     Str* env_name = fs->intern_c("<env>");
     p->upvals = (UpvalDesc*)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->upvals.size() + 1) * sizeof(UpvalDesc));
     if (!p->upvals) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }
@@ -1637,27 +1555,20 @@ struct Codegen {
     p->has_kwargs = kwarg ? 1 : 0;
     int extra = (vararg ? 1 : 0) + (kwarg ? 1 : 0) + (int)kwonly_names.size();
     int ms = fs->nregs.peak > npos + extra ? fs->nregs.peak : npos + extra + 2;
-    // 字节码反推的寄存器上界（Crit-5 / R24）：水位峰值漏抬的 "f + k" 直写与 try 异常槽一并覆盖
+    // 字节码反推的寄存器上界：水位峰值漏抬的 "f + k" 直写与 try 异常槽一并覆盖
     int code_hi = pyl_code_reg_bound(fs->code.data(), (uint32_t)fs->code.size());
     for (const TryGen& tg : fs->tryb)
       if ((int)tg.depth + 1 > code_hi) code_hi = (int)tg.depth + 1;
     if (code_hi > ms) ms = code_hi;
     if (ms < 4) ms = 4;
-    // 帧大小上限 250（寄存器是 8 位操作数）：原先超了静默夹到 250——形参多时帧顶越过 maxstack，
-    // VM 按被夹小的 frame_top 清窗 / 扩栈，写越帧（2026-11-25，审核报告"致命 20 / 高危 22"）。
-    // 显式寄存器申请由 reg() 在 250 处报错；这里兜住"形参数撑大帧"的那一半
+    // 帧大小上限 250（寄存器是 8 位操作数）：原先超了静默夹到 250——形参多时帧顶越过 maxstack，VM 按被夹小的 frame_top 清窗 / 扩栈，写越帧。
     if (ms > 250) { *fs->err = {fs->cur_line, "too many registers (frame too large: too many parameters?)"}; return nullptr; }
     p->maxstack = (uint8_t)ms;
     p->flags = fs->flags;
     return p;
   }
 
-  // 默认值 thunk（v0.11 语义：默认值**每次调用时求值**——通常语言语义，不做
-  // CPython 定义期一次求值兼容）：默认表达式编译为闭包，形参 = **更早的位置
-  // 形参前缀**（JS/Ruby 同型：默认值可引用先绑定的形参；bind_args 以 base[0..i)
-  // 实调），外层变量经捕获读**当前**绑定。不可变默认行为不变；可变默认
-  // （b=[]）每调用得新对象（经典可变默认陷阱不复存在）。
-  // 旧 .plc 兼容：defaults 元素为裸值（非 T_FUNCTION）时直取
+  // 默认值 thunk：默认表达式编译为闭包
   int gen_dflt_thunk(FnState* fs, Node* body, const std::vector<Str*>& prefix, bool ann_thunk = false) {
     FnState child(fs->vm);
     child.prev = fs;
@@ -1679,27 +1590,20 @@ struct Codegen {
       child.locals.push_back({s, (uint8_t)child.locals.size(), false});
     for (Str* s : order) child.locals.push_back({s, (uint8_t)child.locals.size(), false});
     child.nregs = (int)child.locals.size();
-    if (child.locals.size() > 250) { *fs->err = {body->line, "too many local variables"}; return 0; }  // A8
+    if (child.locals.size() > 250) { *fs->err = {body->line, "too many local variables"}; return 0; }
     int r = exp(&child, body);
     if (err.msg.size()) return 0;
     child.emit(mk_iABC(OP_RETURN, r, 0, 0));
     std::vector<Str*> no_kwonly;
     Proto* p = finish_proto(&child, "<dflt>", (int)prefix.size(), nullptr, nullptr,
                             const_cast<std::vector<Str*>&>(prefix), no_kwonly);
-    if (!p) return 0;  // 判空批（2026-11-23）：finish_proto OOM/too-many 可返 null（err 已置）
+    if (!p) return 0;
     fs->protos.push_back(p);
     int dst = fs->reg();
     fs->emit(mk_iABx(OP_CLOSURE, dst, (int)fs->protos.size() - 1));
     return dst;
   }
 
-  // 不可变常量默认值（2026-11-28 批次5A-A9）：在 def 处求值一次入 defaults，不走 thunk。
-  // v0.11 的"默认值每次调用时求值"对不可变常量无可观察差异（每次求值结果相同），而运行时对
-  // defaults 里的裸值本就直取（旧 .plc 兼容路径）。省掉：每个 def 一个 thunk 闭包、每次缺参
-  // 调用一次完整调用（缺 4 个字面量默认参的调用比全给实参慢 4 倍，CPython 两者无差）。
-  // 认：数值/str/bytes 字面量、None/True/False、数值字面量的一元 +/-/~、全由这些组成的元组。
-  // 不认：可变字面量（[]/{}/{}/set()——每调用须得新对象）、名字（可引用更早的形参/外层变量，
-  // 须读调用期绑定）、调用、f-string、属性——一律仍走 thunk
   static bool is_const_default(const Node* n) {
     switch (n->kind) {
       case NK_Num: case NK_Str: case NK_Bytes:
@@ -1725,10 +1629,8 @@ struct Codegen {
     return gen_dflt_thunk(fs, body, prefix);
   }
 
-  // ============ 注解模型（PEP 649，typing 轮阶段 5） ============
-  // 一条注解 = (名, 源码原文, thunk)：thunk 是无参嵌套函数（同默认值 thunk——捕获定义处的作用域），
-  // 取 __annotations__ 时才调用求值。__ann_add__(ann, 名, 源码, thunk, '所属限定名') 把一条注解登记
-  // 进所属作用域的 __annotate__(format) 函数（ann 为 None 时新建），返回该函数。返回存放结果的寄存器
+  // ============ 注解模型 ============
+  // 一条注解 = (名, 源码原文, thunk)：thunk 是无参嵌套函数（同默认值 thunk——捕获定义处的作用域），取 __annotations__ 时才调用求值。
   int gen_ann_add(FnState* fs, int t, Str* name, Str* src, Node* expr, const std::string& owner) {
     int f = fs->reg();
     int r_ann = fs->reg(), r_name = fs->reg(), r_src = fs->reg();
@@ -1761,16 +1663,13 @@ struct Codegen {
       t = gen_ann_add(fs, t, fs->intern_c("return"), e->ann_src, e->ann, owner);
       if (err.msg.size()) return;
     }
-    // fn.__annotate__ = t；t.__ann_owner__ = fn（所属对象随 ForwardRef 走：解释器调 __annotate__ 时也会重写）
+    // fn.__annotate__ = t
     fs->kname_op(OP_SETFIELD, t, dst, fs->intern_c("__annotate__"));
     fs->kname_op(OP_SETFIELD, dst, t, fs->intern_c("__ann_owner__"));
     fs->nregs = base;
   }
 
-  // 注解语句（PEP 526 / 649）。模块与类体：值（若有）照常赋值，然后
-  //   __annotate__ = __ann_add__(__annotate__, '名', '源码', thunk, '所属限定名')
-  //（作用域开头已置 __annotate__ = None；首条被执行的注解语句把它换成函数）。函数体内：裸注解无
-  // 运行时效应，带值只赋值
+  // 注解语句（PEP 526 / 649）。
   void gen_ann_stmt(FnState* fs, Node* n) {
     if (n->b) {
       Node nm{};
@@ -1798,12 +1697,8 @@ struct Codegen {
     fs->nregs = base;
   }
 
-  // ============ 类型参数（PEP 695，typing 轮阶段 6） ============
-  // 类型参数作用域 = 一个匿名包装函数 w（prev = 定义处作用域）：类型参数名是 w 的局部，
-  //   T = __type_var__('T', 上界 thunk | None, 默认值 thunk | None)   # 另有 __param_spec__ / __type_var_tuple__
-  // 上界 / 默认值是 thunk，取属性时才求值（CPython 同）。带类型参数的 def / class / type 别名都在 w 里
-  // 照常编译：类型参数经上值捕获，注解 thunk、默认值 thunk 也落在 w 里。与 CPython 的内部差别：类型参数
-  // 对象在定义处就建（CPython 首次用到才建）
+  // ============ 类型参数 ============
+  // 类型参数作用域 = 一个匿名包装函数 w（prev = 定义处作用域）
   bool gen_tp_scope(FnState* fs, Node* e, FnState& w) {
     w.prev = fs;
     w.err = &err;
@@ -1837,7 +1732,7 @@ struct Codegen {
       w.emit(mk_iABx(OP_LOADK, rn, w.kstr(tp->str)));
       uint32_t nargs = 1;
       // 实参依次占 f+1、f+2…：thunk 由 gen_dflt_thunk 落在"下一个寄存器"，所以有 thunk 时不预占
-      if (!tp->star) {  // 上界：TypeVar / ParamSpec 恒占一位（没有则 None）；TypeVarTuple 没有
+      if (!tp->star) {  // 上界：TypeVar / ParamSpec 恒占一位（没有则 None）
         if (tp->a) gen_dflt_thunk(&w, tp->a, none);
         else w.emit(mk_iABC(OP_LOADNIL, w.reg(), 0, 0));
         if (err.msg.size()) return false;
@@ -1856,9 +1751,7 @@ struct Codegen {
     return true;
   }
 
-  // 在类型参数作用域 w 里：(T, …) = __type_params__(T, …)。返回存放结果的寄存器。
-  // wrap_unpack：给 class 的隐式 Generic[…] 下标用——*Ts 项经 __unpack_type_params__ 包成
-  // Unpack[Ts]（H-6；__type_params__ / f.__type_params__ 保持裸 Ts）
+  // 在类型参数作用域 w 里：(T, …) = __type_params__(T, …)。
   int gen_tp_tuple(FnState& w, Node* e, bool wrap_unpack = false) {
     int f = w.reg();
     w.emit(mk_iABx(OP_GETGLOBAL, f,
@@ -1884,13 +1777,7 @@ struct Codegen {
     return dst;
   }
 
-  // 带类型参数的 def / class（def f[T](…) / class C[T]:）：
-  //   def <包装>():
-  //       T = __type_var__(…) …
-  //       def f(…): …                 # 内层照常编译
-  //       f.__type_params__ = (T, …)
-  //       return f
-  // 返回值即函数 / 类对象（装饰器作用在它上面）
+  // 带类型参数的 def / class（def f[T](…) / class C[T]:）
   int gen_with_tparams(FnState* fs, Node* e, bool bind_name) {
     FnState w(fs->vm);
     if (!gen_tp_scope(fs, e, w)) return 0;
@@ -1902,9 +1789,6 @@ struct Codegen {
   }
 
   // 类型别名语句 type X[T, …] = 值（PEP 695）：X = __type_alias__('X', 右值 thunk, '限定名', (T, …))。
-  // 右值是 thunk——取 __value__ 时才求值；带类型参数时右值 thunk 与类型参数都在包装作用域里。
-  // 限定名按定义处作用域算（类体里 "K.Alias"、函数里 "fn.<locals>.L"）——别名对象的 repr 用它（CPython 同）
-  // 返回存放别名对象的寄存器
   int gen_type_alias(FnState* fs, Node* n) {
     std::vector<Str*> none;
     // 限定名 = 定义处作用域给其内部定义用的前缀（模块层空、类体 "K."、函数 "fn.<locals>.…"）+ 别名名
@@ -1949,8 +1833,7 @@ struct Codegen {
       else if (pa->op == 1) kwonlys.push_back(pa);
       else npos++;
     }
-    // A8：参数总量显式判界（原 250-npos 在 npos>250 时右值为负恒通过 → uint8 截断）。
-    // 248 = 250 帧上限 − vararg/kwarg/env 余量（.plc 校验同口径）
+    // 参数总量显式判界（原 250-npos 在 npos>250 时右值为负恒通过 → uint8 截断）。
     if (npos + (vararg ? 1 : 0) + (kwarg ? 1 : 0) + (int)kwonlys.size() > 248) {
       *fs->err = {e->line, "too many parameters"}; return 0;
     }
@@ -1965,7 +1848,7 @@ struct Codegen {
     child.cur_line = e->line;
     child.cur_col = e->col;
     if (e->kind == NK_Def && e->async_fn)
-      child.flags |= PF_GENERATOR;  // async def 恒协程函数（v0.8）：无 await 体也惰性产 coroutine
+      child.flags |= PF_GENERATOR;
 
     std::set<Str*> bound, gdecl, nldecl;
     std::vector<Str*> order;
@@ -2003,14 +1886,14 @@ struct Codegen {
     child.bound = bound;
     child.global_decl = gdecl;
     child.nonlocal_decl = nldecl;
-    child.annot = e->annot;  // v0.12：注解串（lambda 恒 null）
+    child.annot = e->annot;
     // global/nonlocal 声明名不得成为局部寄存器（仍为全局/外层捕获）
     for (Str* s : order) {
       if (gdecl.count(s) || nldecl.count(s)) continue;
       child.locals.push_back({s, (uint8_t)child.locals.size(), false});
     }
     child.nregs = (int)child.locals.size();
-    if (child.locals.size() > 250) { *fs->err = {e->line, "too many local variables"}; return 0; }  // A8：防 reg uint8 回绕
+    if (child.locals.size() > 250) { *fs->err = {e->line, "too many local variables"}; return 0; }  // 防 reg uint8 回绕
 
     if (e->kind == NK_Lambda) {
       int r = exp(&child, e->b);
@@ -2035,7 +1918,7 @@ struct Codegen {
       if (e->kids[i]->posonly) nposonly++;
     Proto* p = finish_proto(&child, e->kind == NK_Lambda ? "<lambda>" : (e->str ? e->str->data : "<fn>"),
                             npos, vararg, kwarg, param_names, kwonly_names, nposonly);
-    if (!p) return 0;  // 判空批（2026-11-23）：同 <dflt> 路径
+    if (!p) return 0;
     fs->protos.push_back(p);
     int pi = (int)fs->protos.size() - 1;
     int dst = fs->reg();
@@ -2055,8 +1938,6 @@ struct Codegen {
         if (pa->star || pa->dstar) break;
         if (pa->op == 1) break;
         if (pa->b) {
-          // v0.11：默认值调用期求值 thunk（前缀 = 更早的位置形参，可被引用）；不可变常量免
-          // thunk 就地求值（批次5A-A9，见 is_const_default）
           std::vector<Str*> prefix(param_names.begin(), param_names.begin() + i);
           int r = gen_dflt_value(fs, pa->b, prefix);
           if (err.msg.size()) return 0;
@@ -2067,7 +1948,6 @@ struct Codegen {
       fs->nregs = dl + 1;
     }
     if (!kwonlys.empty()) {  // 仅关键字默认值：list[0]=位掩码(位j=第j个形参有默认)，其后按序为默认值
-      // 上限检查先于移位（2026-11-25，审核报告"高危 22"）：原先先 1u << j 再查 > 31，j ≥ 32 是未定义行为
       if (kwonlys.size() > 31) { *fs->err = {e->line, "too many keyword-only parameters"}; return 0; }
       uint32_t kwmask = 0;
       for (size_t j = 0; j < kwonlys.size(); j++)
@@ -2078,9 +1958,6 @@ struct Codegen {
       if (kwmask <= 0xFFFFu) {
         fs->emit(mk_iAsBx(OP_LOADI, mr, (int32_t)kwmask));
       } else {
-        // 掩码超出 17 位 sBx（第 17 个及以后的仅关键字形参带默认值时）：原先直接截断——位 17 起
-        // 丢失，后面的形参该有默认值的被判成必填、或反之（2026-11-25，审核报告"高危 22"）。
-        // 拆成低 16 位 + 高位部分左移 16 后按位或
         int mr2 = fs->reg(), ms = fs->reg(), mt = fs->reg();
         fs->emit(mk_iAsBx(OP_LOADI, mr, (int32_t)(kwmask & 0xFFFFu)));
         fs->emit(mk_iAsBx(OP_LOADI, mr2, (int32_t)(kwmask >> 16)));
@@ -2092,7 +1969,6 @@ struct Codegen {
       fs->emit(mk_iABC(OP_LIST_APPEND, dl, mr, 0));
       for (Node* pa : kwonlys) {
         if (!pa->b) continue;
-        // v0.11：kwonly 默认值 thunk（前缀 = 全部位置形参——此时均已绑定）；不可变常量免 thunk
         int r = gen_dflt_value(fs, pa->b, param_names);
         if (err.msg.size()) return 0;
         fs->emit(mk_iABC(OP_LIST_APPEND, dl, r, 0));
@@ -2121,7 +1997,7 @@ struct Codegen {
 
   // ============ class ============
   int gen_class(FnState* fs, Node* e, bool bind_name) {
-    if (!e->tparams.empty() && !fs->tp_wrapper) return gen_with_tparams(fs, e, bind_name);  // class C[T]:
+    if (!e->tparams.empty() && !fs->tp_wrapper) return gen_with_tparams(fs, e, bind_name);  // class C[T]
     // 类体 proto
     FnState child(fs->vm);
     child.prev = fs;
@@ -2140,9 +2016,7 @@ struct Codegen {
     child.global_decl = gdecl;
     child.nonlocal_decl = nldecl;
     for (Str* s : order) {
-      // global/nonlocal 声明名不得成为局部寄存器（同 gen_def；2026-11-26，中低危清单：类体漏了
-      // 这一句——名字留一个永不写入的槽，被下面的字典构造循环塞进类字典成了哨兵键，类体内的
-      // nonlocal 赋值也落进这个槽而到不了外层）
+      // global/nonlocal 声明名不得成为局部寄存器
       if (gdecl.count(s) || nldecl.count(s)) continue;
       child.locals.push_back({s, (uint8_t)child.locals.size(), false});
     }
@@ -2168,9 +2042,8 @@ struct Codegen {
     std::vector<Str*> no_kwonly;
     Proto* body_proto = finish_proto(&child, e->str ? e->str->data : "<class>", 0, nullptr, nullptr,
                                      no_params, no_kwonly);
-    if (!body_proto) return 0;  // 判空批（2026-11-23）：NTH=1500 崩溃真身——
-    // finish_proto OOM 返 null 未判，body_proto->flags|= 空指针写（存量：旧 code/
-    // lines 判空与 too-many-upvalues 路径同样可返 null，潜伏面更大）
+    if (!body_proto) return 0;
+    // finish_proto OOM 返 null 未判
     body_proto->flags |= PF_CLASSBODY;
 
     // 父层：闭包执行 → 字典；组装 __create_class__
@@ -2179,38 +2052,33 @@ struct Codegen {
     int dst = fs->reg();
     fs->emit(mk_iABx(OP_CLOSURE, dst, bp));
     fs->emit(mk_iABC(OP_CALL, dst, 1, 0));  // 执行类体 → dict
-    // 基类表与类头关键字参数分开：普通表达式进基类元组；name=value 与 **expr 进关键字字典——
-    // CPython 里作为 kwds 传给元类调用，本 VM 经 __create_class__ 第 5 参接收、转交 __init_subclass__
+    // 基类表与类头关键字参数分开：普通表达式进基类元组
     std::vector<Node*> pos;
     size_t nkw = 0;
     for (Node* k : e->kids) {
       if (k->kwarg || k->dstar) nkw++;
       else pos.push_back(k);
     }
-    // 泛型类（PEP 695）隐式继承 typing.Generic[T…]（_GenericAlias），排在显式基类之后（CPython 同：
-    // class C[T] → __bases__=(Generic,)、__orig_bases__=(Generic[T],)）。基类表里放参数化别名——create_class
-    // 的 __mro_entries__ 钩子把它展开回 Generic、原始参数化形态落 __orig_bases__，__init_subclass__ 据此
-    // 收集 __parameters__（放裸 Generic 则无 __orig_bases__，走错分支）。别名先算进"紧接显式基类之后"的槽。
+    // 泛型类（PEP 695）隐式继承 typing.Generic[T…]（_GenericAlias）
     bool has_gb = !e->tparams.empty();
     size_t nbases = pos.size() + (has_gb ? 1 : 0);
     // bases tuple：值放 dst+2..，NEWTUPLE 结果在 dst+1
-    if (dst + 2 + (int)nbases + (nkw ? 6 : 0) > 250) { *fs->err = {e->line, "too many bases"}; return 0; }  // A4：含基址
+    if (dst + 2 + (int)nbases + (nkw ? 6 : 0) > 250) { *fs->err = {e->line, "too many bases"}; return 0; }  // 含基址
     for (size_t i = 0; i < pos.size(); i++) {
       exp_to(fs, pos[i], dst + 2 + (int)i);
       if (err.msg.size()) return 0;
       fs->nregs = dst + 3 + (int)i;
     }
-    if (has_gb) {  // 隐式基类占 dst+2+pos.size()（显式基类之后的首个槽；直接指定，不靠 reg()——
-      int gbreg = dst + 2 + (int)pos.size();               //   基类区从 dst+2 起，reg() 在 0 显式基类时只到 dst+1）
+    if (has_gb) {  // 隐式基类占 dst+2+pos.size
+      int gbreg = dst + 2 + (int)pos.size();               // 基类区从 dst+2 起，reg 在 0 显式基类时只到 dst+1
       fs->nregs = gbreg + 1;
       fs->emit(mk_iABx(OP_GETGLOBAL, gbreg, fs->kstr(fs->intern_c("__generic_base__"))));
       fs->emit(mk_iABC(OP_CALL, gbreg, 1, 0));             // gbreg = typing.Generic
-      bool any_star = false;                               // *Ts 项：Generic[Unpack[Ts]]（H-6）
+      bool any_star = false;
       for (Node* tp : e->tparams) any_star = any_star || tp->star;
       int tp = gen_tp_tuple(*fs, e, any_star);             // tp = (T, …)（寄存器在 gbreg 之上）
       fs->emit(mk_iABC(OP_GETTABLE, gbreg, gbreg, tp));    // gbreg = Generic[T…]
-      fs->nregs = gbreg + 1;  // L-2：tp 消费完回退水位——不回退则无关键字实参的泛型类
-                              // 在 ~118 个类型参数时即触发 too many registers（上限 250）
+      fs->nregs = gbreg + 1;
     }
     fs->emit(mk_iABC(OP_NEWTUPLE, dst + 1, (int)nbases, 0));
     if (fs->nregs < dst + 2) fs->nregs = dst + 2;
@@ -2241,8 +2109,7 @@ struct Codegen {
       }
       fs->nregs = kd + 1;
     }
-    // call __create_class__(name, bases, dict, qualname, kwds)——第 4 参是类的限定名（编译期按 FnState
-    // 链算出：模块层 "C"、嵌套类 "Outer.Inner"、函数内 "f.<locals>.C"；落类对象的 __qualname__ 槽位）
+    // call __create_class__(name, bases, dict, qualname, kwds)
     int f = fs->reg();
     fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__create_class__"))));
     fs->emit(mk_iABx(OP_LOADK, f + 1, fs->kstr(e->str)));
@@ -2266,10 +2133,6 @@ struct Codegen {
   }
 
   // ============ 推导式 ============
-  // 批次5C-C4：内联兜底判定——本层作用域（元素 + 各 for/if 子句 + 可达嵌套推导式）含
-  // yield/await（NK_Yield）、海象、Lambda/Def/Class 或内嵌生成器表达式 → 闭包旧路径。
-  // 🔴只要子树存在可能捕获本层循环目标并逃逸出本循环的闭包（如生成器表达式、[[lambda: x ...]]），
-  // 外层必须同步回退闭包路径，否则内联局部槽在循环结束或复用后无帧可关，开上值读到陈旧/污染槽位。
   static bool compr_node_fallback(Node* n, int depth = 0) {
     if (!n) return false;
     if (depth > 64) return true;
@@ -2324,8 +2187,7 @@ struct Codegen {
     if (compr_node_fallback(e->a)) return true;
     for (Node* cl : e->kids)
       if (compr_node_fallback(cl)) return true;
-    // 前向引用检查（[y for x in [1,2] for y in y] 等）：若后续子句使用了尚未绑定的更晚
-    // 目标名，则内联无法区分外层同名遮蔽与自身未绑定状态，回退闭包路径以保持 NameError
+    // 前向引用检查（[y for x in [1,2] for y in y] 等）
     std::set<Str*> all_targets;
     std::vector<Str*> tmp_ord;
     for (Node* cl : e->kids) {
@@ -2356,9 +2218,6 @@ struct Codegen {
     return false;
   }
 
-  // 批次5C-C4（PEP 709 型）：list/set/dict 推导式内联进父函数——免子 FnState+CLOSURE+CALL，
-  // 外层名字从上值捕获变直读父局部。先在外围作用域求值最外层可迭代对象，再分配新临时局部槽
-  // 压入 fs->locals 末尾实现词法遮蔽（不原位覆写外层同名局部变量，避免闭包与异常展开破坏）。
   int gen_compr_inline(FnState* fs, Node* e, bool is_dict) {
     int acc = fs->reg();
     if (is_dict) fs->emit(mk_iABC(OP_NEWDICT, acc, 0, 0));
@@ -2413,7 +2272,6 @@ struct Codegen {
   int gen_compr(FnState* fs, Node* e) {
     bool is_gen = e->star;
     bool is_dict = e->paren_tuple;
-    // 批次5C-C4：list/set/dict 推导式优先内联（生成器表达式保持闭包——须独立帧；深度 ≥3 回落）
     if (!is_gen && !fs->is_class_body && fs->compr_depth < 2 && !compr_scope_fallback(e))
       return gen_compr_inline(fs, e, is_dict);
     if (e->kids.empty() || e->kids[0]->kind != NK_CompFor) {
@@ -2470,7 +2328,7 @@ struct Codegen {
     std::vector<Str*> comp_params = {p0};
     std::vector<Str*> no_kwonly;
     Proto* p = finish_proto(&child, nm, 1, nullptr, nullptr, comp_params, no_kwonly);
-    if (!p) return 0;  // 判空批（2026-11-23）：同 <dflt> 路径
+    if (!p) return 0;
     fs->protos.push_back(p);
     fs->emit(mk_iABx(OP_CLOSURE, dst, (int)fs->protos.size() - 1));
     if (fs->nregs < dst + 2) fs->nregs = dst + 2;
@@ -2498,9 +2356,6 @@ struct Codegen {
         fs->flags |= PF_GENERATOR;
       } else if (e->paren_tuple) {  // dict comp
         Node* pr = e->a;
-        // 键、值求到水位临时寄存器（2026-11-25，审核报告"高危 18"）：原先直接写 acc+1 / acc+2
-        // ——那正是第 1、2 个循环变量的寄存器，键先落进去，值表达式读到的就是键
-        //（{k * 10: k for k in [1, 2]} 得 {10: 10, 20: 20}，应为 {10: 1, 20: 2}）
         int wm = fs->nregs;
         int kreg = fs->reg();
         exp_to(fs, pr->a, kreg);
@@ -2538,7 +2393,6 @@ struct Codegen {
       } else {
         src = exp(fs, cl->b);
         if (err.msg.size()) return;
-        // 批次5C-C3：源槽即状态块首槽（同 NK_For——FORPREP 原地改写，exp 恒产临时槽）
         fs->nregs = src + 3;
         val = fs->reg();
       }
@@ -2674,9 +2528,7 @@ struct Codegen {
   }
 
   // ============ finally 内联 ============
-  // 发射一层收尾（finally 体 / 管理器 exit）。body 发射期间把链截到第 idx 层之外（2026-11-25）：
-  // finally 体内再出现 return / break 时，内联链只含更外层的层——否则会把本层再内联一遍，
-  // finally 里写 return 就递归到深度 16 的护栏，报 "finally blocks nested too deeply"
+  // 发射一层收尾（finally 体 / 管理器 exit）。
   void emit_finally_layer(FnState* fs, size_t idx) {
     FinallyCtx fc = fs->finallies[idx];
     std::vector<FinallyCtx> tail(fs->finallies.begin() + idx, fs->finallies.end());
@@ -2687,8 +2539,7 @@ struct Codegen {
         if (err.msg.size()) break;
       }
     } else {
-      // mgr.__exit__(None, None, None)：GETFIELD 已绑定 self，三 None 参数；
-      // async with → __aexit__ + await（break/continue/return 内联链同样 await 化）
+      // mgr.__exit__(None, None, None)：GETFIELD 已绑定 self，三 None 参数
       int f = fs->reg();
       fs->kname_op(OP_GETFIELD, f, fc.with_local,
                    fs->intern_c(fc.with_async ? "__aexit__" : "__exit__"));
@@ -2706,10 +2557,7 @@ struct Codegen {
     std::copy(tail.begin(), tail.end(), fs->finallies.begin() + idx);
   }
 
-  // 跳转路径（return / break / continue）内联收尾链：从下标 from 到链尾，由内向外
-  //（2026-11-25 改倒序——原正序把外层 finally / exit 发在内层之前，两层 with 里 return 得
-  // "exit 1, exit 2"，CPython 是 "exit 2, exit 1"）。return 传 from=0（退出所有层）；
-  // break / continue 传 loop_finally_from()（只退本循环内的层，循环外的层留到正常路径）
+  // 跳转路径（return / break / continue）内联收尾链：从下标 from 到链尾，由内向外。
   void emit_finally_chain(FnState* fs, size_t from = 0) {
     if (from >= fs->finallies.size()) return;
     size_t n = fs->finallies.size();
@@ -2725,22 +2573,13 @@ struct Codegen {
     return i;
   }
 
-  // 正常路径/本层收尾：只发射链尾本项（v0.12 修存量双发——原全链发射把外层
-  // with 的 exit(None)/外层 finally 提前裹挟调用：内层轮末即调外层 exit，外层
-  // 自身收尾再调一次 = 双发且时序错乱（CPython 应 enter..enter,fin,exit 分层
-  // 各一次）。跳转路径（return/break/continue 经 emit_finally_chain）不受影响
+  // 正常路径/本层收尾：仅发射链尾本项（避免嵌套 with/finally 提前双发）层自身收尾再调一次 = 双发且时序错乱
   void emit_finally_last(FnState* fs) {
     if (fs->finallies.empty()) return;
     emit_finally_layer(fs, fs->finallies.size() - 1);
   }
 
-  // gen_yf_seq(fs, dst, src, iter_helper)：yield from / await 共用委托序列
-  //（v0.12 偏差详解 #3 重写形态；两入口仅归一助手名不同：__yf_iter / __await_iter）。
-  // it = 助手(src)（生成器/带 send 对象原样，普通 iterable 壳归一）；
-  // 循环 r = it.send(v) + __co_alive 三态：活 → v = (yield r)（send 透传：外层
-  // send 值经 v 转投子生成器）；死 → 表达式值 = r（return 值捕获）。
-  // TryBlock handler：外层 throw/close 注入时子生成器仍活 → it.throw(exc)
-  // 转投（嵌套委托链逐层透传）；已死 → RERAISE。dst/src 已由调用方分配就位。
+  // gen_yf_seq(fs, dst, src, iter_helper)：yield from / await 共用委托序列。
   int gen_yf_seq(FnState* fs, int dst, int src, const char* iter_helper) {
     int it = fs->reg();
     fs->emit(mk_iABx(OP_GETGLOBAL, it, fs->kstr(fs->intern_c(iter_helper))));
@@ -2765,7 +2604,7 @@ struct Codegen {
     fs->emit(mk_iABC(OP_RESUMEVAL, v, 0, 0));  // 外层 send 值 / loop send 回的结果 → 转投子侧
     fs->emit(mk_iJ(OP_JMP, (int32_t)(head - fs->here() - 1)));
     uint32_t end = fs->here();
-    // ---- 注入异常 handler ----（临时槽用 v/r/a——均低于 depth，不得触碰异常槽）
+    // ---- 注入异常 handler ----（临时槽用 v/r/a——均低于 depth，不得触碰异常槽） ----
     uint32_t handler = fs->here();
     fs->emit(mk_iABx(OP_GETGLOBAL, v, fs->kstr(fs->intern_c("__co_alive"))));
     fs->emit(mk_iABC(OP_MOVE, v + 1, it, 0));
@@ -2786,8 +2625,6 @@ struct Codegen {
   }
 
   // gen_await_to(fs, dst, src)：await 脱糖（寄存器序列 = gen_yf_seq）。
-  // v0.12 抽参：async with（__aenter__/__aexit__ 后 await）与 async for
-  //（__anext__ 后 await）复用同一序列——注入异常透传 TryBlock 语义一致。
   int gen_await_to(FnState* fs, int dst, int src) {
     fs->flags |= PF_GENERATOR;   // async 语句出现即生成器化（await 宽松口径同）
     return gen_yf_seq(fs, dst, src, "__await_iter");
@@ -2877,9 +2714,9 @@ struct Codegen {
         int c;
         uint32_t jexit;
         int fused_reg = -1;
-        if (try_fused_cmp_jmp(fs, n->a, &jexit, &fused_reg)) {  // 批次5C-C1：比较喂跳转融合
+        if (try_fused_cmp_jmp(fs, n->a, &jexit, &fused_reg)) {
           if (err.msg.size()) return;
-          c = fused_reg;  // 占位 JMPF 的被测寄存器 = 慢路径 dst（不成立时执行且恒 FALSE）  // 占位；回填仍走 set_sbx(jexit, OP_JMPF, …)
+          c = fused_reg;  // 占位 JMPF 的被测寄存器 = 慢路径 dst（不成立时执行且恒 FALSE）  // 占位
         } else {
           if (err.msg.size()) return;
           c = exp(fs, n->a);
@@ -2907,12 +2744,8 @@ struct Codegen {
         return;
       }
       case NK_For: {
-        if (n->async_stmt) {  // async for（v0.12）：__aiter__/__anext__ + await 脱糖
-          // it = obj.__aiter__()（同步调用，3.10 语义）；head: val = await it.__anext__()
-          // StopAsyncIteration → 耗尽出口（外层 tryb handler 经 __exc_match__ 判型，
-          // 其余异常 RERAISE 上抛）；await 内层透传 handler 的 RERAISE 由本层接管。
-          // adep 水位 = max(val+1, locals)：body 局部经预扫描已在 locals；head 序列
-          // await 内部寄存器在抛点（send 抛出时）已死——同 for 水位纪律
+        if (n->async_stmt) {
+          // it = obj.__aiter__（同步调用，3.10 语义）
           int src = exp(fs, n->b);
           if (err.msg.size()) return;
           int it = fs->reg();
@@ -2922,11 +2755,6 @@ struct Codegen {
           uint8_t adep = (uint8_t)(val + 1 > (int)fs->locals.size() ? val + 1
                                                                     : fs->locals.size());
           uint32_t head = fs->here();
-          // 循环自己的 TryBlock 在编译循环体**之前**压栈（2026-11-25，审核报告"致命 21"）：
-          // unwind_find 逆序扫 tryb（下标大者优先）。原先等循环体编完才压——体内的 try / with /
-          // await 的 TryBlock 下标更小，循环的 handler 抢先截获，不是 StopAsyncIteration 就
-          // RERAISE 逃出循环：体内 try/except 永远接不到、嵌套 async for 只跑一轮。
-          // 与 gen_try / with_item 同一写法：先压占位，编完 handler 再回填 end / handler / hend
           fs->tryb.push_back({head, 0, 0, adep});
           size_t tb_idx = fs->tryb.size() - 1;
           int f = fs->reg();
@@ -2934,7 +2762,7 @@ struct Codegen {
           fs->emit(mk_iABC(OP_CALL, f, 1, 0));
           int ad = fs->reg();
           f = gen_await_to(fs, ad, f);
-          uint32_t end = fs->here();  // TryBlock 仅覆盖 await it.__anext__()，不覆盖循环体（High-7）
+          uint32_t end = fs->here();
           fs->emit(mk_iABC(OP_MOVE, val, f, 0));
           store_target(fs, n->a, val);
           if (err.msg.size()) return;
@@ -2980,8 +2808,6 @@ struct Codegen {
         }
         int src = exp(fs, n->b);
         if (err.msg.size()) return;
-        // 批次5C-C3：源槽即状态块首槽（FORPREP 原地改写 R[src..src+2]=cur/stop/step 或
-        // R[src]=Iter；exp 恒产临时槽，无局部被覆写风险）——预留两状态槽后取循环变量槽
         fs->nregs = src + 3;
         int val = fs->reg();  // = src+3
         uint32_t jprep = fs->emit(mk_iAsBx(OP_FORPREP, src, 0));  // sBx 占位（空循环/出口偏移）
@@ -3021,11 +2847,6 @@ struct Codegen {
         return;
       case NK_Return: {
         int r;
-        // v0.12 TCO 尾位识别：return 的最外层表达式是单次直呼调用（NK_Call）且
-        // 不在 try/finally/with 保护内（tailcall 切 proto 后旧 tryb/finally 语义会
-        // 漂移——保守降级为普通 CALL+RETURN，语义零偏差）。识别法：表达式生成后
-        // 末指令 op==OP_CALL 且 A==返回寄存器 → 原位改写 OP_TAILCALL（其后的
-        // RETURN 作 native/生成器分支的收尾，函数路径永不执行）
         bool tail_cand = n->a && n->a->kind == NK_Call && fs->finallies.empty() &&
                          fs->try_depth == 0;
         if (n->a) {
@@ -3048,8 +2869,6 @@ struct Codegen {
       }
       case NK_Break: {
         if (fs->loops.empty()) { *fs->err = {n->line, "'break' outside loop"}; return; }
-        // 只内联本循环内的层（2026-11-25，审核报告"高危 21"）：原全链内联把循环外面的
-        // with / finally 也提前执行了，而落点仍在循环之后——外层 exit 跑了两遍、循环后语句被跳过
         emit_finally_chain(fs, loop_finally_from(fs));
         if (err.msg.size()) return;
         fs->loops.back().break_pcs.push_back(fs->emit(mk_iJ(OP_JMP, 0)));
@@ -3102,8 +2921,6 @@ struct Codegen {
           fs->nregs = base_nregs;
           return;
         }
-        // v0.7 相对 from . import x[, y]（n->str 全为点）：逐名 __import_rel__(dots, name)
-        //（先试子模块导入，回落包属性）；from .mod import x 走下方单导入 + GETFIELD
         if (n->op >= 1 && n->str->len == (uint32_t)n->op) {
           for (size_t i = 0; i + 1 < n->names.size(); i += 2) {
             Str* nm = n->names[i];
@@ -3150,7 +2967,7 @@ struct Codegen {
         }
         int r = exp(fs, n->a);
         if (err.msg.size()) return;
-        if (n->b) {  // raise A from B（v0.13 真语义）：k=1 → b=cause 寄存器
+        if (n->b) {
           int rc = exp(fs, n->b);  // 求值序：先 A 后 B（CPython 同）
           if (err.msg.size()) return;
           fs->emit(mk_iABCk(OP_RAISE, r, rc, 0, 1));
@@ -3194,7 +3011,7 @@ struct Codegen {
           Res r = resolve(fs, n->a->str);
           if (r.k == Res::LOCAL) fs->emit(mk_iABC(OP_LOADNIL, r.idx, 0, 0));
           else if (r.k == Res::GLOBAL) {
-            // 真删除：__delglobal__(name) 经调用帧 env 删除模块绑定（原先误发 SETGLOBAL 写垃圾值）
+            // 真删除：__delglobal__(name) 经调用帧 env 删除模块绑定
             int f = fs->reg();
             fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__delglobal__"))));
             fs->emit(mk_iABx(OP_LOADK, f + 1, fs->kstr(n->a->str)));
@@ -3238,9 +3055,6 @@ struct Codegen {
     }
   }
 
-  // break 落点 = 循环结束处（else 子句之后）。循环外面的 with / finally 不在 break 处内联
-  //（2026-11-25 起只内联本循环内的层），落点之后顺着正常路径走到它们各自的收尾——
-  // 所以恒可直接回填。原先"循环外有 finally 层就推迟到该层弹栈时回填"的机制随之退役
   void patch_breaks(FnState* fs) {
     LoopCtx& lp = fs->loops.back();
     for (uint32_t pc : lp.break_pcs)
@@ -3259,9 +3073,6 @@ struct Codegen {
         case Res::UPVAL: fs->emit(mk_iABC(OP_GETUPVAL, cur, r.idx + 1, 0)); break;
         case Res::GLOBAL: fs->emit(mk_iABx(OP_GETGLOBAL, cur, fs->kstr(t->str))); break;
       }
-      // 批次5C-C2：RHS 为 int 字面量（±65535）且 op ∈ {+,-,*} → 原位立即数变体
-      //（IADDI/ISUBI/IMULI——k 位在 iAsBx 中与 Bx 重叠不可用，独立操作码承载
-      // "__iXxx__ 优先"语义）；其余形态走原 LOADK+算术 k=1 两发
       if ((n->op == P_PLUS || n->op == P_MINUS || n->op == P_STAR) &&
           n->b && n->b->kind == NK_Num && n->b->op == 0 &&
           n->b->ival >= -65535 && n->b->ival <= 65535) {
@@ -3270,7 +3081,7 @@ struct Codegen {
       } else {
         int rhs = exp(fs, n->b);
         if (err.msg.size()) return;
-        fs->emit(mk_iABCk(pop_to_op(n->op), cur, cur, rhs));  // k=1：原位（v0.12 #2）
+        fs->emit(mk_iABCk(pop_to_op(n->op), cur, cur, rhs));
       }
       store_name(fs, t, cur);
       fs->nregs = cur + 1;
@@ -3281,9 +3092,6 @@ struct Codegen {
       if (err.msg.size()) return;
       int cur = fs->reg();
       fs->kname_op(OP_GETFIELD, cur, obj, t->str);
-      // 批次5C-C2：RHS 为 int 字面量（±65535）且 op ∈ {+,-,*} → 原位立即数变体
-      //（IADDI/ISUBI/IMULI——k 位在 iAsBx 中与 Bx 重叠不可用，独立操作码承载
-      // "__iXxx__ 优先"语义）；其余形态走原 LOADK+算术 k=1 两发
       if ((n->op == P_PLUS || n->op == P_MINUS || n->op == P_STAR) &&
           n->b && n->b->kind == NK_Num && n->b->op == 0 &&
           n->b->ival >= -65535 && n->b->ival <= 65535) {
@@ -3292,7 +3100,7 @@ struct Codegen {
       } else {
         int rhs = exp(fs, n->b);
         if (err.msg.size()) return;
-        fs->emit(mk_iABCk(pop_to_op(n->op), cur, cur, rhs));  // k=1：原位（v0.12 #2）
+        fs->emit(mk_iABCk(pop_to_op(n->op), cur, cur, rhs));
       }
       fs->kname_op(OP_SETFIELD, cur, obj, t->str);
       fs->nregs = obj + 1;
@@ -3305,9 +3113,6 @@ struct Codegen {
       if (err.msg.size()) return;
       int cur = fs->reg();
       fs->emit(mk_iABC(OP_GETTABLE, cur, obj, key));
-      // 批次5C-C2：RHS 为 int 字面量（±65535）且 op ∈ {+,-,*} → 原位立即数变体
-      //（IADDI/ISUBI/IMULI——k 位在 iAsBx 中与 Bx 重叠不可用，独立操作码承载
-      // "__iXxx__ 优先"语义）；其余形态走原 LOADK+算术 k=1 两发
       if ((n->op == P_PLUS || n->op == P_MINUS || n->op == P_STAR) &&
           n->b && n->b->kind == NK_Num && n->b->op == 0 &&
           n->b->ival >= -65535 && n->b->ival <= 65535) {
@@ -3316,7 +3121,7 @@ struct Codegen {
       } else {
         int rhs = exp(fs, n->b);
         if (err.msg.size()) return;
-        fs->emit(mk_iABCk(pop_to_op(n->op), cur, cur, rhs));  // k=1：原位（v0.12 #2）
+        fs->emit(mk_iABCk(pop_to_op(n->op), cur, cur, rhs));
       }
       fs->emit(mk_iABC(OP_SETTABLE, obj, key, cur));
       fs->nregs = obj + 1;
@@ -3325,11 +3130,8 @@ struct Codegen {
     *fs->err = {n->line, "invalid augmented assignment target"};
   }
 
-  // ============ 模式匹配（v0.4）============
-  // 主体求值一次存寄存器 vreg（整个 match 存活：nregs 恒 ≥ vreg+1，case 体后
-  // 不复位到 vreg 以下）。模式失败 → 跳到下一 case（fails 列表收集 JMPF/JMPT
-  // 占位，case 结束统一回填）。绑定走 store_name（match 不引入新作用域；
-  // 部分匹配后守卫失败，已绑定名保留——CPython 同型泄漏语义）。
+  // ============ 模式匹配============
+  // 主体求值一次存寄存器 vreg（整个 match 存活：nregs 恒 ≥ vreg+1，case 体后不复位到 vreg 以下）。
   void gen_pattern(FnState* fs, Node* pat, int vreg, std::vector<uint32_t>* fails) {
     if (err.msg.size()) return;
     fs->cur_line = pat->line;
@@ -3427,8 +3229,8 @@ struct Codegen {
         fs->nregs = vreg + 1;
         return;
       }
-      case NK_PatMap: {  // __match_map(v) → dict|None；逐键存在性 + 值递归（部分匹配）；
-        // **rest：__match_rest(d, 排除键列表) → 剩余子 dict 绑定（v0.7）
+      case NK_PatMap: {  // __match_map(v) → dict|None；逐键存在性 + 值递归（部分匹配）
+        // **rest：__match_rest(d, 排除键列表) → 剩余子 dict 绑定
         int f = fs->reg();
         fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__match_map"))));
         fs->emit(mk_iABC(OP_MOVE, f + 1, vreg, 0));
@@ -3472,7 +3274,6 @@ struct Codegen {
         return;
       }
       case NK_ClassPat: {  // isinstance 过滤 + 逐属性 __match_attr（缺失→哨兵→fail）
-        // v0.7 位置实参：前 ival 个属性名 = __match_posattr(cls, __match_args__, i)
         int cls = exp(fs, pat->a);
         if (err.msg.size()) return;
         int f = fs->reg();
@@ -3557,18 +3358,14 @@ struct Codegen {
   }
 
   void gen_try(FnState* fs, Node* n) {
-    // 异常槽水位 = 当前活跃寄存器峰值（fix v0.11 红灯：try 在 for 体内时
-    // locals.size() 会撞迭代器临时槽——it/val 住在 [locals, nregs) 区间，unwind
-    // 清空 R[depth..maxstack) 后写入异常实例，曾直接覆盖 for 迭代器 → 下轮
-    // FORNEXT "'<异常类>' object is not an iterator"（tests/for_exc_repro.pyl）。
-    // max(nregs, locals) 保证清槽区只含死值
+    // 异常槽水位 = 当前活跃寄存器峰值
     uint8_t depth = (uint8_t)(fs->nregs > (int)fs->locals.size() ? fs->nregs
                                                                  : fs->locals.size());
     bool has_finally = n->b != nullptr;
     if (has_finally) {
       fs->finallies.push_back({n->b, -1, false, (int)fs->loops.size()});  // 先压栈：try 体/子句编译期内联可见
     }
-    fs->try_depth++;  // v0.12 TCO：except-only try 也排除尾调用（finally 已由 finallies 覆盖）
+    fs->try_depth++;
     fs->tryb.push_back({fs->here(), 0, 0, depth});
     size_t tb_idx = fs->tryb.size() - 1;
     for (Node* s : n->kids) {
@@ -3614,22 +3411,19 @@ struct Codegen {
         fs->nregs = depth + 1;
       }
       if (has_finally) {
-        emit_finally_last(fs);   // v0.12：只发本 try 的 finally（外层项不被裹挟）
+        emit_finally_last(fs);
         if (err.msg.size()) return;
         fs->nregs = depth + 1;
       }
       clause_exits.push_back(fs->emit(mk_iJ(OP_JMP, 0)));
-      if (j_body != 0xFFFFFFFF)  // v0.12 修 except 匹配失效：原 JMPT 补丁目标=体首
-        //（顺次执行点），TRUE 跳 +0、FALSE 亦落入体内——任何子句恒"匹配"（首个
-        // 子句吞全部异常，__exc_match__ 形同虚设）。改 JMPF：不匹配跳过本子句体
-        // 至下一子句测试 / finally 链 / RERAISE
+      if (j_body != 0xFFFFFFFF)
+        // （顺次执行点），TRUE 跳 +0、FALSE 亦落入体内——任何子句恒"匹配"（首个子句吞全部异常，__exc_match__ 形同虚设）。
         fs->set_sbx(j_body, OP_JMPF, (uint8_t)j_reg,
                                     (int32_t)(fs->here() - j_body - 1));
     }
     // 无匹配：finally 后重抛（try/finally 无 except 时同样必须重抛）
     if (has_finally) {
-      emit_finally_last(fs);     // v0.12：只发本 try 的 finally；外层 with 的异常
-                                 // exit 由外层自身 handler 分层负责（CPython 同构）
+      emit_finally_last(fs);
       if (err.msg.size()) return;
       fs->nregs = depth + 1;
     }
@@ -3645,18 +3439,16 @@ struct Codegen {
       }
     }
     if (has_finally) {
-      emit_finally_last(fs);    // v0.12：正常路径只发本 try 的 finally 副本
+      emit_finally_last(fs);
       if (err.msg.size()) return;
       fs->finallies.pop_back();
     }
-    fs->try_depth--;  // v0.12 TCO：try 语句生成完毕（finally 有无都减）
+    fs->try_depth--;
     for (uint32_t ce : clause_exits)
       fs->code[ce] = mk_iJ(OP_JMP, (int32_t)(fs->here() - ce - 1));
   }
 
-  // with A, B: body ≡ with A: with B: body（CPython 语义）——逐管理器递归嵌套：
-  // ① 后续 __enter__ 失败时已入管理器以异常调用 __exit__；
-  // ② 内层管理器抑制异常后，外层以 exit(None) 收尾（非透传异常）。
+  // with A, B: body ≡ with A: with B: body（CPython 语义）
   void gen_with(FnState* fs, Node* n) {
     with_item(fs, n, 0, n->async_stmt);
   }
@@ -3665,19 +3457,13 @@ struct Codegen {
     Node* item = n->kids[idx];
     int mgr = exp(fs, item->a);
     if (err.msg.size()) return;
-    // 管理器存水位临时寄存器（2026-11-25，审核报告"高危 19"）。原先压进 locals、取
-    // locals.size()-1——那是语句开始时第一个空闲寄存器，正是外层活临时寄存器的位置：
-    // for 的 it/val、待返回的值（for x in …: with A(), B() 第一轮后 TypeError "'B' object
-    // is not an iterator"；try: return 1+2 finally: with A(): pass 返回的是 A()）。
-    // 不进 locals：下方 depth 取 max(nregs, locals)，body 的临时寄存器从 depth+1 起，落在它
-    // 之上；语句结束后寄存器随水位回收。异常路径 unwind 清 [depth, maxstack)，它在清槽区之外
+    // 管理器存水位临时寄存器。
     int wl = fs->reg();
     fs->emit(mk_iABC(OP_MOVE, wl, mgr, 0));
     // finally 上下文先压栈再编译 body：break/continue/return 内联 exit(None)
-    // （此前压栈晚于 body，体内控制流跳转时链为空 → __exit__ 从不被调用）
     fs->finallies.push_back({nullptr, wl, is_async, (int)fs->loops.size()});
-    fs->try_depth++;  // v0.12 TCO：with 体同 try 排除尾调用
-    // val = mgr.__enter__()：GETFIELD 绑定 self，无参调用；async → __aenter__ + await
+    fs->try_depth++;
+    // val = mgr.__enter__：GETFIELD 绑定 self，无参调用；async → __aenter__ + await
     int f = fs->reg();
     fs->kname_op(OP_GETFIELD, f, wl, fs->intern_c(is_async ? "__aenter__" : "__enter__"));
     fs->emit(mk_iABC(OP_CALL, f, 1, 0));
@@ -3693,8 +3479,7 @@ struct Codegen {
       store_name(fs, &nm, f);
     }
     fs->nregs = f + 1;
-    // 异常槽水位 = max(nregs, locals)（v0.11 红灯同修，与 gen_try 同式：外层 for 的
-    // it/val 与 __enter__ 临时 f 均须在清槽区 [depth, maxstack) 之外）
+    // 异常槽水位 = max(nregs, locals)
     uint8_t depth = (uint8_t)(fs->nregs > (int)fs->locals.size() ? fs->nregs
                                                                  : fs->locals.size());
     if (fs->nregs < depth + 1) fs->nregs = depth + 1;
@@ -3722,7 +3507,7 @@ struct Codegen {
     {
       int f2 = fs->reg();
       fs->kname_op(OP_GETFIELD, f2, wl, fs->intern_c(is_async ? "__aexit__" : "__exit__"));
-      // exc_type = type(exc)（经 builtin type() 取类型对象）
+      // exc_type = type(exc)（经 builtin type 取类型对象）
       int t = fs->reg();
       fs->emit(mk_iABx(OP_GETGLOBAL, t, fs->kstr(fs->intern_c("type"))));
       fs->emit(mk_iABC(OP_MOVE, t + 1, depth, 0));
@@ -3744,12 +3529,11 @@ struct Codegen {
     uint32_t j_ok = fs->emit(mk_iAsBx(OP_JMPT, sup, 0));  // 抑制 → 跳过重抛与正常 exit
     fs->emit(mk_iABC(OP_RERAISE, depth, 0, 0));           // 不抑制 → 原异常上抛
     fs->code[j_after] = mk_iJ(OP_JMP, (int32_t)(fs->here() - j_after - 1));
-    // 正常路径 exit(None)：只发本管理器项（v0.12 修双发；全链版错把外层管理器
-    // exit 提前裹挟——同步/async 同病，281 撞见后根治）
+    // 正常路径 exit(None)：只发本管理器项
     emit_finally_last(fs);
     if (err.msg.size()) return;
     fs->finallies.pop_back();
-    fs->try_depth--;  // v0.12 TCO
+    fs->try_depth--;
     // 抑制路径汇合点（__exit__ 已按异常调用过，不再走正常 exit）
     fs->set_sbx(j_ok, OP_JMPT, sup, (int32_t)(fs->here() - j_ok - 1));
   }
@@ -3780,18 +3564,14 @@ struct Codegen {
     std::vector<Str*> no_params;
     std::vector<Str*> no_kwonly;
     Proto* p = finish_proto(&fs, "<module>", 0, nullptr, nullptr, no_params, no_kwonly);
-    if (!p) return nullptr;  // 判空批（2026-11-23）：模块级——pyl_compile 的 !p 走 SyntaxError 通道
+    if (!p) return nullptr;
     p->module_name = pyl_str_c(vm, modname);
     return p;
   }
 };
 
 // ============ 入口 ============
-// 源码换行归一（2026-11-25，审核报告"高危 24"）：CPython 读源码按通用换行规则把 \r\n 与孤立的
-// \r 一律当 \n——三引号串里、串内续行里的也一样。lexer 此前只在语句级换行处零散跳过 \r：
-// 三引号串原样保留 \r\n、串内 "\<CRLF>" 续行报 unknown escape sequence。三个编译入口各调一次，
-// 下游（token 的 src_pos、注解回切、诊断取行、Proto::source）看到的都是同一份文本。
-// 不含 \r 时零拷贝
+// 源码换行归一：CPython 读源码按通用换行规则把 \r\n 与孤立的\r 一律当 \n——三引号串里、串内续行里的也一样。
 struct SrcNewlineNorm {
   std::string buf;
   SrcNewlineNorm(const char*& src, uint32_t& len) {
@@ -3813,7 +3593,7 @@ struct SrcNewlineNorm {
 // REPL 判定：buf 是否为"单个表达式"（顶层仅一条 ExprStmt，非赋值/语句块）
 bool pyl_repl_is_expr(VM& vm, const char* src, uint32_t len, const char* chunkname) {
   SrcNewlineNorm norm(src, len);
-  Parser::depth = 0;  // 上次编译若被 OOM longjmp 打断，解析器的 NestGuard 不出栈——thread_local 计数泄漏
+  Parser::depth = 0;  // 上次编译若被 OOM longjmp 打断
   vm.gc.freeze++;
   // 【审计 P2 2026-11-22】OOM longjmp 先解冻再重抛（同 pyl_compile；词法驻留分配）
   jmp_buf dz_jb;
@@ -3843,7 +3623,7 @@ bool pyl_repl_is_expr(VM& vm, const char* src, uint32_t len, const char* chunkna
 
 bool pyl_check_syntax(VM& vm, const char* src, uint32_t len, const char* chunkname) {
   SrcNewlineNorm norm(src, len);
-  Parser::depth = 0;  // 上次编译若被 OOM longjmp 打断，解析器的 NestGuard 不出栈——thread_local 计数泄漏
+  Parser::depth = 0;  // 上次编译若被 OOM longjmp 打断
   vm.compile_roots_n = 0;  // 同 pyl_compile：codegen 亦填 compile_roots，每次复位
   vm.gc.freeze++;
   // 【审计 P2 2026-11-22】OOM longjmp 先解冻再重抛（同 pyl_compile）
@@ -3876,7 +3656,7 @@ bool pyl_check_syntax(VM& vm, const char* src, uint32_t len, const char* chunkna
   return ok;
 }
 
-// 语法错误诊断（v0.4）：line[:col] + 源码行回显 + 脱字符（col=0 时只出行号）
+// 语法错误诊断：line[:col] + 源码行回显 + 脱字符（col=0 时只出行号）
 static void syn_diag(VM& vm, const char* src, uint32_t srclen, const char* chunk,
                      uint32_t line, uint32_t col, const std::string& msg) {
   if (col)
@@ -3894,16 +3674,12 @@ static void syn_diag(VM& vm, const char* src, uint32_t srclen, const char* chunk
 
 Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname, const char* modname) {
   SrcNewlineNorm norm(src, len);
-  Parser::depth = 0;  // 上次编译若被 OOM longjmp 打断，解析器的 NestGuard 不出栈——thread_local 计数泄漏
+  Parser::depth = 0;  // 上次编译若被 OOM longjmp 打断
   const char* chunk = chunkname ? chunkname : "<string>";
-  // 【审计 P2 2026-11-22】每次编译复位 compile_roots：曾仅 vm_create 清零——按
-  // VM 生命周期累计，256 饱和后 bytes 常量挂根永久失效（pyl.h 注释承诺的是
-  // "256 个并存"）；编译不可重入（import 在编译结束后才执行），入口复位安全
+  // 【审计 P2 2026-11-22】每次编译复位 compile_roots
   vm.compile_roots_n = 0;
   vm.gc.freeze++;
-  // 【审计 P2 2026-11-22】编译期唯一 longjmp 源=OOM MemoryError：曾跳过 freeze--
-  // → 该 VM 永久禁 GC（无界增长）。本地 setjmp 落地先解冻再重抛；lexer/parser/
-  // codegen 的语法错误走返回路径（自带解冻），不经此通道
+  // 【审计 P2 2026-11-22】编译期唯一 longjmp 源=OOM MemoryError：曾跳过 freeze--→ 该 VM 永久禁 GC（无界增长）。
   jmp_buf dz_jb;
   jmp_buf* volatile dz_saved = vm.recover;
   uint32_t pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
@@ -3926,8 +3702,7 @@ Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname,
   NodeArena arena;
   Parser ps(vm, std::move(toks), arena, chunkname, src, len);
   Node* mod = ps.parse_module();
-  // A1：吞错族根治——子解析失败但语句节点非空返回（如 return *）时 err 已置位，
-  // 须与 pyl_check_syntax 同口径一并拒绝（否则 codegen 撞空指针或静默改语义）
+  // 吞错族根治——子解析失败但语句节点非空返回（如 return *）时 err 已置位
   if (!mod || ps.err.msg.size()) {
     vm.gc.freeze--;
     vm.recover = dz_saved;

@@ -1,27 +1,21 @@
-// u32str.cpp — UTF-32 码点串（内建类型 u32str，2026-11-24 u32str 轮）：构造/互转/hash/
-// 比较/拼接/重复/子串搜索/构造器承接。方法表见 runtime/u32str_methods.cpp。
-// 与 str 的关系：**文本等价**——同文本 == 成立、hash 相等（hash = 同文本 UTF-8 字节的
-// FNV-1a，与 str_hash 同函数；构造时按码点流出、不存 UTF-8）→ dict 键/set 元素互通。
-// "str 内部恒 UTF-8"不变式不变；本类型是并立的独立类型（布局：24B 头 + 4B/码点）。
+// u32str.cpp — UTF-32 码点串：构造/互转/hash/比较/拼接/重复/子串搜索/构造器承接。
 
 #include "../pyl.h"
 
 namespace pyl {
 
-// 总量上限：码点数 ≤ 2^28（对象字节 ≤ 1GiB——同 str/bytes repeat 的 0x3FFFFFFF 界；
-// GCObject.size 为 uint32）。拼接/重复先在 uint64 域算总量再入此门
+// 总量上限：码点数 ≤ 2^28（对象字节 ≤ 1GiB——同 str/bytes repeat 的 0x3FFFFFFF 界；GCObject.size 为 uint32）。拼接/重复先在 uint64 域算总量再入此门
 constexpr uint64_t U32_MAX_LEN = 0x0FFFFFFFull;
 
 U32Str* pyl_u32str_alloc(VM& vm, uint64_t n) {
   if (n > U32_MAX_LEN) pyl_error(vm, EXC_OVERFLOW, "u32str: result too large");
   U32Str* u = (U32Str*)gc_alloc(vm, T_U32STR, sizeof(U32Str) + (size_t)n * 4);
-  u->len = 0;    // 半建窗防御：gc_alloc 不清零——先清 len/hash（trav/free 为 no-op 不读，
-  u->hash = 0;   // 但纵深上任何误读都见空串而非垃圾）
+  u->len = 0;    // 半建窗防御：gc_alloc 不清零——先清 len/hash
+  u->hash = 0;   // 但纵深上任何误读都见空串而非垃圾
   return u;
 }
 
-// 收尾：定长 + hash。UTF-8 字节流由码点现场流出（不落缓冲）——与 pyl_u32str_to_str 的
-// 哈希的 UTF-8 字节序列与 to_str 产出一致（编码实身 pyl_utf8_enc）
+// 收尾：定长 + hash。
 void pyl_u32str_finalize(U32Str* u, uint32_t n) {
   u->len = n;
   uint64_t h = 1469598103934665603ull;
@@ -35,7 +29,6 @@ void pyl_u32str_finalize(U32Str* u, uint32_t n) {
 }
 
 // str → 码点数组（容错解码：非法/截断 → U+FFFD 且恒前进——与 len(s)/s[i] 同口径）。
-// cap 为 out 槽位数；返回写入个数（≤ cap）
 uint32_t u32_decode_str(Str* s, uint32_t* out, uint32_t cap) {
   const uint8_t* p = (const uint8_t*)s->data;
   uint32_t n = s->len, i = 0, w = 0;
@@ -69,12 +62,11 @@ Str* pyl_u32str_to_str(VM& vm, U32Str* u) {
     uint32_t cp = u->data[i];
     bytes += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
   }
-  // 直建非驻留 Str（pyl_str_raw 同型；NUL 终止——插件 ABI 依赖）。hash 可直接继承：
-  // u32_finalize 的字节流与本处编码分支同式（同文本 str 的 str_hash 结果）
+  // 直建非驻留 Str（pyl_str_raw 同型；NUL 终止——插件 ABI 依赖）。
   Str* s = (Str*)gc_alloc(vm, T_STR, sizeof(Str) + bytes + 1);
   s->len = bytes;
   s->hash = u->hash;
-  s->h.marked |= GC_HASH_OK;  // B3：继承已算哈希（u32str 恒急算）
+  s->h.marked |= GC_HASH_OK;
   uint32_t w = 0;
   for (uint32_t i = 0; i < u->len; i++)
     w += pyl_utf8_enc(s->data + w, u->data[i]);
@@ -120,8 +112,8 @@ U32Str* pyl_u32str_repeat(VM& vm, U32Str* u, int64_t n) {
   return out;
 }
 
-// ---------------- 比较 / 子串（全部零分配）----------------
-// 切片：边界由调用方 slice_bounds 钳位，用无符号计数避免大步长 i += st 有符号溢出 UB（High-5）
+// ---------------- 比较 / 子串（全部零分配） ----
+// 切片：边界由调用方 slice_bounds 钳位，用无符号计数避免大步长 i += st 有符号溢出 UB
 U32Str* pyl_u32str_slice(VM& vm, U32Str* u, int64_t lo, int64_t hi, int64_t st) {
   uint32_t cnt = 0;
   if (st > 0) {
@@ -231,9 +223,8 @@ bool u32str_in_str(Str* hay, U32Str* ne) {
   return false;
 }
 
-// ---------------- 构造器承接 ----------------
-// u32str() → 空；u32str(s)；u32str(u) → 原对象；u32str(x) 其它 → str(x) 的文本；
-// u32str(bytes, encoding[, errors]) → 经 codec 解码（str(bytes, enc) 同形）
+// ---------------- 构造器承接 ----
+// u32str → 空
 Value u32str_ctor(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (kw && kw->elive)
     pyl_error(vm, EXC_TYPE, "u32str() takes no keyword arguments");
@@ -257,16 +248,14 @@ Value u32str_ctor(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
         pyl_error(vm, EXC_TYPE, "u32str() errors must be str");
       errs = (Str*)v_ptr(vr);
     }
-    // codec 解码与 u32str 转码都不跑用户代码——操作数与解码产物到转码完成之间没有 GC
-    // 点，无需 pin（2026-11-25 起）
+    // codec 解码与 u32str 转码都不跑用户代码——操作数与解码产物到转码完成之间没有 GC点，无需 pin
     Str* s = pyl_codec_decode(vm, v_bl_data(a0), v_bl_len(a0), (Str*)v_ptr(ve), errs);
     U32Str* u = pyl_u32str_from_str(vm, s);
     return v_ptrv(u);
   }
   if (v_is_ptr(a0) && v_ptr(a0)->tt == T_STR)
     return v_ptrv(pyl_u32str_from_str(vm, (Str*)v_ptr(a0)));
-  // 其它对象：取 str(x) 的文本（str(x) 同形）。操作数跨 __str__ 重入挂根；strvalue
-  // 产物可为 fresh 无根 Str（repr 路径）——跨转码点分配窗
+  // 其它对象：取 str(x) 的文本（str(x) 同形）。
   PinGuard pa(vm, a0);
   Str* s = pyl_strvalue(vm, a0);
   return v_ptrv(pyl_u32str_from_str(vm, s));

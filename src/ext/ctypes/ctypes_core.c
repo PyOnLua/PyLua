@@ -1,20 +1,5 @@
-// ctypes_core.c — _ctypes.pil：ctypes 二进制接口底座（2026-11-23 轮；M2 核）
-// ============================================================================
-// 分层契约（裁定：外置 .pil + 脚本前端 stdlib/ctypes.pyl）：
-//   - 脚本层承载全部形状层（c_* 类族/CDLL/Structure/property 注入/懒布局/
-//     CFUNCTYPE 工厂）——本插件不出建类；
-//   - 数据面全走整数地址（addr/kind/offset）：盒（缓冲盒/类型盒）只作 GC
-//     keepalive 锚（hooks 仅挂 free），脚本层在实例属性上持盒保活；
-//   - 类型规约 "spec"：0..12 = 原始 kind 码；≥0x10000 = CtType 地址（用户态地址
-//     恒 ≥64KB，判据无歧义）。嵌套 struct 字段在 kinds 列表里同此表示；
-//   - GC 契约：盒 self 禁持 pyl_value——keepalive 一律脚本侧属性持有；
-//   - 回调仅 VM 线程内（外来线程 = 裁定放弃；M4 落地）。
-//
-// kind 码（脚本层 ctypes.pyl 共享同值常量）：
-//   K_VOID=0 K_I8=1 K_U8=2 K_I16=3 K_U16=4 K_I32=5 K_U32=6 K_I64=7 K_U64=8
-//   K_F32=9 K_F64=10 K_PTR=11 K_CP=12（c_char_p）
-// 底座：libffi 3.4.8 vendored（third_party/libffi；构建接线见 build.sh）。
-// 🔴 两条实证纪律：小返回类型 rvalue 一律 8 字节暂存后窄化；dlmalloc 不独立编译。
+// ctypes_core.c — _ctypes.pil：ctypes 二进制接口底座
+// 分层契约（裁定：外置 .pil + 脚本前端 stdlib/ctypes.pyl）：- 脚本层承载全部形状层（c_* 类族/CDLL/Structure/property 注入/懒布局/ CFUNCTYPE 工厂）——本插件不出建类；- 数据面全走整数地址（addr/kind/offset）：盒（缓冲盒/类型盒）只作 GC keepalive 锚（hooks 仅挂 free），脚本层在实例属性上持盒保活；- 类型规约 "spec"：0..12 = 原始 kind 码；≥0x10000 = CtType 地址（用户态地址恒 ≥64KB，判据无歧义）。嵌套 struct 字段在 kinds 列表里同此表示；- GC 契约：盒 self 禁持 pyl_value——keepalive 一律脚本侧属性持有；- 回调仅 VM 线程内。kind 码（脚本层 ctypes.pyl 共享同值常量）：K_VOID=0 K_I8=1 K_U8=2 K_I16=3 K_U16=4 K_I32=5 K_U32=6 K_I64=7 K_U64=8 K_F32=9 K_F64=10 K_PTR=11 K_CP=12（c_char_p）底座：libffi 3.4.8 vendored（third_party/libffi；构建接线见 build.sh）。🔴 两条实证纪律：小返回类型 rvalue 一律 8 字节暂存后窄化；dlmalloc 不独立编译。
 #include "host/pylua_ext.h"
 
 #include <ffi.h>
@@ -33,7 +18,7 @@
 // 可选 ABI 版本探测符号（v2 表编译；宿主门放行 plugin ≤ host）
 int pyl_abi_version(void) { return PYL_ABI_VERSION; }
 
-// ---------------- kind 码 ----------------
+// ---------------- kind 码 ----
 enum {
   K_VOID = 0, K_I8, K_U8, K_I16, K_U16, K_I32, K_U32, K_I64, K_U64,
   K_F32, K_F64, K_PTR, K_CP, K_WCHAR, K_WCP,
@@ -64,7 +49,7 @@ static ffi_type* ct_prim_ffi(int kind) {
   }
 }
 
-// ---------------- T_PLUGIN 盒（keepalive 锚；数据面走整数地址）----------------
+// ---------------- T_PLUGIN 盒（keepalive 锚；数据面走整数地址） ----
 typedef struct { unsigned char* data; uint32_t size; } CtBuf;
 
 static void ct_buf_free(void* self) {
@@ -78,10 +63,8 @@ static const pyl_obj_hooks g_buf_hooks = {
 };
 
 // 类型盒：ffi_type + 自有 elements 数组（struct/union 复合类型）。
-// 嵌套子类型盒存活契约：脚本侧 _fields_ → 注册表 链（父类活 → 子类活 → 子盒活 →
-// 父 elements 内指针不悬挂）；类失根即整链回收。
 typedef struct {
-  ffi_type ft;            // type=FFI_TYPE_STRUCT；size/alignment 经 get_struct_offsets 填
+  ffi_type ft;            // type=FFI_TYPE_STRUCT
   ffi_type** elements;    // 自有 malloc（末元素 NULL）
 } CtType;
 
@@ -101,14 +84,11 @@ static ffi_type* ct_spec_ffi(int64_t spec) {
   return ct_prim_ffi((int)spec);
 }
 
-// ---------------- 目标库注册表（进程级，永不 dlclose）----------------
+// ---------------- 目标库注册表（进程级，永不 dlclose） ----
 #define CT_MAX_LIBS 256
 static void* g_libs[CT_MAX_LIBS];
 static int g_nlibs = 0;
 
-// 两张注册表都是进程级全局、无锁读写（2026-11-26，审核报告高危 36）：threads 模块下每个线程
-// 各有自己的 VM，不同线程里 import / 调用 ctypes 会并发增查 g_libs 与 g_mods。
-// 锁纪律：临界区里只做表本身的读写——不调 api（不抛错、不跑脚本：longjmp 跳过解锁 = 永久死锁）
 #ifdef _WIN32
 static SRWLOCK g_ct_lock = SRWLOCK_INIT;
 #define CT_LOCK() AcquireSRWLockExclusive(&g_ct_lock)
@@ -159,9 +139,8 @@ static void* ct_lib_sym(int handle, const char* name) {
 #endif
 }
 
-// ---------------- 模块注册表（vm → 模块值；ArgumentError 抛出用）----------------
-// 存活契约：import .pil 必注册 vm.modules → 模块值恒有根（del sys.modules['_ctypes']
-// 边缘形态不支持，文档明示）。位型直存（NaN-box；GC 非搬移）。
+// ---------------- 模块注册表（vm → 模块值；ArgumentError 抛出用） ----
+// 存活契约：import .pil 必注册 vm.modules → 模块值恒有根（del sys.modules['_ctypes']边缘形态不支持，文档明示）。
 typedef struct { pyl_vm* vm; pyl_value mod; } CtModEnt;
 static CtModEnt* g_mods = NULL;
 static int g_nmods = 0, g_capmods = 0;
@@ -221,7 +200,7 @@ static void ct_raise_arg(const pyl_ApiV1* api, pyl_vm* vm, const char* fmt, ...)
   api->raise(vm, "ctypes argument error: %s", msg);  // noreturn 回落
 }
 
-// ---------------- 小工具 ----------------
+// ---------------- 小工具 ----
 static int64_t ct_arg_int(const pyl_ApiV1* api, pyl_vm* vm, int i, const char* who) {
   int ok = 0;
   int64_t x = api->as_int(vm, api->arg(vm, i), &ok);
@@ -275,8 +254,7 @@ static void ct_store_int(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v,
       break;
     }
     case K_PTR: case K_CP: {
-      // 指针域：int48 快路径 + u64 全域（读回的指针值可超 int48？——用户态 <2^47 恒 int48；
-      // 但统一走 u64 读以防万一）
+      // 指针域：int48 快路径 + u64 全域（读回的指针值可超 int48？——用户态 <2^47 恒 int48；但统一走 u64 读以防万一）
       uint64_t u = (x >= 0 && x <= INT64_MAX) ? (uint64_t)x : api->as_int_u64(vm, v, &ok);
       if (!ok) ct_raise_arg(api, vm, "%s: bad pointer value", who);
       *(uintptr_t*)dst = (uintptr_t)u;
@@ -294,9 +272,9 @@ static double ct_arg_float(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, const 
   return d;
 }
 
-// ---------------- 模块函数面 ----------------
+// ---------------- 模块函数面 ----
 
-// ffi_version() → "libffi 3.4.8"
+// ffi_version → "libffi 3.4.8"
 static pyl_value f_ffi_version(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                                int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)nargs; (void)kw; (void)user; (void)vm; (void)api;
@@ -311,7 +289,7 @@ static pyl_value f_load_library(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   size_t n = 0;
   const char* path = api->str_data(vm, api->arg(vm, 0), &n);
   if (!path || n == 0 || n >= 1000) api->raise(vm, "load_library: bad path");
-  // 容量上限在加载之后的锁内判定（原先这里无锁先查一次，与登记不成对）
+  // 容量上限在加载之后的锁内判定
   char pbuf[1024];
   memcpy(pbuf, path, n);
   pbuf[n] = 0;
@@ -373,11 +351,7 @@ static pyl_value f_make_buffer(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   return out;
 }
 
-// make_struct(kinds:list, offsets:list, size:int, align:int) →
-//   [box, type_addr, ffi_size, ffi_align, ffi_offsets:list]
-// kinds 元素：原始 kind 码（<0x10000）或嵌套类型地址（≥0x10000）。
-// libffi 经 ffi_get_struct_offsets 计算 C 布局——offsets 与脚本期望逐项比对，
-// 不一致即抛（二进制接口兼容性防线：布局分歧立刻显形而非静默错位）。
+// make_struct(kinds:list, offsets:list, size:int, align:int) →[box, type_addr, ffi_size, ffi_align, ffi_offsets:list] kinds 元素：原始 kind 码（<0x10000）或嵌套类型地址（≥0x10000）。libffi 经 ffi_get_struct_offsets 计算 C 布局——offsets 与脚本期望逐项比对，不一致即抛（二进制接口兼容性防线：布局分歧立刻显形而非静默错位）。
 static pyl_value f_make_struct(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                                int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
@@ -401,8 +375,6 @@ static pyl_value f_make_struct(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   t->ft.type = FFI_TYPE_STRUCT;
   t->ft.elements = t->elements;
 
-  // 半成品清理（2026-11-26，审核报告高危 36）：报错走 longjmp、跳过其后的释放——抛错前不释放
-  // 即泄漏。t 尚未交给盒子（下方 new_object）之前，各报错点一并释放 t->elements / t / offs
   for (int64_t i = 0; i < n; i++) {
     pyl_value kv = api->getitem(vm, api->arg(vm, 0), api->new_int(vm, i), &err);
     if (err) { ct_free_type(t, offs); api->raise(vm, "make_struct: kinds read failed"); }
@@ -538,10 +510,6 @@ static pyl_value f_setfield(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   }
 }
 
-// setfields_many(addr, kind, stride, values) → None —— 标量数组批量写（B1，互操作
-// 规范审计轮 2026-11-28：脚本层 _conv_in 预转换后一次跨界；数组初始化原先每元素
-// 一次 setfield 跨界，上限 1<<20 元素 = 百万次）。仅收数值/标量 kind；指针/字符串
-// kind（K_PTR/K_CP/K_WCP）由脚本层逐元素回退
 static pyl_value f_setfields_many(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                                   int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
@@ -577,8 +545,7 @@ static pyl_value f_setfields_many(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   return PYL_NONE;
 }
 
-// getfields_many(addr, kind, stride, n) → list —— 标量数组批量读（B1；__iter__ 原先
-// 每元素一次 getfield 跨界）。kind 限定同 setfields_many 的数值/标量域
+// getfields_many(addr, kind, stride, n) → list —— 标量数组批量读。
 static pyl_value f_getfields_many(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                                   int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
@@ -614,7 +581,7 @@ static pyl_value f_getfields_many(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   return out;
 }
 
-// read_bytes(addr, offset, n) → bytes；write_bytes(addr, offset, bytes) → None
+// read_bytes(addr, offset, n) → bytes
 static pyl_value f_read_bytes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                               int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
@@ -665,10 +632,7 @@ static pyl_value f_memmove_addr(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   return PYL_NONE;
 }
 
-// call_function(addr:int, argtypes:list, restype:spec, args:list, nfixed:int=-1)
-//   → restype 决定形态：原始 kind → 值；类型地址 → [box, addr]（struct 返回）；
-//     K_VOID → None；K_CP → bytes|None
-// nfixed ≥ 0 → 变参（ffi_prep_cif_var；平台不支持则显式报错）
+// call_function(addr:int, argtypes:list, restype:spec, args:list, nfixed:int=-1)→ restype 决定形态：原始 kind → 值；类型地址 → [box, addr]（struct 返回）；K_VOID → None；K_CP → bytes|None nfixed ≥ 0 → 变参（ffi_prep_cif_var；平台不支持则显式报错）
 static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                                  int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
@@ -693,15 +657,12 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   unsigned char scratch[64][16];        // 每参编组暂存（16B 足容纳最大标量）
   unsigned char* cp_copies[64];         // char_p 实参的 C 拷贝（调用后释放）
   int ncp = 0;
-// 报错前先放掉已做的拷贝（2026-11-26，审核报告高危 36：报错走 longjmp、跳过其后的释放）。
-// 两类报错通道各一个宏；本函数以下的 raise 点一律经由它们
 #define CT_CALL_FAIL(...) do { for (int j = 0; j < ncp; j++) free(cp_copies[j]); \
                                api->raise(vm, __VA_ARGS__); } while (0)
 #define CT_CALL_ARG_FAIL(...) do { for (int j = 0; j < ncp; j++) free(cp_copies[j]); \
                                    ct_raise_arg(api, vm, __VA_ARGS__); } while (0)
 
-  // 先一次性快照 argtypes / args 并解析 ffi_type（第二轮审核 Reg-5）：
-  // 原两趟各自再调 getitem，自定义 at_list 两趟返回不同类型可同时跳过两趟，留未初始化 av[i] 进 ffi_call
+  // 先一次性快照 argtypes / args 并解析 ffi_type
   for (uint32_t i = 0; i < n; i++) {
     int err = 0;
     pyl_value tv = api->getitem(vm, at_list, api->new_int(vm, (int64_t)i), &err);
@@ -718,8 +679,7 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     if (err) CT_CALL_FAIL("call_function: args read failed");
   }
 
-  // 两趟编组：第一趟只做标量实参（转换助手 ct_arg_float / ct_store_int 自己会抛错——此时还没有
-  // 任何拷贝可漏），第二趟做结构体 / 指针 / 宽字符串实参（会分配拷贝；报错点都带清理）
+  // 两趟编组：第一趟只做标量实参（转换助手 ct_arg_float / ct_store_int 自己会抛错——此时还没有任何拷贝可漏）
   for (int pass = 0; pass < 2; pass++)
   for (uint32_t i = 0; i < n; i++) {
     int64_t k = ks[i];
@@ -731,8 +691,6 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
       // struct 实参（按值）：脚本已归一为缓冲 addr（实例持盒保活）
       int64_t badr = 0;
       if (a == PYL_NONE) {
-        // None 不是合法的按值结构体实参（公共 API 在脚本层已挡住；直接调本入口时此前落成
-        // 地址 0——ffi_call 从 NULL 拷贝结构体，确定性崩溃；2026-11-26，审核报告高危 36）
         CT_CALL_ARG_FAIL("call_function: arg %u expected struct/array instance argument", i);
       } else {
         int aok = 0;
@@ -773,8 +731,7 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
         av[i] = scratch[i];
       }
     } else if (k == K_CP || k == K_PTR) {
-      // 指针族实参：None→NULL；bytes→NUL 结尾 C 拷贝（即读即拷纪律，调用毕释放）；
-      // int→裸地址（K_PTR 收 bytes 为 CPython void*/char* 实参的 bytes 自动转换）
+      // 指针族实参：None→NULL
       if (a == PYL_NONE) {
         *(uintptr_t*)scratch[i] = 0;
         av[i] = scratch[i];
@@ -884,8 +841,7 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   return PYL_NONE;
 }
 
-// make_bytes_box(bytes) → [box, addr]：NUL 结尾 C 拷贝（c_char_p 字段/实例赋值通道——
-// VM bytes 数据指针无稳定地址 API，拷贝语义对不可变 bytes 等价）
+// make_bytes_box(bytes) → [box, addr]
 static pyl_value f_make_bytes_box(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                                   int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
@@ -922,7 +878,7 @@ static pyl_value f_read_cstr(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   return api->new_bytes(vm, s, n);
 }
 
-// ---------------- CFUNCTYPE 回调（M4；仅 VM 线程内——外来线程裁定放弃）----------------
+// ---------------- CFUNCTYPE 回调 ----
 typedef struct {
   ffi_cif cif;
   ffi_closure* clo;
@@ -960,13 +916,7 @@ static void ct_clo_zero(const CtClo* c, void* ret) {
   }
 }
 
-// 蹦床（ffi 绑定形）：原始实参 → raw list → pcall(wrapper, callable, raw) → 按
-// rspec 写回 ret。异常 → stderr + 零返回（CPython 近似）。外来线程 → 只写零 +
-// stderr，绝不触碰 vm/api（裁定放弃多线程）。
-//
-// 外层只做三件事：线程检查 → 回调期间钉住本盒 → 调内层 → 解除（2026-11-26，审核报告
-// 致命 32：脚本在回调里丢掉 CFUNCTYPE 实例的最后一个引用并触发回收时，盒被扫即
-// ffi_closure_free + free(c)——返回后读 c->rspec 是释放后读，还会返回到已释放的蹦床代码）
+// 蹦床（ffi 绑定形）：原始实参 → raw list → pcall(wrapper, callable, raw) → 按rspec 写回 ret。
 static void ct_clo_run(CtClo* c, void* ret, void** args);
 
 static void ct_clo_bind(ffi_cif* cif, void* ret, void** args, void* ud) {
@@ -1083,8 +1033,7 @@ static void ct_clo_run(CtClo* c, void* ret, void** args) {
         int ok2 = 0;
         uint64_t src = api->as_int_u64(vm, av2, &ok2);
         if (ok2) {
-          // 按结构体实际大小清零：尺寸不是 1/2/4/8 的小结构体经隐藏指针返回，ret 是
-          // 调用方缓冲——原先固定 16 字节，越界写 16 - size 个字节（审核报告致命 32）
+          // 按结构体实际大小清零：尺寸不是 1/2/4/8 的小结构体经隐藏指针返回，ret 是调用方缓冲
           memset(ret, 0, t->ft.size);
           memcpy(ret, (void*)(uintptr_t)src, t->ft.size);
         }
@@ -1106,7 +1055,7 @@ static void ct_clo_run(CtClo* c, void* ret, void** args) {
   }
   if (out == PYL_NONE) return;  // 指针族 NULL
   int ok2 = 0;
-  // 按 libffi 闭包返回规范（High-14）：窄于 ffi_arg 的整数须按符号/零扩展写 ffi_sarg/ffi_arg；K_PTR 用 uintptr_t
+  // 按 libffi 闭包返回规范：窄于 ffi_arg 的整数须按符号/零扩展写 ffi_sarg/ffi_arg
   switch (c->rspec) {
     case K_I8:  { int64_t x = api->as_int(vm, out, &ok2); if (ok2) *(ffi_sarg*)ret = (ffi_sarg)(int8_t)x; break; }
     case K_I16: { int64_t x = api->as_int(vm, out, &ok2); if (ok2) *(ffi_sarg*)ret = (ffi_sarg)(int16_t)x; break; }
@@ -1199,23 +1148,20 @@ static pyl_value f_make_closure(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   return out;
 }
 
-// long_size() → int：本机 C sizeof(long) 真值（LLP64/Win=4，LP64/POSIX=8）——
-// c_long 宽度的平台分派源（2026-11-24：替代脚本侧硬编码 4 字节）
+// long_size → int：本机 C sizeof(long) 真值（LLP64/Win=4，LP64/POSIX=8）——c_long 宽度的平台分派源
 static pyl_value f_long_size(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                              int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)nargs; (void)kw; (void)user; (void)vm;
   return api->new_int(vm, (long long)sizeof(long));
 }
 
-// ---------------- wchar 族（2026-11-24：c_wchar/c_wchar_p；K_WCHAR=13 / K_WCP=14）----------------
-// 平台真值：Win wchar_t=2B(UTF-16 码元)，POSIX=4B(UTF-32)。转码器内嵌（UTF-8 ↔ 宿主
-// wchar），str 实参/返回/字段读写全链走此通道；调用期拷贝经 wcp_copies 释放。
+// ---------------- wchar 族 ----
+// 平台真值：Win wchar_t=2B(UTF-16 码元)，POSIX=4B(UTF-32)。
 
 // K_WCHAR=13 / K_WCP=14 已并入顶部枚举（勿重复声明）
 static int ct_wchar_is_2(void) { return sizeof(wchar_t) == 2; }
 
-// UTF-8 → wchar 缓冲（NUL 终止）。out=NULL 时仅计需多少单元（不含终止符）。
-// 返回 -1 = 非法 UTF-8；否则写入单元数（不含终止符）。
+// UTF-8 → wchar 缓冲（NUL 终止）。
 static int64_t ct_utf8_to_wchar(const char* s, size_t n, wchar_t* out, size_t cap) {
   int64_t cnt = 0;
   size_t i = 0;
@@ -1258,12 +1204,8 @@ static int64_t ct_utf8_to_wchar(const char* s, size_t n, wchar_t* out, size_t ca
   return cnt;
 }
 
-// wchar 缓冲 → UTF-8 Str（语言侧字符串恒 UTF-8）。len = 单元数（不含终止符）。
-// 返回 malloc 的 UTF-8 串（*out_n 出参），失败 NULL。
+// wchar 缓冲 → UTF-8 Str（语言侧字符串恒 UTF-8）。
 static char* ct_wchar_to_utf8(const wchar_t* w, int64_t len, size_t* out_n) {
-  // 最坏：UTF-16 下每单元 3 字节（代理对合并后 4 字节/2 单元）；UTF-32（POSIX 的
-  // wchar_t 是 4 字节）下每个非 BMP 码点占 1 个单元、写 4 字节——按 4 字节/单元分配
-  //（审核报告致命 32：原先 len*3+1，UTF-32 下每有一个非 BMP 码点溢出 1 字节）
   size_t cap = (size_t)(len * 4 + 1);
   char* buf = (char*)malloc(cap);
   if (!buf) return NULL;
@@ -1355,7 +1297,7 @@ static pyl_value f_read_wstr(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   return out;
 }
 
-// ---------------- 模块入口 ----------------
+// ---------------- 模块入口 ----
 pyl_value pyl_module__ctypes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                              int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)nargs; (void)kw; (void)user;
@@ -1369,8 +1311,8 @@ pyl_value pyl_module__ctypes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   api->module_set(vm, m, "make_struct", api->new_function(vm, f_make_struct, NULL));
   api->module_set(vm, m, "getfield", api->new_function(vm, f_getfield, NULL));
   api->module_set(vm, m, "setfield", api->new_function(vm, f_setfield, NULL));
-  api->module_set(vm, m, "setfields_many", api->new_function(vm, f_setfields_many, NULL));   // B1
-  api->module_set(vm, m, "getfields_many", api->new_function(vm, f_getfields_many, NULL));   // B1
+  api->module_set(vm, m, "setfields_many", api->new_function(vm, f_setfields_many, NULL));
+  api->module_set(vm, m, "getfields_many", api->new_function(vm, f_getfields_many, NULL));
   api->module_set(vm, m, "read_bytes", api->new_function(vm, f_read_bytes, NULL));
   api->module_set(vm, m, "write_bytes", api->new_function(vm, f_write_bytes, NULL));
   api->module_set(vm, m, "memset_addr", api->new_function(vm, f_memset_addr, NULL));

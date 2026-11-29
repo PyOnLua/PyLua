@@ -1,8 +1,4 @@
-// unicase.cpp — Unicode 大小写映射/判定查询（v0.12 偏差#5：str upper/lower/
-// capitalize/swapcase/title 与 isupper/islower/istitle 的码点级底座）。
-// 表由 tools/gen_case_tables.py 从 CPython 生成（case_tables.inc，vendored）；
-// 查询全部二分（段表按 start 有序；例外表按 cp 有序）。full 映射（ß→SS 等多字符
-// 展开）优先于单点映射——CPython str.upper/lower 即 full case mapping 语义。
+// unicase.cpp — Unicode 大小写映射/判定查询。
 #include "../pyl.h"
 #include "case_tables.inc"
 
@@ -129,4 +125,3 @@ bool pyl_uni_case_cased(uint32_t cp) {
 }
 
 }  // namespace pyl
-

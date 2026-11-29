@@ -46,8 +46,8 @@ enum NK : uint8_t {
   NK_Del,                                  // a=target
   NK_Pair,                                 // dict 字面量键值对 a=k b=v
   NK_ArgDef,                               // 参数定义：str=name; b=默认值(可null); flags bit0 vararg bit1 kwarg
-  NK_Walrus,                               // (x := expr)：赋值表达式（v0.7）；a=目标名 b=值，值为表达式结果
-  // 模式匹配（v0.4；match/case 为软关键字——lexer 仍出 NAME，parser 语境判定）
+  NK_Walrus,
+  // 模式匹配
   NK_Match,                                // a=主体(求值一次)；kids=NK_Case
   NK_Case,                                 // a=模式 b=守卫(可null) kids=体
   NK_PatOr,                                // p1|p2：kids=备选模式（主体绑定仅最后位置模式）
@@ -55,17 +55,15 @@ enum NK : uint8_t {
   NK_PatMap,                               // 映射 {"k":p}：names=字面量键 kids=值模式（部分匹配）
   NK_ClassPat,                             // 类模式 Point(x=0)：a=类名(点分)；names=属性 kids=模式
   NK_PatAs,                                // as 模式 p as name：a=内层模式 str=捕获名（case 顶层专属）
-  NK_Bytes,                                // bytes 字面量（v0.10）：str=字节序列（lexer 已解码转义）
-  NK_Ann,                                  // 注解语句 name: T [= v]（typing 轮阶段 5，PEP 649）：str=名；
-                                            // a=注解表达式；b=值表达式（可null）；ann_src=注解源码原文
-  NK_TypeAlias,                            // 类型别名语句 type X[T, …] = 值（阶段 6，PEP 695）：str=名；a=值
-                                            // 表达式；tparams=类型参数表（右值惰性：codegen 编成 thunk）
+  NK_Bytes,
+  NK_Ann,
+  NK_TypeAlias,
 };
 
 struct Node {
   NK kind;
   uint32_t line = 0;
-  uint16_t col = 0;    // 起始列（诊断链路：Node→FnState.cur_col→Proto.cols，v0.4）
+  uint16_t col = 0;
   int op = 0;          // Pop id / 增强赋值 op / BoolOp 关键字
   int64_t ival = 0;
   double dval = 0;
@@ -81,22 +79,17 @@ struct Node {
   std::vector<int> ops;      // Compare 运算符序列
   std::vector<FStrPart> fparts;  // NK_FStr 部件
   bool star = false, dstar = false;  // 调用 */**、函数形参 */**、解包赋值目标 *x、或 NK_Comp 生成器标志
-  bool unpack = false;               // 表达式/调用实参/容器显示位的 * 展开标志（与 NK_Comp.star 解耦：
-                                     // 避免 f(*[x for ...])、[(y for y in ...)]、{(y for ...): 1} 等把
-                                     // 生成器标志 star 误判为星号解包）
-  bool kwarg = false;                // 调用实参是 name=value 的值节点（名字在 NK_Call::names，按出现序）。
-                                     // 独立标记：关键字实参可以出现在 *xs / **d 之前（2026-11-25）
+  bool unpack = false;               // 表达式/调用实参/容器显示位的 * 展开标志（与 NK_Comp.star 解耦：避免 f(*[x for ...])、[(y for y in ...)]、{(y for ...): 1} 等把生成器标志 star 误判为星号解包）
+  bool kwarg = false;
   bool paren_tuple = false;  // 显式括号 tuple（单元素 (x,)）；NK_Comp 上复用为 dict comp 标志
   bool setlike = false;      // NK_Comp：集合推导式标志
   bool async_fn = false;     // NK_Def：async def
-  bool async_stmt = false;   // NK_With/NK_For：async with/for（v0.12）
-  Node* ann = nullptr;       // 注解表达式（typing 轮阶段 5，PEP 649）：NK_ArgDef（形参注解）/ NK_Def（返回
-                             // 注解）/ NK_Ann（同 a）。编译成"注解 thunk"——取 __annotations__ 时才求值
+  bool async_stmt = false;
+  Node* ann = nullptr;
   Str* ann_src = nullptr;    // 注解源码原文（与 ann 配对——源码串格式 Format.STRING 的数据来源）
-  bool posonly = false;      // NK_ArgDef：`/` 之前的位置形参（仅位置，PEP 570；typing 轮阶段 6）
-  std::vector<Node*> tparams;  // NK_Def / NK_Class：类型参数表（PEP 695）。每项是 NK_ArgDef：str=名，
-                               // star=TypeVarTuple（*Ts），dstar=ParamSpec（**P），a=上界（可null），b=默认值（可null）
-  Str* annot = nullptr;      // NK_Def（v0.12）：注解源码串（ 分隔 name/src 对，含 return）（v0.8——协程函数，调用产 coroutine；await 语法仅其体内合法）
+  bool posonly = false;
+  std::vector<Node*> tparams;  // NK_Def / NK_Class：类型参数表（PEP 695）
+  Str* annot = nullptr;
 };
 
 struct NodeArena {

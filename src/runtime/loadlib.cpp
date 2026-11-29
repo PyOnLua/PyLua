@@ -1,21 +1,4 @@
-// loadlib.cpp — 二进制扩展库（.pil）：loadlib 内建 + pyl_ApiV1 实现 + T_PLUGIN
-// 对象构造 + 插件入口包装。语义仿 Lua 5.4 package.loadlib（ABI 契约全文见
-// host/pylua_ext.h 头注）。
-//
-// trampoline 架构：脚本侧拿到的可调用值是 T_NATIVE{fn=ext_trampoline,
-// user=ExtFn 盒}；调用时转发到插件 pyl_cfun_t（api 表首参传入），并保存/恢复
-// vm.ext_* 帧上下文（api->arg/nargs/kwarg 数据源；嵌套"插件→pcall→脚本→插件"
-// 经保存/恢复自然形成栈式切换）。ExtFn 盒 immortal malloc：库永不卸载 → 函数
-// 指针恒有效，每个导出函数几字节、进程级不释放（docs/插件开发.md 契约）。
-//
-// 保护式 api（truth/len/getattr/getitem/setattr/setitem/pcall）：经临时 thunk
-// Native + pyl_pcall 实现——异常被 setjmp 拦下经 err 出参带回（异常对象为返回
-// 值），longjmp 不穿插件帧（插件可能持有需清理的 C 资源）。
-//
-// pin 纪律（规则 a）：分配性/执行脚本性 api 函数入口 pin 全部 pyl_value 参数、
-// 出口 unpin。现状 gc_check 仅在 VM 指令边界（gc_alloc/容器写本身不触发 GC，
-// 真实安全点只有 pcall 族）——pin 是对未来调用点演进的保险带与对插件文档
-// 契约的兑现，开销两次栈槽写。
+// loadlib.cpp — 二进制扩展库（.pil）：loadlib 内建 + pyl_ApiV1 实现 + T_PLUGIN对象构造 + 插件入口包装。
 #include "../pyl.h"
 
 #include <cstdio>
@@ -44,9 +27,6 @@ Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   vm.ext_args_base = args_base;
   vm.ext_nargs = nargs;
   vm.ext_kw = kw;
-  // 本地落点（2026-11-26，审核报告致命 31）：插件直接 api->raise / raise_value 会 longjmp
-  // 跳过下方的恢复，ext_* 残留本帧的值——外层插件（经 api->pcall 调到本函数的那一层）随后
-  // 用 x_arg / x_kwarg 读到已弹帧的栈基址与不再被挂根的 kw 字典。落地先恢复再重抛
   jmp_buf jb;
   jmp_buf* volatile saved = vm.recover;
   Coroutine* volatile co0 = vm.co;
@@ -77,7 +57,7 @@ Native* make_ext_native(VM& vm, void* fn, void* user, const char* name) {
   if (!e) pyl_error(vm, EXC_RUNTIME, "loadlib: out of memory");
   e->fn = fn;
   e->user = user;
-  // 先清字段（gc_alloc 不清零）；到入表之间只有分配——不是 GC 点，无需挂根（2026-11-25 起）
+  // 先清字段（gc_alloc 不清零）；到入表之间只有分配——不是 GC 点，无需挂根
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
   n->name = nullptr;
   n->name = pyl_str_c(vm, name ? name : "extfn");
@@ -110,7 +90,7 @@ static Value t_setitem(VM& vm, uint32_t ab, int, Dict*) {
 }
 
 static Native* make_thunk(VM& vm, NativeFn fn) {
-  // B 级（2026-11-23）：构造窗挂根 + 先清字段（prot_call 注释已知情，thunk 自身补齐）
+  // B 级：构造窗挂根 + 先清字段（prot_call 注释已知情，thunk 自身补齐）
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
   n->name = nullptr;
   n->name = pyl_str_c(vm, "__ext_thunk__");
@@ -119,10 +99,7 @@ static Native* make_thunk(VM& vm, NativeFn fn) {
   return n;
 }
 
-// 保护执行 thunk(a[0..n])：rc=0 out=结果；rc=1 out=异常对象（不 longjmp 穿插件帧）。
-// 传不钉（2026-11-25）：实参与 thunk 只作为实参传给 pyl_pcall——入口先压栈成根；
-// make_thunk 只分配不重入。此前"先 pin 实参（规则 a）"的句柄数组与 thunk pin 退役。
-// 上界防御（2026-11-23）：现调用面恒 n≤3（t_* thunk 族）——防未来 api 扩展无声踩栈
+// 保护执行 thunk(a[0..n])：rc=0 out=结果
 static pyl_value prot_call(VM& vm, NativeFn thunk, const Value* a, int n, int* rc) {
   if (n < 0 || n > 3) {
     *rc = 1;
@@ -136,7 +113,7 @@ static pyl_value prot_call(VM& vm, NativeFn thunk, const Value* a, int n, int* r
 
 // ================= pyl_ApiV1 实现 =================
 
-// —— 实参（仅在本函数/入口调用内有效；实参区在协程栈上有根）——
+// —— 实参（仅在本函数/入口调用内有效；实参区在协程栈上有根）
 static pyl_value x_arg(pyl_vm* v, int i) {
   VM& vm = as_vm(v);
   if (i < 0 || (uint32_t)i >= (uint32_t)vm.ext_nargs) return PYL_UNDEF;
@@ -151,7 +128,7 @@ static pyl_value x_kwarg(pyl_vm* v, const char* name) {
   return PYL_UNDEF;
 }
 
-// —— 类型与判定 ——
+// —— 类型与判定
 static int x_typeof(pyl_vm*, pyl_value val) {
   Value x = val;
   if (x == VAL_NONE) return PYL_T_NONE;
@@ -172,7 +149,6 @@ static int x_typeof(pyl_vm*, pyl_value val) {
     case T_TYPE: return PYL_T_TYPE;
     case T_INSTANCE: return PYL_T_INSTANCE;
     case T_PLUGIN: return PYL_T_PLUGIN;
-    // 装盒的整数（超出 48 位的整数与全部 bigint 都是 T_INT64 / T_BIGINT 对象；2026-11-26，审核报告高危 35）
     case T_INT64: case T_BIGINT: return PYL_T_INT;
     default: return PYL_T_OTHER;
   }
@@ -191,7 +167,7 @@ static int x_truth(pyl_vm* v, pyl_value val, int* err) {
   return pyl_truthy(vm, x) ? 1 : 0;  // 内建类型真值（不执行脚本、永不抛错）
 }
 
-// —— 构造 ——
+// —— 构造
 static pyl_value x_new_int(pyl_vm* v, int64_t i) { return pyl_int(as_vm(v), i); }
 static pyl_value x_new_int_u64(pyl_vm* v, uint64_t u) {  // v2：u64 全正域（超域升 bigint）
   VM& vm = as_vm(v);
@@ -238,7 +214,6 @@ static pyl_value x_new_dict(pyl_vm* v) { return v_ptrv(pyl_new_dict(as_vm(v))); 
 static pyl_value x_new_module(pyl_vm* v, const char* name) {
   VM& vm = as_vm(v);
   // 先清字段（gc_alloc 不清零）；到返回之间只有分配——不是 GC 点，无需挂根
-  //（2026-11-25 起；插件 API 面，宿主随时可调）
   Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
   m->name = nullptr;
   m->globals = nullptr;
@@ -260,7 +235,7 @@ static pyl_value x_new_object(pyl_vm* v, const pyl_obj_hooks* hooks, void* self)
   return v_ptrv(po);
 }
 
-// —— 写侧（类型违约直接抛错——Lua arg error 语义；参数自动 pin 规则 a）——
+// —— 写侧（类型违约直接抛错——Lua arg error 语义；参数自动 pin 规则 a）
 static int x_list_push(pyl_vm* v, pyl_value l, pyl_value val) {
   VM& vm = as_vm(v);
   if (!(v_is_ptr(l) && v_ptr(l)->tt == T_LIST))
@@ -272,8 +247,7 @@ static int x_dict_set(pyl_vm* v, pyl_value d, pyl_value k, pyl_value val) {
   VM& vm = as_vm(v);
   if (!(v_is_ptr(d) && v_ptr(d)->tt == T_DICT))
     pyl_error(vm, EXC_TYPE, "dict_set: not a dict");
-  // 插件实参可能仅存插件 C 局部：d/k/val 跨 dict_set 内部的重入（实例键 __hash__/__eq__）
-  // 保活——内核原语不承诺替调用方保活实参，这里必须留根
+  // 插件实参可能仅存插件 C 局部：d/k/val 跨 dict_set 内部的重入（实例键 __hash__/__eq__）保活——内核原语不承诺替调用方保活实参，这里必须留根
   PinGuard p1(vm, d);
   PinGuard p2(vm, k);
   PinGuard p3(vm, val);
@@ -310,12 +284,12 @@ static int x_setitem(pyl_vm* v, pyl_value obj, pyl_value key, pyl_value val,
   return rc ? -1 : 0;
 }
 
-// —— 读侧（指针有效期至下次 api 调用）——
+// —— 读侧（指针有效期至下次 api 调用）
 static const char* x_str_data(pyl_vm*, pyl_value val, size_t* n) {
   if (n) *n = 0;
   if (!(v_is_ptr(val) && v_ptr(val)->tt == T_STR)) return nullptr;
   Str* s = (Str*)v_ptr(val);
-  if (n) *n = s->len;  // 字节数口径（len() 是字符数口径——头注双口径警告）
+  if (n) *n = s->len;  // 字节数口径（len 是字符数口径——头注双口径警告）
   return s->data;      // 恒 NUL 结尾（string.cpp 分配契约）
 }
 static const void* x_bytes_data(pyl_vm* v, pyl_value val, size_t* n) {
@@ -324,8 +298,7 @@ static const void* x_bytes_data(pyl_vm* v, pyl_value val, size_t* n) {
     if (n) *n = v_bl_len(val);
     return v_bl_data(val);
   }
-  // memoryview 轮：视图同收。ABI 面无报错通道——released/非连续一律 nullptr（插件按
-  // "不接受"处理，与其它非字节类型同径）；正常视图零拷贝直通
+  // memoryview 轮：视图同收。
   if (v_is_memview(val)) {
     VM& vm = as_vm(v);
     const uint8_t* p = nullptr;  // R12
@@ -374,20 +347,17 @@ static int64_t x_len(pyl_vm* v, pyl_value val, int* err) {
 }
 static pyl_value x_getattr(pyl_vm* v, pyl_value obj, const char* name, int* err) {
   VM& vm = as_vm(v);
-  // err 是入出参：成功路径也要清零（2026-11-26，审核报告高危 35——原先只在出错时置 1，
-  // 调用方复用同一个变量时上一轮的 1 会把本次成功误判成失败；同文件 x_truth / x_len / x_pcall 同口径）
   if (err) *err = 0;
   if (!name || !*name) { if (err) *err = 1; return PYL_NONE; }
   Value a[2] = {obj, v_ptrv(pyl_str_new(vm, name, (uint32_t)strlen(name), false))};
   int rc;
   Value out = prot_call(vm, t_getattr, a, 2, &rc);
   if (rc && err) *err = 1;
-  return out;  // rc=1 → out=异常对象（err 统一"抛错中"语义：AttributeError 与
-               // getter 内其它异常不区分——需区分时对返回值查 __class__；docs）
+  return out;
 }
 static pyl_value x_getitem(pyl_vm* v, pyl_value obj, pyl_value key, int* err) {
   VM& vm = as_vm(v);
-  if (err) *err = 0;  // 同上
+  if (err) *err = 0;
   Value a[2] = {obj, key};
   int rc;
   pyl_value out = prot_call(vm, t_getitem, a, 2, &rc);
@@ -395,14 +365,12 @@ static pyl_value x_getitem(pyl_vm* v, pyl_value obj, pyl_value key, int* err) {
   return out;
 }
 
-// —— 调用与抛错 ——
+// —— 调用与抛错
 static pyl_value x_pcall(pyl_vm* v, pyl_value fn, const pyl_value* args, int n,
                          int* err) {
   VM& vm = as_vm(v);
   if (n < 0 || n > 4096) { if (err) *err = 1; return PYL_NONE; }
   if (n && !args) { if (err) *err = 1; return PYL_NONE; }
-  // fn 与全部 args 在 pyl_pcall 入口复制入协程栈（成根）之前没有 GC 点——分配点不是
-  // GC 点，无需逐个 pin 预挂根（2026-11-25；原"规则 a"的 pin 数组随之退役）
   Value out;
   int rc = pyl_pcall(vm, fn, (Value*)args, (uint32_t)n, &out);
   if (err) *err = rc;
@@ -421,7 +389,7 @@ static void x_raise_value(pyl_vm* v, pyl_value exc) {
   pyl_throw(as_vm(v), exc);  // v2：抛既有异常对象（noreturn——同 x_raise 调用点纪律）
 }
 
-// —— 生命周期 ——
+// —— 生命周期
 static int x_pin(pyl_vm* v, pyl_value val) {
   return (int)gc_pin(as_vm(v), val);
 }
@@ -447,8 +415,7 @@ const pyl_ApiV1 pyl_ext_api_v1 = {
 };
 
 // ---- loadlib(path, symbol) 内建 ----
-//   f = loadlib("x.pil", "pyl_module_x") → 可调用（调用执行入口）
-//   loadlib("x.pil", "*")                → 仅加载链接，返回 True（Lua 语义）
+// f = loadlib("x.pil", "pyl_module_x") → 可调用（调用执行入口）loadlib("x.pil", "*")                → 仅加载链接，返回 True（Lua 语义）
 static Value n_loadlib(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs != 2 ||
       !(v_is_ptr(vm.co->stack[args_base]) && v_ptr(vm.co->stack[args_base])->tt == T_STR) ||
@@ -467,8 +434,7 @@ static Value n_loadlib(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!fn)
     pyl_error(vm, EXC_IMPORT, "loadlib: symbol '%s' not found in library '%s'",
               sym->data, path->data);
-  // ABI 版本探测（可选符号；未导出视为 v1）。v2 起门放宽为 plugin ≤ host 放行
-  //（表尾追加单调向后兼容）；plugin 更新于宿主才拒载
+  // ABI 版本探测（可选符号；未导出视为 v1）。
   void* vfn = pyl_dylib_sym(lib, "pyl_abi_version");
   if (vfn) {
     int pv = ((int (*)(void))vfn)();
@@ -485,10 +451,8 @@ Value pyl_ext_wrap_entry(VM& vm, void* fn, void* user, const char* name) {
   return v_ptrv(make_ext_native(vm, fn, user, name));
 }
 
-// v0.12：new_module 的注册版兄弟（pyl.h 既有声明落地——创建并注册进 vm.modules，
-// 宿主/native 层建模块的统一入口；x_new_module 为"只建不注册"变体）
 Value native_register_module(VM& vm, const char* modname) {
-  // B 级（2026-11-23）：构造窗挂根 + 先清字段（宿主建模块统一入口）
+  // B 级：构造窗挂根 + 先清字段（宿主建模块统一入口）
   Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
   m->name = nullptr;
   m->globals = nullptr;

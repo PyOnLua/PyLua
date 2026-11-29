@@ -1,20 +1,4 @@
-// serialize.cpp — 对象序列化 native 底座（v0.11 迁自 prelude SERIALIZE_SRC 脚本库）。
-// 格式（文本，类 bencode 扩展；无 eval，纯结构化）——协议 v2：s<len:> 长度改
-// **字节**口径（脚本版为字符数；非 ASCII str 的长度数字变化，两端同版本自洽，
-// threads 消息瞬态无存量档，185 期望经核对不受影响）：
-//   N None · T/F bool · i<十进制>e int(任意精度) · f<len>:<repr>e float(repr 往返)
-//   s<字节>:<utf8> str · l..e list · u..e tuple · d<k><v>...e dict · S..e set · Z..e frozenset
-//   U<字节>:<utf8> u32str（2026-11-24 u32str 轮：正文文法同 str，读回重建为 u32str——往返保型；
-//   旧二进制遇 'U' 报 bad tag）
-//   B<n>:<hex> bytes · A<n>:<hex> bytearray · Ri<a>ei<b>ei<c>ee range
-//   C<类名> <state>e 实例（__getstate__ 产 state；loads 经 classes 注册表：
-//   cls() 无参构造 + __setstate__(state) 还原；refs 先压后 setstate——循环引用）
-//   r<idx>e 回引（memo 根：list/dict/set/实例；tuple/frozenset/range 不可变不作根）
-// 错误消息格式与脚本版一致（"serialize: <msg> at <pos>"，pos 为字节偏移）。
-// GC 纪律：编解码递归大量分配 + __getstate__/__setstate__/cls() 回调跑用户脚本
-// → 两入口 gc.freeze++ 包裹；任何 pyl_error/回调异常 longjmp 统一落入口本地
-// setjmp：freeze-- + （dumps 侧 pyl_sb_cleanup 半成品缓冲）+ 重抛（2026-11-22
-// 审计：原散点解冻覆盖不了回调抛错，freeze 卡 >0 即该 VM 永久禁 GC）。
+// serialize.cpp — 对象序列化 native 底座。
 
 #include "../pyl.h"
 #include <cstring>
@@ -31,7 +15,7 @@ namespace {
 
 #define SR_ARG(i) (vm.co->stack[args_base + (i)])
 
-// ---------------- 编码器 ----------------
+// ---------------- 编码器 ----
 struct SerEnc {
   VM& vm;
   StrBuf sb;
@@ -41,8 +25,7 @@ struct SerEnc {
   explicit SerEnc(VM& v) : vm(v) { sb.init(); }
 
   [[noreturn]] void fail_type(const char* t) {
-    // 【审计 P1 2026-11-22】freeze/缓冲清理统一交入口 setjmp 落地（pyl_sb_cleanup
-    // + freeze--）：此处散点解冻与落地并存会双重递减
+    // 【审计 P1 2026-11-22】freeze/缓冲清理统一交入口 setjmp 落地（pyl_sb_cleanup + freeze--）：此处散点解冻与落地并存会双重递减
     pyl_error(vm, EXC_TYPE, "cannot serialize %s", t);
   }
   void put_i64(int64_t x) {  // 十进制（i..e / R 段 / num 前缀复用）
@@ -80,8 +63,7 @@ struct SerEnc {
     if (v == VAL_TRUE) { sb.putc1(vm, 'T'); depth--; return; }
     if (v == VAL_FALSE) { sb.putc1(vm, 'F'); depth--; return; }
     if (v_is_double(v)) {  // f<len>:<repr>（无终结 e，协议同脚本版）。
-      // freeze 下分配的堆指针全程有效——不 pin（pin+读回模式在 O2 下有 UB 表现，
-      // 曾致 int/bigint 路径段错误；debug 不现）
+      // freeze 下分配的堆指针全程有效——不 pin（pin+读回模式在 O2 下有 UB 表现，曾致 int/bigint 路径段错误；debug 不现）
       sb.putc1(vm, 'f');
       Str* r = dbl_repr(vm, v_dbl(v));
       put_strbody(r);
@@ -100,8 +82,7 @@ struct SerEnc {
     if (v_is_bigint(v)) {  // 大数：十进制串（同脚本版 str(v)）
       sb.putc1(vm, 'i');
       Str* s = pyl_strvalue(vm, v);
-      // PinGuard（2026-11-24 csv 轮审计）：转码产物 fresh 无根——op 只钉 v 不钉产物，
-      // sb.put 扩容窗（同 T_U32STR 分支 up 先例）
+      // PinGuard：转码产物 fresh 无根——op 只钉 v 不钉产物，sb.put 扩容窗（同 T_U32STR 分支 up 先例）
       sb.put(vm, s->data, s->len);
       sb.putc1(vm, 'e');
       depth--;
@@ -109,8 +90,7 @@ struct SerEnc {
     }
     if (!v_is_ptr(v)) { depth--; fail_type(pyl_type_name(vm, v)); }
     GCObject* o = v_ptr(v);
-    // L3 守卫化（余量迁移轮③）：逐层析构保 O(depth) 槽位——勿改入口水位式：
-    // 宽结构（长列表逐元素 pin）会把槽位放大到 O(值数)，可撞 PYL_MAX_STACK
+    // L3 守卫化（余量迁移轮③）：逐层析构保 O(depth) 槽位——勿改入口水位式：宽结构（长列表逐元素 pin）会把槽位放大到 O(值数)，可撞 PYL_MAX_STACK
     [[maybe_unused]] PinGuard op(vm, v);  // 递归编子元素期间保活（回调/分配可触发 GC）
     auto memoed = [&]() {
       auto it = memo.find(o);
@@ -123,13 +103,13 @@ struct SerEnc {
         sb.putc1(vm, 's');
         put_strbody((Str*)o);
         break;
-      case T_DECIMAL: {  // v0.15：'D' + sci 字符串（len:body——精确往返；NaN/Inf 同串）
+      case T_DECIMAL: {
         sb.putc1(vm, 'D');
         Str* ds = dec_to_str(vm, (Decimal*)o);  // 当前 ctx capitals——读回重建同值
         put_strbody(ds);
         break;
       }
-      case T_U32STR: {  // 2026-11-24 u32str 轮：'U' + UTF-8 正文（文法同 's'——往返保型）
+      case T_U32STR: {
         sb.putc1(vm, 'U');
         Str* us = pyl_u32str_to_str(vm, (U32Str*)o);
         put_strbody(us);
@@ -145,7 +125,7 @@ struct SerEnc {
         put_hex(b->data, b->size);
         break;
       }
-      case T_ARRAY: {  // 2026-11-28 批次3b：'y' + 型码字符 + hex 数据面
+      case T_ARRAY: {
         Array* a = (Array*)o;
         sb.putc1(vm, 'y');
         sb.putc1(vm, arr_typecode_char(a));
@@ -184,8 +164,6 @@ struct SerEnc {
         sb.putc1(vm, 'd');
         for (uint32_t i = 0; i < d->esize; i++) {  // nokeep: 入口已 gc.freeze，窗内不发生回收
           if (d->entries[i].k == VAL_UNDEF) continue;
-          // 键、值按位拷出（2026-11-25，审核报告"致命 10"）：enc(键) 会跑用户 __getstate__，
-          // 其间字典可能被改写、重排——原先之后还按旧下标取 entries[i].v，编出别的条目的值
           Value ek = d->entries[i].k, ev = d->entries[i].v;
           enc(ek);
           enc(ev);
@@ -232,7 +210,7 @@ struct SerEnc {
   }
 };
 
-// ---------------- 解码器（前缀文法递归下降）----------------
+// ---------------- 解码器（前缀文法递归下降） ----
 struct SerDec {
   VM& vm;
   const char* s;
@@ -270,7 +248,7 @@ struct SerDec {
     i = j;
     return (uint32_t)r;
   }
-  // i 标记体：[+-]?数字+ 'e' —— i64 域内直取，超界升 bigint（脚本版 int() 同梯升）
+  // i 标记体：[+-]?数字+ 'e' —— i64 域内直取，超界升 bigint（脚本版 int 同梯升）
   Value dec_int() {
     uint32_t j = i;
     if (j < n && (s[j] == '-' || s[j] == '+')) j++;
@@ -303,11 +281,8 @@ struct SerDec {
     return (uint32_t)v;
   }
   Bytes* dec_hex(uint32_t nbytes) {
-    if (nbytes > 0x7FFFFFFFu) fail("length overflows input");  // A10：防 nbytes*2 回绕
+    if (nbytes > 0x7FFFFFFFu) fail("length overflows input");  // 防 nbytes*2 回绕
     if (nbytes * 2 > n - i) fail("length overflows input");
-    // 先校验全部十六进制位、再直接建结果对象（2026-11-26，审核报告高危 38）：原先先分配 nbytes 的
-    // 临时缓冲再逐位转换，坏数字抛错走 longjmp、跳过释放——每次泄漏 nbytes 字节（实测 100 次 2MB
-    // 的坏输入，私有内存 2MB → 212MB）。现在没有临时块可漏；对象分配失败时也还没有任何资源
     for (uint32_t k = 0; k < nbytes * 2; k++) (void)hex_val((uint8_t)s[i + k]);
     Bytes* b = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + nbytes);
     b->len = nbytes;
@@ -315,7 +290,7 @@ struct SerDec {
     for (uint32_t k = 0; k < nbytes; k++)
       b->data[k] = (char)(hex_val((uint8_t)s[i + 2 * k]) * 16 + hex_val((uint8_t)s[i + 2 * k + 1]));
     i += nbytes * 2;
-    b->hash = 0;  // 惰性（批次5B-B3）
+    b->hash = 0;
     return b;
   }
 
@@ -345,7 +320,7 @@ struct SerDec {
         i = at + ln;
         break;
       }
-      case 'U': {  // 2026-11-24 u32str 轮：u32str（正文 UTF-8，文法同 's'）
+      case 'U': {
         i++;
         auto [ln, at] = len_colon();
         Str* us = pyl_str_new(vm, s + at, ln, false);
@@ -353,7 +328,7 @@ struct SerDec {
         i = at + ln;
         break;
       }
-      case 'D': {  // v0.15：Decimal（sci 串精确重建；构造器走 str 形态）
+      case 'D': {
         i++;
         auto [ln, at] = len_colon();
         Str* ds = pyl_str_new(vm, s + at, ln, false);
@@ -378,7 +353,7 @@ struct SerDec {
         r = v_ptrv(b);
         break;
       }
-      case 'y': {  // 2026-11-28 批次3b：array（型码 + hex 数据面）
+      case 'y': {
         i++;
         char tc = s[i++];
         auto [ln, at] = len_colon();
@@ -417,8 +392,8 @@ struct SerDec {
       case 'l': {
         i++;
         List* l = pyl_new_list(vm);
-        [[maybe_unused]] PinGuard p(vm, v_ptrv(l));  // L3 守卫化：子元素递归期间保活（槽位恒指 l
-        refs.push_back(v_ptrv(l));  // 无再入改写——原防御性回写删除）
+        [[maybe_unused]] PinGuard p(vm, v_ptrv(l));  // L3 守卫化：子元素递归期间保活
+        refs.push_back(v_ptrv(l));  // 无再入改写——原防御性回写删除
         while (peek() != 'e') {  // nokeep: 入口已 gc.freeze，窗内不发生回收
           Value x = dec(classes);
           list_push(vm, l, x);
@@ -475,7 +450,7 @@ struct SerDec {
         if (!classes || !dict_get_str(vm, classes, cname, &cls) ||
             !v_is_ptr(cls) || v_ptr(cls)->tt != T_TYPE)
           fail("unknown class %.*s", (int)cname->len, cname->data);
-        PinGuard cp(vm, cls);  // L3 守卫化：cls()/setstate 期间保活；rebind 转持 obj
+        PinGuard cp(vm, cls);  // L3 守卫化：cls/setstate 期间保活；rebind 转持 obj
         Value obj = pyl_call(vm, cls, nullptr, 0);
         cp.rebind(obj);
         refs.push_back(obj);            // 先入 refs 后 setstate（循环引用）
@@ -499,17 +474,13 @@ struct SerDec {
   int depth = 0;
 };
 
-// ---------------- 模块入口（导出给 stdlib.cpp 挂接——new_module/mod_fn 为其内部
-// static；匿名 namespace 内的 SerEnc/SerDec 对本 TU 可见）----------------
+// ---------------- 模块入口（导出给 stdlib.cpp 挂接——new_module/mod_fn 为其内部static；匿名 namespace 内的 SerEnc/SerDec 对本 TU 可见）
 }  // namespace
 
 Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "dumps() takes exactly one argument");
   vm.gc.freeze++;
-  // 【审计 P1 2026-11-22】__getstate__ 可抛用户异常：longjmp 曾跳过 freeze-- →
-  // 该 VM 永久禁 GC（无界堆增长，release 尾声 teardown 段错误味）。本地 setjmp
-  // 落地统一解冻+重抛；半成品 sb 经登记链由 pyl_sb_cleanup 释放（不读本帧局部
-  // ——setjmp 后变更局部读值纪律）；enc/fail_type/深度检的散点解冻已并入落地
+  // 【审计 P1 2026-11-22】__getstate__ 可抛用户异常
   SerEnc e(vm);
   jmp_buf dz_jb;
   jmp_buf* volatile dz_saved = vm.recover;
@@ -537,7 +508,7 @@ Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
 }
 
-// ---- VM 级全局注册表（v0.11：loads 缺省类名→类映射；挂 builtins __ser_reg）----
+// ---- VM 级全局注册表 ----
 static Dict* ser_registry(VM& vm) {
   Value v;
   if (dict_get_str(vm, vm.builtins, pyl_str_c(vm, "__ser_reg"), &v) &&
@@ -571,8 +542,7 @@ Value pyl_ser_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Value sv = SR_ARG(0);
   if (!v_is_ptr(sv) || v_ptr(sv)->tt != T_STR)
     pyl_error(vm, EXC_TYPE, "loads expects str");
-  // classes 语义：显式提供即优先（白名单/覆盖——含显式 {} 空白名单）；
-  // 缺省（nargs==1 或 None）查 VM 级全局注册表（serialize.register 维护）
+  // classes 语义：显式提供即优先（白名单/覆盖——含显式 {} 空白名单）
   Dict* classes = nullptr;
   if (nargs == 2 && !v_is_none(SR_ARG(1))) {
     if (!v_is_ptr(SR_ARG(1)) || v_ptr(SR_ARG(1))->tt != T_DICT)
@@ -583,8 +553,6 @@ Value pyl_ser_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* s = (Str*)v_ptr(sv);
   SerDec d(vm, s->data, s->len);
   vm.gc.freeze++;
-  // 【审计 P1 2026-11-22 / High-16】cls()/__setstate__ 回调可抛：统一走 pyl_land_recover
-  // 恢复 recover/co/ci/stack_top/host_calls/pause_n/StrBuf，并解冻 + 释放 d.refs 堆缓冲
   jmp_buf dz_jb;
   jmp_buf* volatile dz_saved = vm.recover;
   Coroutine* volatile dz_co = vm.co;

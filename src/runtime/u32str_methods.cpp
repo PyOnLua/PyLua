@@ -1,10 +1,4 @@
-// u32str_methods.cpp — u32str 方法表（2026-11-24 u32str 轮）：str 的全部 37 个公开方法
-//（含 encode）的码点版——方法名集合与 str 逐一相等（套件 324 动态断言）。语义 = 同轮修正后
-// 的 str（zfill/ljust/rjust/center 宽度、strip(chars)、center 左补位规则均按 CPython），单位
-// 一律码点；文本实参接受 str（解到栈缓冲）或 u32str。
-// 结果一律定长 GC 分配（两段式 alloc→fill→finalize，零裸 malloc；两步之间无分配/重入
-// 点）；fresh 产物跨分配点按构造窗纪律挂根（Rooted/PinGuard）。
-// 调用约定同 methods.cpp：ARG(0) 恒为 self，真实参数自 ARG(1) 起。
+// u32str_methods.cpp — u32str 方法表：str 的全部 37 个公开方法（含 encode）的码点版——方法名集合与 str 逐一相等。
 
 #include "../pyl.h"
 #include "../nat_args.h"
@@ -17,9 +11,7 @@ static U32Str* as_u32(VM& vm, Value v, const char* who) {
   return (U32Str*)v_ptr(v);
 }
 
-// 文本实参归一：u32str 直指其 data；str 解码到栈缓冲（≤ U32_STACK_CPS 码点），超长落临时
-// u32str 并挂根（跨结果分配窗存活——析构摘根；longjmp 越过析构 = pin 槽残留，自愈契约）。
-// optional=true 时 None → present=false（split 的缺省分隔符形态）。非文本 → TypeError
+// 文本实参归一：u32str 直指其 data
 struct TArg : RootScope {  // 临时 u32str 的根由本对象的作用域持有（析构统一回收，不留句柄）
   VM& vm;
   const uint32_t* p = nullptr;
@@ -57,7 +49,7 @@ static inline bool u32_isws(uint32_t cp) {
   return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\v' || cp == '\f';
 }
 
-// ---- 大小写映射（str 的 case_put 族同语义：full 映射的 UTF-8 结果解回码点）----
+// ---- 大小写映射（str 的 case_put 族同语义：full 映射的 UTF-8 结果解回码点） ----
 // full 映射最多 3 码点（如 ﬄ→ffl）；写 out（容量 ≥3），返回写个数
 static uint32_t put_full(const char* fs, uint32_t fl, uint32_t* out) {
   uint32_t k = 0;
@@ -104,8 +96,7 @@ static bool has_cased_after(const uint32_t* q, const uint32_t* e) {
   return false;
 }
 
-// 单位置映射：mode 0=upper 1=lower 2=title 3=capitalize 4=swapcase。out==nullptr 只计数
-//（两遍定长：计数遍与填充遍走同一 emit——结果确定一致）
+// 单位置映射：mode 0=upper 1=lower 2=title 3=capitalize 4=swapcase。
 static uint32_t case_emit(const uint32_t* p, uint32_t n, uint32_t i, int mode, bool prev_cased,
                           uint32_t* out) {
   uint32_t cp = p[i];
@@ -177,7 +168,7 @@ static Value m_u32_rstrip(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return u32_strip_impl(vm, args_base, nargs, 2);
 }
 
-// ---- split 家族（str 同语义：sep 版带 maxsplit；空白版 ASCII 空白集）----
+// ---- split 家族（str 同语义：sep 版带 maxsplit；空白版 ASCII 空白集） ----
 static void u32_split_sep(VM& vm, List* out, const uint32_t* s, uint32_t n,
                           const uint32_t* sep, uint32_t sn, int64_t maxsplit) {
   uint32_t start = 0;
@@ -313,13 +304,13 @@ static Value m_u32_join(VM& vm, uint32_t args_base, int nargs, Dict*) {
   bool first = true;
   Value item;
   while (true) {
-    KeepRelease kr(vm);  // 保活表释放点（2026-11-25）：水位在本轮取值之前（piece 已进 parts）
+    KeepRelease kr(vm);
     if (!ig.next(&item)) break;
     Value piece;
     if (v_is_u32str(item)) {
       piece = item;
     } else {
-      // str.join 同形：非文本元素经 str() 转文本（两型一致的现状行为）
+      // str.join 同形：非文本元素经 str 转文本（两型一致的现状行为）
       Str* s = pyl_strvalue(vm, item);  // 可重入（实例 __str__）
       U32Str* t = pyl_u32str_from_str(vm, s);
       piece = v_ptrv(t);
@@ -344,10 +335,7 @@ static Value m_u32_join(VM& vm, uint32_t args_base, int nargs, Dict*) {
   pyl_u32str_finalize(out, w);
   return v_ptrv(out);
 }
-// insert_boundaries（2026-11-28 用户裁定新增，引擎专有方法，str 侧同日新增）：
-// 每个码点边界（含两端，共 len+1 槽）插 to，count 限插点数（负=全插、0=原串返回）。
-// 语义 ≡ CPython 的 s.replace('', to, count)——replace 本体对空 from 维持"返回原串"
-// 的引擎分歧（str 侧同款），该等价能力由此具名方法提供
+// insert_boundaries：每个码点边界（含两端，共 len+1 槽）插 to，count 限插点数（负=全插、0=原串返回）。
 static Value m_u32_insert_boundaries(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "insert_boundaries");
   U32Str* u = as_u32(vm, MSELF, "insert_boundaries");
@@ -376,7 +364,7 @@ static Value m_u32_insert_boundaries(VM& vm, uint32_t args_base, int nargs, Dict
   return v_ptrv(out);
 }
 
-// ---- find 族（全码点单位；窗 [st,en) 由 find_window_args 钳位）----
+// ---- find 族（全码点单位；窗 [st,en) 由 find_window_args 钳位） ----
 // 空针 = CPython 钳位边界语义：find('')==start / rfind('')==end
 static int64_t u32_find_core(const uint32_t* s, int64_t st, int64_t en,
                              const uint32_t* sub, uint32_t sn, bool rev) {
@@ -573,16 +561,14 @@ static Value m_u32_rpartition(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return u32_partition_impl(vm, args_base, nargs, true);
 }
 
-// ---- 填充对齐家族（宽度按码点；填充符恰 1 码点；center 左补位 = pad/2 + (pad & width & 1)
-// ——与同轮修正后的 str 同规则）----
+// ---- 填充对齐家族（宽度按码点；填充符恰 1 码点；center 左补位 = pad/2 + (pad & width & 1)——与同轮修正后的 str 同规则）
 static Value m_u32_zfill(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "zfill");
   (void)nargs;
   U32Str* u = as_u32(vm, MSELF, "zfill");
   int64_t w;
   if (!v_as_int64(vm, MARG(1), &w)) pyl_error(vm, EXC_TYPE, "zfill width must be int");
-  // P1（2026-11-28 全量审查）：w > 4096 静默返原串 → 16 Mi 域内正确填充、超限报错
-  //（str 侧 methods.cpp 同改；上限对齐 % 路径 PCT_FIELD_MAX）
+  // P1：w > 4096 静默返原串 → 16 Mi 域内正确填充、超限报错（str 侧 methods.cpp 同改；上限对齐 % 路径 PCT_FIELD_MAX）
   if (w <= (int64_t)u->len) return v_ptrv(u);
   if (w > (1 << 24)) pyl_error(vm, EXC_VALUE, "width too large (max %d)", 1 << 24);
   bool neg = u->len > 0 && (u->data[0] == '-' || u->data[0] == '+');
@@ -609,7 +595,7 @@ static Value u32_just_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
     fill = f.p[0];
   }
   (void)nargs;
-  // P1（2026-11-28 全量审查）：同上——4096 静默截断改 16 Mi 域 + 超限报错
+  // P1：同上——4096 静默截断改 16 Mi 域 + 超限报错
   if (w <= (int64_t)u->len) return v_ptrv(u);
   if (w > (1 << 24)) pyl_error(vm, EXC_VALUE, "width too large (max %d)", 1 << 24);
   int64_t pad = w - (int64_t)u->len;
@@ -659,8 +645,7 @@ static Value m_u32_swapcase(VM& vm, uint32_t args_base, int nargs, Dict*) {
   U32Str* u = as_u32(vm, MSELF, "swapcase");
   return v_ptrv(u32_map_case(vm, u->data, u->len, 4));
 }
-// is* 判定（空串恒 False；isdigit/alpha/alnum/space 维持 ASCII 范围——与 str 同；
-// isupper/islower/istitle 为 Unicode 码点级）
+// is* 判定（空串恒 False；isdigit/alpha/alnum/space 维持 ASCII 范围——与 str 同；isupper/islower/istitle 为 Unicode 码点级）
 static Value m_u32_isXX(VM& vm, uint32_t args_base, int nargs, Dict*, int which) {
   (void)nargs;
   U32Str* u = as_u32(vm, MSELF, "isdigit");
@@ -715,9 +700,7 @@ static Value m_u32_isupper(VM& vm, uint32_t args_base, int nargs, Dict*) { retur
 static Value m_u32_islower(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_u32_isXX(vm, args_base, nargs, nullptr, 5); }
 static Value m_u32_istitle(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_u32_isXX(vm, args_base, nargs, nullptr, 7); }
 
-// isidentifier（A2 对等补齐，2026-11-28）：镜像词法器标识符规则——与 str 侧
-// m_str_isidentifier 同口径（首字符 ASCII 字母/_/非 ASCII 码点，续字符追加数字）。
-// 324 用例断言 str/u32str 公开方法名集合逐一对等，str 侧新增须同步到本表
+// isidentifier：镜像词法器标识符规则
 static Value m_u32_isidentifier(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)args_base; (void)nargs;
   U32Str* u = as_u32(vm, MSELF, "isidentifier");
@@ -750,7 +733,7 @@ static Value m_u32_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return v_ptrv(pyl_codec_encode(vm, s, enc, errs));
 }
 
-// ---- 方法表登记（rt_register_methods 尾部调用；形参名/顺序与 str 逐项对应）----
+// ---- 方法表登记（rt_register_methods 尾部调用；形参名/顺序与 str 逐项对应） ----
 void rt_register_u32str_methods(VM& vm) {
   reg_method(vm, PK_U32STR, "upper", m_u32_upper);
   reg_method(vm, PK_U32STR, "lower", m_u32_lower);
@@ -784,7 +767,7 @@ void rt_register_u32str_methods(VM& vm) {
   reg_method(vm, PK_U32STR, "isdigit", m_u32_isdigit);
   reg_method(vm, PK_U32STR, "isalpha", m_u32_isalpha);
   reg_method(vm, PK_U32STR, "isalnum", m_u32_isalnum);
-  reg_method(vm, PK_U32STR, "isidentifier", m_u32_isidentifier);  // A2 对等补齐
+  reg_method(vm, PK_U32STR, "isidentifier", m_u32_isidentifier);  // 对等补齐
   reg_method(vm, PK_U32STR, "isspace", m_u32_isspace);
   reg_method(vm, PK_U32STR, "isupper", m_u32_isupper);
   reg_method(vm, PK_U32STR, "islower", m_u32_islower);

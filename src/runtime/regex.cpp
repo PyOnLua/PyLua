@@ -1,16 +1,8 @@
 // regex.cpp — re 模块：自研回溯正则引擎（零外部依赖、无异常）。
-// 设计：模式 → AST → 线性指令（CHAR/CLASS/ANY/SPLIT/JMP/SAVE/锚点/MATCH；
-// 跳转目标发射后回填，地址只增不移）。执行器递归回溯（Henry Spencer /
-// CPython sre 同型）。按字节匹配——UTF-8 字面序列按字节精确匹配（Python bytes 语义）。
-// 语法子集：. [] [^] 及范围 | () (?:...) 贪婪/懒惰量词 * + ? {m,n}
-//           \d\D\w\W\s\S \b\B \A\Z \xHH \n 等转义；锚点 ^ $
-//           反向引用/命名组/前后顾未实现。标志 I(2)/S(4)/M(8)；I 为 ASCII 折叠。
-// 防病态回溯：每次匹配尝试步数(1e6)与递归深度(8k)上限，超限抛 RuntimeError。
-// 内核禁异常：解析/编译错误经 fail() 布尔通道传播（err 字符串带出）。
 
 #include "../pyl.h"
 #include "../nat_args.h"
-#include "../core/strfind.h"  // search 的字面前缀定位（2026-11-28 批次5A-A3）
+#include "../core/strfind.h"
 #include <vector>
 #include <array>
 #include <string>
@@ -20,25 +12,23 @@
 
 namespace pyl {
 
-Value re_compile_wrapped(VM& vm, Value pat, uint32_t flags);  // 文件尾定义（模块级与 Pattern 共用；v0.11 pat=str|bytes）
+Value re_compile_wrapped(VM& vm, Value pat, uint32_t flags);
 
 namespace {
 
 constexpr uint32_t RE_I = 2, RE_S = 4, RE_M = 8;
 constexpr uint64_t RE_STEP_LIMIT = 1'000'000;
 constexpr uint32_t RE_DEPTH_LIMIT = 8000;
-// 解析期嵌套深度帽（CPython re._parser MAXDEPTH 同位；3.12 取 200）：解析/发射/AST 析构
-// 的递归深度同源于嵌套层级——'('*3000 一类模式曾打爆 1MB C 栈（访问冲突，无异常）
+// 解析期嵌套深度帽（CPython re._parser MAXDEPTH 同位；3.12 取 200）：解析/发射/AST 析构的递归深度同源于嵌套层级——'
 constexpr uint32_t RE_PARSE_MAXDEPTH = 200;
-// 发射总量门：单量词限 10 万但嵌套乘积无界——1e6 指令（~12MB prog）远超真实模式，
-// 越界即 40 字节炸弹型模式（(?:(?:a{100000}){100000})）
+// 发射总量门：单量词限 10 万但嵌套乘积无界——1e6 指令（~12MB prog）远超真实模式，越界即 40 字节炸弹型模式（(?:(?:a{100000}){100000})）
 constexpr uint32_t RE_PROG_MAX = 1'000'000;
 
 using Bitmap = std::array<uint8_t, 32>;
 static void bm_add(Bitmap& b, uint8_t c) { b[c >> 3] |= (uint8_t)(1u << (c & 7)); }
 static bool bm_has(const Bitmap& b, uint8_t c) { return (b[c >> 3] >> (c & 7)) & 1u; }
 
-// ---------------- AST ----------------
+// ---------------- AST ----
 struct RNode {
   enum K : uint8_t { CHAR, CLASS, ANY, SEQ, ALT, GROUP, REPEAT, BOL, EOL, BOI, EOI, WB, NWB,
                      BACKREF, LOOK, COND } k;
@@ -59,31 +49,25 @@ struct RegexProg {
   std::vector<std::pair<std::string, uint32_t>> names;  // 命名组 名→组号
   uint32_t ngroups = 0;
   uint32_t flags = 0;
-  // 编译期信息（2026-11-28 批次5A-A3；CPython SRE_OP_INFO 同型）：search 的候选起点跳跃。
-  // 由 re_compute_info 自 AST 求得，全部保守——拿不准就少给（少给只是慢，多给会漏匹配）。
-  // 只有主程序有（前后顾子程序不做搜索）
   uint32_t min_len = 0;            // 任何匹配至少消费的字节数（反向引用/断言/条件组按 0 计：下界）
   std::vector<uint8_t> prefix;     // 每个匹配必以之开头的字面前缀（可空）
   Bitmap first_set{};              // 无前缀时的首字节候选集
   bool has_first_set = false;
   bool literal = false;            // 整个模式是纯字面量且无捕获组：search 免进匹配器
-  // 预算模式（批次5A-A3）：false = 搜索总额预算（无零宽结构的模式，单起点成本有界）；
-  // true = 每起点重置（含断言/反向引用等，单起点成本无界——累计制会误伤，见 RexCtx 注）
+  // 预算模式：false = 搜索总额预算（无零宽结构的模式，单起点成本有界）
   bool per_start_reset = true;
 };
 
 enum ROp : uint8_t {
   R_CHAR, R_CLASS, R_ANY, R_SPLIT, R_JMP, R_SAVE,
   R_BOL, R_EOL, R_BOI, R_EOI, R_WB, R_NWB,
-  R_BACKREF, R_LOOK, R_ANYALL, R_MATCH, R_COND,  // R_COND(v0.7)：条件组 x=组号 y=no 起点
-  R_REP,  // 单字符原子的 *（迭代执行，不按字符递归；2026-11-25）：x = 类号<<4 | lazy<<3 | kind
-          // kind：0 字符类（类号见高位）/ 1 任意非换行 / 2 任意；标志位在 y（见 emit_rep_star）
+  R_BACKREF, R_LOOK, R_ANYALL, R_MATCH, R_COND,
+  R_REP,
   R_MARK, R_PROGRESS,  // 体可能为空的星形循环：记入口位置 / 出口位置没动即判失败（空迭代即停）
 };
 
-// ---------------- 解析 ----------------
-// 内联标志预扫描：(?ims) 为全局，须位于模式开头（CPython 3.12 语义；
-// 连续多个全局组允许）。跳过字符类与转义。作用域 (?ims:…) 不在此处理。
+// ---------------- 解析 ----
+// 内联标志预扫描：(?ims) 为全局，须位于模式开头（CPython 3.12 语义；连续多个全局组允许）。
 static uint32_t prescan_inline_flags(const char* p, uint32_t n, uint32_t base,
                                      bool* err, std::string* errmsg) {
   uint32_t f = base;
@@ -252,7 +236,7 @@ struct RParser {
       has = true;
       if (a > 100000) return fail("repetition count too large");
     }
-    // 下限可省略：a{,2} 即 a{0,2}（CPython 同；2026-11-26）
+    // 下限可省略：a{,2} 即 a{0,2}
     if (!has && peekc() != ',') return fail("invalid repeat count");
     if (eat(',')) {
       if (peekc() == '}') *mx = 0xFFFFFFFFu;
@@ -265,15 +249,12 @@ struct RParser {
       }
     } else *mx = a;
     if (!eat('}')) return fail("invalid repeat count");
-    // 与局部量 a 比（2026-11-26，中低危清单）：原先比 *mn，而 *mn 此刻还是调用方的初值 0，
-    // 条件恒假——a{5,2} 被静默接受
     if (*mx != 0xFFFFFFFFu && *mx < a) return fail("min repeat greater than max repeat");
     *mn = a;
     return true;
   }
 
-  // 嵌套护栏（2026-11-28 全量审查 P0）：计活递归深度——顺序原子进出配对不累计，仅
-  // 嵌套组/前后顾/注释链累计；发射器 node() 与 RNode 析构的递归深度同受此帽约束
+  // 嵌套护栏：计活递归深度——顺序原子进出配对不累计，仅嵌套组/前后顾/注释链累计；发射器 node 与 RNode 析构的递归深度同受此帽约束
   bool parse_atom(RNode& out) {
     if (++pdepth > RE_PARSE_MAXDEPTH) {
       pdepth--;
@@ -315,7 +296,7 @@ struct RParser {
           }
           return fail("unknown extension ?P…");
         }
-        // (?(id)yes|no) 条件组（v0.7）：组参与（曾匹配）→ yes，否则 no
+        // (?(id)yes|no) 条件组：组参与（曾匹配）→ yes，否则 no
         if (c2 == '(') {
           pos += 2;  // ?(
           uint32_t gid = 0;
@@ -344,7 +325,6 @@ struct RParser {
           out.kids.push_back(std::move(no));
           return true;
         }
-        // (?#…) 注释：跳过至 ')'，零宽不参与匹配（v0.6，D10 裁剪后增补）
         if (c2 == '#') {
           pos += 2;  // ?#
           while (peekc() != -1 && peekc() != ')') pos++;
@@ -359,7 +339,7 @@ struct RParser {
         // (?ims:…) 作用域标志 / (?ims) 全局内联（预扫描已并入，此处跳过）
         {
           uint32_t save = pos;
-          pos += 1;  // 消费 '?'（'(' 已由外层消费）
+          pos += 1;  // 消费 '?'（'
           uint32_t lf = 0;
           bool anyf = false;
           while (peekc() == 'i' || peekc() == 'm' || peekc() == 's') {
@@ -420,7 +400,7 @@ struct RParser {
     return true;
   }
 
-  // 前后顾体：kind 0(?=) 1(?!) 2(?<=) 3(?<!)（"(?" 前缀已消费至种类符后）
+  // 前后顾体：kind 0(?=) 1(?!) 2(?<=) 3(?<!)
   bool look_body(RNode& out, uint32_t kind) {
     RNode body(RNode::SEQ);
     if (!alt(body)) return false;
@@ -522,7 +502,7 @@ struct RParser {
 
   static int hexval(int c) { return pyl_hexval(c); }
 
-  // POSIX 字符类 [:name:]（C locale；word 为 Python 扩展）→ 位图（v0.6）
+  // POSIX 字符类 [:name:]（C locale；word 为 Python 扩展）→ 位图
   static bool posix_bitmap(const std::string& name, Bitmap& bm) {
     auto add_range = [&bm](int lo, int hi) {
       for (int c = lo; c <= hi; c++) bm_add(bm, (uint8_t)c);
@@ -661,7 +641,7 @@ struct RParser {
   }
 };
 
-// ---------------- 发射 ----------------
+// ---------------- 发射 ----
 struct REmitter {
   RegexProg& prog;
   std::vector<uint32_t> pending_jmps;
@@ -669,11 +649,7 @@ struct REmitter {
   std::string err;
   explicit REmitter(RegexProg& p) : prog(p) {}
   uint32_t emit(ROp op, uint32_t x = 0, uint32_t y = 0) {
-    // P1（2026-11-28 全量审查）：{m,n} 逐份展开的总量门——单量词限 10 万（parse_counts）
-    // 但嵌套乘积无界（实测 (?:(?:a{10000}){10000}) 的 1e7 份 0.088s 编完=无上限实锤），
-    // 40 字节模式可要求 10^10 指令：编译期挂死/OOM（-fno-exceptions 下分配失败=terminate）。
-    // 置旗不直抛（发射中途 pyl_error 的 longjmp 会跳过驱动处的 delete prog——OOM 泄漏纪律）；
-    // 越界后不再入列（返回当前 size 兜底，半成品 prog 整体作废）
+    // P1：{m,n} 逐份展开的总量门
     if (ok && prog.code_op.size() >= RE_PROG_MAX) {
       err = "regex program too large";
       ok = false;
@@ -694,8 +670,7 @@ struct REmitter {
     if (b && b->k == RNode::SEQ && b->kids.size() == 1) b = &b->kids[0];
     return b;
   }
-  // 节点是否可能零宽匹配（体可能为空的星形循环需要"空迭代即停"的保护，见 R_MARK）：
-  // 串联要每一节都可能为空，分支有一支可能为空就算，下限为 0 的量词算，锚点 / 前后顾算
+  // 节点是否可能零宽匹配（体可能为空的星形循环需要"空迭代即停"的保护，见 R_MARK）：串联要每一节都可能为空，分支有一支可能为空就算，下限为 0 的量词算，锚点 / 前后顾算
   static bool node_may_be_empty(const RNode& n) {
     switch (n.k) {
       case RNode::CHAR: case RNode::CLASS: case RNode::ANY: case RNode::BACKREF: return false;
@@ -713,18 +688,7 @@ struct REmitter {
     }
   }
   uint32_t nloops = 0;  // 带"空迭代即停"保护的循环个数（R_MARK 的槽号）
-  // 单字符原子的星形循环（child*）发射成 R_REP——迭代执行，不按字符递归。2026-11-25，审核报告
-  // "致命 29"：\d+、\w*、.*、[a-z]+、(\w+) 这类最常见的量词原先走 SPLIT + 回跳，贪婪量词每匹配
-  // 一个字符就递归一到两层——长输入上要么打爆栈（(a)+ 匹配 400 个字符即段错误）、要么撞深度
-  // 上限。单字符原子不可能匹配空串，迭代版不存在空体死循环；体里有多字符序列、嵌套捕获、
-  // 反向引用、断言的仍走递归版。
-  // 两种语法形状，捕获规则不同（都对拍 CPython）：
-  //   量词作用于组 (a)* / (a)+：每轮迭代组重新执行，k > 0 时组记最后一次迭代 [sp+k-1, sp+k)；
-  //     (a)* 零次迭代时组根本没执行——保持原值；(a)+ 的第一份带自己的 R_SAVE 对（mandatory）
-  //   组包着量词 (a*) / (a+)：组覆盖整段 [sp, sp+k)（whole_span）；(a*) 零次迭代时组照样执行过，
-  //     捕获是空串（zero_sets_empty）；(a+) 零次迭代时捕获是前面强制的那一份
-  // 编码：x = 类号 << 2 | kind（0 字符类 / 1 任意非换行 / 2 任意）；
-  //       y = g | lazy << 16 | mandatory << 17 | zero_sets_empty << 18 | whole_span << 19
+  // 单字符原子的星形循环（child*）发射成 R_REP——迭代执行，不按字符递归。
   void emit_rep_star(const RNode& child, bool lazy, uint32_t g, bool mand, bool zero_e = false, bool whole = false) {
     const bool mandatory = mand, zero_sets_empty = zero_e, whole_span = whole;
     uint32_t x = child.a ? 2u : 1u;  // ANY：a=1 即作用域 DOTALL
@@ -787,9 +751,6 @@ struct REmitter {
         for (auto& k : nd.kids) node(k);
         return;
       case RNode::ALT: {  // 链式：b1 / SPLIT(b2,next) / b2 …
-        // 只回填本层新增的跳转（2026-11-26，审核报告高危 32：pending_jmps 是成员——分支里再嵌套
-        // 一层 ALT 时，内层结尾会把外层前一个分支的 R_JMP 一并回填到内层末尾并清空。
-        // "a|(b|c)d" 匹配 "a"：前一个分支的 JMP 被改指到内层末尾的 'd'，整体匹配失败）
         size_t wm = pending_jmps.size();
         for (size_t i = 0; i + 1 < nd.kids.size(); i++) {  // nokeep: 正则编译器不跑用户代码（分类器保守判重入）
           uint32_t sp = emit(R_SPLIT);
@@ -807,7 +768,7 @@ struct REmitter {
         pending_jmps.resize(wm);
         return;
       }
-      case RNode::COND: {  // 组参与过 → yes 直落；否则跳 no（v0.7）
+      case RNode::COND: {  // 组参与过 → yes 直落；否则跳 no
         uint32_t cp = emit(R_COND, nd.a);
         node(nd.kids[0]);
         uint32_t j = emit(R_JMP);
@@ -818,9 +779,7 @@ struct REmitter {
       }
       case RNode::GROUP: {
         const RNode& body = *group_body_atom(nd);  // 解掉"只含一个节点的 SEQ"（捕获组恒有体）
-        // (单字符原子)+ / (单字符原子)*：组内只有一个星形量词时同样走 R_REP——组记录最后一次迭代
-        //（mn == 1 时前面那份强制的用一对 R_SAVE 单独捕获；mn ≥ 2 的组跨整个区间，语义不同，
-        // 不在此列）。(\w+)、(\S+)、([0-9]+) 这类形态很常见，原先每轮迭代各有一层 R_SAVE 递归
+        // (单字符原子)+ / (单字符原子)*
         if (body.k == RNode::REPEAT && body.mx == 0xFFFFFFFFu && (body.mn == 0 || body.mn == 1) &&
             is_single_atom(body.kids[0])) {
           if (body.mn == 1) {
@@ -842,8 +801,7 @@ struct REmitter {
         for (uint32_t i = 0; i < nd.mn; i++) node(child);  // nokeep: 同上，正则编译器不跑用户代码
         if (nd.mx == 0xFFFFFFFFu) {  // 星形循环
           if (is_single_atom(child)) { emit_rep_star(child, nd.lazy, 0, false); return; }
-          // (a)+ / (a)*：量词作用于"组内只有一个单字符原子"的捕获组——每轮迭代组重新执行、
-          // 记最后一次迭代。上面 mn 份强制的已经各带一对 R_SAVE；星形部分交给 R_REP(g)
+          // (a)+ / (a)*：量词作用于"组内只有一个单字符原子"的捕获组——每轮迭代组重新执行、记最后一次迭代。
           if (child.k == RNode::GROUP) {
             const RNode* ga = group_body_atom(child);
             if (ga && is_single_atom(*ga)) {
@@ -851,10 +809,7 @@ struct REmitter {
               return;
             }
           }
-          // 体可能零宽匹配的循环（(|a)*、(a|)*、(a?)*）：加"空迭代即停"保护。此前这类模式每轮迭代
-          // 都能走零宽分支，直到撞步数 / 深度上限报 RuntimeError——(|a)*b 在 "aab" 上都匹配不了
-          //（2026-11-25）。CPython 的规则是空匹配终止循环；这里在体的前后各放一条指令记住 / 比较
-          // 入口位置（按循环号存进 RexCtx::loop_sp，不需要栈——同号循环的迭代是串行的）
+          // 体可能零宽匹配的循环（(|a)*、(a|)*、(a?)*）：加"空迭代即停"保护。
           const bool may_empty = node_may_be_empty(child) && nloops < 64;
           const uint32_t lid = may_empty ? nloops++ : 0;
           uint32_t sp = emit(R_SPLIT);
@@ -883,15 +838,10 @@ struct REmitter {
   }
 };
 
-// ---------------- 编译期信息（2026-11-28 批次5A-A3；CPython SRE_OP_INFO 同型）----------------
-// 供 re_search_from 做候选起点跳跃（见其头注）。全部保守：拿不准就少给——少给只是慢，
-// 多给会漏匹配。忽略大小写在解析期已把 CHAR 烘焙为 CLASS（REmitter::node 的 CHAR 分支），
-// 故 AST 里的 CHAR 恒为精确字节，前缀无需再看标志位
+// ---------------- 编译期信息 ----
+// 供 re_search_from 做候选起点跳跃（见其头注）。
 constexpr uint64_t RE_MINLEN_CAP = 0xFFFFFFFFull;
 // 任何匹配至少消费的字节数：反向引用 / 锚点 / 断言 / 条件组按 0 计（下界），结果饱和到 u32。
-// 另判定"含零宽结构"（锚点/断言/反向引用/条件组）——这些模式下候选起点跳跃会让病态回溯的
-// 触顶报错（392_lookbudget 防线）被绕开：(?<=a+)b 对 'a'*n 的 first_set 是 {'b'}，全串无 b
-// 时直接跳出、后顾从不执行，n 再大也不报错。跳跃只为提速，安全门优先
 static uint64_t node_min_len(const RNode& n, bool* has_zero_width) {
   switch (n.k) {
     case RNode::CHAR: case RNode::CLASS: case RNode::ANY: return 1;
@@ -926,8 +876,7 @@ static uint64_t node_min_len(const RNode& n, bool* has_zero_width) {
     default: return 0;
   }
 }
-// 字面前缀：沿"必选路径"下钻。返回 false = 到此无法继续确定（分支 / 可选 / 反向引用 / 断言等），
-// out 里已收集的部分仍然成立
+// 字面前缀：沿"必选路径"下钻。返回 false = 到此无法继续确定（分支 / 可选 / 反向引用 / 断言等），out 里已收集的部分仍然成立
 static bool collect_prefix(const RNode& n, std::vector<uint8_t>& out) {
   switch (n.k) {
     case RNode::CHAR:
@@ -942,15 +891,13 @@ static bool collect_prefix(const RNode& n, std::vector<uint8_t>& out) {
       return b && collect_prefix(*b, out);
     }
     case RNode::REPEAT:
-      // mn ≥ 1：第一份必选，收集它的前缀；其后既可能是第二份的开头也可能是后继，无法继续确定。
-      // mn == 0：整个量词可跳过，后继可从任意状态开始——什么都不收集
+      // mn ≥ 1：第一份必选，收集它的前缀
       if (n.mn >= 1 && !n.kids.empty()) collect_prefix(n.kids[0], out);
       return false;
     default: return false;
   }
 }
-// 首字节候选集：并入 set；返回"本节点是否可能零宽"（为零宽时后继的首字节也是候选）。
-// 反向引用 / 点号置全集（等同无信息）
+// 首字节候选集：并入 set；返回"本节点是否可能零宽"（为零宽时后继的首字节也是候选）。反向引用 / 点号置全集（等同无信息）
 static void bm_fill(Bitmap& b) {
   for (int i = 0; i < 32; i++) b[i] = 0xFF;
 }
@@ -1008,10 +955,7 @@ static void re_compute_info(RegexProg& prog, const RNode& ast) {
   uint64_t ml = node_min_len(ast, &has_zw);
   prog.min_len = ml > RE_MINLEN_CAP ? (uint32_t)RE_MINLEN_CAP : (uint32_t)ml;
   collect_prefix(ast, prog.prefix);
-  // 最小长度为 0 = 模式可能在任意位置零宽匹配：字面前缀/首字节集会跳过这些位置——
-  // 一律不启用（保守但正确；空匹配模式罕见，逐起点本就快）。纯字面量模式 min_len 恒 > 0。
-  // 含零宽结构（锚点/断言/反向引用/条件组）同样不启用：候选跳跃会让病态回溯的触顶报错被
-  // 绕开（392_lookbudget 防线：(?<=a+)b 对 'a'*n 的 first_set={b}，全串无 b 直接跳出）
+  // 最小长度为 0 = 模式可能在任意位置零宽匹配：字面前缀/首字节集会跳过这些位置——一律不启用（保守但正确；空匹配模式罕见，逐起点本就快）。
   if (prog.min_len == 0 || has_zw) {
     prog.prefix.clear();
     prog.has_first_set = false;
@@ -1030,10 +974,8 @@ static void re_compute_info(RegexProg& prog, const RNode& ast) {
                  cnt == prog.prefix.size();
 }
 
-// ---------------- 执行器 ----------------
+// ---------------- 执行器 ----
 // 递归回溯；抛错需要 VM——经线程局部槽保存（嵌套 re 调用保存/恢复）。
-// thread_local：一线程一 VM 多 universe 并发 regex 时错误各归各 VM（2026-11-23 审计：
-// 进程级 static 曾使深层回溯超限的 pyl_error 可能打到别的线程的 VM）
 static VM*& re_vm_slot() { static thread_local VM* v = nullptr; return v; }
 struct ReVmGuard {
   VM* saved;
@@ -1049,14 +991,8 @@ struct RexCtx {
   uint64_t steps = 0;
   uint32_t depth = 0;
   uint32_t look_depth = 0;  // 嵌套前后顾层数（见 rex_look）
-  bool full_anchor = false;  // P1（2026-11-28 全量审查）：fullmatch——R_MATCH 仅在 sp==n 处接受，
-                             // 回溯自然转向更长分支（等价编译期 R_MATCH 前置 R_EOI，免重编译）
+  bool full_anchor = false;
   int32_t loop_sp[64] = {};  // R_MARK：每个"体可能为空"的循环本轮迭代的入口位置（按循环号）
-  // 步数预算两段（2026-11-28 批次5A-A3）：单起点上限 RE_STEP_LIMIT 照旧（steps 自 step_base 起算）；
-  // step_total 是整次搜索的总额外预算（仅无零宽结构的模式启用，见 RegexProg::per_start_reset：
-  // 含断言/反向引用的模式单起点成本无界——变宽后顾 O(pos²)，累计制会在中等主串上把合法工作量
-  // 误判为病态，368/392 的 400×a 用例实锤；这类维持旧的每起点重置）。
-  // 原先每起点重置的问题：各起点都差一点不到上限的模式可耗 起点数×上限 步（ReDoS 窗）
   uint64_t step_base = 0;
   uint64_t step_total = UINT64_MAX;
   bool per_start_reset = true;  // 由 search 驱动按 prog->per_start_reset 设置
@@ -1068,11 +1004,7 @@ static bool rex_word(uint8_t c) {
 
 static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp);
 
-// 前后顾（2026-11-25 从 rex_exec 的 case 块拆出，审核报告"致命 29"）：原先两个 512 项的快照数组
-// 长在 rex_exec 的栈帧里——一个函数只有一种帧布局，于是每一次 R_SPLIT / R_SAVE 递归（贪婪量词
-// 每匹配一个字符就是一层）都背上这约 4KB：re.search("(a)+", "a" * 400) 就把 2MB 的栈打爆
-//（段错误，连 CRASH 横幅都没有），远早于 RE_DEPTH_LIMIT。拆出去之后只有真正执行前后顾的那一层
-// 才占这 4KB；前后顾自身的嵌套另设计数上限。返回 true = 零宽通过
+// 前后顾：原先两个 512 项的快照数组长在 rex_exec 的栈帧里
 constexpr uint32_t RE_LOOK_LIMIT = 100;
 static bool rex_look(RexCtx& c, uint32_t pc, uint32_t sp) {
   const RegexProg& prog = *c.prog;
@@ -1088,9 +1020,6 @@ static bool rex_look(RexCtx& c, uint32_t pc, uint32_t sp) {
   bool m = false;
   RexCtx sc = c;  // 共享 caps/subject；步数预算累计
   sc.full_anchor = false;  // fullmatch 的到尾判定只作用于主程序（前瞻子程序独立验收）
-  // 总额预算不带入子程序（2026-11-28 批次5A-A3）：变宽后顾本身就是 O(sp²) 的合法工作量，
-  // 记入 step_total 会在中等长度主串上误伤（368/392 的 400×a 用例实锤）。子程序仍受单起点
-  // RE_STEP_LIMIT 约束——主上下文的 steps 随写回继续累计，总额度耗尽时由外层触发
   sc.step_total = UINT64_MAX;
   sc.prog = &sub;
   if (!behind) {
@@ -1103,8 +1032,7 @@ static bool rex_look(RexCtx& c, uint32_t pc, uint32_t sp) {
       int32_t snap2[512];
       for (uint32_t i = 0; i < ncap && i < 512; i++) snap2[i] = c.caps[i];
       sc.steps = c.steps; sc.depth = c.depth;
-      // 步数预算每次尝试后无条件写回：原先只有成功才写回，失败的尝试不计数——变宽后顾对每个
-      // 起点各拿一整份预算，(?<=a+)b 匹配 400 个 a 要走约 10^7 步，是上限的 10 倍（ReDoS）
+      // 步数预算每次尝试后无条件写回
       bool hit = rex_exec(sc, 0, st);
       c.steps = sc.steps;
       if (hit && sc.caps[1] == (int32_t)sp) {
@@ -1152,9 +1080,6 @@ static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {
         continue;
       case R_BACKREF: {
         int32_t a = c.caps[2 * prog.code_x[pc]], b = c.caps[2 * prog.code_x[pc] + 1];
-        // a < 0：组未参与，失败（CPython 语义）。b < a：引用了尚未闭合的组（(?=(a\1)) 这种，
-        // CPython 编译期就拒绝）——起止是 (起点, -1) 时 b - a 为负，转成 uint32 回绕成 ~0u，
-        // sp + len 再回绕绕过边界检查，memcmp 越界读约 4GB（2026-11-25，审核报告"致命 29"）
         if (a < 0 || b < a) { c.depth--; return false; }
         uint32_t len = (uint32_t)(b - a);
         if ((uint64_t)sp + len > c.n || (len > 0 && memcmp(c.s + sp, c.s + a, len) != 0)) {
@@ -1173,7 +1098,6 @@ static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {
         pc = prog.code_y[pc];
         continue;
       case R_MARK: {  // 循环入口位置：回溯时必须恢复旧值，否则内层迭代改写 loop_sp 后回溯进空分支
-        // 会使 R_PROGRESS 误判推进而无限递归撞深度上限（第二轮审核 Reg-8）
         const uint32_t id = prog.code_x[pc] & 63u;
         const int32_t old = c.loop_sp[id];
         c.loop_sp[id] = (int32_t)sp;
@@ -1182,13 +1106,13 @@ static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {
         c.depth--;
         return false;
       }
-      case R_PROGRESS:  // 体跑完位置没动：这一轮是空迭代——循环到此为止，从出口继续（CPython 同：
-        // 空匹配终止循环且算成功，这一轮体里的捕获保留）。不这样判的话零宽分支会无限空转
+      case R_PROGRESS:  // 体跑完位置没动：这一轮是空迭代——循环到此为止，从出口继续
+        // 空匹配终止循环且算成功，这一轮体里的捕获保留
         if (c.loop_sp[prog.code_x[pc] & 63u] == (int32_t)sp) { pc = prog.code_y[pc]; continue; }
         pc++;
         continue;
       case R_JMP: pc = prog.code_x[pc]; continue;
-      case R_COND:  // 组参与（caps 起点非 -1）→ yes 直落；否则 no（v0.7）
+      case R_COND:  // 组参与（caps 起点非 -1）→ yes 直落；否则 no
         if (c.caps[2 * prog.code_x[pc]] >= 0) { pc++; continue; }
         pc = prog.code_y[pc];
         continue;
@@ -1225,8 +1149,7 @@ static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {
         pc++; continue;
       }
       case R_REP: {
-        // 单字符原子的 *：先一口气吃满，再按贪婪 / 惰性序逐个起点尝试后继。每次尝试是一次并行的
-        // 递归（返回后才试下一个），栈深度不随匹配长度增长。编码见 REmitter::emit_rep_star
+        // 单字符原子的 *：先一口气吃满，再按贪婪 / 惰性序逐个起点尝试后继。
         const uint32_t x = prog.code_x[pc];
         const uint32_t y = prog.code_y[pc];
         const uint32_t kind = x & 3;
@@ -1238,9 +1161,7 @@ static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {
           kmax++;
         }
         c.steps += kmax;  // 吃掉的每个字符计入步数预算（病态模式仍受 RE_STEP_LIMIT 约束）
-        // 外层捕获组（0 = 无）。k > 0：组包着量词（(a*)）记整段 [sp, sp+k)；量词作用于组
-        //（(a)*、(a)+）记最后一次迭代。k == 0：(a*) 记空串（组执行过）；(a)+ 保留前面强制份的
-        // 捕获；(a)* 保持原值（组没执行——递归版零次迭代不跑 R_SAVE）。见 emit_rep_star
+        // 外层捕获组（0 = 无）。
         const uint32_t g = y & 0xFFFFu;
         const int32_t old0 = g ? c.caps[2 * g] : 0, old1 = g ? c.caps[2 * g + 1] : 0;
         for (uint32_t t = 0; t <= kmax; t++) {
@@ -1256,8 +1177,6 @@ static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {
               c.caps[2 * g] = (int32_t)sp;
               c.caps[2 * g + 1] = (int32_t)sp;
             } else {
-              // 贪婪回溯到 k == 0（如 (a+)a / (a)*ab / (a)+ab）：恢复进入 R_REP 前的旧捕获，
-              // 否则残留 k == 1 轮写入的 spans（第二轮审核 Reg-7）
               c.caps[2 * g] = old0;
               c.caps[2 * g + 1] = old1;
             }
@@ -1280,24 +1199,13 @@ static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {
   }
 }
 
-// ---- str|bytes 统一视图（v0.11：re 收 bytes pattern/subject；引擎本按字节匹配）----
+// ---- str|bytes 统一视图 ----
 struct SubjV { const char* p; uint32_t n; bool is_b; };
 
-// ---------------- 匹配驱动 ----------------
+// ---------------- 匹配驱动 ----
 // 整次搜索的总额外步数预算 = RE_STEP_LIMIT + RE_STEP_PER_POS × 候选起点数（见 re_search_from）。
-// 自然文本上常见模式每起点只要几步到几十步；均摊超过千步的模式本就病态
 constexpr uint64_t RE_STEP_PER_POS = 1024;
 
-// search：自 start 逐起点；首指令 BOI（^ 无 M）时仅起点 0 可能成功
-//（v0.11：入参 str|bytes 视图——引擎本按字节匹配）
-// 候选起点跳跃（2026-11-28 批次5A-A3；CPython SRE(search) 的 INFO 块同型）：
-//   · 主串剩余不足 min_len → 直接判空；最晚起点相应收缩（limit）
-//   · 有字面前缀 → strfind::fastsearch（eb112df 移植）直接定位下一处候选，不逐起点调匹配器
-//   · 无前缀但有首字节候选集 → 按位图跳过
-//   · 纯字面量模式（无捕获组）→ 不进匹配器
-// 引擎按字节匹配；前缀首字节若是 UTF-8 多字节序列的首字节则不可能是续字节，命中处必是码点边界。
-// 步数预算：每起点的 RE_STEP_LIMIT 照旧，另加整次搜索的总额外预算——原先每起点重置，
-// 各起点都差一点不到上限的模式可耗 起点数×上限 步（ReDoS 窗）
 static bool re_search_from(VM& vm, const RegexProg& prog, const SubjV& s, uint32_t start, int32_t* caps) {
   ReVmGuard g(vm);
   if (start > s.n) start = s.n;
@@ -1312,9 +1220,7 @@ static bool re_search_from(VM& vm, const RegexProg& prog, const SubjV& s, uint32
     return true;
   }
   const bool anchored = !prog.code_op.empty() && prog.code_op[0] == R_BOI;
-  // 最晚候选起点：空匹配合法（min_len 为 0 或模式可能零宽匹配时最晚起点就是 n）。前缀跳
-  // 过的定位本身保证 pos ≤ n（fastsearch 的窗口），仅需防越过后按情形夹回：零宽可能 → n；
-  // 否则 n - min_len（min_len ≥ 1 时模式必然消费字符）
+  // 最晚候选起点：空匹配合法（min_len 为 0 或模式可能零宽匹配时最晚起点就是 n）。
   const bool may_empty = prog.min_len == 0;
   const uint32_t limit = may_empty ? s.n : s.n - prog.min_len;
   RexCtx ctx;
@@ -1355,12 +1261,8 @@ static bool re_search_from(VM& vm, const RegexProg& prog, const SubjV& s, uint32
   return false;
 }
 
-// ---- str|bytes 统一辅助（SubjV 定义见匹配驱动段；v0.11）----
-// 🔴 memoryview 轮偏差：re 主串不收 memoryview（CPython 收）。原因：SubjV 持裸指针横跨
-// re.sub 的脚本回调——回调里 mv.release() 会让基 bytearray 恢复变长（realloc 搬移）→
-// 悬垂。CPython 靠 buffer 重导出计数（PyObject_GetBuffer 增 mv.exports → release 抛
-// BufferError）挡住，本引擎视图无此机制。后补形态=subj_view 物化拷贝并经调用方 RootScope
-// 槽挂根。str/match 等无回调入口本可直收，统一拒收避免两套口径
+// ---- str|bytes 统一辅助 ----
+// 🔴 memoryview 轮偏差：re 主串不收 memoryview（CPython 收）。
 static SubjV subj_view(VM& vm, Value v, const char* who) {
   if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
     Str* s = (Str*)v_ptr(v);
@@ -1382,8 +1284,7 @@ static void subj_check_mix(VM& vm, Regex* re, Value subj) {
 // 组切片：按 subject 类型产 str|bytes
 static Value subj_slice(VM& vm, Value subj, int32_t a, int32_t b) {
   if (v_is_byteslike(subj)) {
-    // bytearray 可变：Match 建立之后它可能被改短（re.sub 的回调里、或 match 之后）——记下的
-    // 区间按当前长度夹取，不越界读
+    // bytearray 可变：Match 建立之后它可能被改短（re.sub 的回调里、或 match 之后）——记下的区间按当前长度夹取，不越界读
     const int32_t len = (int32_t)v_bl_len(subj);
     if (a < 0) a = 0;
     if (b > len) b = len;
@@ -1414,7 +1315,7 @@ static Value re_do_match(VM& vm, Regex* re, Value subj, int mode) {
   SubjV sv = subj_view(vm, subj, "subject");
   std::vector<int32_t> caps(2 * (prog->ngroups + 1));
   bool ok = false;
-  if (sv.n < prog->min_len) return VAL_NONE;  // 放不下最小匹配（批次5A-A3）
+  if (sv.n < prog->min_len) return VAL_NONE;
   if (mode == 0 || mode == 2) {
     ReVmGuard g(vm);
     RexCtx ctx;
@@ -1422,8 +1323,7 @@ static Value re_do_match(VM& vm, Regex* re, Value subj, int mode) {
     ctx.n = sv.n;
     ctx.prog = prog;
     ctx.caps = caps.data();
-    ctx.full_anchor = (mode == 2);  // fullmatch：R_MATCH 处到尾判定（此前首个匹配即判负，
-                                    // 'a|aa' fullmatch 'aa' 误报 None——不回溯取长分支）
+    ctx.full_anchor = (mode == 2);
     for (uint32_t i = 0; i < caps.size(); i++) caps[i] = -1;
     caps[0] = 0;
     if (rex_exec(ctx, 0, 0))
@@ -1435,24 +1335,20 @@ static Value re_do_match(VM& vm, Regex* re, Value subj, int mode) {
   return make_match(vm, re, subj, caps.data());
 }
 
-// 全部匹配迭代（findall/finditer/sub/split 共用）；空匹配推进 +1（CPython 语义）。
-// 回调返回 false = 不再需要后续匹配，立即停止扫描（2026-11-28 批次5A-A3）：sub 达到 count、
-// split 达到 maxsplit 之后余下主串本就整体拼回，原先却仍逐轮搜索到结尾
+// 全部匹配迭代（findall/finditer/sub/split 共用）
 static void re_iter_all(VM& vm, Regex* re, const SubjV& sv,
                         const std::function<bool(const int32_t*, uint32_t)>& fn) {
   const RegexProg* prog = (const RegexProg*)re->prog;
   std::vector<int32_t> caps(2 * (prog->ngroups + 1));
   uint32_t pos = 0;
   while (pos <= sv.n) {
-    // 保活表释放点（2026-11-25）：一个匹配一轮——回调里建的 Match 对象与回调产物在轮末放掉
+    // 保活表释放点：一个匹配一轮——回调里建的 Match 对象与回调产物在轮末放掉
     KeepRelease kr(vm);
     if (!re_search_from(vm, *prog, sv, pos, caps.data())) break;
     uint32_t m0 = (uint32_t)caps[0];
     uint32_t m1 = caps[1] >= (int32_t)m0 ? (uint32_t)caps[1] : m0;
     if (!fn(caps.data(), prog->ngroups)) break;
     if (m1 == m0) {
-      // 空匹配推进一个字符（2026-11-26，中低危清单）：str 主串按 UTF-8 跳过续字节——原先推进
-      // 一个字节，落点切在多字节字符中间，sub/split 的分段成了坏字符
       pos = m1 + 1;
       if (!sv.is_b)
         while (pos < sv.n && ((unsigned char)sv.p[pos] & 0xC0) == 0x80) pos++;
@@ -1460,7 +1356,7 @@ static void re_iter_all(VM& vm, Regex* re, const SubjV& sv,
   }
 }
 
-// 组切片（v0.11）：按 subject 类型产 str|bytes；未参与组返回 VAL_UNDEF
+// 组切片：按 subject 类型产 str|bytes；未参与组返回 VAL_UNDEF
 static Value match_group_val(VM& vm, ReMatch* m, uint32_t g) {
   int32_t a = m->spans[2 * g], b = m->spans[2 * g + 1];
   if (a < 0) return VAL_UNDEF;
@@ -1480,14 +1376,14 @@ static bool match_group_index(VM& vm, ReMatch* m, Value v, uint32_t* out) {
     pyl_error(vm, EXC_INDEX, "no such group");
   }
   int64_t g;
-  // 与 int64 比（2026-11-26，中低危清单）：原先先截成 uint32 再比——group(2**32) 截成 0，返回整段匹配
+  // 与 int64 比：原先先截成 uint32 再比——group(2**32) 截成 0，返回整段匹配
   if (!v_as_int64(vm, v, &g) || g < 0 || g > (int64_t)m->ngrp)
     pyl_error(vm, EXC_INDEX, "no such group");
   *out = (uint32_t)g;
   return true;
 }
 
-// ---------------- re 模块 natives ----------------
+// ---------------- re 模块 natives ----
 #define MSELF ARG(0)
 
 static Regex* as_regex(VM& vm, Value v) {
@@ -1501,20 +1397,13 @@ static ReMatch* as_match(VM& vm, Value v) {
   return (ReMatch*)v_ptr(v);
 }
 
-// pattern 为 str/bytes 时现场编译的 fresh Regex 仅存 C++ 局部（Value 即弃）——
-// findall/split 的迭代循环（__next__/匹配回调可重入）、make_match、sub 回调链都跑
-// 用户代码（GC 点），被回收即 gc_free_regex delete prog → re_iter_all 捕获的 prog
-// 悬垂。返回 Regex 的 Value（已编译对象原样返回）——调用方一律放进作用域根
-//（RootScope::keep）后再取指针；原"出参句柄 pin_out（0=未钉）"与各调用方的逐出口
-// 摘根退役（2026-11-25 去句柄化轮）
+// pattern 为 str/bytes 时现场编译的 fresh Regex 仅存 C++ 局部（Value 即弃）
 static Value re_arg_pattern(VM& vm, Value v, uint32_t flags) {
   if (v_is_ptr(v) && v_ptr(v)->tt == T_REGEX) return v;
-  if ((v_is_ptr(v) && v_ptr(v)->tt == T_STR) || v_is_byteslike(v))  // v0.11
+  if ((v_is_ptr(v) && v_ptr(v)->tt == T_STR) || v_is_byteslike(v))
     return re_compile_wrapped(vm, v, flags);
   pyl_error(vm, EXC_TYPE, "re pattern must be str, bytes or compiled pattern");
 }
-// 可选整数实参：位置槽 idx 有值取它，否则看关键字 name（2026-11-26，中低危清单）。re 模块各函数
-// 此前完全不读关键字实参——re.split(p, s, maxsplit=1) / re.findall(p, s, flags=re.I) 被静默忽略
 static int64_t opt_int(VM& vm, uint32_t args_base, int nargs, Dict* kw, int idx, const char* name) {
   int64_t v = 0;
   if (nargs > idx) return v_as_int64(vm, vm.co->stack[args_base + idx], &v) ? v : 0;
@@ -1526,16 +1415,14 @@ static uint32_t opt_flags(VM& vm, uint32_t args_base, int nargs, Dict* kw, int i
   return (uint32_t)opt_int(vm, args_base, nargs, kw, idx, "flags");
 }
 
-// ---- 模块形实现（pattern 实参可为 str/bytes 或已编译对象；v0.11）——不对外注册，
-// Pattern 方法 rm_* 与 stdlib/re.pyl 前端经此复用 ----
+// ---- 模块形实现——不对外注册，Pattern 方法 rm_* 与 stdlib/re.pyl 前端经此复用
 static Value rn_compile(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (nargs < 1 || !((v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR) ||
                      v_is_byteslike(ARG(0))))
     pyl_error(vm, EXC_TYPE, "re.compile(pattern, flags=0) expects str or bytes");
   return re_compile_wrapped(vm, ARG(0), opt_flags(vm, args_base, nargs, kw, 1));
 }
-// 实参个数下限（2026-11-26，审核报告高危 27）：模块级入口与 Pattern 方法此前不设防——
-// re.search("ab") / re.search() / pat.search() 把调用方寄存器的残留当成模式和主串
+// 实参个数下限：模块级入口与 Pattern 方法此前不设防——re.search("ab") / re.search / pat.search 把调用方寄存器的残留当成模式和主串
 static void need_args(VM& vm, int nargs, int n, const char* who) {
   if (nargs < n)
     pyl_error(vm, EXC_TYPE, "%s() missing required argument%s (%d given, need %d)", who,
@@ -1550,7 +1437,7 @@ static Value rn_match(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 }
 static Value rn_findall(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   need_args(vm, nargs, 2, "findall");
-  RootScope s(vm);  // re / out / 临时项槽统一由作用域回收（原三句柄退役，2026-11-25）
+  RootScope s(vm);
   Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, kw, 2))));
   subj_check_mix(vm, re, ARG(1));
   Value subj = ARG(1);
@@ -1601,8 +1488,7 @@ static Value rn_finditer(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   });
   return v_ptrv(out);
 }
-// sub(pattern, repl, string, count=0)：repl 为 str|bytes（\0..\9 \\）或 callable(Match)
-// v0.11：bytes pattern → repl/结果均 bytes（与 subject 同型；StrBuf 按字节累积天然通用）
+// sub(pattern, repl, string, count=0)
 static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   need_args(vm, nargs, 3, "sub");
   RootScope s(vm);  // re / subj / Match 槽统一由作用域回收
@@ -1613,18 +1499,14 @@ static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (!fn_repl) subj_check_mix(vm, re, repl);  // 字面 repl 须与 pattern 同型
   Value subj = ARG(2);
   SubjV sv = subj_view(vm, subj, "subject");
-  // 主题是 bytearray 且替换是回调：回调里可以改它（extend 触发 realloc，旧块随即释放）——下面
-  // 迭代与拷贝缓存的 sv.p / sv.n 会读到已释放内存（2026-11-25，审核报告"致命 29"的第三处；
-  // 2MB 主题 + 回调里 extend，确定性访问冲突）。先拷一份快照用来匹配；Match 仍指向原 bytearray
-  //（group 取值按当前长度夹取，见 subj_slice）。CPython 对有缓冲区导出的 bytearray 禁止扩缩
-  //（BufferError），这里不引入那个限制
+  // 主题是 bytearray 且替换是回调
   if (fn_repl && v_is_ptr(subj) && v_ptr(subj)->tt == T_BYTEARRAY) {
     Bytes* snap = pyl_new_bytes(vm, v_bl_data(subj), v_bl_len(subj));
     s.keep(v_ptrv(snap));
     sv = SubjV{(const char*)snap->data, snap->len, sv.is_b};
   }
   SubjV rv = fn_repl ? SubjV{nullptr, 0, sv.is_b} : subj_view(vm, repl, "repl");
-  // count 在位置 3 或关键字；flags 在位置 4（模块级 pattern, repl, string, count, flags）——此前两者都不读
+  // count 在位置 3 或关键字；flags 在位置 4（模块级 pattern, repl, string, count, flags）
   int64_t count = opt_int(vm, args_base, nargs, kw, 3, "count");
   StrBuf sb;
   sb.init();
@@ -1678,8 +1560,6 @@ static Value rn_split(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   subj_check_mix(vm, re, ARG(1));
   Value subj = ARG(1);
   SubjV sv = subj_view(vm, subj, "subject");
-  // maxsplit 在位置 2（模块级 pattern, string, maxsplit, flags；方法形 self, string, maxsplit）。
-  // 原先从 ARG(3) 读（那是 flags）、又把 ARG(2) 的 maxsplit 当 flags（2026-11-26，中低危清单）
   int64_t maxsplit = opt_int(vm, args_base, nargs, kw, 2, "maxsplit");
   List* out = pyl_new_list(vm);
   s.keep(v_ptrv(out));
@@ -1687,7 +1567,6 @@ static Value rn_split(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   uint32_t last = 0, nsplits = 0;
   re_iter_all(vm, re, sv, [&](const int32_t* caps, uint32_t ng) -> bool {
     // 0 = 不限；负数 = 零次（CPython 3.12 同：re.split(p, s, -1) 不切、re.sub(p, r, s, -1) 不换）。
-    // 已达上限：余下主串是循环后的 tail——停止扫描
     if (maxsplit < 0 || (maxsplit > 0 && nsplits >= (uint64_t)maxsplit)) return false;
     Value piece = subj_slice(vm, subj, (int32_t)last, caps[0]);
     s.set(pin_it, piece);
@@ -1715,7 +1594,7 @@ static Value rn_escape(VM& vm, uint32_t args_base, int nargs, Dict*) {
   SubjV sv = subj_view(vm, ARG(0), "escape");
   StrBuf sb;
   sb.init();
-  pyl_sb_register(vm, &sb);  // P2（2026-11-23）：put 的 OOM/用户异常窗——longjmp 出口兜底
+  pyl_sb_register(vm, &sb);
   for (uint32_t i = 0; i < sv.n; i++) {
     unsigned char c = (unsigned char)sv.p[i];
     if (isalnum(c) || c == '_' || (!sv.is_b && c >= 0x80)) sb.putc1(vm, (char)c);
@@ -1732,9 +1611,9 @@ static Value rn_escape(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return _sb_r;
 }
 
-// ---- Pattern 方法（MSELF = Regex；ARG(0)=self 与模块级 pattern 形位对齐）----
+// ---- Pattern 方法（MSELF = Regex；ARG(0)=self 与模块级 pattern 形位对齐） ----
 static Value rm_match(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  need_args(vm, nargs, 2, "match");  // 含 self（ARG(0)），ARG(1) 为 subject（第二轮审核 Reg-9）
+  need_args(vm, nargs, 2, "match");
   Regex* re = as_regex(vm, MSELF);
   subj_check_mix(vm, re, ARG(1));
   return re_do_match(vm, re, ARG(1), 0);
@@ -1763,8 +1642,7 @@ static Value rm_sub(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 static Value rm_split(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return rn_split(vm, args_base, nargs, kw);
 }
-// Pattern.groupindex() → {名: 组号}（方法形——CPython 为属性，见语言规范 §9a）
-// Pattern.pattern（方法形——CPython 为属性；返回原 str|bytes，v0.11）
+// Pattern.groupindex → {名: 组号}（方法形——CPython 为属性，见语言规范 §9a）Pattern.pattern
 static Value rm_pattern(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   return as_regex(vm, MSELF)->pattern;
@@ -1857,27 +1735,22 @@ static void re_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {
 // GC 回收 T_REGEX 时释放 C++ 编译产物（gc.cpp 经此导出，类型不外泄）
 void re_free_prog(void* prog) { delete (RegexProg*)prog; }
 
-// 编译 + 失败抛 re.error（供模块函数与 re_arg_pattern 复用；非 static 供内部前向引用）
-// v0.11：pat 为 str|bytes（bytes 模式错误消息不带原文——repr 拼接略）
+// 编译 + 失败抛 re.error（供模块函数与 re_arg_pattern 复用；非 static 供内部前向引用）v0.11
 Value re_compile_wrapped(VM& vm, Value pat, uint32_t flags) {
   SubjV pv = subj_view(vm, pat, "pattern");
   RParser parser(pv.p, pv.n, flags);
   RNode ast;
-  // 解析失败 / 发射越界的统一报错口（公共实身 pyl_throw_module_exc；bytes 模式
-  // 错误消息不带原文——回落消息恒不带 pattern 上下文，故 exc_msg 显式分传）
+  // 解析失败 / 发射越界的统一报错口（公共实身 pyl_throw_module_exc；bytes 模式错误消息不带原文——回落消息恒不带 pattern 上下文，故 exc_msg 显式分传）
   auto throw_re_error = [&](const std::string& msg) {
     std::string m = msg;
     if (!pv.is_b) m += " in pattern: " + std::string(pv.p, pv.n);
     pyl_throw_module_exc(vm, "_re", "error", "invalid regex: %s", msg.c_str(), m.c_str());
   };
   if (!parser.parse(ast)) throw_re_error(parser.err);
-  // OOM 泄漏重排（2026-11-23）：原顺序先 new RegexProg 再 gc_alloc——gc_alloc 失败
-  // 的 MemoryError longjmp 会跳过 delete（prog 永久泄漏）。先建 GC 宿主（挂根），
-  // C++ 编译产物后建即挂入，无跨分配窗。
+  // OOM 泄漏重排：原顺序先 new RegexProg 再 gc_alloc
   Regex* re = (Regex*)gc_alloc(vm, T_REGEX, sizeof(Regex));
   re->pattern = VAL_NONE;  // 先清字段（trav 安全）
-  re->prog = nullptr;  // 同上（2026-11-26，审核报告高危 32）：下面 Rooted 的 gc_pin 可触发栈扩容分配而
-                       // 抛错，re->prog 留着垃圾——sweep 时 delete 野指针
+  re->prog = nullptr;
   Rooted<Regex*> rre(vm, re);
   RegexProg* prog = new RegexProg();
   prog->flags = parser.cur_flags;  // 含内联全局标志
@@ -1890,7 +1763,7 @@ Value re_compile_wrapped(VM& vm, Value pat, uint32_t flags) {
     delete prog;
     throw_re_error(em.err);
   }
-  re_compute_info(*prog, ast);  // search 的候选起点跳跃信息（批次5A-A3）
+  re_compute_info(*prog, ast);
   re->pattern = pat;
   re->flags = flags;
   re->prog = prog;
@@ -1906,8 +1779,6 @@ void rt_register_re(VM& vm) {
     Value cc;
     if (dict_get_str(vm, vm.builtins, pyl_str_c(vm, "__create_class__"), &cc) &&
         vm.exc_types[EXC_EXCEPTION]) {
-      // 传不钉（2026-11-25）：三个实参到 pyl_call 入口复制入栈之间只有分配——不是
-      // GC 点，无需挂根（原"参数位构造窗"的三个 pin 退役；zlib_mod 同型已清）
       Value args[3] = {v_ptrv(pyl_str_c(vm, "error")),
                        v_ptrv(pyl_new_tuple(vm, (Value[]){v_ptrv(vm.exc_types[EXC_EXCEPTION])}, 1)),
                        v_ptrv(pyl_new_dict(vm))};
@@ -1916,9 +1787,7 @@ void rt_register_re(VM& vm) {
     }
   }
 
-  // 模块名 _re（单下划线=原生内核）：只挂编译、转义与 error 类；模块级
-  // match/search/sub/… 在 stdlib/re.pyl 前端（经编译缓存转发到 Pattern 方法，CPython re.py 同型）。
-  // rn_match 等"pattern 可为 str|bytes"的模块形实现保留——rm_* 方法经它们复用。
+  // 模块名 _re（单下划线=原生内核）：只挂编译、转义与 error 类
   re_mod_fn(vm, m, "compile", rn_compile);
   re_mod_fn(vm, m, "escape", rn_escape);
   dict_set_str(vm, m->globals, pyl_str_c(vm, "I"), pyl_int(vm, RE_I));
@@ -1935,7 +1804,7 @@ void rt_register_re(VM& vm) {
   re_method(vm, PK_REGEX, "finditer", rm_finditer);
   re_method(vm, PK_REGEX, "sub", rm_sub);
   re_method(vm, PK_REGEX, "split", rm_split);
-  re_method(vm, PK_REGEX, "pattern", rm_pattern);      // v0.11（方法形，同 groupindex）
+  re_method(vm, PK_REGEX, "pattern", rm_pattern);
   re_method(vm, PK_REGEX, "groupindex", rm_groupindex);
   re_method(vm, PK_REMATCH, "group", mm_group);
   re_method(vm, PK_REMATCH, "groupdict", mm_groupdict);

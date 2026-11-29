@@ -1,9 +1,4 @@
-// dylib.cpp — 二进制扩展库加载底座（loadlib，v0.12）：平台动态加载器封装 +
-// 进程级注册表。永不 unload：T_NATIVE user 盒/已分发入口的生命周期=进程
-//（Lua 5.4 package.loadlib 同款），杜绝"脚本仍持有库内函数而库已卸载"的悬垂。
-// 同一库多次 open：注册表按规范化路径去重（refs++），底层 LoadLibrary/dlopen
-// 引用计数天然配合。锁纪律同 channel.cpp：持锁期间禁 pyl_error/VM 分配
-//（本文件不碰 VM；注册表 push_back 的 malloc 不 longjmp，安全）。
+// dylib.cpp — 二进制扩展库加载底座：平台动态加载器封装 +进程级注册表。
 #include "../pyl.h"
 
 #ifdef _WIN32
@@ -33,8 +28,7 @@ struct LibEntry {
 std::mutex g_lib_m;
 std::vector<LibEntry> g_libs;
 
-// 规范化（尽力而为——不解析符号链接；别名路径重复加载由 OS 引用计数兜底，
-// 仅多占一个句柄，无正确性影响）
+// 规范化（尽力而为——不解析符号链接；别名路径重复加载由 OS 引用计数兜底，仅多占一个句柄，无正确性影响）
 std::string lib_norm_path(const char* path) {
   std::string s(path);
 #ifdef _WIN32
@@ -55,9 +49,8 @@ void* pyl_dylib_open(const char* path, char* errbuf, int errcap) {
     return nullptr;
   }
   std::string key = lib_norm_path(path);
-  {  // 查重在锁内；系统加载器调用在锁外（2026-11-26，审核报告高危 16：库的初始化回调若回调
-     // 本运行时——比如经 loadlib 再开一个依赖库——会再次来拿 g_lib_m，与加载器的 loader lock
-     // 形成 ABBA 死锁）
+  {
+     // 本运行时——比如经 loadlib 再开一个依赖库——会再次来拿 g_lib_m，与加载器的 loader lock形成 ABBA 死锁
     std::lock_guard<std::mutex> lk(g_lib_m);
     for (auto& e : g_libs)
       if (e.norm == key) { e.refs++; return e.handle; }
