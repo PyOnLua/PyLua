@@ -2,10 +2,15 @@
 
 #include "../pyl.h"
 #include <charconv>
+#include <clocale>
 #include <string>
 #include <vector>
 
 namespace pyl {
+
+// 输出侧：snprintf/vsnprintf 按 LC_NUMERIC 写小数点——统一改回 '.'（CPython 恒为 '.'）。
+// 定义在下方（str_to_double_l10n 旁），fmt_buf 先用前向声明。
+static void fix_locale_decimal(char* b, size_t n);
 
 static Str* fmt_buf(VM& vm, char* buf, size_t bufsz, const char* fmt, ...) {
   va_list ap;
@@ -14,6 +19,7 @@ static Str* fmt_buf(VM& vm, char* buf, size_t bufsz, const char* fmt, ...) {
   va_end(ap);
   if (m < 0) m = 0;
   if (m >= (int)bufsz) m = (int)bufsz - 1;  // 截断到实际写入长度
+  fix_locale_decimal(buf, (size_t)m);
   return pyl_str_new(vm, buf, (uint32_t)m, false);
 }
 
@@ -49,6 +55,7 @@ Str* dbl_repr(VM& vm, double d) {
   if (r.ec != std::errc()) {  // 缓冲区远大于任何 double 的最短表示——理论不可达，防御性回落
     snprintf(buf, sizeof(buf), "%.17g", d);
     buf[sizeof(buf) - 1] = 0;
+    fix_locale_decimal(buf, strlen(buf));
     return pyl_str_new(vm, buf, (uint32_t)strlen(buf), false);
   }
   *r.ptr = 0;
@@ -143,6 +150,37 @@ bool str_to_int64(const char* s, uint32_t n, int64_t* out) {
   return true;
 }
 
+bool str_to_double_l10n(const char* s, double* out) {
+  const char* dp = localeconv()->decimal_point;
+  if (!dp || !*dp || (dp[0] == '.' && dp[1] == 0)) {  // C locale：直通
+    char* end = nullptr;
+    double d = strtod(s, &end);
+    if (end == s || (end && *end)) return false;
+    *out = d;
+    return true;
+  }
+  // 宿主切到小数点非 '.' 的 locale：按当前小数点重写后再解析（保留全长语义）
+  std::string t;
+  for (const char* p = s; *p; p++) {
+    if (*p == '.') t.append(dp);
+    else t.push_back(*p);
+  }
+  char* end = nullptr;
+  double d = strtod(t.c_str(), &end);
+  if (end == t.c_str() || (end && *end)) return false;
+  *out = d;
+  return true;
+}
+
+// 输出侧：snprintf("%f/%e/%g") 会按 LC_NUMERIC 写小数点——统一改回 '.'（单字节小数点；
+// 多字节小数点属极端 locale，暂不处理）
+static void fix_locale_decimal(char* b, size_t n) {
+  const char* dp = localeconv()->decimal_point;
+  if (!dp || !*dp || (dp[0] == '.' && dp[1] == 0) || dp[1] != 0) return;
+  for (size_t i = 0; i < n; i++)
+    if (b[i] == dp[0]) b[i] = '.';
+}
+
 bool str_to_double(const char* s, uint32_t n, double* out) {
   auto is_ws = [](char c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
@@ -193,10 +231,7 @@ bool str_to_double(const char* s, uint32_t n, double* out) {
       if (!eq_ci(tail, tlen, "nan") && !eq_ci(tail, tlen, "inf") && !eq_ci(tail, tlen, "infinity"))
         return false;
     }
-    char* end = nullptr;
-    double d = strtod(buf, &end);
-    if (end == buf || (end && *end != 0)) return false;
-    *out = d;
+    if (!str_to_double_l10n(buf, out)) return false;
     return true;
   };
   bool ok = parse();
@@ -693,6 +728,7 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
     }
     int n = snprintf(out, outsz, spec, d);
     if (n < 0 || n > need) n = need;
+    fix_locale_decimal(out, (size_t)n);  // 小数点按 CPython 口径恒为 '.'
     sb.put(vm, out, (uint32_t)n);
   }
   if (ai < argc)

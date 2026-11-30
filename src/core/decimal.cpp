@@ -691,11 +691,11 @@ double dec_to_double(VM& vm, Decimal* dec) {
   mpd_t* d = dec_ptr(v_ptrv(dec));
   if (mpd_isnan(d)) return std::numeric_limits<double>::quiet_NaN();
   if (mpd_isinfinite(d)) return mpd_sign(d) ? -HUGE_VAL : HUGE_VAL;
-  // 直接走 mpd_to_sci + strtod
+  // 直接走 mpd_to_sci + locale 无关解析
   char* scis = mpd_to_sci(d, 1);
   if (!scis) pyl_error(vm, EXC_MEMORY, "decimal: out of memory");
-  char* end = nullptr;
-  double r = strtod(scis, &end);
+  double r = 0.0;
+  str_to_double_l10n(scis, &r);  // mpd_to_sci 输出恒为 '.' 小数点
   mpd_free(scis);
   return r;
 }

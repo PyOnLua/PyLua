@@ -1145,6 +1145,9 @@ Str*  int_to_str(VM& vm, int64_t i);
 Str*  dbl_repr(VM& vm, double d);
 bool  str_to_int64(const char* s, uint32_t n, int64_t* out);   // 十进制整数
 bool  str_to_double(const char* s, uint32_t n, double* out);
+// locale 无关的 strtod：宿主 setlocale 后 '.' 可能不再是小数点（如德/法 locale），
+// 直接用 strtod 会把 "1.5" 静默解析成 1。要求整串被消费（词法字面量/PLC/float() 同口径）。
+bool  str_to_double_l10n(const char* s, double* out);
 bool  num_underscores_ok(const char* s, uint32_t n, int base);  // 数字串下划线位置：只能夹在两个数字之间
 
 // format 精简规格（core/strconv.cpp）：[[fill]align][width][.prec][type]
