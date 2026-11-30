@@ -623,7 +623,7 @@ bool Lexer::lex_op(Token& t) {
     {"<=", P_LE}, {">=", P_GE}, {"==", P_EQ}, {"!=", P_NE},
     {"+=", P_AUG_PLUS}, {"-=", P_AUG_MINUS}, {"*=", P_AUG_STAR}, {"/=", P_AUG_DIV},
     {"%=", P_AUG_MOD}, {"&=", P_AUG_AND}, {"|=", P_AUG_OR}, {"^=", P_AUG_XOR},
-    {"@", P_AT}, {"@=", P_AUG_AT},
+    {"@=", P_AUG_AT}, {"@", P_AT},
     {"(", P_LP}, {")", P_RP}, {"[", P_LB}, {"]", P_RB}, {"{", P_LC}, {"}", P_RC},
     {",", P_COMMA}, {":", P_COLON}, {";", P_SEMI}, {".", P_DOT},
     {"+", P_PLUS}, {"-", P_MINUS}, {"*", P_STAR}, {"/", P_SLASH}, {"%", P_MOD},

@@ -30,16 +30,17 @@ def islice(it, *args):
         if v is not None and (not isinstance(v, int) or v < 0):
             raise ValueError('Indices for islice() must be None or an integer: 0 <= x <= sys.maxsize.')
     it = iter(it)
-    if start is not None:
-        skipped = 0
-        while skipped < start:
-            try:
-                next(it)
-            except StopIteration:
-                return
-            skipped = skipped + 1
+    start_n = 0 if start is None else start
+    skip = start_n if (stop is None or start_n < stop) else stop
+    skipped = 0
+    while skipped < skip:
+        try:
+            next(it)
+        except StopIteration:
+            return
+        skipped = skipped + 1
     i = 0
-    limit = None if stop is None else stop - start  # 游标从 start 起算：上界须扣掉已跳过的 start
+    limit = None if stop is None else (stop - start_n if stop > start_n else 0)  # 游标从 start_n 起算：上界须扣掉已跳过的 start_n
     while limit is None or i < limit:  # 先判界再拉取：达 stop 即停，不预取下一个
         try:
             x = next(it)

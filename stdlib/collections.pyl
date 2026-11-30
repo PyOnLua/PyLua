@@ -320,6 +320,9 @@ def _ctr_merge(a, b, keep, combine):
             v = a[k] - (b[k] if k in b else 0)
             if v > 0:
                 out[k] = v
+        for k in b.keys():
+            if k not in a and b[k] < 0:
+                out[k] = -b[k]
     return out
 
 class ChainMap:

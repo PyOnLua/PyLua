@@ -222,11 +222,13 @@ class datetime:
             return cls(lt['year'], lt['month'], lt['day'], lt['hour'],
                        lt['minute'], lt['second'], mus, None)
         # C4：aware 字段取 tz 当地墙钟（UTC + 偏移），配 _total_us 的 −offset 还原
-        # 绝对时刻（原直用 gmtime 分量贴 tz——.timestamp() 差 −offset、.hour 显 UTC）
+        # 绝对时刻；纯微秒算术兼顾 Windows 负时间戳与亚秒级时区偏移
         off = getattr(tz, '_offset', 0)
-        gt = time.gmtime(whole + off // 1000000)
-        return cls(gt['year'], gt['month'], gt['day'], gt['hour'],
-                   gt['minute'], gt['second'], mus, tz)
+        us = whole * 1000000 + mus + off
+        days, rem = divmod(us, _US_DAY)
+        y, mo, d = _civil_from_days(days)
+        secs, mus2 = divmod(rem, 1000000)
+        return cls(y, mo, d, secs // 3600, (secs // 60) % 60, secs % 60, mus2, tz)
     @classmethod
     def fromisoformat(cls, s):
         if type(s).__name__ != 'str' or len(s) < 10:

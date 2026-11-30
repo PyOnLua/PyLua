@@ -1032,8 +1032,8 @@ static void ct_clo_run(CtClo* c, void* ret, void** args) {
   if (c->rspec == K_VOID) { api->unpin(vm, hp); return; }
   if (c->rspec >= CT_TYPE_ADDR_MIN) {
     CtType* t = (CtType*)(uintptr_t)c->rspec;
-    int ho = api->pin(vm, out);  // 返回列表跨 getitem 分配窗（GC 可收走）
     api->unpin(vm, hp);
+    int ho = api->pin(vm, out);  // 返回列表跨 getitem 分配窗（GC 可收走）
     if (api->type(vm, out) == PYL_T_LIST) {  // [box, addr]
       int e2 = 0;
       pyl_value av2 = api->getitem(vm, out, api->new_int(vm, 1), &e2);

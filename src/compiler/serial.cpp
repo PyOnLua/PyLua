@@ -500,9 +500,17 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
         if (t < 0 || t >= (int64_t)ncode) return nullptr;
         break;
       }
+      case OP_FORITER: case OP_FORLOOP:
+        if (i + 2 >= ncode) return nullptr;  // skip-next 后继 JMP 须在指令区内
+        break;
       default: break;
     }
   }
+  if (ncode == 0) return nullptr;
+  Op last_op = (Op)i_op(code[ncode - 1]);
+  if (last_op != OP_RETURN && last_op != OP_TAILCALL &&
+      last_op != OP_JMP && last_op != OP_RAISE && last_op != OP_RERAISE)
+    return nullptr;
   // 组装
   Proto* p = alloc_proto(vm, ncode, nk, nprotos, nup, npn, ntry, nkwo);
   if (!p) return nullptr;  // 分配失败

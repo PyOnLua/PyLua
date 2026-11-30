@@ -288,6 +288,7 @@ struct Parser {
           case P_AUG_PLUS: case P_AUG_MINUS: case P_AUG_STAR: case P_AUG_DIV:
           case P_AUG_DSLASH: case P_AUG_MOD: case P_AUG_POW: case P_AUG_AND:
           case P_AUG_OR: case P_AUG_XOR: case P_AUG_SHL: case P_AUG_SHR:
+          case P_AUG_AT:
             return true;
           default: break;
         }
@@ -465,6 +466,7 @@ struct Parser {
         case P_AUG_POW: aug = P_DSTAR; break;     case P_AUG_AND: aug = P_BAND; break;
         case P_AUG_OR: aug = P_BOR; break;        case P_AUG_XOR: aug = P_BXOR; break;
         case P_AUG_SHL: aug = P_SHL; break;       case P_AUG_SHR: aug = P_SHR; break;
+        case P_AUG_AT: err = {cur().line, "'@=' operator is not supported"}; return nullptr;
         default: aug = 0; break;
       }
     }
@@ -1910,21 +1912,34 @@ struct Parser {
         Str* s = nullptr;  // 纯 str 拼接结果（is_fstr == false 时用）
         StrBuf cat;        // 相邻普通串累积缓冲（循环外复用——旧版每步新建并复制全前缀 O(N²)）
         bool cat_used = false;
+        StrBuf flit;       // f-string 模式下连续纯字面量段累积缓冲（消除 merge_lit O(N²)）
+        bool flit_used = false;
         if (is_fstr) parts = t.fparts;
         else s = t.str;
         advance();
-        auto merge_lit = [&](Str* x) {  // 把纯字面量 x 并入 parts 尾部（与前一个纯 lit 合并）
-          if (!parts.empty() && parts.back().expr.empty() && parts.back().eq.empty()) {
-            StrBuf sb;
-            sb.init();
-            if (parts.back().lit) sb.put(vm, parts.back().lit->data, parts.back().lit->len);
-            if (x) sb.put(vm, x->data, x->len);
-            parts.back().lit = sb.finish(vm, false);
-          } else {
+        auto flush_flit = [&]() {
+          if (!flit_used) return;
+          if (!parts.empty() && parts.back().expr.empty() && parts.back().eq.empty())
+            parts.back().lit = flit.finish(vm, false);
+          else {
             FStrPart p{};
-            p.lit = x;
+            p.lit = flit.finish(vm, false);
             parts.push_back(p);
           }
+          flit_used = false;
+        };
+        auto merge_lit = [&](Str* x) {  // 把纯字面量 x 并入 flit/parts 尾部
+          if (!flit_used) {
+            flit.init();
+            if (!parts.empty() && parts.back().expr.empty() && parts.back().eq.empty()) {
+              if (parts.back().lit) flit.put(vm, parts.back().lit->data, parts.back().lit->len);
+            } else {
+              FStrPart p{};
+              parts.push_back(p);
+            }
+            flit_used = true;
+          }
+          if (x) flit.put(vm, x->data, x->len);
         };
         while (true) {
           if (at(TK_FSTRING) && !byts) {
@@ -1938,7 +1953,7 @@ struct Parser {
             }
             for (FStrPart& p : cur().fparts) {
               if (p.expr.empty() && p.eq.empty()) merge_lit(p.lit);
-              else parts.push_back(p);
+              else { flush_flit(); parts.push_back(p); }
             }
             advance();
           } else if (at(TK_STRING) && (cur().byts != 0) == byts) {
@@ -1953,6 +1968,7 @@ struct Parser {
             break;
           }
         }
+        flush_flit();
         if (cat_used) { s = cat.finish(vm, false); cat_used = false; }
         if (byts) {
           Node* n = nd(NK_Bytes);

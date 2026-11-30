@@ -2,6 +2,8 @@
 
 #pragma once
 #include "../pyl.h"
+#include <cstdio>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -255,16 +257,38 @@ static inline void check_host_args(VM& vm, Native* self, int nargs, size_t want,
 // self 校验：必须是实例，且实例的类是绑定的类或其派生类（调用方按 T* 解释句柄——类不符即指针类型混淆）。
 static inline Instance* host_self(VM& vm, Value self, Type* owner, const char* what) {
   if (!(v_is_ptr(self) && v_ptr(self)->tt == T_INSTANCE)) {
-    std::string tn = pyl_type_name(vm, self);  // 临时缓冲，立即拷走
-    pyl_error(vm, EXC_TYPE, "%s expects an instance, got %s", what, tn.c_str());
+    pyl_error(vm, EXC_TYPE, "%s expects an instance, got %s", what, pyl_type_name(vm, self));
   }
   Instance* in = (Instance*)v_ptr(self);
   for (uint32_t i = 0; i < in->type->nmro; i++)
     if (in->type->mro[i] == owner) return in;
-  std::string on = owner && owner->name ? owner->name->data : "?";
-  std::string tn = in->type && in->type->name ? in->type->name->data : "?";
+  const char* on = owner && owner->name ? owner->name->data : "?";
+  const char* tn = in->type && in->type->name ? in->type->name->data : "?";
   pyl_error(vm, EXC_TYPE, "%s expects an instance of '%s', got an instance of '%s'", what,
-            on.c_str(), tn.c_str());
+            on, tn);
+}
+
+// 拦截 C++ 异常跨越 VM setjmp/longjmp 边界：catch 块退出后再调 pyl_error，避免跳过异常对象析构
+template <typename F>
+static inline Value host_try_call(VM& vm, F&& fn) {
+#if defined(__cpp_exceptions) || defined(__EXCEPTIONS)
+  char ebuf[512];
+  bool caught = false;
+  try {
+    return fn();
+  } catch (const std::exception& e) {
+    std::snprintf(ebuf, sizeof(ebuf), "%s", e.what());
+    caught = true;
+  } catch (...) {
+    std::snprintf(ebuf, sizeof(ebuf), "unknown C++ exception");
+    caught = true;
+  }
+  if (caught) pyl_error(vm, EXC_RUNTIME, "%s", ebuf);
+  return VAL_NONE;
+#else
+  (void)vm;
+  return fn();
+#endif
 }
 
 // 成员函数：self=ARG0（宿主指针存 Instance::host，脚本不可写），实参 ARG1..N
@@ -314,8 +338,10 @@ struct Thunk<Ret(Args...)> {
   static Value call(VM& vm, uint32_t ab, int nargs, Dict* kw) {
     Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
     check_host_args(vm, self, nargs, sizeof...(Args), kw);
-    return invoke_free<Ret, Args...>(vm, ab, (Ret (*)(Args...))self->user,
-                                     std::index_sequence_for<Args...>{});
+    return host_try_call(vm, [&]() {
+      return invoke_free<Ret, Args...>(vm, ab, (Ret (*)(Args...))self->user,
+                                       std::index_sequence_for<Args...>{});
+    });
   }
 };
 template <typename... Args>
@@ -323,9 +349,10 @@ struct Thunk<void(Args...)> {
   static Value call(VM& vm, uint32_t ab, int nargs, Dict* kw) {
     Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
     check_host_args(vm, self, nargs, sizeof...(Args), kw);
-    invoke_free_void<Args...>(vm, ab, (void (*)(Args...))self->user,
-                              std::index_sequence_for<Args...>{});
-    return VAL_NONE;
+    return host_try_call(vm, [&]() {
+      return invoke_free_void<Args...>(vm, ab, (void (*)(Args...))self->user,
+                                       std::index_sequence_for<Args...>{});
+    });
   }
 };
 
@@ -337,9 +364,9 @@ struct Thunk<std::function<Ret(Args...)>> {
     Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
     check_host_args(vm, self, nargs, sizeof...(Args), kw);
     Fn* f = (Fn*)self->user;
-    Value av[] = {vm.co->stack[ab + 0]};  // 仅占位防空——下方真实展开
-    (void)av;
-    return call_impl(vm, ab, *f, std::index_sequence_for<Args...>{});
+    return host_try_call(vm, [&]() {
+      return call_impl(vm, ab, *f, std::index_sequence_for<Args...>{});
+    });
   }
   template <size_t... I>
   static Value call_impl(VM& vm, uint32_t ab, Fn& f, std::index_sequence<I...>) {
@@ -374,8 +401,11 @@ struct MemberThunk {
     Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
     check_host_args(vm, self, nargs, sizeof...(Args) + 1, kw);  // 含 self
     auto* mb = (MemberBox<Ret (T::*)(Args...)>*)self->user;
-    return invoke_member<T, Ret, Args...>(vm, ab, self_ptr<T>(vm, ab, mb->owner), mb->m,
-                                          std::index_sequence_for<Args...>{});
+    T* ptr = self_ptr<T>(vm, ab, mb->owner);
+    return host_try_call(vm, [&]() {
+      return invoke_member<T, Ret, Args...>(vm, ab, ptr, mb->m,
+                                            std::index_sequence_for<Args...>{});
+    });
   }
 };
 template <typename T, typename... Args>
@@ -384,9 +414,11 @@ struct MemberThunk<T, void, Args...> {
     Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
     check_host_args(vm, self, nargs, sizeof...(Args) + 1, kw);
     auto* mb = (MemberBox<void (T::*)(Args...)>*)self->user;
-    invoke_member_void<T, Args...>(vm, ab, self_ptr<T>(vm, ab, mb->owner), mb->m,
-                                   std::index_sequence_for<Args...>{});
-    return VAL_NONE;
+    T* ptr = self_ptr<T>(vm, ab, mb->owner);
+    return host_try_call(vm, [&]() {
+      return invoke_member_void<T, Args...>(vm, ab, ptr, mb->m,
+                                            std::index_sequence_for<Args...>{});
+    });
   }
 };
 template <typename T, typename Ret, typename... Args>
@@ -395,8 +427,11 @@ struct MemberThunkC {
     Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
     check_host_args(vm, self, nargs, sizeof...(Args) + 1, kw);
     auto* mb = (MemberBox<Ret (T::*)(Args...) const>*)self->user;
-    return invoke_member_c<T, Ret, Args...>(vm, ab, self_ptr<T>(vm, ab, mb->owner), mb->m,
-                                            std::index_sequence_for<Args...>{});
+    T* ptr = self_ptr<T>(vm, ab, mb->owner);
+    return host_try_call(vm, [&]() {
+      return invoke_member_c<T, Ret, Args...>(vm, ab, ptr, mb->m,
+                                              std::index_sequence_for<Args...>{});
+    });
   }
 };
 
@@ -408,7 +443,8 @@ struct FieldThunk {
     check_host_args(vm, self, nargs, 1, kw);  // 仅 self
     auto* mb = (MemberBox<F T::*>*)self->user;
     F T::*field = mb->m;
-    return Conv<F>::to(vm, self_ptr<T>(vm, ab, mb->owner)->*field);
+    T* ptr = self_ptr<T>(vm, ab, mb->owner);
+    return host_try_call(vm, [&]() { return Conv<F>::to(vm, ptr->*field); });
   }
 };
 
@@ -658,16 +694,18 @@ class Engine {
         Engine* eng = cb->eng;
         // self 先校验再构造：非本类实例直接 TypeError
         Instance* in = host_self(vm, vm.co->stack[ab], cb->owner, "__init__");
-        T* obj = construct_at<T, Args...>(vm, ab, std::index_sequence_for<Args...>{});
-        eng->own_obj<T>(obj);
-        // 首建边屏障（同 pyl_setattr B2）
-        if (!in->attrs) {
-          in->attrs = pyl_new_dict(vm);
-          gc_barrier(vm, (GCObject*)in, v_ptrv(in->attrs));
-        }
-        // 宿主指针放 Instance::host：不再暴露为脚本可写属性 __ptr（旧版可被改写 → 任意指针读写）
-        in->host = obj;
-        return VAL_NONE;
+        return host_try_call(vm, [&]() -> Value {
+          T* obj = construct_at<T, Args...>(vm, ab, std::index_sequence_for<Args...>{});
+          eng->own_obj<T>(obj);
+          // 首建边屏障（同 pyl_setattr B2）
+          if (!in->attrs) {
+            in->attrs = pyl_new_dict(vm);
+            gc_barrier(vm, (GCObject*)in, v_ptrv(in->attrs));
+          }
+          // 宿主指针放 Instance::host：不再暴露为脚本可写属性 __ptr（旧版可被改写 → 任意指针读写）
+          in->host = obj;
+          return VAL_NONE;
+        });
       };
       void* box = new CtorBox{&eng_, type()};
       eng_.keep_member_box(box);

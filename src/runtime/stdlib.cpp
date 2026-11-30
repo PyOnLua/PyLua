@@ -769,6 +769,7 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs) 
   // 命令行 "cmd.exe /c <cmd>"（UTF-8 → UTF-16；前缀长取运行时 size——曾按字面数 12 写偏一位致 NUL 截断命令行、cmd 空跑恒 rc=0）
   int wn = MultiByteToWideChar(CP_UTF8, 0, cmd->data, (int)cmd->len + 1, nullptr, 0);
   std::wstring line(L"cmd.exe /c ");
+  CxxGuard<std::wstring> gline(vm, &line);
   size_t plen = line.size();  // = 11
   line.resize(plen + (size_t)wn - 1);
   MultiByteToWideChar(CP_UTF8, 0, cmd->data, (int)cmd->len + 1,

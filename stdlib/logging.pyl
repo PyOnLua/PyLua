@@ -215,12 +215,13 @@ _registry = {'root': _root}
 _default_formatter = Formatter('%(levelname)s:%(name)s:%(message)s')
 
 def getLogger(name=None):
-    if name is None or name == 'root':
+    if name is None or name == '' or name == 'root':
         return _root
     lg = _registry.get(name, None)
     if lg is None:
         lg = Logger(name)
-        lg.parent = _root
+        dot = name.rfind('.')
+        lg.parent = getLogger(name[:dot]) if dot > 0 else _root
         _registry[name] = lg
     return lg
 

@@ -125,6 +125,7 @@ class ExitStack:
                 continue
             if r:
                 suppressed = True
+                err = None
         self._cbs = []
         self._args = []
         if err is not None:

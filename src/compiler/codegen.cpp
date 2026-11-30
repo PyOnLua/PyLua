@@ -568,10 +568,11 @@ struct Codegen {
             fs->nregs = callee + 1;
             return callee;
           }
-          if (!has_kw && !has_star && !has_dstar && right->kids.size() + 1 <= 250) {
+          int callee = exp(fs, callee_ast);
+          if (err.msg.size()) return 0;
+          if (!has_kw && !has_star && !has_dstar &&
+              callee + 2 + (int)right->kids.size() <= 250) {
             // 快路径：管道值 + 附加实参直写 callee+1..
-            int callee = exp(fs, callee_ast);
-            if (err.msg.size()) return 0;
             fs->emit(mk_iABC(OP_MOVE, callee + 1, piped, 0));
             for (size_t i = 0; i < right->kids.size(); i++) {
               fs->nregs = callee + 3 + (int)i;
@@ -584,9 +585,8 @@ struct Codegen {
             return callee;
           }
           // 慢路径：List 首元素 = 管道值；其余经 gen_args_slow 装载（关键字 / * / ** 同普通调用）
-          int callee = exp(fs, callee_ast);
-          if (err.msg.size()) return 0;
           int lreg = fs->reg();
+          if (err.msg.size()) return 0;
           fs->emit(mk_iABC(OP_NEWLIST, lreg, 0, 0));
           fs->emit(mk_iABC(OP_LIST_APPEND, lreg, piped, 0));
           int c_op = gen_args_slow(fs, right, lreg);
@@ -1333,11 +1333,12 @@ struct Codegen {
         fs->set_sbx(jcall, OP_JMPF, isn, (int32_t)(fs->here() - jcall - 1));
         fs->kname_op(OP_GETFIELD, callee, obj, oa->str);
       }
-      bool complex_args = !e->names.empty();
+      bool complex_args = !e->names.empty() || callee + 1 + (int)e->kids.size() > 250;
       for (Node* a : e->kids)
         if (a->unpack || a->dstar) complex_args = true;
       if (complex_args) {
         int lreg = fs->reg();
+        if (err.msg.size()) return 0;
         fs->emit(mk_iABC(OP_NEWLIST, lreg, 0, 0));
         int c_op = gen_args_slow(fs, e, lreg);
         if (err.msg.size()) return 0;
@@ -1380,9 +1381,9 @@ struct Codegen {
         return obj;
       }
       // 寄存器不足以走 SELF 快路径：复用已求值的接收者走 GETFIELD + 实参表慢路径（不再二次求值）
+      fs->nregs = obj + 1;
       int f = fs->reg();
       if (err.msg.size()) return 0;
-      fs->nregs = obj + 1;
       fs->kname_op(OP_GETFIELD, f, obj, at->str);
       int lreg = fs->reg();
       if (err.msg.size()) return 0;
@@ -1421,16 +1422,20 @@ struct Codegen {
   Node* parse_subexpr(const std::string& src, uint32_t line) {
     size_t b = src.find_first_not_of(" \t\r\n");
     std::string body = b == std::string::npos ? std::string() : src.substr(b);
+    CxxGuard<std::string> gbody(vm, &body);
     while (!body.empty() && (body.back() == ' ' || body.back() == '\t' || body.back() == '\r' || body.back() == '\n'))
       body.pop_back();
     Lexer lex(vm, body.data(), (uint32_t)body.size(), chunkname);
+    CxxGuard<Lexer> glex(vm, &lex);
     std::vector<Token> toks = lex.run();
+    CxxGuard<std::vector<Token>> gtoks(vm, &toks);
     if (lex.err.msg.size()) {
       err = {line, "invalid f-string expression: " + lex.err.msg};
       return nullptr;
     }
     // 每编译单元独立 arena：析构即释放 f-string 子表达式的 Node 块（旧版 static thread_local 无界泄漏）
     Parser ps(vm, std::move(toks), sub_arena, chunkname);
+    CxxGuard<Parser> gps(vm, &ps);
     Node* n = ps.parse_expr();
     if (ps.err.msg.size()) {
       err = {line, "invalid f-string expression: " + ps.err.msg};
@@ -3675,6 +3680,7 @@ struct SrcNewlineNorm {
 // REPL 判定：buf 是否为"单个表达式"（顶层仅一条 ExprStmt，非赋值/语句块）
 bool pyl_repl_is_expr(VM& vm, const char* src, uint32_t len, const char* chunkname) {
   SrcNewlineNorm norm(src, len);
+  CxxGuard<SrcNewlineNorm> gnorm(vm, &norm);
   Parser::depth = 0;  // 上次编译若被 OOM longjmp 打断
   vm.gc.freeze++;
   // 【审计 P2 2026-11-22】OOM longjmp 先解冻再重抛（同 pyl_compile；词法驻留分配）
@@ -3690,11 +3696,15 @@ bool pyl_repl_is_expr(VM& vm, const char* src, uint32_t len, const char* chunkna
   }
   vm.recover = &dz_jb;
   Lexer lex(vm, src, len, chunkname ? chunkname : "<string>");
+  CxxGuard<Lexer> glex(vm, &lex);
   std::vector<Token> toks = lex.run();
+  CxxGuard<std::vector<Token>> gtoks(vm, &toks);
   bool ok = !toks.empty() && lex.err.msg.empty();
   if (ok) {
     NodeArena arena;
+    CxxGuard<NodeArena> garena(vm, &arena);
     Parser ps(vm, std::move(toks), arena, chunkname);
+    CxxGuard<Parser> gps(vm, &ps);
     Node* mod = ps.parse_module();
     ok = mod != nullptr && ps.err.msg.empty() &&
          mod->kids.size() == 1 && mod->kids[0]->kind == NK_ExprStmt;

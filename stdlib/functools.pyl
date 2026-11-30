@@ -17,13 +17,17 @@ class partial:
 # 真 LRU（命中 O(1) 重排到尾 + 有界淘汰摘头，用户裁定 2026-11-29 对齐 CPython）；
 # cache_info/cache_clear/__wrapped__ 由内核提供。原脚本 _LruWrapper 是 FIFO（命中不重排）
 # ——语义就此对齐 CPython（差分对拍依据）
-def lru_cache(fn=None, maxsize=128, typed=False):
-    # @lru_cache(128)：首参是 maxsize 而非被装饰函数（CPython 同名形态）
-    if fn is not None and not callable(fn):
-        maxsize, fn = fn, None
+_LRU_UNSET = object()
+
+def lru_cache(fn=_LRU_UNSET, maxsize=128, typed=False):
+    # @lru_cache(128) / @lru_cache(None) / @lru_cache(128, True)：首参是 maxsize 而非被装饰函数
+    if fn is not _LRU_UNSET and not callable(fn):
+        if isinstance(maxsize, bool) and typed is False:
+            typed = maxsize
+        maxsize, fn = fn, _LRU_UNSET
     def deco(f):
         return _lru_native(f, maxsize, typed)
-    if fn is None:
+    if fn is _LRU_UNSET:
         return deco
     return deco(fn)
 
