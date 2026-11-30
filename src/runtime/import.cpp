@@ -673,9 +673,52 @@ static Value n_import(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(pyl_import_module(vm, name));
 }
 
+// __import_from__(module, modname, name)：`from modname import name` 的取值（CPython IMPORT_FROM
+// 同型）——先取模块属性；属性缺失且模块为包（带 __path__）时回退导入子模块 modname.name。
+// modname 为相对名时按当前帧定基（与 __import__ 同口径）。
+static Value n_import_from(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs != 3 || !(v_is_ptr(vm.co->stack[args_base]) && v_ptr(vm.co->stack[args_base])->tt == T_MODULE) ||
+      !(v_is_ptr(vm.co->stack[args_base + 1]) && v_ptr(vm.co->stack[args_base + 1])->tt == T_STR) ||
+      !(v_is_ptr(vm.co->stack[args_base + 2]) && v_ptr(vm.co->stack[args_base + 2])->tt == T_STR))
+    pyl_error(vm, EXC_TYPE, "__import_from__ expects (module, str, str)");
+  Value mv = vm.co->stack[args_base];
+  Str* modname = (Str*)v_ptr(vm.co->stack[args_base + 1]);
+  Str* name = (Str*)v_ptr(vm.co->stack[args_base + 2]);
+  Value out;
+  if (pyl_trygetattr(vm, mv, name, &out)) return out;
+  Module* m = (Module*)v_ptr(mv);
+  Value pv;
+  if (!dict_get_str(vm, m->globals, pyl_str_c(vm, "__path__"), &pv))
+    pyl_getattr(vm, mv, name);  // 非包：原样抛模块的 AttributeError
+  // 包的子模块：交给 __import__（完整导入协议——父包先行/缓存/循环导入），受保护调用。
+  // 相对名定基的新串只在本块内拷字节（无 GC 点），无需钉
+  std::string full;
+  {
+    Str* base = pyl_resolve_import(vm, modname);
+    full.assign(base->data, base->len);
+    full += '.';
+    full.append(name->data, name->len);
+  }
+  CxxGuard<std::string> gfull(vm, &full);
+  Value fnv;
+  if (dict_get_str(vm, vm.builtins, pyl_str_c(vm, "__import__"), &fnv)) {
+    Str* fs = pyl_str_new(vm, full.data(), (uint32_t)full.size(), false);
+    PinGuard pf(vm, v_ptrv(fs));  // 跨 pyl_pcall（子模块体执行）
+    Value args[1] = {v_ptrv(fs)};
+    Value sub;
+    int rc = pyl_pcall(vm, fnv, args, 1, &sub);
+    if (rc == 0 && v_is_ptr(sub) && v_ptr(sub)->tt == T_MODULE) return sub;
+    if (rc != 0 && !exc_is(vm, sub, EXC_IMPORT))
+      pyl_throw(vm, sub);  // 子模块体内的 SyntaxError/RuntimeError 等不得吞成 AttributeError
+  }
+  pyl_getattr(vm, mv, name);  // 无此子模块：沿用模块属性的 AttributeError
+  return VAL_NONE;
+}
+
 void rt_register_import(VM& vm) {
   pyl_reg_native(vm, vm.builtins, "__import__", n_import);
   pyl_reg_native(vm, vm.builtins, "__import_rel__", n_import_rel);
+  pyl_reg_native(vm, vm.builtins, "__import_from__", n_import_from);
 }
 
 }  // namespace pyl

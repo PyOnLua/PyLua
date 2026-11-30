@@ -2990,7 +2990,14 @@ struct Codegen {
           Str* nm = n->names[i];
           Str* asname = n->names[i + 1];
           int f = fs->reg();
-          fs->kname_op(OP_GETFIELD, f, mod, nm);
+          // 取值走 __import_from__（CPython IMPORT_FROM 同型）：模块属性缺失且模块为包时回退导入子模块
+          fs->nregs = f + 5;  // 实参位 f+1..f+3：写之前抬高水位（maxstack 依据是峰值）
+          fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__import_from__"))));
+          fs->emit(mk_iABC(OP_MOVE, f + 1, mod, 0));
+          fs->emit(mk_iABx(OP_LOADK, f + 2, fs->kstr(n->str)));
+          fs->emit(mk_iABx(OP_LOADK, f + 3, fs->kstr(nm)));
+          fs->nregs = f + 1;
+          fs->emit(mk_iABC(OP_CALL, f, 4, 0));
           Node tgt{};
           tgt.kind = NK_Name;
           tgt.str = asname ? asname : nm;
