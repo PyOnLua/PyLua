@@ -1130,8 +1130,8 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     pending_exc = vm.err;  // volatile 语义经结构成员/参数规避：此值仅在 longjmp 后写一次
   } else {
     vm.recover = &sort_jb;
-    // nokeep: 本函数带本地 setjmp（禁 RAII）。更要注意：下面把 key 直接写进缓冲 List、没有
-    // 写屏障（已知问题.md：List 晋升后会收走年轻 key）——pyl_call 收养进保活表的 key 恰好掩护了它。
+    // nokeep: 本函数带本地 setjmp（禁 RAII）。key 直接写进缓冲 List：keys_l 可能在回调触发的
+    // minor 中晋升为老年代，写入后补写屏障（下方 gc_barrier）。
     for (uint32_t i = 0; i < sz; i++) {
       keys[i] = keyf == VAL_NONE ? items[i] : pyl_call(vm, keyf, &items[i], 1);
       // keys_l 可能在 key 回调触发的 minor 中被晋升：写入年轻 key 须补屏障
