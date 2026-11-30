@@ -47,6 +47,8 @@ static std::string read_capped(FILE* f, size_t cap_bytes) {
 }
 
 // ---------------- 一致性测试 runner ----------------
+// 目录下每个带同名 .out 的 .pyl 是一个用例（输出须与 .out 逐字节一致）；没有 .out 的 .pyl 是被
+// 用例 import 的辅助模块，不当用例跑（此前恒判 FAIL，套件基线长期带 8 个假失败）
 static int run_suite(const char* dir) {
   std::vector<std::string> files;
   std::error_code ec;
@@ -60,12 +62,16 @@ static int run_suite(const char* dir) {
     return 2;
   }
   std::sort(files.begin(), files.end());
-  int pass = 0, fail = 0;
+  int pass = 0, fail = 0, helpers = 0;
   for (auto& f : files) {
+    std::string outpath = f.substr(0, f.size() - 4) + ".out";
+    if (!fs::is_regular_file(outpath, ec)) {  // 辅助模块
+      helpers++;
+      continue;
+    }
     uint32_t len = 0;
     char* src = read_file(f.c_str(), &len);
     if (!src) continue;
-    std::string outpath = f.substr(0, f.size() - 4) + ".out";
     uint32_t outlen = 0;
     char* expect = read_file(outpath.c_str(), &outlen);
     VM* vm = vm_create();
@@ -103,7 +109,7 @@ static int run_suite(const char* dir) {
     vm_destroy(vm);
     pyl_threads_shutdown(true);  // threads（v0.10）：join 未收尾线程，防输出串扰后续用例
   }
-  printf("== suite: %d passed, %d failed ==\n", pass, fail);
+  printf("== suite: %d passed, %d failed, %d helper modules skipped ==\n", pass, fail, helpers);
   return fail ? 1 : 0;
 }
 
