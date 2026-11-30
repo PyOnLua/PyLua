@@ -1,0 +1,20 @@
+# 481: array.extend(自己) 必须按搬移后的新指针取源（审核 U13 P1 修复）。
+# 旧实现先 arr_reserve 再 memcpy(o->data)：o == a 时 realloc 已搬移并释放旧块，
+# 源指针悬垂（realloc 原地扩展才侥幸不炸，搬移即 UAF 读 + 数据错乱）。
+from array import array
+
+# 先填满容量（8 → 扩容到 16 必搬移），再自扩展
+a = array('i')
+for i in range(8):
+    a.append(i)
+a.extend(a)
+print(len(a), list(a))
+
+b = array('b', [1])
+b.extend(b)
+b.extend(b)
+print(list(b))
+
+c = array('i', range(40))
+c.extend(c)
+print(len(c), c[0], c[39], c[40], c[79])

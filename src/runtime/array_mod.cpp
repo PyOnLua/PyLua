@@ -185,9 +185,11 @@ static Value m_arr_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
     Array* o = (Array*)v_ptr(src);
     if (o->tc != a->tc)
       pyl_error(vm, EXC_TYPE, "can only extend with array of same kind");
-    arr_reserve(vm, a, a->size + o->size);
-    memcpy(a->data + (size_t)a->size * arr_itemsize(a), o->data, (size_t)o->size * arr_itemsize(o));
-    a->size += o->size;
+    uint32_t n = o->size;  // a.extend(a)：arr_reserve 可能搬移 a->data，o->data 随之悬垂——先记尺寸
+    arr_reserve(vm, a, a->size + n);
+    const uint8_t* s = (o == a) ? a->data : o->data;  // 自扩展：源取搬移后的新指针
+    memcpy(a->data + (size_t)a->size * arr_itemsize(a), s, (size_t)n * arr_itemsize(o));
+    a->size += n;
     return VAL_NONE;
   }
   IterGuard ig(vm, src);  // 任意可迭代：逐元素 append（__iter__ 可重入——守卫化）
