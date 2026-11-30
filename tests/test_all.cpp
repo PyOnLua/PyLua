@@ -2893,6 +2893,13 @@ static void test_regress_concurrency() {
   mark("[rg-conc] done\n");
 }
 
+// 本轮修复回归（from 包 import 子模块：属性缺失时回退导入子模块）
+static void test_regress_import_from() {
+  mark("[rg-from] enter\n");
+  CHECK(run_regress_src(kRegressImportFrom) == 0);
+  mark("[rg-from] done\n");
+}
+
 static uint32_t test_crc32(const uint8_t* p, size_t n) {
   uint32_t c = 0xFFFFFFFFu;
   for (size_t i = 0; i < n; i++) {
@@ -3126,6 +3133,7 @@ int main(int argc, char** argv) {
     {"regress_runtime", test_regress_runtime},
     {"regress_stdlib", test_regress_stdlib},
     {"regress_concurrency", test_regress_concurrency},
+    {"regress_import_from", test_regress_import_from},
     {"dict_del_cursor", test_dict_del_cursor},
     {"float_repr", test_float_repr},
     {"bytecode_audit_bounds", test_bytecode_audit_bounds},
