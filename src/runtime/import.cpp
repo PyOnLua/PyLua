@@ -167,6 +167,12 @@ static std::string dots_to_rel(const char* s, uint32_t n) {
 // 源码后缀（序即优先级，七步探测的源码层）：.pyl 原生 / .py Python 兼容后缀（同 .pyl 方言、同一编译器；源码层内殿后——陈旧 .plc 不遮蔽较新 .py）
 static const char* const SRC_EXTS[] = {".pyl", ".py"};
 
+// H14：裸 malloc 缓冲的 longjmp 兜底（read_file / zip 条目）。正常出口 free 后必须置空
+struct RawBufOwner {
+  char* p = nullptr;
+  ~RawBufOwner() { free(p); }
+};
+
 // 名字可寻性探测：七形态存在性（文件级，不读内容不执行）——父包先行判定用。
 static bool module_locatable(VM& vm, const std::vector<std::string>& roots, const std::string& rel) {
   const std::string cands[7] = { rel + ".pyl", rel + ".py", rel + ".plc", rel + ".pil",
@@ -412,6 +418,8 @@ Module* pyl_import_module(VM& vm, Str* name) {
 
   // 七步探测：① a/__init__.pyl（目录包源码）② a.pyl 源码（源码优先——开发树不被旧 .plc 遮蔽）③ a/__init__.py（目录包源码，Python 兼容后缀）④ a.py 源码（Python 兼容后缀）⑤ a/__init__.plc（目录包字节码）⑥ a.plc 字节码（无 __pycache__ 式新鲜度校验——分发者保证内容；坏版本/CRC已由反序列化校验拒绝，stderr 注记后按未命中继续，不遮蔽后续 root）⑦ a.pil 二进制扩展（无包形态；.plz 内条目经解包缓存目录转真实路径）
   char* src = nullptr;
+  RawBufOwner srco;
+  CxxGuard<RawBufOwner> gsrco(vm, &srco);  // 编译 OOM longjmp 时缓冲仍要被释放
   uint32_t len = 0;
   std::string found;
   CxxGuard<std::string> gfound(vm, &found);
@@ -426,7 +434,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
         src = from_archive
                   ? pyl_zip_read_entry(vm, r.c_str(), ent.c_str(), &len)
                   : read_file((r + "/" + ent).c_str(), &len);
-        if (src) { found = r + "/" + ent; is_pkg = (form == 0); break; }
+        if (src) { found = r + "/" + ent; is_pkg = (form == 0); srco.p = src; break; }
       }
     }
     if (src) break;
@@ -446,12 +454,16 @@ Module* pyl_import_module(VM& vm, Str* name) {
       if (!e1 && !e2 && tp >= ty) {                  // 陈旧判据：plc < 源码（用户口径）
         uint32_t blen = 0;
         char* bc = read_file(plc_path.c_str(), &blen);
+        RawBufOwner bco;
+        CxxGuard<RawBufOwner> gbco(vm, &bco);  // 反序列化 OOM longjmp 时释放
         if (bc) {
+          bco.p = bc;
           // 版本低于 v8 的缓存缺 doc/qualname/first_line（旧二进制所留）→ 视同陈旧，重编译覆写
           Proto* q = pyl_plc_version((const uint8_t*)bc, blen) >= PYL_PLC_VER_PLAIN
                          ? pyl_deserialize_buf(vm, (const uint8_t*)bc, blen, plc_path.c_str())
                          : nullptr;
           free(bc);
+          bco.p = nullptr;
           if (q && !plc_cache_from(q, found))
             q = nullptr;  // 来源不一致（同茎 .pyl/.py 共用 .plc——非本源码所出）→ 视同陈旧
           if (q) {  // 坏 .plc 自愈：deser 失败 → q=null → 落回重编译覆写
@@ -465,10 +477,13 @@ Module* pyl_import_module(VM& vm, Str* name) {
       p = pyl_compile(vm, src, len, found.c_str(), mn.c_str());
       if (!p) {
         free(src);
+        src = nullptr;
+        srco.p = nullptr;
         pyl_error(vm, EXC_IMPORT, "compilation failed for module '%s'", name->data);
       }
       free(src);  // 源码已消费：先释放再落 .plc（序列化 OOM longjmp 不再泄漏）
       src = nullptr;
+      srco.p = nullptr;
       // 尝试写邻位 .plc（目录可写性只判一次：失败即 memo，进程内不再尝试）
       if (!from_archive && !plc_path.empty() && plc_cache_enabled()) {
         size_t sl = found.find_last_of("/\\");
@@ -482,6 +497,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
     } else {
       free(src);
       src = nullptr;
+      srco.p = nullptr;
     }
     std::string pkgdir;
     CxxGuard<std::string> gpkg(vm, &pkgdir);
@@ -506,9 +522,13 @@ Module* pyl_import_module(VM& vm, Str* name) {
                        ? pyl_zip_read_entry(vm, r.c_str(), ent.c_str(), &blen)
                        : read_file(cand.c_str(), &blen);
         if (!bc) continue;
+        RawBufOwner bco2;
+        CxxGuard<RawBufOwner> gbco2(vm, &bco2);  // 反序列化 OOM longjmp 时释放
+        bco2.p = bc;
         Proto* p = pyl_deserialize_buf(vm, (const uint8_t*)bc, blen, cand.c_str());
         free(bc);
         bc = nullptr;  // R12：规范 §8 释放后置空
+        bco2.p = nullptr;
         if (!p) continue;
         // p 到装入模块体（exec_module_proto——跑脚本）之前仅存 C 局部：先钉住
         PinGuard pq(vm, v_ptrv(p));
