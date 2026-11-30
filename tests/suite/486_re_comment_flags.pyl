@@ -1,0 +1,21 @@
+# 486: 内联全局标志的预扫描必须跳过 (?#…) 注释（审核 U12 P2 修复）。
+# 旧实现不跳过注释：注释里的 "(?i)" 被误当全局组并报"flags 不在开头"；注释里的 '['
+# 被当成字符类起点，把其后真正的全局组吞掉。
+import re
+
+
+def bad(pat):
+    try:
+        re.compile(pat)
+        return False
+    except Exception:
+        return True
+
+
+print(bool(re.match('(?#c)(?i)abc', 'ABC')))
+print(bool(re.match('(?i)(?#x)abc', 'ABC')))
+print(bool(re.match('(?#)a', 'a')))
+print(bool(re.match('(?#)(?s)a.b', 'a\nb')))
+print(bad('a(?#c)(?i)'))
+print(bad('(?# [) (?i)a'))
+print(bad('(?#unterminated'))
