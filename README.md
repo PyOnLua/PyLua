@@ -75,7 +75,7 @@ print(name |> (lambda s: s.upper()), describe(Circle(2)))
 | `src/ext/ctypes/` | `_ctypes.pil` 插件源码（libffi 3.4.8） |
 | `stdlib/` | 脚本标准库唯一源头（45 个懒载模块 + `_prelude.pyl`） |
 | `cli/` | `pylua`（运行/REPL/测试驱动）与 `pyluac`（编译/反汇编） |
-| `tests/` | C++ 单元测试（`test_all.cpp`）、`.pyl` 一致性测试套件（`tests/suite/`）、插件与构造测试 |
+| `tests/` | C++ 单元测试（`test_all.cpp` + 回归脚本 `regress_cases.inc`）、`.pyl` 一致性测试套件（`tests/suite/`，带 `.out` 的是用例、无 `.out` 的是辅助模块）、插件与构造测试 |
 | `examples/` | C++ 宿主嵌入示例与 `.pil` 插件/`setuptools` 示例 |
 | `benchmarks/` | 语言与运行时基准脚本 |
 | `tools/` | 静态门禁（`trav_check.py` / `check_ptr_hygiene.py` / `reentry_map.py`）、对照与表生成工具 |
