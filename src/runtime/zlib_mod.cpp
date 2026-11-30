@@ -208,14 +208,16 @@ static Value zn_compress(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     mz_ulong cap = mz_compressBound(dn);
     uint8_t* buf = (uint8_t*)malloc(cap ? (size_t)cap : 1);
     if (!buf) pyl_error(vm, EXC_VALUE, "zlib: out of memory");
+    RawBufOwner rb;  // pyl_new_bytes 可 OOM 长跳：缓冲须有属主
+    rb.p = (char*)buf;
+    CxxGuard<RawBufOwner> grb(vm, &rb);
     mz_ulong ol = cap;
     int rc = mz_compress2(buf, &ol, d, dn, lvl);
-    if (rc != MZ_OK) {
-      free(buf);
-      zthrow(vm, "compress failed (rc=%d)", rc);
-    }
+    if (rc != MZ_OK) zthrow(vm, "compress failed (rc=%d)", rc);  // rb 负责 free
+    if (ol > 0xFFFFFFFFull) zthrow(vm, "compressed output too large");
     Value v = v_ptrv(pyl_new_bytes(vm, buf, (uint32_t)ol));
     free(buf);
+    rb.p = nullptr;
     return v;
   }
   int win = gz ? -15 : (int)wbits;  // raw 窗口（9..15 用 mz_compress2 固定 15——窗口差异只影响压缩字节，不断言）
@@ -224,6 +226,7 @@ static Value zn_compress(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (gz) {  // gzip 容器（RFC 1952；FLG=0、mtime=0、OS=255）
     uint32_t crc = (uint32_t)mz_crc32(0, d, dn);
     std::string gz;
+    CxxGuard<std::string> ggz(vm, &gz);  // swap 后 out 持有本缓冲；gz 侧为旧 out（同样需属主）
     gz.push_back((char)0x1f);
     gz.push_back((char)0x8b);
     gz.push_back((char)8);

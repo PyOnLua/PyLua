@@ -55,6 +55,9 @@ Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 Native* make_ext_native(VM& vm, void* fn, void* user, const char* name) {
   ExtFn* e = (ExtFn*)malloc(sizeof(ExtFn));
   if (!e) pyl_error(vm, EXC_RUNTIME, "loadlib: out of memory");
+  RawBufOwner eowner;  // 下方 gc_alloc/pyl_str_c 可 OOM 长跳：盒须有属主
+  eowner.p = (char*)e;
+  CxxGuard<RawBufOwner> geowner(vm, &eowner);
   e->fn = fn;
   e->user = user;
   // 先清字段（gc_alloc 不清零）；到入表之间只有分配——不是 GC 点，无需挂根
@@ -63,6 +66,7 @@ Native* make_ext_native(VM& vm, void* fn, void* user, const char* name) {
   n->name = pyl_str_c(vm, name ? name : "extfn");
   n->fn = ext_trampoline;
   n->user = e;
+  eowner.p = nullptr;  // 所有权移交 Native（immortal，进程级不释放）
   return n;
 }
 
