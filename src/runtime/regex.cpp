@@ -78,6 +78,14 @@ static uint32_t prescan_inline_flags(const char* p, uint32_t n, uint32_t base,
   while (i < n) {
     char c = p[i];
     if (c == '\\') { i += 2; at_start = false; continue; }
+    if (c == '(' && i + 2 < n && p[i + 1] == '?' && p[i + 2] == '#') {  // (?#…) 注释：整体跳过
+      // 注释既不视为"已出现非标志内容"，也不能忽略其内部字符——旧实现不跳过注释，
+      // 注释里的 "(?i)" 会被误当全局组、注释里的 '[' 会吞掉后面的全局组（双向误判）。
+      i += 3;
+      while (i < n && p[i] != ')') i++;
+      if (i < n) i++;  // 收掉 ')'
+      continue;
+    }
     if (c == '[') {  // 跳过字符类
       i++;
       if (i < n && p[i] == '^') i++;
