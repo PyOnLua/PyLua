@@ -567,32 +567,60 @@ Module* pyl_import_module(VM& vm, Str* name) {
   pyl_error(vm, EXC_IMPORT, "No module named '%s'", name->data);
 }
 
-// 相对导入解析：name 以 '.' 开头 → 按当前执行 Proto 的 module_name 定基包。
+// 当前帧所属模块（相对导入定基用；CPython 取 globals['__package__'] 同型）：帧函数的 0 号
+// upvalue 恒为其所在模块的 globals——__name__ 为模块名、带 __path__ 即包自身。嵌套函数/类体/
+// 生成器帧的 Proto 不带 module_name（只有模块顶层 Proto 有），按帧函数取与嵌套层级无关。
+// 兜底：宿主自建 env 可无 __name__（pyl_run_source_env）→ 退回当前帧 Proto 的 module_name。
+static void frame_module(VM& vm, std::string& mod, bool& is_pkg) {
+  mod.clear();
+  is_pkg = false;
+  CallInfo* ci = vm.co->ci;
+  if (!ci) return;
+  Str* k_name = pyl_str_c(vm, "__name__");
+  Str* k_path = pyl_str_c(vm, "__path__");
+  if (ci->func && v_is_ptr(*ci->func) && v_ptr(*ci->func)->tt == T_FUNCTION) {
+    Function* fn = (Function*)v_ptr(*ci->func);
+    if (fn->nupvals > 0 && fn->upvals[0]) {
+      Value ev = *fn->upvals[0]->slot;  // 帧函数/env 经调用栈为根；下面两次查表不分配、不跑用户代码
+      if (v_is_ptr(ev) && v_ptr(ev)->tt == T_DICT) {
+        Dict* env = (Dict*)v_ptr(ev);
+        Value nv;
+        if (dict_get_str(vm, env, k_name, &nv) && v_is_ptr(nv) && v_ptr(nv)->tt == T_STR)
+          mod.assign(((Str*)v_ptr(nv))->data, ((Str*)v_ptr(nv))->len);
+        is_pkg = dict_get_str(vm, env, k_path, &nv);
+      }
+    }
+  }
+  if (mod.empty() && ci->proto && ci->proto->module_name)
+    mod.assign(ci->proto->module_name->data, ci->proto->module_name->len);
+}
+
+// 相对导入解析：name 以 '.' 开头 → 按当前帧所属模块定基包（CPython importlib._resolve_name 同型）。
 Str* pyl_resolve_import(VM& vm, Str* name) {
   if (!name->len || name->data[0] != '.') return name;
   int level = 0;
   while (level < (int)name->len && name->data[level] == '.') level++;
-  const char* mod = "__main__";
-  CallInfo* ci = vm.co->ci;
-  if (ci && ci->proto && ci->proto->module_name) mod = ci->proto->module_name->data;
-  std::string base;
-  std::string m(mod ? mod : "");
-  CxxGuard<std::string> gbase(vm, &base), gm(vm, &m);
-  if (!m.empty() && m != "__main__") {
-    size_t last = m.rfind('.');
-    base = last == std::string::npos ? "" : m.substr(0, last);
-    for (int i = 1; i < level; i++) {
-      size_t l2 = base.rfind('.');
-      base = l2 == std::string::npos ? "" : base.substr(0, l2);
-    }
+  std::string m, base, rest, full;
+  CxxGuard<std::string> gm(vm, &m), gbase(vm, &base), grest(vm, &rest), gfull(vm, &full);
+  bool is_pkg = false;
+  frame_module(vm, m, is_pkg);
+  if (!m.empty() && m.back() == '.') {  // Proto 形态的包名带尾点（"pkg."）
+    m.pop_back();
+    is_pkg = true;
   }
-  std::string rest(name->data + level, name->len - level);
-  std::string full;
-  CxxGuard<std::string> grest(vm, &rest), gfull(vm, &full);
-  if (base.empty()) full = rest;
-  else full = rest.empty() ? base : base + "." + rest;
-  if (full.empty())
-    pyl_error(vm, EXC_IMPORT, "attempted relative import beyond top-level package");
+  if (m.empty() || m == "__main__")
+    pyl_error(vm, EXC_IMPORT, "attempted relative import with no known parent package");
+  // 包 = 当前模块的父包（包自身即本包）；level 个点须向上 level-1 级，不够即越过顶层包——
+  // 不得回落成顶层导入（静默成功会把别的模块当本包成员绑定）
+  base = is_pkg ? m : m.substr(0, m.rfind('.'));
+  for (int i = 1; i < level; i++) {
+    size_t l2 = base.rfind('.');
+    if (l2 == std::string::npos)
+      pyl_error(vm, EXC_IMPORT, "attempted relative import beyond top-level package");
+    base.resize(l2);
+  }
+  rest.assign(name->data + level, name->len - level);
+  full = rest.empty() ? base : base + "." + rest;
   return pyl_str_new(vm, full.data(), (uint32_t)full.size(), false);
 }
 
