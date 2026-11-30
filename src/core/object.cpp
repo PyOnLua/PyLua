@@ -3423,6 +3423,15 @@ static Value slice_container(VM& vm, Value obj, Slice* sl) {
     uint32_t cnt = cplen ? cplen : 1;
     size_t blk_bytes = (size_t)cnt * (sizeof(const char*) + sizeof(uint32_t));
     char* blk = (char*)pyl_realloc_checked(vm, nullptr, 0, blk_bytes);
+    // 下方 sb.put/finish 可 OOM 长跳：偏移表须有属主（用 vm.alloc_fn 释放，兼容自定义分配器）
+    struct BlkHold {
+      VM& vm;
+      void* p;
+      ~BlkHold() {
+        if (p) vm.alloc_fn(vm.alloc_ud, p, 0, 0);
+      }
+    } bh{vm, blk};
+    CxxGuard<BlkHold> gbh(vm, &bh);
     const char** offs = (const char**)blk;
     uint32_t* advs = (uint32_t*)(blk + (size_t)cnt * sizeof(const char*));
     const char* p = s->data, * e = s->data + s->len;
@@ -3444,6 +3453,7 @@ static Value slice_container(VM& vm, Value obj, Slice* sl) {
     Value r = v_ptrv(sb.finish(vm, false));
     pyl_sb_unregister(vm, &sb);
     vm.alloc_fn(vm.alloc_ud, blk, blk_bytes, 0);
+    bh.p = nullptr;  // 已释放，摘掉清理链属主
     return r;
   }
   Value* items = nullptr;  // R12：规范 §8 创建即 nullptr

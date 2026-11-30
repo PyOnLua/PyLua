@@ -701,6 +701,7 @@ BigInt* bits_to_bi(VM& vm, const std::vector<uint32_t>& v);
 // 右移位截断：转 2^32 肢丢低位再转回——省 2^n 幂构造与 Knuth D（两段 O(n²) 紧循环 vs 幂 O(M(n)log n)+除法 O(n·m)）
 BigInt* shift_right_bits(VM& vm, const BigInt* a, uint64_t n) {
   std::vector<uint32_t> bits = bi_to_bits(a);
+  CxxGuard<std::vector<uint32_t>> gbits(vm, &bits);  // bi_alloc/bits_to_bi 可 OOM 长跳
   uint64_t drop = n >> 5, rem = n & 31;
   bool dropped_nonzero = false;  // 被丢位是否非零（负数地板修正依据）
   for (uint64_t k = 0; k < drop && k < bits.size(); k++)
@@ -840,25 +841,37 @@ static Value big_bitwise(VM& vm, Op op, BigInt* a, BigInt* b) {
   if (!an && !bn) {
     std::vector<uint32_t> res = u_bits(bi_to_bits(a), bi_to_bits(b),
                                        op == OP_BAND ? 0 : op == OP_BOR ? 1 : 2);
+    CxxGuard<std::vector<uint32_t>> gres(vm, &res);  // bits_to_bi 可 OOM 长跳
     return bi_canonical(vm, bits_to_bi(vm, res));
   }
   if (an && bn) {
     // 实证恒等式（CPython 对拍）：x&y = -(ma|mb)-1
     int sel = op == OP_BAND ? 1 : op == OP_BOR ? 0 : 2;  // AND 用 or-bits、OR 用 and-bits
     std::vector<uint32_t> u = u_bits(bi_to_bits(ma), bi_to_bits(mb), sel);
+    CxxGuard<std::vector<uint32_t>> gu(vm, &u);
     if (op == OP_BXOR) return bi_canonical(vm, bits_to_bi(vm, u));
     return neg_dec(bi_canonical(vm, bits_to_bi(vm, u)));  // -(u)-1
   }
   BigInt* pos = an ? b : a;
   BigInt* m = an ? ma : mb;
   std::vector<uint32_t> pb = bi_to_bits(pos);
+  CxxGuard<std::vector<uint32_t>> gpb(vm, &pb);
   std::vector<uint32_t> mbits = bi_to_bits(m);
-  if (op == OP_BAND)  // pos & neg = pos - uand(pos, m)
-    return big_arith(vm, OP_SUB, pos, bits_to_bi(vm, u_bits(pb, mbits, 0)));
-  if (op == OP_BOR)   // pos | neg = -(m - uand(m, pos)) - 1
-    return neg_dec(big_arith(vm, OP_SUB, m, bits_to_bi(vm, u_bits(mbits, pb, 0))));
+  CxxGuard<std::vector<uint32_t>> gmb(vm, &mbits);
+  if (op == OP_BAND) {  // pos & neg = pos - uand(pos, m)
+    std::vector<uint32_t> u = u_bits(pb, mbits, 0);
+    CxxGuard<std::vector<uint32_t>> gu(vm, &u);
+    return big_arith(vm, OP_SUB, pos, bits_to_bi(vm, u));
+  }
+  if (op == OP_BOR) {  // pos | neg = -(m - uand(m, pos)) - 1
+    std::vector<uint32_t> u = u_bits(mbits, pb, 0);
+    CxxGuard<std::vector<uint32_t>> gu(vm, &u);
+    return neg_dec(big_arith(vm, OP_SUB, m, bits_to_bi(vm, u)));
+  }
   // pos ^ neg = -(uxor(pos, m)) - 1
-  return neg_dec(bi_canonical(vm, bits_to_bi(vm, u_bits(pb, mbits, 2))));
+  std::vector<uint32_t> u = u_bits(pb, mbits, 2);
+  CxxGuard<std::vector<uint32_t>> gu(vm, &u);
+  return neg_dec(bi_canonical(vm, bits_to_bi(vm, u)));
 }
 
 // ~bigint = -x-1
