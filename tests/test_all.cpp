@@ -753,6 +753,41 @@ static void test_bigint_oom() {
   mark("[bo] done\n");
 }
 
+// H14 清理时序：登记项必须在"抛出点"执行，而不是 longjmp 落点。
+// 旧实现只在落点清理：落点函数（及其调用的析构器）的栈帧压在死栈上，会把同样躺在死栈里、
+// 尚待处理的 JmpCleanup 节点的 fn/next 冲掉 → 下一次 call 跳垃圾地址（threads_oom 曾因此
+// 稳定 0xC0000005）。这里用 64 层递归守卫 + 每次析构烧 16KB 栈强制该几何：旧实现首个析构器
+// 就会覆盖最外层尚未处理的节点；新实现析构在抛出点（栈最深）完成，不会互相覆盖。
+static int g_shallow_dtors = 0;
+struct ShallowProbe {
+  ~ShallowProbe() {
+    volatile char burn[16384];
+    burn[0] = (char)g_shallow_dtors;
+    burn[sizeof(burn) - 1] = (char)(g_shallow_dtors >> 3);
+    g_shallow_dtors++;
+  }
+};
+static void shallow_guard_chain(VM& vm, int depth) {
+  ShallowProbe p;
+  CxxGuard<ShallowProbe> g(vm, &p);
+  if (depth > 0) shallow_guard_chain(vm, depth - 1);
+  else pyl_error(vm, EXC_RUNTIME, "shallow-guard boom");
+}
+static void shallow_throw_fn(VM& vm, void*) { shallow_guard_chain(vm, 63); }
+static void test_cxx_cleanup_shallow() {
+  mark("[cxxs] enter\n");
+  VM* vm = vm_create();
+  g_shallow_dtors = 0;
+  Value out = VAL_NONE;
+  CHECK(pyl_pcall_native(*vm, shallow_throw_fn, nullptr, &out) == 1);
+  CHECK(v_is_ptr(out));                       // 异常对象完整送达
+  CHECK(g_shallow_dtors == 64);               // 全部 64 个守卫恰好析构一次
+  CHECK(pyl_run_source(*vm, "assert 1 + 1 == 2\n", 18, "<cxxs>") == 0);  // 清理未破坏 VM
+  vm_destroy(vm);
+  mark("[cxxs] done\n");
+}
+
+
 // H14 清理登记表端到端：上面各 native 在 longjmp 落点由 CxxGuard 释放 C++ 容器/句柄。
 // 这里在"首个分配即失败"的硬 OOM 下逐个调用这些路径，锁三件事：不崩（清理不重复释放/不碰已弃栈）、
 // 抛的是 MemoryError 单例、落点恢复后 VM 仍可正常运行。泄漏量本身依赖 C++ 堆计数（不可移植），
@@ -2931,6 +2966,7 @@ int main(int argc, char** argv) {
     {"strbuf_nofail", test_strbuf_nofail},
     {"oom_uncaught", test_oom_uncaught},
     {"bigint_oom", test_bigint_oom},
+    {"cxx_cleanup_shallow", test_cxx_cleanup_shallow},
     {"h14_oom_cleanup", test_h14_oom_cleanup},
     {"oom_pending", test_oom_pending_gc},
     {"ics_scratch_oom", test_ics_scratch_oom},
