@@ -177,7 +177,7 @@ static Value csv_make_dialect(VM& vm, Value base, Dict* kw) {
                                   "quotechar", "quoting", "skipinitialspace", "strict"};
   bool from_kw[8] = {false, false, false, false, false, false, false, false};
   auto keep = [&](int i) { if (v_is_ptr(v[i])) scope.keep(v[i]); };  // 立即量/None/未给不占槽
-  for (int i = 0; i < 8; i++) {  // nokeep: 至多 8 轮（参数个数）；取到的值已由 scope.keep 显式挂根，本函数带本地 setjmp（禁 RAII）
+  for (int i = 0; i < 8; i++) {  // nokeep: 至多 8 轮（参数个数，表增长以 8 为界）；取到的值已由 scope.keep 显式挂根，轮末无需清表
     if (csv_kw_get(vm, kw, kNames[i], &v[i]) && v[i] != VAL_UNDEF) from_kw[i] = true;
     if (!from_kw[i] && base != VAL_UNDEF) {
       Value tmp = VAL_NONE;
