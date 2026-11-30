@@ -67,6 +67,11 @@ static Proto* probe_stdlib_file(VM& vm, const char* stem,
   std::vector<std::string> roots;
   CxxGuard<std::vector<std::string>> groots(vm, &roots);  // 下方编译/反序列化可 longjmp
   stdlib_roots(vm, roots);
+  struct BufOwner {
+    char* p = nullptr;
+    ~BufOwner() { free(p); }
+  } bo;
+  CxxGuard<BufOwner> gbo(vm, &bo);
   const char* exts[2] = {".pyl", ".plc"};
   for (const char* ext : exts) {  // nokeep: zip 查找 / 读取不跑用户代码（分类器保守判重入）
     std::string ent = std::string(stem) + ext;
@@ -77,11 +82,13 @@ static Proto* probe_stdlib_file(VM& vm, const char* stem,
       char* buf = z ? pyl_zip_read_entry(vm, r.c_str(), ent.c_str(), &len)
                     : pyl_read_file((r + "/" + ent).c_str(), &len);
       if (!buf) continue;
+      bo.p = buf;
       Proto* p = nullptr;
       if (ext[2] == 'y') {  // .pyl 源码
         p = pyl_compile(vm, buf, len, chunk, modname);
         if (!p) {
           free(buf);
+          bo.p = nullptr;
           fprintf(stderr, "pylua: FATAL std module '%s' compilation failed (%s)\n",
                   stem, ent.c_str());
           abort();
@@ -93,6 +100,7 @@ static Proto* probe_stdlib_file(VM& vm, const char* stem,
         }
       }
       free(buf);
+      bo.p = nullptr;
       if (p) return p;
     }
   }
