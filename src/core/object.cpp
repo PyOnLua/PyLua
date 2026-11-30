@@ -4673,7 +4673,8 @@ static bool iter_builtin_next(VM& vm, Iter* it, Value* out) {
       Range* r = (Range*)o;
       uint64_t cnt = range_count(r);
       if ((uint64_t)it->pos >= cnt) return false;
-      *out = pyl_int(vm, r->start + it->pos * r->step);
+      // pos*step 的中间积可越 int64（元素本身仍在 [start, stop) 内）——同 pyl_getitem 的 T_RANGE 走 __int128
+      *out = pyl_int(vm, (int64_t)((__int128)r->start + (__int128)it->pos * (__int128)r->step));
       it->pos += 1;
       return true;
     }

@@ -1,0 +1,13 @@
+# 483: range 迭代用 __int128 算元素（审核 U2 P1 修复）。
+# 旧实现 r->start + pos * r->step 是 int64 有符号乘法：pos*step 可越过 INT64_MAX
+# （元素本身仍在范围内），构成 UB 并产出错值。与 pyl_getitem 的 T_RANGE 口径对齐。
+r = range(-2 ** 63, 2 ** 63 - 1, 2 ** 62)
+it = iter(r)
+print(next(it), next(it), next(it), next(it))
+print(list(r))
+
+r2 = range(2 ** 63 - 1, -2 ** 63, -(2 ** 62))
+print(list(r2))
+
+r3 = range(-2 ** 62, 2 ** 62, 2 ** 61)
+print(list(r3))
