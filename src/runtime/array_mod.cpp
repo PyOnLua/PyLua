@@ -66,9 +66,16 @@ void arr_reserve(VM& vm, Array* a, uint32_t need_elems) {
 }
 
 static inline int64_t arr_load_i64(const Array* a, uint32_t i) {
-  int64_t v = 0;
-  memcpy(&v, a->data + (size_t)i * k_tcs[a->tc].isz, k_tcs[a->tc].isz);  // 小端主机原生
-  return v;
+  const ArrTcDef& d = k_tcs[a->tc];
+  uint64_t u = 0;
+  memcpy(&u, a->data + (size_t)i * d.isz, d.isz);  // 小端主机原生
+  if (d.is_signed && d.isz < 8) {
+    // 窄有符号型：memcpy 只填低字节、高位为零，须按元素宽度补符号扩展
+    //（'b'{0xFF} → -1，否则 array('b',[-1])[0] 会读成 255）
+    const uint32_t bits = (uint32_t)d.isz * 8;
+    if (u & ((uint64_t)1 << (bits - 1))) u |= ~(((uint64_t)1 << bits) - 1);
+  }
+  return (int64_t)u;
 }
 
 // ---- 元素读写（object.cpp getitem/setitem/迭代共用） ----
