@@ -1,0 +1,6 @@
+# sub
+import os
+
+
+def self_path_ok():
+    return os.path.isfile(__file__) and os.path.basename(__file__) == 'sub476.pyl'

@@ -1,0 +1,103 @@
+# 476: __file__（CPython 3.9+ 同语义：绝对路径；-c / REPL 不定义）。主脚本 / 导入模块 / 包 / 标准库模块 /
+# 子进程（相对路径、绝对路径、-c、.plc 主程序）。输出只含布尔与文件名——跨平台逐字节稳定。
+# 无 .out 的 helper_mod_476 / pkg476 / helper_476_child 是本用例的夹具。
+import os
+import pathlib
+import subprocess
+import sys
+
+f = __file__
+print('main:', type(f).__name__, os.path.isabs(f), os.path.basename(f) == '476_main_file.pyl',
+      os.path.isfile(f))
+print('sibling:', open(os.path.join(os.path.dirname(f), 'helper_476_data.txt')).read().strip())
+p = pathlib.Path(f)
+print('pathlib:', p.name, os.path.isdir(str(p.parent)))
+
+import helper_mod_476
+root = os.getcwd()
+os.chdir('build')  # 绝对路径：换 cwd 后仍可定位
+print('after-chdir:', os.path.isfile(f), os.path.isfile(helper_mod_476.__file__))
+os.chdir(root)
+
+
+def where():
+    return __file__
+
+
+print('in-fn:', where() == f, (lambda: __file__)() == f, [__file__ for _ in range(1)][0] == f)
+exec('r = __file__', globals())
+print('exec-globals:', r == f)
+try:
+    exec('q = __file__', {})
+    print('exec-fresh: defined')
+except NameError:
+    print('exec-fresh: NameError')
+
+mf = helper_mod_476.__file__
+print('mod:', os.path.isabs(mf), os.path.basename(mf) == 'helper_mod_476.pyl',
+      helper_mod_476.self_path_ok())
+import pkg476.sub476
+print('pkg:', os.path.isabs(pkg476.__file__), os.path.basename(pkg476.__file__) == '__init__.pyl',
+      os.path.isabs(pkg476.__path__), os.path.dirname(pkg476.__file__) == pkg476.__path__,
+      pkg476.sub476.self_path_ok())
+import functools
+import json
+sf = getattr(functools, '__file__', None)  # 文件形态有；内嵌（embed）构建无——皆合法
+print('stdlib:', sf is None or os.path.isabs(sf))
+print('native:', not hasattr(sys, '__file__'), not hasattr(json, '__file__'))
+
+EXE = sys.executable
+HERE = os.path.dirname(f)
+
+
+def run(cmd):
+    r = subprocess.run(cmd, capture_output=True)
+    out = r.stdout
+    if isinstance(out, bytes):
+        out = out.decode('utf-8', 'replace')
+    return r.returncode, out.strip()
+
+
+child = os.path.join('tests', 'suite', 'helper_476_child.pyl')
+print('child-rel:', *run(EXE + ' ' + child))
+print('child-abs:', *run(EXE + ' ' + os.path.join(HERE, 'helper_476_child.pyl')))
+print('cwd-root:', *run('cd ' + os.path.join('tests', 'suite') + ' && ' + EXE + ' helper_476_cwd.pyl'))
+print('inline:', *run(EXE + ' -c "print(\'__file__\' in globals())"'))
+# .plc 主程序：__file__ = .plc 自身路径（CPython "python x.pyc" 同型）
+PYLUAC = os.path.join(os.path.dirname(EXE), 'pyluac')
+if os.sep == '\\':
+    PYLUAC += '.exe'
+out = os.path.join('build', '_476_child.plc')
+rc, _ = run(PYLUAC + ' -o ' + out + ' ' + child)
+print('plc-compile:', rc)
+print('plc-main:', *run(EXE + ' ' + out))
+os.remove(out)
+# 非 ASCII 路径作为命令行参数：中文目录 + 中文脚本名。Windows 下 __file__ 须为 UTF-8 str（可据此 open()）；
+# 目录内的 import 不得静默 abort——CLI 取脚本目录、import 探测 sys.path 条目都曾从 ACP 窄字节直接构造
+# std::filesystem::path（MinGW 按 UTF-8 解码，非 ASCII 即抛异常，-fno-exceptions 下 rc=3 无输出）。
+cn_dir = os.path.join('build', '_476_中文目录')
+if not os.path.isdir(cn_dir):
+    os.mkdir(cn_dir)
+cn_rel = os.path.join(cn_dir, '脚本476.pyl')
+f2 = open(cn_rel, 'w')
+f2.write("# cn\n"
+         "import os\n"
+         "import cnmod\n"
+         "try:\n"
+         "    __import__('中文模块476')\n"
+         "except ImportError:\n"
+         "    pass\n"
+         "print('cn:', __file__.endswith('脚本476.pyl'), os.path.isfile(__file__), '中文' in __file__,\n"
+         "      open(__file__).readline().strip() == '# cn', cnmod.X == 476,\n"
+         "      os.path.isabs(cnmod.__file__) and cnmod.__file__.endswith('cnmod.pyl'))\n")
+f2.close()
+f2 = open(os.path.join(cn_dir, 'cnmod.pyl'), 'w')
+f2.write('X = 476\n')
+f2.close()
+print('cn-rel:', *run(EXE + ' ' + cn_rel))
+print('cn-abs:', *run(EXE + ' ' + os.path.abspath(cn_rel)))
+for left in ('脚本476.pyl', 'cnmod.pyl', 'cnmod.plc'):  # 邻位 .plc 缓存随清理
+    p = os.path.join(cn_dir, left)
+    if os.path.exists(p):
+        os.remove(p)
+os.rmdir(cn_dir)

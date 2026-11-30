@@ -1,0 +1,4 @@
+import os
+import helper_mod_476  # 无脚本目录时 sys.path[0] 为 "."：__file__ 须已词法规范化（不带 "./" 段）
+me = os.path.abspath(__file__)
+print(helper_mod_476.__file__ == os.path.join(os.path.dirname(me), 'helper_mod_476.pyl'))

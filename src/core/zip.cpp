@@ -2,6 +2,7 @@
 
 #include "../pyl.h"
 #include "../nat_args.h"
+#include "fs_path.h"
 #include "miniz.h"
 
 #include <cstdio>
@@ -52,7 +53,7 @@ static mz_zip_archive* get_reader(VM& vm, const char* path, bool* corrupt) {
   *corrupt = false;
   ZipState* zs = zstate(vm);
   std::error_code ec;
-  fs::path fp(path);
+  fs::path fp = fs_path_of(path ? path : "");  // 归档路径来自 argv/sys.path：经 ACP 转宽（fs_path.h）
   fs::file_time_type mtime = fs::last_write_time(fp, ec);
   if (ec) return nullptr;
   uintmax_t fsize = fs::file_size(fp, ec);
@@ -367,7 +368,7 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
   const char* base_name = slash ? slash + 1 : entry;
 
   std::error_code ec;
-  fs::path dir = fs::path(base) / sub;
+  fs::path dir = fs_path_of(base) / sub;  // base 来自 getenv（ACP 字节；%TEMP% 可含非 ASCII 用户名）
   fs::path dest = dir / base_name;
 #ifndef _WIN32
   auto cache_dir_safe = [&](const fs::path& d) -> bool {

@@ -1,6 +1,7 @@
 // prelude.cpp — 预置脚本装载：builtins 异常类层级（_prelude）+ 脚本标准库模块。
 
 #include "../pyl.h"
+#include "../core/fs_path.h"
 #include <errno.h>
 #include <string>
 #include <vector>
@@ -35,7 +36,7 @@ static bool stdlib_is_plz(const std::string& r) {
   if (e[0] != '.' || (e[1] | 32) != 'p' || (e[2] | 32) != 'l' || (e[3] | 32) != 'z')
     return false;
   std::error_code ec;
-  return fs::is_regular_file(r, ec);
+  return fs::is_regular_file(fs_path_of(r), ec);
 }
 
 static void stdlib_roots(VM& vm, std::vector<std::string>& roots) {
@@ -61,9 +62,9 @@ static void stdlib_roots(VM& vm, std::vector<std::string>& roots) {
   }
 }
 
-// 文件探测：各 root 下 <stem>.pyl → 编译
-static Proto* probe_stdlib_file(VM& vm, const char* stem,
-                                const char* chunk, const char* modname) {
+// 文件探测：各 root 下 <stem>.pyl → 编译；命中时 *file = 命中路径（模块 __file__ 用）
+static Proto* probe_stdlib_file(VM& vm, const char* stem, const char* chunk, const char* modname,
+                                std::string* file) {
   std::vector<std::string> roots;
   CxxGuard<std::vector<std::string>> groots(vm, &roots);  // 下方编译/反序列化可 longjmp
   stdlib_roots(vm, roots);
@@ -98,15 +99,19 @@ static Proto* probe_stdlib_file(VM& vm, const char* stem,
       }
       free(buf);
       bo.p = nullptr;
-      if (p) return p;
+      if (p) {
+        if (file) *file = r + "/" + ent;
+        return p;
+      }
     }
   }
   return nullptr;
 }
 
-// 统一解析链（先到先用）：内嵌 PLC →（deser 失败自愈降级）内嵌 SRC → 文件探测
-static Proto* resolve_std_proto(VM& vm, const char* stem,
-                                const char* chunk, const char* modname) {
+// 统一解析链（先到先用）：内嵌 PLC →（deser 失败自愈降级）内嵌 SRC → 文件探测。
+// file：文件形态命中时带出落盘路径（内嵌形态不写——无磁盘文件，模块不设 __file__）
+static Proto* resolve_std_proto(VM& vm, const char* stem, const char* chunk, const char* modname,
+                                std::string* file) {
   const char* esrc = nullptr;
   uint32_t elen = 0;
   const unsigned char* eplc = nullptr;
@@ -128,7 +133,7 @@ static Proto* resolve_std_proto(VM& vm, const char* stem,
     }
     return p;
   }
-  return probe_stdlib_file(vm, stem, chunk, modname);
+  return probe_stdlib_file(vm, stem, chunk, modname, file);
 }
 
 // builtins 异常类层级（_prelude）：类定义/args/__str__/继承链全在脚本层
@@ -136,7 +141,7 @@ static Proto* resolve_std_proto(VM& vm, const char* stem,
 void rt_run_prelude(VM& vm) {
   if (getenv("PYLUA_NO_PRELUDE")) return;  // 调试开关：跳过 prelude（异常类不可用）
   if (vm.exc_types[EXC_BASE]) return;      // 幂等（pyl_load_stdlib 重入）
-  Proto* p = resolve_std_proto(vm, "_prelude", "<prelude>", "__prelude__");
+  Proto* p = resolve_std_proto(vm, "_prelude", "<prelude>", "__prelude__", nullptr);
   if (!p) {
     // 裸 VM：无异常类（首个 raise 即崩）。stderr 提示部署形态。
     fprintf(stderr, "pylua: stdlib not found on sys.path (bare VM; place Lib/ beside "
@@ -242,7 +247,7 @@ void rt_run_prelude(VM& vm) {
 
 // 脚本标准库模块：以独立模块 env 编译/反序列化执行——与用户 .pyl 同一条语义路径（生成器/闭包/装饰器均可用）。
 // ============================================================
-static Module* exec_std_module(VM& vm, const char* name, Proto* p) {
+static Module* exec_std_module(VM& vm, const char* name, Proto* p, const char* file = nullptr) {
   // 装载器挂根（作用域统一回收，import.cpp exec_module_proto 同型）：p 裸传参
   RootScope scope(vm);
   scope.keep(v_ptrv(p));
@@ -259,6 +264,13 @@ static Module* exec_std_module(VM& vm, const char* name, Proto* p) {
   m->globals = pyl_new_dict(vm);
   setg("__name__", v_ptrv(m->name));
   dict_set_str(vm, vm.modules, m->name, v_ptrv(m));  // 注册先于执行（循环导入）
+  if (file) {  // __file__：仅文件形态（内嵌构建无磁盘文件 → 不设，CPython 冻结模块同型）
+    Str* f = pyl_str_abs_path(vm, file);
+    if (f) {
+      scope.keep(v_ptrv(f));
+      setg("__file__", v_ptrv(f));
+    }
+  }
   Function* fn = (Function*)gc_alloc(vm, T_FUNCTION, sizeof(Function) + sizeof(Upvalue*));
   scope.keep(v_ptrv(fn));
   fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));  // 数组指针先定（后经它预清）
@@ -285,9 +297,11 @@ static Module* exec_std_module(VM& vm, const char* name, Proto* p) {
 static Module* run_script_module(VM& vm, const char* name) {
   char chunk[64];
   snprintf(chunk, sizeof(chunk), "<std:%s>", name);
-  Proto* p = resolve_std_proto(vm, name, chunk, name);
+  std::string file;  // 文件形态标准库模块的命中路径（内嵌形态保持为空）
+  CxxGuard<std::string> gfile(vm, &file);  // 编译/反序列化可 OOM longjmp
+  Proto* p = resolve_std_proto(vm, name, chunk, name, &file);
   if (!p) return nullptr;
-  return exec_std_module(vm, name, p);
+  return exec_std_module(vm, name, p, file.empty() ? nullptr : file.c_str());
 }
 
 // 懒载内嵌回退：embed 构建下 LAZY 名单模块（threads/ctypes…）无磁盘文件也可 import

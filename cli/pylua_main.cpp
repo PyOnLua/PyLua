@@ -46,6 +46,37 @@ static std::string read_capped(FILE* f, size_t cap_bytes) {
   return out;
 }
 
+// 脚本文件的 __file__ 串：绝对化（CPython 3.9+ 同语义）+ str 域编码。Windows 的 argv 是 ACP（如 cp936）字节，
+// 而 __file__ 属 str 域（VM 恒 UTF-8）——仅这份给脚本的副本经 pyl_acp_to_u8 转码；路径位（argv[0]/脚本路径/
+// suite 目录）本身保持 ACP 直通供 fopen 使用。
+// 返回 malloc 串；OOM / 转码失败回落 script 原串（调用方按 != script 决定是否 free）
+static const char* script_file_str(const char* script) {
+  char* abs = pyl_abs_path(script);
+  if (!abs) return script;
+#ifdef _WIN32
+  char* u = pyl_acp_to_u8(abs);
+  free(abs);
+  return u ? u : script;
+#else
+  return abs;
+#endif
+}
+
+// 脚本所在目录：按字节截取末个分隔符之前（根目录 = "/" 或 "\"；无目录 → 空串）。
+// 🔴 不走 fs::path：MinGW 下其窄→宽转换只认 C 本地序，非 ASCII 的 ACP 路径（中文脚本名/目录）会抛
+// 异常——-fno-exceptions 构建下即静默 abort（rc=3，无任何输出）。
+static std::string script_dir_of(const char* script) {
+  const char* sep = strrchr(script, '/');
+#ifdef _WIN32
+  const char* bs = strrchr(script, '\\');
+  if (bs && (!sep || bs > sep)) sep = bs;
+#endif
+  if (!sep) return std::string();
+  std::string dir(script, (size_t)(sep - script));
+  if (dir.empty()) dir.assign(1, *sep);
+  return dir;
+}
+
 // ---------------- 一致性测试 runner ----------------
 // 目录下每个带同名 .out 的 .pyl 是一个用例（输出须与 .out 逐字节一致）；没有 .out 的 .pyl 是被
 // 用例 import 的辅助模块，不当用例跑（此前恒判 FAIL，套件基线长期带 8 个假失败）
@@ -78,8 +109,8 @@ static int run_suite(const char* dir) {
     // 脚本目录入 import 查找序（与 CLI 脚本路径一致；threads spawn 的子 VM 经
     // script_dir 继承找到套件内辅助模块，v0.10）
     {
-      fs::path dir = fs::path(f).parent_path();
-      if (!dir.empty()) pyl_set_script_dir(*vm, dir.string().c_str());
+      std::string dir = script_dir_of(f.c_str());
+      if (!dir.empty()) pyl_set_script_dir(*vm, dir.c_str());
     }
     FILE* cap = tmpfile();
     if (!cap) {  // 判空（2026-11-26，审核报告高危 37）：原先直接当 vm.out / errout 用
@@ -89,7 +120,10 @@ static int run_suite(const char* dir) {
     }
     vm->out = cap;
     vm->errout = cap;
-    int rc = pyl_run_source(*vm, src, len, f.c_str());
+    // __file__ = 用例文件绝对路径（与 "pylua 用例.pyl" 同语义）
+    const char* mfile = script_file_str(f.c_str());
+    int rc = pyl_run_source(*vm, src, len, f.c_str(), mfile);
+    if (mfile != f.c_str()) free((void*)mfile);
     fflush(cap);
     std::string got = read_capped(cap, 1024 * 1024);
     fclose(cap);
@@ -188,18 +222,10 @@ int main(int argc, char** argv) {
         i++;
     }
     if (inline_idx) {
-      auto a2u = [](const char* s) -> char* {
-        int wn = MultiByteToWideChar(CP_ACP, 0, s, -1, nullptr, 0);
-        if (wn <= 0) return (char*)s;
-        wchar_t* w = (wchar_t*)malloc(sizeof(wchar_t) * wn);
-        MultiByteToWideChar(CP_ACP, 0, s, -1, w, wn);
-        int un = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
-        char* u = un > 0 ? (char*)malloc(un) : nullptr;
-        if (u) WideCharToMultiByte(CP_UTF8, 0, w, -1, u, un, nullptr, nullptr);
-        free(w);
-        return u ? u : (char*)s;
-      };
-      for (int k = inline_idx + 1; k < argc; k++) argv[k] = a2u(argv[k]);
+      for (int k = inline_idx + 1; k < argc; k++) {  // 失败（nullptr）保持原串
+        char* u = pyl_acp_to_u8(argv[k]);
+        if (u) argv[k] = u;
+      }
     }
   }
 #endif
@@ -270,6 +296,14 @@ int main(int argc, char** argv) {
     VM* vm = vm_create();
     // v0.12：sys.argv = 脚本路径 + 其后全部参数（原样透传，脚本自有 -x/--flag 生效）
     pyl_set_argv(*vm, argc - script_idx, argv + script_idx);
+    // 诊断名（chunkname / traceback / co_filename）：Windows 的 argv 是 ACP 字节，原样进 UTF-8 traceback
+    // 即乱码——取 UTF-8 形态（ASCII 路径恒等；转码失败回落原串）。进程退出即回收
+#ifdef _WIN32
+    const char* script_name = pyl_acp_to_u8(script);
+    if (!script_name) script_name = script;
+#else
+    const char* script_name = script;
+#endif
     int rc;
     if (is_plc) {
       Proto* p = pyl_deserialize(*vm, script);
@@ -278,7 +312,7 @@ int main(int argc, char** argv) {
         vm_destroy(vm);
         return 2;
       }
-      rc = pyl_run_proto(*vm, p, nullptr);
+      rc = pyl_run_proto(*vm, p, nullptr, script_file_str(script));  // __file__ = .plc 绝对路径（进程退出即回收）
     } else {
       uint32_t len = 0;
       char* src = read_file(script, &len);
@@ -289,8 +323,8 @@ int main(int argc, char** argv) {
       }
       // 脚本目录入 import 查找序（sys.path[0]；per-VM）
       {
-        fs::path dir = fs::path(script).parent_path();
-        if (!dir.empty()) pyl_set_script_dir(*vm, dir.string().c_str());
+        std::string dir = script_dir_of(script);
+        if (!dir.empty()) pyl_set_script_dir(*vm, dir.c_str());
       }
       if (src_encoding) {  // v0.11：源文件按指定编码解码为内部 UTF-8 后再编译
         // 解码可能抛错（未知编码 / 非法字节）。此刻没有 execute 帧、vm.recover 为空——直接抛会
@@ -321,9 +355,9 @@ int main(int argc, char** argv) {
           return 1;
         }
         PinGuard ps(*vm, v_ptrv(s));  // 解码结果到 run_source 之间只在本局部：先挂根
-        rc = pyl_run_source(*vm, s->data, s->len, script);
+        rc = pyl_run_source(*vm, s->data, s->len, script_name, script_file_str(script));  // __file__：进程退出即回收
       } else {
-        rc = pyl_run_source(*vm, src, len, script);
+        rc = pyl_run_source(*vm, src, len, script_name, script_file_str(script));
         free(src);
       }
     }

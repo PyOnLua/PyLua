@@ -506,7 +506,8 @@ class Engine {
     fclose(f);
     f = nullptr;  // R12：规范 §8 释放后置空
     src.resize(rd);
-    return pyl_run_source_env(*vm_, src.data(), (uint32_t)src.size(), path, env());
+    // __file__ = 脚本文件绝对路径（run_source 则不定义——与 CLI / CPython 同）
+    return pyl_run_source_env(*vm_, src.data(), (uint32_t)src.size(), path, env(), path);
   }
   int run_source(const char* src) {
     return pyl_run_source_env(*vm_, src, (uint32_t)strlen(src), "<embed>", env());
