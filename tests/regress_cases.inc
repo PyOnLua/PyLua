@@ -445,6 +445,32 @@ lfh = logging.RotatingFileHandler('build/tmp/regress_log/app.log', maxBytes=20, 
 lfh.emit('a' * 15)
 lfh.emit('b' * 15)
 assert os.path.exists('build/tmp/regress_log/app.log.1')
+
+# astuple 不改容器类型（CPython 同）：list 仍是 list、dict 的键值递归但仍是 dict；只有 dataclass 本身转 tuple
+from dataclasses import dataclass, astuple, asdict
+
+
+@dataclass
+class _DInner:
+    a: int
+    b: list
+
+
+@dataclass
+class _DOuter:
+    x: int
+    y: list
+    z: tuple
+    d: dict
+    inner: _DInner
+
+
+_do = _DOuter(1, [2, 3], (4, [5]), {'a': [6]}, _DInner(7, [8]))
+_t = astuple(_do)
+assert _t == (1, [2, 3], (4, [5]), {'a': [6]}, (7, [8]))
+assert type(_t[1]) is list and type(_t[3]) is dict and type(_t[4]) is tuple and type(_t[4][1]) is list
+assert type(_t[2][1]) is list
+assert asdict(_do) == {'x': 1, 'y': [2, 3], 'z': (4, [5]), 'd': {'a': [6]}, 'inner': {'a': 7, 'b': [8]}}
 )PYLUA";
 
 // from 包 import 子模块（回归）：`from pkg.sub import deep` 此前直接取模块属性，子模块尚未导入时
