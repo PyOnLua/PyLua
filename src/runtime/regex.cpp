@@ -726,7 +726,10 @@ struct REmitter {
   // 节点是否可能零宽匹配（体可能为空的星形循环需要"空迭代即停"的保护，见 R_MARK）：串联要每一节都可能为空，分支有一支可能为空就算，下限为 0 的量词算，锚点 / 前后顾算
   static bool node_may_be_empty(const RNode& n) {
     switch (n.k) {
-      case RNode::CHAR: case RNode::CLASS: case RNode::ANY: case RNode::BACKREF: return false;
+      case RNode::CHAR: case RNode::CLASS: case RNode::ANY: return false;
+      // 反向引用可匹配空串（被引用组捕获了空）：若按"必消费"处理，星形循环体没有
+      // R_MARK 保护，空 backref 每轮递归一层，直到撞深度护栏抛 RuntimeError。
+      case RNode::BACKREF: return true;
       case RNode::SEQ:
         for (auto& k : n.kids)
           if (!node_may_be_empty(k)) return false;
