@@ -3256,6 +3256,21 @@ static void test_main_file() {
 #endif
     free(a3);
     a3 = nullptr;
+    {  // 段整体前移时写指针可与源区间重叠（"a/../bcdefgh"）：path_norm 须按 memmove 语义搬移
+      const char* cases[][2] = {
+          {"a/../bcdefgh", "bcdefgh"},
+          {"abcdefgh/./ijklmnop", "abcdefgh/ijklmnop"},
+          {"aaaaaaaaaaaa/../bcdefghijklmnop", "bcdefghijklmnop"},
+          {"x/./././yyyyyyyyyyyyyyy", "x/yyyyyyyyyyyyyyy"},
+      };
+      for (int i = 0; i < 4; i++) {
+        char* got = pyl_abs_path(cases[i][0]);
+        char* want = pyl_abs_path(cases[i][1]);
+        CHECK(got && want && strcmp(got, want) == 0);
+        free(got);
+        free(want);
+      }
+    }
 #ifdef _WIN32
     {  // 窄路径转码通道（fs_path_of 的底座）：ACP ↔ 宽 ↔ UTF-8 往返；测试字节按当前 ACP 现生成，与代码页无关
       const wchar_t src[] = {0x4E2D, 0x6587, 0};  // "中文"

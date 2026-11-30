@@ -145,7 +145,9 @@ static size_t path_norm(char* s, size_t n) {
         continue;
       }
     }
-    memcpy(s + w, s + j - len, len);
+    // 写指针 w 恒 <= 读指针 j-len，但 "." 段被跳过 / ".." 抵消前置段后二者可重叠
+    //（如 "a/../bcdefgh"：w=0、源起点 5、长度 7）——memcpy 对重叠区间是 UB，用 memmove
+    memmove(s + w, s + j - len, len);
     w += len;
     s[w++] = sep;
   }
