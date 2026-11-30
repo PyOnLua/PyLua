@@ -486,6 +486,101 @@ except AttributeError:
     pass
 )PYLUA";
 
+// 相对导入（回归）：函数体/类体/生成器帧里的相对导入曾按 __main__ 解析而失败（嵌套 Proto 不带
+// module_name，定基只看当前帧）；越级相对导入与 __main__ 里的相对导入曾静默回落成顶层导入。
+// 夹具包落 build/tmp/_relimp_rel（与 kRegressImportFrom 的夹具分目录：同进程内毫秒级重写同名源码
+// 会落在邻位 .plc 的同一时间戳粒度里，被当成新鲜缓存）
+static const char* kRegressImport = R"PYLUA(# ---- 相对导入 ----
+import os
+import sys
+
+_base = 'build/tmp/_relimp_rel'
+for _d in (_base, _base + '/pkg', _base + '/pkg/sub'):
+    try:
+        os.mkdir(_d)
+    except OSError:
+        pass
+
+_files = {
+    'pkg/__init__.pyl': "NAME = 'pkg'\n",
+    'pkg/sibling.pyl': "NAME = 'sibling'\n",
+    'pkg/sub/__init__.pyl': "NAME = 'sub'\n",
+    'pkg/sub/deep.pyl': (
+        "def legal():\n"
+        "    from .. import sub\n"
+        "    from ..sub import deep\n"
+        "    return (sub.NAME, deep.NAME)\n"
+        "\n"
+        "def beyond():\n"
+        "    try:\n"
+        "        from ... import os\n"
+        "    except ImportError:\n"
+        "        return 'ImportError'\n"
+        "    return 'ok'\n"
+        "\n"
+        "NAME = 'deep'\n"
+        "R2 = (legal(), beyond())\n"),
+    'pkg/mod.pyl': (
+        "from . import sibling\n"
+        "\n"
+        "def f():\n"
+        "    from . import sibling as s\n"
+        "    return s.NAME\n"
+        "\n"
+        "def g():\n"
+        "    from .sibling import NAME\n"
+        "    return NAME\n"
+        "\n"
+        "def h():\n"
+        "    from .sub import deep\n"
+        "    return deep.NAME\n"
+        "\n"
+        "class C:\n"
+        "    from . import sibling as s2\n"
+        "    v = s2.NAME\n"
+        "\n"
+        "def beyond():\n"
+        "    try:\n"
+        "        from .. import os\n"
+        "    except ImportError:\n"
+        "        return 'ImportError'\n"
+        "    return 'ok'\n"
+        "\n"
+        "def gen():\n"
+        "    from . import sibling as s3\n"
+        "    yield s3.NAME\n"
+        "\n"
+        "def deep2():\n"
+        "    def inner():\n"
+        "        from .sub import deep\n"
+        "        return deep.NAME\n"
+        "    return inner()\n"
+        "\n"
+        "def called_from_main():\n"
+        "    from . import sibling as s4\n"
+        "    return s4.NAME\n"
+        "\n"
+        "R = (sibling.NAME, f(), g(), h(), C.v, beyond(), list(gen()), deep2())\n"),
+}
+for _k, _v in _files.items():
+    with open(_base + '/' + _k, 'w') as _f:
+        _f.write(_v)
+
+sys.path.insert(0, _base)
+try:
+    from . import os as _o          # __main__：没有已知父包
+    _main = 'ok'
+except ImportError:
+    _main = 'ImportError'
+assert _main == 'ImportError'
+
+import pkg.mod
+import pkg.sub.deep
+assert pkg.mod.R == ('sibling', 'sibling', 'sibling', 'deep', 'sibling', 'ImportError', ['sibling'], 'deep')
+assert pkg.mod.called_from_main() == 'sibling'   # 调用方帧在 __main__：基包仍取被调函数所属模块
+assert pkg.sub.deep.R2 == (('sub', 'deep'), 'ImportError')
+)PYLUA";
+
 static const char* kRegressConcurrency = R"PYLUA(import asyncio
 import threads
 

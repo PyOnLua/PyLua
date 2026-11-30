@@ -2900,6 +2900,13 @@ static void test_regress_import_from() {
   mark("[rg-from] done\n");
 }
 
+// 本轮修复回归（相对导入：函数体/类体/生成器帧定基 + 越级与 __main__ 拒绝）
+static void test_regress_import() {
+  mark("[rg-imp] enter\n");
+  CHECK(run_regress_src(kRegressImport) == 0);
+  mark("[rg-imp] done\n");
+}
+
 static uint32_t test_crc32(const uint8_t* p, size_t n) {
   uint32_t c = 0xFFFFFFFFu;
   for (size_t i = 0; i < n; i++) {
@@ -3134,6 +3141,7 @@ int main(int argc, char** argv) {
     {"regress_stdlib", test_regress_stdlib},
     {"regress_concurrency", test_regress_concurrency},
     {"regress_import_from", test_regress_import_from},
+    {"regress_import", test_regress_import},
     {"dict_del_cursor", test_dict_del_cursor},
     {"float_repr", test_float_repr},
     {"bytecode_audit_bounds", test_bytecode_audit_bounds},
