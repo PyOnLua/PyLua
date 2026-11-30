@@ -570,8 +570,10 @@ struct Codegen {
           }
           int callee = exp(fs, callee_ast);
           if (err.msg.size()) return 0;
+          // 寄存器上界按当前基址校验：实参 i 写 callee+2+i，而 exp_to 求值先占其上方一个临时槽
+          //（末个即 callee+k+2），须 ≤ 249——多放行一个值就会在边界报 too many registers 而非回退慢路径
           if (!has_kw && !has_star && !has_dstar &&
-              callee + 2 + (int)right->kids.size() <= 250) {
+              callee + 2 + (int)right->kids.size() <= 249) {
             // 快路径：管道值 + 附加实参直写 callee+1..
             fs->emit(mk_iABC(OP_MOVE, callee + 1, piped, 0));
             for (size_t i = 0; i < right->kids.size(); i++) {
@@ -721,8 +723,9 @@ struct Codegen {
       case NK_OptCall: {  // f?.(args)：f 为 None → None 且实参不求值（仅位置实参）
         int callee = exp(fs, e->a);
         if (err.msg.size()) return 0;
-        // 实参直写 callee+1.. 须含基址校验绝对寄存器顶（iABC 8 位字段 + 250 帧上限）
-        if (callee + 1 + (int)e->kids.size() > 250) {
+        // 实参直写 callee+1.. 须含基址校验绝对寄存器顶（iABC 8 位字段 + 250 帧上限）；
+        // 末个实参的求值临时槽 = callee+k+1，须 ≤ 249
+        if (callee + 1 + (int)e->kids.size() > 249) {
           *fs->err = {e->line, "too many arguments"}; return 0;
         }
         int isn = fs->reg();
@@ -1333,7 +1336,8 @@ struct Codegen {
         fs->set_sbx(jcall, OP_JMPF, isn, (int32_t)(fs->here() - jcall - 1));
         fs->kname_op(OP_GETFIELD, callee, obj, oa->str);
       }
-      bool complex_args = !e->names.empty() || callee + 1 + (int)e->kids.size() > 250;
+      // 末个实参的求值临时槽 = callee+k+1，须 ≤ 249（同管道快路径；多放行即在边界 too many registers）
+      bool complex_args = !e->names.empty() || callee + 1 + (int)e->kids.size() > 249;
       for (Node* a : e->kids)
         if (a->unpack || a->dstar) complex_args = true;
       if (complex_args) {
@@ -1367,7 +1371,7 @@ struct Codegen {
       Node* at = e->a;
       int obj = exp(fs, at->a);  // 只求值一次（旧版超界回退到通用路径会二次求值接收者）
       if (err.msg.size()) return 0;
-      if (obj + 2 + (int)e->kids.size() <= 250) {
+      if (obj + 2 + (int)e->kids.size() <= 249) {  // 末个实参的求值临时槽 = obj+k+2，须 ≤ 249
         fs->nregs = obj + 2;  // obj+1 预留 self
         fs->kname_op(OP_SELF, obj, obj, at->str);
         for (size_t i = 0; i < e->kids.size(); i++) {
@@ -1396,7 +1400,7 @@ struct Codegen {
     }
     int callee = exp(fs, e->a);
     if (err.msg.size()) return 0;
-    if (!has_kw && !has_star && callee + 1 + (int)e->kids.size() <= 250) {
+    if (!has_kw && !has_star && callee + 1 + (int)e->kids.size() <= 249) {  // 末个实参求值临时槽 = callee+k+1，须 ≤ 249
       // 快路径：参数直写到 callee+1..（省去临时寄存器中转）
       for (size_t i = 0; i < e->kids.size(); i++) {
         fs->nregs = callee + 2 + (int)i;
