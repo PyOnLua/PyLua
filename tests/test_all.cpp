@@ -3162,6 +3162,69 @@ static void test_plc_call_bzero() {
   mark("[plcbz] done\n");
 }
 
+// 畸形 .plc：末条指令为 TAILCALL 时必须拒收——VM 的 TAILCALL 出口都会继续执行下一条，
+// 末位 TAILCALL 会读到 alloc_proto 多分配但未初始化的槽位（审核 U3 P2 修复的回归）。
+static void test_plc_tailcall_last() {
+  mark("[plctl] enter\n");
+  VM* vm = vm_create();
+  const char* src =
+      "def f(a):\n"
+      "    return a\n"
+      "\n"
+      "r = f(1)\n";
+  Proto* p = pyl_compile(*vm, src, (uint32_t)strlen(src), "<tclast>", "m");
+  CHECK(p != nullptr && p->ncode >= 2);
+  if (p) {
+    uint32_t pp = gc_pin(*vm, v_ptrv(p));
+    const char* path = "build/tmp/_bc_tclast.plc";
+    CHECK(pyl_serialize(*vm, p, path, true, false));
+    FILE* fp = fopen(path, "rb");
+    CHECK(fp != nullptr);
+    if (fp) {
+      fseek(fp, 0, SEEK_END);
+      long sz = ftell(fp);
+      fseek(fp, 0, SEEK_SET);
+      std::vector<uint8_t> base((size_t)sz);
+      size_t rd = fread(base.data(), 1, (size_t)sz, fp);
+      fclose(fp);
+      CHECK(rd == (size_t)sz && sz > 16);
+      CHECK(pyl_deserialize_buf(*vm, base.data(), base.size(), "<tclast_ok>") != nullptr);
+      // 按整段 code 数组定位模块体（唯一序列），再把末条指令改成同操作数的 TAILCALL
+      std::vector<uint8_t> codebytes((size_t)p->ncode * 4);
+      memcpy(codebytes.data(), p->code, codebytes.size());
+      size_t hit = 0;
+      for (size_t k = 8; k + codebytes.size() <= base.size(); k++) {
+        if (memcmp(base.data() + k, codebytes.data(), codebytes.size()) == 0) {
+          hit = k;
+          break;
+        }
+      }
+      CHECK(hit > 0);
+      Instruction orig = p->code[p->ncode - 1];
+      CHECK((Op)i_op(orig) == OP_RETURN);
+      if (hit > 0) {
+        std::vector<uint8_t> buf = base;
+        Instruction bad = mk_iABC(OP_TAILCALL, i_a(orig), 1, i_c(orig));  // B=1：形态合法，仅"末条"非法
+        size_t off = hit + (size_t)(p->ncode - 1) * 4;
+        buf[off] = (uint8_t)(bad & 0xFF);
+        buf[off + 1] = (uint8_t)((bad >> 8) & 0xFF);
+        buf[off + 2] = (uint8_t)((bad >> 16) & 0xFF);
+        buf[off + 3] = (uint8_t)((bad >> 24) & 0xFF);
+        uint32_t crc = test_crc32(buf.data() + 8, buf.size() - 12);
+        buf[buf.size() - 4] = (uint8_t)(crc & 0xFF);
+        buf[buf.size() - 3] = (uint8_t)((crc >> 8) & 0xFF);
+        buf[buf.size() - 2] = (uint8_t)((crc >> 16) & 0xFF);
+        buf[buf.size() - 1] = (uint8_t)((crc >> 24) & 0xFF);
+        CHECK(pyl_deserialize_buf(*vm, buf.data(), buf.size(), "<tclast_bad>") == nullptr);
+      }
+    }
+    remove(path);
+    gc_unpin(*vm, pp);
+  }
+  vm_destroy(vm);
+  mark("[plctl] done\n");
+}
+
 // __main__ 模块全局（缺名返回 VAL_UNDEF；vm 无 __main__ 模块同）
 static Value main_global(VM& vm, const char* name) {
   Value mv, out = VAL_UNDEF;
@@ -3533,6 +3596,7 @@ int main(int argc, char** argv) {
 #endif
     {"str_to_double_nul", test_str_to_double_nul},
     {"plc_call_bzero", test_plc_call_bzero},
+    {"plc_tailcall_last", test_plc_tailcall_last},
   };
   for (const Entry& e : T) {
     bool run = argc <= 1;
