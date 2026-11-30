@@ -301,6 +301,8 @@ static void b85_dec(VM& vm, const uint8_t* d, uint32_t n, std::string& out) {
   int8_t tab[256];
   memset(tab, 0x7f, sizeof(tab));
   for (int i = 0; i < 85; i++) tab[(uint8_t)KB85[i]] = (int8_t)i;
+  // 1 个残余字符无法构成任何字节（CPython 抛 Incomplete；旧实现用 '~' 补齐后把整组截光，静默丢数据）
+  if (n % 5 == 1) b_dec_err(vm, out, "base64: Incomplete Base85 group");
   uint32_t padding = (5 - n % 5) % 5;
   out.reserve((size_t)n / 5 * 4 + 4);
   uint64_t total = (uint64_t)n + padding;
@@ -375,10 +377,12 @@ static void a85_dec(VM& vm, const uint8_t* d, uint32_t n, bool foldspaces,
   for (uint32_t i = 0; i < ign_n; i++) ign_tab[ign[i]] = true;
   uint8_t curr[5];
   uint32_t cnt = 0;
+  uint32_t ndig = 0;  // 实数字符（'!'..'u'）个数：'z'/'y'/忽略字符不计
   uint64_t total = (uint64_t)n + 4;
   for (uint64_t i = 0; i < total; i++) {
     uint8_t x = i < n ? d[i] : (uint8_t)'u';
     if (x >= 33 && x <= 117) {
+      if (i < n) ndig++;
       curr[cnt++] = x;
       if (cnt == 5) {
         uint64_t acc = 0;
@@ -402,6 +406,8 @@ static void a85_dec(VM& vm, const uint8_t* d, uint32_t n, bool foldspaces,
       b_dec_err(vm, out, "base64: Non-Ascii85 digit found: %c", (char)x);
     }
   }
+  // 实数字符 %5 == 1：CPython 抛 Incomplete（哨兵补齐会把该尾组 4 字节整体截光，静默丢数据）
+  if (ndig % 5 == 1) b_dec_err(vm, out, "base64: Incomplete Ascii85 group");
   if (cnt < 4) out.resize(out.size() - (4 - cnt));  // 哨兵补齐量截尾
 }
 

@@ -1,0 +1,25 @@
+# 485: b85/a85 解码的残余组（数字符 %5 == 1）必须报错，不得静默丢弃（审核 U13 P2 修复）。
+# 旧实现用 '~'/'u' 哨兵补齐后把整组截光：b85decode(b'ABCDEF') / a85decode(b'ABCDEF')
+# 静默返回空；CPython 3.15 抛 Incomplete Base85/Ascii85 group（ValueError）。
+# 消息文本属私有口径，只断言 bool（同 326_base64）。
+import base64
+
+
+def bad(fn):
+    try:
+        fn()
+        return False
+    except ValueError:
+        return True
+
+
+for data in (b'', b'AB', b'ABC', b'ABCD', b'ABCDE', b'ABCDEF', b'ABCDEFG',
+             b'hello world', b'zap'):
+    for tag, dec in (('b85', base64.b85decode), ('a85', base64.a85decode)):
+        if bad(lambda: dec(data)):
+            print(tag, data, 'error')
+        else:
+            print(tag, data, dec(data).hex())
+
+print(bad(lambda: base64.a85decode(b'zAB')))     # 5 元组中间出现 z
+print(bad(lambda: base64.a85decode(b'~')))       # 非 Ascii85 数字符
