@@ -447,6 +447,45 @@ lfh.emit('b' * 15)
 assert os.path.exists('build/tmp/regress_log/app.log.1')
 )PYLUA";
 
+// from 包 import 子模块（回归）：`from pkg.sub import deep` 此前直接取模块属性，子模块尚未导入时
+// 报 AttributeError；CPython 的 IMPORT_FROM 在属性缺失且模块为包时回退导入子模块。
+// 夹具包落 build/tmp/_relimp（每次重写源码；邻位 .plc 因更旧自动重编）
+static const char* kRegressImportFrom = R"PYLUA(# ---- from 包 import 子模块 ----
+import os
+import sys
+
+_base = 'build/tmp/_relimp'
+for _d in (_base, _base + '/pkg', _base + '/pkg/sub'):
+    try:
+        os.mkdir(_d)
+    except OSError:
+        pass
+
+_files = {
+    'pkg/__init__.pyl': "NAME = 'pkg'\n",
+    'pkg/sibling.pyl': "NAME = 'sibling'\n",
+    'pkg/sub/__init__.pyl': "NAME = 'sub'\n",
+    'pkg/sub/deep.pyl': "NAME = 'deep'\n",
+    'pkg/mod.pyl': "NAME = 'mod'\n",
+}
+for _k, _v in _files.items():
+    with open(_base + '/' + _k, 'w') as _f:
+        _f.write(_v)
+
+sys.path.insert(0, _base)
+from pkg.sub import deep             # 孙子模块：属性尚不存在 → 回退导入
+assert deep.NAME == 'deep'
+from pkg import mod, sibling as sib  # 一条语句多个名字
+assert mod.NAME == 'mod' and sib.NAME == 'sibling'
+import pkg
+assert pkg.mod is mod and pkg.sub.deep is deep  # 父包挂接照常
+try:
+    from pkg import nosuch
+    assert False
+except AttributeError:
+    pass
+)PYLUA";
+
 static const char* kRegressConcurrency = R"PYLUA(import asyncio
 import threads
 
