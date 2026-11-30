@@ -511,6 +511,7 @@ static Value sock_recv(VM& vm, uint32_t ab, int nargs, Dict*) {
       !v_as_int64(vm, vm.co->stack[ab + 1], &n) || n < 1 || n > 64 * 1024 * 1024)
     pyl_error(vm, EXC_TYPE, "recv expects (fd, size 1..64M)");
   std::vector<char> buf((size_t)n);
+  CxxGuard<std::vector<char>> gbuf(vm, &buf);  // pyl_new_bytes 可 OOM 长跳：缓冲须有属主
   int r = pyl_net_recv((int)fd, buf.data(), (int)n);
   if (r < 0) pyl_error(vm, EXC_IO, "recv failed");
   return v_ptrv(pyl_new_bytes(vm, buf.data(), (uint32_t)(r > 0 ? r : 0)));
@@ -931,6 +932,7 @@ static Value n_round(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     Str* s = bi_to_str(vm, (BigInt*)v_ptr(x));
     uint32_t off = (s->len && s->data[0] == '-') ? 1u : 0u;
     std::string digits(s->data + off, s->len - off);
+    CxxGuard<std::string> gdigits(vm, &digits);  // bi_from_dec 可 OOM 长跳
     round_dec_intstr(digits, nd < -1000000000 ? 1000000000 : -nd);
     if (digits == "0") return pyl_int(vm, 0);
     if (off) digits.insert(digits.begin(), '-');
@@ -2643,6 +2645,7 @@ static Value n_dir(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "dir() takes exactly 1 argument (no-argument form unsupported: no locals to enumerate)");
   Value v = ARG(0);
   std::vector<Value> ks;
+  CxxGuard<std::vector<Value>> gks(vm, &ks);  // pyl_new_list/list_push 可 OOM 长跳
   if (v_is_ptr(v)) {
     GCObject* o = v_ptr(v);
     if (o->tt == T_INSTANCE) {
@@ -2907,6 +2910,7 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   FILE* fp = nullptr;  // R12：规范 §8 创建即 nullptr
 #ifdef _WIN32
   std::wstring wpath;
+  CxxGuard<std::wstring> gwpath(vm, &wpath);  // 后续 _wopen/pyl_os_error 可长跳：宽路径缓冲须登记
   if (wchar_t* wt = pyl_u8_to_wide(path->data, path->len)) {
     wpath.assign(wt, wcslen(wt));
     free(wt);
@@ -2953,7 +2957,15 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 #endif
   if (!fp)
     pyl_os_error(vm, errno, path);
-  return v_ptrv(pyl_new_file(vm, fp, writable, binary, enc_name, errs_name, path, mode_s));
+  // pyl_new_file 内部的 gc_alloc 可 OOM 长跳：文件句柄须有属主兜底（长跳时 fclose）
+  struct FileHold {
+    FILE* f;
+    ~FileHold() { if (f) fclose(f); }
+  } fhold{fp};
+  CxxGuard<FileHold> gfile(vm, &fhold);
+  File* fr = pyl_new_file(vm, fp, writable, binary, enc_name, errs_name, path, mode_s);
+  fhold.f = nullptr;  // 所有权移交 File（GC 回收时 fclose）
+  return v_ptrv(fr);
 }
 
 // ---------------- 注册 ----
