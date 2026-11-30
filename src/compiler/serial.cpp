@@ -490,6 +490,11 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
       case OP_GETUPVAL: case OP_SETUPVAL:
         if (i_b(inst) >= nup) return nullptr;
         break;
+      case OP_CALL: case OP_TAILCALL:
+        // B = 实参个数 + 1（至少 1）。B == 0 会让 VM 的 nargs = B - 1 下溢成 0xFFFFFFFF，
+        // 随后的实参搬移按数十 GB 越界读写——编译器不会产出，仅畸形 .plc 可达。
+        if (i_b(inst) == 0) return nullptr;
+        break;
       case OP_JMP: {
         int64_t t = (int64_t)i + 1 + i_sj(inst);
         if (t < 0 || t >= (int64_t)ncode) return nullptr;
