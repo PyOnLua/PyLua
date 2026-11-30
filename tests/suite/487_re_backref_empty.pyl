@@ -1,0 +1,13 @@
+# 487: 反向引用可匹配空串——星形循环体须按"可能为空"加空迭代保护（审核 U12 P2 修复）。
+# 旧实现把 BACKREF 判为"必消费"：re.match(r'(a?)\1*', 'b') 里 \1 每轮空匹配，
+# 递归到深度护栏抛 RuntimeError；CPython 正常匹配空串。
+import re
+
+print(re.match(r'(a?)\1*', 'b') is not None)
+print(re.match(r'(a?)\1*', 'aaa') is not None)
+print(re.fullmatch(r'(a?)\1*', 'aaa') is not None)
+print(re.match(r'(a*)\1*', '') is not None)
+print(re.match(r'(a*)\1*', 'aaaa').group())
+print(re.findall(r'(a?)\1*', 'aab'))
+print(re.match(r'(b|)\1*', 'x') is not None)
+print(re.match(r'(ab?)\1*', 'abab').group())
