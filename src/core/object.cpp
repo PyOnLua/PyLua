@@ -3484,6 +3484,7 @@ static void list_assign_slice(VM& vm, List* l, Slice* sl, Value val) {
   }
   int64_t lo, hi, st;
   slice_bounds(vm, (int64_t)l->size, sl, &lo, &hi, &st);
+  if (st == 1 && hi < lo) hi = lo;  // CPython：ihigh < ilow 归一为 ilow（空正向区间=在 lo 处插入）
   uint32_t n = l->size;
   if (st == 1) {  // 连续区间替换：长度可变
     uint64_t keep_tail = n > (uint64_t)hi ? n - (uint64_t)hi : 0;
@@ -3575,6 +3576,7 @@ static void bytearray_assign_slice(VM& vm, ByteArray* b, Slice* sl, Value val) {
   // 区间在右值物化之后按目标当前长度计算（同 list_assign_slice）：生成器回调里改了目标，不能再按陈旧的 lo/hi 写回
   int64_t lo, hi, st;
   slice_bounds(vm, (int64_t)b->size, sl, &lo, &hi, &st);
+  if (st == 1 && hi < lo) hi = lo;  // 同 list_assign_slice：空正向区间按插入处理
   if (st == 1) {  // 连续区间替换：长度可变
     uint32_t n = b->size;
     uint64_t keep_tail = n > (uint64_t)hi ? n - (uint64_t)hi : 0;
@@ -3880,6 +3882,7 @@ static void arr_assign_slice_impl(VM& vm, Array* a, Slice* sl, Value val) {
     }
     int64_t lo, hi, st;
     slice_bounds(vm, (int64_t)a->size, sl, &lo, &hi, &st);
+    if (st == 1 && hi < lo) hi = lo;  // 同 list_assign_slice：空正向区间按插入处理
     if (st == 1) {
       int64_t n_old = hi - lo;
       int64_t need = (int64_t)a->size - n_old + (int64_t)src->size;
@@ -3909,6 +3912,7 @@ static void arr_assign_slice_impl(VM& vm, Array* a, Slice* sl, Value val) {
   Array* src = (Array*)v_ptr(val);
   int64_t lo, hi, st;
   slice_bounds(vm, (int64_t)a->size, sl, &lo, &hi, &st);
+  if (st == 1 && hi < lo) hi = lo;  // 同 list_assign_slice：空正向区间按插入处理
   if (st == 1) {
     int64_t n_old = hi - lo;
     int64_t need = (int64_t)a->size - n_old + (int64_t)src->size;
@@ -3944,6 +3948,7 @@ static void arr_assign_slice_impl(VM& vm, Array* a, Slice* sl, Value val) {
 static void arr_del_slice_impl(VM& vm, Array* a, Slice* sl) {
   int64_t lo, hi, st;
   slice_bounds(vm, (int64_t)a->size, sl, &lo, &hi, &st);
+  if (st == 1 && hi < lo) hi = lo;  // 空正向区间：无删除（否则 size -= (hi-lo) 反而变大）
   if (a->exports)
     pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
   uint8_t isz = arr_itemsize(a);
