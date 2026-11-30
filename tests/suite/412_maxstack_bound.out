@@ -5,5 +5,5 @@ unpack (6, 0, [1, 2, 3, 4], 5)
 with ['ina', 'inb', 'outb', 'outa', 'ina', 'inb', 'outb', 'outa', 'inc', 'outc', 'caught']
 finally [0, 1]
 import_del (True, True, {'b': 2})
-match ('other',) ('map', 1, {'z': 2}) ('pt0', 7) ('pt', 5, 1) ('other',)
+match ('seq', [2, 3]) ('map', 1, {'z': 2}) ('pt0', 7) ('pt', 5, 1) ('other',)
 try ['k', 'v', 'ok', 'else']
