@@ -3370,6 +3370,15 @@ static uint32_t slice_count(int64_t lo, int64_t hi, int64_t st) {
   return (uint32_t)(((uint64_t)(lo - hi) - 1) / ast + 1);
 }
 
+// slice_container 的 UTF-8 偏移表属主：登记到 longjmp 清理链。JmpCleanup::fn 收到 VM&，
+// 经 vm.alloc_fn 释放（兼容自定义分配器；需 VM 引用的 CxxGuard 载体则触发 R12 门禁）
+struct bslab_release_guard {
+  JmpCleanup c{};
+};
+static void bslab_release(void* q, VM& vm) {
+  if (q) vm.alloc_fn(vm.alloc_ud, q, 0, 0);
+}
+
 static Value slice_container(VM& vm, Value obj, Slice* sl) {
   if (v_is_byteslike(obj)) {  // 字节级切片（无码点表）→ 同型返回；先计数一次分配
     uint32_t n = v_bl_len(obj);
@@ -3423,15 +3432,11 @@ static Value slice_container(VM& vm, Value obj, Slice* sl) {
     uint32_t cnt = cplen ? cplen : 1;
     size_t blk_bytes = (size_t)cnt * (sizeof(const char*) + sizeof(uint32_t));
     char* blk = (char*)pyl_realloc_checked(vm, nullptr, 0, blk_bytes);
-    // 下方 sb.put/finish 可 OOM 长跳：偏移表须有属主（用 vm.alloc_fn 释放，兼容自定义分配器）
-    struct BlkHold {
-      VM& vm;
-      void* p;
-      ~BlkHold() {
-        if (p) vm.alloc_fn(vm.alloc_ud, p, 0, 0);
-      }
-    } bh{vm, blk};
-    CxxGuard<BlkHold> gbh(vm, &bh);
+    // 下方 sb.put/finish 可 OOM 长跳：偏移表须有属主（释放经 vm.alloc_fn，兼容自定义分配器）
+    bslab_release_guard bguard{};
+    bguard.c.fn = bslab_release;
+    bguard.c.p = blk;
+    pyl_cxx_register(vm, &bguard.c);
     const char** offs = (const char**)blk;
     uint32_t* advs = (uint32_t*)(blk + (size_t)cnt * sizeof(const char*));
     const char* p = s->data, * e = s->data + s->len;
@@ -3453,7 +3458,8 @@ static Value slice_container(VM& vm, Value obj, Slice* sl) {
     Value r = v_ptrv(sb.finish(vm, false));
     pyl_sb_unregister(vm, &sb);
     vm.alloc_fn(vm.alloc_ud, blk, blk_bytes, 0);
-    bh.p = nullptr;  // 已释放，摘掉清理链属主
+    blk = nullptr;  // 释放后置空
+    pyl_cxx_unregister(vm, &bguard.c);  // 正常出口摘除登记（不重复释放）
     return r;
   }
   Value* items = nullptr;  // R12：规范 §8 创建即 nullptr
@@ -4374,7 +4380,7 @@ bool pyl_contains(VM& vm, Value item, Value container) {
           // pyl_eq 可跑用户 __eq__（可能 del 该键并触发 GC）：条目值先拷出钉住再比较——
           // 否则元素失去全部引用被回收，pyl_eq 的实例反射路径随后解引用陈旧 Value
           PinGuard pe(vm, VAL_NONE);
-          for (uint32_t i = 0; i < v->d->esize; i++) {
+          for (uint32_t i = 0; i < v->d->esize; i++) {  // nokeep: 每轮只产出布尔（pyl_eq），本轮不入表
             if (v->d->entries[i].k == VAL_UNDEF) continue;
             Value ev = v->d->entries[i].v;
             pe.rebind(ev);
@@ -4395,7 +4401,7 @@ bool pyl_contains(VM& vm, Value item, Value container) {
         List* l = (List*)o;
         // pyl_eq 可跑用户 __eq__（可能 clear 本表并触发 GC）：元素先拷出钉住再比较
         PinGuard pe(vm, VAL_NONE);
-        for (uint32_t i = 0; i < l->size; i++) {
+        for (uint32_t i = 0; i < l->size; i++) {  // nokeep: 每轮只产出布尔（pyl_eq），本轮不入表
           Value e = l->items[i];
           pe.rebind(e);
           if (pyl_eq(vm, e, item)) return true;

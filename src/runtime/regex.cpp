@@ -1124,7 +1124,7 @@ static bool rex_look(RexCtx& c, uint32_t pc, uint32_t sp) {
         st_end = 0;  // 空区间：不可能匹配
       }
     }
-    for (uint32_t st = st_begin; st <= st_end && !m; st++) {
+    for (uint32_t st = st_begin; st <= st_end && !m; st++) {  // nokeep: 执行器不分配 GC 对象（caps 为 C 数组）
       int32_t snap2_inl[512];
       LookSnap snap2(*c.vm, ncap, snap2_inl);
       for (uint32_t i = 0; i < ncap; i++) snap2.p[i] = c.caps[i];
@@ -1155,7 +1155,7 @@ static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {
               "regex backtrack/depth limit exceeded (pathological pattern?)");
   }
   const RegexProg& prog = *c.prog;
-  while (true) {
+  while (true) {  // nokeep: 执行器不分配 GC 对象（caps 为 C 数组）
     const uint8_t op = prog.code_op[pc];
     switch (op) {
       case R_CHAR:
@@ -1261,7 +1261,7 @@ static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {
         // 外层捕获组（0 = 无）。
         const uint32_t g = y & 0xFFFFu;
         const int32_t old0 = g ? c.caps[2 * g] : 0, old1 = g ? c.caps[2 * g + 1] : 0;
-        for (uint32_t t = 0; t <= kmax; t++) {
+        for (uint32_t t = 0; t <= kmax; t++) {  // nokeep: 执行器不分配 GC 对象（caps 为 C 数组）
           const uint32_t k = (y & (1u << 16)) ? t : kmax - t;  // 惰性：短优先；贪婪：长优先
           if (g) {
             if (k > 0) {
@@ -1329,7 +1329,7 @@ static bool re_search_from(VM& vm, const RegexProg& prog, const SubjV& s, uint32
   if (!prog.per_start_reset)
     ctx.step_total = RE_STEP_LIMIT + RE_STEP_PER_POS * (uint64_t)(limit - start + 1);
   uint32_t pos = start;
-  while (pos <= limit) {
+  while (pos <= limit) {  // nokeep: 执行器不分配 GC 对象（caps 为 C 数组）
     if (!anchored) {
       if (plen) {
         int64_t r = strfind::fastsearch(s.p + pos, (int64_t)(s.n - pos), (const char*)prog.prefix.data(),

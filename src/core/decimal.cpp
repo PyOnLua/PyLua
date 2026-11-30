@@ -182,9 +182,10 @@ mpd_t* dec_mpd_new_checked(VM& vm) {
 Value dec_wrap(VM& vm, mpd_t* owned) {
   // gc_alloc 可 OOM 长跳：mpd 在移交 GC 对象之前必须有属主兜底
   struct MpdHold {
-    mpd_t* p;
+    mpd_t* p = nullptr;
     ~MpdHold() { dec_free_mpd(p); }
-  } hold{owned};
+  } hold;
+  hold.p = owned;
   CxxGuard<MpdHold> gh(vm, &hold);
   Decimal* dec = (Decimal*)gc_alloc(vm, T_DECIMAL, sizeof(Decimal));
   dec->d = nullptr;  // 先清（gc_alloc 不清零；遍历与 gc_free_decimal 对空字段判空）
