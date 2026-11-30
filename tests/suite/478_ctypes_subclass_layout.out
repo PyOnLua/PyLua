@@ -1,0 +1,20 @@
+s1: 24 32 16 16
+al: 8 8 8
+d: 1 2.5 b'x'
+d2: 7 0.5 b'y'
+e: 1 2.5 b'\x11' 4660 b'"'
+e-bytes: 0100000000000000000000000000044011000000000000003412220000000000
+e-off: 16 24 26
+e-rw: 1 1.5 b'\x11' -2 b'"'
+nonew: 9 1.5
+base-first: 16
+base-first: 24 b'z'
+nested: 40 24 8
+o: b'q' 1 2.5 9 3
+u: 8 8 8 8
+v1: 2.5
+v2: 7 True
+w: 1.25 False
+big: 16 8
+big-union: 4.0 True True
+big-union2: True 16909060

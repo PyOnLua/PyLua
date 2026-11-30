@@ -1,0 +1,109 @@
+# 478: ctypes 复合类型子类布局（bugfix-02 核验报告"三"的既有缺陷）。期望值 = CPython 3.15.2 在本文件的
+# CPython 版（ctypes.alignment）上的实跑输出，逐字节一致。旧实现的四处缺陷：
+#  ① 子类先于基类被布局 → 基类字段全丢（sizeof(D) 得 1，CPython 为 24）且错误布局被永久缓存；
+#  ② 字段类型是"子类的子类"且尚未布局 → 拿到基类的布局（尺寸/成员错）；
+#  ③ 联合体子类只排自己声明的成员 → 实例按过小尺寸分配而基类字段属性仍可写（越界写）；
+#  ④ 子类成员排在基类补齐后的尺寸上（CPython 同型），但 ffi 元素表没补基类尾部填充 → libffi 复核抛 RuntimeError。
+import ctypes as C
+
+al = C.alignmentof
+
+
+class A(C.Structure):
+    _fields_ = [('a', C.c_int), ('b', C.c_double)]
+
+
+class D(A):  # 子类先于基类被布局
+    _fields_ = [('c', C.c_char)]
+
+
+class E(D):  # 三级：同样先于祖先；且新增成员落在基类尾部填充之后（d@24 而非 18）
+    _fields_ = [('d', C.c_short), ('e', C.c_char)]
+
+
+class NoNew(A):  # 不声明新字段
+    pass
+
+
+print('s1:', C.sizeof(D), C.sizeof(E), C.sizeof(NoNew), C.sizeof(A))
+print('al:', al(D), al(E), al(NoNew))
+d = D(1, 2.5, b'x')  # 位置初始化含基类字段
+print('d:', d.a, d.b, d.c)
+d2 = D(a=7, c=b'y', b=0.5)
+print('d2:', d2.a, d2.b, d2.c)
+e = E(1, 2.5, b'\x11', 0x1234, b'\x22')
+print('e:', e.a, e.b, e.c, e.d, e.e)
+raw = C.string_at(C.addressof(e), C.sizeof(E))
+print('e-bytes:', raw.hex())
+print('e-off:', raw.find(b'\x11'), raw.find(b'\x34\x12'), raw.find(b'\x22'))
+e.b = 1.5
+e.d = -2
+print('e-rw:', e.a, e.b, e.c, e.d, e.e)
+n = NoNew(9, 1.5)
+print('nonew:', n.a, n.b)
+
+
+# 基类先布局的顺序（原有行为不得回退）
+class B2(C.Structure):
+    _fields_ = [('a', C.c_int), ('b', C.c_double)]
+
+
+print('base-first:', C.sizeof(B2))
+
+
+class D2(B2):
+    _fields_ = [('c', C.c_char)]
+
+
+print('base-first:', C.sizeof(D2), D2(1, 2.5, b'z').c)
+
+
+# 嵌套：字段类型是"子类的子类"，且先于其基类布局
+class Inner(A):
+    _fields_ = [('k', C.c_int16)]
+
+
+class Outer(C.Structure):
+    _fields_ = [('x', C.c_char), ('i', Inner), ('y', C.c_int8)]
+
+
+print('nested:', C.sizeof(Outer), C.sizeof(Inner), al(Inner))
+o = Outer()
+o.x = b'q'
+o.i = Inner(1, 2.5, 9)
+o.y = 3
+print('o:', o.x, o.i.a, o.i.b, o.i.k, o.y)
+
+
+# 联合体：基类成员 + 子类成员
+class U(C.Union):
+    _fields_ = [('a', C.c_double), ('b', C.c_int)]
+
+
+class V(U):
+    _fields_ = [('c', C.c_char)]
+
+
+class W(U):
+    pass
+
+
+print('u:', C.sizeof(U), C.sizeof(V), C.sizeof(W), al(V))
+v = V(2.5)
+print('v1:', v.a)
+v.b = 7
+print('v2:', v.b, v.a != 2.5)
+w = W(1.25)
+print('w:', w.a, w.b != 0)
+
+
+class Big(U):
+    _fields_ = [('s', C.c_char * 16)]
+
+
+print('big:', C.sizeof(Big), al(Big))
+b3 = Big()
+b3.a = 4.0
+print('big-union:', b3.a, b3.b == 0, C.string_at(C.addressof(b3), 16)[7] == 0x40)
+b3.b = 0x01020304
+print('big-union2:', C.string_at(C.addressof(b3), 16)[:4] == b'\x04\x03\x02\x01', b3.b)
