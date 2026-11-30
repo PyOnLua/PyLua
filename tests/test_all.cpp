@@ -4,6 +4,7 @@
 #include "pyl.h"
 #include "core/strfind.h"     // str 搜索原语（2026-11-28 fastsearch 移植对拍）
 #include "host/pylua_api.h"   // 嵌入 API（Engine hold 根表单测，v0.13）
+#include <filesystem>         // stdlib 目录枚举（.plc 全量往返）
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -2244,6 +2245,133 @@ static void test_plc_meta_roundtrip() {
   mark("[plcmeta] done\n");
 }
 
+// .plc 闭包往返（C-16 回归）：deser_proto 曾拿子函数自己的 maxstack/nup 校验其 upvalue 描述符
+// （描述符 idx 相对父帧）——闭包捕获父帧高寄存器局部变量、兄弟闭包各捕获不同外层变量时，
+// 编译器自产的合法 .plc 被拒收（asyncio/collections/csv/ctypes 缓存全部失效、纯字节码发布 ImportError）。
+// 参照=源码直接执行；对照=编译 → 序列化（明文/加密）→ 反序列化 → 执行
+static void test_plc_closure_roundtrip() {
+  mark("[plcclosure] enter\n");
+  static const char* srcs[] = {
+      // instack=1：被捕获的 x 在父帧寄存器 4，lambda 自身 maxstack 只有 4
+      "def f():\n"
+      "    a = 1\n    b = 2\n    c = 3\n    d = 4\n"
+      "    x = a + b + c + d + 90\n"
+      "    return lambda: x\n"
+      "r = f()()\n",
+      // instack=0：兄弟闭包各捕获不同的外层变量（inner 的描述符 idx=1 而自身 nup=1）
+      "def outer():\n"
+      "    a = 1\n    b = 2\n"
+      "    def mid():\n"
+      "        def sib():\n            return a\n"
+      "        def inner():\n            return b\n"
+      "        return sib, inner\n"
+      "    return mid\n"
+      "s, i = outer()()\n"
+      "r = s() * 10 + i()\n",
+  };
+  const int64_t want[2] = {100, 12};
+  for (int si = 0; si < 2; si++) {
+    const char* src = srcs[si];
+    uint32_t len = (uint32_t)strlen(src);
+    VM* vm = vm_create();
+    Dict* env1 = pyl_new_dict(*vm);
+    uint32_t pe1 = gc_pin(*vm, v_ptrv(env1));
+    CHECK(pyl_run_source_env(*vm, src, len, "<plcclosure>", env1) == 0);
+    Value rv;
+    CHECK(dict_get_str(*vm, env1, pyl_str_c(*vm, "r"), &rv));
+    int64_t ref = v_int(rv);
+    CHECK(ref == want[si]);
+    Proto* p = pyl_compile(*vm, src, len, "<plcclosure>", "m");
+    CHECK(p != nullptr);
+    if (p) {
+      uint32_t pp = gc_pin(*vm, v_ptrv(p));
+      // 夹具自证：确有"旧校验会拒收"的描述符（函数 0 号 upvalue 恒为 env，被捕获变量在其后）
+      if (si == 0) {  // instack=1：被捕获的 x 在父帧寄存器 4，lambda 自身 maxstack 只有 4
+        Proto* lam = p->nprotos == 1 && p->protos[0]->nprotos == 1 ? p->protos[0]->protos[0] : nullptr;
+        bool has = false;
+        if (lam)
+          for (uint32_t u = 0; u < lam->nupvals; u++)
+            if (lam->upvals[u].instack && lam->upvals[u].idx >= lam->maxstack) has = true;
+        CHECK(has);
+      } else {  // instack=0：inner 只捕获 1 个外层变量，但它是父级的第 2 个 upvalue
+        Proto* mid = p->nprotos == 1 && p->protos[0]->nprotos == 1 ? p->protos[0]->protos[0] : nullptr;
+        Proto* inner = mid && mid->nprotos == 2 ? mid->protos[1] : nullptr;
+        bool has = false;
+        if (inner)
+          for (uint32_t u = 0; u < inner->nupvals; u++)
+            if (!inner->upvals[u].instack && inner->upvals[u].idx >= inner->nupvals) has = true;
+        CHECK(has);
+      }
+      const char* paths[2] = {"build/tmp/_plcclosure_plain.plc", "build/tmp/_plcclosure_crypt.plc"};
+      for (int i = 0; i < 2; i++) {
+        CHECK(pyl_serialize(*vm, p, paths[i], i == 0, false));
+        Proto* q = pyl_deserialize(*vm, paths[i]);
+        CHECK(q != nullptr);  // 回归点：C-16 的自身描述符校验曾在此拒收
+        if (q) {
+          uint32_t pq = gc_pin(*vm, v_ptrv(q));
+          Dict* env2 = pyl_new_dict(*vm);
+          uint32_t pe2 = gc_pin(*vm, v_ptrv(env2));
+          pyl_call(*vm, pyl_make_module_fn(*vm, q, env2), nullptr, 0);
+          Value ov;
+          CHECK(dict_get_str(*vm, env2, pyl_str_c(*vm, "r"), &ov));
+          CHECK(v_int(ov) == ref);
+          gc_unpin(*vm, pe2);
+          gc_unpin(*vm, pq);
+        }
+        remove(paths[i]);
+      }
+      gc_unpin(*vm, pp);
+    }
+    gc_unpin(*vm, pe1);
+    vm_destroy(vm);
+  }
+  mark("[plcclosure] done\n");
+}
+
+// 标准库全量 .plc 往返：逐模块 编译 → 序列化（加密，同邻位缓存形态）→ 反序列化须成功。
+// 序列化/反序列化的任何一处不对称都会让该模块的邻位缓存永久失效（每次导入重编译并回写），
+// 而小夹具未必覆盖得到——这里拿真实代码量兜底
+static void test_plc_stdlib_roundtrip() {
+  mark("[plcstdlib] enter\n");
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  int n = 0, bad = 0;
+  VM* vm = vm_create();
+  for (fs::directory_iterator it("stdlib", ec), end; !ec && it != end; ++it) {
+    if (!it->is_regular_file(ec) || it->path().extension() != ".pyl") continue;
+    std::string stem = it->path().stem().string();
+    std::string srcpath = it->path().string();
+    uint32_t len = 0;
+    char* src = pyl_read_file(srcpath.c_str(), &len);
+    if (!src) { bad++; continue; }
+    Proto* p = pyl_compile(*vm, src, len, srcpath.c_str(), stem.c_str());
+    free(src);
+    src = nullptr;
+    if (!p) {
+      printf("FAIL stdlib compile: %s\n", stem.c_str());
+      bad++;
+      n++;
+      continue;
+    }
+    uint32_t pp = gc_pin(*vm, v_ptrv(p));
+    std::string path = "build/tmp/_plcstdlib_" + stem + ".plc";
+    if (!pyl_serialize(*vm, p, path.c_str(), false, false)) bad++;
+    Proto* q = pyl_deserialize(*vm, path.c_str());
+    if (!q) {
+      printf("FAIL stdlib .plc roundtrip: %s\n", stem.c_str());
+      bad++;
+    }
+    gc_unpin(*vm, pp);
+    remove(path.c_str());
+    n++;
+  }
+  vm_destroy(vm);
+  CHECK(!ec);
+  CHECK(n > 40);  // 目录存在且枚举完整（防"没跑起来"的假绿）
+  CHECK(bad == 0);
+  mark("[plcstdlib] done\n");
+}
+
 static void test_gc_full_midprop() {
   mark("[gfull] enter\n");
   VM* vm = vm_create();
@@ -2988,6 +3116,8 @@ int main(int argc, char** argv) {
     {"half_built_proto", test_half_built_proto},
     {"function_attrs", test_function_attrs},
     {"plc_meta_roundtrip", test_plc_meta_roundtrip},
+    {"plc_closure_roundtrip", test_plc_closure_roundtrip},
+    {"plc_stdlib_roundtrip", test_plc_stdlib_roundtrip},
     {"memview_gc", test_memview_gc},
     {"str_fastsearch", test_str_fastsearch},
     {"str_slice_bounds", test_str_slice_bounds},
