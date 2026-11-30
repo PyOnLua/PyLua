@@ -100,15 +100,18 @@ def dataclass(cls):
     cls.from_dict = classmethod(_cls_from_dict)
     return cls
 
-# ---- asdict / astuple（递归；list/tuple/dict 下钻，其余原样）----
+# ---- asdict / astuple（递归下钻；容器类型保持不变——CPython 同：astuple 只把 dataclass 本身转成
+# tuple，字段里的 list 仍是 list、dict 仍是 dict（键值各自递归）；list/tuple 元素递归，其余原样）----
 def _deep(v, tup):
     if hasattr(v, '__dataclass_fields__'):
         return astuple(v) if tup else asdict(v)
     if isinstance(v, list):
-        return tuple(_deep(x, tup) for x in v) if tup else [_deep(x, tup) for x in v]
+        return [_deep(x, tup) for x in v]
     if isinstance(v, tuple):
         return tuple(_deep(x, tup) for x in v)
     if isinstance(v, dict):
+        if tup:
+            return {_deep(k, True): _deep(x, True) for k, x in v.items()}
         return {k: _deep(x, tup) for k, x in v.items()}
     return v
 
@@ -120,7 +123,7 @@ def asdict(obj):
     return out
 
 def astuple(obj):
-    """dataclass 实例 → 递归 tuple。"""
+    """dataclass 实例 → 递归 tuple（嵌套 dataclass 转 tuple；list/dict/tuple 的元素递归，容器类型不变）。"""
     return tuple(_deep(getattr(obj, f), True) for f in obj.__dataclass_fields__)
 
 # ---- from_json：注解驱动的重建（层2）----
