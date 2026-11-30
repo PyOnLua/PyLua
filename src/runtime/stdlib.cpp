@@ -1250,7 +1250,7 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
 static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   NA1();
   JCtx ctx;
-  PinGuard pdef(vm, VAL_NONE);
+  PinGuard pdef(vm, VAL_NONE);  // default 回调跨 setjmp 窗保活；槽在 entry_top 之下，落点必重抛时析构跳过即无残留（自愈）
   yyjson_write_flag wflg = 0;
   if (kw) {
     Value v;

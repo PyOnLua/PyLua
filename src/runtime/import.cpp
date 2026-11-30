@@ -238,6 +238,7 @@ static bool plc_cache_from(const Proto* q, const std::string& found) {
 static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
                                  const char* file = nullptr, const char* pkgdir = nullptr) {
   // 装载器挂根（作用域统一回收）：name/p 为裸传参，m/fn 在入根之前仅存 C 局部——它们都要跨下面的模块体执行（pyl_call——GC 点）。
+  // 守卫先于本地 setjmp 建立，且落点必重抛（帧被抛弃）——不依赖析构；落点 entry_top ≥ wm，收缩由 pyl_land_recover/外层统一收。
   RootScope scope(vm);
   scope.keep(v_ptrv(name));
   scope.keep(v_ptrv(p));
