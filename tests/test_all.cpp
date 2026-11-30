@@ -2907,6 +2907,13 @@ static void test_regress_import() {
   mark("[rg-imp] done\n");
 }
 
+// 本轮修复回归（f-string 内海象进包含作用域：普通函数 + 推导式回落路径）
+static void test_regress_fstring() {
+  mark("[rg-fstr] enter\n");
+  CHECK(run_regress_src(kRegressFstring) == 0);
+  mark("[rg-fstr] done\n");
+}
+
 static uint32_t test_crc32(const uint8_t* p, size_t n) {
   uint32_t c = 0xFFFFFFFFu;
   for (size_t i = 0; i < n; i++) {
@@ -3142,6 +3149,7 @@ int main(int argc, char** argv) {
     {"regress_concurrency", test_regress_concurrency},
     {"regress_import_from", test_regress_import_from},
     {"regress_import", test_regress_import},
+    {"regress_fstring", test_regress_fstring},
     {"dict_del_cursor", test_dict_del_cursor},
     {"float_repr", test_float_repr},
     {"bytecode_audit_bounds", test_bytecode_audit_bounds},
