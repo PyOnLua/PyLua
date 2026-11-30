@@ -1,0 +1,20 @@
+b85 b'' 
+a85 b'' 
+b85 b'AB' 1f
+a85 b'AB' 64
+b85 b'ABC' 1f85
+a85 b'ABC' 64c9
+b85 b'ABCD' 1f859a
+a85 b'ABCD' 64c99e
+b85 b'ABCDE' 1f859a24
+a85 b'ABCDE' 64c99e02
+b85 b'ABCDEF' error
+a85 b'ABCDEF' error
+b85 b'ABCDEFG' 1f859a242f
+a85 b'ABCDEFG' 64c99e0274
+b85 b'hello world' error
+a85 b'hello world' error
+b85 b'zap' bf22
+a85 b'zap' 00000000ca
+False
+True
