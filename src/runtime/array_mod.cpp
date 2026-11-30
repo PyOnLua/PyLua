@@ -177,6 +177,14 @@ static Value m_arr_append(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 
+// 追加多个元素前的容量请求：a->size + add 用 64 位求和——uint32 相加会回绕成小值，
+// 使 arr_reserve 不扩容而随后的 memcpy 按 add 个元素写 → 堆越界写。
+static void arr_reserve_add(VM& vm, Array* a, uint32_t add) {
+  uint64_t need = (uint64_t)a->size + add;
+  if (need > 0x7FFFFFFFu) pyl_error(vm, EXC_OVERFLOW, "array size overflow");
+  arr_reserve(vm, a, (uint32_t)need);
+}
+
 static Value m_arr_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "extend");
   Array* a = (Array*)v_ptr(MSELF);
@@ -186,7 +194,7 @@ static Value m_arr_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
     if (o->tc != a->tc)
       pyl_error(vm, EXC_TYPE, "can only extend with array of same kind");
     uint32_t n = o->size;  // a.extend(a)：arr_reserve 可能搬移 a->data，o->data 随之悬垂——先记尺寸
-    arr_reserve(vm, a, a->size + n);
+    arr_reserve_add(vm, a, n);
     const uint8_t* s = (o == a) ? a->data : o->data;  // 自扩展：源取搬移后的新指针
     memcpy(a->data + (size_t)a->size * arr_itemsize(a), s, (size_t)n * arr_itemsize(o));
     a->size += n;
@@ -218,7 +226,7 @@ static Value m_arr_frombytes(VM& vm, uint32_t args_base, int nargs, Dict*) {
   uint8_t isz = arr_itemsize(a);
   if (n % isz != 0)
     pyl_error(vm, EXC_VALUE, "bytes length not a multiple of item size");
-  arr_reserve(vm, a, a->size + n / isz);
+  arr_reserve_add(vm, a, n / isz);
   memcpy(a->data + (size_t)a->size * isz, d, n);
   a->size += n / isz;
   return VAL_NONE;
