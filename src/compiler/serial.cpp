@@ -513,8 +513,11 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
   }
   if (ncode == 0) return nullptr;
   Op last_op = (Op)i_op(code[ncode - 1]);
-  if (last_op != OP_RETURN && last_op != OP_TAILCALL &&
-      last_op != OP_JMP && last_op != OP_RAISE && last_op != OP_RERAISE)
+  // TAILCALL 不在白名单：VM 的 TAILCALL 各出口都继续取 pc+1 的下一条指令，末位 TAILCALL
+  // 会读到 alloc_proto 多分配但未初始化的 ncode 槽并以堆垃圾分发任意操作码。编译器恒在
+  // TAILCALL 之后补 RETURN，故合法字节码不受影响。
+  if (last_op != OP_RETURN && last_op != OP_JMP && last_op != OP_RAISE &&
+      last_op != OP_RERAISE)
     return nullptr;
   // 组装
   Proto* p = alloc_proto(vm, ncode, nk, nprotos, nup, npn, ntry, nkwo);
