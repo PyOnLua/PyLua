@@ -3401,6 +3401,16 @@ template <> struct Conv<DtorCount> {
 };
 }  // namespace pylua
 
+// 多实参桥：首实参转好、次实参失败时，首实参（C++ 侧已转换对象）必须随清理链析构。
+// 旧实现把全部实参写在同一条调用表达式里（f(Conv<Args>::from(...)...)），longjmp
+// 跳过临时对象析构——每次失败调用泄漏。
+static int dtc_sum2(DtorCount a, DtorCount b) { return a.v + b.v; }
+struct DtcPair {
+  int a, b;
+  DtcPair(DtorCount x, DtorCount y) : a(x.v), b(y.v) {}
+  int sum(DtorCount x, DtorCount y) { return a + b + x.v + y.v; }
+};
+
 static void test_conv_cleanup() {
   mark("[cvlean] enter\n");
   {
@@ -3415,6 +3425,10 @@ static void test_conv_cleanup() {
     eng.def_fn("take_tuple", [](const std::tuple<DtorCount, DtorCount, DtorCount>& t) -> int {
       return std::get<0>(t).v + std::get<1>(t).v + std::get<2>(t).v;
     });
+    // 实参级：函数指针 / std::function / 构造器 / 成员函数四条桥
+    eng.def("dtc_two", &dtc_sum2);
+    eng.def_fn("dtc_two_fn", [](DtorCount a, DtorCount b) -> int { return a.v + b.v; });
+    eng.def_class<DtcPair>("DtcPair").ctor<DtorCount, DtorCount>().def("sum", &DtcPair::sum);
     CHECK(eng.run_source(
               "def run():\n"
               "    n = 0\n"
@@ -3435,18 +3449,51 @@ static void test_conv_cleanup() {
               "            take_tuple((1, 2, 'x'))\n"
               "        except TypeError:\n"
               "            n += 1\n"
+              "        try:\n"
+              "            dtc_two(1, 'x')\n"
+              "        except TypeError:\n"
+              "            n += 1\n"
+              "        try:\n"
+              "            dtc_two('x', 1)\n"
+              "        except TypeError:\n"
+              "            n += 1\n"
+              "        try:\n"
+              "            dtc_two_fn(1, 'x')\n"
+              "        except TypeError:\n"
+              "            n += 1\n"
+              "        try:\n"
+              "            dtc_two_fn('x', 1)\n"
+              "        except TypeError:\n"
+              "            n += 1\n"
+              "        try:\n"
+              "            DtcPair(1, 'x')\n"
+              "        except TypeError:\n"
+              "            n += 1\n"
+              "        try:\n"
+              "            DtcPair('x', 1)\n"
+              "        except TypeError:\n"
+              "            n += 1\n"
+              "        try:\n"
+              "            DtcPair(1, 2).sum(3, 'x')\n"
+              "        except TypeError:\n"
+              "            n += 1\n"
+              "        try:\n"
+              "            DtcPair(1, 2).sum('x', 3)\n"
+              "        except TypeError:\n"
+              "            n += 1\n"
               "    return n\n"
               "res = [run(), take_vec([1, 2]), take_map({'a': 5}), take_pair((3, 4)),\n"
-              "       take_tuple((1, 2, 3))]\n") == 0);
+              "       take_tuple((1, 2, 3)), dtc_two(1, 2), dtc_two_fn(3, 4),\n"
+              "       DtcPair(5, 6).sum(7, 8)]\n") == 0);
     Value res = eng.global("res");
-    bool ok = v_is_ptr(res) && v_ptr(res)->tt == T_LIST && ((List*)v_ptr(res))->size == 5;
-    const int64_t want[5] = {80, 2, 1, 7, 6};
-    for (int i = 0; ok && i < 5; i++) {
+    bool ok = v_is_ptr(res) && v_ptr(res)->tt == T_LIST && ((List*)v_ptr(res))->size == 8;
+    const int64_t want[8] = {240, 2, 1, 7, 6, 3, 7, 26};
+    for (int i = 0; ok && i < 8; i++) {
       Value e = ((List*)v_ptr(res))->items[i];
       ok = v_is_int(e) && v_int(e) == want[i];
     }
     CHECK(ok);
-    CHECK(g_dtc_ctor > 0 && g_dtc_alive == 0);  // 四条路径的失败转换都不留存活对象
+    CHECK(g_dtc_ctor > 0 && g_dtc_alive == 0);  // 各条路径的失败转换都不留存活对象
   }
   CHECK(g_dtc_alive == 0);  // 引擎销毁后同样无残留
   mark("[cvlean] done\n");
