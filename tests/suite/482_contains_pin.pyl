@@ -1,0 +1,44 @@
+# 482: x in list / x in dict.values() 的逐元素比较必须钉住元素（审核 U2 P1 修复）。
+# 旧实现把 l->items[i] / entries[i].v 裸值跨 pyl_eq 传入：元素 __eq__ 里清空容器并
+# gc.collect() 后，该元素失去全部引用被回收，pyl_eq 的实例反射路径随后解引用陈旧 Value。
+import gc
+
+
+def mutate():
+    target.clear()
+    try:
+        target['y'] = 1  # dict：补一个键保持 size 不变（values 视图按 size 校验）
+    except TypeError:  # list：没有字符串下标
+        pass
+    gc.collect()
+
+
+class Probe:
+    def __eq__(self, other):
+        mutate()
+        return False
+
+
+class Elem:
+    def __eq__(self, other):
+        mutate()
+        return False
+
+    def __hash__(self):
+        return 1
+
+
+# list：元素自身不可达后被回收，比较仍在进行
+target = [Elem(), Elem()]
+print(Probe() in target, len(target))
+
+target = [Elem()]
+print(Elem() in target, len(target))
+
+# dict.values()
+target = {'k': Elem()}
+print(Probe() in target.values(), len(target))
+
+# 未命中路径照常
+print(4 in [1, 2, 3], 2 in [1, 2, 3])
+print(4 in {'a': 1, 'b': 2}.values(), 2 in {'a': 1, 'b': 2}.values())
