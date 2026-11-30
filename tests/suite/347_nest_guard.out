@@ -2,21 +2,21 @@
     [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[
                                                                                                                                                                                                            ^
     SyntaxError: too many nested target brackets
+target SyntaxError: invalid syntax (<t>)
   File "<t>", line 1, col 753
     x = 2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2**2*
                                                                                                                                                                                                            ^
     SyntaxError: too many nested expressions
+power SyntaxError: invalid syntax (<t>)
   File "<t>", line 2
         return a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+
     ^
     SyntaxError: expression or statement nested too deeply
+add SyntaxError: invalid syntax (<t>)
   File "<t>", line 4001
         pass
     ^
     SyntaxError: expression or statement nested too deeply
-target SyntaxError: invalid syntax (<t>)
-power SyntaxError: invalid syntax (<t>)
-add SyntaxError: invalid syntax (<t>)
 elif SyntaxError: invalid syntax (<t>)
 ctl target depth: 40
 ctl power: True
