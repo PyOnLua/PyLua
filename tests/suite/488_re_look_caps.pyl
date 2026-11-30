@@ -1,0 +1,23 @@
+# 488: 前后顾快照必须覆盖全部捕获组（审核 U12 P2 修复）。
+# 旧实现固定 512 槽（=255 组）：组数超过 255 时，失败的尝试只回滚前 255 组，高号组
+# 的捕获泄漏进最终结果。
+#   ① 变宽后顾（本引擎扩展，CPython 拒绝）：分支 A（300 组）在 st=0 匹配成功但结束
+#      位置不对 → 回滚；随后分支 B 在正确位置成功。旧实现第 256..300 组残留 'a'。
+#   ② 负向断言（300 组）内部失败 → 回滚；③ 正向断言成功 → 捕获保留。
+import re
+
+A = ''.join(['(a)'] * 300)
+
+pat = '(?<=' + A + '|b)y'
+m = re.search(pat, 'a' * 300 + 'by')
+print(m is not None, m.start() if m is not None else -1)
+print([m.group(i) is None for i in (255, 256, 300)])
+
+pat2 = '(?!' + A + 'b)a*'
+m2 = re.match(pat2, 'a' * 300)
+print(m2 is not None, len(m2.group(0)))
+print([m2.group(i) is None for i in (1, 255, 256, 300)])
+
+pat3 = '(?=' + A + ')a*'
+m3 = re.match(pat3, 'a' * 300)
+print(m3 is not None, m3.group(1), m3.group(256), m3.group(300))

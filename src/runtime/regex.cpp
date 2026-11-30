@@ -1075,6 +1075,22 @@ static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp);
 
 // 前后顾：原先两个 512 项的快照数组长在 rex_exec 的栈帧里
 constexpr uint32_t RE_LOOK_LIMIT = 100;
+
+// 捕获组快照：组数 ≤255（ncap ≤512）走调用方的栈内数组；更多时改用堆缓冲。
+// 原实现固定 512 槽，组数 >255 时回滚只恢复前 255 组——失败的负向断言/后顾分支
+// 会把自己的捕获泄漏进最终结果（纯语义错误，无越界）。堆缓冲经 CxxGuard 登记，
+// 子程序 pyl_error 长跳时不会泄漏。
+struct LookSnap {
+  std::vector<int32_t> v;
+  CxxGuard<std::vector<int32_t>> g;
+  int32_t* p;
+  LookSnap(VM& vm, uint32_t ncap, int32_t* inl) : g(vm, &v), p(inl) {
+    if (ncap > 512) {
+      v.assign(ncap, 0);
+      p = v.data();
+    }
+  }
+};
 static bool rex_look(RexCtx& c, uint32_t pc, uint32_t sp) {
   const RegexProg& prog = *c.prog;
   // 子程序独立执行；正向前顾成功的组捕获保留，失败/负向回滚（CPython 语义）
@@ -1084,8 +1100,9 @@ static bool rex_look(RexCtx& c, uint32_t pc, uint32_t sp) {
   if (c.look_depth >= RE_LOOK_LIMIT)
     pyl_error(*c.vm, EXC_RUNTIME, "regex lookaround nesting too deep");
   c.look_depth++;
-  int32_t snap[512];
-  for (uint32_t i = 0; i < ncap && i < 512; i++) snap[i] = c.caps[i];
+  int32_t snap_inl[512];
+  LookSnap snap(*c.vm, ncap, snap_inl);
+  for (uint32_t i = 0; i < ncap; i++) snap.p[i] = c.caps[i];
   bool m = false;
   RexCtx sc = c;  // 共享 caps/subject；步数预算累计
   sc.full_anchor = false;  // fullmatch 的到尾判定只作用于主程序（前瞻子程序独立验收）
@@ -1108,8 +1125,9 @@ static bool rex_look(RexCtx& c, uint32_t pc, uint32_t sp) {
       }
     }
     for (uint32_t st = st_begin; st <= st_end && !m; st++) {
-      int32_t snap2[512];
-      for (uint32_t i = 0; i < ncap && i < 512; i++) snap2[i] = c.caps[i];
+      int32_t snap2_inl[512];
+      LookSnap snap2(*c.vm, ncap, snap2_inl);
+      for (uint32_t i = 0; i < ncap; i++) snap2.p[i] = c.caps[i];
       sc.steps = c.steps; sc.depth = c.depth;
       // 步数预算每次尝试后无条件写回
       bool hit = rex_exec(sc, 0, st);
@@ -1117,13 +1135,13 @@ static bool rex_look(RexCtx& c, uint32_t pc, uint32_t sp) {
       if (hit && sc.caps[1] == (int32_t)sp) {
         m = true;
       } else {
-        for (uint32_t i = 0; i < ncap && i < 512; i++) c.caps[i] = snap2[i];
+        for (uint32_t i = 0; i < ncap; i++) c.caps[i] = snap2.p[i];
         // sc.caps 与 c.caps 同一数组：恢复即同步
       }
     }
   }
   if (!m || neg)
-    for (uint32_t i = 0; i < ncap && i < 512; i++) c.caps[i] = snap[i];
+    for (uint32_t i = 0; i < ncap; i++) c.caps[i] = snap.p[i];
   c.look_depth--;
   return m != neg;
 }
