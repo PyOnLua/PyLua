@@ -5,11 +5,13 @@
 #include <cstdio>
 #include <exception>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 #include <utility>
@@ -87,9 +89,11 @@ struct Conv<std::vector<T>> {
     List* l = (List*)v_ptr(v);
     RootScope scope(vm);
     std::vector<Value> vals;
+    CxxGuard<std::vector<Value>> gvals(vm, &vals);  // 元素转换可 pyl_error（longjmp 跳过析构）：局部容器经清理链释放
     vals.reserve(l->size);
     for (uint32_t i = 0; i < l->size; i++) vals.push_back(scope.keep(l->items[i]));
     std::vector<T> out;
+    CxxGuard<std::vector<T>> gout(vm, &out);
     out.reserve(vals.size());
     for (Value e : vals) out.push_back(Conv<T>::from(vm, e));
     return out;
@@ -116,6 +120,7 @@ static M map_conv_from(VM& vm, Value v) {
   // 键值先成对拷进局部数组并挂根，再转换（同 Conv<vector>::from）：键的转换可重入脚本，其间原字典可能被改写或回收——之后不再读 d 的内部结构
   RootScope scope(vm);
   std::vector<Value> kvs;
+  CxxGuard<std::vector<Value>> gkvs(vm, &kvs);  // 键值转换可 pyl_error（longjmp 跳过析构）：经清理链释放
   kvs.reserve((size_t)d->elive * 2);
   for (uint32_t i = 0; i < d->esize; i++) {
     Value k = d->entries[i].k;
@@ -124,9 +129,16 @@ static M map_conv_from(VM& vm, Value v) {
     kvs.push_back(scope.keep(d->entries[i].v));
   }
   M out;
-  for (size_t i = 0; i + 1 < kvs.size(); i += 2)
-    out.emplace(Conv<typename M::key_type>::from(vm, kvs[i]),
-                Conv<typename M::mapped_type>::from(vm, kvs[i + 1]));
+  CxxGuard<M> gout(vm, &out);
+  using K = typename M::key_type;
+  using V = typename M::mapped_type;
+  for (size_t i = 0; i + 1 < kvs.size(); i += 2) {
+    // 键值顺序转换、各自成句：先转好的键挂 CxxGuard——值转换失败（longjmp 跳过析构）时不泄漏
+    std::remove_cv_t<std::remove_reference_t<K>> k = Conv<K>::from(vm, kvs[i]);
+    CxxGuard<std::remove_cv_t<std::remove_reference_t<K>>> gk(vm, &k);
+    std::remove_cv_t<std::remove_reference_t<V>> v = Conv<V>::from(vm, kvs[i + 1]);
+    out.emplace(std::move(k), std::move(v));
+  }
   return out;
 }
 template <typename K, typename V>
@@ -167,11 +179,18 @@ struct Conv<std::pair<A, B>> {
       pyl_error(vm, EXC_TYPE, "expected tuple");
     Tuple* t = (Tuple*)v_ptr(v);
     if (t->len != 2) pyl_error(vm, EXC_TYPE, "expected 2-tuple, got %u elements", t->len);
-    return {Conv<A>::from(vm, t->items[0]), Conv<B>::from(vm, t->items[1])};
+    // 两成员顺序求值：先转好的成员挂 CxxGuard——第二个成员转换失败（longjmp）时不泄漏
+    using DA = std::remove_cv_t<std::remove_reference_t<A>>;
+    using DB = std::remove_cv_t<std::remove_reference_t<B>>;
+    DA a = Conv<A>::from(vm, t->items[0]);
+    CxxGuard<DA> ga(vm, &a);
+    DB b = Conv<B>::from(vm, t->items[1]);
+    return {a, b};
   }
 };
 template <typename... Ts>
 struct Conv<std::tuple<Ts...>> {
+  using Holders = std::tuple<std::unique_ptr<std::remove_cv_t<std::remove_reference_t<Ts>>>...>;
   template <size_t... I>
   static Value to_impl(VM& vm, const std::tuple<Ts...>& v, std::index_sequence<I...>) {
     Rooted<List*> l(vm, pyl_new_list(vm));  // 同 pair：List 挂根后其 items 即根集
@@ -182,9 +201,23 @@ struct Conv<std::tuple<Ts...>> {
   static Value to(VM& vm, const std::tuple<Ts...>& v) {
     return to_impl(vm, v, std::index_sequence_for<Ts...>{});
   }
+  // 单个成员的转换与持有各自成句：转换产生的临时对象在语句末析构。若多个成员挤在同一条表达式里，
+  // 先前成员的临时要等整条表达式结束才析构——后续成员转换失败（longjmp 跳过析构）时即泄漏
+  template <size_t I>
+  static int from_one(VM& vm, Tuple* t, Holders& ptrs) {
+    using T = std::tuple_element_t<I, std::tuple<Ts...>>;
+    std::get<I>(ptrs) =
+        std::make_unique<std::remove_cv_t<std::remove_reference_t<T>>>(Conv<T>::from(vm, t->items[I]));
+    return 0;
+  }
   template <size_t... I>
   static std::tuple<Ts...> from_impl(VM& vm, Tuple* t, std::index_sequence<I...>) {
-    return std::tuple<Ts...>(Conv<Ts>::from(vm, t->items[I])...);
+    // 已转换的成员由 unique_ptr 持有、整体挂 CxxGuard：后续成员转换失败时经清理链释放
+    Holders ptrs;
+    CxxGuard<Holders> gptrs(vm, &ptrs);
+    int order[] = {0, from_one<I>(vm, t, ptrs)..., 0};  // 花括号初始化列表保证从左到右
+    (void)order;
+    return std::tuple<Ts...>(std::move(*std::get<I>(ptrs))...);
   }
   static std::tuple<Ts...> from(VM& vm, Value v) {
     if (!(v_is_ptr(v) && v_ptr(v)->tt == T_TUPLE))

@@ -3224,6 +3224,82 @@ static void test_main_file() {
   mark("[mfile] done\n");
 }
 
+// ---- 宿主 STL 容器实参转换失败的 C++ 资源释放（bugfix-02 核验报告"二"⑥，C-15 同族）----
+// Conv<vector<T>>::from / map_conv_from / pair / tuple 的局部 C++ 容器跨越"元素转换可 pyl_error
+// （longjmp 跳过析构）"的窗口，须登记 CxxGuard。旧实现每次失败调用泄漏约 80 字节（实测 30 万次
+// 工作集 +23.5 MB）。这里用析构计数的宿主类型直接断言"存活对象数 == 0"，不依赖内存统计
+static int g_dtc_ctor = 0, g_dtc_alive = 0;
+struct DtorCount {
+  int v;
+  explicit DtorCount(int x) : v(x) { g_dtc_ctor++; g_dtc_alive++; }
+  DtorCount(const DtorCount& o) : v(o.v) { g_dtc_ctor++; g_dtc_alive++; }
+  DtorCount(DtorCount&& o) noexcept : v(o.v) { g_dtc_ctor++; g_dtc_alive++; }
+  DtorCount& operator=(const DtorCount&) = default;
+  DtorCount& operator=(DtorCount&&) noexcept = default;
+  ~DtorCount() { g_dtc_alive--; }
+};
+namespace pylua {
+template <> struct Conv<DtorCount> {
+  static Value to(VM& vm, const DtorCount& d) { return pyl_int(vm, d.v); }
+  static DtorCount from(VM& vm, Value x) {
+    int64_t i;
+    if (!v_as_int64(vm, x, &i)) pyl_error(vm, EXC_TYPE, "expected int");
+    return DtorCount((int)i);
+  }
+};
+}  // namespace pylua
+
+static void test_conv_cleanup() {
+  mark("[cvlean] enter\n");
+  {
+    pylua::Engine eng;
+    eng.def_fn("take_vec", [](const std::vector<DtorCount>& v) -> int { return (int)v.size(); });
+    eng.def_fn("take_map", [](const std::map<std::string, DtorCount>& m) -> int {
+      return (int)m.size();
+    });
+    eng.def_fn("take_pair", [](const std::pair<DtorCount, DtorCount>& p) -> int {
+      return p.first.v + p.second.v;
+    });
+    eng.def_fn("take_tuple", [](const std::tuple<DtorCount, DtorCount, DtorCount>& t) -> int {
+      return std::get<0>(t).v + std::get<1>(t).v + std::get<2>(t).v;
+    });
+    CHECK(eng.run_source(
+              "def run():\n"
+              "    n = 0\n"
+              "    for i in range(20):\n"
+              "        try:\n"
+              "            take_vec([1, 2, 'x'])\n"
+              "        except TypeError:\n"
+              "            n += 1\n"
+              "        try:\n"
+              "            take_map({'a': 1, 'b': 'x'})\n"
+              "        except TypeError:\n"
+              "            n += 1\n"
+              "        try:\n"
+              "            take_pair((1, 'x'))\n"
+              "        except TypeError:\n"
+              "            n += 1\n"
+              "        try:\n"
+              "            take_tuple((1, 2, 'x'))\n"
+              "        except TypeError:\n"
+              "            n += 1\n"
+              "    return n\n"
+              "res = [run(), take_vec([1, 2]), take_map({'a': 5}), take_pair((3, 4)),\n"
+              "       take_tuple((1, 2, 3))]\n") == 0);
+    Value res = eng.global("res");
+    bool ok = v_is_ptr(res) && v_ptr(res)->tt == T_LIST && ((List*)v_ptr(res))->size == 5;
+    const int64_t want[5] = {80, 2, 1, 7, 6};
+    for (int i = 0; ok && i < 5; i++) {
+      Value e = ((List*)v_ptr(res))->items[i];
+      ok = v_is_int(e) && v_int(e) == want[i];
+    }
+    CHECK(ok);
+    CHECK(g_dtc_ctor > 0 && g_dtc_alive == 0);  // 四条路径的失败转换都不留存活对象
+  }
+  CHECK(g_dtc_alive == 0);  // 引擎销毁后同样无残留
+  mark("[cvlean] done\n");
+}
+
 // ---- spawn 捕获重定向的临时文件善后（bugfix-02 核验报告"二"⑤）----
 // readback 内硬 OOM（StrBuf 扩容 → 预置 MemoryError → longjmp）时，旧实现的 CloseHandle /
 // DeleteFileW 全在 readback 之后被跳过：每次泄漏一个句柄与一个 %TEMP%\pl*.tmp。回归锁：失败调用
@@ -3362,6 +3438,7 @@ int main(int argc, char** argv) {
     {"float_repr", test_float_repr},
     {"bytecode_audit_bounds", test_bytecode_audit_bounds},
     {"main_file", test_main_file},
+    {"conv_cleanup", test_conv_cleanup},
 #ifdef _WIN32
     {"spawn_oom_cleanup", test_spawn_oom_cleanup},
 #endif
