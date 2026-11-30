@@ -581,6 +581,75 @@ assert pkg.mod.called_from_main() == 'sibling'   # 调用方帧在 __main__：�
 assert pkg.sub.deep.R2 == (('sub', 'deep'), 'ImportError')
 )PYLUA";
 
+// f-string 内海象（回归）：f-string 子表达式在 AST 里是源码串，作用域分析此前不下钻——其中的
+// 海象目标不进包含作用域：函数内被写成全局（泄漏到 globals），推导式里同样泄漏且不走回落路径
+static const char* kRegressFstring = R"PYLUA(# ---- f-string 内海象 ----
+def _fw1():
+    s = f"{(n1 := 1)}"
+    return s, n1
+
+
+def _fw2():
+    r = [f"{(n2 := x)}" for x in (1, 2, 3)]
+    return r, n2
+
+
+def _fw3(xs):
+    # 回落路径（内嵌生成器表达式）：海象目标经 upvalue 绑回包含作用域
+    return [f"{(n3 := x)}{[y for y in (x,)]}" for x in xs], n3
+
+
+def _fw4(c):
+    return [x for x in c if f"{(n4 := x)}"], n4
+
+
+def _fw5():
+    return f"{(n5 := 2)} {n5 * 3}"
+
+
+def _fw6():
+    return f"{f'{(n6 := 4)}'}", n6
+
+
+def _fw7():
+    # f-string 内的 lambda / 生成器同样触发推导式回落
+    return [f"{(lambda v: v)(x)}" for x in (1,)], [f"{[y for y in (x,)]}" for x in (2,)]
+
+
+def _fw8():
+    def inner():
+        return f"{(n7 := 8)}"
+    return inner(), n7
+
+
+def _fw10(c):
+    n9 = 0
+    r = [f"{(n9 := x)}" for x in c]
+    return r, n9
+
+
+def _fw12():
+    return f"{[(n10 := 5)] + [n10]}", n10
+
+
+assert _fw1() == ('1', 1)
+assert _fw2() == (['1', '2', '3'], 3)
+assert _fw3((1, 2)) == (['1[1]', '2[2]'], 2)
+assert _fw4((0, 1, 2)) == ([0, 1, 2], 2)
+assert _fw5() == '2 6'
+assert _fw6() == ('4', 4)
+assert _fw7() == (['1'], ['[2]'])
+assert _fw10((3, 4)) == (['3', '4'], 4)
+assert _fw12() == ('[5, 5]', 5)
+try:
+    _fw8()          # 嵌套函数里的海象目标是它自己的局部，外层读不到
+    assert False
+except NameError:
+    pass
+for _name in ('n1', 'n2', 'n3', 'n4', 'n5', 'n6', 'n7', 'n9', 'n10'):
+    assert _name not in globals(), _name
+)PYLUA";
+
 static const char* kRegressConcurrency = R"PYLUA(import asyncio
 import threads
 
