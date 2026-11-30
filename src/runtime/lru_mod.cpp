@@ -166,9 +166,10 @@ static Value m_lru_cache_info(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)args_base;
   (void)nargs;
   LruCache* c = (LruCache*)v_ptr(MSELF);
-  // CPython CacheInfo 字段序：(hits, misses, maxsize, currsize)
+  // CPython CacheInfo 字段序：(hits, misses, maxsize, currsize)；无界缓存的 maxsize 为 None（n_lru_make 以 -1 记无界）
   Value kv[4] = {pyl_int(vm, (int64_t)c->hits), pyl_int(vm, (int64_t)c->misses),
-                 pyl_int(vm, c->maxsize), pyl_int(vm, (int64_t)c->count)};
+                 c->maxsize < 0 ? VAL_NONE : pyl_int(vm, c->maxsize),
+                 pyl_int(vm, (int64_t)c->count)};
   return v_ptrv(pyl_new_tuple(vm, kv, 4));
 }
 

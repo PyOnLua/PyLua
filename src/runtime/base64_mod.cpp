@@ -98,8 +98,8 @@ static void b64_dec(VM& vm, const uint8_t* d, uint32_t n, const uint8_t* alt,
   memset(tab, 0x7f, sizeof(tab));
   for (int i = 0; i < 64; i++) tab[(uint8_t)KB64[i]] = (int8_t)i;
   if (alt) {
-    tab[(uint8_t)'+'] = 0x7f;
-    tab[(uint8_t)'/'] = 0x7f;
+    // CPython 同型：b64decode(altchars=...) 先把替换字母平移回 +/ 再走标准表——输入里原有的
+    // '+'/'/' 照常解码（3.15 起由前端对其告警，不在内核拒绝）
     tab[alt[0]] = 62;
     tab[alt[1]] = 63;
   }
@@ -553,6 +553,9 @@ static Value ka85_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   const uint8_t* ign = IGN_DFLT;
   uint32_t ign_n = sizeof(IGN_DFLT);
   if (nargs > 2) {
+    // CPython 同型：ignorechars=None 不是"沿用默认忽略表"——对 None 迭代即 TypeError
+    if (v_is_none(ARG(2)))
+      pyl_error(vm, EXC_TYPE, "a bytes-like object is required, not 'NoneType'");
     uint32_t pn = 0;
     const uint8_t* p = b_opt_bytes(vm, ARG(2), &pn, "a85_decode ignorechars");
     if (p) { ign = p; ign_n = pn; }
