@@ -1,0 +1,25 @@
+is1: [] 7
+is2: [] 4
+is3: [2, 5, 8] 9
+is4: [] []
+is5: [0, 1, 2, 3, 4] 5
+is6: [0, 2, 4] 5
+is7: [7] []
+is8: [0, 1, 2] 3
+es1: (False, [('sup', 'ValueError')])
+es2: (False, [('mid', 'ValueError'), ('sup', 'ValueError'), ('outer', None)])
+es3: (True, [('s3', 'ValueError')])
+es4: (False, [('s4b', None), ('s4', None)])
+es5: ('raised', [])
+es6: (True, [('cb3', None), ('s6', 'ValueError')])
+es7: no-raise
+es8: done
+lru: None 128 2 None 300 1 1 2
+b64-1: b'hello' b'hello'
+b64-2: b'i\xbf\xbfq'
+b64-3: b'k\xef\xff' b'k\xef\xff' ValueError b'k\xef\xff' b'hel'
+b64-w: [('FutureWarning', "invalid character '+' in Base64 data with altchars=b'-_' and"), ('DeprecationWarning', "invalid character '+' in Base64 data with altchars=b'-_' and")]
+a85-n: TypeError True
+a85-d: b'Hello World!' b'Hello World!'
+fnul: ValueError ValueError ValueError ValueError ValueError ValueError ValueError
+fok: 1.5 inf nan ValueError ValueError 1000.5 1e-301 1.1111111111111112e+299

@@ -4,8 +4,10 @@
 # 热循环在内置原生模块 _base64（编进宿主，非 .pil——ctypes 同型分层但底座内置）。
 # import base64 触发本文件 → import _base64 缓存命中（bootstrap 期注册）。
 #
-# 语义对齐要点（对拍 CPython 3.12）：
+# 语义对齐要点（对拍 CPython 3.12；b64decode 的 altchars 告警同 3.15）：
 # - b64decode(validate=False) 跳过非字母字符再校验填充（binascii lenient 同型）；
+# - b64decode(altchars=...)：altchars 之外的 '+'/'/' 照常按标准表解码，并对输入里出现的
+#   第一个这类字符告警（CPython 3.15 同文：validate=False → FutureWarning / True → DeprecationWarning）；
 # - b32 解码要求 8 字符组对齐（padchars∈{0,1,3,4,6}）；b16 输出恒大写；
 # - a85：z=全零 4 元组折叠、y=foldspaces 4 空格、adobe <~ ~> 框、wrapcol 换行
 #   （末块追加空块仅 adobe 且放不下 ~> 时——CPython 3.12 逐语句同型）。
@@ -56,11 +58,34 @@ def b64encode(s, altchars=None):
 
 def b64decode(s, altchars=None, validate=False):
     s = _bytes_from_decode_data(s)
+    badchar = None
     if altchars is not None:
         altchars = _bytes_from_decode_data(altchars)
         if len(altchars) != 2:
             raise ValueError('altchars must be a 2-byte string')  # CPython 为 assert
-    return _base64.b64_decode(s, altchars, validate)
+        # altchars 之外的 '+'/'/' 仍按标准字母表解码（CPython 同型：先平移回 +/ 再走标准表）。
+        # CPython 3.15 起对其告警——未来版本不再接受：validate=False → FutureWarning，True → DeprecationWarning。
+        #（子串判定须在 bytes 上做：memoryview 的 in 按元素与整数比较，CPython 同）
+        if type(s) is memoryview:
+            s = bytes(s)
+        if type(altchars) is memoryview:
+            altchars = bytes(altchars)
+        for c in (b'+', b'/'):
+            if c not in altchars and c in s:
+                badchar = c[0]
+                break
+    r = _base64.b64_decode(s, altchars, validate)
+    if badchar is not None:
+        import warnings
+        msg = ("invalid character '" + chr(badchar) + "' in Base64 data with altchars="
+               + repr(altchars))
+        if validate:
+            warnings.warn(msg + ' and validate=True will be an error in future Python versions',
+                          DeprecationWarning, stacklevel=2)
+        else:
+            warnings.warn(msg + ' and validate=False will be discarded in future Python versions',
+                          FutureWarning, stacklevel=2)
+    return r
 
 
 def standard_b64encode(s):

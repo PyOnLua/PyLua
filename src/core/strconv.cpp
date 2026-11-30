@@ -150,9 +150,10 @@ bool str_to_double(const char* s, uint32_t n, double* out) {
   while (n > 0 && is_ws(*s)) { s++; n--; }
   while (n > 0 && is_ws(s[n - 1])) n--;
   if (n == 0) return false;
+  if (memchr(s, 0, n)) return false;  // 内嵌 NUL：strtod 会在此截断——CPython 同样拒绝（float('1.5\x00x') → ValueError）
   if (!num_underscores_ok(s, n, 10)) return false;  // 下划线须夹在两个十进制数字之间（'.' / 'e' 不算）
   char sbuf[256];
-  std::string heap;
+  char* heap = nullptr;  // R12：规范 §8 创建即 nullptr
   char* buf = sbuf;
   uint32_t j = 0;
   if (n < sizeof(sbuf)) {
@@ -160,40 +161,48 @@ bool str_to_double(const char* s, uint32_t n, double* out) {
       if (s[i] != '_') buf[j++] = s[i];
     buf[j] = 0;
   } else {
-    heap.reserve(n);
+    // 长输入：malloc 缓冲（不走 std::string——-fno-exceptions 构建下其分配失败是 abort 而非可恢复路径）
+    heap = (char*)malloc((size_t)n + 1);
+    if (!heap) return false;
+    buf = heap;
     for (uint32_t i = 0; i < n; i++)
-      if (s[i] != '_') heap.push_back(s[i]);
-    buf = heap.data();
-    j = (uint32_t)heap.size();
+      if (s[i] != '_') buf[j++] = s[i];
+    buf[j] = 0;
   }
-  uint32_t start = (buf[0] == '+' || buf[0] == '-') ? 1u : 0u;
-  if (start >= j) return false;
-  // 拒绝 C99 十六进制浮点（如 0x1p4）
-  if (j - start >= 2 && buf[start] == '0' && (buf[start + 1] == 'x' || buf[start + 1] == 'X'))
-    return false;
-  // inf / infinity / nan 仅收精确拼写（拒绝 nan(123)）
-  char c0 = buf[start];
-  if (c0 == 'n' || c0 == 'N' || c0 == 'i' || c0 == 'I') {
-    auto eq_ci = [](const char* a, uint32_t alen, const char* b) {
-      size_t blen = strlen(b);
-      if (alen != blen) return false;
-      for (size_t i = 0; i < blen; i++) {
-        char ch = a[i];
-        if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
-        if (ch != b[i]) return false;
-      }
-      return true;
-    };
-    const char* tail = buf + start;
-    uint32_t tlen = j - start;
-    if (!eq_ci(tail, tlen, "nan") && !eq_ci(tail, tlen, "inf") && !eq_ci(tail, tlen, "infinity"))
+  auto parse = [&]() -> bool {
+    uint32_t start = (buf[0] == '+' || buf[0] == '-') ? 1u : 0u;
+    if (start >= j) return false;
+    // 拒绝 C99 十六进制浮点（如 0x1p4）
+    if (j - start >= 2 && buf[start] == '0' && (buf[start + 1] == 'x' || buf[start + 1] == 'X'))
       return false;
-  }
-  char* end = nullptr;
-  double d = strtod(buf, &end);
-  if (end == buf || (end && *end != 0)) return false;
-  *out = d;
-  return true;
+    // inf / infinity / nan 仅收精确拼写（拒绝 nan(123)）
+    char c0 = buf[start];
+    if (c0 == 'n' || c0 == 'N' || c0 == 'i' || c0 == 'I') {
+      auto eq_ci = [](const char* a, uint32_t alen, const char* b) {
+        size_t blen = strlen(b);
+        if (alen != blen) return false;
+        for (size_t i = 0; i < blen; i++) {
+          char ch = a[i];
+          if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+          if (ch != b[i]) return false;
+        }
+        return true;
+      };
+      const char* tail = buf + start;
+      uint32_t tlen = j - start;
+      if (!eq_ci(tail, tlen, "nan") && !eq_ci(tail, tlen, "inf") && !eq_ci(tail, tlen, "infinity"))
+        return false;
+    }
+    char* end = nullptr;
+    double d = strtod(buf, &end);
+    if (end == buf || (end && *end != 0)) return false;
+    *out = d;
+    return true;
+  };
+  bool ok = parse();
+  free(heap);
+  heap = nullptr;  // R12：释放后置空
+  return ok;
 }
 
 // ---------------- format 精简规格 ----

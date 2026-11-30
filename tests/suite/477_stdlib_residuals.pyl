@@ -1,0 +1,167 @@
+# 477: 标准库残留/偏差修复（bugfix-02 核验报告"二"）——逐项对拍 CPython 3.15.2：
+#  S-4 islice 的消耗语义 / S-8 ExitStack.__exit__ 返回值 / S-7 无界 lru_cache 的 maxsize=None /
+#  base64：altchars 之外的 +// 照常解码并告警、a85decode(ignorechars=None) 报 TypeError /
+#  float() 拒绝内嵌 NUL。本文件可在 CPython 3.15 下原样运行（期望输出即其输出）。
+import base64
+import contextlib
+import functools
+import itertools
+import warnings
+
+
+def P(*a):
+    print(*a)
+
+
+# ---- S-4 itertools.islice：无条件跳过 start 个，之后才判 stop（islice_next 的 skip 循环不看 stop）
+it = iter(range(10))
+P('is1:', list(itertools.islice(it, 7, 3)), next(it))
+it = iter(range(10))
+P('is2:', list(itertools.islice(it, 4, 4)), next(it))
+it = iter(range(10))
+P('is3:', list(itertools.islice(it, 2, 9, 3)), next(it))
+it = iter(range(3))
+P('is4:', list(itertools.islice(it, 7, 3)), list(it))
+it = iter(range(10))
+P('is5:', list(itertools.islice(it, None, 5)), next(it))
+it = iter(range(10))
+P('is6:', list(itertools.islice(it, None, 5, 2)), next(it))
+it = iter(range(10))
+P('is7:', list(itertools.islice(it, 7, None, 3)), list(it))
+it = iter(range(10))
+P('is8:', list(itertools.islice(it, 3)), next(it))
+
+# ---- S-8 contextlib.ExitStack.__exit__：只有"收到过异常且被抑制"才返回 True（received and suppressed）
+order = []
+
+
+class CM:
+    def __init__(self, name, r=False):
+        self.name = name
+        self.r = r
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, et, ev, tb):
+        order.append((self.name, et.__name__ if et else None))
+        return self.r
+
+
+def boom():
+    raise ValueError('boom')
+
+
+def es_exit(st, *exc):
+    del order[:]
+    try:
+        return st.__exit__(*exc), list(order)
+    except ValueError:
+        return 'raised', list(order)
+
+
+st = contextlib.ExitStack()
+st.enter_context(CM('sup', True))
+st.callback(boom)
+P('es1:', es_exit(st, None, None, None))
+st = contextlib.ExitStack()
+st.enter_context(CM('outer'))
+st.enter_context(CM('sup', True))
+st.enter_context(CM('mid'))
+st.callback(boom)
+P('es2:', es_exit(st, None, None, None))
+st = contextlib.ExitStack()
+st.enter_context(CM('s3', True))
+P('es3:', es_exit(st, ValueError, ValueError('orig'), None))
+st = contextlib.ExitStack()
+st.enter_context(CM('s4', True))
+st.enter_context(CM('s4b', True))
+P('es4:', es_exit(st, None, None, None))
+st = contextlib.ExitStack()
+st.callback(boom)
+P('es5:', es_exit(st, None, None, None))
+st = contextlib.ExitStack()
+st.enter_context(CM('s6', True))
+st.callback(boom)
+st.callback(lambda: order.append(('cb3', None)))
+P('es6:', es_exit(st, RuntimeError, RuntimeError('in'), None))
+st = contextlib.ExitStack()
+st.enter_context(CM('s7', True))
+try:
+    with st:
+        raise KeyError('inside')
+    P('es7: no-raise')
+except KeyError:
+    P('es7: KeyError leaked')
+with contextlib.ExitStack() as st8:
+    st8.enter_context(CM('s8', True))
+    st8.callback(boom)
+P('es8: done')
+
+# ---- S-7 functools.lru_cache：无界缓存的 cache_info().maxsize 为 None（CPython 同）
+
+
+@functools.lru_cache(None)
+def fu(x):
+    return x
+
+
+@functools.lru_cache(128, True)
+def ft(x):
+    return x
+
+
+@functools.lru_cache(maxsize=2)
+def fb(x):
+    return x
+
+
+@functools.lru_cache(None, True)
+def fut(x):
+    return x
+
+
+for i in range(300):
+    fu(i)
+P('lru:', fu.cache_info()[2], ft.cache_info()[2], fb.cache_info()[2], fut.cache_info()[2],
+  fu.cache_info()[3], fu(1), fu(1), fu.cache_info()[0])
+
+# ---- base64：altchars 之外的 '+'/'/' 照常按标准表解码（CPython 3.12/3.15 同），3.15 起对其告警
+P('b64-1:', base64.b64decode(b'aGVsbG8=', b'-_'), base64.urlsafe_b64decode(b'aGVsbG8='))
+P('b64-2:', base64.b64decode(b'ab-_cd==', b'-_'))
+with warnings.catch_warnings(record=True) as w:
+    warnings.simplefilter('always')
+    r3 = base64.b64decode(b'a+//', b'-_')
+    r4 = base64.b64decode(b'a+//', b'+/')
+    try:
+        r5 = base64.b64decode(b'a-_//', b'-_')  # 平移后 5 个数据字符：填充错
+    except ValueError:
+        r5 = 'ValueError'
+    r6 = base64.b64decode(b'a+//', b'-_', validate=True)
+    r7 = base64.b64decode(b'aG Vs', b'-_')  # 垃圾字符 lenient 丢弃；无 +// → 无告警
+P('b64-3:', r3, r4, r5, r6, r7)
+P('b64-w:', [(x.category.__name__, str(x.message)[:60]) for x in w])
+
+# ---- base64.a85decode(ignorechars=None)：CPython 对 None 迭代即 TypeError（不是"沿用默认忽略表"）
+try:
+    base64.a85decode(b'87cURD]i,"Ebo80', ignorechars=None)
+    P('a85-n: decoded')
+except TypeError as e:
+    P('a85-n: TypeError', 'NoneType' in str(e))
+P('a85-d:', base64.a85decode(b' 87cURD]i,"Ebo80\n'),
+  base64.a85decode(b'87cURD]i,"Ebo80', ignorechars=b''))
+
+# ---- float()：内嵌 NUL 一律 ValueError（旧实现 strtod 在 NUL 处截断，'1.5\x00x' 被接受）
+
+
+def ff(s):
+    try:
+        return repr(float(s))
+    except ValueError:
+        return 'ValueError'
+
+
+P('fnul:', ff('1.5\x00x'), ff('1.5\x00'), ff('\x001.5'), ff('1\x005'), ff(' 1.5\x00 '),
+  ff('nan\x00'), ff('\x00'))
+P('fok:', ff(' 1.5 '), ff('1e400'), ff('nan'), ff('nan(123)'), ff('0x1p4'), ff('1_000.5'),
+  ff('0.' + '0' * 300 + '1'), ff('1' * 300 + '.' + '9' * 300))

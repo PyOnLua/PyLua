@@ -107,6 +107,7 @@ class ExitStack:
         suppressed = False
         pending = ev
         err = None
+        received = ev is not None  # CPython 同型：只有"收到过异常且被抑制"才返回 True
         while len(self._cbs):
             x = self._cbs.pop()
             arg = self._args.pop()
@@ -130,6 +131,6 @@ class ExitStack:
         self._args = []
         if err is not None:
             raise err
-        return suppressed
+        return received and suppressed
     def close(self):
         self.__exit__(None, None, None)

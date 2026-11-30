@@ -3224,6 +3224,32 @@ static void test_main_file() {
   mark("[mfile] done\n");
 }
 
+// ---- str_to_double 边界（bugfix-02 核验报告"二"⑦）：内嵌 NUL 一律拒绝（旧实现 strtod 在 NUL 处
+// 截断，'1.5\x00x' 得 1.5；CPython ValueError）；≥ 256 字符的长输入走 malloc 缓冲
+static void test_str_to_double_nul() {
+  mark("[sdnul] enter\n");
+  double d = 0;
+  CHECK(!str_to_double("1.5\x00x", 6, &d));
+  CHECK(!str_to_double("1.5\x00", 5, &d));
+  CHECK(!str_to_double("\x00" "1.5", 5, &d));
+  CHECK(!str_to_double("1\x00" "5", 3, &d));
+  CHECK(!str_to_double("\x00", 1, &d));
+  CHECK(str_to_double(" 1.5 ", 5, &d) && d == 1.5);
+  CHECK(!str_to_double("0x1p4", 5, &d));
+  std::string s = "0." + std::string(300, '0') + "1";  // n ≥ 256：malloc 缓冲路径
+  CHECK(str_to_double(s.c_str(), (uint32_t)s.size(), &d) && d > 0 && d < 1e-300);
+  s.clear();
+  s.reserve(402);
+  for (int i = 0; i < 200; i++) s += "0_";  // "0_0_…0_"：数字间夹下划线，长输入走 malloc 路径
+  s += '0';
+  CHECK(str_to_double(s.c_str(), (uint32_t)s.size(), &d) && d == 0.0);
+  s = std::string(300, ' ') + std::string("nan\x00", 4);  // 显式带 NUL（+ const char* 会在 NUL 处截断）
+  CHECK(!str_to_double(s.c_str(), (uint32_t)s.size(), &d));
+  s = "1" + std::string(300, '_') + "5";  // 连续下划线：CPython 同样拒绝（float('1__5') → ValueError）
+  CHECK(!str_to_double(s.c_str(), (uint32_t)s.size(), &d));
+  mark("[sdnul] done\n");
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
@@ -3290,6 +3316,7 @@ int main(int argc, char** argv) {
     {"float_repr", test_float_repr},
     {"bytecode_audit_bounds", test_bytecode_audit_bounds},
     {"main_file", test_main_file},
+    {"str_to_double_nul", test_str_to_double_nul},
   };
   for (const Entry& e : T) {
     bool run = argc <= 1;

@@ -31,16 +31,19 @@ def islice(it, *args):
             raise ValueError('Indices for islice() must be None or an integer: 0 <= x <= sys.maxsize.')
     it = iter(it)
     start_n = 0 if start is None else start
-    skip = start_n if (stop is None or start_n < stop) else stop
     skipped = 0
-    while skipped < skip:
+    # CPython 同型（islice_next 的 skip 循环不看 stop）：无条件跳过 start 个——start > stop 时也
+    # 消费 start 个元素后才判界，底层迭代器的消耗量必须与 CPython 一致
+    while skipped < start_n:
         try:
             next(it)
         except StopIteration:
             return
         skipped = skipped + 1
+    if stop is not None and start_n >= stop:
+        return
     i = 0
-    limit = None if stop is None else (stop - start_n if stop > start_n else 0)  # 游标从 start_n 起算：上界须扣掉已跳过的 start_n
+    limit = None if stop is None else stop - start_n  # 游标从 start_n 起算：剩余可消费数（此处恒 > 0）
     while limit is None or i < limit:  # 先判界再拉取：达 stop 即停，不预取下一个
         try:
             x = next(it)
