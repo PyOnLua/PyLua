@@ -314,7 +314,10 @@ bool Lexer::lex_number(Token& t) {
   s.erase(std::remove(s.begin(), s.end(), '_'), s.end());
   if (is_float) {
     t.kind = TK_FLOAT;
-    t.dval = strtod(s.c_str(), nullptr);
+    // strtod 受 LC_NUMERIC 影响（宿主 setlocale 后 "1.5" 会被截断成 1）——走 locale 无关解析
+    double dv = 0.0;
+    str_to_double_l10n(s.c_str(), &dv);  // 文法已确保可解析，失败不可达
+    t.dval = dv;
     return true;
   }
   int64_t v = 0;

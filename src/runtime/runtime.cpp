@@ -839,7 +839,9 @@ static double round_float(double x, int nd) {
     if (nd > 1074) return x;  // double 的精确十进制展开至多 1074 位小数
     char buf[1408];           // 309 整数位 + 小数点 + 1074 + 余量
     snprintf(buf, sizeof buf, "%.*f", nd, a);
-    return copysign(strtod(buf, nullptr), x);
+    double dv = 0.0;
+    str_to_double_l10n(buf, &dv);  // locale 无关（宿主 setlocale 后 %f 与 strtod 的小数点同 locale）
+    return copysign(dv, x);
   }
   int m = -nd;
   if (m > 308) return copysign(0.0, x);
@@ -873,7 +875,9 @@ static double round_float(double x, int nd) {
   snprintf(buf, sizeof buf, "%.0f", a);
   std::string digits(buf);
   round_dec_intstr(digits, m);
-  return copysign(strtod(digits.c_str(), nullptr), x);
+  double dv = 0.0;
+  str_to_double_l10n(digits.c_str(), &dv);  // 纯整数串，locale 无关替换后同样正确
+  return copysign(dv, x);
 }
 
 static Value n_round(VM& vm, uint32_t args_base, int nargs, Dict* kw) {

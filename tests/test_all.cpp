@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <clocale>
+#include <string>
 #ifdef _WIN32
 #include <io.h>              // _write（崩溃安全标记直写 fd）
 #else
@@ -3225,6 +3227,77 @@ static void test_plc_tailcall_last() {
   mark("[plctl] done\n");
 }
 
+// 宿主 setlocale 到小数点非 '.' 的 locale 后：浮点字面量 / float() / 格式化 / .plc 往返
+// 都必须按 '.' 口径工作（CPython 与 locale 无关）。环境无逗号小数点 locale 时跳过。
+static void test_locale_float() {
+  mark("[locflt] enter\n");
+  const char* prev = setlocale(LC_NUMERIC, nullptr);
+  std::string prevc = prev ? prev : "C";
+  const char* names[] = {"de-DE", "German", "German_Germany.1252", "de_DE.UTF-8", "de_DE",
+                         "fr-FR", "French_France.1252"};
+  bool comma = false;
+  for (const char* nm : names) {
+    if (setlocale(LC_NUMERIC, nm) && localeconv()->decimal_point[0] == ',') {
+      comma = true;
+      break;
+    }
+  }
+  if (!comma) {
+    printf("[locflt] skip: 环境无小数点=',' 的 locale\n");
+    setlocale(LC_NUMERIC, prevc.c_str());
+    mark("[locflt] done\n");
+    return;
+  }
+  VM* vm = vm_create();
+  Dict* env = pyl_new_dict(*vm);
+  {
+    PinGuard pe(*vm, v_ptrv(env));
+    const char* src =
+        "a = 1.5\n"
+        "b = float('2.25')\n"
+        "c = '%.2f' % 1.5\n"
+        "d = f'{2.5:.1f}'\n"
+        "e = 0.1 + 0.2 == 0.30000000000000004\n"
+        "r = [a, b, c, d, e]\n";
+    CHECK(pyl_run_source_env(*vm, src, (uint32_t)strlen(src), "<locflt>", env) == 0);
+    Value r;
+    CHECK(dict_get_str(*vm, env, pyl_str_c(*vm, "r"), &r));
+    bool ok = v_is_ptr(r) && v_ptr(r)->tt == T_LIST && ((List*)v_ptr(r))->size == 5;
+    if (ok) {
+      List* l = (List*)v_ptr(r);
+      ok = v_is_double(l->items[0]) && v_dbl(l->items[0]) == 1.5;
+      ok = ok && v_is_double(l->items[1]) && v_dbl(l->items[1]) == 2.25;
+      ok = ok && v_is_ptr(l->items[2]) && v_ptr(l->items[2])->tt == T_STR &&
+           strcmp(((Str*)v_ptr(l->items[2]))->data, "1.50") == 0;
+      ok = ok && v_is_ptr(l->items[3]) && v_ptr(l->items[3])->tt == T_STR &&
+           strcmp(((Str*)v_ptr(l->items[3]))->data, "2.5") == 0;
+      ok = ok && l->items[4] == VAL_TRUE;
+    }
+    CHECK(ok);
+    // .plc 往返：浮点常量读出同一值
+    Proto* p = pyl_compile(*vm, "x = 1.5\n", 8, "<locplc>", "m");
+    CHECK(p != nullptr);
+    if (p) {
+      const char* path = "build/tmp/_locflt.plc";
+      CHECK(pyl_serialize(*vm, p, path, true, false));
+      Proto* q = pyl_deserialize(*vm, path);
+      CHECK(q != nullptr);
+      if (q) {
+        Dict* env2 = pyl_new_dict(*vm);
+        PinGuard pe2(*vm, v_ptrv(env2));
+        pyl_call(*vm, pyl_make_module_fn(*vm, q, env2), nullptr, 0);
+        Value xv;
+        CHECK(dict_get_str(*vm, env2, pyl_str_c(*vm, "x"), &xv));
+        CHECK(v_is_double(xv) && v_dbl(xv) == 1.5);
+      }
+      remove(path);
+    }
+  }
+  vm_destroy(vm);
+  setlocale(LC_NUMERIC, prevc.c_str());
+  mark("[locflt] done\n");
+}
+
 // __main__ 模块全局（缺名返回 VAL_UNDEF；vm 无 __main__ 模块同）
 static Value main_global(VM& vm, const char* name) {
   Value mv, out = VAL_UNDEF;
@@ -3644,6 +3717,7 @@ int main(int argc, char** argv) {
     {"str_to_double_nul", test_str_to_double_nul},
     {"plc_call_bzero", test_plc_call_bzero},
     {"plc_tailcall_last", test_plc_tailcall_last},
+    {"locale_float", test_locale_float},
   };
   for (const Entry& e : T) {
     bool run = argc <= 1;
