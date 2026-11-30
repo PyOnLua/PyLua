@@ -1,0 +1,19 @@
+main: str True True True
+sibling: data-476-ok
+pathlib: 476_main_file.pyl True
+after-chdir: True True
+in-fn: True True True
+exec-globals: True
+exec-fresh: NameError
+mod: True True True
+pkg: True True True True True
+stdlib: True
+native: True True
+child-rel: 0 child: True helper_476_child.pyl True True
+child-abs: 0 child: True helper_476_child.pyl True True
+cwd-root: 0 True
+inline: 0 False
+plc-compile: 0
+plc-main: 0 child: True _476_child.plc True True
+cn-rel: 0 cn: True True True True True True
+cn-abs: 0 cn: True True True True True True

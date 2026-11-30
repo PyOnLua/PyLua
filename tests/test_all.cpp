@@ -3088,6 +3088,142 @@ static void test_bytecode_audit_bounds() {
   vm_destroy(vm);
 }
 
+// __main__ 模块全局（缺名返回 VAL_UNDEF；vm 无 __main__ 模块同）
+static Value main_global(VM& vm, const char* name) {
+  Value mv, out = VAL_UNDEF;
+  if (dict_get_str(vm, vm.modules, pyl_str_c(vm, "__main__"), &mv) &&
+      v_is_ptr(mv) && v_ptr(mv)->tt == T_MODULE)
+    dict_get_str(vm, ((Module*)v_ptr(mv))->globals, pyl_str_c(vm, name), &out);
+  return out;
+}
+static bool val_str_is(Value v, const char* want) {
+  return v_is_ptr(v) && v_ptr(v)->tt == T_STR && strcmp(((Str*)v_ptr(v))->data, want) == 0;
+}
+
+// __file__（CPython 3.9+ 同语义）：脚本文件入口设绝对路径；-c/REPL/宿主 run_source 语义不设；
+// 持久 env 按 file 覆写；.plc 入口与宿主 run_file 同口径
+static void test_main_file() {
+  mark("[mfile] enter\n");
+  const char* body = "pass\n";
+  const uint32_t blen = (uint32_t)strlen(body);
+  {  // 无 file 重载（-c / REPL / 宿主 run_source）：不定义 __file__
+    VM* vm = vm_create();
+    CHECK(pyl_run_source(*vm, body, blen, "<t>") == 0);
+    CHECK(!v_is_ptr(main_global(*vm, "__file__")));
+    vm_destroy(vm);
+  }
+  {  // 相对 file：按当前目录展开；已是绝对路径：仅做词法规范化
+    VM* vm = vm_create();
+    CHECK(pyl_run_source(*vm, body, blen, "<t>", "sub/x.pyl") == 0);
+    char* want = pyl_abs_path("sub/x.pyl");
+    CHECK(want && val_str_is(main_global(*vm, "__file__"), want));
+    free(want);
+    want = nullptr;
+#ifdef _WIN32
+    const char* absf = "\\abs\\x.pyl";  // 根相对路径（无盘符）：已是绝对形态
+#else
+    const char* absf = "/abs/x.pyl";
+#endif
+    CHECK(pyl_run_source(*vm, body, blen, "<t>", absf) == 0);
+    CHECK(val_str_is(main_global(*vm, "__file__"), absf));
+    vm_destroy(vm);
+  }
+  {  // 持久 env：无 file 不动；有 file 每次覆写
+    VM* vm = vm_create();
+    {
+      Dict* env = pyl_new_dict(*vm);
+      PinGuard pe(*vm, v_ptrv(env));
+      CHECK(pyl_run_source_env(*vm, body, blen, "<t>", env) == 0);
+      CHECK(!v_is_ptr(main_global(*vm, "__file__")));
+      const char* files[2] = {"a.pyl", "b.pyl"};
+      for (int i = 0; i < 2; i++) {
+        CHECK(pyl_run_source_env(*vm, body, blen, "<t>", env, files[i]) == 0);
+        char* w = pyl_abs_path(files[i]);
+        CHECK(w && val_str_is(main_global(*vm, "__file__"), w));
+        free(w);
+        w = nullptr;
+      }
+    }
+    vm_destroy(vm);
+  }
+  {  // .plc 入口（env 新建）：__file__ = .plc 绝对路径，模块名仍为 __main__
+    VM* vm = vm_create();
+    Proto* p = pyl_compile(*vm, body, blen, "<t>", "__main__");
+    CHECK(p != nullptr);
+    if (p) {
+      PinGuard pp(*vm, v_ptrv(p));
+      CHECK(pyl_run_proto(*vm, p, nullptr, "dir/a.plc") == 0);
+      char* w = pyl_abs_path("dir/a.plc");
+      CHECK(w && val_str_is(main_global(*vm, "__file__"), w));
+      free(w);
+      w = nullptr;
+      CHECK(val_str_is(main_global(*vm, "__name__"), "__main__"));
+    }
+    vm_destroy(vm);
+  }
+  {  // pyl_str_abs_path 边界：空指针 / 空串 → nullptr；词法规范化（normpath 同型）
+    VM* vm = vm_create();
+    CHECK(pyl_str_abs_path(*vm, nullptr) == nullptr);
+    CHECK(pyl_str_abs_path(*vm, "") == nullptr);
+    CHECK(pyl_abs_path(nullptr) == nullptr && pyl_abs_path("") == nullptr);
+    char* a1 = pyl_abs_path("sub/./x/../y.pyl");
+    char* a2 = pyl_abs_path("sub/y.pyl");
+    CHECK(a1 && a2 && strcmp(a1, a2) == 0);
+    free(a1);
+    a1 = nullptr;
+    free(a2);
+    a2 = nullptr;
+#ifdef _WIN32
+    char* a3 = pyl_abs_path("\\\\.\\x//y/../z.pyl");  // UNC 前导保留、"." 丢弃、"//" 合一、".." 抵消
+    CHECK(a3 && strcmp(a3, "\\\\x/z.pyl") == 0);
+#else
+    char* a3 = pyl_abs_path("/./x/../y//z.pyl");
+    CHECK(a3 && strcmp(a3, "/y/z.pyl") == 0);
+#endif
+    free(a3);
+    a3 = nullptr;
+#ifdef _WIN32
+    {  // 窄路径转码通道（fs_path_of 的底座）：ACP ↔ 宽 ↔ UTF-8 往返；测试字节按当前 ACP 现生成，与代码页无关
+      const wchar_t src[] = {0x4E2D, 0x6587, 0};  // "中文"
+      char acp[16] = {0};
+      BOOL lossy = FALSE;
+      int n = WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS, src, -1, acp, (int)sizeof acp, nullptr,
+                                  &lossy);
+      if (n > 1 && !lossy) {  // 当前 ACP 能表示这两个字（cp936 等）才有断言意义
+        wchar_t* w = pyl_acp_to_wide(acp);
+        CHECK(w && wcscmp(w, src) == 0);
+        free(w);
+        w = nullptr;
+        char* u = pyl_acp_to_u8(acp);
+        CHECK(u && strcmp(u, "\xe4\xb8\xad\xe6\x96\x87") == 0);
+        free(u);
+        u = nullptr;
+      }
+    }
+#endif
+    vm_destroy(vm);
+  }
+  {  // 宿主：run_source 不设 __file__；run_file 设为文件绝对路径
+    const char* path = "_mf_test.pyl";
+    FILE* fp = fopen(path, "wb");
+    CHECK(fp != nullptr);
+    if (fp) {
+      fputs("import os\n"
+            "if not os.path.isabs(__file__) or not os.path.isfile(__file__) or "
+            "os.path.basename(__file__) != '_mf_test.pyl':\n"
+            "    raise ValueError('bad __file__: ' + __file__)\n",
+            fp);
+      fclose(fp);
+      fp = nullptr;  // R12：释放后置空
+    }
+    pylua::Engine eng;
+    CHECK(eng.run_source("if '__file__' in globals():\n    raise ValueError('__file__ leaked')") == 0);
+    CHECK(eng.run_file(path) == 0);
+    remove(path);
+  }
+  mark("[mfile] done\n");
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
@@ -3153,6 +3289,7 @@ int main(int argc, char** argv) {
     {"dict_del_cursor", test_dict_del_cursor},
     {"float_repr", test_float_repr},
     {"bytecode_audit_bounds", test_bytecode_audit_bounds},
+    {"main_file", test_main_file},
   };
   for (const Entry& e : T) {
     bool run = argc <= 1;

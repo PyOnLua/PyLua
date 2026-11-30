@@ -1,11 +1,20 @@
 // import.cpp — 模块加载：sys.path 查找（目录与 .plz zip 归档对称）、.pyl/.plc/.pil三轮探测、模块缓存、循环导入（部分初始化模块）。
 
 #include "../pyl.h"
+#include "../core/fs_path.h"
 #include <string>
 #include <vector>
 #include <filesystem>
 #include <mutex>
 #include <unordered_map>
+#include <errno.h>
+#ifdef _WIN32
+#include <direct.h>  // _getcwd（模块 __file__ 绝对化）
+#define PYL_PATH_SEP '\\'
+#else
+#include <unistd.h>
+#define PYL_PATH_SEP '/'
+#endif
 
 namespace fs = std::filesystem;
 
@@ -83,6 +92,126 @@ static char* read_file(const char* path, uint32_t* out_len) {
   return pyl_read_file(path, out_len);
 }
 
+// 已是绝对路径：POSIX 根 '/'；Windows 另收根相对（'\' 开头）与盘符（"X:"）
+static bool path_is_absolute(const char* p) {
+  if (p[0] == '/' || p[0] == '\\') return true;
+#ifdef _WIN32
+  if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':') return true;
+#endif
+  return false;
+}
+
+static bool path_is_sep(char c) {
+#ifdef _WIN32
+  return c == '/' || c == '\\';
+#else
+  return c == '/';
+#endif
+}
+
+// 路径词法规范化（os.path.normpath 同型：不触盘）：丢弃 "." 段与空段，".." 抵消前一个普通段（已在根上
+// 则丢弃），连续分隔符合一；分隔符种类不互换。原地进行、长度不减，返回新长度
+static size_t path_norm(char* s, size_t n) {
+  size_t i = 0;
+#ifdef _WIN32
+  if (n >= 2 && ((s[0] | 32) >= 'a' && (s[0] | 32) <= 'z') && s[1] == ':') i = 2;  // 盘符
+#endif
+  size_t seps = 0;
+  while (i + seps < n && path_is_sep(s[i + seps])) seps++;
+  size_t keep = seps < 2 ? seps : 2;       // 前导分隔符：至多 2 个（UNC）
+  if (i > 0 && keep > 1) keep = 1;         // 已有盘符则只留 1 个
+  if (keep < seps) {                       // 多余的删去（后续各段整体前移）
+    memmove(s + i + keep, s + i + seps, n - i - seps);
+    n -= seps - keep;
+  }
+  i += keep;
+  const size_t root = i;                   // 根之后为各段
+  size_t w = root;                         // 写指针：每段连同其后的一个分隔符写入
+  while (i < n) {
+    size_t j = i;
+    while (j < n && !path_is_sep(s[j])) j++;
+    const size_t len = j - i;
+    size_t k = j;
+    while (k < n && path_is_sep(s[k])) k++;
+    const char sep = j < n ? s[j] : PYL_PATH_SEP;
+    i = k;
+    if (len == 1 && s[j - 1] == '.') continue;
+    if (len == 2 && s[j - 2] == '.' && s[j - 1] == '.') {
+      if (w == root) continue;  // 根上的 ".."：丢弃
+      size_t st = w - 1;        // 末段起点（s[w-1] 是它后面的分隔符）
+      while (st > root && !path_is_sep(s[st - 1])) st--;
+      if (!(w - 1 - st == 2 && s[st] == '.' && s[st + 1] == '.')) {  // 前一段不是 ".." → 抵消
+        w = st;
+        continue;
+      }
+    }
+    memcpy(s + w, s + j - len, len);
+    w += len;
+    s[w++] = sep;
+  }
+  if (w > root) w--;  // 末段后的分隔符去掉
+  return w;
+}
+
+char* pyl_abs_path(const char* path) {
+  if (!path || !*path) return nullptr;
+  size_t n = strlen(path);
+  if (!path_is_absolute(path)) {
+    size_t cap = 512;
+    for (;;) {  // 相对路径：当前目录 + 平台分隔符 + path，再做词法规范化
+      char* cwd = (char*)malloc(cap);
+      if (!cwd) break;
+#ifdef _WIN32
+      char* got = _getcwd(cwd, (int)cap);
+#else
+      char* got = getcwd(cwd, cap);
+#endif
+      if (got) {
+        size_t cn = strlen(cwd);
+        size_t need = cn + 1 + n + 1;
+        if (need > cap) {
+          char* big = (char*)realloc(cwd, need);
+          if (!big) {
+            free(cwd);
+            cwd = nullptr;
+            break;
+          }
+          cwd = big;
+        }
+        cwd[cn++] = PYL_PATH_SEP;
+        memcpy(cwd + cn, path, n + 1);
+        cwd[path_norm(cwd, cn + n)] = 0;
+        return cwd;
+      }
+      int e = errno;  // ERANGE = 缓冲不足：加倍重试（上限 1 MiB）
+      free(cwd);
+      cwd = nullptr;
+      if (e != ERANGE || cap > (1u << 20)) break;
+      cap *= 2;
+    }
+  }
+  // 已是绝对路径，或取不到当前目录 / OOM：原样副本（仍做词法规范化；__file__ 非关键路径——不抛）
+  char* d = (char*)malloc(n + 1);
+  if (d) {
+    memcpy(d, path, n + 1);
+    d[path_norm(d, n)] = 0;
+  }
+  return d;
+}
+
+Str* pyl_str_abs_path(VM& vm, const char* path) {
+  char* a = pyl_abs_path(path);
+  if (!a) return nullptr;
+  RawBufOwner bo;  // pyl_str_new 可 OOM longjmp：缓冲经清理链释放
+  CxxGuard<RawBufOwner> gbo(vm, &bo);
+  bo.p = a;
+  Str* s = pyl_str_new(vm, a, (uint32_t)strlen(a), false);
+  free(a);
+  a = nullptr;      // R12：释放后置空
+  bo.p = nullptr;   // 正常出口先释放再置空（否则清理链二次释放）
+  return s;
+}
+
 // 取或建空包 Module（点分父段："a"、"a.b"）
 static Module* ensure_package(VM& vm, const char* pkgname) {
   Str* key = pyl_str_c(vm, pkgname);
@@ -132,6 +261,14 @@ static Module* import_pil_module(VM& vm, Str* name, const std::string& path) {
   Module* m = (Module*)v_ptr(out);
   dict_set_str(vm, vm.modules, name, out);  // 先挂根（后续 ensure_package 分配的安全点）
   {
+    // __file__ = 插件库路径（CPython 扩展模块同型；.plz 内条目为解包缓存的真实路径）；入口自设的不覆盖
+    Value have;
+    if (!dict_get_str(vm, m->globals, pyl_str_c(vm, "__file__"), &have)) {
+      Str* pf = pyl_str_abs_path(vm, path.c_str());  // nopin: 在保活表，且到写入之间无 GC 点（dict_set_str 不重入）
+      dict_set_str(vm, m->globals, pyl_str_c(vm, "__file__"), v_ptrv(pf));
+    }
+  }
+  {
     // 父包挂接：与 .pyl 路径同待遇（import a.b 绑定 a 的语义基础）
     std::string full(name->data, name->len);
     CxxGuard<std::string> gfull(vm, &full);  // ensure_package 递归导入可 longjmp
@@ -153,7 +290,7 @@ static bool is_plz_root(const std::string& r) {
   if (e[0] != '.' || (e[1] | 32) != 'p' || (e[2] | 32) != 'l' || (e[3] | 32) != 'z')
     return false;
   std::error_code ec;
-  return fs::is_regular_file(r, ec);
+  return fs::is_regular_file(fs_path_of(r), ec);
 }
 
 // 点分模块名 → 相对路径段（"a.b.c" → "a/b/c"；无点原样）
@@ -179,7 +316,7 @@ static bool module_locatable(VM& vm, const std::vector<std::string>& roots, cons
         continue;
       }
       std::error_code ec;
-      if (fs::is_regular_file(r + "/" + c, ec)) return true;
+      if (fs::is_regular_file(fs_path_of(r + "/" + c), ec)) return true;
     }
   }
   return false;
@@ -256,14 +393,18 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
   setg("__name__", v_ptrv(name));
   dict_set_str(vm, vm.modules, name, v_ptrv(m));  // 注册先于执行（循环导入）
   if (file) {
-    Str* f = pyl_str_new(vm, file, (uint32_t)strlen(file), false);
-    scope.keep(v_ptrv(f));
-    setg("__file__", v_ptrv(f));
+    Str* f = pyl_str_abs_path(vm, file);  // __file__：绝对路径（CPython 3.9+ 同语义）
+    if (f) {
+      scope.keep(v_ptrv(f));
+      setg("__file__", v_ptrv(f));
+    }
   }
   if (pkgdir) {
-    Str* pd = pyl_str_new(vm, pkgdir, (uint32_t)strlen(pkgdir), false);
-    scope.keep(v_ptrv(pd));
-    setg("__path__", v_ptrv(pd));
+    Str* pd = pyl_str_abs_path(vm, pkgdir);  // __path__：与 __file__ 同为绝对路径（恒有 dirname(__file__) == __path__）
+    if (pd) {
+      scope.keep(v_ptrv(pd));
+      setg("__path__", v_ptrv(pd));
+    }
   }
   Module* pm = nullptr;  // R12：规范 §8 创建即 nullptr（落点里要摘父包属性）
   Str* pseg = nullptr;
@@ -443,9 +584,9 @@ Module* pyl_import_module(VM& vm, Str* name) {
     std::string plc_path = from_archive ? std::string() : plc_neighbor_of(found);
     CxxGuard<std::string> gplc(vm, &plc_path);
     std::error_code e1, e2;
-    if (!from_archive && !plc_path.empty() && fs::is_regular_file(plc_path, e1)) {
-      auto tp = fs::last_write_time(plc_path, e1);   // .plc mtime
-      auto ty = fs::last_write_time(found, e2);      // 源码 mtime
+    if (!from_archive && !plc_path.empty() && fs::is_regular_file(fs_path_of(plc_path), e1)) {
+      auto tp = fs::last_write_time(fs_path_of(plc_path), e1);   // .plc mtime
+      auto ty = fs::last_write_time(fs_path_of(found), e2);      // 源码 mtime
       if (!e1 && !e2 && tp >= ty) {                  // 陈旧判据：plc < 源码（用户口径）
         uint32_t blen = 0;
         char* bc = read_file(plc_path.c_str(), &blen);
@@ -556,7 +697,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
       return import_pil_module(vm, name, keep);
     }
     std::error_code ec;
-    if (fs::is_regular_file(cand, ec))
+    if (fs::is_regular_file(fs_path_of(cand), ec))
       return import_pil_module(vm, name, cand);
   }
   // 内嵌懒载回退：embed 构建下 LAZY 名单模块（threads/ ctypes…）无磁盘文件也可 import——七步探测全落空才到此（文件形态恒优先）。

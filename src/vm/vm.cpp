@@ -4188,8 +4188,15 @@ Value pyl_call_string(VM& vm, const char* src, uint32_t len, const char* chunkna
   return pyl_call(vm, pyl_make_module_fn(vm, p, env), nullptr, 0);
 }
 
+// 脚本文件入口的 __file__ 注入：file 非空 → 绝对路径写入 env（每次调用按 file 覆写；file 为空不设）
+static void set_main_file(VM& vm, Dict* env, const char* file) {
+  if (!file || !*file) return;
+  Str* f = pyl_str_abs_path(vm, file);  // nopin: 在保活表，且到写入之间无 GC 点（dict_set_str 不重入）
+  dict_set_str(vm, env, pyl_str_c(vm, "__file__"), v_ptrv(f));
+}
+
 // 执行已编译 Proto（.plc 加载路径；env 为 NULL 时新建模块环境）
-int pyl_run_proto(VM& vm, Proto* p, Dict* env) {
+int pyl_run_proto(VM& vm, Proto* p, Dict* env, const char* file) {
   RootScope scope(vm);  // 同 pyl_call_string；env 由调用方持有时只钉本函数新建的那份
   scope.keep(v_ptrv(p));
   if (!env) {
@@ -4197,12 +4204,15 @@ int pyl_run_proto(VM& vm, Proto* p, Dict* env) {
     scope.keep(v_ptrv(env));
     dict_set_str(vm, env, pyl_str_c(vm, "__name__"), v_ptrv(pyl_str_c(vm, "__main__")));
   }
+  set_main_file(vm, env, file);
   register_main_module(vm, env);
   return pyl_run_function(vm, pyl_make_module_fn(vm, p, env));
 }
+int pyl_run_proto(VM& vm, Proto* p, Dict* env) { return pyl_run_proto(vm, p, env, nullptr); }
 
 // 受保护的顶层运行（traceback + 退出码）；env 版供 REPL 持久化全局
-int pyl_run_source_env(VM& vm, const char* src, uint32_t len, const char* chunkname, Dict* env) {
+int pyl_run_source_env(VM& vm, const char* src, uint32_t len, const char* chunkname, Dict* env,
+                       const char* file) {
   Proto* p = pyl_compile(vm, src, len, chunkname, "__main__");
   if (!p) return 2;
   RootScope scope(vm);
@@ -4211,12 +4221,16 @@ int pyl_run_source_env(VM& vm, const char* src, uint32_t len, const char* chunkn
   Value have;
   if (!dict_get_str(vm, env, pyl_str_c(vm, "__name__"), &have))
     dict_set_str(vm, env, pyl_str_c(vm, "__name__"), v_ptrv(pyl_str_c(vm, "__main__")));
+  set_main_file(vm, env, file);
   register_main_module(vm, env);
   return pyl_run_function(vm, pyl_make_module_fn(vm, p, env));
 }
+int pyl_run_source_env(VM& vm, const char* src, uint32_t len, const char* chunkname, Dict* env) {
+  return pyl_run_source_env(vm, src, len, chunkname, env, nullptr);
+}
 
 // 受保护的顶层运行（traceback + 退出码）；返回 0 成功
-int pyl_run_source(VM& vm, const char* src, uint32_t len, const char* chunkname) {
+int pyl_run_source(VM& vm, const char* src, uint32_t len, const char* chunkname, const char* file) {
   Proto* p = pyl_compile(vm, src, len, chunkname, "__main__");
   if (!p) return 2;
   RootScope scope(vm);
@@ -4224,8 +4238,12 @@ int pyl_run_source(VM& vm, const char* src, uint32_t len, const char* chunkname)
   Dict* env = pyl_new_dict(vm);
   scope.keep(v_ptrv(env));
   dict_set_str(vm, env, pyl_str_c(vm, "__name__"), v_ptrv(pyl_str_c(vm, "__main__")));
+  set_main_file(vm, env, file);
   register_main_module(vm, env);
   return pyl_run_function(vm, pyl_make_module_fn(vm, p, env));
+}
+int pyl_run_source(VM& vm, const char* src, uint32_t len, const char* chunkname) {
+  return pyl_run_source(vm, src, len, chunkname, nullptr);
 }
 
 }  // namespace pyl

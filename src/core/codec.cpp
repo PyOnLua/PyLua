@@ -1304,14 +1304,21 @@ char* pyl_wide_to_u8(const wchar_t* w, uint32_t wn) {
   u[un] = 0;
   return u;
 }
-char* pyl_acp_to_u8(const char* s) {
-  // ACP（如 cp936）→ UTF-8（NUL 结尾）：CLI -c 实参转换同型收编；失败 nullptr 调用方回退原文
+wchar_t* pyl_acp_to_wide(const char* s) {
+  // ACP（如 cp936）→ UTF-16（NUL 结尾）：argv / fopen 直通层的窄路径转 std::filesystem::path 用（见
+  // core/fs_path.h）；失败 nullptr 由调用方回退
   int wn = MultiByteToWideChar(CP_ACP, 0, s, -1, nullptr, 0);
   if (wn <= 0) return nullptr;
   wchar_t* w = (wchar_t*)malloc(sizeof(wchar_t) * (size_t)wn);
   if (!w) return nullptr;
   MultiByteToWideChar(CP_ACP, 0, s, -1, w, wn);
-  char* u = pyl_wide_to_u8(w, (uint32_t)(wn - 1));
+  return w;
+}
+char* pyl_acp_to_u8(const char* s) {
+  // ACP → UTF-8（NUL 结尾）：CLI -c 实参与 __file__ 转换同型收编；失败 nullptr 调用方回退原文
+  wchar_t* w = pyl_acp_to_wide(s);
+  if (!w) return nullptr;
+  char* u = pyl_wide_to_u8(w, (uint32_t)wcslen(w));
   free(w);
   return u;
 }

@@ -825,6 +825,7 @@ const char* pyl_preferred_encoding();  // 进程级缓存（Win=GetACP"cp%d" / P
 wchar_t* pyl_u8_to_wide(const char* s, uint32_t n);   // UTF-8 → NUL 结尾宽串（尽力 U+FFFD）
 char*    pyl_wide_to_u8(const wchar_t* w, uint32_t wn); // 宽串 → NUL 结尾 UTF-8
 char*    pyl_acp_to_u8(const char* s);                // ACP 字节 → NUL 结尾 UTF-8（CLI -c 同型）
+wchar_t* pyl_acp_to_wide(const char* s);              // ACP 字节 → NUL 结尾宽串（窄路径转 fs::path 用）；失败 nullptr
 #else
 bool  pyl_boundary_is_utf8();  // preferred 为 UTF-8/ascii 族 → 边界字节直通零拷贝
 char* pyl_boundary_to_u8(const char* s, size_t n);    // preferred → UTF-8（EILSEQ→U+FFFD 尽力）
@@ -1032,6 +1033,12 @@ Str*   pyl_resolve_import(VM& vm, Str* name);
 void   pyl_set_script_dir(VM& vm, const char* dir);  // import 查找序中的脚本目录（sys.path[0]；per-VM）
 void   pyl_add_path(VM& vm, const char* dir);
 char*  pyl_read_file(const char* path, uint32_t* out_len);  // 整文件读入（malloc；诊断回显共用）
+// 路径绝对化（模块 __file__ 用；CPython 3.9+ 同语义）：相对路径按当前目录展开，再做词法规范化
+// （os.path.normpath 同型：丢弃 "." 段、".." 抵消、连续分隔符合一；分隔符种类不互换）。
+// 已是绝对路径同样规范化；字节直通（不经编码转换）。返回 malloc 缓冲（调用方 free）；path 为空返回 nullptr
+char*  pyl_abs_path(const char* path);
+// pyl_abs_path 的 Str 形态（__file__ 注入用）；path 为空返回 nullptr
+Str*   pyl_str_abs_path(VM& vm, const char* path);
 // 诊断：从文件缓冲提取 1 基第 line 行（去 \r\n，截断至 outcap-1）；成功返回 true
 bool   pyl_diag_extract_line(const char* buf, uint32_t len, uint32_t line,
                              char* out, uint32_t outcap);
@@ -1039,6 +1046,12 @@ Value   pyl_call_string(VM& vm, const char* src, uint32_t len, const char* chunk
 int     pyl_run_source(VM& vm, const char* src, uint32_t len, const char* chunkname);
 int     pyl_run_source_env(VM& vm, const char* src, uint32_t len, const char* chunkname, Dict* env);  // REPL 持久 env
 int     pyl_run_proto(VM& vm, Proto* p, Dict* env);  // 执行已编译 Proto（.plc）
+// 脚本文件入口（同上三者的重载）：另把 file 的绝对路径写入执行环境的 __file__（每次调用按 file 覆写）。
+// 无 file 的重载不定义 __file__——-c / REPL / 宿主 run_source 语义（CPython 同）
+int     pyl_run_source(VM& vm, const char* src, uint32_t len, const char* chunkname, const char* file);
+int     pyl_run_source_env(VM& vm, const char* src, uint32_t len, const char* chunkname, Dict* env,
+                           const char* file);
+int     pyl_run_proto(VM& vm, Proto* p, Dict* env, const char* file);
 void    pyl_print_exc(VM& vm, Value exc);  // 宿主 / CLI 层：按顶层未捕获异常的格式打印已捕获的异常（须在保护调用下）
 
 // 编译 API（compiler/）

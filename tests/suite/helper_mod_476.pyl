@@ -1,0 +1,7 @@
+# helper
+X = 476
+
+
+def self_path_ok():
+    # __file__ 须可据此读回自身源码（绝对路径；Windows 下为 UTF-8 str，open 走宽通道）
+    return open(__file__).read().startswith('# helper')
