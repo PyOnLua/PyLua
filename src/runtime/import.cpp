@@ -167,12 +167,6 @@ static std::string dots_to_rel(const char* s, uint32_t n) {
 // 源码后缀（序即优先级，七步探测的源码层）：.pyl 原生 / .py Python 兼容后缀（同 .pyl 方言、同一编译器；源码层内殿后——陈旧 .plc 不遮蔽较新 .py）
 static const char* const SRC_EXTS[] = {".pyl", ".py"};
 
-// H14：裸 malloc 缓冲的 longjmp 兜底（read_file / zip 条目）。正常出口 free 后必须置空
-struct RawBufOwner {
-  char* p = nullptr;
-  ~RawBufOwner() { free(p); }
-};
-
 // 名字可寻性探测：七形态存在性（文件级，不读内容不执行）——父包先行判定用。
 static bool module_locatable(VM& vm, const std::vector<std::string>& roots, const std::string& rel) {
   const std::string cands[7] = { rel + ".pyl", rel + ".py", rel + ".plc", rel + ".pil",

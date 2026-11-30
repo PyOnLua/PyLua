@@ -67,11 +67,8 @@ static Proto* probe_stdlib_file(VM& vm, const char* stem,
   std::vector<std::string> roots;
   CxxGuard<std::vector<std::string>> groots(vm, &roots);  // 下方编译/反序列化可 longjmp
   stdlib_roots(vm, roots);
-  struct BufOwner {
-    char* p = nullptr;
-    ~BufOwner() { free(p); }
-  } bo;
-  CxxGuard<BufOwner> gbo(vm, &bo);
+  RawBufOwner bo;
+  CxxGuard<RawBufOwner> gbo(vm, &bo);  // 编译/反序列化 OOM longjmp 时释放探测缓冲
   const char* exts[2] = {".pyl", ".plc"};
   for (const char* ext : exts) {  // nokeep: zip 查找 / 读取不跑用户代码（分类器保守判重入）
     std::string ent = std::string(stem) + ext;

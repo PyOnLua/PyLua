@@ -1171,6 +1171,12 @@ struct CxxGuard {
   CxxGuard(const CxxGuard&) = delete;
   CxxGuard& operator=(const CxxGuard&) = delete;
 };
+// 裸 malloc/calloc 缓冲属主（pyl_read_file / pyl_zip_read_entry / pyl_zip_extract 等的返回值）：
+// 配 CxxGuard<RawBufOwner> 使用；正常出口必须先 free 再置空 p，否则清理链二次释放。
+struct RawBufOwner {
+  char* p = nullptr;
+  ~RawBufOwner() { free(p); }
+};
 void* pyl_realloc_checked(VM& vm, void* p, size_t oldsz, size_t newsz);
 // 栈顶收缩：[new_top, old_top) 槽清 VAL_NONE。栈收缩=槽死亡契约：不清则帧间残留死值在后续深调用把 top 推回时落入根扫描区，mark 已回收对象 → UAF 写。
 inline void stack_shrink_top(Coroutine* co, uint32_t new_top) {

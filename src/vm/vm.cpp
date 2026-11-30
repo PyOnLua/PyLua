@@ -215,7 +215,7 @@ void pyl_set_fatal_anchor(jmp_buf* b) {
   // 随后的 longjmp 恰好抛弃这些帧，语义与落点清理等价。
   // 反例（旧实现只在落点清理）：落点函数自身的调用（析构器/free/getenv…）会压在死栈上，
   // 把同样躺在死栈里的其余 JmpCleanup 节点的 fn/next 冲掉——先析构的节点毁掉后一个节点，
-  // 下一次 call *(%rbx) 即跳垃圾地址（threads_oom + prelude BufOwner 的 0xC0000005 即此）。
+  // 下一次 call *(%rbx) 即跳垃圾地址（threads_oom + prelude RawBufOwner 的 0xC0000005 即此）。
   if (vm.recover) {
     pyl_cxx_cleanup(vm, vm.recover);
     pyl_sb_cleanup(vm, vm.recover);
