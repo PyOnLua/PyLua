@@ -470,11 +470,12 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
     // 进处理器时写 base[depth]（异常对象槽）：depth 必须落在帧内
     if (tbs[i].depth >= maxstack) return nullptr;
   }
-  // 自身 upvalue 描述符校验（子 proto 的描述符已在上方按父帧校验）
-  for (uint32_t i = 0; i < nup; i++) {
+  // 自身 upvalue 描述符：idx 相对**父帧**（instack=1 → 父帧寄存器号；否则 → 父级 upvalue 下标），
+  // 上界由父 proto 侧的 children 循环按父帧的 maxstack/nup 校验；根 proto（depth 0）的唯一
+  // upvalue 由宿主绑定 env、不取 idx。拿本 proto 自己的 maxstack/nup 当上界会误拒合法字节码
+  //（闭包捕获父帧高寄存器局部变量、兄弟闭包各捕获不同外层变量时必现）——这里只校验标志取值域。
+  for (uint32_t i = 0; i < nup; i++)
     if (us[i].instack > 1) return nullptr;
-    if (us[i].instack ? us[i].idx >= maxstack : us[i].idx >= nup) return nullptr;
-  }
   // 指令级校验：常量/子 proto/upvalue 下标与跳转目标必须落在分配域内。
   // VM 运行时只校验 LOADK/CLOSURE/属性名；upvalue 与跳转目标缺失校验会让畸形 .plc 越界。
   for (uint32_t i = 0; i < ncode; i++) {
