@@ -3224,6 +3224,52 @@ static void test_main_file() {
   mark("[mfile] done\n");
 }
 
+// ---- spawn 捕获重定向的临时文件善后（bugfix-02 核验报告"二"⑤）----
+// readback 内硬 OOM（StrBuf 扩容 → 预置 MemoryError → longjmp）时，旧实现的 CloseHandle /
+// DeleteFileW 全在 readback 之后被跳过：每次泄漏一个句柄与一个 %TEMP%\pl*.tmp。回归锁：失败调用
+// 前后 %TEMP% 下 pl*.tmp 集合不变
+#ifdef _WIN32
+static std::vector<std::string> spawn_tmp_files() {
+  std::vector<std::string> out;
+  wchar_t dir[MAX_PATH];
+  if (!GetTempPathW(MAX_PATH, dir)) return out;
+  std::wstring pat = std::wstring(dir) + L"pl*.tmp";
+  WIN32_FIND_DATAW fd;
+  HANDLE h = FindFirstFileW(pat.c_str(), &fd);
+  if (h == INVALID_HANDLE_VALUE) return out;
+  do {
+    std::string s;
+    for (wchar_t c : std::wstring(fd.cFileName)) s.push_back((char)c);  // 名字恒 ASCII（plXXXX.tmp）
+    out.push_back(s);
+  } while (FindNextFileW(h, &fd));
+  FindClose(h);
+  h = INVALID_HANDLE_VALUE;  // R12：释放后置空
+  return out;
+}
+static void test_spawn_oom_cleanup() {
+  mark("[spoom] enter\n");
+  std::vector<std::string> before = spawn_tmp_files();
+  FailAlloc fa; fa.fail = 0;
+  VM* vm = vm_create(fa_alloc, &fa);
+  Value spawn = VAL_UNDEF, out = VAL_NONE;
+  CHECK(dict_get_str(*vm, vm->builtins, pyl_str_c(*vm, "__sub_spawn"), &spawn));
+  if (v_is_ptr(spawn)) {
+    Value args[2] = {v_ptrv(pyl_str_c(*vm, "cmd /c echo hi")), v_int48(1)};  // mode 1 = 捕获 stdout
+    CHECK(pyl_pcall(*vm, spawn, args, 2, &out) == 0);  // 预热（栈/CallInfo 池就位，正常路径可用）
+    CHECK(v_is_ptr(out) && v_ptr(out)->tt == T_TUPLE && ((Tuple*)v_ptr(out))->len == 3);
+    fa.fail = 1;  // 子进程跑完、句柄与临时文件已建；readback 内首个 StrBuf 扩容即败
+    out = VAL_NONE;
+    int rc = pyl_pcall(*vm, spawn, args, 2, &out);
+    fa.fail = 0;
+    CHECK(rc == 1 && out == vm->mem_err);
+    CHECK(spawn_tmp_files() == before);  // 无残留临时文件（句柄随之关闭）
+    CHECK(pyl_pcall(*vm, spawn, args, 2, &out) == 0);  // 之后的正常调用不受影响
+  }
+  vm_destroy(vm);
+  mark("[spoom] done\n");
+}
+#endif
+
 // ---- str_to_double 边界（bugfix-02 核验报告"二"⑦）：内嵌 NUL 一律拒绝（旧实现 strtod 在 NUL 处
 // 截断，'1.5\x00x' 得 1.5；CPython ValueError）；≥ 256 字符的长输入走 malloc 缓冲
 static void test_str_to_double_nul() {
@@ -3316,6 +3362,9 @@ int main(int argc, char** argv) {
     {"float_repr", test_float_repr},
     {"bytecode_audit_bounds", test_bytecode_audit_bounds},
     {"main_file", test_main_file},
+#ifdef _WIN32
+    {"spawn_oom_cleanup", test_spawn_oom_cleanup},
+#endif
     {"str_to_double_nul", test_str_to_double_nul},
   };
   for (const Entry& e : T) {
