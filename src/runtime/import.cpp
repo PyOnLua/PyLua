@@ -612,7 +612,14 @@ Str* pyl_resolve_import(VM& vm, Str* name) {
     pyl_error(vm, EXC_IMPORT, "attempted relative import with no known parent package");
   // 包 = 当前模块的父包（包自身即本包）；level 个点须向上 level-1 级，不够即越过顶层包——
   // 不得回落成顶层导入（静默成功会把别的模块当本包成员绑定）
-  base = is_pkg ? m : m.substr(0, m.rfind('.'));
+  if (is_pkg) {
+    base = m;
+  } else {
+    size_t dot = m.rfind('.');
+    if (dot == std::string::npos)
+      pyl_error(vm, EXC_IMPORT, "attempted relative import with no known parent package");
+    base = m.substr(0, dot);
+  }
   for (int i = 1; i < level; i++) {
     size_t l2 = base.rfind('.');
     if (l2 == std::string::npos)
@@ -635,6 +642,7 @@ static Value n_import_rel(VM& vm, uint32_t args_base, int nargs, Dict*) {
   scope.keep(v_ptrv(item));
   // full = dots + item → 绝对名
   std::string di(dots->data, dots->len);
+  CxxGuard<std::string> gdi(vm, &di);
   di.append(item->data, item->len);
   Str* rel = pyl_str_new(vm, di.data(), (uint32_t)di.size(), false);
   Str* full = pyl_resolve_import(vm, rel);

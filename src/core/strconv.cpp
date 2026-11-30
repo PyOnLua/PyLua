@@ -144,13 +144,51 @@ bool str_to_int64(const char* s, uint32_t n, int64_t* out) {
 }
 
 bool str_to_double(const char* s, uint32_t n, double* out) {
-  if (n == 0 || n >= 128) return false;
+  auto is_ws = [](char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+  };
+  while (n > 0 && is_ws(*s)) { s++; n--; }
+  while (n > 0 && is_ws(s[n - 1])) n--;
+  if (n == 0) return false;
   if (!num_underscores_ok(s, n, 10)) return false;  // 下划线须夹在两个十进制数字之间（'.' / 'e' 不算）
-  char buf[130];
+  char sbuf[256];
+  std::string heap;
+  char* buf = sbuf;
   uint32_t j = 0;
-  for (uint32_t i = 0; i < n && j < 126; i++)  // 去掉下划线
-    if (s[i] != '_') buf[j++] = s[i];
-  buf[j] = 0;
+  if (n < sizeof(sbuf)) {
+    for (uint32_t i = 0; i < n; i++)
+      if (s[i] != '_') buf[j++] = s[i];
+    buf[j] = 0;
+  } else {
+    heap.reserve(n);
+    for (uint32_t i = 0; i < n; i++)
+      if (s[i] != '_') heap.push_back(s[i]);
+    buf = heap.data();
+    j = (uint32_t)heap.size();
+  }
+  uint32_t start = (buf[0] == '+' || buf[0] == '-') ? 1u : 0u;
+  if (start >= j) return false;
+  // 拒绝 C99 十六进制浮点（如 0x1p4）
+  if (j - start >= 2 && buf[start] == '0' && (buf[start + 1] == 'x' || buf[start + 1] == 'X'))
+    return false;
+  // inf / infinity / nan 仅收精确拼写（拒绝 nan(123)）
+  char c0 = buf[start];
+  if (c0 == 'n' || c0 == 'N' || c0 == 'i' || c0 == 'I') {
+    auto eq_ci = [](const char* a, uint32_t alen, const char* b) {
+      size_t blen = strlen(b);
+      if (alen != blen) return false;
+      for (size_t i = 0; i < blen; i++) {
+        char ch = a[i];
+        if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+        if (ch != b[i]) return false;
+      }
+      return true;
+    };
+    const char* tail = buf + start;
+    uint32_t tlen = j - start;
+    if (!eq_ci(tail, tlen, "nan") && !eq_ci(tail, tlen, "inf") && !eq_ci(tail, tlen, "infinity"))
+      return false;
+  }
   char* end = nullptr;
   double d = strtod(buf, &end);
   if (end == buf || (end && *end != 0)) return false;

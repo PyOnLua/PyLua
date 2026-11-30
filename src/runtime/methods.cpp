@@ -1173,6 +1173,10 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       if (lenA <= lenB) {
         memcpy(titem, items + lo, lenA * sizeof(Value));
         memcpy(tkey, keys + lo, lenA * sizeof(Value));
+        for (uint32_t m3 = 0; m3 < lenA; m3++) {
+          gc_barrier(vm, (GCObject*)ti, titem[m3]);
+          gc_barrier(vm, (GCObject*)tk, tkey[m3]);
+        }
         uint32_t a = 0, b = mi, k = lo;
         while (a < lenA && b < hi) {  // nokeep: 本地 setjmp 禁 RAII；比较只产出布尔
           if (dcmp(tkey[a], keys[b]) <= 0) { items[k] = titem[a]; keys[k] = tkey[a]; a++; }
@@ -1184,6 +1188,10 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       } else {
         memcpy(titem, items + mi, lenB * sizeof(Value));
         memcpy(tkey, keys + mi, lenB * sizeof(Value));
+        for (uint32_t m3 = 0; m3 < lenB; m3++) {
+          gc_barrier(vm, (GCObject*)ti, titem[m3]);
+          gc_barrier(vm, (GCObject*)tk, tkey[m3]);
+        }
         uint32_t a = mi, b = lenB, k = hi;
         while (a > lo && b > 0) {  // nokeep: 同上
           if (dcmp(keys[a - 1], tkey[b - 1]) > 0) { k--; a--; items[k] = items[a]; keys[k] = keys[a]; }
@@ -2632,8 +2640,6 @@ static Value m_bl_join(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Rooted<Bytes*> sep(vm, pyl_new_bytes(vm, v_bl_data(self), v_bl_len(self)));
   IterGuard ig(vm, MARG(1));  // 迭代器+元素双根（生成器源跨 resume）
   Rooted<List*> parts(vm, pyl_new_list(vm));
-  uint64_t total = 0;
-  bool first = true;
   uint32_t idx = 0;
   Value out;
   while (true) {
@@ -2642,11 +2648,13 @@ static Value m_bl_join(VM& vm, uint32_t args_base, int nargs, Dict*) {
     if (!v_is_byteslike(out))
       pyl_error(vm, EXC_TYPE, "sequence item %u: expected a bytes-like object, %s found",
                 idx, pyl_type_name(vm, out));
-    if (!first && sep->len) total += sep->len;
-    first = false;
-    total += v_bl_len(out);
     list_push(vm, parts, out);  // bytes-like 元素入根表（旧版靠 ig 持当前元素）
     idx++;
+  }
+  uint64_t total = 0;
+  for (uint32_t i = 0; i < parts->size; i++) {
+    if (i && sep->len) total += sep->len;
+    total += v_bl_len(parts->items[i]);
   }
   if (total > 0x7FFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "bytearray too large");
   ByteArray* b = pyl_new_bytearray(vm, nullptr, 0);

@@ -98,6 +98,8 @@ static void b64_dec(VM& vm, const uint8_t* d, uint32_t n, const uint8_t* alt,
   memset(tab, 0x7f, sizeof(tab));
   for (int i = 0; i < 64; i++) tab[(uint8_t)KB64[i]] = (int8_t)i;
   if (alt) {
+    tab[(uint8_t)'+'] = 0x7f;
+    tab[(uint8_t)'/'] = 0x7f;
     tab[alt[0]] = 62;
     tab[alt[1]] = 63;
   }
@@ -194,7 +196,10 @@ static void b32_dec(VM& vm, const uint8_t* d, uint32_t n, const uint8_t* alpha,
   for (int i = 0; i < 32; i++) tab[alpha[i]] = (int8_t)i;
   uint8_t map1 = 0;
   bool use_map01 = map01 != nullptr;
-  if (use_map01) map1 = map01[0];
+  if (use_map01) {
+    map1 = map01[0];
+    if (casefold && map1 >= 'a' && map1 <= 'z') map1 = (uint8_t)(map1 - 'a' + 'A');
+  }
   uint32_t padchars = 0;
   while (padchars < n && d[n - 1 - padchars] == '=') padchars++;
   switch (padchars) {
@@ -298,10 +303,10 @@ static void b85_dec(VM& vm, const uint8_t* d, uint32_t n, std::string& out) {
   for (int i = 0; i < 85; i++) tab[(uint8_t)KB85[i]] = (int8_t)i;
   uint32_t padding = (5 - n % 5) % 5;
   out.reserve((size_t)n / 5 * 4 + 4);
-  uint32_t total = n + padding;
+  uint64_t total = (uint64_t)n + padding;
   uint32_t cnt = 0;
   uint64_t acc = 0;
-  for (uint32_t i = 0; i < total; i++) {
+  for (uint64_t i = 0; i < total; i++) {
     uint8_t ch = i < n ? d[i] : (uint8_t)'~';
     int v = tab[ch];
     if (v == 0x7f)
@@ -370,8 +375,8 @@ static void a85_dec(VM& vm, const uint8_t* d, uint32_t n, bool foldspaces,
   for (uint32_t i = 0; i < ign_n; i++) ign_tab[ign[i]] = true;
   uint8_t curr[5];
   uint32_t cnt = 0;
-  uint32_t total = n + 4;
-  for (uint32_t i = 0; i < total; i++) {
+  uint64_t total = (uint64_t)n + 4;
+  for (uint64_t i = 0; i < total; i++) {
     uint8_t x = i < n ? d[i] : (uint8_t)'u';
     if (x >= 33 && x <= 117) {
       curr[cnt++] = x;
@@ -548,8 +553,9 @@ static Value ka85_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   const uint8_t* ign = IGN_DFLT;
   uint32_t ign_n = sizeof(IGN_DFLT);
   if (nargs > 2) {
-    const uint8_t* p = b_opt_bytes(vm, ARG(2), &ign_n, "a85_decode ignorechars");
-    if (p) ign = p;
+    uint32_t pn = 0;
+    const uint8_t* p = b_opt_bytes(vm, ARG(2), &pn, "a85_decode ignorechars");
+    if (p) { ign = p; ign_n = pn; }
   }
   std::string out;
   a85_dec(vm, d, n, foldspaces, ign, ign_n, out);

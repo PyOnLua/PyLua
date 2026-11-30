@@ -65,6 +65,7 @@ Value lru_make_key(VM& vm, uint32_t args_base, int nargs, Dict* kw, bool typed) 
   if (typed) {  // CPython 同型：先 args 类型后 kw 值类型（dict 序）
     uint32_t w = nargs + (nkw ? 1 + 2 * nkw : 0);
     for (int i = 0; i < nargs; i++) t->items[w + (uint32_t)i] = pyl_type_of(vm, t->items[i]);
+    w += (uint32_t)nargs;
     if (!kw) return v_ptrv(t);  // typed 但无 kw（kw 可为 nullptr——空指针守卫）
     for (uint32_t ei = 0; ei < kw->esize; ei++) {
       Entry& e = kw->entries[ei];
@@ -105,19 +106,19 @@ Value lru_call(VM& vm, uint32_t func_idx, int nargs, Dict* kw) {
     Value exist;
     if (dict_get(vm, c->map, key, &exist)) return r;
   }
-  // 淘汰（有界且满）：摘头 + map 删键。dict_del 可重入（实例键 __eq__）——淘汰槽的 key先入保活表再删
+  // 淘汰（有界且满）：先摘链归还空槽与计数，再 map 删键（防止 dict_del 内重入 cache_clear() 造成重复入链与下溢）
   if (c->maxsize >= 0 && c->count >= (uint64_t)c->maxsize && c->head >= 0) {
     int32_t victim = c->head;
     Value vkey = c->slots[victim].key;
     if (v_is_ptr(vkey)) gc_keep_push(vm, v_ptr(vkey));
     lru_unlink(c, victim);
-    dict_del(vm, c->map, vkey);
     c->slots[victim].key = c->slots[victim].val = VAL_UNDEF;
     c->slots[victim].prev = -1;
     c->slots[victim].next = c->free_head;
     if (c->free_head >= 0) c->slots[c->free_head].prev = victim;
     c->free_head = victim;
     c->count--;
+    dict_del(vm, c->map, vkey);
   }
   // 取空槽（无则扩容）
   int32_t slot = c->free_head;

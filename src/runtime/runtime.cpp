@@ -1200,11 +1200,13 @@ bool natiter_next(VM& vm, Value self, Value* out) {
       return true;
     }
     case 2: {  // filter
+      auto sa = s.slot(VAL_NONE);
+      auto sr = s.slot(VAL_NONE);
       while (true) {
-        KeepRelease kr(vm);  // 每轮释放上一轮临时根——旧版对百万假值持续 s.keep 压爆 VM 栈
+        KeepRelease kr(vm);  // 释放本轮 vm.keep_n，同时用固定槽 sa/sr 避免每轮新增 gc_pin 压爆 VM 栈
         Value a;
-        if (!pyl_iternext(vm, its[0], &a)) return false;  // nokeep: 取出即 s.keep（RootScope s 本函数级回收）
-        s.keep(a);
+        if (!pyl_iternext(vm, its[0], &a)) return false;
+        s.set(sa, a);
         bool keep;
         if (it->fn == VAL_NONE) {
           keep = pyl_truthy(vm, a);  // None = 完整真值过滤（CPython 同）
@@ -1215,7 +1217,7 @@ bool natiter_next(VM& vm, Value self, Value* out) {
             if (exc_is(vm, r, EXC_STOPITER)) return false;
             pyl_throw(vm, r);
           }
-          s.keep(r);
+          s.set(sr, r);
           keep = pyl_truthy(vm, r);
         }
         if (keep) { *out = a; return true; }

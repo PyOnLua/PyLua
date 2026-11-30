@@ -2261,13 +2261,13 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
           *out = w->a;  // staticmethod / property 对象本身
           return true;
         }
-        if (v_is_ptr(cv) && (v_ptr(cv)->tt == T_FUNCTION || v_ptr(cv)->tt == T_NATIVE)) {
-          *out = bind_method(vm, obj, cv);
-          return true;
-        }
         if (in->attrs) {
           Value av;
           if (dict_get_str(vm, in->attrs, name, &av)) { *out = av; return true; }
+        }
+        if (v_is_ptr(cv) && (v_ptr(cv)->tt == T_FUNCTION || v_ptr(cv)->tt == T_NATIVE)) {
+          *out = bind_method(vm, obj, cv);
+          return true;
         }
         *out = cv;
         return true;
@@ -3953,8 +3953,8 @@ static void arr_del_slice_impl(VM& vm, Array* a, Slice* sl) {
     a->size = (uint32_t)((int64_t)a->size - (hi - lo));
     return;
   }
-  // 步长绝对值取无符号域：st == INT64_MIN 时 -st 是有符号溢出 UB
-  uint64_t ast = (uint64_t)(-(st + 1)) + 1;
+  // 步长绝对值取无符号域：st == INT64_MIN 时 -st 是有符号溢出 UB；st > 0 时禁止 st + 1 溢出
+  uint64_t ast = (st < 0) ? ((uint64_t)(-(st + 1)) + 1) : (uint64_t)st;
   uint32_t w = 0;
   for (int64_t i = 0; i < (int64_t)a->size; i++) {
     bool sel = (st > 0) ? (i >= lo && i < hi && (i - lo) % st == 0)
@@ -4118,6 +4118,13 @@ void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
           if (m->fmt != 'B' || m->itemsize != 1 || rlen != (uint32_t)cnt)
             pyl_error(vm, EXC_VALUE,
                       "memoryview assignment: lvalue and rvalue have different structures");
+          if (v == m->owner && st != 1) {  // 同基 bytearray 跨步赋值：先物化防自拷覆盖
+            Bytes* tb = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + rlen);
+            memcpy(tb->data, rdata, rlen);
+            tb->len = rlen;
+            tb->hash = 0;
+            rdata = (const uint8_t*)tb->data;
+          }
         } else {
           pyl_error(vm, EXC_TYPE, "a bytes-like object is required, not '%s'",
                     pyl_type_name(vm, v));

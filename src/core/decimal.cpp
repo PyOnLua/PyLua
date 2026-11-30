@@ -571,6 +571,7 @@ uint64_t dec_hash(VM& vm, Decimal* dec) {
   if (!scis) pyl_error(vm, EXC_MEMORY, "decimal: out of memory");
   DecParsed p = dec_parse_sci(scis);
   mpd_free(scis);
+  CxxGuard<std::string> gp(vm, &p.digits);
   if (p.special) return dec_mix64(0x7FF0000000000000ull);  // 防御（Inf 已处理）
   // 小数形但实为整数（尾零）：先归一到 bigint 哈希，否则 '...000.0' 与同值 int 哈希不等
   if (p.exp10 < 0) {
@@ -580,6 +581,7 @@ uint64_t dec_hash(VM& vm, Decimal* dec) {
     while (k > 0 && digs0.size() > 1 && digs0.back() == '0') { digs0.pop_back(); k--; }
     if (k == 0) {
       DecParsed q = p;
+      CxxGuard<std::string> gq(vm, &q.digits);
       q.digits = digs0;
       q.exp10 = 0;
       BigInt* b = dec_bi_from_parsed(vm, q, false);
@@ -599,9 +601,11 @@ uint64_t dec_hash(VM& vm, Decimal* dec) {
   {
     int64_t k2 = k;
     std::string d2 = digs;
+    CxxGuard<std::string> gd2(vm, &d2);
     while (d2.size() > 308 && k2 > 0) { d2.pop_back(); k2--; }
     if (d2.size() <= 308) {
       DecParsed q2 = p;
+      CxxGuard<std::string> gq2(vm, &q2.digits);
       q2.digits = d2;
       BigInt* num = dec_bi_from_parsed(vm, q2, true);
       Rooted<BigInt*> rn(vm, num);

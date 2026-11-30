@@ -242,6 +242,10 @@ def _field_size_align(ft):
 
 
 def _type_align(t):
+    if isinstance(t, type) and issubclass(t, Union) and t is not Union:
+        return _union_layout(t)["align"]
+    if isinstance(t, type) and issubclass(t, Structure) and t is not Structure:
+        return _ensure_layout(t)["align"]
     # 标量对齐 = min(size, 自然最大 8)：1/2/4/8 全 2 幂 → align == size
     lay = getattr(t, "_layout_", None)
     if lay is not None:
@@ -1064,11 +1068,13 @@ def sizeof(t):
 
 
 def alignmentof(t):
+    if isinstance(t, _CData):
+        return _type_align(type(t))
+    if isinstance(t, type) and issubclass(t, _CData):
+        return _type_align(t)
     lay = getattr(t, "_layout_", None)
     if lay is not None:
         return lay["align"]
-    if isinstance(t, type) and issubclass(t, _CData):
-        return _type_align(t)
     raise TypeError("alignmentof expects a ctypes type")
 
 

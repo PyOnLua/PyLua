@@ -395,6 +395,8 @@ Array* arr_concat(VM& vm, Array* a, Array* b) {
 Array* arr_repeat(VM& vm, Array* a, int64_t n) {
   if (n < 0) n = 0;
   Array* r = pyl_new_array(vm, k_tcs[a->tc].code);
+  if (a->size && (uint64_t)n > 0x7FFFFFFFu / a->size)
+    pyl_error(vm, EXC_OVERFLOW, "array size overflow");
   uint64_t total = (uint64_t)a->size * (uint64_t)n;
   if (total > 0x7FFFFFFFu) pyl_error(vm, EXC_OVERFLOW, "array size overflow");
   arr_reserve(vm, r, (uint32_t)total);
@@ -408,14 +410,18 @@ Array* arr_repeat(VM& vm, Array* a, int64_t n) {
 // 切片读：array[a:b:c] → 同型码新数组（object.cpp slice_bounds 供界算）
 Array* arr_slice(VM& vm, Array* a, int64_t lo, int64_t hi, int64_t st) {
   int64_t n = 0;
-  for (int64_t i = lo; st > 0 ? i < hi : i > hi; i += st) n++;
-  if (n < 0) n = 0;
+  if (st > 0) {
+    if (lo < hi) n = (int64_t)(((uint64_t)(hi - lo) - 1) / (uint64_t)st + 1);
+  } else {
+    uint64_t ast = (uint64_t)(-(st + 1)) + 1;
+    if (lo > hi) n = (int64_t)(((uint64_t)(lo - hi) - 1) / ast + 1);
+  }
   Array* r = pyl_new_array(vm, k_tcs[a->tc].code);
   arr_reserve(vm, r, (uint32_t)n);
-  int64_t out = 0;
-  for (int64_t i = lo; st > 0 ? i < hi : i > hi; i += st) {
-    memcpy(r->data + (size_t)out * arr_itemsize(r), a->data + (size_t)i * arr_itemsize(a), arr_itemsize(a));
-    out++;
+  uint8_t isz = arr_itemsize(a);
+  for (int64_t k = 0; k < n; k++) {
+    int64_t idx = lo + k * st;
+    memcpy(r->data + (size_t)k * isz, a->data + (size_t)idx * isz, isz);
   }
   r->size = (uint32_t)n;
   return r;
