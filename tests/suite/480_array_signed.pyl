@@ -1,0 +1,31 @@
+# 480: array 窄有符号型码的元素读回必须带符号扩展（审核 U13 P1 修复）。
+# memcpy 只填低字节、高字节为零——旧实现把 array('b', [-1])[0] 读成 255，
+# 且经 arr_get_elem 波及 getitem/迭代/tolist/repr/eq/count/index/remove 全部读路径。
+from array import array
+
+for tc in ('b', 'h', 'i', 'l', 'q'):
+    a = array(tc, [-1, -2])
+    print(tc, a[0], a[1])
+
+b = array('b', [-128, -1, 0, 127])
+print(list(b))
+print(b[0], b[-1], b.count(-1), b.index(-128))
+print(b == array('b', [-128, -1, 0, 127]))
+print(-1 in b)
+
+h = array('h', [-32768, 32767])
+print(h[0], h[1], list(h))
+
+i = array('i', [-2147483648, 2147483647])
+print(i[0], i[1])
+
+q = array('q', [-9223372036854775808, 9223372036854775807])
+print(q[0], q[1])
+
+u = array('B', [255])
+print(u[0], list(u))  # 无符号：仍按无符号读回
+
+s = array('b', [-1, -2, -3])
+print(s.pop(), s[-1], list(s))
+
+print(array('b', [-1, 2, -3]).tolist())
