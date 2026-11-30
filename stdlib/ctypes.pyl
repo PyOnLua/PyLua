@@ -228,12 +228,19 @@ class c_char_p(_Simple):
 
 
 # ============================================================ 复合布局（懒计算）
-# 布局注册表：类属性 _layout_（getattr 的 mro 语义兼任"最近已布局基类"发现与缓存）
+# 布局注册表：类属性 _layout_（属主记于 lay["cls"]）；基类链沿 __mro__ 解析并先布局基类
+# （_nearest_base），与各类首次被布局的先后顺序无关
 
 
 def _field_size_align(ft):
     """字段类型 → (size, align, spec, wrapper_cls)。"""
-    lay = getattr(ft, "_layout_", None)
+    if (isinstance(ft, type) and ft is not Structure and ft is not Union
+            and issubclass(ft, Structure)):
+        # 结构体/联合体类型字段：经布局函数取**自身**布局（顺带保证其基类已先布局）。不能直接
+        # getattr(ft, "_layout_")——ft 尚未布局时拿到的是基类的布局（尺寸/成员皆错）
+        lay = _union_layout(ft) if issubclass(ft, Union) else _ensure_layout(ft)
+        return lay["size"], lay["align"], lay["taddr"], ft
+    lay = getattr(ft, "_layout_", None)  # 数组类型等其余复合
     if lay is not None:
         return lay["size"], lay["align"], lay["taddr"], ft
     if isinstance(ft, type) and issubclass(ft, _Pointer):
@@ -267,16 +274,33 @@ def _require_fields(cls, what):
     return declared
 
 
-def _ensure_layout(cls, union=False):
+def _nearest_base(cls, root):
+    """cls 的最近复合类型基类：__mro__ 上 cls 之后、root 之前的第一个 root 子类。
+
+    直接继承 root 时返回 None。基类链必须沿 MRO 解析——旧实现靠 getattr(cls, "_layout_")
+    "发现已布局的基类"，子类先于基类被布局时它为 None，子类便从偏移 0 起排而丢掉全部
+    基类字段，且这份错误布局被永久缓存（sizeof(D3) 得 1，CPython 为 24）。
+    """
+    for b in cls.__mro__[1:]:
+        if b is root:
+            return None
+        if isinstance(b, type) and issubclass(b, root):
+            return b
+    return None
+
+
+def _ensure_layout(cls):
+    if isinstance(cls, type) and issubclass(cls, Union):
+        return _union_layout(cls)  # 联合体族（含 Union 自身）：成员重叠，另一套排布
     lay = getattr(cls, "_layout_", None)
     if lay is not None and lay.get("cls") is cls:
         return lay  # 自身已算（缓存命中；继承的基类布局须重算——lay["cls"] 记属主）
     declared = _require_fields(cls, "class")
 
-    # 基类链：getattr 的 mro 语义天然给出"最近已布局基类"（首次调用时 _layout_
-    # 非 None 只可能来自基类）；追加语义——声明列表与基类已处理列表同一对象 ⇒
-    # 继承属性而非新增，不重复追加
-    base = lay
+    # 基类：MRO 上最近的 Structure 子类，先把它的布局算出来（与布局先后顺序无关）。
+    # 追加语义——声明列表与基类已处理列表同一对象 ⇒ 继承属性而非新增，不重复追加
+    base_cls = _nearest_base(cls, Structure)
+    base = _ensure_layout(base_cls) if base_cls is not None else None
     base_size = 0
     base_align = 1
     base_fields = []
@@ -353,13 +377,18 @@ def _ensure_layout(cls, union=False):
                 finfo[fname] = (off, spec2, wrap2, 0, 0, ft)
                 names.append(fname)
 
-    if union:
-        raise TypeError("internal: union layouts go through _union_layout")
-
+    extent = size  # 末字段结束处（未补齐）——子类新增成员时据此给 ffi 元素表补基类尾部填充
     size = _align_to(size, align)
     all_names = (base["all"] if base is not None else []) + names  # 位置初始化含基类字段
-    # ffi 元素 = 基类成员前缀 + 新增成员（子类聚合的 C 表示是完整重述）
-    return _build_type(cls, {"size": size, "align": align, "names": names,
+    # ffi 元素 = 基类成员前缀 [+ 基类尾部填充数组] + 新增成员（子类聚合的 C 表示是完整重述）。
+    # 子类字段排在基类**补齐后**的尺寸上（CPython 同型：{int,double,char} 的子类里 c_short 落在 24），
+    # 而 C ABI 的自然排布会把它塞进基类尾部填充（18）——须显式补一段 u8 数组元素，否则 libffi 复核不过
+    base_extent = base.get("extent", base_size) if base is not None else 0
+    if base is not None and kinds and base_size > base_extent:
+        pcls = _mk_array(c_ubyte, base_size - base_extent)
+        kinds.insert(0, getattr(pcls, "_layout_")["taddr"])
+        offs.insert(0, base_extent)
+    return _build_type(cls, {"size": size, "align": align, "names": names, "extent": extent,
                              "all": all_names, "finfo": finfo,
                              "kinds": (base["kinds"] if base is not None else []) + kinds,
                              "offs": (base["offs"] if base is not None else []) + offs,
@@ -471,14 +500,15 @@ class Union(Structure):
             self._init_view(_addr, _box)
             return
         self._init_alloc(lay["size"])
+        names = lay["all"]  # 含基类成员（首个位置实参落在首成员上——基类成员在前）
         if len(args) > 1:
             raise TypeError("too many initializers for " + type(self).__name__)
         if args:
-            setattr(self, lay["names"][0], args[0])
+            setattr(self, names[0], args[0])
         for k in kw:
             if k in ("_addr", "_box"):
                 continue
-            if k not in lay["names"]:
+            if k not in names:
                 raise TypeError(type(self).__name__ + " has no field " + repr(k))
             setattr(self, k, kw[k])
 
@@ -492,12 +522,23 @@ def _union_layout(cls):
     if lay is not None and lay.get("cls") is cls:
         return lay
     declared = _require_fields(cls, "union")
-    names = []
-    finfo = {}
+    # 基类：MRO 上最近的 Union 子类，其成员一并纳入（全部重叠在偏移 0）。旧实现只排子类自己
+    # 声明的成员：实例按过小的尺寸分配，而基类字段属性仍经 mro 可写 → 越界写
+    base_cls = _nearest_base(cls, Union)
+    base = _union_layout(base_cls) if base_cls is not None else None
+    if base is not None and declared is base["declared"]:
+        declared = None  # 继承属性（子类未声明新字段）
+    new_members = list(declared) if declared else []
+    if not new_members and base is not None:
+        return base  # 布局即基类布局（字段属性已在基类注入，子类经 mro 直接可得）
+    members = (base["fields"] if base is not None else []) + new_members
+    names = []      # 本类新增字段名（property 注入）
+    all_names = list(base["all"]) if base is not None else []  # 位置/关键字初始化含基类成员
+    finfo = dict(base["finfo"]) if base is not None else {}
     max_size = 0
     max_align = 1
     best = None  # (align, size, spec) 最大对齐成员
-    for ent in declared:
+    for ent in members:
         fname, ft = ent[0], ent[1]
         s, a, spec, wrap = _field_size_align(ft)
         if s > max_size:
@@ -508,7 +549,10 @@ def _union_layout(cls):
             best = (a, s, spec)
         if fname:
             finfo[fname] = (0, spec, wrap, 0, 0, ft)
-            names.append(fname)
+            all_names.append(fname)
+    for ent in new_members:
+        if ent[0]:
+            names.append(ent[0])
     size = _align_to(max_size, max_align)
     # ffi 表示：[最大对齐成员, u8 填充数组]（accumulate 凑出 size/align；成员 0 偏移
     # 是我们自己的 finfo——与 libffi 元素偏移无关）
@@ -520,8 +564,8 @@ def _union_layout(cls):
         play = getattr(pcls, "_layout_")
         kinds.append(play["taddr"])
         offs.append(_align_to(best[1], best[0]))
-    _build_type(cls, {"size": size, "align": max_align, "names": names, "all": names,
-                      "finfo": finfo, "kinds": kinds, "offs": offs, "fields": list(declared),
+    _build_type(cls, {"size": size, "align": max_align, "names": names, "all": all_names,
+                      "finfo": finfo, "kinds": kinds, "offs": offs, "fields": members,
                       "declared": declared, "union": True})
     return getattr(cls, "_layout_")
 
