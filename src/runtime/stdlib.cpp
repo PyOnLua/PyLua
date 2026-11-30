@@ -765,6 +765,24 @@ static Value sub_spawn(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 #ifdef _WIN32
+// spawn 重定向临时文件属主：readback 内 OOM longjmp 时经清理链善后（关句柄 + 删临时文件）。
+// 旧实现的 CloseHandle / DeleteFileW 全在 readback 之后，被 longjmp 跳过——每次泄漏一个句柄与一个 pl*.tmp。
+// 正常出口手动关闭/删除后把成员复位，析构即无事可做
+struct SpawnTmp {
+  HANDLE h = INVALID_HANDLE_VALUE;
+  wchar_t path[MAX_PATH] = {};
+  ~SpawnTmp() {
+    if (h != INVALID_HANDLE_VALUE) {
+      CloseHandle(h);
+      h = INVALID_HANDLE_VALUE;
+    }
+    if (path[0]) {
+      DeleteFileW(path);
+      path[0] = 0;
+    }
+  }
+};
+
 static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs) {
   // 命令行 "cmd.exe /c <cmd>"（UTF-8 → UTF-16；前缀长取运行时 size——曾按字面数 12 写偏一位致 NUL 截断命令行、cmd 空跑恒 rc=0）
   int wn = MultiByteToWideChar(CP_UTF8, 0, cmd->data, (int)cmd->len + 1, nullptr, 0);
@@ -775,20 +793,20 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs) 
   MultiByteToWideChar(CP_UTF8, 0, cmd->data, (int)cmd->len + 1,
                       line.data() + plen, wn);
   bool useo = (mode & (1 | 8)) != 0, usee = (mode & (2 | 16)) != 0;
-  wchar_t to[MAX_PATH] = L"", te[MAX_PATH] = L"";
-  HANDLE ho = INVALID_HANDLE_VALUE, he = INVALID_HANDLE_VALUE;
+  SpawnTmp oo, oe;  // stdout / stderr 重定向（R12：句柄创建即 INVALID_HANDLE_VALUE）
+  CxxGuard<SpawnTmp> goo(vm, &oo), goe(vm, &oe);
   SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
   if (useo) {  // 可继承临时文件句柄（捕获读回 / 丢弃即弃）
     wchar_t dir[MAX_PATH];
-    if (GetTempPathW(MAX_PATH, dir) && GetTempFileNameW(dir, L"pl", 0, to))
-      ho = CreateFileW(to, GENERIC_WRITE | GENERIC_READ, FILE_SHARE_READ, &sa,
-                       CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (GetTempPathW(MAX_PATH, dir) && GetTempFileNameW(dir, L"pl", 0, oo.path))
+      oo.h = CreateFileW(oo.path, GENERIC_WRITE | GENERIC_READ, FILE_SHARE_READ, &sa,
+                         CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
   }
   if (usee) {
     wchar_t dir[MAX_PATH];
-    if (GetTempPathW(MAX_PATH, dir) && GetTempFileNameW(dir, L"pl", 0, te))
-      he = CreateFileW(te, GENERIC_WRITE | GENERIC_READ, FILE_SHARE_READ, &sa,
-                       CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (GetTempPathW(MAX_PATH, dir) && GetTempFileNameW(dir, L"pl", 0, oe.path))
+      oe.h = CreateFileW(oe.path, GENERIC_WRITE | GENERIC_READ, FILE_SHARE_READ, &sa,
+                         CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
   }
   STARTUPINFOW si;
   PROCESS_INFORMATION pi;
@@ -798,8 +816,8 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs) 
   bool use_handles = useo || usee;
   if (use_handles) {
     si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = useo ? ho : GetStdHandle(STD_OUTPUT_HANDLE);
-    si.hStdError = usee ? he : GetStdHandle(STD_ERROR_HANDLE);
+    si.hStdOutput = useo ? oo.h : GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdError = usee ? oe.h : GetStdHandle(STD_ERROR_HANDLE);
     si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
   }
   // 捕获/丢弃（无 console 输出需求）或显式隐藏 → 不建新窗；纯直通 → 共享父console（CPython os.system 行为）
@@ -827,18 +845,27 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs) 
     pyl_sb_unregister(vm, &sb);
     return _sb_r;
   };
-  // 先读回并关闭句柄/删临时文件，再做解码——解码可抛（longjmp 跳过后续 CloseHandle/DeleteFile）
-  Str* rawo = nullptr;
+  // 先读回并关闭句柄/删临时文件，再做解码——解码可抛（longjmp 跳过后续 CloseHandle/DeleteFile）；
+  // readback 自身的 OOM longjmp（sb.put/sb.finish 分配失败）由上方 CxxGuard 登记的属主善后
+  Str* rawo = nullptr;  // R12：规范 §8 创建即 nullptr
   Str* rawe = nullptr;
-  if (ho != INVALID_HANDLE_VALUE) {
-    if (mode & 1) rawo = readback(ho);
-    CloseHandle(ho);
-    if (to[0]) DeleteFileW(to);
+  if (oo.h != INVALID_HANDLE_VALUE) {
+    if (mode & 1) rawo = readback(oo.h);
+    CloseHandle(oo.h);
+    oo.h = INVALID_HANDLE_VALUE;
+    if (oo.path[0]) {
+      DeleteFileW(oo.path);
+      oo.path[0] = 0;
+    }
   }
-  if (he != INVALID_HANDLE_VALUE) {
-    if (mode & 2) rawe = readback(he);
-    CloseHandle(he);
-    if (te[0]) DeleteFileW(te);
+  if (oe.h != INVALID_HANDLE_VALUE) {
+    if (mode & 2) rawe = readback(oe.h);
+    CloseHandle(oe.h);
+    oe.h = INVALID_HANDLE_VALUE;
+    if (oe.path[0]) {
+      DeleteFileW(oe.path);
+      oe.path[0] = 0;
+    }
   }
   Value dummy = v_ptrv(pyl_str_new(vm, "", 0, false));
   Value out = rawo ? v_ptrv(enc ? pyl_codec_decode(vm, (const uint8_t*)rawo->data, rawo->len, enc, errs)
@@ -864,22 +891,38 @@ static Value pyl_spawn_run(VM& vm, Str*, int64_t, Str*, Str*) {
 #else
 #include <paths.h>
 #include <errno.h>
+// spawn 重定向临时文件属主（Windows 版 SpawnTmp 同型）：readfd 内 OOM longjmp 时经清理链善后
+// （关 fd + 删临时文件）。正常出口手动关闭/删除后把成员复位，析构即无事可做
+struct SpawnTmp {
+  int fd = -1;
+  char path[64] = "";
+  ~SpawnTmp() {
+    if (fd >= 0) {
+      close(fd);
+      fd = -1;
+    }
+    if (path[0]) {
+      unlink(path);
+      path[0] = 0;
+    }
+  }
+};
 static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs) {
   bool useo = (mode & (1 | 8)) != 0, usee = (mode & (2 | 16)) != 0;
-  char po[64] = "", pe[64] = "";
-  int fo = -1, fe = -1;
+  SpawnTmp oo, oe;  // stdout / stderr 重定向
+  CxxGuard<SpawnTmp> goo(vm, &oo), goe(vm, &oe);
   if (useo) {
-    snprintf(po, sizeof(po), "/tmp/pylua_sub_XXXXXX");
-    fo = mkstemp(po);
+    snprintf(oo.path, sizeof(oo.path), "/tmp/pylua_sub_XXXXXX");
+    oo.fd = mkstemp(oo.path);
   }
   if (usee) {
-    snprintf(pe, sizeof(pe), "/tmp/pylua_sub_XXXXXX");
-    fe = mkstemp(pe);
+    snprintf(oe.path, sizeof(oe.path), "/tmp/pylua_sub_XXXXXX");
+    oe.fd = mkstemp(oe.path);
   }
   pid_t pid = fork();
   if (pid == 0) {  // 子：重定向后 exec（失败 _exit 127）
-    if (useo) dup2(fo, STDOUT_FILENO);
-    if (usee) dup2(fe, STDERR_FILENO);
+    if (useo) dup2(oo.fd, STDOUT_FILENO);
+    if (usee) dup2(oe.fd, STDERR_FILENO);
     execl(_PATH_BSHELL, "sh", "-c", cmd->data, (char*)nullptr);
     _exit(127);
   }
@@ -899,18 +942,27 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs) 
     pyl_sb_unregister(vm, &sb);
     return _sb_r;
   };
-  // out/errv 仅存 C 局部直到元组构造；其间只有读回/解码/关句柄（不跑用户代码）——没有GC 点，无需 pin
+  // out/errv 仅存 C 局部直到元组构造；其间只有读回/解码/关句柄（不跑用户代码）——没有GC 点，无需 pin。
+  // readfd 自身的 OOM longjmp（sb.put/sb.finish 分配失败）由上方 CxxGuard 登记的属主善后
   Str* rawo = nullptr;
   Str* rawe = nullptr;
-  if (fo >= 0) {
-    if (mode & 1) rawo = readfd(fo);
-    close(fo);
-    if (po[0]) unlink(po);
+  if (oo.fd >= 0) {
+    if (mode & 1) rawo = readfd(oo.fd);
+    close(oo.fd);
+    oo.fd = -1;
+    if (oo.path[0]) {
+      unlink(oo.path);
+      oo.path[0] = 0;
+    }
   }
-  if (fe >= 0) {
-    if (mode & 2) rawe = readfd(fe);
-    close(fe);
-    if (pe[0]) unlink(pe);
+  if (oe.fd >= 0) {
+    if (mode & 2) rawe = readfd(oe.fd);
+    close(oe.fd);
+    oe.fd = -1;
+    if (oe.path[0]) {
+      unlink(oe.path);
+      oe.path[0] = 0;
+    }
   }
   // 句柄已关/临时文件已删，再解码（编码错误 longjmp 不再泄漏 fd/文件）
   Value dummy = v_ptrv(pyl_str_new(vm, "", 0, false));
