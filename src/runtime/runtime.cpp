@@ -2959,9 +2959,12 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     pyl_os_error(vm, errno, path);
   // pyl_new_file 内部的 gc_alloc 可 OOM 长跳：文件句柄须有属主兜底（长跳时 fclose）
   struct FileHold {
-    FILE* f;
-    ~FileHold() { if (f) fclose(f); }
-  } fhold{fp};
+    FILE* f = nullptr;
+    ~FileHold() {
+      if (f) fclose(f);
+    }
+  } fhold;
+  fhold.f = fp;
   CxxGuard<FileHold> gfile(vm, &fhold);
   File* fr = pyl_new_file(vm, fp, writable, binary, enc_name, errs_name, path, mode_s);
   fhold.f = nullptr;  // 所有权移交 File（GC 回收时 fclose）

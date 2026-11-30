@@ -217,6 +217,7 @@ static Value zn_compress(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     if (ol > 0xFFFFFFFFull) zthrow(vm, "compressed output too large");
     Value v = v_ptrv(pyl_new_bytes(vm, buf, (uint32_t)ol));
     free(buf);
+    buf = nullptr;
     rb.p = nullptr;
     return v;
   }
