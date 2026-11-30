@@ -269,6 +269,7 @@ static Bytes* tbl_encode(VM& vm, Str* s, EncKind k, Str* encName, ErrMode em) {
   const MbTable* t = tbl_of(k);
   StrBuf sb;
   sb.init();
+  SbGuard gsb(vm, sb);  // put/收尾分配可 OOM 长跳：登记兜底（长跳时 free_buf）
   const uint8_t* p = (const uint8_t*)s->data;
   uint32_t i = 0;
   while (i < s->len) {
@@ -305,6 +306,7 @@ static Str* tbl_decode(VM& vm, const uint8_t* p, uint32_t n, EncKind k, Str* enc
   const MbTable* t = tbl_of(k);
   StrBuf sb;
   sb.init();
+  SbGuard gsb(vm, sb);  // put/收尾分配可 OOM 长跳：登记兜底（长跳时 free_buf）
   uint32_t i = 0;
   while (i < n) {
     uint32_t uni, used;
@@ -473,6 +475,7 @@ static Bytes* win_encode(VM& vm, Str* s, uint32_t cp, Str* encName, ErrMode em) 
   }
   StrBuf sb;
   sb.init();
+  SbGuard gsb(vm, sb);  // put/收尾分配可 OOM 长跳：登记兜底（长跳时 free_buf）
   auto unit_len = [&](int i) {  // i 处码点占几个 UTF-16 单元（代理对算一个）
     return (w[i] >= 0xD800 && w[i] <= 0xDBFF && i + 1 < wn && w[i + 1] >= 0xDC00 &&
             w[i + 1] <= 0xDFFF)
@@ -600,6 +603,7 @@ static Str* win_stateful_decode(VM& vm, const uint8_t* p, uint32_t n, uint32_t c
   const bool jp = cp >= 50220 && cp <= 50222;  // 日文族：G0 切换；韩 / 中族：G1 + SO / SI
   StrBuf sb;
   sb.init();
+  SbGuard gsb(vm, sb);  // put/收尾分配可 OOM 长跳：登记兜底（长跳时 free_buf）
   auto oom = [&]() {
     sb.free_buf(vm);
     pyl_error(vm, EXC_MEMORY, "out of memory (win path transcode)");
@@ -777,6 +781,7 @@ static Str* win_decode(VM& vm, const uint8_t* p, uint32_t n, uint32_t cp, Str* e
   // 逐序列：MB2WC + MB_ERR_INVALID_CHARS（单/双字节序列探测——IsDBCSLeadByteEx 判 lead）
   StrBuf sb;
   sb.init();
+  SbGuard gsb(vm, sb);  // put/收尾分配可 OOM 长跳：登记兜底（长跳时 free_buf）
   uint32_t i = 0;
   while (i < n) {
     uint8_t b = p[i];
@@ -832,11 +837,6 @@ struct IconvAuto {
   iconv_t cd;
   ~IconvAuto() { if (cd != (iconv_t)-1) iconv_close(cd); }
 };
-struct SbAutoFree {
-  StrBuf* sb;
-  VM* vm;
-  ~SbAutoFree() { sb->free_buf(*vm); }
-};
 static Bytes* iconv_encode(VM& vm, Str* s, const char* enc, Str* encName, ErrMode em) {
   iconv_t cd = iconv_open(enc, "UTF-8");
   if (cd == (iconv_t)-1) {
@@ -848,8 +848,7 @@ static Bytes* iconv_encode(VM& vm, Str* s, const char* enc, Str* encName, ErrMod
   CxxGuard<IconvAuto> giai(vm, &ia);
   StrBuf sb;
   sb.init();
-  SbAutoFree saf{&sb, &vm};
-  CxxGuard<SbAutoFree> gsaf(vm, &saf);
+  SbGuard gsb(vm, sb);  // put/收尾分配可 OOM 长跳：登记兜底（长跳时 free_buf）
   char* in = (char*)s->data;
   size_t inleft = s->len;
   char out[64];
@@ -911,8 +910,7 @@ static Str* iconv_decode(VM& vm, const uint8_t* p, uint32_t n, const char* enc,
   CxxGuard<IconvAuto> giai(vm, &ia);
   StrBuf sb;
   sb.init();
-  SbAutoFree saf{&sb, &vm};
-  CxxGuard<SbAutoFree> gsaf(vm, &saf);
+  SbGuard gsb(vm, sb);  // put/收尾分配可 OOM 长跳：登记兜底（长跳时 free_buf）
   char* in = (char*)p;
   size_t inleft = n;
   char out[64];
@@ -959,6 +957,7 @@ static void put32(StrBuf& sb, VM& vm, uint32_t v, bool be) {
 static Bytes* enc_utf16(VM& vm, Str* s, bool be, bool bom) {
   StrBuf sb;
   sb.init();
+  SbGuard gsb(vm, sb);  // put/收尾分配可 OOM 长跳：登记兜底（长跳时 free_buf）
   if (bom) put16(sb, vm, 0xFEFF, be);
   uint32_t i = 0;
   while (i < s->len) {
@@ -979,6 +978,7 @@ static Bytes* enc_utf16(VM& vm, Str* s, bool be, bool bom) {
 static Bytes* enc_utf32(VM& vm, Str* s, bool be, bool bom) {
   StrBuf sb;
   sb.init();
+  SbGuard gsb(vm, sb);  // put/收尾分配可 OOM 长跳：登记兜底（长跳时 free_buf）
   if (bom) put32(sb, vm, 0xFEFF, be);
   uint32_t i = 0;
   while (i < s->len) {
@@ -996,6 +996,7 @@ static Str* dec_utf16(VM& vm, const uint8_t* p, uint32_t n, bool be, bool allowB
                       Str* encName, ErrMode em) {
   StrBuf sb;
   sb.init();
+  SbGuard gsb(vm, sb);  // put/收尾分配可 OOM 长跳：登记兜底（长跳时 free_buf）
   uint32_t i = 0;
   if (allowBom && n >= 2 && p[0] == 0xFF && p[1] == 0xFE) { be = false; i = 2; }
   else if (allowBom && n >= 2 && p[0] == 0xFE && p[1] == 0xFF) { be = true; i = 2; }
@@ -1039,6 +1040,7 @@ static Str* dec_utf32(VM& vm, const uint8_t* p, uint32_t n, bool be, bool allowB
                       Str* encName, ErrMode em) {
   StrBuf sb;
   sb.init();
+  SbGuard gsb(vm, sb);  // put/收尾分配可 OOM 长跳：登记兜底（长跳时 free_buf）
   uint32_t i = 0;
   if (allowBom && n >= 4 && p[0] == 0 && p[1] == 0 && p[2] == 0xFE && p[3] == 0xFF) { be = true; i = 4; }
   else if (allowBom && n >= 4 && p[0] == 0xFF && p[1] == 0xFE && p[2] == 0 && p[3] == 0) { be = false; i = 4; }
@@ -1068,6 +1070,7 @@ static Str* dec_utf32(VM& vm, const uint8_t* p, uint32_t n, bool be, bool allowB
 static Bytes* enc_ascii_latin(VM& vm, Str* s, bool latin, Str* encName, ErrMode em) {
   StrBuf sb;
   sb.init();
+  SbGuard gsb(vm, sb);  // put/收尾分配可 OOM 长跳：登记兜底（长跳时 free_buf）
   uint32_t i = 0;
   while (i < s->len) {
     uint32_t adv, cp = utf8_get((const uint8_t*)s->data + i, s->len - i, &adv);
@@ -1105,6 +1108,7 @@ static Str* dec_utf8_strict(VM& vm, const uint8_t* p, uint32_t n, Str* encName, 
   if (a == n) return pyl_str_raw(vm, (const char*)p, n);  // 纯 ASCII 快路径
   StrBuf sb;
   sb.init();
+  SbGuard gsb(vm, sb);  // put/收尾分配可 OOM 长跳：登记兜底（长跳时 free_buf）
   if (a) sb.put(vm, (const char*)p, a);
   uint32_t i = a;
   while (i < n) {
