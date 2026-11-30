@@ -136,8 +136,8 @@ def a85encode(b, foldspaces=False, wrapcol=0, pad=False, adobe=False):
     _input_type_check(b)
     if pad and len(b) % 4:
         # 预补零至 4 倍数（CPython 内补零的同型前置——z 折叠路径等价：内核只见
-        # 对齐数据、不截尾）
-        b = b + b'\0' * (-len(b) % 4)
+        # 对齐数据、不截尾）；memoryview 不支持 +，先物化
+        b = bytes(b) + b'\0' * (-len(b) % 4)
     encoded = _base64.a85_encode(b, foldspaces)
     if adobe:
         encoded = b'<~' + encoded + b'~>'
@@ -153,6 +153,7 @@ def a85encode(b, foldspaces=False, wrapcol=0, pad=False, adobe=False):
 def a85decode(b, foldspaces=False, adobe=False, ignorechars=b' \t\n\r\v'):
     b = _bytes_from_decode_data(b)
     if adobe:
+        b = bytes(b)  # 框剥离用 endswith/startswith + 切片：memoryview 无这两个方法
         if not b.endswith(b'~>'):     # B4：切片比较改原生 endswith/startswith
             raise ValueError('Ascii85 encoded byte sequences must end with ~>')
         if b.startswith(b'<~'):
