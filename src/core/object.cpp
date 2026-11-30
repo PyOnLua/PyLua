@@ -4356,9 +4356,14 @@ bool pyl_contains(VM& vm, Value item, Value container) {
           return dict_get(vm, v->d, item, &out);
         }
         if (v->kind == 1) {
-          for (uint32_t i = 0; i < v->d->esize; i++) {  // nokeep: 逐元素比较，只取布尔结果
+          // pyl_eq 可跑用户 __eq__（可能 del 该键并触发 GC）：条目值先拷出钉住再比较——
+          // 否则元素失去全部引用被回收，pyl_eq 的实例反射路径随后解引用陈旧 Value
+          PinGuard pe(vm, VAL_NONE);
+          for (uint32_t i = 0; i < v->d->esize; i++) {
             if (v->d->entries[i].k == VAL_UNDEF) continue;
-            if (pyl_eq(vm, v->d->entries[i].v, item)) return true;
+            Value ev = v->d->entries[i].v;
+            pe.rebind(ev);
+            if (pyl_eq(vm, ev, item)) return true;
           }
           return false;
         }
@@ -4373,8 +4378,13 @@ bool pyl_contains(VM& vm, Value item, Value container) {
       }
       case T_LIST: {
         List* l = (List*)o;
-        for (uint32_t i = 0; i < l->size; i++)  // nokeep: 每轮只产出布尔（pyl_eq），本轮不入表
-          if (pyl_eq(vm, l->items[i], item)) return true;
+        // pyl_eq 可跑用户 __eq__（可能 clear 本表并触发 GC）：元素先拷出钉住再比较
+        PinGuard pe(vm, VAL_NONE);
+        for (uint32_t i = 0; i < l->size; i++) {
+          Value e = l->items[i];
+          pe.rebind(e);
+          if (pyl_eq(vm, e, item)) return true;
+        }
         return false;
       }
       case T_TUPLE: {
