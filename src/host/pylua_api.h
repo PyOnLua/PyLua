@@ -563,13 +563,13 @@ class Engine {
       Dict* d = pyl_new_dict(*vm_);
       dict_set_str(*vm_, d, pyl_str_c(*vm_, "__name__"),
                v_ptrv(pyl_str_c(*vm_, "__main__")));
-      env_ = d;
       Module* m = (Module*)gc_alloc(*vm_, T_MODULE, sizeof(Module));
-      m->name = nullptr;  // 瀛楁鍏堟竻锛坓c_alloc 涓嶆竻闆讹級
+      m->name = nullptr;  // 字段先清（gc_alloc 不清零）
       m->globals = nullptr;
       m->name = pyl_str_c(*vm_, "__main__");
       m->globals = d;
       dict_set_str(*vm_, vm_->modules, m->name, v_ptrv(m));
+      env_ = d;  // 全部可抛点之后才缓存：中途 OOM 长跳时缓存不指向未挂根的 dict
     }
     return env_;
   }
@@ -814,15 +814,15 @@ class Engine {
     template <typename Ret, typename... Args>
     ClassBinder& def(const char* mname, Ret (T::*fn)(Args...)) {
       void* box = member_box(fn, type());
+      eng_.keep_member_box(box);  // 先登记属主：reg_on 内部有分配，OOM 长跳时晚登记即永久泄漏
       eng_.reg_on(cls_dict_, mname, MemberThunk<T, Ret, Args...>::call, box);
-      eng_.keep_member_box(box);
       return *this;
     }
     template <typename Ret, typename... Args>
     ClassBinder& def(const char* mname, Ret (T::*fn)(Args...) const) {
       void* box = member_box(fn, type());
-      eng_.reg_on(cls_dict_, mname, MemberThunkC<T, Ret, Args...>::call, box);
       eng_.keep_member_box(box);
+      eng_.reg_on(cls_dict_, mname, MemberThunkC<T, Ret, Args...>::call, box);
       return *this;
     }
 
@@ -869,8 +869,8 @@ class Engine {
       m->name = pyl_str_c(*vm_, "__embed_roots__");
       m->globals = pyl_new_dict(*vm_);
       dict_set_str(*vm_, m->globals, m->name, v_ptrv(m->name));
-      roots_ = m->globals;
       dict_set_str(*vm_, vm_->modules, m->name, v_ptrv(m));
+      roots_ = m->globals;  // 全部可抛点之后才缓存（同 env()）
     }
     return roots_;
   }
