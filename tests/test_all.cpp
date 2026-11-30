@@ -3088,6 +3088,80 @@ static void test_bytecode_audit_bounds() {
   vm_destroy(vm);
 }
 
+// 畸形 .plc：CALL/TAILCALL 的 B（实参个数+1）为 0 会让 VM 的 nargs = B-1 下溢成
+// 0xFFFFFFFF，随后按数十 GB 越界搬移实参——装载器须拒收（审核 U3 P1 修复的回归）。
+static void test_plc_call_bzero() {
+  mark("[plcbz] enter\n");
+  VM* vm = vm_create();
+  const char* src =
+      "def g(a, b):\n"
+      "    return a + b\n"
+      "\n"
+      "def f(a, b):\n"
+      "    return g(a, b)\n"
+      "\n"
+      "r = f(1, 2)\n";
+  Proto* p = pyl_compile(*vm, src, (uint32_t)strlen(src), "<bzero>", "m");
+  CHECK(p != nullptr);
+  if (p) {
+    uint32_t pp = gc_pin(*vm, v_ptrv(p));
+    const char* path = "build/tmp/_bc_callb0.plc";
+    CHECK(pyl_serialize(*vm, p, path, true, false));
+    FILE* fp = fopen(path, "rb");
+    CHECK(fp != nullptr);
+    if (fp) {
+      fseek(fp, 0, SEEK_END);
+      long sz = ftell(fp);
+      fseek(fp, 0, SEEK_SET);
+      std::vector<uint8_t> base((size_t)sz);
+      size_t rd = fread(base.data(), 1, (size_t)sz, fp);
+      fclose(fp);
+      CHECK(rd == (size_t)sz && sz > 16);
+      CHECK(pyl_deserialize_buf(*vm, base.data(), base.size(), "<bzero_ok>") != nullptr);
+      int patched = 0;
+      for (int pi = -1; pi < (int)p->nprotos; pi++) {  // -1 = 模块体自身，其余为子函数
+        Proto* sp = (pi < 0) ? p : p->protos[pi];
+        for (uint32_t i = 0; i < sp->ncode; i++) {
+          Op op = (Op)i_op(sp->code[i]);
+          if (op != OP_CALL && op != OP_TAILCALL) continue;
+          Instruction orig = sp->code[i];
+          if (i_b(orig) == 0) continue;
+          const uint8_t pat[4] = {(uint8_t)(orig & 0xFF), (uint8_t)((orig >> 8) & 0xFF),
+                                  (uint8_t)((orig >> 16) & 0xFF), (uint8_t)((orig >> 24) & 0xFF)};
+          size_t hit = 0;
+          for (size_t k = 8; k + 8 <= base.size(); k++) {
+            if (base[k] == pat[0] && base[k + 1] == pat[1] && base[k + 2] == pat[2] &&
+                base[k + 3] == pat[3]) {
+              hit = k;
+              break;
+            }
+          }
+          CHECK(hit > 0);
+          if (!hit) continue;
+          std::vector<uint8_t> buf = base;
+          Instruction bad = mk_iABC(op, i_a(orig), 0, i_c(orig));
+          buf[hit] = (uint8_t)(bad & 0xFF);
+          buf[hit + 1] = (uint8_t)((bad >> 8) & 0xFF);
+          buf[hit + 2] = (uint8_t)((bad >> 16) & 0xFF);
+          buf[hit + 3] = (uint8_t)((bad >> 24) & 0xFF);
+          uint32_t crc = test_crc32(buf.data() + 8, buf.size() - 12);
+          buf[buf.size() - 4] = (uint8_t)(crc & 0xFF);
+          buf[buf.size() - 3] = (uint8_t)((crc >> 8) & 0xFF);
+          buf[buf.size() - 2] = (uint8_t)((crc >> 16) & 0xFF);
+          buf[buf.size() - 1] = (uint8_t)((crc >> 24) & 0xFF);
+          CHECK(pyl_deserialize_buf(*vm, buf.data(), buf.size(), "<bzero_bad>") == nullptr);
+          patched++;
+        }
+      }
+      CHECK(patched >= 2);  // CALL（模块体）与 TAILCALL（f 尾调用）各至少一条
+    }
+    remove(path);
+    gc_unpin(*vm, pp);
+  }
+  vm_destroy(vm);
+  mark("[plcbz] done\n");
+}
+
 // __main__ 模块全局（缺名返回 VAL_UNDEF；vm 无 __main__ 模块同）
 static Value main_global(VM& vm, const char* name) {
   Value mv, out = VAL_UNDEF;
@@ -3443,6 +3517,7 @@ int main(int argc, char** argv) {
     {"spawn_oom_cleanup", test_spawn_oom_cleanup},
 #endif
     {"str_to_double_nul", test_str_to_double_nul},
+    {"plc_call_bzero", test_plc_call_bzero},
   };
   for (const Entry& e : T) {
     bool run = argc <= 1;
