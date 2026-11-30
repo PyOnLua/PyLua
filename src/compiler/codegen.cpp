@@ -220,16 +220,30 @@ struct Codegen {
       for (Node* k : t->kids) bind_name_into(k, bound, order);
     }
   }
+  // f-string 子表达式在 AST 里是源码串（FStrPart::expr），节点树遍历看不到其中的海象/lambda/
+  // 生成器——作用域分析须经本入口临时解析后下钻（gen_fstr 仍自行解析；节点落 sub_arena，
+  // 随编译单元回收）。解析失败时 parse_subexpr 已置 err、返回 nullptr，调用方跳过即可。
+  template <class F>
+  void for_each_fstr_sub(Node* e, F&& f) {
+    for (FStrPart& part : e->fparts) {
+      if (part.expr.empty()) continue;
+      Node* sub = parse_subexpr(part.expr, e->line);
+      if (sub) f(sub);
+    }
+  }
   // 推导式内的海象目标绑定到**包含作用域**（PEP 572）：只收集 NK_Walrus 目标，
   // 不收集 for 目标（那是推导式自身作用域）；不进入嵌套 lambda/def/class。
-  static void collect_comp_walrus(Node* n, std::set<Str*>& bound,
-                                  std::vector<Str*>& order, int depth = 0) {
+  void collect_comp_walrus(Node* n, std::set<Str*>& bound,
+                           std::vector<Str*>& order, int depth = 0) {
     if (!n || depth > 64) return;
     switch (n->kind) {
       case NK_Lambda: case NK_Def: case NK_Class: return;
       case NK_Walrus:
         bind_name_into(n->a, bound, order);
         collect_comp_walrus(n->b, bound, order, depth + 1);
+        return;
+      case NK_FStr:
+        for_each_fstr_sub(n, [&](Node* sub) { collect_comp_walrus(sub, bound, order, depth + 1); });
         return;
       default: break;
     }
@@ -369,6 +383,10 @@ struct Codegen {
               break;
             case NK_Walrus:
               collect_bound(e, bound, gdecl, nldecl, order);  // 走上面的专项分支：绑定目标名
+              next = nullptr;
+              break;
+            case NK_FStr:  // 子表达式是源码串：解析后按普通表达式下钻（其内的海象目标进本函数绑定集）
+              for_each_fstr_sub(e, [&](Node* sub) { collect_bound(sub, bound, gdecl, nldecl, order); });
               next = nullptr;
               break;
             default:
@@ -2174,7 +2192,7 @@ struct Codegen {
   }
 
   // ============ 推导式 ============
-  static bool compr_node_fallback(Node* n, int depth = 0) {
+  bool compr_node_fallback(Node* n, int depth = 0) {
     if (!n) return false;
     if (depth > 64) return true;
     switch (n->kind) {
@@ -2183,6 +2201,11 @@ struct Codegen {
       case NK_Comp:
         if (n->star) return true;  // 内嵌生成器表达式创建逃逸协程闭包
         break;                     // list/set/dict 嵌套推导式继续递归，防其内含 lambda/生成器
+      case NK_FStr: {  // f-string 子表达式是源码串：解析后同口径判定
+        bool fb = false;
+        for_each_fstr_sub(n, [&](Node* sub) { if (compr_node_fallback(sub, depth + 1)) fb = true; });
+        return fb;
+      }
       default: break;
     }
     if (compr_node_fallback(n->a, depth + 1) || compr_node_fallback(n->b, depth + 1) ||
