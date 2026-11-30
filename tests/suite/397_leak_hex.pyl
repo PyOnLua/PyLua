@@ -2,6 +2,8 @@
 # serialize.loads 的十六进制解码原先先分配 nbytes 的临时块再逐位转换，坏数字抛错即漏一块：
 # 100 次 2MB 的坏输入，私有内存 2MB → 212MB。修复后先校验再直接建对象，没有临时块。
 # 进程私有内存经 Win32 API 读取（Windows 专用口径），期望手工核验冻结。
+# 判据只看增量（m1 - m0）：--test-suite 同进程顺序跑全部用例，起始基线含前面用例的驻留，
+# 不能对 m0 的绝对值设限（此前单跑过、整套里恒败）。
 import ctypes
 import serialize
 from ctypes import CDLL, Structure, c_size_t, c_ulong, c_void_p
@@ -42,7 +44,7 @@ def run():
         except ValueError:
             errs = errs + 1
     m1 = private_mb()
-    print('errors:', errs, '| leak under 40MB:', m1 - m0 < 40, m0 < 40)
+    print('errors:', errs, '| leak under 40MB:', m1 - m0 < 40)
     return serialize.loads(good) == b'\x00\x01\xfe\xff' * 16
 
 
