@@ -1,0 +1,241 @@
+# Python 3.15 兼容路线图（接口级）
+
+> 状态：**已定稿，待决定是否实施**（2026-12-01）
+> 本文是路线图与决策记录，不是实施承诺；每期启动前需按当时代码基线重新评审。
+
+目标：让 Python 3.15 的 `.py` 代码以**接口级兼容**运行——`import` 成功、常用 API/签名/返回形状存在、常见路径行为对齐。**不追求 CPython 全量兼容**，不做全盘复刻。
+
+---
+
+## 1. 背景与定位
+
+- PyOnLua/PyLua 的定位是"语法像 Python、内核像 Lua 的轻量脚本语言"，语义基线为 **Python 3.12**，局部吸收 3.15 提案（`typing` 等），`sys.version` 报 `3.15.2`。
+- 标准库为三层架构（详见[标准库说明](标准库说明.md)）：
+  - **原生层**：C++ 直实现，`vm_bootstrap` 注册（`math/time/sys/json/gc/serialize/weakref/zlib/array` + 10 个单下划线内核）。
+  - **脚本层**：`stdlib/*.pyl`（`_prelude.pyl` + 45 个懒载模块）。
+  - **外置 `.pil` 层**：二进制插件（v2 C ABI）+ 脚本前端，先例为 `_ctypes.pil`。
+- 不支持 CPython `.pyd`/`.so` C 扩展 ABI；`import` 探测链为源码/`.py`/`.plc`/`.pil`。
+- 兼容口径是**接口级**：模块可导入、常用 API 存在、常见路径行为正确；边界与偏差逐条写入[已知问题](已知问题.md) §3.3。
+
+### 决策摘要
+
+| 议题 | 决策 |
+|---|---|
+| 实现形态 | 纯 `.pyl` 优先；新原生模块默认 `.pil` 外置插件 |
+| `complex` | 不在核心引入；将来以 `.pil` 外置（Phase D，低优先级） |
+| `1j` 字面量 | **不支持**（保持语法错误），记入已知偏差 |
+| `hashlib` | `.pil` 外置（参考 CPython C 实现），核心零改动（Phase D） |
+| 序列化 | `serialize` 为唯一底座；**不实现 pickle/marshal** |
+| mimalloc | 构建期探测到即**默认全进程 override**；不引入 `mi_stl_allocator` |
+| `OrderedDict` | 已有实现，只补接口与测试 |
+| `property/classmethod/staticmethod/slice` | 真类型化，**优先实施（Phase A 首位）** |
+| `tarfile` | 暂缓 |
+| 高层网络/TLS | 以后做（`urllib/http/email/xml/ssl`） |
+| threading/进程兼容层、GUI、pip/venv | 明确不做 |
+
+---
+
+## 2. 现状盘点
+
+- **已提供**：45 个懒载脚本模块 + `_prelude`；原生公开模块 9 个 + 原生内核 10 个；`_ctypes.pil` 外置插件；`tests/suite` 实际覆盖约 48 个模块名。
+- **主要缺口不是单个库，而是共用底座**（见 §3）；整模块缺失集中在六簇：
+  1. 加密/哈希：`hashlib/hmac/secrets/binascii/uuid`（`zlib.crc32/adler32` 已有）；
+  2. 文件工具：`shutil/tempfile/glob/fnmatch/filecmp/stat/errno`；
+  3. 数据格式与文本：`struct/pickle/tomllib/configparser/pprint/string/textwrap/difflib`；
+  4. 网络高层：`urllib/http/email/xml/ipaddress/socketserver`（以后做）；
+  5. 并发兼容层：`threading/queue/concurrent.futures/multiprocessing`（不做）；
+  6. 开发工具：`unittest/doctest/ast/dis/tokenize/traceback/importlib`。
+- **已实现但缺关键 API**：`json` 无 `dump/load/Encoder/Decoder`；`datetime` 无 `date/time` 与 `strftime/strptime/isoformat`；`io` 无 `TextIOWrapper/BufferedReader`；`time.localtime` 返回普通 dict 而非 `struct_time`；`os` 无 `makedirs/scandir/urandom/realpath`；`sys` 缺 `implementation/intern/getrecursionlimit/flags` 等。
+
+---
+
+## 3. P0：共用基础能力缺口（按被依赖广度排序）
+
+| # | 底座能力 | 现状（证据） | 解锁的模块 |
+|---|---|---|---|
+| 1 | os 文件系统/熵源面 | 缺 `makedirs/scandir/urandom/strerror/cpu_count/realpath/access/chmod`（`src/runtime/stdlib.cpp` 的 `_os` 仅 22 个函数，`stdlib/os.pyl` 只加 `walk/fspath`） | `tempfile/shutil/glob/secrets/uuid/pathlib` |
+| 2 | time 结构/文本面 | 无 `struct_time`、`strftime/strptime/asctime/ctime`；`localtime/gmtime` 返回 dict（`src/runtime/stdlib.cpp:1492-1531`） | `logging` 的 datefmt、`calendar`、日期类库 |
+| 3 | 异常回溯基础设施 | `__traceback__` 仅字符串快照；无 `traceback/linecache`（[已知问题](已知问题.md) §3.1） | `logging.exception`、`unittest`、`warnings` 的文件/行号 |
+| 4 | io 文本/缓冲层 | 无 `TextIOWrapper/BufferedReader/BufferedWriter/RawIOBase`；File 无 `newline`；`io.open` 只是内建 `open` 别名（`stdlib/io.pyl`） | `csv/subprocess/unittest/zipfile/gzip/json.dump` |
+| 5 | 内建数值/字节方法 | `int.to_bytes/from_bytes/bit_length`、`bytearray.fromhex` 缺失（`src/runtime/methods.cpp` 无 `PK_INT/PK_FLOAT`） | `struct/hashlib/uuid/pickle`（pickle 不做，仍影响 struct/uuid） |
+| 6 | datetime 完整面 | 无 `date/time` 类；无 `isoformat/strftime/strptime/combine/replace`（`stdlib/datetime.pyl`） | `logging`、`calendar`、日期代码 |
+| 7 | sys 运行时元信息 | 缺 `implementation/intern/getrecursionlimit/setrecursionlimit/getrefcount/flags/dont_write_bytecode/stdlib_module_names/path_importer_cache`（`stdlib.cpp:2062-2187`） | `typing/annotationlib`、导入器风格代码 |
+| 8 | json 流式/对象面 | 仅 `dumps/loads`，无 `dump/load/Encoder/Decoder`（`stdlib.cpp:2244-2246`） | 配置/日志/序列化类库 |
+| 9 | 哈希/校验底座 | 无 `hashlib`、`binascii`；`zlib.crc32/adler32` 已有 | `hmac/secrets/uuid`、摘要类代码 |
+| 10 | 复制/归约协议 | 无 `copy/copyreg`、`__reduce_ex__` 约定 | `deepcopy`、`dataclasses.replace` |
+| 11 | 内省/导入底座 | `inspect` 仅 `getattr_static/isclass`；无 `importlib/pkgutil` | `unittest` 发现、装饰器/插件库 |
+| 12 | 文本工具层 | 无 `string/textwrap/pprint/reprlib/difflib` | `unittest` 断言 diff、`argparse` help、`traceback` |
+
+---
+
+## 4. 语言层
+
+### 4.1 property / classmethod / staticmethod / slice 真类型化（优先）
+
+- 现状：四者绑定为构造器/函数而非类型对象（[已知问题](已知问题.md) §3.2）；`isinstance`/`issubclass`/`type(x)`/子类化/`inspect.getattr_static` 等内省不成立。
+- 目标：建真实 Type 对象与方法表——
+  - `slice`：`start/stop/step`、`indices(len)`、`__repr__`、`__eq__`/`__hash__`（3.12+ 可哈希）；CPython 同口径**不可作为基类**；覆盖 `str/bytes/bytearray/list/tuple/array/memoryview/u32str` 下标路径。
+  - `property`：`fget/fset/fdel/__doc__`、`getter/setter/deleter`、`__get__/__set__/__delete__`；可作为基类。
+  - `classmethod`/`staticmethod`：`__func__`、`__get__`（类绑定/原函数返回）；可作为基类。
+- 关键点：属性查找中的特判改为按类型对象识别；`Class.attr` 仍经 `__get__` 返回计算值，`Class.__dict__['attr']` / `inspect.getattr_static` 返回对应类型实例；`super()`/MRO 下的绑定语义不变。
+- 改动面：`src/pyl.h`、`src/core/object.cpp`（类型对象、描述符分派、基类校验）、`src/runtime/methods.cpp`（方法表）、`src/runtime/runtime.cpp`（注册）、`src/core/repr.cpp`；约 350–700 行（slice 150–300，三个描述符 200–400）。
+- 验收：`type/isinstance/issubclass`、`Class.__dict__`、`getattr_static`、`property` 子类化、`slice` 不可子类化；删除[已知问题](已知问题.md) 对应条目并补 `tests/suite` 用例。
+
+### 4.2 complex：不在核心引入
+
+- 决策：核心不新增 `T_COMPLEX`；将来以 `.pil` 外置方式引入（§6.2），优先级放低。
+- **`1j` 字面量确定不支持**：词法器不新增虚数后缀，`1j` 保持现状（拆成 `1` + 名字 `j` → 语法错误）；写入[已知问题](已知问题.md)。
+- 若将来落地 `complex.pil`，复数只能通过 `complex(re, im)` 构造；`real/imag/conjugate`、算术、比较、`hash`、`repr`、`abs` 由插件实现。
+
+---
+
+## 5. 外置 `.pil` 策略
+
+### 5.1 定位
+
+- **新原生模块默认 `.pil` 外置**，不作为内置模块，便于后期独立升级（只换 DLL/SO，不动核心）。
+- 现有内置模块**本轮不迁移**；`_ctypes.pil` 保持既有形态。
+
+### 5.2 适合/不适合外置
+
+| 判定 | 模块 | 理由 |
+|---|---|---|
+| 适合 | `_base64`、`zlib`、未来的 `hashlib`/`complex`/`sqlite3`/`bz2`/`lzma` | 自包含、接口粗粒度、无 VM 值模型耦合（`complex` 除外，见 §6.2） |
+| 不适合 | `math/time/sys/json/gc/serialize/weakref/array/_os/_locale` | VM 值模型、引导期/prelude、任意 `Value` 遍历耦合 |
+| 不适合 | `_functools/_collections/_cProfile` | 微热函数，跨 DLL 间接调用不划算 |
+| 需评估、不推荐 | `_re/_csv/_decimal` | 原生对象/状态机/内建算术耦合；`.pil` 化需脚本前端重构 |
+
+### 5.3 `.pil` 的固有限制（写入文档，实施时必须遵守）
+
+- 单文件 `embed` 构建**不内嵌 `.pil`**（`build.sh` 只内嵌脚本标准库；`_ctypes.pil` 同款限制）。
+- 每平台单独构建/签名；插件 ABI 冻结在 v2（`pyl_ApiV1` 约 33 槽），扩展只能向后兼容。
+- 插件对象**默认不透明**：核心仅提供 `getattr/setattr/free` 钩子；算术、比较、`hash`、`repr`、下标、`abs`、真值均不识别 `T_PLUGIN`。
+- 宿主分配的指针不能交给插件 `free`（反之亦然）；`.pil` DLL 有自己的 CRT。
+- 7 步导入链中 `.pil` 是最后一步；入口符号为 `pyl_module_<name>`（`.` 换 `_`）。
+
+---
+
+## 6. Phase D 外置参考实现（低优先级）
+
+### 6.1 hashlib.pil（核心零改动）
+
+- 参考 CPython `_hashlib` 与算法实现；算法 vendor 到 `third_party/hashlib/`（MD5/SHA1/SHA256/SHA512），按现有约定接 `CMakeLists.txt`/`build.sh` 并做 SHA256 锁定。
+- 插件源码 `src/ext/hashlib/*.c`：仅包含 `host/pylua_ext.h`，导出 `pyl_module__hashlib`；有状态上下文用 `new_object` + `hooks->free`，`Native.user` 挂状态。
+- 脚本前端 `stdlib/hashlib.pyl`：`new`、digest 对象（`update/digest/hexdigest/copy`）、`pbkdf2_hmac` 形状层。
+- 边界：`raise` 只能 RuntimeError 或 `raise_value`；`str_data/bytes_data` 指针仅在下次 API 调用前有效；ABI 无 tuple/set 构造槽。
+- 依赖后置：`hmac`、`secrets`、`uuid` 随 `hashlib` 一起做。
+
+### 6.2 complex.pil（需核心协议扩展）
+
+- 参考 CPython `Objects/complexobject.c` 与 `Modules/cmathmodule.c`；插件承载 `__add__/__sub__/__mul__/__truediv__/__pow__`、`==`、`hash`、`repr`、`abs`、`real/imag/conjugate`。
+- **前置核心改动**：给 `pyl_obj_hooks` 追加数值协议钩子（arith/compare/hash/repr/abs/truth，按 `struct_size` 兼容扩展，不新增 `pyl_ApiV1` 槽），并在 `src/core/object.cpp`、`src/vm/vm.cpp`、`src/core/repr.cpp`、`src/runtime/runtime.cpp` 增加 `T_PLUGIN` 分派（约 300–600 行）。
+- **不实现 `1j`**；复数只能 `complex(re, im)` 构造。`cmath` 随 complex 后置。
+- 若暂不做协议扩展，`.pil` 复数只能作为不透明对象使用（不建议）。
+
+---
+
+## 7. mimalloc：探测到即默认全进程 override
+
+### 7.1 构建
+
+- CMake：`option(PYLUA_WITH_MIMALLOC AUTO)` + `pkg-config mimalloc` / `find_path` / `find_library`。
+- `build.sh`：`pkg-config --exists mimalloc` 或头文件 + 链接探测；失败静默回退并打印一行提示。
+- 找到时：
+  - 所有自有 C++ 编译单元注入 `-include mimalloc-new-delete.h`；
+  - 所有自有 C 单元（含 vendored `yyjson/miniz/libmpdec/libffi`）注入 `-include mimalloc-override.h`；
+  - 链接静态 `libmimalloc`（优先静态，避免多一个 DLL 部署项），并定义 `PYLUA_USE_MIMALLOC`。
+
+### 7.2 运行期
+
+- C 侧 `malloc/free/realloc/calloc` 由 override 头接管；`default_alloc` 保持原合同（此时 `malloc` 已是 `mi_malloc`）。
+- C++ 侧因 `-fno-exceptions`，需提供"失败即 abort"的 `operator new/delete`（含数组、`nothrow`、`align_val_t`），内部调 `mi_malloc/mi_free`。
+
+### 7.3 边界与风险
+
+- Windows 上 override 只覆盖 EXE 与静态链接库；`.pil` DLL 有自己的 CRT，不受宿主 override 影响——需审计"宿主分配/插件释放"路径（`new_bytes/new_str` 为拷贝；`_ctypes.pil` 的 `self` 同侧释放）。
+- 静态 libstdc++ 符号替换需确认无重复符号；调试工具/ASan 会失效或冲突。
+- 需核对 `realloc/strdup/posix_memalign/aligned_alloc` 的覆盖面。
+- 有/无 mimalloc 两种构建都必须能编译并通过测试。
+
+### 7.4 不引入 `mi_stl_allocator`
+
+- 全进程 override 已让 `std::allocator<T>` 走 mimalloc，显式 STL allocator 行为等价、收益为零。
+- 自定义 allocator 是容器类型的一部分，会扩散到宿主 API/跨 TU 边界（例如 `pylua_api.h` 的 `std::string`/`std::vector`），风险大于收益。
+- 仅保留为将来的性能调优选项：override 关闭 + 实测瓶颈 + 容器完全局限在单个 `.cpp` 时才考虑，且优先裸缓冲/`mi_heap_t`。
+
+---
+
+## 8. 其他既定项
+
+- **OrderedDict**：已有实现（`stdlib/collections.pyl:277`，含 `move_to_end/popitem`）；补 `__reversed__`、`copy`、`fromkeys`、与普通 dict 相等语义偏差记录 + 单测；无 C++ 改动。
+- **序列化**：`serialize` 为唯一底座（容器/bigint/bytes/Decimal/实例/循环引用；无协议版本参数）；**不实现 pickle/marshal**；未来如需要仅做 `serialize` 薄封装。
+- **暂缓**：`tarfile`。
+- **以后做**：`urllib/http/email/xml/ssl`（高层网络与 TLS）、`sqlite3/dbm/shelve`（需 C，单独立项）、`bz2/lzma`（需 C）。
+- **明确不做**：`threading/_thread/queue/multiprocessing/concurrent.futures` 兼容层（保留现有 `threads` 多 VM 模型）、GUI（`tkinter/turtle/curses`）、`pip/venv/ensurepip` 安装链、CPython `.pyd` 扩展 ABI。
+- **只做接口桩**：`ast/dis/tokenize/symtable` 与自研字节码强绑定，提供接口存在性并在文档标注不可用细节。
+
+---
+
+## 9. 分阶段实施
+
+### Phase A — 底座
+
+`property/classmethod/staticmethod/slice` 真类型化（优先）；内建数值/字节原语；os 面补全；`time` 拆 `_time` + `stdlib/time.pyl`；`sys` 元信息；`json` 拆 `_json` + `stdlib/json.pyl`；`io` 文本/缓冲包装；`errno/stat`；`traceback/linecache`；`copy/copyreg`；mimalloc 可选 override。
+
+### Phase B — 薄模块（纯 `.pyl`）
+
+`struct`（用 `array f/d` + `memoryview`，不依赖新浮点原语）、`binascii`、`string/textwrap/pprint/reprlib/difflib`、`glob/fnmatch/filecmp/shutil/tempfile`、`fractions/statistics/numbers`、`tomllib/configparser`、`calendar`、`platform/getopt/optparse/shlex/colorsys/getpass/sched`、`graphlib`、`zipapp`。
+
+### Phase C — 上层工具
+
+`inspect` 补 `signature/isfunction/ismodule/getmembers`；`importlib/pkgutil` 最小面；`unittest/doctest`；`logging` 真 `exc_info`/`datefmt`；`warnings` 文件名/行号；`argparse` help 用 `textwrap`。
+
+### Phase D — 外置库与以后
+
+`hashlib.pil` → `hmac/secrets/uuid`；`complex.pil` → `cmath`（无 `1j`）；以及 §8 的"以后做"清单。
+
+---
+
+## 10. C++ 改动规模
+
+| 项 | 核心自有 C++ 行数 | 备注 |
+|---|---|---|
+| `property/classmethod/staticmethod` 真类型化 | 200–400 | 描述符协议与类型对象 |
+| `slice` 一等类型 | 150–300 | 复用内部 `Slice` |
+| 内建数值/字节原语 | 200–400 | `methods.cpp`/`bigint.cpp` |
+| os/sys/time/json 小补丁 | 250–450 | `stdlib.cpp`/`runtime.cpp` |
+| mimalloc override | 150–300 | 构建注入 + `operator new/delete` |
+| `complex.pil` 协议钩子（若实施） | 300–600 | 不含 `1j` |
+| **合计（不含 complex.pil）** | **约 950–1,850** | 其余模块零 C++ |
+| hashlib.pil | 0（核心） | 插件 C 代码在 `src/ext/hashlib/`，不计核心 |
+| complex.pil 插件 C 代码 | — | 约 2,500–4,000 行外部代码 |
+
+---
+
+## 11. 验收与维护
+
+- **验收口径**：接口存在 + 常见路径行为对齐；不追求 CPython 全量测试通过。
+- **偏差记录**：逐条写入[已知问题](已知问题.md) §3.3（含 `1j` 不支持、complex 仅构造形式、各模块裁剪）。
+- **新模块/插件**：
+  - 脚本模块同步 `tools/embed_stdlib.py` 的 `LAZY` 名单；
+  - 新增 `tests/suite/NNN_<module>.pyl`（import + 代表 API 形状断言）；
+  - 更新[标准库说明](标准库说明.md)；
+  - 外置插件按[插件开发](插件开发.md)的 ABI 约定，并更新 `tests/doc_audit.pyl`。
+- **构建与测试**（Phase 开始时执行）：
+  1. `./build.sh release`（分别在有/无 mimalloc 环境）；
+  2. `build/tests.exe` 全量；
+  3. `build/pylua.exe --test-suite tests/suite`；
+  4. `./build.sh check`（trav_check R1–R24、指针卫生、R16/R17 对照）；
+  5. `examples/*.cpp` 宿主嵌入示例保持编译；
+  6. 端到端 `.py` 兼容冒烟脚本（`struct/shutil/hashlib/tempfile/glob/json/unittest` 常用 API）。
+- **插件 ABI**：扩展 `pyl_obj_hooks` 必须保证旧版 `.pil` 在 `struct_size` 判据下仍可加载。
+
+---
+
+## 12. 参考
+
+- [已知问题](已知问题.md) — 现存缺陷、非目标与语义偏差
+- [标准库说明](标准库说明.md) — 三层架构与模块全量参考
+- [插件开发](插件开发.md) — `.pil` ABI、入口符号与构建方式
+- [语言规范](语言规范.md) — 内建类型/方法面
+- CPython 3.15.2 源码：`C:\Python\Python-3.15.2-src`（`Lib/`、`Objects/complexobject.c`、`Modules/cmathmodule.c`、`Modules/_hashopenssl.c` 等）
