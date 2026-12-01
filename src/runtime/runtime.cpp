@@ -1169,27 +1169,7 @@ static Value n_format(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* spec = nargs >= 2 && v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_STR ? (Str*)v_ptr(ARG(1)) : pyl_str_new(vm, "", 0, false);
   return v_ptrv(format_value(vm, ARG(0), spec));
 }
-static Value n_slice(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  int64_t v[3] = {0, 0, 1};
-  uint8_t flags = 0;
-  // Python 位置约定：slice(stop) / slice(start, stop[, step])
-  if (nargs == 1) {
-    if (ARG(0) != VAL_NONE) {
-      flags |= 2;  // 单参 = stop
-      if (!v_as_int64(vm, ARG(0), &v[1]))
-        pyl_error(vm, EXC_TYPE, "slice indices must be integers or None");
-    }
-    return v_ptrv(pyl_new_slice(vm, flags, v[0], v[1], v[2]));
-  }
-  int n = nargs < 3 ? nargs : 3;
-  for (int i = 0; i < n; i++) {
-    if (ARG(i) == VAL_NONE) continue;
-    flags |= (uint8_t)(1 << i);
-    if (!v_as_int64(vm, ARG(i), &v[i]))
-      pyl_error(vm, EXC_TYPE, "slice indices must be integers or None");
-  }
-  return v_ptrv(pyl_new_slice(vm, flags, v[0], v[1], v[2]));
-}
+// slice 不再注册 native：类型对象暴露到 builtins，构造移 prim_type_call PK_SLICE（range/type 同病理同修）
 
 // ---------------- 惰性原生迭代器 ----
 // map/filter/zip/iter(callable, sentinel) 共用 T_NATITER 载体（结构注见 pyl.h）。
@@ -3157,7 +3137,6 @@ void rt_register_core(VM& vm) {
   reg_native(vm, "hash", n_hash);
   reg_native(vm, "id", n_id);
   reg_native(vm, "format", n_format);
-  reg_native(vm, "slice", n_slice);
   reg_native(vm, "iter", n_iter);
   reg_native(vm, "next", n_next);
   reg_native(vm, "callable", n_callable);
@@ -3477,6 +3456,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
       {PK_SET, "set"}, {PK_BYTES, "bytes"}, {PK_BYTEARRAY, "bytearray"},
       {PK_U32STR, "u32str"},
       {PK_MEMVIEW, "memoryview"},  // 本次轮
+      {PK_SLICE, "slice"},         // 一等类型化轮：类型对象暴露（构造走 prim_type_call）
     };
     for (auto& e : PT)
       dict_set_str(*vm, vm->builtins, pyl_str_c(*vm, e.name), v_ptrv(vm->prim_types[e.k]));

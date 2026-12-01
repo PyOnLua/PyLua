@@ -188,9 +188,9 @@ static uint64_t range_count(Range* r) {
 Value pyl_len_val(VM& vm, uint64_t n) {
   return n <= (uint64_t)INT64_MAX ? pyl_int(vm, (int64_t)n) : v_ptrv(bi_from_u64(vm, n));
 }
-Slice* pyl_new_slice(VM& vm, uint8_t flags, int64_t lo, int64_t hi, int64_t st) {
+Slice* pyl_new_slice(VM& vm, Value start, Value stop, Value step) {
   Slice* s = (Slice*)gc_alloc(vm, T_SLICE, sizeof(Slice));
-  s->flags = flags; s->lo = lo; s->hi = hi; s->st = st;
+  s->start = start; s->stop = stop; s->step = step;
   return s;
 }
 
@@ -880,7 +880,8 @@ constexpr uint32_t DICT_TOMB = 0xFFFFFFFF;  // 索引表墓碑
 static inline bool key_needs_memo(Value k) {
   if (!v_is_ptr(k)) return false;
   uint8_t t = v_ptr(k)->tt;
-  return t == T_INSTANCE || t == T_TUPLE || t == T_SET || t == T_DECIMAL;
+  return t == T_INSTANCE || t == T_TUPLE || t == T_SET || t == T_DECIMAL ||
+         t == T_SLICE;  // slice 三槽位可为任意值（3.12+ 不收窄）——分量 __hash__ 可能跑用户代码
 }
 static inline uint64_t* dict_memo(Dict* d) {  // nullptr=无备注区
   return d->generic ? (uint64_t*)(d->entries + d->ecap) : nullptr;
@@ -1395,6 +1396,17 @@ uint64_t pyl_hash(VM& vm, Value v) {
       m->hash_ok = 1;
       return m->hash;
     }
+    case T_SLICE: {  // 三分量哈希（CPython 3.12+ 可哈希；槽位任意值——分量可能跑用户 __hash__）
+      Slice* s = (Slice*)o;
+      PinGuard ps(vm, v);  // 分量 __hash__ 可能清空持有容器并 GC
+      uint64_t h = 1469598103934665603ull;
+      Value cs[3] = {s->start, s->stop, s->step};
+      for (int i = 0; i < 3; i++) {  // nokeep: 逐分量递归求哈希，只产出整数（tuple 同型 FNV）
+        h ^= pyl_hash(vm, cs[i]);
+        h *= 1099511628211ull;
+      }
+      return (uint32_t)(h ^ (h >> 32));
+    }
     default: return hash_plain(vm, v);  // str/int64/bigint/range/bytes/u32str + identity 族
   }
 }
@@ -1598,6 +1610,14 @@ bool pyl_eq(VM& vm, Value a, Value b) {
     case T_RANGE: {
       Range* x = (Range*)oa, * y = (Range*)ob;
       return x->start == y->start && x->stop == y->stop && x->step == y->step;
+    }
+    case T_SLICE: {  // 三分量逐一 ==（CPython slice_richcompare 打包 (start,stop,step) 元组同型；
+                     // 非 slice 恒 False——槽位任意值，分量相等可跑用户 __eq__）
+      if (ob->tt != T_SLICE) return false;
+      Slice* x = (Slice*)oa, * y = (Slice*)ob;
+      PinGuard pa(vm, a), pb(vm, b);
+      return pyl_eq(vm, x->start, y->start) && pyl_eq(vm, x->stop, y->stop) &&
+             pyl_eq(vm, x->step, y->step);
     }
     case T_ARRAY: {
       if (ob->tt != T_ARRAY) return false;  // array == 非 array 恒 False（CPython 同）
@@ -1875,6 +1895,19 @@ int pyl_cmp(VM& vm, Value a, Value b, uint8_t cmpop) {
         na = len_of(a);
         nb = len_of(b);
         return na < nb ? -1 : na > nb ? 1 : 0;
+      }
+      case T_SLICE: {  // (start, stop, step) 分量元组字典序（CPython slice_richcompare 打包元组同型；
+                       // 分量可跑用户 __eq__/比较 dunder——先拷出钉住）
+        Slice* sa = (Slice*)v_ptr(a), * sb = (Slice*)v_ptr(b);
+        PinGuard pa(vm, a), pb(vm, b);
+        PinGuard pea(vm, VAL_NONE), peb(vm, VAL_NONE);
+        Value ca1[3] = {sa->start, sa->stop, sa->step}, cb1[3] = {sb->start, sb->stop, sb->step};
+        for (int i = 0; i < 3; i++) {  // nokeep: 逐分量比较，只取结果
+          pea.rebind(ca1[i]);
+          peb.rebind(cb1[i]);
+          if (!pyl_eq(vm, ca1[i], cb1[i])) return pyl_cmp(vm, ca1[i], cb1[i]);
+        }
+        return 0;
       }
       default: break;
     }
@@ -2392,6 +2425,12 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
     }
     if (o->tt == T_MEMVIEW) {  // 数据 getset（本次轮；未命中落方法表）
       if (mv_getset(vm, (MemView*)o, name, out)) return true;
+    }
+    if (o->tt == T_SLICE) {  // start / stop / step（槽位原样存）；其余名落方法表
+      Slice* s = (Slice*)o;
+      if (str_eq(name, pyl_str_c(vm, "start"))) { *out = s->start; return true; }
+      if (str_eq(name, pyl_str_c(vm, "stop"))) { *out = s->stop; return true; }
+      if (str_eq(name, pyl_str_c(vm, "step"))) { *out = s->step; return true; }
     }
     if (o->tt == T_NATIVE || o->tt == T_BOUND) {  // 内建函数 / 绑定方法的名字（与 pyl_getattr 同序）
       if (dunder_name(name, 7) &&
@@ -3062,12 +3101,12 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       }
       pyl_error(vm, EXC_ATTRIBUTE, "'%s' object has no attribute '%s'", tn, name->data);
     }
-    if (o->tt == T_SLICE) {  // slice 对象的 start / stop / step（没给的为 None——CPython 同）
+    if (o->tt == T_SLICE) {  // slice 的 start / stop / step（槽位原样存——3.12+ 不收窄）；
+                             // 其余名不在此报错，落方法表（indices 等）/ 尾部 AttributeError
       Slice* s = (Slice*)o;
-      if (str_eq(name, pyl_str_c(vm, "start"))) return (s->flags & 1) ? pyl_int(vm, s->lo) : VAL_NONE;
-      if (str_eq(name, pyl_str_c(vm, "stop"))) return (s->flags & 2) ? pyl_int(vm, s->hi) : VAL_NONE;
-      if (str_eq(name, pyl_str_c(vm, "step"))) return (s->flags & 4) ? pyl_int(vm, s->st) : VAL_NONE;
-      pyl_error(vm, EXC_ATTRIBUTE, "'slice' object has no attribute '%s'", name->data);
+      if (str_eq(name, pyl_str_c(vm, "start"))) return s->start;
+      if (str_eq(name, pyl_str_c(vm, "stop"))) return s->stop;
+      if (str_eq(name, pyl_str_c(vm, "step"))) return s->step;
     }
     if (o->tt == T_WRAPPER) {
       // 脚本级 property：@x.setter / @x.getter 经绑定原生返回新 Wrapper
@@ -3315,6 +3354,11 @@ void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
       dec_ctx_setattr(vm, (DecCtx*)o, name, v);
       return;
     }
+    if (o->tt == T_SLICE) {  // start / stop / step 只读 getset（CPython 同文案）；其余名落尾部报错
+      if (str_eq(name, pyl_str_c(vm, "start")) || str_eq(name, pyl_str_c(vm, "stop")) ||
+          str_eq(name, pyl_str_c(vm, "step")))
+        pyl_error(vm, EXC_ATTRIBUTE, "readonly attribute");
+    }
     if (o->tt == T_INSTANCE) {
       Instance* in = (Instance*)o;
       // 实例级 __setattr__（CPython slot_tp_setattro 写侧）：类型 MRO 上自定义了才分派。
@@ -3417,6 +3461,11 @@ void pyl_inst_delattr_generic(VM& vm, Value obj, Str* name) {
 void pyl_delattr(VM& vm, Value obj, Str* name) {
   if (v_is_ptr(obj)) {
     GCObject* o = v_ptr(obj);
+    if (o->tt == T_SLICE) {  // 同 set 侧：start / stop / step 只读 getset（CPython 同文案）
+      if (str_eq(name, pyl_str_c(vm, "start")) || str_eq(name, pyl_str_c(vm, "stop")) ||
+          str_eq(name, pyl_str_c(vm, "step")))
+        pyl_error(vm, EXC_ATTRIBUTE, "readonly attribute");
+    }
     if (o->tt == T_INSTANCE) {
       Instance* in = (Instance*)o;
       // 实例级 __delattr__（CPython slot_tp_setattro 删侧）：分派口径同 pyl_setattr 写侧
@@ -3464,12 +3513,29 @@ void pyl_delattr(VM& vm, Value obj, Str* name) {
 }
 
 // ---------------- 切片规约 ----
+// 槽位解包（CPython _PyEval_SliceIndex 同口径）：None=方向缺省；其余须 int（v_as_int64——
+// int48/bool/T_INT64；float 恒拒——CPython 走 __index__ 亦拒，BigInt 为文档化偏差）；
+// step 0 使用期报 ValueError（构造不拦——3.12+ 槽位原样存）。所有切片消费方都经此处解包。
 static void slice_bounds(VM& vm, int64_t len, Slice* s, int64_t* out_lo, int64_t* out_hi, int64_t* out_st) {
-  int64_t step = (s->flags & 4) ? s->st : 1;
-  if (step == 0) pyl_error(vm, EXC_VALUE, "slice step cannot be zero");
+  static const char* MUST_INT = "slice indices must be integers or have an __index__ method";
+  int64_t step = 1;
+  if (!v_is_none(s->step)) {
+    if (!v_as_int64(vm, s->step, &step)) pyl_error(vm, EXC_TYPE, "%s", MUST_INT);
+    if (step == 0) pyl_error(vm, EXC_VALUE, "slice step cannot be zero");
+  }
   int64_t lo, hi;
-  if (s->flags & 1) { lo = s->lo; if (lo < 0) lo += len; } else lo = (step > 0) ? 0 : len - 1;
-  if (s->flags & 2) { hi = s->hi; if (hi < 0) hi += len; } else hi = (step > 0) ? len : -1;
+  if (v_is_none(s->start)) {
+    lo = (step > 0) ? 0 : len - 1;
+  } else {
+    if (!v_as_int64(vm, s->start, &lo)) pyl_error(vm, EXC_TYPE, "%s", MUST_INT);
+    if (lo < 0) lo += len;
+  }
+  if (v_is_none(s->stop)) {
+    hi = (step > 0) ? len : -1;
+  } else {
+    if (!v_as_int64(vm, s->stop, &hi)) pyl_error(vm, EXC_TYPE, "%s", MUST_INT);
+    if (hi < 0) hi += len;
+  }
   if (step > 0) {
     if (lo < 0) lo = 0;
     if (lo > len) lo = len;
@@ -3482,6 +3548,15 @@ static void slice_bounds(VM& vm, int64_t len, Slice* s, int64_t* out_lo, int64_t
     if (hi > len - 1) hi = len - 1;
   }
   *out_lo = lo; *out_hi = hi; *out_st = step;
+}
+
+// slice.indices(length)（CPython slice.indices 同型）：复用上方钳位规约，返回 (start, stop, step)。
+// 调用方已校验 length 为非负 int。
+Value pyl_slice_indices(VM& vm, Slice* s, int64_t len) {
+  int64_t lo, hi, st;
+  slice_bounds(vm, len, s, &lo, &hi, &st);
+  Value items[3] = {pyl_int(vm, lo), pyl_int(vm, hi), pyl_int(vm, st)};
+  return v_ptrv(pyl_new_tuple(vm, items, 3));
 }
 
 // 切片元素个数

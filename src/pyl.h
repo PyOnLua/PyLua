@@ -184,7 +184,9 @@ struct Dict      { GCObject h; Entry* entries; uint32_t ecap; uint32_t esize; ui
 // version：内容版本（set/del ++），内联缓存失效依据
 struct Tuple     { GCObject h; uint32_t len; uint32_t hash; uint8_t hash_ok; Value items[]; };
 struct Range     { GCObject h; int64_t start, stop, step; };
-struct Slice     { GCObject h; uint8_t flags; int64_t lo, hi, st; };  // flags: 1 has_lo 2 has_hi 4 has_st
+// slice：三槽位为脚本 Value 原样存（CPython 3.12+ 构造不收窄：None=缺省，其余任意值——
+// 下标/indices 使用期才按 int 解包；GC trav 挂三槽）。
+struct Slice     { GCObject h; Value start, stop, step; };
 struct Upvalue   { GCObject h; Value* slot; Value closed; Upvalue* next_open; };
 struct UpvalDesc { Str* name; uint8_t instack; uint8_t idx; };
 // hend：handler 区间终点（RERAISE 后合并点）。
@@ -780,7 +782,8 @@ void     dict_set_str(VM& vm, Dict* d, Str* k, Value v);
 bool     dict_del_str(VM& vm, Dict* d, Str* k);
 int32_t  dict_find_index_str(VM& vm, Dict* d, Str* k);
 Range*  pyl_new_range(VM& vm, int64_t a, int64_t b, int64_t step);
-Slice*  pyl_new_slice(VM& vm, uint8_t flags, int64_t lo, int64_t hi, int64_t st);
+Slice*  pyl_new_slice(VM& vm, Value start, Value stop, Value step);
+Value   pyl_slice_indices(VM& vm, Slice* s, int64_t len);  // slice.indices(length)（CPython AdjustIndices 同型）
 Set*    pyl_new_set(VM& vm, bool frozen);
 Set*    pyl_new_set_tmp(VM& vm, bool frozen);
 bool    set_add(VM& vm, Set* s, Value v);      // 已存在返回 false
