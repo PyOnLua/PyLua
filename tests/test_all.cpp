@@ -4,6 +4,9 @@
 #include "pyl.h"
 #include "core/strfind.h"     // str 搜索原语（2026-11-28 fastsearch 移植对拍）
 #include "host/pylua_api.h"   // 嵌入 API（Engine hold 根表单测，v0.13）
+#ifdef PYL_USE_MIMALLOC
+#include <mimalloc.h>         // 可选分配器后端（build.sh MIMALLOC=1）
+#endif
 #include <filesystem>         // stdlib 目录枚举（.plc 全量往返）
 #include <cstdio>
 #include <cstring>
@@ -3682,6 +3685,46 @@ static void test_str_to_double_nul() {
   mark("[sdnul] done\n");
 }
 
+// 可选全进程分配器覆盖（mimalloc 3.7.2，MIMALLOC=1）：malloc / new / STL / VM 同源。
+// 默认档不链接 mimalloc，本用例无覆盖可断言（保证用例名在两种构建下都存在）。
+static void test_allocator_backend() {
+  mark("[alloc] enter\n");
+#ifdef PYL_USE_MIMALLOC
+  void* p = std::malloc(64);
+  CHECK(p != nullptr && mi_is_in_heap_region(p));
+  std::free(p);
+
+  int* q = new int[16];                    // operator new
+  CHECK(q != nullptr && mi_is_in_heap_region(q));
+  delete[] q;
+
+  std::vector<char> v(1u << 20);           // STL 堆路径（超过 SSO/小对象）
+  CHECK(mi_is_in_heap_region(v.data()));
+  std::string s(1u << 20, 'x');
+  CHECK(mi_is_in_heap_region(s.data()));
+
+  char* d = strdup("mimalloc");            // 覆盖 strdup（zip.cpp 依赖同源释放）
+  CHECK(d != nullptr && mi_is_in_heap_region(d));
+  std::free(d);
+
+  VM* vm = vm_create();                    // 初栈即经 VM::alloc_fn 缺省分配器
+  CHECK(vm != nullptr);
+  if (vm) {
+    CHECK(vm->main_co.stack != nullptr && mi_is_in_heap_region(vm->main_co.stack));
+    vm_destroy(vm);
+  }
+
+  // 外来（CRT 私有堆）指针回落：libstdc++ 的 current_path 内部用 CRT 缓冲，
+  // 经全局 free 释放时必须回到 CRT，而不是 mi_free（跨堆崩溃即此路径暴露）
+  std::error_code fec;
+  std::string cwd = std::filesystem::current_path(fec).string();
+  CHECK(!fec && !cwd.empty());
+#else
+  mark("[alloc] default build (no override)\n");
+#endif
+  mark("[alloc] done\n");
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
@@ -3756,6 +3799,7 @@ int main(int argc, char** argv) {
     {"spawn_oom_cleanup", test_spawn_oom_cleanup},
 #endif
     {"str_to_double_nul", test_str_to_double_nul},
+    {"allocator_backend", test_allocator_backend},
     {"plc_call_bzero", test_plc_call_bzero},
     {"plc_tailcall_last", test_plc_tailcall_last},
     {"locale_float", test_locale_float},

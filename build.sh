@@ -5,6 +5,7 @@
 #   + 嵌入示例门禁（examples/*.cpp 编译运行）
 # 用法：./build.sh [release|debug|apicheck|trace] [embed]（embed = 内嵌标准库，见下方「内嵌标准库」段）
 # 依赖：yyjson 0.13.0 + miniz 3.1.2 + libmpdec 2.5.1（vendored，构建期校验；见 third_party/*/README.md）
+# 可选：MIMALLOC=1 编 mimalloc 3.7.2 为独立覆盖库并链接（全进程 malloc/free + C++ new/delete）
 # （libuv 曾于 v0.7 引入、v0.8.1 移除——asyncio 为纯脚本无栈实现，无外部 I/O 依赖）
 # 
 # 事后压缩exe/dll等，这里仅做记录
@@ -17,6 +18,11 @@ CXX="${CXX:-g++}"
 CC_="${CC:-gcc}"
 MODE="${1:-release}"   # release | debug | apicheck | trace
 EMBED="${2:-}"         # embed = 内嵌标准库；缺省空 = 纯文件装载（缺省形态）
+MIMALLOC="${MIMALLOC:-0}"  # 1 = 启用 mimalloc 3.7.2 全进程分配器覆盖（third_party/mimalloc）
+case "$MIMALLOC" in
+  0|1) ;;
+  *) echo "usage: MIMALLOC=0|1 ./build.sh [release|debug|apicheck|trace|check] [embed]" >&2; exit 1 ;;
+esac
 case "$MODE" in
   release|debug|apicheck|trace|check) ;;
   *) echo "usage: ./build.sh [release|debug|apicheck|trace|check] [embed]" >&2; exit 1 ;;
@@ -67,7 +73,8 @@ elif [ -f src/runtime/prelude_src.inc ]; then
   echo "note: src/runtime/prelude_src.inc 存在但被忽略（内嵌须显式 ./build.sh $MODE embed）"
 fi
 
-SRC=$(find src -name '*.cpp' | sort)
+# 内核源集不含可选分配器覆盖适配 TU（它只编进 build/libmimalloc.a，见下方 MIMALLOC 段）
+SRC=$(find src -name '*.cpp' ! -name 'mimalloc_override.cpp' | sort)
 mkdir -p build build/obj build/tmp   # build/tmp：suite 155/160 的 os.mkdir 暂存父目录（非递归）
 # v0.15 stdlib 文件库发现位：脚本标准库源头 = 仓库 stdlib/（每模块一个 .pyl）；
 # 构建后拷入 build/Lib——可执行经 <exe>/Lib 槽命中（CWD 无关），部署=可执行+Lib 同放
@@ -118,13 +125,35 @@ for s in "$MPD"/*.c; do
   MPD_OBJS="$MPD_OBJS $o"
 done
 
+# ---- 可选：mimalloc 3.7.2 全进程分配器覆盖（MIMALLOC=1）----
+# 编成独立静态库 build/libmimalloc.a：上游单 TU（mi_* 实现，不带 MI_MALLOC_OVERRIDE）
+# + 适配 TU（malloc/free/new/delete 导出；外来指针回落 CRT）。链接后模块内分配全走
+# mimalloc。不并入 libpylua.a——外部依赖按需链接；embed-kit 随包提供该库。
+# 适配细节与 Windows/CRT 边界见 src/ext/mimalloc_override.cpp 头注。
+MIM_LIB=""
+if [ "$MIMALLOC" = "1" ]; then
+  MIM=third_party/mimalloc
+  if ! (cd "$MIM" && sha256sum -c MANIFEST.sha256 --quiet); then
+    echo "FATAL: mimalloc vendored tree checksum mismatch ($MIM/MANIFEST.sha256)"; exit 1
+  fi
+  "$CC_" $OPT -std=c11 -DNDEBUG -I"$MIM/include" -c "$MIM/src/static.c" -o build/mimalloc_impl.o
+  "$CXX" $OPT -std=c++20 -I"$MIM/include" -c src/ext/mimalloc_override.cpp -o build/mimalloc_override.o
+  ar rcs build/libmimalloc.a build/mimalloc_impl.o build/mimalloc_override.o
+  MIM_LIB="build/libmimalloc.a"
+  CXXFLAGS="$CXXFLAGS -DPYL_USE_MIMALLOC=1"
+  INC="$INC -I$MIM/include"
+fi
 
-echo "== PyLua build ($MODE, $CXX; yyjson 0.13.0, miniz 3.1.2) =="
+MIM_DESC=""
+if [ "$MIMALLOC" = "1" ]; then MIM_DESC=", mimalloc 3.7.2"; fi
+echo "== PyLua build ($MODE, $CXX; yyjson 0.13.0, miniz 3.1.2$MIM_DESC) =="
 # 平台网络库：aio.cpp（IOCP/epoll/kqueue/select）；Windows 仅环回监听（安全默认）
 case "$("$CC_" -dumpmachine)" in
   *mingw*|*windows*) NET_LIBS="-lws2_32"; MINGW=1 ;;
   *)                NET_LIBS="";        MINGW=0 ;;
 esac
+# mimalloc 在 POSIX 需 pthread（Windows 无需额外库；POSIX 形态见 third_party/mimalloc/README.md）
+if [ "$MIMALLOC" = "1" ] && [ "$MINGW" = 0 ]; then NET_LIBS="$NET_LIBS -lpthread"; fi
 
 # ---- 内核对象化编译（一次；-fPIC 兼顾静态/动态库两形态）----
 for f in $SRC; do
@@ -133,10 +162,10 @@ for f in $SRC; do
 done
 OBJS=$(find build/obj -name '*.o' | sort)
 
-# ---- 三可执行（链接同一组对象）----
-$CXX $CXXFLAGS $INC -o build/pylua  cli/pylua_main.cpp  $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $NET_LIBS
-$CXX $CXXFLAGS $INC -o build/pyluac cli/pyluac_main.cpp $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $NET_LIBS
-$CXX $CXXFLAGS $INC -o build/tests  tests/test_all.cpp  $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $NET_LIBS
+# ---- 三可执行（链接同一组对象；mimalloc 仅按需追加，不进 libpylua.a）----
+$CXX $CXXFLAGS $INC -o build/pylua  cli/pylua_main.cpp  $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $MIM_LIB $NET_LIBS
+$CXX $CXXFLAGS $INC -o build/pyluac cli/pyluac_main.cpp $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $MIM_LIB $NET_LIBS
+$CXX $CXXFLAGS $INC -o build/tests  tests/test_all.cpp  $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $MIM_LIB $NET_LIBS
 
 # ---- ctypes 二进制底座插件 _ctypes.pil（2026-11-23 轮）：libffi 3.4.8 vendored ----
 # 剪枝集见 third_party/libffi/README.md：Win x64 = ffiw64.c+win64.S（ffi64.c 在 win
@@ -172,15 +201,17 @@ if [ "$MINGW" = 1 ]; then DEMO_EXT=dll; else DEMO_EXT=so; fi
 "$CC_" $OPT -shared -fPIC tests/ctypes_demo.c -o "build/Lib/ctypes_demo.$DEMO_EXT"
 
 # ---- 嵌入分发：静态库 + 动态库（第三方宿主两种引入形态）----
+# 先删旧档：ar rcs 只替换同名成员，源集变化留下的陈旧成员不会被移除
+rm -f build/libpylua.a
 ar rcs build/libpylua.a $OBJS build/yyjson.o build/miniz.o $MPD_OBJS
 if [ "$MINGW" = 1 ]; then
   # DLL 自含 CRT（-static-libgcc -static-libstdc++）免目标机装运行时；默认可见性全导出
   $CXX -shared -fPIC $OPT -static-libgcc -static-libstdc++ \
-      -o build/pylua.dll $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $NET_LIBS \
+      -o build/pylua.dll $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $MIM_LIB $NET_LIBS \
       -Wl,--out-implib,build/libpylua.dll.a
   DYLIB="pylua.dll"
 else
-  $CXX -shared -fPIC $OPT -o build/libpylua.so $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $NET_LIBS
+  $CXX -shared -fPIC $OPT -o build/libpylua.so $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $MIM_LIB $NET_LIBS
   DYLIB="libpylua.so"
 fi
 
@@ -194,19 +225,31 @@ cp src/host/pylua_api.h src/host/pylua_ext.h "$KIT/include/host/"
 cp build/libpylua.a "$KIT/lib/"
 cp "build/$DYLIB" "$KIT/lib/"
 [ "$MINGW" = 1 ] && cp build/libpylua.dll.a "$KIT/lib/"
+# 可选覆盖库随包（MIMALLOC=1）：宿主自行决定是否链接（不链接即普通 CRT 堆）
+if [ "$MIMALLOC" = "1" ]; then cp build/libmimalloc.a "$KIT/lib/"; fi
 # v0.15 脚本标准库随包（.pyl 源；含 _prelude.pyl）。kit 内目录名用 stdlib/——
 # 🔴 Win 大小写不敏感，"Lib" 与 lib/（库存放）同目录会混装
 mkdir -p "$KIT/stdlib" && cp stdlib/*.pyl "$KIT/stdlib/"
 # _ctypes.pil 随包（ctypes 二进制底座；外置文件依赖——embed 单文件形态不含，文档明示）
 cp build/Lib/_ctypes.pil "$KIT/stdlib/"
+MIM_KIT_NOTE=""
+MIM_KIT_LIB=""
+if [ "$MIMALLOC" = "1" ]; then
+  MIM_KIT_NOTE="本包为 MIMALLOC=1 构建：lib/libmimalloc.a 是全进程分配器覆盖库
+（malloc/calloc/realloc/free/strdup 与 C++ new/delete → mimalloc 3.7.2）。
+静态链接示例已追加它；不链接则 libpylua.a 仍走系统 CRT 堆（库本身不依赖 mimalloc）。
+动态库已内含覆盖，仅作用于 DLL 内部；宿主若也要全量覆盖，请改用静态链接。"
+  MIM_KIT_LIB=" lib/libmimalloc.a"
+fi
 cat > "$KIT/README.md" <<EOF
 # PyLua embed-kit（v0.14.0）
 
 第三方 C++ 宿主嵌入包。本包自含（静态库内已链 yyjson/miniz/libmpdec；动态库另自含 CRT）。
+$MIM_KIT_NOTE
 
 ## 静态链接
 
-    g++ -std=c++20 my_app.cpp -Iinclude lib/libpylua.a -lws2_32 -static-libgcc -static-libstdc++
+    g++ -std=c++20 my_app.cpp -Iinclude lib/libpylua.a$MIM_KIT_LIB -lws2_32 -static-libgcc -static-libstdc++
 
 （POSIX 去 -lws2_32/-static-*）
 
@@ -246,7 +289,7 @@ EOF
 # ---- 嵌入示例门禁（编译 + 运行；链接 build/libpylua.a 兼作静态库门禁）----
 for demo in embed_demo stlconv_demo trycall_demo asyncio_embed_demo asyncio_host_demo vmcycle_demo apiguard_demo; do
   $CXX $CXXFLAGS $INC -o "build/$demo" "examples/$demo.cpp" \
-      build/libpylua.a $NET_LIBS -static-libgcc -static-libstdc++
+      build/libpylua.a $MIM_LIB $NET_LIBS -static-libgcc -static-libstdc++
   "./build/$demo" | grep -q "OK" && echo "example $demo: OK"
 done
 
