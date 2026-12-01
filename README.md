@@ -2,7 +2,7 @@
 
 **语法像 Python、内核像 Lua 的轻量脚本语言**——以 Lua 5.4/5.5 风格的寄存器虚拟机承载精简的 Python 3 语义。C++20 实现（核心 `-fno-exceptions -fno-rtti`），当前版本 `0.14.0`。
 
-- **内嵌三方依赖**（vendored SHA256 锁定）：`yyjson 0.13.0`（json）、`miniz 3.1.2`（zlib / `.plz` 归档）、`libmpdec 2.5.1`（decimal）、`libffi 3.4.8`（外置 `_ctypes.pil`）。
+- **内嵌三方依赖**（vendored SHA256 锁定）：`yyjson 0.13.0`（json）、`miniz 3.1.2`（zlib / `.plz` 归档）、`libmpdec 2.5.1`（decimal）、`libffi 3.4.8`（外置 `_ctypes.pil`）；可选 `mimalloc 3.7.2`（全进程分配器覆盖，需显式开启）。
 
 > **[使用说明](docs/使用说明.md)** · [语言规范](docs/语言规范.md) · [标准库说明](docs/标准库说明.md) · [字节码规范](docs/字节码规范.md) · [内存管理](docs/内存管理.md) · [编码规范](docs/编码规范.md) · [嵌入指南](docs/嵌入指南.md) · [插件开发](docs/插件开发.md) · [已知问题](docs/已知问题.md)
 
@@ -20,7 +20,7 @@
 ./build/tests                         # C++ 内核单元测试
 ```
 
-可选构建档位：`debug`、`apicheck`、`trace`；附加第二参数 `embed` 可生成内嵌标准库构建。
+可选构建档位：`debug`、`apicheck`、`trace`；附加第二参数 `embed` 可生成内嵌标准库构建；`MIMALLOC=1 ./build.sh ...` 启用可选全进程分配器覆盖 mimalloc 3.7.2（默认关闭；链接覆盖库后 malloc/free 与 C++ new/delete 全走 mimalloc）。
 
 ## 语言示例
 

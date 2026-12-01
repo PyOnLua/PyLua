@@ -5,6 +5,8 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 file(GLOB_RECURSE PYL_SRC CONFIGURE_DEPENDS src/*.cpp)
+# 可选分配器覆盖适配 TU 不进内核（只在 PYL_USE_MIMALLOC 时编入 mimalloc_override）
+list(REMOVE_ITEM PYL_SRC ${CMAKE_SOURCE_DIR}/src/ext/mimalloc_override.cpp)
 
 # ---- v0.15 stdlib 文件库发现位：构建目录 Lib/（可执行经 <exe>/Lib 槽命中，CWD 无关；
 # 与 build.sh 同产物语义——脚本标准库源头 = 仓库 stdlib/，缺省不内嵌进二进制）----
@@ -38,6 +40,31 @@ endif()
 add_library(miniz STATIC ${MZ_C})
 target_include_directories(miniz PUBLIC ${CMAKE_SOURCE_DIR}/third_party/miniz)
 
+# ---- 可选：mimalloc 3.7.2 全进程分配器覆盖（third_party vendored；默认 OFF）----
+# 独立静态库 mimalloc_override：上游单 TU（mi_* 实现）+ 适配 TU（malloc/free/new/delete
+# 导出；外来 CRT 指针回落）。链接后模块内分配全走 mimalloc。不并入 pylua_core。
+# build.sh 用 MIMALLOC=1 同口径；适配细节见 src/ext/mimalloc_override.cpp 头注。
+option(PYL_USE_MIMALLOC "Link vendored mimalloc 3.7.2 as whole-process allocator override" OFF)
+if(PYL_USE_MIMALLOC)
+  set(MIM_DIR ${CMAKE_SOURCE_DIR}/third_party/mimalloc)
+  file(SHA256 ${MIM_DIR}/src/static.c MIM_SHA_C)
+  file(SHA256 ${MIM_DIR}/include/mimalloc.h MIM_SHA_H)
+  if(NOT MIM_SHA_C STREQUAL "bda0d6d050bb6d47a1f999fb39f7c23fec9797ceef0be6cb507242e36a659446" OR
+     NOT MIM_SHA_H STREQUAL "ec00733fcd0d64b8328a173900213f4a26a0e324300c091949cf1e548f42a936")
+    message(FATAL_ERROR "mimalloc source checksum mismatch (${MIM_DIR})")
+  endif()
+  add_library(mimalloc_override STATIC
+    ${MIM_DIR}/src/static.c
+    ${CMAKE_SOURCE_DIR}/src/ext/mimalloc_override.cpp)
+  set_source_files_properties(${MIM_DIR}/src/static.c PROPERTIES LANGUAGE C)
+  target_include_directories(mimalloc_override PUBLIC ${MIM_DIR}/include)
+  target_compile_definitions(mimalloc_override PUBLIC PYL_USE_MIMALLOC=1)
+  target_compile_definitions(mimalloc_override PRIVATE NDEBUG)
+  if(NOT MSVC)
+    target_compile_options(mimalloc_override PRIVATE -w)
+  endif()
+endif()
+
 # ---- libmpdec 2.5.1（vendored 剪枝集：MANIFEST.sha256 锁定；decimal 模块底座）----
 # CONFIG_64/ASM 与 build.sh 同口径（ASM=x64 gcc 内联汇编；MSVC 不带——本仓 MSVC 存量不兼容）
 set(MPD_DIR ${CMAKE_SOURCE_DIR}/third_party/libmpdec)
@@ -69,6 +96,9 @@ add_executable(pyluac cli/pyluac_main.cpp)
 add_executable(pyltests tests/test_all.cpp)
 foreach(tgt pylua pyluac pyltests)
   target_link_libraries(${tgt} PRIVATE pylua_core)
+  if(PYL_USE_MIMALLOC)
+    target_link_libraries(${tgt} PRIVATE mimalloc_override)
+  endif()
 endforeach()
 add_dependencies(pylua pyluac pyltests stdlib_lib)  # 运行前确保 Lib/ 就位
 
@@ -76,6 +106,9 @@ add_dependencies(pylua pyluac pyltests stdlib_lib)  # 运行前确保 Lib/ 就�
 add_library(pylua_shared SHARED ${PYL_SRC})
 target_include_directories(pylua_shared PUBLIC src)
 target_link_libraries(pylua_shared PRIVATE yyjson miniz libmpdec)
+if(PYL_USE_MIMALLOC)
+  target_link_libraries(pylua_shared PRIVATE mimalloc_override)
+endif()
 set_target_properties(pylua_shared PROPERTIES
   OUTPUT_NAME pylua
   POSITION_INDEPENDENT_CODE ON)
@@ -92,6 +125,9 @@ endif()
 foreach(demo embed_demo trycall_demo asyncio_embed_demo asyncio_host_demo apiguard_demo)
   add_executable(${demo} examples/${demo}.cpp)
   target_link_libraries(${demo} PRIVATE pylua_core)
+  if(PYL_USE_MIMALLOC)
+    target_link_libraries(${demo} PRIVATE mimalloc_override)
+  endif()
 endforeach()
 
 # 二进制扩展库测试插件（loadlib，v0.12）：纯 C MODULE，统一输出 testext.pil
