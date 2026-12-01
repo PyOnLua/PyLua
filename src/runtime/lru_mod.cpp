@@ -119,6 +119,8 @@ Value lru_call(VM& vm, uint32_t func_idx, int nargs, Dict* kw) {
     c->free_head = victim;
     c->count--;
     dict_del(vm, c->map, vkey);
+    Value exist;
+    if (dict_get(vm, c->map, key, &exist)) return r;
   }
   // 取空槽（无则扩容）
   int32_t slot = c->free_head;
@@ -133,9 +135,11 @@ Value lru_call(VM& vm, uint32_t func_idx, int nargs, Dict* kw) {
   // 槽位数组不被 GC 遍历持有者单独登记：老年代缓存写幼年键/值须补写屏障（否则下轮 minor 误收）
   gc_barrier(vm, (GCObject*)c, key);
   gc_barrier(vm, (GCObject*)c, r);
-  lru_link_tail(c, slot);
-  c->count++;
-  dict_set(vm, c->map, key, v_int48(slot));  // 槽下标恒 < 2^31（扩容 ×2 起 16，2^31 槽不可能）
+  dict_set(vm, c->map, key, v_int48(slot));  // 槽下标恒 < 2^31；先入 map 再连链防 dict_set 内重入 cache_clear() 毁链
+  if (c->slots[slot].key == key) {
+    lru_link_tail(c, slot);
+    c->count++;
+  }
   return r;
 }
 

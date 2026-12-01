@@ -60,15 +60,39 @@ def stats():
 _SAFE_POSIX = ('abcdefghijklmnopqrstuvwxyz'
                'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
                '0123456789_@%+=:,./-')
-_CMD_META = ' \t&|<>^()'
+_CMD_META = ' \t&|<>^()"%!;,'
 
 
 def _q(s):
+    if '\r' in s or '\n' in s or '\x00' in s:
+        raise ValueError("unsafe character in command argument")
     if os.name == 'nt':
+        need = (s == '')
+        if not need:
+            for ch in s:
+                if ch in _CMD_META or ch == '=':
+                    need = True
+                    break
+        if not need:
+            return s
+        out = ['"']
+        bs = 0
         for ch in s:
-            if ch in _CMD_META:
-                return '"' + s + '"'  # 内嵌 " 无健全转义（记档限制）
-        return s if s != '' else '""'
+            if ch == '\\':
+                bs = bs + 1
+            elif ch == '"':
+                out.append('\\' * (bs * 2 + 1))
+                out.append('"')
+                bs = 0
+            else:
+                if bs:
+                    out.append('\\' * bs)
+                    bs = 0
+                out.append(ch)
+        if bs:
+            out.append('\\' * (bs * 2))
+        out.append('"')
+        return ''.join(out)
     for ch in s:
         if ch not in _SAFE_POSIX:
             return "'" + s.replace("'", "'\\''") + "'"

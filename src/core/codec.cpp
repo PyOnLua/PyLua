@@ -1193,6 +1193,7 @@ Str* pyl_codec_decode(VM& vm, const uint8_t* p, uint32_t n, Str* enc, Str* error
     case ENC_LATIN1: {
       StrBuf sb;
       sb.init();
+      SbGuard gsb(vm, sb);
       bool latin = es.kind == ENC_LATIN1;
       for (uint32_t i = 0; i < n; i++) {
         if (p[i] < 0x80 || latin) utf8_put(sb, vm, p[i]);

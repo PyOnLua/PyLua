@@ -321,6 +321,13 @@ static Value n_wrap(VM& vm, uint32_t ab, int nargs, Dict*) {
   return h;
 }
 
+static inline std::chrono::steady_clock::time_point safe_deadline_ms(int64_t tms) {
+  if (tms < 0) return std::chrono::steady_clock::time_point::max();
+  constexpr int64_t MAX_MS = 100LL * 365 * 86400 * 1000;
+  if (tms > MAX_MS) tms = MAX_MS;
+  return std::chrono::steady_clock::now() + std::chrono::milliseconds(tms);
+}
+
 // send(ch, payload_str, timeout_ms)：True=入队；False=已关闭；超时 → RuntimeError
 static Value n_send(VM& vm, uint32_t ab, int nargs, Dict*) {
   TNARG(2);
@@ -341,9 +348,7 @@ static Value n_send(VM& vm, uint32_t ab, int nargs, Dict*) {
     ChanImpl* cc = chan_find(cid);
     if (!cc || cc->closed) rc = 1;
     else {
-      auto deadline =
-          tms < 0 ? std::chrono::steady_clock::time_point::max()
-                  : std::chrono::steady_clock::now() + std::chrono::milliseconds(tms);
+      auto deadline = safe_deadline_ms(tms);
       while (cc->cap && cc->q.size() >= cc->cap) {
         if (cc->closed) break;
         if (tms < 0) g_chan_cv.wait(lk);
@@ -394,9 +399,7 @@ static Value n_recv(VM& vm, uint32_t ab, int nargs, Dict*) {
     ChanImpl* c = chan_find(cid);
     if (!c) rc = 1;
     else {
-      auto deadline =
-          tms < 0 ? std::chrono::steady_clock::time_point::max()
-                  : std::chrono::steady_clock::now() + std::chrono::milliseconds(tms);
+      auto deadline = safe_deadline_ms(tms);
       while (c->q.empty() && !c->closed &&
              !(c->ever_bound && c->writers == 0)) {
         if (tms < 0) g_chan_cv.wait(lk);
@@ -528,7 +531,7 @@ static Value n_join(VM& vm, uint32_t ab, int nargs, Dict*) {
     if (tms < 0) {
       while (!t->done) g_thread_cv.wait(lk);
     } else {
-      auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(tms);
+      auto deadline = safe_deadline_ms(tms);
       while (!t->done) {
         if (std::chrono::steady_clock::now() >= deadline) break;
         g_thread_cv.wait_until(lk, deadline);

@@ -267,6 +267,7 @@ static Module* import_pil_module(VM& vm, Str* name, const std::string& path) {
     Value have;
     if (!dict_get_str(vm, m->globals, pyl_str_c(vm, "__file__"), &have)) {
       Str* pf = pyl_str_abs_path(vm, path.c_str());  // nopin: 在保活表，且到写入之间无 GC 点（dict_set_str 不重入）
+      if (!pf) pf = pyl_str_c(vm, path.c_str());
       dict_set_str(vm, m->globals, pyl_str_c(vm, "__file__"), v_ptrv(pf));
     }
   }

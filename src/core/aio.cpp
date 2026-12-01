@@ -611,6 +611,7 @@ size_t aio_pending(AioState& st) { return st.pending.size(); }
 // poll 一批（timeout ms，-1 无限）→ 事件已在 st.events；跨线程唤醒 = 提前返回
 void aio_poll(AioState& st, int timeout_ms) {
   if (!aio_init(st)) return;
+  if (!st.events.empty()) timeout_ms = 0;  // 已有同步完成事件待取：禁止阻塞 poll
 #ifdef AIO_BACKEND_IOCP
   DWORD ms = timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms;
   for (int batch = 0; batch < 64; batch++) {

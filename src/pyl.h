@@ -236,7 +236,7 @@ struct Wrapper  { GCObject h; uint8_t kind; Value a, b, c, d; };
 // meta：元类（vm_create 收尾统一置 type，脚本类建类时按基类推导；nullptr 只出现在 vm_create建立 type 对象之前的窗口）。
 struct Type     { GCObject h; Str* name; Dict* dict; Type** mro; Type* meta; Type** bases; Str* qualname;
                   uint16_t nmro; uint8_t prim_kind; uint8_t payload_kind; uint32_t tp_flags; uint32_t vm_flags; uint32_t nbases;
-                  uint32_t mro_stamp; uint32_t mro_epoch;
+                  uint32_t mro_stamp; uint32_t mro_epoch; uint32_t hook_epoch;
                   List* subclasses_wrefs; };
 // CPython Py_TPFLAGS 位值（Include/object.h 3.15.2 逐条对抄；仅取有观察面/判定面的）
 enum PyTypeFlagsC : uint32_t {
@@ -245,7 +245,11 @@ enum PyTypeFlagsC : uint32_t {
   TFC_HEAPTYPE     = 1UL << 9,   // 动态建类
 };
 // 引擎内部位（不进 __flags__；与 CPython 位域分离，避免位值冲突）
-enum VMTypeFlags : uint32_t { TF_HAS_NEW = 1 };  // MRO 里有 object 之外的 __new__：实例化先调 __new__（建类时算）
+enum VMTypeFlags : uint32_t {
+  TF_HAS_NEW        = 1,  // MRO 里有 object 之外的 __new__：实例化先调 __new__（建类时算）
+  TF_CUSTOM_SETATTR = 2,  // MRO 里有 object 之外的 __setattr__（按 hook_epoch 缓存）
+  TF_CUSTOM_DELATTR = 4,  // MRO 里有 object 之外的 __delattr__（按 hook_epoch 缓存）
+};
 struct Instance { GCObject h; Type* type; Dict* attrs; uint32_t attrs_version; Value payload; void* host; };
 struct Module   { GCObject h; Str* name; Dict* globals; };
 struct Iter     { GCObject h; Value src; int64_t pos; uint64_t gen; };
@@ -936,6 +940,8 @@ void     pyl_delattr(VM& vm, Value obj, Str* name);           // delattr 的兜�
 void     pyl_inst_setattr_generic(VM& vm, Value obj, Str* name, Value v);
 void     pyl_inst_delattr_generic(VM& vm, Value obj, Str* name);
 bool     pyl_type_custom_hook(VM& vm, Type* t, Str* name);    // MRO 上自定义了具名实例钩子（object 自带原生不算）
+bool     pyl_type_has_custom_setattr(VM& vm, Type* t);
+bool     pyl_type_has_custom_delattr(VM& vm, Type* t);
 // property/classmethod/staticmethod 形态判定（真类型化轮）：T_WRAPPER 或三类型的脚本子类
 // 实例（载荷 Wrapper）——类属性分派/属性写 IC 放行按此归一
 bool     pyl_is_descr_obj(VM& vm, Value v);

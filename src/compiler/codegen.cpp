@@ -47,8 +47,10 @@ int pyl_inst_reg_hi(Instruction inst) {
       return a + b + 1;
     case OP_NEWDICT:
       return a + 2 * b + 1;
-    case OP_CALL: case OP_TAILCALL:
-      return mx(a + (b > 0 ? b : 1), c);
+    case OP_CALL: case OP_TAILCALL: {
+      int minb = i_k(inst) ? 2 : 1;
+      return mx(a + (b > minb ? b : minb), c);
+    }
     case OP_CALL_LIST:
       return mx(mx(a, b) + 1, c);
     case OP_CONCAT:

@@ -1267,6 +1267,7 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     }
     if (l->size != sz) pyl_error(vm, EXC_VALUE, "list modified during sort");
     memcpy(l->items, items, sz * sizeof(Value));  // 写回（l->items 现取：全程未跨用户代码缓存）
+    for (uint32_t i = 0; i < sz; i++) gc_barrier(vm, (GCObject*)l, l->items[i]);
     vm.recover = saved_recover;
   }
   gc_unpin_frame(vm, pf);  // 正常/异常两路统一退水位（List 本体交 GC）
@@ -2974,7 +2975,9 @@ static Value slot_forward(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (sd->fw == FW_INIT_FILL) return payload_init_fill(vm, sd, args_base, nargs, kw);
   Value p;
   // frozenset 本身的只读方法（__len__/__contains__/…）：self 即载荷（frozen set 不可变、且不可继承）
-  if (v_is_ptr(self) && v_ptr(self)->tt == T_SET && ((Set*)v_ptr(self))->frozen) p = self;
+  if (sd->kind == PK_SET && v_is_ptr(self) && v_ptr(self)->tt == T_SET &&
+      ((Set*)v_ptr(self))->frozen)
+    p = self;
   else p = payload_self(vm, self, sd->kind, nm);
   switch (sd->fw) {
     case FW_LEN: return pyl_len_val(vm, pyl_len(vm, p));
@@ -3280,6 +3283,7 @@ void rt_register_methods(VM& vm) {
   reg_method(vm, PK_SET, "issuperset", m_set_issuperset);
   reg_method(vm, PK_SET, "isdisjoint", m_set_isdisjoint);
   reg_method(vm, PK_SLICE, "indices", m_slice_indices);  // slice 一等类型化轮
+  pyl_reg_native(vm, vm.prim_types[PK_SLICE]->dict, "indices", m_slice_indices);
   // 内建继承：槽位转发器 + 方法蹦床挂进 dict / list / tuple / set 的类字典（须在上面四种方法表登记完之后——蹦床按名从方法表取真身）
   rt_register_payload_types(vm);
 

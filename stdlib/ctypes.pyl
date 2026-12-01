@@ -431,6 +431,35 @@ def _inject_fields(cls, lay):
                 u = _ctypes.getfield(self._addr, _o, _k)
                 _ctypes.setfield(self._addr, _o, _k,
                                  (u & ~_w2) | ((_t._conv_in(v) & _m) << _b))
+        elif wrap is not None and issubclass(wrap, _Pointer):
+            def g(self, _o=off, _w=wrap):
+                kf = getattr(self, "_keep_fields", None)
+                k = kf.get(_o) if kf is not None else None
+                v = _w(None, _addr=self._addr + _o, _box=(self._box, k))
+                v._keep = k
+                return v
+
+            def s(self, v, _o=off):
+                if v is None:
+                    _ctypes.setfield(self._addr, _o, _K_PTR, None)
+                    kf = getattr(self, "_keep_fields", None)
+                    if kf is not None:
+                        kf.pop(_o, None)
+                    return
+                addr = _raw_of(v)
+                if addr is None:
+                    raise TypeError("incompatible assign to pointer field")
+                _ctypes.setfield(self._addr, _o, _K_PTR, addr)
+                kf = getattr(self, "_keep_fields", None)
+                if kf is None:
+                    kf = {}
+                    self._keep_fields = kf
+                if isinstance(v, _ByRef):
+                    kf[_o] = v._obj
+                elif isinstance(v, _Pointer):
+                    kf[_o] = (v, getattr(v, "_keep", None))
+                else:
+                    kf[_o] = v
         elif wrap is not None:
             def g(self, _o=off, _w=wrap):
                 return _w(None, _addr=self._addr + _o, _box=self._box)
@@ -672,12 +701,20 @@ class _Array(_CData, _ArrayTypeMarker):
                 yield self[i]
 
 
+def _resolve_layout(t):
+    if isinstance(t, type) and issubclass(t, Union) and t is not Union:
+        return _union_layout(t)
+    if isinstance(t, type) and issubclass(t, Structure) and t is not Structure:
+        return _ensure_layout(t)
+    return getattr(t, "_layout_", None)
+
+
 def _mk_array(elem, n):
     if n <= 0:
         raise ValueError("array length must be positive")
     if n > (1 << 20):
         raise ValueError("array too large")
-    lay = getattr(elem, "_layout_", None)
+    lay = _resolve_layout(elem)
     if lay is not None:
         esize, ealign, espec = lay["size"], lay["align"], lay["taddr"]
     else:
@@ -734,9 +771,10 @@ class _Pointer(_CData):
         if r == 0:
             raise ValueError("NULL pointer access")
         rc = type(self)._ref_cls_
+        keep_box = (self._box, getattr(self, "_keep", None))
         if rc is None:
-            return c_void_p(None, _addr=r, _box=self._box)
-        return rc(None, _addr=r, _box=self._box)
+            return c_void_p(None, _addr=r, _box=keep_box)
+        return rc(None, _addr=r, _box=keep_box)
 
     @contents.setter
     def contents(self, v):
@@ -755,9 +793,9 @@ class _Pointer(_CData):
             raise ValueError("NULL pointer access")
         if rc is None:
             raise TypeError("cannot index void pointer")
-        lay = getattr(rc, "_layout_", None)
+        lay = _resolve_layout(rc)
         if lay is not None:
-            return rc(None, _addr=r + i * lay["size"], _box=self._box)
+            return rc(None, _addr=r + i * lay["size"], _box=(self._box, getattr(self, "_keep", None)))
         a = r + i * rc._size_
         return rc._conv_out(_ctypes.getfield(a, 0, rc._kind_))
 
@@ -768,9 +806,9 @@ class _Pointer(_CData):
             raise ValueError("NULL pointer access")
         if rc is None:
             raise TypeError("cannot index void pointer")
-        lay = getattr(rc, "_layout_", None)
+        lay = _resolve_layout(rc)
         if lay is not None:
-            tgt = rc(None, _addr=r + i * lay["size"], _box=self._box)
+            tgt = rc(None, _addr=r + i * lay["size"], _box=(self._box, getattr(self, "_keep", None)))
             _copy_into(tgt, v)
             return
         _ctypes.setfield(r + i * rc._size_, 0, rc._kind_, rc._conv_in(v))
@@ -803,9 +841,11 @@ def _ptr_semantics(a):
     if isinstance(a, _Pointer):
         return a._raw()
     if isinstance(a, _CData):
-        if getattr(type(a), "_layout_", None) is not None:
+        if _resolve_layout(type(a)) is not None:
             return a._addr  # 数组/结构 decay（CPython 数组→指针同型）
-        return _ctypes.getfield(a._addr, 0, _K_PTR)
+        if getattr(type(a), "_kind_", None) in (_K_PTR, _K_CP, _K_WCP):
+            return _ctypes.getfield(a._addr, 0, _K_PTR)
+        return None
     return None
 
 
@@ -844,7 +884,7 @@ def cast(obj, typ):
     else:
         lay = getattr(typ, "_layout_", None)
     if lay is not None:
-        return typ(None, _addr=a, _box=getattr(keep, "_box", None))
+        return typ(None, _addr=a, _box=(getattr(keep, "_box", None), getattr(keep, "_keep", None)))
     # 指针/标量：新实例自身存"指针值 a"（旧版按视图构造 → _raw 把目标内存当指针 → 解引用崩溃）
     p = typ(a)
     p._keep = keep
@@ -1139,14 +1179,20 @@ def wstring_at(addr, max=-1):
 
 
 def memmove(dst, src, n):
-    d = dst._addr if isinstance(dst, _CData) else dst
-    s = src._addr if isinstance(src, _CData) else src
+    d = _raw_of(dst)
+    s = _raw_of(src)
+    if d is None:
+        raise TypeError("memmove dst must be a pointer-like object or int")
+    if s is None:
+        raise TypeError("memmove src must be a pointer-like object or int")
     _ctypes.memmove_addr(d, s, n)
     return dst
 
 
 def memset(dst, b, n):
-    d = dst._addr if isinstance(dst, _CData) else dst
+    d = _raw_of(dst)
+    if d is None:
+        raise TypeError("memset dst must be a pointer-like object or int")
     _ctypes.memset_addr(d, 0, n, b)
     return dst
 
@@ -1181,20 +1227,25 @@ FUNCFLAG_STDCALL = 0
 
 def create_unicode_buffer(init, size=None):
     """c_wchar 数组缓冲（CPython 同名：str/单字符/长度三形态）。"""
+    wsz = c_wchar._size_
     if size is None:
         if isinstance(init, str):
-            size = len(init) + 1
+            ulen = len(init.encode('utf-16-le')) // 2 if wsz == 2 else len(init)
+            size = ulen + 1
         elif isinstance(init, int):
             size = init
             init = None
         else:
             raise TypeError("create_unicode_buffer expects str or int")
+    elif init is not None and not isinstance(init, str):
+        raise TypeError("create_unicode_buffer expects str when size is given")
     cls = _mk_array(c_wchar, size)
     buf = cls()
     if init is not None:
+        ulen = len(init.encode('utf-16-le')) // 2 if wsz == 2 else len(init)
+        if ulen > size:
+            raise ValueError("string too long")
         box, wa = _ctypes.make_wstr_box(init)
-        n = min(len(init), size - 1)
-        # 逐码元写入（首 n 码元 + NUL 终止——转码盒即源）
-        _ctypes.memmove_addr(buf._addr, wa, (n + 1) * cls._elem_cls_._size_)
+        _ctypes.memmove_addr(buf._addr, wa, ulen * wsz)
         buf._keep = box  # 源盒保活至写入完成后的语义期（memmove 已即时完成，保守持有）
     return buf
