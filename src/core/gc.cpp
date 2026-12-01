@@ -188,6 +188,10 @@ static void gc_trav_bound(VM& vm, GCObject* o) {
 static void gc_trav_wrapper(VM& vm, GCObject* o) {
   Wrapper* w = (Wrapper*)o; gc_mark_value(vm, w->a); gc_mark_value(vm, w->b);
 }
+static void gc_trav_slice(VM& vm, GCObject* o) {
+  Slice* s = (Slice*)o;  // 三槽位原样存任意脚本值（3.12+ 不收窄）
+  gc_mark_value(vm, s->start); gc_mark_value(vm, s->stop); gc_mark_value(vm, s->step);
+}
 static void gc_trav_upval(VM& vm, GCObject* o) {
   Upvalue* u = (Upvalue*)o;
   gc_mark_value(vm, u->closed);
@@ -1372,7 +1376,7 @@ static void gc_register_builtins() {
   gc_register_type(T_TUPLE,     "tuple",     gc_trav_tuple, gc_free_none);  // items 内联于对象尾部
   gc_register_type(T_INT64,     "int64",     gc_trav_none, gc_free_none);  // 标量：无子引用/无裸资源
   gc_register_type(T_RANGE,     "range",     gc_trav_none, gc_free_none);  // 标量（三元组）
-  gc_register_type(T_SLICE,     "slice",     gc_trav_none, gc_free_none);  // 标量
+  gc_register_type(T_SLICE,     "slice",     gc_trav_slice, gc_free_none);  // 三槽位为脚本值
   gc_register_type(T_PROTO,     "proto",     gc_trav_proto, gc_free_proto);
   gc_register_type(T_FUNCTION,  "function",  gc_trav_function, gc_free_none);  // upvals 数组内联于对象尾部
   gc_register_type(T_NATIVE,    "native",    gc_trav_native, gc_free_none);

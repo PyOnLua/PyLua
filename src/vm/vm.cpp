@@ -1899,6 +1899,23 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
       return mv_ctor(vm, args_base, nargs, kw);
     case PK_ARRAY:
       return arr_type_construct(vm, args_base, nargs, kw);
+    case PK_SLICE: {  // slice([start,] stop[, step])：类对象暴露后的构造承接（原 reg_native("slice")，
+                      // range/type 同病理同修）。槽位原样存（3.12+ 不收窄：None=缺省，其余任意值——
+                      // 使用期才在 slice_bounds 解包；step 0 亦使用期报）
+      if (kw && kw->elive) pyl_error(vm, EXC_TYPE, "slice() takes no keyword arguments");
+      if (nargs == 0) pyl_error(vm, EXC_TYPE, "slice expected at least 1 argument, got 0");
+      if (nargs > 3) pyl_error(vm, EXC_TYPE, "slice expected at most 3 arguments, got %d", nargs);
+      Value start, stop;
+      if (nargs == 1) {
+        start = VAL_NONE;
+        stop = a0;
+      } else {
+        start = a0;
+        stop = vm.co->stack[args_base + 1];
+      }
+      Value step = nargs >= 3 ? vm.co->stack[args_base + 2] : VAL_NONE;
+      return v_ptrv(pyl_new_slice(vm, start, stop, step));
+    }
     case PK_TYPE: {
       // type 改类对象暴露后的构造承接——default 落 VAL_UNDEF 会写空槽，必须显式接住
       if (nargs == 3) return pyl_create_class_call(vm, args_base, nargs, kw);

@@ -3039,6 +3039,25 @@ static Value method_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) 
   return ((Native*)v_ptr(mv))->fn(vm, args_base, nargs, kw);
 }
 
+// slice.indices(length) → (start, stop, step)：钳位规约复用 object.cpp slice_bounds（Unpack+Adjust 等价）；
+// length 须非负 int（None/float/BigInt 拒收——CPython 文案同源，BigInt 为文档化偏差）
+static Value m_slice_indices(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs != 2)
+    pyl_error(vm, EXC_TYPE, "slice.indices() takes exactly one argument (%d given)",
+              nargs < 1 ? 0 : nargs - 1);
+  if (!(v_is_ptr(MSELF) && v_ptr(MSELF)->tt == T_SLICE))
+    pyl_error(vm, EXC_TYPE, "descriptor 'indices' for 'slice' objects doesn't apply to a '%s' object",
+              pyl_type_name(vm, MSELF));
+  if (v_is_none(MARG(1)))
+    pyl_error(vm, EXC_TYPE, "'NoneType' object cannot be interpreted as an integer");
+  int64_t len;
+  if (!v_as_int64(vm, MARG(1), &len))
+    pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer", pyl_type_name(vm, MARG(1)));
+  if (len < 0)
+    pyl_error(vm, EXC_VALUE, "length should not be negative");
+  return pyl_slice_indices(vm, (Slice*)v_ptr(MSELF), len);
+}
+
 // dict.fromkeys(iterable, value=None)：类方法（挂类字典的 classmethod 包装）
 static Value m_dict_fromkeys(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs < 2)
@@ -3258,6 +3277,7 @@ void rt_register_methods(VM& vm) {
   reg_method(vm, PK_SET, "issubset", m_set_issubset);
   reg_method(vm, PK_SET, "issuperset", m_set_issuperset);
   reg_method(vm, PK_SET, "isdisjoint", m_set_isdisjoint);
+  reg_method(vm, PK_SLICE, "indices", m_slice_indices);  // slice 一等类型化轮
   // 内建继承：槽位转发器 + 方法蹦床挂进 dict / list / tuple / set 的类字典（须在上面四种方法表登记完之后——蹦床按名从方法表取真身）
   rt_register_payload_types(vm);
 

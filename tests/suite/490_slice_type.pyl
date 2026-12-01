@@ -1,0 +1,51 @@
+# 490: slice 一等类型化（路线图 §4.1 前半）：slice 为内建类型对象——type/isinstance/issubclass
+# 成立、不可子类化；构造（原 reg_native 撤除，prim_type_call 承接）不收窄槽位（3.12+：任意值原样
+# 存，None=缺省）；repr 逐分量印；__eq__/__hash__ 值语义（三分量，可入 dict/set）；有序比较 =
+# (start, stop, step) 分量元组字典序（分量不可比错误传播）；indices(length)（Unpack+Adjust 同型，
+# None/float/负长度文案对齐）；下标解包在 slice_bounds（'__index__' 文案、step 0 使用期报、float
+# 恒拒）；start/stop/step 只读（readonly attribute）；list 切片赋值/删除经同一槽位解包。
+def attempt(label, fn):
+    try:
+        r = fn()
+        print(label, '->', r)
+    except Exception as e:
+        print(label, '->', type(e).__name__ + ':', e)
+
+
+s = slice(2)
+print(type(s) is slice, isinstance(s, slice), issubclass(slice, object))
+print(repr(slice(1, 2, 3)), repr(slice(2)), repr(slice(None, 5)), repr(slice(None, None, -1)))
+print(s.start, s.stop, s.step)
+print(slice('a').stop, slice(1.5).stop, slice(True).stop)
+print(slice(1, 2, None) == slice(1, 2), slice(True) == slice(1), slice(1) == slice(2))
+print(slice(1, 2) == 5, slice(1) != slice(2))
+print({slice(1, 2): 5}[slice(1, 2)], slice(1, 2) in {slice(1, 2)})
+print(slice(1) < slice(2), slice(2) < slice(1), slice(1) <= slice(1))
+attempt('order mixed', lambda: slice(None) < slice(2))
+print(slice(1, 2, 3).indices(10), slice(-3).indices(10), slice(10).indices(3))
+print(slice(10, 0, -2).indices(10), slice(None, None, -1).indices(5), slice(1, 2).indices(0))
+attempt('idx neg', lambda: slice(1, 2).indices(-5))
+attempt('idx str', lambda: slice(1).indices('x'))
+attempt('idx none', lambda: slice(1).indices(None))
+attempt('idx float', lambda: slice(1).indices(2.5))
+attempt('idx arity', lambda: slice(1).indices())
+print(slice(1).indices(True), slice(-10).indices(5), slice(-10, -20, -1).indices(5))
+print(slice(3).indices(10))
+attempt('ctor kw', lambda: slice(start=1))
+attempt('ctor 0', lambda: slice())
+attempt('ctor 4', lambda: slice(1, 2, 3, 4))
+attempt('sub wrong', lambda: [1, 2, 3][slice('a', 2)])
+attempt('sub step0', lambda: [1, 2, 3][slice(1, 2, 0)])
+attempt('ro set', lambda: setattr(slice(1), 'start', 1))
+attempt('ro del', lambda: delattr(slice(1), 'start'))
+print(getattr(slice(1), 'start', 'm'), getattr(slice(1), 'nope', None))
+print(bool(slice(None)), str(slice('a')))
+print('hello'[slice(None, None, -1)], [1, 2, 3, 4][slice(1, None, 2)], (1, 2, 3)[slice(0, 2)])
+print(slice(1, 2, 3).indices(10) == (1, 2, 3))
+print(repr(slice), type(slice), slice.__name__, callable(slice))
+attempt('subclass', lambda: type('X', (slice,), {}))
+l = [1, 2, 3, 4, 5]
+l[slice(1, 4)] = [9, 9, 9]
+print(l)
+del l[slice(0, 2)]
+print(l)

@@ -231,8 +231,21 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       return pyl_str_fmt(vm, "range(%lld, %lld, %lld)", (long long)r->start, (long long)r->stop, (long long)r->step);
     }
     case T_SLICE: {
+      // 槽位原样存（3.12+ 不收窄）：印各分量的 repr——None 槽印 None，slice(2) → slice(None, 2, None)
       Slice* s = (Slice*)o;
-      return pyl_str_fmt(vm, "slice(%lld, %lld, %lld)", (long long)s->lo, (long long)s->hi, (long long)s->st);
+      StrBuf sb;
+      sb.init();
+      SbGuard sbg(vm, sb);  // 分量 repr 可跑用户 __repr__（可长跳）
+      PinGuard ps(vm, v);   // 用户 __repr__ 期间 slice 自身保活
+      sb.put(vm, "slice(", 6);
+      Value cs[3] = {s->start, s->stop, s->step};
+      for (int i = 0; i < 3; i++) {  // nokeep: slice 已 pin（三分量可达）；每轮 repr_impl 产物直接入 sb，无 fresh 悬挂
+        if (i) sb.put(vm, ", ", 2);
+        Str* part = repr_impl(vm, cs[i], depth + 1);
+        sb.put(vm, part->data, part->len);
+      }
+      sb.putc1(vm, ')');
+      return sb.finish(vm, false);
     }
     case T_ARRAY:
       return arr_repr(vm, (Array*)o);
