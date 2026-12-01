@@ -230,7 +230,9 @@ using NativeFn = Value (*)(VM& vm, uint32_t args_base, int nargs, Dict* kw);  //
 struct Native   { GCObject h; Str* name; NativeFn fn; void* user; };  // user：宿主绑定层桥接载荷
 struct Bound    { GCObject h; Value self; Value func; };
 enum WrapKind : uint8_t { W_PROPERTY, W_CLASSMETHOD, W_STATICMETHOD };
-struct Wrapper  { GCObject h; uint8_t kind; Value a, b; };  // property: a=fget b=fset; class/static: a=fn
+// property/classmethod/staticmethod 包装（真类型化轮扩槽）：property a=fget b=fset c=fdel d=doc；
+// class/static a=fn（c/d 恒 None——构造点必须逐一写全，gc_alloc 不清零）
+struct Wrapper  { GCObject h; uint8_t kind; Value a, b, c, d; };
 // meta：元类（vm_create 收尾统一置 type，脚本类建类时按基类推导；nullptr 只出现在 vm_create建立 type 对象之前的窗口）。
 struct Type     { GCObject h; Str* name; Dict* dict; Type** mro; Type* meta; Type** bases; Str* qualname;
                   uint16_t nmro; uint8_t prim_kind; uint8_t payload_kind; uint32_t tp_flags; uint32_t vm_flags; uint32_t nbases;
@@ -934,6 +936,11 @@ void     pyl_delattr(VM& vm, Value obj, Str* name);           // delattr 的兜�
 void     pyl_inst_setattr_generic(VM& vm, Value obj, Str* name, Value v);
 void     pyl_inst_delattr_generic(VM& vm, Value obj, Str* name);
 bool     pyl_type_custom_hook(VM& vm, Type* t, Str* name);    // MRO 上自定义了具名实例钩子（object 自带原生不算）
+// property/classmethod/staticmethod 形态判定（真类型化轮）：T_WRAPPER 或三类型的脚本子类
+// 实例（载荷 Wrapper）——类属性分派/属性写 IC 放行按此归一
+bool     pyl_is_descr_obj(VM& vm, Value v);
+// 三描述符构造（prim_type_call PK_PROPERTY/PK_CLASSMETHOD/PK_STATICMETHOD 承接；pk 取 PrimKind）
+Value    pyl_descr_construct(VM& vm, uint32_t args_base, int nargs, Dict* kw, uint8_t pk);
 int      pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw);  // IC 消费：1=方法 2=值 3=慢路径（自身不重入）
 int      pyl_pcall(VM& vm, Value f, Value* args, uint32_t nargs, Value* out);  // 0 ok / 1 err(out=exc)
 // 原生保护调用：pyl_pcall 同款落点下运行 fn(vm, ud)——fn 内抛错（分配失败/脚本异常上抛）被本层接住，*out=异常值、返回 1

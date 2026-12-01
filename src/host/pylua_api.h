@@ -842,7 +842,9 @@ class Engine {
       Wrapper* w = (Wrapper*)gc_alloc(*eng_.vm_, T_WRAPPER, sizeof(Wrapper));
       w->kind = W_PROPERTY;
       w->a = v_ptrv(n);   // fget
-      w->b = VAL_NONE;    // 鏃?setter
+      w->b = VAL_NONE;    // 无 setter
+      w->c = VAL_NONE;    // 无 fdel（gc_alloc 不清零：四槽逐一写全）
+      w->d = VAL_NONE;    // 无 doc
       dict_set_str(*eng_.vm_, cls_dict_, pyl_str_c(*eng_.vm_, fname), v_ptrv(w));
       return *this;
     }

@@ -106,9 +106,8 @@ class Enum(metaclass=EnumMeta):
             if (k.startswith('__') and k.endswith('__')) or k.startswith('_'):
                 continue
             v = cls.__dict__[k]
-            # property/classmethod/staticmethod 在本解释器是内建函数形态（非类型对象）——
-            # isinstance 会报 "arg 2 must be a type"；property 对象不可调用，按类型名判；
-            # 包装对象与函数由 callable() 统一过滤
+            # property/classmethod/staticmethod 已真类型化（type(v) is property 等）；property
+            # 对象不可调用，按类型名/isinstance 判；包装对象与函数由 callable() 统一过滤
             if type(v).__name__ == 'property' or isinstance(v, type) or callable(v):
                 continue
             names.append(k)

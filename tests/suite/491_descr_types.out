@@ -1,0 +1,50 @@
+True True
+True True True None
+None None None None
+hi
+d True 1
+True
+True True
+True True
+True
+False False
+True True
+True True
+True False
+call cm -> TypeError: 'classmethod' object is not callable
+call sm -> TypeError: gf() missing 1 required positional argument: 's'
+11
+ctor cm0 -> TypeError: classmethod expected 1 argument, got 0
+ctor cm2 -> TypeError: classmethod expected 1 argument, got 2
+ctor sm0 -> TypeError: staticmethod expected 1 argument, got 0
+cm get call -> TypeError: gf() takes 1 positional argument but 2 were given
+True
+False
+99
+5
+False
+set ro -> AttributeError: property 'ro' of 'R' object has no setter
+del ro -> AttributeError: property 'ro' of 'R' object has no deleter
+True True
+True None None None
+11
+True
+cm bind call -> TypeError: gf() takes 1 positional argument but 2 were given
+True
+True True
+True
+11
+du get none -> AttributeError: property of 'str' object has no getter
+du set -> None
+du set ro -> TypeError: gf() takes 1 positional argument but 2 were given
+du del -> None
+du del ro -> AttributeError: property 'gf' of 'str' object has no deleter
+du del noname -> AttributeError: property of 'str' object has no deleter
+True True True
+False False False True
+True True True
+subclass base -> <class '__main__.X'>
+('sm2', 1) ('cm2', 'F', 2) pr
+None
+sub get call -> (11, True)
+True none

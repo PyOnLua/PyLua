@@ -16,8 +16,8 @@ def abstractmethod(funcobj):
 
 
 # abstractclassmethod / abstractstaticmethod / abstractproperty（CPython 3.11+ 已弃用，typing 不用）
-# 不提供：本解释器 classmethod/staticmethod/property 是内建类型、不可继承（阶段 3d-3），
-# 无法像 CPython 那样做它们的子类。等价写法 classmethod(abstractmethod(f)) 可用。
+# 不提供：CPython 3.15 同（装饰器组合写法 classmethod(abstractmethod(f)) 可用；
+# property/classmethod/staticmethod 本解释器已真类型化、可子类化）
 
 
 def get_cache_token():
