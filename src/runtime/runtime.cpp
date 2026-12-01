@@ -679,9 +679,8 @@ static Value n_delattr(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 2);
   if (!(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "attribute name must be string");
-  // 实例字典 / 模块 globals 删除
+  // del X.__annotations__（函数/模块）：删缓存并重置 __annotate__ = None（PEP 649）
   Value obj = ARG(0);
-  // del X.__annotations__
   if (str_eq((Str*)v_ptr(ARG(1)), pyl_str_c(vm, "__annotations__")) && v_is_ptr(obj)) {
     GCObject* o = v_ptr(obj);
     if (o->tt == T_FUNCTION) {
@@ -700,24 +699,66 @@ static Value n_delattr(VM& vm, uint32_t args_base, int nargs, Dict*) {
       return VAL_NONE;
     }
   }
-  if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && ((Instance*)v_ptr(obj))->attrs) {
-    Instance* in = (Instance*)v_ptr(obj);
-    if (dict_del(vm, in->attrs, ARG(1)))
-      in->attrs_version++;
-    return VAL_NONE;
-  }
-  if (v_is_ptr(obj) && v_ptr(obj)->tt == T_FUNCTION) {  // 函数属性字典（无该属性报错，CPython 同）
-    Function* fn = (Function*)v_ptr(obj);
-    if (!((fn->attrs && dict_del(vm, fn->attrs, ARG(1))) || (fn->slots && dict_del(vm, fn->slots, ARG(1)))))
-      pyl_error(vm, EXC_ATTRIBUTE, "function has no attribute '%s'", ((Str*)v_ptr(ARG(1)))->data);
-    return VAL_NONE;
-  }
-  if (v_is_ptr(obj) && v_ptr(obj)->tt == T_MODULE && ((Module*)v_ptr(obj))->globals) {
-    dict_del(vm, ((Module*)v_ptr(obj))->globals, ARG(1));
-    return VAL_NONE;
-  }
-  pyl_delattr(vm, obj, (Str*)v_ptr(ARG(1)));  // 类对象（问元类的 __delattr__）/ mappingproxy / 其余报错
+  // 实例（__delattr__ 分派 / 通用删）/ 类（问元类）/ 函数 / 模块 / 其余报错——全在兜底入口
+  pyl_delattr(vm, obj, (Str*)v_ptr(ARG(1)));
   return VAL_NONE;
+}
+
+// object.__setattr__(obj, name, value) / object.__delattr__(obj, name)：通用（generic）属性写/删
+// ——CPython slot wrapper 同型。实例落通用路径（绕过自定义钩子——钩子里 super().__setattr__
+// / object.__setattr__(self, ...) 惯用法的落点）；函数/模块等带属性字典的对象与内建 setattr
+// 同路；dictless 类型按 CPython 文案报 AttributeError；类对象拒用（类走 type.__setattr__）。
+static Value n_object_setattr(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs == 0)
+    pyl_error(vm, EXC_TYPE, "descriptor '__setattr__' of 'object' object needs an argument");
+  if (nargs != 3)
+    pyl_error(vm, EXC_TYPE, "__setattr__ expected 2 arguments, got %d", nargs >= 2 ? nargs - 1 : 0);
+  Value obj = ARG(0);
+  if (!(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_STR))
+    pyl_error(vm, EXC_TYPE, "attribute name must be string, not '%s'", pyl_type_name(vm, ARG(1)));
+  if (v_is_ptr(obj) && v_ptr(obj)->tt == T_TYPE)
+    pyl_error(vm, EXC_TYPE, "can't apply this __setattr__ to type object");
+  Str* name = (Str*)v_ptr(ARG(1));
+  if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE) {
+    pyl_inst_setattr_generic(vm, obj, name, ARG(2));
+    return VAL_NONE;
+  }
+  if (v_is_ptr(obj))
+    switch (v_ptr(obj)->tt) {  // 带属性字典面（CPython 有 __dict__ 的对象）
+      case T_FUNCTION: case T_MODULE: case T_DECCTX: case T_PLUGIN:
+        pyl_setattr(vm, obj, name, ARG(2));
+        return VAL_NONE;
+      default: break;
+    }
+  pyl_error(vm, EXC_ATTRIBUTE, "'%s' object has no attribute '%s' and no __dict__ for setting new attributes",
+            pyl_type_name(vm, obj), name->data);
+}
+static Value n_object_delattr(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs == 0)
+    pyl_error(vm, EXC_TYPE, "descriptor '__delattr__' of 'object' object needs an argument");
+  if (nargs != 2)
+    pyl_error(vm, EXC_TYPE, "expected 1 argument, got %d", nargs >= 2 ? nargs - 1 : 0);
+  Value obj = ARG(0);
+  if (!(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_STR))
+    pyl_error(vm, EXC_TYPE, "attribute name must be string, not '%s'", pyl_type_name(vm, ARG(1)));
+  if (v_is_ptr(obj) && v_ptr(obj)->tt == T_TYPE)
+    pyl_error(vm, EXC_TYPE, "can't apply this __delattr__ to type object");
+  Str* name = (Str*)v_ptr(ARG(1));
+  if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE) {
+    // 直落通用删——不得经 pyl_delattr（那会再次分派 __delattr__ 钩子，钩子内
+    // object.__delattr__(self, ...) 惯用法即无限递归）
+    pyl_inst_delattr_generic(vm, obj, name);
+    return VAL_NONE;
+  }
+  if (v_is_ptr(obj))
+    switch (v_ptr(obj)->tt) {  // 函数 / 模块：无实例钩子概念，兜底入口即通用删
+      case T_FUNCTION: case T_MODULE:
+        pyl_delattr(vm, obj, name);
+        return VAL_NONE;
+      default: break;
+    }
+  pyl_error(vm, EXC_ATTRIBUTE, "'%s' object has no attribute '%s' and no __dict__ for setting new attributes",
+            pyl_type_name(vm, obj), name->data);
 }
 
 static Value n_abs(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -3394,6 +3435,22 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
       on->name = pyl_str_c(*vm, "__new__");
       on->fn = n_object_new;
       dict_set_str(*vm, obj->dict, on->name, v_ptrv(on));
+    }
+    // object.__setattr__ / __delattr__：通用属性写/删（CPython slot wrapper 同型）。
+    // 同时是实例级钩子分派的"默认语义"锚点——MRO 上 owner==object 即视作无自定义；
+    // 挂载发生在任何用户类建类之前，类侧 per-MRO 判定首算即见
+    {
+      static const struct { const char* name; NativeFn fn; } ON[] = {
+          {"__setattr__", n_object_setattr}, {"__delattr__", n_object_delattr}};
+      for (auto& e : ON) {
+        Native* on = (Native*)gc_alloc(*vm, T_NATIVE, sizeof(Native));
+        on->name = nullptr;
+        on->fn = nullptr;
+        on->user = nullptr;
+        on->name = pyl_str_c(*vm, e.name);
+        on->fn = e.fn;
+        dict_set_str(*vm, obj->dict, on->name, v_ptrv(on));
+      }
     }
     // type.__new__ / __init__ / __call__：type 类字典里的原生默认实现（元类方法经 super 回落到这）
     {

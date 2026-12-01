@@ -1,0 +1,38 @@
+('hooked', 5)
+del x -> None
+has x -> False
+del lock -> AttributeError: refused
+2
+('hooked', 9)
+none hook -> TypeError: 'NoneType' object is not callable
+sm hook -> TypeError: SM.__setattr__() missing 1 required positional argument: 'v'
+cm hook -> TypeError: CM.__setattr__() missing 1 required positional argument: 'v'
+P hook got p 3
+prop
+del p no hook -> AttributeError: property 'p' of 'P' object has no deleter
+del missing -> AttributeError: 'A' object has no attribute 'nope'
+del exists -> None
+del clsattr via inst -> AttributeError: 'CA' object has no attribute 'x'
+set __dict__ -> 9
+set __dict__ bad -> TypeError: __dict__ must be set to a dictionary, not a 'int'
+del __dict__ -> None
+{} False
+del __class__ -> TypeError: can't delete __class__ attribute
+obj sa int -> AttributeError: 'int' object has no attribute 'k' and no __dict__ for setting new attributes
+obj sa type -> TypeError: can't apply this __setattr__ to type object
+obj sa arity -> TypeError: __setattr__ expected 2 arguments, got 1
+obj sa arity0 -> TypeError: descriptor '__setattr__' of 'object' object needs an argument
+obj sa nonstr -> TypeError: attribute name must be string, not 'int'
+obj da int -> AttributeError: 'int' object has no attribute 'k' and no __dict__ for setting new attributes
+obj da type -> TypeError: can't apply this __delattr__ to type object
+obj da arity -> TypeError: expected 1 argument, got 0
+obj da arity0 -> TypeError: descriptor '__delattr__' of 'object' object needs an argument
+obj da nonstr -> TypeError: attribute name must be string, not 'int'
+obj da missing -> AttributeError: 'A' object has no attribute 'zz'
+obj da class -> TypeError: can't delete __class__ attribute
+obj sa fn -> 7
+obj da fn -> False
+20
+102
+False
+late del lock-like -> AttributeError: 'Guard' object has no attribute 'nothing'
