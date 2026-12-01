@@ -1,0 +1,165 @@
+# 489: 实例级 __setattr__ / __delattr__（CPython slot_tp_setattro 同型）：钩子沿类型 MRO 分派、
+# 经描述符绑定后以 (name[, value]) 调用（返回值忽略）；object.__setattr__/__delattr__ 通用落点
+# （__dict__ 整体替换/清空、dictless 类型与类对象的拒用文案、缺参计数含 self）；del obj.x 语句与
+# delattr() 内建同路；属性写 IC 在钩子存在时不缓存、类字典后补钩子经 epoch 失效不绕钩子。
+def attempt(label, fn):
+    try:
+        r = fn()
+        print(label, '->', r)
+    except Exception as e:
+        print(label, '->', type(e).__name__ + ':', e)
+
+
+class Guard:
+    def __setattr__(self, name, value):
+        object.__setattr__(self, name, ('hooked', value))
+
+    def __delattr__(self, name):
+        if name == 'lock':
+            raise AttributeError('refused')
+        object.__delattr__(self, name)
+
+
+g = Guard()
+g.x = 5
+print(g.x)
+attempt('del x', lambda: delattr(g, 'x'))
+attempt('has x', lambda: hasattr(g, 'x'))
+object.__setattr__(g, 'lock', 1)
+attempt('del lock', lambda: delattr(g, 'lock'))
+
+
+# super().__setattr__ 惯用法（MRO 尾 object 自带原生经 super 绑定可达）
+class S:
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value + 1)
+
+
+s = S()
+s.k = 1
+print(s.k)
+
+
+# 继承：基类定义钩子、子类实例同样分派
+class Sub(Guard):
+    pass
+
+
+sb = Sub()
+sb.q = 9
+print(sb.q)
+
+
+# 非函数形态钩子：None → TypeError；staticmethod/classmethod 包装按描述符绑定（CPython 同文案）
+class NoneHook:
+    __setattr__ = None
+
+
+nh = NoneHook()
+attempt('none hook', lambda: setattr(nh, 'a', 1))
+
+
+class SM:
+    @staticmethod
+    def __setattr__(s_, k, v):
+        print('sm got', s_, k, v)
+
+
+attempt('sm hook', lambda: setattr(SM(), 'a', 1))
+
+
+class CM:
+    @classmethod
+    def __setattr__(cls, s_, k, v):
+        print('cm got', cls.__name__, s_, k, v)
+
+
+attempt('cm hook', lambda: setattr(CM(), 'a', 1))
+
+
+# 钩子全量接管：property 的 setter 不再走通用路径（CPython slot_tp_setattro 同）
+class P:
+    @property
+    def p(self):
+        return 'prop'
+
+    def __setattr__(self, name, value):
+        print('P hook got', name, value)
+
+
+p = P()
+p.p = 3
+print(p.p)
+attempt('del p no hook', lambda: delattr(p, 'p'))
+
+
+# 无钩子类的通用删：缺失报错、类属性不在实例字典同样报错、__dict__ 替换/清空
+a = type('A', (), {})()
+attempt('del missing', lambda: delattr(a, 'nope'))
+a.ca = 5
+attempt('del exists', lambda: delattr(a, 'ca'))
+
+
+class CA:
+    x = 1
+
+
+ca = CA()
+attempt('del clsattr via inst', lambda: delattr(ca, 'x'))
+attempt('set __dict__', lambda: setattr(a, '__dict__', {'m': 9}) or a.m)
+attempt('set __dict__ bad', lambda: setattr(a, '__dict__', 123))
+old = a.__dict__
+attempt('del __dict__', lambda: delattr(a, '__dict__'))
+print(a.__dict__, old is a.__dict__)
+attempt('del __class__', lambda: delattr(a, '__class__'))
+
+
+# object.__setattr__ / __delattr__ 直调形态（文案与缺参计数对齐 CPython 3.15.2）
+attempt('obj sa int', lambda: object.__setattr__(1, 'k', 2))
+attempt('obj sa type', lambda: object.__setattr__(CA, 'k', 2))
+attempt('obj sa arity', lambda: object.__setattr__(a, 'k'))
+attempt('obj sa arity0', lambda: object.__setattr__())
+attempt('obj sa nonstr', lambda: object.__setattr__(a, 1, 2))
+attempt('obj da int', lambda: object.__delattr__(1, 'k'))
+attempt('obj da type', lambda: object.__delattr__(CA, 'k'))
+attempt('obj da arity', lambda: object.__delattr__(a))
+attempt('obj da arity0', lambda: object.__delattr__())
+attempt('obj da nonstr', lambda: object.__delattr__(a, 1))
+attempt('obj da missing', lambda: object.__delattr__(a, 'zz'))
+attempt('obj da class', lambda: object.__delattr__(a, '__class__'))
+
+
+def fn():
+    pass
+
+
+attempt('obj sa fn', lambda: object.__setattr__(fn, 'tag', 7) or fn.tag)
+attempt('obj da fn', lambda: object.__delattr__(fn, 'tag') or hasattr(fn, 'tag'))
+
+
+# IC 守护：钩子存在时属性写不走 kind4 直访缓存（否则第二次写绕过钩子）
+class IC:
+    def __setattr__(self, name, value):
+        object.__setattr__(self, name, value * 10)
+
+
+i = IC()
+i.a = 1
+i.a = 2
+print(i.a)
+
+# 类字典后补钩子：首写建立的 IC 须因 epoch 失效而不绕钩子
+class Late:
+    pass
+
+
+l = Late()
+l.v = 1
+Late.__setattr__ = lambda self, name, value: object.__setattr__(self, name, value + 100)
+l.v = 2
+print(l.v)
+
+# del 语句与 delattr 内建同路（exec 包 attempt；语句形态不进 lambda）
+exec('del l.v')
+print(hasattr(l, 'v'))
+attempt('late del lock-like', lambda: delattr(Guard(), 'nothing'))

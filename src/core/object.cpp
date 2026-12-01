@@ -2055,6 +2055,26 @@ Value type_find_attr(VM& vm, Type* t, Str* name) {
   return VAL_UNDEF;
 }
 
+// 带"定义者类"的 MRO 属性查找：owner 收命中类——实例级 __setattr__/__delattr__ 分派以
+// "owner == object_type" 判定自带原生（通用语义）与用户自定义的边界（见 pyl_type_custom_hook）
+static Value type_find_attr_owner(VM& vm, Type* t, Str* name, Type** owner) {
+  for (uint32_t i = 0; i < t->nmro; i++) {
+    Dict* d = t->mro[i]->dict;
+    if (!d) continue;
+    Value out;
+    if (dict_get_str(vm, d, name, &out)) { *owner = t->mro[i]; return out; }
+  }
+  return VAL_UNDEF;
+}
+
+// 类型 MRO 上是否自定义了具名实例钩子（__setattr__/__delattr__）：
+// object 自带的原生 = 通用语义，不算自定义（分派层据此回落 generic、属性写 IC 据此放行缓存）
+bool pyl_type_custom_hook(VM& vm, Type* t, Str* name) {
+  Type* owner = nullptr;
+  Value hook = type_find_attr_owner(vm, t, name, &owner);
+  return hook != VAL_UNDEF && owner && owner != vm.object_type;
+}
+
 // ---------------- 属性协议 ----
 static Value bind_method(VM& vm, Value self, Value func) {
   Bound* b = (Bound*)gc_alloc(vm, T_BOUND, sizeof(Bound));
@@ -3227,6 +3247,67 @@ const char* pyl_native_doc(const char* owner, const char* name) {
   return nullptr;
 }
 
+// 实例通用属性写（property setter / __dict__ 整体替换 / attrs 落表）——CPython
+// PyObject_GenericSetAttr 同序；object.__setattr__ 与无自定义 __setattr__ 时的公共落点。
+void pyl_inst_setattr_generic(VM& vm, Value obj, Str* name, Value v) {
+  Instance* in = (Instance*)v_ptr(obj);
+  Value cv = type_find_attr(vm, in->type, name);
+  if (v_is_ptr(cv) && v_ptr(cv)->tt == T_WRAPPER && ((Wrapper*)v_ptr(cv))->kind == W_PROPERTY) {
+    Wrapper* w = (Wrapper*)v_ptr(cv);
+    if (w->b == VAL_NONE) pyl_error(vm, EXC_ATTRIBUTE, "attribute '%s' has no setter", name->data);
+    Value args[2] = {obj, v};
+    pyl_call(vm, w->b, args, 2);
+    return;
+  }
+  // __dict__ 赋值：整体替换属性字典（须真 dict——引擎 Instance.attrs 是裸 Dict*，dict 子类实例
+  // 不收，CPython 收——记入已知偏差）。替换后旧字典独立存活（CPython 同）
+  if (dunder_name(name, 8) && str_eq(name, pyl_rstr(vm, RID_DICT))) {
+    if (!(v_is_ptr(v) && v_ptr(v)->tt == T_DICT))
+      pyl_error(vm, EXC_TYPE, "__dict__ must be set to a dictionary, not a '%s'", pyl_type_name(vm, v));
+    in->attrs = (Dict*)v_ptr(v);
+    gc_barrier(vm, (GCObject*)in, v);
+    in->attrs_version++;  // 形状变化：迭代器/IC 失效
+    return;
+  }
+  if (in->attrs) {
+    int32_t ei = dict_find_index_str(vm, in->attrs, name);
+    if (ei >= 0) {
+      in->attrs->entries[ei].v = v;
+      // 🔴holder 须为直接容器 attrs dict：记忆集重扫traverse_obj(holder)
+      gc_barrier(vm, (GCObject*)in->attrs, v);
+      return;
+    }
+  }
+  if (!in->attrs) {
+    in->attrs = pyl_new_dict(vm);
+    // 首建边无屏障——OLD 实例惰性建表（如 self.cache={}）时新生 dict下轮 minor 无人标记即被回收
+    gc_barrier(vm, (GCObject*)in, v_ptrv(in->attrs));
+  }
+  dict_set_str(vm, in->attrs, name, v);
+  in->attrs_version++;  // 形状变化（新键插入）：IC/迭代器失效
+}
+
+// 实例 setattro 钩子的绑定规约（CPython slot_tp_setattro：查到的特殊方法先过描述符
+// __get__，再以 (name[, value]) 调）：函数/内建函数绑 self；classmethod 绑类；
+// staticmethod 解包；property 以 getter(self) 的产物为被调体；其余可调用对象（无
+// __get__ 形态）不前置 self——CPython 同。
+static Value bind_setattro_hook(VM& vm, Value obj, Instance* in, Value hook) {
+  if (!v_is_ptr(hook)) return hook;
+  switch (v_ptr(hook)->tt) {
+    case T_FUNCTION: case T_NATIVE:
+      return bind_method(vm, obj, hook);
+    case T_WRAPPER: {
+      Wrapper* w = (Wrapper*)v_ptr(hook);
+      if (w->kind == W_CLASSMETHOD) return bind_method(vm, v_ptrv(in->type), w->a);
+      if (w->kind == W_STATICMETHOD) return w->a;
+      Value gargs[1] = {obj};  // property：getter(self) 的产物才是被调体
+      return pyl_call(vm, w->a, gargs, 1);
+    }
+    default:
+      return hook;
+  }
+}
+
 void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
   if (v_is_ptr(obj)) {
     GCObject* o = v_ptr(obj);
@@ -3236,30 +3317,16 @@ void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
     }
     if (o->tt == T_INSTANCE) {
       Instance* in = (Instance*)o;
-      Value cv = type_find_attr(vm, in->type, name);
-      if (v_is_ptr(cv) && v_ptr(cv)->tt == T_WRAPPER && ((Wrapper*)v_ptr(cv))->kind == W_PROPERTY) {
-        Wrapper* w = (Wrapper*)v_ptr(cv);
-        if (w->b == VAL_NONE) pyl_error(vm, EXC_ATTRIBUTE, "attribute '%s' has no setter", name->data);
-        Value args[2] = {obj, v};
-        pyl_call(vm, w->b, args, 2);
+      // 实例级 __setattr__（CPython slot_tp_setattro 写侧）：类型 MRO 上自定义了才分派。
+      // object 自带原生 = 通用语义，不在此列（否则一切实例写都递归进钩子）。
+      Type* owner = nullptr;
+      Value hook = type_find_attr_owner(vm, in->type, pyl_str_c(vm, "__setattr__"), &owner);
+      if (owner && owner != vm.object_type) {
+        Value args[2] = {v_ptrv(name), v};
+        pyl_call(vm, bind_setattro_hook(vm, obj, in, hook), args, 2);  // 返回值忽略；pyl_call 入口即挂根，nopin
         return;
       }
-      if (in->attrs) {
-        int32_t ei = dict_find_index_str(vm, in->attrs, name);
-        if (ei >= 0) {
-          in->attrs->entries[ei].v = v;
-          // 🔴holder 须为直接容器 attrs dict：记忆集重扫traverse_obj(holder)
-          gc_barrier(vm, (GCObject*)in->attrs, v);
-          return;
-        }
-      }
-      if (!in->attrs) {
-        in->attrs = pyl_new_dict(vm);
-        // 首建边无屏障——OLD 实例惰性建表（如 self.cache={}）时新生 dict下轮 minor 无人标记即被回收
-        gc_barrier(vm, (GCObject*)in, v_ptrv(in->attrs));
-      }
-      dict_set_str(vm, in->attrs, name, v);
-      in->attrs_version++;  // 形状变化（新键插入）：IC/迭代器失效
+      pyl_inst_setattr_generic(vm, obj, name, v);
       return;
     }
     if (o->tt == T_FUNCTION) {  // 函数属性：槽位属性进 slots，其余进 attrs（= __dict__）
@@ -3317,21 +3384,79 @@ void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
             pyl_type_name(vm, obj), name->data);
 }
 
-// 属性删除的兜底入口（实例 / 函数 / 模块的删除规则留在内建 delattr：n_delattr）。
+// 实例通用属性删（__dict__ 清空 / __class__ 与 property 拦截 / attrs 落表）——
+// object.__delattr__ 与类型 MRO 上无自定义 __delattr__ 时的公共落点。
+void pyl_inst_delattr_generic(VM& vm, Value obj, Str* name) {
+  Instance* in = (Instance*)v_ptr(obj);
+  // __dict__：换新空属性字典（旧字典独立存活——CPython 同）
+  if (dunder_name(name, 8) && str_eq(name, pyl_rstr(vm, RID_DICT))) {
+    in->attrs = pyl_new_dict(vm);
+    gc_barrier(vm, (GCObject*)in, v_ptrv(in->attrs));
+    in->attrs_version++;  // 形状变化：IC/迭代器失效
+    return;
+  }
+  if (dunder_name(name, 9) && str_eq(name, pyl_rstr(vm, RID_CLASS)))
+    pyl_error(vm, EXC_TYPE, "can't delete __class__ attribute");
+  // property（数据描述符）无 deleter（fdel 位随路线图 property 真类型化补）：按 CPython 文案报
+  {
+    Value cv = type_find_attr(vm, in->type, name);
+    if (v_is_ptr(cv) && v_ptr(cv)->tt == T_WRAPPER && ((Wrapper*)v_ptr(cv))->kind == W_PROPERTY)
+      pyl_error(vm, EXC_ATTRIBUTE, "property '%s' of '%s' object has no deleter",
+                name->data, in->type->name ? in->type->name->data : "?");
+  }
+  if (in->attrs && dict_del(vm, in->attrs, v_ptrv(name))) {
+    in->attrs_version++;  // 形状变化（删除）：IC/迭代器失效
+    return;
+  }
+  pyl_error(vm, EXC_ATTRIBUTE, "'%s' object has no attribute '%s'",
+            pyl_type_name(vm, obj), name->data);
+}
+
+// 属性删除的兜底入口：实例（__delattr__ 分派 / 通用删）、类对象（问元类）、函数与模块的
+// 属性字典（自内建 delattr 迁入——object.__delattr__ 同用此路）。
 void pyl_delattr(VM& vm, Value obj, Str* name) {
-  if (v_is_ptr(obj) && v_ptr(obj)->tt == T_TYPE) {
-    Type* t = (Type*)v_ptr(obj);
-    Type* meta = t->meta ? t->meta : vm.prim_types[PK_TYPE];
-    if (meta != vm.prim_types[PK_TYPE]) {
-      Value f = type_find_attr(vm, meta, pyl_str_c(vm, "__delattr__"));
-      if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
-        Value args[2] = {obj, v_ptrv(name)};
-        pyl_call(vm, f, args, 2);
+  if (v_is_ptr(obj)) {
+    GCObject* o = v_ptr(obj);
+    if (o->tt == T_INSTANCE) {
+      Instance* in = (Instance*)o;
+      // 实例级 __delattr__（CPython slot_tp_setattro 删侧）：分派口径同 pyl_setattr 写侧
+      Type* owner = nullptr;
+      Value hook = type_find_attr_owner(vm, in->type, pyl_str_c(vm, "__delattr__"), &owner);
+      if (owner && owner != vm.object_type) {
+        Value args[1] = {v_ptrv(name)};
+        pyl_call(vm, bind_setattro_hook(vm, obj, in, hook), args, 1);  // 返回值忽略；pyl_call 入口即挂根，nopin
         return;
       }
+      pyl_inst_delattr_generic(vm, obj, name);
+      return;
     }
-    type_delattr_default(vm, obj, name);
-    return;
+    if (o->tt == T_FUNCTION) {  // 函数属性字典（无该属性报错，CPython 同）
+      Function* fn = (Function*)o;
+      if (!((fn->attrs && dict_del(vm, fn->attrs, v_ptrv(name))) ||
+            (fn->slots && dict_del(vm, fn->slots, v_ptrv(name)))))
+        pyl_error(vm, EXC_ATTRIBUTE, "function has no attribute '%s'", name->data);
+      return;
+    }
+    if (o->tt == T_MODULE) {  // 模块 globals；缺失属性报 AttributeError（旧版静默吞——CPython 同文案）
+      Module* m = (Module*)o;
+      if (!m->globals || !dict_del(vm, m->globals, v_ptrv(name)))
+        pyl_error(vm, EXC_ATTRIBUTE, "'module' object has no attribute '%s'", name->data);
+      return;
+    }
+    if (o->tt == T_TYPE) {
+      Type* t = (Type*)o;
+      Type* meta = t->meta ? t->meta : vm.prim_types[PK_TYPE];
+      if (meta != vm.prim_types[PK_TYPE]) {
+        Value f = type_find_attr(vm, meta, pyl_str_c(vm, "__delattr__"));
+        if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
+          Value args[2] = {obj, v_ptrv(name)};
+          pyl_call(vm, f, args, 2);
+          return;
+        }
+      }
+      type_delattr_default(vm, obj, name);
+      return;
+    }
   }
   if (v_is_mappingproxy(obj))
     pyl_error(vm, EXC_ATTRIBUTE, "'mappingproxy' object has no attribute '%s'", name->data);

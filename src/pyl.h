@@ -926,6 +926,11 @@ Value    type_getattr_default(VM& vm, Value cls, Str* name);
 void     type_setattr_default(VM& vm, Value cls, Str* name, Value v);
 void     type_delattr_default(VM& vm, Value cls, Str* name);
 void     pyl_delattr(VM& vm, Value obj, Str* name);           // delattr 的兜底入口：类对象（问元类）等
+// 实例通用属性写/删（CPython generic setattro 同型）：object.__setattr__/__delattr__ 与
+// 类型 MRO 上无自定义 __setattr__/__delattr__ 时的公共落点（property setter / __dict__ / attrs）
+void     pyl_inst_setattr_generic(VM& vm, Value obj, Str* name, Value v);
+void     pyl_inst_delattr_generic(VM& vm, Value obj, Str* name);
+bool     pyl_type_custom_hook(VM& vm, Type* t, Str* name);    // MRO 上自定义了具名实例钩子（object 自带原生不算）
 int      pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw);  // IC 消费：1=方法 2=值 3=慢路径（自身不重入）
 int      pyl_pcall(VM& vm, Value f, Value* args, uint32_t nargs, Value* out);  // 0 ok / 1 err(out=exc)
 // 原生保护调用：pyl_pcall 同款落点下运行 fn(vm, ud)——fn 内抛错（分配失败/脚本异常上抛）被本层接住，*out=异常值、返回 1

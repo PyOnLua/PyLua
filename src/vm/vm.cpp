@@ -2754,12 +2754,15 @@ enter_loop:;
             }
           }
         }
-        pyl_setattr(vm, obj, name, val);  // 慢路径（property setter / 新键插入）
+        pyl_setattr(vm, obj, name, val);  // 慢路径（__setattr__ 钩子 / property setter / 新键插入）
         keep_trim(vm);  // 指令边界：截断保活表
         if (in->attrs && in->attrs->esize <= 0xFFFF) {
-          // 跳过类上定义了 property（T_WRAPPER）的属性
+          // 跳过类上定义了 property（T_WRAPPER）或自定义 __setattr__ 的属性：钩子可能经 super
+          // 落了 attrs——缓存会让后续写直访 entries 绕过钩子；object 自带原生 = 通用语义不算。
+          // 类字典后补钩子经 type_dict_epoch bump 使旧缓存失 ver1，天然不漏
           Value ta = type_find_attr(vm, in->type, name);
-          if (!(v_is_ptr(ta) && v_ptr(ta)->tt == T_WRAPPER)) {
+          if (!(v_is_ptr(ta) && v_ptr(ta)->tt == T_WRAPPER) &&
+              !pyl_type_custom_hook(vm, in->type, pyl_str_c(vm, "__setattr__"))) {
             int32_t ei = dict_find_index_str(vm, in->attrs, name);
             if (ei >= 0) {
               ic->key1 = (uintptr_t)in | ((uintptr_t)(uint32_t)ei << 48);
