@@ -2115,6 +2115,57 @@ static Value bind_method(VM& vm, Value self, Value func) {
   return v_ptrv(b);
 }
 
+// 类属性上的 property/classmethod/staticmethod 形态归一（真类型化轮）：T_WRAPPER 直返；
+// 三类型的脚本子类实例按载荷解出内层 Wrapper；其余 VAL_UNDEF——描述符分派特判统一经此。
+// 注意：子类实例上的 __get__ 等覆盖不拦截（分派按内层 kind——引擎无完整描述符协议，记档偏差）
+static Value descr_as_wrapper(VM& vm, Value cv) {
+  if (!v_is_ptr(cv)) return VAL_UNDEF;
+  GCObject* o = v_ptr(cv);
+  if (o->tt == T_WRAPPER) return cv;
+  if (o->tt == T_INSTANCE) {
+    uint8_t pk = ((Instance*)o)->type->payload_kind;
+    if (pk == PK_PROPERTY || pk == PK_CLASSMETHOD || pk == PK_STATICMETHOD) {
+      Value p = pyl_payload(vm, cv, pk);
+      if (v_is_ptr(p) && v_ptr(p)->tt == T_WRAPPER) return p;
+    }
+  }
+  return VAL_UNDEF;
+}
+bool pyl_is_descr_obj(VM& vm, Value v) {
+  return descr_as_wrapper(vm, v) != VAL_UNDEF;
+}
+
+// 描述符三类型的 getset 字段（真类型化轮）：fget/fset/fdel/__doc__（property）、__func__（cm/sm）、
+// __isabstractmethod__（三者）——属性访问直读不绑定（数据描述符，先于实例字典；CPython getset 同型）。
+// 方法名（getter/setter/deleter/__get__…）不在此，落类型字典绑定。
+static bool descr_field_read(VM& vm, Value obj, Str* name, Value* out) {
+  Value wv = descr_as_wrapper(vm, obj);
+  if (wv == VAL_UNDEF) return false;
+  Wrapper* w = (Wrapper*)v_ptr(wv);
+  if (w->kind == W_PROPERTY) {
+    if (str_eq(name, pyl_str_c(vm, "fget"))) { *out = w->a; return true; }
+    if (str_eq(name, pyl_str_c(vm, "fset"))) { *out = w->b; return true; }
+    if (str_eq(name, pyl_str_c(vm, "fdel"))) { *out = w->c; return true; }
+    if (str_eq(name, pyl_str_c(vm, "__doc__"))) { *out = w->d; return true; }
+  } else {
+    if (str_eq(name, pyl_str_c(vm, "__func__"))) { *out = w->a; return true; }
+  }
+  if (str_eq(name, pyl_str_c(vm, "__isabstractmethod__"))) {
+    int ncheck = w->kind == W_PROPERTY ? 3 : 1;
+    for (int i = 0; i < ncheck; i++) {  // nokeep: 只产出布尔，本轮不入表
+      Value f = i == 0 ? w->a : i == 1 ? w->b : w->c;
+      if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION && ((Function*)v_ptr(f))->attrs) {
+        Value av;
+        if (dict_get_str(vm, ((Function*)v_ptr(f))->attrs, pyl_str_c(vm, "__isabstractmethod__"), &av) &&
+            v_truthy_raw(av)) { *out = VAL_TRUE; return true; }
+      }
+    }
+    *out = VAL_FALSE;
+    return true;
+  }
+  return false;
+}
+
 // 属性解析产物（内联缓存消费，技术方案 §5.3）
 
 // 内建值的类字典回落：方法表未命中后由下方三处属性路径回落。
@@ -2128,9 +2179,14 @@ int pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw) {
     GCObject* o = v_ptr(obj);
     if (o->tt == T_INSTANCE) {
       Instance* in = (Instance*)o;
+      // 描述符三类型实例（真类型化轮）：getset 字段直读在 pyl_getattr——类字典原生一律慢路径
+      if (in->type->payload_kind == PK_PROPERTY || in->type->payload_kind == PK_CLASSMETHOD ||
+          in->type->payload_kind == PK_STATICMETHOD)
+        return 3;
       Value cv = type_find_attr(vm, in->type, name);
       if (cv != VAL_UNDEF) {
-        if (v_is_ptr(cv) && v_ptr(cv)->tt == T_WRAPPER) return 3;  // property/class/static
+        if (pyl_is_descr_obj(vm, cv)) return 3;  // property/class/static（含三类型子类实例）：慢路径
+                                                 // 分派——kind2 值缓存按 tt<<8 键会跨实例串值
         if (in->attrs) {
           Value out;
           if (dict_get_str(vm, in->attrs, name, &out)) {
@@ -2156,6 +2212,8 @@ int pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw) {
       return 3;  // __getattr__ / AttributeError 慢路径
     }
     if (o->tt == T_TYPE || o->tt == T_MODULE) return 3;
+    if (o->tt == T_WRAPPER) return 3;  // 描述符三类型（真类型化轮）：getset 字段直读与方法绑定
+                                       // 全走 pyl_getattr 慢路径——类型字典原生不得在此按方法绑
     if (o->tt == T_LRU) {
       if (str_eq(name, pyl_str_c(vm, "__wrapped__"))) {
         *raw = ((LruCache*)o)->fn;
@@ -2215,8 +2273,9 @@ static Value super_getattr(VM& vm, Super* sp, Str* name) {
   for (uint32_t j = from; j < t->nmro; j++) {  // nokeep: 命中即返回，至多产出一个绑定方法
     Dict* d = t->mro[j]->dict;
     if (!(d && dict_get_str(vm, d, name, &out))) continue;
-    if (v_is_ptr(out) && v_ptr(out)->tt == T_WRAPPER) {
-      Wrapper* w = (Wrapper*)v_ptr(out);
+    Value wv = descr_as_wrapper(vm, out);
+    if (wv != VAL_UNDEF) {
+      Wrapper* w = (Wrapper*)v_ptr(wv);
       if (w->kind == W_STATICMETHOD) return w->a;  // 不绑定（__new__ 等隐式静态方法经 super 取到）
       if (w->kind == W_CLASSMETHOD) {  // 绑定到类：obj 是实例则取其类型，是类则就是它
         Value cls_v = v_is_ptr(self_v) && v_ptr(self_v)->tt == T_INSTANCE
@@ -2296,10 +2355,17 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
         *out = v_ptrv(in->attrs);
         return true;
       }
+      {  // 描述符三类型实例：getset 字段（数据描述符——先于实例字典）
+        Value fv;
+        if (descr_field_read(vm, obj, name, &fv)) { *out = fv; return true; }
+      }
       Value cv = type_find_attr(vm, in->type, name);
       if (cv != VAL_UNDEF) {
-        if (v_is_ptr(cv) && v_ptr(cv)->tt == T_WRAPPER) {
-          Wrapper* w = (Wrapper*)v_ptr(cv);
+        Value wv = descr_as_wrapper(vm, cv);
+        if (wv != VAL_UNDEF) {
+          Value fv;
+          if (descr_field_read(vm, cv, name, &fv)) { *out = fv; return true; }  // getset 字段
+          Wrapper* w = (Wrapper*)v_ptr(wv);
           if (w->kind == W_PROPERTY) {
             if (w->a == VAL_NONE) return false;  // 无 getter
             Value gargs[1] = {obj};
@@ -2311,7 +2377,7 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
             if (dict_get_str(vm, in->attrs, name, &av)) { *out = av; return true; }
           }
           if (w->kind == W_CLASSMETHOD) { *out = bind_method(vm, v_ptrv(in->type), w->a); return true; }
-          *out = w->a;  // staticmethod / property 对象本身
+          *out = w->a;  // staticmethod
           return true;
         }
         if (in->attrs) {
@@ -2368,8 +2434,9 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
         // 类自身 MRO 未命中：回落到元类的 MRO（同 pyl_getattr——普通方法绑定到类，元类上的 classmethod 绑定到元类自己）
         Value mv = type_find_attr(vm, t->meta, name);
         if (mv != VAL_UNDEF) {
-          if (v_is_ptr(mv) && v_ptr(mv)->tt == T_WRAPPER) {
-            Wrapper* w = (Wrapper*)v_ptr(mv);
+          Value wv = descr_as_wrapper(vm, mv);
+          if (wv != VAL_UNDEF) {
+            Wrapper* w = (Wrapper*)v_ptr(wv);
             if (w->kind == W_STATICMETHOD) { *out = w->a; return true; }
             *out = bind_method(vm, v_ptrv(t->meta), w->a);
             return true;
@@ -2393,8 +2460,9 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
         }
         return false;
       }
-      if (v_is_ptr(cv) && v_ptr(cv)->tt == T_WRAPPER) {
-        Wrapper* w = (Wrapper*)v_ptr(cv);
+      Value wv = descr_as_wrapper(vm, cv);
+      if (wv != VAL_UNDEF) {
+        Wrapper* w = (Wrapper*)v_ptr(wv);
         if (w->kind == W_CLASSMETHOD) { *out = bind_method(vm, obj, w->a); return true; }
         if (w->kind == W_STATICMETHOD) { *out = w->a; return true; }
         *out = cv;
@@ -2431,6 +2499,10 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
       if (str_eq(name, pyl_str_c(vm, "start"))) { *out = s->start; return true; }
       if (str_eq(name, pyl_str_c(vm, "stop"))) { *out = s->stop; return true; }
       if (str_eq(name, pyl_str_c(vm, "step"))) { *out = s->step; return true; }
+    }
+    if (o->tt == T_WRAPPER) {  // getset 字段直读；方法名落类型字典（尾部绑定）
+      Value fv;
+      if (descr_field_read(vm, obj, name, &fv)) { *out = fv; return true; }
     }
     if (o->tt == T_NATIVE || o->tt == T_BOUND) {  // 内建函数 / 绑定方法的名字（与 pyl_getattr 同序）
       if (dunder_name(name, 7) &&
@@ -2834,8 +2906,9 @@ Value type_getattr_default(VM& vm, Value obj, Str* name) {
       }
       Value cv = type_find_attr(vm, t, name);
       if (cv != VAL_UNDEF) {
-        if (v_is_ptr(cv) && v_ptr(cv)->tt == T_WRAPPER) {
-          Wrapper* w = (Wrapper*)v_ptr(cv);
+        Value wv = descr_as_wrapper(vm, cv);
+        if (wv != VAL_UNDEF) {
+          Wrapper* w = (Wrapper*)v_ptr(wv);
           if (w->kind == W_CLASSMETHOD) return bind_method(vm, obj, w->a);
           if (w->kind == W_STATICMETHOD) return w->a;
           return cv;  // property 对象本身
@@ -2853,8 +2926,9 @@ Value type_getattr_default(VM& vm, Value obj, Str* name) {
       if (t->meta && t->meta != t) {
         Value mv = type_find_attr(vm, t->meta, name);
         if (mv != VAL_UNDEF) {
-          if (v_is_ptr(mv) && v_ptr(mv)->tt == T_WRAPPER) {
-            Wrapper* w = (Wrapper*)v_ptr(mv);
+          Value wv = descr_as_wrapper(vm, mv);
+          if (wv != VAL_UNDEF) {
+            Wrapper* w = (Wrapper*)v_ptr(wv);
             if (w->kind == W_STATICMETHOD) return w->a;
             return bind_method(vm, v_ptrv(t->meta), w->a);  // classmethod：绑定到元类
           }
@@ -2899,10 +2973,17 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
         }
         return v_ptrv(in->attrs);
       }
+      {  // 描述符三类型实例：getset 字段（数据描述符——先于实例字典；descr_field_read 自查载荷种类）
+        Value fv;
+        if (descr_field_read(vm, obj, name, &fv)) return fv;
+      }
       Value cv = type_find_attr(vm, in->type, name);
       if (cv != VAL_UNDEF) {
-        if (v_is_ptr(cv) && v_ptr(cv)->tt == T_WRAPPER) {
-          Wrapper* w = (Wrapper*)v_ptr(cv);
+        Value wv = descr_as_wrapper(vm, cv);
+        if (wv != VAL_UNDEF) {
+          Value fv;
+          if (descr_field_read(vm, cv, name, &fv)) return fv;  // getset 字段（数据描述符）
+          Wrapper* w = (Wrapper*)v_ptr(wv);
           if (w->kind == W_PROPERTY) {
             if (w->a == VAL_NONE) pyl_error(vm, EXC_ATTRIBUTE, "unreadable attribute '%s'", name->data);
             Value args[1] = {obj};
@@ -3108,24 +3189,11 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       if (str_eq(name, pyl_str_c(vm, "stop"))) return s->stop;
       if (str_eq(name, pyl_str_c(vm, "step"))) return s->step;
     }
+    // T_WRAPPER 方法名（getter/setter/deleter/__get__…）落类型字典（尾部 builtin_clsdict_lookup
+    // 绑定）；getset 字段（fget/fset/fdel/__doc__/__func__/__isabstractmethod__）在此直读
     if (o->tt == T_WRAPPER) {
-      // 脚本级 property：@x.setter / @x.getter 经绑定原生返回新 Wrapper
-      Wrapper* w = (Wrapper*)o;
-      if (w->kind == W_PROPERTY) {
-        const char* slot = nullptr;
-        if (str_eq(name, pyl_str_c(vm, "setter"))) slot = "__prop_setter__";
-        else if (str_eq(name, pyl_str_c(vm, "getter"))) slot = "__prop_getter__";
-        else if (str_eq(name, pyl_str_c(vm, "fget"))) return w->a;  // 取值 / 设值访问器（没设则 None）
-        else if (str_eq(name, pyl_str_c(vm, "fset"))) return w->b;
-        if (slot) {
-          Value fn;
-          if (dict_get_str(vm, vm.builtins, pyl_str_c(vm, slot), &fn))
-            return bind_method(vm, obj, fn);
-        }
-      } else if (str_eq(name, pyl_str_c(vm, "__func__"))) {
-        return w->a;  // classmethod / staticmethod 对象包着的原函数
-      }
-      pyl_error(vm, EXC_ATTRIBUTE, "'%s' object has no attribute '%s'", pyl_type_name(vm, obj), name->data);
+      Value fv;
+      if (descr_field_read(vm, obj, name, &fv)) return fv;
     }
     if (o->tt == T_NATIVE || o->tt == T_BOUND) {
       // __name__ / __qualname__：内建函数的名字（绑定方法取被绑定函数的；无名 native 不提供）
@@ -3291,9 +3359,12 @@ const char* pyl_native_doc(const char* owner, const char* name) {
 void pyl_inst_setattr_generic(VM& vm, Value obj, Str* name, Value v) {
   Instance* in = (Instance*)v_ptr(obj);
   Value cv = type_find_attr(vm, in->type, name);
-  if (v_is_ptr(cv) && v_ptr(cv)->tt == T_WRAPPER && ((Wrapper*)v_ptr(cv))->kind == W_PROPERTY) {
-    Wrapper* w = (Wrapper*)v_ptr(cv);
-    if (w->b == VAL_NONE) pyl_error(vm, EXC_ATTRIBUTE, "attribute '%s' has no setter", name->data);
+  Value wv = descr_as_wrapper(vm, cv);
+  if (wv != VAL_UNDEF && ((Wrapper*)v_ptr(wv))->kind == W_PROPERTY) {
+    Wrapper* w = (Wrapper*)v_ptr(wv);
+    if (w->b == VAL_NONE)
+      pyl_error(vm, EXC_ATTRIBUTE, "property '%s' of '%s' object has no setter",
+                name->data, in->type->name ? in->type->name->data : "?");
     Value args[2] = {obj, v};
     pyl_call(vm, w->b, args, 2);
     return;
@@ -3441,12 +3512,19 @@ void pyl_inst_delattr_generic(VM& vm, Value obj, Str* name) {
   }
   if (dunder_name(name, 9) && str_eq(name, pyl_rstr(vm, RID_CLASS)))
     pyl_error(vm, EXC_TYPE, "can't delete __class__ attribute");
-  // property（数据描述符）无 deleter（fdel 位随路线图 property 真类型化补）：按 CPython 文案报
+  // property（数据描述符）：有 fdel 调 fdel(obj)；无按 CPython 文案报（真类型化轮起支持 deleter）
   {
     Value cv = type_find_attr(vm, in->type, name);
-    if (v_is_ptr(cv) && v_ptr(cv)->tt == T_WRAPPER && ((Wrapper*)v_ptr(cv))->kind == W_PROPERTY)
-      pyl_error(vm, EXC_ATTRIBUTE, "property '%s' of '%s' object has no deleter",
-                name->data, in->type->name ? in->type->name->data : "?");
+    Value wv = descr_as_wrapper(vm, cv);
+    if (wv != VAL_UNDEF && ((Wrapper*)v_ptr(wv))->kind == W_PROPERTY) {
+      Wrapper* w = (Wrapper*)v_ptr(wv);
+      if (w->c == VAL_NONE)
+        pyl_error(vm, EXC_ATTRIBUTE, "property '%s' of '%s' object has no deleter",
+                  name->data, in->type->name ? in->type->name->data : "?");
+      Value args[1] = {obj};
+      pyl_call(vm, w->c, args, 1);  // pyl_call 入口即挂根，nopin
+      return;
+    }
   }
   if (in->attrs && dict_del(vm, in->attrs, v_ptrv(name))) {
     in->attrs_version++;  // 形状变化（删除）：IC/迭代器失效

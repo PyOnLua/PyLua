@@ -3160,6 +3160,8 @@ static void rt_register_payload_types(VM& vm) {
     w->kind = W_CLASSMETHOD;
     w->a = v_ptrv(n);
     w->b = VAL_NONE;
+    w->c = VAL_NONE;  // gc_alloc 不清零：四槽逐一写全（真类型化轮扩槽）
+    w->d = VAL_NONE;
     dict_set_str(vm, vm.prim_types[PK_DICT]->dict, n->name, v_ptrv(w));
   }
 }

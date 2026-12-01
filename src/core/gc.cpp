@@ -186,7 +186,9 @@ static void gc_trav_bound(VM& vm, GCObject* o) {
   Bound* b = (Bound*)o; gc_mark_value(vm, b->self); gc_mark_value(vm, b->func);
 }
 static void gc_trav_wrapper(VM& vm, GCObject* o) {
-  Wrapper* w = (Wrapper*)o; gc_mark_value(vm, w->a); gc_mark_value(vm, w->b);
+  Wrapper* w = (Wrapper*)o;  // property: a-d 四脚本引用；class/static: a（b-d 构造点置 None）
+  gc_mark_value(vm, w->a); gc_mark_value(vm, w->b);
+  gc_mark_value(vm, w->c); gc_mark_value(vm, w->d);
 }
 static void gc_trav_slice(VM& vm, GCObject* o) {
   Slice* s = (Slice*)o;  // 三槽位原样存任意脚本值（3.12+ 不收窄）

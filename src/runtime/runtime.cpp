@@ -209,6 +209,9 @@ static uint8_t type_payload_base(VM& vm, Type* t) {
       return t->prim_kind;
     case PK_SET:
       return t == vm.frozenset_type ? 0xFF : PK_SET;
+    case PK_PROPERTY: case PK_CLASSMETHOD: case PK_STATICMETHOD:
+      // 描述符三件套：子类实例载荷 Wrapper（真类型化轮——分派点经 pyl_is_descr_obj 归一）
+      return t->prim_kind;
     default:
       return 0xFF;
   }
@@ -1353,8 +1356,10 @@ static Value n_callable(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!v_is_ptr(v)) return VAL_FALSE;
   switch (v_ptr(v)->tt) {
     case T_NATIVE: case T_FUNCTION: case T_BOUND: case T_TYPE: case T_WRAPPER: case T_LRU:
-      // property 对象不可调用（precall 同判）；classmethod/staticmethod 包装可调用
-      if (v_ptr(v)->tt == T_WRAPPER && ((Wrapper*)v_ptr(v))->kind == W_PROPERTY)
+      // property 对象不可调用（precall 同判）；classmethod 对象不可自调（CPython 同——须经属性
+      // 访问绑定）；staticmethod 可调（3.10+）
+      if (v_ptr(v)->tt == T_WRAPPER &&
+          ((Wrapper*)v_ptr(v))->kind != W_STATICMETHOD)
         return VAL_FALSE;
       return VAL_TRUE;
     case T_INSTANCE: {
@@ -1365,31 +1370,255 @@ static Value n_callable(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
 }
 
-// ---------------- 装饰器三件套（脚本级 property/classmethod/staticmethod） ----
-static Value n_property(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  Value fget = nargs >= 1 ? ARG(0) : VAL_NONE;
-  Value fset = nargs >= 2 ? ARG(1) : VAL_NONE;
+// ---------------- 描述符三件套（property/classmethod/staticmethod 真类型化轮） ----
+// 构造：prim_type_call PK_* 承接（slice/range/type 同病理同修）。property([fget[, fset[, fdel[, doc]]]])
+// 位置或 fget/fset/fdel/doc 关键字（不做可调用校验——CPython 同）；classmethod/staticmethod(func) 恰 1 参。
+static uint8_t wkind_of_pk(uint8_t pk) {
+  return pk == PK_PROPERTY ? (uint8_t)W_PROPERTY
+         : pk == PK_CLASSMETHOD ? (uint8_t)W_CLASSMETHOD : (uint8_t)W_STATICMETHOD;
+}
+// 载荷填充（构造与子类 __init__ 共用）：gc_alloc 不清零——四槽逐一写全
+static void descr_fill(VM& vm, Wrapper* w, uint32_t args_base, int nargs, Dict* kw, uint8_t pk) {
+  w->a = VAL_NONE; w->b = VAL_NONE; w->c = VAL_NONE; w->d = VAL_NONE;
+  if (pk == PK_PROPERTY) {
+    if (nargs > 4) pyl_error(vm, EXC_TYPE, "property expected at most 4 arguments, got %d", nargs);
+    if (nargs >= 1) w->a = ARG(0);
+    if (nargs >= 2) w->b = ARG(1);
+    if (nargs >= 3) w->c = ARG(2);
+    if (nargs >= 4) w->d = ARG(3);
+    if (kw && kw->elive) {
+      // 🔴不得 static：KS 的 slot 指针按本次 w 初始化（static 会在首调捕获陈旧地址）
+      const struct { const char* name; Value* slot; } KS[] = {
+          {"fget", &w->a}, {"fset", &w->b}, {"fdel", &w->c}, {"doc", &w->d}};
+      for (uint32_t i = 0; i < kw->esize; i++) {  // nokeep: 只写本地 Wrapper 槽，本轮不产出对象
+        if (kw->entries[i].k == VAL_UNDEF) continue;
+        Value k = kw->entries[i].k, v = kw->entries[i].v;
+        if (!(v_is_ptr(k) && v_ptr(k)->tt == T_STR))
+          pyl_error(vm, EXC_TYPE, "keywords must be strings");
+        bool hit = false;
+        for (auto& e : KS) {
+          if (!str_eq((Str*)v_ptr(k), pyl_str_c(vm, e.name))) continue;
+          if (*e.slot != VAL_NONE && *e.slot != v)  // 位置+关键字同槽：CPython multiple-values 同型
+            pyl_error(vm, EXC_TYPE, "property() got multiple values for argument '%s'", e.name);
+          *e.slot = v;
+          hit = true;
+          break;
+        }
+        if (!hit)
+          pyl_error(vm, EXC_TYPE, "'%s' is an invalid keyword argument for property()",
+                    ((Str*)v_ptr(k))->data);
+      }
+    }
+    return;
+  }
+  const char* nm = pk == PK_CLASSMETHOD ? "classmethod" : "staticmethod";
+  if (nargs == 0) pyl_error(vm, EXC_TYPE, "%s expected 1 argument, got 0", nm);
+  if (nargs != 1) pyl_error(vm, EXC_TYPE, "%s expected 1 argument, got %d", nm, nargs);
+  if (kw && kw->elive) pyl_error(vm, EXC_TYPE, "%s() takes no keyword arguments", nm);
+  w->a = ARG(0);
+}
+Value pyl_descr_construct(VM& vm, uint32_t args_base, int nargs, Dict* kw, uint8_t pk) {
   Wrapper* w = (Wrapper*)gc_alloc(vm, T_WRAPPER, sizeof(Wrapper));
-  w->kind = W_PROPERTY;
-  w->a = fget;
-  w->b = fset;
+  w->kind = wkind_of_pk(pk);
+  descr_fill(vm, w, args_base, nargs, kw, pk);
   return v_ptrv(w);
 }
-static Value n_classmethod(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  NARGC(nargs, 1);
-  Wrapper* w = (Wrapper*)gc_alloc(vm, T_WRAPPER, sizeof(Wrapper));
-  w->kind = W_CLASSMETHOD;
-  w->a = ARG(0);
-  w->b = VAL_NONE;
-  return v_ptrv(w);
+// 描述符三类型方法面的 self 归一：子类实例 → 载荷 Wrapper；裸 Wrapper → 原值；其余报错
+static Value descr_self(VM& vm, Value self, uint8_t pk, const char* mname) {
+  if (v_is_ptr(self) && v_ptr(self)->tt == T_INSTANCE) {
+    Instance* in = (Instance*)v_ptr(self);
+    if (in->type->payload_kind == pk && in->payload != VAL_UNDEF &&
+        v_is_ptr(in->payload) && v_ptr(in->payload)->tt == T_WRAPPER)
+      return in->payload;
+  } else if (v_is_ptr(self) && v_ptr(self)->tt == T_WRAPPER &&
+             ((Wrapper*)v_ptr(self))->kind == wkind_of_pk(pk)) {
+    return self;
+  }
+  const char* tn = pk == PK_PROPERTY ? "property" : pk == PK_CLASSMETHOD ? "classmethod" : "staticmethod";
+  pyl_error(vm, EXC_TYPE, "descriptor '%s' for '%s' objects doesn't apply to a '%s' object",
+            mname, tn, pyl_type_name(vm, self));
+  return VAL_NONE;
 }
-static Value n_staticmethod(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  NARGC(nargs, 1);
+// 绑定方法（object.cpp bind_method 同构的本地形态——跨 TU 不导出）
+static Value rt_bind_method(VM& vm, Value self, Value func) {
+  Bound* b = (Bound*)gc_alloc(vm, T_BOUND, sizeof(Bound));
+  b->self = self; b->func = func;
+  return v_ptrv(b);
+}
+static Value descr_field_user(VM& vm, uint32_t args_base) {
+  Value cv = vm.co->stack[args_base - 1];  // 被调槽（调用约定）——Native.user 携带槽位号/pk
+  if (!v_is_ptr(cv) || v_ptr(cv)->tt != T_NATIVE)
+    pyl_error(vm, EXC_RUNTIME, "internal: descriptor method without callee slot");
+  return cv;
+}
+// property 字段读取（user 0/1/2/3 → fget/fset/fdel/__doc__）
+static Value m_prop_field(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs < 1)
+    pyl_error(vm, EXC_TYPE, "unbound method property.fget() needs an argument");
+  Value cv = descr_field_user(vm, args_base);
+  int idx = (int)(uintptr_t)((Native*)v_ptr(cv))->user;
+  Value self = descr_self(vm, ARG(0), PK_PROPERTY, idx == 0 ? "fget" : idx == 1 ? "fset" : idx == 2 ? "fdel" : "__doc__");
+  Wrapper* w = (Wrapper*)v_ptr(self);
+  return idx == 0 ? w->a : idx == 1 ? w->b : idx == 2 ? w->c : w->d;
+}
+// @p.getter(f) / @p.setter(f) / @p.deleter(f)：返回新 property——未设槽沿袭（CPython 3.11+ 同）
+static Value m_prop_getter(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs != 2) pyl_error(vm, EXC_TYPE, "getter expected 1 argument, got %d", nargs < 1 ? 0 : nargs - 1);
+  Value self = descr_self(vm, ARG(0), PK_PROPERTY, "getter");
+  Wrapper* w = (Wrapper*)v_ptr(self);
+  Wrapper* nw = (Wrapper*)gc_alloc(vm, T_WRAPPER, sizeof(Wrapper));
+  nw->kind = W_PROPERTY;
+  nw->a = ARG(1); nw->b = w->b; nw->c = w->c; nw->d = w->d;
+  return v_ptrv(nw);
+}
+static Value m_prop_setter(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs != 2) pyl_error(vm, EXC_TYPE, "setter expected 1 argument, got %d", nargs < 1 ? 0 : nargs - 1);
+  Value self = descr_self(vm, ARG(0), PK_PROPERTY, "setter");
+  Wrapper* w = (Wrapper*)v_ptr(self);
+  Wrapper* nw = (Wrapper*)gc_alloc(vm, T_WRAPPER, sizeof(Wrapper));
+  nw->kind = W_PROPERTY;
+  nw->a = w->a; nw->b = ARG(1); nw->c = w->c; nw->d = w->d;
+  return v_ptrv(nw);
+}
+static Value m_prop_deleter(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs != 2) pyl_error(vm, EXC_TYPE, "deleter expected 1 argument, got %d", nargs < 1 ? 0 : nargs - 1);
+  Value self = descr_self(vm, ARG(0), PK_PROPERTY, "deleter");
+  Wrapper* w = (Wrapper*)v_ptr(self);
+  Wrapper* nw = (Wrapper*)gc_alloc(vm, T_WRAPPER, sizeof(Wrapper));
+  nw->kind = W_PROPERTY;
+  nw->a = w->a; nw->b = w->b; nw->c = ARG(1); nw->d = w->d;
+  return v_ptrv(nw);
+}
+// __get__/__set__/__delete__ 直调（CPython slot wrapper 同型；缺访问器的文案名取 fget.__name__）
+static const char* descr_fget_name(VM& vm, Wrapper* w) {
+  if (v_is_ptr(w->a) && v_ptr(w->a)->tt == T_FUNCTION && ((Function*)v_ptr(w->a))->p->name)
+    return ((Function*)v_ptr(w->a))->p->name->data;
+  if (v_is_ptr(w->a) && v_ptr(w->a)->tt == T_NATIVE && ((Native*)v_ptr(w->a))->name)
+    return ((Native*)v_ptr(w->a))->name->data;
+  return nullptr;
+}
+static Value m_prop_du_get(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs < 2 || nargs > 3)
+    pyl_error(vm, EXC_TYPE, "__get__ expected 1 or 2 arguments, got %d", nargs < 1 ? 0 : nargs - 1);
+  Value recv = ARG(0);  // 子类实例：经类取值返回实例本身（CPython property.__get__(None, owner) 同型）
+  Value self = descr_self(vm, ARG(0), PK_PROPERTY, "__get__");
+  Wrapper* w = (Wrapper*)v_ptr(self);
+  if (v_is_none(ARG(1))) return recv;
+  if (w->a == VAL_NONE)
+    pyl_error(vm, EXC_ATTRIBUTE, "property of '%s' object has no getter", pyl_type_name(vm, ARG(1)));
+  Value args[1] = {ARG(1)};
+  return pyl_call(vm, w->a, args, 1);  // pyl_call 入口即挂根，nopin
+}
+static Value m_prop_du_set(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs != 3)
+    pyl_error(vm, EXC_TYPE, "__set__ expected 2 arguments, got %d", nargs < 1 ? 0 : nargs - 1);
+  Value self = descr_self(vm, ARG(0), PK_PROPERTY, "__set__");
+  Wrapper* w = (Wrapper*)v_ptr(self);
+  if (w->b == VAL_NONE) {
+    const char* fn = descr_fget_name(vm, w);
+    if (fn) pyl_error(vm, EXC_ATTRIBUTE, "property '%s' of '%s' object has no setter",
+                      fn, pyl_type_name(vm, ARG(1)));
+    pyl_error(vm, EXC_ATTRIBUTE, "property of '%s' object has no setter", pyl_type_name(vm, ARG(1)));
+  }
+  Value args[2] = {ARG(1), ARG(2)};
+  pyl_call(vm, w->b, args, 2);
+  return VAL_NONE;
+}
+static Value m_prop_du_del(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs != 2)
+    pyl_error(vm, EXC_TYPE, "__delete__ expected 1 argument, got %d", nargs < 1 ? 0 : nargs - 1);
+  Value self = descr_self(vm, ARG(0), PK_PROPERTY, "__delete__");
+  Wrapper* w = (Wrapper*)v_ptr(self);
+  if (w->c == VAL_NONE) {
+    const char* fn = descr_fget_name(vm, w);
+    if (fn) pyl_error(vm, EXC_ATTRIBUTE, "property '%s' of '%s' object has no deleter",
+                      fn, pyl_type_name(vm, ARG(1)));
+    pyl_error(vm, EXC_ATTRIBUTE, "property of '%s' object has no deleter", pyl_type_name(vm, ARG(1)));
+  }
+  Value args[1] = {ARG(1)};
+  pyl_call(vm, w->c, args, 1);
+  return VAL_NONE;
+}
+// __isabstractmethod__：property 视 fget/fset/fdel 任一；classmethod/staticmethod 视 __func__（CPython getset 同型）
+static Value m_descr_isabstract(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs < 1)
+    pyl_error(vm, EXC_TYPE, "unbound method __isabstractmethod__() needs an argument");
+  Value cv = descr_field_user(vm, args_base);
+  uint8_t pk = (uint8_t)(uintptr_t)((Native*)v_ptr(cv))->user;
+  Value self = descr_self(vm, ARG(0), pk, "__isabstractmethod__");
+  Wrapper* w = (Wrapper*)v_ptr(self);
+  int ncheck = pk == PK_PROPERTY ? 3 : 1;
+  for (int i = 0; i < ncheck; i++) {
+    Value f = i == 0 ? w->a : i == 1 ? w->b : w->c;
+    if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION && ((Function*)v_ptr(f))->attrs) {
+      Value av;
+      if (dict_get_str(vm, ((Function*)v_ptr(f))->attrs, pyl_str_c(vm, "__isabstractmethod__"), &av) &&
+          v_truthy_raw(av))
+        return VAL_TRUE;
+    }
+  }
+  return VAL_FALSE;
+}
+// classmethod/staticmethod 字段与 __get__（user=pk）
+static Value m_descr_func(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs < 1)
+    pyl_error(vm, EXC_TYPE, "unbound method __func__() needs an argument");
+  Value cv = descr_field_user(vm, args_base);
+  uint8_t pk = (uint8_t)(uintptr_t)((Native*)v_ptr(cv))->user;
+  Value self = descr_self(vm, ARG(0), pk, "__func__");
+  return ((Wrapper*)v_ptr(self))->a;
+}
+static Value m_descr_du_get(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  Value cv = descr_field_user(vm, args_base);
+  uint8_t pk = (uint8_t)(uintptr_t)((Native*)v_ptr(cv))->user;
+  if (nargs < 2 || nargs > 3)
+    pyl_error(vm, EXC_TYPE, "__get__ expected 1 or 2 arguments, got %d", nargs < 1 ? 0 : nargs - 1);
+  Value self = descr_self(vm, ARG(0), pk, "__get__");
+  Wrapper* w = (Wrapper*)v_ptr(self);
+  if (wkind_of_pk(pk) == W_STATICMETHOD) return w->a;  // staticmethod：原函数（CPython 同）
+  // classmethod：绑定到 owner（缺省按 obj 推——实例取其类型，类则就是它）
+  Value tgt = nargs >= 3 ? ARG(2) : ARG(1);
+  if (v_is_ptr(tgt) && v_ptr(tgt)->tt == T_INSTANCE)
+    tgt = v_ptrv(((Instance*)v_ptr(tgt))->type);
+  return rt_bind_method(vm, tgt, w->a);
+}
+// 子类构造（挂三类型类字典）：__new__(cls, ...) 建空载荷实例（cls 即内建类型时就地填并返回裸 Wrapper）；
+// __init__(self, ...) 填载荷字段。TF_HAS_NEW 路径由建类期扫描 MRO 自动启用（payload_kind 经 type_payload_base）
+static Value n_descr_new(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  Type* cls = nargs > 0 && v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_TYPE ? (Type*)v_ptr(ARG(0)) : nullptr;
+  uint8_t pk = cls ? type_payload_base(vm, cls) : (uint8_t)0xFF;
+  const char* tn = pk == PK_PROPERTY ? "property" : pk == PK_CLASSMETHOD ? "classmethod" : pk == PK_STATICMETHOD ? "staticmethod" : "property";
+  if (pk != PK_PROPERTY && pk != PK_CLASSMETHOD && pk != PK_STATICMETHOD)
+    pyl_error(vm, EXC_TYPE, "%s.__new__(%s): %s is not a subtype of %s", tn,
+              cls && cls->name ? cls->name->data : "?",
+              cls && cls->name ? cls->name->data : "?", tn);
   Wrapper* w = (Wrapper*)gc_alloc(vm, T_WRAPPER, sizeof(Wrapper));
-  w->kind = W_STATICMETHOD;
-  w->a = ARG(0);
-  w->b = VAL_NONE;
-  return v_ptrv(w);
+  w->kind = wkind_of_pk(pk);
+  if (cls == vm.prim_types[pk]) {  // 裸内建形态直调：就地填、返回裸 Wrapper（实参本应给 __init__ 的在此消费）
+    descr_fill(vm, w, args_base + 1, nargs - 1, kw, pk);
+    return v_ptrv(w);
+  }
+  Instance* in = (Instance*)gc_alloc(vm, T_INSTANCE, sizeof(Instance));
+  in->type = cls;
+  in->attrs_version = 0;  // gc_alloc 不清零：字段逐一初始化
+  in->attrs = nullptr;
+  w->a = VAL_NONE; w->b = VAL_NONE; w->c = VAL_NONE; w->d = VAL_NONE;
+  in->payload = v_ptrv(w);  // 其间只有分配——不是 GC 点
+  in->host = nullptr;
+  return v_ptrv(in);
+}
+static Value n_descr_init(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  if (nargs < 1)
+    pyl_error(vm, EXC_TYPE, "descriptor '__init__' of 'property' object needs an argument");
+  uint8_t pk = 0xFF;
+  if (v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_INSTANCE)
+    pk = ((Instance*)v_ptr(ARG(0)))->type->payload_kind;
+  if (pk != PK_PROPERTY && pk != PK_CLASSMETHOD && pk != PK_STATICMETHOD)
+    pyl_error(vm, EXC_TYPE, "descriptor '__init__' for 'property' objects doesn't apply to a '%s' object",
+              pyl_type_name(vm, ARG(0)));
+  Value self = descr_self(vm, ARG(0), pk, "__init__");
+  descr_fill(vm, (Wrapper*)v_ptr(self), args_base + 1, nargs - 1, kw, pk);
+  return VAL_NONE;
 }
 // object.__new__(cls)：建 cls 的空实例（attrs 惰性、无内建载荷）——用户 __new__ 里super.__new__(cls) 的落点。
 static Value n_object_new(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -1529,29 +1758,8 @@ static Value n_type_delattr(VM& vm, uint32_t args_base, int nargs, Dict*) {
   type_delattr_default(vm, cls, (Str*)v_ptr(ARG(1)));
   return VAL_NONE;
 }
-// prop.setter/getter
-static Value n_prop_setter(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  NARGC(nargs, 2);
-  Value self = ARG(0);
-  if (!(v_is_ptr(self) && v_ptr(self)->tt == T_WRAPPER && ((Wrapper*)v_ptr(self))->kind == W_PROPERTY))
-    pyl_error(vm, EXC_TYPE, "setter: expected property object");
-  Wrapper* nw = (Wrapper*)gc_alloc(vm, T_WRAPPER, sizeof(Wrapper));
-  nw->kind = W_PROPERTY;
-  nw->a = ((Wrapper*)v_ptr(self))->a;
-  nw->b = ARG(1);
-  return v_ptrv(nw);
-}
-static Value n_prop_getter(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  NARGC(nargs, 2);
-  Value self = ARG(0);
-  if (!(v_is_ptr(self) && v_ptr(self)->tt == T_WRAPPER && ((Wrapper*)v_ptr(self))->kind == W_PROPERTY))
-    pyl_error(vm, EXC_TYPE, "getter: expected property object");
-  Wrapper* nw = (Wrapper*)gc_alloc(vm, T_WRAPPER, sizeof(Wrapper));
-  nw->kind = W_PROPERTY;
-  nw->a = ARG(1);
-  nw->b = ((Wrapper*)v_ptr(self))->b;
-  return v_ptrv(nw);
-}
+// prop.setter/getter 旧实现已由类型字典原生（m_prop_getter/m_prop_setter/m_prop_deleter）替代——
+// builtins 间接层（__prop_setter__/__prop_getter__）随之撤销
 
 static Value n_input(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs >= 1) {
@@ -1988,6 +2196,8 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       w->kind = W_CLASSMETHOD;
       w->a = fv;
       w->b = VAL_NONE;
+      w->c = VAL_NONE;  // gc_alloc 不清零：四槽逐一写全（真类型化轮扩槽）
+      w->d = VAL_NONE;
       dict_set_str(vm, dict, kd, v_ptrv(w));  // 新包装对象到手即写入已挂根的字典，其间无 GC 点
     }
   }
@@ -2000,6 +2210,8 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       w->kind = W_STATICMETHOD;
       w->a = fv;
       w->b = VAL_NONE;
+      w->c = VAL_NONE;  // 同上
+      w->d = VAL_NONE;
       dict_set_str(vm, dict, kn, v_ptrv(w));
     }
     for (uint32_t i = 0; i < t->nmro; i++) {
@@ -3145,11 +3357,9 @@ void rt_register_core(VM& vm) {
   reg_native(vm, "exit", n_quit);
   reg_native(vm, "super", n_super);
   reg_native(vm, "open", n_open);
-  reg_native(vm, "property", n_property);
-  reg_native(vm, "classmethod", n_classmethod);
-  reg_native(vm, "staticmethod", n_staticmethod);
-  reg_native(vm, "__prop_setter__", n_prop_setter);
-  reg_native(vm, "__prop_getter__", n_prop_getter);
+  // property/classmethod/staticmethod 不再注册 native：类型对象暴露到 builtins（PT 表），
+  // 构造走 prim_type_call PK_*；方法面（getter/setter/deleter/fget/…/__get__…/__new__/__init__）
+  // 挂各类型类字典（vm_create 描述符方法面块）——builtins 间接层 __prop_*__ 撤销
   reg_native(vm, "__create_class__", n_create_class);
   reg_native(vm, "__param_names__", n_param_names);
   reg_native(vm, "__exc_match__", n_exc_match);
@@ -3447,6 +3657,46 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
         dict_set_str(*vm, tp->dict, tn->name, v_ptrv(tn));
       }
     }
+    // 描述符三件套方法面（真类型化轮）：挂各类型类字典——子类实例经 MRO 可见，裸 Wrapper 经
+    // builtin_clsdict_lookup 尾部可见（pyl_getattr/pyl_trygetattr 的 T_WRAPPER 特判已撤）。
+    // Native.user：m_prop_field 槽位号 / 其余 pk 标记（进程期只读静态位）
+    {
+      auto hang_pk = [&](uint8_t pk, const char* nm, NativeFn fn, void* user) {
+        Native* n = (Native*)gc_alloc(*vm, T_NATIVE, sizeof(Native));
+        n->name = nullptr;
+        n->fn = nullptr;
+        n->user = nullptr;
+        n->name = pyl_str_c(*vm, nm);
+        n->fn = fn;
+        n->user = user;
+        dict_set_str(*vm, vm->prim_types[pk]->dict, n->name, v_ptrv(n));
+      };
+      // property：字段读取 + 访问器链 + 描述符协议 + 子类构造
+      hang_pk(PK_PROPERTY, "fget", m_prop_field, (void*)(uintptr_t)0);
+      hang_pk(PK_PROPERTY, "fset", m_prop_field, (void*)(uintptr_t)1);
+      hang_pk(PK_PROPERTY, "fdel", m_prop_field, (void*)(uintptr_t)2);
+      hang_pk(PK_PROPERTY, "__doc__", m_prop_field, (void*)(uintptr_t)3);
+      hang_pk(PK_PROPERTY, "getter", m_prop_getter, nullptr);
+      hang_pk(PK_PROPERTY, "setter", m_prop_setter, nullptr);
+      hang_pk(PK_PROPERTY, "deleter", m_prop_deleter, nullptr);
+      hang_pk(PK_PROPERTY, "__get__", m_prop_du_get, nullptr);
+      hang_pk(PK_PROPERTY, "__set__", m_prop_du_set, nullptr);
+      hang_pk(PK_PROPERTY, "__delete__", m_prop_du_del, nullptr);
+      hang_pk(PK_PROPERTY, "__isabstractmethod__", m_descr_isabstract, (void*)(uintptr_t)PK_PROPERTY);
+      hang_pk(PK_PROPERTY, "__new__", n_descr_new, nullptr);
+      hang_pk(PK_PROPERTY, "__init__", n_descr_init, nullptr);
+      // classmethod / staticmethod：__func__ + __get__ + 抽象标记 + 子类构造
+      hang_pk(PK_CLASSMETHOD, "__func__", m_descr_func, (void*)(uintptr_t)PK_CLASSMETHOD);
+      hang_pk(PK_CLASSMETHOD, "__get__", m_descr_du_get, (void*)(uintptr_t)PK_CLASSMETHOD);
+      hang_pk(PK_CLASSMETHOD, "__isabstractmethod__", m_descr_isabstract, (void*)(uintptr_t)PK_CLASSMETHOD);
+      hang_pk(PK_CLASSMETHOD, "__new__", n_descr_new, nullptr);
+      hang_pk(PK_CLASSMETHOD, "__init__", n_descr_init, nullptr);
+      hang_pk(PK_STATICMETHOD, "__func__", m_descr_func, (void*)(uintptr_t)PK_STATICMETHOD);
+      hang_pk(PK_STATICMETHOD, "__get__", m_descr_du_get, (void*)(uintptr_t)PK_STATICMETHOD);
+      hang_pk(PK_STATICMETHOD, "__isabstractmethod__", m_descr_isabstract, (void*)(uintptr_t)PK_STATICMETHOD);
+      hang_pk(PK_STATICMETHOD, "__new__", n_descr_new, nullptr);
+      hang_pk(PK_STATICMETHOD, "__init__", n_descr_init, nullptr);
+    }
   }
   // 基础类型作为可调用对象暴露到 builtins（list/int/str...）
   {
@@ -3457,6 +3707,8 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
       {PK_U32STR, "u32str"},
       {PK_MEMVIEW, "memoryview"},  // 本次轮
       {PK_SLICE, "slice"},         // 一等类型化轮：类型对象暴露（构造走 prim_type_call）
+      {PK_PROPERTY, "property"}, {PK_CLASSMETHOD, "classmethod"}, {PK_STATICMETHOD, "staticmethod"},
+                                   // 描述符三件套真类型化轮：类型对象暴露（构造走 prim_type_call）
     };
     for (auto& e : PT)
       dict_set_str(*vm, vm->builtins, pyl_str_c(*vm, e.name), v_ptrv(vm->prim_types[e.k]));

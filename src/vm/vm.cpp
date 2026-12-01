@@ -1916,6 +1916,8 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
       Value step = nargs >= 3 ? vm.co->stack[args_base + 2] : VAL_NONE;
       return v_ptrv(pyl_new_slice(vm, start, stop, step));
     }
+    case PK_PROPERTY: case PK_CLASSMETHOD: case PK_STATICMETHOD:  // 描述符三件套真类型化轮
+      return pyl_descr_construct(vm, args_base, nargs, kw, t->prim_kind);
     case PK_TYPE: {
       // type 改类对象暴露后的构造承接——default 落 VAL_UNDEF 会写空槽，必须显式接住
       if (nargs == 3) return pyl_create_class_call(vm, args_base, nargs, kw);
@@ -1990,10 +1992,12 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw, uint32_t
     }
     case T_WRAPPER: {
       Wrapper* w = (Wrapper*)o;
-      if (w->kind == W_CLASSMETHOD || w->kind == W_STATICMETHOD) {
+      if (w->kind == W_STATICMETHOD) {  // staticmethod 可自调（3.10+）：解包原函数
         co->stack[func_idx] = w->a;
         return precall(vm, func_idx, nargs, kw, hops + 1);
       }
+      if (w->kind == W_CLASSMETHOD)  // CPython 同：classmethod 对象不可自调（须经属性访问绑定）
+        pyl_error(vm, EXC_TYPE, "'classmethod' object is not callable");
       pyl_error(vm, EXC_TYPE, "'property' object is not callable");
     }
     case T_TYPE: {
@@ -2774,11 +2778,12 @@ enter_loop:;
         pyl_setattr(vm, obj, name, val);  // 慢路径（__setattr__ 钩子 / property setter / 新键插入）
         keep_trim(vm);  // 指令边界：截断保活表
         if (in->attrs && in->attrs->esize <= 0xFFFF) {
-          // 跳过类上定义了 property（T_WRAPPER）或自定义 __setattr__ 的属性：钩子可能经 super
-          // 落了 attrs——缓存会让后续写直访 entries 绕过钩子；object 自带原生 = 通用语义不算。
+          // 跳过类上定义了 property/classmethod/staticmethod（真类型化轮：含三类型子类实例）
+          // 或自定义 __setattr__ 的属性：钩子/描述符可能经 super 落了 attrs——缓存会让后续写
+          // 直访 entries 绕过钩子；object 自带原生 = 通用语义不算。
           // 类字典后补钩子经 type_dict_epoch bump 使旧缓存失 ver1，天然不漏
           Value ta = type_find_attr(vm, in->type, name);
-          if (!(v_is_ptr(ta) && v_ptr(ta)->tt == T_WRAPPER) &&
+          if (!pyl_is_descr_obj(vm, ta) &&
               !pyl_type_custom_hook(vm, in->type, pyl_str_c(vm, "__setattr__"))) {
             int32_t ei = dict_find_index_str(vm, in->attrs, name);
             if (ei >= 0) {

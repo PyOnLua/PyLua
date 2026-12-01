@@ -320,7 +320,21 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       }
     }
     case T_SUPER: return pyl_str_new(vm, "<super>", 7, false);
-    case T_WRAPPER: return pyl_str_new(vm, "<property>", 10, false);
+    case T_WRAPPER: {
+      // 描述符三件套（真类型化轮）：property 无地址（引擎惯例）；classmethod/staticmethod 嵌函数 repr
+      Wrapper* w = (Wrapper*)o;
+      if (w->kind == W_PROPERTY) return pyl_str_new(vm, "<property object>", 16, false);
+      const char* head = w->kind == W_CLASSMETHOD ? "<classmethod(" : "<staticmethod(";
+      StrBuf sb;
+      sb.init();
+      SbGuard sbg(vm, sb);  // 内层 repr 可跑用户 __repr__（可长跳）
+      PinGuard pw(vm, v);   // 期间 wrapper 自身保活
+      sb.put(vm, head, (uint32_t)(w->kind == W_CLASSMETHOD ? 13 : 14));
+      Str* inner = repr_impl(vm, w->a, depth + 1);
+      sb.put(vm, inner->data, inner->len);
+      sb.put(vm, ")>", 2);
+      return sb.finish(vm, false);
+    }
     case T_FILE: {
       File* f = (File*)o;
       if (f->closed) return pyl_str_new(vm, "<closed file>", 13, false);

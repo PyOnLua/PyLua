@@ -1,0 +1,117 @@
+# 冒烟（临时，确定性输出）：property/classmethod/staticmethod 真类型化
+def attempt(label, fn):
+    try:
+        r = fn()
+        print(label, '->', r)
+    except Exception as e:
+        print(label, '->', type(e).__name__ + ':', e)
+
+def gf(s): return 11
+def gf2(s): return 22
+def sf(s, v): pass
+def sf2(s, v): pass
+def df(s): pass
+def df2(s): pass
+
+p = property(gf, sf, df)
+print(type(p) is property, isinstance(p, property))
+print(p.fget is gf, p.fset is sf, p.fdel is df, p.__doc__)
+print(property().fget, property().fset, property().fdel, property().__doc__)
+print(property(gf, sf, df, 'hi').__doc__)
+print(property(doc='d').__doc__, property(fget=gf).fget is gf, property(1).fget)
+print(property(gf).getter(gf2).fget is gf2)
+print(property(gf, sf, df).getter(gf2).fset is sf, property(gf, sf, df).getter(gf2).fdel is df)
+print(property(gf).setter(sf2).fget is gf, property(gf, sf, df).deleter(df2).fdel is df2)
+print(property(gf, sf, df).deleter(df2).fset is sf)
+print(property(gf).__isabstractmethod__, property(gf).deleter(df).__isabstractmethod__)
+
+cm = classmethod(gf)
+sm = staticmethod(gf)
+print(type(cm) is classmethod, type(sm) is staticmethod)
+print(cm.__func__ is gf, sm.__func__ is gf)
+print(isinstance(cm, classmethod), isinstance(cm, property))
+attempt('call cm', lambda: cm())
+attempt('call sm', lambda: sm())
+print(sm('x'))
+attempt('ctor cm0', lambda: classmethod())
+attempt('ctor cm2', lambda: classmethod(gf, 1))
+attempt('ctor sm0', lambda: staticmethod())
+attempt('cm get call', lambda: classmethod(gf).__get__('o', int)('k'))
+print(staticmethod(gf).__get__('o', int) is gf)
+print(classmethod(gf).__isabstractmethod__)
+
+class B:
+    @property
+    def p(self): return 99
+    @p.setter
+    def p(self, v): self._v = v
+    @p.deleter
+    def p(self): del self._v
+b = B()
+print(b.p)
+b.p = 5
+print(b._v)
+del b.p
+print(hasattr(b, '_v'))
+
+class R:
+    @property
+    def ro(self): return 1
+r = R()
+attempt('set ro', lambda: setattr(r, 'ro', 2))
+attempt('del ro', lambda: delattr(r, 'ro'))
+
+class MyProp(property):
+    pass
+m = MyProp(gf)
+print(type(m) is MyProp, isinstance(m, property))
+print(m.fget is gf, m.fset, m.fdel, m.__doc__)
+class C:
+    p = MyProp(gf)
+print(C().p)
+print(C.p is C.__dict__['p'])
+class MyCM(classmethod):
+    pass
+class D:
+    m = MyCM(gf)
+attempt('cm bind call', lambda: (D.m(1), D().m(2)))
+print(isinstance(MyCM(gf), classmethod))
+class MySM(staticmethod):
+    pass
+class E:
+    s = MySM(gf)
+print(E.s is gf, E().s is gf)
+
+print(property(gf).__get__(None, int) is not None)
+print(property(gf).__get__('z'))
+attempt('du get none', lambda: property().__get__('z'))
+attempt('du set', lambda: property(gf, sf).__set__('z', 9))
+attempt('du set ro', lambda: property(gf, gf).__set__('z', 9))
+attempt('du del', lambda: property(gf, sf, df).__delete__('z'))
+attempt('du del ro', lambda: property(gf, sf).__delete__('z'))
+attempt('du del noname', lambda: property().__delete__('z'))
+rp = property(gf, sf, df)
+rp.__set__('z', 9)
+rp.__delete__('z')
+
+def abs_fn(): pass
+abs_fn.__isabstractmethod__ = True
+print(property(abs_fn).__isabstractmethod__, classmethod(abs_fn).__isabstractmethod__,
+      staticmethod(abs_fn).__isabstractmethod__)
+
+print(callable(property()), callable(property(gf)), callable(cm), callable(sm))
+print(repr(property()).startswith('<property'), repr(cm).startswith('<classmethod(<function gf'),
+      repr(sm).startswith('<staticmethod(<function gf'))
+attempt('subclass base', lambda: type('X', (property, object), {}))
+class F:
+    @staticmethod
+    def sm2(a): return ('sm2', a)
+    @classmethod
+    def cm2(cls, a): return ('cm2', cls.__name__, a)
+    @property
+    def pr(self): return 'pr'
+f = F()
+print(f.sm2(1), F.cm2(2), f.pr)
+print(dict.fromkeys([1, 2]).get(1))
+attempt('sub get call', lambda: (m.fget('q'), m.__get__(None, int) is m))
+print(getattr(m, 'getter') is not None, getattr(sm, 'setter', 'none'))
