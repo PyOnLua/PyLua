@@ -249,6 +249,9 @@ int main(int argc, char** argv) {
     fflush(stderr);
     return EXCEPTION_CONTINUE_SEARCH;
   });
+  // 排障增强（opt-in）：PYLUA_CRASH_DUMP=1/<路径> 时在文本法证之外再写 minidump
+  //（跨线程现场，定位 winpthreads 启动竞态一类只在并发下出现的崩溃）
+  pyl_install_crash_dump("pylua");
 #endif
   // 装载期守护锚（2026-11-23 NTH 收口轮）：bootstrap/首编译窗无 execute 帧的 OOM
   // 致命上抛落此转干净致命错 exit(1)（此前 "pylua internal: throw outside

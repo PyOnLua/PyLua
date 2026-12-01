@@ -2443,6 +2443,44 @@ static void test_gc_full_midprop() {
   mark("[gfull] done\n");
 }
 
+// 直调 gc_minor 撞上进行中的增量标记（2026-12-01，已知问题 ② 回归）。
+// bug：gc_minor 入口无条件 gray_n = 0——PROPAGATE 期灰栈里的灰对象被摘链后不再遍历，
+// 其子对象永远不标：幼年灰对象本轮按"非黑即死"被扫、OLD 灰对象的新幼年子对象也没人标
+// （major_atomic 整程清扫放掉）——确定性误收。自动路径只在 PAUSE 调 minor（gc_check 的
+// 相位分流），能踩到的只有宿主/白盒直调。修法：入口 phase != PAUSE 交 gc_full 收口。
+static void test_gc_minor_midprop() {
+  mark("[gmin] enter\n");
+  VM* vm = vm_create();
+  // stress 档跳过：每个 gc_check 直接全量回收，进不了"增量标记进行中"这个阶段
+  if (vm->gc.stress == 0) {
+    List* G = pyl_new_list(*vm);
+    uint32_t pg = gc_pin(*vm, v_ptrv(G));
+    gc_full(*vm);  // G 晋升 OLD；相位 PAUSE
+    CHECK(vm->gc.phase == GCS_PAUSE);
+    CHECK(gf_enter_propagate(*vm));
+    CHECK(ib_color((GCObject*)G) == GC_GRAY);  // 根已入灰栈、未遍历
+    Value n = rd_new_marked(*vm, 77);
+    list_push(*vm, G, n);  // 持有者灰着：写屏障不动作，N 只经 G 可达
+    CHECK(ib_color((GCObject*)G) == GC_GRAY);
+    CHECK(ib_color(v_ptr(n)) != GC_BLACK);
+    // 直调 minor：修复前 gray_n = 0 摘掉灰着的 G，N 非黑 → 本轮幼年清扫放掉
+    gc_minor(*vm);
+    CHECK(vm->gc.phase == GCS_PAUSE);  // 收口后相位回 PAUSE
+    CHECK(gf_on_heap(*vm, (GCObject*)G));
+    CHECK(gf_on_heap(*vm, v_ptr(n)));
+    if (gf_on_heap(*vm, v_ptr(n)))  // 已释放则不再解引用（判死由上一行给出）
+      CHECK(G->size == 1 && rd_list_ok(*vm, G->items[0], 77));
+    // 再收一轮，确认稳定
+    gc_full(*vm);
+    CHECK(gf_on_heap(*vm, (GCObject*)G) && gf_on_heap(*vm, v_ptr(n)));
+    if (gf_on_heap(*vm, v_ptr(n)))
+      CHECK(G->size == 1 && rd_list_ok(*vm, G->items[0], 77));
+    gc_unpin(*vm, pg);
+  }
+  vm_destroy(vm);
+  mark("[gmin] done\n");
+}
+
 // memoryview（本次轮）GC 不变式：①视图死亡归还 bytearray 导出计数（GC 收走未 release 的
 // 视图后 bytearray 恢复可变长）；②trav 挂根 owner——bytearray 仅经视图可达时不被收、
 // 内容完好；③导出期 bytearray 变长被门禁拦住（BufferError）
@@ -3649,6 +3687,8 @@ int main(int argc, char** argv) {
   setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
 #ifdef _WIN32
   SetUnhandledExceptionFilter(crash_filter);
+  // 排障增强（opt-in）：PYLUA_CRASH_DUMP=1/<路径> 时额外写 minidump（跨线程现场）
+  pyl_install_crash_dump("tests");
 #endif
   // 子串过滤（2026-11-22 快速迭代）：./build/tests [名...] 只跑名字含任一子串的
   // 测试；无参 = 全量（原行为不变）。顺带消除 value/containers/fib 的历史双跑
@@ -3690,6 +3730,7 @@ int main(int argc, char** argv) {
     {"rem_dedup", test_rem_dedup},
     {"inc_barrier", test_inc_barrier},
     {"gc_full_midprop", test_gc_full_midprop},
+    {"gc_minor_midprop", test_gc_minor_midprop},
     {"half_built_proto", test_half_built_proto},
     {"function_attrs", test_function_attrs},
     {"plc_meta_roundtrip", test_plc_meta_roundtrip},
