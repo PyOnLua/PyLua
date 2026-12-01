@@ -2107,6 +2107,23 @@ bool pyl_type_custom_hook(VM& vm, Type* t, Str* name) {
   Value hook = type_find_attr_owner(vm, t, name, &owner);
   return hook != VAL_UNDEF && owner && owner != vm.object_type;
 }
+static void type_refresh_hooks(VM& vm, Type* t) {
+  uint32_t ep = vm.type_dict_epoch ? vm.type_dict_epoch : 1u;
+  if (t->hook_epoch == ep && t->hook_epoch != 0) return;
+  uint32_t f = t->vm_flags & ~(TF_CUSTOM_SETATTR | TF_CUSTOM_DELATTR);
+  if (pyl_type_custom_hook(vm, t, pyl_str_c(vm, "__setattr__"))) f |= TF_CUSTOM_SETATTR;
+  if (pyl_type_custom_hook(vm, t, pyl_str_c(vm, "__delattr__"))) f |= TF_CUSTOM_DELATTR;
+  t->vm_flags = f;
+  t->hook_epoch = ep;
+}
+bool pyl_type_has_custom_setattr(VM& vm, Type* t) {
+  type_refresh_hooks(vm, t);
+  return (t->vm_flags & TF_CUSTOM_SETATTR) != 0;
+}
+bool pyl_type_has_custom_delattr(VM& vm, Type* t) {
+  type_refresh_hooks(vm, t);
+  return (t->vm_flags & TF_CUSTOM_DELATTR) != 0;
+}
 
 // ---------------- 属性协议 ----
 static Value bind_method(VM& vm, Value self, Value func) {
@@ -2363,8 +2380,6 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
       if (cv != VAL_UNDEF) {
         Value wv = descr_as_wrapper(vm, cv);
         if (wv != VAL_UNDEF) {
-          Value fv;
-          if (descr_field_read(vm, cv, name, &fv)) { *out = fv; return true; }  // getset 字段
           Wrapper* w = (Wrapper*)v_ptr(wv);
           if (w->kind == W_PROPERTY) {
             if (w->a == VAL_NONE) return false;  // 无 getter
@@ -2766,6 +2781,7 @@ static bool type_getset_attr(VM& vm, Type* t, Str* name, Value* out) {
   bool is_base = str_eq(name, pyl_str_c(vm, "__base__"));
   if (!is_mro && !is_bases && !is_base) return false;
   std::vector<Value> vs;
+  CxxGuard<std::vector<Value>> gvs(vm, &vs);
   if (is_mro) {
     for (uint32_t i = 0; i < t->nmro; i++) vs.push_back(v_ptrv(t->mro[i]));
   } else if (t->bases && t->nbases) {
@@ -2981,8 +2997,6 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       if (cv != VAL_UNDEF) {
         Value wv = descr_as_wrapper(vm, cv);
         if (wv != VAL_UNDEF) {
-          Value fv;
-          if (descr_field_read(vm, cv, name, &fv)) return fv;  // getset 字段（数据描述符）
           Wrapper* w = (Wrapper*)v_ptr(wv);
           if (w->kind == W_PROPERTY) {
             if (w->a == VAL_NONE) pyl_error(vm, EXC_ATTRIBUTE, "unreadable attribute '%s'", name->data);
@@ -3354,10 +3368,26 @@ const char* pyl_native_doc(const char* owner, const char* name) {
   return nullptr;
 }
 
+static bool descr_readonly_field(VM& vm, uint8_t pk, Str* name) {
+  if (pk == PK_PROPERTY) {
+    return str_eq(name, pyl_str_c(vm, "fget")) || str_eq(name, pyl_str_c(vm, "fset")) ||
+           str_eq(name, pyl_str_c(vm, "fdel")) ||
+           str_eq(name, pyl_str_c(vm, "__isabstractmethod__"));
+  }
+  if (pk == PK_CLASSMETHOD || pk == PK_STATICMETHOD) {
+    return str_eq(name, pyl_str_c(vm, "__func__")) ||
+           str_eq(name, pyl_str_c(vm, "__isabstractmethod__"));
+  }
+  return false;
+}
+
 // 实例通用属性写（property setter / __dict__ 整体替换 / attrs 落表）——CPython
 // PyObject_GenericSetAttr 同序；object.__setattr__ 与无自定义 __setattr__ 时的公共落点。
 void pyl_inst_setattr_generic(VM& vm, Value obj, Str* name, Value v) {
   Instance* in = (Instance*)v_ptr(obj);
+  if (descr_readonly_field(vm, in->type->payload_kind, name))
+    pyl_error(vm, EXC_ATTRIBUTE, "attribute '%s' of '%s' objects is not writable",
+              name->data, in->type->name ? in->type->name->data : "?");
   Value cv = type_find_attr(vm, in->type, name);
   Value wv = descr_as_wrapper(vm, cv);
   if (wv != VAL_UNDEF && ((Wrapper*)v_ptr(wv))->kind == W_PROPERTY) {
@@ -3402,17 +3432,19 @@ void pyl_inst_setattr_generic(VM& vm, Value obj, Str* name, Value v) {
 // staticmethod 解包；property 以 getter(self) 的产物为被调体；其余可调用对象（无
 // __get__ 形态）不前置 self——CPython 同。
 static Value bind_setattro_hook(VM& vm, Value obj, Instance* in, Value hook) {
+  Value wv = descr_as_wrapper(vm, hook);
+  if (wv != VAL_UNDEF) {
+    Wrapper* w = (Wrapper*)v_ptr(wv);
+    if (w->kind == W_CLASSMETHOD) return bind_method(vm, v_ptrv(in->type), w->a);
+    if (w->kind == W_STATICMETHOD) return w->a;
+    if (w->a == VAL_NONE) pyl_error(vm, EXC_ATTRIBUTE, "unreadable attribute");
+    Value gargs[1] = {obj};  // property：getter(self) 的产物才是被调体
+    return pyl_call(vm, w->a, gargs, 1);
+  }
   if (!v_is_ptr(hook)) return hook;
   switch (v_ptr(hook)->tt) {
     case T_FUNCTION: case T_NATIVE:
       return bind_method(vm, obj, hook);
-    case T_WRAPPER: {
-      Wrapper* w = (Wrapper*)v_ptr(hook);
-      if (w->kind == W_CLASSMETHOD) return bind_method(vm, v_ptrv(in->type), w->a);
-      if (w->kind == W_STATICMETHOD) return w->a;
-      Value gargs[1] = {obj};  // property：getter(self) 的产物才是被调体
-      return pyl_call(vm, w->a, gargs, 1);
-    }
     default:
       return hook;
   }
@@ -3432,14 +3464,15 @@ void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
     }
     if (o->tt == T_INSTANCE) {
       Instance* in = (Instance*)o;
-      // 实例级 __setattr__（CPython slot_tp_setattro 写侧）：类型 MRO 上自定义了才分派。
-      // object 自带原生 = 通用语义，不在此列（否则一切实例写都递归进钩子）。
-      Type* owner = nullptr;
-      Value hook = type_find_attr_owner(vm, in->type, pyl_str_c(vm, "__setattr__"), &owner);
-      if (owner && owner != vm.object_type) {
-        Value args[2] = {v_ptrv(name), v};
-        pyl_call(vm, bind_setattro_hook(vm, obj, in, hook), args, 2);  // 返回值忽略；pyl_call 入口即挂根，nopin
-        return;
+      // 实例级 __setattr__（CPython slot_tp_setattro 写侧）：按 hook_epoch 缓存 O(1) 判定。
+      if (pyl_type_has_custom_setattr(vm, in->type)) {
+        Type* owner = nullptr;
+        Value hook = type_find_attr_owner(vm, in->type, pyl_str_c(vm, "__setattr__"), &owner);
+        if (owner && owner != vm.object_type) {
+          Value args[2] = {v_ptrv(name), v};
+          pyl_call(vm, bind_setattro_hook(vm, obj, in, hook), args, 2);  // 返回值忽略；pyl_call 入口即挂根，nopin
+          return;
+        }
       }
       pyl_inst_setattr_generic(vm, obj, name, v);
       return;
@@ -3503,6 +3536,9 @@ void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
 // object.__delattr__ 与类型 MRO 上无自定义 __delattr__ 时的公共落点。
 void pyl_inst_delattr_generic(VM& vm, Value obj, Str* name) {
   Instance* in = (Instance*)v_ptr(obj);
+  if (descr_readonly_field(vm, in->type->payload_kind, name))
+    pyl_error(vm, EXC_ATTRIBUTE, "cannot delete attribute '%s' of '%s' objects",
+              name->data, in->type->name ? in->type->name->data : "?");
   // __dict__：换新空属性字典（旧字典独立存活——CPython 同）
   if (dunder_name(name, 8) && str_eq(name, pyl_rstr(vm, RID_DICT))) {
     in->attrs = pyl_new_dict(vm);
@@ -3546,13 +3582,15 @@ void pyl_delattr(VM& vm, Value obj, Str* name) {
     }
     if (o->tt == T_INSTANCE) {
       Instance* in = (Instance*)o;
-      // 实例级 __delattr__（CPython slot_tp_setattro 删侧）：分派口径同 pyl_setattr 写侧
-      Type* owner = nullptr;
-      Value hook = type_find_attr_owner(vm, in->type, pyl_str_c(vm, "__delattr__"), &owner);
-      if (owner && owner != vm.object_type) {
-        Value args[1] = {v_ptrv(name)};
-        pyl_call(vm, bind_setattro_hook(vm, obj, in, hook), args, 1);  // 返回值忽略；pyl_call 入口即挂根，nopin
-        return;
+      // 实例级 __delattr__（CPython slot_tp_setattro 删侧）：按 hook_epoch 缓存 O(1) 判定
+      if (pyl_type_has_custom_delattr(vm, in->type)) {
+        Type* owner = nullptr;
+        Value hook = type_find_attr_owner(vm, in->type, pyl_str_c(vm, "__delattr__"), &owner);
+        if (owner && owner != vm.object_type) {
+          Value args[1] = {v_ptrv(name)};
+          pyl_call(vm, bind_setattro_hook(vm, obj, in, hook), args, 1);  // 返回值忽略；pyl_call 入口即挂根，nopin
+          return;
+        }
       }
       pyl_inst_delattr_generic(vm, obj, name);
       return;
@@ -4072,19 +4110,19 @@ Value pyl_getitem(VM& vm, Value obj, Value key) {
             if (i > 0) rest *= mv_shape(m)[i];
           }
           shape64[0] = cnt;
-          strides64[0] = mv_strides(m)[0] * st;
           // L-1：cnt==0（如 memoryview(b'')[::-1] 算出 lo=-1）不得按 lo 偏移——data-1 是越界指针算术 UB
           {
             int64_t sd = mv_strides(m)[0];
-            if (sd != 0 && ((sd > 0 && (st > INT64_MAX / sd || st < INT64_MIN / sd)) ||
-                            (sd < 0 && (st < INT64_MAX / sd || st > INT64_MIN / sd))))
+            __int128 ns = (__int128)sd * (__int128)st;
+            if (ns > INT64_MAX || ns < INT64_MIN)
               pyl_error(vm, EXC_OVERFLOW, "memoryview slice stride overflow");
+            strides64[0] = (int64_t)ns;
             const uint8_t* base = m->data;
             if (cnt != 0) {
-              if (sd != 0 && ((sd > 0 && (lo > INT64_MAX / sd || lo < INT64_MIN / sd)) ||
-                              (sd < 0 && (lo < INT64_MAX / sd || lo > INT64_MIN / sd))))
+              __int128 off = (__int128)sd * (__int128)lo;
+              if (off > INT64_MAX || off < INT64_MIN)
                 pyl_error(vm, EXC_OVERFLOW, "memoryview slice offset overflow");
-              base += sd * lo;
+              base += (int64_t)off;
             }
             return mv_derive(vm, m, base, (uint32_t)(cnt * rest), m->readonly, shape64, strides64);
           }
@@ -4197,9 +4235,10 @@ static void arr_assign_slice_impl(VM& vm, Array* a, Slice* sl, Value val) {
     if ((int64_t)src->size != n)
       pyl_error(vm, EXC_VALUE, "attempt to assign array of size %d to extended slice of size %d",
                 (int)src->size, (int)n);
-    uint32_t j = 0;
-    for (int64_t i = lo; st > 0 ? i < hi : i > hi; i += st)
-      arr_set_elem(vm, a, (uint32_t)i, src->items[j++]);
+    for (int64_t k = 0; k < n; k++) {
+      int64_t idx = lo + (int64_t)((__int128)k * (__int128)st);
+      arr_set_elem(vm, a, (uint32_t)idx, src->items[k]);
+    }
     return;
   }
   // 同型 array 源：无用户代码，边界可先算
@@ -4229,14 +4268,16 @@ static void arr_assign_slice_impl(VM& vm, Array* a, Slice* sl, Value val) {
     // 自赋值物化：本作用域无 GC 安全点（arr_get_elem 只装箱数值、list_push 只扩容），无需挂根
     List* tmp = pyl_new_list(vm);
     for (uint32_t i = 0; i < src->size; i++) list_push(vm, tmp, arr_get_elem(vm, a, i));
-    uint32_t j = 0;
-    for (int64_t i = lo; st > 0 ? i < hi : i > hi; i += st)
-      arr_set_elem(vm, a, (uint32_t)i, tmp->items[j++]);
+    for (int64_t k = 0; k < n; k++) {
+      int64_t idx = lo + (int64_t)((__int128)k * (__int128)st);
+      arr_set_elem(vm, a, (uint32_t)idx, tmp->items[k]);
+    }
     return;
   }
-  uint32_t j = 0;
-  for (int64_t i = lo; st > 0 ? i < hi : i > hi; i += st)
-    arr_set_elem(vm, a, (uint32_t)i, arr_get_elem(vm, src, j++));
+  for (int64_t k = 0; k < n; k++) {
+    int64_t idx = lo + (int64_t)((__int128)k * (__int128)st);
+    arr_set_elem(vm, a, (uint32_t)idx, arr_get_elem(vm, src, (uint32_t)k));
+  }
 }
 
 static void arr_del_slice_impl(VM& vm, Array* a, Slice* sl) {

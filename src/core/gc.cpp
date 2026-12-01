@@ -829,6 +829,7 @@ void gc_minor(VM& vm) {
     gc_full(vm);
     return;
   }
+  gc_ensure_del_str(vm);
   vm.reentry_seq++;                      // 传不钉契约：回收入口即重入点（APICHECK 断言用）
   // 记忆集登记失败遗留过 OLD→幼年边
   if (g.arr_flags & GC_F_REM_OVERFLOW) {
@@ -1053,6 +1054,7 @@ void pyl_gc_pause_land(VM& vm, uint32_t depth) {
 void gc_free_all(VM& vm) {
   // 全清场景（vm_destroy）：一切对象合法死亡，护栏无意义且会读运行期过期快照产生假阳性——屏蔽之（snap_n 清零后 gc_pf_free 的断言直接跳过）
   vm.gc.guard_snap_n = 0;
+  vm.open_upvals = nullptr;  // 全部 Upvalue 与 Coroutine 一同销毁，避免 gc_free_coroutine 读已释放 Upvalue
   GCObject* o = vm.gc.objects;
   while (o) {
     GCObject* n = o->next;
@@ -1158,14 +1160,8 @@ static void gc_free_coroutine(VM& vm, GCObject* o) {
         if (!u->slot) { link = &u->next_open; continue; }  // 空防御（不变量下不可达）
         if (u->slot < lo) break;
         if (u->slot >= lo && u->slot < hi) {
-          // 这里写 u->closed 不需要写屏障：Upvalue 晚于其所在协程创建，两者每轮 minor 同步龄化 ⇒ u 不比 co 老。
-#ifdef PYLUA_APICHECK
-          if (vm.gc.in_minor && gc_is_old((GCObject*)u)) {
-            fprintf(stderr, "[apicheck] gc_free_coroutine: 幼年协程栈上有已老的 open upvalue（龄不变式破）\n");
-            abort();
-          }
-#endif
           u->closed = *u->slot;
+          gc_barrier(vm, (GCObject*)u, u->closed);  // 若 u 已先于 co 晋升老年代，闭合写入幼年值须补写屏障
           u->slot = &u->closed;
           *link = u->next_open;
         } else {

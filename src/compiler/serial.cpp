@@ -446,13 +446,15 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
       (uint32_t)numparams + is_vararg + has_kwargs + nkwo + 1 > maxstack)
     return nullptr;
   if (ncode == 0 || nup == 0) return nullptr;
-  if (depth == 0 && nup != 1) return nullptr;
+  if (depth == 0 && (nup != 1 || (flags & PF_GENERATOR))) return nullptr;
   if (pyl_code_reg_bound(code.data(), ncode) > maxstack) return nullptr;
   for (uint32_t i = 0; i < npn; i++)
     if (!pns[i]) return nullptr;
   for (uint32_t i = 0; i < nkwo; i++)
     if (!kwos[i]) return nullptr;
   for (Proto* c : children) {
+    if (c->nupvals == 0 || c->upvals[0].instack != 0 || c->upvals[0].idx != 0)
+      return nullptr;  // upvals[0] 恒为 <env> 链，禁绑父帧寄存器
     for (uint32_t u = 0; u < c->nupvals; u++) {
       if (c->upvals[u].instack) {
         if (c->upvals[u].idx >= maxstack) return nullptr;
@@ -488,12 +490,14 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
         if (i_bx(inst) >= nprotos) return nullptr;
         break;
       case OP_GETUPVAL: case OP_SETUPVAL:
-        if (i_b(inst) >= nup) return nullptr;
+        if (i_b(inst) == 0 || i_b(inst) >= nup) return nullptr;  // upvals[0] 为 <env>，禁止读写篡改
         break;
       case OP_CALL: case OP_TAILCALL:
-        // B = 实参个数 + 1（至少 1）。B == 0 会让 VM 的 nargs = B - 1 下溢成 0xFFFFFFFF，
-        // 随后的实参搬移按数十 GB 越界读写——编译器不会产出，仅畸形 .plc 可达。
-        if (i_b(inst) == 0) return nullptr;
+        // B = 实参个数 + 1（至少 1；k=1 含 self/哨兵槽，至少 2）。B == 0 会让 VM 的 nargs = B - 1 下溢成 0xFFFFFFFF。
+        if (i_b(inst) == 0 || (i_k(inst) && i_b(inst) < 2)) return nullptr;
+        break;
+      case OP_YIELD:
+        if (depth == 0 || !(flags & PF_GENERATOR)) return nullptr;
         break;
       case OP_JMP: {
         int64_t t = (int64_t)i + 1 + i_sj(inst);
@@ -506,6 +510,8 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
         break;
       }
       case OP_FORITER: case OP_FORLOOP:
+      case OP_FCMPLT: case OP_FCMPLE: case OP_FCMPGT: case OP_FCMPGE:
+      case OP_FCMPEQ: case OP_FCMPNE:
         if (i + 2 >= ncode) return nullptr;  // skip-next 后继 JMP 须在指令区内
         break;
       default: break;

@@ -305,6 +305,8 @@ static const void* x_bytes_data(pyl_vm* v, pyl_value val, size_t* n) {
   // memoryview 轮：视图同收。
   if (v_is_memview(val)) {
     VM& vm = as_vm(v);
+    MemView* m = (MemView*)v_ptr(val);
+    if (m->released || !(m->contig & 1)) return nullptr;  // 契约：出错返回 nullptr，不得从插件 C 帧 longjmp
     const uint8_t* p = nullptr;  // R12
     uint32_t ln;
     if (!pyl_buffer_view(vm, val, &p, &ln)) return nullptr;

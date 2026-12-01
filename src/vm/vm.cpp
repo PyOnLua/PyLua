@@ -2783,8 +2783,9 @@ enter_loop:;
           // 直访 entries 绕过钩子；object 自带原生 = 通用语义不算。
           // 类字典后补钩子经 type_dict_epoch bump 使旧缓存失 ver1，天然不漏
           Value ta = type_find_attr(vm, in->type, name);
-          if (!pyl_is_descr_obj(vm, ta) &&
-              !pyl_type_custom_hook(vm, in->type, pyl_str_c(vm, "__setattr__"))) {
+          if (!str_eq(name, pyl_rstr(vm, RID_DICT)) &&
+              !pyl_is_descr_obj(vm, ta) &&
+              !pyl_type_has_custom_setattr(vm, in->type)) {
             int32_t ei = dict_find_index_str(vm, in->attrs, name);
             if (ei >= 0) {
               ic->key1 = (uintptr_t)in | ((uintptr_t)(uint32_t)ei << 48);
@@ -3655,7 +3656,7 @@ enter_loop:;
           // cur/step 均在 int48 域（|v| < 2^47）——int64 直加恒不溢出，免 __int128
           int64_t niv = cur + step;
           if (i_fits48(niv)) R(_a) = v_int48(niv);  // 快路径无 GC 点（纯 R 写）——keep_trim 免（FORITER 快路径同律）
-          else vm.co->ci->base[_a] = pyl_int(vm, niv);  // 升箱恒稳写（可搬栈——FORITER 越界同律）
+          else { vm.co->ci->base[_a] = pyl_int(vm, niv); keep_trim(vm); }  // 升箱恒稳写并截断保活表
           pc += 1;  // 有值：跳过随后的 JMP（exit）
           VM_BREAK();
         }
@@ -3714,6 +3715,9 @@ enter_loop:;
         // 🔴局部名不得叫 inst——会遮蔽指令变量致 i_k/i_b 读 Value 位（本轮实踩）
         Value cause = i_k(inst) ? R(i_b(inst)) : VAL_NONE;
         Value exc_inst = pyl_call(vm, v, nullptr, 0);
+        if (!(v_is_ptr(exc_inst) && v_ptr(exc_inst)->tt == T_INSTANCE &&
+              exc_is(vm, exc_inst, EXC_BASE)))
+          pyl_error(vm, EXC_TYPE, "exceptions must derive from BaseException");
         if (i_k(inst)) {
           if (!v_is_none(cause)) exc_link(vm, exc_inst, "__cause__", cause);
           exc_link(vm, exc_inst, "__suppress_context__", VAL_TRUE);
@@ -3726,6 +3730,8 @@ enter_loop:;
 
     VM_CASE(YIELD) {
       Coroutine* co = vm.co;
+      if (!co->prev || !vm.resume_top)
+        pyl_error(vm, EXC_RUNTIME, "yield outside generator");
       if (vm.resume_top && vm.native_depth > vm.resume_top->native_depth)
         pyl_error(vm, EXC_RUNTIME, "cannot yield across a native call boundary");
       co->pc = pc;

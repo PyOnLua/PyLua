@@ -784,6 +784,7 @@ static Value cm_copy(VM& vm, uint32_t ab, int, Dict*) {
     Dict* from = fi == 0 ? src->flags : src->traps;
     Dict* to = fi == 0 ? c->flags : c->traps;
     if (!from || !to) continue;
+    PinGuard pf(vm, v_ptrv(from));
     for (uint32_t e = 0; e < from->esize; e++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
       if (from->entries[e].k == VAL_UNDEF) continue;
       dict_set(vm, to, from->entries[e].k,
@@ -955,6 +956,7 @@ static Value mf_copy_context(VM& vm, uint32_t ab, int na, Dict*) {
     Dict* from = fi == 0 ? src->flags : src->traps;
     Dict* to = fi == 0 ? c->flags : c->traps;
     if (!from || !to) continue;
+    PinGuard pf(vm, v_ptrv(from));
     for (uint32_t e = 0; e < from->esize; e++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
       if (from->entries[e].k == VAL_UNDEF) continue;
       dict_set(vm, to, from->entries[e].k,

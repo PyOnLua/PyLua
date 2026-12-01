@@ -1,0 +1,126 @@
+import gc
+
+# 1. 描述符子类老年代 __init__ 写屏障（old -> young 不应被 minor 误收）
+class MyProp(property): pass
+class MyCM(classmethod): pass
+class MySM(staticmethod): pass
+
+mp = MyProp(lambda self: 1)
+mc = MyCM(lambda cls: 1)
+ms = MySM(lambda: 1)
+gc.collect()  # 晋升老年代
+def mk_fn(val):
+    return lambda self: val
+mp.__init__(mk_fn(77))
+mc.__init__(lambda cls: cls.__name__)
+ms.__init__(lambda: 88)
+gc.collect(0)
+gc.collect(0)
+class Host1:
+    p = mp
+    c = mc
+    s = ms
+print("1_gc_barrier:", Host1().p, Host1().c(), Host1().s())
+
+# 2. 类上名为 fget / fset / fdel / __doc__ / __func__ / __isabstractmethod__ 的描述符属性不被截胡
+class Host2:
+    @property
+    def fget(self): return 42
+    @property
+    def __doc__(self): return "dyn_doc"
+    @classmethod
+    def __func__(cls): return "cm_" + cls.__name__
+    @property
+    def __isabstractmethod__(self): return "not_abs"
+
+h2 = Host2()
+print("2_names:", h2.fget, getattr(h2, "fget", None), h2.__doc__, h2.__func__(), h2.__isabstractmethod__)
+
+# 3. property.__doc__ 继承 fget.__doc__ 与显式 doc= 覆盖
+class Host3:
+    @property
+    def a(self):
+        """from fget"""
+        return 1
+    b = property(lambda self: 2, doc="explicit")
+print("3_doc:", Host3.a.__doc__, Host3.b.__doc__)
+
+# 4. property() 位置与关键字重复实参报错
+def f1(self): return 1
+for call in (lambda: property(None, fget=f1), lambda: property(f1, fget=f1)):
+    try:
+        call()
+        print("4_dup_kw: FAIL")
+    except TypeError:
+        print("4_dup_kw: TypeError")
+
+# 5. 描述符子类作为 __setattr__ / __delattr__ 钩子
+log5 = []
+class Host5:
+    @MyCM
+    def __setattr__(cls, name, val):
+        log5.append(("set", cls.__name__, name, val))
+        object.__setattr__(cls, name, val) if False else None
+    @MySM
+    def __delattr__(name):
+        log5.append(("del", name))
+
+h5 = Host5()
+h5.x = 10
+del h5.x
+print("5_hook_sub:", log5)
+
+# 6. classmethod.__get__(obj, None) 与内建类型绑定
+cm6 = classmethod(lambda cls: cls.__name__)
+class Host6: pass
+print("6_cm_get:", cm6.__get__(Host6(), None)(), cm6.__get__(123)())
+try:
+    cm6.__get__(None, None)
+    print("6_cm_none_none: FAIL")
+except TypeError:
+    print("6_cm_none_none: TypeError")
+
+# 7. 循环中 b.__dict__ = d（即使 d 含 '__dict__' 键也不得被 SETFIELD IC 劫持）
+class Box7: pass
+b7 = Box7()
+for d in ({"__dict__": 1, "x": 10}, {"y": 20}):
+    b7.__dict__ = d
+print("7_dict_ic:", b7.__dict__, hasattr(b7, "y"), b7.y)
+
+# 8. property 子类 .getter/.setter/.deleter 返回同子类；只读字段禁写删
+mp8 = MyProp(lambda self: getattr(self, "_v", 0))
+mp8_s = mp8.setter(lambda self, v: setattr(self, "_v", v))
+mp8_d = mp8_s.deleter(lambda self: setattr(self, "_v", -1))
+print("8_sub_copy:", type(mp8_s) is MyProp, type(mp8_d) is MyProp)
+class Host8:
+    v = mp8_d
+h8 = Host8()
+h8.v = 99
+v_after_set = h8.v
+del h8.v
+print("8_prop_ops:", v_after_set, h8.v)
+for act in (lambda: setattr(mp8, "fget", f1), lambda: delattr(mp8, "fget"), lambda: setattr(mc, "__func__", f1)):
+    try:
+        act()
+        print("8_ro: FAIL")
+    except AttributeError:
+        print("8_ro: AttributeError")
+
+# 9. slice.indices 未绑定调用
+print("9_slice_unbound:", slice.indices(slice(1, 5), 10))
+
+# 10. TF_CUSTOM_SETATTR / TF_CUSTOM_DELATTR 动态增删钩子生效
+log10 = []
+class Base10: pass
+class Sub10(Base10): pass
+s10 = Sub10()
+s10.a = 1  # 先建 SETFIELD IC
+s10.a = 2  # 命中 IC
+Base10.__setattr__ = lambda self, k, v: (log10.append(("set", k, v)), object.__setattr__(self, k, v))
+s10.a = 3  # 必须失 IC 并走钩子
+del Base10.__setattr__
+s10.a = 4  # 恢复通用写
+Base10.__delattr__ = lambda self, k: (log10.append(("del", k)), object.__delattr__(self, k))
+del s10.a
+del Base10.__delattr__
+print("10_dyn_hook:", s10.__dict__, log10)

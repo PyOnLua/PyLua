@@ -306,7 +306,9 @@ struct SerDec {
       case 'f': {
         i++;
         auto [ln, at] = len_colon();
+        if (memchr(s + at, 0, ln) != nullptr) fail("bad float");
         std::string fbuf(s + at, ln);  // .plc 浮点恒为 '.' 小数点：按 locale 无关口径解析
+        CxxGuard<std::string> gfbuf(vm, &fbuf);
         double d = 0.0;
         if (!str_to_double_l10n(fbuf.c_str(), &d)) fail("bad float");
         i = at + ln;

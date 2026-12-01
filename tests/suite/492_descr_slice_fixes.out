@@ -1,0 +1,16 @@
+1_gc_barrier: 77 Host1 88
+2_names: 42 42 dyn_doc cm_Host2 not_abs
+3_doc: from fget explicit
+4_dup_kw: TypeError
+4_dup_kw: TypeError
+5_hook_sub: [('set', 'Host5', 'x', 10), ('del', 'x')]
+6_cm_get: Host6 int
+6_cm_none_none: TypeError
+7_dict_ic: {'y': 20} True 20
+8_sub_copy: True True
+8_prop_ops: 99 -1
+8_ro: AttributeError
+8_ro: AttributeError
+8_ro: AttributeError
+9_slice_unbound: (1, 5, 1)
+10_dyn_hook: {} [('set', 'a', 3), ('del', 'a')]
