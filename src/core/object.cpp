@@ -358,9 +358,12 @@ Value mv_unpack_one(VM& vm, const uint8_t* p, uint8_t fmt, uint32_t itemsize) {
     case 'B': return pyl_int(vm, mv_load_int(p, itemsize, false));
     case 'b': case 'h': case 'i': case 'l': case 'q': case 'n':
       return pyl_int(vm, mv_load_int(p, itemsize, true));
-    case 'H': case 'I': case 'L': case 'Q': case 'N':
+    case 'H': case 'I': case 'L':
       return pyl_int(vm, mv_load_int(p, itemsize, false));
-    case 'P': return pyl_int(vm, mv_load_int(p, itemsize, false));
+    case 'Q': case 'N': case 'P': {
+      uint64_t u = (uint64_t)mv_load_int(p, itemsize, false);
+      return u <= (uint64_t)INT64_MAX ? pyl_int(vm, (int64_t)u) : v_ptrv(bi_from_u64(vm, u));
+    }
     case '?': return *p ? VAL_TRUE : VAL_FALSE;
     case 'c': return v_ptrv(pyl_new_bytes(vm, p, 1));
     case 'f': { float f; memcpy(&f, p, 4); return pyl_float(vm, (double)f); }
@@ -930,6 +933,7 @@ static uint64_t hash_plain(VM& vm, Value v) {
       return (uint32_t)(h ^ (h >> 32));
     }
     case T_BYTES: return bytes_hash_lazy((Bytes*)o);
+    case T_MEMVIEW: return ((MemView*)o)->hash;
     case T_U32STR: return ((U32Str*)o)->hash;  // 同文本 str 同值（键/元素互通）
     default: return mix64((uintptr_t)o);  // 函数/原生/模块等：identity
   }
@@ -2232,23 +2236,13 @@ int pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw) {
     if (o->tt == T_WRAPPER) return 3;  // 描述符三类型（真类型化轮）：getset 字段直读与方法绑定
                                        // 全走 pyl_getattr 慢路径——类型字典原生不得在此按方法绑
     if (o->tt == T_LRU) {
-      if (str_eq(name, pyl_str_c(vm, "__wrapped__"))) {
-        *raw = ((LruCache*)o)->fn;
-        return 2;
-      }
+      if (str_eq(name, pyl_str_c(vm, "__wrapped__")))
+        return 3;  // 走 pyl_getattr 慢路径，避免原生 IC (fp_v = tt << 8) 跨实例串读
       return 3;
     }
     if (o->tt == T_ARRAY) {
-      Array* a = (Array*)o;
-      if (str_eq(name, pyl_str_c(vm, "typecode"))) {
-        char c = arr_typecode_char(a);
-        *raw = v_ptrv(pyl_str_new(vm, &c, 1, true));
-        return 2;
-      }
-      if (str_eq(name, pyl_str_c(vm, "itemsize"))) {
-        *raw = pyl_int(vm, arr_itemsize(a));
-        return 2;
-      }
+      if (str_eq(name, pyl_str_c(vm, "typecode")) || str_eq(name, pyl_str_c(vm, "itemsize")))
+        return 3;  // 同上：各 array 实例 typecode/itemsize 不同，不能按 tt<<8 缓存
     }
     PrimKind k = prim_kind(vm, obj);
     if (vm.method_tables[k]) {
@@ -4458,7 +4452,7 @@ void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
           if (m->fmt != 'B' || m->itemsize != 1 || rlen != (uint32_t)cnt)
             pyl_error(vm, EXC_VALUE,
                       "memoryview assignment: lvalue and rvalue have different structures");
-          if (v == m->owner && st != 1) {  // 同基 bytearray 跨步赋值：先物化防自拷覆盖
+          if (v == m->owner && (st != 1 || mv_strides(m)[0] != 1)) {  // 同基 bytearray 跨步/倒序赋值：先物化防自拷覆盖
             Bytes* tb = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + rlen);
             memcpy(tb->data, rdata, rlen);
             tb->len = rlen;

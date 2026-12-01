@@ -91,24 +91,20 @@ def normpath(path):
     path = path.replace('/', '\\')
     drive, root, path = splitroot(path)
     prefix = drive + root
-    comps = path.split(sep)
-    i = 0
-    while i < len(comps):
-        if not comps[i] or comps[i] == curdir:
-            del comps[i]
-        elif comps[i] == pardir:
-            if i > 0 and comps[i - 1] != pardir:
-                del comps[i - 1:i + 1]
-                i -= 1
-            elif i == 0 and root:
-                del comps[i]
-            else:
-                i += 1
+    out = []
+    for c in path.split(sep):
+        if not c or c == curdir:
+            continue
+        if c == pardir:
+            if out and out[-1] != pardir:
+                out.pop()
+            elif not root:
+                out.append(c)
         else:
-            i += 1
-    if not prefix and not comps:
-        comps.append(curdir)
-    return prefix + sep.join(comps)
+            out.append(c)
+    if not prefix and not out:
+        out.append(curdir)
+    return prefix + sep.join(out)
 
 
 def relpath(path, start=None):

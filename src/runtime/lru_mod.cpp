@@ -151,6 +151,8 @@ static Value n_lru_make(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     if (vm.co->stack[args_base + 1] == VAL_NONE) maxsize = -1;  // None = 无界（先于整型判定）
     else if (!v_as_int64(vm, vm.co->stack[args_base + 1], &maxsize))
       pyl_error(vm, EXC_TYPE, "maxsize must be an int or None");
+    else if (maxsize < 0)
+      maxsize = 0;  // CPython：负 maxsize 等价于 0，不误作内部 -1 无界哨兵
   }
   bool typed = false;
   if (nargs >= 3) typed = pyl_truthy(vm, vm.co->stack[args_base + 2]);

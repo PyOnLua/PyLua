@@ -32,6 +32,8 @@ class Counter:
         items.sort(key=lambda kv: kv[1], reverse=True)
         if n is None:
             return items
+        if n <= 0:
+            return []
         return items[:n]
     def keys(self):
         return self._d.keys()
@@ -61,12 +63,13 @@ class Counter:
     def __or__(self, other):
         out = Counter()
         for k in self.keys():
-            out[k] = self[k]
+            v = self[k]
+            if v > 0:
+                out[k] = v
         for k in other.keys():
-            if k not in self._d:
-                out[k] = other[k]
-            else:
-                out[k] = max(self[k], other[k])
+            v = other[k] if k not in self._d else max(self[k], other[k])
+            if v > 0:
+                out[k] = v
         return out
     def subtract(self, it):
         if hasattr(it, 'keys'):
@@ -103,6 +106,16 @@ class defaultdict:
         return self._d.items()
     def get(self, k, d=None):
         return self._d.get(k, d)
+    def __contains__(self, k):
+        return k in self._d
+    def __delitem__(self, k):
+        del self._d[k]
+    def clear(self):
+        self._d.clear()
+    def values(self):
+        return self._d.values()
+    def pop(self, *args):
+        return self._d.pop(*args)
 class deque:
     # C13：头索引实现——popleft 推进 _h，头部有空位（_h>0）时 appendleft 直接落空位。
     # 2026-11-28 批次5A-A7：_h==0（无空位）时一次预留一段头部空位（半长、至少 8 个）再落位

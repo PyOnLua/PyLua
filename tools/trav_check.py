@@ -103,6 +103,7 @@ TAG_STRUCT = {
 # 有意不 traverse 的 (结构体, 字段) → 理由。新增豁免必须写理由（复核用）。
 WHITELIST = {
     ("Upvalue", "next_open"): "open 链本体经 vm.open_upvals 根链逐节点挂（gc_mark_roots）",
+    ("WeakRef", "prev"): "weak 双向链由 sweep/weak_pending 管辖（gc.cpp O(1) 摘链）",
     ("WeakRef", "next"): "weak 链由 sweep/weak_pending 管辖（gc.cpp 摘链逻辑遍历）",
     ("WeakRef", "referent"): "弱引用语义本体：强遍历即 referent 永不死；存活性由 "
     "gc_clear_weakrefs 清扫相位经专用路径判定（弱键表/WKD 同族）",

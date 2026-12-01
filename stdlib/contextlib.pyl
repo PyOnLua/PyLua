@@ -39,8 +39,8 @@ class _GeneratorContextManager:
         # 原样重抛 → 不抑制；抛出新异常 → 上抛（CPython 同型三态）
         try:
             self._gen.throw(ev)
-        except StopIteration:
-            return True
+        except StopIteration as exc:
+            return exc is not ev
         except BaseException as e:
             if e is ev:
                 return False

@@ -42,17 +42,24 @@ class _CmpKey:
         self._cmp = cmp
     def __lt__(self, other):
         return self._cmp(self.obj, other.obj) < 0
+    def __le__(self, other):
+        return self._cmp(self.obj, other.obj) <= 0
     def __eq__(self, other):
         return self._cmp(self.obj, other.obj) == 0
+    def __ne__(self, other):
+        return self._cmp(self.obj, other.obj) != 0
     def __gt__(self, other):
         return self._cmp(self.obj, other.obj) > 0
+    def __ge__(self, other):
+        return self._cmp(self.obj, other.obj) >= 0
 
 def cmp_to_key(cmp):
     """sorted(key=cmp_to_key(cmp))：旧式 cmp(a,b)→-1/0/1 转键对象。
     （键对象经实例字段持 cmp——类体方法不闭包捕获外层局部名，存量作用域行为）"""
     return lambda ob: _CmpKey(ob, cmp)
 
-def wraps(wrapped, assigned=('__module__', '__name__', '__qualname__', '__doc__'),
+def wraps(wrapped, assigned=('__module__', '__name__', '__qualname__', '__doc__',
+                             '__annotations__', '__type_params__'),
           updated=('__dict__',)):
     """CPython 语义：把 wrapped 的元数据复制到 wrapper（assigned=覆盖；updated=字典合并）。
     函数对象已支持挂属性（阶段 1 的 Function.attrs）与槽位覆写（阶段 5 的 __name__ 等）。"""
@@ -75,6 +82,10 @@ def wraps(wrapped, assigned=('__module__', '__name__', '__qualname__', '__doc__'
             d2 = getattr(wrapper, attr, None)
             if isinstance(d, dict) and isinstance(d2, dict):
                 d2.update(d)
+        try:
+            wrapper.__wrapped__ = wrapped
+        except (AttributeError, TypeError):
+            pass
         return wrapper
     return deco
 

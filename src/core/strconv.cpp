@@ -139,14 +139,16 @@ bool str_to_int64(const char* s, uint32_t n, int64_t* out) {
   bool neg = false;
   if (s[0] == '+' || s[0] == '-') { neg = s[0] == '-'; i = 1; }
   if (i >= n) return false;
-  int64_t v = 0;
+  uint64_t u = 0;
+  uint64_t lim = neg ? ((uint64_t)INT64_MAX + 1ull) : (uint64_t)INT64_MAX;
   for (; i < n; i++) {
     if (s[i] == '_') continue;
     if (s[i] < '0' || s[i] > '9') return false;
-    if (v > (INT64_MAX - (s[i] - '0')) / 10) return false;  // 溢出
-    v = v * 10 + (s[i] - '0');
+    uint64_t d = (uint64_t)(s[i] - '0');
+    if (u > (lim - d) / 10ull) return false;  // 溢出
+    u = u * 10ull + d;
   }
-  *out = neg ? -v : v;
+  *out = neg ? (int64_t)(0ull - u) : (int64_t)u;
   return true;
 }
 

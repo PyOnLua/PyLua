@@ -85,6 +85,8 @@ def dropwhile(pred, it):
         yield x
 def filterfalse(pred, it):
     """产出 pred(x) 为假的元素。"""
+    if pred is None:
+        pred = bool
     for x in it:
         if not pred(x):
             yield x
@@ -146,6 +148,8 @@ def permutations(it, r=None):
     n = len(pool)
     if r is None:
         r = n
+    if r < 0:
+        raise ValueError('r must be non-negative')
     if r > n:
         return
     idx = list(range(n))
@@ -167,6 +171,8 @@ def permutations(it, r=None):
 
 def combinations(it, r):
     """组合 C(n, r)（字典序产出）。"""
+    if r < 0:
+        raise ValueError('r must be non-negative')
     pool = list(it)
     n = len(pool)
     if r > n:
@@ -186,6 +192,8 @@ def combinations(it, r):
 
 def combinations_with_replacement(it, r):
     """可重组合 C(n+r-1, r)（元素可重复选）。"""
+    if r < 0:
+        raise ValueError('r must be non-negative')
     pool = list(it)
     n = len(pool)
     if not n and r:

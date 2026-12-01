@@ -252,6 +252,7 @@ Value dec_from_double_exact(VM& vm, double f) {
     mpd_set_sign(m, std::signbit(f) ? 1 : 0);
     return dec_wrap(vm, m);
   }
+  if (f == 0.0) return dec_from_cstr_exact(vm, std::signbit(f) ? "-0" : "0");
   int e;
   double m = frexp(f, &e);
   bool neg = std::signbit(f);

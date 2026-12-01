@@ -1,0 +1,215 @@
+import array, asyncio, collections, contextlib, ctypes, dataclasses, decimal
+import functools, gc, itertools, math, ntpath, typing, warnings, weakref
+
+# --- P0 regressions ---
+try:
+    raise 123 from None
+except TypeError:
+    pass
+
+mv_rev = memoryview(b"abcd")[::-1]
+assert mv_rev[:].tobytes() == b"dcba"
+
+a = array.array("i", [1, 2, 3, 4])
+a[1:3:(1 << 63) - 1] = array.array("i", [99])
+assert list(a) == [1, 99, 3, 4]
+
+try:
+    dict.__len__(frozenset([1]))
+    assert False
+except TypeError:
+    pass
+
+assert len(range((1 << 47) - 2, (1 << 47) + 2, 1)) == 4
+
+class _S(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_int)]
+
+def _mk_ptr():
+    st = _S(77)
+    return ctypes.pointer(st)
+
+p = _mk_ptr()
+gc.collect()
+assert p.contents.x == 77
+
+try:
+    ctypes.cast(ctypes.c_int(1), ctypes.c_void_p)
+    assert False
+except TypeError:
+    pass
+
+# --- P1 regressions ---
+a1 = array.array("i", [1, 2])
+a2 = array.array("d", [1.0])
+assert (a1.typecode, a1.itemsize) == ("i", 4)
+assert (a2.typecode, a2.itemsize) == ("d", 8)
+
+@functools.lru_cache(maxsize=4)
+def lf1(x): return x + 1
+@functools.lru_cache(maxsize=4)
+def lf2(x): return x + 2
+assert lf1.__wrapped__(10) == 11 and lf2.__wrapped__(10) == 12
+
+def outer_unwind():
+    x = 10
+    try:
+        raise ValueError("boom")
+    except ValueError:
+        pass
+    def inner(): return x
+    x = 20
+    return inner()
+assert outer_unwind() == 20
+
+d = {memoryview(b"k" + bytes([i])): i for i in range(100)}
+assert len(d) == 100 and d[memoryview(b"k" + bytes([77]))] == 77
+
+ba = bytearray(b"abcd")
+memoryview(ba)[::-1][:] = ba
+assert ba == bytearray(b"dcba")
+
+class Box:
+    def __init__(self, v): self.v = v
+    def __add__(self, o): return ("add", self.v, o)
+    def __radd__(self, o): return ("radd", o, self.v)
+    def __rand__(self, o): return ("rand", o, self.v)
+assert Box(1) + (10**30) == ("add", 1, 10**30)
+assert (10**30) + Box(2) == ("radd", 10**30, 2)
+assert (10**30) & Box(3) == ("rand", 10**30, 3)
+
+assert memoryview(bytes([255] * 8)).cast("Q")[0] == (1 << 64) - 1
+assert math.isinf(round(float("inf"), 2))
+assert math.isnan(round(float("nan"), 2))
+try:
+    round(decimal.Decimal("1.5"), "bad")
+    assert False
+except TypeError:
+    pass
+
+def gen_holder():
+    def gf[T](x: T) -> T: return x
+    class GC[T]: pass
+    return gf(42), GC
+assert gen_holder()[0] == 42
+
+sl = [1, 2, 3]
+sl[1:2] += [9]
+assert sl == [1, 2, 9, 3]
+
+async def aw_one(): return 1
+async def aw_test():
+    assert f"{await aw_one()}" == "1"
+    assert 1 + await aw_one() == 2
+    assert (await aw_one() == 1) is True
+asyncio.run(aw_test())
+
+U = typing.NewType("U", int)
+assert U(42) == 42
+@typing.typed
+def check_tf(t: typing.Tuple, fs: typing.FrozenSet):
+    return len(t) + len(fs)
+assert check_tf((1, 2), frozenset([3])) == 3
+
+dd = collections.defaultdict(list)
+dd["a"].append(1)
+assert "a" in dd and list(dd.values()) == [[1]] and dd.pop("a") == [1]
+dd["b"].append(2)
+del dd["b"]
+dd.clear()
+typing.clear_overloads()
+
+class _K:
+    def __init__(self, v): self.v = v
+    def __hash__(self): return hash(self.v)
+    def __eq__(self, o): return isinstance(o, _K) and self.v == o.v
+wk = weakref.WeakKeyDictionary()
+k1 = _K(1)
+k2 = _K(1)
+wk[k1] = "ok"
+assert wk[k2] == "ok"
+
+loop = asyncio.get_event_loop()
+async def chk_loop():
+    await asyncio.sleep(0)
+    return asyncio.get_running_loop() is loop
+assert loop.run_until_complete(chk_loop()) is True
+
+def orig(x: int) -> int: return x
+@functools.wraps(orig)
+def wrap(x): return orig(x)
+assert wrap.__wrapped__ is orig
+ck1 = functools.cmp_to_key(lambda a, b: a - b)(1)
+ck2 = functools.cmp_to_key(lambda a, b: a - b)(2)
+assert ck1 <= ck2 and ck2 >= ck1 and ck1 != ck2
+
+@contextlib.contextmanager
+def cm():
+    yield
+try:
+    with cm():
+        raise StopIteration("inner")
+    assert False
+except (StopIteration, RuntimeError):
+    pass
+
+with warnings.catch_warnings(record=True) as wlog:
+    warnings.simplefilter("always")
+    warnings.warn(UserWarning("u1"))
+    assert len(wlog) == 1 and wlog[0].category is UserWarning
+
+assert list(itertools.filterfalse(None, [0, 1, "", "a"])) == [0, ""]
+try:
+    list(itertools.combinations([1, 2], -1))
+    assert False
+except ValueError:
+    pass
+
+# --- P2 regressions ---
+calls = 0
+@functools.lru_cache(maxsize=-5)
+def neg_lru(x):
+    global calls
+    calls += 1
+    return x * 2
+assert neg_lru(3) == 6 and neg_lru(3) == 6 and calls == 2
+
+assert str(decimal.Decimal(0.0)) == "0"
+assert str(decimal.Decimal(-0.0)) == "-0"
+
+try:
+    _ = (10**400) / 0
+    assert False
+except ZeroDivisionError:
+    pass
+
+assert int("-9223372036854775808") == -(1 << 63)
+
+ad = array.array("d", [1.0, 2.0])
+try:
+    ad.insert(1, "bad")
+    assert False
+except TypeError:
+    pass
+assert list(ad) == [1.0, 2.0]
+
+c1 = collections.Counter({"a": 2, "b": 0})
+c2 = collections.Counter({"a": 1, "c": -1})
+assert c1.most_common(-1) == []
+assert (c1 | c2) == {"a": 2}
+
+assert ntpath.normpath("a/b/../c/./d") == "a\\c\\d"
+assert ntpath.normpath("C:\\a\\..\\..\\b") == "C:\\b"
+
+@dataclasses.dataclass
+class _DC:
+    req: int = dataclasses.field()
+    opt: int = dataclasses.field(default=9)
+try:
+    _DC()
+    assert False
+except TypeError:
+    pass
+assert _DC(3).opt == 9
+
+print("audit_p0_p1_p2_ok")

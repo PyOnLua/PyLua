@@ -65,7 +65,9 @@ static void register_subclass(VM& vm, Type* b, Type* cls) {
   WeakRef* w = (WeakRef*)gc_alloc(vm, T_WEAKREF, sizeof(WeakRef));
   w->referent = v_ptrv(cls);
   w->callback = VAL_NONE;
+  w->prev = nullptr;
   w->next = vm.weak_head;
+  if (vm.weak_head) vm.weak_head->prev = w;
   vm.weak_head = w;
   list_push(vm, b->subclasses_wrefs, v_ptrv(w));
 }
@@ -857,6 +859,7 @@ static void round_dec_intstr(std::string& b, int64_t m) {
 
 // float 按十进制位舍入到偶。
 static double round_float(double x, int nd) {
+  if (!std::isfinite(x)) return x;
   double a = fabs(x);
   int t;
   double f = frexp(a, &t);  // a = f·2^t，f ∈ [0.5, 1)
@@ -935,7 +938,9 @@ static Value n_round(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   else if (kw) dict_get_str(vm, kw, pyl_str_c(vm, "ndigits"), &ndv);
   if (v_is_decimal(x)) {
     int64_t dnd = 0;
-    bool dhas = ndv != VAL_NONE && v_as_int64(vm, ndv, &dnd);
+    bool dhas = ndv != VAL_NONE;
+    if (dhas && !v_as_int64(vm, ndv, &dnd))
+      pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer", pyl_type_name(vm, ndv));
     return dec_round_builtin(vm, x, dnd, dhas);
   }
   int64_t nd = 0;

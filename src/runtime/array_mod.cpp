@@ -104,11 +104,12 @@ Value arr_get_elem(VM& vm, Array* a, uint32_t i) {
   return pyl_int(vm, v);
 }
 
-void arr_set_elem(VM& vm, Array* a, uint32_t i, Value v) {
-  const ArrTcDef& d = k_tcs[a->tc];
-  uint8_t* p = a->data + (size_t)i * d.isz;
+static void arr_encode_elem(VM& vm, uint8_t tc, uint8_t* p, Value v) {
+  const ArrTcDef& d = k_tcs[tc];
   if (d.is_float) {
-    double x = v_as_double(vm, v);  // int/double 全收（CPython：float 型码收数值）
+    double x;
+    if (!v_as_double_chk(vm, v, &x))
+      pyl_error(vm, EXC_TYPE, "must be real number, not %s", pyl_type_name(vm, v));
     if (d.isz == 4) {
       float f = (float)x;
       memcpy(p, &f, 4);
@@ -146,6 +147,10 @@ void arr_set_elem(VM& vm, Array* a, uint32_t i, Value v) {
   if (x > smax) pyl_error(vm, EXC_OVERFLOW, "%s is greater than maximum", d.cname);
   if (x < smin) pyl_error(vm, EXC_OVERFLOW, "%s is less than minimum", d.cname);
   memcpy(p, &x, d.isz);
+}
+
+void arr_set_elem(VM& vm, Array* a, uint32_t i, Value v) {
+  arr_encode_elem(vm, a->tc, a->data + (size_t)i * k_tcs[a->tc].isz, v);
 }
 
 bool arr_elem_eq(VM& vm, Array* a, uint32_t i, Value v) {
@@ -301,10 +306,12 @@ static Value m_arr_insert(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (i < 0) i = 0;
   if (i > (int64_t)a->size) i = a->size;
   uint8_t isz = arr_itemsize(a);
+  uint8_t tmp[8];
+  arr_encode_elem(vm, a->tc, tmp, MARG(2));  // 先校验并编码：防抛错时破坏原数组长度/元素
   arr_reserve(vm, a, a->size + 1);
   memmove(a->data + (size_t)(i + 1) * isz, a->data + (size_t)i * isz, (size_t)(a->size - (uint32_t)i) * isz);
   a->size += 1;
-  arr_set_elem(vm, a, (uint32_t)i, MARG(2));
+  memcpy(a->data + (size_t)i * isz, tmp, isz);
   return VAL_NONE;
 }
 

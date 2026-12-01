@@ -27,9 +27,14 @@ def _cls_annotations(cls):
             return get_annotations(cls, format=Format.STRING)
     return ann
 
+class _MISSING_TYPE:
+    pass
+
+MISSING = _MISSING_TYPE()
+
 class field:
     """字段描述标记（类体占位）：default / default_factory。"""
-    def __init__(self, default=None, default_factory=None):
+    def __init__(self, default=MISSING, default_factory=MISSING):
         self.default = default
         self.default_factory = default_factory
 
@@ -62,10 +67,12 @@ def dataclass(cls):
             if hasattr(cls, f):   # 类体默认 / field 标记
                 d = getattr(cls, f)
                 if isinstance(d, field):
-                    if d.default_factory is not None:
+                    if d.default_factory is not MISSING:
                         setattr(self, f, d.default_factory())
-                    else:
+                    elif d.default is not MISSING:
                         setattr(self, f, d.default)
+                    else:
+                        raise TypeError(_nm + '() missing required argument: ' + repr(f))
                 else:
                     setattr(self, f, d)
             else:

@@ -621,7 +621,9 @@ static Value wk_ref(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   WeakRef* w = (WeakRef*)gc_alloc(vm, T_WEAKREF, sizeof(WeakRef));
   w->referent = target;
   w->callback = VAL_NONE;
+  w->prev = nullptr;
   w->next = vm.weak_head;
+  if (vm.weak_head) vm.weak_head->prev = w;
   vm.weak_head = w;
   if (cb != VAL_NONE) {
     w->callback = cb;
@@ -990,14 +992,20 @@ static Value os_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "remove expects str");
   Str* p = (Str*)v_ptr(ARG(0));
-  // Windows：句柄未关闭时删除失败。
-  gc_full(vm);
 #ifdef _WIN32
-  if (_wremove(path_wide(p).c_str()) != 0)
+  std::wstring wp = path_wide(p);
+  if (_wremove(wp.c_str()) != 0) {
+    // Windows：句柄未关闭时删除可能失败，仅权限/占用失败时触发一次 gc_full 重试
+    if (errno == EACCES || errno == EBUSY || errno == EPERM) {
+      gc_full(vm);
+      if (_wremove(wp.c_str()) == 0) return VAL_NONE;
+    }
+    pyl_os_error(vm, errno, p);
+  }
 #else
   if (remove(path_narrow(p).c_str()) != 0)
-#endif
     pyl_os_error(vm, errno, p);
+#endif
   return VAL_NONE;
 }
 static Value os_chdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -1661,15 +1669,25 @@ static Value os_rmdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 static Value os_rename(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NA2();
-  // Windows：源句柄未关闭时 MoveFileW 失败（如 open(...).read 临时 File 未回收）。
-  gc_full(vm);
+  Str* sa = arg_str(vm, args_base, 0, "rename");
+  Str* sb = arg_str(vm, args_base, 1, "rename");
   std::error_code ec;
 #ifdef _WIN32
-  fs::path a(path_wide(arg_str(vm, args_base, 0, "rename"))), b(path_wide(arg_str(vm, args_base, 1, "rename")));
-#else
-  fs::path a(path_narrow(arg_str(vm, args_base, 0, "rename"))), b(path_narrow(arg_str(vm, args_base, 1, "rename")));
-#endif
+  fs::path a(path_wide(sa)), b(path_wide(sb));
   fs::rename(a, b, ec);
+  if (ec) {
+    int err = ec_errno(ec);
+    if (err == EACCES || err == EBUSY || err == EIO || err == EPERM) {
+      // Windows：源句柄未关闭时 MoveFileW 返回 ERROR_SHARING_VIOLATION（MinGW 映为 EIO/EACCES），仅失败时触发一次 gc_full 重试
+      gc_full(vm);
+      ec.clear();
+      fs::rename(a, b, ec);
+    }
+  }
+#else
+  fs::path a(path_narrow(sa)), b(path_narrow(sb));
+  fs::rename(a, b, ec);
+#endif
   if (ec) pyl_os_error(vm, ec_errno(ec), arg_str(vm, args_base, 0, "rename"));
   return VAL_NONE;
 }

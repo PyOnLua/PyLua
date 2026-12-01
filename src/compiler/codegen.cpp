@@ -1021,6 +1021,8 @@ struct Codegen {
         // 文本域：str+str / bytes+bytes 拼接；str*n / bytes*n（与 n*str / n*bytes）重复
         if (op == OP_ADD) {
           if ((as && bs) || (aby && bby)) {
+            if ((uint64_t)((Str*)v_ptr(a))->len + (uint64_t)((Str*)v_ptr(b))->len > (1u << 20))
+              return false;
             *out = pyl_arith(vm, op, a, b);
             return true;
           }
@@ -1449,7 +1451,7 @@ struct Codegen {
     }
     if (n) {
       bool has_yield = false;
-      scan_yield(n, has_yield);
+      scan_yield(n, has_yield, true);
       if (has_yield) {
         err = {line, "f-string expression part cannot include 'yield'"};
         return nullptr;
@@ -1523,17 +1525,17 @@ struct Codegen {
   }
 
   // ============ def / lambda ============
-  void scan_yield(Node* n, bool& found) {
+  void scan_yield(Node* n, bool& found, bool ignore_await = false) {
     if (!n || found) return;
     GenGuard gg(exp_depth, &err, n->line);  // 表达式树按树深递归——护栏见 GenGuard
     if (!gg.ok) return;
     if (n->kind == NK_Def || n->kind == NK_Class || n->kind == NK_Lambda) return;
-    if (n->kind == NK_Yield) { found = true; return; }
-    scan_yield(n->a, found);
-    scan_yield(n->b, found);
-    scan_yield(n->c, found);
-    scan_yield(n->d, found);
-    for (Node* k : n->kids) scan_yield(k, found);
+    if (n->kind == NK_Yield && !(ignore_await && n->op == 2)) { found = true; return; }
+    scan_yield(n->a, found, ignore_await);
+    scan_yield(n->b, found, ignore_await);
+    scan_yield(n->c, found, ignore_await);
+    scan_yield(n->d, found, ignore_await);
+    for (Node* k : n->kids) scan_yield(k, found, ignore_await);
   }
 
   // 限定名前缀（CPython __qualname__ 同型）：fs 的子项名字前面要接的串。
@@ -1848,11 +1850,20 @@ struct Codegen {
     FnState w(fs->vm);
     CxxGuard<FnState> gfw(fs->vm, &w);
     if (!gen_tp_scope(fs, e, w)) return 0;
-    int v = e->kind == NK_Def ? gen_def(&w, e, bind_name) : gen_class(&w, e, bind_name);
+    int v = e->kind == NK_Def ? gen_def(&w, e, false) : gen_class(&w, e, false);
     if (err.msg.size()) return 0;
     int f = gen_tp_tuple(w, e);
     w.kname_op(OP_SETFIELD, f, v, w.intern_c("__type_params__"));
-    return gen_tp_finish(fs, w, v);
+    int dst = gen_tp_finish(fs, w, v);
+    if (err.msg.size()) return 0;
+    if (bind_name && e->str) {
+      Node nm{};
+      nm.kind = NK_Name;
+      nm.str = e->str;
+      nm.line = e->line;
+      store_name(fs, &nm, dst);
+    }
+    return dst;
   }
 
   // 类型别名语句 type X[T, …] = 值（PEP 695）：X = __type_alias__('X', 右值 thunk, '限定名', (T, …))。
@@ -2390,7 +2401,8 @@ struct Codegen {
     child.bound.insert(fs->intern_c("@acc"));
     child.nregs = (int)child.locals.size();
     int acc = 1;
-    if (is_dict) child.emit(mk_iABC(OP_NEWDICT, acc, 0, 0));
+    if (is_gen) child.emit(mk_iABC(OP_LOADNIL, acc, 0, 0));
+    else if (is_dict) child.emit(mk_iABC(OP_NEWDICT, acc, 0, 0));
     else if (e->setlike) child.emit(mk_iABC(OP_NEWSET, acc, 0, 0));
     else child.emit(mk_iABC(OP_NEWLIST, acc, 0, 0));
     int src0 = child.reg();
@@ -2607,6 +2619,11 @@ struct Codegen {
   // 发射一层收尾（finally 体 / 管理器 exit）。
   void emit_finally_layer(FnState* fs, size_t idx) {
     FinallyCtx fc = fs->finallies[idx];
+    if (fs->code.size() > 200000 || fs->finallies.size() > 32) {
+      if (err.msg.empty())
+        err = {fc.body ? fc.body->line : 0, "too many nested finally/with blocks"};
+      return;
+    }
     std::vector<FinallyCtx> tail(fs->finallies.begin() + idx, fs->finallies.end());
     fs->finallies.resize(idx);
     if (fc.body) {
@@ -3192,7 +3209,7 @@ struct Codegen {
     if (t->kind == NK_Subscript) {
       int obj = exp(fs, t->a);
       if (err.msg.size()) return;
-      int key = exp(fs, t->b);
+      int key = t->b->kind == NK_Slice ? gen_slice_value(fs, t->b) : exp(fs, t->b);
       if (err.msg.size()) return;
       int cur = fs->reg();
       fs->emit(mk_iABC(OP_GETTABLE, cur, obj, key));
@@ -3526,10 +3543,12 @@ struct Codegen {
     if (has_finally) {
       fs->tryb[outer_idx].end = common_exit;  // 外层保护域：handler + else（不含收尾本身）
       emit_finally_last(fs);                  // 正常/子句完成：执行一次
+      if (err.msg.size()) return;
       uint32_t j_end = fs->emit(mk_iJ(OP_JMP, 0));
       uint32_t outer_handler = fs->here();
       fs->tryb[outer_idx].handler = outer_handler;
       emit_finally_last(fs);                  // except/else 抛错：执行 finally 后重抛
+      if (err.msg.size()) return;
       fs->emit(mk_iABC(OP_RERAISE, depth, 0, 0));
       fs->tryb[outer_idx].hend = fs->here();
       fs->finallies.pop_back();
