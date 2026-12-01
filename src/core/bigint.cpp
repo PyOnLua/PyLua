@@ -653,6 +653,7 @@ Value big_arith(VM& vm, Op op, BigInt* a, BigInt* b) {
       return bi_canonical(vm, r);
     }
     case OP_DIV: {  // / 恒 float
+      if (bi_is_zero(b)) pyl_error(vm, EXC_ZERODIV, "division by zero");
       double da = bi_to_double(vm, a), db = bi_to_double(vm, b);
       if (db == 0.0) pyl_error(vm, EXC_ZERODIV, "division by zero");
       return v_dblv(da / db);

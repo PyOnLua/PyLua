@@ -974,26 +974,23 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
     return v_ptrv(arr_repeat(vm, (Array*)v_ptr(a), n));
   }
   if (op >= OP_BAND && op <= OP_SHR) {  // 位运算仅整数
-    if (v_is_bigint(a) || v_is_bigint(b)) {
+    if ((v_is_bigint(a) || v_is_bigint(b)) && v_is_int_kind(vm, a) && v_is_int_kind(vm, b)) {
       if (op == OP_BAND || op == OP_BOR || op == OP_BXOR)
         return big_bitwise_op(vm, op, bi_of_value(vm, a), bi_of_value(vm, b));
       if (op == OP_SHL || op == OP_SHR) {
-        if (v_is_int_kind(vm, a) || v_is_bigint(a)) {
-          if (v_is_bigint(b)) {  // 计数超出 int64：装不下就一定 ≥ 2^63 或为负
-            if (bi_of_value(vm, b)->neg) pyl_error(vm, EXC_VALUE, "negative shift count");
-            if (op == OP_SHR) {  // 右移 ≥ 2^63 位：按地板语义得 0 / -1
-              int64_t ia = 0;
-              bool neg = v_is_bigint(a) ? bi_of_value(vm, a)->neg != 0
-                                        : (v_as_int64(vm, a, &ia) && ia < 0);
-              return pyl_int(vm, neg ? -1 : 0);
-            }
-            pyl_error(vm, EXC_OVERFLOW, "shift result too large (over 100000000 bits)");
+        if (v_is_bigint(b)) {  // 计数超出 int64：装不下就一定 ≥ 2^63 或为负
+          if (bi_of_value(vm, b)->neg) pyl_error(vm, EXC_VALUE, "negative shift count");
+          if (op == OP_SHR) {  // 右移 ≥ 2^63 位：按地板语义得 0 / -1
+            int64_t ia = 0;
+            bool neg = v_is_bigint(a) ? bi_of_value(vm, a)->neg != 0
+                                      : (v_as_int64(vm, a, &ia) && ia < 0);
+            return pyl_int(vm, neg ? -1 : 0);
           }
-          int64_t n;
-          if (!v_as_int64(vm, b, &n)) pyl_error(vm, EXC_TYPE, "shift count must be int");
-          return big_shift(vm, bi_of_value(vm, a), n, op == OP_SHL);  // 负计数由它报 ValueError
+          pyl_error(vm, EXC_OVERFLOW, "shift result too large (over 100000000 bits)");
         }
-        // 被移值不是整数：交给下方通用路径（dunder / TypeError）
+        int64_t n;
+        if (!v_as_int64(vm, b, &n)) pyl_error(vm, EXC_TYPE, "shift count must be int");
+        return big_shift(vm, bi_of_value(vm, a), n, op == OP_SHL);  // 负计数由它报 ValueError
       }
     }
     int64_t ia, ib;
@@ -1062,7 +1059,7 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
     }
   }
 
-  if ((v_is_bigint(a) || v_is_bigint(b)) &&
+  if ((v_is_bigint(a) || v_is_bigint(b)) && v_is_int_kind(vm, a) && v_is_int_kind(vm, b) &&
       (op == OP_ADD || op == OP_SUB || op == OP_MUL || op == OP_DIV ||
        op == OP_IDIV || op == OP_MOD || op == OP_POW))
     return big_arith(vm, op, bi_of_value(vm, a), bi_of_value(vm, b));
@@ -2146,7 +2143,7 @@ static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** ba
       for (int t = (int)p->ntry - 1; t >= 0; t--) {
         TryBlock* tb = &p->tryb[t];
         if (fault >= tb->start && fault < tb->end) {
-          close_upvals_from(vm, ci->base);
+          close_upvals_from(vm, ci->base + tb->depth);
           stack_shrink_top(vm.co, ci->frame_top);
           Value* base = ci->base;
           for (uint32_t i = tb->depth; i < p->maxstack; i++) base[i] = VAL_UNDEF;
@@ -2769,6 +2766,7 @@ enter_loop:;
             Entry& e = in->attrs->entries[ei];
             if (e.k == v_ptrv(name)) {  // 已存在键（property 情形 attrs 无此键 → 复核失败走慢路径）
               e.v = val;
+              in->attrs->version++;
               // 🔴holder 须为直接容器 attrs dict
               gc_barrier(vm, (GCObject*)in->attrs, val);
               VM_BREAK();

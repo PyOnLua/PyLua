@@ -150,7 +150,14 @@ class Task(Future):
         else:
             self.set_result(r)
     def __wakeup(self, fut):
-        e = fut.exception()
+        if self._done:
+            return
+        self._fut_waiter = None
+        if self._must_cancel:
+            self._must_cancel = False
+            e = CancelledError()
+        else:
+            e = fut.exception()
         if e is not None:
             try:
                 r = self._coro.throw(e)  # 注入 await 点（异常穿透；含被取消 fut 的 CancelledError）
@@ -221,7 +228,7 @@ class _EventLoop:
             timeout_ms = -1
             if nearest is not None:
                 d = (nearest - now) * 1000
-                timeout_ms = int(d) if d > 0 else 0
+                timeout_ms = int(d + 0.999999) if d > 0 else 0
             if __aio_pending() > 0 or (_threads_waiting is not None and _threads_waiting()):
                 # threads 挂起等待时同样走 poll：跨线程唤醒（Win=PQCS / POSIX=self-pipe）
                 # 使其提前返回，回到本方法顶部的 drain 收割
@@ -248,6 +255,9 @@ class _EventLoop:
     def is_running(self):
         return self._running
     def run_forever(self):
+        global _running_loop
+        prev = _running_loop
+        _running_loop = self
         self._running = True
         try:
             while not self._stopping:
@@ -255,17 +265,22 @@ class _EventLoop:
         finally:
             self._running = False
             self._stopping = False
+            _running_loop = prev
     def stop(self):
         self._stopping = True
     def run_until_complete(self, aw):
+        global _running_loop
         if not isinstance(aw, Future):
             aw = Task(aw, loop=self)  # 协程 → Task（挂本循环）
+        prev = _running_loop
+        _running_loop = self
         self._running = True
         try:
             while not aw.done():
                 self._run_once()
         finally:
             self._running = False
+            _running_loop = prev
         return aw.result()
 
 # ---------- runners.py：get_event_loop/get_running_loop/run（Runner 语义）----------
@@ -308,11 +323,14 @@ async def sleep(delay, result=None):
     loop = get_event_loop()
     future = loop.create_future()
     if delay <= 0:
-        loop.call_soon(_set_result_unless_cancelled, future, result)
+        h = loop.call_soon(_set_result_unless_cancelled, future, result)
     else:
-        loop.call_later(delay, _set_result_unless_cancelled, future, result)
-    await future
-    return result
+        h = loop.call_later(delay, _set_result_unless_cancelled, future, result)
+    try:
+        return await future
+    finally:
+        if h is not None:
+            h.cancel()
 
 # ---------- tasks.gather（返回值列表；首异常传播）----------
 def gather(*aws):
@@ -427,6 +445,8 @@ def _aio_dispatch(ev):
         return                                # close 触发的取消完成：丢弃
     fut, kind = ent[0], ent[1]
     if fut.done():
+        if kind == 'accept' and st == 0:
+            __net_close(int(payload.decode()))
         return                                # 等待方已取消/终结：完成包静默丢弃（旧版 set_result 抛 already done 崩循环）
     if st == 2:
         fut.set_exception(OSError(payload))
@@ -490,12 +510,14 @@ class StreamReader:
         self._enc = encoding
         self._err = errors
         self._buf = bytearray()   # C3（2026-11-28）：bytearray 底座——逐包 _buf + b 全量拷贝改均摊追加
+        self._pos = 0             # 已消费前缀游标（均摊压缩，避免逐行 del _buf[:i+1] 的 O(N²) 搬移）
         self._scan = 0            # 已扫描到换行的位置（旧版每次 readline 从 0 重扫）
         self._eof = False
     async def read(self, n=-1):
         """读至 EOF 全量（n 忽略，简化）；encoding 非空产 str"""
-        out = self._buf          # 直接接管现缓冲（省一次首拷贝），换新空表
+        out = self._buf[self._pos:] if self._pos else self._buf
         self._buf = bytearray()
+        self._pos = 0
         self._scan = 0
         while True:
             b = await sock_recv(self._fd)
@@ -518,14 +540,17 @@ class StreamReader:
             self._buf += b
         i = self._buf.find(b'\n', self._scan)
         if i < 0:
-            line = self._buf
+            line = self._buf[self._pos:] if self._pos else self._buf
             self._buf = bytearray()
+            self._pos = 0
             self._scan = 0
         else:
-            line = self._buf[:i+1]
-            del self._buf[:i+1]
-            self._scan = self._scan - (i + 1)
-            if self._scan < 0:
+            line = self._buf[self._pos:i+1]
+            self._pos = i + 1
+            self._scan = self._pos
+            if self._pos > 4096 and self._pos * 2 >= len(self._buf):
+                del self._buf[:self._pos]
+                self._pos = 0
                 self._scan = 0
         if self._enc is not None:
             return line.decode(self._enc, self._err)

@@ -95,38 +95,55 @@ def _drain():
         if not ent:
             _WATCH.pop(obj, None)
             continue
-        # 已取消/已完成的等待者先摘除（Task.cancel 会取消其 Future，事件迟到时不再写入）
-        while ent and ent[0][0].done():
-            ent.pop(0)
-        if not ent:
-            _WATCH.pop(obj, None)
-            continue
-        r = __th_watch(obj)
-        if r is None:
-            continue
-        fut, kind = ent[0][0], ent[0][1]
-        if kind == 'c':
-            if r is False:
-                exc = Closed('channel closed')
+        while ent:
+            # 已取消/已完成的等待者先摘除（Task.cancel 会取消其 Future，事件迟到时不再写入）
+            while ent and ent[0][0].done():
+                ent.pop(0)
+            if not ent:
                 _WATCH.pop(obj, None)
-                for f, k in ent:
-                    if not f.done():
-                        f.set_exception(exc)
-            else:
-                ent.pop(0)  # 一条消息只唤醒一个等待者；其余继续等
-                if not ent:
+                break
+            r = __th_watch(obj)
+            if r is None:
+                break
+            fut, kind = ent[0][0], ent[0][1]
+            if kind == 'c':
+                if r is False:
+                    exc = Closed('channel closed')
                     _WATCH.pop(obj, None)
-                if not fut.done():
-                    fut.set_result(serialize.loads(r))
-        else:
-            _WATCH.pop(obj, None)  # 线程终结：所有等待者同结果
-            for f, k in ent:
-                if f.done():
-                    continue
-                if not r[0]:
-                    f.set_exception(RuntimeError('thread failed: ' + r[1]))
+                    for f, k in ent:
+                        if not f.done():
+                            f.set_exception(exc)
+                    break
                 else:
-                    f.set_result(serialize.loads(r[1]))
+                    ent.pop(0)  # 一条消息只唤醒一个等待者；其余继续等
+                    if not ent:
+                        _WATCH.pop(obj, None)
+                    if not fut.done():
+                        try:
+                            val = serialize.loads(r)
+                        except Exception as e:
+                            fut.set_exception(e)
+                        else:
+                            fut.set_result(val)
+            else:
+                _WATCH.pop(obj, None)  # 线程终结：所有等待者同结果
+                if not r[0]:
+                    exc = RuntimeError('thread failed: ' + r[1])
+                    for f, k in ent:
+                        if not f.done():
+                            f.set_exception(exc)
+                else:
+                    try:
+                        val = serialize.loads(r[1])
+                    except Exception as e:
+                        for f, k in ent:
+                            if not f.done():
+                                f.set_exception(e)
+                    else:
+                        for f, k in ent:
+                            if not f.done():
+                                f.set_result(val)
+                break
 
 def _waiting():
     return len(_WATCH) > 0

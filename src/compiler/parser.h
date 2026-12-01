@@ -1570,20 +1570,6 @@ struct Parser {
     }
     return left;
   }
-  // await 层：'await x' 优先级低于 not（not await x 合法）、高于比较
-  Node* parse_await() {
-    if (at_kw(KW_AWAIT)) {
-      if (!nest_enter("expressions")) return nullptr;
-      NestGuard ng_aw{depth};
-      advance();
-      Node* n = nd(NK_Yield);
-      n->op = 2;  // await 专用脱糖（codegen）
-      n->a = parse_await();  // await await x 合法（右结合）
-      if (!n->a) return nullptr;  // 保序首错（深度护栏消息不被后续覆写）
-      return n;
-    }
-    return parse_comparison();
-  }
   Node* parse_not() {
     if (at_kw(KW_NOT)) {
       if (!nest_enter("expressions")) return nullptr;
@@ -1595,7 +1581,7 @@ struct Parser {
       if (!n->a) return nullptr;  // 保序首错
       return n;
     }
-    return parse_await();
+    return parse_comparison();
   }
 
   enum { OP_IN_S = 100, OP_IS_S = 101, OP_NOT_IN_S = 102, OP_IS_NOT_S = 103 };
@@ -1696,8 +1682,22 @@ struct Parser {
     }
     return parse_power();
   }
+  // await_primary: 'await' primary | primary（Python 语法优先级：高于算术/比较，低于幂与后缀）
+  Node* parse_await_primary() {
+    if (at_kw(KW_AWAIT)) {
+      if (!nest_enter("expressions")) return nullptr;
+      NestGuard ng_aw{depth};
+      advance();
+      Node* n = nd(NK_Yield);
+      n->op = 2;  // await 专用脱糖（codegen）
+      n->a = parse_await_primary();  // await await x 合法（右结合）
+      if (!n->a) return nullptr;
+      return n;
+    }
+    return parse_postfix_expr();
+  }
   Node* parse_power() {
-    Node* base = parse_postfix_expr();
+    Node* base = parse_await_primary();
     if (base && at_op(P_DSTAR)) {
       if (!nest_enter("expressions")) return nullptr;
       NestGuard ng_pw{depth};

@@ -3483,7 +3483,8 @@ class NewType:
         num = UserId(5) + 1     # type: int
     """
 
-    __call__ = _idfunc
+    def __call__(self, x):
+        return x
 
     def __init__(self, name, tp):
         self.__qualname__ = name
@@ -4021,6 +4022,10 @@ def _base_ok(v, tn):
     if tn == 'int' and vn == 'bool':
         return True
     if tn in ('List', 'Iterable', 'Sequence') and vn in ('list', 'tuple'):
+        return True
+    if tn == 'Tuple' and vn == 'tuple':
+        return True
+    if tn == 'FrozenSet' and vn == 'frozenset':
         return True
     if tn in ('Set',) and vn in ('set', 'frozenset'):
         return True

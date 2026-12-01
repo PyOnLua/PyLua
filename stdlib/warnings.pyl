@@ -31,16 +31,18 @@ def _match(action, category):
 
 
 def warn(message, category=UserWarning, stacklevel=1):
+    if isinstance(message, Warning):
+        category = type(message)
     action = _match(None, category)
     if action == 'ignore':
         return
     if action == 'error':
-        raise category(message)
+        raise message if isinstance(message, Warning) else category(message)
     # DeprecationWarning 默认只在 __main__ 显示（CPython 默认过滤表同款；M-2）：
     # _deprecated 的 stacklevel=3 把归属框对准调用方——typing 内部弃用路径默认不显形
     if action == 'default' and issubclass(category, DeprecationWarning):
         try:
-            mod = sys._getframemodulename(stacklevel + 1)
+            mod = sys._getframemodulename(stacklevel)
         except Exception:
             mod = None
         if mod != '__main__':

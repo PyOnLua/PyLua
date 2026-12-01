@@ -305,7 +305,7 @@ inline int64_t* mv_strides(MemView* m) { return (int64_t*)((char*)m + sizeof(Mem
 struct Channel { GCObject h; int32_t cid; };
 struct ThreadH { GCObject h; int32_t tid; };
 // weakref：referent 为弱语义——不入 trav/不参与 barrier（不保活）
-struct WeakRef  { GCObject h; Value referent; Value callback; WeakRef* next; };
+struct WeakRef  { GCObject h; Value referent; Value callback; WeakRef* prev; WeakRef* next; };
 // 二进制扩展库对象：句柄式——self 指向插件 malloc 的纯 C 状态。
 struct PluginObj { GCObject h; const pyl_obj_hooks* hooks; void* self; };
 // decimal 值：immutable 值语义。

@@ -1055,6 +1055,7 @@ void gc_free_all(VM& vm) {
   // 全清场景（vm_destroy）：一切对象合法死亡，护栏无意义且会读运行期过期快照产生假阳性——屏蔽之（snap_n 清零后 gc_pf_free 的断言直接跳过）
   vm.gc.guard_snap_n = 0;
   vm.open_upvals = nullptr;  // 全部 Upvalue 与 Coroutine 一同销毁，避免 gc_free_coroutine 读已释放 Upvalue
+  vm.weak_head = nullptr;    // 全清路径不逐个摘 WeakRef 链
   GCObject* o = vm.gc.objects;
   while (o) {
     GCObject* n = o->next;
@@ -1239,15 +1240,12 @@ static void gc_trav_weakref(VM& vm, GCObject* o) {
   if (w->callback != VAL_NONE) gc_mark_value(vm, w->callback);
 }
 static void gc_free_weakref(VM& vm, GCObject* o) {
-  WeakRef* w = (WeakRef*)o;  // 摘 per-VM 挂链（单链扫除——弱引用量级小）
-  WeakRef** link = &vm.weak_head;
-  while (*link) {
-    if (*link == w) {
-      *link = w->next;
-      return;
-    }
-    link = &(*link)->next;
-  }
+  WeakRef* w = (WeakRef*)o;
+  if (!vm.weak_head) return;  // gc_free_all 全清路径已置空
+  if (w->prev) w->prev->next = w->next;
+  else if (vm.weak_head == w) vm.weak_head = w->next;
+  if (w->next) w->next->prev = w->prev;
+  w->prev = w->next = nullptr;
 }
 // 待 drain 的 (cb, referent) 对入队（alloc_fn 手工管理——VM 禁 vector 纪律）返回 false=扩容拿不到内存、未入队（旧队完好）。
 static bool weak_pending_push(VM& vm, Value cb, Value ref) {

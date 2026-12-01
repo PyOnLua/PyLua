@@ -302,7 +302,7 @@ class _WKRef:
             return False
         a = self._r() if self._r is not None else None
         b = other._r() if other._r is not None else None
-        return a is not None and a is b
+        return a is not None and b is not None and a == b
 class _WKD:
     _R = _WKRef  # 类属性绑定（类体执行期求值）：尾 del _WKRef 后方法经 self._R 取类——
                  # 默认参绑定不可用（v0.11 语义：默认值调用期求值 thunk，仍走全局名查找）
