@@ -831,6 +831,12 @@ bool  pyl_boundary_is_utf8();  // preferred 为 UTF-8/ascii 族 → 边界字节
 char* pyl_boundary_to_u8(const char* s, size_t n);    // preferred → UTF-8（EILSEQ→U+FFFD 尽力）
 char* pyl_boundary_from_u8(const char* s, size_t n);  // UTF-8 → preferred（EILSEQ→'?' 尽力）
 #endif
+// ---------------- 进程级崩溃转储（排障） ----------------
+// Windows：PYLUA_CRASH_DUMP opt-in（"1"=默认名 <tag>_crash_<pid>.dmp，其它=显式路径；空/0=不装）。
+// 安装未处理异常过滤器：写 minidump（dbghelp 动态载入，无链接依赖）+ 线程/异常摘要，然后转调
+// 先前已装的过滤器（CLI/tests 各有自己的文本法证）。PYLUA_CRASH_DUMP_FULL=1 追加整堆内存。
+// 非 Windows 空实现。须在既有 SetUnhandledExceptionFilter 之后调用（本函数保存并转调它）。
+void pyl_install_crash_dump(const char* tag);
 // ---------------- native 方法 doc 旁表 ----
 // 静态 C 常量表（零 GC 足迹，不动 struct Native 布局/traverse）
 const char* pyl_native_doc(const char* owner, const char* name);

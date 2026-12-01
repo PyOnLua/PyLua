@@ -1,0 +1,97 @@
+// diag.cpp — 进程级排障设施（2026-12-01 已知问题 ①：380_thread_stress 偶发崩在
+// winpthreads rwlock.c，文本法证只有异常码/栈 RVA，缺跨线程现场）。
+// 只做 opt-in 的崩溃转储：默认零开销；PYLUA_CRASH_DUMP 置位才安装过滤器。
+#include "pyl.h"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <dbghelp.h>
+#endif
+
+#ifdef _WIN32
+namespace {
+
+using MiniDumpWriteDumpFn = BOOL(WINAPI*)(HANDLE, DWORD, HANDLE, MINIDUMP_TYPE,
+                                          PMINIDUMP_EXCEPTION_INFORMATION,
+                                          PMINIDUMP_USER_STREAM_INFORMATION,
+                                          PMINIDUMP_CALLBACK_INFORMATION);
+
+// 既有文本法证过滤器（CLI/tests 先装的那个）：写转储后转调，保持原输出不变
+LPTOP_LEVEL_EXCEPTION_FILTER g_prev_filter = nullptr;
+char g_dump_path[1024];
+bool g_dump_full = false;
+
+bool env_truthy(const char* v) { return v && *v && !(v[0] == '0' && v[1] == '\0'); }
+
+LONG WINAPI crash_dump_filter(EXCEPTION_POINTERS* ep) {
+  uintptr_t base = 0;
+  HMODULE mod = nullptr;
+  if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                             GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                         (LPCWSTR)(uintptr_t)ep->ExceptionRecord->ExceptionAddress, &mod) &&
+      mod)
+    base = (uintptr_t)mod;
+  const uintptr_t addr = (uintptr_t)ep->ExceptionRecord->ExceptionAddress;
+  fprintf(stderr, "[crash-dump] tid=%lu code=0x%08lX addr-rva=0x%llx\n",
+          (unsigned long)GetCurrentThreadId(),
+          (unsigned long)ep->ExceptionRecord->ExceptionCode,
+          (unsigned long long)(base ? addr - base : addr));
+  // 动态载入 dbghelp：不引入链接依赖（静态库/嵌入分发包无需 -ldbghelp）
+  bool written = false;
+  HANDLE f = CreateFileA(g_dump_path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (f != INVALID_HANDLE_VALUE) {
+    if (HMODULE dbg = LoadLibraryA("dbghelp.dll")) {
+      auto fn = (MiniDumpWriteDumpFn)(void*)GetProcAddress(dbg, "MiniDumpWriteDump");
+      if (fn) {
+        MINIDUMP_EXCEPTION_INFORMATION ei{};
+        ei.ThreadId = GetCurrentThreadId();
+        ei.ExceptionPointers = ep;
+        ei.ClientPointers = FALSE;
+        MINIDUMP_TYPE type =
+            (MINIDUMP_TYPE)(MiniDumpNormal | MiniDumpWithThreadInfo | MiniDumpWithHandleData);
+        if (g_dump_full) type = (MINIDUMP_TYPE)(type | MiniDumpWithFullMemory);
+        written = fn(GetCurrentProcess(), GetCurrentProcessId(), f, type, &ei, nullptr, nullptr) != 0;
+      }
+    }
+    CloseHandle(f);
+  }
+  fprintf(stderr, "[crash-dump] dump %s: %s\n", written ? "written" : "failed", g_dump_path);
+  fflush(stderr);
+  // 保持既有文本法证的输出/返回码不变
+  return g_prev_filter ? g_prev_filter(ep) : EXCEPTION_CONTINUE_SEARCH;
+}
+
+}  // namespace
+#endif
+
+namespace pyl {
+
+void pyl_install_crash_dump(const char* tag) {
+#ifdef _WIN32
+  static bool done = false;
+  if (done) return;
+  done = true;
+  const char* v = getenv("PYLUA_CRASH_DUMP");
+  if (!v || !*v || strcmp(v, "0") == 0) return;  // 缺省不装：零开销
+  if (strcmp(v, "1") == 0)
+    snprintf(g_dump_path, sizeof g_dump_path, "%s_crash_%lu.dmp", tag && *tag ? tag : "pylua",
+             (unsigned long)GetCurrentProcessId());
+  else
+    snprintf(g_dump_path, sizeof g_dump_path, "%s", v);  // 显式路径（ASCII；ANSI API）
+  g_dump_full = env_truthy(getenv("PYLUA_CRASH_DUMP_FULL"));
+  g_prev_filter = SetUnhandledExceptionFilter(crash_dump_filter);
+#else
+  (void)tag;  // 非 Windows：无未处理异常过滤器（POSIX 崩溃由信号层另行承担）
+#endif
+}
+
+}  // namespace pyl

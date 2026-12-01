@@ -815,6 +815,14 @@ void gc_minor(VM& vm) {
   GC& g = vm.gc;
   gc_keep_host_flush(vm);                  // 纯宿主层先清保活表（同 gc_full）
   if (g.freeze || g.user_pause) return;  // 冻结/关键区禁用：自动回收不运行
+  // 增量 major 进行中：自动回收只在 PAUSE 调本入口（gc_check 的相位分流），但宿主/白盒代码
+  // 可直调。此时下面的 gray_n = 0 会丢弃灰栈——已置灰未遍历的对象不再被遍历，其子对象永远
+  // 不标：幼年灰对象本轮按"非黑即死"被扫，OLD 灰对象的新白子对象交 atomic 整程清扫——
+  // 确定性误收（UAF）。交 gc_full 收口：它入口先把这一轮走完再重起（见其入口注释）。
+  if (g.phase != GCS_PAUSE) {
+    gc_full(vm);
+    return;
+  }
   vm.reentry_seq++;                      // 传不钉契约：回收入口即重入点（APICHECK 断言用）
   // 记忆集登记失败遗留过 OLD→幼年边
   if (g.arr_flags & GC_F_REM_OVERFLOW) {
