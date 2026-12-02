@@ -97,9 +97,13 @@ class catch_warnings:
         self._saved = None
         self._record = record
         self._saved_log = None
+        self._entered = False
 
     def __enter__(self):
         global _record_log
+        if self._entered:
+            raise RuntimeError('Cannot enter %r twice' % (self,))
+        self._entered = True
         self._saved = list(_filters)
         self._saved_log = _record_log
         if self._record:
@@ -110,6 +114,9 @@ class catch_warnings:
 
     def __exit__(self, *exc):
         global _record_log
+        if not self._entered:
+            raise RuntimeError('Cannot exit %r without entering first' % (self,))
+        self._entered = False
         _filters[:] = self._saved
         _record_log = self._saved_log
         return False

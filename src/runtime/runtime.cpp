@@ -1121,7 +1121,7 @@ static Value n_pow(VM& vm, uint32_t args_base, int nargs, Dict*) {
   BigInt* r = bi_from_i64(vm, 1);
   BigInt* bv = bi_of_value(vm, ARG(0));
   // 循环体内只有 big_arith/bi_of_value（不重入）——没有 GC 点，中间值无需 pin
-  while (yb > 0) {
+  while (yb > 0) {  // nokeep: 纯 BigInt 算术无重入 GC 点
     if (yb & 1) {
       BigInt* prod = bi_of_value(vm, big_arith(vm, OP_MUL, r, bv));
       r = bi_of_value(vm, big_arith(vm, OP_MOD, prod, mod));

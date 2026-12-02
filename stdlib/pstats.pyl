@@ -34,7 +34,7 @@ class Stats:
         return self
 
     def reverse_order(self):
-        self.sort = '-' + self.sort
+        self.sort = self.sort[1:] if self.sort.startswith('-') else '-' + self.sort
         return self
 
     def strip_dirs(self):

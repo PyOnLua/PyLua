@@ -1,0 +1,102 @@
+# 回归测试：第二批剩余 C++ 与 stdlib 修复
+
+import asyncio
+import base64
+import bisect
+import csv
+import gzip
+import os
+import pstats
+import warnings
+import zlib
+
+# 1. BigInt 真除法不因操作数超 DBL_MAX 而误报 OverflowError
+assert (10 ** 400) / (10 ** 400) == 1.0
+assert abs(((10 ** 405) / (10 ** 400)) - 100000.0) < 1e-6
+assert (-10 ** 400) / (10 ** 400) == -1.0
+
+# 2. % 整数格式化：0 与 - 共存时左对齐优先
+assert '%-05d' % 3 == '3    '
+
+# 3. base64.a85decode(ignorechars=bytearray()) 不回退默认空白
+try:
+    base64.a85decode(b'BO u', ignorechars=bytearray())
+    assert False
+except ValueError:
+    pass
+
+# 4. csv.register_dialect 拒绝未知关键字参数
+try:
+    csv.register_dialect('d502', bad_kw=1)
+    assert False
+except TypeError:
+    pass
+
+# 5. zlib.decompress 支持 wbits 25..31 与 41..47
+gz_bytes = gzip.compress(b'hello502')
+assert zlib.decompress(gz_bytes, 25) == b'hello502'
+assert zlib.decompress(gz_bytes, 41) == b'hello502'
+
+# 6. bisect lo < 0 报 ValueError
+for fn in (bisect.bisect_left, bisect.bisect_right):
+    try:
+        fn([1, 2, 3], 2, lo=-1)
+        assert False
+    except ValueError:
+        pass
+
+# 7. pstats.Stats.reverse_order 两次调用切回原序
+st = pstats.Stats({'a': 1, 'b': 2})
+st.reverse_order().reverse_order()
+assert not st.sort.startswith('-')
+
+# 8. gzip.open('wt').write 返回字符数而非 UTF-8 字节数
+gzp = 'build/tmp/502_text.gz'
+with gzip.open(gzp, 'wt') as f:
+    n = f.write('中文')
+    assert n == 2
+os.remove(gzp)
+
+# 9. asyncio.run 重入报错 + gather 取消传播到子任务
+async def _nested_run():
+    try:
+        asyncio.run(asyncio.sleep(0))
+        assert False
+    except RuntimeError:
+        pass
+asyncio.run(_nested_run())
+
+child_cancelled = [False]
+async def _g_child():
+    try:
+        await asyncio.sleep(1.0)
+    except asyncio.CancelledError:
+        child_cancelled[0] = True
+        raise
+async def _g_main():
+    gf = asyncio.gather(_g_child())
+    await asyncio.sleep(0.01)
+    gf.cancel()
+    try:
+        await gf
+    except asyncio.CancelledError:
+        pass
+    await asyncio.sleep(0.01)
+asyncio.run(_g_main())
+assert child_cancelled[0]
+
+# 10. warnings.catch_warnings 重入/未进入守卫
+cw = warnings.catch_warnings()
+try:
+    cw.__exit__(None, None, None)
+    assert False
+except RuntimeError:
+    pass
+with cw:
+    try:
+        cw.__enter__()
+        assert False
+    except RuntimeError:
+        pass
+
+print('502_ok')

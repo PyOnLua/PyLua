@@ -307,6 +307,8 @@ def get_running_loop():
 def run(coro):
     # 3.12 Runner：每次新循环；running 标记供 get_running_loop（体内 Task 挂此循环）
     global _loop, _running_loop
+    if _running_loop is not None:
+        raise RuntimeError('asyncio.run() cannot be called from a running event loop')
     loop = _EventLoop()
     _loop = loop
     _running_loop = loop
@@ -334,6 +336,18 @@ async def sleep(delay, result=None):
         if h is not None:
             h.cancel()
 
+class _GatherFuture(Future):
+    def __init__(self, children):
+        Future.__init__(self)
+        self._children = children
+    def cancel(self):
+        r = Future.cancel(self)
+        if r:
+            for c in self._children:
+                if not c.done():
+                    c.cancel()
+        return r
+
 # ---------- tasks.gather（返回值列表；首异常传播）----------
 def gather(*aws):
     fs = []
@@ -342,7 +356,7 @@ def gather(*aws):
             fs.append(a)
         else:
             fs.append(Task(a))
-    gf = Future()
+    gf = _GatherFuture(fs)
     state = {'left': len(fs), 'results': [None] * len(fs), 'err': None}
     def _mk(i):
         def _cb(fut):
