@@ -1,0 +1,88 @@
+# 回归测试：parser.h/pylua_api.h/build.sh/lru_mod 及 stdlib 剩余 Medium/Low 兼容项
+
+import argparse
+import dataclasses
+import decimal
+import enum
+import io
+import logging
+import types
+import typing
+
+# 1. io: truncate + readline, seek 越过 EOF + write, BytesIO.write(memoryview)
+s = io.StringIO('hello')
+s.read()
+s.truncate(2)
+assert s.tell() == 5
+assert s.readline() == ''
+assert s.tell() == 5
+s.write('Z')
+assert s.getvalue() == 'he\x00\x00\x00Z'
+
+b = io.BytesIO()
+b.seek(3)
+b.write(memoryview(b'ab'))
+assert b.getvalue() == b'\x00\x00\x00ab'
+
+# 2. decimal: 零填充逗号格式不超宽
+assert format(decimal.Decimal('1.5'), '010,.2f') == '000,001.50'
+
+# 3. logging: 非 str msg、dict args 与 logger 名不二次展开
+rec = logging.LogRecord('%(levelname)s', logging.WARNING, 123, ())
+assert rec.message == '123'
+fmt = logging.Formatter('%(name)s:%(levelname)s:%(message)s')
+assert fmt.format(rec) == '%(levelname)s:WARNING:123'
+rec2 = logging.LogRecord('app', logging.INFO, '%(k)s', ({'k': 'ok'},))
+assert rec2.message == 'ok'
+
+# 4. argparse: 负浮点数与 -- 后 nargs='+'
+p1 = argparse.ArgumentParser(add_help=False)
+p1.add_argument('x', type=float)
+ns1 = p1.parse_args(['-1.5'])
+assert ns1.x == -1.5
+
+p2 = argparse.ArgumentParser(add_help=False)
+p2.add_argument('files', nargs='+')
+ns2 = p2.parse_args(['--', '-file.txt'])
+assert ns2.files == ['-file.txt']
+
+# 5. enum: Flag 跨类型按位混算报 TypeError，继承非空 Enum 报 TypeError
+class F1(enum.Flag):
+    A = 1
+class F2(enum.Flag):
+    B = 2
+try:
+    _ = F1.A | F2.B
+    assert False
+except TypeError:
+    pass
+
+class Color(enum.Enum):
+    RED = 1
+try:
+    class SubColor(Color):
+        BLUE = 2
+    assert False
+except TypeError:
+    pass
+
+# 6. types: type[T][int] 替换
+T = typing.TypeVar('T')
+assert type[T][int] == type[int]
+
+# 7. dataclasses: 继承字段 + 保留自定义 __repr__
+@dataclasses.dataclass
+class BaseDC:
+    a: int
+
+@dataclasses.dataclass
+class ChildDC(BaseDC):
+    b: str = 'x'
+    def __repr__(self):
+        return 'custom:%d:%s' % (self.a, self.b)
+
+c = ChildDC(7)
+assert repr(c) == 'custom:7:x'
+assert c.a == 7 and c.b == 'x'
+
+print('501_ok')

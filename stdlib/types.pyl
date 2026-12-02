@@ -256,11 +256,19 @@ def _union_fold(flat):
     return tuple(out)
 
 
+def _is_valid_union_arg(a):
+    if isinstance(a, (type, GenericAlias, UnionType)):
+        return True
+    return hasattr(a, '__typing_subst__') or type(a).__name__ in ('TypeVar', 'ParamSpec', 'TypeVarTuple')
+
+
 def _make_union(*args):
     flat = []
     for a in args:
         if a is None:
             a = NoneType  # int | None → int | NoneType（CPython 同）
+        if not _is_valid_union_arg(a):
+            raise TypeError('Union[arg, ...]: each arg must be a type. Got %r.' % (a,))
         if isinstance(a, UnionType):
             flat.extend(a.__args__)
         else:
@@ -309,11 +317,11 @@ class GenericAlias:
     def __getitem__(self, args):
         # 二次下标（H-7）：按 __parameters__ 特化替换（list[T][int] → list[int]）；
         # 无自由参数报 CPython 同文案。type[int] 的套娃形态（origin 是 type）维持原特例
-        if self.__origin__ is type:
-            args2 = args if isinstance(args, tuple) else (args,)
-            return GenericAlias(type, (self,) + args2)
         params = self.__parameters__
         if not params:
+            if self.__origin__ is type:
+                args2 = args if isinstance(args, tuple) else (args,)
+                return GenericAlias(type, (self,) + args2)
             raise TypeError('%r is not a generic class' % (self,))
         args = _subst_check(self, params, args)
         table = dict(zip(params, args))

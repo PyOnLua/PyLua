@@ -7,8 +7,9 @@
 # field(default=...) / field(default_factory=...) 最小集。
 
 import json as _json
+import weakref as _weakref
 
-_REGISTRY = {}   # 类名 → 类（from_json 嵌套重建查表；重名后写覆盖——模块限定名待 __module__ 暴露）
+_REGISTRY = _weakref.WeakValueDictionary()   # 类名 → 类（from_json 嵌套重建查表）
 
 def _cls_annotations(cls):
     """类的注解字典（键=字段名、值=注解）。先按前向引用格式取：前向引用（嵌套 dataclass 定义在后面）
@@ -39,7 +40,16 @@ class field:
         self.default_factory = default_factory
 
 def dataclass(cls):
-    ann = _cls_annotations(cls)
+    ann = {}
+    for base in reversed(cls.__mro__):
+        if base is cls:
+            bann = _cls_annotations(base)
+        elif hasattr(base, '__dataclass_fields__'):
+            bann = _cls_annotations(base)
+        else:
+            continue
+        for k in bann:
+            ann[k] = bann[k]
     fields = list(ann.keys())
     if not fields:
         raise ValueError(cls.__name__ + ': dataclass requires annotated fields')
@@ -98,9 +108,12 @@ def dataclass(cls):
     def to_json(self, **kw):
         return _json.dumps(asdict(self), **kw)
 
-    cls.__init__ = __init__
-    cls.__repr__ = __repr__
-    cls.__eq__ = __eq__
+    if '__init__' not in cls.__dict__:
+        cls.__init__ = __init__
+    if '__repr__' not in cls.__dict__:
+        cls.__repr__ = __repr__
+    if '__eq__' not in cls.__dict__:
+        cls.__eq__ = __eq__
     cls.__json__ = __json__
     cls.to_json = to_json
     cls.from_json = classmethod(_cls_from_json)

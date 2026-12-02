@@ -145,6 +145,8 @@ Value lru_call(VM& vm, uint32_t func_idx, int nargs, Dict* kw) {
   }
   c->free_head = c->slots[slot].next;
   if (c->free_head >= 0) c->slots[c->free_head].prev = -1;
+  c->slots[slot].prev = -1;
+  c->slots[slot].next = -1;
   c->slots[slot].key = key;
   c->slots[slot].val = r;
   LruSlotRollback rb{c, slot, key};
@@ -154,7 +156,8 @@ Value lru_call(VM& vm, uint32_t func_idx, int nargs, Dict* kw) {
   gc_barrier(vm, (GCObject*)c, r);
   dict_set(vm, c->map, key, v_int48(slot));  // 槽下标恒 < 2^31；先入 map 再连链防 dict_set 内重入 cache_clear() 毁链
   rb.c = nullptr;
-  if (c->slots[slot].key == key) {
+  if (c->slots[slot].key == key && c->slots[slot].prev == -1 && c->slots[slot].next == -1 &&
+      c->head != slot) {
     lru_link_tail(c, slot);
     c->count++;
   }

@@ -14,6 +14,24 @@ _LEVEL_NAMES = {CRITICAL: 'CRITICAL', ERROR: 'ERROR', WARNING: 'WARNING',
 def getLevelName(lv):
     return _LEVEL_NAMES.get(lv, 'Level %d' % lv)
 
+def _fmt_map(s, vals):
+    out = []
+    i = 0
+    n = len(s)
+    while i < n:
+        if s[i:i + 2] == '%(':
+            j = s.find(')', i + 2)
+            if j >= 0 and j + 1 < n and s[j + 1] in ('s', 'd'):
+                k = s[i + 2:j]
+                if k in vals:
+                    out.append(str(vals[k]))
+                    i = j + 2
+                    continue
+        out.append(s[i])
+        i += 1
+    return ''.join(out)
+
+
 class LogRecord:
     def __init__(self, name, level, msg, args):
         self.name = name
@@ -21,7 +39,14 @@ class LogRecord:
         self.levelname = getLevelName(level)
         self.msg = msg
         self.args = args
-        self.message = (msg % tuple(args)) if args else msg
+        msg_s = str(msg)
+        if args:
+            if len(args) == 1 and isinstance(args[0], dict):
+                self.message = _fmt_map(msg_s, args[0])
+            else:
+                self.message = msg_s % tuple(args)
+        else:
+            self.message = msg_s
         t = time.time()
         self.lt = time.localtime(int(t))
         self.msecs = int((t - int(t)) * 1000)  # C11：真毫秒（原恒 '000'）
@@ -46,17 +71,15 @@ class Formatter:
         s = s.replace('%S', '%02d' % lt['second'])
         return s
     def format(self, record):
-        # C11：消息最后落位（一次性占位）——原顺序 replace 会让消息文本里的
-        # %(levelname)s 等被二次展开（CPython %-字典格式化无二次展开）
-        s = self._fmt
-        s = s.replace('%(message)s', '\x00MSG\x00')
-        s = s.replace('%(name)s', record.name)
-        s = s.replace('%(levelname)s', record.levelname)
-        s = s.replace('%(levelno)s', str(record.levelno))
-        s = s.replace('%(asctime)s', self.formatTime(record))
-        s = s.replace('%(module)s', record.name)
-        s = s.replace('%(msecs)s', '%03d' % record.msecs)
-        return s.replace('\x00MSG\x00', record.message)
+        return _fmt_map(self._fmt, {
+            'message': record.message,
+            'name': record.name,
+            'levelname': record.levelname,
+            'levelno': str(record.levelno),
+            'asctime': self.formatTime(record),
+            'module': record.name,
+            'msecs': '%03d' % record.msecs,
+        })
 
 class Handler:
     def __init__(self, level=NOTSET):

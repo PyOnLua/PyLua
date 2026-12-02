@@ -139,16 +139,30 @@ static void* ct_lib_sym(int handle, const char* name) {
 #endif
 }
 
-// ---------------- 模块注册表（vm → 模块值；ArgumentError 抛出用） ----
+// ---------------- 模块注册表（vm → 模块值与闭包根表） ----
 // 存活契约：import .pil 必注册 vm.modules → 模块值恒有根（del sys.modules['_ctypes']边缘形态不支持，文档明示）。
-typedef struct { pyl_vm* vm; pyl_value mod; } CtModEnt;
+typedef struct {
+  pyl_vm* vm;
+  pyl_value mod;
+  pyl_value clo_roots;
+  uint32_t* clo_free;
+  uint32_t clo_free_n;
+  uint32_t clo_free_cap;
+} CtModEnt;
 static CtModEnt* g_mods = NULL;
 static int g_nmods = 0, g_capmods = 0;
 
-static void ct_mod_register(pyl_vm* vm, pyl_value mod) {
+static void ct_mod_register(pyl_vm* vm, pyl_value mod, pyl_value clo_roots) {
   CT_LOCK();  // 全程持锁：函数体只有表操作与 realloc（不调 api）
-  for (int i = 0; i < g_nmods; i++)
-    if (g_mods[i].vm == vm) { g_mods[i].mod = mod; CT_UNLOCK(); return; }
+  for (int i = 0; i < g_nmods; i++) {
+    if (g_mods[i].vm == vm) {
+      g_mods[i].mod = mod;
+      g_mods[i].clo_roots = clo_roots;
+      g_mods[i].clo_free_n = 0;
+      CT_UNLOCK();
+      return;
+    }
+  }
   if (g_nmods == g_capmods) {
     int nc = g_capmods ? g_capmods * 2 : 8;
     CtModEnt* nm = (CtModEnt*)realloc(g_mods, (size_t)nc * sizeof(CtModEnt));
@@ -158,6 +172,10 @@ static void ct_mod_register(pyl_vm* vm, pyl_value mod) {
   }
   g_mods[g_nmods].vm = vm;
   g_mods[g_nmods].mod = mod;
+  g_mods[g_nmods].clo_roots = clo_roots;
+  g_mods[g_nmods].clo_free = NULL;
+  g_mods[g_nmods].clo_free_n = 0;
+  g_mods[g_nmods].clo_free_cap = 0;
   g_nmods++;
   CT_UNLOCK();
 }
@@ -169,6 +187,51 @@ static pyl_value ct_mod_of(pyl_vm* vm) {
     if (g_mods[i].vm == vm) { m = g_mods[i].mod; break; }
   CT_UNLOCK();
   return m;
+}
+
+static pyl_value ct_clo_roots_of(pyl_vm* vm) {
+  pyl_value r = PYL_NONE;
+  CT_LOCK();
+  for (int i = 0; i < g_nmods; i++)
+    if (g_mods[i].vm == vm) { r = g_mods[i].clo_roots; break; }
+  CT_UNLOCK();
+  return r;
+}
+
+static void ct_clo_free_push(pyl_vm* vm, uint32_t slot) {
+  CT_LOCK();
+  for (int i = 0; i < g_nmods; i++) {
+    if (g_mods[i].vm == vm) {
+      CtModEnt* e = &g_mods[i];
+      if (e->clo_free_n == e->clo_free_cap) {
+        uint32_t ncap = e->clo_free_cap ? e->clo_free_cap * 2 : 16;
+        uint32_t* p = (uint32_t*)realloc(e->clo_free, (size_t)ncap * sizeof(uint32_t));
+        if (!p) break;
+        e->clo_free = p;
+        e->clo_free_cap = ncap;
+      }
+      e->clo_free[e->clo_free_n++] = slot;
+      break;
+    }
+  }
+  CT_UNLOCK();
+}
+
+static int ct_clo_free_pop(pyl_vm* vm, uint32_t* out_slot) {
+  int ok = 0;
+  CT_LOCK();
+  for (int i = 0; i < g_nmods; i++) {
+    if (g_mods[i].vm == vm) {
+      CtModEnt* e = &g_mods[i];
+      if (e->clo_free_n > 0) {
+        *out_slot = e->clo_free[--e->clo_free_n];
+        ok = 1;
+      }
+      break;
+    }
+  }
+  CT_UNLOCK();
+  return ok;
 }
 
 // make_struct 的半成品释放（t 还没交给盒子时用；offs 可空）
@@ -915,20 +978,14 @@ static pyl_value f_read_cstr(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 }
 
 // ---------------- CFUNCTYPE 回调 ----
-// 单 VM 闭包根表：挂在 _ctypes._clo_roots 上，使 CtClo.callable/wrapper 在实例被丢弃但仍在执行或
-// 回调期间（如 378_ctypes_clo_drop）依然有 GC 根；ct_clo_free 仅记录空闲槽，下次 f_make_closure 再清理复用。
-static pyl_value g_clo_roots = PYL_NONE;
-static uint32_t* g_clo_free = NULL;
-static uint32_t g_clo_free_n = 0;
-static uint32_t g_clo_free_cap = 0;
-
+// 按 VM 归属的闭包根表（存放在 CtModEnt.clo_roots 上，经 _ctypes._clo_roots 保活）。
 typedef struct {
   ffi_cif cif;
   ffi_closure* clo;
   void* code;
   const pyl_ApiV1* api;  // 蹦床期的 api 表（进程级 const——零宿主符号耦合的替代）
   pyl_vm* vm;
-  pyl_value callable;   // 位型直存（由 _clo_roots[root_slot] 持 GC 根）
+  pyl_value callable;   // 位型直存（由所属 VM 的 _clo_roots[root_slot] 持 GC 根）
   pyl_value wrapper;    // 脚本侧分派器（fn(callable, raw_list) → raw_ret）
   pyl_value box;        // 本盒自身的值（f_make_closure 建盒后立即写入；回调期间按它钉住）
   int32_t root_slot;
@@ -939,20 +996,9 @@ typedef struct {
   ffi_type* at_owns[65];  // cif.arg_types 的宿主：cif 存活期长于建栈帧（悬垂实证）
 } CtClo;
 
-static void ct_clo_free_slot_push(uint32_t slot) {
-  if (g_clo_free_n == g_clo_free_cap) {
-    uint32_t ncap = g_clo_free_cap ? g_clo_free_cap * 2 : 16;
-    uint32_t* p = (uint32_t*)realloc(g_clo_free, (size_t)ncap * sizeof(uint32_t));
-    if (!p) return;
-    g_clo_free = p;
-    g_clo_free_cap = ncap;
-  }
-  g_clo_free[g_clo_free_n++] = slot;
-}
-
 static void ct_clo_free(void* self) {
   CtClo* c = (CtClo*)self;
-  if (c->root_slot >= 0) ct_clo_free_slot_push((uint32_t)c->root_slot);
+  if (c->root_slot >= 0) ct_clo_free_push(c->vm, (uint32_t)c->root_slot);
   if (c->clo) ffi_closure_free(c->clo);
   free(c);
 }
@@ -1224,25 +1270,29 @@ static pyl_value f_make_closure(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     free(c);
     api->raise(vm, "make_closure: ffi_prep_closure_loc failed");
   }
-  if (g_clo_roots != PYL_NONE) {
-    // 清理之前 GC 回收留下的空闲槽位并复用其中之一
-    while (g_clo_free_n > 1) {
-      uint32_t s = g_clo_free[--g_clo_free_n];
-      int e2 = 0;
-      api->setitem(vm, g_clo_roots, api->new_int(vm, (int64_t)s), PYL_NONE, &e2);
+  pyl_value clo_roots = ct_clo_roots_of(vm);
+  if (clo_roots != PYL_NONE) {
+    // 清理该 VM 之前 GC 回收留下的空闲槽位并复用其中之一
+    uint32_t reuse_slot = 0;
+    int has_reuse = ct_clo_free_pop(vm, &reuse_slot);
+    if (has_reuse) {
+      uint32_t extra = 0;
+      while (ct_clo_free_pop(vm, &extra)) {
+        int e2 = 0;
+        api->setitem(vm, clo_roots, api->new_int(vm, (int64_t)extra), PYL_NONE, &e2);
+      }
     }
     pyl_value pair = api->new_list(vm);
     int hp0 = api->pin(vm, pair);
     api->list_push(vm, pair, callable);
     api->list_push(vm, pair, wrapper);
-    if (g_clo_free_n == 1) {
-      uint32_t s = g_clo_free[--g_clo_free_n];
+    if (has_reuse) {
       int e2 = 0;
-      api->setitem(vm, g_clo_roots, api->new_int(vm, (int64_t)s), pair, &e2);
-      c->root_slot = (int32_t)s;
+      api->setitem(vm, clo_roots, api->new_int(vm, (int64_t)reuse_slot), pair, &e2);
+      c->root_slot = (int32_t)reuse_slot;
     } else {
-      int64_t sz = api->len(vm, g_clo_roots, NULL);
-      api->list_push(vm, g_clo_roots, pair);
+      int64_t sz = api->len(vm, clo_roots, NULL);
+      api->list_push(vm, clo_roots, pair);
       c->root_slot = (int32_t)sz;
     }
     api->unpin(vm, hp0);
@@ -1413,10 +1463,11 @@ pyl_value pyl_module__ctypes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   (void)ab; (void)nargs; (void)kw; (void)user;
   pyl_value m = api->new_module(vm, "_ctypes");
   int h = api->pin(vm, m);
-  ct_mod_register(vm, m);
-  g_clo_roots = api->new_list(vm);
-  g_clo_free_n = 0;
-  api->module_set(vm, m, "_clo_roots", g_clo_roots);
+  pyl_value clo_roots = api->new_list(vm);
+  int hcr = api->pin(vm, clo_roots);
+  ct_mod_register(vm, m, clo_roots);
+  api->module_set(vm, m, "_clo_roots", clo_roots);
+  api->unpin(vm, hcr);
   api->module_set(vm, m, "ffi_version", api->new_function(vm, f_ffi_version, NULL));
   api->module_set(vm, m, "load_library", api->new_function(vm, f_load_library, NULL));
   api->module_set(vm, m, "find_symbol", api->new_function(vm, f_find_symbol, NULL));

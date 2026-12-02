@@ -111,6 +111,10 @@ class Enum(metaclass=EnumMeta):
             if type(v).__name__ == 'property' or isinstance(v, type) or callable(v):
                 continue
             names.append(k)
+        if names:
+            for base in cls.__mro__[1:]:
+                if getattr(base, '_member_names_', None):
+                    raise TypeError('Cannot extend enumerations')
         cls._member_names_ = []
         cls._member_map_ = {}
         cls._value2member_map_ = {}
@@ -307,32 +311,57 @@ class Flag(Enum):
             return '<%s.%s: %r>' % (type(self).__name__, self._name_, self._value_)
         return '<%s: %r>' % (self.__str__(), self._value_)  # 复合：<F.R|G: 3>（CPython 同型）
 
+    def _flag_other(self, other):
+        if isinstance(other, type(self)):
+            return other._value_
+        if isinstance(self, IntFlag) and isinstance(other, int):
+            return other
+        return None
+
+    def _flag_res(self, val):
+        res = type(self)._missing_(val)
+        if res is None:
+            raise ValueError('%r is not a valid %s' % (val, type(self).__name__))
+        return res
+
     def __or__(self, other):
-        if isinstance(other, Flag):
-            return type(self)._missing_(self._value_ | other._value_)
-        return type(self)._missing_(self._value_ | other)
+        ov = self._flag_other(other)
+        if ov is None:
+            return NotImplemented
+        return self._flag_res(self._value_ | ov)
 
     def __ror__(self, other):
-        return type(self)._missing_(other | self._value_)
+        ov = self._flag_other(other)
+        if ov is None:
+            return NotImplemented
+        return self._flag_res(ov | self._value_)
 
     def __and__(self, other):
-        if isinstance(other, Flag):
-            return type(self)._missing_(self._value_ & other._value_)
-        return type(self)._missing_(self._value_ & other)
+        ov = self._flag_other(other)
+        if ov is None:
+            return NotImplemented
+        return self._flag_res(self._value_ & ov)
 
     def __rand__(self, other):
-        return type(self)._missing_(other & self._value_)
+        ov = self._flag_other(other)
+        if ov is None:
+            return NotImplemented
+        return self._flag_res(ov & self._value_)
 
     def __xor__(self, other):
-        if isinstance(other, Flag):
-            return type(self)._missing_(self._value_ ^ other._value_)
-        return type(self)._missing_(self._value_ ^ other)
+        ov = self._flag_other(other)
+        if ov is None:
+            return NotImplemented
+        return self._flag_res(self._value_ ^ ov)
 
     def __rxor__(self, other):
-        return type(self)._missing_(other ^ self._value_)
+        ov = self._flag_other(other)
+        if ov is None:
+            return NotImplemented
+        return self._flag_res(ov ^ self._value_)
 
     def __invert__(self):
-        return type(self)._missing_(~self._value_)  # 负值由 _missing_ 折回 mask 域内
+        return self._flag_res(~self._value_)  # 负值由 _missing_ 折回 mask 域内
 
 
 class IntFlag(Flag, IntEnum):
