@@ -18,7 +18,9 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <mswsock.h>
+#ifdef _MSC_VER
 #pragma comment(lib, "ws2_32.lib")
+#endif
 #else
 #include <sys/socket.h>
 #include <sys/ioctl.h>
@@ -395,7 +397,7 @@ bool iocp_dispatch(AioState& st, Watcher* w, BOOL ok, DWORD bytes, int wsa_err) 
       }
       u_long nb = 1;
       ioctlsocket((SOCKET)c, FIONBIO, &nb);
-      CreateIoCompletionPort((HANDLE)c, st.iocp, (ULONG_PTR)c, 0);
+      CreateIoCompletionPort((HANDLE)(uintptr_t)c, st.iocp, (ULONG_PTR)(uintptr_t)c, 0);
       ev_push(st, w->token, 0, std::to_string(c));
       break;
     }

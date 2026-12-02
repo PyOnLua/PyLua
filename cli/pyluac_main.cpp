@@ -1,12 +1,30 @@
 // pyluac_main.cpp — 编译/反汇编工具：pyluac -d file.pyl|file.py（dump 字节码）。
 
 #include "pyl.h"
+#include "core/fs_path.h"
 #include <cstring>
 #include <cstdio>
+#include <string>
+#include <vector>
 
 using namespace pyl;
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+  std::vector<std::string> u8_args((size_t)argc);
+  std::vector<char*> u8_argv((size_t)argc);
+  for (int i = 0; i < argc; i++) {
+    char* u = pyl_acp_to_u8(argv[i]);
+    if (u) {
+      u8_args[(size_t)i] = u;
+      free(u);
+    } else {
+      u8_args[(size_t)i] = argv[i];
+    }
+    u8_argv[(size_t)i] = &u8_args[(size_t)i][0];
+  }
+  argv = u8_argv.data();
+#endif
   const char* file = nullptr;
   const char* out = nullptr;
   bool dump = false;
@@ -25,7 +43,7 @@ int main(int argc, char** argv) {
   }
   // 整文件读入唯一实身 = pyl_read_file（判空口径 2026-11-26 高危 37 同款）；
   // 预检 fopen 仅为保住 "cannot open" 与 "cannot read" 两条文案的分野
-  FILE* pf = fopen(file, "rb");
+  FILE* pf = fs_fopen(file, "rb");
   if (!pf) {
     fprintf(stderr, "pyluac: cannot open %s\n", file);
     return 2;

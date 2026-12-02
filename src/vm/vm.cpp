@@ -2302,6 +2302,23 @@ static inline uint32_t type_mro_stamp(VM& vm, Type* t) {
   return t->mro_stamp;
 }
 
+static inline bool inst_attrs_miss_str(VM& vm, Value obj, Str* name) {
+  if (!v_is_ptr(obj) || v_ptr(obj)->tt != T_INSTANCE) return true;
+  Dict* ad = ((Instance*)v_ptr(obj))->attrs;
+  if (!ad || ad->elive == 0) return true;
+  uint64_t km = dict_key_bloom_bit(str_hash_lazy(name));
+  if ((ad->key_bloom & km) != km) {
+#ifdef PYL_APICHECK
+    if (dict_find_index_str(vm, ad, name) >= 0) {
+      fprintf(stderr, "pylua apicheck: Dict::key_bloom false negative for '%s'\n", name->data);
+      abort();
+    }
+#endif
+    return true;
+  }
+  return dict_find_index_str(vm, ad, name) < 0;
+}
+
 static inline Str* kname(VM& vm, Proto* p, uint32_t idx) {
   if (idx >= p->nk)
     pyl_error(vm, EXC_RUNTIME, "invalid bytecode: constant index out of range");
@@ -2512,7 +2529,7 @@ enter_loop:;
       Dict* env = (Dict*)v_ptr(*fn->upvals[0]->slot);
       Str* name = kname(vm, proto, i_bx(inst));
       ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
-      if (env && ic->valid && ic->kind == 5 && ic->ver1 == (uint32_t)env->gen &&
+      if (env && ic->valid && ic->kind == 5 && ic->ver1 == env->gen &&
           ic->key2 == (uintptr_t)name) {
         uint32_t ei = (uint32_t)(ic->key1 >> 48);
         if (ei < env->esize && env->entries[ei].k == v_ptrv(name)) {
@@ -2534,7 +2551,7 @@ enter_loop:;
         if (env->esize <= 0xFFFF) {  // 槽位化回填（key1 高 16 位下标 | 低 48 位 env 指针；不持 GC 引用免 barrier）
           ic->key1 = (uintptr_t)env | ((uintptr_t)(uint32_t)ei << 48);
           ic->key2 = (uintptr_t)name;
-          ic->ver1 = (uint32_t)env->gen;
+          ic->ver1 = env->gen;
           ic->val = VAL_NONE;  // 从 kind=3 切换时不滞留旧 GC 引用
           ic->kind = 5;
           ic->valid = 1;
@@ -2596,7 +2613,7 @@ enter_loop:;
       Str* name = kname(vm, proto, kx);
       // 指纹：kind1(方法)=类型级（与实例无关）；kind2(值)=实例级（值随实例/时间变化）
       uintptr_t fp_m, fp_v;
-      uint32_t ver_type = 0, ver_attrs = 0;
+      uint64_t ver_type = 0, ver_attrs = 0;
       if (v_is_ptr(obj)) {
         GCObject* o = v_ptr(obj);
         if (o->tt == T_INSTANCE) {
@@ -2605,7 +2622,7 @@ enter_loop:;
           fp_m = (uintptr_t)t;
           fp_v = (uintptr_t)in;
           ver_type = type_mro_stamp(vm, t);
-          ver_attrs = (in->attrs ? in->attrs->gen : 0) ^ (in->attrs_version * 2654435761u);
+          ver_attrs = ((uint64_t)in->attrs_version << 32) | (uint64_t)(in->attrs ? in->attrs->gen : 0);
         } else {
           // 错开 0 与指针域：防 T_STR(0) 与 double 0.0 碰撞，并区分 T_DICTVIEW/T_BOUND/T_SET 子类
           uintptr_t sub = (o->tt == T_DICTVIEW) ? ((DictView*)o)->kind
@@ -2621,9 +2638,7 @@ enter_loop:;
       if (ic->valid && ic->kind == 1 && ic->key1 == fp_m &&
           ic->key2 == (uintptr_t)name && ic->ver1 == ver_type &&
           ic->ver2 == ver_attrs &&
-          (!v_is_ptr(obj) || v_ptr(obj)->tt != T_INSTANCE || !((Instance*)v_ptr(obj))->attrs ||
-           ((Instance*)v_ptr(obj))->attrs->elive == 0 ||
-           dict_find_index_str(vm, ((Instance*)v_ptr(obj))->attrs, name) < 0)) {
+          inst_attrs_miss_str(vm, obj, name)) {
         // 绑定方法建出即写回寄存器，其间没有 GC 点——不入保活表（指令体产物一律 _tmp）
         Bound* b = (Bound*)gc_alloc_tmp(vm, T_BOUND, sizeof(Bound));
         b->self = obj;
@@ -2646,9 +2661,7 @@ enter_loop:;
       }
       if (ic->valid && ic->kind == 2 && ic->key1 == fp_v &&
           ic->key2 == (uintptr_t)name && ic->ver1 == ver_type && ic->ver2 == ver_attrs) {
-        if (!v_is_ptr(obj) || v_ptr(obj)->tt != T_INSTANCE ||
-            !((Instance*)v_ptr(obj))->attrs || !((Instance*)v_ptr(obj))->attrs->elive ||
-            dict_find_index_str(vm, ((Instance*)v_ptr(obj))->attrs, name) < 0) {
+        if (inst_attrs_miss_str(vm, obj, name)) {
           R(i_a(inst)) = ic->val;
           VM_BREAK();
         }
@@ -2824,9 +2837,9 @@ enter_loop:;
       if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE) {
         Instance* in = (Instance*)v_ptr(obj);
         Type* t = in->type;
-        uint32_t ver_type = type_mro_stamp(vm, t);
+        uint64_t ver_type = type_mro_stamp(vm, t);
         ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
-        uint32_t ver_gen = (in->attrs ? in->attrs->gen : 0) ^ (in->attrs_version * 2654435761u);
+        uint64_t ver_gen = ((uint64_t)in->attrs_version << 32) | (uint64_t)(in->attrs ? in->attrs->gen : 0);
         if (ic->valid && ic->kind == 4 &&
             (ic->key1 & 0x0000FFFFFFFFFFFFull) == (uintptr_t)in &&
             ic->key2 == (uintptr_t)name && ic->ver1 == ver_type && ic->ver2 == ver_gen) {
@@ -2857,7 +2870,7 @@ enter_loop:;
               ic->key1 = (uintptr_t)in | ((uintptr_t)(uint32_t)ei << 48);
               ic->key2 = (uintptr_t)name;
               ic->ver1 = type_mro_stamp(vm, in->type);
-              ic->ver2 = in->attrs->gen ^ (in->attrs_version * 2654435761u);
+              ic->ver2 = ((uint64_t)in->attrs_version << 32) | (uint64_t)in->attrs->gen;
               ic->val = VAL_NONE;
               ic->kind = 4;
               ic->valid = 1;
@@ -2914,14 +2927,14 @@ enter_loop:;
       uint32_t kx = (ext << 8) | i_c(inst); ext = 0;
       Str* name = kname(vm, proto, kx);
       uintptr_t fp_m;
-      uint32_t ver_type = 0, ver_attrs = 0;
+      uint64_t ver_type = 0, ver_attrs = 0;
       if (v_is_ptr(obj)) {
         GCObject* o = v_ptr(obj);
         if (o->tt == T_INSTANCE) {
           Instance* in = (Instance*)o;
           fp_m = (uintptr_t)in->type;
           ver_type = type_mro_stamp(vm, in->type);
-          ver_attrs = (in->attrs ? in->attrs->gen : 0) ^ (in->attrs_version * 2654435761u);
+          ver_attrs = ((uint64_t)in->attrs_version << 32) | (uint64_t)(in->attrs ? in->attrs->gen : 0);
         } else {
           uintptr_t sub = (o->tt == T_DICTVIEW) ? ((DictView*)o)->kind
                         : (o->tt == T_SET)      ? ((Set*)o)->frozen
@@ -2936,9 +2949,7 @@ enter_loop:;
       if (ic->valid && ic->kind == 1 && ic->key1 == fp_m &&
           ic->key2 == (uintptr_t)name && ic->ver1 == ver_type &&
           ic->ver2 == ver_attrs &&
-          (!v_is_ptr(obj) || v_ptr(obj)->tt != T_INSTANCE || !((Instance*)v_ptr(obj))->attrs ||
-           ((Instance*)v_ptr(obj))->attrs->elive == 0 ||
-           dict_find_index_str(vm, ((Instance*)v_ptr(obj))->attrs, name) < 0)) {
+          inst_attrs_miss_str(vm, obj, name)) {
         R(i_a(inst)) = ic->val;   // 裸方法（无 Bound）
         R(i_a(inst) + 1) = obj;   // self 就位
         VM_BREAK();

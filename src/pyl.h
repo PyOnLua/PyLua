@@ -180,7 +180,12 @@ struct Entry     { Value k; Value v; };
 struct Dict      { GCObject h; Entry* entries; uint32_t ecap; uint32_t esize; uint32_t elive;
                    uint32_t head;
                    uint32_t* index; uint32_t icap; uint32_t dead; uint64_t gen; uint32_t version;
-                   uint8_t generic; };
+                   uint8_t generic;
+                   uint64_t key_bloom; };
+// 64-bit 2-bit bloom mask from 32-bit key hash (for O(1) method-IC negative lookup on Instance::attrs)
+inline uint64_t dict_key_bloom_bit(uint32_t h) {
+  return (1ull << (h & 63u)) | (1ull << ((h >> 6) & 63u));
+}
 // version：内容版本（set/del ++），内联缓存失效依据
 struct Tuple     { GCObject h; uint32_t len; uint32_t hash; uint8_t hash_ok; Value items[]; };
 struct Range     { GCObject h; int64_t start, stop, step; };
@@ -196,7 +201,7 @@ struct TryBlock  { uint32_t start, end, handler; uint8_t depth; uint32_t hend; }
 struct ICSlot {
   uintptr_t key1, key2;
   Value val;
-  uint32_t ver1, ver2;
+  uint64_t ver1, ver2;
   uint8_t kind;
   uint8_t valid;
 };

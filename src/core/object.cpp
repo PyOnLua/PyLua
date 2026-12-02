@@ -173,6 +173,7 @@ Dict* pyl_new_dict_tmp(VM& vm) {
   d->gen = 0;
   d->version = 0;
   d->generic = 0;
+  d->key_bloom = 0;
   return d;
 }
 Dict* pyl_new_dict(VM& vm) {
@@ -984,11 +985,13 @@ static void dict_rehash(VM& vm, Dict* d, uint32_t new_ecap) {
   uint64_t* nm = d->generic ? (uint64_t*)(ne + new_ecap) : nullptr;
   memset(ni, 0, ni_bytes);
   uint32_t n = 0;
+  uint64_t kb = 0;
   for (uint32_t i = 0; i < d->esize; i++) {
     Value k = oe[i].k;
     if (k == VAL_UNDEF) continue;
     ne[n] = oe[i];
     uint64_t h = key_needs_memo(k) ? om[i] : hash_plain(vm, k);
+    kb |= dict_key_bloom_bit((uint32_t)h);
     if (nm) nm[n] = h;
     uint32_t j = (uint32_t)h & (nicap - 1);
     while (ni[j]) j = (j + 1) & (nicap - 1);
@@ -1002,6 +1005,7 @@ static void dict_rehash(VM& vm, Dict* d, uint32_t new_ecap) {
   d->entries = ne; d->ecap = new_ecap; d->esize = n; d->elive = n;
   d->index = ni; d->icap = nicap; d->dead = 0;
   d->head = 0;    // 条目已压实：[0, esize) 全存活
+  d->key_bloom = kb;
   d->gen++;
 }
 
@@ -1013,6 +1017,7 @@ void dict_clear(VM& vm, Dict* d) {
   d->ecap = d->esize = d->elive = d->icap = d->dead = 0;
   d->head = 0;
   d->generic = 0;
+  d->key_bloom = 0;
   d->gen++;      // 结构变化：进行中的迭代器失效
   d->version++;  // 内容变化：内联缓存失效
 }
@@ -1149,6 +1154,7 @@ restart:
   if (d->generic) dict_memo(d)[d->esize] = h;  // 备注键：记下入表时的哈希（非备注键的位不读）
   d->index[j] = d->esize + 1;
   d->esize++; d->elive++;
+  d->key_bloom |= dict_key_bloom_bit((uint32_t)h);
   d->gen++;    // 新键 = 尺寸变化：进行中的迭代器失效（Python RuntimeError 语义）
   d->version++;
   gc_barrier(vm, (GCObject*)d, k);
@@ -1196,6 +1202,7 @@ restart:
   if (d->generic) dict_memo(d)[d->esize] = h;  // 备注键：记下入表时的哈希（非备注键的位不读）
   d->index[j] = d->esize + 1;
   d->esize++; d->elive++;
+  d->key_bloom |= dict_key_bloom_bit((uint32_t)h);
   d->gen++;    // 新键 = 尺寸变化：进行中的迭代器失效（Python RuntimeError 语义）
   d->version++;
   gc_barrier(vm, (GCObject*)d, k);
@@ -1321,6 +1328,7 @@ void dict_set_str(VM& vm, Dict* d, Str* k, Value v) {
   d->entries[d->esize] = {kv, v};  // 键是 str：非备注键，不写备注区
   d->index[j] = d->esize + 1;
   d->esize++; d->elive++;
+  d->key_bloom |= dict_key_bloom_bit(str_hash_lazy(k));
   d->gen++;    // 新键 = 尺寸变化：进行中的迭代器失效（Python RuntimeError 语义）
   d->version++;
   gc_barrier(vm, (GCObject*)d, kv);
