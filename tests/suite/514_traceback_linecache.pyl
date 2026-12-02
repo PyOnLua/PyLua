@@ -1,0 +1,32 @@
+# 514_traceback_linecache（Phase A traceback/linecache）：linecache 行缓存、
+# sys.exc_info/sys.exception、extract_tb/format_tb/format_exception(_only)/
+# format_exc/TracebackException。期望输出取自 CPython 3.15.2。
+import linecache
+import os
+import sys
+import traceback
+
+here = __file__
+print(linecache.getline(here, 1).startswith('# 514_'))
+print(len(linecache.getlines(here)) == len(open(here).readlines()))
+print(repr(linecache.getline(here, 10 ** 6)), repr(linecache.getline(here, 0)))
+linecache.clearcache()
+print(linecache.getline(here, 1).startswith('# 514_'))
+
+try:
+    raise ValueError('boom')
+except ValueError as e:
+    t, v, tb = sys.exc_info()
+    print(t is ValueError, str(v), tb is not None, sys.exception() is v)
+    frames = traceback.extract_tb(tb)
+    print(len(frames) >= 1, frames[-1].name,
+          os.path.basename(frames[-1].filename) == os.path.basename(here))
+    text = ''.join(traceback.format_exception(e))
+    print('ValueError: boom' in text, text.count('File '), len(frames))
+    print('boom' in traceback.format_exc())
+    print(traceback.format_exception_only(ValueError, ValueError('x')))
+    te = traceback.TracebackException.from_exception(e)
+    print(''.join(te.format()).endswith('ValueError: boom\n'))
+
+print(isinstance(traceback.format_stack(), list))
+print(isinstance(traceback.extract_stack(), list))

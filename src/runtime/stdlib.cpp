@@ -526,6 +526,24 @@ static Value sy_setrecursionlimit(VM& vm, uint32_t args_base, int nargs, Dict*) 
   vm.recursion_limit = (uint32_t)n;  // 记录用：实际栈上限仍由 PYL_MAX_STACK 把守（见已知问题）
   return VAL_NONE;
 }
+static Value sy_exc_info(VM& vm, uint32_t, int, Dict*) {
+  Value t = VAL_NONE, v = VAL_NONE, tb = VAL_NONE;
+  Value e = vm.last_exc;
+  if (v_is_ptr(e) && v_ptr(e)->tt == T_INSTANCE) {
+    Instance* in = (Instance*)v_ptr(e);
+    t = v_ptrv(in->type);
+    v = e;
+    Value tv;
+    if (in->attrs && dict_get_str(vm, in->attrs, pyl_str_c(vm, "__traceback__"), &tv)) tb = tv;
+  } else if (e != VAL_NONE) {
+    v = e;
+  }
+  Value a[3] = {t, v, tb};
+  return v_ptrv(pyl_new_tuple(vm, a, 3));
+}
+static Value sy_exception(VM& vm, uint32_t, int, Dict*) {  // Python 3.11+
+  return vm.last_exc == VAL_NONE ? VAL_NONE : vm.last_exc;
+}
 static Value sy_getrefcount(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NA1();
   (void)args_base;
@@ -2473,6 +2491,8 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, sys, "getrecursionlimit", sy_getrecursionlimit);
   mod_fn(vm, sys, "setrecursionlimit", sy_setrecursionlimit);
   mod_fn(vm, sys, "getrefcount", sy_getrefcount);
+  mod_fn(vm, sys, "exc_info", sy_exc_info);
+  mod_fn(vm, sys, "exception", sy_exception);
   dict_set_str(vm, sys->globals, pyl_str_c(vm, "hexversion"), pyl_int(vm, 0x030F02F0));
   dict_set_str(vm, sys->globals, pyl_str_c(vm, "dont_write_bytecode"), pyl_int(vm, 0));
   dict_set_str(vm, sys->globals, pyl_str_c(vm, "path_importer_cache"), v_ptrv(pyl_new_dict(vm)));

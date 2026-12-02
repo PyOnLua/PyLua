@@ -423,6 +423,7 @@ static void gc_mark_roots(VM& vm, bool minor) {
   if (v_is_ptr(vm.mem_err)) gc_mark_value(vm, vm.mem_err);
   // NotImplemented 单例：prelude 脚本实例，协议判定每每解引用——常驻根
   if (v_is_ptr(vm.not_impl)) gc_mark_value(vm, vm.not_impl);
+  if (v_is_ptr(vm.last_exc)) gc_mark_value(vm, vm.last_exc);  // 最近捕获异常（sys.exc_info 现状）
   // 元类 __call__ 默认实现的一次性跳过标记（typing 轮 3c）：存活期持有被实例化的类——常驻根
   if (v_is_ptr(vm.meta_call_skip)) gc_mark_value(vm, vm.meta_call_skip);
   // weak_pending/finals 队根挂（审核轮存量洞修复）

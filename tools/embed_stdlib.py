@@ -35,7 +35,7 @@ EAGER = []                                            # bootstrap 急载序（�
 LAZY = [  # 懒加载（首次 import 时；decimal/base64/csv=_decimal/_base64/_csv 原生前端）
     "threads", "ctypes", "locale", "setuptools", "decimal", "base64", "csv",
     "cProfile", "pstats", "re", "os", "ntpath", "posixpath", "random", "time", "json",
-    "errno", "stat",
+    "errno", "stat", "linecache", "traceback",
     "genericpath",  # ntpath/posixpath 公共子集（.pyl 重构轮 2026-11-28 抽取）
     "annotationlib",  # 注解模型（typing 轮阶段 5）
     # 2026-11-26 由急载转懒载的 21 个（原 STD_EAGER 全部成员）。模块间的 import 边

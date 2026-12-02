@@ -3533,6 +3533,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->oom_size = 0;
   vm->rng_state = 0x9E3779B97F4A7C15ull;  // random 内核初值（per-VM；与历史 thread_local 初值一致）
   vm->recursion_limit = 1000;              // CPython 默认值
+  vm->last_exc = VAL_NONE;                 // 最近捕获异常（VM 由 calloc 清零，VAL_NONE 须显式）
   vm->gc.freeze = 0;
   {
     // NTH 注入 per-VM 初始化（先于本函数首次 alloc_fn 调用——初栈分配）
