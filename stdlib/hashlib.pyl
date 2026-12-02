@@ -1,0 +1,156 @@
+# hashlib — 安全哈希与密钥派生（CPython 3.15 hashlib.py 接口级移植）
+# ============================================================================
+# 分层：本文件 = 语言层（new/md5/sha*/pbkdf2_hmac/file_digest/算法名集合），
+# 原生底座 _hashlib.pil = MD5/SHA1/SHA224/SHA256/SHA384/SHA512 流式实现
+# （third_party/hashlib/，MANIFEST.sha256 锁定）。
+# 偏差（docs/已知问题.md §3.3）：无 sha3/blake2/shake/scrypt；只收 bytes/
+# bytearray（不接任意 buffer）；usedforsecurity 收参不生效。
+# ============================================================================
+import _hashlib
+
+_ALGORITHMS = ('md5', 'sha1', 'sha224', 'sha256', 'sha384', 'sha512')
+
+algorithms_guaranteed = frozenset(_ALGORITHMS)
+algorithms_available = algorithms_guaranteed
+
+
+def _check_name(name):
+    if not isinstance(name, str):
+        raise TypeError('name must be a string')
+    if name.lower() not in _ALGORITHMS:
+        raise ValueError('unsupported hash type ' + name)
+    return name.lower()
+
+
+def _check_data(data):
+    if isinstance(data, str):
+        raise TypeError('Strings must be encoded before hashing')
+    if not isinstance(data, (bytes, bytearray)):
+        raise TypeError('object supporting the buffer API required')
+
+
+class _Hash:
+    """哈希对象形状层：类型校验 + name/digest_size/block_size 只读属性。"""
+    def __init__(self, h):
+        self._h = h
+    def update(self, data):
+        _check_data(data)
+        self._h.update(data)
+    def digest(self):
+        return self._h.digest()
+    def hexdigest(self):
+        return self._h.hexdigest()
+    def copy(self):
+        return _Hash(self._h.copy())
+    @property
+    def name(self):
+        return self._h.name
+    @property
+    def digest_size(self):
+        return self._h.digest_size
+    @property
+    def block_size(self):
+        return self._h.block_size
+
+
+def new(name, data=b'', **kwargs):
+    name = _check_name(name)
+    h = _Hash(_hashlib.new(name))
+    if data:
+        h.update(data)
+    return h
+
+
+def _make(name, data):
+    return new(name, data)
+
+
+def md5(data=b'', **kwargs):
+    return _make('md5', data)
+
+
+def sha1(data=b'', **kwargs):
+    return _make('sha1', data)
+
+
+def sha224(data=b'', **kwargs):
+    return _make('sha224', data)
+
+
+def sha256(data=b'', **kwargs):
+    return _make('sha256', data)
+
+
+def sha384(data=b'', **kwargs):
+    return _make('sha384', data)
+
+
+def sha512(data=b'', **kwargs):
+    return _make('sha512', data)
+
+
+def _hmac_digest(name, key, msg):
+    # HMAC（RFC 2104），供 pbkdf2_hmac 使用；key 已保证为 bytes。
+    block = _hashlib.new(name).block_size
+    if len(key) > block:
+        hk = _hashlib.new(name)
+        hk.update(key)
+        key = hk.digest()
+    key = key + b'\x00' * (block - len(key))
+    ipad = bytearray(key)
+    opad = bytearray(key)
+    for i in range(block):
+        ipad[i] = ipad[i] ^ 0x36
+        opad[i] = opad[i] ^ 0x5c
+    inner = _hashlib.new(name)
+    inner.update(ipad)
+    inner.update(msg)
+    outer = _hashlib.new(name)
+    outer.update(opad)
+    outer.update(inner.digest())
+    return outer.digest()
+
+
+def pbkdf2_hmac(hash_name, password, salt, iterations, dklen=None):
+    name = _check_name(hash_name)
+    if not isinstance(password, (bytes, bytearray)):
+        raise TypeError('password must be bytes or bytearray')
+    if not isinstance(salt, (bytes, bytearray)):
+        raise TypeError('salt must be bytes or bytearray')
+    if not isinstance(iterations, int) or iterations < 1:
+        raise ValueError('iteration value must be greater than 0')
+    hlen = _hashlib.new(name).digest_size
+    if dklen is None:
+        dklen = hlen
+    if not isinstance(dklen, int) or dklen < 0:
+        raise ValueError('dklen must be a non-negative integer')
+    password = bytes(password)
+    salt = bytes(salt)
+    blocks = (dklen + hlen - 1) // hlen
+    out = b''
+    for i in range(1, blocks + 1):
+        u = _hmac_digest(name, password, salt + int(i).to_bytes(4, 'big'))
+        t = bytearray(u)
+        for j in range(1, iterations):
+            u = _hmac_digest(name, password, u)
+            for k in range(hlen):
+                t[k] = t[k] ^ u[k]
+        out = out + bytes(t)
+    if dklen == 0:
+        return b''
+    return out[:dklen]
+
+
+def file_digest(fileobj, digest):
+    if isinstance(digest, str):
+        h = new(digest)
+    elif hasattr(digest, '__call__'):
+        h = digest()
+    else:
+        raise TypeError('digest must be a string or a callable')
+    while True:
+        chunk = fileobj.read(262144)
+        if not chunk:
+            break
+        h.update(chunk)
+    return h

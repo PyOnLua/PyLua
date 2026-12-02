@@ -1,6 +1,6 @@
 # Python 3.15 兼容路线图（接口级）
 
-> 状态：**已定稿，待决定是否实施**（2026-12-01）；`complex`/`cmath` 已于 2026-12-03 按 §4.2/§6.2 的实际形态实施。
+> 状态：**已定稿，待决定是否实施**（2026-12-01）；`complex`/`cmath` 与 `hashlib` 已于 2026-12-03 按 §4.2/§6.1/§6.2 的实际形态实施。
 > 本文是路线图与决策记录，不是实施承诺；每期启动前需按当时代码基线重新评审。
 
 目标：让 Python 3.15 的 `.py` 代码以**接口级兼容**运行——`import` 成功、常用 API/签名/返回形状存在、常见路径行为对齐。**不追求 CPython 全量兼容**，不做全盘复刻。
@@ -61,7 +61,7 @@
 | 6 | datetime 完整面 | **已完成（2026-12-03）**：`date`/`time`/`tzinfo`/`IsoCalendarDate` 补齐，`datetime` 继承 `date`；`isoformat/fromisoformat/strftime/strptime/combine/replace/isocalendar/astimezone` 落地（用例 518；`fold` 仅存储、naive `%z/%Z` 为空串、自定义 tzinfo 按 `utcoffset` 处理，记入已知问题） | ~~`logging`、`calendar`、日期代码~~ |
 | 7 | sys 运行时元信息 | **已完成（2026-12-03）**：`implementation/intern/get·setrecursionlimit/getrefcount/flags/dont_write_bytecode/stdlib_module_names/path_importer_cache/hexversion`（用例 510；refcount 与递归上限为接口桩，记入已知问题） | ~~`typing/annotationlib`、导入器风格代码~~ |
 | 8 | json 流式/对象面 | **已完成（2026-12-03）**：`_json` 内核 + `stdlib/json.pyl`（`dump/load/Encoder/Decoder/JSONDecodeError/raw_decode/object_hook`；用例 511；`separators`/`parse_*` 仅收参不生效，记入已知问题） | ~~配置/日志/序列化类库~~ |
-| 9 | 哈希/校验底座 | 无 `hashlib`、`binascii`；`zlib.crc32/adler32` 已有 | `hmac/secrets/uuid`、摘要类代码 |
+| 9 | 哈希/校验底座 | **已完成 hashlib（2026-12-03）**：`_hashlib.pil`（MD5/SHA1/SHA224/SHA256/SHA384/SHA512；`third_party/hashlib` + manifest）+ `stdlib/hashlib.pyl`（`new/md5/sha*/pbkdf2_hmac/file_digest`；用例 519）；`binascii` 仍缺 | ~~`hmac/secrets/uuid`~~、`binascii`/摘要类代码 |
 | 10 | 复制/归约协议 | **已完成（2026-12-03，接口级）**：`copy`（copy/deepcopy/Error/dispatch_table；原子/内建容器/实例/循环 memo/`__copy__`/`__deepcopy__`）+ `copyreg`（dispatch_table/pickle/constructor 桩；用例 515） | ~~`deepcopy`、`dataclasses.replace`~~ |
 | 11 | 内省/导入底座 | `inspect` 仅 `getattr_static/isclass`；无 `importlib/pkgutil` | `unittest` 发现、装饰器/插件库 |
 | — | `errno/stat` | **已完成（2026-12-03）**：`errno` 平台错误码 + `errorcode`；`stat` 权限常量、`S_IFMT/S_IMODE/S_IS*`/`filemode`/`ST_*`（用例 513） | — |
@@ -107,13 +107,12 @@
 
 ## 6. Phase D 外置参考实现（低优先级）
 
-### 6.1 hashlib.pil（核心零改动）
+### 6.1 hashlib.pil（已实施，核心零改动）
 
-- 参考 CPython `_hashlib` 与算法实现；算法 vendor 到 `third_party/hashlib/`（MD5/SHA1/SHA256/SHA512），按现有约定接 `CMakeLists.txt`/`build.sh` 并做 SHA256 锁定。
-- 插件源码 `src/ext/hashlib/*.c`：仅包含 `host/pylua_ext.h`，导出 `pyl_module__hashlib`；有状态上下文用 `new_object` + `hooks->free`，`Native.user` 挂状态。
-- 脚本前端 `stdlib/hashlib.pyl`：`new`、digest 对象（`update/digest/hexdigest/copy`）、`pbkdf2_hmac` 形状层。
-- 边界：`raise` 只能 RuntimeError 或 `raise_value`；`str_data/bytes_data` 指针仅在下次 API 调用前有效；ABI 无 tuple/set 构造槽。
-- 依赖后置：`hmac`、`secrets`、`uuid` 随 `hashlib` 一起做。
+- 已落地（2026-12-03）：算法底座 `third_party/hashlib/`（MD5/SHA1/SHA224/SHA256/SHA384/SHA512，`MANIFEST.sha256` 由 `build.sh` 校验），插件 `src/ext/hashlib/hashlib_core.c` 仅包含 `host/pylua_ext.h`、导出 `pyl_module__hashlib`；有状态上下文用 `new_object` + `hooks->free`，方法经 `hooks->getattr` 绑定 self。
+- 脚本前端 `stdlib/hashlib.pyl`：`new`、`md5/sha*/sha224/256/384/512`、`_Hash` 形状层（`update/digest/hexdigest/copy/name/digest_size/block_size`）、`pbkdf2_hmac`（HMAC 脚本实现）、`file_digest`、`algorithms_guaranteed/available`。
+- 边界：`raise` 只能 RuntimeError 或 `raise_value`；`str_data/bytes_data` 指针仅在下次 API 调用前有效；ABI 无 tuple/set 构造槽；无 sha3/blake2/shake/scrypt（记入已知问题）。
+- 依赖后置：`hmac`、`secrets`、`uuid` 随 hashlib 之后单独轮次。
 
 ### 6.2 complex.pil（已实施，脚本层为主）
 
@@ -182,7 +181,7 @@ mimalloc 可选 override。
 
 ### Phase D — 外置库与以后
 
-`hashlib.pil` → `hmac/secrets/uuid`；`complex.pil` → `cmath`（无 `1j`；complex/cmath 已完成 2026-12-03）；以及 §8 的"以后做"清单。
+`hashlib.pil`（已完成 2026-12-03）→ `hmac/secrets/uuid`；`complex.pil` → `cmath`（无 `1j`；complex/cmath 已完成 2026-12-03）；以及 §8 的"以后做"清单。
 
 ---
 

@@ -137,3 +137,17 @@ target_include_directories(testext PRIVATE src)
 set_target_properties(testext PROPERTIES PREFIX "" SUFFIX ".pil"
   LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
   RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+
+# hashlib 原生核插件（2026-12-03）：third_party/hashlib 算法 + 插件胶水，
+# 输出 build/Lib/_hashlib.pil（stdlib/hashlib.pyl 前端）。
+add_library(_hashlib MODULE
+  src/ext/hashlib/hashlib_core.c
+  third_party/hashlib/md5.c
+  third_party/hashlib/sha1.c
+  third_party/hashlib/sha256.c
+  third_party/hashlib/sha512.c)
+target_include_directories(_hashlib PRIVATE src third_party/hashlib)
+set_target_properties(_hashlib PROPERTIES PREFIX "" SUFFIX ".pil"
+  LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib
+  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib)
+add_dependencies(_hashlib stdlib_lib)

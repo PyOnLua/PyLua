@@ -208,6 +208,17 @@ done
 # 与 _ctypes.pil 同型：产物落 build/Lib/（<exe>/Lib 槽发现），embed 单文件形态不含。
 "$CC_" $OPT -shared -fPIC -Isrc src/ext/complex/complex_core.c -lm -o build/Lib/_complex.pil
 
+# ---- hashlib 原生核插件 _hashlib.pil（2026-12-03 hashlib 迁移轮）----
+# 算法底座 third_party/hashlib/（MD5/SHA1/SHA224/SHA256/SHA384/SHA512，
+# MANIFEST.sha256 锁定）；语言层 stdlib/hashlib.pyl 提供形状与 pbkdf2_hmac。
+HASHLIB=third_party/hashlib
+if ! (cd "$HASHLIB" && sha256sum -c MANIFEST.sha256 --quiet); then
+  echo "FATAL: hashlib vendored tree checksum mismatch ($HASHLIB/MANIFEST.sha256)"; exit 1
+fi
+"$CC_" $OPT -shared -fPIC -Isrc -I$HASHLIB src/ext/hashlib/hashlib_core.c \
+  $HASHLIB/md5.c $HASHLIB/sha1.c $HASHLIB/sha256.c $HASHLIB/sha512.c \
+  -o build/Lib/_hashlib.pil
+
 # ---- ctypes 测试靶 DLL（suite 317）：struct 按值全尺寸/位域/union/嵌套/回调/变参 ----
 if [ "$MINGW" = 1 ]; then DEMO_EXT=dll; else DEMO_EXT=so; fi
 "$CC_" $OPT -shared -fPIC tests/ctypes_demo.c -o "build/Lib/ctypes_demo.$DEMO_EXT"
@@ -311,4 +322,4 @@ done
 # 纯 C、仅含 src/host/pylua_ext.h（公共 ABI）——与宿主零符号耦合；.pil 为约定
 # 扩展名（Windows 下即 dll、POSIX 下即 so，加载器按完整路径不挑扩展名）
 "$CC_" $OPT -shared -fPIC -Isrc tests/ext/testext.c -o build/testext.pil
-echo "== OK: pylua/pyluac/tests/testext.pil + Lib/_ctypes.pil + Lib/_complex.pil + libpylua.a + $DYLIB + embed-kit =="
+echo "== OK: pylua/pyluac/tests/testext.pil + Lib/_ctypes.pil + Lib/_complex.pil + Lib/_hashlib.pil + libpylua.a + $DYLIB + embed-kit =="
