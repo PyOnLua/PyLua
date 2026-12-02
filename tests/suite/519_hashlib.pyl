@@ -1,0 +1,62 @@
+# 519_hashlib — hashlib 语言层 + 外置 _hashlib.pil（MD5/SHA1/SHA224/SHA256/
+# SHA384/SHA512、pbkdf2_hmac、file_digest）。期望输出与 CPython 3.15.2 逐字节
+# 一致（同一脚本两侧运行）。
+import hashlib
+import io
+
+print(hashlib.md5(b'').hexdigest())
+print(hashlib.md5(b'abc').hexdigest())
+print(hashlib.md5(b'The quick brown fox jumps over the lazy dog').hexdigest())
+print(hashlib.sha1(b'abc').hexdigest())
+print(hashlib.sha224(b'abc').hexdigest())
+print(hashlib.sha256(b'abc').hexdigest())
+print(hashlib.sha384(b'abc').hexdigest())
+print(hashlib.sha512(b'abc').hexdigest())
+print(hashlib.sha256(bytearray(b'abc')).hexdigest())
+
+# 分块填充边界（55/56/63/64 与 SHA-512 的 111/112/127/128）
+for n in (0, 1, 55, 56, 63, 64, 65, 111, 112, 127, 128, 129, 1000):
+    msg = b'a' * n
+    print(n, hashlib.md5(msg).hexdigest(), hashlib.sha256(msg).hexdigest(),
+          hashlib.sha512(msg).hexdigest())
+
+# 增量与 copy 独立性
+h = hashlib.sha256()
+h.update(b'ab')
+h.update(b'c')
+print(h.hexdigest(), h.digest().hex())
+c = h.copy()
+c.update(b'd')
+print(h.hexdigest(), c.hexdigest())
+
+print(hashlib.new('sha256', b'abc').hexdigest())
+print(hashlib.new('MD5', b'abc').hexdigest())
+print(hashlib.md5(b'abc').name, hashlib.md5().digest_size, hashlib.sha512().block_size)
+print(hashlib.md5(b'abc', usedforsecurity=False).hexdigest())
+
+# PBKDF2（RFC 6070 / 常用向量）与 file_digest
+print(hashlib.pbkdf2_hmac('sha1', b'password', b'salt', 1, 20).hex())
+print(hashlib.pbkdf2_hmac('sha1', b'password', b'salt', 2, 20).hex())
+print(hashlib.pbkdf2_hmac('sha256', b'password', b'salt', 2, 32).hex())
+print(hashlib.pbkdf2_hmac('sha256', b'password', b'salt', 2).hex())
+print(hashlib.file_digest(io.BytesIO(b'abc'), 'sha256').hexdigest())
+print(hashlib.file_digest(io.BytesIO(b'abc'), hashlib.sha1).hexdigest())
+
+for a in ('md5', 'sha1', 'sha224', 'sha256', 'sha384', 'sha512'):
+    assert a in hashlib.algorithms_guaranteed
+
+# 错误路径
+for f in (
+    lambda: hashlib.md5('abc'),
+    lambda: hashlib.new('nope'),
+    lambda: hashlib.pbkdf2_hmac('sha1', b'p', b's', 0, 20),
+    lambda: hashlib.pbkdf2_hmac('sha1', 'p', b's', 1, 20),
+    lambda: hashlib.md5().update('abc'),
+):
+    try:
+        f()
+        print('no-error')
+    except (TypeError, ValueError):
+        print('error')
+
+print('HASHLIB OK')
