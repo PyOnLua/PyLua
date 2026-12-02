@@ -1,0 +1,16 @@
+6
+b'h\xc3\xa9llo\r\n'
+'héllo\n' True utf-8
+True True
+['a\n', 'b\n', 'c\n', 'd']
+['a\r\n', 'b\r', 'c\n']
+4
+b'a\r\nb\r\n'
+b'l1\n' b'l2\n'
+True
+2 2
+b'xy'
+notimplemented
+True
+True
+True

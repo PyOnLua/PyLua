@@ -45,7 +45,7 @@
   4. 网络高层：`urllib/http/email/xml/ipaddress/socketserver`（以后做）；
   5. 并发兼容层：`threading/queue/concurrent.futures/multiprocessing`（不做）；
   6. 开发工具：`unittest/doctest/ast/dis/tokenize/traceback/importlib`。
-- **已实现但缺关键 API**：`json` 无 `dump/load/Encoder/Decoder`；`datetime` 无 `date/time` 与 `strftime/strptime/isoformat`；`io` 无 `TextIOWrapper/BufferedReader`；`time.localtime` 返回普通 dict 而非 `struct_time`；`os` 无 `makedirs/scandir/urandom/realpath`；`sys` 缺 `implementation/intern/getrecursionlimit/flags` 等。
+- **已实现但缺关键 API**（2026-12-03 更新：`json.dump/load/Encoder/Decoder`、`time.struct_time/strftime/strptime`、`io.TextIOWrapper/BufferedReader`、`os.makedirs/scandir/urandom/realpath`、`sys` 元信息均已补齐；余下主要是 `datetime` 的 `date/time` 类与 `datetime.strftime/strptime/isoformat`）。
 
 ---
 
@@ -56,7 +56,7 @@
 | 1 | os 文件系统/熵源面 | **已完成（2026-12-03）**：`makedirs/scandir/urandom/strerror/cpu_count/access/chmod` + `os.path.realpath`（用例 508；`scandir` 脚本层，`follow_symlinks=False` 记入已知问题） | ~~`tempfile/shutil/glob/secrets/uuid/pathlib`~~ |
 | 2 | time 结构/文本面 | **已完成（2026-12-03）**：`_time` 原生内核 + `stdlib/time.pyl`（真 `struct_time`、`strftime/strptime/asctime/ctime`；用例 509）；`localtime/gmtime` 改返回 `struct_time` | ~~`logging` 的 datefmt、`calendar`、日期类库~~ |
 | 3 | 异常回溯基础设施 | `__traceback__` 仅字符串快照；无 `traceback/linecache`（[已知问题](已知问题.md) §3.1） | `logging.exception`、`unittest`、`warnings` 的文件/行号 |
-| 4 | io 文本/缓冲层 | 无 `TextIOWrapper/BufferedReader/BufferedWriter/RawIOBase`；File 无 `newline`；`io.open` 只是内建 `open` 别名（`stdlib/io.pyl`） | `csv/subprocess/unittest/zipfile/gzip/json.dump` |
+| 4 | io 文本/缓冲层 | **已完成（2026-12-03）**：`TextIOWrapper/BufferedReader/BufferedWriter/RawIOBase/BufferedIOBase/TextIOBase` + `io.open` 双层形态（文本模式 = 二进制 `open` + `TextIOWrapper`；用例 512）；File 仍无 `newline` 属性（记入已知问题） | ~~`csv/subprocess/unittest/zipfile/gzip/json.dump`~~ |
 | 5 | 内建数值/字节方法 | **已完成（2026-12-02）**：`int.to_bytes/from_bytes/bit_length`、`bytearray.fromhex` 已补齐（`methods.cpp` + `bigint.cpp` 字节序底座；用例 507） | ~~`struct/hashlib/uuid`~~ |
 | 6 | datetime 完整面 | 无 `date/time` 类；无 `isoformat/strftime/strptime/combine/replace`（`stdlib/datetime.pyl`） | `logging`、`calendar`、日期代码 |
 | 7 | sys 运行时元信息 | **已完成（2026-12-03）**：`implementation/intern/get·setrecursionlimit/getrefcount/flags/dont_write_bytecode/stdlib_module_names/path_importer_cache/hexversion`（用例 510；refcount 与递归上限为接口桩，记入已知问题） | ~~`typing/annotationlib`、导入器风格代码~~ |
@@ -169,7 +169,7 @@
 
 ### Phase A — 底座
 
-`io` 文本/缓冲包装；`errno/stat`；`traceback/linecache`；`copy/copyreg`；mimalloc 可选 override。
+`errno/stat`；`traceback/linecache`；`copy/copyreg`；mimalloc 可选 override。
 
 ### Phase B — 薄模块（纯 `.pyl`）
 
