@@ -1,0 +1,53 @@
+# 512_io_text（Phase A io 文本/缓冲层）：TextIOWrapper / BufferedReader /
+# BufferedWriter / RawIOBase-BufferedIOBase-TextIOBase / io.open 全签名。
+# 期望输出取自 CPython 3.15.2；含非 ASCII 的断言只打印布尔，避免输出编码差异。
+import io
+import os
+
+b = io.BytesIO()
+t = io.TextIOWrapper(b, encoding='utf-8')
+print(t.write('héllo\n'))
+t.flush()
+print(b.getvalue())
+b.seek(0)
+print(repr(t.read()), t.buffer is b, t.encoding)
+print(isinstance(t, io.TextIOBase), isinstance(t, io.IOBase))
+
+t2 = io.TextIOWrapper(io.BytesIO(b'a\r\nb\rc\nd'), newline=None)
+print(t2.readlines())
+t3 = io.TextIOWrapper(io.BytesIO(b'a\r\nb\rc\n'), newline='')
+print(t3.readlines())
+
+b3 = io.BytesIO()
+t4 = io.TextIOWrapper(b3, newline='\r\n')
+print(t4.write('a\nb\n'))
+t4.flush()
+print(b3.getvalue())
+
+br = io.BufferedReader(io.BytesIO(b'l1\nl2\n'))
+print(br.readline(), repr(br.read()))
+print(isinstance(br, io.BufferedIOBase))
+
+bw = io.BufferedWriter(io.BytesIO())
+print(bw.write(b'xy'), bw.tell())
+bw.flush()
+print(bw.raw.getvalue())
+
+raw = io.RawIOBase()
+try:
+    raw.read()
+except NotImplementedError:
+    print('notimplemented')
+
+p = '_512_io.txt'
+f = io.open(p, 'w', -1, 'utf-8', 'strict', '\n')
+f.write('中文\n')
+f.close()
+g = open(p, 'rb')
+print(g.read() == '中文\n'.encode('utf-8'))
+g.close()
+f = io.open(p, 'r', -1, 'utf-8')
+print(f.read() == '中文\n')
+f.close()
+os.remove(p)
+print(not os.path.exists(p))
