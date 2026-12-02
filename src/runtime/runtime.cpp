@@ -2477,6 +2477,23 @@ static Value n_import_star(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Dict* env = (Dict*)v_ptr(envv);
   Dict* src = m->globals;
   scope.keep(v_ptrv(m));
+  Value allv;
+  if (dict_get_str(vm, src, pyl_str_c(vm, "__all__"), &allv)) {
+    IterGuard ig(vm, allv);
+    Value item;
+    while (true) {
+      KeepRelease kr(vm);
+      if (!ig.next(&item)) break;
+      if (!(v_is_ptr(item) && v_ptr(item)->tt == T_STR))
+        pyl_error(vm, EXC_TYPE, "Item in %s.__all__ must be str, not %s",
+                  m->name ? m->name->data : "module", pyl_type_name(vm, item));
+      Str* k = (Str*)v_ptr(item);
+      PinGuard pk(vm, item);
+      Value vv = pyl_getattr(vm, v_ptrv(m), k);
+      dict_set_str(vm, env, k, vv);
+    }
+    return VAL_NONE;
+  }
   for (uint32_t i = 0; i < src->esize; i++) {  // nokeep: 每轮只调 dict_set（键恒为 str，不跑用户代码），本轮不产出对象
     Value kv = src->entries[i].k, vv = src->entries[i].v;  // 先按位拷出，再判型
     if (kv == VAL_UNDEF) continue;
@@ -2822,7 +2839,7 @@ static Value n_zip(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return r;
 }
 
-// super([cls, obj])：两参精确
+// super([cls[, obj]])：零参/单参/两参
 static Value n_super(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Type* cls = nullptr;
   Value obj = VAL_NONE;
@@ -2833,7 +2850,14 @@ static Value n_super(VM& vm, uint32_t args_base, int nargs, Dict*) {
     cls = (Type*)v_ptr(ARG(0));
     obj = ARG(1);
   } else {
-    // 零参：当前帧首参 self（实例）或 cls（类）；起点类 = 持有当前执行函数的类
+    bool explicit_cls = false;
+    if (nargs == 1) {
+      if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_TYPE))
+        pyl_error(vm, EXC_TYPE, "super() argument 1 must be a class");
+      cls = (Type*)v_ptr(ARG(0));
+      explicit_cls = true;
+    }
+    // 零参/单参：当前帧首参 self（实例）或 cls（类）；零参时起点类 = 持有当前执行函数的类
     CallInfo* ci = vm.co->ci;
     Value self = ci->base ? ci->base[0] : VAL_NONE;
     Type* t = nullptr;          // 第一搜索范围：首参的类型（实例的类型 / 首参类自己）
@@ -2842,35 +2866,49 @@ static Value n_super(VM& vm, uint32_t args_base, int nargs, Dict*) {
     else if (v_is_ptr(self) && v_ptr(self)->tt == T_TYPE) {
       t = (Type*)v_ptr(self);
       t2 = t->meta ? t->meta : vm.prim_types[PK_TYPE];
-    } else {
+    } else if (!explicit_cls) {
       pyl_error(vm, EXC_RUNTIME, "super(): no self in current frame (use super(Cls, obj))");
     }
-    obj = self;
-    Value curfn = ci->func ? *ci->func : VAL_NONE;  // 当前执行 Function
     Str* mname = (ci->proto && ci->proto->name) ? ci->proto->name : nullptr;
-    cls = t;  // 回退
-    // 在 scope 的 MRO 上找"字典里以 mname 存着 curfn"的类。
-    auto holder = [&](Type* scope) -> Type* {
-      if (!(mname && v_is_ptr(curfn) && v_ptr(curfn)->tt == T_FUNCTION)) return nullptr;
-      for (uint32_t i = 0; i < scope->nmro; i++) {
-        Dict* d = scope->mro[i]->dict;
-        Value v;
-        if (d && dict_get_str(vm, d, mname, &v)) {
-          bool same = v == curfn;
-          if (!same && v_is_ptr(v) && v_ptr(v)->tt == T_WRAPPER) same = ((Wrapper*)v_ptr(v))->a == curfn;
-          if (same) return scope->mro[i];
+    if (t) {
+      obj = self;
+      if (explicit_cls) {
+        auto in_mro = [](Type* scope, Type* target) -> bool {
+          for (uint32_t i = 0; i < scope->nmro; i++)
+            if (scope->mro[i] == target) return true;
+          return false;
+        };
+        if (!in_mro(t, cls) && t2 && in_mro(t2, cls)) {
+          obj = v_ptrv(t2);
+          if (mname && !str_eq(mname, pyl_str_c(vm, "__new__"))) bind = self;
+        }
+      } else {
+        Value curfn = ci->func ? *ci->func : VAL_NONE;  // 当前执行 Function
+        cls = t;  // 回退
+        // 在 scope 的 MRO 上找"字典里以 mname 存着 curfn"的类。
+        auto holder = [&](Type* scope) -> Type* {
+          if (!(mname && v_is_ptr(curfn) && v_ptr(curfn)->tt == T_FUNCTION)) return nullptr;
+          for (uint32_t i = 0; i < scope->nmro; i++) {
+            Dict* d = scope->mro[i]->dict;
+            Value v;
+            if (d && dict_get_str(vm, d, mname, &v)) {
+              bool same = v == curfn;
+              if (!same && v_is_ptr(v) && v_ptr(v)->tt == T_WRAPPER) same = ((Wrapper*)v_ptr(v))->a == curfn;
+              if (same) return scope->mro[i];
+            }
+          }
+          return nullptr;
+        };
+        Type* h = holder(t);
+        if (h) {
+          cls = h;                 // 定义在首参类（或其基类）里：obj = 首参（__new__(cls) / classmethod）
+        } else if (t2 && (h = holder(t2))) {
+          // 定义在首参的元类 M 里：obj = M 本身
+          cls = h;
+          obj = v_ptrv(t2);
+          if (mname && !str_eq(mname, pyl_str_c(vm, "__new__"))) bind = self;
         }
       }
-      return nullptr;
-    };
-    Type* h = holder(t);
-    if (h) {
-      cls = h;                 // 定义在首参类（或其基类）里：obj = 首参（__new__(cls) / classmethod）
-    } else if (t2 && (h = holder(t2))) {
-      // 定义在首参的元类 M 里：obj = M 本身
-      cls = h;
-      obj = v_ptrv(t2);
-      if (mname && !str_eq(mname, pyl_str_c(vm, "__new__"))) bind = self;
     }
   }
   Super* sp = (Super*)gc_alloc(vm, T_SUPER, sizeof(Super));  // gc_alloc 不清零：字段逐一初始化

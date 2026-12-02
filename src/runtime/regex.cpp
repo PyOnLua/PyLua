@@ -1649,7 +1649,11 @@ static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     s.set(pin_m, m);
     if (fn_repl) {
       Value r = pyl_call(vm, repl, &m, 1);
-      SubjV rs = subj_view(vm, r, "repl callback result");  // str|bytes 均拼
+      SubjV rs = subj_view(vm, r, "repl callback result");
+      if (rs.is_b != sv.is_b)
+        pyl_error(vm, EXC_TYPE, "sequence item: expected %s, %s found",
+                  sv.is_b ? "bytes-like object" : "str",
+                  rs.is_b ? "bytes-like object" : "str");
       sb.put(vm, rs.p, rs.n);
     } else {
       for (uint32_t i = 0; i < rv.n; i++) {
@@ -1825,28 +1829,26 @@ static Value mm_groups(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return v_ptrv(pyl_new_tuple(vm, t->items, t->size));
 }
-static int64_t opt_group_idx(VM& vm, uint32_t args_base, int nargs) {
-  int64_t g = 0;
-  if (nargs >= 2 && !v_as_int64(vm, ARG(1), &g)) g = 0;
-  return g;
+static uint32_t opt_group_idx(VM& vm, ReMatch* m, uint32_t args_base, int nargs) {
+  if (nargs < 2) return 0;
+  uint32_t gi = 0;
+  match_group_index(vm, m, ARG(1), &gi);
+  return gi;
 }
 static Value mm_start(VM& vm, uint32_t args_base, int nargs, Dict*) {
   ReMatch* m = as_match(vm, MSELF);
-  int64_t g = opt_group_idx(vm, args_base, nargs);
-  if (g < 0 || g > (int64_t)m->ngrp) pyl_error(vm, EXC_INDEX, "no such group");
-  return pyl_int(vm, m->spans[2 * (uint32_t)g]);
+  uint32_t g = opt_group_idx(vm, m, args_base, nargs);
+  return pyl_int(vm, m->spans[2 * g]);
 }
 static Value mm_end(VM& vm, uint32_t args_base, int nargs, Dict*) {
   ReMatch* m = as_match(vm, MSELF);
-  int64_t g = opt_group_idx(vm, args_base, nargs);
-  if (g < 0 || g > (int64_t)m->ngrp) pyl_error(vm, EXC_INDEX, "no such group");
-  return pyl_int(vm, m->spans[2 * (uint32_t)g + 1]);
+  uint32_t g = opt_group_idx(vm, m, args_base, nargs);
+  return pyl_int(vm, m->spans[2 * g + 1]);
 }
 static Value mm_span(VM& vm, uint32_t args_base, int nargs, Dict*) {
   ReMatch* m = as_match(vm, MSELF);
-  int64_t g = opt_group_idx(vm, args_base, nargs);
-  if (g < 0 || g > (int64_t)m->ngrp) pyl_error(vm, EXC_INDEX, "no such group");
-  Value kv[2] = {pyl_int(vm, m->spans[2 * (uint32_t)g]), pyl_int(vm, m->spans[2 * (uint32_t)g + 1])};
+  uint32_t g = opt_group_idx(vm, m, args_base, nargs);
+  Value kv[2] = {pyl_int(vm, m->spans[2 * g]), pyl_int(vm, m->spans[2 * g + 1])};
   return v_ptrv(pyl_new_tuple(vm, kv, 2));
 }
 

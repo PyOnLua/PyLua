@@ -283,13 +283,17 @@ static Value m_arr_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Array* a = (Array*)v_ptr(MSELF);
   int64_t st = 0, en = (int64_t)a->size;
   if (MNARG(2)) {
-    v_as_int64(vm, MARG(2), &st);
+    if (!v_as_int64(vm, MARG(2), &st))
+      pyl_error(vm, EXC_TYPE, "slice indices must be integers or have an __index__ method");
     if (st < 0) st += a->size;
     if (st < 0) st = 0;
+    if (st > (int64_t)a->size) st = a->size;
   }
   if (MNARG(3)) {
-    v_as_int64(vm, MARG(3), &en);
+    if (!v_as_int64(vm, MARG(3), &en))
+      pyl_error(vm, EXC_TYPE, "slice indices must be integers or have an __index__ method");
     if (en < 0) en += a->size;
+    if (en < 0) en = 0;
     if (en > (int64_t)a->size) en = a->size;
   }
   for (int64_t i = st; i < en; i++) {
