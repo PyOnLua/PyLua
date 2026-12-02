@@ -280,7 +280,7 @@ void gc_debug_validate(VM& vm) {
             unsigned char* pb = (unsigned char*)v_ptr(bv);
             int tn4 = snprintf(tb, sizeof(tb),
                 " payload=%p head=%02x%02x%02x%02x%02x%02x%02x%02x "
-                "size=%02x%02x%02x%02x tt=%02x marked=%02x%02x\n", (void*)pb,
+                "size=%02x%02x%02x%02x tt=%02x marked=%02x age=%02x pad=%02x\n", (void*)pb,
                 pb[0],pb[1],pb[2],pb[3],pb[4],pb[5],pb[6],pb[7],
                 pb[8],pb[9],pb[10],pb[11],pb[12],pb[13],pb[14],pb[15]);
             if (tn4 > 0) _write(2, tb, (unsigned)tn4);

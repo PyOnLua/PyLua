@@ -1,0 +1,49 @@
+# 505: A10 end-to-end UTF-8 CLI (__file__, sys.argv) and .plc paths with non-ASCII directory
+import os
+import subprocess
+import sys
+
+EXE = os.path.abspath(sys.executable)
+EXE_DIR = os.path.dirname(EXE)
+PYLUAC = os.path.join(EXE_DIR, 'pyluac.exe' if EXE.endswith('.exe') else 'pyluac')
+D = 'build/_505_中文目录'
+if not os.path.exists(D):
+    os.mkdir(D)
+
+py_path = os.path.join(D, '测试.pyl')
+plc_path = os.path.join(D, '测试.plc')
+
+try:
+    f = open(py_path, 'w', encoding='utf-8')
+    f.write("import os, sys\n")
+    f.write("print(os.path.basename(__file__))\n")
+    f.write("print(os.path.basename(os.path.dirname(__file__)))\n")
+    f.write("print(sys.argv[1] if len(sys.argv) > 1 else '')\n")
+    f.close()
+
+    r1 = subprocess.run(EXE + ' ' + py_path + ' 中文参数', capture_output=True)
+    assert r1.returncode == 0
+    s1 = r1.stdout.decode('utf-8') if isinstance(r1.stdout, bytes) else r1.stdout
+    out1 = s1.replace('\r', '').strip().split('\n')
+    assert out1 == ['测试.pyl', '_505_中文目录', '中文参数']
+
+    if os.path.exists(PYLUAC):
+        rc = subprocess.run(PYLUAC + ' ' + py_path + ' -o ' + plc_path, capture_output=True)
+        assert rc.returncode == 0
+        assert os.path.exists(plc_path)
+        r2 = subprocess.run(EXE + ' ' + plc_path + ' 字节码参数', capture_output=True)
+        assert r2.returncode == 0
+        s2 = r2.stdout.decode('utf-8') if isinstance(r2.stdout, bytes) else r2.stdout
+        out2 = s2.replace('\r', '').strip().split('\n')
+        assert out2 == ['测试.plc', '_505_中文目录', '字节码参数']
+finally:
+    for fn in os.listdir(D):
+        p = os.path.join(D, fn)
+        if os.path.isfile(p):
+            os.remove(p)
+    try:
+        os.rmdir(D)
+    except OSError:
+        pass
+
+print('505 ok')

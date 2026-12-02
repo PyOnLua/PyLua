@@ -2,6 +2,7 @@
 // 安全约定：目录遍历用 std::filesystem（不拼 shell）；捕获输出读取设上限（1MB）。
 
 #include "pyl.h"
+#include "core/fs_path.h"
 #include <cstring>
 #include <cstdio>
 #include <string>
@@ -10,7 +11,9 @@
 #include <filesystem>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #endif
 
@@ -46,20 +49,11 @@ static std::string read_capped(FILE* f, size_t cap_bytes) {
   return out;
 }
 
-// 脚本文件的 __file__ 串：绝对化（CPython 3.9+ 同语义）+ str 域编码。Windows 的 argv 是 ACP（如 cp936）字节，
-// 而 __file__ 属 str 域（VM 恒 UTF-8）——仅这份给脚本的副本经 pyl_acp_to_u8 转码；路径位（argv[0]/脚本路径/
-// suite 目录）本身保持 ACP 直通供 fopen 使用。
-// 返回 malloc 串；OOM / 转码失败回落 script 原串（调用方按 != script 决定是否 free）
+// 脚本文件的 __file__ 串：绝对化（CPython 3.9+ 同语义）+ UTF-8。
+// 返回 malloc 串；OOM / 失败回落 script 原串（调用方按 != script 决定是否 free）
 static const char* script_file_str(const char* script) {
   char* abs = pyl_abs_path(script);
-  if (!abs) return script;
-#ifdef _WIN32
-  char* u = pyl_acp_to_u8(abs);
-  free(abs);
-  return u ? u : script;
-#else
-  return abs;
-#endif
+  return abs ? abs : script;
 }
 
 // 脚本所在目录：按字节截取末个分隔符之前（根目录 = "/" 或 "\"；无目录 → 空串）。
@@ -83,10 +77,10 @@ static std::string script_dir_of(const char* script) {
 static int run_suite(const char* dir) {
   std::vector<std::string> files;
   std::error_code ec;
-  for (auto& entry : fs::directory_iterator(dir, ec)) {
+  for (auto& entry : fs::directory_iterator(fs_path_of(dir), ec)) {
     if (!entry.is_regular_file(ec)) continue;  // ec 重载（2026-11-26，审核报告高危 29）
     auto p = entry.path();
-    if (p.extension() == ".pyl") files.push_back(p.string());
+    if (p.extension() == ".pyl") files.push_back(fs_path_u8(p));
   }
   if (ec) {
     fprintf(stderr, "pylua: cannot list %s\n", dir);
@@ -265,6 +259,21 @@ int main(int argc, char** argv) {
     fprintf(stderr, "pylua: fatal: out of memory during initialization\n");
     return 1;
   }
+#ifdef _WIN32
+  std::vector<std::string> u8_args((size_t)argc);
+  std::vector<char*> u8_argv((size_t)argc);
+  for (int i = 0; i < argc; i++) {
+    char* u = pyl_acp_to_u8(argv[i]);
+    if (u) {
+      u8_args[(size_t)i] = u;
+      free(u);
+    } else {
+      u8_args[(size_t)i] = argv[i];
+    }
+    u8_argv[(size_t)i] = &u8_args[(size_t)i][0];
+  }
+  argv = u8_argv.data();
+#endif
   const char* suite_dir = nullptr;
   const char* inline_code = nullptr;
   const char* script = nullptr;
@@ -299,14 +308,8 @@ int main(int argc, char** argv) {
     VM* vm = vm_create();
     // v0.12：sys.argv = 脚本路径 + 其后全部参数（原样透传，脚本自有 -x/--flag 生效）
     pyl_set_argv(*vm, argc - script_idx, argv + script_idx);
-    // 诊断名（chunkname / traceback / co_filename）：Windows 的 argv 是 ACP 字节，原样进 UTF-8 traceback
-    // 即乱码——取 UTF-8 形态（ASCII 路径恒等；转码失败回落原串）。进程退出即回收
-#ifdef _WIN32
-    const char* script_name = pyl_acp_to_u8(script);
-    if (!script_name) script_name = script;
-#else
+    // argv 已统一转为 UTF-8，直接作为诊断名（chunkname / traceback / co_filename）
     const char* script_name = script;
-#endif
     int rc;
     if (is_plc) {
       Proto* p = pyl_deserialize(*vm, script);

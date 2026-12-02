@@ -428,7 +428,7 @@ static Value rd_randbytes(VM& vm, uint32_t args_base, int nargs, Dict*) {
   int64_t n;
   if (!v_as_int64(vm, ARG(0), &n) || n < 0)
     pyl_error(vm, EXC_VALUE, "randbytes: n must be >= 0");
-  if (n > 0x7FFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "randbytes: too large");
+  if (n > (int64_t)0x7FFFFFFF) pyl_error(vm, EXC_OVERFLOW, "randbytes: too large");
   ByteArray* b = pyl_new_bytearray(vm, nullptr, 0);
   bytearray_reserve(vm, b, (uint32_t)n);
   uint32_t filled = 0;
@@ -1656,7 +1656,6 @@ static Value os_getcwd(VM& vm, uint32_t, int, Dict*) {
 }
 static Value os_listdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* dirarg = nargs >= 1 ? arg_str(vm, args_base, 0, "listdir") : nullptr;
-  const char* dir = dirarg ? dirarg->data : ".";
   std::error_code ec;
 #ifdef _WIN32
   fs::path fp = dirarg ? fs::path(path_wide(dirarg)) : fs::path(L".");

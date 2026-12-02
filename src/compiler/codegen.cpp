@@ -1052,9 +1052,6 @@ struct Codegen {
         Value a, b;
         if (!fold_const(n->a, &a, depth + 1) || !fold_const(n->kids[0], &b, depth + 1)) return false;
         auto numeric = [](Value v) { return v_is_int(v) || v_is_double(v); };
-        auto textual = [](Value v) {
-          return v_is_ptr(v) && (v_ptr(v)->tt == T_STR || v_ptr(v)->tt == T_BYTES);
-        };
         bool ok = (numeric(a) && numeric(b)) ||
                   (v_is_ptr(a) && v_ptr(a)->tt == T_STR && v_is_ptr(b) && v_ptr(b)->tt == T_STR) ||
                   (v_is_ptr(a) && v_ptr(a)->tt == T_BYTES && v_is_ptr(b) && v_ptr(b)->tt == T_BYTES);
@@ -2852,7 +2849,7 @@ struct Codegen {
           uint8_t adep = (uint8_t)(val + 1 > (int)fs->locals.size() ? val + 1
                                                                     : fs->locals.size());
           uint32_t head = fs->here();
-          fs->tryb.push_back({head, 0, 0, adep});
+          fs->tryb.push_back({head, 0, 0, adep, 0});
           size_t tb_idx = fs->tryb.size() - 1;
           int f = fs->reg();
           fs->kname_op(OP_GETFIELD, f, it, fs->intern_c("__anext__"));
@@ -3473,7 +3470,7 @@ struct Codegen {
       fs->finallies.push_back({n->b, -1, false, (int)fs->loops.size()});  // 先压栈：try 体/子句编译期内联可见
     }
     fs->try_depth++;
-    fs->tryb.push_back({fs->here(), 0, 0, depth});
+    fs->tryb.push_back({fs->here(), 0, 0, depth, 0});
     size_t tb_idx = fs->tryb.size() - 1;
     for (Node* s : n->kids) {
       stmt(fs, s);
@@ -3487,7 +3484,7 @@ struct Codegen {
     // 旧版只在各路径末尾内联 finally，except/else 中途抛错直接把异常交给外层 → finally 完全不执行。
     size_t outer_idx = 0;
     if (has_finally) {
-      fs->tryb.push_back({handler, 0, 0, depth});
+      fs->tryb.push_back({handler, 0, 0, depth, 0});
       outer_idx = fs->tryb.size() - 1;
     }
     // 依次匹配 handler（临时寄存器从 depth+1 起，异常值常驻 R[depth]）
@@ -3599,7 +3596,7 @@ struct Codegen {
                                                                  : fs->locals.size());
     if (fs->nregs < depth + 1) fs->nregs = depth + 1;
     // body（或嵌套的内层管理器）在本管理器 try 区内
-    fs->tryb.push_back({fs->here(), 0, 0, depth});
+    fs->tryb.push_back({fs->here(), 0, 0, depth, 0});
     size_t tb_idx = fs->tryb.size() - 1;
     if (idx + 1 < n->kids.size()) {
       with_item(fs, n, idx + 1, is_async);

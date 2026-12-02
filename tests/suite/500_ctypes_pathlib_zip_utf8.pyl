@@ -95,6 +95,9 @@ try:
 finally:
     sys.path.pop(0)
 os.remove(mod_path)
+plc_path = cjk_dir + '/m500_cjk.plc'
+if os.path.exists(plc_path):
+    os.remove(plc_path)
 os.remove(zpath)
 os.rmdir(cjk_dir)
 
