@@ -1,0 +1,45 @@
+# 507_int_bytes（Phase A 内建数值/字节原语）：int.bit_length / int.to_bytes /
+# int.from_bytes / bytearray.fromhex。期望输出取自 CPython 3.15.2。
+def show(tag, fn):
+    try:
+        print(tag, '->', fn())
+    except Exception as e:
+        print(tag, type(e).__name__, str(e))
+
+print(0 .bit_length(), 1 .bit_length(), 255 .bit_length(), 256 .bit_length())
+print((-1).bit_length(), (-256).bit_length(), (-257).bit_length())
+print((2 ** 63).bit_length(), (-(2 ** 63)).bit_length(), ((2 ** 64) - 1).bit_length())
+print((2 ** 100 + 12345).bit_length(), True.bit_length(), False.bit_length())
+
+print((0).to_bytes(), (1).to_bytes(), (255).to_bytes(), (256).to_bytes(2, 'big'))
+print((256).to_bytes(2, 'little'), (1).to_bytes(4, 'big'), (1).to_bytes(4, 'little'))
+print((0).to_bytes(0, 'big'), (0).to_bytes(3, 'little'))
+print((2 ** 64).to_bytes(9, 'big'), (2 ** 64).to_bytes(9, 'little')[0])
+print((2 ** 100 + 5).to_bytes(13, 'big'))
+print((127).to_bytes(1, 'big', signed=True), (-128).to_bytes(1, 'big', signed=True))
+print((-1).to_bytes(1, 'big', signed=True), (-1).to_bytes(4, 'little', signed=True))
+print((-256).to_bytes(2, 'big', signed=True), (255).to_bytes(2, 'big', signed=True))
+print((5).to_bytes(length=2, byteorder='big'), (-5).to_bytes(2, byteorder='little', signed=True))
+show('neg unsigned', lambda: (-1).to_bytes(1, 'big'))
+show('too big', lambda: (256).to_bytes(1, 'big'))
+show('signed pos overflow', lambda: (128).to_bytes(1, 'big', signed=True))
+show('signed neg overflow', lambda: (-129).to_bytes(1, 'big', signed=True))
+show('bad byteorder', lambda: (1).to_bytes(1, 'middle'))
+show('neg length', lambda: (1).to_bytes(-1, 'big'))
+show('length type', lambda: (1).to_bytes('2', 'big'))
+
+print(int.from_bytes(b''), int.from_bytes(b'\x00\x01'), int.from_bytes(b'\x00\x01', 'little'))
+print(int.from_bytes(b'\x01\x00', 'little'), int.from_bytes(b'\xff', signed=True))
+print(int.from_bytes(b'\xff\xff', signed=True), int.from_bytes(b'\x80', signed=True))
+print(int.from_bytes(b'\x80\x00', 'big', signed=True), int.from_bytes(b'\x00\x80', 'little', signed=True))
+print(int.from_bytes(b'\xff' * 9), int.from_bytes(b'\x01' + b'\x00' * 16))
+print(int.from_bytes(bytearray(b'\x1234'), 'little'), int.from_bytes(memoryview(b'\x12\x34')))
+print(True.from_bytes(b'\x05'), int.from_bytes(b'', byteorder='little', signed=True))
+print(int.from_bytes(b'\x05').bit_length())
+
+print(bytearray.fromhex('6162'), type(bytearray.fromhex('61')).__name__)
+print(bytearray.fromhex('61 62'), bytearray.fromhex('0a\t0b\r\n0c\x0b\x0c'))
+show('fromhex odd', lambda: bytes.fromhex('a'))
+show('fromhex bad', lambda: bytearray.fromhex('6x'))
+show('fromhex nonstr', lambda: bytes.fromhex(97))
+print(bytes.fromhex('61'), bytes.fromhex(' 61  62 '))

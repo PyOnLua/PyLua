@@ -4,6 +4,7 @@
 #include "../nat_args.h"
 #include "../core/strfind.h"
 #include <string>
+#include <vector>
 #ifdef _WIN32
 #include <io.h>           // _fileno / _isatty
 #else
@@ -2849,32 +2850,243 @@ static Value m_bl_split(VM& vm, uint32_t args_base, int nargs, Dict*) {
     cuts++;
   }
 }
+// fromhex 公共解析（bytes / bytearray 两入口）——CPython _PyBytes_FromHex 同型：
+// 每个字节前可 skip 一段 ASCII 空白（\t\n\v\f\r 空格），但两个半字节之间不得有空白；
+// 半字节落单 → 奇数位错误，非十六进制/非 ASCII → 位置错误（原串下标）。
+static inline bool hex_isspace(uint8_t c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+static void parse_hex_into(VM& vm, const uint8_t* p, uint32_t n, ByteArray* b) {
+  uint32_t i = 0;
+  while (i < n) {
+    while (i < n && hex_isspace(p[i])) i++;
+    if (i >= n) break;
+    int top = pyl_hexval((char)p[i]);
+    if (top < 0)
+      pyl_error(vm, EXC_VALUE, "non-hexadecimal number found in fromhex() arg at position %u", i);
+    i++;
+    if (i >= n)
+      pyl_error(vm, EXC_VALUE, "fromhex() arg must contain an even number of hexadecimal digits");
+    int bot = pyl_hexval((char)p[i]);
+    if (bot < 0)
+      pyl_error(vm, EXC_VALUE, "non-hexadecimal number found in fromhex() arg at position %u", i);
+    i++;
+    bytearray_push(vm, b, (uint8_t)((top << 4) | bot));
+  }
+}
+// fromhex 实参取串：str 或 buffer（bytes/bytearray/memoryview；3.15 起接受 bytes-like）
+static void fromhex_arg(VM& vm, Value v, const uint8_t** p, uint32_t* n, Value* keep) {
+  *keep = VAL_NONE;
+  if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
+    Str* s = (Str*)v_ptr(v);
+    *p = (const uint8_t*)s->data;
+    *n = s->len;
+    return;
+  }
+  if (v_is_byteslike(v)) {
+    *p = v_bl_data(v);
+    *n = v_bl_len(v);
+    return;
+  }
+  if (v_is_memview(v)) {
+    MemView* m = (MemView*)v_ptr(v);
+    mv_check_live(vm, m);
+    Bytes* flat = mv_to_bytes_flat(vm, m, false);
+    *keep = v_ptrv(flat);
+    *p = (const uint8_t*)flat->data;
+    *n = flat->len;
+    return;
+  }
+  pyl_error(vm, EXC_TYPE, "fromhex() argument must be str or bytes-like, not %s",
+            pyl_type_name(vm, v));
+}
 // bytes.fromhex('6162') → b'ab'（注册进 bytes 类型 dict——类方法形态）
 static Value m_bytes_fromhex(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "fromhex() takes exactly one argument");
-  Str* s = as_str(vm, ARG(0), "fromhex");
+  const uint8_t* p;
+  uint32_t n;
+  Value keep;
+  fromhex_arg(vm, ARG(0), &p, &n, &keep);
+  PinGuard pk(vm, keep);
   ByteArray* b = pyl_new_bytearray(vm, nullptr, 0);
-  auto hexv = [](char c) -> int { return pyl_hexval(c); };
-  uint32_t i = 0;
-  int hi = -1;  // 半字节累积（空格分隔字节：CPython 允许 ASCII 空白作字节界）
-  while (i < s->len) {
-    char c = s->data[i++];
-    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
-      if (hi >= 0) pyl_error(vm, EXC_VALUE, "non-hexadecimal number found in fromhex() arg at position %u", i - 1);
-      continue;
+  PinGuard pg(vm, v_ptrv(b));
+  parse_hex_into(vm, p, n, b);
+  return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
+}
+// bytearray.fromhex('6162') → bytearray(b'ab')（Phase A 内建字节原语）
+static Value m_bytearray_fromhex(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs != 1) pyl_error(vm, EXC_TYPE, "fromhex() takes exactly one argument");
+  const uint8_t* p;
+  uint32_t n;
+  Value keep;
+  fromhex_arg(vm, ARG(0), &p, &n, &keep);
+  PinGuard pk(vm, keep);
+  ByteArray* b = pyl_new_bytearray(vm, nullptr, 0);
+  parse_hex_into(vm, p, n, b);
+  return v_ptrv(b);
+}
+
+// ---------------- int：bit_length / to_bytes / from_bytes ----------------
+static bool int_byteorder_little(VM& vm, Value v, const char* who) {
+  if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
+    pyl_error(vm, EXC_TYPE, "%s() byteorder must be str, not '%s'", who, pyl_type_name(vm, v));
+  Str* s = (Str*)v_ptr(v);
+  if (s->len == 6 && memcmp(s->data, "little", 6) == 0) return true;
+  if (s->len == 3 && memcmp(s->data, "big", 3) == 0) return false;
+  pyl_error(vm, EXC_VALUE, "byteorder must be either 'little' or 'big'");
+}
+static Value m_int_bit_length(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)args_base;
+  if (nargs != 1) pyl_error(vm, EXC_TYPE, "bit_length() takes no arguments (%d given)", nargs - 1);
+  Value self = MSELF;
+  int64_t i;
+  if (v_as_int64(vm, self, &i)) {  // int48 / bool / Int64
+    uint64_t m = i < 0 ? (uint64_t)(-(i + 1)) + 1 : (uint64_t)i;
+    int64_t bits = 0;
+    while (m) { bits++; m >>= 1; }
+    return pyl_int(vm, bits);
+  }
+  BigInt* b = bi_of_value(vm, self);
+  if (b->len == 0) return pyl_int(vm, 0);
+  Bytes* mag = bi_mag_bytes(vm, b);
+  PinGuard pg(vm, v_ptrv(mag));
+  int64_t bits = (int64_t)mag->len * 8;
+  uint8_t top = mag->data[0];
+  while (!(top & 0x80)) { bits--; top = (uint8_t)(top << 1); }
+  return pyl_int(vm, bits);
+}
+// int.to_bytes(length=1, byteorder='big', *, signed=False)
+static Value m_int_to_bytes(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  if (nargs > 3) pyl_error(vm, EXC_TYPE, "to_bytes() takes at most 3 arguments (%d given)", nargs - 1);
+  Value lengthv = VAL_UNDEF, byteorderv = VAL_UNDEF, signedv = VAL_UNDEF, kv;
+  if (nargs >= 2) lengthv = ARG(1);
+  if (nargs >= 3) byteorderv = ARG(2);
+  if (kw) {
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "length"), &kv)) {
+      if (lengthv != VAL_UNDEF) pyl_error(vm, EXC_TYPE, "to_bytes() got multiple values for argument 'length'");
+      lengthv = kv;
     }
-    int v = hexv(c);
-    if (v < 0)
-      pyl_error(vm, EXC_VALUE, "non-hexadecimal number found in fromhex() arg at position %u", i - 1);
-    if (hi < 0) hi = v;
-    else {
-      bytearray_push(vm, b, (uint8_t)((hi << 4) | v));
-      hi = -1;
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "byteorder"), &kv)) {
+      if (byteorderv != VAL_UNDEF) pyl_error(vm, EXC_TYPE, "to_bytes() got multiple values for argument 'byteorder'");
+      byteorderv = kv;
+    }
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "signed"), &kv)) signedv = kv;
+  }
+  int64_t length = 1;
+  if (lengthv != VAL_UNDEF) {
+    if (!v_as_int64(vm, lengthv, &length))
+      pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer", pyl_type_name(vm, lengthv));
+    if (length < 0) pyl_error(vm, EXC_VALUE, "length cannot be negative");
+    if (length > 0x7FFFFFF0ll) pyl_error(vm, EXC_OVERFLOW, "int too big to convert");
+  }
+  bool little = byteorderv != VAL_UNDEF ? int_byteorder_little(vm, byteorderv, "to_bytes") : false;
+  bool signed_ = signedv != VAL_UNDEF && v_truthy_raw(signedv);
+  Value self = MSELF;
+  if (!v_is_int_kind(vm, self) && !v_is_bigint(self))
+    pyl_error(vm, EXC_TYPE, "descriptor 'to_bytes' requires a 'int' object but received a '%s'",
+              pyl_type_name(vm, self));
+  BigInt* b = bi_of_value(vm, self);
+  if (!signed_ && b->neg) pyl_error(vm, EXC_OVERFLOW, "can't convert negative int to unsigned");
+  Bytes* out = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + (size_t)length);
+  out->len = (uint32_t)length;
+  out->hash = 0;
+  PinGuard pg(vm, v_ptrv(out));
+  if (!bi_fill_be(vm, b, (uint8_t*)out->data, (uint32_t)length))
+    pyl_error(vm, EXC_OVERFLOW, "int too big to convert");
+  if (signed_ && length > 0) {
+    bool top = (((const uint8_t*)out->data)[0] & 0x80) != 0;
+    if (!b->neg) {
+      if (top) pyl_error(vm, EXC_OVERFLOW, "int too big to convert");  // 正值占满符号位
+    } else {
+      bool exactly_min = ((const uint8_t*)out->data)[0] == 0x80;
+      for (int64_t i = 1; exactly_min && i < length; i++)
+        if (((const uint8_t*)out->data)[i] != 0) exactly_min = false;
+      if (top && !exactly_min) pyl_error(vm, EXC_OVERFLOW, "int too big to convert");
+      // 负数：length 字节二补码 = ~|v| + 1
+      uint8_t* p = (uint8_t*)out->data;
+      for (int64_t i = 0; i < length; i++) p[i] = (uint8_t)~p[i];
+      int carry = 1;
+      for (int64_t i = length; i-- > 0 && carry;) {
+        int s = p[i] + carry;
+        p[i] = (uint8_t)s;
+        carry = s >> 8;
+      }
     }
   }
-  if (hi >= 0)
-    pyl_error(vm, EXC_VALUE, "non-hexadecimal number found in fromhex() arg at position %u", s->len - 1);
-  return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
+  if (little) {  // 大端结果整体反转
+    uint8_t* p = (uint8_t*)out->data;
+    for (int64_t i = 0, j = length - 1; i < j; i++, j--) {
+      uint8_t t = p[i]; p[i] = p[j]; p[j] = t;
+    }
+  }
+  return v_ptrv(out);
+}
+// int.from_bytes(bytes, byteorder='big', *, signed=False)（W_CLASSMETHOD：ARG(0)=cls）
+static Value m_int_from_bytes(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  if (nargs < 2) pyl_error(vm, EXC_TYPE, "from_bytes() missing required argument 'bytes' (pos 1)");
+  if (nargs > 3) pyl_error(vm, EXC_TYPE, "from_bytes() takes at most 2 arguments (%d given)", nargs - 1);
+  Value datav = ARG(1), byteorderv = VAL_UNDEF, signedv = VAL_UNDEF, kv;
+  if (nargs >= 3) byteorderv = ARG(2);
+  if (kw) {
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "byteorder"), &kv)) {
+      if (byteorderv != VAL_UNDEF) pyl_error(vm, EXC_TYPE, "from_bytes() got multiple values for argument 'byteorder'");
+      byteorderv = kv;
+    }
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "signed"), &kv)) signedv = kv;
+  }
+  bool little = byteorderv != VAL_UNDEF ? int_byteorder_little(vm, byteorderv, "from_bytes") : false;
+  bool signed_ = signedv != VAL_UNDEF && v_truthy_raw(signedv);
+  const uint8_t* p;
+  uint32_t n;
+  Value pinv = VAL_NONE;
+  if (v_is_byteslike(datav)) {
+    p = v_bl_data(datav);
+    n = v_bl_len(datav);
+  } else if (v_is_memview(datav)) {
+    MemView* m = (MemView*)v_ptr(datav);
+    mv_check_live(vm, m);
+    Bytes* flat = mv_to_bytes_flat(vm, m, false);
+    pinv = v_ptrv(flat);
+    p = (const uint8_t*)flat->data;
+    n = flat->len;
+  } else {
+    pyl_error(vm, EXC_TYPE, "cannot convert '%s' object to bytes", pyl_type_name(vm, datav));
+  }
+  PinGuard pg(vm, pinv);
+  bool neg = false;
+  std::vector<uint8_t> comp;
+  if (signed_ && n > 0 && (p[little ? n - 1 : 0] & 0x80)) {  // 最高位为 1：二补码负数
+    neg = true;
+    comp.assign(p, p + n);
+    CxxGuard<std::vector<uint8_t>> gcv(vm, &comp);
+    for (uint32_t i = 0; i < n; i++) comp[i] = (uint8_t)~comp[i];
+    int carry = 1;
+    if (little) {  // 小端：LSB 在下标 0
+      for (uint32_t i = 0; i < n && carry; i++) {
+        int s = comp[i] + carry;
+        comp[i] = (uint8_t)s;
+        carry = s >> 8;
+      }
+    } else {
+      for (uint32_t i = n; i-- > 0 && carry;) {
+        int s = comp[i] + carry;
+        comp[i] = (uint8_t)s;
+        carry = s >> 8;
+      }
+    }
+    p = comp.data();
+  }
+  BigInt* b = bi_from_mag_bytes(vm, p, n, little);
+  if (neg && b->len) b->neg = 1;
+  Value r = bi_canonical(vm, b);
+  // CPython：type != int 时返回 type(result)（bool.from_bytes(b'\x05') → True；
+  // 脚本 int 子类同理走构造器）。
+  Value cls = ARG(0);
+  if (v_is_ptr(cls) && v_ptr(cls)->tt == T_TYPE && cls != v_ptrv(vm.prim_types[PK_INT])) {
+    Value a[1] = {r};
+    return pyl_call(vm, cls, a, 1);
+  }
+  return r;
 }
 static Value m_ba_append(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "append");
@@ -3407,8 +3619,30 @@ void rt_register_methods(VM& vm) {
   reg_method(vm, PK_BYTEARRAY, "join", m_bl_join);
   reg_method(vm, PK_BYTEARRAY, "append", m_ba_append);
   reg_method(vm, PK_BYTEARRAY, "extend", m_ba_extend);
-  // bytes.fromhex：类方法形态（挂类型 dict，非实例方法表）
+  // bytes.fromhex / bytearray.fromhex：类方法形态（挂类型 dict，非实例方法表）
   pyl_reg_native(vm, vm.prim_types[PK_BYTES]->dict, "fromhex", m_bytes_fromhex);
+  pyl_reg_native(vm, vm.prim_types[PK_BYTEARRAY]->dict, "fromhex", m_bytearray_fromhex);
+  // int 数值/字节原语（Phase A）：bool 是 int 子类但方法表按 prim_kind 精确查，两表同挂
+  reg_method(vm, PK_INT, "bit_length", m_int_bit_length);
+  reg_method(vm, PK_INT, "to_bytes", m_int_to_bytes);
+  reg_method(vm, PK_BOOL, "bit_length", m_int_bit_length);
+  reg_method(vm, PK_BOOL, "to_bytes", m_int_to_bytes);
+  {  // int.from_bytes：类方法（W_CLASSMETHOD → ARG(0)=cls；bool 经 MRO/实例路径同享）
+    Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
+    n->name = nullptr;
+    n->name = pyl_str_c(vm, "from_bytes");
+    n->fn = m_int_from_bytes;
+    n->user = nullptr;
+    n->user_free = nullptr;
+    Wrapper* w = (Wrapper*)gc_alloc(vm, T_WRAPPER, sizeof(Wrapper));
+    w->kind = W_CLASSMETHOD;
+    w->a = v_ptrv(n);
+    w->b = VAL_NONE;
+    w->c = VAL_NONE;
+    w->d = VAL_NONE;
+    dict_set_str(vm, vm.prim_types[PK_INT]->dict, n->name, v_ptrv(w));
+    dict_set_str(vm, vm.prim_types[PK_BOOL]->dict, n->name, v_ptrv(w));
+  }
   reg_method(vm, PK_FILE, "read", m_file_read);
   reg_method(vm, PK_FILE, "readline", m_file_readline);
   reg_method(vm, PK_FILE, "readlines", m_file_readlines);

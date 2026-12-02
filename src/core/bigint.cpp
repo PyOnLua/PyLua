@@ -405,6 +405,82 @@ bool bi_as_u64(BigInt* b, uint64_t* out) {
   return true;
 }
 
+// ---------------- 字节序转换（int.to_bytes / int.from_bytes 底座） ----------------
+// |b| 的最小大端字节串（零 → 空）。按 256 反复整除十进肢；每趟 O(len)。
+// 1e9 < 2^30：每肢最多 4 字节，reserve 按 4*len 估上界。
+Bytes* bi_mag_bytes(VM& vm, BigInt* b) {
+  if (b->len == 0) return pyl_new_bytes(vm, nullptr, 0);
+  std::vector<uint32_t> mag(b->limbs, b->limbs + b->len);
+  CxxGuard<std::vector<uint32_t>> gm(vm, &mag);
+  std::vector<uint8_t> le;  // 低位在前，出口反转
+  CxxGuard<std::vector<uint8_t>> gl(vm, &le);
+  le.reserve((size_t)b->len * 4);
+  while (!mag.empty()) {
+    uint32_t rem = 0;
+    for (uint32_t i = (uint32_t)mag.size(); i-- > 0;) {
+      uint64_t cur = (uint64_t)rem * BI_BASE + mag[i];
+      mag[i] = (uint32_t)(cur / 256);
+      rem = (uint32_t)(cur % 256);
+    }
+    le.push_back((uint8_t)rem);
+    while (!mag.empty() && mag.back() == 0) mag.pop_back();
+  }
+  Bytes* out = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + le.size());
+  out->hash = 0;
+  out->len = (uint32_t)le.size();
+  for (size_t i = 0; i < le.size(); i++) ((uint8_t*)out->data)[i] = le[le.size() - 1 - i];
+  return out;
+}
+
+// 无符号幅度 → BigInt（零 → len 0）。逐字节 b = b*256 + byte，O(n·len)，无大整数乘法依赖。
+// 肢容量按 8n/29+2（1e9 的位宽 < 30）留足；不规范化负号（调用方按需置）。
+BigInt* bi_from_mag_bytes(VM& vm, const uint8_t* p, uint32_t n, bool little) {
+  if (n == 0) return bi_alloc(vm, 0, false);
+  uint64_t cap64 = ((uint64_t)n * 8) / 29 + 2;
+  if (cap64 > 0xFFFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "int too large");
+  uint32_t cap = (uint32_t)cap64;
+  BigInt* r = bi_alloc(vm, cap, false);
+  uint32_t len = 0;
+  for (uint32_t k = 0; k < n; k++) {
+    uint32_t byte = p[little ? n - 1 - k : k];  // 统一按大端顺序处理
+    uint64_t carry = byte;
+    uint32_t j = 0;
+    for (; j < len; j++) {
+      uint64_t cur = (uint64_t)r->limbs[j] * 256 + carry;
+      r->limbs[j] = (uint32_t)(cur % BI_BASE);
+      carry = cur / BI_BASE;
+    }
+    while (carry) {  // 单字节乘加至多进一肢
+      r->limbs[len++] = (uint32_t)(carry % BI_BASE);
+      carry /= BI_BASE;
+    }
+  }
+  r->len = len;
+  bi_trim(r);
+  return r;
+}
+
+// 把 |b| 按大端填进 out[0..length)：先反复整除 256 取低位，再倒序落位（零填零）。
+// false = 幅度超过 length 字节（调用方按语义报 OverflowError）。
+bool bi_fill_be(VM& vm, BigInt* b, uint8_t* out, uint32_t length) {
+  memset(out, 0, length);
+  if (b->len == 0) return true;
+  std::vector<uint32_t> mag(b->limbs, b->limbs + b->len);
+  CxxGuard<std::vector<uint32_t>> gm(vm, &mag);
+  for (uint32_t k = 0; k < length; k++) {
+    uint32_t rem = 0;
+    for (uint32_t i = (uint32_t)mag.size(); i-- > 0;) {
+      uint64_t cur = (uint64_t)rem * BI_BASE + mag[i];
+      mag[i] = (uint32_t)(cur / 256);
+      rem = (uint32_t)(cur % 256);
+    }
+    out[length - 1 - k] = (uint8_t)rem;
+    while (!mag.empty() && mag.back() == 0) mag.pop_back();
+    if (mag.empty()) return true;  // 余位保持零
+  }
+  return mag.empty();
+}
+
 // r = r * mult + add 的全肢乘加（原位）
 static inline uint64_t bi_muladd_limbs(uint32_t* limbs, uint32_t len, uint64_t mult, uint64_t add) {
   uint64_t carry = add;

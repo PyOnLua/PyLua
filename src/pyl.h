@@ -745,6 +745,10 @@ int     bi_cmp_i64(BigInt* b, int64_t v);      // -1/0/1（精确）
 Value   big_bitwise_op(VM& vm, Op op, BigInt* a, BigInt* b);
 Value   big_bnot(VM& vm, BigInt* a);           // ~bigint = -x-1
 Str*    bi_to_base_str(VM& vm, BigInt* b, int base);  // hex(16)/oct(8)/bin(2) 字符串（%x/%o 与内建进制函数）
+// int.to_bytes / int.from_bytes 底座（bigint.cpp）
+Bytes*  bi_mag_bytes(VM& vm, BigInt* b);   // |b| 的最小大端字节串（零 → 长度 0）
+BigInt* bi_from_mag_bytes(VM& vm, const uint8_t* p, uint32_t n, bool little);  // 无符号幅度按字节序装 BigInt（已 trim）
+bool    bi_fill_be(VM& vm, BigInt* b, uint8_t* out, uint32_t length);  // |b| 填大端 length 字节；false=放不下
 
 // ---------------- decimal ----
 // 一切触 mpd_t 的路径在本 TU
