@@ -483,7 +483,10 @@ static void gc_rescan_coroutines(VM& vm, bool atomic) {
   for (uint32_t i = 0; i < vm.gc.co_roots_n; i++) {
     Coroutine* co = (Coroutine*)vm.gc.co_roots[i];
     if (co->status == CO_DEAD) continue;
-    if (atomic && gc_is_dying(vm, (GCObject*)co, false)) continue;
+    // 翻白已下移到 atomic 尾部：此处 current_white 仍是本轮旧白，gc_is_dying 会把"未标记的
+    // 旧白"（本轮垃圾）误判为活。存活判据改为"已黑/已灰"——mark_roots 之后未着色者即本轮死候选。
+    GCObject* oc = (GCObject*)co;
+    if (atomic && (oc->marked & 0x3) != GC_BLACK && (oc->marked & 0x3) != GC_GRAY) continue;
     if (atomic) mark_obj_gray(vm, (GCObject*)co);  // 幂等早退=已安全
     traverse_obj(vm, (GCObject*)co, false);  // 栈内容：直接重扫（龄/色无关）
   }
@@ -727,11 +730,14 @@ static void sweep_young(VM& vm) {
 // PAUSE →（触发）major_start
 static void major_finish(VM& vm);
 
-// 返回 false=灰栈拿不到最小容量、周期未启动（什么都不动——翻白排在容量保证之后）。
+// 返回 false=灰栈拿不到最小容量、周期未启动（什么都不动）。
+// 翻白不在这里做：增量窗口内新分配对象若出生即为新白，本轮 sweep_full 会把它当活口晋升 OLD，
+// 而它引用的旧白子图已在本轮被回收——浮垃圾带着悬垂子指针进入老年代（weakref/__del__ 可再触达）。
+// 翻白下移到 major_atomic 的 propagate_all 之后：窗口内新对象出生为旧白，atomic 根重扫/写屏障
+// 先把可达者标黑，再翻白把未着色的旧白统一判死，垃圾当轮收掉。
 static bool major_start(VM& vm) {
   GC& g = vm.gc;
   if (!gc_gray_ready(vm)) return false;
-  g.current_white ^= 1;  // 白位翻转：堆上全部对象（旧白）成为本轮死候选
   g.gray_n = 0;
   gc_mark_roots(vm, false);
   g.phase = GCS_PROPAGATE;
@@ -745,6 +751,9 @@ static void major_atomic(VM& vm) {
   for (Upvalue* u = vm.open_upvals; u; u = u->next_open)
     if (u->slot) gc_mark_value(vm, *u->slot);
   propagate_all(vm, false);
+  // 可达子图已全部标黑后翻白：此后 g_other 才是本轮死色。sweep_full 依赖该顺序，
+  // gc_clear_weakrefs / gc_prepare_finalizers 也必须在翻白之后才能正确判死。
+  vm.gc.current_white ^= 1;
   gc_clear_dead_stack_slices(vm);  // Lua ② atomic 死区清写（sweep 释放后残值不再可被圈回活窗）
   gc_clear_weakrefs(vm, false);
   gc_prepare_finalizers(vm, false);

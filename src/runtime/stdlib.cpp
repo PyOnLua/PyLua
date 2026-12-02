@@ -66,14 +66,21 @@ static double argd(VM& vm, uint32_t args_base, int i) {
     (void)x;                                                                  \
     return v_dblv(EXPR);                                                      \
   }
-MATH1(sqrt, sqrt(x))
+#define MATH1_DOM(NAME, EXPR, CHK, MSG)                                     \
+  static Value mm_##NAME(VM& vm, uint32_t args_base, int nargs, Dict*) {     \
+    NA1();                                                                    \
+    double x = argd(vm, args_base, 0);                                        \
+    if (CHK) pyl_error(vm, EXC_VALUE, MSG);                                   \
+    return v_dblv(EXPR);                                                      \
+  }
+MATH1_DOM(sqrt, sqrt(x), x < 0, "math domain error")
 MATH1(sin, sin(x))
 MATH1(cos, cos(x))
 MATH1(tan, tan(x))
 MATH1(exp, exp(x))
-MATH1(log, log(x))
-MATH1(log2, log2(x))
-MATH1(log10, log10(x))
+MATH1_DOM(log, log(x), x <= 0, "math domain error")
+MATH1_DOM(log2, log2(x), x <= 0, "math domain error")
+MATH1_DOM(log10, log10(x), x <= 0, "math domain error")
 // floor/ceil 返回 int。inf → OverflowError、nan → ValueError（CPython 同）；超 i64 域升 bigint
 #define MATH1_INT(NAME, FN)                                                      \
   static Value mm_##NAME(VM& vm, uint32_t args_base, int nargs, Dict*) {                \
@@ -92,8 +99,8 @@ MATH1(log10, log10(x))
 MATH1_INT(floor, floor)
 MATH1_INT(ceil, ceil)
 MATH1(fabs, fabs(x))
-MATH1(asin, asin(x))
-MATH1(acos, acos(x))
+MATH1_DOM(asin, asin(x), x < -1.0 || x > 1.0, "math domain error")
+MATH1_DOM(acos, acos(x), x < -1.0 || x > 1.0, "math domain error")
 MATH1(atan, atan(x))
 static Value mm_atan2(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NA2();
@@ -101,7 +108,10 @@ static Value mm_atan2(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 static Value mm_pow(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NA2();
-  return pyl_arith(vm, OP_POW, ARG(0), ARG(1));
+  double x = argd(vm, args_base, 0), y = argd(vm, args_base, 1);
+  if (x == 0.0 && y < 0.0) pyl_error(vm, EXC_VALUE, "math domain error");
+  if (x < 0.0 && std::floor(y) != y) pyl_error(vm, EXC_VALUE, "math domain error");
+  return v_dblv(pow(x, y));  // CPython math.pow 恒返回 float
 }
 // ---- 2026-11-22 借鉴轮 B：gcd/lcm/isqrt/factorial/hypot ----
 static uint64_t u64_gcd(uint64_t x, uint64_t y) {
@@ -191,12 +201,20 @@ static Value mm_factorial(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return pyl_int(vm, r);
 }
 static Value mm_hypot(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  // 先按最大绝对值缩放再平方求和：朴素的 d*d 在 1e200 时先溢出为 inf。
+  double mx = 0;
+  for (int i = 0; i < nargs; i++) {
+    double d = fabs(argd(vm, args_base, i));
+    if (d > mx) mx = d;
+  }
+  if (mx == 0.0) return v_dblv(0.0);
+  if (mx == HUGE_VAL) return v_dblv(HUGE_VAL);
   double s = 0;
   for (int i = 0; i < nargs; i++) {
-    double d = argd(vm, args_base, i);
+    double d = argd(vm, args_base, i) / mx;
     s += d * d;
   }
-  return v_dblv(sqrt(s));
+  return v_dblv(mx * sqrt(s));
 }
 static Value mm_fmod(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NA2();
@@ -916,12 +934,15 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs) 
   if (useo) {
     snprintf(oo.path, sizeof(oo.path), "/tmp/pylua_sub_XXXXXX");
     oo.fd = mkstemp(oo.path);
+    if (oo.fd < 0) { oo.path[0] = 0; pyl_os_error(vm, errno); }  // guard 负责关另一侧/清路径
   }
   if (usee) {
     snprintf(oe.path, sizeof(oe.path), "/tmp/pylua_sub_XXXXXX");
     oe.fd = mkstemp(oe.path);
+    if (oe.fd < 0) { oe.path[0] = 0; pyl_os_error(vm, errno); }
   }
   pid_t pid = fork();
+  if (pid < 0) pyl_os_error(vm, errno);  // 原实现落到 waitpid(-1) 把 status=0 误判为成功
   if (pid == 0) {  // 子：重定向后 exec（失败 _exit 127）
     if (useo) dup2(oo.fd, STDOUT_FILENO);
     if (usee) dup2(oe.fd, STDERR_FILENO);
@@ -1399,8 +1420,12 @@ static Value js_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
     else if (n >= 2 && p[0] == 0xFF && p[1] == 0xFE) enc = "utf-16";
     else if (n >= 2 && p[0] == 0xFE && p[1] == 0xFF) enc = "utf-16";
     s = pyl_codec_decode(vm, p + skip, n - skip, pyl_str_c(vm, enc), nullptr);
-  } else {
+  } else if (v_is_ptr(ARG(0)) &&
+             (v_ptr(ARG(0))->tt == T_STR || v_ptr(ARG(0))->tt == T_U32STR)) {
     s = pyl_strvalue(vm, ARG(0));
+  } else {
+    pyl_error(vm, EXC_TYPE, "the JSON object must be str, bytes or bytearray, not %s",
+              pyl_type_name(vm, ARG(0)));
   }
   yyjson_alc alc = yy_alc_of(vm);
   yyjson_read_err err;
@@ -1613,6 +1638,7 @@ static Value os_getcwd(VM& vm, uint32_t, int, Dict*) {
 #else
   std::string s = narrow_result_u8(fs::current_path(ec).string());
 #endif
+  CxxGuard<std::string> gs(vm, &s);  // 后续 pyl_os_error / pyl_str_new 可 longjmp
   if (ec) pyl_os_error(vm, ec_errno(ec));
   return v_ptrv(pyl_str_new(vm, s.data(), (uint32_t)s.size(), false));
 }
@@ -1688,6 +1714,7 @@ static Value os_rename(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
 #else
   fs::path a(path_narrow(sa)), b(path_narrow(sb));
+  CxxGuard<fs::path> ga(vm, &a), gb(vm, &b);
   fs::rename(a, b, ec);
 #endif
   if (ec) pyl_os_error(vm, ec_errno(ec), arg_str(vm, args_base, 0, "rename"));
@@ -1806,6 +1833,7 @@ static Value osp_join(VM& vm, uint32_t args_base, int nargs, Dict*) {
     body += pt;
   }
   std::string out = drv;  // 余部非空、无根、盘符不以冒号或分隔符结尾（UNC 头）→ 中间补一个分隔符
+  CxxGuard<std::string> gout(vm, &out);
   if (!body.empty() && root.empty() && !drv.empty() && drv.back() != ':' && drv.back() != '/' &&
       drv.back() != '\\')
     out += '\\';
@@ -1813,9 +1841,11 @@ static Value osp_join(VM& vm, uint32_t args_base, int nargs, Dict*) {
   out += body;
 #else
   std::string body;
+  CxxGuard<std::string> gbody(vm, &body);
   for (int i = 0; i < nargs; i++) {
     Str* part = arg_str(vm, args_base, i, "join");
     std::string piece;
+    CxxGuard<std::string> gpiece(vm, &piece);
     piece.assign(part->data, part->len);
     if (i == 0) {
       body = piece;
@@ -1826,6 +1856,7 @@ static Value osp_join(VM& vm, uint32_t args_base, int nargs, Dict*) {
     else body += "/" + piece;
   }
   std::string out = body;
+  CxxGuard<std::string> gout(vm, &out);
 #endif
   return v_ptrv(pyl_str_new(vm, out.data(), (uint32_t)out.size(), false));
 }
@@ -1862,20 +1893,25 @@ static Value osp_basename(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   NA1();
   std::string prefix, tail;
+  CxxGuard<std::string> gpre(vm, &prefix), gtail(vm, &tail);
   osp_tail(arg_str(vm, args_base, 0, "basename"), prefix, tail);
   size_t i = tail.find_last_of(OSP_SEPS);
   std::string out = i == std::string::npos ? tail : tail.substr(i + 1);
+  CxxGuard<std::string> gout(vm, &out);
   return v_ptrv(pyl_str_new(vm, out.data(), (uint32_t)out.size(), false));
 }
 static Value osp_dirname(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   NA1();
   std::string prefix, tail;
+  CxxGuard<std::string> gpre(vm, &prefix), gtail(vm, &tail);
   osp_tail(arg_str(vm, args_base, 0, "dirname"), prefix, tail);
   size_t i = tail.find_last_of(OSP_SEPS);
   std::string head = i == std::string::npos ? std::string() : tail.substr(0, i);
+  CxxGuard<std::string> ghead(vm, &head);
   while (!head.empty() && osp_issep(head.back())) head.pop_back();
   std::string out = prefix + head;
+  CxxGuard<std::string> gout(vm, &out);
   return v_ptrv(pyl_str_new(vm, out.data(), (uint32_t)out.size(), false));
 }
 static Value osp_splitext(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -1910,8 +1946,10 @@ static Value osp_abspath(VM& vm, uint32_t args_base, int nargs, Dict*) {
   std::error_code ec;
   Str* in = arg_str(vm, args_base, 0, "abspath");
   fs::path p = fs::absolute(osp_path(in->len ? in : pyl_str_c(vm, ".")), ec).lexically_normal();
+  CxxGuard<fs::path> gp(vm, &p);
 #ifdef _WIN32
   std::string s = wide_result_u8(p.wstring());
+  CxxGuard<std::string> gs(vm, &s);
   // CPython ntpath.abspath 输出反斜杠：lexically_normal 产出的 '/' 统一改写
   for (auto& ch : s)
     if (ch == '/') ch = '\\';
@@ -1931,6 +1969,7 @@ static Value osp_abspath(VM& vm, uint32_t args_base, int nargs, Dict*) {
   while (s.size() > rootlen && s.back() == '\\') s.pop_back();
 #else
   std::string s = narrow_result_u8(p.string());
+  CxxGuard<std::string> gs(vm, &s);
   while (s.size() > 1 && s.back() == '/') s.pop_back();
 #endif
   return v_ptrv(pyl_str_new(vm, s.data(), (uint32_t)s.size(), false));

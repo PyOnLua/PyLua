@@ -1,0 +1,89 @@
+# C5：畸形 .plc 让子 proto 的 upvals[1] 以 {instack=0, idx=0} 别名父级 <env>，
+# 随后 OP_SETUPVAL 1 可把 <env> 改写为非 Dict。反序列化必须在加载期拒收。
+# 容器格式与 376_plc_validate 相同（PyL\0 | 版本 | proto 流 | CRC32）。
+import os
+import subprocess
+import sys
+import zlib
+
+BASE = "build/_496_plc"
+if not os.path.exists(BASE):
+    os.mkdir(BASE)
+
+VER_PLAIN = 16
+LOADNIL, CLOSURE, RETURN = 3, 21, 24
+
+
+def u32(v):
+    v = v & 0xFFFFFFFF
+    return bytes([v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF, (v >> 24) & 0xFF])
+
+
+def iABC(op, a, b, c):
+    return op | ((a & 0xFF) << 7) | ((c & 0xFF) << 16) | ((b & 0xFF) << 24)
+
+
+def iABx(op, a, bx):
+    return op | ((a & 0xFF) << 7) | ((bx & 0x1FFFF) << 15)
+
+
+def enc(code, protos, nup, name):
+    out = bytearray()
+    nb = name.encode("utf-8")
+    if name:
+        out += b"\x01" + u32(len(nb)) + nb
+    else:
+        out += b"\x00"
+    out += b"\x00\x00"            # source / module_name
+    out += u32(len(code))
+    for c in code:
+        out += u32(c)
+    for _ in code:
+        out += u32(1)             # lines
+    out += u32(0)                 # constants
+    out += u32(len(protos))
+    for p in protos:
+        out += p
+    out += u32(nup)
+    for _ in range(nup):
+        out += b"\x00\x00\x00"    # {instack=0, idx=0}
+    out += u32(0)                 # nparam_names
+    out += u32(0)                 # ntry
+    out += bytes([0, 0, 0, 4])    # params / vararg / kwargs / maxstack
+    out += u32(0)                 # flags
+    out += u32(0)                 # nkwonly
+    out += b"\x00"                # annotations
+    out += b"\x00"                # doc
+    out += b"\x00"                # qualname
+    out += u32(0)                 # first_line
+    out += b"\x00"                # nposonly
+    return bytes(out)
+
+
+inner = enc([iABC(LOADNIL, 0, 0, 0), iABC(RETURN, 0, 0, 0)], [], 2, "inner")
+root = enc([iABx(CLOSURE, 0, 0), iABC(RETURN, 0, 0, 0)], [inner], 1, "<module>")
+body = root
+f = open(BASE + "/v_env_alias.plc", "wb")
+f.write(b"PyL\x00" + u32(VER_PLAIN) + body + u32(zlib.crc32(body)))
+f.close()
+
+runner = BASE + "/run.pyl"
+f = open(runner, "w")
+f.write("import sys\n"
+        "sys.path.append('" + BASE + "')\n"
+        "try:\n"
+        "    __import__(sys.argv[1])\n"
+        "    print('imported')\n"
+        "except ImportError:\n"
+        "    print('ImportError')\n")
+f.close()
+
+cmd = sys.executable + " " + runner.replace("/", os.sep) + " v_env_alias"
+r = subprocess.run(cmd, capture_output=True)
+out = r.stdout
+if isinstance(out, bytes):
+    out = out.decode("utf-8", "replace")
+assert r.returncode == 0, "子进程异常 rc=" + str(r.returncode) + " " + out
+assert out.strip() == "ImportError", "畸形 upvals 别名未拒收: " + out
+
+print("plc_env_alias_ok")

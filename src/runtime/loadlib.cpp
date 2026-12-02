@@ -382,6 +382,28 @@ static pyl_value x_pcall(pyl_vm* v, pyl_value fn, const pyl_value* args, int n,
   if (err) *err = rc;
   return out;
 }
+// v3：受保护原生调用。fn 是插件侧 C 回调，整段运行在 pyl_pcall_native 的 setjmp 落点内，
+// 使 new_*/list_push/getitem 等可能 OOM longjmp 的调用不会穿透外部 C/libffi 栈帧。
+namespace {
+struct PcallNativeCtx {
+  int (*fn)(pyl_vm*, void*);
+  void* ud;
+};
+static void x_pcall_native_adapter(VM& vm, void* ud) {
+  PcallNativeCtx* c = (PcallNativeCtx*)ud;
+  c->fn((pyl_vm*)(void*)&vm, c->ud);
+}
+}  // namespace
+static int x_pcall_native(pyl_vm* v, int (*fn)(pyl_vm*, void*), void* ud,
+                          pyl_value* err) {
+  if (err) *err = PYL_NONE;
+  if (!fn) return 1;
+  PcallNativeCtx c{fn, ud};
+  Value out = VAL_NONE;
+  int rc = pyl_pcall_native(as_vm(v), x_pcall_native_adapter, &c, &out);
+  if (rc && err) *err = out;
+  return rc;
+}
 static void x_raise(pyl_vm* v, const char* fmt, ...) {
   VM& vm = as_vm(v);
   char buf[512];
@@ -418,6 +440,7 @@ const pyl_ApiV1 pyl_ext_api_v1 = {
     x_pcall, x_raise,
     x_pin, x_unpin,
     x_raise_value, x_new_int_u64, x_as_int_u64,
+    x_pcall_native,
 };
 
 // ---- loadlib(path, symbol) 内建 ----

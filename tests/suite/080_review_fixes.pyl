@@ -58,7 +58,11 @@ print(t[slice(0, 10, 3)])
 nan = float('nan')
 print(type(nan).__name__, nan != nan, nan < 1.5, nan > 1.5, nan <= nan, 1.5 < nan)
 import math
-print(type(math.sqrt(-1)).__name__)
+try:
+    math.sqrt(-1)
+    print('BAD: sqrt(-1) did not raise')
+except ValueError:
+    print('math.sqrt(-1): ValueError')
 try:
     [1, 'a', 2].sort()
     print('BAD: no sort error')

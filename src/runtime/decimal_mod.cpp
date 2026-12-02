@@ -8,6 +8,12 @@
 #include "../core/decimal_internal.h"
 
 namespace pyl {
+// 裸 mpd_t* 在送入 dec_wrap（其内部已有属主守卫）之前的 longjmp 兜底。
+// 移交前必须 p=nullptr，避免与 dec_wrap 的守卫二次释放。
+struct MpdRawHold {
+  mpd_t* p = nullptr;
+  ~MpdRawHold() { if (p) dec_free_mpd(p); }
+};
 
 namespace {
 
@@ -617,6 +623,8 @@ Value dec_round_builtin(VM& vm, Value d, int64_t nd, bool has_nd) {
   mpd_context_t mc = dec_mpdctx(cur);
   mc.round = MPD_ROUND_HALF_EVEN;
   mpd_t* r = dec_mpd_new_checked(vm);
+  MpdRawHold hr{r};
+  CxxGuard<MpdRawHold> ghr(vm, &hr);
   uint32_t st = 0;
   if (!has_nd) {
     mpd_qround_to_int(r, dec_ptr(d), &mc, &st);
@@ -624,12 +632,16 @@ Value dec_round_builtin(VM& vm, Value d, int64_t nd, bool has_nd) {
     char eb[32];
     snprintf(eb, sizeof eb, "1E%lld", (long long)-nd);
     uint32_t s2 = 0;
-    mpd_t* q = dec_mpd_new_checked(vm);
+    mpd_t* q = dec_mpd_new_checked(vm);  // 此处 OOM 长跳：r 由 ghr 释放
+    MpdRawHold hq{q};
+    CxxGuard<MpdRawHold> ghq(vm, &hq);
     mpd_qset_string_exact(q, eb, &s2);
     mpd_qquantize(r, dec_ptr(d), q, &mc, &st);
     mpd_del(q);
+    hq.p = nullptr;
     st |= s2;
   }
+  hr.p = nullptr;  // 所有权交 dec_wrap（其内部守卫接管）
   return dm_finish(vm, cur, r, st);
 }
 
@@ -708,16 +720,16 @@ static Value cm_power(VM& vm, uint32_t ab, int na, Dict*) {
   if (s.n < 2) pyl_error(vm, EXC_TYPE, "power() takes at least 2 arguments");
   mpd_context_t mc = dec_mpdctx(c);
   mpd_t* r = dec_mpd_new_checked(vm);
+  MpdRawHold hr{r};
+  CxxGuard<MpdRawHold> ghr(vm, &hr);
   uint32_t st = 0;
   if (s.n >= 3) {
-    mpd_t* q = dec_mpd_new_checked(vm);
-    uint32_t s2 = 0;
+    // 原实现这里分配了一个从未使用的 q（死分配），一并删除。
     mpd_qpowmod(r, s.m[0], s.m[1], s.m[2], &mc, &st);
-    mpd_del(q);
-    (void)s2;
   } else {
     mpd_qpow(r, s.m[0], s.m[1], &mc, &st);
   }
+  hr.p = nullptr;
   return dm_finish(vm, c, r, st);
 }
 
@@ -740,11 +752,17 @@ static Value cm_divmod(VM& vm, uint32_t ab, int na, Dict*) {
   if (s.n < 2) pyl_error(vm, EXC_TYPE, "missing required argument");
   mpd_context_t mc = dec_mpdctx(c);
   mpd_t* q = dec_mpd_new_checked(vm);
-  mpd_t* r = dec_mpd_new_checked(vm);
+  MpdRawHold hq{q};
+  CxxGuard<MpdRawHold> ghq(vm, &hq);
+  mpd_t* r = dec_mpd_new_checked(vm);  // 此处 OOM 长跳：q 由 ghq 释放
+  MpdRawHold hr{r};
+  CxxGuard<MpdRawHold> ghr(vm, &hr);
   uint32_t st = 0;
   mpd_qdivmod(q, r, s.m[0], s.m[1], &mc, &st);  // IBM spec 截断语义（同 dec_arith 注）
+  hq.p = nullptr;  // 所有权交 dec_wrap
   Value qv = dec_wrap(vm, q);
   scope.keep(qv);
+  hr.p = nullptr;
   Value rv = dec_wrap(vm, r);
   scope.keep(rv);
   dec_signal_check(vm, c, st);

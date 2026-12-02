@@ -1,3 +1,5 @@
+import weakref
+
 def count(start=0, step=1):
     """等差无限序列：start 起、步长 step。"""
     while True:
@@ -234,7 +236,10 @@ def _tee_trim(sh):
     buf = sh[1]
     base = sh[2]
     m = None
-    for t in sh[3]:
+    for wr in sh[3]:
+        t = wr()  # weakref：已丢弃分支不再冻结最小游标
+        if t is None:
+            continue
         p = t._i
         if m is None or p < m:
             m = p
@@ -278,7 +283,7 @@ def tee(it, n=2):
     sh = [iter(it), [], 0, [], 0]
     ts = tuple(_Tee(sh, 0) for _ in range(n))
     for t in ts:
-        sh[3].append(t)
+        sh[3].append(weakref.ref(t))  # 弱引用分支：丢弃一个 tee 后缓冲可继续裁剪且不成环
     return ts
 
 _PAIRWISE_SENTINEL = []   # 私有哨兵（语言内建无 object 名）

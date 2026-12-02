@@ -364,6 +364,9 @@ static Value dunder_arith(VM& vm, Op op, Value a, Value b) {
     default: break;
   }
   if (idx < 0) return VAL_UNDEF;
+  // 重入窗口：下列 pyl_call 会执行脚本 __add__/__radd__…，闭包可改写捕获的局部（也就是
+  // 调用方持有 a/b 的栈槽）并触发 GC。a/b 只作为 C 局部继续使用，必须在整个回落链上钉住。
+  PinGuard pa(vm, a), pb(vm, b);
   Value args[2] = {a, b};
   // NotImplemented 回落：dunder 返回 NotImplemented = 本侧未实现——继续试对侧反射，而非把单例当结果。
   if (v_is_ptr(a) && v_ptr(a)->tt == T_INSTANCE) {
@@ -600,6 +603,9 @@ static Rid iop_rid(Op op) {
 }
 Value pyl_arith_inplace(VM& vm, Op op, Value a, Value b) {
   if (v_is_ptr(a)) {
+    // 原位族的迭代/哈希/__iXxx__ 都会重入脚本：a（接收者）与 b 的寄存器槽可能被闭包改写。
+    // 整段分支持续用裸 o/l/s/d/in 解引用，必须在入口钉住两个操作数（含递归处理 payload 的路径）。
+    PinGuard pa(vm, a), pb(vm, b);
     GCObject* o = v_ptr(a);
     switch (op) {
       case OP_ADD:
@@ -904,7 +910,9 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
   if (v_is_ptr(a) && v_is_ptr(b) && v_ptr(a)->tt == T_SET && v_ptr(b)->tt == T_SET &&
       (op == OP_BOR || op == OP_BAND || op == OP_SUB || op == OP_BXOR)) {
     Set* x = (Set*)v_ptr(a), * y = (Set*)v_ptr(b);
-    // 构造窗：dict_set 实例键的 __hash__/__eq__ 重入可触发 GC
+    // 构造窗：dict_set 实例键的 __hash__/__eq__ 重入可触发 GC。键已逐轮 pin，但两个源集合
+    // 本身也可能只被调用方的临时槽持有（闭包可改写该槽）——x/y 在整段循环里持续解引用，须钉住。
+    PinGuard pa(vm, a), pb(vm, b);
     Rooted<Set*> out(vm, pyl_new_set(vm, x->frozen != 0));
     Value vo;
     switch (op) {
@@ -2145,6 +2153,7 @@ static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** ba
                         Proto** proto_io, Instruction** pc_io) {
   // 【隐式不变量声明】下方沿途使用/尾端写出的 ci->base 派生裸指针（base）跨 vm.tb.printfmt / dict_set(__traceback__) 等调用后仍有效，依赖两条全局事实：(a) stack_shrink_memory 未启用（GC 期间栈只涨不缩——gc.cpp 挂起注释）；(b) 窗口内无用户代码可跑。任一事实被未来变更打破时，此处须改为恒稳 ci 重取。
   bool tb_echoed = false;  // 仅最内帧回显源码行（错误点）
+  // nokeep: 本循环只做异常表查找/诊断文件读取/字典写入，不执行脚本代码
   for (;;) {
     CallInfo* ci = vm.co->ci;
     if (ci == entry_ci) return false;  // 本层 execute 责任边界
@@ -2481,18 +2490,18 @@ enter_loop:;
       Value v = R(i_b(inst));
       if (v == VAL_UNDEF && !i_k(inst)) chk_def(vm, v);
       R(i_a(inst)) = v;
-      VM_BREAK();
+      continue;  // 纯寄存器操作：无分配/无重入，ci/base/proto 不可能变
     }
     VM_CASE(LOADK) {
       uint32_t bx = i_bx(inst);
       if (bx >= proto->nk) pyl_error(vm, EXC_RUNTIME, "invalid bytecode: constant index out of range");
       R(i_a(inst)) = proto->k[bx];
-      VM_BREAK();
+      continue;  // 纯读常量
     }
-    VM_CASE(LOADI) R(i_a(inst)) = v_int48(i_sbx(inst)); VM_BREAK();
-    VM_CASE(LOADNIL) R(i_a(inst)) = VAL_NONE; VM_BREAK();
-    VM_CASE(LOADTRUE) R(i_a(inst)) = VAL_TRUE; VM_BREAK();
-    VM_CASE(LOADFALSE) R(i_a(inst)) = VAL_FALSE; VM_BREAK();
+    VM_CASE(LOADI) R(i_a(inst)) = v_int48(i_sbx(inst)); continue;
+    VM_CASE(LOADNIL) R(i_a(inst)) = VAL_NONE; continue;
+    VM_CASE(LOADTRUE) R(i_a(inst)) = VAL_TRUE; continue;
+    VM_CASE(LOADFALSE) R(i_a(inst)) = VAL_FALSE; continue;
 
     VM_CASE(GETGLOBAL) {
       Function* fn = (Function*)v_ptr(*ci->func);
@@ -2825,6 +2834,9 @@ enter_loop:;
             }
           }
         }
+        // 慢路径可重入用户 __setattr__/property setter：obj/val 的寄存器槽可能被闭包改写，
+        // 下方 IC 回填还要解引用裸 in —— 钉住接收者与值直到本指令结束。
+        PinGuard po(vm, obj), pv(vm, val);
         pyl_setattr(vm, obj, name, val);  // 慢路径（__setattr__ 钩子 / property setter / 新键插入）
         if (in->attrs && in->attrs->esize <= 0xFFFF) {
           Value ta = type_find_attr(vm, in->type, name);
@@ -2846,6 +2858,7 @@ enter_loop:;
         keep_trim(vm);  // 指令边界：须在 pyl_rstr / pyl_type_has_custom_setattr 之后截断保活表
         VM_BREAK();
       }
+      PinGuard po(vm, obj), pv(vm, val);  // 同上：慢路径可重入，寄存器槽不可作根
       pyl_setattr(vm, obj, name, val);
       keep_trim(vm);  // 指令边界：截断保活表
       VM_BREAK();
@@ -3807,6 +3820,8 @@ enter_loop:;
           pyl_error(vm, EXC_TYPE, "exceptions must derive from BaseException");
         if (i_k(inst)) {
           Value cause = R(i_b(inst));
+          chk_def(vm, cause);  // 缺省/垃圾槽不得进 exc_link
+          PinGuard pcause(vm, cause);  // keepin: exc_link 可经用户 __setattr__ 重入，cause 须跨该窗
           if (!v_is_none(cause)) exc_link(vm, v, "__cause__", cause);
           exc_link(vm, v, "__suppress_context__", VAL_TRUE);
         }
@@ -3815,6 +3830,8 @@ enter_loop:;
       if (v_is_ptr(v) && v_ptr(v)->tt == T_TYPE) {
         // 🔴局部名不得叫 inst——会遮蔽指令变量致 i_k/i_b 读 Value 位（本轮实踩）
         Value cause = i_k(inst) ? R(i_b(inst)) : VAL_NONE;
+        chk_def(vm, cause);  // 同上：缺省槽在 exc_link 前拦截
+        PinGuard pcause(vm, cause);  // 构造异常实例可重入用户 __new__/__init__：cause 必须钉住
         Value exc_inst = pyl_call(vm, v, nullptr, 0);
         if (!(v_is_ptr(exc_inst) && v_ptr(exc_inst)->tt == T_INSTANCE &&
               exc_is(vm, exc_inst, EXC_BASE)))

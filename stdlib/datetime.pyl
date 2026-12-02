@@ -55,6 +55,8 @@ class timedelta:
     def __abs__(self):
         return timedelta._mk(self._us if self._us >= 0 else -self._us)
     def __mul__(self, n):
+        if not isinstance(n, (int, float)):
+            return NotImplemented  # 防 int * 序列 的巨型重复分配，并让协议抛 TypeError
         if isinstance(n, int):
             return timedelta._mk(self._us * n)
         # C10：float 乘四舍五入到偶（CPython 同型；原向零截断——3µs*0.5 得 1 非 2）
@@ -233,6 +235,8 @@ class datetime:
     def fromisoformat(cls, s):
         if type(s).__name__ != 'str' or len(s) < 10:
             raise ValueError('Invalid isoformat string: ' + str(s))
+        if s[4] != '-' or s[7] != '-':
+            raise ValueError('Invalid isoformat string: ' + str(s))
         y = int(s[0:4])
         mo = int(s[5:7])
         d = int(s[8:10])
@@ -249,7 +253,11 @@ class datetime:
                 if len(s) > 19:
                     if s[19] != '.' or len(s) < 21:
                         raise ValueError('Invalid isoformat string: ' + str(s))
-                    fp = (s[20:] + '000000')[:6]
+                    frac = s[20:]
+                    for ch in frac:
+                        if ch < '0' or ch > '9':
+                            raise ValueError('Invalid isoformat string: ' + str(s))
+                    fp = (frac + '000000')[:6]
                     us = int(fp)
             elif len(s) != 16:
                 raise ValueError('Invalid isoformat string: ' + str(s))

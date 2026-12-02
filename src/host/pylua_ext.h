@@ -6,7 +6,7 @@
 #include <stddef.h>
 
 // ---- ABI 版本（v2：仅表尾追加 raise_value/new_int_u64，旧槽零变更） ----
-#define PYL_ABI_VERSION 2
+#define PYL_ABI_VERSION 3
 
 #if defined(__GNUC__) || defined(__clang__)
 #define PYL_API_NORETURN __attribute__((noreturn))
@@ -56,7 +56,12 @@ typedef struct pyl_obj_hooks {
   void (*free)(void* self);  // GC 回收钩子（可 NULL = 无需清理）
 } pyl_obj_hooks;
 
-// ---- API 表（v1 = 30 函数；v2 表尾追加 3 = 33。布局冻结，只能尾加） ----
+// 受保护原生调用：fn 在 pyl_pcall_native 的 setjmp 落点内运行；任何 longjmp（OOM/脚本异常）
+// 都不会穿透插件/外部 C 栈帧，而是回到本调用并返回非 0、*err 为异常值。插件据此清理后
+// 可用 raise_value 重新抛出，或在 C 回调边界吞掉（ctypes 语义）。
+typedef int (*pyl_pcall_native_fn)(pyl_vm*, void* ud);
+
+// ---- API 表（v1 = 30 函数；v2 表尾追加 3 = 33；v3 表尾追加 1 = 34。布局冻结，只能尾加） ----
 struct pyl_ApiV1 {
   int abi_version;  // 恒 = PYL_ABI_VERSION
 
@@ -108,6 +113,9 @@ struct pyl_ApiV1 {
   void (*raise_value)(pyl_vm*, pyl_value exc) PYL_API_NORETURN;
   pyl_value (*new_int_u64)(pyl_vm*, uint64_t);    // u64 全正域：≤INT64_MAX 同 new_int
   uint64_t (*as_int_u64)(pyl_vm*, pyl_value, int* ok);  // int48/bool/Int64 直取
+
+  // ---- v3 表尾追加 ----
+  int (*pcall_native)(pyl_vm*, pyl_pcall_native_fn fn, void* ud, pyl_value* err);
 };
 
 #ifdef __cplusplus

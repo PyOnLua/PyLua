@@ -6,18 +6,75 @@
 #include <filesystem>
 #include <string>
 #include <cstdlib>
+#include <cstdio>
+#include <cstring>
+#include <cwchar>
 #include "../pyl.h"
 
 namespace pyl {
 
-inline std::filesystem::path fs_path_of(const std::string& p) {
+// 严格 UTF-8 校验（拒绝 overlong / 代理区 / >U+10FFFF）。用于区分
+// "Python 层 UTF-8 路径" 与 "CRT/argv 的 ACP 路径"——两者在 Windows 上都是窄字节。
+inline bool fs_u8_valid(const char* s) {
+  const unsigned char* p = (const unsigned char*)s;
+  while (*p) {
+    unsigned c = *p++;
+    if (c < 0x80) continue;
+    unsigned n, cp;
+    if (c >= 0xC2 && c <= 0xDF) { n = 1; cp = c & 0x1F; }
+    else if (c >= 0xE0 && c <= 0xEF) { n = 2; cp = c & 0x0F; }
+    else if (c >= 0xF0 && c <= 0xF4) { n = 3; cp = c & 0x07; }
+    else return false;
+    for (unsigned i = 0; i < n; i++) {
+      if ((*p & 0xC0) != 0x80) return false;
+      cp = (cp << 6) | (*p++ & 0x3F);
+    }
+    if (n == 2 && cp < 0x800) return false;
+    if (n == 3 && cp < 0x10000) return false;
+    if (cp >= 0xD800 && cp <= 0xDFFF) return false;
+    if (cp > 0x10FFFF) return false;
+  }
+  return true;
+}
+
+// 窄路径 → 宽字符：先按 UTF-8（Python str 域），非法则按 ACP（CLI/argv 域）。
+inline std::wstring fs_wide_auto(const char* p) {
 #ifdef _WIN32
-  wchar_t* w = pyl_acp_to_wide(p.c_str());  // 失败 → 空宽串：后续 fs:: 调用按"不存在"处理
+  if (fs_u8_valid(p)) {
+    if (wchar_t* w = pyl_u8_to_wide(p, (uint32_t)strlen(p))) {
+      std::wstring r(w);
+      free(w);
+      return r;
+    }
+  }
+  wchar_t* w = pyl_acp_to_wide(p);  // 失败 → 空宽串：后续 fs:: 调用按"不存在"处理
   std::wstring ws = w ? std::wstring(w) : std::wstring();
   free(w);
-  return std::filesystem::path(ws);
+  return ws;
+#else
+  return std::wstring(p, p + strlen(p));
+#endif
+}
+
+inline std::filesystem::path fs_path_of(const std::string& p) {
+#ifdef _WIN32
+  return std::filesystem::path(fs_wide_auto(p.c_str()));
 #else
   return std::filesystem::path(p);  // POSIX：窄路径即字节，无转码
+#endif
+}
+
+// 文件打开：Windows 走宽字符 API（避免 ACP fopen 对 UTF-8 路径失败）。
+inline FILE* fs_fopen(const char* path, const char* mode) {
+#ifdef _WIN32
+  std::wstring wpath = fs_wide_auto(path);
+  wchar_t wmode[8];
+  size_t i = 0;
+  for (; mode[i] && i + 1 < sizeof(wmode) / sizeof(wmode[0]); i++) wmode[i] = (wchar_t)mode[i];
+  wmode[i] = 0;
+  return _wfopen(wpath.c_str(), wmode);
+#else
+  return fopen(path, mode);
 #endif
 }
 

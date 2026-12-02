@@ -1729,6 +1729,7 @@ struct Codegen {
       if (!pa->ann) continue;
       t = gen_ann_add(fs, t, pa->str, pa->ann_src, pa->ann, owner);
       if (err.msg.size()) return;
+      fs->nregs = t + 1;  // 只保留累计元组，其余注解临时寄存器回收（≥42 参数不再触顶 250）
     }
     if (e->ann) {
       t = gen_ann_add(fs, t, fs->intern_c("return"), e->ann_src, e->ann, owner);
@@ -3641,6 +3642,8 @@ struct Codegen {
     if (fs->nregs < sup + 1) fs->nregs = sup + 1;
     uint32_t j_ok = fs->emit(mk_iAsBx(OP_JMPT, sup, 0));  // 抑制 → 跳过重抛与正常 exit
     fs->emit(mk_iABC(OP_RERAISE, depth, 0, 0));           // 不抑制 → 原异常上抛
+    // handler 区间终点（RERAISE 属处理体内）：__exit__ 抛新异常时按此区间挂 __context__
+    fs->tryb[tb_idx].hend = fs->here();
     fs->code[j_after] = mk_iJ(OP_JMP, (int32_t)(fs->here() - j_after - 1));
     // 正常路径 exit(None)：只发本管理器项
     emit_finally_last(fs);

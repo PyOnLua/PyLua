@@ -1,6 +1,7 @@
 
 import serialize
 import asyncio
+import collections
 
 class Closed(Exception):
     """channel 已关闭且已排空（recv 侧 EOF）。"""
@@ -89,6 +90,11 @@ def is_alive(t):
 # 基址推过阈值，污染本 VM 后续所有编译单元）
 _WATCH = {}
 
+def _peek(q):
+    for x in q:  # deque 无下标；首个元素即队头（O(1)）
+        return x
+    return None
+
 def _drain():
     for obj in list(_WATCH.keys()):
         ent = _WATCH.get(obj)
@@ -97,15 +103,15 @@ def _drain():
             continue
         while ent:
             # 已取消/已完成的等待者先摘除（Task.cancel 会取消其 Future，事件迟到时不再写入）
-            while ent and ent[0][0].done():
-                ent.pop(0)
+            while ent and _peek(ent)[0].done():
+                ent.popleft()
             if not ent:
                 _WATCH.pop(obj, None)
                 break
             r = __th_watch(obj)
             if r is None:
                 break
-            fut, kind = ent[0][0], ent[0][1]
+            fut, kind = _peek(ent)
             if kind == 'c':
                 if r is False:
                     exc = Closed('channel closed')
@@ -115,7 +121,7 @@ def _drain():
                             f.set_exception(exc)
                     break
                 else:
-                    ent.pop(0)  # 一条消息只唤醒一个等待者；其余继续等
+                    ent.popleft()  # 一条消息只唤醒一个等待者；其余继续等
                     if not ent:
                         _WATCH.pop(obj, None)
                     if not fut.done():
@@ -154,14 +160,18 @@ asyncio._threads_waiting = _waiting
 def arecv(ch):
     """await 接收：channel 有消息或关闭（threads.Closed）时恢复（返回 Future）。
     就绪即关闭/失败同样返回已置异常的 Future——同步 raise 会在 gather() 建任务前炸穿调用方。"""
-    r = __th_watch(ch)
+    # FIFO：已有等待者时不得走快路径抢消息，否则后来的 arecv 会截走先注册者的消息
+    r = None if ch in _WATCH else __th_watch(ch)
     fut = asyncio.get_event_loop().create_future()
     if r is None:
-        _WATCH.setdefault(ch, []).append((fut, 'c'))
+        _WATCH.setdefault(ch, collections.deque()).append((fut, 'c'))
     elif r is False:
         fut.set_exception(Closed('channel closed'))
     else:
-        fut.set_result(serialize.loads(r))
+        try:
+            fut.set_result(serialize.loads(r))
+        except Exception as e:  # 反序列化失败进 Future，不同步炸穿调用方
+            fut.set_exception(e)
     return fut
 
 def ajoin(t):
@@ -169,11 +179,14 @@ def ajoin(t):
     r = __th_watch(t)
     fut = asyncio.get_event_loop().create_future()
     if r is None:
-        _WATCH.setdefault(t, []).append((fut, 't'))
+        _WATCH.setdefault(t, collections.deque()).append((fut, 't'))
     elif not r[0]:
         fut.set_exception(RuntimeError('thread failed: ' + r[1]))
     else:
-        fut.set_result(serialize.loads(r[1]))
+        try:
+            fut.set_result(serialize.loads(r[1]))
+        except Exception as e:
+            fut.set_exception(e)
     return fut
 
 def __th_main(mod, qual, args_ser, cids):

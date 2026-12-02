@@ -384,16 +384,22 @@ def _ensure_layout(cls):
     # 子类字段排在基类**补齐后**的尺寸上（CPython 同型：{int,double,char} 的子类里 c_short 落在 24），
     # 而 C ABI 的自然排布会把它塞进基类尾部填充（18）——须显式补一段 u8 数组元素，否则 libffi 复核不过
     base_extent = base.get("extent", base_size) if base is not None else 0
+    pad_cls = None
     if base is not None and kinds and base_size > base_extent:
-        pcls = _mk_array(c_ubyte, base_size - base_extent)
-        kinds.insert(0, getattr(pcls, "_layout_")["taddr"])
+        pad_cls = _mk_array(c_ubyte, base_size - base_extent)
+        kinds.insert(0, getattr(pad_cls, "_layout_")["taddr"])
         offs.insert(0, base_extent)
-    return _build_type(cls, {"size": size, "align": align, "names": names, "extent": extent,
-                             "all": all_names, "finfo": finfo,
-                             "kinds": (base["kinds"] if base is not None else []) + kinds,
-                             "offs": (base["offs"] if base is not None else []) + offs,
-                             "fields": base_fields + list(decl),
-                             "declared": declared, "union": False})
+    lay = {"size": size, "align": align, "names": names, "extent": extent,
+           "all": all_names, "finfo": finfo,
+           "kinds": (base["kinds"] if base is not None else []) + kinds,
+           "offs": (base["offs"] if base is not None else []) + offs,
+           "fields": base_fields + list(decl),
+           "declared": declared, "union": False}
+    if pad_cls is not None:
+        # 保活：make_struct 只把填充数组的 ffi_type* 存进 elements（裸地址），
+        # pad_cls 若被 GC 回收，父结构体的 ffi_type.elements 即悬垂。
+        lay["pad_cls"] = pad_cls
+    return _build_type(cls, lay)
 
 
 def _build_type(cls, lay):
@@ -588,14 +594,18 @@ def _union_layout(cls):
     kinds = [best[2]]
     offs = [0]
     pad = size - _align_to(best[1], best[0])
+    pad_cls = None
     if pad > 0:
-        pcls = _mk_array(c_ubyte, pad)
-        play = getattr(pcls, "_layout_")
+        pad_cls = _mk_array(c_ubyte, pad)
+        play = getattr(pad_cls, "_layout_")
         kinds.append(play["taddr"])
         offs.append(_align_to(best[1], best[0]))
-    _build_type(cls, {"size": size, "align": max_align, "names": names, "all": all_names,
-                      "finfo": finfo, "kinds": kinds, "offs": offs, "fields": members,
-                      "declared": declared, "union": True})
+    lay = {"size": size, "align": max_align, "names": names, "all": all_names,
+           "finfo": finfo, "kinds": kinds, "offs": offs, "fields": members,
+           "declared": declared, "union": True}
+    if pad_cls is not None:
+        lay["pad_cls"] = pad_cls  # 同结构体：填充数组类型须活过父布局
+    _build_type(cls, lay)
     return getattr(cls, "_layout_")
 
 

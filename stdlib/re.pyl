@@ -86,6 +86,8 @@ def sub(pattern, repl, string, count=0, flags=0):
 
 def subn(pattern, repl, string, count=0, flags=0):
     "Return a 2-tuple containing (new_string, number)."
+    if count < 0:
+        return string, 0  # CPython 3.15：负数视为零次替换（0 才是全部）
     pat = _compile(pattern, flags)
     n = len(pat.findall(string))
     if count and n > count:
