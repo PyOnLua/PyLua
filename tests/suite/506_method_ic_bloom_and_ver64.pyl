@@ -1,0 +1,73 @@
+# 506: Perf P2 — Dict::key_bloom method/class-attr IC fast-path & 64-bit IC version keys
+class C:
+    K = 10
+    def m(self):
+        return 1
+
+def call_self(obj):
+    return obj.m()
+
+def call_getfield(obj):
+    f = obj.m
+    return f()
+
+def read_k(obj):
+    return obj.K
+
+a = C()
+a.x = 1
+a.y = 2
+
+# Warm up GETFIELD & SELF kind=1 with non-empty attrs
+for _ in range(10):
+    assert call_self(a) == 1
+    assert call_getfield(a) == 1
+    assert read_k(a) == 10
+
+# Hot loop exercising bloom filter fast-path
+total = 0
+for _ in range(5000):
+    total += call_self(a)
+assert total == 5000
+
+# 1. Direct setattr shadow
+b = C()
+b.x = 1
+b.m = lambda: 2
+assert call_self(b) == 2
+assert call_getfield(b) == 2
+del b.m
+assert call_self(b) == 1
+assert call_getfield(b) == 1
+
+# 2. Direct __dict__ mutation
+c = C()
+c.x = 1
+c.__dict__['m'] = lambda: 3
+assert call_self(c) == 3
+assert call_getfield(c) == 3
+c.__dict__.clear()
+assert call_self(c) == 1
+assert call_getfield(c) == 1
+
+# 3. __dict__ replacement (attrs_version in 64-bit ver2)
+d = C()
+d.x = 1
+assert call_self(d) == 1
+d.__dict__ = {'m': lambda: 4}
+assert call_self(d) == 4
+assert call_getfield(d) == 4
+d.__dict__ = {'x': 1}
+assert call_self(d) == 1
+assert call_getfield(d) == 1
+
+# 4. GETFIELD kind=2 class attribute shadow and restore
+e = C()
+e.x = 1
+assert read_k(e) == 10
+e.__dict__['K'] = 99
+assert read_k(e) == 99
+del e.K
+assert read_k(e) == 10
+
+print('506 ok')
