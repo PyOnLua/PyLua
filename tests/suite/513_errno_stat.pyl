@@ -1,0 +1,25 @@
+# 513_errno_stat（Phase A errno/stat）：错误码常量与 errorcode 反查、stat 权限
+# 常量/S_IS* 判定/filemode/filemode 顺序、stat_result 序列下标。
+# 期望输出取自 CPython 3.15.2（Windows）。
+import errno
+import os
+import stat
+
+print(errno.ENOENT, errno.EACCES, errno.EEXIST, errno.EINVAL, errno.ENOSPC, errno.EPIPE)
+print(errno.EWOULDBLOCK, errno.ETIMEDOUT, errno.ECONNRESET, errno.EADDRINUSE)
+print(errno.errorcode[2], errno.errorcode[13], errno.errorcode.get(17))
+
+print(oct(stat.S_IFDIR), oct(stat.S_IFREG), oct(stat.S_IFLNK), oct(stat.S_IFSOCK))
+print(oct(stat.S_IRUSR), oct(stat.S_IWUSR), oct(stat.S_IXUSR), oct(stat.S_IRWXU))
+print(oct(stat.S_ISUID), oct(stat.S_ISGID), oct(stat.S_ISVTX))
+print(oct(stat.S_IMODE(0o100644)), oct(stat.S_IFMT(0o100644)))
+print(stat.S_ISDIR(0o040755), stat.S_ISREG(0o100644), stat.S_ISLNK(0o120777),
+      stat.S_ISFIFO(0o010644), stat.S_ISSOCK(0o140644), stat.S_ISBLK(0o060644),
+      stat.S_ISCHR(0o020644))
+print(stat.filemode(0o040755), stat.filemode(0o100644), stat.filemode(0o120777))
+print(stat.filemode(0o104755), stat.filemode(0o102755), stat.filemode(0o101755))
+print(stat.ST_MODE, stat.ST_SIZE, stat.ST_MTIME, stat.ST_CTIME)
+
+st = os.stat('.')
+print(st[stat.ST_MODE] == st.st_mode, stat.S_ISDIR(st.st_mode))
+print(st[stat.ST_SIZE] == st.st_size)

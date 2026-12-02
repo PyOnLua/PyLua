@@ -1,0 +1,134 @@
+# stat —— os.stat 结果的常量与解释函数（CPython stat.py 同形，纯脚本）
+# 常量与 filemode 逐点对齐 CPython 3.15（S_IFMT 与 S_IS* 为函数，S_IF* 为常量）。
+
+S_IFDIR = 0o040000
+S_IFCHR = 0o020000
+S_IFBLK = 0o060000
+S_IFREG = 0o100000
+S_IFIFO = 0o010000
+S_IFLNK = 0o120000
+S_IFSOCK = 0o140000
+
+S_ISUID = 0o4000
+S_ISGID = 0o2000
+S_ENFMT = S_ISGID
+S_ISVTX = 0o1000
+
+S_IRWXU = 0o700
+S_IRUSR = 0o400
+S_IWUSR = 0o200
+S_IXUSR = 0o100
+
+S_IRWXG = 0o070
+S_IRGRP = 0o040
+S_IWGRP = 0o020
+S_IXGRP = 0o010
+
+S_IRWXO = 0o007
+S_IROTH = 0o004
+S_IWOTH = 0o002
+S_IXOTH = 0o001
+
+S_IREAD = S_IRUSR
+S_IWRITE = S_IWUSR
+S_IEXEC = S_IXUSR
+
+# stat_result 序列下标（ST_MODE..ST_CTIME）
+ST_MODE = 0
+ST_INO = 1
+ST_DEV = 2
+ST_NLINK = 3
+ST_UID = 4
+ST_GID = 5
+ST_SIZE = 6
+ST_ATIME = 7
+ST_MTIME = 8
+ST_CTIME = 9
+
+
+def S_IFMT(mode):
+    return mode & 0o170000
+
+
+def S_IMODE(mode):
+    return mode & 0o7777
+
+
+def S_ISDIR(mode):
+    return S_IFMT(mode) == S_IFDIR
+
+
+def S_ISCHR(mode):
+    return S_IFMT(mode) == S_IFCHR
+
+
+def S_ISBLK(mode):
+    return S_IFMT(mode) == S_IFBLK
+
+
+def S_ISREG(mode):
+    return S_IFMT(mode) == S_IFREG
+
+
+def S_ISFIFO(mode):
+    return S_IFMT(mode) == S_IFIFO
+
+
+def S_ISLNK(mode):
+    return S_IFMT(mode) == S_IFLNK
+
+
+def S_ISSOCK(mode):
+    return S_IFMT(mode) == S_IFSOCK
+
+
+def filemode(mode):
+    # CPython stat._filemode_table 同型：类型字符 + 九位权限（含 suid/sgid/sticky）
+    m = S_IFMT(mode)
+    if m == S_IFLNK:
+        perm = ['l']
+    elif m == S_IFSOCK:  # 必须先于 IFREG/IFDIR 判断
+        perm = ['s']
+    elif m == S_IFREG:
+        perm = ['-']
+    elif m == S_IFBLK:
+        perm = ['b']
+    elif m == S_IFDIR:
+        perm = ['d']
+    elif m == S_IFCHR:
+        perm = ['c']
+    elif m == S_IFIFO:
+        perm = ['p']
+    else:
+        perm = ['?']
+    perm.append('r' if mode & S_IRUSR else '-')
+    perm.append('w' if mode & S_IWUSR else '-')
+    if mode & S_IXUSR and mode & S_ISUID:
+        perm.append('s')
+    elif mode & S_ISUID:
+        perm.append('S')
+    elif mode & S_IXUSR:
+        perm.append('x')
+    else:
+        perm.append('-')
+    perm.append('r' if mode & S_IRGRP else '-')
+    perm.append('w' if mode & S_IWGRP else '-')
+    if mode & S_IXGRP and mode & S_ISGID:
+        perm.append('s')
+    elif mode & S_ISGID:
+        perm.append('S')
+    elif mode & S_IXGRP:
+        perm.append('x')
+    else:
+        perm.append('-')
+    perm.append('r' if mode & S_IROTH else '-')
+    perm.append('w' if mode & S_IWOTH else '-')
+    if mode & S_IXOTH and mode & S_ISVTX:
+        perm.append('t')
+    elif mode & S_ISVTX:
+        perm.append('T')
+    elif mode & S_IXOTH:
+        perm.append('x')
+    else:
+        perm.append('-')
+    return ''.join(perm)
