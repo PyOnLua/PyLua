@@ -1224,6 +1224,7 @@ static void gc_free_memview(VM& vm, GCObject* o) {
   if (m->released || !v_is_ptr(m->owner)) return;
   GCObject* own = v_ptr(m->owner);
   if (own->tt == T_BYTEARRAY) ((ByteArray*)own)->exports--;
+  else if (own->tt == T_ARRAY) ((Array*)own)->exports--;
 }
 static void gc_free_csvreader(VM& vm, GCObject* o) {
   gc_pf_free(vm, ((CsvReader*)o)->field, o);

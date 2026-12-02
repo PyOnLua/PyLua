@@ -1,0 +1,92 @@
+# 504: memoryview(array) + Array::exports lifecycle + ctypes.Union layout fixes
+import array
+import ctypes
+
+# 1. memoryview(array) basic & mutation
+a = array.array('i', [10, 20, 30])
+mv = memoryview(a)
+assert mv.format == 'i'
+assert mv.itemsize == 4
+assert mv.tolist() == [10, 20, 30]
+mv[1] = 99
+assert a[1] == 99
+
+# 2. Array::exports blocks resizing while any view/subview/cast is live
+def expect_buf_err(fn):
+    try:
+        fn()
+        assert False
+    except BufferError:
+        pass
+
+expect_buf_err(lambda: a.append(4))
+expect_buf_err(lambda: a.pop())
+expect_buf_err(lambda: a.extend([5]))
+expect_buf_err(lambda: a.frombytes(b'\x00\x00\x00\x00'))
+def del_first():
+    del a[0]
+expect_buf_err(del_first)
+
+sub = mv[1:]
+mv2 = memoryview(mv)
+bcast = mv.cast('B')
+assert len(bcast) == 12
+mv.release()
+expect_buf_err(lambda: a.append(4))
+sub.release()
+expect_buf_err(lambda: a.append(4))
+mv2.release()
+expect_buf_err(lambda: a.append(4))
+bcast.release()
+
+# All exports released: resize now succeeds
+a.append(40)
+assert a.tolist() == [10, 99, 30, 40]
+
+# 3. ctypes.Union: empty, subclass all_names, bitfields
+class EmptyU(ctypes.Union):
+    _fields_ = []
+
+assert ctypes.sizeof(EmptyU) == 0
+
+class BaseU(ctypes.Union):
+    _fields_ = [('a', ctypes.c_uint)]
+
+class SubU(BaseU):
+    _fields_ = [('b', ctypes.c_int)]
+
+u = SubU(b=-1)
+assert SubU._layout_['all'] == ['a', 'b']
+assert u.b == -1
+
+class BitU(ctypes.Union):
+    _fields_ = [('x', ctypes.c_uint, 4), ('y', ctypes.c_uint, 8)]
+
+bu = BitU(y=0xAB)
+assert bu.x == 0xB
+
+try:
+    class BadBitZero(ctypes.Union):
+        _fields_ = [('x', ctypes.c_uint, 0)]
+    ctypes.sizeof(BadBitZero)
+    assert False
+except ValueError:
+    pass
+
+try:
+    class BadBitBig(ctypes.Union):
+        _fields_ = [('x', ctypes.c_uint, 33)]
+    ctypes.sizeof(BadBitBig)
+    assert False
+except ValueError:
+    pass
+
+try:
+    class BadBitType(ctypes.Union):
+        _fields_ = [('x', ctypes.c_double, 4)]
+    ctypes.sizeof(BadBitType)
+    assert False
+except TypeError:
+    pass
+
+print('504 ok')

@@ -272,11 +272,20 @@ MemView* pyl_new_memview(VM& vm, Value owner) {
   const uint8_t* d = nullptr;  // R12
   uint32_t n;
   uint8_t ro;
+  uint32_t itemsize = 1;
+  uint8_t fmt = 'B';
   if (o->tt == T_BYTES) {
     Bytes* b = (Bytes*)o;
     d = (const uint8_t*)b->data;
     n = b->len;
     ro = 1;
+  } else if (o->tt == T_ARRAY) {
+    Array* a = (Array*)o;
+    d = a->data;
+    n = a->size;
+    ro = 0;
+    itemsize = arr_itemsize(a);
+    fmt = (uint8_t)arr_typecode_char(a);
   } else {
     ByteArray* b = (ByteArray*)o;
     d = b->data;
@@ -288,17 +297,18 @@ MemView* pyl_new_memview(VM& vm, Value owner) {
   m->data = d;
   m->hash = 0;
   m->len = n;
-  m->itemsize = 1;
+  m->itemsize = itemsize;
   m->ndim = 1;
-  m->fmt = 'B';
+  m->fmt = fmt;
   m->at_prefix = 0;
   m->readonly = ro;
   m->released = 0;
   m->hash_ok = 0;
   m->contig = 3;  // C|F（1 维 stride==itemsize 判据恒真，空视图同）
   mv_shape(m)[0] = (int64_t)n;
-  mv_strides(m)[0] = 1;
+  mv_strides(m)[0] = (int64_t)itemsize;
   if (o->tt == T_BYTEARRAY) ((ByteArray*)o)->exports++;
+  else if (o->tt == T_ARRAY) ((Array*)o)->exports++;
   return m;
 }
 
@@ -577,8 +587,11 @@ Value mv_derive(VM& vm, MemView* m, const uint8_t* data, uint32_t len, uint8_t r
   nm->contig = mv_contig_of(m->ndim, m->itemsize, shape, strides);
   memcpy(mv_shape(nm), shape, sizeof(int64_t) * m->ndim);
   memcpy(mv_strides(nm), strides, sizeof(int64_t) * m->ndim);
-  if (v_is_ptr(m->owner) && v_ptr(m->owner)->tt == T_BYTEARRAY)
-    ((ByteArray*)v_ptr(m->owner))->exports++;
+  if (v_is_ptr(m->owner)) {
+    GCObject* own = v_ptr(m->owner);
+    if (own->tt == T_BYTEARRAY) ((ByteArray*)own)->exports++;
+    else if (own->tt == T_ARRAY) ((Array*)own)->exports++;
+  }
   return v_ptrv(nm);
 }
 // dim 维负回绕 + 越界检查 → 元素地址（CPython lookup_dimension 同型；维号 1 基）

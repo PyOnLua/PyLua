@@ -1700,11 +1700,15 @@ static Value mv_ctor(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     m->hash_ok = 0;
     m->contig = src->contig;
     memcpy(mv_shape(m), mv_shape(src), sizeof(int64_t) * src->ndim * 2);
-    if (v_is_ptr(src->owner) && v_ptr(src->owner)->tt == T_BYTEARRAY)
-      ((ByteArray*)v_ptr(src->owner))->exports++;  // 全字段写完再计数（alloc 失败不锁死）
+    if (v_is_ptr(src->owner)) {
+      GCObject* own = v_ptr(src->owner);
+      if (own->tt == T_BYTEARRAY) ((ByteArray*)own)->exports++;  // 全字段写完再计数（alloc 失败不锁死）
+      else if (own->tt == T_ARRAY) ((Array*)own)->exports++;
+    }
     return v_ptrv(m);
   }
-  if (v_is_byteslike(a0)) return v_ptrv(pyl_new_memview(vm, a0));
+  if (v_is_byteslike(a0) || (v_is_ptr(a0) && v_ptr(a0)->tt == T_ARRAY))
+    return v_ptrv(pyl_new_memview(vm, a0));
   pyl_error(vm, EXC_TYPE, "memoryview: a bytes-like object is required, not '%s'",
             pyl_type_name(vm, a0));
 }

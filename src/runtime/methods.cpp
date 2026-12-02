@@ -1580,8 +1580,11 @@ static Value m_mv_release(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MemView* m = (MemView*)v_ptr(MSELF);
   if (!m->released) {  // 幂等（CPython 同）；归还基对象导出计数
     m->released = 1;
-    if (v_is_ptr(m->owner) && v_ptr(m->owner)->tt == T_BYTEARRAY)
-      ((ByteArray*)v_ptr(m->owner))->exports--;
+    if (v_is_ptr(m->owner)) {
+      GCObject* own = v_ptr(m->owner);
+      if (own->tt == T_BYTEARRAY) ((ByteArray*)own)->exports--;
+      else if (own->tt == T_ARRAY) ((Array*)own)->exports--;
+    }
     // 清陈旧引用：data 不可再指向基缓冲，owner 清空后 gc_free_memview 也不会二次递减
     m->owner = VAL_NONE;
     m->data = nullptr;
@@ -1840,8 +1843,11 @@ static Value m_mv_cast(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     memcpy(mv_shape(r), shape64, sizeof(int64_t) * ndim);
     memcpy(mv_strides(r), strides64, sizeof(int64_t) * ndim);
   }
-  if (v_is_ptr(m->owner) && v_ptr(m->owner)->tt == T_BYTEARRAY)
-    ((ByteArray*)v_ptr(m->owner))->exports++;
+  if (v_is_ptr(m->owner)) {
+    GCObject* own = v_ptr(m->owner);
+    if (own->tt == T_BYTEARRAY) ((ByteArray*)own)->exports++;
+    else if (own->tt == T_ARRAY) ((Array*)own)->exports++;
+  }
   return v_ptrv(r);
 }
 
