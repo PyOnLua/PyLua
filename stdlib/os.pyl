@@ -8,7 +8,9 @@ import _os
 
 from _os import (getenv, sep, system, remove, getcwd, listdir, mkdir, rmdir,
                  rename, getpid, chdir, utime, environ, name, pathsep,
-                 curdir, pardir, SEEK_SET, SEEK_CUR, SEEK_END)
+                 curdir, pardir, SEEK_SET, SEEK_CUR, SEEK_END, islink,
+                 makedirs, chmod, access, strerror, cpu_count,
+                 urandom, F_OK, X_OK, W_OK, R_OK)
 # prelude 挂到内核上的 os.stat 形状层（stat_result 类 + 包装函数）
 stat = _os.stat
 stat_result = _os.stat_result
@@ -78,6 +80,8 @@ else:
 
 # CPython：os.path 在 sys.modules 里是独立条目，同时保留平台模块名
 sys.modules['os.path'] = path
+# os.path.realpath 在 CPython 位于 path 模块（os 顶层没有 realpath）
+path.realpath = _os.realpath
 
 # 平台常量（CPython os.py 同值）
 altsep = '/' if name == 'nt' else None
@@ -99,3 +103,65 @@ def fspath(p):
     if isinstance(p, str):
         return p
     raise TypeError('fspath() argument must be str, not %s' % (type(p).__name__,))
+
+
+# scandir（Phase A）：薄脚本层——原生 listdir + 路径谓词/stat 组合。
+# 接口级对齐：DirEntry.name/path/is_dir/is_file/is_symlink/stat/__fspath__，
+# 迭代器支持 for / with / close。偏差：follow_symlinks=False 仍按跟随处理
+# （缺原生 lstat 底座，记入已知问题）。
+class DirEntry:
+    def __init__(self, name, full):
+        self.name = name
+        self.path = full
+
+    def __fspath__(self):
+        return self.path
+
+    def __repr__(self):
+        return '<DirEntry %r>' % (self.path,)
+
+    def is_dir(self, follow_symlinks=True):
+        if not follow_symlinks and islink(self.path):
+            return False
+        return path.isdir(self.path)
+
+    def is_file(self, follow_symlinks=True):
+        if not follow_symlinks and islink(self.path):
+            return False
+        return path.isfile(self.path)
+
+    def is_symlink(self):
+        return islink(self.path)
+
+    def stat(self, follow_symlinks=True):
+        return stat(self.path)
+
+
+class _Scandir:
+    def __init__(self, top):
+        self.path = top
+        self._names = listdir(top)
+        self._i = 0
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._i >= len(self._names):
+            raise StopIteration
+        n = self._names[self._i]
+        self._i = self._i + 1
+        return DirEntry(n, path.join(self.path, n))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def close(self):
+        self._i = len(self._names)
+
+
+def scandir(top='.'):
+    return _Scandir(fspath(top))

@@ -1,0 +1,14 @@
+True True
+FileExistsError
+exist_ok ok
+[('a', True, False, False, True), ('sub', True, False, False, True), ('x.txt', False, True, False, True), ('y.txt', False, True, False, True)]
+scanned 4
+x size 1 True False
+symlink []
+True True False
+True
+True True
+bytes 17 True True
+True True
+True True True
+False
