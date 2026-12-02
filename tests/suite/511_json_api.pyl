@@ -1,0 +1,35 @@
+# 511_json_api（Phase A json 拆分）：dump/load 流式、Encoder/Decoder、
+# object_hook/object_pairs_hook、JSONDecodeError、raw_decode。
+# 输出含默认分隔符的用例改用「往返相等」或 indent=2，避开与 CPython 默认空格的差异。
+import io
+import json
+
+obj = {'b': [1, 2.5, None, True, False], 'a': '中'}
+print(json.loads(json.dumps(obj)) == obj)
+print(json.dumps({'a': [1, {'b': 2}]}, indent=2))
+print(json.dumps({'b': 1, 'a': 2}, sort_keys=True, indent=2))
+print(json.loads(json.dumps({'中': 1}, ensure_ascii=False)) == {'中': 1})
+
+buf = io.StringIO()
+print(json.dump(obj, buf))
+buf.seek(0)
+print(json.load(buf) == obj)
+
+print(json.loads('{"x": 1, "y": [2]}')['y'])
+print(json.loads(b'[1, 2]'))
+
+enc = json.JSONEncoder(sort_keys=True, indent=2)
+print(enc.encode({'b': 1, 'a': 2}))
+print(''.join(enc.iterencode({'a': 1})) == enc.encode({'a': 1}))
+dec = json.JSONDecoder()
+print(dec.decode('[1, 2]'))
+print(dec.raw_decode('junk [1, 2] tail', 5))
+
+print(json.loads('{"a": 1}', object_hook=lambda d: sorted(d.items())))
+print(json.loads('{"a": 1, "b": 2}', object_pairs_hook=lambda p: p))
+print(json.loads('[1, {"a": 2}]', object_hook=lambda d: d['a'] if 'a' in d else d))
+
+try:
+    json.loads('{oops')
+except json.JSONDecodeError as e:
+    print(isinstance(e, ValueError), isinstance(e.msg, str), e.pos)

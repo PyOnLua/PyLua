@@ -2618,7 +2618,8 @@ void rt_register_stdlib(VM& vm) {
     dict_set_str(vm, os->globals, pyl_str_c(vm, "path"), v_ptrv(osp));
   }
 
-  Module* json = new_module(vm, "json");
+  // _json：原生内核（Phase A json 拆分——dump/load/Encoder/Decoder 在 stdlib/json.pyl）
+  Module* json = new_module(vm, "_json");
   mod_fn(vm, json, "dumps", js_dumps);
   mod_fn(vm, json, "loads", js_loads);
 

@@ -44,7 +44,8 @@ import functools
 import json
 sf = getattr(functools, '__file__', None)  # 文件形态有；内嵌（embed）构建无——皆合法
 print('stdlib:', sf is None or os.path.isabs(sf))
-print('native:', not hasattr(sys, '__file__'), not hasattr(json, '__file__'))
+print('native:', not hasattr(sys, '__file__'),
+      not hasattr(json, '__file__') or os.path.isabs(json.__file__))
 
 EXE = sys.executable
 HERE = os.path.dirname(f)
