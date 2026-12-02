@@ -1,0 +1,56 @@
+# 508_os_fs（Phase A os 文件系统/熵源面）：makedirs / realpath / chmod / access /
+# strerror / cpu_count / urandom / scandir。期望输出取自 CPython 3.15.2。
+import os
+base = '_508_osfs_%d' % os.getpid()
+nested = os.path.join(base, 'a', 'b')
+
+os.makedirs(nested)
+print(os.path.isdir(nested), os.path.isdir(base))
+try:
+    os.makedirs(nested)
+except FileExistsError:
+    print('FileExistsError')
+os.makedirs(nested, exist_ok=True)
+print('exist_ok ok')
+
+x = os.path.join(base, 'x.txt')
+y = os.path.join(base, 'y.txt')
+f = open(x, 'w')
+f.write('x')
+f.close()
+f = open(y, 'w')
+f.write('yy')
+f.close()
+os.makedirs(os.path.join(base, 'sub'))
+
+print(sorted([(e.name, e.is_dir(), e.is_file(), e.is_symlink(),
+               e.path == os.path.join(base, e.name)) for e in os.scandir(base)]))
+n = 0
+with os.scandir(base) as it:
+    for e in it:
+        n = n + 1
+print('scanned', n)
+for e in os.scandir(base):
+    if e.name == 'x.txt':
+        print('x size', e.stat().st_size, e.is_file(), e.is_dir())
+print('symlink', [e.name for e in os.scandir(base) if e.is_symlink()])
+
+print(os.access(base, os.R_OK), os.access(base, os.W_OK),
+      os.access(os.path.join(base, 'nope'), os.F_OK))
+print(os.chmod(x, 0o666) is None)
+print(isinstance(os.strerror(2), str), os.strerror(2) != '')
+
+u = os.urandom(17)
+print(type(u).__name__, len(u), os.urandom(0) == b'', os.urandom(16) != os.urandom(16))
+print(isinstance(os.cpu_count(), int), os.cpu_count() >= 1)
+
+rp = os.path.realpath('.')
+print(os.path.isabs(rp), os.path.exists(rp), os.path.basename(os.path.realpath(base)) == base)
+
+os.remove(x)
+os.remove(y)
+os.rmdir(os.path.join(base, 'sub'))
+os.rmdir(nested)
+os.rmdir(os.path.join(base, 'a'))
+os.rmdir(base)
+print(os.path.exists(base))

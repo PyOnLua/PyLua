@@ -10,9 +10,11 @@
 #include <unordered_set>
 #include <unordered_map>
 #include <filesystem>
+#include <thread>
 
 #ifdef _WIN32
 #include <windows.h>
+#include <io.h>
 #include <direct.h>
 #include <sys/utime.h>
 #include <sys/stat.h>
@@ -22,6 +24,7 @@
 #include <unistd.h>
 #include <utime.h>
 #include <sys/stat.h>
+#include <fcntl.h>
 #define MAX_PATH 4096     // 可执行文件路径缓冲上限（Win 侧由 windows.h 给出；g++ 下未定义即编译错）
 #endif
 
@@ -1730,6 +1733,159 @@ static Value os_rename(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (ec) pyl_os_error(vm, ec_errno(ec), arg_str(vm, args_base, 0, "rename"));
   return VAL_NONE;
 }
+// ---------------- os：Phase A 文件系统/熵源面 ----------------
+static Value os_makedirs(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  NA1();
+  Str* pdir = arg_str(vm, args_base, 0, "makedirs");
+  int64_t mode = 0777;
+  bool exist_ok = false;
+  if (nargs >= 2 && !v_is_none(ARG(1))) {
+    if (!v_as_int64(vm, ARG(1), &mode))
+      pyl_error(vm, EXC_TYPE, "makedirs: mode must be int, not %s", pyl_type_name(vm, ARG(1)));
+  }
+  if (nargs >= 3) exist_ok = v_truthy_raw(ARG(2));
+  if (kw) {
+    Value kv;
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "mode"), &kv) && !v_is_none(kv)) {
+      if (!v_as_int64(vm, kv, &mode))
+        pyl_error(vm, EXC_TYPE, "makedirs: mode must be int, not %s", pyl_type_name(vm, kv));
+    }
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "exist_ok"), &kv)) exist_ok = v_truthy_raw(kv);
+  }
+#ifdef _WIN32
+  fs::path fp(path_wide(pdir));
+#else
+  fs::path fp(path_narrow(pdir));
+#endif
+  CxxGuard<fs::path> gfp(vm, &fp);
+  std::error_code ec;
+  bool created = fs::create_directories(fp, ec);
+  if (ec) pyl_os_error(vm, ec_errno(ec), pdir);
+  if (!created) {  // 已存在（目录）——exist_ok=False 时 CPython 报 FileExistsError
+    if (!exist_ok) pyl_os_error(vm, EEXIST, pdir);
+    return VAL_NONE;
+  }
+#ifndef _WIN32
+  if (mode != 0777) (void)::chmod(fp.c_str(), (mode_t)mode);  // 建目录期权限（Win 由 ACL 决定，忽略 mode——CPython 同）
+#else
+  (void)mode;
+#endif
+  return VAL_NONE;
+}
+static Value os_realpath(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)nargs;
+  NA1();
+  Str* p = arg_str(vm, args_base, 0, "realpath");
+#ifdef _WIN32
+  fs::path fp(path_wide(p));
+#else
+  fs::path fp(path_narrow(p));
+#endif
+  CxxGuard<fs::path> gfp(vm, &fp);
+  std::error_code ec;
+  fs::path rp = fs::weakly_canonical(fp, ec);
+  if (ec) {  // 不存在路径：退到 absolute（CPython strict=False 同口径：不解析尾段符号链接）
+    ec.clear();
+    rp = fs::absolute(fp, ec);
+  }
+  if (ec) pyl_os_error(vm, ec_errno(ec), p);
+#ifdef _WIN32
+  std::string s = wide_result_u8(rp.wstring());
+#else
+  std::string s = narrow_result_u8(rp.string());
+#endif
+  CxxGuard<std::string> gs(vm, &s);
+  return v_ptrv(pyl_str_new(vm, s.data(), (uint32_t)s.size(), false));
+}
+static Value os_chmod(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)nargs;
+  NA2();
+  Str* p = arg_str(vm, args_base, 0, "chmod");
+  int64_t mode;
+  if (!v_as_int64(vm, ARG(1), &mode))
+    pyl_error(vm, EXC_TYPE, "chmod: mode must be int, not %s", pyl_type_name(vm, ARG(1)));
+#ifdef _WIN32
+  if (_wchmod(path_wide(p).c_str(), (int)mode) != 0)
+#else
+  if (::chmod(path_narrow(p).c_str(), (mode_t)mode) != 0)
+#endif
+    pyl_os_error(vm, errno, p);
+  return VAL_NONE;
+}
+static Value os_access(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)nargs;
+  NA2();
+  Str* p = arg_str(vm, args_base, 0, "access");
+  int64_t mode;
+  if (!v_as_int64(vm, ARG(1), &mode))
+    pyl_error(vm, EXC_TYPE, "access: mode must be int, not %s", pyl_type_name(vm, ARG(1)));
+#ifdef _WIN32
+  return _waccess(path_wide(p).c_str(), (int)mode) == 0 ? VAL_TRUE : VAL_FALSE;
+#else
+  return ::access(path_narrow(p).c_str(), (int)mode) == 0 ? VAL_TRUE : VAL_FALSE;
+#endif
+}
+static Value os_strerror(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)nargs;
+  NA1();
+  int64_t e;
+  if (!v_as_int64(vm, ARG(0), &e))
+    pyl_error(vm, EXC_TYPE, "strerror: errno must be int, not %s", pyl_type_name(vm, ARG(0)));
+  const char* s = strerror((int)e);
+  if (!s) s = "Unknown error";
+  return v_ptrv(pyl_str_new(vm, s, (uint32_t)strlen(s), false));
+}
+static Value os_cpu_count(VM& vm, uint32_t, int, Dict*) {
+  unsigned n = std::thread::hardware_concurrency();
+  return n ? pyl_int(vm, (int64_t)n) : VAL_NONE;
+}
+// 熵源：Win=RtlGenRandom（advapi32 动态载入，免链接项）；POSIX=/dev/urandom。
+static bool os_random_fill(uint8_t* p, uint32_t n) {
+#ifdef _WIN32
+  typedef BOOLEAN(WINAPI * RtlGenRandomFn)(PVOID, ULONG);
+  static RtlGenRandomFn fn = []() -> RtlGenRandomFn {
+    HMODULE h = LoadLibraryW(L"advapi32.dll");
+    return h ? (RtlGenRandomFn)GetProcAddress(h, "SystemFunction036") : nullptr;
+  }();
+  if (!fn) return false;
+  while (n) {
+    ULONG chunk = n > (1u << 30) ? (1u << 30) : n;
+    if (!fn(p, chunk)) return false;
+    p += chunk;
+    n -= chunk;
+  }
+  return true;
+#else
+  int fd = ::open("/dev/urandom", O_RDONLY);
+  if (fd < 0) return false;
+  uint32_t off = 0;
+  while (off < n) {
+    ssize_t r = ::read(fd, p + off, n - off);
+    if (r <= 0) {
+      if (r < 0 && errno == EINTR) continue;
+      ::close(fd);
+      return false;
+    }
+    off += (uint32_t)r;
+  }
+  ::close(fd);
+  return true;
+#endif
+}
+static Value os_urandom(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)nargs;
+  NA1();
+  int64_t n;
+  if (!v_as_int64(vm, ARG(0), &n) || n < 0)
+    pyl_error(vm, EXC_VALUE, "urandom: negative or non-integer size");
+  if (n > 0x7FFFFFF0ll) pyl_error(vm, EXC_OVERFLOW, "urandom: size too large");
+  Bytes* b = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + (size_t)n);
+  b->len = (uint32_t)n;
+  b->hash = 0;
+  if (n && !os_random_fill((uint8_t*)b->data, (uint32_t)n))
+    pyl_error(vm, EXC_IO, "urandom: no entropy source available");
+  return v_ptrv(b);
+}
 // os.path（Module 子对象）
 static fs::path osp_path(Str* p) {
 #ifdef _WIN32
@@ -2270,6 +2426,19 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, os, "mkdir", os_mkdir);
   mod_fn(vm, os, "rmdir", os_rmdir);
   mod_fn(vm, os, "rename", os_rename);
+  mod_fn(vm, os, "makedirs", os_makedirs);
+  mod_fn(vm, os, "realpath", os_realpath);
+  mod_fn(vm, os, "chmod", os_chmod);
+  mod_fn(vm, os, "access", os_access);
+  mod_fn(vm, os, "strerror", os_strerror);
+  mod_fn(vm, os, "cpu_count", os_cpu_count);
+  mod_fn(vm, os, "urandom", os_urandom);
+  {
+    dict_set_str(vm, os->globals, pyl_str_c(vm, "F_OK"), pyl_int(vm, 0));
+    dict_set_str(vm, os->globals, pyl_str_c(vm, "X_OK"), pyl_int(vm, 1));
+    dict_set_str(vm, os->globals, pyl_str_c(vm, "W_OK"), pyl_int(vm, 2));
+    dict_set_str(vm, os->globals, pyl_str_c(vm, "R_OK"), pyl_int(vm, 4));
+  }
   mod_fn(vm, os, "getpid", os_getpid);
   mod_fn(vm, os, "islink", os_islink);
   mod_fn(vm, os, "chdir", os_chdir);
