@@ -192,18 +192,21 @@ static Value dm_copy_sign(VM& vm, uint32_t ab, int na, Dict*) {
 // logical_invert（一元，无 ctx 溢出？有 ctx——IBM spec logical 族走 ctx prec）
 DM_UNARY(logical_invert, mpd_qinvert(r, dec_ptr(self), &mc, &st))
 
-// compare（→ int -1/0/1；NaN 信号语义——CPython compare 是 quiet？3.12：compare signals on NaN（InvalidOperation）——用 qcompare_signal）
+// compare（→ int -1/0/1；qNaN 安静返回 NaN，sNaN 信号 InvalidOperation）
 static Value dm_compare(VM& vm, uint32_t ab, int na, Dict* kw) {
   Value self = dm_self(vm, ab);
   RootScope scope(vm);  // 操作数的根进作用域
   OpSlots s = dm_ops(vm, scope, ab, na, 1, true);  // float 允许（比较精确）
   if (s.n < 1) pyl_error(vm, EXC_TYPE, "missing required argument");
   DecCtx* c = opt_ctx(vm, ab, na, kw, s.n + 1);
-  mpd_context_t mc = dec_mpdctx(c);
+  if (mpd_issnan(dec_ptr(self)) || mpd_issnan(s.m[0])) {
+    dec_signal_check(vm, c, MPD_Invalid_operation);
+    return dec_construct(vm, v_ptrv(pyl_str_c(vm, "NaN")), nullptr);
+  }
+  if (mpd_isnan(dec_ptr(self)) || mpd_isnan(s.m[0]))
+    return dec_construct(vm, v_ptrv(pyl_str_c(vm, "NaN")), nullptr);
   uint32_t st = 0;
   int cr = mpd_qcmp(dec_ptr(self), s.m[0], &st);
-  if (mpd_isnan(dec_ptr(self)) || mpd_isnan(s.m[0]))
-    st |= MPD_Invalid_operation;  // ordered-compare 信号语义（默认陷阱→raise）
   dec_signal_check(vm, c, st);
   return pyl_int(vm, cr);
 }
@@ -291,7 +294,7 @@ static Value dm_as_tuple(VM& vm, uint32_t ab, int, Dict*) {
     iv3[0] = pyl_int(vm, mpd_issigned(d) ? 1 : 0);
     Value dv = v_ptrv(pyl_new_tuple(vm, nullptr, 0));
     iv3[1] = dv;
-    Str* vs = pyl_str_c(vm, mpd_isnan(d) ? "n" : "F");
+    Str* vs = pyl_str_c(vm, mpd_issnan(d) ? "N" : (mpd_isnan(d) ? "n" : "F"));
     iv3[2] = v_ptrv(vs);
     t = pyl_new_tuple(vm, iv3, 3);
   } else {
@@ -481,14 +484,21 @@ static Value dm_copy(VM& vm, uint32_t ab, int, Dict*) {
   return dm_finish(vm, nullptr, r, st);
 }
 
-// from_float（类级：prim 类型 dict 挂载，无 self）
+// from_float（类方法：W_CLASSMETHOD 包装，arg 0 = cls，arg 1 = v）
 static Value dm_from_float(VM& vm, uint32_t ab, int na, Dict*) {
-  if (na != 1 || !v_is_double(dm_arg(vm, ab, 0)))
-    pyl_error(vm, EXC_TYPE, "from_float() takes one float argument");
-  Value r = dec_from_double_exact(vm, v_dbl(dm_arg(vm, ab, 0)));
-  PinGuard p(vm, r);
-  dec_signal_check(vm, nullptr, kSigBits[DEC_S_FLOATOP]);
-  return r;
+  if (na != 2)
+    pyl_error(vm, EXC_TYPE, "from_float() takes exactly one argument (%d given)", na > 0 ? na - 1 : 0);
+  Value v = dm_arg(vm, ab, 1);
+  if (v_is_double(v)) {
+    Value r = dec_from_double_exact(vm, v_dbl(v));
+    PinGuard p(vm, r);
+    dec_signal_check(vm, nullptr, kSigBits[DEC_S_FLOATOP]);
+    return r;
+  }
+  if (v_is_int(v) || (v_is_ptr(v) && (v_ptr(v)->tt == T_INT64 || v_ptr(v)->tt == T_BIGINT)))
+    return dec_construct(vm, v, nullptr);
+  pyl_error(vm, EXC_TYPE, "argument must be int or float");
+  return VAL_NONE;
 }
 
 }  // namespace
@@ -1120,7 +1130,7 @@ void rt_register_decimal_core(VM& vm) {
     {"compare_total_mag", dm_compare_total_mag}, {"conjugate", dm_conjugate},
     {"copy", dm_copy}, {"copy_abs", dm_copy_abs}, {"copy_negate", dm_copy_negate},
     {"copy_sign", dm_copy_sign}, {"exp", dm_exp}, {"fma", dm_fma},
-    {"from_float", dm_from_float}, {"is_canonical", dm_is_canonical},
+    {"is_canonical", dm_is_canonical},
     {"is_finite", dm_is_finite}, {"is_infinite", dm_is_infinite},
     {"is_nan", dm_is_nan}, {"is_qnan", dm_is_qnan}, {"is_signed", dm_is_signed},
     {"is_snan", dm_is_snan}, {"is_subnormal", dm_is_subnormal}, {"is_zero", dm_is_zero},
@@ -1169,8 +1179,21 @@ void rt_register_decimal_core(VM& vm) {
   };
   for (auto& e : kCtxMethods) dm_method(vm, PK_DECCTX, e.n, e.f);
 
-  // from_float：类级方法（prim 类型 dict——Decimal.from_float(0.1)）
-  pyl_reg_native(vm, vm.prim_types[PK_DECIMAL]->dict, "from_float", dm_from_float);
+  // from_float：类方法（W_CLASSMETHOD 包装，支持 Decimal.from_float 与 Decimal(1).from_float）
+  {
+    Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
+    n->name = nullptr;
+    n->name = pyl_str_c(vm, "from_float");
+    n->fn = dm_from_float;
+    n->user = nullptr;
+    Wrapper* w = (Wrapper*)gc_alloc(vm, T_WRAPPER, sizeof(Wrapper));
+    w->kind = W_CLASSMETHOD;
+    w->a = v_ptrv(n);
+    w->b = VAL_NONE;
+    w->c = VAL_NONE;
+    w->d = VAL_NONE;
+    dict_set_str(vm, vm.prim_types[PK_DECIMAL]->dict, n->name, v_ptrv(w));
+  }
 }
 
 }  // namespace pyl

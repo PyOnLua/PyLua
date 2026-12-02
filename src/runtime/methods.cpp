@@ -547,8 +547,10 @@ static Value m_str_startswith(VM& vm, uint32_t args_base, int nargs, Dict*) {
   find_window(s, vm, args_base, nargs, "startswith", true, &st, &en, &bs, &be);
   if (v_is_ptr(a) && v_ptr(a)->tt == T_TUPLE) {
     Tuple* tp = (Tuple*)v_ptr(a);
-    for (uint32_t i = 0; i < tp->len; i++)
+    for (uint32_t i = 0; i < tp->len; i++) {
+      as_str(vm, tp->items[i], "startswith");
       if (str_prefix_match_w(s, tp->items[i], true, st, en, bs, be)) return VAL_TRUE;
+    }
     return VAL_FALSE;
   }
   as_str(vm, a, "startswith");  // 非 str 且非 tuple → TypeError
@@ -562,8 +564,10 @@ static Value m_str_endswith(VM& vm, uint32_t args_base, int nargs, Dict*) {
   find_window(s, vm, args_base, nargs, "endswith", true, &st, &en, &bs, &be);
   if (v_is_ptr(a) && v_ptr(a)->tt == T_TUPLE) {
     Tuple* tp = (Tuple*)v_ptr(a);
-    for (uint32_t i = 0; i < tp->len; i++)
+    for (uint32_t i = 0; i < tp->len; i++) {
+      as_str(vm, tp->items[i], "endswith");
       if (str_prefix_match_w(s, tp->items[i], false, st, en, bs, be)) return VAL_TRUE;
+    }
     return VAL_FALSE;
   }
   as_str(vm, a, "endswith");
@@ -960,7 +964,10 @@ Str* str_format_impl(VM& vm, Str* s, uint32_t args_base, int nargs, Dict* kw) {
       i = j + 1;
       continue;
     }
-    if (s->data[i] == '}' && i + 1 < s->len && s->data[i + 1] == '}') { sb.putc1(vm, '}'); i += 2; continue; }
+    if (s->data[i] == '}') {
+      if (i + 1 < s->len && s->data[i + 1] == '}') { sb.putc1(vm, '}'); i += 2; continue; }
+      pyl_error(vm, EXC_VALUE, "Single '}' encountered in format string");
+    }
     sb.putc1(vm, s->data[i]);
     i++;
   }
@@ -1032,10 +1039,25 @@ static Value m_list_pop(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 static Value m_list_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "index");
-  (void)nargs;
   List* l = as_list(vm, MSELF, "index");
+  int64_t st = 0, en = (int64_t)l->size;
+  if (MNARG(2)) {
+    if (!v_as_int64(vm, MARG(2), &st))
+      pyl_error(vm, EXC_TYPE, "slice indices must be integers or have an __index__ method");
+    if (st < 0) st += l->size;
+    if (st < 0) st = 0;
+    if (st > (int64_t)l->size) st = l->size;
+  }
+  if (MNARG(3)) {
+    if (!v_as_int64(vm, MARG(3), &en))
+      pyl_error(vm, EXC_TYPE, "slice indices must be integers or have an __index__ method");
+    if (en < 0) en += l->size;
+    if (en < 0) en = 0;
+    if (en > (int64_t)l->size) en = l->size;
+  }
   PinGuard pe(vm, VAL_NONE);
-  for (uint32_t i = 0; i < l->size; i++) {  // nokeep: 每轮只产出布尔（pyl_eq），本轮不入表
+  for (int64_t i = st; i < en; i++) {  // nokeep: 每轮只产出布尔（pyl_eq），本轮不入表
+    if ((uint32_t)i >= l->size) break;
     Value elem = l->items[i];
     pe.rebind(elem);
     if (pyl_eq(vm, elem, MARG(1))) return pyl_int(vm, i);
@@ -1350,10 +1372,29 @@ static Value m_dict_update(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     while (true) {
       KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
       if (!ig.next(&kv)) break;
-      if (!(v_is_ptr(kv) && v_ptr(kv)->tt == T_TUPLE && ((Tuple*)v_ptr(kv))->len == 2))
-        pyl_error(vm, EXC_TYPE, "update expects (k, v) pairs");
-      Tuple* t = (Tuple*)v_ptr(kv);
-      dict_set(vm, d, t->items[0], t->items[1]);
+      if (v_is_ptr(kv) && v_ptr(kv)->tt == T_TUPLE && ((Tuple*)v_ptr(kv))->len == 2) {
+        Tuple* t = (Tuple*)v_ptr(kv);
+        Value k = t->items[0], v = t->items[1];
+        PinGuard pk(vm, k), pv(vm, v);
+        dict_set(vm, d, k, v);
+      } else if (v_is_ptr(kv) && v_ptr(kv)->tt == T_LIST && ((List*)v_ptr(kv))->size == 2) {
+        List* lst = (List*)v_ptr(kv);
+        Value k = lst->items[0], v = lst->items[1];
+        PinGuard pk(vm, k), pv(vm, v);
+        dict_set(vm, d, k, v);
+      } else {
+        IterGuard ig2(vm, kv);
+        Value k = VAL_UNDEF, v = VAL_UNDEF, extra;
+        if (!ig2.next(&k))
+          pyl_error(vm, EXC_VALUE, "dictionary update sequence element has length 0; 2 is required");
+        PinGuard pk(vm, k);
+        if (!ig2.next(&v))
+          pyl_error(vm, EXC_VALUE, "dictionary update sequence element has length 1; 2 is required");
+        PinGuard pv(vm, v);
+        if (ig2.next(&extra))
+          pyl_error(vm, EXC_VALUE, "dictionary update sequence element has length > 2; 2 is required");
+        dict_set(vm, d, k, v);
+      }
     }
   }
   }  // MNARG(1) 位置实参分支收口
@@ -1807,9 +1848,23 @@ static Value m_mv_cast(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 // ---------------- tuple / generator ----
 static Value m_tuple_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "index");
-  (void)nargs;
   Tuple* t = (Tuple*)v_ptr(MSELF);
-  for (uint32_t i = 0; i < t->len; i++)  // nokeep: 每轮只产出布尔（pyl_eq），本轮不入表
+  int64_t st = 0, en = (int64_t)t->len;
+  if (MNARG(2)) {
+    if (!v_as_int64(vm, MARG(2), &st))
+      pyl_error(vm, EXC_TYPE, "slice indices must be integers or have an __index__ method");
+    if (st < 0) st += t->len;
+    if (st < 0) st = 0;
+    if (st > (int64_t)t->len) st = t->len;
+  }
+  if (MNARG(3)) {
+    if (!v_as_int64(vm, MARG(3), &en))
+      pyl_error(vm, EXC_TYPE, "slice indices must be integers or have an __index__ method");
+    if (en < 0) en += t->len;
+    if (en < 0) en = 0;
+    if (en > (int64_t)t->len) en = t->len;
+  }
+  for (int64_t i = st; i < en; i++)  // nokeep: 每轮只产出布尔（pyl_eq），本轮不入表
     if (pyl_eq(vm, t->items[i], MARG(1))) return pyl_int(vm, i);
   pyl_error(vm, EXC_VALUE, "tuple.index(x): x not in tuple");
 }
@@ -3087,17 +3142,20 @@ static Value m_dict_fromkeys(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs < 2)
     pyl_error(vm, EXC_TYPE, "fromkeys expected at least 1 argument, got %d", nargs - 1 < 0 ? 0 : nargs - 1);
   Value fill = nargs >= 3 ? ARG(2) : VAL_NONE;
-  Rooted<Dict*> d(vm, pyl_new_dict(vm));
   PinGuard pf(vm, fill);
+  bool is_base = v_is_ptr(ARG(0)) && v_ptr(ARG(0)) == (GCObject*)vm.prim_types[PK_DICT];
+  Value obj = is_base ? v_ptrv(pyl_new_dict(vm)) : pyl_call(vm, ARG(0), nullptr, 0);
+  PinGuard po(vm, obj);
   IterGuard ig(vm, ARG(1));
   Value k;
   while (true) {
     KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
     if (!ig.next(&k)) break;
     PinGuard pk(vm, k);
-    dict_set(vm, d, k, fill);
+    if (is_base) dict_set(vm, (Dict*)v_ptr(obj), k, fill);
+    else pyl_setitem(vm, obj, k, fill);
   }
-  return v_ptrv(d);
+  return obj;
 }
 
 // 槽位转发器 + 方法蹦床挂进 dict / list / tuple / set 的类字典（一次，随方法表登记）

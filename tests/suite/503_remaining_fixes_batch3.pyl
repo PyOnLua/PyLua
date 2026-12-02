@@ -1,0 +1,130 @@
+# 503: remaining fixes batch 3 (super(cls), __all__, json default, re.sub/match, decimal, array/list/tuple/dict/str, contextlib)
+import array
+import contextlib
+import decimal
+import json
+import os
+import re
+import sys
+
+# 1. super(cls) single-arg form
+class A:
+    def who(self):
+        return 'A'
+
+class B(A):
+    def who(self):
+        return 'B->' + super(B).who()
+
+sp_unbound = super(B)
+assert sp_unbound.__thisclass__ is B
+assert sp_unbound.__self__ is None
+assert B().who() == 'B->A'
+
+# 2. from <mod> import * respects __all__
+td = 'build/_tmp_503'
+if not os.path.exists(td):
+    os.mkdir(td)
+sys.path.insert(0, td)
+try:
+    with open(os.path.join(td, '_t503_all_ok.pyl'), 'w', encoding='utf-8') as f:
+        f.write("__all__ = ['pub', '_priv']\npub = 1\n_priv = 2\nhidden = 3\n")
+    ns = {}
+    exec('from _t503_all_ok import *', ns)
+    assert ns['pub'] == 1 and ns['_priv'] == 2 and 'hidden' not in ns
+
+    with open(os.path.join(td, '_t503_all_bad.pyl'), 'w', encoding='utf-8') as f:
+        f.write("__all__ = [123]\n")
+    try:
+        exec('from _t503_all_bad import *', {})
+        assert False
+    except TypeError:
+        pass
+finally:
+    sys.path.remove(td)
+    for fn in os.listdir(td):
+        p = os.path.join(td, fn)
+        if os.path.isfile(p):
+            os.remove(p)
+    try:
+        os.rmdir(td)
+    except OSError:
+        pass
+
+# 3. json.dumps(default=...) accepts bound method & callable instance
+class Box:
+    def __init__(self, v):
+        self.v = v
+
+class EncoderHelper:
+    def encode(self, obj):
+        return {'box': obj.v}
+
+class CallableEnc:
+    def __call__(self, obj):
+        return ['box', obj.v]
+
+assert json.dumps(Box(7), default=EncoderHelper().encode) == '{"box":7}'
+assert json.dumps(Box(8), default=CallableEnc()) == '["box",8]'
+
+# 4. re.sub callback type check + Match.start/end/span named groups
+try:
+    re.sub('a', lambda m: b'b', 'a')
+    assert False
+except TypeError:
+    pass
+
+m = re.search('(?P<word>[a-z]+)', '123abc456')
+assert m.start('word') == 3
+assert m.end('word') == 6
+assert m.span('word') == (3, 6)
+try:
+    m.start('missing')
+    assert False
+except IndexError:
+    pass
+
+# 5. Decimal sNaN as_tuple, qNaN compare, from_float classmethod
+assert decimal.Decimal('sNaN').as_tuple() == (0, (), 'N')
+assert decimal.Decimal('NaN').compare(decimal.Decimal('1')).is_nan()
+assert decimal.Decimal.from_float(0.5) == decimal.Decimal('0.5')
+assert decimal.Decimal(1).from_float(0.5) == decimal.Decimal('0.5')
+assert decimal.Decimal.from_float(3) == decimal.Decimal('3')
+
+# 6. array.index start/stop validation
+arr = array.array('i', [1, 2, 3, 2])
+assert arr.index(2, 2, 4) == 3
+try:
+    arr.index(2, 'bad')
+    assert False
+except TypeError:
+    pass
+
+# 7. str.startswith tuple element check, str.format lone '}', list/tuple index start/stop, dict.update/fromkeys
+try:
+    'abc'.startswith((123,))
+    assert False
+except TypeError:
+    pass
+
+try:
+    '}'.format()
+    assert False
+except ValueError:
+    pass
+
+assert [1, 2, 3, 2].index(2, 2, 4) == 3
+assert (1, 2, 3, 2).index(2, 2, 4) == 3
+
+d = {}
+d.update([['a', 1], ('b', 2)])
+assert d == {'a': 1, 'b': 2}
+
+class MyDict(dict):
+    pass
+
+md = MyDict.fromkeys(['x', 'y'], 9)
+assert isinstance(md, MyDict)
+assert md == {'x': 9, 'y': 9}
+
+print('503 ok')

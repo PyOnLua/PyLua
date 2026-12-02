@@ -1316,6 +1316,7 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
       }
       if (ctx.has_default) {
         Value dv = pyl_call(vm, ctx.deflt, &v, 1);
+        scope.keep(dv);
         // 钩子产物不再过钩子（CPython 语义——防自返回死循环）；仍不可序列化则 TypeError
         ctx.has_default = false;
         out = json_to_yy(vm, doc, dv, depth + 1, ctx);
@@ -1338,9 +1339,20 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (kw) {
     Value v;
     if (dict_get_str(vm, kw, pyl_str_c(vm, "default"), &v) && !v_is_none(v)) {
-      if (!v_is_ptr(v) || (v_ptr(v)->tt != T_FUNCTION && v_ptr(v)->tt != T_NATIVE &&
-                           v_ptr(v)->tt != T_TYPE))  // T_TYPE：str/int 等类型可构造调用
-        pyl_error(vm, EXC_TYPE, "default must be callable");
+      bool ok = false;
+      if (v_is_ptr(v)) {
+        switch (v_ptr(v)->tt) {
+          case T_NATIVE: case T_FUNCTION: case T_BOUND: case T_TYPE: case T_LRU:
+            ok = true; break;
+          case T_WRAPPER:
+            ok = ((Wrapper*)v_ptr(v))->kind == W_STATICMETHOD; break;
+          case T_INSTANCE:
+            ok = type_find_attr(vm, ((Instance*)v_ptr(v))->type, pyl_str_c(vm, "__call__")) != VAL_UNDEF;
+            break;
+          default: break;
+        }
+      }
+      if (!ok) pyl_error(vm, EXC_TYPE, "default must be callable");
       ctx.deflt = v;
       ctx.has_default = true;
       pdef.rebind(v);

@@ -149,6 +149,5 @@ class ExitStack:
         if err is not None:
             raise err
         return received and suppressed
-        return received and suppressed
     def close(self):
         self.__exit__(None, None, None)
