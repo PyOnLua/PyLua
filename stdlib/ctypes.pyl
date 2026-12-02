@@ -403,10 +403,13 @@ def _ensure_layout(cls):
 
 
 def _build_type(cls, lay):
-    tbox, taddr, tsize, talign, toffs = _ctypes.make_struct(
-        lay["kinds"], lay["offs"], lay["size"], lay["align"])
-    if tsize != lay["size"] or talign != lay["align"] or toffs != lay["offs"]:
-        raise RuntimeError("layout mismatch for " + cls.__name__)
+    if lay["kinds"]:
+        tbox, taddr, tsize, talign, toffs = _ctypes.make_struct(
+            lay["kinds"], lay["offs"], lay["size"], lay["align"])
+        if tsize != lay["size"] or talign != lay["align"] or toffs != lay["offs"]:
+            raise RuntimeError("layout mismatch for " + cls.__name__)
+    else:
+        tbox, taddr = None, 0
     lay["taddr"] = taddr
     lay["tbox"] = tbox
     lay["cls"] = cls  # 属主标记：区分"自身缓存"与"经 mro 继承的基类布局"
@@ -619,7 +622,7 @@ def _union_layout(cls):
         return base  # 布局即基类布局（字段属性已在基类注入，子类经 mro 直接可得）
     members = (base["fields"] if base is not None else []) + new_members
     names = []      # 本类新增字段名（property 注入）
-    all_names = list(base["all"]) if base is not None else []  # 位置/关键字初始化含基类成员
+    all_names = []  # 位置/关键字初始化含基类成员（由下方 members 循环统一收集）
     finfo = dict(base["finfo"]) if base is not None else {}
     max_size = 0
     max_align = 1
@@ -627,6 +630,15 @@ def _union_layout(cls):
     for ent in members:
         fname, ft = ent[0], ent[1]
         s, a, spec, wrap = _field_size_align(ft)
+        bw = 0
+        if len(ent) == 3:
+            bw = ent[2]
+            if not isinstance(bw, int) or isinstance(bw, bool):
+                raise TypeError("bit width must be an integer")
+            if getattr(ft, "_kind_", None) not in (_K_I8, _K_U8, _K_I16, _K_U16, _K_I32, _K_U32, _K_I64, _K_U64):
+                raise TypeError("bit fields not allowed for type " + getattr(ft, "__name__", str(ft)))
+            if bw <= 0 or bw > s * 8:
+                raise ValueError("number of bits invalid for bit field")
         if s > max_size:
             max_size = s
         if a > max_align:
@@ -634,7 +646,7 @@ def _union_layout(cls):
         if best is None or a > best[0] or (a == best[0] and s > best[1]):
             best = (a, s, spec)
         if fname:
-            finfo[fname] = (0, spec, wrap, 0, 0, ft)
+            finfo[fname] = (0, spec, wrap, 0, bw, ft)
             all_names.append(fname)
     for ent in new_members:
         if ent[0]:
@@ -642,15 +654,20 @@ def _union_layout(cls):
     size = _align_to(max_size, max_align)
     # ffi 表示：[最大对齐成员, u8 填充数组]（accumulate 凑出 size/align；成员 0 偏移
     # 是我们自己的 finfo——与 libffi 元素偏移无关）
-    kinds = [best[2]]
-    offs = [0]
-    pad = size - _align_to(best[1], best[0])
-    pad_cls = None
-    if pad > 0:
-        pad_cls = _mk_array(c_ubyte, pad)
-        play = getattr(pad_cls, "_layout_")
-        kinds.append(play["taddr"])
-        offs.append(_align_to(best[1], best[0]))
+    if best is None:
+        kinds = []
+        offs = []
+        pad_cls = None
+    else:
+        kinds = [best[2]]
+        offs = [0]
+        pad = size - _align_to(best[1], best[0])
+        pad_cls = None
+        if pad > 0:
+            pad_cls = _mk_array(c_ubyte, pad)
+            play = getattr(pad_cls, "_layout_")
+            kinds.append(play["taddr"])
+            offs.append(_align_to(best[1], best[0]))
     lay = {"size": size, "align": max_align, "names": names, "all": all_names,
            "finfo": finfo, "kinds": kinds, "offs": offs, "fields": members,
            "declared": declared, "union": True}
