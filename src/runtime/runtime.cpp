@@ -1827,6 +1827,7 @@ static Value n_input(VM& vm, uint32_t args_base, int nargs, Dict*) {
     sb.free_buf(vm);
     pyl_error(vm, EXC_EOF, "EOF when reading a line");
   }
+  if (sb.len > 0 && sb.p[sb.len - 1] == '\r') sb.len--;
   Value _sb_r = v_ptrv(sb.finish(vm, false));
   pyl_sb_unregister(vm, &sb);
   return _sb_r;

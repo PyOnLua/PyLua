@@ -415,6 +415,51 @@ def _build_type(cls, lay):
     return lay
 
 
+def _write_ptr_elem(owner, keep_attr, key, addr, ft, v):
+    """统一写入 c_char_p / c_wchar_p / _Pointer 到字段或数组/指针槽并维护保活。"""
+    kf = getattr(owner, keep_attr, None)
+    if v is None:
+        _ctypes.setfield(addr, 0, _K_PTR, None)
+        if kf is not None and key in kf:
+            del kf[key]
+        return
+    if ft is c_char_p:
+        if isinstance(v, (bytes, bytearray)):
+            box, a = _ctypes.make_bytes_box(bytes(v))
+            keep_v = box
+        else:
+            a = _raw_of(v)
+            if a is None:
+                raise TypeError("incompatible assign to c_char_p")
+            keep_v = v
+        _ctypes.setfield(addr, 0, _K_PTR, a)
+    elif ft is c_wchar_p:
+        if isinstance(v, str):
+            box, a = _ctypes.make_wstr_box(v)
+            keep_v = box
+        else:
+            a = _raw_of(v)
+            if a is None:
+                raise TypeError("incompatible assign to c_wchar_p")
+            keep_v = v
+        _ctypes.setfield(addr, 0, _K_PTR, a)
+    else:
+        a = _raw_of(v)
+        if a is None:
+            raise TypeError("incompatible assign to pointer")
+        _ctypes.setfield(addr, 0, _K_PTR, a)
+        if isinstance(v, _ByRef):
+            keep_v = v._obj
+        elif isinstance(v, _Pointer):
+            keep_v = (v, getattr(v, "_keep", None))
+        else:
+            keep_v = v
+    if kf is None:
+        kf = {}
+        setattr(owner, keep_attr, kf)
+    kf[key] = keep_v
+
+
 def _inject_fields(cls, lay):
     finfo = lay["finfo"]
 
@@ -466,6 +511,12 @@ def _inject_fields(cls, lay):
                     kf[_o] = (v, getattr(v, "_keep", None))
                 else:
                     kf[_o] = v
+        elif ftype is c_char_p or ftype is c_wchar_p:
+            def g(self, _o=off, _k=spec):
+                return _ctypes.getfield(self._addr, _o, _k)
+
+            def s(self, v, _o=off, _t=ftype):
+                _write_ptr_elem(self, "_keep_fields", _o, self._addr + _o, _t, v)
         elif wrap is not None:
             def g(self, _o=off, _w=wrap):
                 return _w(None, _addr=self._addr + _o, _box=self._box)
@@ -686,6 +737,13 @@ class _Array(_CData, _ArrayTypeMarker):
         a, off, wrap, ec = self._elem_info(i)
         if wrap is not None:
             return wrap(None, _addr=a, _box=self._box)
+        if isinstance(ec, type) and issubclass(ec, _Pointer):
+            r = _ctypes.getfield(a, 0, _K_PTR)
+            p = ec(None if r == 0 else r)
+            ke = getattr(self, "_keep_elems", None)
+            if ke is not None and off in ke:
+                p._keep = ke[off]
+            return p
         return ec._conv_out(_ctypes.getfield(a, 0, ec._kind_))
 
     def __setitem__(self, i, v):
@@ -693,6 +751,9 @@ class _Array(_CData, _ArrayTypeMarker):
         if wrap is not None:
             tgt = wrap(None, _addr=a, _box=self._box)
             _copy_into(tgt, v)
+            return
+        if ec is c_char_p or ec is c_wchar_p or (isinstance(ec, type) and issubclass(ec, _Pointer)):
+            _write_ptr_elem(self, "_keep_elems", off, a, ec, v)
             return
         _ctypes.setfield(a, 0, ec._kind_, ec._conv_in(v))
 
@@ -807,6 +868,13 @@ class _Pointer(_CData):
         if lay is not None:
             return rc(None, _addr=r + i * lay["size"], _box=(self._box, getattr(self, "_keep", None)))
         a = r + i * rc._size_
+        if isinstance(rc, type) and issubclass(rc, _Pointer):
+            pv = _ctypes.getfield(a, 0, _K_PTR)
+            p = rc(None if pv == 0 else pv)
+            ke = getattr(self, "_keep_elems", None)
+            if ke is not None and i in ke:
+                p._keep = ke[i]
+            return p
         return rc._conv_out(_ctypes.getfield(a, 0, rc._kind_))
 
     def __setitem__(self, i, v):
@@ -821,7 +889,11 @@ class _Pointer(_CData):
             tgt = rc(None, _addr=r + i * lay["size"], _box=(self._box, getattr(self, "_keep", None)))
             _copy_into(tgt, v)
             return
-        _ctypes.setfield(r + i * rc._size_, 0, rc._kind_, rc._conv_in(v))
+        a = r + i * rc._size_
+        if rc is c_char_p or rc is c_wchar_p or (isinstance(rc, type) and issubclass(rc, _Pointer)):
+            _write_ptr_elem(self, "_keep_elems", i, a, rc, v)
+            return
+        _ctypes.setfield(a, 0, rc._kind_, rc._conv_in(v))
 
 
 def POINTER(t):
@@ -907,7 +979,7 @@ class _FuncPtr(object):
         self._addr = addr
         self._lib = lib
         self._name = name
-        self.argtypes = ()
+        self._argtypes = ()
         self.restype = c_int  # CPython 默认：c_int
         # 固定参/返回值 spec 缓存（B2）：argtypes/restype 常在创建后被整体重绑，
         # 元组不可变重绑必换对象——用对象同一性判缓存失效
@@ -916,8 +988,19 @@ class _FuncPtr(object):
         self._rs_key = None
         self._rspec = _K_VOID
 
+    @property
+    def argtypes(self):
+        return self._argtypes
+
+    @argtypes.setter
+    def argtypes(self, v):
+        self._argtypes = () if v is None else tuple(v)
+        self._ats_key = None
+
     def __call__(self, *args):
-        ats = self.argtypes
+        ats = self._argtypes
+        if len(args) < len(ats):
+            raise TypeError("this function takes at least %d arguments (%d given)" % (len(ats), len(args)))
         if self._ats_key is not ats:
             self._spec_fixed = [_spec_of(t) for t in ats]
             self._ats_key = ats

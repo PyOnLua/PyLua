@@ -587,10 +587,10 @@ async def open_stream(host, port, encoding=None, errors='strict'):
 #     await tg.join()
 # 语义：任一任务失败 → cancel 其余兄弟，全部结束后抛 ExceptionGroup（join 文档串
 # 同口径；旧注"失败不中断兄弟"为取消基建落地前的陈迹）
-class ExceptionGroup(Exception):
-    """异常组（3.11 内建类的脚本级对应物；无 except* 语法——常规 except 捕获）"""
+_BuiltinExceptionGroup = ExceptionGroup
+class ExceptionGroup(_BuiltinExceptionGroup):
     def __init__(self, message, exceptions):
-        Exception.__init__(self, message)
+        _BuiltinExceptionGroup.__init__(self, message, exceptions)
         self.message = message
         self.exceptions = list(exceptions)
     def __str__(self):
@@ -607,7 +607,7 @@ class TaskGroup:
         self._joined = False
     def create_task(self, coro):
         """登记并启动子任务（未 join 前至少创建一个，否则 join 为空转）"""
-        t = self._loop.create_task(coro) if hasattr(self._loop, 'create_task') else create_task(coro)
+        t = self._loop.create_task(coro) if hasattr(self._loop, 'create_task') else Task(coro, loop=self._loop)
         self._tasks.append(t)
         return t
     async def join(self):
@@ -635,6 +635,12 @@ class TaskGroup:
             t.add_done_callback(_mk(t))
         if state['left'] == 0:                     # 空组直接放行
             done_fut.set_result(None)
-        await done_fut
+        try:
+            await done_fut
+        except BaseException:
+            for t in self._tasks:
+                if not t.done():
+                    t.cancel()
+            raise
         if self._errors:
             raise ExceptionGroup('unhandled errors in a TaskGroup', self._errors)

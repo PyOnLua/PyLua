@@ -5,15 +5,22 @@ class socket:
         self.fd = fd
         self._closed = fd is None
     def connect(self, host, port):
+        if not self._closed and self.fd is not None:
+            self.close()
         self.fd = __sock_connect(host, port)
         self._closed = False
     def fileno(self):
-        return self.fd
+        return -1 if self._closed or self.fd is None else self.fd
+    def _chk(self):
+        if self._closed or self.fd is None:
+            raise OSError('Bad file descriptor')
     def send(self, data):
         """发一次（str 以 UTF-8 字节）→ 实发字节数"""
+        self._chk()
         return __sock_send(self.fd, data)
     def sendall(self, data):
         """发全部（分次补齐）；str 自动 UTF-8 化"""
+        self._chk()
         if isinstance(data, str):
             data = data.encode()
         total = 0
@@ -27,15 +34,18 @@ class socket:
         return None
     def recv(self, size=4096):
         """收至多 size 字节 → bytes；b'' = 对端关闭"""
+        self._chk()
         return __sock_recv(self.fd, size)
     def accept(self):
         """阻塞等连接 → 新 socket（服务端；先经模块级 listen() 建监听套接字）"""
+        self._chk()
         return socket(__sock_accept(self.fd))
     def close(self):
         if not self._closed and self.fd is not None:
-            __sock_close(self.fd)
+            fd = self.fd
             self._closed = True
             self.fd = None
+            __sock_close(fd)
     def __enter__(self):
         return self
     def __exit__(self, *exc):

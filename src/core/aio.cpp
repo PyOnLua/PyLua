@@ -297,6 +297,10 @@ void posix_dispatch_ready(AioState& st, Watcher* w) {
   } else if (w->op == OP_ACCEPT) {
     int c = accept(fd, nullptr, nullptr);
     if (c >= 0) {
+#ifdef SO_NOSIGPIPE
+      int nosig = 1;
+      setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+#endif
       int fl = fcntl(c, F_GETFL, 0);
       fcntl(c, F_SETFL, fl | O_NONBLOCK);
       ev_push(st, w->token, 0, std::to_string(c));
@@ -1013,6 +1017,12 @@ int pyl_net_listen(const char* host, int port, int* out_port) {
 }
 int pyl_net_accept(int lfd) {
   int fd = (int)accept(NET_SOCK(lfd), nullptr, nullptr);
+#ifdef SO_NOSIGPIPE
+  if (fd >= 0) {
+    int nosig = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+  }
+#endif
   return fd < 0 ? -1 : fd;  // INVALID_SOCKET 截断 → -1
 }
 

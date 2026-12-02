@@ -427,30 +427,37 @@ Value dec_arith(VM& vm, Op op, Value a, Value b) {
 
   DecCtx* c = dec_ctx_current(vm);
   mpd_context_t mc = dec_mpdctx(c);
-  mpd_t* r = dec_mpd_new_checked(vm);
+  struct MpdPairHold {
+    mpd_t* p1 = nullptr;
+    mpd_t* p2 = nullptr;
+    ~MpdPairHold() { dec_free_mpd(p1); dec_free_mpd(p2); }
+  } hold;
+  CxxGuard<MpdPairHold> ghold(vm, &hold);
+  mpd_t* r = nullptr;
   uint32_t status = 0;
-  switch (op) {
-    case OP_ADD: mpd_qadd(r, L, R, &mc, &status); break;
-    case OP_SUB: mpd_qsub(r, L, R, &mc, &status); break;
-    case OP_MUL: mpd_qmul(r, L, R, &mc, &status); break;
-    case OP_DIV: mpd_qdiv(r, L, R, &mc, &status); break;
-    case OP_POW: mpd_qpow(r, L, R, &mc, &status); break;
-    case OP_IDIV:
-    case OP_MOD: {
-      // 🔴 IBM spec 语义——divide-integer 截断向零、余数符号随被除数
-      mpd_t* q = dec_mpd_new_checked(vm);
-      mpd_t* rr = dec_mpd_new_checked(vm);
-      uint32_t st2 = 0;
-      mpd_qdivmod(q, rr, L, R, &mc, &st2);
-      if (op == OP_IDIV) { mpd_del(rr); mpd_del(r); r = q; }
-      else { mpd_del(q); mpd_del(r); r = rr; }
-      status |= st2;
-      break;
+  if (op == OP_IDIV || op == OP_MOD) {
+    // 🔴 IBM spec 语义——divide-integer 截断向零、余数符号随被除数
+    hold.p1 = dec_mpd_new_checked(vm);
+    hold.p2 = dec_mpd_new_checked(vm);
+    uint32_t st2 = 0;
+    mpd_qdivmod(hold.p1, hold.p2, L, R, &mc, &st2);
+    if (op == OP_IDIV) { r = hold.p1; hold.p1 = nullptr; }
+    else { r = hold.p2; hold.p2 = nullptr; }
+    status |= st2;
+  } else {
+    hold.p1 = dec_mpd_new_checked(vm);
+    switch (op) {
+      case OP_ADD: mpd_qadd(hold.p1, L, R, &mc, &status); break;
+      case OP_SUB: mpd_qsub(hold.p1, L, R, &mc, &status); break;
+      case OP_MUL: mpd_qmul(hold.p1, L, R, &mc, &status); break;
+      case OP_DIV: mpd_qdiv(hold.p1, L, R, &mc, &status); break;
+      case OP_POW: mpd_qpow(hold.p1, L, R, &mc, &status); break;
+      default:
+        pyl_error(vm, EXC_TYPE, "unsupported operand type(s) for %s: 'decimal.Decimal'",
+                  dec_arith_name(op));
     }
-    default:
-      mpd_del(r);
-      pyl_error(vm, EXC_TYPE, "unsupported operand type(s) for %s: 'decimal.Decimal'",
-                dec_arith_name(op));
+    r = hold.p1;
+    hold.p1 = nullptr;
   }
   Value rv = dec_wrap(vm, r);
   scope.keep(rv);  // 产物过信号检查（dict_set/raise 可重入 GC）
@@ -477,12 +484,20 @@ Value dec_divmod(VM& vm, Value a, Value b) {
   else { L = dec_ptr(va); R = dec_ptr(b); }
   DecCtx* c = dec_ctx_current(vm);
   mpd_context_t mc = dec_mpdctx(c);
-  mpd_t* q = dec_mpd_new_checked(vm);
-  mpd_t* r = dec_mpd_new_checked(vm);
+  struct MpdDivHold {
+    mpd_t* q = nullptr;
+    mpd_t* r = nullptr;
+    ~MpdDivHold() { dec_free_mpd(q); dec_free_mpd(r); }
+  } hold;
+  CxxGuard<MpdDivHold> ghold(vm, &hold);
+  hold.q = dec_mpd_new_checked(vm);
+  hold.r = dec_mpd_new_checked(vm);
   uint32_t status = 0;
-  mpd_qdivmod(q, r, L, R, &mc, &status);  // IBM spec 截断语义（勿做 Python floor 修正）
+  mpd_qdivmod(hold.q, hold.r, L, R, &mc, &status);  // IBM spec 截断语义（勿做 Python floor 修正）
+  mpd_t* q = hold.q; hold.q = nullptr;
   Value qv = dec_wrap(vm, q);
   scope.keep(qv);
+  mpd_t* r = hold.r; hold.r = nullptr;
   Value rv = dec_wrap(vm, r);
   scope.keep(rv);
   dec_signal_check(vm, c, status);

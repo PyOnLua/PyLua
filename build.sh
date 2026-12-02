@@ -12,6 +12,7 @@
 # strip build/pylua.exe          # 去 debug 段+符号表
 # objcopy --strip-debug build/pylua.exe   # 只去调试信息，保留符号表
 set -e
+set -o pipefail
 cd "$(dirname "$0")"
 
 CXX="${CXX:-g++}"
@@ -81,7 +82,7 @@ rm -rf build/obj
 mkdir -p build/obj
 # v0.15 stdlib 文件库发现位：脚本标准库源头 = 仓库 stdlib/（每模块一个 .pyl）；
 # 构建后拷入 build/Lib——可执行经 <exe>/Lib 槽命中（CWD 无关），部署=可执行+Lib 同放
-mkdir -p build/Lib && cp stdlib/*.pyl build/Lib/
+mkdir -p build/Lib && rm -f build/Lib/*.pyl build/Lib/*.plc && cp stdlib/*.pyl build/Lib/
 
 # ---- yyjson 0.13.0（C 库；两文件直接检入 → SHA256 锁定 → C 编译器编为 .o）----
 # 2026-11-21 弃"tarball+构建期解压"形态（提取线 strip 错位曾长期被 build/ 残留
@@ -290,9 +291,11 @@ MSVC 暂不支持（存量不兼容）；限 GCC/Clang（MinGW-w64 验证）。
 EOF
 
 # ---- 嵌入示例门禁（编译 + 运行；链接 build/libpylua.a 兼作静态库门禁）----
+DEMO_STATIC=""
+if [ "$MINGW" = 1 ]; then DEMO_STATIC="-static-libgcc -static-libstdc++"; fi
 for demo in embed_demo stlconv_demo trycall_demo asyncio_embed_demo asyncio_host_demo vmcycle_demo apiguard_demo; do
   $CXX $CXXFLAGS $INC -o "build/$demo" "examples/$demo.cpp" \
-      build/libpylua.a $MIM_LIB $NET_LIBS -static-libgcc -static-libstdc++
+      build/libpylua.a $MIM_LIB $NET_LIBS $DEMO_STATIC
   "./build/$demo" | grep -q "OK" && echo "example $demo: OK"
 done
 

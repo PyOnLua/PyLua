@@ -27,7 +27,10 @@ class _GeneratorContextManager:
     def __init__(self, gen):
         self._gen = gen
     def __enter__(self):
-        return next(self._gen)
+        try:
+            return next(self._gen)
+        except StopIteration:
+            raise RuntimeError("generator didn't yield")
     def __exit__(self, et, ev, tb):
         if et is None:
             try:
@@ -45,7 +48,7 @@ class _GeneratorContextManager:
             if e is ev:
                 return False
             raise
-        return True  # 吞后又 yield（应再抛 StopIteration 的误用形态）按抑制处理
+        return True
 
 def contextmanager(fn):
     def wrapper(*a, **kw):
@@ -88,33 +91,46 @@ class nullcontext:
 class ExitStack:
     """多上下文动态组合 + 退出回调栈（LIFO）。"""
     def __init__(self):
-        self._cbs = []  # [(is_cm, fn)]：is_cm=True → 调 __exit__(et,ev,tb)；否则回调 cb(*a)
+        self._cbs = []  # [(kind, fn)]：1=CM.__exit__(et,ev,tb)；2=3参exit(et,ev,tb)；0=callback(*a,**kw)
         self._args = []
     def __enter__(self):
         return self
     def push(self, x):
-        self._cbs.append(x)
-        self._args.append(((), {}))  # 统一 (args, kwargs)：push 的回调无实参（旧版 () 导致 arg[0] IndexError）
+        if hasattr(x, '__exit__'):
+            self._cbs.append((1, x))
+        else:
+            co = getattr(x, '__code__', None)
+            ac = getattr(co, 'co_argcount', 3) if co is not None else 3
+            self._cbs.append((0 if ac == 0 else 2, x))
+        self._args.append(((), {}))
         return x
     def callback(self, cb, *a, **kw):
-        self._cbs.append(cb)
+        self._cbs.append((0, cb))
         self._args.append((a, kw))
+        return cb
     def enter_context(self, cm):
         r = cm.__enter__()
-        self.push(cm)
+        self._cbs.append((1, cm))
+        self._args.append(((), {}))
         return r
     def __exit__(self, et, ev, tb):
         suppressed = False
         pending = ev
+        cur_tb = tb
         err = None
         received = ev is not None  # CPython 同型：只有"收到过异常且被抑制"才返回 True
         while len(self._cbs):
-            x = self._cbs.pop()
+            kind, x = self._cbs.pop()
             arg = self._args.pop()
             try:
-                if hasattr(x, '__exit__'):
+                if kind == 1:
                     r = x.__exit__(et if not suppressed else None,
-                                  None if suppressed else pending, None)
+                                   None if suppressed else pending,
+                                   None if suppressed else cur_tb)
+                elif kind == 2:
+                    r = x(et if not suppressed else None,
+                          None if suppressed else pending,
+                          None if suppressed else cur_tb)
                 else:
                     x(*(arg[0]), **(arg[1]))
                     r = False
@@ -123,6 +139,7 @@ class ExitStack:
                 suppressed = False
                 pending = e
                 et = type(e)
+                cur_tb = None
                 continue
             if r:
                 suppressed = True
@@ -131,6 +148,7 @@ class ExitStack:
         self._args = []
         if err is not None:
             raise err
+        return received and suppressed
         return received and suppressed
     def close(self):
         self.__exit__(None, None, None)

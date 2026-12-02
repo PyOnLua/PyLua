@@ -89,8 +89,12 @@ class ZipFile:
                 arcname = arcname[2:]
             while arcname.startswith('/'):
                 arcname = arcname[1:]
-            if arcname.startswith('./'):
-                arcname = arcname[2:]
+            parts = []
+            for seg in arcname.split('/'):
+                if seg == '' or seg == '.' or seg == '..':
+                    continue
+                parts.append(seg)
+            arcname = '/'.join(parts)
         f = open(path, 'rb')
         try:
             b = f.read()

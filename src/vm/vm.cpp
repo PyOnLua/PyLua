@@ -1506,7 +1506,7 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
     if (v_as_int64(vm, fn->kw_defaults->items[0], &m)) kwmask = (uint32_t)m;
     uint32_t dpos = 1;
     for (uint32_t j = 0; j < nkw; j++) {  // nokeep: 每轮至多一个缺省值（形参个数为界），求出的值随即写入栈槽
-      if ((kwmask >> j) & 1u) {
+      if (j < 32 && ((kwmask >> j) & 1u)) {
         if (co->stack[fb + firstfree + j] == VAL_UNDEF) {
           Value dv = dpos < fn->kw_defaults->size ? fn->kw_defaults->items[dpos] : VAL_NONE;
           if (v_is_ptr(dv) && v_ptr(dv)->tt == T_FUNCTION)
@@ -2517,7 +2517,7 @@ enter_loop:;
         }
       }
       // IC：env+name+双版本 命中直取（kind3 值缓存——builtins 回退命中的驻留形态）
-      if (ic->valid && ic->kind == 3 && ic->key1 == (uintptr_t)env &&
+      if (env && ic->valid && ic->kind == 3 && ic->key1 == (uintptr_t)env &&
           ic->key2 == (uintptr_t)name && ic->ver1 == env->version &&
           ic->ver2 == vm.builtins->version) {
         R(i_a(inst)) = ic->val;
@@ -2642,8 +2642,12 @@ enter_loop:;
       }
       if (ic->valid && ic->kind == 2 && ic->key1 == fp_v &&
           ic->key2 == (uintptr_t)name && ic->ver1 == ver_type && ic->ver2 == ver_attrs) {
-        R(i_a(inst)) = ic->val;
-        VM_BREAK();
+        if (!v_is_ptr(obj) || v_ptr(obj)->tt != T_INSTANCE ||
+            !((Instance*)v_ptr(obj))->attrs || !((Instance*)v_ptr(obj))->attrs->elive ||
+            dict_find_index_str(vm, ((Instance*)v_ptr(obj))->attrs, name) < 0) {
+          R(i_a(inst)) = ic->val;
+          VM_BREAK();
+        }
       }
       Value raw;
       int kind = pyl_lookup_attr(vm, obj, name, &raw);
@@ -2674,6 +2678,7 @@ enter_loop:;
             ic->val = VAL_NONE;  // kind4 不持 GC 引用
             ic->kind = 4;
             ic->valid = 1;
+            keep_trim(vm);
             VM_BREAK();
           }
         }
@@ -4159,8 +4164,8 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
       pyl_gc_pause_land(vm, pause_depth0);  // 默认值 thunk 里被抛弃的 GcPause 一并作废
       vm.recover = saved_recover0;
       vm.host_calls = host_calls0;  // 纯宿主层首启 bind_args 抛错时复原 host_calls
-      CallInfo* bad = co->ci;  // 半压帧弹出（unwind 同型：upval 关闭+水位收缩+回收）
-      if (bad != &co->base_ci) {
+      while (co->ci != &co->base_ci) {  // 半压帧全量弹出（unwind 同型：upval 关闭+水位收缩+回收）
+        CallInfo* bad = co->ci;
         close_upvals_from(vm, bad->base);
         co->ci = bad->prev;
         co->ci->next = nullptr;

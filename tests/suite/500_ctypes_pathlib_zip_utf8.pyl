@@ -1,0 +1,101 @@
+# 回归测试：ctypes 闭包根/指针要素 + pathlib Win盘符/glob + zipfile/import UTF-8 中文路径
+
+import ctypes
+import gc
+import os
+import pathlib
+import sys
+import zipfile
+
+# 1. ctypes: c_char_p / c_wchar_p 结构体字段 + POINTER/c_char_p 数组元素 + 闭包根
+class _S(ctypes.Structure):
+    _fields_ = [
+        ('s', ctypes.c_char_p),
+        ('ws', ctypes.c_wchar_p),
+    ]
+
+st = _S()
+st.s = b'hello'
+st.ws = '世界'
+assert st.s == b'hello'
+assert st.ws == '世界'
+
+ArrP = ctypes.POINTER(ctypes.c_int) * 2
+ap = ArrP()
+x0 = ctypes.c_int(11)
+x1 = ctypes.c_int(22)
+ap[0] = ctypes.pointer(x0)
+ap[1] = ctypes.pointer(x1)
+assert ap[0].contents.value == 11
+assert ap[1].contents.value == 22
+
+ArrS = ctypes.c_char_p * 2
+as_ = ArrS()
+as_[0] = b'foo'
+as_[1] = b'bar'
+assert as_[0] == b'foo'
+assert as_[1] == b'bar'
+
+# 回调在脚本侧断开 _keep 后仍可安全 GC 并被调用（如果支持本机 qsort 则仅验证构造与回收安全）
+CB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)
+cb = CB(lambda v: v + 1)
+cb._keep = None
+gc.collect()
+cb = None
+gc.collect()
+
+# 2. pathlib: 盘符、parent、__truediv__、mkdir(parents=True)、FileExistsError、glob
+p = pathlib.Path('a') / 'C:/foo/bar'
+assert str(p) == 'C:/foo/bar'
+assert p.parts == ('C:/', 'foo', 'bar')
+assert str(pathlib.Path('C:/').parent) == 'C:/'
+
+cwd_abs = os.path.abspath('build/tmp')
+mk_tgt = pathlib.Path(cwd_abs) / 'p500_sub' / 'leaf'
+mk_tgt.mkdir(parents=True, exist_ok=True)
+assert mk_tgt.is_dir()
+
+f_500 = pathlib.Path(cwd_abs) / 'p500_file.txt'
+f_500.write_text('x')
+try:
+    f_500.mkdir()
+    assert False, 'expected FileExistsError'
+except FileExistsError:
+    pass
+os.remove(str(f_500))
+os.rmdir(str(mk_tgt))
+os.rmdir(str(mk_tgt.parent))
+
+assert list(pathlib.Path('build/tmp/nonexistent_dir_500').glob('**/*')) == []
+assert list(pathlib.Path('build/tmp').glob('a**b_nonexistent')) == []
+
+# 3. zipfile + import: UTF-8 中文路径读写与模块导入
+cjk_dir = 'build/tmp/中文_500'
+if not os.path.isdir(cjk_dir):
+    os.mkdir(cjk_dir)
+zpath = cjk_dir + '/测试.zip'
+zf = zipfile.ZipFile(zpath, 'w')
+try:
+    zf.writestr('a.txt', b'abc123')
+finally:
+    zf.close()
+zf2 = zipfile.ZipFile(zpath, 'r')
+try:
+    assert zf2.read('a.txt') == b'abc123'
+finally:
+    zf2.close()
+
+mod_path = cjk_dir + '/m500_cjk.pyl'
+with open(mod_path, 'w', encoding='utf-8') as f:
+    f.write('VAL = 500\n')
+sys.path.insert(0, cjk_dir)
+try:
+    import m500_cjk
+    assert m500_cjk.VAL == 500
+finally:
+    sys.path.pop(0)
+os.remove(mod_path)
+os.remove(zpath)
+os.rmdir(cjk_dir)
+
+print('500_ok')
