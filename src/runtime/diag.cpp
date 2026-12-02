@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -28,6 +29,7 @@ using MiniDumpWriteDumpFn = BOOL(WINAPI*)(HANDLE, DWORD, HANDLE, MINIDUMP_TYPE,
 LPTOP_LEVEL_EXCEPTION_FILTER g_prev_filter = nullptr;
 char g_dump_path[1024];
 bool g_dump_full = false;
+std::once_flag g_install_once;  // 并发调用只安装一次；后到者等待初始化完成
 
 bool env_truthy(const char* v) { return v && *v && !(v[0] == '0' && v[1] == '\0'); }
 
@@ -77,18 +79,17 @@ namespace pyl {
 
 void pyl_install_crash_dump(const char* tag) {
 #ifdef _WIN32
-  static bool done = false;
-  if (done) return;
-  done = true;
-  const char* v = getenv("PYLUA_CRASH_DUMP");
-  if (!v || !*v || strcmp(v, "0") == 0) return;  // 缺省不装：零开销
-  if (strcmp(v, "1") == 0)
-    snprintf(g_dump_path, sizeof g_dump_path, "%s_crash_%lu.dmp", tag && *tag ? tag : "pylua",
-             (unsigned long)GetCurrentProcessId());
-  else
-    snprintf(g_dump_path, sizeof g_dump_path, "%s", v);  // 显式路径（ASCII；ANSI API）
-  g_dump_full = env_truthy(getenv("PYLUA_CRASH_DUMP_FULL"));
-  g_prev_filter = SetUnhandledExceptionFilter(crash_dump_filter);
+  std::call_once(g_install_once, [tag] {
+    const char* v = getenv("PYLUA_CRASH_DUMP");
+    if (!v || !*v || strcmp(v, "0") == 0) return;  // 缺省不装：零开销
+    if (strcmp(v, "1") == 0)
+      snprintf(g_dump_path, sizeof g_dump_path, "%s_crash_%lu.dmp", tag && *tag ? tag : "pylua",
+               (unsigned long)GetCurrentProcessId());
+    else
+      snprintf(g_dump_path, sizeof g_dump_path, "%s", v);  // 显式路径（ASCII；ANSI API）
+    g_dump_full = env_truthy(getenv("PYLUA_CRASH_DUMP_FULL"));
+    g_prev_filter = SetUnhandledExceptionFilter(crash_dump_filter);
+  });
 #else
   (void)tag;  // 非 Windows：无未处理异常过滤器（POSIX 崩溃由信号层另行承担）
 #endif

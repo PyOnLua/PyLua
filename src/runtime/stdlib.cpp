@@ -280,17 +280,16 @@ static Value tm_monotonic(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 // ---------------- random — xorshift64* ----
-// thread_local：多 universe 一线程一 VM，per-thread 状态消除跨线程数据竞争与序列交错
-static thread_local uint64_t rng_state = 0x9E3779B97F4A7C15ull;
-static uint64_t rng_next() {
-  rng_state ^= rng_state >> 12;
-  rng_state ^= rng_state << 25;
-  rng_state ^= rng_state >> 27;
-  return rng_state * 0x2545F4914F6CDD1Dull;
+// per-VM 状态：同线程多 VM / 多线程多 VM 各自独立，互不串序列（初值沿用历史常量）
+static uint64_t rng_next(VM& vm) {
+  vm.rng_state ^= vm.rng_state >> 12;
+  vm.rng_state ^= vm.rng_state << 25;
+  vm.rng_state ^= vm.rng_state >> 27;
+  return vm.rng_state * 0x2545F4914F6CDD1Dull;
 }
 static Value rd_random(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)vm; (void)args_base; (void)nargs;
-  return v_dblv((double)(rng_next() >> 11) / (double)(1ull << 53));
+  return v_dblv((double)(rng_next(vm) >> 11) / (double)(1ull << 53));
 }
 static Value rd_randint(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NA2();
@@ -299,26 +298,26 @@ static Value rd_randint(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_error(vm, EXC_TYPE, "randint expects ints");
   if (lo > hi) pyl_error(vm, EXC_VALUE, "randint: empty range");
   uint64_t span = (uint64_t)hi - (uint64_t)lo + 1;
-  if (span == 0) return pyl_int(vm, (int64_t)rng_next());
-  return pyl_int(vm, (int64_t)((uint64_t)lo + rng_next() % span));
+  if (span == 0) return pyl_int(vm, (int64_t)rng_next(vm));
+  return pyl_int(vm, (int64_t)((uint64_t)lo + rng_next(vm) % span));
 }
 static Value rd_seed(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs >= 1) {
     int64_t s;
     if (v_as_int64(vm, ARG(0), &s)) {
-      rng_state = (uint64_t)s ? (uint64_t)s : 0x9E3779B97F4A7C15ull;
+      vm.rng_state = (uint64_t)s ? (uint64_t)s : 0x9E3779B97F4A7C15ull;
     } else {
       // u64 正域补充（str 多项式哈希可落 [2^63, 2^64)，超 i64 正域成 BigInt）
       uint64_t u;
       if (v_is_bigint(ARG(0)) && bi_as_u64((BigInt*)v_ptr(ARG(0)), &u))
-        rng_state = u ? u : 0x9E3779B97F4A7C15ull;
+        vm.rng_state = u ? u : 0x9E3779B97F4A7C15ull;
       else
         pyl_error(vm, EXC_TYPE,
                   "seed expects int (str/float seeding is handled by the random front-end)");
     }
   } else {
-    rng_state = (uint64_t)(now_sec() * 1e6) ^ (uint64_t)(uintptr_t)&rng_state;
-    if (!rng_state) rng_state = 0x9E3779B97F4A7C15ull;
+    vm.rng_state = (uint64_t)(now_sec() * 1e6) ^ (uint64_t)(uintptr_t)&vm.rng_state;
+    if (!vm.rng_state) vm.rng_state = 0x9E3779B97F4A7C15ull;
   }
   return VAL_NONE;
 }
@@ -334,7 +333,7 @@ static Value rd_choice(VM& vm, uint32_t args_base, int nargs, Dict*) {
     list_push(vm, l, out);
   }
   if (l->size == 0) pyl_error(vm, EXC_INDEX, "choice from empty sequence");
-  return l->items[rng_next() % l->size];
+  return l->items[rng_next(vm) % l->size];
 }
 static Value rd_shuffle(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
@@ -344,7 +343,7 @@ static Value rd_shuffle(VM& vm, uint32_t args_base, int nargs, Dict*) {
   List* l = (List*)v_ptr(ARG(0));
   if (l->size < 2) return VAL_NONE;  // 空表：l->size - 1 是 uint32 运算，回绕成 2^32-1 再转 int64
   for (int64_t i = l->size - 1; i > 0; i--) {
-    int64_t j = (int64_t)(rng_next() % (uint64_t)(i + 1));
+    int64_t j = (int64_t)(rng_next(vm) % (uint64_t)(i + 1));
     Value t = l->items[i];
     l->items[i] = l->items[j];
     l->items[j] = t;
@@ -378,7 +377,7 @@ static Value rd_randrange(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   if (n == 0) pyl_error(vm, EXC_VALUE, "empty range for randrange()");
   // 区间落在 i64 定义域内 → 元素数不超过 2^64 - 1，64 位随机数取模即可
-  unsigned __int128 k = rng_next() % (uint64_t)n;
+  unsigned __int128 k = rng_next(vm) % (uint64_t)n;
   __int128 val = (__int128)start + (__int128)step * (__int128)k;  // 落在 [start, stop) 内：必在 i64 域
   return pyl_int(vm, (int64_t)val);
 }
@@ -386,7 +385,7 @@ static Value rd_randrange(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value rd_uniform(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NA2();
   double a = argd(vm, args_base, 0), b = argd(vm, args_base, 1);
-  double r = (double)(rng_next() >> 11) / (double)(1ull << 53);
+  double r = (double)(rng_next(vm) >> 11) / (double)(1ull << 53);
   return v_dblv(a + (b - a) * r);
 }
 // sample(pop, k)：k 个不重复样本（部分 Fisher-Yates，前 k 位即样本）
@@ -407,7 +406,7 @@ static Value rd_sample(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (k > (int64_t)l->size)
     pyl_error(vm, EXC_VALUE, "sample larger than population");
   for (int64_t i = 0; i < k; i++) {
-    int64_t j = i + (int64_t)(rng_next() % (uint64_t)(l->size - (uint32_t)i));
+    int64_t j = i + (int64_t)(rng_next(vm) % (uint64_t)(l->size - (uint32_t)i));
     Value t = l->items[i];
     l->items[i] = l->items[j];
     l->items[j] = t;
@@ -421,7 +420,7 @@ static Value rd_getrandbits(VM& vm, uint32_t args_base, int nargs, Dict*) {
   int64_t k;
   if (!v_as_int64(vm, ARG(0), &k) || k < 1 || k > 63)
     pyl_error(vm, EXC_VALUE, "getrandbits: k must be in 1..63");
-  return pyl_int(vm, (int64_t)(rng_next() >> (64 - k)));
+  return pyl_int(vm, (int64_t)(rng_next(vm) >> (64 - k)));
 }
 static Value rd_randbytes(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NA1();
@@ -433,7 +432,7 @@ static Value rd_randbytes(VM& vm, uint32_t args_base, int nargs, Dict*) {
   bytearray_reserve(vm, b, (uint32_t)n);
   uint32_t filled = 0;
   while (filled < (uint64_t)n) {
-    uint64_t r = rng_next();
+    uint64_t r = rng_next(vm);
     uint32_t chunk = (uint64_t)n - filled < 8 ? (uint32_t)((uint64_t)n - filled) : 8;
     for (uint32_t k = 0; k < chunk; k++) b->data[filled + k] = (uint8_t)(r >> (8 * k));
     filled += chunk;

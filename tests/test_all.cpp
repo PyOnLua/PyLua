@@ -3771,6 +3771,150 @@ static void test_allocator_backend() {
   mark("[alloc] done\n");
 }
 
+// ---- per-VM 状态改造（2026-12-02）：单线程多 VM / 多线程多 VM / VM 反复建毁 ----
+static int run_src_in(VM& vm, const char* src) {
+  return pyl_run_source(vm, src, (uint32_t)strlen(src), "<multi_vm>");
+}
+static bool ck_file_exists(const char* p) {
+  std::error_code ec;
+  return std::filesystem::exists(p, ec);
+}
+
+// 同线程两个 VM 同时存活：random 状态必须各自独立（thread_local 共享时 B 的 seed 会重置 A 的序列）。
+// 用持久 env 让同一 VM 的多次 run 共享顶层名字（pyl_run_source 每次新建 __main__，不能跨调用）。
+static int run_src_env(VM& vm, Dict* env, const char* src) {
+  return pyl_run_source_env(vm, src, (uint32_t)strlen(src), "<multi_vm>", env);
+}
+static Value env_get(VM& vm, Dict* env, const char* name) {
+  Value v = VAL_UNDEF;
+  dict_get_str(vm, env, pyl_str_c(vm, name), &v);
+  return v;
+}
+static void test_multi_vm_same_thread() {
+  mark("[mvm] enter\n");
+  VM* a = vm_create();
+  VM* b = vm_create();
+  CHECK(a != nullptr && b != nullptr);
+  if (a && b) {
+    Dict* ea = pyl_new_dict(*a);
+    Dict* eb = pyl_new_dict(*b);
+    PinGuard pa(*a, v_ptrv(ea));
+    PinGuard pb(*b, v_ptrv(eb));
+    CHECK(run_src_env(*a, ea, "import _random\n_random.seed(12345)\nr1 = _random.random()\n") == 0);
+    CHECK(run_src_env(*b, eb, "import _random\n_random.seed(12345)\nr1 = _random.random()\n") == 0);
+    CHECK(run_src_env(*a, ea, "r2 = _random.random()\n") == 0);
+    CHECK(run_src_env(*b, eb, "r2 = _random.random()\n") == 0);
+    CHECK(env_get(*a, ea, "r1") == env_get(*b, eb, "r1"));
+    CHECK(env_get(*a, ea, "r2") == env_get(*b, eb, "r2"));  // 共享状态时此处 a2 != b2
+    // 顶层名字空间隔离
+    CHECK(run_src_env(*a, ea, "x_only_a = 1\n") == 0);
+    CHECK(run_src_env(*b, eb, "try:\n    x_only_a\nexcept NameError:\n    isolated = True\n") == 0);
+    CHECK(env_get(*b, eb, "isolated") == VAL_TRUE);
+  }
+  vm_destroy(a);
+  vm_destroy(b);
+  mark("[mvm] done\n");
+}
+
+// _ctypes per-VM 状态：库索引每 VM 从 0 开始；同库重复加载去重；VM 销毁后不串/不悬垂
+static void test_ctypes_vm_state() {
+  mark("[ctvm] enter\n");
+#ifdef _WIN32
+  const char* demo = "build/Lib/ctypes_demo.dll";
+#else
+  const char* demo = "build/Lib/ctypes_demo.so";
+#endif
+  if (!ck_file_exists("build/Lib/_ctypes.pil") || !ck_file_exists(demo)) {
+    printf("SKIP ctypes_vm_state: build artifacts missing (_ctypes.pil / ctypes_demo)\n");
+    return;
+  }
+  std::string src =
+      "m = loadlib('build/Lib/_ctypes.pil', 'pyl_module__ctypes')\n"
+      "mod = m()\n"
+      "idx0 = mod.load_library('" + std::string(demo) + "')\n"
+      "idx = idx0\n"
+      "for i in range(299):\n"
+      "    idx = mod.load_library('" + std::string(demo) + "')\n"
+      "assert idx0 == 0\n"
+      "assert idx == 0\n";
+  VM* a = vm_create();
+  VM* b = vm_create();
+  CHECK(a != nullptr && b != nullptr);
+  if (a && b) {
+    {  // 两个 VM 同时存活：各自首次 load_library 都是索引 0；持根作用域须先于 vm_destroy 结束
+      Dict* ea = pyl_new_dict(*a);
+      PinGuard pa(*a, v_ptrv(ea));
+      CHECK(run_src_env(*a, ea, src.c_str()) == 0);
+    }
+    {
+      Dict* eb = pyl_new_dict(*b);
+      PinGuard pb(*b, v_ptrv(eb));
+      CHECK(run_src_env(*b, eb, src.c_str()) == 0);
+    }
+    vm_destroy(a);
+    a = nullptr;  // A 销毁后 B 的 per-VM 状态必须仍然有效
+    Dict* eb2 = pyl_new_dict(*b);
+    PinGuard pb2(*b, v_ptrv(eb2));
+    CHECK(run_src_env(*b, eb2,
+                      ("m = loadlib('build/Lib/_ctypes.pil', 'pyl_module__ctypes')\n"
+                       "mod = m()\n"
+                       "assert mod.load_library('" + std::string(demo) + "') == 0\n").c_str()) == 0);
+  }
+  vm_destroy(a);
+  vm_destroy(b);
+  // VM 反复建毁 + ArgumentError 路径（旧全局表在地址复用后会命中旧 VM 的模块值）
+  std::string cyc =
+      "m = loadlib('build/Lib/_ctypes.pil', 'pyl_module__ctypes')\n"
+      "mod = m()\n"
+      "assert mod.load_library('" + std::string(demo) + "') == 0\n"
+      "bad = False\n"
+      "try:\n"
+      "    mod.call_function(0, [1], 0, [999])\n"
+      "except Exception:\n"
+      "    bad = True\n"
+      "assert bad\n";
+  for (int i = 0; i < 20; i++) {
+    VM* v = vm_create();
+    CHECK(v != nullptr);
+    if (!v) break;
+    CHECK(run_src_in(*v, cyc.c_str()) == 0);
+    vm_destroy(v);
+  }
+  mark("[ctvm] done\n");
+}
+
+// loadlib ExtFn 随 Native 回收：反复建 VM + 导入 .pil + 执行入口，不应泄漏/双释放
+static void test_loadlib_vm_cycle() {
+  mark("[lvcycle] enter\n");
+  if (!ck_file_exists("build/testext.pil")) {
+    printf("SKIP loadlib_vm_cycle: build/testext.pil missing\n");
+    return;
+  }
+  for (int i = 0; i < 20; i++) {
+    VM* v = vm_create();
+    CHECK(v != nullptr);
+    if (!v) break;
+    CHECK(run_src_in(*v,
+                     "m = loadlib('build/testext.pil', 'pyl_module_testext')\n"
+                     "mod = m()\n"
+                     "assert mod is not None\n") == 0);
+    vm_destroy(v);
+  }
+  mark("[lvcycle] done\n");
+}
+
+// fatal anchor：线程级单槽 + set 返回旧锚（同线程多 VM 可保存/恢复）
+static void test_fatal_anchor_stack() {
+  mark("[fanchor] enter\n");
+  jmp_buf a, b;
+  CHECK(pyl_set_fatal_anchor(&a) == nullptr);
+  CHECK(pyl_set_fatal_anchor(&b) == &a);
+  CHECK(pyl_set_fatal_anchor(nullptr) == &b);
+  CHECK(pyl_set_fatal_anchor(&a) == nullptr);
+  CHECK(pyl_set_fatal_anchor(nullptr) == &a);
+  mark("[fanchor] done\n");
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
@@ -3850,6 +3994,10 @@ int main(int argc, char** argv) {
     {"plc_call_bzero", test_plc_call_bzero},
     {"plc_tailcall_last", test_plc_tailcall_last},
     {"locale_float", test_locale_float},
+    {"multi_vm_same_thread", test_multi_vm_same_thread},
+    {"ctypes_vm_state", test_ctypes_vm_state},
+    {"loadlib_vm_cycle", test_loadlib_vm_cycle},
+    {"fatal_anchor_stack", test_fatal_anchor_stack},
   };
   for (const Entry& e : T) {
     bool run = argc <= 1;
