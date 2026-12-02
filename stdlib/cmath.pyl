@@ -1,0 +1,226 @@
+# cmath.pyl — 复数数学函数（CPython 3.15 Modules/cmathmodule.c 接口移植）
+# ============================================================================
+# 分层：本文件 = 语言层（公式/参数粘合），原生核 _complex.pil 提供
+# exp/log/sqrt/abs/phase 双精度原语。三角/双曲/反函数由 exp/log/sqrt 组合，
+# 分支切割按 cmathmodule.c 的实轴行为修正（atanh |x|>1 的 signed-zero 分支）。
+# 依赖：stdlib/complex.pyl + build/Lib/_complex.pil（build.sh 产物）。
+# ============================================================================
+import _complex as _k
+import complex as _cmod
+
+_C = _cmod.complex
+
+_PI = 3.14159265358979323846
+_PI_2 = 1.57079632679489661923
+_LN10 = 2.302585092994045684
+
+inf = float('inf')
+nan = float('nan')
+infj = _C(0.0, inf)
+nanj = _C(0.0, nan)
+pi = _PI
+e = 2.71828182845904523536
+tau = 6.28318530717958647692
+
+
+def _c(z):
+    if isinstance(z, _C):
+        return z
+    if isinstance(z, (int, float)):
+        return _C(z)
+    f = getattr(z, '__complex__', None)
+    if f is not None:
+        return f()
+    return _C(z)
+
+
+def _mk(r):
+    return _C(r[0], r[1])
+
+
+def _isfinite(x):
+    return x == x and x != inf and x != -inf
+
+
+def _expc(c):
+    return _mk(_k.exp(c.real, c.imag))
+
+
+def exp(z):
+    c = _c(z)
+    r = _k.exp(c.real, c.imag)
+    if ((r[0] == inf or r[0] == -inf or r[1] == inf or r[1] == -inf) and
+            _isfinite(c.real) and _isfinite(c.imag)):
+        raise OverflowError("math range error")
+    return _mk(r)
+
+
+def log(z, base=None):
+    c = _c(z)
+    if c.real == 0.0 and c.imag == 0.0:
+        raise ValueError("math domain error")
+    r = _mk(_k.log(c.real, c.imag))
+    if base is None:
+        return r
+    return r / log(base)
+
+
+def log10(z):
+    return log(z) / _LN10
+
+
+def sqrt(z):
+    c = _c(z)
+    return _mk(_k.sqrt(c.real, c.imag))
+
+
+def phase(z):
+    c = _c(z)
+    return _k.phase(c.real, c.imag)
+
+
+def polar(z):
+    c = _c(z)
+    return (_k.abs(c.real, c.imag), _k.phase(c.real, c.imag))
+
+
+def rect(r, phi):
+    e2 = _expc(_C(0.0, float(phi)))
+    return _C(r * e2.real, r * e2.imag)
+
+
+def _pos_zero(x):
+    return x == 0.0 and not repr(x).startswith('-')
+
+
+def _acosh_abs(x):
+    # acosh(|x|) 的实值（|x| > 1）
+    ax = abs(x)
+    return log(_C(ax + sqrt(_C(ax * ax - 1.0, 0.0)).real, 0.0)).real
+
+
+def sin(z):
+    c = _c(z)
+    if _pos_zero(c.real) and _pos_zero(c.imag):
+        return _C(0.0, 0.0)
+    e1 = _expc(_C(-c.imag, c.real))
+    e2 = _expc(_C(c.imag, -c.real))
+    d = e1 - e2
+    return _C(d.imag * 0.5, -d.real * 0.5)
+
+
+def cos(z):
+    c = _c(z)
+    if _pos_zero(c.real) and _pos_zero(c.imag):
+        return _C(1.0, -0.0)
+    e1 = _expc(_C(-c.imag, c.real))
+    e2 = _expc(_C(c.imag, -c.real))
+    s = e1 + e2
+    return _C(s.real * 0.5, s.imag * 0.5)
+
+
+def tan(z):
+    c = _c(z)
+    if _pos_zero(c.real) and _pos_zero(c.imag):
+        return _C(0.0, 0.0)
+    return sin(z) / cos(z)
+
+
+def sinh(z):
+    c = _c(z)
+    if _pos_zero(c.real) and _pos_zero(c.imag):
+        return _C(0.0, 0.0)
+    s = sin(_C(-c.imag, c.real))
+    return _C(s.imag, -s.real)
+
+
+def cosh(z):
+    c = _c(z)
+    if _pos_zero(c.real) and _pos_zero(c.imag):
+        return _C(1.0, 0.0)
+    return cos(_C(-c.imag, c.real))
+
+
+def tanh(z):
+    c = _c(z)
+    if _pos_zero(c.real) and _pos_zero(c.imag):
+        return _C(0.0, 0.0)
+    return sinh(z) / cosh(z)
+
+
+def acos(z):
+    c = _c(z)
+    if c.imag == 0.0 and abs(c.real) > 1.0:
+        # cmathmodule.c 实轴 |x|>1 分支：acos(x) = π - i*acosh(|x|)（x<-1）/
+        # -i*acosh(x)（x>1）；虚部符号随 ±0 翻转。
+        m = _acosh_abs(c.real)
+        sgn = 1.0 if repr(c.imag).startswith('-') else -1.0
+        return _C(0.0 if c.real > 0 else _PI, sgn * m)
+    s = sqrt(_C(1.0, 0.0) - c * c)
+    w = c + _C(-s.imag, s.real)
+    l = log(w)
+    return _C(l.imag, -l.real)
+
+
+def asin(z):
+    c = _c(z)
+    if c.imag == 0.0 and abs(c.real) > 1.0:
+        m = _acosh_abs(c.real)
+        sgn = -1.0 if repr(c.imag).startswith('-') else 1.0
+        return _C(_PI_2 if c.real > 0 else -_PI_2, sgn * m)
+    s = sqrt(_C(1.0, 0.0) - c * c)
+    w = _C(-c.imag, c.real) + s
+    l = log(w)
+    return _C(l.imag, -l.real)
+
+
+def atan(z):
+    c = _c(z)
+    iz = _C(-c.imag, c.real)
+    q = (_C(1.0, 0.0) + iz) / (_C(1.0, 0.0) - iz)
+    l = log(q)
+    return _C(l.imag * 0.5, -l.real * 0.5)
+
+
+def acosh(z):
+    c = _c(z)
+    return log(c + sqrt(c + _C(1.0, 0.0)) * sqrt(c - _C(1.0, 0.0)))
+
+
+def asinh(z):
+    c = _c(z)
+    return log(c + sqrt(c * c + _C(1.0, 0.0)))
+
+
+def atanh(z):
+    c = _c(z)
+    if c.imag == 0.0 and (c.real > 1.0 or c.real < -1.0):
+        # cmathmodule.c atanh 的实轴 |x|>1 分支：实部 0.5*log(|(1+x)/(1-x)|)，
+        # 虚部 = copysign(pi/2, imag)（+0 → +pi/2，-0 → -pi/2）。
+        r = 0.5 * log(_C(abs((1.0 + c.real) / (1.0 - c.real)), 0.0)).real
+        if repr(c.imag).startswith('-'):
+            return _C(r, -_PI_2)
+        return _C(r, _PI_2)
+    return log((_C(1.0, 0.0) + c) / (_C(1.0, 0.0) - c)) * 0.5
+
+
+def isfinite(z):
+    c = _c(z)
+    return _isfinite(c.real) and _isfinite(c.imag)
+
+
+def isinf(z):
+    c = _c(z)
+    return c.real == inf or c.real == -inf or c.imag == inf or c.imag == -inf
+
+
+def isnan(z):
+    c = _c(z)
+    return c.real != c.real or c.imag != c.imag
+
+
+def isclose(a, b, *, rel_tol=1e-09, abs_tol=0.0):
+    ca = _c(a)
+    cb = _c(b)
+    d = abs(ca - cb)
+    return (d <= rel_tol * abs(cb) or d <= rel_tol * abs(ca) or d <= abs_tol)

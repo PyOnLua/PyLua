@@ -1,0 +1,64 @@
+# 517_cmath — cmath 接口（stdlib/cmath.pyl + _complex.pil 核）
+# 2026-12-03 迁移轮：常量/exp/log/log10/sqrt/phase/polar/rect/三角/双曲/反函数/
+# isclose/isfinite/isinf/isnan/分支切割与域错误。
+import complex
+import cmath
+C = complex.complex
+
+
+def close(a, b):
+    return abs(a - b) < 1e-12
+
+
+print(repr(cmath.pi), repr(cmath.e), repr(cmath.tau))
+print(repr(cmath.inf), repr(cmath.nan), repr(cmath.infj), repr(cmath.nanj))
+print(close(cmath.exp(C(0, cmath.pi)), C(-1, 0)))
+print(repr(cmath.exp(C(0, 0))))
+print(repr(cmath.sqrt(C(4, 0))), repr(cmath.sqrt(C(-1, 0))))
+print(repr(cmath.log(C(1, 0))), close(cmath.log(C(1, 1)), C(0.34657359027997264, 0.7853981633974483)))
+print(close(cmath.log(C(1.5, 2.5), C(2, 0)), C(1.5437314206251698, 1.4865195378735334)))
+print(close(cmath.log10(C(100, 0)), C(2, 0)))
+print(close(cmath.log10(C(0, 1)), C(0, 0.6821881769209206)))
+print(cmath.phase(C(0, 1)), close(C(cmath.phase(C(1, 1)), 0), C(0.7853981633974483, 0)))
+print(close(cmath.polar(C(3, 4))[0], 5.0),
+      close(C(cmath.polar(C(3, 4))[1], 0), C(0.9272952180016122, 0)))
+print(close(cmath.rect(2.0, cmath.pi), C(-2, 0)))
+print(repr(cmath.sin(C(0, 0))), repr(cmath.cos(C(0, 0))), repr(cmath.tan(C(0, 0))))
+print(repr(cmath.sinh(C(0, 0))), repr(cmath.cosh(C(0, 0))), repr(cmath.tanh(C(0, 0))))
+print(close(cmath.sin(C(0, 1)), C(0, 1.1752011936438014)))
+print(close(cmath.cos(C(1, 0)), C(0.5403023058681398, 0)))
+print(close(cmath.tanh(C(0.5, 0)), C(0.46211715726000974, 0)))
+print(close(cmath.acos(C(0.3, 0.4)), C(1.2901667645030908, -0.4051123371780309)))
+print(close(cmath.asin(C(0.3, 0.4)), C(0.28062956229180586, 0.4051123371780309)))
+print(close(cmath.atan(C(0.3, 0.4)), C(0.3373704711117763, 0.37908687234202215)))
+print(close(cmath.acosh(C(1, 1)), C(1.0612750619050357, 0.9045568943023813)))
+print(close(cmath.asinh(C(0.3, 0.4)), C(0.3189624333048184, 0.3903162045220237)))
+print(close(cmath.atanh(C(0.5, 0)), C(0.5493061443340549, 0)))
+print(repr(cmath.acos(C(2, 0))), repr(cmath.acos(C(2, -0.0))))
+print(repr(cmath.asin(C(2, 0))), repr(cmath.asin(C(-2, 0))))
+print(repr(cmath.atanh(C(2, 0))), repr(cmath.atanh(C(2, -0.0))))
+print(cmath.isfinite(C(1, 2)), cmath.isfinite(C(cmath.inf, 0)),
+      cmath.isinf(C(cmath.inf, 0)), cmath.isinf(C(1, 2)),
+      cmath.isnan(C(cmath.nan, 0)), cmath.isnan(C(1, 2)))
+print(cmath.isclose(C(1, 2), C(1, 2.0000000001)), cmath.isclose(C(1, 2), C(5, 7)))
+print(cmath.isclose(C(1, 2), C(1, 2.1), abs_tol=0.2))
+
+try:
+    cmath.log(C(0, 0))
+    print('log0 FAIL')
+except ValueError:
+    print('log0 ok')
+
+try:
+    cmath.atan(C(0, 1))
+    print('atan_domain FAIL')
+except ValueError:
+    print('atan_domain ok')
+
+try:
+    cmath.exp(C(1000, 0))
+    print('expovf FAIL')
+except OverflowError:
+    print('expovf ok')
+
+print('CMATH OK')

@@ -1,0 +1,36 @@
+  File "<t>", line 1, col 6
+    x = 1j
+         ^
+    SyntaxError: expected newline
+1j ok
+0j
+(3+0j)
+(3.5+0j)
+(1+2j)
+(-0+2j)
+(1-0j)
+2j
+(inf+nanj)
+1.0 2.0
+(1-2j)
+(1+2j) 1j (1+2j) (-1.5-2.5j)
+infj nanj
+(4+6j) (-2-2j) (-5+10j) (0.44+0.08j)
+(3+2j) (1-2j) (2+4j) (0.4-0.8j)
+(-1-2j) (1+2j) 2j (-2+2j) (0.5-0.5j)
+5.0 False True
+True True False True
+True True
+complex True
+(3+0j)
+readonly ok
+lt ok
+parse ok
+str2 ok
+imagstr ok
+float ok
+int ok
+mod ok
+zeropow ok
+zerodiv ok
+COMPLEX OK

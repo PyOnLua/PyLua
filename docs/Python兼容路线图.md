@@ -1,6 +1,6 @@
 # Python 3.15 兼容路线图（接口级）
 
-> 状态：**已定稿，待决定是否实施**（2026-12-01）
+> 状态：**已定稿，待决定是否实施**（2026-12-01）；`complex`/`cmath` 已于 2026-12-03 按 §4.2/§6.2 的实际形态实施。
 > 本文是路线图与决策记录，不是实施承诺；每期启动前需按当时代码基线重新评审。
 
 目标：让 Python 3.15 的 `.py` 代码以**接口级兼容**运行——`import` 成功、常用 API/签名/返回形状存在、常见路径行为对齐。**不追求 CPython 全量兼容**，不做全盘复刻。
@@ -71,11 +71,11 @@
 
 ## 4. 语言层
 
-### 4.2 complex：不在核心引入
+### 4.2 complex：外置落地（2026-12-03）
 
-- 决策：核心不新增 `T_COMPLEX`；将来以 `.pil` 外置方式引入（§6.2），优先级放低。
-- **`1j` 字面量确定不支持**：词法器不新增虚数后缀，`1j` 保持现状（拆成 `1` + 名字 `j` → 语法错误）；写入[已知问题](已知问题.md)。
-- 若将来落地 `complex.pil`，复数只能通过 `complex(re, im)` 构造；`real/imag/conjugate`、算术、比较、`hash`、`repr`、`abs` 由插件实现。
+- 决策：核心不新增 `T_COMPLEX`；已以 `.pil` 外置方式落地——语言层 `stdlib/complex.pyl` + 原生核 `_complex.pil`（`stdlib/cmath.pyl` 同轮），暴露方式为 `import complex`（不注入 builtins）。
+- **`1j` 字面量仍不支持**：词法器不新增虚数后缀，`1j` 保持语法错误；`complex("1j")` 字符串解析可用；偏差已写入[已知问题](已知问题.md) §3.3。
+- 复数通过 `import complex` 后的 `complex(re, im)` 构造；`real/imag/conjugate`、算术、比较、`hash`、`repr`、解析由脚本层实现，`abs`/`pow` 走 `_complex.pil` 核。
 
 ---
 
@@ -115,12 +115,12 @@
 - 边界：`raise` 只能 RuntimeError 或 `raise_value`；`str_data/bytes_data` 指针仅在下次 API 调用前有效；ABI 无 tuple/set 构造槽。
 - 依赖后置：`hmac`、`secrets`、`uuid` 随 `hashlib` 一起做。
 
-### 6.2 complex.pil（需核心协议扩展）
+### 6.2 complex.pil（已实施，脚本层为主）
 
-- 参考 CPython `Objects/complexobject.c` 与 `Modules/cmathmodule.c`；插件承载 `__add__/__sub__/__mul__/__truediv__/__pow__`、`==`、`hash`、`repr`、`abs`、`real/imag/conjugate`。
-- **前置核心改动**：给 `pyl_obj_hooks` 追加数值协议钩子（arith/compare/hash/repr/abs/truth，按 `struct_size` 兼容扩展，不新增 `pyl_ApiV1` 槽），并在 `src/core/object.cpp`、`src/vm/vm.cpp`、`src/core/repr.cpp`、`src/runtime/runtime.cpp` 增加 `T_PLUGIN` 分派（约 300–600 行）。
-- **不实现 `1j`**；复数只能 `complex(re, im)` 构造。`cmath` 随 complex 后置。
-- 若暂不做协议扩展，`.pil` 复数只能作为不透明对象使用（不建议）。
+- 参考 CPython `Objects/complexobject.c` 与 `Modules/cmathmodule.c`；实际形态：`stdlib/complex.pyl` 承载构造/解析/四则/比较/hash/repr/abs/conjugate，`stdlib/cmath.pyl` 承载 cmath 全表面；`src/ext/complex/complex_core.c` → `_complex.pil` 只提供 `abs/phase/exp/log/sqrt/pow` 双精度核。
+- **未改核心协议**：不扩展 `pyl_obj_hooks`，不新增 `T_PLUGIN` 分派；复数对象为脚本类（`T_INSTANCE`），直接复用既有 dunder 分派。
+- **不实现 `1j`**；复数只能 `complex(re, im)` 或 `complex("...")` 构造；`cmath` 同轮交付。
+- 构建：`build.sh` 产出 `build/Lib/_complex.pil`；单文件 `embed` 不含该核（与 `_ctypes.pil` 同限制）。
 
 ---
 
@@ -182,7 +182,7 @@ mimalloc 可选 override。
 
 ### Phase D — 外置库与以后
 
-`hashlib.pil` → `hmac/secrets/uuid`；`complex.pil` → `cmath`（无 `1j`）；以及 §8 的"以后做"清单。
+`hashlib.pil` → `hmac/secrets/uuid`；`complex.pil` → `cmath`（无 `1j`；complex/cmath 已完成 2026-12-03）；以及 §8 的"以后做"清单。
 
 ---
 
