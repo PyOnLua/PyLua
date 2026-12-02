@@ -62,7 +62,7 @@
 | 7 | sys 运行时元信息 | **已完成（2026-12-03）**：`implementation/intern/get·setrecursionlimit/getrefcount/flags/dont_write_bytecode/stdlib_module_names/path_importer_cache/hexversion`（用例 510；refcount 与递归上限为接口桩，记入已知问题） | ~~`typing/annotationlib`、导入器风格代码~~ |
 | 8 | json 流式/对象面 | **已完成（2026-12-03）**：`_json` 内核 + `stdlib/json.pyl`（`dump/load/Encoder/Decoder/JSONDecodeError/raw_decode/object_hook`；用例 511；`separators`/`parse_*` 仅收参不生效，记入已知问题） | ~~配置/日志/序列化类库~~ |
 | 9 | 哈希/校验底座 | 无 `hashlib`、`binascii`；`zlib.crc32/adler32` 已有 | `hmac/secrets/uuid`、摘要类代码 |
-| 10 | 复制/归约协议 | 无 `copy/copyreg`、`__reduce_ex__` 约定 | `deepcopy`、`dataclasses.replace` |
+| 10 | 复制/归约协议 | **已完成（2026-12-03，接口级）**：`copy`（copy/deepcopy/Error/dispatch_table；原子/内建容器/实例/循环 memo/`__copy__`/`__deepcopy__`）+ `copyreg`（dispatch_table/pickle/constructor 桩；用例 515） | ~~`deepcopy`、`dataclasses.replace`~~ |
 | 11 | 内省/导入底座 | `inspect` 仅 `getattr_static/isclass`；无 `importlib/pkgutil` | `unittest` 发现、装饰器/插件库 |
 | — | `errno/stat` | **已完成（2026-12-03）**：`errno` 平台错误码 + `errorcode`；`stat` 权限常量、`S_IFMT/S_IMODE/S_IS*`/`filemode`/`ST_*`（用例 513） | — |
 | 12 | 文本工具层 | 无 `string/textwrap/pprint/reprlib/difflib` | `unittest` 断言 diff、`argparse` help、`traceback` |
@@ -170,7 +170,7 @@
 
 ### Phase A — 底座
 
-`copy/copyreg`；mimalloc 可选 override。
+mimalloc 可选 override。
 
 ### Phase B — 薄模块（纯 `.pyl`）
 

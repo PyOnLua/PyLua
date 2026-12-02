@@ -1,0 +1,170 @@
+# copy —— 浅拷贝 / 深拷贝（CPython copy.py 接口级前端，纯脚本）
+# 与 CPython 3.15 对齐的要点：原子类型直接返回原对象；list/dict/set/bytearray
+# 走容器拷贝；tuple/frozenset 深拷贝后元素全同则复用原对象；实例先 __copy__ /
+# __deepcopy__，再 copyreg.dispatch_table，最后按 __dict__ 重建。
+import copyreg
+
+Error = copyreg.Error
+dispatch_table = copyreg.dispatch_table
+
+
+def _is_atomic(x):
+    if x is None:
+        return True
+    t = type(x)
+    return (t is bool or t is int or t is float or t is str or t is bytes or
+            t is type or t is range or t is frozenset or t is tuple)
+
+
+def _is_builtin_container(x):
+    t = type(x)
+    return t is list or t is dict or t is set or t is bytearray
+
+
+def _shallow_builtin(x):
+    t = type(x)
+    if t is list:
+        return list(x)
+    if t is dict:
+        return dict(x)
+    if t is set:
+        return set(x)
+    return bytearray(x)
+
+
+def _new_instance(cls):
+    try:
+        return cls.__new__(cls)
+    except Exception:
+        return object.__new__(cls)
+
+
+def _copy_instance(x):
+    cls = type(x)
+    y = _new_instance(cls)
+    d = getattr(x, '__dict__', None)
+    if d is not None:
+        yd = y.__dict__
+        for k in d:
+            yd[k] = d[k]
+    return y
+
+
+def copy(x):
+    if _is_atomic(x):
+        return x
+    if _is_builtin_container(x):
+        return _shallow_builtin(x)
+    cls = type(x)
+    copier = getattr(cls, '__copy__', None)
+    if copier is not None:
+        return copier(x)
+    reductor = dispatch_table.get(cls)
+    if reductor is not None:
+        rv = reductor(x)
+        return rv[0](*rv[1])
+    return _copy_instance(x)
+
+
+def _deep_atomic(x):
+    if x is None:
+        return True
+    t = type(x)
+    return (t is bool or t is int or t is float or t is str or t is bytes or
+            t is type or t is range)
+
+
+def _deep_list(x, memo):
+    y = []
+    memo[id(x)] = y
+    for a in x:
+        y.append(deepcopy(a, memo))
+    return y
+
+
+def _deep_dict(x, memo):
+    y = {}
+    memo[id(x)] = y
+    for k in x:
+        y[deepcopy(k, memo)] = deepcopy(x[k], memo)
+    return y
+
+
+def _deep_set(x, memo):
+    y = set()
+    memo[id(x)] = y
+    for a in x:
+        y.add(deepcopy(a, memo))
+    return y
+
+
+def _deep_tuple(x, memo):
+    y = [deepcopy(a, memo) for a in x]
+    if id(x) in memo:
+        return memo[id(x)]
+    for k, j in zip(x, y):
+        if k is not j:
+            return tuple(y)
+    return x  # 元素全同：复用原 tuple（CPython 同）
+
+
+def _deep_frozenset(x, memo):
+    y = frozenset([deepcopy(a, memo) for a in x])
+    if id(x) in memo:
+        return memo[id(x)]
+    return y
+
+
+def _deep_instance(x, memo):
+    cls = type(x)
+    y = _new_instance(cls)
+    memo[id(x)] = y
+    d = getattr(x, '__dict__', None)
+    if d is not None:
+        yd = y.__dict__
+        for k in d:
+            yd[k] = deepcopy(d[k], memo)
+    return y
+
+
+def deepcopy(x, memo=None):
+    if _deep_atomic(x):
+        return x
+    if memo is None:
+        memo = {}
+    d = id(x)
+    if d in memo:
+        return memo[d]
+    t = type(x)
+    if t is list:
+        return _deep_list(x, memo)
+    if t is dict:
+        return _deep_dict(x, memo)
+    if t is set:
+        return _deep_set(x, memo)
+    if t is tuple:
+        return _deep_tuple(x, memo)
+    if t is frozenset:
+        return _deep_frozenset(x, memo)
+    if t is bytearray:
+        y = bytearray(x)
+        memo[d] = y
+        return y
+    cls = t
+    copier = getattr(x, '__deepcopy__', None)
+    if copier is not None:
+        y = copier(memo)
+        memo[d] = y
+        return y
+    reductor = dispatch_table.get(cls)
+    if reductor is not None:
+        rv = reductor(x)
+        args = [deepcopy(a, memo) for a in rv[1]]
+        y = rv[0](*args)
+        memo[d] = y
+        state = rv[2] if len(rv) > 2 else None
+        if state is not None and isinstance(state, dict):
+            for k in state:
+                y.__dict__[k] = deepcopy(state[k], memo)
+        return y
+    return _deep_instance(x, memo)

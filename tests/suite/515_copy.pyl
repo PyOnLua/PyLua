@@ -1,0 +1,71 @@
+# 515_copy（Phase A copy/copyreg）：原子类型/内建容器/实例的浅拷贝与深拷贝、
+# __copy__/__deepcopy__、循环引用 memo、copyreg.dispatch_table 归约。
+# 期望输出取自 CPython 3.15.2。
+import copy
+import copyreg
+
+
+class P:
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+
+    def __copy__(self):
+        return P(self.x, self.y)
+
+
+class Q:
+    def __init__(self, x):
+        self.x = x
+
+
+t = (1, 2)
+print(copy.copy(t) is t, copy.deepcopy(t) is t)
+s = 'ab'
+print(copy.copy(s) is s, copy.deepcopy(s) is s, copy.copy(1) == 1)
+
+p = P(1, [2])
+c = copy.copy(p)
+print(c is p, c.x, c.y == p.y, c.y is p.y)
+d = copy.deepcopy(p)
+print(d is p, d.y is p.y, d.y == p.y)
+
+q = Q([1])
+c2 = copy.copy(q)
+print(c2 is q, c2.x is q.x)
+d2 = copy.deepcopy(q)
+print(d2.x is q.x, d2.x == q.x)
+
+a = [[1], [2]]
+b = copy.copy(a)
+b[0].append(9)
+print(a, b)
+e = copy.deepcopy(a)
+e[1].append(8)
+print(a, e)
+
+l = []
+l.append(l)
+dl = copy.deepcopy(l)
+print(dl is dl[0])
+
+st = {1, 2}
+print(copy.copy(st) == st, copy.copy(st) is st)
+print(copy.deepcopy(st) == st, copy.deepcopy(st) is st)
+fs = frozenset([1, 2])
+print(copy.copy(fs) is fs, copy.deepcopy(fs) is fs)
+
+
+class R:
+    def __init__(self, x):
+        self.x = x
+
+
+def reducer(obj):
+    return (R, (obj.x + 100,))
+
+
+copyreg.dispatch_table[R] = reducer
+r = copy.copy(R(1))
+print(type(r).__name__, r.x)
+print(copy.dispatch_table is copyreg.dispatch_table)

@@ -1,0 +1,14 @@
+True True
+True True True
+False 1 True True
+False False True
+False True
+False True
+[[1, 9], [2]] [[1, 9], [2]]
+[[1, 9], [2]] [[1, 9], [2, 8]]
+True
+True False
+True False
+True False
+R 101
+True
