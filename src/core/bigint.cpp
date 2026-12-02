@@ -654,9 +654,30 @@ Value big_arith(VM& vm, Op op, BigInt* a, BigInt* b) {
     }
     case OP_DIV: {  // / 恒 float
       if (bi_is_zero(b)) pyl_error(vm, EXC_ZERODIV, "division by zero");
-      double da = bi_to_double(vm, a), db = bi_to_double(vm, b);
-      if (db == 0.0) pyl_error(vm, EXC_ZERODIV, "division by zero");
-      return v_dblv(da / db);
+      if (a->len <= 30 && b->len <= 30) {
+        double da = bi_to_double(vm, a), db = bi_to_double(vm, b);
+        if (db == 0.0) pyl_error(vm, EXC_ZERODIV, "division by zero");
+        return v_dblv(da / db);
+      }
+      auto top_limbs = [](const BigInt* x, int* shift_limbs) -> double {
+        uint32_t take = x->len < 3 ? x->len : 3;
+        double m = 0.0;
+        for (uint32_t i = 0; i < take; i++)
+          m = m * 1e9 + (double)x->limbs[x->len - 1 - i];
+        *shift_limbs = (int)(x->len - take);
+        return m;
+      };
+      int sa = 0, sb = 0;
+      double ma = top_limbs(a, &sa), mb = top_limbs(b, &sb);
+      int diff = sa - sb;
+      double r = 0.0;
+      if (diff > 36) pyl_error(vm, EXC_OVERFLOW, "int too large to convert to float");
+      if (diff >= -37) {
+        r = (ma / mb) * pow(1e9, (double)diff);
+        if (std::isinf(r)) pyl_error(vm, EXC_OVERFLOW, "int too large to convert to float");
+      }
+      if (a->neg != b->neg && r != 0.0) r = -r;
+      return v_dblv(r);
     }
     case OP_IDIV: case OP_MOD: {
       if (bi_is_zero(b)) pyl_error(vm, EXC_ZERODIV, "integer division or modulo by zero");

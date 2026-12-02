@@ -253,14 +253,14 @@ static Value zn_decompress(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   z_arg_bytes(vm, ARG(0), &d, &dn, "zlib.decompress");
   int64_t wbits = 15;
   z_opt_int(vm, kw, &wbits, nargs, 1, args_base, "wbits", 15);
-  if (wbits == 47) {  // auto：仅辨 gzip/zlib（CPython 语义——raw 不在自动集）
+  if (wbits >= 41 && wbits <= 47) {  // auto：仅辨 gzip/zlib（CPython 语义——raw 不在自动集）
     if (dn == 0) zthrow(vm, "empty input");
     wbits = d[0] == 0x1f ? 31 : 15;
   }
   if (wbits == 0) wbits = 15;  // zlib 语义：0=按头（对齐结果）
   std::string out;
   CxxGuard<std::string> gout2(vm, &out);  // 解压产物可 256MB；pyl_new_bytes OOM longjmp
-  if (wbits == 31) {
+  if (wbits >= 25 && wbits <= 31) {
     z_gzip_decompress(vm, d, dn, out);
   } else if ((wbits >= 9 && wbits <= 15) || (wbits >= -15 && wbits <= -9)) {
     // 注：底座不强制窗口上限（wbits<15 的流 CPython 报错、PyLua 可解——观察项记档）

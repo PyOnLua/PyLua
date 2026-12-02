@@ -111,9 +111,9 @@ class _GzTextWriter(_GzWrapBase):  # C15：gzip.open('wt')——编码后走 _Gz
     def writable(self):
         return True
     def write(self, s):
-        n = self._w.write(s.encode(self._enc))
+        self._w.write(s.encode(self._enc))
         self.closed = self._w.closed
-        return n
+        return len(s)
     def close(self):
         self._w.close()
         self.closed = True

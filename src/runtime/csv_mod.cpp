@@ -638,6 +638,7 @@ static Value csv_register_dialect_fn(VM& vm, uint32_t args_base, int nargs, Dict
     pyl_error(vm, EXC_TYPE, "register_dialect() takes 1 or 2 arguments");
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "dialect name must be a string");
+  csv_kw_check(vm, kw, "register_dialect");
   Value base = VAL_UNDEF;
   if (nargs > 1) {
     base = ARG(1);

@@ -265,6 +265,14 @@ static Module* exec_std_module(VM& vm, const char* name, Proto* p, const char* f
   m->globals = pyl_new_dict(vm);
   setg("__name__", v_ptrv(m->name));
   dict_set_str(vm, vm.modules, m->name, v_ptrv(m));  // 注册先于执行（循环导入）
+  struct StdModRollback {
+    VM* vm = nullptr;
+    Str* name = nullptr;
+    ~StdModRollback() {
+      if (vm && name) dict_del_str(*vm, vm->modules, name);
+    }
+  } mod_rb{&vm, m->name};
+  CxxGuard<StdModRollback> gmod(vm, &mod_rb);
   if (file) {  // __file__：仅文件形态（内嵌构建无磁盘文件 → 不设，CPython 冻结模块同型）
     Str* f = pyl_str_abs_path(vm, file);
     if (f) {
@@ -291,6 +299,7 @@ static Module* exec_std_module(VM& vm, const char* name, Proto* p, const char* f
   u->next_open = nullptr;
   fn->upvals[0] = u;
   pyl_call(vm, v_ptrv(fn), nullptr, 0);
+  mod_rb.vm = nullptr;
   return m;  // m 已注册 modules、fn 执行毕——作用域出口统一回收
 }
 

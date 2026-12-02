@@ -576,9 +576,7 @@ static Value ka85_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     // CPython 同型：ignorechars=None 不是"沿用默认忽略表"——对 None 迭代即 TypeError
     if (v_is_none(ARG(2)))
       pyl_error(vm, EXC_TYPE, "a bytes-like object is required, not 'NoneType'");
-    uint32_t pn = 0;
-    const uint8_t* p = b_opt_bytes(vm, ARG(2), &pn, "a85_decode ignorechars");
-    if (p) { ign = p; ign_n = pn; }
+    b_need(vm, ARG(2), &ign, &ign_n, "a85_decode ignorechars");
   }
   std::string out;
   CxxGuard<std::string> gout(vm, &out);

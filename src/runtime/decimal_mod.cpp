@@ -351,7 +351,7 @@ static Value dm_as_integer_ratio(VM& vm, uint32_t ab, int, Dict*) {
       if (v_is_int(v)) return v_int(v) == 0;
       return v_is_ptr(v) && v_ptr(v)->tt == T_BIGINT && ((BigInt*)v_ptr(v))->len == 0;
     };
-    while (!is_zero(b)) {
+    while (!is_zero(b)) {  // nokeep: 纯 BigInt 算术无重入 GC 点
       Value r2 = big_arith(vm, OP_MOD, bi_of_value(vm, a), bi_of_value(vm, b));
       a = b;
       b = r2;

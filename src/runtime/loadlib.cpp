@@ -349,7 +349,8 @@ static int64_t x_len(pyl_vm* v, pyl_value val, int* err) {
   int rc;
   Value out = prot_call(vm, t_len, &x, 1, &rc);  // instance __len__ 保护式
   if (rc) { if (err) *err = 1; return -1; }
-  return v_is_int(out) ? v_int(out) : -1;
+  int64_t n = -1;
+  return v_as_int64(vm, out, &n) ? n : -1;
 }
 static pyl_value x_getattr(pyl_vm* v, pyl_value obj, const char* name, int* err) {
   VM& vm = as_vm(v);
