@@ -1,0 +1,31 @@
+# 510_sys_meta（Phase A sys 运行时元信息）：implementation / intern /
+# get·setrecursionlimit / getrefcount / flags / dont_write_bytecode /
+# stdlib_module_names / path_importer_cache / hexversion。
+# 期望输出取自 CPython 3.15.2（getrefcount 只断言接口形状，不比对具体计数）。
+import sys
+
+print(sys.implementation.name, sys.implementation.cache_tag)
+print(tuple(sys.implementation.version), sys.implementation.hexversion, sys.hexversion)
+print(sys.intern('abc') == 'abc', sys.intern('x' * 60) == 'x' * 60)
+print(sys.intern('x' * 60) is sys.intern('x' * 60))
+print(sys.getrecursionlimit())
+sys.setrecursionlimit(2500)
+print(sys.getrecursionlimit())
+sys.setrecursionlimit(1000)
+print(sys.getrecursionlimit())
+print(sys.getrefcount(None) >= 1, sys.getrefcount(object()) >= 1)
+print(sys.flags.debug, sys.flags.optimize, sys.flags.dont_write_bytecode,
+      sys.flags.hash_randomization)
+print(isinstance(sys.flags.dont_write_bytecode, int))
+print('os' in sys.stdlib_module_names, 'time' in sys.stdlib_module_names,
+      'json' in sys.stdlib_module_names, 'no_such_module_xyz' in sys.stdlib_module_names)
+print(type(sys.stdlib_module_names).__name__)
+print(type(sys.path_importer_cache).__name__)
+before = len(sys.path_importer_cache)
+sys.path_importer_cache['probe'] = 1
+print(len(sys.path_importer_cache) - before, sys.path_importer_cache['probe'])
+try:
+    sys.setrecursionlimit(0)
+except ValueError:
+    print('ValueError')
+print(sys.getrecursionlimit())

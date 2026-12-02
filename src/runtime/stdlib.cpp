@@ -505,6 +505,32 @@ static Value sy_getdefaultencoding(VM& vm, uint32_t args_base, int nargs, Dict*)
   (void)vm; (void)args_base; (void)nargs;
   return v_ptrv(pyl_str_c(vm, "utf-8"));  // str 恒 UTF-8（语言不变量）
 }
+// ---- Phase A：sys 运行时元信息面 ----
+static Value sy_intern(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NA1();
+  if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
+    pyl_error(vm, EXC_TYPE, "intern() argument must be str, not %s", pyl_type_name(vm, ARG(0)));
+  Str* s = (Str*)v_ptr(ARG(0));
+  return v_ptrv(pyl_str_new(vm, s->data, s->len, true));  // 同串表复用；非驻留长串分配驻留副本
+}
+static Value sy_getrecursionlimit(VM& vm, uint32_t, int, Dict*) {
+  return pyl_int(vm, (int64_t)vm.recursion_limit);
+}
+static Value sy_setrecursionlimit(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NA1();
+  int64_t n;
+  if (!v_as_int64(vm, ARG(0), &n))
+    pyl_error(vm, EXC_TYPE, "an integer is required (got type %s)", pyl_type_name(vm, ARG(0)));
+  if (n < 1) pyl_error(vm, EXC_VALUE, "recursion limit must be greater or equal than 1");
+  if (n > 1000000000ll) pyl_error(vm, EXC_OVERFLOW, "recursion limit too large");
+  vm.recursion_limit = (uint32_t)n;  // 记录用：实际栈上限仍由 PYL_MAX_STACK 把守（见已知问题）
+  return VAL_NONE;
+}
+static Value sy_getrefcount(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NA1();
+  (void)args_base;
+  return pyl_int(vm, 1);  // GC 引擎无引用计数；接口桩（见已知问题）
+}
 
 static Value loc_getpreferredencoding(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)args_base; (void)nargs;  // 容忍可选哑参（CPython do_setlocale 形参，忽略）
@@ -2442,6 +2468,74 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, sys, "getdefaultencoding", sy_getdefaultencoding);
   mod_fn(vm, sys, "_init_venv", sys_init_venv);
   mod_fn(vm, sys, "_getframemodulename", sy_getframemodulename);  // typing 轮 3d-4（typing._caller 用）
+  // ---- Phase A：sys 元信息 ----
+  mod_fn(vm, sys, "intern", sy_intern);
+  mod_fn(vm, sys, "getrecursionlimit", sy_getrecursionlimit);
+  mod_fn(vm, sys, "setrecursionlimit", sy_setrecursionlimit);
+  mod_fn(vm, sys, "getrefcount", sy_getrefcount);
+  dict_set_str(vm, sys->globals, pyl_str_c(vm, "hexversion"), pyl_int(vm, 0x030F02F0));
+  dict_set_str(vm, sys->globals, pyl_str_c(vm, "dont_write_bytecode"), pyl_int(vm, 0));
+  dict_set_str(vm, sys->globals, pyl_str_c(vm, "path_importer_cache"), v_ptrv(pyl_new_dict(vm)));
+  {  // sys.implementation：CPython SimpleNamespace 形状（模块对象承载属性；不注册进 sys.modules）
+    Module* imp = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
+    imp->name = nullptr;
+    imp->globals = nullptr;
+    imp->name = pyl_str_c(vm, "sys.implementation");
+    imp->globals = pyl_new_dict(vm);
+    dict_set_str(vm, imp->globals, pyl_str_c(vm, "name"), v_ptrv(pyl_str_c(vm, "cpython")));
+    dict_set_str(vm, imp->globals, pyl_str_c(vm, "cache_tag"), v_ptrv(pyl_str_c(vm, "cpython-315")));
+    Value iv[5] = {pyl_int(vm, 3), pyl_int(vm, 15), pyl_int(vm, 2),
+                   v_ptrv(pyl_str_c(vm, "final")), pyl_int(vm, 0)};
+    dict_set_str(vm, imp->globals, pyl_str_c(vm, "version"), v_ptrv(pyl_new_tuple(vm, iv, 5)));
+    dict_set_str(vm, imp->globals, pyl_str_c(vm, "hexversion"), pyl_int(vm, 0x030F02F0));
+#ifdef _WIN32
+    dict_set_str(vm, imp->globals, pyl_str_c(vm, "_multiarch"), v_ptrv(pyl_str_c(vm, "win_amd64")));
+#else
+    dict_set_str(vm, imp->globals, pyl_str_c(vm, "_multiarch"), v_ptrv(pyl_str_c(vm, "")));
+#endif
+    dict_set_str(vm, sys->globals, pyl_str_c(vm, "implementation"), v_ptrv(imp));
+  }
+  {  // sys.flags：属性只读快照（引擎按模块对象承载；动态字段与 CPython 同名）
+    Module* fl = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
+    fl->name = nullptr;
+    fl->globals = nullptr;
+    fl->name = pyl_str_c(vm, "sys.flags");
+    fl->globals = pyl_new_dict(vm);
+    static const char* ZERO_FLAGS[] = {
+        "debug", "inspect", "interactive", "optimize", "no_user_site", "no_site",
+        "ignore_environment", "verbose", "bytes_warning", "quiet", "isolated",
+        "dev_mode", "utf8_mode", "safe_path"};
+    for (const char* f : ZERO_FLAGS)
+      dict_set_str(vm, fl->globals, pyl_str_c(vm, f), pyl_int(vm, 0));
+    dict_set_str(vm, fl->globals, pyl_str_c(vm, "dont_write_bytecode"), pyl_int(vm, 0));
+    dict_set_str(vm, fl->globals, pyl_str_c(vm, "hash_randomization"), pyl_int(vm, 1));
+    dict_set_str(vm, fl->globals, pyl_str_c(vm, "int_max_str_digits"), pyl_int(vm, 4300));
+    dict_set_str(vm, sys->globals, pyl_str_c(vm, "flags"), v_ptrv(fl));
+  }
+  {  // sys.stdlib_module_names：已提供 + 常见 CPython 标准库名（frozenset；接口探测用）
+    static const char* NAMES[] = {
+        "builtins", "sys", "math", "json", "gc", "serialize", "weakref", "zlib", "array",
+        "threads", "ctypes", "locale", "setuptools", "decimal", "base64", "csv", "cProfile",
+        "pstats", "re", "os", "ntpath", "posixpath", "random", "time", "genericpath",
+        "annotationlib", "functools", "asyncio", "itertools", "contextlib", "dataclasses",
+        "enum", "heapq", "bisect", "operator", "collections", "codecs", "datetime",
+        "subprocess", "argparse", "io", "typing", "pathlib", "logging", "socket", "gzip",
+        "zipfile", "_collections_abc", "_typing", "_weakrefset", "abc", "inspect", "keyword",
+        "types", "warnings", "errno", "stat", "struct", "hashlib", "hmac", "secrets", "uuid",
+        "glob", "fnmatch", "shutil", "tempfile", "filecmp", "traceback", "linecache",
+        "importlib", "pkgutil", "unittest", "doctest", "calendar", "platform", "getopt",
+        "optparse", "shlex", "colorsys", "getpass", "sched", "graphlib", "zipapp", "tomllib",
+        "configparser", "pprint", "string", "textwrap", "difflib", "reprlib", "numbers",
+        "fractions", "statistics", "copy", "copyreg", "pickle", "marshal", "queue",
+        "_thread", "concurrent", "multiprocessing", "ipaddress", "socketserver", "sqlite3",
+        "dbm", "shelve", "bz2", "lzma", "tarfile", "ssl", "urllib", "http", "email", "xml",
+        "tkinter", "turtle", "curses", "venv", "pip", "ensurepip"};
+    Rooted<Set*> rs(vm, pyl_new_set(vm, false));
+    for (const char* nm : NAMES) set_add_str(vm, rs, pyl_str_c(vm, nm));
+    Set* sset = rs;
+    sset->frozen = 1;  // 填充后冻结（set_add_str 拒绝写入冻结表）
+    dict_set_str(vm, sys->globals, pyl_str_c(vm, "stdlib_module_names"), v_ptrv((Set*)rs));
+  }
   {
     std::string exe_dir = current_exe_dir();
     Str* dir_s = pyl_str_new(vm, exe_dir.data(), (uint32_t)exe_dir.size(), false);

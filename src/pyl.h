@@ -597,6 +597,7 @@ struct VM {
   // ---- 2026-12-02 per-VM 状态（追加于尾部，保持既有字段偏移） ----
   uint64_t rng_state;   // random 内核状态（xorshift64*；每 VM 独立）
   void* ext_states;     // 插件私有状态链（.pil 经 api->vm_state_get/set；vm_destroy 释放）
+  uint32_t recursion_limit;  // sys.get/setrecursionlimit（记录用；栈上限仍由 PYL_MAX_STACK 把守）
 };
 
 // ---- 核心 API（对象构造 / 值语义） ----

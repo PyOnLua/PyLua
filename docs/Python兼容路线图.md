@@ -59,7 +59,7 @@
 | 4 | io 文本/缓冲层 | 无 `TextIOWrapper/BufferedReader/BufferedWriter/RawIOBase`；File 无 `newline`；`io.open` 只是内建 `open` 别名（`stdlib/io.pyl`） | `csv/subprocess/unittest/zipfile/gzip/json.dump` |
 | 5 | 内建数值/字节方法 | **已完成（2026-12-02）**：`int.to_bytes/from_bytes/bit_length`、`bytearray.fromhex` 已补齐（`methods.cpp` + `bigint.cpp` 字节序底座；用例 507） | ~~`struct/hashlib/uuid`~~ |
 | 6 | datetime 完整面 | 无 `date/time` 类；无 `isoformat/strftime/strptime/combine/replace`（`stdlib/datetime.pyl`） | `logging`、`calendar`、日期代码 |
-| 7 | sys 运行时元信息 | 缺 `implementation/intern/getrecursionlimit/setrecursionlimit/getrefcount/flags/dont_write_bytecode/stdlib_module_names/path_importer_cache`（`stdlib.cpp:2062-2187`） | `typing/annotationlib`、导入器风格代码 |
+| 7 | sys 运行时元信息 | **已完成（2026-12-03）**：`implementation/intern/get·setrecursionlimit/getrefcount/flags/dont_write_bytecode/stdlib_module_names/path_importer_cache/hexversion`（用例 510；refcount 与递归上限为接口桩，记入已知问题） | ~~`typing/annotationlib`、导入器风格代码~~ |
 | 8 | json 流式/对象面 | 仅 `dumps/loads`，无 `dump/load/Encoder/Decoder`（`stdlib.cpp:2244-2246`） | 配置/日志/序列化类库 |
 | 9 | 哈希/校验底座 | 无 `hashlib`、`binascii`；`zlib.crc32/adler32` 已有 | `hmac/secrets/uuid`、摘要类代码 |
 | 10 | 复制/归约协议 | 无 `copy/copyreg`、`__reduce_ex__` 约定 | `deepcopy`、`dataclasses.replace` |
@@ -169,7 +169,7 @@
 
 ### Phase A — 底座
 
-`sys` 元信息；`json` 拆 `_json` + `stdlib/json.pyl`；`io` 文本/缓冲包装；`errno/stat`；`traceback/linecache`；`copy/copyreg`；mimalloc 可选 override。
+`json` 拆 `_json` + `stdlib/json.pyl`；`io` 文本/缓冲包装；`errno/stat`；`traceback/linecache`；`copy/copyreg`；mimalloc 可选 override。
 
 ### Phase B — 薄模块（纯 `.pyl`）
 
