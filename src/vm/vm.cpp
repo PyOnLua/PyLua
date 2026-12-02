@@ -181,27 +181,20 @@ static Value gen_stopiter_to_runtime(VM& vm, Value exc) {
 }
 
 // ---- 装载期守护锚 ----
-// CLI 顶层一次性锚：recover==null 的致命上抛（bootstrap/编译窗 OOM）跳回 CLI 干净致命错出口。
-static jmp_buf* pyl_g_fatal_anchor = nullptr;
-static unsigned long pyl_g_fatal_tid = 0;
-#if defined(_WIN32)
-extern "C" __declspec(dllimport) unsigned long __stdcall GetCurrentThreadId(void);
-#define PYL_CUR_TID() GetCurrentThreadId()
-#else
-#include <pthread.h>
-#define PYL_CUR_TID() ((unsigned long)pthread_self())
-#endif
-void pyl_set_fatal_anchor(jmp_buf* b) {
+// 线程级单槽：recover==null 的致命上抛（bootstrap/编译窗 OOM）跳回本线程的干净致命错出口。
+// set 返回旧锚——同线程多 VM 可保存/恢复实现嵌套，避免跨 VM 覆盖。
+static thread_local jmp_buf* pyl_g_fatal_anchor = nullptr;
+jmp_buf* pyl_set_fatal_anchor(jmp_buf* b) {
+  jmp_buf* prev = pyl_g_fatal_anchor;
   pyl_g_fatal_anchor = b;
-  pyl_g_fatal_tid = b ? PYL_CUR_TID() : 0;
+  return prev;
 }
 
 // 投递尾段（pyl_throw / pyl_throw_oom 共用）：有恢复点则 longjmp
 [[noreturn]] static void throw_deliver(VM& vm) {
   if (vm.recover) longjmp(*vm.recover, 1);
-  // 装载期守护锚：bootstrap/编译窗无 execute 帧的致命上抛（OOM 为主）——设锚且属主线程则转 CLI 干净致命错
-  if (pyl_g_fatal_anchor && pyl_g_fatal_tid == PYL_CUR_TID())
-    longjmp(*pyl_g_fatal_anchor, 1);
+  // 装载期守护锚：bootstrap/编译窗无 execute 帧的致命上抛（OOM 为主）——本线程设锚则转干净致命错
+  if (pyl_g_fatal_anchor) longjmp(*pyl_g_fatal_anchor, 1);
   fprintf(vm.errout, "pylua internal: throw outside execution\n");
   fflush(vm.errout);
   abort();
@@ -2477,8 +2470,8 @@ enter_loop:;
       if (tn > 0) { if (tn > (int)sizeof(tb) - 1) tn = (int)sizeof(tb) - 1; _write(2, tb, (unsigned)tn); }
     }
     {
-      extern uintptr_t pyl_dbg_dead_ptrs[512];
-      extern unsigned pyl_dbg_dead_n;
+      extern thread_local uintptr_t pyl_dbg_dead_ptrs[512];
+      extern thread_local unsigned pyl_dbg_dead_n;
       if (pyl_dbg_dead_n) {
         char tb2[192];
         unsigned cnt = pyl_dbg_dead_n < 512 ? pyl_dbg_dead_n : 512;

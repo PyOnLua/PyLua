@@ -353,6 +353,7 @@ static bool module_locatable(VM& vm, const std::vector<std::string>& roots, cons
 // 命中 .pyl/.py 源码时：邻位 .plc 新鲜（mtime >= 源码）→ 直接反序列化执行（快路径，省编译）
 static std::mutex g_plccache_mu;
 static std::unordered_map<std::string, bool> g_plccache_bad_dir;  // dir → 写失败（记忆）
+static constexpr size_t kPlcBadDirCap = 1024;  // 进程级 memo 上限：异常多的目录不再记忆，避免无界增长
 
 static bool plc_cache_enabled() {
   static const bool off = [] {
@@ -369,6 +370,7 @@ static bool plc_dir_remembered_bad(const std::string& dir) {
 
 static void plc_remember_bad(const std::string& dir) {
   std::lock_guard<std::mutex> lk(g_plccache_mu);
+  if (g_plccache_bad_dir.size() >= kPlcBadDirCap) return;  // 到顶后放弃记忆（只影响重复尝试的开销）
   g_plccache_bad_dir[dir] = true;
 }
 

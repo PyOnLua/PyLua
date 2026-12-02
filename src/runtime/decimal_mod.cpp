@@ -1186,6 +1186,7 @@ void rt_register_decimal_core(VM& vm) {
     n->name = pyl_str_c(vm, "from_float");
     n->fn = dm_from_float;
     n->user = nullptr;
+    n->user_free = nullptr;
     Wrapper* w = (Wrapper*)gc_alloc(vm, T_WRAPPER, sizeof(Wrapper));
     w->kind = W_CLASSMETHOD;
     w->a = v_ptrv(n);

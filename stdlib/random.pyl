@@ -5,7 +5,7 @@
 #   - 本文件：CPython random.py 里纯脚本的那一层——Random 类、choices、triangular 与各分布函数。
 # 与 CPython 的差异：
 #   - 生成器是 xorshift64*（非梅森旋转），同一 seed 的序列与 CPython 不同（本实现内可复现）；
-#   - 随机状态是每线程一份的全局状态：多个 Random 实例共享状态（CPython 每实例独立）；
+#   - 随机状态是每 VM 一份的全局状态：同一 VM 内多个 Random 实例共享状态（CPython 每实例独立）；
 #   - seed(str) 用 CPython version=1 的多项式哈希（version=2 要 sha512，本实现无 hashlib）；
 #   - getrandbits(k) 只收 k ∈ 1..63；randbytes 用 getrandbits(8) 逐字节拼。
 import math as _math
@@ -38,7 +38,7 @@ def _seed_to_int(a, version):
 
 
 class Random:
-    """Random(wahl=None) —— 注意：各实例共享每线程一份的生成器状态（见文件头）。"""
+    """Random(wahl=None) —— 注意：同 VM 内各实例共享一份生成器状态（见文件头）。"""
 
     def __init__(self, x=None):
         self.seed(x)

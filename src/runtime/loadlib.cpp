@@ -9,10 +9,18 @@ namespace pyl {
 
 namespace {
 
-// 插件函数盒（immortal——进程级不释放）
+// 插件函数盒：所有权归所属 Native（GC 回收时经 user_free 释放）
 struct ExtFn {
   void* fn;
   void* user;
+};
+
+// per-VM 插件私有状态节点（malloc；vm_destroy 统一释放）
+struct ExtStateNode {
+  const void* key;
+  void* state;
+  void (*free_fn)(void*);
+  ExtStateNode* next;
 };
 
 inline VM& as_vm(pyl_vm* v) { return *(VM*)(void*)v; }
@@ -51,7 +59,9 @@ Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return r;
 }
 
-// 插件入口/函数 → 可调用 Native（ExtFn 盒 immortal；name 仅诊断显示）
+static void extfn_free(void* p) { free(p); }
+
+// 插件入口/函数 → 可调用 Native（ExtFn 盒随 Native 回收；name 仅诊断显示）
 Native* make_ext_native(VM& vm, void* fn, void* user, const char* name) {
   ExtFn* e = (ExtFn*)malloc(sizeof(ExtFn));
   if (!e) pyl_error(vm, EXC_RUNTIME, "loadlib: out of memory");
@@ -66,7 +76,8 @@ Native* make_ext_native(VM& vm, void* fn, void* user, const char* name) {
   n->name = pyl_str_c(vm, name ? name : "extfn");
   n->fn = ext_trampoline;
   n->user = e;
-  eowner.p = nullptr;  // 所有权移交 Native（immortal，进程级不释放）
+  n->user_free = extfn_free;
+  eowner.p = nullptr;  // 所有权移交 Native（GC 回收时经 user_free 释放）
   return n;
 }
 
@@ -100,6 +111,7 @@ static Native* make_thunk(VM& vm, NativeFn fn) {
   n->name = pyl_str_c(vm, "__ext_thunk__");
   n->fn = fn;
   n->user = nullptr;
+  n->user_free = nullptr;
   return n;
 }
 
@@ -427,9 +439,51 @@ static void x_unpin(pyl_vm* v, int handle) {
   gc_unpin(as_vm(v), (uint32_t)handle);
 }
 
+// —— v4：per-VM 插件私有状态
+static void* x_vm_state_get(pyl_vm* v, const void* key) {
+  if (!v || !key) return nullptr;
+  for (ExtStateNode* n = (ExtStateNode*)as_vm(v).ext_states; n; n = n->next)
+    if (n->key == key) return n->state;
+  return nullptr;
+}
+static int x_vm_state_set(pyl_vm* v, const void* key, void* state, void (*free_fn)(void*)) {
+  if (!v || !key) return -1;
+  VM& vm = as_vm(v);
+  for (ExtStateNode* n = (ExtStateNode*)vm.ext_states; n; n = n->next)
+    if (n->key == key) {
+      void* old = n->state;
+      void (*old_free)(void*) = n->free_fn;
+      n->state = state;
+      n->free_fn = free_fn;
+      if (old_free) old_free(old);  // 替换语义：旧状态先释放（回调不得触碰 VM/api）
+      return 0;
+    }
+  ExtStateNode* n = (ExtStateNode*)malloc(sizeof(ExtStateNode));
+  if (!n) return -1;
+  n->key = key;
+  n->state = state;
+  n->free_fn = free_fn;
+  n->next = (ExtStateNode*)vm.ext_states;
+  vm.ext_states = n;
+  return 0;
+}
+
 }  // namespace
 
-// API 表实例（v2；object.cpp T_PLUGIN 分发共用——pyl.h extern 声明）
+// vm_destroy：释放插件私有状态链。调用点固定在 gc_free_all 之后——T_PLUGIN 的 free 钩子
+// （如 ctypes 闭包归还空闲槽）此时已执行完，状态仍然有效。
+void pyl_vm_state_destroy(VM& vm) {
+  ExtStateNode* n = (ExtStateNode*)vm.ext_states;
+  vm.ext_states = nullptr;
+  while (n) {
+    ExtStateNode* next = n->next;
+    if (n->free_fn) n->free_fn(n->state);
+    free(n);
+    n = next;
+  }
+}
+
+// API 表实例（v4；object.cpp T_PLUGIN 分发共用——pyl.h extern 声明）
 const pyl_ApiV1 pyl_ext_api_v1 = {
     PYL_ABI_VERSION,
     x_arg, x_nargs, x_kwarg,
@@ -442,6 +496,7 @@ const pyl_ApiV1 pyl_ext_api_v1 = {
     x_pin, x_unpin,
     x_raise_value, x_new_int_u64, x_as_int_u64,
     x_pcall_native,
+    x_vm_state_get, x_vm_state_set,
 };
 
 // ---- loadlib(path, symbol) 内建 ----

@@ -3531,6 +3531,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->meta_call_skip = VAL_UNDEF;  // VM 由 calloc 清零，全零不是 VAL_UNDEF——须显式置"无标记"
   vm->type_dict_epoch = 1;         // 0 保留作 Type::hook_epoch 未初始化哨兵
   vm->oom_size = 0;
+  vm->rng_state = 0x9E3779B97F4A7C15ull;  // random 内核初值（per-VM；与历史 thread_local 初值一致）
   vm->gc.freeze = 0;
   {
     // NTH 注入 per-VM 初始化（先于本函数首次 alloc_fn 调用——初栈分配）
@@ -3722,6 +3723,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
         n->name = pyl_str_c(*vm, name);
         n->fn = fn;
         n->user = nullptr;
+        n->user_free = nullptr;
         dict_set_str(*vm, t->dict, n->name, v_ptrv(n));
       };
       for (int k = 0; k < PK_MAX; k++) {
@@ -3745,6 +3747,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
       on->name = nullptr;
       on->fn = nullptr;
       on->user = nullptr;
+      on->user_free = nullptr;
       on->name = pyl_str_c(*vm, "__new__");
       on->fn = n_object_new;
       dict_set_str(*vm, obj->dict, on->name, v_ptrv(on));
@@ -3760,6 +3763,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
         on->name = nullptr;
         on->fn = nullptr;
         on->user = nullptr;
+        on->user_free = nullptr;
         on->name = pyl_str_c(*vm, e.name);
         on->fn = e.fn;
         dict_set_str(*vm, obj->dict, on->name, v_ptrv(on));
@@ -3776,6 +3780,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
         tn->name = nullptr;
         tn->fn = nullptr;
         tn->user = nullptr;
+        tn->user_free = nullptr;
         tn->name = pyl_str_c(*vm, e.name);
         tn->fn = e.fn;
         dict_set_str(*vm, tp->dict, tn->name, v_ptrv(tn));
@@ -3790,6 +3795,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
         n->name = nullptr;
         n->fn = nullptr;
         n->user = nullptr;
+        n->user_free = nullptr;
         n->name = pyl_str_c(*vm, nm);
         n->fn = fn;
         n->user = user;
@@ -3865,6 +3871,8 @@ void vm_destroy(VM* vm) {
   // 释放所有 GC 对象（含子结构）——统一走 gc_free_all
   vm->keep_n = 0;  // 保活表项指向的对象即将全部释放——先清表，不让它留悬挂项
   gc_free_all(*vm);
+  // 插件私有状态在 GC 全清之后释放：T_PLUGIN 的 free 钩子（ctypes 闭包归还空闲槽等）需要状态仍有效
+  pyl_vm_state_destroy(*vm);
   vm->alloc_fn(vm->alloc_ud, vm->main_co.stack, vm->main_co.stacksize * sizeof(Value), 0);
   vm->alloc_fn(vm->alloc_ud, vm->strtab, 0, 0);
   vm->strtab = nullptr;

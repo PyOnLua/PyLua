@@ -951,6 +951,7 @@ class Engine {
       n->name = nullptr;
       n->fn = nullptr;
       n->user = nullptr;
+      n->user_free = nullptr;  // box 由 Engine 的 keep_raw_ 统一释放，不归 Native
       n->name = pyl_str_c(*eng_.vm_, fname);
       n->fn = FieldThunk<T, F>::call;
       n->user = box;
@@ -1015,6 +1016,7 @@ class Engine {
     n->name = nullptr;
     n->fn = nullptr;
     n->user = nullptr;
+    n->user_free = nullptr;  // 宿主盒由 Engine 统一释放
     n->name = pyl_str_c(*vm_, name);
     n->fn = fn;
     n->user = user;

@@ -42,6 +42,7 @@ Native* pyl_reg_native(VM& vm, Dict* target, const char* name, NativeFn fn, void
   n->name = pyl_str_c(vm, name);
   n->fn = fn;
   n->user = user;
+  n->user_free = nullptr;
   dict_set_str(vm, target, n->name, v_ptrv(n));
   return n;  // n 已由 target 生根
 }
@@ -3235,6 +3236,7 @@ static void rt_register_payload_types(VM& vm) {
       n->name = (Str*)v_ptr(mt->entries[i].k);
       n->fn = method_trampoline;
       n->user = (void*)(uintptr_t)((uint8_t)k + 1);
+      n->user_free = nullptr;
       dict_set_str(vm, vm.prim_types[k]->dict, n->name, v_ptrv(n));
     }
   }
@@ -3244,6 +3246,7 @@ static void rt_register_payload_types(VM& vm) {
     n->name = pyl_str_c(vm, "fromkeys");
     n->fn = m_dict_fromkeys;
     n->user = nullptr;
+    n->user_free = nullptr;
     Wrapper* w = (Wrapper*)gc_alloc(vm, T_WRAPPER, sizeof(Wrapper));
     w->kind = W_CLASSMETHOD;
     w->a = v_ptrv(n);

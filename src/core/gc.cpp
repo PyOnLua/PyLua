@@ -12,8 +12,8 @@
 
 namespace pyl {
 #ifdef PYL_VM_TRACE
-uintptr_t pyl_dbg_dead_ptrs[512];
-unsigned pyl_dbg_dead_n = 0;
+thread_local uintptr_t pyl_dbg_dead_ptrs[512];
+thread_local unsigned pyl_dbg_dead_n = 0;
 #endif
 void re_free_prog(void* prog);   // regex.cpp：释放编译产物
 }
@@ -623,8 +623,8 @@ static void sweep_release(VM& vm, GCObject* o) {
   }
 #ifdef PYL_VM_TRACE
   if (o->tt == T_DICT) {
-    extern uintptr_t pyl_dbg_dead_ptrs[512];
-    extern unsigned pyl_dbg_dead_n;
+    extern thread_local uintptr_t pyl_dbg_dead_ptrs[512];
+    extern thread_local unsigned pyl_dbg_dead_n;
     pyl_dbg_dead_ptrs[pyl_dbg_dead_n % 512] = (uintptr_t)o;
     pyl_dbg_dead_n++;
   }
@@ -966,8 +966,8 @@ void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size) {
   }
 #ifdef PYL_VM_TRACE
   {
-    extern uintptr_t pyl_dbg_dead_ptrs[512];
-    extern unsigned pyl_dbg_dead_n;
+    extern thread_local uintptr_t pyl_dbg_dead_ptrs[512];
+    extern thread_local unsigned pyl_dbg_dead_n;
     for (unsigned di = 0; di < 512 && pyl_dbg_dead_n; di++)
       if (pyl_dbg_dead_ptrs[di] == (uintptr_t)o) pyl_dbg_dead_ptrs[di] = 0;
   }
@@ -1243,6 +1243,16 @@ static void gc_free_plugin(VM&, GCObject* o) {
   if (po->hooks && po->hooks->free) po->hooks->free(po->self);
 }
 
+// T_NATIVE：user 默认是借用载荷（宿主盒/静态表/小整数），仅当 user_free 非空时才拥有并释放
+static void gc_free_native(VM&, GCObject* o) {
+  Native* n = (Native*)o;
+  void (*f)(void*) = n->user_free;
+  if (f) {
+    n->user_free = nullptr;  // 防重复释放
+    f(n->user);
+  }
+}
+
 // ---- weakref ----
 // 弱语义本体：referent 不追（trav 缺席即不保活——本类型 traverse 只标 callback）
 static void gc_trav_weakref(VM& vm, GCObject* o) {
@@ -1385,7 +1395,7 @@ static void gc_register_builtins() {
   gc_register_type(T_SLICE,     "slice",     gc_trav_slice, gc_free_none);  // 三槽位为脚本值
   gc_register_type(T_PROTO,     "proto",     gc_trav_proto, gc_free_proto);
   gc_register_type(T_FUNCTION,  "function",  gc_trav_function, gc_free_none);  // upvals 数组内联于对象尾部
-  gc_register_type(T_NATIVE,    "native",    gc_trav_native, gc_free_none);
+  gc_register_type(T_NATIVE,    "native",    gc_trav_native, gc_free_native);
   gc_register_type(T_BOUND,     "bound",     gc_trav_bound, gc_free_none);
   gc_register_type(T_WRAPPER,   "wrapper",   gc_trav_wrapper, gc_free_none);
   gc_register_type(T_UPVAL,     "upvalue",   gc_trav_upval, gc_free_none);

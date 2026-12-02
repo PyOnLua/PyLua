@@ -5,8 +5,8 @@
 #include <stdint.h>
 #include <stddef.h>
 
-// ---- ABI 版本（v2：仅表尾追加 raise_value/new_int_u64，旧槽零变更） ----
-#define PYL_ABI_VERSION 3
+// ---- ABI 版本（v4：仅表尾追加 per-VM 插件私有状态槽，旧槽零变更） ----
+#define PYL_ABI_VERSION 4
 
 #if defined(__GNUC__) || defined(__clang__)
 #define PYL_API_NORETURN __attribute__((noreturn))
@@ -61,7 +61,7 @@ typedef struct pyl_obj_hooks {
 // 可用 raise_value 重新抛出，或在 C 回调边界吞掉（ctypes 语义）。
 typedef int (*pyl_pcall_native_fn)(pyl_vm*, void* ud);
 
-// ---- API 表（v1 = 30 函数；v2 表尾追加 3 = 33；v3 表尾追加 1 = 34。布局冻结，只能尾加） ----
+// ---- API 表（v1 = 30；v2 表尾追加 3 = 33；v3 追加 1 = 34；v4 追加 2 = 36。布局冻结，只能尾加） ----
 struct pyl_ApiV1 {
   int abi_version;  // 恒 = PYL_ABI_VERSION
 
@@ -116,6 +116,12 @@ struct pyl_ApiV1 {
 
   // ---- v3 表尾追加 ----
   int (*pcall_native)(pyl_vm*, pyl_pcall_native_fn fn, void* ud, pyl_value* err);
+
+  // ---- v4 表尾追加：per-VM 插件私有状态 ----
+  // key 为插件自选的稳定地址（如静态变量地址）。set 命中同一 key 时先调用旧 free_fn 再替换。
+  // free_fn 在 VM 的 GC 对象全部释放后调用（vm_destroy），不得触碰 pyl_value / 任何 VM api。
+  void* (*vm_state_get)(pyl_vm*, const void* key);
+  int   (*vm_state_set)(pyl_vm*, const void* key, void* state, void (*free_fn)(void*));
 };
 
 #ifdef __cplusplus

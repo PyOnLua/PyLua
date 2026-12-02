@@ -232,7 +232,8 @@ enum ProtoFlags : uint32_t { PF_GENERATOR = 1, PF_CLASSBODY = 2, PF_VARARGS = 4 
 struct Function { GCObject h; Proto* p; Upvalue** upvals; uint8_t nupvals; List* defaults;
                   List* kw_defaults; Dict* attrs; Dict* slots; };  // kw_defaults：仅关键字形参默认值（VAL_NONE=必填）
 using NativeFn = Value (*)(VM& vm, uint32_t args_base, int nargs, Dict* kw);  // 索引式栈参数 + 关键字参数
-struct Native   { GCObject h; Str* name; NativeFn fn; void* user; };  // user：宿主绑定层桥接载荷
+// user：宿主绑定层桥接载荷；user_free 非空表示 user 归本对象所有（GC 回收时调用，loadlib 的 ExtFn 用）
+struct Native   { GCObject h; Str* name; NativeFn fn; void* user; void (*user_free)(void*); };
 struct Bound    { GCObject h; Value self; Value func; };
 enum WrapKind : uint8_t { W_PROPERTY, W_CLASSMETHOD, W_STATICMETHOD };
 // property/classmethod/staticmethod 包装（真类型化轮扩槽）：property a=fget b=fset c=fdel d=doc；
@@ -593,6 +594,9 @@ struct VM {
   GcPauseRec* pauses; uint32_t pause_n, pause_cap;
   // NotImplemented 单例
   Value not_impl;
+  // ---- 2026-12-02 per-VM 状态（追加于尾部，保持既有字段偏移） ----
+  uint64_t rng_state;   // random 内核状态（xorshift64*；每 VM 独立）
+  void* ext_states;     // 插件私有状态链（.pil 经 api->vm_state_get/set；vm_destroy 释放）
 };
 
 // ---- 核心 API（对象构造 / 值语义） ----
@@ -1051,8 +1055,8 @@ inline void pyl_gc_pause_exit_check(VM& vm, uint32_t depth0, const char* where) 
   (void)vm; (void)depth0; (void)where;
 #endif
 }
-// 装载期守护锚：CLI 在 main 入口设置
-void pyl_set_fatal_anchor(jmp_buf* b);
+// 装载期守护锚：线程级单槽；返回旧锚，供同线程多 VM 嵌套时保存/恢复
+jmp_buf* pyl_set_fatal_anchor(jmp_buf* b);
 Value pyl_make_exc(VM& vm, ExcKind kind, const char* msg);
 // OSError 带 errno 抛出
 [[noreturn]] void pyl_os_error(VM& vm, int eno, Str* filename = nullptr);
@@ -1143,6 +1147,7 @@ void pyl_channel_unref(int cid);           // T_CHANNEL GC 回收（refs--；0 �
 void pyl_thread_unref(int tid);            // T_THREAD GC 回收（done 且无人 join → 清理）
 void pyl_threads_note_vm_destroy(VM& vm);  // vm_destroy 前：清除指向该 VM 的等待登记
 void pyl_threads_shutdown(bool join_all);  // 进程退出：join 非守护线程 / detach 守护线程
+void pyl_vm_state_destroy(VM& vm);         // vm_destroy：释放插件私有状态链（在 gc_free_all 之后）
 void rt_register_threads(VM& vm);          // natives 注入 threads 模块（模块由 prelude 建立）
 void pyl_run_threads_module(VM& vm);       // threads 懒加载（首次 import 时编译+注入；prelude.cpp）
 
@@ -1157,9 +1162,9 @@ void rt_register_re(VM& vm);        // re 模块（regex.cpp）
 void*   pyl_dylib_open(const char* path, char* errbuf, int errcap);  // → LibCtx；失败 nullptr+errbuf
 void*   pyl_dylib_sym(void* lib, const char* sym);                   // → 符号地址；失败 nullptr
 void    rt_register_loadlib(VM& vm);  // loadlib 内建 + 插件入口包装助手（runtime/loadlib.cpp）
-// import .pil 分支共用：把已解析的插件入口符号包成可调用 Native（ExtFn 盒 immortal）
+// import .pil 分支共用：把已解析的插件入口符号包成可调用 Native（ExtFn 盒随 Native 回收）
 Value   pyl_ext_wrap_entry(VM& vm, void* fn, void* user, const char* name);
-// C ABI 表实例（v2 = v1 表尾追加 2 槽；runtime/loadlib.cpp 定义；object.cpp T_PLUGIN 分发共用）
+// C ABI 表实例（v4 = v1 表尾追加 v2/v3/v4 槽；runtime/loadlib.cpp 定义；object.cpp T_PLUGIN 分发共用）
 extern const pyl_ApiV1 pyl_ext_api_v1;
 char* pyl_zip_read_entry(VM& vm, const char* zip_path, const char* entry, uint32_t* out_len);
 bool  pyl_zip_locate(VM& vm, const char* zip_path, const char* entry);
