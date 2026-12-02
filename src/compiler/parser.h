@@ -1819,8 +1819,10 @@ struct Parser {
             if (seen_kw) { err = {cur().line, "positional argument follows keyword argument"}; return nullptr; }
             Node* arg = parse_expr();
             if (!arg) return nullptr;
-            if (at_kw(KW_FOR) && !arg->unpack && !arg->dstar)
+            if (at_kw(KW_FOR) && !arg->unpack && !arg->dstar) {
               arg = parse_compr(arg, true, false, false);  // 生成器作实参：'
+              if (!arg) return nullptr;
+            }
             n->kids.push_back(arg);
           }
           if (at_op(P_COMMA)) { advance(); continue; }
@@ -1909,10 +1911,15 @@ struct Parser {
         bool is_fstr = (t.kind == TK_FSTRING);
         bool byts = (t.kind == TK_STRING && t.byts != 0);
         std::vector<FStrPart> parts;
+        CxxGuard<std::vector<FStrPart>> gparts(vm, &parts);
         Str* s = nullptr;  // 纯 str 拼接结果（is_fstr == false 时用）
         StrBuf cat;        // 相邻普通串累积缓冲（循环外复用——旧版每步新建并复制全前缀 O(N²)）
+        cat.init();
+        SbGuard gcat(vm, cat);
         bool cat_used = false;
         StrBuf flit;       // f-string 模式下连续纯字面量段累积缓冲（消除 merge_lit O(N²)）
+        flit.init();
+        SbGuard gflit(vm, flit);
         bool flit_used = false;
         if (is_fstr) parts = t.fparts;
         else s = t.str;
@@ -1926,11 +1933,11 @@ struct Parser {
             p.lit = flit.finish(vm, false);
             parts.push_back(p);
           }
+          flit.init();
           flit_used = false;
         };
         auto merge_lit = [&](Str* x) {  // 把纯字面量 x 并入 flit/parts 尾部
           if (!flit_used) {
-            flit.init();
             if (!parts.empty() && parts.back().expr.empty() && parts.back().eq.empty()) {
               if (parts.back().lit) flit.put(vm, parts.back().lit->data, parts.back().lit->len);
             } else {
@@ -1944,7 +1951,7 @@ struct Parser {
         while (true) {
           if (at(TK_FSTRING) && !byts) {
             if (!is_fstr) {  // "a" f"b"：普通串转成 f-string 的字面量首段
-              if (cat_used) { s = cat.finish(vm, false); cat_used = false; }
+              if (cat_used) { s = cat.finish(vm, false); cat.init(); cat_used = false; }
               FStrPart p{};
               p.lit = s;
               parts.push_back(p);
@@ -1960,7 +1967,7 @@ struct Parser {
             Str* t2 = cur().str;
             if (is_fstr) merge_lit(t2);
             else {  // 普通 str 拼接（同族）：复用单个 StrBuf 累积
-              if (!cat_used) { cat.init(); if (s) cat.put(vm, s->data, s->len); cat_used = true; }
+              if (!cat_used) { if (s) cat.put(vm, s->data, s->len); cat_used = true; }
               cat.put(vm, t2->data, t2->len);
             }
             advance();
@@ -1969,7 +1976,7 @@ struct Parser {
           }
         }
         flush_flit();
-        if (cat_used) { s = cat.finish(vm, false); cat_used = false; }
+        if (cat_used) { s = cat.finish(vm, false); cat.init(); cat_used = false; }
         if (byts) {
           Node* n = nd(NK_Bytes);
           n->str = s;

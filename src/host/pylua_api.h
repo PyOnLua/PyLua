@@ -1,4 +1,4 @@
-// pylua_api.h 鈥?C++ 瀹夸富宓屽叆 API锛坔eader-only锛屾妧鏈柟妗?搂10锛夈€?
+// pylua_api.h — C++ 宿主嵌入 API（header-only，技术方案 §10）。
 
 #pragma once
 #include "../pyl.h"
@@ -40,7 +40,7 @@ template <> struct Conv<int> {
 };
 template <> struct Conv<double> {
   static Value to(VM&, double v) { return v_dblv(v); }
-  // 闈炴暟鍊兼姏 TypeError锛氭鍓?v_as_double 闈欓粯缁?0.0鈥斺€旇剼鏈繑鍥炲瓧绗︿覆 / None 鏃跺涓绘嬁鍒?0.0 鑰屼笉鏄敊璇€?
+  // 非数值抛 TypeError：此前 v_as_double 静默给 0.0——脚本返回字符串 / None 时宿主拿到 0.0 而不是错误。
   static double from(VM& vm, Value v) {
     double d;
     if (!v_as_double_chk(vm, v, &d)) pyl_error(vm, EXC_TYPE, "expected float");
@@ -64,18 +64,18 @@ template <> struct Conv<const char*> {
   static Value to(VM& vm, const char* v) {
     return v_ptrv(pyl_str_new(vm, v, (uint32_t)strlen(v), false));
   }
-  // 馃敶鍑哄€熸寚閽堝绾︼細杩斿洖鐨?data 鎸囬拡浠呭湪涓嬩竴娆″彲鑳藉垎閰?閲嶅叆鑴氭湰锛坧yl_call/ dict_set/pyl_strvalue 绛夛級涔嬪墠鏈夋晥鈥斺€斾换浣曟绫昏皟鐢ㄥ悗鏃ф寚閽堥』閲嶅彇
+  // 🔴出借指针契约：返回的 data 指针仅在下一次可能分配/重入脚本（pyl_call/ dict_set/pyl_strvalue 等）之前有效——任何此类调用后旧指针须重取
   static const char* from(VM& vm, Value v) { return pyl_strvalue(vm, v)->data; }
 };
 
-// ---------------- STL 瀹瑰櫒鏃忥紙妯℃澘閫掑綊 鈫?浠绘剰宓屽锛?----
-// to 鏂瑰悜濉绾緥锛氬鍣ㄥ湪寤衡啋濉湡闂存寕鏍广€?
+// ---------------- STL 容器族（模板递归 → 任意嵌套） ----
+// to 方向填装纪律：容器在建→填期间挂根。
 template <typename T>
 struct Conv<std::vector<T>> {
   static Value to(VM& vm, const std::vector<T>& v) {
-    Rooted<List*> l(vm, pyl_new_list(vm));  // 瀹瑰櫒璺ㄥ～瑁呬繚娲?
+    Rooted<List*> l(vm, pyl_new_list(vm));  // 容器跨填装保活
     if (!v.empty()) {
-      // 鍏嶅€嶅 realloc 鐨勫鏁拌疆娆′笌绱 ~2n 妲芥惉杩愨€斺€旀暟鍊煎厓绱狅紙Conv 鏃犲垎閰嶏級鏃跺惊鐜€€鍖栦负绾洿鍐?
+      // 免倍增 realloc 的对数轮次与累计 ~2n 槽搬运——数值元素（Conv 无分配）时循环退化为纯直写
       l->items = (Value*)pyl_realloc_checked(vm, l->items, 0,
                                              (size_t)v.size() * sizeof(Value));
       l->cap = (uint32_t)v.size();
@@ -89,7 +89,7 @@ struct Conv<std::vector<T>> {
     List* l = (List*)v_ptr(v);
     RootScope scope(vm);
     std::vector<Value> vals;
-    CxxGuard<std::vector<Value>> gvals(vm, &vals);  // 鍏冪礌杞崲鍙?pyl_error锛坙ongjmp 璺宠繃鏋愭瀯锛夛細灞€閮ㄥ鍣ㄧ粡娓呯悊閾鹃噴鏀?
+    CxxGuard<std::vector<Value>> gvals(vm, &vals);  // 元素转换可 pyl_error（longjmp 跳过析构）：局部容器经清理链释放
     vals.reserve(l->size);
     for (uint32_t i = 0; i < l->size; i++) vals.push_back(scope.keep(l->items[i]));
     std::vector<T> out;
@@ -100,13 +100,13 @@ struct Conv<std::vector<T>> {
   }
 };
 
-// map/unordered_map 鍏辩敤涓€瀵硅緟鍔╋紙key_type/mapped_type 鎻愬彇锛?
+// map/unordered_map 共用一对辅助（key_type/mapped_type 提取）
 template <typename M>
 static Value map_conv_to(VM& vm, const M& m) {
-  Rooted<Dict*> d(vm, pyl_new_dict(vm));  // 瀹瑰櫒璺ㄥ～瑁呬繚娲?
+  Rooted<Dict*> d(vm, pyl_new_dict(vm));  // 容器跨填装保活
   for (const auto& kv : m) {
     Value kvv = Conv<typename M::key_type>::to(vm, kv.first);
-    PinGuard kpin(vm, kvv);  // 閿殑鐭牴锛氶敭杞畬鍒?dict_set 涔嬮棿闅旂潃鍊肩殑杞崲锛堝彲璺戣剼鏈級
+    PinGuard kpin(vm, kvv);  // 键的短根：键转完到 dict_set 之间隔着值的转换（可跑脚本）
     Value vv = Conv<typename M::mapped_type>::to(vm, kv.second);
     dict_set(vm, d, kvv, vv);
   }
@@ -117,14 +117,14 @@ static M map_conv_from(VM& vm, Value v) {
   if (!(v_is_ptr(v) && v_ptr(v)->tt == T_DICT))
     pyl_error(vm, EXC_TYPE, "expected dict");
   Dict* d = (Dict*)v_ptr(v);
-  // 閿€煎厛鎴愬鎷疯繘灞€閮ㄦ暟缁勫苟鎸傛牴锛屽啀杞崲锛堝悓 Conv<vector>::from锛夛細閿殑杞崲鍙噸鍏ヨ剼鏈紝鍏堕棿鍘熷瓧鍏稿彲鑳借鏀瑰啓鎴栧洖鏀垛€斺€斾箣鍚庝笉鍐嶈 d 鐨勫唴閮ㄧ粨鏋?
+  // 键值先成对拷进局部数组并挂根，再转换（同 Conv<vector>::from）：键的转换可重入脚本，其间原字典可能被改写或回收——之后不再读 d 的内部结构
   RootScope scope(vm);
   std::vector<Value> kvs;
-  CxxGuard<std::vector<Value>> gkvs(vm, &kvs);  // 閿€艰浆鎹㈠彲 pyl_error锛坙ongjmp 璺宠繃鏋愭瀯锛夛細缁忔竻鐞嗛摼閲婃斁
+  CxxGuard<std::vector<Value>> gkvs(vm, &kvs);  // 键值转换可 pyl_error（longjmp 跳过析构）：经清理链释放
   kvs.reserve((size_t)d->elive * 2);
   for (uint32_t i = 0; i < d->esize; i++) {
     Value k = d->entries[i].k;
-    if (k == VAL_UNDEF) continue;  // 绌烘Ы/宸插垹姝绘Ы
+    if (k == VAL_UNDEF) continue;  // 空槽/已删死槽
     kvs.push_back(scope.keep(k));
     kvs.push_back(scope.keep(d->entries[i].v));
   }
@@ -133,7 +133,7 @@ static M map_conv_from(VM& vm, Value v) {
   using K = typename M::key_type;
   using V = typename M::mapped_type;
   for (size_t i = 0; i + 1 < kvs.size(); i += 2) {
-    // 閿€奸『搴忚浆鎹€佸悇鑷垚鍙ワ細鍏堣浆濂界殑閿寕 CxxGuard鈥斺€斿€艰浆鎹㈠け璐ワ紙longjmp 璺宠繃鏋愭瀯锛夋椂涓嶆硠婕?
+    // 键值顺序转换、各自成句：先转好的键挂 CxxGuard——值转换失败（longjmp 跳过析构）时不泄漏
     std::remove_cv_t<std::remove_reference_t<K>> k = Conv<K>::from(vm, kvs[i]);
     CxxGuard<std::remove_cv_t<std::remove_reference_t<K>>> gk(vm, &k);
     std::remove_cv_t<std::remove_reference_t<V>> v = Conv<V>::from(vm, kvs[i + 1]);
@@ -165,11 +165,11 @@ struct Conv<std::optional<T>> {
   }
 };
 
-// pair/tuple 缁?pinned List 涓浆鍐嶆嫹鍏?Tuple
+// pair/tuple 经 pinned List 中转再拷入 Tuple
 template <typename A, typename B>
 struct Conv<std::pair<A, B>> {
   static Value to(VM& vm, const std::pair<A, B>& p) {
-    Rooted<List*> l(vm, pyl_new_list(vm));  // 鍏冪礌杞崲鏈夊垎閰嶇偣/鍙噸鍏モ€斺€擫ist 鎸傛牴鍚庡叾 items 鍗虫牴闆?
+    Rooted<List*> l(vm, pyl_new_list(vm));  // 元素转换有分配点/可重入——List 挂根后其 items 即根集
     list_push(vm, l, Conv<A>::to(vm, p.first));
     list_push(vm, l, Conv<B>::to(vm, p.second));
     return v_ptrv(pyl_new_tuple(vm, l->items, l->size));
@@ -180,7 +180,7 @@ struct Conv<std::pair<A, B>> {
     PinGuard pt(vm, v);  // 元素转换可重入脚本触发 GC，须保活外层 Tuple
     Tuple* t = (Tuple*)v_ptr(v);
     if (t->len != 2) pyl_error(vm, EXC_TYPE, "expected 2-tuple, got %u elements", t->len);
-    // 涓ゆ垚鍛橀『搴忔眰鍊硷細鍏堣浆濂界殑鎴愬憳鎸?CxxGuard鈥斺€旂浜屼釜鎴愬憳杞崲澶辫触锛坙ongjmp锛夋椂涓嶆硠婕?
+    // 两成员顺序求值：先转好的成员挂 CxxGuard——第二个成员转换失败（longjmp）时不泄漏
     using DA = std::remove_cv_t<std::remove_reference_t<A>>;
     using DB = std::remove_cv_t<std::remove_reference_t<B>>;
     DA a = Conv<A>::from(vm, t->items[0]);
@@ -194,7 +194,7 @@ struct Conv<std::tuple<Ts...>> {
   using Holders = std::tuple<std::unique_ptr<std::remove_cv_t<std::remove_reference_t<Ts>>>...>;
   template <size_t... I>
   static Value to_impl(VM& vm, const std::tuple<Ts...>& v, std::index_sequence<I...>) {
-    Rooted<List*> l(vm, pyl_new_list(vm));  // 鍚?pair锛歀ist 鎸傛牴鍚庡叾 items 鍗虫牴闆?
+    Rooted<List*> l(vm, pyl_new_list(vm));  // 同 pair：List 挂根后其 items 即根集
     int dummy[] = {0, (list_push(vm, l, Conv<Ts>::to(vm, std::get<I>(v))), 0)...};
     (void)dummy;
     return v_ptrv(pyl_new_tuple(vm, l->items, l->size));
@@ -202,8 +202,8 @@ struct Conv<std::tuple<Ts...>> {
   static Value to(VM& vm, const std::tuple<Ts...>& v) {
     return to_impl(vm, v, std::index_sequence_for<Ts...>{});
   }
-  // 鍗曚釜鎴愬憳鐨勮浆鎹笌鎸佹湁鍚勮嚜鎴愬彞锛氳浆鎹骇鐢熺殑涓存椂瀵硅薄鍦ㄨ鍙ユ湯鏋愭瀯銆傝嫢澶氫釜鎴愬憳鎸ゅ湪鍚屼竴鏉¤〃杈惧紡閲岋紝
-  // 鍏堝墠鎴愬憳鐨勪复鏃惰绛夋暣鏉¤〃杈惧紡缁撴潫鎵嶆瀽鏋勨€斺€斿悗缁垚鍛樿浆鎹㈠け璐ワ紙longjmp 璺宠繃鏋愭瀯锛夋椂鍗虫硠婕?
+  // 单个成员的转换与持有各自成句：转换产生的临时对象在语句末析构。若多个成员挤在同一条表达式里，
+  // 先前成员的临时要等整条表达式结束才析构——后续成员转换失败（longjmp 跳过析构）时即泄漏
   template <size_t I>
   static int from_one(VM& vm, Tuple* t, Holders& ptrs) {
     using T = std::tuple_element_t<I, std::tuple<Ts...>>;
@@ -213,10 +213,10 @@ struct Conv<std::tuple<Ts...>> {
   }
   template <size_t... I>
   static std::tuple<Ts...> from_impl(VM& vm, Tuple* t, std::index_sequence<I...>) {
-    // 宸茶浆鎹㈢殑鎴愬憳鐢?unique_ptr 鎸佹湁銆佹暣浣撴寕 CxxGuard锛氬悗缁垚鍛樿浆鎹㈠け璐ユ椂缁忔竻鐞嗛摼閲婃斁
+    // 已转换的成员由 unique_ptr 持有、整体挂 CxxGuard：后续成员转换失败时经清理链释放
     Holders ptrs;
     CxxGuard<Holders> gptrs(vm, &ptrs);
-    int order[] = {0, from_one<I>(vm, t, ptrs)..., 0};  // 鑺辨嫭鍙峰垵濮嬪寲鍒楄〃淇濊瘉浠庡乏鍒板彸
+    int order[] = {0, from_one<I>(vm, t, ptrs)..., 0};  // 花括号初始化列表保证从左到右
     (void)order;
     return std::tuple<Ts...>(std::move(*std::get<I>(ptrs))...);
   }
@@ -232,17 +232,17 @@ struct Conv<std::tuple<Ts...>> {
   }
 };
 
-// 褰㈠弬/杩斿洖鐨?const T& 鍓ュ３锛坉ef_fn 甯告€佺鍚嶅 [](const std::vector<int>&)鈥斺€斿紩鐢ㄦ棤鐙珛琛ㄧず锛岃浆鍙戝€艰涔夈€傞潪 const T& 涓嶅尮閰嶏細from 浜х墿涓轰复鏃讹紝鏈氨涓嶅彲缁戯級
+// 形参/返回的 const T& 剥壳（def_fn 常态签名如 [](const std::vector<int>&)——引用无独立表示，转发值语义。非 const T& 不匹配：from 产物为临时，本就不可绑）
 template <typename T>
 struct Conv<const T&> : Conv<T> {};
 
-// 瑁稿€奸€忎紶锛坉ict/list/tuple/bytes/瀵硅薄鈥斺€斿父瑙?STL 瀹瑰櫒缁忎笂鏂瑰鍣ㄦ棌鑷姩杞崲锛涘紓褰㈢粨鏋勭粡 raw+pyl.h 缁勮锛屾垨鐩存帴 call<Value>/def_fn 鏀跺彂锛涜繑鍥炵殑 Value璺ㄨ皟鐢ㄧ偣椤婚厤 Engine::hold 鎸佷箙淇濇椿锛?
+// 裸值透传（dict/list/tuple/bytes/对象——常规 STL 容器经上方容器族自动转换；异形结构经 raw+pyl.h 组装，或直接 call<Value>/def_fn 收发；返回的 Value跨调用点须配 Engine::hold 持久保活）
 template <> struct Conv<Value> {
   static Value to(VM&, Value v) { return v; }
   static Value from(VM&, Value v) { return v; }
 };
 
-// ---------------- 鍙傛暟鎵撳寘 / 璋冪敤 ----
+// ---------------- 参数打包 / 调用 ----
 template <typename... Args, size_t... I>
 static void pack_args(VM& vm, uint32_t ab, std::tuple<Args...>& tup,
                       std::index_sequence<I...>) {
@@ -250,11 +250,11 @@ static void pack_args(VM& vm, uint32_t ab, std::tuple<Args...>& tup,
   (void)dummy;
 }
 
-// 瀹夸富鈫掕剼鏈疄鍙傛墦鍖咃紙鍗宠浆鍗抽拤锛?
+// 宿主→脚本实参打包（即转即钉）
 template <typename... Args>
 struct PinnedCallArgs {
   static constexpr size_t N = sizeof...(Args);
-  RootScope scope;  // 澹版槑鍦ㄦ渶鍓嶏細鍏堟瀯閫狅紙vals 鐨勮浆鎹㈠湪瀹冪殑淇濇姢涔嬩笅锛?
+  RootScope scope;  // 声明在最前：先构造（vals 的转换在它的保护之下）
   Value vals[N + 1];
   explicit PinnedCallArgs(VM& vm, Args... args)
       : scope(vm), vals{scope.keep(Conv<Args>::to(vm, args))..., VAL_NONE} {}
@@ -262,11 +262,11 @@ struct PinnedCallArgs {
   PinnedCallArgs& operator=(const PinnedCallArgs&) = delete;
 };
 
-// 瀹夸富妗ュ疄鍙傦細閫愪釜杞崲銆侀€愪釜鐧昏鏋愭瀯銆傚師鍏堝湪鍚屼竴鏉¤皟鐢ㄨ〃杈惧紡閲岃繛杞叏閮ㄥ疄鍙?
-// 锛坒(Conv<Args>::from(...)...)锛夛紝浠讳竴鍚庣画瀹炲弬杞崲澶辫触锛堢被鍨嬩笉绗︾殑 TypeError 鎴?
-// OOM锛夊嵆 pyl_error 闀胯烦鈥斺€斿凡杞崲瀹炲弬锛坰td::string/vector/map 绛夛級鐨勬瀽鏋勮璺宠繃锛?
-// 姣忔澶辫触璋冪敤閮芥硠婕忋€傝繖閲屾妸宸茶浆鎹㈠厓绱犳斁杩?tuple锛屽悇鎸備竴鏉?JmpCleanup锛岄暱璺虫椂
-// 鐢辨竻鐞嗛摼鏋愭瀯锛涙甯稿嚭鍙ｆ敞閿€鍚庣敱 tuple 鑷鏋愭瀯銆?
+// 宿主桥实参：逐个转换、逐个登记析构。原先在同一条调用表达式里连转全部实参
+// （f(Conv<Args>::from(...)...)），任一后续实参转换失败（类型不符的 TypeError 或
+// OOM）即 pyl_error 长跳——已转换实参（std::string/vector/map 等）的析构被跳过，
+// 每次失败调用都泄漏。这里把已转换元素放进 tuple，各挂一条 JmpCleanup，长跳时
+// 由清理链析构；正常出口注销后由 tuple 自行析构。
 template <typename... Args>
 struct HostCallArgs {
   // 存 optional<衰变类型>：形参可能是 const T&（Conv<const T&> 剥壳后返回 T），引用不能放
@@ -303,7 +303,7 @@ struct HostCallArgs {
       nreg++;
     }
   }
-  // 椤哄簭灞曞紑锛堥€楀彿鎶樺彔淇濊瘉浠庡乏鍒板彸锛夛紱off 涓哄疄鍙傚湪鏍堜笂鐨勮捣濮嬪亸绉?
+  // 顺序展开（逗号折叠保证从左到右）；off 为实参在栈上的起始偏移
   template <size_t Off, size_t... I>
   void conv_all(const Value* av, std::index_sequence<I...>) {
     (conv<I>(av[I + Off]), ...);
@@ -325,8 +325,8 @@ static Value host_conv_ret(VM& vm, Fn&& fn) {
 template <typename Ret, typename... Args, size_t... I>
 static Value invoke_free(VM& vm, uint32_t ab, Ret (*f)(Args...),
                          std::index_sequence<I...>) {
-  // 姹傚€兼墍鏈夊疄鍙傚悗璋冪敤锛坕nt 鍒楄〃灞曞紑淇濊瘉椤哄簭锛?
-  Value av[] = {vm.co->stack[ab + I]...};
+  // 求值所有实参后调用（int 列表展开保证顺序）
+  Value av[sizeof...(Args) ? sizeof...(Args) : 1] = {vm.co->stack[ab + I]...};
   (void)av;
   HostCallArgs<Args...> ha(vm);
   ha.template conv_all<0>(av, std::index_sequence<I...>{});
@@ -337,7 +337,7 @@ static Value invoke_free(VM& vm, uint32_t ab, Ret (*f)(Args...),
 template <typename... Args, size_t... I>
 static Value invoke_free_void(VM& vm, uint32_t ab, void (*f)(Args...),
                               std::index_sequence<I...>) {
-  Value av[] = {vm.co->stack[ab + I]...};
+  Value av[sizeof...(Args) ? sizeof...(Args) : 1] = {vm.co->stack[ab + I]...};
   (void)av;
   HostCallArgs<Args...> ha(vm);
   ha.template conv_all<0>(av, std::index_sequence<I...>{});
@@ -345,7 +345,7 @@ static Value invoke_free_void(VM& vm, uint32_t ab, void (*f)(Args...),
   return VAL_NONE;
 }
 
-// 瀹夸富妗ョ殑瀹炲弬鏍￠獙锛氬悇 Thunk 鍘熷厛涓€寰?(void)nargs 涔嬪悗鎸塻izeof...(Args) 璇?stack[ab+I]
+// 宿主桥的实参校验：各 Thunk 原先一律 (void)nargs 之后按sizeof...(Args) 读 stack[ab+I]
 static inline void check_host_args(VM& vm, Native* self, int nargs, size_t want, Dict* kw) {
   const char* nm = self->name ? self->name->data : "native function";
   if (kw && kw->elive)
@@ -355,7 +355,7 @@ static inline void check_host_args(VM& vm, Native* self, int nargs, size_t want,
               want == 1 ? "" : "s", nargs);
 }
 
-// self 鏍￠獙锛氬繀椤绘槸瀹炰緥锛屼笖瀹炰緥鐨勭被鏄粦瀹氱殑绫绘垨鍏舵淳鐢熺被锛堣皟鐢ㄦ柟鎸?T* 瑙ｉ噴鍙ユ焺鈥斺€旂被涓嶇鍗虫寚閽堢被鍨嬫贩娣嗭級銆?
+// self 校验：必须是实例，且实例的类是绑定的类或其派生类（调用方按 T* 解释句柄——类不符即指针类型混淆）。
 static inline Instance* host_self(VM& vm, Value self, Type* owner, const char* what) {
   if (!(v_is_ptr(self) && v_ptr(self)->tt == T_INSTANCE)) {
     pyl_error(vm, EXC_TYPE, "%s expects an instance, got %s", what, pyl_type_name(vm, self));
@@ -369,7 +369,7 @@ static inline Instance* host_self(VM& vm, Value self, Type* owner, const char* w
             on, tn);
 }
 
-// 鎷︽埅 C++ 寮傚父璺ㄨ秺 VM setjmp/longjmp 杈圭晫锛歝atch 鍧楅€€鍑哄悗鍐嶈皟 pyl_error锛岄伩鍏嶈烦杩囧紓甯稿璞℃瀽鏋?
+// 拦截 C++ 异常跨越 VM setjmp/longjmp 边界：catch 块退出后再调 pyl_error，避免跳过异常对象析构
 template <typename F>
 static inline Value host_try_call(VM& vm, F&& fn) {
 #if defined(__cpp_exceptions) || defined(__EXCEPTIONS)
@@ -392,7 +392,7 @@ static inline Value host_try_call(VM& vm, F&& fn) {
 #endif
 }
 
-// 鎴愬憳鍑芥暟锛歴elf=ARG0锛堝涓绘寚閽堝瓨 Instance::host锛岃剼鏈笉鍙啓锛夛紝瀹炲弬 ARG1..N
+// 成员函数：self=ARG0（宿主指针存 Instance::host，脚本不可写），实参 ARG1..N
 template <typename T>
 static T* self_ptr(VM& vm, uint32_t ab, Type* owner) {
   Instance* in = host_self(vm, vm.co->stack[ab], owner, "native method");
@@ -404,7 +404,7 @@ static T* self_ptr(VM& vm, uint32_t ab, Type* owner) {
 template <typename T, typename Ret, typename... Args, size_t... I>
 static Value invoke_member(VM& vm, uint32_t ab, T* self, Ret (T::*f)(Args...),
                            std::index_sequence<I...>) {
-  Value av[] = {vm.co->stack[ab + 1 + I]...};
+  Value av[sizeof...(Args) ? sizeof...(Args) : 1] = {vm.co->stack[ab + 1 + I]...};
   (void)av;
   HostCallArgs<Args...> ha(vm);
   ha.template conv_all<0>(av, std::index_sequence<I...>{});
@@ -415,7 +415,7 @@ static Value invoke_member(VM& vm, uint32_t ab, T* self, Ret (T::*f)(Args...),
 template <typename T, typename... Args, size_t... I>
 static Value invoke_member_void(VM& vm, uint32_t ab, T* self, void (T::*f)(Args...),
                                 std::index_sequence<I...>) {
-  Value av[] = {vm.co->stack[ab + 1 + I]...};
+  Value av[sizeof...(Args) ? sizeof...(Args) : 1] = {vm.co->stack[ab + 1 + I]...};
   (void)av;
   HostCallArgs<Args...> ha(vm);
   ha.template conv_all<0>(av, std::index_sequence<I...>{});
@@ -425,7 +425,7 @@ static Value invoke_member_void(VM& vm, uint32_t ab, T* self, void (T::*f)(Args.
 template <typename T, typename Ret, typename... Args, size_t... I>
 static Value invoke_member_c(VM& vm, uint32_t ab, T* self, Ret (T::*f)(Args...) const,
                              std::index_sequence<I...>) {
-  Value av[] = {vm.co->stack[ab + 1 + I]...};
+  Value av[sizeof...(Args) ? sizeof...(Args) : 1] = {vm.co->stack[ab + 1 + I]...};
   (void)av;
   HostCallArgs<Args...> ha(vm);
   ha.template conv_all<0>(av, std::index_sequence<I...>{});
@@ -433,10 +433,20 @@ static Value invoke_member_c(VM& vm, uint32_t ab, T* self, Ret (T::*f)(Args...) 
     return std::apply([&](auto&... o) { return (self->*f)(std::move(*o)...); }, ha.tup);
   });
 }
+template <typename T, typename... Args, size_t... I>
+static Value invoke_member_c_void(VM& vm, uint32_t ab, T* self, void (T::*f)(Args...) const,
+                                  std::index_sequence<I...>) {
+  Value av[sizeof...(Args) ? sizeof...(Args) : 1] = {vm.co->stack[ab + 1 + I]...};
+  (void)av;
+  HostCallArgs<Args...> ha(vm);
+  ha.template conv_all<0>(av, std::index_sequence<I...>{});
+  std::apply([&](auto&... o) { (self->*f)(std::move(*o)...); }, ha.tup);
+  return VAL_NONE;
+}
 
 template <typename T, typename... Args, size_t... I>
 static T* construct_at(VM& vm, uint32_t ab, std::index_sequence<I...>) {
-  Value av[] = {vm.co->stack[ab + 1 + I]...};  // __init__(self, *a)：self=ARG0
+  Value av[sizeof...(Args) ? sizeof...(Args) : 1] = {vm.co->stack[ab + 1 + I]...};  // __init__(self, *a)：self=ARG0
   (void)av;
   HostCallArgs<Args...> ha(vm);
   ha.template conv_all<0>(av, std::index_sequence<I...>{});
@@ -470,7 +480,7 @@ struct Thunk<void(Args...)> {
   }
 };
 
-// 鏈夋崟鑾?lambda/std::function锛歶ser 鎸囧悜鍫嗕笂鐩掞紙Engine 淇濇椿锛?
+// 有捕获 lambda/std::function：user 指向堆上盒（Engine 保活）
 template <typename Ret, typename... Args>
 struct Thunk<std::function<Ret(Args...)>> {
   using Fn = std::function<Ret(Args...)>;
@@ -484,7 +494,7 @@ struct Thunk<std::function<Ret(Args...)>> {
   }
   template <size_t... I>
   static Value call_impl(VM& vm, uint32_t ab, Fn& f, std::index_sequence<I...>) {
-    Value av[] = {vm.co->stack[ab + I]...};
+    Value av[sizeof...(Args) ? sizeof...(Args) : 1] = {vm.co->stack[ab + I]...};
     (void)av;
     HostCallArgs<Args...> ha(vm);
     ha.template conv_all<0>(av, std::index_sequence<I...>{});
@@ -493,8 +503,29 @@ struct Thunk<std::function<Ret(Args...)>> {
     });
   }
 };
+template <typename... Args>
+struct Thunk<std::function<void(Args...)>> {
+  using Fn = std::function<void(Args...)>;
+  static Value call(VM& vm, uint32_t ab, int nargs, Dict* kw) {
+    Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
+    check_host_args(vm, self, nargs, sizeof...(Args), kw);
+    Fn* f = (Fn*)self->user;
+    return host_try_call(vm, [&]() {
+      return call_impl(vm, ab, *f, std::index_sequence_for<Args...>{});
+    });
+  }
+  template <size_t... I>
+  static Value call_impl(VM& vm, uint32_t ab, Fn& f, std::index_sequence<I...>) {
+    Value av[sizeof...(Args) ? sizeof...(Args) : 1] = {vm.co->stack[ab + I]...};
+    (void)av;
+    HostCallArgs<Args...> ha(vm);
+    ha.template conv_all<0>(av, std::index_sequence<I...>{});
+    std::apply([&](auto&... o) { f(std::move(*o)...); }, ha.tup);
+    return VAL_NONE;
+  }
+};
 
-// 鎴愬憳/瀛楁鎸囬拡杞借嵎锛欼tanium ABI 涓?sizeof(鎴愬憳鎸囬拡)=16锛岀粡鍫嗙洅瀛樺偍锛坲ser 鎸囧悜鐩掞級銆?
+// 成员/字段指针载荷：Itanium ABI 下 sizeof(成员指针)=16，经堆盒存储（user 指向盒）。
 template <typename M>
 struct MemberBox {
   M m;
@@ -506,13 +537,13 @@ static void* member_box(M m, Type* owner) {
   return new MemberBox<M>(m, owner);
 }
 
-// 鏋勯€犲櫒妗ヨ浇鑽凤細寮曟搸 + 缁戝畾鐨勭被锛坰elf 鏍￠獙鐢級銆俷ew 鍒嗛厤銆佸钩鍑℃瀽鏋勶紙Engine 鏋愭瀯缁熶竴 operator delete锛?
+// 构造器桥载荷：引擎 + 绑定的类（self 校验用）。new 分配、平凡析构（Engine 析构统一 operator delete）
 struct CtorBox {
   Engine* eng;
   Type* owner;
 };
 
-// 鎴愬憳鍑芥暟妗?
+// 成员函数桥
 template <typename T, typename Ret, typename... Args>
 struct MemberThunk {
   static Value call(VM& vm, uint32_t ab, int nargs, Dict* kw) {
@@ -552,8 +583,21 @@ struct MemberThunkC {
     });
   }
 };
+template <typename T, typename... Args>
+struct MemberThunkC<T, void, Args...> {
+  static Value call(VM& vm, uint32_t ab, int nargs, Dict* kw) {
+    Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
+    check_host_args(vm, self, nargs, sizeof...(Args) + 1, kw);
+    auto* mb = (MemberBox<void (T::*)(Args...) const>*)self->user;
+    T* ptr = self_ptr<T>(vm, ab, mb->owner);
+    return host_try_call(vm, [&]() {
+      return invoke_member_c_void<T, Args...>(vm, ab, ptr, mb->m,
+                                              std::index_sequence_for<Args...>{});
+    });
+  }
+};
 
-// 瀛楁 getter 妗?
+// 字段 getter 桥
 template <typename T, typename F>
 struct FieldThunk {
   static Value call(VM& vm, uint32_t ab, int nargs, Dict* kw) {
@@ -583,7 +627,7 @@ class Engine {
   VM& raw() { return *vm_; }
   Dict* env() {
     if (!env_) {
-      // 鏋勯€犲埌鍏?env_ 涔嬮棿鍙湁鍒嗛厤鈥斺€斾笉鏄?GC 鐐癸紝鏃犻渶鎸傛牴
+      // 构造到入 env_ 之间只有分配——不是 GC 点，无需挂根
       Dict* d = pyl_new_dict(*vm_);
       dict_set_str(*vm_, d, pyl_str_c(*vm_, "__name__"),
                v_ptrv(pyl_str_c(*vm_, "__main__")));
@@ -599,14 +643,14 @@ class Engine {
   }
   void set_stdout(FILE* f) { vm_->out = f; }
   void set_stderr(FILE* f) { vm_->errout = f; }
-  // 鍏抽敭鍖虹 GC锛歡c_disable 鍚庡埌瀵瑰簲 gc_enable 涔嬮棿涓嶈嚜鍔ㄥ洖鏀讹紙宓屽璁℃暟锛涙樉寮?gc.collect 浠嶆墽琛岋級銆?
+  // 关键区禁 GC：gc_disable 后到对应 gc_enable 之间不自动回收（嵌套计数；显式 gc.collect 仍执行）。
   void gc_disable() { pyl_gc_disable(*vm_); }
   void gc_enable() { pyl_gc_enable(*vm_); }
   bool gc_enabled() { return !pyl_gc_is_disabled(*vm_); }
-  // 瀹夸富娉ㄥ叆搴撹矾寰勶細杩藉姞 sys.path 灏撅紙瀛楅潰鏌ラ噸锛涘彲澶氭璋冪敤锛夈€?
+  // 宿主注入库路径：追加 sys.path 尾（字面查重；可多次调用）。
   void add_path(const char* dir) { pyl_add_path(*vm_, dir); }
 
-  // ---------------- 鑴氭湰鎵ц ----
+  // ---------------- 脚本执行 ----
   int run_file(const char* path) {
     FILE* f = fopen(path, "rb");
     if (!f) {
@@ -622,12 +666,12 @@ class Engine {
       return 2;
     }
     std::string src((size_t)sz, 0);
-    CxxGuard<std::string> gsrc(*vm_, &src);  // 缂栬瘧/鎵ц OOM longjmp 鏃堕噴鏀炬簮缂撳啿
+    CxxGuard<std::string> gsrc(*vm_, &src);  // 编译/执行 OOM longjmp 时释放源缓冲
     size_t rd = fread(src.data(), 1, (size_t)sz, f);
     fclose(f);
-    f = nullptr;  // R12锛氳鑼?搂8 閲婃斁鍚庣疆绌?
+    f = nullptr;  // R12：规范 §8 释放后置空
     src.resize(rd);
-    // __file__ = 鑴氭湰鏂囦欢缁濆璺緞锛坮un_source 鍒欎笉瀹氫箟鈥斺€斾笌 CLI / CPython 鍚岋級
+    // __file__ = 脚本文件绝对路径（run_source 则不定义——与 CLI / CPython 同）
     return pyl_run_source_env(*vm_, src.data(), (uint32_t)src.size(), path, env(), path);
   }
   int run_source(const char* src) {
@@ -659,16 +703,16 @@ class Engine {
     if (f == VAL_NONE) pyl_error(*vm_, EXC_NAME, "function '%s.%s' not found", module, fn);
     PinnedCallArgs<Args...> pa(*vm_, args...);
     Value r = pyl_call(*vm_, f, pa.vals, (uint32_t)sizeof...(Args));
-    // 杞崲鏈熼棿閽変綇杩斿洖鍊硷細pyl_call 鍙妸瀹冩敹鍏昏繘淇濇椿琛?
+    // 转换期间钉住返回值：pyl_call 只把它收养进保活表
     PinGuard rpin(*vm_, r);
     return Conv<Ret>::from(*vm_, r);
   }
 
-  // 寮傚父瀵硅薄 鈫?"绫诲瀷: 娑堟伅"銆?
+  // 异常对象 → "类型: 消息"。
   std::string exc_text(VM& vm, Value exc) {
     if (v_is_ptr(vm.mem_err) && exc == vm.mem_err)
       return "MemoryError: out of memory";
-    std::string tn = pyl_type_name(vm, exc);  // 涓存椂缂撳啿锛屽厛鎷疯蛋
+    std::string tn = pyl_type_name(vm, exc);  // 临时缓冲，先拷走
     std::string msg;
     if (guarded_from(vm, exc, &msg, false))
       return tn + ": " + msg;
@@ -676,7 +720,7 @@ class Engine {
     return last_error_;
   }
 
-  // 鍙椾繚鎶よ皟鐢細鑴氭湰鍑芥暟鎶涢敊鏃惰繑鍥?false 骞跺甫鍑哄紓甯告弿杩帮紙涓?abort銆佷笉鎵撳嵃锛塕et 闇€鍙粯璁ゆ瀯閫狅紱鏃犻敊璇椂鍐欏叆 *out
+  // 受保护调用：脚本函数抛错时返回 false 并带出异常描述（不 abort、不打印）Ret 需可默认构造；无错误时写入 *out
   template <typename Ret, typename... Args>
   bool try_call(Ret* out, const char* fn, Args... args) {
     return try_call_of<Ret>("__main__", fn, out, args...);
@@ -722,8 +766,8 @@ class Engine {
   }
   const std::string& last_error() const { return last_error_; }
 
-  // ---------------- 寮傛璋冪敤 ----
-  // 璋冪敤鑴氭湰 async 鍑芥暟骞堕樆濉為┍鍔ㄨ嚦瀹屾垚 = asyncio.run(fn(args...))銆?
+  // ---------------- 异步调用 ----
+  // 调用脚本 async 函数并阻塞驱动至完成 = asyncio.run(fn(args...))。
   template <typename Ret, typename... Args>
   Ret call_async(const char* fn, Args... args) {
     return call_async_of<Ret>("__main__", fn, args...);
@@ -741,11 +785,11 @@ class Engine {
     Value coro = pyl_call(*vm_, f, pa.vals, (uint32_t)sizeof...(Args));
     if (!v_is_ptr(coro) || v_ptr(coro)->tt != T_COROUTINE)
       pyl_error(*vm_, EXC_TYPE, "'%s.%s' is not an async function", module, fn);
-    Value r = pyl_call(*vm_, runf, &coro, 1);  // 浼犱笉閽夛細coro 鍏ュ彛鍘嬫爤鎴愭牴
-    PinGuard rpin(*vm_, r);  // 杞崲鏈熼棿閽変綇杩斿洖鍊硷紙鍚?call_of锛?
+    Value r = pyl_call(*vm_, runf, &coro, 1);  // 传不钉：coro 入口压栈成根
+    PinGuard rpin(*vm_, r);  // 转换期间钉住返回值（同 call_of）
     return Conv<Ret>::from(*vm_, r);
   }
-  // 鍙椾繚鎶ょ増鏈細鍗忕▼寮傚父/闈?async 鍑芥暟/鏃?asyncio 杩斿洖 false锛坙ast_error 甯﹀洖鎻忚堪锛?
+  // 受保护版本：协程异常/非 async 函数/无 asyncio 返回 false（last_error 带回描述）
   template <typename Ret, typename... Args>
   bool try_call_async(Ret* out, const char* fn, Args... args) {
     return try_call_async_of<Ret>("__main__", fn, out, args...);
@@ -805,13 +849,13 @@ class Engine {
     return ok;
   }
 
-  // ---------------- 鍑芥暟娉ㄥ唽 ----
+  // ---------------- 函数注册 ----
   template <typename Ret, typename... Args>
   Engine& def(const char* name, Ret (*fn)(Args...)) {
     reg_builtin(name, Thunk<Ret(Args...)>::call, (void*)fn);
     return *this;
   }
-  // lambda / std::function锛堝彲鎹曡幏锛涜浇鑽风敱寮曟搸淇濇椿锛?
+  // lambda / std::function（可捕获；载荷由引擎保活）
   template <typename F>
   Engine& def_fn(const char* name, F fn) {
     using Sig = decltype(&F::operator());
@@ -825,7 +869,7 @@ class Engine {
     reg_builtin(name, Thunk<FnT>::call, (void*)box);
     return *this;
   }
-  // 瑁?NativeFn 閫氶亾锛堥€冪敓鑸憋級
+  // 裸 NativeFn 通道（逃生舱）
   Engine& def_native(const char* name, NativeFn fn, void* user = nullptr) {
     reg_builtin(name, fn, user);
     return *this;
@@ -842,7 +886,7 @@ class Engine {
       Value args[3] = {v_ptrv(pyl_str_c(*e.vm_, name)),
                        v_ptrv(pyl_new_tuple(*e.vm_, nullptr, 0)),
                        v_ptrv(pyl_new_dict(*e.vm_))};
-      // 瀹炲弬鍒?pyl_call 鍏ュ彛澶嶅埗鍏ユ爤涔嬮棿鍙湁鍒嗛厤鈥斺€斾笉鏄?GC 鐐癸紝鏃犻渶鎸傛牴
+      // 实参到 pyl_call 入口复制入栈之间只有分配——不是 GC 点，无需挂根
       cls_ = pyl_call(*e.vm_, cc, args, 3);
       cls_dict_ = ((Type*)v_ptr(cls_))->dict;
       // 娉ㄥ唽杩?builtins 骞剁粡鎸佷箙鏍硅〃淇濇椿
@@ -855,22 +899,21 @@ class Engine {
     ClassBinder& ctor() {
       auto thunk = +[](VM& vm, uint32_t ab, int nargs, Dict* kw) -> Value {
         Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
-        check_host_args(vm, self, nargs, sizeof...(Args) + 1, kw);  // self + 鏋勯€犲疄鍙?
+        check_host_args(vm, self, nargs, sizeof...(Args) + 1, kw);  // self + 构造实参
         CtorBox* cb = (CtorBox*)self->user;
         Engine* eng = cb->eng;
-        // self 鍏堟牎楠屽啀鏋勯€狅細闈炴湰绫诲疄渚嬬洿鎺?TypeError
+        // self 先校验再构造：非本类实例直接 TypeError
         Instance* in = host_self(vm, vm.co->stack[ab], cb->owner, "__init__");
+        if (in->host_type && in->host_type != cb->owner)
+          pyl_error(vm, EXC_TYPE, "cannot re-initialize native object with different host type");
         return host_try_call(vm, [&]() -> Value {
           T* obj = construct_at<T, Args...>(vm, ab, std::index_sequence_for<Args...>{});
           eng->own_obj<T>(obj);
-          // 棣栧缓杈瑰睆闅滐紙鍚?pyl_setattr B2锛?
+          // 首建边屏障（同 pyl_setattr B2）
           if (!in->attrs) {
             in->attrs = pyl_new_dict(vm);
             gc_barrier(vm, (GCObject*)in, v_ptrv(in->attrs));
           }
-          // 瀹夸富鎸囬拡鏀?Instance::host锛氫笉鍐嶆毚闇蹭负鑴氭湰鍙啓灞炴€?__ptr锛堟棫鐗堝彲琚敼鍐?鈫?浠绘剰鎸囬拡璇诲啓锛?
-          if (in->host_type && in->host_type != cb->owner)
-            pyl_error(vm, EXC_TYPE, "cannot re-initialize native object with different host type");
           in->host = obj;
           in->host_type = cb->owner;
           gc_barrier(vm, (GCObject*)in, v_ptrv(cb->owner));
@@ -900,10 +943,10 @@ class Engine {
 
     template <typename F>
     ClassBinder& def_readonly(const char* fname, F T::*field) {
-      // property 璇箟锛歠get native锛堣皟鐢ㄧ害瀹氾細pyl_call(fget, [obj])锛宼hunk 鍐?self_ptr 璇?stack[ab]锛?
+      // property 语义：fget native（调用约定：pyl_call(fget, [obj])，thunk 内 self_ptr 读 stack[ab]）
       auto* box = member_box(field, type());
       eng_.keep_member_box(box);
-      // 鍒板叆 cls_dict_ 涔嬮棿鍙湁鍒嗛厤锛堥┗鐣?dict_set_str锛夆€斺€斾笉鏄?GC 鐐癸紝鏃犻渶鎸傛牴锛涘瓧娈靛厛娓咃紙gc_alloc 涓嶆竻闆讹級
+      // 到入 cls_dict_ 之间只有分配（驻留/dict_set_str）——不是 GC 点，无需挂根；字段先清（gc_alloc 不清零）
       Native* n = (Native*)gc_alloc(*eng_.vm_, T_NATIVE, sizeof(Native));
       n->name = nullptr;
       n->fn = nullptr;
@@ -932,11 +975,11 @@ class Engine {
     return ClassBinder<T>(*this, name);
   }
 
-  // ---------------- 鎸佷箙鏍硅〃 ----
-  // Engine::call 杩斿洖鐨?Value 钀?C++ 灞€閮ㄥ悗涓嶅湪浠讳綍鏍归泦鈥斺€斾笅涓€娆?pyl_call/鍒嗛厤瑙﹀彂 GC 鍗冲彲鑳借鍥炴敹銆?
+  // ---------------- 持久根表 ----
+  // Engine::call 返回的 Value 落 C++ 局部后不在任何根集——下一次 pyl_call/分配触发 GC 即可能被回收。
   Dict* roots() {
     if (!roots_) {
-      // 鎳掑缓鏈熷彧鏈夊垎閰嶁€斺€斾笉鏄?GC 鐐癸紝鏃犻渶鎸傛牴锛涘瓧娈靛厛娓咃紙gc_alloc 涓嶆竻闆讹級
+      // 懒建期只有分配——不是 GC 点，无需挂根；字段先清（gc_alloc 不清零）
       Module* m = (Module*)gc_alloc(*vm_, T_MODULE, sizeof(Module));
       m->name = nullptr;
       m->globals = nullptr;
@@ -961,13 +1004,13 @@ class Engine {
     return out;
   }
 
-  // 鍐呴儴锛氬璞′繚娲?
+  // 内部：对象保活
   template <typename T>
   void own_obj(T* p) {
     objects_.push_back(std::shared_ptr<void>(p, [](void* q) { delete (T*)q; }));
   }
   void reg_on(Dict* d, const char* name, NativeFn fn, void* user) {
-    // 鍒板叆 d 涔嬮棿鍙湁鍒嗛厤鈥斺€斾笉鏄?GC 鐐癸紝鏃犻渶鎸傛牴锛涘瓧娈靛厛娓咃紙gc_alloc 涓嶆竻闆讹級
+    // 到入 d 之间只有分配——不是 GC 点，无需挂根；字段先清（gc_alloc 不清零）
     Native* n = (Native*)gc_alloc(*vm_, T_NATIVE, sizeof(Native));
     n->name = nullptr;
     n->fn = nullptr;
@@ -977,34 +1020,34 @@ class Engine {
     n->user = user;
     dict_set_str(*vm_, d, n->name, v_ptrv(n));
   }
-  // 鎴愬憳鐩掞紙骞冲嚒鏋愭瀯锛夌櫥璁帮細Engine 鏋愭瀯缁熶竴 operator delete
+  // 成员盒（平凡析构）登记：Engine 析构统一 operator delete
   void keep_member_box(void* p) { keep_raw_.push_back(p); }
 
  private:
   VM* vm_;
   Dict* env_ = nullptr;
-  Dict* roots_ = nullptr;      // 鎸佷箙鏍硅〃锛坃_embed_roots__ 妯″潡 globals锛涙噿寤猴級
-  int64_t roots_next_ = 1;     // hold 鍙ュ彂鑷
+  Dict* roots_ = nullptr;      // 持久根表（__embed_roots__ 模块 globals；懒建）
+  int64_t roots_next_ = 1;     // hold 句发自增
   std::string last_error_;
   std::vector<std::shared_ptr<void>> objects_;
   std::vector<std::shared_ptr<void>> keep_;
   std::vector<void*> keep_raw_;
 
-  // try_* 灏鹃儴 Ret 杞崲淇濇姢甯?
+  // try_* 尾部 Ret 转换保护帧
   template <typename Ret>
   bool guarded_from(VM& vm, Value r, Ret* out, bool format_err = true) {
     jmp_buf jb;
     jmp_buf* volatile saved = vm.recover;
-    uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 鐧昏鏍堟按浣?
-    PinGuard rpin(vm, r);  // 杞崲鏈熼棿閽変綇杩斿洖鍊?/ 寮傚父瀵硅薄锛坃_str__ 閲嶅叆浼氭埅淇濇椿琛級
+    uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位
+    PinGuard rpin(vm, r);  // 转换期间钉住返回值 / 异常对象（__str__ 重入会截保活表）
     Coroutine* volatile entry_co = vm.co;
     CallInfo* volatile entry_ci = vm.co->ci;
     uint32_t volatile entry_top = vm.co->stack_top;
     uint32_t volatile host_calls0 = vm.host_calls;
     if (setjmp(jb)) {
       pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, host_calls0, pause_d0);
-      vm.err_pending = 0;  // 椤诲厛娓呭啀鍙栨秷鎭細pyl_strvalue=str 浼氶噸鍏?execute
-      // 棰勭疆 OOM 鍗曚緥锛氬瓧闈㈤噺鐩村彇鈥斺€攑yl_strvalue 浼氭墽琛屽紓甯哥被 __str__锛堣剼鏈紝闇€鍒嗛厤锛夛紝纭?OOM 涓嬪啀鎶涘嵆鏃?recover 鍙惤
+      vm.err_pending = 0;  // 须先清再取消息：pyl_strvalue=str 会重入 execute
+      // 预置 OOM 单例：字面量直取——pyl_strvalue 会执行异常类 __str__（脚本，需分配），硬 OOM 下再抛即无 recover 可落
       if (format_err) {
         if (v_is_ptr(vm.mem_err) && vm.err == vm.mem_err) {
           last_error_ = "MemoryError: out of memory";
@@ -1018,13 +1061,13 @@ class Engine {
     vm.recover = &jb;
     *out = Conv<Ret>::from(vm, r);
     vm.recover = saved;
-    vm.err_pending = 0;  // 闃叉畫鐣欐薄鏌撳悗缁皟鐢紙鍚?pcall锛?
+    vm.err_pending = 0;  // 防残留污染后续调用（同 pcall）
     pyl_gc_pause_exit_check(vm, pause_d0, "Engine::guarded_from");
     return true;
   }
 
   void release_raw() {
-    // MemberBox 鍧囦负 new 鍒嗛厤銆佸钩鍑℃瀽鏋?
+    // MemberBox 均为 new 分配、平凡析构
     for (void* p : keep_raw_) ::operator delete(p);
     keep_raw_.clear();
   }
@@ -1033,7 +1076,7 @@ class Engine {
     reg_on(vm_->builtins, name, fn, user);
   }
 
-  // 鍙?asyncio.run
+  // 取 asyncio.run
   Value asyncio_run_fn() {
     Value m;
     if (!dict_get_str(*vm_, vm_->modules, pyl_str_c(*vm_, "asyncio"), &m) ||
@@ -1042,12 +1085,12 @@ class Engine {
       if (!dict_get_str(*vm_, vm_->builtins, pyl_str_c(*vm_, "__import__"), &imp))
         return VAL_NONE;
       Value name = v_ptrv(pyl_str_c(*vm_, "asyncio"));
-      PinGuard pname(*vm_, name);  // 璺?pyl_pcall 淇濇椿瀹炲弬锛堝悓涓嬫柟 prun锛?
+      PinGuard pname(*vm_, name);  // 跨 pyl_pcall 保活实参（同下方 prun）
       Value args[1] = {name};
       Value r;
       if (pyl_pcall(*vm_, imp, args, 1, &r) != 0 || !v_is_ptr(r) || v_ptr(r)->tt != T_MODULE)
         return VAL_NONE;
-      m = r;  // 瀵煎叆鎴愬姛鍗冲凡鐧昏 vm.modules锛堝父椹绘牴锛?
+      m = r;  // 导入成功即已登记 vm.modules（常驻根）
     }
     Value fn;
     if (!dict_get_str(*vm_, ((Module*)v_ptr(m))->globals,

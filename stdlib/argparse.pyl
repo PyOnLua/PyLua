@@ -56,8 +56,13 @@ class _Arg:
         return self.names[0]
 
 def _is_negative_number(tok):
-    body = tok[1:]
-    return len(body) > 0 and body.isdigit()
+    if not tok.startswith('-') or len(tok) <= 1:
+        return False
+    try:
+        float(tok)
+        return True
+    except ValueError:
+        return False
 
 def _help_section(items):
     """(label, help) 列表 → 对齐的帮助段"""
@@ -173,12 +178,12 @@ class ArgumentParser:
     # '+' 下限 1（不足由调用方 error）；N 恰好 N（不足 error）。
     # C6：'?' 亦拒选项样式 token（原无条件吞下一个 '--other'）；reserve 为后续
     # 位置槽的最少需求数——'*' 贪婪上限扣除之（给后续必填位置留位，CPython 回溯近似）
-    def _take_nargs(self, argv, i, a, reserve=0):
+    def _take_nargs(self, argv, i, a, reserve=0, only_pos=False):
         nn = a.nargs
         if nn == '?':
             if i < len(argv):
                 t = argv[i]
-                if not (t.startswith('-') and len(t) > 1 and not _is_negative_number(t)):
+                if only_pos or not (t.startswith('-') and len(t) > 1 and not _is_negative_number(t)):
                     return [t], i + 1
             return [], i
         mn = 1 if nn == '+' else 0
@@ -192,7 +197,7 @@ class ArgumentParser:
         j = i
         while j < len(argv) and len(vals) < mx:
             t = argv[j]
-            if t.startswith('-') and len(t) > 1 and not _is_negative_number(t):
+            if not only_pos and t.startswith('-') and len(t) > 1 and not _is_negative_number(t):
                 break
             vals.append(t)
             j += 1
@@ -363,7 +368,7 @@ class ArgumentParser:
                             reserve = reserve + 1
                         elif isinstance(np2, int):
                             reserve = reserve + np2
-                    vals, i = self._take_nargs(argv, i, a, reserve)
+                    vals, i = self._take_nargs(argv, i, a, reserve, only_pos)
                     self._store_nargs(ns, a, vals)
                     continue
                 self._store(ns, a, tok)

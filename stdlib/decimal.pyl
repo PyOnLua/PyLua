@@ -230,7 +230,7 @@ def _format_decimal(self, spec):
                 rest = body[len(s):]
                 # C5：零填充一阶批量补足（原逐零前插+整串重分组为近二次方）；
                 # 补零跨三位组可能新增逗号，残留 while 至多再补几轮（谓词不变）
-                need = p['width'] - len(_group(s + rest))
+                need = (p['width'] - len(_group(s + rest))) * 3 // 4
                 if need > 0:
                     rest = '0' * need + rest
                 while len(_group(s + rest)) < p['width']:

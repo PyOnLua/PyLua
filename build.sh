@@ -118,8 +118,9 @@ if ! (cd "$MPD" && sha256sum -c MANIFEST.sha256 --quiet); then
   echo "FATAL: libmpdec vendored tree checksum mismatch ($MPD/MANIFEST.sha256)"; exit 1
 fi
 case "$("$CC_" -dumpmachine)" in
-  x86_64*) MPD_DEFS="-DCONFIG_64 -DASM" ;;
-  *)       MPD_DEFS="-DCONFIG_64" ;;
+  x86_64*)                                MPD_DEFS="-DCONFIG_64 -DASM" ;;
+  aarch64*|arm64*|riscv64*|ppc64*)        MPD_DEFS="-DCONFIG_64" ;;
+  *)                                      MPD_DEFS="-DCONFIG_32" ;;
 esac
 mkdir -p build/obj_mpdec
 MPD_OBJS=""
@@ -187,10 +188,12 @@ mkdir -p build/obj_ffi
 # DLL 的 CRT 启动绑定后死循环（2026-11-23 实证：DllMain calloc 自递归）。它只作
 # closures.c 的头文件式消费存在。
 case "$("$CC_" -dumpmachine)" in
-  *mingw*|*windows*)
+  x86_64*mingw*|x86_64*windows*)
     FFI_SRC="$FFI/src/prep_cif.c $FFI/src/types.c $FFI/src/closures.c $FFI/src/tramp.c $FFI/src/x86/ffiw64.c $FFI/src/x86/win64.S" ;;
-  *)
+  x86_64*)
     FFI_SRC="$FFI/src/prep_cif.c $FFI/src/types.c $FFI/src/closures.c $FFI/src/tramp.c $FFI/src/x86/ffi64.c $FFI/src/x86/unix64.S" ;;
+  *)
+    echo "FATAL: vendored third_party/libffi only includes x86_64 backend (got $("$CC_" -dumpmachine))" >&2; exit 1 ;;
 esac
 FFI_OBJS=""
 for s in $FFI_SRC; do

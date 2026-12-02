@@ -94,8 +94,7 @@ class _BufferBase(IOBase):
             raise ValueError('invalid whence')
         if p < 0:
             raise ValueError('negative seek position')
-        n = self._len()
-        self._p = p if p < n else n
+        self._p = p
         return self._p
     def tell(self):
         self._chk()
@@ -138,6 +137,8 @@ class StringIO(_BufferBase):
     def readline(self, size=-1):
         self._chk()
         self._mat()
+        if self._p >= self._n:
+            return ''
         i = self._b.find('\n', self._p)
         end = i + 1 if i >= 0 else self._n
         if size is not None and size >= 0 and end - self._p > size:
@@ -149,6 +150,9 @@ class StringIO(_BufferBase):
         self._chk()
         s = str(s)
         if self._p >= self._n:
+            if self._p > self._n:
+                self._c.append('\x00' * (self._p - self._n))
+                self._n = self._p
             self._c.append(s)
             self._n = self._n + len(s)
         else:
@@ -181,8 +185,10 @@ class BytesIO(_BufferBase):
         return bytes(self._b[a:b])
     def readline(self, size=-1):
         self._chk()
-        i = self._b.find(b'\n', self._p)
         n = len(self._b)
+        if self._p >= n:
+            return b''
+        i = self._b.find(b'\n', self._p)
         end = i + 1 if i >= 0 else n
         if size is not None and size >= 0 and end - self._p > size:
             end = self._p + size
@@ -191,11 +197,15 @@ class BytesIO(_BufferBase):
         return r
     def write(self, s):
         self._chk()
-        if not isinstance(s, bytes) and not isinstance(s, bytearray):
+        if isinstance(s, memoryview):
+            s = bytes(s)
+        elif not isinstance(s, (bytes, bytearray)):
             raise TypeError('BytesIO.write expects bytes')
         b = self._b
         p = self._p
         if p >= len(b):
+            if p > len(b):
+                b += b'\x00' * (p - len(b))
             b += s                      # bytearray 原生均摊追加
             self._p = len(b)
         else:
