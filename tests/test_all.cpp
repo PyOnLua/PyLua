@@ -2005,6 +2005,50 @@ static void test_rem_dedup() {
   mark("[remdedup] done\n");
 }
 
+// ================= 增量 major 翻白时机（C1）：窗口内新垃圾不得携悬垂子图晋升 =================
+static List* mf_tmp_list(VM& vm) {
+  List* l = (List*)gc_alloc_tmp(vm, T_LIST, sizeof(List));
+  l->items = nullptr;
+  l->size = 0;
+  l->cap = 0;
+  return l;
+}
+static bool mf_live(VM& vm, GCObject* p) {
+  for (GCObject* o = vm.gc.objects; o; o = o->next)
+    if (o == p) return true;
+  return false;
+}
+static void test_major_flip_floating() {
+  mark("[mflip] enter\n");
+  VM* vm = vm_create();
+  if (vm->gc.stress == 0) {
+    // 旧白子对象：先 pin 住做一次 full 晋升 OLD，再 unpin 成为"无根旧白"。
+    List* child = mf_tmp_list(*vm);
+    uint32_t pc = gc_pin(*vm, v_ptrv(child));
+    gc_full(*vm);
+    gc_unpin(*vm, pc);
+    CHECK(mf_live(*vm, (GCObject*)child));  // OLD 对象还躺在堆上（未被根引用）
+    // 启动增量 major（gc_check 先 minor 再因阈值启动 PROPAGATE）
+    vm->gc.live_bytes_last_major = 0;
+    vm->gc.young_bytes = vm->gc.total_bytes + (1u << 20);
+    gc_check(*vm);
+    CHECK(vm->gc.phase == GCS_PROPAGATE);
+    // 增量窗口内新分配 parent 并引用旧白 child；parent 无根（gc_alloc_tmp 不入保活表）。
+    List* parent = mf_tmp_list(*vm);
+    list_push(*vm, parent, v_ptrv(child));
+    // 走完本轮：翻白若发生在 major_start，parent 会以"新白"漂过 sweep 并晋升 OLD，
+    // 而 child 被回收——parent.items[0] 即悬垂。修复后两者都应在 atomic 被收。
+    int guard = 0;
+    while (vm->gc.phase != GCS_PAUSE && guard++ < 100000) gc_check(*vm);
+    CHECK(vm->gc.phase == GCS_PAUSE);
+    CHECK(!mf_live(*vm, (GCObject*)child));
+    CHECK(!mf_live(*vm, (GCObject*)parent));  // 修复前此处为真（浮垃圾晋升）
+    // parent 已释放：仅比对指针，不再解引用。
+  }
+  vm_destroy(vm);
+  mark("[mflip] done\n");
+}
+
 // ================= 增量标记的写屏障（2026-11-25）：黑容器收白色子对象 =================
 // 增量 major 进行期间，黑色容器每收一个新对象，原先是把容器重灰、下一个步进把它整遍历一遍
 // ——往列表里放 100 万个字符串，重灰 5100 次、遍历 15.5 秒（实测，平方级）。现在改成把子对象
@@ -2040,9 +2084,11 @@ static void test_inc_barrier() {
     vm->gc.young_bytes = vm->gc.total_bytes + (1u << 20);
     gc_check(*vm);
     CHECK(vm->gc.phase == GCS_PROPAGATE);  // 标记进行中
-    uint16_t other = (uint16_t)((vm->gc.current_white ^ 1) & 1);  // 旧白＝本轮死候选的颜色
-    CHECK(ib_color((GCObject*)v_ptr(x1)) == other);  // C1 是旧白：本轮死候选，还没被标
-    CHECK(ib_color((GCObject*)v_ptr(x2)) == other);
+    // 翻白已下移到 atomic 尾部：增量标记期间 current_white 仍是本轮旧白（Death 色在 atomic 才翻）。
+    // x1/x2 未着色即与 current_white 同色，仍是本轮死候选。
+    uint16_t old_white = (uint16_t)(vm->gc.current_white & 1);
+    CHECK(ib_color((GCObject*)v_ptr(x1)) == old_white);  // C1 未标：本轮死候选
+    CHECK(ib_color((GCObject*)v_ptr(x2)) == old_white);
     CHECK(ib_color((GCObject*)P1) == GC_GRAY);  // 抽屉灰着、待遍历
     // 白盒：H 作为根在标记开始时被压进了灰栈——先把它摘出来，再涂黑。不摘的话，走完这轮时
     // 它照样会被遍历一遍，子对象因此得救：那样测到的是那次遍历，不是写屏障
@@ -2071,7 +2117,7 @@ static void test_inc_barrier() {
     // ② 新建的容器里放着旧白对象，再放进黑色容器
     List* L2 = pyl_new_list(*vm);
     list_push(*vm, L2, x2);  // 写屏障：L2 自己还是白的（本轮新分配）→ 三色屏障不动
-    CHECK(ib_color((GCObject*)v_ptr(x2)) == other);     // X 仍是旧白
+    CHECK(ib_color((GCObject*)v_ptr(x2)) == old_white);     // X 仍未着色
     list_push(*vm, H, v_ptrv(L2));  // 黑容器收下 L2（当前白）→ L2 必须被标灰，否则没人遍历它
     CHECK(ib_color((GCObject*)L2) == GC_GRAY);
     P2->items[0] = VAL_NONE;                     // 现在 X 只经 L2 → H 可达
@@ -3772,6 +3818,7 @@ int main(int argc, char** argv) {
     {"parked_return", test_parked_return},
     {"rem_dedup", test_rem_dedup},
     {"inc_barrier", test_inc_barrier},
+    {"major_flip_floating", test_major_flip_floating},
     {"gc_full_midprop", test_gc_full_midprop},
     {"gc_minor_midprop", test_gc_minor_midprop},
     {"half_built_proto", test_half_built_proto},

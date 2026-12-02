@@ -53,9 +53,10 @@ Array* pyl_new_array(VM& vm, char tc) {
 }
 
 void arr_reserve(VM& vm, Array* a, uint32_t need_elems) {
-  if (need_elems <= a->cap) return;
+  // 导出期任何改变长度的操作都必须拒绝（CPython 契约）；检查须在容量内早退之前。
   if (a->exports)
     pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
+  if (need_elems <= a->cap) return;
   if (need_elems > 0x7FFFFFFFu)
     pyl_error(vm, EXC_OVERFLOW, "array size overflow");
   uint32_t nc = a->cap ? a->cap : 8;
@@ -321,6 +322,7 @@ static Value m_arr_insert(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 static Value m_arr_pop(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Array* a = (Array*)v_ptr(MSELF);
+  if (a->exports) pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
   if (a->size == 0) pyl_error(vm, EXC_INDEX, "pop from empty array");
   int64_t i = (int64_t)a->size - 1;
   if (MNARG(1)) {
@@ -341,6 +343,7 @@ static Value m_arr_pop(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value m_arr_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "remove");
   Array* a = (Array*)v_ptr(MSELF);
+  if (a->exports) pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
   for (uint32_t i = 0; i < a->size; i++) {
     KeepRelease kr(vm);  // R19：元素装箱/pyl_eq 可重入分配
     if (arr_elem_eq(vm, a, i, MARG(1))) {

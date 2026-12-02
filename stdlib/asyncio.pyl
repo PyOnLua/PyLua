@@ -190,13 +190,15 @@ class _EventLoop:
     def create_future(self):
         return Future(loop=self)
     def _call_soon(self, callback, args):
-        self._ready.append(Handle(callback, args, self))
+        h = Handle(callback, args, self)
+        self._ready.append(h)
+        return h
     def _compact_ready(self):
         if self._ri > 32 and self._ri * 2 >= len(self._ready):
             self._ready = self._ready[self._ri:]
             self._ri = 0
     def call_soon(self, callback, *args):
-        self._call_soon(callback, args)
+        return self._call_soon(callback, args)  # CPython：返回可 cancel() 的 Handle
     def call_later(self, delay, callback, *args):
         return self.call_at(self.time() + delay, callback, *args)
     def call_at(self, when, callback, *args):

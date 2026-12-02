@@ -178,6 +178,32 @@ static void ct_free_type(CtType* t, size_t* offs) {
   free(t);
 }
 
+// new_object 的受保护包装：建盒本身走 gc_alloc，OOM 会 longjmp。若直接调用，调用方手里
+// 刚 malloc 的 CtBuf/CtType/CtClo 会永久泄漏。失败时先跑 on_fail（就是各 hooks 的 free）
+// 再原样重抛，成功则所有权移交 GC 盒。
+typedef struct {
+  const pyl_ApiV1* api;
+  const pyl_obj_hooks* h;
+  void* self;
+  pyl_value box;
+} CtNewObjCtx;
+static int ct_new_obj_cb(pyl_vm* vm, void* ud) {
+  CtNewObjCtx* x = (CtNewObjCtx*)ud;
+  x->box = x->api->new_object(vm, x->h, x->self);
+  return 0;
+}
+static pyl_value ct_new_obj_protected(const pyl_ApiV1* api, pyl_vm* vm,
+                                      const pyl_obj_hooks* h, void* self,
+                                      void (*on_fail)(void*), void* fail_ud) {
+  CtNewObjCtx x = {api, h, self, PYL_NONE};
+  pyl_value e = PYL_NONE;
+  if (api->pcall_native(vm, ct_new_obj_cb, &x, &e)) {
+    if (on_fail) on_fail(fail_ud);
+    api->raise_value(vm, e);
+  }
+  return x.box;
+}
+
 // ArgumentError 抛出（脚本层在模块上回挂 ArgumentError 类后生效；缺失回落 RuntimeError）
 static void ct_raise_arg(const pyl_ApiV1* api, pyl_vm* vm, const char* fmt, ...) {
   char msg[256];
@@ -342,7 +368,7 @@ static pyl_value f_make_buffer(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   b->data = (unsigned char*)calloc(1, (size_t)sz + 8);  // +8 尾垫（小返回 8B 写越界防护）
   if (!b->data) { free(b); api->raise(vm, "make_buffer: out of memory"); }
   b->size = (uint32_t)sz;
-  pyl_value box = api->new_object(vm, &g_buf_hooks, b);
+  pyl_value box = ct_new_obj_protected(api, vm, &g_buf_hooks, b, ct_buf_free, b);
   pyl_value out = api->new_list(vm);  // 零间隙交付（规则 a）
   int hp = api->pin(vm, out);
   api->list_push(vm, out, box);
@@ -360,7 +386,7 @@ static pyl_value f_make_struct(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   int64_t want_size = ct_arg_int(api, vm, 2, "make_struct");
   int64_t want_align = ct_arg_int(api, vm, 3, "make_struct");
   int64_t n = api->len(vm, api->arg(vm, 0), NULL);
-  if (n < 0 || n > 1024) api->raise(vm, "make_struct: bad field count");
+  if (n < 0 || n > (1 << 20)) api->raise(vm, "make_struct: bad field count");  // 与 _mk_array 上限一致
   int64_t n2 = api->len(vm, api->arg(vm, 1), NULL);
   if (n != n2) api->raise(vm, "make_struct: kinds/offs length mismatch");
 
@@ -402,31 +428,32 @@ static pyl_value f_make_struct(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                "make_struct: layout mismatch with C ABI (size %zu vs %lld, align %u vs %lld)",
                got_size, (long long)want_size, got_align, (long long)want_align);
   }
-  pyl_value box = api->new_object(vm, &g_type_hooks, t);  // 此后 t 归盒子（free 钩子释放）
+  // 先把 offsets 脚本列表建好并释放 C 侧 offs：此后 new_object/new_list 的任何 OOM 长跳
+  // 都不再持有 malloc（t/elements 由建盒失败的 ct_type_free 钩子释放）。
+  pyl_value ol = api->new_list(vm);
+  for (int64_t i = 0; i < n; i++) {
+    pyl_value ov = api->getitem(vm, api->arg(vm, 1), api->new_int(vm, i), &err);
+    if (err) { free(offs); api->raise(vm, "make_struct: offsets read failed"); }
+    int ook = 0;
+    int64_t want = api->as_int(vm, ov, &ook);
+    if (!ook || (int64_t)offs[i] != want) {
+      size_t got = offs[i];  // 先取出报错要用的值再释放
+      free(offs);
+      ct_raise_arg(api, vm, "make_struct: field %lld offset %zu != expected %lld",
+                   (long long)i, got, (long long)want);
+    }
+    api->list_push(vm, ol, api->new_int(vm, (int64_t)offs[i]));
+  }
+  free(offs);
+  pyl_value box = ct_new_obj_protected(api, vm, &g_type_hooks, t, ct_type_free, t);  // 此后 t 归盒子（free 钩子释放）
   pyl_value out = api->new_list(vm);
   int hp = api->pin(vm, out);
   api->list_push(vm, out, box);
   api->list_push(vm, out, api->new_int_u64(vm, (uint64_t)(uintptr_t)t));
   api->list_push(vm, out, api->new_int(vm, (int64_t)t->ft.size));
   api->list_push(vm, out, api->new_int(vm, (int64_t)t->ft.alignment));
-  pyl_value ol = api->new_list(vm);
   api->list_push(vm, out, ol);  // ol 经 out（pinned）持根；push 间规则 a 兜底
-  for (int64_t i = 0; i < n; i++) {
-    pyl_value ov = api->getitem(vm, api->arg(vm, 1), api->new_int(vm, i), &err);
-    if (err) { free(offs); api->unpin(vm, hp); api->raise(vm, "make_struct: offsets read failed"); }
-    int ook = 0;
-    int64_t want = api->as_int(vm, ov, &ook);
-    if (!ook || (int64_t)offs[i] != want) {
-      size_t got = offs[i];  // 先取出报错要用的值再释放
-      free(offs);
-      api->unpin(vm, hp);
-      ct_raise_arg(api, vm, "make_struct: field %lld offset %zu != expected %lld",
-                   (long long)i, got, (long long)want);
-    }
-    api->list_push(vm, ol, api->new_int(vm, (int64_t)offs[i]));
-  }
   api->unpin(vm, hp);
-  free(offs);
   return out;
 }
 
@@ -795,7 +822,7 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     b->size = (uint32_t)t->ft.size;
     ffi_call(&cif, (void (*)(void))(uintptr_t)faddr, b->data, av);
     for (int j = 0; j < ncp; j++) free(cp_copies[j]);
-    pyl_value box = api->new_object(vm, &g_buf_hooks, b);
+    pyl_value box = ct_new_obj_protected(api, vm, &g_buf_hooks, b, ct_buf_free, b);
     out = api->new_list(vm);
     int hp = api->pin(vm, out);
     api->list_push(vm, out, box);
@@ -862,7 +889,7 @@ static pyl_value f_make_bytes_box(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   memcpy(b->data, p, n);
   b->data[n] = 0;
   b->size = (uint32_t)n;
-  pyl_value box = api->new_object(vm, &g_buf_hooks, b);
+  pyl_value box = ct_new_obj_protected(api, vm, &g_buf_hooks, b, ct_buf_free, b);
   pyl_value out = api->new_list(vm);
   int hp = api->pin(vm, out);
   api->list_push(vm, out, box);
@@ -925,6 +952,20 @@ static void ct_clo_zero(const CtClo* c, void* ret) {
 // 蹦床（ffi 绑定形）：原始实参 → raw list → pcall(wrapper, callable, raw) → 按rspec 写回 ret。
 static void ct_clo_run(CtClo* c, void* ret, void** args);
 
+// 回调封送全程（new_list/list_push/getitem/new_str…）都可能 OOM longjmp。ct_clo_bind 是
+// libffi 蹦床，longjmp 会直接穿透外部 C/qsort + libffi 帧。整段封送放进 v3 受保护原生调用。
+typedef struct {
+  CtClo* c;
+  void* ret;
+  void** args;
+} CtCloRunCtx;
+static int ct_clo_run_protected(pyl_vm* vm, void* ud) {
+  (void)vm;
+  CtCloRunCtx* x = (CtCloRunCtx*)ud;
+  ct_clo_run(x->c, x->ret, x->args);
+  return 0;
+}
+
 static void ct_clo_bind(ffi_cif* cif, void* ret, void** args, void* ud) {
   CtClo* c = (CtClo*)ud;
   (void)cif;
@@ -940,7 +981,11 @@ static void ct_clo_bind(ffi_cif* cif, void* ret, void** args, void* ud) {
 #endif
   pyl_vm* vm = c->vm;
   int hb = c->api->pin(vm, c->box);  // 本盒在回调期间不可回收
-  ct_clo_run(c, ret, args);
+  CtCloRunCtx cx = {c, ret, args};
+  pyl_value exc = PYL_NONE;
+  if (c->api->pcall_native(vm, ct_clo_run_protected, &cx, &exc)) {
+    ct_clo_zero(c, ret);  // 封送中途 longjmp：返回值按零写回，异常在回调边界吞掉
+  }
   c->api->unpin(vm, hb);
 }
 
@@ -964,7 +1009,7 @@ static void ct_clo_run(CtClo* c, void* ret, void** args) {
           memcpy(b->data, p, sz);
           memset(b->data + sz, 0, 8);
           b->size = (uint32_t)sz;
-          pyl_value box = api->new_object(vm, &g_buf_hooks, b);
+          pyl_value box = ct_new_obj_protected(api, vm, &g_buf_hooks, b, ct_buf_free, b);
           pyl_value pair = api->new_list(vm);
           int pp = api->pin(vm, pair);
           api->list_push(vm, pair, box);
@@ -1102,6 +1147,25 @@ static pyl_value f_make_closure(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   if (nt < 0 || nt > 64) api->raise(vm, "make_closure: bad argtype count");
   uint32_t n = (uint32_t)nt;
 
+  // 先在栈上解析 argtypes（此间 new_int 可 OOM 长跳，但尚无 C 资源，免费）。
+  ffi_type* at[65];       // 解析后再拷进 c->at_owns（cif 生命周期 = 闭包）
+  int64_t aspecs[64];
+  for (uint32_t i = 0; i < n; i++) {
+    int err = 0;
+    pyl_value tv = api->getitem(vm, at_list, api->new_int(vm, (int64_t)i), &err);
+    if (err) api->raise(vm, "make_closure: argtypes read failed");
+    int ok = 0;
+    int64_t k = api->as_int(vm, tv, &ok);
+    if (!ok) api->raise(vm, "make_closure: bad argtype");
+    ffi_type* ft = ct_spec_ffi(k);
+    if (!ft) api->raise(vm, "make_closure: bad argtype kind %lld", (long long)k);
+    at[i] = ft;
+    aspecs[i] = k;
+  }
+  at[n] = NULL;
+  ffi_type* rt = (rspec == K_VOID) ? &ffi_type_void : ct_spec_ffi(rspec);
+  if (!rt) api->raise(vm, "make_closure: bad restype");
+
   CtClo* c = (CtClo*)calloc(1, sizeof(CtClo));
   if (!c) api->raise(vm, "make_closure: out of memory");
   c->api = api;
@@ -1110,27 +1174,12 @@ static pyl_value f_make_closure(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   c->wrapper = wrapper;
   c->rspec = rspec;
   c->nfixed_specs = (int32_t)n;
+  memcpy(c->at_owns, at, ((size_t)n + 1) * sizeof(ffi_type*));
+  memcpy(c->aspecs, aspecs, (size_t)n * sizeof(int64_t));
 #ifdef _WIN32
   c->owner_tid = GetCurrentThreadId();
 #endif
-
-  ffi_type** at = c->at_owns;  // 🔴 须用盒内数组：cif.arg_types 生命周期 = 闭包
-  for (uint32_t i = 0; i < n; i++) {
-    int err = 0;
-    pyl_value tv = api->getitem(vm, at_list, api->new_int(vm, (int64_t)i), &err);
-    if (err) { free(c); api->raise(vm, "make_closure: argtypes read failed"); }
-    int ok = 0;
-    int64_t k = api->as_int(vm, tv, &ok);
-    if (!ok) { free(c); api->raise(vm, "make_closure: bad argtype"); }
-    ffi_type* ft = ct_spec_ffi(k);
-    if (!ft) { free(c); api->raise(vm, "make_closure: bad argtype kind %lld", (long long)k); }
-    at[i] = ft;
-    c->aspecs[i] = k;
-  }
-  at[n] = NULL;
-  ffi_type* rt = (rspec == K_VOID) ? &ffi_type_void : ct_spec_ffi(rspec);
-  if (!rt) { free(c); api->raise(vm, "make_closure: bad restype"); }
-  if (ffi_prep_cif(&c->cif, FFI_DEFAULT_ABI, n, rt, at) != FFI_OK) {
+  if (ffi_prep_cif(&c->cif, FFI_DEFAULT_ABI, n, rt, c->at_owns) != FFI_OK) {
     free(c);
     api->raise(vm, "make_closure: ffi_prep_cif failed");
   }
@@ -1148,7 +1197,7 @@ static pyl_value f_make_closure(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     free(c);
     api->raise(vm, "make_closure: ffi_prep_closure_loc failed");
   }
-  pyl_value box = api->new_object(vm, &g_clo_hooks, c);
+  pyl_value box = ct_new_obj_protected(api, vm, &g_clo_hooks, c, ct_clo_free, c);
   c->box = box;  // 建盒之后、任何回调之前写入（此间无 GC 点可触发回调）
   pyl_value out = api->new_list(vm);
   int hp = api->pin(vm, out);
@@ -1280,7 +1329,7 @@ static pyl_value f_make_wstr_box(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   if (!b) { free(w); api->raise(vm, "make_wstr_box: out of memory"); }
   b->data = (unsigned char*)w;
   b->size = (uint32_t)(((size_t)need + 1) * sizeof(wchar_t));
-  pyl_value box = api->new_object(vm, &g_buf_hooks, b);
+  pyl_value box = ct_new_obj_protected(api, vm, &g_buf_hooks, b, ct_buf_free, b);
   pyl_value out = api->new_list(vm);
   int hp = api->pin(vm, out);
   api->list_push(vm, out, box);

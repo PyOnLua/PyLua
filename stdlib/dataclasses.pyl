@@ -193,7 +193,11 @@ def from_dict(cls, d):
         elif hasattr(cls, f):
             mk = getattr(cls, f)
             if isinstance(mk, field):
-                vals[f] = mk.default_factory() if mk.default_factory is not None else mk.default
+                if mk.default_factory is not MISSING:
+                    vals[f] = mk.default_factory()
+                elif mk.default is not MISSING:
+                    vals[f] = mk.default
+                # 两者皆 MISSING：交 __init__ 报缺参（原实现会 MISSING() 崩溃）
         # 两无 → 缺参交 __init__ 报 missing
     return cls(**vals)
 

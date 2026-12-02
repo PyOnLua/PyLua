@@ -189,6 +189,7 @@ void rt_run_prelude(VM& vm) {
     {EXC_BROKENPIPE, "BrokenPipeError"},     {EXC_CONNRESET, "ConnectionResetError"},
     {EXC_CONNABORTED, "ConnectionAbortedError"}, {EXC_CONNREFUSED, "ConnectionRefusedError"},
     {EXC_BLOCKINGIO, "BlockingIOError"},     {EXC_TIMEOUT, "TimeoutError"},
+    {EXC_EOF, "EOFError"},
   };
   for (auto& e : EXC_MAP) {
     Value v;

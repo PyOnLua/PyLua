@@ -53,7 +53,7 @@ class _GzReadBase(_GzWrapBase):
     def tell(self):
         return self._buf.tell()
     def __iter__(self):
-        return iter(self._buf.readlines())
+        return iter(self._buf)  # 惰性逐行：原 readlines() 会物化整份行表（双倍峰值）
     def close(self):
         self._buf.close()
         self.closed = True

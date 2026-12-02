@@ -75,7 +75,10 @@ fi
 
 # 内核源集不含可选分配器覆盖适配 TU（它只编进 build/libmimalloc.a，见下方 MIMALLOC 段）
 SRC=$(find src -name '*.cpp' ! -name 'mimalloc_override.cpp' | sort)
-mkdir -p build build/obj build/tmp   # build/tmp：suite 155/160 的 os.mkdir 暂存父目录（非递归）
+mkdir -p build build/tmp   # build/tmp：suite 155/160 的 os.mkdir 暂存父目录（非递归）
+# 对象目录必须从空开始：下方 OBJS 用 find 全目录收集，删除/改名 .cpp 后的陈旧 .o 会被静默链入
+rm -rf build/obj
+mkdir -p build/obj
 # v0.15 stdlib 文件库发现位：脚本标准库源头 = 仓库 stdlib/（每模块一个 .pyl）；
 # 构建后拷入 build/Lib——可执行经 <exe>/Lib 槽命中（CWD 无关），部署=可执行+Lib 同放
 mkdir -p build/Lib && cp stdlib/*.pyl build/Lib/
@@ -91,7 +94,7 @@ if [ "$(sha256sum "$YY_C" | cut -d' ' -f1)" != "$YY_SHA_C" ] \
    || [ "$(sha256sum "$YY_H" | cut -d' ' -f1)" != "$YY_SHA_H" ]; then
   echo "FATAL: yyjson source checksum mismatch ($YY_C / $YY_H)"; exit 1
 fi
-"$CC_" $OPT -c "$YY_C" -o build/yyjson.o
+"$CC_" $OPT -fPIC -c "$YY_C" -o build/yyjson.o
 
 # ---- miniz 3.1.2（C 库；vendored 两文件直接检入 → SHA256 锁定 → C 编译器编为 .o）----
 # zlib/gzip/zipfile 模块底座 + .plz（zip 归档）import 通道（third_party/miniz/README.md）
@@ -103,7 +106,7 @@ if [ "$(sha256sum "$MZ_C" | cut -d' ' -f1)" != "$MZ_SHA_C" ] \
    || [ "$(sha256sum "$MZ_H" | cut -d' ' -f1)" != "$MZ_SHA_H" ]; then
   echo "FATAL: miniz source checksum mismatch ($MZ_C / $MZ_H)"; exit 1
 fi
-"$CC_" $OPT -Ithird_party/miniz -c "$MZ_C" -o build/miniz.o
+"$CC_" $OPT -fPIC -Ithird_party/miniz -c "$MZ_C" -o build/miniz.o
 
 # ---- libmpdec 2.5.1（C 库；vendored 剪枝集 → MANIFEST.sha256 锁定 → 编为 .a）----
 # decimal/_decimal 模块底座（CPython _decimal 同源；third_party/libmpdec/README.md）。
@@ -121,7 +124,7 @@ mkdir -p build/obj_mpdec
 MPD_OBJS=""
 for s in "$MPD"/*.c; do
   o="build/obj_mpdec/$(basename "$s" .c).o"
-  "$CC_" $OPT -std=c99 $MPD_DEFS -DNDEBUG -I"$MPD" -c "$s" -o "$o"
+  "$CC_" $OPT -fPIC -std=c99 $MPD_DEFS -DNDEBUG -I"$MPD" -c "$s" -o "$o"
   MPD_OBJS="$MPD_OBJS $o"
 done
 
@@ -136,8 +139,8 @@ if [ "$MIMALLOC" = "1" ]; then
   if ! (cd "$MIM" && sha256sum -c MANIFEST.sha256 --quiet); then
     echo "FATAL: mimalloc vendored tree checksum mismatch ($MIM/MANIFEST.sha256)"; exit 1
   fi
-  "$CC_" $OPT -std=c11 -DNDEBUG -I"$MIM/include" -c "$MIM/src/static.c" -o build/mimalloc_impl.o
-  "$CXX" $OPT -std=c++20 -I"$MIM/include" -c src/ext/mimalloc_override.cpp -o build/mimalloc_override.o
+  "$CC_" $OPT -fPIC -std=c11 -DNDEBUG -I"$MIM/include" -c "$MIM/src/static.c" -o build/mimalloc_impl.o
+  "$CXX" $OPT -fPIC -std=c++20 -I"$MIM/include" -c src/ext/mimalloc_override.cpp -o build/mimalloc_override.o
   ar rcs build/libmimalloc.a build/mimalloc_impl.o build/mimalloc_override.o
   MIM_LIB="build/libmimalloc.a"
   CXXFLAGS="$CXXFLAGS -DPYL_USE_MIMALLOC=1"
@@ -191,7 +194,7 @@ esac
 FFI_OBJS=""
 for s in $FFI_SRC; do
   o="build/obj_ffi/$(echo "$s" | tr '/' '_').o"
-  "$CC_" $OPT -c "$s" $FFI_INC -o "$o"
+  "$CC_" $OPT -fPIC -c "$s" $FFI_INC -o "$o"
   FFI_OBJS="$FFI_OBJS $o"
 done
 "$CC_" $OPT -shared -fPIC -Isrc $FFI_INC src/ext/ctypes/ctypes_core.c $FFI_OBJS -o build/Lib/_ctypes.pil
@@ -256,9 +259,9 @@ $MIM_KIT_NOTE
 ## 动态链接（MinGW）
 
     g++ -std=c++20 my_app.cpp -Iinclude -Llib -lpylua
-    PATH=$PWD/lib:$PATH ./a.exe        # 运行期找 lib/pylua.dll
+    PATH=\$PWD/lib:\$PATH ./a.exe        # 运行期找 lib/pylua.dll
 
-（POSIX：-Llib -lpylua + LD_LIBRARY_PATH=$PWD/lib）
+（POSIX：-Llib -lpylua + LD_LIBRARY_PATH=\$PWD/lib）
 
 ## 最小示例
 

@@ -1,0 +1,84 @@
+import ctypes
+import gc
+
+# C3: divmod 的商值必须跨第二次 pyl_arith 保活。__mod__ 里 gc.collect() 时商对象
+# 只在 C 局部 r[0] 中；未 Pin 会被回收，随后元组持有悬垂指针。
+class _Q:
+    def __floordiv__(self, other):
+        return _Q()
+    def __mod__(self, other):
+        gc.collect()
+        return 0
+
+q, m = divmod(_Q(), 0)
+assert type(q).__name__ == "_Q"
+assert m == 0
+
+# C2: OP_SETFIELD 慢路径重入 __setattr__ 时，操作数寄存器可被闭包改写；随后 IC 回填
+# 仍解引用裸 Instance*。PinGuard 必须在慢路径覆盖该窗口。
+_killer = [None]
+
+class _S:
+    def __setattr__(self, k, v):
+        if k == "y":
+            _killer[0]()
+        self.__dict__[k] = v
+
+def _setfield_case():
+    x = _S()
+    def kill():
+        nonlocal x
+        x = None
+        gc.collect()
+    _killer[0] = kill
+    x.y = 1
+    assert x is None
+
+_setfield_case()
+
+# C2: OP_RAISE 的 cause 跨异常类构造（可重入 __init__ -> gc.collect）必须保活，
+# 且缺省槽要有 chk_def。
+class _E(Exception):
+    def __init__(self):
+        Exception.__init__(self, "e")
+        gc.collect()
+
+class _Cause:
+    pass
+
+try:
+    raise _E from _Cause()
+except _E as e:
+    assert type(e.__cause__).__name__ == "_Cause"
+
+# C7: 子类布局的 u8 填充数组类型必须被父布局保活；GC 后 ffi_type.elements 不能悬垂。
+class _Nest(ctypes.Structure):
+    # 尾字段结束于 20，结构体按 8 对齐到 24——尾部 4 字节填充触发 pad 数组。
+    _fields_ = [("a", ctypes.c_int32), ("b", ctypes.c_int64), ("tail", ctypes.c_int32)]
+
+class _NestSub(_Nest):
+    _fields_ = [("c", ctypes.c_int16)]
+
+assert ctypes.sizeof(_Nest) == 24
+assert ctypes.sizeof(_NestSub) == 32
+_lay = _NestSub._layout_
+assert "pad_cls" in _lay
+gc.collect()
+assert _lay["pad_cls"]._layout_["tbox"] is not None
+_s = _NestSub()
+_s.a = 1
+_s.b = 2
+_s.tail = 3
+_s.c = 4
+gc.collect()
+assert ctypes.sizeof(_NestSub) == 32 and _s.a == 1 and _s.b == 2 and _s.tail == 3 and _s.c == 4
+
+# C1 守卫：分配/回收交替下对象图保持完整（增量 major 翻白下移后的基本不变式）。
+for _ in range(200):
+    a = [[j] for j in range(20)]
+    b = a[0]
+    del a
+    gc.collect()
+    assert b == [0]
+
+print("p0_regress_ok")

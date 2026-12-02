@@ -1,0 +1,86 @@
+import ctypes
+import gc
+import os
+import re
+import subprocess
+import sys
+
+# A11: File 预读缓冲在 write/truncate 前必须回退底层偏移。
+_p = "build/tmp/high_fixes_rbuf.bin"
+_data = b"a" * 10 + b"\n" + b"b" * 20000
+_f = open(_p, "wb")
+_f.write(_data)
+_f.close()
+_f = open(_p, "r+b")
+assert _f.readline() == b"a" * 10 + b"\n"
+_f.write(b"ZZ")
+_f.seek(0)
+_d = _f.read()
+_f.close()
+assert _d[11:13] == b"ZZ", "r+b 写入落到了预读位置之后"
+assert _d[13:] == b"b" * 19998  # ZZ 覆写了原位置 11/12 的两个 b
+_f = open(_p, "r+b")
+_f.readline()
+_f.truncate()
+_f.seek(0)
+assert len(_f.read()) == 11, "truncate() 缺省大小没取逻辑位置"
+_f.close()
+
+# A12: re.I 反向引用 / \xNN，字符类非法区间，split 未匹配组 None。
+assert re.match(r"(a)\1", "aA", re.I) is not None
+assert re.match(r"\x41", "a", re.I) is not None
+try:
+    re.compile(r"[\d-a]")
+    assert False, "非法字符区间未报错"
+except Exception:
+    pass
+assert re.split(r"(a)|(b)", "xaxb") == ["x", "a", None, "x", None, "b", ""]
+
+# B5: 数组/缓冲上限与 native make_struct 一致（2048 字节缓冲可建）。
+_buf = ctypes.create_string_buffer(2048)
+assert ctypes.sizeof(_buf) == 2048
+
+# B7: EventLoop.call_soon 返回 Handle。
+import asyncio
+_loop = asyncio.get_event_loop()
+_h = _loop.call_soon(lambda: None)
+assert _h is not None
+
+# B9: dataclasses.from_dict 对 field(default=...) 不再调用 MISSING。
+from dataclasses import dataclass, field
+
+@dataclass
+class _DF:
+    x: int = field(default=5)
+
+assert _DF.from_dict({}).x == 5
+
+# B11: tee 分支改为弱引用——丢弃一个分支后对象可被回收（不再被共享表强引用）。
+from itertools import tee
+import weakref
+
+def _tee_make():
+    x, y = tee(iter(range(10)))
+    return weakref.ref(x), y  # 只返回弱引用与另一个分支；x 随本帧弹出失根
+
+def _tee_drop():
+    wx, y = _tee_make()
+    gc.collect()  # 函数帧弹出/局部槽清空后才可被回收（259 同款契约）
+    assert wx() is None, "丢弃的 tee 分支仍被共享表强引用"
+    return list(y)
+
+assert _tee_drop() == list(range(10))
+
+# A13: input() 空读 EOF 必须抛 EOFError（子进程 stdin 重定向到空设备）。
+_eof_src = "build/tmp/high_fixes_eof.pyl"
+_fe = open(_eof_src, "w")
+_fe.write("try:\n    input()\nexcept EOFError:\n    print('eof_ok')\n")
+_fe.close()
+_redir = " < nul" if os.name == "nt" else " < /dev/null"
+_r = subprocess.run(sys.executable + " " + _eof_src + _redir, capture_output=True)
+_out = _r.stdout
+if isinstance(_out, bytes):
+    _out = _out.decode("utf-8", "replace")
+assert "eof_ok" in _out, "input() EOF 未抛 EOFError: rc=" + str(_r.returncode) + " out=" + _out
+
+print("high_fixes_ok")

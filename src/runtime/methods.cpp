@@ -378,24 +378,28 @@ static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* s = as_str(vm, MSELF, "splitlines");
   bool keep = MNARG(1) && pyl_truthy(vm, MARG(1));
   List* out = pyl_new_list(vm);
-  StrBuf sb;
-  sb.init();
-  SbGuard sbg(vm, sb);
-  for (uint32_t i = 0; i < s->len; i++) {
+  uint32_t start = 0, i = 0;
+  while (i < s->len) {
     char c = s->data[i];
-    if (c == '\r' || c == '\n') {
-      if (keep) sb.putc1(vm, c);
-      if (c == '\r' && i + 1 < s->len && s->data[i + 1] == '\n') {
-        i++;
-        if (keep) sb.putc1(vm, '\n');
-      }
+    if (c != '\r' && c != '\n') { i++; continue; }
+    uint32_t end = i;
+    uint32_t next = i + 1;
+    if (c == '\r' && next < s->len && s->data[next] == '\n') next++;
+    if (keep) {
+      StrBuf sb;
+      sb.init();
+      SbGuard sbg(vm, sb);
+      sb.put(vm, s->data + start, end - start);
+      sb.put(vm, s->data + i, next - i);  // 原行终止符（CRLF 两字节）
       list_push(vm, out, v_ptrv(sb.finish(vm, false)));
-      continue;
+    } else {
+      list_push(vm, out, v_ptrv(pyl_str_new(vm, s->data + start, end - start, false)));
     }
-    sb.putc1(vm, c);
+    start = next;
+    i = next;
   }
-  if (sb.len) list_push(vm, out, v_ptrv(sb.finish(vm, false)));
-  else sb.free_buf(vm);
+  if (start < s->len)
+    list_push(vm, out, v_ptrv(pyl_str_new(vm, s->data + start, s->len - start, false)));
   return v_ptrv(out);
 }
 static Value m_str_replace(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -1284,7 +1288,9 @@ static Value m_list_copy(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   List* l = as_list(vm, MSELF, "copy");
   List* out = pyl_new_list(vm);
-  for (uint32_t i = 0; i < l->size; i++) list_push(vm, out, l->items[i]);
+  list_reserve(vm, out, l->size);
+  if (l->size) memcpy(out->items, l->items, (size_t)l->size * sizeof(Value));
+  out->size = l->size;  // 新表尚不可达：无需逐元素写屏障
   return v_ptrv(out);
 }
 
@@ -2244,6 +2250,14 @@ static Value m_file_readlines(VM& vm, uint32_t args_base, int nargs, Dict*) {
     list_push(vm, out, line);
   return v_ptrv(out);
 }
+static int file_seek64(FILE* fp, int64_t off, int whence);
+// 写/截断前丢弃预读缓冲，并把底层流位置退回到逻辑位置（r+ 读写交错正确性）。
+static void file_rbuf_sync(File* f, FILE* fp) {
+  if (!f->rbuf_on || f->rbuf_len <= f->rbuf_pos) return;
+  int64_t pending = (int64_t)(f->rbuf_len - f->rbuf_pos);
+  f->rbuf_len = f->rbuf_pos = 0;
+  (void)file_seek64(fp, -pending, SEEK_CUR);
+}
 static Value m_file_write(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "write");
   (void)nargs;
@@ -2252,6 +2266,7 @@ static Value m_file_write(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!f->writable) pyl_error(vm, EXC_IO, "file not writable");
   Value dv = MARG(1);
   FILE* fp = file_stream(vm, f);
+  file_rbuf_sync(f, fp);  // 读预读残留会让写入落在逻辑位置之后
   if (v_is_byteslike(dv)) {
     size_t w = fwrite(v_bl_data(dv), 1, v_bl_len(dv), fp);
     return pyl_int(vm, (int64_t)w);
@@ -2267,6 +2282,7 @@ static Value m_file_write(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* s = pyl_strvalue(vm, dv);
   file_check_open(vm, f);
   fp = file_stream(vm, f);
+  file_rbuf_sync(f, fp);  // __str__ 重入期间文件可能被 seek/read，重新同步一次
   if (f->enc) {
     // 构造窗：__str__ 产物 s 无根跨 encode 分配窗——钉住
     Bytes* b = pyl_codec_encode(vm, s, f->enc, f->errs);  // 建议整文件单次 write，文档化差异
@@ -2289,12 +2305,15 @@ static Value m_file_writelines(VM& vm, uint32_t args_base, int nargs, Dict*) {
     if (!ig.next(&out)) break;
     if (v_is_byteslike(out)) {
       file_check_open(vm, f);
-      fwrite(v_bl_data(out), 1, v_bl_len(out), file_stream(vm, f));
+      FILE* fp = file_stream(vm, f);
+      file_rbuf_sync(f, fp);
+      fwrite(v_bl_data(out), 1, v_bl_len(out), fp);
       continue;
     }
     Str* s = pyl_strvalue(vm, out);
     file_check_open(vm, f);
     FILE* fp = file_stream(vm, f);
+    file_rbuf_sync(f, fp);  // 同 write：__str__ 期间可能发生 seek/read
     if (f->enc) {
       Bytes* b = pyl_codec_encode(vm, s, f->enc, f->errs);
       fwrite(b->data, 1, b->len, fp);
@@ -2417,6 +2436,7 @@ static Value m_file_truncate(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!f->writable) pyl_error(vm, EXC_IO, "truncate: file not writable");
   FILE* s = file_stream(vm, f);
   if (!s) pyl_error(vm, EXC_IO, "truncate: no underlying stream");
+  file_rbuf_sync(f, s);  // 缺省大小必须取逻辑位置，而非预读后的底层位置
   fflush(s);
   int64_t sz = file_tell64(s);  // 缺省=当前位置（64 位：见 file_seek64 注）
   if (MNARG(1) && !v_is_none(MARG(1)))

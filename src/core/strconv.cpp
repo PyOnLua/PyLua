@@ -270,6 +270,7 @@ Str* format_value(VM& vm, Value v, Str* spec) {
     }
   }
   const char* fillp = " ";
+  char fillbuf[4];  // 自定义填充码点（≤4 字节）：拷出 spec，避免跨 pyl_strvalue 的裸指针
   uint32_t filln = 1;
   char align = 0, sign = 0, group = 0;
   bool alt = false, zero = false, zflag = false;
@@ -283,7 +284,8 @@ Str* format_value(VM& vm, Value v, Str* spec) {
     uint32_t fadv;
     pyl_utf8_get((const uint8_t*)sp, n, &fadv);  // 首码点字节数（容错：非法→1）
     if (fadv < n && (sp[fadv] == '<' || sp[fadv] == '>' || sp[fadv] == '^' || sp[fadv] == '=')) {
-      fillp = sp; filln = fadv; align = sp[fadv]; i = fadv + 1;
+      memcpy(fillbuf, sp, fadv);
+      fillp = fillbuf; filln = fadv; align = sp[fadv]; i = fadv + 1;
     }
   }
   if (i < n && (sp[i] == '+' || sp[i] == '-' || sp[i] == ' ')) { sign = sp[i]; i++; }

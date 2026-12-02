@@ -299,5 +299,11 @@ def get_annotations(obj, *, globals=None, locals=None, eval_str=False, format=Fo
         return dict(ann)
     if globals is None:
         globals = ForwardRef('')._own_globals(obj)
+    if locals is None and isinstance(obj, type):
+        locals = dict(vars(obj))  # CPython：类注解求值缺省带类命名空间
+    if locals:
+        g = dict(globals)
+        g.update(locals)  # 引擎 eval 仅收 globals；locals 合并进同一命名空间
+        globals = g
     return {key: value if not isinstance(value, str) else eval(value, globals)
             for key, value in ann.items()}

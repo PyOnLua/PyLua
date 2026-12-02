@@ -72,7 +72,7 @@ void pyl_add_path(VM& vm, const char* dir) {
 
 // 读整个文件（malloc；调用方负责 free）——import 加载与诊断回显共用（pyl.h 导出）
 char* pyl_read_file(const char* path, uint32_t* out_len) {
-  FILE* f = fopen(path, "rb");
+  FILE* f = fs_fopen(path, "rb");  // A10：UTF-8（Python 域）优先，非法则回落 ACP（argv 域）
   if (!f) return nullptr;
   fseek(f, 0, SEEK_END);
   long sz = ftell(f);

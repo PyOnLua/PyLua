@@ -146,7 +146,13 @@ void list_extend_bulk(VM& vm, List* l, Value src) {
   if (!n) return;
   if ((uint64_t)l->size + n > 0x7FFFFFFFu)
     pyl_error(vm, EXC_OVERFLOW, "list extend overflow");
-  list_reserve(vm, l, l->size + n);
+  uint32_t need = l->size + n;
+  if (need > l->cap) {  // 倍增：循环 l += [x] 不能每轮精确 realloc 退化成 O(N^2)
+    uint32_t nc = l->cap ? l->cap : 8;
+    while (nc < need && nc < 0x40000000u) nc *= 2;
+    if (nc < need) nc = need;
+    list_reserve(vm, l, nc);
+  }
   const Value* sp = src_of();
   Value* dst = l->items + l->size;
   memcpy(dst, sp, (size_t)n * sizeof(Value));
@@ -1460,8 +1466,10 @@ Set* pyl_dictview_as_set(VM& vm, DictView* v) {
     } else {
       Value kv[2] = {v->d->entries[i].k, v->d->entries[i].v};
       elem = v_ptrv(pyl_new_tuple(vm, kv, 2));
-      eg.rebind(elem);
     }
+    // keys 分支的 elem 是源 dict 的借用引用：__hash__ 重入删键并 GC 后可能失根。
+    // 两分支统一 rebind，保持与仓库其它借用元素路径同纪律。
+    eg.rebind(elem);
     dict_set(vm, s->items, elem, VAL_NONE);
     eg.rebind(VAL_NONE);
   }
@@ -2500,6 +2508,12 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
           if (wv != VAL_UNDEF) {
             Wrapper* w = (Wrapper*)v_ptr(wv);
             if (w->kind == W_STATICMETHOD) { *out = w->a; return true; }
+            if (w->kind == W_PROPERTY) {  // 元类上的 property：C.x 调 fget(C)，不是绑定成方法
+              if (w->a == VAL_NONE) return false;
+              Value args[1] = {obj};
+              *out = pyl_call(vm, w->a, args, 1);
+              return true;
+            }
             *out = bind_method(vm, v_ptrv(t->meta), w->a);
             return true;
           }
@@ -2585,6 +2599,52 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
         }
       }
     }
+    // 原生数据属性：与 pyl_getattr 同表（hasattr/3 参 getattr/??. 不得漏）
+    if (o->tt == T_FILE) {
+      File* f = (File*)o;
+      if (str_eq(name, pyl_str_c(vm, "closed"))) { *out = f->closed ? VAL_TRUE : VAL_FALSE; return true; }
+      if (str_eq(name, pyl_str_c(vm, "name"))) { *out = f->name ? v_ptrv(f->name) : VAL_NONE; return true; }
+      if (str_eq(name, pyl_str_c(vm, "mode"))) { *out = f->mode_s ? v_ptrv(f->mode_s) : VAL_NONE; return true; }
+      if (str_eq(name, pyl_str_c(vm, "encoding"))) {
+        *out = (!f->binary && !f->enc) ? v_ptrv(pyl_str_c(vm, "utf-8"))
+               : f->enc ? v_ptrv(f->enc) : VAL_NONE;
+        return true;
+      }
+      if (str_eq(name, pyl_str_c(vm, "errors"))) {
+        *out = f->errs ? v_ptrv(f->errs)
+               : (f->binary ? VAL_NONE : v_ptrv(pyl_str_c(vm, "strict")));
+        return true;
+      }
+    }
+    if (o->tt == T_RANGE) {
+      Range* r = (Range*)o;
+      if (str_eq(name, pyl_str_c(vm, "start"))) { *out = pyl_int(vm, r->start); return true; }
+      if (str_eq(name, pyl_str_c(vm, "stop"))) { *out = pyl_int(vm, r->stop); return true; }
+      if (str_eq(name, pyl_str_c(vm, "step"))) { *out = pyl_int(vm, r->step); return true; }
+    }
+    if (o->tt == T_LRU) {
+      if (str_eq(name, pyl_str_c(vm, "__wrapped__"))) { *out = ((LruCache*)o)->fn; return true; }
+    }
+    if (o->tt == T_ARRAY) {
+      Array* a = (Array*)o;
+      if (str_eq(name, pyl_str_c(vm, "typecode"))) {
+        char c = arr_typecode_char(a);
+        *out = v_ptrv(pyl_str_new(vm, &c, 1, true));
+        return true;
+      }
+      if (str_eq(name, pyl_str_c(vm, "itemsize"))) { *out = pyl_int(vm, arr_itemsize(a)); return true; }
+    }
+    if (o->tt == T_DICTVIEW) {
+      if (str_eq(name, pyl_str_c(vm, "mapping"))) {
+        *out = v_ptrv(pyl_new_mappingproxy(vm, ((DictView*)o)->d));
+        return true;
+      }
+    }
+    if (o->tt == T_DECIMAL) {
+      if (str_eq(name, pyl_str_c(vm, "real"))) { *out = obj; return true; }
+      if (str_eq(name, pyl_str_c(vm, "imag"))) { *out = pyl_int(vm, 0); return true; }
+    }
+    if (o->tt == T_DECCTX && dec_ctx_getattr(vm, (DecCtx*)o, name, out)) return true;
   }
   // 原生方法表（含非对象接收者：int/str/list... 的方法）
   PrimKind k = prim_kind(vm, obj);
@@ -2700,7 +2760,7 @@ bool pyl_trygetitem(VM& vm, Value obj, Value key, Value* out) {
       if (v_is_ptr(f) && v_ptr(f)->tt == T_WRAPPER) {
         Wrapper* w = (Wrapper*)v_ptr(f);
         bool sm = w->kind == W_STATICMETHOD;
-        return try_call_swallows(vm, w->a, gargs + (sm ? 1 : 0), sm ? 1 : 2, sm ? 1 : 2, IDX, out);
+        return try_call_swallows(vm, w->a, gargs + (sm ? 1 : 0), sm ? 1 : 2, 2, IDX, out);
       }
       return try_call_swallows(vm, f, gargs, 2, 2, IDX, out);
     }
@@ -2994,6 +3054,12 @@ Value type_getattr_default(VM& vm, Value obj, Str* name) {
           if (wv != VAL_UNDEF) {
             Wrapper* w = (Wrapper*)v_ptr(wv);
             if (w->kind == W_STATICMETHOD) return w->a;
+            if (w->kind == W_PROPERTY) {  // 同 trygetattr：property 按描述符调用 fget(C)
+              if (w->a == VAL_NONE)
+                pyl_error(vm, EXC_ATTRIBUTE, "property '%s' has no getter", name->data);
+              Value args[1] = {obj};
+              return pyl_call(vm, w->a, args, 1);
+            }
             return bind_method(vm, v_ptrv(t->meta), w->a);  // classmethod：绑定到元类
           }
           if (v_is_ptr(mv) && (v_ptr(mv)->tt == T_FUNCTION || v_ptr(mv)->tt == T_NATIVE))
@@ -3611,7 +3677,7 @@ void pyl_inst_delattr_generic(VM& vm, Value obj, Str* name) {
       return;
     }
   }
-  if (in->attrs && dict_del(vm, in->attrs, v_ptrv(name))) {
+  if (in->attrs && dict_del_str(vm, in->attrs, name)) {
     in->attrs_version++;  // 形状变化（删除）：IC/迭代器失效
     return;
   }
@@ -3646,14 +3712,14 @@ void pyl_delattr(VM& vm, Value obj, Str* name) {
     }
     if (o->tt == T_FUNCTION) {  // 函数属性字典（无该属性报错，CPython 同）
       Function* fn = (Function*)o;
-      if (!((fn->attrs && dict_del(vm, fn->attrs, v_ptrv(name))) ||
-            (fn->slots && dict_del(vm, fn->slots, v_ptrv(name)))))
+      if (!((fn->attrs && dict_del_str(vm, fn->attrs, name)) ||
+            (fn->slots && dict_del_str(vm, fn->slots, name))))
         pyl_error(vm, EXC_ATTRIBUTE, "function has no attribute '%s'", name->data);
       return;
     }
     if (o->tt == T_MODULE) {  // 模块 globals；缺失属性报 AttributeError（旧版静默吞——CPython 同文案）
       Module* m = (Module*)o;
-      if (!m->globals || !dict_del(vm, m->globals, v_ptrv(name)))
+      if (!m->globals || !dict_del_str(vm, m->globals, name))
         pyl_error(vm, EXC_ATTRIBUTE, "'module' object has no attribute '%s'", name->data);
       return;
     }

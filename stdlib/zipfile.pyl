@@ -84,6 +84,11 @@ class ZipFile:
         self._chk()
         if arcname is None:
             arcname = path.replace('\\', '/')  # CPython：保留相对目录（规范化分隔符/去 ./）
+            # CPython ZipInfo.from_file：去盘符与前导分隔符（防 Zip Slip 生产端）
+            if len(arcname) >= 2 and arcname[1] == ':':
+                arcname = arcname[2:]
+            while arcname.startswith('/'):
+                arcname = arcname[1:]
             if arcname.startswith('./'):
                 arcname = arcname[2:]
         f = open(path, 'rb')

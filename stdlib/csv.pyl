@@ -156,8 +156,7 @@ class DictWriter:
                  dialect="excel", *args, **kwds):
         if fieldnames is not None and iter(fieldnames) is fieldnames:
             fieldnames = list(fieldnames)
-        self.fieldnames = fieldnames    # 键列表
-        self._fieldset = set(fieldnames)  # 每行 extrasaction 校验复用（旧版每行 set(fieldnames)）
+        self.fieldnames = fieldnames    # 键列表（None 延迟到写入时才报，CPython 同）
         self.restval = restval          # 短 dict 的补位值
         extrasaction = extrasaction.lower()
         if extrasaction not in ("raise", "ignore"):
@@ -172,7 +171,7 @@ class DictWriter:
 
     def _dict_to_list(self, rowdict):
         if self.extrasaction == "raise":
-            wrong_fields = rowdict.keys() - self._fieldset
+            wrong_fields = rowdict.keys() - set(self.fieldnames)  # 不缓存：fieldnames 可变
             if wrong_fields:
                 raise ValueError("dict contains fields not in fieldnames: "
                                  + ", ".join([repr(x) for x in wrong_fields]))

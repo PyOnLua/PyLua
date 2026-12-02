@@ -94,6 +94,8 @@ class KeyError(LookupError):
         return str(tuple(self.args))
 class NameError(Exception):
     pass
+class EOFError(Exception):
+    pass
 class OverflowError(ArithmeticError):
     pass
 class RuntimeError(Exception):

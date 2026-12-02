@@ -139,13 +139,21 @@ static Value n_print(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   bool flush = false;
   if (kw) {
     Value v;
-    if (dict_get_str(vm, kw, pyl_str_c(vm, "sep"), &v) && v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
-      sep = (Str*)v_ptr(v);
-      rsep.rebind(sep);
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "sep"), &v)) {
+      if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
+        sep = (Str*)v_ptr(v);
+        rsep.rebind(sep);
+      } else if (!v_is_none(v)) {
+        pyl_error(vm, EXC_TYPE, "sep must be None or a string, not %s", pyl_type_name(vm, v));
+      }
     }
-    if (dict_get_str(vm, kw, pyl_str_c(vm, "end"), &v) && v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
-      end = (Str*)v_ptr(v);
-      rend.rebind(end);
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "end"), &v)) {
+      if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
+        end = (Str*)v_ptr(v);
+        rend.rebind(end);
+      } else if (!v_is_none(v)) {
+        pyl_error(vm, EXC_TYPE, "end must be None or a string, not %s", pyl_type_name(vm, v));
+      }
     }
     if (dict_get_str(vm, kw, pyl_str_c(vm, "file"), &v)) {
       if (v_is_ptr(v) && v_ptr(v)->tt == T_FILE) {
@@ -153,6 +161,7 @@ static Value n_print(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
         poutf.rebind(v);
         if (outf->closed || !(out = file_stream(vm, outf)))
           pyl_error(vm, EXC_VALUE, "I/O operation on closed file");
+        if (!outf->writable) pyl_error(vm, EXC_IO, "not writable");
       }
       else if (!v_is_none(v)) pyl_error(vm, EXC_TYPE, "file must be a file object");
     }
@@ -832,7 +841,12 @@ static Value n_ord(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 static Value n_divmod(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 2);
-  Value r[2] = {pyl_arith(vm, OP_IDIV, ARG(0), ARG(1)), pyl_arith(vm, OP_MOD, ARG(0), ARG(1))};
+  // 分离求值：第一次 pyl_arith 的产物可能是自定义 __floordiv__ 新建对象，第二次 __mod__
+  // 重入用户代码触发 GC 时它没有任何根——先算商并钉住，再算余数。
+  Value q = pyl_arith(vm, OP_IDIV, ARG(0), ARG(1));
+  PinGuard pq(vm, q);
+  Value m = pyl_arith(vm, OP_MOD, ARG(0), ARG(1));
+  Value r[2] = {q, m};
   return v_ptrv(pyl_new_tuple(vm, r, 2));
 }
 
@@ -1176,7 +1190,17 @@ static Value n_id(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 static Value n_format(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
-  Str* spec = nargs >= 2 && v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_STR ? (Str*)v_ptr(ARG(1)) : pyl_str_new(vm, "", 0, false);
+  if (nargs > 2)
+    pyl_error(vm, EXC_TYPE, "format() takes at most 2 arguments (%d given)", nargs);
+  Str* spec = nullptr;
+  if (nargs >= 2) {
+    if (!(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_STR))
+      pyl_error(vm, EXC_TYPE, "format() argument 2 must be str, not %s",
+                pyl_type_name(vm, ARG(1)));
+    spec = (Str*)v_ptr(ARG(1));
+  } else {
+    spec = pyl_str_new(vm, "", 0, false);
+  }
   return v_ptrv(format_value(vm, ARG(0), spec));
 }
 // slice 不再注册 native：类型对象暴露到 builtins，构造移 prim_type_call PK_SLICE（range/type 同病理同修）
@@ -1795,8 +1819,14 @@ static Value n_input(VM& vm, uint32_t args_base, int nargs, Dict*) {
   sb.init();
   pyl_sb_register(vm, &sb);
   FILE* in = vm.in ? vm.in : stdin;
-  int c;
-  while ((c = fgetc(in)) != EOF && c != '\n') sb.putc1(vm, (char)c);
+  int c = EOF;
+  bool any = false;
+  while ((c = fgetc(in)) != EOF && c != '\n') { sb.putc1(vm, (char)c); any = true; }
+  if (c == EOF && !any) {  // CPython：半个字符都没读到即 EOF 才抛；读到部分行照常返回
+    pyl_sb_unregister(vm, &sb);
+    sb.free_buf(vm);
+    pyl_error(vm, EXC_EOF, "EOF when reading a line");
+  }
   Value _sb_r = v_ptrv(sb.finish(vm, false));
   pyl_sb_unregister(vm, &sb);
   return _sb_r;
@@ -2160,6 +2190,14 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   }
   uint32_t merged_n = 0;
   Type** merged = c3_merge(vm, mros, mro_lens, nmros, base_arr, nmros, &merged_n);
+  // merged 由 alloc_fn 分配，下面 gc_alloc 可能 OOM longjmp——普通析构器不会执行，
+  // 必须经 CxxGuard 登记到 longjmp 清理链。
+  struct MergedBuf {
+    VM* vm;
+    Type** p;
+    ~MergedBuf() { if (p) vm->alloc_fn(vm->alloc_ud, p, 0, 0); }
+  } mb{&vm, merged};
+  CxxGuard<MergedBuf> gmb(vm, &mb);
   scratch.release(vm);  // 三张表已消费完
   if (!merged && nmros > 0)
     pyl_error(vm, EXC_TYPE, "Cannot create a consistent method resolution order (MRO) for class '%s'", name->data);
@@ -2192,6 +2230,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   }
   if (merged) vm.alloc_fn(vm.alloc_ud, merged, 0, 0);
   merged = nullptr;  // R12：释放后置空（下方还有填充代码，不再是函数尾）
+  mb.p = nullptr;    // 清理链属主同步置空，防二次释放
   t->bases = t->mro + (merged_n + 1);
   for (uint32_t i = 0; i < bases->len; i++) t->bases[i] = (Type*)v_ptr(bases->items[i]);
   if (bases->len == 0 && inject_object) t->bases[0] = vm.object_type;
@@ -2491,8 +2530,11 @@ static Value n_delglobal(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Function* fn = (Function*)v_ptr(*ci->func);
   if (fn->nupvals < 1) return VAL_NONE;
   Value envv = *fn->upvals[0]->slot;
-  if (v_is_ptr(envv) && v_ptr(envv)->tt == T_DICT)
-    dict_del(vm, (Dict*)v_ptr(envv), ARG(0));
+  if (v_is_ptr(envv) && v_ptr(envv)->tt == T_DICT) {
+    Str* nm = (Str*)v_ptr(ARG(0));
+    if (!dict_del_str(vm, (Dict*)v_ptr(envv), nm))
+      pyl_error(vm, EXC_NAME, "name '%s' is not defined", nm->data);  // CPython del 缺失即 NameError
+  }
   return VAL_NONE;
 }
 
@@ -2530,6 +2572,18 @@ Value n_count_elements(VM& vm, uint32_t args_base, int nargs, Dict*) {  // 非 s
     if (!ig.next(&k)) break;
     Value cur;
     if (dict_get(vm, pm, k, &cur)) {   // 1 次哈希探询
+      // int 计数快路径：str/int 键不会重入脚本；一次 find 后原地写 entry（通用路径仍需两次
+      // 探测——pyl_arith 的用户 __add__ 可能 rehash/删键，不能合并）。
+      bool simple_key = v_is_int(k) || (v_is_ptr(k) && v_ptr(k)->tt == T_STR);
+      if (simple_key && v_is_int(cur) && v_int(cur) < INT64_MAX) {
+        int32_t ei = dict_find_index(vm, pm, k);
+        if (ei >= 0) {
+          pm->entries[ei].v = pyl_int(vm, v_int(cur) + 1);
+          pm->version++;  // 内容变更：IC 失效
+          gc_barrier(vm, (GCObject*)pm.obj, pm->entries[ei].v);
+          continue;
+        }
+      }
       scope.set(pin, pyl_arith(vm, OP_ADD, cur, v_int48(1)));  // 值可能是任何数（mapping 累计形态）
       dict_set(vm, pm, k, scope.get(pin));
     } else {
@@ -3121,11 +3175,12 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     if (dict_get_str(vm, kw, pyl_str_c(vm, "encoding"), &enc)) {
       if (v_is_ptr(enc) && v_ptr(enc)->tt == T_STR) {
         Str* e = (Str*)v_ptr(enc);
+        // 先查二进制模式：utf-8 快路径也不能绕过（CPython 对任何 encoding=str 都报）
+        if (strchr(mode_c, 'b'))
+          pyl_error(vm, EXC_VALUE, "binary mode doesn't take an 'encoding' argument");
         if (str_eq(e, pyl_str_c(vm, "utf-8")) || str_eq(e, pyl_str_c(vm, "utf8"))) {
           enc_name = nullptr;
         } else {
-          if (strchr(mode_c, 'b'))
-            pyl_error(vm, EXC_VALUE, "binary mode doesn't take an 'encoding' argument");
           enc_name = e;
         }
       } else if (!v_is_none(enc)) {

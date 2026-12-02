@@ -463,6 +463,9 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
         if (c->upvals[u].idx >= maxstack) return nullptr;
       } else {
         if (c->upvals[u].idx >= nup) return nullptr;
+        // upvals[0] 是每个 proto 的 <env> 链。u>0 若绑定父级 upvalue 0，就与 <env> 别名，
+        // 随后 OP_SETUPVAL u 可把 <env> 改写为非 Dict（GETGLOBAL/SETGLOBAL 强转 Dict* 崩溃）。
+        if (u > 0 && c->upvals[u].idx == 0) return nullptr;
       }
     }
   }

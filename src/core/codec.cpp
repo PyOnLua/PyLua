@@ -898,6 +898,7 @@ static Bytes* iconv_encode(VM& vm, Str* s, const char* enc, Str* encName, ErrMod
     size_t outleft = sizeof out;
     size_t r = iconv(cd, &in, &inleft, &outp, &outleft);
     int saved_errno = errno;
+    consumed = (uint32_t)(s->len - inleft);  // 成功转换的字节也要计入报错位置
     sb.put(vm, out, sizeof out - outleft);
     if (r != (size_t)-1) continue;
     if (saved_errno == EILSEQ) {
@@ -960,6 +961,7 @@ static Str* iconv_decode(VM& vm, const uint8_t* p, uint32_t n, const char* enc,
     size_t outleft = sizeof out;
     size_t r = iconv(cd, &in, &inleft, &outp, &outleft);
     int saved_errno = errno;
+    consumed = (uint32_t)(n - inleft);  // 同上：成功段计入位置
     sb.put(vm, out, sizeof out - outleft);
     if (r != (size_t)-1) continue;
     if (saved_errno == EILSEQ) {

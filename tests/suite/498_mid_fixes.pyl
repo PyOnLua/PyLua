@@ -1,0 +1,109 @@
+import base64
+import csv
+import datetime
+import gzip
+import io
+import math
+import os
+import re
+import zipfile
+from collections import namedtuple
+
+# Medium src: math.pow 恒 float / 域错误 / hypot 稳定
+assert type(math.pow(2, 3)).__name__ == "float"
+try:
+    math.sqrt(-1)
+    assert False
+except ValueError:
+    pass
+try:
+    math.log(0)
+    assert False
+except ValueError:
+    pass
+assert abs(math.hypot(1e200, 1e200) - 1.4142135623730951e200) < 1e190
+
+# format 参数校验
+assert format(12) == "12"
+try:
+    format(1, 2)
+    assert False
+except TypeError:
+    pass
+
+# open 二进制模式拒绝 encoding（含 utf-8 快路径）
+_p = "build/tmp/mid_fixes.bin"
+_f = open(_p, "wb")
+_f.write(b"x")
+_f.close()
+try:
+    open(_p, "rb", encoding="utf-8")
+    assert False
+except ValueError:
+    pass
+
+# del 未定义全局 → NameError
+try:
+    del _mid_fixes_no_such_name
+    assert False
+except NameError:
+    pass
+
+# namedtuple 切片 / 与 tuple 互等
+_P = namedtuple("_P", "x y")
+_pn = _P(1, 2)
+assert _pn[0:1] == (1,)
+assert _pn == (1, 2) and (1, 2) == _pn
+
+# re.subn 负 count → 零次
+assert re.subn("a", "b", "aaa", count=-1) == ("aaa", 0)
+
+# a85 adobe + wrapcol：尾标记在切块之后拼
+assert base64.a85encode(bytes([0, 1]), adobe=True, wrapcol=6) == b"<~!!*\n~>"
+
+# datetime.fromisoformat 校验分隔符与小数纯数字
+try:
+    datetime.datetime.fromisoformat("2024x01x02")
+    assert False
+except ValueError:
+    pass
+try:
+    datetime.datetime.fromisoformat("2024-01-02T03:04:05.+1234")
+    assert False
+except ValueError:
+    pass
+
+# zipfile.write 默认 arcname 去盘符/前导分隔符
+_zp = "build/tmp/mid_fixes.zip"
+_zf = zipfile.ZipFile(_zp, "w")
+_zf.write(os.path.abspath(_p))  # 默认 arcname：去盘符/前导分隔符
+_zf.close()
+_zf = zipfile.ZipFile(_zp, "r")
+_names = _zf.namelist()
+assert len(_names) == 1 and not _names[0].startswith("/") and ":" not in _names[0], _names
+_zf.close()
+
+# csv.DictWriter fieldnames=None：构造不崩，写入时 TypeError
+try:
+    csv.DictWriter(io.StringIO(), fieldnames=None).writerow({"a": 1})
+    assert False
+except TypeError:
+    pass
+
+# gzip 迭代仍逐行
+_gz = "build/tmp/mid_fixes.gz"
+_g = gzip.open(_gz, "wb")
+_g.write(b"a\nb\n")
+_g.close()
+_g = gzip.open(_gz, "rt")
+assert list(_g) == ["a\n", "b\n"]
+_g.close()
+
+# timedelta * 非数值 → TypeError
+try:
+    datetime.timedelta(1) * "a"
+    assert False
+except TypeError:
+    pass
+
+print("mid_fixes_ok")

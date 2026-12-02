@@ -165,13 +165,15 @@ def a85encode(b, foldspaces=False, wrapcol=0, pad=False, adobe=False):
         b = bytes(b) + b'\0' * (-len(b) % 4)
     encoded = _base64.a85_encode(b, foldspaces)
     if adobe:
-        encoded = b'<~' + encoded + b'~>'
+        encoded = b'<~' + encoded  # 先加头，尾 '~>' 在切块之后再拼（CPython 顺序）
     if wrapcol > 0:
         wrapcol = max(wrapcol, 2 if adobe else 1)
         chunks = [encoded[i:i + wrapcol] for i in range(0, len(encoded), wrapcol)]
         if adobe and len(chunks[-1]) + 2 > wrapcol:
             chunks.append(b'')
         encoded = b'\n'.join(chunks)   # B4（2026-11-28）：bytes.join 原生（原逐块 bytearray += 粘合）
+    if adobe:
+        encoded += b'~>'
     return encoded
 
 

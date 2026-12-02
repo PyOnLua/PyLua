@@ -317,7 +317,7 @@ static bool zip_entry_name_ok(const char* entry) {
 // 复用前核对：已存在的缓存文件必须与归档内容逐位一致（大小 + CRC32）。
 static bool zip_cached_file_ok(const fs::path& dest, uint32_t len, uint32_t crc) {
   std::string p = dest.string();
-  FILE* f = fopen(p.c_str(), "rb");
+  FILE* f = fs_fopen(p.c_str(), "rb");  // A10：UTF-8 优先、ACP 回落
   if (!f) return false;
   uint32_t total = 0;
   mz_ulong c = 0;
@@ -416,7 +416,7 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
     {
       std::string tp = tmpf.string();
       CxxGuard<std::string> gtp(vm, &tp);
-      FILE* f = fopen(tp.c_str(), "wb");
+      FILE* f = fs_fopen(tp.c_str(), "wb");
       if (!f) {
         free(data);
         pyl_error(vm, EXC_IMPORT, "zip: cannot write '%s'", tp.c_str());

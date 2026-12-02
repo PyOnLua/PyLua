@@ -10,7 +10,7 @@ cba
 [2, 3, 4, 5, 6, 7]
 [0, 3, 6, 9]
 float True False False False False
-float
+math.sqrt(-1): ValueError
 sort mixed: TypeError
        3.14159
    3.14159

@@ -571,8 +571,11 @@ class Engine {
  public:
   Engine() : vm_(vm_create()), env_(nullptr) {}
   ~Engine() {
-    release_raw();
+    // 反序：vm_destroy 会 drain 队列里的 __del__ 终结器，终结器可能回调本 Engine 注册的
+    // 绑定方法（Native::user 指向 keep_raw_ 里的 MemberBox/CtorBox）。先释放盒子即 UAF。
     vm_destroy(vm_);
+    vm_ = nullptr;
+    release_raw();
   }
   Engine(const Engine&) = delete;
   Engine& operator=(const Engine&) = delete;
@@ -680,19 +683,42 @@ class Engine {
   }
   template <typename Ret, typename... Args>
   bool try_call_of(const char* module, const char* fn, Ret* out, Args... args) {
-    Value f = global_of(module, fn);
-    if (f == VAL_NONE) {
-      last_error_ = "function not found: " + std::string(module) + "." + fn;
+    // 查找与参数封送同样会分配（pyl_str_c / Conv::to）并可能 OOM longjmp；只在 pyl_pcall
+    // 内部 setjmp 不够——无 recover 帧时会 abort。整段纳入本层受保护窗口。
+    VM& vm = *vm_;
+    jmp_buf jb;
+    jmp_buf* volatile saved = vm.recover;
+    Coroutine* volatile entry_co = vm.co;
+    CallInfo* volatile entry_ci = vm.co->ci;
+    uint32_t volatile entry_top = vm.co->stack_top;
+    uint32_t volatile host_calls0 = vm.host_calls;
+    uint32_t pause_d0 = vm.pause_n;
+    if (setjmp(jb)) {
+      pyl_gc_pause_land(vm, pause_d0);  // 落点第一句：先恢复禁 GC 计数
+      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, host_calls0, pause_d0);
+      last_error_ = exc_text(vm, vm.err);
+      vm.err_pending = 0;
       return false;
     }
-    PinnedCallArgs<Args...> pa(*vm_, args...);
-    Value r;
-    bool ok = pyl_pcall(*vm_, f, pa.vals, (uint32_t)sizeof...(Args), &r) == 0;
-    if (!ok) {
-      last_error_ = exc_text(*vm_, r);
-      return false;
-    }
-    return guarded_from(*vm_, r, out);
+    vm.recover = &jb;
+    bool ok = false;
+    do {
+      Value f = global_of(module, fn);
+      if (f == VAL_NONE) {
+        last_error_ = "function not found: " + std::string(module) + "." + fn;
+        break;
+      }
+      PinnedCallArgs<Args...> pa(*vm_, args...);
+      Value r;
+      if (pyl_pcall(*vm_, f, pa.vals, (uint32_t)sizeof...(Args), &r) != 0) {
+        last_error_ = exc_text(*vm_, r);
+        break;
+      }
+      ok = guarded_from(*vm_, r, out);
+    } while (0);
+    vm.recover = saved;
+    vm.err_pending = 0;
+    return ok;
   }
   const std::string& last_error() const { return last_error_; }
 
@@ -726,36 +752,57 @@ class Engine {
   }
   template <typename Ret, typename... Args>
   bool try_call_async_of(const char* module, const char* fn, Ret* out, Args... args) {
-    Value runf = asyncio_run_fn();
-    if (runf == VAL_NONE) {
-      last_error_ = "asyncio module unavailable";
+    // 同 try_call_of：asyncio_run_fn / global_of / PinnedCallArgs 都在 pyl_pcall 之外分配。
+    VM& vm = *vm_;
+    jmp_buf jb;
+    jmp_buf* volatile saved = vm.recover;
+    Coroutine* volatile entry_co = vm.co;
+    CallInfo* volatile entry_ci = vm.co->ci;
+    uint32_t volatile entry_top = vm.co->stack_top;
+    uint32_t volatile host_calls0 = vm.host_calls;
+    uint32_t pause_d0 = vm.pause_n;
+    if (setjmp(jb)) {
+      pyl_gc_pause_land(vm, pause_d0);  // 落点第一句：先恢复禁 GC 计数
+      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, host_calls0, pause_d0);
+      last_error_ = exc_text(vm, vm.err);
+      vm.err_pending = 0;
       return false;
     }
-    PinGuard prun(*vm_, runf);
-    Value f = global_of(module, fn);
-    if (f == VAL_NONE) {
-      last_error_ = "function not found: " + std::string(module) + "." + fn;
-      return false;
-    }
-    PinnedCallArgs<Args...> pa(*vm_, args...);
-    Value coro;
-    bool got = pyl_pcall(*vm_, f, pa.vals, (uint32_t)sizeof...(Args), &coro) == 0;
-    if (!got) {
-      last_error_ = exc_text(*vm_, coro);
-      return false;
-    }
-    if (!v_is_ptr(coro) || v_ptr(coro)->tt != T_COROUTINE) {
-      last_error_ = std::string(fn) + " is not an async function";
-      return false;
-    }
-    Value run_args[1] = {coro};
-    Value r;
-    bool ok = pyl_pcall(*vm_, runf, run_args, 1, &r) == 0;  // 浼犱笉閽夛細coro 鍏ュ彛鍘嬫爤鎴愭牴
-    if (!ok) {
-      last_error_ = exc_text(*vm_, r);
-      return false;
-    }
-    return guarded_from(*vm_, r, out);
+    vm.recover = &jb;
+    bool ok = false;
+    do {
+      Value runf = asyncio_run_fn();
+      if (runf == VAL_NONE) {
+        last_error_ = "asyncio module unavailable";
+        break;
+      }
+      PinGuard prun(*vm_, runf);
+      Value f = global_of(module, fn);
+      if (f == VAL_NONE) {
+        last_error_ = "function not found: " + std::string(module) + "." + fn;
+        break;
+      }
+      PinnedCallArgs<Args...> pa(*vm_, args...);
+      Value coro;
+      if (pyl_pcall(*vm_, f, pa.vals, (uint32_t)sizeof...(Args), &coro) != 0) {
+        last_error_ = exc_text(*vm_, coro);
+        break;
+      }
+      if (!v_is_ptr(coro) || v_ptr(coro)->tt != T_COROUTINE) {
+        last_error_ = std::string(fn) + " is not an async function";
+        break;
+      }
+      Value run_args[1] = {coro};
+      Value r;
+      if (pyl_pcall(*vm_, runf, run_args, 1, &r) != 0) {  // 传不钉：coro 入口压栈成根
+        last_error_ = exc_text(*vm_, r);
+        break;
+      }
+      ok = guarded_from(*vm_, r, out);
+    } while (0);
+    vm.recover = saved;
+    vm.err_pending = 0;
+    return ok;
   }
 
   // ---------------- 鍑芥暟娉ㄥ唽 ----

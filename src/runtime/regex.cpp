@@ -390,7 +390,12 @@ struct RParser {
     }
     if (c == '^') { pos++; out.k = (cur_flags & RE_M) ? RNode::BOL : RNode::BOI; return true; }
     if (c == '$') { pos++; out.k = (cur_flags & RE_M) ? RNode::EOL : RNode::EOI; return true; }
-    if (c == '\\') { pos++; return parse_escape(out, false); }
+    if (c == '\\') {
+      pos++;
+      if (!parse_escape(out, false)) return false;
+      if (out.k == RNode::CHAR) fold_char_node(out);  // \xNN 等转义与普通字面量同受 re.I 折叠
+      return true;
+    }
     if (c == '*' || c == '+' || c == '?')
       return fail(std::string("nothing to repeat at '") + (char)c + "'");
     pos++;
@@ -450,6 +455,7 @@ struct RParser {
       if (np.first == name) {
         out.k = RNode::BACKREF;
         out.a = np.second;
+        out.lazy = (cur_flags & RE_I) != 0;  // 记录本位置的 I 作用域（(?i:...) 可局部开关）
         return true;
       }
     return fail("unknown group name '" + name + "'");
@@ -498,6 +504,7 @@ struct RParser {
         if (g > ngroups) return fail("invalid group reference");  // 仅可引用已定义组（CPython 同）
         out.k = RNode::BACKREF;
         out.a = g;
+        out.lazy = (cur_flags & RE_I) != 0;  // 同命名引用：记录 I 作用域
         return true;
       }
       case 'x': {
@@ -605,11 +612,13 @@ struct RParser {
       if (c == '\\') {
         pos++;
         if (!parse_escape(tmp, true)) return false;
-        if (tmp.k == RNode::CLASS) {  // 预设类（\d\w\s）并入位图；后随 '-' 视为字面
+        if (tmp.k == RNode::CLASS) {  // 预设类（\d\w\s）并入位图；后随 '-' 仅能在类尾作字面
           for (int x = 0; x < 256; x++)
             if (bm_has(tmp.bm, (uint8_t)x)) bm_add(bm, (uint8_t)x);
           any = true;
-          if (peekc() == '-' && peekc(1) != ']' && peekc(1) != -1) pos++;  // 字面 '-'
+          // CPython：[\d-a] 是非法区间（bad character range），不是把 '-' 吞成字面量。
+          if (peekc() == '-' && peekc(1) != ']' && peekc(1) != -1)
+            return fail("bad character range");
           continue;
         }
         lo = (uint8_t)tmp.a;
@@ -785,7 +794,7 @@ struct REmitter {
         emit(nd.a ? R_ANYALL : R_ANY);  // a=1: 作用域 DOTALL（解析期判定）
         return;
       case RNode::BACKREF:
-        emit(R_BACKREF, nd.a);
+        emit(R_BACKREF, nd.a | (nd.lazy ? 0x80000000u : 0u));  // 高位=本引用受 re.I
         return;
       case RNode::LOOK: {  // 前后顾 → 独立子程序（共享组编号/caps）
         RegexProg sub;
@@ -1182,13 +1191,26 @@ static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {
         pc++; sp++;
         continue;
       case R_BACKREF: {
-        int32_t a = c.caps[2 * prog.code_x[pc]], b = c.caps[2 * prog.code_x[pc] + 1];
+        uint32_t arg = prog.code_x[pc];
+        uint32_t g = arg & 0x7FFFFFFFu;
+        bool ic = (arg >> 31) != 0;
+        int32_t a = c.caps[2 * g], b = c.caps[2 * g + 1];
         if (a < 0 || b < a) { c.depth--; return false; }
         uint32_t len = (uint32_t)(b - a);
-        if ((uint64_t)sp + len > c.n || (len > 0 && memcmp(c.s + sp, c.s + a, len) != 0)) {
-          c.depth--;
-          return false;
+        bool eq = (uint64_t)sp + len <= c.n;
+        if (eq && len) {
+          if (ic) {  // re.I 作用域：ASCII 大小写折叠（与解析期字面量折叠同口径）
+            for (uint32_t k = 0; k < len; k++) {
+              unsigned char x = (unsigned char)c.s[sp + k], y = (unsigned char)c.s[a + k];
+              if (x >= 'A' && x <= 'Z') x = (unsigned char)(x + 32);
+              if (y >= 'A' && y <= 'Z') y = (unsigned char)(y + 32);
+              if (x != y) { eq = false; break; }
+            }
+          } else {
+            eq = memcmp(c.s + sp, c.s + a, len) == 0;
+          }
         }
+        if (!eq) { c.depth--; return false; }
         pc++; sp += len;
         continue;
       }
@@ -1678,7 +1700,7 @@ static Value rn_split(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     list_push(vm, out, piece);
     for (uint32_t g = 1; g <= ng; g++) {
       int32_t a = caps[2 * g];
-      Value gp = a < 0 ? subj_empty(vm, sv.is_b)
+      Value gp = a < 0 ? VAL_NONE  // CPython：未参与匹配的捕获组输出 None（str/bytes 同）
                        : subj_slice(vm, subj, a, caps[2 * g + 1]);
       s.set(pin_it, gp);
       list_push(vm, out, gp);

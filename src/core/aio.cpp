@@ -292,7 +292,7 @@ void posix_dispatch_ready(AioState& st, Watcher* w) {
     int n = (int)recv(fd, buf, w->want < 65536 ? w->want : 65536, 0);
     if (n > 0) ev_push(st, w->token, 0, std::string(buf, (size_t)n));
     else if (n == 0) ev_push(st, w->token, 1, "");
-    else if (errno == EAGAIN || errno == EWOULDBLOCK) return;  // LT 再触发
+    else if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return;  // LT 再触发/信号中断
     else err_push(st, w->token, strerror(errno));
   } else if (w->op == OP_ACCEPT) {
     int c = accept(fd, nullptr, nullptr);
@@ -300,7 +300,7 @@ void posix_dispatch_ready(AioState& st, Watcher* w) {
       int fl = fcntl(c, F_GETFL, 0);
       fcntl(c, F_SETFL, fl | O_NONBLOCK);
       ev_push(st, w->token, 0, std::to_string(c));
-    } else if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+    } else if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return;
     else err_push(st, w->token, strerror(errno));
   } else if (w->op == OP_CONNECT) {
     int soerr = 0;
@@ -317,7 +317,7 @@ void posix_dispatch_ready(AioState& st, Watcher* w) {
       if ((size_t)w->want == w->buf.size())
         ev_push(st, w->token, 0, std::to_string(w->buf.size()));
       // 部分发送：留 watcher 等下次可写
-    } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+    } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
       err_push(st, w->token, strerror(errno));
     }
   }
@@ -797,7 +797,7 @@ void pyl_aio_poll_take(VM& vm, int timeout_ms, List* out) {
 // 登记跨线程等待前调用（owner 线程）：确保底座与唤醒通道就绪——此后任意线程的 pyl_aio_wake 必有有效投递目标（消息不丢失的前置）。
 void* pyl_aio_warm(VM& vm) {
   AioState& st = *aio_get(vm);
-  aio_init(st);
+  if (!aio_init(st)) return nullptr;  // 底座建不起来时不得缓存坏 AioWake
   if (!st.wake) {
     AioWake* w = new AioWake();
 #ifdef AIO_BACKEND_IOCP
@@ -937,7 +937,13 @@ static int blocking_sock() {
   SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
   return s == INVALID_SOCKET ? -1 : (int)s;
 #else
-  return socket(AF_INET, SOCK_STREAM, 0);
+  int s = socket(AF_INET, SOCK_STREAM, 0);
+  if (s < 0) return -1;
+#ifdef SO_NOSIGPIPE
+  int nosig = 1;  // BSD/macOS：同步 socket（及 accept 结果）也须设，pyl_net_accept 无兜底
+  setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+#endif
+  return s;
 #endif
 }
 // host:port → sockaddr_in。host 空串 = INADDR_ANY（bind 语义；connect 调用方不传空）
