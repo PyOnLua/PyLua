@@ -1,0 +1,46 @@
+# linecache —— 按文件名缓存源码行（CPython linecache.py 接口级前端）
+# 纯脚本：首次 getline/getlines 时整文件读入（UTF-8，错误替换），之后命中缓存。
+_cache = {}
+
+
+def _load(filename):
+    if filename in _cache:
+        return _cache[filename]
+    lines = []
+    try:
+        f = open(filename, 'r', encoding='utf-8', errors='replace')
+        lines = f.readlines()
+        f.close()
+    except OSError:
+        lines = []
+    _cache[filename] = lines
+    return lines
+
+
+def getlines(filename, module_globals=None):
+    return list(_load(filename))
+
+
+def getline(filename, lineno, module_globals=None):
+    lines = _load(filename)
+    if lineno is None or lineno < 1 or lineno > len(lines):
+        return ''
+    return lines[lineno - 1]
+
+
+def clearcache():
+    _cache.clear()
+
+
+def checkcache(filename=None):
+    # 引擎无「模块 __loader__ 提供源码」路径：缓存恒新鲜，无需失效
+    return None
+
+
+def updatecache(filename, module_globals=None):
+    _cache.pop(filename, None)
+    return getlines(filename, module_globals)
+
+
+def lazycache(filename, module_globals=None):
+    return True

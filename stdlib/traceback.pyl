@@ -1,0 +1,189 @@
+# traceback —— 异常回溯格式化（CPython traceback.py 接口级前端，纯脚本）
+# 引擎的 __traceback__ 为「已格式化文本快照」（见已知问题），本模块把它解析成
+# FrameSummary/StackSummary，并补齐 format_exc/print_exc/format_tb/
+# format_exception(_only)/TracebackException 等常用面。
+import linecache
+import sys
+
+
+class FrameSummary:
+    def __init__(self, filename, lineno, name, line=None):
+        self.filename = filename
+        self.lineno = lineno
+        self.name = name
+        self.line = line
+        self.colno = None
+
+    def __repr__(self):
+        return '<FrameSummary file %r, line %r in %r>' % (
+            self.filename, self.lineno, self.name)
+
+    def __eq__(self, other):
+        return (isinstance(other, FrameSummary) and
+                self.filename == other.filename and
+                self.lineno == other.lineno and self.name == other.name)
+
+    def format(self):
+        out = '  File "%s", line %s, in %s\n' % (
+            self.filename, self.lineno, self.name)
+        if self.line:
+            out = out + '    ' + self.line + '\n'
+        return out
+
+
+class StackSummary(list):  # CPython：list 子类（isinstance(x, list) 成立）
+    def __init__(self, frames=None):
+        list.__init__(self)
+        if frames is not None:
+            for f in frames:
+                self.append(f)
+
+    def format(self):
+        return [f.format() for f in self]
+
+    def extract(self, f, limit=None):
+        return self
+
+
+def _parse_frame_line(s):
+    q1 = s.find('"')
+    if q1 < 0:
+        return None
+    q2 = s.find('"', q1 + 1)
+    if q2 < 0:
+        return None
+    filename = s[q1 + 1:q2]
+    k = s.find('line ', q2 + 1)
+    if k < 0:
+        return None
+    j = k + 5
+    e = j
+    while e < len(s) and s[e] >= '0' and s[e] <= '9':
+        e = e + 1
+    lineno = int(s[j:e]) if e > j else 0
+    k2 = s.find('in ', e)
+    name = s[k2 + 3:].strip() if k2 >= 0 else '<module>'
+    return (filename, lineno, name)
+
+
+def _text_of(tb):
+    if tb is None:
+        return ''
+    if isinstance(tb, str):
+        return tb
+    t = getattr(tb, '__traceback__', None)
+    if isinstance(t, str):
+        return t
+    return ''
+
+
+def extract_tb(tb, limit=None):
+    text = _text_of(tb)
+    frames = []
+    for ln in text.splitlines():
+        s = ln.strip()
+        if not s.startswith('File "'):
+            continue
+        p = _parse_frame_line(s)
+        if p is None:
+            continue
+        filename, lineno, name = p
+        line = ''
+        if lineno and lineno > 0:
+            line = linecache.getline(filename, lineno).strip()
+        frames.append(FrameSummary(filename, lineno, name, line if line else None))
+    if limit is not None and limit > 0 and len(frames) > limit:
+        frames = frames[len(frames) - limit:]
+    return StackSummary(frames)
+
+
+def extract_stack(f=None, limit=None):
+    return StackSummary([])
+
+
+def format_tb(tb, limit=None):
+    return extract_tb(tb, limit).format()
+
+
+def format_exception_only(exc, value=None):
+    if value is None:
+        if isinstance(exc, BaseException):
+            value = exc
+            etype = type(exc)
+        else:
+            etype = exc
+    else:
+        etype = exc
+    if value is None:
+        return [etype.__name__ + '\n']
+    s = str(value)
+    if s:
+        return [etype.__name__ + ': ' + s + '\n']
+    return [etype.__name__ + '\n']
+
+
+def format_exception(exc, value=None, tb=None, limit=None, chain=True):
+    if isinstance(exc, BaseException):
+        if value is None:
+            value = exc
+        if tb is None:
+            tb = getattr(value, '__traceback__', None)
+        etype = type(value)
+    else:
+        etype = exc
+    out = []
+    if tb is not None:
+        out = format_tb(tb, limit)
+    return out + format_exception_only(etype, value)
+
+
+class TracebackException:
+    def __init__(self, exc_type, exc_value, exc_traceback=None, **kw):
+        self.exc_type = exc_type
+        self.exc_value = exc_value
+        self.exc_traceback = exc_traceback
+        self.stack = extract_tb(exc_traceback)
+
+    @classmethod
+    def from_exception(cls, exc, **kw):
+        tb = getattr(exc, '__traceback__', None)
+        return cls(type(exc), exc, tb, **kw)
+
+    def format(self, *, chain=True):
+        return self.stack.format() + self.format_exception_only()
+
+    def format_exception_only(self):
+        return format_exception_only(self.exc_type, self.exc_value)
+
+    def __str__(self):
+        return ''.join(self.format())
+
+
+def print_exception(exc, value=None, tb=None, limit=None, file=None, chain=True):
+    if file is None:
+        file = sys.stderr
+    file.write(''.join(format_exception(exc, value, tb, limit)))
+
+
+def print_exc(limit=None, file=None, chain=True):
+    etype, value, tb = sys.exc_info()
+    print_exception(etype, value, tb, limit, file)
+
+
+def format_exc(limit=None, chain=True):
+    etype, value, tb = sys.exc_info()
+    if value is None:
+        return 'NoneType: None\n'
+    return ''.join(format_exception(etype, value, tb, limit))
+
+
+def print_stack(f=None, limit=None, file=None):
+    return None
+
+
+def format_stack(f=None, limit=None):
+    return []
+
+
+def clear_frames(tb):
+    return None

@@ -2186,6 +2186,8 @@ static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** ba
           Value* base = ci->base;
           for (uint32_t i = tb->depth; i < p->maxstack; i++) base[i] = VAL_UNDEF;
           base[tb->depth] = vm.err;
+          // 最近捕获异常快照（sys.exc_info / traceback 模块用；GC 根见 gc.cpp）
+          if (vm.err != vm.mem_err) vm.last_exc = vm.err;
           // raise-from：补捕获帧自身 File 行（CPython 被捕获异常的traceback 含传播帧——同帧捕获时 tb 尚空，此行即唯一内容）
           if (p->lines && fault < p->ncode) {
             uint32_t line = p->lines[fault];
