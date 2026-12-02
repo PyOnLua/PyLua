@@ -190,8 +190,13 @@ def _name_index(name, full, abbr):
     return -1
 
 
-def _strptime(string, format):
+def _strptime_fields(string, format):
+    # 返回 (y, mo, d, hh, mm, ss, us, off_seconds, has_tz)；datetime.strptime
+    # 复用本函数取得 %f 微秒与 %z 偏移（time.struct_time 无对应字段）。
     y, mo, d, hh, mm, ss = 1900, 1, 1, 0, 0, 0
+    us = 0
+    off = 0
+    has_tz = False
     wd, yd = -1, -1
     has_mon = False
     has_mday = False
@@ -243,7 +248,13 @@ def _strptime(string, format):
         elif f == 'w':
             wd, i = _take_digits(string, i, 1)
         elif f == 'f':
-            v, i = _take_digits(string, i, 6)  # 微秒：time 层忽略
+            start = i
+            while i < len(string) and i - start < 6 and string[i] >= '0' and string[i] <= '9':
+                i = i + 1
+            if i == start:
+                raise ValueError('time data does not match format')
+            frac = string[start:i]
+            us = int(frac + '000000'[:6 - len(frac)])
         elif f == 'a' or f == 'A':
             name, i = _take_alpha(string, i)
             k = _name_index(name, _DAY_FULL, _DAY_ABBR)
@@ -266,15 +277,31 @@ def _strptime(string, format):
             else:
                 raise ValueError('time data does not match format')
         elif f == 'z':
-            # ±HHMM / ±HH:MM / Z：解析并忽略（struct_time 无偏移字段）
+            # ±HH[:MM[:SS]] / ±HHMM[SS] / Z
             if i < len(string) and (string[i] == 'Z' or string[i] == 'z'):
                 i = i + 1
+                off = 0
+                has_tz = True
             elif i < len(string) and (string[i] == '+' or string[i] == '-'):
+                sign = 1 if string[i] == '+' else -1
                 i = i + 1
-                v, i = _take_digits(string, i, 2)
+                h2, i = _take_digits(string, i, 2)
+                m2 = 0
+                s2 = 0
                 if i < len(string) and string[i] == ':':
                     i = i + 1
-                v, i = _take_digits(string, i, 2)
+                    m2, i = _take_digits(string, i, 2)
+                    if i < len(string) and string[i] == ':':
+                        i = i + 1
+                        s2, i = _take_digits(string, i, 2)
+                elif i + 1 < len(string) and string[i] >= '0' and string[i] <= '9':
+                    m2, i = _take_digits(string, i, 2)
+                    if i + 1 < len(string) and string[i] >= '0' and string[i] <= '9':
+                        s2, i = _take_digits(string, i, 2)
+                if h2 > 23 or m2 > 59 or s2 > 59:
+                    raise ValueError('offset must be a timedelta strictly between -timedelta(hours=24) and timedelta(hours=24)')
+                off = sign * (h2 * 3600 + m2 * 60 + s2)
+                has_tz = True
             else:
                 raise ValueError('time data does not match format')
         elif f == 'Z':
@@ -301,11 +328,16 @@ def _strptime(string, format):
         raise ValueError('time data does not match format')
     if hh < 0 or hh > 23 or mm < 0 or mm > 59 or ss < 0 or ss > 61:
         raise ValueError('time data does not match format')
+    return (y, mo, d, hh, mm, ss, us, off, has_tz)
+
+
+def _strptime(string, format):
+    f = _strptime_fields(string, format)
+    y, mo, d = f[0], f[1], f[2]
+    hh, mm, ss = f[3], f[4], f[5]
     days = _days_from_civil(y, mo, d)
-    if wd < 0:
-        wd = (days + 3) % 7
-    if yd < 0:
-        yd = days - _days_from_civil(y, 1, 1) + 1
+    wd = (days + 3) % 7
+    yd = days - _days_from_civil(y, 1, 1) + 1
     return struct_time((y, mo, d, hh, mm, ss, wd, yd, -1))
 
 
