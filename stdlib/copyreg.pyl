@@ -1,0 +1,32 @@
+# copyreg —— copy/deepcopy 的归约函数注册表（CPython copyreg.py 接口级）
+# 无 pickle 支持：pickle() 仅登记 dispatch_table，constructor/extension 为接口桩。
+
+
+class Error(Exception):
+    pass
+
+
+dispatch_table = {}
+
+
+def pickle(ob_type, pickle_function, constructor_ob=None):
+    if not callable(pickle_function):
+        raise TypeError('reduction functions must be callable')
+    dispatch_table[ob_type] = pickle_function
+
+
+def constructor(object):
+    raise TypeError('constructors are not supported for %s' %
+                    (type(object).__name__,))
+
+
+def add_extension(module, name, code):
+    return None
+
+
+def remove_extension(module, name, code):
+    return None
+
+
+def clear_extension_cache():
+    return None
