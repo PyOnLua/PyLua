@@ -1,0 +1,408 @@
+# complex.pyl — 复数类型（CPython 3.15 Objects/complexobject.c 语义移植）
+# ============================================================================
+# 外置分层（用户裁定 2026-12-03）：
+#   本文件 = 语言层：构造/字符串解析/四则/比较/hash/repr/abs/conjugate；
+#   native 底座 _complex.pil = 双精度复杂核（abs/phase/exp/log/sqrt/pow），
+#   仅供本文件的 __abs__/__pow__ 与 cmath.pyl 使用（惰性导入：import complex
+#   本身不要求 .pil 存在）。
+# 已知偏差（docs/已知问题.md §3.3）：complex 需 import complex（非内建名）；
+# 1j 字面量不支持；实例可自由赋属性；无 __format__。
+# ============================================================================
+
+_INF = float('inf')
+_NAN = float('nan')
+_LN2 = 0.6931471805599453094
+_LN10 = 2.302585092994045684
+
+class _Missing:
+    pass
+
+_MISSING = _Missing()
+
+
+def _is_space(ch):
+    return ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r' or ch == '\x0b' or ch == '\x0c'
+
+
+def _is_digit(ch):
+    return '0' <= ch <= '9'
+
+
+def _is_nan(x):
+    return x != x
+
+
+def _is_inf(x):
+    return x == _INF or x == -_INF
+
+
+def _isfinite(x):
+    return x == x and x != _INF and x != -_INF
+
+
+def _sign(x):
+    # copysign(1.0, x) 的脚本等价（仅用于 0/inf 符号恢复）
+    if repr(float(x)).startswith('-'):
+        return -1.0
+    return 1.0
+
+
+def _fmt(x):
+    # complex_repr 用 PyOS_double_to_string('r', 0, flags=0)：不带 Py_DTSF_ADD_DOT_0，
+    # 即整值浮点不带 ".0"（repr(1.0)='1.0' → '1'）。
+    s = repr(float(x))
+    if s.endswith('.0'):
+        return s[:-2]
+    return s
+
+
+def _scan_float(s, i):
+    # 返回 (value, next_index)；不消费返回 (0.0, i)。对应 PyOS_string_to_double 的
+    # 前缀解析（含 inf/infinity/nan、正负号、指数、下划线）。
+    n = len(s)
+    j = i
+    if j < n and (s[j] == '+' or s[j] == '-'):
+        j = j + 1
+    k = j
+    low = s[j:].lower()
+    if low.startswith('infinity'):
+        return float(s[i:j + 8]), j + 8
+    if low.startswith('inf'):
+        return float(s[i:j + 3]), j + 3
+    if low.startswith('nan'):
+        return float(s[i:j + 3]), j + 3
+    while j < n and (_is_digit(s[j]) or s[j] == '_'):
+        j = j + 1
+    if j < n and s[j] == '.':
+        j = j + 1
+        while j < n and (_is_digit(s[j]) or s[j] == '_'):
+            j = j + 1
+    if j == k:
+        return 0.0, i
+    if j < n and (s[j] == 'e' or s[j] == 'E'):
+        m = j + 1
+        if m < n and (s[m] == '+' or s[m] == '-'):
+            m = m + 1
+        d = m
+        while m < n and _is_digit(s[m]):
+            m = m + 1
+        if m > d:
+            j = m
+    try:
+        return float(s[i:j].replace('_', '')), j
+    except ValueError:
+        return 0.0, i
+
+
+def _bad_string():
+    raise ValueError("complex() arg is a malformed string")
+
+
+def _parse(s):
+    # complex_from_string_inner 移植：<float> / <float>j / <float><signed-float>j
+    # 以及兼容形态 <float><sign>j / <sign>j / j；允许 repr 括号与首尾空白。
+    n = len(s)
+    i = 0
+    while i < n and _is_space(s[i]):
+        i = i + 1
+    got_bracket = False
+    if i < n and s[i] == '(':
+        got_bracket = True
+        i = i + 1
+        while i < n and _is_space(s[i]):
+            i = i + 1
+    x = 0.0
+    y = 0.0
+    z, j = _scan_float(s, i)
+    if j != i:
+        i = j
+        if i < n and (s[i] == '+' or s[i] == '-'):
+            x = z
+            y2, j2 = _scan_float(s, i)
+            if j2 != i:
+                y = y2
+                i = j2
+            else:
+                y = 1.0 if s[i] == '+' else -1.0
+                i = i + 1
+            if not (i < n and (s[i] == 'j' or s[i] == 'J')):
+                _bad_string()
+            i = i + 1
+        elif i < n and (s[i] == 'j' or s[i] == 'J'):
+            i = i + 1
+            y = z
+        else:
+            x = z
+    else:
+        if i < n and (s[i] == '+' or s[i] == '-'):
+            y = 1.0 if s[i] == '+' else -1.0
+            i = i + 1
+        else:
+            y = 1.0
+        if not (i < n and (s[i] == 'j' or s[i] == 'J')):
+            _bad_string()
+        i = i + 1
+    while i < n and _is_space(s[i]):
+        i = i + 1
+    if got_bracket:
+        if not (i < n and s[i] == ')'):
+            _bad_string()
+        i = i + 1
+        while i < n and _is_space(s[i]):
+            i = i + 1
+    if i != n:
+        _bad_string()
+    return (x, y)
+
+
+class complex:
+    """复数：内部 _re/_im 两个 float（CPython complex 的 real/imag 只读语义）。"""
+
+    def __init__(self, real=0.0, imag=_MISSING):
+        if imag is _MISSING:
+            if isinstance(real, str):
+                self._re, self._im = _parse(real)
+                return
+            if isinstance(real, complex):
+                self._re = real._re
+                self._im = real._im
+                return
+            if isinstance(real, (int, float)):
+                self._re = float(real)
+                self._im = 0.0
+                return
+            f = getattr(real, '__complex__', None)
+            if f is not None:
+                c = f()
+                if not isinstance(c, complex):
+                    raise TypeError("__complex__ returned non-complex (type " +
+                                    type(c).__name__ + ")")
+                self._re = c._re
+                self._im = c._im
+                return
+            raise TypeError("complex() first argument must be a string or a number, not '" +
+                            type(real).__name__ + "'")
+        if isinstance(real, str):
+            raise TypeError("complex() can't take second arg if first is a string")
+        cre, cim, cflag = _real_operand(real, 'real')
+        ire, iim, iflag = _real_operand(imag, 'imag')
+        # complex_new_impl 的非规范形态修正（C 源 1310-1315）
+        if iflag:
+            cre = cre - iim
+        if cflag:
+            ire = ire + cim
+        self._re = cre
+        self._im = ire
+
+    @classmethod
+    def from_number(cls, number):
+        return complex(number)
+
+    @property
+    def real(self):
+        return self._re
+
+    @property
+    def imag(self):
+        return self._im
+
+    def __complex__(self):
+        return self
+
+    def conjugate(self):
+        return complex(self._re, -self._im)
+
+    def __repr__(self):
+        rs = _fmt(self._re)
+        if self._re == 0.0 and not rs.startswith('-'):
+            # 实部为 +0：只印虚部（complex_repr 的 no-parens 分支）
+            return _fmt(self._im) + 'j'
+        ims = _fmt(self._im)
+        if not ims.startswith('-'):
+            ims = '+' + ims
+        return '(' + rs + ims + 'j)'
+
+    def __str__(self):
+        return self.__repr__()
+
+    def __bool__(self):
+        return self._re != 0.0 or self._im != 0.0
+
+    def __hash__(self):
+        # complex_hash：hash(real) + 1000003*hash(imag)，按 Py_hash_t 64 位回绕，
+        # -1 归一为 -2。浮点哈希实现差异见 docs/已知问题.md。
+        h = (hash(self._re) + 1000003 * hash(self._im)) & 0xFFFFFFFFFFFFFFFF
+        if h >= 0x8000000000000000:
+            h = h - 0x10000000000000000
+        if h == -1:
+            h = -2
+        return h
+
+    def __eq__(self, other):
+        if isinstance(other, complex):
+            return self._re == other._re and self._im == other._im
+        if isinstance(other, (int, float)):
+            return self._im == 0.0 and self._re == other
+        return NotImplemented
+
+    def __ne__(self, other):
+        r = self.__eq__(other)
+        if r is NotImplemented:
+            return NotImplemented
+        return not r
+
+    def __neg__(self):
+        return complex(-self._re, -self._im)
+
+    def __pos__(self):
+        return self
+
+    def __abs__(self):
+        import _complex
+        return _complex.abs(self._re, self._im)
+
+    def __add__(self, other):
+        o = _coerce(other)
+        if o is NotImplemented:
+            return NotImplemented
+        return complex(self._re + o._re, self._im + o._im)
+
+    def __radd__(self, other):
+        return self.__add__(other)
+
+    def __sub__(self, other):
+        o = _coerce(other)
+        if o is NotImplemented:
+            return NotImplemented
+        return complex(self._re - o._re, self._im - o._im)
+
+    def __rsub__(self, other):
+        o = _coerce(other)
+        if o is NotImplemented:
+            return NotImplemented
+        return complex(o._re - self._re, o._im - self._im)
+
+    def __mul__(self, other):
+        o = _coerce(other)
+        if o is NotImplemented:
+            return NotImplemented
+        return complex(self._re * o._re - self._im * o._im,
+                       self._re * o._im + self._im * o._re)
+
+    def __rmul__(self, other):
+        return self.__mul__(other)
+
+    def __truediv__(self, other):
+        o = _coerce(other)
+        if o is NotImplemented:
+            return NotImplemented
+        return _quot(self, o)
+
+    def __rtruediv__(self, other):
+        o = _coerce(other)
+        if o is NotImplemented:
+            return NotImplemented
+        return _quot(o, self)
+
+    def __pow__(self, other, modulo=None):
+        if modulo is not None:
+            raise ValueError("complex modulo")
+        o = _coerce(other)
+        if o is NotImplemented:
+            return NotImplemented
+        if o._im == 0.0 and o._re == 0.0:
+            return complex(1.0, 0.0)
+        if self._re == 0.0 and self._im == 0.0:
+            if o._im != 0.0 or o._re < 0.0:
+                raise ZeroDivisionError("zero to a negative or complex power")
+            return complex(0.0, 0.0)
+        # complex_pow 的小整数快速路径（c_powi，|n| <= 100）——保证 z**2 等
+        # 结果与 CPython 逐位一致，而非走极坐标公式。
+        if o._im == 0.0 and _isfinite(o._re) and o._re == int(o._re) and abs(o._re) <= 100.0:
+            return _powi(self, int(o._re))
+        import _complex
+        r = _complex.pow(self._re, self._im, o._re, o._im)
+        if ((_is_inf(r[0]) or _is_inf(r[1])) and
+                _isfinite(self._re) and _isfinite(self._im) and
+                _isfinite(o._re) and _isfinite(o._im)):
+            raise OverflowError("complex exponentiation")
+        return complex(r[0], r[1])
+
+    def __rpow__(self, other):
+        o = _coerce(other)
+        if o is NotImplemented:
+            return NotImplemented
+        return o.__pow__(self)
+
+
+def _coerce(x):
+    if isinstance(x, complex):
+        return x
+    if isinstance(x, (int, float)):
+        return complex(float(x), 0.0)
+    return NotImplemented
+
+
+def _real_operand(x, which):
+    if isinstance(x, complex):
+        return x._re, x._im, True
+    if isinstance(x, (int, float)):
+        return float(x), 0.0, False
+    raise TypeError("complex() argument '" + which +
+                    "' must be a real number, not '" + type(x).__name__ + "'")
+
+
+def _quot(a, b):
+    # _Py_c_quot（Smith 算法 + C11 Annex G 无穷恢复）
+    are = a._re
+    aim = a._im
+    bre = b._re
+    bim = b._im
+    abre = -bre if bre < 0.0 else bre
+    abim = -bim if bim < 0.0 else bim
+    if abre >= abim:
+        if abre == 0.0:
+            raise ZeroDivisionError("division by zero")
+        ratio = bim / bre
+        denom = bre + bim * ratio
+        rre = (are + aim * ratio) / denom
+        rim = (aim - are * ratio) / denom
+    elif abim >= abre:
+        ratio = bre / bim
+        denom = bre * ratio + bim
+        rre = (are * ratio + aim) / denom
+        rim = (aim * ratio - are) / denom
+    else:
+        rre = _NAN
+        rim = _NAN
+    if _is_nan(rre) and _is_nan(rim):
+        if ((_is_inf(are) or _is_inf(aim)) and _isfinite(bre) and _isfinite(bim)):
+            x = _sign(are) if _is_inf(are) else 0.0
+            y = _sign(aim) if _is_inf(aim) else 0.0
+            rre = _INF * (x * bre + y * bim)
+            rim = _INF * (y * bre - x * bim)
+        elif ((_is_inf(bre) or _is_inf(bim)) and _isfinite(are) and _isfinite(aim)):
+            x = _sign(bre) if _is_inf(bre) else 0.0
+            y = _sign(bim) if _is_inf(bim) else 0.0
+            rre = 0.0 * (are * x + aim * y)
+            rim = 0.0 * (aim * x - are * y)
+    return complex(rre, rim)
+
+
+def _powu(x, n):
+    # c_powu：二进制幂（与 CPython 相同的乘法序）
+    r = complex(1.0, 0.0)
+    p = x
+    mask = 1
+    while mask > 0 and n >= mask:
+        if n & mask:
+            r = r * p
+        mask = mask << 1
+        p = p * p
+    return r
+
+
+def _powi(x, n):
+    if n >= 0:
+        return _powu(x, n)
+    return _quot(complex(1.0, 0.0), _powu(x, -n))

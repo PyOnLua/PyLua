@@ -2535,7 +2535,7 @@ void rt_register_stdlib(VM& vm) {
   {  // sys.stdlib_module_names：已提供 + 常见 CPython 标准库名（frozenset；接口探测用）
     static const char* NAMES[] = {
         "builtins", "sys", "math", "json", "gc", "serialize", "weakref", "zlib", "array",
-        "threads", "ctypes", "locale", "setuptools", "decimal", "base64", "csv", "cProfile",
+        "threads", "ctypes", "locale", "setuptools", "decimal", "base64", "csv", "cmath", "cProfile",
         "pstats", "re", "os", "ntpath", "posixpath", "random", "time", "genericpath",
         "annotationlib", "functools", "asyncio", "itertools", "contextlib", "dataclasses",
         "enum", "heapq", "bisect", "operator", "collections", "codecs", "datetime",

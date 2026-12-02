@@ -1,0 +1,100 @@
+# 516_complex — complex 语言层（stdlib/complex.pyl + 外置 _complex.pil 核）
+# 2026-12-03 迁移轮：构造/字符串解析/repr/四则/反射/幂/比较/hash/abs/conjugate/
+# 只读属性/错误路径；1j 字面量保持语法错误（compile 探测）。
+import complex
+C = complex.complex
+
+# 1j 字面量仍不支持（词法器无虚数后缀）。放在任何 stdout 之前：suite runner 把
+# stdout/stderr 写入同一缓冲，诊断文本会按调用序落在 .out 开头。
+try:
+    compile('x = 1j', '<t>', 'exec')
+    print('1j FAIL')
+except SyntaxError:
+    print('1j ok')
+
+print(repr(C()))
+print(repr(C(3)))
+print(repr(C(3.5)))
+print(repr(C(1, 2)))
+print(repr(C(-0.0, 2)))
+print(repr(C(1, -0.0)))
+print(repr(C(0, 2)))
+print(repr(C(float('inf'), float('nan'))))
+print(C(1, 2).real, C(1, 2).imag)
+print(repr(C(1, 2).conjugate()))
+print(repr(C('1+2j')), repr(C('1j')), repr(C('(1+2j)')), repr(C(' -1.5-2.5j ')))
+print(repr(C('infj')), repr(C('nanj')))
+print(repr(C(1, 2) + C(3, 4)), repr(C(1, 2) - C(3, 4)),
+      repr(C(1, 2) * C(3, 4)), repr(C(1, 2) / C(3, 4)))
+print(repr(2 + C(1, 2)), repr(2 - C(1, 2)), repr(2 * C(1, 2)), repr(2 / C(1, 2)))
+print(repr(-C(1, 2)), repr(+C(1, 2)), repr(C(1, 1) ** 2), repr(C(1, 1) ** 3),
+      repr(C(1, 1) ** -1))
+print(abs(C(3, 4)), bool(C(0, 0)), bool(C(0, 1)))
+print(C(1, 0) == 1, C(1, 2) == C(1, 2), C(1, 2) == 1, C(1, 2) != C(1, 3))
+print(hash(C(1, 2)) == hash(C(1, 2)), hash(C(1, 0)) == hash(C(1.0, 0.0)))
+print(type(C(1, 2)).__name__, isinstance(C(1, 2), C))
+print(repr(C.from_number(3)))
+
+try:
+    C(1, 2).real = 9
+    print('readonly FAIL')
+except AttributeError:
+    print('readonly ok')
+
+try:
+    C(1, 2) < C(3, 4)
+    print('lt FAIL')
+except TypeError:
+    print('lt ok')
+
+try:
+    C('bad')
+    print('parse FAIL')
+except ValueError:
+    print('parse ok')
+
+try:
+    C('1+2j', 3)
+    print('str2 FAIL')
+except TypeError:
+    print('str2 ok')
+
+try:
+    C(1, '2')
+    print('imagstr FAIL')
+except TypeError:
+    print('imagstr ok')
+
+try:
+    float(C(1, 2))
+    print('float FAIL')
+except TypeError:
+    print('float ok')
+
+try:
+    int(C(1, 2))
+    print('int FAIL')
+except TypeError:
+    print('int ok')
+
+try:
+    pow(C(1, 2), 2, 3)
+    print('mod FAIL')
+except TypeError:
+    # 本仓偏差：3 参 pow 由引擎入口先拒绝（TypeError），CPython 为 ValueError
+    # "complex modulo"；见 docs/已知问题.md §3.3。
+    print('mod ok')
+
+try:
+    C(0, 0) ** -1
+    print('zeropow FAIL')
+except ZeroDivisionError:
+    print('zeropow ok')
+
+try:
+    C(1, 2) / C(0, 0)
+    print('zerodiv FAIL')
+except ZeroDivisionError:
+    print('zerodiv ok')
+
+print('COMPLEX OK')
