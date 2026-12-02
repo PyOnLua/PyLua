@@ -1,0 +1,90 @@
+# 518_datetime_full — Phase A 收尾：datetime 完整面（date/time 类、isoformat/
+# fromisoformat、strftime/strptime、combine/replace、isocalendar、astimezone）。
+# 期望输出由 CPython 3.15.2 对拍生成（同一脚本两侧逐字节一致）。
+import datetime as dt
+
+d = dt.date(2023, 11, 15)
+print('date repr/str', repr(d), str(d), d.isoformat())
+print('date attrs', d.year, d.month, d.day)
+print('ordinal', d.toordinal(), dt.date.fromordinal(d.toordinal()))
+print('weekday', d.weekday(), d.isoweekday(), d.isocalendar())
+print('timetuple', tuple(d.timetuple()))
+print('ctime', d.ctime())
+print('strftime', d.strftime('%Y-%m-%d %H:%M:%S %z %Z %j %a %A %b %B %p %% %w'))
+print('fmtf', d.strftime('[%f]'))
+print('fromiso', dt.date.fromisoformat('2023-11-15'), dt.date.fromisoformat('20231115'))
+print('strptime', dt.date.strptime('2023-11-15', '%Y-%m-%d'))
+print('replace', d.replace(year=2024))
+print('arith', d + dt.timedelta(days=1), d - dt.timedelta(days=1), d - dt.date(2023, 11, 1))
+print('limits', dt.date.min, dt.date.max, dt.date.resolution)
+
+t = dt.time(6, 13, 20, 123456)
+print('time r/s', repr(t), str(t), t.isoformat())
+for spec in ('auto', 'hours', 'minutes', 'seconds', 'milliseconds', 'microseconds'):
+    print('tspec', spec, t.isoformat(spec))
+print('time strftime', t.strftime('%H:%M:%S.%f %z %Z %% %p'))
+print('time fromiso', dt.time.fromisoformat('06:13:20.123456'),
+      dt.time.fromisoformat('06:13:20+08:00'),
+      dt.time.fromisoformat('06:13:20Z'))
+print('time replace', repr(t.replace(hour=1, microsecond=0)))
+print('time limits', dt.time.min, dt.time.max, dt.time.resolution)
+print('time strptime', dt.time.strptime('06:13:20.250', '%H:%M:%S.%f'))
+print('time cmp', t < dt.time(6, 13, 21), t == dt.time(6, 13, 20, 123456))
+
+tz = dt.timezone(dt.timedelta(hours=5, minutes=30))
+tzs = dt.timezone(dt.timedelta(seconds=90))
+print('tz', tz, tzs, repr(tz), tz.dst(None), tz.tzname(None))
+print('tz eq', tz == dt.timezone(dt.timedelta(hours=5, minutes=30)))
+print('tz named', dt.timezone(dt.timedelta(hours=5), 'X').tzname(None),
+      repr(dt.timezone(dt.timedelta(hours=5), 'X')))
+ta = dt.time(6, 13, 20, 123456, tzinfo=tz)
+print('time aware', repr(ta), str(ta), ta.isoformat(), ta.utcoffset(), ta.dst(), ta.tzname())
+
+x = dt.datetime(2023, 11, 15, 6, 13, 20, 123456)
+print('dt iso', x.isoformat(), x.isoformat(' '), x.isoformat(timespec='minutes'),
+      x.isoformat(timespec='milliseconds'))
+print('dt date/time', repr(x.date()), repr(x.time()), repr(x.timetz()))
+print('combine', dt.datetime.combine(d, t), repr(dt.datetime.combine(d, ta)))
+print('replace', repr(x.replace(year=2024, tzinfo=dt.timezone.utc)))
+print('strptime', repr(dt.datetime.strptime('2023-11-15 06:13:20.250', '%Y-%m-%d %H:%M:%S.%f')))
+print('strptime z', repr(dt.datetime.strptime('2023-11-15T06:13:20+0530', '%Y-%m-%dT%H:%M:%S%z')))
+print('fromiso', repr(dt.datetime.fromisoformat('2023-11-15T06:13:20.123456')),
+      repr(dt.datetime.fromisoformat('2023-11-15 06:13:20+05:30')))
+print('fromiso z', repr(dt.datetime.fromisoformat('2023-11-15T06:13:20Z')))
+print('dt ctime/timetuple', x.ctime(), tuple(x.timetuple()))
+print('dt isocal', x.isocalendar(), x.isoweekday(), x.toordinal())
+print('dt limits', dt.datetime.min, dt.datetime.max, dt.datetime.resolution)
+print('today', type(dt.date.today()).__name__, type(dt.datetime.today()).__name__)
+print('utcnow', type(dt.datetime.utcnow()).__name__)
+print('astimezone', repr(x.replace(tzinfo=dt.timezone.utc).astimezone(tz)))
+
+# ---- 类关系/fold/tzinfo 基类 ----
+print('subclass', isinstance(x, dt.date), d == x, x == d, d == dt.date(2023, 11, 15))
+print('fold', repr(dt.datetime(2023, 1, 2, fold=1)), dt.datetime(2023, 1, 2, fold=1).fold,
+      repr(dt.time(1, 2, fold=1)))
+print('UTC', dt.UTC is dt.timezone.utc, dt.timezone.utc.utcoffset(None))
+
+# ---- 错误路径 ----
+for f in (
+    lambda: dt.date(2023, 2, 29),
+    lambda: dt.date.fromordinal(0),
+    lambda: dt.date.fromisoformat('2023-11-15T00:00'),
+    lambda: dt.time(24),
+    lambda: dt.time(0, 0, 0, 1000000),
+    lambda: dt.datetime(2023, 1, 1, tzinfo=1),
+    lambda: x.isoformat(timespec='bad'),
+    lambda: dt.datetime.combine(d, ta, tzinfo=dt.timezone.utc),
+    lambda: dt.datetime.strptime('2023-13-01', '%Y-%m-%d'),
+    lambda: dt.datetime(2023, 1, 1) - dt.datetime(2023, 1, 1, tzinfo=dt.timezone.utc),
+):
+    try:
+        f()
+        print('no-error')
+    except (ValueError, TypeError):
+        print('error')
+
+try:
+    d < x
+    print('date-lt-datetime: no-error')
+except TypeError:
+    print('date-lt-datetime: TypeError')

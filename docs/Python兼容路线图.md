@@ -58,7 +58,7 @@
 | 3 | 异常回溯基础设施 | **已完成（2026-12-03，接口级）**：`traceback`（FrameSummary/StackSummary/extract_tb/format_tb/format_exception(_only)/format_exc/print_*/TracebackException）+ `linecache` + `sys.exc_info()/sys.exception()`（用例 514）；`__traceback__` 仍是文本快照，`extract_tb` 从文本解析（记入已知问题） | ~~`logging.exception`、`unittest`、`warnings` 的文件/行号~~ |
 | 4 | io 文本/缓冲层 | **已完成（2026-12-03）**：`TextIOWrapper/BufferedReader/BufferedWriter/RawIOBase/BufferedIOBase/TextIOBase` + `io.open` 双层形态（文本模式 = 二进制 `open` + `TextIOWrapper`；用例 512）；File 仍无 `newline` 属性（记入已知问题） | ~~`csv/subprocess/unittest/zipfile/gzip/json.dump`~~ |
 | 5 | 内建数值/字节方法 | **已完成（2026-12-02）**：`int.to_bytes/from_bytes/bit_length`、`bytearray.fromhex` 已补齐（`methods.cpp` + `bigint.cpp` 字节序底座；用例 507） | ~~`struct/hashlib/uuid`~~ |
-| 6 | datetime 完整面 | 无 `date/time` 类；无 `isoformat/strftime/strptime/combine/replace`（`stdlib/datetime.pyl`） | `logging`、`calendar`、日期代码 |
+| 6 | datetime 完整面 | **已完成（2026-12-03）**：`date`/`time`/`tzinfo`/`IsoCalendarDate` 补齐，`datetime` 继承 `date`；`isoformat/fromisoformat/strftime/strptime/combine/replace/isocalendar/astimezone` 落地（用例 518；`fold` 仅存储、naive `%z/%Z` 为空串、自定义 tzinfo 按 `utcoffset` 处理，记入已知问题） | ~~`logging`、`calendar`、日期代码~~ |
 | 7 | sys 运行时元信息 | **已完成（2026-12-03）**：`implementation/intern/get·setrecursionlimit/getrefcount/flags/dont_write_bytecode/stdlib_module_names/path_importer_cache/hexversion`（用例 510；refcount 与递归上限为接口桩，记入已知问题） | ~~`typing/annotationlib`、导入器风格代码~~ |
 | 8 | json 流式/对象面 | **已完成（2026-12-03）**：`_json` 内核 + `stdlib/json.pyl`（`dump/load/Encoder/Decoder/JSONDecodeError/raw_decode/object_hook`；用例 511；`separators`/`parse_*` 仅收参不生效，记入已知问题） | ~~配置/日志/序列化类库~~ |
 | 9 | 哈希/校验底座 | 无 `hashlib`、`binascii`；`zlib.crc32/adler32` 已有 | `hmac/secrets/uuid`、摘要类代码 |
