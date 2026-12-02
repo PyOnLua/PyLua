@@ -1,6 +1,13 @@
 
 import os
 
+def _split_drive(s):
+    if len(s) >= 2 and s[1] == ':' and (('A' <= s[0] and s[0] <= 'Z') or ('a' <= s[0] and s[0] <= 'z')):
+        rest = s[2:]
+        return (s[:2], rest.startswith('/') or rest.startswith('\\'), rest)
+    return ('', s.startswith('/') or s.startswith('\\'), s)
+
+
 def _split_parts(s):
     parts = []
     cur = ''
@@ -25,7 +32,7 @@ def _glob_seg_rx(seg):
         c = seg[i]
         if c == '*':
             if i + 1 < len(seg) and seg[i + 1] == '*':
-                out.append('.*')
+                out.append('[^/]*')
                 i += 2
             else:
                 out.append('[^/]*')
@@ -34,14 +41,25 @@ def _glob_seg_rx(seg):
             out.append('[^/]')
             i += 1
         elif c == '[':
-            j = seg.find(']', i + 1)
-            if j < 0:
+            j = i + 1
+            if j < len(seg) and seg[j] == '!':
+                j += 1
+            if j < len(seg) and seg[j] == ']':
+                j += 1
+            while j < len(seg) and seg[j] != ']':
+                j += 1
+            if j >= len(seg):
                 out.append(_re.escape(c))
                 i += 1
             else:
                 body = seg[i + 1:j]
                 if body.startswith('!'):
                     body = '^' + body[1:]
+                body = body.replace('\\', '\\\\')
+                if body.startswith(']'):
+                    body = '\\]' + body[1:]
+                elif body.startswith('^]'):
+                    body = '^\\]' + body[2:]
                 out.append('[' + body + ']')
                 i = j + 1
         else:
@@ -73,16 +91,20 @@ def _glob_full_rx(segs):
 
 def _glob_walk(base, rx):
     """** 形态：os.walk 全树枚举（dirs.sort 保稳定序），相对路径按整体正则筛。"""
-    for root, dirs, files in os.walk(base):
-        dirs.sort()
-        names = sorted(dirs + files)
-        for nm in names:
-            if root == base:
-                cand = nm
-            else:
-                cand = root[len(base):].replace(os.sep, '/').lstrip('/') + '/' + nm
-            if rx.match(cand):
-                yield Path(base + '/' + cand)
+    try:
+        walker = os.walk(base)
+        for root, dirs, files in walker:
+            dirs.sort()
+            names = sorted(dirs + files)
+            for nm in names:
+                if root == base:
+                    cand = nm
+                else:
+                    cand = root[len(base):].replace(os.sep, '/').lstrip('/') + '/' + nm
+                if rx.match(cand):
+                    yield Path(base + '/' + cand)
+    except OSError:
+        return
 
 
 def _glob_levels(base, segs):
@@ -116,29 +138,42 @@ def _glob_levels(base, segs):
 
 class Path:
     def __init__(self, *args):
+        drive = ''
         raw = []
         abs = False
         for a in args:
             if isinstance(a, Path):
-                if a._abs:  # C7：绝对 Path 段重置先前累积（CPython 同；并修 '/' 重复拼）
+                if a._drive:
+                    drive = a._drive
+                    abs = a._abs
+                    raw = []
+                elif a._abs:  # C7：绝对 Path 段重置先前累积（CPython 同；并修 '/' 重复拼）
+                    drive = ''
                     abs = True
                     raw = []
-                raw.extend(list(a.parts[1:] if a._abs else a.parts))
+                raw.extend(list(a._tail))
             elif isinstance(a, str):
-                if a.startswith('/') or a.startswith('\\'):
+                d, is_a, tail = _split_drive(a)
+                if d:
+                    drive = d
+                    abs = is_a
+                    raw = []
+                elif is_a:
+                    drive = ''
                     abs = True
                     raw = []  # C7：绝对段重置（CPython：Path('a','/b') → '/b'）
-                raw.extend(_split_parts(a))
+                raw.extend(_split_parts(tail))
             else:
                 raise TypeError('Path() argument must be str or Path, not %s'
                                 % type(a).__name__)
         parts = [p for p in raw if p != '.']
+        self._drive = drive
         self._abs = abs
-        self.parts = tuple((['/'] if abs else []) + parts)
-        self._s = ('/' + '/'.join(parts)) if abs else ('/'.join(parts) if parts else '.')
-        pl = self.parts
-        rest = pl[1:] if abs else pl
-        last = rest[len(rest) - 1] if len(rest) > 0 else ''
+        self._tail = tuple(parts)
+        anchor = drive + ('/' if abs else '')
+        self.parts = tuple(([anchor] if anchor else []) + parts)
+        self._s = (anchor + '/'.join(parts)) if anchor else ('/'.join(parts) if parts else '.')
+        last = parts[len(parts) - 1] if len(parts) > 0 else ''
         self.name = last
         # C7：CPython 判据——点须非首且非尾（'..'/ 'a.' → ''；原 Path('..').suffix='.'）
         di = last.rfind('.')
@@ -155,17 +190,16 @@ class Path:
     def parent(self):
         if self._parent_cache is not None:
             return self._parent_cache
-        pl = self.parts
-        abs = self._abs
-        rest = pl[1:] if abs else pl
+        rest = self._tail
         if len(rest) == 0:
             self._parent_cache = self
         else:
             pretail = rest[:len(rest) - 1]
+            anchor = self._drive + ('/' if self._abs else '')
             if len(pretail) > 0:
-                self._parent_cache = Path('/' + '/'.join(pretail)) if abs else Path('/'.join(pretail))
+                self._parent_cache = Path(anchor + '/'.join(pretail))
             else:
-                self._parent_cache = Path('/') if abs else Path('.')
+                self._parent_cache = Path(anchor) if anchor else Path('.')
         return self._parent_cache
 
     def resolve(self):  # v0.12 #10：绝对化（CPython 另展开符号链接——差异记档）
@@ -175,15 +209,13 @@ class Path:
         import re as _re
         base = str(self)
         segs = pattern.split('/')
-        if '**' in pattern:
+        if '**' in segs:
             rx = _re.compile('^' + _glob_full_rx(segs) + '$')
             yield from _glob_walk(base, rx)
         else:
             yield from _glob_levels(base, segs)
 
     def __truediv__(self, other):
-        if isinstance(other, str) and (other.startswith('/') or other.startswith('\\')):
-            return Path(other)   # 绝对右操作数重置（CPython 语义）
         return Path(self, other)
 
     def __str__(self):
@@ -262,16 +294,15 @@ class Path:
                 return
             raise FileExistsError("File exists: '%s'" % str(self))  # 旧版静默返回（exist_ok=False 应报错）
         elif self.exists():  # C7 杂项：存在的是文件——CPython FileExistsError（原静默返回）
-            raise OSError("File exists: '%s'" % str(self))
+            raise FileExistsError("File exists: '%s'" % str(self))
         if parents:  # v0.12 #10：逐层建（os 无 makedirs）
-            cur = []
-            for part in str(self).replace(os.sep, '/').split('/'):
-                if not part:
-                    cur.append('')
-                    continue
-                cur.append(part)
-                d = '/'.join(cur) if len(cur) != 1 else cur[0]
-                if d and not os.path.isdir(d):
-                    os.mkdir(d)
+            cur = self._drive + ('/' if self._abs else '')
+            for part in self._tail:
+                if cur == '' or cur.endswith('/'):
+                    cur = cur + part
+                else:
+                    cur = cur + '/' + part
+                if cur and not os.path.isdir(cur):
+                    os.mkdir(cur)
             return
         os.mkdir(self._s)

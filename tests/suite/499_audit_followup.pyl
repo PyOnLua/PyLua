@@ -1,0 +1,145 @@
+# 回归测试：acef36b 后剩余审计问题修复
+
+import asyncio
+import collections
+import contextlib
+import ctypes
+import ntpath
+import os
+import setuptools
+import weakref
+import zipfile
+
+# 1. setuptools: _q nt 禁 " / % / !；Extension.name 校验
+if os.name == 'nt':
+    for bad in ['a"b', 'a%PATH%b', 'a!b']:
+        try:
+            setuptools._q(bad)
+            assert False, 'expected ValueError for %r' % (bad,)
+        except ValueError:
+            pass
+for bad_name in ['../evil', 'a/b', 'a..b', '']:
+    try:
+        setuptools.setup(ext_modules=[setuptools.Extension(bad_name, ['x.c'])])
+        assert False, 'expected ValueError for ext.name=%r' % (bad_name,)
+    except ValueError:
+        pass
+
+# 2. ctypes: _FuncPtr.argtypes 可变列表/None/实参数量校验
+fp = ctypes._FuncPtr(0)
+fp.argtypes = [ctypes.c_int, ctypes.c_int]
+assert isinstance(fp.argtypes, tuple)
+try:
+    fp(1)
+    assert False, 'expected TypeError on missing args'
+except TypeError:
+    pass
+fp.argtypes = None
+assert fp.argtypes == ()
+
+# 3. asyncio.TaskGroup: 继承内建 ExceptionGroup + 外部取消传播
+assert issubclass(asyncio.ExceptionGroup, ExceptionGroup)
+cancelled_child = [False]
+async def _tg_child():
+    try:
+        await asyncio.sleep(1.0)
+    except asyncio.CancelledError:
+        cancelled_child[0] = True
+        raise
+async def _tg_outer():
+    tg = asyncio.TaskGroup()
+    tg.create_task(_tg_child())
+    t = asyncio.create_task(tg.join())
+    await asyncio.sleep(0.01)
+    t.cancel()
+    try:
+        await t
+    except asyncio.CancelledError:
+        pass
+    await asyncio.sleep(0.01)
+asyncio.run(_tg_outer())
+assert cancelled_child[0]
+
+# 4. contextlib: @contextmanager StopIteration + ExitStack
+@contextlib.contextmanager
+def _no_yield():
+    if False:
+        yield 1
+try:
+    with _no_yield():
+        pass
+    assert False
+except RuntimeError:
+    pass
+
+seen = []
+with contextlib.ExitStack() as st:
+    st.push(lambda et, ev, tb: (seen.append(('exit', et is ValueError)), True)[1])
+    st.callback(lambda a, b=2: seen.append(('cb', a, b)), 1, b=3)
+    raise ValueError('boom')
+assert seen == [('cb', 1, 3), ('exit', True)]
+
+# 5. ntpath.splitroot('///foo') 不误判 UNC
+assert ntpath.splitroot('///foo') == ('', '/', '//foo')
+
+# 6. namedtuple.__eq__ 对非 tuple 不误判相等
+Pt = collections.namedtuple('Pt', ['x', 'y'])
+class _Obj:
+    x = 1
+    y = 2
+assert (Pt(1, 2) == _Obj()) is False
+assert (Pt(1, 2) == (1, 2)) is True
+
+# 7. WeakKeyDictionary 重复覆写不泄漏回调
+class _K:
+    pass
+k = _K()
+wkd = weakref.WeakKeyDictionary()
+for i in range(20):
+    wkd[k] = i
+assert wkd[k] == 19
+
+# 8. f-string > 90 个插值不耗尽寄存器
+parts = ['{' + str(i % 3) + '}' for i in range(95)]
+ns = {'a': 1, 'b': 2, 'c': 3}
+# 直接在函数内编译 95 个插值的 f-string
+src = 'def _f(x0, x1, x2):\n    return f"' + ''.join(['{x' + str(i % 3) + '}' for i in range(95)]) + '"\n'
+exec_ns = {}
+exec(src, exec_ns)
+assert len(exec_ns['_f'](1, 2, 3)) == 95
+
+# 9. OP_GETFIELD kind==2 实例地址复用不命中陈旧类属性
+class _C:
+    X = 10
+def _read_x(o):
+    return o.X
+import gc
+for _ in range(5):
+    a = _C()
+    a.y = 1
+    assert _read_x(a) == 10
+    del a
+    gc.collect()
+    b = _C()
+    b.X = 99
+    assert _read_x(b) == 99
+
+# 10. zipfile.write 规范化 .. 路径
+tmp_in = 'build/tmp/499_in.txt'
+tmp_zip = 'build/tmp/499_out.zip'
+with open(tmp_in, 'wb') as f:
+    f.write(b'hello')
+zf = zipfile.ZipFile(tmp_zip, 'w')
+try:
+    zf.write('build/tmp/../tmp/499_in.txt')
+finally:
+    zf.close()
+zf2 = zipfile.ZipFile(tmp_zip, 'r')
+try:
+    assert zf2.namelist() == ['build/tmp/tmp/499_in.txt']
+finally:
+    zf2.close()
+os.remove(tmp_in)
+os.remove(tmp_zip)
+
+print('499_ok')

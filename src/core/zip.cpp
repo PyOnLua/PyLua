@@ -34,14 +34,28 @@ constexpr uint64_t ZIP_ENTRY_MAX = 256ull * 1024 * 1024;
 
 struct ZipArc {
   mz_zip_archive arc{};
+  FILE* fp = nullptr;
   fs::file_time_type mtime{};
   uintmax_t fsize = 0;
 };
 
+struct ZipWriter {
+  mz_zip_archive arc{};
+  FILE* fp = nullptr;
+};
+
 struct ZipState {
   std::unordered_map<std::string, ZipArc> readers;   // 路径 → 常开读者
-  std::unordered_map<std::string, mz_zip_archive*> writers;  // 路径 → 写态
+  std::unordered_map<std::string, ZipWriter*> writers;  // 路径 → 写态
 };
+
+static void zip_reader_close(ZipArc& za) {
+  mz_zip_reader_end(&za.arc);
+  if (za.fp) {
+    fclose(za.fp);
+    za.fp = nullptr;
+  }
+}
 
 ZipState* zstate(VM& vm) {
   if (!vm.zip_state) vm.zip_state = new ZipState();
@@ -53,7 +67,7 @@ static mz_zip_archive* get_reader(VM& vm, const char* path, bool* corrupt) {
   *corrupt = false;
   ZipState* zs = zstate(vm);
   std::error_code ec;
-  fs::path fp = fs_path_of(path ? path : "");  // 归档路径来自 argv/sys.path：经 ACP 转宽（fs_path.h）
+  fs::path fp = fs_path_of(path ? path : "");  // 归档路径来自 argv/sys.path/str：经 UTF-8/ACP 转宽（fs_path.h）
   fs::file_time_type mtime = fs::last_write_time(fp, ec);
   if (ec) return nullptr;
   uintmax_t fsize = fs::file_size(fp, ec);
@@ -62,15 +76,21 @@ static mz_zip_archive* get_reader(VM& vm, const char* path, bool* corrupt) {
   if (it != zs->readers.end()) {
     if (it->second.mtime == mtime && it->second.fsize == fsize)
       return &it->second.arc;
-    mz_zip_reader_end(&it->second.arc);  // 戳变化：关旧开新
+    zip_reader_close(it->second);  // 戳变化：关旧开新
     zs->readers.erase(it);
   }
+  FILE* fh = fs_fopen_path(fp, "rb");
+  if (!fh) return nullptr;
   ZipArc za;
+  za.fp = fh;
   za.mtime = mtime;
   za.fsize = fsize;
   // 必须在 map 节点内原地 init
   auto ins = zs->readers.emplace(path, za);
-  if (!mz_zip_reader_init_file(&ins.first->second.arc, path, 0)) {
+  if (!mz_zip_reader_init_cfile(&ins.first->second.arc, fh, 0, 0)) {
+    fclose(fh);
+    fh = nullptr;
+    ins.first->second.fp = nullptr;
     zs->readers.erase(ins.first);
     *corrupt = true;
     return nullptr;
@@ -195,13 +215,18 @@ static Value zn_wbegin(VM& vm, uint32_t args_base, int nargs, Dict*) {
   // 同路径常开读者会挡写者初始化（miniz 写句柄与读句柄不共存）——先释放
   auto rit = zs->readers.find(std::string(p->data, p->len));
   if (rit != zs->readers.end()) {
-    mz_zip_reader_end(&rit->second.arc);
+    zip_reader_close(rit->second);
     zs->readers.erase(rit);
   }
   if (zs->writers.count(p->data))
     pyl_error(vm, EXC_VALUE, "zip: '%s' is already open for writing", p->data);
-  mz_zip_archive* wz = new mz_zip_archive{};
-  if (!mz_zip_writer_init_file(wz, p->data, 0)) {
+  FILE* fp = fs_fopen(p->data, "wb");
+  if (!fp) pyl_error(vm, EXC_VALUE, "zip: cannot create '%s'", p->data);
+  ZipWriter* wz = new ZipWriter{};
+  wz->fp = fp;
+  if (!mz_zip_writer_init_cfile(&wz->arc, fp, 0)) {
+    fclose(fp);
+    fp = nullptr;
     delete wz;
     pyl_error(vm, EXC_VALUE, "zip: cannot create '%s'", p->data);
   }
@@ -224,7 +249,7 @@ static Value zn_wadd(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (it == zs->writers.end())
     pyl_error(vm, EXC_VALUE, "zip: '%s' is not open for writing", p->data);
   mz_uint fl = (mz_uint)level;  // miniz 低字节即压缩档（0=STORED，1..9 分级；原恒 DEFAULT 档）
-  if (!mz_zip_writer_add_mem(it->second, e->data, v_bl_data(ARG(2)), v_bl_len(ARG(2)), fl))
+  if (!mz_zip_writer_add_mem(&it->second->arc, e->data, v_bl_data(ARG(2)), v_bl_len(ARG(2)), fl))
     pyl_error(vm, EXC_VALUE, "zip: add '%s' to '%s' failed", e->data, p->data);
   return VAL_TRUE;
 }
@@ -237,10 +262,14 @@ static Value zn_wend(VM& vm, uint32_t args_base, int nargs, Dict*) {
   auto it = zs->writers.find(std::string(p->data, p->len));
   if (it == zs->writers.end())
     pyl_error(vm, EXC_VALUE, "zip: '%s' is not open for writing", p->data);
-  mz_zip_archive* wz = it->second;
+  ZipWriter* wz = it->second;
   zs->writers.erase(it);
-  mz_bool ok = mz_zip_writer_finalize_archive(wz);
-  mz_zip_writer_end(wz);
+  mz_bool ok = mz_zip_writer_finalize_archive(&wz->arc);
+  mz_zip_writer_end(&wz->arc);
+  if (wz->fp) {
+    fclose(wz->fp);
+    wz->fp = nullptr;
+  }
   delete wz;
   wz = nullptr;  // R12：规范 §8 释放后置空
   if (!ok) pyl_error(vm, EXC_VALUE, "zip: finalize '%s' failed", p->data);
@@ -254,7 +283,7 @@ static Value zn_close(VM& vm, uint32_t args_base, int nargs, Dict*) {
   ZipState* zs = zstate(vm);
   auto it = zs->readers.find(std::string(p->data, p->len));
   if (it != zs->readers.end()) {
-    mz_zip_reader_end(&it->second.arc);
+    zip_reader_close(it->second);
     zs->readers.erase(it);
   }
   return VAL_NONE;
@@ -316,10 +345,9 @@ static bool zip_entry_name_ok(const char* entry) {
 
 // 复用前核对：已存在的缓存文件必须与归档内容逐位一致（大小 + CRC32）。
 static bool zip_cached_file_ok(const fs::path& dest, uint32_t len, uint32_t crc) {
-  std::string p = dest.string();
-  FILE* f = fs_fopen(p.c_str(), "rb");  // A10：UTF-8 优先、ACP 回落
+  FILE* f = fs_fopen_path(dest, "rb");  // 宽字符直开（免 .string() 按 ACP 编码）
   if (!f) return false;
-  uint32_t total = 0;
+  uint64_t total = 0;
   mz_ulong c = 0;
   bool err = false;
   unsigned char buf[16384];
@@ -330,10 +358,11 @@ static bool zip_cached_file_ok(const fs::path& dest, uint32_t len, uint32_t crc)
       break;
     }
     c = mz_crc32(c, buf, n);
-    total += (uint32_t)n;
+    total += (uint64_t)n;
+    if (total > len) break;
   }
   fclose(f);
-  return !err && total == len && (uint32_t)c == crc;
+  return !err && total == (uint64_t)len && (uint32_t)c == crc;
 }
 
 // .pil-in-.plz：条目解包到缓存目录，返回真实路径（malloc；调用方 free）。
@@ -391,20 +420,26 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
     fs::create_directories(dir, ec);
     if (ec) {
       free(data);
-      pyl_error(vm, EXC_IMPORT, "zip: cannot create cache dir '%s'", dir.string().c_str());
+      std::string ds = fs_path_u8(dir);
+      CxxGuard<std::string> gds(vm, &ds);
+      pyl_error(vm, EXC_IMPORT, "zip: cannot create cache dir '%s'", ds.c_str());
     }
 #ifndef _WIN32
     // 多用户主机：目录名可预测，他人预建或符号链接目录不往里写（写进去的文件事后可被换掉）
     {
       if (!cache_dir_safe(dir)) {
         free(data);
-        pyl_error(vm, EXC_IMPORT, "zip: unsafe cache dir '%s'", dir.string().c_str());
+        std::string ds = fs_path_u8(dir);
+        CxxGuard<std::string> gds(vm, &ds);
+        pyl_error(vm, EXC_IMPORT, "zip: unsafe cache dir '%s'", ds.c_str());
       }
       std::error_code pec;
       fs::permissions(dir, fs::perms::owner_all, pec);
       if (pec) {
         free(data);
-        pyl_error(vm, EXC_IMPORT, "zip: cannot protect cache dir '%s'", dir.string().c_str());
+        std::string ds = fs_path_u8(dir);
+        CxxGuard<std::string> gds(vm, &ds);
+        pyl_error(vm, EXC_IMPORT, "zip: cannot protect cache dir '%s'", ds.c_str());
       }
     }
 #endif
@@ -414,9 +449,9 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
     tmpf += ".tmp" + std::to_string((unsigned)ZIP_GETPID()) + "_" +
             std::to_string(tmp_seq.fetch_add(1, std::memory_order_relaxed));
     {
-      std::string tp = tmpf.string();
+      std::string tp = fs_path_u8(tmpf);
       CxxGuard<std::string> gtp(vm, &tp);
-      FILE* f = fs_fopen(tp.c_str(), "wb");
+      FILE* f = fs_fopen_path(tmpf, "wb");
       if (!f) {
         free(data);
         pyl_error(vm, EXC_IMPORT, "zip: cannot write '%s'", tp.c_str());
@@ -437,11 +472,14 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
       // 竞态：他进程已落同名 → 内容核对通过即复用；对不上（被占住换不掉的异种文件）不得交给加载器
       std::error_code rec;
       fs::remove(tmpf, rec);
-      if (!zip_cached_file_ok(dest, len, content_crc))
-        pyl_error(vm, EXC_IMPORT, "zip: cannot place '%s'", dest.string().c_str());
+      if (!zip_cached_file_ok(dest, len, content_crc)) {
+        std::string ds = fs_path_u8(dest);
+        CxxGuard<std::string> gds(vm, &ds);
+        pyl_error(vm, EXC_IMPORT, "zip: cannot place '%s'", ds.c_str());
+      }
     }
   }
-  std::string out = dest.string();
+  std::string out = fs_path_u8(dest);
   return strdup(out.c_str());
 }
 
@@ -450,11 +488,15 @@ void pyl_zip_destroy(VM& vm) {
   if (!vm.zip_state) return;
   ZipState* zs = (ZipState*)vm.zip_state;
   for (auto& kv : zs->writers) {
-    mz_zip_writer_finalize_archive(kv.second);  // best effort
-    mz_zip_writer_end(kv.second);
+    mz_zip_writer_finalize_archive(&kv.second->arc);  // best effort
+    mz_zip_writer_end(&kv.second->arc);
+    if (kv.second->fp) {
+      fclose(kv.second->fp);
+      kv.second->fp = nullptr;
+    }
     delete kv.second;
   }
-  for (auto& kv : zs->readers) mz_zip_reader_end(&kv.second.arc);
+  for (auto& kv : zs->readers) zip_reader_close(kv.second);
   delete zs;
   zs = nullptr;  // R12：规范 §8 释放后置空
   vm.zip_state = nullptr;

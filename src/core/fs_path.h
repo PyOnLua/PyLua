@@ -78,4 +78,29 @@ inline FILE* fs_fopen(const char* path, const char* mode) {
 #endif
 }
 
+inline FILE* fs_fopen_path(const std::filesystem::path& p, const char* mode) {
+#ifdef _WIN32
+  wchar_t wmode[8];
+  size_t i = 0;
+  for (; mode[i] && i + 1 < sizeof(wmode) / sizeof(wmode[0]); i++) wmode[i] = (wchar_t)mode[i];
+  wmode[i] = 0;
+  return _wfopen(p.c_str(), wmode);
+#else
+  return fopen(p.c_str(), mode);
+#endif
+}
+
+inline std::string fs_path_u8(const std::filesystem::path& p) {
+#ifdef _WIN32
+  std::wstring ws = p.wstring();
+  char* u = pyl_wide_to_u8(ws.c_str(), (uint32_t)ws.size());
+  if (!u) return p.string();
+  std::string out(u);
+  free(u);
+  return out;
+#else
+  return p.string();
+#endif
+}
+
 }  // namespace pyl

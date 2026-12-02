@@ -322,7 +322,11 @@ class _WKD:
         w._r = weakref.ref(k)
         return w
     def __setitem__(self, k, v):
-        self._data[self._wrap(k)] = v  # 覆写：dict 相等键只更新值、保留原键 wrapper
+        p = self._probe(k)
+        if p in self._data:
+            self._data[p] = v
+        else:
+            self._data[self._wrap(k)] = v
     def __getitem__(self, k):
         p = self._probe(k)
         if p not in self._data:

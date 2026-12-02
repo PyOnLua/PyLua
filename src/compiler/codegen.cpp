@@ -1512,6 +1512,7 @@ struct Codegen {
         }
         fs->emit(mk_iABC(OP_MOVE, start + cnt, v, 0));
         cnt++;
+        fs->nregs = start + cnt;
       }
       if (start + cnt > 250) { *fs->err = {e->line, "f-string too long"}; return 0; }  // 含基址
     }

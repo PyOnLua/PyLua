@@ -247,13 +247,7 @@ def namedtuple(name, fields, *, rename=False, defaults=None, module=None):
     def __eq__(self, other):  # C10：值相等（原按身份比较，值相同的两实例 != ）
         if isinstance(other, tuple):
             return tuple(self) == other  # CPython：namedtuple 与普通 tuple 可互等
-        try:
-            for f in fl:
-                if getattr(self, f) != getattr(other, f):
-                    return False
-            return True
-        except AttributeError:
-            return False  # other 缺字段（异型对象）按不等；其余异常放行（CPython tuple eq 同向）
+        return NotImplemented
     def __hash__(self):
         return hash(tuple([getattr(self, f) for f in fl]))
     def __iter__(self):   # 2026-11-22 补件：可迭代/长度/下标/替换/构造

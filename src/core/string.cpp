@@ -192,6 +192,7 @@ void StrBuf::need(VM& vm, uint32_t n) {
   sb_grow(vm, this, n);
 }
 void StrBuf::put(VM& vm, const char* s, uint32_t n) {
+  if (!n) return;
   need(vm, n);
   if (failed) return;
   memcpy(p + len, s, n);

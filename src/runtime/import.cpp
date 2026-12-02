@@ -159,15 +159,37 @@ char* pyl_abs_path(const char* path) {
   if (!path || !*path) return nullptr;
   size_t n = strlen(path);
   if (!path_is_absolute(path)) {
+#ifdef _WIN32
+    size_t wcap = 512;
+    for (;;) {
+      wchar_t* wbuf = (wchar_t*)malloc(wcap * sizeof(wchar_t));
+      if (!wbuf) break;
+      if (_wgetcwd(wbuf, (int)wcap)) {
+        char* cwd_u8 = pyl_wide_to_u8(wbuf, (uint32_t)wcslen(wbuf));
+        free(wbuf);
+        wbuf = nullptr;
+        if (!cwd_u8) break;
+        size_t cn = strlen(cwd_u8);
+        size_t need = cn + 1 + n + 1;
+        char* out = (char*)realloc(cwd_u8, need);
+        if (!out) { free(cwd_u8); break; }
+        out[cn++] = PYL_PATH_SEP;
+        memcpy(out + cn, path, n + 1);
+        out[path_norm(out, cn + n)] = 0;
+        return out;
+      }
+      int e = errno;
+      free(wbuf);
+      wbuf = nullptr;
+      if (e != ERANGE || wcap > (1u << 20)) break;
+      wcap *= 2;
+    }
+#else
     size_t cap = 512;
     for (;;) {  // 相对路径：当前目录 + 平台分隔符 + path，再做词法规范化
       char* cwd = (char*)malloc(cap);
       if (!cwd) break;
-#ifdef _WIN32
-      char* got = _getcwd(cwd, (int)cap);
-#else
       char* got = getcwd(cwd, cap);
-#endif
       if (got) {
         size_t cn = strlen(cwd);
         size_t need = cn + 1 + n + 1;
@@ -191,6 +213,7 @@ char* pyl_abs_path(const char* path) {
       if (e != ERANGE || cap > (1u << 20)) break;
       cap *= 2;
     }
+#endif
   }
   // 已是绝对路径，或取不到当前目录 / OOM：原样副本（仍做词法规范化；__file__ 非关键路径——不抛）
   char* d = (char*)malloc(n + 1);

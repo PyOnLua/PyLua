@@ -67,6 +67,9 @@ def _q(s):
     if '\r' in s or '\n' in s or '\x00' in s:
         raise ValueError("unsafe character in command argument")
     if os.name == 'nt':
+        for ch in s:
+            if ch in '"%!':
+                raise ValueError("unsafe character in command argument")
         need = (s == '')
         if not need:
             for ch in s:
@@ -264,7 +267,7 @@ def build_extension(ext, out, cc=None, verbose=True):
         if verbose:
             print("skip (fresh): %s" % out)
         return out
-    c = cc if cc is not None else find_cc()
+    c = find_cc(cc) if isinstance(cc, str) else (cc if cc is not None else find_cc())
     cmd = _cmdline(c, ext, out, incs)
     if verbose:
         print(cmd)
@@ -333,6 +336,9 @@ def setup(name=None, version=None, ext_modules=None, build_dir=None,
         return []
     outs = []
     for ext in ext_modules:
+        segs = ext.name.split('.') if isinstance(ext.name, str) else []
+        if not segs or not all([seg.isidentifier() for seg in segs]):
+            raise ValueError("invalid extension name: %r" % (ext.name,))
         rel = ext.name.replace('.', os.sep) + '.pil'
         out = rel if inplace else os.path.join(build_dir or 'build', rel)
         d = os.path.dirname(out)
