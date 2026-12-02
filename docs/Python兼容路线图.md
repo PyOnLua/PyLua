@@ -64,6 +64,7 @@
 | 9 | 哈希/校验底座 | 无 `hashlib`、`binascii`；`zlib.crc32/adler32` 已有 | `hmac/secrets/uuid`、摘要类代码 |
 | 10 | 复制/归约协议 | 无 `copy/copyreg`、`__reduce_ex__` 约定 | `deepcopy`、`dataclasses.replace` |
 | 11 | 内省/导入底座 | `inspect` 仅 `getattr_static/isclass`；无 `importlib/pkgutil` | `unittest` 发现、装饰器/插件库 |
+| — | `errno/stat` | **已完成（2026-12-03）**：`errno` 平台错误码 + `errorcode`；`stat` 权限常量、`S_IFMT/S_IMODE/S_IS*`/`filemode`/`ST_*`（用例 513） | — |
 | 12 | 文本工具层 | 无 `string/textwrap/pprint/reprlib/difflib` | `unittest` 断言 diff、`argparse` help、`traceback` |
 
 ---
@@ -169,7 +170,7 @@
 
 ### Phase A — 底座
 
-`errno/stat`；`traceback/linecache`；`copy/copyreg`；mimalloc 可选 override。
+`traceback/linecache`；`copy/copyreg`；mimalloc 可选 override。
 
 ### Phase B — 薄模块（纯 `.pyl`）
 
