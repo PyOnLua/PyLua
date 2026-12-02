@@ -1537,15 +1537,18 @@ static Value gc_set_threshold(VM& vm, uint32_t args_base, int nargs, Dict*) {
 // ============================================================
 
 // ---------------- time 平台扩展 ----
-static Value tm_dict(VM& vm, const struct tm* t) {
-  Dict* d = pyl_new_dict(vm);
-  struct { const char* k; int v; } F[] = {
-      {"year", t->tm_year + 1900}, {"month", t->tm_mon + 1},  {"day", t->tm_mday},
-      {"hour", t->tm_hour},         {"minute", t->tm_min},     {"second", t->tm_sec},
-      {"wday", (t->tm_wday + 6) % 7},  // Monday=0
+// 原生 _time 返回 CPython struct_time 的 9 元组底座
+// (year, mon, mday, hour, min, sec, wday(Mon=0), yday(1-based), isdst)；
+// struct_time 类由脚本层 stdlib/time.pyl 提供（Phase A time 拆分）。
+static Value tm_seq(VM& vm, const struct tm* t) {
+  Value a[9] = {
+      pyl_int(vm, t->tm_year + 1900), pyl_int(vm, t->tm_mon + 1),
+      pyl_int(vm, t->tm_mday),        pyl_int(vm, t->tm_hour),
+      pyl_int(vm, t->tm_min),         pyl_int(vm, t->tm_sec),
+      pyl_int(vm, (t->tm_wday + 6) % 7),  // Monday=0
+      pyl_int(vm, t->tm_yday + 1),    pyl_int(vm, t->tm_isdst),
   };
-  for (auto& f : F) dict_set_str(vm, d, pyl_str_c(vm, f.k), pyl_int(vm, f.v));
-  return v_ptrv(d);
+  return v_ptrv(pyl_new_tuple(vm, a, 9));
 }
 // 线程安全的时间拆分：localtime/gmtime 返回进程级静态缓冲，threads 模块下各线程并发调用会互踩
 static bool tm_split(time_t tt, bool local, struct tm* out) {
@@ -1564,7 +1567,7 @@ static Value tm_localtime(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   struct tm tmbuf;
   if (!tm_split(tt, true, &tmbuf)) pyl_error(vm, EXC_VALUE, "timestamp out of range");
-  return tm_dict(vm, &tmbuf);
+  return tm_seq(vm, &tmbuf);
 }
 static Value tm_gmtime(VM& vm, uint32_t args_base, int nargs, Dict*) {
   time_t tt = time(nullptr);
@@ -1575,24 +1578,63 @@ static Value tm_gmtime(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   struct tm tmbuf;
   if (!tm_split(tt, false, &tmbuf)) pyl_error(vm, EXC_VALUE, "timestamp out of range");
-  return tm_dict(vm, &tmbuf);
+  return tm_seq(vm, &tmbuf);
+}
+// 单实参序列 → int64 字段（struct_time / tuple / list 均可；脚本层传 tuple）
+static int tm_seq_args(VM& vm, const Value& v, int64_t a[9]) {
+  int n = 0;
+  if (v_is_ptr(v) && v_ptr(v)->tt == T_TUPLE) {
+    Tuple* t = (Tuple*)v_ptr(v);
+    for (; n < 9 && n < (int)t->len; n++)
+      if (!v_as_int64(vm, t->items[n], &a[n])) pyl_error(vm, EXC_TYPE, "time field must be int");
+  } else if (v_is_ptr(v) && v_ptr(v)->tt == T_LIST) {
+    List* l = (List*)v_ptr(v);
+    for (; n < 9 && n < (int)l->size; n++)
+      if (!v_as_int64(vm, l->items[n], &a[n])) pyl_error(vm, EXC_TYPE, "time field must be int");
+  } else {
+    pyl_error(vm, EXC_TYPE, "expected a 9-sequence (struct_time), not %s", pyl_type_name(vm, v));
+  }
+  return n;
+}
+static void tm_from_seq(VM& vm, Value v, struct tm* t) {
+  int64_t a[9] = {0, 1, 1, 0, 0, 0, 0, 1, -1};
+  int n = tm_seq_args(vm, v, a);
+  if (n < 6) pyl_error(vm, EXC_TYPE, "expected a 9-sequence (struct_time)");
+  memset(t, 0, sizeof(*t));
+  t->tm_year = (int)a[0] - 1900;
+  t->tm_mon = (int)a[1] - 1;
+  t->tm_mday = (int)a[2];
+  t->tm_hour = (int)a[3];
+  t->tm_min = (int)a[4];
+  t->tm_sec = (int)a[5];
+  if (n >= 7) t->tm_wday = (int)a[6];
+  if (n >= 8) t->tm_yday = (int)a[7] - 1;
+  t->tm_isdst = n >= 9 ? (int)a[8] : -1;  // 缺省 DST 未知 → libc 按本地规则判定
 }
 static Value tm_mktime(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  (void)nargs;
-  int64_t a[6];
-  for (int i = 0; i < 6; i++)
-    if (!(nargs > i && v_as_int64(vm, ARG(i), &a[i])))
-      pyl_error(vm, EXC_TYPE, "mktime expects (y, mo, d, h, mi, s)");
+  NA1();
   struct tm t;
-  memset(&t, 0, sizeof(t));
-  t.tm_year = (int)a[0] - 1900;
-  t.tm_mon = (int)a[1] - 1;
-  t.tm_mday = (int)a[2];
-  t.tm_hour = (int)a[3];
-  t.tm_min = (int)a[4];
-  t.tm_sec = (int)a[5];
-  t.tm_isdst = -1;  // DST 未知 → libc 按本地规则判定
+  tm_from_seq(vm, ARG(0), &t);
   return pyl_int(vm, (int64_t)mktime(&t));
+}
+static Value tm_strftime(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NA1();
+  if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
+    pyl_error(vm, EXC_TYPE, "strftime() argument 1 must be str, not %s", pyl_type_name(vm, ARG(0)));
+  Str* fmt = (Str*)v_ptr(ARG(0));
+  std::string fs(fmt->data, fmt->len);
+  CxxGuard<std::string> gfs(vm, &fs);
+  struct tm t;
+  if (nargs >= 2) {
+    tm_from_seq(vm, ARG(1), &t);
+  } else {
+    time_t now = time(nullptr);
+    if (!tm_split(now, true, &t)) pyl_error(vm, EXC_VALUE, "timestamp out of range");
+  }
+  char buf[1024];
+  size_t r = strftime(buf, sizeof(buf), fs.c_str(), &t);
+  if (r == 0 && !fs.empty()) pyl_error(vm, EXC_VALUE, "strftime() returned empty string");
+  return v_ptrv(pyl_str_new(vm, buf, (uint32_t)r, false));
 }
 
 // ---------------- os 扩容 + os.path（std::filesystem，error_code 重载防异常） ----
@@ -2263,7 +2305,8 @@ void rt_register_stdlib(VM& vm) {
   mod_num(vm, math, "e", 2.718281828459045);
   mod_num(vm, math, "inf", HUGE_VAL);
 
-  Module* time = new_module(vm, "time");
+  // _time：原生内核（Phase A time 拆分——struct_time/strptime/asctime 在 stdlib/time.pyl）
+  Module* time = new_module(vm, "_time");
   mod_fn(vm, time, "time", tm_time);
   mod_fn(vm, time, "clock", tm_clock);
   mod_fn(vm, time, "monotonic", tm_monotonic);
@@ -2271,6 +2314,7 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, time, "localtime", tm_localtime);
   mod_fn(vm, time, "gmtime", tm_gmtime);
   mod_fn(vm, time, "mktime", tm_mktime);
+  mod_fn(vm, time, "strftime", tm_strftime);
 
   // 模块名 _random（单下划线=原生内核：xorshift64* 的 9 个热小函数）
   Module* random = new_module(vm, "_random");

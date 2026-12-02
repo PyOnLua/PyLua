@@ -54,7 +54,7 @@
 | # | 底座能力 | 现状（证据） | 解锁的模块 |
 |---|---|---|---|
 | 1 | os 文件系统/熵源面 | **已完成（2026-12-03）**：`makedirs/scandir/urandom/strerror/cpu_count/access/chmod` + `os.path.realpath`（用例 508；`scandir` 脚本层，`follow_symlinks=False` 记入已知问题） | ~~`tempfile/shutil/glob/secrets/uuid/pathlib`~~ |
-| 2 | time 结构/文本面 | 无 `struct_time`、`strftime/strptime/asctime/ctime`；`localtime/gmtime` 返回 dict（`src/runtime/stdlib.cpp:1492-1531`） | `logging` 的 datefmt、`calendar`、日期类库 |
+| 2 | time 结构/文本面 | **已完成（2026-12-03）**：`_time` 原生内核 + `stdlib/time.pyl`（真 `struct_time`、`strftime/strptime/asctime/ctime`；用例 509）；`localtime/gmtime` 改返回 `struct_time` | ~~`logging` 的 datefmt、`calendar`、日期类库~~ |
 | 3 | 异常回溯基础设施 | `__traceback__` 仅字符串快照；无 `traceback/linecache`（[已知问题](已知问题.md) §3.1） | `logging.exception`、`unittest`、`warnings` 的文件/行号 |
 | 4 | io 文本/缓冲层 | 无 `TextIOWrapper/BufferedReader/BufferedWriter/RawIOBase`；File 无 `newline`；`io.open` 只是内建 `open` 别名（`stdlib/io.pyl`） | `csv/subprocess/unittest/zipfile/gzip/json.dump` |
 | 5 | 内建数值/字节方法 | **已完成（2026-12-02）**：`int.to_bytes/from_bytes/bit_length`、`bytearray.fromhex` 已补齐（`methods.cpp` + `bigint.cpp` 字节序底座；用例 507） | ~~`struct/hashlib/uuid`~~ |
@@ -169,7 +169,7 @@
 
 ### Phase A — 底座
 
-`time` 拆 `_time` + `stdlib/time.pyl`；`sys` 元信息；`json` 拆 `_json` + `stdlib/json.pyl`；`io` 文本/缓冲包装；`errno/stat`；`traceback/linecache`；`copy/copyreg`；mimalloc 可选 override。
+`sys` 元信息；`json` 拆 `_json` + `stdlib/json.pyl`；`io` 文本/缓冲包装；`errno/stat`；`traceback/linecache`；`copy/copyreg`；mimalloc 可选 override。
 
 ### Phase B — 薄模块（纯 `.pyl`）
 
