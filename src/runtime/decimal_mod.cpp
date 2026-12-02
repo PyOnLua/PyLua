@@ -611,6 +611,8 @@ Value dec_ctx_construct(VM& vm, uint32_t ab, int na, Dict* kw) {
 
 // round(d[, n])：无 n → to_integral_value(HALF_EVEN)
 Value dec_round_builtin(VM& vm, Value d, int64_t nd, bool has_nd) {
+  if (has_nd && (nd < -MPD_MAX_PREC || nd > MPD_MAX_PREC))
+    pyl_error(vm, EXC_VALUE, "invalid decimal round digits");
   DecCtx* cur = dec_ctx_current(vm);
   mpd_context_t mc = dec_mpdctx(cur);
   mc.round = MPD_ROUND_HALF_EVEN;
@@ -619,8 +621,6 @@ Value dec_round_builtin(VM& vm, Value d, int64_t nd, bool has_nd) {
   if (!has_nd) {
     mpd_qround_to_int(r, dec_ptr(d), &mc, &st);
   } else {
-    if (nd < -MPD_MAX_PREC || nd > MPD_MAX_PREC)
-      pyl_error(vm, EXC_VALUE, "invalid decimal round digits");
     char eb[32];
     snprintf(eb, sizeof eb, "1E%lld", (long long)-nd);
     uint32_t s2 = 0;

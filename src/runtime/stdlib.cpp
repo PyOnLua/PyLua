@@ -994,6 +994,7 @@ static Value os_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* p = (Str*)v_ptr(ARG(0));
 #ifdef _WIN32
   std::wstring wp = path_wide(p);
+  CxxGuard<std::wstring> gwp(vm, &wp);
   if (_wremove(wp.c_str()) != 0) {
     // Windows：句柄未关闭时删除可能失败，仅权限/占用失败时触发一次 gc_full 重试
     if (errno == EACCES || errno == EBUSY || errno == EPERM) {
@@ -1674,6 +1675,7 @@ static Value os_rename(VM& vm, uint32_t args_base, int nargs, Dict*) {
   std::error_code ec;
 #ifdef _WIN32
   fs::path a(path_wide(sa)), b(path_wide(sb));
+  CxxGuard<fs::path> ga(vm, &a), gb(vm, &b);
   fs::rename(a, b, ec);
   if (ec) {
     int err = ec_errno(ec);
@@ -1769,6 +1771,7 @@ static Value osp_join(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NA1();
 #ifdef _WIN32
   std::string drv, root, body;
+  CxxGuard<std::string> gdrv(vm, &drv), groot(vm, &root), gbody(vm, &body);
   auto same_drive = [](const std::string& a, const std::string& b) {
     if (a.size() != b.size()) return false;
     for (size_t q = 0; q < a.size(); q++)

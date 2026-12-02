@@ -127,9 +127,11 @@ struct SerEnc {
       }
       case T_ARRAY: {
         Array* a = (Array*)o;
+        uint64_t nb = (uint64_t)a->size * arr_itemsize(a);
+        if (nb > 0xFFFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "serialize: array too large");
         sb.putc1(vm, 'y');
         sb.putc1(vm, arr_typecode_char(a));
-        put_hex(a->data, (uint32_t)((size_t)a->size * arr_itemsize(a)));
+        put_hex(a->data, (uint32_t)nb);
         break;
       }
       case T_RANGE: {  // Ri<a>ei<b>ei<c>ee（不可变，无 memo）

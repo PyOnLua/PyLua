@@ -1627,6 +1627,7 @@ static Value n_descr_new(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   w->a = VAL_NONE; w->b = VAL_NONE; w->c = VAL_NONE; w->d = VAL_NONE;
   in->payload = v_ptrv(w);  // 其间只有分配——不是 GC 点
   in->host = nullptr;
+  in->host_type = nullptr;
   return v_ptrv(in);
 }
 static Value n_descr_init(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
@@ -1688,6 +1689,7 @@ static Value n_object_new(VM& vm, uint32_t args_base, int nargs, Dict*) {
   in->attrs = nullptr;
   in->payload = VAL_UNDEF;
   in->host = nullptr;
+  in->host_type = nullptr;
   return v_ptrv(in);
 }
 
@@ -3554,6 +3556,10 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
     obj->nbases = 0;
     obj->qualname = nullptr;
     obj->subclasses_wrefs = nullptr;
+    obj->vm_flags = 0;
+    obj->mro_stamp = 0;
+    obj->mro_epoch = 0;
+    obj->hook_epoch = 0;
     obj->name = pyl_str_c(*vm, "object");
     obj->dict = pyl_new_dict(*vm);
     obj->prim_kind = 0xFF;

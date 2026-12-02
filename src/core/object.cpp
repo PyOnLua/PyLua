@@ -122,6 +122,7 @@ List* pyl_new_list(VM& vm) {
 }
 void list_push(VM& vm, List* l, Value v) {
   if (l->size == l->cap) {
+    if (l->cap >= 0x40000000u) pyl_error(vm, EXC_OVERFLOW, "list capacity overflow");
     uint32_t nc = l->cap ? l->cap * 2 : 8;
     l->items = (Value*)pyl_realloc_checked(vm, l->items, l->cap * sizeof(Value), nc * sizeof(Value));
     l->cap = nc;
@@ -143,6 +144,8 @@ void list_extend_bulk(VM& vm, List* l, Value src) {
   };
   uint32_t n = so->tt == T_LIST ? ((List*)so)->size : ((Tuple*)so)->len;
   if (!n) return;
+  if ((uint64_t)l->size + n > 0x7FFFFFFFu)
+    pyl_error(vm, EXC_OVERFLOW, "list extend overflow");
   list_reserve(vm, l, l->size + n);
   const Value* sp = src_of();
   Value* dst = l->items + l->size;
@@ -1330,6 +1333,18 @@ bool set_has_str(VM& vm, Set* s, Str* k) {
 }
 
 // ---------------- hash / eq / cmp ----
+// 容器递归深度护栏（longjmp 时经 CxxGuard 自动减回，防自引用或深层嵌套 C 栈溢出）
+struct CmpDepthGuard {
+  uint32_t* p = nullptr;
+  ~CmpDepthGuard() { if (p) (*p)--; }
+};
+static inline CmpDepthGuard cmp_depth_enter(VM& vm) {
+  if (vm.cmp_depth >= 500)
+    pyl_error(vm, EXC_RUNTIME, "maximum recursion depth exceeded in comparison");
+  vm.cmp_depth++;
+  return CmpDepthGuard{&vm.cmp_depth};
+}
+
 // 备注键的哈希（实例 / 元组 / frozenset / decimal——可能跑用户代码）
 uint64_t pyl_hash(VM& vm, Value v) {
   if (!v_is_ptr(v)) return hash_plain(vm, v);
@@ -1338,6 +1353,8 @@ uint64_t pyl_hash(VM& vm, Value v) {
     case T_TUPLE: {
       Tuple* t = (Tuple*)o;
       if (!t->hash_ok) {
+        CmpDepthGuard dg = cmp_depth_enter(vm);
+        CxxGuard<CmpDepthGuard> gdg(vm, &dg);
         PinGuard pt(vm, v);  // 嵌套元组元素 __hash__ 可能清空外层容器并 GC
         uint64_t h = 1469598103934665603ull;
         for (uint32_t i = 0; i < t->len; i++) {  // nokeep: 逐元素递归求哈希，只产出整数
@@ -1366,7 +1383,8 @@ uint64_t pyl_hash(VM& vm, Value v) {
         Value r = pyl_call(vm, f, &v, 1);
         int64_t i;
         if (v_as_int64(vm, r, &i)) return mix64((uint64_t)i);
-        // 🔴记档：脚本 __hash__ 返回值经 mix64 再散列
+        if (v_is_bigint(r)) return mix64(hash_plain(vm, r));
+        pyl_error(vm, EXC_TYPE, "__hash__ method should return an integer");
       }
       return mix64((uintptr_t)o);  // 默认 identity hash
     }
@@ -1374,6 +1392,8 @@ uint64_t pyl_hash(VM& vm, Value v) {
       Set* s = (Set*)o;
       if (!s->frozen)
         pyl_error(vm, EXC_TYPE, "unhashable type: 'set'");  // frozenset 可哈希（元素无序和）
+      CmpDepthGuard dg = cmp_depth_enter(vm);
+      CxxGuard<CmpDepthGuard> gdg(vm, &dg);
       PinGuard ps(vm, v);  // 嵌套 frozenset 元素 __hash__ 可能清空外层容器并 GC
       uint64_t h = 0;
       for (uint32_t i = 0; i < s->items->esize; i++) {  // nokeep: 逐元素递归求哈希，只产出整数
@@ -1402,6 +1422,8 @@ uint64_t pyl_hash(VM& vm, Value v) {
     }
     case T_SLICE: {  // 三分量哈希（CPython 3.12+ 可哈希；槽位任意值——分量可能跑用户 __hash__）
       Slice* s = (Slice*)o;
+      CmpDepthGuard dg = cmp_depth_enter(vm);
+      CxxGuard<CmpDepthGuard> gdg(vm, &dg);
       PinGuard ps(vm, v);  // 分量 __hash__ 可能清空持有容器并 GC
       uint64_t h = 1469598103934665603ull;
       Value cs[3] = {s->start, s->stop, s->step};
@@ -1477,6 +1499,18 @@ static inline Value payload_for_eq(VM& vm, Value v) {
   return v;
 }
 
+// BigInt 与 double 非抛错比较：-1/0/1，NaN 返回 2（避免 10**400 == 1.0 抛 OverflowError）
+static int bi_cmp_double_nothrow(BigInt* x, double d) {
+  if (d != d) return 2;
+  if (std::isinf(d)) return d > 0 ? -1 : 1;
+  if (x->len > 35) return x->neg ? -1 : 1;  // 10^(9*35)=1e315 > DBL_MAX
+  double dx = 0.0;
+  for (uint32_t i = x->len; i-- > 0;) dx = dx * 1e9 + (double)x->limbs[i];
+  if (x->neg) dx = -dx;
+  if (std::isinf(dx)) return x->neg ? -1 : 1;
+  return dx < d ? -1 : dx > d ? 1 : 0;
+}
+
 bool pyl_eq(VM& vm, Value a, Value b) {
   // decimal 数值相等：置于 a==b 捷径之前（NaN 自等亦 False——CPython 语义）
   if (v_is_decimal(a) || v_is_decimal(b)) {
@@ -1506,11 +1540,11 @@ bool pyl_eq(VM& vm, Value a, Value b) {
         return x->neg == y->neg && x->len == y->len &&
                memcmp(x->limbs, y->limbs, x->len * sizeof(uint32_t)) == 0;
       }
-      if (v_is_bigint(a)) {  // bigint vs int48/Int64
-        if (v_is_double(b)) return bi_to_double(vm, (BigInt*)v_ptr(a)) == v_dbl(b);
+      if (v_is_bigint(a)) {  // bigint vs int48/Int64/double
+        if (v_is_double(b)) return bi_cmp_double_nothrow((BigInt*)v_ptr(a), v_dbl(b)) == 0;
         return false;  // 域互斥
       }
-      if (v_is_double(a)) return v_dbl(a) == bi_to_double(vm, (BigInt*)v_ptr(b));
+      if (v_is_double(a)) return bi_cmp_double_nothrow((BigInt*)v_ptr(b), v_dbl(a)) == 0;
       return false;
     }
     if (v_is_double(a)) { v_as_int64(vm, b, &ib); return cmp_i64_dbl(ib, v_dbl(a)) == 0; }
@@ -1618,6 +1652,8 @@ bool pyl_eq(VM& vm, Value a, Value b) {
     case T_SLICE: {  // 三分量逐一 ==（CPython slice_richcompare 打包 (start,stop,step) 元组同型；
                      // 非 slice 恒 False——槽位任意值，分量相等可跑用户 __eq__）
       if (ob->tt != T_SLICE) return false;
+      CmpDepthGuard dg = cmp_depth_enter(vm);
+      CxxGuard<CmpDepthGuard> gdg(vm, &dg);
       Slice* x = (Slice*)oa, * y = (Slice*)ob;
       PinGuard pa(vm, a), pb(vm, b);
       return pyl_eq(vm, x->start, y->start) && pyl_eq(vm, x->stop, y->stop) &&
@@ -1631,6 +1667,8 @@ bool pyl_eq(VM& vm, Value a, Value b) {
     case T_LIST: {
       List* la = (List*)oa, * lb = (List*)ob;
       if (la->size != lb->size) return false;
+      CmpDepthGuard dg = cmp_depth_enter(vm);
+      CxxGuard<CmpDepthGuard> gdg(vm, &dg);
       PinGuard pa(vm, a), pb(vm, b);
       PinGuard pea(vm, VAL_NONE), peb(vm, VAL_NONE);
       for (uint32_t i = 0; i < la->size; i++) {  // nokeep: 每轮只产出布尔（pyl_eq），本轮不入表
@@ -1646,6 +1684,8 @@ bool pyl_eq(VM& vm, Value a, Value b) {
     case T_TUPLE: {
       Tuple* ta = (Tuple*)oa, * tb = (Tuple*)ob;
       if (ta->len != tb->len) return false;
+      CmpDepthGuard dg = cmp_depth_enter(vm);
+      CxxGuard<CmpDepthGuard> gdg(vm, &dg);
       PinGuard pa(vm, a), pb(vm, b);
       for (uint32_t i = 0; i < ta->len; i++)  // nokeep: 同上
         if (!pyl_eq(vm, ta->items[i], tb->items[i])) return false;
@@ -1654,6 +1694,8 @@ bool pyl_eq(VM& vm, Value a, Value b) {
     case T_DICT: {
       Dict* da = (Dict*)oa, * db = (Dict*)ob;
       if (da->elive != db->elive) return false;
+      CmpDepthGuard dg = cmp_depth_enter(vm);
+      CxxGuard<CmpDepthGuard> gdg(vm, &dg);
       PinGuard pa(vm, a), pb(vm, b);
       PinGuard pk(vm, VAL_NONE), pv(vm, VAL_NONE), po(vm, VAL_NONE);
       for (uint32_t i = 0; i < da->esize; i++) {  // nokeep: 逐元素比较，只取布尔结果
@@ -1826,22 +1868,15 @@ int pyl_cmp(VM& vm, Value a, Value b, uint8_t cmpop) {
       }
       if (v_is_bigint(a)) {
         BigInt* x = (BigInt*)v_ptr(a);
-        if (v_is_double(b)) {
-          double db = v_dbl(b);
-          if (db != db) return 2;
-          double da = bi_to_double(vm, x);
-          return da < db ? -1 : da > db ? 1 : 0;  // 精度受限（v1 文档化）
-        }
+        if (v_is_double(b)) return bi_cmp_double_nothrow(x, v_dbl(b));
         int64_t ib;
         v_as_int64(vm, b, &ib);
         return bi_cmp_i64(x, ib);
       }
       BigInt* y = (BigInt*)v_ptr(b);
       if (v_is_double(a)) {
-        double da = v_dbl(a);
-        if (da != da) return 2;
-        double db = bi_to_double(vm, y);
-        return da < db ? -1 : da > db ? 1 : 0;
+        int r = bi_cmp_double_nothrow(y, v_dbl(a));
+        return r == 2 ? 2 : -r;
       }
       int64_t ia;
       v_as_int64(vm, a, &ia);
@@ -1878,6 +1913,8 @@ int pyl_cmp(VM& vm, Value a, Value b, uint8_t cmpop) {
       }
       case T_U32STR: return u32str_cmp((U32Str*)v_ptr(a), (U32Str*)v_ptr(b));
       case T_LIST: case T_TUPLE: {
+        CmpDepthGuard dg = cmp_depth_enter(vm);
+        CxxGuard<CmpDepthGuard> gdg(vm, &dg);
         // 按各自的类型取长度与元素（tuple 不可变；list 每轮重取）
         auto len_of = [](Value v) -> uint32_t {
           return v_ptr(v)->tt == T_LIST ? ((List*)v_ptr(v))->size : ((Tuple*)v_ptr(v))->len;
@@ -2195,11 +2232,30 @@ static bool builtin_clsdict_lookup(VM& vm, PrimKind k, Str* name, Value* raw) {
   return t && t->dict && dict_get_str(vm, t->dict, name, raw);
 }
 
+// 内建值的类字典属性解析（区分 classmethod/staticmethod/普通方法/数据属性）
+static Value builtin_clsdict_resolve(VM& vm, PrimKind k, Value obj, Value cv) {
+  Value wv = descr_as_wrapper(vm, cv);
+  if (wv != VAL_UNDEF) {
+    Wrapper* w = (Wrapper*)v_ptr(wv);
+    if (w->kind == W_CLASSMETHOD) {
+      Type* t = vm.prim_types[k];
+      return t ? bind_method(vm, v_ptrv(t), w->a) : w->a;
+    }
+    if (w->kind == W_STATICMETHOD) return w->a;
+  }
+  if (v_is_ptr(cv) && (v_ptr(cv)->tt == T_FUNCTION || v_ptr(cv)->tt == T_NATIVE))
+    return bind_method(vm, obj, cv);
+  return cv;
+}
+
 int pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw) {
   if (v_is_ptr(obj)) {
     GCObject* o = v_ptr(obj);
     if (o->tt == T_INSTANCE) {
       Instance* in = (Instance*)o;
+      if (dunder_name(name, 8) &&
+          (str_eq(name, pyl_rstr(vm, RID_CLASS)) || str_eq(name, pyl_rstr(vm, RID_DICT))))
+        return 3;  // __class__ / __dict__ 与 pyl_getattr 同序，不走 attrs 遮蔽
       // 描述符三类型实例（真类型化轮）：getset 字段直读在 pyl_getattr——类字典原生一律慢路径
       if (in->type->payload_kind == PK_PROPERTY || in->type->payload_kind == PK_CLASSMETHOD ||
           in->type->payload_kind == PK_STATICMETHOD)
@@ -2232,14 +2288,10 @@ int pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw) {
       }
       return 3;  // __getattr__ / AttributeError 慢路径
     }
-    if (o->tt == T_TYPE || o->tt == T_MODULE) return 3;
+    if (o->tt == T_TYPE || o->tt == T_MODULE || o->tt == T_FUNCTION || o->tt == T_PLUGIN) return 3;
     if (o->tt == T_WRAPPER) return 3;  // 描述符三类型（真类型化轮）：getset 字段直读与方法绑定
                                        // 全走 pyl_getattr 慢路径——类型字典原生不得在此按方法绑
-    if (o->tt == T_LRU) {
-      if (str_eq(name, pyl_str_c(vm, "__wrapped__")))
-        return 3;  // 走 pyl_getattr 慢路径，避免原生 IC (fp_v = tt << 8) 跨实例串读
-      return 3;
-    }
+    if (o->tt == T_LRU) return 3;      // 含 __wrapped__ 等实例异质属性，走慢路径
     if (o->tt == T_ARRAY) {
       if (str_eq(name, pyl_str_c(vm, "typecode")) || str_eq(name, pyl_str_c(vm, "itemsize")))
         return 3;  // 同上：各 array 实例 typecode/itemsize 不同，不能按 tt<<8 缓存
@@ -2255,8 +2307,9 @@ int pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw) {
     {
       Value cv;
       if (builtin_clsdict_lookup(vm, k, name, &cv)) {
+        if (pyl_is_descr_obj(vm, cv)) return 3;
         *raw = cv;
-        return v_is_none(cv) ? 2 : 1;
+        return (v_is_ptr(cv) && (v_ptr(cv)->tt == T_FUNCTION || v_ptr(cv)->tt == T_NATIVE)) ? 1 : 2;
       }
     }
     return 3;
@@ -2545,7 +2598,7 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
   {
     Value cv;
     if (builtin_clsdict_lookup(vm, k, name, &cv)) {
-      *out = v_is_none(cv) ? cv : bind_method(vm, obj, cv);
+      *out = builtin_clsdict_resolve(vm, k, obj, cv);
       return true;
     }
   }
@@ -2713,6 +2766,7 @@ static Value type_annotations(VM& vm, Type* t) {
     gc_barrier(vm, (GCObject*)t, v_ptrv(t->dict));
   }
   dict_set_str(vm, t->dict, kann, d);
+  vm.type_dict_epoch++;  // 类字典新增 __annotations__：令子类实例属性 IC 失效
   return d;
 }
 
@@ -3264,7 +3318,7 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
   }
   {
     Value cv;
-    if (builtin_clsdict_lookup(vm, k, name, &cv)) return v_is_none(cv) ? cv : bind_method(vm, obj, cv);
+    if (builtin_clsdict_lookup(vm, k, name, &cv)) return builtin_clsdict_resolve(vm, k, obj, cv);
   }
   pyl_error(vm, EXC_ATTRIBUTE, "'%s' object has no attribute '%s'",
             pyl_type_name(vm, obj), name->data);
@@ -3407,6 +3461,7 @@ void pyl_inst_setattr_generic(VM& vm, Value obj, Str* name, Value v) {
     int32_t ei = dict_find_index_str(vm, in->attrs, name);
     if (ei >= 0) {
       in->attrs->entries[ei].v = v;
+      in->attrs->version++;
       // 🔴holder 须为直接容器 attrs dict：记忆集重扫traverse_obj(holder)
       gc_barrier(vm, (GCObject*)in->attrs, v);
       return;
@@ -4646,7 +4701,15 @@ uint64_t pyl_len(VM& vm, Value v) {
             Value args[1] = {v};  // 传不钉：v 只作实参传出
             Value r = pyl_call(vm, f, args, 1);
             int64_t n;
-            if (v_as_int64(vm, r, &n)) return (uint64_t)n;
+            if (v_as_int64(vm, r, &n)) {
+              if (n < 0) pyl_error(vm, EXC_VALUE, "__len__() should return >= 0");
+              return (uint64_t)n;
+            }
+            if (v_is_bigint(r)) {
+              if (((BigInt*)v_ptr(r))->neg) pyl_error(vm, EXC_VALUE, "__len__() should return >= 0");
+              pyl_error(vm, EXC_OVERFLOW, "cannot fit 'int' into an index-sized integer");
+            }
+            pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer", pyl_type_name(vm, r));
           }
         }
         break;
@@ -4658,7 +4721,15 @@ uint64_t pyl_len(VM& vm, Value v) {
           // 传不钉：v 只作为实参传出
           Value r = pyl_call(vm, f, &v, 1);
           int64_t n;
-          if (v_as_int64(vm, r, &n)) return (uint64_t)n;
+          if (v_as_int64(vm, r, &n)) {
+            if (n < 0) pyl_error(vm, EXC_VALUE, "__len__() should return >= 0");
+            return (uint64_t)n;
+          }
+          if (v_is_bigint(r)) {
+            if (((BigInt*)v_ptr(r))->neg) pyl_error(vm, EXC_VALUE, "__len__() should return >= 0");
+            pyl_error(vm, EXC_OVERFLOW, "cannot fit 'int' into an index-sized integer");
+          }
+          pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer", pyl_type_name(vm, r));
         }
         break;
       }

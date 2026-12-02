@@ -2917,6 +2917,7 @@ static Value payload_new(VM& vm, const SlotDesc* sd, uint32_t args_base, int nar
   in->attrs = nullptr;
   in->payload = payload;
   in->host = nullptr;
+  in->host_type = nullptr;
   return v_ptrv(in);
 }
 

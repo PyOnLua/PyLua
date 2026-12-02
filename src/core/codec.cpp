@@ -448,6 +448,11 @@ static int win_stateful_try(uint32_t cp, bool jp, const char* c, uint32_t cn, ui
   return 1;
 }
 
+struct RawPtrOwner {
+  void* p;
+  ~RawPtrOwner() { free(p); }
+};
+
 static Bytes* win_encode(VM& vm, Str* s, uint32_t cp, Str* encName, ErrMode em) {
   size_t cap = s->len ? s->len : 1;
   wchar_t* w = (wchar_t*)malloc(sizeof(wchar_t) * cap);
@@ -457,6 +462,10 @@ static Bytes* win_encode(VM& vm, Str* s, uint32_t cp, Str* encName, ErrMode em) 
     free(u8s);
     pyl_error(vm, EXC_MEMORY, "out of memory (win path transcode)");
   }
+  RawPtrOwner ow{w};
+  CxxGuard<RawPtrOwner> g_w(vm, &ow);
+  RawPtrOwner ou8{u8s};
+  CxxGuard<RawPtrOwner> g_u8(vm, &ou8);
   int wn = 0;
   for (uint32_t p = 0; p < s->len;) {
     uint32_t adv = 0;
@@ -494,8 +503,19 @@ static Bytes* win_encode(VM& vm, Str* s, uint32_t cp, Str* encName, ErrMode em) 
   char* whole = nullptr;    // 整段转换的结果
   wchar_t* w2 = nullptr;    // ignore：紧凑后的可映射码点
   char* run = nullptr;      // 段转换的结果
+  RawPtrOwner owhole{nullptr};
+  CxxGuard<RawPtrOwner> g_whole(vm, &owhole);
+  RawPtrOwner ow2{nullptr};
+  CxxGuard<RawPtrOwner> g_w2(vm, &ow2);
+  RawPtrOwner orun{nullptr};
+  CxxGuard<RawPtrOwner> g_run(vm, &orun);
   auto fail_enc = [&](int i) {  // 严格模式的异常（位置 = 该码点的起始字节；先取出再释放）
     uint32_t at = u8s[i];
+    owhole.p = nullptr;
+    ow2.p = nullptr;
+    orun.p = nullptr;
+    ow.p = nullptr;
+    ou8.p = nullptr;
     free(whole);
     free(w2);
     free(run);
@@ -505,6 +525,11 @@ static Bytes* win_encode(VM& vm, Str* s, uint32_t cp, Str* encName, ErrMode em) 
     codec_err(vm, EXC_UNICODE_ENC, encName, "encode character", at);
   };
   auto fail_oom = [&]() {
+    owhole.p = nullptr;
+    ow2.p = nullptr;
+    orun.p = nullptr;
+    ow.p = nullptr;
+    ou8.p = nullptr;
     free(whole);
     free(w2);
     free(run);
@@ -516,6 +541,7 @@ static Bytes* win_encode(VM& vm, Str* s, uint32_t cp, Str* encName, ErrMode em) 
   if (cp_no_default_char(cp)) {
     int whole_n = 0;
     int rc = win_encode_run(cp, w, wn, &whole, &whole_n);
+    owhole.p = whole;
     if (rc == -2) fail_oom();
     if (rc == 0 && win_roundtrip_eq(cp, whole, whole_n, w, wn)) {
       sb.put(vm, whole, (uint32_t)whole_n);  // 最常见：整串都可映射——输出即一次整段转换的结果
@@ -535,6 +561,7 @@ static Bytes* win_encode(VM& vm, Str* s, uint32_t cp, Str* encName, ErrMode em) 
         for (int i = 0; i < wn; i += unit_len(i))
           if (mappable_at(i)) n2 += unit_len(i);
         w2 = (wchar_t*)malloc(sizeof(wchar_t) * (size_t)(n2 ? n2 : 1));
+        ow2.p = w2;
         if (!w2) fail_oom();
         int k = 0;
         for (int i = 0; i < wn; i += unit_len(i)) {
@@ -544,10 +571,14 @@ static Bytes* win_encode(VM& vm, Str* s, uint32_t cp, Str* encName, ErrMode em) 
           }
         }
         int run_n = 0;
-        if (win_encode_run(cp, w2, k, &run, &run_n) == -2) fail_oom();
+        int rrc = win_encode_run(cp, w2, k, &run, &run_n);
+        orun.p = run;
+        if (rrc == -2) fail_oom();
         if (run) sb.put(vm, run, (uint32_t)run_n);
+        orun.p = nullptr;
         free(run);
         run = nullptr;  // R12：规范 §8 释放后置空
+        ow2.p = nullptr;
         free(w2);
         w2 = nullptr;  // R12：规范 §8 释放后置空
       } else {
@@ -562,14 +593,18 @@ static Bytes* win_encode(VM& vm, Str* s, uint32_t cp, Str* encName, ErrMode em) 
           int j = i + unit_len(i);
           while (j < wn && mappable_at(j)) j += unit_len(j);
           int run_n = 0;
-          if (win_encode_run(cp, w + i, j - i, &run, &run_n) == -2) fail_oom();
+          int rrc = win_encode_run(cp, w + i, j - i, &run, &run_n);
+          orun.p = run;
+          if (rrc == -2) fail_oom();
           if (run) sb.put(vm, run, (uint32_t)run_n);
+          orun.p = nullptr;
           free(run);
           run = nullptr;  // R12：规范 §8 释放后置空
           i = j;
         }
       }
     }
+    owhole.p = nullptr;
     free(whole);
     whole = nullptr;  // R12：规范 §8 释放后置空
   } else {
@@ -588,8 +623,10 @@ static Bytes* win_encode(VM& vm, Str* s, uint32_t cp, Str* encName, ErrMode em) 
       i += ulen;
     }
   }
+  ow.p = nullptr;
   free(w);
   w = nullptr;  // R12：规范 §8 释放后置空
+  ou8.p = nullptr;
   free(u8s);
   u8s = nullptr;  // R12：规范 §8 释放后置空
   Bytes* r = pyl_new_bytes(vm, sb.p, sb.len);
@@ -641,6 +678,8 @@ static Str* win_stateful_decode(VM& vm, const uint8_t* p, uint32_t n, uint32_t c
       oom();
     }
     if (rc == 1 && emit) {
+      RawPtrOwner ow{w};
+      CxxGuard<RawPtrOwner> g_w(vm, &ow);
       for (int k = 0; k < wn; k++) {
         uint32_t cpv = (uint32_t)w[k];
         if (w[k] >= 0xD800 && w[k] <= 0xDBFF && k + 1 < wn && w[k + 1] >= 0xDC00 &&
@@ -650,6 +689,7 @@ static Str* win_stateful_decode(VM& vm, const uint8_t* p, uint32_t n, uint32_t c
         }
         utf8_put(sb, vm, cpv);
       }
+      ow.p = nullptr;
     }
     free(w);
     return rc;

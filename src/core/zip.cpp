@@ -350,6 +350,7 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
 
   const char* env = getenv("PYLUAPLZCACHE");
   std::string base;
+  CxxGuard<std::string> gbase(vm, &base);
   if (env && *env) base = env;
   else {
     const char* tmp = getenv("TEMP");
@@ -359,6 +360,7 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
     base = std::string(tmp) + "/pylua_plz";
   }
   std::string key = std::string(zip_path) + "|" + entry;
+  CxxGuard<std::string> gkey(vm, &key);
   uint32_t content_crc = (uint32_t)mz_crc32(0, (const mz_uint8*)data, len);
   char sub[48];
   snprintf(sub, sizeof(sub), "%08x-%08x-%x",
@@ -370,6 +372,7 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
   std::error_code ec;
   fs::path dir = fs_path_of(base) / sub;  // base 来自 getenv（ACP 字节；%TEMP% 可含非 ASCII 用户名）
   fs::path dest = dir / base_name;
+  CxxGuard<fs::path> gdir(vm, &dir), gdest(vm, &dest);
 #ifndef _WIN32
   auto cache_dir_safe = [&](const fs::path& d) -> bool {
     std::string dp = d.string();
@@ -406,11 +409,13 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
     }
 #endif
     fs::path tmpf = dest;
+    CxxGuard<fs::path> gtmpf(vm, &tmpf);
     static std::atomic<uint64_t> tmp_seq{0};
     tmpf += ".tmp" + std::to_string((unsigned)ZIP_GETPID()) + "_" +
             std::to_string(tmp_seq.fetch_add(1, std::memory_order_relaxed));
     {
       std::string tp = tmpf.string();
+      CxxGuard<std::string> gtp(vm, &tp);
       FILE* f = fopen(tp.c_str(), "wb");
       if (!f) {
         free(data);

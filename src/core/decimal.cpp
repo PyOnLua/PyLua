@@ -290,8 +290,10 @@ Value dec_construct(VM& vm, Value arg, DecCtx* use_ctx) {
     mpd_t* m = dec_mpd_new_checked(vm);
     uint32_t status = 0;
     mpd_qcopy(m, dec_ptr(arg), &status);
+    Value res = dec_wrap(vm, m);  // 先交由 GC 托管，再做信号检查防 longjmp 泄漏 m
+    PinGuard pr(vm, res);
     dec_signal_check(vm, use_ctx, status);
-    return dec_wrap(vm, m);
+    return res;
   }
   if (v_is_int_kind(vm, arg) || v_is_bigint(arg)) return dec_from_int_exact(vm, arg);
   if (v_is_double(arg)) {  // FloatOperation 信号（默认不陷阱；构造器精确转换）

@@ -413,6 +413,11 @@ static void a85_dec(VM& vm, const uint8_t* d, uint32_t n, bool foldspaces,
 
 // ---------------- 模块函数（NativeFn 包装，仅位置参） ----
 
+static Value b_finish_bytes(VM& vm, const std::string& out) {
+  if (out.size() > 0xFFFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "base64 output too large");
+  return v_ptrv(pyl_new_bytes(vm, out.data(), (uint32_t)out.size()));
+}
+
 static Value kb64_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   b_no_kw(vm, kw);
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "base64: b64_encode(data, altchars=None)");
@@ -427,8 +432,9 @@ static Value kb64_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       pyl_error(vm, EXC_VALUE, "altchars must be a 2-byte string");
   }
   std::string out;
+  CxxGuard<std::string> gout(vm, &out);
   b64_enc(d, n, alt, out);
-  return v_ptrv(pyl_new_bytes(vm, out.data(), (uint32_t)out.size()));
+  return b_finish_bytes(vm, out);
 }
 
 static Value kb64_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
@@ -447,8 +453,9 @@ static Value kb64_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       pyl_error(vm, EXC_VALUE, "altchars must be a 2-byte string");
   }
   std::string out;
+  CxxGuard<std::string> gout(vm, &out);
   b64_dec(vm, d, n, alt, strict, out);
-  return v_ptrv(pyl_new_bytes(vm, out.data(), (uint32_t)out.size()));
+  return b_finish_bytes(vm, out);
 }
 
 static Value kb32_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
@@ -463,8 +470,9 @@ static Value kb32_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (an != 32)
     pyl_error(vm, EXC_VALUE, "base64: alphabet must be 32 bytes");
   std::string out;
+  CxxGuard<std::string> gout(vm, &out);
   b32_enc(d, n, alpha, out);
-  return v_ptrv(pyl_new_bytes(vm, out.data(), (uint32_t)out.size()));
+  return b_finish_bytes(vm, out);
 }
 
 static Value kb32_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
@@ -487,8 +495,9 @@ static Value kb32_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       pyl_error(vm, EXC_VALUE, "map01 must be a 1-byte string");
   }
   std::string out;
+  CxxGuard<std::string> gout(vm, &out);
   b32_dec(vm, d, n, alpha, casefold, map01, out);
-  return v_ptrv(pyl_new_bytes(vm, out.data(), (uint32_t)out.size()));
+  return b_finish_bytes(vm, out);
 }
 
 static Value kb16_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
@@ -498,8 +507,9 @@ static Value kb16_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   uint32_t n;
   b_need(vm, ARG(0), &d, &n, "b16_encode");
   std::string out;
+  CxxGuard<std::string> gout(vm, &out);
   b16_enc(d, n, out);
-  return v_ptrv(pyl_new_bytes(vm, out.data(), (uint32_t)out.size()));
+  return b_finish_bytes(vm, out);
 }
 
 static Value kb16_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
@@ -510,8 +520,9 @@ static Value kb16_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   uint32_t n;
   b_need(vm, ARG(0), &d, &n, "b16_decode");
   std::string out;
+  CxxGuard<std::string> gout(vm, &out);
   b16_dec(vm, d, n, casefold, out);
-  return v_ptrv(pyl_new_bytes(vm, out.data(), (uint32_t)out.size()));
+  return b_finish_bytes(vm, out);
 }
 
 static Value kb85_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
@@ -521,8 +532,9 @@ static Value kb85_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   uint32_t n;
   b_need(vm, ARG(0), &d, &n, "b85_encode");
   std::string out;
+  CxxGuard<std::string> gout(vm, &out);
   b85_enc(d, n, out);
-  return v_ptrv(pyl_new_bytes(vm, out.data(), (uint32_t)out.size()));
+  return b_finish_bytes(vm, out);
 }
 
 static Value kb85_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
@@ -532,8 +544,9 @@ static Value kb85_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   uint32_t n;
   b_need(vm, ARG(0), &d, &n, "b85_decode");
   std::string out;
+  CxxGuard<std::string> gout(vm, &out);
   b85_dec(vm, d, n, out);
-  return v_ptrv(pyl_new_bytes(vm, out.data(), (uint32_t)out.size()));
+  return b_finish_bytes(vm, out);
 }
 
 static Value ka85_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
@@ -544,8 +557,9 @@ static Value ka85_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   uint32_t n;
   b_need(vm, ARG(0), &d, &n, "a85_encode");
   std::string out;
+  CxxGuard<std::string> gout(vm, &out);
   a85_enc(d, n, foldspaces, out);
-  return v_ptrv(pyl_new_bytes(vm, out.data(), (uint32_t)out.size()));
+  return b_finish_bytes(vm, out);
 }
 
 static Value ka85_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
@@ -567,8 +581,9 @@ static Value ka85_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     if (p) { ign = p; ign_n = pn; }
   }
   std::string out;
+  CxxGuard<std::string> gout(vm, &out);
   a85_dec(vm, d, n, foldspaces, ign, ign_n, out);
-  return v_ptrv(pyl_new_bytes(vm, out.data(), (uint32_t)out.size()));
+  return b_finish_bytes(vm, out);
 }
 
 static void b_mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {
