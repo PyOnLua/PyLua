@@ -1,0 +1,194 @@
+# json —— JSON 编解码（CPython json/__init__.py 同形前端）
+# Phase A 拆分：原生内核 _json 提供 yyjson 加速的 dumps/loads；本文件补齐流式
+# dump/load、Encoder/Decoder 类与 JSONDecodeError（纯脚本，零 C++ 新增）。
+# 偏差：separators 与 parse_int/parse_float/parse_constant 仅收参不生效；indent
+# 只支持 2/4（内核 yyjson 形状）。
+from _json import dumps as _dumps, loads as _loads
+
+
+class JSONDecodeError(ValueError):
+    def __init__(self, msg, doc='', pos=0):
+        self.msg = msg
+        self.doc = doc
+        self.pos = pos
+        pre = doc[:pos] if isinstance(doc, str) else ''
+        self.lineno = pre.count('\n') + 1
+        self.colno = pos - pre.rfind('\n')
+        ValueError.__init__(self, msg)
+
+
+def dumps(obj, *, skipkeys=False, ensure_ascii=True, check_circular=True,
+          allow_nan=True, cls=None, indent=None, separators=None,
+          default=None, sort_keys=False, **kw):
+    if cls is not None:
+        return cls(**kw).encode(obj)
+    return _dumps(obj, default=default, indent=indent,
+                  ensure_ascii=ensure_ascii, sort_keys=sort_keys)
+
+
+def _walk_hook(obj, object_hook, object_pairs_hook):
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            out[k] = _walk_hook(v, object_hook, object_pairs_hook)
+        if object_pairs_hook is not None:
+            return object_pairs_hook(list(out.items()))
+        if object_hook is not None:
+            return object_hook(out)
+        return out
+    if isinstance(obj, list):
+        out = []
+        for v in obj:
+            out.append(_walk_hook(v, object_hook, object_pairs_hook))
+        return out
+    return obj
+
+
+def _json_error(e, s):
+    msg = str(e)
+    pos = 0
+    k = msg.rfind('at position ')
+    if k >= 0:  # 内核消息尾部 "at position N" → JSONDecodeError.pos
+        t = msg[k + 12:]
+        j = 0
+        while j < len(t) and t[j] >= '0' and t[j] <= '9':
+            j = j + 1
+        if j > 0:
+            pos = int(t[:j])
+    return JSONDecodeError(msg, s if isinstance(s, str) else '', pos)
+
+
+def loads(s, *, cls=None, object_hook=None, parse_float=None, parse_int=None,
+          parse_constant=None, object_pairs_hook=None, **kw):
+    if cls is not None:
+        return cls(object_hook=object_hook, parse_float=parse_float,
+                   parse_int=parse_int, parse_constant=parse_constant,
+                   object_pairs_hook=object_pairs_hook, **kw).decode(s)
+    try:
+        obj = _loads(s)
+    except ValueError as e:
+        raise _json_error(e, s)
+    if object_hook is not None or object_pairs_hook is not None:
+        return _walk_hook(obj, object_hook, object_pairs_hook)
+    return obj
+
+
+def dump(obj, fp, *, skipkeys=False, ensure_ascii=True, check_circular=True,
+         allow_nan=True, cls=None, indent=None, separators=None,
+         default=None, sort_keys=False, **kw):
+    s = dumps(obj, skipkeys=skipkeys, ensure_ascii=ensure_ascii,
+              check_circular=check_circular, allow_nan=allow_nan, cls=cls,
+              indent=indent, separators=separators, default=default,
+              sort_keys=sort_keys, **kw)
+    fp.write(s)
+    return None
+
+
+def load(fp, *, cls=None, object_hook=None, parse_float=None, parse_int=None,
+         parse_constant=None, object_pairs_hook=None, **kw):
+    return loads(fp.read(), cls=cls, object_hook=object_hook,
+                 parse_float=parse_float, parse_int=parse_int,
+                 parse_constant=parse_constant,
+                 object_pairs_hook=object_pairs_hook, **kw)
+
+
+class JSONEncoder:
+    def __init__(self, *, skipkeys=False, ensure_ascii=True,
+                 check_circular=True, allow_nan=True, sort_keys=False,
+                 indent=None, separators=None, default=None, **kw):
+        self.skipkeys = skipkeys
+        self.ensure_ascii = ensure_ascii
+        self.check_circular = check_circular
+        self.allow_nan = allow_nan
+        self.sort_keys = sort_keys
+        self.indent = indent
+        self.separators = separators
+        self.default = default
+
+    def default(self, o):
+        raise TypeError('Object of type %s is not JSON serializable'
+                        % (type(o).__name__,))
+
+    def encode(self, o):
+        return _dumps(o, default=self.default if self.default is not None else None,
+                      indent=self.indent, ensure_ascii=self.ensure_ascii,
+                      sort_keys=self.sort_keys)
+
+    def iterencode(self, o, _one_shot=False):
+        yield self.encode(o)
+
+
+class JSONDecoder:
+    def __init__(self, *, object_hook=None, parse_float=None, parse_int=None,
+                 parse_constant=None, strict=True, object_pairs_hook=None,
+                 **kw):
+        self.object_hook = object_hook
+        self.parse_float = parse_float
+        self.parse_int = parse_int
+        self.parse_constant = parse_constant
+        self.strict = strict
+        self.object_pairs_hook = object_pairs_hook
+
+    def decode(self, s):
+        try:
+            obj = _loads(s)
+        except ValueError as e:
+            raise _json_error(e, s)
+        if self.object_hook is not None or self.object_pairs_hook is not None:
+            return _walk_hook(obj, self.object_hook, self.object_pairs_hook)
+        return obj
+
+    def raw_decode(self, s, idx=0):
+        n = len(s)
+        i = idx
+        while i < n and s[i] in ' \t\n\r':
+            i = i + 1
+        if i >= n:
+            raise JSONDecodeError('Expecting value', s, i)
+        start = i
+        if s[i] == '"':
+            i = i + 1
+            while i < n:
+                c = s[i]
+                if c == '\\':
+                    i = i + 2
+                elif c == '"':
+                    i = i + 1
+                    break
+                else:
+                    i = i + 1
+            end = i
+        elif s[i] == '[' or s[i] == '{':
+            depth = 0
+            instr = False
+            esc = False
+            while i < n:
+                c = s[i]
+                if instr:
+                    if esc:
+                        esc = False
+                    elif c == '\\':
+                        esc = True
+                    elif c == '"':
+                        instr = False
+                else:
+                    if c == '"':
+                        instr = True
+                    elif c == '[' or c == '{':
+                        depth = depth + 1
+                    elif c == ']' or c == '}':
+                        depth = depth - 1
+                        if depth == 0:
+                            i = i + 1
+                            break
+                i = i + 1
+            end = i
+        else:
+            while i < n and s[i] not in ' \t\n\r,]}':
+                i = i + 1
+            end = i
+        return (self.decode(s[start:end]), end)
+
+
+Encoder = JSONEncoder
+Decoder = JSONDecoder
