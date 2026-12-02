@@ -1,0 +1,316 @@
+# time —— 时间访问与转换（CPython time.py / time 模块同形前端）
+# Phase A 拆分：原生内核 _time 提供系统调用与 libc 日期底座（time/clock/monotonic/
+# sleep/localtime/gmtime/mktime/strftime，日期以 9 元组交换）；本文件提供真
+# struct_time 类型、strptime 解析、asctime/ctime（脚本层纯计算）。
+# 偏差：struct_time 兼容既有引擎口径，支持短键字符串下标（g['year']）；CPython 只收
+# 整数/切片。tm_zone 恒 None、tm_gmtoff 恒 0。
+import _time
+from _time import time, clock, monotonic, sleep
+
+_FIELDS = ('tm_year', 'tm_mon', 'tm_mday', 'tm_hour', 'tm_min', 'tm_sec',
+           'tm_wday', 'tm_yday', 'tm_isdst')
+# 既有引擎口径的短键（旧 localtime/gmtime 返回 dict 时使用）
+_ALIAS = {'year': 'tm_year', 'month': 'tm_mon', 'day': 'tm_mday',
+          'hour': 'tm_hour', 'minute': 'tm_min', 'second': 'tm_sec',
+          'wday': 'tm_wday', 'yday': 'tm_yday', 'isdst': 'tm_isdst'}
+
+
+class struct_time:
+    """时间元组（CPython time.struct_time 同形）：9 字段序列 + 属性访问。"""
+    n_fields = 11
+    n_sequence_fields = 9
+    n_unnamed_fields = 0
+
+    def __init__(self, seq):
+        t = tuple(seq)
+        if len(t) < 9:
+            raise TypeError('struct_time expects a 9-sequence')
+        self.tm_year = t[0]
+        self.tm_mon = t[1]
+        self.tm_mday = t[2]
+        self.tm_hour = t[3]
+        self.tm_min = t[4]
+        self.tm_sec = t[5]
+        self.tm_wday = t[6]
+        self.tm_yday = t[7]
+        self.tm_isdst = t[8]
+        self.tm_zone = None
+        self.tm_gmtoff = 0
+
+    def _seq(self):
+        return (self.tm_year, self.tm_mon, self.tm_mday, self.tm_hour,
+                self.tm_min, self.tm_sec, self.tm_wday, self.tm_yday,
+                self.tm_isdst)
+
+    def __len__(self):
+        return 9
+
+    def __iter__(self):
+        return iter(self._seq())
+
+    def __getitem__(self, i):
+        if isinstance(i, str):
+            name = _ALIAS.get(i, i)
+            if name in _FIELDS:
+                return getattr(self, name)
+            raise KeyError(i)
+        return self._seq()[i]
+
+    def __eq__(self, other):
+        if isinstance(other, struct_time):
+            return self._seq() == other._seq()
+        if isinstance(other, tuple):
+            return self._seq() == other
+        return False
+
+    def __ne__(self, other):
+        return not self.__eq__(other)
+
+    def __hash__(self):
+        return hash(self._seq())
+
+    def __repr__(self):
+        return ('time.struct_time(tm_year=%d, tm_mon=%d, tm_mday=%d, '
+                'tm_hour=%d, tm_min=%d, tm_sec=%d, tm_wday=%d, tm_yday=%d, '
+                'tm_isdst=%d)' %
+                (self.tm_year, self.tm_mon, self.tm_mday, self.tm_hour,
+                 self.tm_min, self.tm_sec, self.tm_wday, self.tm_yday,
+                 self.tm_isdst))
+
+
+def _wrap(seq):
+    return struct_time(seq)
+
+
+def _as_seq(t):
+    if isinstance(t, struct_time):
+        return t._seq()
+    return tuple(t)
+
+
+def localtime(secs=None):
+    if secs is None:
+        return _wrap(_time.localtime())
+    return _wrap(_time.localtime(secs))
+
+
+def gmtime(secs=None):
+    if secs is None:
+        return _wrap(_time.gmtime())
+    return _wrap(_time.gmtime(secs))
+
+
+def mktime(t):
+    return _time.mktime(_as_seq(t))
+
+
+def strftime(format, t=None):
+    if t is None:
+        return _time.strftime(format, _time.localtime())
+    return _time.strftime(format, _as_seq(t))
+
+
+_DAY_ABBR = ('Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun')
+_MON_ABBR = ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+             'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec')
+
+
+def asctime(t=None):
+    if t is None:
+        t = localtime()
+    elif not isinstance(t, struct_time):
+        t = struct_time(t)
+    return '%s %s %2d %02d:%02d:%02d %04d' % (
+        _DAY_ABBR[t.tm_wday], _MON_ABBR[t.tm_mon - 1], t.tm_mday,
+        t.tm_hour, t.tm_min, t.tm_sec, t.tm_year)
+
+
+def ctime(secs=None):
+    return asctime(localtime(secs))
+
+
+# ---------------- strptime（纯脚本解析；常用指令集） ----------------
+_WS = ' \t\n\r\x0b\x0c'
+_DAY_FULL = ('monday', 'tuesday', 'wednesday', 'thursday', 'friday',
+             'saturday', 'sunday')
+_MON_FULL = ('january', 'february', 'march', 'april', 'may', 'june', 'july',
+             'august', 'september', 'october', 'november', 'december')
+
+
+def _days_from_civil(y, m, d):
+    # Howard Hinnant days_from_civil：1970-01-01 = 0
+    y = y - (1 if m <= 2 else 0)
+    era = (y if y >= 0 else y - 399) // 400
+    yoe = y - era * 400
+    doy = (153 * (m + (-3 if m > 2 else 9)) + 2) // 5 + d - 1
+    doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
+    return era * 146097 + doe - 719468
+
+
+def _civil_from_days(z):
+    # Howard Hinnant civil_from_days（_days_from_civil 的逆；%j 反解月/日）
+    z = z + 719468
+    era = (z if z >= 0 else z - 146096) // 146097
+    doe = z - era * 146097
+    yoe = (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365
+    y = yoe + era * 400
+    doy = doe - (365 * yoe + yoe // 4 - yoe // 100)
+    mp = (5 * doy + 2) // 153
+    d = doy - (153 * mp + 2) // 5 + 1
+    m = mp + (3 if mp < 10 else -9)
+    return (y + (1 if m <= 2 else 0), m, d)
+
+
+def _take_digits(s, i, maxd):
+    j = i
+    while j < len(s) and j - i < maxd and s[j] >= '0' and s[j] <= '9':
+        j = j + 1
+    if j == i:
+        raise ValueError('time data does not match format')
+    return int(s[i:j]), j
+
+
+def _take_alpha(s, i):
+    j = i
+    while j < len(s) and s[j].isalpha():
+        j = j + 1
+    return s[i:j].lower(), j
+
+
+def _skip_ws(s, i):
+    while i < len(s) and s[i] in _WS:
+        i = i + 1
+    return i
+
+
+def _name_index(name, full, abbr):
+    for k in range(len(full)):
+        if name == full[k] or name == abbr[k].lower():
+            return k
+    return -1
+
+
+def _strptime(string, format):
+    y, mo, d, hh, mm, ss = 1900, 1, 1, 0, 0, 0
+    wd, yd = -1, -1
+    has_mon = False
+    has_mday = False
+    hour12 = False
+    pm = False
+    i = 0
+    j = 0
+    n = len(format)
+    while j < n:
+        c = format[j]
+        if c != '%':
+            if c in _WS:
+                while j < n and format[j] in _WS:
+                    j = j + 1
+                i = _skip_ws(string, i)
+            else:
+                if i >= len(string) or string[i] != c:
+                    raise ValueError('time data does not match format')
+                i = i + 1
+                j = j + 1
+            continue
+        j = j + 1
+        if j >= n:
+            raise ValueError("stray %% in format %r" % (format,))
+        f = format[j]
+        j = j + 1
+        if f == 'Y':
+            y, i = _take_digits(string, i, 4)
+        elif f == 'y':
+            v, i = _take_digits(string, i, 2)
+            y = 1900 + v if v >= 69 else 2000 + v
+        elif f == 'm':
+            mo, i = _take_digits(string, i, 2)
+            has_mon = True
+        elif f == 'd':
+            d, i = _take_digits(string, i, 2)
+            has_mday = True
+        elif f == 'H':
+            hh, i = _take_digits(string, i, 2)
+        elif f == 'I':
+            hh, i = _take_digits(string, i, 2)
+            hour12 = True
+        elif f == 'M':
+            mm, i = _take_digits(string, i, 2)
+        elif f == 'S':
+            ss, i = _take_digits(string, i, 2)
+        elif f == 'j':
+            yd, i = _take_digits(string, i, 3)
+        elif f == 'w':
+            wd, i = _take_digits(string, i, 1)
+        elif f == 'f':
+            v, i = _take_digits(string, i, 6)  # 微秒：time 层忽略
+        elif f == 'a' or f == 'A':
+            name, i = _take_alpha(string, i)
+            k = _name_index(name, _DAY_FULL, _DAY_ABBR)
+            if k < 0:
+                raise ValueError('time data does not match format')
+            wd = k
+        elif f == 'b' or f == 'B':
+            name, i = _take_alpha(string, i)
+            k = _name_index(name, _MON_FULL, _MON_ABBR)
+            if k < 0:
+                raise ValueError('time data does not match format')
+            mo = k + 1
+            has_mon = True
+        elif f == 'p':
+            name, i = _take_alpha(string, i)
+            if name == 'pm':
+                pm = True
+            elif name == 'am':
+                pm = False
+            else:
+                raise ValueError('time data does not match format')
+        elif f == 'z':
+            # ±HHMM / ±HH:MM / Z：解析并忽略（struct_time 无偏移字段）
+            if i < len(string) and (string[i] == 'Z' or string[i] == 'z'):
+                i = i + 1
+            elif i < len(string) and (string[i] == '+' or string[i] == '-'):
+                i = i + 1
+                v, i = _take_digits(string, i, 2)
+                if i < len(string) and string[i] == ':':
+                    i = i + 1
+                v, i = _take_digits(string, i, 2)
+            else:
+                raise ValueError('time data does not match format')
+        elif f == 'Z':
+            if i < len(string) and string[i].isalpha():
+                name, i = _take_alpha(string, i)
+        elif f == '%':
+            if i >= len(string) or string[i] != '%':
+                raise ValueError('time data does not match format')
+            i = i + 1
+        else:
+            raise ValueError("'%%%s' is a bad directive in format" % (f,))
+    if i != len(string):
+        raise ValueError("unconverted data remains: %s" % (string[i:],))
+    if hour12:
+        if hh < 1 or hh > 12:
+            raise ValueError('hour must be in 0..23')
+        if pm:
+            hh = hh + 12 if hh < 12 else 12
+        elif hh == 12:
+            hh = 0
+    if yd >= 1 and not has_mon and not has_mday:  # %j 反解月/日（CPython _strptime 同）
+        y, mo, d = _civil_from_days(_days_from_civil(y, 1, 1) + yd - 1)
+    if y < 1 or y > 9999 or mo < 1 or mo > 12 or d < 1 or d > 31:
+        raise ValueError('time data does not match format')
+    if hh < 0 or hh > 23 or mm < 0 or mm > 59 or ss < 0 or ss > 61:
+        raise ValueError('time data does not match format')
+    days = _days_from_civil(y, mo, d)
+    if wd < 0:
+        wd = (days + 3) % 7
+    if yd < 0:
+        yd = days - _days_from_civil(y, 1, 1) + 1
+    return struct_time((y, mo, d, hh, mm, ss, wd, yd, -1))
+
+
+def strptime(string, format):
+    if not isinstance(string, str) or not isinstance(format, str):
+        raise TypeError('strptime() argument 1 must be str, not %s' %
+                        (type(string).__name__,))
+    return _strptime(string, format)

@@ -1,0 +1,19 @@
+struct_time 9 11 9 0
+2023 11 14 22 13 20 1 318 0
+2023 0 0 (2023, 11, 14) 318
+True False False
+time.struct_time(tm_year=2023, tm_mon=11, tm_mday=14, tm_hour=22, tm_min=13, tm_sec=20, tm_wday=1, tm_yday=318, tm_isdst=0)
+2023-11-14 22:13:20
+%Y 318
+Tue Nov 14 22:13:20 2023
+True
+True
+time.struct_time(tm_year=2023, tm_mon=11, tm_mday=14, tm_hour=22, tm_min=13, tm_sec=20, tm_wday=1, tm_yday=318, tm_isdst=-1)
+True 1
+23 5
+time.struct_time(tm_year=2023, tm_mon=11, tm_mday=14, tm_hour=0, tm_min=0, tm_sec=0, tm_wday=1, tm_yday=318, tm_isdst=-1)
+2023 11 14
+time.struct_time(tm_year=1900, tm_mon=1, tm_mday=1, tm_hour=0, tm_min=0, tm_sec=0, tm_wday=0, tm_yday=1, tm_isdst=-1)
+ValueError month
+ValueError trailing
+TypeError

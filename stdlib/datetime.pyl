@@ -269,8 +269,10 @@ class datetime:
         return timedelta(microseconds=self.tzinfo._offset)
     def timestamp(self):
         if self.tzinfo is None:
-            return time.mktime(self.year, self.month, self.day, self.hour,
-                               self.minute, self.second) + self.microsecond / 1000000
+            # CPython：mktime 收 9 元组（time 拆分后与 CPython 同签名）
+            return time.mktime((self.year, self.month, self.day,
+                                self.hour, self.minute, self.second,
+                                0, 1, -1)) + self.microsecond / 1000000
         return self._total_us() / 1000000
     def weekday(self):
         return (_days_from_civil(self.year, self.month, self.day) + 3) % 7

@@ -1,0 +1,43 @@
+# 509_time_struct（Phase A time 拆分）：struct_time 真类型、strftime / strptime /
+# asctime / ctime。期望输出取自 CPython 3.15.2（gmtime 用 UTC 固定时间戳，排除时区影响）。
+import time
+
+g = time.gmtime(1700000000)
+print(type(g).__name__, len(g), g.n_fields, g.n_sequence_fields, g.n_unnamed_fields)
+print(g.tm_year, g.tm_mon, g.tm_mday, g.tm_hour, g.tm_min, g.tm_sec,
+      g.tm_wday, g.tm_yday, g.tm_isdst)
+print(g[0], g[8], g[-1], g[:3], tuple(g)[7])
+print(g == tuple(g), g == list(tuple(g)), g == (1, 2))
+print(repr(g))
+print(time.strftime('%Y-%m-%d %H:%M:%S', g))
+print(time.strftime('%%Y %j', g))
+print(time.asctime(g))
+print(time.ctime(0) == time.asctime(time.localtime(0)))
+
+x = 1700000000
+print(int(time.mktime(time.localtime(x))) == x)
+
+s1 = time.strptime('2023-11-14 22:13:20', '%Y-%m-%d %H:%M:%S')
+print(repr(s1))
+s2 = time.strptime('Tue Nov 14 22:13:20 2023', '%a %b %d %H:%M:%S %Y')
+print(s2 == s1, s2.tm_wday)
+s3 = time.strptime('11:05 PM', '%I:%M %p')
+print(s3.tm_hour, s3.tm_min)
+s4 = time.strptime('2023 318', '%Y %j')
+print(repr(s4))
+s5 = time.strptime('23-11-14 +0800', '%y-%m-%d %z')
+print(s5.tm_year, s5.tm_mon, s5.tm_mday)
+print(repr(time.strptime('', '')))
+
+try:
+    time.strptime('2023-13-01', '%Y-%m-%d')
+except ValueError:
+    print('ValueError month')
+try:
+    time.strptime('2023-11-14x', '%Y-%m-%d')
+except ValueError:
+    print('ValueError trailing')
+try:
+    time.strptime(1, 2)
+except TypeError:
+    print('TypeError')
