@@ -240,6 +240,7 @@ static Value zn_compress(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     for (int i = 0; i < 4; i++) gz.push_back((char)((dn32 >> (8 * i)) & 0xff));
     out.swap(gz);
   }
+  if (out.size() > 0xFFFFFFFFull) zthrow(vm, "compressed output too large");
   return v_ptrv(pyl_new_bytes(vm, out.data(), (uint32_t)out.size()));
 }
 
@@ -267,6 +268,7 @@ static Value zn_decompress(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   } else {
     zthrow(vm, "invalid wbits value %lld", (long long)wbits);  // CPython 亦 zlib.error
   }
+  if (out.size() > 0xFFFFFFFFull) zthrow(vm, "compressed output too large");
   return v_ptrv(pyl_new_bytes(vm, out.data(), (uint32_t)out.size()));
 }
 

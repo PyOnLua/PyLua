@@ -250,7 +250,7 @@ enum VMTypeFlags : uint32_t {
   TF_CUSTOM_SETATTR = 2,  // MRO 里有 object 之外的 __setattr__（按 hook_epoch 缓存）
   TF_CUSTOM_DELATTR = 4,  // MRO 里有 object 之外的 __delattr__（按 hook_epoch 缓存）
 };
-struct Instance { GCObject h; Type* type; Dict* attrs; uint32_t attrs_version; Value payload; void* host; };
+struct Instance { GCObject h; Type* type; Dict* attrs; uint32_t attrs_version; Value payload; void* host; Type* host_type; };
 struct Module   { GCObject h; Str* name; Dict* globals; };
 struct Iter     { GCObject h; Value src; int64_t pos; uint64_t gen; };
 struct NatIter  { GCObject h; uint8_t kind;   // 1=map 2=filter 3=zip 4=callable 5=enumerate 6=reversed
@@ -555,6 +555,7 @@ struct VM {
   uint32_t inl_n;
   InlineResume inl_pool[16];
   uint32_t call_depth_max;
+  uint32_t cmp_depth;            // pyl_eq / pyl_cmp / pyl_hash 容器递归深度护栏
                                   // 调用尾闸门据此判定——采样以安全点为节拍，启用期不得跳过
   char scratch[2][96];           // 类型名等临时缓冲
   uint8_t scratch_i;
@@ -597,7 +598,12 @@ void  vm_bootstrap(VM& vm);                    // 方法表 + 标准库 + prelud
 void* gc_alloc(VM& vm, TypeTag tt, size_t size);        // 创建即入保活表（内存管理 §5.7）
 void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size);    // 不入表：产物立即写回栈 / 容器，其间没有 GC 点
 void  gc_keep_push(VM& vm, GCObject* o);                // 入表（容量不足先留位，失败抛预置 MemoryError）
-void  gc_barrier(VM& vm, GCObject* holder, Value v);      // 容器写入屏障
+void  gc_barrier_slow(VM& vm, GCObject* holder, GCObject* child);  // 写屏障慢路径
+inline void gc_barrier(VM& vm, GCObject* holder, Value v) {        // 容器写入屏障（内联快判）
+  if (!v_is_ptr(v)) return;
+  if (vm.gc.phase != GCS_PROPAGATE && !gc_is_old(holder)) return;
+  gc_barrier_slow(vm, holder, v_ptr(v));
+}
 void  gc_check(VM& vm);                        // 分配点后触发（压测/分代/步进）
 void  gc_check_tail(VM& vm);                   // 调度循环指令尾专用：先把保活表截到当前层水位，再 gc_check
 void  gc_full(VM& vm);                         // 完整 STW 回收
@@ -1113,6 +1119,8 @@ void   pyl_aio_poll_take(VM& vm, int timeout_ms, List* out);  // poll+取事件�
 void*  pyl_aio_warm(VM& vm);
 void*  pyl_aio_wake_handle(VM& vm);  // 本 VM 的唤醒句柄；未 warm 过返回 nullptr
 bool   pyl_aio_wake(void* wake_handle);
+void   pyl_aio_wake_ref(void* wake_handle);
+void   pyl_aio_wake_unref(void* wake_handle);
 void   pyl_aio_destroy(VM& vm);
 
 // 同步（阻塞）socket 底座与 async 族隔离：不经 AioState/IOCP，fd 恒阻塞

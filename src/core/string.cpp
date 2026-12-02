@@ -85,12 +85,12 @@ Str* pyl_str_new(VM& vm, const char* p, uint32_t n, bool intern) {
   uint32_t hash = str_hash(p, n);
   if (intern || n <= 40) {
     if (Str* s = strtab_find(vm, hash, p, n)) return s;
-    if (vm.strtab_cap == 0 || vm.strtab_used * 4 >= vm.strtab_cap * 3) strtab_grow(vm);
+    if (vm.strtab_cap == 0 || (uint64_t)vm.strtab_used * 4 >= (uint64_t)vm.strtab_cap * 3) strtab_grow(vm);
     Str* s = (Str*)gc_alloc(vm, T_STR, sizeof(Str) + n + 1);
     s->hash = hash;
     s->h.marked |= GC_HASH_OK;  // 建时已算哈希：免首次 pyl_hash 重算
     s->len = n;
-    memcpy(s->data, p, n);
+    if (n) memcpy(s->data, p, n);
     s->data[n] = 0;
     s->h.marked |= GC_INTERNED;
     uint32_t j = strtab_probe(vm, hash);
@@ -103,7 +103,7 @@ Str* pyl_str_new(VM& vm, const char* p, uint32_t n, bool intern) {
   s->hash = hash;
   s->h.marked |= GC_HASH_OK;
   s->len = n;
-  memcpy(s->data, p, n);
+  if (n) memcpy(s->data, p, n);
   s->data[n] = 0;
   return s;
 }
@@ -148,7 +148,7 @@ Str* pyl_str_raw(VM& vm, const char* p, uint32_t n) {
   Str* s = (Str*)gc_alloc(vm, T_STR, sizeof(Str) + n + 1);
   s->hash = 0;
   s->len = n;
-  memcpy(s->data, p, n);
+  if (n) memcpy(s->data, p, n);
   s->data[n] = 0;
   return s;
 }

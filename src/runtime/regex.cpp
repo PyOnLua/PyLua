@@ -311,8 +311,12 @@ struct RParser {
           pos += 2;  // ?(
           uint32_t gid = 0;
           if (peekc() >= '1' && peekc() <= '9') {
-            while (peekc() >= '0' && peekc() <= '9') gid = gid * 10 + (uint32_t)(p[pos++] - '0');
-            if (gid > ngroups) return fail("invalid group reference in conditional");
+            uint64_t g64 = 0;
+            while (peekc() >= '0' && peekc() <= '9') {
+              g64 = g64 * 10 + (uint64_t)(p[pos++] - '0');
+              if (g64 > ngroups) return fail("invalid group reference in conditional");
+            }
+            gid = (uint32_t)g64;
           } else {  // 命名组（须已定义——CPython 语义）
             std::string nm;
             while (peekc() != -1 && peekc() != ')' && nm.size() < 64)
@@ -374,6 +378,7 @@ struct RParser {
           return fail("unknown extension (?…");
         }
       }
+      if (ngroups >= 65535) return fail("too many capturing groups");
       return group_body(out, ++ngroups, true);  // 普通捕获组
     }
     if (c == '[') { pos++; return parse_class(out); }
@@ -431,6 +436,7 @@ struct RParser {
         return fail("bad character in group name");
     for (auto& np : names)
       if (np.first == name) return fail("redefinition of group name '" + name + "'");
+    if (ngroups >= 65535) return fail("too many capturing groups");
     uint32_t gidx = ++ngroups;
     names.push_back({name, gidx});
     return group_body(out, gidx, true);
@@ -1805,19 +1811,19 @@ static int64_t opt_group_idx(VM& vm, uint32_t args_base, int nargs) {
 static Value mm_start(VM& vm, uint32_t args_base, int nargs, Dict*) {
   ReMatch* m = as_match(vm, MSELF);
   int64_t g = opt_group_idx(vm, args_base, nargs);
-  if (g < 0 || (uint32_t)g > m->ngrp) pyl_error(vm, EXC_INDEX, "no such group");
+  if (g < 0 || g > (int64_t)m->ngrp) pyl_error(vm, EXC_INDEX, "no such group");
   return pyl_int(vm, m->spans[2 * (uint32_t)g]);
 }
 static Value mm_end(VM& vm, uint32_t args_base, int nargs, Dict*) {
   ReMatch* m = as_match(vm, MSELF);
   int64_t g = opt_group_idx(vm, args_base, nargs);
-  if (g < 0 || (uint32_t)g > m->ngrp) pyl_error(vm, EXC_INDEX, "no such group");
+  if (g < 0 || g > (int64_t)m->ngrp) pyl_error(vm, EXC_INDEX, "no such group");
   return pyl_int(vm, m->spans[2 * (uint32_t)g + 1]);
 }
 static Value mm_span(VM& vm, uint32_t args_base, int nargs, Dict*) {
   ReMatch* m = as_match(vm, MSELF);
   int64_t g = opt_group_idx(vm, args_base, nargs);
-  if (g < 0 || (uint32_t)g > m->ngrp) pyl_error(vm, EXC_INDEX, "no such group");
+  if (g < 0 || g > (int64_t)m->ngrp) pyl_error(vm, EXC_INDEX, "no such group");
   Value kv[2] = {pyl_int(vm, m->spans[2 * (uint32_t)g]), pyl_int(vm, m->spans[2 * (uint32_t)g + 1])};
   return v_ptrv(pyl_new_tuple(vm, kv, 2));
 }

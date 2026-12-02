@@ -362,6 +362,9 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
       }
       // 剥离高位零肢：防止畸形 .plc 构造 limbs=[0] 破坏 BigInt 规范不变量
       while (!ks[i].bi.empty() && ks[i].bi.back() == 0) ks[i].bi.pop_back();
+    } else {
+      r.bad = true;
+      break;
     }
   }
   // 嵌套 Proto（流式顺序：先于 upvals）
@@ -482,6 +485,7 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
   // VM 运行时只校验 LOADK/CLOSURE/属性名；upvalue 与跳转目标缺失校验会让畸形 .plc 越界。
   for (uint32_t i = 0; i < ncode; i++) {
     Instruction inst = code[i];
+    if (i_op(inst) >= OP_COUNT) return nullptr;
     switch ((Op)i_op(inst)) {
       case OP_LOADK: case OP_GETGLOBAL: case OP_SETGLOBAL:
         if (i_bx(inst) >= nk) return nullptr;

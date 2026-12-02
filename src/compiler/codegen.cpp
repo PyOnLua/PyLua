@@ -1584,6 +1584,7 @@ struct Codegen {
     if (!p->k) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }
     p->nk = (uint32_t)fs->k.size();
     memcpy(p->k, fs->k.data(), fs->k.size() * sizeof(Value));
+    if (fs->protos.size() > 0xFFFFu) { *fs->err = {fs->cur_line, "too many nested functions"}; return nullptr; }
     p->protos = (Proto**)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->protos.size() + 1) * sizeof(Proto*));
     if (!p->protos) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }
     p->nprotos = (uint16_t)fs->protos.size();
@@ -1608,6 +1609,7 @@ struct Codegen {
     p->nkwonly = (uint8_t)kwonly_names.size();
     memcpy(p->kwonly_names, kwonly_names.data(), kwonly_names.size() * sizeof(Str*));
     p->nposonly = (uint8_t)nposonly;
+    if (fs->tryb.size() > 0xFFFFu) { *fs->err = {fs->cur_line, "too many try blocks"}; return nullptr; }
     p->tryb = (TryBlock*)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->tryb.size() + 1) * sizeof(TryBlock));
     if (!p->tryb) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }
     p->ntry = (uint16_t)fs->tryb.size();

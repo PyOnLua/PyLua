@@ -309,8 +309,9 @@ static const char* const SRC_EXTS[] = {".pyl", ".py"};
 
 // 名字可寻性探测：七形态存在性（文件级，不读内容不执行）——父包先行判定用。
 static bool module_locatable(VM& vm, const std::vector<std::string>& roots, const std::string& rel) {
-  const std::string cands[7] = { rel + ".pyl", rel + ".py", rel + ".plc", rel + ".pil",
-                                 rel + "/__init__.pyl", rel + "/__init__.py", rel + "/__init__.plc" };
+  std::vector<std::string> cands = { rel + ".pyl", rel + ".py", rel + ".plc", rel + ".pil",
+                                   rel + "/__init__.pyl", rel + "/__init__.py", rel + "/__init__.plc" };
+  CxxGuard<std::vector<std::string>> gcands(vm, &cands);
   for (auto& r : roots) {  // nokeep: zip 查找 / 读取不跑用户代码（分类器保守判重入）
     bool z = is_plz_root(r);
     for (const auto& c : cands) {  // nokeep: zip 查找不跑用户代码（分类器保守判重入）
@@ -526,7 +527,9 @@ Module* pyl_import_module(VM& vm, Str* name) {
       Value pv;
       bool cached = dict_get_str(vm, vm.modules, pkey, &pv) &&
                     v_is_ptr(pv) && v_ptr(pv)->tt == T_MODULE;
-      if (!cached && module_locatable(vm, roots, dots_to_rel(parent.data(), (uint32_t)parent.size())))
+      std::string rel = dots_to_rel(parent.data(), (uint32_t)parent.size());
+      CxxGuard<std::string> grel(vm, &rel);
+      if (!cached && module_locatable(vm, roots, rel))
         pyl_import_module(vm, pkey);
       else if (!cached) {
         // embed 构建：父段是内嵌标准库的懒载模块（os 等——无磁盘文件时七形态均不可寻）→ 经内嵌回退通道导入，下方"父属性即子模块"检查才看得到 os.path。

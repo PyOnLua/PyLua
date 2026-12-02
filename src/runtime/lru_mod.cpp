@@ -78,6 +78,21 @@ Value lru_make_key(VM& vm, uint32_t args_base, int nargs, Dict* kw, bool typed) 
 
 }  // namespace
 
+struct LruSlotRollback {
+  LruCache* c;
+  int32_t slot;
+  Value key;
+  ~LruSlotRollback() {
+    if (c && slot >= 0 && (uint32_t)slot < c->cap && c->slots[slot].key == key) {
+      c->slots[slot].key = c->slots[slot].val = VAL_UNDEF;
+      c->slots[slot].prev = -1;
+      c->slots[slot].next = c->free_head;
+      if (c->free_head >= 0) c->slots[c->free_head].prev = slot;
+      c->free_head = slot;
+    }
+  }
+};
+
 // precall 的 T_LRU 分派目标：func_idx 槽 = wrapper（栈根），实参自 func_idx+1
 Value lru_call(VM& vm, uint32_t func_idx, int nargs, Dict* kw) {
   LruCache* c = (LruCache*)v_ptr(vm.co->stack[func_idx]);
@@ -132,10 +147,13 @@ Value lru_call(VM& vm, uint32_t func_idx, int nargs, Dict* kw) {
   if (c->free_head >= 0) c->slots[c->free_head].prev = -1;
   c->slots[slot].key = key;
   c->slots[slot].val = r;
+  LruSlotRollback rb{c, slot, key};
+  CxxGuard<LruSlotRollback> grb(vm, &rb);
   // 槽位数组不被 GC 遍历持有者单独登记：老年代缓存写幼年键/值须补写屏障（否则下轮 minor 误收）
   gc_barrier(vm, (GCObject*)c, key);
   gc_barrier(vm, (GCObject*)c, r);
   dict_set(vm, c->map, key, v_int48(slot));  // 槽下标恒 < 2^31；先入 map 再连链防 dict_set 内重入 cache_clear() 毁链
+  rb.c = nullptr;
   if (c->slots[slot].key == key) {
     lru_link_tail(c, slot);
     c->count++;
@@ -161,10 +179,12 @@ static Value n_lru_make(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   c->maxsize = maxsize;
   c->typed = typed ? 1 : 0;
   c->hits = c->misses = 0;
-  c->map = pyl_new_dict(vm);
+  c->map = nullptr;  // R11：在下次可失败分配前清零全部引用与裸指针字段
   c->slots = nullptr;
   c->cap = c->count = 0;
   c->head = c->tail = c->free_head = -1;
+  c->map = pyl_new_dict(vm);
+  gc_barrier(vm, (GCObject*)c, v_ptrv(c->map));
   return v_ptrv(c);
 }
 

@@ -87,7 +87,10 @@ static void wake_add(std::vector<void*>& v, void* h) {
   v.push_back(h);
 }
 static void wake_take(std::vector<void*>& v, std::vector<void*>& out) {
-  out.insert(out.end(), v.begin(), v.end());
+  for (void* h : v) {  // nokeep: 纯原子引用计数，不涉 VM/GC
+    pyl_aio_wake_ref(h);
+    out.push_back(h);
+  }
   v.clear();
 }
 
@@ -221,7 +224,7 @@ static void thread_body(std::string mod, std::string qual, std::string args_ser,
       ti->done = true;
       wake_take(ti->wait_wakes, wakes);
       // 写端生命周期解绑：曾绑定且归零 → 排空存量后读者得 EOF
-      for (int cid : cids) {
+      for (int cid : cids) {  // nokeep: 锁内纯 C++ 向量操作与原子引用计数，无 VM/GC
         if (ChanImpl* c = chan_find(cid)) {
           if (c->writers > 0) c->writers--;
           if (c->writers == 0 && c->ever_bound && c->q.empty())
@@ -246,7 +249,7 @@ static void thread_body(std::string mod, std::string qual, std::string args_ser,
   }
   g_thread_cv.notify_all();
   g_chan_cv.notify_all();  // 同步 recv 等待者（EOF 可取）
-  for (void* wk : wakes) pyl_aio_wake(wk);
+  for (void* wk : wakes) { pyl_aio_wake(wk); pyl_aio_wake_unref(wk); }  // nokeep: 纯 OS 唤醒与原子释放，无 VM/GC
 }
 
 // 原生线程创建：返回错误码而非 std::thread 的异常终止；失败路径可回滚 writers/refs
@@ -303,13 +306,16 @@ static Value n_channel(VM& vm, uint32_t ab, int nargs, Dict*) {
   int64_t cap = 0;
   if (nargs >= 1 && !v_as_int64(vm, TARG(0), &cap))
     pyl_error(vm, EXC_TYPE, "channel cap must be int");
-  int cid;
+  Channel* ch = (Channel*)gc_alloc(vm, T_CHANNEL, sizeof(Channel));
+  ch->cid = 0;  // 先分配再加锁，防 gc_alloc OOM 泄漏 ChanImpl 及与 n_wrap 的竞态
   { std::lock_guard<std::mutex> g(g_m);
-    cid = g_next_id++;
+    int cid = g_next_id++;
     ChanImpl* c = new ChanImpl();
     c->cap = (size_t)(cap > 0 ? cap : 0);
-    g_chans[cid] = c; }
-  return mk_chan_handle(vm, cid);
+    c->refs = 1;
+    g_chans[cid] = c;
+    ch->cid = cid; }
+  return v_ptrv(ch);
 }
 
 static Value n_wrap(VM& vm, uint32_t ab, int nargs, Dict*) {
@@ -371,7 +377,7 @@ static Value n_send(VM& vm, uint32_t ab, int nargs, Dict*) {
   }
   if (rc == 0) {
     g_chan_cv.notify_all();  // 唤醒（有界）发送方与接收方
-    for (void* w : wakes) pyl_aio_wake(w);
+    for (void* w : wakes) { pyl_aio_wake(w); pyl_aio_wake_unref(w); }  // nokeep: 纯 OS 唤醒与原子释放，无 VM/GC  // nokeep: 纯 OS 唤醒与原子释放，无 VM/GC
     return VAL_TRUE;
   }
   if (rc == 2) {
@@ -437,7 +443,7 @@ static Value n_close(VM& vm, uint32_t ab, int nargs, Dict*) {
       wake_take(c->wait_wakes, wakes);
     } }
   g_chan_cv.notify_all();
-  for (void* w : wakes) pyl_aio_wake(w);
+  for (void* w : wakes) { pyl_aio_wake(w); pyl_aio_wake_unref(w); }  // nokeep: 纯 OS 唤醒与原子释放，无 VM/GC
   return VAL_NONE;
 }
 
@@ -493,11 +499,11 @@ static Value n_spawn(VM& vm, uint32_t ab, int nargs, Dict*) {
       spawn_fail = true;
       st = nullptr;  // thread_create 已释放
       // 回滚：写端计数/引用/绑定标记与注册表项（旧版创建失败后 writers 永久锁死）
-      for (auto& pe : prev_ever)
-        if (ChanImpl* c = chan_find(pe.first)) {
+      for (auto it = prev_ever.rbegin(); it != prev_ever.rend(); ++it)
+        if (ChanImpl* c = chan_find(it->first)) {
           if (c->writers > 0) c->writers--;
           if (c->refs > 0) c->refs--;
-          c->ever_bound = pe.second;
+          c->ever_bound = it->second;
         }
       g_threads.erase(tid);
       delete ti;

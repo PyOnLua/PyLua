@@ -30,6 +30,7 @@ enum : uint8_t { GC_F_GRAY_OVERFLOW = 1, GC_F_REM_OVERFLOW = 2 };
 __attribute__((noinline)) static void* gc_arr_grow(VM& vm, void* arr, uint32_t cap,
                                                    uint32_t* ncap_out, size_t elemsz,
                                                    uint32_t seed) {
+  if (cap >= 0x40000000u) return nullptr;  // 防 uint32_t 倍增溢出回绕 0 误释放活跃数组
   uint32_t ncap = cap ? cap * 2 : seed;
   void* q = vm.alloc_fn(vm.alloc_ud, arr, (size_t)cap * elemsz, (size_t)ncap * elemsz);
   *ncap_out = ncap;
@@ -217,6 +218,7 @@ static void gc_trav_instance(VM& vm, GCObject* o) {
   if (in->type) gc_mark_value(vm, v_ptrv(in->type));
   if (in->attrs) gc_mark_value(vm, v_ptrv(in->attrs));
   if (v_is_ptr(in->payload)) gc_mark_value(vm, in->payload);  // VAL_UNDEF/立即数载荷非指针
+  if (in->host_type) gc_mark_value(vm, v_ptrv(in->host_type));
 }
 static void gc_trav_module(VM& vm, GCObject* o) {
   Module* m = (Module*)o;
@@ -530,12 +532,7 @@ static void gc_clear_revived_weakrefs(VM& vm, bool minor) {
 static void gc_prepare_finalizers(VM& vm, bool minor) {
   GC& g = vm.gc;
   bool resurrected = false;
-  GCObject* end = nullptr;  // major 走全链
-  if (minor) {
-    end = g.objects;
-    while (end && !gc_is_old(end)) end = end->next;  // minor 只扫幼年段（sweep_young 同界）
-  }
-  for (GCObject* o = g.objects; o != end; o = o->next) {
+  for (GCObject* o = g.objects; o && (!minor || !gc_is_old(o)); o = o->next) {
     if (!gc_is_dying(vm, o, minor)) continue;
     if (!gc_obj_finalize_candidate(vm, o)) continue;
     // 入队与 FINALIZED 位配对：入队成功才置位（置了位却没入队=该实例永不终结）。
@@ -590,8 +587,8 @@ static void sweep_release(VM& vm, GCObject* o) {
       }
 #endif
       if (o->tt == T_STR && (o->marked & GC_INTERNED)) strtab_remove(vm, (Str*)o);
-      if (o->tt == T_UPVAL) {
-      // 开放 upvalue 链摘除（防 find_open_upval 走到悬空节点造成错误共享）。
+      if (o->tt == T_UPVAL && ((Upvalue*)o)->slot != &((Upvalue*)o)->closed) {
+      // 开放 upvalue 链摘除（已闭合 upvalue 不在 open_upvals 上，跳过 O(N) 扫描）。
       Upvalue** ul = &vm.open_upvals;
       while (*ul) {
         if (*ul == (Upvalue*)o) {
@@ -690,13 +687,11 @@ static bool rem_push(VM& vm, GCObject*** arr, uint32_t* n, uint32_t* cap, GCObje
 static void sweep_young(VM& vm) {
   GC& g = vm.gc;
   gc_guard_snapshot(vm);
-  GCObject* b = g.objects;
-  while (b && !gc_is_old(b)) b = b->next;
   GCObject* yh = nullptr, **yt = &yh;  // 幸存·幼年（NEW→SURVIVAL）
   GCObject* oh = nullptr, **ot = &oh;  // 幸存·晋升（→OLD）
   g.total_bytes = g.old_bytes;
   GCObject* o = g.objects;
-  while (o != b) {
+  while (o && !gc_is_old(o)) {
     GCObject* nxt = o->next;
     if (gc_is_dying(vm, o, true)) {  // __del__ 实例已由 gc_prepare_finalizers 预先复活
       sweep_release(vm, o);
@@ -722,6 +717,7 @@ static void sweep_young(VM& vm) {
     g.total_bytes += o->size;
     o = nxt;
   }
+  GCObject* b = o;
   *yt = oh ? oh : b;
   *ot = b;
   g.objects = yh ? yh : (oh ? oh : b);
@@ -745,6 +741,9 @@ static bool major_start(VM& vm) {
 static void major_atomic(VM& vm) {
   gc_mark_roots(vm, false);  // 重扫根：增量窗口内被栈新引用的对象补灰
   gc_rescan_coroutines(vm, true);  // 弱枚举收敛点：活协程重扫，不可达者交 sweep_full
+  // 增量期开放 upvalue 可能已变黑而其宿主协程将死：显式重标 *u->slot 防 sweep_full 误收活值
+  for (Upvalue* u = vm.open_upvals; u; u = u->next_open)
+    if (u->slot) gc_mark_value(vm, *u->slot);
   propagate_all(vm, false);
   gc_clear_dead_stack_slices(vm);  // Lua ② atomic 死区清写（sweep 释放后残值不再可被圈回活窗）
   gc_clear_weakrefs(vm, false);
@@ -782,8 +781,8 @@ static void major_step(VM& vm, size_t budget) {
 // 完整 major 周期（一步到位）：stress / gc.collect 语义
 void gc_full(VM& vm) {
   GC& g = vm.gc;
-  gc_keep_host_flush(vm);         // 纯宿主层：保活表里只可能是宿主层自己建的对象，先清（内存管理 §5.7）
   if (g.freeze) return;
+  gc_keep_host_flush(vm);         // 纯宿主层：保活表里只可能是宿主层自己建的对象，先清（内存管理 §5.7）
   vm.reentry_seq++;              // 传不钉契约：回收入口即重入点（APICHECK 断言用）
   gc_ensure_del_str(vm);
   gc_drain_weak_callbacks(vm);
@@ -819,8 +818,8 @@ void gc_full(VM& vm) {
 // 分代 minor（STW）：只回收幼年代。
 void gc_minor(VM& vm) {
   GC& g = vm.gc;
-  gc_keep_host_flush(vm);                  // 纯宿主层先清保活表（同 gc_full）
   if (g.freeze || g.user_pause) return;  // 冻结/关键区禁用：自动回收不运行
+  gc_keep_host_flush(vm);                  // 纯宿主层先清保活表（同 gc_full）
   // 增量 major 进行中：自动回收只在 PAUSE 调本入口（gc_check 的相位分流），但宿主/白盒代码
   // 可直调。此时下面的 gray_n = 0 会丢弃灰栈——已置灰未遍历的对象不再被遍历，其子对象永远
   // 不标：幼年灰对象本轮按"非黑即死"被扫，OLD 灰对象的新白子对象交 atomic 整程清扫——
@@ -889,8 +888,8 @@ __attribute__((noinline)) static void gc_oom_recover(VM& vm) {
 
 void gc_check(VM& vm) {
   GC& g = vm.gc;
-  gc_keep_host_flush(vm);                  // 纯宿主层先清保活表（同 gc_full）
   if (g.freeze || g.user_pause) return;  // 冻结/关键区禁用：自动回收不运行（显式 gc_full 不受 user_pause 影响）
+  gc_keep_host_flush(vm);                  // 纯宿主层先清保活表（同 gc_full）
   vm.reentry_seq++;                      // 传不钉契约：安全点即重入点（drain 回调可跑脚本）
   if (g.oom_pending) gc_oom_recover(vm);
   gc_ensure_del_str(vm);
@@ -927,10 +926,8 @@ void gc_check(VM& vm) {
   }
 }
 
-void gc_barrier(VM& vm, GCObject* holder, Value v) {
-  if (!v_is_ptr(v)) return;
+void gc_barrier_slow(VM& vm, GCObject* holder, GCObject* child) {
   GC& g = vm.gc;
-  GCObject* child = v_ptr(v);
   if (g.phase == GCS_PROPAGATE && (holder->marked & 0x3) == GC_BLACK &&
       (child->marked & 0x3) <= GC_WHITE1) {
     mark_obj_gray(vm, child);
@@ -1162,7 +1159,8 @@ static void gc_free_coroutine(VM& vm, GCObject* o) {
         if (u->slot < lo) break;
         if (u->slot >= lo && u->slot < hi) {
           u->closed = *u->slot;
-          gc_barrier(vm, (GCObject*)u, u->closed);  // 若 u 已先于 co 晋升老年代，闭合写入幼年值须补写屏障
+          // 仅 minor 期间需补写屏障（sweep_full 存活对象均晋升 OLD 且 major_finish 清空 remembered，调屏障会滞留 GC_REM_T1）
+          if (vm.gc.in_minor) gc_barrier(vm, (GCObject*)u, u->closed);
           u->slot = &u->closed;
           *link = u->next_open;
         } else {
@@ -1198,11 +1196,13 @@ static void gc_free_array(VM& vm, GCObject* o) {
 static void gc_trav_lru(VM& vm, GCObject* o) {
   LruCache* c = (LruCache*)o;
   gc_mark_value(vm, c->fn);
-  gc_mark_value(vm, v_ptrv(c->map));
-  for (uint32_t i = 0; i < c->cap; i++) {
-    if (c->slots[i].key == VAL_UNDEF) continue;
-    gc_mark_value(vm, c->slots[i].key);
-    gc_mark_value(vm, c->slots[i].val);
+  if (c->map) gc_mark_value(vm, v_ptrv(c->map));
+  if (c->slots) {
+    for (uint32_t i = 0; i < c->cap; i++) {
+      if (c->slots[i].key == VAL_UNDEF) continue;
+      gc_mark_value(vm, c->slots[i].key);
+      gc_mark_value(vm, c->slots[i].val);
+    }
   }
 }
 static void gc_free_lru(VM& vm, GCObject* o) {

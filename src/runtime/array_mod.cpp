@@ -219,7 +219,9 @@ static Value m_arr_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 static Value m_arr_tobytes(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Array* a = (Array*)v_ptr(MSELF);
-  return v_ptrv(pyl_new_bytes(vm, a->data, (uint32_t)((size_t)a->size * arr_itemsize(a))));
+  uint64_t nb = (uint64_t)a->size * arr_itemsize(a);
+  if (nb > 0xFFFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "array tobytes too large");
+  return v_ptrv(pyl_new_bytes(vm, a->data, (uint32_t)nb));
 }
 
 static Value m_arr_frombytes(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -227,12 +229,14 @@ static Value m_arr_frombytes(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Array* a = (Array*)v_ptr(MSELF);
   const uint8_t* d = nullptr;  // R12：创建即 nullptr（pyl_buffer_view 出参填充）
   uint32_t n = 0;
-  pyl_buffer_view(vm, MARG(1), &d, &n);  // bytes/bytearray/memoryview 同收
+  if (!pyl_buffer_view(vm, MARG(1), &d, &n))
+    pyl_error(vm, EXC_TYPE, "a bytes-like object is required, not '%s'", pyl_type_name(vm, MARG(1)));
   uint8_t isz = arr_itemsize(a);
   if (n % isz != 0)
     pyl_error(vm, EXC_VALUE, "bytes length not a multiple of item size");
   arr_reserve_add(vm, a, n / isz);
-  memcpy(a->data + (size_t)a->size * isz, d, n);
+  if (v_is_ptr(MARG(1)) && v_ptr(MARG(1)) == (GCObject*)a) d = a->data;  // 自扩展 realloc 后刷新指针
+  if (n) memcpy(a->data + (size_t)a->size * isz, d, n);
   a->size += n / isz;
   return VAL_NONE;
 }

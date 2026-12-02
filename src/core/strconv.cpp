@@ -371,6 +371,7 @@ Str* format_value(VM& vm, Value v, Str* spec) {
         Str* s0 = bi_to_base_str(vm, bi, type == 'b' ? 2 : type == 'o' ? 8 : 16);
         if (type == 'X') {
           std::string up(s0->data, s0->len);
+          CxxGuard<std::string> gup(vm, &up);
           for (auto& ch : up)
             if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
           body = pyl_str_new(vm, up.data(), (uint32_t)up.size(), false);
@@ -456,17 +457,25 @@ Str* format_value(VM& vm, Value v, Str* spec) {
       pyl_error(vm, EXC_VALUE, "Cannot specify ',' with '%c'.", type);
     uint32_t per = base4 ? 4 : 3;
     uint32_t s0 = body->len && body->data[0] == '-' ? 1 : 0;
-    uint32_t dend = s0;  // 数字段终点：首个非数字（'.' / 'e' / 'E' / 尾 '%'）
-    while (dend < body->len && body->data[dend] >= '0' && body->data[dend] <= '9') dend++;
+    uint32_t dend = s0;  // 数字段终点：首个非数字（'.' / 'e' / 'E' / 尾 '%'；十六进制含 a-f/A-F）
+    bool is_hex = (type == 'x' || type == 'X');
+    while (dend < body->len) {
+      char ch = body->data[dend];
+      bool ok = (ch >= '0' && ch <= '9') ||
+                (is_hex && ((ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')));
+      if (!ok) break;
+      dend++;
+    }
     std::string P, D(body->data + s0, dend - s0), R(body->data + dend, body->len - dend);
+    CxxGuard<std::string> gP(vm, &P), gD(vm, &D), gR(vm, &R);
     if (s0) P = "-";
     else if (sign == '+') P = "+";
     else if (sign == ' ') P = " ";
     if (alt && base4) P += type == 'x' ? "0x" : type == 'X' ? "0X" : type == 'o' ? "0o" : "0b";
-    // '=' + '0' 填充的垫零在数字段前。
-    if (align == '=' && filln == 1 && fillp[0] == '0' && width > 0) {
+    // '=' + '0' 填充的垫零在数字段前（inf/nan 时 D 为空，跳过垫零避免 dp-1 下溢）。
+    if (align == '=' && filln == 1 && fillp[0] == '0' && width > 0 && !D.empty()) {
       int64_t need = (int64_t)width - (int64_t)P.size() - (int64_t)R.size();
-      int64_t cur = (int64_t)D.size() + (group && D.size() ? (int64_t)((D.size() - 1) / per) : 0);
+      int64_t cur = (int64_t)D.size() + (group ? (int64_t)((D.size() - 1) / per) : 0);
       if (cur < need) {
         if (!group) {
           D.insert(0, (size_t)(need - (int64_t)D.size()), '0');
@@ -487,6 +496,7 @@ Str* format_value(VM& vm, Value v, Str* spec) {
       D.swap(G);
     }
     std::string all = P + D + R;
+    CxxGuard<std::string> gall(vm, &all);
     body = pyl_str_new(vm, all.data(), (uint32_t)all.size(), false);
     split = (uint32_t)P.size();
   }
@@ -721,6 +731,7 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
     if (need < 0) need = 0;
     char buf[512];
     std::vector<char> big;
+    CxxGuard<std::vector<char>> gbig(vm, &big);
     char* out = buf;
     size_t outsz = sizeof(buf);
     if (need >= (int)sizeof(buf)) {

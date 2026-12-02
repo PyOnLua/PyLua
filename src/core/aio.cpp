@@ -7,6 +7,7 @@
 #include <map>
 #include <cstring>
 #include <atomic>
+#include <mutex>
 #include <cstddef>
 
 #ifdef _WIN32
@@ -74,6 +75,8 @@ struct FdEntry {
   std::vector<Watcher*> wr;
 };
 
+struct AioWake;
+
 struct AioState {
   bool inited = false;
   int next_token = 1;
@@ -94,8 +97,21 @@ struct AioState {
   int wake_fd = -1;                  // self-pipe 读端（注册进 poller；唤醒写 wake_wfd）
   int wake_wfd = -1;                 // 写端（非阻塞：满 = 已有未取唤醒，达成语义）
 #endif
-  // 登记过跨线程唤醒（warm）后置 true
-  std::atomic<bool> ext_wake{false};
+  // 跨线程唤醒端点（pyl_aio_warm 懒建，销毁时关位并 unref）
+  AioWake* wake = nullptr;
+};
+
+// 跨线程唤醒端点：独立引用计数 + 互斥关闭位，确保 pyl_aio_destroy 可安全释放 AioState/IOCP/FD 而无竞态 UAF
+struct AioWake {
+  std::mutex m;
+  bool closed = false;
+  std::atomic<int> refs{1};
+#ifdef AIO_BACKEND_IOCP
+  HANDLE iocp = nullptr;
+  OVERLAPPED* wake_ov = nullptr;
+#else
+  int wake_wfd = -1;
+#endif
 };
 
 // 懒建 per-VM 状态（仅 owner 线程调用；发送方经注册表互斥锁获得 happens-before）
@@ -782,26 +798,49 @@ void pyl_aio_poll_take(VM& vm, int timeout_ms, List* out) {
 void* pyl_aio_warm(VM& vm) {
   AioState& st = *aio_get(vm);
   aio_init(st);
-  st.ext_wake.store(true, std::memory_order_relaxed);
-  return (void*)&st;
+  if (!st.wake) {
+    AioWake* w = new AioWake();
+#ifdef AIO_BACKEND_IOCP
+    w->iocp = st.iocp;
+    w->wake_ov = &st.wake_ov;
+#else
+    w->wake_wfd = st.wake_wfd;
+#endif
+    st.wake = w;
+  }
+  return (void*)st.wake;
 }
 
 // 本 VM 的唤醒句柄；未 warm 过（或未建状态）返回 nullptr
 void* pyl_aio_wake_handle(VM& vm) {
   AioState* st = (AioState*)vm.aio_state;
-  return (st && st->ext_wake.load(std::memory_order_relaxed)) ? (void*)st : nullptr;
+  return (st && st->wake) ? (void*)st->wake : nullptr;
+}
+
+void pyl_aio_wake_ref(void* wake_handle) {
+  if (!wake_handle) return;
+  ((AioWake*)wake_handle)->refs.fetch_add(1, std::memory_order_relaxed);
+}
+
+void pyl_aio_wake_unref(void* wake_handle) {
+  if (!wake_handle) return;
+  AioWake* w = (AioWake*)wake_handle;
+  if (w->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete w;
 }
 
 // 跨线程唤醒（任意线程）：目标 VM 阻塞中的 poll 提前返回。
 bool pyl_aio_wake(void* wake_handle) {
-  AioState* st = (AioState*)wake_handle;
-  if (!st || !st->inited) return false;
+  AioWake* w = (AioWake*)wake_handle;
+  if (!w) return false;
+  std::lock_guard<std::mutex> g(w->m);
+  if (w->closed) return false;
 #ifdef AIO_BACKEND_IOCP
-  return PostQueuedCompletionStatus(st->iocp, 0, 0, &st->wake_ov) != 0;
+  if (!w->iocp) return false;
+  return PostQueuedCompletionStatus(w->iocp, 0, 0, w->wake_ov) != 0;
 #else
-  if (st->wake_wfd < 0) return false;
+  if (w->wake_wfd < 0) return false;
   char c = 1;
-  ssize_t n = write(st->wake_wfd, &c, 1);
+  ssize_t n = write(w->wake_wfd, &c, 1);
   return n == 1;  // EAGAIN（管道满）= 已有未取唤醒，语义达成
 #endif
 }
@@ -810,8 +849,16 @@ bool pyl_aio_wake(void* wake_handle) {
 void pyl_aio_destroy(VM& vm) {
   AioState* st = (AioState*)vm.aio_state;
   if (!st) return;
-  if (st->ext_wake.load(std::memory_order_relaxed)) return;  // 永久保留
   vm.aio_state = nullptr;
+  if (st->wake) {
+    // 先在锁内置 closed=true，确保之后任意线程的 pyl_aio_wake 不再触碰即将关闭的 IOCP/FD
+    {
+      std::lock_guard<std::mutex> g(st->wake->m);
+      st->wake->closed = true;
+    }
+    pyl_aio_wake_unref(st->wake);
+    st->wake = nullptr;
+  }
 #ifdef AIO_BACKEND_IOCP
   // 挂起操作在释放之前先取消，并精确按 OVERLAPPED* 集合等它们的完成包出队
   std::vector<OVERLAPPED*> wait_ovs;

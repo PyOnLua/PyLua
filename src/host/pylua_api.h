@@ -1,4 +1,4 @@
-﻿// pylua_api.h 鈥?C++ 瀹夸富宓屽叆 API锛坔eader-only锛屾妧鏈柟妗?搂10锛夈€?
+// pylua_api.h 鈥?C++ 瀹夸富宓屽叆 API锛坔eader-only锛屾妧鏈柟妗?搂10锛夈€?
 
 #pragma once
 #include "../pyl.h"
@@ -177,6 +177,7 @@ struct Conv<std::pair<A, B>> {
   static std::pair<A, B> from(VM& vm, Value v) {
     if (!(v_is_ptr(v) && v_ptr(v)->tt == T_TUPLE))
       pyl_error(vm, EXC_TYPE, "expected tuple");
+    PinGuard pt(vm, v);  // 元素转换可重入脚本触发 GC，须保活外层 Tuple
     Tuple* t = (Tuple*)v_ptr(v);
     if (t->len != 2) pyl_error(vm, EXC_TYPE, "expected 2-tuple, got %u elements", t->len);
     // 涓ゆ垚鍛橀『搴忔眰鍊硷細鍏堣浆濂界殑鎴愬憳鎸?CxxGuard鈥斺€旂浜屼釜鎴愬憳杞崲澶辫触锛坙ongjmp锛夋椂涓嶆硠婕?
@@ -222,6 +223,7 @@ struct Conv<std::tuple<Ts...>> {
   static std::tuple<Ts...> from(VM& vm, Value v) {
     if (!(v_is_ptr(v) && v_ptr(v)->tt == T_TUPLE))
       pyl_error(vm, EXC_TYPE, "expected tuple");
+    PinGuard pt(vm, v);  // 元素转换可重入脚本触发 GC，须保活外层 Tuple
     Tuple* t = (Tuple*)v_ptr(v);
     if (t->len != (uint32_t)sizeof...(Ts))
       pyl_error(vm, EXC_TYPE, "expected tuple of %u elements, got %u",
@@ -308,6 +310,18 @@ struct HostCallArgs {
   }
 };
 
+template <typename Ret, typename Fn>
+static Value host_conv_ret(VM& vm, Fn&& fn) {
+  using DR = std::remove_cv_t<std::remove_reference_t<Ret>>;
+  DR res = fn();
+  if constexpr (!std::is_trivially_destructible_v<DR>) {
+    CxxGuard<DR> gres(vm, &res);
+    return Conv<Ret>::to(vm, res);
+  } else {
+    return Conv<Ret>::to(vm, res);
+  }
+}
+
 template <typename Ret, typename... Args, size_t... I>
 static Value invoke_free(VM& vm, uint32_t ab, Ret (*f)(Args...),
                          std::index_sequence<I...>) {
@@ -316,7 +330,9 @@ static Value invoke_free(VM& vm, uint32_t ab, Ret (*f)(Args...),
   (void)av;
   HostCallArgs<Args...> ha(vm);
   ha.template conv_all<0>(av, std::index_sequence<I...>{});
-  return Conv<Ret>::to(vm, std::apply([&](auto&... o) { return f(std::move(*o)...); }, ha.tup));
+  return host_conv_ret<Ret>(vm, [&]() {
+    return std::apply([&](auto&... o) { return f(std::move(*o)...); }, ha.tup);
+  });
 }
 template <typename... Args, size_t... I>
 static Value invoke_free_void(VM& vm, uint32_t ab, void (*f)(Args...),
@@ -380,7 +396,8 @@ static inline Value host_try_call(VM& vm, F&& fn) {
 template <typename T>
 static T* self_ptr(VM& vm, uint32_t ab, Type* owner) {
   Instance* in = host_self(vm, vm.co->stack[ab], owner, "native method");
-  if (!in->host) pyl_error(vm, EXC_TYPE, "missing native object handle");
+  if (!in->host || in->host_type != owner)
+    pyl_error(vm, EXC_TYPE, "missing or mismatched native object handle");
   return (T*)in->host;
 }
 
@@ -391,8 +408,9 @@ static Value invoke_member(VM& vm, uint32_t ab, T* self, Ret (T::*f)(Args...),
   (void)av;
   HostCallArgs<Args...> ha(vm);
   ha.template conv_all<0>(av, std::index_sequence<I...>{});
-  return Conv<Ret>::to(vm, std::apply(
-      [&](auto&... o) { return (self->*f)(std::move(*o)...); }, ha.tup));
+  return host_conv_ret<Ret>(vm, [&]() {
+    return std::apply([&](auto&... o) { return (self->*f)(std::move(*o)...); }, ha.tup);
+  });
 }
 template <typename T, typename... Args, size_t... I>
 static Value invoke_member_void(VM& vm, uint32_t ab, T* self, void (T::*f)(Args...),
@@ -411,8 +429,9 @@ static Value invoke_member_c(VM& vm, uint32_t ab, T* self, Ret (T::*f)(Args...) 
   (void)av;
   HostCallArgs<Args...> ha(vm);
   ha.template conv_all<0>(av, std::index_sequence<I...>{});
-  return Conv<Ret>::to(vm, std::apply(
-      [&](auto&... o) { return (self->*f)(std::move(*o)...); }, ha.tup));
+  return host_conv_ret<Ret>(vm, [&]() {
+    return std::apply([&](auto&... o) { return (self->*f)(std::move(*o)...); }, ha.tup);
+  });
 }
 
 template <typename T, typename... Args, size_t... I>
@@ -469,7 +488,9 @@ struct Thunk<std::function<Ret(Args...)>> {
     (void)av;
     HostCallArgs<Args...> ha(vm);
     ha.template conv_all<0>(av, std::index_sequence<I...>{});
-    return Conv<Ret>::to(vm, std::apply([&](auto&... o) { return f(std::move(*o)...); }, ha.tup));
+    return host_conv_ret<Ret>(vm, [&]() {
+      return std::apply([&](auto&... o) { return f(std::move(*o)...); }, ha.tup);
+    });
   }
 };
 
@@ -801,7 +822,11 @@ class Engine {
             gc_barrier(vm, (GCObject*)in, v_ptrv(in->attrs));
           }
           // 瀹夸富鎸囬拡鏀?Instance::host锛氫笉鍐嶆毚闇蹭负鑴氭湰鍙啓灞炴€?__ptr锛堟棫鐗堝彲琚敼鍐?鈫?浠绘剰鎸囬拡璇诲啓锛?
+          if (in->host_type && in->host_type != cb->owner)
+            pyl_error(vm, EXC_TYPE, "cannot re-initialize native object with different host type");
           in->host = obj;
+          in->host_type = cb->owner;
+          gc_barrier(vm, (GCObject*)in, v_ptrv(cb->owner));
           return VAL_NONE;
         });
       };

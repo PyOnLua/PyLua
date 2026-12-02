@@ -1,0 +1,179 @@
+import array, gc, re
+
+# 1. OP_POW __int128 overflow wraparound (H7)
+assert (1 << 43) ** 3 == (1 << 129)
+assert (1 << 62) ** 3 == (1 << 186)
+
+# 2. OP_RAISE T_INSTANCE BaseException check (H9)
+class _NotExc:
+    pass
+try:
+    raise _NotExc()
+    assert False
+except TypeError:
+    pass
+
+# 3. bind_args evaluates defaults after kw binding (H11)
+side = []
+def _f_dflt(a, b=a + 1, *, c=None):
+    return (a, b, c)
+assert _f_dflt(a=10) == (10, 11, None)
+def _f_side(a=side.append(1)):
+    return a
+assert _f_side(a=99) == 99 and side == []
+
+# 4. array.frombytes self-extend UAF & type error (H12)
+a = array.array("i", range(8))
+a.frombytes(a)
+assert list(a) == list(range(8)) + list(range(8))
+try:
+    a.frombytes(123)
+    assert False
+except TypeError:
+    pass
+
+# 5. pyl_eq / pyl_hash recursion depth guard & negative __len__ (H14)
+c1 = []; c1.append(c1)
+c2 = []; c2.append(c2)
+try:
+    _ = (c1 == c2)
+    assert False
+except RuntimeError:
+    pass
+
+class _BadLen:
+    def __len__(self):
+        return -1
+try:
+    len(_BadLen())
+    assert False
+except ValueError:
+    pass
+
+# 6. T_STR vs 0.0 IC fingerprint collision (H1)
+def _get_upper(x):
+    return x.upper
+assert _get_upper("a")() == "A"
+try:
+    _get_upper(0.0)
+    assert False
+except AttributeError:
+    pass
+
+# 7. kind=1 class method IC shadowed by instance attr with same gen (H2)
+class _M:
+    def m(self):
+        return "class"
+m1 = _M(); m1.x = 1
+m2 = _M(); m2.m = lambda: "inst"
+def _call_m(o):
+    return o.m()
+assert _call_m(m1) == "class"
+assert _call_m(m2) == "inst"
+
+# 8. GETFIELD kind=2 invalidated by obj.__dict__ replacement (H4)
+class _D:
+    x = 10
+d_inst = _D(); d_inst.y = 1
+def _get_x(o):
+    return o.x
+assert _get_x(d_inst) == 10
+d_inst.__dict__ = {"x": 99}
+assert _get_x(d_inst) == 99
+
+# 9. builtin_clsdict_lookup: {}.fromkeys & re.Pattern.__module__ (H6)
+assert {}.fromkeys(["a", "b"], 1) == {"a": 1, "b": 1}
+assert re.compile("a").__module__ == "re"
+
+# 10. T_DICTVIEW IC isolation: keys vs values (M8)
+def _get_isdisjoint(v):
+    return v.isdisjoint
+dm = {"a": 1}
+assert _get_isdisjoint(dm.keys())(["b"]) is True
+try:
+    _get_isdisjoint(dm.values())
+    assert False
+except AttributeError:
+    pass
+
+# 11. pyl_lookup_attr vs pyl_getattr consistency on __class__ & function attrs (M9)
+class _K:
+    pass
+ki = _K()
+ki.__dict__["__class__"] = 123
+assert ki.__class__ is _K and ki.__class__ is getattr(ki, "__class__")
+def _fn():
+    pass
+_fn.__call__ = 42
+assert _fn.__call__ == 42 and _fn.__call__ == getattr(_fn, "__call__")
+
+# 12. Sub.__annotations__ bumps type_dict_epoch (M10)
+class _BaseAnn:
+    x: int
+_ = _BaseAnn.__annotations__
+class _SubAnn(_BaseAnn):
+    y: str
+sa = _SubAnn()
+def _get_ann(o):
+    return o.__annotations__
+_ = _get_ann(sa)
+_ = _SubAnn.__annotations__
+assert "y" in _get_ann(sa)
+
+# 13. bytearray *= n is in-place (M14)
+ba = bytearray(b"ab")
+ba_ref = ba
+ba *= 3
+assert ba is ba_ref and ba == bytearray(b"ababab")
+
+# 14. format hex '_' grouping (M15)
+assert format(0xabcdef, "_x") == "ab_cdef"
+assert format(0x1a2b3c, "_X") == "1A_2B3C"
+
+# 15. BigInt >= 1e309 compared with float (M16)
+assert ((10 ** 400) == 1.0) is False
+assert ((10 ** 400) > 1.0) is True
+assert ((10 ** 400) < float("inf")) is True
+assert (-(10 ** 400) < -1e308) is True
+
+# 16. regex Match.start(1 << 32) & conditional overflow (M18)
+try:
+    re.match("a", "a").start(1 << 32)
+    assert False
+except IndexError:
+    pass
+try:
+    re.compile("(?(4294967296)a|b)")
+    assert False
+except Exception:
+    pass
+
+# 17. precall T_TYPE rejects kwargs when no __new__/__init__ (Low)
+class _Empty:
+    pass
+try:
+    _Empty(x=1)
+    assert False
+except TypeError:
+    pass
+
+# 18. __hash__ returning BigInt vs non-int (F8)
+class _BH1:
+    def __hash__(self): return 1 << 70
+    def __eq__(self, o): return isinstance(o, _BH1)
+class _BH2:
+    def __hash__(self): return "bad"
+assert hash(_BH1()) == hash(_BH1())
+try:
+    hash(_BH2())
+    assert False
+except TypeError:
+    pass
+
+# 19. GC back-edge safepoint in allocating loop (H8)
+s = "x" * 2048
+for _ in range(500):
+    t = s + "y"
+gc.collect()
+
+print("src_cpp_audit_fixes_ok")
