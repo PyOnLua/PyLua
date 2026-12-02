@@ -443,7 +443,7 @@ struct Parser {
         read->b = lhs->b;
         read->op = 1;  // ??. 全吞形态：缺键得 None（读侧不抛）
       } else {
-        err = {cur().line, "invalid target for ??="};
+        err = {cur().line, "invalid target for \?\?="};
         return nullptr;
       }
       read->line = lhs->line;

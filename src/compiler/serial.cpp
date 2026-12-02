@@ -1,6 +1,7 @@
 // serial.cpp — .plc 字节码序列化/反序列化。
 
 #include "../pyl.h"
+#include "../core/fs_path.h"
 #include <atomic>
 #include <chrono>
 #include <vector>
@@ -245,7 +246,7 @@ bool pyl_serialize(VM& vm, Proto* p, const char* path, bool plain, bool strip) {
     uint32_t tag = crc ^ keytag;
     for (int i = 0; i < 4; i++) out.push_back((uint8_t)(tag >> (i * 8)));
   }
-  FILE* f = fopen(path, "wb");
+  FILE* f = fs_fopen(path, "wb");
   if (!f) return false;
   size_t wr = fwrite(out.data(), 1, out.size(), f);
   fclose(f);
@@ -660,7 +661,7 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
 }
 
 Proto* pyl_deserialize(VM& vm, const char* path) {
-  FILE* f = fopen(path, "rb");
+  FILE* f = fs_fopen(path, "rb");
   if (!f) return nullptr;
   fseek(f, 0, SEEK_END);
   long sz = ftell(f);

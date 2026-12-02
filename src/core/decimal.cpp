@@ -468,7 +468,6 @@ Value dec_arith(VM& vm, Op op, Value a, Value b) {
 Value dec_divmod(VM& vm, Value a, Value b) {
   bool ad = v_is_decimal(a), bd = v_is_decimal(b);
   if (!ad && !bd) return VAL_UNDEF;  // 调用方（divmod 内建）先分流——防御
-  Value other = ad ? b : a;
   if ((ad && v_is_double(b)) || (bd && v_is_double(a)))
     pyl_error(vm, EXC_TYPE, "unsupported operand type(s) for divmod: '%s' and '%s'",
               pyl_type_name(vm, a), pyl_type_name(vm, b));
