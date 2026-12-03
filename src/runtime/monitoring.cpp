@@ -34,17 +34,18 @@ static inline bool str_is(const Str* s, const char* c) {
 static const char* ev_name(int ev) {
   static const char* N[MON_EV_COUNT] = {
       "PY_START", "PY_RESUME", "PY_RETURN", "PY_YIELD", "CALL", "LINE",
-      "INSTRUCTION", "JUMP", "BRANCH_LEFT", "BRANCH_RIGHT", "RAISE", "RERAISE",
-      "EXCEPTION_HANDLED", "PY_UNWIND", "PY_THROW", "STOP_ITERATION",
-      "C_RETURN", "C_RAISE"};
+      "INSTRUCTION", "JUMP", "BRANCH_LEFT", "BRANCH_RIGHT", "STOP_ITERATION",
+      "RAISE", "EXCEPTION_HANDLED", "PY_UNWIND", "PY_THROW", "RERAISE",
+      "C_RETURN", "C_RAISE", "BRANCH"};
   return (ev >= 0 && ev < MON_EV_COUNT) ? N[ev] : "?";
 }
 // 事件是否带"位置"语义（DISABLE 按 offset 位图）；其余（PY_* / PY_UNWIND / PY_THROW）整 code 禁用。
 static bool ev_local(int ev) {
   switch ((MonEvent)ev) {
     case MEV_CALL: case MEV_LINE: case MEV_INSTRUCTION: case MEV_JUMP:
-    case MEV_BRANCH_LEFT: case MEV_BRANCH_RIGHT: case MEV_RAISE: case MEV_RERAISE:
-    case MEV_EXCEPTION_HANDLED: case MEV_STOP_ITERATION: case MEV_C_RETURN: case MEV_C_RAISE:
+    case MEV_BRANCH_LEFT: case MEV_BRANCH_RIGHT: case MEV_RAISE:
+    case MEV_EXCEPTION_HANDLED: case MEV_STOP_ITERATION:
+    case MEV_C_RETURN: case MEV_C_RAISE:
       return true;
     default:
       return false;
@@ -171,7 +172,7 @@ static void frame_sync(VM& vm, FrameObj* f) {
 static void frame_init(VM& vm, FrameObj* f, CallInfo* ci) {
   memset((char*)f + sizeof(GCObject), 0, sizeof(FrameObj) - sizeof(GCObject));
   f->ci = ci;
-  f->co = vm.co;
+  f->co = (uintptr_t)vm.co;
   f->proto = ci->proto;
   f->func = ci->func ? *ci->func : VAL_NONE;
   f->globals = frame_globals(vm, ci);
@@ -182,11 +183,46 @@ static void frame_init(VM& vm, FrameObj* f, CallInfo* ci) {
   frame_sync(vm, f);
 }
 
+// 帧缓存清理：协程死亡/已失效的帧移出缓存（缓存超阈值时按批扫一遍；悬空 ci 不会被解引用——
+// 协程在 VM 存活期由 co_roots 保活，帧里的 co 地址恒有效）。
+static void mon_prune_dead_frames(VM& vm, MonitorState* m) {
+  Dict* d = m->frame_cache;
+  if (!d || d->elive <= 64) return;
+  Value keys[64];
+  int n = 0;
+  uint32_t head = d->head;
+  for (uint32_t i = 0; i < head && n < 64; i++) {
+    Value k = d->entries[i].k;
+    if (k == VAL_UNDEF) continue;
+    FrameObj* f = as_frame(d->entries[i].v);
+    if (!f) continue;
+    bool dead = f->dead != 0;
+    if (!dead && f->co) {
+      Coroutine* co = (Coroutine*)f->co;
+      if (co->status == CO_DEAD) {
+        frame_sync(vm, f);
+        f->dead = 1;
+        f->ci = nullptr;
+        f->proto = nullptr;
+        f->co = 0;
+        dead = true;
+      }
+    }
+    if (dead) keys[n++] = k;
+  }
+  for (int i = 0; i < n; i++) dict_del(vm, d, keys[i]);  // nokeep: 整数键、无用户代码、无分配
+  if (n) {
+    vm.mon_frames = d->elive ? 1 : 0;
+    vm.mon_any = (vm.mon_active || vm.mon_frames) ? 1 : 0;
+  }
+}
+
 Value mon_frame_for(VM& vm, CallInfo* ci) {
   if (!ci || ci == &vm.co->base_ci || !ci->proto) return VAL_NONE;
   if (ci_mon_id(ci) == 0)
     ci->mon_id = (ci->mon_id & 0x80000000u) | (++vm.mon_next_id);  // 懒分配（保留 started 位）
   MonitorState* m = mon_state(vm);
+  mon_prune_dead_frames(vm, m);
   Value k = pyl_int(vm, (int64_t)ci_mon_id(ci));
   Value fv;
   if (dict_get(vm, m->frame_cache, k, &fv)) return fv;
@@ -229,7 +265,7 @@ void mon_frame_pop(VM& vm, CallInfo* ci) {
     frame_sync(vm, f);  // 保留最终行号快照
     f->dead = 1;
     f->ci = nullptr;
-    f->co = nullptr;
+    f->co = 0;
     f->proto = nullptr;
   }
   dict_del(vm, m->frame_cache, k);
@@ -299,10 +335,11 @@ bool mon_frame_getattr(VM& vm, FrameObj* f, Str* name, Value* out) {
   if (str_is(name, "f_builtins")) { *out = v_ptrv(vm.builtins); return true; }
   if (str_is(name, "f_locals")) { *out = frame_locals(vm, f); return true; }
   if (str_is(name, "f_back")) {
+    Coroutine* co = (Coroutine*)f->co;
     CallInfo* prev = f->ci ? f->ci->prev : nullptr;
-    if (prev && prev != &f->co->base_ci) { *out = mon_frame_for(vm, prev); return true; }
-    if (f->co && f->co->prev && f->co->prev->ci && f->co->prev->ci != &f->co->prev->base_ci) {
-      *out = mon_frame_for(vm, f->co->prev->ci);
+    if (prev && prev != &co->base_ci) { *out = mon_frame_for(vm, prev); return true; }
+    if (co && co->prev && co->prev->ci && co->prev->ci != &co->prev->base_ci) {
+      *out = mon_frame_for(vm, co->prev->ci);
       return true;
     }
     *out = VAL_NONE;
@@ -430,10 +467,28 @@ static bool mon_dispatch(VM& vm, MonEvent ev, Proto* p, CallInfo* ci,
       m->in_cb_mask &= ~0x80000000u;
       Value evname = VAL_NONE;
       Value arg = VAL_NONE;
-      if (ev == MEV_CALL || ev == MEV_PY_START) evname = v_ptrv(pyl_str_c(vm, "call"));
-      else if (ev == MEV_PY_RETURN) { evname = v_ptrv(pyl_str_c(vm, "return")); arg = extra ? extra[0] : VAL_NONE; }
-      else if (ev == MEV_C_RETURN) { evname = v_ptrv(pyl_str_c(vm, "c_return")); arg = extra ? extra[0] : VAL_NONE; }
-      else { evname = v_ptrv(pyl_str_c(vm, "c_exception")); arg = extra ? extra[0] : VAL_NONE; }
+      if (ev == MEV_PY_START || ev == MEV_PY_RESUME) {
+        evname = v_ptrv(pyl_str_c(vm, "call"));
+      } else if (ev == MEV_CALL) {
+        // 3.15 profile：CALL→c_call 仅对 native 可调用（PyCFunction/方法描述符；Python 函数由 PY_START 报 call）
+        Value callable = extra ? extra[0] : VAL_NONE;
+        bool native = v_is_ptr(callable) &&
+                      (v_ptr(callable)->tt == T_NATIVE ||
+                       (v_ptr(callable)->tt == T_BOUND && v_is_ptr(((Bound*)v_ptr(callable))->func) &&
+                        v_ptr(((Bound*)v_ptr(callable))->func)->tt == T_NATIVE));
+        if (!native) continue;
+        evname = v_ptrv(pyl_str_c(vm, "c_call"));
+        arg = callable;
+      } else if (ev == MEV_PY_RETURN) {
+        evname = v_ptrv(pyl_str_c(vm, "return"));
+        arg = extra ? extra[0] : VAL_NONE;
+      } else if (ev == MEV_C_RETURN) {
+        evname = v_ptrv(pyl_str_c(vm, "c_return"));
+        arg = extra ? extra[0] : VAL_NONE;
+      } else {
+        evname = v_ptrv(pyl_str_c(vm, "c_exception"));
+        arg = extra ? extra[0] : VAL_NONE;
+      }
       args[0] = fv; args[1] = evname; args[2] = arg; n = 3;
       m->in_cb_mask |= 0x80000000u | (1u << t);
       Value out = VAL_NONE;
@@ -551,8 +606,9 @@ void mon_raise_landing(VM& vm) {
   vm.err_pending = 0;
   Value extra[1] = {exc};
   Value second = pyl_int(vm, (int64_t)off);
-  MonEvent ev = vm.mon_reraise ? MEV_RERAISE : MEV_RAISE;
+  MonEvent ev = vm.mon_reraise ? MEV_RERAISE : (vm.mon_throw ? MEV_PY_THROW : MEV_RAISE);
   vm.mon_reraise = 0;
+  vm.mon_throw = 0;
   mon_dispatch(vm, ev, p, ci, second, extra, 1, off, false);
   vm.err = exc;  // 吞掉回调异常：保留原异常继续回溯
   vm.err_pending = ep;
@@ -583,6 +639,14 @@ void mon_exception_handled(VM& vm, CallInfo* ci, uint32_t off) {
   Value extra[1] = {vm.err};
   Value second = pyl_int(vm, (int64_t)off);
   mon_dispatch(vm, MEV_EXCEPTION_HANDLED, p, ci, second, extra, 1, off, false);
+}
+
+void mon_stop_iteration(VM& vm, Proto* p, uint32_t off, Value value) {
+  MonitorState* m = vm.mon;
+  if (!m || !m->active || !p) return;
+  Value extra[1] = {value};
+  Value second = pyl_int(vm, (int64_t)off);
+  mon_dispatch(vm, MEV_STOP_ITERATION, p, vm.co->ci, second, extra, 1, off, true);
 }
 
 bool mon_c_events_active(VM& vm) {
@@ -667,6 +731,22 @@ static void mon_clear_tool_local(VM& vm, int t) {
   }
 }
 
+// 3.15 事件集规范化：BRANCH 伪事件展开为 LEFT|RIGHT；C_RETURN/C_RAISE 必须与 CALL 同开
+static int64_t mon_norm_event_set(VM& vm, int64_t mask) {
+  if (mask & ~((1ll << MON_EV_COUNT) - 1))
+    pyl_error(vm, EXC_VALUE, "invalid event set 0x%llx", (unsigned long long)mask);
+  int64_t cr = (1ll << MEV_C_RETURN) | (1ll << MEV_C_RAISE);
+  if ((mask & cr) && (mask & (cr | (1ll << MEV_CALL))) != (cr | (1ll << MEV_CALL)))
+    pyl_error(vm, EXC_VALUE, "cannot set C_RETURN or C_RAISE events independently");
+  mask &= ~cr;  // CPython：C_RETURN/C_RAISE 不落事件集，由 CALL + 回调子表驱动
+  mask |= (mask & (1ll << MEV_CALL)) ? cr : 0;  // 内部保留位：C 事件经 CALL 门控
+  if (mask & (1ll << MEV_BRANCH)) {
+    mask &= ~(1ll << MEV_BRANCH);
+    mask |= (1ll << MEV_BRANCH_LEFT) | (1ll << MEV_BRANCH_RIGHT);
+  }
+  return mask;
+}
+
 static Value mo_use_tool(VM& vm, uint32_t ab, int nargs, Dict*) {
   int t = check_tool(vm, arg_int(vm, ab, nargs, 0, "use_tool_id"));
   Value nv = nargs >= 2 ? vm.co->stack[ab + 1] : VAL_NONE;
@@ -704,7 +784,8 @@ static Value mo_clear_tool(VM& vm, uint32_t ab, int nargs, Dict*) {
 static Value mo_get_events(VM& vm, uint32_t ab, int nargs, Dict*) {
   int t = check_tool(vm, arg_int(vm, ab, nargs, 0, "get_events"));
   MonitorState* m = mon_used(vm, t);
-  return pyl_int(vm, (int64_t)m->events[t]);
+  int64_t cr = (1ll << MEV_C_RETURN) | (1ll << MEV_C_RAISE);
+  return pyl_int(vm, (int64_t)(m->events[t] & ~cr));  // 可见事件集不含 C 附加位（CPython 同）
 }
 static Value mo_set_events(VM& vm, uint32_t ab, int nargs, Dict*) {
   int t = check_tool(vm, arg_int(vm, ab, nargs, 0, "set_events"));
@@ -712,8 +793,7 @@ static Value mo_set_events(VM& vm, uint32_t ab, int nargs, Dict*) {
   int64_t mask = 0;
   if (nargs < 2 || !v_as_int64(vm, vm.co->stack[ab + 1], &mask))
     pyl_error(vm, EXC_TYPE, "set_events() mask must be int");
-  if (mask & ~((1ll << MON_EV_COUNT) - 1))
-    pyl_error(vm, EXC_VALUE, "invalid event set 0x%llx", (unsigned long long)mask);
+  mask = mon_norm_event_set(vm, mask);
   for (int e = 0; e < MON_EV_COUNT; e++)
     if ((mask & mon_bit((MonEvent)e)) && !v_is_ptr(m->cbs[t][e]))
       pyl_error(vm, EXC_VALUE, "tool %d must have a callback registered for event %s", t,
@@ -743,7 +823,8 @@ static Value mo_get_local_events(VM& vm, uint32_t ab, int nargs, Dict*) {
   Proto* p = code_proto(vm.co->stack[ab + 1]);
   if (!p) pyl_error(vm, EXC_TYPE, "expected a code object");
   ProtoMon* pm = pm_of(vm, p, false);
-  return pyl_int(vm, (int64_t)(pm ? pm->local[t] : 0));
+  int64_t cr = (1ll << MEV_C_RETURN) | (1ll << MEV_C_RAISE);
+  return pyl_int(vm, (int64_t)((pm ? pm->local[t] : 0) & ~cr));
 }
 static Value mo_set_local_events(VM& vm, uint32_t ab, int nargs, Dict*) {
   int t = check_tool(vm, arg_int(vm, ab, nargs, 0, "set_local_events"));
@@ -754,8 +835,7 @@ static Value mo_set_local_events(VM& vm, uint32_t ab, int nargs, Dict*) {
   int64_t mask = 0;
   if (!v_as_int64(vm, vm.co->stack[ab + 2], &mask))
     pyl_error(vm, EXC_TYPE, "set_local_events() mask must be int");
-  if (mask & ~((1ll << MON_EV_COUNT) - 1))
-    pyl_error(vm, EXC_VALUE, "invalid event set");
+  mask = mon_norm_event_set(vm, mask);
   for (int e = 0; e < MON_EV_COUNT; e++)
     if ((mask & mon_bit((MonEvent)e)) && !v_is_ptr(m->cbs[t][e]))
       pyl_error(vm, EXC_VALUE, "tool %d must have a callback registered for event %s", t,
@@ -811,11 +891,10 @@ static Value sy_setprofile(VM& vm, uint32_t ab, int nargs, Dict*) {
     m->profile_c_active = 0;
   } else {
     m->profile_cb = fn;
-    // CPython setprofile 走 PY_START/PY_RETURN + C_RETURN/C_RAISE（CALL 事件不参与，避免双 call）
-    uint32_t mask = mon_bit(MEV_PY_START) | mon_bit(MEV_PY_RETURN);
-    m->events[4] = mask;
-    // C_RETURN/C_RAISE 只在回调工具需要时包裹 native——统一开启（简单且正确）
-    m->events[4] |= mon_bit(MEV_C_RETURN) | mon_bit(MEV_C_RAISE);
+    // 3.15 legacy profile：PY_START/PY_RESUME → call，PY_RETURN/PY_YIELD → return，
+    // CALL → c_call（仅 native 可调用），C_RETURN/C_RAISE → c_return/c_exception（须与 CALL 同开）
+    m->events[4] = mon_bit(MEV_PY_START) | mon_bit(MEV_PY_RESUME) | mon_bit(MEV_PY_RETURN) |
+                   mon_bit(MEV_CALL) | mon_bit(MEV_C_RETURN) | mon_bit(MEV_C_RAISE);
     m->profile_c_active = 1;
   }
   mon_recompute_active(vm, m);
@@ -891,9 +970,9 @@ void rt_register_monitoring(VM& vm) {
     dict_set_str(vm, mon->globals, pyl_str_c(vm, "events"), v_ptrv(ev));
     static const char* N[MON_EV_COUNT] = {
         "PY_START", "PY_RESUME", "PY_RETURN", "PY_YIELD", "CALL", "LINE",
-        "INSTRUCTION", "JUMP", "BRANCH_LEFT", "BRANCH_RIGHT", "RAISE", "RERAISE",
-        "EXCEPTION_HANDLED", "PY_UNWIND", "PY_THROW", "STOP_ITERATION",
-        "C_RETURN", "C_RAISE"};
+        "INSTRUCTION", "JUMP", "BRANCH_LEFT", "BRANCH_RIGHT", "STOP_ITERATION",
+        "RAISE", "EXCEPTION_HANDLED", "PY_UNWIND", "PY_THROW", "RERAISE",
+        "C_RETURN", "C_RAISE", "BRANCH"};
     for (int e = 0; e < MON_EV_COUNT; e++)
       dict_set_str(vm, ev->globals, pyl_str_c(vm, N[e]), pyl_int(vm, (int64_t)mon_bit((MonEvent)e)));
   }

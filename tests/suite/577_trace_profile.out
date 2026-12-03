@@ -3,5 +3,5 @@ True
 ['call', 'return']
 opcodes True
 [('boom', 'ValueError', 'x')]
-['call', 'c_return', 'return']
+['call', 'c_call', 'c_return', 'return']
 True

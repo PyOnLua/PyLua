@@ -1,0 +1,6 @@
+True True True True
+True True
+tailback outer
+branch expand True
+c gate
+loop 3 True

@@ -1,0 +1,70 @@
+# 580: 3.15 事件表对齐 + 尾调用帧保留 + BRANCH 伪事件/STOP_ITERATION
+import sys
+m = sys.monitoring
+
+# 3.15 事件位值（Include/cpython/monitoring.h）
+print(int(m.events.STOP_ITERATION) == 1024, int(m.events.RAISE) == 2048,
+      int(m.events.RERAISE) == 32768, int(m.events.BRANCH) == 262144)
+print(int(m.events.BRANCH_LEFT) == 256, int(m.events.BRANCH_RIGHT) == 512)
+
+# 监控开启时尾调用不复用帧：inner 的 f_back 仍是 outer
+m.use_tool_id(m.DEBUGGER_ID, 'frames')
+def noop(code, line):
+    pass
+m.register_callback(m.DEBUGGER_ID, m.events.LINE, noop)
+m.set_events(m.DEBUGGER_ID, int(m.events.LINE))
+
+def inner():
+    f = sys._getframe(1)
+    return f.f_code.co_name
+
+def outer():
+    return inner()
+
+print('tailback', outer())
+m.set_events(m.DEBUGGER_ID, 0)
+m.free_tool_id(m.DEBUGGER_ID)
+
+# BRANCH 伪事件展开为 LEFT|RIGHT
+m.use_tool_id(m.COVERAGE_ID, 'branch')
+def onb(code, off, dest):
+    pass
+m.register_callback(m.COVERAGE_ID, m.events.BRANCH_LEFT, onb)
+m.register_callback(m.COVERAGE_ID, m.events.BRANCH_RIGHT, onb)
+m.set_events(m.COVERAGE_ID, int(m.events.BRANCH))
+want = int(m.events.BRANCH_LEFT) | int(m.events.BRANCH_RIGHT)
+print('branch expand', m.get_events(m.COVERAGE_ID) == want)
+m.set_events(m.COVERAGE_ID, 0)
+m.free_tool_id(m.COVERAGE_ID)
+
+# C_RETURN/C_RAISE 必须与 CALL 同开
+m.use_tool_id(m.PROFILER_ID, 'cgate')
+def onc(code, off, callable, arg):
+    pass
+m.register_callback(m.PROFILER_ID, m.events.CALL, onc)
+m.register_callback(m.PROFILER_ID, m.events.C_RETURN, onc)
+try:
+    m.set_events(m.PROFILER_ID, int(m.events.C_RETURN))
+except ValueError:
+    print('c gate')
+m.set_events(m.PROFILER_ID, 0)
+m.free_tool_id(m.PROFILER_ID)
+
+# STOP_ITERATION：for 耗尽时回调（code/offset/value 形状）
+nstop = [0]
+m.use_tool_id(m.DEBUGGER_ID, 'stop')
+def on_stop(code, off, value):
+    if code.co_name == 'loop':
+        nstop[0] += 1
+m.register_callback(m.DEBUGGER_ID, m.events.STOP_ITERATION, on_stop)
+m.set_events(m.DEBUGGER_ID, int(m.events.STOP_ITERATION))
+
+def loop():
+    total = 0
+    for i in range(3):
+        total += i
+    return total
+
+print('loop', loop(), nstop[0] > 0)
+m.set_events(m.DEBUGGER_ID, 0)
+m.free_tool_id(m.DEBUGGER_ID)

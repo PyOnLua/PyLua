@@ -3079,7 +3079,7 @@ void rt_register_stdlib(VM& vm) {
         "_thread", "concurrent", "multiprocessing", "ipaddress", "socketserver", "sqlite3",
         "dbm", "shelve", "bz2", "lzma", "tarfile", "ssl", "urllib", "http", "email", "xml",
         "tkinter", "turtle", "curses", "venv", "pip", "ensurepip"};
-    Rooted<Set*> rs(vm, pyl_new_set(vm, false));
+    Set* rs = pyl_new_set(vm, false);  // nokeep: gc_alloc 入保活表；set_add_str 循环内不被截断
     for (const char* nm : NAMES) set_add_str(vm, rs, pyl_str_c(vm, nm));
     Set* sset = rs;
     sset->frozen = 1;  // 填充后冻结（set_add_str 拒绝写入冻结表）
