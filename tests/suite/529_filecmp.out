@@ -1,0 +1,15 @@
+True
+False
+True
+(['same.txt'], ['diff.txt'], [])
+['diff.txt', 'only.txt', 'same.txt'] ['diff.txt', 'only2.txt', 'same.txt']
+['diff.txt', 'same.txt'] ['only.txt'] ['only2.txt']
+['diff.txt', 'same.txt']
+['same.txt'] ['diff.txt']
+[]
+diff build/tmp_filecmp_fixture/a build/tmp_filecmp_fixture/b
+Only in build/tmp_filecmp_fixture/a : ['only.txt']
+Only in build/tmp_filecmp_fixture/b : ['only2.txt']
+Identical files : ['same.txt']
+Differing files : ['diff.txt']
+FILECMP OK

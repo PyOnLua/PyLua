@@ -1,0 +1,206 @@
+# platform — 平台标识（CPython 3.15 Lib/platform.py 接口级移植）
+# ============================================================================
+# Phase B 薄模块。基于 sys/os 的轻量实现：system/node/machine/architecture/
+# uname/platform/python_version*/libc_ver/win32_ver/mac_ver。不调用子进程或
+# Windows WMI（release/version 返回空串，记入已知问题）。
+# ============================================================================
+import os
+import sys
+import struct as _struct
+from collections import namedtuple
+
+__all__ = ['system', 'node', 'release', 'version', 'machine', 'processor',
+           'architecture', 'uname', 'platform', 'python_version',
+           'python_version_tuple', 'python_implementation', 'python_build',
+           'python_compiler', 'python_branch', 'python_revision', 'libc_ver',
+           'win32_ver', 'win32_edition', 'win32_is_iot', 'mac_ver', 'ios_ver',
+           'android_ver', 'system_alias', 'freedesktop_os_release',
+           'invalidate_caches']
+
+
+def system():
+    p = sys.platform
+    if p.startswith('win'):
+        return 'Windows'
+    if p == 'darwin':
+        return 'Darwin'
+    if p.startswith('linux'):
+        return 'Linux'
+    if p.startswith('freebsd'):
+        return 'FreeBSD'
+    if p.startswith('openbsd'):
+        return 'OpenBSD'
+    return p
+
+
+def node():
+    v = os.environ.get('COMPUTERNAME')
+    if v:
+        return v
+    v = os.environ.get('HOSTNAME')
+    if v:
+        return v
+    return ''
+
+
+def release():
+    return ''
+
+
+def version():
+    return ''
+
+
+def machine():
+    v = os.environ.get('PROCESSOR_ARCHITECTURE')
+    if v:
+        return v
+    return ''
+
+
+def processor():
+    v = os.environ.get('PROCESSOR_IDENTIFIER')
+    if v:
+        return v
+    return machine()
+
+
+def architecture(executable=None, bits='', linkage=''):
+    if not bits:
+        bits = '%dbit' % (8 * _struct.calcsize('P'))
+    if not linkage:
+        if os.name == 'nt':
+            linkage = 'WindowsPE'
+        else:
+            linkage = 'ELF'
+    return bits, linkage
+
+
+uname_result = namedtuple('uname_result',
+                          ['system', 'node', 'release', 'version',
+                           'machine', 'processor'])
+
+
+def uname():
+    return uname_result(system(), node(), release(), version(), machine(),
+                        processor())
+
+
+def platform(aliased=False, terse=False):
+    if terse:
+        parts = [system(), release(), machine()]
+    else:
+        parts = [system(), release(), version(), machine()]
+    out = []
+    for p in parts:
+        if p:
+            out.append(p)
+    return '-'.join(out)
+
+
+def _version_info():
+    vi = getattr(sys, 'version_info', None)
+    if vi is not None:
+        return vi
+    s = sys.version.split(' ')[0].split('.')
+    vals = []
+    for x in s[:3]:
+        try:
+            vals.append(int(x))
+        except ValueError:
+            vals.append(0)
+    while len(vals) < 3:
+        vals.append(0)
+    return vals
+
+
+def python_version():
+    vi = _version_info()
+    return '%d.%d.%d' % (vi[0], vi[1], vi[2])
+
+
+def python_version_tuple():
+    vi = _version_info()
+    return (str(vi[0]), str(vi[1]), str(vi[2]))
+
+
+def python_implementation():
+    imp = getattr(sys, 'implementation', None)
+    if imp is not None:
+        n = getattr(imp, 'name', '')
+        if n == 'cpython':
+            return 'CPython'
+        if n == 'pypy':
+            return 'PyPy'
+        if n == 'ironpython':
+            return 'IronPython'
+        if n == 'jython':
+            return 'Jython'
+        if n:
+            return n
+    return ''
+
+
+def python_build():
+    return ('', '')
+
+
+def python_compiler():
+    return ''
+
+
+def python_branch():
+    return ''
+
+
+def python_revision():
+    return ''
+
+
+def libc_ver(executable=None, lib='', version='', chunksize=16384):
+    return (lib, version)
+
+
+def win32_ver(release='', version='', csd='', ptype=''):
+    return (release, version, csd, ptype)
+
+
+def win32_edition():
+    return ''
+
+
+def win32_is_iot():
+    return False
+
+
+def mac_ver(release='', versioninfo=('', '', ''), machine=''):
+    return (release, versioninfo, machine)
+
+
+ios_ver_result = namedtuple('ios_ver_result',
+                            ['system', 'release', 'model', 'is_simulator'])
+
+
+def ios_ver(system='', release='', model='', is_simulator=False):
+    return ios_ver_result(system, release, model, is_simulator)
+
+
+def android_ver(release='', api_level=0, manufacturer='', model='',
+                device='', is_emulator=False):
+    return {'release': release, 'api_level': api_level,
+            'manufacturer': manufacturer, 'model': model, 'device': device,
+            'is_emulator': is_emulator}
+
+
+def system_alias(system_name, release_name, version_name):
+    return (system_name, release_name, version_name)
+
+
+def freedesktop_os_release():
+    if not sys.platform.startswith('linux'):
+        raise OSError('not supported on this platform')
+    return {}
+
+
+def invalidate_caches():
+    pass

@@ -1,0 +1,34 @@
+# 529_filecmp — 文件/目录比较（CPython 3.15 Lib/filecmp.py 接口级移植）。
+# 期望输出与 CPython 3.15.2 同一脚本逐字节一致；dircmp 用 shallow=False 避免
+# 同秒 mtime 歧义。
+import os
+import filecmp
+import shutil
+
+root = 'build/tmp_filecmp_fixture'
+if os.path.exists(root):
+    shutil.rmtree(root)
+os.makedirs(root + '/a')
+os.makedirs(root + '/b')
+for p, data in ((root + '/a/same.txt', b'same'), (root + '/b/same.txt', b'same'),
+                (root + '/a/diff.txt', b'aaaa'), (root + '/b/diff.txt', b'bbbb'),
+                (root + '/a/only.txt', b'x'), (root + '/b/only2.txt', b'y')):
+    f = open(p, 'wb')
+    f.write(data)
+    f.close()
+
+print(filecmp.cmp(root + '/a/same.txt', root + '/b/same.txt', shallow=False))
+print(filecmp.cmp(root + '/a/diff.txt', root + '/b/diff.txt', shallow=False))
+print(filecmp.cmp(root + '/a/same.txt', root + '/b/same.txt'))
+print(filecmp.cmpfiles(root + '/a', root + '/b', ['same.txt', 'diff.txt'],
+                       shallow=False))
+d = filecmp.dircmp(root + '/a', root + '/b', shallow=False)
+print(d.left_list, d.right_list)
+print(sorted(d.common), sorted(d.left_only), sorted(d.right_only))
+print(sorted(d.common_files))
+print(sorted(d.same_files), sorted(d.diff_files))
+d.phase4()
+print(sorted(d.subdirs))
+d.report()
+shutil.rmtree(root)
+print('FILECMP OK')
