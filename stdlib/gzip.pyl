@@ -147,26 +147,30 @@ class GzipFile(_GzReadMixin):
     def flush(self):
         if self.closed:
             raise ValueError('I/O operation on closed file')
-
-    def close(self):
-        if self.closed:
-            return
-        self.closed = True
-        if 'r' in self.mode:
-            if self._buf is not None:
-                self._buf.close()  # 保留对象：close 后 read 走 BytesIO 的 ValueError
-            self._close_own()
+        if 'r' in self.mode or not self._data:
             return
         mt = self.mtime
         if mt is None:
             mt = int(time.time())
         payload = _compress_with_mtime(bytes(self._data), self.compresslevel, mt)
         self._data = bytearray()
+        self.fileobj.write(payload)
+        if hasattr(self.fileobj, 'flush'):
+            self.fileobj.flush()
+
+    def close(self):
+        if self.closed:
+            return
+        if 'r' in self.mode:
+            if self._buf is not None:
+                self._buf.close()  # 保留对象：close 后 read 走 BytesIO 的 ValueError
+            self._close_own()
+            self.closed = True
+            return
         try:
-            self.fileobj.write(payload)
-            if hasattr(self.fileobj, 'flush'):
-                self.fileobj.flush()
+            self.flush()
         finally:
+            self.closed = True
             self._close_own()
 
     def __enter__(self):
@@ -219,6 +223,9 @@ class _GzTextWriter:
         self._w.write(s.encode(self._enc))
         self.closed = self._w.closed
         return len(s)
+
+    def flush(self):
+        self._w.flush()
 
     def close(self):
         self._w.close()
