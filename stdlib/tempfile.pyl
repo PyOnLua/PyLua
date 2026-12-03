@@ -2,8 +2,8 @@
 # ============================================================================
 # Phase B 文件工具链。覆盖 gettempdir/gettempprefix、mkdtemp/mktemp、
 # NamedTemporaryFile/TemporaryFile/SpooledTemporaryFile（不池化）/TemporaryDirectory。
-# 偏差：mkstemp 需要原生 fd 与 os.close，本仓无该底座，报 NotImplementedError；
-# 临时名用 os.urandom 生成（非 CPython 的 Random 序列）。记入已知问题。
+# 偏差：临时名用 os.urandom 生成（非 CPython 的 Random 序列）；Spooled 不池化。
+# mkstemp 走 _os.open/close/read/write/fdopen（O_CREAT|O_EXCL），返回真实 fd。
 # ============================================================================
 import os
 
@@ -74,8 +74,18 @@ def mktemp(suffix=None, prefix=None, dir=None):
 
 
 def mkstemp(suffix=None, prefix=None, dir=None, text=False):
-    raise NotImplementedError(
-        'tempfile.mkstemp requires native fd support (os.open/os.close)')
+    prefix, suffix, dir = _sanitize(suffix, prefix, dir)
+    flags = os.O_RDWR | os.O_CREAT | os.O_EXCL
+    if os.name == 'nt':
+        flags |= os.O_BINARY
+    for i in range(TMP_MAX):
+        name = os.path.join(dir, prefix + _candidate() + suffix)
+        try:
+            fd = os.open(name, flags, 0o600)
+            return fd, name
+        except FileExistsError:
+            continue
+    raise FileExistsError('No usable temporary file name found')
 
 
 def _to_exclusive(mode):

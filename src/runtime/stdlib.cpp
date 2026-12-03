@@ -15,6 +15,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <io.h>
+#include <fcntl.h>
 #include <direct.h>
 #include <sys/utime.h>
 #include <sys/stat.h>
@@ -2352,6 +2353,116 @@ static Value os_urandom(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_error(vm, EXC_IO, "urandom: no entropy source available");
   return v_ptrv(b);
 }
+// ---- fd 原语（tempfile.mkstemp / os.fdopen 底座） ----
+static Value os_open_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs < 2) pyl_error(vm, EXC_TYPE, "open() missing required argument 'flags'");
+  if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
+    pyl_error(vm, EXC_TYPE, "open() expects file path str");
+  Str* path = (Str*)v_ptr(ARG(0));
+  int64_t flags, mode = 0777;
+  if (!v_as_int64(vm, ARG(1), &flags))
+    pyl_error(vm, EXC_TYPE, "open() flags must be int");
+  if (nargs >= 3 && !v_as_int64(vm, ARG(2), &mode))
+    pyl_error(vm, EXC_TYPE, "open() mode must be int");
+  int fd;
+#ifdef _WIN32
+  int fl = (int)flags;
+  if (!(fl & (_O_BINARY | _O_TEXT))) fl |= _O_BINARY;  // CPython Windows 缺省二进制
+  std::wstring wp = path_wide(path);
+  fd = _wopen(wp.c_str(), fl, (int)mode);
+#else
+  fd = ::open(path->data, (int)flags, (mode_t)mode);
+#endif
+  if (fd < 0) pyl_os_error(vm, errno, path);
+  return pyl_int(vm, fd);
+}
+static Value os_close_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NA1();
+  int64_t fd;
+  if (!v_as_int64(vm, ARG(0), &fd)) pyl_error(vm, EXC_TYPE, "close() fd must be int");
+#ifdef _WIN32
+  if (_close((int)fd) != 0) pyl_os_error(vm, errno, nullptr);
+#else
+  if (close((int)fd) != 0) pyl_os_error(vm, errno, nullptr);
+#endif
+  return VAL_NONE;
+}
+static Value os_read_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs < 2) pyl_error(vm, EXC_TYPE, "read() missing required argument 'n'");
+  int64_t fd, n;
+  if (!v_as_int64(vm, ARG(0), &fd) || !v_as_int64(vm, ARG(1), &n) || n < 0)
+    pyl_error(vm, EXC_TYPE, "read() expects fd and non-negative n");
+  if (n > 0x7FFFFFF0ll) pyl_error(vm, EXC_OVERFLOW, "read() size too large");
+  std::string buf((size_t)n, '\0');
+  CxxGuard<std::string> gbak(vm, &buf);
+#ifdef _WIN32
+  int r = _read((int)fd, buf.data(), (unsigned)n);
+#else
+  ssize_t r = read((int)fd, buf.data(), (size_t)n);
+#endif
+  if (r < 0) pyl_os_error(vm, errno, nullptr);
+  return v_ptrv(pyl_new_bytes(vm, buf.data(), (uint32_t)r));
+}
+static Value os_write_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs < 2) pyl_error(vm, EXC_TYPE, "write() missing required argument 'data'");
+  int64_t fd;
+  if (!v_as_int64(vm, ARG(0), &fd))
+    pyl_error(vm, EXC_TYPE, "write() fd must be int");
+  if (!v_is_byteslike(ARG(1)))
+    pyl_error(vm, EXC_TYPE, "write() argument must be bytes-like");
+  uint32_t n = v_bl_len(ARG(1));
+  const char* p = (const char*)v_bl_data(ARG(1));
+#ifdef _WIN32
+  int r = _write((int)fd, p, (unsigned)n);
+#else
+  ssize_t r = write((int)fd, p, (size_t)n);
+#endif
+  if (r < 0) pyl_os_error(vm, errno, nullptr);
+  return pyl_int(vm, (int64_t)r);
+}
+static Value os_lseek_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  int64_t fd, off, whence = 0;
+  if (nargs < 2 || !v_as_int64(vm, ARG(0), &fd) || !v_as_int64(vm, ARG(1), &off))
+    pyl_error(vm, EXC_TYPE, "lseek() expects fd and offset");
+  if (nargs >= 3 && !v_as_int64(vm, ARG(2), &whence))
+    pyl_error(vm, EXC_TYPE, "lseek() whence must be int");
+#ifdef _WIN32
+  __int64 r = _lseeki64((int)fd, off, (int)whence);
+#else
+  off_t r = lseek((int)fd, (off_t)off, (int)whence);
+#endif
+  if (r < 0) pyl_os_error(vm, errno, nullptr);
+  return pyl_int(vm, (int64_t)r);
+}
+static Value os_fdopen_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  int64_t fd;
+  if (nargs < 1 || !v_as_int64(vm, ARG(0), &fd))
+    pyl_error(vm, EXC_TYPE, "fdopen() expects an int fd");
+  Str* mode_s = pyl_str_c(vm, "r");
+  if (nargs >= 2) {
+    if (!(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_STR))
+      pyl_error(vm, EXC_TYPE, "fdopen() mode must be str");
+    mode_s = (Str*)v_ptr(ARG(1));
+  }
+  char mode_c[8] = "r";
+  for (uint32_t i = 0; i < mode_s->len && i < 7; i++) mode_c[i] = mode_s->data[i];
+  bool binary = strchr(mode_c, 'b') != nullptr;
+  bool writable = strchr(mode_c, 'w') || strchr(mode_c, 'a') || strchr(mode_c, '+');
+#ifdef _WIN32
+  FILE* fp = _fdopen((int)fd, mode_c);
+#else
+  FILE* fp = fdopen((int)fd, mode_c);
+#endif
+  if (!fp) {
+#ifdef _WIN32
+    _close((int)fd);
+#else
+    close((int)fd);
+#endif
+    pyl_os_error(vm, errno, nullptr);
+  }
+  return v_ptrv(pyl_new_file(vm, fp, writable, binary, nullptr, nullptr, nullptr, mode_s));
+}
 // os.path（Module 子对象）
 static fs::path osp_path(Str* p) {
 #ifdef _WIN32
@@ -3008,6 +3119,12 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, os, "strerror", os_strerror);
   mod_fn(vm, os, "cpu_count", os_cpu_count);
   mod_fn(vm, os, "urandom", os_urandom);
+  mod_fn(vm, os, "open", os_open_fd);
+  mod_fn(vm, os, "close", os_close_fd);
+  mod_fn(vm, os, "read", os_read_fd);
+  mod_fn(vm, os, "write", os_write_fd);
+  mod_fn(vm, os, "lseek", os_lseek_fd);
+  mod_fn(vm, os, "fdopen", os_fdopen_fd);
   {
     dict_set_str(vm, os->globals, pyl_str_c(vm, "F_OK"), pyl_int(vm, 0));
     dict_set_str(vm, os->globals, pyl_str_c(vm, "X_OK"), pyl_int(vm, 1));
@@ -3023,6 +3140,27 @@ void rt_register_stdlib(VM& vm) {
     dict_set_str(vm, os->globals, pyl_str_c(vm, "SEEK_SET"), pyl_int(vm, 0));
     dict_set_str(vm, os->globals, pyl_str_c(vm, "SEEK_CUR"), pyl_int(vm, 1));
     dict_set_str(vm, os->globals, pyl_str_c(vm, "SEEK_END"), pyl_int(vm, 2));
+#ifdef _WIN32
+    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_RDONLY"), pyl_int(vm, _O_RDONLY));
+    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_WRONLY"), pyl_int(vm, _O_WRONLY));
+    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_RDWR"), pyl_int(vm, _O_RDWR));
+    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_APPEND"), pyl_int(vm, _O_APPEND));
+    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_CREAT"), pyl_int(vm, _O_CREAT));
+    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_TRUNC"), pyl_int(vm, _O_TRUNC));
+    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_EXCL"), pyl_int(vm, _O_EXCL));
+    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_BINARY"), pyl_int(vm, _O_BINARY));
+    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_TEXT"), pyl_int(vm, _O_TEXT));
+#else
+    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_RDONLY"), pyl_int(vm, O_RDONLY));
+    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_WRONLY"), pyl_int(vm, O_WRONLY));
+    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_RDWR"), pyl_int(vm, O_RDWR));
+    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_APPEND"), pyl_int(vm, O_APPEND));
+    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_CREAT"), pyl_int(vm, O_CREAT));
+    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_TRUNC"), pyl_int(vm, O_TRUNC));
+    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_EXCL"), pyl_int(vm, O_EXCL));
+    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_BINARY"), pyl_int(vm, 0));
+    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_TEXT"), pyl_int(vm, 0));
+#endif
   }
   dict_set_str(vm, os->globals, pyl_str_c(vm, "environ"), v_ptrv(make_environ(vm)));
 #ifdef _WIN32
