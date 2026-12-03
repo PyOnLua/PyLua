@@ -20,7 +20,7 @@ namespace pyl {
 namespace {
 #include "codec_tables.inc"
 
-enum ErrMode { ERR_STRICT, ERR_IGNORE, ERR_REPLACE };
+enum ErrMode { ERR_STRICT, ERR_IGNORE, ERR_REPLACE, ERR_XMLCHARREF };
 
 enum EncKind {
   ENC_UTF8, ENC_UTF16, ENC_UTF16LE, ENC_UTF16BE, ENC_UTF32, ENC_UTF32LE,
@@ -81,6 +81,7 @@ static ErrMode parse_errors(VM& vm, Str* e) {
   if (e->len == 7 && memcmp(e->data, "replace", 7) == 0) return ERR_REPLACE;
   // surrogateescape 近似：本仓 str 为合法 UTF-8，无法携带孤立代理；按 replace 处理
   if (e->len == 15 && memcmp(e->data, "surrogateescape", 15) == 0) return ERR_REPLACE;
+  if (e->len == 17 && memcmp(e->data, "xmlcharrefreplace", 17) == 0) return ERR_XMLCHARREF;
   pyl_error(vm, EXC_VALUE, "bad errors value '%.*s'", (int)e->len, e->data);
 }
 
@@ -1124,6 +1125,11 @@ static Bytes* enc_ascii_latin(VM& vm, Str* s, bool latin, Str* encName, ErrMode 
     else {
       if (em == ERR_STRICT) { sb.free_buf(vm); codec_err(vm, EXC_UNICODE_ENC, encName, "encode character", i); }
       if (em == ERR_REPLACE) sb.putc1(vm, '?');
+      else if (em == ERR_XMLCHARREF) {
+        char ref[16];
+        int rn = snprintf(ref, sizeof ref, "&#%u;", cp);
+        sb.put(vm, ref, (uint32_t)rn);
+      }
     }
     i += adv;
   }

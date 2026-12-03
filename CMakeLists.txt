@@ -150,6 +150,21 @@ set_target_properties(_socket PROPERTIES PREFIX "" SUFFIX ".pil"
   RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib)
 add_dependencies(_socket stdlib_lib)
 
+# ---- expat 原生核插件（2026-12-03）：pyexpat.pil（xml.etree/minidom 底座）----
+set(EXPAT_DIR ${CMAKE_SOURCE_DIR}/third_party/expat)
+add_library(pyexpat MODULE
+  src/ext/expat/expat_core.c
+  ${EXPAT_DIR}/xcs.c
+  ${EXPAT_DIR}/xmlparse.c
+  ${EXPAT_DIR}/xmlrole.c
+  ${EXPAT_DIR}/xmltok.c)
+target_include_directories(pyexpat PRIVATE src ${EXPAT_DIR})
+target_compile_definitions(pyexpat PRIVATE XML_STATIC)
+set_target_properties(pyexpat PROPERTIES PREFIX "" SUFFIX ".pil"
+  LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib
+  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib)
+add_dependencies(pyexpat stdlib_lib)
+
 # hashlib 原生核插件（2026-12-03）：third_party/hashlib 算法 + 插件胶水，
 # 输出 build/Lib/_hashlib.pil（stdlib/hashlib.pyl 前端）。
 add_library(_hashlib MODULE

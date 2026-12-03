@@ -1,0 +1,36 @@
+# 552_xml_etree — pyexpat.pil + xml.etree.ElementTree（解析/生成/命名空间/
+# iterparse/ElementPath）。期望输出由 CPython 3.15.2 运行同一脚本生成。
+import io
+from xml.etree import ElementTree as ET
+
+raw = ('<root xmlns="urn:d" xmlns:p="urn:p">'
+       '<p:a id="1">t</p:a><b><![CDATA[cd]]></b><!--c--><?pi data?></root>')
+r = ET.fromstring(raw)
+print(r.tag)
+print([e.tag for e in r])
+print(r[0].attrib)
+print(ET.tostring(r, encoding='unicode'))
+print(ET.tostring(r))
+print(r.find('{urn:p}a').text)
+print([e.tag for e in r.findall('.//{urn:d}b')])
+
+buf = io.BytesIO(b'<r><a>1</a><a>2</a></r>')
+for ev, el in ET.iterparse(buf, events=('start', 'end')):
+    print(ev, el.tag, el.text)
+
+s = io.StringIO()
+ET.ElementTree(r).write(s, encoding='unicode')
+print(s.getvalue())
+
+print(ET.QName('{urn:x}t'))
+
+try:
+    ET.fromstring('<a><b></a>')
+    print('no-error')
+except ET.ParseError as e:
+    print('parseerror', hasattr(e, 'code'), hasattr(e, 'position'))
+
+e = ET.Element('a', {'x': '1'})
+ET.SubElement(e, 'b').text = 'z'
+print(ET.tostring(e, encoding='unicode'))
+print('XML_ETREE OK')

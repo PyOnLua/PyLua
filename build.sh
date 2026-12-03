@@ -232,6 +232,18 @@ fi
   $HASHLIB/md5.c $HASHLIB/sha1.c $HASHLIB/sha256.c $HASHLIB/sha512.c \
   -o build/Lib/_hashlib.pil
 
+# ---- expat 原生核插件 pyexpat.pil（2026-12-03 网络标准库轮：xml 底座）----
+# 来源 third_party/expat（CPython 3.15.2 Modules/expat），MANIFEST 锁定；
+# 源集与 CPython PCbuild/pyexpat.vcxproj 一致（xcs/xmlparse/xmlrole/xmltok）。
+EXPAT=third_party/expat
+if ! (cd "$EXPAT" && sha256sum -c MANIFEST.sha256 --quiet); then
+  echo "FATAL: expat vendored tree checksum mismatch ($EXPAT/MANIFEST.sha256)" >&2; exit 1
+fi
+"$CC_" $OPT -shared -fPIC -Isrc -I$EXPAT -DXML_STATIC \
+  src/ext/expat/expat_core.c \
+  $EXPAT/xcs.c $EXPAT/xmlparse.c $EXPAT/xmlrole.c $EXPAT/xmltok.c \
+  -o build/Lib/pyexpat.pil
+
 # ---- aes-gcm-siv 原生核插件 _aes_gcm_siv.pil（第三方 LINE aes-gcm-siv 1.6.0）----
 # 算法底座 third_party/aes-gcm-siv/（RFC 8452；generic + x86_64 + arm64 三后端，
 # MANIFEST.sha256 锁定；唯一本地修改=移除进程级 CPU 特性缓存，见该目录 README）。
@@ -359,4 +371,4 @@ done
 # 纯 C、仅含 src/host/pylua_ext.h（公共 ABI）——与宿主零符号耦合；.pil 为约定
 # 扩展名（Windows 下即 dll、POSIX 下即 so，加载器按完整路径不挑扩展名）
 "$CC_" $OPT -shared -fPIC -Isrc tests/ext/testext.c -o build/testext.pil
-echo "== OK: pylua/pyluac/tests/testext.pil + Lib/_ctypes.pil + Lib/_complex.pil + Lib/_hashlib.pil + Lib/_aes_gcm_siv.pil + Lib/_socket.pil + libpylua.a + $DYLIB + embed-kit =="
+echo "== OK: pylua/pyluac/tests/testext.pil + Lib/_ctypes.pil + Lib/_complex.pil + Lib/_hashlib.pil + Lib/_aes_gcm_siv.pil + Lib/_socket.pil + Lib/pyexpat.pil + libpylua.a + $DYLIB + embed-kit =="

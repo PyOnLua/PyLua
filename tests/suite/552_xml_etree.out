@@ -1,0 +1,18 @@
+{urn:d}root
+['{urn:p}a', '{urn:d}b']
+{'id': '1'}
+<ns0:root xmlns:ns0="urn:d" xmlns:ns1="urn:p"><ns1:a id="1">t</ns1:a><ns0:b>cd</ns0:b></ns0:root>
+b'<ns0:root xmlns:ns0="urn:d" xmlns:ns1="urn:p"><ns1:a id="1">t</ns1:a><ns0:b>cd</ns0:b></ns0:root>'
+t
+['{urn:d}b']
+start r None
+start a 1
+end a 1
+start a 2
+end a 2
+end r None
+<ns0:root xmlns:ns0="urn:d" xmlns:ns1="urn:p"><ns1:a id="1">t</ns1:a><ns0:b>cd</ns0:b></ns0:root>
+{urn:x}t
+parseerror True True
+<a x="1"><b>z</b></a>
+XML_ETREE OK
