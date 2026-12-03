@@ -1,0 +1,60 @@
+# 554_http_client — http.client 解析面 + http.cookies + html + mimetypes。
+# 期望输出由 CPython 3.15.2 运行同一脚本生成（HTTPResponse 用假 sock）。
+import io
+import http.client
+import http.cookies
+import html
+import mimetypes
+
+
+class FakeSock:
+    def __init__(self, data):
+        self.data = data
+        self.closed = False
+
+    def makefile(self, mode, *args):
+        return io.BytesIO(self.data)
+
+    def close(self):
+        self.closed = True
+
+
+r = http.client.HTTPResponse(FakeSock(
+    b'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n'
+    b'Content-Length: 5\r\nX-Test: yes\r\n\r\nhello'))
+r.begin()
+print(r.status, r.reason, r.version)
+print(r.getheader('content-type'), r.getheader('X-Test'))
+print(r.read())
+r.close()
+
+r2 = http.client.HTTPResponse(FakeSock(
+    b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n'
+    b'5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n'))
+r2.begin()
+print(r2.getheader('Transfer-Encoding'), r2.read())
+r2.close()
+
+r3 = http.client.HTTPResponse(FakeSock(b'HTTP/1.0 204 No Content\r\n\r\n'))
+r3.begin()
+print(r3.status, r3.reason, r3.read())
+
+try:
+    http.client.HTTPConnection('127.0.0.1', 1, timeout=0.01)
+    print('conn ok')
+except Exception:
+    print('conn error')
+
+c = http.cookies.SimpleCookie()
+c['a'] = '1'
+c['b'] = 'x y'
+print(c.output())
+c2 = http.cookies.SimpleCookie()
+c2.load('k=v; z=9')
+print(c2['k'].value, c2['z'].value)
+
+print(html.escape('<a href="x">&</a>'))
+print(html.unescape('&lt;x&gt;&#65;'))
+print(mimetypes.guess_type('a.txt'))
+print(mimetypes.guess_type('a.html')[0])
+print('HTTP_CLIENT OK')
