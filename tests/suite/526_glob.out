@@ -1,0 +1,10 @@
+['build/tmp_glob_fixture\\a.txt']
+['build/tmp_glob_fixture\\b.py']
+['build/tmp_glob_fixture\\.h.txt']
+['build/tmp_glob_fixture/sub\\c.txt']
+['build/tmp_glob_fixture\\a.txt', 'build/tmp_glob_fixture\\sub\\c.txt', 'build/tmp_glob_fixture\\sub\\deep\\e.txt']
+['build/tmp_glob_fixture\\', 'build/tmp_glob_fixture\\a.txt', 'build/tmp_glob_fixture\\b.py', 'build/tmp_glob_fixture\\sub', 'build/tmp_glob_fixture\\sub\\c.txt', 'build/tmp_glob_fixture\\sub\\d.py', 'build/tmp_glob_fixture\\sub\\deep', 'build/tmp_glob_fixture\\sub\\deep\\e.txt']
+['a.txt']
+['.h.txt', 'a.txt']
+a[*]b[[].txt
+GLOB OK

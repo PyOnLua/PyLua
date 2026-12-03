@@ -1,0 +1,32 @@
+# 526_glob — 路径通配符展开（CPython 3.15 Lib/glob.py 接口级移植；经典递归
+# 算法，支持 ** / root_dir / include_hidden）。期望输出与 CPython 3.15.2 同一
+# 脚本逐字节一致。
+import glob
+import os
+
+root = 'build/tmp_glob_fixture'
+if os.path.exists(root):
+    import shutil
+    shutil.rmtree(root)
+os.makedirs(root + '/sub')
+os.makedirs(root + '/sub/deep')
+for p, data in ((root + '/a.txt', b'a'), (root + '/b.py', b'b'),
+                (root + '/.h.txt', b'h'), (root + '/sub/c.txt', b'c'),
+                (root + '/sub/d.py', b'd'), (root + '/sub/deep/e.txt', b'e')):
+    f = open(p, 'wb')
+    f.write(data)
+    f.close()
+
+print(sorted(glob.glob(root + '/*.txt')))
+print(sorted(glob.glob(root + '/*.py')))
+print(sorted(glob.glob(root + '/.*.txt')))
+print(sorted(glob.glob(root + '/sub/*.txt')))
+print(sorted(glob.glob(root + '/**/*.txt', recursive=True)))
+print(sorted(glob.glob(root + '/**', recursive=True)))
+print(sorted(glob.glob('*.txt', root_dir=root)))
+print(sorted(glob.glob('*.txt', root_dir=root, include_hidden=True)))
+print(glob.escape('a*b[.txt'))
+
+import shutil
+shutil.rmtree(root)
+print('GLOB OK')

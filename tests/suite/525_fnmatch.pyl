@@ -1,0 +1,16 @@
+# 525_fnmatch — shell 通配符匹配（CPython 3.15 Lib/fnmatch.py 接口级移植）。
+# 期望输出与 CPython 3.15.2 同一脚本逐字节一致（translate 的文案形态不同，
+# 不在对拍范围）。
+import fnmatch
+
+cases = [
+    ('foo.txt', '*.txt'), ('foo.TXT', '*.txt'), ('abc', 'a?c'),
+    ('a1', 'a[0-9]'), ('ab', 'a[!0-9]'), ('a-', 'a[-]'), ('x', '['),
+    ('a/b', 'a/*'), ('hello', 'h*o'), ('hello', 'h*l*o'),
+]
+for name, pat in cases:
+    print(name, pat, fnmatch.fnmatch(name, pat), fnmatch.fnmatchcase(name, pat))
+print(fnmatch.filter(['a.txt', 'b.py', 'c.txt'], '*.txt'))
+print(fnmatch.filterfalse(['a.txt', 'b.py', 'c.txt'], '*.txt'))
+print(fnmatch.fnmatchcase('abc', 'a[bc]c'), fnmatch.fnmatchcase('adc', 'a[!bc]c'))
+print('FNMATCH OK')

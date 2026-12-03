@@ -1,0 +1,11 @@
+True True
+True
+b'abc'
+False
+b'xyz'
+True True
+False
+tmp b'tmp'
+True
+mkstemp unsupported
+TEMPFILE OK

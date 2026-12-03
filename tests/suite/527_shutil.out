@@ -1,0 +1,17 @@
+build/tmp_shutil_fixture/copy-a.txt
+b'alpha'
+build/tmp_shutil_fixture/copy-b.py
+build/tmp_shutil_fixture/copy2-a.txt
+5
+['copy-a.txt', 'copy-b.py', 'copy2-a.txt', 'src']
+['a.txt', 'b.py', 'sub']
+['c.txt']
+b'charlie'
+['a.txt', 'sub']
+False True
+['c.txt']
+True
+10
+False
+False
+SHUTIL OK

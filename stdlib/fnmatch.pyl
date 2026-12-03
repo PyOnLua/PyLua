@@ -1,0 +1,153 @@
+# fnmatch — shell 通配符匹配（CPython 3.15 Lib/fnmatch.py 接口级移植）
+# ============================================================================
+# Phase B 文件工具链。匹配为脚本回溯实现（不依赖 re）；translate 产出简化
+# 正则（文案与 CPython 3.15 的原子组/`\z` 形态不同，匹配语义一致）。
+# 只收 str；偏差记入 docs/已知问题.md。
+# ============================================================================
+import os
+
+__all__ = ["filter", "filterfalse", "fnmatch", "fnmatchcase", "translate"]
+
+
+def _match_class(pat, i, ch):
+    # pat[i] == '['；返回 (是否匹配, ']' 之后的下标或字面 '[' 之后)
+    n = len(pat)
+    j = i + 1
+    neg = False
+    if j < n and pat[j] == '!':
+        neg = True
+        j = j + 1
+    matched = False
+    first = True
+    while j < n:
+        c = pat[j]
+        if c == ']' and not first:
+            j = j + 1
+            break
+        first = False
+        if j + 2 < n and pat[j + 1] == '-' and pat[j + 2] != ']':
+            if pat[j] <= ch <= pat[j + 2]:
+                matched = True
+            j = j + 3
+        else:
+            if c == ch:
+                matched = True
+            j = j + 1
+    else:
+        return (ch == '[', i + 1)
+    return ((not matched) if neg else matched, j)
+
+
+def _match(name, pat):
+    ni = 0
+    pi = 0
+    star = -1
+    mark = 0
+    n = len(name)
+    m = len(pat)
+    while ni < n:
+        if pi < m:
+            c = pat[pi]
+            if c == '*':
+                star = pi
+                mark = ni
+                pi = pi + 1
+                continue
+            if c == '?':
+                ni = ni + 1
+                pi = pi + 1
+                continue
+            if c == '[':
+                ok, np = _match_class(pat, pi, name[ni])
+                if ok:
+                    ni = ni + 1
+                    pi = np
+                    continue
+            elif name[ni] == c:
+                ni = ni + 1
+                pi = pi + 1
+                continue
+        if star >= 0:
+            mark = mark + 1
+            ni = mark
+            pi = star + 1
+            continue
+        return False
+    while pi < m and pat[pi] == '*':
+        pi = pi + 1
+    return pi == m
+
+
+def fnmatchcase(name, pat):
+    return _match(name, pat)
+
+
+def fnmatch(name, pat):
+    name = os.path.normcase(name)
+    pat = os.path.normcase(pat)
+    return fnmatchcase(name, pat)
+
+
+def filter(names, pat):
+    pat = os.path.normcase(pat)
+    out = []
+    for name in names:
+        if _match(os.path.normcase(name), pat):
+            out.append(name)
+    return out
+
+
+def filterfalse(names, pat):
+    pat = os.path.normcase(pat)
+    out = []
+    for name in names:
+        if not _match(os.path.normcase(name), pat):
+            out.append(name)
+    return out
+
+
+def _escape_literal(c):
+    if c in '.^$*+?{}[]\\|()':
+        return '\\' + c
+    return c
+
+
+def translate(pat):
+    # 简化形态：`(?s:...)\Z`；`*`/`?`/`[seq]` 的语义与 CPython 一致。
+    res = ['(?s:']
+    i = 0
+    n = len(pat)
+    while i < n:
+        c = pat[i]
+        i = i + 1
+        if c == '*':
+            res.append('.*')
+        elif c == '?':
+            res.append('.')
+        elif c == '[':
+            j = i
+            if j < n and pat[j] == '!':
+                j = j + 1
+            if j < n and pat[j] == ']':
+                j = j + 1
+            while j < n and pat[j] != ']':
+                j = j + 1
+            if j >= n:
+                res.append('\\[')
+            else:
+                stuff = pat[i:j]
+                i = j + 1
+                if stuff == '':
+                    res.append('(?!)')
+                elif stuff == '!':
+                    res.append('.')
+                else:
+                    if stuff[0] == '!':
+                        stuff = '^' + stuff[1:]
+                    elif stuff[0] == '^' or stuff[0] == '[':
+                        stuff = '\\' + stuff
+                    res.append('[' + stuff + ']')
+        else:
+            res.append(_escape_literal(c))
+    res.append(')\\Z')
+    return ''.join(res)
