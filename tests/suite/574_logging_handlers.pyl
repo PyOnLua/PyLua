@@ -1,0 +1,47 @@
+import io
+import logging
+import logging.handlers as lh
+import os
+import shutil
+import tempfile
+
+log = logging.getLogger('n')
+r1 = logging.LogRecord('n', logging.INFO, 'f.py', 1, 'a', (), None)
+r2 = logging.LogRecord('n', logging.INFO, 'f.py', 2, 'b', (), None)
+
+h = logging.StreamHandler(io.StringIO())
+h.setFormatter(logging.Formatter('%(levelname)s:%(message)s'))
+h.emit(r1)
+print(repr(h.stream.getvalue()))
+
+nh = logging.NullHandler()
+nh.handle(r1)
+print(type(nh).__name__)
+
+d = tempfile.mkdtemp()
+p = os.path.join(d, 'w.log')
+wh = lh.WatchedFileHandler(p)
+wh.setFormatter(logging.Formatter('%(message)s'))
+wh.emit(r1)
+wh.close()
+f = open(p)
+print(repr(f.read()))
+f.close()
+
+base = logging.StreamHandler(io.StringIO())
+base.setFormatter(logging.Formatter('%(message)s'))
+mh = lh.MemoryHandler(capacity=2, target=base)
+mh.handle(r1)
+mh.handle(r2)
+print(repr(base.stream.getvalue()), len(mh.buffer))
+mh.close()
+
+tp = os.path.join(d, 't.log')
+th = lh.TimedRotatingFileHandler(tp, when='S', interval=1, backupCount=1)
+th.setFormatter(logging.Formatter('%(message)s'))
+th.rolloverAt = 0
+th.emit(r1)
+th.close()
+print(os.path.exists(tp), len([n for n in os.listdir(d) if n.startswith('t.log.')]))
+
+shutil.rmtree(d)

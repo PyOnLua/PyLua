@@ -1,5 +1,6 @@
 
 import sys, os, time
+import types as _types
 
 CRITICAL = 50
 ERROR = 40
@@ -227,6 +228,130 @@ class RotatingFileHandler(FileHandler):
         self.stream.write(msg + '\n')
         self.stream.flush()
 
+class NullHandler(Handler):
+    """不输出占位 handler（库代码常用 logging.getLogger(...).addHandler(NullHandler())）。"""
+    def emit(self, record):
+        return None
+
+
+class WatchedFileHandler(FileHandler):
+    """文件被外部删除/替换后自动重开（Windows 无 inode 语义，按 mtime+size 判变化）。"""
+    def __init__(self, filename, mode='a', encoding=None, delay=False):
+        FileHandler.__init__(self, filename, mode, encoding)
+        self._last = self._stat()
+
+    def _stat(self):
+        try:
+            st = os.stat(self._filename)
+            return (st.st_mtime, st.st_size)
+        except OSError:
+            return None
+
+    def reopenIfNeeded(self):
+        cur = self._stat()
+        if cur != self._last:
+            self._last = cur
+            try:
+                if self.stream is not None:
+                    self.stream.close()
+            except Exception:
+                pass
+            self._reopen()
+
+    def emit(self, record):
+        self.reopenIfNeeded()
+        FileHandler.emit(self, record)
+
+
+class TimedRotatingFileHandler(FileHandler):
+    """按时间轮转（when: S/M/H/D/W0..W6/midnight，interval 单位倍数）。"""
+    def __init__(self, filename, when='h', interval=1, backupCount=0,
+                 encoding=None, delay=False, utc=False, atTime=None):
+        FileHandler.__init__(self, filename, 'a', encoding)
+        self.when = when.upper()
+        self.interval = interval
+        self.backupCount = backupCount
+        self.utc = utc
+        self.atTime = atTime
+        seconds = {'S': 1, 'M': 60, 'H': 3600, 'D': 86400, 'W': 604800}.get(self.when)
+        if seconds is None and not self.when.startswith('W') and self.when != 'MIDNIGHT':
+            raise ValueError('Invalid rollover interval specified: %s' % (when,))
+        self._interval = seconds if seconds is not None else 86400
+        self.rolloverAt = self._compute_next(time.time())
+
+    def _compute_next(self, now):
+        if self.when == 'MIDNIGHT':
+            return (int(now) // 86400 + 1) * 86400
+        if self.when.startswith('W'):
+            return int(now) + self._interval
+        return int(now) + self._interval * self.interval
+
+    def shouldRollover(self, record):
+        return time.time() >= self.rolloverAt
+
+    def doRollover(self):
+        if self.stream is not None:
+            self.stream.close()
+        t = time.localtime(int(time.time()))
+        if self.when.startswith('W'):
+            suffix = '%04d-%02d-%02d' % (t.tm_year, t.tm_mon, t.tm_mday)
+        else:
+            suffix = '%04d-%02d-%02d_%02d-%02d-%02d' % (
+                t.tm_year, t.tm_mon, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec)
+        dst = self._filename + '.' + suffix
+        if os.path.exists(self._filename):
+            os.rename(self._filename, dst)
+        self._reopen()
+        self.rolloverAt = self._compute_next(time.time())
+        if self.backupCount > 0:
+            self._delete_old()
+
+    def _delete_old(self):
+        d = os.path.dirname(self._filename) or '.'
+        base = os.path.basename(self._filename) + '.'
+        files = sorted([os.path.join(d, n) for n in os.listdir(d)
+                        if n.startswith(base)])
+        for p in files[:max(0, len(files) - self.backupCount)]:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+    def emit(self, record):
+        if self.shouldRollover(record):
+            self.doRollover()
+        FileHandler.emit(self, record)
+
+
+class MemoryHandler(Handler):
+    """缓冲到内存，达到 capacity 或 flushLevel 时刷到 target。"""
+    def __init__(self, capacity=0, flushLevel=ERROR, target=None):
+        Handler.__init__(self)
+        self.capacity = capacity
+        self.flushLevel = flushLevel
+        self.target = target
+        self.buffer = []
+
+    def setTarget(self, target):
+        self.target = target
+
+    def emit(self, record):
+        self.buffer.append(record)
+        if (self.capacity > 0 and len(self.buffer) >= self.capacity) or \
+                record.levelno >= self.flushLevel:
+            self.flush()
+
+    def flush(self):
+        if self.target is not None:
+            for r in self.buffer:
+                self.target.handle(r)
+        del self.buffer[:]
+
+    def close(self):
+        self.flush()
+        Handler.close(self)
+
+
 class Logger:
     def __init__(self, name):
         self.name = name
@@ -330,3 +455,12 @@ def shutdown():
         for h in lg.handlers:
             h.flush()
             h.close()
+
+
+# CPython 把这些 handler 放在 logging.handlers 子模块（顶层仅 NullHandler 等）。
+handlers = _types.ModuleType('logging.handlers')
+for _k in ('Handler', 'StreamHandler', 'FileHandler', 'NullHandler',
+           'RotatingFileHandler', 'WatchedFileHandler',
+           'TimedRotatingFileHandler', 'MemoryHandler'):
+    setattr(handlers, _k, globals()[_k])
+sys.modules['logging.handlers'] = handlers
