@@ -1,0 +1,18 @@
+# 531_platform — platform 平台标识（CPython 3.15 Lib/platform.py 接口级移植；
+# release/version 不查 WMI/子进程）。仅对跨实现稳定项与 CPython 对拍，其余
+# 做结构断言。
+import platform
+
+print(platform.system())
+print(platform.python_version(), platform.python_version_tuple())
+print(platform.python_implementation())
+print(platform.architecture())
+print(platform.uname().system)
+print(platform.platform().startswith('Windows'))
+print(platform.libc_ver())
+print(platform.machine() == platform.machine().upper() or platform.machine() == '')
+print(platform.release() == '', platform.version() == '')
+print(platform.win32_is_iot(), platform.win32_edition())
+print(platform.mac_ver()[0] == '')
+print(platform.android_ver()['api_level'])
+print('PLATFORM OK')

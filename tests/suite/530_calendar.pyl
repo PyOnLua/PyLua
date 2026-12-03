@@ -1,0 +1,23 @@
+# 530_calendar — calendar 核心与文本/HTML 日历（CPython 3.15 Lib/calendar.py
+# 接口级移植；月份/星期名为英文，无 locale 切换）。期望输出与 CPython 3.15.2
+# 同一脚本逐字节一致。
+import calendar
+
+print(calendar.isleap(2024), calendar.isleap(2100), calendar.isleap(2000))
+print(calendar.leapdays(2000, 2024))
+print(calendar.weekday(2023, 11, 15), calendar.monthrange(2023, 11))
+print(calendar.monthcalendar(2023, 11))
+print(calendar.monthcalendar(2024, 2))
+print(calendar.TextCalendar().formatmonth(2023, 11))
+print(calendar.HTMLCalendar().formatmonth(2023, 11))
+print(calendar.HTMLCalendar().formatyear(2023, 6))
+print(calendar.timegm((1970, 1, 1, 0, 0, 0)),
+      calendar.timegm((2023, 11, 15, 1, 2, 3)))
+print(calendar.day_name[2], calendar.day_abbr[0], calendar.month_name[11],
+      calendar.month_abbr[12])
+print(calendar.MONDAY, calendar.DECEMBER)
+print(calendar.weekheader(3))
+c = calendar.TextCalendar(firstweekday=6)
+print(c.formatweekheader(2))
+print(c.monthdays2calendar(2023, 11)[0])
+print('CALENDAR OK')
