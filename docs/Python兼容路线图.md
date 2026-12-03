@@ -9,7 +9,7 @@
 
 ## 1. 背景与定位
 
-- PyOnLua/PyLua 的定位是"语法像 Python、内核像 Lua 的轻量脚本语言"，语义基线为 **Python 3.12**，局部吸收 3.15 提案（`typing` 等），`sys.version` 报 `3.15.2`。
+- PyOnLua/PyLua 的定位是"语法像 Python、内核像 Lua 的轻量脚本语言"，语义基线为 **Python 3.15**（2026-12-03 起由 3.12 上调），`sys.version` 报 `3.15.2`；尚未对齐的语义偏差仍以[已知问题](已知问题.md)为准。
 - 标准库为三层架构（详见[标准库说明](标准库说明.md)）：
   - **原生层**：C++ 直实现，`vm_bootstrap` 注册（`math/time/sys/json/gc/serialize/weakref/zlib/array` + 10 个单下划线内核）。
   - **脚本层**：`stdlib/*.pyl`（`_prelude.pyl` + 45 个懒载模块）。
@@ -112,7 +112,7 @@
 - 已落地（2026-12-03）：算法底座 `third_party/hashlib/`（MD5/SHA1/SHA224/SHA256/SHA384/SHA512，`MANIFEST.sha256` 由 `build.sh` 校验），插件 `src/ext/hashlib/hashlib_core.c` 仅包含 `host/pylua_ext.h`、导出 `pyl_module__hashlib`；有状态上下文用 `new_object` + `hooks->free`，方法经 `hooks->getattr` 绑定 self。
 - 脚本前端 `stdlib/hashlib.pyl`：`new`、`md5/sha*/sha224/256/384/512`、`_Hash` 形状层（`update/digest/hexdigest/copy/name/digest_size/block_size`）、`pbkdf2_hmac`（HMAC 脚本实现）、`file_digest`、`algorithms_guaranteed/available`。
 - 边界：`raise` 只能 RuntimeError 或 `raise_value`；`str_data/bytes_data` 指针仅在下次 API 调用前有效；ABI 无 tuple/set 构造槽；无 sha3/blake2/shake/scrypt（记入已知问题）。
-- 依赖后置：`hmac`、`secrets`、`uuid` 随 hashlib 之后单独轮次。
+- 后续依赖已落地（2026-12-03）：`hmac`、`secrets`、`uuid` 均为纯脚本；`hmac` 复用 `hashlib.new`，`secrets` 新增 `random.SystemRandom`（`os.urandom`），`uuid` 新增原生 `time.time_ns` 并移植 3.15 的 RFC 9562 版本（用例 559–561）。
 
 ### 6.2 complex.pil（已实施，脚本层为主）
 
@@ -184,7 +184,7 @@ mimalloc 可选 override。
 
 ### Phase D — 外置库与以后
 
-`hashlib.pil`（已完成 2026-12-03）→ `hmac/secrets/uuid`；`complex.pil` → `cmath`（无 `1j`；complex/cmath 已完成 2026-12-03）；**网络与 TLS 已完成（2026-12-03）**：`_socket.pil`（IPv4/IPv6 TCP/UDP/select）、`pyexpat.pil`（vendored expat）、`_ssl.pil`（运行期动态加载 OpenSSL 3.x）与 `urllib/http/email/xml/ipaddress/socketserver/ssl` 脚本层。
+`hashlib.pil`（已完成 2026-12-03）→ `hmac/secrets/uuid`（已完成 2026-12-03，纯脚本，用例 559–561）；`complex.pil` → `cmath`（无 `1j`；complex/cmath 已完成 2026-12-03）；**网络与 TLS 已完成（2026-12-03）**：`_socket.pil`（IPv4/IPv6 TCP/UDP/select）、`pyexpat.pil`（vendored expat）、`_ssl.pil`（运行期动态加载 OpenSSL 3.x）与 `urllib/http/email/xml/ipaddress/socketserver/ssl` 脚本层。
 
 ---
 
