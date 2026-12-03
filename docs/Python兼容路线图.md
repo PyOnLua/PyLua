@@ -173,7 +173,7 @@ mimalloc 可选 override。
 
 ### Phase B — 薄模块（纯 `.pyl`）
 
-`struct`（用 `array f/d` + `memoryview`，不依赖新浮点原语）、`binascii`、`string/textwrap/pprint/reprlib/difflib`、`glob/fnmatch/filecmp/shutil/tempfile`、`fractions/statistics/numbers`、`tomllib/configparser`、`calendar`、`platform/getopt/optparse/shlex/colorsys/getpass/sched`、`graphlib`、`zipapp`。
+`struct`（已完成 2026-12-03：`array f/d` + 手写半精度 e，用例 520）、`binascii`（已完成 2026-12-03：hex/base64/CRC/QP/UU，用例 521）、`string/textwrap/pprint/reprlib/difflib`、`glob/fnmatch/filecmp/shutil/tempfile`、`fractions/statistics/numbers`、`tomllib/configparser`、`calendar`、`platform/getopt/optparse/shlex/colorsys/getpass/sched`、`graphlib`、`zipapp`。
 
 ### Phase C — 上层工具
 

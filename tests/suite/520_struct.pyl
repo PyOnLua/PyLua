@@ -1,0 +1,45 @@
+# 520_struct — struct 纯脚本实现（pack/unpack/calcsize/Struct/pack_into/
+# unpack_from/iter_unpack；@ = < > !、native 对齐、半精度 e）。期望输出与
+# CPython 3.15.2 同一脚本逐字节一致。
+import struct
+
+print(struct.calcsize('@ci'), struct.calcsize('@bi'), struct.calcsize('@cb'),
+      struct.calcsize('@hh'), struct.calcsize('@bh'), struct.calcsize('@ic'),
+      struct.calcsize('@ll'), struct.calcsize('@ql'))
+print(struct.pack('@ci', b'a', 1).hex())
+print(struct.pack('<fd', 1.5, -2.25).hex())
+print(struct.unpack('<fd', struct.pack('<fd', 1.5, -2.25)))
+for v in (0.0, 1.0, -2.0, 1.5, 65504.0, float('inf')):
+    print('e', v, struct.pack('<e', v).hex(), struct.unpack('<e', struct.pack('<e', v))[0])
+print(struct.pack('<4s', b'abc').hex(), struct.unpack('<4s', b'abc\x00'))
+print(struct.pack('<p', b'abc').hex(), struct.pack('<5p', b'abc').hex(),
+      struct.unpack('<5p', struct.pack('<5p', b'abc')))
+print(struct.pack('>i', -2).hex(), struct.unpack('>i', struct.pack('>i', -2)))
+print(struct.pack('=q', 258).hex(), struct.pack('<Q', 2**64 - 1).hex())
+print(struct.pack('@?c', True, b'Z').hex(),
+      struct.unpack('@?c', struct.pack('@?c', True, b'Z')))
+print(struct.pack('<bBhHiIlLqQ', -1, 255, -2, 65535, -3, 4294967295,
+                  -4, 4294967295, -5, 2**64 - 1).hex())
+print(struct.unpack('<bBhHiIlLqQ',
+                    struct.pack('<bBhHiIlLqQ', -1, 255, -2, 65535, -3,
+                                4294967295, -4, 4294967295, -5, 2**64 - 1)))
+
+buf = bytearray(16)
+struct.pack_into('<i', buf, 4, 258)
+print(buf.hex(), struct.unpack_from('<i', buf, 4))
+print(list(struct.iter_unpack('<h', b'\x01\x00\x02\x00\x03\x00')))
+print(struct.Struct('<i').size, struct.Struct('<i').format)
+
+for f in (
+    lambda: struct.pack('<b', 300),
+    lambda: struct.unpack('<i', b'abc'),
+    lambda: struct.calcsize('=n'),
+    lambda: struct.iter_unpack('<h', b'abc'),
+):
+    try:
+        f()
+        print('no-error')
+    except struct.error:
+        print('error')
+
+print('STRUCT OK')
