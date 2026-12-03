@@ -1,8 +1,7 @@
-# warnings —— 警告框架（CPython _py_warnings.py 的裁剪版；typing 轮阶段 7）
-# 与 CPython 的差别（记档）：①输出无文件名 / 行号（无 sys._getframe，只有 _getframemodulename）——
-# 格式为 "类别名: 消息"；②过滤器只支持 action 的 ignore/default/error/always，不做 message/module 匹配；
-# ③DeprecationWarning 不做"仅 __main__ 显示"的模块级默认过滤（default 即显示）。typing 的弃用路径
-# 只需 warn/_deprecated/catch_warnings 能工作，功能不受影响。
+# warnings —— 警告框架（CPython _py_warnings.py 的裁剪版；typing 轮阶段 7；Phase C 补行号）
+# 与 CPython 的差别（记档）：①文件名/行号经 sys._getframeinfo（Phase C 项目扩展）获取，
+# 格式为 "file:line: 类别: 消息"；②过滤器只支持 action 的 ignore/default/error/always，
+# 不做 message/module 匹配；③DeprecationWarning 不做"仅 __main__ 显示"之外的模块级过滤。
 import sys
 
 # 异常类在 _prelude（Warning/UserWarning/DeprecationWarning/... 11 类）
@@ -30,6 +29,18 @@ def _match(action, category):
     return 'default'
 
 
+def _caller(stacklevel):
+    """(filename, lineno, funcname, module)；无帧信息时回落 <unknown>/0。"""
+    try:
+        # 0=_caller 自身，1=warn；stacklevel=1 要 warn 的调用方
+        info = sys._getframeinfo(stacklevel + 1)
+    except Exception:
+        info = None
+    if info is None:
+        return ('<unknown>', 0, None, None)
+    return info
+
+
 def warn(message, category=UserWarning, stacklevel=1):
     if isinstance(message, Warning):
         category = type(message)
@@ -38,19 +49,17 @@ def warn(message, category=UserWarning, stacklevel=1):
         return
     if action == 'error':
         raise message if isinstance(message, Warning) else category(message)
+    filename, lineno, funcname, mod = _caller(stacklevel)
     # DeprecationWarning 默认只在 __main__ 显示（CPython 默认过滤表同款；M-2）：
     # _deprecated 的 stacklevel=3 把归属框对准调用方——typing 内部弃用路径默认不显形
     if action == 'default' and issubclass(category, DeprecationWarning):
-        try:
-            mod = sys._getframemodulename(stacklevel)
-        except Exception:
-            mod = None
         if mod != '__main__':
             return
     if _record_log is not None:  # 记录模式：收集而不打印（catch_warnings(record=True)）
-        _record_log.append(WarningMessage(message, category))
+        _record_log.append(WarningMessage(message, category, filename, lineno,
+                                          None, None))
         return
-    print('%s: %s' % (category.__name__, message), file=sys.stderr)
+    print(formatwarning(message, category, filename, lineno), file=sys.stderr, end='')
 
 
 def _deprecated(name, message='{name!r} is deprecated and slated for removal in Python {remove}', *,
@@ -79,13 +88,13 @@ def resetwarnings():
 
 
 def formatwarning(message, category, filename, lineno, line=None):
-    return '%s: %s' % (category.__name__, message)
+    return '%s:%s: %s: %s\n' % (filename, lineno, category.__name__, message)
 
 
 def showwarning(message, category, filename, lineno, file=None, line=None):
     if file is None:
         file = sys.stderr
-    print('%s: %s' % (category.__name__, message), file=file)
+    file.write(formatwarning(message, category, filename, lineno, line))
 
 
 class catch_warnings:

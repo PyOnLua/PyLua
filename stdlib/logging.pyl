@@ -32,54 +32,101 @@ def _fmt_map(s, vals):
     return ''.join(out)
 
 
+_start_time = time.time()
+
+
 class LogRecord:
-    def __init__(self, name, level, msg, args):
+    def __init__(self, name, level, pathname, lineno, msg, args, exc_info,
+                 func=None, sinfo=None):
         self.name = name
         self.levelno = level
         self.levelname = getLevelName(level)
         self.msg = msg
-        self.args = args
+        self.args = args if args else ()
         msg_s = str(msg)
-        if args:
-            if len(args) == 1 and isinstance(args[0], dict):
-                self.message = _fmt_map(msg_s, args[0])
+        if self.args:
+            if len(self.args) == 1 and isinstance(self.args[0], dict):
+                self.message = _fmt_map(msg_s, self.args[0])
             else:
-                self.message = msg_s % tuple(args)
+                self.message = msg_s % tuple(self.args)
         else:
             self.message = msg_s
         t = time.time()
+        self.created = t
+        self.relativeCreated = (t - _start_time) * 1000.0
         self.lt = time.localtime(int(t))
-        self.msecs = int((t - int(t)) * 1000)  # C11：真毫秒（原恒 '000'）
+        self.msecs = int((t - int(t)) * 1000)
         self.asctime = '%04d-%02d-%02d %02d:%02d:%02d,%03d' % (
             self.lt['year'], self.lt['month'], self.lt['day'],
             self.lt['hour'], self.lt['minute'], self.lt['second'], self.msecs)
+        self.pathname = pathname if pathname is not None else '<unknown>'
+        base = self.pathname
+        i = base.rfind('/')
+        j = base.rfind('\\')
+        k = i if i > j else j
+        self.filename = base[k + 1:] if k >= 0 else base
+        dot = self.filename.rfind('.')
+        self.module = self.filename[:dot] if dot > 0 else self.filename
+        self.lineno = lineno if lineno is not None else 0
+        self.funcName = func
+        self.exc_info = exc_info
+        self.exc_text = None
+        self.stack_info = sinfo
+        self.process = os.getpid()
+        self.thread = 0
+
+    def getMessage(self):
+        return self.message
+
 
 class Formatter:
     def __init__(self, fmt=None, datefmt=None):
         self._fmt = fmt if fmt is not None else '%(message)s'
         self._datefmt = datefmt
-    def formatTime(self, record):
-        if self._datefmt is None:
-            return record.asctime
-        lt = record.lt
-        s = self._datefmt
-        s = s.replace('%Y', '%04d' % lt['year'])
-        s = s.replace('%m', '%02d' % lt['month'])
-        s = s.replace('%d', '%02d' % lt['day'])
-        s = s.replace('%H', '%02d' % lt['hour'])
-        s = s.replace('%M', '%02d' % lt['minute'])
-        s = s.replace('%S', '%02d' % lt['second'])
-        return s
+
+    def formatTime(self, record, datefmt=None):
+        df = self._datefmt if datefmt is None else datefmt
+        lt = time.localtime(int(record.created))
+        if df is None:
+            msecs = int((record.created - int(record.created)) * 1000)
+            return '%04d-%02d-%02d %02d:%02d:%02d,%03d' % (
+                lt['year'], lt['month'], lt['day'], lt['hour'], lt['minute'],
+                lt['second'], msecs)
+        return time.strftime(df, lt)
+
+    def formatException(self, ei):
+        import traceback
+        body = ''.join(traceback.format_exception(ei[0], ei[1], ei[2]))
+        return 'Traceback (most recent call last):\n' + body
+
     def format(self, record):
-        return _fmt_map(self._fmt, {
+        if record.exc_info and not record.exc_text:
+            record.exc_text = self.formatException(record.exc_info)
+        vals = dict(vars(record))
+        vals.update({
             'message': record.message,
-            'name': record.name,
             'levelname': record.levelname,
             'levelno': str(record.levelno),
             'asctime': self.formatTime(record),
-            'module': record.name,
+            'module': record.module,
+            'filename': record.filename,
+            'pathname': record.pathname,
+            'lineno': str(record.lineno),
+            'funcName': str(record.funcName) if record.funcName is not None else 'None',
+            'created': str(record.created),
+            'relativeCreated': str(record.relativeCreated),
             'msecs': '%03d' % record.msecs,
+            'process': str(record.process),
+            'thread': str(record.thread),
+            'exc_text': record.exc_text or '',
+            'stack_info': record.stack_info or '',
         })
+        s = _fmt_map(self._fmt, vals)
+        if record.exc_text:
+            if not s.endswith('\n'):
+                s = s + '\n'
+            s = s + record.exc_text
+        return s
 
 class Handler:
     def __init__(self, level=NOTSET):
@@ -94,20 +141,20 @@ class Handler:
         return f.format(record)
     def handle(self, record):
         if record.levelno >= self.level:
-            self.emit(self.format(record))
+            self.emit(record)
     def flush(self):
         pass
     def close(self):
         pass
-    def emit(self, message):
+    def emit(self, record):
         raise NotImplementedError('Handler.emit must be overridden')
 
 class StreamHandler(Handler):
     def __init__(self, stream=None):
         Handler.__init__(self)
         self.stream = stream if stream is not None else sys.stderr
-    def emit(self, message):
-        self.stream.write(message + '\n')
+    def emit(self, record):
+        self.stream.write(self.format(record) + '\n')
         self.stream.flush()
     def flush(self):
         self.stream.flush()
@@ -128,8 +175,8 @@ class FileHandler(StreamHandler):
             self.stream = open(self._filename, 'a')
         else:
             self.stream = open(self._filename, 'a', encoding=self._encoding)
-    def emit(self, message):
-        self.stream.write(message + '\n')
+    def emit(self, record):
+        self.stream.write(self.format(record) + '\n')
         self.stream.flush()
     def flush(self):
         if self.stream is not None:  # close 后 stream=None（shutdown 顺序 flush→close 容忍）
@@ -173,10 +220,11 @@ class RotatingFileHandler(FileHandler):
                 os.remove(self._filename)
         finally:
             self._reopen()  # 轮转失败也不留已关闭流（原路径中途抛错后 stream 永久关闭）
-    def emit(self, message):
-        if self.shouldRollover(message):
+    def emit(self, record):
+        msg = self.format(record)
+        if self.shouldRollover(msg):
             self.doRollover()
-        self.stream.write(message + '\n')
+        self.stream.write(msg + '\n')
         self.stream.flush()
 
 class Logger:
@@ -203,10 +251,24 @@ class Logger:
         return WARNING
     def isEnabledFor(self, lv):
         return lv >= self.getEffectiveLevel()
-    def _log(self, lv, msg, args):
+    def _log(self, lv, msg, args, exc_info=None, extra=None, stack_info=None,
+             stacklevel=1):
         if not self.isEnabledFor(lv):
             return
-        self._callHandlers(LogRecord(self.name, lv, msg, args))
+        if exc_info is True:
+            exc_info = sys.exc_info()
+        try:
+            info = sys._getframeinfo(stacklevel + 1)
+        except Exception:
+            info = None
+        if info is None:
+            info = ('<unknown>', 0, None, None)
+        rec = LogRecord(self.name, lv, info[0], info[1], msg, args, exc_info,
+                        info[2], stack_info)
+        if extra is not None:
+            for k in extra:
+                setattr(rec, k, extra[k])
+        self._callHandlers(rec)
     def _callHandlers(self, rec):
         lg = self
         while lg is not None:
@@ -215,23 +277,24 @@ class Logger:
             if not lg.propagate:
                 break
             lg = lg.parent
-    def debug(self, msg, *args):
-        self._log(DEBUG, msg, args)
-    def info(self, msg, *args):
-        self._log(INFO, msg, args)
-    def warning(self, msg, *args):
-        self._log(WARNING, msg, args)
-    def error(self, msg, *args):
-        self._log(ERROR, msg, args)
-    def critical(self, msg, *args):
-        self._log(CRITICAL, msg, args)
-    def exception(self, msg, *args):
-        self._log(ERROR, msg, args)   # 无 traceback 基建：按 ERROR 输出
-    def log(self, lv, msg, *args):
+    def debug(self, msg, *args, **kw):
+        self._log(DEBUG, msg, args, **kw)
+    def info(self, msg, *args, **kw):
+        self._log(INFO, msg, args, **kw)
+    def warning(self, msg, *args, **kw):
+        self._log(WARNING, msg, args, **kw)
+    def error(self, msg, *args, **kw):
+        self._log(ERROR, msg, args, **kw)
+    def critical(self, msg, *args, **kw):
+        self._log(CRITICAL, msg, args, **kw)
+    def exception(self, msg, *args, **kw):
+        kw.setdefault('exc_info', True)
+        self._log(ERROR, msg, args, **kw)
+    def log(self, lv, msg, *args, **kw):
         if not isinstance(lv, int):  # C29 杂项：非法级别报错（原静默忽略）
             raise TypeError('Logger.log() level must be an int, not %s'
                             % type(lv).__name__)
-        self._log(lv, msg, args)
+        self._log(lv, msg, args, **kw)
 
 _root = Logger('root')
 _registry = {'root': _root}

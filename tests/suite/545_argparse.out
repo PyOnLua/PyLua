@@ -1,0 +1,20 @@
+usage: demo [-h] [--out FILE] SRC
+
+this is a deliberately long description
+that must wrap
+
+positional arguments:
+  SRC  source path for the input file,
+       long enough to wrap
+options:
+  -h, --help  show this help message and
+              exit
+  --out FILE  output file path, also
+              long enough to wrap onto
+              several lines
+
+True
+True
+True
+True
+ARGPARSE OK

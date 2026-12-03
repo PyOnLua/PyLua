@@ -28,11 +28,11 @@ assert b.getvalue() == b'\x00\x00\x00ab'
 assert format(decimal.Decimal('1.5'), '010,.2f') == '000,001.50'
 
 # 3. logging: 非 str msg、dict args 与 logger 名不二次展开
-rec = logging.LogRecord('%(levelname)s', logging.WARNING, 123, ())
+rec = logging.LogRecord('%(levelname)s', logging.WARNING, 'p.py', 1, 123, (), None)
 assert rec.message == '123'
 fmt = logging.Formatter('%(name)s:%(levelname)s:%(message)s')
 assert fmt.format(rec) == '%(levelname)s:WARNING:123'
-rec2 = logging.LogRecord('app', logging.INFO, '%(k)s', ({'k': 'ok'},))
+rec2 = logging.LogRecord('app', logging.INFO, 'p.py', 1, '%(k)s', ({'k': 'ok'},), None)
 assert rec2.message == 'ok'
 
 # 4. argparse: 负浮点数与 -- 后 nargs='+'

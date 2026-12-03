@@ -767,16 +767,23 @@ class NotImplementedType:
 NotImplemented = NotImplementedType()
 del NotImplementedType
 
-# 函数 __code__ 的最小载体（typing 轮阶段 1）：CPython 里是代码对象（types.CodeType，类名 code）；
-# 本 VM 不暴露字节码层，这里只承载内省所需的 co_name/co_qualname/co_filename/co_firstlineno/
-# co_argcount。pyl_getattr 对函数的 __code__ 取本类构造，结果缓存在函数的槽位表（同一函数恒
-# 同一对象，CPython 同）。类名须是 code，故经 __create_class__ 动态建类并绑到内建名 __code_type__
-def _code_init(self, name, qualname, filename, firstlineno, argcount):
+# 函数 __code__ 的最小载体（typing 轮阶段 1；Phase C 扩参）：CPython 里是代码对象
+# （types.CodeType，类名 code）；本 VM 不暴露字节码层，这里承载内省所需的
+# co_name/co_qualname/co_filename/co_firstlineno/co_argcount，以及 Phase C 的
+# co_varnames/co_posonlyargcount/co_kwonlyargcount/co_flags。pyl_getattr 对函数的
+# __code__ 取本类构造，结果缓存在函数的槽位表（同一函数恒同一对象，CPython 同）。
+# 类名须是 code，故经 __create_class__ 动态建类并绑到内建名 __code_type__
+def _code_init(self, name, qualname, filename, firstlineno, argcount,
+               varnames, posonlyargcount, kwonlyargcount, flags):
     self.co_name = name
     self.co_qualname = qualname
     self.co_filename = filename
     self.co_firstlineno = firstlineno
     self.co_argcount = argcount
+    self.co_varnames = varnames
+    self.co_posonlyargcount = posonlyargcount
+    self.co_kwonlyargcount = kwonlyargcount
+    self.co_flags = flags
 def _code_repr(self):
     return '<code object %s at 0x%x, file "%s", line %d>' % (
         self.co_name, id(self), self.co_filename, self.co_firstlineno)

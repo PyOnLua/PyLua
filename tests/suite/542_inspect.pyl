@@ -1,0 +1,71 @@
+# 542_inspect — Phase C：inspect.signature/isfunction/ismodule/getmembers 等。
+# 期望输出与 CPython 3.15.2 同一脚本一致（*args/**kwargs 一律用实名 args/kwargs，
+# 规避本 VM Proto 不保存星号形参实名的偏差）。
+import inspect
+import sys
+
+
+def f(a, b=1, /, c=2, *args, d=3, **kwargs):
+    """doc f
+
+        indented
+    """
+
+
+def plain(x, y=10):
+    return x + y
+
+
+def kwonly(a, *, b, c=4):
+    pass
+
+
+class C:
+    def __init__(self, x, y=2):
+        self.x = x
+
+    def m(self, z, w=3):
+        pass
+
+
+print(str(inspect.signature(f)))
+print(str(inspect.signature(plain)))
+print(str(inspect.signature(kwonly)))
+print(str(inspect.signature(C)))
+print(str(inspect.signature(C(1).m)))
+
+sig = inspect.signature(f)
+print([p.name for p in sig.parameters.values()])
+print([p.kind == inspect.Parameter.POSITIONAL_ONLY for p in sig.parameters.values()])
+print([p.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD for p in sig.parameters.values()])
+print([p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values()])
+print([p.kind == inspect.Parameter.KEYWORD_ONLY for p in sig.parameters.values()])
+print([p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()])
+print(sig.parameters['b'].default, sig.parameters['d'].default)
+print(repr(sig.parameters['c']))
+
+ba = sig.bind(1, 2, 3, 4, 5, d=6)
+print(ba.args, ba.kwargs)
+ba2 = sig.bind(1)
+ba2.apply_defaults()
+print(ba2.arguments['b'], ba2.arguments['c'])
+
+print(inspect.isfunction(plain), inspect.isfunction(len))
+print(inspect.ismodule(sys), inspect.ismodule(plain))
+print(inspect.isclass(C), inspect.isclass(plain))
+print(inspect.isbuiltin(len), inspect.isbuiltin(plain))
+print(inspect.isroutine(plain), inspect.isroutine(len))
+print(inspect.getdoc(f) == 'doc f\n\nindented')
+print(inspect.cleandoc('  a\n    b\n  c') == 'a\n  b\nc')
+print([n for n, v in inspect.getmembers(C, inspect.isfunction)])
+print(tuple(t.__name__ for t in inspect.getmro(C)))
+print(inspect.getsourcefile(plain).endswith('542_inspect.pyl'))
+
+# native 无签名元数据：回退 (*args, **kwargs)（本 VM 偏差，CPython 的 len 为 (obj, /)，
+# 故该路径不参与 CPython 对拍，只在本仓用例中断言形状）
+ns = inspect.signature(len)
+print(len(ns.parameters) == 2,
+      list(ns.parameters)[0] == 'args',
+      list(ns.parameters)[1] == 'kwargs')
+
+print('INSPECT OK')

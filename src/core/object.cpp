@@ -2507,6 +2507,8 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
       if (fn->p->name && str_eq(name, pyl_str_c(vm, "__name__"))) { *out = v_ptrv(fn->p->name); return true; }
       if (str_eq(name, pyl_str_c(vm, "__annotations__")) || str_eq(name, pyl_str_c(vm, "__annotate__")) ||
           str_eq(name, pyl_str_c(vm, "__type_params__")) ||
+          str_eq(name, pyl_str_c(vm, "__defaults__")) ||
+          str_eq(name, pyl_str_c(vm, "__kwdefaults__")) ||
           str_eq(name, pyl_rstr(vm, RID_DICT)) ||
           str_eq(name, pyl_str_c(vm, "__doc__")) || str_eq(name, pyl_str_c(vm, "__qualname__"))) {
         *out = pyl_getattr(vm, obj, name);
@@ -3204,13 +3206,33 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
           f->slots = pyl_new_dict(vm);
           gc_barrier(vm, o, v_ptrv(f->slots));  // 首建边屏障（同实例 attrs 的 B2）
         }
-        Value cargs[5];
+        Value cargs[9];
         cargs[0] = f->p->name ? v_ptrv(f->p->name) : VAL_NONE;
         cargs[1] = f->p->qualname ? v_ptrv(f->p->qualname) : cargs[0];
         cargs[2] = f->p->source ? v_ptrv(f->p->source) : VAL_NONE;  // Proto.source 存的是文件名（回溯同源）
         cargs[3] = pyl_int(vm, (int64_t)f->p->first_line);
         cargs[4] = pyl_int(vm, (int64_t)f->p->numparams);
-        Value code = pyl_call(vm, cv, cargs, 5);
+        // Phase C：co_varnames = 位置形参（含 posonly）→ 仅关键字 → *args → **kwargs。
+        // Proto 未保存 vararg/kwarg 的实名，按 CPython 惯例名 args/kwargs 呈现（已知问题记偏差）。
+        Value vnames[512];
+        uint32_t nv = 0;
+        for (uint32_t i = 0; i < f->p->nparam_names && nv < 512; i++)
+          vnames[nv++] = v_ptrv(f->p->param_names[i]);
+        for (uint32_t i = 0; i < f->p->nkwonly && nv < 512; i++)
+          vnames[nv++] = v_ptrv(f->p->kwonly_names[i]);
+        if (f->p->is_vararg && nv < 512)
+          vnames[nv++] = v_ptrv(pyl_str_c(vm, "args"));
+        if (f->p->has_kwargs && nv < 512)
+          vnames[nv++] = v_ptrv(pyl_str_c(vm, "kwargs"));
+        cargs[5] = v_ptrv(pyl_new_tuple(vm, vnames, nv));
+        cargs[6] = pyl_int(vm, (int64_t)f->p->nposonly);
+        cargs[7] = pyl_int(vm, (int64_t)f->p->nkwonly);
+        uint32_t co_flags = 0;
+        if (f->p->is_vararg) co_flags |= 0x04;   // CO_VARARGS
+        if (f->p->has_kwargs) co_flags |= 0x08;  // CO_VARKEYWORDS
+        if (f->p->flags & PF_GENERATOR) co_flags |= 0x20;  // CO_GENERATOR
+        cargs[8] = pyl_int(vm, (int64_t)co_flags);
+        Value code = pyl_call(vm, cv, cargs, 9);
         dict_set_str(vm, f->slots, name, code);
         return code;
       }
@@ -3236,6 +3258,30 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
         return func_slot_value(vm, f, "__type_params__", v_ptrv(pyl_new_tuple(vm, nullptr, 0)));
       if (str_eq(name, pyl_str_c(vm, "__annotations__")))
         return func_annotations(vm, o, f, true);
+      if (str_eq(name, pyl_str_c(vm, "__defaults__"))) {  // Phase C：位置形参默认值
+        if (!f->defaults || f->defaults->size == 0) return VAL_NONE;
+        return v_ptrv(pyl_new_tuple(vm, f->defaults->items, f->defaults->size));
+      }
+      if (str_eq(name, pyl_str_c(vm, "__kwdefaults__"))) {  // Phase C：仅关键字默认值
+        if (!f->kw_defaults || f->p->nkwonly == 0) return VAL_NONE;
+        // 布局与 bind_args 同：items[0]=位掩码，其后仅存"有默认值"的 kwonly 值
+        int64_t m = 0;
+        if (f->kw_defaults->size == 0 || !v_as_int64(vm, f->kw_defaults->items[0], &m))
+          return VAL_NONE;
+        uint32_t kwmask = (uint32_t)m;
+        Dict* kd = pyl_new_dict(vm);
+        uint32_t dpos = 1;
+        bool any = false;
+        for (uint32_t j = 0; j < f->p->nkwonly; j++) {
+          if (j >= 32 || !((kwmask >> j) & 1u)) continue;
+          Value dv = dpos < f->kw_defaults->size ? f->kw_defaults->items[dpos] : VAL_NONE;
+          dpos++;
+          if (dv == VAL_NONE) continue;
+          dict_set_str(vm, kd, f->p->kwonly_names[j], dv);
+          any = true;
+        }
+        return any ? v_ptrv(kd) : VAL_NONE;
+      }
       }
     }
     if (o->tt == T_FILE) {

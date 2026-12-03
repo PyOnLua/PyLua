@@ -731,16 +731,8 @@ static Value sy_exit(VM& vm, uint32_t args_base, int nargs, Dict*) {
   exit((int)code);
 }
 
-// sys._getframemodulename(depth)（typing 轮 3d-4；CPython 同型）
-static Value sy_getframemodulename(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  if (nargs > 1)
-    pyl_error(vm, EXC_TYPE, "_getframemodulename() takes at most 1 argument (%d given)", nargs);
-  int64_t depth = 0;
-  if (nargs == 1) {
-    Value dv = vm.co->stack[args_base];
-    if (v_is_double(dv) || !v_as_int64(vm, dv, &depth))
-      pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer", pyl_type_name(vm, dv));
-  }
+// 帧遍历：depth=0 为调用者本帧；跨协程沿 co->prev 上溯（_getframemodulename / _getframeinfo 共用）
+static CallInfo* frame_at_depth(VM& vm, int64_t depth) {
   Coroutine* co = vm.co;
   CallInfo* ci = co->ci;
   while (depth-- > 0 && ci) {
@@ -754,7 +746,21 @@ static Value sy_getframemodulename(VM& vm, uint32_t args_base, int nargs, Dict*)
       ci = nullptr;
     }
   }
-  if (!ci || ci == &co->base_ci || !ci->func) return VAL_NONE;
+  return ci;
+}
+
+// sys._getframemodulename(depth)（typing 轮 3d-4；CPython 同型）
+static Value sy_getframemodulename(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs > 1)
+    pyl_error(vm, EXC_TYPE, "_getframemodulename() takes at most 1 argument (%d given)", nargs);
+  int64_t depth = 0;
+  if (nargs == 1) {
+    Value dv = vm.co->stack[args_base];
+    if (v_is_double(dv) || !v_as_int64(vm, dv, &depth))
+      pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer", pyl_type_name(vm, dv));
+  }
+  CallInfo* ci = frame_at_depth(vm, depth);
+  if (!ci || ci == &vm.co->base_ci || !ci->func) return VAL_NONE;
   Value fv = *ci->func;
   if (!(v_is_ptr(fv) && v_ptr(fv)->tt == T_FUNCTION)) return VAL_NONE;
   Function* fn = (Function*)v_ptr(fv);
@@ -764,6 +770,40 @@ static Value sy_getframemodulename(VM& vm, uint32_t args_base, int nargs, Dict*)
     if (dict_get_str(vm, (Dict*)v_ptr(ev), pyl_str_c(vm, "__name__"), &mn)) return mn;
   }
   return VAL_NONE;
+}
+
+// sys._getframeinfo(depth=0) → (filename, lineno, funcname, module)
+// Phase C 扩展（非 CPython API）：仅暴露 warnings/logging 需要的调用点信息，不建帧对象。
+static Value sy_getframeinfo(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs > 1)
+    pyl_error(vm, EXC_TYPE, "_getframeinfo() takes at most 1 argument (%d given)", nargs);
+  int64_t depth = 0;
+  if (nargs == 1) {
+    Value dv = vm.co->stack[args_base];
+    if (v_is_double(dv) || !v_as_int64(vm, dv, &depth))
+      pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer", pyl_type_name(vm, dv));
+  }
+  CallInfo* ci = frame_at_depth(vm, depth);
+  if (!ci || ci == &vm.co->base_ci || !ci->func || !ci->proto) return VAL_NONE;
+  Value fv = *ci->func;
+  if (!(v_is_ptr(fv) && v_ptr(fv)->tt == T_FUNCTION)) return VAL_NONE;
+  Function* fn = (Function*)v_ptr(fv);
+  Proto* p = ci->proto;
+  uint32_t lineno = 0;
+  if (ci->saved_pc && p->code && ci->saved_pc > p->code) {
+    uint32_t fault = (uint32_t)(ci->saved_pc - p->code) - 1;
+    if (fault < p->ncode) lineno = p->lines[fault];
+  }
+  Value vals[4];
+  vals[0] = p->source ? v_ptrv(p->source) : VAL_NONE;
+  vals[1] = pyl_int(vm, (int64_t)lineno);
+  vals[2] = p->name ? v_ptrv(p->name) : VAL_NONE;
+  Value ev = fn->nupvals > 0 && fn->upvals[0] ? *fn->upvals[0]->slot : VAL_NONE;
+  Value mn = VAL_NONE;
+  if (v_is_ptr(ev) && v_ptr(ev)->tt == T_DICT)
+    dict_get_str(vm, (Dict*)v_ptr(ev), pyl_str_c(vm, "__name__"), &mn);
+  vals[3] = mn;
+  return v_ptrv(pyl_new_tuple(vm, vals, 4));
 }
 
 static Value sy_getsizeof(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -2798,6 +2838,7 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, sys, "getdefaultencoding", sy_getdefaultencoding);
   mod_fn(vm, sys, "_init_venv", sys_init_venv);
   mod_fn(vm, sys, "_getframemodulename", sy_getframemodulename);  // typing 轮 3d-4（typing._caller 用）
+  mod_fn(vm, sys, "_getframeinfo", sy_getframeinfo);  // Phase C：warnings/logging 调用点（项目扩展）
   // ---- Phase A：sys 元信息 ----
   mod_fn(vm, sys, "intern", sy_intern);
   mod_fn(vm, sys, "getrecursionlimit", sy_getrecursionlimit);

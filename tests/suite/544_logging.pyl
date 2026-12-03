@@ -1,0 +1,64 @@
+# 544_logging — Phase C：真 datefmt / exc_info / 调用方字段 / emit(record)。
+# 期望输出与 CPython 3.15.2 同一脚本一致（固定 created，避免时间漂移）。
+import io
+import logging
+import time
+
+r = logging.LogRecord('n', logging.INFO, '/tmp/a.py', 9, 'hi %s', ('x',), None, 'fn')
+print(r.levelname, r.levelno, r.getMessage(), r.module, r.filename, r.lineno,
+      r.funcName)
+
+r.created = 1577934245.0
+fmt = logging.Formatter('%(asctime)s|%(levelname)s|%(message)s',
+                        '%Y/%m/%d %H:%M:%S')
+print(fmt.format(r))
+print(fmt.formatTime(r, '%H:%M:%S'))
+
+# Handler.emit 收 LogRecord（CPython 语义）
+seen = []
+
+
+class H(logging.Handler):
+    def emit(self, record):
+        seen.append((type(record).__name__, record.getMessage()))
+
+
+lg = logging.getLogger('probe544')
+lg.handlers = [H()]
+lg.propagate = False
+lg.setLevel(logging.DEBUG)
+lg.info('hello %s', 'world')
+print(seen)
+
+# 调用方字段
+buf = io.StringIO()
+h = logging.StreamHandler(buf)
+h.setFormatter(logging.Formatter('%(filename)s:%(funcName)s %(message)s'))
+lg.handlers = [h]
+lg.warning('warned')
+text = buf.getvalue()
+print(text.startswith('544_logging.pyl:'))
+print(text.endswith(' warned\n'))
+
+# extra 字段
+buf2 = io.StringIO()
+h2 = logging.StreamHandler(buf2)
+h2.setFormatter(logging.Formatter('%(user)s:%(message)s'))
+lg.handlers = [h2]
+lg.error('e', extra={'user': 'bob'})
+print(repr(buf2.getvalue()))
+
+# exc_info
+try:
+    1 // 0
+except ZeroDivisionError:
+    buf3 = io.StringIO()
+    h3 = logging.StreamHandler(buf3)
+    h3.setFormatter(logging.Formatter('%(message)s'))
+    lg.handlers = [h3]
+    lg.exception('bad')
+    exc_text = buf3.getvalue()
+print(exc_text.startswith('bad\nTraceback (most recent call last):'))
+print('ZeroDivisionError' in exc_text)
+
+print('LOGGING OK')

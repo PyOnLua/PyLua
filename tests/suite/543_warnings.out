@@ -1,0 +1,8 @@
+careful UserWarning
+True True
+x.py:7: UserWarning: msg
+
+ignore 0
+error-raised error
+always 1
+WARNINGS OK

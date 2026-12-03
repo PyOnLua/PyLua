@@ -179,6 +179,8 @@ mimalloc 可选 override。
 
 `inspect` 补 `signature/isfunction/ismodule/getmembers`；`importlib/pkgutil` 最小面；`unittest/doctest`；`logging` 真 `exc_info`/`datefmt`；`warnings` 文件名/行号；`argparse` help 用 `textwrap`。
 
+**C1 已完成（2026-12-03，用例 542–545）**：`inspect.signature`/`Parameter`/`Signature`/`BoundArguments`/`isfunction`/`ismodule`/`getmembers`/`getdoc`/`getmro`；原生补 `__code__` 的 `co_varnames`/`co_posonlyargcount`/`co_kwonlyargcount`/`co_flags`、函数 `__defaults__`/`__kwdefaults__`、`sys._getframeinfo`；`warnings` 文件名/行号；`logging` 真 `exc_info`/`datefmt` 与 `emit(record)`；`argparse` help/usage 折行。C2–C4 待实施。
+
 ### Phase D — 外置库与以后
 
 `hashlib.pil`（已完成 2026-12-03）→ `hmac/secrets/uuid`；`complex.pil` → `cmath`（无 `1j`；complex/cmath 已完成 2026-12-03）；以及 §8 的"以后做"清单。
