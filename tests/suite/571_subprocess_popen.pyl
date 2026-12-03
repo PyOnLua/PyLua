@@ -1,0 +1,28 @@
+import subprocess
+
+p = subprocess.Popen(['cmd', '/c', 'echo', 'pop'], stdout=subprocess.PIPE)
+out, err = p.communicate()
+print(p.returncode, err is None, out.split(b'\r\n')[0])
+print(p.poll(), p.wait())
+
+p2 = subprocess.Popen(['cmd', '/c', 'echo', 'err', '1>&2'],
+                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+o2, e2 = p2.communicate()
+print(o2, e2.split(b'\r\n')[0])
+
+r = subprocess.run(['cmd', '/c', 'echo', 'a b'],
+                   capture_output=True, text=True)
+print(r.stdout.strip())
+
+r2 = subprocess.run('echo hi', shell=True, capture_output=True, text=True)
+print(r2.stdout.strip())
+
+print(subprocess.run(['cmd', '/c', 'exit', '3']).returncode)
+print(subprocess.check_output(['cmd', '/c', 'echo', 'chk'], text=True).strip())
+
+print(subprocess.run(['cmd', '/c', 'echo', 'txt'], capture_output=True,
+                     text=True).stdout.strip())
+
+with subprocess.Popen(['cmd', '/c', 'exit', '4']) as p3:
+    p3.wait()
+print(p3.returncode)
