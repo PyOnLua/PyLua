@@ -1,0 +1,130 @@
+# 537_aes_gcm_siv — AES-GCM-SIV（RFC 8452）外置 _aes_gcm_siv.pil + 脚本前端。
+# 期望值的参考来源：RFC 8452 §5 KAT（与上游 third_party/aes-gcm-siv 单元测试
+# kat.cpp 的向量一致）。输出行打印的是 RFC 期望值而非实现结果；同一向量还会
+# 先 assert 实现结果与之逐字节相等，因此 golden 不是实现回灌。
+import aes_gcm_siv
+
+K128 = bytes.fromhex('01000000000000000000000000000000')
+K256 = bytes.fromhex('0100000000000000000000000000000000000000000000000000000000000000')
+NONCE = bytes.fromhex('030000000000000000000000')
+
+aead = aes_gcm_siv.AESGCMSIV(K128)
+print(aes_gcm_siv.NONCE_SIZE, aes_gcm_siv.TAG_SIZE, aes_gcm_siv.KEY_SIZES,
+      aead.key_size)
+
+
+def check(label, key, nonce, pt, aad, expect_hex):
+    obj = aes_gcm_siv.AESGCMSIV(key)
+    got = obj.encrypt(nonce, pt, aad).hex()
+    assert got == expect_hex, (label, got, expect_hex)
+    back = obj.decrypt(nonce, bytes.fromhex(expect_hex), aad)
+    assert back == pt, (label, 'decrypt')
+    print(label, expect_hex)
+
+
+# ---- RFC 8452 AES-128 向量 ----
+check('rfc128-empty', K128, NONCE, b'', b'',
+      'dc20e2d83f25705bb49e439eca56de25')
+check('rfc128-8', K128, NONCE, bytes.fromhex('0100000000000000'), b'',
+      'b5d839330ac7b786578782fff6013b815b287c22493a364c')
+check('rfc128-16', K128, NONCE, bytes.fromhex('01000000000000000000000000000000'), b'',
+      '743f7c8077ab25f8624e2e948579cf77303aaf90f6fe21199c6068577437a0c4')
+check('rfc128-32', K128, NONCE,
+      bytes.fromhex('0100000000000000000000000000000002000000000000000000000000000000'),
+      b'',
+      '84e07e62ba83a6585417245d7ec413a9fe427d6315c09b57ce45f2e3936a9445'
+      '1a8e45dcd4578c667cd86847bf6155ff')
+check('rfc128-aad1', K128, NONCE, bytes.fromhex('0200000000000000'), b'\x01',
+      '1e6daba35669f4273b0a1a2560969cdf790d99759abd1508')
+check('rfc128-aad-multi', K128, NONCE,
+      bytes.fromhex('0200000000000000000000000000000003000000000000000000000000000000'),
+      b'\x01',
+      '620048ef3c1e73e57e02bb8562c416a319e73e4caac8e96a1ecb2933145a1d71'
+      'e6af6a7f87287da059a71684ed3498e1')
+
+# RFC 8452 随机密钥向量（空明文 / 短 AAD）
+check('rfc128-kat-empty', bytes.fromhex('e66021d5eb8e4f4066d4adb9c33560e4'),
+      bytes.fromhex('f46e44bb3da0015c94f70887'), b'', b'',
+      'a4194b79071b01a87d65f706e3949578')
+check('rfc128-kat-3', bytes.fromhex('36864200e0eaf5284d884a0e77d31646'),
+      bytes.fromhex('bae8e37fc83441b16034566b'), bytes.fromhex('7a806c'),
+      bytes.fromhex('46bb91c3c5'),
+      'af60eb711bd85bc1e4d3e0a462e074eea428a8')
+check('rfc128-kat-6', bytes.fromhex('aedb64a6c590bc84d1a5e269e4b47801'),
+      bytes.fromhex('afc0577e34699b9e671fdd4f'), bytes.fromhex('bdc66f146545'),
+      bytes.fromhex('fc880c94a95198874296'),
+      'bb93a3e34d3cd6a9c45545cfc11f03ad743dba20f966')
+
+# ---- RFC 8452 AES-256 向量 ----
+check('rfc256-empty', K256, NONCE, b'', b'',
+      '07f5f4169bbf55a8400cd47ea6fd400f')
+check('rfc256-16', K256, NONCE, bytes.fromhex('01000000000000000000000000000000'), b'',
+      '85a01b63025ba19b7fd3ddfc033b3e76c9eac6fa700942702e90862383c6c366')
+check('rfc256-32', K256, NONCE,
+      bytes.fromhex('0100000000000000000000000000000002000000000000000000000000000000'),
+      b'',
+      '4a6a9db4c8c6549201b9edb53006cba821ec9cf850948a7c86c68ac7539d027f'
+      'e819e63abcd020b006a976397632eb5d')
+check('rfc256-aad1', K256, NONCE, bytes.fromhex('0200000000000000'), b'\x01',
+      '1de22967237a813291213f267e3b452f02d01ae33e4ec854')
+check('rfc256-aad-multi', K256, NONCE,
+      bytes.fromhex('0200000000000000000000000000000003000000000000000000000000000000'),
+      b'\x01',
+      '07dad364bfc2b9da89116d7bef6daaaf6f255510aa654f920ac81b94e8bad365'
+      'aea1bad12702e1965604374aab96dbbc')
+
+# ---- 往返（确定性数据；覆盖空/块边界/多块）----
+for n in (0, 1, 15, 16, 17, 63, 64, 65, 127, 128, 1000):
+    pt = bytes([(i * 7 + 3) % 256 for i in range(n)])
+    for key in (K128, K256):
+        for aad in (b'', b'header', bytes(range(32))):
+            ct = aes_gcm_siv.encrypt(key, NONCE, pt, aad)
+            assert len(ct) == n + 16
+            assert aes_gcm_siv.decrypt(key, NONCE, ct, aad) == pt
+    print('roundtrip', n, True)
+
+# bytearray 输入；模块级函数与类两条路径
+pt = bytearray(b'not a secret, just a test')
+aad = bytearray(b'aad')
+ct = aes_gcm_siv.encrypt(bytearray(K128), bytearray(NONCE), pt, aad)
+assert aes_gcm_siv.decrypt(bytearray(K128), bytearray(NONCE), ct, aad) == pt
+print('bytearray', True)
+
+# ---- 负路径 ----
+def expect_error(fn, kind):
+    try:
+        fn()
+    except kind:
+        print('error', kind.__name__)
+    else:
+        print('no-error', 'FAIL')
+
+
+for bad in (b'\x00' * 15, b'\x00' * 24, b'\x00' * 33):
+    expect_error(lambda: aes_gcm_siv.AESGCMSIV(bad), ValueError)
+
+for bad in (b'', b'\x00' * 11, b'\x00' * 13):
+    expect_error(lambda: aead.encrypt(bad, b'x'), ValueError)
+    expect_error(lambda: aead.decrypt(bad, bytes(16)), ValueError)
+
+expect_error(lambda: aes_gcm_siv.AESGCMSIV('key'), TypeError)
+expect_error(lambda: aead.encrypt(NONCE, 'data'), TypeError)
+expect_error(lambda: aead.encrypt(NONCE, b'x', 'aad'), TypeError)
+expect_error(lambda: aead.decrypt(NONCE, bytes(15)), ValueError)
+expect_error(lambda: aead.decrypt(NONCE, b''), ValueError)
+
+# 篡改/错 nonce/错 aad → InvalidTag
+ct = aes_gcm_siv.encrypt(K128, NONCE, b'secret', b'hdr')
+tampered = bytearray(ct)
+tampered[-1] ^= 0x01
+expect_error(lambda: aes_gcm_siv.decrypt(K128, NONCE, bytes(tampered), b'hdr'),
+             aes_gcm_siv.InvalidTag)
+expect_error(lambda: aes_gcm_siv.decrypt(
+    K128, bytes.fromhex('030000000000000000000001'), ct, b'hdr'),
+    aes_gcm_siv.InvalidTag)
+expect_error(lambda: aes_gcm_siv.decrypt(K128, NONCE, ct, b'other'),
+             aes_gcm_siv.InvalidTag)
+assert issubclass(aes_gcm_siv.InvalidTag, ValueError)
+print('invalid-tag', True)
+
+print('AES_GCM_SIV OK')

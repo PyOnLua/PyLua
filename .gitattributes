@@ -3,3 +3,4 @@ stdlib/*.pyl text eol=lf
 # vendored 源集按字节原样存取：MANIFEST.sha256 锁定的是工作区字节，
 # autocrlf 的 LF→CRLF 转换会让 sha256sum -c 在检出后失效
 third_party/mimalloc/** -text
+third_party/aes-gcm-siv/** -text

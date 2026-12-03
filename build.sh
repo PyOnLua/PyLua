@@ -219,6 +219,30 @@ fi
   $HASHLIB/md5.c $HASHLIB/sha1.c $HASHLIB/sha256.c $HASHLIB/sha512.c \
   -o build/Lib/_hashlib.pil
 
+# ---- aes-gcm-siv 原生核插件 _aes_gcm_siv.pil（第三方 LINE aes-gcm-siv 1.6.0）----
+# 算法底座 third_party/aes-gcm-siv/（RFC 8452；generic + x86_64 + arm64 三后端，
+# MANIFEST.sha256 锁定；唯一本地修改=移除进程级 CPU 特性缓存，见该目录 README）。
+# USE_ROM_TABLES：用 const 表替代运行时生成的可写 AES 表（无进程共享可变全局量）。
+# 硬件加速仅在具备运行时检测的目标上启用；Windows/ARM64 回退 generic（上游无检测实现）。
+AES=third_party/aes-gcm-siv
+if ! (cd "$AES" && sha256sum -c MANIFEST.sha256 --quiet); then
+  echo "FATAL: aes-gcm-siv vendored tree checksum mismatch ($AES/MANIFEST.sha256)" >&2; exit 1
+fi
+AES_DEFS="-DUSE_ROM_TABLES"
+AES_ARCH=""
+case "$("$CC_" -dumpmachine)" in
+  x86_64*)          AES_DEFS="$AES_DEFS -DUSE_INTRINSICS" ;;
+  aarch64*-*-mingw*|aarch64*-w64-*) ;;  # Windows/ARM64：上游无运行时检测实现，走 generic
+  aarch64*|arm64*)  AES_DEFS="$AES_DEFS -DUSE_INTRINSICS -DUSE_NEON"
+                    AES_ARCH="-march=armv8-a+crypto" ;;
+esac
+"$CC_" $OPT -shared -fPIC -std=gnu11 -Isrc -I$AES/include -I$AES/src \
+  -I$AES/src/generic -I$AES/src/x86_64 -I$AES/src/arm64 $AES_DEFS $AES_ARCH \
+  src/ext/aes_gcm_siv/aes_gcm_siv_core.c \
+  $AES/src/aes_gcmsiv.c $AES/src/utils.c \
+  $AES/src/generic/*.c $AES/src/x86_64/*.c $AES/src/arm64/*.c \
+  -o build/Lib/_aes_gcm_siv.pil
+
 # ---- ctypes 测试靶 DLL（suite 317）：struct 按值全尺寸/位域/union/嵌套/回调/变参 ----
 if [ "$MINGW" = 1 ]; then DEMO_EXT=dll; else DEMO_EXT=so; fi
 "$CC_" $OPT -shared -fPIC tests/ctypes_demo.c -o "build/Lib/ctypes_demo.$DEMO_EXT"
@@ -322,4 +346,4 @@ done
 # 纯 C、仅含 src/host/pylua_ext.h（公共 ABI）——与宿主零符号耦合；.pil 为约定
 # 扩展名（Windows 下即 dll、POSIX 下即 so，加载器按完整路径不挑扩展名）
 "$CC_" $OPT -shared -fPIC -Isrc tests/ext/testext.c -o build/testext.pil
-echo "== OK: pylua/pyluac/tests/testext.pil + Lib/_ctypes.pil + Lib/_complex.pil + Lib/_hashlib.pil + libpylua.a + $DYLIB + embed-kit =="
+echo "== OK: pylua/pyluac/tests/testext.pil + Lib/_ctypes.pil + Lib/_complex.pil + Lib/_hashlib.pil + Lib/_aes_gcm_siv.pil + libpylua.a + $DYLIB + embed-kit =="

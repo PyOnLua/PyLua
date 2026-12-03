@@ -1,0 +1,46 @@
+12 16 (16, 32) 16
+rfc128-empty dc20e2d83f25705bb49e439eca56de25
+rfc128-8 b5d839330ac7b786578782fff6013b815b287c22493a364c
+rfc128-16 743f7c8077ab25f8624e2e948579cf77303aaf90f6fe21199c6068577437a0c4
+rfc128-32 84e07e62ba83a6585417245d7ec413a9fe427d6315c09b57ce45f2e3936a94451a8e45dcd4578c667cd86847bf6155ff
+rfc128-aad1 1e6daba35669f4273b0a1a2560969cdf790d99759abd1508
+rfc128-aad-multi 620048ef3c1e73e57e02bb8562c416a319e73e4caac8e96a1ecb2933145a1d71e6af6a7f87287da059a71684ed3498e1
+rfc128-kat-empty a4194b79071b01a87d65f706e3949578
+rfc128-kat-3 af60eb711bd85bc1e4d3e0a462e074eea428a8
+rfc128-kat-6 bb93a3e34d3cd6a9c45545cfc11f03ad743dba20f966
+rfc256-empty 07f5f4169bbf55a8400cd47ea6fd400f
+rfc256-16 85a01b63025ba19b7fd3ddfc033b3e76c9eac6fa700942702e90862383c6c366
+rfc256-32 4a6a9db4c8c6549201b9edb53006cba821ec9cf850948a7c86c68ac7539d027fe819e63abcd020b006a976397632eb5d
+rfc256-aad1 1de22967237a813291213f267e3b452f02d01ae33e4ec854
+rfc256-aad-multi 07dad364bfc2b9da89116d7bef6daaaf6f255510aa654f920ac81b94e8bad365aea1bad12702e1965604374aab96dbbc
+roundtrip 0 True
+roundtrip 1 True
+roundtrip 15 True
+roundtrip 16 True
+roundtrip 17 True
+roundtrip 63 True
+roundtrip 64 True
+roundtrip 65 True
+roundtrip 127 True
+roundtrip 128 True
+roundtrip 1000 True
+bytearray True
+error ValueError
+error ValueError
+error ValueError
+error ValueError
+error ValueError
+error ValueError
+error ValueError
+error ValueError
+error ValueError
+error TypeError
+error TypeError
+error TypeError
+error ValueError
+error ValueError
+error InvalidTag
+error InvalidTag
+error InvalidTag
+invalid-tag True
+AES_GCM_SIV OK
