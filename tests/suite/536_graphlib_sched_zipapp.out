@@ -1,0 +1,10 @@
+['a', 'c', 'b', 'd']
+cycle ['a', 'b', 'a']
+False 3
+c
+b
+a
+True
+/usr/bin/env python3
+['__main__.py', 'mod.py']
+MISC2 OK

@@ -1,0 +1,413 @@
+# tomllib — TOML 1.0 解析（CPython 3.15 tomllib 接口级移植，脚本解析器）
+# ============================================================================
+# Phase B 薄模块。支持表/数组表/点键/内联表/数组、基本/字面量/多行字符串、
+# 整数（十进制/0x/0o/0b）、浮点、布尔、日期/时间/日期时间与偏移。
+# 偏差：重复键/表的重定义检测较宽松；错误位置信息简化。
+# ============================================================================
+import datetime as _dt
+
+__all__ = ['loads', 'load', 'TOMLDecodeError']
+
+
+class TOMLDecodeError(ValueError):
+    def __init__(self, msg, doc='', pos=0):
+        self.msg = msg
+        self.doc = doc
+        self.pos = pos
+        lineno = doc.count('\n', 0, pos) + 1
+        col = pos - doc.rfind('\n', 0, pos)
+        ValueError.__init__(self, '%s (at line %d, column %d)' % (msg, lineno, col))
+
+
+def load(fp, *, parse_float=float):
+    return loads(fp.read(), parse_float=parse_float)
+
+
+def loads(s, *, parse_float=float):
+    if not isinstance(s, str):
+        raise TypeError('Expected str')
+    return _Parser(s, parse_float).parse()
+
+
+class _Parser:
+    def __init__(self, s, parse_float):
+        self.s = s
+        self.n = len(s)
+        self.pos = 0
+        self.parse_float = parse_float
+
+    def error(self, msg):
+        raise TOMLDecodeError(msg, self.s, self.pos)
+
+    def peek(self):
+        if self.pos < self.n:
+            return self.s[self.pos]
+        return ''
+
+    def expect(self, ch):
+        if self.pos >= self.n or self.s[self.pos] != ch:
+            self.error("Expected '%s'" % (ch,))
+        self.pos = self.pos + 1
+
+    def skip_ws(self):
+        while self.pos < self.n and self.s[self.pos] in ' \t':
+            self.pos = self.pos + 1
+
+    def skip_comment(self):
+        if self.peek() == '#':
+            while self.pos < self.n and self.s[self.pos] != '\n':
+                self.pos = self.pos + 1
+
+    def skip_ws_nl(self):
+        while self.pos < self.n:
+            c = self.s[self.pos]
+            if c in ' \t\r\n':
+                self.pos = self.pos + 1
+            elif c == '#':
+                self.skip_comment()
+            else:
+                break
+
+    # ---------------- 顶层 ----------------
+    def parse(self):
+        root = {}
+        current = root
+        while True:
+            self.skip_ws_nl()
+            if self.pos >= self.n:
+                break
+            if self.peek() == '[':
+                if self.s[self.pos:self.pos + 2] == '[[':
+                    self.pos = self.pos + 2
+                    keys = self.parse_key_path()
+                    self.skip_ws()
+                    self.expect(']')
+                    self.expect(']')
+                    current = self.make_array_table(root, keys)
+                else:
+                    self.pos = self.pos + 1
+                    keys = self.parse_key_path()
+                    self.skip_ws()
+                    self.expect(']')
+                    current = self.make_table(root, keys)
+            else:
+                keys = self.parse_key_path()
+                self.skip_ws()
+                self.expect('=')
+                value = self.parse_value()
+                self.assign(current, keys, value)
+            self.skip_ws()
+            self.skip_comment()
+            c = self.peek()
+            if c not in ('', '\r', '\n'):
+                self.error('Expected newline')
+        return root
+
+    def parse_key_path(self):
+        keys = []
+        self.skip_ws()
+        keys.append(self.parse_key())
+        while True:
+            self.skip_ws()
+            if self.peek() == '.':
+                self.pos = self.pos + 1
+                self.skip_ws()
+                keys.append(self.parse_key())
+            else:
+                break
+        return keys
+
+    def parse_key(self):
+        self.skip_ws()
+        c = self.peek()
+        if c == '"':
+            return self.parse_basic_string()
+        if c == "'":
+            return self.parse_literal_string()
+        start = self.pos
+        while self.pos < self.n:
+            ch = self.s[self.pos]
+            if ch.isalnum() or ch == '_' or ch == '-':
+                self.pos = self.pos + 1
+            else:
+                break
+        if self.pos == start:
+            self.error('Expected a key')
+        return self.s[start:self.pos]
+
+    def make_table(self, root, keys):
+        d = root
+        for key in keys:
+            v = d.get(key)
+            if v is None:
+                v = {}
+                d[key] = v
+            elif not isinstance(v, dict):
+                self.error('Cannot overwrite a value with a table')
+            d = v
+        return d
+
+    def make_array_table(self, root, keys):
+        d = root
+        for key in keys[:-1]:
+            v = d.get(key)
+            if v is None:
+                v = {}
+                d[key] = v
+            d = v
+        last = keys[-1]
+        arr = d.get(last)
+        if arr is None:
+            arr = []
+            d[last] = arr
+        arr.append({})
+        return arr[-1]
+
+    def assign(self, target, keys, value):
+        d = target
+        for key in keys[:-1]:
+            v = d.get(key)
+            if v is None:
+                v = {}
+                d[key] = v
+            elif not isinstance(v, dict):
+                self.error('Cannot overwrite a value')
+            d = v
+        if keys[-1] in d:
+            self.error('Cannot overwrite a value')
+        d[keys[-1]] = value
+
+    # ---------------- 值 ----------------
+    def parse_value(self):
+        self.skip_ws()
+        c = self.peek()
+        if c == '':
+            self.error('Expected a value')
+        if c == '"':
+            return self.parse_basic_string()
+        if c == "'":
+            return self.parse_literal_string()
+        if c == '[':
+            return self.parse_array()
+        if c == '{':
+            return self.parse_inline_table()
+        tok = self.read_token()
+        if tok == 'true':
+            return True
+        if tok == 'false':
+            return False
+        return self.parse_number_or_datetime(tok)
+
+    def read_token(self):
+        start = self.pos
+        while self.pos < self.n:
+            c = self.s[self.pos]
+            if c in ' \t\r\n,]}#':
+                break
+            self.pos = self.pos + 1
+        if self.pos == start:
+            self.error('Expected a value')
+        return self.s[start:self.pos]
+
+    def parse_array(self):
+        self.expect('[')
+        out = []
+        while True:
+            self.skip_ws_nl()
+            if self.peek() == ']':
+                self.pos = self.pos + 1
+                return out
+            out.append(self.parse_value())
+            self.skip_ws_nl()
+            c = self.peek()
+            if c == ',':
+                self.pos = self.pos + 1
+                continue
+            if c == ']':
+                self.pos = self.pos + 1
+                return out
+            self.error("Expected ',' or ']'")
+
+    def parse_inline_table(self):
+        self.expect('{')
+        d = {}
+        while True:
+            self.skip_ws()
+            if self.peek() == '}':
+                self.pos = self.pos + 1
+                return d
+            keys = self.parse_key_path()
+            self.skip_ws()
+            self.expect('=')
+            d2 = d
+            for key in keys[:-1]:
+                v = d2.get(key)
+                if v is None:
+                    v = {}
+                    d2[key] = v
+                d2 = v
+            d2[keys[-1]] = self.parse_value()
+            self.skip_ws()
+            c = self.peek()
+            if c == ',':
+                self.pos = self.pos + 1
+                continue
+            if c == '}':
+                self.pos = self.pos + 1
+                return d
+            self.error("Expected ',' or '}'")
+
+    # ---------------- 字符串 ----------------
+    def parse_basic_string(self):
+        if self.s[self.pos:self.pos + 3] == '"""':
+            self.pos = self.pos + 3
+            if self.peek() == '\n':
+                self.pos = self.pos + 1
+            elif self.peek() == '\r' and self.s[self.pos:self.pos + 2] == '\r\n':
+                self.pos = self.pos + 2
+            out = []
+            while True:
+                if self.pos >= self.n:
+                    self.error('Unterminated string')
+                if self.s[self.pos:self.pos + 3] == '"""':
+                    self.pos = self.pos + 3
+                    return ''.join(out)
+                c = self.s[self.pos]
+                if c == '\\':
+                    if self.pos + 1 < self.n and self.s[self.pos + 1] in '\r\n':
+                        self.pos = self.pos + 1
+                        if self.s[self.pos] == '\r':
+                            self.pos = self.pos + 1
+                        if self.pos < self.n and self.s[self.pos] == '\n':
+                            self.pos = self.pos + 1
+                        while self.pos < self.n and self.s[self.pos] in ' \t\r\n':
+                            self.pos = self.pos + 1
+                        continue
+                    out.append(self.read_escape())
+                else:
+                    out.append(c)
+                    self.pos = self.pos + 1
+        self.expect('"')
+        out = []
+        while True:
+            if self.pos >= self.n:
+                self.error('Unterminated string')
+            c = self.s[self.pos]
+            if c == '"':
+                self.pos = self.pos + 1
+                return ''.join(out)
+            if c == '\\':
+                out.append(self.read_escape())
+            else:
+                out.append(c)
+                self.pos = self.pos + 1
+
+    def read_escape(self):
+        self.expect('\\')
+        c = self.peek()
+        self.pos = self.pos + 1
+        table = {'b': '\b', 't': '\t', 'n': '\n', 'f': '\f', 'r': '\r',
+                 '"': '"', '\\': '\\', '/': '/'}
+        if c in table:
+            return table[c]
+        if c == 'u' or c == 'U':
+            size = 4 if c == 'u' else 8
+            if self.pos + size > self.n:
+                self.error('Invalid unicode escape')
+            hexs = self.s[self.pos:self.pos + size]
+            try:
+                return chr(int(hexs, 16))
+            except ValueError:
+                self.error('Invalid unicode escape')
+        self.error('Invalid escape')
+
+    def parse_literal_string(self):
+        if self.s[self.pos:self.pos + 3] == "'''":
+            self.pos = self.pos + 3
+            if self.peek() == '\n':
+                self.pos = self.pos + 1
+            elif self.s[self.pos:self.pos + 2] == '\r\n':
+                self.pos = self.pos + 2
+            j = self.s.find("'''", self.pos)
+            if j < 0:
+                self.error('Unterminated string')
+            out = self.s[self.pos:j]
+            self.pos = j + 3
+            return out
+        self.expect("'")
+        j = self.s.find("'", self.pos)
+        if j < 0:
+            self.error('Unterminated string')
+        out = self.s[self.pos:j]
+        self.pos = j + 1
+        return out
+
+    # ---------------- 数字/日期 ----------------
+    def parse_number_or_datetime(self, tok):
+        t = tok
+        if t in ('inf', '+inf', '-inf', 'nan', '+nan', '-nan'):
+            return self.parse_float(t)
+        if t.startswith('0x'):
+            return int(t[2:].replace('_', ''), 16)
+        if t.startswith('0o'):
+            return int(t[2:].replace('_', ''), 8)
+        if t.startswith('0b'):
+            return int(t[2:].replace('_', ''), 2)
+        if ':' in t or ('-' in t and len(t) >= 10 and t[4] == '-'):
+            return self.parse_datetime(t)
+        clean = t.replace('_', '')
+        if '.' in clean or 'e' in clean or 'E' in clean:
+            return self.parse_float(clean)
+        try:
+            return int(clean, 10)
+        except ValueError:
+            self.error('Invalid value: %s' % (tok,))
+
+    def parse_datetime(self, t):
+        if 'T' in t or ' ' in t:
+            sep = 'T' if 'T' in t else ' '
+            date_part, rest = t.split(sep, 1)
+            d = self.parse_date(date_part)
+            time_part = rest
+            tz = None
+            if rest.endswith('Z') or rest.endswith('z'):
+                time_part = rest[:-1]
+                tz = _dt.timezone.utc
+            else:
+                for i in range(len(rest)):
+                    if rest[i] == '+' or (i > 0 and rest[i] == '-'):
+                        time_part = rest[:i]
+                        off = rest[i:]
+                        sign = 1 if off[0] == '+' else -1
+                        hh = int(off[1:3])
+                        mm = int(off[4:6])
+                        tz = _dt.timezone(_dt.timedelta(minutes=sign * (hh * 60 + mm)))
+                        break
+            tm = self.parse_time(time_part)
+            return _dt.datetime(d.year, d.month, d.day, tm.hour, tm.minute,
+                                tm.second, tm.microsecond, tz)
+        if ':' in t:
+            return self.parse_time(t)
+        return self.parse_date(t)
+
+    def parse_date(self, t):
+        try:
+            return _dt.date(int(t[0:4]), int(t[5:7]), int(t[8:10]))
+        except (ValueError, IndexError):
+            self.error('Invalid date: %s' % (t,))
+
+    def parse_time(self, t):
+        try:
+            hh = int(t[0:2])
+            mm = int(t[3:5])
+            ss = 0
+            us = 0
+            if len(t) >= 8 and t[5:6] == ':':
+                ss = int(t[6:8])
+                if len(t) > 8 and t[8:9] == '.':
+                    frac = t[9:]
+                    frac = (frac + '000000')[:6]
+                    us = int(frac)
+            return _dt.time(hh, mm, ss, us)
+        except (ValueError, IndexError):
+            self.error('Invalid time: %s' % (t,))

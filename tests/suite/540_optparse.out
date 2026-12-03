@@ -1,0 +1,5 @@
+True 5 ['x'] 1 True ['file1', 'file2']
+False 7 ['a', 'b'] 0 False []
+False 1 None 0 True []
+False ['-a']
+OPTPARSE OK

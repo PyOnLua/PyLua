@@ -1,0 +1,46 @@
+# 538_configparser — RawConfigParser/ConfigParser + BasicInterpolation（CPython
+# 3.15 接口级移植）。期望输出与 CPython 3.15.2 同一脚本逐字节一致。
+import configparser
+import io
+
+s = """[DEFAULT]
+name = default
+[server]
+host = localhost
+port = 8080
+flag = yes
+paths = %(name)s/x
+"""
+c = configparser.ConfigParser()
+c.read_string(s)
+print(c.sections(), c.defaults())
+print(c.get('server', 'host'), c.getint('server', 'port'),
+      c.getboolean('server', 'flag'))
+print(c.get('server', 'paths'), c.get('server', 'name'))
+print(c.options('server'))
+print(c.items('server'))
+c.set('server', 'host', '127.0.0.1')
+c.add_section('new')
+c.set('new', 'k', 'v')
+out = io.StringIO()
+c.write(out)
+print(out.getvalue())
+c2 = configparser.ConfigParser()
+c2.read_dict({'a': {'x': '1'}, 'b': {'y': '2'}})
+print(c2.sections(), c2.get('a', 'x'))
+
+for f in (
+    lambda: c.get('nope', 'x'),
+    lambda: c.get('server', 'nope'),
+    lambda: c.add_section('server'),
+    lambda: c.read_string('[a]\nx=1\nx=2\n'),
+    lambda: c.read_string('x=1\n'),
+    lambda: configparser.ConfigParser().read_string('[a]\nx=%(missing)s\n') or
+            configparser.ConfigParser().get('a', 'x'),
+):
+    try:
+        f()
+        print('no-error')
+    except (configparser.Error, ValueError):
+        print('error')
+print('CONFIGPARSER OK')

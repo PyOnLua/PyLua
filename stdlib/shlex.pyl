@@ -1,0 +1,238 @@
+# shlex — shell 风格词法分析（CPython 3.15 Lib/shlex.py 接口级移植）
+# 偏差：词法状态机为精简实现（覆盖 split/quote/join 与常见引号/转义/注释）；
+# 不依赖 _thread；punctuation_chars 支持基本分断。
+import sys
+from io import StringIO
+
+__all__ = ["shlex", "split", "quote", "join"]
+
+_WORDCHARS = ('abcdfeghijklmnopqrstuvwxyz'
+              'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_')
+_SAFE = ('%+,-./0123456789:=@'
+         'ABCDEFGHIJKLMNOPQRSTUVWXYZ_'
+         'abcdefghijklmnopqrstuvwxyz')
+
+
+class shlex:
+    def __init__(self, instream=None, infile=None, posix=False,
+                 punctuation_chars=False):
+        if isinstance(instream, str):
+            instream = StringIO(instream)
+        if instream is not None:
+            self.instream = instream
+            self.infile = infile
+        else:
+            self.instream = sys.stdin
+            self.infile = None
+        self.posix = posix
+        self.eof = None if posix else ''
+        self.commenters = '#'
+        self.wordchars = _WORDCHARS
+        self.whitespace = ' \t\r\n'
+        self.whitespace_split = False
+        self.quotes = '\'"'
+        self.escape = '\\'
+        self.escapedquotes = '"'
+        self.state = ' '
+        self.pushback = []
+        self.lineno = 1
+        self.debug = 0
+        self.token = ''
+        self.filestack = []
+        self.source = None
+        if punctuation_chars is True:
+            punctuation_chars = '();<>|&'
+        elif not punctuation_chars:
+            punctuation_chars = ''
+        self._punctuation_chars = punctuation_chars
+        self._buf = None
+        self._pos = 0
+
+    @property
+    def punctuation_chars(self):
+        return self._punctuation_chars
+
+    def _ensure(self):
+        if self._buf is None:
+            self._buf = self.instream.read()
+            self._pos = 0
+
+    def push_token(self, tok):
+        self.pushback.append(tok)
+
+    def push_source(self, newstream, newfile=None):
+        if isinstance(newstream, str):
+            newstream = StringIO(newstream)
+        self.filestack.append((self.infile, self.instream, self.lineno,
+                               self._buf, self._pos))
+        self.infile = newfile
+        self.instream = newstream
+        self.lineno = 1
+        self._buf = None
+        self._pos = 0
+        self.state = ' '
+
+    def pop_source(self):
+        try:
+            self.instream.close()
+        except Exception:
+            pass
+        (self.infile, self.instream, self.lineno,
+         self._buf, self._pos) = self.filestack.pop()
+        self.state = ' '
+
+    def get_token(self):
+        if self.pushback:
+            return self.pushback.pop(0)
+        tok = self.read_token()
+        while tok == self.eof:
+            if not self.filestack:
+                return self.eof
+            self.pop_source()
+            tok = self.read_token()
+        return tok
+
+    def read_token(self):
+        self._ensure()
+        s = self._buf
+        n = len(s)
+        while True:
+            while self._pos < n and s[self._pos] in self.whitespace:
+                if s[self._pos] == '\n':
+                    self.lineno = self.lineno + 1
+                self._pos = self._pos + 1
+            if self._pos >= n:
+                return self.eof
+            c = s[self._pos]
+            if c in self.commenters:
+                while self._pos < n and s[self._pos] != '\n':
+                    self._pos = self._pos + 1
+                continue
+            break
+        out = []
+        if not self.posix:
+            while self._pos < n and s[self._pos] not in self.whitespace:
+                c = s[self._pos]
+                if c in self.quotes:
+                    q = c
+                    out.append(q)
+                    self._pos = self._pos + 1
+                    while self._pos < n:
+                        ch = s[self._pos]
+                        out.append(ch)
+                        self._pos = self._pos + 1
+                        if ch == q:
+                            break
+                else:
+                    out.append(c)
+                    self._pos = self._pos + 1
+            return ''.join(out)
+        # POSIX 词法
+        while self._pos < n:
+            c = s[self._pos]
+            if c in self.whitespace:
+                break
+            if c in self.commenters:
+                if out:
+                    break
+                while self._pos < n and s[self._pos] != '\n':
+                    self._pos = self._pos + 1
+                continue
+            if c in self.quotes:
+                q = c
+                self._pos = self._pos + 1
+                closed = False
+                while self._pos < n:
+                    ch = s[self._pos]
+                    if ch == self.escape and q in self.escapedquotes:
+                        self._pos = self._pos + 1
+                        if self._pos >= n:
+                            raise ValueError("No escaped character")
+                        out.append(s[self._pos])
+                        self._pos = self._pos + 1
+                        continue
+                    if ch == q:
+                        self._pos = self._pos + 1
+                        closed = True
+                        break
+                    out.append(ch)
+                    self._pos = self._pos + 1
+                if not closed:
+                    raise ValueError("No closing quotation")
+                continue
+            if c == self.escape:
+                self._pos = self._pos + 1
+                if self._pos >= n:
+                    raise ValueError("No escaped character")
+                out.append(s[self._pos])
+                self._pos = self._pos + 1
+                continue
+            if self._punctuation_chars and c in self._punctuation_chars:
+                if not out:
+                    out.append(c)
+                    self._pos = self._pos + 1
+                    while (self._pos < n and
+                           s[self._pos] in self._punctuation_chars):
+                        out.append(s[self._pos])
+                        self._pos = self._pos + 1
+                    break
+                break
+            out.append(c)
+            self._pos = self._pos + 1
+        result = ''.join(out)
+        if self.posix and result == '':
+            return None
+        return result
+
+    def sourcehook(self, newfile):
+        import os.path
+        if newfile[0] == '"':
+            newfile = newfile[1:-1]
+        if isinstance(self.infile, str) and not os.path.isabs(newfile):
+            newfile = os.path.join(os.path.dirname(self.infile), newfile)
+        return (newfile, open(newfile, 'r'))
+
+    def error_leader(self, infile=None, lineno=None):
+        if infile is None:
+            infile = self.infile
+        if lineno is None:
+            lineno = self.lineno
+        return '"%s", line %d: ' % (infile, lineno)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        token = self.get_token()
+        if token == self.eof:
+            raise StopIteration
+        return token
+
+
+def split(s, comments=False, posix=True):
+    if s is None:
+        raise ValueError("s argument must not be None")
+    lex = shlex(s, posix=posix)
+    lex.whitespace_split = True
+    if not comments:
+        lex.commenters = ''
+    return list(lex)
+
+
+def quote(s):
+    if not s:
+        return "''"
+    if not isinstance(s, str):
+        raise TypeError('expected string object, got %r' % (type(s).__name__,))
+    ok = True
+    for ch in s:
+        if ch not in _SAFE:
+            ok = False
+            break
+    if ok:
+        return s
+    return "'" + s.replace("'", "'\"'\"'") + "'"
+
+
+def join(split_command):
+    return ' '.join(quote(arg) for arg in split_command)

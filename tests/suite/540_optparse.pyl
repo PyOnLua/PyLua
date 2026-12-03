@@ -1,0 +1,20 @@
+# 540_optparse — OptionParser 核心（CPython 3.15 接口级移植）。期望输出与
+# CPython 3.15.2 同一脚本逐字节一致。
+from optparse import OptionParser
+
+p = OptionParser(usage='%prog [options]', version='1.0')
+p.add_option('-a', '--all', action='store_true', dest='all', default=False)
+p.add_option('-n', '--num', type='int', dest='num', default=1)
+p.add_option('-t', '--tag', action='append', dest='tags')
+p.add_option('-v', '--verbose', action='count', default=0)
+p.add_option('-q', '--quiet', action='store_false', dest='quiet', default=True)
+
+o, args = p.parse_args(['-a', '-n', '5', '--tag', 'x', '-v', 'file1', 'file2'])
+print(o.all, o.num, o.tags, o.verbose, o.quiet, args)
+o2, args2 = p.parse_args(['--num=7', '--tag=a', '--tag', 'b', '-qq'])
+print(o2.all, o2.num, o2.tags, o2.verbose, o2.quiet, args2)
+o3, args3 = p.parse_args([])
+print(o3.all, o3.num, o3.tags, o3.verbose, o3.quiet, args3)
+o4, args4 = p.parse_args(['--', '-a'])
+print(o4.all, args4)
+print('OPTPARSE OK')

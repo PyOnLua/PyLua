@@ -1,0 +1,42 @@
+# 535_reprlib_getopt_colorsys_shlex — reprlib/getopt/colorsys/shlex 接口级移植。
+# 期望输出与 CPython 3.15.2 同一脚本逐字节一致。
+import reprlib
+import getopt
+import colorsys
+import shlex
+
+r = reprlib.Repr()
+r.maxlist = 3
+r.maxstring = 10
+r.maxlevel = 2
+print(r.repr([1, 2, 3, 4, 5]))
+print(r.repr({'a': 1, 'b': [1, 2, 3, 4]}))
+print(r.repr('abcdefghijklmnop'))
+print(reprlib.repr([1, 2, 3, 4, 5, 6, 7]))
+print(reprlib.repr({'key': 'x' * 40}))
+
+print(getopt.getopt(['-a', '1', '-b', 'foo', 'rest'], 'a:b'))
+print(getopt.getopt(['--alpha=1', '--beta', 'x'], '', ['alpha=', 'beta']))
+print(getopt.gnu_getopt(['-a', '1', 'pos', '-b'], 'a:b'))
+try:
+    getopt.getopt(['-z'], 'a')
+    print('no-error')
+except getopt.GetoptError:
+    print('getopt error')
+
+print(colorsys.rgb_to_hls(0.2, 0.4, 0.6))
+print(colorsys.hls_to_rgb(0.6, 0.4, 0.5))
+print(colorsys.rgb_to_hsv(0.2, 0.4, 0.6))
+print(colorsys.hsv_to_rgb(0.6, 0.6666666666666666, 0.6))
+print(colorsys.rgb_to_yiq(0.2, 0.4, 0.6))
+
+print(shlex.split("a 'b c' d\\ e"))
+print(shlex.split('a "b\\"c" d'))
+print(shlex.split('a #comment\nb', comments=True))
+print(shlex.split('a #comment\nb', comments=False))
+print(shlex.quote("simple"))
+print(shlex.quote("a b'c"))
+print(shlex.join(['a', "b c", "d'e"]))
+lex = shlex.shlex('one "two three" four', posix=True)
+print(list(lex))
+print('MISC1 OK')

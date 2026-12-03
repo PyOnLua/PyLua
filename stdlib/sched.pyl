@@ -1,0 +1,64 @@
+# sched — 事件调度器（CPython 3.15 Lib/sched.py 接口级移植）
+# 偏差：无 RLock（单线程语义）；序列号用普通整数。
+import time
+import heapq
+from collections import namedtuple
+from time import monotonic as _time
+
+__all__ = ["scheduler"]
+
+Event = namedtuple('Event', 'time, priority, sequence, action, argument, kwargs')
+_sentinel = object()
+
+
+class scheduler:
+    def __init__(self, timefunc=_time, delayfunc=time.sleep):
+        self._queue = []
+        self.timefunc = timefunc
+        self.delayfunc = delayfunc
+        self._seq = 0
+
+    def enterabs(self, time, priority, action, argument=(), kwargs=_sentinel):
+        if kwargs is _sentinel:
+            kwargs = {}
+        event = Event(time, priority, self._seq, action, argument, kwargs)
+        self._seq = self._seq + 1
+        heapq.heappush(self._queue, event)
+        return event
+
+    def enter(self, delay, priority, action, argument=(), kwargs=_sentinel):
+        t = self.timefunc() + delay
+        return self.enterabs(t, priority, action, argument, kwargs)
+
+    def cancel(self, event):
+        self._queue.remove(event)
+        heapq.heapify(self._queue)
+
+    def empty(self):
+        return not self._queue
+
+    def run(self, blocking=True):
+        q = self._queue
+        delayfunc = self.delayfunc
+        timefunc = self.timefunc
+        while True:
+            if not q:
+                break
+            (t, priority, sequence, action, argument, kwargs) = q[0]
+            now = timefunc()
+            if t > now:
+                delay = True
+            else:
+                delay = False
+                heapq.heappop(q)
+            if delay:
+                if not blocking:
+                    return t - now
+                delayfunc(t - now)
+            else:
+                action(*argument, **kwargs)
+                delayfunc(0)
+
+    @property
+    def queue(self):
+        return sorted(self._queue)

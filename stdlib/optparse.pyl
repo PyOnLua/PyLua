@@ -1,0 +1,300 @@
+# optparse — 命令行选项解析（CPython 3.15 Lib/optparse.py 接口级移植）
+# ============================================================================
+# Phase B 薄模块。支持 store/store_const/store_true/store_false/append/count/
+# callback/help/version、短选项聚合、长选项前缀消歧、type 转换与默认值。
+# 偏差：usage/help 文本为精简版；无 choice/const 校验的完整文案。
+# ============================================================================
+import sys
+
+__all__ = ['OptionParser', 'Option', 'Values', 'make_option', 'OptionError',
+           'BadOptionError', 'AmbiguousOptionError']
+
+NO_DEFAULT = object()
+
+
+class OptionError(Exception):
+    pass
+
+
+class BadOptionError(OptionError):
+    pass
+
+
+class AmbiguousOptionError(BadOptionError):
+    pass
+
+
+class Values:
+    def __init__(self, defaults=None):
+        if defaults:
+            for key, value in defaults.items():
+                setattr(self, key, value)
+
+    def __repr__(self):
+        return 'Values(%s)' % (', '.join('%s=%r' % (k, v) for k, v in self.__dict__.items()),)
+
+
+class Option:
+    def __init__(self, *opts, **attrs):
+        self._short_opts = []
+        self._long_opts = []
+        for opt in opts:
+            if opt[:2] == '--':
+                self._long_opts.append(opt)
+            elif opt[:1] == '-':
+                self._short_opts.append(opt)
+            else:
+                raise OptionError('invalid option: %s' % (opt,))
+        self.action = attrs.get('action', 'store')
+        self.type = attrs.get('type')
+        self.dest = attrs.get('dest')
+        self.default = attrs.get('default', NO_DEFAULT)
+        self.nargs = attrs.get('nargs', 1)
+        self.const = attrs.get('const')
+        self.choices = attrs.get('choices')
+        self.callback = attrs.get('callback')
+        self.callback_args = attrs.get('callback_args', ())
+        self.callback_kwargs = attrs.get('callback_kwargs', {})
+        self.help = attrs.get('help')
+        self.metavar = attrs.get('metavar')
+        if self.dest is None:
+            if self._long_opts:
+                d = self._long_opts[0][2:]
+            elif self._short_opts:
+                d = self._short_opts[0][1:]
+            else:
+                raise OptionError('must have either a long or short option')
+            self.dest = d.replace('-', '_')
+        if self.action == 'store_true':
+            self.default = False if self.default is NO_DEFAULT else self.default
+            self.const = True
+        elif self.action == 'store_false':
+            self.default = True if self.default is NO_DEFAULT else self.default
+            self.const = False
+        elif self.action == 'count':
+            self.default = 0 if self.default is NO_DEFAULT else self.default
+        elif self.action == 'append':
+            self.default = None if self.default is NO_DEFAULT else self.default
+
+    def takes_value(self):
+        return self.action in ('store', 'append', 'callback') and self.nargs != 0
+
+    def convert_value(self, parser, opt, value):
+        if self.type is None:
+            return value
+        if self.type == 'string':
+            return value
+        if self.type == 'int':
+            try:
+                return int(value)
+            except ValueError:
+                parser.error('option %s: invalid integer value: %r' % (opt, value))
+        if self.type == 'float':
+            try:
+                return float(value)
+            except ValueError:
+                parser.error('option %s: invalid floating-point value: %r' % (opt, value))
+        if self.type == 'choice':
+            if value not in self.choices:
+                parser.error('option %s: invalid choice: %r' % (opt, value))
+            return value
+        try:
+            return self.type(value)
+        except Exception:
+            parser.error('option %s: invalid value: %r' % (opt, value))
+
+    def take_action(self, action, dest, opt, value, values, parser):
+        if action == 'store':
+            setattr(values, dest, self.convert_value(parser, opt, value))
+        elif action == 'store_const':
+            setattr(values, dest, self.const)
+        elif action == 'store_true':
+            setattr(values, dest, True)
+        elif action == 'store_false':
+            setattr(values, dest, False)
+        elif action == 'append':
+            current = getattr(values, dest, None)
+            if current is None:
+                current = []
+                setattr(values, dest, current)
+            current.append(self.convert_value(parser, opt, value))
+        elif action == 'count':
+            setattr(values, dest, getattr(values, dest, 0) + 1)
+        elif action == 'callback':
+            if self.callback is not None:
+                self.callback(self, opt, value, parser,
+                              *self.callback_args, **self.callback_kwargs)
+
+
+make_option = Option
+
+
+class OptionParser:
+    def __init__(self, usage=None, option_list=None, add_help_option=True,
+                 description=None, prog=None, version=None):
+        self.usage = usage
+        self.description = description
+        if prog is None:
+            argv = getattr(sys, 'argv', None)
+            if argv is not None and len(argv) > 0:
+                prog = argv[0].split('/')[-1].split('\\')[-1]
+            else:
+                prog = 'PROG'
+        self.prog = prog
+        self.version = version
+        self._options = []
+        self._long_opts = {}
+        self._short_opts = {}
+        self.defaults = {}
+        if option_list:
+            for opt in option_list:
+                self.add_option(opt)
+        if add_help_option:
+            self.add_option('-h', '--help', action='help', help='show this help message and exit')
+        if version:
+            self.add_option('--version', action='version', help='show program version and exit')
+
+    def add_option(self, *args, **kwargs):
+        if len(args) == 1 and isinstance(args[0], Option):
+            opt = args[0]
+        else:
+            opt = Option(*args, **kwargs)
+        self._options.append(opt)
+        for o in opt._long_opts:
+            self._long_opts[o] = opt
+        for o in opt._short_opts:
+            self._short_opts[o] = opt
+        if opt.default is not NO_DEFAULT:
+            self.defaults[opt.dest] = opt.default
+        return opt
+
+    def get_default_values(self):
+        d = {}
+        for key, value in self.defaults.items():
+            if isinstance(value, list):
+                d[key] = list(value)
+            elif isinstance(value, dict):
+                d[key] = dict(value)
+            else:
+                d[key] = value
+        return Values(d)
+
+    def get_usage(self):
+        if self.usage is not None:
+            return self.usage.replace('%prog', self.prog)
+        return 'Usage: %s [options]' % (self.prog,)
+
+    def format_help(self):
+        lines = [self.get_usage(), '']
+        if self.description:
+            lines.append(self.description)
+            lines.append('')
+        lines.append('Options:')
+        for opt in self._options:
+            names = opt._short_opts + opt._long_opts
+            if opt.takes_value():
+                metavar = opt.metavar or opt.dest.upper()
+                names = [n + ' ' + metavar for n in names]
+            helptext = opt.help or ''
+            lines.append('  %-24s %s' % (', '.join(names), helptext))
+        lines.append('')
+        return '\n'.join(lines)
+
+    def print_help(self, file=None):
+        if file is None:
+            file = sys.stdout
+        file.write(self.format_help())
+
+    def print_version(self, file=None):
+        if file is None:
+            file = sys.stdout
+        file.write(self.get_version() + '\n')
+
+    def get_version(self):
+        if self.version is None:
+            return ''
+        return str(self.version)
+
+    def error(self, msg):
+        sys.stderr.write(self.get_usage() + '\n')
+        sys.stderr.write('%s: error: %s\n' % (self.prog, msg))
+        raise SystemExit(2)
+
+    def _match_long(self, name):
+        if name in self._long_opts:
+            return self._long_opts[name]
+        candidates = []
+        for opt in self._long_opts:
+            if opt.startswith(name):
+                candidates.append(opt)
+        if not candidates:
+            raise BadOptionError('no such option: %s' % (name,))
+        if len(candidates) > 1:
+            raise AmbiguousOptionError('ambiguous option: %s (%s?)' %
+                                       (name, ', '.join(candidates)))
+        return self._long_opts[candidates[0]]
+
+    def _handle(self, opt, opt_str, value, values):
+        if opt.action == 'help':
+            self.print_help()
+            raise SystemExit(0)
+        if opt.action == 'version':
+            self.print_version()
+            raise SystemExit(0)
+        opt.take_action(opt.action, opt.dest, opt_str, value, values, self)
+
+    def parse_args(self, args=None, values=None):
+        if args is None:
+            args = sys.argv[1:]
+        else:
+            args = list(args)
+        if values is None:
+            values = self.get_default_values()
+        rargs = list(args)
+        positional = []
+        while rargs:
+            arg = rargs.pop(0)
+            if arg == '--':
+                positional.extend(rargs)
+                break
+            if arg[:2] == '--':
+                name, sep, inline = arg.partition('=')
+                try:
+                    opt = self._match_long(name)
+                except OptionError as e:
+                    self.error(str(e))
+                if opt.takes_value():
+                    if sep:
+                        value = inline
+                    elif rargs:
+                        value = rargs.pop(0)
+                    else:
+                        self.error('option %s requires an argument' % (name,))
+                    self._handle(opt, name, value, values)
+                else:
+                    if sep:
+                        self.error('option %s must not have an argument' % (name,))
+                    self._handle(opt, name, None, values)
+                continue
+            if arg[:1] == '-' and arg != '-':
+                chars = arg[1:]
+                while chars:
+                    short = '-' + chars[0]
+                    chars = chars[1:]
+                    opt = self._short_opts.get(short)
+                    if opt is None:
+                        self.error('no such option: %s' % (short,))
+                    if opt.takes_value():
+                        if chars:
+                            value = chars
+                            chars = ''
+                        elif rargs:
+                            value = rargs.pop(0)
+                        else:
+                            self.error('option %s requires an argument' % (short,))
+                        self._handle(opt, short, value, values)
+                    else:
+                        self._handle(opt, short, None, values)
+                continue
+            positional.append(arg)
+        return values, positional

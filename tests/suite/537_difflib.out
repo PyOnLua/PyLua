@@ -1,0 +1,36 @@
+[(0, 0, 1), (2, 2, 2), (5, 5, 0)]
+[('equal', 0, 1, 0, 1), ('replace', 1, 2, 1, 2), ('equal', 2, 4, 2, 4), ('replace', 4, 5, 4, 5)]
+0.6 0.6 1.0
+[[('equal', 0, 1, 0, 1), ('replace', 1, 2, 1, 2), ('equal', 2, 4, 2, 4), ('replace', 4, 5, 4, 5)]]
+--- a.txt
++++ b.txt
+@@ -1,5 +1,5 @@
+ one
+-two
++TWO
+ three
+ four
+-five
++six
+
+*** a.txt
+--- b.txt
+***************
+*** 1,5 ****
+  one
+! two
+  three
+  four
+! five
+--- 1,5 ----
+  one
+! TWO
+  three
+  four
+! six
+
+['  a\n', '- b\n', '+ B\n', '  c\n']
+['apple', 'ape']
+0.75
+[]
+DIFFLIB OK

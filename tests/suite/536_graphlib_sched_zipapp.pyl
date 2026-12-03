@@ -1,0 +1,57 @@
+# 536_graphlib_sched_zipapp — graphlib/sched/zipapp 接口级移植。
+import graphlib
+import sched
+import zipapp
+import os
+import shutil
+import zipfile
+
+g = graphlib.TopologicalSorter({'d': ['b', 'c'], 'c': ['a'], 'b': ['a'], 'a': []})
+print(list(g.static_order()))
+try:
+    graphlib.TopologicalSorter({'a': ['b'], 'b': ['a']}).prepare()
+    print('no-cycle')
+except graphlib.CycleError as e:
+    print('cycle', e.args[1])
+
+t = [0, 0]
+
+
+def timefunc():
+    t[1] = t[1] + 1
+    return t[1]
+
+
+def delayfunc(d):
+    pass
+
+
+s = sched.scheduler(timefunc, delayfunc)
+s.enterabs(1, 1, lambda: print('b'))
+s.enterabs(1, 0, lambda: print('c'))
+s.enterabs(2, 0, lambda: print('a'))
+print(s.empty(), len(s.queue))
+s.run()
+print(s.empty())
+
+root = 'build/tmp_zipapp_src'
+if os.path.exists(root):
+    shutil.rmtree(root)
+os.makedirs(root)
+f = open(root + '/__main__.py', 'w')
+f.write('print("hello from zipapp")\n')
+f.close()
+f = open(root + '/mod.py', 'w')
+f.write('x = 1\n')
+f.close()
+out = 'build/tmp_zipapp_out.pyz'
+if os.path.exists(out):
+    os.remove(out)
+zipapp.create_archive(root, out, interpreter='/usr/bin/env python3')
+print(zipapp.get_interpreter(out))
+z = zipfile.ZipFile(out)
+print(sorted(z.namelist()))
+z.close()
+os.remove(out)
+shutil.rmtree(root)
+print('MISC2 OK')
