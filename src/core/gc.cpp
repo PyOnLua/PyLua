@@ -173,6 +173,7 @@ static void gc_trav_frame(VM& vm, GCObject* o) {
   gc_mark_value(vm, f->code);
   gc_mark_value(vm, f->globals);
   gc_mark_value(vm, f->trace);
+  if (f->proto) gc_mark_value(vm, v_ptrv(f->proto));  // 代码对象/局部变量调试信息的宿主
 }
 // 监控状态：回调、tool 名、单例、帧/代码缓存、settrace/setprofile 回调
 static void gc_trav_monitor(VM& vm, GCObject* o) {
@@ -1193,6 +1194,11 @@ static void gc_free_monitor(VM& vm, GCObject* o) {
 // T_FUNCTION/T_TYPE：upvals/mro 数组内联于对象尾部，不单独释放（gc_free_none）
 static void gc_free_coroutine(VM& vm, GCObject* o) {
   Coroutine* co = (Coroutine*)o;
+  // 调试帧缓存：协程回收前把挂在它 CallInfo 上的帧移出缓存并失效（FrameObj 不保活 co，
+  // 故此处可被回收；避免缓存持有已释放 ci 的帧对象）。
+  if (vm.mon) {
+    for (CallInfo* c = co->base_ci.next; c; c = c->next) mon_frame_pop(vm, c);
+  }
   // 先关闭指向本协程栈的所有 open upvalue：栈即将释放，若闭包仍存活（Upvalue 对象被引用），其 slot 会变成悬挂指针——后续 GC 遍历即 UAF
     if (co->stack) {
       Value* lo = co->stack;

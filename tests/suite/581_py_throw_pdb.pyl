@@ -1,0 +1,57 @@
+# 581: PY_THROW 事件 + pdb 函数断点/commands
+import io
+import sys
+import bdb
+import pdb
+import sys as _sys
+
+m = _sys.monitoring
+
+# PY_THROW：生成器 throw 注入的落点事件（而非 RAISE）
+throw_hits = []
+def on_throw(code, off, exc):
+    throw_hits.append(code.co_name)
+m.use_tool_id(m.DEBUGGER_ID, 'throw')
+m.register_callback(m.DEBUGGER_ID, m.events.PY_THROW, on_throw)
+m.set_events(m.DEBUGGER_ID, int(m.events.PY_THROW))
+
+def gen():
+    try:
+        yield 1
+    except ValueError:
+        yield 2
+
+g = gen()
+first = next(g)
+second = g.throw(ValueError('x'))
+print('throw', first, second, 'gen' in throw_hits)
+m.set_events(m.DEBUGGER_ID, 0)
+m.free_tool_id(m.DEBUGGER_ID)
+
+# pdb 函数断点：在 call 事件停，形参已绑定
+def target(n):
+    x = n + 1
+    y = x * 2
+    return y
+
+out = io.StringIO()
+P = pdb.Pdb(stdin=io.StringIO('p n\nc\n'), stdout=out)
+P.set_break(target.__code__.co_filename, 0, funcname='target')
+r = P.runcall(target, 5)
+t = out.getvalue()
+print('funcbp', r == 12, '5\n' in t, 'Breakpoint at target' not in t)
+
+# commands：断点命中执行命令列表后自动继续
+code = target.__code__
+ls = []
+for s, e, ln in code.co_lines():
+    if ln not in ls:
+        ls.append(ln)
+retline = max(ls)
+out2 = io.StringIO()
+P2 = pdb.Pdb(stdin=io.StringIO('c\n'), stdout=out2)
+bp = P2.set_break(code.co_filename, retline)
+bp.commands = ['p x', 'p y']
+r2 = P2.runcall(target, 3)
+t2 = out2.getvalue()
+print('commands', r2 == 8, '4\n' in t2, '8\n' in t2)

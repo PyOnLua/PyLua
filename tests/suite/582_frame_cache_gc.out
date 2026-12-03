@@ -1,0 +1,4 @@
+live gen True
+dead after close
+snapshot True True
+survive gen True

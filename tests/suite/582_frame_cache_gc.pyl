@@ -1,0 +1,24 @@
+# 582: 帧生命周期与协程对齐：存活生成器帧有效；close 后旧帧失效（dead），行号快照仍可读。
+import sys
+import gc
+
+def gen():
+    fr = sys._getframe(0)
+    yield fr
+
+g = gen()
+fr = next(g)
+print('live', fr.f_code.co_name, fr.f_back is not None)
+g.close()
+try:
+    fr.f_back
+except RuntimeError:
+    print('dead after close')
+print('snapshot', fr.f_lineno > 0, fr.f_lasti >= 0)
+
+# 存活生成器的帧跨 gc.collect 仍有效（FrameObj 只挂脚本值，不反向保活协程）
+g2 = gen()
+fr2 = next(g2)
+gc.collect()
+print('survive', fr2.f_code.co_name, fr2.f_lineno > 0)
+g2.close()

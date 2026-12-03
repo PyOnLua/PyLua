@@ -3367,6 +3367,19 @@ enter_loop:;
         VM_BREAK();
       }
       if (fo->tt == T_FUNCTION && !((((Function*)fo)->p->flags) & PF_GENERATOR)) {
+        // 调试开启时不做尾调用帧复用：保留 f_back 帧链（pdb w/u/d 与 CPython 一致）
+        if (__builtin_expect(vm.mon_active != 0, 0)) {
+          if (precall(vm, fi, nargs, kw) == PRE_PY_FRAME) {
+            ci = vm.co->ci;
+            base = ci->base;
+            proto = ci->proto;
+            pc = proto->code;
+            keep_trim(vm);
+            continue;
+          }
+          gc_check_tail(vm);
+          VM_BREAK();
+        }
         Function* fn = (Function*)fo;
         Proto* p = fn->p;
         if (__builtin_expect(vm.mon_any != 0, 0)) mon_frame_pop(vm, ci);  // 帧复用：旧函数帧失效
@@ -3873,6 +3886,8 @@ enter_loop:;
       if (pyl_iternext(vm, R(i_a(inst)), &out, _b)) {  // B 轨 dst：命中写 out（shrink 轮实踩位）
         pc += 1;  // 有值：跳过随后的 JMP，进入循环体
       }
+      if (__builtin_expect(vm.mon_active != 0, 0))
+        mon_stop_iteration(vm, proto, (uint32_t)(pc - 1 - proto->code), VAL_NONE);
       keep_trim(vm);
       VM_BREAK();  // 耗尽：落入下一条 JMP（exit）
     }
@@ -3909,7 +3924,12 @@ enter_loop:;
         Value stopv = R(_a + 1), stepv = R(_a + 2);
         if (v_is_int(itv) && v_is_int(stopv) && v_is_int(stepv)) {
           int64_t cur = v_int(itv), stop = v_int(stopv), step = v_int(stepv);
-          if (step > 0 ? cur >= stop : cur <= stop) { keep_trim(vm); VM_BREAK(); }  // 耗尽：落 JMP exit
+          if (step > 0 ? cur >= stop : cur <= stop) {  // 耗尽：落 JMP exit
+            if (__builtin_expect(vm.mon_active != 0, 0))
+              mon_stop_iteration(vm, proto, (uint32_t)(pc - 1 - proto->code), VAL_NONE);
+            keep_trim(vm);
+            VM_BREAK();
+          }
           R(_b) = itv;  // 循环变量 = cur 原值（位型搬运；先于下行 pyl_int，无搬栈风险）
           // cur/step 均在 int48 域（|v| < 2^47）——int64 直加恒不溢出，免 __int128
           int64_t niv = cur + step;
@@ -3924,7 +3944,12 @@ enter_loop:;
         int64_t cur, stop, step;
         if (v_as_int64(vm, itv, &cur) && v_as_int64(vm, R(_a + 1), &stop) &&
             v_as_int64(vm, R(_a + 2), &step)) {
-          if (step > 0 ? cur >= stop : cur <= stop) { keep_trim(vm); VM_BREAK(); }
+          if (step > 0 ? cur >= stop : cur <= stop) {
+            if (__builtin_expect(vm.mon_active != 0, 0))
+              mon_stop_iteration(vm, proto, (uint32_t)(pc - 1 - proto->code), VAL_NONE);
+            keep_trim(vm);
+            VM_BREAK();
+          }
           vm.co->ci->base[_b] = itv;
           __int128 nc = (__int128)cur + (__int128)step;
           if (step > 0 ? nc >= (__int128)stop : nc <= (__int128)stop) {
@@ -3938,6 +3963,8 @@ enter_loop:;
           keep_trim(vm);
           VM_BREAK();
         }
+        if (__builtin_expect(vm.mon_active != 0, 0))
+          mon_stop_iteration(vm, proto, (uint32_t)(pc - 1 - proto->code), VAL_NONE);
         keep_trim(vm);  // 防御：状态损坏按耗尽退出（pc 不动 → 落入 JMP exit）
         VM_BREAK();
       }
@@ -3956,6 +3983,8 @@ enter_loop:;
       if (pyl_iternext(vm, itv, &out, _b)) {  // B 轨 dst：命中写 out（shrink 轮实踩位）
         pc += 1;  // 有值：跳过随后的 JMP（exit）
       }
+      if (__builtin_expect(vm.mon_active != 0, 0))
+        mon_stop_iteration(vm, proto, (uint32_t)(pc - 1 - proto->code), VAL_NONE);
       keep_trim(vm);
       VM_BREAK();  // 耗尽：落入下一条 JMP（exit）
     }
@@ -4236,6 +4265,7 @@ static Value co_die_exit(VM& vm, Coroutine* co, Coroutine* caller, ResumeFrame* 
   co->status = CO_DEAD;
   co->err_flag = err ? 1 : 0;
   if (err) vm.err_pending = 0;
+  vm.mon_throw = 0;  // 未进入 execute 的注入（未启动生成器）不产生 PY_THROW 落点
   vm.co = caller;
   vm.co->status = CO_RUNNING;
   vm.resume_top = prev;
@@ -4294,6 +4324,7 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
   if (co->pending_exc != VAL_NONE) {
     vm.err = co->pending_exc;
     vm.err_pending = 1;
+    vm.mon_throw = 1;  // 调试：本次落点按 PY_THROW（生成器 throw/close 注入）分发
     co->pending_exc = VAL_NONE;
   }
 

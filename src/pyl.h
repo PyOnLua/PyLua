@@ -428,14 +428,15 @@ struct Coroutine {
 
 // ---- 调试体系：监控事件 / 帧对象 ----
 constexpr int MON_TOOL_COUNT = 6;
-constexpr int MON_EV_COUNT = 18;
-// 事件下标与 CPython 3.15 sys.monitoring.events 位值同序（1<<idx）
+constexpr int MON_EV_COUNT = 19;
+// 事件下标与 CPython 3.15 Include/cpython/monitoring.h 一致（位值 = 1<<idx）：
+// 0..10 是插桩局部事件；11..15 异常族；16/17 C 事件；18 BRANCH 是“同时开启 LEFT/RIGHT”的伪事件
 enum MonEvent : uint8_t {
   MEV_PY_START = 0, MEV_PY_RESUME, MEV_PY_RETURN, MEV_PY_YIELD,
   MEV_CALL, MEV_LINE, MEV_INSTRUCTION, MEV_JUMP,
-  MEV_BRANCH_LEFT, MEV_BRANCH_RIGHT, MEV_RAISE, MEV_RERAISE,
-  MEV_EXCEPTION_HANDLED, MEV_PY_UNWIND, MEV_PY_THROW, MEV_STOP_ITERATION,
-  MEV_C_RETURN, MEV_C_RAISE, MEV_COUNT
+  MEV_BRANCH_LEFT, MEV_BRANCH_RIGHT, MEV_STOP_ITERATION,
+  MEV_RAISE, MEV_EXCEPTION_HANDLED, MEV_PY_UNWIND, MEV_PY_THROW, MEV_RERAISE,
+  MEV_C_RETURN, MEV_C_RAISE, MEV_BRANCH, MEV_COUNT
 };
 inline uint32_t mon_bit(MonEvent e) { return 1u << (uint8_t)e; }
 
@@ -444,7 +445,7 @@ inline uint32_t mon_bit(MonEvent e) { return 1u << (uint8_t)e; }
 struct FrameObj {
   GCObject h;
   Value func, code, globals, trace;   // trace=VAL_NONE 表示无跟踪函数
-  CallInfo* ci; Coroutine* co; Proto* proto;
+  CallInfo* ci; uintptr_t co; Proto* proto;  // co 为裸地址（非拥有：不保活协程；协程回收时移除帧缓存）
   uint32_t lasti, lineno;
   uint8_t dead, trace_lines, trace_opcodes;
   uint8_t pad_frame;
@@ -676,6 +677,7 @@ struct VM {
   MonitorState* mon;
   uint8_t mon_reraise;       // 下一条 RAISE 落点按 RERAISE 事件分发（RERAISE 指令置位）
   uint32_t mon_next_id;      // 调试帧 id 分配器（帧缓存的稳定键）
+  uint8_t mon_throw;         // 下一次异常落点按 PY_THROW 分发（生成器 throw/close 注入）
 };
 
 // ---- 核心 API（对象构造 / 值语义） ----
@@ -1255,6 +1257,7 @@ bool mon_branch_event(VM& vm, Proto* p, uint32_t off, uint32_t dest, bool uncond
 void mon_raise_landing(VM& vm);               // setjmp 落点：RAISE/RERAISE
 void mon_unwind_frame(VM& vm, CallInfo* ci);  // 帧被异常弹出：PY_UNWIND + 帧失效
 void mon_exception_handled(VM& vm, CallInfo* ci, uint32_t off);
+void mon_stop_iteration(VM& vm, Proto* p, uint32_t off, Value value);  // FORITER/FORLOOP 耗尽
 bool mon_c_events_active(VM& vm);             // C_RETURN/C_RAISE 活跃（IC 让路）
 Value mon_native_call(VM& vm, NativeFn fn, uint32_t args_base, int nargs, Dict* kw,
                       Value callable, Proto* p, uint32_t off);

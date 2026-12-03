@@ -43,6 +43,15 @@ class Pdb(bdb.Bdb, cmd.Cmd):
 
     def user_line(self, frame):
         self.setup(frame)
+        bp = self._last_hit
+        self._last_hit = None
+        if bp is not None and bp.commands:
+            # commands：按行执行；任一命令要求继续/退出即结束，否则执行完自动继续
+            for cmdline in bp.commands:
+                if self.onecmd(cmdline) or self.quitting:
+                    return
+            self.set_continue()
+            return
         for expr in self.displaying:
             try:
                 self.stdout.write('%s = %r\n' % (expr, self._eval(expr)))
@@ -165,7 +174,8 @@ class Pdb(bdb.Bdb, cmd.Cmd):
         return False
 
     # ---- 断点 ----
-    def _parse_bp(self, arg):
+    def _parse_spec(self, arg):
+        """返回 (filename, lineno)；lineno=None 表示函数断点（arg 是函数名）。"""
         fn = self.curframe.f_code.co_filename
         arg = arg.strip()
         if ':' in arg:
@@ -182,12 +192,20 @@ class Pdb(bdb.Bdb, cmd.Cmd):
                 for bp in bps.values():
                     n += 1
                     self.stdout.write('Breakpoint %d at %s:%d\n' % (n, bp.file, bp.line))
+            for name in self.func_breaks:
+                n += 1
+                self.stdout.write('Breakpoint %d at %s\n' % (n, name))
             if n == 0:
                 self.stdout.write('No breakpoints.\n')
             return False
-        fn, lineno = self._parse_bp(arg)
+        fn, lineno = self._parse_spec(arg)
         if lineno is None:
-            self.stdout.write('*** Function breakpoints are not supported; use file:line\n')
+            name = arg.strip()
+            if ':' in name:
+                name = name.rsplit(':', 1)[1]
+            bp = self.set_break(fn, 0, funcname=name)
+            self._last_bp = bp
+            self.stdout.write('Breakpoint at %s\n' % name)
             return False
         bp = self.set_break(fn, lineno)
         self._last_bp = bp
@@ -195,7 +213,7 @@ class Pdb(bdb.Bdb, cmd.Cmd):
         return False
 
     def do_tbreak(self, arg):
-        fn, lineno = self._parse_bp(arg)
+        fn, lineno = self._parse_spec(arg)
         if lineno is None:
             self.stdout.write('*** tbreak expects file:line\n')
             return False
@@ -209,7 +227,14 @@ class Pdb(bdb.Bdb, cmd.Cmd):
             fn = self.curframe.f_code.co_filename
             lineno = self.curframe.f_lineno
         else:
-            fn, lineno = self._parse_bp(arg)
+            fn, lineno = self._parse_spec(arg)
+        if lineno is None:
+            name = arg.strip().rsplit(':', 1)[-1]
+            if self.clear_func_break(name):
+                self.stdout.write('Deleted breakpoint at %s\n' % name)
+            else:
+                self.stdout.write('*** Breakpoint not found\n')
+            return False
         if lineno is not None and self.clear_break(fn, lineno):
             self.stdout.write('Deleted breakpoint at %s:%d\n' % (fn, lineno))
         else:

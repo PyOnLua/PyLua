@@ -2981,24 +2981,23 @@ static void fromhex_arg(VM& vm, Value v, const uint8_t** p, uint32_t* n, Value* 
 // bytes.fromhex('6162') → b'ab'（注册进 bytes 类型 dict——类方法形态）
 static Value m_bytes_fromhex(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "fromhex() takes exactly one argument");
-  const uint8_t* p;
-  uint32_t n;
-  Value keep;
+  const uint8_t* p = nullptr;
+  uint32_t n = 0;
+  Value keep = VAL_NONE;
   fromhex_arg(vm, ARG(0), &p, &n, &keep);
-  PinGuard pk(vm, keep);
+  // nokeep: keep（memview 扁平化产物）与 b 均由 gc_alloc 入保活表，native 窗内不被截断
   ByteArray* b = pyl_new_bytearray(vm, nullptr, 0);
-  PinGuard pg(vm, v_ptrv(b));
   parse_hex_into(vm, p, n, b);
   return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
 }
 // bytearray.fromhex('6162') → bytearray(b'ab')（Phase A 内建字节原语）
 static Value m_bytearray_fromhex(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "fromhex() takes exactly one argument");
-  const uint8_t* p;
-  uint32_t n;
-  Value keep;
+  const uint8_t* p = nullptr;
+  uint32_t n = 0;
+  Value keep = VAL_NONE;
   fromhex_arg(vm, ARG(0), &p, &n, &keep);
-  PinGuard pk(vm, keep);
+  // nokeep: keep（memview 扁平化产物）与 b 均由 gc_alloc 入保活表，native 窗内不被截断
   ByteArray* b = pyl_new_bytearray(vm, nullptr, 0);
   parse_hex_into(vm, p, n, b);
   return v_ptrv(b);
@@ -3027,7 +3026,7 @@ static Value m_int_bit_length(VM& vm, uint32_t args_base, int nargs, Dict*) {
   BigInt* b = bi_of_value(vm, self);
   if (b->len == 0) return pyl_int(vm, 0);
   Bytes* mag = bi_mag_bytes(vm, b);
-  PinGuard pg(vm, v_ptrv(mag));
+  // nokeep: mag 由 gc_alloc 入保活表，native 窗内跨 pyl_int 不被截断
   int64_t bits = (int64_t)mag->len * 8;
   uint8_t top = mag->data[0];
   while (!(top & 0x80)) { bits--; top = (uint8_t)(top << 1); }
@@ -3114,8 +3113,8 @@ static Value m_int_from_bytes(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   }
   bool little = byteorderv != VAL_UNDEF ? int_byteorder_little(vm, byteorderv, "from_bytes") : false;
   bool signed_ = signedv != VAL_UNDEF && v_truthy_raw(signedv);
-  const uint8_t* p;
-  uint32_t n;
+  const uint8_t* p = nullptr;
+  uint32_t n = 0;
   Value pinv = VAL_NONE;
   if (v_is_byteslike(datav)) {
     p = v_bl_data(datav);

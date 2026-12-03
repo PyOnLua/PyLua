@@ -33,6 +33,7 @@ class Breakpoint:
 class Bdb:
     def __init__(self):
         self.breaks = {}          # filename -> {lineno: Breakpoint}
+        self.func_breaks = {}     # funcname -> Breakpoint（b func）
         self.botframe = None
         self.stopframe = None
         self.quitting = False
@@ -41,6 +42,7 @@ class Bdb:
         self._next_lineno = -1
         self._return_frame = None
         self._skip_files = {}
+        self._last_hit = None
 
     # ---- 控制 ----
     def reset(self):
@@ -123,7 +125,12 @@ class Bdb:
             self.botframe = frame
         if self._skip_frame(frame):
             return self.trace_dispatch
-        if self._step:
+        bp = self.func_breaks.get(frame.f_code.co_name)
+        if bp is not None and self._check_bp(bp, self.func_breaks, frame.f_code.co_name, frame):
+            self.user_line(frame)
+            if self.quitting:
+                raise BdbQuit
+        elif self._step:
             self.user_line(frame)
             if self.quitting:
                 raise BdbQuit
@@ -176,12 +183,7 @@ class Bdb:
         pass
 
     # ---- 断点 ----
-    def break_here(self, frame):
-        fn = frame.f_code.co_filename
-        bps = self.breaks.get(fn)
-        if not bps:
-            return False
-        bp = bps.get(frame.f_lineno)
+    def _check_bp(self, bp, container, key, frame):
         if bp is None or not bp.enabled:
             return False
         bp.hits += 1
@@ -198,10 +200,23 @@ class Bdb:
             if not ok:
                 return False
         if bp.temporary:
-            del bps[bp.line]
+            if key in container:
+                del container[key]
+        self._last_hit = bp
         return True
 
+    def break_here(self, frame):
+        fn = frame.f_code.co_filename
+        bps = self.breaks.get(fn)
+        if not bps:
+            return False
+        return self._check_bp(bps.get(frame.f_lineno), bps, frame.f_lineno, frame)
+
     def set_break(self, filename, lineno, temporary=False, cond=None, funcname=None):
+        if funcname and not lineno:
+            bp = Breakpoint(filename, 0, temporary, cond, funcname)
+            self.func_breaks[funcname] = bp
+            return bp
         bps = self.breaks.setdefault(filename, {})
         bp = Breakpoint(filename, lineno, temporary, cond, funcname)
         bps[lineno] = bp
@@ -214,8 +229,15 @@ class Bdb:
             return True
         return False
 
+    def clear_func_break(self, funcname):
+        if funcname in self.func_breaks:
+            del self.func_breaks[funcname]
+            return True
+        return False
+
     def clear_all_breaks(self):
         self.breaks = {}
+        self.func_breaks = {}
 
     def get_break(self, filename, lineno):
         bps = self.breaks.get(filename)
@@ -233,6 +255,8 @@ class Bdb:
         out = {}
         for fn, bps in self.breaks.items():
             out[fn] = list(bps.values())
+        if self.func_breaks:
+            out['<functions>'] = list(self.func_breaks.values())
         return out
 
     # ---- 栈 ----
