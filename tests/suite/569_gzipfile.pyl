@@ -24,4 +24,13 @@ with gzip.GzipFile(P, 'rb') as f:
     print(f.name == P, f.read())
 with gzip.open(P, 'rt') as f:
     print(f.read())
+
+buf = io.BytesIO()
+f = gzip.GzipFile(fileobj=buf, mode='wb', mtime=0)
+f.write(b'a')
+f.flush()
+n = len(buf.getvalue())
+f.write(b'b')
+f.close()
+print(n > 0, gzip.decompress(buf.getvalue()))
 os.remove(P)

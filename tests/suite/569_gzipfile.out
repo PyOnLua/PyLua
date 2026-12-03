@@ -7,3 +7,4 @@ False
 True 3
 True b'abc'
 abc
+True b'ab'
