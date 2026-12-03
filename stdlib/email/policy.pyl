@@ -1,0 +1,49 @@
+# email.policy — PyOnLua 精简版（CPython 3.15 的 email6 策略层依赖 headerregistry/
+# _header_value_parser，其中的 `class Terminal(str)` 无法在本仓继承 str）。
+#
+# 这里保留 Compat32/Policy 的完整行为，另提供常用 EmailPolicy：
+#   - content_manager = raw_data_manager（set_content/get_content/add_attachment 可用）
+#   - header_factory 返回轻量对象（name/value/defects/fold），不做 RFC 5322 结构解析
+# 偏差：`msg['Subject']` 返回 str 而不是 header 对象；headerregistry 未接入。
+from email._policybase import Compat32, Policy, compat32, validate_header_name
+from email.contentmanager import raw_data_manager
+from email.message import EmailMessage
+
+__all__ = [
+    'Compat32',
+    'compat32',
+    'Policy',
+    'EmailPolicy',
+    'default',
+    'strict',
+    'SMTP',
+    'HTTP',
+]
+
+
+class _SimpleHeader:
+    def __init__(self, name, value):
+        self.name = name
+        self.value = value
+        self.defects = []
+
+    def fold(self, policy=None):
+        return self.value
+
+    def __str__(self):
+        return self.value
+
+
+class EmailPolicy(Compat32):
+    utf8 = False
+    content_manager = raw_data_manager
+    message_factory = EmailMessage
+
+    def header_factory(self, name, value):
+        return _SimpleHeader(name, value)
+
+
+default = EmailPolicy()
+strict = EmailPolicy(raise_on_defect=True)
+SMTP = EmailPolicy(linesep='\r\n')
+HTTP = EmailPolicy(linesep='\r\n')

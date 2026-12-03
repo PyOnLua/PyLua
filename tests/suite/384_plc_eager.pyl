@@ -31,7 +31,10 @@ n = 0
 for name in os.listdir(EXE_DIR + os.sep + 'Lib'):
     if name == 'bisect.pyl' or name.endswith('.plc'):
         continue
-    cp(EXE_DIR + os.sep + 'Lib' + os.sep + name, DST + os.sep + 'Lib' + os.sep + name)
+    src = EXE_DIR + os.sep + 'Lib' + os.sep + name
+    if os.path.isdir(src):  # 包目录（email/urllib 等）：本用例只关心顶层模块
+        continue
+    cp(src, DST + os.sep + 'Lib' + os.sep + name)
     n = n + 1
 CMD = DST.replace('/', os.sep)   # 命令串里的路径按平台分隔符（Windows 经 cmd /c 启动）
 r = subprocess.run(EXE_DIR + os.sep + 'pyluac' + EXT + ' -o ' + CMD + os.sep + 'bisect.plc ' +

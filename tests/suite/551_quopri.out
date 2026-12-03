@@ -1,0 +1,7 @@
+b'hello=3Dworld and some text with spaces\nsecond line\n'
+b'hello=world and some text with spaces\nsecond line\n'
+b'abc'
+b'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=\naaaaa'
+b'a=20b=3Dc'
+b'a b=c'
+QUOPRI OK

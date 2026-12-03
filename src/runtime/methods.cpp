@@ -2795,6 +2795,35 @@ static Value m_bl_startswith(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value m_bl_endswith(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return bl_startswith_impl(vm, args_base, nargs, false);
 }
+static Value m_bl_splitlines(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  Value self = MSELF;
+  const uint8_t* d = v_bl_data(self);
+  uint32_t len = v_bl_len(self);
+  bool keep = MNARG(1) && pyl_truthy(vm, MARG(1));
+  List* out = pyl_new_list(vm);
+  uint32_t start = 0, i = 0;
+  while (i < len) {
+    uint8_t c = d[i];
+    if (c != '\r' && c != '\n') { i++; continue; }
+    uint32_t end = i;
+    uint32_t next = i + 1;
+    if (c == '\r' && next < len && d[next] == '\n') next++;
+    if (keep) {
+      std::vector<uint8_t> buf;
+      buf.resize((size_t)(end - start) + (size_t)(next - i));
+      memcpy(buf.data(), d + start, end - start);
+      memcpy(buf.data() + (end - start), d + i, next - i);
+      list_push(vm, out, bl_ret(vm, self, buf.data(), (uint32_t)buf.size()));
+    } else {
+      list_push(vm, out, bl_ret(vm, self, d + start, end - start));
+    }
+    start = next;
+    i = next;
+  }
+  if (start < len) list_push(vm, out, bl_ret(vm, self, d + start, len - start));
+  return v_ptrv(out);
+}
+
 static Value m_bl_split(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Value self = MSELF;
   List* out = pyl_new_list(vm);
@@ -3602,6 +3631,7 @@ void rt_register_methods(VM& vm) {
   reg_method(vm, PK_BYTES, "endswith", m_bl_endswith);
   reg_method(vm, PK_BYTES, "replace", m_bl_replace);
   reg_method(vm, PK_BYTES, "split", m_bl_split);
+  reg_method(vm, PK_BYTES, "splitlines", m_bl_splitlines);
   reg_method(vm, PK_BYTES, "join", m_bl_join);
   reg_method(vm, PK_BYTEARRAY, "decode", m_bl_decode);
   reg_method(vm, PK_BYTEARRAY, "hex", m_bl_hex);
@@ -3616,6 +3646,7 @@ void rt_register_methods(VM& vm) {
   reg_method(vm, PK_BYTEARRAY, "endswith", m_bl_endswith);
   reg_method(vm, PK_BYTEARRAY, "replace", m_bl_replace);
   reg_method(vm, PK_BYTEARRAY, "split", m_bl_split);
+  reg_method(vm, PK_BYTEARRAY, "splitlines", m_bl_splitlines);
   reg_method(vm, PK_BYTEARRAY, "join", m_bl_join);
   reg_method(vm, PK_BYTEARRAY, "append", m_ba_append);
   reg_method(vm, PK_BYTEARRAY, "extend", m_ba_extend);
