@@ -749,6 +749,9 @@ static CallInfo* frame_at_depth(VM& vm, int64_t depth) {
   return ci;
 }
 
+// sys.audit：CPython 审计钩子；本仓无钩子，接口桩（http.client 等调用）
+static Value sy_audit(VM&, uint32_t, int, Dict*) { return VAL_NONE; }
+
 // sys._getframemodulename(depth)（typing 轮 3d-4；CPython 同型）
 static Value sy_getframemodulename(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs > 1)
@@ -2839,6 +2842,7 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, sys, "_init_venv", sys_init_venv);
   mod_fn(vm, sys, "_getframemodulename", sy_getframemodulename);  // typing 轮 3d-4（typing._caller 用）
   mod_fn(vm, sys, "_getframeinfo", sy_getframeinfo);  // Phase C：warnings/logging 调用点（项目扩展）
+  mod_fn(vm, sys, "audit", sy_audit);  // 接口桩：无审计钩子
   // ---- Phase A：sys 元信息 ----
   mod_fn(vm, sys, "intern", sy_intern);
   mod_fn(vm, sys, "getrecursionlimit", sy_getrecursionlimit);
