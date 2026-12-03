@@ -1,0 +1,207 @@
+# xml.parsers.expat — pyexpat.pil 的脚本 shim
+#
+# 原生 pyexpat.pil 只提供 new_parser() 与不透明 parser 对象；本文件补齐 CPython
+# pyexpat 的公开面：ParserCreate / ExpatError / errors / model / 处理器属性 /
+# ErrorLineNumber 等。回调表每次 Parse 以 dict 传给插件（插件不持有 pyl_value）。
+import sys
+import pyexpat as _native
+
+
+class ExpatError(Exception):
+    pass
+
+
+error = ExpatError
+
+
+class _NS:
+    pass
+
+
+errors = _NS()
+errors.messages = {}
+errors.XML_ERROR_NONE = 0
+errors.XML_ERROR_NO_MEMORY = 1
+errors.XML_ERROR_SYNTAX = 2
+errors.XML_ERROR_NO_ELEMENTS = 3
+errors.XML_ERROR_INVALID_TOKEN = 4
+errors.XML_ERROR_UNCLOSED_TOKEN = 5
+errors.XML_ERROR_PARTIAL_CHAR = 6
+errors.XML_ERROR_TAG_MISMATCH = 7
+errors.XML_ERROR_DUPLICATE_ATTRIBUTE = 8
+errors.XML_ERROR_JUNK_AFTER_DOC_ELEMENT = 9
+errors.XML_ERROR_PARAM_ENTITY_REF = 10
+errors.XML_ERROR_UNDEFINED_ENTITY = 11
+errors.XML_ERROR_RECURSIVE_ENTITY_REF = 12
+errors.XML_ERROR_ASYNC_ENTITY = 13
+errors.XML_ERROR_BAD_CHAR_REF = 14
+errors.XML_ERROR_BINARY_ENTITY_REF = 15
+errors.XML_ERROR_ATTRIBUTE_EXTERNAL_ENTITY_REF = 16
+errors.XML_ERROR_MISPLACED_XML_PI = 17
+errors.XML_ERROR_UNKNOWN_ENCODING = 18
+errors.XML_ERROR_INCORRECT_ENCODING = 19
+errors.XML_ERROR_UNCLOSED_CDATA_SECTION = 20
+errors.XML_ERROR_EXTERNAL_ENTITY_HANDLING = 21
+errors.XML_ERROR_NOT_STANDALONE = 22
+errors.XML_ERROR_UNEXPECTED_STATE = 23
+errors.XML_ERROR_ENTITY_DECLARED_IN_PE = 24
+errors.XML_ERROR_FEATURE_REQUIRES_XML_DTD = 25
+errors.XML_ERROR_CANT_CHANGE_FEATURE_ONCE_PARSING = 26
+errors.XML_ERROR_UNBOUND_PREFIX = 27
+errors.XML_ERROR_UNDECLARING_PREFIX = 28
+errors.XML_ERROR_INCOMPLETE_PE = 29
+errors.XML_ERROR_XML_DECL = 30
+errors.XML_ERROR_TEXT_DECL = 31
+errors.XML_ERROR_PUBLICID = 32
+errors.XML_ERROR_SUSPENDED = 33
+errors.XML_ERROR_NOT_SUSPENDED = 34
+errors.XML_ERROR_ABORTED = 35
+errors.XML_ERROR_FINISHED = 36
+errors.XML_ERROR_SUSPEND_PE = 37
+
+model = _NS()
+model.XML_CTYPE_EMPTY = 1
+model.XML_CTYPE_ANY = 2
+model.XML_CTYPE_MIXED = 3
+model.XML_CTYPE_NAME = 4
+model.XML_CTYPE_CHOICE = 5
+model.XML_CTYPE_SEQ = 6
+model.XML_CQUANT_NONE = 0
+model.XML_CQUANT_OPT = 1
+model.XML_CQUANT_REP = 2
+model.XML_CQUANT_PLUS = 3
+
+XML_PARAM_ENTITY_PARSING_NEVER = 0
+XML_PARAM_ENTITY_PARSING_UNLESS_STANDALONE = 1
+XML_PARAM_ENTITY_PARSING_ALWAYS = 2
+
+_HANDLERS = [
+    ('StartElementHandler', 'StartElement'),
+    ('EndElementHandler', 'EndElement'),
+    ('CharacterDataHandler', 'CharacterData'),
+    ('ProcessingInstructionHandler', 'ProcessingInstruction'),
+    ('CommentHandler', 'Comment'),
+    ('StartCdataSectionHandler', 'StartCdataSection'),
+    ('EndCdataSectionHandler', 'EndCdataSection'),
+    ('StartNamespaceDeclHandler', 'StartNamespaceDecl'),
+    ('EndNamespaceDeclHandler', 'EndNamespaceDecl'),
+    ('StartDoctypeDeclHandler', 'StartDoctypeDecl'),
+    ('EndDoctypeDeclHandler', 'EndDoctypeDecl'),
+    ('EntityDeclHandler', 'EntityDecl'),
+    ('NotationDeclHandler', 'NotationDecl'),
+    ('XmlDeclHandler', 'XmlDecl'),
+    ('ElementDeclHandler', 'ElementDecl'),
+    ('AttlistDeclHandler', 'AttlistDecl'),
+    ('SkippedEntityHandler', 'SkippedEntity'),
+    ('DefaultHandler', 'Default'),
+    ('DefaultHandlerExpand', 'DefaultHandlerExpand'),
+    ('ExternalEntityRefHandler', 'ExternalEntityRef'),
+]
+
+
+class Parser:
+    def __init__(self, encoding=None, namespace_separator=None):
+        self._p = _native.new_parser(encoding, namespace_separator)
+        self.intern = {}
+        self.ordered_attributes = 0
+        self.specified_attributes = 0
+        self.buffer_text = 0
+        self.namespace_prefixes = 0
+        for attr, cbname in _HANDLERS:
+            setattr(self, attr, None)
+        self._line = 1
+        self._col = 0
+        self._byte = 0
+        self._code = 0
+
+    def _call(self, name, *args):
+        h = getattr(self, name, None)
+        if h is None:
+            return None
+        return h(*args)
+
+    def Parse(self, data, isfinal):
+        handlers = {}
+        for attr, cbname in _HANDLERS:
+            h = getattr(self, attr, None)
+            if h is not None:
+                handlers[cbname] = h
+        r = self._p.parse(data, 1 if isfinal else 0, handlers,
+                          1 if self.ordered_attributes else 0,
+                          1 if self.specified_attributes else 0)
+        self._line = r[2]
+        self._col = r[3]
+        self._byte = r[4]
+        self._code = r[1]
+        if not r[0]:
+            e = ExpatError(r[5])
+            e.code = r[1]
+            e.lineno = r[2]
+            e.offset = r[3]
+            raise e
+        return 1
+
+    def ParseFile(self, file):
+        last = b''
+        while True:
+            data = file.read(65536)
+            if not data:
+                break
+            last = data
+            self.Parse(data, False)
+        if isinstance(last, str):
+            self.Parse('', True)
+        else:
+            self.Parse(b'', True)
+
+    def SetParamEntityParsing(self, flag):
+        self._p.set_param_entity_parsing(flag)
+        return 1
+
+    def UseForeignDTD(self, flag=True):
+        return None
+
+    def SetBase(self, base):
+        self._p.set_base(base)
+
+    def GetBase(self):
+        return self._p.get_base()
+
+    def ExternalEntityParserCreate(self, context, encoding=None):
+        return Parser(encoding, None)
+
+    @property
+    def ErrorLineNumber(self):
+        return self._line
+
+    @property
+    def ErrorColumnNumber(self):
+        return self._col
+
+    @property
+    def ErrorByteIndex(self):
+        return self._byte
+
+    @property
+    def ErrorCode(self):
+        return self._code
+
+    @property
+    def CurrentLineNumber(self):
+        return self._p.current_line()
+
+    @property
+    def CurrentColumnNumber(self):
+        return self._p.current_column()
+
+    @property
+    def CurrentByteIndex(self):
+        return self._p.current_byte_index()
+
+
+def ParserCreate(encoding=None, namespace_separator=None):
+    return Parser(encoding, namespace_separator)
+
+
+sys.modules['xml.parsers.expat.errors'] = errors
+sys.modules['xml.parsers.expat.model'] = model

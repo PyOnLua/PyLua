@@ -1,0 +1,13 @@
+<?xml version="1.0" ?><a x="1"><b>t</b><b>u</b></a>
+a 1
+t
+<?xml version="1.0" ?>
+<a x="1">
+  <b>t</b>
+  <b>u</b>
+</a>
+
+<?xml version="1.0" ?><x a="1"/>
+a
+5
+XML_MINIDOM OK

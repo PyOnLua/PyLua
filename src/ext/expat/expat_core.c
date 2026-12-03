@@ -1,0 +1,495 @@
+// expat_core.c — 外置 pyexpat.pil：expat 2.x 封装（xml.etree / xml.dom.minidom 底座）
+//
+// 设计（pylua_ext.h v4）：
+//   * 插件对象只持 C 指针（XML_Parser），不持 pyl_value；脚本回调表由 .pyl 侧
+//     每次 Parse 以 dict 传入，本文件把它放在栈上的 ParseCtx 里交给 expat userData。
+//   * 错误以 [ok, code, line, col, byteindex, message] 列表返回；脚本 shim 抛 ExpatError。
+//   * 回调里脚本抛异常：pcall 返回 err（不 longjmp），置 failed + XML_StopParser，
+//     Parse 返回后由脚本侧按 code=-2 报错。
+//
+// 导出：pyl_module_pyexpat（模块名 pyexpat）。
+
+#include "host/pylua_ext.h"
+#include "expat.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct ParserObj {
+  XML_Parser p;
+  char* base;
+} ParserObj;
+
+typedef struct ParseCtx {
+  const pyl_ApiV1* api;
+  pyl_vm* vm;
+  pyl_value handlers;
+  XML_Parser parser;
+  int ordered;
+  int specified;
+  int failed;
+} ParseCtx;
+
+static ParseCtx* ctx_of(void* ud) { return (ParseCtx*)ud; }
+
+static int get_handler(ParseCtx* c, const char* name, pyl_value* out) {
+  int err = 0;
+  pyl_value key = c->api->new_str(c->vm, name, strlen(name));
+  pyl_value v = c->api->getitem(c->vm, c->handlers, key, &err);
+  if (err) return 0;
+  if (v == PYL_NONE || v == PYL_UNDEF) return 0;
+  *out = v;
+  return 1;
+}
+
+static int call_handler(ParseCtx* c, const char* name, const pyl_value* args, int n) {
+  pyl_value fn;
+  int err = 0;
+  if (c->failed) return 0;
+  if (!get_handler(c, name, &fn)) return 0;
+  c->api->pcall(c->vm, fn, args, n, &err);
+  if (err) {
+    c->failed = 1;
+    XML_StopParser(c->parser, XML_FALSE);
+    return 0;
+  }
+  return 1;
+}
+
+static pyl_value str_or_none(ParseCtx* c, const XML_Char* s) {
+  if (!s) return PYL_NONE;
+  return c->api->new_str(c->vm, s, strlen(s));
+}
+
+static pyl_value content_value(ParseCtx* c, const XML_Content* m) {
+  const pyl_ApiV1* api = c->api;
+  pyl_vm* vm = c->vm;
+  pyl_value l = api->new_list(vm);
+  unsigned int i;
+  pyl_value kids;
+  api->list_push(vm, l, api->new_int(vm, (int)m->type));
+  api->list_push(vm, l, api->new_int(vm, (int)m->quant));
+  api->list_push(vm, l, m->name ? api->new_str(vm, m->name, strlen(m->name)) : PYL_NONE);
+  kids = api->new_list(vm);
+  for (i = 0; i < m->numchildren; i++)
+    api->list_push(vm, kids, content_value(c, &m->children[i]));
+  api->list_push(vm, l, kids);
+  return l;
+}
+
+// ---------------------------------------------------------------- 回调
+
+static void XMLCALL cb_start(void* ud, const XML_Char* name, const XML_Char** atts) {
+  ParseCtx* c = ctx_of(ud);
+  const pyl_ApiV1* api = c->api;
+  pyl_vm* vm = c->vm;
+  pyl_value namev, attrs, args[2];
+  int i, n = 0;
+  if (c->failed) return;
+  namev = api->new_str(vm, name, strlen(name));
+  for (i = 0; atts && atts[i]; i += 2) n++;
+  if (c->ordered) {
+    attrs = api->new_list(vm);
+    for (i = 0; i < n; i++) {
+      api->list_push(vm, attrs, api->new_str(vm, atts[i * 2], strlen(atts[i * 2])));
+      api->list_push(vm, attrs, api->new_str(vm, atts[i * 2 + 1], strlen(atts[i * 2 + 1])));
+    }
+  } else {
+    attrs = api->new_dict(vm);
+    for (i = 0; i < n; i++)
+      api->dict_set(vm, attrs,
+                    api->new_str(vm, atts[i * 2], strlen(atts[i * 2])),
+                    api->new_str(vm, atts[i * 2 + 1], strlen(atts[i * 2 + 1])));
+  }
+  args[0] = namev;
+  args[1] = attrs;
+  call_handler(c, "StartElement", args, 2);
+}
+
+static void XMLCALL cb_end(void* ud, const XML_Char* name) {
+  ParseCtx* c = ctx_of(ud);
+  pyl_value a = c->api->new_str(c->vm, name, strlen(name));
+  call_handler(c, "EndElement", &a, 1);
+}
+
+static void XMLCALL cb_chardata(void* ud, const XML_Char* s, int len) {
+  ParseCtx* c = ctx_of(ud);
+  pyl_value a = c->api->new_str(c->vm, s, (size_t)(len < 0 ? 0 : len));
+  call_handler(c, "CharacterData", &a, 1);
+}
+
+static void XMLCALL cb_pi(void* ud, const XML_Char* target, const XML_Char* data) {
+  ParseCtx* c = ctx_of(ud);
+  pyl_value a[2];
+  a[0] = str_or_none(c, target);
+  a[1] = str_or_none(c, data);
+  call_handler(c, "ProcessingInstruction", a, 2);
+}
+
+static void XMLCALL cb_comment(void* ud, const XML_Char* data) {
+  ParseCtx* c = ctx_of(ud);
+  pyl_value a = str_or_none(c, data);
+  call_handler(c, "Comment", &a, 1);
+}
+
+static void XMLCALL cb_start_cdata(void* ud) {
+  call_handler(ctx_of(ud), "StartCdataSection", NULL, 0);
+}
+static void XMLCALL cb_end_cdata(void* ud) {
+  call_handler(ctx_of(ud), "EndCdataSection", NULL, 0);
+}
+
+static void XMLCALL cb_start_ns(void* ud, const XML_Char* prefix, const XML_Char* uri) {
+  ParseCtx* c = ctx_of(ud);
+  pyl_value a[2];
+  a[0] = str_or_none(c, prefix);
+  a[1] = str_or_none(c, uri);
+  call_handler(c, "StartNamespaceDecl", a, 2);
+}
+static void XMLCALL cb_end_ns(void* ud, const XML_Char* prefix) {
+  ParseCtx* c = ctx_of(ud);
+  pyl_value a = str_or_none(c, prefix);
+  call_handler(c, "EndNamespaceDecl", &a, 1);
+}
+
+static void XMLCALL cb_doctype_start(void* ud, const XML_Char* name, const XML_Char* sysid,
+                                     const XML_Char* pubid, int has_internal) {
+  ParseCtx* c = ctx_of(ud);
+  pyl_value a[4];
+  a[0] = str_or_none(c, name);
+  a[1] = str_or_none(c, sysid);
+  a[2] = str_or_none(c, pubid);
+  a[3] = c->api->new_int(c->vm, has_internal ? 1 : 0);
+  call_handler(c, "StartDoctypeDecl", a, 4);
+}
+static void XMLCALL cb_doctype_end(void* ud) {
+  call_handler(ctx_of(ud), "EndDoctypeDecl", NULL, 0);
+}
+
+static void XMLCALL cb_entity_decl(void* ud, const XML_Char* name, int is_param,
+                                   const XML_Char* value, int value_len,
+                                   const XML_Char* base, const XML_Char* sysid,
+                                   const XML_Char* pubid, const XML_Char* notation) {
+  ParseCtx* c = ctx_of(ud);
+  pyl_value a[7];
+  a[0] = str_or_none(c, name);
+  a[1] = c->api->new_int(c->vm, is_param ? 1 : 0);
+  a[2] = value ? c->api->new_str(c->vm, value, (size_t)(value_len < 0 ? 0 : value_len))
+               : PYL_NONE;
+  a[3] = str_or_none(c, base);
+  a[4] = str_or_none(c, sysid);
+  a[5] = str_or_none(c, pubid);
+  a[6] = str_or_none(c, notation);
+  call_handler(c, "EntityDecl", a, 7);
+}
+
+static void XMLCALL cb_notation_decl(void* ud, const XML_Char* name, const XML_Char* base,
+                                     const XML_Char* sysid, const XML_Char* pubid) {
+  ParseCtx* c = ctx_of(ud);
+  pyl_value a[4];
+  a[0] = str_or_none(c, name);
+  a[1] = str_or_none(c, base);
+  a[2] = str_or_none(c, sysid);
+  a[3] = str_or_none(c, pubid);
+  call_handler(c, "NotationDecl", a, 4);
+}
+
+static void XMLCALL cb_xml_decl(void* ud, const XML_Char* version, const XML_Char* encoding,
+                                int standalone) {
+  ParseCtx* c = ctx_of(ud);
+  pyl_value a[3];
+  a[0] = str_or_none(c, version);
+  a[1] = str_or_none(c, encoding);
+  a[2] = c->api->new_int(c->vm, standalone);
+  call_handler(c, "XmlDecl", a, 3);
+}
+
+static void XMLCALL cb_element_decl(void* ud, const XML_Char* name, XML_Content* model) {
+  ParseCtx* c = ctx_of(ud);
+  pyl_value a[2];
+  a[0] = str_or_none(c, name);
+  a[1] = content_value(c, model);
+  call_handler(c, "ElementDecl", a, 2);
+}
+
+static void XMLCALL cb_attlist_decl(void* ud, const XML_Char* elname, const XML_Char* attname,
+                                    const XML_Char* type, const XML_Char* dflt,
+                                    int isrequired) {
+  ParseCtx* c = ctx_of(ud);
+  pyl_value a[5];
+  a[0] = str_or_none(c, elname);
+  a[1] = str_or_none(c, attname);
+  a[2] = str_or_none(c, type);
+  a[3] = str_or_none(c, dflt);
+  a[4] = c->api->new_int(c->vm, isrequired ? 1 : 0);
+  call_handler(c, "AttlistDecl", a, 5);
+}
+
+static void XMLCALL cb_skipped_entity(void* ud, const XML_Char* name, int is_param) {
+  ParseCtx* c = ctx_of(ud);
+  pyl_value a[2];
+  a[0] = str_or_none(c, name);
+  a[1] = c->api->new_int(c->vm, is_param ? 1 : 0);
+  call_handler(c, "SkippedEntity", a, 2);
+}
+
+static void XMLCALL cb_default(void* ud, const XML_Char* s, int len) {
+  ParseCtx* c = ctx_of(ud);
+  pyl_value a = c->api->new_str(c->vm, s, (size_t)(len < 0 ? 0 : len));
+  if (!call_handler(c, "DefaultHandlerExpand", &a, 1))
+    call_handler(c, "DefaultHandler", &a, 1);
+}
+
+static int XMLCALL cb_external_ref(XML_Parser parser, const XML_Char* context,
+                                   const XML_Char* base, const XML_Char* sysid,
+                                   const XML_Char* pubid) {
+  ParseCtx* c = (ParseCtx*)XML_GetUserData(parser);
+  pyl_value a[4], fn;
+  int err = 0;
+  if (!c || c->failed) return XML_STATUS_ERROR;
+  if (!get_handler(c, "ExternalEntityRef", &fn)) return XML_STATUS_OK;
+  a[0] = str_or_none(c, context);
+  a[1] = str_or_none(c, base);
+  a[2] = str_or_none(c, sysid);
+  a[3] = str_or_none(c, pubid);
+  c->api->pcall(c->vm, fn, a, 4, &err);
+  if (err) {
+    c->failed = 1;
+    return XML_STATUS_ERROR;
+  }
+  return XML_STATUS_OK;
+}
+
+// ---------------------------------------------------------------- 方法
+
+static pyl_value err_result(const pyl_ApiV1* api, pyl_vm* vm, int code, int line, int col,
+                            int64_t byte, const char* msg) {
+  pyl_value l = api->new_list(vm);
+  api->list_push(vm, l, api->new_int(vm, 0));
+  api->list_push(vm, l, api->new_int(vm, code));
+  api->list_push(vm, l, api->new_int(vm, line));
+  api->list_push(vm, l, api->new_int(vm, col));
+  api->list_push(vm, l, api->new_int(vm, byte));
+  api->list_push(vm, l, api->new_str(vm, msg ? msg : "XML parse error", strlen(msg ? msg : "XML parse error")));
+  return l;
+}
+
+static pyl_value f_parse(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                         pyl_kw* kw, void* user) {
+  ParserObj* po = (ParserObj*)user;
+  ParseCtx c;
+  const char* data = NULL;
+  size_t len = 0;
+  int t;
+  int isfinal, ordered, specified;
+  int rc;
+  (void)ab; (void)kw;
+  if (nargs < 5) api->raise(vm, "pyexpat: parse expects (data, isfinal, handlers, ordered, specified)");
+  t = api->type(vm, api->arg(vm, 0));
+  if (t == PYL_T_STR) data = api->str_data(vm, api->arg(vm, 0), &len);
+  else if (t == PYL_T_BYTES) data = (const char*)api->bytes_data(vm, api->arg(vm, 0), &len);
+  else api->raise(vm, "pyexpat: Parse() argument must be str or bytes");
+  if (api->type(vm, api->arg(vm, 2)) != PYL_T_DICT)
+    api->raise(vm, "pyexpat: handlers must be a dict");
+  {
+    int ok = 0;
+    isfinal = (int)api->as_int(vm, api->arg(vm, 1), &ok);
+    if (!ok) api->raise(vm, "pyexpat: isfinal must be int");
+    ok = 0;
+    ordered = (int)api->as_int(vm, api->arg(vm, 3), &ok);
+    if (!ok) ordered = 0;
+    ok = 0;
+    specified = (int)api->as_int(vm, api->arg(vm, 4), &ok);
+    if (!ok) specified = 0;
+  }
+  c.api = api;
+  c.vm = vm;
+  c.handlers = api->arg(vm, 2);
+  c.parser = po->p;
+  c.ordered = ordered;
+  c.specified = specified;
+  c.failed = 0;
+  XML_SetUserData(po->p, &c);
+  rc = XML_Parse(po->p, data, (int)len, isfinal);
+  XML_SetUserData(po->p, NULL);
+  if (c.failed) {
+    return err_result(api, vm, -2, (int)XML_GetCurrentLineNumber(po->p),
+                      (int)XML_GetCurrentColumnNumber(po->p),
+                      (int64_t)XML_GetCurrentByteIndex(po->p),
+                      "script callback raised an exception");
+  }
+  if (rc == XML_STATUS_ERROR) {
+    enum XML_Error e = XML_GetErrorCode(po->p);
+    return err_result(api, vm, (int)e, (int)XML_GetErrorLineNumber(po->p),
+                      (int)XML_GetErrorColumnNumber(po->p),
+                      (int64_t)XML_GetErrorByteIndex(po->p), XML_ErrorString(e));
+  }
+  {
+    pyl_value l = api->new_list(vm);
+    api->list_push(vm, l, api->new_int(vm, 1));
+    api->list_push(vm, l, api->new_int(vm, 0));
+    api->list_push(vm, l, api->new_int(vm, (int64_t)XML_GetCurrentLineNumber(po->p)));
+    api->list_push(vm, l, api->new_int(vm, (int64_t)XML_GetCurrentColumnNumber(po->p)));
+    api->list_push(vm, l, api->new_int(vm, (int64_t)XML_GetCurrentByteIndex(po->p)));
+    api->list_push(vm, l, api->new_str(vm, "", 0));
+    return l;
+  }
+}
+
+static pyl_value f_set_base(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                            pyl_kw* kw, void* user) {
+  ParserObj* po = (ParserObj*)user;
+  size_t n = 0;
+  const char* s;
+  (void)ab; (void)kw;
+  if (nargs < 1) api->raise(vm, "pyexpat: set_base expects str");
+  s = api->str_data(vm, api->arg(vm, 0), &n);
+  if (!s) api->raise(vm, "pyexpat: set_base expects str");
+  free(po->base);
+  po->base = (char*)malloc(n + 1);
+  if (!po->base) api->raise(vm, "pyexpat: out of memory");
+  memcpy(po->base, s, n);
+  po->base[n] = '\0';
+  XML_SetBase(po->p, po->base);
+  return PYL_NONE;
+}
+
+static pyl_value f_get_base(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                            pyl_kw* kw, void* user) {
+  ParserObj* po = (ParserObj*)user;
+  const XML_Char* b;
+  (void)ab; (void)nargs; (void)kw;
+  b = XML_GetBase(po->p);
+  return b ? api->new_str(vm, b, strlen(b)) : PYL_NONE;
+}
+
+static pyl_value f_set_param(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                             pyl_kw* kw, void* user) {
+  ParserObj* po = (ParserObj*)user;
+  int ok = 0, v;
+  (void)ab; (void)kw;
+  if (nargs < 1) api->raise(vm, "pyexpat: set_param_entity_parsing expects int");
+  v = (int)api->as_int(vm, api->arg(vm, 0), &ok);
+  if (!ok) api->raise(vm, "pyexpat: set_param_entity_parsing expects int");
+  XML_SetParamEntityParsing(po->p, (enum XML_ParamEntityParsing)v);
+  return api->new_int(vm, 1);
+}
+
+static pyl_value f_cur_line(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                            pyl_kw* kw, void* user) {
+  (void)ab; (void)nargs; (void)kw;
+  return api->new_int(vm, (int64_t)XML_GetCurrentLineNumber(((ParserObj*)user)->p));
+}
+static pyl_value f_cur_col(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                           pyl_kw* kw, void* user) {
+  (void)ab; (void)nargs; (void)kw;
+  return api->new_int(vm, (int64_t)XML_GetCurrentColumnNumber(((ParserObj*)user)->p));
+}
+static pyl_value f_cur_byte(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                            pyl_kw* kw, void* user) {
+  (void)ab; (void)nargs; (void)kw;
+  return api->new_int(vm, (int64_t)XML_GetCurrentByteIndex(((ParserObj*)user)->p));
+}
+
+static pyl_value h_getattr(const pyl_ApiV1* api, pyl_vm* vm, void* self, const char* name,
+                           int* err) {
+  if (strcmp(name, "parse") == 0) return api->new_function(vm, f_parse, self);
+  if (strcmp(name, "set_base") == 0) return api->new_function(vm, f_set_base, self);
+  if (strcmp(name, "get_base") == 0) return api->new_function(vm, f_get_base, self);
+  if (strcmp(name, "set_param_entity_parsing") == 0)
+    return api->new_function(vm, f_set_param, self);
+  if (strcmp(name, "current_line") == 0) return api->new_function(vm, f_cur_line, self);
+  if (strcmp(name, "current_column") == 0) return api->new_function(vm, f_cur_col, self);
+  if (strcmp(name, "current_byte_index") == 0) return api->new_function(vm, f_cur_byte, self);
+  *err = 1;
+  return PYL_NONE;
+}
+
+static void h_free(void* self) {
+  ParserObj* po = (ParserObj*)self;
+  if (po->p) XML_ParserFree(po->p);
+  free(po->base);
+  free(po);
+}
+
+static const pyl_obj_hooks HOOKS = {sizeof(pyl_obj_hooks), "pyexpat.parser", h_getattr, NULL, h_free};
+
+static pyl_value f_new_parser(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                              pyl_kw* kw, void* user) {
+  char enc[64];
+  char sep[4];
+  const char* encp = NULL;
+  const char* sepp = NULL;
+  ParserObj* po;
+  XML_Parser p;
+  (void)ab; (void)user;
+  if (nargs >= 1) {
+    if (api->type(vm, api->arg(vm, 0)) == PYL_T_STR) {
+      size_t n = 0;
+      const char* s = api->str_data(vm, api->arg(vm, 0), &n);
+      if (s && n < sizeof enc) { memcpy(enc, s, n); enc[n] = 0; encp = enc; }
+    } else if (api->type(vm, api->arg(vm, 0)) != PYL_T_NONE) {
+      api->raise(vm, "pyexpat: encoding must be str or None");
+    }
+  }
+  if (nargs >= 2) {
+    if (api->type(vm, api->arg(vm, 1)) == PYL_T_STR) {
+      size_t n = 0;
+      const char* s = api->str_data(vm, api->arg(vm, 1), &n);
+      if (!s || n != 1) api->raise(vm, "pyexpat: namespace_separator must be one char");
+      sep[0] = s[0];
+      sepp = sep;
+    } else if (api->type(vm, api->arg(vm, 1)) != PYL_T_NONE) {
+      api->raise(vm, "pyexpat: namespace_separator must be str or None");
+    }
+  }
+  p = sepp ? XML_ParserCreateNS(encp, (XML_Char)sepp[0]) : XML_ParserCreate(encp);
+  if (!p) api->raise(vm, "pyexpat: cannot create parser");
+  XML_SetStartElementHandler(p, cb_start);
+  XML_SetEndElementHandler(p, cb_end);
+  XML_SetCharacterDataHandler(p, cb_chardata);
+  XML_SetProcessingInstructionHandler(p, cb_pi);
+  XML_SetCommentHandler(p, cb_comment);
+  XML_SetStartCdataSectionHandler(p, cb_start_cdata);
+  XML_SetEndCdataSectionHandler(p, cb_end_cdata);
+  XML_SetStartNamespaceDeclHandler(p, cb_start_ns);
+  XML_SetEndNamespaceDeclHandler(p, cb_end_ns);
+  XML_SetStartDoctypeDeclHandler(p, cb_doctype_start);
+  XML_SetEndDoctypeDeclHandler(p, cb_doctype_end);
+  XML_SetEntityDeclHandler(p, cb_entity_decl);
+  XML_SetNotationDeclHandler(p, cb_notation_decl);
+  XML_SetXmlDeclHandler(p, cb_xml_decl);
+  XML_SetElementDeclHandler(p, cb_element_decl);
+  XML_SetAttlistDeclHandler(p, cb_attlist_decl);
+  XML_SetSkippedEntityHandler(p, cb_skipped_entity);
+  XML_SetDefaultHandlerExpand(p, cb_default);
+  XML_SetExternalEntityRefHandler(p, cb_external_ref);
+  XML_SetParamEntityParsing(p, XML_PARAM_ENTITY_PARSING_NEVER);
+  po = (ParserObj*)calloc(1, sizeof *po);
+  if (!po) {
+    XML_ParserFree(p);
+    api->raise(vm, "pyexpat: out of memory");
+  }
+  po->p = p;
+  (void)kw;
+  return api->new_object(vm, &HOOKS, po);
+}
+
+int pyl_abi_version(void) { return PYL_ABI_VERSION; }
+
+pyl_value pyl_module_pyexpat(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                             pyl_kw* kw, void* user) {
+  pyl_value m = api->new_module(vm, "pyexpat");
+  int h = api->pin(vm, m);
+  (void)ab; (void)nargs; (void)kw; (void)user;
+  api->module_set(vm, m, "new_parser", api->new_function(vm, f_new_parser, NULL));
+  api->module_set(vm, m, "XML_PARAM_ENTITY_PARSING_NEVER", api->new_int(vm, XML_PARAM_ENTITY_PARSING_NEVER));
+  api->module_set(vm, m, "XML_PARAM_ENTITY_PARSING_UNLESS_STANDALONE",
+                  api->new_int(vm, XML_PARAM_ENTITY_PARSING_UNLESS_STANDALONE));
+  api->module_set(vm, m, "XML_PARAM_ENTITY_PARSING_ALWAYS",
+                  api->new_int(vm, XML_PARAM_ENTITY_PARSING_ALWAYS));
+  api->unpin(vm, h);
+  return m;
+}

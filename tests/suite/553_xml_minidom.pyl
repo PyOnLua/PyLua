@@ -1,0 +1,23 @@
+# 553_xml_minidom — pyexpat.pil + xml.dom.minidom（解析/生成/查询）。
+# 期望输出由 CPython 3.15.2 运行同一脚本生成。
+import io
+from xml.dom import minidom
+
+d = minidom.parseString('<a x="1"><b>t</b><b>u</b></a>')
+print(d.toxml())
+print(d.documentElement.tagName, d.documentElement.getAttribute('x'))
+print(d.getElementsByTagName('b')[0].firstChild.data)
+print(d.toprettyxml(indent='  '))
+
+doc = minidom.Document()
+e = doc.createElement('x')
+e.setAttribute('a', '1')
+doc.appendChild(e)
+print(doc.toxml())
+
+d2 = minidom.parse(io.BytesIO(b'<a/>'))
+print(d2.documentElement.tagName)
+
+d3 = minidom.parseString('<?xml version="1.0" encoding="utf-8"?><r><n>5</n></r>')
+print(d3.getElementsByTagName('n')[0].firstChild.nodeValue)
+print('XML_MINIDOM OK')

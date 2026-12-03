@@ -295,6 +295,12 @@ class BufferedReader(BufferedIOBase):
             IOBase.close(self)
             self.raw.close()
 
+    def detach(self):
+        raw = self.raw
+        self.raw = None
+        self._closed = True
+        return raw
+
 
 class BufferedWriter(BufferedIOBase):
     def __init__(self, raw, buffer_size=8192):
@@ -332,6 +338,12 @@ class BufferedWriter(BufferedIOBase):
         if not self._closed:
             IOBase.close(self)
             self.raw.close()
+
+    def detach(self):
+        raw = self.raw
+        self.raw = None
+        self._closed = True
+        return raw
 
 
 class TextIOWrapper(TextIOBase):
@@ -475,6 +487,12 @@ class TextIOWrapper(TextIOBase):
 
     def fileno(self):
         return self.buffer.fileno()
+
+    def detach(self):
+        buf = self.buffer
+        self.buffer = None
+        self._closed = True
+        return buf
 
     def close(self):
         if not self._closed:
