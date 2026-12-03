@@ -1,0 +1,14 @@
+ParseResult(scheme='https', netloc='user:pass@host:8080', path='/p', params='q', query='x=1', fragment='f')
+SplitResult(scheme='http', netloc='host', path='/a/b', query='x=1', fragment='')
+http://a/d
+a=1&b=x+y
+a%20b/ a b
+{'a': ['1', '2'], 'b': ['x y']}
+mode server
+get 200 text/plain b'GET /abc?x=1 0'
+post 200 b'POST /post?x=1 5'
+server 2
+URLLIB OK
+robot True False
+cookiejar CookieJar 0
+URLLIB2 OK

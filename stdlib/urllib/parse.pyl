@@ -388,6 +388,26 @@ class SplitResultBytes(_SplitResultBase, _NetlocResultMixinBytes):
 class ParseResultBytes(_ParseResultBase, _NetlocResultMixinBytes):
     __slots__ = ()
 
+
+def _nt_repr(self):
+    # 本仓 namedtuple 子类的 repr 取基类名；按实例类名重建 CPython 形态
+    parts = []
+    for i in range(len(self._fields)):
+        parts.append('%s=%r' % (self._fields[i], self[i]))
+    return self.__class__.__name__ + '(' + ', '.join(parts) + ')'
+
+
+for _b in (_DefragResultBase, _SplitResultBase, _ParseResultBase):
+    _b.__repr__ = _nt_repr
+
+
+def _bytes_rstrip(bs, allowed):
+    # 本仓 bytes 无 rstrip；仅用于 quote_from_bytes 的“全安全字符”判定
+    i = len(bs)
+    while i > 0 and bs[i - 1] in allowed:
+        i -= 1
+    return bs[:i]
+
 # Set up the encode/decode result pairs
 def _fix_result_transcoding():
     _result_pairs = (
@@ -787,7 +807,7 @@ def _generate_unquoted_parts(string, encoding, errors):
         start, end = ascii_match.span()
         yield string[previous_match_end:start]  # Non-ASCII
         # The ascii_match[1] group == string[start:end].
-        yield _unquote_impl(ascii_match[1]).decode(encoding, errors)
+        yield _unquote_impl(ascii_match.group(1)).decode(encoding, errors)
         previous_match_end = end
     yield string[previous_match_end:]  # Non-ASCII tail
 
@@ -1049,7 +1069,16 @@ def quote_plus(string, safe='', encoding=None, errors=None):
 # Expectation: A typical program is unlikely to create more than 5 of these.
 @functools.lru_cache
 def _byte_quoter_factory(safe):
-    return _Quoter(safe).__getitem__
+    q = _Quoter(safe)
+
+    def quote_byte(b):
+        # 本仓 dict 子类不自动调用 __missing__，这里显式回落
+        try:
+            return q[b]
+        except KeyError:
+            return q.__missing__(b)
+
+    return quote_byte
 
 def quote_from_bytes(bs, safe='/'):
     """Like quote(), but accepts a bytes object rather than a str, and does
@@ -1066,7 +1095,7 @@ def quote_from_bytes(bs, safe='/'):
     else:
         # List comprehensions are faster than generator expressions.
         safe = bytes([c for c in safe if c < 128])
-    if not bs.rstrip(_ALWAYS_SAFE_BYTES + safe):
+    if not _bytes_rstrip(bs, _ALWAYS_SAFE_BYTES + safe):
         return bs.decode()
     quoter = _byte_quoter_factory(safe)
     if (bs_len := len(bs)) < 200_000:
