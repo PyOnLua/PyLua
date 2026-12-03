@@ -222,6 +222,9 @@ static uint8_t type_payload_base(VM& vm, Type* t) {
       return t->prim_kind;
     case PK_SET:
       return t == vm.frozenset_type ? 0xFF : PK_SET;
+    case PK_STR: case PK_BYTES: case PK_BYTEARRAY: case PK_INT: case PK_FLOAT:
+      // 标量内建子类：实例 = T_INSTANCE + 载荷（base 值），与容器子类同路线
+      return t->prim_kind;
     case PK_PROPERTY: case PK_CLASSMETHOD: case PK_STATICMETHOD:
       // 描述符三件套：子类实例载荷 Wrapper（真类型化轮——分派点经 pyl_is_descr_obj 归一）
       return t->prim_kind;
