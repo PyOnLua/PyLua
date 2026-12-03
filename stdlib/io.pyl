@@ -119,7 +119,8 @@ class _BufferBase(IOBase):
             yield line
 
 class StringIO(_BufferBase):
-    def __init__(self, initial_value=''):
+    def __init__(self, initial_value='', newline='\n'):
+        # newline 仅收参：本实现按写入内容原样保存（email.feedparser 依赖 newline='' 保真）
         _BufferBase.__init__(self)
         if initial_value is None:
             initial_value = ''

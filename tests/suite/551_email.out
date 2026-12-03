@@ -1,0 +1,32 @@
+Hello
+hello
+world
+
+text/plain
+Subject: Hello
+From: a@example.com
+To: b@example.com
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+MIME-Version: 1.0
+
+hello
+world
+
+simple 'body text\r\n'
+True multipart/mixed BOUND
+part-one
+part-two
+simple body text
+
+Thu, 01 Jan 1970 00:00:00 GMT
+(1995, 11, 20, 19, 12, 8, 0, 1, -1)
+('A B', 'a@b')
+[('', 'a@b'), ('C', 'c@d')]
+msgid True True True
+[(b'\xe4\xbd\xa0\xe5\xa5\xbd', 'utf-8')]
+你好
+text/plain cGxhaW4gdGV4dA==
+
+True 1
+EMAIL OK

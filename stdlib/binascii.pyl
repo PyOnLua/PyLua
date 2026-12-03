@@ -109,8 +109,18 @@ def a2b_base64(data, strict_mode=False):
         raise Error(str(e))
 
 
-def b2a_base64(data, *, newline=True):
+def b2a_base64(data, *, newline=True, wrapcol=0):
     out = _b64.b64encode(_as_bytes(data))
+    if wrapcol:
+        if wrapcol < 4:
+            wrapcol = 4
+        wrapcol = wrapcol // 4 * 4
+        chunks = []
+        i = 0
+        while i < len(out):
+            chunks.append(out[i:i + wrapcol])
+            i += wrapcol
+        out = b'\n'.join(chunks)
     if newline:
         out = out + b'\n'
     return out
@@ -154,7 +164,7 @@ def b2a_qp(data, quotetabs=False, istext=True, header=False):
             piece = ('=%02X' % (b,)).encode('ascii')
         else:
             piece = bytes([b])
-        if col + len(piece) > 72:
+        if col + len(piece) > 75:
             out = out + b'=\n'
             col = 0
         out = out + piece

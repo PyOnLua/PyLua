@@ -1,0 +1,57 @@
+# 551_email — CPython 3.15.2 email 包常用面（解析/生成/策略/MIME/utils/header）。
+# 期望输出由 CPython 3.15.2 运行同一脚本生成。
+import email
+import email.utils
+from email.message import EmailMessage
+from email.parser import Parser, BytesParser
+from email.policy import default
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
+from email.header import decode_header, make_header
+
+m = EmailMessage()
+m['Subject'] = 'Hello'
+m['From'] = 'a@example.com'
+m['To'] = 'b@example.com'
+m.set_content('hello\nworld\n')
+print(m['Subject'])
+print(m.get_content())
+print(m.get_content_type())
+print(m.as_string())
+
+raw = 'Subject: simple\r\nFrom: x@y\r\n\r\nbody text\r\n'
+p = Parser().parsestr(raw)
+print(p['Subject'], repr(p.get_payload()))
+
+raw2 = ('Subject: multi\r\nMIME-Version: 1.0\r\n'
+        'Content-Type: multipart/mixed; boundary="BOUND"\r\n\r\n'
+        '--BOUND\r\nContent-Type: text/plain\r\n\r\npart-one\r\n'
+        '--BOUND\r\nContent-Type: text/plain\r\n\r\npart-two\r\n'
+        '--BOUND--\r\n')
+mp = Parser(policy=default).parsestr(raw2)
+print(mp.is_multipart(), mp.get_content_type(), mp.get_boundary())
+print(mp.get_payload(0).get_content().strip())
+print(mp.get_payload(1).get_content().strip())
+
+bp = BytesParser().parsebytes(raw.encode())
+print(bp['Subject'], bp.get_payload())
+
+print(email.utils.formatdate(0, usegmt=True))
+print(email.utils.parsedate('Mon, 20 Nov 1995 19:12:08 -0500'))
+print(email.utils.parseaddr('A B <a@b>'))
+print(email.utils.getaddresses(['a@b', 'C <c@d>']))
+mid = email.utils.make_msgid('idstr')
+print('msgid', mid.startswith('<'), mid.endswith('>'), mid.count('@') == 1)
+
+dh = decode_header('=?utf-8?b?5L2g5aW9?=')
+print(dh)
+print(str(make_header(dh)))
+
+t = MIMEText('plain text', 'plain', 'utf-8')
+print(t.get_content_type(), t.get_payload())
+mp2 = MIMEMultipart()
+mp2['Subject'] = 'mix'
+mp2.attach(t)
+print(mp2.is_multipart(), len(mp2.get_payload()))
+
+print('EMAIL OK')

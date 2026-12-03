@@ -1,0 +1,13 @@
+# 551_quopri — CPython 3.15.2 Lib/quopri.py 移植（email 依赖）。
+# 期望输出由 CPython 3.15.2 运行同一脚本生成。
+import quopri
+
+data = b'hello=world and some text with spaces\nsecond line\n'
+enc = quopri.encodestring(data)
+print(enc)
+print(quopri.decodestring(enc))
+print(quopri.encodestring(b'abc'))
+print(quopri.encodestring(b'a' * 80, quotetabs=True))
+print(quopri.encodestring(b'a b=c', quotetabs=True))
+print(quopri.decodestring(b'a b=3Dc'))
+print('QUOPRI OK')

@@ -42,6 +42,8 @@ const NameEnt ENC_ALIASES[] = {
   {"ascii", ENC_ASCII}, {"us-ascii", ENC_ASCII},
   {"latin-1", ENC_LATIN1}, {"latin1", ENC_LATIN1},
   {"iso-8859-1", ENC_LATIN1}, {"iso8859-1", ENC_LATIN1},
+  // raw-unicode-escape：0x00-0xFF 与 latin-1 同；非 Latin-1 的 \uXXXX 展开未实现
+  {"raw-unicode-escape", ENC_LATIN1}, {"unicode-escape", ENC_LATIN1},
   {"gbk", ENC_GBK}, {"cp936", ENC_GBK}, {"936", ENC_GBK}, {"windows-936", ENC_GBK},
   {"big5", ENC_BIG5},
   {"shift-jis", ENC_SJIS}, {"sjis", ENC_SJIS}, {"shiftjis", ENC_SJIS},
@@ -77,6 +79,8 @@ static ErrMode parse_errors(VM& vm, Str* e) {
   if (!e || (e->len == 6 && memcmp(e->data, "strict", 6) == 0)) return ERR_STRICT;
   if (e->len == 6 && memcmp(e->data, "ignore", 6) == 0) return ERR_IGNORE;
   if (e->len == 7 && memcmp(e->data, "replace", 7) == 0) return ERR_REPLACE;
+  // surrogateescape 近似：本仓 str 为合法 UTF-8，无法携带孤立代理；按 replace 处理
+  if (e->len == 15 && memcmp(e->data, "surrogateescape", 15) == 0) return ERR_REPLACE;
   pyl_error(vm, EXC_VALUE, "bad errors value '%.*s'", (int)e->len, e->data);
 }
 
