@@ -1,0 +1,52 @@
+import os
+import shutil
+import tempfile
+import unittest
+import unittest.mock as m
+
+x = m.Mock(return_value=3)
+print(x(), x.called, x.call_count)
+x.assert_called_once_with()
+
+y = m.Mock()
+y.foo.return_value = 7
+print(y.foo(), y.foo.call_count)
+y.foo.assert_called_once_with()
+
+z = m.MagicMock()
+print(len(z), list(z), bool(z), z.__enter__() is z)
+
+with m.patch('os.getcwd', return_value='/x'):
+    print(os.getcwd())
+print(os.getcwd() != '/x')
+
+with m.patch.object(os, 'getcwd', return_value='/y'):
+    print(os.getcwd())
+
+mo = m.mock_open(read_data='abc')
+f = mo()
+print(f.read(), f.read())
+
+mm = m.Mock()
+mm(1)
+mm(2)
+print(mm.call_args_list == [m.call(1), m.call(2)])
+print(m.sentinel.x, m.ANY == 1)
+
+d = tempfile.mkdtemp()
+p = os.path.join(d, 'test_zz_disc.py')
+f = open(p, 'w')
+f.write('import unittest\n'
+        'class T(unittest.TestCase):\n'
+        '    def test_a(self):\n'
+        '        self.assertEqual(1 + 1, 2)\n'
+        '    def test_b(self):\n'
+        '        self.assertTrue(True)\n')
+f.close()
+loader = unittest.TestLoader()
+suite = loader.discover(d)
+print(suite.countTestCases())
+result = unittest.TestResult()
+suite.run(result)
+print(result.testsRun, result.wasSuccessful())
+shutil.rmtree(d)
