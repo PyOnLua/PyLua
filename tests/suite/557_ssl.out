@@ -1,0 +1,11 @@
+mode server
+tls b'echo:hello-tls'
+version True
+cipher True
+alpn None
+der True True
+pem True
+roundtrip True
+cert True True True
+server 1
+SSL OK

@@ -44,6 +44,7 @@ const NameEnt ENC_ALIASES[] = {
   {"iso-8859-1", ENC_LATIN1}, {"iso8859-1", ENC_LATIN1},
   // raw-unicode-escape：0x00-0xFF 与 latin-1 同；非 Latin-1 的 \uXXXX 展开未实现
   {"raw-unicode-escape", ENC_LATIN1}, {"unicode-escape", ENC_LATIN1},
+  {"idna", ENC_ASCII},  // IDNA 的 ASCII 主机名恒等；非 ASCII punycode 未实现
   {"gbk", ENC_GBK}, {"cp936", ENC_GBK}, {"936", ENC_GBK}, {"windows-936", ENC_GBK},
   {"big5", ENC_BIG5},
   {"shift-jis", ENC_SJIS}, {"sjis", ENC_SJIS}, {"shiftjis", ENC_SJIS},

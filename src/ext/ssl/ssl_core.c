@@ -1,0 +1,814 @@
+// ssl_core.c — 外置 _ssl.pil：OpenSSL 3.x 动态加载封装
+//
+// 设计：
+//   * 不依赖 OpenSSL 头件/导入库：运行期 LoadLibrary/dlopen 后按名解析符号。
+//   * Windows 只支持 OpenSSL 3.x；优先从 .pil 同目录找 libssl-3-x64/arm64.dll。
+//   * 插件对象只持 C 指针；错误以列表返回，由 stdlib/ssl.pyl 转异常。
+//   * 导出：pyl_module__ssl（模块名 _ssl → 双下划线）。
+
+#include "host/pylua_ext.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <wincrypt.h>
+#include <wchar.h>
+typedef HMODULE lib_t;
+#else
+#include <dlfcn.h>
+#include <unistd.h>
+typedef void* lib_t;
+#endif
+
+typedef struct ssl_ctx_st SSL_CTX;
+typedef struct ssl_st SSL;
+typedef struct ssl_method_st SSL_METHOD;
+typedef struct x509_st X509;
+typedef struct x509_store_st X509_STORE;
+typedef struct x509_name_st PSSL_X509_NAME;
+typedef struct asn1_string_st ASN1_TIME;
+typedef struct bio_st BIO;
+typedef struct ssl_cipher_st SSL_CIPHER;
+
+#define SSL_ERROR_NONE 0
+#define SSL_ERROR_SSL 1
+#define SSL_ERROR_WANT_READ 2
+#define SSL_ERROR_WANT_WRITE 3
+#define SSL_ERROR_SYSCALL 5
+#define SSL_ERROR_ZERO_RETURN 6
+#define SSL_ERROR_EOF 8
+
+#define SSL_VERIFY_NONE 0
+#define SSL_VERIFY_PEER 1
+
+#define SSL_CTRL_SET_TLSEXT_HOSTNAME 55
+#define SSL_CTRL_SET_MIN_PROTO_VERSION 123
+#define SSL_CTRL_SET_MAX_PROTO_VERSION 124
+
+typedef struct SslApi {
+  lib_t lssl, lcrypto;
+  int ok;
+  char err[256];
+
+  void (*OPENSSL_init_ssl)(uint64_t, const void*);
+  const SSL_METHOD* (*TLS_client_method)(void);
+  const SSL_METHOD* (*TLS_server_method)(void);
+  SSL_CTX* (*SSL_CTX_new)(const SSL_METHOD*);
+  void (*SSL_CTX_free)(SSL_CTX*);
+  int (*SSL_CTX_use_certificate_chain_file)(SSL_CTX*, const char*);
+  int (*SSL_CTX_use_PrivateKey_file)(SSL_CTX*, const char*, int);
+  int (*SSL_CTX_check_private_key)(const SSL_CTX*);
+  int (*SSL_CTX_load_verify_locations)(SSL_CTX*, const char*, const char*);
+  int (*SSL_CTX_set_default_verify_paths)(SSL_CTX*);
+  X509_STORE* (*SSL_CTX_get_cert_store)(const SSL_CTX*);
+  void (*SSL_CTX_set_verify)(SSL_CTX*, int, void*);
+  long (*SSL_CTX_ctrl)(SSL_CTX*, int, long, void*);
+  int (*SSL_CTX_set_cipher_list)(SSL_CTX*, const char*);
+  int (*SSL_CTX_set_ciphersuites)(SSL_CTX*, const char*);
+  int (*SSL_CTX_set_alpn_protos)(SSL_CTX*, const unsigned char*, unsigned int);
+  SSL* (*SSL_new)(SSL_CTX*);
+  void (*SSL_free)(SSL*);
+  int (*SSL_set_fd)(SSL*, int);
+  long (*SSL_ctrl)(SSL*, int, long, void*);
+  int (*SSL_set1_host)(SSL*, const char*);
+  int (*SSL_connect)(SSL*);
+  int (*SSL_accept)(SSL*);
+  int (*SSL_do_handshake)(SSL*);
+  int (*SSL_read)(SSL*, void*, int);
+  int (*SSL_write)(SSL*, const void*, int);
+  int (*SSL_shutdown)(SSL*);
+  int (*SSL_get_error)(const SSL*, int);
+  long (*SSL_get_verify_result)(const SSL*);
+  const char* (*SSL_get_version)(const SSL*);
+  const SSL_CIPHER* (*SSL_get_current_cipher)(const SSL*);
+  const char* (*SSL_CIPHER_get_name)(const SSL_CIPHER*);
+  int (*SSL_CIPHER_get_bits)(const SSL_CIPHER*, int*);
+  const char* (*SSL_CIPHER_get_version)(const SSL_CIPHER*);
+  void (*SSL_get0_alpn_selected)(const SSL*, const unsigned char**, unsigned int*);
+  int (*SSL_pending)(const SSL*);
+  X509* (*SSL_get1_peer_certificate)(const SSL*);
+  void (*X509_free)(X509*);
+  PSSL_X509_NAME* (*X509_get_subject_name)(const X509*);
+  PSSL_X509_NAME* (*X509_get_issuer_name)(const X509*);
+  char* (*X509_NAME_oneline)(const PSSL_X509_NAME*, char*, int);
+  long (*X509_get_version)(const X509*);
+  const ASN1_TIME* (*X509_get0_notBefore)(const X509*);
+  const ASN1_TIME* (*X509_get0_notAfter)(const X509*);
+  int (*i2d_X509)(const X509*, unsigned char**);
+  X509* (*d2i_X509)(X509**, const unsigned char**, long);
+  int (*X509_STORE_add_cert)(X509_STORE*, X509*);
+  BIO* (*BIO_new)(const void*);
+  const void* (*BIO_s_mem)(void);
+  int (*BIO_read)(BIO*, void*, int);
+  int (*BIO_free)(BIO*);
+  int (*ASN1_TIME_print)(BIO*, const ASN1_TIME*);
+  int (*RAND_bytes)(unsigned char*, int);
+  unsigned long (*ERR_get_error)(void);
+  void (*ERR_error_string_n)(unsigned long, char*, size_t);
+  void (*ERR_clear_error)(void);
+} SslApi;
+
+static SslApi g;
+#ifdef _WIN32
+static SRWLOCK g_lock = SRWLOCK_INIT;
+#define LK() AcquireSRWLockExclusive(&g_lock)
+#define UL() ReleaseSRWLockExclusive(&g_lock)
+#else
+#include <pthread.h>
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+#define LK() pthread_mutex_lock(&g_lock)
+#define UL() pthread_mutex_unlock(&g_lock)
+#endif
+
+static void* sym_raw(const char* name) {
+#ifdef _WIN32
+  void* p = (void*)GetProcAddress(g.lssl, name);
+  if (!p) p = (void*)GetProcAddress(g.lcrypto, name);
+  return p;
+#else
+  void* p = dlsym(g.lssl, name);
+  if (!p) p = dlsym(g.lcrypto, name);
+  return p;
+#endif
+}
+
+#define SYM(field, name) do { *(void**)(&g.field) = sym_raw(name); if (!g.field) missing = name; } while (0)
+
+static lib_t load_lib(const char* const* names, int n) {
+#ifdef _WIN32
+  wchar_t wpath[1024];
+  HMODULE self = NULL;
+  GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                     (LPCWSTR)&load_lib, &self);
+  if (self) {
+    DWORD n2 = GetModuleFileNameW(self, wpath, 1024);
+    if (n2 > 0 && n2 < 1024) {
+      wchar_t* slash = wcsrchr(wpath, L'\\');
+      if (slash) {
+        slash[1] = 0;
+        for (int i = 0; i < n; i++) {
+          wchar_t full[1200];
+          wchar_t wn[256];
+          int k = 0;
+          const char* s = names[i];
+          while (*s && k < 255) { wn[k++] = (wchar_t)(unsigned char)*s++; }
+          wn[k] = 0;
+          lstrcpyW(full, wpath);
+          lstrcatW(full, wn);
+          HMODULE h = LoadLibraryExW(full, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+          if (h) return h;
+        }
+      }
+    }
+  }
+  for (int i = 0; i < n; i++) {
+    HMODULE h = LoadLibraryA(names[i]);
+    if (h) return h;
+  }
+  return NULL;
+#else
+  for (int i = 0; i < n; i++) {
+    void* h = dlopen(names[i], RTLD_NOW | RTLD_GLOBAL);
+    if (h) return h;
+  }
+  return NULL;
+#endif
+}
+
+static void api_init(void) {
+  static const char* crypto_names[] = {
+#ifdef _WIN32
+    "libcrypto-3-x64.dll", "libcrypto-3-arm64.dll", "libcrypto-3.dll",
+#else
+    "libcrypto.so.3", "libcrypto.so",
+#endif
+  };
+  static const char* ssl_names[] = {
+#ifdef _WIN32
+    "libssl-3-x64.dll", "libssl-3-arm64.dll", "libssl-3.dll",
+#else
+    "libssl.so.3", "libssl.so",
+#endif
+  };
+  const char* missing = NULL;
+  LK();
+  if (g.ok || g.lssl) { UL(); return; }
+  g.lcrypto = load_lib(crypto_names, (int)(sizeof crypto_names / sizeof crypto_names[0]));
+  g.lssl = load_lib(ssl_names, (int)(sizeof ssl_names / sizeof ssl_names[0]));
+  if (!g.lcrypto || !g.lssl) {
+    snprintf(g.err, sizeof g.err, "OpenSSL 3 not found (libssl/libcrypto)");
+    UL();
+    return;
+  }
+  SYM(OPENSSL_init_ssl, "OPENSSL_init_ssl");
+  SYM(TLS_client_method, "TLS_client_method");
+  SYM(TLS_server_method, "TLS_server_method");
+  SYM(SSL_CTX_new, "SSL_CTX_new");
+  SYM(SSL_CTX_free, "SSL_CTX_free");
+  SYM(SSL_CTX_use_certificate_chain_file, "SSL_CTX_use_certificate_chain_file");
+  SYM(SSL_CTX_use_PrivateKey_file, "SSL_CTX_use_PrivateKey_file");
+  SYM(SSL_CTX_check_private_key, "SSL_CTX_check_private_key");
+  SYM(SSL_CTX_load_verify_locations, "SSL_CTX_load_verify_locations");
+  SYM(SSL_CTX_set_default_verify_paths, "SSL_CTX_set_default_verify_paths");
+  SYM(SSL_CTX_get_cert_store, "SSL_CTX_get_cert_store");
+  SYM(SSL_CTX_set_verify, "SSL_CTX_set_verify");
+  SYM(SSL_CTX_ctrl, "SSL_CTX_ctrl");
+  SYM(SSL_CTX_set_cipher_list, "SSL_CTX_set_cipher_list");
+  SYM(SSL_CTX_set_ciphersuites, "SSL_CTX_set_ciphersuites");
+  SYM(SSL_CTX_set_alpn_protos, "SSL_CTX_set_alpn_protos");
+  SYM(SSL_new, "SSL_new");
+  SYM(SSL_free, "SSL_free");
+  SYM(SSL_set_fd, "SSL_set_fd");
+  SYM(SSL_ctrl, "SSL_ctrl");
+  SYM(SSL_set1_host, "SSL_set1_host");
+  SYM(SSL_connect, "SSL_connect");
+  SYM(SSL_accept, "SSL_accept");
+  SYM(SSL_do_handshake, "SSL_do_handshake");
+  SYM(SSL_read, "SSL_read");
+  SYM(SSL_write, "SSL_write");
+  SYM(SSL_shutdown, "SSL_shutdown");
+  SYM(SSL_get_error, "SSL_get_error");
+  SYM(SSL_get_verify_result, "SSL_get_verify_result");
+  SYM(SSL_get_version, "SSL_get_version");
+  SYM(SSL_get_current_cipher, "SSL_get_current_cipher");
+  SYM(SSL_CIPHER_get_name, "SSL_CIPHER_get_name");
+  SYM(SSL_CIPHER_get_bits, "SSL_CIPHER_get_bits");
+  SYM(SSL_CIPHER_get_version, "SSL_CIPHER_get_version");
+  SYM(SSL_get0_alpn_selected, "SSL_get0_alpn_selected");
+  SYM(SSL_pending, "SSL_pending");
+  SYM(SSL_get1_peer_certificate, "SSL_get1_peer_certificate");
+  SYM(X509_free, "X509_free");
+  SYM(X509_get_subject_name, "X509_get_subject_name");
+  SYM(X509_get_issuer_name, "X509_get_issuer_name");
+  SYM(X509_NAME_oneline, "X509_NAME_oneline");
+  SYM(X509_get_version, "X509_get_version");
+  SYM(X509_get0_notBefore, "X509_get0_notBefore");
+  SYM(X509_get0_notAfter, "X509_get0_notAfter");
+  SYM(i2d_X509, "i2d_X509");
+  SYM(d2i_X509, "d2i_X509");
+  SYM(X509_STORE_add_cert, "X509_STORE_add_cert");
+  SYM(BIO_new, "BIO_new");
+  SYM(BIO_s_mem, "BIO_s_mem");
+  SYM(BIO_read, "BIO_read");
+  SYM(BIO_free, "BIO_free");
+  SYM(ASN1_TIME_print, "ASN1_TIME_print");
+  SYM(RAND_bytes, "RAND_bytes");
+  SYM(ERR_get_error, "ERR_get_error");
+  SYM(ERR_error_string_n, "ERR_error_string_n");
+  SYM(ERR_clear_error, "ERR_clear_error");
+  if (!missing) {
+    g.OPENSSL_init_ssl(0, NULL);
+    g.ok = 1;
+  } else {
+    snprintf(g.err, sizeof g.err, "OpenSSL symbol missing: %s", missing);
+  }
+  UL();
+}
+
+// ---------------------------------------------------------------- 对象
+
+typedef struct CtxObj { SSL_CTX* ctx; } CtxObj;
+typedef struct SslObj { SSL* ssl; int fd; int server_side; } SslObj;
+
+static pyl_value pair(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, int status) {
+  pyl_value l = api->new_list(vm);
+  api->list_push(vm, l, v);
+  api->list_push(vm, l, api->new_int(vm, status));
+  return l;
+}
+
+static pyl_value pair_msg(const pyl_ApiV1* api, pyl_vm* vm, int ok) {
+  pyl_value l = api->new_list(vm);
+  const char* msg = g.ok ? "" : g.err;
+  api->list_push(vm, l, api->new_int(vm, ok));
+  api->list_push(vm, l, api->new_str(vm, msg, strlen(msg)));
+  return l;
+}
+
+static pyl_value io_result(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, int status, int err) {
+  pyl_value l = api->new_list(vm);
+  char msg[256];
+  unsigned long e;
+  g.ERR_clear_error();
+  e = g.ERR_get_error();
+  if (e) g.ERR_error_string_n(e, msg, sizeof msg);
+  else msg[0] = 0;
+  api->list_push(vm, l, v);
+  api->list_push(vm, l, api->new_int(vm, status));
+  api->list_push(vm, l, api->new_int(vm, err));
+  api->list_push(vm, l, api->new_str(vm, msg, strlen(msg)));
+  return l;
+}
+
+static int text_arg(const pyl_ApiV1* api, pyl_vm* vm, int i, char* out, size_t cap) {
+  size_t n = 0;
+  const char* s = api->str_data(vm, api->arg(vm, i), &n);
+  if (!s || n >= cap) return 0;
+  memcpy(out, s, n);
+  out[n] = 0;
+  return 1;
+}
+
+static int int_arg(const pyl_ApiV1* api, pyl_vm* vm, int i, int64_t* out) {
+  int ok = 0;
+  *out = api->as_int(vm, api->arg(vm, i), &ok);
+  return ok;
+}
+
+// ---------------------------------------------------------------- SSL 对象方法
+
+static pyl_value ssl_do_handshake(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                                  pyl_kw* kw, void* user) {
+  SslObj* so = (SslObj*)user;
+  int rc;
+  (void)ab; (void)nargs; (void)kw;
+  g.ERR_clear_error();
+  rc = so->server_side ? g.SSL_accept(so->ssl) : g.SSL_connect(so->ssl);
+  if (rc == 1) {
+    long vr = g.SSL_get_verify_result(so->ssl);
+    return io_result(api, vm, PYL_NONE, 0, (int)vr);
+  }
+  return io_result(api, vm, PYL_NONE, g.SSL_get_error(so->ssl, rc), 0);
+}
+
+static pyl_value ssl_read(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                          pyl_kw* kw, void* user) {
+  SslObj* so = (SslObj*)user;
+  int64_t n = 0;
+  char* buf;
+  int rc;
+  (void)ab; (void)kw;
+  if (nargs < 1 || !int_arg(api, vm, 0, &n) || n <= 0 || n > 64 * 1024 * 1024)
+    api->raise(vm, "_ssl: read(n)");
+  buf = (char*)malloc((size_t)n);
+  if (!buf) api->raise(vm, "_ssl: out of memory");
+  g.ERR_clear_error();
+  rc = g.SSL_read(so->ssl, buf, (int)n);
+  if (rc > 0) {
+    pyl_value b = api->new_bytes(vm, buf, (size_t)rc);
+    free(buf);
+    return io_result(api, vm, b, 0, 0);
+  }
+  {
+    int e = g.SSL_get_error(so->ssl, rc);
+    free(buf);
+    return io_result(api, vm, PYL_NONE, e, 0);
+  }
+}
+
+static pyl_value ssl_write(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                           pyl_kw* kw, void* user) {
+  SslObj* so = (SslObj*)user;
+  size_t n = 0;
+  const void* p;
+  int rc;
+  (void)ab; (void)kw;
+  if (nargs < 1) api->raise(vm, "_ssl: write(data)");
+  p = api->bytes_data(vm, api->arg(vm, 0), &n);
+  if (!p) api->raise(vm, "_ssl: write expects bytes");
+  g.ERR_clear_error();
+  rc = g.SSL_write(so->ssl, p, (int)n);
+  if (rc > 0) return io_result(api, vm, api->new_int(vm, rc), 0, 0);
+  return io_result(api, vm, PYL_NONE, g.SSL_get_error(so->ssl, rc), 0);
+}
+
+static pyl_value ssl_shutdown(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                              pyl_kw* kw, void* user) {
+  SslObj* so = (SslObj*)user;
+  int rc;
+  (void)ab; (void)nargs; (void)kw;
+  g.ERR_clear_error();
+  rc = g.SSL_shutdown(so->ssl);
+  return pair(api, vm, api->new_int(vm, rc), rc < 0 ? g.SSL_get_error(so->ssl, rc) : 0);
+}
+
+static pyl_value time_str(const pyl_ApiV1* api, pyl_vm* vm, const ASN1_TIME* t) {
+  BIO* b;
+  char buf[128];
+  int n;
+  if (!t) return PYL_NONE;
+  b = g.BIO_new(g.BIO_s_mem());
+  if (!b) return PYL_NONE;
+  g.ASN1_TIME_print(b, t);
+  n = g.BIO_read(b, buf, (int)sizeof buf - 1);
+  g.BIO_free(b);
+  if (n <= 0) return PYL_NONE;
+  buf[n] = 0;
+  return api->new_str(vm, buf, (size_t)n);
+}
+
+static pyl_value ssl_get_peer_cert(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                                   pyl_kw* kw, void* user) {
+  SslObj* so = (SslObj*)user;
+  X509* x;
+  int binary = 0;
+  (void)ab; (void)kw;
+  if (nargs >= 1) {
+    int ok = 0;
+    binary = (int)api->as_int(vm, api->arg(vm, 0), &ok);
+  }
+  g.ERR_clear_error();
+  x = g.SSL_get1_peer_certificate(so->ssl);
+  if (!x) return pair(api, vm, PYL_NONE, 0);
+  if (binary) {
+    int len = g.i2d_X509(x, NULL);
+    if (len > 0) {
+      unsigned char* der = (unsigned char*)malloc((size_t)len);
+      unsigned char* p = der;
+      if (der) {
+        g.i2d_X509(x, &p);
+        pyl_value b = api->new_bytes(vm, der, (size_t)len);
+        free(der);
+        g.X509_free(x);
+        return pair(api, vm, b, 0);
+      }
+    }
+    g.X509_free(x);
+    return pair(api, vm, PYL_NONE, 1);
+  } else {
+    char sbuf[1024], ibuf[1024];
+    pyl_value d = api->new_dict(vm);
+    char* s = g.X509_NAME_oneline(g.X509_get_subject_name(x), sbuf, (int)sizeof sbuf);
+    char* i = g.X509_NAME_oneline(g.X509_get_issuer_name(x), ibuf, (int)sizeof ibuf);
+    api->dict_set(vm, d, api->new_str(vm, "subject", 7), api->new_str(vm, s ? s : "", s ? strlen(s) : 0));
+    api->dict_set(vm, d, api->new_str(vm, "issuer", 6), api->new_str(vm, i ? i : "", i ? strlen(i) : 0));
+    api->dict_set(vm, d, api->new_str(vm, "version", 7),
+                  api->new_int(vm, g.X509_get_version(x) + 1));
+    api->dict_set(vm, d, api->new_str(vm, "notBefore", 9),
+                  time_str(api, vm, g.X509_get0_notBefore(x)));
+    api->dict_set(vm, d, api->new_str(vm, "notAfter", 8),
+                  time_str(api, vm, g.X509_get0_notAfter(x)));
+    g.X509_free(x);
+    return pair(api, vm, d, 0);
+  }
+}
+
+static pyl_value ssl_version(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                             pyl_kw* kw, void* user) {
+  const char* s = g.SSL_get_version(((SslObj*)user)->ssl);
+  (void)ab; (void)nargs; (void)kw;
+  return s ? api->new_str(vm, s, strlen(s)) : PYL_NONE;
+}
+
+static pyl_value ssl_cipher(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                            pyl_kw* kw, void* user) {
+  const SSL_CIPHER* c = g.SSL_get_current_cipher(((SslObj*)user)->ssl);
+  pyl_value l;
+  int bits = 0;
+  (void)ab; (void)nargs; (void)kw;
+  if (!c) return pair(api, vm, PYL_NONE, 0);
+  bits = g.SSL_CIPHER_get_bits(c, NULL);
+  l = api->new_list(vm);
+  api->list_push(vm, l, api->new_str(vm, g.SSL_CIPHER_get_name(c), strlen(g.SSL_CIPHER_get_name(c))));
+  api->list_push(vm, l, api->new_str(vm, g.SSL_CIPHER_get_version(c), strlen(g.SSL_CIPHER_get_version(c))));
+  api->list_push(vm, l, api->new_int(vm, bits));
+  return pair(api, vm, l, 0);
+}
+
+static pyl_value ssl_selected_alpn(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                                   pyl_kw* kw, void* user) {
+  const unsigned char* data = NULL;
+  unsigned int len = 0;
+  (void)ab; (void)nargs; (void)kw;
+  g.SSL_get0_alpn_selected(((SslObj*)user)->ssl, &data, &len);
+  if (!data || len == 0) return PYL_NONE;
+  return api->new_str(vm, (const char*)data, len);
+}
+
+static pyl_value ssl_pending(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                             pyl_kw* kw, void* user) {
+  (void)ab; (void)nargs; (void)kw;
+  return api->new_int(vm, g.SSL_pending(((SslObj*)user)->ssl));
+}
+
+static pyl_value ssl_verify_result(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                                   pyl_kw* kw, void* user) {
+  (void)ab; (void)nargs; (void)kw;
+  return api->new_int(vm, g.SSL_get_verify_result(((SslObj*)user)->ssl));
+}
+
+static pyl_value s_getattr(const pyl_ApiV1* api, pyl_vm* vm, void* self, const char* name,
+                           int* err) {
+  if (!strcmp(name, "do_handshake")) return api->new_function(vm, ssl_do_handshake, self);
+  if (!strcmp(name, "read")) return api->new_function(vm, ssl_read, self);
+  if (!strcmp(name, "write")) return api->new_function(vm, ssl_write, self);
+  if (!strcmp(name, "shutdown")) return api->new_function(vm, ssl_shutdown, self);
+  if (!strcmp(name, "get_peer_cert")) return api->new_function(vm, ssl_get_peer_cert, self);
+  if (!strcmp(name, "version")) return api->new_function(vm, ssl_version, self);
+  if (!strcmp(name, "cipher")) return api->new_function(vm, ssl_cipher, self);
+  if (!strcmp(name, "selected_alpn")) return api->new_function(vm, ssl_selected_alpn, self);
+  if (!strcmp(name, "pending")) return api->new_function(vm, ssl_pending, self);
+  if (!strcmp(name, "verify_result")) return api->new_function(vm, ssl_verify_result, self);
+  *err = 1;
+  return PYL_NONE;
+}
+
+static void s_free(void* self) {
+  SslObj* so = (SslObj*)self;
+  if (so->ssl) g.SSL_free(so->ssl);
+  free(so);
+}
+
+static const pyl_obj_hooks SSL_HOOKS = {sizeof(pyl_obj_hooks), "ssl.SSLObject", s_getattr, NULL, s_free};
+
+// ---------------------------------------------------------------- CTX 方法
+
+static pyl_value ctx_load_cert(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                               pyl_kw* kw, void* user) {
+  CtxObj* co = (CtxObj*)user;
+  char cert[1024], key[1024];
+  int ok = 0;
+  (void)ab; (void)kw;
+  if (!g.ok) return pair_msg(api, vm, 0);
+  if (nargs < 1 || !text_arg(api, vm, 0, cert, sizeof cert))
+    api->raise(vm, "_ssl: load_cert_chain(certfile)");
+  key[0] = 0;
+  if (nargs >= 2 && api->type(vm, api->arg(vm, 1)) == PYL_T_STR)
+    text_arg(api, vm, 1, key, sizeof key);
+  g.ERR_clear_error();
+  ok = g.SSL_CTX_use_certificate_chain_file(co->ctx, cert) == 1;
+  if (ok) ok = g.SSL_CTX_use_PrivateKey_file(co->ctx, key[0] ? key : cert, 1) == 1;
+  if (ok) ok = g.SSL_CTX_check_private_key(co->ctx) == 1;
+  return pair_msg(api, vm, ok);
+}
+
+static pyl_value ctx_load_verify(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                                 pyl_kw* kw, void* user) {
+  CtxObj* co = (CtxObj*)user;
+  char cafile[1024], capath[1024];
+  int ok = 0;
+  (void)ab; (void)kw;
+  if (!g.ok) return pair_msg(api, vm, 0);
+  cafile[0] = capath[0] = 0;
+  if (nargs >= 1 && api->type(vm, api->arg(vm, 0)) == PYL_T_STR)
+    text_arg(api, vm, 0, cafile, sizeof cafile);
+  if (nargs >= 2 && api->type(vm, api->arg(vm, 1)) == PYL_T_STR)
+    text_arg(api, vm, 1, capath, sizeof capath);
+  g.ERR_clear_error();
+  ok = g.SSL_CTX_load_verify_locations(co->ctx, cafile[0] ? cafile : NULL,
+                                       capath[0] ? capath : NULL) == 1;
+  return pair_msg(api, vm, ok);
+}
+
+static pyl_value ctx_set_default_paths(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                                       pyl_kw* kw, void* user) {
+  (void)ab; (void)nargs; (void)kw;
+  if (!g.ok) return pair_msg(api, vm, 0);
+  g.ERR_clear_error();
+  return pair_msg(api, vm, g.SSL_CTX_set_default_verify_paths(((CtxObj*)user)->ctx) == 1);
+}
+
+static pyl_value ctx_load_default_certs(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                                        pyl_kw* kw, void* user) {
+  CtxObj* co = (CtxObj*)user;
+  X509_STORE* store;
+  int added = 0;
+  (void)ab; (void)nargs; (void)kw;
+  if (!g.ok) return pair_msg(api, vm, 0);
+  store = g.SSL_CTX_get_cert_store(co->ctx);
+  if (!store) return pair_msg(api, vm, 0);
+#ifdef _WIN32
+  {
+    const wchar_t* names[2] = {L"ROOT", L"CA"};
+    int k;
+    for (k = 0; k < 2; k++) {
+      HCERTSTORE h = CertOpenSystemStoreW(0, names[k]);
+      PCCERT_CONTEXT c = NULL;
+      if (!h) continue;
+      while ((c = CertEnumCertificatesInStore(h, c)) != NULL) {
+        const unsigned char* p = c->pbCertEncoded;
+        X509* x = g.d2i_X509(NULL, &p, (long)c->cbCertEncoded);
+        if (x) {
+          g.X509_STORE_add_cert(store, x);
+          g.X509_free(x);
+          added++;
+        }
+      }
+      CertCloseStore(h, 0);
+    }
+  }
+#else
+  g.SSL_CTX_set_default_verify_paths(co->ctx);
+  added = 1;
+#endif
+  return pair_msg(api, vm, added > 0 ? 1 : 0);
+}
+
+static pyl_value ctx_set_verify(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                                pyl_kw* kw, void* user) {
+  int64_t mode = 0;
+  (void)ab; (void)kw;
+  if (nargs < 1 || !int_arg(api, vm, 0, &mode)) api->raise(vm, "_ssl: set_verify(mode)");
+  if (g.ok) g.SSL_CTX_set_verify(((CtxObj*)user)->ctx, (int)mode, NULL);
+  return PYL_NONE;
+}
+
+static pyl_value ctx_set_minmax(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                                pyl_kw* kw, void* user, int which) {
+  int64_t v = 0;
+  (void)ab; (void)kw;
+  if (nargs < 1 || !int_arg(api, vm, 0, &v)) api->raise(vm, "_ssl: version");
+  if (g.ok) g.SSL_CTX_ctrl(((CtxObj*)user)->ctx, which, (long)v, NULL);
+  return PYL_NONE;
+}
+static pyl_value ctx_set_min(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                             pyl_kw* kw, void* user) {
+  return ctx_set_minmax(api, vm, ab, nargs, kw, user, SSL_CTRL_SET_MIN_PROTO_VERSION);
+}
+static pyl_value ctx_set_max(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                             pyl_kw* kw, void* user) {
+  return ctx_set_minmax(api, vm, ab, nargs, kw, user, SSL_CTRL_SET_MAX_PROTO_VERSION);
+}
+
+static pyl_value ctx_set_ciphers(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                                 pyl_kw* kw, void* user) {
+  char buf[2048];
+  int ok = 0;
+  (void)ab; (void)kw;
+  if (nargs < 1 || !text_arg(api, vm, 0, buf, sizeof buf)) api->raise(vm, "_ssl: ciphers");
+  if (!g.ok) return pair_msg(api, vm, 0);
+  g.ERR_clear_error();
+  ok = g.SSL_CTX_set_cipher_list(((CtxObj*)user)->ctx, buf) == 1;
+  if (ok && g.SSL_CTX_set_ciphersuites)
+    g.SSL_CTX_set_ciphersuites(((CtxObj*)user)->ctx, buf);
+  return pair_msg(api, vm, ok);
+}
+
+static pyl_value ctx_set_alpn(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                              pyl_kw* kw, void* user) {
+  size_t n = 0;
+  const void* p;
+  (void)ab; (void)kw;
+  if (nargs < 1) api->raise(vm, "_ssl: set_alpn_protocols(bytes)");
+  p = api->bytes_data(vm, api->arg(vm, 0), &n);
+  if (!p) api->raise(vm, "_ssl: set_alpn_protocols expects bytes");
+  if (!g.ok) return pair_msg(api, vm, 0);
+  g.ERR_clear_error();
+  return pair_msg(api, vm, g.SSL_CTX_set_alpn_protos(((CtxObj*)user)->ctx,
+                                                     (const unsigned char*)p, (unsigned)n) == 0);
+}
+
+static pyl_value ctx_check_key(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                               pyl_kw* kw, void* user) {
+  (void)ab; (void)nargs; (void)kw;
+  if (!g.ok) return api->new_int(vm, 0);
+  return api->new_int(vm, g.SSL_CTX_check_private_key(((CtxObj*)user)->ctx) == 1);
+}
+
+static pyl_value ctx_wrap_socket(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                                 pyl_kw* kw, void* user) {
+  CtxObj* co = (CtxObj*)user;
+  int64_t fd = -1, server_side = 0;
+  char host[256];
+  int check_host = 0;
+  SSL* ssl;
+  SslObj* so;
+  (void)ab; (void)kw;
+  if (!g.ok) {
+    pyl_value l = api->new_list(vm);
+    api->list_push(vm, l, PYL_NONE);
+    api->list_push(vm, l, api->new_int(vm, 1));
+    api->list_push(vm, l, api->new_str(vm, g.err, strlen(g.err)));
+    return l;
+  }
+  if (nargs < 4) api->raise(vm, "_ssl: wrap_socket(fd, server_side, hostname, check_hostname)");
+  if (!int_arg(api, vm, 0, &fd) || !int_arg(api, vm, 1, &server_side))
+    api->raise(vm, "_ssl: wrap_socket fd/server_side must be int");
+  host[0] = 0;
+  if (api->type(vm, api->arg(vm, 2)) == PYL_T_STR)
+    text_arg(api, vm, 2, host, sizeof host);
+  {
+    int64_t chk = 0;
+    int_arg(api, vm, 3, &chk);
+    check_host = (int)chk;
+  }
+  g.ERR_clear_error();
+  ssl = g.SSL_new(co->ctx);
+  if (!ssl) {
+    pyl_value l = api->new_list(vm);
+    api->list_push(vm, l, PYL_NONE);
+    api->list_push(vm, l, api->new_int(vm, 1));
+    api->list_push(vm, l, api->new_str(vm, "SSL_new failed", 14));
+    return l;
+  }
+  g.SSL_set_fd(ssl, (int)fd);
+  if (!server_side && host[0]) {
+    g.SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, 0, host);
+    if (check_host) g.SSL_set1_host(ssl, host);
+  }
+  so = (SslObj*)calloc(1, sizeof *so);
+  if (!so) {
+    g.SSL_free(ssl);
+    api->raise(vm, "_ssl: out of memory");
+  }
+  so->ssl = ssl;
+  so->fd = (int)fd;
+  so->server_side = server_side ? 1 : 0;
+  {
+    pyl_value l = api->new_list(vm);
+    api->list_push(vm, l, api->new_object(vm, &SSL_HOOKS, so));
+    api->list_push(vm, l, api->new_int(vm, 0));
+    api->list_push(vm, l, api->new_str(vm, "", 0));
+    return l;
+  }
+}
+
+static pyl_value ctx_getattr(const pyl_ApiV1* api, pyl_vm* vm, void* self, const char* name,
+                             int* err) {
+  if (!strcmp(name, "load_cert_chain")) return api->new_function(vm, ctx_load_cert, self);
+  if (!strcmp(name, "load_verify_locations")) return api->new_function(vm, ctx_load_verify, self);
+  if (!strcmp(name, "set_default_verify_paths")) return api->new_function(vm, ctx_set_default_paths, self);
+  if (!strcmp(name, "load_default_certs")) return api->new_function(vm, ctx_load_default_certs, self);
+  if (!strcmp(name, "set_verify")) return api->new_function(vm, ctx_set_verify, self);
+  if (!strcmp(name, "set_min_version")) return api->new_function(vm, ctx_set_min, self);
+  if (!strcmp(name, "set_max_version")) return api->new_function(vm, ctx_set_max, self);
+  if (!strcmp(name, "set_ciphers")) return api->new_function(vm, ctx_set_ciphers, self);
+  if (!strcmp(name, "set_alpn_protocols")) return api->new_function(vm, ctx_set_alpn, self);
+  if (!strcmp(name, "check_private_key")) return api->new_function(vm, ctx_check_key, self);
+  if (!strcmp(name, "wrap_socket")) return api->new_function(vm, ctx_wrap_socket, self);
+  if (!strcmp(name, "verify_mode")) return api->new_int(vm, 0);
+  *err = 1;
+  return PYL_NONE;
+}
+
+static void ctx_free(void* self) {
+  CtxObj* co = (CtxObj*)self;
+  if (co->ctx) g.SSL_CTX_free(co->ctx);
+  free(co);
+}
+
+static const pyl_obj_hooks CTX_HOOKS = {sizeof(pyl_obj_hooks), "ssl.SSLContext", ctx_getattr, NULL, ctx_free};
+
+static pyl_value f_ctx_new(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                           pyl_kw* kw, void* user) {
+  int64_t server = 0;
+  const SSL_METHOD* m;
+  SSL_CTX* ctx;
+  CtxObj* co;
+  (void)ab; (void)kw; (void)user;
+  if (nargs >= 1) int_arg(api, vm, 0, &server);
+  if (!g.ok) api->raise(vm, "_ssl: OpenSSL not available: %s", g.err);
+  m = server ? g.TLS_server_method() : g.TLS_client_method();
+  ctx = g.SSL_CTX_new(m);
+  if (!ctx) api->raise(vm, "_ssl: SSL_CTX_new failed");
+  co = (CtxObj*)calloc(1, sizeof *co);
+  if (!co) { g.SSL_CTX_free(ctx); api->raise(vm, "_ssl: out of memory"); }
+  co->ctx = ctx;
+  return api->new_object(vm, &CTX_HOOKS, co);
+}
+
+static pyl_value f_available(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                             pyl_kw* kw, void* user) {
+  (void)ab; (void)nargs; (void)kw; (void)user;
+  return api->new_int(vm, g.ok ? 1 : 0);
+}
+
+static pyl_value f_error(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                         pyl_kw* kw, void* user) {
+  (void)ab; (void)nargs; (void)kw; (void)user;
+  return api->new_str(vm, g.ok ? "" : g.err, strlen(g.ok ? "" : g.err));
+}
+
+static pyl_value f_rand_bytes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                              pyl_kw* kw, void* user) {
+  int64_t n;
+  unsigned char* buf;
+  pyl_value l;
+  (void)ab; (void)kw; (void)user;
+  if (nargs < 1 || !int_arg(api, vm, 0, &n) || n < 0 || n > 1024 * 1024)
+    api->raise(vm, "_ssl: rand_bytes(n)");
+  if (!g.ok) api->raise(vm, "_ssl: OpenSSL not available");
+  buf = (unsigned char*)malloc((size_t)n);
+  if (!buf) api->raise(vm, "_ssl: out of memory");
+  if (g.RAND_bytes(buf, (int)n) != 1) {
+    free(buf);
+    api->raise(vm, "_ssl: RAND_bytes failed");
+  }
+  l = api->new_list(vm);
+  api->list_push(vm, l, api->new_bytes(vm, buf, (size_t)n));
+  api->list_push(vm, l, api->new_int(vm, 1));
+  free(buf);
+  return l;
+}
+
+int pyl_abi_version(void) { return PYL_ABI_VERSION; }
+
+pyl_value pyl_module__ssl(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                          pyl_kw* kw, void* user) {
+  pyl_value m = api->new_module(vm, "_ssl");
+  int h;
+  (void)ab; (void)nargs; (void)kw; (void)user;
+  api_init();
+  h = api->pin(vm, m);
+  api->module_set(vm, m, "available", api->new_function(vm, f_available, NULL));
+  api->module_set(vm, m, "error", api->new_function(vm, f_error, NULL));
+  api->module_set(vm, m, "ctx_new", api->new_function(vm, f_ctx_new, NULL));
+  api->module_set(vm, m, "rand_bytes", api->new_function(vm, f_rand_bytes, NULL));
+  api->unpin(vm, h);
+  return m;
+}

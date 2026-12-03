@@ -1,0 +1,47 @@
+# 558_https — http.client.HTTPSConnection 与 urllib HTTPS 环回端到端。
+import os
+import ssl
+import http.client
+import urllib.request
+
+BASE = os.path.join(os.path.dirname(__file__), '..', 'data', 'ssl')
+CA = os.path.join(BASE, 'ca.pem')
+
+try:
+    import threads
+    _ch = threads.channel(4)
+    _t = threads.spawn('pyl_558_https_srv.serve_thread', channels=[_ch])
+    port = threads.recv(_ch)
+
+    def _join():
+        threads.join(_t)
+        print('server 3')
+except ImportError:
+    import importlib
+    import threading
+    _srv = importlib.import_module('pyl_558_https_srv')
+    _httpd, port = _srv.make_server()
+    _th = threading.Thread(target=_srv.serve_once, args=(_httpd,))
+    _th.start()
+
+    def _join():
+        _th.join()
+        print('server 3')
+
+print('mode server')
+ctx = ssl.create_default_context(cafile=CA)
+
+c = http.client.HTTPSConnection('127.0.0.1', port, context=ctx, timeout=3)
+c.request('GET', '/abc')
+r = c.getresponse()
+print('https-get', r.status, r.read())
+c.request('POST', '/post', body=b'12345')
+r = c.getresponse()
+print('https-post', r.status, r.read())
+c.close()
+
+u = 'https://127.0.0.1:%d/urllib' % port
+with urllib.request.urlopen(u, context=ctx, timeout=3) as r:
+    print('urllib', r.status, r.read())
+_join()
+print('HTTPS OK')

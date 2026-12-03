@@ -150,6 +150,19 @@ set_target_properties(_socket PROPERTIES PREFIX "" SUFFIX ".pil"
   RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib)
 add_dependencies(_socket stdlib_lib)
 
+# ---- SSL 原生核插件（2026-12-03）：_ssl.pil（运行期动态加载 OpenSSL 3.x）----
+add_library(_ssl MODULE src/ext/ssl/ssl_core.c)
+target_include_directories(_ssl PRIVATE src)
+if(WIN32)
+  target_link_libraries(_ssl PRIVATE ws2_32 crypt32)
+else()
+  target_link_libraries(_ssl PRIVATE dl)
+endif()
+set_target_properties(_ssl PROPERTIES PREFIX "" SUFFIX ".pil"
+  LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib
+  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib)
+add_dependencies(_ssl stdlib_lib)
+
 # ---- expat 原生核插件（2026-12-03）：pyexpat.pil（xml.etree/minidom 底座）----
 set(EXPAT_DIR ${CMAKE_SOURCE_DIR}/third_party/expat)
 add_library(pyexpat MODULE
