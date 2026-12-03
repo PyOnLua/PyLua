@@ -65,13 +65,19 @@ INC="-Isrc -Ithird_party/yyjson -Ithird_party/miniz"
 # ---- 内嵌标准库（须显式第二参；2026-11-23 裁定：.inc 文件存在性不再生效）----
 # embed = 自动跑 tools/embed_stdlib.py gen 产新鲜 src/runtime/prelude_src.inc + 定义
 # PYLUA_EMBED_STDLIB（prelude.cpp 宏守卫的挂接条件）；普通构建零 python 依赖、恒纯文件
-# 装载。遗留 .inc 在普通构建下被宏守卫忽略——仅提示，防陈旧产物静默翻转构建形态。
+# 装载。项目设置（2026-12-03）：只有 embed 构建才生成 .inc 并编进二进制；其它构建
+# 先删除遗留 .inc（防陈旧产物被误编入）。全量编译先清掉脚本侧 .plc 缓存，避免陈旧
+# 字节码参与后续 embed/实验（.plc 均在 .gitignore，删除安全）。
 # 纯字节码无明文形态：EMBED_GEN_FLAGS=--plc-only ./build.sh release embed（须先逐模块 pyluac -o）。
 if [ "$EMBED" = "embed" ]; then
   "${PY:-python}" tools/embed_stdlib.py gen $EMBED_GEN_FLAGS
   CXXFLAGS="$CXXFLAGS -DPYLUA_EMBED_STDLIB"
-elif [ -f src/runtime/prelude_src.inc ]; then
-  echo "note: src/runtime/prelude_src.inc 存在但被忽略（内嵌须显式 ./build.sh $MODE embed）"
+else
+  if [ -f src/runtime/prelude_src.inc ]; then
+    rm -f src/runtime/prelude_src.inc
+    echo "note: 非 embed 构建：已删除 src/runtime/prelude_src.inc（内嵌须显式 ./build.sh $MODE embed）"
+  fi
+  rm -f stdlib/*.plc
 fi
 
 # 内核源集不含可选分配器覆盖适配 TU（它只编进 build/libmimalloc.a，见下方 MIMALLOC 段）
