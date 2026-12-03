@@ -179,7 +179,7 @@ mimalloc 可选 override。
 
 `inspect` 补 `signature/isfunction/ismodule/getmembers`；`importlib/pkgutil` 最小面；`unittest/doctest`；`logging` 真 `exc_info`/`datefmt`；`warnings` 文件名/行号；`argparse` help 用 `textwrap`。
 
-**C1 已完成（2026-12-03，用例 542–545）**：`inspect.signature`/`Parameter`/`Signature`/`BoundArguments`/`isfunction`/`ismodule`/`getmembers`/`getdoc`/`getmro`；原生补 `__code__` 的 `co_varnames`/`co_posonlyargcount`/`co_kwonlyargcount`/`co_flags`、函数 `__defaults__`/`__kwdefaults__`、`sys._getframeinfo`；`warnings` 文件名/行号；`logging` 真 `exc_info`/`datefmt` 与 `emit(record)`；`argparse` help/usage 折行。**C2 已完成（2026-12-03，用例 546）**：`importlib`（`import_module`/`__import__`/`invalidate_caches`/`reload`）与 `pkgutil`（`ModuleInfo`/`iter_modules`/`walk_packages`/`extend_path`/`get_importer`）。C3–C4 待实施。
+**C1 已完成（2026-12-03，用例 542–545）**：`inspect.signature`/`Parameter`/`Signature`/`BoundArguments`/`isfunction`/`ismodule`/`getmembers`/`getdoc`/`getmro`；原生补 `__code__` 的 `co_varnames`/`co_posonlyargcount`/`co_kwonlyargcount`/`co_flags`、函数 `__defaults__`/`__kwdefaults__`、`sys._getframeinfo`；`warnings` 文件名/行号；`logging` 真 `exc_info`/`datefmt` 与 `emit(record)`；`argparse` help/usage 折行。**C2 已完成（2026-12-03，用例 546）**：`importlib`（`import_module`/`__import__`/`invalidate_caches`/`reload`）与 `pkgutil`（`ModuleInfo`/`iter_modules`/`walk_packages`/`extend_path`/`get_importer`）。**C3 已完成（2026-12-03，用例 547）**：单文件 `unittest`（TestCase/Suite/Loader/Result/TextTestRunner/main + 常用 assert/skip/expectedFailure）。C4 待实施。
 
 ### Phase D — 外置库与以后
 

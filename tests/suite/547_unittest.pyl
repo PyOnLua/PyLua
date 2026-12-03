@@ -1,0 +1,98 @@
+# 547_unittest — Phase C：unittest 裁剪版（TestCase/Suite/Loader/Result/asserts）。
+# 期望输出与 CPython 3.15.2 同一脚本一致（不经 TextTestRunner 的时间/颜色路径）。
+import unittest
+
+
+class Demo(unittest.TestCase):
+    events = []
+
+    @classmethod
+    def setUpClass(cls):
+        cls.events = ['setupclass']
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.events.append('teardownclass')
+
+    def setUp(self):
+        self.x = 1
+
+    def test_ok(self):
+        self.assertEqual(self.x, 1)
+        self.assertIn(2, [1, 2])
+        self.assertRaises(ZeroDivisionError, lambda: 1 // 0)
+
+    def test_fail(self):
+        self.assertEqual(1, 2)
+
+    def test_err(self):
+        raise ValueError('boom')
+
+    @unittest.skip('nope')
+    def test_skip(self):
+        pass
+
+    @unittest.expectedFailure
+    def test_xfail(self):
+        self.assertEqual(1, 2)
+
+    @unittest.expectedFailure
+    def test_xpass(self):
+        pass
+
+
+suite = unittest.TestLoader().loadTestsFromTestCase(Demo)
+res = unittest.TestResult()
+suite.run(res)
+print(res.testsRun, len(res.failures), len(res.errors), len(res.skipped),
+      len(res.expectedFailures), len(res.unexpectedSuccesses))
+print(res.wasSuccessful())
+print([t._testMethodName for t, e in res.failures])
+print([t._testMethodName for t, e in res.errors])
+print(Demo.events)
+
+t = Demo('test_ok')
+t.assertEqual(1, 1)
+t.assertNotEqual(1, 2)
+t.assertTrue(True)
+t.assertFalse(False)
+t.assertIsNone(None)
+t.assertIsNotNone(0)
+try:
+    t.assertEqual('a', 'b')
+except AssertionError:
+    print('assertEqual-fail')
+with t.assertRaises(KeyError):
+    raise KeyError('k')
+try:
+    with t.assertRaises(KeyError):
+        pass
+except AssertionError:
+    print('assertRaises-fail')
+t.assertRegex('abc123', '[0-9]+')
+t.assertAlmostEqual(0.1 + 0.2, 0.3)
+
+@unittest.skipIf(False, 'no')
+def not_skipped():
+    pass
+
+
+@unittest.skipIf(True, 'yes')
+def skipped():
+    pass
+
+
+print(getattr(not_skipped, '__unittest_skip__', False),
+      getattr(skipped, '__unittest_skip__', False))
+
+
+def bare():
+    assert 1 + 1 == 2
+
+
+ft = unittest.FunctionTestCase(bare)
+r2 = unittest.TestResult()
+ft.run(r2)
+print(r2.testsRun, r2.wasSuccessful())
+
+print('UNITTEST OK')
