@@ -173,7 +173,7 @@ mimalloc 可选 override。
 
 ### Phase B — 薄模块（纯 `.pyl`）
 
-`struct`（已完成 2026-12-03：`array f/d` + 手写半精度 e，用例 520）、`binascii`（已完成 2026-12-03：hex/base64/CRC/QP/UU，用例 521）、`string/textwrap/pprint`（已完成 2026-12-03：用例 522/523/524）、`glob/fnmatch/shutil/tempfile`（已完成 2026-12-03：用例 525–528；shutil 不含归档族/disk_usage/chown，tempfile.mkstemp 受 fd 底座限制）、`filecmp/calendar/platform`（已完成 2026-12-03：用例 529–531；calendar 无 locale、platform 不查 WMI/子进程）、`reprlib/difflib`、`fractions/statistics/numbers`、`tomllib/configparser`、`getopt/optparse/shlex/colorsys/getpass/sched`、`graphlib`、`zipapp`。
+`struct`（已完成 2026-12-03：`array f/d` + 手写半精度 e，用例 520）、`binascii`（已完成 2026-12-03：hex/base64/CRC/QP/UU，用例 521）、`string/textwrap/pprint`（已完成 2026-12-03：用例 522/523/524）、`glob/fnmatch/shutil/tempfile`（已完成 2026-12-03：用例 525–528；shutil 不含归档族/disk_usage/chown，tempfile.mkstemp 受 fd 底座限制）、`filecmp/calendar/platform`（已完成 2026-12-03：用例 529–531；calendar 无 locale、platform 不查 WMI/子进程）、`fractions/statistics/numbers`（已完成 2026-12-03：用例 533/534；Fraction 无 Decimal/__format__ 数字分支，statistics 无 NormalDist/kde）、`reprlib/difflib`、`tomllib/configparser`、`getopt/optparse/shlex/colorsys/getpass/sched`、`graphlib`、`zipapp`。
 
 ### Phase C — 上层工具
 

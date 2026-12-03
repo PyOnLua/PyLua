@@ -1,0 +1,316 @@
+# statistics — 统计函数（CPython 3.15 Lib/statistics.py 接口级移植）
+# ============================================================================
+# Phase B 薄模块。均值/中位数/众数/方差/标准差/协方差/相关/线性回归/分位数
+# 以 float 两遍算法实现（CPython 的精确 Fraction 内核未复刻，整数均值仍按
+# 整除返回 int）。偏差记入 docs/已知问题.md：无 NormalDist/kde；correlation
+# 仅 linear；方差类结果为 float。
+# ============================================================================
+import math
+from collections import namedtuple
+
+__all__ = ['StatisticsError', 'mean', 'fmean', 'geometric_mean',
+           'harmonic_mean', 'median', 'median_low', 'median_high',
+           'median_grouped', 'mode', 'multimode', 'variance', 'pvariance',
+           'stdev', 'pstdev', 'covariance', 'correlation',
+           'linear_regression', 'quantiles']
+
+
+class StatisticsError(ValueError):
+    pass
+
+
+def _is_int(x):
+    return isinstance(x, int)
+
+
+def mean(data):
+    vals = list(data)
+    if not vals:
+        raise StatisticsError('mean requires at least one data point')
+    all_int = True
+    for x in vals:
+        if not _is_int(x):
+            all_int = False
+            break
+    if all_int:
+        total = sum(vals)
+        q, r = divmod(total, len(vals))
+        if r == 0:
+            return q
+        return total / len(vals)
+    return math.fsum(vals) / len(vals)
+
+
+def fmean(data, weights=None):
+    if weights is None:
+        vals = list(data)
+        if not vals:
+            raise StatisticsError('fmean requires at least one data point')
+        return math.fsum(vals) / len(vals)
+    vals = list(data)
+    ws = list(weights)
+    if len(vals) != len(ws):
+        raise StatisticsError('data and weights must be the same length')
+    num = math.fsum([vals[i] * ws[i] for i in range(len(vals))])
+    den = math.fsum(ws)
+    if not den:
+        raise StatisticsError('sum of weights must be non-zero')
+    return num / den
+
+
+def geometric_mean(data):
+    vals = list(data)
+    if not vals:
+        raise StatisticsError('Must have a non-empty dataset')
+    found_zero = False
+    logs = []
+    for x in vals:
+        if x > 0.0 or math.isnan(x):
+            logs.append(math.log(x))
+        elif x == 0.0:
+            found_zero = True
+        else:
+            raise StatisticsError('No negative inputs allowed: %r' % (x,))
+    total = math.fsum(logs)
+    if math.isnan(total):
+        return math.nan
+    if found_zero:
+        return math.nan if total == math.inf else 0.0
+    return math.exp(total / len(vals))
+
+
+def harmonic_mean(data, weights=None):
+    vals = list(data)
+    if not vals:
+        raise StatisticsError('harmonic_mean requires at least one data point')
+    if weights is None:
+        for x in vals:
+            if x < 0:
+                raise StatisticsError('harmonic_mean only defined for positive values')
+            if x == 0:
+                return 0.0
+        return len(vals) / math.fsum([1.0 / x for x in vals])
+    ws = list(weights)
+    if len(vals) != len(ws):
+        raise StatisticsError('data and weights must be the same length')
+    num = math.fsum(ws)
+    den = 0.0
+    for i in range(len(vals)):
+        if vals[i] < 0:
+            raise StatisticsError('harmonic_mean only defined for positive values')
+        if vals[i] == 0:
+            return 0.0
+        den += ws[i] / vals[i]
+    if not den:
+        raise StatisticsError('sum of weights must be non-zero')
+    return num / den
+
+
+def median(data):
+    vals = sorted(data)
+    n = len(vals)
+    if not n:
+        raise StatisticsError('no median for empty data')
+    i = n // 2
+    if n % 2 == 1:
+        return vals[i]
+    return (vals[i - 1] + vals[i]) / 2
+
+
+def median_low(data):
+    vals = sorted(data)
+    n = len(vals)
+    if not n:
+        raise StatisticsError('no median for empty data')
+    return vals[(n - 1) // 2]
+
+
+def median_high(data):
+    vals = sorted(data)
+    n = len(vals)
+    if not n:
+        raise StatisticsError('no median for empty data')
+    return vals[n // 2]
+
+
+def median_grouped(data, interval=1.0):
+    vals = sorted(data)
+    n = len(vals)
+    if not n:
+        raise StatisticsError('no median for empty data')
+    x = vals[n // 2]
+    i = 0
+    while i < n and vals[i] < x:
+        i = i + 1
+    j = i
+    while j < n and vals[j] == x:
+        j = j + 1
+    interval = float(interval)
+    x = float(x)
+    L = x - interval / 2.0
+    cf = i
+    f = j - i
+    return L + interval * (n / 2.0 - cf) / f
+
+
+def _counts(data):
+    counts = {}
+    order = []
+    for x in data:
+        if x in counts:
+            counts[x] = counts[x] + 1
+        else:
+            counts[x] = 1
+            order.append(x)
+    return counts, order
+
+
+def mode(data):
+    counts, order = _counts(data)
+    if not counts:
+        raise StatisticsError('no mode for empty data')
+    best = order[0]
+    best_count = counts[best]
+    for value in order:
+        if counts[value] > best_count:
+            best_count = counts[value]
+            best = value
+    return best
+
+
+def multimode(data):
+    counts, order = _counts(data)
+    if not counts:
+        return []
+    best = 0
+    for value in order:
+        if counts[value] > best:
+            best = counts[value]
+    out = []
+    for value in order:
+        if counts[value] == best:
+            out.append(value)
+    return out
+
+
+def _values_and_mean(data, xbar):
+    vals = list(data)
+    if not vals:
+        raise StatisticsError('at least one data point required')
+    if xbar is None:
+        m = mean(vals)
+    else:
+        m = xbar
+    return vals, m
+
+
+def variance(data, xbar=None):
+    vals, m = _values_and_mean(data, xbar)
+    n = len(vals)
+    if n < 2:
+        raise StatisticsError('variance requires at least two data points')
+    ss = math.fsum([(x - m) * (x - m) for x in vals])
+    return ss / (n - 1)
+
+
+def pvariance(data, mu=None):
+    vals, m = _values_and_mean(data, mu)
+    n = len(vals)
+    ss = math.fsum([(x - m) * (x - m) for x in vals])
+    return ss / n
+
+
+def stdev(data, xbar=None):
+    return math.sqrt(variance(data, xbar))
+
+
+def pstdev(data, mu=None):
+    return math.sqrt(pvariance(data, mu))
+
+
+def covariance(x, y, /):
+    xs = list(x)
+    ys = list(y)
+    if len(xs) != len(ys):
+        raise StatisticsError('covariance requires that both inputs have same number of data points')
+    n = len(xs)
+    if n < 2:
+        raise StatisticsError('covariance requires at least two data points')
+    mx = mean(xs)
+    my = mean(ys)
+    return math.fsum([(xs[i] - mx) * (ys[i] - my) for i in range(n)]) / (n - 1)
+
+
+def correlation(x, y, /, *, method='linear'):
+    if method != 'linear':
+        raise ValueError('Unknown method: %r' % (method,))
+    xs = list(x)
+    ys = list(y)
+    if len(xs) != len(ys):
+        raise StatisticsError('correlation requires that both inputs have same number of data points')
+    if len(xs) < 2:
+        raise StatisticsError('correlation requires at least two data points')
+    sx = stdev(xs)
+    sy = stdev(ys)
+    if sx == 0 or sy == 0:
+        raise StatisticsError('at least one of the inputs is constant')
+    return covariance(xs, ys) / (sx * sy)
+
+
+LinearRegression = namedtuple('LinearRegression', ['slope', 'intercept'])
+
+
+def linear_regression(x, y, /, *, proportional=False):
+    xs = list(x)
+    ys = list(y)
+    if len(xs) != len(ys):
+        raise StatisticsError('linear_regression requires that both inputs have same number of data points')
+    n = len(xs)
+    if n < 2:
+        raise StatisticsError('linear_regression requires at least two data points')
+    mx = mean(xs)
+    my = mean(ys)
+    if proportional:
+        sxy = math.fsum([xs[i] * ys[i] for i in range(n)])
+        sxx = math.fsum([xs[i] * xs[i] for i in range(n)])
+        slope = sxy / sxx
+        intercept = 0.0
+    else:
+        sxy = math.fsum([(xs[i] - mx) * (ys[i] - my) for i in range(n)])
+        sxx = math.fsum([(xs[i] - mx) * (xs[i] - mx) for i in range(n)])
+        if sxx == 0:
+            raise StatisticsError('x is constant')
+        slope = sxy / sxx
+        intercept = my - slope * mx
+    return LinearRegression(slope, intercept)
+
+
+def quantiles(data, *, n=4, method='exclusive'):
+    if n < 1:
+        raise StatisticsError('n must be at least 1')
+    vals = sorted(data)
+    ld = len(vals)
+    if ld < 2:
+        if ld == 1:
+            return vals * (n - 1)
+        raise StatisticsError('must have at least one data point')
+    if method == 'inclusive':
+        m = ld - 1
+        result = []
+        for i in range(1, n):
+            j, delta = divmod(i * m, n)
+            result.append((vals[j] * (n - delta) + vals[j + 1] * delta) / n)
+        return result
+    if method == 'exclusive':
+        m = ld + 1
+        result = []
+        for i in range(1, n):
+            j = i * m // n
+            if j < 1:
+                j = 1
+            elif j > ld - 1:
+                j = ld - 1
+            delta = i * m - j * n
+            result.append((vals[j - 1] * (n - delta) + vals[j] * delta) / n)
+        return result
+    raise ValueError('Unknown method: %r' % (method,))

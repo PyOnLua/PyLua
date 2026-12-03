@@ -1,0 +1,36 @@
+# 533_fractions — fractions.Fraction + numbers ABC（CPython 3.15 接口级移植）。
+# 期望输出与 CPython 3.15.2 同一脚本逐字节一致（hash 只比同值一致性）。
+import fractions
+import numbers
+
+F = fractions.Fraction
+print(repr(F(3, 4)), str(F(3, 4)), F(3).numerator, F(3).denominator)
+print(repr(F()), repr(F(3)), repr(F(-3, 6)))
+print(F('3/4'), F('1.5'), F('-0.25'), F('1e3'))
+print(F(1.5), F(0.5), F(0.1))
+print(F(1, 3) + F(1, 6), F(1, 3) - F(1, 6), F(1, 3) * F(1, 6), F(1, 3) / F(1, 6))
+print(F(3, 4) + 1, 1 - F(3, 4), 2 * F(3, 4), F(3, 4) / 2)
+print(F(7, 2) // F(1, 2), F(7, 2) % F(1, 2), divmod(F(7, 2), F(1, 2)))
+print(F(2, 3) ** 2, F(2, 3) ** -2)
+print(F(3, 4) + 0.25, 0.25 + F(3, 4))
+print(F(1, 2) == 0.5, F(1, 3) == 1 / 3, F(1, 2) < F(2, 3), F(-1, 2) <= F(-1, 2))
+print(float(F(1, 3)), int(F(-7, 3)), F(-7, 3).__floor__(), F(-7, 3).__ceil__())
+print(round(F(1, 2)), round(F(3, 2)), round(F(5, 2)), round(F(1, 3), 2))
+print(F(355, 113).limit_denominator(10))
+print(F(0.1).limit_denominator(10), F(0.1).as_integer_ratio())
+print(F(4, 2).is_integer(), F(3, 2).is_integer())
+print(hash(F(1, 2)) == hash(F(2, 4)))
+print(isinstance(F(1, 2), numbers.Rational), isinstance(3, numbers.Integral),
+      isinstance(1.5, numbers.Real))
+
+for f in (
+    lambda: F(1, 0),
+    lambda: F('bad'),
+    lambda: F(1.5, 0.5),
+):
+    try:
+        f()
+        print('no-error')
+    except (ValueError, ZeroDivisionError, TypeError):
+        print('error')
+print('FRACTIONS OK')
