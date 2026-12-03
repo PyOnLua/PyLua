@@ -1,0 +1,14 @@
+foo.txt *.txt True True
+foo.TXT *.txt True False
+abc a?c True True
+a1 a[0-9] True True
+ab a[!0-9] True True
+a- a[-] True True
+x [ False False
+a/b a/* True True
+hello h*o True True
+hello h*l*o True True
+['a.txt', 'c.txt']
+['b.py']
+True True
+FNMATCH OK

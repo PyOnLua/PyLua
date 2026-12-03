@@ -1,0 +1,45 @@
+# 527_shutil — 高层文件操作（CPython 3.15 Lib/shutil.py 接口级移植：copy 族/
+# copytree/rmtree/move/which/get_terminal_size）。期望输出与 CPython 3.15.2
+# 同一脚本逐字节一致。
+import os
+import shutil
+
+root = 'build/tmp_shutil_fixture'
+if os.path.exists(root):
+    shutil.rmtree(root)
+os.makedirs(root + '/src/sub')
+for p, data in ((root + '/src/a.txt', b'alpha'), (root + '/src/b.py', b'bravo'),
+                (root + '/src/sub/c.txt', b'charlie')):
+    f = open(p, 'wb')
+    f.write(data)
+    f.close()
+
+print(shutil.copyfile(root + '/src/a.txt', root + '/copy-a.txt'))
+print(open(root + '/copy-a.txt', 'rb').read())
+print(shutil.copy(root + '/src/b.py', root + '/copy-b.py'))
+print(shutil.copy2(root + '/src/a.txt', root + '/copy2-a.txt'))
+print(os.path.getsize(root + '/copy2-a.txt'))
+print(sorted(os.listdir(root)))
+
+shutil.copytree(root + '/src', root + '/dst')
+print(sorted(os.listdir(root + '/dst')))
+print(sorted(os.listdir(root + '/dst/sub')))
+print(open(root + '/dst/sub/c.txt', 'rb').read())
+
+shutil.copytree(root + '/src', root + '/dst2',
+                ignore=shutil.ignore_patterns('*.py'))
+print(sorted(os.listdir(root + '/dst2')))
+
+shutil.move(root + '/copy-a.txt', root + '/moved-a.txt')
+print(os.path.exists(root + '/copy-a.txt'), os.path.exists(root + '/moved-a.txt'))
+shutil.move(root + '/src/sub', root + '/moved-sub')
+print(sorted(os.listdir(root + '/moved-sub')))
+
+print(shutil.which('definitely-not-a-real-command-xyz') is None)
+print(shutil.get_terminal_size((10, 20)).columns)
+
+shutil.rmtree(root + '/dst')
+print(os.path.exists(root + '/dst'))
+shutil.rmtree(root)
+print(os.path.exists(root))
+print('SHUTIL OK')

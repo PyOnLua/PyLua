@@ -1,0 +1,192 @@
+# tempfile — 临时文件/目录（CPython 3.15 Lib/tempfile.py 接口级移植）
+# ============================================================================
+# Phase B 文件工具链。覆盖 gettempdir/gettempprefix、mkdtemp/mktemp、
+# NamedTemporaryFile/TemporaryFile/SpooledTemporaryFile（不池化）/TemporaryDirectory。
+# 偏差：mkstemp 需要原生 fd 与 os.close，本仓无该底座，报 NotImplementedError；
+# 临时名用 os.urandom 生成（非 CPython 的 Random 序列）。记入已知问题。
+# ============================================================================
+import os
+
+TMP_MAX = 238328
+template = 'tmp'
+
+__all__ = ['NamedTemporaryFile', 'TemporaryFile', 'TemporaryDirectory',
+           'SpooledTemporaryFile', 'mkdtemp', 'mktemp', 'mkstemp',
+           'gettempdir', 'gettempdirb', 'gettempprefix', 'gettempprefixb',
+           'TMP_MAX']
+
+
+def gettempdir():
+    for k in ('TMPDIR', 'TEMP', 'TMP'):
+        v = os.environ.get(k)
+        if v:
+            return os.path.abspath(v)
+    if os.name == 'nt':
+        return os.path.abspath('.')
+    return '/tmp'
+
+
+def gettempdirb():
+    return gettempdir().encode('utf-8')
+
+
+def gettempprefix():
+    return template
+
+
+def gettempprefixb():
+    return template.encode('ascii')
+
+
+def _candidate():
+    return os.urandom(6).hex()
+
+
+def _sanitize(suffix, prefix, dir):
+    if prefix is None:
+        prefix = gettempprefix()
+    if suffix is None:
+        suffix = ''
+    if dir is None:
+        dir = gettempdir()
+    return prefix, suffix, dir
+
+
+def mkdtemp(suffix=None, prefix=None, dir=None):
+    prefix, suffix, dir = _sanitize(suffix, prefix, dir)
+    for i in range(TMP_MAX):
+        name = os.path.join(dir, prefix + _candidate() + suffix)
+        try:
+            os.mkdir(name)
+            return name
+        except OSError:
+            continue
+    raise FileExistsError('No usable temporary directory name found')
+
+
+def mktemp(suffix=None, prefix=None, dir=None):
+    prefix, suffix, dir = _sanitize(suffix, prefix, dir)
+    for i in range(TMP_MAX):
+        name = os.path.join(dir, prefix + _candidate() + suffix)
+        if not os.path.exists(name):
+            return name
+    raise FileExistsError('No usable temporary file name found')
+
+
+def mkstemp(suffix=None, prefix=None, dir=None, text=False):
+    raise NotImplementedError(
+        'tempfile.mkstemp requires native fd support (os.open/os.close)')
+
+
+def _to_exclusive(mode):
+    if len(mode) > 0 and (mode[0] == 'w' or mode[0] == 'a'):
+        return 'x' + mode[1:]
+    return mode
+
+
+class _TemporaryFileWrapper:
+    def __init__(self, file, name, delete=True):
+        self.file = file
+        self.name = name
+        self.delete = delete
+
+    def __getattr__(self, name):
+        return getattr(self.file, name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    def close(self):
+        f = self.file
+        if f is None:
+            return
+        self.file = None
+        try:
+            f.close()
+        finally:
+            if self.delete:
+                try:
+                    os.remove(self.name)
+                except OSError:
+                    pass
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def NamedTemporaryFile(mode='w+b', buffering=-1, encoding=None, newline=None,
+                       suffix=None, prefix=None, dir=None, *, errors=None,
+                       delete=True):
+    prefix, suffix, dir = _sanitize(suffix, prefix, dir)
+    for i in range(TMP_MAX):
+        name = os.path.join(dir, prefix + _candidate() + suffix)
+        kw = {}
+        if 'b' not in mode:
+            if encoding is not None:
+                kw['encoding'] = encoding
+            if errors is not None:
+                kw['errors'] = errors
+            if newline is not None:
+                kw['newline'] = newline
+        try:
+            f = open(name, _to_exclusive(mode), **kw)
+            return _TemporaryFileWrapper(f, name, delete)
+        except FileExistsError:
+            continue
+    raise FileExistsError('No usable temporary file name found')
+
+
+def TemporaryFile(mode='w+b', buffering=-1, encoding=None, newline=None,
+                  suffix=None, prefix=None, dir=None, *, errors=None):
+    return NamedTemporaryFile(mode=mode, buffering=buffering,
+                              encoding=encoding, newline=newline,
+                              suffix=suffix, prefix=prefix, dir=dir,
+                              errors=errors, delete=True)
+
+
+def SpooledTemporaryFile(max_size=0, mode='w+b', buffering=-1,
+                         encoding=None, newline=None, suffix=None,
+                         prefix=None, dir=None, *, errors=None):
+    # 不池化：直接落盘（接口形状相同，性能语义偏差记入已知问题）
+    return NamedTemporaryFile(mode=mode, buffering=buffering,
+                              encoding=encoding, newline=newline,
+                              suffix=suffix, prefix=prefix, dir=dir,
+                              errors=errors, delete=True)
+
+
+class TemporaryDirectory:
+    def __init__(self, suffix=None, prefix=None, dir=None,
+                 ignore_cleanup_errors=False, *, delete=True):
+        self.name = mkdtemp(suffix, prefix, dir)
+        self._ignore = ignore_cleanup_errors
+        self._delete = delete
+
+    def cleanup(self):
+        if self.name and self._delete:
+            try:
+                import shutil
+                shutil.rmtree(self.name)
+            except OSError:
+                if not self._ignore:
+                    raise
+            self.name = None
+
+    def __enter__(self):
+        return self.name
+
+    def __exit__(self, *exc):
+        self.cleanup()
+        return False
+
+    def __del__(self):
+        try:
+            self.cleanup()
+        except Exception:
+            pass

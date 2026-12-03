@@ -1,0 +1,254 @@
+# glob — 路径通配符展开（CPython 3.15 Lib/glob.py 接口级移植）
+# ============================================================================
+# Phase B 文件工具链。采用经典递归实现（os.listdir/stat），支持 * ? []、`**`
+# 递归、include_hidden、root_dir；不支持 dir_fd（报 NotImplementedError）。
+# translate 产出简化正则（语义覆盖常用路径，文案与 CPython 3.15 不同）。
+# ============================================================================
+import os
+import fnmatch
+
+__all__ = ["glob", "iglob", "escape", "translate"]
+
+
+def has_magic(s):
+    for c in s:
+        if c == '*' or c == '?' or c == '[':
+            return True
+    return False
+
+
+def _lexists(p):
+    if os.path.islink(p):
+        return True
+    return os.path.exists(p)
+
+
+def _isdir(p):
+    return os.path.isdir(p)
+
+
+def _join(dirname, basename):
+    if not dirname or not basename:
+        return dirname or basename
+    return os.path.join(dirname, basename)
+
+
+def _ishidden(name):
+    return len(name) > 0 and name[0] == '.'
+
+
+def glob(pathname, *, root_dir=None, dir_fd=None, recursive=False,
+         include_hidden=False):
+    return list(iglob(pathname, root_dir=root_dir, dir_fd=dir_fd,
+                      recursive=recursive, include_hidden=include_hidden))
+
+
+def iglob(pathname, *, root_dir=None, dir_fd=None, recursive=False,
+          include_hidden=False):
+    if dir_fd is not None:
+        raise NotImplementedError('glob: dir_fd is not supported')
+    if not isinstance(pathname, str):
+        raise TypeError('glob() argument must be str, not %s' %
+                        (type(pathname).__name__,))
+    root = ''
+    if root_dir is not None:
+        root = os.fspath(root_dir)
+    pat = os.path.join(root, pathname) if root else pathname
+    for p in _iglob(pat, recursive, include_hidden, False):
+        if root:
+            pref = root
+            if not pref.endswith(os.sep):
+                pref = pref + os.sep
+            if p.startswith(pref):
+                yield p[len(pref):]
+            elif p == root:
+                yield '.'
+            else:
+                yield p
+        else:
+            yield p
+
+
+def _iglob(pathname, recursive, include_hidden, dironly):
+    dirname, basename = os.path.split(pathname)
+    if not has_magic(pathname):
+        if basename:
+            if _lexists(pathname):
+                yield pathname
+        else:
+            if _isdir(dirname):
+                yield pathname
+        return
+    if not dirname:
+        if recursive and basename == '**':
+            for x in _glob2('', basename, dironly, include_hidden):
+                yield x
+        else:
+            for x in _glob1('', basename, dironly, include_hidden):
+                yield x
+        return
+    if dirname != pathname and has_magic(dirname):
+        dirs = _iglob(dirname, recursive, include_hidden, True)
+    else:
+        dirs = [dirname]
+    if has_magic(basename):
+        if recursive and basename == '**':
+            glob_in_dir = _glob2
+        else:
+            glob_in_dir = _glob1
+    else:
+        glob_in_dir = _glob0
+    for d in dirs:
+        for name in glob_in_dir(d, basename, dironly, include_hidden):
+            yield os.path.join(d, name)
+
+
+def _glob1(dirname, pattern, dironly, include_hidden):
+    where = dirname if dirname else '.'
+    try:
+        names = os.listdir(where)
+    except OSError:
+        return
+    if not include_hidden and not pattern.startswith('.'):
+        names = [x for x in names if not _ishidden(x)]
+    for name in names:
+        if fnmatch.fnmatchcase(name, pattern):
+            if dironly and not _isdir(_join(dirname, name)):
+                continue
+            yield name
+
+
+def _glob0(dirname, basename, dironly, include_hidden):
+    if basename:
+        if _lexists(_join(dirname, basename)):
+            return [basename]
+    else:
+        if _isdir(dirname):
+            return [basename]
+    return []
+
+
+def _glob2(dirname, pattern, dironly, include_hidden):
+    if not dirname or _isdir(dirname):
+        yield ''
+    for x in _rlistdir(dirname, dironly, include_hidden):
+        yield x
+
+
+def _rlistdir(dirname, dironly, include_hidden):
+    where = dirname if dirname else '.'
+    try:
+        names = os.listdir(where)
+    except OSError:
+        return
+    for x in names:
+        if not include_hidden and _ishidden(x):
+            continue
+        p = _join(dirname, x)
+        is_dir = _isdir(p)
+        if dironly and not is_dir:
+            continue
+        yield x
+        if is_dir and not os.islink(p):
+            for y in _rlistdir(p, dironly, include_hidden):
+                yield _join(x, y)
+
+
+def escape(pathname):
+    drive, p = os.path.splitdrive(pathname)
+    out = []
+    for c in p:
+        if c == '*' or c == '?' or c == '[':
+            out.append('[' + c + ']')
+        else:
+            out.append(c)
+    return drive + ''.join(out)
+
+
+def _seg_regex(part, include_hidden, sep_chars):
+    res = []
+    if not include_hidden and len(part) > 0 and part[0] in '*?':
+        res.append(r'(?!\.)')
+    not_sep = '[^' + sep_chars + ']'
+    i = 0
+    n = len(part)
+    while i < n:
+        c = part[i]
+        i = i + 1
+        if c == '*':
+            while i < n and part[i] == '*':
+                i = i + 1
+            res.append(not_sep + '*')
+        elif c == '?':
+            res.append(not_sep)
+        elif c == '[':
+            j = i
+            if j < n and part[j] == '!':
+                j = j + 1
+            if j < n and part[j] == ']':
+                j = j + 1
+            while j < n and part[j] != ']':
+                j = j + 1
+            if j >= n:
+                res.append(r'\[')
+            else:
+                stuff = part[i:j]
+                i = j + 1
+                if stuff == '':
+                    res.append('(?!)')
+                elif stuff == '!':
+                    res.append(not_sep)
+                else:
+                    if stuff[0] == '!':
+                        stuff = '^' + stuff[1:]
+                    elif stuff[0] == '^' or stuff[0] == '[':
+                        stuff = '\\' + stuff
+                    res.append('[' + stuff + ']')
+        else:
+            if c in '.^$*+?{}[]\\|()':
+                res.append('\\' + c)
+            else:
+                res.append(c)
+    return ''.join(res)
+
+
+def translate(pat, *, recursive=False, include_hidden=False, seps=None):
+    if seps is None:
+        if os.altsep:
+            seps = (os.sep, os.altsep)
+        else:
+            seps = os.sep
+    # 统一按主分隔符切分（altsep 仅用于字符类排除）
+    sep_chars = ''.join(seps)
+    any_sep = '[' + sep_chars + ']'
+    parts = []
+    cur = []
+    for c in pat:
+        if c in seps:
+            parts.append(''.join(cur))
+            cur = []
+        else:
+            cur.append(c)
+    parts.append(''.join(cur))
+    res = []
+    last = len(parts) - 1
+    for idx in range(len(parts)):
+        part = parts[idx]
+        if part == '**' and recursive:
+            if idx == last:
+                if include_hidden:
+                    res.append('.*')
+                else:
+                    one = '[^' + sep_chars + '.][^' + sep_chars + ']*'
+                    res.append('(?:' + one + any_sep + ')*(?:' + one + ')?')
+            elif idx + 1 < len(parts) and parts[idx + 1] == '**':
+                pass
+            else:
+                one = ('[^' + sep_chars + ']+' if include_hidden
+                       else '[^' + sep_chars + '.][^' + sep_chars + ']*')
+                res.append('(?:' + one + any_sep + ')*')
+        else:
+            res.append(_seg_regex(part, include_hidden, sep_chars))
+            if idx < last:
+                res.append(any_sep)
+    return '(?s:' + ''.join(res) + ')\\Z'
