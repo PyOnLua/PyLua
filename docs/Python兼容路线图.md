@@ -30,7 +30,7 @@
 | `OrderedDict` | 已有实现，只补接口与测试 |
 | `property/classmethod/staticmethod/slice` | 真类型化，**优先实施（Phase A 首位）** |
 | `tarfile` | 暂缓 |
-| 高层网络/TLS | 以后做（`urllib/http/email/xml/ssl`） |
+| 高层网络/TLS | **已完成（2026-12-03）**：`socket/_socket.pil`、`select/selectors`、`socketserver`、`ipaddress`、`http`、`urllib`、`email`、`xml`、`ssl/_ssl.pil`（动态 OpenSSL 3.x） |
 | threading/进程兼容层、GUI、pip/venv | 明确不做 |
 
 ---
@@ -159,7 +159,8 @@
 - **OrderedDict**：已有实现（`stdlib/collections.pyl:277`，含 `move_to_end/popitem`）；补 `__reversed__`、`copy`、`fromkeys`、与普通 dict 相等语义偏差记录 + 单测；无 C++ 改动。
 - **序列化**：`serialize` 为唯一底座（容器/bigint/bytes/Decimal/实例/循环引用；无协议版本参数）；**不实现 pickle/marshal**；未来如需要仅做 `serialize` 薄封装。
 - **暂缓**：`tarfile`。
-- **以后做**：`urllib/http/email/xml/ssl`（高层网络与 TLS）、`sqlite3/dbm/shelve`（需 C，单独立项）、`bz2/lzma`（需 C）。
+- **已完成（2026-12-03）**：`urllib/http/email/xml/ipaddress/socketserver/ssl` 与 `_socket.pil`、`pyexpat.pil`、`_ssl.pil`（详见 `已知问题.md` §3.3 与 `标准库说明.md`）。
+- **以后做**：`sqlite3/dbm/shelve`（需 C，单独立项）、`bz2/lzma`（需 C）。
 - **明确不做**：`threading/_thread/queue/multiprocessing/concurrent.futures` 兼容层（保留现有 `threads` 多 VM 模型）、GUI（`tkinter/turtle/curses`）、`pip/venv/ensurepip` 安装链、CPython `.pyd` 扩展 ABI。
 - **只做接口桩**：`ast/dis/tokenize/symtable` 与自研字节码强绑定，提供接口存在性并在文档标注不可用细节。
 
@@ -183,7 +184,7 @@ mimalloc 可选 override。
 
 ### Phase D — 外置库与以后
 
-`hashlib.pil`（已完成 2026-12-03）→ `hmac/secrets/uuid`；`complex.pil` → `cmath`（无 `1j`；complex/cmath 已完成 2026-12-03）；以及 §8 的"以后做"清单。
+`hashlib.pil`（已完成 2026-12-03）→ `hmac/secrets/uuid`；`complex.pil` → `cmath`（无 `1j`；complex/cmath 已完成 2026-12-03）；**网络与 TLS 已完成（2026-12-03）**：`_socket.pil`（IPv4/IPv6 TCP/UDP/select）、`pyexpat.pil`（vendored expat）、`_ssl.pil`（运行期动态加载 OpenSSL 3.x）与 `urllib/http/email/xml/ipaddress/socketserver/ssl` 脚本层。
 
 ---
 
