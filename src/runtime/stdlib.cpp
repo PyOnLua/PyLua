@@ -69,6 +69,16 @@ static double argd(VM& vm, uint32_t args_base, int i) {
     (void)x;                                                                  \
     return v_dblv(EXPR);                                                      \
   }
+// 有限输入溢出到 inf → OverflowError（CPython math 同型）
+#define MATH1_OVF(NAME, EXPR)                                                \
+  static Value mm_##NAME(VM& vm, uint32_t args_base, int nargs, Dict*) {     \
+    NA1();                                                                    \
+    double x = argd(vm, args_base, 0);                                        \
+    double y = EXPR;                                                          \
+    if (std::isinf(y) && std::isfinite(x))                                    \
+      pyl_error(vm, EXC_OVERFLOW, "math range error");                        \
+    return v_dblv(y);                                                         \
+  }
 #define MATH1_DOM(NAME, EXPR, CHK, MSG)                                     \
   static Value mm_##NAME(VM& vm, uint32_t args_base, int nargs, Dict*) {     \
     NA1();                                                                    \
@@ -80,8 +90,7 @@ MATH1_DOM(sqrt, sqrt(x), x < 0, "math domain error")
 MATH1(sin, sin(x))
 MATH1(cos, cos(x))
 MATH1(tan, tan(x))
-MATH1(exp, exp(x))
-MATH1_DOM(log, log(x), x <= 0, "math domain error")
+MATH1_OVF(exp, exp(x))
 MATH1_DOM(log2, log2(x), x <= 0, "math domain error")
 MATH1_DOM(log10, log10(x), x <= 0, "math domain error")
 // floor/ceil 返回 int。inf → OverflowError、nan → ValueError（CPython 同）；超 i64 域升 bigint
@@ -240,6 +249,275 @@ static Value mm_isfinite(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   int64_t x;
   return (v_as_int64(vm, a, &x) || v_is_bigint(a)) ? VAL_TRUE : VAL_FALSE;
+}
+
+// ---- 2026-12-03：CPython 3.15 math 完整面补齐（不要求逐位全兼容） ----
+static bool mm_kw_double(VM& vm, Dict* kw, const char* name, double* out) {
+  if (!kw) return false;
+  Value v;
+  if (!dict_get_str(vm, kw, pyl_str_c(vm, name), &v)) return false;
+  if (!v_as_double_chk(vm, v, out))
+    pyl_error(vm, EXC_TYPE, "%s must be real number, not %s", name,
+              pyl_type_name(vm, v));
+  return true;
+}
+static bool mm_kw_value(VM& vm, Dict* kw, const char* name, Value* out) {
+  if (!kw) return false;
+  return dict_get_str(vm, kw, pyl_str_c(vm, name), out);
+}
+
+static Value mm_log(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NA1();
+  double x = argd(vm, args_base, 0);
+  if (x <= 0) pyl_error(vm, EXC_VALUE, "math domain error");
+  if (nargs >= 2) {
+    double b = argd(vm, args_base, 1);
+    if (b <= 0) pyl_error(vm, EXC_VALUE, "math domain error");
+    if (b == 1.0) pyl_error(vm, EXC_ZERODIV, "division by zero");
+    return v_dblv(std::log(x) / std::log(b));
+  }
+  return v_dblv(std::log(x));
+}
+
+MATH1_DOM(acosh, std::acosh(x), x < 1.0, "math domain error")
+MATH1(asinh, std::asinh(x))
+MATH1_DOM(atanh, std::atanh(x), x <= -1.0 || x >= 1.0, "math domain error")
+MATH1_DOM(log1p, std::log1p(x), x <= -1.0, "math domain error")
+MATH1(cbrt, std::cbrt(x))
+MATH1_OVF(cosh, std::cosh(x))
+MATH1_OVF(sinh, std::sinh(x))
+MATH1(tanh, std::tanh(x))
+MATH1(degrees, x * (180.0 / 3.14159265358979323846))
+MATH1(radians, x * (3.14159265358979323846 / 180.0))
+MATH1(erf, std::erf(x))
+MATH1(erfc, std::erfc(x))
+MATH1_OVF(exp2, std::exp2(x))
+MATH1_OVF(expm1, std::expm1(x))
+MATH1_INT(trunc, std::trunc)
+
+static Value mm_copysign(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NA2();
+  return v_dblv(std::copysign(argd(vm, args_base, 0), argd(vm, args_base, 1)));
+}
+static Value mm_ldexp(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NA2();
+  double x = argd(vm, args_base, 0);
+  int64_t n;
+  if (!v_as_int64(vm, ARG(1), &n)) pyl_error(vm, EXC_TYPE, "ldexp() exponent must be an integer");
+  if (n > INT_MAX || n < INT_MIN) pyl_error(vm, EXC_OVERFLOW, "math range error");
+  double y = std::ldexp(x, (int)n);
+  if (std::isinf(y) && std::isfinite(x)) pyl_error(vm, EXC_OVERFLOW, "math range error");
+  return v_dblv(y);
+}
+static Value mm_nextafter(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NA2();
+  return v_dblv(std::nextafter(argd(vm, args_base, 0), argd(vm, args_base, 1)));
+}
+static Value mm_remainder(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NA2();
+  double x = argd(vm, args_base, 0), y = argd(vm, args_base, 1);
+  if (y == 0.0) pyl_error(vm, EXC_VALUE, "math domain error");
+  return v_dblv(std::remainder(x, y));
+}
+static Value mm_fma(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs < 3) pyl_error(vm, EXC_TYPE, "fma() takes exactly 3 arguments");
+  double x = argd(vm, args_base, 0), y = argd(vm, args_base, 1), z = argd(vm, args_base, 2);
+  double r = std::fma(x, y, z);
+  if (std::isinf(r) && std::isfinite(x) && std::isfinite(y) && std::isfinite(z))
+    pyl_error(vm, EXC_OVERFLOW, "math range error");
+  return v_dblv(r);
+}
+static Value mm_gamma(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NA1();
+  double x = argd(vm, args_base, 0);
+  if (x == 0.0 || (x < 0.0 && std::floor(x) == x))
+    pyl_error(vm, EXC_VALUE, "math domain error");
+  double y = std::tgamma(x);
+  if (std::isinf(y) && std::isfinite(x)) pyl_error(vm, EXC_OVERFLOW, "math range error");
+  return v_dblv(y);
+}
+static Value mm_lgamma(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NA1();
+  double x = argd(vm, args_base, 0);
+  if (x == 0.0 || (x < 0.0 && std::floor(x) == x))
+    pyl_error(vm, EXC_VALUE, "math domain error");
+  return v_dblv(std::lgamma(x));
+}
+static Value mm_frexp(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NA1();
+  int e = 0;
+  double m = std::frexp(argd(vm, args_base, 0), &e);
+  Value items[2] = {v_dblv(m), pyl_int(vm, e)};
+  return v_ptrv(pyl_new_tuple(vm, items, 2));
+}
+static Value mm_modf(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NA1();
+  double ip = 0.0;
+  double fp = std::modf(argd(vm, args_base, 0), &ip);
+  Value items[2] = {v_dblv(fp), v_dblv(ip)};
+  return v_ptrv(pyl_new_tuple(vm, items, 2));
+}
+static Value mm_ulp(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NA1();
+  double x = argd(vm, args_base, 0);
+  if (std::isnan(x)) return v_dblv(x);
+  if (std::isinf(x)) return v_dblv(std::fabs(x));
+  if (x == 0.0) return v_dblv(4.9406564584124654e-324);
+  double ax = std::fabs(x);
+  return v_dblv(std::nextafter(ax, HUGE_VAL) - ax);
+}
+static Value mm_isclose(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  NA2();
+  double x = argd(vm, args_base, 0), y = argd(vm, args_base, 1);
+  double rel = 1e-09, abst = 0.0;
+  if (nargs >= 3) rel = argd(vm, args_base, 2);
+  if (nargs >= 4) abst = argd(vm, args_base, 3);
+  mm_kw_double(vm, kw, "rel_tol", &rel);
+  mm_kw_double(vm, kw, "abs_tol", &abst);
+  if (rel < 0.0 || abst < 0.0) pyl_error(vm, EXC_VALUE, "tolerances must be non-negative");
+  if (x == y) return VAL_TRUE;
+  if (std::isinf(x) || std::isinf(y)) return VAL_FALSE;
+  if (std::isnan(x) || std::isnan(y)) return VAL_FALSE;
+  double diff = std::fabs(x - y);
+  if (diff <= std::fabs(rel) * std::fmax(std::fabs(x), std::fabs(y))) return VAL_TRUE;
+  return diff <= abst ? VAL_TRUE : VAL_FALSE;
+}
+static Value mm_dist(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NA2();
+  RootScope scope(vm);
+  Value it1 = pyl_getiter(vm, ARG(0));
+  scope.keep(it1);
+  Value it2 = pyl_getiter(vm, ARG(1));
+  scope.keep(it2);
+  double acc = 0.0;
+  while (true) {
+    KeepRelease kr(vm);
+    Value v1, v2;
+    bool a = pyl_iternext(vm, it1, &v1);
+    bool b = pyl_iternext(vm, it2, &v2);
+    if (a != b)
+      pyl_error(vm, EXC_VALUE, "both points must have the same number of dimensions");
+    if (!a) break;
+    double d1, d2;
+    if (!v_as_double_chk(vm, v1, &d1) || !v_as_double_chk(vm, v2, &d2))
+      pyl_error(vm, EXC_TYPE, "dist() requires real numbers");
+    acc = std::hypot(acc, d1 - d2);
+  }
+  return v_dblv(acc);
+}
+static Value mm_fsum(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NA1();
+  RootScope scope(vm);
+  Value it = pyl_getiter(vm, ARG(0));
+  scope.keep(it);
+  double sum = 0.0, c = 0.0;
+  bool pos_inf = false, neg_inf = false, has_nan = false;
+  Value v;
+  while (true) {
+    KeepRelease kr(vm);
+    if (!pyl_iternext(vm, it, &v)) break;
+    double x;
+    if (!v_as_double_chk(vm, v, &x))
+      pyl_error(vm, EXC_TYPE, "fsum() requires real numbers");
+    if (std::isnan(x)) { has_nan = true; continue; }
+    if (std::isinf(x)) {
+      if (x > 0) pos_inf = true; else neg_inf = true;
+      continue;
+    }
+    double t = sum + x;
+    if (std::isinf(t) && std::isfinite(sum) && std::isfinite(x))
+      pyl_error(vm, EXC_OVERFLOW, "intermediate overflow in fsum");
+    if (std::fabs(sum) >= std::fabs(x)) c += (sum - t) + x;
+    else c += (x - t) + sum;
+    sum = t;
+  }
+  if (has_nan) return v_dblv(HUGE_VAL - HUGE_VAL);
+  if (pos_inf && neg_inf) return v_dblv(HUGE_VAL - HUGE_VAL);
+  if (pos_inf) return v_dblv(HUGE_VAL);
+  if (neg_inf) return v_dblv(-HUGE_VAL);
+  return v_dblv(sum + c);
+}
+static Value mm_prod(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  NA1();
+  Value start = pyl_int(vm, 1);
+  if (nargs >= 2) start = ARG(1);
+  else mm_kw_value(vm, kw, "start", &start);
+  RootScope scope(vm);
+  Value it = pyl_getiter(vm, ARG(0));
+  scope.keep(it);
+  RootScope::Slot sacc = scope.slot(start);
+  Value acc = start;
+  Value v;
+  while (true) {
+    KeepRelease kr(vm);
+    if (!pyl_iternext(vm, it, &v)) break;
+    acc = pyl_arith(vm, OP_MUL, acc, v);
+    scope.set(sacc, acc);
+  }
+  return acc;
+}
+static Value mm_sumprod(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NA2();
+  RootScope scope(vm);
+  Value it1 = pyl_getiter(vm, ARG(0));
+  scope.keep(it1);
+  Value it2 = pyl_getiter(vm, ARG(1));
+  scope.keep(it2);
+  RootScope::Slot s1 = scope.slot(VAL_NONE);
+  RootScope::Slot s2 = scope.slot(VAL_NONE);
+  RootScope::Slot sp = scope.slot(VAL_NONE);
+  RootScope::Slot sa = scope.slot(pyl_int(vm, 0));
+  Value acc = pyl_int(vm, 0);
+  while (true) {
+    KeepRelease kr(vm);
+    Value v1, v2;
+    bool a = pyl_iternext(vm, it1, &v1);
+    bool b = pyl_iternext(vm, it2, &v2);
+    if (a != b) pyl_error(vm, EXC_VALUE, "Inputs are not the same length");
+    if (!a) break;
+    scope.set(s1, v1);
+    scope.set(s2, v2);
+    Value p = pyl_arith(vm, OP_MUL, v1, v2);
+    scope.set(sp, p);
+    acc = pyl_arith(vm, OP_ADD, acc, p);
+    scope.set(sa, acc);
+  }
+  return acc;
+}
+static Value mm_comb(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NA2();
+  int64_t n, k;
+  if (!v_as_int64(vm, ARG(0), &n)) pyl_error(vm, EXC_TYPE, "comb() arguments must be integers");
+  if (!v_as_int64(vm, ARG(1), &k)) pyl_error(vm, EXC_TYPE, "comb() arguments must be integers");
+  if (n < 0) pyl_error(vm, EXC_VALUE, "n must be a non-negative integer");
+  if (k < 0) pyl_error(vm, EXC_VALUE, "k must be a non-negative integer");
+  if (k > n) return pyl_int(vm, 0);
+  if (k > n - k) k = n - k;
+  unsigned __int128 r = 1;
+  for (int64_t i = 1; i <= k; i++) {
+    uint64_t num = (uint64_t)(n - k + i);
+    if (r > (unsigned __int128)INT64_MAX / num)
+      pyl_error(vm, EXC_OVERFLOW, "math.comb: result too large");
+    r = r * num / (uint64_t)i;
+  }
+  return int_u64_val(vm, (uint64_t)r);
+}
+static Value mm_perm(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  NA2();
+  int64_t n, k;
+  if (!v_as_int64(vm, ARG(0), &n)) pyl_error(vm, EXC_TYPE, "perm() arguments must be integers");
+  if (!v_as_int64(vm, ARG(1), &k)) pyl_error(vm, EXC_TYPE, "perm() arguments must be integers");
+  if (n < 0) pyl_error(vm, EXC_VALUE, "n must be a non-negative integer");
+  if (k < 0) pyl_error(vm, EXC_VALUE, "k must be a non-negative integer");
+  if (k > n) return pyl_int(vm, 0);
+  unsigned __int128 r = 1;
+  for (int64_t i = 0; i < k; i++) {
+    uint64_t f = (uint64_t)(n - i);
+    if (r > (unsigned __int128)INT64_MAX / f)
+      pyl_error(vm, EXC_OVERFLOW, "math.perm: result too large");
+    r = r * f;
+  }
+  return int_u64_val(vm, (uint64_t)r);
 }
 
 // ---------------- time ----
@@ -2345,9 +2623,43 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, math, "isnan", mm_isnan);
   mod_fn(vm, math, "isinf", mm_isinf);
   mod_fn(vm, math, "isfinite", mm_isfinite);  // 顺修：random float 种子路径依赖
+  mod_fn(vm, math, "acosh", mm_acosh);
+  mod_fn(vm, math, "asinh", mm_asinh);
+  mod_fn(vm, math, "atanh", mm_atanh);
+  mod_fn(vm, math, "cbrt", mm_cbrt);
+  mod_fn(vm, math, "cosh", mm_cosh);
+  mod_fn(vm, math, "sinh", mm_sinh);
+  mod_fn(vm, math, "tanh", mm_tanh);
+  mod_fn(vm, math, "degrees", mm_degrees);
+  mod_fn(vm, math, "radians", mm_radians);
+  mod_fn(vm, math, "erf", mm_erf);
+  mod_fn(vm, math, "erfc", mm_erfc);
+  mod_fn(vm, math, "exp2", mm_exp2);
+  mod_fn(vm, math, "expm1", mm_expm1);
+  mod_fn(vm, math, "log1p", mm_log1p);
+  mod_fn(vm, math, "trunc", mm_trunc);
+  mod_fn(vm, math, "copysign", mm_copysign);
+  mod_fn(vm, math, "ldexp", mm_ldexp);
+  mod_fn(vm, math, "nextafter", mm_nextafter);
+  mod_fn(vm, math, "remainder", mm_remainder);
+  mod_fn(vm, math, "fma", mm_fma);
+  mod_fn(vm, math, "gamma", mm_gamma);
+  mod_fn(vm, math, "lgamma", mm_lgamma);
+  mod_fn(vm, math, "frexp", mm_frexp);
+  mod_fn(vm, math, "modf", mm_modf);
+  mod_fn(vm, math, "ulp", mm_ulp);
+  mod_fn(vm, math, "isclose", mm_isclose);
+  mod_fn(vm, math, "dist", mm_dist);
+  mod_fn(vm, math, "fsum", mm_fsum);
+  mod_fn(vm, math, "prod", mm_prod);
+  mod_fn(vm, math, "sumprod", mm_sumprod);
+  mod_fn(vm, math, "comb", mm_comb);
+  mod_fn(vm, math, "perm", mm_perm);
   mod_num(vm, math, "pi", 3.141592653589793);
   mod_num(vm, math, "e", 2.718281828459045);
+  mod_num(vm, math, "tau", 6.283185307179586);
   mod_num(vm, math, "inf", HUGE_VAL);
+  mod_num(vm, math, "nan", HUGE_VAL - HUGE_VAL);
 
   // _time：原生内核（Phase A time 拆分——struct_time/strptime/asctime 在 stdlib/time.pyl）
   Module* time = new_module(vm, "_time");
