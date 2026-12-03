@@ -1,0 +1,33 @@
+import uuid
+
+u = uuid.UUID('{12345678-1234-5678-1234-567812345678}')
+print(u)
+print(u.hex, u.urn, u.variant, u.version)
+print(u.bytes.hex(), u.bytes_le.hex())
+print(u.fields)
+print(u.time_low, u.time_mid, u.time_hi_version,
+      u.clock_seq_hi_variant, u.clock_seq_low, u.node)
+print(u.time, u.clock_seq)
+print(uuid.UUID(bytes=u.bytes) == u,
+      uuid.UUID(bytes_le=u.bytes_le) == u,
+      uuid.UUID(int=u.int) == u)
+print(uuid.UUID(fields=u.fields) == u)
+print(uuid.uuid3(uuid.NAMESPACE_DNS, 'python.org'))
+print(uuid.uuid5(uuid.NAMESPACE_DNS, 'python.org'))
+print(uuid.NIL, uuid.MAX)
+print(uuid.NAMESPACE_DNS, uuid.NAMESPACE_URL,
+      uuid.NAMESPACE_OID, uuid.NAMESPACE_X500)
+
+r = uuid.uuid4()
+print(len(r.bytes), r.version, r.variant == uuid.RFC_4122)
+print(uuid.uuid1().version, uuid.uuid6().version,
+      uuid.uuid7().version, uuid.uuid8().version)
+print(u < uuid.UUID(int=u.int + 1),
+      hash(u) == hash(uuid.UUID(int=u.int)))
+
+try:
+    u.int = 1
+except TypeError as e:
+    print(type(e).__name__)
+
+print(uuid.SafeUUID.unknown, uuid.SafeUUID.safe, uuid.SafeUUID.unsafe)

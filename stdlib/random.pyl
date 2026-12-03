@@ -9,6 +9,7 @@
 #   - seed(str) 用 CPython version=1 的多项式哈希（version=2 要 sha512，本实现无 hashlib）；
 #   - getrandbits(k) 只收 k ∈ 1..63；randbytes 用 getrandbits(8) 逐字节拼。
 import math as _math
+import os
 import _random
 from _random import (seed, random, randint, randrange, choice, shuffle, uniform, sample,
                      getrandbits)
@@ -61,6 +62,18 @@ class Random:
     def getrandbits(self, k):
         "Get k random bits (1 <= k <= 63)."
         return _random.getrandbits(k)
+
+    def _randbelow(self, n):
+        "Return a random int in the range [0, n)."
+        if not isinstance(n, int):
+            raise TypeError('_randbelow expects an int')
+        if n <= 0:
+            raise ValueError('_randbelow expects a positive int')
+        k = n.bit_length()
+        r = self.getrandbits(k)
+        while r >= n:
+            r = self.getrandbits(k)
+        return r
 
     def randrange(self, start, stop=None, step=1):
         "Return a randomly-selected element from range(start, stop, step)."
@@ -282,6 +295,58 @@ class Random:
         """
         u = 1.0 - _random.random()
         return alpha * (-_math.log(u)) ** (1.0 / beta)
+
+
+class SystemRandom(Random):
+    """基于 os.urandom 的加密安全随机源（CPython SystemRandom 同形）。
+
+    只覆盖 secrets 需要的路径（random/getrandbits/randbytes/_randbelow/choice）；
+    shuffle/sample 等继承基类，仍走 _random 全局生成器。
+    """
+
+    def __init__(self, x=None):
+        self.gauss_next = None
+
+    def random(self):
+        return self.getrandbits(53) / 9007199254740992.0
+
+    def getrandbits(self, k):
+        if not isinstance(k, int):
+            raise TypeError('getrandbits expects an int')
+        if k < 0:
+            raise ValueError('number of bits must be non-negative')
+        numbytes = (k + 7) // 8
+        x = int.from_bytes(self.randbytes(numbytes), 'big')
+        return x >> (numbytes * 8 - k)
+
+    def randbytes(self, n):
+        if not isinstance(n, int):
+            raise TypeError('randbytes expects an int')
+        if n < 0:
+            raise ValueError('number of bytes must be non-negative')
+        return os.urandom(n)
+
+    def _randbelow(self, n):
+        if not isinstance(n, int):
+            raise TypeError('_randbelow expects an int')
+        if n <= 0:
+            raise ValueError('_randbelow expects a positive int')
+        k = n.bit_length()
+        r = self.getrandbits(k)
+        while r >= n:
+            r = self.getrandbits(k)
+        return r
+
+    def choice(self, seq):
+        if not seq:
+            raise IndexError('Cannot choose from an empty sequence')
+        return seq[self._randbelow(len(seq))]
+
+    def getstate(self):
+        raise NotImplementedError('getstate() not supported for SystemRandom')
+
+    def setstate(self, state):
+        raise NotImplementedError('setstate() not supported for SystemRandom')
 
 
 # ---- 模块级便捷函数（CPython：隐藏实例 _inst 的方法；这里绑到同一全局生成器）----
