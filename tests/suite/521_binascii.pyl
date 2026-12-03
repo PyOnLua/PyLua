@@ -1,0 +1,39 @@
+# 521_binascii — binascii 纯脚本实现（hex/base64/CRC/QP/UU）。期望输出与
+# CPython 3.15.2 同一脚本逐字节一致。
+import binascii
+
+print(binascii.hexlify(b'\x00\xab\xff'))
+print(binascii.hexlify(b'abcdef', b':', 2))
+print(binascii.hexlify(b'abcdef', b':', -2))
+print(binascii.unhexlify(b'00abff'))
+print(binascii.b2a_hex(b'abc'))
+print(binascii.a2b_base64(b'aGVsbG8='))
+print(binascii.b2a_base64(b'hello'), binascii.b2a_base64(b'hello', newline=False))
+try:
+    print(binascii.a2b_base64(b'aGVsbG8', strict_mode=False))
+    print('pad no-error')
+except (binascii.Error, ValueError):
+    print('pad error')
+print(binascii.crc32(b''), binascii.crc32(b'abc'))
+print(binascii.crc_hqx(b'abc', 0))
+print(binascii.b2a_qp(b'hello world'))
+print(binascii.b2a_qp(b'a=b'))
+print(binascii.b2a_qp(b'line one\nline two\n'))
+print(binascii.a2b_qp(b'a=3Db'))
+print(binascii.a2b_qp(b'line one=\nline two'))
+print(binascii.b2a_uu(b'hello'))
+print(binascii.a2b_uu(binascii.b2a_uu(b'hello')))
+print(binascii.a2b_hex('00ABff'))
+
+for f in (
+    lambda: binascii.unhexlify(b'abc'),
+    lambda: binascii.unhexlify(b'zz'),
+    lambda: binascii.a2b_base64(b'!!!!'),
+):
+    try:
+        f()
+        print('no-error')
+    except (binascii.Error, ValueError):
+        print('error')
+
+print('BINASCII OK')

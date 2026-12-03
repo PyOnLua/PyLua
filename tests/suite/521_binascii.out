@@ -1,0 +1,22 @@
+b'00abff'
+b'6162:6364:6566'
+b'6162:6364:6566'
+b'\x00\xab\xff'
+b'616263'
+b'hello'
+b'aGVsbG8=\n' b'aGVsbG8='
+pad error
+0 891568578
+40406
+b'hello world'
+b'a=3Db'
+b'line one\nline two\n'
+b'a=b'
+b'line oneline two'
+b'%:&5L;&\\ \n'
+b'hello'
+b'\x00\xab\xff'
+error
+error
+no-error
+BINASCII OK

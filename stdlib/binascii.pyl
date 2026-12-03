@@ -1,0 +1,247 @@
+# binascii — 二进制/ASCII 转换（CPython 3.15 binascii 接口级移植，纯脚本）
+# ============================================================================
+# 依据 docs/Python兼容路线图.md Phase B。覆盖：hexlify/unhexlify、a2b_base64/
+# b2a_base64、crc32/crc_hqx、a2b_qp/b2a_qp、a2b_uu/b2a_uu、Error/Incomplete。
+# base64 热路径复用 stdlib/base64.pyl（其底座为 _base64）；只收 bytes/bytearray
+# 或 ASCII str（解码侧）。偏差记入 docs/已知问题.md。
+# ============================================================================
+import base64 as _b64
+import zlib as _zlib
+
+__all__ = ['Error', 'Incomplete', 'hexlify', 'b2a_hex', 'unhexlify', 'a2b_hex',
+           'a2b_base64', 'b2a_base64', 'a2b_qp', 'b2a_qp', 'a2b_uu', 'b2a_uu',
+           'crc32', 'crc_hqx']
+
+
+class Error(ValueError):
+    pass
+
+
+class Incomplete(Error):
+    pass
+
+
+def _as_bytes(data):
+    if isinstance(data, bytes):
+        return data
+    if isinstance(data, bytearray):
+        return bytes(data)
+    raise TypeError('a bytes-like object is required, not \'%s\'' %
+                    (type(data).__name__,))
+
+
+def _decode_bytes(data):
+    if isinstance(data, (bytes, bytearray)):
+        return bytes(data)
+    if isinstance(data, str):
+        return data.encode('ascii')
+    raise TypeError('argument should be a bytes-like object or ASCII string, not \'%s\'' %
+                    (type(data).__name__,))
+
+
+def hexlify(data, sep=None, bytes_per_sep=1):
+    raw = _as_bytes(data).hex()
+    if sep is None:
+        return raw.encode('ascii')
+    if isinstance(sep, str):
+        sp = sep
+    elif isinstance(sep, (bytes, bytearray)):
+        if len(sep) != 1:
+            raise ValueError('sep must be length 1.')
+        sp = bytes(sep).decode('ascii')
+    else:
+        raise TypeError('sep must be None or a one-byte string')
+    n = bytes_per_sep
+    if n < 0:
+        n = -n
+    if n == 0:
+        raise ValueError('bytes_per_sep cannot be zero')
+    pairs = []
+    i = 0
+    while i < len(raw):
+        pairs.append(raw[i:i + 2])
+        i = i + 2
+    if not pairs:
+        return b''
+    if bytes_per_sep > 0:
+        groups = []
+        i = 0
+        while i < len(pairs):
+            groups.append(''.join(pairs[i:i + n]))
+            i = i + n
+        return sp.join(groups).encode('ascii')
+    first = len(pairs) % n
+    if first == 0:
+        first = n
+    groups = [''.join(pairs[:first])]
+    i = first
+    while i < len(pairs):
+        groups.append(''.join(pairs[i:i + n]))
+        i = i + n
+    return sp.join(groups).encode('ascii')
+
+
+b2a_hex = hexlify
+
+
+def unhexlify(data):
+    s = _decode_bytes(data)
+    if len(s) % 2 != 0:
+        raise Error('Odd-length string')
+    try:
+        return bytes.fromhex(s.decode('ascii'))
+    except ValueError:
+        raise Error('Non-hexadecimal digit found')
+
+
+a2b_hex = unhexlify
+
+
+def a2b_base64(data, strict_mode=False):
+    s = _decode_bytes(data)
+    try:
+        if strict_mode:
+            return _b64.b64decode(s, validate=True)
+        return _b64.b64decode(s, validate=False)
+    except Error:
+        raise
+    except ValueError as e:
+        raise Error(str(e))
+
+
+def b2a_base64(data, *, newline=True):
+    out = _b64.b64encode(_as_bytes(data))
+    if newline:
+        out = out + b'\n'
+    return out
+
+
+def crc32(data, crc=0):
+    return _zlib.crc32(_as_bytes(data), crc)
+
+
+def crc_hqx(data, crc):
+    v = crc & 0xffff
+    for b in _as_bytes(data):
+        v = v ^ (b << 8)
+        for _ in range(8):
+            if v & 0x8000:
+                v = ((v << 1) ^ 0x1021) & 0xffff
+            else:
+                v = (v << 1) & 0xffff
+    return v
+
+
+def b2a_qp(data, quotetabs=False, istext=True, header=False):
+    src = _as_bytes(data)
+    out = bytearray()
+    col = 0
+    n = len(src)
+    i = 0
+    while i < n:
+        b = src[i]
+        if b == 0x0a and istext and not header:
+            out.append(b)
+            col = 0
+            i = i + 1
+            continue
+        if b == 0x20 or b == 0x09:
+            at_end = (i + 1 == n) or (istext and not header and src[i + 1] == 0x0a)
+            enc = quotetabs or at_end
+        else:
+            enc = (b == 0x3d or b < 0x21 or b > 0x7e)
+        if enc:
+            piece = ('=%02X' % (b,)).encode('ascii')
+        else:
+            piece = bytes([b])
+        if col + len(piece) > 72:
+            out = out + b'=\n'
+            col = 0
+        out = out + piece
+        col = col + len(piece)
+        i = i + 1
+    return bytes(out)
+
+
+def a2b_qp(data, header=False):
+    src = _decode_bytes(data)
+    out = bytearray()
+    i = 0
+    n = len(src)
+    while i < n:
+        b = src[i]
+        if b == 0x3d:  # '='
+            if i + 1 < n and src[i + 1] == 0x0a:
+                i = i + 2
+                continue
+            if i + 2 < n:
+                try:
+                    v = int(src[i + 1:i + 3].decode('ascii'), 16)
+                    out.append(v)
+                    i = i + 3
+                    continue
+                except ValueError:
+                    pass
+            raise Error('Incomplete or invalid multibyte sequence')
+        if b == 0x5f and header:
+            out.append(0x20)
+        else:
+            out.append(b)
+        i = i + 1
+    return bytes(out)
+
+
+def b2a_uu(data, *, backtick=False):
+    src = _as_bytes(data)
+    out = bytearray()
+    i = 0
+    n = len(src)
+    base = 96 if backtick else 32
+    while i < n:
+        chunk = src[i:i + 45]
+        i = i + 45
+        out.append(base + len(chunk))
+        j = 0
+        while j < len(chunk):
+            v = chunk[j] << 16
+            if j + 1 < len(chunk):
+                v = v | (chunk[j + 1] << 8)
+                if j + 2 < len(chunk):
+                    v = v | chunk[j + 2]
+            for k in range(4):
+                out.append(base + ((v >> (18 - 6 * k)) & 0x3f))
+            j = j + 3
+        out.append(0x0a)
+    return bytes(out)
+
+
+def a2b_uu(data):
+    src = _decode_bytes(data)
+    if len(src) == 0:
+        raise Error('Illegal char')
+    line = src
+    if line[-1:] == b'\n':
+        line = line[:-1]
+    if len(line) == 0:
+        return b''
+    base = 96 if line[0] >= 96 else 32
+    ln = (line[0] - base) & 0x3f
+    out = bytearray()
+    i = 1
+    while len(out) < ln:
+        if i + 4 > len(line):
+            raise Error('Incomplete input')
+        vals = []
+        for k in range(4):
+            c = line[i + k] - base
+            if c < 0 or c > 0x3f:
+                raise Error('Illegal char')
+            vals.append(c)
+        v = (vals[0] << 18) | (vals[1] << 12) | (vals[2] << 6) | vals[3]
+        out.append((v >> 16) & 0xff)
+        if len(out) < ln:
+            out.append((v >> 8) & 0xff)
+        if len(out) < ln:
+            out.append(v & 0xff)
+        i = i + 4
+    return bytes(out[:ln])

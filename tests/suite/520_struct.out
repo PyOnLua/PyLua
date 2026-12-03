@@ -1,0 +1,25 @@
+8 8 2 4 4 5 8 12
+6100000001000000
+0000c03f00000000000002c0
+(1.5, -2.25)
+e 0.0 0000 0.0
+e 1.0 003c 1.0
+e -2.0 00c0 -2.0
+e 1.5 003e 1.5
+e 65504.0 ff7b 65504.0
+e inf 007c inf
+61626300 (b'abc\x00',)
+00 0361626300 (b'abc',)
+fffffffe (-2,)
+0201000000000000 ffffffffffffffff
+015a (True, b'Z')
+fffffefffffffdfffffffffffffffcfffffffffffffffbffffffffffffffffffffffffffffff
+(-1, 255, -2, 65535, -3, 4294967295, -4, 4294967295, -5, 18446744073709551615)
+00000000020100000000000000000000 (258,)
+[(1,), (2,), (3,)]
+4 <i
+error
+error
+error
+error
+STRUCT OK
