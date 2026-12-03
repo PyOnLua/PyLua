@@ -3215,7 +3215,11 @@ enum : uint8_t {
   FW_EQ, FW_LT, FW_LE, FW_GT, FW_GE, FW_HASH,
   FW_ARITH, FW_RARITH,     // 二元运算（aop = Op）：self 在左 / self 在右
   FW_NEW_EMPTY, FW_NEW_TUPLE,  // __new__(cls) / __new__(cls[, iterable])
-  FW_INIT_FILL            // __init__(self, *args, **kw)：由构造实参填充载荷
+  FW_NEW_VALUE,            // __new__(cls, *args)：标量内建子类（str/bytes/bytearray/int/float）
+  FW_INIT_FILL,            // __init__(self, *args, **kw)：由构造实参填充载荷
+  FW_INIT_NOOP,            // __init__(self, *args, **kw)：标量载荷已由 __new__ 填好
+  FW_STR, FW_BOOL,         // __str__ / __bool__：返回载荷的 str / 真值
+  FW_PAYLOAD               // __int__/__float__/__index__：直接返回载荷
 };
 // 槽位描述符（编译期常量表的一项；Native.user 指向它）
 struct SlotDesc { uint8_t fw; uint8_t kind; uint8_t aop; const char* name; };
@@ -3263,7 +3267,12 @@ static Value payload_new(VM& vm, const SlotDesc* sd, uint32_t args_base, int nar
               cls && cls->name ? cls->name->data : "?",
               cls && cls->name ? cls->name->data : "?", bn);
   Value payload;
-  if (sd->fw == FW_NEW_TUPLE) {
+  if (sd->fw == FW_NEW_VALUE) {
+    // 标量内建：把 (cls, *args) 去掉 cls 后交给基类型构造器
+    Value base = v_ptrv(bt);
+    uint32_t n = nargs > 1 ? (uint32_t)(nargs - 1) : 0;
+    payload = pyl_call(vm, base, n ? vm.co->stack + args_base + 1 : nullptr, n);
+  } else if (sd->fw == FW_NEW_TUPLE) {
     if (nargs > 2) pyl_error(vm, EXC_TYPE, "tuple expected at most 1 argument, got %d", nargs - 1);
     Rooted<List*> items(vm, pyl_new_list(vm));
     if (nargs == 2) {
@@ -3332,7 +3341,8 @@ static Value slot_forward(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Native* n = (Native*)v_ptr(cv);
   const SlotDesc* sd = (const SlotDesc*)n->user;
   const char* nm = n->name ? n->name->data : "?";
-  if (sd->fw == FW_NEW_EMPTY || sd->fw == FW_NEW_TUPLE) return payload_new(vm, sd, args_base, nargs);
+  if (sd->fw == FW_NEW_EMPTY || sd->fw == FW_NEW_TUPLE || sd->fw == FW_NEW_VALUE)
+    return payload_new(vm, sd, args_base, nargs);
   auto need = [&](int k) {  // 除 self 外的实参个数
     if (nargs != k)
       pyl_error(vm, EXC_TYPE, "descriptor '%s' of '%s' object needs %d argument%s", nm,
@@ -3346,6 +3356,7 @@ static Value slot_forward(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   }
   Value self = ARG(0);
   if (sd->fw == FW_INIT_FILL) return payload_init_fill(vm, sd, args_base, nargs, kw);
+  if (sd->fw == FW_INIT_NOOP) return VAL_NONE;
   Value p;
   // frozenset 本身的只读方法（__len__/__contains__/…）：self 即载荷（frozen set 不可变、且不可继承）
   if (sd->kind == PK_SET && v_is_ptr(self) && v_ptr(self)->tt == T_SET &&
@@ -3360,6 +3371,9 @@ static Value slot_forward(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     case FW_SETITEM: need(3); pyl_setitem(vm, p, ARG(1), ARG(2)); return VAL_NONE;
     case FW_DELITEM: need(2); pyl_delitem(vm, p, ARG(1)); return VAL_NONE;
     case FW_REPR: return v_ptrv(pyl_repr(vm, p));
+    case FW_STR: return v_ptrv(pyl_strvalue(vm, p));
+    case FW_BOOL: return v_truthy_raw(p) ? VAL_TRUE : VAL_FALSE;
+    case FW_PAYLOAD: return p;
     case FW_REPR_NAMED: {
       Str* r = pyl_repr(vm, p);
       if (!v_is_ptr(self) || v_ptr(self)->tt != T_INSTANCE) return v_ptrv(r);
@@ -3494,10 +3508,82 @@ static void rt_register_payload_types(VM& vm) {
       SLOT(PK_SET, FW_ARITH, OP_BAND, "__and__"), SLOT(PK_SET, FW_RARITH, OP_BAND, "__rand__"),
       SLOT(PK_SET, FW_ARITH, OP_BOR, "__or__"), SLOT(PK_SET, FW_RARITH, OP_BOR, "__ror__"),
       SLOT(PK_SET, FW_ARITH, OP_SUB, "__sub__"), SLOT(PK_SET, FW_RARITH, OP_SUB, "__rsub__"),
-      SLOT(PK_SET, FW_ARITH, OP_BXOR, "__xor__"), SLOT(PK_SET, FW_RARITH, OP_BXOR, "__rxor__")};
-#undef SLOT
+      SLOT(PK_SET, FW_ARITH, OP_BXOR, "__xor__"), SLOT(PK_SET, FW_RARITH, OP_BXOR, "__rxor__"),
+
+      // 标量内建子类：str / bytes / bytearray / int / float
+      SLOT(PK_STR, FW_NEW_VALUE, 0, "__new__"), SLOT(PK_STR, FW_INIT_NOOP, 0, "__init__"),
+      SLOT(PK_STR, FW_LEN, 0, "__len__"), SLOT(PK_STR, FW_GETITEM, 0, "__getitem__"),
+      SLOT(PK_STR, FW_ITER, 0, "__iter__"), SLOT(PK_STR, FW_CONTAINS, 0, "__contains__"),
+      SLOT(PK_STR, FW_REPR, 0, "__repr__"), SLOT(PK_STR, FW_STR, 0, "__str__"),
+      SLOT(PK_STR, FW_EQ, 0, "__eq__"), SLOT(PK_STR, FW_LT, 0, "__lt__"),
+      SLOT(PK_STR, FW_LE, 0, "__le__"), SLOT(PK_STR, FW_GT, 0, "__gt__"),
+      SLOT(PK_STR, FW_GE, 0, "__ge__"),
+      SLOT(PK_STR, FW_ARITH, OP_ADD, "__add__"), SLOT(PK_STR, FW_RARITH, OP_ADD, "__radd__"),
+      SLOT(PK_STR, FW_ARITH, OP_MUL, "__mul__"), SLOT(PK_STR, FW_RARITH, OP_MUL, "__rmul__"),
+
+      SLOT(PK_BYTES, FW_NEW_VALUE, 0, "__new__"), SLOT(PK_BYTES, FW_INIT_NOOP, 0, "__init__"),
+      SLOT(PK_BYTES, FW_LEN, 0, "__len__"), SLOT(PK_BYTES, FW_GETITEM, 0, "__getitem__"),
+      SLOT(PK_BYTES, FW_ITER, 0, "__iter__"), SLOT(PK_BYTES, FW_CONTAINS, 0, "__contains__"),
+      SLOT(PK_BYTES, FW_REPR, 0, "__repr__"), SLOT(PK_BYTES, FW_STR, 0, "__str__"),
+      SLOT(PK_BYTES, FW_EQ, 0, "__eq__"), SLOT(PK_BYTES, FW_LT, 0, "__lt__"),
+      SLOT(PK_BYTES, FW_LE, 0, "__le__"), SLOT(PK_BYTES, FW_GT, 0, "__gt__"),
+      SLOT(PK_BYTES, FW_GE, 0, "__ge__"),
+      SLOT(PK_BYTES, FW_ARITH, OP_ADD, "__add__"), SLOT(PK_BYTES, FW_RARITH, OP_ADD, "__radd__"),
+      SLOT(PK_BYTES, FW_ARITH, OP_MUL, "__mul__"), SLOT(PK_BYTES, FW_RARITH, OP_MUL, "__rmul__"),
+
+      SLOT(PK_BYTEARRAY, FW_NEW_VALUE, 0, "__new__"), SLOT(PK_BYTEARRAY, FW_INIT_NOOP, 0, "__init__"),
+      SLOT(PK_BYTEARRAY, FW_LEN, 0, "__len__"), SLOT(PK_BYTEARRAY, FW_GETITEM, 0, "__getitem__"),
+      SLOT(PK_BYTEARRAY, FW_SETITEM, 0, "__setitem__"), SLOT(PK_BYTEARRAY, FW_DELITEM, 0, "__delitem__"),
+      SLOT(PK_BYTEARRAY, FW_ITER, 0, "__iter__"), SLOT(PK_BYTEARRAY, FW_CONTAINS, 0, "__contains__"),
+      SLOT(PK_BYTEARRAY, FW_REPR, 0, "__repr__"), SLOT(PK_BYTEARRAY, FW_STR, 0, "__str__"),
+      SLOT(PK_BYTEARRAY, FW_EQ, 0, "__eq__"),
+      SLOT(PK_BYTEARRAY, FW_ARITH, OP_ADD, "__add__"), SLOT(PK_BYTEARRAY, FW_RARITH, OP_ADD, "__radd__"),
+      SLOT(PK_BYTEARRAY, FW_ARITH, OP_MUL, "__mul__"), SLOT(PK_BYTEARRAY, FW_RARITH, OP_MUL, "__rmul__"),
+
+      SLOT(PK_INT, FW_NEW_VALUE, 0, "__new__"), SLOT(PK_INT, FW_INIT_NOOP, 0, "__init__"),
+      SLOT(PK_INT, FW_REPR, 0, "__repr__"), SLOT(PK_INT, FW_STR, 0, "__str__"),
+      SLOT(PK_INT, FW_BOOL, 0, "__bool__"), SLOT(PK_INT, FW_EQ, 0, "__eq__"),
+      SLOT(PK_INT, FW_PAYLOAD, 0, "__int__"), SLOT(PK_INT, FW_PAYLOAD, 0, "__index__"),
+      SLOT(PK_INT, FW_LT, 0, "__lt__"), SLOT(PK_INT, FW_LE, 0, "__le__"),
+      SLOT(PK_INT, FW_GT, 0, "__gt__"), SLOT(PK_INT, FW_GE, 0, "__ge__"),
+      SLOT(PK_INT, FW_ARITH, OP_ADD, "__add__"), SLOT(PK_INT, FW_RARITH, OP_ADD, "__radd__"),
+      SLOT(PK_INT, FW_ARITH, OP_SUB, "__sub__"), SLOT(PK_INT, FW_RARITH, OP_SUB, "__rsub__"),
+      SLOT(PK_INT, FW_ARITH, OP_MUL, "__mul__"), SLOT(PK_INT, FW_RARITH, OP_MUL, "__rmul__"),
+      SLOT(PK_INT, FW_ARITH, OP_DIV, "__truediv__"), SLOT(PK_INT, FW_RARITH, OP_DIV, "__rtruediv__"),
+      SLOT(PK_INT, FW_ARITH, OP_IDIV, "__floordiv__"), SLOT(PK_INT, FW_RARITH, OP_IDIV, "__rfloordiv__"),
+      SLOT(PK_INT, FW_ARITH, OP_MOD, "__mod__"), SLOT(PK_INT, FW_RARITH, OP_MOD, "__rmod__"),
+      SLOT(PK_INT, FW_ARITH, OP_POW, "__pow__"), SLOT(PK_INT, FW_RARITH, OP_POW, "__rpow__"),
+
+      SLOT(PK_FLOAT, FW_NEW_VALUE, 0, "__new__"), SLOT(PK_FLOAT, FW_INIT_NOOP, 0, "__init__"),
+      SLOT(PK_FLOAT, FW_REPR, 0, "__repr__"), SLOT(PK_FLOAT, FW_STR, 0, "__str__"),
+      SLOT(PK_FLOAT, FW_BOOL, 0, "__bool__"), SLOT(PK_FLOAT, FW_EQ, 0, "__eq__"),
+      SLOT(PK_FLOAT, FW_PAYLOAD, 0, "__float__"),
+      SLOT(PK_FLOAT, FW_LT, 0, "__lt__"), SLOT(PK_FLOAT, FW_LE, 0, "__le__"),
+      SLOT(PK_FLOAT, FW_GT, 0, "__gt__"), SLOT(PK_FLOAT, FW_GE, 0, "__ge__"),
+      SLOT(PK_FLOAT, FW_ARITH, OP_ADD, "__add__"), SLOT(PK_FLOAT, FW_RARITH, OP_ADD, "__radd__"),
+      SLOT(PK_FLOAT, FW_ARITH, OP_SUB, "__sub__"), SLOT(PK_FLOAT, FW_RARITH, OP_SUB, "__rsub__"),
+      SLOT(PK_FLOAT, FW_ARITH, OP_MUL, "__mul__"), SLOT(PK_FLOAT, FW_RARITH, OP_MUL, "__rmul__"),
+      SLOT(PK_FLOAT, FW_ARITH, OP_DIV, "__truediv__"), SLOT(PK_FLOAT, FW_RARITH, OP_DIV, "__rtruediv__"),
+      SLOT(PK_FLOAT, FW_ARITH, OP_IDIV, "__floordiv__"), SLOT(PK_FLOAT, FW_RARITH, OP_IDIV, "__rfloordiv__"),
+      SLOT(PK_FLOAT, FW_ARITH, OP_MOD, "__mod__"), SLOT(PK_FLOAT, FW_RARITH, OP_MOD, "__rmod__"),
+      SLOT(PK_FLOAT, FW_ARITH, OP_POW, "__pow__"), SLOT(PK_FLOAT, FW_RARITH, OP_POW, "__rpow__")};
   for (const SlotDesc& sd : SLOTS)
     pyl_reg_native(vm, vm.prim_types[sd.kind]->dict, sd.name, slot_forward, (void*)&sd);
+  // u32str 与 str 的 dunder 面保持一致（u32str 不可继承，只为 dir() 集合相等；
+  // 槽位本身经 payload_self 也支持裸 u32str）
+  static const SlotDesc U32_SLOTS[] = {
+      SLOT(PK_U32STR, FW_NEW_VALUE, 0, "__new__"), SLOT(PK_U32STR, FW_INIT_NOOP, 0, "__init__"),
+      SLOT(PK_U32STR, FW_LEN, 0, "__len__"), SLOT(PK_U32STR, FW_GETITEM, 0, "__getitem__"),
+      SLOT(PK_U32STR, FW_ITER, 0, "__iter__"), SLOT(PK_U32STR, FW_CONTAINS, 0, "__contains__"),
+      SLOT(PK_U32STR, FW_REPR, 0, "__repr__"), SLOT(PK_U32STR, FW_STR, 0, "__str__"),
+      SLOT(PK_U32STR, FW_EQ, 0, "__eq__"), SLOT(PK_U32STR, FW_LT, 0, "__lt__"),
+      SLOT(PK_U32STR, FW_LE, 0, "__le__"), SLOT(PK_U32STR, FW_GT, 0, "__gt__"),
+      SLOT(PK_U32STR, FW_GE, 0, "__ge__"),
+      SLOT(PK_U32STR, FW_ARITH, OP_ADD, "__add__"), SLOT(PK_U32STR, FW_RARITH, OP_ADD, "__radd__"),
+      SLOT(PK_U32STR, FW_ARITH, OP_MUL, "__mul__"), SLOT(PK_U32STR, FW_RARITH, OP_MUL, "__rmul__")};
+  for (const SlotDesc& sd : U32_SLOTS)
+    pyl_reg_native(vm, vm.prim_types[PK_U32STR]->dict, sd.name, slot_forward, (void*)&sd);
+#undef SLOT
   // dict / list / set 不可哈希（CPython：类型上的 __hash__ 是 None）
   static const PrimKind NO_HASH[] = {PK_DICT, PK_LIST, PK_SET};
   for (PrimKind k : NO_HASH)
@@ -3516,7 +3602,8 @@ static void rt_register_payload_types(VM& vm) {
   for (const SlotDesc& sd : FSET)
     pyl_reg_native(vm, vm.frozenset_type->dict, sd.name, slot_forward, (void*)&sd);
   // 方法表里的每个方法一个蹦床
-  static const PrimKind KINDS[] = {PK_DICT, PK_LIST, PK_TUPLE, PK_SET};
+  static const PrimKind KINDS[] = {PK_DICT, PK_LIST, PK_TUPLE, PK_SET,
+                                    PK_STR, PK_BYTES, PK_BYTEARRAY, PK_INT, PK_FLOAT};
   for (PrimKind k : KINDS) {
     Dict* mt = vm.method_tables[k];
     for (uint32_t i = 0; i < mt->esize; i++) {
@@ -3663,7 +3750,6 @@ void rt_register_methods(VM& vm) {
   reg_method(vm, PK_SLICE, "indices", m_slice_indices);  // slice 一等类型化轮
   pyl_reg_native(vm, vm.prim_types[PK_SLICE]->dict, "indices", m_slice_indices);
   // 内建继承：槽位转发器 + 方法蹦床挂进 dict / list / tuple / set 的类字典（须在上面四种方法表登记完之后——蹦床按名从方法表取真身）
-  rt_register_payload_types(vm);
 
   reg_method(vm, PK_STR, "encode", m_str_encode);
   reg_method(vm, PK_STR, "isidentifier", m_str_isidentifier);
@@ -3743,6 +3829,8 @@ void rt_register_methods(VM& vm) {
 
   // u32str 方法表
   rt_register_u32str_methods(vm);
+  // 内建继承（含标量 str/bytes/bytearray/int/float）：须在所有方法表登记完之后
+  rt_register_payload_types(vm);
 }
 
 }  // namespace pyl

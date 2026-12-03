@@ -1396,15 +1396,17 @@ uint64_t pyl_hash(VM& vm, Value v) {
     case T_INSTANCE: {
       Instance* in = (Instance*)o;
       Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_HASH));
-      // 内建载荷：tuple 子类取载荷的哈希——与等值的裸元组同哈希（相等比较按载荷，等值必等哈希）
+      if (f == VAL_NONE)  // __hash__ = None：类不可哈希（CPython 惯用法；先于载荷判定）
+        pyl_error(vm, EXC_TYPE, "unhashable type: '%s'",
+                  in->type->name ? in->type->name->data : "?");
+      // 内建载荷：不可变标量/元组子类取载荷哈希——与等值裸值同哈希（相等比较按载荷）
       if (in->payload != VAL_UNDEF && !(v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION)) {
-        if (in->type->payload_kind == PK_TUPLE) return pyl_hash(vm, in->payload);
+        uint8_t pk = in->type->payload_kind;
+        if (pk == PK_TUPLE || pk == PK_STR || pk == PK_BYTES || pk == PK_INT || pk == PK_FLOAT)
+          return pyl_hash(vm, in->payload);
         pyl_error(vm, EXC_TYPE, "unhashable type: '%s'",
                   in->type->name ? in->type->name->data : "?");
       }
-      if (f == VAL_NONE)  // __hash__ = None：类不可哈希（CPython 惯用法）
-        pyl_error(vm, EXC_TYPE, "unhashable type: '%s'",
-                  in->type->name ? in->type->name->data : "?");
       if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
         // 传不钉：v 只作为实参传给 pyl_call（入口先压栈成根），调用后不再解引用——无需 pin
         Value r = pyl_call(vm, f, &v, 1);
@@ -1557,6 +1559,9 @@ bool pyl_eq(VM& vm, Value a, Value b) {
     if (v_is_double(a)) return v_dbl(a) == v_dbl(b);  // NaN!=NaN；0.0==-0.0 由位模式不同进入数值比较
     return true;
   }
+  // 内建载荷：先换成裸值再做数值/容器快路（脚本 __eq__ 存在时保留实例）
+  a = payload_for_eq(vm, a);
+  b = payload_for_eq(vm, b);
   bool an = v_is_num(a), bn = v_is_num(b);
   if (an && bn) {
     int64_t ia, ib;
@@ -1806,7 +1811,9 @@ static inline Value payload_for_order(VM& vm, Value v, bool sets) {
   if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) {
     Instance* in = (Instance*)v_ptr(v);
     uint8_t pk = in->type->payload_kind;
-    bool want = sets ? pk == PK_SET : (pk == PK_LIST || pk == PK_TUPLE);
+    bool want = sets ? pk == PK_SET
+                     : (pk == PK_LIST || pk == PK_TUPLE || pk == PK_STR ||
+                        pk == PK_BYTES || pk == PK_BYTEARRAY || pk == PK_INT || pk == PK_FLOAT);
     if (want && in->payload != VAL_UNDEF) {
       for (Rid rid : {RID_LT, RID_LE, RID_GT, RID_GE}) {
         Value f = type_find_attr(vm, in->type, pyl_rstr(vm, rid));
@@ -1876,6 +1883,9 @@ int pyl_cmp(VM& vm, Value a, Value b, uint8_t cmpop) {
     if (v_is_decimal(o) || v_is_int_kind(vm, o) || v_is_bigint(o) || v_is_double(o))
       return dec_cmp_values(vm, a, b);
   }
+  // 内建载荷：先换成裸值再做数值/字节/字符串快路（类 MRO 上有脚本比较 dunder 时保留实例）
+  a = payload_for_order(vm, a, false);
+  b = payload_for_order(vm, b, false);
   bool an = v_is_num(a), bn = v_is_num(b);
   if (an && bn) {
     if (v_is_double(a) && v_is_double(b)) {
@@ -1928,9 +1938,6 @@ int pyl_cmp(VM& vm, Value a, Value b, uint8_t cmpop) {
   }
   // bytes/bytearray 全序（跨类型可比，CPython 一致）；与 str 不可比 → 落到下方 TypeError
   if (v_is_byteslike(a) && v_is_byteslike(b)) return bytes_content_cmp(a, b);
-  // 内建载荷：类 MRO 上没有脚本定义的比较 dunder 时按载荷比较（与裸值同序）。
-  a = payload_for_order(vm, a, false);
-  b = payload_for_order(vm, b, false);
   if (v_is_ptr(a) && v_is_ptr(b) && v_ptr(a)->tt == v_ptr(b)->tt) {
     switch (v_ptr(a)->tt) {
       case T_STR: {
