@@ -7,5 +7,6 @@ True True
 False
 tmp b'tmp'
 True
-mkstemp unsupported
+True True
+b'q'
 TEMPFILE OK

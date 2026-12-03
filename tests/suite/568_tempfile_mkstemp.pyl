@@ -1,0 +1,30 @@
+import os
+import tempfile
+
+fd, name = tempfile.mkstemp(suffix='.txt', prefix='p1_', dir='.')
+print(isinstance(fd, int), os.path.exists(name), name.endswith('.txt'),
+      os.path.basename(name).startswith('p1_'))
+print(os.write(fd, b'hello'))
+os.lseek(fd, 0, os.SEEK_SET)
+print(os.read(fd, 5))
+os.close(fd)
+
+f = open(name, 'rb')
+print(f.read())
+f.close()
+
+fd2, name2 = tempfile.mkstemp()
+with os.fdopen(fd2, 'wb') as f:
+    f.write(b'abc')
+f = open(name2, 'rb')
+print(f.read())
+f.close()
+
+try:
+    os.open(name, os.O_CREAT | os.O_EXCL | os.O_RDWR)
+except FileExistsError:
+    print('exists')
+
+os.remove(name)
+os.remove(name2)
+print('done')

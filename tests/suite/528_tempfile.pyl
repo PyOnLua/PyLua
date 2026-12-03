@@ -1,6 +1,5 @@
 # 528_tempfile — 临时文件/目录（CPython 3.15 Lib/tempfile.py 接口级移植）。
-# 临时名不可预知，故输出为结构断言而非路径；mkstemp 依赖原生 fd 底座，本仓
-# 报 NotImplementedError（已知偏差）。
+# 临时名不可预知，故输出为结构断言而非路径；mkstemp 经 os.open 返回真实 fd。
 import os
 import tempfile
 
@@ -29,9 +28,12 @@ print(os.path.exists(p))
 print(tempfile.gettempprefix(), tempfile.gettempprefixb())
 print(tempfile.TMP_MAX > 0)
 
-try:
-    tempfile.mkstemp()
-    print('mkstemp no-error')
-except NotImplementedError:
-    print('mkstemp unsupported')
+fd, name = tempfile.mkstemp()
+print(isinstance(fd, int), os.path.exists(name))
+os.write(fd, b'q')
+os.close(fd)
+f = open(name, 'rb')
+print(f.read())
+f.close()
+os.remove(name)
 print('TEMPFILE OK')
