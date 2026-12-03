@@ -10,9 +10,12 @@
 # sys.exc_info() 文本快照；`main()` 的 exit=True 抛 SystemExit（未捕获时顶层按 code 退出）。
 # ============================================================================
 import difflib
+import fnmatch
+import os
 import re
 import sys
 import time
+import types as _types
 
 __all__ = ['TestResult', 'TestCase', 'TestSuite', 'TextTestRunner',
            'TextTestResult', 'TestLoader', 'FunctionTestCase', 'main',
@@ -452,6 +455,28 @@ class TestLoader:
     def loadTestsFromNames(self, names, module=None):
         return self.suiteClass([self.loadTestsFromName(n, module) for n in names])
 
+    def discover(self, start_dir, pattern='test*.py', top_level_dir=None):
+        if top_level_dir is None:
+            top_level_dir = start_dir
+        if top_level_dir not in sys.path:
+            sys.path.insert(0, top_level_dir)
+        import importlib
+        suite = self.suiteClass()
+        for dirpath, dirnames, filenames in os.walk(start_dir):
+            for fn in sorted(filenames):
+                if not (fnmatch.fnmatch(fn, pattern) or
+                        (pattern.endswith('.py') and fnmatch.fnmatch(fn, pattern + 'l'))):
+                    continue
+                path = os.path.join(dirpath, fn)
+                rel = os.path.relpath(path, top_level_dir)
+                stem = rel[:-4] if rel.endswith('.pyl') else rel[:-3]
+                modname = stem.replace(os.sep, '.')
+                if modname.endswith('.__init__'):
+                    modname = modname[:-9]
+                mod = importlib.import_module(modname)
+                suite.addTests(self.loadTestsFromModule(mod))
+        return suite
+
 
 defaultTestLoader = TestLoader()
 
@@ -556,3 +581,329 @@ def main(module=None, argv=None, verbosity=1, exit=True, failfast=False):
     if exit:
         sys.exit(0 if result.wasSuccessful() else 1)
     return result
+
+
+# ---- unittest.mock（接口级：Mock/MagicMock/patch/mock_open） ----
+_DEFAULT = object()
+
+
+class _Sentinel:
+    def __init__(self, name):
+        self._name = name
+
+    def __getattr__(self, name):
+        return _Sentinel(self._name + '.' + name)
+
+    def __repr__(self):
+        return self._name
+
+
+sentinel = _Sentinel('sentinel')
+
+
+class _Any:
+    def __eq__(self, other):
+        return True
+
+    def __ne__(self, other):
+        return False
+
+    def __repr__(self):
+        return 'ANY'
+
+
+ANY = _Any()
+
+
+class _Call:
+    def __init__(self, name, args, kwargs):
+        self.name = name
+        self.args = tuple(args)
+        self.kwargs = dict(kwargs)
+
+    def __eq__(self, other):
+        if not isinstance(other, _Call):
+            return False
+        return (self.name == other.name and self.args == other.args and
+                self.kwargs == other.kwargs)
+
+    def __ne__(self, other):
+        return not self.__eq__(other)
+
+    def __repr__(self):
+        bits = [repr(a) for a in self.args]
+        bits += ['%s=%r' % (k, v) for k, v in self.kwargs.items()]
+        return ('call' if not self.name else 'call.' + self.name) + '(' + ', '.join(bits) + ')'
+
+
+class _CallFactory:
+    def __call__(self, *args, **kwargs):
+        return _Call('', args, kwargs)
+
+    def __getattr__(self, name):
+        def _make(*args, **kwargs):
+            return _Call(name, args, kwargs)
+        return _make
+
+
+call = _CallFactory()
+
+
+class Mock:
+    def __init__(self, spec=None, return_value=_DEFAULT, side_effect=None, **kwargs):
+        self._mock_children = {}
+        self._mock_name = None
+        self._mock_parent = None
+        self._mock_return_value = return_value
+        self._mock_side_effect = side_effect
+        self.called = False
+        self.call_count = 0
+        self.call_args = None
+        self.call_args_list = []
+        self.method_calls = []
+        self.mock_calls = []
+        for k, v in kwargs.items():
+            setattr(self, k, v)
+
+    def _get_child(self, name):
+        ch = self._mock_children.get(name)
+        if ch is None:
+            ch = Mock()
+            ch._mock_name = name
+            ch._mock_parent = self
+            self._mock_children[name] = ch
+        return ch
+
+    def __getattr__(self, name):
+        if name.startswith('_mock_') or name in ('called', 'call_count',
+                                                 'call_args', 'call_args_list',
+                                                 'method_calls', 'mock_calls'):
+            raise AttributeError(name)
+        return self._get_child(name)
+
+    @property
+    def return_value(self):
+        if self._mock_return_value is _DEFAULT:
+            self._mock_return_value = Mock()
+        return self._mock_return_value
+
+    @return_value.setter
+    def return_value(self, value):
+        self._mock_return_value = value
+
+    @property
+    def side_effect(self):
+        return self._mock_side_effect
+
+    @side_effect.setter
+    def side_effect(self, value):
+        self._mock_side_effect = value
+
+    def __call__(self, *args, **kwargs):
+        self.called = True
+        self.call_count += 1
+        c = _Call('', args, kwargs)
+        self.call_args = c
+        self.call_args_list.append(c)
+        if self._mock_parent is not None:
+            pc = _Call(self._mock_name or '', args, kwargs)
+            self._mock_parent.method_calls.append(pc)
+            self._mock_parent.mock_calls.append(pc)
+        se = self._mock_side_effect
+        if se is not None:
+            if isinstance(se, BaseException):
+                raise se
+            if callable(se):
+                r = se(*args, **kwargs)
+                if r is not _DEFAULT:
+                    return r
+        return self.return_value
+
+    def assert_called(self):
+        if not self.called:
+            raise AssertionError('Expected mock to have been called.')
+
+    def assert_not_called(self):
+        if self.called:
+            raise AssertionError('Expected mock not to have been called.')
+
+    def assert_called_once(self):
+        self.assert_called()
+        if self.call_count != 1:
+            raise AssertionError('Expected mock to have been called once. Called %d times.'
+                                 % self.call_count)
+
+    def assert_called_with(self, *args, **kwargs):
+        if self.call_args != _Call('', args, kwargs):
+            raise AssertionError('Expected call %r, got %r'
+                                 % (_Call('', args, kwargs), self.call_args))
+
+    def assert_called_once_with(self, *args, **kwargs):
+        self.assert_called_once()
+        self.assert_called_with(*args, **kwargs)
+
+    def assert_has_calls(self, calls, any_order=False):
+        if any_order:
+            for c in calls:
+                if c not in self.call_args_list:
+                    raise AssertionError('Expected call %r not found' % (c,))
+            return
+        i = 0
+        for c in self.call_args_list:
+            if i < len(calls) and c == calls[i]:
+                i += 1
+        if i != len(calls):
+            raise AssertionError('Expected calls %r not found in order' % (calls,))
+
+    def reset_mock(self, visited=None):
+        self.called = False
+        self.call_count = 0
+        self.call_args = None
+        del self.call_args_list[:]
+        del self.method_calls[:]
+        del self.mock_calls[:]
+        for ch in self._mock_children.values():
+            ch.reset_mock()
+
+    def __repr__(self):
+        return '<Mock id=%d>' % id(self)
+
+
+class MagicMock(Mock):
+    def __len__(self):
+        return 0
+
+    def __iter__(self):
+        return iter([])
+
+    def __getitem__(self, key):
+        return MagicMock()
+
+    def __setitem__(self, key, value):
+        return None
+
+    def __contains__(self, item):
+        return False
+
+    def __bool__(self):
+        return True
+
+    def __enter__(self):
+        return MagicMock()
+
+    def __exit__(self, *exc):
+        return False
+
+    def __str__(self):
+        return '<MagicMock id=%d>' % id(self)
+
+    def __repr__(self):
+        return self.__str__()
+
+
+class _Patch:
+    def __init__(self, obj, attr, new=_DEFAULT, kwargs=None):
+        self.obj = obj
+        self.attr = attr
+        self.new = new
+        self.kwargs = kwargs or {}
+        self.original = _DEFAULT
+        self.temp = None
+
+    def __enter__(self):
+        self.original = getattr(self.obj, self.attr, _DEFAULT)
+        self.temp = MagicMock(**self.kwargs) if self.new is _DEFAULT else self.new
+        setattr(self.obj, self.attr, self.temp)
+        return self.temp
+
+    def __exit__(self, *exc):
+        if self.original is _DEFAULT:
+            try:
+                delattr(self.obj, self.attr)
+            except AttributeError:
+                pass
+        else:
+            setattr(self.obj, self.attr, self.original)
+        return False
+
+    def start(self):
+        return self.__enter__()
+
+    def stop(self):
+        return self.__exit__(None, None, None)
+
+    def __call__(self, func):
+        def wrapper(*args, **kwargs):
+            with self:
+                return func(*args, **kwargs)
+        return wrapper
+
+
+def _resolve(target):
+    import importlib
+    modname, attr = target.rsplit('.', 1)
+    return importlib.import_module(modname), attr
+
+
+def patch(target, new=_DEFAULT, **kwargs):
+    obj, attr = _resolve(target)
+    return _Patch(obj, attr, new, kwargs)
+
+
+def _patch_object(obj, attribute, new=_DEFAULT, **kwargs):
+    return _Patch(obj, attribute, new, kwargs)
+
+
+class _PatchDict:
+    def __init__(self, mapping, values=None, clear=False):
+        self.mapping = mapping
+        self.values = values or {}
+        self.clear = clear
+        self.original = None
+
+    def __enter__(self):
+        self.original = dict(self.mapping)
+        if self.clear:
+            self.mapping.clear()
+        self.mapping.update(self.values)
+        return self.mapping
+
+    def __exit__(self, *exc):
+        self.mapping.clear()
+        self.mapping.update(self.original)
+        return False
+
+
+def _patch_dict(mapping, values=None, clear=False):
+    return _PatchDict(mapping, values, clear)
+
+
+patch.object = _patch_object
+patch.dict = _patch_dict
+
+
+def mock_open(read_data=''):
+    handle = MagicMock()
+    state = [read_data]
+
+    def _read(*args, **kwargs):
+        if state[0]:
+            data = state[0]
+            state[0] = ''
+            return data
+        return ''
+
+    handle.read.side_effect = _read
+    handle.readline.side_effect = _read
+    m = MagicMock()
+    m.return_value = handle
+    return m
+
+
+mock = _types.ModuleType('unittest.mock')
+for _k, _v in (
+        ('Mock', Mock), ('MagicMock', MagicMock), ('patch', patch),
+        ('call', call), ('ANY', ANY), ('sentinel', sentinel),
+        ('mock_open', mock_open), ('DEFAULT', _DEFAULT)):
+    setattr(mock, _k, _v)
+sys.modules['unittest.mock'] = mock
