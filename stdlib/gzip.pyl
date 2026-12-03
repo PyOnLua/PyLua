@@ -1,20 +1,39 @@
-
+# gzip —— gzip 容器读写（CPython 3.15 gzip.py 接口级移植）
+# ============================================================================
+# 容器协议 RFC 1952 在 zlib 底座上（raw deflate + 头/CRC/ISIZE）。
+# 覆盖：compress/decompress、GzipFile（filename 或 fileobj、mtime/name、
+# read/readline/readlines/seek/tell/迭代/write/close）、open 的 rb/wb/rt/wt。
+# 偏差：底层无流式 deflate/inflate 状态，GzipFile 仍是整缓冲（写侧 close 落盘）；
+# 不支持 pwd/多流之外的边角选项。单文件 embed 可用（纯脚本）。
+# ============================================================================
 import zlib
 import io
+import time
 
-_bopen = open  # capture 内建 open（须在下方 def open 之前——方法体内裸写 open 会
-               # 解析到模块级 gzip.open → 与 _GzReader/_GzWriter 无限互递归；挂死
-               # 而非爆栈（TCO 复用帧）。CPython gzip.py 同款 _builtin_open 处理）
+_bopen = open  # capture 内建 open（下方 def open 会遮蔽模块级名字）
+
 
 class BadGzipFile(Exception):
     pass
 
-def compress(data, compresslevel=9):
-    # 容器协议 RFC 1952 在 zlib 底座（wbits=31：头 10 字节 FLG=0/mtime=0/OS=255 +
-    # raw deflate + LE CRC32 + LE ISIZE）——本层零字节手术
+
+def _compress_with_mtime(data, compresslevel=9, mtime=0):
+    raw = zlib.compress(bytes(data), compresslevel, -15)
+    crc = zlib.crc32(bytes(data)) & 0xFFFFFFFF
+    n = len(data) & 0xFFFFFFFF
+    hdr = bytearray(b'\x1f\x8b\x08\x00')
+    hdr.extend(int(mtime & 0xFFFFFFFF).to_bytes(4, 'little'))
+    hdr.extend(b'\x00\xff')
+    out = bytes(hdr) + raw
+    out += crc.to_bytes(4, 'little') + n.to_bytes(4, 'little')
+    return out
+
+
+def compress(data, compresslevel=9, *, mtime=0):
     if not isinstance(data, (bytes, bytearray, memoryview)):
         raise TypeError('gzip.compress expects bytes')
-    return zlib.compress(bytes(data), compresslevel, 31)
+    return _compress_with_mtime(data, compresslevel, mtime)
+
 
 def decompress(data):
     try:
@@ -22,107 +41,202 @@ def decompress(data):
     except zlib.error as e:
         raise BadGzipFile(str(e))
 
-class _GzWrapBase:
-    """gzip 读写包装公共底座：closed 旗标（C15：公开属性——原 _closed 时 f.closed
-    即 AttributeError）+ 上下文管理样板。"""
-    def __init__(self):
-        self.closed = False
-    def __enter__(self):
-        return self
-    def __exit__(self, *e):
-        self.close()
-        return False
 
-class _GzReadBase(_GzWrapBase):
-    """读侧公共：整缓冲形态——read/readline/readlines/seek/tell/迭代全部委托 _buf
-    （BytesIO/StringIO 同形）。close 连带关闭 _buf（close 后再读按底层缓冲报错）。"""
+class _GzReadMixin:
     def readable(self):
         return True
-    def seekable(self):
-        return True  # 底座 BytesIO/StringIO 本就可 seek（整缓冲形态；CPython 文本包装同）
+
     def writable(self):
         return False
+
+    def seekable(self):
+        return True
+
     def read(self, size=-1):
         return self._buf.read(size)
+
     def readline(self, size=-1):
         return self._buf.readline(size)
+
     def readlines(self, hint=-1):
         return self._buf.readlines(hint)
+
     def seek(self, *a):
         return self._buf.seek(*a)
+
     def tell(self):
         return self._buf.tell()
+
     def __iter__(self):
-        return iter(self._buf)  # 惰性逐行：原 readlines() 会物化整份行表（双倍峰值）
-    def close(self):
-        self._buf.close()
-        self.closed = True
+        return iter(self._buf)
 
-class _GzReader(_GzReadBase):   # gzip.open('rb')：整缓冲解压，包 BytesIO（带 name）
-    def __init__(self, path):
-        _GzReadBase.__init__(self)
-        f = _bopen(path, 'rb')
-        try:
-            b = f.read()
-        finally:
-            f.close()  # 读/解码异常也不泄漏句柄
-        self.name = path
-        self._buf = io.BytesIO(decompress(b))
 
-class _GzWriter(_GzWrapBase):   # gzip.open('wb')：缓冲全量、close 一次落盘（v0.13 无流式分块）
-    def __init__(self, path, compresslevel=9):
-        _GzWrapBase.__init__(self)
-        self._path = path
-        self._lvl = compresslevel
-        self._b = bytearray()
+class _GzWriteMixin:
+    def readable(self):
+        return False
+
     def writable(self):
         return True
+
+    def seekable(self):
+        return False
+
+
+class GzipFile(_GzReadMixin):
+    """gzip 文件对象（整缓冲实现）。filename 与 fileobj 二选一。"""
+
+    def __init__(self, filename=None, mode=None, compresslevel=9,
+                 fileobj=None, mtime=None):
+        if filename is None and fileobj is None:
+            raise TypeError('GzipFile requires filename or fileobj')
+        if mode is None:
+            mode = 'rb'
+        if 'r' not in mode and 'w' not in mode and 'a' not in mode:
+            raise ValueError("Invalid mode: %r" % (mode,))
+        self.mode = mode
+        self.compresslevel = compresslevel
+        self.closed = False
+        self.filename = filename
+        self.fileobj = fileobj
+        self.myfileobj = None
+        self._own = None
+        if fileobj is None:
+            self._own = _bopen(filename, 'rb' if 'r' in mode else 'wb')
+            self.fileobj = self._own
+            self.name = filename
+        else:
+            self.name = getattr(fileobj, 'name', '')
+        if 'r' in mode:
+            data = self.fileobj.read()
+            if len(data) >= 8:
+                self.mtime = int.from_bytes(data[4:8], 'little')
+            else:
+                self.mtime = 0
+            try:
+                self._buf = io.BytesIO(decompress(data))
+            except BadGzipFile:
+                self._close_own()
+                raise
+        else:
+            self._buf = None
+            self._data = bytearray()
+            self.mtime = mtime
+
+    def readable(self):
+        return 'r' in self.mode
+
+    def writable(self):
+        return 'r' not in self.mode
+
+    def seekable(self):
+        return 'r' in self.mode
+
+    def _close_own(self):
+        if self._own is not None:
+            try:
+                self._own.close()
+            finally:
+                self._own = None
+
     def write(self, data):
         if self.closed:
             raise ValueError('I/O operation on closed file')
-        self._b.extend(data)
-        return len(data)  # C15：返回字节数（CPython 同；原返回 None）
+        self._data.extend(data)
+        return len(data)
+
+    def flush(self):
+        if self.closed:
+            raise ValueError('I/O operation on closed file')
+
     def close(self):
         if self.closed:
             return
         self.closed = True
-        f = _bopen(self._path, 'wb')
+        if 'r' in self.mode:
+            if self._buf is not None:
+                self._buf.close()  # 保留对象：close 后 read 走 BytesIO 的 ValueError
+            self._close_own()
+            return
+        mt = self.mtime
+        if mt is None:
+            mt = int(time.time())
+        payload = _compress_with_mtime(bytes(self._data), self.compresslevel, mt)
+        self._data = bytearray()
         try:
-            f.write(compress(bytes(self._b), self._lvl))
+            self.fileobj.write(payload)
+            if hasattr(self.fileobj, 'flush'):
+                self.fileobj.flush()
         finally:
-            f.close()  # 压缩/写入异常也不泄漏句柄
+            self._close_own()
 
-class _GzTextReader(_GzReadBase):  # C15：gzip.open('rt')——整缓冲解压 + 解码包 StringIO
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *e):
+        self.close()
+        return False
+
+
+class _GzTextReader(_GzReadMixin):
     def __init__(self, path, encoding='utf-8'):
-        _GzReadBase.__init__(self)
-        r = _GzReader(path)
         self.name = path
+        self.closed = False
+        r = GzipFile(path, 'rb')
         try:
             self._buf = io.StringIO(r.read().decode(encoding))
         finally:
-            r.close()  # 解码异常也不泄漏内层 reader
+            r.close()
 
-class _GzTextWriter(_GzWrapBase):  # C15：gzip.open('wt')——编码后走 _GzWriter
+    def close(self):
+        self._buf.close()
+        self.closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *e):
+        self.close()
+        return False
+
+
+class _GzTextWriter:
     def __init__(self, path, encoding='utf-8', compresslevel=9):
-        _GzWrapBase.__init__(self)
-        self._w = _GzWriter(path, compresslevel)
-        self._enc = encoding
         self.name = path
+        self._w = GzipFile(path, 'wb', compresslevel)
+        self._enc = encoding
+        self.closed = False
+
     def writable(self):
         return True
+
+    def readable(self):
+        return False
+
+    def seekable(self):
+        return False
+
     def write(self, s):
         self._w.write(s.encode(self._enc))
         self.closed = self._w.closed
         return len(s)
+
     def close(self):
         self._w.close()
         self.closed = True
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *e):
+        self.close()
+        return False
+
+
 def open(path, mode='rb', compresslevel=9, encoding='utf-8'):
     if mode == 'rb':
-        return _GzReader(path)
+        return GzipFile(path, 'rb', compresslevel)
     if mode == 'wb':
-        return _GzWriter(path, compresslevel)
+        return GzipFile(path, 'wb', compresslevel)
     if mode == 'rt':
         return _GzTextReader(path, encoding)
     if mode == 'wt':
