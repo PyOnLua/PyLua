@@ -1,0 +1,482 @@
+# fractions — 有理数（CPython 3.15 Lib/fractions.py 接口级移植）
+# ============================================================================
+# Phase B 薄模块。Fraction 以脚本大整数 n/d 存储（自实现 gcd，避免 math.gcd
+# 的 int64 限制）；浮点精确比值用 math.frexp 还原。偏差（已知问题）：无
+# __format__ 的数字格式化分支；hash 用 (n,d) 元组（本仓无 sys.hash_info）；
+# Decimal 构造不支持。
+# ============================================================================
+import math
+import numbers
+
+__all__ = ['Fraction', 'gcd']
+
+_P = None
+
+
+def gcd(a, b):
+    a = abs(a)
+    b = abs(b)
+    while b:
+        a, b = b, a % b
+    return a
+
+
+def _normalize(n, d):
+    if d == 0:
+        raise ZeroDivisionError('Fraction(%s, 0)' % (n,))
+    if d < 0:
+        n = -n
+        d = -d
+    g = gcd(n, d)
+    if g > 1:
+        n = n // g
+        d = d // g
+    return n, d
+
+
+def _parse_decimal(s):
+    t = s.strip()
+    if not t:
+        raise ValueError("Invalid literal for Fraction: %r" % (s,))
+    sign = 1
+    if t[0] == '+':
+        t = t[1:]
+    elif t[0] == '-':
+        sign = -1
+        t = t[1:]
+    low = t.lower()
+    exp = 0
+    if 'e' in low:
+        mant, es = low.split('e', 1)
+        try:
+            exp = int(es)
+        except ValueError:
+            raise ValueError("Invalid literal for Fraction: %r" % (s,))
+    else:
+        mant = low
+    if '.' in mant:
+        ip, fp = mant.split('.', 1)
+        if not ip:
+            ip = '0'
+        if not fp:
+            fp = ''
+        digits = ip + fp
+        if digits == '' or not digits.isdigit():
+            raise ValueError("Invalid literal for Fraction: %r" % (s,))
+        n = int(digits)
+        d = 10 ** len(fp)
+    else:
+        if not mant.isdigit():
+            raise ValueError("Invalid literal for Fraction: %r" % (s,))
+        n = int(mant)
+        d = 1
+    if exp >= 0:
+        n = n * (10 ** exp)
+    else:
+        d = d * (10 ** (-exp))
+    return sign * n, d
+
+
+def _parse(s):
+    t = s.strip()
+    if '/' in t:
+        parts = t.split('/')
+        if len(parts) != 2:
+            raise ValueError("Invalid literal for Fraction: %r" % (s,))
+        try:
+            n = int(parts[0].strip())
+            d = int(parts[1].strip())
+        except ValueError:
+            raise ValueError("Invalid literal for Fraction: %r" % (s,))
+        return n, d
+    return _parse_decimal(t)
+
+
+def _round_half_even(n, d):
+    # 返回 round(n/d) 的整数（半到偶）；d > 0
+    q = n // d
+    r = n - q * d
+    twice = 2 * r
+    if twice < d:
+        return q
+    if twice > d:
+        return q + 1
+    return q if q % 2 == 0 else q + 1
+
+
+class Fraction(numbers.Rational):
+    __slots__ = ('_n', '_d')
+
+    def __init__(self, numerator=0, denominator=None):
+        if denominator is None:
+            if isinstance(numerator, Fraction):
+                n, d = numerator._n, numerator._d
+            elif isinstance(numerator, int):
+                n, d = numerator, 1
+            elif isinstance(numerator, numbers.Rational):
+                n, d = numerator.numerator, numerator.denominator
+            elif isinstance(numerator, float):
+                q = Fraction.from_float(numerator)
+                n, d = q._n, q._d
+            elif isinstance(numerator, str):
+                n, d = _parse(numerator)
+            else:
+                raise TypeError("argument should be a string or a Rational instance")
+        else:
+            if isinstance(numerator, int):
+                n = numerator
+            elif isinstance(numerator, numbers.Rational):
+                n = numerator.numerator
+            else:
+                raise TypeError("both arguments should be Rational instances")
+            if isinstance(denominator, int):
+                d = denominator
+            elif isinstance(denominator, numbers.Rational):
+                d = denominator.denominator
+            else:
+                raise TypeError("both arguments should be Rational instances")
+            if d == 0:
+                raise ZeroDivisionError('Fraction(%s, 0)' % (numerator,))
+        n, d = _normalize(n, d)
+        self._n = n
+        self._d = d
+
+    @classmethod
+    def from_number(cls, number):
+        if isinstance(number, cls):
+            return number
+        if isinstance(number, numbers.Rational):
+            return cls(number.numerator, number.denominator)
+        if isinstance(number, float):
+            return cls.from_float(number)
+        raise TypeError("argument should be a string or a Rational instance")
+
+    @classmethod
+    def from_float(cls, f):
+        if not isinstance(f, float):
+            raise TypeError('Fraction.from_float() only takes floats')
+        if f != f:
+            raise ValueError('cannot convert NaN to Fraction')
+        if f == float('inf') or f == -float('inf'):
+            raise OverflowError('cannot convert Infinity to Fraction')
+        if f == 0.0:
+            return cls(0, 1)
+        sign = -1 if f < 0 else 1
+        m, e = math.frexp(f if sign > 0 else -f)
+        n0 = int(m * 9007199254740992.0)  # m * 2**53 为整数
+        if e >= 53:
+            return cls(sign * (n0 << (e - 53)), 1)
+        return cls(sign * n0, 1 << (53 - e))
+
+    @property
+    def numerator(self):
+        return self._n
+
+    @property
+    def denominator(self):
+        return self._d
+
+    def is_integer(self):
+        return self._d == 1
+
+    def as_integer_ratio(self):
+        return (self._n, self._d)
+
+    def limit_denominator(self, max_denominator=1000000):
+        if max_denominator < 1:
+            raise ValueError("max_denominator should be at least 1")
+        if self._d <= max_denominator:
+            return self
+        p0, q0, p1, q1 = 0, 1, 1, 0
+        n, d = self._n, self._d
+        while True:
+            a = n // d
+            q2 = q0 + a * q1
+            if q2 > max_denominator:
+                break
+            p0, q0, p1, q1 = p1, q1, p0 + a * p1, q2
+            n, d = d, n - a * d
+        k = (max_denominator - q0) // q1
+        bound1 = (p0 + k * p1, q0 + k * q1)
+        bound2 = (p1, q1)
+        if abs(bound2[0] * self._d - self._n * bound2[1]) <= abs(bound1[0] * self._d - self._n * bound1[1]):
+            return Fraction(bound2[0], bound2[1])
+        return Fraction(bound1[0], bound1[1])
+
+    def __repr__(self):
+        return 'Fraction(%d, %d)' % (self._n, self._d)
+
+    def __str__(self):
+        if self._d == 1:
+            return str(self._n)
+        return '%d/%d' % (self._n, self._d)
+
+    def __float__(self):
+        return self._n / self._d
+
+    def __int__(self):
+        q = abs(self._n) // self._d
+        return -q if self._n < 0 else q
+
+    def __trunc__(self):
+        return self.__int__()
+
+    def __floor__(self):
+        return self._n // self._d
+
+    def __ceil__(self):
+        return -((-self._n) // self._d)
+
+    def __round__(self, ndigits=None):
+        if ndigits is None:
+            return _round_half_even(self._n, self._d)
+        if not isinstance(ndigits, int):
+            raise TypeError('ndigits must be an integer')
+        if ndigits >= 0:
+            scale = 10 ** ndigits
+            return Fraction(_round_half_even(self._n * scale, self._d), scale)
+        scale = 10 ** (-ndigits)
+        r = _round_half_even(self._n, self._d * scale)
+        return Fraction(r * scale, 1)
+
+    def __bool__(self):
+        return self._n != 0
+
+    def __hash__(self):
+        return hash((self._n, self._d))
+
+    def __pos__(self):
+        return self
+
+    def __neg__(self):
+        return Fraction(-self._n, self._d)
+
+    def __abs__(self):
+        if self._n < 0:
+            return -self
+        return self
+
+    # ---------- 算术 ----------
+    @staticmethod
+    def _as_frac(other):
+        if isinstance(other, Fraction):
+            return other
+        if isinstance(other, int):
+            return Fraction(other, 1)
+        if isinstance(other, numbers.Rational):
+            return Fraction(other.numerator, other.denominator)
+        return None
+
+    def __add__(self, other):
+        o = Fraction._as_frac(other)
+        if o is not None:
+            return Fraction(self._n * o._d + o._n * self._d, self._d * o._d)
+        if isinstance(other, float):
+            return float(self) + other
+        return NotImplemented
+
+    def __radd__(self, other):
+        return self.__add__(other)
+
+    def __sub__(self, other):
+        o = Fraction._as_frac(other)
+        if o is not None:
+            return Fraction(self._n * o._d - o._n * self._d, self._d * o._d)
+        if isinstance(other, float):
+            return float(self) - other
+        return NotImplemented
+
+    def __rsub__(self, other):
+        o = Fraction._as_frac(other)
+        if o is not None:
+            return Fraction(o._n * self._d - self._n * o._d, o._d * self._d)
+        if isinstance(other, float):
+            return other - float(self)
+        return NotImplemented
+
+    def __mul__(self, other):
+        o = Fraction._as_frac(other)
+        if o is not None:
+            return Fraction(self._n * o._n, self._d * o._d)
+        if isinstance(other, float):
+            return float(self) * other
+        return NotImplemented
+
+    def __rmul__(self, other):
+        return self.__mul__(other)
+
+    def __truediv__(self, other):
+        o = Fraction._as_frac(other)
+        if o is not None:
+            if o._n == 0:
+                raise ZeroDivisionError('Fraction division by zero')
+            return Fraction(self._n * o._d, self._d * o._n)
+        if isinstance(other, float):
+            return float(self) / other
+        return NotImplemented
+
+    def __rtruediv__(self, other):
+        o = Fraction._as_frac(other)
+        if o is not None:
+            if self._n == 0:
+                raise ZeroDivisionError('Fraction division by zero')
+            return Fraction(o._n * self._d, o._d * self._n)
+        if isinstance(other, float):
+            return other / float(self)
+        return NotImplemented
+
+    def __floordiv__(self, other):
+        o = Fraction._as_frac(other)
+        if o is not None:
+            if o._n == 0:
+                raise ZeroDivisionError('Fraction division by zero')
+            return (self._n * o._d) // (self._d * o._n)
+        if isinstance(other, float):
+            return float(self) // other
+        return NotImplemented
+
+    def __rfloordiv__(self, other):
+        o = Fraction._as_frac(other)
+        if o is not None:
+            if self._n == 0:
+                raise ZeroDivisionError('Fraction division by zero')
+            return (o._n * self._d) // (o._d * self._n)
+        if isinstance(other, float):
+            return other // float(self)
+        return NotImplemented
+
+    def __mod__(self, other):
+        o = Fraction._as_frac(other)
+        if o is not None:
+            q = self.__floordiv__(o)
+            return self - q * o
+        if isinstance(other, float):
+            return float(self) % other
+        return NotImplemented
+
+    def __rmod__(self, other):
+        o = Fraction._as_frac(other)
+        if o is not None:
+            q = o.__floordiv__(self)
+            return o - q * self
+        if isinstance(other, float):
+            return other % float(self)
+        return NotImplemented
+
+    def __divmod__(self, other):
+        o = Fraction._as_frac(other)
+        if o is not None:
+            q = self.__floordiv__(o)
+            return (q, self - q * o)
+        if isinstance(other, float):
+            return divmod(float(self), other)
+        return NotImplemented
+
+    def __rdivmod__(self, other):
+        o = Fraction._as_frac(other)
+        if o is not None:
+            q = o.__floordiv__(self)
+            return (q, o - q * self)
+        if isinstance(other, float):
+            return divmod(other, float(self))
+        return NotImplemented
+
+    def __pow__(self, exponent, modulo=None):
+        if modulo is not None:
+            raise TypeError('Fraction.__pow__() takes 2 arguments')
+        if isinstance(exponent, int):
+            k = exponent
+            if k == 0:
+                return Fraction(1, 1)
+            if k < 0:
+                if self._n == 0:
+                    raise ZeroDivisionError('Fraction division by zero')
+                return Fraction(self._d ** (-k), self._n ** (-k))
+            return Fraction(self._n ** k, self._d ** k)
+        if isinstance(exponent, numbers.Rational):
+            e = Fraction._as_frac(exponent)
+            if e is not None and e._d == 1:
+                return self.__pow__(e._n)
+        if isinstance(exponent, float):
+            return float(self) ** exponent
+        return NotImplemented
+
+    def __rpow__(self, base, modulo=None):
+        if modulo is not None:
+            raise TypeError('Fraction.__rpow__() takes 2 arguments')
+        o = Fraction._as_frac(base)
+        if o is not None:
+            return o.__pow__(self)
+        if isinstance(base, float):
+            return base ** float(self)
+        return NotImplemented
+
+    # ---------- 比较 ----------
+    def _diff(self, other):
+        # 返回 (sign, valid)；NaN 时 valid=False
+        if isinstance(other, float):
+            if other != other:
+                return (None, False)
+            o = Fraction.from_float(other)
+        else:
+            o = Fraction._as_frac(other)
+            if o is None:
+                return (None, None)
+        return (self._n * o._d - o._n * self._d, True)
+
+    def __eq__(self, other):
+        if isinstance(other, Fraction):
+            return self._n == other._n and self._d == other._d
+        sign, ok = self._diff(other)
+        if ok is None:
+            return NotImplemented
+        if not ok:
+            return False
+        return sign == 0
+
+    def __ne__(self, other):
+        r = self.__eq__(other)
+        if r is NotImplemented:
+            return NotImplemented
+        return not r
+
+    def __lt__(self, other):
+        sign, ok = self._diff(other)
+        if ok is None:
+            return NotImplemented
+        if not ok:
+            return False
+        return sign < 0
+
+    def __le__(self, other):
+        sign, ok = self._diff(other)
+        if ok is None:
+            return NotImplemented
+        if not ok:
+            return False
+        return sign <= 0
+
+    def __gt__(self, other):
+        sign, ok = self._diff(other)
+        if ok is None:
+            return NotImplemented
+        if not ok:
+            return False
+        return sign > 0
+
+    def __ge__(self, other):
+        sign, ok = self._diff(other)
+        if ok is None:
+            return NotImplemented
+        if not ok:
+            return False
+        return sign >= 0
+
+    def __copy__(self):
+        return self
+
+    def __deepcopy__(self, memo):
+        return self
+
+
+numbers.Rational.register(Fraction)

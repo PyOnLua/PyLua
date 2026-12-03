@@ -1,0 +1,21 @@
+Fraction(3, 4) 3/4 3 1
+Fraction(0, 1) Fraction(3, 1) Fraction(-1, 2)
+3/4 3/2 -1/4 1000
+3/2 1/2 3602879701896397/36028797018963968
+1/2 1/6 1/18 2
+7/4 1/4 3/2 3/8
+7 0 (7, Fraction(0, 1))
+4/9 9/4
+1.0 1.0
+True False True True
+0.3333333333333333 -2 -3 -2
+0 2 2 33/100
+22/7
+1/10 (3602879701896397, 36028797018963968)
+True False
+True
+True True True
+error
+error
+error
+FRACTIONS OK
