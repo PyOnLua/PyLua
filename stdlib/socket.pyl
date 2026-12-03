@@ -124,7 +124,9 @@ class SocketIO:
         return None
 
     def close(self):
-        self._closed = True
+        if not self._closed:
+            self._closed = True
+            self._sock._decref_socketios()
 
     def read(self, size=-1):
         if size is None or size < 0:
@@ -191,6 +193,7 @@ class socket:
         self.proto = proto
         self._timeout = getdefaulttimeout()
         self._closed = False
+        self._io_refs = 0
         if fileno is None:
             pair = _socket.open(int(family), int(type), int(proto))
             _check(pair[1])
@@ -211,12 +214,23 @@ class socket:
         self._timeout = None
         return fd
 
+    def _real_close(self):
+        fd = self.fd
+        self.fd = -1
+        if fd is not None and fd >= 0:
+            _check(_socket.close(fd)[1])
+
+    def _decref_socketios(self):
+        if self._io_refs > 0:
+            self._io_refs -= 1
+        if self._closed and self._io_refs <= 0:
+            self._real_close()
+
     def close(self):
-        if not self._closed and self.fd is not None and self.fd >= 0:
-            e = _socket.close(self.fd)[1]
+        if not self._closed:
             self._closed = True
-            self.fd = -1
-            _check(e)
+            if self._io_refs <= 0:
+                self._real_close()
 
     def __enter__(self):
         return self
@@ -226,7 +240,9 @@ class socket:
         return None
 
     def _chk(self):
-        if self._closed or self.fd is None or self.fd < 0:
+        if self.fd is None or self.fd < 0:
+            raise OSError(9, 'Bad file descriptor')
+        if self._closed and self._io_refs <= 0:
             raise OSError(9, 'Bad file descriptor')
 
     # ---- 阻塞 / 超时 ----
@@ -418,6 +434,7 @@ class socket:
     def makefile(self, mode='r', buffering=-1, encoding=None, errors=None,
                  newline=None):
         self._chk()
+        self._io_refs += 1
         raw = SocketIO(self, mode)
         if 'b' in mode:
             if 'r' in mode:

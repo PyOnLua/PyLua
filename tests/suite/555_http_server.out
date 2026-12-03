@@ -1,0 +1,7 @@
+mode server
+200 OK
+text/plain 14
+b'GET /abc?x=1 0'
+200 b'POST /post 5'
+server 2
+HTTP_SERVER OK

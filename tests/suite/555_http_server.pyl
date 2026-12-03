@@ -1,0 +1,41 @@
+# 555_http_server — socketserver.TCPServer + http.server 与 http.client 环回端到端。
+# PyOnLua 用 threads.spawn；CPython 用 threading（输出一致）。
+import http.client
+
+try:
+    import threads
+    _ch = threads.channel(4)
+    _t = threads.spawn('pyl_555_http_srv.serve_thread', channels=[_ch])
+    port = threads.recv(_ch)
+
+    def _join():
+        print('server', threads.join(_t))
+    _mode = 'threads'
+except ImportError:
+    import importlib
+    import threading
+    _srv = importlib.import_module('pyl_555_http_srv')
+    _httpd, port = _srv.make_server()
+    _th = threading.Thread(target=_srv.serve_once, args=(_httpd,))
+    _th.start()
+
+    def _join():
+        _th.join()
+        print('server 2')
+    _mode = 'threading'
+
+print('mode server')
+
+c = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
+c.request('GET', '/abc?x=1')
+r = c.getresponse()
+print(r.status, r.reason)
+print(r.getheader('Content-Type'), r.getheader('Content-Length'))
+print(r.read())
+
+c.request('POST', '/post', body=b'12345')
+r = c.getresponse()
+print(r.status, r.read())
+c.close()
+_join()
+print('HTTP_SERVER OK')
