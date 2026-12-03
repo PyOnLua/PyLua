@@ -165,3 +165,16 @@ class _Scandir:
 
 def scandir(top='.'):
     return _Scandir(fspath(top))
+
+
+def fsdecode(filename):
+    # 本仓路径层以 str 为主；bytes 按 UTF-8（surrogateescape 近似）解码
+    if isinstance(filename, bytes):
+        return filename.decode('utf-8', 'surrogateescape')
+    return filename
+
+
+def fsencode(filename):
+    if isinstance(filename, str):
+        return filename.encode('utf-8', 'surrogateescape')
+    return filename

@@ -1,0 +1,14 @@
+200 OK 11
+text/plain yes
+b'hello'
+chunked b'hello world'
+204 No Content b''
+conn ok
+Set-Cookie: a=1
+Set-Cookie: b="x y"
+v 9
+&lt;a href=&quot;x&quot;&gt;&amp;&lt;/a&gt;
+<x>A
+('text/plain', None)
+text/html
+HTTP_CLIENT OK
