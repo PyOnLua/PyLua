@@ -1,0 +1,42 @@
+# 532_math — math 模块 CPython 3.15 接口级补齐（stdlib.cpp 原生实现）。
+# 期望输出与 CPython 3.15.2 同一脚本逐字节一致；libm 末位差异项用 round(…,12)。
+import math
+
+print(math.tau, math.nan != math.nan, math.inf)
+print(math.acosh(2), round(math.asinh(1), 12), math.atanh(0.5), math.cbrt(27))
+print(math.cosh(1), math.sinh(1), math.tanh(1))
+print(math.degrees(math.pi), math.radians(180))
+print(math.erf(1), round(math.erfc(1), 12))
+print(math.exp2(10), math.expm1(0), math.log1p(0))
+print(math.log(8, 2), math.log1p(1))
+print(math.trunc(3.7), math.trunc(-3.7))
+print(math.copysign(3, -0.0), math.ldexp(0.5, 4), math.nextafter(1.0, 2.0))
+print(math.remainder(7, 3), math.fmod(7, 3))
+print(math.fma(2, 3, 4))
+print(math.gamma(5), round(math.lgamma(5), 12))
+print(math.frexp(8.0), math.modf(3.5))
+print(math.ulp(1.0), math.ulp(0.0))
+print(math.isclose(1, 1.000000001), math.isclose(1, 1.1),
+      math.isclose(float('inf'), float('inf')))
+print(math.dist((0, 0), (3, 4)), math.dist([1, 2, 2], [0, 0, 0]))
+print(math.prod([1, 2, 3]), math.prod([1, 2, 3], start=10))
+print(math.sumprod([1, 2], [3, 4]))
+print(math.fsum([0.1, 0.2, 0.3]) == 0.6000000000000001)
+print(math.comb(10, 3), math.perm(10, 3), math.comb(0, 0))
+
+for f in (
+    lambda: math.acosh(0),
+    lambda: math.atanh(1),
+    lambda: math.log(8, 1),
+    lambda: math.gamma(0),
+    lambda: math.ldexp(1.0, 100000),
+    lambda: math.isclose(1, 1, rel_tol=-1),
+    lambda: math.dist((1, 2), (3,)),
+    lambda: math.comb(-1, 2),
+):
+    try:
+        f()
+        print('no-error')
+    except (ValueError, OverflowError, TypeError, ZeroDivisionError):
+        print('error')
+print('MATH OK')
