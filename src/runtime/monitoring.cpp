@@ -1,0 +1,909 @@
+// monitoring.cpp — Python 3.15 风格调试体系：sys.monitoring 事件层、Frame/Code 对象、
+// sys._getframe/_current_frames 与 sys.settrace/setprofile 兼容桥（调试体系轮，2026-12-04）。
+//
+// 设计要点（与 docs/调试体系实施计划.md §3 对应）：
+// - MonitorState（GC 对象 T_MONITOR）懒建于 vm.mon，全部脚本引用经 traverse 挂根。
+// - Proto 侧只有 ProtoMon*（懒分配）——未启用监控的代码零额外开销。
+// - 事件只在指令边界/异常落点分发；分发前回调异常按 CPython 语义传播（unwind 事件除外，
+//   见 mon_dispatch 的 prop 参数——落点重入会无限递归，改为吞掉并保留原异常，文档记偏差）。
+// - 回调期间按 tool 置 in_cb 位防同 tool 递归；另用 suppress 位屏蔽构造 Code/Frame 时的
+//   内部脚本执行（code 类是 prelude 里的脚本类）。
+
+#include "../pyl.h"
+#include <cstring>
+#include <cstdio>
+
+namespace pyl {
+
+// ---------------- 通用小工具 ----------------
+static inline Value ptr_key(VM& vm, const void* p) {
+  return pyl_int(vm, (int64_t)(uintptr_t)p);
+}
+static inline FrameObj* as_frame(Value v) {
+  return (v_is_ptr(v) && v_ptr(v)->tt == T_FRAME) ? (FrameObj*)v_ptr(v) : nullptr;
+}
+static inline Proto* code_proto(Value v) {
+  if (!v_is_ptr(v) || v_ptr(v)->tt != T_INSTANCE) return nullptr;
+  Value pl = ((Instance*)v_ptr(v))->payload;
+  if (!v_is_ptr(pl) || v_ptr(pl)->tt != T_PROTO) return nullptr;
+  return (Proto*)v_ptr(pl);
+}
+static inline bool str_is(const Str* s, const char* c) {
+  return s && s->len == (uint32_t)strlen(c) && memcmp(s->data, c, s->len) == 0;
+}
+static const char* ev_name(int ev) {
+  static const char* N[MON_EV_COUNT] = {
+      "PY_START", "PY_RESUME", "PY_RETURN", "PY_YIELD", "CALL", "LINE",
+      "INSTRUCTION", "JUMP", "BRANCH_LEFT", "BRANCH_RIGHT", "RAISE", "RERAISE",
+      "EXCEPTION_HANDLED", "PY_UNWIND", "PY_THROW", "STOP_ITERATION",
+      "C_RETURN", "C_RAISE"};
+  return (ev >= 0 && ev < MON_EV_COUNT) ? N[ev] : "?";
+}
+// 事件是否带"位置"语义（DISABLE 按 offset 位图）；其余（PY_* / PY_UNWIND / PY_THROW）整 code 禁用。
+static bool ev_local(int ev) {
+  switch ((MonEvent)ev) {
+    case MEV_CALL: case MEV_LINE: case MEV_INSTRUCTION: case MEV_JUMP:
+    case MEV_BRANCH_LEFT: case MEV_BRANCH_RIGHT: case MEV_RAISE: case MEV_RERAISE:
+    case MEV_EXCEPTION_HANDLED: case MEV_STOP_ITERATION: case MEV_C_RETURN: case MEV_C_RAISE:
+      return true;
+    default:
+      return false;
+  }
+}
+
+static Instance* new_singleton(VM& vm) {
+  Instance* in = (Instance*)gc_alloc(vm, T_INSTANCE, sizeof(Instance));
+  in->type = vm.object_type;
+  in->attrs = nullptr;
+  in->attrs_version = 0;
+  in->payload = VAL_UNDEF;
+  in->host = nullptr;
+  in->host_type = nullptr;
+  return in;
+}
+
+MonitorState* mon_state(VM& vm) {
+  if (vm.mon) return vm.mon;
+  MonitorState* m = (MonitorState*)gc_alloc(vm, T_MONITOR, sizeof(MonitorState));
+  memset((char*)m + sizeof(GCObject), 0, sizeof(MonitorState) - sizeof(GCObject));
+  for (int t = 0; t < MON_TOOL_COUNT; t++) {
+    m->names[t] = VAL_NONE;
+    for (int e = 0; e < MON_EV_COUNT; e++) m->cbs[t][e] = VAL_NONE;
+  }
+  m->missing = VAL_NONE;
+  m->disable = VAL_NONE;
+  m->trace_cb = VAL_NONE;
+  m->profile_cb = VAL_NONE;
+  m->frame_cache = pyl_new_dict(vm);
+  m->code_cache = pyl_new_dict(vm);
+  vm.mon = m;
+  vm.mon_active = 0;
+  vm.mon_frames = 0;
+  vm.mon_any = 0;
+  return m;
+}
+
+void mon_destroy(VM& vm) { vm.mon = nullptr; vm.mon_active = 0; vm.mon_frames = 0; vm.mon_any = 0; }
+void mon_reset_in_cb(VM& vm) {
+  if (vm.mon) vm.mon->in_cb_mask = 0;
+}
+
+// ---------------- ProtoMon（本地事件/禁用位） ----------------
+static ProtoMon* pm_of(VM& vm, Proto* p, bool create) {
+  if (p->mon_data) return (ProtoMon*)p->mon_data;
+  if (!create) return nullptr;
+  ProtoMon* pm = (ProtoMon*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, sizeof(ProtoMon));
+  if (!pm) return nullptr;
+  memset(pm, 0, sizeof(ProtoMon));
+  pm->ncode = p->ncode;
+  p->mon_data = pm;
+  return pm;
+}
+static inline uint32_t pm_bytes(uint32_t ncode) {
+  return (uint32_t)MON_TOOL_COUNT * MON_EV_COUNT * ((ncode + 7u) / 8u);
+}
+static bool pm_disabled(VM& vm, ProtoMon* pm, int tool, int ev, uint32_t off) {
+  if (pm->dis_code[tool] & mon_bit((MonEvent)ev)) return true;
+  if (!pm->dis) return false;
+  uint32_t bits = (pm->ncode + 7u) / 8u;
+  uint32_t base = ((uint32_t)tool * MON_EV_COUNT + (uint32_t)ev) * bits;
+  uint32_t idx = base + (off >> 3);
+  if (off >= pm->ncode || idx >= pm_bytes(pm->ncode)) return false;
+  return (pm->dis[idx] >> (off & 7)) & 1u;
+}
+static void pm_disable(VM& vm, ProtoMon* pm, int tool, int ev, uint32_t off) {
+  if (!ev_local(ev)) { pm->dis_code[tool] |= mon_bit((MonEvent)ev); return; }
+  if (off >= pm->ncode) return;
+  if (!pm->dis) {
+    uint32_t n = pm_bytes(pm->ncode);
+    pm->dis = (uint8_t*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, n);
+    if (!pm->dis) return;
+    memset(pm->dis, 0, n);
+  }
+  uint32_t bits = (pm->ncode + 7u) / 8u;
+  uint32_t idx = ((uint32_t)tool * MON_EV_COUNT + (uint32_t)ev) * bits + (off >> 3);
+  pm->dis[idx] |= (uint8_t)(1u << (off & 7));
+}
+
+// tool 对该 code 的某事件是否启用（全局掩码 ∪ 局部掩码，且未 DISABLE）
+static bool tool_enabled(VM& vm, MonitorState* m, int tool, int ev, Proto* p, uint32_t off) {
+  uint32_t bit = mon_bit((MonEvent)ev);
+  ProtoMon* pm = pm_of(vm, p, false);
+  bool on = (m->events[tool] & bit) || (pm && (pm->local[tool] & bit));
+  if (!on) return false;
+  if (pm && pm_disabled(vm, pm, tool, ev, off)) return false;
+  return true;
+}
+
+// ---------------- Code / Frame 对象 ----------------
+Value mon_code_for(VM& vm, Proto* p) {
+  if (!p) return VAL_NONE;
+  MonitorState* m = mon_state(vm);
+  Value k = ptr_key(vm, p);
+  Value cv;
+  if (dict_get(vm, m->code_cache, k, &cv)) {
+    if (code_proto(cv) == p) return cv;  // 地址复用校验：payload 指向同一 Proto 才算命中
+  }
+  cv = pyl_code_from_proto(vm, p);
+  dict_set(vm, m->code_cache, k, cv);
+  return cv;
+}
+
+static Value frame_globals(VM& vm, CallInfo* ci) {
+  if (!ci->func) return VAL_NONE;
+  Value fv = *ci->func;
+  if (!(v_is_ptr(fv) && v_ptr(fv)->tt == T_FUNCTION)) return VAL_NONE;
+  Function* fn = (Function*)v_ptr(fv);
+  if (fn->nupvals > 0 && fn->upvals[0]) return *fn->upvals[0]->slot;
+  return VAL_NONE;
+}
+
+static void frame_sync(VM& vm, FrameObj* f) {
+  CallInfo* ci = f->ci;
+  if (!ci || !f->proto || !f->proto->code) return;
+  uint32_t i = 0;
+  if (ci->saved_pc && ci->saved_pc > f->proto->code) i = (uint32_t)(ci->saved_pc - f->proto->code) - 1;
+  if (i >= f->proto->ncode) i = f->proto->ncode ? f->proto->ncode - 1 : 0;
+  f->lasti = i;
+  f->lineno = f->proto->lines ? f->proto->lines[i] : 0;
+}
+
+static void frame_init(VM& vm, FrameObj* f, CallInfo* ci) {
+  memset((char*)f + sizeof(GCObject), 0, sizeof(FrameObj) - sizeof(GCObject));
+  f->ci = ci;
+  f->co = vm.co;
+  f->proto = ci->proto;
+  f->func = ci->func ? *ci->func : VAL_NONE;
+  f->globals = frame_globals(vm, ci);
+  f->trace = VAL_NONE;
+  f->trace_lines = 1;
+  f->trace_opcodes = 0;
+  f->dead = 0;
+  frame_sync(vm, f);
+}
+
+Value mon_frame_for(VM& vm, CallInfo* ci) {
+  if (!ci || ci == &vm.co->base_ci || !ci->proto) return VAL_NONE;
+  if (ci_mon_id(ci) == 0)
+    ci->mon_id = (ci->mon_id & 0x80000000u) | (++vm.mon_next_id);  // 懒分配（保留 started 位）
+  MonitorState* m = mon_state(vm);
+  Value k = pyl_int(vm, (int64_t)ci_mon_id(ci));
+  Value fv;
+  if (dict_get(vm, m->frame_cache, k, &fv)) return fv;
+  FrameObj* f = (FrameObj*)gc_alloc(vm, T_FRAME, sizeof(FrameObj));
+  frame_init(vm, f, ci);
+  fv = v_ptrv(f);
+  // code 对象构造可能跑 prelude 脚本（code 类 __init__）：先入缓存（防重复），再建 code
+  dict_set(vm, m->frame_cache, k, fv);
+  vm.mon_frames = 1;
+  vm.mon_any = 1;
+  f->code = mon_code_for(vm, ci->proto);
+  return fv;
+}
+
+Value mon_frame_at_depth(VM& vm, int64_t depth) {
+  Coroutine* co = vm.co;
+  CallInfo* ci = co->ci;
+  while (depth-- > 0 && ci) {
+    if (ci->prev && ci->prev != &co->base_ci) {
+      ci = ci->prev;
+    } else if (co->prev && co->prev->ci && co->prev->ci != &co->prev->base_ci) {
+      co = co->prev;
+      ci = co->ci;
+    } else {
+      ci = nullptr;
+    }
+  }
+  if (!ci || ci == &co->base_ci) return VAL_NONE;
+  return mon_frame_for(vm, ci);
+}
+
+void mon_frame_pop(VM& vm, CallInfo* ci) {
+  MonitorState* m = vm.mon;
+  if (!m || !m->frame_cache || !ci || ci_mon_id(ci) == 0) return;
+  Value k = pyl_int(vm, (int64_t)ci_mon_id(ci));
+  Value fv;
+  if (!dict_get(vm, m->frame_cache, k, &fv)) return;
+  FrameObj* f = as_frame(fv);
+  if (f) {
+    frame_sync(vm, f);  // 保留最终行号快照
+    f->dead = 1;
+    f->ci = nullptr;
+    f->co = nullptr;
+    f->proto = nullptr;
+  }
+  dict_del(vm, m->frame_cache, k);
+  if (m->frame_cache->elive == 0) {
+    vm.mon_frames = 0;
+    vm.mon_any = vm.mon_active;
+  }
+}
+
+// f_locals：按当前指令偏移从局部变量调试信息重建快照字典（同一名字取覆盖当前偏移的最后一条）
+static Value frame_locals(VM& vm, FrameObj* f) {
+  if (f->dead || !f->ci || !f->proto) return v_ptrv(pyl_new_dict(vm));
+  Proto* p = f->proto;
+  // 模块帧：CPython 的 f_locals 就是 globals 字典
+  if (p->name && str_is(p->name, "<module>") && v_is_ptr(f->globals) &&
+      v_ptr(f->globals)->tt == T_DICT)
+    return f->globals;
+  Dict* d = pyl_new_dict(vm);
+  // nokeep: d 由 gc_alloc 入保活表（非 _tmp），本函数只在 dict_set（无用户代码）间持有它
+  if (!p->varnames || !p->localvars) {  // 旧 .plc / --strip：退化为仅形参
+    for (uint32_t i = 0; i < p->nparam_names && i < p->maxstack; i++) {
+      Value v = f->ci->base[i];
+      if (v != VAL_UNDEF) dict_set_str(vm, d, p->param_names[i], v);
+    }
+    return v_ptrv(d);
+  }
+  uint32_t off = f->lasti;
+  for (uint32_t i = 0; i < p->nlocalvars; i++) {
+    const ProtoLocalVar& lv = p->localvars[i];
+    if (lv.name >= p->nvarnames) continue;
+    if (off < lv.start || off >= lv.end) continue;
+    if (lv.reg >= p->maxstack) continue;
+    Value v = f->ci->base[lv.reg];
+    if (v == VAL_UNDEF) continue;
+    dict_set_str(vm, d, p->varnames[lv.name], v);
+  }
+  return v_ptrv(d);
+}
+
+bool mon_frame_lines(VM& vm, FrameObj* f, uint32_t* line, uint32_t* lasti) {
+  if (!f) return false;
+  if (!f->dead) frame_sync(vm, f);
+  if (line) *line = f->lineno;
+  if (lasti) *lasti = f->lasti;
+  return true;
+}
+
+bool mon_frame_getattr(VM& vm, FrameObj* f, Str* name, Value* out) {
+  if (str_is(name, "f_lineno")) {
+    if (!f->dead) frame_sync(vm, f);
+    *out = pyl_int(vm, (int64_t)f->lineno);
+    return true;
+  }
+  if (str_is(name, "f_lasti")) {
+    if (!f->dead) frame_sync(vm, f);
+    *out = pyl_int(vm, (int64_t)f->lasti);
+    return true;
+  }
+  if (str_is(name, "f_trace")) { *out = f->trace; return true; }
+  if (str_is(name, "f_trace_lines")) { *out = f->trace_lines ? VAL_TRUE : VAL_FALSE; return true; }
+  if (str_is(name, "f_trace_opcodes")) { *out = f->trace_opcodes ? VAL_TRUE : VAL_FALSE; return true; }
+  if (f->dead) {
+    pyl_error(vm, EXC_RUNTIME, "frame is no longer executing (cannot access %s)", name->data);
+  }
+  if (str_is(name, "f_code")) { *out = f->code; return true; }
+  if (str_is(name, "f_globals")) { *out = f->globals; return true; }
+  if (str_is(name, "f_builtins")) { *out = v_ptrv(vm.builtins); return true; }
+  if (str_is(name, "f_locals")) { *out = frame_locals(vm, f); return true; }
+  if (str_is(name, "f_back")) {
+    CallInfo* prev = f->ci ? f->ci->prev : nullptr;
+    if (prev && prev != &f->co->base_ci) { *out = mon_frame_for(vm, prev); return true; }
+    if (f->co && f->co->prev && f->co->prev->ci && f->co->prev->ci != &f->co->prev->base_ci) {
+      *out = mon_frame_for(vm, f->co->prev->ci);
+      return true;
+    }
+    *out = VAL_NONE;
+    return true;
+  }
+  return false;
+}
+
+bool mon_frame_setattr(VM& vm, FrameObj* f, Str* name, Value v) {
+  if (str_is(name, "f_trace")) { f->trace = v; return true; }
+  if (str_is(name, "f_trace_lines")) { f->trace_lines = pyl_truthy(vm, v) ? 1 : 0; return true; }
+  if (str_is(name, "f_trace_opcodes")) { f->trace_opcodes = pyl_truthy(vm, v) ? 1 : 0; return true; }
+  return false;
+}
+
+Str* mon_frame_repr(VM& vm, FrameObj* f) {
+  uint32_t line = f->lineno;
+  if (!f->dead) frame_sync(vm, f), line = f->lineno;
+  const char* file = "?";
+  const char* code = "?";
+  if (f->proto) {
+    if (f->proto->source) file = f->proto->source->data;
+    if (f->proto->name) code = f->proto->name->data;
+  }
+  char buf[320];
+  int n = snprintf(buf, sizeof(buf), "<frame at 0x%llx, file '%s', line %u, code %s>",
+                   (unsigned long long)(uintptr_t)f, file, line, code);
+  return pyl_str_new(vm, buf, (uint32_t)(n > 0 ? n : 0), false);
+}
+
+// ---------------- 事件分发 ----------------
+// 分发一次事件。second 是 CPython 的第二实参（offset 或行号），extra/nextra 为附加实参。
+// prop=true：回调异常按正常异常传播（指令边界）；false：吞掉并保留原异常（unwind 落点）。
+// 返回 true 表示执行过至少一个回调（调用方须重载 ci/base/proto）。
+static bool mon_dispatch(VM& vm, MonEvent ev, Proto* p, CallInfo* ci,
+                         Value second, const Value* extra, int nextra, uint32_t off,
+                         bool prop) {
+  MonitorState* m = vm.mon;
+  if (!m || !m->active) return false;
+  if (m->in_cb_mask & 0x80000000u) return false;  // 内部构造窗口
+  bool ran = false;
+  Value codev = VAL_NONE;
+  bool code_ready = false;
+  for (int t = 0; t < MON_TOOL_COUNT; t++) {
+    KeepRelease kr(vm);  // 每轮回调后本层临时根可放（codev 已入 code_cache）
+    if (!tool_enabled(vm, m, t, (int)ev, p, off)) continue;
+    if (m->in_cb_mask & (1u << t)) continue;
+    bool is_trace = (t == 3), is_prof = (t == 4);
+    if (!is_trace && !is_prof) {
+      if (!v_is_ptr(m->cbs[t][ev])) continue;
+    } else {
+      Value cb = is_trace ? m->trace_cb : m->profile_cb;
+      if (!v_is_ptr(cb)) continue;
+      // 跟踪桥只处理自己的事件集合
+      if (is_trace && !(ev == MEV_PY_START || ev == MEV_PY_RESUME || ev == MEV_LINE ||
+                        ev == MEV_PY_RETURN || ev == MEV_PY_YIELD || ev == MEV_RAISE ||
+                        ev == MEV_INSTRUCTION))
+        continue;
+      if (is_prof && !(ev == MEV_CALL || ev == MEV_PY_START || ev == MEV_PY_RETURN ||
+                       ev == MEV_C_RETURN || ev == MEV_C_RAISE))
+        continue;
+    }
+    if (!code_ready) {
+      m->in_cb_mask |= 0x80000000u;
+      codev = mon_code_for(vm, p);
+      m->in_cb_mask &= ~0x80000000u;
+      code_ready = true;
+    }
+    Value args[4];
+    int n = 0;
+    if (is_trace) {
+      // sys.settrace：回调帧来自帧缓存；PY_START/PY_RESUME 的返回值成为 f_trace
+      m->in_cb_mask |= 0x80000000u;
+      Value fv = mon_frame_for(vm, ci);
+      m->in_cb_mask &= ~0x80000000u;
+      FrameObj* fr = as_frame(fv);
+      Value evname = VAL_NONE;
+      Value arg = VAL_NONE;
+      switch (ev) {
+        case MEV_PY_START: case MEV_PY_RESUME: evname = v_ptrv(pyl_str_c(vm, "call")); break;
+        case MEV_LINE:
+          if (!fr || !fr->trace_lines) continue;
+          evname = v_ptrv(pyl_str_c(vm, "line"));
+          break;
+        case MEV_PY_RETURN: case MEV_PY_YIELD:
+          evname = v_ptrv(pyl_str_c(vm, "return"));
+          arg = extra ? extra[0] : VAL_NONE;
+          break;
+        case MEV_RAISE: {
+          evname = v_ptrv(pyl_str_c(vm, "exception"));
+          // CPython settrace 的 exception 实参 = (type, value, traceback)；本 VM 无 traceback 对象
+          Value tup[3] = {pyl_type_of(vm, extra ? extra[0] : vm.err), extra ? extra[0] : vm.err,
+                          VAL_NONE};
+          arg = v_ptrv(pyl_new_tuple(vm, tup, 3));
+          break;
+        }
+        case MEV_INSTRUCTION:
+          if (!fr || !fr->trace_opcodes) continue;
+          evname = v_ptrv(pyl_str_c(vm, "opcode"));
+          break;
+        default: continue;
+      }
+      // 行/返回/异常/opcode 用帧自身的 f_trace；call 用全局 trace 回调
+      Value fn = m->trace_cb;
+      if (ev != MEV_PY_START && ev != MEV_PY_RESUME) {
+        if (!fr || !v_is_ptr(fr->trace)) continue;
+        fn = fr->trace;
+      }
+      args[0] = fv; args[1] = evname; args[2] = arg; n = 3;
+      m->in_cb_mask |= 0x80000000u | (1u << t);
+      Value out = VAL_NONE;
+      int rc = pyl_pcall(vm, fn, args, n, &out);
+      m->in_cb_mask &= ~(0x80000000u | (1u << t));
+      if (rc) {
+        if (prop) pyl_throw(vm, out);
+        continue;
+      }
+      if ((ev == MEV_PY_START || ev == MEV_PY_RESUME) && fr && v_is_ptr(out)) fr->trace = out;
+      ran = true;
+      continue;
+    }
+    if (is_prof) {
+      m->in_cb_mask |= 0x80000000u;
+      Value fv = mon_frame_for(vm, ci);
+      m->in_cb_mask &= ~0x80000000u;
+      Value evname = VAL_NONE;
+      Value arg = VAL_NONE;
+      if (ev == MEV_CALL || ev == MEV_PY_START) evname = v_ptrv(pyl_str_c(vm, "call"));
+      else if (ev == MEV_PY_RETURN) { evname = v_ptrv(pyl_str_c(vm, "return")); arg = extra ? extra[0] : VAL_NONE; }
+      else if (ev == MEV_C_RETURN) { evname = v_ptrv(pyl_str_c(vm, "c_return")); arg = extra ? extra[0] : VAL_NONE; }
+      else { evname = v_ptrv(pyl_str_c(vm, "c_exception")); arg = extra ? extra[0] : VAL_NONE; }
+      args[0] = fv; args[1] = evname; args[2] = arg; n = 3;
+      m->in_cb_mask |= 0x80000000u | (1u << t);
+      Value out = VAL_NONE;
+      int rc = pyl_pcall(vm, m->profile_cb, args, n, &out);
+      m->in_cb_mask &= ~(0x80000000u | (1u << t));
+      if (rc) { if (prop) pyl_throw(vm, out); continue; }
+      ran = true;
+      continue;
+    }
+    // 普通 tool
+    args[0] = codev;
+    args[1] = second;
+    for (int i = 0; i < nextra; i++) args[2 + i] = extra[i];
+    n = 2 + nextra;
+    m->in_cb_mask |= 0x80000000u | (1u << t);
+    Value out = VAL_NONE;
+    int rc = pyl_pcall(vm, m->cbs[t][ev], args, n, &out);
+    m->in_cb_mask &= ~(0x80000000u | (1u << t));
+    if (rc) {
+      if (prop) pyl_throw(vm, out);
+      continue;
+    }
+    if (out == m->disable) {
+      ProtoMon* pm = pm_of(vm, p, true);
+      if (pm) pm_disable(vm, pm, t, (int)ev, off);
+    }
+    ran = true;
+  }
+  return ran;
+}
+
+bool mon_instruction_head(VM& vm, Proto* p, CallInfo* ci, uint32_t off) {
+  MonitorState* m = vm.mon;
+  if (!m || !m->active) return false;
+  bool ran = false;
+  // PY_START：帧的首条指令（惰性——未启用监控的调用路径零写入）
+  if (!ci_started(ci)) {
+    ci_set_started(ci, true);
+    ci->last_line = 0;
+    mon_py_start(vm, ci, false);
+    ran = true;
+  }
+  // LINE：行号变化才发（CallInfo.last_line 记录已分发行）
+  if (p->lines && (m->events[3] & mon_bit(MEV_LINE)) != 0) {}  // 仅用于保持可读性；实际按 tool 循环
+  if (p->lines) {
+    uint32_t line = off < p->ncode ? p->lines[off] : 0;
+    if (line != ci->last_line) {
+      ci->last_line = line;
+      Value second = pyl_int(vm, (int64_t)line);
+      ran |= mon_dispatch(vm, MEV_LINE, p, ci, second, nullptr, 0, off, true);
+    }
+  }
+  // INSTRUCTION
+  {
+    Value second = pyl_int(vm, (int64_t)off);
+    ran |= mon_dispatch(vm, MEV_INSTRUCTION, p, ci, second, nullptr, 0, off, true);
+  }
+  return ran;
+}
+
+void mon_py_start(VM& vm, CallInfo* ci, bool resume) {
+  MonitorState* m = vm.mon;
+  if (!m || !m->active || !ci->proto) return;
+  Value second = pyl_int(vm, (int64_t)0);
+  mon_dispatch(vm, resume ? MEV_PY_RESUME : MEV_PY_START, ci->proto, ci, second, nullptr, 0, 0, true);
+}
+
+bool mon_call_event(VM& vm, Proto* p, uint32_t off, Value callable, Value arg0) {
+  MonitorState* m = vm.mon;
+  if (!m || !m->active) return false;
+  Value extra[2] = {callable, arg0};
+  Value second = pyl_int(vm, (int64_t)off);
+  return mon_dispatch(vm, MEV_CALL, p, vm.co->ci, second, extra, 2, off, true);
+}
+
+bool mon_return_event(VM& vm, Proto* p, uint32_t off, Value value) {
+  MonitorState* m = vm.mon;
+  if (!m || !m->active) return false;
+  Value extra[1] = {value};
+  Value second = pyl_int(vm, (int64_t)off);
+  return mon_dispatch(vm, MEV_PY_RETURN, p, vm.co->ci, second, extra, 1, off, true);
+}
+
+bool mon_yield_event(VM& vm, Proto* p, uint32_t off, Value value) {
+  MonitorState* m = vm.mon;
+  if (!m || !m->active) return false;
+  Value extra[1] = {value};
+  Value second = pyl_int(vm, (int64_t)off);
+  return mon_dispatch(vm, MEV_PY_YIELD, p, vm.co->ci, second, extra, 1, off, true);
+}
+
+bool mon_branch_event(VM& vm, Proto* p, uint32_t off, uint32_t dest, bool unconditional) {
+  MonitorState* m = vm.mon;
+  if (!m || !m->active) return false;
+  Value extra[1] = {pyl_int(vm, (int64_t)dest)};
+  Value second = pyl_int(vm, (int64_t)off);
+  MonEvent ev;
+  if (unconditional) ev = MEV_JUMP;
+  else ev = dest < off + 1 ? MEV_BRANCH_LEFT : MEV_BRANCH_RIGHT;
+  return mon_dispatch(vm, ev, p, vm.co->ci, second, extra, 1, off, true);
+}
+
+void mon_raise_landing(VM& vm) {
+  MonitorState* m = vm.mon;
+  if (!m || !m->active) return;
+  CallInfo* ci = vm.co->ci;
+  if (!ci || ci == &vm.co->base_ci || !ci->proto) return;
+  Proto* p = ci->proto;
+  uint32_t off = 0;
+  if (ci->saved_pc && ci->saved_pc > p->code) off = (uint32_t)(ci->saved_pc - p->code) - 1;
+  if (off >= p->ncode) off = p->ncode ? p->ncode - 1 : 0;
+  Value exc = vm.err;
+  // pyl_throw 置了 err_pending：分发回调前暂清（否则回调调用入口会立即把原异常再上抛）
+  uint8_t ep = vm.err_pending;
+  vm.err_pending = 0;
+  Value extra[1] = {exc};
+  Value second = pyl_int(vm, (int64_t)off);
+  MonEvent ev = vm.mon_reraise ? MEV_RERAISE : MEV_RAISE;
+  vm.mon_reraise = 0;
+  mon_dispatch(vm, ev, p, ci, second, extra, 1, off, false);
+  vm.err = exc;  // 吞掉回调异常：保留原异常继续回溯
+  vm.err_pending = ep;
+}
+
+void mon_unwind_frame(VM& vm, CallInfo* ci) {
+  MonitorState* m = vm.mon;
+  if (m && m->active && ci && ci->proto && ci != &vm.co->base_ci) {
+    Proto* p = ci->proto;
+    uint32_t off = 0;
+    if (ci->saved_pc && ci->saved_pc > p->code) off = (uint32_t)(ci->saved_pc - p->code) - 1;
+    if (off >= p->ncode) off = p->ncode ? p->ncode - 1 : 0;
+    Value extra[1] = {vm.err};
+    Value second = pyl_int(vm, (int64_t)off);
+    uint8_t ep = vm.err_pending;
+    vm.err_pending = 0;
+    mon_dispatch(vm, MEV_PY_UNWIND, p, ci, second, extra, 1, off, false);
+    vm.err = extra[0];  // 回调异常不替换原异常
+    vm.err_pending = ep;
+  }
+  mon_frame_pop(vm, ci);
+}
+
+void mon_exception_handled(VM& vm, CallInfo* ci, uint32_t off) {
+  MonitorState* m = vm.mon;
+  if (!m || !m->active || !ci || !ci->proto) return;
+  Proto* p = ci->proto;
+  Value extra[1] = {vm.err};
+  Value second = pyl_int(vm, (int64_t)off);
+  mon_dispatch(vm, MEV_EXCEPTION_HANDLED, p, ci, second, extra, 1, off, false);
+}
+
+bool mon_c_events_active(VM& vm) {
+  MonitorState* m = vm.mon;
+  return m && m->active && m->profile_c_active;
+}
+
+// native 调用包裹：发 C_RETURN / C_RAISE（仅 profile 的 C 事件活跃时由 precall 调用）
+struct MonNativeCall {
+  NativeFn fn;
+  uint32_t args_base;
+  int nargs;
+  Dict* kw;
+  Value result;
+};
+static void mon_native_shim(VM& vm, void* ud) {
+  MonNativeCall* c = (MonNativeCall*)ud;
+  c->result = c->fn(vm, c->args_base, c->nargs, c->kw);
+}
+Value mon_native_call(VM& vm, NativeFn fn, uint32_t args_base, int nargs, Dict* kw,
+                      Value callable, Proto* p, uint32_t off) {
+  MonNativeCall c{fn, args_base, nargs, kw, VAL_NONE};
+  Value out = VAL_NONE;
+  if (pyl_pcall_native(vm, mon_native_shim, &c, &out)) {
+    Value extra[1] = {callable};
+    Value second = pyl_int(vm, (int64_t)off);
+    mon_dispatch(vm, MEV_C_RAISE, p, vm.co->ci, second, extra, 1, off, false);
+    pyl_throw(vm, out);
+  }
+  Value extra[1] = {c.result};
+  Value second = pyl_int(vm, (int64_t)off);
+  mon_dispatch(vm, MEV_C_RETURN, p, vm.co->ci, second, extra, 1, off, false);
+  return c.result;
+}
+
+// ---------------- sys.monitoring API ----------------
+static int arg_int(VM& vm, uint32_t args_base, int nargs, int i, const char* who) {
+  if (i >= nargs) pyl_error(vm, EXC_TYPE, "%s() missing required argument", who);
+  Value v = vm.co->stack[args_base + i];
+  int64_t x;
+  if (v_is_double(v) || !v_as_int64(vm, v, &x))
+    pyl_error(vm, EXC_TYPE, "%s() argument %d must be int", who, i + 1);
+  return (int)x;
+}
+static int check_tool(VM& vm, int t) {
+  if (t < 0 || t >= MON_TOOL_COUNT || t == 3 || t == 4)
+    pyl_error(vm, EXC_VALUE, "invalid tool id %d", t);
+  return t;
+}
+static MonitorState* mon_used(VM& vm, int t) {
+  MonitorState* m = mon_state(vm);
+  if (!v_is_ptr(m->names[t])) pyl_error(vm, EXC_VALUE, "tool id %d is not in use", t);
+  return m;
+}
+
+// 重算 active：全局掩码 ∪ 任一 Proto 的局部掩码（局部事件不写全局 events，必须扫一遍）
+static void mon_recompute_active(VM& vm, MonitorState* m) {
+  m->active = 0;
+  for (int q = 0; q < MON_TOOL_COUNT; q++) m->active |= m->events[q];
+  if (!m->active) {
+    for (GCObject* o = vm.gc.objects; o; o = o->next) {
+      if (o->tt != T_PROTO) continue;
+      ProtoMon* pm = (ProtoMon*)((Proto*)o)->mon_data;
+      if (!pm) continue;
+      for (int q = 0; q < MON_TOOL_COUNT; q++)
+        if (pm->local[q]) { m->active = 1; break; }
+      if (m->active) break;
+    }
+  }
+  vm.mon_active = m->active ? 1 : 0;
+  vm.mon_any = (vm.mon_active || vm.mon_frames) ? 1 : 0;
+}
+
+// 清某 tool 在所有 Proto 上的本地状态（free/clear_tool_id 时）
+static void mon_clear_tool_local(VM& vm, int t) {
+  for (GCObject* o = vm.gc.objects; o; o = o->next) {
+    if (o->tt != T_PROTO) continue;
+    ProtoMon* pm = (ProtoMon*)((Proto*)o)->mon_data;
+    if (!pm) continue;
+    pm->local[t] = 0;
+    pm->dis_code[t] = 0;
+  }
+}
+
+static Value mo_use_tool(VM& vm, uint32_t ab, int nargs, Dict*) {
+  int t = check_tool(vm, arg_int(vm, ab, nargs, 0, "use_tool_id"));
+  Value nv = nargs >= 2 ? vm.co->stack[ab + 1] : VAL_NONE;
+  if (!v_is_ptr(nv) || v_ptr(nv)->tt != T_STR)
+    pyl_error(vm, EXC_TYPE, "tool name must be str");
+  MonitorState* m = mon_state(vm);
+  if (v_is_ptr(m->names[t])) pyl_error(vm, EXC_VALUE, "tool id %d is already in use", t);
+  m->names[t] = nv;
+  return VAL_NONE;
+}
+static Value mo_free_tool(VM& vm, uint32_t ab, int nargs, Dict*) {
+  int t = check_tool(vm, arg_int(vm, ab, nargs, 0, "free_tool_id"));
+  MonitorState* m = mon_used(vm, t);
+  m->names[t] = VAL_NONE;
+  m->events[t] = 0;
+  for (int e = 0; e < MON_EV_COUNT; e++) m->cbs[t][e] = VAL_NONE;
+  mon_clear_tool_local(vm, t);
+  mon_recompute_active(vm, m);
+  return VAL_NONE;
+}
+static Value mo_get_tool(VM& vm, uint32_t ab, int nargs, Dict*) {
+  int t = check_tool(vm, arg_int(vm, ab, nargs, 0, "get_tool"));
+  MonitorState* m = mon_state(vm);
+  return v_is_ptr(m->names[t]) ? m->names[t] : VAL_NONE;
+}
+static Value mo_clear_tool(VM& vm, uint32_t ab, int nargs, Dict*) {
+  int t = check_tool(vm, arg_int(vm, ab, nargs, 0, "clear_tool_id"));
+  MonitorState* m = mon_used(vm, t);
+  m->events[t] = 0;
+  for (int e = 0; e < MON_EV_COUNT; e++) m->cbs[t][e] = VAL_NONE;
+  mon_clear_tool_local(vm, t);
+  mon_recompute_active(vm, m);
+  return VAL_NONE;
+}
+static Value mo_get_events(VM& vm, uint32_t ab, int nargs, Dict*) {
+  int t = check_tool(vm, arg_int(vm, ab, nargs, 0, "get_events"));
+  MonitorState* m = mon_used(vm, t);
+  return pyl_int(vm, (int64_t)m->events[t]);
+}
+static Value mo_set_events(VM& vm, uint32_t ab, int nargs, Dict*) {
+  int t = check_tool(vm, arg_int(vm, ab, nargs, 0, "set_events"));
+  MonitorState* m = mon_used(vm, t);
+  int64_t mask = 0;
+  if (nargs < 2 || !v_as_int64(vm, vm.co->stack[ab + 1], &mask))
+    pyl_error(vm, EXC_TYPE, "set_events() mask must be int");
+  if (mask & ~((1ll << MON_EV_COUNT) - 1))
+    pyl_error(vm, EXC_VALUE, "invalid event set 0x%llx", (unsigned long long)mask);
+  for (int e = 0; e < MON_EV_COUNT; e++)
+    if ((mask & mon_bit((MonEvent)e)) && !v_is_ptr(m->cbs[t][e]))
+      pyl_error(vm, EXC_VALUE, "tool %d must have a callback registered for event %s", t,
+                ev_name(e));
+  m->events[t] = (uint32_t)mask;
+  mon_recompute_active(vm, m);
+  return VAL_NONE;
+}
+static Value mo_register_callback(VM& vm, uint32_t ab, int nargs, Dict*) {
+  int t = check_tool(vm, arg_int(vm, ab, nargs, 0, "register_callback"));
+  MonitorState* m = mon_used(vm, t);
+  // CPython：第二个参数是事件位值（events.PY_START 等），不是下标
+  if (nargs < 2) pyl_error(vm, EXC_TYPE, "register_callback() missing event argument");
+  int64_t mask = 0;
+  if (v_is_double(vm.co->stack[ab + 1]) || !v_as_int64(vm, vm.co->stack[ab + 1], &mask) ||
+      mask <= 0 || (mask & (mask - 1)) != 0 || mask >= (1ll << MON_EV_COUNT))
+    pyl_error(vm, EXC_VALUE, "invalid event %lld", (long long)mask);
+  int e = __builtin_ctzll((unsigned long long)mask);
+  Value fn = nargs >= 3 ? vm.co->stack[ab + 2] : VAL_NONE;
+  m->cbs[t][e] = fn;
+  return VAL_NONE;
+}
+static Value mo_get_local_events(VM& vm, uint32_t ab, int nargs, Dict*) {
+  int t = check_tool(vm, arg_int(vm, ab, nargs, 0, "get_local_events"));
+  MonitorState* m = mon_used(vm, t);
+  if (nargs < 2) pyl_error(vm, EXC_TYPE, "get_local_events() missing code argument");
+  Proto* p = code_proto(vm.co->stack[ab + 1]);
+  if (!p) pyl_error(vm, EXC_TYPE, "expected a code object");
+  ProtoMon* pm = pm_of(vm, p, false);
+  return pyl_int(vm, (int64_t)(pm ? pm->local[t] : 0));
+}
+static Value mo_set_local_events(VM& vm, uint32_t ab, int nargs, Dict*) {
+  int t = check_tool(vm, arg_int(vm, ab, nargs, 0, "set_local_events"));
+  MonitorState* m = mon_used(vm, t);
+  if (nargs < 3) pyl_error(vm, EXC_TYPE, "set_local_events() missing arguments");
+  Proto* p = code_proto(vm.co->stack[ab + 1]);
+  if (!p) pyl_error(vm, EXC_TYPE, "expected a code object");
+  int64_t mask = 0;
+  if (!v_as_int64(vm, vm.co->stack[ab + 2], &mask))
+    pyl_error(vm, EXC_TYPE, "set_local_events() mask must be int");
+  if (mask & ~((1ll << MON_EV_COUNT) - 1))
+    pyl_error(vm, EXC_VALUE, "invalid event set");
+  for (int e = 0; e < MON_EV_COUNT; e++)
+    if ((mask & mon_bit((MonEvent)e)) && !v_is_ptr(m->cbs[t][e]))
+      pyl_error(vm, EXC_VALUE, "tool %d must have a callback registered for event %s", t,
+                ev_name(e));
+  ProtoMon* pm = pm_of(vm, p, true);
+  if (!pm) pyl_throw_oom(vm, sizeof(ProtoMon));
+  pm->local[t] = (uint32_t)mask;
+  mon_recompute_active(vm, m);
+  return VAL_NONE;
+}
+static Value mo_restart_events(VM& vm, uint32_t, int, Dict*) {
+  // 清空所有 Proto 的 DISABLE 状态（遍历 GC 对象链；此时不执行脚本）
+  for (GCObject* o = vm.gc.objects; o; o = o->next) {
+    if (o->tt != T_PROTO) continue;
+    ProtoMon* pm = (ProtoMon*)((Proto*)o)->mon_data;
+    if (!pm) continue;
+    memset(pm->dis_code, 0, sizeof(pm->dis_code));
+    if (pm->dis) memset(pm->dis, 0, pm_bytes(pm->ncode));
+  }
+  return VAL_NONE;
+}
+static Value mo_get_tool_name(VM& vm, uint32_t ab, int nargs, Dict*) {
+  return mo_get_tool(vm, ab, nargs, nullptr);
+}
+
+// sys.settrace / setprofile
+static Value sy_settrace(VM& vm, uint32_t ab, int nargs, Dict*) {
+  MonitorState* m = mon_state(vm);
+  Value fn = nargs >= 1 ? vm.co->stack[ab] : VAL_NONE;
+  if (v_is_none(fn)) {
+    m->trace_cb = VAL_NONE;
+    m->events[3] = 0;
+  } else {
+    m->trace_cb = fn;
+    m->events[3] = mon_bit(MEV_PY_START) | mon_bit(MEV_PY_RESUME) | mon_bit(MEV_LINE) |
+                   mon_bit(MEV_PY_RETURN) | mon_bit(MEV_PY_YIELD) | mon_bit(MEV_RAISE) |
+                   mon_bit(MEV_INSTRUCTION);
+    // 已有帧的 f_trace 复位为 None（CPython：settrace 只影响之后的 call）
+  }
+  mon_recompute_active(vm, m);
+  return VAL_NONE;
+}
+static Value sy_gettrace(VM& vm, uint32_t, int, Dict*) {
+  MonitorState* m = mon_state(vm);
+  return v_is_ptr(m->trace_cb) ? m->trace_cb : VAL_NONE;
+}
+static Value sy_setprofile(VM& vm, uint32_t ab, int nargs, Dict*) {
+  MonitorState* m = mon_state(vm);
+  Value fn = nargs >= 1 ? vm.co->stack[ab] : VAL_NONE;
+  if (v_is_none(fn)) {
+    m->profile_cb = VAL_NONE;
+    m->events[4] = 0;
+    m->profile_c_active = 0;
+  } else {
+    m->profile_cb = fn;
+    // CPython setprofile 走 PY_START/PY_RETURN + C_RETURN/C_RAISE（CALL 事件不参与，避免双 call）
+    uint32_t mask = mon_bit(MEV_PY_START) | mon_bit(MEV_PY_RETURN);
+    m->events[4] = mask;
+    // C_RETURN/C_RAISE 只在回调工具需要时包裹 native——统一开启（简单且正确）
+    m->events[4] |= mon_bit(MEV_C_RETURN) | mon_bit(MEV_C_RAISE);
+    m->profile_c_active = 1;
+  }
+  mon_recompute_active(vm, m);
+  return VAL_NONE;
+}
+static Value sy_getprofile(VM& vm, uint32_t, int, Dict*) {
+  MonitorState* m = mon_state(vm);
+  return v_is_ptr(m->profile_cb) ? m->profile_cb : VAL_NONE;
+}
+
+// sys._getframe / _current_frames
+static Value sy_getframe(VM& vm, uint32_t ab, int nargs, Dict*) {
+  int64_t depth = 0;
+  if (nargs >= 1) {
+    Value d = vm.co->stack[ab];
+    if (v_is_double(d) || !v_as_int64(vm, d, &depth) || depth < 0)
+      pyl_error(vm, EXC_VALUE, "_getframe() argument must be a non-negative int");
+  }
+  Value fv = mon_frame_at_depth(vm, depth);
+  if (!v_is_ptr(fv)) pyl_error(vm, EXC_VALUE, "_getframe(): call stack is not deep enough");
+  return fv;
+}
+static Value sy_current_frames(VM& vm, uint32_t, int, Dict*) {
+  Value fv = mon_frame_at_depth(vm, 0);
+  Dict* d = pyl_new_dict(vm);  // nokeep: 入保活表；dict_set 无用户代码
+  dict_set(vm, d, pyl_int(vm, 0), fv);
+  return v_ptrv(d);
+}
+
+// ---------------- 注册 ----------------
+static void mon_fn(VM& vm, Module* mod, const char* name, NativeFn fn) {
+  pyl_reg_native(vm, mod->globals, name, fn);
+}
+void rt_register_monitoring(VM& vm) {
+  Value sv;
+  if (!dict_get_str(vm, vm.modules, pyl_str_c(vm, "sys"), &sv) || !v_is_ptr(sv) ||
+      v_ptr(sv)->tt != T_MODULE)
+    return;
+  Module* sys = (Module*)v_ptr(sv);
+  MonitorState* m = mon_state(vm);
+  if (!v_is_ptr(m->missing)) m->missing = v_ptrv(new_singleton(vm));
+  if (!v_is_ptr(m->disable)) m->disable = v_ptrv(new_singleton(vm));
+
+  // sys.monitoring：Module 形态（import sys.monitoring 不可用，接口对齐）
+  Module* mon = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
+  memset((char*)mon + sizeof(GCObject), 0, sizeof(Module) - sizeof(GCObject));
+  mon->name = pyl_str_c(vm, "sys.monitoring");
+  mon->globals = pyl_new_dict(vm);
+  dict_set_str(vm, sys->globals, pyl_str_c(vm, "monitoring"), v_ptrv(mon));
+  mon_fn(vm, mon, "use_tool_id", mo_use_tool);
+  mon_fn(vm, mon, "free_tool_id", mo_free_tool);
+  mon_fn(vm, mon, "get_tool", mo_get_tool);
+  mon_fn(vm, mon, "clear_tool_id", mo_clear_tool);
+  mon_fn(vm, mon, "get_events", mo_get_events);
+  mon_fn(vm, mon, "set_events", mo_set_events);
+  mon_fn(vm, mon, "get_local_events", mo_get_local_events);
+  mon_fn(vm, mon, "set_local_events", mo_set_local_events);
+  mon_fn(vm, mon, "register_callback", mo_register_callback);
+  mon_fn(vm, mon, "restart_events", mo_restart_events);
+  mon_fn(vm, mon, "get_tool_name", mo_get_tool_name);
+  dict_set_str(vm, mon->globals, pyl_str_c(vm, "DEBUGGER_ID"), pyl_int(vm, 0));
+  dict_set_str(vm, mon->globals, pyl_str_c(vm, "COVERAGE_ID"), pyl_int(vm, 1));
+  dict_set_str(vm, mon->globals, pyl_str_c(vm, "PROFILER_ID"), pyl_int(vm, 2));
+  dict_set_str(vm, mon->globals, pyl_str_c(vm, "OPTIMIZER_ID"), pyl_int(vm, 5));
+  dict_set_str(vm, mon->globals, pyl_str_c(vm, "MISSING"), m->missing);
+  dict_set_str(vm, mon->globals, pyl_str_c(vm, "DISABLE"), m->disable);
+  // events 命名空间
+  {
+    Module* ev = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
+    memset((char*)ev + sizeof(GCObject), 0, sizeof(Module) - sizeof(GCObject));
+    ev->name = pyl_str_c(vm, "sys.monitoring.events");
+    ev->globals = pyl_new_dict(vm);
+    dict_set_str(vm, mon->globals, pyl_str_c(vm, "events"), v_ptrv(ev));
+    static const char* N[MON_EV_COUNT] = {
+        "PY_START", "PY_RESUME", "PY_RETURN", "PY_YIELD", "CALL", "LINE",
+        "INSTRUCTION", "JUMP", "BRANCH_LEFT", "BRANCH_RIGHT", "RAISE", "RERAISE",
+        "EXCEPTION_HANDLED", "PY_UNWIND", "PY_THROW", "STOP_ITERATION",
+        "C_RETURN", "C_RAISE"};
+    for (int e = 0; e < MON_EV_COUNT; e++)
+      dict_set_str(vm, ev->globals, pyl_str_c(vm, N[e]), pyl_int(vm, (int64_t)mon_bit((MonEvent)e)));
+  }
+  // sys 接口
+  mon_fn(vm, sys, "_getframe", sy_getframe);
+  mon_fn(vm, sys, "_current_frames", sy_current_frames);
+  mon_fn(vm, sys, "settrace", sy_settrace);
+  mon_fn(vm, sys, "gettrace", sy_gettrace);
+  mon_fn(vm, sys, "setprofile", sy_setprofile);
+  mon_fn(vm, sys, "getprofile", sy_getprofile);
+}
+
+}  // namespace pyl

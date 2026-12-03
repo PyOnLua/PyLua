@@ -2296,6 +2296,188 @@ static void test_plc_meta_roundtrip() {
   mark("[plcmeta] done\n");
 }
 
+// .plc v18 局部变量调试信息往返：编译器产出 varnames/localvars（名字、寄存器、生效区间），
+// 明文/加密往返后逐项一致；--strip 档整段清零；v16（无该段）仍可只读兼容。
+static void test_plc_localvars_roundtrip() {
+  mark("[plcloc] enter\n");
+  VM* vm = vm_create();
+  const char* src =
+      "def f(a, b=1):\n"
+      "    x = a + b\n"
+      "    y = [i for i in range(3)]\n"
+      "    return x\n";
+  Proto* p = pyl_compile(*vm, src, (uint32_t)strlen(src), "<plcloc>", "m");
+  CHECK(p != nullptr);
+  if (!p) { vm_destroy(vm); return; }
+  uint32_t pp = gc_pin(*vm, v_ptrv(p));
+  CHECK(p->nprotos == 1);  // 模块 → f（推导式是 f 的子 proto）
+  Proto* fp = p->nprotos == 1 ? p->protos[0] : nullptr;
+  CHECK(fp != nullptr);
+  if (fp) {
+    // 名字表：形参 → 函数体局部 → 内联推导式循环变量（按入表顺序去重）
+    const char* want[] = {"a", "b", "x", "y", "i"};
+    CHECK(fp->nvarnames == 5);
+    for (uint32_t i = 0; i < 5 && i < fp->nvarnames; i++) CHECK(str_is(fp->varnames[i], want[i]));
+    CHECK(fp->nlocalvars == 5);
+    // 形参与函数体局部：寄存器 0..3、区间 [0, ncode)
+    for (uint32_t i = 0; i < 4 && i < fp->nlocalvars; i++) {
+      CHECK(fp->localvars[i].reg == i);
+      CHECK(fp->localvars[i].start == 0);
+      CHECK(fp->localvars[i].end == fp->ncode);
+    }
+    // 推导式循环变量：区间严格落在函数体内（不是 [0,ncode)），寄存器在临时区
+    if (fp->nlocalvars == 5) {
+      const ProtoLocalVar& lv = fp->localvars[4];
+      CHECK(str_is(fp->varnames[lv.name], "i"));
+      CHECK(lv.start > 0 && lv.end <= fp->ncode && lv.start < lv.end);
+      CHECK(lv.reg >= 4);
+    }
+  }
+  const char* paths[2] = {"build/tmp/_plcloc_plain.plc", "build/tmp/_plcloc_crypt.plc"};
+  CHECK(pyl_serialize(*vm, p, paths[0], true, false));
+  CHECK(pyl_serialize(*vm, p, paths[1], false, false));
+  for (int k = 0; k < 2; k++) {
+    Proto* q = pyl_deserialize(*vm, paths[k]);
+    CHECK(q != nullptr);
+    if (q) {
+      uint32_t pq = gc_pin(*vm, v_ptrv(q));
+      Proto* qf = q->nprotos == 1 ? q->protos[0] : nullptr;
+      CHECK(qf != nullptr);
+      if (qf && fp) {
+        CHECK(qf->nvarnames == fp->nvarnames && qf->nlocalvars == fp->nlocalvars);
+        for (uint32_t i = 0; i < qf->nvarnames && i < fp->nvarnames; i++)
+          CHECK(qf->varnames[i]->len == fp->varnames[i]->len &&
+                memcmp(qf->varnames[i]->data, fp->varnames[i]->data, fp->varnames[i]->len) == 0);
+        for (uint32_t i = 0; i < qf->nlocalvars && i < fp->nlocalvars; i++) {
+          CHECK(qf->localvars[i].name == fp->localvars[i].name);
+          CHECK(qf->localvars[i].reg == fp->localvars[i].reg);
+          CHECK(qf->localvars[i].start == fp->localvars[i].start);
+          CHECK(qf->localvars[i].end == fp->localvars[i].end);
+        }
+      }
+      gc_unpin(*vm, pq);
+    }
+    remove(paths[k]);
+  }
+  // --strip：调试段清零（f_locals 退化为仅形参）
+  const char* sp = "build/tmp/_plcloc_strip.plc";
+  CHECK(pyl_serialize(*vm, p, sp, true, true));
+  Proto* qs = pyl_deserialize(*vm, sp);
+  CHECK(qs != nullptr);
+  if (qs) {
+    uint32_t pqs = gc_pin(*vm, v_ptrv(qs));
+    CHECK(qs->nprotos == 1 && qs->protos[0]->nvarnames == 0 && qs->protos[0]->nlocalvars == 0);
+    gc_unpin(*vm, pqs);
+  }
+  remove(sp);
+  // 兼容 v16：无嵌套 proto 的模块（v18 段恒为末尾 8 个 0 字节）——去掉该段、改写版本号并重算 CRC。
+  // 嵌套 proto 各自带 v18 段，无法靠截尾降级（这里刻意选无函数源码）。
+  {
+    const char* v16p = "build/tmp/_plcloc_v16.plc";
+    const char* msrc = "x = 1\n";
+    Proto* mp = pyl_compile(*vm, msrc, (uint32_t)strlen(msrc), "<plcloc16>", "m");
+    CHECK(mp != nullptr);
+    if (!mp) { vm_destroy(vm); return; }
+    CHECK(pyl_serialize(*vm, mp, v16p, true, false));
+    FILE* f = fopen(v16p, "rb");
+    CHECK(f != nullptr);
+    if (f) {
+      fseek(f, 0, SEEK_END);
+      long sz = ftell(f);
+      fseek(f, 0, SEEK_SET);
+      std::vector<uint8_t> b((size_t)sz);
+      CHECK(fread(b.data(), 1, b.size(), f) == b.size());
+      fclose(f);
+      CHECK(b.size() > 12 + 8);
+      b.resize(b.size() - 4 - 8);  // 去尾 CRC(4) + 模块 v18 段(8)
+      uint32_t v16 = 16;
+      memcpy(&b[4], &v16, 4);
+      uint32_t crc = 0xFFFFFFFFu;
+      for (size_t i = 8; i < b.size(); i++) {
+        crc ^= b[i];
+        for (int k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(crc & 1)));
+      }
+      crc ^= 0xFFFFFFFFu;
+      for (int i = 0; i < 4; i++) b.push_back((uint8_t)(crc >> (i * 8)));
+      f = fopen(v16p, "wb");
+      CHECK(f != nullptr);
+      if (f) { CHECK(fwrite(b.data(), 1, b.size(), f) == b.size()); fclose(f); }
+      Proto* q16 = pyl_deserialize(*vm, v16p);
+      CHECK(q16 != nullptr);
+      if (q16) {
+        CHECK(q16->nvarnames == 0 && q16->nlocalvars == 0 && q16->ncode > 0);
+      }
+    }
+    remove(v16p);
+  }
+  gc_unpin(*vm, pp);
+  vm_destroy(vm);
+  mark("[plcloc] done\n");
+}
+
+
+// sys.monitoring 状态是 GC 根：gc.collect() 后 tool 名/回调仍有效（MonitorState 经 vm.mon 挂根）
+static void test_monitor_gc_root() {
+  mark("[mongc] enter\n");
+  VM* vm = vm_create();
+  FILE* cap = tmpfile();
+  CHECK(cap != nullptr);
+  if (cap) {
+    vm->out = cap;
+    vm->errout = cap;
+    const char* src =
+        "import sys, gc\n"
+        "m = sys.monitoring\n"
+        "m.use_tool_id(m.DEBUGGER_ID, 'g')\n"
+        "seen = []\n"
+        "def cb(code, line): seen.append(1)\n"
+        "m.register_callback(m.DEBUGGER_ID, m.events.LINE, cb)\n"
+        "m.set_events(m.DEBUGGER_ID, int(m.events.LINE))\n"
+        "gc.collect()\n"
+        "def f(n):\n"
+        "    a = n + 1\n"
+        "    return a\n"
+        "f(1)\n"
+        "m.set_events(m.DEBUGGER_ID, 0)\n"
+        "print(m.get_tool(m.DEBUGGER_ID), len(seen) > 0)\n";
+    int rc = pyl_run_source(*vm, src, (uint32_t)strlen(src), "<mongc>");
+    fflush(cap);
+    char buf[128] = {0};
+    rewind(cap);
+    size_t n = fread(buf, 1, sizeof(buf) - 1, cap);
+    fclose(cap);
+    CHECK(rc == 0);
+    CHECK(n == 7 && memcmp(buf, "g True\n", 7) == 0);
+  }
+  vm_destroy(vm);
+  mark("[mongc] done\n");
+}
+
+// PYTHONBREAKPOINT=0：breakpoint() 为空操作（不导入 pdb、不弹交互）
+static void test_breakpoint_env() {
+  mark("[bpenv] enter\n");
+  set_env_var("PYTHONBREAKPOINT", "0");
+  VM* vm = vm_create();
+  FILE* cap = tmpfile();
+  CHECK(cap != nullptr);
+  if (cap) {
+    vm->out = cap;
+    vm->errout = cap;
+    const char* src = "breakpoint()\nprint('noop')\n";
+    int rc = pyl_run_source(*vm, src, (uint32_t)strlen(src), "<bpenv>");
+    fflush(cap);
+    char buf[64] = {0};
+    rewind(cap);
+    size_t n = fread(buf, 1, sizeof(buf) - 1, cap);
+    fclose(cap);
+    CHECK(rc == 0);
+    CHECK(n == 5 && memcmp(buf, "noop\n", 5) == 0);
+  }
+  vm_destroy(vm);
+  set_env_var("PYTHONBREAKPOINT", "");
+  mark("[bpenv] done\n");
+}
+
 // .plc 闭包往返（C-16 回归）：deser_proto 曾拿子函数自己的 maxstack/nup 校验其 upvalue 描述符
 // （描述符 idx 相对父帧）——闭包捕获父帧高寄存器局部变量、兄弟闭包各捕获不同外层变量时，
 // 编译器自产的合法 .plc 被拒收（asyncio/collections/csv/ctypes 缓存全部失效、纯字节码发布 ImportError）。
@@ -4009,6 +4191,9 @@ int main(int argc, char** argv) {
     {"half_built_proto", test_half_built_proto},
     {"function_attrs", test_function_attrs},
     {"plc_meta_roundtrip", test_plc_meta_roundtrip},
+    {"plc_localvars_roundtrip", test_plc_localvars_roundtrip},
+    {"breakpoint_env", test_breakpoint_env},
+    {"monitor_gc_root", test_monitor_gc_root},
     {"plc_closure_roundtrip", test_plc_closure_roundtrip},
     {"plc_stdlib_roundtrip", test_plc_stdlib_roundtrip},
     {"memview_gc", test_memview_gc},

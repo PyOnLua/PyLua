@@ -2023,6 +2023,7 @@ static PrimKind prim_kind(VM& vm, Value v) {
     case T_RANGE: return PK_RANGE;
     case T_ARRAY: return PK_ARRAY;
     case T_LRU: return PK_LRU;
+    case T_FRAME: return PK_FRAME;
     case T_INT64: return PK_INT;
     case T_BIGINT: return PK_INT;  // 语义上是 int（type/isinstance 报 int）
     case T_FUNCTION: return PK_FUNCTION;
@@ -2434,6 +2435,10 @@ static bool try_call_swallows(VM& vm, Value f, Value* args, uint32_t nargs,
 static Value module_annotations(VM& vm, Module* m);  // 定义在后（注解模型一节）
 
 bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
+  if (v_is_ptr(obj) && v_ptr(obj)->tt == T_FRAME) {
+    if (mon_frame_getattr(vm, (FrameObj*)v_ptr(obj), name, out)) return true;
+    return false;
+  }
   static const ExcKind ATTR[] = {EXC_ATTRIBUTE};
   if (v_is_ptr(obj)) {
     GCObject* o = v_ptr(obj);
@@ -3115,6 +3120,72 @@ static Value type_getattr_default_protected(VM& vm, Value cls, Str* name, int* r
   return *rc == 0 ? da.out : out;   // 成功取 da.out；失败 out 是异常对象
 }
 
+// 代码对象构造（函数 __code__ 与监控事件共用）：code 类来自 prelude 的 __code_type__，
+// payload 指向 Proto（GC 已遍历 Instance payload）——监控 set_local_events 据此反解。
+Value pyl_code_from_proto(VM& vm, Proto* p) {
+  if (!p) return VAL_NONE;
+  Value cv;
+  if (!dict_get_str(vm, vm.builtins, pyl_str_c(vm, "__code_type__"), &cv)) return VAL_NONE;
+  RootScope scope(vm);  // 以下临时 tuple 全部挂根，防 pyl_call 期间被回收
+  // co_varnames：形参 → 仅关键字 → *args → **kwargs → 其余局部（CPython 顺序）
+  std::vector<Value> names;
+  std::vector<Value> runs;
+  if (p->varnames && p->nvarnames) {
+    uint32_t i = 0;
+    for (; i < p->nparam_names && i < p->nvarnames; i++) names.push_back(v_ptrv(p->varnames[i]));
+    uint32_t va = p->nparam_names;
+    uint32_t kw = va + (p->is_vararg ? 1 : 0);
+    uint32_t ko = kw + (p->has_kwargs ? 1 : 0);
+    for (uint32_t j = 0; j < p->nkwonly && ko + j < p->nvarnames; j++)
+      names.push_back(v_ptrv(p->varnames[ko + j]));
+    if (p->is_vararg && va < p->nvarnames) names.push_back(v_ptrv(p->varnames[va]));
+    if (p->has_kwargs && kw < p->nvarnames) names.push_back(v_ptrv(p->varnames[kw]));
+    uint32_t rest = ko + p->nkwonly;
+    for (; rest < p->nvarnames; rest++) names.push_back(v_ptrv(p->varnames[rest]));
+  } else {
+    for (uint32_t i = 0; i < p->nparam_names; i++) names.push_back(v_ptrv(p->param_names[i]));
+    for (uint32_t i = 0; i < p->nkwonly; i++) names.push_back(v_ptrv(p->kwonly_names[i]));
+    if (p->is_vararg) names.push_back(v_ptrv(pyl_str_c(vm, "args")));
+    if (p->has_kwargs) names.push_back(v_ptrv(pyl_str_c(vm, "kwargs")));
+  }
+  Value vtuple = v_ptrv(pyl_new_tuple(vm, names.data(), (uint32_t)names.size()));
+  scope.keep(vtuple);
+  // co_lines()：按行号变化压缩成 (start, end, line) 三元组序列
+  if (p->lines) {
+    for (uint32_t i = 0; i < p->ncode;) {
+      uint32_t ln = p->lines[i], j = i + 1;
+      while (j < p->ncode && p->lines[j] == ln) j++;
+      Value t3[3] = {pyl_int(vm, (int64_t)i), pyl_int(vm, (int64_t)j), pyl_int(vm, (int64_t)ln)};
+      Value tv = v_ptrv(pyl_new_tuple(vm, t3, 3));
+      scope.keep(tv);
+      runs.push_back(tv);
+      i = j;
+    }
+  }
+  Value ltuple = v_ptrv(pyl_new_tuple(vm, runs.data(), (uint32_t)runs.size()));
+  scope.keep(ltuple);
+  Value cargs[11];
+  cargs[0] = p->name ? v_ptrv(p->name) : VAL_NONE;
+  cargs[1] = p->qualname ? v_ptrv(p->qualname) : cargs[0];
+  cargs[2] = p->source ? v_ptrv(p->source) : VAL_NONE;  // Proto.source 存的是文件名（回溯同源）
+  cargs[3] = pyl_int(vm, (int64_t)p->first_line);
+  cargs[4] = pyl_int(vm, (int64_t)p->numparams);
+  cargs[5] = vtuple;
+  cargs[6] = pyl_int(vm, (int64_t)p->nposonly);
+  cargs[7] = pyl_int(vm, (int64_t)p->nkwonly);
+  uint32_t co_flags = 0;
+  if (p->is_vararg) co_flags |= 0x04;   // CO_VARARGS
+  if (p->has_kwargs) co_flags |= 0x08;  // CO_VARKEYWORDS
+  if (p->flags & PF_GENERATOR) co_flags |= 0x20;  // CO_GENERATOR
+  cargs[8] = pyl_int(vm, (int64_t)co_flags);
+  cargs[9] = pyl_int(vm, (int64_t)names.size());
+  cargs[10] = ltuple;
+  Value code = pyl_call(vm, cv, cargs, 11);
+  if (v_is_ptr(code) && v_ptr(code)->tt == T_INSTANCE)
+    ((Instance*)v_ptr(code))->payload = v_ptrv(p);
+  return code;
+}
+
 Value pyl_getattr(VM& vm, Value obj, Str* name) {
   // super 代理
   if (v_is_ptr(obj) && v_ptr(obj)->tt == T_SUPER)
@@ -3205,41 +3276,13 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       }
       if (dunder_name(name, 7) && str_eq(name, pyl_str_c(vm, "__code__"))) {
         PinGuard pf(vm, v_ptrv(f));  // 构造 code 对象的 pyl_call 可重入 → f->slots 重取前须保活
-        // 最小代码对象：__prelude__ 动态建的 code 类（内建名 __code_type__）承载。
-        Value cv;
-        if (!dict_get_str(vm, vm.builtins, pyl_str_c(vm, "__code_type__"), &cv))
-          pyl_error(vm, EXC_ATTRIBUTE, "'function' object has no attribute '__code__'");
         if (!f->slots) {
           f->slots = pyl_new_dict(vm);
           gc_barrier(vm, o, v_ptrv(f->slots));  // 首建边屏障（同实例 attrs 的 B2）
         }
-        Value cargs[9];
-        cargs[0] = f->p->name ? v_ptrv(f->p->name) : VAL_NONE;
-        cargs[1] = f->p->qualname ? v_ptrv(f->p->qualname) : cargs[0];
-        cargs[2] = f->p->source ? v_ptrv(f->p->source) : VAL_NONE;  // Proto.source 存的是文件名（回溯同源）
-        cargs[3] = pyl_int(vm, (int64_t)f->p->first_line);
-        cargs[4] = pyl_int(vm, (int64_t)f->p->numparams);
-        // Phase C：co_varnames = 位置形参（含 posonly）→ 仅关键字 → *args → **kwargs。
-        // Proto 未保存 vararg/kwarg 的实名，按 CPython 惯例名 args/kwargs 呈现（已知问题记偏差）。
-        Value vnames[512];
-        uint32_t nv = 0;
-        for (uint32_t i = 0; i < f->p->nparam_names && nv < 512; i++)
-          vnames[nv++] = v_ptrv(f->p->param_names[i]);
-        for (uint32_t i = 0; i < f->p->nkwonly && nv < 512; i++)
-          vnames[nv++] = v_ptrv(f->p->kwonly_names[i]);
-        if (f->p->is_vararg && nv < 512)
-          vnames[nv++] = v_ptrv(pyl_str_c(vm, "args"));
-        if (f->p->has_kwargs && nv < 512)
-          vnames[nv++] = v_ptrv(pyl_str_c(vm, "kwargs"));
-        cargs[5] = v_ptrv(pyl_new_tuple(vm, vnames, nv));
-        cargs[6] = pyl_int(vm, (int64_t)f->p->nposonly);
-        cargs[7] = pyl_int(vm, (int64_t)f->p->nkwonly);
-        uint32_t co_flags = 0;
-        if (f->p->is_vararg) co_flags |= 0x04;   // CO_VARARGS
-        if (f->p->has_kwargs) co_flags |= 0x08;  // CO_VARKEYWORDS
-        if (f->p->flags & PF_GENERATOR) co_flags |= 0x20;  // CO_GENERATOR
-        cargs[8] = pyl_int(vm, (int64_t)co_flags);
-        Value code = pyl_call(vm, cv, cargs, 9);
+        Value code = pyl_code_from_proto(vm, f->p);
+        if (!v_is_ptr(code))
+          pyl_error(vm, EXC_ATTRIBUTE, "'function' object has no attribute '__code__'");
         dict_set_str(vm, f->slots, name, code);
         return code;
       }
@@ -3450,6 +3493,11 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
     if (str_eq(name, pyl_str_c(vm, "dialect")))
       return ((CsvWriter*)v_ptr(obj))->dialect;
   }
+  // 调试帧对象属性（f_back/f_code/f_globals/f_locals/f_lineno/…）
+  if (v_is_ptr(obj) && v_ptr(obj)->tt == T_FRAME) {
+    Value out;
+    if (mon_frame_getattr(vm, (FrameObj*)v_ptr(obj), name, &out)) return out;
+  }
   // 原生类型方法表
   PrimKind k = prim_kind(vm, obj);
   if (vm.method_tables[k]) {
@@ -3642,6 +3690,10 @@ static Value bind_setattro_hook(VM& vm, Value obj, Instance* in, Value hook) {
 void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
   if (v_is_ptr(obj)) {
     GCObject* o = v_ptr(obj);
+    if (o->tt == T_FRAME) {
+      if (mon_frame_setattr(vm, (FrameObj*)o, name, v)) return;
+      pyl_error(vm, EXC_ATTRIBUTE, "'frame' object attribute '%s' is read-only", name->data);
+    }
     if (o->tt == T_DECCTX) {
       dec_ctx_setattr(vm, (DecCtx*)o, name, v);
       return;

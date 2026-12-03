@@ -1,0 +1,76 @@
+# 577: sys.settrace / setprofile 兼容桥（保留 tool 内部实现）：call/line/return/exception/opcode
+# 与 f_trace_lines 开关；profile 的 call/return/c_return。
+import sys
+
+ev = []
+def tr(frame, event, arg):
+    if event != 'line' or frame.f_code.co_name == 'f':
+        ev.append((frame.f_code.co_name, event))
+    return tr
+def f(n):
+    a = n + 1
+    return a
+sys.settrace(tr)
+f(1)
+sys.settrace(None)
+print([e for e in ev if e[0] == 'f'])
+print(sys.gettrace() is None)
+
+# f_trace_lines = False：只有 call/return，没有 line
+ev2 = []
+def tr2(frame, event, arg):
+    if event == 'call':
+        frame.f_trace_lines = False
+    ev2.append(event)
+    return tr2
+def g():
+    x = 1
+    return x
+sys.settrace(tr2)
+g()
+sys.settrace(None)
+print(ev2)
+
+# opcode：f_trace_opcodes 打开后逐指令回调
+ops = [0]
+def tr3(frame, event, arg):
+    if event == 'call':
+        frame.f_trace_opcodes = True
+    elif event == 'opcode':
+        ops[0] += 1
+    return tr3
+def h():
+    return 1
+sys.settrace(tr3)
+h()
+sys.settrace(None)
+print('opcodes', ops[0] > 0)
+
+# exception
+ex = []
+def tr4(frame, event, arg):
+    if event == 'exception':
+        ex.append((frame.f_code.co_name, arg[0].__name__, str(arg[1])))
+    return tr4
+def boom():
+    raise ValueError('x')
+sys.settrace(tr4)
+try:
+    boom()
+except ValueError:
+    pass
+sys.settrace(None)
+print(ex)
+
+# setprofile：call → c_return（native）→ return
+pe = []
+def pf(frame, event, arg):
+    if frame.f_code.co_name == 'p':
+        pe.append(event)
+def p():
+    return len('xy')
+sys.setprofile(pf)
+p()
+sys.setprofile(None)
+print(pe)
+print(sys.getprofile() is None)

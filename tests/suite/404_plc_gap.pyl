@@ -22,7 +22,7 @@ def compile_to(name):
 rc1, d1 = compile_to('_g_ok.plc')
 rc2, d2 = compile_to('_g_ok2.plc')
 print('pyluac rc:', rc1, rc2)
-print(d1[:4] == b'PyL\x00', d1[4], (len(d1) - 24) % 8)  # .plc v16/17 同步 bump（期望同步改 17）
+print(d1[:4] == b'PyL\x00', d1[4], (len(d1) - 24) % 8)  # .plc v18/19 同步 bump（期望同步改 19）
 print('salts differ:', d1[12:20] != d2[12:20], d1[12:20] != b'\x00' * 8)
 r = subprocess.run(sys.executable + ' ' + BASE + os.sep + '_g_ok.plc', capture_output=True)
 out = r.stdout.decode() if isinstance(r.stdout, bytes) else r.stdout

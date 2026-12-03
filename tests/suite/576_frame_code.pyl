@@ -1,0 +1,42 @@
+# 576: Frame / Code 内省：sys._getframe、f_back/f_lineno/f_code/f_globals/f_locals，
+# co_name/co_filename/co_firstlineno/co_argcount/co_nlocals/co_varnames/co_lines。
+import sys
+import types
+
+def outer(a):
+    b = a + 1
+    def inner(c):
+        fr = sys._getframe(0)
+        print(fr.f_code.co_name, fr.f_lineno > 0, fr.f_lasti >= 0)
+        print(sorted(fr.f_locals.keys()))
+        print(fr.f_globals is globals())
+        bf = sys._getframe(1)
+        print(bf.f_code.co_name)
+        bf_locals = bf.f_locals
+        print('b' in bf_locals, bf_locals['b'])
+        return c + b
+    r = inner(b)
+    return r
+print('outer', outer(1))
+fr = sys._getframe()
+print(fr.f_code.co_name, fr.f_back is None)
+print(type(fr).__name__, types.FrameType is type(fr))
+try:
+    sys._getframe(9999)
+except ValueError:
+    print('depth rejected')
+
+def h(a, b=2, *args, **kw):
+    d = 1
+    return a
+c = h.__code__
+print(c.co_name, c.co_argcount, c.co_varnames, c.co_nlocals)
+print(c.co_posonlyargcount, c.co_kwonlyargcount)
+lines = c.co_lines()
+print(lines[0][0], lines[0][1] > lines[0][0])
+print(c.co_filename.endswith('576_frame_code.pyl'), c.co_firstlineno > 0)
+dead = None
+def ret():
+    return 1
+r = ret()
+print('h', h(1))

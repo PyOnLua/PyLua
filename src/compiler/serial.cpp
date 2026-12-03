@@ -214,6 +214,22 @@ static void ser_proto(Writer& w, Proto* p, bool strip) {
   w.w32(p->first_line);
   // v12+ 追加段：nposonly（`/` 之前的仅位置形参数个数，PEP 570）
   w.w8(p->nposonly);
+  // v18+ 追加段：局部变量调试信息（唯一名表 + 区间条目）。strip 档整段清零。
+  if (strip) {
+    w.w32(0);
+    w.w32(0);
+  } else {
+    w.w32(p->nvarnames);
+    for (uint32_t i = 0; i < p->nvarnames; i++) w.wstr_opt(p->varnames ? p->varnames[i] : nullptr);
+    w.w32(p->nlocalvars);
+    for (uint32_t i = 0; i < p->nlocalvars; i++) {
+      const ProtoLocalVar& e = p->localvars[i];
+      w.w32(e.name);
+      w.w8(e.reg);
+      w.w32(e.start);
+      w.w32(e.end);
+    }
+  }
 }
 
 bool pyl_serialize(VM& vm, Proto* p, const char* path, bool plain, bool strip) {
@@ -254,10 +270,12 @@ bool pyl_serialize(VM& vm, Proto* p, const char* path, bool plain, bool strip) {
 }
 
 // ---------------- 反序列化 ----
-static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6body, bool v8body, int depth = 0);
+static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6body, bool v8body,
+                          bool v18body, int depth = 0);
 
 static Proto* alloc_proto(VM& vm, uint32_t ncode, uint32_t nk, uint32_t nprotos,
-                          uint32_t nupvals, uint32_t nparams, uint32_t ntry, uint32_t nkwo) {
+                          uint32_t nupvals, uint32_t nparams, uint32_t ntry, uint32_t nkwo,
+                          uint32_t nvarnames, uint32_t nlocalvars) {
   Proto* p = (Proto*)gc_alloc(vm, T_PROTO, sizeof(Proto));
   memset((char*)p + sizeof(GCObject), 0, sizeof(Proto) - sizeof(GCObject));
   // 八个数组先分配到局部、全部到手后再成对写入"指针 + 计数"：原先先写全部计数再逐个分配，任一失败返回 nullptr，留下"计数非零、指针为空"的半建对象
@@ -269,8 +287,12 @@ static Proto* alloc_proto(VM& vm, uint32_t ncode, uint32_t nk, uint32_t nprotos,
   Str** param_names = (Str**)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (nparams + 1) * sizeof(Str*));
   TryBlock* tryb = (TryBlock*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (ntry + 1) * sizeof(TryBlock));
   Str** kwonly_names = (Str**)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (nkwo + 1) * sizeof(Str*));
+  Str** varnames = (Str**)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (nvarnames + 1) * sizeof(Str*));
+  ProtoLocalVar* localvars = (ProtoLocalVar*)vm.alloc_fn(vm.alloc_ud, nullptr, 0,
+                                                         (nlocalvars + 1) * sizeof(ProtoLocalVar));
   // 分配失败判空（自定义分配器可返 null；直 memcpy 即空指针写）。数组尚未挂到 p 上，逐个释放
-  if (!code || !lines || !k || !protos || !upvals || !param_names || !tryb || !kwonly_names) {
+  if (!code || !lines || !k || !protos || !upvals || !param_names || !tryb || !kwonly_names ||
+      !varnames || !localvars) {
     vm.alloc_fn(vm.alloc_ud, code, 0, 0);
     vm.alloc_fn(vm.alloc_ud, lines, 0, 0);
     vm.alloc_fn(vm.alloc_ud, k, 0, 0);
@@ -279,6 +301,8 @@ static Proto* alloc_proto(VM& vm, uint32_t ncode, uint32_t nk, uint32_t nprotos,
     vm.alloc_fn(vm.alloc_ud, param_names, 0, 0);
     vm.alloc_fn(vm.alloc_ud, tryb, 0, 0);
     vm.alloc_fn(vm.alloc_ud, kwonly_names, 0, 0);
+    vm.alloc_fn(vm.alloc_ud, varnames, 0, 0);
+    vm.alloc_fn(vm.alloc_ud, localvars, 0, 0);
     return nullptr;
   }
   p->code = code;
@@ -296,12 +320,17 @@ static Proto* alloc_proto(VM& vm, uint32_t ncode, uint32_t nk, uint32_t nprotos,
   p->ntry = (uint16_t)ntry;
   p->kwonly_names = kwonly_names;
   p->nkwonly = (uint8_t)nkwo;
+  p->varnames = varnames;
+  p->nvarnames = (uint16_t)nvarnames;
+  p->localvars = localvars;
+  p->nlocalvars = (uint16_t)nlocalvars;
   // 引用槽先填空值再逐个填（填常量 / 串会分配）：半建对象不得带未初始化的槽
   for (uint32_t i = 0; i < nk; i++) p->k[i] = VAL_NONE;
   for (uint32_t i = 0; i < nprotos; i++) p->protos[i] = nullptr;
   for (uint32_t i = 0; i < nupvals; i++) p->upvals[i].name = nullptr;
   for (uint32_t i = 0; i < nparams; i++) p->param_names[i] = nullptr;
   for (uint32_t i = 0; i < nkwo; i++) p->kwonly_names[i] = nullptr;
+  for (uint32_t i = 0; i < nvarnames; i++) p->varnames[i] = nullptr;
   return p;
 }
 
@@ -320,7 +349,8 @@ static void rstr_opt_std(Reader& r, bool* has, std::string* out) {
   else r.bad = true;
 }
 
-static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6body, bool v8body, int depth) {
+static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6body, bool v8body,
+                          bool v18body, int depth) {
   // 嵌套 Proto 深度上限——crafted 深链可在递归 deser 中打爆 C 栈（仅结构/范围校验，不逐指令校验 op/寄存器/跳转——已知问题记档：畸形 .plc 未定义行为）
   static constexpr int MAX_PROTO_DEPTH = 200;
   if (depth > MAX_PROTO_DEPTH) return nullptr;
@@ -374,7 +404,7 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
   std::vector<Proto*> children;
   CxxGuard<std::vector<Proto*>> gchildren(vm, &children);
   for (uint32_t i = 0; i < nprotos && !r.bad; i++) {
-    Proto* c = deser_proto(vm, r, v2body, v4body, v6body, v8body, depth + 1);
+    Proto* c = deser_proto(vm, r, v2body, v4body, v6body, v8body, v18body, depth + 1);
     if (!c) return nullptr;
     children.push_back(c);
   }
@@ -443,6 +473,35 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
     if (!r.bad) first_line = r.r32();
     if (!r.bad) nposonly = r.r8();  // v12+
   }
+  // v18+ 追加段：局部变量调试信息（唯一名表 + 区间条目）
+  std::vector<Str*> vns;
+  CxxGuard<std::vector<Str*>> gvns(vm, &vns);
+  std::vector<ProtoLocalVar> lvs;
+  CxxGuard<std::vector<ProtoLocalVar>> glvs(vm, &lvs);
+  uint32_t nvn = 0, nlv = 0;
+  if (v18body && !r.bad) {
+    nvn = r.r32();
+    if (r.bad || nvn > 65535 || nvn > r.rem()) return nullptr;
+    vns.resize(nvn, nullptr);
+    for (uint32_t i = 0; i < nvn && !r.bad; i++) {
+      vns[i] = rstr_opt(vm, r);
+      if (r.bad) break;
+    }
+    nlv = r.r32();
+    if (r.bad || nlv > 65535 || (size_t)nlv * 13 > r.rem()) return nullptr;
+    lvs.resize(nlv);
+    for (uint32_t i = 0; i < nlv && !r.bad; i++) {
+      uint32_t ni = r.r32();
+      uint8_t rg = r.r8();
+      uint32_t st = r.r32();
+      uint32_t en = r.r32();
+      if (r.bad || ni >= nvn || st > en || en > ncode) return nullptr;
+      lvs[i].name = (uint16_t)ni;
+      lvs[i].reg = rg;
+      lvs[i].start = st;
+      lvs[i].end = en;
+    }
+  }
   if (r.bad) return nullptr;
   // 结构校验（CRC 只保证完整、不保证合法；畸形 .plc 会让 VM 跳飞）
   if (numparams > 250 || maxstack > 250 || nposonly > numparams ||
@@ -456,6 +515,11 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
     if (!pns[i]) return nullptr;
   for (uint32_t i = 0; i < nkwo; i++)
     if (!kwos[i]) return nullptr;
+  // v18 调试信息：名字必须齐、寄存器落在帧内
+  for (uint32_t i = 0; i < nvn; i++)
+    if (!vns[i]) return nullptr;
+  for (uint32_t i = 0; i < nlv; i++)
+    if (lvs[i].reg >= maxstack) return nullptr;
   for (Proto* c : children) {
     if (c->nupvals == 0 || c->upvals[0].instack != 0 || c->upvals[0].idx != 0)
       return nullptr;  // upvals[0] 恒为 <env> 链，禁绑父帧寄存器
@@ -534,7 +598,7 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
       last_op != OP_RERAISE)
     return nullptr;
   // 组装
-  Proto* p = alloc_proto(vm, ncode, nk, nprotos, nup, npn, ntry, nkwo);
+  Proto* p = alloc_proto(vm, ncode, nk, nprotos, nup, npn, ntry, nkwo, nvn, nlv);
   if (!p) return nullptr;  // 分配失败
   p->name = name;
   p->source = source;
@@ -575,6 +639,8 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
   }
   for (uint32_t i = 0; i < npn; i++) p->param_names[i] = pns[i];
   for (uint32_t i = 0; i < nkwo; i++) p->kwonly_names[i] = kwos[i];
+  for (uint32_t i = 0; i < nvn; i++) p->varnames[i] = vns[i];
+  for (uint32_t i = 0; i < nlv; i++) p->localvars[i] = lvs[i];
   for (uint32_t i = 0; i < ntry; i++) p->tryb[i] = tbs[i];
   p->numparams = numparams;
   p->is_vararg = is_vararg;
@@ -600,8 +666,10 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
 
   std::vector<uint8_t> body;  // 明文 proto 流
   CxxGuard<std::vector<uint8_t>> gbody(vm, &body);
-  // 只认当前两个版本：v8/9 及更早的缓存带着旧注解模型（源码串 + 启动即注入__annotations__ = {}），一律拒收——调用方视同陈旧、重新编译
-  if (ver == PYL_PLC_VER_CRYPT) {
+  // 兼容只读：v16/v17 无局部变量调试段；v18/v19 追加。更早版本（旧注解模型）一律拒收。
+  const bool is_crypt = (ver == 17 || ver == PYL_PLC_VER_CRYPT);
+  const bool is_plain = (ver == 16 || ver == PYL_PLC_VER_PLAIN);
+  if (is_crypt) {
     if (sz < 20 + 8 + 4) return nullptr;
     uint32_t plain_len = 0;
     memcpy(&plain_len, buf + 8, 4);
@@ -630,7 +698,7 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
     }
     body.assign(plain, plain + plain_len);
     free(plain);
-  } else if (ver == PYL_PLC_VER_PLAIN) {  // 明文：proto 流 + 尾 4 字节 CRC
+  } else if (is_plain) {  // 明文：proto 流 + 尾 4 字节 CRC
     uint32_t crc_stored = 0;
     memcpy(&crc_stored, buf + sz - 4, 4);
     if (crc_stored != crc32_buf(buf + 8, (size_t)sz - 12)) {
@@ -654,7 +722,7 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
     pyl_throw(vm, vm.err);  // 先解冻再重抛（非返回 unwind）
   }
   vm.recover = &dz_jb;
-  Proto* p = deser_proto(vm, r, ver >= 2, ver >= 4, ver >= 6, ver >= PYL_PLC_VER_PLAIN);
+  Proto* p = deser_proto(vm, r, ver >= 2, ver >= 4, ver >= 6, ver >= 16, ver >= 18);
   vm.recover = dz_saved;
   vm.gc.freeze--;
   return p;

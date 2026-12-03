@@ -203,6 +203,20 @@ static int repl() {
   return 0;
 }
 
+// --pdb：导入 pdb 并以首行单步开始（settrace 后端；脚本 __main__/sys.argv/脚本目录语义不变）
+static void cli_enable_pdb(VM* vm) {
+  Module* pm = pyl_import_module(*vm, pyl_str_c(*vm, "pdb"));
+  if (!pm) return;
+  Value cls;
+  if (!dict_get_str(*vm, pm->globals, pyl_str_c(*vm, "Pdb"), &cls)) return;
+  Value inst = pyl_call(*vm, cls, nullptr, 0);
+  uint32_t pin = gc_pin(*vm, inst);
+  Value st;
+  if (pyl_trygetattr(*vm, inst, pyl_str_c(*vm, "set_trace"), &st))
+    pyl_call(*vm, st, nullptr, 0);
+  gc_unpin(*vm, pin);
+}
+
 int main(int argc, char** argv) {
   setvbuf(stderr, nullptr, _IONBF, 0);  // 崩溃前诊断不因缓冲丢失
 #ifdef _WIN32
@@ -284,6 +298,7 @@ int main(int argc, char** argv) {
   const char* inline_code = nullptr;
   const char* script = nullptr;
   const char* src_encoding = nullptr;  // v0.11：非 UTF-8 源文件（如 GBK 保存的中文脚本）
+  bool use_pdb = false;                // --pdb：在脚本首行进入本地调试器
   int script_idx = 0, inline_idx = 0;  // v0.12：sys.argv 填充用（参数原样透传给脚本）
   for (int i = 1; i < argc; i++) {
     // 脚本名之后的参数归脚本（sys.argv 原样透传），不再解释为解释器选项（2026-11-26，中低危清单：
@@ -292,6 +307,7 @@ int main(int argc, char** argv) {
     if (strcmp(argv[i], "--test-suite") == 0 && i + 1 < argc) suite_dir = argv[++i];
     else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) { inline_idx = i; inline_code = argv[++i]; break; }  // -c 之后归 sys.argv（第二轮审核 Reg-11）
     else if (strcmp(argv[i], "--source-encoding") == 0 && i + 1 < argc) src_encoding = argv[++i];
+    else if (strcmp(argv[i], "--pdb") == 0) use_pdb = true;
     else if (!script && strncmp(argv[i], "-", 1) != 0) { script = argv[i]; script_idx = i; }
   }
   if (suite_dir) return run_suite(suite_dir);
@@ -303,6 +319,7 @@ int main(int argc, char** argv) {
       for (int k = inline_idx + 2; k < argc; k++) av.push_back(argv[k]);
       pyl_set_argv(*vm, (int)av.size(), av.data());
     }
+    if (use_pdb) cli_enable_pdb(vm);
     int rc = pyl_run_source(*vm, inline_code, (uint32_t)strlen(inline_code), "<cmd>");
     vm_destroy(vm);
     pyl_threads_shutdown(true);  // 非守护线程 join（CPython 退出语义）
@@ -314,6 +331,7 @@ int main(int argc, char** argv) {
     VM* vm = vm_create();
     // v0.12：sys.argv = 脚本路径 + 其后全部参数（原样透传，脚本自有 -x/--flag 生效）
     pyl_set_argv(*vm, argc - script_idx, argv + script_idx);
+    if (use_pdb) cli_enable_pdb(vm);
     // argv 已统一转为 UTF-8，直接作为诊断名（chunkname / traceback / co_filename）
     const char* script_name = script;
     int rc;

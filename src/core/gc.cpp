@@ -158,12 +158,37 @@ static void gc_trav_proto(VM& vm, GCObject* o) {
   if (p->kwonly_names)
     for (uint32_t i = 0; i < p->nkwonly; i++)
       if (p->kwonly_names[i]) gc_mark_value(vm, v_ptrv(p->kwonly_names[i]));
+  // v18 调试信息：唯一名表（localvars 只存下标，不持有引用）
+  if (p->varnames)
+    for (uint32_t i = 0; i < p->nvarnames; i++)
+      if (p->varnames[i]) gc_mark_value(vm, v_ptrv(p->varnames[i]));
   if (p->ics)  // 内联缓存槽的 val 是 GC 引用
     for (uint32_t i = 0; i < p->ncode; i++)
       if (p->ics[i].valid) gc_mark_value(vm, p->ics[i].val);
 }
-static void gc_trav_function(VM& vm, GCObject* o) {
-  Function* f = (Function*)o;
+// 帧对象：func/code/globals/trace 是脚本引用；ci/co/proto 为裸指针（生命周期由 cache 失效规则保证）
+static void gc_trav_frame(VM& vm, GCObject* o) {
+  FrameObj* f = (FrameObj*)o;
+  gc_mark_value(vm, f->func);
+  gc_mark_value(vm, f->code);
+  gc_mark_value(vm, f->globals);
+  gc_mark_value(vm, f->trace);
+}
+// 监控状态：回调、tool 名、单例、帧/代码缓存、settrace/setprofile 回调
+static void gc_trav_monitor(VM& vm, GCObject* o) {
+  MonitorState* m = (MonitorState*)o;
+  for (int t = 0; t < MON_TOOL_COUNT; t++) {
+    gc_mark_value(vm, m->names[t]);
+    for (int e = 0; e < MON_EV_COUNT; e++) gc_mark_value(vm, m->cbs[t][e]);
+  }
+  gc_mark_value(vm, m->missing);
+  gc_mark_value(vm, m->disable);
+  gc_mark_value(vm, m->trace_cb);
+  gc_mark_value(vm, m->profile_cb);
+  if (m->frame_cache) gc_mark_value(vm, v_ptrv(m->frame_cache));
+  if (m->code_cache) gc_mark_value(vm, v_ptrv(m->code_cache));
+}
+static void gc_trav_function(VM& vm, GCObject* o) {  Function* f = (Function*)o;
   // 判空化：v_ptrv(nullptr) 带 0x7FFC 标签=mark 解引用null
   if (f->p) gc_mark_value(vm, v_ptrv(f->p));
   for (uint32_t i = 0; i < f->nupvals; i++)
@@ -424,6 +449,8 @@ static void gc_mark_roots(VM& vm, bool minor) {
   // NotImplemented 单例：prelude 脚本实例，协议判定每每解引用——常驻根
   if (v_is_ptr(vm.not_impl)) gc_mark_value(vm, vm.not_impl);
   if (v_is_ptr(vm.last_exc)) gc_mark_value(vm, vm.last_exc);  // 最近捕获异常（sys.exc_info 现状）
+  // 监控状态：vm.mon 是裸指针根（sys.monitoring 的全部回调/缓存都在其内）
+  if (vm.mon) gc_mark_value(vm, v_ptrv(vm.mon));
   // 元类 __call__ 默认实现的一次性跳过标记（typing 轮 3c）：存活期持有被实例化的类——常驻根
   if (v_is_ptr(vm.meta_call_skip)) gc_mark_value(vm, vm.meta_call_skip);
   // weak_pending/finals 队根挂（审核轮存量洞修复）
@@ -1151,12 +1178,17 @@ static void gc_free_list(VM& vm, GCObject* o) { gc_pf_free(vm, ((List*)o)->items
 static void gc_free_dict(VM& vm, GCObject* o) {
   Dict* d = (Dict*)o; gc_pf_free(vm, d->entries, o); gc_pf_free(vm, d->index, o);
 }
-static void gc_free_proto(VM& vm, GCObject* o) {
-  Proto* p = (Proto*)o;
+static void gc_free_proto(VM& vm, GCObject* o) {  Proto* p = (Proto*)o;
   gc_pf_free(vm, p->code, o); gc_pf_free(vm, p->lines, o); gc_pf_free(vm, p->cols, o);
   gc_pf_free(vm, p->k, o); gc_pf_free(vm, p->protos, o); gc_pf_free(vm, p->upvals, o);
   gc_pf_free(vm, p->param_names, o); gc_pf_free(vm, p->kwonly_names, o);
   gc_pf_free(vm, p->tryb, o); gc_pf_free(vm, p->ics, o);
+  gc_pf_free(vm, p->varnames, o); gc_pf_free(vm, p->localvars, o);
+  if (p->mon_data) { vm.alloc_fn(vm.alloc_ud, p->mon_data, 0, 0); p->mon_data = nullptr; }
+}
+// 监控状态回收：清 vm.mon（vm_destroy 路径；子缓存 Dict 由通用回收负责）
+static void gc_free_monitor(VM& vm, GCObject* o) {
+  if (vm.mon == (MonitorState*)o) vm.mon = nullptr;
 }
 // T_FUNCTION/T_TYPE：upvals/mro 数组内联于对象尾部，不单独释放（gc_free_none）
 static void gc_free_coroutine(VM& vm, GCObject* o) {
@@ -1438,6 +1470,8 @@ static void gc_register_builtins() {
   gc_register_type(T_CSVWRITER,  "csvwriter",  gc_trav_csvwriter, gc_free_none);   // 拼行缓冲=局部 StrBuf（SbGuard），无裸资源
   gc_register_type(T_MAPPINGPROXY, "mappingproxy", gc_trav_mappingproxy, gc_free_none);  // typing 轮 3d-2：类 __dict__ 只读视图
   gc_register_type(T_MEMVIEW, "memview", gc_trav_memview, gc_free_memview);  // 本次轮：owner 挂根 + 导出计数归还
+  gc_register_type(T_FRAME, "frame", gc_trav_frame, gc_free_none);   // 调试帧对象（调试体系轮）
+  gc_register_type(T_MONITOR, "monitoring", gc_trav_monitor, gc_free_monitor);  // sys.monitoring 状态
 }
 
 static void gc_ensure_registry() {

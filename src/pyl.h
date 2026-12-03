@@ -164,6 +164,8 @@ enum TypeTag : uint8_t {
   T_NATITER,
   T_ARRAY,
   T_LRU,
+  T_FRAME,    // 调试帧对象（调试体系轮，尾部追加；runtime/monitoring.cpp）
+  T_MONITOR,  // sys.monitoring 状态（调试体系轮，尾部追加；懒建于 vm.mon）
   T_COUNT
 };
 
@@ -196,6 +198,9 @@ struct Upvalue   { GCObject h; Value* slot; Value closed; Upvalue* next_open; };
 struct UpvalDesc { Str* name; uint8_t instack; uint8_t idx; };
 // hend：handler 区间终点（RERAISE 后合并点）。
 struct TryBlock  { uint32_t start, end, handler; uint8_t depth; uint32_t hend; };
+// 局部变量调试信息（.plc v18）：name 为 Proto::varnames 下标；[start,end) 是指令区间。
+// 同一名字可有多条（内联推导式遮蔽外层同名局部），取覆盖当前偏移的最后一条。
+struct ProtoLocalVar { uint16_t name; uint8_t reg; uint32_t start, end; };
 
 // 内联缓存槽（按指令 PC 侧表索引；技术方案 §5.3）FIELD: key1=类型指纹(instance→Type* / 原生→tt<<8)  key2=name*  ver1=dict->version GLOBAL: key1=env Dict*  key2=name*  ver1=env->version  ver2=builtins->version SLOT: key1=实例指针(低48位)|entry下标(高16位)  key2=name* ver1=type->dict->version  ver2=attrs->gen——读写共用；命中直访 entries[下标]（覆写不 bump gen → 读写交替不失效；新键/删除/rehash → gen 失效重验）
 struct ICSlot {
@@ -226,6 +231,11 @@ struct Proto {
   Str* qualname;    // 限定名（.plc v8+；null=无，如模块 Proto）——GC trav 挂根
   uint32_t first_line;  // def/class 语句行（.plc v8+；0=未知）
   Str* annot;
+  // .plc v18+：局部变量调试信息。varnames 为唯一名表（去重、保持 locals 顺序），
+  // localvars 的 name 是它的下标；strip 档两段计数为 0（f_locals 退化为仅形参）。
+  Str** varnames; uint16_t nvarnames;
+  ProtoLocalVar* localvars; uint16_t nlocalvars;
+  void* mon_data;  // 监控本地状态（runtime/monitoring.cpp；懒分配，Proto 释放时回收）
 };
 enum ProtoFlags : uint32_t { PF_GENERATOR = 1, PF_CLASSBODY = 2, PF_VARARGS = 4 };
 // attrs：函数属性字典=__dict__（惰性建；nullptr=从未挂过属性）
@@ -356,6 +366,7 @@ enum PrimKind : uint8_t {
                // 类型名 map/filter/zip/callable_iterator——CPython 同名；方法表空
   PK_ARRAY,
   PK_LRU,
+  PK_FRAME,    // 帧对象（调试体系轮，尾部追加）
   PK_MAX
 };
 
@@ -385,7 +396,15 @@ struct CallInfo {
   Proto* proto;
   uint32_t frame_top;      // 本帧占用栈顶（func下标+1+maxstack）
   uint32_t entry_top;      // 压帧前 stack_top（RETURN/unwind 收缩目标——native 调用区合法位于 caller frame_top 之上，不可按 frame_top 收缩）
+  uint32_t last_line;      // 监控 LINE 事件：上一条已分发指令的行号（0=未分发）
+  uint32_t mon_id;         // 调试帧唯一 id（低31位；bit31 = started 标志——控制 CallInfo 不超 64 字节）
 };
+inline bool ci_started(const CallInfo* c) { return (c->mon_id & 0x80000000u) != 0; }
+inline void ci_set_started(CallInfo* c, bool s) {
+  if (s) c->mon_id |= 0x80000000u;
+  else c->mon_id &= 0x7FFFFFFFu;
+}
+inline uint32_t ci_mon_id(const CallInfo* c) { return c->mon_id & 0x7FFFFFFFu; }
 
 enum CoStatus : uint8_t { CO_NEW = 0, CO_SUSPENDED, CO_RUNNING, CO_NORMAL, CO_DEAD };
 
@@ -405,6 +424,53 @@ struct Coroutine {
   Coroutine* prev;                    // 恢复者
   // 生成器懒启动
   Value gen_func; List* gen_args;
+};
+
+// ---- 调试体系：监控事件 / 帧对象 ----
+constexpr int MON_TOOL_COUNT = 6;
+constexpr int MON_EV_COUNT = 18;
+// 事件下标与 CPython 3.15 sys.monitoring.events 位值同序（1<<idx）
+enum MonEvent : uint8_t {
+  MEV_PY_START = 0, MEV_PY_RESUME, MEV_PY_RETURN, MEV_PY_YIELD,
+  MEV_CALL, MEV_LINE, MEV_INSTRUCTION, MEV_JUMP,
+  MEV_BRANCH_LEFT, MEV_BRANCH_RIGHT, MEV_RAISE, MEV_RERAISE,
+  MEV_EXCEPTION_HANDLED, MEV_PY_UNWIND, MEV_PY_THROW, MEV_STOP_ITERATION,
+  MEV_C_RETURN, MEV_C_RAISE, MEV_COUNT
+};
+inline uint32_t mon_bit(MonEvent e) { return 1u << (uint8_t)e; }
+
+// 帧对象：镜像一个 CallInfo 的可观察面。帧弹出后 dead=1（ci/co/proto 置空，只保留快照），
+// 除 f_lineno/f_lasti 外访问报错——用户持有的旧 Frame 不得解引用已归还的 CallInfo。
+struct FrameObj {
+  GCObject h;
+  Value func, code, globals, trace;   // trace=VAL_NONE 表示无跟踪函数
+  CallInfo* ci; Coroutine* co; Proto* proto;
+  uint32_t lasti, lineno;
+  uint8_t dead, trace_lines, trace_opcodes;
+  uint8_t pad_frame;
+};
+
+// sys.monitoring 状态（懒建 vm.mon）。全部 Value 由 GC traverse 挂根。
+struct MonitorState {
+  GCObject h;
+  uint32_t events[MON_TOOL_COUNT];                  // 全局事件掩码
+  Value cbs[MON_TOOL_COUNT][MON_EV_COUNT];          // 回调（VAL_NONE=无）
+  Value names[MON_TOOL_COUNT];                      // tool 名（VAL_NONE=未用）
+  Value missing, disable;                           // MISSING / DISABLE 单例
+  Dict* frame_cache;                                // int(CallInfo*) -> FrameObj
+  Dict* code_cache;                                 // int(Proto*) -> code 实例
+  Value trace_cb, profile_cb;                       // sys.settrace/setprofile
+  uint32_t in_cb_mask;                              // 回调重入屏蔽（按 tool 位）
+  uint32_t active;                                  // 0=无任何事件（热路径快判）
+  uint8_t profile_c_active;                         // C_RETURN/C_RAISE 活跃：native 调用须包裹
+};
+
+// Proto 侧监控本地状态（懒分配；未启用监控的 Proto 零额外开销）
+struct ProtoMon {
+  uint32_t local[MON_TOOL_COUNT];     // set_local_events 掩码
+  uint32_t dis_code[MON_TOOL_COUNT];  // DISABLE：整 code 禁用的事件位
+  uint32_t ncode;
+  uint8_t* dis;                       // DISABLE 位图：tool/ev/offset 位（懒分配）
 };
 
 // ---- GC（技术方案 §4.3：三色 + 分代，分代默认） ----
@@ -518,6 +584,10 @@ struct VM {
   // 分配器
   void* (*alloc_fn)(void* ud, void* ptr, size_t osize, size_t nsize);
   void* alloc_ud;
+  // 调试热判标志（置顶：指令/调用/返回路径高频读取，与 co/gc 同热缓存线）
+  uint8_t mon_active;        // 任一 tool 有全局/局部事件（指令头快判）
+  uint8_t mon_frames;        // 帧缓存非空（弹帧失效快判）
+  uint8_t mon_any;           // mon_active || mon_frames（调用/返回点合并快判）
   GC gc;
   // 字符串驻留池
   Str** strtab; uint32_t strtab_cap, strtab_used;
@@ -602,6 +672,10 @@ struct VM {
   Value last_exc;            // 最近一次被捕获的异常（sys.exc_info / traceback 现状快照）
   int exit_code;             // 未捕获 SystemExit 的退出码（pyl_run_function 设置）
   uint8_t exit_requested;    // 1 = 本次顶层运行因未捕获 SystemExit 结束（REPL 据此退出）
+  // ---- 调试体系（2026-12-04）：监控状态（懒建；GC 对象 T_MONITOR） ----
+  MonitorState* mon;
+  uint8_t mon_reraise;       // 下一条 RAISE 落点按 RERAISE 事件分发（RERAISE 指令置位）
+  uint32_t mon_next_id;      // 调试帧 id 分配器（帧缓存的稳定键）
 };
 
 // ---- 核心 API（对象构造 / 值语义） ----
@@ -1118,8 +1192,8 @@ int    pyl_inst_reg_hi(Instruction inst);
 int    pyl_code_reg_bound(const Instruction* code, uint32_t n);
 
 // .plc 序列化（compiler/serial.cpp）
-#define PYL_PLC_VER_PLAIN 16  // 覆盖 5C-C1/C2/C3 新增 14 条指令与 MOVE/DICT_INSERT k=1 扩展
-#define PYL_PLC_VER_CRYPT 17  // 同步 bump（避免旧版 VM 读取新指令）
+#define PYL_PLC_VER_PLAIN 18  // v18：追加局部变量调试信息（varnames/localvars 两段）；v16/v17 仍可只读兼容
+#define PYL_PLC_VER_CRYPT 19  // 同步 bump（避免旧版 VM 读取新指令/新段）
 bool pyl_serialize(VM& vm, Proto* p, const char* path, bool plain = false, bool strip = false);
 Proto* pyl_deserialize(VM& vm, const char* path);
 Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* origin);
@@ -1165,6 +1239,35 @@ void pyl_run_threads_module(VM& vm);       // threads 懒加载（首次 import 
 void rt_register_core(VM& vm);
 void rt_register_methods(VM& vm);
 void rt_register_stdlib(VM& vm);
+Value sy_breakpointhook(VM& vm, uint32_t args_base, int nargs, Dict* kw);  // breakpoint() 默认钩子
+
+// ---- 调试体系（runtime/monitoring.cpp） ----
+void rt_register_monitoring(VM& vm);          // sys.monitoring / sys._getframe 等
+MonitorState* mon_state(VM& vm);              // 懒建 vm.mon
+void mon_destroy(VM& vm);                     // vm_destroy：丢弃监控状态
+void mon_reset_in_cb(VM& vm);                 // longjmp 落点：清回调重入屏蔽
+bool mon_instruction_head(VM& vm, Proto* p, CallInfo* ci, uint32_t off);  // LINE/INSTRUCTION
+void mon_py_start(VM& vm, CallInfo* ci, bool resume);                     // PY_START/PY_RESUME
+bool mon_call_event(VM& vm, Proto* p, uint32_t off, Value callable, Value arg0);
+bool mon_return_event(VM& vm, Proto* p, uint32_t off, Value value);
+bool mon_yield_event(VM& vm, Proto* p, uint32_t off, Value value);
+bool mon_branch_event(VM& vm, Proto* p, uint32_t off, uint32_t dest, bool unconditional);
+void mon_raise_landing(VM& vm);               // setjmp 落点：RAISE/RERAISE
+void mon_unwind_frame(VM& vm, CallInfo* ci);  // 帧被异常弹出：PY_UNWIND + 帧失效
+void mon_exception_handled(VM& vm, CallInfo* ci, uint32_t off);
+bool mon_c_events_active(VM& vm);             // C_RETURN/C_RAISE 活跃（IC 让路）
+Value mon_native_call(VM& vm, NativeFn fn, uint32_t args_base, int nargs, Dict* kw,
+                      Value callable, Proto* p, uint32_t off);
+void mon_frame_pop(VM& vm, CallInfo* ci);     // 正常弹帧：移出帧缓存并失效
+Value mon_frame_for(VM& vm, CallInfo* ci);
+Value mon_frame_at_depth(VM& vm, int64_t depth);
+Value mon_code_for(VM& vm, Proto* p);
+bool mon_frame_getattr(VM& vm, FrameObj* f, Str* name, Value* out);
+bool mon_frame_setattr(VM& vm, FrameObj* f, Str* name, Value v);
+Str* mon_frame_repr(VM& vm, FrameObj* f);
+bool mon_frame_lines(VM& vm, FrameObj* f, uint32_t* line, uint32_t* lasti);  // dead 亦可用
+// 函数 __code__ 载体（object.cpp；monitoring 的 Code 缓存复用同一构造）
+Value pyl_code_from_proto(VM& vm, Proto* p);
 Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw);
 Value pyl_ser_loads(VM& vm, uint32_t args_base, int nargs, Dict* kw);
 Value pyl_ser_register(VM& vm, uint32_t args_base, int nargs, Dict* kw);

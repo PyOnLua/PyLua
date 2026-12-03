@@ -186,6 +186,13 @@ mimalloc 可选 override。
 
 `hashlib.pil`（已完成 2026-12-03）→ `hmac/secrets/uuid`（已完成 2026-12-03，纯脚本，用例 559–561）；`complex.pil` → `cmath`（无 `1j`；complex/cmath 已完成 2026-12-03）；**网络与 TLS 已完成（2026-12-03）**：`_socket.pil`（IPv4/IPv6 TCP/UDP/select）、`pyexpat.pil`（vendored expat）、`_ssl.pil`（运行期动态加载 OpenSSL 3.x）与 `urllib/http/email/xml/ipaddress/socketserver/ssl` 脚本层。
 
+### Phase E — 调试体系（已完成 2026-12-04，用例 575–579 + C++ plc_localvars/breakpoint_env）
+
+`sys.monitoring`（PEP 669 风格事件层 + tool 生命周期 + 全局/局部事件 + DISABLE/restart）、Frame/Code 对象与
+`sys._getframe/_current_frames`、`sys.settrace/setprofile` 兼容桥、`cmd/codeop/bdb/pdb`、`breakpoint()` 与
+`pylua --pdb`；`.plc` v18 增加局部变量调试信息（v16/v17 只读兼容）。偏差与限制见[调试支持](调试支持.md)。
+后续：远程附加（`--debug-listen`/`sys.remote_exec`）、tracing/sampling 剖析、post-mortem 帧对象。
+
 ---
 
 ## 10. C++ 改动规模

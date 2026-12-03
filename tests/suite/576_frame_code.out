@@ -1,0 +1,14 @@
+inner True True
+['c', 'fr']
+True
+outer
+True 2
+outer 4
+<module> True
+frame True
+depth rejected
+h 2 ('a', 'b', 'args', 'kw', 'd') 5
+0 0
+0 True
+True True
+h 1

@@ -3173,6 +3173,26 @@ static Value n_exec(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 
+// breakpoint() / sys.breakpointhook：PYTHONBREAKPOINT=0 关闭；否则调用 breakpointhook(*args, **kwds)
+static Value n_breakpoint(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  const char* bp = getenv("PYTHONBREAKPOINT");
+  if (bp && strcmp(bp, "0") == 0) return VAL_NONE;
+  Value sv;
+  if (!dict_get_str(vm, vm.modules, pyl_str_c(vm, "sys"), &sv) || !v_is_ptr(sv) ||
+      v_ptr(sv)->tt != T_MODULE)
+    return VAL_NONE;
+  Value hook;
+  if (!dict_get_str(vm, ((Module*)v_ptr(sv))->globals, pyl_str_c(vm, "breakpointhook"), &hook))
+    return VAL_NONE;
+  Value* args = nargs > 0 ? &vm.co->stack[args_base] : nullptr;
+  return pyl_call_kw(vm, hook, args, (uint32_t)nargs, kw);
+}
+Value sy_breakpointhook(VM& vm, uint32_t, int, Dict*) {  Module* m = pyl_import_module(vm, pyl_str_c(vm, "pdb"));
+  Value f;
+  if (!m || !dict_get_str(vm, m->globals, pyl_str_c(vm, "set_trace"), &f)) return VAL_NONE;
+  return pyl_call(vm, f, nullptr, 0);
+}
+
 // ---------------- open / 文件构造 ----
 // open(path, mode='r')：mode 支持 r/w/a + 可选 b/+（'x' 暂不支持）
 static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
@@ -3511,6 +3531,7 @@ void rt_register_core(VM& vm) {
   reg_native(vm, "compile", n_compile);
   reg_native(vm, "eval", n_eval);
   reg_native(vm, "exec", n_exec);
+  reg_native(vm, "breakpoint", n_breakpoint);
 }
 
 // ---------------- 生命周期 ----
@@ -3629,6 +3650,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->prim_types[PK_CALLABLEITER] = new_prim_type(*vm, "callable_iterator", PK_CALLABLEITER);
   vm->prim_types[PK_ARRAY] = new_prim_type(*vm, "array", PK_ARRAY);
   vm->prim_types[PK_LRU] = new_prim_type(*vm, "_lru_cache_wrapper", PK_LRU);
+  vm->prim_types[PK_FRAME] = new_prim_type(*vm, "frame", PK_FRAME);  // 调试帧对象
   // 带所属模块的内建类型（CPython：repr 是 <class 're.Pattern'>、__module__ 是 're'）
   static const struct { PrimKind k; const char* mod; } OWNED[] = {
       {PK_REGEX, "re"},         {PK_REMATCH, "re"},         {PK_DECIMAL, "decimal"},
@@ -3868,6 +3890,7 @@ void vm_destroy(VM* vm) {
   }
   prof_destroy(*vm);
   pyl_zip_destroy(*vm);
+  mon_destroy(*vm);  // 监控状态：先摘 vm.mon（对象本身随 gc_free_all 回收）
   // 释放所有 GC 对象（含子结构）——统一走 gc_free_all
   vm->keep_n = 0;  // 保活表项指向的对象即将全部释放——先清表，不让它留悬挂项
   gc_free_all(*vm);

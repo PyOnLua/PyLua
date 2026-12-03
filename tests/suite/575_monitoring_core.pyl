@@ -1,0 +1,60 @@
+# 575: sys.monitoring 事件层（PEP 669 风格）：tool 生命周期、事件掩码、回调注册约束、
+# 全局/局部事件、DISABLE 与 restart_events。属性与事件位值对齐 CPython 3.15。
+import sys
+m = sys.monitoring
+print(m.DEBUGGER_ID, m.COVERAGE_ID, m.PROFILER_ID, m.OPTIMIZER_ID)
+print(int(m.events.LINE) == 32, int(m.events.INSTRUCTION) == 64,
+      int(m.events.C_RETURN) == 65536, int(m.events.C_RAISE) == 131072)
+print(m.get_tool(m.DEBUGGER_ID) is None)
+m.use_tool_id(m.DEBUGGER_ID, 'dbg')
+print(m.get_tool(m.DEBUGGER_ID))
+try:
+    m.use_tool_id(m.DEBUGGER_ID, 'dup')
+except ValueError:
+    print('dup rejected')
+try:
+    m.use_tool_id(3, 'reserved')
+except ValueError:
+    print('reserved rejected')
+try:
+    m.set_events(m.DEBUGGER_ID, int(m.events.LINE))
+except ValueError:
+    print('callback required')
+seen = []
+def on_line(code, line):
+    seen.append((code.co_name, line))
+m.register_callback(m.DEBUGGER_ID, m.events.LINE, on_line)
+m.set_events(m.DEBUGGER_ID, int(m.events.LINE))
+print('global mask', m.get_events(m.DEBUGGER_ID) == int(m.events.LINE))
+def f(n):
+    a = n + 1
+    return a
+f(1)
+print('global fired', len([1 for c, _ in seen if c == 'f']) > 0)
+m.set_events(m.DEBUGGER_ID, 0)
+m.free_tool_id(m.DEBUGGER_ID)
+print('freed', m.get_tool(m.DEBUGGER_ID) is None)
+
+# 局部事件 + DISABLE：每个位置只回调一次；restart_events 清空禁用位
+calls = []
+def on_line2(code, line):
+    calls.append(line)
+    return m.DISABLE
+m.use_tool_id(m.COVERAGE_ID, 'cov')
+m.register_callback(m.COVERAGE_ID, m.events.LINE, on_line2)
+def g(n):
+    x = n
+    y = x + 1
+    return y
+m.set_local_events(m.COVERAGE_ID, g.__code__, int(m.events.LINE))
+print('local mask', m.get_local_events(m.COVERAGE_ID, g.__code__) == int(m.events.LINE))
+g(1)
+n1 = len(calls)
+print('local fired', n1 > 0, n1 == len(set(calls)))
+m.restart_events()
+g(2)
+print('restart', len(calls) == n1 * 2)
+m.set_local_events(m.COVERAGE_ID, g.__code__, 0)
+print('local cleared', m.get_local_events(m.COVERAGE_ID, g.__code__) == 0)
+m.free_tool_id(m.COVERAGE_ID)
+print('cov freed', m.get_tool(m.COVERAGE_ID) is None)

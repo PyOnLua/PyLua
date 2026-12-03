@@ -69,7 +69,12 @@ int pyl_code_reg_bound(const Instruction* code, uint32_t n) {
 }
 
 struct UpvalGen { Str* name; uint8_t instack; uint8_t idx; };
-struct LocalVar { Str* name; uint8_t reg; bool captured; };
+struct LocalVar {
+  Str* name; uint8_t reg; bool captured;
+  // 调试信息（.plc v18）：局部变量生效的指令区间。函数级局部与形参恒 [0, ncode)；
+  // 内联推导式的循环变量只在推导式区间内生效（同名遮蔽外层局部）。
+  uint32_t start = 0, end = 0xFFFFFFFFu;
+};
 struct TryGen { uint32_t start, end, handler; uint8_t depth; uint32_t hend; };
 struct LoopCtx {
   uint32_t cont_pc;
@@ -113,6 +118,9 @@ struct FnState {
   std::vector<Proto*> protos;
   std::vector<UpvalGen> upvals;   // env 固定 0 号
   std::vector<LocalVar> locals;
+  // 已退出作用域但仍需保留调试信息的局部（内联推导式循环变量）：从 locals 弹出后转存于此，
+  // finish_proto 一并写入 varnames/localvars（区间已回填，作用域外不可见）。
+  std::vector<LocalVar> extra_locals;
   std::set<Str*> bound;
   std::set<Str*> global_decl, nonlocal_decl;
   bool is_class_body = false;
@@ -1764,6 +1772,44 @@ struct Codegen {
     p->nkwonly = (uint8_t)kwonly_names.size();
     memcpy(p->kwonly_names, kwonly_names.data(), kwonly_names.size() * sizeof(Str*));
     p->nposonly = (uint8_t)nposonly;
+    // v18：局部变量调试信息。唯一名表按 locals 顺序去重；条目带寄存器与生效区间。
+    // "@" 开头是编译器合成名（推导式 @iter0/@acc、默认值 thunk 前缀等），不属于用户局部——
+    // 不暴露给 f_locals/co_varnames。
+    {
+      std::vector<Str*> vnames;
+      std::vector<ProtoLocalVar> lvs;
+      auto add_local = [&](const LocalVar& lv) {
+        if (!lv.name || lv.name->len == 0 || lv.name->data[0] == '@') return;
+        uint32_t vi = 0xFFFFFFFFu;
+        for (uint32_t i = 0; i < vnames.size(); i++)
+          if (vnames[i] == lv.name) { vi = i; break; }
+        if (vi == 0xFFFFFFFFu) {
+          vi = (uint32_t)vnames.size();
+          vnames.push_back(lv.name);
+        }
+        ProtoLocalVar e;
+        e.name = (uint16_t)vi;
+        e.reg = lv.reg;
+        e.start = lv.start;
+        e.end = lv.end == 0xFFFFFFFFu ? (uint32_t)fs->code.size() : lv.end;
+        lvs.push_back(e);
+      };
+      for (const LocalVar& lv : fs->locals) add_local(lv);
+      for (const LocalVar& lv : fs->extra_locals) add_local(lv);
+      if (!vnames.empty()) {
+        p->varnames = (Str**)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, vnames.size() * sizeof(Str*));
+        if (!p->varnames) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }
+        memcpy(p->varnames, vnames.data(), vnames.size() * sizeof(Str*));
+        p->nvarnames = (uint16_t)vnames.size();
+      }
+      if (!lvs.empty()) {
+        p->localvars = (ProtoLocalVar*)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0,
+                                                       lvs.size() * sizeof(ProtoLocalVar));
+        if (!p->localvars) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }
+        memcpy(p->localvars, lvs.data(), lvs.size() * sizeof(ProtoLocalVar));
+        p->nlocalvars = (uint16_t)lvs.size();
+      }
+    }
     if (fs->tryb.size() > 0xFFFFu) { *fs->err = {fs->cur_line, "too many try blocks"}; return nullptr; }
     p->tryb = (TryBlock*)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->tryb.size() + 1) * sizeof(TryBlock));
     if (!p->tryb) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }
@@ -2494,6 +2540,7 @@ struct Codegen {
         }
         int r = fs->reg();
         fs->locals.push_back({s, (uint8_t)r, false});
+        fs->locals.back().start = fs->here();  // 推导式循环变量的生效起点
       }
     }
     if (!err.msg.size()) {
@@ -2506,6 +2553,13 @@ struct Codegen {
       if (fs->locals[i].captured) { any_cap = true; break; }
     if (any_cap && !err.msg.size())
       fs->emit(mk_iABC(OP_CLOSE, first_target_reg, 0, 0));
+    {  // 回填推导式局部变量的生效终点（区间外不可见），转存调试信息后弹出
+      uint32_t end_off = fs->here();
+      for (size_t i = locals_base; i < fs->locals.size(); i++) {
+        fs->locals[i].end = end_off;
+        fs->extra_locals.push_back(fs->locals[i]);
+      }
+    }
     fs->locals.resize(locals_base);
     for (Str* s : ungdecl) fs->global_decl.insert(s);
     if (err.msg.size()) return 0;
