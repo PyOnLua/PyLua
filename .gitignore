@@ -23,3 +23,5 @@ build-/
 
 src/runtime/prelude_src.inc
 __pycache__/
+tools/openssl-win-3.5/
+
