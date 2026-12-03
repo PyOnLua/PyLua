@@ -1,0 +1,243 @@
+// aes_gcm_siv_core.c — _aes_gcm_siv.pil 原生核（v4 C ABI）
+// ============================================================================
+// LINE aes-gcm-siv 1.6.0（RFC 8452）的 PyOnLua 胶水层。算法实现在
+// third_party/aes-gcm-siv/（MANIFEST.sha256 锁定，唯一本地修改见其 README：
+// 移除进程级 CPU 特性缓存；USE_ROM_TABLES 编译开关消除可写 AES 表）。
+//
+// 本文件只做三件事：
+//   1. new(key) → T_PLUGIN 对象（持有 aes_gcmsiv_ctx；key 已在入口设置）；
+//   2. encrypt(nonce, data, aad) → bytes（ciphertext || tag）；
+//   3. decrypt(nonce, ct, aad) → bytes；认证失败返回 None（前端抛 InvalidTag）。
+//
+// 无进程共享可变状态：模块级仅 static const hooks；可变数据都在每个插件对象
+// （归属单个 VM）里。加密/解密按上游契约对已 set_key 的 ctx 可并发。
+//
+// 编译（build.sh 同口径）：
+//   gcc -shared -fPIC -std=gnu11 -Isrc -Ithird_party/aes-gcm-siv/include \
+//       -Ithird_party/aes-gcm-siv/src -DUSE_ROM_TABLES ... \
+//       src/ext/aes_gcm_siv/aes_gcm_siv_core.c third_party/aes-gcm-siv/src/*.c \
+//       -o build/Lib/_aes_gcm_siv.pil
+// ============================================================================
+#include "host/pylua_ext.h"
+#include "aes_gcmsiv.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+  struct aes_gcmsiv_ctx ctx;
+  size_t key_size;
+} AesSivObj;
+
+// 取 bytes/bytearray 实参；类型不符直接抛（RuntimeError；前端已先做 TypeError）。
+static void get_bytes(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v,
+                      const char* what, const void** p, size_t* n) {
+  if (api->type(vm, v) != PYL_T_BYTES)
+    api->raise(vm, "_aes_gcm_siv: %s must be bytes", what);
+  *p = api->bytes_data(vm, v, n);
+  if (!*p && *n != 0)
+    api->raise(vm, "_aes_gcm_siv: %s is not a contiguous buffer", what);
+}
+
+// new_bytes 在 OOM 时长跳到 pcall_native 落点；据此保证临时缓冲必被释放。
+typedef struct {
+  const pyl_ApiV1* api;
+  const void* p;
+  size_t n;
+  pyl_value out;
+} BytesRet;
+
+static int ret_bytes(pyl_vm* vm, void* ud) {
+  BytesRet* r = (BytesRet*)ud;
+  r->out = r->api->new_bytes(vm, r->p, r->n);
+  return 0;
+}
+
+// 把 malloc 缓冲交给脚本（拷贝语义）；成功后释放缓冲，OOM 也先释放再重抛。
+static pyl_value take_bytes(const pyl_ApiV1* api, pyl_vm* vm, void* buf,
+                            size_t n) {
+  BytesRet r;
+  pyl_value err = PYL_NONE;
+  r.api = api;
+  r.p = buf;
+  r.n = n;
+  r.out = PYL_NONE;
+  if (api->pcall_native(vm, ret_bytes, &r, &err) != 0) {
+    free(buf);
+    api->raise_value(vm, err);  // noreturn
+  }
+  free(buf);
+  return r.out;
+}
+
+static void fail_status(const pyl_ApiV1* api, pyl_vm* vm,
+                        aes_gcmsiv_status_t st) {
+  api->raise(vm, "_aes_gcm_siv: %s", aes_gcmsiv_get_status_code_msg(st));
+}
+
+static pyl_value f_encrypt(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                           int nargs, pyl_kw* kw, void* user) {
+  (void)ab;
+  (void)nargs;
+  (void)kw;
+  AesSivObj* o = (AesSivObj*)user;
+  const void *nonce_p = NULL, *data_p = NULL, *aad_p = NULL;
+  size_t nonce_n = 0, data_n = 0, aad_n = 0, out_sz = 0, written = 0;
+  unsigned char nonce[AES_GCMSIV_NONCE_SIZE];
+  unsigned char* out = NULL;
+  aes_gcmsiv_status_t st;
+
+  get_bytes(api, vm, api->arg(vm, 0), "nonce", &nonce_p, &nonce_n);
+  if (nonce_n != AES_GCMSIV_NONCE_SIZE)
+    api->raise(vm, "_aes_gcm_siv: nonce must be %d bytes",
+               AES_GCMSIV_NONCE_SIZE);
+  memcpy(nonce, nonce_p, AES_GCMSIV_NONCE_SIZE);
+
+  get_bytes(api, vm, api->arg(vm, 1), "data", &data_p, &data_n);
+  if ((uint64_t)data_n > AES_GCMSIV_MAX_PLAINTEXT_SIZE)
+    api->raise(vm, "_aes_gcm_siv: plaintext too large");
+  if (data_n == 0) data_p = NULL;
+
+  if (nargs > 2) {
+    get_bytes(api, vm, api->arg(vm, 2), "aad", &aad_p, &aad_n);
+    if ((uint64_t)aad_n > AES_GCMSIV_MAX_AAD_SIZE)
+      api->raise(vm, "_aes_gcm_siv: aad too large");
+  }
+  if (aad_n == 0) aad_p = NULL;
+
+  out_sz = data_n + AES_GCMSIV_TAG_SIZE;
+  out = (unsigned char*)malloc(out_sz ? out_sz : 1);
+  if (!out) api->raise(vm, "_aes_gcm_siv: out of memory");
+
+  st = aes_gcmsiv_encrypt_with_tag(&o->ctx, nonce, AES_GCMSIV_NONCE_SIZE,
+                                   (const uint8_t*)data_p, data_n,
+                                   (const uint8_t*)aad_p, aad_n, out, out_sz,
+                                   &written);
+  if (st != AES_GCMSIV_SUCCESS) {
+    free(out);
+    fail_status(api, vm, st);
+  }
+  if (written != out_sz) {  // 仅防御：尺寸契约固定为 plain_sz + 16
+    free(out);
+    api->raise(vm, "_aes_gcm_siv: unexpected output size");
+  }
+  return take_bytes(api, vm, out, written);
+}
+
+static pyl_value f_decrypt(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                           int nargs, pyl_kw* kw, void* user) {
+  (void)ab;
+  (void)nargs;
+  (void)kw;
+  AesSivObj* o = (AesSivObj*)user;
+  const void *nonce_p = NULL, *ct_p = NULL, *aad_p = NULL;
+  size_t nonce_n = 0, ct_n = 0, aad_n = 0, plain_n = 0, written = 0;
+  unsigned char nonce[AES_GCMSIV_NONCE_SIZE];
+  unsigned char* plain = NULL;
+  aes_gcmsiv_status_t st;
+
+  get_bytes(api, vm, api->arg(vm, 0), "nonce", &nonce_p, &nonce_n);
+  if (nonce_n != AES_GCMSIV_NONCE_SIZE)
+    api->raise(vm, "_aes_gcm_siv: nonce must be %d bytes",
+               AES_GCMSIV_NONCE_SIZE);
+  memcpy(nonce, nonce_p, AES_GCMSIV_NONCE_SIZE);
+
+  get_bytes(api, vm, api->arg(vm, 1), "ciphertext", &ct_p, &ct_n);
+  if (ct_n < AES_GCMSIV_TAG_SIZE)
+    api->raise(vm, "_aes_gcm_siv: ciphertext shorter than tag");
+  plain_n = ct_n - AES_GCMSIV_TAG_SIZE;
+
+  if (nargs > 2) {
+    get_bytes(api, vm, api->arg(vm, 2), "aad", &aad_p, &aad_n);
+    if ((uint64_t)aad_n > AES_GCMSIV_MAX_AAD_SIZE)
+      api->raise(vm, "_aes_gcm_siv: aad too large");
+  }
+  if (aad_n == 0) aad_p = NULL;
+
+  plain = (unsigned char*)malloc(plain_n ? plain_n : 1);
+  if (!plain) api->raise(vm, "_aes_gcm_siv: out of memory");
+
+  st = aes_gcmsiv_decrypt_and_check(&o->ctx, nonce, AES_GCMSIV_NONCE_SIZE,
+                                    (const uint8_t*)ct_p, ct_n,
+                                    (const uint8_t*)aad_p, aad_n, plain,
+                                    plain_n, &written);
+  if (st == AES_GCMSIV_INVALID_TAG) {
+    free(plain);
+    return PYL_NONE;  // 前端转成 InvalidTag
+  }
+  if (st != AES_GCMSIV_SUCCESS) {
+    free(plain);
+    fail_status(api, vm, st);
+  }
+  if (written != plain_n) {  // 仅防御
+    free(plain);
+    api->raise(vm, "_aes_gcm_siv: unexpected output size");
+  }
+  return take_bytes(api, vm, plain, written);
+}
+
+static pyl_value h_getattr(const pyl_ApiV1* api, pyl_vm* vm, void* self,
+                           const char* name, int* err) {
+  AesSivObj* o = (AesSivObj*)self;
+  if (strcmp(name, "encrypt") == 0)
+    return api->new_function(vm, f_encrypt, self);
+  if (strcmp(name, "decrypt") == 0)
+    return api->new_function(vm, f_decrypt, self);
+  if (strcmp(name, "key_size") == 0) return api->new_int(vm, (int64_t)o->key_size);
+  *err = 1;
+  return PYL_NONE;
+}
+
+static void h_free(void* self) {
+  AesSivObj* o = (AesSivObj*)self;
+  aes_gcmsiv_free(&o->ctx);
+  free(o);
+}
+
+/* setattr = NULL：只读类型（宿主写即 AttributeError） */
+static const pyl_obj_hooks HOOKS = {sizeof(pyl_obj_hooks), "aes_gcm_siv",
+                                    h_getattr, NULL, h_free};
+
+static pyl_value f_new(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                       int nargs, pyl_kw* kw, void* user) {
+  (void)ab;
+  (void)nargs;
+  (void)kw;
+  (void)user;
+  const void* key = NULL;
+  size_t key_n = 0;
+  AesSivObj* o;
+  aes_gcmsiv_status_t st;
+
+  get_bytes(api, vm, api->arg(vm, 0), "key", &key, &key_n);
+  if (key_n != 16 && key_n != 32)
+    api->raise(vm, "_aes_gcm_siv: key must be 16 or 32 bytes");
+
+  o = (AesSivObj*)malloc(sizeof(AesSivObj));
+  if (!o) api->raise(vm, "_aes_gcm_siv: out of memory");
+  aes_gcmsiv_init(&o->ctx);
+  o->key_size = key_n;
+  st = aes_gcmsiv_set_key(&o->ctx, (const uint8_t*)key, key_n);
+  if (st != AES_GCMSIV_SUCCESS) {
+    aes_gcmsiv_free(&o->ctx);
+    free(o);
+    fail_status(api, vm, st);
+  }
+  return api->new_object(vm, &HOOKS, o);
+}
+
+int pyl_abi_version(void) { return PYL_ABI_VERSION; }
+
+pyl_value pyl_module__aes_gcm_siv(const pyl_ApiV1* api, pyl_vm* vm,
+                                  uint32_t ab, int nargs, pyl_kw* kw,
+                                  void* user) {
+  (void)ab;
+  (void)nargs;
+  (void)kw;
+  (void)user;
+  pyl_value m = api->new_module(vm, "_aes_gcm_siv");
+  int h = api->pin(vm, m);
+  api->module_set(vm, m, "new", api->new_function(vm, f_new, NULL));
+  api->unpin(vm, h);
+  return m;
+}

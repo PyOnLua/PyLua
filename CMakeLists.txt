@@ -151,3 +151,36 @@ set_target_properties(_hashlib PROPERTIES PREFIX "" SUFFIX ".pil"
   LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib
   RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib)
 add_dependencies(_hashlib stdlib_lib)
+
+# aes-gcm-siv 原生核插件（2026-12-03）：third_party/aes-gcm-siv（LINE 1.6.0）
+# + 插件胶水，输出 build/Lib/_aes_gcm_siv.pil（stdlib/aes_gcm_siv.pyl 前端）。
+# USE_ROM_TABLES 消除运行时生成的可写 AES 表；硬件加速仅在可运行时检测的目标启用。
+set(AES_DIR ${CMAKE_SOURCE_DIR}/third_party/aes-gcm-siv)
+file(GLOB AES_SRC
+  ${AES_DIR}/src/*.c
+  ${AES_DIR}/src/generic/*.c
+  ${AES_DIR}/src/x86_64/*.c
+  ${AES_DIR}/src/arm64/*.c)
+add_library(_aes_gcm_siv MODULE
+  src/ext/aes_gcm_siv/aes_gcm_siv_core.c
+  ${AES_SRC})
+target_include_directories(_aes_gcm_siv PRIVATE
+  src
+  ${AES_DIR}/include
+  ${AES_DIR}/src
+  ${AES_DIR}/src/generic
+  ${AES_DIR}/src/x86_64
+  ${AES_DIR}/src/arm64)
+target_compile_definitions(_aes_gcm_siv PRIVATE USE_ROM_TABLES)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$" AND NOT MSVC)
+  target_compile_definitions(_aes_gcm_siv PRIVATE USE_INTRINSICS)
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)" AND NOT MSVC)
+  if(NOT MINGW)  # Windows/ARM64 上游无运行时检测实现，走 generic
+    target_compile_definitions(_aes_gcm_siv PRIVATE USE_INTRINSICS USE_NEON)
+    target_compile_options(_aes_gcm_siv PRIVATE -march=armv8-a+crypto)
+  endif()
+endif()
+set_target_properties(_aes_gcm_siv PROPERTIES PREFIX "" SUFFIX ".pil"
+  LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib
+  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib)
+add_dependencies(_aes_gcm_siv stdlib_lib)

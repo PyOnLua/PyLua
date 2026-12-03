@@ -2853,7 +2853,7 @@ void rt_register_stdlib(VM& vm) {
         "enum", "heapq", "bisect", "operator", "collections", "codecs", "datetime",
         "subprocess", "argparse", "io", "typing", "pathlib", "logging", "socket", "gzip",
         "zipfile", "_collections_abc", "_typing", "_weakrefset", "abc", "inspect", "keyword",
-        "types", "warnings", "errno", "stat", "struct", "binascii", "hashlib", "hmac", "secrets", "uuid",
+        "types", "warnings", "errno", "stat", "struct", "binascii", "hashlib", "aes_gcm_siv", "hmac", "secrets", "uuid",
         "glob", "fnmatch", "shutil", "tempfile", "filecmp", "traceback", "linecache",
         "importlib", "pkgutil", "unittest", "doctest", "calendar", "platform", "getopt",
         "optparse", "shlex", "colorsys", "getpass", "sched", "graphlib", "zipapp", "tomllib",
