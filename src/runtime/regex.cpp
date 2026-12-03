@@ -1424,41 +1424,48 @@ static Value subj_empty(VM& vm, bool is_b) {
               : v_ptrv(pyl_str_new(vm, "", 0, false));
 }
 
-static Value make_match(VM& vm, Regex* re, Value subject, const int32_t* caps) {
+static Value make_match(VM& vm, Regex* re, Value subject, const int32_t* caps,
+                        int32_t pos = 0, int32_t endpos = -1) {
   uint32_t ng = ((const RegexProg*)re->prog)->ngroups;
   ReMatch* m = (ReMatch*)gc_alloc(vm, T_REMATCH, sizeof(ReMatch) + 2 * (ng + 1) * sizeof(int32_t));
   m->subject = subject;
   m->re = re;
   m->ngrp = ng;
+  SubjV sv = subj_view(vm, subject, "subject");
+  m->pos = pos;
+  m->endpos = endpos < 0 ? (int32_t)sv.n : endpos;
   for (uint32_t i = 0; i < 2 * (ng + 1); i++) m->spans[i] = caps[i];
   return v_ptrv(m);
 }
 
-// mode: 0=match（锚定起点）1=search 2=fullmatch（起点锚定+消费至尾）
-static Value re_do_match(VM& vm, Regex* re, Value subj, int mode) {
+// mode: 0=match（锚定起点）1=search 2=fullmatch（起点锚定+消费至尾）。
+// pos/endpos 为绝对下标（调用方已钳位）；锚点/后顾/词边界仍按完整主串判定。
+static Value re_do_match(VM& vm, Regex* re, Value subj, int mode, uint32_t pos, uint32_t endpos) {
   const RegexProg* prog = (const RegexProg*)re->prog;
   SubjV sv = subj_view(vm, subj, "subject");
+  if (pos > endpos || pos > sv.n) return VAL_NONE;
+  SubjV view{sv.p, endpos, sv.is_b};
   std::vector<int32_t> caps(2 * (prog->ngroups + 1));
   CxxGuard<std::vector<int32_t>> gcaps(vm, &caps);
   bool ok = false;
-  if (sv.n < prog->min_len) return VAL_NONE;
+  if (view.n - pos < prog->min_len) return VAL_NONE;
   if (mode == 0 || mode == 2) {
     RexCtx ctx;
     ctx.vm = &vm;
-    ctx.s = (const uint8_t*)sv.p;
-    ctx.n = sv.n;
+    ctx.s = (const uint8_t*)view.p;
+    ctx.n = view.n;
     ctx.prog = prog;
     ctx.caps = caps.data();
     ctx.full_anchor = (mode == 2);
     for (uint32_t i = 0; i < caps.size(); i++) caps[i] = -1;
-    caps[0] = 0;
-    if (rex_exec(ctx, 0, 0))
-      ok = true;  // mode 2 的到尾已由 full_anchor 保证（caps[1] 必 == n）
+    caps[0] = (int32_t)pos;
+    if (rex_exec(ctx, 0, pos))
+      ok = true;  // mode 2 的到末尾已由 full_anchor 保证（caps[1] 必 == n）
   } else {
-    ok = re_search_from(vm, *prog, sv, 0, caps.data());
+    ok = re_search_from(vm, *prog, view, pos, caps.data());
   }
   if (!ok) return VAL_NONE;
-  return make_match(vm, re, subj, caps.data());
+  return make_match(vm, re, subj, caps.data(), (int32_t)pos, (int32_t)endpos);
 }
 
 // 全部匹配迭代（findall/finditer/sub/split 共用；模板接收 lambda，免 std::function 类型擦除临时体）
@@ -1560,7 +1567,8 @@ static Value rn_match(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   RootScope s(vm);
   Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, kw, 2))));
   subj_check_mix(vm, re, ARG(1));
-  return re_do_match(vm, re, ARG(1), 0);
+  SubjV sv = subj_view(vm, ARG(1), "subject");
+  return re_do_match(vm, re, ARG(1), 0, 0, sv.n);
 }
 static Value rn_findall(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   need_args(vm, nargs, 2, "findall");
@@ -1743,23 +1751,71 @@ static Value rn_escape(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 // ---- Pattern 方法（MSELF = Regex；ARG(0)=self 与模块级 pattern 形位对齐） ----
-static Value rm_match(VM& vm, uint32_t args_base, int nargs, Dict*) {
+// Pattern.match/search/fullmatch 的可选 pos/endpos（位置参数或关键字）。
+// 语义对齐 CPython：pos<0 钳到 0；endpos<0 或 pos>endpos/len → 无匹配；
+// endpos>len 钳到 len；锚点/后顾仍按完整主串判定。
+static bool re_bounds(VM& vm, uint32_t args_base, int nargs, Dict* kw,
+                      const SubjV& sv, const char* who, uint32_t* pos, uint32_t* endpos) {
+  if (nargs > 4)
+    pyl_error(vm, EXC_TYPE, "%s() takes at most 3 arguments (%d given)", who, nargs - 1);
+  int64_t p = 0, e = (int64_t)sv.n;
+  bool has_end = false;
+  auto rd = [&](int idx, const char* name, int64_t* out) -> bool {
+    if (nargs > idx) {
+      if (!v_as_int64(vm, ARG(idx), out))
+        pyl_error(vm, EXC_TYPE, "%s must be an integer", name);
+      return true;
+    }
+    Value kv;
+    if (kw && dict_get_str(vm, kw, pyl_str_c(vm, name), &kv)) {
+      if (!v_as_int64(vm, kv, out))
+        pyl_error(vm, EXC_TYPE, "%s must be an integer", name);
+      return true;
+    }
+    return false;
+  };
+  rd(2, "pos", &p);
+  has_end = rd(3, "endpos", &e);
+  if (p < 0) p = 0;
+  if (p > (int64_t)sv.n) return false;
+  if (!has_end) e = (int64_t)sv.n;
+  if (e < 0) return false;
+  if (e > (int64_t)sv.n) e = (int64_t)sv.n;
+  if (e < p) return false;
+  *pos = (uint32_t)p;
+  *endpos = (uint32_t)e;
+  return true;
+}
+
+static Value rm_match(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   need_args(vm, nargs, 2, "match");
   Regex* re = as_regex(vm, MSELF);
   subj_check_mix(vm, re, ARG(1));
-  return re_do_match(vm, re, ARG(1), 0);
+  SubjV sv = subj_view(vm, ARG(1), "subject");
+  uint32_t p, e;
+  if (!re_bounds(vm, args_base, nargs, kw, sv, "prefixmatch", &p, &e))
+    return VAL_NONE;
+  return re_do_match(vm, re, ARG(1), 0, p, e);
 }
-static Value rm_search(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value rm_search(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   need_args(vm, nargs, 2, "search");
   Regex* re = as_regex(vm, MSELF);
   subj_check_mix(vm, re, ARG(1));
-  return re_do_match(vm, re, ARG(1), 1);
+  SubjV sv = subj_view(vm, ARG(1), "subject");
+  uint32_t p, e;
+  if (!re_bounds(vm, args_base, nargs, kw, sv, "search", &p, &e))
+    return VAL_NONE;
+  return re_do_match(vm, re, ARG(1), 1, p, e);
 }
-static Value rm_fullmatch(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value rm_fullmatch(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   need_args(vm, nargs, 2, "fullmatch");
   Regex* re = as_regex(vm, MSELF);
   subj_check_mix(vm, re, ARG(1));
-  return re_do_match(vm, re, ARG(1), 2);
+  SubjV sv = subj_view(vm, ARG(1), "subject");
+  uint32_t p, e;
+  if (!re_bounds(vm, args_base, nargs, kw, sv, "fullmatch", &p, &e))
+    return VAL_NONE;
+  return re_do_match(vm, re, ARG(1), 2, p, e);
 }
 static Value rm_findall(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return rn_findall(vm, args_base, nargs, kw);

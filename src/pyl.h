@@ -286,7 +286,7 @@ struct File     { GCObject h; FILE* fp; uint8_t writable; uint8_t closed; uint8_
 // 正则（re 模块）：prog → C++ RegexProg（编译产物；GC 回收时 delete）pattern 为 Value
 struct Regex    { GCObject h; Value pattern; uint32_t flags; void* prog; };
 // 正则匹配结果：spans[2i..2i+1] = 组 i 的 [start,end)（组 0 = 整体）；subject 为 Value
-struct ReMatch  { GCObject h; Value subject; Regex* re; uint32_t ngrp; int32_t spans[]; };
+struct ReMatch  { GCObject h; Value subject; Regex* re; uint32_t ngrp; int32_t pos, endpos; int32_t spans[]; };
 // dict 动态视图：kind 0=keys 1=values 2=items（随源字典变动）
 struct DictView { GCObject h; Dict* d; uint8_t kind; };
 // 类 __dict__ 的只读视图（types.MappingProxyType 同型）：包一个 Dict*，读操作转发、写操作报TypeError。
