@@ -1,6 +1,6 @@
 # Python 3.15.2 网络标准库移植计划
 
-> 状态：计划稿（2026-12-03）。范围：`urllib` / `http` / `email` / `xml` / `ipaddress` / `socketserver`，以及其依赖的 `socket` / `select` / `selectors` / `ssl`。
+> 状态：**已实施（2026-12-03）**。范围：`urllib` / `http` / `email` / `xml` / `ipaddress` / `socketserver`，以及其依赖的 `socket` / `select` / `selectors` / `ssl`。落地结果与偏差见 `标准库说明.md`、`已知问题.md` §3.3。
 > 口径：**必要接口 + 常用接口**，接口级兼容，不做 CPython 全量复刻。
 
 ---
