@@ -1,0 +1,15 @@
+0 1 2 5
+True True True True
+True
+dbg
+dup rejected
+reserved rejected
+callback required
+global mask True
+global fired True
+freed True
+local mask True
+local fired True True
+restart True
+local cleared True
+cov freed True

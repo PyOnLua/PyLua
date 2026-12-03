@@ -3014,6 +3014,7 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, sys, "_getframemodulename", sy_getframemodulename);  // typing 轮 3d-4（typing._caller 用）
   mod_fn(vm, sys, "_getframeinfo", sy_getframeinfo);  // Phase C：warnings/logging 调用点（项目扩展）
   mod_fn(vm, sys, "audit", sy_audit);  // 接口桩：无审计钩子
+  mod_fn(vm, sys, "breakpointhook", sy_breakpointhook);  // breakpoint() 默认钩子（导入 pdb）
   // ---- Phase A：sys 元信息 ----
   mod_fn(vm, sys, "intern", sy_intern);
   mod_fn(vm, sys, "getrecursionlimit", sy_getrecursionlimit);
@@ -3253,6 +3254,7 @@ void rt_register_stdlib(VM& vm) {
   }
 
   rt_register_zip(vm);
+  rt_register_monitoring(vm);  // 调试体系：sys.monitoring / sys._getframe / settrace 桥
 }
 
 }  // namespace pyl

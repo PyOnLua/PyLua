@@ -1,0 +1,55 @@
+# 578: bdb / pdb 本地调试：单步 s、用户断点、p 局部变量、where/help、不支持命令的明确报错。
+# 用 StringIO 驱动 stdin/stdout；只断言稳定片段（提示符计数/帧地址不进 golden）。
+import io
+import sys
+import bdb
+import pdb
+
+def target(n):
+    x = n + 1
+    y = x * 2
+    return y
+
+# 1) 单步：进入 target 首行 --s--> 下一行 --c--> 结束
+out = io.StringIO()
+P = pdb.Pdb(stdin=io.StringIO('s\nc\n'), stdout=out)
+r = P.runcall(target, 3)
+print('step', r == 8, out.getvalue().count('(Pdb)') >= 2)
+
+# 2) 断点停在 return 行，读 x / y
+code = target.__code__
+ls = []
+for s, e, ln in code.co_lines():
+    if ln not in ls:
+        ls.append(ln)
+retline = max(ls)
+out2 = io.StringIO()
+P2 = pdb.Pdb(stdin=io.StringIO('c\np x\np y\nc\n'), stdout=out2)
+P2.set_break(code.co_filename, retline)
+r2 = P2.runcall(target, 3)
+t2 = out2.getvalue()
+print('bp', r2 == 8, '4\n' in t2, '8\n' in t2)
+
+# 3) where / help / 不支持命令
+def with_bp():
+    marker = 1
+    return marker
+
+fn = with_bp.__code__.co_filename
+lines = open(fn).read().splitlines()
+bp_line = None
+for i in range(len(lines)):
+    if lines[i].strip() == 'return marker':
+        bp_line = i + 1
+        break
+print('bp_line_found', bp_line is not None)
+out3 = io.StringIO()
+P3 = pdb.Pdb(stdin=io.StringIO('c\nw\nb\np marker\nhelp\njump 1\npm\nq\n'), stdout=out3)
+P3.set_break(fn, bp_line)
+P3.runcall(with_bp)
+t3 = out3.getvalue()
+print('marker1', '1\n' in t3)
+print('where', 'with_bp()' in t3)
+print('break list', 'Breakpoint 1 at' in t3)
+print('unsupported', 'jump is not supported' in t3, 'post-mortem is not supported' in t3)
+print('help', 'Documented commands' in t3)

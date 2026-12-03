@@ -1,0 +1,11 @@
+# 579: breakpoint() / sys.breakpointhook（自定义钩子收到 args/kwargs）。
+# PYTHONBREAKPOINT=0 的空操作由 C++ 用例 breakpoint_env 覆盖（脚本侧无法回写进程环境）。
+import sys
+
+calls = []
+def hook(*a, **k):
+    calls.append((a, k))
+sys.breakpointhook = hook
+breakpoint(1, 2, x=3)
+print(len(calls), calls[0][0], calls[0][1])
+print(sys.breakpointhook is hook)

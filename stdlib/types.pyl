@@ -1,7 +1,8 @@
 # types —— 内建类型的名字（CPython types.py 同形的裁剪版；typing 轮阶段 7）
 # 与 CPython 的差别（见 docs/已知问题.md）：GenericAlias / UnionType 在阶段 8 随解释器的内建类型下标
-#（list[int]）与并集（int | str）一起补；FrameType / TracebackType / CellType / GetSetDescriptorType /
-# MemberDescriptorType / WrapperDescriptorType / MethodDescriptorType 等本解释器无对应对象，不提供。
+#（list[int]）与并集（int | str）一起补；FrameType 由 sys._getframe() 产物取得（调试体系轮，2026-12-04）；
+# TracebackType / CellType / GetSetDescriptorType / MemberDescriptorType / WrapperDescriptorType /
+# MethodDescriptorType 等本解释器无对应对象，不提供。
 import sys
 
 # 类型别名：type(...) 在阶段 3d-3 起如实（本解释器的类型对象）
@@ -10,6 +11,7 @@ def _f():
 FunctionType = type(_f)
 LambdaType = FunctionType
 CodeType = type(_f.__code__)
+FrameType = type(sys._getframe())
 MappingProxyType = type(type.__dict__)
 BuiltinFunctionType = type(len)
 BuiltinMethodType = type([].append)

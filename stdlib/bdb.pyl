@@ -1,0 +1,284 @@
+# bdb —— 调试器底座（CPython bdb.py 的裁剪移植；后端 = sys.settrace）
+# 裁剪明示：无 set_trace 的 monitoring 后端、无 skip 参数、无线程/协程帧、post-mortem。
+# f_locals 是寄存器快照（只读）——条件求值/p 读取正常，写回不生效（见 docs/调试支持.md）。
+import sys
+
+class BdbQuit(Exception):
+    pass
+
+class Breakpoint:
+    def __init__(self, file, line, temporary=False, cond=None, funcname=None):
+        self.file = file
+        self.line = line
+        self.temporary = temporary
+        self.cond = cond
+        self.funcname = funcname
+        self.ignore = 0
+        self.hits = 0
+        self.enabled = True
+        self.commands = []
+
+    def __repr__(self):
+        s = 'Breakpoint(%r, %d' % (self.file, self.line)
+        if self.temporary:
+            s += ', temporary=True'
+        if self.cond:
+            s += ', cond=%r' % self.cond
+        if self.ignore:
+            s += ', ignore=%d' % self.ignore
+        if not self.enabled:
+            s += ', enabled=False'
+        return s + ')'
+
+class Bdb:
+    def __init__(self):
+        self.breaks = {}          # filename -> {lineno: Breakpoint}
+        self.botframe = None
+        self.stopframe = None
+        self.quitting = False
+        self._step = True
+        self._next_frame = None
+        self._next_lineno = -1
+        self._return_frame = None
+        self._skip_files = {}
+
+    # ---- 控制 ----
+    def reset(self):
+        self.botframe = None
+        self.stopframe = None
+        self.quitting = False
+        self._step = True
+        self._next_frame = None
+        self._next_lineno = -1
+        self._return_frame = None
+
+    def set_trace(self):
+        frame = sys._getframe().f_back
+        if frame is None:  # 宿主/CLI 直接调用：没有调用者帧
+            frame = sys._getframe()
+        self.botframe = frame
+        f = frame
+        while f is not None:
+            f.f_trace = self.trace_dispatch
+            f = f.f_back
+        self._step = True
+        self._next_frame = None
+        self._return_frame = None
+        sys.settrace(self.trace_dispatch)
+
+    def set_continue(self):
+        self._step = False
+        self._next_frame = None
+        self._return_frame = None
+        self.stopframe = None
+
+    def set_step(self):
+        self._step = True
+        self._next_frame = None
+        self._return_frame = None
+
+    def set_next(self, frame):
+        self._step = False
+        self._next_frame = frame
+        self._next_lineno = frame.f_lineno
+        self._return_frame = None
+
+    def set_return(self, frame):
+        self._step = False
+        self._next_frame = None
+        self._return_frame = frame
+
+    def set_until(self, frame, lineno=None):
+        self._step = False
+        self._return_frame = None
+        if lineno is None:
+            lineno = frame.f_lineno
+        self._next_frame = frame
+        self._next_lineno = lineno
+
+    def set_quit(self):
+        self.quitting = True
+        sys.settrace(None)
+
+    # ---- 跟踪分发 ----
+    def _skip_frame(self, frame):
+        fn = frame.f_globals.get('__name__') if frame.f_globals is not None else None
+        return fn in ('bdb', 'pdb', 'cmd', 'codeop')
+
+    def trace_dispatch(self, frame, event, arg):
+        if self.quitting:
+            raise BdbQuit
+        if event == 'call':
+            return self.dispatch_call(frame, arg)
+        if event == 'line':
+            return self.dispatch_line(frame)
+        if event == 'return':
+            return self.dispatch_return(frame, arg)
+        if event == 'exception':
+            return self.dispatch_exception(frame, arg)
+        return self.trace_dispatch
+
+    def dispatch_call(self, frame, arg):
+        if self.botframe is None:
+            self.botframe = frame
+        if self._skip_frame(frame):
+            return self.trace_dispatch
+        if self._step:
+            self.user_line(frame)
+            if self.quitting:
+                raise BdbQuit
+        return self.trace_dispatch
+
+    def dispatch_line(self, frame):
+        if self._skip_frame(frame):
+            return self.trace_dispatch
+        hit = self._step
+        if not hit and self._next_frame is not None and frame is self._next_frame:
+            hit = frame.f_lineno != self._next_lineno
+        if not hit:
+            hit = self.break_here(frame)
+        if hit:
+            self.user_line(frame)
+            if self.quitting:
+                raise BdbQuit
+        return self.trace_dispatch
+
+    def dispatch_return(self, frame, arg):
+        if frame is self._return_frame:
+            self._return_frame = None
+            self._next_frame = frame.f_back
+            self._next_lineno = -1
+            if not self._skip_frame(frame):
+                self.user_return(frame, arg)
+                if self.quitting:
+                    raise BdbQuit
+        elif frame is self._next_frame:
+            # next 越过 return：在调用方下一行停
+            self._next_frame = frame.f_back
+            self._next_lineno = -1
+        return self.trace_dispatch
+
+    def dispatch_exception(self, frame, arg):
+        if frame is self._return_frame:
+            pass
+        if not self._skip_frame(frame):
+            self.user_exception(frame, arg)
+        return self.trace_dispatch
+
+    # ---- 用户钩子（Pdb 重写） ----
+    def user_line(self, frame):
+        pass
+
+    def user_return(self, frame, retval):
+        pass
+
+    def user_exception(self, frame, exc):
+        pass
+
+    # ---- 断点 ----
+    def break_here(self, frame):
+        fn = frame.f_code.co_filename
+        bps = self.breaks.get(fn)
+        if not bps:
+            return False
+        bp = bps.get(frame.f_lineno)
+        if bp is None or not bp.enabled:
+            return False
+        bp.hits += 1
+        if bp.ignore > 0:
+            bp.ignore -= 1
+            return False
+        if bp.cond:
+            try:
+                g = frame.f_globals.copy()
+                g.update(frame.f_locals)
+                ok = eval(bp.cond, g)
+            except Exception:
+                ok = False
+            if not ok:
+                return False
+        if bp.temporary:
+            del bps[bp.line]
+        return True
+
+    def set_break(self, filename, lineno, temporary=False, cond=None, funcname=None):
+        bps = self.breaks.setdefault(filename, {})
+        bp = Breakpoint(filename, lineno, temporary, cond, funcname)
+        bps[lineno] = bp
+        return bp
+
+    def clear_break(self, filename, lineno):
+        bps = self.breaks.get(filename)
+        if bps and lineno in bps:
+            del bps[lineno]
+            return True
+        return False
+
+    def clear_all_breaks(self):
+        self.breaks = {}
+
+    def get_break(self, filename, lineno):
+        bps = self.breaks.get(filename)
+        return bps.get(lineno) if bps else None
+
+    def get_breaks(self, filename, lineno):
+        bp = self.get_break(filename, lineno)
+        return [bp] if bp else []
+
+    def get_file_breaks(self, filename):
+        bps = self.breaks.get(filename)
+        return list(bps.values()) if bps else []
+
+    def get_all_breaks(self):
+        out = {}
+        for fn, bps in self.breaks.items():
+            out[fn] = list(bps.values())
+        return out
+
+    # ---- 栈 ----
+    def get_stack(self, frame, tbidx=None):
+        stack = []
+        f = frame
+        while f is not None:
+            stack.append((f, f.f_lineno))
+            f = f.f_back
+        stack.reverse()
+        if tbidx is None:
+            i = len(stack) - 1
+        else:
+            i = 0
+            for k, item in enumerate(stack):
+                if item[0] is tbidx:
+                    i = k
+                    break
+        return stack, i
+
+    # ---- 运行入口 ----
+    def run(self, cmd, globals=None, locals=None):
+        if globals is None:
+            globals = {'__name__': '__main__'}
+        env = globals
+        if locals is not None:
+            env = globals.copy()
+            env.update(locals)
+        self.reset()
+        self.botframe = None
+        self._step = True
+        sys.settrace(self.trace_dispatch)
+        try:
+            exec(cmd, env)
+        except BdbQuit:
+            pass
+        finally:
+            sys.settrace(None)
+
+    def runcall(self, func, *args, **kwds):
+        self.reset()
+        self._step = True
+        sys.settrace(self.trace_dispatch)
+        try:
+            return func(*args, **kwds)
+        except BdbQuit:
+            return None
+        finally:
+            sys.settrace(None)

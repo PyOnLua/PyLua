@@ -1,0 +1,22 @@
+# codeop —— 交互式编译辅助（CPython codeop.py 的裁剪版）
+# compile_command：输入不完整（SyntaxError 文本判定）时返回 None，完整则返回代码对象。
+
+def _is_incomplete(msg):
+    low = msg.lower()
+    for k in ('unexpected eof', 'unexpected end', 'was never closed',
+              'expected an indented block', 'eof while scanning',
+              'unterminated', 'invalid syntax'):
+        # 'invalid syntax' 可能是真错；只有以冒号结尾的块会走到 indented block
+        if k == 'invalid syntax':
+            continue
+        if k in low:
+            return True
+    return False
+
+def compile_command(source, filename='<input>', symbol='single'):
+    try:
+        return compile(source, filename, symbol)
+    except SyntaxError as e:
+        if _is_incomplete(str(e)):
+            return None
+        raise

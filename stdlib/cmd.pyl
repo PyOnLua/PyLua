@@ -1,0 +1,76 @@
+# cmd —— 最小行命令解释器（CPython cmd.py 的裁剪版；pdb 的基类）
+# 保留：cmdloop/onecmd/parseline/precmd/postcmd/complete*/default/emptyline/identchars。
+import sys
+
+class Cmd:
+    prompt = '(Cmd) '
+    identchars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_'
+
+    def __init__(self, completekey='tab', stdin=None, stdout=None):
+        self.completekey = completekey
+        self.stdin = stdin if stdin is not None else sys.stdin
+        self.stdout = stdout if stdout is not None else sys.stdout
+        self.cmdqueue = []
+        self.lastcmd = ''
+
+    def _readline(self):
+        self.stdout.write(self.prompt)
+        self.stdout.flush()
+        line = self.stdin.readline()
+        if line == '':
+            raise EOFError
+        return line.rstrip('\n')
+
+    def cmdloop(self):
+        stop = False
+        while not stop:
+            try:
+                line = self._readline()
+            except EOFError:
+                line = 'EOF'
+            stop = self.onecmd(line)
+        return stop
+
+    def onecmd(self, line):
+        line = self.precmd(line)
+        cmd, arg, rest = self.parseline(line)
+        if not cmd:
+            stop = self.emptyline()
+        else:
+            self.lastcmd = line
+            fn = getattr(self, 'do_' + cmd, None)
+            if fn is None:
+                stop = self.default(line)
+            else:
+                stop = fn(arg)
+        return self.postcmd(stop, line)
+
+    def parseline(self, line):
+        line = line.lstrip()
+        if not line:
+            return '', '', line
+        i = 0
+        while i < len(line) and line[i] in self.identchars:
+            i += 1
+        return line[:i], line[i:].strip(), line
+
+    def precmd(self, line):
+        return line
+
+    def postcmd(self, stop, line):
+        return stop
+
+    def default(self, line):
+        self.stdout.write('*** Unknown syntax: %s\n' % line)
+        return False
+
+    def emptyline(self):
+        # CPython：空行重复上一条命令——pdb 重写为"继续"；基类只报未知
+        return self.default('')
+
+    def completenames(self, text, line, begidx, endidx):
+        out = []
+        for name in dir(self):
+            if name.startswith('do_') and name[3:].startswith(text):
+                out.append(name[3:])
+        return out

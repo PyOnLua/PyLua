@@ -340,6 +340,8 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       if (f->closed) return pyl_str_new(vm, "<closed file>", 13, false);
       return pyl_str_fmt(vm, "<file %s%s>", f->writable ? "w" : "r", f->writable ? "" : "");
     }
+    case T_FRAME:
+      return mon_frame_repr(vm, (FrameObj*)o);
     case T_REGEX: {
       Regex* re = (Regex*)o;
       // pattern 为 Value——repr 恒 str 形态（bytes 取其字节）

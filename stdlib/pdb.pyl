@@ -1,0 +1,479 @@
+# pdb —— 本地交互式调试器（CPython pdb.py 的裁剪移植，接 bdb + cmd）
+# 保留命令：h/w/d/u/b/tbreak/clear/disable/enable/ignore/condition/commands/s/n/until/r/c/
+# l/ll/a/p/pp/whatis/display/undisplay/alias/unalias/q。
+# 明确不支持（报错文本）：jump/debug/run/restart；post_mortem/pm（文本 traceback 暂不支持）。
+# 限制：f_locals 是寄存器快照——p/条件求值可读，!x=.../interact 写回不生效；无信号中断。
+import sys
+import bdb
+import cmd
+
+class Restart(Exception):
+    pass
+
+class Pdb(bdb.Bdb, cmd.Cmd):
+    prompt = '(Pdb) '
+
+    def __init__(self, completekey='tab', stdin=None, stdout=None, skip=None,
+                 nosigint=False, backend='settrace', colorize=False):
+        bdb.Bdb.__init__(self)
+        cmd.Cmd.__init__(self, completekey, stdin, stdout)
+        self.curframe = None
+        self.stack = []
+        self.curindex = 0
+        self._last_bp = None
+        self.aliases = {}
+        self.displaying = []
+        self._src_cache = {}
+        self.skip = skip
+        self.nosigint = nosigint
+        self.backend = backend
+        self.colorize = colorize
+        self._started = False
+
+    # ---- 停止点 ----
+    def setup(self, frame):
+        self.curframe = frame
+        self.stack = []
+        f = frame
+        while f is not None:
+            self.stack.append((f, f.f_lineno))
+            f = f.f_back
+        self.stack.reverse()
+        self.curindex = len(self.stack) - 1
+
+    def user_line(self, frame):
+        self.setup(frame)
+        for expr in self.displaying:
+            try:
+                self.stdout.write('%s = %r\n' % (expr, self._eval(expr)))
+            except Exception as e:
+                self.stdout.write('%s = <error: %s>\n' % (expr, e))
+        self._interaction()
+
+    def user_return(self, frame, retval):
+        self.stdout.write('--Return--\n')
+        self.setup(frame)
+        self._interaction()
+
+    def user_exception(self, frame, arg):
+        self.setup(frame)
+        self.stdout.write('Exception: %s\n' % repr(arg[1]) if len(arg) > 1 else 'Exception\n')
+        self._interaction()
+
+    def _interaction(self):
+        while True:
+            try:
+                line = self._readline()
+            except EOFError:
+                line = 'EOF'
+            stop = self.onecmd(line)
+            if self.quitting:
+                return
+            if stop:
+                return
+
+    # ---- 命令分发（别名替换） ----
+    def onecmd(self, line):
+        s = line.lstrip()
+        if s:
+            i = 0
+            while i < len(s) and s[i] not in ' \t':
+                i += 1
+            head = s[:i]
+            if head in self.aliases:
+                line = self.aliases[head] + s[i:]
+        return cmd.Cmd.onecmd(self, line)
+
+    def emptyline(self):
+        return self.do_continue('')
+
+    def parseline(self, line):
+        cmdname, arg, rest = cmd.Cmd.parseline(self, line)
+        if cmdname == 'b':
+            cmdname = 'break'
+        elif cmdname == 'bt':
+            cmdname = 'where'
+        elif cmdname == 'cl':
+            cmdname = 'clear'
+        elif cmdname == 'p':
+            cmdname = 'p'
+        elif cmdname == 'c':
+            cmdname = 'continue'
+        elif cmdname == 'cont':
+            cmdname = 'continue'
+        elif cmdname == 'q':
+            cmdname = 'quit'
+        elif cmdname == 's':
+            cmdname = 'step'
+        elif cmdname == 'n':
+            cmdname = 'next'
+        elif cmdname == 'r':
+            cmdname = 'return'
+        elif cmdname == 'l':
+            cmdname = 'list'
+        elif cmdname == 'a':
+            cmdname = 'args'
+        elif cmdname == 'u':
+            cmdname = 'up'
+        elif cmdname == 'd':
+            cmdname = 'down'
+        elif cmdname == 'w':
+            cmdname = 'where'
+        elif cmdname == 'h':
+            cmdname = 'help'
+        return cmdname, arg, rest
+
+    # ---- 帮助 ----
+    def do_help(self, arg):
+        self.stdout.write(
+            'Documented commands (type help <topic>):\n'
+            '========================================\n'
+            'a b c clear condition continue d disable display down enable ignore l ll n p pp q r s\n'
+            'tbreak u undisplay until w whatis\n')
+
+    def do_h(self, arg):
+        self.do_help(arg)
+
+    # ---- 栈 ----
+    def _print_stack_entry(self, i):
+        frame, lineno = self.stack[i]
+        prefix = '> ' if i == self.curindex else '  '
+        name = frame.f_code.co_name
+        self.stdout.write('%s%s(%s:%d)\n' % (prefix, '<module>' if name == '<module>' else name + '()',
+                                            frame.f_code.co_filename, lineno))
+
+    def do_where(self, arg):
+        for i in range(len(self.stack)):
+            self._print_stack_entry(i)
+
+    def do_up(self, arg):
+        if self.curindex <= 0:
+            self.stdout.write('*** Oldest frame\n')
+            return False
+        self.curindex -= 1
+        self.curframe = self.stack[self.curindex][0]
+        self._print_stack_entry(self.curindex)
+        return False
+
+    def do_down(self, arg):
+        if self.curindex + 1 >= len(self.stack):
+            self.stdout.write('*** Newest frame\n')
+            return False
+        self.curindex += 1
+        self.curframe = self.stack[self.curindex][0]
+        self._print_stack_entry(self.curindex)
+        return False
+
+    # ---- 断点 ----
+    def _parse_bp(self, arg):
+        fn = self.curframe.f_code.co_filename
+        arg = arg.strip()
+        if ':' in arg:
+            fn, arg = arg.rsplit(':', 1)
+        try:
+            return fn, int(arg)
+        except ValueError:
+            return fn, None
+
+    def do_break(self, arg):
+        if not arg.strip():
+            n = 0
+            for fn, bps in self.breaks.items():
+                for bp in bps.values():
+                    n += 1
+                    self.stdout.write('Breakpoint %d at %s:%d\n' % (n, bp.file, bp.line))
+            if n == 0:
+                self.stdout.write('No breakpoints.\n')
+            return False
+        fn, lineno = self._parse_bp(arg)
+        if lineno is None:
+            self.stdout.write('*** Function breakpoints are not supported; use file:line\n')
+            return False
+        bp = self.set_break(fn, lineno)
+        self._last_bp = bp
+        self.stdout.write('Breakpoint 1 at %s:%d\n' % (fn, lineno))
+        return False
+
+    def do_tbreak(self, arg):
+        fn, lineno = self._parse_bp(arg)
+        if lineno is None:
+            self.stdout.write('*** tbreak expects file:line\n')
+            return False
+        bp = self.set_break(fn, lineno, temporary=True)
+        self._last_bp = bp
+        self.stdout.write('Temporary breakpoint at %s:%d\n' % (fn, lineno))
+        return False
+
+    def do_clear(self, arg):
+        if not arg.strip():
+            fn = self.curframe.f_code.co_filename
+            lineno = self.curframe.f_lineno
+        else:
+            fn, lineno = self._parse_bp(arg)
+        if lineno is not None and self.clear_break(fn, lineno):
+            self.stdout.write('Deleted breakpoint at %s:%d\n' % (fn, lineno))
+        else:
+            self.stdout.write('*** Breakpoint not found\n')
+        return False
+
+    def _bp_arg(self, arg):
+        arg = arg.strip()
+        if not arg:
+            return self._last_bp
+        bp = self._last_bp
+        return bp
+
+    def do_disable(self, arg):
+        bp = self._bp_arg(arg)
+        if bp is None:
+            self.stdout.write('*** No breakpoint\n')
+            return False
+        bp.enabled = False
+        self.stdout.write('Disabled %r\n' % bp)
+        return False
+
+    def do_enable(self, arg):
+        bp = self._bp_arg(arg)
+        if bp is None:
+            self.stdout.write('*** No breakpoint\n')
+            return False
+        bp.enabled = True
+        self.stdout.write('Enabled %r\n' % bp)
+        return False
+
+    def do_ignore(self, arg):
+        bp = self._bp_arg(arg)
+        if bp is None:
+            self.stdout.write('*** No breakpoint\n')
+            return False
+        try:
+            bp.ignore = int(arg.strip() or '0')
+        except ValueError:
+            self.stdout.write('*** ignore expects an integer\n')
+            return False
+        return False
+
+    def do_condition(self, arg):
+        bp = self._bp_arg('')
+        if bp is None:
+            self.stdout.write('*** No breakpoint\n')
+            return False
+        bp.cond = arg.strip() or None
+        self.stdout.write('Breakpoint condition: %r\n' % bp.cond)
+        return False
+
+    def do_commands(self, arg):
+        bp = self._bp_arg(arg)
+        if bp is None:
+            self.stdout.write('*** No breakpoint\n')
+            return False
+        self.stdout.write('Enter commands, end with "end"\n')
+        while True:
+            try:
+                line = self._readline()
+            except EOFError:
+                break
+            if line.strip() == 'end':
+                break
+            bp.commands.append(line)
+        return False
+
+    # ---- 运行控制 ----
+    def do_continue(self, arg):
+        self.set_continue()
+        return True
+
+    def do_step(self, arg):
+        self.set_step()
+        return True
+
+    def do_next(self, arg):
+        self.set_next(self.curframe)
+        return True
+
+    def do_until(self, arg):
+        lineno = self.curframe.f_lineno + 1
+        if arg.strip():
+            try:
+                lineno = int(arg.strip())
+            except ValueError:
+                pass
+        self.set_until(self.curframe, lineno)
+        return True
+
+    def do_return(self, arg):
+        self.set_return(self.curframe)
+        return True
+
+    def do_quit(self, arg):
+        self.set_quit()
+        return True
+
+    def do_EOF(self, arg):
+        return self.do_quit(arg)
+
+    def do_jump(self, arg):
+        self.stdout.write('*** jump is not supported (f_lineno is read-only in this VM)\n')
+        return False
+
+    def do_debug(self, arg):
+        self.stdout.write('*** debug is not supported; use "interact" (also limited)\n')
+        return False
+
+    def do_run(self, arg):
+        self.stdout.write('*** run/restart are not supported inside the debugger\n')
+        return False
+
+    def do_restart(self, arg):
+        self.stdout.write('*** run/restart are not supported inside the debugger\n')
+        return False
+
+    def do_pm(self, arg):
+        self.stdout.write('*** post-mortem is not supported (text traceback only)\n')
+        return False
+
+    def do_post_mortem(self, arg):
+        self.do_pm(arg)
+        return False
+
+    def do_interact(self, arg):
+        self.stdout.write('*** interact is limited: f_locals is a register snapshot\n')
+        return False
+
+    # ---- 源码 ----
+    def _source_lines(self, filename):
+        if filename in self._src_cache:
+            return self._src_cache[filename]
+        try:
+            f = open(filename, 'r')
+            text = f.read()
+            f.close()
+        except Exception:
+            text = ''
+        lines = text.splitlines()
+        self._src_cache[filename] = lines
+        return lines
+
+    def do_list(self, arg):
+        frame = self.curframe
+        lines = self._source_lines(frame.f_code.co_filename)
+        if not lines:
+            self.stdout.write('*** source not available\n')
+            return False
+        cur = frame.f_lineno
+        lo = cur - 5
+        if lo < 1:
+            lo = 1
+        hi = lo + 10
+        if hi > len(lines):
+            hi = len(lines)
+        for i in range(lo, hi + 1):
+            mark = '->' if i == cur else '  '
+            self.stdout.write('%s %4d %s\n' % (mark, i, lines[i - 1]))
+        return False
+
+    def do_ll(self, arg):
+        return self.do_list(arg)
+
+    # ---- 求值 ----
+    def _eval(self, expr):
+        g = self.curframe.f_globals.copy()
+        g.update(self.curframe.f_locals)
+        return eval(expr, g)
+
+    def _frame_env(self):
+        g = self.curframe.f_globals.copy()
+        g.update(self.curframe.f_locals)
+        return g
+
+    def do_p(self, arg):
+        if not arg.strip():
+            return self.do_pp(arg)
+        try:
+            self.stdout.write('%r\n' % self._eval(arg))
+        except Exception as e:
+            self.stdout.write('*** %s: %s\n' % (type(e).__name__, e))
+        return False
+
+    def do_pp(self, arg):
+        try:
+            self.stdout.write('%r\n' % self._eval(arg))
+        except Exception as e:
+            self.stdout.write('*** %s: %s\n' % (type(e).__name__, e))
+        return False
+
+    def do_whatis(self, arg):
+        try:
+            v = self._eval(arg)
+            self.stdout.write('%s\n' % type(v).__name__)
+        except Exception as e:
+            self.stdout.write('*** %s: %s\n' % (type(e).__name__, e))
+        return False
+
+    def do_args(self, arg):
+        code = self.curframe.f_code
+        loc = self.curframe.f_locals
+        names = code.co_varnames[:code.co_argcount]
+        for nm in names:
+            if nm in loc:
+                self.stdout.write('%s = %r\n' % (nm, loc[nm]))
+        return False
+
+    def do_display(self, arg):
+        expr = arg.strip()
+        if expr and expr not in self.displaying:
+            self.displaying.append(expr)
+            self.stdout.write('Added display %s\n' % expr)
+        return False
+
+    def do_undisplay(self, arg):
+        expr = arg.strip()
+        if expr in self.displaying:
+            self.displaying.remove(expr)
+        else:
+            self.displaying = []
+        return False
+
+    def do_alias(self, arg):
+        parts = arg.split(None, 1)
+        if len(parts) != 2:
+            if self.aliases:
+                for k, v in self.aliases.items():
+                    self.stdout.write('%s = %s\n' % (k, v))
+            return False
+        self.aliases[parts[0]] = parts[1]
+        return False
+
+    def do_unalias(self, arg):
+        name = arg.strip()
+        if name in self.aliases:
+            del self.aliases[name]
+        return False
+
+    def default(self, line):
+        if line.startswith('!'):
+            try:
+                exec(line[1:], self._frame_env())
+            except Exception as e:
+                self.stdout.write('*** %s: %s\n' % (type(e).__name__, e))
+            return False
+        try:
+            v = self._eval(line)
+            if v is not None:
+                self.stdout.write('%r\n' % v)
+        except Exception as e:
+            self.stdout.write('*** %s: %s\n' % (type(e).__name__, e))
+        return False
+
+
+def set_trace():
+    Pdb().set_trace()
+
+def pm():
+    sys.stderr.write('*** post-mortem is not supported (text traceback only)\n')
+
+def run(statement, globals=None, locals=None):
+    Pdb().run(statement, globals, locals)
+
+def runcall(func, *args, **kwds):
+    return Pdb().runcall(func, *args, **kwds)

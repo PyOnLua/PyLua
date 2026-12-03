@@ -1,0 +1,7 @@
+[('f', 'call'), ('f', 'line'), ('f', 'line'), ('f', 'return')]
+True
+['call', 'return']
+opcodes True
+[('boom', 'ValueError', 'x')]
+['call', 'c_return', 'return']
+True

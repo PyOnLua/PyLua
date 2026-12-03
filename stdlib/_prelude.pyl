@@ -779,7 +779,8 @@ del NotImplementedType
 # __code__ 取本类构造，结果缓存在函数的槽位表（同一函数恒同一对象，CPython 同）。
 # 类名须是 code，故经 __create_class__ 动态建类并绑到内建名 __code_type__
 def _code_init(self, name, qualname, filename, firstlineno, argcount,
-               varnames, posonlyargcount, kwonlyargcount, flags):
+               varnames, posonlyargcount, kwonlyargcount, flags,
+               nlocals=0, lines=()):
     self.co_name = name
     self.co_qualname = qualname
     self.co_filename = filename
@@ -789,11 +790,18 @@ def _code_init(self, name, qualname, filename, firstlineno, argcount,
     self.co_posonlyargcount = posonlyargcount
     self.co_kwonlyargcount = kwonlyargcount
     self.co_flags = flags
+    self.co_nlocals = nlocals
+    self._co_lines = lines
+def _code_lines(self):
+    return self._co_lines
 def _code_repr(self):
     return '<code object %s at 0x%x, file "%s", line %d>' % (
         self.co_name, id(self), self.co_filename, self.co_firstlineno)
-__code_type__ = __create_class__('code', (), {'__init__': _code_init, '__repr__': _code_repr})
+__code_type__ = __create_class__('code', (), {'__init__': _code_init,
+                                              'co_lines': _code_lines,
+                                              '__repr__': _code_repr})
 del _code_init
+del _code_lines
 del _code_repr
 
 # gc.paused() 上下文管理器（2026-11-28，方言扩展——CPython 无此 API，用户须手写
