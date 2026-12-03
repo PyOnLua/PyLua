@@ -1,0 +1,21 @@
+['The quick brown fox', 'jumps over the lazy', 'dog.']
+The quick brown fox
+jumps over the lazy
+dog.
+>> The quick brown
+   fox jumps over
+   the lazy dog.
+['Hello there -- you', 'goof-ball, use the', '-b option!']
+aaaaaaaaaa
+aaaaaaaaaa
+aaaaaaaaaa
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+hello
+world   tab
+hello world
+Hello world! Hello [...]
+'a\n  b\nc\n'
+'> a\n\n> b\n'
+One.  Two.  Three.
+['one two', '[...]']
+TEXTWRAP OK

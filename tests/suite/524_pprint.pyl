@@ -1,0 +1,24 @@
+# 524_pprint — pprint 递归美化输出（CPython 3.15 Lib/pprint.py 接口级移植）。
+# 期望输出与 CPython 3.15.2 同一脚本逐字节一致；frozenset 顺序依赖运行时集合
+# 序，故不纳入对拍。
+import pprint
+import io
+
+data = {'b': [1, 2, {'c': (3, 4)}], 'a': 'hello'}
+print(pprint.pformat(data))
+print(pprint.pformat(data, width=20))
+print(pprint.pformat(data, width=20, compact=True))
+print(pprint.pformat(data, depth=2))
+print(pprint.pformat(list(range(10)), width=30))
+print(pprint.pformat('x' * 50, width=20))
+print(pprint.pformat(b'abcdefgh', width=20))
+print(pprint.pformat({1, 2, 3}))
+print(pprint.saferepr([1, [2]]))
+print(pprint.isreadable({'a': 1}), pprint.isrecursive({'a': 1}))
+s = io.StringIO()
+pprint.pprint({'a': 1}, stream=s)
+print(s.getvalue())
+print(pprint.pformat(1234, underscore_numbers=True))
+print(pprint.pformat([[1, 2], [3, 4]], width=10))
+print(pprint.pformat(('only',), width=20))
+print('PPRINT OK')

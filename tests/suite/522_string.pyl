@@ -1,0 +1,32 @@
+# 522_string — string 常量/capwords/Template/Formatter（CPython 3.15 Lib/
+# string.py 接口级移植）。期望输出与 CPython 3.15.2 同一脚本逐字节一致。
+import string
+
+print(string.ascii_lowercase, string.digits, string.hexdigits)
+print(string.punctuation)
+print(string.capwords('hello world'))
+print(string.capwords('hello-world', '-'))
+
+t = string.Template('$who likes ${what}')
+print(t.substitute({'who': 'tim', 'what': 'cake'}))
+print(t.safe_substitute({'who': 'tim'}))
+print(t.get_identifiers(), t.is_valid())
+print(string.Template('$1bad').is_valid())
+
+f = string.Formatter()
+print(f.format('{} {}', 'a', 'b'))
+print(f.format('{0}-{1}', 1, 2))
+print(f.format('{name}={v!r}', name='x', v='y'))
+print(f.format('{:04d}', 7), f.format('{:.2f}', 1.5))
+print(f.format('{0[1]}', ['a', 'b']))
+print(f.format('{:{}}', 5, 3))
+
+
+class P:
+    pass
+
+
+p = P()
+p.x = 5
+print(f.format('{0.x}', p))
+print('STRING OK')

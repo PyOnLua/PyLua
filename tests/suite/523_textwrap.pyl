@@ -1,0 +1,19 @@
+# 523_textwrap — textwrap 换行/填充/缩进（CPython 3.15 Lib/textwrap.py 接口级
+# 移植；不依赖 re/expandtabs/translate）。期望输出与 CPython 3.15.2 逐字节一致。
+import textwrap
+
+text = 'The quick brown fox jumps over the lazy dog.'
+print(textwrap.wrap(text, 20))
+print(textwrap.fill(text, 20))
+print(textwrap.fill(text, 20, initial_indent='>> ', subsequent_indent='   '))
+print(textwrap.wrap('Hello there -- you goof-ball, use the -b option!', 20))
+print(textwrap.fill('a' * 30, 10))
+print(textwrap.fill('a' * 30, 10, break_long_words=False))
+print(textwrap.fill('hello\tworld\ttab', 12))
+print(textwrap.fill('hello\tworld', 12, expand_tabs=False))
+print(textwrap.shorten('Hello  world!', 12), textwrap.shorten('Hello  world!', 11))
+print(repr(textwrap.dedent('    a\n      b\n    c\n')))
+print(repr(textwrap.indent('a\n\nb\n', '> ')))
+print(textwrap.fill('One. Two. Three.', 20, fix_sentence_endings=True))
+print(textwrap.wrap('one two three four five six', 10, max_lines=2))
+print('TEXTWRAP OK')
