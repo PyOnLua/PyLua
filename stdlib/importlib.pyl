@@ -1,0 +1,84 @@
+# importlib —— 导入机制脚本前端（Phase C 最小面）
+# ============================================================================
+# 覆盖：import_module / __import__（CPython 形状）/ invalidate_caches / reload /
+# resolve_name。原生导入器（src/runtime/import.cpp）负责 7 步探测与 sys.modules；
+# 本模块只做返回形状与相对名解析。
+#
+# 偏差（docs/已知问题.md）：
+#   - 无 importlib.machinery/abc/util/_bootstrap（无 find_spec/ModuleSpec/loader）；
+#   - reload 仅支持 .pyl/.py 源模块（重执行进同一 module.__dict__）；.plc/.pil 报 ImportError；
+#   - 原生 __import__ 单参且返回最深模块，本包装按 CPython 形状返回顶层包。
+# ============================================================================
+import sys
+
+_native_import = __import__
+
+
+def resolve_name(name, package, level):
+    """把相对名 name 按 package + level 解析成绝对名（importlib.util.resolve_name 同型）。"""
+    if not package:
+        raise ImportError('attempted relative import with no known parent package')
+    if level <= 0:
+        return name
+    bits = package.rsplit('.', level - 1)
+    if len(bits) < level:
+        raise ImportError('attempted relative import beyond top-level package')
+    base = bits[0]
+    return (base + '.' + name) if name else base
+
+
+def _package_of(globals):
+    if not globals:
+        return None
+    pkg = globals.get('__package__', None)
+    if pkg:
+        return pkg
+    name = globals.get('__name__', None)
+    if not name:
+        return None
+    # 包自身（含 __path__）的 __package__ 就是 __name__；普通模块取父包
+    if globals.get('__path__', None) is not None:
+        return name
+    return name.rpartition('.')[0] or None
+
+
+def import_module(name, package=None):
+    if name.startswith('.'):
+        if package is None:
+            raise TypeError("the 'package' argument is required for relative import")
+        level = 0
+        while level < len(name) and name[level] == '.':
+            level += 1
+        name = resolve_name(name[level:], package, level)
+    return _native_import(name)
+
+
+def __import__(name, globals=None, locals=None, fromlist=(), level=0):
+    if level:
+        absname = resolve_name(name, _package_of(globals), level)
+    else:
+        absname = name
+    mod = _native_import(absname)
+    if fromlist:
+        return mod
+    if '.' in absname:
+        return _native_import(absname.split('.')[0])
+    return mod
+
+
+def invalidate_caches():
+    return None
+
+
+def reload(module):
+    name = getattr(module, '__name__', None)
+    if not name or sys.modules.get(name, None) is not module:
+        raise ImportError('module %r not in sys.modules' % (name,))
+    path = getattr(module, '__file__', None)
+    if not path or not (path.endswith('.pyl') or path.endswith('.py')):
+        raise ImportError('cannot reload %r (no .pyl/.py source)' % (name,))
+    f = open(path, 'r', encoding='utf-8')
+    src = f.read()
+    f.close()
+    exec(compile(src, path, 'exec'), module.__dict__)
+    return module

@@ -1,0 +1,64 @@
+# 546_importlib_pkgutil — Phase C：importlib/pkgutil 最小面（本仓 .pyl/.plc/.pil 探测）。
+import importlib
+import os
+import pkgutil
+import sys
+
+ROOT = 'build/_546_root'
+EP1 = 'build/_546_ep1'
+EP2 = 'build/_546_ep2'
+
+
+def mkdirp(p):
+    if not os.path.exists(p):
+        os.mkdir(p)
+
+
+def w(path, s):
+    f = open(path, 'w')
+    f.write(s)
+    f.close()
+
+
+mkdirp(ROOT)
+mkdirp(ROOT + '/demo')
+mkdirp(EP1)
+mkdirp(EP1 + '/epkg')
+mkdirp(EP2)
+mkdirp(EP2 + '/epkg')
+w(ROOT + '/demo/__init__.pyl', "WHO = 'demo'\n")
+w(ROOT + '/demo/helper.pyl', "H = 'helper'\n")
+w(ROOT + '/demo/inner.pyl', "from .helper import H\nNAME = 'inner:' + H\n")
+w(ROOT + '/reloadmod.pyl', "V = 'v1'\n")
+w(EP1 + '/epkg/__init__.pyl',
+  "import pkgutil\n__path__ = pkgutil.extend_path(__path__, __name__)\nNAME = 'ep'\n")
+w(EP2 + '/epkg/__init__.pyl', "NAME = 'ep2'\n")
+
+sys.path.append(ROOT)
+sys.path.append(EP1)
+sys.path.append(EP2)
+
+print(importlib.import_module('demo.helper').H)
+print(importlib.import_module('.helper', 'demo').H)
+print(importlib.import_module('demo').WHO)
+
+top = importlib.__import__('demo.helper')
+print(top.__name__)
+deep = importlib.__import__('demo.helper', fromlist=['H'])
+print(deep.__name__)
+print(importlib.invalidate_caches())
+
+rm = importlib.import_module('reloadmod')
+print(rm.V)
+w(ROOT + '/reloadmod.pyl', "V = 'v2'\n")
+importlib.reload(rm)
+print(rm.V, rm.__name__)
+
+infos = sorted((i.name, i.ispkg) for i in pkgutil.iter_modules([ROOT]))
+print(infos)
+walked = sorted(i.name for i in pkgutil.walk_packages([ROOT]))
+print(walked)
+
+import epkg
+print(epkg.NAME, len(epkg.__path__) >= 2)
+print('IMPORTLIB_PKGUTIL OK')
