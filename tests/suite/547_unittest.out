@@ -1,0 +1,10 @@
+6 1 1 1 1 1
+False
+['test_fail']
+['test_err']
+['setupclass', 'teardownclass']
+assertEqual-fail
+assertRaises-fail
+False True
+1 True
+UNITTEST OK
