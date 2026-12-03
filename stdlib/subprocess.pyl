@@ -1,68 +1,199 @@
+# subprocess —— 进程执行子集（CPython 3.15 接口级）
+# ============================================================================
+# 底座 __sub_spawn(cmd, mode[, encoding, errors]) 为同步原生：显式创建进程 +
+# 临时文件捕获。Popen 在此之上做“立即执行 + 文件对象形状”（无真正流式/并发，
+# wait/poll 立即返回）；列表参数在 Windows 走 list2cmdline 风格引用，POSIX
+# 走 shlex.quote，最终仍由 shell 执行（shell=False 的语义与 CPython 有偏差）。
+# 支持 PIPE/DEVNULL/CREATE_NO_WINDOW、capture_output、cwd、text/encoding。
+# ============================================================================
+import io
+import os
+import shlex
 
-# subprocess 子集（v0.11，用户裁定启用）：Python 兼容形状——run/getoutput/
-# getstatusoutput/check_output + PIPE/DEVNULL/CREATE_NO_WINDOW 常量 +
-# CompletedProcess/CalledProcessError。底座 __sub_spawn(cmd, mode[, encoding,
-# errors])（builtins，native：显式进程创建 + 临时文件捕获）。恒 shell 语义
-#（= CPython shell=True，传 str；列表形态 v1 不支持）；输出默认字节原样入 str
-# 不转码，encoding='gbk' 等则按编码解码（v0.11；Windows 控制台 cp936 场景）。
 PIPE = -1
 DEVNULL = -3
-CREATE_NO_WINDOW = 0x08000000  # Windows creationflags 同值
+STDOUT = -2
+CREATE_NO_WINDOW = 0x08000000
+
 
 class CompletedProcess:
-    def __init__(self, rc, out, err):
+    def __init__(self, rc, out=None, err=None, args=None):
         self.returncode = rc
         self.stdout = out
         self.stderr = err
+        self.args = args
+
     def __repr__(self):
         return 'CompletedProcess(returncode=' + str(self.returncode) + ')'
+
     def check_returncode(self):
         if self.returncode != 0:
-            raise CalledProcessError(self.returncode)
+            raise CalledProcessError(self.returncode, self.args,
+                                     self.stdout, self.stderr)
+
 
 class CalledProcessError(Exception):
-    def __init__(self, rc):
-        Exception.__init__(self, 'Command returned non-zero exit status ' + str(rc))
-        self.returncode = rc
+    def __init__(self, returncode, cmd=None, output=None, stderr=None):
+        Exception.__init__(self, 'Command %r returned non-zero exit status %d'
+                           % (cmd, returncode))
+        self.returncode = returncode
+        self.cmd = cmd
+        self.output = output
+        self.stdout = output
+        self.stderr = stderr
 
-def run(cmd, capture_output=False, hide=False, stdout=None, stderr=None,
-        creationflags=0, check=False, encoding=None, errors=None):
-    """执行 cmd（恒 shell 语义）→ CompletedProcess。
-    capture_output=True 同 stdout/stderr=PIPE；hide 或 creationflags 含
-    CREATE_NO_WINDOW → 不建窗（输出若未捕获则丢弃）；check=True 非零抛
-    CalledProcessError。stdout/stderr 另可 DEVNULL。encoding（v0.11）非 None
-    时捕获输出按编码解码（如 'gbk'——Windows 控制台输出）。"""
-    mode = 0
+
+def _quote_win(arg):
+    if arg == '' or any(c in arg for c in ' \t\n\v"'):
+        return '"' + arg.replace('"', '\\"') + '"'
+    return arg
+
+
+def _build_cmd(args, executable=None):
+    if isinstance(args, str):
+        return args
+    parts = [str(x) for x in args]
+    if executable is not None:
+        parts[0] = str(executable)
+    if os.name == 'nt':
+        return ' '.join(_quote_win(p) for p in parts)
+    return ' '.join(shlex.quote(p) for p in parts)
+
+
+def _with_cwd(cmd, cwd):
+    if not cwd:
+        return cmd
+    if os.name == 'nt':
+        return 'cd /d "' + cwd + '" && ' + cmd
+    return 'cd ' + shlex.quote(cwd) + ' && ' + cmd
+
+
+def _as_bytes(s):
+    # __sub_spawn 无 encoding 时返回“原始字节装进 str”的形态；latin-1 可 1:1 还原
+    return s.encode('latin-1')
+
+
+class Popen:
+    """同步 Popen：构造时即执行并回收，stdout/stderr 为可读文件对象。"""
+
+    def __init__(self, args, bufsize=-1, executable=None, stdin=None,
+                 stdout=None, stderr=None, preexec_fn=None, close_fds=True,
+                 shell=False, cwd=None, env=None, universal_newlines=None,
+                 startupinfo=None, creationflags=0, restore_signals=True,
+                 start_new_session=False, pass_fds=(), *, user=None,
+                 group=None, extra_groups=None, encoding=None, errors=None,
+                 text=None, umask=-1, pipesize=-1, process_group=-1):
+        self.args = args
+        self.returncode = None
+        self.pid = -1
+        self.stdin = None
+        self._text = bool(text or universal_newlines or encoding is not None)
+        if encoding is not None and not isinstance(encoding, str):
+            raise TypeError('encoding must be str')
+        cmd = _build_cmd(args, executable)
+        cmd = _with_cwd(cmd, cwd)
+        mode = 0
+        if stdout == PIPE:
+            mode |= 1
+        elif stdout == DEVNULL:
+            mode |= 8
+        if stderr == STDOUT:
+            mode |= 2  # 本仓无句柄合并：捕获后再并到 stdout
+        elif stderr == PIPE:
+            mode |= 2
+        elif stderr == DEVNULL:
+            mode |= 16
+        if creationflags & CREATE_NO_WINDOW:
+            mode |= 4
+        rc, out, err = __sub_spawn(cmd, mode, encoding, errors)
+        self.returncode = rc
+        if stderr == STDOUT:
+            out = out + err
+        if stdout == PIPE:
+            self.stdout = io.StringIO(out) if self._text else io.BytesIO(_as_bytes(out))
+        else:
+            self.stdout = None
+        if stderr in (PIPE,):
+            self.stderr = io.StringIO(err) if self._text else io.BytesIO(_as_bytes(err))
+        else:
+            self.stderr = None
+        self._out = out if self._text else _as_bytes(out)
+        self._err = err if self._text else _as_bytes(err)
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+    def communicate(self, input=None, timeout=None):
+        if input is not None:
+            raise NotImplementedError('Popen.communicate(input=...) is not supported')
+        out = self._out if self.stdout is not None else None
+        err = self._err if self.stderr is not None else None
+        return out, err
+
+    def check_returncode(self):
+        if self.returncode != 0:
+            raise CalledProcessError(self.returncode, self.args,
+                                     self._out, self._err)
+
+    def send_signal(self, sig):
+        return None
+
+    def terminate(self):
+        return None
+
+    def kill(self):
+        return None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.wait()
+        return False
+
+
+def run(args, capture_output=False, hide=False, stdout=None, stderr=None,
+        creationflags=0, check=False, encoding=None, errors=None, text=None,
+        shell=False, cwd=None, input=None, timeout=None, **kwargs):
+    """执行 args（str 或列表）→ CompletedProcess（同步捕获实现）。"""
     if capture_output:
         stdout = PIPE
         stderr = PIPE
-    if stdout == PIPE:
-        mode |= 1
-    elif stdout == DEVNULL:
-        mode |= 8
-    if stderr == PIPE:
-        mode |= 2
-    elif stderr == DEVNULL:
-        mode |= 16
-    if hide or (creationflags & CREATE_NO_WINDOW):
-        mode |= 4
-    rc, out, err = __sub_spawn(cmd, mode, encoding, errors)
-    if check and rc != 0:
-        raise CalledProcessError(rc)
-    return CompletedProcess(rc, out, err)
+    if hide:
+        creationflags = creationflags | CREATE_NO_WINDOW
+    legacy_text = text is None and encoding is None  # 本仓 run 的历史口径：默认 str
+    p = Popen(args, stdout=stdout, stderr=stderr, shell=shell, cwd=cwd,
+              creationflags=creationflags, encoding=encoding, errors=errors,
+              text=(True if legacy_text else text), **kwargs)
+    out, err = p.communicate(input, timeout)
+    if out is None and stdout == DEVNULL:
+        out = ''
+    if err is None and stderr == DEVNULL:
+        err = ''
+    if check and p.returncode != 0:
+        raise CalledProcessError(p.returncode, p.args, out, err)
+    return CompletedProcess(p.returncode, out, err, p.args)
+
 
 def getoutput(cmd, encoding=None, errors=None):
     """stdout+stderr 合并（shell 2>&1 保交错序）→ str（含尾换行）"""
     return __sub_spawn(cmd + ' 2>&1', 1, encoding, errors)[1]
+
 
 def getstatusoutput(cmd, encoding=None, errors=None):
     """→ (exit_code, output)；output 去尾换行（CPython 语义）"""
     rc, out, e = __sub_spawn(cmd + ' 2>&1', 1, encoding, errors)
     return (rc, out.rstrip('\n'))
 
-def check_output(cmd, encoding=None, errors=None):
-    """→ stdout（str）；非零退出码抛 CalledProcessError"""
-    rc, out, e = __sub_spawn(cmd, 1, encoding, errors)
-    if rc != 0:
-        raise CalledProcessError(rc)
-    return out
+
+def check_output(args, encoding=None, errors=None, text=None, shell=False,
+                 cwd=None, **kwargs):
+    """→ stdout；非零退出码抛 CalledProcessError"""
+    r = run(args, stdout=PIPE, encoding=encoding, errors=errors, text=text,
+            shell=shell, cwd=cwd, **kwargs)
+    if r.returncode != 0:
+        raise CalledProcessError(r.returncode, args, r.stdout, r.stderr)
+    return r.stdout
