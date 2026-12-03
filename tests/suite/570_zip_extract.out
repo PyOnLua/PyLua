@@ -1,0 +1,11 @@
+5
+4 True True True True
+b'alpha' b'beta'
+b'alpha'
+True
+b'alpha'
+b'beta'
+True
+b'alpha'
+True False
+done

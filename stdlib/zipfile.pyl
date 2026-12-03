@@ -1,5 +1,8 @@
 
 import os
+import io
+
+_bopen = open
 
 ZIP_STORED = 0
 ZIP_DEFLATED = 8
@@ -25,6 +28,64 @@ class ZipInfo:
         self.date_time = date_time
     def __repr__(self):
         return '<ZipInfo %r type=%d size=%d>' % (self.filename, self.compress_type, self.file_size)
+    def is_dir(self):
+        return self.filename.endswith('/')
+
+def _safe_member_name(name):
+    """Zip Slip 清理：去盘符/前导分隔符/空段/./..（CPython _extract_member 同型）。"""
+    name = name.replace('\\', '/')
+    if len(name) >= 2 and name[1] == ':':
+        name = name[2:]
+    parts = []
+    for seg in name.split('/'):
+        if seg == '' or seg == '.' or seg == '..':
+            continue
+        parts.append(seg)
+    return '/'.join(parts)
+
+
+def _makedirs(path):
+    if not path or os.path.isdir(path):
+        return
+    try:
+        os.makedirs(path)
+    except OSError:
+        if not os.path.isdir(path):
+            raise
+
+
+class _ZipWriteFile:
+    def __init__(self, zf, name, compress_type=None):
+        self._zf = zf
+        self._name = name
+        self._type = compress_type
+        self._b = bytearray()
+        self.closed = False
+
+    def writable(self):
+        return True
+
+    def write(self, data):
+        if self.closed:
+            raise ValueError('I/O operation on closed file')
+        if isinstance(data, str):
+            data = data.encode('utf-8')
+        self._b.extend(data)
+        return len(data)
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        self._zf.writestr(self._name, bytes(self._b), self._type)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *e):
+        self.close()
+        return False
+
 
 class ZipFile:
     def __init__(self, path, mode='r', compression=ZIP_STORED):
@@ -101,6 +162,60 @@ class ZipFile:
         finally:
             f.close()  # 读异常也不泄漏句柄
         self.writestr(arcname, b, self._compression)
+    def extract(self, member, path=None, pwd=None):
+        self._chk()
+        if self._mode != 'r':
+            raise ValueError("extract() requires mode 'r'")
+        info = self.getinfo(member) if isinstance(member, str) else member
+        base = path if path is not None else '.'
+        arcname = _safe_member_name(info.filename)
+        if not arcname:
+            return base
+        target = os.path.join(base, arcname.replace('/', os.sep))
+        if info.is_dir():
+            _makedirs(target)
+        else:
+            parent = os.path.dirname(target)
+            _makedirs(parent)
+            f = _bopen(target, 'wb')
+            try:
+                f.write(self.read(info.filename))
+            finally:
+                f.close()
+        return target
+
+    def extractall(self, path=None, members=None, pwd=None):
+        self._chk()
+        if members is None:
+            members = self.namelist()
+        for m in members:
+            self.extract(m, path, pwd)
+        return None
+
+    def open(self, name, mode='r', pwd=None):
+        self._chk()
+        if mode == 'r':
+            if self._mode != 'r':
+                raise ValueError("open() read requires mode 'r'")
+            return io.BytesIO(self.read(name))
+        if mode == 'w':
+            if self._mode != 'w':
+                raise ValueError("open() write requires mode 'w'")
+            return _ZipWriteFile(self, name)
+        raise ValueError("ZipFile.open mode must be 'r' or 'w'")
+
+    def mkdir(self, path, mode=0o777):
+        self._chk()
+        if self._mode != 'w':
+            raise ValueError("mkdir() requires mode 'w'")
+        name = path if path.endswith('/') else path + '/'
+        self.writestr(name, b'')
+
+    def printdir(self):
+        for info in self.infolist():
+            print('%-46s %19d %s' % (info.filename, info.file_size,
+                                     '%04d-%02d-%02d %02d:%02d:%02d' % info.date_time))
+
     def close(self):
         if self._closed:
             return

@@ -1,0 +1,48 @@
+import os
+import shutil
+import tempfile
+import zipfile
+
+d = tempfile.mkdtemp()
+zp = os.path.join(d, 'a.zip')
+
+with zipfile.ZipFile(zp, 'w') as z:
+    z.writestr('a.txt', 'alpha')
+    z.writestr('sub/b.txt', b'beta')
+    z.mkdir('sub2')
+    with z.open('c.txt', 'w') as f:
+        print(f.write(b'gamma'))
+
+with zipfile.ZipFile(zp, 'r') as z:
+    names = z.namelist()
+    print(len(names), 'a.txt' in names, 'sub/b.txt' in names, 'sub2/' in names,
+          'c.txt' in names)
+    print(z.read('a.txt'), z.read('sub/b.txt'))
+    print(z.open('a.txt').read())
+    print(z.getinfo('sub2/').is_dir())
+
+    out = os.path.join(d, 'out')
+    z.extractall(out)
+    f = open(os.path.join(out, 'a.txt'), 'rb')
+    print(f.read())
+    f.close()
+    f = open(os.path.join(out, 'sub', 'b.txt'), 'rb')
+    print(f.read())
+    f.close()
+    print(os.path.isdir(os.path.join(out, 'sub2')))
+
+    one = os.path.join(d, 'one')
+    z.extract('a.txt', one)
+    f = open(os.path.join(one, 'a.txt'), 'rb')
+    print(f.read())
+    f.close()
+
+with zipfile.ZipFile(zp, 'w') as z:
+    z.writestr('../evil.txt', b'e')
+with zipfile.ZipFile(zp, 'r') as z:
+    z.extractall(out)
+print(os.path.exists(os.path.join(out, 'evil.txt')),
+      os.path.exists(os.path.join(d, 'evil.txt')))
+
+shutil.rmtree(d)
+print('done')
