@@ -507,9 +507,12 @@ static bool finals_push(VM& vm, Value v) {
   g.finals[g.finals_n++] = v;
   return true;
 }
-// 判死实例含 __del__ 且未终结过 → 可终结候选。
+// 判死对象可终结：挂起生成器（执行 finally）或含 __del__ 的实例，且未终结过。
 static bool gc_obj_finalize_candidate(VM& vm, GCObject* o) {
-  if (o->tt != T_INSTANCE || (o->marked & GC_FINALIZED)) return false;
+  if (o->marked & GC_FINALIZED) return false;
+  if (o->tt == T_COROUTINE)
+    return ((Coroutine*)o)->status == CO_SUSPENDED;  // 未启动/已死不终结
+  if (o->tt != T_INSTANCE) return false;
   Instance* in = (Instance*)o;
   if (!in->type) return false;
   Value del = type_find_attr(vm, in->type, vm.gc.del_str);  // 预解析（零分配）
@@ -795,8 +798,8 @@ void gc_full(VM& vm) {
   gc_keep_host_flush(vm);         // 纯宿主层：保活表里只可能是宿主层自己建的对象，先清（内存管理 §5.7）
   vm.reentry_seq++;              // 传不钉契约：回收入口即重入点（APICHECK 断言用）
   gc_ensure_del_str(vm);
-  gc_drain_weak_callbacks(vm);
   gc_drain_finalizers(vm);
+  gc_drain_weak_callbacks(vm);
   // 灰栈拿不到最小容量：本次回收整体跳过（周期未启动，状态未动）。
   if (!gc_gray_ready(vm)) return;
   g.oom_pending = 0;  // 显式全量回收同样兑现"OOM 后补回收"——回收真正做得成才兑现
@@ -818,8 +821,8 @@ void gc_full(VM& vm) {
   // 全量回收后全堆已是 AGE_OLD，且不存在 OLD→幼年边（幼年对象也已升龄）；
   // 旧版把全堆容器重新塞进 remembered 并置 TOUCHED——此后连续两次 minor 退化为全堆遍历。
   // 分代写屏障会在真实 OLD→幼年写入时按需登记。
-  gc_drain_weak_callbacks(vm);
   gc_drain_finalizers(vm);
+  gc_drain_weak_callbacks(vm);
 #if defined(PYL_VM_TRACE) || defined(PYLUA_APICHECK)
   gc_debug_validate(vm);  // full 尾同挂（法证定位：区分回收发生在 minor 还是 full）
 #endif
@@ -887,8 +890,8 @@ void gc_minor(VM& vm) {
   g.young_seen = 0;
   g.minor_count++;
   g.minor_since_major++;
-  gc_drain_weak_callbacks(vm);
   gc_drain_finalizers(vm);
+  gc_drain_weak_callbacks(vm);
 }
 
 // OOM 后的内存补救：分配失败不再就地回收，推迟到下一个安全点做一次全量回收——脚本捕获 MemoryError 后重试可成功。
@@ -903,8 +906,8 @@ void gc_check(VM& vm) {
   vm.reentry_seq++;                      // 传不钉契约：安全点即重入点（drain 回调可跑脚本）
   if (g.oom_pending) gc_oom_recover(vm);
   gc_ensure_del_str(vm);
-  gc_drain_weak_callbacks(vm);
   gc_drain_finalizers(vm);
+  gc_drain_weak_callbacks(vm);
   prof_sample(vm);
   if (g.stress) {
     gc_full(vm);  // 压测：安全点做完整回收
@@ -1359,14 +1362,20 @@ void gc_track_coroutine(VM& vm, GCObject* co) {
 
 // 【2026-11-22 结构化退役】gc_resume_touch/gc_suspend_touch 整体删除
 
-// P4 __del__ drain（gc_check/gc_full 入口，weak 回调之后）：pyl_pcall 吞错（CPython 同口径：终结器异常不外传不打印）。
+// P4 终结 drain（gc_check/gc_full 入口，weak 回调之前：避免弱回调复活生成器后又被 close）：
+// 挂起生成器执行 close（finally/GeneratorExit），实例执行 __del__；异常一律吞掉。
 void gc_drain_finalizers(VM& vm) {
   if (!vm.gc.finals_n || vm.gc.freeze) return;
   gc_ensure_del_str(vm);
   gc_drain_queue(vm, &vm.gc.finals, &vm.gc.finals_n, &vm.gc.finals_cap,
                  [](VM& vm, Value* q, uint32_t i) {
     Value inst = q[i];
-    if (!v_is_ptr(inst) || v_ptr(inst)->tt != T_INSTANCE) return;
+    if (!v_is_ptr(inst)) return;
+    if (v_ptr(inst)->tt == T_COROUTINE) {
+      pyl_gen_close_for_gc(vm, (Coroutine*)v_ptr(inst));
+      return;
+    }
+    if (v_ptr(inst)->tt != T_INSTANCE) return;
     Instance* in = (Instance*)v_ptr(inst);
     if (!in->type) return;
     Value del = type_find_attr(vm, in->type, vm.gc.del_str);  // 预解析（入口已确保非空）

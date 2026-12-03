@@ -2,7 +2,7 @@
 # co_roots 弱枚举(Lua grayagain 语义:可达才重扫):耗尽/挂起即弃/从未启动的
 # 生成器,丢引用后 gc.collect() 收走——与 CPython 同构(此前实现永不回收,
 # 用户裁定改仿 Lua)。活的挂起生成器不受影响(291_gc_age 另行覆盖)。
-# 回收时静默释放(不跑 finally/GeneratorExit),记档已知问题.md。
+# 回收时对挂起生成器执行 close（finally/GeneratorExit），见 564_gen_gc_close。
 # 显式 gc.collect():引用计数即时回收(CPython)与安全点回收(本实现)的既有
 # 口径差,同 333_keep_semantics。
 import gc

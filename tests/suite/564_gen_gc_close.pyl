@@ -1,0 +1,23 @@
+import gc
+
+log = []
+
+def g():
+    try:
+        yield 1
+        yield 2
+    finally:
+        log.append('finally')
+
+def start():
+    y = g()
+    return next(y)
+
+print(start())
+gc.collect()
+print(log)
+
+y = g()
+print(next(y))
+y.close()
+print(log)
