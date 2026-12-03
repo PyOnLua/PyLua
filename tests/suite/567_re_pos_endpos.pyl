@@ -1,0 +1,26 @@
+import re
+
+p = re.compile('b')
+print(p.match('ab', 1).span())
+print(p.match('ab', 2, 1))
+print(p.fullmatch('ab', 1, 2).span())
+print(re.compile('^b').match('ab', 1))
+print(re.compile(r'\Ab').match('ab', 1))
+print(re.compile('b$').match('ab', 1, 2).span())
+print(p.search('ab', 1, 2).span())
+print(p.match('ab', pos=1).span())
+print(p.match('ab', endpos=2))
+print(p.match('ab', -1))
+print(p.search('ab', -1).span())
+print(p.search('ab', 0, -1))
+print(p.match('ab', 1, 99).span())
+print(p.match('ab', 99))
+
+try:
+    p.match('ab', '1')
+except TypeError as e:
+    print(type(e).__name__)
+try:
+    p.match('ab', 0, 1, 2)
+except TypeError as e:
+    print(type(e).__name__)
