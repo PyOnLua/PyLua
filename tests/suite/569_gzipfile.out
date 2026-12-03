@@ -1,0 +1,9 @@
+True 5 True False
+True 123
+False
+b'hello' 123 True False True
+False
+456 b'x'
+True 3
+True b'abc'
+abc

@@ -1,0 +1,27 @@
+import gzip
+import io
+import os
+
+buf = io.BytesIO()
+with gzip.GzipFile(fileobj=buf, mode='wb', mtime=123) as f:
+    print(f.name == '', f.write(b'hello'), f.writable(), f.readable())
+data = buf.getvalue()
+print(data[:2] == b'\x1f\x8b', int.from_bytes(data[4:8], 'little'))
+print(buf.closed)
+
+src = io.BytesIO(data)
+with gzip.GzipFile(fileobj=src, mode='rb') as f:
+    print(f.read(), f.mtime, f.readable(), f.writable(), f.seekable())
+print(src.closed)
+
+g = gzip.compress(b'x', mtime=456)
+print(int.from_bytes(g[4:8], 'little'), gzip.decompress(g))
+
+P = 'build/_569_gzip.gz'
+with gzip.GzipFile(P, 'wb', 6, mtime=0) as f:
+    print(f.name == P, f.write(b'abc'))
+with gzip.GzipFile(P, 'rb') as f:
+    print(f.name == P, f.read())
+with gzip.open(P, 'rt') as f:
+    print(f.read())
+os.remove(P)
