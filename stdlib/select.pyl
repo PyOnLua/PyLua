@@ -1,0 +1,37 @@
+# select — _socket.select 的脚本包装（接受 fileno 对象，返回原对象）
+import _socket
+
+error = OSError
+
+
+def _fd(x):
+    if isinstance(x, int):
+        return x
+    return int(x.fileno())
+
+
+def select(rlist, wlist, xlist, timeout=None):
+    rf = []
+    wf = []
+    xf = []
+    rmap = {}
+    wmap = {}
+    xmap = {}
+    for o in rlist:
+        fd = _fd(o)
+        rf.append(fd)
+        rmap[fd] = o
+    for o in wlist:
+        fd = _fd(o)
+        wf.append(fd)
+        wmap[fd] = o
+    for o in xlist:
+        fd = _fd(o)
+        xf.append(fd)
+        xmap[fd] = o
+    pair = _socket.select(rf, wf, xf, timeout)
+    if pair[3]:
+        raise OSError(pair[3], _socket.error_string(pair[3]))
+    return ([rmap[fd] for fd in pair[0]],
+            [wmap[fd] for fd in pair[1]],
+            [xmap[fd] for fd in pair[2]])
