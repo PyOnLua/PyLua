@@ -3447,12 +3447,8 @@ void rt_register_core(VM& vm) {
   reg_native(vm, "__net_close", aio_close);
   reg_native(vm, "__aio_pending", aio_pending);
   reg_native(vm, "__aio_poll_take", aio_poll_take);
-  reg_native(vm, "__sock_connect", sock_connect);
-  reg_native(vm, "__sock_send", sock_send);
-  reg_native(vm, "__sock_recv", sock_recv);
-  reg_native(vm, "__sock_close", sock_close);
-  reg_native(vm, "__sock_listen", sock_listen);
-  reg_native(vm, "__sock_accept", sock_accept);
+  // 同步 socket 已外置为 _socket.pil（2026-12-03 网络标准库轮）：__sock_* 不再注册；
+  // asyncio 仍走上方 __net_*/__aio_*（aio.cpp），与同步插件互不影响。
   reg_native(vm, "__match_star", mn_match_star);
   reg_native(vm, "issubclass", n_issubclass);
   reg_native(vm, "getattr", n_getattr);

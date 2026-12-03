@@ -1,0 +1,112 @@
+# selectors — CPython selectors 的常用子集（本仓只有 select，故 DefaultSelector=SelectSelector）
+from collections import namedtuple
+import select
+
+EVENT_READ = (1 << 0)
+EVENT_WRITE = (1 << 1)
+
+SelectorKey = namedtuple('SelectorKey', ['fileobj', 'fd', 'events', 'data'])
+
+
+def _fileobj_to_fd(fileobj):
+    if isinstance(fileobj, int):
+        fd = fileobj
+    else:
+        fd = int(fileobj.fileno())
+    if fd < 0:
+        raise ValueError('Invalid file descriptor: ' + str(fd))
+    return fd
+
+
+class BaseSelector:
+    def __init__(self):
+        self._fd_to_key = {}
+
+    def register(self, fileobj, events, data=None):
+        if (events & (EVENT_READ | EVENT_WRITE)) == 0:
+            raise ValueError('Invalid events: ' + repr(events))
+        fd = _fileobj_to_fd(fileobj)
+        if fd in self._fd_to_key:
+            raise KeyError('fd ' + str(fd) + ' is already registered')
+        key = SelectorKey(fileobj, fd, events, data)
+        self._fd_to_key[fd] = key
+        return key
+
+    def unregister(self, fileobj):
+        fd = _fileobj_to_fd(fileobj)
+        key = self._fd_to_key.pop(fd, None)
+        if key is None:
+            raise KeyError('fd ' + str(fd) + ' is not registered')
+        return key
+
+    def modify(self, fileobj, events, data=None):
+        try:
+            key = self.unregister(fileobj)
+        except KeyError:
+            raise KeyError('fd is not registered')
+        if (events & (EVENT_READ | EVENT_WRITE)) == 0:
+            raise ValueError('Invalid events: ' + repr(events))
+        nk = SelectorKey(key.fileobj, key.fd, events, data)
+        self._fd_to_key[key.fd] = nk
+        return nk
+
+    def get_key(self, fileobj):
+        fd = _fileobj_to_fd(fileobj)
+        key = self._fd_to_key.get(fd)
+        if key is None:
+            raise KeyError('fd ' + str(fd) + ' is not registered')
+        return key
+
+    def get_map(self):
+        return self._fd_to_key
+
+    def close(self):
+        self._fd_to_key.clear()
+
+    def select(self, timeout=None):
+        raise NotImplementedError
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return None
+
+
+class SelectSelector(BaseSelector):
+    def select(self, timeout=None):
+        r = []
+        w = []
+        for key in self._fd_to_key.values():
+            if key.events & EVENT_READ:
+                r.append(key.fileobj)
+            if key.events & EVENT_WRITE:
+                w.append(key.fileobj)
+        if not r and not w:
+            if timeout:
+                import time
+                time.sleep(timeout)
+            return []
+        rr, ww, _ = select.select(r, w, [], timeout)
+        out = []
+        seen = {}
+        for obj in rr:
+            fd = _fileobj_to_fd(obj)
+            if fd not in seen:
+                seen[fd] = 1
+                out.append((self._fd_to_key[fd], EVENT_READ))
+        for obj in ww:
+            fd = _fileobj_to_fd(obj)
+            key = self._fd_to_key[fd]
+            if fd in seen:
+                idx = seen[fd] - 1
+                k = out[idx][0]
+                out[idx] = (k, k.events & (EVENT_READ | EVENT_WRITE))
+            else:
+                seen[fd] = len(out) + 1
+                out.append((key, EVENT_WRITE))
+        return out
+
+
+DefaultSelector = SelectSelector

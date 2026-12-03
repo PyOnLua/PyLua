@@ -1,65 +1,614 @@
+# socket — CPython socket.py 的接口级子集（原生层 = 外置 _socket.pil）
+#
+# 覆盖：IPv4/IPv6、TCP/UDP、超时（非阻塞 + select）、getaddrinfo、makefile、
+# send/recv/sendall/sendto/recvfrom/recv_into、setsockopt/getsockopt、服务端
+# bind/listen/accept、create_connection/create_server。
+# 超时语义与 CPython 一致：timeout=None 阻塞；0 非阻塞；>0 用 select 等待。
+import _socket
+import io
+import time as _time
 
-class socket:
-    """同步 TCP 套接字（客户端经 connect；服务端经模块级 listen() 工厂）"""
-    def __init__(self, fd=None):
-        self.fd = fd
-        self._closed = fd is None
-    def connect(self, host, port):
-        if not self._closed and self.fd is not None:
-            self.close()
-        self.fd = __sock_connect(host, port)
+AF_INET = _socket.AF_INET
+AF_INET6 = _socket.AF_INET6
+AF_UNSPEC = _socket.AF_UNSPEC
+SOCK_STREAM = _socket.SOCK_STREAM
+SOCK_DGRAM = _socket.SOCK_DGRAM
+SOL_SOCKET = _socket.SOL_SOCKET
+SO_REUSEADDR = _socket.SO_REUSEADDR
+SO_KEEPALIVE = _socket.SO_KEEPALIVE
+SO_BROADCAST = _socket.SO_BROADCAST
+SO_ERROR = _socket.SO_ERROR
+SO_LINGER = _socket.SO_LINGER
+TCP_NODELAY = _socket.TCP_NODELAY
+IPPROTO_TCP = _socket.IPPROTO_TCP
+IPPROTO_IP = _socket.IPPROTO_IP
+IPPROTO_IPV6 = _socket.IPPROTO_IPV6
+IPV6_V6ONLY = _socket.IPV6_V6ONLY
+SHUT_RD = _socket.SHUT_RD
+SHUT_WR = _socket.SHUT_WR
+SHUT_RDWR = _socket.SHUT_RDWR
+AI_PASSIVE = _socket.AI_PASSIVE
+AI_CANONNAME = _socket.AI_CANONNAME
+AI_NUMERICHOST = _socket.AI_NUMERICHOST
+AI_NUMERICSERV = _socket.AI_NUMERICSERV
+
+_EWOULDBLOCK = _socket.EWOULDBLOCK
+_EAGAIN = _socket.EAGAIN
+_EINPROGRESS = _socket.EINPROGRESS
+_EALREADY = _socket.EALREADY
+_EISCONN = _socket.EISCONN
+_ECONNRESET = _socket.ECONNRESET
+_ECONNREFUSED = _socket.ECONNREFUSED
+_ETIMEDOUT = _socket.ETIMEDOUT
+_ENOTCONN = _socket.ENOTCONN
+
+
+class AddressFamily:
+    AF_INET = _socket.AF_INET
+    AF_INET6 = _socket.AF_INET6
+    AF_UNSPEC = _socket.AF_UNSPEC
+
+
+class SocketKind:
+    SOCK_STREAM = _socket.SOCK_STREAM
+    SOCK_DGRAM = _socket.SOCK_DGRAM
+
+
+error = OSError
+timeout = TimeoutError
+
+
+class herror(OSError):
+    pass
+
+
+class gaierror(OSError):
+    pass
+
+
+class _DefaultTimeout:
+    pass
+
+
+_GLOBAL_DEFAULT_TIMEOUT = _DefaultTimeout()
+_default_timeout = None
+
+
+def getdefaulttimeout():
+    return _default_timeout
+
+
+def setdefaulttimeout(t):
+    global _default_timeout
+    if t is not None and t < 0:
+        raise ValueError('Timeout value out of range')
+    _default_timeout = t
+
+
+def _err(e):
+    return _socket.error_string(e)
+
+
+def _check(e):
+    if e:
+        raise OSError(e, _err(e))
+
+
+def _sockaddr(family, host, port):
+    if family == AF_INET6:
+        return (host, port, 0, 0)
+    return (host, port)
+
+
+class SocketIO:
+    """socket.makefile 的原生薄包装：只要求 read/readline/readinto/write。"""
+
+    def __init__(self, sock, mode='r'):
+        self._sock = sock
+        self.mode = mode
         self._closed = False
+
+    def readable(self):
+        return 'r' in self.mode or '+' in self.mode
+
+    def writable(self):
+        return 'w' in self.mode or 'a' in self.mode or '+' in self.mode
+
+    def seekable(self):
+        return False
+
     def fileno(self):
-        return -1 if self._closed or self.fd is None else self.fd
-    def _chk(self):
-        if self._closed or self.fd is None:
-            raise OSError('Bad file descriptor')
-    def send(self, data):
-        """发一次（str 以 UTF-8 字节）→ 实发字节数"""
-        self._chk()
-        return __sock_send(self.fd, data)
-    def sendall(self, data):
-        """发全部（分次补齐）；str 自动 UTF-8 化"""
-        self._chk()
-        if isinstance(data, str):
-            data = data.encode()
-        total = 0
-        n = len(data)
-        mv = memoryview(data)  # 切片视图 O(1)：旧版 data[total:] 每次复制剩余全部
-        while total < n:
-            k = __sock_send(self.fd, mv[total:])
-            if k <= 0:
-                raise IOError('socket send failed')
-            total += k
+        return self._sock.fileno()
+
+    def flush(self):
         return None
-    def recv(self, size=4096):
-        """收至多 size 字节 → bytes；b'' = 对端关闭"""
-        self._chk()
-        return __sock_recv(self.fd, size)
-    def accept(self):
-        """阻塞等连接 → 新 socket（服务端；先经模块级 listen() 建监听套接字）"""
-        self._chk()
-        return socket(__sock_accept(self.fd))
+
     def close(self):
-        if not self._closed and self.fd is not None:
-            fd = self.fd
-            self._closed = True
-            self.fd = None
-            __sock_close(fd)
+        self._closed = True
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            out = b''
+            while True:
+                chunk = self._sock.recv(65536)
+                if not chunk:
+                    return out
+                out = out + chunk
+        else:
+            out = b''
+            while len(out) < size:
+                chunk = self._sock.recv(size - len(out))
+                if not chunk:
+                    break
+                out = out + chunk
+            return out
+
+    def read1(self, size=-1):
+        if size is None or size < 0:
+            return self._sock.recv(65536)
+        return self._sock.recv(size)
+
+    def readinto(self, b):
+        if len(b) == 0:
+            return 0
+        data = self._sock.recv(len(b))
+        n = len(data)
+        b[:n] = data
+        return n
+
+    def readline(self, size=-1):
+        out = b''
+        limit = 65536 if size is None or size < 0 else size
+        while len(out) < limit:
+            ch = self._sock.recv(1)
+            if not ch:
+                break
+            out = out + ch
+            if ch == b'\n':
+                break
+        return out
+
+    def write(self, b):
+        self._sock.sendall(b)
+        return len(b)
+
+    def writelines(self, lines):
+        for line in lines:
+            self.write(line)
+
     def __enter__(self):
         return self
+
     def __exit__(self, *exc):
         self.close()
         return None
 
-def create_connection(host, port):
-    """CPython 便捷形态：连好即返的客户端套接字"""
-    s = socket()
-    s.connect(host, port)
+
+class socket:
+    def __init__(self, family=AF_INET, type=SOCK_STREAM, proto=0, fileno=None):
+        self.family = family
+        self.type = type
+        self.proto = proto
+        self._timeout = getdefaulttimeout()
+        self._closed = False
+        if fileno is None:
+            pair = _socket.open(int(family), int(type), int(proto))
+            _check(pair[1])
+            self.fd = pair[0]
+            if self._timeout is not None:
+                self.settimeout(self._timeout)
+        else:
+            self.fd = fileno
+
+    # ---- 基本信息 ----
+    def fileno(self):
+        return -1 if self._closed else self.fd
+
+    def detach(self):
+        fd = self.fd
+        self.fd = -1
+        self._closed = True
+        self._timeout = None
+        return fd
+
+    def close(self):
+        if not self._closed and self.fd is not None and self.fd >= 0:
+            e = _socket.close(self.fd)[1]
+            self._closed = True
+            self.fd = -1
+            _check(e)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return None
+
+    def _chk(self):
+        if self._closed or self.fd is None or self.fd < 0:
+            raise OSError(9, 'Bad file descriptor')
+
+    # ---- 阻塞 / 超时 ----
+    def setblocking(self, flag):
+        self._chk()
+        _check(_socket.setblocking(self.fd, 1 if flag else 0)[1])
+        self._timeout = None if flag else 0.0
+
+    def getblocking(self):
+        return self._timeout is None
+
+    def settimeout(self, value):
+        if value is None:
+            self.setblocking(True)
+            return
+        if value < 0:
+            raise ValueError('Timeout value out of range')
+        self._chk()
+        _check(_socket.setblocking(self.fd, 0)[1])
+        self._timeout = value
+
+    def gettimeout(self):
+        return self._timeout
+
+    def _wait(self, writing):
+        if self._timeout is None:
+            return
+        start = _time.monotonic()
+        while True:
+            remain = self._timeout - (_time.monotonic() - start)
+            if remain < 0:
+                remain = 0.0
+            if writing:
+                r, w, x, e = _socket.select([], [self.fd], [], remain)
+            else:
+                r, w, x, e = _socket.select([self.fd], [], [], remain)
+            _check(e)
+            if r or w or x:
+                return
+            if remain <= 0:
+                raise TimeoutError('timed out')
+
+    # ---- 连接 / 监听 ----
+    def bind(self, address):
+        self._chk()
+        _check(_socket.bind(self.fd, address[0], str(address[1]))[1])
+
+    def listen(self, backlog=128):
+        self._chk()
+        _check(_socket.listen(self.fd, int(backlog))[1])
+
+    def connect(self, address):
+        self._chk()
+        e = _socket.connect(self.fd, address[0], str(address[1]))[1]
+        if e == 0:
+            return
+        if e == _EISCONN:
+            return
+        if e == _EINPROGRESS or e == _EALREADY or e == _EWOULDBLOCK:
+            if self._timeout == 0:
+                raise BlockingIOError(e, _err(e))
+            self._wait(True)
+            err = self.getsockopt(SOL_SOCKET, SO_ERROR)
+            if err:
+                raise OSError(err, _err(err))
+            return
+        raise OSError(e, _err(e))
+
+    def connect_ex(self, address):
+        try:
+            self.connect(address)
+            return 0
+        except OSError as ex:
+            return ex.errno if ex.errno is not None else 1
+
+    def accept(self):
+        self._chk()
+        if self._timeout is not None:
+            self._wait(False)
+        pair = _socket.accept(self.fd)
+        _check(pair[1])
+        s = socket(self.family, self.type, self.proto, fileno=pair[0])
+        if getdefaulttimeout() is not None:
+            s.settimeout(getdefaulttimeout())
+        return (s, s.getpeername())
+
+    # ---- 收发 ----
+    def recv(self, bufsize, flags=0):
+        self._chk()
+        while True:
+            pair = _socket.recv(self.fd, int(bufsize))
+            e = pair[1]
+            if e == 0:
+                return pair[0]
+            if e == _EWOULDBLOCK or e == _EAGAIN:
+                if self._timeout == 0:
+                    raise BlockingIOError(e, _err(e))
+                self._wait(False)
+            else:
+                raise OSError(e, _err(e))
+
+    def recv_into(self, buffer, nbytes=0, flags=0):
+        if nbytes == 0:
+            nbytes = len(buffer)
+        data = self.recv(nbytes)
+        n = len(data)
+        if n:
+            try:
+                buffer[:n] = data
+            except Exception:
+                for i in range(n):
+                    buffer[i] = data[i]
+        return n
+
+    def recvfrom(self, bufsize, flags=0):
+        self._chk()
+        while True:
+            pair = _socket.recvfrom(self.fd, int(bufsize))
+            e = pair[3]
+            if e == 0:
+                return (pair[0], _sockaddr(self.family, pair[1], pair[2]))
+            if e == _EWOULDBLOCK or e == _EAGAIN:
+                if self._timeout == 0:
+                    raise BlockingIOError(e, _err(e))
+                self._wait(False)
+            else:
+                raise OSError(e, _err(e))
+
+    def send(self, data, flags=0):
+        self._chk()
+        if not isinstance(data, bytes) and not isinstance(data, bytearray):
+            data = bytes(data)
+        while True:
+            pair = _socket.send(self.fd, data)
+            e = pair[1]
+            if e == 0:
+                return pair[0]
+            if e == _EWOULDBLOCK or e == _EAGAIN:
+                if self._timeout == 0:
+                    raise BlockingIOError(e, _err(e))
+                self._wait(True)
+            else:
+                raise OSError(e, _err(e))
+
+    def sendall(self, data, flags=0):
+        if not isinstance(data, bytes) and not isinstance(data, bytearray):
+            data = bytes(data)
+        total = 0
+        while total < len(data):
+            n = self.send(data[total:])
+            if n <= 0:
+                raise OSError(32, 'Broken pipe')
+            total += n
+        return None
+
+    def sendto(self, data, address):
+        self._chk()
+        if not isinstance(data, bytes) and not isinstance(data, bytearray):
+            data = bytes(data)
+        _check(_socket.sendto(self.fd, data, address[0], str(address[1]))[1])
+
+    def shutdown(self, how):
+        self._chk()
+        _check(_socket.shutdown(self.fd, int(how))[1])
+
+    # ---- 选项 / 地址 ----
+    def setsockopt(self, level, optname, value):
+        self._chk()
+        _check(_socket.setsockopt(self.fd, int(level), int(optname), value)[1])
+
+    def getsockopt(self, level, optname, buflen=None):
+        self._chk()
+        pair = _socket.getsockopt(self.fd, int(level), int(optname))
+        _check(pair[1])
+        return pair[0]
+
+    def getsockname(self):
+        self._chk()
+        pair = _socket.getsockname(self.fd)
+        _check(pair[2])
+        return _sockaddr(self.family, pair[0], pair[1])
+
+    def getpeername(self):
+        self._chk()
+        pair = _socket.getpeername(self.fd)
+        _check(pair[2])
+        return _sockaddr(self.family, pair[0], pair[1])
+
+    def makefile(self, mode='r', buffering=-1, encoding=None, errors=None,
+                 newline=None):
+        self._chk()
+        raw = SocketIO(self, mode)
+        if 'b' in mode:
+            if 'r' in mode:
+                return io.BufferedReader(raw, 8192 if buffering is None or buffering < 0 else buffering)
+            return io.BufferedWriter(raw, 8192 if buffering is None or buffering < 0 else buffering)
+        if 'r' in mode:
+            binary = io.BufferedReader(raw, 8192 if buffering is None or buffering < 0 else buffering)
+        else:
+            binary = io.BufferedWriter(raw, 8192 if buffering is None or buffering < 0 else buffering)
+        return io.TextIOWrapper(binary, encoding, errors, newline)
+
+    def __repr__(self):
+        return '<socket fd=' + str(self.fd) + '>'
+
+
+SocketType = socket
+
+
+# ---------------------------------------------------------------- 模块级函数
+
+def getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    p = '' if port is None else str(port)
+    pair = _socket.getaddrinfo(host, p, int(family), int(type), int(proto), int(flags))
+    if pair[1]:
+        raise gaierror(pair[1], _err(pair[1]))
+    out = []
+    for e in pair[0]:
+        out.append((e[0], e[1], e[2], e[3], _sockaddr(e[0], e[4], e[5])))
+    return out
+
+
+def gethostname():
+    pair = _socket.gethostname()
+    _check(pair[1])
+    return pair[0]
+
+
+def gethostbyname(hostname):
+    pair = _socket.gethostbyname(hostname)
+    if pair[1]:
+        raise gaierror(pair[1], _err(pair[1]))
+    return pair[0]
+
+
+def gethostbyaddr(ip_address):
+    pair = _socket.gethostbyaddr(ip_address)
+    if pair[1]:
+        raise herror(pair[1], _err(pair[1]))
+    return tuple(pair[0])
+
+
+def getfqdn(name=''):
+    if not name:
+        name = gethostname()
+    try:
+        return gethostbyaddr(name)[0]
+    except OSError:
+        pass
+    try:
+        return gethostbyname(name)
+    except OSError:
+        return name
+
+
+def inet_aton(ip_string):
+    pair = _socket.inet_pton(AF_INET, ip_string)
+    if pair[1]:
+        raise OSError(pair[1], _err(pair[1]))
+    return pair[0]
+
+
+def inet_ntoa(packed_ip):
+    pair = _socket.inet_ntop(AF_INET, packed_ip)
+    if pair[1]:
+        raise OSError(pair[1], _err(pair[1]))
+    return pair[0]
+
+
+def inet_pton(address_family, ip_string):
+    pair = _socket.inet_pton(int(address_family), ip_string)
+    if pair[1]:
+        raise OSError(pair[1], _err(pair[1]))
+    return pair[0]
+
+
+def inet_ntop(address_family, packed_ip):
+    pair = _socket.inet_ntop(int(address_family), packed_ip)
+    if pair[1]:
+        raise OSError(pair[1], _err(pair[1]))
+    return pair[0]
+
+
+def htons(x):
+    x = int(x) & 0xffff
+    return ((x & 0xff) << 8) | ((x >> 8) & 0xff)
+
+
+def ntohs(x):
+    return htons(x)
+
+
+def htonl(x):
+    x = int(x) & 0xffffffff
+    return (((x & 0xff) << 24) | ((x & 0xff00) << 8) |
+            ((x >> 8) & 0xff00) | ((x >> 24) & 0xff))
+
+
+def ntohl(x):
+    return htonl(x)
+
+
+def create_connection(address, timeout=_GLOBAL_DEFAULT_TIMEOUT, source_address=None):
+    # 兼容旧口径 create_connection(host, port) 与 CPython 的 create_connection((host, port))
+    if isinstance(address, str) or isinstance(address, bytes):
+        host = address
+        port = timeout
+        timeout = _GLOBAL_DEFAULT_TIMEOUT
+    else:
+        host, port = address[0], address[1]
+    last = None
+    for af, st, proto, canon, sa in getaddrinfo(host, port, 0, SOCK_STREAM):
+        s = None
+        try:
+            s = socket(af, st, proto)
+            if timeout is not _GLOBAL_DEFAULT_TIMEOUT:
+                s.settimeout(timeout)
+            if source_address is not None:
+                s.bind(source_address)
+            s.connect(sa)
+            return s
+        except OSError as ex:
+            last = ex
+            if s is not None:
+                s.close()
+    if last is not None:
+        raise last
+    raise OSError('getaddrinfo returns an empty list')
+
+
+def create_server(address, family=AF_INET, backlog=None, reuse_port=False,
+                  dualstack_ipv6=False):
+    s = socket(family, SOCK_STREAM)
+    s.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)
+    if dualstack_ipv6 and family == AF_INET6:
+        try:
+            s.setsockopt(IPPROTO_IPV6, IPV6_V6ONLY, 0)
+        except OSError:
+            pass
+    s.bind(address)
+    s.listen(128 if backlog is None else backlog)
     return s
 
+
+def socketpair(family=None, type=SOCK_STREAM, proto=0):
+    if family is None:
+        family = AF_INET
+    if type == SOCK_DGRAM:
+        a = socket(family, SOCK_DGRAM)
+        a.bind(('127.0.0.1', 0))
+        b = socket(family, SOCK_DGRAM)
+        b.bind(('127.0.0.1', 0))
+        a.connect(b.getsockname())
+        b.connect(a.getsockname())
+        return (a, b)
+    if type != SOCK_STREAM:
+        raise OSError('socketpair: only SOCK_STREAM/SOCK_DGRAM supported')
+    ls = socket(family, SOCK_STREAM)
+    ls.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)
+    ls.bind(('127.0.0.1', 0))
+    ls.listen(1)
+    port = ls.getsockname()[1]
+    a = socket(family, SOCK_STREAM)
+    a.connect(('127.0.0.1', port))
+    b, addr = ls.accept()
+    ls.close()
+    return (a, b)
+
+
 def listen(port=0, host='127.0.0.1'):
-    """建监听套接字 → (socket, 实际端口)。host='' = 全接口（INADDR_ANY）、
-    本机 IP 或 '127.0.0.1'；port=0 自动分配。返回的 socket.accept() 收连接"""
-    fd, actual = __sock_listen(host, port)
-    return (socket(fd), actual)
+    """向后兼容的监听工厂：返回 (socket, 实际端口)。"""
+    s = socket(AF_INET, SOCK_STREAM)
+    s.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)
+    s.bind((host, port))
+    s.listen(16)
+    return (s, s.getsockname()[1])
+
+
+try:
+    _p = _socket.open(AF_INET6, SOCK_STREAM, 0)
+    if _p[1] == 0:
+        _socket.close(_p[0])
+    has_ipv6 = _p[1] == 0
+except Exception:
+    has_ipv6 = False

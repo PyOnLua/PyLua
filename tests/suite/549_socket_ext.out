@@ -1,0 +1,15 @@
+consts 2 1
+pton 7f000001
+ntoa 127.0.0.1
+htons 256 16777216
+gai 2 1 0 ('127.0.0.1', 80)
+tcp b'echo:hello-ext'
+tcp server 9
+nonblock 10035
+timeout ok
+udp b'udp-data'
+selector 1 tag 1
+select True
+makefile b'line1\n' b'line2\n'
+ipv6 True
+SOCKET OK

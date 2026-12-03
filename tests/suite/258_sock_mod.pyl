@@ -8,7 +8,7 @@ def server(ch):
     '回环 echo server：收到端口经 channel 回传主线程，accept 一连接回显后收尾'
     srv, port = socket.listen(0, '127.0.0.1')
     threads.send(ch, port)
-    conn = srv.accept()
+    conn, addr = srv.accept()
     data = conn.recv(1024)
     conn.sendall(b'echo:' + data)
     conn.close()

@@ -1,0 +1,83 @@
+# 549_socket_ext — 外置 _socket.pil + socket/select/selectors：TCP 环回、UDP、
+# 超时/非阻塞、getaddrinfo、makefile、selectors、IPv6 绑定。
+import socket
+import selectors
+import select
+import threads
+
+print('consts', socket.AF_INET, socket.SOCK_STREAM)
+print('pton', socket.inet_pton(socket.AF_INET, '127.0.0.1').hex())
+print('ntoa', socket.inet_ntoa(b'\x7f\x00\x00\x01'))
+print('htons', socket.htons(1), socket.htonl(1))
+g = socket.getaddrinfo('127.0.0.1', 80, socket.AF_INET, socket.SOCK_STREAM)
+print('gai', g[0][0], g[0][1], g[0][2], g[0][4])
+
+# TCP：threads worker 起回环 server
+ch = threads.channel(4)
+t = threads.spawn('549_sock_srv.tcp_server', channels=[ch])
+port = threads.recv(ch)
+c = socket.create_connection(('127.0.0.1', port), timeout=2)
+c.sendall(b'hello-ext')
+print('tcp', c.recv(100))
+c.close()
+print('tcp server', threads.join(t))
+
+# 非阻塞 / 超时
+a, b = socket.socketpair()
+a.setblocking(False)
+try:
+    a.recv(1)
+    print('nonblock none')
+except BlockingIOError as e:
+    print('nonblock', e.errno)
+a.settimeout(0.02)
+try:
+    a.recv(1)
+    print('timeout none')
+except TimeoutError:
+    print('timeout ok')
+
+# UDP 环回
+u1 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+u1.bind(('127.0.0.1', 0))
+u2 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+u2.bind(('127.0.0.1', 0))
+u1.sendto(b'udp-data', u2.getsockname())
+print('udp', u2.recvfrom(32)[0])
+u1.close()
+u2.close()
+
+# selectors + select
+x, y = socket.socketpair()
+y.sendall(b'z')
+sel = selectors.DefaultSelector()
+sel.register(x, selectors.EVENT_READ, 'tag')
+ev = sel.select(1.0)
+print('selector', len(ev), ev[0][0].data, ev[0][1])
+print('select', select.select([x], [], [], 0)[0][0] is x)
+sel.close()
+x.close()
+y.close()
+
+# makefile（行读写）
+m, n = socket.socketpair()
+w = m.makefile('wb')
+r = n.makefile('rb')
+w.write(b'line1\nline2\n')
+w.flush()
+print('makefile', r.readline(), r.readline())
+w.close()
+r.close()
+m.close()
+n.close()
+
+# IPv6（有则绑定 ::1）
+if socket.has_ipv6:
+    s6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    s6.bind(('::1', 0))
+    print('ipv6', s6.getsockname()[1] > 0)
+    s6.close()
+else:
+    print('ipv6 False')
+
+print('SOCKET OK')

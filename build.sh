@@ -87,8 +87,9 @@ mkdir -p build build/tmp   # build/tmp：suite 155/160 的 os.mkdir 暂存父目
 rm -rf build/obj
 mkdir -p build/obj
 # v0.15 stdlib 文件库发现位：脚本标准库源头 = 仓库 stdlib/（每模块一个 .pyl）；
-# 构建后拷入 build/Lib——可执行经 <exe>/Lib 槽命中（CWD 无关），部署=可执行+Lib 同放
-mkdir -p build/Lib && rm -f build/Lib/*.pyl build/Lib/*.plc && cp stdlib/*.pyl build/Lib/
+# 构建后整体拷入 build/Lib（保留包子目录：email/http/xml/urllib）——可执行经
+# <exe>/Lib 槽命中（CWD 无关），部署=可执行+Lib 同放
+rm -rf build/Lib && mkdir -p build/Lib && cp -r stdlib/. build/Lib/
 
 # ---- yyjson 0.13.0（C 库；两文件直接检入 → SHA256 锁定 → C 编译器编为 .o）----
 # 2026-11-21 弃"tarball+构建期解压"形态（提取线 strip 错位曾长期被 build/ 残留
@@ -172,6 +173,12 @@ for f in $SRC; do
   $CXX $CXXFLAGS -fPIC $INC -c "$f" -o "$obj"
 done
 OBJS=$(find build/obj -name '*.o' | sort)
+
+# ---- 同步 socket 原生核插件 _socket.pil（2026-12-03 网络标准库轮）----
+# 原内建 __sock_*（IPv4 TCP）改为外置插件：IPv4/IPv6、TCP/UDP、select、makefile
+# 所需原语；stdlib/socket.pyl 为脚本前端。产物落 build/Lib（<exe>/Lib 槽发现）。
+"$CC_" $OPT -shared -fPIC -Isrc src/ext/socket/socket_core.c $NET_LIBS \
+  -o build/Lib/_socket.pil
 
 # ---- 三可执行（链接同一组对象；mimalloc 仅按需追加，不进 libpylua.a）----
 $CXX $CXXFLAGS $INC -o build/pylua  cli/pylua_main.cpp  $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $MIM_LIB $NET_LIBS
@@ -352,4 +359,4 @@ done
 # 纯 C、仅含 src/host/pylua_ext.h（公共 ABI）——与宿主零符号耦合；.pil 为约定
 # 扩展名（Windows 下即 dll、POSIX 下即 so，加载器按完整路径不挑扩展名）
 "$CC_" $OPT -shared -fPIC -Isrc tests/ext/testext.c -o build/testext.pil
-echo "== OK: pylua/pyluac/tests/testext.pil + Lib/_ctypes.pil + Lib/_complex.pil + Lib/_hashlib.pil + Lib/_aes_gcm_siv.pil + libpylua.a + $DYLIB + embed-kit =="
+echo "== OK: pylua/pyluac/tests/testext.pil + Lib/_ctypes.pil + Lib/_complex.pil + Lib/_hashlib.pil + Lib/_aes_gcm_siv.pil + Lib/_socket.pil + libpylua.a + $DYLIB + embed-kit =="

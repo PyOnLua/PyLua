@@ -138,6 +138,18 @@ set_target_properties(testext PROPERTIES PREFIX "" SUFFIX ".pil"
   LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
   RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 
+# ---- 同步 socket 原生核插件（2026-12-03 网络标准库轮）：_socket.pil ----
+# stdlib/socket.pyl 前端；IPv4/IPv6、TCP/UDP、select 原语，仅依赖系统 socket 库。
+add_library(_socket MODULE src/ext/socket/socket_core.c)
+target_include_directories(_socket PRIVATE src)
+if(WIN32)
+  target_link_libraries(_socket PRIVATE ws2_32)
+endif()
+set_target_properties(_socket PROPERTIES PREFIX "" SUFFIX ".pil"
+  LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib
+  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib)
+add_dependencies(_socket stdlib_lib)
+
 # hashlib 原生核插件（2026-12-03）：third_party/hashlib 算法 + 插件胶水，
 # 输出 build/Lib/_hashlib.pil（stdlib/hashlib.pyl 前端）。
 add_library(_hashlib MODULE

@@ -1,0 +1,17 @@
+# 549_sock_srv — 549_socket_ext 的回环 TCP echo worker（无 .out 辅助模块）
+import socket
+import threads
+
+
+def tcp_server(ch):
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(('127.0.0.1', 0))
+    srv.listen(1)
+    threads.send(ch, srv.getsockname()[1])
+    conn, addr = srv.accept()
+    data = conn.recv(128)
+    conn.sendall(b'echo:' + data)
+    conn.close()
+    srv.close()
+    return len(data)
