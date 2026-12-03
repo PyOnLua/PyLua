@@ -1,0 +1,55 @@
+# 556_urllib — urllib.parse 常用面 + urllib.request.urlopen（GET/POST/Request）
+# 环回端到端；CPython 侧用 threading，PyOnLua 用 threads（输出一致）。
+import urllib.parse
+import urllib.request
+
+print(urllib.parse.urlparse('https://user:pass@host:8080/p;q?x=1#f'))
+print(urllib.parse.urlsplit('http://host/a/b?x=1'))
+print(urllib.parse.urljoin('http://a/b/c', '../d'))
+print(urllib.parse.urlencode({'a': '1', 'b': 'x y'}))
+print(urllib.parse.quote('a b/'), urllib.parse.unquote('a%20b'))
+print(urllib.parse.parse_qs('a=1&a=2&b=x%20y'))
+
+try:
+    import threads
+    _ch = threads.channel(4)
+    _t = threads.spawn('pyl_555_http_srv.serve_thread', channels=[_ch])
+    port = threads.recv(_ch)
+
+    def _join():
+        print('server', threads.join(_t))
+except ImportError:
+    import importlib
+    import threading
+    _srv = importlib.import_module('pyl_555_http_srv')
+    _httpd, port = _srv.make_server()
+    _th = threading.Thread(target=_srv.serve_once, args=(_httpd,))
+    _th.start()
+
+    def _join():
+        _th.join()
+        print('server 2')
+
+print('mode server')
+
+u = 'http://127.0.0.1:%d/abc?x=1' % port
+with urllib.request.urlopen(u, timeout=2) as r:
+    print('get', r.status, r.getheader('Content-Type'), r.read())
+
+req = urllib.request.Request(u.replace('abc', 'post'), data=b'12345',
+                             headers={'X-Test': '1'}, method='POST')
+with urllib.request.urlopen(req, timeout=2) as r:
+    print('post', r.status, r.read())
+_join()
+print('URLLIB OK')
+
+from urllib import robotparser
+rp = robotparser.RobotFileParser()
+rp.parse(['User-agent: *', 'Disallow: /private'])
+print('robot', rp.can_fetch('*', 'http://x/public'),
+      rp.can_fetch('*', 'http://x/private'))
+
+import http.cookiejar
+cj = http.cookiejar.CookieJar()
+print('cookiejar', type(cj).__name__, len(cj))
+print('URLLIB2 OK')
