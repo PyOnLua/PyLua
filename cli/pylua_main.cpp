@@ -190,6 +190,12 @@ static int repl() {
     if (getenv("PYLUA_REPL_DEBUG"))
       fprintf(stderr, "[repl] buf=[%s] is_expr=%d\n", buf.c_str(), (int)is_expr);
     pyl_run_source_env(*vm, run.data(), (uint32_t)run.size(), "<repl>", env);
+    if (vm->exit_requested) {  // sys.exit/quit/exit：未捕获 SystemExit 结束 REPL
+      int rc = vm->exit_code;
+      vm_destroy(vm);
+      pyl_threads_shutdown(true);
+      return rc;
+    }
     buf.clear();
   }
   vm_destroy(vm);

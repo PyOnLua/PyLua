@@ -1,0 +1,15 @@
+import sys
+
+try:
+    sys.exit(3)
+except SystemExit as e:
+    print('caught', e.code)
+try:
+    sys.exit('bye')
+except SystemExit as e:
+    print('caught', e.code)
+try:
+    raise SystemExit(7)
+except SystemExit as e:
+    print('caught', e.code)
+print('after')

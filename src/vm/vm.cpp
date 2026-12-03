@@ -266,6 +266,18 @@ Value pyl_make_exc(VM& vm, ExcKind kind, const char* msg) {
   return v_ptrv(in);
 }
 
+[[noreturn]] void pyl_throw_system_exit(VM& vm, Value* args, uint32_t nargs) {
+  Type* t = vm.exc_types[EXC_SYSTEMEXIT];
+  if (t) {
+    Value exc = pyl_call(vm, v_ptrv(t), args, nargs);
+    pyl_throw(vm, exc);
+  }
+  // 裸 VM（prelude 未运行）：保持旧行为，进程级硬退出
+  int64_t code = 0;
+  if (nargs && args) v_as_int64(vm, args[0], &code);
+  exit((int)code);
+}
+
 [[noreturn]] void pyl_error(VM& vm, ExcKind kind, const char* fmt, ...) {
   char buf[512];
   va_list ap;
@@ -4280,10 +4292,53 @@ static void print_exc_safe(VM& vm, Value exc, const char* frames) {
     fprintf(vm.errout, "%s: <exception str() failed>\n", pyl_type_name(vm, exc));
 }
 
+struct ExitCodeArgs { Value code; };
+static void print_exit_code_guarded(VM& vm, void* ud) {
+  ExitCodeArgs* a = (ExitCodeArgs*)ud;
+  Str* s = pyl_strvalue(vm, a->code);
+  if (s) {
+    fwrite(s->data, 1, s->len, vm.errout);
+    fputc('\n', vm.errout);
+  }
+}
+
+// SystemExit.code → 进程退出码（CPython handle_system_exit 语义）：
+// 无参/None → 0；int → int；其它类型打印 str 后按 1 退出。
+static int system_exit_status(VM& vm, Value exc) {
+  Value args_v = VAL_UNDEF;
+  if (v_is_ptr(exc) && v_ptr(exc)->tt == T_INSTANCE) {
+    Instance* in = (Instance*)v_ptr(exc);
+    if (in->attrs)
+      dict_get_str(vm, in->attrs, pyl_str_c(vm, "args"), &args_v);
+  }
+  if (args_v == VAL_UNDEF || !v_is_ptr(args_v) || v_ptr(args_v)->tt != T_TUPLE)
+    return 0;
+  Tuple* t = (Tuple*)v_ptr(args_v);
+  if (t->len != 1) return 0;
+  Value code = t->items[0];
+  if (v_is_none(code)) return 0;
+  int64_t ic = 0;
+  if (v_as_int64(vm, code, &ic)) return (int)ic;
+  PinGuard pc(vm, code);
+  ExitCodeArgs a{code};
+  Value inner = VAL_NONE;
+  if (pyl_pcall_native(vm, print_exit_code_guarded, &a, &inner) != 0)
+    fprintf(vm.errout, "<exception str() failed>\n");
+  return 1;
+}
+
 int pyl_run_function(VM& vm, Value f) {
   Value out;
   vm.tb.len = 0;   // 空缓冲=新一段输出（StrBuf::need 据此复位不抛错扩容的截断标记）
+  vm.exit_requested = 0;
+  vm.exit_code = 0;
   if (pyl_pcall(vm, f, nullptr, 0, &out) == 0) return 0;
+  if (exc_is(vm, out, EXC_SYSTEMEXIT)) {
+    int code = system_exit_status(vm, out);
+    vm.exit_requested = 1;
+    vm.exit_code = code;
+    return code;
+  }
   // StrBuf 不自带终止符，%s 打印前必须补。
   const char* frames = "";
   if (vm.tb.p) {

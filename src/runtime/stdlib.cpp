@@ -730,11 +730,9 @@ static Value rd_randbytes(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 // ---------------- sys ----
 static Value sy_exit(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  (void)vm;
-  int64_t code = 0;
-  if (nargs >= 1) v_as_int64(vm, vm.co->stack[args_base], &code);  // None/非int → 0（CPython None→0 同）
-  // 注：进程级硬退出（与 CPython 差距：不可 except SystemExit 捕获——顶层语义等价）
-  exit((int)code);
+  // 抛出 SystemExit（可捕获）；未捕获时由 pyl_run_function 转成进程退出码。
+  Value* ap = nargs >= 1 ? &vm.co->stack[args_base] : nullptr;
+  pyl_throw_system_exit(vm, ap, nargs >= 1 ? 1u : 0u);
 }
 
 // 帧遍历：depth=0 为调用者本帧；跨协程沿 co->prev 上溯（_getframemodulename / _getframeinfo 共用）

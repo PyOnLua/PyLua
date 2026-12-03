@@ -190,6 +190,7 @@ void rt_run_prelude(VM& vm) {
     {EXC_CONNABORTED, "ConnectionAbortedError"}, {EXC_CONNREFUSED, "ConnectionRefusedError"},
     {EXC_BLOCKINGIO, "BlockingIOError"},     {EXC_TIMEOUT, "TimeoutError"},
     {EXC_EOF, "EOFError"},
+    {EXC_SYSTEMEXIT, "SystemExit"},
   };
   for (auto& e : EXC_MAP) {
     Value v;
