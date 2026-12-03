@@ -9,7 +9,9 @@
 #   - reload 仅支持 .pyl/.py 源模块（重执行进同一 module.__dict__）；.plc/.pil 报 ImportError；
 #   - 原生 __import__ 单参且返回最深模块，本包装按 CPython 形状返回顶层包。
 # ============================================================================
+import os
 import sys
+import types as _types
 
 _native_import = __import__
 
@@ -82,3 +84,238 @@ def reload(module):
     f.close()
     exec(compile(src, path, 'exec'), module.__dict__)
     return module
+
+
+# ---- importlib.machinery（接口级：ModuleSpec / 查找器 / 加载器） ----
+SOURCE_SUFFIXES = ['.pyl', '.py']
+BYTECODE_SUFFIXES = ['.plc']
+EXTENSION_SUFFIXES = ['.pil']
+
+
+class Loader:
+    pass
+
+
+class ModuleSpec:
+    def __init__(self, name, loader, *, origin=None, loader_state=None,
+                 is_package=None):
+        self.name = name
+        self.loader = loader
+        self.origin = origin
+        self.loader_state = loader_state
+        self.submodule_search_locations = [] if is_package else None
+        self.cached = None
+        self._set_fileattr = False
+
+    @property
+    def parent(self):
+        if self.submodule_search_locations is None:
+            return self.name.rpartition('.')[0]
+        return self.name
+
+    @property
+    def has_location(self):
+        return self._set_fileattr
+
+    def __repr__(self):
+        return 'ModuleSpec(name=%r, loader=%r, origin=%r, has_location=%r)' % (
+            self.name, self.loader, self.origin, self._set_fileattr)
+
+
+class SourceFileLoader:
+    def __init__(self, fullname, path):
+        self.name = fullname
+        self.path = path
+
+    def get_filename(self, fullname=None):
+        return self.path
+
+    def get_source(self, fullname=None):
+        f = open(self.path, 'r', encoding='utf-8')
+        try:
+            return f.read()
+        finally:
+            f.close()
+
+    def get_data(self, path):
+        f = open(path, 'rb')
+        try:
+            return f.read()
+        finally:
+            f.close()
+
+    def create_module(self, spec):
+        return _types.ModuleType(spec.name)
+
+    def exec_module(self, module):
+        src = self.get_source(module.__name__)
+        exec(compile(src, self.path, 'exec'), module.__dict__)
+
+    def load_module(self, fullname=None):
+        name = fullname if fullname is not None else self.name
+        if name in sys.modules:
+            return sys.modules[name]
+        mod = _types.ModuleType(name)
+        sys.modules[name] = mod
+        try:
+            self.exec_module(mod)
+        except Exception:
+            sys.modules.pop(name, None)
+            raise
+        return mod
+
+
+class SourcelessFileLoader:
+    def __init__(self, fullname, path):
+        self.name = fullname
+        self.path = path
+
+    def get_filename(self, fullname=None):
+        return self.path
+
+    def create_module(self, spec):
+        return _types.ModuleType(spec.name)
+
+    def exec_module(self, module):
+        raise ImportError('cannot execute .plc bytecode via importlib loader')
+
+    def load_module(self, fullname=None):
+        raise ImportError('cannot execute .plc bytecode via importlib loader')
+
+
+class ExtensionFileLoader:
+    def __init__(self, fullname, path):
+        self.name = fullname
+        self.path = path
+
+    def get_filename(self, fullname=None):
+        return self.path
+
+    def create_module(self, spec):
+        return None
+
+    def exec_module(self, module):
+        raise ImportError('cannot execute .pil extension via importlib loader')
+
+
+class FileFinder:
+    def __init__(self, path, *loader_details):
+        self.path = path
+        self.loader_details = loader_details
+
+    def find_spec(self, fullname, target=None):
+        base = fullname.rpartition('.')[2]
+        for loader, suffixes in self.loader_details:
+            for suffix in suffixes:
+                file = os.path.join(self.path, base + suffix)
+                if os.path.isfile(file):
+                    spec = ModuleSpec(fullname, loader(fullname, file), origin=file)
+                    spec._set_fileattr = True
+                    return spec
+                init = os.path.join(self.path, base, '__init__' + suffix)
+                if os.path.isfile(init):
+                    spec = ModuleSpec(fullname, loader(fullname, init),
+                                      origin=init, is_package=True)
+                    spec._set_fileattr = True
+                    spec.submodule_search_locations = [os.path.join(self.path, base)]
+                    return spec
+        return None
+
+    def invalidate_caches(self):
+        return None
+
+
+class PathFinder:
+    @staticmethod
+    def find_spec(fullname, path=None, target=None):
+        entries = path if path is not None else sys.path
+        for entry in entries:
+            spec = FileFinder(
+                entry, (SourceFileLoader, SOURCE_SUFFIXES),
+                (SourcelessFileLoader, BYTECODE_SUFFIXES),
+                (ExtensionFileLoader, EXTENSION_SUFFIXES)).find_spec(fullname, target)
+            if spec is not None:
+                return spec
+        return None
+
+
+class BuiltinImporter:
+    @staticmethod
+    def find_spec(fullname, path=None, target=None):
+        names = getattr(sys, 'builtin_module_names', ())
+        if fullname in names:
+            return ModuleSpec(fullname, BuiltinImporter, origin='built-in')
+        return None
+
+    @staticmethod
+    def create_module(spec):
+        return None
+
+    @staticmethod
+    def exec_module(module):
+        return None
+
+    @staticmethod
+    def is_builtin(fullname):
+        return fullname in getattr(sys, 'builtin_module_names', ())
+
+
+class FrozenImporter:
+    @staticmethod
+    def find_spec(fullname, path=None, target=None):
+        return None
+
+    @staticmethod
+    def create_module(spec):
+        return None
+
+    @staticmethod
+    def exec_module(module):
+        return None
+
+    @staticmethod
+    def is_frozen(fullname):
+        return False
+
+
+class NamespaceLoader:
+    def __init__(self, name, path=None):
+        self.name = name
+        self.path = path
+
+    def create_module(self, spec):
+        return None
+
+    def exec_module(self, module):
+        return None
+
+
+def all_suffixes():
+    return SOURCE_SUFFIXES + BYTECODE_SUFFIXES + EXTENSION_SUFFIXES
+
+
+machinery = _types.ModuleType('importlib.machinery')
+for _k, _v in (
+        ('SOURCE_SUFFIXES', SOURCE_SUFFIXES),
+        ('BYTECODE_SUFFIXES', BYTECODE_SUFFIXES),
+        ('EXTENSION_SUFFIXES', EXTENSION_SUFFIXES),
+        ('Loader', Loader), ('ModuleSpec', ModuleSpec),
+        ('SourceFileLoader', SourceFileLoader),
+        ('SourcelessFileLoader', SourcelessFileLoader),
+        ('ExtensionFileLoader', ExtensionFileLoader),
+        ('FileFinder', FileFinder), ('PathFinder', PathFinder),
+        ('BuiltinImporter', BuiltinImporter), ('FrozenImporter', FrozenImporter),
+        ('NamespaceLoader', NamespaceLoader), ('all_suffixes', all_suffixes)):
+    setattr(machinery, _k, _v)
+sys.modules['importlib.machinery'] = machinery
+
+
+def find_spec(name, package=None):
+    if name.startswith('.'):
+        if package is None:
+            raise TypeError("the 'package' argument is required for relative import")
+        level = 0
+        while level < len(name) and name[level] == '.':
+            level += 1
+        name = resolve_name(name[level:], package, level)
+    return PathFinder.find_spec(name)

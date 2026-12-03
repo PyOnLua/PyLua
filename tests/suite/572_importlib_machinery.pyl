@@ -1,0 +1,31 @@
+import importlib
+import importlib.machinery as m
+import os
+import shutil
+import tempfile
+import types
+
+d = tempfile.mkdtemp()
+p = os.path.join(d, 'mymod.py')
+f = open(p, 'w')
+f.write('X = 41\n')
+f.close()
+
+ld = m.SourceFileLoader('mymod', p)
+mod = types.ModuleType('mymod')
+ld.exec_module(mod)
+print(mod.X)
+
+ff = m.FileFinder(d, (m.SourceFileLoader, ['.py']))
+s = ff.find_spec('mymod')
+print(s.name, s.origin == p, s.loader.__class__.__name__)
+
+print(m.PathFinder.find_spec('json').loader.__class__.__name__)
+print(importlib.machinery is m)
+print(m.BuiltinImporter.find_spec('no_such_module') is None)
+
+sp = m.ModuleSpec('pkg.mod', None, origin='o', is_package=True)
+print(sp.name, sp.parent, sp.submodule_search_locations)
+print(types.ModuleType('x').__name__)
+
+shutil.rmtree(d)

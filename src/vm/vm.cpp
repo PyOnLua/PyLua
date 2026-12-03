@@ -1969,6 +1969,19 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
       if (nargs != 1) pyl_error(vm, EXC_TYPE, "type() takes 1 or 3 arguments");
       return pyl_type_of(vm, a0);
     }
+    case PK_MODULE: {
+      // types.ModuleType(name)：建未注册模块（importlib.machinery 动态子模块用）
+      if (nargs < 1 || !(v_is_ptr(a0) && v_ptr(a0)->tt == T_STR))
+        pyl_error(vm, EXC_TYPE, "module() argument 1 must be str, not %s",
+                  pyl_type_name(vm, a0));
+      Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
+      m->name = nullptr;
+      m->globals = nullptr;
+      m->name = (Str*)v_ptr(a0);
+      m->globals = pyl_new_dict(vm);
+      dict_set_str(vm, m->globals, pyl_str_c(vm, "__name__"), a0);
+      return v_ptrv(m);
+    }
     case PK_NONE: {
       if (nargs != 0 || (kw && kw->elive))
         pyl_error(vm, EXC_TYPE, "NoneType takes no arguments");
