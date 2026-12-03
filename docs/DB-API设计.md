@@ -1,0 +1,435 @@
+# DB-API 2.0 公共层与 SQLite 驱动设计
+
+> 状态：设计稿（2026-12-04），待实施。本文只定义分层、接口与验收口径，不代表已落地。
+> 适用范围：公共 DB-API 2.0 抽象层 + 首个 SQLite 驱动；MySQL/PostgreSQL/ODBC 只留扩展点。
+> 本轮后端决策：**运行期动态加载系统 SQLite**（Windows `winsqlite3.dll` / `sqlite3.dll`，POSIX `libsqlite3`），不 vendor SQLite 源码。
+
+---
+
+## 1. 背景与目标
+
+业务代码不应为 SQLite、MySQL、PostgreSQL、ODBC 分别维护一套 Connection/Cursor/异常/事务调用方式。先建立公共抽象层，统一：
+
+- `Connection` / `Cursor` 生命周期；
+- `execute` / `executemany` / `fetch*`；
+- 事务提交与回滚；
+- DB-API 异常层级；
+- 参数绑定与结果形状。
+
+但不把数据库差异强行抹平：各驱动声明自己的 `paramstyle`、事务扩展、自增/upsert/JSON/RETURNING 能力；公共层只承诺 PEP 249 的公共行为。
+
+本轮交付边界：
+
+- **公共层**：纯 `.pyl`，定义异常、类型对象、`ConnectionBase`、`CursorBase` 与参数风格辅助；
+- **SQLite 驱动**：`_sqlite3.pil` 提供原生连接/语句句柄，`sqlite3.pyl` 提供 DB-API 前端；
+- **不做**：MySQL/PostgreSQL/ODBC 实现、C++ 虚基类对象模型、SQL 方言统一、回调类扩展。
+
+---
+
+## 2. PyOnLua 约束与架构适配
+
+### 2.1 `.pil` ABI 约束
+
+当前插件 ABI 为 v4 / 36 槽（`src/host/pylua_ext.h`）：
+
+- 能构造 `int/float/str/bytes/list/dict/module/function/T_PLUGIN`；
+- **不能构造 tuple/set/类/自定义异常**；
+- 插件对象只有 `getattr/setattr/free` 钩子，没有 `call/iter/len/getitem/repr` 协议；
+- 插件对象不可被脚本类继承，也不能挂脚本属性；
+- `self` 不得持有 `pyl_value`；
+- 错误只能 `raise` RuntimeError，或 `raise_value` 一个已存在的脚本异常实例。
+
+因此不能照搬“C++ 里定义 `DBConnection`/`DBCursor` 虚基类”的方案：
+
+- 跨 `.pil` DLL 的 C++ vtable 不稳定；
+- 插件不能构造公共类与异常；
+- 驱动应可独立升级，不能要求重编宿主。
+
+### 2.2 采用的分层
+
+```text
+业务代码
+  │
+  ▼
+stdlib/dbapi.pyl        纯脚本公共层（顶层单文件，可进 embed/LAZY）
+  │  异常、类型、ConnectionBase、CursorBase、参数辅助
+  ▼
+stdlib/sqlite3.pyl      纯脚本 SQLite 驱动前端（顶层单文件，可进 embed/LAZY）
+  │  connect、Connection、Cursor、Row、错误映射、事务
+  ▼
+_sqlite3.pil            外置原生低层（不 embed）
+     动态加载 sqlite3_*；连接/语句句柄、bind/step/column、错误码
+```
+
+**为什么是顶层单文件而不是包目录：**
+
+- `tools/embed_stdlib.py` 的 `LAZY` 与 embed 生成只处理 `stdlib/*.pyl` 顶层文件；
+- 包目录（`email/`、`http/`、`urllib/`、`xml/`）不会进入 embed；
+- `sqlite3.pyl` 与 `dbapi.pyl` 做成顶层文件，可随 embed 内嵌；`_sqlite3.pil` 仍外置，这是既有 `.pil` 分发约束。
+
+未来驱动（`mysql.pyl`、`psycopg.pyl` 等）同样做成顶层单文件，`import dbapi` 复用公共基类。
+
+---
+
+## 3. 公共层 `stdlib/dbapi.pyl`
+
+### 3.1 模块级属性
+
+| 属性 | 值/说明 |
+|---|---|
+| `apilevel` | `"2.0"` |
+| `threadsafety` | `1`：模块可共享，连接不跨线程 |
+| `paramstyle` | **由驱动声明**，公共层不强行设值；`sqlite3.paramstyle == "qmark"` |
+| `DEFAULT_PARAMSTYLE` | `"qmark"`（供驱动参考） |
+
+### 3.2 异常层级
+
+```python
+class Warning(Exception): pass
+class Error(Exception): pass
+class InterfaceError(Error): pass
+class DatabaseError(Error): pass
+class DataError(DatabaseError): pass
+class OperationalError(DatabaseError): pass
+class IntegrityError(DatabaseError): pass
+class InternalError(DatabaseError): pass
+class ProgrammingError(DatabaseError): pass
+class NotSupportedError(DatabaseError): pass
+```
+
+`sqlite3` 模块与 `Connection` 对象都暴露同一组异常类对象（同一性相等）。
+
+### 3.3 PEP 249 类型对象
+
+公共层定义 `STRING`、`BINARY`、`NUMBER`、`DATETIME`、`ROWID` 类型对象，并导出 `Date/Time/Timestamp/DateFromTicks/TimeFromTicks/TimestampFromTicks/Binary` 构造器。SQLite 驱动按 CPython 行为提供 `Date/Time/Timestamp` 与 `Binary`（`memoryview`）；五个全大写类型对象是公共层补充，不承诺 CPython 也有。
+
+### 3.4 `ConnectionBase`
+
+```python
+class ConnectionBase:
+    Warning = Warning
+    Error = Error
+    # ... 其余异常类属性
+
+    def cursor(self, factory=None): ...
+    def commit(self): ...
+    def rollback(self): ...
+    def close(self): ...
+    @property
+    def closed(self): ...
+    @property
+    def in_transaction(self): ...
+    def execute(self, sql, params=None): ...
+    def executemany(self, sql, seq_of_params): ...
+    def __enter__(self): ...
+    def __exit__(self, exc_type, exc, tb): ...
+```
+
+公共层只实现状态检查、上下文管理和快捷方式；`cursor/commit/rollback/close` 由驱动覆写。
+
+### 3.5 `CursorBase`
+
+```python
+class CursorBase:
+    arraysize = 1
+    description = None
+    rowcount = -1
+    lastrowid = None
+
+    def execute(self, sql, params=None): ...
+    def executemany(self, sql, seq_of_params): ...
+    def fetchone(self): ...
+    def fetchmany(self, size=None): ...
+    def fetchall(self): ...
+    def close(self): ...
+    def setinputsizes(self, sizes): pass
+    def setoutputsize(self, size, column=None): pass
+    def __iter__(self): return self
+    def __next__(self): ...
+```
+
+约定：
+
+- 驱动实现 `_execute(sql, params)`、`_fetchmany(n)`、`_close()`、`_reset()`；
+- 公共层负责 `fetchone/fetchmany/fetchall` 的统一形状、`arraysize` 默认值、`StopIteration`；
+- 行默认是 tuple；存在 `row_factory` 时由驱动/公共层调用 `row_factory(cursor, row)`；
+- `description` 为 7 元组；SQLite 只填第 0 项列名，其余 `None`（CPython 同）。
+
+### 3.6 参数风格
+
+公共层提供常量与校验：
+
+```python
+QMark = "qmark"
+Numeric = "numeric"
+Named = "named"
+Format = "format"
+PyFormat = "pyformat"
+```
+
+不在公共层把 `?` 改写为 `%s` 或 `%(name)s`。驱动声明 `paramstyle`，并自行处理 SQL 占位符。SQLite 驱动支持：
+
+- `?` 位置参数 + 序列；
+- `?NNN` 编号；
+- `:name` / `@name` / `$name` + dict；
+- 不支持 `%s` / `%(name)s` 字符串插值。
+
+---
+
+## 4. SQLite 前端 `stdlib/sqlite3.pyl`
+
+### 4.1 模块面
+
+```python
+apilevel = "2.0"
+threadsafety = 1
+paramstyle = "qmark"
+sqlite_version = ...
+sqlite_version_info = (...)
+connect(database, *, timeout=5.0, detect_types=0,
+        isolation_level="", check_same_thread=True,
+        factory=None, cached_statements=128,
+        uri=False, autocommit=LEGACY_TRANSACTION_CONTROL) -> Connection
+```
+
+异常、`Date/Time/Timestamp`、`Binary`、`Row` 从公共层/SQLite 前端导出。
+
+SQLite 专有常量（至少）：
+
+- `PARSE_DECLTYPES = 1`、`PARSE_COLNAMES = 2`（P1 实现）；
+- `LEGACY_TRANSACTION_CONTROL = -1`；
+- `SQLITE_OK/ROW/DONE`、常用 `SQLITE_*` 错误码（P1/P2）；
+- `sqlite_version`、`sqlite_version_info`。
+
+### 4.2 `Connection`
+
+持有 `_db`（`_sqlite3.pil` 连接对象），脚本状态：
+
+- `isolation_level`：默认 `""`（legacy）；`None` 为 autocommit；
+- `row_factory`、`text_factory`；
+- `in_transaction`：`not _db.autocommit()`；
+- `total_changes`、`isolation_level`。
+
+行为：
+
+- `cursor()` 创建 `Cursor`；
+- `commit()`/`rollback()`：有事务时执行 `COMMIT`/`ROLLBACK`，无事务时 no-op；
+- `close()`：关闭连接；不隐式提交；由 `sqlite3_close_v2` 回滚未决事务；
+- `execute/executemany/executescript` 快捷方式；
+- `__enter__` 返回自身，`__exit__` 正常提交、异常回滚。
+
+### 4.3 `Cursor`
+
+持有当前语句状态与 `_db`；实现：
+
+- `execute(sql, params=None)`：重置旧语句，准备 SQL，参数绑定，按需 BEGIN，执行/保留结果；
+- `executemany(sql, seq_of_params)`：只允许 DML；逐项绑定执行，累加 `rowcount`；
+- `fetchone/fetchmany/fetchall`：从原生 statement 逐行/批量取；
+- `description`：7 元组列表；
+- `rowcount`：DML 为 `sqlite3_changes()`，SELECT/DDL 为 `-1`；
+- `lastrowid`：`sqlite3_last_insert_rowid()`；
+- `close()`：finalize 语句，之后操作抛 `ProgrammingError`；
+- 迭代器：`iter(cursor) is cursor`，`__next__` 调 `fetchone()`。
+
+### 4.4 `Row`
+
+按 CPython 行为实现：
+
+- 同时保存 tuple 与 description；
+- 支持整数下标、字符串列名（大小写不敏感）、切片；
+- `keys()`、`__len__`、`__iter__`、`__eq__`、`__hash__`；
+- `row_factory(cursor, row)` 的默认值为 `None`（返回 tuple）。
+
+### 4.5 参数绑定
+
+脚本层把参数规范化后交给原生：
+
+- 序列（tuple/list/自定义序列）→ 位置值列表；
+- `dict`（含子类）→ `[[name, value], ...]` 对列表；
+- `None` 显式传入 → `ProgrammingError("parameters are of unsupported type")`；
+- 绑定值类型：`None/int/float/str/bytes`（含 `bytearray/memoryview` 转 bytes）；
+- 超出 int64 抛 `OverflowError`；
+- 参数数量/命名不匹配由原生返回错误，脚本转 `ProgrammingError`。
+
+---
+
+## 5. 原生层 `_sqlite3.pil`
+
+### 5.1 动态加载
+
+`src/ext/sqlite3/sqlite_core.c` 只包含 `host/pylua_ext.h` 与系统头，不依赖 SQLite 头文件；手写最小函数表：
+
+```c
+typedef struct SqliteApi {
+  int (*open_v2)(const char*, void**, int, const char*);
+  int (*close_v2)(void*);
+  int (*prepare_v2)(void*, const char*, int, void**, const char**);
+  int (*step)(void*);
+  int (*finalize)(void*);
+  int (*reset)(void*);
+  int (*clear_bindings)(void*);
+  int (*bind_parameter_count)(void*);
+  const char* (*bind_parameter_name)(void*, int);
+  int (*bind_null)(void*, int);
+  int (*bind_int64)(void*, int, long long);
+  int (*bind_double)(void*, int, double);
+  int (*bind_text)(void*, int, const char*, int, void(*)(void*));
+  int (*bind_blob)(void*, int, const void*, int, void(*)(void*));
+  int (*column_count)(void*);
+  const char* (*column_name)(void*, int);
+  int (*column_type)(void*, int);
+  long long (*column_int64)(void*, int);
+  double (*column_double)(void*, int);
+  const unsigned char* (*column_text)(void*, int);
+  const void* (*column_blob)(void*, int);
+  int (*column_bytes)(void*, int);
+  int (*errcode)(void*);
+  int (*extended_errcode)(void*);
+  const char* (*errmsg)(void*);
+  const char* (*errstr)(int);
+  int (*changes)(void*);
+  long long (*last_insert_rowid)(void*);
+  int (*get_autocommit)(void*);
+  int (*total_changes)(void*);
+  int (*busy_timeout)(void*, int);
+  int (*stmt_readonly)(void*);
+  const char* (*libversion)(void);
+  /* P1/P2 可追加：column_decltype、backup_*、blob_*、serialize/deserialize 等 */
+} SqliteApi;
+```
+
+加载顺序：
+
+- Windows：`sqlite3.dll`（`.pil`/exe 同目录）→ `winsqlite3.dll`（System32）；
+- POSIX：`libsqlite3.so.0` → `libsqlite3.so` → `libsqlite3.dylib`；
+- 进程级加载一次，加锁；失败时 `_sqlite3` 仍可导入，`connect()` 抛 `InterfaceError`，便于单独使用 `dbapi` 公共层。
+
+参考先例：`_ssl.pil` 的 `LoadLibraryExW/GetProcAddress`、`dlopen/dlsym` 与函数表模式。
+
+### 5.2 导出与对象
+
+```c
+pyl_value pyl_module__sqlite3(const pyl_ApiV1* api, pyl_vm* vm, ...);
+```
+
+模块导出：
+
+- `available`（int）；
+- `libversion`（str）；
+- `connect(path, timeout)` -> `[connObj | None, error]`。
+
+连接插件对象方法：
+
+- `cursor()` -> cursor 插件对象；
+- `close()`；
+- `exec(sql)`：用于 BEGIN/COMMIT/ROLLBACK/DDL；
+- `autocommit()` -> int；
+- `total_changes()` -> int；
+- `last_insert_rowid()` -> int。
+
+游标插件对象方法：
+
+- `execute(sql, params, begin_mode)` -> `[meta, error]`；
+- `fetchone()` -> `[row|None, error]`；
+- `fetchmany(n)` -> `[rows, error]`；
+- `fetchall()` -> `[rows, error]`；
+- `description()` -> `[names, error]`；
+- `rowcount()` -> int；
+- `lastrowid()` -> int；
+- `reset()`/`close()`。
+
+所有可失败方法统一返回 `[value, error]`，`error` 为 `[extended_code, message]`。脚本层按主错误码映射异常，避免 `.pil` 只能抛 RuntimeError 的限制。
+
+### 5.3 绑定与列
+
+- 位置参数：`params` 为 list，按 `sqlite3_bind_parameter_count` 顺序绑定；
+- 命名参数：脚本传 `[[name, value], ...]`；原生对每个参数调用 `sqlite3_bind_parameter_name`，去掉 `:`/`@`/`$` 前缀后查找；
+- 文本/BLOB 使用 `SQLITE_TRANSIENT`（`(sqlite3_destructor_type)-1`），由 SQLite 拷贝；
+- 列值：`SQLITE_NULL→None`、`INTEGER→int`、`FLOAT→float`、`TEXT→str`（按 `column_bytes` 长度，支持内嵌 NUL）、`BLOB→bytes`；
+- `description` 只取列名；7 元组由脚本构造。
+
+### 5.4 事务与 rowcount
+
+- prepare 后由原生返回 `is_dml`（按 CPython 首关键字 `INSERT/UPDATE/DELETE/REPLACE` 判定）；
+- 脚本在 `sqlite3_get_autocommit()` 为真且 `isolation_level is not None` 时，把 `BEGIN <level>` 作为 `begin_mode` 传入；
+- `commit/rollback` 由脚本先查 `autocommit`，有事务才发 SQL；
+- `rowcount`：DML 用 `sqlite3_changes()`；SELECT/DDL 为 `-1`；
+- `close()` 不隐式提交；`sqlite3_close_v2` 负责最终回滚。
+
+### 5.5 生命周期
+
+- 游标 `free` 只调用 `sqlite3_finalize`；
+- 连接 `free` 调用 `sqlite3_close_v2`；
+- 不在 `free` 中调用 VM/API；
+- 连接对象与游标对象不跨 VM 传递；多 VM 各自独立连接；
+- 连接关闭后游标操作返回 `SQLITE_MISUSE`/错误，脚本转 `ProgrammingError`。
+
+---
+
+## 6. 接口分层（P0/P1/P2）
+
+| 层级 | 内容 |
+|---|---|
+| **P0** | `apilevel/threadsafety/paramstyle`；`connect`；Connection `cursor/commit/rollback/close` + 异常属性；Cursor `execute/executemany/fetchone/fetchmany/fetchall/description/rowcount/arraysize/close/iter`；异常层级；qmark + named；`None/int/float/str/bytes`；legacy 事务；基本错误映射 |
+| **P1** | `Row`/`row_factory`、`lastrowid`、`total_changes`、`in_transaction`、`Connection.execute/executemany/executescript`、连接上下文管理器、`isolation_level`/`autocommit`、`executemany` 生成器、`sqlite_errorcode/sqlite_errorname`、`text_factory` |
+| **P2/SQLite 专有** | `backup`、UDF/聚合/窗口、`blobopen`、`serialize/deserialize`、`setlimit/getconfig`、authorizer/trace/progress、`load_extension`、`complete_statement`、SQLite 错误码常量全集 |
+| **不承诺** | `format/pyformat` 插值、`callproc`、`nextset`、`scroll`、`Decimal` 自动适配、跨数据库 SQL 方言统一 |
+
+---
+
+## 7. 错误映射
+
+主错误码 → 异常：
+
+| 主码 | 异常 |
+|---|---|
+| `SQLITE_INTERNAL/NOTFOUND` | `InternalError` |
+| `SQLITE_NOMEM` | `MemoryError` |
+| `SQLITE_ERROR/PERM/ABORT/BUSY/LOCKED/READONLY/INTERRUPT/IOERR/FULL/CANTOPEN/PROTOCOL/EMPTY/SCHEMA` | `OperationalError` |
+| `SQLITE_CORRUPT` | `DatabaseError` |
+| `SQLITE_TOOBIG` | `DataError` |
+| `SQLITE_CONSTRAINT/MISMATCH` | `IntegrityError` |
+| `SQLITE_MISUSE/RANGE` | `InterfaceError` |
+| 其他 | `DatabaseError` |
+
+驱动自身错误（关闭连接/游标、参数数量/命名不匹配、多语句、不支持类型、只读语句 `executemany`）→ `ProgrammingError`。SQL 语法错误是 `OperationalError`（CPython 同）。
+
+`sqlite_errorcode` 使用扩展码，`sqlite_errorname` 查表；P1 实现。
+
+---
+
+## 8. 实施步骤
+
+1. **`stdlib/dbapi.pyl`**：异常、类型对象、`ConnectionBase`、`CursorBase`、参数风格常量；登记 `tools/embed_stdlib.py` 的 `LAZY`。
+2. **`src/ext/sqlite3/sqlite_core.c`**：动态加载函数表、连接/游标插件对象、错误协议；`build.sh` 增加 `_sqlite3.pil` 编译块，`CMakeLists.txt` 增加 MODULE 目标；产物 `build/Lib/_sqlite3.pil`。
+3. **`stdlib/sqlite3.pyl`**：`connect`、`Connection`/`Cursor`/`Row`、异常映射、事务、参数规范化；登记 LAZY。
+4. **测试**（避开父任务未提交的 573/574）：
+   - `tests/dbapi_compliance.pyl`（无 `.out`，helper）；
+   - `575_dbapi_core.pyl`：模块属性、异常层级、类型对象、基类状态；
+   - `576_sqlite3_basic.pyl`：`:memory:` CRUD、fetchone/fetchmany/fetchall、description、rowcount、lastrowid、close；
+   - `577_sqlite3_params_tx.pyl`：qmark/named、executemany、类型往返、legacy BEGIN/commit/rollback、close 不提交、上下文管理器；
+   - `578_sqlite3_errors.pyl`：语法/约束/关闭/绑定错误映射。
+   确定性输出用本机 CPython 3.15.2 `sqlite3` 对拍。
+5. **文档与构建同步**：`docs/标准库说明.md`、`docs/已知问题.md`、`docs/Python兼容路线图.md`；注明动态后端、平台差异、无 embed `.pil`、P0/P1 边界。
+6. **提交边界**：只 stage DB 相关文件；不触碰工作区既有未提交的 `stdlib/logging.pyl`、`stdlib/unittest.pyl` 与未跟踪的 `tests/suite/573/574`。
+
+---
+
+## 9. 验证
+
+- 构建：`C:\Tools\Git\bin\bash.exe -lc "./build.sh release"`；
+- suite：`build/pylua.exe --test-suite tests/suite`；
+- C++：`build/tests.exe`；
+- 手工：`:memory:` 建表/插入/查询/rollback；动态库缺失时 `connect()` 的 `InterfaceError` 路径；
+- 可选 `MIMALLOC=1` 同套回归；
+- `build.sh check` 仍只应有既有 8 项 R12/R14（与本轮无关）。
+
+---
+
+## 10. 风险与边界
+
+- `winsqlite3.dll` 是 Windows 系统组件，版本/编译选项随 OS 变化；本轮不保证与 CPython 自带 SQLite 完全同版。后续可在不改 DB-API 层的前提下增加 vendored SQLite 后端。
+- `.pil` 与包目录不进入 embed 单文件；`sqlite3.pyl` 可内嵌，但 `_sqlite3.pil` 必须外置。
+- 不实现回调类扩展（UDF/trace/authorizer），避免 VM 重入与 pin 复杂度。
+- 不承诺跨数据库的 SQL 方言、事务隔离级别、自增/upsert/JSON/RETURNING 行为一致。
+- 当前工作区有父任务未提交的 `logging.pyl`/`unittest.pyl` 与 573/574 测试；DB 实施与提交必须与它们隔离。
