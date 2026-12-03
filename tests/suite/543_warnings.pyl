@@ -1,0 +1,30 @@
+# 543_warnings — Phase C：warn 的调用方文件名/行号与格式。
+# 期望输出与 CPython 3.15.2 同一脚本一致（不含默认 stderr 打印路径）。
+import warnings
+
+
+def emit():
+    warnings.warn('careful', UserWarning, stacklevel=2)
+
+
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter('always')
+    emit()
+m = caught[0]
+print(m.message, m.category.__name__)
+print(m.filename.endswith('543_warnings.pyl'), m.lineno > 0)
+
+print(warnings.formatwarning('msg', UserWarning, 'x.py', 7))
+
+for action in ('ignore', 'error', 'always'):
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter(action)
+        try:
+            warnings.warn('w', UserWarning)
+        except UserWarning:
+            print('error-raised', action)
+        else:
+            print(action, len(rec))
+
+warnings.resetwarnings()
+print('WARNINGS OK')

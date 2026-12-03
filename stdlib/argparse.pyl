@@ -1,5 +1,6 @@
 
 import sys
+import textwrap
 
 class ArgumentError(Exception):
     pass
@@ -64,8 +65,8 @@ def _is_negative_number(tok):
     except ValueError:
         return False
 
-def _help_section(items):
-    """(label, help) 列表 → 对齐的帮助段"""
+def _help_section(items, width=78):
+    """(label, help) 列表 → 对齐并按 textwrap 折行的帮助段。"""
     w = 0
     for label, h in items:
         if len(label) > w:
@@ -73,7 +74,10 @@ def _help_section(items):
     lines = []
     for label, h in items:
         if h:
-            lines.append(label + ' ' * (w - len(label) + 2) + h)
+            col = w + 2
+            parts = textwrap.wrap(h, width=(width - col) if width - col > 10 else 10)
+            text = ('\n' + ' ' * col).join(parts)
+            lines.append(label + ' ' * (w - len(label) + 2) + text)
         else:
             lines.append(label)
     return '\n'.join(lines) + '\n'
@@ -92,7 +96,8 @@ class _SubParsers:
         return child
 
 class ArgumentParser:
-    def __init__(self, prog=None, description=None, epilog=None, add_help=True):
+    def __init__(self, prog=None, description=None, epilog=None, add_help=True,
+                 width=None):
         if prog is not None:
             self.prog = prog
         elif len(sys.argv) > 0 and sys.argv[0]:
@@ -103,6 +108,13 @@ class ArgumentParser:
             self.prog = base[k + 1:] if k >= 0 else base
         else:
             self.prog = 'prog'
+        if width is None:
+            try:
+                import shutil
+                width = shutil.get_terminal_size().columns - 2
+            except Exception:
+                width = 78
+        self._width = width if width and width > 20 else 78
         self.description = description
         self.epilog = epilog
         self._positionals = []
@@ -431,19 +443,23 @@ class ArgumentParser:
             items.append(a.usage_str())
         if self._sub is not None and len(self._sub.map) > 0:
             items.append('{%s}' % ','.join(sorted(self._sub.map.keys())))
-        return 'usage: %s %s\n' % (self.prog, ' '.join(items))
+        line = 'usage: %s %s' % (self.prog, ' '.join(items))
+        if len(line) > self._width:
+            line = textwrap.fill(line, width=self._width,
+                                 subsequent_indent='    ')
+        return line + '\n'
 
     def format_help(self):
         out = self.format_usage() + '\n'
         if self.description:
-            out = out + self.description + '\n\n'
+            out = out + textwrap.fill(self.description, width=self._width) + '\n\n'
         if len(self._positionals) > 0 or self._sub is not None:
             items = [(('  ' + a.metavar_or()), a.help or '') for a in self._positionals]
             if self._sub is not None:
                 valid = ', '.join(sorted(self._sub.map.keys()))
                 items.append(('  ' + self._sub.dest,
                               (self._sub.help or '') + ' (%s)' % valid if valid else (self._sub.help or '')))
-            out = out + 'positional arguments:\n' + _help_section(items)
+            out = out + 'positional arguments:\n' + _help_section(items, self._width)
         items = []
         for a in self._optionals:
             label = ', '.join(a.names)
@@ -451,7 +467,7 @@ class ArgumentParser:
                 label = label + ' ' + a.metavar_or()
             items.append(('  ' + label, a.help or ''))
         if items:
-            out = out + 'options:\n' + _help_section(items)
+            out = out + 'options:\n' + _help_section(items, self._width)
         if self.epilog:
-            out = out + self.epilog + '\n'
+            out = out + textwrap.fill(self.epilog, width=self._width) + '\n'
         return out

@@ -25,8 +25,8 @@ print('after setLevel:', log.isEnabledFor(logging.WARNING), log.isEnabledFor(log
 # 独立 handler + Formatter（datefmt 手写替换）
 mem = []
 class MemHandler(logging.Handler):
-    def emit(self, message):
-        mem.append(message)
+    def emit(self, record):
+        mem.append(self.format(record))
 h = MemHandler()
 h.setFormatter(logging.Formatter('[%(levelno)s] %(name)s | %(message)s'))
 solo = logging.getLogger('solo')

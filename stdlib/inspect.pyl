@@ -1,6 +1,18 @@
-# inspect —— 对象内省（CPython inspect.py 的裁剪版；typing 轮阶段 7，只含 getattr_static）
-# typing._ProtocolMeta 用 getattr_static 做"不触发描述符 / __getattr__"的属性检查。与 CPython 的差别：
-# 描述符协议本解释器不完整，这里只做"沿 MRO 类字典找原始值 + 实例字典"，足以覆盖 typing 的用途。
+# inspect —— 对象内省（CPython inspect.py 的裁剪版；Phase C 扩面）
+# ============================================================================
+# 覆盖：getattr_static / isclass / isfunction / ismodule / isbuiltin / ismethod /
+# isroutine / isgeneratorfunction / isabstract / getmembers / getdoc / cleandoc /
+# getmodule / getsourcefile / signature（Parameter/Signature/BoundArguments）。
+#
+# 依赖：函数 __code__ 的 co_varnames/co_posonlyargcount/co_kwonlyargcount/co_flags
+# 与 __defaults__/__kwdefaults__（Phase C 原生扩展）。偏差（docs/已知问题.md）：
+#   - Proto 未保存 *args/**kwargs 实名，signature 以 args/kwargs 呈现；
+#   - native 函数无签名元数据，回退 (*args, **kwargs)；
+#   - 无 frame/traceback 对象（getsourcefile 只走 __file__/co_filename）。
+# ============================================================================
+import sys
+import types
+import textwrap
 
 _sentinel = object()
 
@@ -18,7 +30,7 @@ def _mro(t):
 def getattr_static(obj, attr, default=_sentinel):
     """不触发动态查找的属性取值：实例字典优先，再沿类（或元类）MRO 的类字典找原始值。"""
     is_class = isinstance(obj, type)
-    # 实例字典（CPython 同：实例属性覆盖类属性；旧版先查类 → 返回类上的旧值）
+    # 实例字典（CPython 同：实例属性覆盖类属性）
     if not is_class:
         d = getattr(obj, '__dict__', None)
         if d is not None and attr in d:
@@ -35,3 +47,383 @@ def getattr_static(obj, attr, default=_sentinel):
 
 def isclass(obj):
     return isinstance(obj, type)
+
+
+def getmro(cls):
+    m = getattr(cls, '__mro__', None)
+    if m is not None:
+        return m
+    if not isclass(cls):
+        raise TypeError('getmro() argument must be a class')
+    return (cls,)
+
+
+def ismodule(obj):
+    return isinstance(obj, types.ModuleType)
+
+
+def isfunction(obj):
+    return isinstance(obj, types.FunctionType)
+
+
+def isbuiltin(obj):
+    return isinstance(obj, (types.BuiltinFunctionType, types.BuiltinMethodType))
+
+
+def ismethod(obj):
+    return isinstance(obj, types.MethodType)
+
+
+def isroutine(obj):
+    return isfunction(obj) or isbuiltin(obj) or ismethod(obj)
+
+
+def isgeneratorfunction(obj):
+    return isfunction(obj) and bool(obj.__code__.co_flags & 0x20)
+
+
+def isabstract(obj):
+    if not isclass(obj):
+        return False
+    try:
+        return bool(obj.__abstractmethods__)
+    except AttributeError:
+        return False
+
+
+def getmembers(obj, predicate=None):
+    """dir + getattr；忽略取值期 AttributeError；按名排序（CPython 同）。"""
+    out = []
+    for name in sorted(dir(obj)):
+        try:
+            val = getattr(obj, name)
+        except AttributeError:
+            continue
+        if predicate is None or predicate(val):
+            out.append((name, val))
+    return out
+
+
+def cleandoc(doc):
+    """对齐 CPython inspect.cleandoc：去首行后缩进、首尾空行。"""
+    if doc is None:
+        return ''
+    lines = doc.expandtabs() if hasattr(doc, 'expandtabs') else doc
+    if not lines:
+        return ''
+    # 去首行之后的最小公共缩进
+    raw = lines.split('\n')
+    if raw:
+        raw[0] = raw[0].lstrip()
+    body = '\n'.join(raw[1:])
+    body = textwrap.dedent(body)
+    text = raw[0] + ('\n' + body if body else '')
+    return text.strip('\n')
+
+
+def getdoc(obj):
+    doc = getattr(obj, '__doc__', None)
+    if not isinstance(doc, str):
+        return None
+    return cleandoc(doc)
+
+
+def getmodule(obj, default=None):
+    if ismodule(obj):
+        return obj
+    name = getattr(obj, '__module__', None)
+    if isinstance(name, str):
+        mod = sys.modules.get(name, None)
+        if ismodule(mod):
+            return mod
+    return default
+
+
+def getsourcefile(obj):
+    if ismodule(obj):
+        return getattr(obj, '__file__', None)
+    if isclass(obj):
+        mod = getmodule(obj, None)
+        return getattr(mod, '__file__', None) if mod is not None else None
+    code = getattr(obj, '__code__', None)
+    if code is not None:
+        return getattr(code, 'co_filename', None)
+    return None
+
+
+# ---------------- Signature / Parameter ----------------
+class _ParameterKind:
+    POSITIONAL_ONLY = 0
+    POSITIONAL_OR_KEYWORD = 1
+    VAR_POSITIONAL = 2
+    KEYWORD_ONLY = 3
+    VAR_KEYWORD = 4
+
+
+class Parameter:
+    POSITIONAL_ONLY = _ParameterKind.POSITIONAL_ONLY
+    POSITIONAL_OR_KEYWORD = _ParameterKind.POSITIONAL_OR_KEYWORD
+    VAR_POSITIONAL = _ParameterKind.VAR_POSITIONAL
+    KEYWORD_ONLY = _ParameterKind.KEYWORD_ONLY
+    VAR_KEYWORD = _ParameterKind.VAR_KEYWORD
+    empty = _sentinel
+
+    def __init__(self, name, kind, *, default=_sentinel, annotation=_sentinel):
+        self.name = name
+        self.kind = kind
+        self.default = default
+        self.annotation = annotation
+
+    def replace(self, *, name=_sentinel, kind=_sentinel, default=_sentinel,
+                annotation=_sentinel):
+        return Parameter(
+            self.name if name is _sentinel else name,
+            self.kind if kind is _sentinel else kind,
+            default=self.default if default is _sentinel else default,
+            annotation=self.annotation if annotation is _sentinel else annotation)
+
+    def __eq__(self, other):
+        return (isinstance(other, Parameter) and self.name == other.name and
+                self.kind == other.kind and self.default == other.default and
+                self.annotation == other.annotation)
+
+    def __str__(self):
+        s = self.name
+        if self.kind == Parameter.VAR_POSITIONAL:
+            s = '*' + s
+        elif self.kind == Parameter.VAR_KEYWORD:
+            s = '**' + s
+        if self.annotation is not Parameter.empty:
+            s = s + ': ' + _format_annotation(self.annotation)
+        if self.default is not Parameter.empty:
+            s = s + '=' + repr(self.default)
+        return s
+
+    def __repr__(self):
+        return '<Parameter "%s">' % (str(self),)
+
+
+def _format_annotation(ann):
+    if isinstance(ann, str):
+        return ann
+    q = getattr(ann, '__qualname__', None)
+    if q is not None:
+        return q
+    return repr(ann)
+
+
+class _ParameterDict(dict):
+    def __setitem__(self, key, value):
+        if not isinstance(value, Parameter):
+            raise TypeError('parameters must be Parameter instances')
+        dict.__setitem__(self, key, value)
+
+
+class Signature:
+    empty = _sentinel
+
+    def __init__(self, parameters=None, *, return_annotation=_sentinel):
+        self.parameters = _ParameterDict()
+        if parameters is not None:
+            if isinstance(parameters, dict):
+                for name, p in parameters.items():
+                    self.parameters[name] = p
+            else:
+                for p in parameters:
+                    self.parameters[p.name] = p
+        self.return_annotation = return_annotation
+
+    def replace(self, *, parameters=_sentinel, return_annotation=_sentinel):
+        return Signature(
+            self.parameters if parameters is _sentinel else parameters,
+            return_annotation=self.return_annotation
+            if return_annotation is _sentinel else return_annotation)
+
+    def __str__(self):
+        parts = []
+        params = list(self.parameters.values())
+        seen_varargs = False
+        inserted_kwmark = False
+        for i, p in enumerate(params):
+            if (p.kind == Parameter.KEYWORD_ONLY and not seen_varargs and
+                    not inserted_kwmark):
+                parts.append('*')
+                inserted_kwmark = True
+            parts.append(str(p))
+            if p.kind == Parameter.VAR_POSITIONAL:
+                seen_varargs = True
+            if p.kind == Parameter.POSITIONAL_ONLY:
+                nxt = params[i + 1] if i + 1 < len(params) else None
+                if nxt is None or nxt.kind != Parameter.POSITIONAL_ONLY:
+                    parts.append('/')
+        body = ', '.join(parts)
+        result = '(' + body + ')'
+        if self.return_annotation is not Signature.empty:
+            result += ' -> ' + _format_annotation(self.return_annotation)
+        return result
+
+    def __repr__(self):
+        return '<Signature %s>' % (self,)
+
+    def __eq__(self, other):
+        return (isinstance(other, Signature) and
+                list(self.parameters.values()) == list(other.parameters.values()) and
+                self.return_annotation == other.return_annotation)
+
+    def bind(self, *args, **kwargs):
+        return self._bind(args, kwargs, False)
+
+    def bind_partial(self, *args, **kwargs):
+        return self._bind(args, kwargs, True)
+
+    def _bind(self, args, kwargs, partial):
+        params = list(self.parameters.values())
+        bound = {}
+        pos = 0
+        vararg = None
+        varkw = None
+        for p in params:
+            if p.kind in (Parameter.POSITIONAL_ONLY,
+                          Parameter.POSITIONAL_OR_KEYWORD):
+                if pos < len(args):
+                    bound[p.name] = args[pos]
+                    pos += 1
+                elif p.kind == Parameter.POSITIONAL_OR_KEYWORD and p.name in kwargs:
+                    bound[p.name] = kwargs.pop(p.name)
+                elif p.default is not Parameter.empty:
+                    bound[p.name] = p.default
+                elif not partial:
+                    raise TypeError('missing a required argument: %r' % (p.name,))
+            elif p.kind == Parameter.VAR_POSITIONAL:
+                vararg = p.name
+                bound[p.name] = tuple(args[pos:])
+                pos = len(args)
+            elif p.kind == Parameter.KEYWORD_ONLY:
+                if p.name in kwargs:
+                    bound[p.name] = kwargs.pop(p.name)
+                elif p.default is not Parameter.empty:
+                    bound[p.name] = p.default
+                elif not partial:
+                    raise TypeError('missing a required argument: %r' % (p.name,))
+            elif p.kind == Parameter.VAR_KEYWORD:
+                varkw = p.name
+        if pos < len(args):
+            raise TypeError('too many positional arguments')
+        if varkw is not None:
+            bound[varkw] = dict(kwargs)
+        elif kwargs:
+            name = next(iter(kwargs))
+            raise TypeError('got an unexpected keyword argument %r' % (name,))
+        return BoundArguments(self, bound)
+
+
+class BoundArguments:
+    def __init__(self, signature, arguments):
+        self.signature = signature
+        self.arguments = arguments
+
+    @property
+    def args(self):
+        out = []
+        for p in self.signature.parameters.values():
+            if p.kind in (Parameter.POSITIONAL_ONLY,
+                          Parameter.POSITIONAL_OR_KEYWORD,
+                          Parameter.VAR_POSITIONAL):
+                if p.name in self.arguments:
+                    v = self.arguments[p.name]
+                    if p.kind == Parameter.VAR_POSITIONAL:
+                        out.extend(v)
+                    else:
+                        out.append(v)
+        return tuple(out)
+
+    @property
+    def kwargs(self):
+        out = {}
+        for p in self.signature.parameters.values():
+            if p.kind in (Parameter.KEYWORD_ONLY, Parameter.VAR_KEYWORD):
+                if p.name in self.arguments:
+                    v = self.arguments[p.name]
+                    if p.kind == Parameter.VAR_KEYWORD:
+                        out.update(v)
+                    else:
+                        out[p.name] = v
+        return out
+
+    def apply_defaults(self):
+        for p in self.signature.parameters.values():
+            if p.name not in self.arguments and p.default is not Parameter.empty:
+                self.arguments[p.name] = p.default
+
+
+# ---------------- signature() ----------------
+def _signature_from_function(fn, skip_first=False):
+    code = fn.__code__
+    names = list(code.co_varnames)
+    argcount = code.co_argcount
+    posonly = code.co_posonlyargcount
+    kwonly = code.co_kwonlyargcount
+    flags = code.co_flags
+    defaults = getattr(fn, '__defaults__', None) or ()
+    kwdefaults = getattr(fn, '__kwdefaults__', None) or {}
+    ann = getattr(fn, '__annotations__', None) or {}
+    if not isinstance(ann, dict):
+        ann = {}
+
+    params = []
+    fixeds = names[:argcount]
+    kwonly_names = names[argcount:argcount + kwonly]
+    idx = argcount + kwonly
+    vararg = names[idx] if (flags & 0x04) and idx < len(names) else None
+    if vararg is not None:
+        idx += 1
+    varkw = names[idx] if (flags & 0x08) and idx < len(names) else None
+
+    ndef = len(defaults)
+    for i, name in enumerate(fixeds):
+        kind = (Parameter.POSITIONAL_ONLY if i < posonly
+                else Parameter.POSITIONAL_OR_KEYWORD)
+        d = Parameter.empty
+        if i >= argcount - ndef:
+            d = defaults[i - (argcount - ndef)]
+        params.append(Parameter(name, kind, default=d,
+                                annotation=ann.get(name, Parameter.empty)))
+    if vararg is not None:
+        params.append(Parameter(vararg, Parameter.VAR_POSITIONAL,
+                                annotation=ann.get(vararg, Parameter.empty)))
+    for name in kwonly_names:
+        d = kwdefaults.get(name, Parameter.empty)
+        params.append(Parameter(name, Parameter.KEYWORD_ONLY, default=d,
+                                annotation=ann.get(name, Parameter.empty)))
+    if varkw is not None:
+        params.append(Parameter(varkw, Parameter.VAR_KEYWORD,
+                                annotation=ann.get(varkw, Parameter.empty)))
+    if skip_first and params:
+        params = params[1:]
+    return Signature(params, return_annotation=ann.get('return', Signature.empty))
+
+
+def signature(obj, *, follow_wrapped=True):
+    """返回可调用对象的 Signature；native 可调用回退 (*args, **kwargs)。"""
+    if isclass(obj):
+        init = getattr(obj, '__init__', None)
+        if init is not None and isfunction(init):
+            return _signature_from_function(init, skip_first=True)
+        new = getattr(obj, '__new__', None)
+        if new is not None and isfunction(new):
+            return _signature_from_function(new, skip_first=True)
+        return Signature()
+    if ismethod(obj):
+        fn = getattr(obj, '__func__', None)
+        if fn is not None and isfunction(fn):
+            return _signature_from_function(fn, skip_first=True)
+    if isfunction(obj):
+        return _signature_from_function(obj)
+    if isbuiltin(obj):
+        return Signature([
+            Parameter('args', Parameter.VAR_POSITIONAL),
+            Parameter('kwargs', Parameter.VAR_KEYWORD)])
+    call = getattr(type(obj), '__call__', None)
+    if call is not None and isfunction(call):
+        return _signature_from_function(call, skip_first=True)
+    raise TypeError('%r is not a callable object' % (obj,))

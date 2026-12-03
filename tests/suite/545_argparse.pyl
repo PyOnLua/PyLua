@@ -1,0 +1,19 @@
+# 545_argparse — Phase C：help/usage 用 textwrap 折行（width 构造参数）。
+import argparse
+
+p = argparse.ArgumentParser(prog='demo', width=40,
+                            description='this is a deliberately long description that must wrap')
+p.add_argument('src', help='source path for the input file, long enough to wrap')
+p.add_argument('--out', metavar='FILE',
+               help='output file path, also long enough to wrap onto several lines')
+text = p.format_help()
+print(text)
+lines = text.splitlines()
+print(max(len(line) for line in lines) <= 40)
+print(len(lines) > 6)
+print(p.format_usage() == 'usage: demo [-h] [--out FILE] SRC\n')
+
+q = argparse.ArgumentParser(prog='q')
+q.add_argument('-v', action='count')
+print(q.format_usage() == 'usage: q [-h] [-v]\n')
+print('ARGPARSE OK')

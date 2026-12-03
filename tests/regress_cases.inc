@@ -442,8 +442,8 @@ except FileExistsError:
 import logging
 Path('build/tmp/regress_log').mkdir(parents=True, exist_ok=True)
 lfh = logging.RotatingFileHandler('build/tmp/regress_log/app.log', maxBytes=20, backupCount=2)
-lfh.emit('a' * 15)
-lfh.emit('b' * 15)
+lfh.emit(logging.LogRecord('x', logging.INFO, 'p.py', 1, 'a' * 15, (), None))
+lfh.emit(logging.LogRecord('x', logging.INFO, 'p.py', 1, 'b' * 15, (), None))
 assert os.path.exists('build/tmp/regress_log/app.log.1')
 
 # astuple 不改容器类型（CPython 同）：list 仍是 list、dict 的键值递归但仍是 dict；只有 dataclass 本身转 tuple
