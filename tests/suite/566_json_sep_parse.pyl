@@ -1,0 +1,25 @@
+import json
+from decimal import Decimal
+
+print(json.dumps({'a': 1, 'b': [2, 3]}, separators=(', ', ': ')))
+print(json.dumps({'a': 1, 'b': [2, 3]}, separators=(',', ':')))
+print(json.dumps({'a': 1, 'b': [2, 3]}, indent=2, separators=(',', ':')))
+print(json.dumps({'a': 1, 'b': [2, 3]}, indent=2, separators=(', ', ': ')))
+
+print(json.loads('{"a": 1, "b": [2.5, NaN, Infinity, -Infinity]}',
+                 parse_int=lambda t: 'I' + t,
+                 parse_float=lambda t: 'F' + t,
+                 parse_constant=lambda t: 'C' + t))
+print(json.loads('[1, 2.5, "x", true, null]', parse_float=Decimal))
+print(json.loads('[1, 2]', parse_int=lambda t: int(t) * 10))
+print(json.JSONDecoder(parse_int=lambda t: int(t) + 1).decode('{"x": [4, 5]}'))
+
+try:
+    json.dumps({}, separators=(1, 2))
+except TypeError as e:
+    print(type(e).__name__)
+
+try:
+    json.loads('{bad}')
+except json.JSONDecodeError as e:
+    print(type(e).__name__)

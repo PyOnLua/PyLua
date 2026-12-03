@@ -23,7 +23,8 @@ def dumps(obj, *, skipkeys=False, ensure_ascii=True, check_circular=True,
     if cls is not None:
         return cls(**kw).encode(obj)
     return _dumps(obj, default=default, indent=indent,
-                  ensure_ascii=ensure_ascii, sort_keys=sort_keys)
+                  ensure_ascii=ensure_ascii, sort_keys=sort_keys,
+                  separators=separators)
 
 
 def _walk_hook(obj, object_hook, object_pairs_hook):
@@ -58,6 +59,148 @@ def _json_error(e, s):
     return JSONDecodeError(msg, s if isinstance(s, str) else '', pos)
 
 
+def _loads_hooked(s, parse_int, parse_float, parse_constant):
+    """parse_int/parse_float/parse_constant 生效时的脚本 JSON 解码器。
+
+    原生 _loads 直接把数字转成 int/float，无法在词法值上插回调；此路径只在
+    用户显式传 parse_* 时启用，普通 loads 仍走 yyjson。
+    """
+    if isinstance(s, (bytes, bytearray)):
+        s = bytes(s).decode('utf-8')
+    if not isinstance(s, str):
+        raise TypeError('the JSON object must be str, bytes or bytearray')
+    pi = parse_int if parse_int is not None else int
+    pf = parse_float if parse_float is not None else float
+    if parse_constant is not None:
+        pc = parse_constant
+    else:
+        def pc(tok):
+            if tok == 'NaN':
+                return float('nan')
+            if tok == 'Infinity':
+                return float('inf')
+            return float('-inf')
+    if not callable(pi) or not callable(pf) or not callable(pc):
+        raise TypeError('parse_int/parse_float/parse_constant must be callable')
+
+    ws = ' \t\r\n'
+
+    def skip(i):
+        while i < len(s) and s[i] in ws:
+            i += 1
+        return i
+
+    def string(i):
+        # s[i] == '"'；直接借原生解码器处理转义/代理对
+        j = i + 1
+        while j < len(s):
+            c = s[j]
+            if c == '\\':
+                j += 2
+            elif c == '"':
+                j += 1
+                break
+            else:
+                j += 1
+        else:
+            raise JSONDecodeError('Unterminated string starting at', s, i)
+        try:
+            return _loads(s[i:j]), j
+        except ValueError as e:
+            raise _json_error(e, s)
+
+    def number(i):
+        if s.startswith('NaN', i):
+            return pc('NaN'), i + 3
+        if s.startswith('Infinity', i):
+            return pc('Infinity'), i + 8
+        if s.startswith('-Infinity', i):
+            return pc('-Infinity'), i + 9
+        j = i
+        if j < len(s) and s[j] == '-':
+            j += 1
+        while j < len(s) and s[j] >= '0' and s[j] <= '9':
+            j += 1
+        is_float = False
+        if j < len(s) and s[j] == '.':
+            is_float = True
+            j += 1
+            while j < len(s) and s[j] >= '0' and s[j] <= '9':
+                j += 1
+        if j < len(s) and (s[j] == 'e' or s[j] == 'E'):
+            is_float = True
+            j += 1
+            if j < len(s) and (s[j] == '+' or s[j] == '-'):
+                j += 1
+            while j < len(s) and s[j] >= '0' and s[j] <= '9':
+                j += 1
+        tok = s[i:j]
+        if not tok or tok == '-':
+            raise JSONDecodeError('Expecting value', s, i)
+        try:
+            return (pf(tok) if is_float else pi(tok)), j
+        except (ValueError, TypeError):
+            raise JSONDecodeError('Expecting value', s, i)
+
+    def value(i):
+        i = skip(i)
+        if i >= len(s):
+            raise JSONDecodeError('Expecting value', s, i)
+        c = s[i]
+        if c == '"':
+            return string(i)
+        if c == '{':
+            out = {}
+            i = skip(i + 1)
+            if i < len(s) and s[i] == '}':
+                return out, i + 1
+            while True:
+                i = skip(i)
+                if i >= len(s) or s[i] != '"':
+                    raise JSONDecodeError('Expecting property name enclosed in double quotes', s, i)
+                k, i = string(i)
+                i = skip(i)
+                if i >= len(s) or s[i] != ':':
+                    raise JSONDecodeError("Expecting ':' delimiter", s, i)
+                v, i = value(i + 1)
+                out[k] = v
+                i = skip(i)
+                if i < len(s) and s[i] == ',':
+                    i += 1
+                    continue
+                if i < len(s) and s[i] == '}':
+                    return out, i + 1
+                raise JSONDecodeError("Expecting ',' delimiter", s, i)
+        if c == '[':
+            out = []
+            i = skip(i + 1)
+            if i < len(s) and s[i] == ']':
+                return out, i + 1
+            while True:
+                v, i = value(i)
+                out.append(v)
+                i = skip(i)
+                if i < len(s) and s[i] == ',':
+                    i += 1
+                    continue
+                if i < len(s) and s[i] == ']':
+                    return out, i + 1
+                raise JSONDecodeError("Expecting ',' delimiter", s, i)
+        if s.startswith('true', i):
+            return True, i + 4
+        if s.startswith('false', i):
+            return False, i + 5
+        if s.startswith('null', i):
+            return None, i + 4
+        return number(i)
+
+    obj, end = value(0)
+    end = skip(end)
+    if end != len(s):
+        raise JSONDecodeError('Extra data', s, end)
+    return obj
+
+
 def loads(s, *, cls=None, object_hook=None, parse_float=None, parse_int=None,
           parse_constant=None, object_pairs_hook=None, **kw):
     if cls is not None:
@@ -65,7 +208,10 @@ def loads(s, *, cls=None, object_hook=None, parse_float=None, parse_int=None,
                    parse_int=parse_int, parse_constant=parse_constant,
                    object_pairs_hook=object_pairs_hook, **kw).decode(s)
     try:
-        obj = _loads(s)
+        if parse_float is not None or parse_int is not None or parse_constant is not None:
+            obj = _loads_hooked(s, parse_int, parse_float, parse_constant)
+        else:
+            obj = _loads(s)
     except ValueError as e:
         raise _json_error(e, s)
     if object_hook is not None or object_pairs_hook is not None:
@@ -112,7 +258,7 @@ class JSONEncoder:
     def encode(self, o):
         return _dumps(o, default=self.default if self.default is not None else None,
                       indent=self.indent, ensure_ascii=self.ensure_ascii,
-                      sort_keys=self.sort_keys)
+                      sort_keys=self.sort_keys, separators=self.separators)
 
     def iterencode(self, o, _one_shot=False):
         yield self.encode(o)
@@ -131,7 +277,12 @@ class JSONDecoder:
 
     def decode(self, s):
         try:
-            obj = _loads(s)
+            if (self.parse_float is not None or self.parse_int is not None or
+                    self.parse_constant is not None):
+                obj = _loads_hooked(s, self.parse_int, self.parse_float,
+                                    self.parse_constant)
+            else:
+                obj = _loads(s)
         except ValueError as e:
             raise _json_error(e, s)
         if self.object_hook is not None or self.object_pairs_hook is not None:

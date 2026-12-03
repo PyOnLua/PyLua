@@ -1707,8 +1707,30 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   JCtx ctx;
   PinGuard pdef(vm, VAL_NONE);  // default 回调跨 setjmp 窗保活；槽在 entry_top 之下，落点必重抛时析构跳过即无残留（自愈）
   yyjson_write_flag wflg = 0;
+  bool has_sep = false;
+  Str* sep_item = nullptr;
+  Str* sep_key = nullptr;
   if (kw) {
     Value v;
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "separators"), &v) && !v_is_none(v)) {
+      uint32_t n = 0;
+      Value* items = nullptr;
+      if (v_is_ptr(v) && v_ptr(v)->tt == T_TUPLE) {
+        items = ((Tuple*)v_ptr(v))->items;
+        n = ((Tuple*)v_ptr(v))->len;
+      } else if (v_is_ptr(v) && v_ptr(v)->tt == T_LIST) {
+        items = ((List*)v_ptr(v))->items;
+        n = ((List*)v_ptr(v))->size;
+      } else {
+        pyl_error(vm, EXC_TYPE, "separators must be a tuple or list");
+      }
+      if (n != 2 || !(v_is_ptr(items[0]) && v_ptr(items[0])->tt == T_STR) ||
+          !(v_is_ptr(items[1]) && v_ptr(items[1])->tt == T_STR))
+        pyl_error(vm, EXC_TYPE, "separators must be a 2-tuple of strings");
+      has_sep = true;
+      sep_item = (Str*)v_ptr(items[0]);
+      sep_key = (Str*)v_ptr(items[1]);
+    }
     if (dict_get_str(vm, kw, pyl_str_c(vm, "default"), &v) && !v_is_none(v)) {
       bool ok = false;
       if (v_is_ptr(v)) {
@@ -1779,6 +1801,39 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   dp_txt = txt;
   if (len > 0x7FFFFFFFu)
     pyl_error(vm, EXC_MEMORY, "json: output too large");
+  if (has_sep) {
+    // yyjson 不提供自定义分隔符：在字符串外把结构逗号/冒号替换成 separators。
+    // 冒号后的既有空格（PRETTY 形态 ": "）先吞掉，再写 key_sep；逗号后的换行/缩进保留。
+    std::string out;
+    CxxGuard<std::string> gout(vm, &out);
+    out.reserve(len + 16);
+    bool instr = false, esc = false;
+    for (size_t i = 0; i < len; i++) {
+      char c = txt[i];
+      if (instr) {
+        out.push_back(c);
+        if (esc) esc = false;
+        else if (c == '\\') esc = true;
+        else if (c == '"') instr = false;
+        continue;
+      }
+      if (c == '"') { instr = true; out.push_back(c); continue; }
+      if (c == ',') { out.append(sep_item->data, sep_item->len); continue; }
+      if (c == ':') {
+        out.append(sep_key->data, sep_key->len);
+        while (i + 1 < len && txt[i + 1] == ' ') i++;
+        continue;
+      }
+      out.push_back(c);
+    }
+    if (out.size() > 0x7FFFFFFFu)
+      pyl_error(vm, EXC_MEMORY, "json: output too large");
+    Str* so = pyl_str_new(vm, out.data(), (uint32_t)out.size(), false);
+    vm.recover = dp_saved;
+    dp_txt = nullptr;
+    alc.free(alc.ctx, txt);
+    return v_ptrv(so);
+  }
   Str* out = pyl_str_raw(vm, txt, (uint32_t)len);
   vm.recover = dp_saved;
   dp_txt = nullptr;
