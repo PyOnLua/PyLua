@@ -1,0 +1,56 @@
+# 550_ipaddress — CPython 3.15.2 Lib/ipaddress.py 接口级移植。
+# 期望输出由 CPython 3.15.2 运行同一脚本生成。
+import ipaddress
+
+a = ipaddress.ip_address('192.168.1.1')
+print(a, a.version, int(a), a.is_private, a.is_global, a.is_loopback)
+print(ipaddress.ip_address(3232235777))
+print(ipaddress.ip_address('2001:db8::1'))
+print(ipaddress.ip_address('::ffff:192.0.2.1'))
+print(a + 1, a - 1, a == ipaddress.ip_address('192.168.1.1'))
+print(a.packed.hex(), a.reverse_pointer, a.is_multicast, a.is_reserved)
+
+n = ipaddress.ip_network('192.0.2.0/24')
+print(n)
+print(n.network_address, n.broadcast_address, n.netmask, n.hostmask)
+print(n.num_addresses, n.prefixlen, n.is_private, n.is_global)
+print(list(n.hosts())[:3])
+print(len(list(n.subnets())))
+for s in n.subnets(new_prefix=26):
+    print(s)
+print(n.supernet(new_prefix=23))
+print(n.overlaps(ipaddress.ip_network('192.0.2.128/25')))
+print(n.subnet_of(ipaddress.ip_network('192.0.0.0/16')))
+
+print(list(ipaddress.collapse_addresses([
+    ipaddress.ip_network('192.0.2.0/25'),
+    ipaddress.ip_network('192.0.2.128/25')])))
+print(list(ipaddress.summarize_address_range(
+    ipaddress.ip_address('192.0.2.0'), ipaddress.ip_address('192.0.2.255'))))
+
+i = ipaddress.ip_interface('192.0.2.1/24')
+print(i, i.ip, i.network, i.with_prefixlen, i.with_netmask, i.with_hostmask)
+
+v6 = ipaddress.ip_network('2001:db8::/32')
+print(v6, v6.num_addresses, v6.is_private)
+print(ipaddress.ip_address('2001:db8::1').exploded)
+print(ipaddress.ip_address('2001:db8::1').compressed)
+print(list(v6.subnets(new_prefix=34))[:2])
+
+for bad in ('1.2.3.256', '2001:db8:::1', '300.1.1.1'):
+    try:
+        ipaddress.ip_address(bad)
+        print('no-error')
+    except ValueError as e:
+        print(type(e).__name__)
+
+try:
+    ipaddress.ip_network('192.0.2.1/24')
+    print('no-error')
+except ValueError as e:
+    print(type(e).__name__, e)
+
+print(ipaddress.ip_address('10.0.0.1') in ipaddress.ip_network('10.0.0.0/8'))
+print(ipaddress.ip_network('10.0.0.0/8') == ipaddress.ip_network('10.0.0.0/8'))
+print(len({ipaddress.ip_network('10.0.0.0/8'), ipaddress.ip_network('10.0.0.0/8')}))
+print('IPADDRESS OK')
