@@ -1,0 +1,300 @@
+# string — 字符串常量与模板格式化（CPython 3.15 Lib/string.py 接口级移植）
+# ============================================================================
+# Phase B 薄模块。Template 的 $ 占位符由脚本扫描实现（不依赖 re）；Formatter
+# 的 parse/get_field/format_field 按 CPython 形状实现，format_field 复用内建
+# format()。偏差记入 docs/已知问题.md。
+# ============================================================================
+
+whitespace = ' \t\n\r\x0b\x0c'
+ascii_lowercase = 'abcdefghijklmnopqrstuvwxyz'
+ascii_uppercase = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+ascii_letters = ascii_lowercase + ascii_uppercase
+digits = '0123456789'
+hexdigits = digits + 'abcdef' + 'ABCDEF'
+octdigits = '01234567'
+punctuation = r"""!"#$%&'()*+,-./:;<=>?@[\]^_`{|}~"""
+printable = digits + ascii_letters + punctuation + whitespace
+
+__all__ = ['ascii_letters', 'ascii_lowercase', 'ascii_uppercase', 'capwords',
+           'digits', 'hexdigits', 'octdigits', 'printable', 'punctuation',
+           'whitespace', 'Formatter', 'Template']
+
+
+def capwords(s, sep=None):
+    words = s.split(sep)
+    out = []
+    for w in words:
+        out.append(w[:1].upper() + w[1:].lower())
+    if sep is None:
+        return ' '.join(out)
+    return sep.join(out)
+
+
+def _is_id_start(ch):
+    return ch == '_' or ('a' <= ch <= 'z') or ('A' <= ch <= 'Z')
+
+
+def _is_id_char(ch):
+    return _is_id_start(ch) or ('0' <= ch <= '9')
+
+
+class Template:
+    delimiter = '$'
+    idpattern = r'(?a:[_a-z][_a-z0-9]*)'
+    braceidpattern = None
+
+    def __init__(self, template):
+        self.template = template
+
+    def _scan(self, s):
+        # 返回 [(kind, value, original)]，kind: 'lit' / 'name'
+        parts = []
+        lit = []
+        i = 0
+        n = len(s)
+        while i < n:
+            ch = s[i]
+            if ch != '$':
+                lit.append(ch)
+                i = i + 1
+                continue
+            if i + 1 < n and s[i + 1] == '$':
+                lit.append('$')
+                i = i + 2
+                continue
+            if i + 1 < n and s[i + 1] == '{':
+                j = s.find('}', i + 2)
+                if j < 0:
+                    raise ValueError('Invalid placeholder in string')
+                name = s[i + 2:j]
+                if not name:
+                    raise ValueError('Invalid placeholder in string')
+                for k in range(len(name)):
+                    if k == 0:
+                        if not _is_id_start(name[k]):
+                            raise ValueError('Invalid placeholder in string')
+                    elif not _is_id_char(name[k]):
+                        raise ValueError('Invalid placeholder in string')
+                if lit:
+                    parts.append(('lit', ''.join(lit), ''.join(lit)))
+                    lit = []
+                parts.append(('name', name, s[i:j + 1]))
+                i = j + 1
+                continue
+            if i + 1 < n and _is_id_start(s[i + 1]):
+                j = i + 1
+                while j < n and _is_id_char(s[j]):
+                    j = j + 1
+                if lit:
+                    parts.append(('lit', ''.join(lit), ''.join(lit)))
+                    lit = []
+                parts.append(('name', s[i + 1:j], s[i:j]))
+                i = j
+                continue
+            raise ValueError('Invalid placeholder in string')
+        if lit:
+            parts.append(('lit', ''.join(lit), ''.join(lit)))
+        return parts
+
+    def substitute(self, mapping=None, **kws):
+        if mapping is None:
+            mapping = kws
+        out = []
+        for kind, val, orig in self._scan(self.template):
+            if kind == 'lit':
+                out.append(val)
+            else:
+                out.append(str(mapping[val]))
+        return ''.join(out)
+
+    def safe_substitute(self, mapping=None, **kws):
+        if mapping is None:
+            mapping = kws
+        out = []
+        try:
+            parts = self._scan(self.template)
+        except ValueError:
+            return self.template
+        for kind, val, orig in parts:
+            if kind == 'lit':
+                out.append(val)
+            else:
+                if val in mapping:
+                    out.append(str(mapping[val]))
+                else:
+                    out.append(orig)
+        return ''.join(out)
+
+    def get_identifiers(self):
+        out = []
+        for kind, val, orig in self._scan(self.template):
+            if kind == 'name':
+                out.append(val)
+        return out
+
+    def is_valid(self):
+        if not isinstance(self.template, str):
+            return False
+        try:
+            parts = self._scan(self.template)
+        except ValueError:
+            return False
+        return True
+
+
+class Formatter:
+    def format(self, format_string, *args, **kwargs):
+        return self.vformat(format_string, args, kwargs)
+
+    def vformat(self, format_string, args, kwargs):
+        state = [0, False]
+        return self._vformat(format_string, args, kwargs, state)
+
+    def _vformat(self, format_string, args, kwargs, state):
+        result = []
+        for literal, field, spec, conv in self.parse(format_string):
+            result.append(literal)
+            if field is None:
+                continue
+            obj, used = self.get_field(field, args, kwargs, state)
+            if conv:
+                obj = self.convert_field(obj, conv)
+            if spec:
+                spec = self._vformat(spec, args, kwargs, state)
+            result.append(self.format_field(obj, spec))
+        return ''.join(result)
+
+    def get_value(self, key, args, kwargs):
+        if isinstance(key, int):
+            return args[key]
+        return kwargs[key]
+
+    def get_field(self, field_name, args, kwargs, state=None):
+        first = field_name
+        rest = ''
+        for i in range(len(field_name)):
+            if field_name[i] == '.' or field_name[i] == '[':
+                first = field_name[:i]
+                rest = field_name[i:]
+                break
+        if first == '':
+            if state is not None and state[1]:
+                raise ValueError('cannot switch from manual field specification to automatic field numbering')
+            if state is not None:
+                key = state[0]
+                state[0] = state[0] + 1
+            else:
+                key = 0
+        elif first.isdigit():
+            if state is not None and state[0] != 0 and not state[1]:
+                raise ValueError('cannot switch from automatic field numbering to manual field specification')
+            if state is not None:
+                state[1] = True
+            key = int(first)
+        else:
+            key = first
+        obj = self.get_value(key, args, kwargs)
+        i = 0
+        while i < len(rest):
+            if rest[i] == '.':
+                j = i + 1
+                while j < len(rest) and rest[j] != '.' and rest[j] != '[':
+                    j = j + 1
+                obj = getattr(obj, rest[i + 1:j])
+                i = j
+            elif rest[i] == '[':
+                j = rest.find(']', i + 1)
+                if j < 0:
+                    raise ValueError("Missing ']' in format string")
+                key2 = rest[i + 1:j]
+                if key2.isdigit():
+                    obj = obj[int(key2)]
+                else:
+                    obj = obj[key2]
+                i = j + 1
+            else:
+                i = i + 1
+        return obj, key
+
+    def convert_field(self, value, conversion):
+        if conversion == 's':
+            return str(value)
+        if conversion == 'r':
+            return repr(value)
+        if conversion == 'a':
+            return repr(value)
+        raise ValueError('Unknown conversion specifier ' + conversion)
+
+    def format_field(self, value, format_spec):
+        return format(value, format_spec)
+
+    def check_unused_args(self, used_args, args, kwargs):
+        pass
+
+    @classmethod
+    def parse(cls, fmt):
+        if not isinstance(fmt, str):
+            raise TypeError('expected str')
+        out = []
+        literal = []
+        i = 0
+        n = len(fmt)
+        auto_seen = False
+        manual_seen = False
+        while i < n:
+            ch = fmt[i]
+            if ch == '{':
+                if i + 1 < n and fmt[i + 1] == '{':
+                    literal.append('{')
+                    i = i + 2
+                else:
+                    field, i = cls._parse_field(fmt, i + 1)
+                    conv = None
+                    spec = ''
+                    if i < n and fmt[i] == '!':
+                        if i + 1 >= n:
+                            raise ValueError("end of string while looking for conversion specifier")
+                        conv = fmt[i + 1]
+                        i = i + 2
+                    if i < n and fmt[i] == ':':
+                        spec, i = cls._parse_spec(fmt, i + 1)
+                    if i >= n or fmt[i] != '}':
+                        raise ValueError("expected '}' before end of string")
+                    i = i + 1
+                    out.append((''.join(literal), field, spec, conv))
+                    literal = []
+            elif ch == '}':
+                if i + 1 < n and fmt[i + 1] == '}':
+                    literal.append('}')
+                    i = i + 2
+                else:
+                    raise ValueError("Single '}' encountered in format string")
+            else:
+                literal.append(ch)
+                i = i + 1
+        out.append((''.join(literal), None, None, None))
+        return out
+
+    @classmethod
+    def _parse_field(cls, fmt, i):
+        n = len(fmt)
+        start = i
+        while i < n and fmt[i] != '}' and fmt[i] != '!' and fmt[i] != ':':
+            i = i + 1
+        return fmt[start:i], i
+
+    @classmethod
+    def _parse_spec(cls, fmt, i):
+        n = len(fmt)
+        start = i
+        depth = 0
+        while i < n:
+            ch = fmt[i]
+            if ch == '{':
+                depth = depth + 1
+            elif ch == '}':
+                if depth == 0:
+                    break
+                depth = depth - 1
+            i = i + 1
+        return fmt[start:i], i
