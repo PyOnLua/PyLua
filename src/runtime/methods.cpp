@@ -892,17 +892,19 @@ static Value m_str_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
                                   (int64_t)sub->len, INT64_MAX, strfind::FAST_COUNT);
   return pyl_int(vm, r < 0 ? 0 : r);
 }
-// str.format 核心。ARG(0)=self，实参自 1 起
-Str* str_format_impl(VM& vm, Str* s, uint32_t args_base, int nargs, Dict* kw) {
+// str.format 核心。ARG(0)=self，实参自 1 起。depth：规格递归展开层数（CPython
+// _vformat 的 recursion_depth 同型；depth>=2 时再出现替换字段即报错）。
+static Str* str_format_core(VM& vm, Str* s, uint32_t args_base, int nargs, Dict* kw,
+                            int* auto_idx, int depth) {
   PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
   StrBuf sb;
   sb.init();
   SbGuard sbg(vm, sb);
-  int auto_idx = 1;  // ARG(0)=self
   uint32_t i = 0;
   while (i < s->len) {
     if (s->data[i] == '{') {
       if (i + 1 < s->len && s->data[i + 1] == '{') { sb.putc1(vm, '{'); i += 2; continue; }
+      if (depth >= 2) pyl_error(vm, EXC_VALUE, "Max string recursion exceeded");
       // 保活表释放点：一个占位符一轮——format_value（可经 __format__ 跑用户代码）的说明串与产物在分支结束时放掉
       KeepRelease kr(vm);
       uint32_t j = i + 1;
@@ -925,13 +927,23 @@ Str* str_format_impl(VM& vm, Str* s, uint32_t args_base, int nargs, Dict* kw) {
       }
       if (j < s->len && s->data[j] == ':') {
         j++;
-        while (j < s->len && s->data[j] != '}') { spec.push_back(s->data[j]); j++; }
+        int sdepth = 0;  // 嵌套规格：{w}/{0:{1}} 的括号配平
+        while (j < s->len) {
+          char ch = s->data[j];
+          if (ch == '{') { sdepth++; spec.push_back(ch); j++; continue; }
+          if (ch == '}') {
+            if (sdepth == 0) break;
+            sdepth--; spec.push_back(ch); j++; continue;
+          }
+          spec.push_back(ch);
+          j++;
+        }
       }
       if (j >= s->len) pyl_error(vm, EXC_VALUE, "unmatched '{' in format");
       Value v = VAL_NONE;
       if (key.empty()) {
-        if (auto_idx >= nargs) pyl_error(vm, EXC_INDEX, "Replacement index out of range");
-        v = ARG(auto_idx++);
+        if (*auto_idx >= nargs) pyl_error(vm, EXC_INDEX, "Replacement index out of range");
+        v = ARG((*auto_idx)++);
       } else {
         bool digit = !key.empty();
         for (char c : key)
@@ -961,6 +973,10 @@ Str* str_format_impl(VM& vm, Str* s, uint32_t args_base, int nargs, Dict* kw) {
         }
         // 说明串与格式化产物都要跨 format_value（可经 __format__ 钩子跑用户代码——GC点）保活
         Rooted<Str*> spec_s(vm, pyl_str_new(vm, spec.data(), (uint32_t)spec.size(), false));
+        if (spec.find('{') != std::string::npos) {
+          // 嵌套规格：先把 spec 自身按同一组实参/自动编号展开，再拿结果格式化主值
+          spec_s.rebind(str_format_core(vm, spec_s, args_base, nargs, kw, auto_idx, depth + 1));
+        }
         Str* sv = format_value(vm, v, spec_s);
         sb.put(vm, sv->data, sv->len);
       i = j + 1;
@@ -974,6 +990,11 @@ Str* str_format_impl(VM& vm, Str* s, uint32_t args_base, int nargs, Dict* kw) {
     i++;
   }
   return sb.finish(vm, false);
+}
+
+Str* str_format_impl(VM& vm, Str* s, uint32_t args_base, int nargs, Dict* kw) {
+  int auto_idx = 1;  // ARG(0)=self
+  return str_format_core(vm, s, args_base, nargs, kw, &auto_idx, 0);
 }
 static Value m_str_format(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return v_ptrv(str_format_impl(vm, as_str(vm, MSELF, "format"), args_base, nargs, kw));

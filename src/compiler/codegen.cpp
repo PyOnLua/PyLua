@@ -1457,6 +1457,151 @@ struct Codegen {
     return n;
   }
 
+  // 编译 f-string 的嵌套格式规格（如 "{w}.{p}f"）：字面段 + 替换字段求值 + 拼接。
+  // 字段语法与 f-string 外层一致：{expr[!r|!s|!a][:嵌套规格]}；{{/}} 为字面花括号。
+  int gen_fspec(FnState* fs, const std::string& spec, uint32_t line) {
+    int dst = fs->reg();
+    int start = dst + 1;
+    int cnt = 0;
+    std::string lit;
+    auto flush = [&]() {
+      if (lit.empty()) return;
+      fs->emit(mk_iABx(OP_LOADK, start + cnt,
+                       fs->kstr(pyl_str_new(vm, lit.data(), (uint32_t)lit.size(), false))));
+      fs->nregs = start + cnt + 1;
+      cnt++;
+      lit.clear();
+    };
+    size_t i = 0;
+    while (i < spec.size()) {
+      char c = spec[i];
+      if (c == '{') {
+        if (i + 1 < spec.size() && spec[i + 1] == '{') { lit.push_back('{'); i += 2; continue; }
+        flush();
+        size_t j = i + 1;
+        std::string expr;
+        int depth = 0;
+        char quote = 0;
+        bool esc = false;
+        while (j < spec.size()) {
+          char d = spec[j];
+          if (quote) {
+            expr.push_back(d);
+            if (esc) esc = false;
+            else if (d == '\\') esc = true;
+            else if (d == quote) quote = 0;
+            j++;
+            continue;
+          }
+          if (d == '\'' || d == '"') { quote = d; expr.push_back(d); j++; continue; }
+          if (d == '(' || d == '[' || d == '{') { depth++; expr.push_back(d); j++; continue; }
+          if (d == ')' || d == ']' || d == '}') {
+            if (d == '}' && depth == 0) break;
+            if (depth > 0) depth--;
+            expr.push_back(d); j++;
+            continue;
+          }
+          if (depth == 0 && (d == ':' || d == '!')) break;
+          expr.push_back(d); j++;
+        }
+        if (j >= spec.size()) { *fs->err = {line, "unmatched '{' in format spec"}; return 0; }
+        char conv = 0;
+        if (spec[j] == '!') {
+          if (j + 1 >= spec.size() || spec[j + 1] == '}' || spec[j + 1] == ':') {
+            *fs->err = {line, "unmatched '{' in format spec"};
+            return 0;
+          }
+          conv = spec[j + 1];
+          if (conv != 'r' && conv != 's' && conv != 'a') {
+            *fs->err = {line, "Unknown conversion specifier"};
+            return 0;
+          }
+          j += 2;
+        }
+        std::string nested;
+        bool has_colon = false;
+        if (j < spec.size() && spec[j] == ':') {
+          has_colon = true;
+          j++;
+          int sdepth = 0;
+          while (j < spec.size()) {
+            char d = spec[j];
+            if (d == '{') { sdepth++; nested.push_back(d); j++; continue; }
+            if (d == '}') {
+              if (sdepth == 0) break;
+              sdepth--; nested.push_back(d); j++;
+              continue;
+            }
+            nested.push_back(d); j++;
+          }
+        }
+        if (j >= spec.size() || spec[j] != '}') {
+          *fs->err = {line, "unmatched '{' in format spec"};
+          return 0;
+        }
+        Node* sub = parse_subexpr(expr, line);
+        if (!sub) return 0;
+        int v = exp(fs, sub);
+        if (err.msg.size()) return 0;
+        if (conv == 'r') {
+          int f = fs->reg();
+          fs->emit(mk_iABC(OP_TOREPR, f, v, 0));
+          v = f;
+          fs->nregs = f + 1;
+        } else if (conv == 's' || conv == 'a') {
+          const char* nm = conv == 's' ? "str" : "ascii";
+          int f = fs->reg();
+          fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c(nm))));
+          fs->emit(mk_iABC(OP_MOVE, f + 1, v, 0));
+          fs->emit(mk_iABC(OP_CALL, f, 2, 0));
+          v = f;
+          fs->nregs = f + 1;
+        } else if (!has_colon) {
+          // 无转换、无规格：CPython 用 format(v, "")
+          int f = fs->reg();
+          fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("format"))));
+          fs->emit(mk_iABC(OP_MOVE, f + 1, v, 0));
+          fs->emit(mk_iABx(OP_LOADK, f + 2, fs->kstr(fs->intern_c(""))));
+          fs->emit(mk_iABC(OP_CALL, f, 2, 0));
+          v = f;
+          fs->nregs = f + 1;
+        }
+        if (has_colon) {
+          int sp = gen_fspec(fs, nested, line);
+          if (err.msg.size()) return 0;
+          int f = fs->reg();
+          fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("format"))));
+          fs->emit(mk_iABC(OP_MOVE, f + 1, v, 0));
+          fs->emit(mk_iABC(OP_MOVE, f + 2, sp, 0));
+          fs->emit(mk_iABC(OP_CALL, f, 3, 0));
+          v = f;
+          fs->nregs = f + 1;
+        }
+        fs->emit(mk_iABC(OP_MOVE, start + cnt, v, 0));
+        cnt++;
+        fs->nregs = start + cnt;
+        i = j + 1;
+        continue;
+      }
+      if (c == '}') {
+        if (i + 1 < spec.size() && spec[i + 1] == '}') { lit.push_back('}'); i += 2; continue; }
+        lit.push_back('}'); i++;
+        continue;
+      }
+      lit.push_back(c);
+      i++;
+    }
+    flush();
+    if (cnt == 0) {
+      fs->emit(mk_iABx(OP_LOADK, dst, fs->kstr(fs->intern_c(""))));
+      fs->nregs = dst + 1;
+      return dst;
+    }
+    fs->emit(mk_iABC(OP_CONCAT, dst, start, start + cnt - 1));
+    fs->nregs = start + cnt;
+    return dst;
+  }
+
   int gen_fstr(FnState* fs, Node* e) {
     int dst = fs->reg();
     int start = dst + 1;
@@ -1499,13 +1644,25 @@ struct Codegen {
           }
         }
         if (part.spec.size()) {
-          int f = fs->reg();
-          fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("format"))));
-          fs->emit(mk_iABC(OP_MOVE, f + 1, v, 0));
-          fs->emit(mk_iABx(OP_LOADK, f + 2, fs->kstr(pyl_str_new(vm, part.spec.data(), (uint32_t)part.spec.size(), false))));
-          fs->emit(mk_iABC(OP_CALL, f, 3, 0));
-          v = f;
-          fs->nregs = f + 1;
+          if (part.spec.find('{') != std::string::npos) {
+            int sp = gen_fspec(fs, part.spec, e->line);
+            if (err.msg.size()) return 0;
+            int f = fs->reg();
+            fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("format"))));
+            fs->emit(mk_iABC(OP_MOVE, f + 1, v, 0));
+            fs->emit(mk_iABC(OP_MOVE, f + 2, sp, 0));
+            fs->emit(mk_iABC(OP_CALL, f, 3, 0));
+            v = f;
+            fs->nregs = f + 1;
+          } else {
+            int f = fs->reg();
+            fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("format"))));
+            fs->emit(mk_iABC(OP_MOVE, f + 1, v, 0));
+            fs->emit(mk_iABx(OP_LOADK, f + 2, fs->kstr(pyl_str_new(vm, part.spec.data(), (uint32_t)part.spec.size(), false))));
+            fs->emit(mk_iABC(OP_CALL, f, 3, 0));
+            v = f;
+            fs->nregs = f + 1;
+          }
         }
         fs->emit(mk_iABC(OP_MOVE, start + cnt, v, 0));
         cnt++;
