@@ -1,0 +1,81 @@
+"""548_doctest — Phase C：doctest 裁剪版。
+
+>>> 1 + 1
+2
+"""
+import doctest
+import os
+import sys
+import unittest
+
+
+def add(a, b):
+    """
+    >>> add(2, 3)
+    5
+    >>> print('x', 1)
+    x 1
+    >>> add(0, 0)
+    0
+    """
+    return a + b
+
+
+def show_list():
+    """
+    >>> show_list()
+    [1, 2, 3]
+    """
+    return [1, 2, 3]
+
+
+def ellipsis_case():
+    """
+    >>> print('hello world')
+    hello ...
+    >>> 1 // 0
+    Traceback (most recent call last):
+    ...
+    ZeroDivisionError: ...
+    """
+    pass
+
+
+r = doctest.testmod(sys.modules[__name__], report=False,
+                    optionflags=doctest.ELLIPSIS)
+print(r.failed, r.attempted)
+
+
+def bad():
+    """
+    >>> bad()
+    2
+    """
+    return 1
+
+
+t = doctest.DocTestParser().get_doctest(bad.__doc__, {}, 'bad', 'x.py', 1)
+rr = doctest.DocTestRunner(optionflags=doctest.ELLIPSIS).run(
+    t, out=lambda s: None)
+print(rr.failed, rr.attempted)
+
+path = os.path.abspath('build/_548_examples.txt')
+f = open(path, 'w')
+f.write('>>> 3 * 4\n12\n>>> print("file")\nfile\n')
+f.close()
+rf = doctest.testfile(path, report=False, optionflags=doctest.ELLIPSIS)
+print(rf.failed, rf.attempted)
+
+clean = 'build/_548_clean.py'
+f = open(clean, 'w')
+f.write("def twice(x):\n    '''\n    >>> twice(3)\n    6\n    '''\n    return 2 * x\n")
+f.close()
+sys.path.append('build')
+import _548_clean
+
+suite = doctest.DocTestSuite(_548_clean, optionflags=doctest.ELLIPSIS)
+count = suite.countTestCases()
+res = unittest.TestResult()
+suite.run(res)
+print(count, res.testsRun, len(res.failures))
+print('DOCTEST OK')
