@@ -372,6 +372,7 @@ enum ExcKind : uint8_t {
   EXC_NOTADIR, EXC_CHILDPROCESS, EXC_PROCESSLOOKUP, EXC_BROKENPIPE, EXC_CONNRESET,
   EXC_CONNABORTED, EXC_CONNREFUSED, EXC_BLOCKINGIO, EXC_TIMEOUT,
   EXC_EOF,       // EOFError（input() 空读）
+  EXC_SYSTEMEXIT, // SystemExit（sys.exit/quit/exit 抛出；顶层转退出码）
   EXC_KIND_COUNT
 };
 
@@ -599,6 +600,8 @@ struct VM {
   void* ext_states;     // 插件私有状态链（.pil 经 api->vm_state_get/set；vm_destroy 释放）
   uint32_t recursion_limit;  // sys.get/setrecursionlimit（记录用；栈上限仍由 PYL_MAX_STACK 把守）
   Value last_exc;            // 最近一次被捕获的异常（sys.exc_info / traceback 现状快照）
+  int exit_code;             // 未捕获 SystemExit 的退出码（pyl_run_function 设置）
+  uint8_t exit_requested;    // 1 = 本次顶层运行因未捕获 SystemExit 结束（REPL 据此退出）
 };
 
 // ---- 核心 API（对象构造 / 值语义） ----
@@ -1064,6 +1067,7 @@ inline void pyl_gc_pause_exit_check(VM& vm, uint32_t depth0, const char* where) 
 // 装载期守护锚：线程级单槽；返回旧锚，供同线程多 VM 嵌套时保存/恢复
 jmp_buf* pyl_set_fatal_anchor(jmp_buf* b);
 Value pyl_make_exc(VM& vm, ExcKind kind, const char* msg);
+[[noreturn]] void pyl_throw_system_exit(VM& vm, Value* args, uint32_t nargs);
 // OSError 带 errno 抛出
 [[noreturn]] void pyl_os_error(VM& vm, int eno, Str* filename = nullptr);
 Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored);

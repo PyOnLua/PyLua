@@ -7,7 +7,7 @@
 #
 # 偏差（docs/已知问题.md）：无 mock / subTest / IsolatedAsyncioTestCase /
 # signal 超时 / discover；TestResult 的 (test, exc_info) 中 exc_info 是
-# sys.exc_info() 文本快照；`main()` 的 exit=True 走 sys.exit（本仓硬退出）。
+# sys.exc_info() 文本快照；`main()` 的 exit=True 抛 SystemExit（未捕获时顶层按 code 退出）。
 # ============================================================================
 import difflib
 import re

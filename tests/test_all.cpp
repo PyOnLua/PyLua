@@ -3915,6 +3915,47 @@ static void test_fatal_anchor_stack() {
   mark("[fanchor] done\n");
 }
 
+// sys.exit/quit/exit：SystemExit 可捕获；未捕获时顶层返回 code 且不打印 traceback
+static void test_sys_exit() {
+  mark("[sysexit] enter\n");
+  VM* vm = vm_create();
+  auto run = [&](const char* s) {
+    return pyl_run_source(*vm, s, (uint32_t)strlen(s), "<sysexit>");
+  };
+  CHECK(run("import sys\nsys.exit(7)\n") == 7);
+  CHECK(vm->exit_requested == 1);
+  CHECK(vm->exit_code == 7);
+  CHECK(run("import sys\nsys.exit()\n") == 0);
+  CHECK(vm->exit_requested == 1);
+  CHECK(vm->exit_code == 0);
+
+  FILE* cap = tmpfile();
+  CHECK(cap != nullptr);
+  if (cap) {
+    FILE* saved = vm->errout;
+    vm->errout = cap;
+    CHECK(run("import sys\nsys.exit('bye')\n") == 1);
+    vm->errout = saved;
+    CHECK(vm->exit_requested == 1);
+    char buf[64];
+    memset(buf, 0, sizeof buf);
+    fseek(cap, 0, SEEK_SET);
+    size_t n = fread(buf, 1, sizeof buf - 1, cap);
+    CHECK(n == 4 && strcmp(buf, "bye\n") == 0);
+    fclose(cap);
+  }
+
+  CHECK(run("import sys\ntry:\n    sys.exit(3)\nexcept SystemExit as e:\n"
+            "    assert e.code == 3\n") == 0);
+  CHECK(vm->exit_requested == 0);
+  CHECK(run("quit()\n") == 0);
+  CHECK(vm->exit_requested == 1);
+  CHECK(run("exit(0)\n") == 0);
+  CHECK(vm->exit_requested == 1);
+  vm_destroy(vm);
+  mark("[sysexit] done\n");
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
@@ -3998,6 +4039,7 @@ int main(int argc, char** argv) {
     {"ctypes_vm_state", test_ctypes_vm_state},
     {"loadlib_vm_cycle", test_loadlib_vm_cycle},
     {"fatal_anchor_stack", test_fatal_anchor_stack},
+    {"sys_exit", test_sys_exit},
   };
   for (const Entry& e : T) {
     bool run = argc <= 1;

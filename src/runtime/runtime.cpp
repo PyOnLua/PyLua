@@ -1833,11 +1833,10 @@ static Value n_input(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return _sb_r;
 }
 
-// quit/exit：sys.exit 同型进程级硬退出（stdlib.cpp sy_exit 同体；CPython site.Quitter 差距同其注记——不可 except 捕获，顶层语义等价）。REPL 主要消费位；无分配先于 exit，无构造窗
+// quit/exit：与 sys.exit 同型——抛出可捕获的 SystemExit（顶层转退出码）；REPL 主要消费位
 static Value n_quit(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  int64_t code = 0;
-  if (nargs >= 1) v_as_int64(vm, vm.co->stack[args_base], &code);  // None/非int → 0
-  exit((int)code);
+  Value* ap = nargs >= 1 ? &vm.co->stack[args_base] : nullptr;
+  pyl_throw_system_exit(vm, ap, nargs >= 1 ? 1u : 0u);
 }
 
 // __exc_match__(cls_or_tuple, exc)：except 子句匹配

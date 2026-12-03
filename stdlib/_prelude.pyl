@@ -131,9 +131,14 @@ class TimeoutError(OSError):
 # FileNotFoundError` 排在任何其它异常前面时，except 子句求值即 NameError（真异常被吞成名字错）。
 # 本块只补类与继承关系（raise/except 匹配、issubclass 即刻生效）。未接线部分：
 #   · native 抛点仍抛基类——OSError 族无 errno/strerror/filename、栈溢出仍是 RuntimeError
-#   · SystemExit / KeyboardInterrupt 仅有类名：sys.exit 仍硬退出、Ctrl+C 仍由进程默认处置
+#   · SystemExit 可被 sys.exit()/quit()/exit() 抛出并捕获；未捕获时顶层转退出码
+#   · KeyboardInterrupt 仅有类名：Ctrl+C 仍由进程默认处置
 class SystemExit(BaseException):
-    pass
+    @property
+    def code(self):
+        if len(self.args) == 1:
+            return self.args[0]
+        return None
 class KeyboardInterrupt(BaseException):
     pass
 class EOFError(Exception):
