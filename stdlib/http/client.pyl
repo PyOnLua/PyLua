@@ -1009,10 +1009,10 @@ class HTTPConnection:
         if _contains_disallowed_url_pchar_re.search(self._tunnel_host):
             raise ValueError('Tunnel host can\'t contain control characters %r'
                              % (self._tunnel_host,))
-        connect = b"CONNECT %s:%d %s\r\n" % (
-            self._wrap_ipv6(self._tunnel_host.encode("idna")),
-            self._tunnel_port,
-            self._http_vsn_str.encode("ascii"))
+        # 本仓 bytes 不支持 % 格式化：按段拼接
+        connect = (b"CONNECT " + self._wrap_ipv6(self._tunnel_host.encode("idna")) +
+                   b":" + str(self._tunnel_port).encode("ascii") +
+                   b" " + self._http_vsn_str.encode("ascii") + b"\r\n")
         headers = [connect]
         for header, value in self._tunnel_headers.items():
             header_bytes = header.encode("latin-1")
@@ -1021,7 +1021,7 @@ class HTTPConnection:
                 raise ValueError('Invalid header name %r' % (header_bytes,))
             if _is_illegal_header_value(value_bytes):
                 raise ValueError('Invalid header value %r' % (value_bytes,))
-            headers.append(b"%s: %s\r\n" % (header_bytes, value_bytes))
+            headers.append(header_bytes + b": " + value_bytes + b"\r\n")
         headers.append(b"\r\n")
         # Making a single send() call instead of one per line encourages
         # the host OS to use a more optimal packet size instead of

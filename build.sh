@@ -232,6 +232,25 @@ fi
   $HASHLIB/md5.c $HASHLIB/sha1.c $HASHLIB/sha256.c $HASHLIB/sha512.c \
   -o build/Lib/_hashlib.pil
 
+# ---- SSL 原生核插件 _ssl.pil（2026-12-03 网络标准库轮）----
+# 不链接 OpenSSL：运行期从 .pil 同目录动态加载 libssl-3*/libcrypto-3*。
+# 开发/测试期按目标架构把 tools/openssl-win-3.5/<arch>/bin 的 DLL 复制到 build/Lib。
+"$CC_" $OPT -shared -fPIC -Isrc src/ext/ssl/ssl_core.c \
+  $([ "$MINGW" = 1 ] && echo "-lws2_32 -lcrypt32" || echo "-ldl") \
+  -o build/Lib/_ssl.pil
+
+# 复制 OpenSSL 运行库（存在才复制；x86 不使用）
+SSL_TOOLS=tools/openssl-win-3.5
+SSL_ARCH=""
+case "$("$CC_" -dumpmachine)" in
+  x86_64*)  SSL_ARCH=x64 ;;
+  aarch64*) SSL_ARCH=arm64 ;;
+esac
+if [ -n "$SSL_ARCH" ] && [ -d "$SSL_TOOLS/$SSL_ARCH/bin" ]; then
+  cp "$SSL_TOOLS/$SSL_ARCH/bin/"libssl-3-*.dll build/Lib/ 2>/dev/null || true
+  cp "$SSL_TOOLS/$SSL_ARCH/bin/"libcrypto-3-*.dll build/Lib/ 2>/dev/null || true
+fi
+
 # ---- expat 原生核插件 pyexpat.pil（2026-12-03 网络标准库轮：xml 底座）----
 # 来源 third_party/expat（CPython 3.15.2 Modules/expat），MANIFEST 锁定；
 # 源集与 CPython PCbuild/pyexpat.vcxproj 一致（xcs/xmlparse/xmlrole/xmltok）。
@@ -371,4 +390,4 @@ done
 # 纯 C、仅含 src/host/pylua_ext.h（公共 ABI）——与宿主零符号耦合；.pil 为约定
 # 扩展名（Windows 下即 dll、POSIX 下即 so，加载器按完整路径不挑扩展名）
 "$CC_" $OPT -shared -fPIC -Isrc tests/ext/testext.c -o build/testext.pil
-echo "== OK: pylua/pyluac/tests/testext.pil + Lib/_ctypes.pil + Lib/_complex.pil + Lib/_hashlib.pil + Lib/_aes_gcm_siv.pil + Lib/_socket.pil + Lib/pyexpat.pil + libpylua.a + $DYLIB + embed-kit =="
+echo "== OK: pylua/pyluac/tests/testext.pil + Lib/_ctypes.pil + Lib/_complex.pil + Lib/_hashlib.pil + Lib/_aes_gcm_siv.pil + Lib/_socket.pil + Lib/_ssl.pil + Lib/pyexpat.pil + libpylua.a + $DYLIB + embed-kit =="

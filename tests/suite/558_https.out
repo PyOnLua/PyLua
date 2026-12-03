@@ -1,0 +1,6 @@
+mode server
+https-get 200 b'GET /abc 0'
+https-post 200 b'POST /post 5'
+urllib 200 b'GET /urllib 0'
+server 3
+HTTPS OK

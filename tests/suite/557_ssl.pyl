@@ -1,0 +1,49 @@
+# 557_ssl — TLS 环回：create_default_context + wrap_socket + 证书读取/转换。
+# CA/服务端证书在 tests/data/ssl；PyOnLua 用 threads，CPython 用 threading。
+import os
+import socket
+import ssl
+
+BASE = os.path.join(os.path.dirname(__file__), '..', 'data', 'ssl')
+CA = os.path.join(BASE, 'ca.pem')
+
+try:
+    import threads
+    _ch = threads.channel(4)
+    _t = threads.spawn('pyl_557_ssl_srv.serve_thread', channels=[_ch])
+    port = threads.recv(_ch)
+
+    def _join():
+        threads.join(_t)
+        print('server 1')
+except ImportError:
+    import importlib
+    import threading
+    _srv = importlib.import_module('pyl_557_ssl_srv')
+    _httpd, port = _srv.make_server()
+    _th = threading.Thread(target=_srv.serve_once, args=(_httpd,))
+    _th.start()
+
+    def _join():
+        _th.join()
+        print('server 1')
+
+print('mode server')
+ctx = ssl.create_default_context(cafile=CA)
+raw = socket.create_connection(('127.0.0.1', port), timeout=3)
+s = ctx.wrap_socket(raw, server_hostname='127.0.0.1')
+s.sendall(b'hello-tls')
+print('tls', s.recv(100))
+print('version', bool(s.version()))
+print('cipher', bool(s.cipher()))
+print('alpn', s.selected_alpn_protocol())
+der = s.getpeercert(True)
+print('der', der[:1] == b'\x30', len(der) > 0)
+pem = ssl.DER_cert_to_PEM_cert(der)
+print('pem', pem.startswith('-----BEGIN CERTIFICATE-----'))
+print('roundtrip', ssl.PEM_cert_to_DER_cert(pem) == der)
+info = s.getpeercert()
+print('cert', isinstance(info, dict), 'subject' in info, 'notAfter' in info)
+s.close()
+_join()
+print('SSL OK')
