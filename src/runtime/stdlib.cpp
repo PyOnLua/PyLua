@@ -536,6 +536,12 @@ static double now_sec() {
 #endif
 }
 static Value tm_time(VM& vm, uint32_t args_base, int nargs, Dict*) { (void)vm; (void)args_base; (void)nargs; return v_dblv(now_sec()); }
+static Value tm_time_ns(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)args_base; (void)nargs;
+  using namespace std::chrono;
+  auto ns = duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count();
+  return pyl_int(vm, (int64_t)ns);
+}
 static Value tm_sleep(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NA1();
   double sec = argd(vm, args_base, 0);
@@ -2707,6 +2713,7 @@ void rt_register_stdlib(VM& vm) {
   // _time：原生内核（Phase A time 拆分——struct_time/strptime/asctime 在 stdlib/time.pyl）
   Module* time = new_module(vm, "_time");
   mod_fn(vm, time, "time", tm_time);
+  mod_fn(vm, time, "time_ns", tm_time_ns);
   mod_fn(vm, time, "clock", tm_clock);
   mod_fn(vm, time, "monotonic", tm_monotonic);
   mod_fn(vm, time, "sleep", tm_sleep);

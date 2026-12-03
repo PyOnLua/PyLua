@@ -1,0 +1,33 @@
+import hmac
+
+print(hmac.new(b'key', b'The quick brown fox jumps over the lazy dog', 'md5').hexdigest())
+
+h = hmac.new(b'key', digestmod='sha256')
+print(h.name, h.digest_size, h.block_size)
+h.update(b'hello ')
+h.update(b'world')
+print(h.hexdigest())
+print(h.digest().hex())
+
+c = h.copy()
+c.update(b'!')
+print(h.hexdigest())
+print(c.hexdigest())
+
+print(hmac.digest(b'key', b'msg', 'sha1').hex())
+print(hmac.compare_digest(b'abc', b'abc'),
+      hmac.compare_digest(b'abc', b'abd'),
+      hmac.compare_digest('abc', 'abc'))
+
+try:
+    hmac.new(b'key')
+except TypeError as e:
+    print(type(e).__name__)
+try:
+    hmac.new('key', b'msg', 'md5')
+except TypeError as e:
+    print(type(e).__name__)
+try:
+    hmac.new(b'key', b'msg', 'no_such_hash')
+except ValueError as e:
+    print(type(e).__name__)

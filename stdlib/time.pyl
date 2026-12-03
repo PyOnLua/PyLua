@@ -5,7 +5,7 @@
 # 偏差：struct_time 兼容既有引擎口径，支持短键字符串下标（g['year']）；CPython 只收
 # 整数/切片。tm_zone 恒 None、tm_gmtoff 恒 0。
 import _time
-from _time import time, clock, monotonic, sleep
+from _time import time, clock, monotonic, sleep, time_ns
 
 _FIELDS = ('tm_year', 'tm_mon', 'tm_mday', 'tm_hour', 'tm_min', 'tm_sec',
            'tm_wday', 'tm_yday', 'tm_isdst')
