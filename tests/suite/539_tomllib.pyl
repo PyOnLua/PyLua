@@ -1,0 +1,38 @@
+# 539_tomllib — TOML 1.0 解析（CPython 3.15 tomllib 接口级移植）。期望输出与
+# CPython 3.15.2 同一脚本逐字节一致。
+import tomllib
+
+doc = '''title = "TOML"
+[owner]
+name = "Tom"
+dob = 1979-05-27T07:32:00Z
+[database]
+ports = [8000, 8001, 8002]
+enabled = true
+ratio = 1.5
+data = { x = 1, y = [1, 2] }
+[[products]]
+name = "Hammer"
+[[products]]
+name = "Nail"
+desc = """multi
+line"""
+s = 'C:\\path'
+'''
+d = tomllib.loads(doc)
+print(sorted(d.keys()))
+print(d['title'], d['owner']['name'], repr(d['owner']['dob']))
+print(d['database']['ports'], d['database']['enabled'], d['database']['ratio'])
+print(d['database']['data'])
+print([p['name'] for p in d['products']])
+print(repr(d['products'][1]['desc']), d['products'][1]['s'])
+print(tomllib.loads('a.b.c = 1')['a']['b']['c'])
+print(tomllib.loads('x = 0x10\ny = 1_000\nz = -0.5e2'))
+print(tomllib.loads('t = 07:32:00')['t'])
+for bad in ('x = ', '[a]\nx = 1\nx = 2\n', 'x = "unterminated'):
+    try:
+        tomllib.loads(bad)
+        print('no-error')
+    except tomllib.TOMLDecodeError:
+        print('error')
+print('TOML OK')

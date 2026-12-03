@@ -1,0 +1,26 @@
+['server'] {'name': 'default'}
+localhost 8080 True
+default/x default
+['host', 'port', 'flag', 'paths', 'name']
+[('name', 'default'), ('host', 'localhost'), ('port', '8080'), ('flag', 'yes'), ('paths', 'default/x')]
+[DEFAULT]
+name = default
+
+[server]
+host = 127.0.0.1
+port = 8080
+flag = yes
+paths = %(name)s/x
+
+[new]
+k = v
+
+
+['a', 'b'] 1
+error
+error
+error
+error
+error
+error
+CONFIGPARSER OK

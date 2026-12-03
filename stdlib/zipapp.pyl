@@ -1,0 +1,153 @@
+# zipapp — 可执行 zip 归档（CPython 3.15 Lib/zipapp.py 接口级移植）
+# 偏差：用 os.walk 代替 pathlib.rglob；main() 为精简 CLI。
+import os
+import shutil
+import stat
+import sys
+import zipfile
+
+__all__ = ['ZipAppError', 'create_archive', 'get_interpreter']
+
+MAIN_TEMPLATE = """\
+# -*- coding: utf-8 -*-
+import {module}
+{module}.{fn}()
+"""
+
+shebang_encoding = 'utf-8' if sys.platform.startswith('win') else 'utf-8'
+
+
+class ZipAppError(ValueError):
+    pass
+
+
+def _write_file_prefix(f, interpreter):
+    if interpreter:
+        f.write(b'#!' + interpreter.encode(shebang_encoding) + b'\n')
+
+
+def _copy_archive(archive, new_archive, interpreter=None):
+    with open(archive, 'rb') as src:
+        first_2 = src.read(2)
+        if first_2 == b'#!':
+            first_2 = b''
+            src.readline()
+        with open(new_archive, 'wb') as dst:
+            _write_file_prefix(dst, interpreter)
+            dst.write(first_2)
+            shutil.copyfileobj(src, dst)
+    if interpreter:
+        os.chmod(new_archive, os.stat(new_archive).st_mode | 0o111)
+
+
+def create_archive(source, target=None, interpreter=None, main=None,
+                   filter=None, compressed=False):
+    source_is_file = False
+    if hasattr(source, 'read') and hasattr(source, 'readline'):
+        source_is_file = True
+    elif os.path.isfile(source):
+        source_is_file = True
+    if source_is_file:
+        _copy_archive(source, target, interpreter)
+        return
+    if not os.path.exists(source):
+        raise ZipAppError("Source does not exist")
+    main_path = os.path.join(source, '__main__.py')
+    has_main = os.path.isfile(main_path)
+    if main and has_main:
+        raise ZipAppError("Cannot specify entry point if the source has __main__.py")
+    if not (main or has_main):
+        raise ZipAppError("Archive has no entry point")
+    main_py = None
+    if main:
+        mod, sep, fn = main.partition(':')
+        parts = mod.split('.')
+        fparts = fn.split('.')
+        mod_ok = True
+        for p in parts:
+            if not p.isidentifier():
+                mod_ok = False
+        fn_ok = True
+        for p in fparts:
+            if not p.isidentifier():
+                fn_ok = False
+        if not (sep == ':' and mod_ok and fn_ok):
+            raise ZipAppError("Invalid entry point: " + main)
+        main_py = MAIN_TEMPLATE.format(module=mod, fn=fn)
+    if target is None:
+        base = source
+        if base.endswith(os.sep):
+            base = base[:-1]
+        target = base + '.pyz'
+    files = []
+    for root, dirs, names in os.walk(source):
+        dirs.sort()
+        names.sort()
+        for name in names:
+            full = os.path.join(root, name)
+            rel = os.path.relpath(full, source)
+            rel = rel.replace(os.sep, '/')
+            if filter is None or filter(rel):
+                files.append((full, rel))
+    if isinstance(target, str) and os.path.abspath(target) in [os.path.abspath(f[0]) for f in files]:
+        raise ZipAppError("The target archive %s overwrites one of the source files." % (target,))
+    compression = zipfile.ZIP_DEFLATED if compressed else zipfile.ZIP_STORED
+    tmp = target + '.zipbody'
+    z = zipfile.ZipFile(tmp, 'w', compression=compression)
+    try:
+        for full, rel in files:
+            z.write(full, rel)
+        if main_py:
+            z.writestr('__main__.py', main_py.encode('utf-8'))
+    finally:
+        z.close()
+    if interpreter:
+        f = open(target, 'wb')
+        try:
+            _write_file_prefix(f, interpreter)
+            src = open(tmp, 'rb')
+            try:
+                shutil.copyfileobj(src, f)
+            finally:
+                src.close()
+        finally:
+            f.close()
+        os.remove(tmp)
+        os.chmod(target, os.stat(target).st_mode | 0o111)
+    else:
+        os.rename(tmp, target)
+
+
+def get_interpreter(archive):
+    with open(archive, 'rb') as f:
+        if f.read(2) == b'#!':
+            line = f.readline()
+            while line[-1:] == b'\n' or line[-1:] == b'\r':
+                line = line[:-1]
+            return line.decode(shebang_encoding)
+    return None
+
+
+def main(args=None):
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--output', '-o', default=None)
+    parser.add_argument('--python', '-p', default=None)
+    parser.add_argument('--main', '-m', default=None)
+    parser.add_argument('--compress', '-c', action='store_true')
+    parser.add_argument('--info', default=False, action='store_true')
+    parser.add_argument('source')
+    ns = parser.parse_args(args)
+    if ns.info:
+        if not os.path.isfile(ns.source):
+            raise SystemExit("Can only get info for an archive file")
+        interpreter = get_interpreter(ns.source)
+        print("Interpreter: {}".format(interpreter or "<none>"))
+        sys.exit(0)
+    if os.path.isfile(ns.source):
+        if ns.output is None:
+            raise SystemExit("In-place editing of archives is not supported")
+        if ns.main:
+            raise SystemExit("Cannot change the main function when copying")
+    create_archive(ns.source, ns.output, interpreter=ns.python, main=ns.main,
+                   compressed=ns.compress)

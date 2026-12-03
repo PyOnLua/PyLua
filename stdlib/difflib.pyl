@@ -1,0 +1,407 @@
+# difflib — 序列/文本差异（CPython 3.15 Lib/difflib.py 接口级移植）
+# ============================================================================
+# Phase B 薄模块。实现 SequenceMatcher（含 autojunk）、Differ、unified_diff、
+# context_diff、get_close_matches、IS_LINE_JUNK/IS_CHARACTER_JUNK。
+# 偏差：ndiff 为精简版（无字符级 '? ' 标记行）；无 HtmlDiff/restore。
+# ============================================================================
+from collections import namedtuple, deque
+
+__all__ = ['SequenceMatcher', 'Differ', 'unified_diff', 'context_diff',
+           'ndiff', 'get_close_matches', 'IS_LINE_JUNK', 'IS_CHARACTER_JUNK']
+
+Match = namedtuple('Match', ['a', 'b', 'size'])
+
+
+def _calculate_ratio(matches, length):
+    if length:
+        return 2.0 * matches / length
+    return 1.0
+
+
+class SequenceMatcher:
+    def __init__(self, isjunk=None, a='', b='', autojunk=True):
+        self.isjunk = isjunk
+        self.a = self.b = None
+        self.autojunk = autojunk
+        self.set_seqs(a, b)
+
+    def set_seqs(self, a, b):
+        self.set_seq1(a)
+        self.set_seq2(b)
+
+    def set_seq1(self, a):
+        if a is self.a:
+            return
+        self.a = a
+        self.matching_blocks = self.opcodes = None
+
+    def set_seq2(self, b):
+        if b is self.b:
+            return
+        self.b = b
+        self.matching_blocks = self.opcodes = None
+        self.fullbcount = None
+        self._chain_b()
+
+    def _chain_b(self):
+        b = self.b
+        self.b2j = {}
+        bjunk = set()
+        if self.isjunk is not None:
+            for elt in b:
+                if self.isjunk(elt):
+                    bjunk.add(elt)
+        self.bjunk = bjunk
+        for i in range(len(b)):
+            elt = b[i]
+            if elt in bjunk:
+                continue
+            self.b2j.setdefault(elt, []).append(i)
+        bpopular = set()
+        if self.autojunk and len(b) >= 200:
+            ntest = len(b) // 100 + 1
+            for elt in list(self.b2j.keys()):
+                if len(self.b2j[elt]) > ntest:
+                    bpopular.add(elt)
+                    del self.b2j[elt]
+        self.bpopular = bpopular
+
+    def find_longest_match(self, alo=0, ahi=None, blo=0, bhi=None):
+        a = self.a
+        b = self.b
+        b2j = self.b2j
+        if ahi is None:
+            ahi = len(a)
+        if bhi is None:
+            bhi = len(b)
+        isbjunk = self.bjunk.__contains__
+        besti = alo
+        bestj = blo
+        bestsize = 0
+        j2len = {}
+        for i in range(alo, ahi):
+            newj2len = {}
+            indices = b2j.get(a[i], ())
+            for j in indices:
+                if j < blo:
+                    continue
+                if j >= bhi:
+                    break
+                k = j2len.get(j - 1, 0) + 1
+                newj2len[j] = k
+                if k > bestsize:
+                    besti = i - k + 1
+                    bestj = j - k + 1
+                    bestsize = k
+            j2len = newj2len
+        while (besti > alo and bestj > blo and
+               isbjunk(b[bestj - 1]) and a[besti - 1] == b[bestj - 1]):
+            besti = besti - 1
+            bestj = bestj - 1
+            bestsize = bestsize + 1
+        while (besti + bestsize < ahi and bestj + bestsize < bhi and
+               isbjunk(b[bestj + bestsize]) and
+               a[besti + bestsize] == b[bestj + bestsize]):
+            bestsize = bestsize + 1
+        while (besti > alo and bestj > blo and
+               a[besti - 1] == b[bestj - 1]):
+            besti = besti - 1
+            bestj = bestj - 1
+            bestsize = bestsize + 1
+        while (besti + bestsize < ahi and bestj + bestsize < bhi and
+               a[besti + bestsize] == b[bestj + bestsize]):
+            bestsize = bestsize + 1
+        return Match(besti, bestj, bestsize)
+
+    def get_matching_blocks(self):
+        if self.matching_blocks is not None:
+            return self.matching_blocks
+        la, lb = len(self.a), len(self.b)
+        queue = deque([(0, la, 0, lb)])
+        matching_blocks = []
+        while queue:
+            alo, ahi, blo, bhi = queue.popleft()
+            i, j, k = self.find_longest_match(alo, ahi, blo, bhi)
+            if k:
+                matching_blocks.append(Match(i, j, k))
+                if alo < i and blo < j:
+                    queue.append((alo, i, blo, j))
+                if i + k < ahi and j + k < bhi:
+                    queue.append((i + k, ahi, j + k, bhi))
+        matching_blocks.sort()
+        i1 = j1 = k1 = 0
+        non_adjacent = []
+        for i2, j2, k2 in matching_blocks:
+            if i1 + k1 == i2 and j1 + k1 == j2:
+                k1 = k1 + k2
+            else:
+                if k1:
+                    non_adjacent.append(Match(i1, j1, k1))
+                i1, j1, k1 = i2, j2, k2
+        if k1:
+            non_adjacent.append(Match(i1, j1, k1))
+        non_adjacent.append(Match(la, lb, 0))
+        self.matching_blocks = non_adjacent
+        return self.matching_blocks
+
+    def get_opcodes(self):
+        if self.opcodes is not None:
+            return self.opcodes
+        i = j = 0
+        opcodes = []
+        for ai, bj, size in self.get_matching_blocks():
+            tag = ''
+            if i < ai and j < bj:
+                tag = 'replace'
+            elif i < ai:
+                tag = 'delete'
+            elif j < bj:
+                tag = 'insert'
+            if tag:
+                opcodes.append((tag, i, ai, j, bj))
+            i = ai + size
+            j = bj + size
+            if size:
+                opcodes.append(('equal', ai, i, bj, j))
+        self.opcodes = opcodes
+        return opcodes
+
+    def get_grouped_opcodes(self, n=3):
+        codes = self.get_opcodes()
+        if not codes:
+            codes = [('equal', 0, 1, 0, 1)]
+        if codes[0][0] == 'equal':
+            tag, i1, i2, j1, j2 = codes[0]
+            codes[0] = (tag, max(i1, i2 - n), i2, max(j1, j2 - n), j2)
+        if codes[-1][0] == 'equal':
+            tag, i1, i2, j1, j2 = codes[-1]
+            codes[-1] = (tag, i1, min(i2, i1 + n), j1, min(j2, j1 + n))
+        nn = n + n
+        group = []
+        for tag, i1, i2, j1, j2 in codes:
+            if tag == 'equal' and i2 - i1 > nn:
+                group.append((tag, i1, min(i2, i1 + n), j1, min(j2, j1 + n)))
+                if group:
+                    yield group
+                group = []
+                i1 = max(i1, i2 - n)
+                j1 = max(j1, j2 - n)
+            group.append((tag, i1, i2, j1, j2))
+        if group and not (len(group) == 1 and group[0][0] == 'equal'):
+            yield group
+
+    def ratio(self):
+        matches = 0
+        for block in self.get_matching_blocks():
+            matches = matches + block[2]
+        return _calculate_ratio(matches, len(self.a) + len(self.b))
+
+    def quick_ratio(self):
+        if self.fullbcount is None:
+            self.fullbcount = {}
+            for elt in self.b:
+                self.fullbcount[elt] = self.fullbcount.get(elt, 0) + 1
+        avail = dict(self.fullbcount)
+        matches = 0
+        for elt in self.a:
+            numb = avail.get(elt, 0)
+            if numb:
+                avail[elt] = numb - 1
+                matches = matches + 1
+        return _calculate_ratio(matches, len(self.a) + len(self.b))
+
+    def real_quick_ratio(self):
+        la = len(self.a)
+        lb = len(self.b)
+        return _calculate_ratio(min(la, lb), la + lb)
+
+
+def get_close_matches(word, possibilities, n=3, cutoff=0.6):
+    if not n > 0:
+        raise ValueError('n must be > 0: %r' % (n,))
+    if not 0.0 <= cutoff <= 1.0:
+        raise ValueError('cutoff must be in [0.0, 1.0]: %r' % (cutoff,))
+    result = []
+    s = SequenceMatcher()
+    s.set_seq2(word)
+    for x in possibilities:
+        s.set_seq1(x)
+        if s.real_quick_ratio() >= cutoff and s.quick_ratio() >= cutoff:
+            ratio = s.ratio()
+            if ratio >= cutoff:
+                result.append((ratio, x))
+    result.sort()
+    result.reverse()
+    return [x for (score, x) in result[:n]]
+
+
+def IS_LINE_JUNK(line, pat=None):
+    if pat is None:
+        pat = ' \t\n\r\x0b\x0c'
+    if not line:
+        return False
+    for ch in line:
+        if ch not in pat:
+            return False
+    return True
+
+
+def IS_CHARACTER_JUNK(ch, ws=' \t'):
+    return ch in ws
+
+
+def _format_range_unified(start, stop):
+    beginning = start + 1
+    length = stop - start
+    if length == 1:
+        return '%d' % (beginning,)
+    if not length:
+        beginning = beginning - 1
+    return '%d,%d' % (beginning, length)
+
+
+def unified_diff(a, b, fromfile='', tofile='', fromfiledate='',
+                 tofiledate='', n=3, lineterm='\n'):
+    started = False
+    for group in SequenceMatcher(None, a, b).get_grouped_opcodes(n):
+        if not started:
+            fromdate = '\t%s' % (fromfiledate,) if fromfiledate else ''
+            todate = '\t%s' % (tofiledate,) if tofiledate else ''
+            yield '--- %s%s%s' % (fromfile, fromdate, lineterm)
+            yield '+++ %s%s%s' % (tofile, todate, lineterm)
+            started = True
+        first, last = group[0], group[-1]
+        file1_range = _format_range_unified(first[1], last[2])
+        file2_range = _format_range_unified(first[3], last[4])
+        yield '@@ -%s +%s @@%s' % (file1_range, file2_range, lineterm)
+        for tag, i1, i2, j1, j2 in group:
+            if tag == 'equal':
+                for line in a[i1:i2]:
+                    yield ' ' + line
+                continue
+            if tag in ('replace', 'delete'):
+                for line in a[i1:i2]:
+                    yield '-' + line
+            if tag in ('replace', 'insert'):
+                for line in b[j1:j2]:
+                    yield '+' + line
+
+
+def _format_range_context(start, stop):
+    beginning = start + 1
+    length = stop - start
+    if not length:
+        beginning = beginning - 1
+    if length <= 1:
+        return '%d' % (beginning,)
+    return '%d,%d' % (beginning, length)
+
+
+def context_diff(a, b, fromfile='', tofile='', fromfiledate='',
+                 tofiledate='', n=3, lineterm='\n'):
+    prefix = dict(equal='  ', replace='! ', delete='- ', insert='+ ')
+    started = False
+    for group in SequenceMatcher(None, a, b).get_grouped_opcodes(n):
+        if not started:
+            started = True
+            fromdate = '\t%s' % (fromfiledate,) if fromfiledate else ''
+            todate = '\t%s' % (tofiledate,) if tofiledate else ''
+            yield '*** %s%s%s' % (fromfile, fromdate, lineterm)
+            yield '--- %s%s%s' % (tofile, todate, lineterm)
+        first, last = group[0], group[-1]
+        yield '***************' + lineterm
+        file1_range = _format_range_context(first[1], last[2])
+        yield '*** %s ****%s' % (file1_range, lineterm)
+        for tag, i1, i2, j1, j2 in group:
+            if tag != 'insert':
+                for line in a[i1:i2]:
+                    yield prefix[tag] + line
+        file2_range = _format_range_context(first[3], last[4])
+        yield '--- %s ----%s' % (file2_range, lineterm)
+        for tag, i1, i2, j1, j2 in group:
+            if tag != 'delete':
+                for line in b[j1:j2]:
+                    yield prefix[tag] + line
+
+
+class Differ:
+    def __init__(self, linejunk=None, charjunk=IS_CHARACTER_JUNK):
+        self.linejunk = linejunk
+        self.charjunk = charjunk
+
+    def compare(self, a, b):
+        cruncher = SequenceMatcher(self.linejunk, a, b)
+        for tag, alo, ahi, blo, bhi in cruncher.get_opcodes():
+            if tag == 'replace':
+                for line in self._fancy_replace(a, alo, ahi, b, blo, bhi):
+                    yield line
+            elif tag == 'delete':
+                for line in self._dump('- ', a, alo, ahi):
+                    yield line
+            elif tag == 'insert':
+                for line in self._dump('+ ', b, blo, bhi):
+                    yield line
+            elif tag == 'equal':
+                for line in self._dump('  ', a, alo, ahi):
+                    yield line
+
+    def _dump(self, tag, x, lo, hi):
+        for i in range(lo, hi):
+            yield tag + x[i]
+
+    def _plain_replace(self, a, alo, ahi, b, blo, bhi):
+        for line in self._dump('- ', a, alo, ahi):
+            yield line
+        for line in self._dump('+ ', b, blo, bhi):
+            yield line
+
+    def _fancy_replace(self, a, alo, ahi, b, blo, bhi):
+        best_ratio = 0.74
+        cutoff = 0.75
+        cruncher = SequenceMatcher(self.charjunk)
+        for j in range(blo, bhi):
+            bj = b[j]
+            cruncher.set_seq2(bj)
+            for i in range(alo, ahi):
+                ai = a[i]
+                if ai == bj:
+                    if best_ratio < 1.0:
+                        best_ratio = 1.0
+                        best_i = i
+                        best_j = j
+                else:
+                    cruncher.set_seq1(ai)
+                    if (cruncher.real_quick_ratio() > best_ratio and
+                            cruncher.quick_ratio() > best_ratio and
+                            cruncher.ratio() > best_ratio):
+                        best_ratio = cruncher.ratio()
+                        best_i = i
+                        best_j = j
+        if best_ratio < cutoff:
+            yield from self._plain_replace(a, alo, ahi, b, blo, bhi)
+            return
+        yield from self._fancy_helper(a, alo, best_i, b, blo, best_j)
+        aelt = a[best_i]
+        belt = b[best_j]
+        if aelt != belt:
+            yield from self._qformat(aelt, belt)
+        yield from self._fancy_helper(a, best_i + 1, ahi, b, best_j + 1, bhi)
+
+    def _fancy_helper(self, a, alo, ahi, b, blo, bhi):
+        if alo < ahi:
+            if blo < bhi:
+                yield from self._fancy_replace(a, alo, ahi, b, blo, bhi)
+            else:
+                yield from self._dump('- ', a, alo, ahi)
+        elif blo < bhi:
+            yield from self._dump('+ ', b, blo, bhi)
+
+    def _qformat(self, aline, bline, atags=None, btags=None):
+        # 精简：无字符级 '? ' 标记，直接按替换输出
+        yield '- ' + aline
+        yield '+ ' + bline
+
+
+def ndiff(a, b, linejunk=None, charjunk=IS_CHARACTER_JUNK):
+    # 精简版：复用 Differ 的逐行比较（不含字符级 '? ' 标记行）
+    return Differ(linejunk, charjunk).compare(a, b)

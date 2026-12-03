@@ -1,0 +1,36 @@
+# getpass — 终端口令读取（CPython 3.15 Lib/getpass.py 接口级移植）
+# 偏差：不关闭终端回显（无 termios/msvcrt 底座），默认从 sys.stdin 读一行。
+import os
+import sys
+
+__all__ = ['getpass', 'getuser']
+
+
+def getuser():
+    for name in ('LOGNAME', 'USER', 'LNAME', 'USERNAME'):
+        user = os.environ.get(name)
+        if user:
+            return user
+    return ''
+
+
+def getpass(prompt='Password: ', stream=None):
+    if stream is None:
+        stream = sys.stdout
+    if stream is not None:
+        stream.write(prompt)
+        try:
+            stream.flush()
+        except Exception:
+            pass
+    line = sys.stdin.readline()
+    if line == '':
+        raise EOFError
+    if line[-1:] == '\n':
+        line = line[:-1]
+    if line[-1:] == '\r':
+        line = line[:-1]
+    return line
+
+
+fallback_getpass = getpass

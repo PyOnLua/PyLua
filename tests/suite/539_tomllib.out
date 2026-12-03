@@ -1,0 +1,13 @@
+['database', 'owner', 'products', 'title']
+TOML Tom datetime.datetime(1979, 5, 27, 7, 32, tzinfo=datetime.timezone.utc)
+[8000, 8001, 8002] True 1.5
+{'x': 1, 'y': [1, 2]}
+['Hammer', 'Nail']
+'multi\nline' C:\path
+1
+{'x': 16, 'y': 1000, 'z': -50.0}
+07:32:00
+error
+error
+error
+TOML OK

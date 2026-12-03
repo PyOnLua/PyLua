@@ -1,0 +1,19 @@
+# 537_difflib — SequenceMatcher/Differ/unified_diff/context_diff/
+# get_close_matches（CPython 3.15 接口级移植；ndiff 为精简版）。期望输出与
+# CPython 3.15.2 同一脚本逐字节一致。
+import difflib
+
+a = ['one\n', 'two\n', 'three\n', 'four\n', 'five\n']
+b = ['one\n', 'TWO\n', 'three\n', 'four\n', 'six\n']
+s = difflib.SequenceMatcher(None, a, b)
+print([(m.a, m.b, m.size) for m in s.get_matching_blocks()])
+print(s.get_opcodes())
+print(round(s.ratio(), 12), round(s.quick_ratio(), 12), round(s.real_quick_ratio(), 12))
+print(list(s.get_grouped_opcodes(1)))
+print(''.join(difflib.unified_diff(a, b, 'a.txt', 'b.txt', n=1)))
+print(''.join(difflib.context_diff(a, b, 'a.txt', 'b.txt', n=1)))
+print(list(difflib.Differ().compare(['a\n', 'b\n', 'c\n'], ['a\n', 'B\n', 'c\n'])))
+print(difflib.get_close_matches('appel', ['ape', 'apple', 'peach', 'puppy']))
+print(difflib.SequenceMatcher(None, 'abcd', 'bcde').ratio())
+print([line for line in difflib.unified_diff([], [])])
+print('DIFFLIB OK')
