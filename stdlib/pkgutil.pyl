@@ -1,0 +1,145 @@
+# pkgutil —— 包/模块枚举（Phase C 最小面，纯脚本）
+# ============================================================================
+# 覆盖：ModuleInfo / iter_modules / walk_packages / extend_path / get_importer /
+# iter_importers / resolve_name。
+#
+# 偏差（docs/已知问题.md）：无 read_code/get_data（无 marshal/loader）；
+# 无 zipimport 遍历（.plz 路径按普通目录处理）；get_importer 只返回本地
+# _FileFinder；本仓包 __path__ 是 str，遍历前统一归一为 list。
+# ============================================================================
+import os
+import sys
+from collections import namedtuple
+
+import importlib
+
+ModuleInfo = namedtuple('ModuleInfo', 'module_finder name ispkg')
+
+_SOURCE = ('.pyl', '.py')
+_BYTECODE = ('.plc',)
+_EXT = ('.pil',)
+
+
+class _FileFinder:
+    """sys.path 目录的极简 finder：只提供 iter_modules（无 loader/spec）。"""
+
+    def __init__(self, path):
+        self.path = path
+
+    def iter_modules(self, prefix=''):
+        try:
+            names = sorted(os.listdir(self.path))
+        except OSError:
+            return
+        seen = {}
+        for entry in names:
+            full = os.path.join(self.path, entry)
+            if os.path.isdir(full):
+                is_pkg = False
+                for suf in _SOURCE + _BYTECODE:
+                    if os.path.isfile(os.path.join(full, '__init__' + suf)):
+                        is_pkg = True
+                        break
+                if is_pkg:
+                    yield ModuleInfo(self, prefix + entry, True)
+                continue
+            for suf in _SOURCE + _BYTECODE + _EXT:
+                if entry.endswith(suf):
+                    base = entry[:-len(suf)]
+                    if base == '__init__':
+                        break
+                    if base and base not in seen:
+                        seen[base] = True
+                        yield ModuleInfo(self, prefix + base, False)
+                    break
+
+
+def get_importer(path_item):
+    cache = sys.path_importer_cache
+    if path_item in cache:
+        return cache[path_item]
+    imp = _FileFinder(path_item) if os.path.isdir(path_item) else None
+    cache[path_item] = imp
+    return imp
+
+
+def iter_importers(fullname=''):
+    for item in sys.path:
+        imp = get_importer(item)
+        if imp is not None:
+            yield imp
+
+
+def iter_modules(path=None, prefix=''):
+    if path is None:
+        path = sys.path
+    elif isinstance(path, str):
+        path = [path]
+    for item in path:
+        imp = get_importer(item)
+        if imp is None:
+            continue
+        for info in imp.iter_modules(prefix):
+            yield info
+
+
+def walk_packages(path=None, prefix='', onerror=None):
+    if path is None:
+        path = sys.path
+    for info in iter_modules(path, prefix):
+        yield info
+        if info.ispkg:
+            try:
+                __import__(info.name)
+            except ImportError:
+                if onerror is not None:
+                    onerror(info.name)
+                continue
+            except Exception:
+                if onerror is not None:
+                    onerror(info.name)
+                    continue
+                raise
+            mod = sys.modules.get(info.name, None)
+            p = getattr(mod, '__path__', None) if mod is not None else None
+            if p:
+                if isinstance(p, str):
+                    p = [p]
+                for sub in walk_packages(p, info.name + '.', onerror):
+                    yield sub
+
+
+def extend_path(path, name):
+    """把 sys.path 上同名包目录（含 *.pkg 清单）并入 path；返回 path。"""
+    if not isinstance(path, list):
+        path = list(path)
+    pname = name.split('.')[-1]
+    for item in sys.path:
+        if not isinstance(item, str):
+            continue
+        subdir = os.path.join(item, pname)
+        if os.path.isdir(subdir):
+            ok = False
+            for suf in _SOURCE + _BYTECODE:
+                if os.path.isfile(os.path.join(subdir, '__init__' + suf)):
+                    ok = True
+                    break
+            if ok and subdir not in path:
+                path.append(subdir)
+        pkgfile = os.path.join(item, pname + '.pkg')
+        if os.path.isfile(pkgfile):
+            try:
+                f = open(pkgfile, 'r', encoding='utf-8')
+                for line in f.read().splitlines():
+                    line = line.strip()
+                    if line and not line.startswith('#'):
+                        full = os.path.join(item, line)
+                        if full not in path:
+                            path.append(full)
+                f.close()
+            except OSError:
+                pass
+    return path
+
+
+resolve_name = importlib.resolve_name

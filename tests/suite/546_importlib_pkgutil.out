@@ -1,0 +1,12 @@
+helper
+helper
+demo
+demo
+demo.helper
+None
+v1
+v2 reloadmod
+[('demo', True), ('reloadmod', False)]
+['demo', 'demo.helper', 'demo.inner', 'reloadmod']
+ep True
+IMPORTLIB_PKGUTIL OK
