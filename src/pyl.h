@@ -1073,6 +1073,7 @@ Value pyl_make_exc(VM& vm, ExcKind kind, const char* msg);
 Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored);
 Coroutine* pyl_new_coroutine(VM& vm, Value func, List* args);
 Coroutine* pyl_new_coroutine_tmp(VM& vm, Value func, List* args);
+void pyl_gen_close_for_gc(VM& vm, Coroutine* co);  // GC 终结：执行 finally（静默吞异常）
 Value pyl_arith(VM& vm, Op op, Value a, Value b);
 Value pyl_arith_inplace(VM& vm, Op op, Value a, Value b);
 Value pyl_unary(VM& vm, Op op, Value a);
