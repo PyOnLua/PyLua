@@ -98,7 +98,7 @@
 ### 5.3 `.pil` 的固有限制（写入文档，实施时必须遵守）
 
 - 单文件 `embed` 构建**不内嵌 `.pil`**（`build.sh` 只内嵌脚本标准库；`_ctypes.pil` 同款限制）。
-- 每平台单独构建/签名；插件 ABI 当前为 v6（`pyl_ApiV1` 59 槽；v5 追加 `new_tuple/new_set/new_exception/raise_exception/barrier` 与迭代槽 `getiter/iternext`；v6 追加 asyncio 事件桥 8 槽与通用 8 槽），扩展只能向后兼容尾加。C++ 插件可选薄封装 `src/host/pylua_ext.hpp`（见 `插件C++封装.md`）。
+- 每平台单独构建/签名；插件 ABI 当前为 v6（`pyl_ApiV1` 60 槽；v5 追加 `new_tuple/new_set/new_exception/raise_exception/barrier` 与迭代槽 `getiter/iternext`；v6 追加 asyncio 事件桥 9 槽与通用 8 槽），扩展只能向后兼容尾加。C++ 插件可选薄封装 `src/host/pylua_ext.hpp`（见 `插件C++封装.md`）。
 - 插件对象（v5）：每个 `pyl_obj_hooks` 对应真类型（`type`/`isinstance`/类属性），支持 `getattr/setattr/free` 与 `mark/iter/next/len/getitem/contains/call/repr` 钩子、`PYL_OBJ_ALLOW_ATTRS` 脚本属性字典；**仍不支持** `setitem`/`delitem`/`hash`/`eq`/比较、原生句柄代理子类与从 C 造类（见 `已知问题.md` §3.4）。
 - v1–v4 插件继续按 `struct_size` 兼容加载；旧 `[value, error]` 列表错误约定冻结，v5 新代码统一抛真实异常。
 - 宿主分配的指针不能交给插件 `free`（反之亦然）；`.pil` DLL 有自己的 CRT。
