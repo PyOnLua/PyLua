@@ -87,12 +87,24 @@ struct FinallyCtx {
   int loop_depth = 0;     // 压栈时的循环嵌套深度（fs->loops.size）：break/continue 只内联本循环内的层
 };
 
-// 寄存器水位：v 当前值，peak 历史高点（maxstack 依据——语句间复位不丢失高点）
+// 寄存器水位：v 当前值，peak 历史高点（maxstack 依据——语句间复位不丢失高点），
+// session 当前语句块内的峰值（语句结束按 [base, session) 清死槽；嵌套语句保存/恢复）
 struct RegWater {
   int v = 0, peak = 0;
+  int session = 0;
   operator int() const { return v; }
-  RegWater& operator=(int x) { v = x; if (x > peak) peak = x; return *this; }
-  int operator++(int) { int r = v++; if (v > peak) peak = v; return r; }
+  RegWater& operator=(int x) {
+    v = x;
+    if (x > peak) peak = x;
+    if (x > session) session = x;
+    return *this;
+  }
+  int operator++(int) {
+    int r = v++;
+    if (v > peak) peak = v;
+    if (v > session) session = v;
+    return r;
+  }
 };
 
 constexpr int GEN_MAX_DEPTH = 2000;
@@ -2936,7 +2948,27 @@ struct Codegen {
   }
 
   // ============ 语句 ============
+  // 语句边界清死槽（2026-12-04）：表达式临时寄存器在语句结束后不再被读取，但模块/
+  // 常驻函数帧的寄存器窗在帧存活期内一直是 GC 根——已弃的大对象/生成器会被最后一个
+  // 临时槽钉住到帧结束。这里在每条语句结束时把 [base, session) 的临时寄存器清
+  // VAL_NONE：base 是进入语句时的分配器水位（其下是 locals/外层构造状态），
+  // session 是本语句内水位峰值。只清死槽，不动活值；钉住范围从"整个帧生命周期"
+  // 缩到"一条语句"。
   void stmt(FnState* fs, Node* n) {
+    if (!n) return;
+    int base = fs->nregs;
+    int saved_session = fs->nregs.session;
+    fs->nregs.session = base;
+    stmt_core(fs, n);
+    int top = fs->nregs.session;
+    if (top > base && err.msg.empty()) {
+      for (int r = base; r < top; r++) fs->emit(mk_iABC(OP_LOADNIL, r, 0, 0));
+    }
+    fs->nregs.v = base;
+    fs->nregs.session = saved_session;
+  }
+
+  void stmt_core(FnState* fs, Node* n) {
     if (!n || err.msg.size()) return;
     GenGuard gg(stmt_depth, &err, n->line);  // elif 链等按树深递归——护栏见 GenGuard
     if (!gg.ok) return;

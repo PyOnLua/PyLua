@@ -1,0 +1,38 @@
+# 583_reg_dead_slot — 语句边界清临时寄存器(2026-12-04)。
+# 模块/常驻帧的寄存器窗口在帧存活期内一直是 GC 根；表达式临时值在语句结束后
+# 已死却仍占着寄存器，会把大对象/丢弃的生成器钉到帧结束。本用例锁定：模块级
+# 丢弃的挂起生成器与普通对象在 gc.collect() 后回收（挂起生成器执行 finally），
+# 同时全局存活的生成器跨回收不受影响。函数作用域既有口径见 453/454。
+import gc
+import weakref
+
+log = []
+
+def gen():
+    try:
+        yield bytearray(1024)
+        yield 2
+    finally:
+        log.append('finally')
+
+g = gen()
+next(g)
+rg = weakref.ref(g)
+del g
+gc.collect()
+print('gen', rg() is None)
+print('log', log)
+
+class Box:
+    pass
+
+box = Box()
+rb = weakref.ref(box)
+del box
+gc.collect()
+print('obj', rb() is None)
+
+g2 = gen()
+next(g2)
+gc.collect()
+print('live', next(g2))

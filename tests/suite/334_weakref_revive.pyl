@@ -34,7 +34,9 @@ gc.collect()
 # ② 弱回调复活的 referent 所持有的弱引用：回收后 w() 得 None
 b, w = make_b()
 del b
-del w
+# 2026-12-04 语句边界清寄存器后：w 若也 del，则弱引用本体先于 referent 不可达，
+# 本引擎（与 CPython 不同）不为将死的弱引用本体排回调——保留 w 以测"referent 死、
+# 弱引用活"的回调复活路径（本用例语义本体）。
 gc.collect()
 gc.collect()
 print('3:', keep[0]() if keep else 'no cb')
