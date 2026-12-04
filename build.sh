@@ -294,6 +294,30 @@ if [ -n "$MADB_ARCH" ] && [ -f "$MADB_TOOLS/$MADB_ARCH/libmariadb.dll" ]; then
   fi
 fi
 
+# ---- PostgreSQL 原生核插件 _psycopg.pil（2026-12-04 psycopg 驱动轮）----
+# 不链接 libpq：运行期动态加载（Windows: .pil/exe 同目录 libpq.dll；macOS:
+# libpq.dylib / libpq.5.dylib；POSIX: libpq.so.5 / libpq.so）。Windows 开发/测试期
+# 按目标架构把 tools/postgresql-win/<arch>/ 下的 libpq.dll 及其非系统依赖
+# libintl-8.dll、libiconv-2.dll 复制到 build/Lib（与 .pil 同目录；该目录 .gitignore）。
+# libpq 的 libssl/libcrypto 依赖复用上面 _ssl 步骤复制的 tools/openssl-win-3.5（同名
+# DLL，不能两份都拷）。手写 ABI 的校验程序见 tests/ext/psycopg_abi_{check,proto}.c
+# （开发机单独编译，不进构建）。
+"$CC_" $OPT -shared -fPIC -Isrc src/ext/psycopg/psycopg_core.c src/ext/psycopg/psycopg_conn.c \
+  src/ext/psycopg/psycopg_result.c src/ext/psycopg/psycopg_cancel.c \
+  $([ "$MINGW" = 1 ] && echo "" || echo "-ldl") \
+  -o build/Lib/_psycopg.pil
+PG_TOOLS=tools/postgresql-win
+PG_ARCH=""
+case "$("$CC_" -dumpmachine)" in
+  x86_64*)  PG_ARCH=x64 ;;
+  aarch64*) PG_ARCH=arm64 ;;
+esac
+if [ -n "$PG_ARCH" ]; then
+  for f in libpq.dll libintl-8.dll libiconv-2.dll; do
+    if [ -f "$PG_TOOLS/$PG_ARCH/$f" ]; then cp "$PG_TOOLS/$PG_ARCH/$f" build/Lib/; fi
+  done
+fi
+
 # ---- expat 原生核插件 pyexpat.pil（2026-12-03 网络标准库轮：xml 底座）----
 # 来源 third_party/expat（CPython 3.15.2 Modules/expat），MANIFEST 锁定；
 # 源集与 CPython PCbuild/pyexpat.vcxproj 一致（xcs/xmlparse/xmlrole/xmltok）。
@@ -437,4 +461,4 @@ done
 # C++ 插件门禁：仅含公共 ABI 头 + 可选薄封装 pylua_ext.hpp
 # （PinGuard / RootScope / IterGuard / RawBufOwner / CxxGuard 与 getiter/iternext 槽）
 "$CXX" $CXXFLAGS -shared -fPIC -Isrc tests/ext/testcxx.cpp -o build/testcxx.pil
-echo "== OK: pylua/pyluac/tests/testext.pil + build/testcxx.pil + Lib/_ctypes.pil + Lib/_complex.pil + Lib/_hashlib.pil + Lib/_aes_gcm_siv.pil + Lib/_socket.pil + Lib/_ssl.pil + Lib/pyexpat.pil + Lib/_sqlite3.pil + Lib/_mariadb.pil + libpylua.a + $DYLIB + embed-kit =="
+echo "== OK: pylua/pyluac/tests/testext.pil + build/testcxx.pil + Lib/_ctypes.pil + Lib/_complex.pil + Lib/_hashlib.pil + Lib/_aes_gcm_siv.pil + Lib/_socket.pil + Lib/_ssl.pil + Lib/pyexpat.pil + Lib/_sqlite3.pil + Lib/_mariadb.pil + Lib/_psycopg.pil + libpylua.a + $DYLIB + embed-kit =="

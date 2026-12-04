@@ -27,4 +27,5 @@ __pycache__/
 tools/openssl-win-3.5/
 tools/sqlite3-win/
 tools/mariadb-win/
+tools/postgresql-win/
 
