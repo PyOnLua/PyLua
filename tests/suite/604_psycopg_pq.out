@@ -1,0 +1,35 @@
+load True True True
+types ['PGconn', 'PGresult', 'PGcancel', 'PGcancelConn']
+module db.drivers.psycopg.pq db.drivers.psycopg.pq
+parse [b'application_name', b'dbname', b'host', b'port', b'user'] 7 b'PGHOST' b'5432' b'd b' b'a=b'
+parse-error OperationalError TypeError TypeError TypeError
+defaults True b'PGHOST' b'PGPORT' b'PGUSER' b'PGDATABASE' 7
+escape b"x''y" b'a\\\\001b' b'\\\\000' b'A\x00' True
+escape-buf b"q''z" b"m''v" b'' b'' b'A\x00'
+escape-errors OperationalError OperationalError TypeError TypeError
+bad-conn 1 4 True OperationalError: the connection is lost 0 0 None None None 0
+bad-exec OperationalError OperationalError OperationalError
+bad-ops ['OperationalError', 'OperationalError', 'OperationalError', 'OperationalError', 'OperationalError', 'OperationalError', 'OperationalError', 'OperationalError', 'OperationalError', 'OperationalError', 'OperationalError', 'OperationalError', 'OperationalError', 'OperationalError']
+bad-ops-arg-errors ['TypeError', 'ValueError', 'ValueError', 'TypeError', 'TypeError', 'TypeError', 'ValueError', 'TypeError', 'OperationalError']
+bad-ops-17 True
+pipeline True
+bad-escape b"'it''s'" b'"a b"' b"x''y" b'a\\\\000b' b'A\x00'
+get-cancel OperationalError: couldn't create cancel object
+cancel-conn PGcancelConn 1 None b'' OperationalError: cancel connection not opened OperationalError OperationalError 0
+cancel-conn-finished 1 b'' OperationalError: the cancel connection is closed ['OperationalError: the cancel connection is closed', 'OperationalError: the cancel connection is closed', 'OperationalError: the cancel connection is closed', 'OperationalError: the cancel connection is closed'] AttributeError AttributeError
+finished 1 4 b'' 0 0 0 b'' b'' b'' b'' b'' b'' b''
+finished-flags False False False False 0 0 0 [] True 1
+finished-ops ['OperationalError: the connection is closed', 'OperationalError: the connection is closed', 'OperationalError: the connection is closed', 'OperationalError: the connection is closed', 'OperationalError: the connection is closed', 'OperationalError: the connection is closed', 'OperationalError: the connection is closed', 'OperationalError: the connection is closed', 'OperationalError: the connection is closed', 'OperationalError: the connection is closed', 'OperationalError: the connection is closed', 'OperationalError: the connection is closed', 'OperationalError: the connection is closed', 'OperationalError: the connection is closed', 'OperationalError: the connection is closed', 'OperationalError: the connection is closed', 'OperationalError: the connection is closed', 'OperationalError: the connection is closed', 'OperationalError: the connection is closed', 'OperationalError: the connection is closed', 'OperationalError: the connection is closed']
+connect-start 0 1 True
+result 1 0 0 0 0 0 None True True None
+result-repr <db.drivers.psycopg.pq.PGresult [COMMAND_OK]
+result-attrs 1 b'a' b'a' 0 2 1 23 4 -1
+result-range ValueError ValueError ValueError ValueError ValueError ValueError
+result-type-errors TypeError TypeError TypeError TypeError TypeError TypeError TypeError AttributeError
+result-cleared None True True ProgrammingError: the result has been cleared
+ping 2 3
+nonblocking 0 OperationalError 0 TypeError AttributeError AttributeError
+handler True 42
+handler-none None 7
+classmethod PGconn
+done

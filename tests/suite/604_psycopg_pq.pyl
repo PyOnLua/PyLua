@@ -1,0 +1,237 @@
+# 604_psycopg_pq —— psycopg 原生层 _psycopg.pil（上游 psycopg.pq 那一层）的离线用例
+# ----------------------------------------------------------------------------------
+# 需要 libpq（Windows: build/Lib/libpq.dll，构建时从 tools/postgresql-win/<arch>/ 复制），
+# 不需要数据库服务器：连接类断言全部用保证解析失败的主机名 nonexistent.invalid（RFC 6761）。
+# 输出只含与 libpq 版本、操作系统无关的事实：报错只取类名与本层/上游的固定文案前缀，不含
+# libpq 的消息文本；libpq ≥ 17 才有的入口按 libversion() 门控后折算成一个布尔。
+# 约定同 pq 层：文本一律 bytes；已 finish 的连接 status 为 BAD、只读事实照常可读，操作抛
+# OperationalError("the connection is closed")。PGcancel 的对象方法需要有真连接，由 tests/db
+# 的联调用例覆盖。
+import gc
+import _psycopg
+from db import dbapi
+
+if not _psycopg.available():
+    raise SystemExit("604 需要 libpq: " + _psycopg.load_error())
+
+
+def etype(fn, *args):
+    try:
+        fn(*args)
+    except Exception as e:
+        return type(e).__name__
+    return "no-error"
+
+
+def what(fn, *args):
+    """抛出则返回 "类名: 文案"，否则 "no-error"——只用于文案固定的报错。"""
+    try:
+        fn(*args)
+    except Exception as e:
+        return type(e).__name__ + ": " + str(e)
+    return "no-error"
+
+
+def raised(fn, prefix, *args):
+    """fn(*args) 须抛出且文案以 prefix 开头：是 → 类名；否 → 带出实际类名与文案开头。"""
+    try:
+        fn(*args)
+    except Exception as e:
+        if str(e).startswith(prefix):
+            return type(e).__name__
+        return type(e).__name__ + "<" + str(e)[0:30] + ">"
+    return "no-error"
+
+
+def make_handler(tag):
+    def h(res=None):
+        return tag
+    return h
+
+
+# ---- 加载器与导出类型
+print("load", _psycopg.available() == 1, _psycopg.libversion() >= 100000, _psycopg.load_error() == "")
+t_conn = _psycopg.PGconn
+t_res = _psycopg.PGresult
+print("types", [t.__name__ for t in (t_conn, t_res, _psycopg.PGcancel, _psycopg.PGcancelConn)])
+print("module", t_conn.__module__, t_res.__module__)
+
+# ---- conninfo
+d = {}
+for o in _psycopg.conninfo_parse(b"host=localhost port=5433 user=x dbname='d b' application_name='a=b'"):
+    d[o[0]] = o
+print("parse", sorted([k for k in d if d[k][3] is not None]), len(d[b"host"]),
+      d[b"host"][1], d[b"port"][2], d[b"dbname"][3], d[b"application_name"][3])
+print("parse-error", etype(_psycopg.conninfo_parse, b"host=localhost bogus"),
+      etype(_psycopg.conninfo_parse, 5), etype(_psycopg.connect), etype(_psycopg.ping, 5))
+dflt = {}
+for o in _psycopg.conninfo_get_defaults():
+    dflt[o[0]] = o
+print("defaults", len(dflt) > 30, dflt[b"host"][1], dflt[b"port"][1], dflt[b"user"][1],
+      dflt[b"dbname"][1], len(dflt[b"host"]))
+
+# ---- 转义：无连接时只有 string / bytea / unescape 可用（literal / identifier 必须有连接）。
+# PQescapeBytea 的输出是给服务器端 bytea 输入函数看的（控制字节 → \\ooo），对 PQunescapeBytea
+# 不保证往返，所以往返只用纯可打印字节验证
+print("escape", _psycopg.escape_string(b"x'y"), _psycopg.escape_bytea(b"a\x01b"),
+      _psycopg.escape_bytea(b"\x00"), _psycopg.unescape_bytea(b"\\x41000"),
+      _psycopg.unescape_bytea(_psycopg.escape_bytea(b"AB")) == b"AB")
+print("escape-buf", _psycopg.escape_string(bytearray(b"q'z")), _psycopg.escape_string(memoryview(b"m'v")),
+      _psycopg.escape_string(b""), _psycopg.escape_bytea(bytearray()), _psycopg.unescape_bytea(b"\\x41000"))
+print("escape-errors", etype(_psycopg.escape_literal, b"x"), etype(_psycopg.escape_identifier, b"x"),
+      etype(_psycopg.escape_string, 5), etype(_psycopg.escape_bytea, None))
+
+# ---- 连接失败：返回 BAD 状态的连接而不是抛错（同上游 pq.PGconn.connect）
+c = _psycopg.connect(b"host=nonexistent.invalid connect_timeout=1")
+print("bad-conn", c.status, c.transaction_status, bool(c.error_message),
+      what(getattr, c, "socket"), c.backend_pid, c.protocol_version, c.parameter_status(b"x"),
+      c.take_notify(), c.get_result(), c.is_busy())
+print("bad-exec", raised(c.exec_, "executing query failed: ", b"select 1"),
+      raised(c.send_query, "sending query failed: ", b"select 1"),
+      raised(c.send_query_params, "sending query and params failed: ", b"select $1", [], None, None, 0))
+# 各入口的参数编组：连接是坏的，但编组代码在 libpq 调用之前跑完，失败文案各入口固定
+print("bad-ops", [
+    raised(c.exec_params, "executing query failed: ", b"select $1", [b"7", None], [23, 23], [0, 1], 1),
+    raised(c.exec_params, "executing query failed: ", b"select $1::int", [b"7"]),
+    raised(c.exec_params, "executing query failed: ", b"select 1", None, None, None, 0),
+    raised(c.prepare, "preparing query failed: ", b"", b"select $1", [23]),
+    raised(c.send_prepare, "sending query and params failed: ", b"n", b"select $1", None),
+    raised(c.exec_prepared, "executing prepared query failed: ", b"", [b"x"], [0], 0),
+    raised(c.send_query_prepared, "sending prepared query failed: ", b"", [b"x"]),
+    raised(c.describe_prepared, "describe prepared failed: ", b"n"),
+    raised(c.send_describe_prepared, "sending describe prepared failed: ", b"n"),
+    raised(c.describe_portal, "describe portal failed: ", b"p"),
+    raised(c.send_describe_portal, "sending describe portal failed: ", b"p"),
+    raised(c.consume_input, "consuming input failed"),
+    etype(c.flush), etype(c.set_single_row_mode),
+])
+print("bad-ops-arg-errors", [
+    etype(c.exec_params, b"q", 5),
+    etype(c.exec_params, b"q", [b"a"], [1, 2]),
+    etype(c.exec_params, b"q", [b"a"], None, [1, 0]),
+    etype(c.exec_params, b"q", [5]),
+    etype(c.exec_params, b"q", [b"a"], [b"x"]),
+    etype(c.exec_params, 5, []),
+    etype(c.exec_params, b"q", [b"a"] * 70000),
+    etype(c.prepare, b"", 5),
+    etype(c.exec_prepared, b"", [memoryview(bytearray(b"m"))]),
+])
+v17 = _psycopg.libversion() >= 170000
+print("bad-ops-17", (not v17) or [
+    raised(c.close_prepared, "close prepared failed: ", b"n"),
+    raised(c.send_close_prepared, "sending close prepared failed: ", b"n"),
+    raised(c.close_portal, "close portal failed: ", b"p"),
+    raised(c.send_close_portal, "sending close portal failed: ", b"p"),
+    etype(c.set_chunked_rows_mode, 2),
+    etype(c.change_password, b"u", b"p"),
+] == ["OperationalError"] * 6)
+# pipeline：进入与同步只动本地状态，坏连接上也成功；真正要发包的 flush 请求与"带未收结果
+# 退出"才失败（libpq ≥ 14）
+p = _psycopg.connect(b"host=nonexistent.invalid connect_timeout=1")
+v14 = _psycopg.libversion() >= 140000
+print("pipeline", (not v14) or (
+    p.enter_pipeline_mode() is None and p.pipeline_status == 1 and p.pipeline_sync() is None
+    and raised(p.send_flush_request, "flush request failed: ") == "OperationalError"
+    and etype(p.exit_pipeline_mode) == "OperationalError" and p.pipeline_status == 1))
+p.finish()
+print("bad-escape", c.escape_literal(b"it's"), c.escape_identifier(b"a b"), c.escape_string(b"x'y"),
+      c.escape_bytea(b"a\x00b"), c.unescape_bytea(b"\\x41000"))
+print("get-cancel", what(c.get_cancel))
+
+# ---- PGcancelConn：失败的连接上也建得出令牌，离线覆盖其对象面。error_message 是 libpq 的
+# 原始消息（可带结尾换行）；reset() 之后为空
+cc = c.cancel_conn()
+cc.poll()
+print("cancel-conn", type(cc).__name__, cc.status, cc.reset(), cc.error_message,
+      what(getattr, cc, "socket"), raised(cc.start, "couldn't start cancellation: "),
+      raised(cc.blocking, "couldn't start cancellation: "), cc.poll())
+cc.finish()
+cc.finish()
+print("cancel-conn-finished", cc.status, cc.error_message, what(getattr, cc, "socket"),
+      [what(m) for m in (cc.start, cc.blocking, cc.poll, cc.reset)],
+      etype(setattr, cc, "x", 1), etype(getattr, cc, "nope"))
+
+# ---- 已 finish 的连接：只读事实取上游 FinishedPGconn 的值，操作一律报"已关闭"
+c.finish()
+c.finish()
+print("finished", c.status, c.transaction_status, c.error_message, c.protocol_version,
+      c.server_version, c.backend_pid, c.db, c.user, c.password, c.host, c.port, c.tty, c.options)
+print("finished-flags", c.needs_password, c.used_password, c.used_gssapi, c.ssl_in_use,
+      c.pipeline_status, c.full_protocol_version, c.nonblocking, c.info(),
+      c.pgconn_ptr is None, cc.status)
+print("finished-ops", [what(m) for m in
+                       (lambda: getattr(c, "socket"), lambda: c.exec_(b"x"), lambda: c.send_query(b"x"),
+                        lambda: c.consume_input(), lambda: c.is_busy(), lambda: c.get_result(),
+                        lambda: c.flush(), lambda: c.reset(), lambda: c.reset_start(),
+                        lambda: c.connect_poll(), lambda: c.parameter_status(b"x"),
+                        lambda: c.take_notify(), lambda: c.put_copy_data(b"x"),
+                        lambda: c.get_copy_data(1), lambda: c.make_empty_result(1),
+                        lambda: c.enter_pipeline_mode(), lambda: c.cancel_conn(),
+                        lambda: c.get_cancel(), lambda: c.escape_literal(b"x"), lambda: c.exec_(5),
+                        lambda: setattr(c, "nonblocking", 1))])
+
+# ---- 非阻塞连接建立
+s = _psycopg.connect_start(b"host=nonexistent.invalid connect_timeout=1")
+st = None
+for i in range(20):
+    st = s.connect_poll()
+    if st != 1 and st != 2:
+        break
+print("connect-start", st, s.status, bool(s.error_message))
+s.finish()
+
+# ---- PGresult：用 BAD 连接也能建空结果
+r = _psycopg.connect(b"host=nonexistent.invalid connect_timeout=1")
+res = r.make_empty_result(1)
+print("result", res.status, res.ntuples, res.nfields, res.nparams, res.binary_tuples,
+      res.oid_value, res.command_tuples, res.command_status == b"", res.error_message == b"",
+      res.error_field(83))
+print("result-repr", repr(res)[0:44])
+res.set_attributes([(b"a", 0, 2, 1, 23, 4, -1)])
+print("result-attrs", res.nfields, res.fname(0), res.fname(column_number=0), res.ftable(0),
+      res.ftablecol(0), res.fformat(0), res.ftype(0), res.fsize(0), res.fmod(0))
+print("result-range", etype(res.fname, 1), etype(res.fname, -1), etype(res.get_value, 0, 0),
+      etype(res.get_length, 0, 0), etype(res.get_is_null, 0, 0), etype(res.param_type, 0))
+print("result-type-errors", etype(res.set_attributes, [(b"a", 1, 2)]), etype(res.set_attributes, 5),
+      etype(res.set_attributes, [(5, 0, 0, 0, 0, 0, 0)]),
+      etype(res.set_attributes, [(b"a", 0, 0, 0, 0, 0)]),
+      etype(res.set_attributes, [(b"a", 0, 0, 0, 0, 0, "x")]),
+      etype(res.fname, b"a"), etype(res.error_field, None), etype(getattr, res, "nope"))
+res.clear()
+res.clear()
+print("result-cleared", res.pgresult_ptr, sorted([etype(getattr, res, n) for n in
+                                                  ("status", "ntuples", "nfields", "error_message",
+                                                   "command_status", "command_tuples", "oid_value",
+                                                   "nparams", "binary_tuples")]) == ["ProgrammingError"] * 9,
+      sorted([etype(res.error_field, 83), etype(res.fname, 0), etype(res.ftype, 0),
+              etype(res.get_value, 0, 0), etype(res.param_type, 0), etype(res.set_attributes, [])])
+      == ["ProgrammingError"] * 6,
+      what(getattr, res, "status"))
+
+# ---- ping：解析失败的主机 → NO_RESPONSE(2)；非法参数 → NO_ATTEMPT(3)
+print("ping", _psycopg.ping(b"host=nonexistent.invalid connect_timeout=1"), _psycopg.ping(b"not_a_param=1"))
+
+# ---- nonblocking：读取恒有；没有套接字的连接上设置失败
+print("nonblocking", r.nonblocking, etype(setattr, r, "nonblocking", 1), r.nonblocking,
+      etype(setattr, r, "nonblocking", "x"), etype(setattr, r, "anything", 1),
+      etype(getattr, r, "nope"))
+
+# ---- 通知处理器：只被插件对象持有的回调在 GC 之后仍然可用（mark 钩子）
+r.notice_handler = make_handler(42)
+gc.collect()
+print("handler", r.notice_handler is not None, r.notice_handler(res=None))
+r.notice_handler = None
+r.notify_handler = make_handler(7)
+gc.collect()
+print("handler-none", r.notice_handler, r.notify_handler())
+
+
+# ---- 插件类型上挂 classmethod（脚本层据此提供 PGconn.connect 等）
+def tag(cls):
+    return cls.__name__
+
+
+t_conn.tag = classmethod(tag)
+print("classmethod", t_conn.tag())
+
+print("done")
