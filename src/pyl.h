@@ -632,6 +632,8 @@ struct VM {
   FILE* out, *errout;
   FILE* in;
   void* aio_state;                  // 异步 socket 底座（core/aio.cpp pimpl；per-VM 懒建；vm_destroy 释放）
+  uint8_t aio_loop_running;         // v6：事件循环运行标志（aio_running 槽读取）
+  PluginObj* ext_self;              // v6：当前分发的插件对象（hooks 分发期设置；落点/异常恢复时清空）
   void* prof;
   void* zip_state;
   // loadlib：当前插件调用的帧上下文（ext_trampoline 进入时保存旧值并设置、返回时恢复——嵌套"插件→pcall→脚本→插件"自然形成栈式切换；api->arg/nargs/kwarg的数据源。钩子分发（hooks->getattr）不在 trampoline 内——其中禁用这三个 api）
@@ -1238,6 +1240,15 @@ bool   pyl_aio_wake(void* wake_handle);
 void   pyl_aio_wake_ref(void* wake_handle);
 void   pyl_aio_wake_unref(void* wake_handle);
 void   pyl_aio_destroy(VM& vm);
+
+// ---- v6：asyncio 事件桥 ----
+int  pyl_aio_watch(VM& vm, void* owner, int fd, uint32_t mask, int64_t token, uint32_t flags);
+int  pyl_aio_unwatch(VM& vm, void* owner, int fd, uint32_t mask, int64_t token);
+int  pyl_aio_post(void* wake_handle, void* owner, pyl_cfun_t fn, void* user,
+                  pyl_value payload, uint32_t flags);
+int  pyl_aio_drain_posts(VM& vm);              // 返回本次执行的回调数
+void pyl_aio_release_owner(VM& vm, void* owner);  // GC 回收插件对象：摘登记 + 丢排队回调
+int  pyl_aio_running(VM& vm);                  // 1 = 事件循环运行中
 
 // 同步（阻塞）socket 底座与 async 族隔离：不经 AioState/IOCP，fd 恒阻塞
 int    pyl_net_connect(const char* host, int port);           // → fd；-1 失败

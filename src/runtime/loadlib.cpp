@@ -378,6 +378,139 @@ static int x_iternext(pyl_vm* v, pyl_value it, pyl_value* out, int* err) {
   return 1;
 }
 
+// ---- v6：asyncio 事件桥 ----
+static int x_aio_watch(pyl_vm* v, void* owner, int fd, uint32_t mask, int64_t token,
+                       uint32_t flags) {
+  return pyl_aio_watch(as_vm(v), owner, fd, mask, token, flags);
+}
+static int x_aio_unwatch(pyl_vm* v, void* owner, int fd, uint32_t mask, int64_t token) {
+  return pyl_aio_unwatch(as_vm(v), owner, fd, mask, token);
+}
+static void* x_aio_warm(pyl_vm* v) { return pyl_aio_warm(as_vm(v)); }
+static int x_aio_wake(void* h) { return pyl_aio_wake(h) ? 1 : 0; }
+static void x_aio_wake_ref(void* h) { pyl_aio_wake_ref(h); }
+static void x_aio_wake_unref(void* h) { pyl_aio_wake_unref(h); }
+static int x_aio_post(void* h, void* owner, pyl_cfun_t fn, void* user, pyl_value payload,
+                      uint32_t flags) {
+  return pyl_aio_post(h, owner, fn, user, payload, flags);
+}
+static int x_aio_running(pyl_vm* v) { return pyl_aio_running(as_vm(v)); }
+
+// ---- v6：通用 8 槽 ----
+static pyl_value x_self_value(pyl_vm* v) {
+  VM& vm = as_vm(v);
+  return vm.ext_self ? v_ptrv(vm.ext_self) : PYL_NONE;
+}
+static pyl_value x_find_global(pyl_vm* v, const char* module, const char* name, int* err) {
+  VM& vm = as_vm(v);
+  if (err) *err = 0;
+  if (!name || !*name) { if (err) *err = 1; return PYL_NONE; }
+  Dict* scope = vm.builtins;
+  if (module && *module && strcmp(module, "builtins") != 0) {
+    Value mv;
+    if (!dict_get_str(vm, vm.modules, pyl_str_c(vm, module), &mv)) {
+      if (err) *err = 1;
+      return PYL_NONE;
+    }
+    if (!v_is_ptr(mv) || v_ptr(mv)->tt != T_MODULE) { if (err) *err = 1; return PYL_NONE; }
+    scope = ((Module*)v_ptr(mv))->globals;
+  }
+  Value out;
+  if (!scope || !dict_get_str(vm, scope, pyl_str_c(vm, name), &out)) {
+    if (err) *err = 1;
+    return PYL_NONE;
+  }
+  return out;
+}
+static pyl_value x_pcall_kw(pyl_vm* v, pyl_value fn, const pyl_value* args, int n,
+                            pyl_value kwdict, int* err) {
+  VM& vm = as_vm(v);
+  if (err) *err = 0;
+  if (n < 0 || (n && !args)) { if (err) *err = 1; return PYL_NONE; }
+  Dict* kw = nullptr;
+  if (kwdict != PYL_NONE) {
+    Value kv = (Value)kwdict;
+    if (!v_is_ptr(kv) || v_ptr(kv)->tt != T_DICT) { if (err) *err = 1; return PYL_NONE; }
+    kw = (Dict*)v_ptr(kv);
+  }
+  jmp_buf jb;
+  jmp_buf* volatile saved = vm.recover;
+  Coroutine* volatile co0 = vm.co;
+  CallInfo* volatile ci0 = vm.co->ci;
+  uint32_t volatile top0 = vm.co->stack_top;
+  uint32_t volatile hc0 = vm.host_calls;
+  uint32_t volatile pause_d0 = vm.pause_n;
+  vm.recover = &jb;
+  if (setjmp(jb)) {
+    pyl_land_recover(vm, &jb, saved, co0, ci0, top0, hc0, pause_d0);
+    Value e = vm.err;
+    vm.err_pending = 0;
+    if (err) *err = 1;
+    return e;
+  }
+  Value out = pyl_call_kw(vm, (Value)fn, (Value*)args, (uint32_t)n, kw);
+  vm.recover = saved;
+  return out;
+}
+static pyl_value x_kwargs(pyl_vm* v) {
+  VM& vm = as_vm(v);
+  if (!vm.ext_kw) return PYL_NONE;
+  Dict* out = pyl_new_dict(vm);
+  PinGuard pout(vm, v_ptrv(out));
+  Value dictv = v_ptrv(vm.ext_kw);
+  Value it = pyl_getiter(vm, dictv);
+  PinGuard pit(vm, it);
+  Value k;
+  while (pyl_iternext(vm, it, &k)) {
+    KeepRelease kr(vm);  // 本轮 dict_set 可触发 __hash__/重入分配
+    Value val = pyl_getitem(vm, dictv, k);
+    dict_set(vm, out, k, val);
+  }
+  return v_ptrv(out);
+}
+// repr 走保护式（可执行用户代码）
+static Value t_repr(VM& vm, uint32_t ab, int, Dict*) {
+  return v_ptrv(pyl_repr(vm, vm.co->stack[ab]));
+}
+static pyl_value x_repr_value(pyl_vm* v, pyl_value val, int* err) {
+  VM& vm = as_vm(v);
+  if (err) *err = 0;
+  int rc;
+  Value out = prot_call(vm, t_repr, &val, 1, &rc);
+  if (rc) { if (err) *err = 1; return PYL_NONE; }
+  return out;
+}
+static int x_isinstance(pyl_vm* v, pyl_value val, pyl_value cls, int* err) {
+  VM& vm = as_vm(v);
+  if (err) *err = 0;
+  Value fn;
+  if (!dict_get_str(vm, vm.builtins, pyl_str_c(vm, "isinstance"), &fn)) {
+    if (err) *err = 1;
+    return -1;
+  }
+  Value args[2] = {(Value)val, (Value)cls};
+  Value out;
+  if (pyl_pcall(vm, fn, args, 2, &out)) {  // 0 ok / 1 err
+    if (err) *err = 1;
+    return -1;
+  }
+  return out == VAL_TRUE ? 1 : 0;
+}
+static int x_plugin_self(pyl_vm* v, pyl_value val, const pyl_obj_hooks* hooks, void** out) {
+  (void)v;
+  if (!out) return 0;
+  *out = nullptr;
+  Value x = (Value)val;
+  if (!v_is_ptr(x) || v_ptr(x)->tt != T_PLUGIN) return 0;
+  PluginObj* po = (PluginObj*)v_ptr(x);
+  if (!hooks || po->hooks != hooks) return 0;
+  *out = po->self;
+  return 1;
+}
+static const char* x_type_name(pyl_vm* v, pyl_value val) {
+  return pyl_type_name(as_vm(v), (Value)val);
+}
+
 // —— 写侧（类型违约直接抛错——Lua arg error 语义；参数自动 pin 规则 a）
 static int x_list_push(pyl_vm* v, pyl_value l, pyl_value val) {
   VM& vm = as_vm(v);
@@ -635,8 +768,11 @@ Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, 
     pyl_throw(vm, vm.err);
   }
   vm.recover = &jb;
+  PluginObj* save_self = vm.ext_self;
+  vm.ext_self = po;
   Value r = hk->call(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, args_base, nargs,
                      (pyl_kw*)kw, po->self);
+  vm.ext_self = save_self;
   vm.recover = saved;
   vm.ext_args_base = save_base;
   vm.ext_nargs = save_n;
@@ -660,6 +796,12 @@ const pyl_ApiV1 pyl_ext_api_v1 = {
     x_vm_state_get, x_vm_state_set,
     x_new_tuple, x_new_set, x_new_exception, x_raise_exception, x_barrier,
     x_getiter, x_iternext,
+    // v6：asyncio 事件桥 8 槽
+    x_aio_watch, x_aio_unwatch, x_aio_warm, x_aio_wake, x_aio_wake_ref, x_aio_wake_unref,
+    x_aio_post, x_aio_running,
+    // v6：通用 8 槽
+    x_self_value, x_find_global, x_pcall_kw, x_kwargs, x_repr_value,
+    x_isinstance, x_plugin_self, x_type_name,
 };
 
 // ---- loadlib(path, symbol) 内建 ----

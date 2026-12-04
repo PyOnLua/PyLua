@@ -4228,6 +4228,7 @@ __attribute__((noinline)) void pyl_land_recover(VM& vm, jmp_buf* jb, jmp_buf* sa
   pyl_cxx_cleanup(vm, jb);  // H14：本层 C++ 容器/句柄清理
   vm.recover = saved;
   vm.host_calls = host_calls0;  // 纯宿主层的 native 调用计数按快照复原（longjmp 会跳过 pyl_call_kw 的恢复）
+  vm.ext_self = nullptr;        // v6：被抛弃的插件分发上下文不得残留（self_value 的失效保证）
   if (vm.co == entry_co) {  // 防御：协程切换病理下不动（resume 侧自管）
     Coroutine* co = vm.co;
     while (co->ci != entry_ci && co->ci != &co->base_ci) {  // 弹全部半压帧（unwind 同型）
@@ -4416,6 +4417,7 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
       pyl_gc_pause_land(vm, pause_depth0);  // 默认值 thunk 里被抛弃的 GcPause 一并作废
       vm.recover = saved_recover0;
       vm.host_calls = host_calls0;  // 纯宿主层首启 bind_args 抛错时复原 host_calls
+      vm.ext_self = nullptr;        // v6：同 pyl_land_recover 的上下文清理
       while (co->ci != &co->base_ci) {  // 半压帧全量弹出（unwind 同型：upval 关闭+水位收缩+回收）
         CallInfo* bad = co->ci;
         if (vm.mon_frames) mon_frame_pop(vm, bad);  // nokeep: 仅 dict 查找/删除，不执行脚本、不入表
