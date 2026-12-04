@@ -1,0 +1,166 @@
+# 616: Batch 1 audit fixes (monitoring gc_barrier/resume/in_cb_mask/f_back/stop_iteration, set/slice depth, str-subclass dict key, metaclass __getattr__ pin)
+import gc
+import sys
+
+mon = sys.monitoring
+ev = mon.events
+
+# 1. C1: MonitorState gc_barrier across gc.collect()
+def make_cb():
+    hits = [0]
+    def cb(*a):
+        hits[0] += 1
+    return cb, hits
+
+mon.use_tool_id(0, 't616')
+try:
+    cb, hits = make_cb()
+    mon.register_callback(0, ev.PY_START, cb)
+    mon.set_events(0, ev.PY_START)
+    del cb
+    gc.collect()
+    gc.collect()
+    def ping():
+        return 1
+    assert ping() == 1
+    assert hits[0] >= 1
+finally:
+    mon.set_events(0, 0)
+    mon.free_tool_id(0)
+
+# 2. C2: PY_RESUME callback raising inside generator resume
+def gen_resume_raise():
+    yield 1
+    yield 2
+
+mon.use_tool_id(0, 't616_resume')
+try:
+    def on_resume(code, off):
+        raise ValueError('resume_boom')
+    mon.register_callback(0, ev.PY_RESUME, on_resume)
+    mon.set_events(0, ev.PY_RESUME)
+    g = gen_resume_raise()
+    assert next(g) == 1
+    try:
+        next(g)
+        assert False
+    except ValueError as e:
+        assert str(e) == 'resume_boom'
+finally:
+    mon.set_events(0, 0)
+    mon.free_tool_id(0)
+
+# 3. H4: callback catching internal try/except does not wipe in_cb_mask -> no infinite recursion
+mon.use_tool_id(0, 't616_rec')
+try:
+    cnt = [0]
+    def on_start(code, off):
+        cnt[0] += 1
+        try:
+            1 // 0
+        except ZeroDivisionError:
+            pass
+    mon.register_callback(0, ev.PY_START, on_start)
+    mon.set_events(0, ev.PY_START)
+    def f_inner():
+        return 42
+    assert f_inner() == 42
+    assert cnt[0] == 1
+finally:
+    mon.set_events(0, 0)
+    mon.free_tool_id(0)
+
+# 4. H7: STOP_ITERATION fired only on loop exhaustion, not per iteration
+mon.use_tool_id(0, 't616_stop')
+try:
+    stops = [0]
+    def on_stop(code, off, exc):
+        stops[0] += 1
+    mon.register_callback(0, ev.STOP_ITERATION, on_stop)
+    mon.set_events(0, ev.STOP_ITERATION)
+    def run_loop():
+        s = 0
+        for x in [10, 20, 30, 40]:
+            s += x
+        return s
+    assert run_loop() == 100
+    assert stops[0] == 1
+finally:
+    mon.set_events(0, 0)
+    mon.free_tool_id(0)
+
+# 5. H5: cross-coroutine f_back after generator finishes + gc.collect()
+def gen_frame():
+    f = sys._getframe(0)
+    yield f
+
+gf = gen_frame()
+fr = next(gf)
+fb = fr.f_back
+try:
+    next(gf)
+except StopIteration:
+    pass
+del gf
+gc.collect()
+assert fb.f_code is not None
+
+# 6. H9: recursive set equality & deep slice comparison raise RecursionError/RuntimeError
+class RecSetEq:
+    def __hash__(self):
+        return 42
+    def __eq__(self, other):
+        return s1 == s2
+
+s1_set = {RecSetEq()}
+s2_set = {RecSetEq()}
+s1 = s1_set
+s2 = s2_set
+try:
+    _ = (s1 == s2)
+    assert False
+except (RecursionError, RuntimeError):
+    pass
+
+s1 = slice(1)
+s2 = slice(1)
+for _ in range(700):
+    s1 = slice(s1)
+    s2 = slice(s2)
+try:
+    _ = (s1 < s2)
+    assert False
+except (RecursionError, RuntimeError):
+    pass
+
+# 7. H10: str subclass key in obj.__dict__ stays unique with dict_*_str
+class SubStr(str):
+    pass
+
+class Obj:
+    pass
+
+o = Obj()
+o.__dict__[SubStr('x')] = 1
+assert o.x == 1
+o.x = 2
+assert o.x == 2
+assert len(o.__dict__) == 1
+
+# 8. H11: metaclass __getattr__ pinned across type_getattr_default_protected
+class Meta(type):
+    @property
+    def boom(cls):
+        del Meta.__getattr__
+        gc.collect()
+        raise AttributeError('boom')
+
+    def __getattr__(cls, name):
+        return 'fallback:' + name
+
+class Target(metaclass=Meta):
+    pass
+
+assert Target.boom == 'fallback:boom'
+
+print('616 ok')

@@ -2266,10 +2266,10 @@ static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** ba
             Value tv = v_ptrv(pyl_str_new(vm, vm.tb.p, tl, false));
             dict_set_str(vm, ein->attrs, pyl_str_c(vm, "__traceback__"), tv);
           }
-          *ci_io = ci; *base_io = base; *proto_io = p; *pc_io = p->code + tb->handler;
           vm.err_pending = 0;
           vm.tb.len = 0;  // 被捕获：丢弃已收集回溯
           mon_exception_handled(vm, ci, tb->handler);  // nokeep: 紧随 return true，无下一轮迭代
+          *ci_io = ci; *base_io = ci->base; *proto_io = p; *pc_io = p->code + tb->handler;
           return true;
         }
       }
@@ -2427,12 +2427,13 @@ static Value pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
   Instruction* pc = pc0;
   jmp_buf rec;
   jmp_buf* saved_recover = vm.recover;
+  uint32_t volatile mon_cb0 = vm.mon ? vm.mon->in_cb_mask : 0;
   uint32_t ext = 0;  // OP_EXTEND 累积的属性名常量下标高位（紧邻属性指令读取后清零）
 
   if (setjmp(rec)) {
     // 本层之下被 longjmp 抛弃的帧里来不及析构的 GcPause 一并作废，禁 GC 计数恢复到进入时的值
     pyl_gc_pause_land(vm, pause_depth0);
-    mon_reset_in_cb(vm);  // 回调重入屏蔽复位（长跳跳过正常清除路径）
+    if (vm.mon) vm.mon->in_cb_mask = mon_cb0;  // 恢复进入本层时的回调屏蔽位（保留外层回调状态）
     pyl_sb_cleanup(vm, &rec);  // P1-2：本层登记的半成品 StrBuf 确定性释放（先于回溯）
     pyl_cxx_cleanup(vm, &rec);  // H14：本层 C++ 容器/句柄
     mon_raise_landing(vm);      // 调试：RAISE/RERAISE（统一落点）
@@ -3854,16 +3855,19 @@ enter_loop:;
 
     VM_CASE(JMP) {
       int32_t off = i_sj(inst);
+      bool mon_ran = false;
       if (__builtin_expect(vm.mon_any != 0, 0)) {
         uint32_t cur = (uint32_t)(pc - 1 - proto->code);
         uint32_t dest = (uint32_t)(pc + off - proto->code);
         mon_branch_event(vm, proto, cur, dest, true);
+        mon_ran = true;
       }
       pc += off;
       if (off < 0 && __builtin_expect(vm.gc.oom_pending || vm.gc.stress || vm.gc.young_bytes > 256 * 1024, 0)) {
         gc_check_tail(vm);
         VM_BREAK();
       }
+      if (mon_ran) { VM_BREAK(); }  // 回调可触发 stack_grow：须经 SYNC 重取 ci/base/proto
       continue;
     }
     VM_CASE(JMPF) {  // iAsBx：A=条件寄存器，sBx=偏移
@@ -3946,9 +3950,9 @@ enter_loop:;
           mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
                            (uint32_t)(pc + 1 - proto->code), false);
         pc += 1;  // 有值：跳过随后的 JMP，进入循环体
-      }
-      if (__builtin_expect(vm.mon_active != 0, 0))
+      } else if (__builtin_expect(vm.mon_active != 0, 0)) {
         mon_stop_iteration(vm, proto, (uint32_t)(pc - 1 - proto->code), VAL_NONE);
+      }
       keep_trim(vm);
       VM_BREAK();  // 耗尽：落入下一条 JMP（exit）
     }
@@ -4049,9 +4053,9 @@ enter_loop:;
           mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
                            (uint32_t)(pc + 1 - proto->code), false);
         pc += 1;  // 有值：跳过随后的 JMP（exit）
-      }
-      if (__builtin_expect(vm.mon_active != 0, 0))
+      } else if (__builtin_expect(vm.mon_active != 0, 0)) {
         mon_stop_iteration(vm, proto, (uint32_t)(pc - 1 - proto->code), VAL_NONE);
+      }
       keep_trim(vm);
       VM_BREAK();  // 耗尽：落入下一条 JMP（exit）
     }
@@ -4264,8 +4268,11 @@ int pyl_pcall(VM& vm, Value f, Value* args, uint32_t nargs, Value* out) {
   uint32_t volatile entry_top = vm.co->stack_top;
   uint32_t volatile host_calls0 = vm.host_calls;
   uint32_t volatile pause_depth0 = vm.pause_n;  // GcPause 登记栈水位
-  if (setjmp(jb)) return pcall_land(vm, &jb, saved, entry_co, entry_ci, entry_top, out, host_calls0,
-                                    pause_depth0);
+  uint32_t volatile mon_cb0 = vm.mon ? vm.mon->in_cb_mask : 0;
+  if (setjmp(jb)) {
+    if (vm.mon) vm.mon->in_cb_mask = mon_cb0;
+    return pcall_land(vm, &jb, saved, entry_co, entry_ci, entry_top, out, host_calls0, pause_depth0);
+  }
   vm.recover = &jb;
   *out = pyl_call_kw(vm, f, args, nargs, nullptr);
   vm.recover = saved;
@@ -4283,8 +4290,11 @@ int pyl_pcall_native(VM& vm, void (*fn)(VM&, void*), void* ud, Value* out) {
   uint32_t volatile entry_top = vm.co->stack_top;
   uint32_t volatile host_calls0 = vm.host_calls;
   uint32_t volatile pause_depth0 = vm.pause_n;  // GcPause 登记栈水位
-  if (setjmp(jb)) return pcall_land(vm, &jb, saved, entry_co, entry_ci, entry_top, out, host_calls0,
-                                    pause_depth0);
+  uint32_t volatile mon_cb0 = vm.mon ? vm.mon->in_cb_mask : 0;
+  if (setjmp(jb)) {
+    if (vm.mon) vm.mon->in_cb_mask = mon_cb0;
+    return pcall_land(vm, &jb, saved, entry_co, entry_ci, entry_top, out, host_calls0, pause_depth0);
+  }
   vm.recover = &jb;
   vm.host_calls++;  // fn 是一段原生代码：按 native 帧对待——它建的对象在保活表里不被纯宿主层清表放掉
   fn(vm, ud);
@@ -4343,6 +4353,27 @@ static Value co_die_exit(VM& vm, Coroutine* co, Coroutine* caller, ResumeFrame* 
   *errored = err;
   if (err) val = gen_stopiter_to_runtime(vm, val);  // PEP 479：生成器体内逃出的 StopIteration
   return keep_adopt(vm, val);
+}
+
+static bool mon_py_resume_guarded(VM& vm, CallInfo* ci) {
+  jmp_buf mon_jb;
+  jmp_buf* volatile saved_rec = vm.recover;
+  Coroutine* volatile co0 = vm.co;
+  CallInfo* volatile ci0 = vm.co->ci;
+  uint32_t volatile top0 = vm.co->stack_top;
+  uint32_t volatile hc0 = vm.host_calls;
+  uint32_t volatile pause_d0 = vm.pause_n;
+  uint32_t volatile mon_cb0 = vm.mon ? vm.mon->in_cb_mask : 0;
+  if (setjmp(mon_jb)) {
+    pyl_gc_pause_land(vm, pause_d0);
+    pyl_land_recover(vm, &mon_jb, saved_rec, co0, ci0, top0, hc0, pause_d0);
+    if (vm.mon) vm.mon->in_cb_mask = mon_cb0;
+    return false;
+  }
+  vm.recover = &mon_jb;
+  mon_py_start(vm, ci, true);
+  vm.recover = saved_rec;
+  return true;
 }
 
 Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
@@ -4454,9 +4485,11 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
     r = pylV_execute(vm, co->ci->proto->code, &co->base_ci);
     keep_layer_restore(vm, rf.keep_mark0, rf.exec_depth0);
   } else {
-    // 调试：生成器恢复（帧已存在且已启动）→ PY_RESUME
-    if (__builtin_expect(vm.mon_any != 0, 0) && co->ci && co->ci->proto && ci_started(co->ci))
-      mon_py_start(vm, co->ci, true);
+    // 调试：生成器恢复（帧已存在且已启动）→ PY_RESUME（加本地 setjmp 守卫，防异常跳过 rf 弹栈）
+    if (__builtin_expect(vm.mon_any != 0, 0) && co->ci && co->ci->proto && ci_started(co->ci)) {
+      if (!mon_py_resume_guarded(vm, co->ci))
+        return co_die_exit(vm, co, rf.caller, rf.prev, vm.err, true, errored);
+    }
     keep_layer_enter(vm);
     r = pylV_execute(vm, co->pc, &co->base_ci);
     keep_layer_restore(vm, rf.keep_mark0, rf.exec_depth0);

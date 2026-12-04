@@ -40,6 +40,7 @@ void reg_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {
 Native* pyl_reg_native(VM& vm, Dict* target, const char* name, NativeFn fn, void* user) {
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
   n->name = nullptr;
+  n->owner = VAL_NONE;
   n->name = pyl_str_c(vm, name);
   n->fn = fn;
   n->user = user;
@@ -3609,6 +3610,7 @@ static void rt_register_payload_types(VM& vm) {
       if (mt->entries[i].k == VAL_UNDEF) continue;
       Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
       n->name = nullptr;
+      n->owner = VAL_NONE;
       n->name = (Str*)v_ptr(mt->entries[i].k);
       n->fn = method_trampoline;
       n->user = (void*)(uintptr_t)((uint8_t)k + 1);
@@ -3619,6 +3621,7 @@ static void rt_register_payload_types(VM& vm) {
   {  // dict.fromkeys：类方法
     Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
     n->name = nullptr;
+    n->owner = VAL_NONE;
     n->name = pyl_str_c(vm, "fromkeys");
     n->fn = m_dict_fromkeys;
     n->user = nullptr;
@@ -3795,6 +3798,7 @@ void rt_register_methods(VM& vm) {
   {  // int.from_bytes：类方法（W_CLASSMETHOD → ARG(0)=cls；bool 经 MRO/实例路径同享）
     Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
     n->name = nullptr;
+    n->owner = VAL_NONE;
     n->name = pyl_str_c(vm, "from_bytes");
     n->fn = m_int_from_bytes;
     n->user = nullptr;

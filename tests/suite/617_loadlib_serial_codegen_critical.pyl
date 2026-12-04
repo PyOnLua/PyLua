@@ -1,0 +1,34 @@
+import gc
+import _sqlite3
+import pyexpat
+
+# 1. Detached plugin method must keep owning PluginObj alive across GC
+conn = _sqlite3.connect(':memory:')
+cur_fn = conn.cursor
+del conn
+gc.collect()
+gc.collect()
+cur = cur_fn()
+exec_fn = cur.execute
+fetch_fn = cur.fetchall
+del cur
+gc.collect()
+gc.collect()
+exec_fn('SELECT 1 + 2')
+print(fetch_fn())
+
+# 2. Second extension (pyexpat) detached method across GC
+p = pyexpat.new_parser()
+parse_fn = p.parse
+del p
+gc.collect()
+gc.collect()
+print(parse_fn(b'<a/>', 1, {}, 0, 0))
+
+# 3. Codegen compile / SyntaxError smoke check
+code = compile('1 + 2 * 3', '<test617>', 'eval')
+print(eval(code))
+try:
+    compile('def f(: pass', '<test617>', 'exec')
+except SyntaxError:
+    print('syn_err')

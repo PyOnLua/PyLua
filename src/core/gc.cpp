@@ -200,7 +200,9 @@ static void gc_trav_function(VM& vm, GCObject* o) {  Function* f = (Function*)o;
   if (f->slots) gc_mark_value(vm, v_ptrv(f->slots));
 }
 static void gc_trav_native(VM& vm, GCObject* o) {
-  if (((Native*)o)->name) gc_mark_value(vm, v_ptrv(((Native*)o)->name));
+  Native* n = (Native*)o;
+  if (n->name) gc_mark_value(vm, v_ptrv(n->name));
+  if (v_is_ptr(n->owner)) gc_mark_value(vm, n->owner);
 }
 static void gc_trav_file(VM& vm, GCObject* o) {
   File* f2 = (File*)o;

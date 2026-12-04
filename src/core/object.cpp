@@ -1297,6 +1297,7 @@ static int32_t dict_probe_str(Dict* d, Str* k, uint32_t* slot) {
   return -1;
 }
 bool dict_get_str(VM& vm, Dict* d, Str* k, Value* out) {
+  if (d->generic) return dict_get(vm, d, v_ptrv(k), out);
   uint32_t slot;
   int32_t ei = dict_probe_str(d, k, &slot);
   if (ei < 0) return false;
@@ -1304,10 +1305,12 @@ bool dict_get_str(VM& vm, Dict* d, Str* k, Value* out) {
   return true;
 }
 int32_t dict_find_index_str(VM& vm, Dict* d, Str* k) {
+  if (d->generic) return dict_find_index(vm, d, v_ptrv(k));
   uint32_t slot;
   return dict_probe_str(d, k, &slot);
 }
 void dict_set_str(VM& vm, Dict* d, Str* k, Value v) {
+  if (d->generic) { dict_set(vm, d, v_ptrv(k), v); return; }
   if (d->ecap == 0) dict_rehash(vm, d, 8);
   dict_guard_tombs(vm, d);  // 本路径落位可复用墓碑、不靠条目数组满来重建——守护尤须在探测之前
   uint32_t slot;
@@ -1335,6 +1338,7 @@ void dict_set_str(VM& vm, Dict* d, Str* k, Value v) {
   gc_barrier(vm, (GCObject*)d, v);
 }
 bool dict_del_str(VM& vm, Dict* d, Str* k) {
+  if (d->generic) return dict_del(vm, d, v_ptrv(k));
   uint32_t slot = 0;
   int32_t ei = dict_probe_str(d, k, &slot);
   if (ei < 0) return false;
@@ -1764,6 +1768,8 @@ bool pyl_eq(VM& vm, Value a, Value b) {
     case T_SET: {  // set/frozenset 混比相等（与 Python 一致，frozen 不参与）
       Set* sa = (Set*)oa, * sb = (Set*)ob;
       if (sa->items->elive != sb->items->elive) return false;
+      CmpDepthGuard dg = cmp_depth_enter(vm);
+      CxxGuard<CmpDepthGuard> gdg(vm, &dg);
       PinGuard pa(vm, a), pb(vm, b);
       PinGuard pk(vm, VAL_NONE);
       Value out;
@@ -1828,6 +1834,8 @@ static inline Value payload_for_order(VM& vm, Value v, bool sets) {
 // a ⊆ b（集合偏序；裸集合与 set 子类共用）。
 bool pyl_set_subset(VM& vm, Value a, Value b) {
   Set* sa = (Set*)v_ptr(a), * sb = (Set*)v_ptr(b);
+  CmpDepthGuard dg = cmp_depth_enter(vm);
+  CxxGuard<CmpDepthGuard> gdg(vm, &dg);
   PinGuard pa(vm, a), pb(vm, b), pk(vm, VAL_NONE);
   Value vo;
   for (uint32_t i = 0; i < sa->items->esize; i++) {  // nokeep: 每轮只调 dict_get，本轮不产出对象
@@ -1975,6 +1983,8 @@ int pyl_cmp(VM& vm, Value a, Value b, uint8_t cmpop) {
       }
       case T_SLICE: {  // (start, stop, step) 分量元组字典序（CPython slice_richcompare 打包元组同型；
                        // 分量可跑用户 __eq__/比较 dunder——先拷出钉住）
+        CmpDepthGuard dg = cmp_depth_enter(vm);
+        CxxGuard<CmpDepthGuard> gdg(vm, &dg);
         Slice* sa = (Slice*)v_ptr(a), * sb = (Slice*)v_ptr(b);
         PinGuard pa(vm, a), pb(vm, b);
         PinGuard pea(vm, VAL_NONE), peb(vm, VAL_NONE);
@@ -3197,9 +3207,11 @@ Value pyl_code_from_proto(VM& vm, Proto* p) {
   Value cv;
   if (!dict_get_str(vm, vm.builtins, pyl_str_c(vm, "__code_type__"), &cv)) return VAL_NONE;
   RootScope scope(vm);  // 以下临时 tuple 全部挂根，防 pyl_call 期间被回收
+  PinGuard pp(vm, v_ptrv(p));
   // co_varnames：形参 → 仅关键字 → *args → **kwargs → 其余局部（CPython 顺序）
   std::vector<Value> names;
   std::vector<Value> runs;
+  CxxGuard<std::vector<Value>> gnames(vm, &names), gruns(vm, &runs);
   if (p->varnames && p->nvarnames) {
     uint32_t i = 0;
     for (; i < p->nparam_names && i < p->nvarnames; i++) names.push_back(v_ptrv(p->varnames[i]));
@@ -3251,8 +3263,10 @@ Value pyl_code_from_proto(VM& vm, Proto* p) {
   cargs[9] = pyl_int(vm, (int64_t)names.size());
   cargs[10] = ltuple;
   Value code = pyl_call(vm, cv, cargs, 11);
-  if (v_is_ptr(code) && v_ptr(code)->tt == T_INSTANCE)
+  if (v_is_ptr(code) && v_ptr(code)->tt == T_INSTANCE) {
     ((Instance*)v_ptr(code))->payload = v_ptrv(p);
+    gc_barrier(vm, v_ptr(code), v_ptrv(p));
+  }
   return code;
 }
 
@@ -3450,6 +3464,7 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
         // 元类覆盖了 __getattr__：默认查找未命中（AttributeError）时才调它——同实例的 __getattr__。
         Value hf = type_find_attr(vm, mt, pyl_rstr(vm, RID_GETATTR));
         if (v_is_ptr(hf) && v_ptr(hf)->tt == T_FUNCTION) {
+          PinGuard phf(vm, hf);
           int rc;
           Value dv = type_getattr_default_protected(vm, obj, name, &rc);
           if (rc == 0) return dv;
