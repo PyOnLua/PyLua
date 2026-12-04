@@ -1,0 +1,114 @@
+# 588_dbapi_core — dbapi 公共层（PEP 249）：模块属性、异常层级、类型对象、基类状态。
+# 本用例只依赖纯脚本公共层（不需要 _sqlite3.pil），因此不与 CPython 对拍。
+import dbapi
+from dbapi_compliance import attempt, etype, section
+
+section('module')
+print(dbapi.apilevel, dbapi.threadsafety, dbapi.paramstyle, dbapi.DEFAULT_PARAMSTYLE)
+print(dbapi.check_paramstyle('qmark'), dbapi.check_paramstyle('named'))
+attempt('bad paramstyle', lambda: dbapi.check_paramstyle('bogus'))
+print(dbapi.QMark, dbapi.Numeric, dbapi.Named, dbapi.Format, dbapi.PyFormat)
+
+section('exceptions')
+print(issubclass(dbapi.Warning, Exception), issubclass(dbapi.Warning, dbapi.Error))
+print(issubclass(dbapi.Error, Exception))
+print(issubclass(dbapi.InterfaceError, dbapi.Error))
+print(issubclass(dbapi.DatabaseError, dbapi.Error))
+for n in ('DataError', 'OperationalError', 'IntegrityError', 'InternalError',
+          'ProgrammingError', 'NotSupportedError'):
+    print(n, issubclass(getattr(dbapi, n), dbapi.DatabaseError))
+print(dbapi.OperationalError.__name__, dbapi.NotSupportedError.__name__)
+
+section('type objects')
+print(dbapi.STRING == str, dbapi.STRING == bytes, dbapi.STRING != bytes)
+print(dbapi.BINARY == bytes, dbapi.NUMBER == int, dbapi.NUMBER == float)
+print(dbapi.NUMBER == str, dbapi.ROWID == int, dbapi.DATETIME == int)
+print(dbapi.DATETIME != int)
+
+section('constructors')
+d = dbapi.Date(2024, 2, 29)
+print(d, type(d).__name__)
+print(dbapi.Time(1, 2, 3), dbapi.Timestamp(2024, 1, 2, 3, 4, 5))
+print(callable(dbapi.DateFromTicks), callable(dbapi.TimeFromTicks),
+      callable(dbapi.TimestampFromTicks))
+print(dbapi.Binary(b'ab'), dbapi.Binary(bytearray(b'cd')), dbapi.Binary(memoryview(b'ef')))
+
+section('connection base')
+c = dbapi.ConnectionBase()
+print(c.closed, repr(c.isolation_level), c.row_factory)
+print(c.Warning is dbapi.Warning, c.ProgrammingError is dbapi.ProgrammingError)
+print(c.OperationalError is dbapi.OperationalError, c.DatabaseError is dbapi.DatabaseError)
+attempt('base cursor', lambda: c.cursor())
+attempt('base commit', lambda: c.commit())
+attempt('base rollback', lambda: c.rollback())
+attempt('base close', lambda: c.close())
+attempt('base in_transaction', lambda: c.in_transaction)
+attempt('base execute', lambda: c.execute('select 1'))
+
+
+class FakeConn(dbapi.ConnectionBase):
+    def __init__(self):
+        self.calls = []
+
+    def commit(self):
+        self.calls.append('commit')
+
+    def rollback(self):
+        self.calls.append('rollback')
+
+
+fc = FakeConn()
+with fc as got:
+    print('enter returns self', got is fc)
+print('ctx ok', fc.calls)
+fc2 = FakeConn()
+try:
+    with fc2:
+        raise ValueError('boom')
+except ValueError:
+    pass
+print('ctx exc', fc2.calls)
+print('exit returns false', fc2.__exit__(None, None, None))
+print('ctx after manual exit', fc2.calls)
+
+section('cursor base')
+cur = dbapi.CursorBase()
+print(cur.arraysize, cur.description, cur.rowcount, cur.lastrowid, cur.row_factory)
+print(iter(cur) is cur)
+print(etype(lambda: cur.execute('select 1')))
+print(etype(lambda: cur.executemany('select 1', [(1,)])))
+print(cur.setinputsizes([1]), cur.setoutputsize(10), cur.setoutputsize(10, 0))
+print(etype(lambda: cur.fetchone()))
+
+
+class FakeCursor(dbapi.CursorBase):
+    def __init__(self, rows):
+        self.rows = list(rows)
+        self.closed_flag = False
+        self.row_factory = None
+        self.arraysize = 1
+
+    def _fetchmany(self, size):
+        out = self.rows[:size]
+        self.rows = self.rows[size:]
+        return out
+
+    def _close(self):
+        self.closed_flag = True
+
+
+fcur = FakeCursor([(1,), (2,), (3,)])
+print('fetchone', fcur.fetchone(), fcur.fetchone())
+fcur.arraysize = 1
+print('fetchmany', fcur.fetchmany(), fcur.fetchall())
+fcur2 = FakeCursor([(1,), (2,), (3,)])
+print('fetchmany all', fcur2.fetchmany(0), fcur2.fetchmany(5))
+fcur3 = FakeCursor([('a',), ('b',)])
+print('iterate', [r[0] for r in fcur3])
+fcur4 = FakeCursor([(1,), (2,)])
+fcur4.row_factory = lambda cursor, row: ('r',) + tuple(row)
+print('factory', fcur4.fetchall())
+fcur5 = FakeCursor([(1,)])
+fcur5.close()
+print('closed', fcur5.closed_flag, fcur5.description, etype(lambda: fcur5.fetchone()))
+print('DONE')

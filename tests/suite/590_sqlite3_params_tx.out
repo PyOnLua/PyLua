@@ -1,0 +1,58 @@
+-- placeholders --
+['num1', 'num2', 'named-colon', 'named-at', 'named-dollar']
+-- executemany --
+list rowcount 2
+gen rowcount 2
+empty rowcount 0
+em select -> ProgrammingError: executemany() can only execute DML statements.
+-- type roundtrip --
+none (1,)
+scalars (1, 0, 9223372036854775807, -9223372036854775808, b'\x00\x01\xfe')
+bytearray (b'ba',)
+memoryview (b'mv',)
+overflow -> OverflowError: Python int too large to convert to SQLite INTEGER
+overflow -> OverflowError: Python int too large to convert to SQLite INTEGER
+unsupported list -> ProgrammingError: Error binding parameter 1: type 'list' is not supported
+bad param count -> ProgrammingError: Incorrect number of bindings supplied. The current statement uses 2, and there are 1 supplied.
+named missing -> ProgrammingError: You did not supply a value for binding parameter :x.
+dict on qmark -> ProgrammingError: Binding 1 has no name, but you supplied a dictionary (which has only names).
+params none -> ProgrammingError: parameters are of unsupported type
+params int -> ProgrammingError: parameters are of unsupported type
+-- legacy transaction --
+ddl in_tx False iso empty True
+insert in_tx True
+rollback False 0
+commit False 1
+ctx rollback False 1
+ctx commit False 2
+-- isolation_level --
+iso 'DEFERRED'
+iso 'IMMEDIATE'
+iso 'EXCLUSIVE'
+iso 'DEFERRED'
+iso None
+iso ''
+iso bad -> ValueError: isolation_level string must be '', 'DEFERRED', 'IMMEDIATE', or 'EXCLUSIVE'
+iso immediate in_tx False
+iso immediate after insert in_tx True
+-- autocommit modes --
+ac true in_tx False
+ac true insert in_tx False 1
+ac bad -> ValueError: autocommit must be True, False, or sqlite3.LEGACY_TRANSACTION_CONTROL
+ac false in_tx True
+ac false ddl in_tx True
+ac false after commit in_tx True
+-- total_changes --
+total changes 3
+-- row_factory --
+Row abc abc 5 2 ['abc', 5] ['code', 'qty']
+slice ('abc', 5) tuple
+row miss -> IndexError: No item with that key
+factory off ('abc',)
+con factory off ('abc',)
+-- text_factory --
+upper ('ABC',)
+bytes (b'abc',)
+-- close does not commit --
+after close count 0
+DONE

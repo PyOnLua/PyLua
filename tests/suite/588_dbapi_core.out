@@ -1,0 +1,56 @@
+-- module --
+2.0 1 None qmark
+qmark named
+bad paramstyle -> ValueError: unknown paramstyle: 'bogus'
+qmark numeric named format pyformat
+-- exceptions --
+True False
+True
+True
+True
+DataError True
+OperationalError True
+IntegrityError True
+InternalError True
+ProgrammingError True
+NotSupportedError True
+OperationalError NotSupportedError
+-- type objects --
+True False True
+True True True
+False True False
+True
+-- constructors --
+2024-02-29 date
+01:02:03 2024-01-02 03:04:05
+True True True
+b'ab' b'cd' b'ef'
+-- connection base --
+False '' None
+True True
+True True
+base cursor -> NotSupportedError: cursor() is not implemented by this driver
+base commit -> NotSupportedError: commit() is not implemented by this driver
+base rollback -> NotSupportedError: rollback() is not implemented by this driver
+base close -> NotSupportedError: close() is not implemented by this driver
+base in_transaction -> NotSupportedError: in_transaction is not implemented by this driver
+base execute -> NotSupportedError: cursor() is not implemented by this driver
+enter returns self True
+ctx ok ['commit']
+ctx exc ['rollback']
+exit returns false False
+ctx after manual exit ['rollback', 'commit']
+-- cursor base --
+1 None -1 None None
+True
+NotSupportedError
+NotSupportedError
+None None None
+NotSupportedError
+fetchone (1,) (2,)
+fetchmany [(3,)] []
+fetchmany all [(1,), (2,), (3,)] []
+iterate ['a', 'b']
+factory [('r', 1), ('r', 2)]
+closed True None ProgrammingError
+DONE

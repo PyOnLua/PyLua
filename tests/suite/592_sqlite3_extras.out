@@ -1,0 +1,35 @@
+-- shortcuts --
+execute returns Cursor -1
+executemany returns Cursor 2 2
+select (2,)
+executescript Cursor (4,)
+cursor executescript rowcount -1 (1,)
+-- connection error codes --
+no error code 0 SQLITE_OK
+after unique 2067 SQLITE_CONSTRAINT_UNIQUE
+cursor code 2067 SQLITE_CONSTRAINT_UNIQUE
+after syntax 1 SQLITE_ERROR
+-- factory --
+MyConnection myconn
+MyCursor mycursor True
+(1,)
+-- uri --
+(1,)
+bad uri path -> OperationalError: unable to open database file
+-- accepted-and-ignored args --
+(1,) None None
+text_factory default True
+-- autocommit true --
+in_tx False iso ''
+after rollback count 1
+-- Binary / Row --
+memoryview b'ab' True
+True False False True
+[1, 'x'] 2 1 x (1, 'x')
+-- cursor state --
+initial None -1 None 1
+after ddl None -1
+after insert None 1 1
+after select -1 1
+fetch all [(1,)] then None []
+DONE

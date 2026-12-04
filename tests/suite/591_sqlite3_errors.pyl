@@ -1,0 +1,94 @@
+# 591_sqlite3_errors — 错误映射：SQL 语法/约束/绑定/关闭/多语句/executemany 只读，
+# 以及异常对象上的 sqlite_errorcode / sqlite_errorname。输出与 CPython sqlite3 对拍。
+import sqlite3
+from dbapi_compliance import expect_raises, section
+
+section('sql errors')
+con = sqlite3.connect(':memory:')
+cur = con.cursor()
+expect_raises('syntax', sqlite3.OperationalError, lambda: cur.execute('selec 1'))
+expect_raises('no table', sqlite3.OperationalError,
+              lambda: cur.execute('select * from nope'))
+expect_raises('no column', sqlite3.OperationalError,
+              lambda: cur.execute('select nope from sqlite_master'))
+
+cur.execute('create table t(a integer primary key, b text not null unique, '
+            'c integer check (c > 0))')
+cur.execute('insert into t values (1, ?, 1)', ('x',))
+expect_raises('pk', sqlite3.IntegrityError,
+              lambda: cur.execute('insert into t values (1, ?, 1)', ('y',)))
+expect_raises('unique', sqlite3.IntegrityError,
+              lambda: cur.execute('insert into t values (2, ?, 1)', ('x',)))
+expect_raises('notnull', sqlite3.IntegrityError,
+              lambda: cur.execute('insert into t values (3, ?, 1)', (None,)))
+expect_raises('check', sqlite3.IntegrityError,
+              lambda: cur.execute('insert into t values (4, ?, 0)', ('z',)))
+expect_raises('datatype', sqlite3.IntegrityError,
+              lambda: cur.execute('insert into t(a) values (?)', ('text-id',)))
+
+section('driver errors')
+expect_raises('bad count', sqlite3.ProgrammingError,
+              lambda: cur.execute('select ?, ?', (1,)))
+expect_raises('named missing', sqlite3.ProgrammingError,
+              lambda: cur.execute('select :x', {'y': 1}))
+expect_raises('dict on qmark', sqlite3.ProgrammingError,
+              lambda: cur.execute('select ?', {'a': 1}))
+expect_raises('params none', sqlite3.ProgrammingError,
+              lambda: cur.execute('select ?', None))
+expect_raises('params int', sqlite3.ProgrammingError,
+              lambda: cur.execute('select ?', 5))
+expect_raises('unsupported value', sqlite3.ProgrammingError,
+              lambda: cur.execute('select ?', (['x'],)))
+expect_raises('multi statement', sqlite3.ProgrammingError,
+              lambda: cur.execute('select 1; select 2'))
+expect_raises('em select', sqlite3.ProgrammingError,
+              lambda: cur.executemany('select ?', [(1,)]))
+expect_raises('execute non-str', TypeError, lambda: cur.execute(123))
+
+section('exception attributes')
+for label, fn in (
+    ('syntax', lambda: cur.execute('selec 1')),
+    ('no table', lambda: cur.execute('select * from nope')),
+    ('pk', lambda: cur.execute('insert into t values (1, ?, 1)', ('q',))),
+    ('notnull', lambda: cur.execute('insert into t values (5, ?, 1)', (None,))),
+):
+    try:
+        fn()
+        print(label, '-> no error')
+    except sqlite3.Error as e:
+        print(label, '->', type(e).__name__, e.sqlite_errorcode, e.sqlite_errorname)
+
+section('error hierarchy')
+try:
+    cur.execute('select * from missing_table')
+except sqlite3.DatabaseError as e:
+    print('caught as DatabaseError', type(e).__name__)
+try:
+    cur.execute('select ?', (1, 2))
+except sqlite3.Error as e:
+    print('caught as Error', type(e).__name__)
+print(issubclass(sqlite3.ProgrammingError, sqlite3.InterfaceError))
+
+section('closed objects')
+cur2 = con.cursor()
+cur2.close()
+expect_raises('closed cursor exec', sqlite3.ProgrammingError,
+              lambda: cur2.execute('select 1'))
+expect_raises('closed cursor fetch', sqlite3.ProgrammingError, lambda: cur2.fetchone())
+con.close()
+expect_raises('closed conn exec', sqlite3.ProgrammingError,
+              lambda: con.execute('select 1'))
+expect_raises('closed conn cursor', sqlite3.ProgrammingError, lambda: con.cursor())
+expect_raises('closed conn commit', sqlite3.ProgrammingError, lambda: con.commit())
+expect_raises('closed conn in_tx', sqlite3.ProgrammingError,
+              lambda: con.in_transaction)
+
+section('still alive after errors')
+con3 = sqlite3.connect(':memory:')
+cur3 = con3.cursor()
+cur3.execute('create table k(a)')
+expect_raises('one error', sqlite3.OperationalError, lambda: cur3.execute('bad sql'))
+cur3.execute('insert into k values (1)')
+cur3.execute('select a from k')
+print('after error', cur3.fetchall(), con3.total_changes)
+print('DONE')
