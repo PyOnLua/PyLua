@@ -15,6 +15,7 @@ build-/
 *.7z
 *.log
 *.log.*
+*.bak
 # editors
 .vscode/
 .idea/
@@ -24,4 +25,5 @@ build-/
 src/runtime/prelude_src.inc
 __pycache__/
 tools/openssl-win-3.5/
+tools/sqlite3-win/
 
