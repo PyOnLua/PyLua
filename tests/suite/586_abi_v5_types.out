@@ -1,0 +1,13 @@
+<class 'v5.Seq'> Seq v5
+True False
+True True
+True False True
+Seq object
+object
+Sub True 5 10
+direct: cannot create 'Seq' instances
+42 7 42
+['custom', 'meth']
+Calc False True
+repr: <class 'v5.Seq'> <class 'v5.Calc'>
+DONE

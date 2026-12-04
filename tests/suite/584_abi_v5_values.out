@@ -1,0 +1,16 @@
+abi: 5
+(1, 'two', 3.5) tuple 3 two 4.5
+[1, 2, 3] set 3 True
+[1, 2] frozenset True
+set() frozenset()
+ValueError boom True
+True
+raised: v5 boom
+fallback: fallback msg
+mod exc: re-level
+barrier: None
+0
+[1, 41, 'kv', 2]
+churn: 30
+delta: 30 30
+DONE

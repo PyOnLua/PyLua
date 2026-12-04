@@ -2120,6 +2120,11 @@ const char* pyl_type_name(VM& vm, Value v) {
       snprintf(buf, 96, "%s", in->type && in->type->name ? in->type->name->data : "object");
       return buf;
     }
+    case T_PLUGIN: {  // v5：类型名取插件类型（无类型的旧对象回落 hooks 显示名）
+      PluginObj* po = (PluginObj*)o;
+      if (po->type && po->type->name) return po->type->name->data;
+      return po->hooks && po->hooks->type_name ? po->hooks->type_name : "plugin";
+    }
     case T_ITER: return "iterator";
     case T_WRAPPER:  // property / classmethod / staticmethod 对象各是其类型名
       return ((Wrapper*)o)->kind == W_PROPERTY ? "property"
@@ -2505,6 +2510,55 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
       }
       return false;
     }
+    if (o->tt == T_PLUGIN) {  // v5：与 pyl_getattr 的 T_PLUGIN 分支同序（hasattr/三参 getattr 可探）
+      PluginObj* po = (PluginObj*)o;
+      const pyl_obj_hooks* hk = po->hooks;
+      if (dunder_name(name, 9) && str_eq(name, pyl_rstr(vm, RID_CLASS)) && po->type) {
+        *out = v_ptrv(po->type);
+        return true;
+      }
+      if (plugin_allows_attrs(hk) && dunder_name(name, 8) && str_eq(name, pyl_rstr(vm, RID_DICT))) {
+        if (!po->attrs) {
+          po->attrs = pyl_new_dict(vm);
+          gc_barrier(vm, o, v_ptrv(po->attrs));
+        }
+        *out = v_ptrv(po->attrs);
+        return true;
+      }
+      if (po->type) {  // ① 类型字典
+        Value cv = type_find_attr(vm, po->type, name);
+        if (cv != VAL_UNDEF) {
+          Value wv = descr_as_wrapper(vm, cv);
+          if (wv != VAL_UNDEF) {
+            Wrapper* w = (Wrapper*)v_ptr(wv);
+            if (w->kind == W_PROPERTY) {
+              if (w->a == VAL_NONE) return false;
+              Value args[1] = {obj};
+              return try_call_swallows(vm, w->a, args, 1, 1, ATTR, out);
+            }
+            if (w->kind == W_CLASSMETHOD) { *out = bind_method(vm, v_ptrv(po->type), w->a); return true; }
+            *out = w->a;
+            return true;
+          }
+          if (v_is_ptr(cv) && (v_ptr(cv)->tt == T_FUNCTION || v_ptr(cv)->tt == T_NATIVE)) {
+            *out = bind_method(vm, obj, cv);
+            return true;
+          }
+          *out = cv;
+          return true;
+        }
+      }
+      if (hk && hk->getattr) {  // ② 钩子（err=1 视同未命中）
+        int err = 0;
+        Value r = hk->getattr(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self, name->data, &err);
+        if (!err) { *out = r; return true; }
+      }
+      if (po->attrs) {  // ③ 脚本属性字典
+        Value av;
+        if (dict_get_str(vm, po->attrs, name, &av)) { *out = av; return true; }
+      }
+      return false;
+    }
     if (o->tt == T_FUNCTION) {  // 函数属性（与 pyl_getattr 的 T_FUNCTION 分支同序；未命中落方法表）
       Function* fn = (Function*)o;
       Value fav;
@@ -2776,6 +2830,16 @@ bool pyl_trygetitem(VM& vm, Value obj, Value key, Value* out) {
       if (pos < 0) pos += (__int128)cnt;
       if (pos < 0 || pos >= (__int128)cnt) return false;
       *out = pyl_int(vm, (int64_t)((__int128)r->start + pos * (__int128)r->step));
+      return true;
+    }
+    case T_PLUGIN: {  // v5：插件 getitem 钩子；err=1 → 未命中（全吞语义）
+      PluginObj* po = (PluginObj*)o;
+      const pyl_obj_hooks* hk = po->hooks;
+      if (!hk || !PYL_OBJ_HAS(hk, getitem) || !hk->getitem) return false;
+      int err = 0;
+      Value r = hk->getitem(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self, key, &err);
+      if (err) return false;
+      *out = r;
       return true;
     }
     case T_INSTANCE: {
@@ -3418,12 +3482,49 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
     if (o->tt == T_PLUGIN) {
       PluginObj* po = (PluginObj*)o;
       const pyl_obj_hooks* hk = po->hooks;
-      const char* tn = hk && hk->type_name ? hk->type_name : "plugin";
+      const char* tn = hk && hk->type_name ? hk->type_name
+                        : (po->type && po->type->name ? po->type->name->data : "plugin");
+      // __class__ / __dict__（v5；__dict__ 仅 ALLOW_ATTRS 时可用）
+      if (dunder_name(name, 9) && str_eq(name, pyl_rstr(vm, RID_CLASS)) && po->type)
+        return v_ptrv(po->type);
+      if (plugin_allows_attrs(hk) && dunder_name(name, 8) && str_eq(name, pyl_rstr(vm, RID_DICT))) {
+        if (!po->attrs) {
+          po->attrs = pyl_new_dict(vm);
+          gc_barrier(vm, o, v_ptrv(po->attrs));  // 首建边屏障
+        }
+        return v_ptrv(po->attrs);
+      }
+      // ① 插件类型字典（类属性 / 脚本挂到类型上的方法）
+      if (po->type) {
+        Value cv = type_find_attr(vm, po->type, name);
+        if (cv != VAL_UNDEF) {
+          Value wv = descr_as_wrapper(vm, cv);
+          if (wv != VAL_UNDEF) {
+            Wrapper* w = (Wrapper*)v_ptr(wv);
+            if (w->kind == W_PROPERTY) {
+              if (w->a == VAL_NONE) pyl_error(vm, EXC_ATTRIBUTE, "unreadable attribute '%s'", name->data);
+              Value args[1] = {obj};
+              return pyl_call(vm, w->a, args, 1);
+            }
+            if (w->kind == W_CLASSMETHOD) return bind_method(vm, v_ptrv(po->type), w->a);
+            return w->a;  // staticmethod
+          }
+          if (v_is_ptr(cv) && (v_ptr(cv)->tt == T_FUNCTION || v_ptr(cv)->tt == T_NATIVE))
+            return bind_method(vm, obj, cv);
+          return cv;
+        }
+      }
+      // ② 插件 getattr 钩子
       if (hk && hk->getattr) {
         int err = 0;
         Value r = hk->getattr(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self,
                               name->data, &err);
         if (!err) return r;  // err=1 统一按"无此属性"（钩子内其它报错亦然——契约）
+      }
+      // ③ 脚本属性字典（仅 ALLOW_ATTRS 可达）
+      if (po->attrs) {
+        Value out;
+        if (dict_get_str(vm, po->attrs, name, &out)) return out;
       }
       pyl_error(vm, EXC_ATTRIBUTE, "'%s' object has no attribute '%s'", tn, name->data);
     }
@@ -3744,15 +3845,26 @@ void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
     if (o->tt == T_PLUGIN) {
       PluginObj* po = (PluginObj*)o;
       const pyl_obj_hooks* hk = po->hooks;
+      const char* tn = hk && hk->type_name ? hk->type_name
+                        : (po->type && po->type->name ? po->type->name->data : "plugin");
+      bool attrs_ok = plugin_allows_attrs(hk);
       if (hk && hk->setattr) {
         int rc = hk->setattr(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self,
                              name->data, v);
         if (rc == 0) return;
-        pyl_error(vm, EXC_ATTRIBUTE, "cannot set attribute '%s' on '%s' object",
-                  name->data, hk->type_name ? hk->type_name : "plugin");
+        if (!(rc == -1 && attrs_ok))  // -1 = 回落脚本属性字典（仅 ALLOW_ATTRS）
+          pyl_error(vm, EXC_ATTRIBUTE, "cannot set attribute '%s' on '%s' object",
+                    name->data, tn);
       }
-      pyl_error(vm, EXC_ATTRIBUTE, "'%s' object does not support attribute assignment",
-                hk && hk->type_name ? hk->type_name : "plugin");
+      // 无钩子（或钩子回落）且允许属性 → 宿主托管的属性字典；否则保持 v4 只读
+      if (!attrs_ok)
+        pyl_error(vm, EXC_ATTRIBUTE, "'%s' object does not support attribute assignment", tn);
+      if (!po->attrs) {
+        po->attrs = pyl_new_dict(vm);
+        gc_barrier(vm, o, v_ptrv(po->attrs));  // 首建边屏障
+      }
+      dict_set_str(vm, po->attrs, name, v);
+      return;
     }
     if (o->tt == T_TYPE) {
       // 元类覆盖了 __setattr__
@@ -3848,6 +3960,16 @@ void pyl_delattr(VM& vm, Value obj, Str* name) {
       if (!m->globals || !dict_del_str(vm, m->globals, name))
         pyl_error(vm, EXC_ATTRIBUTE, "'module' object has no attribute '%s'", name->data);
       return;
+    }
+    if (o->tt == T_PLUGIN) {  // v5：仅 ALLOW_ATTRS 时脚本属性可删；其余保持 v4 语义
+      PluginObj* po = (PluginObj*)o;
+      const pyl_obj_hooks* hk = po->hooks;
+      if (plugin_allows_attrs(hk)) {
+        if (po->attrs && dict_del_str(vm, po->attrs, name)) return;
+        const char* tn = hk && hk->type_name ? hk->type_name
+                          : (po->type && po->type->name ? po->type->name->data : "plugin");
+        pyl_error(vm, EXC_ATTRIBUTE, "'%s' object has no attribute '%s'", tn, name->data);
+      }
     }
     if (o->tt == T_TYPE) {
       Type* t = (Type*)o;
@@ -4400,6 +4522,19 @@ Value pyl_getitem(VM& vm, Value obj, Value key) {
         }
         pyl_error(vm, EXC_TYPE, "memoryview: invalid slice key");
       }
+      case T_PLUGIN: {  // v5：插件 getitem 钩子；*err=1 → KeyError（同 dict 文案）
+        PluginObj* po = (PluginObj*)o;
+        const pyl_obj_hooks* hk = po->hooks;
+        if (!hk || !PYL_OBJ_HAS(hk, getitem) || !hk->getitem)
+          pyl_error(vm, EXC_TYPE, "'%s' object is not subscriptable", pyl_type_name(vm, obj));
+        int err = 0;
+        Value r = hk->getitem(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self, key, &err);
+        if (err) {
+          Str* kr = pyl_repr(vm, key);
+          pyl_error(vm, EXC_KEY, "%s", kr->data);
+        }
+        return r;
+      }
       case T_INSTANCE: {
         Instance* in = (Instance*)o;
         Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_GETITEM));
@@ -4842,6 +4977,17 @@ bool pyl_truthy(VM& vm, Value v) {
       return mv_shape(m)[0] != 0;
     }
     case T_DECIMAL: return dec_truthy((Decimal*)o);
+    case T_PLUGIN: {  // v5：有 len 钩子 → len != 0；无钩子 → 恒真（v4 行为）
+      PluginObj* po = (PluginObj*)o;
+      const pyl_obj_hooks* hk = po->hooks;
+      if (hk && PYL_OBJ_HAS(hk, len) && hk->len) {
+        int err = 0;
+        int64_t n = hk->len(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self, &err);
+        if (err) pyl_error(vm, EXC_TYPE, "object of type '%s' has no len()", pyl_type_name(vm, v));
+        return n != 0;
+      }
+      return true;
+    }
     case T_INSTANCE: {
       Instance* in = (Instance*)o;
       Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_BOOL));
@@ -4883,6 +5029,19 @@ uint64_t pyl_len(VM& vm, Value v) {
         mv_check_live(vm, m);
         if (m->ndim == 0) pyl_error(vm, EXC_TYPE, "0-dim memory has no length");
         return (uint64_t)mv_shape(m)[0];
+      }
+      case T_PLUGIN: {  // v5：len 钩子；无钩子 → 落尾部 TypeError
+        PluginObj* po = (PluginObj*)o;
+        const pyl_obj_hooks* hk = po->hooks;
+        if (hk && PYL_OBJ_HAS(hk, len) && hk->len) {
+          int err = 0;
+          int64_t n = hk->len(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self, &err);
+          if (!err) {
+            if (n < 0) pyl_error(vm, EXC_VALUE, "__len__() should return >= 0");
+            return (uint64_t)n;
+          }
+        }
+        break;
       }
       case T_TYPE: {
         // len(类) 走 type(类).__len__ 同型（EnumMeta.__len__ 计成员数）
@@ -5065,6 +5224,18 @@ bool pyl_contains(VM& vm, Value item, Value container) {
         }
         break;  // 回落到迭代
       }
+      case T_PLUGIN: {  // v5：contains 钩子；无钩子回落迭代（同实例语义）
+        PluginObj* po = (PluginObj*)o;
+        const pyl_obj_hooks* hk = po->hooks;
+        if (hk && PYL_OBJ_HAS(hk, contains) && hk->contains) {
+          int err = 0;
+          int r = hk->contains(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self, item, &err);
+          if (err)
+            pyl_error(vm, EXC_TYPE, "argument of type '%s' is not iterable", pyl_type_name(vm, container));
+          return r != 0;
+        }
+        break;  // 回落到迭代
+      }
       case T_INSTANCE: {
         Instance* in = (Instance*)o;
         Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_CONTAINS));
@@ -5159,6 +5330,15 @@ Value pyl_getiter(VM& vm, Value v) {
         Value n = type_find_attr(vm, in->type, pyl_rstr(vm, RID_NEXT));
         if (n != VAL_UNDEF) return v;
         break;
+      }
+      case T_PLUGIN: {  // v5：iter 钩子——1/*out 为迭代器值（PYL_UNDEF → 自身即迭代器）；0 → 自身
+        PluginObj* po = (PluginObj*)o;
+        const pyl_obj_hooks* hk = po->hooks;
+        if (!hk || !PYL_OBJ_HAS(hk, iter) || !hk->iter) break;  // → 不可迭代
+        pyl_value itv = PYL_NONE;
+        int rc = hk->iter(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self, &itv);
+        if (rc == 0 || itv == PYL_UNDEF) return v;
+        return (Value)itv;
       }
       case T_TYPE: {
         // iter(类) 走 type(类).__iter__ 同型
@@ -5319,6 +5499,17 @@ bool pyl_iternext(VM& vm, Value iter, Value* out) {
     // reader 跨 csv_reader_next 内部的多次重入（输入迭代器 __next__ 等）保活——不是"只传不留"（被调方在重入之间持续使用它），根保留
     PinGuard pi(vm, iter);
     return csv_reader_next(vm, iter, out);
+  }
+  if (o->tt == T_PLUGIN) {  // v5：next 钩子——1=产出，0=耗尽；错误经 raise_exception 抛出
+    PluginObj* po = (PluginObj*)o;
+    const pyl_obj_hooks* hk = po->hooks;
+    if (!hk || !PYL_OBJ_HAS(hk, next) || !hk->next)
+      pyl_error(vm, EXC_TYPE, "'%s' object is not an iterator", pyl_type_name(vm, iter));
+    pyl_value outv = PYL_NONE;
+    int rc = hk->next(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self, &outv);
+    if (rc == 0) return false;
+    *out = (Value)outv;
+    return true;
   }
   if (o->tt == T_INSTANCE) {
     Instance* in = (Instance*)o;

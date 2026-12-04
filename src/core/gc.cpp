@@ -454,6 +454,9 @@ static void gc_mark_roots(VM& vm, bool minor) {
   if (vm.mon) gc_mark_value(vm, v_ptrv(vm.mon));
   // 元类 __call__ 默认实现的一次性跳过标记（typing 轮 3c）：存活期持有被实例化的类——常驻根
   if (v_is_ptr(vm.meta_call_skip)) gc_mark_value(vm, vm.meta_call_skip);
+  // v5：插件类型缓存（per-VM 链；Type 本体随 GC 回收，节点是根登记处）
+  for (PluginTypeNode* ptn = vm.plugin_types; ptn; ptn = ptn->next)
+    if (ptn->type) gc_mark_value(vm, v_ptrv(ptn->type));
   // weak_pending/finals 队根挂（审核轮存量洞修复）
   for (uint32_t i = 0; i < vm.weak_pending_n * 2; i++)
     gc_mark_value(vm, vm.weak_pending[i]);
@@ -883,6 +886,10 @@ void gc_minor(VM& vm) {
   g.gray_n = 0;
   gc_mark_roots(vm, true);
   gc_rescan_coroutines(vm, false);  // 弱枚举：全量 traverse 保栈上幼年值，不标本体（防致盲 atomic 过滤）
+  // v5：带 mark 钩子的 OLD 插件强制重扫——插件 C 侧写入不经写屏障，老插件可能持幼年值。
+  // 遍历只标其子（幼年子被置灰随 propagate 追）；OLD 插件本体不被回收，遍历无副作用。
+  for (PluginObj* po = vm.plugin_mark_head; po; po = po->gc_mark_next)
+    if (gc_is_old((GCObject*)po)) traverse_obj(vm, (GCObject*)po, false);
   // TOUCHED 双缓冲：t1=本轮新触碰、t2=上轮触碰。
   for (uint32_t i = 0; i < g.rem2_n; i++) {  // t2：第二轮重扫 → 回归 OLD
     GCObject* h = g.remembered2[i];
@@ -982,6 +989,16 @@ void gc_barrier_slow(VM& vm, GCObject* holder, GCObject* child) {
     g.remembered[g.rem_n++] = holder;
     holder->marked |= GC_REM_T1;
   }
+}
+
+// v5 插件 barrier 槽：插件把脚本值写入 self 后调用。增量 major 的 PROPAGATE 阶段把新值置灰；
+// 分代 minor 的 OLD→幼年边由"带 mark 钩子的 OLD 插件强制重扫"兜底（gc_minor），故此处不记记忆集。
+void gc_barrier_value(VM& vm, Value v) {
+  if (!v_is_ptr(v)) return;
+  if (vm.gc.phase != GCS_PROPAGATE) return;
+  GCObject* child = v_ptr(v);
+  if ((child->marked & 0x3) > GC_WHITE1) return;
+  mark_obj_gray(vm, child);
 }
 
 // ---------------- 分配 ----
@@ -1278,10 +1295,27 @@ static void gc_free_thread(VM&, GCObject* o) {
   pyl_thread_unref(((ThreadH*)o)->tid);
 }
 
-// T_PLUGIN：句柄式——trav 无子引用（self 禁持脚本值——契约，见 host/pylua_ext.h）
-static void gc_trav_plugin(VM&, GCObject*) {}
-static void gc_free_plugin(VM&, GCObject* o) {
+// T_PLUGIN（v5）：标记宿主托管的 type/attrs；插件 C 侧脚本值经 mark 钩子枚举。
+// mark 契约：STW 遍历期只准枚举 pyl_value 并 cb(ud, v)——禁分配/VM api（见 host/pylua_ext.h）。
+static void plugin_mark_cb(void* ud, pyl_value v) { gc_mark_value(*(VM*)ud, (Value)v); }
+static void gc_trav_plugin(VM& vm, GCObject* o) {
   PluginObj* po = (PluginObj*)o;
+  if (po->type) gc_mark_value(vm, v_ptrv(po->type));
+  if (po->attrs) gc_mark_value(vm, v_ptrv(po->attrs));
+  const pyl_obj_hooks* hk = po->hooks;
+  if (hk && PYL_OBJ_HAS(hk, mark) && hk->mark)
+    hk->mark((pyl_vm*)(void*)&vm, po->self, plugin_mark_cb, &vm);
+}
+static void gc_free_plugin(VM& vm, GCObject* o) {
+  PluginObj* po = (PluginObj*)o;
+  // 从 per-VM 强制重扫链摘除（链只在 new_object 时按 mark 钩子登记）
+  if (po->hooks && PYL_OBJ_HAS(po->hooks, mark) && po->hooks->mark) {
+    PluginObj** pp = &vm.plugin_mark_head;
+    while (*pp) {
+      if (*pp == po) { *pp = po->gc_mark_next; break; }
+      pp = &(*pp)->gc_mark_next;
+    }
+  }
   if (po->hooks && po->hooks->free) po->hooks->free(po->self);
 }
 

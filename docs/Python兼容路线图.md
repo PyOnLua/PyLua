@@ -13,7 +13,7 @@
 - 标准库为三层架构（详见[标准库说明](标准库说明.md)）：
   - **原生层**：C++ 直实现，`vm_bootstrap` 注册（`math/time/sys/json/gc/serialize/weakref/zlib/array` + 10 个单下划线内核）。
   - **脚本层**：`stdlib/*.pyl`（`_prelude.pyl` + 45 个懒载模块）。
-  - **外置 `.pil` 层**：二进制插件（v2 C ABI）+ 脚本前端，先例为 `_ctypes.pil`。
+  - **外置 `.pil` 层**：二进制插件（v5 C ABI，41 槽；旧 v1–v4 插件按 `struct_size` 兼容）+ 脚本前端，先例为 `_ctypes.pil`。
 - 不支持 CPython `.pyd`/`.so` C 扩展 ABI；`import` 探测链为源码/`.py`/`.plc`/`.pil`。
 - 兼容口径是**接口级**：模块可导入、常用 API 存在、常见路径行为正确；边界与偏差逐条写入[已知问题](已知问题.md) §3.3。
 
@@ -98,8 +98,9 @@
 ### 5.3 `.pil` 的固有限制（写入文档，实施时必须遵守）
 
 - 单文件 `embed` 构建**不内嵌 `.pil`**（`build.sh` 只内嵌脚本标准库；`_ctypes.pil` 同款限制）。
-- 每平台单独构建/签名；插件 ABI 冻结在 v2（`pyl_ApiV1` 约 33 槽），扩展只能向后兼容。
-- 插件对象**默认不透明**：核心仅提供 `getattr/setattr/free` 钩子；算术、比较、`hash`、`repr`、下标、`abs`、真值均不识别 `T_PLUGIN`。
+- 每平台单独构建/签名；插件 ABI 当前为 v5（`pyl_ApiV1` 43 槽；v5 追加 `new_tuple/new_set/new_exception/raise_exception/barrier` 与迭代槽 `getiter/iternext`），扩展只能向后兼容尾加。C++ 插件可选薄封装 `src/host/pylua_ext.hpp`（见 `插件C++封装.md`）。
+- 插件对象（v5）：每个 `pyl_obj_hooks` 对应真类型（`type`/`isinstance`/类属性），支持 `getattr/setattr/free` 与 `mark/iter/next/len/getitem/contains/call/repr` 钩子、`PYL_OBJ_ALLOW_ATTRS` 脚本属性字典；**仍不支持** `setitem`/`delitem`/`hash`/`eq`/比较、原生句柄代理子类与从 C 造类（见 `已知问题.md` §3.4）。
+- v1–v4 插件继续按 `struct_size` 兼容加载；旧 `[value, error]` 列表错误约定冻结，v5 新代码统一抛真实异常。
 - 宿主分配的指针不能交给插件 `free`（反之亦然）；`.pil` DLL 有自己的 CRT。
 - 7 步导入链中 `.pil` 是最后一步；入口符号为 `pyl_module_<name>`（`.` 换 `_`）。
 
@@ -111,7 +112,7 @@
 
 - 已落地（2026-12-03）：算法底座 `third_party/hashlib/`（MD5/SHA1/SHA224/SHA256/SHA384/SHA512，`MANIFEST.sha256` 由 `build.sh` 校验），插件 `src/ext/hashlib/hashlib_core.c` 仅包含 `host/pylua_ext.h`、导出 `pyl_module__hashlib`；有状态上下文用 `new_object` + `hooks->free`，方法经 `hooks->getattr` 绑定 self。
 - 脚本前端 `stdlib/hashlib.pyl`：`new`、`md5/sha*/sha224/256/384/512`、`_Hash` 形状层（`update/digest/hexdigest/copy/name/digest_size/block_size`）、`pbkdf2_hmac`（HMAC 脚本实现）、`file_digest`、`algorithms_guaranteed/available`。
-- 边界：`raise` 只能 RuntimeError 或 `raise_value`；`str_data/bytes_data` 指针仅在下次 API 调用前有效；ABI 无 tuple/set 构造槽；无 sha3/blake2/shake/scrypt（记入已知问题）。
+- 边界：`raise` 只能 RuntimeError 或 `raise_value`；`str_data/bytes_data` 指针仅在下次 API 调用前有效；v5 起已可用 `new_tuple` / `new_set` / `new_exception` / `raise_exception`（`hashlib.pil` 仍保留既有 `raise` 用法，不影响 v5 新驱动按异常优先实现）；无 sha3/blake2/shake/scrypt（记入已知问题）。
 - 后续依赖已落地（2026-12-03）：`hmac`、`secrets`、`uuid` 均为纯脚本；`hmac` 复用 `hashlib.new`，`secrets` 新增 `random.SystemRandom`（`os.urandom`），`uuid` 新增原生 `time.time_ns` 并移植 3.15 的 RFC 9562 版本（用例 559–561）。
 
 ### 6.2 complex.pil（已实施，脚本层为主）

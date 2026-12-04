@@ -1,0 +1,39 @@
+# 586_abi_v5_types — ABI v5：插件类型身份（type()/isinstance/issubclass/类属性）、
+# 子类化边界（Sub() 为普通实例，不代理原生句柄；直接实例化插件基类型报 TypeError）。
+f = loadlib("build/testext.pil", "pyl_module_testext")
+m = f()
+
+s1 = m.v5_seq()
+s2 = m.v5_seq()
+c = m.v5_calc(1)
+T = type(s1)
+print(T, T.__name__, T.__module__)
+print(type(s1) is type(s2), type(s1) is type(c))
+print(type(s1) is T, s1.__class__ is T)
+print(isinstance(s1, T), isinstance(c, T), issubclass(T, object))
+print(T.__mro__[0].__name__, T.__mro__[1].__name__)
+print(T.__bases__[0].__name__)
+
+class Sub(T):
+    def __init__(self):
+        self.y = 5
+    def twice(self):
+        return self.y * 2
+
+sub = Sub()
+print(type(sub).__name__, isinstance(sub, T), sub.y, sub.twice())
+try:
+    T()
+except TypeError as e:
+    print("direct:", e)
+
+# 类属性 / 脚本挂方法：插件对象经类型字典读到（函数绑定为方法）
+T.custom = 42
+T.meth = lambda self: 7
+print(s1.custom, s1.meth(), sub.custom)
+print(sorted(k for k in T.__dict__ if not k.startswith("__")))
+
+T2 = type(m.v5_calc(0))
+print(T2.__name__, T is T2, isinstance(c, T2))
+print("repr:", repr(T), repr(T2))
+print("DONE")

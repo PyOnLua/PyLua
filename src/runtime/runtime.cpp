@@ -126,6 +126,87 @@ static Type* new_prim_type_with_base(VM& vm, const char* name, PrimKind kind, Ty
   return t;
 }
 
+// ---------------- ABI v5：插件类型工厂 ----------------
+// 每个 (VM, hooks) 懒建一个 Type 并缓存于 per-VM 链（GC 根）。身份语义：
+//   type(obj) is type(other_same_hooks_obj)；class Sub(PluginType) 可建；
+//   Sub() 产生普通 T_INSTANCE（payload_kind=0xFF，不代理原生句柄）；
+//   直接实例化 PluginType() 由 prim_type_call PK_PLUGIN 报 TypeError。
+Type* pyl_plugin_type(VM& vm, const pyl_obj_hooks* hooks) {
+  for (PluginTypeNode* n = vm.plugin_types; n; n = n->next)
+    if (n->hooks == hooks) return n->type;
+  const char* tn = (hooks && hooks->type_name && *hooks->type_name) ? hooks->type_name : "plugin";
+  const char* dot = nullptr;
+  for (const char* p = tn; *p; p++)
+    if (*p == '.') dot = p;
+  const char* clsname = tn;
+  Str* modstr = nullptr;
+  if (dot) {
+    uint32_t mn = (uint32_t)(dot - tn);
+    if (mn) modstr = pyl_str_new(vm, tn, mn, true);
+    clsname = dot + 1;
+  }
+  if (!*clsname) clsname = "plugin";
+  Type* t = (Type*)gc_alloc(vm, T_TYPE, sizeof(Type) + 3 * sizeof(Type*));
+  // 先清字段（gc_alloc 不清零；已链入 objects——半建对象被扫到时不读垃圾）
+  t->name = nullptr;
+  t->dict = nullptr;
+  t->mro = nullptr;
+  t->nmro = 0;
+  t->meta = nullptr;
+  t->bases = nullptr;
+  t->nbases = 0;
+  t->qualname = nullptr;
+  t->subclasses_wrefs = nullptr;
+  t->name = pyl_str_c(vm, clsname);
+  t->qualname = t->name;
+  t->dict = pyl_new_dict(vm);
+  t->prim_kind = (uint8_t)PK_PLUGIN;
+  t->payload_kind = 0xFF;
+  // 与 PK_PLUGIN 表位对齐，另置 BASETYPE/HEAPTYPE：允许 class Sub(PluginType) 与类属性写入
+  t->tp_flags = 20738u | TFC_BASETYPE | TFC_HEAPTYPE;
+  t->vm_flags = 0;
+  t->mro_stamp = 0;
+  t->mro_epoch = 0;
+  t->hook_epoch = 0;
+  t->mro = (Type**)((char*)t + sizeof(Type));
+  t->mro[0] = t;
+  t->nmro = 1;
+  if (vm.object_type) {
+    t->mro[1] = vm.object_type;
+    t->nmro = 2;
+  }
+  // 直接基类数组（__bases__）内联在 mro 容量之后：object 存在时恒 (object,)
+  t->bases = t->mro + 2;
+  t->nbases = 0;
+  if (vm.object_type) {
+    t->bases[0] = vm.object_type;
+    t->nbases = 1;
+  }
+  t->meta = vm.prim_types[PK_TYPE];
+  dict_set_str(vm, t->dict, pyl_str_c(vm, "__module__"),
+               v_ptrv(modstr ? modstr : pyl_str_c(vm, "builtins")));
+  dict_set_str(vm, t->dict, pyl_str_c(vm, "__qualname__"), v_ptrv(t->name));
+  // 缓存节点最后分配：此前若 OOM 长跳，Type 由 GC 回收、无裸内存泄漏
+  PluginTypeNode* node = (PluginTypeNode*)malloc(sizeof(PluginTypeNode));
+  if (!node) pyl_error(vm, EXC_MEMORY, "plugin type cache: out of memory");
+  node->hooks = hooks;
+  node->type = t;
+  node->next = vm.plugin_types;
+  vm.plugin_types = node;
+  return t;
+}
+
+// vm_destroy：释放缓存节点。调用点在 gc_free_all 之后——Type 指针可能已失效，节点只 free 不解引用。
+void pyl_plugin_types_destroy(VM& vm) {
+  PluginTypeNode* n = vm.plugin_types;
+  vm.plugin_types = nullptr;
+  while (n) {
+    PluginTypeNode* next = n->next;
+    free(n);
+    n = next;
+  }
+}
+
 // ---------------- 内置函数 ----
 static Value n_print(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   // sep/end 在 C 层经 sb.put/codec_encode 消费之前可能仅存 C 局部
@@ -240,6 +321,10 @@ Value pyl_type_of(VM& vm, Value v) {
   }
   if (v_is_ptr(v) && v_ptr(v)->tt == T_SET && ((Set*)v_ptr(v))->frozen)
     return v_ptrv(vm.frozenset_type);
+  if (v_is_ptr(v) && v_ptr(v)->tt == T_PLUGIN) {  // v5：插件对象 = 其 hooks 对应的类型
+    PluginObj* po = (PluginObj*)v_ptr(v);
+    if (po->type) return v_ptrv(po->type);
+  }
   PrimKind k = pyl_prim_kind(vm, v);
   if (k == PK_NONE && v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE)
     return v_ptrv(((Instance*)v_ptr(v))->type);
@@ -272,6 +357,8 @@ static bool isinstance_impl(VM& vm, Value obj, Value cls) {
     t = c->meta ? c->meta : vm.prim_types[PK_TYPE];
   }
   else if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE) t = ((Instance*)v_ptr(obj))->type;
+  else if (v_is_ptr(obj) && v_ptr(obj)->tt == T_PLUGIN && ((PluginObj*)v_ptr(obj))->type)
+    t = ((PluginObj*)v_ptr(obj))->type;  // v5：插件对象按其 hooks 类型判定
   else if (v_is_ptr(obj) && v_ptr(obj)->tt == T_SET && ((Set*)v_ptr(obj))->frozen)
     t = vm.frozenset_type;  // frozenset 不是 set 的实例（与 CPython 一致）
   else t = vm.prim_types[pyl_prim_kind(vm, obj)];
@@ -2057,8 +2144,10 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
             pyl_error(vm, EXC_TYPE, "multiple bases have instance lay-out conflict");
           layout = lay;
         }
-        // ③ BASETYPE 已置、布局无冲突
-        if (b->prim_kind != 0xFF && b != vm.prim_types[PK_TYPE] && type_payload_base(vm, b) == 0xFF)
+        // ③ BASETYPE 已置、布局无冲突。PK_PLUGIN 豁免：插件类型可继承，子类实例是普通
+        //    T_INSTANCE（payload_kind=0xFF，不代理原生句柄）——见 ABI v5 计划 §3.4
+        if (b->prim_kind != 0xFF && b->prim_kind != PK_PLUGIN &&
+            b != vm.prim_types[PK_TYPE] && type_payload_base(vm, b) == 0xFF)
           pyl_error(vm, EXC_TYPE, "cannot inherit from builtin type '%s'",
                     b->name ? b->name->data : "?");
       } else if (orig_bases) {
@@ -3896,6 +3985,9 @@ void vm_destroy(VM* vm) {
   gc_free_all(*vm);
   // 插件私有状态在 GC 全清之后释放：T_PLUGIN 的 free 钩子（ctypes 闭包归还空闲槽等）需要状态仍有效
   pyl_vm_state_destroy(*vm);
+  // v5：插件类型缓存节点（Type 本体已随 gc_free_all 回收——节点只 free，不解引用）
+  pyl_plugin_types_destroy(*vm);
+  vm->plugin_mark_head = nullptr;
   vm->alloc_fn(vm->alloc_ud, vm->main_co.stack, vm->main_co.stacksize * sizeof(Value), 0);
   vm->alloc_fn(vm->alloc_ud, vm->strtab, 0, 0);
   vm->strtab = nullptr;

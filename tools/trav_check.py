@@ -109,6 +109,9 @@ WHITELIST = {
     "gc_clear_weakrefs 清扫相位经专用路径判定（弱键表/WKD 同族）",
     ("Coroutine", "prev"): "恢复者链：协程全体经 co_roots 注册表每轮 mark_obj_gray 强保活"
     "（永续重扫设计），prev 所指协程必活；唯一读取点=YIELD 返回路径（此刻恢复者必在执行链上）",
+    ("PluginObj", "gc_mark_next"): "intrusive 重扫链：仅把'带 mark 钩子的插件对象'串进 "
+    "vm.plugin_mark_head，成员由 new_object 登记、free 摘除；对象存活性仍走常规可达性，"
+    "链本身不是持有边（遍历链只用于 minor 强制重扫，不保活）",
 }
 
 # 指针基类型属于以下集合 → GC 引用候选（连同 Value 标量字段）
@@ -828,6 +831,7 @@ R21_DELEGATE = {
     "pyl_ser_dumps": "pyl_land_recover",
     "pyl_ser_loads": "pyl_land_recover",
     "ext_trampoline": "pyl_land_recover",
+    "pyl_ext_plugin_call": "pyl_land_recover",  # ABI v5 插件 __call__ 钩子落点（loadlib.cpp 跨文件委托）
 }
 # 被委托函数不在同一文件时：只有这些文件里的委托可以跨文件去找（按 R21_DELEGATE_FILE 定位）。
 # 收窄到具体文件，合成文本的对照用例才不会被真实源码"接力"救成假阴性

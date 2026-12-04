@@ -4085,6 +4085,41 @@ static void test_loadlib_vm_cycle() {
   mark("[lvcycle] done\n");
 }
 
+// ABI v5：插件类型缓存是 per-VM 的——建 VM / 加载 testext / 建插件对象与类型 /
+// 销毁 / 重建，不应崩溃、串类型或泄漏（vm_destroy 释放缓存节点，Type 随 GC）。
+static void test_plugin_type_vm_cycle() {
+  mark("[ptcycle] enter\n");
+  if (!ck_file_exists("build/testext.pil")) {
+    printf("SKIP plugin_type_vm_cycle: build/testext.pil missing\n");
+    return;
+  }
+  static const char* kSrc =
+      "m = loadlib('build/testext.pil', 'pyl_module_testext')\n"
+      "mod = m()\n"
+      "a = mod.v5_seq()\n"
+      "b = mod.v5_seq()\n"
+      "assert type(a) is type(b)\n"
+      "assert type(a) is not type(mod.v5_calc(0))\n"
+      "assert len(a) == 3 and list(a) == [0, 1, 2]\n"
+      "T = type(a)\n"
+      "class Sub(T):\n"
+      "    pass\n"
+      "assert isinstance(Sub(), T)\n"
+      "mk = mod.v5_mark()\n"
+      "mk.set([1, 2, 3])\n"
+      "import gc\n"
+      "gc.collect()\n"
+      "assert mk.get() == [1, 2, 3]\n";
+  for (int i = 0; i < 20; i++) {
+    VM* v = vm_create();
+    CHECK(v != nullptr);
+    if (!v) break;
+    CHECK(run_src_in(*v, kSrc) == 0);
+    vm_destroy(v);
+  }
+  mark("[ptcycle] done\n");
+}
+
 // fatal anchor：线程级单槽 + set 返回旧锚（同线程多 VM 可保存/恢复）
 static void test_fatal_anchor_stack() {
   mark("[fanchor] enter\n");
@@ -4223,6 +4258,7 @@ int main(int argc, char** argv) {
     {"multi_vm_same_thread", test_multi_vm_same_thread},
     {"ctypes_vm_state", test_ctypes_vm_state},
     {"loadlib_vm_cycle", test_loadlib_vm_cycle},
+    {"plugin_type_vm_cycle", test_plugin_type_vm_cycle},
     {"fatal_anchor_stack", test_fatal_anchor_stack},
     {"sys_exit", test_sys_exit},
   };

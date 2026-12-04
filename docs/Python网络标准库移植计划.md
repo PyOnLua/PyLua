@@ -24,7 +24,7 @@ PyOnLua 现有标准库为「C++ 原生内核 + 85 个平铺 `stdlib/*.pyl` + �
   - `arm64/bin/libssl-3-arm64.dll`、`arm64/bin/libcrypto-3-arm64.dll`
   - `LICENSE.txt`
   - 不带 `ossl-modules/legacy.dll`、`engines-3/`（TLS 1.2/1.3 走内置 default provider，不需要 legacy/engine）。
-- `.pil` ABI v4 **不能建 tuple / 类 / 自定义异常**，插件只能 `raise` RuntimeError / `raise_value`；因此原生层统一返回 `[值, errno]` 列表，异常与 tuple 形状在 `.pyl` 前端完成。
+- `.pil` ABI v4（当时）**不能建 tuple / 类 / 自定义异常**，插件只能 `raise` RuntimeError / `raise_value`；因此原生层统一返回 `[值, errno]` 列表，异常与 tuple 形状在 `.pyl` 前端完成。**注（2026-12-04）**：ABI v5 已补 `new_tuple/new_set/new_exception/raise_exception`，但本批网络模块的列表协议按"旧 v1–v4 冻结"保持原样，不回溯改写。
 - 插件对象不能持有未生根的 `pyl_value`；因此 `pyexpat` 的脚本回调表由 `.pyl` 侧持有、每次 `Parse` 传字典；`_ssl` 用不透明对象 + 方法。
 - `build.sh` 只 `cp stdlib/*.pyl`，**不会复制包子目录**；必须改为保留目录结构。
 - 仓库无 `threading`，`socketserver.ThreadingMixIn` 将以串行降级实现；测试用 `threads.spawn`（多 VM）做环回服务端。

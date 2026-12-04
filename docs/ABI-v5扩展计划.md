@@ -1,7 +1,8 @@
 # ABI v5 扩展计划（面向 DB-API 2.0）
 
-> 状态：计划稿（2026-12-04），待执行。本轮只交付 ABI v5 + 文档 + 回归，不实现 DB-API/SQLite 驱动。
-> 关联：[DB-API设计.md](DB-API设计.md)。本计划落地后，DB-API 设计稿 §2.1 的 ABI 约束按其更新。
+> 状态：**已执行（2026-12-04）**。ABI v5 + 文档 + 回归已落地；`dbapi.pyl` / `sqlite3.pyl` / `_sqlite3.pil` 仍未实现。
+> 关联：[DB-API设计.md](DB-API设计.md)。DB-API 设计稿 §2.1 已按 v5 能力更新。
+> 执行偏差（相对原稿）：① 测试编号 575–577 已被调试体系用例占用，本轮用例改为 **584–586**；② 插件类型 `tp_flags` 实取 **22044**（脚本 heap 类的位集：含 BASETYPE/HEAPTYPE、无 IMMUTABLETYPE），原稿 20738 缺 BASETYPE/HEAPTYPE 且含 IMMUTABLETYPE，与"允许继承与类属性写入"目标冲突。
 
 ---
 
@@ -81,9 +82,9 @@
 
 ### 3.1 版本与 API 表
 
-- `PYL_ABI_VERSION`：4 → 5。
+- `PYL_ABI_VERSION`：4 → 5（保持 5；后续迭代槽为同版本表尾追加，不升版）。
 - `pyl_ApiV1` 只在表尾追加，v1–v4 布局不变。
-- v5 追加 5 槽（36 → 41）：
+- v5 追加 7 槽（36 → 43：值/异常/屏障 5 + 迭代 2）：
 
 | 槽 | 签名 | 说明 |
 |---|---|---|
@@ -92,6 +93,10 @@
 | `new_exception` | `pyl_value (*)(pyl_vm*, const char* module, const char* cls, const char* msg, int* err)` | 按模块/类名实例化异常；查找失败 `*err=1` 返回 `PYL_NONE` |
 | `raise_exception` | `void (*)(pyl_vm*, const char* module, const char* cls, const char* msg) PYL_API_NORETURN` | 查找并抛出异常；失败回落 `RuntimeError` |
 | `barrier` | `void (*)(pyl_vm*, pyl_value v)` | 增量 major 期间插件把值写入 `self` 后的写屏障；内部走 `gc_barrier_value` |
+| `getiter` | `pyl_value (*)(pyl_vm*, pyl_value v, int* err)` | 保护式取迭代器：`*err=1` → 不可迭代（返回 `PYL_NONE`） |
+| `iternext` | `int (*)(pyl_vm*, pyl_value it, pyl_value* out, int* err)` | 保护式迭代一步：`1` 产出 / `0` 耗尽 / `-1` 出错（`*err=1`、`*out` 为异常对象） |
+
+同轮附带可选的 C++ 薄封装 `src/host/pylua_ext.hpp`（`PinGuard`/`RootScope`/`IterGuard`/`RawBufOwner`/`CxxGuard`），只依赖公共 ABI；使用说明见[插件C++封装.md](插件C++封装.md)。
 
 ### 3.2 `pyl_obj_hooks` 尾部追加
 
@@ -148,7 +153,7 @@ typedef void (*pyl_mark_fn)(void* ud, pyl_value v);
 
 - 每个 `(VM, hooks)` 懒建一个 `Type`，缓存于 VM 的插件类型链表中并作为 GC 根。
 - 类型名来自 `hooks->type_name`：最后一个 `.` 前为 `__module__`，之后为类名/qualname；无 `.` 时归 `builtins`。
-- `tp_flags` 沿用 `PK_PLUGIN` 的 20738（含 BASETYPE/HEAPTYPE），允许继承与类属性写入；`prim_kind = PK_PLUGIN`。
+- `tp_flags` 实取 **22044**（与脚本 heap 类一致：含 BASETYPE/HEAPTYPE、无 IMMUTABLETYPE，保证可继承与类属性写入）；`prim_kind = PK_PLUGIN`，`payload_kind = 0xFF`。直接基类 `(object,)`，`__module__`/`__qualname__` 写入类型字典。
 - `type(obj)`、`__class__`、`isinstance` / `issubclass`、`pyl_type_name` 对 `T_PLUGIN` 返回该类型。
 - 子类化：`class Sub(PluginType)` 成立；`Sub()` 产生普通 `T_INSTANCE`，**不携带原生句柄、不回落插件协议**。直接实例化插件基类型（`PluginType()`）经 `prim_type_call` 报 TypeError。
 - VM 销毁时释放插件类型缓存节点；`Type` 本身随 GC 回收。
@@ -199,7 +204,8 @@ typedef void (*pyl_mark_fn)(void* ud, pyl_value v);
 | `src/core/gc.cpp` | `gc_trav_plugin` 标记 type/attrs/mark；带 mark 的 OLD 插件在 minor 强制置灰；`gc_barrier_value`；根标记插件类型缓存 |
 | `src/vm/vm.cpp` | `precall` 增加 `T_PLUGIN` 的 `call` 钩子分发，临时设置/恢复 ext 帧上下文 |
 | `tests/ext/testext.c` | 扩展 v5 值/异常/协议/属性/类型/GC 用例；保留全部旧列表协议用例 |
-| `tests/suite/575–577` | 新增 v5 值、协议、类型/属性/兼容回归 |
+| `tests/suite/584–586` | 新增 v5 值、协议、类型/属性/兼容回归（原定 575–577 已被调试体系用例占用） |
+| `tests/suite/587` | 迭代槽（getiter/iternext）与 C++ 薄封装回归（`tests/ext/testcxx.cpp`） |
 | `tests/test_all.cpp` | 新增插件类型缓存与 VM 生命周期用例 |
 | `docs/插件开发.md`、`已知问题.md`、`Python兼容路线图.md`、`DB-API设计.md` | 同步 v5、异常优先、旧列表冻结、三项不做、测试编号顺延 |
 
@@ -217,24 +223,28 @@ typedef void (*pyl_mark_fn)(void* ud, pyl_value v);
 
 ## 7. 测试
 
-1. **`tests/suite/575_abi_v5_values.pyl/.out`**
+1. **`tests/suite/584_abi_v5_values.pyl/.out`**
    - `new_tuple`（类型/内容/repr）、`new_set` / `frozenset`、`new_exception`、`raise_exception`；
    - 内建异常与模块异常；查找失败回落；
    - 旧列表返回仍原样可解包（回归）。
 
-2. **`tests/suite/576_abi_v5_protocols.pyl/.out`**
+2. **`tests/suite/585_abi_v5_protocols.pyl/.out`**
    - `len` / `getitem` / `contains` / `iter` / `next` / `call` / `repr` / truth；
    - `hasattr` / 三参 `getattr` 走插件钩子；
    - `PYL_OBJ_ALLOW_ATTRS` 的 set/get/del/`__dict__`；
    - `mark` 持有脚本值的 GC churn（`gc.collect` 后仍活）；
    - v4 尺寸 hooks 表仍只读、无协议。
 
-3. **`tests/suite/577_abi_v5_types.pyl/.out`**
+3. **`tests/suite/586_abi_v5_types.pyl/.out`**
    - 同 hooks 多对象 `type is` 一致、不同 hooks 类型不同；
    - `isinstance` / `issubclass`、类属性、`repr` 类型名；
    - `class Sub(PluginType)` 可建，`Sub()` 为普通实例；
    - 直接实例化插件基类型报 TypeError；
-   - 多 VM/VM 销毁后重新加载不崩。
+   - 多 VM/VM 销毁后重新加载不崩（`tests/test_all.cpp` 的 `plugin_type_vm_cycle`）。
+
+4. **`tests/suite/587_abi_v5_iter_cxx.pyl/.out`**（同版本追加轮）
+   - `getiter`/`iternext`：list/str/生成器/自身迭代器；不可迭代 `*err=1`；迭代错误 `-1 + err`（保护式不抛）；
+   - `pylua_ext.hpp`：`IterGuard`（错误重抛）、`PinGuard`（手写循环 + rebind）、`RootScope::keep`、`RawBufOwner`、`CxxGuard`。
 
 4. **`tests/ext/testext.c` + `tests/ext/main.pyl`**
    - 保留所有旧函数与列表返回断言；
@@ -251,7 +261,7 @@ typedef void (*pyl_mark_fn)(void* ud, pyl_value v);
 - `docs/插件开发.md`：v5 槽表（41）、钩子表、`struct_size` 兼容、属性开关、类型身份/继承边界、GC mark/barrier、异常安全契约、旧列表协议冻结说明。
 - `docs/已知问题.md`：移除“不能构造 tuple/无 mark/无协议”的旧限制；记录子类不代理原生句柄、无 setitem/hash/比较钩子、无 C 造类。
 - `docs/Python兼容路线图.md`：修正陈旧的 “ABI v2 / 33 槽” 描述。
-- `docs/DB-API设计.md`：§2.1 改为 v5 能力；§5 改为异常优先（不再推荐 `[value,error]`）；测试编号由 575–578 顺延为 578–581；注明本轮只交付 ABI。
+- `docs/DB-API设计.md`：§2.1 改为 v5 能力；§5 改为异常优先（不再推荐 `[value,error]`）；测试编号顺延为 588–591；注明本轮只交付 ABI。
 - `src/host/pylua_ext.h` 头注同步 v5 与各契约。
 
 ---
@@ -295,4 +305,22 @@ typedef void (*pyl_mark_fn)(void* ud, pyl_value v);
 - **longjmp 纪律**：异常优先后，插件抛错路径上的 C 资源必须已释放，或整段用 `pcall_native`。
 - **旧协议冻结**：任何“统一列表形状”的顺手改动都算越界；旧模块逐字节回归。
 - **工作区既有未提交调试改动**：只叠加 ABI 相关文件，不回退 `codegen/serial/monitoring` 等改动。
-- **测试编号**：575–577 本轮占用，DB-API 计划的 575–578 顺延，需同步设计稿。
+- **测试编号**：584–586 本轮占用；DB-API 计划的 575–578 顺延为 588–591（584–586 为本轮 ABI 用例、587 为迭代/C++ 封装用例），已同步设计稿。
+
+---
+
+## 12. 执行结果（2026-12-04）
+
+| 门禁 | 结果 |
+|---|---|
+| `./build.sh release` | OK（pylua/pyluac/tests/testext.pil + build/testcxx.pil + 各 `Lib/*.pil` + embed-kit） |
+| suite | 394 passed, 0 failed（含新增 584–587；276 逐字节不变） |
+| `build/tests.exe` | 34001 passed, 0 failed（含新增 `plugin_type_vm_cycle`） |
+| ext 门禁 | `abi v5 gate: ok` / `abi v5 iter gate: ok` / `EXT GATE OK` |
+| ext + suite 压测（`GC_STRESS/POISON/GUARD`） | ext 门禁全绿；276 与 584–587 输出与常态逐字节一致；插件相关套件（500/516/519/541/552/553 等）全绿 |
+| `./build.sh apicheck` + suite + ext | suite 全绿 / EXT GATE OK（栈协议与 GC 不变式断言全开） |
+| `./build.sh check` | PASS（0 项不符；新增 `pyl_ext_plugin_call` 的 R21 委托与 `PluginObj.gc_mark_next` 白名单已登记） |
+
+同版本追加轮（2026-12-04）：`PYL_ABI_VERSION` 保持 5，表尾追加 `getiter`/`iternext`（36 → 43 槽）；新增 `src/host/pylua_ext.hpp` 与使用说明 [插件C++封装.md](插件C++封装.md)；`tests/ext/testcxx.cpp`（C++ 插件）随 `build.sh`/CMake 全量重编。
+
+备注：**全量 suite 叠加 GC 压测在本仓历史上未能跑完**（`suite_stress.log` 只到 417 即被截断）；本轮以 ext 门禁 + 插件相关套件做压测覆盖，未以全量压测作为阻塞门禁。网络/子进程类套件（549/557/558）在复制目录中会因缺失 `pyl_*.py` 辅助服务端而失败，属测试夹具目录问题，非本轮回归。

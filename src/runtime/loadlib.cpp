@@ -103,6 +103,15 @@ static Value t_setitem(VM& vm, uint32_t ab, int, Dict*) {
   pyl_setitem(vm, vm.co->stack[ab], vm.co->stack[ab + 1], vm.co->stack[ab + 2]);
   return VAL_NONE;
 }
+// v5 迭代：t_iternext 以 VAL_UNDEF 表示耗尽（脚本值不可能是该哨兵）
+static Value t_getiter(VM& vm, uint32_t ab, int, Dict*) {
+  return pyl_getiter(vm, vm.co->stack[ab]);
+}
+static Value t_iternext(VM& vm, uint32_t ab, int, Dict*) {
+  Value out;
+  if (!pyl_iternext(vm, vm.co->stack[ab], &out)) return VAL_UNDEF;
+  return out;
+}
 
 static Native* make_thunk(VM& vm, NativeFn fn) {
   // B 级：构造窗挂根 + 先清字段（prot_call 注释已知情，thunk 自身补齐）
@@ -173,7 +182,15 @@ static int x_truth(pyl_vm* v, pyl_value val, int* err) {
   VM& vm = as_vm(v);
   Value x = val;
   if (err) *err = 0;
-  if (v_is_ptr(x) && v_ptr(x)->tt == T_PLUGIN) return 1;  // 恒真
+  if (v_is_ptr(x) && v_ptr(x)->tt == T_PLUGIN) {
+    // v5：插件对象有 len 钩子 → __len__ 语义；无钩子 → 恒真（v4 行为）
+    const pyl_obj_hooks* hk = ((PluginObj*)v_ptr(x))->hooks;
+    if (!hk || !PYL_OBJ_HAS(hk, len) || !hk->len) return 1;
+    int rc;
+    Value out = prot_call(vm, t_truth, &x, 1, &rc);  // len 钩子可抛错 → 保护式落点
+    if (rc) { if (err) *err = 1; return 0; }
+    return out == VAL_TRUE;
+  }
   if (v_is_ptr(x) && v_ptr(x)->tt == T_INSTANCE) {
     int rc;
     Value out = prot_call(vm, t_truth, &x, 1, &rc);  // __bool__/__len__ 可执行脚本
@@ -243,12 +260,122 @@ static pyl_value x_new_function(pyl_vm* v, pyl_cfun_t fn, void* user) {
 }
 static pyl_value x_new_object(pyl_vm* v, const pyl_obj_hooks* hooks, void* self) {
   VM& vm = as_vm(v);
-  if (!hooks || hooks->struct_size < sizeof(pyl_obj_hooks))
+  if (!hooks || hooks->struct_size < PYL_OBJ_HOOKS_V4_SIZE)
     pyl_error(vm, EXC_VALUE, "new_object: bad hooks table");
   PluginObj* po = (PluginObj*)gc_alloc(vm, T_PLUGIN, sizeof(PluginObj));
   po->hooks = hooks;
   po->self = self;
+  po->type = nullptr;
+  po->attrs = nullptr;
+  po->gc_mark_next = nullptr;
+  // v5：类型身份懒建（同一 hooks 在 VM 内共享一个 Type）。po 已入保活表，分配窗安全
+  po->type = pyl_plugin_type(vm, hooks);
+  // v5：带 mark 钩子的对象入 per-VM 强制重扫链（暂不计代；minor 若已 OLD 则遍历）
+  if (PYL_OBJ_HAS(hooks, mark) && hooks->mark) {
+    po->gc_mark_next = vm.plugin_mark_head;
+    vm.plugin_mark_head = po;
+  }
   return v_ptrv(po);
+}
+
+// ---- v5：值构造 / 异常 / 屏障 ----
+static pyl_value x_new_tuple(pyl_vm* v, const pyl_value* items, uint32_t n) {
+  VM& vm = as_vm(v);
+  if (n && !items) pyl_error(vm, EXC_VALUE, "new_tuple: null items");
+  // 构造期无用户代码 / GC 点：items 可仅存插件 C 局部
+  return v_ptrv(pyl_new_tuple(vm, (const Value*)items, n));
+}
+static pyl_value x_new_set(pyl_vm* v, const pyl_value* items, uint32_t n, int frozen) {
+  VM& vm = as_vm(v);
+  if (n && !items) pyl_error(vm, EXC_VALUE, "new_set: null items");
+  Set* s = pyl_new_set(vm, frozen != 0);
+  PinGuard ps(vm, v_ptrv(s));
+  if (n) {
+    // staging list：元素入表可跑 __hash__/__eq__（重入分配 + GC），元素只存插件 C 局部——
+    // 先全部收进已挂根的 list，再逐条入键表保活（契约见计划 §3.1）
+    List* stage = pyl_new_list(vm);
+    PinGuard pstage(vm, v_ptrv(stage));
+    for (uint32_t i = 0; i < n; i++) list_push(vm, stage, (Value)items[i]);
+    for (uint32_t i = 0; i < stage->size; i++) {
+      KeepRelease kr(vm);  // 水位在本轮取值之前：dict_set 可跑 __hash__ 并重入分配
+      dict_set(vm, s->items, stage->items[i], VAL_NONE);
+    }
+  }
+  return v_ptrv(s);
+}
+// 按 模块/类名 查异常类：module 为 NULL/""/"builtins" 走内建，否则 sys.modules[module]
+static bool ext_lookup_exc(VM& vm, const char* module, const char* cls, Value* out) {
+  if (!cls || !*cls) return false;
+  Dict* scope = vm.builtins;
+  if (module && *module && strcmp(module, "builtins") != 0) {
+    Value mv;
+    if (!dict_get_str(vm, vm.modules, pyl_str_c(vm, module), &mv)) return false;
+    if (!v_is_ptr(mv) || v_ptr(mv)->tt != T_MODULE) return false;
+    scope = ((Module*)v_ptr(mv))->globals;
+    if (!scope) return false;
+  }
+  if (!scope) return false;
+  Value c;
+  if (!dict_get_str(vm, scope, pyl_str_c(vm, cls), &c)) return false;
+  if (!v_is_ptr(c) || v_ptr(c)->tt != T_TYPE) return false;
+  *out = c;
+  return true;
+}
+static pyl_value x_new_exception(pyl_vm* v, const char* module, const char* cls,
+                                 const char* msg, int* err) {
+  VM& vm = as_vm(v);
+  if (err) *err = 0;
+  Value c;
+  if (!ext_lookup_exc(vm, module, cls, &c)) {
+    if (err) *err = 1;
+    return PYL_NONE;
+  }
+  if (!msg) msg = "";
+  Value args[1] = {v_ptrv(pyl_str_new(vm, msg, (uint32_t)strlen(msg), false))};
+  return pyl_call(vm, c, args, 1);  // 异常类 __init__ 的错误直接上抛（构造失败不返回元组）
+}
+static void x_raise_exception(pyl_vm* v, const char* module, const char* cls,
+                              const char* msg) {
+  VM& vm = as_vm(v);
+  if (!msg) msg = "";
+  Value c;
+  if (!ext_lookup_exc(vm, module, cls, &c))
+    pyl_error(vm, EXC_RUNTIME, "%s", msg);  // 查找失败回落 RuntimeError（noreturn）
+  Value args[1] = {v_ptrv(pyl_str_new(vm, msg, (uint32_t)strlen(msg), false))};
+  Value inst = pyl_call(vm, c, args, 1);
+  pyl_throw(vm, inst);  // noreturn
+}
+static void x_barrier(pyl_vm* v, pyl_value val) { gc_barrier_value(as_vm(v), (Value)val); }
+
+// v5 迭代协议（保护式）：getiter 不可迭代 → *err=1；iternext 出错 → -1 + *err=1（*out=异常）
+static pyl_value x_getiter(pyl_vm* v, pyl_value val, int* err) {
+  VM& vm = as_vm(v);
+  if (err) *err = 0;
+  int rc;
+  Value out = prot_call(vm, t_getiter, &val, 1, &rc);
+  if (rc) {
+    if (err) *err = 1;  // 不可迭代 / __iter__ 抛错：统一按探测失败（同 trygetitem 全吞语义）
+    return PYL_NONE;
+  }
+  return out;
+}
+static int x_iternext(pyl_vm* v, pyl_value it, pyl_value* out, int* err) {
+  VM& vm = as_vm(v);
+  if (err) *err = 0;
+  if (!out) { if (err) *err = 1; return -1; }
+  int rc;
+  Value r = prot_call(vm, t_iternext, &it, 1, &rc);
+  if (rc) {
+    *out = r;  // 异常对象
+    if (err) *err = 1;
+    return -1;
+  }
+  if (r == VAL_UNDEF) {  // 耗尽
+    *out = PYL_NONE;
+    return 0;
+  }
+  *out = r;
+  return 1;
 }
 
 // —— 写侧（类型违约直接抛错——Lua arg error 语义；参数自动 pin 规则 a）
@@ -483,7 +610,41 @@ void pyl_vm_state_destroy(VM& vm) {
   }
 }
 
-// API 表实例（v4；object.cpp T_PLUGIN 分发共用——pyl.h extern 声明）
+// ABI v5：插件对象 __call__ 钩子分发。与 ext_trampoline 同型——设置 ext 帧上下文供
+// api->arg/nargs/kwarg 读取；钩子内抛错（longjmp）经本地落点恢复上下文后重抛。
+Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, Dict* kw) {
+  const pyl_obj_hooks* hk = po->hooks;
+  uint32_t save_base = vm.ext_args_base;
+  int32_t  save_n = vm.ext_nargs;
+  Dict*    save_kw = vm.ext_kw;
+  vm.ext_args_base = args_base;
+  vm.ext_nargs = nargs;
+  vm.ext_kw = kw;
+  jmp_buf jb;
+  jmp_buf* volatile saved = vm.recover;
+  Coroutine* volatile co0 = vm.co;
+  CallInfo* volatile ci0 = vm.co->ci;
+  uint32_t volatile top0 = vm.co->stack_top;
+  uint32_t volatile hc0 = vm.host_calls;
+  uint32_t volatile pause_d0 = vm.pause_n;
+  if (setjmp(jb)) {
+    pyl_land_recover(vm, &jb, saved, co0, ci0, top0, hc0, pause_d0);
+    vm.ext_args_base = save_base;
+    vm.ext_nargs = save_n;
+    vm.ext_kw = save_kw;
+    pyl_throw(vm, vm.err);
+  }
+  vm.recover = &jb;
+  Value r = hk->call(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, args_base, nargs,
+                     (pyl_kw*)kw, po->self);
+  vm.recover = saved;
+  vm.ext_args_base = save_base;
+  vm.ext_nargs = save_n;
+  vm.ext_kw = save_kw;
+  return r;
+}
+
+// API 表实例（v5；object.cpp T_PLUGIN 分发共用——pyl.h extern 声明）
 const pyl_ApiV1 pyl_ext_api_v1 = {
     PYL_ABI_VERSION,
     x_arg, x_nargs, x_kwarg,
@@ -497,6 +658,8 @@ const pyl_ApiV1 pyl_ext_api_v1 = {
     x_raise_value, x_new_int_u64, x_as_int_u64,
     x_pcall_native,
     x_vm_state_get, x_vm_state_set,
+    x_new_tuple, x_new_set, x_new_exception, x_raise_exception, x_barrier,
+    x_getiter, x_iternext,
 };
 
 // ---- loadlib(path, symbol) 内建 ----

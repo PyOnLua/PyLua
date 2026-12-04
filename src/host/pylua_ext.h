@@ -5,8 +5,11 @@
 #include <stdint.h>
 #include <stddef.h>
 
-// ---- ABI 版本（v4：仅表尾追加 per-VM 插件私有状态槽，旧槽零变更） ----
-#define PYL_ABI_VERSION 4
+// ---- 版本 ----
+// v4：表尾追加 per-VM 插件私有状态槽。v5：表尾追加 5 槽（值构造/异常/屏障）+ 2 槽（迭代协议），
+// 同时 pyl_obj_hooks 尾加 GC mark 与协议钩子；v1–v4 布局与旧插件行为零变更。
+// C++ 插件可选薄封装（PinGuard/RootScope/IterGuard/RawBufOwner/CxxGuard）见同目录 pylua_ext.hpp。
+#define PYL_ABI_VERSION 5
 
 #if defined(__GNUC__) || defined(__clang__)
 #define PYL_API_NORETURN __attribute__((noreturn))
@@ -43,25 +46,65 @@ typedef pyl_value (*pyl_cfun_t)(const pyl_ApiV1* api, pyl_vm* vm,
                                 void* user);
 
 // ---- 插件对象钩子表（进程级静态常量；宿主经 new_object 挂到 T_PLUGIN 对象上） ----
-// 契约：self 禁持 pyl_value（无 mark 钩子——GC 看不见其中脚本值引用，挂了即悬挂；需关联脚本值由脚本侧持有，或存 int id 走插件自有注册表）
+// v1–v4 契约（原样保留）：self 禁持 pyl_value（无 mark 钩子时 GC 看不见其中脚本值引用）。
+// v5 起：置 mark 钩子后 self 可持脚本值（宿主遍历期回调 cb 枚举），但只允许枚举值，
+// 禁止分配 / 调用 VM API。写入既有脚本值后调用 api->barrier(v)（增量 major 写屏障）；
+// 分代 minor 由宿主对带 mark 的 OLD 插件强制重扫兜底。
+typedef void (*pyl_mark_fn)(void* ud, pyl_value v);
+
 typedef struct pyl_obj_hooks {
   uint32_t struct_size;   // 前向兼容探测：恒填 sizeof(pyl_obj_hooks)
   const char* type_name;  // 显示名（repr / 错误消息；可 NULL → "plugin"）
+                          // v5：作为类型名——最后一个 '.' 前为 __module__、之后为类名；
+                          //     无 '.' 归 builtins。同一 hooks 指针在 VM 内共享一个 Type。
   // 属性读取分发（脚本 obj.xxx）：返回值即属性；*err=1 → 宿主抛 AttributeError
   pyl_value (*getattr)(const pyl_ApiV1* api, pyl_vm* vm, void* self,
                        const char* name, int* err);
   // 属性写入分发（脚本 obj.x = v）：NULL = 只读类型（写即 AttributeError）
+  // v5：返回 0 = 已处理；-1 = 回落脚本属性字典（仅 PYL_OBJ_ALLOW_ATTRS）；其它 = AttributeError
   int (*setattr)(const pyl_ApiV1* api, pyl_vm* vm, void* self,
                  const char* name, pyl_value v);
-  void (*free)(void* self);  // GC 回收钩子（可 NULL = 无需清理）
+  void (*free)(void* self);  // GC 回收钩子（可 NULL = 无需清理）；只释放 C 资源，禁触 VM/api
+
+  // ---- v5 表尾追加：按 struct_size 逐字段探测（缺失视为 NULL / 0） ----
+  uint32_t flags;       // PYL_OBJ_ALLOW_ATTRS
+  uint32_t reserved;    // 恒 0
+  // GC 遍历期调用（STW）：只准枚举 self 中的 pyl_value 并 cb(ud, v)；禁分配/VM api
+  void (*mark)(pyl_vm* vm, void* self, pyl_mark_fn cb, void* ud);
+  // iter(self)：1 → *out 为迭代器值（PYL_UNDEF 视同"自身即迭代器"）；0 → 自身即迭代器
+  int (*iter)(const pyl_ApiV1* api, pyl_vm* vm, void* self, pyl_value* out);
+  // next(self)：1 → *out 有效；0 → 耗尽。错误经 raise_exception 抛出
+  int (*next)(const pyl_ApiV1* api, pyl_vm* vm, void* self, pyl_value* out);
+  // len(self)：*err=1 → 宿主报 TypeError（保持 err=0 时返回值 >= 0）
+  int64_t (*len)(const pyl_ApiV1* api, pyl_vm* vm, void* self, int* err);
+  // getitem：*err=1 → pyl_getitem 抛 KeyError、pyl_trygetitem 未命中
+  pyl_value (*getitem)(const pyl_ApiV1* api, pyl_vm* vm, void* self, pyl_value key, int* err);
+  // contains：*err=1 → 宿主报 TypeError；未提供钩子时回落迭代
+  int (*contains)(const pyl_ApiV1* api, pyl_vm* vm, void* self, pyl_value item, int* err);
+  // call：调用期宿主设置 vm.ext_args_base/ext_nargs/ext_kw，插件可用 api->arg/nargs/kwarg；
+  // 返回即调用结果，错误直接 raise（不经 [value, error] 元组）
+  pyl_value (*call)(const pyl_ApiV1* api, pyl_vm* vm, uint32_t args_base, int nargs,
+                    pyl_kw* kw, void* self);
+  // repr(self)：返回 str；*err=1 或返回非 str → 回落通用 <plugin object ...>
+  pyl_value (*repr)(const pyl_ApiV1* api, pyl_vm* vm, void* self, int* err);
 } pyl_obj_hooks;
+
+// 显式启用宿主托管的脚本属性字典（未置位 = 旧 v4 只读语义）
+#define PYL_OBJ_ALLOW_ATTRS 1u
+// 旧 v4 尺寸基线：只覆盖到 free 为止的 hooks 表（flags 及之后全部缺失）
+#define PYL_OBJ_HOOKS_V4_SIZE ((uint32_t)offsetof(pyl_obj_hooks, flags))
+// 逐字段探测：struct_size 覆盖该字段才算存在（含 flags 自身）
+#define PYL_OBJ_HAS(h, field)                                              \
+  ((h) && (h)->struct_size >=                                               \
+                (uint32_t)(offsetof(pyl_obj_hooks, field) +                 \
+                           sizeof(((pyl_obj_hooks*)0)->field)))
 
 // 受保护原生调用：fn 在 pyl_pcall_native 的 setjmp 落点内运行；任何 longjmp（OOM/脚本异常）
 // 都不会穿透插件/外部 C 栈帧，而是回到本调用并返回非 0、*err 为异常值。插件据此清理后
 // 可用 raise_value 重新抛出，或在 C 回调边界吞掉（ctypes 语义）。
 typedef int (*pyl_pcall_native_fn)(pyl_vm*, void* ud);
 
-// ---- API 表（v1 = 30；v2 表尾追加 3 = 33；v3 追加 1 = 34；v4 追加 2 = 36。布局冻结，只能尾加） ----
+// ---- API 表（v1 = 30；v2 追加 3 = 33；v3 追加 1 = 34；v4 追加 2 = 36；v5 追加 5 + 2 = 43。布局冻结，只能尾加） ----
 struct pyl_ApiV1 {
   int abi_version;  // 恒 = PYL_ABI_VERSION
 
@@ -122,6 +165,31 @@ struct pyl_ApiV1 {
   // free_fn 在 VM 的 GC 对象全部释放后调用（vm_destroy），不得触碰 pyl_value / 任何 VM api。
   void* (*vm_state_get)(pyl_vm*, const void* key);
   int   (*vm_state_set)(pyl_vm*, const void* key, void* state, void (*free_fn)(void*));
+
+  // ---- v5 表尾追加 ----
+  // 构造 tuple。items 为插件 C 侧局部值；构造期不跑用户代码、无 GC 点（无需 pin）。
+  pyl_value (*new_tuple)(pyl_vm*, const pyl_value* items, uint32_t n);
+  // 构造 set/frozenset。元素入表可触发 __hash__：宿主用已挂根的 staging list 保活元素。
+  pyl_value (*new_set)(pyl_vm*, const pyl_value* items, uint32_t n, int frozen);
+  // 按 模块.类名 实例化异常。module 为 NULL/""/"builtins" → 内建异常；否则 sys.modules[module]。
+  // 查找失败或不是异常类 → *err=1、返回 PYL_NONE。
+  pyl_value (*new_exception)(pyl_vm*, const char* module, const char* cls,
+                             const char* msg, int* err);
+  // 查找并抛出异常（noreturn）；查找失败回落 RuntimeError(msg)。
+  // 异常是 longjmp：会穿过插件 C 栈帧——调用点必须已释放 C 资源，或整段用 pcall_native。
+  void (*raise_exception)(pyl_vm*, const char* module, const char* cls,
+                          const char* msg) PYL_API_NORETURN;
+  // 写屏障：增量 major 期间插件把脚本值写入 self 后调用（内部 gc_barrier_value）。
+  // 分代 minor 由带 mark 钩子的 OLD 插件强制重扫兜底；无 mark 的 self 仍禁持 pyl_value。
+  void (*barrier)(pyl_vm*, pyl_value v);
+
+  // ---- v5 表尾追加（迭代协议，保护式；ABI 版本保持 5） ----
+  // 取迭代器：成功返回迭代器值；*err=1 → 不可迭代（原异常被吞，返回 PYL_NONE）。
+  // 与 getitem/len 同型：不把"不可迭代"当错误抛出，便于插件探测；需要异常语义时用 raise_value。
+  pyl_value (*getiter)(pyl_vm*, pyl_value v, int* err);
+  // 迭代一步：1 = 产出且 *out 有效；0 = 耗尽（*out=PYL_NONE）；-1 = 出错（*err=1，*out 为异常对象）。
+  // 迭代器/当前元素在插件 C 局部的存活性由插件用 pin 守护（见 pylua_ext.hpp 的 IterGuard）。
+  int (*iternext)(pyl_vm*, pyl_value it, pyl_value* out, int* err);
 };
 
 #ifdef __cplusplus
