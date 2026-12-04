@@ -1,0 +1,64 @@
+# 612_abi_v6_async — v6 表面：版本 6 / 16 槽非空 / 通用 8 槽行为 / watch 在对象 GC 后自动摘除 /
+# vm_destroy 时有在途登记不崩。
+import asyncio
+import gc
+import socket
+
+_f = loadlib("build/testext.pil", "pyl_module_testext")
+testext = _f()
+
+
+def pair():
+    a, b = socket.socketpair()
+    a.setblocking(False)
+    b.setblocking(False)
+    return a, b
+
+
+async def main():
+    print('abi', testext.abi_version(), testext.v6_slots())
+
+    # ---- 通用 8 槽 ----
+    box = testext.v6_selfbox()
+    print('self-in-hook', box.me is box)
+    print('self-outside', testext.v6_self_outside())
+    print('is-mine', testext.v6_is_mine(box), testext.v6_is_mine(1))
+    print('find', testext.v6_find('builtins', 'ValueError') is ValueError,
+          testext.v6_find('no_such_mod', 'X'))
+    d = testext.v6_kwargs(b=2, a=1)
+    print('kwargs', sorted(list(d.items())))
+    print('kwargs-empty', testext.v6_kwargs() is None)
+
+    def f(x=0, **kw):
+        return x + kw.get('y', 0)
+
+    print('call-kw', testext.v6_call_kw(f, {'x': 3, 'y': 4}))
+    print('repr', testext.v6_repr('a'), testext.v6_repr(b'x'))
+    print('isinstance', testext.v6_isinstance(1, int), testext.v6_isinstance('s', int))
+    print('type-name', testext.v6_type_name(1), testext.v6_type_name('s'),
+          testext.v6_type_name(box))
+
+    # ---- owner 回收：watch 随对象 GC 摘除 ----
+    p0 = __aio_pending()
+    probe = testext.v6_probe()
+    c, d2 = pair()
+    print('owner-watch', probe.watch(c.fileno(), 1, 9001), __aio_pending() - p0)
+    del probe
+    gc.collect()
+    gc.collect()
+    print('owner-released', __aio_pending() == p0)
+
+    # ---- 退出时仍有在途登记：vm_destroy 不得崩 ----
+    keep = testext.v6_probe()
+    e, f2 = pair()
+    keep.watch(e.fileno(), 1, 9101)
+    print('exit-pending', __aio_pending() > 0)
+    # 不 unwatch、不重建引用：让 VM 销毁带着登记走
+    c.close()
+    d2.close()
+    e.close()
+    f2.close()
+
+
+asyncio.run(main())
+print('done')

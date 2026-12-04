@@ -1,0 +1,15 @@
+abi 6 16
+self-in-hook True
+self-outside None
+is-mine True False
+find True None
+kwargs [('a', 1), ('b', 2)]
+kwargs-empty True
+call-kw 7
+repr 'a' b'x'
+isinstance True False
+type-name int str SelfBox
+owner-watch 0 1
+owner-released True
+exit-pending True
+done

@@ -683,6 +683,308 @@ static pyl_value f_v5_mark_stats(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
   return l;
 }
 
+// ---------------- ABI v6（2026-12-05）：asyncio 事件桥 + 通用槽 ----------------
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <pthread.h>
+#include <unistd.h>
+#endif
+
+// 16 个 v6 槽的非空计数（宿主旧版本会越界——本门禁只在 v6 宿主运行）
+static pyl_value f_v6_slots(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                            int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)nargs; (void)kw; (void)user;
+  int n = 0;
+  n += api->aio_watch != NULL;
+  n += api->aio_unwatch != NULL;
+  n += api->aio_warm != NULL;
+  n += api->aio_wake != NULL;
+  n += api->aio_wake_ref != NULL;
+  n += api->aio_wake_unref != NULL;
+  n += api->aio_post != NULL;
+  n += api->aio_running != NULL;
+  n += api->self_value != NULL;
+  n += api->find_global != NULL;
+  n += api->pcall_kw != NULL;
+  n += api->kwargs != NULL;
+  n += api->repr_value != NULL;
+  n += api->isinstance != NULL;
+  n += api->plugin_self != NULL;
+  n += api->type_name != NULL;
+  return api->new_int(vm, n);
+}
+
+static pyl_value f_v6_watch(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                            int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  if (nargs != 3) api->raise(vm, "v6_watch expects (fd, mask, token)");
+  int o1 = 0, o2 = 0, o3 = 0;
+  long long fd = api->as_int(vm, api->arg(vm, 0), &o1);
+  long long mask = api->as_int(vm, api->arg(vm, 1), &o2);
+  long long tok = api->as_int(vm, api->arg(vm, 2), &o3);
+  if (!o1 || !o2 || !o3) api->raise(vm, "v6_watch: int args required");
+  return api->new_int(vm, api->aio_watch(vm, NULL, (int)fd, (uint32_t)mask, tok, 0));
+}
+
+static pyl_value f_v6_unwatch(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                              int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  if (nargs != 3) api->raise(vm, "v6_unwatch expects (fd, mask, token)");
+  int o1 = 0, o2 = 0, o3 = 0;
+  long long fd = api->as_int(vm, api->arg(vm, 0), &o1);
+  long long mask = api->as_int(vm, api->arg(vm, 1), &o2);
+  long long tok = api->as_int(vm, api->arg(vm, 2), &o3);
+  if (!o1 || !o2 || !o3) api->raise(vm, "v6_unwatch: int args required");
+  return api->new_int(vm, api->aio_unwatch(vm, NULL, (int)fd, (uint32_t)mask, tok));
+}
+
+// --- SelfBox：self_value / plugin_self 的取值面 ---
+typedef struct { int dummy; } SelfBox;
+
+static void selfbox_free(void* self) { free(self); }
+static pyl_value selfbox_getattr(const pyl_ApiV1* api, pyl_vm* vm, void* self,
+                                 const char* name, int* err) {
+  (void)self;
+  if (strcmp(name, "me") == 0) return api->self_value(vm);
+  if (strcmp(name, "tag") == 0) return api->new_str(vm, "selfbox", 7);
+  *err = 1;
+  return PYL_NONE;
+}
+static const pyl_obj_hooks g_selfbox_hooks = {
+    sizeof(g_selfbox_hooks), "v6.SelfBox", selfbox_getattr, NULL, selfbox_free,
+    0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+};
+
+static pyl_value f_v6_selfbox(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                              int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)nargs; (void)kw; (void)user;
+  SelfBox* b = (SelfBox*)malloc(sizeof(SelfBox));
+  if (!b) api->raise(vm, "v6_selfbox: out of memory");
+  return api->new_object(vm, &g_selfbox_hooks, b);
+}
+static pyl_value f_v6_self_outside(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                                   int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)nargs; (void)kw; (void)user;
+  return api->self_value(vm);
+}
+static pyl_value f_v6_is_mine(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                              int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  if (nargs != 1) api->raise(vm, "v6_is_mine expects 1 arg");
+  void* out = NULL;
+  int rc = api->plugin_self(vm, api->arg(vm, 0), &g_selfbox_hooks, &out);
+  return rc && out ? PYL_TRUE : PYL_FALSE;
+}
+
+static pyl_value f_v6_find(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                           int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  if (nargs != 2) api->raise(vm, "v6_find expects (module, name)");
+  size_t mn = 0, nn = 0;
+  const char* m = api->str_data(vm, api->arg(vm, 0), &mn);
+  size_t nn2 = 0;
+  const char* n = api->str_data(vm, api->arg(vm, 1), &nn2);
+  (void)nn;
+  if (!m || !n) api->raise(vm, "v6_find expects str args");
+  char mod[128], name[128];
+  if (mn >= sizeof mod || nn2 >= sizeof name) api->raise(vm, "v6_find: name too long");
+  memcpy(mod, m, mn); mod[mn] = 0;
+  memcpy(name, n, nn2); name[nn2] = 0;
+  int err = 0;
+  pyl_value v = api->find_global(vm, mod, name, &err);
+  return err ? PYL_NONE : v;
+}
+
+static pyl_value f_v6_kwargs(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                             int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)nargs; (void)kw; (void)user;
+  return api->kwargs(vm);
+}
+
+static pyl_value f_v6_call_kw(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                              int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  if (nargs != 2) api->raise(vm, "v6_call_kw expects (fn, kwdict)");
+  int err = 0;
+  pyl_value r = api->pcall_kw(vm, api->arg(vm, 0), NULL, 0, api->arg(vm, 1), &err);
+  if (err) return r;  // 异常对象照原样回给脚本（测试只走成功分支）
+  return r;
+}
+
+static pyl_value f_v6_repr(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                           int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  if (nargs != 1) api->raise(vm, "v6_repr expects 1 arg");
+  int err = 0;
+  pyl_value r = api->repr_value(vm, api->arg(vm, 0), &err);
+  if (err) return api->new_str(vm, "<err>", 5);
+  return r;
+}
+
+static pyl_value f_v6_isinstance(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                                 int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  if (nargs != 2) api->raise(vm, "v6_isinstance expects (value, cls)");
+  int err = 0;
+  int rc = api->isinstance(vm, api->arg(vm, 0), api->arg(vm, 1), &err);
+  if (err) api->raise(vm, "isinstance failed");
+  return rc ? PYL_TRUE : PYL_FALSE;
+}
+
+static pyl_value f_v6_type_name(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                                int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  if (nargs != 1) api->raise(vm, "v6_type_name expects 1 arg");
+  const char* n = api->type_name(vm, api->arg(vm, 0));
+  if (!n) n = "?";
+  return api->new_str(vm, n, strlen(n));
+}
+
+// --- PostProbe：跨线程 aio_post + aio_wake（完成回调在循环线程执行） ---
+typedef struct {
+  pyl_value cb;
+  int pin;
+  int posts;
+} PostProbe;
+
+static pyl_value post_cb(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                         int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)nargs; (void)kw;
+  PostProbe* p = (PostProbe*)user;
+  p->posts++;
+  if (p->pin > 0) {
+    int err = 0;
+    pyl_value arg = PYL_TRUE;
+    api->pcall(vm, p->cb, &arg, 1, &err);
+  }
+  return PYL_NONE;
+}
+
+typedef struct {
+  const pyl_ApiV1* api;
+  void* handle;
+  PostProbe* owner;
+  int delay_ms;
+} PostJob;
+
+#ifdef _WIN32
+static DWORD WINAPI post_job_main(LPVOID arg) {
+#else
+static void* post_job_main(void* arg) {
+#endif
+  PostJob* j = (PostJob*)arg;
+#ifdef _WIN32
+  Sleep((DWORD)j->delay_ms);
+  j->api->aio_post(j->handle, j->owner, post_cb, j->owner, PYL_NONE, 0);
+  j->api->aio_wake_unref(j->handle);
+  free(j);
+  return 0;
+#else
+  usleep((useconds_t)j->delay_ms * 1000);
+  j->api->aio_post(j->handle, j->owner, post_cb, j->owner, PYL_NONE, 0);
+  j->api->aio_wake_unref(j->handle);
+  free(j);
+  return NULL;
+#endif
+}
+
+static void postprobe_free(void* self) { free(self); }  // 排队回调由宿主按 owner 丢弃
+
+static pyl_value postprobe_setcb(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                                 int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)kw;
+  PostProbe* p = (PostProbe*)user;
+  if (nargs != 1) api->raise(vm, "set_cb expects 1 arg");
+  p->cb = api->arg(vm, 0);
+  p->pin = api->pin(vm, p->cb);  // 回调在循环线程执行；跨线程持有期间须挂根
+  return PYL_NONE;
+}
+
+static pyl_value postprobe_post(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                                int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)kw;
+  PostProbe* p = (PostProbe*)user;
+  if (nargs != 1) api->raise(vm, "post_after expects 1 arg");
+  int ok = 0;
+  long long ms = api->as_int(vm, api->arg(vm, 0), &ok);
+  if (!ok || ms < 0 || ms > 60000) api->raise(vm, "post_after expects 0..60000 ms");
+  void* h = api->aio_warm(vm);
+  if (!h) api->raise(vm, "post_after: aio_warm failed");
+  api->aio_wake_ref(h);
+  PostJob* j = (PostJob*)malloc(sizeof(PostJob));
+  if (!j) {
+    api->aio_wake_unref(h);
+    api->raise(vm, "post_after: out of memory");
+  }
+  j->api = api;
+  j->handle = h;
+  j->owner = p;
+  j->delay_ms = (int)ms;
+#ifdef _WIN32
+  HANDLE th = CreateThread(NULL, 0, post_job_main, j, 0, NULL);
+  if (!th) {
+    api->aio_wake_unref(h);
+    free(j);
+    api->raise(vm, "post_after: CreateThread failed");
+  }
+  CloseHandle(th);
+#else
+  pthread_t th;
+  if (pthread_create(&th, NULL, post_job_main, j) != 0) {
+    api->aio_wake_unref(h);
+    free(j);
+    api->raise(vm, "post_after: pthread_create failed");
+  }
+  pthread_detach(th);
+#endif
+  return PYL_NONE;
+}
+
+static pyl_value postprobe_watch(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                                 int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)kw;
+  PostProbe* p = (PostProbe*)user;
+  if (nargs != 3) api->raise(vm, "watch expects (fd, mask, token)");
+  int o1 = 0, o2 = 0, o3 = 0;
+  long long fd = api->as_int(vm, api->arg(vm, 0), &o1);
+  long long mask = api->as_int(vm, api->arg(vm, 1), &o2);
+  long long tok = api->as_int(vm, api->arg(vm, 2), &o3);
+  if (!o1 || !o2 || !o3) api->raise(vm, "watch: int args required");
+  return api->new_int(vm, api->aio_watch(vm, p, (int)fd, (uint32_t)mask, tok, 0));
+}
+
+static pyl_value postprobe_getattr(const pyl_ApiV1* api, pyl_vm* vm, void* self,
+                                   const char* name, int* err) {
+  PostProbe* p = (PostProbe*)self;
+  if (strcmp(name, "set_cb") == 0) return api->new_function(vm, postprobe_setcb, self);
+  if (strcmp(name, "post_after") == 0) return api->new_function(vm, postprobe_post, self);
+  if (strcmp(name, "watch") == 0) return api->new_function(vm, postprobe_watch, self);
+  if (strcmp(name, "posts") == 0) return api->new_int(vm, p->posts);
+  if (strcmp(name, "me") == 0) return api->self_value(vm);
+  *err = 1;
+  return PYL_NONE;
+}
+
+static const pyl_obj_hooks g_probe_hooks = {
+    sizeof(g_probe_hooks), "v6.PostProbe", postprobe_getattr, NULL, postprobe_free,
+    0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+};
+
+static pyl_value f_v6_probe(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                            int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)nargs; (void)kw; (void)user;
+  PostProbe* p = (PostProbe*)malloc(sizeof(PostProbe));
+  if (!p) api->raise(vm, "v6_probe: out of memory");
+  p->cb = PYL_NONE;
+  p->pin = 0;
+  p->posts = 0;
+  return api->new_object(vm, &g_probe_hooks, p);
+}
+
 // ---------------- 模块入口 ----------------
 pyl_value pyl_module_testext(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                              int nargs, pyl_kw* kw, void* user) {
@@ -727,6 +1029,20 @@ pyl_value pyl_module_testext(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   api->module_set(vm, m, "v5_attrs", api->new_function(vm, f_v5_attrs, NULL));
   api->module_set(vm, m, "v5_mark", api->new_function(vm, f_v5_mark, NULL));
   api->module_set(vm, m, "v5_mark_stats", api->new_function(vm, f_v5_mark_stats, NULL));
+  // ---- v6 ----
+  api->module_set(vm, m, "v6_slots", api->new_function(vm, f_v6_slots, NULL));
+  api->module_set(vm, m, "v6_watch", api->new_function(vm, f_v6_watch, NULL));
+  api->module_set(vm, m, "v6_unwatch", api->new_function(vm, f_v6_unwatch, NULL));
+  api->module_set(vm, m, "v6_selfbox", api->new_function(vm, f_v6_selfbox, NULL));
+  api->module_set(vm, m, "v6_self_outside", api->new_function(vm, f_v6_self_outside, NULL));
+  api->module_set(vm, m, "v6_is_mine", api->new_function(vm, f_v6_is_mine, NULL));
+  api->module_set(vm, m, "v6_find", api->new_function(vm, f_v6_find, NULL));
+  api->module_set(vm, m, "v6_kwargs", api->new_function(vm, f_v6_kwargs, NULL));
+  api->module_set(vm, m, "v6_call_kw", api->new_function(vm, f_v6_call_kw, NULL));
+  api->module_set(vm, m, "v6_repr", api->new_function(vm, f_v6_repr, NULL));
+  api->module_set(vm, m, "v6_isinstance", api->new_function(vm, f_v6_isinstance, NULL));
+  api->module_set(vm, m, "v6_type_name", api->new_function(vm, f_v6_type_name, NULL));
+  api->module_set(vm, m, "v6_probe", api->new_function(vm, f_v6_probe, NULL));
   api->unpin(vm, h);
   return m;
 }
