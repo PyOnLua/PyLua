@@ -1,0 +1,410 @@
+# 596_mariadb_offline — mariadb 驱动的离线面：导入与接口清单、常量、DbApiType、URI 解析、
+# 非法连接参数在联网前报错；再用假连接覆盖游标层的纯脚本逻辑（参数校验、文本协议的
+# 字面量替换、缓冲/非缓冲取行、命名元组与字典行、scroll、executemany、callproc）。
+# 不连接服务器：凡会触网的操作都不做；有 libmariadb 与否只影响 libversion 一行。
+import asyncio
+import dbapi
+import mariadb
+from dbapi_compliance import attempt, etype, section
+
+section('module')
+print(mariadb.__version__, mariadb.__version_info__, mariadb.__author__)
+print(mariadb.apilevel, mariadb.paramstyle, mariadb.threadsafety)
+# 有无 libmariadb 都得到同一结论：版本信息要么齐全（三项 + 数值形式一致），要么为 None
+cv = mariadb.client_version_info
+print(mariadb._pyonlua_impl, mariadb.__impl__,
+      (cv is None and mariadb.client_version is None)
+      or (len(cv) == 3 and mariadb.client_version == cv[0] * 10000 + cv[1] * 1000 + cv[2]))
+print(sorted(mariadb.__all__) == sorted(set(mariadb.__all__)), len(mariadb.__all__))
+for name in mariadb.__all__:
+    if not hasattr(mariadb, name):
+        print('MISSING module', name)
+
+section('interface inventory')
+CONN = ('cursor close commit rollback begin kill select_db get_server_version show_warnings '
+        'ping reconnect reset change_user dump_debug_info escape_string tpc_begin tpc_commit '
+        'tpc_prepare tpc_rollback tpc_recover xid database user character_set '
+        'character_set_name client_capabilities server_capabilities '
+        'extended_server_capabilities server_port unix_socket server_name collation server_info '
+        'tls_cipher tls_version tls_peer_cert_info server_status server_version '
+        'server_version_info autocommit socket open thread_id connection_id warnings '
+        'auto_reconnect dsn _closed Warning Error InterfaceError DatabaseError '
+        'ProgrammingError IntegrityError NotSupportedError InternalError OperationalError '
+        'PoolError DataError').split()
+CUR = ('execute executemany callproc nextset fetchone fetchmany fetchall scroll next '
+       'setinputsizes setoutputsize close description metadata rowcount lastrowid rownumber '
+       'arraysize buffered warnings field_count statement sp_outparams closed connection '
+       'affected_rows check_closed').split()
+ASYNC_CUR = 'close execute executemany fetchone fetchmany fetchall scroll callproc'.split()
+POOL = ('add_connection get_connection set_config close pool_name pool_size max_size '
+        'connection_count pool_reset_connection').split()
+for cls, names in ((mariadb.Connection, CONN), (mariadb.Cursor, CUR),
+                   (mariadb.AsyncCursor, CUR + ASYNC_CUR),
+                   (mariadb.AsyncConnection, CONN + ['connect']),
+                   (mariadb.ConnectionPool, POOL), (mariadb.PoolConfig, ['__init__']),
+                   (mariadb.SyncConnectionPool, 'acquire release get_connection open close'.split()),
+                   (mariadb.AsyncConnectionPool, 'acquire release get_connection open close'.split())):
+    missing = [n for n in names if not hasattr(cls, n)]
+    print(cls.__name__, len(names), 'missing:', missing)
+print(mariadb.Connection is mariadb.SyncConnection, mariadb.Cursor is mariadb.SyncCursor)
+print(mariadb.Error is dbapi.Error, issubclass(mariadb.PoolError, mariadb.Error))
+print(mariadb.Connection.Warning is mariadb.Warning, mariadb.Connection.PoolError is mariadb.PoolError)
+print(mariadb.constants.__all__)
+
+section('constants')
+from mariadb.constants import CLIENT, FIELD_TYPE, FIELD_FLAG, INDICATOR, STATUS, ERR, CAPABILITY
+print(CLIENT.MULTI_RESULTS, CLIENT.MULTI_STATEMENTS, CLIENT.SSL, CAPABILITY.BULK_OPERATIONS)
+print(FIELD_TYPE.VARCHAR, FIELD_TYPE.LONG_BLOB, FIELD_TYPE.DATETIME, FIELD_TYPE.NEWDECIMAL)
+print(FIELD_FLAG.NOT_NULL, FIELD_FLAG.PRIMARY_KEY, FIELD_FLAG.UNSIGNED, FIELD_FLAG.BLOB)
+print(INDICATOR.NULL.indicator, INDICATOR.DEFAULT.indicator, INDICATOR.IGNORE.indicator,
+      INDICATOR.IGNORE_ROW.indicator)
+print(STATUS.AUTOCOMMIT, STATUS.IN_TRANS, STATUS.MORE_RESULTS_EXIST, STATUS.PS_OUT_PARAMS)
+print(mariadb.constants.TPC_STATE.NONE, mariadb.constants.TPC_STATE.XID, mariadb.constants.TPC_STATE.PREPARE)
+print(mariadb.constants.CURSOR.NONE, mariadb.constants.CURSOR.READ_ONLY)
+print(mariadb.constants.INFO.SERVER_VERSION, mariadb.constants.INFO.SERVER_VERSION_ID)
+print(ERR.ER_DUP_ENTRY, ERR.ER_NO_SUCH_TABLE, ERR.CR_CONN_HOST_ERROR,
+      ERR.CR_SERVER_GONE_ERROR, ERR.CR_COMMANDS_OUT_OF_SYNC)
+print(hasattr(ERR, 'WARN_OPTION_IGNORED'), hasattr(ERR, 'ER_ERROR_FIRST'), len(ERR.__dict__))
+
+section('dbapi20 and fieldinfo')
+print(mariadb.STRING == 253, 253 == mariadb.STRING, mariadb.BINARY == 252, mariadb.BINARY == 253)
+print(mariadb.NUMBER == 3, 5 in mariadb.NUMBER, mariadb.DATE == 10, mariadb.TIMESTAMP == 12,
+      mariadb.DATETIME == mariadb.TIMESTAMP, mariadb.ROWID == 1)
+print(mariadb.BINARY != 253, sorted(mariadb.DATE), hash(mariadb.STRING) == hash(mariadb.STRING))
+print(mariadb.Date(2024, 2, 29), mariadb.Time(1, 2, 3), mariadb.Timestamp(2024, 1, 2, 3, 4, 5))
+print(mariadb.Binary(b'ab'), type(mariadb.Binary(bytearray(b'cd'))).__name__)
+fi = mariadb.fieldinfo()
+DESC = (('id', 3, 11, 4, 10, 0, False, 49155, 't', 'id', 't'),
+        ('name', 253, 60, 60, 0, 0, True, 0, 't', 'name', 't'),
+        ('select', 253, 20, 20, 0, 0, True, 0, 't', 'select', 't'),
+        ('2x', 253, 20, 20, 0, 0, True, 0, 't', '2x', 't'))
+print(fi.type(DESC[0]), fi.type(DESC[1]), fi.flag(DESC[0]), fi.flag(DESC[1]))
+
+section('xid')
+x = mariadb.Connection.xid(0, 'gtrid', 'bqual')
+print(x, type(x).__name__, isinstance(x, tuple), x[1])
+print(etype(lambda: mariadb.Connection.xid('a', 'g', 'b')),
+      etype(lambda: mariadb.Connection.xid(1, 2, 'b')),
+      etype(lambda: mariadb.Connection.xid(1, 'g' * 65, 'b')))
+
+section('uri and invalid connect arguments')
+from db.drivers.mariadb._sql import parse_uri
+print(parse_uri('mariadb://u:p%40ss@db.example:3307/mydb?autocommit=true&port=3308&x=1.5'))
+print(parse_uri('mariadb://localhost/db'), parse_uri('mysql://h/db'), parse_uri('host'))
+print(etype(lambda: mariadb.connect(bogus=1)),
+      etype(lambda: mariadb.connect(port='x')),
+      etype(lambda: mariadb.connect(dsn='x')),
+      etype(lambda: mariadb.connect('mariadb://h/db', bogus=1)),
+      etype(lambda: mariadb.Connection('h', 'u')))
+print(etype(lambda: mariadb.connect(pool_name='p1', pool_size=0)),
+      etype(lambda: mariadb.ConnectionPool(pool_size=65, pool_name='p1')),
+      etype(lambda: mariadb.ConnectionPool()),
+      etype(lambda: mariadb.create_pool(max_size=0)),
+      etype(lambda: asyncio.run(mariadb.create_async_pool(min_size=5, max_size=1))),
+      etype(lambda: asyncio.run(mariadb.asyncConnect(pool_name='x'))))
+print(etype(lambda: mariadb.Cursor()), etype(lambda: mariadb.Cursor(None)))
+
+# ---------------------------------------------------------------- 假连接
+# 模仿原生层的连接/结果/语句对象，只记录收到的 SQL 与参数，不触网。
+import datetime
+import decimal
+
+
+class FakeRes():
+    def __init__(self, conn):
+        self.conn = conn
+        self.pos = 0
+
+    def _shape(self, row, rowtype, named_cls):
+        if rowtype == 1:
+            return {self.conn.desc[i][0]: row[i] for i in range(len(row))}
+        if rowtype == 2:
+            return named_cls(*row)
+        return tuple(row)
+
+    def fetch_rows(self, n, rowtype, named_cls):
+        rows = []
+        while n != 0 and self.pos < len(self.conn.rows):
+            rows.append(self._shape(self.conn.rows[self.pos], rowtype, named_cls))
+            self.pos += 1
+            if n > 0:
+                n -= 1
+        return rows
+
+    def fetch_row(self, rowtype, named_cls):
+        if self.pos >= len(self.conn.rows):
+            return None
+        row = self._shape(self.conn.rows[self.pos], rowtype, named_cls)
+        self.pos += 1
+        return row
+
+    def field_count(self):
+        return len(self.conn.desc) if self.conn.desc else 0
+
+    def affected_rows(self):
+        return self.conn.affected
+
+    def insert_id(self):
+        return self.conn.insert_id
+
+    def warning_count(self):
+        return 0
+
+    def server_status(self):
+        return 2
+
+    def description(self):
+        return self.conn.desc
+
+    def metadata(self):
+        return None
+
+    def next_result(self):
+        return False
+
+    def close(self):
+        pass
+
+
+class FakeStmt(FakeRes):
+    def execute(self, params):
+        self.conn.log.append(('execute', list(params)))
+        self.pos = 0
+
+
+class FakeConn():
+    thread_id = 1
+    auto_reconnect = False
+    server_version = 101104
+    server_status = 2
+
+    def __init__(self, rows=(), desc=None, affected=0, insert_id=0):
+        self._closed = False
+        self._pool = None
+        self._converter = None
+        self._conn = self
+        self.log = []
+        self.rows = rows
+        self.desc = desc
+        self.affected = affected
+        self.insert_id = insert_id
+
+    def _check_closed(self):
+        pass
+
+    def escape_string(self, s):
+        return s.replace("'", "\\'")
+
+    def query(self, sql, buffered):
+        self.log.append(('query', sql, buffered))
+        return FakeRes(self)
+
+    def prepare(self, sql, cursor):
+        self.log.append(('prepare', sql, cursor))
+        return FakeStmt(self)
+
+    def ping(self):
+        pass
+
+    def reset(self):
+        self.log.append(('reset',))
+
+    def rollback(self):
+        self.log.append(('rollback',))
+
+    def close(self):
+        self._closed = True
+
+
+def sql_of(conn):
+    return [e[1] for e in conn.log]
+
+
+section('cursor: parameter checks')
+conn = FakeConn(affected=1, insert_id=7)
+cur = mariadb.Cursor(conn)
+print(cur.arraysize, cur.buffered, cur.statement, cur.rowcount, cur.description, cur.metadata)
+print(etype(lambda: cur.fetchone()), cur.rownumber, cur.lastrowid, cur.closed)
+print(etype(lambda: cur.execute('INSERT INTO t VALUES (%s, ?)')))
+print(etype(lambda: cur.execute('INSERT INTO t VALUES (?)', (1, 2))))
+print(etype(lambda: cur.execute('INSERT INTO t VALUES (?)', 5)))
+print(etype(lambda: cur.execute('INSERT INTO %(a)s', (1,))), etype(lambda: cur.execute('')))
+print(etype(lambda: cur.execute('SELECT %(a)s', {'b': 1})), len(conn.log))
+cur.execute('INSERT INTO t VALUES (?)', [1])
+print(sql_of(conn), conn.log[-2][2], cur.rowcount, cur.lastrowid, cur.description)
+conn = FakeConn()
+cur = mariadb.Cursor(conn)
+print(etype(lambda: cur.execute('SELECT ?', (float('nan'),))),
+      etype(lambda: cur.execute('SELECT ?', (decimal.Decimal('Infinity'),))))
+
+section('cursor: text protocol substitution')
+cur.execute("SELECT 'a?b -- not a param', ?", ("O'Reilly",))
+cur.execute('SELECT %d, %s', (5, None))
+cur.execute('SELECT /* ? */ %s', ('x',))
+cur.execute('SELECT %(b)s, %(a)s', {'b': datetime.date(2024, 1, 2), 'a': 'x'})
+cur.execute('SELECT ?', (datetime.timedelta(hours=25, minutes=1, microseconds=500000),))
+cur.execute('SELECT ?', (decimal.Decimal('1.50'),))
+cur.execute('SELECT ?', (b'\x00\xff',))
+cur.execute('INSERT INTO t VALUES (?, ?)', (1, INDICATOR.DEFAULT))
+cur.execute('INSERT INTO t VALUES (?)', (INDICATOR.NULL,))
+print(sql_of(conn))
+print([e[2] for e in conn.log if e[0] == 'query'], cur.statement, cur._transformed_statement)
+print(etype(lambda: cur.execute('SELECT ?', (INDICATOR.IGNORE_ROW,))),
+      etype(lambda: cur.execute('SELECT ?', (INDICATOR.IGNORE,))))
+print(etype(lambda: cur.execute('SELECT ?', ("it's",))), etype(lambda: cur.execute('SELECT ?')))
+
+section('cursor: binary protocol and prepared')
+conn = FakeConn()
+cur = mariadb.Cursor(conn)
+cur.execute('INSERT INTO t VALUES (?, ?, ?, ?)', (b'\x00\xff', 2.5, datetime.datetime(2024, 1, 2, 3, 4, 5, 6),
+                                                   datetime.timedelta(hours=1)))
+print(conn.log[0][1], conn.log[1][1])
+conn = FakeConn()
+cur = mariadb.Cursor(conn, prepared=True)
+cur.execute('INSERT INTO t VALUES (?)', (1,))
+cur.execute('this text is ignored', (b'ab',))
+print([e[0] for e in conn.log], conn.log[-1][1], cur.statement)
+cur.close()
+print(cur.closed)
+attempt('execute after close', lambda: cur.execute('SELECT 1'))
+conn = FakeConn()
+cur = mariadb.Cursor(conn, binary=True)
+cur.execute('SELECT 1')
+cur.callproc('sp1', (1, 'a'))
+print(sql_of(conn), [e[1] for e in conn.log if e[0] == 'execute'])
+print(cur.nextset())
+print(etype(lambda: mariadb.Cursor(conn, bogus=1)))
+
+section('cursor: rows, rowcount and scroll')
+ROWS = [(1, 'a', 'x', 10), (2, "b'b", 'y', 20), (3, None, 'z', 30)]
+conn = FakeConn(rows=ROWS, desc=DESC)
+cur = mariadb.Cursor(conn)
+cur.execute('SELECT * FROM t')
+print(conn.log[-1][2], cur.field_count, cur.description[1][:2], cur.rowcount, cur.rownumber,
+      cur.lastrowid, cur.affected_rows)
+print(cur.fetchone(), cur.rownumber, cur.fetchone())
+print(cur.fetchmany(), cur.arraysize, cur.fetchone(), cur.fetchall())
+cur.scroll(0, 'absolute')
+print(cur.fetchone(), cur.rownumber)
+cur.scroll(1)
+print(cur.fetchone())
+for v, m in ((-2, 'relative'), (3, 'relative'), (3, 'absolute'), (-1, 'absolute'),
+             (0, 'relative'), (0, 'bogus')):
+    print(v, m, etype(lambda: cur.scroll(v, m)))
+print([r for r in cur], cur.rownumber)
+cur.scroll(1, 'absolute')
+print(cur.fetchone(), list(iter(cur)))
+cur.close()
+print(cur.closed, cur.rowcount)
+print(etype(lambda: cur.fetchall()))
+conn = FakeConn(rows=ROWS, desc=DESC)
+cur = mariadb.Cursor(conn, buffered=False)
+cur.execute('SELECT * FROM t')
+print(conn.log[-1][2], cur.rowcount, cur.fetchone(), cur.rowcount, cur.fetchall(),
+      cur.rownumber)
+print(etype(lambda: cur.scroll(1)))
+conn = FakeConn(rows=ROWS, desc=DESC)
+cur = mariadb.Cursor(conn, named_tuple=True)
+cur.execute('SELECT * FROM t')
+r = cur.fetchone()
+print(r, type(r).__name__, r.id, r.name, r.select, r.column_3, r[2])
+conn = FakeConn(rows=ROWS, desc=DESC)
+cur = mariadb.Cursor(conn, dictionary=True)
+cur.execute('SELECT * FROM t')
+print(cur.fetchone(), cur.fetchone()['select'], cur.fetchone())
+DUP = (('a', 3, 11, 4, 10, 0, True, 0, 't', 'a', 't'), ('a', 3, 11, 4, 10, 0, True, 0, 't', 'a', 't'),
+       ('_x', 3, 11, 4, 10, 0, True, 0, 't', '_x', 't'))
+cur = mariadb.Cursor(FakeConn(rows=[(1, 2, 3)], desc=DUP), named_tuple=True)
+cur.execute('SELECT 1')
+print(cur.fetchone())
+
+section('cursor: executemany')
+conn = FakeConn(affected=1)
+cur = mariadb.Cursor(conn)
+cur.executemany('INSERT INTO t VALUES (?, ?)', [(1, 2), (3, 4)])
+print(len([e for e in conn.log if e[0] == 'execute']), cur.rowcount)
+print(etype(lambda: cur.executemany('INSERT INTO t VALUES (?)', [])))
+conn = FakeConn(affected=1)
+cur = mariadb.Cursor(conn)
+cur.executemany('INSERT INTO t VALUES (?, ?)',
+                [(1, INDICATOR.IGNORE_ROW), (5, 6), (INDICATOR.IGNORE, 7),
+                 (INDICATOR.IGNORE, INDICATOR.IGNORE)])
+print([e[1] for e in conn.log if e[0] == 'execute'], cur.rowcount)
+conn = FakeConn(affected=1)
+cur = mariadb.Cursor(conn)
+cur.executemany('INSERT INTO t VALUES (%(a)s, %(b)s)',
+                [{'a': INDICATOR.IGNORE_ROW, 'b': 9}, {'a': 5, 'b': 6},
+                 {'a': INDICATOR.IGNORE, 'b': INDICATOR.IGNORE}])
+print([e[1] for e in conn.log if e[0] == 'execute'])
+print(etype(lambda: cur.executemany('INSERT INTO t VALUES (?)', [(INDICATOR.IGNORE,)])))
+
+section('connection pool without a server')
+pool = mariadb.ConnectionPool(pool_name='offline_pool')
+print(pool.pool_name, pool.pool_size, pool.max_size, pool.connection_count,
+      pool.pool_reset_connection, mariadb._CONNECTION_POOLS['offline_pool'] is pool)
+print(etype(lambda: mariadb.connect(pool_name='offline_pool', host='h')))
+print(etype(lambda: mariadb.connect(pool_name='offline_pool')))
+print(etype(lambda: mariadb.ConnectionPool(pool_name='offline_pool')))
+print(etype(lambda: pool.add_connection(1)))
+pool.close()
+print('offline_pool' in mariadb._CONNECTION_POOLS, pool.connection_count)
+
+made = []
+
+
+def factory(**kw):
+    made.append(kw)
+    return FakeConn()
+
+
+async def afactory(**kw):
+    made.append(kw)
+    return FakeConn(rows=ROWS, desc=DESC)
+
+
+cfg = mariadb.PoolConfig(min_size=1, max_size=2)
+print(cfg.min_size, cfg.max_size, cfg.acquire_timeout, cfg.ping_threshold)
+p = mariadb.SyncConnectionPool(connection_factory=factory, config=cfg, host='h')
+p.open()
+print(p.size, made)
+c1 = p.acquire()
+c2 = p.acquire()
+print(p.size, etype(lambda: p.acquire()))
+p.release(c1)
+c3 = p.acquire()
+print(c3 is c1)
+p.release(c3)
+with p.get_connection() as c4:
+    print(c4 is c1, p.size)
+print(p.size)
+c5 = p.acquire()
+c5.close()
+p.release(c5)
+print(p.size)
+p.close()
+print(p.size, etype(lambda: p.acquire()), etype(lambda: p.get_connection().__enter__()))
+print(mariadb._CONNECTION_POOLS)
+
+
+async def main():
+    out = []
+    p = mariadb.AsyncConnectionPool(connection_factory=afactory,
+                                    config=mariadb.PoolConfig(min_size=1, max_size=1), host='h')
+    await p.open()
+    async with await p.get_connection() as c:
+        out.append(p.size)
+        cur = mariadb.AsyncCursor(c)
+        await cur.execute("SELECT 'it\\'s', ?", (b'ab',))
+        await cur.execute('SELECT ?', (datetime.timedelta(days=-1, seconds=1),))
+        await cur.execute('SELECT * FROM t')
+        out.append(sql_of(c))
+        rows = []
+        async for row in cur:
+            rows.append(row)
+        out.append(rows)
+    out.append(p.size)
+    await p.close()
+    return out
+
+
+print(asyncio.run(main()))

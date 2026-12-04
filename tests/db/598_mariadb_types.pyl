@@ -1,0 +1,91 @@
+# 598_mariadb_types — 联机：各列类型的取值转换（二进制与文本协议）与各类参数绑定。
+# 需要 PYLUA_TEST_MARIADB 与建表权限（表 pylua_mariadb_598）；输出为自录基线。
+import datetime
+import decimal
+import mariadb
+from mariadb_compliance import connect, etype, section
+
+T = 'pylua_mariadb_598'
+DDL = ('CREATE TABLE %s (c_tiny TINYINT, c_utiny TINYINT UNSIGNED, c_small SMALLINT, c_int INT, '
+       'c_big BIGINT, c_ubig BIGINT UNSIGNED, c_float FLOAT, c_double DOUBLE, c_dec DECIMAL(12,4), '
+       'c_bit BIT(8), c_char CHAR(5), c_varchar VARCHAR(40), c_text TEXT, c_blob BLOB, c_date DATE, '
+       'c_datetime DATETIME(6), c_ts TIMESTAMP NULL DEFAULT NULL, c_time TIME(6), c_year YEAR, '
+       'c_json JSON, c_enum ENUM("a","b"), c_set SET("x","y"), c_bin VARBINARY(8), c_null INT)')
+ROW = (-128, 255, -32768, -2147483648, -9223372036854775808, 18446744073709551615, 1.5, 2.25,
+       decimal.Decimal('1234.5678'), b'\xa5', 'ab', 'héllo wörld', 'some text', b'\x00\xff\x10',
+       datetime.date(2024, 2, 29), datetime.datetime(2024, 1, 2, 3, 4, 5, 123456),
+       datetime.datetime(2024, 12, 31, 23, 59, 59),
+       datetime.timedelta(hours=25, minutes=1, seconds=2, microseconds=3000), 2024,
+       '{"k": [1, 2]}', 'b', 'x,y', b'\x01\x02', None)
+
+section('insert and read back (binary protocol)')
+conn = connect()
+cur = conn.cursor()
+cur.execute('DROP TABLE IF EXISTS %s' % T)
+cur.execute(DDL % T)
+cur.execute('INSERT INTO %s VALUES (%s)' % (T, ', '.join(['?'] * len(ROW))), ROW)
+print(cur.rowcount, cur.warnings)
+cur.execute('SELECT * FROM %s' % T)
+r = cur.fetchone()
+print([type(v).__name__ for v in r])
+print(r[0:6], r[6], r[7], repr(r[8]))
+print(r[9].hex(), r[10], r[11], r[12], r[13].hex())
+print(r[14], r[15], r[16], r[17], r[18])
+print(r[19], r[20], r[21], r[22].hex(), r[23])
+print(r == ROW, [i for i in range(len(ROW)) if r[i] != ROW[i]])
+print([d[1] for d in cur.description])
+fi = mariadb.fieldinfo()
+print(fi.type(cur.description[0]), fi.type(cur.description[5]), fi.type(cur.description[6]),
+      fi.type(cur.description[8]), fi.type(cur.description[9]), fi.type(cur.description[11]),
+      fi.type(cur.description[13]), fi.type(cur.description[14]), fi.type(cur.description[15]),
+      fi.type(cur.description[17]), fi.type(cur.description[19]), fi.type(cur.description[22]))
+print(cur.description[8][4:6], cur.description[14][1] == mariadb.DATE,
+      cur.description[15][1] == mariadb.DATETIME, cur.description[16][1] == mariadb.TIMESTAMP,
+      cur.description[13][1] == mariadb.BINARY, cur.description[22][1] == mariadb.BINARY)
+
+section('text protocol read back')
+cur.execute('SELECT * FROM %s' % T)
+t = cur.fetchone()
+cur.execute('SELECT * FROM %s WHERE c_blob = ? AND c_date = ?' % T,
+            (b'\x00\xff\x10', datetime.date(2024, 2, 29)))
+b = cur.fetchone()
+print(t == b, t == ROW, [(i, type(t[i]).__name__, type(r[i]).__name__)
+                         for i in range(len(ROW)) if type(t[i]) is not type(r[i])])
+cur.execute('SELECT CAST(? AS TIME), CAST(? AS DECIMAL(10,3)), TIME(%s), TIME(%s)',
+            (datetime.timedelta(seconds=-90), decimal.Decimal('-1.25'), '-838:59:59', '838:59:59'))
+print(cur.fetchone())
+cur.execute('SELECT LENGTH(c_text), CHAR_LENGTH(c_varchar), c_varchar = %s FROM %s', ('héllo wörld', T))
+print(cur.fetchone())
+
+section('text protocol parameters')
+cur.execute('SELECT ?, ?, ?, ?, ?', (None, 123, 4.5, "it's", 6.0))
+print(cur.fetchone())
+cur.execute('SELECT %s, %d', ('x', 8))
+print(cur.fetchone())
+cur.execute('SELECT %(a)s, %(b)s', {'a': True, 'b': 'y'})
+print(cur.fetchone())
+cur.execute("SELECT 'a?b', 5 % 3, '100%', ?, ?", (1, 2))
+print(cur.fetchone())
+cur.execute("SELECT /* ? */ 'x' -- ?\n, ?", (3,))
+print(cur.fetchone())
+print(etype(lambda: cur.execute('SELECT ?, %s', (1, 2))), etype(lambda: cur.execute('SELECT ?')))
+print(etype(lambda: cur.execute('SELECT ?', (1, 2))), etype(lambda: cur.execute('SELECT %(a)s', (1,))),
+      etype(lambda: cur.execute('SELECT %(a)s', {'b': 1})))
+
+section('binary protocol parameters')
+print(etype(lambda: cur.execute('INSERT INTO %s (c_int) VALUES (?)' % T, (object(),))))
+print(etype(lambda: cur.execute('SELECT ?', (float('nan'),))),
+      etype(lambda: cur.execute('SELECT ?', (decimal.Decimal('Infinity'),))))
+print(etype(lambda: cur.execute('INSERT INTO %s (c_int) VALUES (?)' % T, (9223372036854775808,))))
+cur.execute('SELECT ?, ?, ?', (bytearray(b'ba'), memoryview(b'mv'), b'\x00'))
+row = cur.fetchone()
+print(row, [type(v).__name__ for v in row])
+cur.execute('SELECT ? AS d, ? AS t, ? AS dt', (datetime.date(2024, 1, 2), datetime.time(1, 2, 3),
+                                               datetime.datetime(2024, 1, 2, 3, 4, 5)))
+print(cur.fetchone())
+big = bytes([i & 0xff for i in range(100000)])
+cur.execute('UPDATE %s SET c_blob = ? WHERE c_int = ?' % T, (big, -2147483648))
+cur.execute('SELECT LENGTH(c_blob), c_blob = ? FROM %s WHERE c_int = ?' % T, (big, -2147483648))
+print(cur.fetchone())
+cur.execute('DROP TABLE %s' % T)
+conn.close()

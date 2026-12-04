@@ -1,0 +1,122 @@
+# 599_mariadb_tx_errors — 联机：autocommit、begin/commit/rollback、错误映射（异常类/errno/
+# sqlstate）、出错后连接仍可用、会话控制（ping/reset/reconnect/change_user/kill）、XA(TPC)。
+# 需要 PYLUA_TEST_MARIADB 与建表权限（表 pylua_mariadb_599）；输出为自录基线。
+import mariadb
+from mariadb_compliance import connect, etype, err_of, section, KW
+from mariadb.constants import STATUS
+
+T = 'pylua_mariadb_599'
+
+section('autocommit')
+conn = connect()
+print(conn.autocommit)
+conn2 = connect(autocommit=True)
+print(conn2.autocommit, bool(conn2.server_status & STATUS.AUTOCOMMIT))
+conn2.autocommit = False
+print(conn2.autocommit)
+conn2.close()
+print(etype(lambda: conn2.autocommit))
+
+section('transactions')
+cur = conn.cursor()
+cur.execute('DROP TABLE IF EXISTS %s' % T)
+cur.execute('CREATE TABLE %s (id INT PRIMARY KEY) ENGINE=InnoDB' % T)
+conn.begin()
+cur.execute('INSERT INTO %s VALUES (1)' % T)
+print(bool(conn.server_status & STATUS.IN_TRANS))
+conn.rollback()
+print(bool(conn.server_status & STATUS.IN_TRANS))
+cur.execute('SELECT COUNT(*) FROM %s' % T)
+print(cur.fetchone())
+conn.begin()
+cur.execute('INSERT INTO %s VALUES (1)' % T)
+conn.commit()
+cur.execute('SELECT COUNT(*) FROM %s' % T)
+print(cur.fetchone())
+
+section('error mapping')
+print(err_of(lambda: cur.execute('SELECT * FROM pylua_no_such_table_599')))
+print(err_of(lambda: cur.execute('SELEC 1')))
+print(err_of(lambda: cur.execute('SELECT no_such_col FROM %s' % T)))
+print(err_of(lambda: cur.execute('INSERT INTO %s VALUES (1)' % T)))
+print(err_of(lambda: mariadb.connect(database='pylua_no_such_db_599')))
+print(err_of(lambda: connect(password='wrong-pylua-599')))
+try:
+    mariadb.connect(host='127.0.0.1', port=1, user='pylua', password='pylua', connect_timeout=2)
+    print('no-error')
+except mariadb.Error as e:
+    print(type(e).__name__, e.errno in (2002, 2003), e.sqlstate, isinstance(e.msg, str))
+try:
+    cur.execute('INSERT INTO %s VALUES (1)' % T)
+except mariadb.Error as e:
+    print(str(e).startswith('(%s, ' % e.errno), isinstance(e, mariadb.DatabaseError),
+          isinstance(e, mariadb.Error), e.errno == mariadb.constants.ERR.ER_DUP_ENTRY)
+cur.execute('SELECT 1')
+print(cur.fetchone(), conn.open)
+print(etype(lambda: cur.execute('SELECT ?', 'x')), etype(lambda: cur.execute('')),
+      etype(lambda: cur.execute('SELECT ?')))
+c3 = conn.cursor()
+c3.close()
+print(c3.closed, etype(lambda: c3.execute('SELECT 1')), etype(lambda: c3.fetchall()), c3.rowcount)
+
+section('session control')
+conn.ping()
+conn.reset()
+print(conn.open, conn._closed)
+cur = conn.cursor(prepared=True)
+cur.execute('SELECT ? AS v', (b'x',))
+print(cur.fetchone())
+conn.reconnect()
+# 显式重连后连接 id 变了：重连前的游标按上游语义不可再用
+print(conn.open, etype(lambda: cur.check_closed()))
+cur = conn.cursor(prepared=True)
+cur.execute('SELECT ? AS v', (b'y',))
+print(cur.fetchone())
+cur.close()
+print(etype(lambda: conn.change_user(KW.get('user'), KW.get('password'), KW.get('database'))),
+      etype(lambda: conn.dump_debug_info()))
+conn.ping()
+print(conn.open)
+
+section('xa')
+conn.rollback()
+print(conn.tpc_state, etype(lambda: conn.tpc_commit()), etype(lambda: conn.tpc_prepare()),
+      etype(lambda: conn.tpc_rollback()), etype(lambda: conn.tpc_begin('x')))
+x = conn.xid(7, 'pylua599', 'b1')
+conn.tpc_begin(x)
+print(conn.tpc_state, conn._xid is x, bool(conn.server_status & STATUS.IN_TRANS))
+print(etype(lambda: conn.commit()), etype(lambda: conn.rollback()))
+cur = conn.cursor()
+cur.execute('INSERT INTO %s VALUES (2)' % T)
+conn.tpc_prepare()
+print(conn.tpc_state, etype(lambda: conn.tpc_prepare()))
+conn.tpc_commit()
+print(conn.tpc_state, conn._xid)
+cur.execute('SELECT COUNT(*) FROM %s' % T)
+print(cur.fetchone())
+conn.tpc_begin(conn.xid(0, 'pylua599b', 'b2'))
+cur.execute('INSERT INTO %s VALUES (3)' % T)
+conn.tpc_commit()
+cur.execute('SELECT COUNT(*) FROM %s' % T)
+print(cur.fetchone())
+conn.tpc_begin(conn.xid(1, 'pylua599c', 'b3'))
+cur.execute('INSERT INTO %s VALUES (4)' % T)
+conn.tpc_rollback()
+cur.execute('SELECT COUNT(*) FROM %s' % T)
+print(cur.fetchone())
+y = conn.xid(1, 'pylua599d', 'b4')
+conn.tpc_begin(y)
+cur.execute('INSERT INTO %s VALUES (5)' % T)
+conn.tpc_prepare()
+rec = conn.tpc_recover()
+mine = [r for r in rec if r[3] in (b'pylua599db4', 'pylua599db4')]
+print(len(mine) == 1, mine[0][0] == 1, len(mine[0]), conn.tpc_state)
+conn.tpc_commit(y)
+cur.execute('SELECT COUNT(*) FROM %s' % T)
+print(cur.fetchone(), conn.tpc_state)
+cur.execute('DROP TABLE %s' % T)
+
+section('kill own connection')
+print(etype(lambda: conn.kill(conn.thread_id)), conn.open)
+conn.close()
+print(conn._closed)
