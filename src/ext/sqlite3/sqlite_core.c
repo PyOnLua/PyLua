@@ -396,9 +396,9 @@ static void raise_sqlite(const pyl_ApiV1* api, pyl_vm* vm, Conn* c, int rc) {
   if (!msg) msg = "unknown SQLite error";
   {
     // CPython 同：异常实例带 sqlite_errorcode（扩展码）/ sqlite_errorname。
-    // MemoryError 是内建类（sqlite3 模块不导出），其余走 sqlite3 模块的动态属性。
+    // MemoryError 是内建类（db.dbapi 不导出），其余走 db.dbapi（异常类定义处）。
     const char* cls = exc_class_for(primary);
-    const char* mod = strcmp(cls, "MemoryError") == 0 ? "builtins" : "sqlite3";
+    const char* mod = strcmp(cls, "MemoryError") == 0 ? "builtins" : "db.dbapi";
     int err = 0;
     pyl_value exc = api->new_exception(vm, mod, cls, msg, &err);
     if (!err) {
@@ -428,7 +428,7 @@ static int cur_check_open(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu) {
   return 1;
 }
 
-// 值的类型名（CPython 3.12+ 绑定错误文案："type 'list' is not supported"）。
+// 值的类型名（CPython 3.15.2 绑定错误文案同文："type 'list' is not supported"）。
 // 引擎不向插件暴露内建值的 __class__，按 typeof 标签映射；脚本实例/插件对象
 // 退化为 "object"（已知偏差，docs/已知问题.md）。
 static const char* value_type_name(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v) {
