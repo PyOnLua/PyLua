@@ -194,6 +194,16 @@ mimalloc 可选 override。
 `pylua --pdb`；`.plc` v18 增加局部变量调试信息（v16/v17 只读兼容）。偏差与限制见[调试支持](调试支持.md)。
 后续：远程附加（`--debug-listen`/`sys.remote_exec`）、tracing/sampling 剖析、post-mortem 帧对象。
 
+### Phase F — DB-API 2.0 与 SQLite 驱动（已完成 2026-12-04，用例 588–592）
+
+PEP 249 公共层 `stdlib/dbapi.pyl`（异常层级/类型对象/`ConnectionBase`/`CursorBase`）+ SQLite 前端
+`stdlib/sqlite3.pyl`（`connect`/`Connection`/`Cursor`/`Row`、qmark 与命名占位符、legacy 与 `autocommit`
+事务、`row_factory`/`text_factory`、`sqlite_errorcode`/`sqlite_errorname`）+ 外置原生低层
+`_sqlite3.pil`（`src/ext/sqlite3/sqlite_core.c`，**运行期动态加载系统 SQLite**，与 `_ssl.pil` 同型）。
+设计见 [DB-API设计](DB-API设计.md)；偏差见[已知问题](已知问题.md) §3.3。
+后续：可插的 vendored SQLite 后端、MySQL/PostgreSQL 驱动（复用 `dbapi` 公共层）、类型转换器与
+`backup`/`blobopen`/`serialize` 等 P2 面。
+
 ---
 
 ## 10. C++ 改动规模
