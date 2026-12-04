@@ -740,8 +740,10 @@ class Engine {
     if (setjmp(jb)) {
       pyl_gc_pause_land(vm, pause_d0);  // 落点第一句：先恢复禁 GC 计数
       pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, host_calls0, pause_d0);
-      last_error_ = exc_text(vm, vm.err);
+      Value errv = vm.err;
+      PinGuard perr(vm, errv);
       vm.err_pending = 0;
+      last_error_ = exc_text(vm, errv);
       return false;
     }
     vm.recover = &jb;
@@ -808,8 +810,10 @@ class Engine {
     if (setjmp(jb)) {
       pyl_gc_pause_land(vm, pause_d0);  // 落点第一句：先恢复禁 GC 计数
       pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, host_calls0, pause_d0);
-      last_error_ = exc_text(vm, vm.err);
+      Value errv = vm.err;
+      PinGuard perr(vm, errv);
       vm.err_pending = 0;
+      last_error_ = exc_text(vm, errv);
       return false;
     }
     vm.recover = &jb;

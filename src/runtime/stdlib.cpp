@@ -390,15 +390,19 @@ static Value mm_dist(VM& vm, uint32_t args_base, int nargs, Dict*) {
   scope.keep(it1);
   Value it2 = pyl_getiter(vm, ARG(1));
   scope.keep(it2);
+  RootScope::Slot s1 = scope.slot(VAL_NONE);
+  RootScope::Slot s2 = scope.slot(VAL_NONE);
   double acc = 0.0;
   while (true) {
     KeepRelease kr(vm);
     Value v1, v2;
     bool a = pyl_iternext(vm, it1, &v1);
+    if (a) scope.set(s1, v1);
     bool b = pyl_iternext(vm, it2, &v2);
     if (a != b)
       pyl_error(vm, EXC_VALUE, "both points must have the same number of dimensions");
     if (!a) break;
+    scope.set(s2, v2);
     double d1, d2;
     if (!v_as_double_chk(vm, v1, &d1) || !v_as_double_chk(vm, v2, &d2))
       pyl_error(vm, EXC_TYPE, "dist() requires real numbers");
@@ -473,10 +477,10 @@ static Value mm_sumprod(VM& vm, uint32_t args_base, int nargs, Dict*) {
     KeepRelease kr(vm);
     Value v1, v2;
     bool a = pyl_iternext(vm, it1, &v1);
+    if (a) scope.set(s1, v1);
     bool b = pyl_iternext(vm, it2, &v2);
     if (a != b) pyl_error(vm, EXC_VALUE, "Inputs are not the same length");
     if (!a) break;
-    scope.set(s1, v1);
     scope.set(s2, v2);
     Value p = pyl_arith(vm, OP_MUL, v1, v2);
     scope.set(sp, p);
@@ -1686,6 +1690,7 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   NA1();
   JCtx ctx;
   PinGuard pdef(vm, VAL_NONE);  // default 回调跨 setjmp 窗保活；槽在 entry_top 之下，落点必重抛时析构跳过即无残留（自愈）
+  PinGuard psep_item(vm, VAL_NONE), psep_key(vm, VAL_NONE);
   yyjson_write_flag wflg = 0;
   bool has_sep = false;
   Str* sep_item = nullptr;
@@ -1710,6 +1715,8 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       has_sep = true;
       sep_item = (Str*)v_ptr(items[0]);
       sep_key = (Str*)v_ptr(items[1]);
+      psep_item.rebind(items[0]);
+      psep_key.rebind(items[1]);
     }
     if (dict_get_str(vm, kw, pyl_str_c(vm, "default"), &v) && !v_is_none(v)) {
       bool ok = false;

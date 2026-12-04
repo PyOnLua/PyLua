@@ -1,0 +1,81 @@
+import gc
+import json
+import math
+
+# 1. json.dumps: mutable separators list cleared + gc.collect() during default() callback
+s_item = '|' + ('a' * 10)
+s_key = ':' + ('b' * 10)
+seps = [s_item, s_key]
+del s_item, s_key
+
+class CustomObj:
+    pass
+
+def on_default(o):
+    seps.clear()
+    gc.collect()
+    gc.collect()
+    return 99
+
+res = json.dumps({'x': CustomObj(), 'y': 2}, separators=seps, default=on_default)
+assert res == '{"x":bbbbbbbbbb99|aaaaaaaaaa"y":bbbbbbbbbb2}', res
+print('json_sep ok')
+
+# 2. math.dist / math.sumprod: it2.__next__ clears it1's backing list + gc.collect()
+p1 = [1.5 + 0.25, 2.5 + 0.5]
+class EvilIter:
+    def __init__(self, target, vals):
+        self.target = target
+        self.vals = vals
+        self.i = 0
+    def __iter__(self):
+        return self
+    def __next__(self):
+        if self.i == 0:
+            self.target.clear()
+            gc.collect()
+            gc.collect()
+        if self.i >= len(self.vals):
+            raise StopIteration
+        v = self.vals[self.i]
+        self.i += 1
+        return v
+
+d = math.dist(p1, EvilIter(p1, [1.75]))
+assert d == 0.0, d
+
+p2 = [1 << 100, 1 << 101]
+sp = math.sumprod(p2, EvilIter(p2, [3]))
+assert sp == ((1 << 100) * 3)
+print('math_iter ok')
+
+# 3. Parser malformed constructs raise SyntaxError cleanly (no null deref)
+bad_cases = [
+    'def f():\n  return 1 +',
+    'raise e from',
+    'assert 1,',
+    'x +=',
+    '1 if 1 else',
+    '2 **',
+    'def g():\n  yield 1 +',
+    'match 1:\n  case (a, b as a):\n    pass',
+]
+for src in bad_cases:
+    try:
+        compile(src, '<bad>', 'exec')
+        assert False, src
+    except SyntaxError:
+        pass
+print('parser_bad ok')
+
+# 4. Deeply nested format spec (> 32 levels) raises SyntaxError cleanly
+spec = '1'
+for _ in range(35):
+    spec = '{1:' + spec + '}'
+fsrc = 'f"' + spec + '"'
+try:
+    compile(fsrc, '<fspec>', 'exec')
+    assert False
+except SyntaxError:
+    pass
+print('fspec_depth ok')

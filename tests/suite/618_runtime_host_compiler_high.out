@@ -1,0 +1,40 @@
+json_sep ok
+math_iter ok
+  File "<bad>", line 2
+      return 1 +
+    ^
+    SyntaxError: unexpected token
+  File "<bad>", line 1
+    raise e from
+    ^
+    SyntaxError: unexpected token
+  File "<bad>", line 1
+    assert 1,
+    ^
+    SyntaxError: unexpected token
+  File "<bad>", line 1
+    x +=
+    ^
+    SyntaxError: unexpected token
+  File "<bad>", line 1
+    1 if 1 else
+    ^
+    SyntaxError: unexpected token
+  File "<bad>", line 1
+    2 **
+    ^
+    SyntaxError: unexpected token
+  File "<bad>", line 2
+      yield 1 +
+    ^
+    SyntaxError: unexpected token
+  File "<bad>", line 2, col 18
+      case (a, b as a):
+                     ^
+    SyntaxError: multiple assignments to name 'a' in pattern
+parser_bad ok
+  File "<fspec>", line 1
+    f"{1:{1:{1:{1:{1:{1:{1:{1:{1:{1:{1:{1:{1:{1:{1:{1:{1:{1:{1:{1:{1:{1:{1:{1:{1:{1:{1:{1:{1:{1:{1:{1:{1:{1:{1:1}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}"
+    ^
+    SyntaxError: too many nested format specs
+fspec_depth ok

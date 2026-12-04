@@ -1479,13 +1479,17 @@ struct Codegen {
 
   // 编译 f-string 的嵌套格式规格（如 "{w}.{p}f"）：字面段 + 替换字段求值 + 拼接。
   // 字段语法与 f-string 外层一致：{expr[!r|!s|!a][:嵌套规格]}；{{/}} 为字面花括号。
-  int gen_fspec(FnState* fs, const std::string& spec, uint32_t line) {
+  int gen_fspec(FnState* fs, const std::string& spec, uint32_t line, int fspec_depth = 0) {
+    if (fspec_depth >= 32) { *fs->err = {line, "too many nested format specs"}; return 0; }
     int dst = fs->reg();
     int start = dst + 1;
+    if (start > 250) { *fs->err = {line, "format spec too complex"}; return 0; }
     int cnt = 0;
     std::string lit;
+    CxxGuard<std::string> glit(vm, &lit);
     auto flush = [&]() {
       if (lit.empty()) return;
+      if (start + cnt > 250) { *fs->err = {line, "format spec too complex"}; lit.clear(); return; }
       fs->emit(mk_iABx(OP_LOADK, start + cnt,
                        fs->kstr(pyl_str_new(vm, lit.data(), (uint32_t)lit.size(), false))));
       fs->nregs = start + cnt + 1;
@@ -1498,8 +1502,10 @@ struct Codegen {
       if (c == '{') {
         if (i + 1 < spec.size() && spec[i + 1] == '{') { lit.push_back('{'); i += 2; continue; }
         flush();
+        if (err.msg.size()) return 0;
         size_t j = i + 1;
         std::string expr;
+        CxxGuard<std::string> gexpr(vm, &expr);
         int depth = 0;
         char quote = 0;
         bool esc = false;
@@ -1539,6 +1545,7 @@ struct Codegen {
           j += 2;
         }
         std::string nested;
+        CxxGuard<std::string> gnested(vm, &nested);
         bool has_colon = false;
         if (j < spec.size() && spec[j] == ':') {
           has_colon = true;
@@ -1587,7 +1594,7 @@ struct Codegen {
           fs->nregs = f + 1;
         }
         if (has_colon) {
-          int sp = gen_fspec(fs, nested, line);
+          int sp = gen_fspec(fs, nested, line, fspec_depth + 1);
           if (err.msg.size()) return 0;
           int f = fs->reg();
           fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("format"))));
@@ -1597,6 +1604,7 @@ struct Codegen {
           v = f;
           fs->nregs = f + 1;
         }
+        if (start + cnt > 250) { *fs->err = {line, "format spec too complex"}; return 0; }
         fs->emit(mk_iABC(OP_MOVE, start + cnt, v, 0));
         cnt++;
         fs->nregs = start + cnt;
@@ -1612,6 +1620,7 @@ struct Codegen {
       i++;
     }
     flush();
+    if (err.msg.size()) return 0;
     if (cnt == 0) {
       fs->emit(mk_iABx(OP_LOADK, dst, fs->kstr(fs->intern_c(""))));
       fs->nregs = dst + 1;
