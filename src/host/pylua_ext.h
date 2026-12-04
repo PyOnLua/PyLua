@@ -10,15 +10,18 @@
 // 同时 pyl_obj_hooks 尾加 GC mark 与协议钩子；v1–v4 布局与旧插件行为零变更。
 // v6：表尾追加 16 槽——asyncio 事件桥 8 槽（aio_watch/unwatch/warm/wake/wake_ref/wake_unref/post/running）
 // + 通用 8 槽（self_value/find_global/pcall_kw/kwargs/repr_value/isinstance/plugin_self/type_name）；
+// 同版本表尾再追加 1 槽 aio_watch_cb（就绪回调，无需脚本侧消费者）。
 // pyl_obj_hooks 不变。v1–v5 布局与旧插件行为零变更。
 // C++ 插件可选薄封装（PinGuard/RootScope/IterGuard/RawBufOwner/CxxGuard）见同目录 pylua_ext.hpp。
 #define PYL_ABI_VERSION 6
 
-// 就绪位（aio_watch 的 mask）
+// 就绪位（aio_watch / aio_watch_cb 的 mask）
 #define PYL_AIO_READ     1u
 #define PYL_AIO_WRITE    2u
-// aio_watch 的 flags
+// 就绪登记 flags
 #define PYL_AIO_ONESHOT  1u   // 触发一次后宿主自动摘除
+#define PYL_AIO_LEVEL    2u   // 保持登记（电平触发）。仅对无回调的 aio_watch 有意义：
+                              // 无回调登记默认 one-shot——事件交给脚本队列、插件无消费者时避免空转
 
 #if defined(__GNUC__) || defined(__clang__)
 #define PYL_API_NORETURN __attribute__((noreturn))
@@ -114,7 +117,7 @@ typedef struct pyl_obj_hooks {
 typedef int (*pyl_pcall_native_fn)(pyl_vm*, void* ud);
 
 // ---- API 表（v1 = 30；v2 追加 3 = 33；v3 追加 1 = 34；v4 追加 2 = 36；v5 追加 5 + 2 = 43；
-//      v6 追加 8 + 8 = 59。布局冻结，只能尾加） ----
+//      v6 追加 8 + 8 + 1 = 60（末槽 aio_watch_cb 为同版本尾加）。布局冻结，只能尾加） ----
 struct pyl_ApiV1 {
   int abi_version;  // 恒 = PYL_ABI_VERSION
 
@@ -204,7 +207,9 @@ struct pyl_ApiV1 {
   // ---- v6 表尾追加：asyncio 事件桥 8 槽 ----
   // 把 fd 的可读/可写兴趣登记进本 VM 的 poller（仅 owner 线程）。
   // owner = 插件对象的 self（或 NULL）：GC 回收该对象时宿主自动摘除其全部登记。
-  // token 原样随事件回传（int64，宿主内部按 int 截断）；flags 含 PYL_AIO_ONESHOT。
+  // token 原样随事件回传（int64，宿主内部按 int 截断）。
+  // 无回调登记默认 one-shot（就绪一次即摘，事件进脚本队列、插件侧没有消费者时避免空转）；
+  // 置 PYL_AIO_LEVEL 保持登记。需要真正"就绪回调"请用 aio_watch_cb。
   // 返回 0 = 成功，-1 = 失败（fd 不可等待；Windows 仅 socket）。
   int (*aio_watch)(pyl_vm*, void* owner, int fd, uint32_t mask, int64_t token, uint32_t flags);
   // 摘除登记；返回后保证该 token 不再产生事件（同线程同步语义）。0 = 已摘除 / -1 = 无此项。
@@ -244,6 +249,15 @@ struct pyl_ApiV1 {
   int (*plugin_self)(pyl_vm*, pyl_value v, const pyl_obj_hooks* hooks, void** out);
   // 值的类型名（C 串，不执行用户代码、不分配）；指针有效至下次 api 调用（scratch 缓冲）。
   const char* (*type_name)(pyl_vm*, pyl_value v);
+
+  // ---- v6 同版本表尾追加（1 槽）：就绪回调 ----
+  // 与 aio_watch 同参数，但就绪时在事件循环线程调用 fn（fn 也可以由插件在回调里
+  // 继续 aio_post / 调脚本回调）。默认电平触发（回调自行消费或 aio_unwatch，
+  // 否则 fd 持续就绪会反复回调）；PYL_AIO_ONESHOT 触发一次即摘。
+  // 回调里 api->arg(vm, 0) = token（int）；回调期间对象 owner 保证存活（宿主已钉住该对象）。
+  // 返回 0 = 成功，-1 = 失败。
+  int (*aio_watch_cb)(pyl_vm*, void* owner, int fd, uint32_t mask, int64_t token,
+                      uint32_t flags, pyl_cfun_t fn, void* user);
 };
 
 #ifdef __cplusplus
