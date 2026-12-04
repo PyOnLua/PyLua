@@ -2,7 +2,7 @@
 
 **语法像 Python、内核像 Lua 的轻量脚本语言**——以 Lua 5.4/5.5 风格的寄存器虚拟机承载精简的 Python 3 语义。C++20 实现（核心 `-fno-exceptions -fno-rtti`），当前版本 `0.14.0`。
 
-- **内嵌三方依赖**（vendored SHA256 锁定）：`yyjson 0.13.0`（json）、`miniz 3.1.2`（zlib / `.plz` 归档）、`libmpdec 2.5.1`（decimal）、`libffi 3.4.8`（外置 `_ctypes.pil`）、`expat 2.x`（外置 `pyexpat.pil`，来源 CPython 3.15.2）；可选 `mimalloc 3.7.2`（全进程分配器覆盖，需显式开启）。`_ssl.pil` 在运行期动态加载 **OpenSSL 3.x**（Windows 运行库置于 `tools/openssl-win-3.5/`，构建时按架构复制到 `build/Lib/`）。
+- **内嵌三方依赖**（vendored SHA256 锁定）：`yyjson 0.13.0`（json）、`miniz 3.1.2`（zlib / `.plz` 归档）、`libmpdec 2.5.1`（decimal）、`libffi 3.4.8`（外置 `_ctypes.pil`）、`expat 2.x`（外置 `pyexpat.pil`，来源 CPython 3.15.2）；可选 `mimalloc 3.7.2`（全进程分配器覆盖，需显式开启）。`_ssl.pil` 在运行期动态加载 **OpenSSL 3.x**（Windows 运行库置于 `tools/openssl-win-3.5/`，构建时按架构复制到 `build/Lib/`）；`_mariadb.pil` 同样在运行期动态加载 **MariaDB Connector/C**（Windows 运行库置于 `tools/mariadb-win/`）。
 
 > **[使用说明](docs/使用说明.md)** · [语言规范](docs/语言规范.md) · [标准库说明](docs/标准库说明.md) · [字节码规范](docs/字节码规范.md) · [内存管理](docs/内存管理.md) · [编码规范](docs/编码规范.md) · [嵌入指南](docs/嵌入指南.md) · [插件开发](docs/插件开发.md) · [已知问题](docs/已知问题.md)
 
@@ -59,7 +59,7 @@ print(name |> (lambda s: s.upper()), describe(Circle(2)))
 - **垃圾回收**：三色增量标记-清除 + 分代 GC（minor/记忆集/OLD 晋升）与字符串驻留回收；**GC 仅在安全点触发**（分配点非 GC 点，OOM 零分配直抛预置 `MemoryError`），配合保活表与 `RootScope`/`PinGuard`/`KeepRelease`/`GcPause` 守卫（见[内存管理](docs/内存管理.md)）。
 - **指令集与分发**：`op(7)+A(8)+k(1)+B(8)+C(8)`，共 **84 条指令**；支持尾调用优化、`pyluac -o` 输出 `.plc`（v16 明文 / v17 XTEA 加密）以及 `.plz` 归档单文件分发（源码 / `.plc` / `.pil` / 数据共容）。
 - **对象与语法**：C3 多继承、`metaclass`、魔术方法、`@property`/`@classmethod`/`@staticmethod`、PEP 649 惰性注解、PEP 695 类型参数与类型别名、f-string、`match`/`case`、`async`/`await`（无栈事件循环 + 内置 IOCP/epoll/kqueue 异步 I/O）、多 VM 线程（`threads`）、以及空安全（`?.`/`??.`/`??`）与管道（`|>`）语法扩展。
-- **标准库**：三层架构——原生模块/内核（`math` `time` `sys` `json` `gc` `serialize` `weakref` `zlib` `array` 及 `_os` `_re` `_random` `_decimal` `_base64` `_csv` `_locale` `_cProfile` `_functools` `_collections`）、`stdlib/` 懒载脚本模块（顶层模块 + `_prelude.pyl` + `email/html/http/urllib/xml/db/debugger` 包）、外置扩展插件 `_ctypes.pil`（`ctypes`）与 `_aes_gcm_siv.pil`（`aes_gcm_siv`）。
+- **标准库**：三层架构——原生模块/内核（`math` `time` `sys` `json` `gc` `serialize` `weakref` `zlib` `array` 及 `_os` `_re` `_random` `_decimal` `_base64` `_csv` `_locale` `_cProfile` `_functools` `_collections`）、`stdlib/` 懒载脚本模块（顶层模块 + `_prelude.pyl` + `email/html/http/urllib/xml/db/debugger` 包；数据库有 `sqlite3`、`dbapi` 与对齐 PyPI 包 `mariadb` 接口的 `mariadb` 驱动）、外置扩展插件 `_ctypes.pil`（`ctypes`）与 `_aes_gcm_siv.pil`（`aes_gcm_siv`）。
 - **宿主嵌入与扩展**：`src/host/pylua_api.h` 提供 C++20 `pylua::Engine`（`def`/`def_class`/`try_call`/`call_async`/`hold`），`./build.sh` 自动产出 `build/embed-kit/`；二进制扩展插件走纯 C99 `pyl_ApiV1` ABI v2（`src/host/pylua_ext.h`）。
 
 ## 仓库目录
