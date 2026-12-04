@@ -1316,6 +1316,8 @@ static void gc_free_plugin(VM& vm, GCObject* o) {
       pp = &(*pp)->gc_mark_next;
     }
   }
+  // v6：先摘除该对象的 asyncio 登记/排队回调，再跑插件 free（free 内禁用 VM/api）
+  pyl_aio_release_owner(vm, po->self);
   if (po->hooks && po->hooks->free) po->hooks->free(po->self);
 }
 

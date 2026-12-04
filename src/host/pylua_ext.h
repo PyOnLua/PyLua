@@ -8,8 +8,17 @@
 // ---- 版本 ----
 // v4：表尾追加 per-VM 插件私有状态槽。v5：表尾追加 5 槽（值构造/异常/屏障）+ 2 槽（迭代协议），
 // 同时 pyl_obj_hooks 尾加 GC mark 与协议钩子；v1–v4 布局与旧插件行为零变更。
+// v6：表尾追加 16 槽——asyncio 事件桥 8 槽（aio_watch/unwatch/warm/wake/wake_ref/wake_unref/post/running）
+// + 通用 8 槽（self_value/find_global/pcall_kw/kwargs/repr_value/isinstance/plugin_self/type_name）；
+// pyl_obj_hooks 不变。v1–v5 布局与旧插件行为零变更。
 // C++ 插件可选薄封装（PinGuard/RootScope/IterGuard/RawBufOwner/CxxGuard）见同目录 pylua_ext.hpp。
-#define PYL_ABI_VERSION 5
+#define PYL_ABI_VERSION 6
+
+// 就绪位（aio_watch 的 mask）
+#define PYL_AIO_READ     1u
+#define PYL_AIO_WRITE    2u
+// aio_watch 的 flags
+#define PYL_AIO_ONESHOT  1u   // 触发一次后宿主自动摘除
 
 #if defined(__GNUC__) || defined(__clang__)
 #define PYL_API_NORETURN __attribute__((noreturn))
@@ -104,7 +113,8 @@ typedef struct pyl_obj_hooks {
 // 可用 raise_value 重新抛出，或在 C 回调边界吞掉（ctypes 语义）。
 typedef int (*pyl_pcall_native_fn)(pyl_vm*, void* ud);
 
-// ---- API 表（v1 = 30；v2 追加 3 = 33；v3 追加 1 = 34；v4 追加 2 = 36；v5 追加 5 + 2 = 43。布局冻结，只能尾加） ----
+// ---- API 表（v1 = 30；v2 追加 3 = 33；v3 追加 1 = 34；v4 追加 2 = 36；v5 追加 5 + 2 = 43；
+//      v6 追加 8 + 8 = 59。布局冻结，只能尾加） ----
 struct pyl_ApiV1 {
   int abi_version;  // 恒 = PYL_ABI_VERSION
 
@@ -190,6 +200,50 @@ struct pyl_ApiV1 {
   // 迭代一步：1 = 产出且 *out 有效；0 = 耗尽（*out=PYL_NONE）；-1 = 出错（*err=1，*out 为异常对象）。
   // 迭代器/当前元素在插件 C 局部的存活性由插件用 pin 守护（见 pylua_ext.hpp 的 IterGuard）。
   int (*iternext)(pyl_vm*, pyl_value it, pyl_value* out, int* err);
+
+  // ---- v6 表尾追加：asyncio 事件桥 8 槽 ----
+  // 把 fd 的可读/可写兴趣登记进本 VM 的 poller（仅 owner 线程）。
+  // owner = 插件对象的 self（或 NULL）：GC 回收该对象时宿主自动摘除其全部登记。
+  // token 原样随事件回传（int64，宿主内部按 int 截断）；flags 含 PYL_AIO_ONESHOT。
+  // 返回 0 = 成功，-1 = 失败（fd 不可等待；Windows 仅 socket）。
+  int (*aio_watch)(pyl_vm*, void* owner, int fd, uint32_t mask, int64_t token, uint32_t flags);
+  // 摘除登记；返回后保证该 token 不再产生事件（同线程同步语义）。0 = 已摘除 / -1 = 无此项。
+  int (*aio_unwatch)(pyl_vm*, void* owner, int fd, uint32_t mask, int64_t token);
+  // 取本 VM 的唤醒/投递句柄（仅 owner 线程；幂等；失败 NULL）。跨线程使用前先 aio_wake_ref。
+  void* (*aio_warm)(pyl_vm*);
+  // 任意线程：唤醒阻塞中的 poll。返回 1 = 已投递 / 0 = 无效或 VM 已销毁。
+  int (*aio_wake)(void* handle);
+  void (*aio_wake_ref)(void* handle);
+  void (*aio_wake_unref)(void* handle);
+  // 任意线程：把回调排入事件循环线程。payload 须由调用方事先 pin（pin 只能在 owner 线程）；
+  // 回调里 api->arg(vm, 0) 取得 payload，用完 unpin。owner 用于对象回收时丢弃排队回调（可 NULL）。
+  // 返回 1 = 已入队 / 0 = 句柄无效或已关闭。
+  int (*aio_post)(void* handle, void* owner, pyl_cfun_t fn, void* user,
+                  pyl_value payload, uint32_t flags);
+  // 1 = 事件循环正在运行（插件据此在同步阻塞与异步等待之间选择）。
+  int (*aio_running)(pyl_vm*);
+
+  // ---- v6 表尾追加：通用 8 槽 ----
+  // 当前正在分发的插件对象（钩子/插件函数调用期）；其余时刻 PYL_NONE。
+  // 分发期间对象必活；可取到后 pin 长期持有（补掉 hooks 只有 void* self、无法 pin 自身的洞）。
+  pyl_value (*self_value)(pyl_vm*);
+  // 按 模块.名字 取任意对象（类/常量/函数）。module 为 NULL/""/"builtins" → 内建，否则 sys.modules[module]。
+  // 缺失 → *err=1 + PYL_NONE。不触发 import。
+  pyl_value (*find_global)(pyl_vm*, const char* module, const char* name, int* err);
+  // 保护式关键字调用，等价脚本 fn(*args, **kw)。kwdict 为 dict 或 PYL_NONE。
+  // 失败 → *err=1、返回异常值。
+  pyl_value (*pcall_kw)(pyl_vm*, pyl_value fn, const pyl_value* args, int n,
+                        pyl_value kwdict, int* err);
+  // 当前插件函数/钩子调用收到的全部关键字实参 → 新 dict（拷贝）；无关键字 → PYL_NONE。
+  pyl_value (*kwargs)(pyl_vm*);
+  // 任意脚本值 → str（保护式：repr 可执行用户代码）。失败 → *err=1 + PYL_NONE。
+  pyl_value (*repr_value)(pyl_vm*, pyl_value v, int* err);
+  // 类成员判定（保护式）：1 = 命中 / 0 = 未命中 / -1 = 判定过程抛错（*err=1）。
+  int (*isinstance)(pyl_vm*, pyl_value v, pyl_value cls, int* err);
+  // 安全下转型：v 是插件对象且 hooks 指针相同 → *out = self、返回 1；否则 *out=NULL、返回 0。
+  int (*plugin_self)(pyl_vm*, pyl_value v, const pyl_obj_hooks* hooks, void** out);
+  // 值的类型名（C 串，不执行用户代码、不分配）；指针有效至下次 api 调用（scratch 缓冲）。
+  const char* (*type_name)(pyl_vm*, pyl_value v);
 };
 
 #ifdef __cplusplus
