@@ -1,0 +1,57 @@
+-- module --
+2.0 qmark True
+True True
+True
+True
+True
+True
+1 2
+-1
+0 100 101
+19 21
+-- connect / ddl --
+Connection Cursor
+'' False 0
+ddl rowcount -1
+ddl desc none True
+ddl in_tx False
+-- insert / select --
+insert rowcount 1 lastrowid 1
+changes 1 total 3
+execute returns cursor True
+select rowcount -1 in_tx True
+desc len 4
+desc first ('id', None, None, None, None, None, None)
+desc names ['id', 'name', 'score', 'data']
+fetchall [(1, 'a', 1.5, b'\x00\xff'), (2, 'b', 2.5, None), (3, 'c', None, None)]
+fetchall again []
+fetchone (1,) (2,)
+fetchmany [(3,)] []
+tail None []
+fetchmany default [(1, 'a')]
+fetchmany 0 [(1,), (2,), (3,)]
+fetchmany neg [(1,), (2,), (3,)]
+-- iteration / arraysize --
+arraysize 1
+iter [1, 2, 3]
+arraysize fetchmany [(1,), (2,)] [(3,)]
+-- rowcount paths --
+update rowcount 2 total 5
+update none 0
+delete none 0
+count (3,)
+lastrowid after select is int True
+-- empty / comment sql --
+empty -1 True
+comment -1 True
+spaces -1 True
+-- close cursor --
+closed desc False
+closed execute -> ProgrammingError: Cannot operate on a closed cursor.
+closed fetch -> ProgrammingError: Cannot operate on a closed cursor.
+-- close connection --
+closed cursor -> ProgrammingError: Cannot operate on a closed database.
+closed execute -> ProgrammingError: Cannot operate on a closed database.
+closed in_tx -> ProgrammingError: Cannot operate on a closed database.
+closed total -> ProgrammingError: Cannot operate on a closed database.
+DONE

@@ -1,0 +1,109 @@
+# 592_sqlite3_extras — PyOnLua 侧 DB-API 扩展面（无可对拍的 CPython 部分）：
+# 连接级 sqlite_errorcode/sqlite_errorname、executescript、快捷方式、factory、
+# uri、autocommit=True、Binary(memoryview)、Row 相等/哈希、游标只读属性。
+import sqlite3
+from dbapi_compliance import attempt, section
+
+section('shortcuts')
+con = sqlite3.connect(':memory:')
+cur = con.execute('create table t(a integer primary key, b text)')
+print('execute returns', type(cur).__name__, cur.rowcount)
+cur = con.executemany('insert into t(b) values (?)', [('x',), ('y',)])
+print('executemany returns', type(cur).__name__, cur.rowcount, con.total_changes)
+cur = con.execute('select count(*) from t')
+print('select', cur.fetchone())
+cur = con.executescript('insert into t(b) values ("s1"); insert into t(b) values ("s2");')
+print('executescript', type(cur).__name__, con.execute('select count(*) from t').fetchone())
+c2 = con.cursor()
+c2.executescript('create table u(x); insert into u values (1);')
+print('cursor executescript rowcount', c2.rowcount,
+      con.execute('select count(*) from u').fetchone())
+
+section('connection error codes')
+con3 = sqlite3.connect(':memory:')
+con3.execute('create table k(a unique)')
+con3.execute('insert into k values (1)')
+print('no error code', con3.sqlite_errorcode, con3.sqlite_errorname)
+try:
+    con3.execute('insert into k values (1)')
+except sqlite3.IntegrityError:
+    pass
+print('after unique', con3.sqlite_errorcode, con3.sqlite_errorname)
+cur3 = con3.cursor()
+print('cursor code', cur3.sqlite_errorcode, cur3.sqlite_errorname)
+try:
+    con3.execute('no such sql')
+except sqlite3.OperationalError:
+    pass
+print('after syntax', con3.sqlite_errorcode, con3.sqlite_errorname)
+
+section('factory')
+class MyCursor(sqlite3.Cursor):
+    def tag(self):
+        return 'mycursor'
+
+
+class MyConnection(sqlite3.Connection):
+    def tag(self):
+        return 'myconn'
+
+
+con4 = sqlite3.connect(':memory:', factory=MyConnection)
+print(type(con4).__name__, con4.tag())
+
+
+def cursor_factory(cls):
+    return MyCursor
+
+
+cur4 = con4.cursor(cursor_factory)
+print(type(cur4).__name__, cur4.tag(), isinstance(cur4, sqlite3.Cursor))
+cur4.execute('select 1')
+print(cur4.fetchone())
+
+section('uri')
+con5 = sqlite3.connect('file::memory:?cache=shared', uri=True)
+print(con5.execute('select 1').fetchone())
+con5.close()
+attempt('bad uri path', lambda: sqlite3.connect('no/such/dir/x.db'))
+
+section('accepted-and-ignored args')
+con6 = sqlite3.connect(':memory:', timeout=0.5, detect_types=sqlite3.PARSE_DECLTYPES,
+                      check_same_thread=False, cached_statements=0)
+cur6 = con6.cursor()
+print(cur6.execute('select 1').fetchone(), cur6.setinputsizes([1]),
+      cur6.setoutputsize(10))
+print('text_factory default', con6.text_factory is str)
+
+section('autocommit true')
+con7 = sqlite3.connect(':memory:', autocommit=True)
+cur7 = con7.cursor()
+cur7.execute('create table a(x)')
+cur7.execute('insert into a values (1)')
+print('in_tx', con7.in_transaction, 'iso', repr(con7.isolation_level))
+con7.rollback()
+print('after rollback count', cur7.execute('select count(*) from a').fetchone()[0])
+
+section('Binary / Row')
+b = sqlite3.Binary(b'ab')
+print(type(b).__name__, b.tobytes(), isinstance(b, memoryview))
+con8 = sqlite3.connect(':memory:')
+con8.row_factory = sqlite3.Row
+r1 = con8.execute("select 1 as a, 'x' as b").fetchone()
+r2 = con8.execute("select 1 as a, 'x' as b").fetchone()
+print(r1 == r2, r1 == (1, 'x'), r1 != r2, hash(r1) == hash(r2))
+print([x for x in r1], len(r1), r1['a'], r1['B'], r1[0:2])
+
+section('cursor state')
+con9 = sqlite3.connect(':memory:')
+cur9 = con9.cursor()
+print('initial', cur9.description, cur9.rowcount, cur9.lastrowid, cur9.arraysize)
+cur9.execute('create table z(a)')
+print('after ddl', cur9.description, cur9.rowcount)
+cur9.execute('insert into z values (1)')
+print('after insert', cur9.description, cur9.rowcount, cur9.lastrowid)
+cur9.execute('select * from z')
+print('after select', cur9.rowcount, len(cur9.description))
+cur9.execute('select * from z')
+print('fetch all', cur9.fetchall(), 'then', cur9.fetchone(), cur9.fetchmany(3))
+print('DONE')

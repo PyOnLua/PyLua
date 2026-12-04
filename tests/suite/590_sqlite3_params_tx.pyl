@@ -1,0 +1,151 @@
+# 590_sqlite3_params_tx — 参数绑定（qmark/编号/命名）、executemany、类型往返、
+# legacy 事务、上下文管理器、isolation_level/autocommit、row_factory/Row、
+# text_factory、close 不隐式提交。输出与 CPython 3.12+ sqlite3 对拍。
+import os
+import sqlite3
+import tempfile
+from dbapi_compliance import attempt, etype, section
+
+section('placeholders')
+con = sqlite3.connect(':memory:')
+cur = con.cursor()
+cur.execute('create table t(id integer primary key, v text)')
+cur.execute('insert into t(v) values (?)', ('qmark',))
+cur.execute('insert into t(v) values (?1)', ('num1',))
+cur.execute('insert into t(v) values (?2)', ('unused', 'num2'))
+cur.execute('insert into t(v) values (:v)', {'v': 'named-colon'})
+cur.execute('insert into t(v) values (@v)', {'v': 'named-at'})
+cur.execute('insert into t(v) values ($v)', {'v': 'named-dollar'})
+cur.execute('select v from t where id > 1 order by id')
+print([r[0] for r in cur.fetchall()])
+
+section('executemany')
+cur.executemany('insert into t(v) values (?)', [('e1',), ('e2',)])
+print('list rowcount', cur.rowcount)
+def gen():
+    yield ('g1',)
+    yield ('g2',)
+cur.executemany('insert into t(v) values (?)', gen())
+print('gen rowcount', cur.rowcount)
+cur.executemany('insert into t(v) values (?)', [])
+print('empty rowcount', cur.rowcount)
+attempt('em select', lambda: cur.executemany('select ?', [(1,)]))
+
+section('type roundtrip')
+cur.execute('delete from t')
+cur.execute('insert into t(v) values (?)', (None,))
+cur.execute('select v is null from t')
+print('none', cur.fetchone())
+cur.execute('select ?, ?, ?, ?, ?',
+            (True, False, 2 ** 63 - 1, -(2 ** 63), b'\x00\x01\xfe'))
+print('scalars', cur.fetchone())
+cur.execute('select ?', (bytearray(b'ba'),))
+print('bytearray', cur.fetchone())
+cur.execute('select ?', (memoryview(b'mv'),))
+print('memoryview', cur.fetchone())
+for bad in (2 ** 63, -(2 ** 63) - 1):
+    attempt('overflow', lambda: cur.execute('select ?', (bad,)))
+attempt('unsupported list', lambda: cur.execute('select ?', (['x'],)))
+attempt('bad param count', lambda: cur.execute('select ?, ?', (1,)))
+attempt('named missing', lambda: cur.execute('select :x', {'y': 1}))
+attempt('dict on qmark', lambda: cur.execute('select ?', {'a': 1}))
+attempt('params none', lambda: cur.execute('select ?', None))
+attempt('params int', lambda: cur.execute('select ?', 5))
+
+section('legacy transaction')
+con = sqlite3.connect(':memory:')
+cur = con.cursor()
+cur.execute('create table t(a)')
+print('ddl in_tx', con.in_transaction, 'iso empty', con.isolation_level == '')
+cur.execute('insert into t values (1)')
+print('insert in_tx', con.in_transaction)
+con.rollback()
+print('rollback', con.in_transaction, cur.execute('select count(*) from t').fetchone()[0])
+cur.execute('insert into t values (2)')
+con.commit()
+print('commit', con.in_transaction, cur.execute('select count(*) from t').fetchone()[0])
+try:
+    with con:
+        cur.execute('insert into t values (3)')
+        raise ValueError('boom')
+except ValueError:
+    pass
+print('ctx rollback', con.in_transaction, cur.execute('select count(*) from t').fetchone()[0])
+with con:
+    cur.execute('insert into t values (4)')
+print('ctx commit', con.in_transaction, cur.execute('select count(*) from t').fetchone()[0])
+
+section('isolation_level')
+for lvl in ('DEFERRED', 'IMMEDIATE', 'EXCLUSIVE', 'deferred', None, ''):
+    con.isolation_level = lvl
+    print('iso', repr(con.isolation_level))
+attempt('iso bad', lambda: setattr(con, 'isolation_level', 'bogus'))
+con.isolation_level = 'IMMEDIATE'
+print('iso immediate in_tx', con.in_transaction)
+cur.execute('insert into t values (5)')
+print('iso immediate after insert in_tx', con.in_transaction)
+con.commit()
+con.isolation_level = ''
+
+section('autocommit modes')
+con_a = sqlite3.connect(':memory:', autocommit=True)
+con_a.execute('create table x(a)')
+print('ac true in_tx', con_a.in_transaction)
+con_a.execute('insert into x values (1)')
+print('ac true insert in_tx', con_a.in_transaction, con_a.total_changes)
+con_a.commit()
+attempt('ac bad', lambda: sqlite3.connect(':memory:', autocommit=5))
+con_b = sqlite3.connect(':memory:', autocommit=False)
+print('ac false in_tx', con_b.in_transaction)
+con_b.execute('create table y(a)')
+print('ac false ddl in_tx', con_b.in_transaction)
+con_b.commit()
+print('ac false after commit in_tx', con_b.in_transaction)
+
+section('total_changes')
+con_t = sqlite3.connect(':memory:')
+con_t.execute('create table x(a)')
+con_t.executemany('insert into x values (?)', [(1,), (2,), (3,)])
+print('total changes', con_t.total_changes)
+
+section('row_factory')
+con_r = sqlite3.connect(':memory:')
+con_r.row_factory = sqlite3.Row
+cur_r = con_r.cursor()
+cur_r.execute('create table r(code text, qty integer)')
+cur_r.execute('insert into r values (?, ?)', ('abc', 5))
+cur_r.execute('select code, qty from r')
+row = cur_r.fetchone()
+print(type(row).__name__, row['code'], row['CODE'], row[1], len(row), list(row), row.keys())
+print('slice', row[0:2], type(row[0:2]).__name__)
+attempt('row miss', lambda: row['nope'])
+cur_r.row_factory = None
+cur_r.execute('select code from r')
+print('factory off', cur_r.fetchone())
+con_r.row_factory = None
+con_r.execute('select code from r')
+print('con factory off', con_r.execute('select code from r').fetchone())
+
+section('text_factory')
+con_f = sqlite3.connect(':memory:')
+con_f.text_factory = lambda b: b.decode().upper()
+print('upper', con_f.execute("select 'abc'").fetchone())
+con_f.text_factory = bytes
+print('bytes', con_f.execute("select 'abc'").fetchone())
+
+section('close does not commit')
+fd, path = tempfile.mkstemp(suffix='.db')
+os.close(fd)
+try:
+    con_c = sqlite3.connect(path)
+    con_c.execute('create table t(a)')
+    con_c.commit()
+    con_c.execute('insert into t values (1)')
+    con_c.close()  # 未提交 → 回滚
+    con_v = sqlite3.connect(path)
+    print('after close count', con_v.execute('select count(*) from t').fetchone()[0])
+    con_v.close()
+finally:
+    os.remove(path)
+
+print('DONE')

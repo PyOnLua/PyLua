@@ -1,0 +1,100 @@
+# 589_sqlite3_basic — SQLite 驱动基础形状：:memory: CRUD、fetch*、description、
+# rowcount/lastrowid、游标关闭/迭代。输出与 CPython 3.12+ sqlite3 对拍（同一脚本）。
+import sqlite3
+from dbapi_compliance import attempt, section
+
+section('module')
+print(sqlite3.apilevel, sqlite3.paramstyle, isinstance(sqlite3.threadsafety, int))
+print(sqlite3.sqlite_version != '', len(sqlite3.sqlite_version_info) >= 2)
+print(sqlite3.Error is sqlite3.DatabaseError.__bases__[0] if hasattr(sqlite3.DatabaseError, '__bases__') else 'no-bases')
+print(issubclass(sqlite3.DatabaseError, sqlite3.Error))
+print(issubclass(sqlite3.IntegrityError, sqlite3.DatabaseError))
+print(issubclass(sqlite3.InterfaceError, sqlite3.Error))
+print(sqlite3.PARSE_DECLTYPES, sqlite3.PARSE_COLNAMES)
+print(sqlite3.LEGACY_TRANSACTION_CONTROL)
+print(sqlite3.SQLITE_OK, sqlite3.SQLITE_ROW, sqlite3.SQLITE_DONE)
+print(sqlite3.SQLITE_CONSTRAINT, sqlite3.SQLITE_MISUSE)
+
+section('connect / ddl')
+con = sqlite3.connect(':memory:')
+cur = con.cursor()
+print(type(con).__name__, type(cur).__name__)
+print(repr(con.isolation_level), con.in_transaction, con.total_changes)
+cur.execute('create table t(id integer primary key, name text, score real, data blob)')
+print('ddl rowcount', cur.rowcount)
+print('ddl desc none', cur.description is None)
+print('ddl in_tx', con.in_transaction)
+
+section('insert / select')
+cur.execute('insert into t(name, score, data) values (?, ?, ?)', ('a', 1.5, b'\x00\xff'))
+print('insert rowcount', cur.rowcount, 'lastrowid', cur.lastrowid)
+cur.execute('insert into t(name, score, data) values (?, ?, ?)', ('b', 2.5, None))
+cur.execute('insert into t(name) values (?)', ('c',))
+print('changes', cur.rowcount, 'total', con.total_changes)
+
+r = cur.execute('select id, name, score, data from t order by id')
+print('execute returns cursor', r is cur)
+print('select rowcount', cur.rowcount, 'in_tx', con.in_transaction)
+print('desc len', len(cur.description))
+print('desc first', cur.description[0])
+print('desc names', [d[0] for d in cur.description])
+print('fetchall', cur.fetchall())
+print('fetchall again', cur.fetchall())
+
+cur.execute('select id from t order by id')
+print('fetchone', cur.fetchone(), cur.fetchone())
+print('fetchmany', cur.fetchmany(1), cur.fetchmany(5))
+print('tail', cur.fetchone(), cur.fetchall())
+
+cur.execute('select id, name from t order by id')
+print('fetchmany default', cur.fetchmany())
+cur.execute('select id from t order by id')
+print('fetchmany 0', cur.fetchmany(0))
+cur.execute('select id from t order by id')
+print('fetchmany neg', cur.fetchmany(-1))
+
+section('iteration / arraysize')
+cur.execute('select id from t order by id')
+print('arraysize', cur.arraysize)
+print('iter', [row[0] for row in cur])
+cur.execute('select 1 union select 2 union select 3')
+cur.arraysize = 2
+print('arraysize fetchmany', cur.fetchmany(), cur.fetchmany())
+cur.arraysize = 1
+
+section('rowcount paths')
+cur.execute('update t set score = 0 where id > 1')
+print('update rowcount', cur.rowcount, 'total', con.total_changes)
+cur.execute('update t set score = 0 where id > 99')
+print('update none', cur.rowcount)
+cur.execute('delete from t where id = 99')
+print('delete none', cur.rowcount)
+cur.execute('select count(*) from t')
+print('count', cur.fetchone())
+print('lastrowid after select is int', isinstance(cur.lastrowid, int))
+
+section('empty / comment sql')
+cur.execute('')
+print('empty', cur.rowcount, cur.description is None)
+cur.execute('  -- only comment')
+print('comment', cur.rowcount, cur.description is None)
+cur.execute('   ')
+print('spaces', cur.rowcount, cur.description is None)
+
+section('close cursor')
+cur2 = con.cursor()
+cur2.execute('select 1')
+cur2.close()
+print('closed desc', cur2.description is None)
+attempt('closed execute', lambda: cur2.execute('select 1'))
+attempt('closed fetch', lambda: cur2.fetchone())
+cur2.close()  # 幂等
+
+section('close connection')
+con.close()
+attempt('closed cursor', lambda: con.cursor())
+attempt('closed execute', lambda: con.execute('select 1'))
+attempt('closed in_tx', lambda: con.in_transaction)
+attempt('closed total', lambda: con.total_changes)
+con.close()  # 幂等
+print('DONE')

@@ -1,0 +1,39 @@
+-- sql errors --
+syntax -> OperationalError: near "selec": syntax error
+no table -> OperationalError: no such table: nope
+no column -> OperationalError: no such column: nope
+pk -> IntegrityError: UNIQUE constraint failed: t.a
+unique -> IntegrityError: UNIQUE constraint failed: t.b
+notnull -> IntegrityError: NOT NULL constraint failed: t.b
+check -> IntegrityError: CHECK constraint failed: c > 0
+datatype -> IntegrityError: datatype mismatch
+-- driver errors --
+bad count -> ProgrammingError: Incorrect number of bindings supplied. The current statement uses 2, and there are 1 supplied.
+named missing -> ProgrammingError: You did not supply a value for binding parameter :x.
+dict on qmark -> ProgrammingError: Binding 1 has no name, but you supplied a dictionary (which has only names).
+params none -> ProgrammingError: parameters are of unsupported type
+params int -> ProgrammingError: parameters are of unsupported type
+unsupported value -> ProgrammingError: Error binding parameter 1: type 'list' is not supported
+multi statement -> ProgrammingError: You can only execute one statement at a time.
+em select -> ProgrammingError: executemany() can only execute DML statements.
+execute non-str -> TypeError: execute() argument 1 must be str, not int
+-- exception attributes --
+syntax -> OperationalError 1 SQLITE_ERROR
+no table -> OperationalError 1 SQLITE_ERROR
+pk -> IntegrityError 1555 SQLITE_CONSTRAINT_PRIMARYKEY
+notnull -> IntegrityError 1299 SQLITE_CONSTRAINT_NOTNULL
+-- error hierarchy --
+caught as DatabaseError OperationalError
+caught as Error ProgrammingError
+False
+-- closed objects --
+closed cursor exec -> ProgrammingError: Cannot operate on a closed cursor.
+closed cursor fetch -> ProgrammingError: Cannot operate on a closed cursor.
+closed conn exec -> ProgrammingError: Cannot operate on a closed database.
+closed conn cursor -> ProgrammingError: Cannot operate on a closed database.
+closed conn commit -> ProgrammingError: Cannot operate on a closed database.
+closed conn in_tx -> ProgrammingError: Cannot operate on a closed database.
+-- still alive after errors --
+one error -> OperationalError: near "bad": syntax error
+after error [(1,)] 1
+DONE
