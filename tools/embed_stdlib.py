@@ -53,6 +53,8 @@ LAZY = [  # 懒加载（首次 import 时；decimal/base64/csv=_decimal/_base64/
     "inspect", "keyword", "types", "warnings",
     # 调试体系轮（2026-12-04）：命令行/pdb 全为懒载脚本
     "cmd", "codeop", "bdb", "pdb",
+    # DB-API 轮（2026-12-04）：公共层 + SQLite 前端（原生 _sqlite3.pil 外置）
+    "dbapi", "sqlite3",
 ]
 ALL_NAMES = [PRELUDE] + EAGER + LAZY
 
