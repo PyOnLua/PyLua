@@ -238,6 +238,44 @@ if(WIN32)
   endif()
 endif()
 
+# ---- PostgreSQL 原生核插件（2026-12-04 psycopg 驱动轮）：_psycopg.pil（运行期动态加载 libpq）----
+# 不链接 libpq：Windows 优先 .pil/exe 同目录 libpq.dll；macOS libpq.dylib /
+# libpq.5.dylib；POSIX libpq.so.5 / libpq.so。Windows 构建后把 tools/postgresql-win/<arch>/
+# 下的 libpq.dll 及其非系统依赖（libintl-8 → libiconv-2）复制到 Lib/（与 .pil 同目录；该目录
+# 不入库）。libpq 的 libssl/libcrypto 依赖复用 _ssl 步骤已复制的 tools/openssl-win-3.5（同名
+# DLL，不能两份都拷）。手写 ABI 的校验程序见 tests/ext/psycopg_abi_{check,proto}.c。
+add_library(_psycopg MODULE
+  src/ext/psycopg/psycopg_core.c
+  src/ext/psycopg/psycopg_conn.c
+  src/ext/psycopg/psycopg_result.c
+  src/ext/psycopg/psycopg_cancel.c)
+target_include_directories(_psycopg PRIVATE src)
+if(NOT WIN32)
+  target_link_libraries(_psycopg PRIVATE dl)
+endif()
+set_target_properties(_psycopg PROPERTIES PREFIX "" SUFFIX ".pil"
+  LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib
+  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib)
+add_dependencies(_psycopg stdlib_lib)
+if(WIN32)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    set(PG_ARCH x64)
+  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+    set(PG_ARCH arm64)
+  endif()
+  if(PG_ARCH)
+    foreach(_pg_dll libpq libintl-8 libiconv-2)
+      if(EXISTS "${CMAKE_SOURCE_DIR}/tools/postgresql-win/${PG_ARCH}/${_pg_dll}.dll")
+        add_custom_command(TARGET _psycopg POST_BUILD
+          COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/tools/postgresql-win/${PG_ARCH}/${_pg_dll}.dll"
+            "${CMAKE_BINARY_DIR}/Lib/${_pg_dll}.dll"
+          COMMENT "${_pg_dll}.dll -> Lib/")
+      endif()
+    endforeach()
+  endif()
+endif()
+
 # ---- expat 原生核插件（2026-12-03）：pyexpat.pil（xml.etree/minidom 底座）----
 set(EXPAT_DIR ${CMAKE_SOURCE_DIR}/third_party/expat)
 add_library(pyexpat MODULE
