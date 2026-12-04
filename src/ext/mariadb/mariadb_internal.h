@@ -1,0 +1,188 @@
+// mariadb_internal.h — _mariadb.pil 内部共用声明（仅 src/ext/mariadb/*.c 包含）
+// ============================================================================
+// 分工见 mariadb_core.c 文件头与 docs/MariaDB驱动设计.md。对象一律"句柄 + 原语"：
+// self 禁持 pyl_value（无 mark 钩子），free 钩子只释放 C 资源、不触碰 VM。
+// ============================================================================
+#pragma once
+
+#include "host/pylua_ext.h"
+#include "mariadb_abi.h"
+
+// DB-API 异常类的定义处（stdlib/db/dbapi/__init__.pyl）；抛错一律按 模块.类名 查找
+#define MADB_EXC_MODULE "db.dbapi"
+
+// ---- 库句柄（mariadb_core.c）----
+extern MariadbApi g_ma;
+extern int g_ma_ok;         // 1 = 库已加载且全部必需符号就绪
+extern char g_ma_err[256];  // 加载失败原因
+
+int madb_api_init(void);
+const char* madb_lib_dir(void);  // Windows：DLL 所在目录（plugin_dir 默认值用）；否则 NULL
+
+// ---- per-VM 状态 / 脚本类型构造类 ----
+// 脚本前端把 date/datetime/timedelta/Decimal 挂到本模块属性上（set_types），
+// 原生层取值时经 pcall 构造。存活契约同 ctypes：import .pil 必注册 sys.modules，
+// 模块值恒有根。
+pyl_value madb_module(const pyl_ApiV1* api, pyl_vm* vm);
+pyl_value madb_type_cls(const pyl_ApiV1* api, pyl_vm* vm, const char* attr);  // 缺失 → PYL_NONE
+
+// ---- 抛错（均不返回）----
+void madb_raise_builtin(const pyl_ApiV1* api, pyl_vm* vm, const char* cls, const char* fmt, ...);
+void madb_raise_db(const pyl_ApiV1* api, pyl_vm* vm, const char* cls, const char* fmt, ...);
+// 按 errno 选异常类；实例带 errno/sqlstate/msg 与 (errno, msg) 形态的 args
+void madb_raise_errno(const pyl_ApiV1* api, pyl_vm* vm, unsigned int e, const char* ss,
+                      const char* msg);
+// stmt 与 mysql 二选一：取各自最近的 errno/error/sqlstate 抛出
+void madb_raise_err(const pyl_ApiV1* api, pyl_vm* vm, const madb_mysql* mysql,
+                    const madb_stmt* stmt);
+
+// ---- 受保护 new_object（OOM 不泄漏 self；失败先跑 on_fail 再重抛）----
+pyl_value madb_new_object(const pyl_ApiV1* api, pyl_vm* vm, const pyl_obj_hooks* hooks,
+                          void* self, void (*on_fail)(void*));
+// 在 pcall_native 落点内跑 fn：失败先 cleanup 再原样重抛（调用点持有堆资源时用）
+void madb_guard(const pyl_ApiV1* api, pyl_vm* vm, pyl_pcall_native_fn fn, void* ud,
+                void (*cleanup)(void*));
+
+// ---- 实参辅助 ----
+// 取 str 实参的副本（malloc）。str_data 指针仅到下次 api 调用有效，凡跨 api 调用
+// 使用都要先拷贝。实参不是 str → 抛 TypeError。
+char* madb_arg_strdup(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, const char* argname);
+
+// ---------------------------------------------------------------- 对象
+typedef struct MadbConn {
+  madb_mysql* db;
+  int refs;
+  int closed;
+  struct MadbRes* res;    // 存活的结果对象链（侵入式双向，便于 O(1) 摘除）
+  struct MadbStmt* stmt;  // 存活的语句对象链
+} MadbConn;
+
+// 字段元数据的自有副本：mysql_fetch_fields / mariadb_stmt_fetch_fields 指向库内部
+// 内存，free_result / 再次 execute 后失效，所以取到即拷。
+typedef struct MadbField {
+  char *name, *org_name, *table, *org_table, *db, *catalog, *def;
+  unsigned long length, max_length;
+  unsigned int flags, decimals, charsetnr;
+  int type;
+} MadbField;
+
+// 文本协议结果（mysql_store_result / mysql_use_result）
+typedef struct MadbRes {
+  MadbConn* conn;
+  madb_res* res;  // NULL = 当前没有待取的行（非结果集语句、已读完或已失效）
+  MadbField* fields;
+  unsigned int nfields;
+  // 语句执行后的状态快照（连接上的值只到下一条语句前有效）
+  madb_u64 affected, insert_id;
+  unsigned int warnings, server_status;
+  char* info;
+  int unbuffered, eof;
+  struct MadbRes *next, *prev;
+} MadbRes;
+
+// 二进制协议预编译语句
+typedef struct MadbStmt {
+  MadbConn* conn;
+  madb_stmt* stmt;  // NULL = 已关闭或已失效
+  int dead;         // 连接 close/reconnect/reset 之后：不再可用
+  int executed, has_result, stored, eof, cursor;
+  MadbField* fields;
+  unsigned int nfields;
+  // 结果哑绑定：只记 null/长度；取值逐列走 stmt_fetch_column（按真实长度给缓冲）。
+  // 每次 execute / next_result 后列数可能变，按 nfields 重建、nbind 记容量
+  madb_bind* rbind;
+  unsigned long* rlen;
+  madb_bool* rnull;
+  unsigned int nbind;
+  // 参数绑定（库在 bind_param 时拷贝 MYSQL_BIND 数组，缓冲须活到 execute 之后）。
+  // 字符串/二进制参数的缓冲按需增长，pcap 记各自容量
+  unsigned int nparams;
+  madb_bind* pbind;
+  union MadbPVal {
+    int64_t i;
+    double d;
+    madb_time t;
+    char* s;
+  } * pval;
+  unsigned long* pcap;
+  madb_bool* pnull;
+  void* cbuf;  // 取值复用缓冲
+  unsigned long ccap;
+  madb_u64 affected, insert_id;
+  unsigned int warnings, server_status;
+  struct MadbStmt *next, *prev;
+} MadbStmt;
+
+// ---- 连接生命周期（mariadb_core.c）----
+MadbConn* madb_conn_new(madb_mysql* db);
+void madb_conn_ref(MadbConn* c);
+void madb_conn_unref(MadbConn* c);
+// 连接已关（或曾被显式 close）→ 抛 ProgrammingError
+void madb_check_conn(const pyl_ApiV1* api, pyl_vm* vm, MadbConn* c);
+// 关 MYSQL：先把全部结果/语句标为失效并释放底层句柄（mysql_close 会让语句悬垂）
+void madb_conn_close(MadbConn* c);
+// 同连接发新命令前清掉待决结果：库要求别的结果集必须先读尽/释放
+void madb_conn_clear_pending(MadbConn* c);
+// 释放文本结果的底层句柄（非缓冲的先读尽）；调用后 r->res == NULL
+void madb_res_release(MadbRes* r);
+// 丢弃连接上后续的结果集（多语句/存储过程），让连接回到可发命令状态
+void madb_conn_drain_more(MadbConn* c);
+void madb_link_res(MadbConn* c, MadbRes* r);
+void madb_unlink_res(MadbRes* r);
+void madb_link_stmt(MadbConn* c, MadbStmt* s);
+void madb_unlink_stmt(MadbStmt* s);
+
+// ---- 共用转换（mariadb_conv.c）----
+MadbField* madb_fields_copy(const madb_field* src, unsigned int n);
+void madb_fields_free(MadbField* f);
+// 取值构造：文本与二进制协议共用，按列类型分派
+pyl_value madb_value_int(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* f, uint64_t v);
+// 文本协议的一格（服务器给字符串，带字节长度；NUL 结尾不保证）
+pyl_value madb_value_text(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* f, const char* data,
+                          unsigned long len);
+// 二进制协议的日期时间格（MYSQL_TIME；TIME 的 hour 已含天数×24）
+pyl_value madb_value_time(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* f,
+                          const madb_time* tm);
+// 经 pcall 构造脚本值；类缺失或构造抛错 → PYL_UNDEF（调用方决定回落值）
+pyl_value madb_call_ctor(const pyl_ApiV1* api, pyl_vm* vm, const char* attr,
+                         const pyl_value* args, int n);
+// Decimal(文本)：两条协议的 DECIMAL 列都用它
+pyl_value madb_value_decimal(const pyl_ApiV1* api, pyl_vm* vm, const char* s, unsigned long len);
+// 行形状
+enum { MADB_ROW_TUPLE = 0, MADB_ROW_DICT = 1, MADB_ROW_NAMED = 2 };
+// 实参 i 是行形状（MADB_ROW_*）；缺省或非整数 → 元组
+int madb_rowtype_arg(const pyl_ApiV1* api, pyl_vm* vm, int nargs, int i);
+// 由 C 数组的列值组行。items 内各值须已 pin（由调用方 unpin）；named_cls 仅命名元组形状用。
+// 不抛错：命名元组构造失败时返回 PYL_UNDEF、*perr 为异常对象，由调用方 unpin 后再抛
+pyl_value madb_assemble_row(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* fields,
+                            unsigned int n, const pyl_value* items, int rowtype,
+                            pyl_value named_cls, pyl_value* perr);
+// 逐列取值并组行（内部逐列 pin）：fn 取第 i 列的值，NULL 列由 fn 返回 None
+typedef pyl_value (*madb_col_fn)(const pyl_ApiV1*, pyl_vm*, const MadbField*, unsigned int i,
+                                 void* ud);
+pyl_value madb_build_row(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* fields,
+                         unsigned int n, madb_col_fn fn, void* ud, int rowtype,
+                         pyl_value named_cls, pyl_value* perr);
+// 连接字符集的最大字节长（description 的显示宽度折算用；缺省 utf8mb4 → 4）
+unsigned int madb_mbmaxlen(MadbConn* c);
+// 取 description（11 元组的元组；mbmaxlen 见上）/ metadata（"键 → 各列取值元组"的字典）；
+// 无结果集 → None
+pyl_value madb_description(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* fields,
+                           unsigned int n, unsigned int mbmaxlen);
+pyl_value madb_metadata(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* fields,
+                        unsigned int n);
+
+// ---- 结果 / 语句 / 连接对象 ----
+// 执行文本协议查询并建结果对象（同时抓状态快照）
+pyl_value madb_res_new(const pyl_ApiV1* api, pyl_vm* vm, MadbConn* c, const char* sql,
+                       unsigned long len, int buffered);
+extern const pyl_obj_hooks MADB_RES_HOOKS;
+
+// 预编译 SQL 并建语句对象
+pyl_value madb_stmt_new(const pyl_ApiV1* api, pyl_vm* vm, MadbConn* c, const char* sql,
+                        unsigned long len, int cursor);
+// 让语句对象失效（不触碰库句柄；调用方负责释放底层资源）
+void madb_stmt_invalidate(MadbStmt* s);
+extern const pyl_obj_hooks MADB_STMT_HOOKS;
+
+extern const pyl_obj_hooks MADB_CONN_HOOKS;

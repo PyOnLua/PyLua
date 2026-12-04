@@ -199,6 +199,45 @@ if(WIN32)
   endif()
 endif()
 
+# ---- MariaDB 原生核插件（2026-12-04）：_mariadb.pil（运行期动态加载 MariaDB Connector/C）----
+# 不链接 libmariadb：Windows 优先 .pil/exe 同目录 libmariadb.dll；macOS
+# libmariadb.3.dylib；POSIX libmariadb.so.3。Windows 构建后把 tools/mariadb-win/<arch>/
+# 下的 libmariadb.dll 与认证插件目录 plugin/ 复制到 Lib/（与 .pil 同目录；该目录不入库）。
+add_library(_mariadb MODULE
+  src/ext/mariadb/mariadb_core.c
+  src/ext/mariadb/mariadb_conv.c
+  src/ext/mariadb/mariadb_result.c
+  src/ext/mariadb/mariadb_stmt.c
+  src/ext/mariadb/mariadb_conn.c)
+target_include_directories(_mariadb PRIVATE src)
+if(NOT WIN32)
+  target_link_libraries(_mariadb PRIVATE dl pthread)
+endif()
+set_target_properties(_mariadb PROPERTIES PREFIX "" SUFFIX ".pil"
+  LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib
+  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib)
+add_dependencies(_mariadb stdlib_lib)
+if(WIN32)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    set(MADB_ARCH x64)
+  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+    set(MADB_ARCH arm64)
+  endif()
+  if(MADB_ARCH AND EXISTS "${CMAKE_SOURCE_DIR}/tools/mariadb-win/${MADB_ARCH}/libmariadb.dll")
+    set(MADB_WIN_DIR "${CMAKE_SOURCE_DIR}/tools/mariadb-win/${MADB_ARCH}")
+    add_custom_command(TARGET _mariadb POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${MADB_WIN_DIR}/libmariadb.dll" "${CMAKE_BINARY_DIR}/Lib/libmariadb.dll"
+      COMMENT "libmariadb.dll -> Lib/")
+    if(EXISTS "${MADB_WIN_DIR}/plugin")
+      add_custom_command(TARGET _mariadb POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+          "${MADB_WIN_DIR}/plugin" "${CMAKE_BINARY_DIR}/Lib/plugin"
+        COMMENT "libmariadb auth plugins -> Lib/plugin")
+    endif()
+  endif()
+endif()
+
 # ---- expat 原生核插件（2026-12-03）：pyexpat.pil（xml.etree/minidom 底座）----
 set(EXPAT_DIR ${CMAKE_SOURCE_DIR}/third_party/expat)
 add_library(pyexpat MODULE
