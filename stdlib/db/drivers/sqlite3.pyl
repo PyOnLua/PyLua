@@ -111,7 +111,7 @@ def Binary(data):
 # ============================================================================
 # Row — row_factory 的默认可用实现（CPython sqlite3.Row 形状）
 # ============================================================================
-class Row:
+class Row(dbapi.ext.RowBase):
     def __init__(self, cursor, row):
         self._row = tuple(row)
         keys = {}
@@ -151,6 +151,32 @@ class Row:
 
     def __hash__(self):
         return hash(self._row)
+
+
+# ============================================================================
+# Transaction — 包装连接当前的隐式事务（dbapi.ext.TransactionBase）
+# 不提供嵌套/保存点；嵌套语义留给后续 SavepointBase 实现。
+# ============================================================================
+class Transaction(dbapi.ext.TransactionBase):
+    def __init__(self, connection):
+        self.connection = connection
+        self._active = True
+
+    @property
+    def active(self):
+        return self._active and self.connection.in_transaction
+
+    def commit(self):
+        if not self._active:
+            raise ProgrammingError('transaction is already closed')
+        self.connection.commit()
+        self._active = False
+
+    def rollback(self):
+        if not self._active:
+            raise ProgrammingError('transaction is already closed')
+        self.connection.rollback()
+        self._active = False
 
 
 # ============================================================================
@@ -355,6 +381,11 @@ class Connection(dbapi.ConnectionBase):
         # PEP 249 模式（autocommit=False）：commit/rollback 后立即重开事务（CPython 同）
         if self._autocommit is False:
             self._db.exec('BEGIN')
+
+    def transaction(self):
+        # PyOnLua 扩展：包装连接当前的隐式事务；不提供嵌套（保存点留待后续）。
+        self._check_open()
+        return Transaction(self)
 
     def close(self):
         if self._closed:

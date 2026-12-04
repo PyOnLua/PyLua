@@ -1,0 +1,12 @@
+none True False 0.0
+zero True 0.0 0.0
+check TimeoutError
+ctx True 5.0
+repr True
+negative ValueError
+retry ok 3
+should True False False
+exhausted 3
+delay 1.0 2.0 3.0 3.0
+repr True
+bad attempts ValueError

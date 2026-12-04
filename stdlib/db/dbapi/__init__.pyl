@@ -199,6 +199,10 @@ class ConnectionBase:
     def rollback(self):
         raise NotSupportedError('rollback() is not implemented by this driver')
 
+    def transaction(self):
+        # PyOnLua 扩展（非 PEP 249）：返回 TransactionBase 形状的事务对象；驱动可选实现。
+        raise NotSupportedError('transaction() is not implemented by this driver')
+
     def close(self):
         raise NotSupportedError('close() is not implemented by this driver')
 
@@ -334,3 +338,10 @@ class CursorBase:
         if row is None:
             raise StopIteration
         return row
+
+
+# ---- PyOnLua 扩展接口（非 PEP 249） ----
+# 末尾加载：ext/ext_conn 依赖上面已定义的异常类。顶层 dbapi shim 的星号转发会
+# 把这两个模块对象带到 dbapi.ext / dbapi.ext_conn。
+from db.dbapi import ext
+from db.dbapi import ext_conn

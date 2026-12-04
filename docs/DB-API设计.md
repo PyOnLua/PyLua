@@ -1,9 +1,11 @@
 # DB-API 2.0 公共层与 SQLite 驱动设计
 
 > 状态：**已实施（2026-12-04）**。本文定义分层、接口与验收口径；落地产物为
-> `stdlib/db/dbapi/__init__.pyl` / `stdlib/db/drivers/sqlite3.pyl` / `src/ext/sqlite3/sqlite_core.c`
-> （产物 `build/Lib/_sqlite3.pil`），用例 588–592 + 593（包布局）。顶层 `stdlib/dbapi.pyl` / `stdlib/sqlite3.pyl`
-> 为兼容 shim（`import dbapi` / `import sqlite3` 不变）。实施中的细节偏差在各节内以「实施备注」标出。
+> `stdlib/db/dbapi/__init__.pyl` / `stdlib/db/dbapi/ext.pyl` / `stdlib/db/dbapi/ext_conn.pyl` /
+> `stdlib/db/drivers/sqlite3.pyl` / `src/ext/sqlite3/sqlite_core.c`
+> （产物 `build/Lib/_sqlite3.pil`），用例 588–592 + 593（包布局）+ 594/595（扩展接口）。
+> 顶层 `stdlib/dbapi.pyl` / `stdlib/sqlite3.pyl` 为兼容 shim（`import dbapi` / `import sqlite3` 不变）。
+> 实施中的细节偏差在各节内以「实施备注」标出。
 > 前置依赖已落地：插件 ABI v5（[ABI-v5扩展计划.md](ABI-v5扩展计划.md)，2026-12-04）。
 > 适用范围：公共 DB-API 2.0 抽象层 + 首个 SQLite 驱动；MySQL/PostgreSQL/ODBC 只留扩展点。
 > 本轮后端决策：**运行期动态加载系统 SQLite**（Windows `winsqlite3.dll` / `sqlite3.dll`，POSIX `libsqlite3`），不 vendor SQLite 源码。
@@ -116,6 +118,7 @@ class ConnectionBase:
     def cursor(self, factory=None): ...
     def commit(self): ...
     def rollback(self): ...
+    def transaction(self): ...        # PyOnLua 扩展：返回 TransactionBase；默认 NotSupportedError
     def close(self): ...
     @property
     def closed(self): ...
@@ -128,6 +131,7 @@ class ConnectionBase:
 ```
 
 公共层只实现状态检查、上下文管理和快捷方式；`cursor/commit/rollback/close` 由驱动覆写。
+`transaction()` 是 PyOnLua 扩展钩子（非 PEP 249），驱动可返回 `dbapi.ext.TransactionBase` 形状的事务对象。
 
 ### 3.5 `CursorBase`
 
@@ -176,6 +180,43 @@ PyFormat = "pyformat"
 - `:name` / `@name` / `$name` + dict；
 - 不支持 `%s` / `%(name)s` 字符串插值。
 
+### 3.7 扩展接口 `db/dbapi/ext.pyl`（非 PEP 249）
+
+扩展接口与 PEP 249 公共层同包但独立文件：**只依赖 `db.dbapi` 的异常类，不 import 任何驱动**；抽象方法默认抛 `NotSupportedError`，驱动按需覆写，不改变默认行为。
+
+访问方式：`from db.dbapi.ext import RowBase`，或 `import dbapi` 后 `dbapi.ext.RowBase`（顶层 `dbapi` 是模块 shim，不支持 `import dbapi.ext`）。
+
+| 对象 | 接口/语义 |
+|---|---|
+| `RowBase` | `keys()`、`__len__`、`__iter__`、`__getitem__`、`as_tuple()`；前四项默认 `NotSupportedError`。不定义 `__eq__/__hash__`，不覆盖驱动的 tuple 值语义 |
+| `check_row(obj)` | `RowBase` 实例或鸭子检测（`keys` + 下标 + 可迭代 + `len`） |
+| `TransactionBase` | `active`、`commit()`、`rollback()`、`savepoint(name=None)`；`__enter__/__exit__`（正常 commit、异常 rollback；已不 active 时跳过） |
+| `SavepointBase` | `name`、`release()`、`rollback()`；`__enter__/__exit__`（正常 release、异常 rollback） |
+| `ConnectionPoolBase` | `acquire(timeout=None)`、`release(conn)`、`close()`、`closed`；`__enter__` 取连接、`__exit__` 归还 |
+| `Column` / `DescriptionBase` / `describe()` | 列元数据视图；`Column.as_tuple()` 生成 7 元组；`describe(cursor.description)` 得到 `DescriptionBase`（`names/as_tuples/by_name`）。不改 `Cursor.description` |
+| `AdapterBase` / `ConverterBase` / `TypeRegistry` | 适配/转换抽象与注册表；按精确 `type(value)` 与 `type_code` 查表，未命中返回原值 |
+| `ErrorInfo` / `error_info(exc)` | 结构化错误信息（`code/name/sqlstate/message/detail`）；从异常读取 `sqlite_errorcode/sqlite_errorname` 等属性 |
+| `IsolationLevel` / `check_isolation()` | 跨驱动隔离级别常量（`AUTOCOMMIT/DEFAULT/READ_*/REPEATABLE_READ/SERIALIZABLE`）与校验 |
+| `DriverInfo` / `ServerInfo` | 驱动/服务端版本与 `capabilities`，`supports(feature)` 探测 |
+| `PreparedStatementBase` | `prepare(sql)`、`execute(params=None)`、`close()`、`closed` |
+| `AsyncConnectionBase` / `AsyncCursorBase` | await 版 `cursor/commit/rollback/close/execute/executemany/fetch*`；`__aenter__/__aexit__`、`__aiter__/__anext__`。当前无异步驱动落地，仅形状预留 |
+
+SQLite 驱动接线（本轮仅两项）：
+
+- `sqlite3.Row` 继承 `RowBase`（`isinstance(row, dbapi.ext.RowBase)` 成立），其余行语义不变；
+- 新增 `sqlite3.Transaction(TransactionBase)` 与 `Connection.transaction()`：包装连接当前的隐式事务，`with con.transaction():` 正常提交、异常回滚；**不支持嵌套**，保存点留待后续。
+
+### 3.8 连接管理扩展 `db/dbapi/ext_conn.pyl`（非 PEP 249）
+
+供连接池、连接建立、重连场景复用；只依赖 `db.dbapi` 异常与 `time`，不改变驱动默认行为。访问方式：`from db.dbapi.ext_conn import Timeout, RetryPolicy` 或 `dbapi.ext_conn.*`。
+
+| 对象 | 接口/语义 |
+|---|---|
+| `Timeout(seconds=None)` | `None` 不限时；构造即 `start()`。`start()` 重设 deadline；`remaining()`（不限时 `None`）；`expired()`；`check()` 超时抛 `TimeoutError`；`__enter__`、`__float__` |
+| `RetryPolicy(max_attempts=3, delay=0.0, backoff=1.0, max_delay=None, retry_on=None)` | 默认重试 `OperationalError/InterfaceError`；`should_retry(exc, attempt)`、`delay_for(attempt)`（指数退避 + 上限）、`sleep(attempt)`、`run(fn, *args, **kwds)`（耗尽/不可重试时重抛） |
+
+`Timeout` 与 `RetryPolicy` 相互独立：`RetryPolicy.run()` 不内置超时，需要时由调用方组合 `Timeout` 或连接池超时。
+
 ---
 
 ## 4. SQLite 前端 `stdlib/db/drivers/sqlite3.pyl`
@@ -194,7 +235,7 @@ connect(database, *, timeout=5.0, detect_types=0,
         uri=False, autocommit=LEGACY_TRANSACTION_CONTROL) -> Connection
 ```
 
-异常、`Date/Time/Timestamp`、`Binary`、`Row` 从公共层/SQLite 前端导出。
+异常、`Date/Time/Timestamp`、`Binary`、`Row`、`Transaction` 从公共层/SQLite 前端导出。
 
 SQLite 专有常量（至少）：
 

@@ -1,0 +1,23 @@
+modules True True True
+rowbase True True (1, 2) ['a', 'b'] 1 2
+duckrow True False
+describe 2 ['a', 'b'] a True 0
+column True True True
+registry 1 x AB x
+registry repr True True
+unregister True
+clear True True
+errorinfo 19 SQLITE_CONSTRAINT bad None 19 True
+isolation serializable True
+isolation bad ValueError
+info True False True (3, 45)
+rowbase.keys NotSupportedError
+rowbase.len NotSupportedError
+tx.commit NotSupportedError
+sp.release NotSupportedError
+pool.acquire NotSupportedError
+stmt.execute NotSupportedError
+tx commit 1 True False
+tx rollback 1
+tx closed Transaction TransactionBase
+async AsyncConnectionBase AsyncCursorBase True True

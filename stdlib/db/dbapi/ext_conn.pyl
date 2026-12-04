@@ -1,0 +1,129 @@
+# ext_conn — 连接管理扩展（非 PEP 249）：Timeout / RetryPolicy
+# ============================================================================
+# 供连接池、连接建立、重连等场景复用；不改变任何驱动的默认行为。
+# 只依赖 db.dbapi 的异常类与 stdlib time；不 import 驱动。
+#
+# 访问方式：`from db.dbapi.ext_conn import Timeout, RetryPolicy`
+# 或 `import dbapi; dbapi.ext_conn.Timeout`
+# ============================================================================
+import time
+
+from db.dbapi import OperationalError, InterfaceError
+
+__all__ = ['Timeout', 'RetryPolicy']
+
+
+class Timeout:
+    """连接/操作超时预算。
+
+    seconds=None 表示不限时；构造即 start()（从创建时刻计时）。
+    start() 可重置预算；remaining() 返回剩余秒（不限时 None）；
+    check() 在已超时时抛 TimeoutError。
+    """
+
+    def __init__(self, seconds=None):
+        if seconds is not None and seconds < 0:
+            raise ValueError('timeout must be >= 0 or None')
+        self.seconds = None if seconds is None else float(seconds)
+        self._deadline = None
+        self.start()
+
+    def start(self):
+        if self.seconds is None:
+            self._deadline = None
+        else:
+            self._deadline = time.monotonic() + self.seconds
+        return self
+
+    def remaining(self):
+        if self._deadline is None:
+            return None
+        if self.seconds == 0:
+            return 0.0
+        left = self._deadline - time.monotonic()
+        return 0.0 if left < 0 else left
+
+    def expired(self):
+        r = self.remaining()
+        return r is not None and r <= 0
+
+    def check(self):
+        if self.expired():
+            raise TimeoutError('operation timed out')
+        return self
+
+    def __enter__(self):
+        return self.start()
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def __float__(self):
+        return 0.0 if self.seconds is None else self.seconds
+
+    def __repr__(self):
+        return 'Timeout(' + repr(self.seconds) + ')'
+
+
+class RetryPolicy:
+    """有限次重试策略（attempt 从 1 开始，表示已完成次数）。
+
+    - should_retry(exc, attempt)：attempt < max_attempts 且异常属于 retry_on；
+    - delay_for(attempt)：delay * backoff ** (attempt - 1)，受 max_delay 上限；
+    - sleep(attempt)：按 delay_for 睡眠并返回延迟；
+    - run(fn, *args, **kwds)：循环调用，不可重试或耗尽时重抛最后异常。
+    """
+
+    def __init__(self, max_attempts=3, delay=0.0, backoff=1.0, max_delay=None,
+                 retry_on=None):
+        if max_attempts < 1:
+            raise ValueError('max_attempts must be >= 1')
+        if delay < 0:
+            raise ValueError('delay must be >= 0')
+        if backoff <= 0:
+            raise ValueError('backoff must be > 0')
+        if max_delay is not None and max_delay < 0:
+            raise ValueError('max_delay must be >= 0 or None')
+        self.max_attempts = max_attempts
+        self.delay = delay
+        self.backoff = backoff
+        self.max_delay = max_delay
+        if retry_on is None:
+            self.retry_on = (OperationalError, InterfaceError)
+        elif isinstance(retry_on, type):
+            self.retry_on = (retry_on,)
+        else:
+            self.retry_on = tuple(retry_on)
+
+    def should_retry(self, exc, attempt):
+        return attempt < self.max_attempts and isinstance(exc, self.retry_on)
+
+    def delay_for(self, attempt):
+        d = self.delay * (self.backoff ** (attempt - 1))
+        if self.max_delay is not None and d > self.max_delay:
+            d = self.max_delay
+        return d
+
+    def sleep(self, attempt):
+        d = self.delay_for(attempt)
+        if d > 0:
+            time.sleep(d)
+        return d
+
+    def run(self, fn, *args, **kwds):
+        attempt = 1
+        last = None
+        while attempt <= self.max_attempts:
+            try:
+                return fn(*args, **kwds)
+            except Exception as e:
+                last = e
+                if not self.should_retry(e, attempt):
+                    raise e
+                self.sleep(attempt)
+                attempt += 1
+        raise last
+
+    def __repr__(self):
+        return ('RetryPolicy(max_attempts=' + repr(self.max_attempts) +
+                ', delay=' + repr(self.delay) + ', backoff=' + repr(self.backoff) + ')')
