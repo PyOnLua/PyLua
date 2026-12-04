@@ -1,0 +1,508 @@
+# ext — PyOnLua DB-API 扩展抽象与公共数据对象（非 PEP 249）
+# ============================================================================
+# 本模块只依赖 db.dbapi 的异常类，不 import 任何驱动，也不改变 PEP 249 默认行为：
+#   * 抽象基类的方法默认抛 NotSupportedError，驱动按需覆写；
+#   * RowBase 不定义 __eq__/__hash__，避免覆盖驱动的 tuple 值语义；
+#   * Column/DescriptionBase 只是元数据视图，Cursor.description 仍是 7 元组。
+#
+# 访问方式：`from db.dbapi.ext import RowBase` 或 `import dbapi; dbapi.ext.RowBase`
+# （顶层 dbapi 是模块 shim，不支持 `import dbapi.ext`）。
+# ============================================================================
+from db.dbapi import NotSupportedError
+
+__all__ = [
+    'RowBase', 'check_row', 'TransactionBase', 'SavepointBase',
+    'ConnectionPoolBase', 'Column', 'DescriptionBase', 'describe',
+    'AdapterBase', 'ConverterBase', 'TypeRegistry',
+    'ErrorInfo', 'error_info', 'IsolationLevel', 'check_isolation',
+    'DriverInfo', 'ServerInfo', 'PreparedStatementBase',
+    'AsyncConnectionBase', 'AsyncCursorBase',
+]
+
+
+# ============================================================================
+# 行对象
+# ============================================================================
+class RowBase:
+    """行对象的公共抽象：驱动提供 keys/长度/迭代/下标，基类只给 as_tuple。"""
+
+    def keys(self):
+        raise NotSupportedError('keys() is not implemented by this row type')
+
+    def __len__(self):
+        raise NotSupportedError('len() is not implemented by this row type')
+
+    def __iter__(self):
+        raise NotSupportedError('iteration is not implemented by this row type')
+
+    def __getitem__(self, key):
+        raise NotSupportedError('subscript is not implemented by this row type')
+
+    def as_tuple(self):
+        return tuple(self)
+
+    def __repr__(self):
+        return '<' + type(self).__name__ + ' row>'
+
+
+def check_row(obj):
+    """鸭子检测行对象：RowBase 实例，或具备 keys/下标/迭代/长度能力。"""
+    if isinstance(obj, RowBase):
+        return True
+    if not hasattr(obj, 'keys') or not hasattr(obj, '__getitem__'):
+        return False
+    try:
+        iter(obj)
+        len(obj)
+    except Exception:
+        return False
+    return True
+
+
+# ============================================================================
+# 事务 / 保存点 / 连接池
+# ============================================================================
+class TransactionBase:
+    """事务对象抽象。驱动实现 active/commit/rollback；savepoint 可选。"""
+
+    @property
+    def active(self):
+        raise NotSupportedError('active is not implemented by this transaction')
+
+    def commit(self):
+        raise NotSupportedError('commit() is not implemented by this transaction')
+
+    def rollback(self):
+        raise NotSupportedError('rollback() is not implemented by this transaction')
+
+    def savepoint(self, name=None):
+        raise NotSupportedError('savepoint() is not implemented by this transaction')
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self.active:
+            if exc_type is None:
+                self.commit()
+            else:
+                self.rollback()
+        return False
+
+    def __repr__(self):
+        return '<' + type(self).__name__ + ' active=' + repr(self.active) + '>'
+
+
+class SavepointBase:
+    """保存点抽象：正常退出 release，异常退出 rollback（回滚到保存点）。"""
+
+    name = None
+
+    def release(self):
+        raise NotSupportedError('release() is not implemented by this savepoint')
+
+    def rollback(self):
+        raise NotSupportedError('rollback() is not implemented by this savepoint')
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is None:
+            self.release()
+        else:
+            self.rollback()
+        return False
+
+    def __repr__(self):
+        return '<' + type(self).__name__ + ' ' + repr(self.name) + '>'
+
+
+class ConnectionPoolBase:
+    """连接池抽象：只定义生命周期；池大小/健康检查/超时策略留给驱动或池实现。"""
+
+    closed = False
+    _ctx_conn = None
+
+    def acquire(self, timeout=None):
+        raise NotSupportedError('acquire() is not implemented by this pool')
+
+    def release(self, connection):
+        raise NotSupportedError('release() is not implemented by this pool')
+
+    def close(self):
+        raise NotSupportedError('close() is not implemented by this pool')
+
+    def __enter__(self):
+        self._ctx_conn = self.acquire()
+        return self._ctx_conn
+
+    def __exit__(self, exc_type, exc, tb):
+        c = self._ctx_conn
+        self._ctx_conn = None
+        if c is not None:
+            self.release(c)
+        return False
+
+    def __repr__(self):
+        return '<' + type(self).__name__ + ' closed=' + repr(self.closed) + '>'
+
+
+# ============================================================================
+# 列描述
+# ============================================================================
+class Column:
+    """单列元数据；as_tuple() 生成 DB-API 的 7 元组 description 项。"""
+
+    def __init__(self, name, type_code=None, display_size=None, internal_size=None,
+                 precision=None, scale=None, null_ok=None):
+        self.name = name
+        self.type_code = type_code
+        self.display_size = display_size
+        self.internal_size = internal_size
+        self.precision = precision
+        self.scale = scale
+        self.null_ok = null_ok
+
+    def as_tuple(self):
+        return (self.name, self.type_code, self.display_size, self.internal_size,
+                self.precision, self.scale, self.null_ok)
+
+    def __eq__(self, other):
+        if isinstance(other, Column):
+            return self.as_tuple() == other.as_tuple()
+        if isinstance(other, tuple):
+            return self.as_tuple() == other
+        return NotImplemented
+
+    def __ne__(self, other):
+        r = self.__eq__(other)
+        if r is NotImplemented:
+            return NotImplemented
+        return not r
+
+    def __hash__(self):
+        return hash(self.as_tuple())
+
+    def __repr__(self):
+        return 'Column(' + repr(self.name) + ', type_code=' + repr(self.type_code) + ')'
+
+
+class DescriptionBase:
+    """description 序列的视图：统一访问 Column 列表，不改变 Cursor.description。"""
+
+    def __init__(self, columns=None):
+        out = []
+        if columns is not None:
+            for c in columns:
+                if isinstance(c, Column):
+                    out.append(c)
+                else:
+                    out.append(Column(c[0], c[1], c[2], c[3], c[4], c[5], c[6]))
+        self.columns = out
+
+    def names(self):
+        return [c.name for c in self.columns]
+
+    def as_tuples(self):
+        return [c.as_tuple() for c in self.columns]
+
+    def by_name(self, name):
+        for c in self.columns:
+            if c.name == name:
+                return c
+        low = name.lower()
+        for c in self.columns:
+            if c.name is not None and c.name.lower() == low:
+                return c
+        raise KeyError(name)
+
+    def __len__(self):
+        return len(self.columns)
+
+    def __iter__(self):
+        return iter(self.columns)
+
+    def __getitem__(self, key):
+        return self.columns[key]
+
+    def __repr__(self):
+        return '<DescriptionBase ' + repr(self.names()) + '>'
+
+
+def describe(description):
+    """把 cursor.description（7 元组列表）或 None 转成 DescriptionBase。"""
+    if description is None:
+        return DescriptionBase([])
+    if isinstance(description, DescriptionBase):
+        return description
+    return DescriptionBase(description)
+
+
+# ============================================================================
+# 类型适配 / 转换
+# ============================================================================
+class AdapterBase:
+    """值适配器：把 Python 值转成驱动/SQL 可接受的形态。"""
+
+    def adapt(self, value):
+        raise NotSupportedError('adapt() is not implemented by this adapter')
+
+    def __call__(self, value):
+        return self.adapt(value)
+
+
+class ConverterBase:
+    """列值转换器：把数据库返回的原始值转成脚本对象。"""
+
+    def convert(self, value):
+        raise NotSupportedError('convert() is not implemented by this converter')
+
+    def __call__(self, value):
+        return self.convert(value)
+
+
+class TypeRegistry:
+    """适配器/转换器注册表；按精确 type(value) 与 type_code 查找，未命中原值返回。"""
+
+    def __init__(self):
+        self._adapters = {}
+        self._converters = {}
+
+    def register_adapter(self, value_type, adapter):
+        if not callable(adapter):
+            raise TypeError('adapter must be callable')
+        self._adapters[value_type] = adapter
+        return self
+
+    def unregister_adapter(self, value_type):
+        if value_type in self._adapters:
+            del self._adapters[value_type]
+        return self
+
+    def register_converter(self, type_code, converter):
+        if not callable(converter):
+            raise TypeError('converter must be callable')
+        self._converters[type_code] = converter
+        return self
+
+    def clear(self):
+        self._adapters = {}
+        self._converters = {}
+        return self
+
+    def adapt(self, value):
+        ad = self._adapters.get(type(value))
+        if ad is None:
+            return value
+        if isinstance(ad, AdapterBase):
+            return ad.adapt(value)
+        return ad(value)
+
+    def convert(self, value, type_code=None):
+        cv = self._converters.get(type_code)
+        if cv is None:
+            return value
+        if isinstance(cv, ConverterBase):
+            return cv.convert(value)
+        return cv(value)
+
+    def __repr__(self):
+        return ('<TypeRegistry adapters=' + repr(len(self._adapters)) +
+                ' converters=' + repr(len(self._converters)) + '>')
+
+
+# ============================================================================
+# 错误信息 / 隔离级别 / 能力信息
+# ============================================================================
+class ErrorInfo:
+    """异常的结构化附加信息；不替代 DB-API 异常层级。"""
+
+    def __init__(self, code=None, name=None, sqlstate=None, message=None, detail=None):
+        self.code = code
+        self.name = name
+        self.sqlstate = sqlstate
+        self.message = message
+        self.detail = detail
+
+    def as_dict(self):
+        return {'code': self.code, 'name': self.name, 'sqlstate': self.sqlstate,
+                'message': self.message, 'detail': self.detail}
+
+    def __eq__(self, other):
+        if isinstance(other, ErrorInfo):
+            return (self.code == other.code and self.name == other.name and
+                    self.sqlstate == other.sqlstate and self.message == other.message and
+                    self.detail == other.detail)
+        return NotImplemented
+
+    def __ne__(self, other):
+        r = self.__eq__(other)
+        if r is NotImplemented:
+            return NotImplemented
+        return not r
+
+    def __hash__(self):
+        return hash((self.code, self.name, self.sqlstate, self.message))
+
+    def __repr__(self):
+        return ('ErrorInfo(code=' + repr(self.code) + ', name=' + repr(self.name) +
+                ', sqlstate=' + repr(self.sqlstate) + ', message=' + repr(self.message) + ')')
+
+
+def error_info(exc):
+    """从异常对象提取 code/name/sqlstate/message/detail（缺失项为 None）。"""
+    return ErrorInfo(
+        getattr(exc, 'sqlite_errorcode', getattr(exc, 'code', None)),
+        getattr(exc, 'sqlite_errorname', getattr(exc, 'name', None)),
+        getattr(exc, 'sqlstate', None),
+        str(exc),
+        getattr(exc, 'detail', None))
+
+
+class IsolationLevel:
+    """跨驱动隔离级别常量；具体支持范围与映射由驱动决定。"""
+
+    AUTOCOMMIT = 'autocommit'
+    DEFAULT = 'default'
+    READ_UNCOMMITTED = 'read uncommitted'
+    READ_COMMITTED = 'read committed'
+    REPEATABLE_READ = 'repeatable read'
+    SERIALIZABLE = 'serializable'
+    ALL = (AUTOCOMMIT, DEFAULT, READ_UNCOMMITTED, READ_COMMITTED,
+           REPEATABLE_READ, SERIALIZABLE)
+
+
+def check_isolation(level):
+    if level not in IsolationLevel.ALL:
+        raise ValueError('unknown isolation level: ' + repr(level))
+    return level
+
+
+class DriverInfo:
+    """驱动能力描述（诊断/能力探测用）。"""
+
+    def __init__(self, name, version='', paramstyle=None, capabilities=None):
+        self.name = name
+        self.version = version
+        self.paramstyle = paramstyle
+        self.capabilities = capabilities if capabilities is not None else {}
+
+    def supports(self, feature):
+        return bool(self.capabilities.get(feature, False))
+
+    def __repr__(self):
+        return ('DriverInfo(' + repr(self.name) + ', version=' + repr(self.version) +
+                ', paramstyle=' + repr(self.paramstyle) + ')')
+
+
+class ServerInfo:
+    """服务端版本/能力描述。"""
+
+    def __init__(self, name, version='', version_info=None, capabilities=None):
+        self.name = name
+        self.version = version
+        self.version_info = version_info
+        self.capabilities = capabilities if capabilities is not None else {}
+
+    def supports(self, feature):
+        return bool(self.capabilities.get(feature, False))
+
+    def __repr__(self):
+        return ('ServerInfo(' + repr(self.name) + ', version=' + repr(self.version) + ')')
+
+
+# ============================================================================
+# 预编译语句
+# ============================================================================
+class PreparedStatementBase:
+    """预编译语句抽象：prepare 后重复 execute；close 幂等。"""
+
+    closed = False
+
+    def prepare(self, sql):
+        raise NotSupportedError('prepare() is not implemented by this statement')
+
+    def execute(self, params=None):
+        raise NotSupportedError('execute() is not implemented by this statement')
+
+    def close(self):
+        raise NotSupportedError('close() is not implemented by this statement')
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def __repr__(self):
+        return '<' + type(self).__name__ + ' closed=' + repr(self.closed) + '>'
+
+
+# ============================================================================
+# 异步基类（当前无异步驱动落地；形状预留）
+# ============================================================================
+class AsyncConnectionBase:
+    async def cursor(self, factory=None):
+        raise NotSupportedError('cursor() is not implemented by this driver')
+
+    async def commit(self):
+        raise NotSupportedError('commit() is not implemented by this driver')
+
+    async def rollback(self):
+        raise NotSupportedError('rollback() is not implemented by this driver')
+
+    async def close(self):
+        raise NotSupportedError('close() is not implemented by this driver')
+
+    async def execute(self, sql, params=None):
+        raise NotSupportedError('execute() is not implemented by this driver')
+
+    async def executemany(self, sql, seq_of_params):
+        raise NotSupportedError('executemany() is not implemented by this driver')
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        if exc_type is None:
+            await self.commit()
+        else:
+            await self.rollback()
+        return False
+
+
+class AsyncCursorBase:
+    arraysize = 1
+    description = None
+    rowcount = -1
+    lastrowid = None
+    connection = None
+
+    async def execute(self, sql, params=None):
+        raise NotSupportedError('execute() is not implemented by this driver')
+
+    async def executemany(self, sql, seq_of_params):
+        raise NotSupportedError('executemany() is not implemented by this driver')
+
+    async def fetchone(self):
+        raise NotSupportedError('fetchone() is not implemented by this driver')
+
+    async def fetchmany(self, size=None):
+        raise NotSupportedError('fetchmany() is not implemented by this driver')
+
+    async def fetchall(self):
+        raise NotSupportedError('fetchall() is not implemented by this driver')
+
+    async def close(self):
+        raise NotSupportedError('close() is not implemented by this driver')
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        row = await self.fetchone()
+        if row is None:
+            raise StopAsyncIteration
+        return row

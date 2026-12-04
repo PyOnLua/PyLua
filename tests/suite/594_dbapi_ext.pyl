@@ -1,0 +1,108 @@
+# 594_dbapi_ext — dbapi.ext 扩展抽象/数据对象；SQLite Row/Transaction 接线。
+import dbapi
+import db.dbapi
+import sqlite3
+from db.dbapi import ext
+from db.dbapi import ext_conn
+
+print('modules', dbapi.ext is ext, dbapi.ext_conn is ext_conn,
+      db.dbapi.ext is ext)
+
+con = sqlite3.connect(':memory:')
+cur = con.execute('select 1 as a, 2 as b')
+row = sqlite3.Row(cur, (1, 2))
+print('rowbase', isinstance(row, ext.RowBase), ext.check_row(row),
+      row.as_tuple(), row.keys(), row['A'], row[1])
+
+
+class DuckRow:
+    def keys(self):
+        return ['a']
+
+    def __getitem__(self, key):
+        return 1
+
+    def __len__(self):
+        return 1
+
+    def __iter__(self):
+        return iter([1])
+
+
+print('duckrow', ext.check_row(DuckRow()), ext.check_row((1, 2)))
+
+desc = ext.describe(cur.description)
+print('describe', len(desc), desc.names(), desc.by_name('A').name,
+      desc.as_tuples()[0][1] is None, len(ext.describe(None)))
+col = ext.Column('id', int, None, None, None, None, False)
+print('column', col.as_tuple() == ('id', int, None, None, None, None, False),
+      col == ('id', int, None, None, None, None, False),
+      ext.Column('id') != ext.Column('other'))
+
+reg = ext.TypeRegistry()
+reg.register_adapter(bool, int)
+reg.register_converter('up', lambda v: str(v).upper())
+print('registry', reg.adapt(True), reg.adapt('x'), reg.convert('ab', 'up'),
+      reg.convert('x', 'missing'))
+print('registry repr', 'adapters=1' in repr(reg), 'converters=1' in repr(reg))
+reg.unregister_adapter(bool)
+print('unregister', reg.adapt(True))
+reg.clear()
+print('clear', 'adapters=0' in repr(reg), 'converters=0' in repr(reg))
+
+
+class FakeError(Exception):
+    sqlite_errorcode = 19
+    sqlite_errorname = 'SQLITE_CONSTRAINT'
+
+
+ei = ext.error_info(FakeError('bad'))
+print('errorinfo', ei.code, ei.name, ei.message, ei.sqlstate,
+      ei.as_dict()['code'], ei == ext.ErrorInfo(19, 'SQLITE_CONSTRAINT', None, 'bad', None))
+print('isolation', ext.check_isolation(ext.IsolationLevel.SERIALIZABLE),
+      ext.IsolationLevel.AUTOCOMMIT in ext.IsolationLevel.ALL)
+try:
+    ext.check_isolation('bogus')
+except ValueError:
+    print('isolation bad', 'ValueError')
+
+di = ext.DriverInfo('sqlite3', '1.0', 'qmark', {'transaction': True})
+si = ext.ServerInfo('sqlite', '3.45', (3, 45), {'json': True})
+print('info', di.supports('transaction'), di.supports('backup'),
+      si.supports('json'), si.version_info)
+
+
+def expect_ns(label, fn):
+    try:
+        fn()
+    except dbapi.NotSupportedError:
+        print(label, 'NotSupportedError')
+    else:
+        print(label, 'NO ERROR')
+
+
+r = ext.RowBase()
+expect_ns('rowbase.keys', r.keys)
+expect_ns('rowbase.len', lambda: len(r))
+expect_ns('tx.commit', ext.TransactionBase().commit)
+expect_ns('sp.release', ext.SavepointBase().release)
+expect_ns('pool.acquire', ext.ConnectionPoolBase().acquire)
+expect_ns('stmt.execute', ext.PreparedStatementBase().execute)
+
+with con.transaction() as tx:
+    con.execute('create table t(a integer)')
+    con.execute('insert into t values (1)')
+print('tx commit', con.execute('select count(*) from t').fetchone()[0],
+      isinstance(tx, ext.TransactionBase), tx.active)
+try:
+    with con.transaction():
+        con.execute('insert into t values (2)')
+        raise RuntimeError('boom')
+except RuntimeError:
+    print('tx rollback', con.execute('select count(*) from t').fetchone()[0])
+print('tx closed', type(tx).__name__, ext.TransactionBase.__name__)
+
+print('async', ext.AsyncConnectionBase.__name__, ext.AsyncCursorBase.__name__,
+      hasattr(ext.AsyncConnectionBase, 'commit'),
+      hasattr(ext.AsyncCursorBase, 'fetchone'))
+con.close()

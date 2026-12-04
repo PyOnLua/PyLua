@@ -1,0 +1,60 @@
+# 595_dbapi_ext_conn — dbapi.ext_conn 的 Timeout / RetryPolicy。
+import sqlite3
+from db.dbapi import ext_conn
+
+t = ext_conn.Timeout(None)
+print('none', t.remaining() is None, t.expired(), float(t))
+
+t0 = ext_conn.Timeout(0)
+print('zero', t0.expired(), t0.remaining(), float(t0))
+try:
+    t0.check()
+except TimeoutError:
+    print('check', 'TimeoutError')
+
+with ext_conn.Timeout(5) as t5:
+    print('ctx', t5.remaining() is not None, float(t5))
+print('repr', 'Timeout' in repr(t5))
+
+try:
+    ext_conn.Timeout(-1)
+except ValueError:
+    print('negative', 'ValueError')
+
+p = ext_conn.RetryPolicy(max_attempts=3, delay=0)
+calls = [0]
+
+
+def flaky():
+    calls[0] += 1
+    if calls[0] < 3:
+        raise sqlite3.OperationalError('busy')
+    return 'ok'
+
+
+print('retry', p.run(flaky), calls[0])
+print('should', p.should_retry(sqlite3.OperationalError('x'), 1),
+      p.should_retry(ValueError('x'), 1),
+      p.should_retry(sqlite3.OperationalError('x'), 3))
+
+calls2 = [0]
+
+
+def always():
+    calls2[0] += 1
+    raise sqlite3.OperationalError('down')
+
+
+try:
+    p.run(always)
+except sqlite3.OperationalError:
+    print('exhausted', calls2[0])
+
+d = ext_conn.RetryPolicy(max_attempts=4, delay=1.0, backoff=2.0, max_delay=3.0)
+print('delay', d.delay_for(1), d.delay_for(2), d.delay_for(3), d.delay_for(4))
+print('repr', 'max_attempts=4' in repr(d))
+
+try:
+    ext_conn.RetryPolicy(max_attempts=0)
+except ValueError:
+    print('bad attempts', 'ValueError')
