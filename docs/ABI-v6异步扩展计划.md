@@ -1,9 +1,9 @@
 # ABI v6 实施计划：asyncio L1 事件桥 + 8 个通用槽
 
-> 状态：**已实施（2026-12-05）**，未提交。门禁：`build.sh release` OK；`--test-suite tests/suite` **411 通过 / 0 失败**（默认与 `MIMALLOC=1` 两档）；`build/tests` **34001 通过 / 0 失败**（`MIMALLOC=1` 档 34009/0）；`build.sh check` PASS；`tests/ext` 门禁 OK；最终构建已还原为默认（非 MIMALLOC）。
+> 状态：**已实施（2026-12-05）**，未提交。门禁：`build.sh release` OK；`--test-suite tests/suite` **414 通过 / 0 失败**（默认与 `MIMALLOC=1` 两档）；`build/tests` **34001 通过 / 0 失败**（`MIMALLOC=1` 档 34009/0）；`build.sh check` PASS；`tests/ext` 门禁 OK。
 > 关联：[ABI-v5扩展计划.md](ABI-v5扩展计划.md)（表尾追加 / `struct_size` 探测范式）、[DB-API设计.md](DB-API设计.md)、[插件开发.md](插件开发.md)、[已知问题.md](已知问题.md)、psycopg 驱动轮（`.zcode/plans/plan-sess_0496fc63-*.md`）。
 >
-> **执行偏差（2026-12-05）**：①`aio_watch` 的 `int64 token` 在宿主内部按 `int` 截断（与 aio 事件 token 同域）；②Windows 后端 `WSAPoll` 需 `_WIN32_WINNT>=0x0601`（`aio.cpp` 顶部本地定义），首版仅 socket，混合模式（WSAPoll 与在途 IOCP）保留 2ms 上限；③未单列 `aio_wake_handle`——`aio_warm` 幂等（复用 `pyl_aio_warm`）；④新增宿主内建 `__aio_watch/__aio_unwatch/__aio_drain_posts/__aio_set_running`（脚本层接线用）；⑤asyncio 空转点的**纯定时器分支也改走 `__aio_poll_take`**——`time.sleep` 不可被跨线程唤醒，不改则 `aio_post` 要等定时器到期（计划外必需修复，见 611）；⑥`self_value` 的异常安全：新增 `VM.ext_self`，在 13 个 hooks 分发点保存/恢复，并在 `pyl_land_recover` 与协程首启落点清空；⑦R19/R21 门禁：`pyl_aio_drain_posts` 循环加 `KeepRelease`、落点首句 `pyl_gc_pause_land`，`x_kwargs` 循环加 `KeepRelease`；⑧测试插件并入 `tests/ext/testext.c`（未新建 `aioext.c`），复用既有 `testext.pil` 构建目标；⑨旧用例 584/587 的 golden 首行 `abi: 5`→`6`、`tests/ext/main.pyl` 断言改 6；⑩插件侧 `aio_watch` 只唤醒循环、不自动恢复脚本协程（需 `aio_post` 或脚本 `add_reader`），已记入[已知问题.md](已知问题.md)。
+> **执行偏差（2026-12-05）**：①`aio_watch` 的 `int64 token` 在宿主内部按 `int` 截断（与 aio 事件 token 同域）；②Windows 后端 `WSAPoll` 需 `_WIN32_WINNT>=0x0601`（`aio.cpp` 顶部本地定义），首版仅 socket，混合模式（WSAPoll 与在途 IOCP）保留 2ms 上限；③未单列 `aio_wake_handle`——`aio_warm` 幂等（复用 `pyl_aio_warm`）；④新增宿主内建 `__aio_watch/__aio_unwatch/__aio_drain_posts/__aio_set_running`（脚本层接线用）；⑤asyncio 空转点的**纯定时器分支也改走 `__aio_poll_take`**——`time.sleep` 不可被跨线程唤醒，不改则 `aio_post` 要等定时器到期（计划外必需修复，见 611）；⑥`self_value` 的异常安全：新增 `VM.ext_self`，在 13 个 hooks 分发点保存/恢复，并在 `pyl_land_recover` 与协程首启落点清空；⑦R19/R21 门禁：`pyl_aio_drain_posts`/`pyl_aio_poll_take` 循环加 `KeepRelease`、落点首句 `pyl_gc_pause_land`，`x_kwargs` 循环加 `KeepRelease`；⑧测试插件并入 `tests/ext/testext.c`（未新建 `aioext.c`），复用既有 `testext.pil` 构建目标；⑨旧用例 584/587 的 golden 首行 `abi: 5`→`6`、`tests/ext/main.pyl` 断言改 6；⑩**修复轮（两处实施发现）**：A. 插件侧登记无消费者——`aio_watch` 无回调登记改为默认 one-shot（新增 `PYL_AIO_LEVEL`，脚本 `add_reader` 传 LEVEL 保持 asyncio 语义），B. 同版本表尾追加 `aio_watch_cb`（第 17 槽，43→60），就绪回调在循环线程执行，默认 LEVEL；用例 615；`v6_slots` 计 17。
 
 ---
 
@@ -13,11 +13,11 @@
 |---|---|
 | 实施范围 | **L1（事件桥）+ 通用 8 槽**；L2（原生 awaitable）、L3（原生让出）不做 |
 | 版本 | `PYL_ABI_VERSION` **5 → 6**（可探测；v1–v5 布局与行为零变更） |
-| 槽位 | **16 槽**（L1 事件桥 8 + 通用 8），43 → 59；**不预留** L2 槽位、不留空槽 |
+| 槽位 | **17 槽**（L1 事件桥 8 + 通用 8 + 就绪回调 1），43 → 60；**不预留** L2 槽位、不留空槽 |
 | `pyl_obj_hooks` | **不变**。原稿的 `cancel` 钩子与 `PYL_OBJ_ASYNC` 位取消——取消语义仍在脚本侧（现状即如此，见 5.2） |
-| 用例编号 | 610–612（602 归 psycopg 阶段 1；603–609 已被 psycopg 计划占用） |
+| 用例编号 | 610–612、615（602 归 psycopg 阶段 1；603–609 已被 psycopg 计划占用） |
 
-> 相对上一版规划稿的偏差：①槽位从"7 槽 + 2 hooks"收敛为"8 槽 + 0 hooks"（`cancel` 降级为脚本侧，owner 清理改为显式传参 + `gc_free_plugin` 收口）；②`aio_wake_handle` 并入 `aio_warm`（`pyl_aio_warm` 本身幂等，重复查询返回同一句柄）；③追加 5 个与 asyncio 无关的通用槽（`self_value/find_global/pcall_kw/kwargs/repr_value`）；④再追加 3 个脚本世界互操作槽（`isinstance/plugin_self/type_name`）。均随同一版本发布，不新开版本。
+> 相对上一版规划稿的偏差：①槽位从"7 槽 + 2 hooks"收敛为"8 槽 + 0 hooks"（`cancel` 降级为脚本侧，owner 清理改为显式传参 + `gc_free_plugin` 收口）；②`aio_wake_handle` 并入 `aio_warm`（`pyl_aio_warm` 本身幂等，重复查询返回同一句柄）；③追加 5 个与 asyncio 无关的通用槽（`self_value/find_global/pcall_kw/kwargs/repr_value`）；④再追加 3 个脚本世界互操作槽（`isinstance/plugin_self/type_name`）；⑤实施后修复"插件侧登记无消费者"的发现，同版本表尾再追加 `aio_watch_cb`（第 17 槽），14–17 均随版本 6 发布，不新开版本。
 
 ---
 
@@ -70,14 +70,15 @@
 
 ## 5. 详细设计
 
-### 5.1 ABI 表面：表尾 16 槽（43 → 59）
+### 5.1 ABI 表面：表尾 17 槽（43 → 60）
 
 ```c
-// 就绪位（aio_watch 的 mask）
+// 就绪位（aio_watch / aio_watch_cb 的 mask）
 #define PYL_AIO_READ     1u
 #define PYL_AIO_WRITE    2u
-// aio_watch 的 flags
+// 就绪登记 flags
 #define PYL_AIO_ONESHOT  1u   // 触发一次后宿主自动摘除
+#define PYL_AIO_LEVEL    2u   // 无回调登记保持登记（脚本 add_reader 用）
 
 // ---- v6 表尾追加（asyncio 事件桥 8 槽；L2 不预留） ----
 int   (*aio_watch)(pyl_vm*, void* owner, int fd, uint32_t mask,
@@ -101,13 +102,20 @@ pyl_value (*repr_value)(pyl_vm*, pyl_value v, int* err);
 int       (*isinstance)(pyl_vm*, pyl_value v, pyl_value cls, int* err);   // 1/0/-1(抛错)
 int       (*plugin_self)(pyl_vm*, pyl_value v, const pyl_obj_hooks* hooks, void** out);
 const char* (*type_name)(pyl_vm*, pyl_value v);   // 下次 API 调用前有效
+
+// ---- v6 同版本表尾追加（1 槽）：就绪回调 ----
+int (*aio_watch_cb)(pyl_vm*, void* owner, int fd, uint32_t mask, int64_t token,
+                    uint32_t flags, pyl_cfun_t fn, void* user);
+// 就绪时在循环线程调用 fn（arg(0)=token）；默认电平触发（回调内消费或 unwatch），
+// PYL_AIO_ONESHOT 触发一次即摘
 ```
 
 契约要点（写进 `pylua_ext.h` 注释与 `docs/插件开发.md`）：
 
-- `aio_watch/aio_unwatch` **只允许 owner 线程**；`owner` 必须是插件对象的 `self`（或 NULL），用于 GC 回收时宿主自动摘除。
+- `aio_watch/aio_unwatch/aio_watch_cb` **只允许 owner 线程**；`owner` 必须是插件对象的 `self`（或 NULL），用于 GC 回收时宿主自动摘除。
 - `aio_unwatch` 返回后保证该 `token` 不再产生事件（同线程同步语义）。
-- 同一 `fd` 可登记多个 `(mask, token)`；同一 token 在一次 poll 内至多产生一个事件（电平触发 + 去重）；`PYL_AIO_ONESHOT` 触发后宿主自动摘除。
+- **无回调登记默认 one-shot**（事件进脚本队列，插件侧没有消费者时避免空转）；`PYL_AIO_LEVEL` 保持登记（脚本 `add_reader` 传 LEVEL）。**有回调登记默认 LEVEL**（回调自行消费/unwatch）。
+- 同一 `fd` 可登记多个 `(mask, token)`；同一 token 在一次 poll 内至多产生一个事件/回调。
 - Windows：`fd` 必须是 socket（`WSAPoll` 语义）。非 socket 在 `aio_watch` 处直接返回 -1（**注册期失败**，不像现在静默到空转点）。
 - `aio_warm` 在 owner 线程调用一次并保存句柄；`aio_wake_ref` 在把句柄交给线程前加引用，线程退出/对象 `vm_state` 释放时 `aio_wake_unref`。
 - `aio_post` 任意线程可调；`payload` **必须由调用方事先 `pin`**（`pin` 只能在 owner 线程用），回调里 `api->arg(vm, 0)` 取得，用完 `unpin`。宿主不代 pin（跨线程无法安全 pin）。
@@ -186,7 +194,7 @@ vm_destroy:      ts_note_vm_destroy → pyl_aio_destroy(清 ready/posts, wake.cl
 
 | 步 | 内容 | 文件 | 验收 |
 |---|---|---|---|
-| A | ABI 头：版本 6、16 槽（8 aio + 8 通用）、`PYL_AIO_*` 宏；`pylua_ext.h` 注释写清线程/owner/pin 契约 | `src/host/pylua_ext.h` | 全量编译；旧 `.pil` 加载与套件不回归；`abi_version==6` |
+| A | ABI 头：版本 6、17 槽（8 aio + 8 通用 + aio_watch_cb）、`PYL_AIO_*` 宏；`pylua_ext.h` 注释写清线程/owner/pin 契约 | `src/host/pylua_ext.h` | 全量编译；旧 `.pil` 加载与套件不回归；`abi_version==6` |
 | B | 内核就绪表 + 事件 status 3/4 + `aio_pending` 口径 + `pyl_aio_watch/unwatch/release_owner`；POSIX 入 `FdEntry`，Windows `WSAPoll` | `src/core/aio.cpp`、`src/pyl.h` | `build/tests` 全绿；POSIX/Windows 各手工探针（脚本直调内建） |
 | C | `x_aio_*` 8 槽 + 通用 8 槽实现（含 `VM.ext_self` 分发点接线）+ 表尾挂齐；`__aio_watch/__aio_unwatch/__aio_set_running` 内建 | `src/runtime/loadlib.cpp`、`src/core/object.cpp`、`src/core/repr.cpp`、`src/runtime/runtime.cpp:3551-3560` 附近 | `tests/suite/602` 原样通过（add_reader 语义不变）+ 610；612 的 8 槽探针 |
 | D | 邮箱 + 唤醒：`AioWake.posts`、`pyl_aio_post/drain_posts`、`__aio_drain_posts`；`_run_once` 顶部排空 | `src/core/aio.cpp`、`src/runtime/runtime.cpp`、`stdlib/asyncio.pyl` | 611（后台线程唤醒延迟 < 100ms；回调异常口径） |
@@ -206,10 +214,11 @@ vm_destroy:      ts_note_vm_destroy → pyl_aio_destroy(清 ready/posts, wake.cl
 
 ## 8. 测试
 
-- `tests/ext/testext.c` 增补 v6 导出（未新建 `aioext.c`，见执行偏差⑧）：`v6_slots`（16 槽非空计数）、`v6_watch/unwatch`、`v6_probe`（真实线程 `aio_post` + `aio_wake` + 回调链）、`v6_selfbox/is_mine/self_outside`、`v6_find/kwargs/call_kw/repr/isinstance/type_name`。
+- `tests/ext/testext.c` 增补 v6 导出（未新建 `aioext.c`，见执行偏差⑧）：`v6_slots`（17 槽非空计数）、`v6_watch/v6_watch_flags/unwatch`、`v6_probe`（`arm` 就绪回调 + 真实线程 `aio_post`/`aio_wake`）、`v6_selfbox/is_mine/self_outside`、`v6_find/kwargs/call_kw/repr/isinstance/type_name`。
 - `tests/suite/610_asyncio_native_watch`：读/写就绪触发、`remove_*` 后静默、与在途 `sock_recv` 并存、>63 fd、纯登记无定时器不报 deadlock、fd 被关后事件不崩。
 - `tests/suite/611_asyncio_native_post`：后台线程唤醒 < 100ms（验证无 2ms 封顶）、回调 `arg(0)` 取到 payload、回调抛错按循环顶层口径、循环退出后到达的 post 被丢弃。
-- `tests/suite/612_abi_v6_async`：`abi_version==6` 且 16 槽非空；watch 在对象 GC 后自动摘除；`vm_destroy` 时有在途登记/排队 post 不崩；`aio_watch` 对非 socket（Windows）返回 -1；8 个通用槽——`self_value` 钩子内非 None / 钩子外 None、`find_global` 取 builtins 与模块类及缺失语义、`kwargs` 透传、`pcall_kw` 关键字调用、`repr_value` 对抛错对象返回 `*err=1`、`isinstance` 命中/未命中与抛错、`plugin_self` 同 hooks 取到 self / 异 hooks 与普通值返回 0、`type_name` 对插件类型/实例/内建三种取值。
+- `tests/suite/612_abi_v6_async`：`abi_version==6` 且 17 槽非空；watch 在对象 GC 后自动摘除；`vm_destroy` 时有在途登记/排队 post 不崩；`aio_watch` 对非 socket（Windows）返回 -1；8 个通用槽——`self_value` 钩子内非 None / 钩子外 None、`find_global` 取 builtins 与模块类及缺失语义、`kwargs` 透传、`pcall_kw` 关键字调用、`repr_value` 对抛错对象返回 `*err=1`、`isinstance` 命中/未命中与抛错、`plugin_self` 同 hooks 取到 self / 异 hooks 与普通值返回 0、`type_name` 对插件类型/实例/内建三种取值。
+- `tests/suite/615_asyncio_watch_cb`（修复轮）：`aio_watch_cb` 回调在循环线程执行、token 经 `arg(0)` 送达、回调内 `aio_unwatch`；无回调登记默认 one-shot 自动摘除；`PYL_AIO_LEVEL` 保持登记；回调登记随 owner GC 自动摘除。
 - 回归：`tests/suite` 全量、`build/tests` 计数不变、`build.sh check`、`MIMALLOC=1` 两档、`tests/ext` 手工跑。
 - 既有约束：每个特性/修复都必须有入库用例；不可自动化项逐条说明原因（见 [已知问题.md](已知问题.md) 体例）。
 
