@@ -346,6 +346,7 @@ struct Parser {
       Node* n = nd(NK_Return);
       if (at(TK_NEWLINE) || at(TK_EOF) || at_op(P_SEMI)) return n;
       n->a = parse_exprlist();
+      if (!n->a) return nullptr;
       return n;
     }
     if (at_kw(KW_RAISE)) {
@@ -357,6 +358,7 @@ struct Parser {
       if (at_kw(KW_FROM)) {
         advance();
         n->b = parse_expr();
+        if (!n->b) return nullptr;
       }
       return n;
     }
@@ -404,7 +406,11 @@ struct Parser {
       Node* n = nd(NK_Assert);
       n->a = parse_expr();
       if (!n->a) return nullptr;
-      if (at_op(P_COMMA)) { advance(); n->b = parse_expr(); }
+      if (at_op(P_COMMA)) {
+        advance();
+        n->b = parse_expr();
+        if (!n->b) return nullptr;
+      }
       return n;
     }
     Node* lhs = stmt_is_assignment() ? parse_target_list() : parse_exprlist();
@@ -476,6 +482,7 @@ struct Parser {
       n->a = lhs;
       n->op = aug;
       n->b = parse_expr();
+      if (!n->b) return nullptr;
       return n;
     }
     Node* n = nd(NK_ExprStmt);
@@ -1008,6 +1015,7 @@ struct Parser {
     advance();
     if (nm->len == 1 && nm->data[0] == '_') { err = {cur().line, "cannot use '_' as a target"}; return nullptr; }
     pat_capture(caps, nm);
+    if (err.msg.size()) return nullptr;
     Node* w = nd(NK_PatAs);
     w->a = top;
     w->str = nm;
@@ -1502,6 +1510,7 @@ struct Parser {
       if (!at_kw(KW_ELSE)) { err = {cur().line, "expected 'else'"}; return nullptr; }
       advance();
       n->c = parse_ternary();
+      if (!n->c) return nullptr;
       return n;
     }
     return val;
@@ -1706,6 +1715,7 @@ struct Parser {
       n->a = base;
       advance();
       n->b = parse_factor();
+      if (!n->b) return nullptr;
       return n;
     }
     return base;
@@ -2016,8 +2026,10 @@ struct Parser {
             }
             if (!at(TK_NEWLINE) && !at(TK_EOF) && !at_op(P_RP) && !at_op(P_RB) && !at_op(P_RC) &&
                 !at_op(P_COMMA) && !at_op(P_COLON) && !at_kw(KW_FOR) && !at_kw(KW_IF) &&
-                !at_kw(KW_ELSE) && !at_kw(KW_IN))
+                !at_kw(KW_ELSE) && !at_kw(KW_IN)) {
               n->a = parse_expr();
+              if (!n->a) return nullptr;
+            }
             return n;
           }
           case KW_NOT: return parse_not();
