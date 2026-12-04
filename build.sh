@@ -251,6 +251,24 @@ if [ -n "$SSL_ARCH" ] && [ -d "$SSL_TOOLS/$SSL_ARCH/bin" ]; then
   cp "$SSL_TOOLS/$SSL_ARCH/bin/"libcrypto-3-*.dll build/Lib/ 2>/dev/null || true
 fi
 
+# ---- SQLite 原生核插件 _sqlite3.pil（2026-12-04 DB-API 轮）----
+# 不链接 SQLite：运行期动态加载系统库（Windows: .pil/exe 同目录 sqlite3.dll →
+# System32\winsqlite3.dll；POSIX: libsqlite3.so.0 → .so → .dylib）。Windows
+# 开发/测试期按目标架构把 tools/sqlite3-win/<arch>/sqlite3.dll 复制到 build/Lib
+# （与 _sqlite3.pil 同目录；该目录 .gitignore，非 vendored 源码）。
+"$CC_" $OPT -shared -fPIC -Isrc src/ext/sqlite3/sqlite_core.c \
+  $([ "$MINGW" = 1 ] && echo "" || echo "-ldl") \
+  -o build/Lib/_sqlite3.pil
+SQLITE_TOOLS=tools/sqlite3-win
+SQLITE_ARCH=""
+case "$("$CC_" -dumpmachine)" in
+  x86_64*)  SQLITE_ARCH=x64 ;;
+  aarch64*) SQLITE_ARCH=arm64 ;;
+esac
+if [ -n "$SQLITE_ARCH" ] && [ -f "$SQLITE_TOOLS/$SQLITE_ARCH/sqlite3.dll" ]; then
+  cp "$SQLITE_TOOLS/$SQLITE_ARCH/sqlite3.dll" build/Lib/
+fi
+
 # ---- expat 原生核插件 pyexpat.pil（2026-12-03 网络标准库轮：xml 底座）----
 # 来源 third_party/expat（CPython 3.15.2 Modules/expat），MANIFEST 锁定；
 # 源集与 CPython PCbuild/pyexpat.vcxproj 一致（xcs/xmlparse/xmlrole/xmltok）。
@@ -393,4 +411,4 @@ done
 # C++ 插件门禁：仅含公共 ABI 头 + 可选薄封装 pylua_ext.hpp
 # （PinGuard / RootScope / IterGuard / RawBufOwner / CxxGuard 与 getiter/iternext 槽）
 "$CXX" $CXXFLAGS -shared -fPIC -Isrc tests/ext/testcxx.cpp -o build/testcxx.pil
-echo "== OK: pylua/pyluac/tests/testext.pil + build/testcxx.pil + Lib/_ctypes.pil + Lib/_complex.pil + Lib/_hashlib.pil + Lib/_aes_gcm_siv.pil + Lib/_socket.pil + Lib/_ssl.pil + Lib/pyexpat.pil + libpylua.a + $DYLIB + embed-kit =="
+echo "== OK: pylua/pyluac/tests/testext.pil + build/testcxx.pil + Lib/_ctypes.pil + Lib/_complex.pil + Lib/_hashlib.pil + Lib/_aes_gcm_siv.pil + Lib/_socket.pil + Lib/_ssl.pil + Lib/pyexpat.pil + Lib/_sqlite3.pil + libpylua.a + $DYLIB + embed-kit =="

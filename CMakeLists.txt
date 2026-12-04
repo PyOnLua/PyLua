@@ -171,6 +171,34 @@ set_target_properties(_ssl PROPERTIES PREFIX "" SUFFIX ".pil"
   RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib)
 add_dependencies(_ssl stdlib_lib)
 
+# ---- SQLite 原生核插件（2026-12-04）：_sqlite3.pil（运行期动态加载系统 SQLite）----
+# 不链接 SQLite：Windows 优先 .pil/exe 同目录 sqlite3.dll → winsqlite3.dll；
+# POSIX libsqlite3.so.0/.so/.dylib。Windows 构建后把 tools/sqlite3-win/<arch>/
+# sqlite3.dll 复制到 Lib/（与 .pil 同目录；该目录不入库）。
+add_library(_sqlite3 MODULE src/ext/sqlite3/sqlite_core.c)
+target_include_directories(_sqlite3 PRIVATE src)
+if(NOT WIN32)
+  target_link_libraries(_sqlite3 PRIVATE dl)
+endif()
+set_target_properties(_sqlite3 PROPERTIES PREFIX "" SUFFIX ".pil"
+  LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib
+  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib)
+add_dependencies(_sqlite3 stdlib_lib)
+if(WIN32)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    set(SQLITE_ARCH x64)
+  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+    set(SQLITE_ARCH arm64)
+  endif()
+  if(SQLITE_ARCH AND EXISTS "${CMAKE_SOURCE_DIR}/tools/sqlite3-win/${SQLITE_ARCH}/sqlite3.dll")
+    add_custom_command(TARGET _sqlite3 POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_SOURCE_DIR}/tools/sqlite3-win/${SQLITE_ARCH}/sqlite3.dll"
+        "${CMAKE_BINARY_DIR}/Lib/sqlite3.dll"
+      COMMENT "sqlite3.dll -> Lib/")
+  endif()
+endif()
+
 # ---- expat 原生核插件（2026-12-03）：pyexpat.pil（xml.etree/minidom 底座）----
 set(EXPAT_DIR ${CMAKE_SOURCE_DIR}/third_party/expat)
 add_library(pyexpat MODULE
