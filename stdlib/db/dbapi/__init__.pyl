@@ -311,7 +311,8 @@ class CursorBase:
         self._check_open()
         if size is None:
             size = self.arraysize
-        if size <= 0:  # CPython 同：size <= 0 取完剩余全部
+        # 本仓语义（CPython 3.12 同；3.15 起 0 返回 []、负值抛 ValueError，见 docs/已知问题.md §3.3）
+        if size <= 0:
             return self.fetchall()
         return self._wrap(self._fetchmany(size))
 

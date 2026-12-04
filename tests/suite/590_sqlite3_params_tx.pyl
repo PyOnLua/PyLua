@@ -1,6 +1,6 @@
 # 590_sqlite3_params_tx — 参数绑定（qmark/编号/命名）、executemany、类型往返、
 # legacy 事务、上下文管理器、isolation_level/autocommit、row_factory/Row、
-# text_factory、close 不隐式提交。输出与 CPython 3.12+ sqlite3 对拍。
+# text_factory、close 不隐式提交。输出与 CPython 3.15.2 sqlite3 逐字节一致（2026-12-04 复核）。
 import os
 import sqlite3
 import tempfile

@@ -1,5 +1,6 @@
 # dbapi_compliance — DB-API/SQLite 用例公共辅助（无 .out：辅助模块，不算用例）
-# 所有 helper 同时可在 CPython 下运行：589–591 的输出与 sqlite3 对拍。
+# 所有 helper 同时可在 CPython 下运行：589–591 的输出用于与 sqlite3 对拍（基线 CPython 3.15.2；
+# 589 的 fetchmany 非正 size 两行为已知差异，见 docs/已知问题.md §3.3）。
 
 
 def attempt(label, fn):
