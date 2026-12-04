@@ -80,6 +80,11 @@ print("escape-buf", _psycopg.escape_string(bytearray(b"q'z")), _psycopg.escape_s
       _psycopg.escape_string(b""), _psycopg.escape_bytea(bytearray()), _psycopg.unescape_bytea(b"\\x41000"))
 print("escape-errors", etype(_psycopg.escape_literal, b"x"), etype(_psycopg.escape_identifier, b"x"),
       etype(_psycopg.escape_string, 5), etype(_psycopg.escape_bytea, None))
+# 缓冲实参的类型收紧：空容器不得被当成"空缓冲"放过（v6 适配时修的），文案带类型名
+print("escape-type-errors", etype(_psycopg.escape_string, []), etype(_psycopg.escape_string, {}),
+      "got list" in what(_psycopg.escape_string, []),
+      "got NoneType" in what(_psycopg.escape_string, None),
+      what(_psycopg.escape_string) == "TypeError: missing required argument 'data'")
 
 # ---- 连接失败：返回 BAD 状态的连接而不是抛错（同上游 pq.PGconn.connect）
 c = _psycopg.connect(b"host=nonexistent.invalid connect_timeout=1")
@@ -116,6 +121,13 @@ print("bad-ops-arg-errors", [
     etype(c.prepare, b"", 5),
     etype(c.exec_prepared, b"", [memoryview(bytearray(b"m"))]),
 ])
+# 实参错误的文案（类型名与长度不符，长度文案同上游 _query_params_args）
+print("bad-ops-arg-messages",
+      what(c.exec_params, b"q", [b"a"], [1, 2]) == "ValueError: got 1 param_values but 2 param_types",
+      what(c.exec_params, b"q", [b"a"], None, [1, 0]) == "ValueError: got 1 param_values but 2 param_formats",
+      what(c.exec_params, b"q", [5]) == "TypeError: param_values[0] must be bytes, got int",
+      what(c.exec_params, b"q", [b"a"], [b"x"]) == "TypeError: param_types[0] must be an integer or None, got bytes",
+      what(c.exec_params, b"q", 5) == "TypeError: param_values must be a list or tuple, got int")
 v17 = _psycopg.libversion() >= 170000
 print("bad-ops-17", (not v17) or [
     raised(c.close_prepared, "close prepared failed: ", b"n"),

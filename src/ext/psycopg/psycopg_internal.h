@@ -7,7 +7,7 @@
 //   psycopg_cancel.c  PGcancel / PGcancelConn 对象
 //
 // 值语义：文本一律 bytes（解码在上层脚本做）；整数即 libpq 的 int/枚举值；"没有数据"返回 None。
-// 错误协议（ABI v5，异常优先）：可失败方法直接抛 db.dbapi 已定义的异常。
+// 错误协议（异常优先，ABI v5 起）：可失败方法直接抛 db.dbapi 已定义的异常。
 // free 钩子在 GC sweep 期执行：只释放 C 资源，不触碰任何 VM API。
 // ============================================================================
 #pragma once
@@ -63,9 +63,11 @@ char* pg_strdup(const char* s);
 pyl_value pg_arg_or_kw(const pyl_ApiV1* api, pyl_vm* vm, int i, const char* name);
 int pg_is_absent(pyl_value v);  // PYL_UNDEF 或 None
 // 缓冲类实参（bytes / bytearray / memoryview / str）→ (指针, 字节数)，指针仅到下次 api 调用有效；
-// 空缓冲的指针可为 NULL。缺省/None/非缓冲 → TypeError
+// 空缓冲的指针可为 NULL。缺省/None/非缓冲 → TypeError（文案带类型名，v6 type_name）
 const void* pg_buffer_ptr(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, const char* argname,
                           size_t* out_len);
+// 值的类型名（v6 type_name：不分配、不执行用户代码）；只用于报错文案，指针只到下次 api 调用
+const char* pg_type_name(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v);
 // 同上，但拷成 malloc 副本（带结尾 NUL；长度经 out_len 返回，允许内嵌 NUL）
 unsigned char* pg_bytes_dup(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, const char* argname,
                             size_t* out_len);
