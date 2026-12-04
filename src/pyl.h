@@ -1346,6 +1346,7 @@ Value native_register_module(VM& vm, const char* modname);   // 返回 Module，
 // number↔string（core/strconv.cpp）
 Str*  int_to_str(VM& vm, int64_t i);
 Str*  dbl_repr(VM& vm, double d);
+uint32_t dbl_repr_to(char* buf, double d);  // 最少 64 字节缓冲；写入最短往返 repr，返回长度（不分配）
 bool  str_to_int64(const char* s, uint32_t n, int64_t* out);   // 十进制整数
 bool  str_to_double(const char* s, uint32_t n, double* out);
 // locale 无关的 strtod：宿主 setlocale 后 '.' 可能不再是小数点（如德/法 locale），

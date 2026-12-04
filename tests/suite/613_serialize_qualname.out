@@ -1,0 +1,9 @@
+True True
+a:1 b:2
+True True
+True True
+idempotent-ok
+duplicate ValueError
+legacy-c-rejected ValueError
+ambiguous ValueError
+True 9

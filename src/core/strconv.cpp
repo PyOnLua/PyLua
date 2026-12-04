@@ -39,24 +39,36 @@ Str* int_to_str(VM& vm, int64_t i) {
   return fmt_buf(vm, buf, sizeof(buf), "%lld", (long long)i);
 }
 
-// 最短往返：std::to_chars（libstdc++ ≥ 11 即 Ryu，MSVC ≥ 16.4同）一次取最短数字串
-Str* dbl_repr(VM& vm, double d) {
-  if (d != d) return pyl_str_new(vm, "nan", 3, false);
-  if (d == (1.0 / 0.0)) return pyl_str_new(vm, "inf", 3, false);
-  if (d == -(1.0 / 0.0)) return pyl_str_new(vm, "-inf", 4, false);
-  char buf[64];
+// 最短往返渲染到调用方缓冲（buf ≥ 64 字节），返回字节数；不分配。
+// std::to_chars（libstdc++ ≥ 11 即 Ryu，MSVC ≥ 16.4 同）一次取最短数字串。
+uint32_t dbl_repr_to(char* buf, double d) {
+  if (d != d) { memcpy(buf, "nan", 3); return 3; }
+  if (d == (1.0 / 0.0)) { memcpy(buf, "inf", 3); return 3; }
+  if (d == -(1.0 / 0.0)) { memcpy(buf, "-inf", 4); return 4; }
   // 先界检后转换：对超大 double 直接 (int64_t) 转换是 UB P3
-  if (d == 0.0 && std::signbit(d)) return pyl_str_new(vm, "-0.0", 4, false);
-  if (fabs(d) < 1e16 && d == (double)(int64_t)d)
-    return fmt_buf(vm, buf, sizeof(buf), "%lld.0", (long long)(int64_t)d);
+  if (d == 0.0 && std::signbit(d)) { memcpy(buf, "-0.0", 4); return 4; }
+  if (fabs(d) < 1e16 && d == (double)(int64_t)d) {  // 整值浮点：<int>".0"（locale 无关）
+    uint32_t p = 0;
+    int64_t iv = (int64_t)d;
+    if (iv < 0) { buf[p++] = '-'; iv = -iv; }  // |d| < 1e16 → 无 INT64_MIN 回绕
+    char tmp[20];
+    int tn = 0;
+    uint64_t u = (uint64_t)iv;
+    do { tmp[tn++] = (char)('0' + (int)(u % 10)); u /= 10; } while (u);
+    while (tn) buf[p++] = tmp[--tn];
+    buf[p++] = '.';
+    buf[p++] = '0';
+    return p;
+  }
   // 科学计数取最短数字串：[-]d[.ddd]e±XX（digits 最多 17 位）
   char sci[48];
   std::to_chars_result r = std::to_chars(sci, sci + sizeof sci, d, std::chars_format::scientific);
   if (r.ec != std::errc()) {  // 缓冲区远大于任何 double 的最短表示——理论不可达，防御性回落
-    snprintf(buf, sizeof(buf), "%.17g", d);
-    buf[sizeof(buf) - 1] = 0;
-    fix_locale_decimal(buf, strlen(buf));
-    return pyl_str_new(vm, buf, (uint32_t)strlen(buf), false);
+    int m = snprintf(buf, 64, "%.17g", d);
+    if (m < 0) m = 0;
+    if (m > 63) m = 63;
+    fix_locale_decimal(buf, (size_t)m);
+    return (uint32_t)m;
   }
   *r.ptr = 0;
   const char* q = sci;
@@ -111,10 +123,16 @@ Str* dbl_repr(VM& vm, double d) {
   if (buf[p - 1] == '.') p--;  // 指数形态下数字串后紧跟的小数点去掉（"1.e+16" → "1e+16"）
   if (use_exp) {
     buf[p++] = 'e';
-    int k = snprintf(buf + p, sizeof buf - p, "%+.2d", exp);  // 整数格式化，与 locale 无关
+    int k = snprintf(buf + p, 64 - p, "%+.2d", exp);  // 整数格式化，与 locale 无关
     p += (uint32_t)(k > 0 ? k : 0);
   }
-  return pyl_str_new(vm, buf, p, false);
+  return p;
+}
+
+Str* dbl_repr(VM& vm, double d) {
+  char buf[64];
+  uint32_t n = dbl_repr_to(buf, d);
+  return pyl_str_new(vm, buf, n, false);
 }
 
 // 数字串里下划线的位置校验。
