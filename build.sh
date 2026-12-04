@@ -270,6 +270,30 @@ if [ -n "$SQLITE_ARCH" ] && [ -f "$SQLITE_TOOLS/$SQLITE_ARCH/sqlite3.dll" ]; the
   cp "$SQLITE_TOOLS/$SQLITE_ARCH/sqlite3.dll" build/Lib/
 fi
 
+# ---- MariaDB 原生核插件 _mariadb.pil（2026-12-04 MariaDB 驱动轮）----
+# 不链接 libmariadb：运行期动态加载 MariaDB Connector/C（Windows: .pil/exe 同目录
+# libmariadb.dll；macOS: libmariadb.3.dylib；POSIX: libmariadb.so.3）。Windows
+# 开发/测试期按目标架构把 tools/mariadb-win/<arch>/ 下的 libmariadb.dll 与认证
+# 插件目录 plugin/ 复制到 build/Lib（与 .pil 同目录；该目录 .gitignore，非 vendored）。
+# 手写 ABI 的布局校验见 tests/ext/mariadb_abi_check.c（开发机单独编译，不进构建）。
+"$CC_" $OPT -shared -fPIC -Isrc src/ext/mariadb/mariadb_core.c src/ext/mariadb/mariadb_conv.c \
+  src/ext/mariadb/mariadb_result.c src/ext/mariadb/mariadb_stmt.c src/ext/mariadb/mariadb_conn.c \
+  $([ "$MINGW" = 1 ] && echo "" || echo "-ldl -lpthread") \
+  -o build/Lib/_mariadb.pil
+MADB_TOOLS=tools/mariadb-win
+MADB_ARCH=""
+case "$("$CC_" -dumpmachine)" in
+  x86_64*)  MADB_ARCH=x64 ;;
+  aarch64*) MADB_ARCH=arm64 ;;
+esac
+if [ -n "$MADB_ARCH" ] && [ -f "$MADB_TOOLS/$MADB_ARCH/libmariadb.dll" ]; then
+  cp "$MADB_TOOLS/$MADB_ARCH/libmariadb.dll" build/Lib/
+  if [ -d "$MADB_TOOLS/$MADB_ARCH/plugin" ]; then
+    rm -rf build/Lib/plugin
+    cp -r "$MADB_TOOLS/$MADB_ARCH/plugin" build/Lib/
+  fi
+fi
+
 # ---- expat 原生核插件 pyexpat.pil（2026-12-03 网络标准库轮：xml 底座）----
 # 来源 third_party/expat（CPython 3.15.2 Modules/expat），MANIFEST 锁定；
 # 源集与 CPython PCbuild/pyexpat.vcxproj 一致（xcs/xmlparse/xmlrole/xmltok）。
@@ -413,4 +437,4 @@ done
 # C++ 插件门禁：仅含公共 ABI 头 + 可选薄封装 pylua_ext.hpp
 # （PinGuard / RootScope / IterGuard / RawBufOwner / CxxGuard 与 getiter/iternext 槽）
 "$CXX" $CXXFLAGS -shared -fPIC -Isrc tests/ext/testcxx.cpp -o build/testcxx.pil
-echo "== OK: pylua/pyluac/tests/testext.pil + build/testcxx.pil + Lib/_ctypes.pil + Lib/_complex.pil + Lib/_hashlib.pil + Lib/_aes_gcm_siv.pil + Lib/_socket.pil + Lib/_ssl.pil + Lib/pyexpat.pil + Lib/_sqlite3.pil + libpylua.a + $DYLIB + embed-kit =="
+echo "== OK: pylua/pyluac/tests/testext.pil + build/testcxx.pil + Lib/_ctypes.pil + Lib/_complex.pil + Lib/_hashlib.pil + Lib/_aes_gcm_siv.pil + Lib/_socket.pil + Lib/_ssl.pil + Lib/pyexpat.pil + Lib/_sqlite3.pil + Lib/_mariadb.pil + libpylua.a + $DYLIB + embed-kit =="
