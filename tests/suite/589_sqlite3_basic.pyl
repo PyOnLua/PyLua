@@ -1,5 +1,6 @@
 # 589_sqlite3_basic — SQLite 驱动基础形状：:memory: CRUD、fetch*、description、
-# rowcount/lastrowid、游标关闭/迭代。输出与 CPython 3.12+ sqlite3 对拍（同一脚本）。
+# rowcount/lastrowid、游标关闭/迭代。输出录制于 CPython 3.12.8；与 CPython 3.15.2 的差异
+# （fetchmany 0/负值两行）见 docs/已知问题.md §3.3。
 import sqlite3
 from dbapi_compliance import attempt, section
 

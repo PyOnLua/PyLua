@@ -9,6 +9,7 @@
 > 前置依赖已落地：插件 ABI v5（[ABI-v5扩展计划.md](ABI-v5扩展计划.md)，2026-12-04）。
 > 适用范围：公共 DB-API 2.0 抽象层 + 首个 SQLite 驱动；MySQL/PostgreSQL/ODBC 只留扩展点。
 > 本轮后端决策：**运行期动态加载系统 SQLite**（Windows `winsqlite3.dll` / `sqlite3.dll`，POSIX `libsqlite3`），不 vendor SQLite 源码。
+> 对齐基线：**CPython 3.15.2**（2026-12-04 由 3.12.8 上调；口径为主要接口兼容、不要求行为逐项一致，差异见[已知问题](已知问题.md) §3.3）。
 
 ---
 
@@ -261,6 +262,8 @@ SQLite 专有常量（至少）：
 - `execute/executemany/executescript` 快捷方式；
 - `__enter__` 返回自身，`__exit__` 正常提交、异常回滚。
 
+**实施备注（相对 CPython 3.15.2）**：未提供 `autocommit` 可读写属性（CPython 3.12+ 有；本仓只在 `connect(autocommit=...)` 生效，读 `conn.autocommit` 报 `AttributeError`）；`cursor(factory)` 的本仓约定是 `factory(Cursor) -> 类`，CPython 为 `factory(connection) -> 游标实例`，故 `conn.cursor(MyCursor)` 在本仓不可用。
+
 ### 4.3 `Cursor`
 
 持有当前语句状态与 `_db`；实现：
@@ -283,16 +286,20 @@ SQLite 专有常量（至少）：
 - `keys()`、`__len__`、`__iter__`、`__eq__`、`__hash__`；
 - `row_factory(cursor, row)` 的默认值为 `None`（返回 tuple）。
 
+**实施备注（相对 CPython 3.15.2）**：`keys()` 返回转为小写后的列名（CPython 保留原始大小写）；`__eq__/__hash__` 只比较值元组（CPython 连同 description 的列名一起比较）。
+
 ### 4.5 参数绑定
 
 脚本层把参数规范化后交给原生：
 
-- 序列（tuple/list/自定义序列）→ 位置值列表；
-- `dict`（含子类）→ `[[name, value], ...]` 对列表；
+- 序列（仅 tuple/list）→ 逐值规范化后的 list，按位置绑定；
+- `dict`（含子类）→ 逐值规范化后的 dict 原样传给原生，原生按 `sqlite3_bind_parameter_name` 查键；
 - `None` 显式传入 → `ProgrammingError("parameters are of unsupported type")`；
-- 绑定值类型：`None/int/float/str/bytes`（含 `bytearray/memoryview` 转 bytes）；
+- 绑定值类型：`None/int/float/str/bytes`（含 `bool→int`、`bytearray/memoryview` 转 bytes）；
 - 超出 int64 抛 `OverflowError`；
 - 参数数量/命名不匹配由原生返回错误，脚本转 `ProgrammingError`。
+
+**实施备注（相对 CPython 3.15.2）**：非 list/tuple 的序列（如 `range`、自定义序列）本仓报 `parameters are of unsupported type`（CPython 接受任意序列）；命名占位符配序列参数本仓按位置绑定（CPython 3.14 起抛 `ProgrammingError`）。
 
 ---
 
@@ -429,6 +436,8 @@ pyl_value pyl_module__sqlite3(const pyl_ApiV1* api, pyl_vm* vm, ...);
 | **P2/SQLite 专有** | `backup`、UDF/聚合/窗口、`blobopen`、`serialize/deserialize`、`setlimit/getconfig`、authorizer/trace/progress、`load_extension`、`complete_statement`、SQLite 错误码常量全集 |
 | **不承诺** | `format/pyformat` 插值、`callproc`、`nextset`、`scroll`、`Decimal` 自动适配、跨数据库 SQL 方言统一 |
 
+**兼容口径（2026-12-04）**：以 CPython 3.15.2 为语义基线，只要求**主要接口兼容**——模块可导入、常用 API 存在且签名一致、按 CPython 写法可调用；不要求行为逐项一致。已对齐：`connect`（含 `autocommit=`/`factory=`/`uri=`）、`Connection` 的 `cursor/commit/rollback/close/execute/executemany/executescript` 与上下文管理器、`isolation_level/in_transaction/total_changes/row_factory/text_factory`、`Cursor` 的 `execute/executemany/executescript/fetchone/fetchmany/fetchall/close/setinputsizes/setoutputsize` 与迭代、`Row`、异常层级与 `sqlite_errorcode/sqlite_errorname`。未对齐的接口缺口（`Connection.autocommit` 属性、`cursor(factory)` 约定、P2 面）与行为差异逐条见[已知问题](已知问题.md) §3.3。
+
 ---
 
 ## 7. 错误映射
@@ -447,6 +456,8 @@ pyl_value pyl_module__sqlite3(const pyl_ApiV1* api, pyl_vm* vm, ...);
 | 其他 | `DatabaseError` |
 
 驱动自身错误（关闭连接/游标、参数数量/命名不匹配、多语句、不支持类型、只读语句 `executemany`）→ `ProgrammingError`。SQL 语法错误是 `OperationalError`（CPython 同）。
+
+**实施备注（相对 CPython 3.15.2）**：代码兜底为 `OperationalError`（`sqlite_core.c` `exc_class_for` 的 `default` 分支），即上表“其他”一行（`SQLITE_NOLFS/AUTH/FORMAT/NOTADB/NOTICE/WARNING` 等未列明主码）本仓实际抛 `OperationalError`，CPython 与上表为 `DatabaseError`；`sqlite_errorname` 只覆盖主码与约束扩展码，其余为 `SQLITE_UNKNOWN_ERROR`（CPython 覆盖全部扩展码，未知为 `unknown`）。见[已知问题](已知问题.md) §3.3。
 
 `sqlite_errorcode` 使用扩展码，`sqlite_errorname` 查表；P1 实现。
 
@@ -469,8 +480,11 @@ pyl_value pyl_module__sqlite3(const pyl_ApiV1* api, pyl_vm* vm, ...);
      `factory`/`uri`、`Binary`/`Row` 语义），不与 CPython 对拍；
    - `593_pkg_layout.pyl`（包布局追加）：`db`/`debugger` 包与顶层 shim 的类同一性、
      父包属性、`__module__` 取值。
-   589–591 的确定性输出与本机 CPython 3.12.8 `sqlite3` 逐字节对拍（文案与
-   异常类型同）；SQLite 版本差异只体现在 `sqlite_version`，用例不打印版本号。
+     589–591 的确定性输出录制于 CPython 3.12.8，2026-12-04 用 CPython 3.15.2 复核：
+     590/591 逐字节一致；589 除 `fetchmany 0`/`fetchmany neg` 两行外一致（CPython 3.15
+     起 `fetchmany(0)` 返回 `[]`、负值抛 `ValueError`，本仓保留 3.12 语义，见
+     [已知问题](已知问题.md) §3.3）。SQLite 版本差异只体现在 `sqlite_version`，
+     用例不打印版本号。
 5. **文档与构建同步**：`docs/标准库说明.md`、`docs/已知问题.md`、`docs/Python兼容路线图.md`；注明动态后端、平台差异、无 embed `.pil`、P0/P1 边界。
 6. **提交边界**（实际执行）：按功能拆 4 个提交——公共层+前端脚本、原生低层+构建接线、
    用例与对拍基线、文档同步；只 stage DB 相关文件。

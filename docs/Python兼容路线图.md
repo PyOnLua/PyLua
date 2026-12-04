@@ -161,7 +161,7 @@
 - **序列化**：`serialize` 为唯一底座（容器/bigint/bytes/Decimal/实例/循环引用；无协议版本参数）；**不实现 pickle/marshal**；未来如需要仅做 `serialize` 薄封装。
 - **暂缓**：`tarfile`。
 - **已完成（2026-12-03）**：`urllib/http/email/xml/ipaddress/socketserver/ssl` 与 `_socket.pil`、`pyexpat.pil`、`_ssl.pil`（详见 `已知问题.md` §3.3 与 `标准库说明.md`）。
-- **以后做**：`sqlite3/dbm/shelve`（需 C，单独立项）、`bz2/lzma`（需 C）。
+- **以后做**：`dbm/shelve`（需 C，单独立项；`sqlite3` 已于 Phase F 落地）、`bz2/lzma`（需 C）。
 - **明确不做**：`threading/_thread/queue/multiprocessing/concurrent.futures` 兼容层（保留现有 `threads` 多 VM 模型）、GUI（`tkinter/turtle/curses`）、`pip/venv/ensurepip` 安装链、CPython `.pyd` 扩展 ABI。
 - **只做接口桩**：`ast/dis/tokenize/symtable` 与自研字节码强绑定，提供接口存在性并在文档标注不可用细节。
 
@@ -205,6 +205,7 @@ PEP 249 公共层 `stdlib/db/dbapi/__init__.pyl`（异常层级/类型对象/`Co
 `PreparedStatementBase` 与异步基类）与 `stdlib/db/dbapi/ext_conn.pyl`（`Timeout`/`RetryPolicy`）；SQLite 驱动已接线
 `Row` 与 `Connection.transaction()`。设计见 [DB-API设计](DB-API设计.md)；偏差见[已知问题](已知问题.md) §3.3。
 顶层 `stdlib/dbapi.pyl` / `stdlib/sqlite3.pyl` 为兼容 shim（`import dbapi/sqlite3` 不变）。
+语义基线上调 CPython 3.15.2（2026-12-04）：口径为主要接口兼容，未对齐的接口缺口与行为差异见[已知问题](已知问题.md) §3.3。
 后续：可插的 vendored SQLite 后端、MySQL/PostgreSQL 驱动（复用 `db.dbapi` 公共层）、类型转换器与
 `backup`/`blobopen`/`serialize` 等 P2 面。
 

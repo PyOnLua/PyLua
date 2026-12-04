@@ -1,5 +1,6 @@
 # 591_sqlite3_errors — 错误映射：SQL 语法/约束/绑定/关闭/多语句/executemany 只读，
-# 以及异常对象上的 sqlite_errorcode / sqlite_errorname。输出与 CPython sqlite3 对拍。
+# 以及异常对象上的 sqlite_errorcode / sqlite_errorname。输出与 CPython 3.15.2 sqlite3
+# 逐字节一致（2026-12-04 复核）。
 import sqlite3
 from dbapi_compliance import expect_raises, section
 
