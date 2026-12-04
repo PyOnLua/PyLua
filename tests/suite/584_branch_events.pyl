@@ -1,0 +1,42 @@
+# 584: 循环/比较分支事件：FORITER/FORLOOP 体与耗尽方向、FCMP 真值跳过 JMP
+import sys
+m = sys.monitoring
+cnt = {'loop': 0, 'iter_loop': 0, 'cmp': 0}
+dest_ok = [True]
+m.use_tool_id(m.COVERAGE_ID, 'br')
+def on_branch(code, off, dest):
+    name = code.co_name
+    if name in cnt:
+        cnt[name] += 1
+    if dest < 0:
+        dest_ok[0] = False
+m.register_callback(m.COVERAGE_ID, m.events.BRANCH_LEFT, on_branch)
+m.register_callback(m.COVERAGE_ID, m.events.BRANCH_RIGHT, on_branch)
+m.set_events(m.COVERAGE_ID, int(m.events.BRANCH))
+
+def loop(n):
+    s = 0
+    for i in range(n):
+        s += i
+    return s
+
+print('loop', loop(3) == 3, cnt['loop'] >= 3)
+
+def iter_loop():
+    s = 0
+    for x in [1, 2, 3]:
+        s += x
+    return s
+
+print('iter', iter_loop() == 6, cnt['iter_loop'] >= 3)
+
+def cmp(a, b):
+    if a < b:
+        return 1
+    return 0
+
+print('cmp', cmp(1, 2), cmp(2, 1))
+print('cmp_branch', cnt['cmp'] >= 1)
+print('dest_ok', dest_ok[0])
+m.set_events(m.COVERAGE_ID, 0)
+m.free_tool_id(m.COVERAGE_ID)

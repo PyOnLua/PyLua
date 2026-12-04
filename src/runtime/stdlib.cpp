@@ -736,28 +736,10 @@ static Value sy_exit(VM& vm, uint32_t args_base, int nargs, Dict*) {
   pyl_throw_system_exit(vm, ap, nargs >= 1 ? 1u : 0u);
 }
 
-// 帧遍历：depth=0 为调用者本帧；跨协程沿 co->prev 上溯（_getframemodulename / _getframeinfo 共用）
-static CallInfo* frame_at_depth(VM& vm, int64_t depth) {
-  Coroutine* co = vm.co;
-  CallInfo* ci = co->ci;
-  while (depth-- > 0 && ci) {
-    // 下一帧：本协程内的上一帧
-    if (ci->prev && ci->prev != &co->base_ci) {
-      ci = ci->prev;
-    } else if (co->prev && co->prev->ci && co->prev->ci != &co->prev->base_ci) {
-      co = co->prev;
-      ci = co->ci;
-    } else {
-      ci = nullptr;
-    }
-  }
-  return ci;
-}
-
 // sys.audit：CPython 审计钩子；本仓无钩子，接口桩（http.client 等调用）
 static Value sy_audit(VM&, uint32_t, int, Dict*) { return VAL_NONE; }
 
-// sys._getframemodulename(depth)（typing 轮 3d-4；CPython 同型）
+// sys._getframemodulename(depth)：走 Frame 实现（f_globals['__name__']；越界/无帧仍返回 None）
 static Value sy_getframemodulename(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs > 1)
     pyl_error(vm, EXC_TYPE, "_getframemodulename() takes at most 1 argument (%d given)", nargs);
@@ -767,21 +749,19 @@ static Value sy_getframemodulename(VM& vm, uint32_t args_base, int nargs, Dict*)
     if (v_is_double(dv) || !v_as_int64(vm, dv, &depth))
       pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer", pyl_type_name(vm, dv));
   }
-  CallInfo* ci = frame_at_depth(vm, depth);
-  if (!ci || ci == &vm.co->base_ci || !ci->func) return VAL_NONE;
-  Value fv = *ci->func;
-  if (!(v_is_ptr(fv) && v_ptr(fv)->tt == T_FUNCTION)) return VAL_NONE;
-  Function* fn = (Function*)v_ptr(fv);
-  Value ev = fn->nupvals > 0 && fn->upvals[0] ? *fn->upvals[0]->slot : VAL_NONE;
-  if (v_is_ptr(ev) && v_ptr(ev)->tt == T_DICT) {
+  Value fv = mon_frame_at_depth(vm, depth);
+  if (!v_is_ptr(fv)) return VAL_NONE;
+  Value gv;
+  if (!mon_frame_getattr(vm, (FrameObj*)v_ptr(fv), pyl_str_c(vm, "f_globals"), &gv)) return VAL_NONE;
+  if (v_is_ptr(gv) && v_ptr(gv)->tt == T_DICT) {
     Value mn;
-    if (dict_get_str(vm, (Dict*)v_ptr(ev), pyl_str_c(vm, "__name__"), &mn)) return mn;
+    if (dict_get_str(vm, (Dict*)v_ptr(gv), pyl_str_c(vm, "__name__"), &mn)) return mn;
   }
   return VAL_NONE;
 }
 
 // sys._getframeinfo(depth=0) → (filename, lineno, funcname, module)
-// Phase C 扩展（非 CPython API）：仅暴露 warnings/logging 需要的调用点信息，不建帧对象。
+// Phase C 扩展（非 CPython API）；调试体系轮起走 Frame 实现，输出口径不变。
 static Value sy_getframeinfo(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs > 1)
     pyl_error(vm, EXC_TYPE, "_getframeinfo() takes at most 1 argument (%d given)", nargs);
@@ -791,25 +771,24 @@ static Value sy_getframeinfo(VM& vm, uint32_t args_base, int nargs, Dict*) {
     if (v_is_double(dv) || !v_as_int64(vm, dv, &depth))
       pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer", pyl_type_name(vm, dv));
   }
-  CallInfo* ci = frame_at_depth(vm, depth);
-  if (!ci || ci == &vm.co->base_ci || !ci->func || !ci->proto) return VAL_NONE;
-  Value fv = *ci->func;
-  if (!(v_is_ptr(fv) && v_ptr(fv)->tt == T_FUNCTION)) return VAL_NONE;
-  Function* fn = (Function*)v_ptr(fv);
-  Proto* p = ci->proto;
+  Value fv = mon_frame_at_depth(vm, depth);
+  if (!v_is_ptr(fv)) return VAL_NONE;
+  FrameObj* f = (FrameObj*)v_ptr(fv);
+  if (!f->proto) return VAL_NONE;
+  Proto* p = f->proto;
+  Value lv;
   uint32_t lineno = 0;
-  if (ci->saved_pc && p->code && ci->saved_pc > p->code) {
-    uint32_t fault = (uint32_t)(ci->saved_pc - p->code) - 1;
-    if (fault < p->ncode) lineno = p->lines[fault];
-  }
+  if (mon_frame_getattr(vm, f, pyl_str_c(vm, "f_lineno"), &lv) && v_is_int(lv))
+    lineno = (uint32_t)v_int(lv);
   Value vals[4];
   vals[0] = p->source ? v_ptrv(p->source) : VAL_NONE;
   vals[1] = pyl_int(vm, (int64_t)lineno);
   vals[2] = p->name ? v_ptrv(p->name) : VAL_NONE;
-  Value ev = fn->nupvals > 0 && fn->upvals[0] ? *fn->upvals[0]->slot : VAL_NONE;
+  Value gv = VAL_NONE;
   Value mn = VAL_NONE;
-  if (v_is_ptr(ev) && v_ptr(ev)->tt == T_DICT)
-    dict_get_str(vm, (Dict*)v_ptr(ev), pyl_str_c(vm, "__name__"), &mn);
+  if (mon_frame_getattr(vm, f, pyl_str_c(vm, "f_globals"), &gv) && v_is_ptr(gv) &&
+      v_ptr(gv)->tt == T_DICT)
+    dict_get_str(vm, (Dict*)v_ptr(gv), pyl_str_c(vm, "__name__"), &mn);
   vals[3] = mn;
   return v_ptrv(pyl_new_tuple(vm, vals, 4));
 }

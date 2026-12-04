@@ -644,6 +644,8 @@ void mon_exception_handled(VM& vm, CallInfo* ci, uint32_t off) {
 void mon_stop_iteration(VM& vm, Proto* p, uint32_t off, Value value) {
   MonitorState* m = vm.mon;
   if (!m || !m->active || !p) return;
+  // 同一个耗尽出口也是循环条件分支（落向后继 JMP 的 exit 方向）
+  mon_branch_event(vm, p, off, off + 1, false);
   Value extra[1] = {value};
   Value second = pyl_int(vm, (int64_t)off);
   mon_dispatch(vm, MEV_STOP_ITERATION, p, vm.co->ci, second, extra, 1, off, true);
