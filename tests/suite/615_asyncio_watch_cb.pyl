@@ -1,0 +1,78 @@
+# 615_asyncio_watch_cb — v6 就绪回调（aio_watch_cb）与无回调登记的一次性语义。
+# 覆盖：回调在事件循环线程执行、token 经 arg(0) 送达、回调内可 unwatch；
+# aio_watch 无回调默认 one-shot（就绪一次自动摘除，插件无消费者时不空转）；
+# PYL_AIO_LEVEL 保持登记、需显式 unwatch。
+import asyncio
+import socket
+
+_f = loadlib("build/testext.pil", "pyl_module_testext")
+testext = _f()
+
+
+def pair():
+    a, b = socket.socketpair()
+    a.setblocking(False)
+    b.setblocking(False)
+    return a, b
+
+
+async def main():
+    loop = asyncio.get_running_loop()
+    print('slots', testext.v6_slots())
+
+    # 1) 回调登记：数据到达 → 回调在循环线程执行 → 脚本 Future 完成；回调内摘登记
+    probe = testext.v6_probe()
+    a, b = pair()
+    fut = loop.create_future()
+
+    def on_ready(tok):
+        data = a.recv(8)
+        testext.v6_unwatch(a.fileno(), 1, 7101)
+        if not fut.done():
+            fut.set_result((tok, data))
+
+    probe.set_cb(on_ready)
+    print('arm', probe.arm(a.fileno(), 7101))
+    b.sendall(b'hi')
+    tok, data = await asyncio.wait_for(fut, 2.0)
+    print('fired', probe.fires, tok, data)
+    print('unwatch', testext.v6_unwatch(a.fileno(), 1, 7101))
+    a.close()
+    b.close()
+
+    # 2) 无回调登记默认 one-shot：就绪一次后登记自动消失
+    p0 = __aio_pending()
+    c, d = pair()
+    print('oneshot-watch', testext.v6_watch(c.fileno(), 1, 7201), __aio_pending() - p0)
+    d.sendall(b'x')
+    await asyncio.sleep(0.02)
+    print('oneshot-gone', __aio_pending() == p0)
+    print('oneshot-read', c.recv(8))
+    c.close()
+    d.close()
+
+    # 3) PYL_AIO_LEVEL：保持登记，需显式 unwatch
+    p0 = __aio_pending()
+    e, f = pair()
+    print('level-watch', testext.v6_watch_flags(e.fileno(), 1, 7301, 2), __aio_pending() - p0)
+    print('level-still', __aio_pending() - p0)
+    print('level-unwatch', testext.v6_unwatch(e.fileno(), 1, 7301), __aio_pending() - p0)
+    e.close()
+    f.close()
+
+    # 4) owner 回收：回调登记随对象 GC 自动摘除
+    p0 = __aio_pending()
+    g = testext.v6_probe()
+    h, k = pair()
+    print('owner-arm', g.arm(h.fileno(), 7401), __aio_pending() - p0)
+    del g
+    import gc
+    gc.collect()
+    gc.collect()
+    print('owner-gone', __aio_pending() == p0)
+    h.close()
+    k.close()
+
+
+asyncio.run(main())
+print('done')

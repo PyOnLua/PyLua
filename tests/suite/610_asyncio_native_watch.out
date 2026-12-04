@@ -1,4 +1,4 @@
-slots 16
+slots 17
 watch 0 1
 unwatch 0 0
 unwatch-again -1
@@ -8,5 +8,5 @@ many-read b'x'
 owner-watch 0 1
 owner-released True
 coexist-watch 0
-coexist-read b'co' 0
+coexist-read b'co' -1
 done

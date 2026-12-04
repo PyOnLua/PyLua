@@ -715,6 +715,7 @@ static pyl_value f_v6_slots(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   n += api->isinstance != NULL;
   n += api->plugin_self != NULL;
   n += api->type_name != NULL;
+  n += api->aio_watch_cb != NULL;
   return api->new_int(vm, n);
 }
 
@@ -728,6 +729,19 @@ static pyl_value f_v6_watch(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   long long tok = api->as_int(vm, api->arg(vm, 2), &o3);
   if (!o1 || !o2 || !o3) api->raise(vm, "v6_watch: int args required");
   return api->new_int(vm, api->aio_watch(vm, NULL, (int)fd, (uint32_t)mask, tok, 0));
+}
+
+static pyl_value f_v6_watch_flags(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                                  int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  if (nargs != 4) api->raise(vm, "v6_watch_flags expects (fd, mask, token, flags)");
+  int o1 = 0, o2 = 0, o3 = 0, o4 = 0;
+  long long fd = api->as_int(vm, api->arg(vm, 0), &o1);
+  long long mask = api->as_int(vm, api->arg(vm, 1), &o2);
+  long long tok = api->as_int(vm, api->arg(vm, 2), &o3);
+  long long fl = api->as_int(vm, api->arg(vm, 3), &o4);
+  if (!o1 || !o2 || !o3 || !o4) api->raise(vm, "v6_watch_flags: int args required");
+  return api->new_int(vm, api->aio_watch(vm, NULL, (int)fd, (uint32_t)mask, tok, (uint32_t)fl));
 }
 
 static pyl_value f_v6_unwatch(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
@@ -844,12 +858,28 @@ static pyl_value f_v6_type_name(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   return api->new_str(vm, n, strlen(n));
 }
 
-// --- PostProbe：跨线程 aio_post + aio_wake（完成回调在循环线程执行） ---
+// --- PostProbe：跨线程 aio_post + aio_wake（完成回调在循环线程执行）；
+//     同对象兼作 aio_watch_cb 的就绪回调载体 ---
 typedef struct {
   pyl_value cb;
   int pin;
   int posts;
+  int fires;
 } PostProbe;
+
+// 就绪回调（循环线程）：arg(0) = token
+static pyl_value watch_fire_cb(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                               int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)kw;
+  PostProbe* p = (PostProbe*)user;
+  p->fires++;
+  if (p->pin > 0) {
+    int err = 0;
+    pyl_value tok = nargs > 0 ? api->arg(vm, 0) : PYL_NONE;
+    api->pcall(vm, p->cb, &tok, 1, &err);
+  }
+  return PYL_NONE;
+}
 
 static pyl_value post_cb(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                          int nargs, pyl_kw* kw, void* user) {
@@ -957,13 +987,29 @@ static pyl_value postprobe_watch(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   return api->new_int(vm, api->aio_watch(vm, p, (int)fd, (uint32_t)mask, tok, 0));
 }
 
+// aio_watch_cb：就绪回调在循环线程执行（默认电平触发；回调里可 unwatch/消费）
+static pyl_value postprobe_arm(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                               int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)kw;
+  PostProbe* p = (PostProbe*)user;
+  if (nargs != 2) api->raise(vm, "arm expects (fd, token)");
+  int o1 = 0, o2 = 0;
+  long long fd = api->as_int(vm, api->arg(vm, 0), &o1);
+  long long tok = api->as_int(vm, api->arg(vm, 1), &o2);
+  if (!o1 || !o2) api->raise(vm, "arm: int args required");
+  return api->new_int(vm, api->aio_watch_cb(vm, p, (int)fd, PYL_AIO_READ, tok, 0,
+                                            watch_fire_cb, p));
+}
+
 static pyl_value postprobe_getattr(const pyl_ApiV1* api, pyl_vm* vm, void* self,
                                    const char* name, int* err) {
   PostProbe* p = (PostProbe*)self;
   if (strcmp(name, "set_cb") == 0) return api->new_function(vm, postprobe_setcb, self);
   if (strcmp(name, "post_after") == 0) return api->new_function(vm, postprobe_post, self);
   if (strcmp(name, "watch") == 0) return api->new_function(vm, postprobe_watch, self);
+  if (strcmp(name, "arm") == 0) return api->new_function(vm, postprobe_arm, self);
   if (strcmp(name, "posts") == 0) return api->new_int(vm, p->posts);
+  if (strcmp(name, "fires") == 0) return api->new_int(vm, p->fires);
   if (strcmp(name, "me") == 0) return api->self_value(vm);
   *err = 1;
   return PYL_NONE;
@@ -982,6 +1028,7 @@ static pyl_value f_v6_probe(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   p->cb = PYL_NONE;
   p->pin = 0;
   p->posts = 0;
+  p->fires = 0;
   return api->new_object(vm, &g_probe_hooks, p);
 }
 
@@ -1032,6 +1079,7 @@ pyl_value pyl_module_testext(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   // ---- v6 ----
   api->module_set(vm, m, "v6_slots", api->new_function(vm, f_v6_slots, NULL));
   api->module_set(vm, m, "v6_watch", api->new_function(vm, f_v6_watch, NULL));
+  api->module_set(vm, m, "v6_watch_flags", api->new_function(vm, f_v6_watch_flags, NULL));
   api->module_set(vm, m, "v6_unwatch", api->new_function(vm, f_v6_unwatch, NULL));
   api->module_set(vm, m, "v6_selfbox", api->new_function(vm, f_v6_selfbox, NULL));
   api->module_set(vm, m, "v6_self_outside", api->new_function(vm, f_v6_self_outside, NULL));
