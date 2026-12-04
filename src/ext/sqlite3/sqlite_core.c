@@ -1110,6 +1110,7 @@ static pyl_value conn_exec(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
   if (nargs < 1 || api->type(vm, api->arg(vm, 0)) != PYL_T_STR) api->raise(vm, "_sqlite3: exec(sql)");
   sql = api->str_data(vm, api->arg(vm, 0), &n);
   if (!sql) api->raise(vm, "_sqlite3: exec(sql)");
+  if (n > (size_t)INT_MAX) raise_prog(api, vm, "SQL statement too large");
   rc = exec_sql(c->db, sql, (int)n);
   if (rc != SQL_OK) raise_sqlite(api, vm, c, rc);
   return PYL_NONE;
