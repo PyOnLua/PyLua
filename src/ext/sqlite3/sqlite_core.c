@@ -390,10 +390,12 @@ static void raise_sqlite(const pyl_ApiV1* api, pyl_vm* vm, Conn* c, int rc) {
   if (!msg) msg = g.errstr ? g.errstr(rc) : NULL;
   if (!msg) msg = "unknown SQLite error";
   {
-    // CPython 同：异常实例带 sqlite_errorcode（扩展码）/ sqlite_errorname
+    // CPython 同：异常实例带 sqlite_errorcode（扩展码）/ sqlite_errorname。
+    // MemoryError 是内建类（sqlite3 模块不导出），其余走 sqlite3 模块的动态属性。
     const char* cls = exc_class_for(primary);
+    const char* mod = strcmp(cls, "MemoryError") == 0 ? "builtins" : "sqlite3";
     int err = 0;
-    pyl_value exc = api->new_exception(vm, "sqlite3", cls, msg, &err);
+    pyl_value exc = api->new_exception(vm, mod, cls, msg, &err);
     if (!err) {
       const char* name = errorname_of(ext);
       int h = api->pin(vm, exc);
@@ -403,7 +405,7 @@ static void raise_sqlite(const pyl_ApiV1* api, pyl_vm* vm, Conn* c, int rc) {
       api->unpin(vm, h);
       api->raise_value(vm, exc);
     }
-    api->raise_exception(vm, "sqlite3", cls, msg);
+    api->raise_exception(vm, mod, cls, msg);
   }
 }
 
@@ -700,7 +702,11 @@ static pyl_value make_row(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu) {
   return row;
 }
 
-static int step_into_row(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value* out) {
+// 取一行：1 = 有行，0 = 耗尽，-1 = step 失败（*err_rc 为 SQLite 返回码）。
+// 失败不在此抛错：调用方可能持有 pin（fetch 循环），须先 unpin 再 raise_sqlite
+// （errmsg 在 unpin 前后一致——中间不调 SQLite）。
+static int step_into_row(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value* out,
+                         int* err_rc) {
   int rc;
   if (cu->done) {
     *out = PYL_NONE;
@@ -716,7 +722,7 @@ static int step_into_row(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value* o
     *out = PYL_NONE;
     return 0;
   }
-  raise_sqlite(api, vm, cu->conn, rc);
+  *err_rc = rc;
   return -1;
 }
 
@@ -905,7 +911,11 @@ static pyl_value cur_fetchone(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
   (void)kw;
   if (!cur_check_open(api, vm, cu)) return PYL_NONE;
   if (!cu->st) return PYL_NONE;
-  step_into_row(api, vm, cu, &out);
+  {
+    int err_rc = 0;
+    int r = step_into_row(api, vm, cu, &out, &err_rc);
+    if (r < 0) raise_sqlite(api, vm, cu->conn, err_rc);
+  }
   return out;
 }
 
@@ -925,10 +935,11 @@ static pyl_value cur_fetchmany(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, in
   if (cu->st) {
     for (i = 0; i < n; i++) {
       pyl_value row = PYL_NONE;
-      int r = step_into_row(api, vm, cu, &row);
+      int err_rc = 0;
+      int r = step_into_row(api, vm, cu, &row, &err_rc);
       if (r < 0) {
         api->unpin(vm, h);
-        return PYL_NONE;
+        raise_sqlite(api, vm, cu->conn, err_rc);
       }
       if (r == 0) break;
       api->list_push(vm, rows, row);
@@ -951,10 +962,11 @@ static pyl_value cur_fetchall(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
   h = api->pin(vm, rows);
   while (cu->st) {
     pyl_value row = PYL_NONE;
-    int r = step_into_row(api, vm, cu, &row);
+    int err_rc = 0;
+    int r = step_into_row(api, vm, cu, &row, &err_rc);
     if (r < 0) {
       api->unpin(vm, h);
-      return PYL_NONE;
+      raise_sqlite(api, vm, cu->conn, err_rc);
     }
     if (r == 0) break;
     api->list_push(vm, rows, row);
