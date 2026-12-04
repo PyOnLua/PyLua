@@ -1,0 +1,24 @@
+# mariadb.constants — 上游 MariaDB Connector/Python 1.1 的常量子包（同名同值）
+# ============================================================================
+# 子模块：CLIENT / CAPABILITY / CURSOR / FIELD_TYPE / FIELD_FLAG / INDICATOR /
+# STATUS / ERR / EXT_FIELD_TYPE / INFO / TPC_STATE。业务侧惯用写法：
+#     from mariadb.constants import CLIENT, FIELD_TYPE
+#     mariadb.constants.FIELD_TYPE.VARCHAR
+# ERR 由 tools/gen_mariadb_err.py 从 Connector/C 头文件生成，勿手改。
+# PyOnLua 的星号导入不按 __all__ 触发子模块导入，故这里显式导入各子模块
+# （把它们挂成包属性）；__all__ 与上游一致。
+
+import db.drivers.mariadb.constants.CLIENT  # noqa: E402
+import db.drivers.mariadb.constants.CAPABILITY  # noqa: E402
+import db.drivers.mariadb.constants.CURSOR  # noqa: E402
+import db.drivers.mariadb.constants.FIELD_TYPE  # noqa: E402
+import db.drivers.mariadb.constants.FIELD_FLAG  # noqa: E402
+import db.drivers.mariadb.constants.INDICATOR  # noqa: E402
+import db.drivers.mariadb.constants.STATUS  # noqa: E402
+import db.drivers.mariadb.constants.ERR  # noqa: E402
+import db.drivers.mariadb.constants.EXT_FIELD_TYPE  # noqa: E402
+import db.drivers.mariadb.constants.INFO  # noqa: E402
+import db.drivers.mariadb.constants.TPC_STATE  # noqa: E402
+
+__all__ = ["CLIENT", "CURSOR", "FIELD_TYPE", "FIELD_FLAG",
+           "INDICATOR", "STATUS", "ERR", "CAPABILITY"]

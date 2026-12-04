@@ -1,0 +1,359 @@
+# _sql -- 语句解析、参数归一与 URI 解析（连接/游标的内部公共件）
+# ============================================================================
+# parse_statement 是上游 mariadb_parser.c 的移植：扫描字符串字面量与三种注释，
+# 登记 ? / %s|%%d / %(name)s 占位符（后两种改写成 ?），不同风格不能混用。
+# 文本协议的字面量规则同上游 cursors._substitute_parameters；二进制协议把参数
+# 归一成原生层可识别的形状（日期时间类转成带标签的整数元组）。
+# ============================================================================
+
+import datetime
+import decimal
+
+from db.drivers.mariadb._base import NotSupportedError, ProgrammingError
+from db.drivers.mariadb.constants import INDICATOR
+
+# ---- 参数风格 ----
+PARAMSTYLE_QMARK = 1
+PARAMSTYLE_FORMAT = 2
+PARAMSTYLE_PYFORMAT = 3
+
+# ---- 命令类型（上游 cursors.py 同值）----
+SQL_NONE = 0
+SQL_INSERT = 1
+SQL_UPDATE = 2
+SQL_REPLACE = 3
+SQL_DELETE = 4
+SQL_CALL = 5
+SQL_DO = 6
+SQL_SELECT = 7
+SQL_OTHER = 255
+
+_WS = ' \t\n\r'
+_MIX = 'Mixing different parameter styles is not supported'
+_BINARY_COMMANDS = (('INSERT', 6, SQL_INSERT), ('UPDATE', 6, SQL_UPDATE),
+                    ('REPLACE', 7, SQL_REPLACE), ('DELETE', 6, SQL_DELETE),
+                    ('CALL', 4, SQL_CALL), ('DO', 2, SQL_DO))
+
+
+class ParseInfo():
+    """一条语句的解析结果。statement 是改写后的文本（占位符统一为 ?）。"""
+
+    def __init__(self):
+        self.statement = None
+        self.paramstyle = 0
+        self.paramlist = []  # 各 ? 在改写后语句里的偏移
+        self.keys = []       # pyformat 风格的键名
+        self.paramcount = 0
+        self.command = SQL_NONE
+
+
+def _version_digits(s, i):
+    """从 s[i] 起读版本数字（最多 6 位），返回 (数值, 读过的字符数)"""
+    ver = 0
+    n = 0
+    while i + n < len(s) and n < 6 and '0' <= s[i + n] <= '9':
+        ver = ver * 10 + ord(s[i + n]) - 48
+        n += 1
+    return ver, n
+
+
+def _keyword_at(s, i, n, kw, klen):
+    """s[i:] 是否以 kw 开头且其后紧跟空白（不区分大小写）"""
+    if n - i < klen + 1:
+        return False
+    if s[i:i + klen].upper() != kw:
+        return False
+    return s[i + klen] in _WS
+
+
+def parse_statement(statement, server_version=0):
+    """解析一条语句，返回 ParseInfo。改写只把 %s/%d/%(name)s 换成 ?，字面量与注释
+    原样保留（与上游一致：语句文本原样发给服务器，优化器提示等不受影响）。
+    server_version 用于判定 /*!NNNNN 与 /*M!NNNNN 版本注释是否生效——生效时其中的
+    内容照常解析（? 算参数），不生效时整段按注释跳过。"""
+    p = ParseInfo()
+    n = len(statement)
+    out = []
+    offset = 0            # 已输出的字符数 = 占位符在改写后语句里的位置
+    in_literal = ''       # 当前所在的引号（' " `）；空串 = 不在字面量里
+    lastchar = ''
+    in_comment = False    # /* ... */ 内（不生效的版本注释也算）
+    comment_eol = False   # # 或 -- 到行尾的注释内
+    i = 0
+
+    def emit(s):
+        nonlocal offset
+        out.append(s)
+        offset += len(s)
+
+    while i < n:
+        c = statement[i]
+        nxt = statement[i + 1] if i + 1 < n else ''
+        if in_comment:
+            if c == '*' and nxt == '/':
+                emit('*/')
+                in_comment = False
+                lastchar = '/'
+                i += 2
+            else:
+                emit(c)
+                lastchar = c
+                i += 1
+            continue
+        if comment_eol:
+            emit(c)
+            i += 1
+            if c == '\n':
+                comment_eol = False
+                lastchar = '\n'
+            else:
+                lastchar = c
+            continue
+        if in_literal:
+            emit(c)
+            if c == in_literal and (in_literal == '`' or lastchar != '\\'):
+                in_literal = ''
+            lastchar = c
+            i += 1
+            continue
+        # ---- 此起：不在注释里，也不在字面量里 ----
+        if c == "'" or c == '"' or c == '`':
+            in_literal = c
+        elif c == '/' and nxt == '*':
+            emit('/*')
+            i += 2
+            active = False
+            if i + 1 < n and statement[i] == 'M' and statement[i + 1] == '!':
+                emit('M!')
+                i += 2
+                ver, k = _version_digits(statement, i)
+                emit(statement[i:i + k])
+                i += k
+                active = (server_version == 0 or server_version >= ver)
+            elif i < n and statement[i] == '!':
+                emit('!')
+                i += 1
+                ver, k = _version_digits(statement, i)
+                emit(statement[i:i + k])
+                i += k
+                active = (server_version == 0 or server_version >= ver)
+            if active:
+                lastchar = statement[i - 1] if i > 0 else ''
+            else:
+                in_comment = True
+                lastchar = '*'
+            continue
+        elif c == '#':
+            emit(c)
+            comment_eol = True
+            lastchar = '#'
+            i += 1
+            continue
+        elif c == '-' and nxt == '-' and i + 2 < n and statement[i + 2].isspace():
+            emit('--')
+            i += 2
+            comment_eol = True
+            lastchar = ' '
+            continue
+        # ---- 占位符 ----
+        if c == '?':
+            if p.paramstyle and p.paramstyle != PARAMSTYLE_QMARK:
+                raise ProgrammingError(_MIX)
+            p.paramstyle = PARAMSTYLE_QMARK
+            p.paramlist.append(offset)
+            p.paramcount += 1
+            emit('?')
+            lastchar = '?'
+            i += 1
+            continue
+        if c == '%' and lastchar != '\\':
+            if nxt == 's' or nxt == 'd':
+                if p.paramstyle and p.paramstyle != PARAMSTYLE_FORMAT:
+                    raise ProgrammingError(_MIX)
+                p.paramstyle = PARAMSTYLE_FORMAT
+                p.paramlist.append(offset)
+                p.paramcount += 1
+                emit('?')
+                lastchar = '?'
+                i += 2
+                continue
+            if nxt == '(':
+                vend = statement.find(')s', i + 1)
+                if vend != -1:
+                    if p.paramstyle and p.paramstyle != PARAMSTYLE_PYFORMAT:
+                        raise ProgrammingError(_MIX)
+                    p.paramstyle = PARAMSTYLE_PYFORMAT
+                    p.paramlist.append(offset)
+                    p.paramcount += 1
+                    p.keys.append(statement[i + 2:vend])
+                    emit('?')
+                    lastchar = '?'
+                    i = vend + 2
+                    continue
+        # ---- 命令类型：只在首个被检视的位置判定（上游 check_keyword：其后须是空白）----
+        if p.command == SQL_NONE:
+            for kw, klen, cmd in _BINARY_COMMANDS:
+                if _keyword_at(statement, i, n, kw, klen):
+                    p.command = cmd
+                    break
+            if p.command == SQL_NONE:
+                p.command = SQL_OTHER
+        emit(c)
+        lastchar = c
+        i += 1
+    p.statement = ''.join(out)
+    return p
+
+
+# ---------------------------------------------------------------- 参数取值
+
+def check_decimal_parameter(val):
+    """上游 _check_decimal_parameter：float/Decimal 的 NaN 与无穷不受支持"""
+    if isinstance(val, float) and repr(val) in ('nan', 'inf', '-inf'):
+        raise NotSupportedError("Float value '" + repr(val) + "' is not supported.")
+    if isinstance(val, decimal.Decimal) and str(val) in ('NaN', 'sNaN', 'Infinity', '-Infinity'):
+        raise NotSupportedError("Decimal value '" + str(val) + "' is not supported.")
+
+
+def uses_binary_protocol(data):
+    """上游 _check_text_types：参数里有 bytes/bytearray/date（含 datetime）即强制走
+    二进制协议。文本/二进制的缺省另由命令类型决定（见 cursors.Cursor.execute）。"""
+    for val in data:
+        if type(val) is bytes or type(val) is bytearray or isinstance(val, datetime.date):
+            return True
+    return False
+
+
+def format_timedelta(val):
+    """timedelta → TIME 字面量 [-]H:MM:SS[.ffffff]。上游在文本协议下直接用 str(timedelta)，
+    MariaDB 解析不了（记入已知问题）；这里给可用的字面量。"""
+    total = (val.days * 86400 + val.seconds) * 1000000 + val.microseconds
+    neg = total < 0
+    if neg:
+        total = -total
+    secs = total // 1000000
+    hours = secs // 3600
+    rem = secs - hours * 3600
+    minutes = rem // 60
+    seconds = rem - minutes * 60
+    s = '%02d:%02d:%02d' % (hours, minutes, seconds)
+    if total % 1000000:
+        s += '.%06d' % (total % 1000000)
+    return ('-' if neg else '') + s
+
+
+def format_param(val, escape_string):
+    """文本协议的字面量（上游 _substitute_parameters 的取值规则）"""
+    if val is None:
+        return 'NULL'
+    if isinstance(val, INDICATOR.MrdbIndicator):
+        if val.indicator == 1:
+            return 'NULL'
+        if val.indicator == 2:
+            return 'DEFAULT'
+        raise ProgrammingError('Indicator not supported in text protocol')
+    if isinstance(val, (bool, int, float)):
+        return str(val)
+    if isinstance(val, datetime.timedelta):
+        return "'" + format_timedelta(val) + "'"
+    if isinstance(val, (bytes, bytearray)):
+        return "'" + escape_string(bytes(val).decode('latin1')) + "'"
+    if isinstance(val, memoryview):
+        return "'" + escape_string(val.tobytes().decode('latin1')) + "'"
+    return "'" + escape_string(str(val)) + "'"
+
+
+def substitute_parameters(sql, paramlist, values, escape_string):
+    """把值写进改写后语句的各个 ? 处。values 与 paramlist 一一对应。
+    返回 None 表示这一行应跳过（IGNORE_ROW）；IGNORE（沿用上一行的值）由调用方先行替换。"""
+    parts = []
+    last = len(sql)
+    for idx in range(len(paramlist) - 1, -1, -1):
+        val = values[idx]
+        if isinstance(val, INDICATOR.MrdbIndicator) and val.indicator == 4:
+            return None
+        ofs = paramlist[idx]
+        parts.append(sql[ofs + 1:last])
+        parts.append(format_param(val, escape_string))
+        last = ofs
+    parts.append(sql[:last])
+    parts.reverse()
+    return ''.join(parts)
+
+
+def normalize_param(val):
+    """二进制协议的参数归一：None/bool/int/float/str/bytes 原样，bytearray/memoryview →
+    bytes，datetime/date/time/timedelta → 带标签的整数元组，Decimal → 十进制文本。"""
+    t = type(val)
+    if val is None:
+        return None
+    if t is bool or t is int or t is float or t is str or t is bytes:
+        return val
+    if t is bytearray or t is memoryview:
+        return bytes(val)
+    if t is datetime.timedelta:
+        total = (val.days * 86400 + val.seconds) * 1000000 + val.microseconds
+        neg = total < 0
+        if neg:
+            total = -total
+        secs = total // 1000000
+        return ('time', 1 if neg else 0, secs // 3600, (secs % 3600) // 60, secs % 60,
+                total % 1000000)
+    if t is datetime.datetime:
+        return ('datetime', val.year, val.month, val.day, val.hour, val.minute, val.second,
+                val.microsecond)
+    if t is datetime.date:
+        return ('date', val.year, val.month, val.day)
+    if t is datetime.time:
+        return ('time', 0, val.hour, val.minute, val.second, val.microsecond)
+    if isinstance(val, decimal.Decimal):
+        return str(val)
+    raise TypeError('mariadb: unsupported parameter type ' + t.__name__)
+
+
+# ---------------------------------------------------------------- URI 连接串
+
+def _uri_value(s):
+    low = s.lower()
+    if low in ('true', 'on', 'yes'):
+        return True
+    if low in ('false', 'off', 'no'):
+        return False
+    try:
+        return int(s)
+    except ValueError:
+        pass
+    try:
+        return float(s)
+    except ValueError:
+        return s
+
+
+def parse_uri(uri):
+    """mariadb://[user[:password]@][host][:port][/database][?a=b&c=d] → 连接参数字典。
+    不是 mariadb:// 连接串返回 None。
+    urllib.parse 按需导入：只有用连接串时才需要它（内嵌构建不含 urllib 时其余功能照常）。"""
+    if not isinstance(uri, str) or not uri.lower().startswith('mariadb://'):
+        return None
+    try:
+        from urllib import parse as _urlparse
+    except ImportError:
+        raise ImportError('mariadb: connection URIs need the urllib.parse module')
+    sp = _urlparse.urlsplit(uri)
+    kw = {}
+    if sp.username is not None:
+        kw['user'] = _urlparse.unquote(sp.username)
+    if sp.password is not None:
+        kw['password'] = _urlparse.unquote(sp.password)
+    if sp.hostname:
+        kw['host'] = sp.hostname
+    if sp.port:
+        kw['port'] = sp.port
+    path = sp.path
+    if path.startswith('/'):
+        path = path[1:]
+    if path:
+        kw['database'] = _urlparse.unquote(path)
+    for key in _urlparse.parse_qs(sp.query):
+        kw[key] = _uri_value(_urlparse.parse_qs(sp.query)[key][0])
+    return kw

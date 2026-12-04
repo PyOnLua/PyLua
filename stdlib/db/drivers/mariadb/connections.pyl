@@ -1,0 +1,650 @@
+# connections -- Connection：MariaDB 连接对象（上游 mariadb.connections 同形）
+# ============================================================================
+# 连接的真实实现在原生对象 _mariadb.connection（外置 _mariadb.pil，运行期动态加载
+# MariaDB Connector/C）上；本类包一层给出上游的方法/属性名——注意上游的
+# server_name 是主机名、server_port 是端口、thread_id 是 connection_id 的别名。
+# 事务命令、XA(TPC)、show_warnings 等脚本层逻辑也在这里。
+# 连接 close 或被回收时由原生层关闭 MYSQL 并让全部结果/语句失效。
+# 设计见 docs/MariaDB驱动设计.md。
+# ============================================================================
+
+import datetime as _datetime
+import decimal as _decimal
+
+import _mariadb
+from db.drivers.mariadb._base import (
+    DataError, DatabaseError, Error, IntegrityError, InterfaceError, InternalError,
+    NotSupportedError, OperationalError, PoolError, ProgrammingError, Warning)
+from db.drivers.mariadb._sql import parse_uri
+from db.drivers.mariadb.constants import INFO, STATUS, TPC_STATE
+
+# 原生层取值时经 pcall 构造这几类脚本值（date/datetime/timedelta/Decimal）
+_mariadb.set_types(_datetime.date, _datetime.datetime, _datetime.timedelta, _decimal.Decimal)
+
+_DEFAULT_CHARSET = 'utf8mb4'
+_DEFAULT_COLLATION = 'utf8mb4_general_ci'
+_MAX_TPC_XID_SIZE = 64
+
+# 上游 dsn_keys：位置实参按此顺序对应关键字（dsn 居首，传入即报错）
+_DSN_KEYS = ('dsn', 'host', 'user', 'password', 'database', 'port', 'unix_socket',
+             'connect_timeout', 'read_timeout', 'write_timeout', 'local_infile', 'compress',
+             'init_command', 'default_file', 'default_group', 'ssl_key', 'ssl_ca', 'ssl_cert',
+             'ssl_crl', 'ssl_cipher', 'ssl_capath', 'ssl_crlpath', 'ssl_verify_cert', 'ssl',
+             'client_flag', 'pool_name', 'pool_size', 'pool_reset_connection', 'plugin_dir',
+             'username', 'db', 'passwd', 'status_callback', 'tls_version', 'tls_fp',
+             'tls_fp_list')
+_POOL_KEYWORDS = ('pool_name', 'pool_size', 'pool_reset_connection', 'pool_validation_interval')
+_CONN_ALIASES = (('username', 'user'), ('passwd', 'password'), ('db', 'database'))
+# 上游 _INT_KEYWORDS：必须是 int（bool 是 int 的子类，ssl=True 合法）
+_INT_KEYWORDS = ('port', 'connect_timeout', 'read_timeout', 'write_timeout', 'local_infile',
+                 'compress', 'ssl_verify_cert', 'ssl', 'client_flag', 'pool_size',
+                 'pool_reset_connection')
+# 原生层 connect() 认识的选项名
+_NATIVE_KEYS = ('host', 'user', 'password', 'db', 'unix_socket', 'port', 'client_flag',
+                'connect_timeout', 'read_timeout', 'write_timeout', 'protocol', 'local_infile',
+                'reconnect', 'ssl', 'ssl_verify_cert', 'read_only', 'max_allowed_packet',
+                'compress', 'init_command', 'default_file', 'default_group', 'plugin_dir',
+                'default_auth', 'server_public_key', 'ssl_key', 'ssl_cert', 'ssl_ca',
+                'ssl_capath', 'ssl_cipher', 'ssl_crl', 'ssl_crlpath', 'tls_version', 'tls_fp',
+                'tls_fp_list', 'charset')
+# 2.0 新增的连接级游标缺省：收下后由 cursor() 转给游标
+_CURSOR_DEFAULT_KEYS = ('binary', 'named_tuple', 'dictionary', 'native_object')
+
+# 类体里不能写 `Warning = Warning`（PyOnLua 类体作用域：同名右值会解析成未赋值局部），
+# 先取模块级别名再挂到类上
+_ExcWarning = Warning
+_ExcError = Error
+_ExcInterfaceError = InterfaceError
+_ExcDatabaseError = DatabaseError
+_ExcProgrammingError = ProgrammingError
+_ExcIntegrityError = IntegrityError
+_ExcNotSupportedError = NotSupportedError
+_ExcInternalError = InternalError
+_ExcOperationalError = OperationalError
+_ExcDataError = DataError
+_ExcPoolError = PoolError
+
+
+class xid(tuple):
+    """xid(format_id, global_transaction_id, branch_qualifier)：传给 tpc_*() 的事务 ID。
+    format_id 缺省 0 视为 1；两个 ID 字符串最长 64 个字符。"""
+
+    def __new__(cls, format_id, transaction_id, branch_qualifier):
+        if not isinstance(format_id, int):
+            raise ProgrammingError('argument 1 must be int, not %s'
+                                   % type(format_id).__name__)
+        if not isinstance(transaction_id, str):
+            raise ProgrammingError('argument 2 must be str, not %s'
+                                   % type(transaction_id).__name__)
+        if not isinstance(branch_qualifier, str):
+            raise ProgrammingError('argument 3 must be str, not %s'
+                                   % type(branch_qualifier).__name__)
+        if len(transaction_id) > _MAX_TPC_XID_SIZE:
+            raise ProgrammingError('Maximum length of transaction_id exceeded.')
+        if len(branch_qualifier) > _MAX_TPC_XID_SIZE:
+            raise ProgrammingError('Maximum length of branch_qualifier exceeded.')
+        if format_id == 0:
+            format_id = 1
+        # PyOnLua：内建子类里 super().__new__ 不可用，直接走 tuple.__new__
+        return tuple.__new__(cls, (format_id, transaction_id, branch_qualifier))
+
+
+_Xid = xid
+
+
+def _build_options(kwargs):
+    """校验连接参数并转成原生层 connect() 的 [名称, 值] 列表。
+    返回 (opts, autocommit, reconnect, converter, cursor_defaults)。
+    dsn → ProgrammingError；未知关键字 → TypeError（上游 PyArg 行为）。"""
+    kw = dict(kwargs)
+    cursor_defaults = {}
+    if 'dsn' in kw:
+        raise ProgrammingError('dsn keyword is not supported')
+    # ssl 传字典的兼容写法：映射到 ssl_* 并置 ssl=True
+    ssl = kw.get('ssl')
+    if isinstance(ssl, dict):
+        del kw['ssl']
+        for key in ('ca', 'cert', 'capath', 'key', 'cipher'):
+            if key in ssl:
+                kw['ssl_' + key] = ssl[key]
+        kw['ssl'] = True
+    for key in _INT_KEYWORDS:
+        if key in kw and not isinstance(kw[key], int):
+            raise ProgrammingError("Connection argument '%s' must be of type int, not %s"
+                                   % (key, type(kw[key]).__name__))
+    autocommit = bool(kw.pop('autocommit', False))
+    reconnect = kw.pop('reconnect', None)
+    if reconnect is None:
+        reconnect = kw.pop('auto_reconnect', False)
+    else:
+        kw.pop('auto_reconnect', None)
+    reconnect = bool(reconnect)
+    converter = kw.pop('converter', None)
+    # status_callback 需要 C 回调进 VM：不支持，收下即忽略（见 docs/已知问题.md）
+    kw.pop('status_callback', None)
+    for key in _POOL_KEYWORDS:
+        kw.pop(key, None)
+    for alias, key in _CONN_ALIASES:
+        if alias in kw:
+            if key not in kw:
+                kw[key] = kw.pop(alias)
+            else:
+                del kw[alias]
+    # 2.0 新增参数的映射
+    if 'use_ssl' in kw:
+        if 'ssl' not in kw:
+            kw['ssl'] = kw.pop('use_ssl')
+        else:
+            del kw['use_ssl']
+    if 'socket_timeout' in kw:
+        st = kw.pop('socket_timeout')
+        kw.setdefault('read_timeout', st)
+        kw.setdefault('write_timeout', st)
+    if 'query_timeout' in kw:
+        kw.setdefault('read_timeout', kw.pop('query_timeout'))
+    for key in _CURSOR_DEFAULT_KEYS:
+        if key in kw:
+            cursor_defaults[key] = bool(kw.pop(key))
+    for key in kw:
+        if key not in _NATIVE_KEYS and key != 'database':
+            raise TypeError("'%s' is an invalid keyword argument for this function" % key)
+    opts = []
+    for key in kw:
+        val = kw[key]
+        if val is None:
+            continue
+        # 原生层的整数型选项（local_infile/compress/ssl/read_only/client_flag…）一律收 0/1
+        if isinstance(val, bool):
+            val = 1 if val else 0
+        if key == 'database':
+            key = 'db'
+        opts.append([key, val])
+    opts.append(['autocommit', 1 if autocommit else 0])
+    return (opts, autocommit, reconnect, converter, cursor_defaults)
+
+
+class Connection():
+    """MariaDB Connector/Python Connection Object：到一个 MariaDB/MySQL 服务器的会话。
+    经 mariadb.connect() 创建。"""
+
+    Warning = _ExcWarning
+    Error = _ExcError
+    InterfaceError = _ExcInterfaceError
+    DatabaseError = _ExcDatabaseError
+    ProgrammingError = _ExcProgrammingError
+    IntegrityError = _ExcIntegrityError
+    NotSupportedError = _ExcNotSupportedError
+    InternalError = _ExcInternalError
+    OperationalError = _ExcOperationalError
+    PoolError = _ExcPoolError
+    DataError = _ExcDataError
+    xid = _Xid
+
+    # 类级缺省（上游是 C 层的只读成员，实例建立后以实例值为准）
+    _closed = False
+
+    def __init__(self, *args, **kwargs):
+        self._socket = None
+        self._used = 0
+        self._last_executed_statement = None
+        self._pending = None
+        self._pool = None            # 上游名 _Connection__pool（名称改写），归池时由池设置
+        self._last_used = 0
+        self.tpc_state = TPC_STATE.NONE
+        self._xid = None
+        self._closed = False
+        self._conn = None
+        self._charset = kwargs.get('charset') or _DEFAULT_CHARSET
+        # 位置实参按上游 dsn_keys 的顺序对应关键字
+        if args:
+            if len(args) > len(_DSN_KEYS):
+                raise TypeError('connect() takes at most %d positional arguments'
+                                % len(_DSN_KEYS))
+            for i in range(len(args)):
+                key = _DSN_KEYS[i]
+                if key not in kwargs:
+                    kwargs[key] = args[i]
+        self._dsn = dict(kwargs)
+        (opts, autocommit, reconnect, converter, cur_defaults) = _build_options(kwargs)
+        self._cursor_defaults = cur_defaults
+        self._converter = converter
+        self._conn = _mariadb.connect(opts)
+        self._tls = bool(self._conn.ssl_cipher)
+        self.autocommit = autocommit
+        self.auto_reconnect = reconnect
+
+    def _check_closed(self):
+        if self._closed:
+            raise ProgrammingError('Invalid connection or not connected')
+
+    # ---- 内部：发一条会话命令并读完响应（上游 _execute_command + _read_response）----
+    def _execute_command(self, stmt):
+        self._check_closed()
+        self._pending = self._conn.query(stmt, True)
+
+    def _read_response(self):
+        res = self._pending
+        self._pending = None
+        if res is not None:
+            res.close()
+
+    def _cmd(self, stmt):
+        self._execute_command(stmt)
+        self._read_response()
+
+    def cursor(self, cursorclass=None, **kwargs):
+        """返回一个新游标。cursorclass 缺省为 mariadb.Cursor；可选关键字：
+        buffered（缺省 True）、dictionary、named_tuple、cursor_type、prepared、binary。"""
+        self._check_closed()
+        if cursorclass is None:
+            from db.drivers.mariadb.cursors import Cursor as cursorclass
+        for key in self._cursor_defaults:
+            if key not in kwargs:
+                kwargs[key] = self._cursor_defaults[key]
+        return cursorclass(self, **kwargs)
+
+    def close(self):
+        if self._closed:
+            return
+        pool = self._pool
+        if pool is not None:
+            pool._close_connection(self)
+        else:
+            self._conn.close()
+            self._closed = True
+
+    def __enter__(self):
+        self._check_closed()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self._check_closed()
+        self.close()
+
+    def commit(self):
+        """提交当前事务。"""
+        self._check_closed()
+        if self.tpc_state > TPC_STATE.NONE:
+            raise ProgrammingError('commit() is not allowed if a TPC transaction is active')
+        self._cmd('COMMIT')
+
+    def rollback(self):
+        """回滚当前事务。"""
+        self._check_closed()
+        if self.tpc_state > TPC_STATE.NONE:
+            raise ProgrammingError('rollback() is not allowed if a TPC transaction is active')
+        self._cmd('ROLLBACK')
+
+    def kill(self, id):
+        """请服务器杀掉指定连接 id（SHOW PROCESSLIST 可查）。"""
+        self._check_closed()
+        if not isinstance(id, int):
+            raise ProgrammingError('id must be of type int.')
+        self._cmd('KILL %s' % id)
+
+    def begin(self):
+        """开始一个事务，之后用 commit()/rollback() 结束。"""
+        self._check_closed()
+        self._cmd('BEGIN')
+
+    def select_db(self, new_db):
+        """切换当前数据库。"""
+        self._check_closed()
+        self.database = new_db
+
+    def get_server_version(self):
+        """以 (主, 次, 修订) 元组返回服务器版本。"""
+        return self.server_version_info
+
+    def show_warnings(self):
+        """返回上一条语句的告警/备注行；没有告警返回 None。"""
+        self._check_closed()
+        if not self.warnings:
+            return None
+        from db.drivers.mariadb.cursors import Cursor
+        cursor = Cursor(self)
+        cursor.execute('SHOW WARNINGS')
+        ret = cursor.fetchall()
+        cursor.close()
+        return ret
+
+    # ---- 原生能力的直通 ----
+    def ping(self):
+        self._check_closed()
+        self._conn.ping()
+
+    def reconnect(self):
+        """重新连接。已有的预编译语句随之失效（上游同）。"""
+        self._check_closed()
+        self._conn.reconnect()
+        self._tls = bool(self._conn.ssl_cipher)
+
+    def reset(self):
+        """重置连接会话。已有的预编译语句随之失效（上游同）。"""
+        self._check_closed()
+        self._conn.reset()
+
+    def dump_debug_info(self):
+        self._check_closed()
+        self._conn.dump_debug_info()
+
+    def escape_string(self, value):
+        """按连接字符集与 sql_mode 转义字面量（str 进 str 出）。"""
+        self._check_closed()
+        return self._conn.escape_string(value)
+
+    def change_user(self, user, password=None, database=None):
+        """切换当前用户（可选同时改口令/默认库）。已有的预编译语句随之失效（上游同）。"""
+        self._check_closed()
+        self._conn.change_user(user, password, database)
+
+    # ---- XA 两阶段提交（DB-API 的 TPC 扩展）----
+    def tpc_begin(self, xid):
+        """以 xid 开始一个 TPC 事务；须在事务外调用。"""
+        self._check_closed()
+        if type(xid).__name__ != 'xid':
+            raise ProgrammingError('argument 1 must be xid not %s' % type(xid).__name__)
+        self._cmd("XA BEGIN '%s','%s',%s" % (xid[1], xid[2], xid[0]))
+        self.tpc_state = TPC_STATE.XID
+        self._xid = xid
+
+    def _tpc_reset(self):
+        self._xid = None
+        self.tpc_state = TPC_STATE.NONE
+
+    def tpc_commit(self, xid=None):
+        """提交 TPC 事务。未 prepare 过是一次性提交（ONE PHASE）；带 xid 调用用于恢复。"""
+        self._check_closed()
+        if not xid:
+            xid = self._xid
+        if self.tpc_state == TPC_STATE.NONE:
+            raise ProgrammingError('Transaction not started.')
+        if xid is None and self.tpc_state != TPC_STATE.PREPARE:
+            raise ProgrammingError('Transaction is not prepared.')
+        if xid and type(xid).__name__ != 'xid':
+            raise ProgrammingError('argument 1 must be xid not %s' % type(xid).__name__)
+        if self.tpc_state < TPC_STATE.PREPARE:
+            self._cmd("XA END '%s','%s',%s" % (xid[1], xid[2], xid[0]))
+        stmt = "XA COMMIT '%s','%s',%s" % (xid[1], xid[2], xid[0])
+        if self.tpc_state < TPC_STATE.PREPARE:
+            stmt = stmt + ' ONE PHASE'
+        self._cmd(stmt)
+        self._tpc_reset()
+
+    def tpc_prepare(self):
+        """执行 TPC 事务的第一阶段（PREPARE）。"""
+        self._check_closed()
+        if self.tpc_state == TPC_STATE.NONE:
+            raise ProgrammingError('Transaction not started.')
+        if self.tpc_state == TPC_STATE.PREPARE:
+            raise ProgrammingError('Transaction is already in prepared state.')
+        xid = self._xid
+        self._cmd("XA END '%s','%s',%s" % (xid[1], xid[2], xid[0]))
+        self._cmd("XA PREPARE '%s','%s',%s" % (xid[1], xid[2], xid[0]))
+        self.tpc_state = TPC_STATE.PREPARE
+
+    def tpc_rollback(self, xid=None):
+        """回滚 TPC 事务。"""
+        self._check_closed()
+        if self.tpc_state == TPC_STATE.NONE:
+            raise ProgrammingError('Transaction not started.')
+        if xid and type(xid).__name__ != 'xid':
+            raise ProgrammingError('argument 1 must be xid not %s' % type(xid).__name__)
+        if not xid:
+            xid = self._xid
+        if self.tpc_state < TPC_STATE.PREPARE:
+            self._cmd("XA END '%s','%s',%s" % (xid[1], xid[2], xid[0]))
+        self._cmd("XA ROLLBACK '%s','%s',%s" % (xid[1], xid[2], xid[0]))
+        self._tpc_reset()
+
+    def tpc_recover(self):
+        """返回待决 TPC 事务的 xid 列表。"""
+        self._check_closed()
+        cursor = self.cursor()
+        cursor.execute('XA RECOVER')
+        result = cursor.fetchall()
+        cursor.close()
+        return result
+
+    # ---- 属性（名称与上游一致；server_name 是主机名、server_port 是端口）----
+    @property
+    def tls_peer_cert_info(self):
+        """对端证书信息：本实现不解析证书，返回 None（见 docs/已知问题.md）。"""
+        return None
+
+    @property
+    def database(self):
+        """当前默认数据库；赋值即执行 USE。"""
+        self._check_closed()
+        return self._conn.schema
+
+    @database.setter
+    def database(self, schema):
+        self._check_closed()
+        self._cmd('USE %s' % str(schema))
+
+    @property
+    def user(self):
+        """当前连接的用户名（socket 认证等取不到时为空串）。"""
+        self._check_closed()
+        return self._conn.user
+
+    @property
+    def character_set(self):
+        """客户端字符集（缺省 utf8mb4）。"""
+        return self._charset
+
+    @property
+    def client_capabilities(self):
+        self._check_closed()
+        return self._conn.client_capabilities
+
+    @property
+    def server_capabilities(self):
+        self._check_closed()
+        return self._conn.server_capabilities
+
+    @property
+    def extended_server_capabilities(self):
+        """扩展的服务器能力位（仅 MariaDB 服务器有）。"""
+        self._check_closed()
+        return self._conn.extended_server_capabilities
+
+    @property
+    def server_port(self):
+        """服务器 TCP/IP 端口；unix socket 连接时为 0。"""
+        self._check_closed()
+        return self._conn.port
+
+    @property
+    def unix_socket(self):
+        self._check_closed()
+        return self._conn.unix_socket
+
+    @property
+    def server_name(self):
+        """服务器主机名或 IP。"""
+        self._check_closed()
+        return self._conn.host
+
+    @property
+    def collation(self):
+        return self._conn.collation or _DEFAULT_COLLATION
+
+    @property
+    def server_info(self):
+        """服务器版本字符串。"""
+        self._check_closed()
+        return self._conn.server_info
+
+    @property
+    def tls_cipher(self):
+        """TLS 连接的密码套件；未加密返回 None。"""
+        self._check_closed()
+        if self._tls:
+            return self._conn.ssl_cipher
+        return None
+
+    @property
+    def tls_version(self):
+        """TLS 协议版本；未加密返回 None。"""
+        self._check_closed()
+        if self._tls:
+            return self._conn.tls_version
+        return None
+
+    @property
+    def _tls_verify_status(self):
+        """证书校验结果：本实现不解析，返回 None。"""
+        return None
+
+    @property
+    def server_status(self):
+        """服务器状态标志位（见 constants.STATUS）。"""
+        self._check_closed()
+        return self._conn.server_status
+
+    @property
+    def server_version(self):
+        """服务器版本的数值形式：主*10000 + 次*100 + 修订。"""
+        self._check_closed()
+        return self._conn.server_version
+
+    @property
+    def server_version_info(self):
+        """(主, 次, 修订) 版本元组。"""
+        self._check_closed()
+        return self._conn.server_version_info
+
+    @property
+    def autocommit(self):
+        """自动提交模式（缺省关闭）。只影响支持事务的表引擎。"""
+        self._check_closed()
+        return bool(self.server_status & STATUS.AUTOCOMMIT)
+
+    @autocommit.setter
+    def autocommit(self, mode):
+        self._check_closed()
+        if bool(mode) == self.autocommit:
+            return
+        self._cmd('SET AUTOCOMMIT=%s' % int(bool(mode)))
+
+    @property
+    def socket(self):
+        """连接使用的 socket 对象；重连后描述符变了会重新构造。"""
+        self._check_closed()
+        import socket
+        fno = self._conn.fileno()
+        if self._socket is None or self._socket.fileno() != fno:
+            self._socket = socket.socket(fileno=fno)
+        return self._socket
+
+    @property
+    def open(self):
+        """连接是否可用（会发一次 ping；有待处理结果集时可能失败）。"""
+        self._check_closed()
+        try:
+            self._conn.ping()
+        except Error:
+            return False
+        return True
+
+    @property
+    def connection_id(self):
+        """服务器端连接 id（SHOW PROCESSLIST 可见）。"""
+        self._check_closed()
+        return self._conn.thread_id
+
+    @property
+    def thread_id(self):
+        """connection_id 的别名。"""
+        self._check_closed()
+        return self.connection_id
+
+    @property
+    def warnings(self):
+        """上一条语句产生的告警数。"""
+        self._check_closed()
+        return self._conn.warning_count
+
+    @property
+    def auto_reconnect(self):
+        """是否允许连接断开后自动重连。"""
+        self._check_closed()
+        return self._conn.auto_reconnect
+
+    @auto_reconnect.setter
+    def auto_reconnect(self, mode):
+        self._check_closed()
+        self._conn.set_auto_reconnect(1 if mode else 0)
+
+    @property
+    def dsn(self):
+        """创建本连接时传入的连接参数（字典副本）。"""
+        return dict(self._dsn)
+
+    # 别名
+    character_set_name = character_set
+
+
+async def _async_connect(cls, *args, **kwargs):
+    return cls(*args, **kwargs)
+
+
+class AsyncConnection(Connection):
+    """2.0 的异步连接门面（mariadb.asyncConnect() 或 await AsyncConnection.connect() 创建）。
+    协程方法与上游 mariadb.AsyncConnection 同名同形，内部直接走同步实现——I/O 期间
+    不释放事件循环。支持 async with；取值/信息类属性沿用同步实现。"""
+
+    # PyOnLua 不支持 @classmethod 套 async def：classmethod 返回协程对象，await 结果相同
+    @classmethod
+    def connect(cls, *args, **kwargs):
+        return _async_connect(cls, *args, **kwargs)
+
+    def cursor(self, cursorclass=None, **kwargs):
+        """返回异步游标（缺省 mariadb.AsyncCursor）。"""
+        if cursorclass is None:
+            from db.drivers.mariadb.cursors import AsyncCursor as cursorclass
+        return Connection.cursor(self, cursorclass, **kwargs)
+
+    async def close(self):
+        Connection.close(self)
+
+    async def ping(self):
+        Connection.ping(self)
+
+    async def reconnect(self):
+        Connection.reconnect(self)
+
+    async def reset(self):
+        Connection.reset(self)
+
+    async def dump_debug_info(self):
+        Connection.dump_debug_info(self)
+
+    async def change_user(self, user, password=None, database=None):
+        Connection.change_user(self, user, password, database)
+
+    async def select_db(self, database):
+        Connection.select_db(self, database)
+
+    async def commit(self):
+        Connection.commit(self)
+
+    async def rollback(self):
+        Connection.rollback(self)
+
+    async def begin(self):
+        Connection.begin(self)
+
+    async def show_warnings(self):
+        return Connection.show_warnings(self)
+
+    async def __aenter__(self):
+        self._check_closed()
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        self._check_closed()
+        await self.close()
+        return False

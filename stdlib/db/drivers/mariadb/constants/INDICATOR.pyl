@@ -1,0 +1,21 @@
+# INDICATOR — executemany() 的指示变量
+# ============================================================================
+# 参数序列里用这些对象表示特殊值。上游走批量协议时由服务端解释；本驱动用预编译
+# 语句逐行执行，在脚本层模拟：
+#   NULL        绑 NULL
+#   DEFAULT     该行改走文本协议，写入 DEFAULT 字面量
+#   IGNORE      沿用上一行同位置的参数值
+#   IGNORE_ROW  跳过这一行
+
+
+class MrdbIndicator:
+    indicator = 0
+
+    def __init__(self, indicator):
+        self.indicator = indicator
+
+
+NULL = MrdbIndicator(1)
+DEFAULT = MrdbIndicator(2)
+IGNORE = MrdbIndicator(3)
+IGNORE_ROW = MrdbIndicator(4)

@@ -1,0 +1,417 @@
+# connectionpool -- 连接池：1.1 的 ConnectionPool 与 2.0 的 create_pool()/create_async_pool()
+# ============================================================================
+# 1.1 ConnectionPool(pool_name=, pool_size=, pool_reset_connection=,
+#   pool_validation_interval=, **连接参数)：建池时按 pool_size 预先连满，登记进
+#   mariadb._CONNECTION_POOLS；mariadb.connect(pool_name=...) 复用池，连接 close() 即归还。
+# 2.0 create_pool(min_size=, max_size=, ..., **连接参数)：池参数与连接参数分离，按需建
+#   连接，`with pool.get_connection() as conn:` 或 acquire()/release()；归还时连接仍归
+#   池所有，conn.close() 是真正关闭。create_async_pool() 是其可等待门面。
+# 本 VM 单线程：不跨线程共享池，锁为空实现（_base._NullLock）；池满时 acquire 直接
+# 抛 PoolError（没有可让出的等待者）。设计见 docs/MariaDB驱动设计.md。
+# ============================================================================
+
+import time
+
+from db.drivers.mariadb._base import Error, PoolError, ProgrammingError, _NullLock
+from db.drivers.mariadb.connections import Connection, _CONN_ALIASES, _POOL_KEYWORDS
+from db.drivers.mariadb.constants import STATUS
+
+MAX_POOL_SIZE = 64
+
+_POOLS = _CONNECTION_POOLS = {}
+
+
+def _connection_args(kwargs):
+    """池的连接配置比较用：去掉池参数与取值为 None 的项，别名归一。"""
+    args = {key: kwargs[key] for key in kwargs if kwargs[key] is not None}
+    for key in _POOL_KEYWORDS:
+        args.pop(key, None)
+    for alias, key in _CONN_ALIASES:
+        if alias in args:
+            args[key] = args.pop(alias)
+    return args
+
+
+class ConnectionPool():
+    """MariaDB Connector/Python Connection Pool Object（1.1 接口）。
+
+    关键字参数：pool_name、pool_size（1..64，缺省 5）、pool_reset_connection（缺省 True）、
+    pool_validation_interval（毫秒，缺省 500），其余为 mariadb.connect() 的连接参数。"""
+
+    def __init__(self, *args, **kwargs):
+        self._connections_free = []
+        self._connections_used = []
+        self._pool_args = {}
+        self._conn_args = {}
+        self._lock_pool = _NullLock()
+        self._closed = 0
+        if 'pool_name' not in kwargs:
+            raise ProgrammingError('No pool name specified')
+        if kwargs['pool_name'] in _CONNECTION_POOLS:
+            raise ProgrammingError("Pool '%s' already exists" % kwargs['pool_name'])
+        self._pool_args['name'] = kwargs['pool_name']
+        self._pool_args['size'] = int(kwargs.get('pool_size', 5))
+        self._pool_args['reset_connection'] = bool(kwargs.get('pool_reset_connection', True))
+        self._pool_args['validation_interval'] = int(kwargs.get('pool_validation_interval', 500))
+        if not (0 < self._pool_args['size'] <= MAX_POOL_SIZE):
+            raise ProgrammingError('Pool size must be in range of 1 and %s' % MAX_POOL_SIZE)
+        self._conn_args = dict(kwargs)
+        for key in _POOL_KEYWORDS:
+            if key in self._conn_args:
+                del self._conn_args[key]
+        if len(self._conn_args) > 0:
+            with self._lock_pool:
+                for i in range(self._pool_args['size']):
+                    try:
+                        connection = Connection(**self._conn_args)
+                    except Error:
+                        # 建池途中失败：关掉已建的全部连接再抛
+                        for conn in self._connections_free:
+                            try:
+                                conn._pool = None
+                                conn.close()
+                            except Error:
+                                pass
+                        self._connections_free = []
+                        raise
+                    self.add_connection(connection)
+        _CONNECTION_POOLS[self._pool_args['name']] = self
+
+    def _check_conn_args(self, kwargs):
+        """连接参数必须与池配置一致（顺序、别名、池参数、None 项不计），否则 PoolError。"""
+        args = _connection_args(kwargs)
+        pool_args = _connection_args(self._conn_args)
+        if args != pool_args:
+            diff = sorted([key for key in set(args) | set(pool_args)
+                           if args.get(key) != pool_args.get(key)])
+            raise PoolError("Connection argument(s) %s don't match the connection "
+                            "configuration of pool '%s'"
+                            % (', '.join(diff), self._pool_args['name']))
+
+    def _replace_connection(self, connection):
+        """换掉一个失效的连接：移除、关闭，再补一个新连接。"""
+        if connection:
+            if connection in self._connections_free:
+                self._connections_free.remove(connection)
+            elif connection in self._connections_used:
+                self._connections_used.remove(connection)
+            connection._pool = None
+            connection.close()
+        return self.add_connection()
+
+    def add_connection(self, connection=None):
+        """向池里加一个连接（不传则按池配置新建）；没有空位抛 PoolError。"""
+        if not self._conn_args:
+            raise PoolError("Couldn't get configuration for pool %s"
+                            % self._pool_args['name'])
+        if connection is not None and not isinstance(connection, Connection):
+            raise ProgrammingError('Passed parameter is not a connection object')
+        total = len(self._connections_free) + len(self._connections_used)
+        if total >= self._pool_args['size']:
+            raise PoolError("Can't add connection to pool %s: No free slot available (%s)."
+                            % (self._pool_args['name'], total))
+        with self._lock_pool:
+            if connection is None:
+                connection = Connection(**self._conn_args)
+            connection._pool = self
+            connection._last_used = time.monotonic()
+            self._connections_free.append(connection)
+            return connection
+
+    def get_connection(self):
+        """从池里取一个连接；空闲过久的先 ping 验活；没有可用连接抛 PoolError。"""
+        with self._lock_pool:
+            i = 0
+            while i < len(self._connections_free):
+                connection = self._connections_free[i]
+                idle_ms = (time.monotonic() - connection._last_used) * 1000
+                if idle_ms > self._pool_args['validation_interval']:
+                    try:
+                        connection.ping()
+                    except Error:
+                        # 失效连接被移除、新连接追加在表尾：下标不动，看下一个
+                        self._replace_connection(connection)
+                        continue
+                connection._used += 1
+                self._connections_used.append(connection)
+                self._connections_free.remove(connection)
+                return connection
+        raise PoolError('No connection available')
+
+    def _close_connection(self, connection):
+        """连接 close() 时归还到池（由 Connection.close() 调用）。"""
+        with self._lock_pool:
+            try:
+                if self._pool_args['reset_connection']:
+                    connection.reset()
+                elif connection.server_status & STATUS.IN_TRANS:
+                    connection.rollback()
+            except Error:
+                self._replace_connection(connection)
+                return
+            if connection in self._connections_used:
+                self._connections_used.remove(connection)
+                connection._last_used = time.monotonic()
+                self._connections_free.append(connection)
+
+    def set_config(self, **kwargs):
+        """设置池的连接配置（不建连接；之后用 add_connection() 填充）。"""
+        self._conn_args = dict(kwargs)
+
+    def close(self):
+        """关闭池及其全部连接，并从 mariadb._CONNECTION_POOLS 注销。"""
+        try:
+            for conn in self._connections_free + self._connections_used:
+                conn._pool = None
+                conn.close()
+        finally:
+            self._connections_free = []
+            self._connections_used = []
+            self._closed = 1
+            if self._pool_args['name'] in _CONNECTION_POOLS:
+                del _CONNECTION_POOLS[self._pool_args['name']]
+
+    def __repr__(self):
+        if self._closed:
+            return '<mariadb.connectionPool.ConnectionPool object (closed)>'
+        return ("<mariadb.connectionPool.ConnectionPool object (name=%s)>"
+                % self.pool_name)
+
+    @property
+    def pool_name(self):
+        """池名。"""
+        return self._pool_args['name']
+
+    @property
+    def pool_size(self):
+        """池的容量。"""
+        return self._pool_args['size']
+
+    @property
+    def max_size(self):
+        """池容量的上限（64）。"""
+        return MAX_POOL_SIZE
+
+    @property
+    def connection_count(self):
+        """池里的连接数（空闲 + 借出）。"""
+        return len(self._connections_free) + len(self._connections_used)
+
+    @property
+    def pool_reset_connection(self):
+        """归还时是否 reset 连接。"""
+        return self._pool_args['reset_connection']
+
+    @pool_reset_connection.setter
+    def pool_reset_connection(self, reset):
+        self._pool_args['reset_connection'] = bool(reset)
+
+
+# ---------------------------------------------------------------- 2.0 池
+# 上游 2.0 的池在外部包 mariadb_pool 里；这里按其公开用法实现同等接口。
+
+class PoolConfig():
+    """2.0 池配置（时间单位秒）：min_size/max_size 连接数下限/上限；max_idle_time、
+    max_lifetime 空闲与寿命上限；validation_interval 健康检查间隔；acquire_timeout
+    取连接的等待超时；enable_health_check 周期性健康检查；reset_connection 归还时是否
+    reset；ping_threshold 空闲超过该值取用前先 ping。"""
+
+    def __init__(self, min_size=None, max_size=10, max_idle_time=600.0, max_lifetime=3600.0,
+                 validation_interval=30.0, acquire_timeout=30.0, enable_health_check=True,
+                 reset_connection=False, ping_threshold=0.25):
+        self.max_size = int(max_size)
+        self.min_size = self.max_size if min_size is None else int(min_size)
+        self.max_idle_time = max_idle_time
+        self.max_lifetime = max_lifetime
+        self.validation_interval = validation_interval
+        self.acquire_timeout = acquire_timeout
+        self.enable_health_check = bool(enable_health_check)
+        self.reset_connection = bool(reset_connection)
+        self.ping_threshold = ping_threshold
+        if self.max_size < 1 or self.min_size < 0 or self.min_size > self.max_size:
+            raise ValueError('invalid pool size: min_size=%s, max_size=%s'
+                             % (self.min_size, self.max_size))
+
+
+class _PoolEntry():
+    def __init__(self, conn):
+        self.conn = conn
+        self.created = time.monotonic()
+        self.last_used = self.created
+
+
+class SyncConnectionPool():
+    """2.0 同步连接池（mariadb.create_pool() 创建）。用法：
+        with pool.get_connection() as conn: ...
+        conn = pool.acquire()
+        try: ...
+        finally: pool.release(conn)
+    归还后的连接仍归池所有；conn.close() 是真正关闭（下次取用时会补一个新连接）。"""
+
+    def __init__(self, connection_factory=None, config=None, **connection_params):
+        self._factory = connection_factory
+        self._config = config if config is not None else PoolConfig()
+        self._params = connection_params
+        self._free = []
+        self._used = []
+        self._closed = False
+
+    @property
+    def config(self):
+        return self._config
+
+    @property
+    def size(self):
+        """池里的连接数（空闲 + 借出）。"""
+        return len(self._free) + len(self._used)
+
+    def _check_open(self):
+        if self._closed:
+            raise PoolError('Pool is closed')
+
+    def open(self):
+        """预先建满 min_size 个连接。"""
+        self._check_open()
+        while self.size < self._config.min_size:
+            self._free.append(_PoolEntry(self._factory(**self._params)))
+        return self
+
+    def _drop(self, entry):
+        conn = entry.conn
+        entry.conn = None
+        try:
+            if conn._pool is not None:
+                conn._pool = None
+            # 同步关闭（AsyncConnection.close 是协程，这里两种连接都走同步实现）
+            Connection.close(conn)
+        except Error:
+            pass
+
+    def _acquire_prep(self):
+        """借出前的簿记：从空闲列表取一条并核对寿命/验活；需要新建连接时返回 None。"""
+        self._check_open()
+        cfg = self._config
+        now = time.monotonic()
+        while self._free:
+            entry = self._free.pop()
+            if entry.conn._closed or now - entry.created > cfg.max_lifetime:
+                self._drop(entry)
+                continue
+            if now - entry.last_used > cfg.ping_threshold:
+                try:
+                    entry.conn._conn.ping()
+                except Error:
+                    self._drop(entry)
+                    continue
+            self._used.append(entry)
+            return entry
+        if self.size >= cfg.max_size:
+            raise PoolError('No connection available')
+        return None
+
+    def acquire(self):
+        """取一个连接：有空闲的复用，否则在 max_size 内新建；池满抛 PoolError。"""
+        entry = self._acquire_prep()
+        if entry is None:
+            entry = _PoolEntry(self._factory(**self._params))
+            self._used.append(entry)
+        return entry.conn
+
+    def get_connection(self):
+        """上下文管理器：`with pool.get_connection() as conn:`，退出块即归还。"""
+        return _PooledConnection(self)
+
+    def release(self, conn):
+        """归还连接：reset_connection 为真时 reset，否则仍在事务中则回滚；
+        已关闭的连接直接丢弃。"""
+        if self._closed:
+            return
+        for i in range(len(self._used)):
+            if self._used[i].conn is conn:
+                entry = self._used.pop(i)
+                healthy = not conn._closed
+                if healthy:
+                    try:
+                        if self._config.reset_connection:
+                            conn._conn.reset()
+                        elif conn.server_status & STATUS.IN_TRANS:
+                            conn._conn.rollback()
+                    except Error:
+                        healthy = False
+                if healthy:
+                    entry.last_used = time.monotonic()
+                    self._free.append(entry)
+                else:
+                    self._drop(entry)
+                return
+
+    def close(self):
+        """关闭池：关闭全部连接，之后不可再用。"""
+        for entry in self._free + self._used:
+            self._drop(entry)
+        self._free = []
+        self._used = []
+        self._closed = True
+
+
+class _PooledConnection():
+    def __init__(self, pool):
+        self._pool = pool
+        self._conn = None
+
+    def __enter__(self):
+        self._conn = self._pool.acquire()
+        return self._conn
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._conn is not None:
+            self._pool.release(self._conn)
+            self._conn = None
+        return False
+
+
+class AsyncConnectionPool(SyncConnectionPool):
+    """2.0 异步连接池门面（mariadb.create_async_pool() 创建）。用法：
+        async with await pool.get_connection() as conn: ...
+        conn = await pool.acquire() ... await pool.release(conn)
+    I/O 期间不释放事件循环。"""
+
+    async def open(self):
+        self._check_open()
+        while self.size < self._config.min_size:
+            self._free.append(_PoolEntry(await self._factory(**self._params)))
+        return self
+
+    async def acquire(self):
+        entry = self._acquire_prep()
+        if entry is None:
+            entry = _PoolEntry(await self._factory(**self._params))
+            self._used.append(entry)
+        return entry.conn
+
+    async def get_connection(self):
+        """`async with await pool.get_connection() as conn:`（await 后得到异步上下文管理器）。"""
+        self._check_open()
+        return _AsyncPooledConnection(self)
+
+    async def release(self, conn):
+        SyncConnectionPool.release(self, conn)
+
+    async def close(self):
+        SyncConnectionPool.close(self)
+
+
+class _AsyncPooledConnection():
+    def __init__(self, pool):
+        self._pool = pool
+        self._conn = None
+
+    async def __aenter__(self):
+        self._conn = await self._pool.acquire()
+        return self._conn
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        if self._conn is not None:
+            await self._pool.release(self._conn)
+            self._conn = None
+        return False

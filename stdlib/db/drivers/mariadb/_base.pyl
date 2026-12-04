@@ -1,0 +1,54 @@
+# _base — mariadb 驱动的内部公共件：异常别名、PoolError、共享小工具
+# ============================================================================
+# 异常与 db.dbapi 同一身份（原生层按 db.dbapi 模块名抛）；PoolError 为连接池扩展
+# （上游 mariadb.PoolError 同名）。各子模块只依赖本模块、互不回依赖包入口，
+# 避免循环导入。设计见 docs/MariaDB驱动设计.md。
+# ============================================================================
+
+from db import dbapi
+
+Warning = dbapi.Warning
+Error = dbapi.Error
+InterfaceError = dbapi.InterfaceError
+DatabaseError = dbapi.DatabaseError
+DataError = dbapi.DataError
+OperationalError = dbapi.OperationalError
+IntegrityError = dbapi.IntegrityError
+InternalError = dbapi.InternalError
+ProgrammingError = dbapi.ProgrammingError
+NotSupportedError = dbapi.NotSupportedError
+
+
+class PoolError(Error):
+    pass
+
+
+# ---- 版本标识 ----
+# __version__ 报告本驱动对齐的上游 API 版本（MariaDB Connector/Python 1.1 GA，
+# 另含 2.0 的 URI/asyncConnect/create_pool 新增项）；mariadbapi_version 是运行期
+# 实际加载的 MariaDB Connector/C 版本（与上游同义）。
+__version__ = '1.1.16'
+__version_info__ = (1, 1, 16)
+__author__ = 'PyOnLua (API-compatible with MariaDB Connector/Python)'
+_pyonlua_impl = True
+_have_asan = False
+
+
+def _parse_version(s):
+    parts = []
+    for p in s.split('.'):
+        try:
+            parts.append(int(p))
+        except ValueError:
+            break
+    return tuple(parts)
+
+
+class _NullLock:
+    """连接池锁的空实现：本 VM 单线程，池不跨 VM 共享，无需互斥（保留 with 形状）。"""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        return False
