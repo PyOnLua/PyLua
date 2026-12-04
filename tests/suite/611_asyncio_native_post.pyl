@@ -1,0 +1,31 @@
+# 611_asyncio_native_post — v6 跨线程 aio_post + aio_wake：后台线程把完成回调排入循环线程。
+# 覆盖：真实线程在 20ms 后 post（循环阻塞在 poll 上被唤醒，而非 2ms 短轮询）、payload/回调
+# 在循环线程执行、循环退出后仍在途的 post 被丢弃且不崩。
+import asyncio
+import time
+
+_f = loadlib("build/testext.pil", "pyl_module_testext")
+testext = _f()
+
+
+async def main():
+    loop = asyncio.get_running_loop()
+    probe = testext.v6_probe()
+    fut = loop.create_future()
+    probe.set_cb(fut.set_result)
+    probe.post_after(20)
+    t0 = time.monotonic()
+    got = await asyncio.wait_for(fut, 2.0)
+    dt = time.monotonic() - t0
+    print('posted', got, probe.posts, dt < 0.5)
+
+    # 回调里 self_value 认得当前对象（循环线程上的分发上下文）
+    print('me', probe.me is probe)
+
+    # 循环退出后才到达的 post：宿主丢弃，不崩
+    probe.post_after(30)
+
+
+asyncio.run(main())
+time.sleep(0.1)
+print('done')

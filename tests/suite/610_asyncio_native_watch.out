@@ -1,0 +1,12 @@
+slots 16
+watch 0 1
+unwatch 0 0
+unwatch-again -1
+watch-closed -1
+many 80
+many-read b'x'
+owner-watch 0 1
+owner-released True
+coexist-watch 0
+coexist-read b'co' 0
+done

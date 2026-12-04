@@ -1,0 +1,91 @@
+# 610_asyncio_native_watch — v6 原生就绪表（__aio_watch/__aio_unwatch）与脚本 add_reader 接线。
+# 覆盖：插件侧登记/摘除计入 __aio_pending、关闭 fd 注册失败、>63 个登记（不再受 FD_SETSIZE 限制）、
+# 同一 fd 上插件登记与脚本 add_reader 并存、插件对象被 GC 后其登记由宿主自动摘除。
+import asyncio
+import gc
+import socket
+
+_f = loadlib("build/testext.pil", "pyl_module_testext")
+testext = _f()
+
+
+def pair():
+    a, b = socket.socketpair()
+    a.setblocking(False)
+    b.setblocking(False)
+    return a, b
+
+
+def _noop():
+    pass
+
+
+async def main():
+    print('slots', testext.v6_slots())
+
+    # 1) 插件侧登记：__aio_pending 口径把就绪登记算进去；unwatch 摘除
+    a, b = pair()
+    p0 = __aio_pending()
+    print('watch', testext.v6_watch(a.fileno(), 1, 7001), __aio_pending() - p0)
+    print('unwatch', testext.v6_unwatch(a.fileno(), 1, 7001), __aio_pending() - p0)
+    print('unwatch-again', testext.v6_unwatch(a.fileno(), 1, 7001))
+
+    # 2) 关闭的 fd：注册期失败（不等到空转点）
+    a.close()
+    b.close()
+    print('watch-closed', testext.v6_watch(a.fileno(), 1, 7002))
+
+    # 3) >63 个登记：脚本 add_reader 走原生就绪表，不再有 FD_SETSIZE 上限
+    loop = asyncio.get_running_loop()
+    socks = [pair() for _ in range(80)]
+    for x, y in socks:
+        loop.add_reader(x.fileno(), _noop)
+    print('many', len(loop._readers))
+
+    fut = loop.create_future()
+
+    def on_read():
+        d = socks[79][0].recv(64)
+        if d and not fut.done():
+            fut.set_result(d)
+
+    loop.add_reader(socks[79][0].fileno(), on_read)
+    socks[79][1].sendall(b'x')
+    print('many-read', await fut)
+    loop.remove_reader(socks[79][0].fileno())
+    for x, y in socks:
+        x.close()
+        y.close()
+
+    # 4) 插件对象被 GC：宿主按 owner 摘除其登记
+    p0 = __aio_pending()
+    probe = testext.v6_probe()
+    c, d = pair()
+    print('owner-watch', probe.watch(c.fileno(), 1, 8001), __aio_pending() - p0)
+    del probe
+    gc.collect()
+    gc.collect()
+    print('owner-released', __aio_pending() == p0)
+    c.close()
+    d.close()
+
+    # 5) 插件登记与脚本 add_reader 同一 fd 并存
+    e, f = pair()
+    print('coexist-watch', testext.v6_watch(e.fileno(), 1, 8101))
+    fut2 = loop.create_future()
+
+    def on2():
+        dd = e.recv(64)
+        if dd and not fut2.done():
+            fut2.set_result(dd)
+
+    loop.add_reader(e.fileno(), on2)
+    f.sendall(b'co')
+    print('coexist-read', await fut2, testext.v6_unwatch(e.fileno(), 1, 8101))
+    loop.remove_reader(e.fileno())
+    e.close()
+    f.close()
+
+
+asyncio.run(main())
+print('done')
