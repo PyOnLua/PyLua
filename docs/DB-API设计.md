@@ -1,6 +1,7 @@
 # DB-API 2.0 公共层与 SQLite 驱动设计
 
 > 状态：设计稿（2026-12-04），待实施。本文只定义分层、接口与验收口径，不代表已落地。
+> 前置依赖已落地：插件 ABI v5（[ABI-v5扩展计划.md](ABI-v5扩展计划.md)，2026-12-04）——本轮只交付 ABI + 文档 + 回归，`dbapi.pyl` / `sqlite3.pyl` / `_sqlite3.pil` 仍未实现。
 > 适用范围：公共 DB-API 2.0 抽象层 + 首个 SQLite 驱动；MySQL/PostgreSQL/ODBC 只留扩展点。
 > 本轮后端决策：**运行期动态加载系统 SQLite**（Windows `winsqlite3.dll` / `sqlite3.dll`，POSIX `libsqlite3`），不 vendor SQLite 源码。
 
@@ -30,20 +31,16 @@
 
 ### 2.1 `.pil` ABI 约束
 
-当前插件 ABI 为 v4 / 36 槽（`src/host/pylua_ext.h`）：
+插件 ABI 已升级为 **v5 / 41 槽**（`src/host/pylua_ext.h`；2026-12-04 落地，见 [ABI-v5扩展计划.md](ABI-v5扩展计划.md)）：
 
-- 能构造 `int/float/str/bytes/list/dict/module/function/T_PLUGIN`；
-- **不能构造 tuple/set/类/自定义异常**；
-- 插件对象只有 `getattr/setattr/free` 钩子，没有 `call/iter/len/getitem/repr` 协议；
-- 插件对象不可被脚本类继承，也不能挂脚本属性；
-- `self` 不得持有 `pyl_value`；
-- 错误只能 `raise` RuntimeError，或 `raise_value` 一个已存在的脚本异常实例。
+- 能构造 `int/float/str/bytes/list/dict/tuple/set/frozenset/module/function/T_PLUGIN`；
+- 能按 `module.cls` 实例化并抛出已存在的脚本异常类（`new_exception` / `raise_exception`），失败按类型化异常传播；
+- 插件对象拥有真类型身份（`type()`/`isinstance`/`issubclass`/类属性，可被 `class Sub(PluginType)` 继承；子类实例为普通脚本实例）与 `mark/iter/next/len/getitem/contains/call/repr` 钩子；
+- 置 `PYL_OBJ_ALLOW_ATTRS` 后插件对象可挂脚本属性（`__dict__`/`del`）；`self` 持脚本值需提供 `mark` 钩子并在写入后 `barrier`；
+- **仍不支持**：`setitem`/`delitem`/`hash`/`eq`/比较钩子、原生句柄代理子类、从 C 造类；
+- 旧 v1–v4 插件的 `[value, error]` 列表错误协议原样冻结（v5 只约束新代码）。
 
-因此不能照搬“C++ 里定义 `DBConnection`/`DBCursor` 虚基类”的方案：
-
-- 跨 `.pil` DLL 的 C++ vtable 不稳定；
-- 插件不能构造公共类与异常；
-- 驱动应可独立升级，不能要求重编宿主。
+因此不照搬“C++ 里定义 `DBConnection`/`DBCursor` 虚基类”的方案（跨 `.pil` DLL 的 C++ vtable 不稳定、驱动需独立升级）。DB-API 的类与异常仍在 `dbapi.pyl` / `sqlite3.pyl` 定义，C 侧只提供值、原生对象与按名抛错。
 
 ### 2.2 采用的分层
 
@@ -316,7 +313,7 @@ pyl_value pyl_module__sqlite3(const pyl_ApiV1* api, pyl_vm* vm, ...);
 
 - `available`（int）；
 - `libversion`（str）；
-- `connect(path, timeout)` -> `[connObj | None, error]`。
+- `connect(path, timeout)` -> 连接插件对象（失败抛异常）。
 
 连接插件对象方法：
 
@@ -329,16 +326,18 @@ pyl_value pyl_module__sqlite3(const pyl_ApiV1* api, pyl_vm* vm, ...);
 
 游标插件对象方法：
 
-- `execute(sql, params, begin_mode)` -> `[meta, error]`；
-- `fetchone()` -> `[row|None, error]`；
-- `fetchmany(n)` -> `[rows, error]`；
-- `fetchall()` -> `[rows, error]`；
-- `description()` -> `[names, error]`；
+- `execute(sql, params, begin_mode)` -> meta 描述 list；
+- `fetchone()` -> `row | None`；
+- `fetchmany(n)` -> `rows`（空则 `[]`）；
+- `fetchall()` -> `rows`；
+- `description()` -> names list；
 - `rowcount()` -> int；
 - `lastrowid()` -> int；
 - `reset()`/`close()`。
 
-所有可失败方法统一返回 `[value, error]`，`error` 为 `[extended_code, message]`。脚本层按主错误码映射异常，避免 `.pil` 只能抛 RuntimeError 的限制。
+**错误协议（v5，异常优先）**：所有可失败方法直接抛出脚本层已定义的异常实例——`OperationalError` / `IntegrityError` / `ProgrammingError` / `DatabaseError` 等，由 `raise_exception(vm, "sqlite3", "OperationalError", msg)` 抛出（消息带主/扩展错误码）。不再返回 `[value, error]` 元组，脚本前端也不再逐项解包映射错误码。
+
+**值语义保持**：`fetchone()` 无行返回 `None`、`fetchmany()` 空返回 `[]`、`in_transaction` 返回 bool、"没有数据 / 稍后重试"不进入异常通道；非阻塞 I/O 的 `EAGAIN`/`EWOULDBLOCK`/select 超时属正常分支。
 
 ### 5.3 绑定与列
 
@@ -401,14 +400,14 @@ pyl_value pyl_module__sqlite3(const pyl_ApiV1* api, pyl_vm* vm, ...);
 ## 8. 实施步骤
 
 1. **`stdlib/dbapi.pyl`**：异常、类型对象、`ConnectionBase`、`CursorBase`、参数风格常量；登记 `tools/embed_stdlib.py` 的 `LAZY`。
-2. **`src/ext/sqlite3/sqlite_core.c`**：动态加载函数表、连接/游标插件对象、错误协议；`build.sh` 增加 `_sqlite3.pil` 编译块，`CMakeLists.txt` 增加 MODULE 目标；产物 `build/Lib/_sqlite3.pil`。
-3. **`stdlib/sqlite3.pyl`**：`connect`、`Connection`/`Cursor`/`Row`、异常映射、事务、参数规范化；登记 LAZY。
-4. **测试**（避开父任务未提交的 573/574）：
+2. **`src/ext/sqlite3/sqlite_core.c`**：动态加载函数表、连接/游标插件对象、**异常优先错误协议**（`raise_exception("sqlite3", "...Error", msg)`）；`build.sh` 增加 `_sqlite3.pil` 编译块，`CMakeLists.txt` 增加 MODULE 目标；产物 `build/Lib/_sqlite3.pil`。
+3. **`stdlib/sqlite3.pyl`**：`connect`、`Connection`/`Cursor`/`Row`、异常类定义与原生抛错对齐、事务、参数规范化；登记 LAZY。
+4. **测试**（ABI v5 轮已占用 584–587；DB-API 用例顺延）：
    - `tests/dbapi_compliance.pyl`（无 `.out`，helper）；
-   - `575_dbapi_core.pyl`：模块属性、异常层级、类型对象、基类状态；
-   - `576_sqlite3_basic.pyl`：`:memory:` CRUD、fetchone/fetchmany/fetchall、description、rowcount、lastrowid、close；
-   - `577_sqlite3_params_tx.pyl`：qmark/named、executemany、类型往返、legacy BEGIN/commit/rollback、close 不提交、上下文管理器；
-   - `578_sqlite3_errors.pyl`：语法/约束/关闭/绑定错误映射。
+   - `588_dbapi_core.pyl`：模块属性、异常层级、类型对象、基类状态；
+   - `589_sqlite3_basic.pyl`：`:memory:` CRUD、fetchone/fetchmany/fetchall、description、rowcount、lastrowid、close；
+   - `590_sqlite3_params_tx.pyl`：qmark/named、executemany、类型往返、legacy BEGIN/commit/rollback、close 不提交、上下文管理器；
+   - `591_sqlite3_errors.pyl`：语法/约束/关闭/绑定错误映射（直接断言抛出的异常类型）。
    确定性输出用本机 CPython 3.15.2 `sqlite3` 对拍。
 5. **文档与构建同步**：`docs/标准库说明.md`、`docs/已知问题.md`、`docs/Python兼容路线图.md`；注明动态后端、平台差异、无 embed `.pil`、P0/P1 边界。
 6. **提交边界**：只 stage DB 相关文件；不触碰工作区既有未提交的 `stdlib/logging.pyl`、`stdlib/unittest.pyl` 与未跟踪的 `tests/suite/573/574`。

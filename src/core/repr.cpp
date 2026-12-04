@@ -362,7 +362,14 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       return pyl_str_fmt(vm, "<_csv.writer object at %p>", (void*)o);
     case T_PLUGIN: {
       PluginObj* po = (PluginObj*)o;
-      const char* tn = po->hooks && po->hooks->type_name ? po->hooks->type_name : "plugin";
+      const pyl_obj_hooks* hk = po->hooks;
+      if (hk && PYL_OBJ_HAS(hk, repr) && hk->repr) {  // v5：插件 repr 钩子
+        int err = 0;
+        Value r = hk->repr(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self, &err);
+        if (!err && v_is_ptr(r) && v_ptr(r)->tt == T_STR) return (Str*)v_ptr(r);
+      }
+      const char* tn = hk && hk->type_name ? hk->type_name
+                        : (po->type && po->type->name ? po->type->name->data : "plugin");
       return pyl_str_fmt(vm, "<plugin object %s>", tn);
     }
     case T_REMATCH: {

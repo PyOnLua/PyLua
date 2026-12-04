@@ -1,0 +1,23 @@
+churn: 20
+mark delta: 20 20
+3 True 2 0
+True False
+[0, 1, 2]
+comprehension: [0, 1, 2]
+keyerr: '3'
+False dflt
+13 10 15
+<calc> <calc>
+7
+5 s ['yy', 'zz']
+native: 9
+locked: cannot set attribute 'locked' on 'v5.Attr' object
+False ['yy']
+held: [1, 2, 3]
+len -> TypeError
+getitem -> TypeError
+contains -> TypeError
+call -> TypeError
+setattr -> 'Counter' object does not support attribute assignment
+getattr -> 'Counter' object has no attribute 'nope'
+DONE

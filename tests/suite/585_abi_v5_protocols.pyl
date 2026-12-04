@@ -1,0 +1,82 @@
+# 585_abi_v5_protocols — ABI v5：len/getitem/contains/iter/next/call/repr/真值、
+# ALLOW_ATTRS 属性字典（set/get/del/__dict__）、mark 钩子的 GC churn、v4 尺寸表兼容。
+import gc
+
+f = loadlib("build/testext.pil", "pyl_module_testext")
+m = f()
+
+# mark 对象生灭（静态计数跨 VM——用增量断言）
+gc.collect()
+base = m.v5_mark_stats()
+
+def churn():
+    xs = [m.v5_mark() for _ in range(20)]
+    xs[0].set({"a": 1})
+    return len(xs)
+
+print("churn:", churn())
+gc.collect()
+after = m.v5_mark_stats()
+print("mark delta:", after[0] - base[0], after[1] - base[1])
+
+# Seq：len / 真值（有 len 钩子）/ getitem / contains / iter+next
+seq = m.v5_seq()
+print(len(seq), bool(seq), seq[2], seq[0])
+print(2 in seq, 1 in seq)
+print(list(seq))
+print("comprehension:", [x for x in m.v5_seq()])
+try:
+    seq[3]
+except KeyError as e:
+    print("keyerr:", e)
+print(hasattr(seq, "nope"), getattr(seq, "nope", "dflt"))
+
+# Calc：call 钩子（ext 帧上下文：arg/nargs/kwarg）+ repr 钩子
+c = m.v5_calc(10)
+print(c(1, 2), c(), c(extra=5))
+print(repr(c), str(c))
+
+# Attr：ALLOW_ATTRS + setattr 三态（0 已处理 / -1 回落 attrs / 其它报错）
+a = m.v5_attrs()
+print(a.native_val)
+a.zz = 5
+a.yy = "s"
+print(a.zz, a.yy, sorted(a.__dict__.keys()))
+a.native_set = 9
+print("native:", a.native_val)
+try:
+    a.locked = 1
+except AttributeError as e:
+    print("locked:", e)
+del a.zz
+print(hasattr(a, "zz"), sorted(a.__dict__.keys()))
+
+# mark：插件 self 持脚本值，gc.collect 后仍活
+mk = m.v5_mark()
+mk.set([1, 2, 3])
+gc.collect()
+gc.collect()
+print("held:", mk.get())
+
+# v4 尺寸 hooks 表：只读、无协议（与 v4 行为一致）
+cnt = m.make()
+for name, fn in (
+    ("len", lambda: len(cnt)),
+    ("getitem", lambda: cnt[0]),
+    ("contains", lambda: 1 in cnt),
+    ("call", lambda: cnt()),
+):
+    try:
+        fn()
+        print(name, "-> no error")
+    except (TypeError, AttributeError) as e:
+        print(name, "->", type(e).__name__)
+try:
+    cnt.x = 1
+except AttributeError as e:
+    print("setattr ->", e)
+try:
+    cnt.nope
+except AttributeError as e:
+    print("getattr ->", e)
+print("DONE")

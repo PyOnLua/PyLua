@@ -1,0 +1,13 @@
+abi: 5
+count: 6003 2 -1
+iter obj: 9002
+cxx sum: 6003 6004 11002
+first: 7 None
+roots: 10 0
+buf: olleh
+guard delta: 1
+rebind: 4
+errok: True
+prop: cxx boom
+notiter: sum_iter: object is not iterable
+DONE

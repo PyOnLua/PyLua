@@ -83,4 +83,114 @@ import threads
 t = threads.spawn("worker.ext_probe")
 print("dual-vm:", threads.join(t))
 
+# ---------------- ABI v5（2026-12-04） ----------------
+if testext.abi_version() != 5:
+    print("FAIL: abi version", testext.abi_version())
+    sys.exit(1)
+
+tup = testext.v5_tuple()
+if tup != (1, "two", 3.5) or type(tup).__name__ != "tuple":
+    print("FAIL: v5_tuple", tup)
+    sys.exit(1)
+st = testext.v5_set([3, 1, 2, 2], 0)
+if sorted(st) != [1, 2, 3] or len(st) != 3:
+    print("FAIL: v5_set", st)
+    sys.exit(1)
+if type(testext.v5_set([1], 1)).__name__ != "frozenset":
+    print("FAIL: v5_set frozen")
+    sys.exit(1)
+
+exc = testext.v5_exception("builtins", "ValueError", "v5x")
+if not isinstance(exc, ValueError) or str(exc) != "v5x":
+    print("FAIL: v5_exception", exc)
+    sys.exit(1)
+if testext.v5_exception("no_such_module", "X", "y") is not None:
+    print("FAIL: v5_exception missing should be None")
+    sys.exit(1)
+try:
+    testext.v5_raise("builtins", "KeyError", "mk")
+    print("FAIL: v5_raise did not raise")
+    sys.exit(1)
+except KeyError as e:
+    if "mk" not in str(e):
+        print("FAIL: v5_raise payload", e)
+        sys.exit(1)
+
+q = testext.v5_seq()
+if len(q) != 3 or 2 not in q or 1 in q or list(q) != [0, 1, 2]:
+    print("FAIL: v5_seq protocol")
+    sys.exit(1)
+cal = testext.v5_calc(5)
+if cal(1, 2) != 8 or cal(extra=10) != 15 or repr(cal) != "<calc>":
+    print("FAIL: v5_calc call/repr")
+    sys.exit(1)
+
+at = testext.v5_attrs()
+at.k = 3
+at.native_set = 4
+if at.k != 3 or at.__dict__ != {"k": 3} or at.native_val != 4:
+    print("FAIL: v5_attrs", at.__dict__, at.native_val)
+    sys.exit(1)
+try:
+    at.locked = 1
+    print("FAIL: v5_attrs locked accepted")
+    sys.exit(1)
+except AttributeError:
+    pass
+del at.k
+if hasattr(at, "k"):
+    print("FAIL: v5_attrs del")
+    sys.exit(1)
+
+mk = testext.v5_mark()
+mk.set([9, 8])
+gc.collect()
+gc.collect()
+if mk.get() != [9, 8]:
+    print("FAIL: v5_mark lost held value", mk.get())
+    sys.exit(1)
+
+T = type(q)
+if type(testext.v5_seq()) is not T or not isinstance(q, T) or not issubclass(T, object):
+    print("FAIL: v5 type identity")
+    sys.exit(1)
+class SubT(T):
+    pass
+sub = SubT()
+if not isinstance(sub, T) or type(sub) is not SubT:
+    print("FAIL: v5 plugin subclass")
+    sys.exit(1)
+try:
+    T()
+    print("FAIL: direct plugin type instantiation allowed")
+    sys.exit(1)
+except TypeError:
+    pass
+print("abi v5 gate: ok")
+
+# ---- ABI v5 迭代槽（getiter/iternext）+ C++ 薄封装（pylua_ext.hpp） ----
+import testcxx
+
+if testext.v5_iter_count([1, 2, 3]) != 6003 or testext.v5_iter_count(5) != -1:
+    print("FAIL: getiter/iternext")
+    sys.exit(1)
+if testext.v5_iter_errok([1, 2, 3]):
+    print("FAIL: iter_errok on clean iterator")
+    sys.exit(1)
+if testcxx.abi_version() != 5 or testcxx.sum_iter([1, 2, 3]) != 6003:
+    print("FAIL: testcxx")
+    sys.exit(1)
+if testcxx.buf_reverse("abc") != "cba" or testcxx.first([]) is not None:
+    print("FAIL: cxx guards")
+    sys.exit(1)
+if testcxx.roots_sum(4) != 6 or testcxx.rebind_scan([1, 2]) != 2:
+    print("FAIL: RootScope/PinGuard")
+    sys.exit(1)
+a = testcxx.guard_probe()
+b = testcxx.guard_probe()
+if b - a != 1:
+    print("FAIL: CxxGuard destructor")
+    sys.exit(1)
+print("abi v5 iter gate: ok")
+
 print("EXT GATE OK")

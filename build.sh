@@ -390,4 +390,7 @@ done
 # 纯 C、仅含 src/host/pylua_ext.h（公共 ABI）——与宿主零符号耦合；.pil 为约定
 # 扩展名（Windows 下即 dll、POSIX 下即 so，加载器按完整路径不挑扩展名）
 "$CC_" $OPT -shared -fPIC -Isrc tests/ext/testext.c -o build/testext.pil
-echo "== OK: pylua/pyluac/tests/testext.pil + Lib/_ctypes.pil + Lib/_complex.pil + Lib/_hashlib.pil + Lib/_aes_gcm_siv.pil + Lib/_socket.pil + Lib/_ssl.pil + Lib/pyexpat.pil + libpylua.a + $DYLIB + embed-kit =="
+# C++ 插件门禁：仅含公共 ABI 头 + 可选薄封装 pylua_ext.hpp
+# （PinGuard / RootScope / IterGuard / RawBufOwner / CxxGuard 与 getiter/iternext 槽）
+"$CXX" $CXXFLAGS -shared -fPIC -Isrc tests/ext/testcxx.cpp -o build/testcxx.pil
+echo "== OK: pylua/pyluac/tests/testext.pil + build/testcxx.pil + Lib/_ctypes.pil + Lib/_complex.pil + Lib/_hashlib.pil + Lib/_aes_gcm_siv.pil + Lib/_socket.pil + Lib/_ssl.pil + Lib/pyexpat.pil + libpylua.a + $DYLIB + embed-kit =="

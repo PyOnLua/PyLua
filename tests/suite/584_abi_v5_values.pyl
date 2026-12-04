@@ -1,0 +1,64 @@
+# 584_abi_v5_values — ABI v5：值构造（tuple/set/frozenset）、异常构造/抛出、barrier 槽。
+# 同时回归旧 v1–v4 的列表错误协议原样冻结（err_reuse / probe_after_error）。
+import gc
+
+f = loadlib("build/testext.pil", "pyl_module_testext")
+m = f()
+print("abi:", m.abi_version())
+
+# new_tuple：构造期无用户代码/GC 点
+t = m.v5_tuple()
+print(t, type(t).__name__, len(t), t[1], t[0] + t[2])
+
+# new_set / frozenset：元素可触发 __hash__，宿主 staging list 保活
+s = m.v5_set([3, 1, 2, 2], 0)
+print(sorted(s), type(s).__name__, len(s), 2 in s)
+fs = m.v5_set([1, 2, 2], 1)
+print(sorted(fs), type(fs).__name__, hash(fs) == hash(fs))
+print(m.v5_set([], 0), m.v5_set([], 1))
+
+# new_exception：内建异常 / 查找失败回落 err
+e = m.v5_exception("builtins", "ValueError", "boom")
+print(type(e).__name__, str(e), isinstance(e, ValueError))
+print(m.v5_exception("no_such_mod", "X", "x") is None)
+
+# raise_exception：内建 / 模块异常 / 查不到回落 RuntimeError
+try:
+    m.v5_raise("builtins", "ValueError", "v5 boom")
+except ValueError as e:
+    print("raised:", e)
+try:
+    m.v5_raise("no_such_mod", "X", "fallback msg")
+except RuntimeError as e:
+    print("fallback:", e)
+import re
+try:
+    m.v5_raise("re", "error", "re-level")
+except re.error as e:
+    print("mod exc:", e)
+
+# barrier 槽：无异常即可（增量 major 期间置灰）
+print("barrier:", m.v5_barrier([1, 2]))
+
+# 旧列表协议回归（v4 冻结）：宿主不解释、不改写
+class D:
+    def __init__(self):
+        self.x = 1
+
+print(m.err_reuse(D(), [7]))
+print(m.probe_after_error(m.raise_demo, 41, k="kv"))
+
+# mark 对象生灭：计数用增量（.pil 静态计数跨 VM 存活）
+gc.collect()
+base = m.v5_mark_stats()
+
+def churn_marks():
+    xs = [m.v5_mark() for _ in range(30)]
+    xs[0].set([7])
+    return len(xs)
+
+print("churn:", churn_marks())
+gc.collect()
+after = m.v5_mark_stats()
+print("delta:", after[0] - base[0], after[1] - base[1])
+print("DONE")

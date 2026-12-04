@@ -251,7 +251,7 @@ static void counter_free(void* self) {  // GC sweep 期：只许释放自身，�
 }
 
 static const pyl_obj_hooks g_counter_hooks = {
-    sizeof(g_counter_hooks),
+    PYL_OBJ_HOOKS_V4_SIZE,  // 显式冻结 v4 尺寸：属性只读、无协议、无 mark（v5 兼容门禁）
     "Counter",
     counter_getattr,
     NULL,  // setattr = NULL → 只读类型（脚本 c.x = 1 报 AttributeError）
@@ -345,6 +345,344 @@ static pyl_value f_u64_echo(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   return api->new_int_u64(vm, u ^ 0x5A5A5A5A5A5A5A5Aull);
 }
 
+// ---------------- v5 槽回归（2026-12-04 ABI v5 轮） ----------------
+static pyl_value f_v5_abi(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                          pyl_kw* kw, void* user) {
+  (void)ab; (void)nargs; (void)kw; (void)user;
+  return api->new_int(vm, PYL_ABI_VERSION);
+}
+
+static pyl_value f_v5_tuple(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                            pyl_kw* kw, void* user) {
+  (void)ab; (void)nargs; (void)kw; (void)user;
+  pyl_value items[3];
+  items[0] = api->new_int(vm, 1);
+  items[1] = api->new_str(vm, "two", 3);
+  items[2] = api->new_float(3.5);
+  return api->new_tuple(vm, items, 3);
+}
+
+static pyl_value f_v5_set(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                          pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  if (nargs != 2) api->raise(vm, "v5_set expects (items, frozen)");
+  pyl_value items = api->arg(vm, 0);
+  int ok = 0;
+  long long frozen = api->as_int(vm, api->arg(vm, 1), &ok);
+  if (!ok) frozen = 0;
+  int err = 0;
+  int64_t n = api->len(vm, items, &err);
+  if (err || n < 0 || n > 100000) api->raise(vm, "v5_set expects a sequence");
+  pyl_value* vals = (pyl_value*)malloc(sizeof(pyl_value) * (size_t)(n ? n : 1));
+  if (!vals) api->raise(vm, "v5_set: out of memory");
+  for (int64_t i = 0; i < n; i++) {
+    int e2 = 0;
+    vals[i] = api->getitem(vm, items, api->new_int(vm, i), &e2);
+    if (e2) { free(vals); api->raise(vm, "v5_set: bad sequence"); }
+  }
+  pyl_value r = api->new_set(vm, vals, (uint32_t)n, (int)frozen);
+  free(vals);  // new_set 已消费（宿主 staging list 保活）
+  return r;
+}
+
+// module/cls/msg 从脚本实参拷贝到 C 缓冲（str_data 非 NUL 结尾契约）
+static void copy_arg_str(const pyl_ApiV1* api, pyl_vm* vm, int i, char* buf, size_t cap) {
+  buf[0] = 0;
+  size_t n = 0;
+  const char* s = api->str_data(vm, api->arg(vm, i), &n);
+  if (!s) return;
+  if (n >= cap) n = cap - 1;
+  memcpy(buf, s, n);
+  buf[n] = 0;
+}
+
+static pyl_value f_v5_exception(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                                pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  if (nargs != 3) api->raise(vm, "v5_exception expects (module, cls, msg)");
+  char mod[64], cls[64], msg[256];
+  copy_arg_str(api, vm, 0, mod, sizeof mod);
+  copy_arg_str(api, vm, 1, cls, sizeof cls);
+  copy_arg_str(api, vm, 2, msg, sizeof msg);
+  int err = 0;
+  pyl_value e = api->new_exception(vm, mod, cls, msg, &err);
+  if (err) return PYL_NONE;
+  return e;
+}
+
+static pyl_value f_v5_raise(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                            pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  if (nargs != 3) api->raise(vm, "v5_raise expects (module, cls, msg)");
+  char mod[64], cls[64], msg[256];
+  copy_arg_str(api, vm, 0, mod, sizeof mod);
+  copy_arg_str(api, vm, 1, cls, sizeof cls);
+  copy_arg_str(api, vm, 2, msg, sizeof msg);
+  api->raise_exception(vm, mod, cls, msg);  // noreturn
+  return PYL_NONE;
+}
+
+static pyl_value f_v5_barrier(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                              pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  if (nargs != 1) api->raise(vm, "v5_barrier expects 1 arg");
+  api->barrier(vm, api->arg(vm, 0));
+  return PYL_NONE;
+}
+
+// v5 迭代槽：getiter / iternext（保护式）。返回 sum*1000 + 元素数；不可迭代返回 -1。
+static pyl_value f_v5_iter_count(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                                 pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  if (nargs != 1) api->raise(vm, "v5_iter_count expects 1 arg");
+  int err = 0;
+  pyl_value it = api->getiter(vm, api->arg(vm, 0), &err);
+  if (err) return api->new_int(vm, -1);
+  int h = api->pin(vm, it);  // iternext 可跑用户 __next__（重入 + GC）
+  long long sum = 0, n = 0;
+  for (;;) {
+    pyl_value v = PYL_NONE;
+    err = 0;
+    int r = api->iternext(vm, it, &v, &err);
+    if (r < 0) {  // 迭代出错：清理后重抛（longjmp 纪律）
+      api->unpin(vm, h);
+      api->raise_value(vm, v);
+    }
+    if (r == 0) break;
+    n++;
+    int ok = 0;
+    long long x = api->as_int(vm, v, &ok);
+    if (ok) sum += x;
+  }
+  api->unpin(vm, h);
+  return api->new_int(vm, sum * 1000 + n);
+}
+
+// iternext 的错误返回形态（-1 + err + 异常对象）：本函数吞掉错误返回布尔，
+// 验证"保护式"契约不依赖 raise。
+static pyl_value f_v5_iter_errok(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                                 pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  if (nargs != 1) api->raise(vm, "v5_iter_errok expects 1 arg");
+  int err = 0;
+  pyl_value it = api->getiter(vm, api->arg(vm, 0), &err);
+  if (err) return PYL_FALSE;
+  int h = api->pin(vm, it);
+  pyl_value v = PYL_NONE;
+  int r = 1;
+  for (int step = 0; step < 10000 && r == 1; step++) {
+    err = 0;
+    r = api->iternext(vm, it, &v, &err);
+  }
+  api->unpin(vm, h);
+  return (r < 0 && err) ? PYL_TRUE : PYL_FALSE;
+}
+
+// --- 协议对象 Seq：len/getitem/contains/iter(自身)/next ---
+typedef struct { long long pos; } Seq;
+
+static void seq_free(void* self) { free(self); }
+static int64_t seq_len(const pyl_ApiV1* api, pyl_vm* vm, void* self, int* err) {
+  (void)api; (void)vm; (void)self;
+  *err = 0;
+  return 3;
+}
+static pyl_value seq_getitem(const pyl_ApiV1* api, pyl_vm* vm, void* self,
+                             pyl_value key, int* err) {
+  (void)self;
+  int ok = 0;
+  long long i = api->as_int(vm, key, &ok);
+  if (!ok || i < 0 || i > 2) { *err = 1; return PYL_NONE; }
+  return api->new_int(vm, i);
+}
+static int seq_contains(const pyl_ApiV1* api, pyl_vm* vm, void* self, pyl_value item,
+                        int* err) {
+  (void)self;
+  int ok = 0;
+  long long i = api->as_int(vm, item, &ok);
+  *err = 0;
+  return ok && i == 2;
+}
+static int seq_iter(const pyl_ApiV1* api, pyl_vm* vm, void* self, pyl_value* out) {
+  (void)api; (void)vm; (void)self;
+  *out = PYL_UNDEF;  // 自身即迭代器
+  return 1;
+}
+static int seq_next(const pyl_ApiV1* api, pyl_vm* vm, void* self, pyl_value* out) {
+  Seq* s = (Seq*)self;
+  if (s->pos >= 3) return 0;
+  *out = api->new_int(vm, s->pos++);
+  return 1;
+}
+static const pyl_obj_hooks g_seq_hooks = {
+    sizeof(g_seq_hooks), "v5.Seq",
+    NULL, NULL, seq_free,
+    PYL_OBJ_ALLOW_ATTRS, 0, NULL,
+    seq_iter, seq_next, seq_len, seq_getitem, seq_contains, NULL, NULL,
+};
+
+static pyl_value f_v5_seq(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                          pyl_kw* kw, void* user) {
+  (void)ab; (void)nargs; (void)kw; (void)user;
+  Seq* s = (Seq*)malloc(sizeof(Seq));
+  if (!s) api->raise(vm, "v5_seq: out of memory");
+  s->pos = 0;
+  return api->new_object(vm, &g_seq_hooks, s);
+}
+
+// --- 可调用对象 Calc：call 钩子 + repr 钩子 ---
+typedef struct { long long base; } Calc;
+
+static void calc_free(void* self) { free(self); }
+static pyl_value calc_call(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                           pyl_kw* kw, void* self) {
+  (void)ab; (void)kw;
+  Calc* c = (Calc*)self;
+  long long s = c->base;
+  for (int i = 0; i < nargs; i++) {
+    int ok = 0;
+    long long v = api->as_int(vm, api->arg(vm, i), &ok);
+    if (!ok)
+      api->raise_exception(vm, "builtins", "TypeError", "calc expects int args");
+    s += v;
+  }
+  // call 钩子内 kwarg 读取（宿主调用期设置 ext_kw）
+  pyl_value extra = api->kwarg(vm, "extra");
+  if (extra != PYL_UNDEF) {
+    int ok = 0;
+    long long ev = api->as_int(vm, extra, &ok);
+    if (!ok)
+      api->raise_exception(vm, "builtins", "TypeError", "calc extra= expects int");
+    s += ev;
+  }
+  return api->new_int(vm, s);
+}
+static pyl_value calc_repr(const pyl_ApiV1* api, pyl_vm* vm, void* self, int* err) {
+  (void)self;
+  *err = 0;
+  return api->new_str(vm, "<calc>", 6);
+}
+static const pyl_obj_hooks g_calc_hooks = {
+    sizeof(g_calc_hooks), "v5.Calc",
+    NULL, NULL, calc_free,
+    0, 0, NULL,
+    NULL, NULL, NULL, NULL, NULL, calc_call, calc_repr,
+};
+
+static pyl_value f_v5_calc(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                           pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  int ok = 0;
+  long long base = 0;
+  if (nargs >= 1) base = api->as_int(vm, api->arg(vm, 0), &ok);
+  Calc* c = (Calc*)malloc(sizeof(Calc));
+  if (!c) api->raise(vm, "v5_calc: out of memory");
+  c->base = ok ? base : 0;
+  return api->new_object(vm, &g_calc_hooks, c);
+}
+
+// --- 属性对象 AttrBox：ALLOW_ATTRS + setattr 三态（0/-1/其它） ---
+typedef struct { long long native; } AttrBox;
+
+static void attrs_free(void* self) { free(self); }
+static pyl_value attrs_getattr(const pyl_ApiV1* api, pyl_vm* vm, void* self,
+                               const char* name, int* err) {
+  AttrBox* a = (AttrBox*)self;
+  if (strcmp(name, "native_val") == 0) return api->new_int(vm, a->native);
+  *err = 1;
+  return PYL_NONE;
+}
+static int attrs_setattr(const pyl_ApiV1* api, pyl_vm* vm, void* self, const char* name,
+                         pyl_value v) {
+  AttrBox* a = (AttrBox*)self;
+  if (strcmp(name, "native_set") == 0) {
+    int ok = 0;
+    a->native = api->as_int(vm, v, &ok);
+    return 0;  // 钩子已处理
+  }
+  if (strcmp(name, "locked") == 0) return 1;  // → AttributeError
+  return -1;                                  // 回落脚本属性字典
+}
+static const pyl_obj_hooks g_attrs_hooks = {
+    sizeof(g_attrs_hooks), "v5.Attr",
+    attrs_getattr, attrs_setattr, attrs_free,
+    PYL_OBJ_ALLOW_ATTRS, 0, NULL,
+    NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+};
+
+static pyl_value f_v5_attrs(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                            pyl_kw* kw, void* user) {
+  (void)ab; (void)nargs; (void)kw; (void)user;
+  AttrBox* a = (AttrBox*)malloc(sizeof(AttrBox));
+  if (!a) api->raise(vm, "v5_attrs: out of memory");
+  a->native = 7;
+  return api->new_object(vm, &g_attrs_hooks, a);
+}
+
+// --- mark 对象 MarkBox：self 持脚本值（mark 枚举 + barrier 写屏障） ---
+typedef struct { pyl_value held; int has; } MarkBox;
+
+static long long g_mark_created = 0, g_mark_freed = 0;
+static void markbox_free(void* self) {
+  g_mark_freed++;
+  free(self);
+}
+static void markbox_mark(pyl_vm* vm, void* self, pyl_mark_fn cb, void* ud) {
+  (void)vm;
+  MarkBox* m = (MarkBox*)self;
+  if (m->has) cb(ud, m->held);
+}
+static pyl_value markbox_set(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                             pyl_kw* kw, void* user) {
+  (void)ab; (void)kw;
+  MarkBox* m = (MarkBox*)user;
+  if (nargs != 1) api->raise(vm, "markbox.set expects 1 arg");
+  m->held = api->arg(vm, 0);
+  m->has = 1;
+  api->barrier(vm, m->held);  // 增量 major 写屏障
+  return PYL_NONE;
+}
+static pyl_value markbox_get(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                             pyl_kw* kw, void* user) {
+  (void)ab; (void)nargs; (void)kw;
+  MarkBox* m = (MarkBox*)user;
+  return m->has ? m->held : PYL_NONE;
+}
+static pyl_value markbox_getattr(const pyl_ApiV1* api, pyl_vm* vm, void* self,
+                                 const char* name, int* err) {
+  if (strcmp(name, "set") == 0) return api->new_function(vm, markbox_set, self);
+  if (strcmp(name, "get") == 0) return api->new_function(vm, markbox_get, self);
+  *err = 1;
+  return PYL_NONE;
+}
+static const pyl_obj_hooks g_mark_hooks = {
+    sizeof(g_mark_hooks), "v5.Mark",
+    markbox_getattr, NULL, markbox_free,
+    0, 0, markbox_mark,
+    NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+};
+
+static pyl_value f_v5_mark(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                           pyl_kw* kw, void* user) {
+  (void)ab; (void)nargs; (void)kw; (void)user;
+  MarkBox* m = (MarkBox*)malloc(sizeof(MarkBox));
+  if (!m) api->raise(vm, "v5_mark: out of memory");
+  m->held = PYL_NONE;
+  m->has = 0;
+  g_mark_created++;
+  return api->new_object(vm, &g_mark_hooks, m);
+}
+static pyl_value f_v5_mark_stats(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                                 pyl_kw* kw, void* user) {
+  (void)ab; (void)nargs; (void)kw; (void)user;
+  pyl_value l = api->new_list(vm);
+  int h = api->pin(vm, l);
+  api->list_push(vm, l, api->new_int(vm, g_mark_created));
+  api->list_push(vm, l, api->new_int(vm, g_mark_freed));
+  api->unpin(vm, h);
+  return l;
+}
+
 // ---------------- 模块入口 ----------------
 pyl_value pyl_module_testext(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                              int nargs, pyl_kw* kw, void* user) {
@@ -375,6 +713,20 @@ pyl_value pyl_module_testext(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   api->module_set(vm, m, "as_int_ok", api->new_function(vm, f_as_int_ok, NULL));
   api->module_set(vm, m, "raise_value", api->new_function(vm, f_raise_value, NULL));
   api->module_set(vm, m, "u64_echo", api->new_function(vm, f_u64_echo, NULL));
+  // ---- v5 ----
+  api->module_set(vm, m, "abi_version", api->new_function(vm, f_v5_abi, NULL));
+  api->module_set(vm, m, "v5_tuple", api->new_function(vm, f_v5_tuple, NULL));
+  api->module_set(vm, m, "v5_set", api->new_function(vm, f_v5_set, NULL));
+  api->module_set(vm, m, "v5_exception", api->new_function(vm, f_v5_exception, NULL));
+  api->module_set(vm, m, "v5_raise", api->new_function(vm, f_v5_raise, NULL));
+  api->module_set(vm, m, "v5_barrier", api->new_function(vm, f_v5_barrier, NULL));
+  api->module_set(vm, m, "v5_iter_count", api->new_function(vm, f_v5_iter_count, NULL));
+  api->module_set(vm, m, "v5_iter_errok", api->new_function(vm, f_v5_iter_errok, NULL));
+  api->module_set(vm, m, "v5_seq", api->new_function(vm, f_v5_seq, NULL));
+  api->module_set(vm, m, "v5_calc", api->new_function(vm, f_v5_calc, NULL));
+  api->module_set(vm, m, "v5_attrs", api->new_function(vm, f_v5_attrs, NULL));
+  api->module_set(vm, m, "v5_mark", api->new_function(vm, f_v5_mark, NULL));
+  api->module_set(vm, m, "v5_mark_stats", api->new_function(vm, f_v5_mark_stats, NULL));
   api->unpin(vm, h);
   return m;
 }

@@ -1,0 +1,54 @@
+# 587_abi_v5_iter_cxx — ABI v5 迭代槽（getiter / iternext）与 C++ 薄封装 pylua_ext.hpp。
+# C 侧：tests/ext/testext.c 的 v5_iter_count / v5_iter_errok（保护式错误返回）。
+# C++ 侧：tests/ext/testcxx.cpp 用 PinGuard/RootScope/IterGuard/RawBufOwner/CxxGuard。
+m = loadlib("build/testext.pil", "pyl_module_testext")()
+c = loadlib("build/testcxx.pil", "pyl_module_testcxx")()
+
+print("abi:", c.abi_version())
+
+# getiter/iternext：sum*1000 + 元素数；不可迭代 → -1（不抛）
+print("count:", m.v5_iter_count([1, 2, 3]), m.v5_iter_count("ab"), m.v5_iter_count(5))
+print("iter obj:", m.v5_iter_count(iter([4, 5])))
+
+# IterGuard：list / range / 生成器（生成器跨 resume 保活）
+print("cxx sum:", c.sum_iter([1, 2, 3]), c.sum_iter(range(4)),
+      c.sum_iter((x for x in [5, 6])))
+print("first:", c.first([7, 8]), c.first([]))
+
+# RootScope：批量根 + 逐项读回
+print("roots:", c.roots_sum(5), c.roots_sum(0))
+
+# RawBufOwner：自有缓冲 → 宿主复制（作用域退出 free）
+print("buf:", c.buf_reverse("hello"))
+
+# CxxGuard：placement-new 对象出作用域即析构（两次调用差 1）
+a = c.guard_probe()
+b = c.guard_probe()
+print("guard delta:", b - a)
+
+# PinGuard：手写迭代循环（迭代器 + 元素 rebind）
+print("rebind:", c.rebind_scan([1, 2, 3, 4]))
+
+def bad():
+    yield 1
+    raise ValueError("iter boom")
+
+# iternext 保护式错误返回（-1 + err + 异常对象）：C 侧吞掉
+print("errok:", m.v5_iter_errok(bad()))
+
+# IterGuard 遇错经 raise_value 重抛
+def bad2():
+    yield 1
+    raise ValueError("cxx boom")
+
+try:
+    c.sum_iter(bad2())
+except ValueError as e:
+    print("prop:", e)
+
+# 不可迭代：IterGuard.ok()==false → 插件抛 TypeError
+try:
+    c.sum_iter(5)
+except TypeError as e:
+    print("notiter:", e)
+print("DONE")

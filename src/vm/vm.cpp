@@ -1853,6 +1853,9 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
     case PK_CSVWRITER:
       pyl_error(vm, EXC_TYPE, "cannot create '%s' instances",
                 t->name ? t->name->data : "csv type");
+    case PK_PLUGIN:  // v5：插件类型只可由插件 new_object 产出；脚本侧直接实例化报错
+      pyl_error(vm, EXC_TYPE, "cannot create '%s' instances",
+                t->name ? t->name->data : "plugin");
     case PK_LIST: {
       if (nargs == 0) return v_ptrv(pyl_new_list(vm));
       Rooted<List*> l(vm, pyl_new_list(vm));  // 迭代源可为生成器/实例：跨 resume 必须挂根
@@ -2172,6 +2175,16 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw, uint32_t
         co->stack[func_idx + 1 + i] = co->stack[func_idx + i];
       co->stack[func_idx + 1] = self;
       return precall(vm, func_idx, nargs + 1, kw, hops + 1);
+    }
+    case T_PLUGIN: {
+      // v5：插件对象 __call__ 钩子。宿主设置 ext 帧上下文供 api->arg/nargs/kwarg；
+      // 钩子内经 raise_exception 抛错 → 本地落点恢复上下文后重抛。
+      PluginObj* po = (PluginObj*)o;
+      const pyl_obj_hooks* hk = po->hooks;
+      if (!hk || !PYL_OBJ_HAS(hk, call) || !hk->call)
+        pyl_error(vm, EXC_TYPE, "'%s' object is not callable", pyl_type_name(vm, f));
+      co->stack[func_idx] = pyl_ext_plugin_call(vm, po, func_idx + 1, (int)nargs, kw);
+      return PRE_NATIVE_DONE;
     }
     default:
       pyl_error(vm, EXC_TYPE, "'%s' object is not callable", pyl_type_name(vm, f));

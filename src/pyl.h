@@ -323,7 +323,23 @@ struct ThreadH { GCObject h; int32_t tid; };
 // weakref：referent 为弱语义——不入 trav/不参与 barrier（不保活）
 struct WeakRef  { GCObject h; Value referent; Value callback; WeakRef* prev; WeakRef* next; };
 // 二进制扩展库对象：句柄式——self 指向插件 malloc 的纯 C 状态。
-struct PluginObj { GCObject h; const pyl_obj_hooks* hooks; void* self; };
+// v5：type 为按 hooks 懒建的插件类型（type(obj)/isinstance 身份）；attrs 为宿主托管的
+// 脚本属性字典（仅 hooks flags 置 PYL_OBJ_ALLOW_ATTRS 时可写，其余保持 v4 只读）；
+// gc_mark_next 是 per-VM "带 mark 钩子插件" 链（分代 minor 强制重扫用）。
+struct PluginObj {
+  GCObject h;
+  const pyl_obj_hooks* hooks;
+  void* self;
+  Type* type;
+  Dict* attrs;
+  PluginObj* gc_mark_next;
+};
+// 插件类型缓存节点（malloc；per-VM 链，VM 生命周期内常驻；Type 本体随 GC 回收）
+struct PluginTypeNode {
+  const pyl_obj_hooks* hooks;
+  Type* type;
+  PluginTypeNode* next;
+};
 // decimal 值：immutable 值语义。
 struct Decimal { GCObject h; void* d; };
 // decimal Context
@@ -678,6 +694,9 @@ struct VM {
   uint8_t mon_reraise;       // 下一条 RAISE 落点按 RERAISE 事件分发（RERAISE 指令置位）
   uint32_t mon_next_id;      // 调试帧 id 分配器（帧缓存的稳定键）
   uint8_t mon_throw;         // 下一次异常落点按 PY_THROW 分发（生成器 throw/close 注入）
+  // ---- ABI v5（2026-12-04）：插件对象类型身份与 GC mark ----
+  PluginTypeNode* plugin_types;   // per-VM 插件类型缓存链（runtime.cpp 建；gc_mark_roots 挂根；vm_destroy 释放节点）
+  PluginObj* plugin_mark_head;    // 带 mark 钩子的 T_PLUGIN 链（minor 强制重扫；free 时摘除）
 };
 
 // ---- 核心 API（对象构造 / 值语义） ----
@@ -1281,8 +1300,18 @@ void*   pyl_dylib_sym(void* lib, const char* sym);                   // → 符�
 void    rt_register_loadlib(VM& vm);  // loadlib 内建 + 插件入口包装助手（runtime/loadlib.cpp）
 // import .pil 分支共用：把已解析的插件入口符号包成可调用 Native（ExtFn 盒随 Native 回收）
 Value   pyl_ext_wrap_entry(VM& vm, void* fn, void* user, const char* name);
-// C ABI 表实例（v4 = v1 表尾追加 v2/v3/v4 槽；runtime/loadlib.cpp 定义；object.cpp T_PLUGIN 分发共用）
+// C ABI 表实例（v5 = v1 表尾追加 v2–v5 槽；runtime/loadlib.cpp 定义；object.cpp T_PLUGIN 分发共用）
 extern const pyl_ApiV1 pyl_ext_api_v1;
+// ---- ABI v5：插件对象类型/属性/GC ----
+// hooks->flags 是否置了 PYL_OBJ_ALLOW_ATTRS（旧 v4 表 struct_size 尚未覆盖 flags → 恒 false）
+inline bool plugin_allows_attrs(const pyl_obj_hooks* hk) {
+  return hk && PYL_OBJ_HAS(hk, flags) && (hk->flags & PYL_OBJ_ALLOW_ATTRS) != 0;
+}
+Type* pyl_plugin_type(VM& vm, const pyl_obj_hooks* hooks);   // 懒建/命中 per-VM 类型缓存（runtime.cpp）
+void  pyl_plugin_types_destroy(VM& vm);                     // vm_destroy：释放缓存节点（Type 随 GC）
+void  gc_barrier_value(VM& vm, Value v);                    // 插件 barrier 槽：增量 major 把新值置灰
+// 插件 __call__ 钩子分发：设置/恢复 ext 帧上下文，异常经本地 setjmp 恢复后重抛（vm.cpp precall）
+Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, Dict* kw);
 char* pyl_zip_read_entry(VM& vm, const char* zip_path, const char* entry, uint32_t* out_len);
 bool  pyl_zip_locate(VM& vm, const char* zip_path, const char* entry);
 char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry);  // 返回真实路径（malloc）
