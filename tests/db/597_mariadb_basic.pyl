@@ -1,0 +1,105 @@
+# 597_mariadb_basic — 联机：连接与连接属性、CRUD、fetch*、description、rowcount/
+# lastrowid/warnings、上下文管理器、关闭后的异常、escape_string/show_warnings。
+# 需要 PYLUA_TEST_MARIADB 与建表权限（表 pylua_mariadb_597）；输出为自录基线。
+import mariadb
+from mariadb_compliance import connect, etype, attempt, section
+
+T = 'pylua_mariadb_597'
+
+section('connect and attributes')
+conn = connect()
+print(type(conn).__name__, isinstance(conn, mariadb.Connection), isinstance(conn, mariadb.SyncConnection),
+      conn.server_port > 0, len(conn.server_version_info) == 3,
+      conn.get_server_version() == conn.server_version_info,
+      conn.server_version // 10000 == conn.server_version_info[0])
+print(isinstance(conn.server_info, str), bool(conn.server_info), conn.character_set,
+      conn.character_set_name, conn.collation, conn.character_set == conn.character_set_name)
+print(isinstance(conn.thread_id, int), conn.thread_id == conn.connection_id,
+      isinstance(conn.client_capabilities, int), isinstance(conn.server_capabilities, int),
+      isinstance(conn.extended_server_capabilities, int))
+print(conn.tls_cipher, conn.tls_version, conn.tls_peer_cert_info, type(conn.server_mariadb).__name__,
+      conn.open, conn.auto_reconnect, conn.autocommit, conn._closed)
+print(type(conn.socket).__name__, conn.socket.fileno() > 0,
+      conn.socket.fileno() == conn.socket.fileno(), isinstance(conn.dsn, dict), len(conn.dsn) > 0)
+print(conn.Error is mariadb.Error, conn.PoolError is mariadb.PoolError,
+      conn.xid is mariadb.Connection.xid)
+
+section('cursor basics')
+cur = conn.cursor()
+print(type(cur).__name__, cur.description, cur.rowcount, cur.rownumber, cur.arraysize, cur.buffered,
+      cur.closed, cur.connection is conn, cur.statement, cur.lastrowid, cur.warnings)
+cur.execute('DROP TABLE IF EXISTS %s' % T)
+cur.execute('CREATE TABLE %s (id INT PRIMARY KEY, name VARCHAR(32), score DECIMAL(6,2))' % T)
+print(cur.rowcount, cur.description, cur.field_count, cur.lastrowid)
+print(etype(lambda: cur.fetchone()))
+cur.execute('INSERT INTO %s VALUES (?, ?, ?)' % T, (1, 'a', 1.5))
+print(cur.rowcount, cur.description, cur.field_count, type(cur.description).__name__)
+print(etype(lambda: cur.executemany('INSERT INTO %s VALUES (?, ?)' % T, [])))
+cur.executemany('INSERT INTO %s VALUES (?, ?, ?)' % T, [(2, "b'b", None), (3, 'c', 7.5)])
+print(cur.rowcount, cur.warnings)
+cur.execute('SELECT id, name, score FROM %s ORDER BY id' % T)
+desc = cur.description
+print([d[0] for d in desc], [d[1] for d in desc], len(desc[0]), desc[0][6], desc[1][6])
+print(desc[0][1] == mariadb.NUMBER, desc[1][1] == mariadb.STRING, desc[2][1] == mariadb.NUMBER)
+print(mariadb.fieldinfo().type(desc[0]), mariadb.fieldinfo().type(desc[1]),
+      mariadb.fieldinfo().type(desc[2]), mariadb.fieldinfo().flag(desc[0]), mariadb.fieldinfo().flag(desc[1]))
+print(sorted(cur.metadata) == sorted(['catalog', 'schema', 'field', 'org_field', 'table',
+                                      'org_table', 'type', 'charset', 'length', 'max_length',
+                                      'decimals', 'flags', 'ext_type_or_format']),
+      cur.metadata['field'], cur.metadata['table'], cur.metadata['type'] == tuple([d[1] for d in desc]))
+print(cur.rowcount, cur.rownumber, cur.field_count)
+rows = cur.fetchall()
+print(rows, [(type(v).__name__) for v in rows[0]], cur.rownumber, cur.fetchall())
+cur.execute('SELECT id FROM %s ORDER BY id' % T)
+print(cur.fetchone(), cur.fetchmany(2), cur.fetchone(), cur.fetchmany(), cur.fetchmany(0))
+cur.execute('SELECT id FROM %s ORDER BY id' % T)
+print([r[0] for r in cur], cur.rownumber, list(cur) == [])
+cur.execute('SELECT id FROM %s ORDER BY id' % T)
+print(cur.next(), cur.next())
+cur.execute('UPDATE %s SET score = ? WHERE id = ?' % T, (9.25, 1))
+print(cur.rowcount, cur.affected_rows, cur.lastrowid, cur.nextset())
+cur.execute('UPDATE %s SET score = 1 WHERE id = 99' % T)
+print(cur.rowcount)
+cur.execute('DELETE FROM %s WHERE id = 3' % T)
+print(cur.rowcount)
+cur.execute('SELECT name, score FROM %s WHERE id = 2' % T)
+print(cur.fetchone())
+
+section('lastrowid')
+cur.execute('DROP TABLE IF EXISTS %s' % (T + '_ai'))
+cur.execute('CREATE TABLE %s (id INT PRIMARY KEY AUTO_INCREMENT, v INT)' % (T + '_ai'))
+cur.execute('INSERT INTO %s (v) VALUES (?)' % (T + '_ai), (10,))
+print(cur.rowcount, cur.lastrowid, cur.insert_id)
+cur.execute('DROP TABLE %s' % (T + '_ai'))
+
+section('context managers and close')
+with connect() as c2:
+    with c2.cursor() as k:
+        k.execute('SELECT ? AS x', ('in',))
+        print(k.fetchone(), k.closed)
+    print(k.closed, c2._closed)
+print(c2._closed, etype(lambda: c2.ping()), etype(lambda: c2.cursor()), c2.closed)
+cur.execute('SELECT 7')
+print(cur.fetchone(), cur.closed)
+conn.close()
+print(conn._closed, conn.closed, etype(lambda: conn.server_version))
+print(etype(lambda: conn.commit()), etype(lambda: conn.cursor()), etype(lambda: cur.execute('SELECT 1')),
+      cur.closed)
+print(etype(lambda: conn.close()), etype(lambda: conn.rollback()))
+
+section('misc')
+conn = connect()
+print(conn.escape_string("a'b\\c\nd"), etype(lambda: conn.escape_string(1)))
+cur = conn.cursor()
+cur.execute('SELECT COUNT(*) FROM %s' % T)
+print(cur.fetchone(), cur.warnings, conn.warnings, conn.show_warnings())
+cur.execute("SELECT 'x' + 1")
+w = conn.show_warnings()
+print(cur.fetchall(), len(w), w[0][0], w[0][1] == 1292, isinstance(w[0][2], str), conn.warnings)
+cur.execute('SELECT 1')
+print(conn.show_warnings(), cur.warnings)
+cur.execute('SELECT DATABASE()')
+print(cur.fetchone()[0] == conn.database)
+print(etype(lambda: conn.kill('x')), etype(lambda: conn.select_db(None)))
+cur.execute('DROP TABLE %s' % T)
+conn.close()

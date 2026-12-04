@@ -1,0 +1,77 @@
+# 601_mariadb_async_uri — 联机：URI 连接串与关键字覆盖、asyncConnect / AsyncConnection /
+# AsyncCursor（async with / async for）、create_async_pool（2.0 新增项的异步门面）。
+# 只需要 PYLUA_TEST_MARIADB（URI 形式），不建表；输出为自录基线。
+import asyncio
+import mariadb
+from mariadb_compliance import URI, KW, need_uri, etype, section
+
+section('uri')
+need_uri()
+conn = mariadb.connect(URI, connect_timeout=10)
+print(type(conn).__name__, conn.server_port > 0, conn.dsn.get('connect_timeout'),
+      isinstance(conn.database, str))
+conn.close()
+print(etype(lambda: mariadb.connect(URI, bogus=1)))
+print(etype(lambda: mariadb.connect('mariadb://pylua:pylua@127.0.0.1:1/pylua601', connect_timeout=2)))
+print(etype(lambda: mariadb.connect('not a uri', bogus=1)))
+
+
+async def main():
+    out = []
+    async with await mariadb.asyncConnect(URI) as conn:
+        out.append(type(conn).__name__, isinstance(conn, mariadb.Connection))
+        cur = conn.cursor()
+        out.append(type(cur).__name__, isinstance(cur, mariadb.Cursor))
+        await cur.execute('SELECT ? AS a, ? AS b', (b'\x01', 7))
+        out.append(await cur.fetchone())
+        await cur.execute('SELECT ? AS s', ('v',))
+        out.append(await cur.fetchall())
+        await cur.execute('SELECT 1 AS x UNION ALL SELECT 2')
+        rows = []
+        async for row in cur:
+            rows.append(row)
+        out.append(rows)
+        async with conn.cursor(dictionary=True) as c2:
+            await c2.execute('SELECT 4 AS v')
+            out.append(await c2.fetchall())
+        await conn.commit()
+        await conn.rollback()
+        await conn.ping()
+        out.append(await conn.show_warnings())
+        await conn.select_db(KW.get('database'))
+        out.append(conn.open, conn.autocommit, cur.closed, c2.closed)
+        await cur.execute('SELECT ? AS a, ? AS b', (b'\x01', 7))
+        await cur.scroll(0, 'absolute')
+        out.append(await cur.fetchone())
+        out.append(await cur.fetchone())
+        out.append(await cur.fetchmany())
+        await cur.close()
+    out.append(conn._closed, cur.closed)
+    conn2 = await mariadb.AsyncConnection.connect(URI)
+    out.append(isinstance(conn2, mariadb.AsyncConnection), conn2.open)
+    await conn2.reconnect()
+    out.append(conn2.open)
+    await conn2.change_user(KW.get('user'), KW.get('password'), KW.get('database'))
+    await conn2.close()
+    out.append(conn2._closed)
+    pool = await mariadb.create_async_pool(min_size=1, max_size=1, **KW)
+    out.append(type(pool).__name__, pool.size)
+    async with await pool.get_connection() as c:
+        k = c.cursor()
+        await k.execute('SELECT 5 AS v')
+        out.append(await k.fetchone())
+    out.append(pool.size)
+    c = await pool.acquire()
+    out.append(pool.size)
+    await pool.release(c)
+    await pool.close()
+    out.append(pool.size)
+    return out
+
+
+section('async')
+print(asyncio.run(main()))
+print(etype(lambda: asyncio.run(mariadb.asyncConnect(URI, pool_name='x'))))
+print(etype(lambda: asyncio.run(mariadb.asyncConnect(
+    'mariadb://pylua:pylua@127.0.0.1:1/pylua601', connect_timeout=2))))
+print(etype(lambda: asyncio.run(mariadb.create_async_pool(min_size=2, max_size=1))))

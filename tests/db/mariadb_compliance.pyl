@@ -1,0 +1,62 @@
+# mariadb_compliance — MariaDB 联机用例的公共辅助（无 .out：辅助模块，不算用例）
+# ============================================================================
+# 连接参数取环境变量 PYLUA_TEST_MARIADB（URI 形式，不进仓库）：
+#     mariadb://user:password@host:port/database
+# 显式运行：pylua --test-suite tests/db（未设环境变量时各用例以提示信息失败）。
+# 用例会在该库里建/删 pylua_mariadb_<用例号> 前缀的表与存储过程，需要相应权限。
+# 输出只打印与服务器无关的确定性内容（布尔、类型名、归一后的值）；.out 为自录基线。
+# 设计见 docs/MariaDB驱动设计.md。
+
+import os
+import mariadb
+from db.drivers.mariadb._sql import parse_uri
+
+URI = os.environ.get('PYLUA_TEST_MARIADB') or ''
+KW = parse_uri(URI) if URI else {}
+
+
+def need_uri():
+    if not URI:
+        raise SystemExit('PYLUA_TEST_MARIADB is not set '
+                         '(mariadb://user:password@host:port/database)')
+    return URI
+
+
+def connect(**override):
+    """按环境变量里的参数建连接；override 追加/覆盖关键字。"""
+    need_uri()
+    kw = dict(KW)
+    kw.update(override)
+    return mariadb.connect(**kw)
+
+
+def section(title):
+    print('--', title, '--')
+
+
+def etype(fn):
+    """只取异常类名（成功返回 'no-error'）。"""
+    try:
+        fn()
+        return 'no-error'
+    except Exception as e:
+        return type(e).__name__
+
+
+def attempt(label, fn):
+    """执行 fn 并打印确定性结果/异常。"""
+    try:
+        r = fn()
+        print(label, '->', r)
+    except Exception as e:
+        print(label, '->', type(e).__name__ + ':', e)
+
+
+def err_of(fn):
+    """执行 fn，返回 (异常类名, errno, sqlstate, msg 是 str, args[0] == errno)；成功为 'no-error'。"""
+    try:
+        fn()
+    except mariadb.Error as e:
+        return (type(e).__name__, e.errno, e.sqlstate, isinstance(e.msg, str),
+                e.args[0] == e.errno)
+    return 'no-error'

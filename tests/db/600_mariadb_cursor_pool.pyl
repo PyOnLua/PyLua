@@ -1,0 +1,163 @@
+# 600_mariadb_cursor_pool — 联机：行形状（dictionary/named_tuple）、非缓冲游标、prepared /
+# binary / cursor_type=READ_ONLY、scroll、executemany 与指示符、多结果集、callproc、
+# 1.1 ConnectionPool、2.0 create_pool。
+# 需要 PYLUA_TEST_MARIADB 与建表/建存储过程权限（表 pylua_mariadb_600、存储过程
+# pylua600_proc）；输出为自录基线。
+import mariadb
+from mariadb_compliance import connect, etype, err_of, section, KW
+from mariadb.constants import CURSOR, INDICATOR
+
+T = 'pylua_mariadb_600'
+P = 'pylua600_proc'
+DDL = 'CREATE TABLE %s (id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(20), v INT)' % T
+
+section('row shapes')
+conn = connect()
+cur = conn.cursor()
+cur.execute('DROP TABLE IF EXISTS %s' % T)
+cur.execute(DDL)
+cur.executemany('INSERT INTO %s (name, v) VALUES (?, ?)' % T, [('a', 1), ('b', None), ('a', 3)])
+print(cur.rowcount)
+cur.execute('SELECT * FROM %s ORDER BY id' % T)
+print(cur.fetchall())
+d = mariadb.Cursor(conn, dictionary=True)
+d.execute('SELECT id, name, v FROM %s ORDER BY id' % T)
+rows = d.fetchall()
+print(rows, [sorted(r) == ['id', 'name', 'v'] for r in rows])
+n = mariadb.Cursor(conn, named_tuple=True)
+n.execute('SELECT id, name, v FROM %s ORDER BY id' % T)
+r = n.fetchone()
+print(r, type(r).__name__, r.id, r.name, r.v, r[0], tuple(r))
+n.execute('SELECT id AS `select`, name AS _x, v AS id FROM %s LIMIT 1' % T)
+print(n.fetchone())
+
+section('unbuffered')
+u = mariadb.Cursor(conn, buffered=False)
+u.execute('SELECT id FROM %s ORDER BY id' % T)
+print(u.buffered, u.fetchone(), u.rowcount, u.rownumber, u.fetchall(), u.rownumber)
+print(etype(lambda: u.scroll(0, 'absolute')))
+u.execute('SELECT id FROM %s' % T)
+print(u.fetchone(), u.rowcount)
+u.execute('SELECT 9')
+print(u.fetchone())
+u.execute('SELECT id FROM %s' % T, buffered=True)
+print(u.buffered, u.fetchall())
+u.close()
+
+section('prepared')
+p = mariadb.Cursor(conn, prepared=True)
+print(p.execute('INSERT INTO %s (name, v) VALUES (?, ?)' % T, ('p', 1)), p.rowcount)
+p.execute('this text is ignored', ('p', 2))
+print(p.rowcount, p.lastrowid, p.statement, p.description)
+p.executemany('INSERT INTO %s (name, v) VALUES (?, ?)' % T, [('q', 4), ('q', 5)])
+print(p.rowcount, p._prepared)
+p.close()
+print(p.closed, etype(lambda: p.execute('SELECT 1')))
+
+section('binary and read-only cursor')
+b = mariadb.Cursor(conn, binary=True)
+b.execute('SELECT ? AS s, ? AS n', ('x', 5))
+print(b.fetchall(), b.description[0][0], b.description[0][1] == mariadb.STRING,
+      b.description[1][1] == mariadb.NUMBER)
+b.execute('SELECT 8')
+print(b.fetchall())
+ro = mariadb.Cursor(conn, cursor_type=CURSOR.READ_ONLY)
+ro.execute('SELECT id FROM %s ORDER BY id' % T)
+print(ro.fetchall(), ro.rowcount)
+ro.close()
+
+section('scroll')
+s = mariadb.Cursor(conn)
+s.execute('SELECT id FROM %s ORDER BY id' % T)
+print(s.fetchone(), s.rownumber)
+s.scroll(1)
+print(s.fetchone(), s.rownumber)
+s.scroll(-1)
+print(s.fetchone())
+s.scroll(0, 'absolute')
+print(s.fetchone())
+for v, m in ((-1, 'relative'), (99, 'relative'), (99, 'absolute'), (0, 'relative'), (0, 'bogus')):
+    print(v, m, etype(lambda: s.scroll(v, m)))
+s.execute('SELECT 1')
+print(etype(lambda: s.scroll(1)), s.fetchone())
+s.execute('INSERT INTO %s (name) VALUES (?)' % T, ('s',))
+print(etype(lambda: s.scroll(1)))
+
+section('executemany indicators')
+cur.execute('DELETE FROM %s WHERE name = ?' % T, ('i',))
+cur.executemany('INSERT INTO %s (name, v) VALUES (?, ?)' % T,
+                [('i', INDICATOR.IGNORE_ROW), ('i', 1), (INDICATOR.IGNORE, INDICATOR.IGNORE),
+                 ('i', INDICATOR.DEFAULT), ('i', INDICATOR.NULL)])
+print(cur.rowcount)
+cur.execute('SELECT name, v FROM %s WHERE name = ? ORDER BY id' % T, ('i',))
+print(cur.fetchall())
+cur.execute('DELETE FROM %s WHERE name = ?' % T, ('i',))
+
+section('multi result sets')
+m = conn.cursor()
+m.execute('SELECT 1; SELECT 2')
+print(m.fetchall(), m.nextset(), m.fetchall(), m.nextset())
+m.execute('SELECT 1; SELECT 2')
+print(m.fetchone(), m.nextset(), m.fetchone())
+m.close()
+
+section('callproc')
+cur.execute('DROP PROCEDURE IF EXISTS %s' % P)
+print(err_of(lambda: cur.execute('CREATE PROCEDURE %s (IN p INT, OUT q INT) '
+                                 'BEGIN SELECT p * 2 AS dbl; SET q = p + 1; END' % P)))
+c = conn.cursor()
+print(err_of(lambda: c.callproc(P, (4, 0))))
+sets = []
+while True:
+    sets.append((c.sp_outparams, c.fetchall()))
+    if not c.nextset():
+        break
+print(sets)
+print(err_of(lambda: c.callproc(P)))
+c.close()
+print(err_of(lambda: cur.execute('DROP PROCEDURE IF EXISTS %s' % P)))
+
+section('connection pool 1.1')
+pool = mariadb.ConnectionPool(pool_name='pylua600', pool_size=2, **KW)
+print(pool.pool_name, pool.pool_size, pool.connection_count, pool.max_size,
+      pool.pool_reset_connection, type(pool).__name__)
+c1 = mariadb.connect(pool_name='pylua600', **KW)
+print(c1._pool is pool, pool.connection_count)
+c1.cursor().execute('SELECT 10')
+c1.close()
+print(pool.connection_count)
+print(etype(lambda: mariadb.connect(pool_name='pylua600', host='other-host', user='nobody')))
+print(etype(lambda: mariadb.ConnectionPool(pool_name='pylua600', **KW)))
+a = pool.get_connection()
+b2 = pool.get_connection()
+print(pool.connection_count, etype(lambda: pool.get_connection()), a is not b2, a._used, b2._used)
+a.cursor().execute('CREATE TEMPORARY TABLE pylua600_tmp (x INT)')
+a.close()
+a2 = pool.get_connection()
+print(a2 is a, etype(lambda: a2.cursor().execute('SELECT * FROM pylua600_tmp')))
+a2.close()
+b2.close()
+print(pool.connection_count)
+pool.close()
+print(pool.connection_count, 'pylua600' in mariadb._CONNECTION_POOLS, len(mariadb._CONNECTION_POOLS))
+print(etype(lambda: pool.get_connection()))
+
+section('pool 2.0')
+sp = mariadb.create_pool(min_size=1, max_size=2, **KW)
+print(sp.size, sp.config.min_size, sp.config.max_size, type(sp).__name__)
+with sp.get_connection() as pc:
+    k = pc.cursor()
+    k.execute('SELECT 20')
+    print(k.fetchone())
+print(sp.size, pc._closed)
+q1 = sp.acquire()
+q2 = sp.acquire()
+print(sp.size, etype(lambda: sp.acquire()))
+sp.release(q1)
+print(sp.size, sp.acquire() is q1)
+sp.close()
+print(sp.size, etype(lambda: sp.acquire()))
+print(etype(lambda: mariadb.create_pool(max_size=0)))
+
+cur.execute('DROP TABLE %s' % T)
+conn.close()
