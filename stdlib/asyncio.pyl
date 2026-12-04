@@ -224,7 +224,7 @@ class _EventLoop:
         self.remove_reader(fd)
         tok = self._tok_next
         self._tok_next = tok + 1
-        if __aio_watch(fd, 1, tok, 0) != 0:
+        if __aio_watch(fd, 1, tok, 2) != 0:   # flags=2 (PYL_AIO_LEVEL)：add_reader 保持登记
             raise OSError('cannot watch fd ' + str(fd) + ' for reading')
         self._readers[fd] = (callback, args, tok)
         _WATCHES[tok] = (callback, args)
@@ -232,7 +232,7 @@ class _EventLoop:
         self.remove_writer(fd)
         tok = self._tok_next
         self._tok_next = tok + 1
-        if __aio_watch(fd, 2, tok, 0) != 0:
+        if __aio_watch(fd, 2, tok, 2) != 0:   # flags=2 (PYL_AIO_LEVEL)：add_writer 保持登记
             raise OSError('cannot watch fd ' + str(fd) + ' for writing')
         self._writers[fd] = (callback, args, tok)
         _WATCHES[tok] = (callback, args)

@@ -383,6 +383,10 @@ static int x_aio_watch(pyl_vm* v, void* owner, int fd, uint32_t mask, int64_t to
                        uint32_t flags) {
   return pyl_aio_watch(as_vm(v), owner, fd, mask, token, flags);
 }
+static int x_aio_watch_cb(pyl_vm* v, void* owner, int fd, uint32_t mask, int64_t token,
+                          uint32_t flags, pyl_cfun_t fn, void* user) {
+  return pyl_aio_watch_cb(as_vm(v), owner, fd, mask, token, flags, fn, user);
+}
 static int x_aio_unwatch(pyl_vm* v, void* owner, int fd, uint32_t mask, int64_t token) {
   return pyl_aio_unwatch(as_vm(v), owner, fd, mask, token);
 }
@@ -802,6 +806,8 @@ const pyl_ApiV1 pyl_ext_api_v1 = {
     // v6：通用 8 槽
     x_self_value, x_find_global, x_pcall_kw, x_kwargs, x_repr_value,
     x_isinstance, x_plugin_self, x_type_name,
+    // v6 同版本表尾追加：就绪回调
+    x_aio_watch_cb,
 };
 
 // ---- loadlib(path, symbol) 内建 ----

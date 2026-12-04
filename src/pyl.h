@@ -1243,6 +1243,8 @@ void   pyl_aio_destroy(VM& vm);
 
 // ---- v6：asyncio 事件桥 ----
 int  pyl_aio_watch(VM& vm, void* owner, int fd, uint32_t mask, int64_t token, uint32_t flags);
+int  pyl_aio_watch_cb(VM& vm, void* owner, int fd, uint32_t mask, int64_t token,
+                      uint32_t flags, pyl_cfun_t fn, void* user);
 int  pyl_aio_unwatch(VM& vm, void* owner, int fd, uint32_t mask, int64_t token);
 int  pyl_aio_post(void* wake_handle, void* owner, pyl_cfun_t fn, void* user,
                   pyl_value payload, uint32_t flags);

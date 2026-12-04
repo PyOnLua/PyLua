@@ -65,12 +65,24 @@ struct AioEvent {
   std::string payload;
 };
 
-// v6 就绪登记：插件/脚本对 fd 的可读可写兴趣（电平触发；ONE_SHOT 触发一次即摘）
+// v6 就绪登记：插件/脚本对 fd 的可读可写兴趣。
+// cb 非空 = 就绪回调（aio_watch_cb，默认电平触发）；cb 为空 = 事件进脚本队列
+// （默认 one-shot，置 PYL_AIO_LEVEL 才保持登记——插件侧无消费者时避免空转）。
 struct ReadyWatch {
   int64_t token;
   uint32_t mask;   // PYL_AIO_READ / PYL_AIO_WRITE
-  uint32_t flags;  // PYL_AIO_ONESHOT
+  uint32_t flags;  // PYL_AIO_ONESHOT / PYL_AIO_LEVEL
   void* owner;     // 插件对象 self（GC 回收时宿主按 owner 摘除）；脚本登记为 NULL
+  pyl_cfun_t cb;   // aio_watch_cb 的就绪回调；NULL = 走事件队列
+  void* cb_user;
+};
+
+// v6 就绪回调待执行项（owner 线程 poll 内产生，pyl_aio_poll_take 内执行）
+struct WatchFire {
+  pyl_cfun_t fn;
+  void* user;
+  int64_t token;
+  void* owner;
 };
 
 // v6 跨线程投递：aio_post 排队的回调
@@ -110,6 +122,7 @@ struct AioState {
   std::map<int, Watcher*> pending;   // token → watcher（挂起中）
   std::map<int, FdEntry> fds;        // POSIX: fd → 关注集（操作 watcher + v6 就绪登记）
   std::map<int, std::vector<ReadyWatch>> ready;  // v6 Windows: fd → 就绪登记（WSAPoll）
+  std::deque<WatchFire> fires;       // v6：aio_watch_cb 待执行回调（poll 产生、poll_take 执行）
 #ifdef AIO_BACKEND_IOCP
   HANDLE iocp = nullptr;
   LPFN_CONNECTEX connect_ex = nullptr;
@@ -376,8 +389,12 @@ void posix_ready_emit(AioState& st, const std::vector<std::pair<int, bool>>& rea
     bool dropped = false;
     for (size_t i = 0; i < v.size();) {
       if (!(v[i].mask & bit)) { i++; continue; }
-      ev_push(st, (int)v[i].token, status, "");
-      if (v[i].flags & PYL_AIO_ONESHOT) { v.erase(v.begin() + (long)i); dropped = true; }
+      // 回调登记 → 交给 poll_take 在循环线程执行；无回调 → 事件进脚本队列
+      if (v[i].cb) st.fires.push_back({v[i].cb, v[i].cb_user, v[i].token, v[i].owner});
+      else ev_push(st, (int)v[i].token, status, "");
+      // 移除规则：显式 ONESHOT；无回调登记默认 one-shot（脚本 add_reader 会置 LEVEL）
+      bool oneshot = (v[i].flags & PYL_AIO_ONESHOT) || (!v[i].cb && !(v[i].flags & PYL_AIO_LEVEL));
+      if (oneshot) { v.erase(v.begin() + (long)i); dropped = true; }
       else i++;
     }
     if (dropped && it->second.rd.empty() && it->second.wr.empty() && it->second.rdy.empty()) {
@@ -490,8 +507,11 @@ bool win_poll_ready(AioState& st, int timeout_ms) {
     if (!re) continue;
     auto it = st.ready.find(keys[i]);
     if (it == st.ready.end()) continue;
-    if (re & POLLNVAL) {  // 句柄失效：摘除登记并发错误事件（避免循环空转）
-      for (const ReadyWatch& r : it->second) ev_push(st, (int)r.token, 2, "invalid socket");
+    if (re & POLLNVAL) {  // 句柄失效：摘除登记（有回调的先给一次 wake，非回调发错误事件）
+      for (const ReadyWatch& r : it->second) {
+        if (r.cb) st.fires.push_back({r.cb, r.cb_user, r.token, r.owner});
+        else ev_push(st, (int)r.token, 2, "invalid socket");
+      }
       st.ready.erase(it);
       any = true;
       continue;
@@ -502,15 +522,18 @@ bool win_poll_ready(AioState& st, int timeout_ms) {
     if (!rd && !wr) continue;
     for (size_t j = 0; j < it->second.size();) {
       ReadyWatch& r = it->second[j];
+      bool oneshot = (r.flags & PYL_AIO_ONESHOT) || (!r.cb && !(r.flags & PYL_AIO_LEVEL));
       if (rd && (r.mask & PYL_AIO_READ)) {
-        ev_push(st, (int)r.token, 3, "");
+        if (r.cb) st.fires.push_back({r.cb, r.cb_user, r.token, r.owner});
+        else ev_push(st, (int)r.token, 3, "");
         any = true;
-        if (r.flags & PYL_AIO_ONESHOT) { it->second.erase(it->second.begin() + (long)j); continue; }
+        if (oneshot) { it->second.erase(it->second.begin() + (long)j); continue; }
       }
       if (wr && (r.mask & PYL_AIO_WRITE)) {
-        ev_push(st, (int)r.token, 4, "");
+        if (r.cb) st.fires.push_back({r.cb, r.cb_user, r.token, r.owner});
+        else ev_push(st, (int)r.token, 4, "");
         any = true;
-        if (r.flags & PYL_AIO_ONESHOT) { it->second.erase(it->second.begin() + (long)j); continue; }
+        if (oneshot) { it->second.erase(it->second.begin() + (long)j); continue; }
       }
       j++;
     }
@@ -918,10 +941,56 @@ int pyl_aio_send(VM& vm, int fd, const char* data, uint32_t len) {
 int pyl_aio_accept(VM& vm, int lfd) { return aio_accept(*aio_get(vm), lfd); }
 void pyl_aio_close(VM& vm, int fd) { aio_close_fd(*aio_get(vm), fd); }
 size_t pyl_aio_pending(VM& vm) { return aio_pending(*aio_get(vm)); }
+// v6：在 owner 线程执行一次插件回调（ext 实参 = [payload]）。
+// 本地 setjmp 落点保护：回调抛错时恢复 VM 上下文后重抛给脚本层（循环顶层口径）。
+static void invoke_ext_cb(VM& vm, pyl_cfun_t fn, void* user, pyl_value payload) {
+  if (!fn) return;
+  uint32_t ab = vm.co->stack_top;
+  stack_ensure(vm, vm.co, ab + 1);
+  vm.co->stack[ab] = (Value)payload;
+  vm.co->stack_top = ab + 1;
+  uint32_t save_base = vm.ext_args_base;
+  int32_t save_n = vm.ext_nargs;
+  Dict* save_kw = vm.ext_kw;
+  vm.ext_args_base = ab;
+  vm.ext_nargs = 1;
+  vm.ext_kw = nullptr;
+  jmp_buf jb;
+  jmp_buf* volatile saved = vm.recover;
+  Coroutine* volatile co0 = vm.co;
+  CallInfo* volatile ci0 = vm.co->ci;
+  uint32_t volatile top0 = ab + 1;
+  uint32_t volatile hc0 = vm.host_calls;
+  uint32_t volatile pause_d0 = vm.pause_n;
+  vm.recover = &jb;
+  if (setjmp(jb)) {
+    pyl_gc_pause_land(vm, pause_d0);  // 落点第一句：作废被抛弃帧里的 GcPause 登记
+    pyl_land_recover(vm, &jb, saved, co0, ci0, top0, hc0, pause_d0);
+    vm.ext_args_base = save_base;
+    vm.ext_nargs = save_n;
+    vm.ext_kw = save_kw;
+    stack_shrink_top(vm.co, ab);
+    pyl_throw(vm, vm.err);
+  }
+  fn(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, ab, 1, nullptr, user);
+  vm.recover = saved;
+  vm.ext_args_base = save_base;
+  vm.ext_nargs = save_n;
+  vm.ext_kw = save_kw;
+  stack_shrink_top(vm.co, ab);
+}
+
 // poll + 取事件（转脚本 list[tuple(token,status,payload)]；GC pin 由调用方管理）payload
 void pyl_aio_poll_take(VM& vm, int timeout_ms, List* out) {
   AioState& st = *aio_get(vm);
   aio_poll(st, timeout_ms);
+  // v6：先执行就绪回调（aio_watch_cb）——回调里可能继续 aio_post/调脚本回调
+  while (!st.fires.empty()) {
+    KeepRelease kr(vm);
+    WatchFire f = st.fires.front();
+    st.fires.pop_front();
+    invoke_ext_cb(vm, f.fn, f.user, pyl_int(vm, (int64_t)(int)f.token));
+  }
   while (!st.events.empty()) {
     AioEvent& e = st.events.front();
     Value pv = e.status == 2
@@ -1005,10 +1074,15 @@ int pyl_aio_post(void* wake_handle, void* owner, pyl_cfun_t fn, void* user,
 
 // v6：登记 fd 就绪兴趣（仅 owner 线程）。返回 0 成功 / -1 失败（fd 不可等待）。
 int pyl_aio_watch(VM& vm, void* owner, int fd, uint32_t mask, int64_t token, uint32_t flags) {
+  return pyl_aio_watch_cb(vm, owner, fd, mask, token, flags, nullptr, nullptr);
+}
+
+int pyl_aio_watch_cb(VM& vm, void* owner, int fd, uint32_t mask, int64_t token,
+                     uint32_t flags, pyl_cfun_t fn, void* user) {
   if (fd < 0 || !(mask & (PYL_AIO_READ | PYL_AIO_WRITE))) return -1;
   AioState& st = *aio_get(vm);
   if (!aio_init(st)) return -1;
-  ReadyWatch r{token, mask, flags, owner};
+  ReadyWatch r{token, mask, flags, owner, fn, user};
 #ifdef _WIN32
   // Windows 只有 socket 可用 WSAPoll 等：非 socket 句柄在注册期直接失败
   int type = 0, tl = (int)sizeof(type);
@@ -1083,6 +1157,9 @@ void pyl_aio_release_owner(VM& vm, void* owner) {
     }
   }
 #endif
+  st.fires.erase(std::remove_if(st.fires.begin(), st.fires.end(),
+                                [&](const WatchFire& f) { return f.owner == owner; }),
+                 st.fires.end());
   if (st.wake) {
     std::lock_guard<std::mutex> g(st.wake->m);
     auto& q = st.wake->posts;
@@ -1094,55 +1171,22 @@ void pyl_aio_release_owner(VM& vm, void* owner) {
 int pyl_aio_running(VM& vm) { return vm.aio_loop_running ? 1 : 0; }
 
 // v6：在事件循环线程执行 aio_post 排队的回调（_run_once 每轮顶部调用）。
-// 回调经本地 setjmp 落点保护；抛错按循环顶层口径恢复 VM 后重抛。
+// 逐条从队列弹出执行（不建本地容器——回调抛错时不会跳过容器析构）。
 int pyl_aio_drain_posts(VM& vm) {
   AioState* sp = (AioState*)vm.aio_state;
   if (!sp || !sp->wake) return 0;
   AioWake* w = sp->wake;
-  std::vector<AioPost> batch;
-  {
-    std::lock_guard<std::mutex> g(w->m);
-    if (w->closed || w->posts.empty()) return 0;
-    batch.assign(w->posts.begin(), w->posts.end());
-    w->posts.clear();
-  }
   int n = 0;
-  for (AioPost& p : batch) {
-    KeepRelease kr(vm);  // 本轮回调可重入分配/回收：水位在取值之前
-    uint32_t ab = vm.co->stack_top;
-    stack_ensure(vm, vm.co, ab + 1);
-    vm.co->stack[ab] = (Value)p.payload;
-    vm.co->stack_top = ab + 1;
-    uint32_t save_base = vm.ext_args_base;
-    int32_t save_n = vm.ext_nargs;
-    Dict* save_kw = vm.ext_kw;
-    vm.ext_args_base = ab;
-    vm.ext_nargs = 1;
-    vm.ext_kw = nullptr;
-    jmp_buf jb;
-    jmp_buf* volatile saved = vm.recover;
-    Coroutine* volatile co0 = vm.co;
-    CallInfo* volatile ci0 = vm.co->ci;
-    uint32_t volatile top0 = ab + 1;
-    uint32_t volatile hc0 = vm.host_calls;
-    uint32_t volatile pause_d0 = vm.pause_n;
-    vm.recover = &jb;
-    if (setjmp(jb)) {
-      pyl_gc_pause_land(vm, pause_d0);  // 落点第一句：作废被抛弃帧里的 GcPause 登记
-      pyl_land_recover(vm, &jb, saved, co0, ci0, top0, hc0, pause_d0);
-      vm.ext_args_base = save_base;
-      vm.ext_nargs = save_n;
-      vm.ext_kw = save_kw;
-      stack_shrink_top(vm.co, ab);
-      std::vector<AioPost>().swap(batch);  // longjmp 前释放 C++ 容器（避免跳过析构）
-      pyl_throw(vm, vm.err);
+  for (;;) {
+    AioPost p;
+    {
+      std::lock_guard<std::mutex> g(w->m);
+      if (w->closed || w->posts.empty()) break;
+      p = w->posts.front();
+      w->posts.pop_front();
     }
-    p.fn(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, ab, 1, nullptr, p.user);
-    vm.recover = saved;
-    vm.ext_args_base = save_base;
-    vm.ext_nargs = save_n;
-    vm.ext_kw = save_kw;
-    stack_shrink_top(vm.co, ab);
+    KeepRelease kr(vm);  // 本轮回调可重入分配/回收：水位在取值之前
+    invoke_ext_cb(vm, p.fn, p.user, p.payload);
     n++;
   }
   return n;
