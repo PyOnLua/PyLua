@@ -308,6 +308,8 @@ class Connection(dbapi.ConnectionBase):
     def __init__(self, database, *, timeout=5.0, detect_types=0, isolation_level='',
                  check_same_thread=True, factory=None, cached_statements=128,
                  uri=False, autocommit=LEGACY_TRANSACTION_CONTROL):
+        if not isinstance(database, str):
+            raise TypeError('database must be str')
         if autocommit is not True and autocommit is not False and \
                 autocommit != LEGACY_TRANSACTION_CONTROL:
             raise ValueError(
