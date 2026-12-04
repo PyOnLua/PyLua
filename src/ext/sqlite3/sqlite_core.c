@@ -2,13 +2,15 @@
 // ============================================================================
 // 设计见 docs/DB-API设计.md §5。分工：
 //   * 本插件只做"句柄 + 原语"：连接/语句句柄、bind/step/column、错误码；
-//   * DB-API 异常层级、Connection/Cursor/Row 形状全部在 stdlib/sqlite3.pyl；
+//   * DB-API 异常层级与公共层在 stdlib/db/dbapi/__init__.pyl，
+//     Connection/Cursor/Row 形状在 stdlib/db/drivers/sqlite3.pyl；
 //   * 运行期动态加载系统 SQLite（Windows: .pil/exe 同目录 sqlite3.dll →
 //     System32\winsqlite3.dll；POSIX: libsqlite3.so.0 → .so → .dylib），
 //     不 vendor SQLite 源码、不链接导入库。
 //
-// 错误协议（ABI v5，异常优先）：可失败方法直接抛 sqlite3 模块已定义的异常实例
-// （raise_exception("sqlite3", cls, msg)）；值语义保持原样：fetchone 无行 → None，
+// 错误协议（ABI v5，异常优先）：可失败方法直接抛 db.dbapi 已定义的异常实例
+// （raise_exception("db.dbapi", cls, msg)）；裸 import _sqlite3（未加载公共层）时
+// 查找失败回落 RuntimeError。值语义保持原样：fetchone 无行 → None，
 // fetchmany 空 → []，"没有数据" 不进异常通道。
 //
 // 生命周期：连接/游标对象共享 Conn 引用计数（游标持 Conn 指针）；连接 free 只
@@ -288,7 +290,10 @@ static void raise_builtin(const pyl_ApiV1* api, pyl_vm* vm, const char* cls, con
 }
 
 static void raise_cls(const pyl_ApiV1* api, pyl_vm* vm, const char* cls, const char* msg) {
-  api->raise_exception(vm, "sqlite3", cls, msg);
+  // 异常类定义在 db.dbapi（顶层 sqlite3/dbapi 只是转发 shim）。驱动一定先导入
+  // db.dbapi，因此这里按公共层模块名抛错；裸 import _sqlite3 时查找失败回落
+  // RuntimeError（内部件，业务代码应 import sqlite3）。
+  api->raise_exception(vm, "db.dbapi", cls, msg);
 }
 
 static void raise_fmt(const pyl_ApiV1* api, pyl_vm* vm, const char* cls, const char* fmt, ...) {
@@ -297,7 +302,7 @@ static void raise_fmt(const pyl_ApiV1* api, pyl_vm* vm, const char* cls, const c
   va_start(ap, fmt);
   vsnprintf(buf, sizeof buf, fmt, ap);
   va_end(ap);
-  api->raise_exception(vm, "sqlite3", cls, buf);
+  api->raise_exception(vm, "db.dbapi", cls, buf);
 }
 
 static void raise_prog(const pyl_ApiV1* api, pyl_vm* vm, const char* msg) {

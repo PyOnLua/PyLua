@@ -77,7 +77,8 @@ else
     rm -f src/runtime/prelude_src.inc
     echo "note: 非 embed 构建：已删除 src/runtime/prelude_src.inc（内嵌须显式 ./build.sh $MODE embed）"
   fi
-  rm -f stdlib/*.plc
+  # 递归清理（含 db/、debugger/ 等包目录内的陈旧 .plc）
+  find stdlib -name '*.plc' -delete
 fi
 
 # 内核源集不含可选分配器覆盖适配 TU（它只编进 build/libmimalloc.a，见下方 MIMALLOC 段）
@@ -336,9 +337,9 @@ cp "build/$DYLIB" "$KIT/lib/"
 [ "$MINGW" = 1 ] && cp build/libpylua.dll.a "$KIT/lib/"
 # 可选覆盖库随包（MIMALLOC=1）：宿主自行决定是否链接（不链接即普通 CRT 堆）
 if [ "$MIMALLOC" = "1" ]; then cp build/libmimalloc.a "$KIT/lib/"; fi
-# v0.15 脚本标准库随包（.pyl 源；含 _prelude.pyl）。kit 内目录名用 stdlib/——
-# 🔴 Win 大小写不敏感，"Lib" 与 lib/（库存放）同目录会混装
-mkdir -p "$KIT/stdlib" && cp stdlib/*.pyl "$KIT/stdlib/"
+# v0.15 脚本标准库随包（.pyl 源；含 _prelude.pyl 与 db/、debugger/ 等包目录）。
+# kit 内目录名用 stdlib/——🔴 Win 大小写不敏感，"Lib" 与 lib/（库存放）同目录会混装
+mkdir -p "$KIT/stdlib" && cp -r stdlib/. "$KIT/stdlib/"
 # _ctypes.pil 随包（ctypes 二进制底座；外置文件依赖——embed 单文件形态不含，文档明示）
 cp build/Lib/_ctypes.pil "$KIT/stdlib/"
 MIM_KIT_NOTE=""
@@ -383,7 +384,8 @@ $MIM_KIT_NOTE
 
 ## 脚本标准库（v0.15 文件化）
 
-stdlib/ 为脚本标准库（每模块一个 .pyl；含 _prelude.pyl 异常类层级）。放置两法：
+stdlib/ 为脚本标准库（顶层模块 .pyl + 包目录；含 _prelude.pyl 异常类层级与
+db/、debugger/、email/、http/、urllib/、xml/ 等包）。放置两法：
   1. 文件放入宿主可执行旁的 Lib/ 目录（桌面经 <exe>/Lib 槽自动发现，零代码）；
   2. 移动端/自定义布局：vm_create 后 pyl_add_path(vm, "<目录绝对路径>") 再
      pyl_load_stdlib(vm) 补装载（幂等）。

@@ -1,0 +1,8 @@
+# debugger — PyOnLua 本地调试器包
+# ============================================================================
+#   debugger.bdb   调试器底座（sys.settrace / sys.monitoring 后端）
+#   debugger.pdb   交互式调试器（命令集与裁剪见 docs/调试支持.md）
+#
+# 兼容导入：顶层 bdb / pdb 为转发 shim，`breakpoint()` 与 `pylua --pdb` 仍走
+# `import pdb`。本 __init__ 不 eager import pdb（pdb 依赖 cmd/bdb，按需装载）。
+# ============================================================================

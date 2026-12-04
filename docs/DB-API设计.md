@@ -1,8 +1,9 @@
 # DB-API 2.0 公共层与 SQLite 驱动设计
 
 > 状态：**已实施（2026-12-04）**。本文定义分层、接口与验收口径；落地产物为
-> `stdlib/dbapi.pyl` / `stdlib/sqlite3.pyl` / `src/ext/sqlite3/sqlite_core.c`（产物 `build/Lib/_sqlite3.pil`），
-> 用例 588–592。实施中的细节偏差在各节内以「实施备注」标出。
+> `stdlib/db/dbapi/__init__.pyl` / `stdlib/db/drivers/sqlite3.pyl` / `src/ext/sqlite3/sqlite_core.c`
+> （产物 `build/Lib/_sqlite3.pil`），用例 588–592 + 593（包布局）。顶层 `stdlib/dbapi.pyl` / `stdlib/sqlite3.pyl`
+> 为兼容 shim（`import dbapi` / `import sqlite3` 不变）。实施中的细节偏差在各节内以「实施备注」标出。
 > 前置依赖已落地：插件 ABI v5（[ABI-v5扩展计划.md](ABI-v5扩展计划.md)，2026-12-04）。
 > 适用范围：公共 DB-API 2.0 抽象层 + 首个 SQLite 驱动；MySQL/PostgreSQL/ODBC 只留扩展点。
 > 本轮后端决策：**运行期动态加载系统 SQLite**（Windows `winsqlite3.dll` / `sqlite3.dll`，POSIX `libsqlite3`），不 vendor SQLite 源码。
@@ -48,29 +49,31 @@
 
 ```text
 业务代码
-  │
+  │  import sqlite3（顶层 shim，兼容 CPython 模块名）
   ▼
-stdlib/dbapi.pyl        纯脚本公共层（顶层单文件，可进 embed/LAZY）
-  │  异常、类型、ConnectionBase、CursorBase、参数辅助
-  ▼
-stdlib/sqlite3.pyl      纯脚本 SQLite 驱动前端（顶层单文件，可进 embed/LAZY）
+stdlib/db/drivers/sqlite3.pyl   纯脚本 SQLite 驱动前端
   │  connect、Connection、Cursor、Row、错误映射、事务
   ▼
-_sqlite3.pil            外置原生低层（不 embed）
+stdlib/db/dbapi/__init__.pyl    纯脚本公共层
+  │  异常、类型、ConnectionBase、CursorBase、参数辅助
+  ▼
+_sqlite3.pil                    外置原生低层（不 embed）
      动态加载 sqlite3_*；连接/语句句柄、bind/step/column、错误码
 ```
 
-**为什么是顶层单文件而不是包目录：**
+**为什么采用包布局 + 顶层 shim：**
 
-- `tools/embed_stdlib.py` 的 `LAZY` 与 embed 生成只处理 `stdlib/*.pyl` 顶层文件；
-- 包目录（`email/`、`http/`、`urllib/`、`xml/`）不会进入 embed；
-- `sqlite3.pyl` 与 `dbapi.pyl` 做成顶层文件，可随 embed 内嵌；`_sqlite3.pil` 仍外置，这是既有 `.pil` 分发约束。
+- 数据库/调试等成组的项目扩展按包组织（`db/dbapi/`、`db/drivers/`），实现与顶层导入名分离；
+- `import dbapi` / `import sqlite3` 继续可用：顶层 shim 只做 `from db.dbapi import *` /
+  `from db.drivers.sqlite3 import *`，类对象同一、异常捕获不变（`__module__` 见已知问题）；
+- `tools/embed_stdlib.py` 的 `PACKAGES` 支持包目录内嵌（`db`、`debugger`），不再要求顶层单文件；
+  `_sqlite3.pil` 仍外置，这是既有 `.pil` 分发约束。
 
-未来驱动（`mysql.pyl`、`psycopg.pyl` 等）同样做成顶层单文件，`import dbapi` 复用公共基类。
+未来驱动放在 `db/drivers/<name>.pyl`，`from db import dbapi` 复用公共基类；需要 CPython/生态名时再加顶层 shim。
 
 ---
 
-## 3. 公共层 `stdlib/dbapi.pyl`
+## 3. 公共层 `stdlib/db/dbapi/__init__.pyl`
 
 ### 3.1 模块级属性
 
@@ -175,7 +178,7 @@ PyFormat = "pyformat"
 
 ---
 
-## 4. SQLite 前端 `stdlib/sqlite3.pyl`
+## 4. SQLite 前端 `stdlib/db/drivers/sqlite3.pyl`
 
 ### 4.1 模块面
 
@@ -346,7 +349,7 @@ pyl_value pyl_module__sqlite3(const pyl_ApiV1* api, pyl_vm* vm, ...);
 - `lastrowid()` -> int；
 - `reset()`/`close()`。
 
-**错误协议（v5，异常优先）**：所有可失败方法直接抛出脚本层已定义的异常实例——`OperationalError` / `IntegrityError` / `ProgrammingError` / `DatabaseError` 等，由 `raise_exception(vm, "sqlite3", "OperationalError", msg)` 抛出（消息带主/扩展错误码）。不再返回 `[value, error]` 元组，脚本前端也不再逐项解包映射错误码。
+**错误协议（v5，异常优先）**：所有可失败方法直接抛出脚本层已定义的异常实例——`OperationalError` / `IntegrityError` / `ProgrammingError` / `DatabaseError` 等，由 `raise_exception(vm, "db.dbapi", "OperationalError", msg)` 抛出（消息带主/扩展错误码）。异常类定义在 `db.dbapi`（顶层 `dbapi`/`sqlite3` 是转发 shim），驱动一定先导入该模块；**裸 `import _sqlite3` 时查找失败回落 `RuntimeError`**，`_sqlite3` 仅供驱动内部使用。不再返回 `[value, error]` 元组，脚本前端也不再逐项解包映射错误码。
 
 **值语义保持**：`fetchone()` 无行返回 `None`、`fetchmany()` 空返回 `[]`、`in_transaction` 返回 bool、"没有数据 / 稍后重试"不进入异常通道；非阻塞 I/O 的 `EAGAIN`/`EWOULDBLOCK`/select 超时属正常分支。
 
@@ -410,9 +413,9 @@ pyl_value pyl_module__sqlite3(const pyl_ApiV1* api, pyl_vm* vm, ...);
 
 ## 8. 实施步骤
 
-1. **`stdlib/dbapi.pyl`**：异常、类型对象、`ConnectionBase`、`CursorBase`、参数风格常量；登记 `tools/embed_stdlib.py` 的 `LAZY`。
-2. **`src/ext/sqlite3/sqlite_core.c`**：动态加载函数表、连接/游标插件对象、**异常优先错误协议**（`raise_exception("sqlite3", "...Error", msg)`）；`build.sh` 增加 `_sqlite3.pil` 编译块，`CMakeLists.txt` 增加 MODULE 目标；产物 `build/Lib/_sqlite3.pil`。
-3. **`stdlib/sqlite3.pyl`**：`connect`、`Connection`/`Cursor`/`Row`、异常类定义与原生抛错对齐、事务、参数规范化；登记 LAZY。
+1. **`stdlib/db/dbapi/__init__.pyl`**：异常、类型对象、`ConnectionBase`、`CursorBase`、参数风格常量；登记 `tools/embed_stdlib.py` 的 `PACKAGES`（`db` 包），顶层 `stdlib/dbapi.pyl` 留 shim。
+2. **`src/ext/sqlite3/sqlite_core.c`**：动态加载函数表、连接/游标插件对象、**异常优先错误协议**（`raise_exception("db.dbapi", "...Error", msg)`）；`build.sh` 增加 `_sqlite3.pil` 编译块，`CMakeLists.txt` 增加 MODULE 目标；产物 `build/Lib/_sqlite3.pil`。
+3. **`stdlib/db/drivers/sqlite3.pyl`**：`connect`、`Connection`/`Cursor`/`Row`、异常类定义与原生抛错对齐、事务、参数规范化（`from db import dbapi`）；登记 `PACKAGES`，顶层 `stdlib/sqlite3.pyl` 留 shim。
 4. **测试**（ABI v5 轮已占用 584–587；DB-API 用例顺延）：
    - `tests/suite/dbapi_compliance.py`（无 `.out`，helper；用 `.py` 后缀以便同一
      脚本在 CPython 下也能导入——套件 runner 只扫描 `.pyl`，不会当成用例）；
@@ -422,7 +425,9 @@ pyl_value pyl_module__sqlite3(const pyl_ApiV1* api, pyl_vm* vm, ...);
    - `591_sqlite3_errors.pyl`：语法/约束/关闭/绑定错误映射（直接断言抛出的异常类型）；
    - `592_sqlite3_extras.pyl`（实施追加）：PyOnLua 独有扩展面（连接级
      `sqlite_errorcode`/`sqlite_errorname`、`executescript`、快捷方式、
-     `factory`/`uri`、`Binary`/`Row` 语义），不与 CPython 对拍。
+     `factory`/`uri`、`Binary`/`Row` 语义），不与 CPython 对拍；
+   - `593_pkg_layout.pyl`（包布局追加）：`db`/`debugger` 包与顶层 shim 的类同一性、
+     父包属性、`__module__` 取值。
    589–591 的确定性输出与本机 CPython 3.12.8 `sqlite3` 逐字节对拍（文案与
    异常类型同）；SQLite 版本差异只体现在 `sqlite_version`，用例不打印版本号。
 5. **文档与构建同步**：`docs/标准库说明.md`、`docs/已知问题.md`、`docs/Python兼容路线图.md`；注明动态后端、平台差异、无 embed `.pil`、P0/P1 边界。
@@ -435,7 +440,7 @@ pyl_value pyl_module__sqlite3(const pyl_ApiV1* api, pyl_vm* vm, ...);
 
 - 构建：`C:\Tools\Git\bin\bash.exe -lc "./build.sh release"`（2026-12-04 通过，产物
   `build/Lib/_sqlite3.pil` + Windows `build/Lib/sqlite3.dll`）；
-- suite：`build/pylua.exe --test-suite tests/suite`（402 passed / 0 failed，含 588–592）；
+- suite：`build/pylua.exe --test-suite tests/suite`（403 passed / 0 failed，含 588–593）；
 - C++：`build/tests.exe`（34001 passed / 0 failed）；
 - `build.sh check`：trav_check / 指针卫生 / R16-R17 对照全过；
 - 动态库回退：移走 `sqlite3.dll` 后从 `System32\winsqlite3.dll` 加载成功；
@@ -448,7 +453,7 @@ pyl_value pyl_module__sqlite3(const pyl_ApiV1* api, pyl_vm* vm, ...);
 ## 10. 风险与边界
 
 - `winsqlite3.dll` 是 Windows 系统组件，版本/编译选项随 OS 变化；本轮不保证与 CPython 自带 SQLite 完全同版。后续可在不改 DB-API 层的前提下增加 vendored SQLite 后端。
-- `.pil` 与包目录不进入 embed 单文件；`sqlite3.pyl` 可内嵌，但 `_sqlite3.pil` 必须外置。
+- `db`、`debugger` 包已登记 `tools/embed_stdlib.py` 的 `PACKAGES`，可随内嵌构建装载；`_sqlite3.pil` 仍必须外置（单文件 embed 不含 `.pil`）。`email`/`html`/`http`/`urllib`/`xml` 暂不入内嵌表。
 - 不实现回调类扩展（UDF/trace/authorizer），避免 VM 重入与 pin 复杂度。
 - 不承诺跨数据库的 SQL 方言、事务隔离级别、自增/upsert/JSON/RETURNING 行为一致。
 - 当前工作区有父任务未提交的 `logging.pyl`/`unittest.pyl` 与 573/574 测试；DB 实施与提交必须与它们隔离。

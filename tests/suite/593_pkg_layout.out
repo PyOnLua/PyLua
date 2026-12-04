@@ -1,0 +1,7 @@
+dbapi True True True
+bdb True True
+pdb True
+sqlite3 True True
+parents True True
+modules db.dbapi db.drivers.sqlite3 debugger.bdb debugger.pdb
+class module db.dbapi db.drivers.sqlite3 debugger.pdb

@@ -59,7 +59,7 @@ print(name |> (lambda s: s.upper()), describe(Circle(2)))
 - **垃圾回收**：三色增量标记-清除 + 分代 GC（minor/记忆集/OLD 晋升）与字符串驻留回收；**GC 仅在安全点触发**（分配点非 GC 点，OOM 零分配直抛预置 `MemoryError`），配合保活表与 `RootScope`/`PinGuard`/`KeepRelease`/`GcPause` 守卫（见[内存管理](docs/内存管理.md)）。
 - **指令集与分发**：`op(7)+A(8)+k(1)+B(8)+C(8)`，共 **84 条指令**；支持尾调用优化、`pyluac -o` 输出 `.plc`（v16 明文 / v17 XTEA 加密）以及 `.plz` 归档单文件分发（源码 / `.plc` / `.pil` / 数据共容）。
 - **对象与语法**：C3 多继承、`metaclass`、魔术方法、`@property`/`@classmethod`/`@staticmethod`、PEP 649 惰性注解、PEP 695 类型参数与类型别名、f-string、`match`/`case`、`async`/`await`（无栈事件循环 + 内置 IOCP/epoll/kqueue 异步 I/O）、多 VM 线程（`threads`）、以及空安全（`?.`/`??.`/`??`）与管道（`|>`）语法扩展。
-- **标准库**：三层架构——原生模块/内核（`math` `time` `sys` `json` `gc` `serialize` `weakref` `zlib` `array` 及 `_os` `_re` `_random` `_decimal` `_base64` `_csv` `_locale` `_cProfile` `_functools` `_collections`）、`stdlib/` 懒载脚本模块（45 个模块 + `_prelude.pyl`）、外置扩展插件 `_ctypes.pil`（`ctypes`）与 `_aes_gcm_siv.pil`（`aes_gcm_siv`）。
+- **标准库**：三层架构——原生模块/内核（`math` `time` `sys` `json` `gc` `serialize` `weakref` `zlib` `array` 及 `_os` `_re` `_random` `_decimal` `_base64` `_csv` `_locale` `_cProfile` `_functools` `_collections`）、`stdlib/` 懒载脚本模块（顶层模块 + `_prelude.pyl` + `email/html/http/urllib/xml/db/debugger` 包）、外置扩展插件 `_ctypes.pil`（`ctypes`）与 `_aes_gcm_siv.pil`（`aes_gcm_siv`）。
 - **宿主嵌入与扩展**：`src/host/pylua_api.h` 提供 C++20 `pylua::Engine`（`def`/`def_class`/`try_call`/`call_async`/`hold`），`./build.sh` 自动产出 `build/embed-kit/`；二进制扩展插件走纯 C99 `pyl_ApiV1` ABI v2（`src/host/pylua_ext.h`）。
 
 ## 仓库目录
@@ -73,7 +73,7 @@ print(name |> (lambda s: s.upper()), describe(Circle(2)))
 | `src/runtime/` | 内置函数、类型方法表、bootstrap 装载、原生标准库模块、import |
 | `src/host/` | C++20 宿主嵌入 API（`pylua_api.h`）与 `.pil` 插件 C ABI（`pylua_ext.h`） |
 | `src/ext/ctypes/` | `_ctypes.pil` 插件源码（libffi 3.4.8） |
-| `stdlib/` | 脚本标准库唯一源头（45 个懒载模块 + `_prelude.pyl`） |
+| `stdlib/` | 脚本标准库唯一源头（顶层模块 + `_prelude.pyl` + `email/html/http/urllib/xml` 镜像包 + `db/debugger` 扩展包） |
 | `cli/` | `pylua`（运行/REPL/测试驱动）与 `pyluac`（编译/反汇编） |
 | `tests/` | C++ 单元测试（`test_all.cpp` + 回归脚本 `regress_cases.inc`）、`.pyl` 一致性测试套件（`tests/suite/`，带 `.out` 的是用例、无 `.out` 的是辅助模块）、插件与构造测试 |
 | `examples/` | C++ 宿主嵌入示例与 `.pil` 插件/`setuptools` 示例 |

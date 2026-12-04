@@ -19,7 +19,7 @@
 
 **本轮不做**：
 
-- `stdlib/dbapi.pyl`、`stdlib/sqlite3.pyl`、`src/ext/sqlite3/_sqlite3.pil`；
+- 数据库驱动实现（后续 DB-API 轮已落地：`stdlib/db/dbapi/__init__.pyl`、`stdlib/db/drivers/sqlite3.pyl`、`src/ext/sqlite3/sqlite_core.c` 产 `_sqlite3.pil`；不属于本轮 ABI 范围）；
 - 原生句柄代理子类（`wrap_object`）；
 - `setitem` / `delitem` / `hash` / `eq` / `richcompare` 钩子；
 - 从 C 构造类；
