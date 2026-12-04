@@ -2784,7 +2784,14 @@ enter_loop:;
         base = vm.co->ci->base;  // 重取（用户 __lt__ 可搬栈）
         t = base[i_c(inst)] == VAL_TRUE;
       }
-      if (t) { pc += 1; keep_trim(vm); VM_BREAK(); }
+      if (t) {
+        if (__builtin_expect(vm.mon_active != 0, 0))
+          mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
+                           (uint32_t)(pc + 1 - proto->code), false);  // 跳过后继 JMP
+        pc += 1;
+        keep_trim(vm);
+        VM_BREAK();
+      }
       base[i_c(inst)] = VAL_FALSE;
       keep_trim(vm);
       VM_BREAK();
@@ -2798,7 +2805,14 @@ enter_loop:;
         base = vm.co->ci->base;
         t = base[i_c(inst)] == VAL_TRUE;
       }
-      if (t) { pc += 1; keep_trim(vm); VM_BREAK(); }
+      if (t) {
+        if (__builtin_expect(vm.mon_active != 0, 0))
+          mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
+                           (uint32_t)(pc + 1 - proto->code), false);  // 跳过后继 JMP
+        pc += 1;
+        keep_trim(vm);
+        VM_BREAK();
+      }
       base[i_c(inst)] = VAL_FALSE;
       keep_trim(vm);
       VM_BREAK();
@@ -2812,7 +2826,14 @@ enter_loop:;
         base = vm.co->ci->base;
         t = base[i_c(inst)] == VAL_TRUE;
       }
-      if (t) { pc += 1; keep_trim(vm); VM_BREAK(); }
+      if (t) {
+        if (__builtin_expect(vm.mon_active != 0, 0))
+          mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
+                           (uint32_t)(pc + 1 - proto->code), false);  // 跳过后继 JMP
+        pc += 1;
+        keep_trim(vm);
+        VM_BREAK();
+      }
       base[i_c(inst)] = VAL_FALSE;
       keep_trim(vm);
       VM_BREAK();
@@ -2826,7 +2847,14 @@ enter_loop:;
         base = vm.co->ci->base;
         t = base[i_c(inst)] == VAL_TRUE;
       }
-      if (t) { pc += 1; keep_trim(vm); VM_BREAK(); }
+      if (t) {
+        if (__builtin_expect(vm.mon_active != 0, 0))
+          mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
+                           (uint32_t)(pc + 1 - proto->code), false);  // 跳过后继 JMP
+        pc += 1;
+        keep_trim(vm);
+        VM_BREAK();
+      }
       base[i_c(inst)] = VAL_FALSE;
       keep_trim(vm);
       VM_BREAK();
@@ -2840,7 +2868,14 @@ enter_loop:;
         base = vm.co->ci->base;
         t = base[i_c(inst)] == VAL_TRUE;
       }
-      if (t) { pc += 1; keep_trim(vm); VM_BREAK(); }
+      if (t) {
+        if (__builtin_expect(vm.mon_active != 0, 0))
+          mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
+                           (uint32_t)(pc + 1 - proto->code), false);  // 跳过后继 JMP
+        pc += 1;
+        keep_trim(vm);
+        VM_BREAK();
+      }
       base[i_c(inst)] = VAL_FALSE;
       keep_trim(vm);
       VM_BREAK();
@@ -2854,7 +2889,14 @@ enter_loop:;
         base = vm.co->ci->base;
         t = base[i_c(inst)] == VAL_TRUE;
       }
-      if (t) { pc += 1; keep_trim(vm); VM_BREAK(); }
+      if (t) {
+        if (__builtin_expect(vm.mon_active != 0, 0))
+          mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
+                           (uint32_t)(pc + 1 - proto->code), false);  // 跳过后继 JMP
+        pc += 1;
+        keep_trim(vm);
+        VM_BREAK();
+      }
       base[i_c(inst)] = VAL_FALSE;
       keep_trim(vm);
       VM_BREAK();
@@ -3878,6 +3920,9 @@ enter_loop:;
                 keep_trim(vm);
               }
               it->pos += 1;
+              if (__builtin_expect(vm.mon_active != 0, 0))  // 循环体方向分支（跳过 exit JMP）
+                mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
+                                 (uint32_t)(pc + 1 - proto->code), false);
               pc += 1;
               VM_BREAK();
             }
@@ -3897,6 +3942,9 @@ enter_loop:;
         }
       }
       if (pyl_iternext(vm, R(i_a(inst)), &out, _b)) {  // B 轨 dst：命中写 out（shrink 轮实踩位）
+        if (__builtin_expect(vm.mon_active != 0, 0))
+          mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
+                           (uint32_t)(pc + 1 - proto->code), false);
         pc += 1;  // 有值：跳过随后的 JMP，进入循环体
       }
       if (__builtin_expect(vm.mon_active != 0, 0))
@@ -3948,6 +3996,9 @@ enter_loop:;
           int64_t niv = cur + step;
           if (i_fits48(niv)) R(_a) = v_int48(niv);  // 快路径无 GC 点（纯 R 写）——keep_trim 免（FORITER 快路径同律）
           else { vm.co->ci->base[_a] = pyl_int(vm, niv); keep_trim(vm); }  // 升箱恒稳写并截断保活表
+          if (__builtin_expect(vm.mon_active != 0, 0))  // 循环体方向分支
+            mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
+                             (uint32_t)(pc + 1 - proto->code), false);
           pc += 1;  // 有值：跳过随后的 JMP（exit）
           if (__builtin_expect(vm.gc.oom_pending || vm.gc.stress || vm.gc.young_bytes > 256 * 1024, 0))
             gc_check_tail(vm);
@@ -3994,6 +4045,9 @@ enter_loop:;
       }
       Value out = VAL_NONE;
       if (pyl_iternext(vm, itv, &out, _b)) {  // B 轨 dst：命中写 out（shrink 轮实踩位）
+        if (__builtin_expect(vm.mon_active != 0, 0))
+          mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
+                           (uint32_t)(pc + 1 - proto->code), false);
         pc += 1;  // 有值：跳过随后的 JMP（exit）
       }
       if (__builtin_expect(vm.mon_active != 0, 0))

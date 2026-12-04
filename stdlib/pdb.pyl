@@ -15,7 +15,7 @@ class Pdb(bdb.Bdb, cmd.Cmd):
 
     def __init__(self, completekey='tab', stdin=None, stdout=None, skip=None,
                  nosigint=False, backend='settrace', colorize=False):
-        bdb.Bdb.__init__(self)
+        bdb.Bdb.__init__(self, backend)
         cmd.Cmd.__init__(self, completekey, stdin, stdout)
         self.curframe = None
         self.stack = []

@@ -1,0 +1,46 @@
+# 585: bdb monitoring 后端（DEBUGGER_ID + 按 code 局部 LINE）：函数断点/单步/局部变量
+import io
+import sys
+import pdb
+
+m = sys.monitoring
+
+def target(n):
+    x = n + 1
+    y = x * 2
+    return y
+
+# 函数断点 + p 形参（call 事件停）
+out = io.StringIO()
+P = pdb.Pdb(stdin=io.StringIO('p n\nc\n'), stdout=out, backend='monitoring')
+P.set_break(target.__code__.co_filename, 0, funcname='target')
+r = P.runcall(target, 5)
+t = out.getvalue()
+print('funcbp', r == 12, '5\n' in t)
+print('tool freed', m.get_tool(m.DEBUGGER_ID) is None)
+
+# 单步：进入 target 首行后继续
+out2 = io.StringIO()
+P2 = pdb.Pdb(stdin=io.StringIO('s\nc\n'), stdout=out2, backend='monitoring')
+r2 = P2.runcall(target, 3)
+print('step', r2 == 8, out2.getvalue().count('(Pdb)') >= 2)
+print('tool freed2', m.get_tool(m.DEBUGGER_ID) is None)
+
+# settrace 后端仍是默认
+out3 = io.StringIO()
+P3 = pdb.Pdb(stdin=io.StringIO('c\n'), stdout=out3)
+r3 = P3.runcall(target, 1)
+print('default', r3 == 4)
+
+# 行断点（局部 LINE 事件）也生效
+code = target.__code__
+ls = []
+for s, e, ln in code.co_lines():
+    if ln not in ls:
+        ls.append(ln)
+retline = max(ls)
+out4 = io.StringIO()
+P4 = pdb.Pdb(stdin=io.StringIO('c\np y\nc\n'), stdout=out4, backend='monitoring')
+P4.set_break(code.co_filename, retline)
+r4 = P4.runcall(target, 2)
+print('linebp', r4 == 6, '6\n' in out4.getvalue())

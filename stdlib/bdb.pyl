@@ -31,7 +31,10 @@ class Breakpoint:
         return s + ')'
 
 class Bdb:
-    def __init__(self):
+    def __init__(self, backend='settrace'):
+        self.backend = backend
+        self._mon_tool = None
+        self._mon_ready = False
         self.breaks = {}          # filename -> {lineno: Breakpoint}
         self.func_breaks = {}     # funcname -> Breakpoint（b func）
         self.botframe = None
@@ -55,6 +58,9 @@ class Bdb:
         self._return_frame = None
 
     def set_trace(self):
+        if self.backend == 'monitoring':
+            self._set_trace_monitoring()
+            return
         frame = sys._getframe().f_back
         if frame is None:  # 宿主/CLI 直接调用：没有调用者帧
             frame = sys._getframe()
@@ -67,6 +73,89 @@ class Bdb:
         self._next_frame = None
         self._return_frame = None
         sys.settrace(self.trace_dispatch)
+
+    # ---- monitoring 后端（sys.monitoring.DEBUGGER_ID + 按 code 的 LINE 局部事件） ----
+    def _set_trace_monitoring(self):
+        mon = sys.monitoring
+        tool = mon.DEBUGGER_ID
+        self._mon_ready = False
+        if tool in self._mon_tools_in_use():
+            raise ValueError("monitoring backend requires sys.monitoring.DEBUGGER_ID (tool 0) to be free")
+        mon.use_tool_id(tool, 'bdb')
+        self._mon_tool = tool
+        mon.register_callback(tool, mon.events.PY_START, self._mon_call)
+        mon.register_callback(tool, mon.events.PY_RESUME, self._mon_call)
+        mon.register_callback(tool, mon.events.PY_RETURN, self._mon_return)
+        mon.register_callback(tool, mon.events.RAISE, self._mon_exception)
+        mon.register_callback(tool, mon.events.LINE, self._mon_line)
+        # 全局：调用/返回/异常；LINE 按 code 局部开启（PY_START 时补开）
+        mon.set_events(tool, int(mon.events.PY_START) | int(mon.events.PY_RESUME) |
+                       int(mon.events.PY_RETURN) | int(mon.events.RAISE))
+        frame = sys._getframe().f_back
+        if frame is None:
+            frame = sys._getframe()
+        self.botframe = frame
+        f = frame
+        while f is not None:
+            self._mon_enable_lines(f.f_code)
+            f = f.f_back
+        self._step = True
+        self._next_frame = None
+        self._return_frame = None
+        self._mon_ready = True
+
+    def _mon_tools_in_use(self):
+        mon = sys.monitoring
+        out = []
+        for t in (mon.DEBUGGER_ID, mon.COVERAGE_ID, mon.PROFILER_ID, mon.OPTIMIZER_ID):
+            if mon.get_tool(t) is not None:
+                out.append(t)
+        return out
+
+    def _mon_enable_lines(self, code):
+        mon = sys.monitoring
+        tool = self._mon_tool
+        if tool is None:
+            return
+        if not (int(mon.get_local_events(tool, code)) & int(mon.events.LINE)):
+            mon.set_local_events(tool, code, int(mon.events.LINE))
+
+    def _mon_frame(self):
+        # 0=_mon_frame 1=_mon_call/_mon_line/... 2=被监控帧
+        return sys._getframe(2)
+
+    def _mon_call(self, code, offset):
+        if not self._mon_ready:
+            return
+        frame = self._mon_frame()
+        self._mon_enable_lines(code)
+        self.dispatch_call(frame, None)
+
+    def _mon_line(self, code, line):
+        if not self._mon_ready:
+            return
+        self.dispatch_line(self._mon_frame())
+
+    def _mon_return(self, code, offset, value):
+        if not self._mon_ready:
+            return
+        self.dispatch_return(self._mon_frame(), value)
+
+    def _mon_exception(self, code, offset, exc):
+        if not self._mon_ready:
+            return
+        self.dispatch_exception(self._mon_frame(), exc)
+
+    def _mon_off(self):
+        self._mon_ready = False
+        mon = sys.monitoring
+        tool = self._mon_tool
+        if tool is None:
+            return
+        mon.set_events(tool, 0)
+        if mon.get_tool(tool) is not None:
+            mon.free_tool_id(tool)
+        self._mon_tool = None
 
     def set_continue(self):
         self._step = False
@@ -100,12 +189,13 @@ class Bdb:
 
     def set_quit(self):
         self.quitting = True
+        self._mon_off()
         sys.settrace(None)
 
     # ---- 跟踪分发 ----
     def _skip_frame(self, frame):
         fn = frame.f_globals.get('__name__') if frame.f_globals is not None else None
-        return fn in ('bdb', 'pdb', 'cmd', 'codeop')
+        return fn in ('bdb', 'pdb', 'cmd', 'codeop', '<prelude>')
 
     def trace_dispatch(self, frame, event, arg):
         if self.quitting:
@@ -288,21 +378,29 @@ class Bdb:
         self.reset()
         self.botframe = None
         self._step = True
-        sys.settrace(self.trace_dispatch)
+        if self.backend == 'monitoring':
+            self._set_trace_monitoring()
+        else:
+            sys.settrace(self.trace_dispatch)
         try:
             exec(cmd, env)
         except BdbQuit:
             pass
         finally:
+            self._mon_off()
             sys.settrace(None)
 
     def runcall(self, func, *args, **kwds):
         self.reset()
         self._step = True
-        sys.settrace(self.trace_dispatch)
+        if self.backend == 'monitoring':
+            self._set_trace_monitoring()
+        else:
+            sys.settrace(self.trace_dispatch)
         try:
             return func(*args, **kwds)
         except BdbQuit:
             return None
         finally:
+            self._mon_off()
             sys.settrace(None)

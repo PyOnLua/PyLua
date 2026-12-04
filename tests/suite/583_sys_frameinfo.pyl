@@ -1,0 +1,16 @@
+# 583: sys._getframemodulename / _getframeinfo 走 Frame 实现（输出口径不变）
+import sys
+
+def f():
+    print(sys._getframemodulename(0))
+    info = sys._getframeinfo(0)
+    print(info[2], info[3], info[1] > 0)
+
+f()
+print(sys._getframemodulename(999) is None)
+print(sys._getframeinfo(999) is None)
+print(sys._getframemodulename(1) is None)
+# 调用者视图：f 内取 depth=1 → 模块帧
+def g():
+    return sys._getframemodulename(1)
+print(g())
