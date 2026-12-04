@@ -1,0 +1,428 @@
+# sqlite3 — DB-API 2.0 的 SQLite 前端（CPython sqlite3 接口级子集）
+# ============================================================================
+# 设计见 docs/DB-API设计.md §4。分层：
+#   db.dbapi               PEP 249 公共层（异常/类型/ConnectionBase/CursorBase）
+#   db.drivers.sqlite3     本文件：connect/Connection/Cursor/Row、事务、参数规范化
+#   _sqlite3.pil           外置原生低层（动态加载系统 SQLite；不 embed）
+#
+# 偏差（docs/已知问题.md）：
+#   * 仅 qmark（`?`/`?NNN`）与命名（`:name`/`@name`/`$name`）占位符；
+#     不做 `%s` / `%(name)s` 字符串插值；paramstyle == 'qmark'。
+#   * detect_types/check_same_thread/cached_statements 收参不生效（无类型转换器、
+#     单 VM 线程模型；语句每次 finalize）。
+#   * 无 UDF/聚合/窗口/backup/blobopen/serialize/authorizer/trace（P2 边界）。
+# ============================================================================
+
+import _sqlite3
+from db import dbapi
+import datetime as _datetime
+
+apilevel = '2.0'
+threadsafety = 1
+paramstyle = 'qmark'
+
+# ---- SQLite 版本 ----
+sqlite_version = _sqlite3.libversion()
+
+
+def _parse_version(s):
+    parts = []
+    for p in s.split('.'):
+        try:
+            parts.append(int(p))
+        except ValueError:
+            break
+    return tuple(parts)
+
+
+sqlite_version_info = _parse_version(sqlite_version)
+
+# ---- DB-API 异常层级（与 dbapi 同一身份；C 侧按 db.dbapi 模块名 raise_exception） ----
+Warning = dbapi.Warning
+Error = dbapi.Error
+InterfaceError = dbapi.InterfaceError
+DatabaseError = dbapi.DatabaseError
+DataError = dbapi.DataError
+OperationalError = dbapi.OperationalError
+IntegrityError = dbapi.IntegrityError
+InternalError = dbapi.InternalError
+ProgrammingError = dbapi.ProgrammingError
+NotSupportedError = dbapi.NotSupportedError
+
+# ---- 列解析标志（收参；类型转换器不在本轮范围） ----
+PARSE_DECLTYPES = 1
+PARSE_COLNAMES = 2
+
+# ---- 事务控制 ----
+LEGACY_TRANSACTION_CONTROL = -1
+
+# ---- SQLite 主错误码（常用子集；与 SQLite 官方编号一致） ----
+SQLITE_OK = 0
+SQLITE_ERROR = 1
+SQLITE_INTERNAL = 2
+SQLITE_PERM = 3
+SQLITE_ABORT = 4
+SQLITE_BUSY = 5
+SQLITE_LOCKED = 6
+SQLITE_NOMEM = 7
+SQLITE_READONLY = 8
+SQLITE_INTERRUPT = 9
+SQLITE_IOERR = 10
+SQLITE_CORRUPT = 11
+SQLITE_NOTFOUND = 12
+SQLITE_FULL = 13
+SQLITE_CANTOPEN = 14
+SQLITE_PROTOCOL = 15
+SQLITE_EMPTY = 16
+SQLITE_SCHEMA = 17
+SQLITE_TOOBIG = 18
+SQLITE_CONSTRAINT = 19
+SQLITE_MISMATCH = 20
+SQLITE_MISUSE = 21
+SQLITE_NOLFS = 22
+SQLITE_AUTH = 23
+SQLITE_FORMAT = 24
+SQLITE_RANGE = 25
+SQLITE_NOTADB = 26
+SQLITE_ROW = 100
+SQLITE_DONE = 101
+
+# ---- PEP 249 日期/时间构造器（CPython sqlite3 同形态：datetime 子类在此退化为别名） ----
+Date = _datetime.date
+Time = _datetime.time
+Timestamp = _datetime.datetime
+DateFromTicks = dbapi.DateFromTicks
+TimeFromTicks = dbapi.TimeFromTicks
+TimestampFromTicks = dbapi.TimestampFromTicks
+
+# PEP 249 类型对象（公共层补充；description 的类型码恒为 None）
+STRING = dbapi.STRING
+BINARY = dbapi.BINARY
+NUMBER = dbapi.NUMBER
+DATETIME = dbapi.DATETIME
+ROWID = dbapi.ROWID
+
+
+def Binary(data):
+    """CPython sqlite3.Binary：返回 memoryview（bytes 缓冲的只读视图）。"""
+    return memoryview(bytes(data))
+
+
+# ============================================================================
+# Row — row_factory 的默认可用实现（CPython sqlite3.Row 形状）
+# ============================================================================
+class Row:
+    def __init__(self, cursor, row):
+        self._row = tuple(row)
+        keys = {}
+        desc = cursor.description
+        if desc is not None:
+            for i in range(len(desc)):
+                keys[desc[i][0].lower()] = i
+        self._keys = keys
+
+    def keys(self):
+        return list(self._keys.keys())
+
+    def __len__(self):
+        return len(self._row)
+
+    def __iter__(self):
+        return iter(self._row)
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            try:
+                i = self._keys[key.lower()]
+            except KeyError:
+                raise IndexError('No item with that key')
+            return self._row[i]
+        return self._row[key]
+
+    def __eq__(self, other):
+        if isinstance(other, Row):
+            return self._row == other._row
+        return NotImplemented
+
+    def __ne__(self, other):
+        if isinstance(other, Row):
+            return self._row != other._row
+        return NotImplemented
+
+    def __hash__(self):
+        return hash(self._row)
+
+
+# ============================================================================
+# 参数规范化：bool → int；bytearray/memoryview → bytes；dict 逐值处理
+# ============================================================================
+def _norm_value(v):
+    if isinstance(v, bool):
+        return int(v)
+    t = type(v)
+    if t is bytearray or t is memoryview:
+        return bytes(v)
+    return v
+
+
+def _norm_params(params):
+    if params is None:
+        return None
+    if isinstance(params, dict):
+        out = {}
+        for k in params:
+            out[k] = _norm_value(params[k])
+        return out
+    if isinstance(params, (list, tuple)):
+        out = []
+        for v in params:
+            out.append(_norm_value(v))
+        return out
+    return params  # 交给原生层报 ProgrammingError("parameters are of unsupported type")
+
+
+def _normalize_isolation(value):
+    if value is None:
+        return None
+    if isinstance(value, str):
+        v = value.upper()
+        if v in ('', 'DEFERRED', 'IMMEDIATE', 'EXCLUSIVE'):
+            return v
+    raise ValueError(
+        "isolation_level string must be '', 'DEFERRED', 'IMMEDIATE', or 'EXCLUSIVE'")
+
+
+# ============================================================================
+# Cursor
+# ============================================================================
+class Cursor(dbapi.CursorBase):
+    def __init__(self, connection):
+        self.connection = connection
+        self.arraysize = 1
+        self.description = None
+        self.rowcount = -1
+        self.lastrowid = None
+        self.row_factory = connection.row_factory
+        self._cur = connection._db.cursor()
+        self._closed = False
+
+    # ---- 内部 ----
+    def _reset_state(self):
+        self.description = None
+        self.rowcount = -1
+
+    def _build_description(self):
+        names = self._cur.description()
+        if not names:
+            return None
+        out = []
+        for n in names:
+            out.append((n, None, None, None, None, None, None))
+        return out
+
+    def _convert(self, row):
+        f = self.connection.text_factory
+        if f is str:
+            return tuple(row)
+        out = []
+        for v in row:
+            if isinstance(v, str):
+                out.append(f(v.encode('utf-8')))
+            else:
+                out.append(v)
+        return tuple(out)
+
+    # ---- 驱动实现面（dbapi.CursorBase） ----
+    def _execute(self, sql, params):
+        if not isinstance(sql, str):
+            raise TypeError('execute() argument 1 must be str, not ' + type(sql).__name__)
+        self._reset_state()
+        begin = self.connection._begin_sql()
+        dml_only = 1 if self.connection._autocommit is LEGACY_TRANSACTION_CONTROL else 0
+        meta = self._cur.execute(sql, _norm_params(params), begin, dml_only)
+        self.description = self._build_description()
+        if meta[0]:
+            self.rowcount = self._cur.rowcount()
+        else:
+            self.rowcount = -1
+        self.lastrowid = self._cur.lastrowid()
+        return self
+
+    def executemany(self, sql, seq_of_params):
+        self._check_open()
+        if not isinstance(sql, str):
+            raise TypeError('executemany() argument 1 must be str, not ' + type(sql).__name__)
+        self._reset_state()
+        seq = []
+        for p in seq_of_params:
+            seq.append(_norm_params(p))
+        begin = self.connection._begin_sql()
+        self.rowcount = self._cur.executemany(sql, seq, begin)
+        self.lastrowid = self._cur.lastrowid()
+        return self
+
+    def executescript(self, sql):
+        self._check_open()
+        if not isinstance(sql, str):
+            raise TypeError('executescript() argument 1 must be str, not ' + type(sql).__name__)
+        self._reset_state()
+        if self.connection.in_transaction:
+            self.connection.commit()
+        self.connection._db.exec(sql)
+        self.description = None
+        self.rowcount = -1
+        return self
+
+    def _fetchmany(self, size):
+        rows = self._cur.fetchmany(size)
+        if not rows:
+            return []
+        return [self._convert(r) for r in rows]
+
+    def _fetchall(self):
+        rows = self._cur.fetchall()
+        if not rows:
+            return []
+        return [self._convert(r) for r in rows]
+
+    def _reset(self):
+        self._cur.reset()
+
+    def _close(self):
+        self._cur.close()
+
+    # ---- 只读状态 ----
+    @property
+    def sqlite_errorcode(self):
+        return self._cur.errorcode()
+
+    @property
+    def sqlite_errorname(self):
+        return self.connection.sqlite_errorname
+
+
+# ============================================================================
+# Connection
+# ============================================================================
+class Connection(dbapi.ConnectionBase):
+    def __init__(self, database, *, timeout=5.0, detect_types=0, isolation_level='',
+                 check_same_thread=True, factory=None, cached_statements=128,
+                 uri=False, autocommit=LEGACY_TRANSACTION_CONTROL):
+        if not isinstance(database, str):
+            raise TypeError('database must be str')
+        if autocommit is not True and autocommit is not False and \
+                autocommit != LEGACY_TRANSACTION_CONTROL:
+            raise ValueError(
+                'autocommit must be True, False, or sqlite3.LEGACY_TRANSACTION_CONTROL')
+        self._db = _sqlite3.connect(database, float(timeout), 1 if uri else 0)
+        self._autocommit = autocommit
+        self._isolation_level = _normalize_isolation(isolation_level)
+        self._closed = False
+        self.detect_types = detect_types
+        self.row_factory = None
+        self.text_factory = str
+        if autocommit is False:  # PEP 249 模式：连接即开事务（CPython 3.12+ 同）
+            self._db.exec('BEGIN')
+
+    # ---- 事务 ----
+    def _begin_sql(self):
+        if self._autocommit is True:
+            return ''
+        if self._autocommit is False:
+            return 'BEGIN'
+        lvl = self._isolation_level
+        if lvl is None:
+            return ''
+        if lvl:
+            return 'BEGIN ' + lvl
+        return 'BEGIN'
+
+    def commit(self):
+        self._check_open()
+        if self._db.autocommit():
+            return
+        self._db.exec('COMMIT')
+        self._rebegin()
+
+    def rollback(self):
+        self._check_open()
+        if self._db.autocommit():
+            return
+        self._db.exec('ROLLBACK')
+        self._rebegin()
+
+    def _rebegin(self):
+        # PEP 249 模式（autocommit=False）：commit/rollback 后立即重开事务（CPython 同）
+        if self._autocommit is False:
+            self._db.exec('BEGIN')
+
+    def close(self):
+        if self._closed:
+            return
+        self._db.close()
+        self._closed = True
+
+    # ---- 游标 ----
+    def cursor(self, factory=None):
+        self._check_open()
+        if factory is None:
+            cls = Cursor
+        else:
+            cls = factory(Cursor)
+        return cls(self)
+
+    def executescript(self, sql):
+        self._check_open()
+        cur = self.cursor()
+        cur.executescript(sql)
+        return cur
+
+    # ---- 属性 ----
+    @property
+    def isolation_level(self):
+        self._check_open()
+        return self._isolation_level
+
+    @isolation_level.setter
+    def isolation_level(self, value):
+        self._check_open()
+        self._isolation_level = _normalize_isolation(value)
+
+    @property
+    def in_transaction(self):
+        self._check_open()
+        return not self._db.autocommit()
+
+    @property
+    def total_changes(self):
+        self._check_open()
+        return self._db.total_changes()
+
+    @property
+    def sqlite_errorcode(self):
+        self._check_open()
+        return self._db.errorcode()
+
+    @property
+    def sqlite_errorname(self):
+        self._check_open()
+        return self._db.errorname()
+
+
+# ============================================================================
+# 模块级入口
+# ============================================================================
+def connect(database, *, timeout=5.0, detect_types=0, isolation_level='',
+            check_same_thread=True, factory=None, cached_statements=128,
+            uri=False, autocommit=LEGACY_TRANSACTION_CONTROL):
+    # CPython 语义：factory 是连接类本身（缺省 Connection），直接实例化；
+    # 游标的 factory 才是 "callable(类) → 子类"（见 Connection.cursor）。
+    if factory is None:
+        cls = Connection
+    else:
+        cls = factory
+    return cls(database, timeout=timeout, detect_types=detect_types,
+               isolation_level=isolation_level,
+               check_same_thread=check_same_thread,
+               cached_statements=cached_statements, uri=uri,
+               autocommit=autocommit)

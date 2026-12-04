@@ -23,7 +23,7 @@ namespace pyl {
 #endif
 #else
 // 默认构建（无内嵌）：恒 miss → 文件装载
-static int pyl_embedded_std(const char*, const char**, uint32_t*,
+static int pyl_embedded_std(const char*, int*, const char**, uint32_t*,
                             const unsigned char**, uint32_t*) {
   return 0;
 }
@@ -116,7 +116,8 @@ static Proto* resolve_std_proto(VM& vm, const char* stem, const char* chunk, con
   uint32_t elen = 0;
   const unsigned char* eplc = nullptr;
   uint32_t eplen = 0;
-  int kind = pyl_embedded_std(stem, &esrc, &elen, &eplc, &eplen);
+  // 顶层预置模块（_prelude/threads）不是包；is_pkg 传 nullptr（生成器内部判空）。
+  int kind = pyl_embedded_std(stem, nullptr, &esrc, &elen, &eplc, &eplen);
   if (kind == 2) {
     Proto* q = pyl_deserialize_buf(vm, eplc, eplen, chunk);
     if (q) {
@@ -249,7 +250,8 @@ void rt_run_prelude(VM& vm) {
 
 // 脚本标准库模块：以独立模块 env 编译/反序列化执行——与用户 .pyl 同一条语义路径（生成器/闭包/装饰器均可用）。
 // ============================================================
-static Module* exec_std_module(VM& vm, const char* name, Proto* p, const char* file = nullptr) {
+static Module* exec_std_module(VM& vm, const char* name, Proto* p, const char* file = nullptr,
+                               bool is_pkg = false) {
   // 装载器挂根（作用域统一回收，import.cpp exec_module_proto 同型）：p 裸传参
   RootScope scope(vm);
   scope.keep(v_ptrv(p));
@@ -265,6 +267,19 @@ static Module* exec_std_module(VM& vm, const char* name, Proto* p, const char* f
   m->name = pyl_str_c(vm, name);
   m->globals = pyl_new_dict(vm);
   setg("__name__", v_ptrv(m->name));
+  if (is_pkg) {
+    // 内嵌包无磁盘目录：__path__ 只作“包识别”标记（n_import_from/frame_module/pkgutil），
+    // 子模块仍经内嵌表按点分名装载，不做目录枚举。
+    std::string rel(name);
+    for (char& c : rel)
+      if (c == '.') c = '/';
+    std::string pdir = "<embedded>/" + rel;
+    Str* pd = pyl_str_c(vm, pdir.c_str());
+    if (pd) {
+      scope.keep(v_ptrv(pd));
+      setg("__path__", v_ptrv(pd));
+    }
+  }
   dict_set_str(vm, vm.modules, m->name, v_ptrv(m));  // 注册先于执行（循环导入）
   struct StdModRollback {
     VM* vm = nullptr;
@@ -274,6 +289,23 @@ static Module* exec_std_module(VM& vm, const char* name, Proto* p, const char* f
     }
   } mod_rb{&vm, m->name};
   CxxGuard<StdModRollback> gmod(vm, &mod_rb);
+  {  // 父包挂接：a.b 加载后包 a 获得属性 b（与 import.cpp exec_module_proto 同型）
+    std::string full(name);
+    size_t dot = full.rfind('.');
+    if (dot != std::string::npos && dot > 0) {
+      std::string parent = full.substr(0, dot);
+      std::string seg = full.substr(dot + 1);
+      Value pv;
+      if (dict_get_str(vm, vm.modules, pyl_str_c(vm, parent.c_str()), &pv) &&
+          v_is_ptr(pv) && v_ptr(pv)->tt == T_MODULE) {
+        Str* ps = pyl_str_c(vm, seg.c_str());
+        if (ps) {
+          scope.keep(v_ptrv(ps));
+          pyl_setattr(vm, pv, ps, v_ptrv(m));
+        }
+      }
+    }
+  }
   if (file) {  // __file__：仅文件形态（内嵌构建无磁盘文件 → 不设，CPython 冻结模块同型）
     Str* f = pyl_str_abs_path(vm, file);
     if (f) {
@@ -315,22 +347,50 @@ static Module* run_script_module(VM& vm, const char* name) {
   return exec_std_module(vm, name, p, file.empty() ? nullptr : file.c_str());
 }
 
-// 懒载内嵌回退：embed 构建下 LAZY 名单模块（threads/ctypes…）无磁盘文件也可 import
+// 懒载内嵌回退：embed 构建下 LAZY 名单模块/包（threads、db.dbapi…）无磁盘文件也可 import。
+// 支持点分名：先递归确保父包；包条目（is_pkg）由 exec_std_module 设 __path__ 并挂父属性。
 Module* pyl_import_embedded(VM& vm, const char* stem) {
+  if (!stem || !*stem) return nullptr;
+  // 已加载（重复 import / 父链递归）
+  {
+    Value cached;
+    if (dict_get_str(vm, vm.modules, pyl_str_c(vm, stem), &cached) &&
+        v_is_ptr(cached) && v_ptr(cached)->tt == T_MODULE)
+      return (Module*)v_ptr(cached);
+  }
+  std::string full(stem);
+  CxxGuard<std::string> gfull(vm, &full);  // 下方反序列化/编译可 longjmp
+  std::string parent;
+  CxxGuard<std::string> gparent(vm, &parent);
+  size_t dot = full.rfind('.');
+  if (dot != std::string::npos && dot > 0) {
+    // 父包先行：import.cpp 的父包回退可能直接传 db.drivers（祖父包尚未导入）
+    parent = full.substr(0, dot);
+    Value pv;
+    if (!(dict_get_str(vm, vm.modules, pyl_str_c(vm, parent.c_str()), &pv) &&
+          v_is_ptr(pv) && v_ptr(pv)->tt == T_MODULE)) {
+      if (!pyl_import_embedded(vm, parent.c_str())) return nullptr;
+    }
+  }
   const char* esrc = nullptr;
   uint32_t elen = 0;
   const unsigned char* eplc = nullptr;
   uint32_t eplen = 0;
-  int kind = pyl_embedded_std(stem, &esrc, &elen, &eplc, &eplen);
+  int is_pkg = 0;
+  int kind = pyl_embedded_std(stem, &is_pkg, &esrc, &elen, &eplc, &eplen);
   if (kind == 0) return nullptr;
-  char chunk[64];
+  char chunk[80];
   snprintf(chunk, sizeof chunk, "<std:%s>", stem);
+  // 包与文件包一致：module_name 加尾点（相对导入定基/包识别）
+  std::string mn = full;
+  CxxGuard<std::string> gmn(vm, &mn);
+  if (is_pkg) mn.push_back('.');
   if (kind == 2) {
     Proto* q = pyl_deserialize_buf(vm, eplc, eplen, chunk);
     if (q) {
       PinGuard pq(vm, v_ptrv(q));  // L3：OOM 构造窗（resolve_std_proto 同型）
-      q->module_name = pyl_str_c(vm, stem);
-      return exec_std_module(vm, stem, q);
+      q->module_name = pyl_str_c(vm, mn.c_str());
+      return exec_std_module(vm, stem, q, nullptr, is_pkg != 0);
     }
     // 坏内嵌 .plc 自愈：降级 SRC（与 resolve_std_proto 同契约）
   }
@@ -339,12 +399,12 @@ Module* pyl_import_embedded(VM& vm, const char* stem) {
     fprintf(stderr, "pylua: embedded std '%s': bytecode unreadable, no source fallback\n", stem);
     return nullptr;
   }
-  Proto* p = pyl_compile(vm, esrc, elen, chunk, stem);
+  Proto* p = pyl_compile(vm, esrc, elen, chunk, mn.c_str());
   if (!p) {
     fprintf(stderr, "pylua: FATAL embedded std '%s' compilation failed\n", stem);
     abort();
   }
-  return exec_std_module(vm, stem, p);
+  return exec_std_module(vm, stem, p, nullptr, is_pkg != 0);
 }
 
 // 脚本标准库装载。全部脚本模块一律懒载

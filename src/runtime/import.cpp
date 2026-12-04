@@ -557,8 +557,10 @@ Module* pyl_import_module(VM& vm, Str* name) {
       if (!cached && module_locatable(vm, roots, rel))
         pyl_import_module(vm, pkey);
       else if (!cached) {
-        // embed 构建：父段是内嵌标准库的懒载模块（os 等——无磁盘文件时七形态均不可寻）→ 经内嵌回退通道导入，下方"父属性即子模块"检查才看得到 os.path。
-        pyl_import_embedded(vm, parent.data());
+        // embed 构建：父段是内嵌标准库的懒载模块/包（os、db、db.drivers 等——无磁盘
+        // 文件时七形态均不可寻）→ 经内嵌回退通道导入（点分名由该通道递归父链），
+        // 下方"父属性即子模块"检查才看得到 os.path / db.drivers。
+        pyl_import_embedded(vm, parent.c_str());
       }
     }
   }
@@ -731,9 +733,13 @@ Module* pyl_import_module(VM& vm, Str* name) {
     if (fs::is_regular_file(fs_path_of(cand), ec))
       return import_pil_module(vm, name, cand);
   }
-  // 内嵌懒载回退：embed 构建下 LAZY 名单模块（threads/ ctypes…）无磁盘文件也可 import——七步探测全落空才到此（文件形态恒优先）。
-  if (!memchr(name->data, '.', name->len)) {
-    Module* em = pyl_import_embedded(vm, name->data);
+  // 内嵌懒载回退：embed 构建下 LAZY 名单模块/包（threads、db.dbapi…）无磁盘文件也可
+  // import——七步探测全落空才到此（文件形态恒优先）。点分名同样尝试：父包已由上方
+  // 父包先行逻辑经内嵌通道导入，子模块按点分名命中内嵌表。
+  {
+    std::string emb_name(name->data, name->len);  // Str 数据不保证 NUL 结尾
+    CxxGuard<std::string> gemb(vm, &emb_name);    // 编译/反序列化可 longjmp
+    Module* em = pyl_import_embedded(vm, emb_name.c_str());
     if (em) return em;
   }
   pyl_error(vm, EXC_IMPORT, "No module named '%s'", name->data);

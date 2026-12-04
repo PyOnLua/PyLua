@@ -1,0 +1,26 @@
+# 593: stdlib 包布局（db/、debugger/）与顶层兼容 shim：
+# 新旧导入路径指向同一类对象；父包属性/包路径成立；类 __module__ 为定义处包名。
+import sys
+import dbapi
+import db.dbapi
+import bdb
+import debugger.bdb
+import pdb
+import debugger.pdb
+import sqlite3
+import db.drivers.sqlite3
+
+print('dbapi', dbapi.Error is db.dbapi.Error,
+      dbapi.ConnectionBase is db.dbapi.ConnectionBase,
+      dbapi.CursorBase is db.dbapi.CursorBase)
+print('bdb', bdb.Bdb is debugger.bdb.Bdb,
+      bdb.BdbQuit is debugger.bdb.BdbQuit)
+print('pdb', pdb.Pdb is debugger.pdb.Pdb)
+print('sqlite3', sqlite3.Connection is db.drivers.sqlite3.Connection,
+      sqlite3.IntegrityError is dbapi.IntegrityError)
+print('parents', db.drivers.sqlite3 is sys.modules['db.drivers.sqlite3'],
+      debugger.pdb is sys.modules['debugger.pdb'])
+print('modules', db.dbapi.__name__, db.drivers.sqlite3.__name__,
+      debugger.bdb.__name__, debugger.pdb.__name__)
+print('class module', dbapi.Error.__module__, sqlite3.Connection.__module__,
+      pdb.Pdb.__module__)

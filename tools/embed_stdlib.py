@@ -2,9 +2,10 @@
 # embed_stdlib.py — stdlib/ 脚本库工具（v0.15 stdlib 文件化）：
 #   extract       一次性迁移：从 prelude.cpp 内嵌 blob 提取 17 段脚本 → stdlib/*.pyl
 #                 （含往返逐字节校验：重编码 ↔ 原文 diff，证明解析无损）
-#   gen [--plc-only]  可选内嵌构建：stdlib/*.pyl|*.plc → src/runtime/prelude_src.inc
-#                 （.plc 优先——pyluac -o 产物 v7 加密，且须新鲜 mtime ≥ .pyl，陈旧回退
-#                  SRC；--plc-only 缺/陈旧 .plc 即报错）
+#   gen [--plc-only]  可选内嵌构建：stdlib/*.pyl|*.plc + PACKAGES 包目录
+#                 → src/runtime/prelude_src.inc（.plc 优先——pyluac -o 产物 v7 加密，
+#                  须新鲜 mtime ≥ .pyl，陈旧回退 SRC；--plc-only 缺/陈旧 .plc 即报错）
+#                 包条目用点分名（db、db.dbapi、db.drivers.sqlite3）并带 is_pkg 标记。
 # 形态裁定（2026-11-22）：不再追求单一二进制发行——脚本库以文件为主（bootstrap 从
 # sys.path 装载），内嵌机制仅保留为可选能力；本脚本是内嵌通道的唯一生成器。
 # .inc 不检入仓库（.gitignore）。🔴 挂接须显式（2026-11-23）：prelude.cpp 经
@@ -51,11 +52,17 @@ LAZY = [  # 懒加载（首次 import 时；decimal/base64/csv=_decimal/_base64/
     # typing 轮新增的 8 个（H-10：漏登记触发 embed 构建未登记模块守卫 FATAL）
     "_collections_abc", "_typing", "_weakrefset", "abc",
     "inspect", "keyword", "types", "warnings",
-    # 调试体系轮（2026-12-04）：命令行/pdb 全为懒载脚本
+    # 调试体系轮（2026-12-04）：命令行/pdb 全为懒载脚本；bdb/pdb 为 debugger 包的
+    # 顶层兼容 shim（实现在 stdlib/debugger/，见 PACKAGES）
     "cmd", "codeop", "bdb", "pdb",
-    # DB-API 轮（2026-12-04）：公共层 + SQLite 前端（原生 _sqlite3.pil 外置）
+    # DB-API 轮（2026-12-04）：dbapi/sqlite3 为 db 包的顶层兼容 shim
+    # （实现在 stdlib/db/，见 PACKAGES；原生 _sqlite3.pil 外置）
     "dbapi", "sqlite3",
 ]
+# 包目录（点分名递归登记）：包含 __init__.pyl 的目录按包条目内嵌，普通 .pyl 按模块。
+# 现有 CPython 镜像包（email/html/http/urllib/xml）暂不登记——保持既往“包不入内嵌表”
+# 的行为；后续需要时把名字加进本列表即可，无需改 C++。
+PACKAGES = ["db", "debugger"]
 ALL_NAMES = [PRELUDE] + EAGER + LAZY
 
 # 旧 prelude.cpp 常量名 → stdlib 文件名
@@ -219,7 +226,49 @@ def raw_delim_for(text: bytes) -> str:
 def c_ident(name: str) -> str:
     # 前导下划线保留（_typing → EMB__TYPING_SRC）：剥掉会与同名无下划线模块撞符号
     # （2026-11-28 实锤：_typing/typing 双定义 EMB_TYPING_SRC，embed 构建编不过）
-    return "EMB_" + name.upper()
+    # 包条目点分名同样转下划线（db.drivers.sqlite3 → EMB_DB_DRIVERS_SQLITE3）
+    return "EMB_" + name.upper().replace(".", "_")
+
+
+def iter_package_entries():
+    """递归枚举 PACKAGES：产出 (点分模块名, .pyl 路径, .plc 路径, 是否包)。
+
+    目录包以 __init__.pyl 标记（db/__init__.pyl → "db"）；子模块按相对路径转点分名。
+    跳过 __pycache__；只收 .pyl（其 .plc 由调用方按新鲜规则选用）。
+    """
+    for pkg in PACKAGES:
+        base = os.path.join(STDLIB, pkg)
+        if not os.path.isdir(base):
+            raise SystemExit(f"FATAL: PACKAGES 登记的包目录不存在：stdlib/{pkg}")
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
+            for fn in sorted(filenames):
+                if not fn.endswith(".pyl"):
+                    continue
+                pyl = os.path.join(dirpath, fn)
+                rel_mod = os.path.relpath(pyl, STDLIB)[:-4].replace(os.sep, "/")
+                is_pkg = os.path.basename(rel_mod) == "__init__"
+                if is_pkg:
+                    rel_mod = rel_mod[: -len("/__init__")] if "/" in rel_mod else ""
+                yield rel_mod.replace("/", "."), pyl, pyl[:-4] + ".plc", is_pkg
+
+
+def pick_entry(name: str, pyl: str, plc: str, plc_only: bool):
+    """按运行期邻位缓存同款新鲜规则选 SRC/PLC，返回 (kind, 读取路径)。"""
+    # .plc 采用条件 = mtime(.plc) ≥ mtime(.pyl)；无 .pyl 的纯字节码树无法判新鲜，照用。
+    # 陈旧 .plc 回退 SRC——build.sh embed 每次自动 gen，若照收陈旧 .plc 会把旧字节码静默内嵌。
+    if os.path.isfile(plc) and (not os.path.isfile(pyl)
+                                or os.path.getmtime(plc) >= os.path.getmtime(pyl)):
+        return "PLC", plc
+    if plc_only:
+        rel = os.path.relpath(pyl, ROOT)
+        raise SystemExit(f"FATAL: --plc-only 但 {rel[:-4]}.plc 缺失或陈旧（mtime < .pyl）"
+                         f"——重跑 pyluac -o 产出")
+    if os.path.isfile(pyl):
+        if os.path.isfile(plc):
+            print(f"  note: {os.path.relpath(pyl, ROOT)} 的 .plc 陈旧（mtime < .pyl）→ 回退 SRC")
+        return "SRC", pyl
+    raise SystemExit(f"FATAL: {os.path.relpath(pyl, ROOT)} 缺失")
 
 
 def cmd_gen(args):
@@ -229,62 +278,61 @@ def cmd_gen(args):
     stray = [f for f in os.listdir(STDLIB) if f.endswith(".pyl")
              and f[:-4] not in ALL_NAMES]
     if stray:
-        raise SystemExit(f"FATAL: stdlib/ 存在未登记模块 {stray}——请先在 prelude.cpp "
-                         f"本文件的 LAZY 名单登记")
-    entries = []  # (name, kind, ident, len)
+        raise SystemExit(f"FATAL: stdlib/ 存在未登记模块 {stray}——请先在本文件的 "
+                         f"LAZY 名单登记（扩展包目录登记 PACKAGES）")
+    entries = []  # (name, kind, ident, is_pkg, 读取路径)
+    seen = set()
     for name in ALL_NAMES:
         ident = c_ident(name)
-        plc = os.path.join(STDLIB, name + ".plc")
         pyl = os.path.join(STDLIB, name + ".pyl")
-        # .plc 采用条件 = 与运行期邻位缓存同款新鲜规则（import.cpp：mtime(.plc) ≥ mtime(.pyl)
-        # 才走 deser 快路径）；无 .pyl 的纯字节码树无法判新鲜，照用。陈旧 .plc 回退 SRC——
-        # build.sh embed 每次自动 gen，若照收陈旧 .plc 会把旧字节码静默内嵌
-        if os.path.isfile(plc) and (not os.path.isfile(pyl)
-                                    or os.path.getmtime(plc) >= os.path.getmtime(pyl)):
-            entries.append((name, "PLC", ident, os.path.getsize(plc)))
-        elif args.plc_only:
-            raise SystemExit(f"FATAL: --plc-only 但 {name}.plc 缺失或陈旧（mtime < .pyl）"
-                             f"——重跑 pyluac -o 产出")
-        elif os.path.isfile(pyl):
-            if os.path.isfile(plc):
-                print(f"  note: {name}.plc 陈旧（mtime < .pyl）→ 回退 SRC")
-            entries.append((name, "SRC", ident, os.path.getsize(pyl)))
-        else:
-            raise SystemExit(f"FATAL: stdlib/{name}.pyl 缺失")
+        plc = os.path.join(STDLIB, name + ".plc")
+        kind, path = pick_entry(name, pyl, plc, args.plc_only)
+        entries.append((name, kind, ident, 0, path))
+        seen.add(name)
+    # 包目录：点分名（父包 __init__ 与子模块都登记；顺序由 os.walk 保证父先于子）
+    for name, pyl, plc, is_pkg in iter_package_entries():
+        if name in seen:
+            raise SystemExit(f"FATAL: 包条目与顶层模块重名：{name}")
+        seen.add(name)
+        ident = c_ident(name)
+        kind, path = pick_entry(name, pyl, plc, args.plc_only)
+        entries.append((name, kind, ident, 1 if is_pkg else 0, path))
     out = bytearray()
     w = out.extend
     w("// prelude_src.inc — 由 tools/embed_stdlib.py gen 生成（勿手改；不检入仓库）。\n".encode())
     w("// 可选内嵌构建专用：缺省不存在 = 纯文件装载（默认；pylua 从 sys.path 找 Lib/）。\n".encode())
     w("// 本文件存在本身不生效：prelude.cpp 须定义 PYLUA_EMBED_STDLIB（./build.sh <mode> embed）才挂接。\n".encode())
     w("// 条目形态：PLC = pyluac 产 .plc（v7 加密；反序列化装载＜省编译且无明文源）优先于 SRC。\n\n".encode())
-    for name, kind, ident, _sz in entries:
+    for name, kind, ident, _is_pkg, path in entries:
         if kind == "SRC":
-            text = open(os.path.join(STDLIB, name + ".pyl"), "rb").read()
+            text = open(path, "rb").read()
             text = text.replace(b"\r\n", b"\n")  # CRLF 归一（跨编辑器稳妥）
             d = raw_delim_for(text)
             w(f'static const char {ident}_SRC[] = R"{d}('.encode())
             w(text)
             w(f'){d}";\n\n'.encode())
         else:
-            data = open(os.path.join(STDLIB, name + ".plc"), "rb").read()
+            data = open(path, "rb").read()
             w(f"static const unsigned char {ident}_PLC[] = {{".encode())
             for i in range(0, len(data), 20):
                 w(b"".join(b"0x%02x," % b for b in data[i:i + 20]) + b"\n")
             w(b"};\n\n")
-    w(b"struct EmbEntry { const char* name; int kind; const char* src; uint32_t src_len;\n"
-      b"                     const unsigned char* plc; uint32_t plc_len; };\n")
+    w(b"struct EmbEntry { const char* name; int kind; int is_pkg; const char* src;\n"
+      b"                   uint32_t src_len; const unsigned char* plc; uint32_t plc_len; };\n")
     w(b"static const EmbEntry EMB_TABLE[] = {\n")
-    for name, kind, ident, _sz in entries:
+    for name, kind, ident, is_pkg, _path in entries:
         if kind == "SRC":
-            w(f'  {{"{name}", 1, {ident}_SRC, (uint32_t)(sizeof {ident}_SRC - 1), nullptr, 0}},\n'.encode())
+            w(f'  {{"{name}", 1, {is_pkg}, {ident}_SRC, (uint32_t)(sizeof {ident}_SRC - 1), nullptr, 0}},\n'.encode())
         else:
-            w(f'  {{"{name}", 2, nullptr, 0, {ident}_PLC, (uint32_t)sizeof {ident}_PLC}},\n'.encode())
+            w(f'  {{"{name}", 2, {is_pkg}, nullptr, 0, {ident}_PLC, (uint32_t)sizeof {ident}_PLC}},\n'.encode())
     w(b"};\n\n")
-    w("// kind: 0=miss / 1=SRC / 2=PLC（prelude.cpp 统一解析链消费）\n".encode())
-    w(b"static int pyl_embedded_std(const char* name, const char** out_src, uint32_t* out_len,\n"
-      b"                            const unsigned char** out_plc, uint32_t* out_plen) {\n"
+    w("// kind: 0=miss / 1=SRC / 2=PLC；is_pkg: 1=目录包（prelude.cpp 据此设 __path__）\n".encode())
+    w(b"static int pyl_embedded_std(const char* name, int* is_pkg, const char** out_src,\n"
+      b"                            uint32_t* out_len, const unsigned char** out_plc,\n"
+      b"                            uint32_t* out_plen) {\n"
       b"  for (const EmbEntry& e : EMB_TABLE)\n"
       b"    if (strcmp(name, e.name) == 0) {\n"
+      b"      if (is_pkg) *is_pkg = e.is_pkg;\n"
       b"      *out_src = e.src; *out_len = e.src_len; *out_plc = e.plc; *out_plen = e.plc_len;\n"
       b"      return e.kind;\n"
       b"    }\n"

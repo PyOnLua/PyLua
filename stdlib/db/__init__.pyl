@@ -1,0 +1,9 @@
+# db — PyOnLua 数据库扩展包
+# ============================================================================
+# 分层：
+#   db.dbapi         PEP 249 公共层（异常/类型/ConnectionBase/CursorBase）
+#   db.drivers.<n>   驱动前端（当前 db.drivers.sqlite3，依赖外置 _sqlite3.pil）
+#
+# 兼容导入：顶层 dbapi / sqlite3 为转发 shim，业务代码可继续 `import sqlite3`。
+# 本包 __init__ 不 eager import 子模块（避免 db.drivers 反向依赖时的环）。
+# ============================================================================
