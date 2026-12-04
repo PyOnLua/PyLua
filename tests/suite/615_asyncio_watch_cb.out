@@ -1,0 +1,13 @@
+slots 17
+arm 0
+fired 1 7101 b'hi'
+unwatch -1
+oneshot-watch 0 1
+oneshot-gone True
+oneshot-read b'x'
+level-watch 0 1
+level-still 1
+level-unwatch 0 0
+owner-arm 0 1
+owner-gone True
+done
