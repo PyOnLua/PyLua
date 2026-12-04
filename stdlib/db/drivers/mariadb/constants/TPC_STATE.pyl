@@ -1,0 +1,5 @@
+# TPC_STATE — 连接的 XA 事务状态（connection.tpc_state）
+
+NONE = 0
+XID = 1
+PREPARE = 2

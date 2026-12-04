@@ -1,0 +1,622 @@
+# cursors -- Cursor：MariaDB 游标（上游 mariadb.cursors 同形）与 2.0 的 AsyncCursor 门面
+# ============================================================================
+# 执行路径与上游一致：
+#   * 文本/二进制协议按命令类型定缺省：INSERT/UPDATE/REPLACE/DELETE/DO/CALL 走二进制
+#     协议（预编译语句），其余走文本协议；
+#   * 参数里有 bytes/bytearray/date（含 datetime）时强制二进制，binary=True 亦然；
+#   * 无参数的语句走文本协议（CALL 与 cursor_type=READ_ONLY 除外）；
+#   * 文本协议由 _sql.parse_statement 登记占位符并替换字面量。
+# 缓冲游标把行一次取进列表（rownumber/scroll 建立在列表上）；非缓冲游标逐行向原生
+# 结果对象取。INDICATOR 的 DEFAULT/IGNORE/IGNORE_ROW 在脚本层模拟（见 executemany）。
+# 设计见 docs/MariaDB驱动设计.md。
+# ============================================================================
+
+import decimal
+import keyword
+from collections import namedtuple
+
+from db.drivers.mariadb._base import ProgrammingError
+from db.drivers.mariadb._sql import (
+    PARAMSTYLE_FORMAT, PARAMSTYLE_PYFORMAT, PARAMSTYLE_QMARK, SQL_CALL, SQL_DELETE, SQL_DO,
+    SQL_INSERT, SQL_NONE, SQL_OTHER, SQL_REPLACE, SQL_SELECT, SQL_UPDATE,
+    check_decimal_parameter, normalize_param, parse_statement, substitute_parameters,
+    uses_binary_protocol)
+from db.drivers.mariadb.constants import CURSOR, INDICATOR, STATUS
+
+ROWS_ALL = -1
+
+RESULT_TUPLE = 0
+RESULT_NAMEDTUPLE = 1
+RESULT_DICTIONARY = 2
+
+# 原生层的行形状码：元组 0 / 字典 1 / 命名元组 2
+_NATIVE_ROWTYPE = (0, 2, 1)
+
+_IND_NULL = 1
+_IND_DEFAULT = 2
+_IND_IGNORE = 3
+_IND_IGNORE_ROW = 4
+
+
+def _named_tuple_names(names):
+    """上游 ma_named_tuple_names：合法标识符、不以 _ 开头、非关键字、未重名的列名保留，
+    否则记作 column_<列号>（再重名追加 _<序号>）。"""
+    out = []
+    seen = set()
+    for i in range(len(names)):
+        name = names[i]
+        keep = (name.isidentifier() and not name.startswith('_')
+                and not keyword.iskeyword(name) and name not in seen)
+        if not keep:
+            name = 'column_%d' % i
+            counter = 0
+            while name in seen:
+                counter += 1
+                name = 'column_%d_%d' % (i, counter)
+        seen.add(name)
+        out.append(name)
+    return out
+
+
+def _has_indicator(values, which):
+    for val in values:
+        if isinstance(val, INDICATOR.MrdbIndicator) and val.indicator == which:
+            return True
+    return False
+
+
+class Cursor:
+    """MariaDB Connector/Python Cursor Object"""
+
+    # 类级缺省（上游是 C 层的成员描述符，类上可见）
+    arraysize = 1
+    buffered = True
+    statement = None
+
+    def __init__(self, connection, **kwargs):
+        if not connection:
+            raise ProgrammingError('Invalid or no connection provided')
+        rtype = kwargs.pop('named_tuple', False)
+        if rtype:
+            rtype = RESULT_NAMEDTUPLE
+        elif kwargs.pop('dictionary', False):
+            rtype = RESULT_DICTIONARY
+        else:
+            rtype = RESULT_TUPLE
+        buffered = kwargs.pop('buffered', True)
+        prepared = kwargs.pop('prepared', False)
+        force_binary = kwargs.pop('binary', False)
+        cursor_type = kwargs.pop('cursor_type', 0)
+        if kwargs:
+            raise TypeError("'%s' is an invalid keyword argument for this function"
+                            % list(kwargs.keys())[0])
+        self._connection = connection
+        self._resulttype = rtype
+        self.buffered = buffered
+        self._prepared = prepared
+        self._force_binary = force_binary
+        self._cursor_type = cursor_type
+        self.statement = None
+        self.paramcount = 0
+        self.arraysize = 1
+        self._closed = None
+        self._text = True
+        self._thread_id = connection.thread_id
+        self._stmt = None       # prepared=True 时跨多次 execute 复用的预编译语句
+        self._res = None        # 当前结果源：原生结果对象或预编译语句
+        self._reset()
+
+    def check_closed(self):
+        if self._thread_id != self.connection.thread_id:
+            raise ProgrammingError('Cursor cannot be used anymore '
+                                   '(the connection aborted and reconnected).')
+        if self._closed:
+            raise ProgrammingError('Cursor cannot be used anymore '
+                                   '(it was already closed before).')
+        self._connection._check_closed()
+
+    # ---- 内部：结果集的建立与释放 ----
+    def _reset(self):
+        """丢弃上一次执行的全部状态（预编译语句按上游惯例保留）。"""
+        self._release()
+        self.statement = None
+        self._transformed_statement = None
+        self.paramcount = 0
+        self._parseinfo = None
+        self._command = SQL_NONE
+        self._data = None
+        self._field_count = 0
+        self._rowcount = 0
+        self._affected_rows = 0
+        self.insert_id = 0
+        self._warnings = 0
+        self._server_status = 0
+        self._description = None
+        self._metadata = None
+        self._field_types = None
+        self._named_cls = None
+        self._rows = None
+        self._pos = 0
+        self._fetched = 0
+
+    def _release(self):
+        """释放当前结果集（非预编译的语句随之关闭），连接回到可发下一条命令的状态。"""
+        r = self._res
+        self._res = None
+        if r is not None and not (self._prepared and r is self._stmt):
+            r.close()
+
+    def _init_result(self):
+        """一次执行之后：登记元数据；缓冲游标在这里把行一次取全。"""
+        r = self._res
+        self._rows = None
+        self._pos = 0
+        self._fetched = 0
+        if r is None:
+            self._field_count = 0
+            return
+        self._field_count = r.field_count()
+        self.insert_id = r.insert_id()
+        self._warnings = r.warning_count()
+        self._server_status = r.server_status()
+        if not self._field_count:
+            self._affected_rows = r.affected_rows()
+            return
+        self._affected_rows = 0
+        self._description = r.description()
+        self._metadata = r.metadata()
+        self._field_types = [d[1] for d in self._description]
+        if self._resulttype == RESULT_NAMEDTUPLE:
+            self._named_cls = namedtuple(
+                'Row', _named_tuple_names([d[0] for d in self._description]))
+        if self.buffered:
+            self._rows = r.fetch_rows(ROWS_ALL, _NATIVE_ROWTYPE[self._resulttype],
+                                      self._named_cls)
+            if self._connection._converter:
+                self._rows = [self._convert_row(row) for row in self._rows]
+
+    def _convert_row(self, row):
+        """连接带 converter（字段类型码 → 单参函数）时改写取值；NULL 不经转换（上游同）。"""
+        conv = self._connection._converter
+        desc = self._description
+        if self._resulttype == RESULT_DICTIONARY:
+            out = {}
+            for i in range(len(desc)):
+                val = row[desc[i][0]]
+                f = conv.get(desc[i][1])
+                out[desc[i][0]] = f(val) if (f is not None and val is not None) else val
+            return out
+        vals = list(row)
+        for i in range(len(vals)):
+            f = conv.get(desc[i][1])
+            if f is not None and vals[i] is not None:
+                vals[i] = f(vals[i])
+        if self._resulttype == RESULT_NAMEDTUPLE:
+            return self._named_cls(*vals)
+        return tuple(vals)
+
+    def _check_execute_params(self, data):
+        """校验参数容器与占位符个数/键名，返回按占位符顺序排好的值列表。"""
+        p = self._parseinfo
+        style = p.paramstyle
+        if style == PARAMSTYLE_PYFORMAT:
+            if not isinstance(data, dict):
+                raise ProgrammingError('Data argument must be Dictionary')
+            values = []
+            for i in range(len(p.keys)):
+                key = p.keys[i]
+                if key not in data:
+                    raise ProgrammingError("Dictionary doesn't contain key '%s'" % key)
+                values.append(data[key])
+        else:
+            if not isinstance(data, (tuple, list)):
+                raise ProgrammingError('Data argument must be Tuple or List')
+            values = list(data)
+            if len(values) != p.paramcount:
+                raise ProgrammingError("statement (%s) doesn't match the number of "
+                                       'data elements (%s).' % (p.paramcount, len(values)))
+        for val in values:
+            if isinstance(val, (float, decimal.Decimal)):
+                check_decimal_parameter(val)
+        return values
+
+    def _execute_binary(self, values):
+        """二进制协议：参数归一后交给预编译语句。"""
+        conn = self._connection
+        params = []
+        for val in values:
+            if isinstance(val, INDICATOR.MrdbIndicator):
+                # 二进制协议只模拟 NULL；DEFAULT 由 execute() 改走文本协议
+                params.append(None)
+                continue
+            params.append(normalize_param(val))
+        stmt = self._stmt if self._prepared else None
+        if stmt is None:
+            self._release()
+            stmt = conn._conn.prepare(self.statement,
+                                      1 if self._cursor_type == CURSOR.READ_ONLY else 0)
+            if self._prepared:
+                self._stmt = stmt
+        self._res = stmt
+        stmt.execute(params)
+
+    # ---- 执行 ----
+    def execute(self, statement, data=(), buffered=None):
+        """准备并执行一条语句。占位符为 ?（paramstyle='qmark'），也接受 %s/%d 与
+        %(name)s（同一语句内不能混用）。返回 None；结果经 fetch* 取。"""
+        conn = self._connection
+        if conn.auto_reconnect:
+            self._thread_id = conn.thread_id
+        self.check_closed()
+        if not self._prepared:
+            self._reset()
+        conn._last_executed_statement = statement
+        self._rowcount = 0
+        if buffered is not None:
+            self.buffered = buffered
+        # prepared 游标：首次之后的 execute 忽略语句文本
+        if self._prepared and self.statement:
+            sql_text = self.statement
+        else:
+            sql_text = statement
+            if not sql_text:
+                raise ProgrammingError('empty statement')
+            self._parseinfo = parse_statement(sql_text, conn.server_version)
+            self.statement = self._parseinfo.statement
+            self.paramcount = self._parseinfo.paramcount
+            self._command = self._parseinfo.command
+        self._description = None
+        self._metadata = None
+        data = data or ()
+        values = self._check_execute_params(data)
+        self._data = data
+        # 上游：解析后 _text = (命令是 SELECT 等)；READ_ONLY 游标、含 bytes/date 的参数、
+        # binary=True 强制二进制；无参数时回到文本（CALL 除外）
+        text = self._command in (SQL_NONE, SQL_OTHER)
+        if self._cursor_type == CURSOR.READ_ONLY:
+            text = False
+        if len(data):
+            if uses_binary_protocol(values):
+                text = False
+        elif self._command != SQL_CALL and self._cursor_type == 0:
+            text = True
+        if self._force_binary:
+            text = False
+        if _has_indicator(values, _IND_DEFAULT):
+            text = True
+        if _has_indicator(values, _IND_IGNORE_ROW):
+            raise ProgrammingError('IGNORE_ROW indicator is only supported in executemany()')
+        if _has_indicator(values, _IND_IGNORE):
+            raise ProgrammingError('IGNORE indicator is only supported in executemany()')
+        self._text = text
+        if text:
+            if self.paramcount > 0:
+                self._transformed_statement = substitute_parameters(
+                    self.statement, self._parseinfo.paramlist, values, conn.escape_string)
+            else:
+                self._transformed_statement = self.statement
+            self._release()
+            self._res = conn._conn.query(self._transformed_statement, self.buffered)
+        else:
+            self._transformed_statement = self.statement
+            self._execute_binary(values)
+        self._init_result()
+
+    def _expand_row(self, row, prev, style):
+        """executemany 的指示符模拟：IGNORE 沿用上一行同位置的值；IGNORE_ROW → None（跳过）。
+        上游的 IGNORE/IGNORE_ROW 只在批量协议里有定义，这里按其文档语义逐行展开。"""
+        if style == PARAMSTYLE_PYFORMAT:
+            out = {}
+            for key in row:
+                val = row[key]
+                if isinstance(val, INDICATOR.MrdbIndicator):
+                    if val.indicator == _IND_IGNORE_ROW:
+                        return None
+                    if val.indicator == _IND_IGNORE:
+                        if prev is None:
+                            raise ProgrammingError('IGNORE indicator requires a previous row')
+                        val = prev[key]
+                out[key] = val
+            return out
+        out = []
+        for i in range(len(row)):
+            val = row[i]
+            if isinstance(val, INDICATOR.MrdbIndicator):
+                if val.indicator == _IND_IGNORE_ROW:
+                    return None
+                if val.indicator == _IND_IGNORE:
+                    if prev is None:
+                        raise ProgrammingError('IGNORE indicator requires a previous row')
+                    val = prev[i]
+            out.append(val)
+        return out
+
+    def executemany(self, statement, parameters):
+        """对参数序列里的每一行执行 INSERT/UPDATE/REPLACE/DELETE。
+        不走 MariaDB 批量协议，用循环 execute 模拟（上游对 MySQL 服务器的回退路径）。"""
+        conn = self._connection
+        if conn.auto_reconnect:
+            self._thread_id = conn.thread_id
+        self.check_closed()
+        self._reset()
+        if not parameters or not len(parameters):
+            raise ProgrammingError('No data provided')
+        conn._last_executed_statement = statement
+        style = parse_statement(statement, conn.server_version).paramstyle
+        rows = []
+        prev = None
+        for row in parameters:
+            row = self._expand_row(row, prev, style)
+            if row is None:
+                continue
+            rows.append(row)
+            prev = row
+        count = 0
+        # 非预编译游标在循环期间按预编译语义复用语句：只向服务器预编译一次
+        own_prepare = not self._prepared
+        if own_prepare:
+            self._prepared = True
+        try:
+            for row in rows:
+                self.execute(statement, row)
+                count += self.rowcount
+        finally:
+            if own_prepare:
+                self._prepared = False
+                stmt = self._stmt
+                self._stmt = None
+                if stmt is not None:
+                    if self._res is stmt:
+                        self._res = None
+                    if not self._connection._closed:
+                        stmt.close()
+        self._rowcount = count
+
+    def callproc(self, sp, data=()):
+        """调用存储过程 sp；data 里每个元素对应一个参数占位符。
+        输出参数要经 fetch* 取，sp_outparams 指示当前结果集是否为输出参数。"""
+        conn = self._connection
+        if conn.auto_reconnect:
+            self._thread_id = conn.thread_id
+        self.check_closed()
+        self._reset()
+        params = ''
+        if data and len(data):
+            params = ('?,' * len(data))[:-1]
+        self._rowcount = 0
+        self.execute('CALL %s(%s)' % (sp, params), data)
+
+    def nextset(self):
+        """跳到下一个结果集（丢弃当前集剩余的行）；没有更多结果集返回 None。"""
+        self.check_closed()
+        r = self._res
+        if r is None or not r.next_result():
+            return None
+        self._init_result()
+        return True
+
+    def close(self):
+        """关闭游标：未读完的结果被丢弃，之后不能再使用。"""
+        self._data = None
+        self._release()      # 预编译语句若正是当前结果源，_release 不会关它
+        stmt = self._stmt
+        self._stmt = None
+        if stmt is not None and not self._connection._closed:
+            stmt.close()
+        self._closed = True
+
+    def setinputsizes(self, sizes):
+        """PEP 249 要求的接口；本驱动不做任何事。"""
+
+    def setoutputsize(self, size, column=None):
+        """PEP 249 要求的接口；本驱动不做任何事。"""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+
+    # ---- 取行 ----
+    def _fetch_row(self):
+        if not self.buffered:
+            self.check_closed()
+        if not self._field_count:
+            raise ProgrammingError("Cursor doesn't have a result set")
+        if self.buffered:
+            if self._pos >= len(self._rows):
+                return None
+            row = self._rows[self._pos]
+            self._pos += 1
+        else:
+            r = self._res
+            if r is None:
+                return None
+            row = r.fetch_row(_NATIVE_ROWTYPE[self._resulttype], self._named_cls)
+            if row is None:
+                return None
+            if self._connection._converter:
+                row = self._convert_row(row)
+        self._fetched += 1
+        return row
+
+    def fetchone(self):
+        """取结果集的下一行；没有更多数据返回 None。"""
+        if not (self.buffered and self._text):
+            self.check_closed()
+        return self._fetch_row()
+
+    def fetchmany(self, size=0):
+        """取最多 size 行的列表；size 为 0 或 None 时取 arraysize 行。"""
+        if not (self.buffered and self._text):
+            self.check_closed()
+        if size is None or size == 0:
+            size = self.arraysize
+        rows = []
+        for i in range(size):
+            row = self._fetch_row()
+            if row is None:
+                break
+            rows.append(row)
+        return rows
+
+    def fetchall(self):
+        """取结果集余下的全部行（列表）。"""
+        if not (self.buffered and self._text):
+            self.check_closed()
+        rows = []
+        while True:
+            row = self._fetch_row()
+            if row is None:
+                break
+            rows.append(row)
+        return rows
+
+    def __iter__(self):
+        # 上游返回 iter(self.fetchone, None)；PyOnLua 的 for 不接受 callable_iterator，
+        # 改用生成器（形状相同）
+        row = self.fetchone()
+        while row is not None:
+            yield row
+            row = self.fetchone()
+
+    next = fetchone
+
+    def scroll(self, value, mode='relative'):
+        """在缓冲结果集内移动位置：relative 按当前偏移，absolute 按绝对行号。"""
+        if not (self.buffered and self._text):
+            self.check_closed()
+        if self._field_count == 0:
+            raise ProgrammingError("Cursor doesn't have a result set")
+        if not self.buffered:
+            raise ProgrammingError('This method is available only for cursors '
+                                   'with a buffered result set.')
+        if mode != 'absolute' and mode != 'relative':
+            raise ProgrammingError('Invalid or unknown scroll mode specified.')
+        if value == 0 and mode != 'absolute':
+            raise ProgrammingError('Invalid position value 0.')
+        if mode == 'relative':
+            if self.rownumber + value < 0 or self.rownumber + value > self.rowcount:
+                raise ProgrammingError('Position value is out of range.')
+            new_pos = self.rownumber + value
+        else:
+            if value < 0 or value >= self.rowcount:
+                raise ProgrammingError('Position value is out of range.')
+            new_pos = value
+        self._pos = new_pos
+
+    # ---- 属性 ----
+    @property
+    def description(self):
+        """7 项 PEP 249 描述 + 表名/原始列名/原始表名共 11 项一列：
+        (名, 类型码, 显示宽度, 内部长度, 精度, 小数位, 可空, 标志, 表, 原始列名, 原始表名)。"""
+        return self._description
+
+    @property
+    def metadata(self):
+        """按键取列信息的字典（catalog/schema/field/type/flags 等 13 项），值是各列的元组。"""
+        return self._metadata
+
+    @property
+    def rowcount(self):
+        """SELECT 类语句：结果集行数（非缓冲游标为已取行数）；其它语句：影响行数；
+        没有执行过语句为 -1。"""
+        if not self.buffered:
+            try:
+                self.check_closed()
+            except ProgrammingError:
+                return -1
+        if self._rowcount > 0:
+            return self._rowcount
+        if self.statement is None:
+            return -1
+        if self._field_count:
+            return len(self._rows) if self.buffered else self._fetched
+        return self._affected_rows
+
+    @property
+    def rownumber(self):
+        """已取行数（结果集内的当前位置）；没有结果集为 None。"""
+        if not self._field_count:
+            return None
+        return self._pos if self.buffered else self._fetched
+
+    @property
+    def field_count(self):
+        return self._field_count
+
+    @property
+    def affected_rows(self):
+        """已弃用：受影响行数，有结果集时为 0（请用 rowcount）。"""
+        return 0 if self._field_count else self._affected_rows
+
+    @property
+    def lastrowid(self):
+        """AUTO_INCREMENT 列或 LAST_INSERT_ID() 生成的 id；没有为 None。"""
+        self.check_closed()
+        return self.insert_id if self.insert_id > 0 else None
+
+    @property
+    def sp_outparams(self):
+        """当前结果集是否为存储过程的输出参数。"""
+        self.check_closed()
+        return bool(self._connection.server_status & STATUS.PS_OUT_PARAMS)
+
+    @property
+    def warnings(self):
+        """上一条语句的告警数。"""
+        return self._warnings
+
+    @property
+    def closed(self):
+        return bool(self._closed or self._connection._closed)
+
+    @property
+    def connection(self):
+        """创建本游标的连接对象。"""
+        return self._connection
+
+
+class AsyncCursor(Cursor):
+    """2.0 的异步游标门面：方法与上游 mariadb.AsyncCursor 同为协程，内部直接走同步
+    实现——I/O 期间不释放事件循环。支持 async with 与 async for。"""
+
+    async def close(self):
+        Cursor.close(self)
+
+    async def execute(self, statement, data=(), buffered=None):
+        Cursor.execute(self, statement, data, buffered)
+
+    async def executemany(self, statement, parameters):
+        Cursor.executemany(self, statement, parameters)
+
+    async def fetchone(self):
+        return Cursor.fetchone(self)
+
+    async def fetchmany(self, size=None):
+        return Cursor.fetchmany(self, size)
+
+    async def fetchall(self):
+        return Cursor.fetchall(self)
+
+    async def scroll(self, value, mode='relative'):
+        Cursor.scroll(self, value, mode)
+
+    async def callproc(self, sp, data=()):
+        Cursor.callproc(self, sp, data)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        row = await self.fetchone()
+        if row is None:
+            raise StopAsyncIteration
+        return row
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        await self.close()
+        return False

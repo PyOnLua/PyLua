@@ -1,0 +1,159 @@
+# mariadb -- MariaDB 官方 Connector/Python 的接口兼容实现（PyOnLua）
+# ============================================================================
+# 对齐基线：MariaDB Connector/Python 1.1（GA）同步接口 + 2.0 新增项（URI 连接串、
+# asyncConnect/AsyncConnection/AsyncCursor、create_pool/create_async_pool）。
+# 底层经原生插件 _mariadb.pil 调 MariaDB Connector/C（libmariadb），协议、认证、TLS
+# 与类型编解码都交给它。设计见 docs/MariaDB驱动设计.md，差异见 docs/已知问题.md。
+#
+#   import mariadb
+#   conn = mariadb.connect(user='root', password='x', host='db', database='test')
+#   cur = conn.cursor()
+#   cur.execute("SELECT ? FROM dual", (1,))
+#   print(cur.fetchall())
+# ============================================================================
+
+import _mariadb
+from db.drivers.mariadb._base import (
+    Warning, Error, InterfaceError, DatabaseError, DataError, OperationalError, IntegrityError,
+    InternalError, ProgrammingError, NotSupportedError, PoolError,
+    __version__, __version_info__, __author__, _pyonlua_impl, _have_asan, _parse_version)
+from db.drivers.mariadb.constants import *
+from db.drivers.mariadb.dbapi20 import *
+from db.drivers.mariadb.field import field_types, field_flags, fieldinfo
+from db.drivers.mariadb.connections import Connection, AsyncConnection
+from db.drivers.mariadb.cursors import Cursor, AsyncCursor
+from db.drivers.mariadb.connectionpool import (
+    ConnectionPool, PoolConfig, SyncConnectionPool, AsyncConnectionPool, MAX_POOL_SIZE,
+    _POOLS, _CONNECTION_POOLS)
+from db.drivers.mariadb._sql import parse_uri
+
+apilevel = '2.0'
+paramstyle = 'qmark'
+# 1：模块可被多线程共享（线程由宿主保证）；连接对象不跨线程使用。
+threadsafety = 1
+
+# 运行期实际加载的 MariaDB Connector/C 版本（缺库时为 None）
+mariadbapi_version = _mariadb.libversion()
+client_version_info = _parse_version(mariadbapi_version) if mariadbapi_version else None
+if client_version_info and len(client_version_info) >= 3:
+    client_version = (client_version_info[0] * 10000 + client_version_info[1] * 1000
+                      + client_version_info[2])
+else:
+    client_version = None
+
+# 实现标识：上游取值 'c'/'binary'/'python'；本实现标明自己的来源
+__impl__ = 'pyonlua'
+__version_type__ = ''
+
+# 2.0 的同步/异步类名别名
+SyncConnection = Connection
+SyncCursor = Cursor
+
+__all__ = ["DataError", "DatabaseError", "Error", "IntegrityError",
+           "InterfaceError", "InternalError", "NotSupportedError",
+           "OperationalError", "PoolError", "ProgrammingError",
+           "Warning", "Connection", "SyncConnection", "AsyncConnection",
+           "__version__", "__version_info__", "__version_type__", "__author__", "__impl__",
+           "Cursor", "SyncCursor", "AsyncCursor", "fieldinfo", "constants",
+           "ConnectionPool", "PoolConfig", "SyncConnectionPool", "AsyncConnectionPool",
+           "connect", "asyncConnect", "create_pool", "create_async_pool",
+           "mariadbapi_version", "client_version_info", "client_version",
+           "apilevel", "paramstyle", "threadsafety",
+           # PEP 249 类型对象与构造器（dbapi20）和子模块对象：经顶层 shim 转发所需
+           "BINARY", "STRING", "NUMBER", "DATE", "TIME", "DATETIME", "TIMESTAMP", "ROWID",
+           "Binary", "Date", "Time", "Timestamp",
+           "DateFromTicks", "TimeFromTicks", "TimestampFromTicks",
+           "connections", "cursors", "connectionpool", "dbapi20", "field"]
+
+
+def _apply_uri(args, kwargs):
+    """首个位置实参是 mariadb:// 连接串时解析成关键字参数；关键字优先于连接串。"""
+    if args and isinstance(args[0], str):
+        parsed = parse_uri(args[0])
+        if parsed is not None:
+            for key in parsed:
+                if key not in kwargs:
+                    kwargs[key] = parsed[key]
+            return args[1:]
+    return args
+
+
+def connect(*args, connectionclass=None, **kwargs):
+    """建立一个 MariaDB 连接并返回连接对象。
+
+    连接参数以关键字给出（user/username、password/passwd、database/db 互为别名）：
+    host、port、unix_socket、connect_timeout、read_timeout、write_timeout、local_infile、
+    compress、init_command、default_file、default_group、plugin_dir、reconnect、
+    ssl_* / ssl / ssl_verify_cert、tls_version、autocommit（缺省 False）、converter 等。
+    2.0 新增：首个位置实参可以是连接串
+    mariadb://[user[:password]@][host][:port][/database][?a=b&c=d]（关键字优先）。
+
+    connectionclass 指定 Connection 的子类（缺省 mariadb.Connection）。
+    带 pool_name 时复用（不存在则创建）同名的 1.1 连接池。"""
+    args = _apply_uri(args, kwargs)
+    pool_name = kwargs.get('pool_name')
+    if pool_name:
+        if pool_name not in _CONNECTION_POOLS:
+            ConnectionPool(**kwargs)
+        else:
+            _CONNECTION_POOLS[pool_name]._check_conn_args(kwargs)
+        return _CONNECTION_POOLS[pool_name].get_connection()
+    if connectionclass is None:
+        connectionclass = Connection
+    return connectionclass(*args, **kwargs)
+
+
+async def asyncConnect(*args, connectionclass=None, **kwargs):
+    """异步版本的 connect()（2.0）：`conn = await mariadb.asyncConnect(...)`。
+    connectionclass 指定 AsyncConnection 的子类；不支持连接池。"""
+    args = _apply_uri(args, kwargs)
+    if kwargs.get('pool_name'):
+        raise ProgrammingError('Pool connections are not supported with asyncConnect')
+    if connectionclass is None:
+        connectionclass = AsyncConnection
+    return connectionclass(*args, **kwargs)
+
+
+def create_pool(min_size=None, max_size=10, max_idle_time=600.0, max_lifetime=3600.0,
+                validation_interval=30.0, acquire_timeout=30.0, enable_health_check=True,
+                reset_connection=False, ping_threshold=0.25, **connection_params):
+    """创建 2.0 同步连接池：池参数与连接参数分离，连接按需建立（上限 max_size）。
+
+        pool = mariadb.create_pool(host=..., user=..., password=..., database=...,
+                                   min_size=2, max_size=10)
+        with pool.get_connection() as conn:
+            conn.cursor().execute('SELECT 1')
+        pool.close()
+    """
+    config = PoolConfig(min_size=min_size, max_size=max_size, max_idle_time=max_idle_time,
+                        max_lifetime=max_lifetime, validation_interval=validation_interval,
+                        acquire_timeout=acquire_timeout,
+                        enable_health_check=enable_health_check,
+                        reset_connection=reset_connection, ping_threshold=ping_threshold)
+    return SyncConnectionPool(connection_factory=connect, config=config,
+                              **connection_params)
+
+
+async def create_async_pool(min_size=None, max_size=10, max_idle_time=600.0,
+                            max_lifetime=3600.0, validation_interval=30.0,
+                            acquire_timeout=30.0, enable_health_check=True,
+                            reset_connection=False, ping_threshold=0.25,
+                            **connection_params):
+    """创建 2.0 异步连接池并预建 min_size 个连接：
+
+        pool = await mariadb.create_async_pool(host=..., user=..., password=..., ...)
+        async with await pool.get_connection() as conn:
+            cur = conn.cursor()
+            await cur.execute('SELECT 1')
+            row = await cur.fetchone()
+        await pool.close()
+    """
+    config = PoolConfig(min_size=min_size, max_size=max_size, max_idle_time=max_idle_time,
+                        max_lifetime=max_lifetime, validation_interval=validation_interval,
+                        acquire_timeout=acquire_timeout,
+                        enable_health_check=enable_health_check,
+                        reset_connection=reset_connection, ping_threshold=ping_threshold)
+    pool = AsyncConnectionPool(connection_factory=asyncConnect, config=config,
+                               **connection_params)
+    await pool.open()
+    return pool

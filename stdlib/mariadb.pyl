@@ -1,0 +1,10 @@
+# mariadb -- MariaDB 官方 Connector/Python 的接口兼容实现（PyOnLua）
+# ============================================================================
+# 兼容 shim：实现在 db.drivers.mariadb（与 sqlite3 驱动同一组织方式），本模块把它
+# 的公开面原样转发，业务侧 `import mariadb` 即可。设计见 docs/MariaDB驱动设计.md。
+# ============================================================================
+
+from db.drivers.mariadb import *
+from db.drivers.mariadb import (
+    __all__, constants, connections, cursors, connectionpool, dbapi20, field,
+    _CONNECTION_POOLS, _POOLS, _pyonlua_impl)
