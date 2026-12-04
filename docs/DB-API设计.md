@@ -1,7 +1,9 @@
 # DB-API 2.0 公共层与 SQLite 驱动设计
 
-> 状态：设计稿（2026-12-04），待实施。本文只定义分层、接口与验收口径，不代表已落地。
-> 前置依赖已落地：插件 ABI v5（[ABI-v5扩展计划.md](ABI-v5扩展计划.md)，2026-12-04）——本轮只交付 ABI + 文档 + 回归，`dbapi.pyl` / `sqlite3.pyl` / `_sqlite3.pil` 仍未实现。
+> 状态：**已实施（2026-12-04）**。本文定义分层、接口与验收口径；落地产物为
+> `stdlib/dbapi.pyl` / `stdlib/sqlite3.pyl` / `src/ext/sqlite3/sqlite_core.c`（产物 `build/Lib/_sqlite3.pil`），
+> 用例 588–592。实施中的细节偏差在各节内以「实施备注」标出。
+> 前置依赖已落地：插件 ABI v5（[ABI-v5扩展计划.md](ABI-v5扩展计划.md)，2026-12-04）。
 > 适用范围：公共 DB-API 2.0 抽象层 + 首个 SQLite 驱动；MySQL/PostgreSQL/ODBC 只留扩展点。
 > 本轮后端决策：**运行期动态加载系统 SQLite**（Windows `winsqlite3.dll` / `sqlite3.dll`，POSIX `libsqlite3`），不 vendor SQLite 源码。
 
