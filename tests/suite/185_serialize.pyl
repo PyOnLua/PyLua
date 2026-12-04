@@ -101,7 +101,7 @@ class NoState:
 print(e(serialize.dumps, NoState()))
 print(e(serialize.dumps, len))
 print(e(serialize.dumps, [1, len]))
-print(e(serialize.loads, 'CNope dNe', {'X': Point}))
+print(e(serialize.loads, 'K5:other4:NopeNe', {'X': Point}))   # v3 未知类（限定名）
 print(e(serialize.loads, 'i12', {}))            # 尾部缺 e
 print(e(serialize.loads, 'x', {}))              # 坏 tag
 print(e(serialize.loads, 'l1', {}))             # 截断
@@ -137,4 +137,4 @@ try:
     serialize.loads(_sr, {})
 except ValueError:
     print('empty-whitelist ValueError')
-print('RegP' in serialize.registry())
+print('__main__.RegP' in serialize.registry())   # v3：注册表键 = __module__.__qualname__

@@ -1,6 +1,7 @@
 // serialize.cpp — 对象序列化 native 底座。
 
 #include "../pyl.h"
+#include <charconv>
 #include <cstring>
 #include <cstdio>
 #include <cstdarg>
@@ -15,11 +16,28 @@ namespace {
 
 #define SR_ARG(i) (vm.co->stack[args_base + (i)])
 
+// 实例类的限定名成分（__module__ 与 __qualname__）：任一缺失/为空 → false（调用方按不支持处理）。
+// 键口径与 pyl_ser_register 一致：<module>.<qualname>。
+static bool type_qual_parts(VM& vm, Type* t, Str** mod, Str** qn) {
+  if (!t || !t->dict) return false;
+  Value mv;
+  if (!dict_get_str(vm, t->dict, pyl_str_c(vm, "__module__"), &mv)) return false;
+  if (!v_is_ptr(mv) || v_ptr(mv)->tt != T_STR) return false;
+  Str* m = (Str*)v_ptr(mv);
+  Str* q = t->qualname ? t->qualname : t->name;
+  if (!m->len || !q || !q->len) return false;
+  *mod = m;
+  *qn = q;
+  return true;
+}
+
 // ---------------- 编码器 ----
 struct SerEnc {
+  struct TypeHookEnt { Type* t = nullptr; Value f = VAL_UNDEF; };
   VM& vm;
   StrBuf sb;
   std::unordered_map<GCObject*, uint32_t> memo;  // 指针 → memo 序号
+  TypeHookEnt gs_cache[4];                       // __getstate__ 按类型缓存
   int depth = 0;
 
   explicit SerEnc(VM& v) : vm(v) { sb.init(); }
@@ -30,26 +48,37 @@ struct SerEnc {
   }
   void put_i64(int64_t x) {  // 十进制（i..e / R 段 / num 前缀复用）
     char buf[24];
-    int n = snprintf(buf, sizeof buf, "%lld", (long long)x);
-    sb.put(vm, buf, (uint32_t)n);
+    auto r = std::to_chars(buf, buf + sizeof buf, x);
+    sb.put(vm, buf, (uint32_t)(r.ptr - buf));
   }
-  void put_strbody(Str* s) {  // <len>:<bytes>（v2 字节口径——str/float/bytes 共形）
+  void put_u32(uint32_t x) {  // 长度前缀（<len>: 口径）
     char buf[16];
-    int n = snprintf(buf, sizeof buf, "%u", s->len);
-    sb.put(vm, buf, (uint32_t)n);
-    sb.putc1(vm, ':');
-    sb.put(vm, s->data, s->len);
+    auto r = std::to_chars(buf, buf + sizeof buf, x);
+    sb.put(vm, buf, (uint32_t)(r.ptr - buf));
   }
+  void put_strraw(const char* p, uint32_t n) {  // <len>:<bytes>（str/float 共形）
+    put_u32(n);
+    sb.putc1(vm, ':');
+    if (n && n <= 0xFFFFFFFFu - 16) sb.need(vm, n);  // 已知长度：一次预留，省倍增拷贝
+    sb.put(vm, p, n);
+  }
+  void put_strbody(Str* s) { put_strraw(s->data, s->len); }
   void put_hex(const uint8_t* p, uint32_t n) {
-    const char* H = PYL_HEX_LC;
-    char buf[16];
-    int bn = snprintf(buf, sizeof buf, "%u", n);
-    sb.put(vm, buf, (uint32_t)bn);
+    put_u32(n);
     sb.putc1(vm, ':');
+    if (n && n <= (0xFFFFFFFFu - 16) / 2) sb.need(vm, n * 2 + 16);
+    const char* H = PYL_HEX_LC;
+    char buf[4096];  // 批量转换：每字节 2 字符，4096 一次 sb.put（每字节只做一次扩容检查）
+    uint32_t j = 0;
     for (uint32_t i = 0; i < n; i++) {
-      sb.putc1(vm, H[p[i] >> 4]);
-      sb.putc1(vm, H[p[i] & 15]);
+      buf[j++] = H[p[i] >> 4];
+      buf[j++] = H[p[i] & 15];
+      if (j == sizeof buf) {
+        sb.put(vm, buf, j);
+        j = 0;
+      }
     }
+    if (j) sb.put(vm, buf, j);
   }
   void emit_memo_get(uint32_t idx) {
     sb.putc1(vm, 'r');
@@ -63,10 +92,10 @@ struct SerEnc {
     if (v == VAL_TRUE) { sb.putc1(vm, 'T'); depth--; return; }
     if (v == VAL_FALSE) { sb.putc1(vm, 'F'); depth--; return; }
     if (v_is_double(v)) {  // f<len>:<repr>（无终结 e，协议同脚本版）。
-      // freeze 下分配的堆指针全程有效——不 pin（pin+读回模式在 O2 下有 UB 表现，曾致 int/bigint 路径段错误；debug 不现）
+      // 直渲染进栈缓冲：不再为每个 float 分配一个 Str（旧路径分配 + 复制）
       sb.putc1(vm, 'f');
-      Str* r = dbl_repr(vm, v_dbl(v));
-      put_strbody(r);
+      char buf[64];
+      put_strraw(buf, dbl_repr_to(buf, v_dbl(v)));
       depth--;
       return;
     }
@@ -189,7 +218,15 @@ struct SerEnc {
       }
       case T_INSTANCE: {
         Instance* in = (Instance*)o;
-        Value g = type_find_attr(vm, in->type, pyl_str_c(vm, "__getstate__"));
+        TypeHookEnt& gce = gs_cache[((uintptr_t)in->type >> 4) & 3];  // 同类实例密集：省重复 MRO 查找
+        Value g;
+        if (gce.t == in->type) {
+          g = gce.f;
+        } else {
+          g = type_find_attr(vm, in->type, pyl_str_c(vm, "__getstate__"));
+          gce.t = in->type;
+          gce.f = g;
+        }
         if (g == VAL_UNDEF) { depth--; fail_type("instance"); }
         // state 先求值，后注册 memo，再输出标记（脚本版同序：state 内含 self 可回引）
         Value self = v;  // op 槽持 v（守卫化后免读回）
@@ -197,9 +234,12 @@ struct SerEnc {
         [[maybe_unused]] PinGuard spg(vm, v_is_ptr(state) ? state : VAL_NONE);  // state 递归编期间保活
         if (memoed()) break;
         memo_put();
-        sb.putc1(vm, 'C');
-        sb.put(vm, in->type->name->data, in->type->name->len);
-        sb.putc1(vm, ' ');
+        // v3：'K' 写 <len>:<module><len>:<qualname>（类名必须可限定；不再产出 v2 'C' 裸名标记）
+        Str *mod = nullptr, *qn = nullptr;
+        if (!type_qual_parts(vm, in->type, &mod, &qn)) { depth--; fail_type("instance without __module__"); }
+        sb.putc1(vm, 'K');
+        put_strbody(mod);
+        put_strbody(qn);
         enc(state);
         sb.putc1(vm, 'e');
         break;
@@ -214,12 +254,26 @@ struct SerEnc {
 
 // ---------------- 解码器（前缀文法递归下降） ----
 struct SerDec {
+  // 一个载荷内同类实例密集：类解析与 __setstate__ 各做小缓存（命中按字节/指针全等校验）
+  struct ClsEnt { uint32_t mat = 0, mlen = 0, qat = 0, qlen = 0; Value cls = VAL_UNDEF; };
+  struct HookEnt { Type* t = nullptr; Value f = VAL_UNDEF; };
   VM& vm;
   const char* s;
   uint32_t n, i = 0;
   std::vector<Value> refs;
+  ClsEnt cls_cache[8];
+  HookEnt ss_cache[4];
 
   SerDec(VM& v, const char* ss, uint32_t nn) : vm(v), s(ss), n(nn) {}
+
+  static uint64_t fnv1a(const char* p, uint32_t n, uint64_t h) {
+    for (uint32_t k = 0; k < n; k++) {
+      h ^= (uint8_t)p[k];
+      h *= 1099511628211ull;
+    }
+    return h;
+  }
+  static int cap_len(uint32_t n) { return (int)(n > 120 ? 120 : n); }  // fail 缓冲 160，防截断后 %.*s 越读
 
   [[noreturn]] void fail(const char* fmt, ...) {
     va_list ap;
@@ -277,23 +331,122 @@ struct SerDec {
     if (ln > n - i) fail("length overflows input");
     return {ln, i};
   }
-  uint32_t hex_val(uint8_t c) {
-    int v = pyl_hexval(c);
-    if (v < 0) fail("bad hex");
-    return (uint32_t)v;
-  }
   Bytes* dec_hex(uint32_t nbytes) {
     if (nbytes > 0x7FFFFFFFu) fail("length overflows input");  // 防 nbytes*2 回绕
     if (nbytes * 2 > n - i) fail("length overflows input");
-    for (uint32_t k = 0; k < nbytes * 2; k++) (void)hex_val((uint8_t)s[i + k]);
     Bytes* b = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + nbytes);
     b->len = nbytes;
     b->hash = 0;  // 先清字段（gc_alloc 不清零）
-    for (uint32_t k = 0; k < nbytes; k++)
-      b->data[k] = (char)(hex_val((uint8_t)s[i + 2 * k]) * 16 + hex_val((uint8_t)s[i + 2 * k + 1]));
+    // 单趟：边校验边转换（旧版先整段校验再整段转换，两次扫）
+    const char* q = s + i;
+    for (uint32_t k = 0; k < nbytes; k++) {
+      int hi = pyl_hexval((uint8_t)q[2 * k]);
+      int lo = pyl_hexval((uint8_t)q[2 * k + 1]);
+      if (hi < 0 || lo < 0) fail("bad hex");
+      b->data[k] = (char)(hi * 16 + lo);
+    }
     i += nbytes * 2;
-    b->hash = 0;
     return b;
+  }
+
+  // ---------------- 类名解析（v3 限定名：精确键 → 显式表裸名键 → 跨 VM 唯一后缀） ----------------
+  Value as_class(Value v) {  // 表项必须是类（旧实现按「未知类」报，这里区分得更明确）
+    if (!v_is_ptr(v) || v_ptr(v)->tt != T_TYPE) fail("class entry is not a class");
+    return v;
+  }
+  static bool key_is_qualified(Str* key, const char* mod, uint32_t ml, const char* qn, uint32_t ql) {
+    if ((uint64_t)key->len != (uint64_t)ml + 1 + ql) return false;
+    if (memcmp(key->data, mod, ml) != 0) return false;
+    if (key->data[ml] != '.') return false;
+    return memcmp(key->data + ml + 1, qn, ql) == 0;
+  }
+  // 键与 (p,n) 精确相等（逐字节，免为查找分配临时 Str）
+  bool exact_key(Dict* d, const char* p, uint32_t nlen, Value* out) {
+    for (uint32_t k = 0; k < d->esize; k++) {
+      Entry& e = d->entries[k];
+      if (e.k == VAL_UNDEF) continue;
+      if (!(v_is_ptr(e.k) && v_ptr(e.k)->tt == T_STR)) continue;
+      Str* key = (Str*)v_ptr(e.k);
+      if (key->len != nlen) continue;
+      if (memcmp(key->data, p, nlen) == 0) {
+        *out = e.v;
+        return true;
+      }
+    }
+    return false;
+  }
+  // 键以 '.'+qn 结尾的唯一项：跨 VM（模块名不同）的同名类解析；多命中按歧义报错，不再猜
+  Value suffix_class(Dict* d, const char* qn, uint32_t ql) {
+    Value hit = VAL_UNDEF;
+    uint32_t nhit = 0;
+    for (uint32_t k = 0; k < d->esize; k++) {
+      Entry& e = d->entries[k];
+      if (e.k == VAL_UNDEF) continue;
+      if (!(v_is_ptr(e.k) && v_ptr(e.k)->tt == T_STR)) continue;
+      Str* key = (Str*)v_ptr(e.k);
+      if (key->len <= ql) continue;  // 相等情形走精确键
+      if (key->data[key->len - ql - 1] != '.') continue;
+      if (memcmp(key->data + key->len - ql, qn, ql) != 0) continue;
+      if (++nhit > 1) break;
+      hit = e.v;
+    }
+    if (nhit > 1) fail("ambiguous class %.*s", cap_len(ql), qn);
+    if (nhit == 0) return VAL_UNDEF;
+    return as_class(hit);
+  }
+  // v3 解析序：限定键 → 裸 qualname 键（显式 classes 表，如 threads 的模块类收集）→ 唯一后缀
+  Value find_class(Dict* d, const char* mod, uint32_t ml, const char* qn, uint32_t ql) {
+    if (!d) fail("unknown class %.*s.%.*s", cap_len(ml), mod, cap_len(ql), qn);
+    for (uint32_t k = 0; k < d->esize; k++) {
+      Entry& e = d->entries[k];
+      if (e.k == VAL_UNDEF) continue;
+      if (!(v_is_ptr(e.k) && v_ptr(e.k)->tt == T_STR)) continue;
+      if (key_is_qualified((Str*)v_ptr(e.k), mod, ml, qn, ql)) return as_class(e.v);
+    }
+    Value out;
+    if (exact_key(d, qn, ql, &out)) return as_class(out);
+    out = suffix_class(d, qn, ql);
+    if (out != VAL_UNDEF) return out;
+    fail("unknown class %.*s.%.*s", cap_len(ml), mod, cap_len(ql), qn);
+  }
+  // 类解析缓存：同一载荷里同类实例只做一次线性查找（字节全等校验，槽位按 hash 选）
+  Value class_at(Dict* classes, uint32_t mat, uint32_t ml, uint32_t qat, uint32_t ql) {
+    uint64_t h = fnv1a(s + qat, ql, fnv1a(s + mat, ml, 1469598103934665603ull));
+    ClsEnt& e = cls_cache[h & 7];
+    if (e.cls != VAL_UNDEF && e.mlen == ml && e.qlen == ql &&
+        memcmp(s + e.mat, s + mat, ml) == 0 && memcmp(s + e.qat, s + qat, ql) == 0)
+      return e.cls;
+    Value cls = find_class(classes, s + mat, ml, s + qat, ql);
+    e.mat = mat;
+    e.mlen = ml;
+    e.qat = qat;
+    e.qlen = ql;
+    e.cls = cls;
+    return cls;
+  }
+  Value setstate_of(Type* t) {
+    HookEnt& e = ss_cache[((uintptr_t)t >> 4) & 3];
+    if (e.t == t) return e.f;
+    Value f = type_find_attr(vm, t, pyl_str_c(vm, "__setstate__"));
+    e.t = t;
+    e.f = f;
+    return f;
+  }
+  // 'K'：无参构造 → 入 refs → 解 state → __setstate__ → 收 'e'
+  Value make_instance(Dict* classes, Value cls) {
+    PinGuard cp(vm, cls);
+    Value obj = pyl_call(vm, cls, nullptr, 0);
+    cp.rebind(obj);
+    refs.push_back(obj);            // 先入 refs 后 setstate（循环引用）
+    Value state = dec(classes);
+    if (!v_is_ptr(obj) || v_ptr(obj)->tt != T_INSTANCE) fail("ctor not a class");
+    Instance* in = (Instance*)v_ptr(obj);
+    Value f = setstate_of(in->type);
+    if (f == VAL_UNDEF) fail("missing __setstate__");
+    Value sargs[2] = {obj, state};
+    pyl_call(vm, f, sargs, 2);      // 未绑定：显式传 self
+    take('e');
+    return obj;
   }
 
   Value dec(Dict* classes) {
@@ -309,10 +462,27 @@ struct SerDec {
         i++;
         auto [ln, at] = len_colon();
         if (memchr(s + at, 0, ln) != nullptr) fail("bad float");
-        std::string fbuf(s + at, ln);  // .plc 浮点恒为 '.' 小数点：按 locale 无关口径解析
-        CxxGuard<std::string> gfbuf(vm, &fbuf);
         double d = 0.0;
-        if (!str_to_double_l10n(fbuf.c_str(), &d)) fail("bad float");
+        bool ok;
+        if (ln < 64) {  // 快路径：栈缓冲 + std::from_chars（locale 无关、无堆分配）
+          char fbuf[64];
+          memcpy(fbuf, s + at, ln);
+          fbuf[ln] = 0;
+          const char* b = fbuf;
+          const char* e = fbuf + ln;
+          if (ln && *b == '+') b++;  // from_chars 不收前导 '+'（旧 strtod 接受）
+          auto fr = std::from_chars(b, e, d);
+          if (fr.ec == std::errc() && fr.ptr == e) {
+            ok = true;
+          } else {  // 溢出/下溢/异常写法：回落 strtod，保持旧语义
+            ok = str_to_double_l10n(fbuf, &d);
+          }
+        } else {  // 超长数字串：旧路径（堆缓冲 + longjmp 清理登记）
+          std::string fbuf(s + at, ln);
+          CxxGuard<std::string> gfbuf(vm, &fbuf);
+          ok = str_to_double_l10n(fbuf.c_str(), &d);
+        }
+        if (!ok) fail("bad float");
         i = at + ln;
         r = v_dblv(d);
         break;
@@ -443,30 +613,14 @@ struct SerDec {
         r = v_ptrv(st);
         break;
       }
-      case 'C': {
+      case 'K': {  // v3：K<len>:<module><len>:<qualname><state>e（无分隔符，两个长度前缀定界）
         i++;
-        uint32_t j = i;
-        while (j < n && s[j] != ' ') j++;
-        if (j >= n) fail("bad class tag");
-        Str* cname = pyl_str_new(vm, s + i, j - i, false);
-        i = j + 1;
-        Value cls;
-        if (!classes || !dict_get_str(vm, classes, cname, &cls) ||
-            !v_is_ptr(cls) || v_ptr(cls)->tt != T_TYPE)
-          fail("unknown class %.*s", (int)cname->len, cname->data);
-        PinGuard cp(vm, cls);  // L3 守卫化：cls/setstate 期间保活；rebind 转持 obj
-        Value obj = pyl_call(vm, cls, nullptr, 0);
-        cp.rebind(obj);
-        refs.push_back(obj);            // 先入 refs 后 setstate（循环引用）
-        Value state = dec(classes);
-        if (!v_is_ptr(obj) || v_ptr(obj)->tt != T_INSTANCE) fail("ctor not a class");
-        Instance* in = (Instance*)v_ptr(obj);
-        Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__setstate__"));
-        if (f == VAL_UNDEF) fail("missing __setstate__");
-        Value sargs[2] = {obj, state};
-        pyl_call(vm, f, sargs, 2);      // 未绑定：显式传 self
-        take('e');
-        r = obj;
+        auto [ml, mat] = len_colon();
+        i = mat + ml;
+        auto [ql, qat] = len_colon();
+        i = qat + ql;
+        // 零分配：直接用载荷内字节区间解析（旧版每实例为 module/qualname 各建一个 Str）
+        r = make_instance(classes, class_at(classes, mat, ml, qat, ql));
         break;
       }
       default:
@@ -512,7 +666,7 @@ Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
 }
 
-// ---- VM 级全局注册表 ----
+// ---- VM 级全局注册表（键 = <__module__>.<__qualname__>；不支持裸名键） ----
 static Dict* ser_registry(VM& vm) {
   Value v;
   if (dict_get_str(vm, vm.builtins, pyl_str_c(vm, "__ser_reg"), &v) &&
@@ -532,7 +686,21 @@ Value pyl_ser_register(VM& vm, uint32_t args_base, int nargs, Dict*) {
       pyl_error(vm, EXC_TYPE, "register expects classes");
     Type* t = (Type*)v_ptr(c);
     if (!t->name) pyl_error(vm, EXC_TYPE, "register: anonymous class");
-    dict_set_str(vm, reg, t->name, c);
+    Str *mod = nullptr, *qn = nullptr;
+    if (!type_qual_parts(vm, t, &mod, &qn))
+      pyl_error(vm, EXC_TYPE, "register: class has no __module__/__qualname__");
+    std::string kbuf;               // longjmp 安全：落点析构由 CxxGuard 登记
+    CxxGuard<std::string> gk(vm, &kbuf);
+    kbuf.append(mod->data, mod->len);
+    kbuf.push_back('.');
+    kbuf.append(qn->data, qn->len);
+    Str* key = pyl_str_new(vm, kbuf.data(), (uint32_t)kbuf.size(), false);
+    Value old;
+    if (dict_get_str(vm, reg, key, &old)) {
+      if (old == c) continue;  // 同一类重复登记 = 幂等
+      pyl_error(vm, EXC_VALUE, "duplicate class registration: %.*s", (int)key->len, key->data);
+    }
+    dict_set_str(vm, reg, key, c);
   }
   return VAL_NONE;
 }

@@ -1,0 +1,11 @@
+# 613 配套：与 helper_ser_qual_a.Point 同名的类，仅模块不同（限定名解析用例）
+
+class Point:
+    def __init__(self, v=0):
+        self.v = v
+    def __getstate__(self):
+        return (self.v,)
+    def __setstate__(self, s):
+        self.v = s[0]
+    def who(self):
+        return 'b:' + str(self.v)

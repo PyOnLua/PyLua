@@ -1,0 +1,95 @@
+# 614 — serialize 性能路径回归（不改协议）：
+#   float 直写缓冲 / from_chars 快路径、hex 批量编码与单趟解码、实例类解析与
+#   __setstate__ 缓存、长度前缀 to_chars。断言行为与优化前一致。
+import serialize
+
+# ① float：最短往返 + 特殊值（含 -0.0 / 次正规 / 最大有限值）
+vals = [0.0, -0.0, 1.5, -2.25, 1e300, 1e-300, 5e-324,
+        1.7976931348623157e308, 2.0, -3.0, 1e16, 1e15, 123456789.125,
+        float('inf'), float('-inf')]
+for v in vals:
+    print(serialize.dumps(v), repr(serialize.loads(serialize.dumps(v))))
+nan_in = serialize.dumps(float('nan'))
+print(nan_in, serialize.loads(nan_in) != serialize.loads(nan_in))
+print(serialize.dumps(0.1), serialize.dumps(-0.0))
+
+# ② 手工 float 载荷：前导 '+'（from_chars 不收，需回落 strtod）、inf/nan、坏格式
+print(serialize.loads('f4:+1.5'), serialize.loads('f3:inf'), serialize.loads('f4:-inf'),
+      serialize.loads('f4:+inf'))
+
+def e(fn, *args):
+    try:
+        fn(*args)
+        return 'NO-ERR'
+    except Exception as ex:
+        return type(ex).__name__
+
+print(e(serialize.loads, 'f3:abc'), e(serialize.loads, 'f'),
+      e(serialize.loads, 'f3:1 x'), e(serialize.loads, 'f3:1\x00x'))
+
+# ③ hex：批量缓冲分块边界（4096 字节输出块 = 2048 输入字节）+ 单趟解码
+octets = bytes(range(256))
+for n in [0, 1, 255, 256, 257, 1023, 1024, 2047, 2048, 65537]:
+    b = (octets * ((n // 256) + 1))[:n]
+    s = serialize.dumps(b)
+    assert serialize.loads(s) == b
+    assert len(s) == 2 + len(str(n)) + n * 2  # 'B' + <len> + ':' + 2n
+print('hex-boundaries ok')
+print(e(serialize.loads, 'B2:0g'), e(serialize.loads, 'B3:abc'))
+
+# ④ 长度前缀 to_chars：跨位数边界
+for n in [0, 1, 9, 10, 99, 100, 65535]:
+    s = 'x' * n
+    assert serialize.loads(serialize.dumps(s)) == s
+print('str-len ok')
+
+# ⑤ 实例缓存：同类密集 + 两类交错（含显式裸名 classes 表）
+class A:
+    def __init__(self, v=0):
+        self.v = v
+    def __getstate__(self):
+        return (self.v,)
+    def __setstate__(self, st):
+        self.v = st[0]
+
+class B:
+    def __init__(self, v=0):
+        self.v = v
+    def __getstate__(self):
+        return [self.v]
+    def __setstate__(self, st):
+        self.v = st[0]
+
+serialize.register(A)
+serialize.register(B)
+lst = [A(i) if i % 2 == 0 else B(i) for i in range(2000)]
+r = serialize.loads(serialize.dumps(lst))
+print(len(r), sum(x.v for x in r), type(r[0]) is A, type(r[1]) is B)
+r2 = serialize.loads(serialize.dumps([A(i) for i in range(100)]), {'A': A})
+print(len(r2), r2[99].v, type(r2[0]) is A)
+
+# ⑥ 缓存与循环引用共存：state 回引自身
+class C:
+    def __init__(self):
+        self.me = self
+    def __getstate__(self):
+        return (self.me,)
+    def __setstate__(self, st):
+        self.me = st[0]
+
+serialize.register(C)
+rc = serialize.loads(serialize.dumps(C()))
+print(rc.me is rc)
+
+# ⑦ 缺 __setstate__ 仍报错（缓存不得掩盖失败分支）
+class NoSet:
+    def __init__(self):
+        self.v = 1
+    def __getstate__(self):
+        return (self.v,)
+
+try:
+    serialize.register(NoSet)
+    print(e(serialize.loads, serialize.dumps(NoSet())))
+except Exception as ex:
+    print(type(ex).__name__)

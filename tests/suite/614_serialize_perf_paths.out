@@ -1,0 +1,26 @@
+f3:0.0 0.0
+f4:-0.0 -0.0
+f3:1.5 1.5
+f5:-2.25 -2.25
+f6:1e+300 1e+300
+f6:1e-300 1e-300
+f6:5e-324 5e-324
+f23:1.7976931348623157e+308 1.7976931348623157e+308
+f3:2.0 2.0
+f4:-3.0 -3.0
+f5:1e+16 1e+16
+f18:1000000000000000.0 1000000000000000.0
+f13:123456789.125 123456789.125
+f3:inf inf
+f4:-inf -inf
+f3:nan True
+f3:0.1 f4:-0.0
+1.5 inf -inf inf
+ValueError ValueError ValueError ValueError
+hex-boundaries ok
+ValueError ValueError
+str-len ok
+2000 1999000 True True
+100 99 True
+True
+ValueError

@@ -1,0 +1,73 @@
+# 613 — serialize v3：实例类标记带模块限定名，注册表按 <module>.<qualname> 索引。
+# 修复前：两模块同名类 register 后静默互相覆盖，loads 还原成后注册者（错误类型）；
+# 修复后：载荷写 __module__.__qualname__，同名类各自命中；不做旧 v2 裸名载荷兼容，
+# 裸名歧义时明确 ValueError（不再猜）。
+import serialize
+import helper_ser_qual_a
+import helper_ser_qual_b
+
+# ① 两模块同名类：注册后各自往返，互不覆盖
+serialize.register(helper_ser_qual_a.Point)
+serialize.register(helper_ser_qual_b.Point)
+a = serialize.loads(serialize.dumps(helper_ser_qual_a.Point(1)))
+b = serialize.loads(serialize.dumps(helper_ser_qual_b.Point(2)))
+print(type(a) is helper_ser_qual_a.Point, type(b) is helper_ser_qual_b.Point)
+print(a.who(), b.who())
+print('helper_ser_qual_a.Point' in serialize.registry(),
+      'helper_ser_qual_b.Point' in serialize.registry())
+
+# ② 载荷用限定名标记（v3 'K'，模块名随字节走）
+s = serialize.dumps(helper_ser_qual_a.Point(3))
+print(s.startswith('K'), 'helper_ser_qual_a' in s)
+
+# ③ 同一类重复 register 幂等；同限定键的不同类（同名重定义）报错
+class Dup:
+    def __init__(self, v=0):
+        self.v = v
+    def __getstate__(self):
+        return (self.v,)
+    def __setstate__(self, s):
+        self.v = s[0]
+serialize.register(Dup)
+serialize.register(Dup)
+print('idempotent-ok')
+class Dup:
+    def __init__(self, v=0):
+        self.v = v
+    def __getstate__(self):
+        return (self.v,)
+    def __setstate__(self, s):
+        self.v = s[0]
+try:
+    serialize.register(Dup)
+except ValueError:
+    print('duplicate ValueError')
+
+# ④ 旧 v2 裸名标记（'C'）不再接受：按坏标记报错（当前明确不做旧载荷兼容）
+try:
+    serialize.loads('CPoint ui5eee', {'Point': helper_ser_qual_a.Point})
+except ValueError:
+    print('legacy-c-rejected ValueError')
+
+# ⑤ 裸名歧义：显式表含两个 'Point' 限定键 → 限定名缺模块时 ValueError（不再静默取一个）
+try:
+    serialize.loads('K5:other5:Pointui5eee',
+                    {'helper_ser_qual_a.Point': helper_ser_qual_a.Point,
+                     'helper_ser_qual_b.Point': helper_ser_qual_b.Point})
+except ValueError:
+    print('ambiguous ValueError')
+
+# ⑥ 局部类：__qualname__ 含 <locals>，限定键在进程内注册表精确命中
+def make_local():
+    class Local:
+        def __init__(self, v=0):
+            self.v = v
+        def __getstate__(self):
+            return (self.v,)
+        def __setstate__(self, s):
+            self.v = s[0]
+    return Local
+Local = make_local()
+serialize.register(Local)
+rl = serialize.loads(serialize.dumps(Local(9)))
+print(type(rl) is Local, rl.v)
