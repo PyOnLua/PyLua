@@ -1,0 +1,182 @@
+# 602_asyncio_fd_readers — 事件循环的外来 fd 就绪等待：add_reader/add_writer/remove_*。
+# 登记的 fd 来自同步 socket 层（非 aio 层创建、不归其所有），等同 libpq 持有的连接 socket。
+# 覆盖：读/写就绪回调、remove 后不再触发、与在途 aio 操作并存（短轮询分支）、无在途操作时
+# 阻塞在 select 上被外部线程的连接唤醒、有登记时定时器照常触发、失效 fd 摘除。
+import asyncio
+import select
+import socket
+import time
+import threads
+
+
+def pair():
+    a, b = socket.socketpair()
+    a.setblocking(False)
+    b.setblocking(False)
+    return a, b
+
+
+def etype(fn):
+    """只取异常类名（成功返回 'no-error'）。"""
+    try:
+        fn()
+        return 'no-error'
+    except Exception as e:
+        return type(e).__name__
+
+
+def _finish(fut):
+    if not fut.done():
+        fut.set_result(None)
+
+
+async def _sleeps(n):
+    for i in range(n):
+        await asyncio.sleep(0)
+
+
+async def _send_aio_later(fd, data, n):
+    await _sleeps(n)
+    await asyncio.sock_sendall(fd, data)
+
+
+async def _send_sync_later(sock, data, n):
+    await _sleeps(n)
+    sock.sendall(data)
+
+
+async def main():
+    loop = asyncio.get_running_loop()
+    print('api', hasattr(loop, 'add_reader'), hasattr(loop, 'add_writer'),
+          hasattr(loop, 'remove_reader'), hasattr(loop, 'remove_writer'))
+    print('remove-unknown', loop.remove_reader(12345), loop.remove_writer(12345))
+
+    # 1) 读就绪：数据由本循环里的任务延迟发出；回调读走并完成 Future
+    a, b = pair()
+    state = {'n': 0, 'got': []}
+    fut = loop.create_future()
+
+    def on_read():
+        state['n'] = state['n'] + 1
+        data = a.recv(64)
+        if data:
+            state['got'].append(data)
+            if not fut.done():
+                fut.set_result(data)
+
+    loop.add_reader(a.fileno(), on_read)
+    print('remove-other-side', loop.remove_writer(a.fileno()))
+    asyncio.create_task(_send_sync_later(b, b'ping', 3))
+    data = await fut
+
+    # 2) remove 后不再触发：对端再发数据，循环空转若干轮，回调计数不变
+    n_before = state['n']
+    print('read', data, state['got'], n_before >= 1)
+    print('remove-reader', loop.remove_reader(a.fileno()), loop.remove_reader(a.fileno()))
+    b.sendall(b'late')
+    await _sleeps(5)
+    print('after-remove', state['n'] == n_before, a.recv(64))
+
+    # 3) 写就绪：新建的连接 socket 恒可写，回调触发；remove 后不再触发
+    c, d = pair()
+    wstate = {'n': 0}
+    wfut = loop.create_future()
+
+    def on_write():
+        wstate['n'] = wstate['n'] + 1
+        if not wfut.done():
+            wfut.set_result('w')
+
+    loop.add_writer(c.fileno(), on_write)
+    print('writer', await wfut, loop.remove_writer(c.fileno()))
+    await _sleeps(3)
+    print('after-remove-writer', wstate['n'])
+
+    # 4) 与在途 aio 操作并存：aio 连接上挂着 sock_recv（尚无数据），外来 fd 的就绪先被收割
+    lfd, port = asyncio.start_server()
+    cfd = await asyncio.open_connection('127.0.0.1', port)
+    sfd = await asyncio.sock_accept(lfd)
+    t_wait = asyncio.create_task(asyncio.sock_recv(sfd, 16))
+    e, f = pair()
+    efut = loop.create_future()
+
+    def on_ext():
+        data = e.recv(64)
+        if data and not efut.done():
+            efut.set_result(data)
+
+    loop.add_reader(e.fileno(), on_ext)
+    asyncio.create_task(_send_aio_later(cfd, b'aio', 2))
+    asyncio.create_task(_send_sync_later(f, b'ext', 4))
+    order = [await efut, await t_wait]
+    print('coexist', order, loop.remove_reader(e.fileno()))
+    asyncio.sock_close(cfd)
+    asyncio.sock_close(sfd)
+    asyncio.sock_close(lfd)
+
+    # 5) 无在途 aio 操作、无定时器：真阻塞在 select 上，被外部线程的连接唤醒
+    L = socket.socket()
+    L.bind(('127.0.0.1', 0))
+    L.listen(1)
+    L.setblocking(False)
+    lstate = {'n': 0, 'conn': None}
+    lfut = loop.create_future()
+
+    def on_accept():
+        lstate['n'] = lstate['n'] + 1
+        try:
+            conn, addr = L.accept()
+        except BlockingIOError:
+            return
+        conn.setblocking(False)
+        lstate['conn'] = conn
+
+        def on_conn():
+            data = conn.recv(64)
+            if data and not lfut.done():
+                lfut.set_result(data)
+
+        loop.add_reader(conn.fileno(), on_conn)
+
+    loop.add_reader(L.fileno(), on_accept)
+    t = threads.spawn('pyl_602_fd_sender.connect_after', args=(L.getsockname()[1], 0.3, 'wake'))
+    t0 = time.monotonic()
+    got = await lfut
+    elapsed = time.monotonic() - t0
+    print('external-wake', got, lstate['n'] >= 1, elapsed >= 0.25,
+          loop.remove_reader(lstate['conn'].fileno()), loop.remove_reader(L.fileno()))
+    lstate['conn'].close()
+    L.close()
+    threads.join(t)
+
+    # 6) 有登记、无在途 aio 操作：定时器照常触发（阻塞 select 以最近 timer 到期为上限）
+    g, h = pair()
+    tfut = loop.create_future()
+    loop.add_reader(g.fileno(), _noop)
+    loop.call_later(0.05, _finish, tfut)
+    t0 = time.monotonic()
+    await tfut
+    print('timer-with-reader', time.monotonic() - t0 >= 0.04, loop.remove_reader(g.fileno()))
+
+    # 7) 失效 fd：select 包装层对已关闭的 fd 报 OSError（原生失败返回 2 元 [None, errno]，旧包装
+    #    误报 IndexError）；add_reader 登记时即报错；已登记后被所属库关闭 → 空转点摘除，循环不崩
+    k, m = pair()
+    kfd = k.fileno()
+    loop.add_reader(kfd, _noop)
+    k.close()
+    m.close()
+    print('select-closed-fd', etype(lambda: select.select([kfd], [], [], 0)),
+          etype(lambda: loop.add_reader(kfd, _noop)))
+    await asyncio.sleep(0.01)
+    print('stale-pruned', loop.remove_reader(kfd) is False)
+
+    for s in (a, b, c, d, e, f, g, h):
+        s.close()
+
+
+def _noop():
+    pass
+
+
+asyncio.run(main())
+print('done')

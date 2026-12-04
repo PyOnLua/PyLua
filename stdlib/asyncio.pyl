@@ -15,6 +15,12 @@ TimeoutError = TimeoutError
 import time
 import heapq
 
+# 外来 fd 就绪等待（_EventLoop.add_reader/add_writer）的两个参数：与在途 aio 操作/线程等待
+# 并存时，aio poll 不知道外来 fd，超时封顶为 _FD_POLL_MS 毫秒的短轮询；登记总数超过单次
+# select 上限（63）时分块轮转，每块至多等 _FD_RR 秒。
+_FD_POLL_MS = 2
+_FD_RR = 0.05
+
 # ---------- events.py：Handle / TimerHandle（回调抽象；cancel 后静默跳过）----------
 class Handle:
     def __init__(self, callback, args, loop):
@@ -185,6 +191,8 @@ class _EventLoop:
         self._timer_seq = 0
         self._stopping = False
         self._running = False
+        self._readers = {}            # fd → (callback, args)：外来 fd 可读就绪登记（add_reader）
+        self._writers = {}            # fd → (callback, args)：外来 fd 可写就绪登记（add_writer）
     def time(self):
         return time.time()
     def create_future(self):
@@ -208,6 +216,92 @@ class _EventLoop:
         self._timer_seq = self._timer_seq + 1
         heapq.heappush(self._scheduled, (when, self._timer_seq, h))
         return h
+
+    # ---- 外来 fd 就绪等待（add_reader / add_writer）----
+    # 登记的 fd 不归 aio 层所有（如 libpq 持有的连接 socket——psycopg 异步驱动的等待面）：
+    # 只做就绪探测，不读、不写、不关闭。CPython SelectorEventLoop 同形：add 后常驻
+    # （电平触发：每次空转重新探测），remove 摘除；就绪回调经 call_soon 入队。
+    # 探测/阻塞用 select.select（依赖外置 _socket.pil：缺失时首次使用即 ImportError）。
+    def add_reader(self, fd, callback, *args):
+        self._fd_check(fd)
+        self._readers[fd] = (callback, args)
+    def add_writer(self, fd, callback, *args):
+        self._fd_check(fd)
+        self._writers[fd] = (callback, args)
+    def remove_reader(self, fd):
+        if fd in self._readers:
+            del self._readers[fd]
+            return True
+        return False
+    def remove_writer(self, fd):
+        if fd in self._writers:
+            del self._writers[fd]
+            return True
+        return False
+    def _fd_check(self, fd):
+        """登记时零超时探测一次：不是可等待的句柄（Windows 仅支持 socket）立即报 OSError，
+        而不是等到空转点被静默摘除。"""
+        import select
+        select.select([fd], [fd], [], 0)
+    def _fd_select(self, rfds, wfds, timeout):
+        """select 探测：返回 (就绪读 fd, 就绪写 fd)；有 fd 已失效返回 None。
+        总数 ≤ 63（Windows FD_SETSIZE）时单次调用；更多时分块轮转（罕见）：每块至多等
+        _FD_RR 秒，任一块就绪即返回。timeout=None 恒阻塞；0 只探测一轮。"""
+        import select
+        if len(rfds) + len(wfds) <= 63:
+            try:
+                r, w, _ = select.select(rfds, wfds, [], timeout)
+                return (r, w)
+            except OSError:
+                return None
+        calls = []
+        for i in range(0, max(len(rfds), 1), 32):
+            calls.append((rfds[i:i + 32], []))
+        for i in range(0, max(len(wfds), 1), 32):
+            calls.append(([], wfds[i:i + 32]))
+        deadline = None if timeout is None else time.time() + timeout
+        while True:
+            for rc, wc in calls:
+                if deadline is None:
+                    t = _FD_RR
+                else:
+                    left = deadline - time.time()
+                    if left < 0:
+                        left = 0
+                    t = _FD_RR if _FD_RR < left else left
+                try:
+                    r, w, _ = select.select(rc, wc, [], t)
+                except OSError:
+                    return None
+                if r or w:
+                    return (r, w)
+            if timeout == 0:
+                return ([], [])
+    def _fd_ready(self, timeout=0):
+        """探测登记 fd 的就绪状态，就绪回调排入 _ready；返回本次是否有就绪。
+        timeout=None 为阻塞等待（只用于"无在途 aio 操作"的空转点）。"""
+        got = self._fd_select(list(self._readers.keys()), list(self._writers.keys()), timeout)
+        if got is None:
+            self._fd_prune()
+            return False
+        for fd in got[0]:
+            ent = self._readers.get(fd)
+            if ent is not None:
+                self._call_soon(ent[0], ent[1])
+        for fd in got[1]:
+            ent = self._writers.get(fd)
+            if ent is not None:
+                self._call_soon(ent[0], ent[1])
+        return len(got[0]) > 0 or len(got[1]) > 0
+    def _fd_prune(self):
+        """select 报 OSError：有登记 fd 已失效（被所属库关闭）。逐个零超时探测，摘除失效者。"""
+        import select
+        for table in (self._readers, self._writers):
+            for fd in list(table.keys()):
+                try:
+                    select.select([fd], [fd], [], 0)
+                except OSError:
+                    del table[fd]
     def _run_once(self):
         if _threads_drain is not None:
             _threads_drain()   # threads（v0.10）：收割就绪的线程/channel 等待（非阻塞）
@@ -231,9 +325,16 @@ class _EventLoop:
             if nearest is not None:
                 d = (nearest - now) * 1000
                 timeout_ms = int(d + 0.999999) if d > 0 else 0
+            # 外来 fd 就绪登记：先零超时探测，就绪回调入队（不进任何阻塞等待）
+            if self._readers or self._writers:
+                if self._fd_ready():
+                    return
             if __aio_pending() > 0 or (_threads_waiting is not None and _threads_waiting()):
                 # threads 挂起等待时同样走 poll：跨线程唤醒（Win=PQCS / POSIX=self-pipe）
                 # 使其提前返回，回到本方法顶部的 drain 收割
+                # 有就绪登记时：aio poll 不知道外来 fd → 超时封顶为短轮询，回来后由顶部探测收割
+                if (self._readers or self._writers) and (timeout_ms < 0 or timeout_ms > _FD_POLL_MS):
+                    timeout_ms = _FD_POLL_MS
                 for ev in __aio_poll_take(timeout_ms):
                     _aio_dispatch(ev)
                 return
@@ -244,6 +345,11 @@ class _EventLoop:
             if len(done) > 0:
                 for ev in done:
                     _aio_dispatch(ev)
+                return
+            if self._readers or self._writers:
+                # 无在途 aio 操作、无线程等待：真阻塞在 select 上至 fd 就绪或最近 timer 到期
+                # （本分支此前是 time.sleep(d) / deadlock）
+                self._fd_ready(None if timeout_ms < 0 else timeout_ms / 1000.0)
                 return
             if nearest is not None:
                 d = nearest - self.time()

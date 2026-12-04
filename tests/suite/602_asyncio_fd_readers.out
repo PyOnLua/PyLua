@@ -1,0 +1,14 @@
+api True True True True
+remove-unknown False False
+remove-other-side False
+read b'ping' [b'ping'] True
+remove-reader True False
+after-remove True b'late'
+writer w True
+after-remove-writer 1
+coexist [b'ext', b'aio'] True
+external-wake b'wake' True True True True
+timer-with-reader True True
+select-closed-fd OSError OSError
+stale-pruned True
+done
