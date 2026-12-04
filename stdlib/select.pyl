@@ -30,6 +30,10 @@ def select(rlist, wlist, xlist, timeout=None):
         xf.append(fd)
         xmap[fd] = o
     pair = _socket.select(rf, wf, xf, timeout)
+    # 失败时原生返回 2 元 [None, errno]，成功为 4 元 [r, w, x, 0]（旧代码只看 pair[3]，把
+    # select 失败——如 fd 已被关闭——误报成 IndexError）
+    if len(pair) < 4:
+        raise OSError(pair[1], _socket.error_string(pair[1]))
     if pair[3]:
         raise OSError(pair[3], _socket.error_string(pair[3]))
     return ([rmap[fd] for fd in pair[0]],
