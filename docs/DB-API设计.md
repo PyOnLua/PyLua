@@ -315,20 +315,29 @@ pyl_value pyl_module__sqlite3(const pyl_ApiV1* api, pyl_vm* vm, ...);
 
 - `available`（int）；
 - `libversion`（str）；
-- `connect(path, timeout)` -> 连接插件对象（失败抛异常）。
+- `load_error()`（str，加载失败原因；成功为空串）；
+- `connect(path, timeout, uri)` -> 连接插件对象（失败抛异常）。
+  **实施备注**：比设计多一个 `uri` 参数（非 0 时 `open_v2` 置 `SQLITE_OPEN_URI`，
+  供 `sqlite3.connect(..., uri=True)` 使用）。
 
 连接插件对象方法：
 
 - `cursor()` -> cursor 插件对象；
 - `close()`；
-- `exec(sql)`：用于 BEGIN/COMMIT/ROLLBACK/DDL；
+- `exec(sql)`：用于 BEGIN/COMMIT/ROLLBACK/DDL/executescript（可含多条语句）；
 - `autocommit()` -> int；
 - `total_changes()` -> int；
-- `last_insert_rowid()` -> int。
+- `last_insert_rowid()` -> int；
+- `errorcode()` / `errorname()`：最近一次失败的扩展码与名称（**实施追加**，供
+  连接/游标的 `sqlite_errorcode`/`sqlite_errorname` 属性）。
 
 游标插件对象方法：
 
-- `execute(sql, params, begin_mode)` -> meta 描述 list；
+- `execute(sql, params, begin_mode, dml_only)` -> meta `(is_dml, ncols)`；
+  **实施备注**：`dml_only` 为 legacy 事务语义——非 0 时只在 DML 语句上执行
+  `begin_mode`（PEP 249 模式传 0，任何语句前都 BEGIN）；
+- `executemany(sql, seq, begin_mode)` -> 累计 changes（非 DML 直接
+  `ProgrammingError`；序参由脚本物化为 list/tuple）；
 - `fetchone()` -> `row | None`；
 - `fetchmany(n)` -> `rows`（空则 `[]`）；
 - `fetchall()` -> `rows`；
@@ -405,25 +414,34 @@ pyl_value pyl_module__sqlite3(const pyl_ApiV1* api, pyl_vm* vm, ...);
 2. **`src/ext/sqlite3/sqlite_core.c`**：动态加载函数表、连接/游标插件对象、**异常优先错误协议**（`raise_exception("sqlite3", "...Error", msg)`）；`build.sh` 增加 `_sqlite3.pil` 编译块，`CMakeLists.txt` 增加 MODULE 目标；产物 `build/Lib/_sqlite3.pil`。
 3. **`stdlib/sqlite3.pyl`**：`connect`、`Connection`/`Cursor`/`Row`、异常类定义与原生抛错对齐、事务、参数规范化；登记 LAZY。
 4. **测试**（ABI v5 轮已占用 584–587；DB-API 用例顺延）：
-   - `tests/dbapi_compliance.pyl`（无 `.out`，helper）；
+   - `tests/suite/dbapi_compliance.py`（无 `.out`，helper；用 `.py` 后缀以便同一
+     脚本在 CPython 下也能导入——套件 runner 只扫描 `.pyl`，不会当成用例）；
    - `588_dbapi_core.pyl`：模块属性、异常层级、类型对象、基类状态；
    - `589_sqlite3_basic.pyl`：`:memory:` CRUD、fetchone/fetchmany/fetchall、description、rowcount、lastrowid、close；
    - `590_sqlite3_params_tx.pyl`：qmark/named、executemany、类型往返、legacy BEGIN/commit/rollback、close 不提交、上下文管理器；
-   - `591_sqlite3_errors.pyl`：语法/约束/关闭/绑定错误映射（直接断言抛出的异常类型）。
-   确定性输出用本机 CPython 3.15.2 `sqlite3` 对拍。
+   - `591_sqlite3_errors.pyl`：语法/约束/关闭/绑定错误映射（直接断言抛出的异常类型）；
+   - `592_sqlite3_extras.pyl`（实施追加）：PyOnLua 独有扩展面（连接级
+     `sqlite_errorcode`/`sqlite_errorname`、`executescript`、快捷方式、
+     `factory`/`uri`、`Binary`/`Row` 语义），不与 CPython 对拍。
+   589–591 的确定性输出与本机 CPython 3.12.8 `sqlite3` 逐字节对拍（文案与
+   异常类型同）；SQLite 版本差异只体现在 `sqlite_version`，用例不打印版本号。
 5. **文档与构建同步**：`docs/标准库说明.md`、`docs/已知问题.md`、`docs/Python兼容路线图.md`；注明动态后端、平台差异、无 embed `.pil`、P0/P1 边界。
-6. **提交边界**：只 stage DB 相关文件；不触碰工作区既有未提交的 `stdlib/logging.pyl`、`stdlib/unittest.pyl` 与未跟踪的 `tests/suite/573/574`。
+6. **提交边界**（实际执行）：按功能拆 4 个提交——公共层+前端脚本、原生低层+构建接线、
+   用例与对拍基线、文档同步；只 stage DB 相关文件。
 
 ---
 
 ## 9. 验证
 
-- 构建：`C:\Tools\Git\bin\bash.exe -lc "./build.sh release"`；
-- suite：`build/pylua.exe --test-suite tests/suite`；
-- C++：`build/tests.exe`；
-- 手工：`:memory:` 建表/插入/查询/rollback；动态库缺失时 `connect()` 的 `InterfaceError` 路径；
-- 可选 `MIMALLOC=1` 同套回归；
-- `build.sh check` 仍只应有既有 8 项 R12/R14（与本轮无关）。
+- 构建：`C:\Tools\Git\bin\bash.exe -lc "./build.sh release"`（2026-12-04 通过，产物
+  `build/Lib/_sqlite3.pil` + Windows `build/Lib/sqlite3.dll`）；
+- suite：`build/pylua.exe --test-suite tests/suite`（402 passed / 0 failed，含 588–592）；
+- C++：`build/tests.exe`（34001 passed / 0 failed）；
+- `build.sh check`：trav_check / 指针卫生 / R16-R17 对照全过；
+- 动态库回退：移走 `sqlite3.dll` 后从 `System32\winsqlite3.dll` 加载成功；
+- 生命周期压力：1500 轮连接/游标 churn、200 游标挂同一连接、500 次约束错误、
+  连接对象先于游标回收——无崩溃/无悬垂（原生 Conn 引用计数）；
+- 可选 `MIMALLOC=1` 同套回归。
 
 ---
 
