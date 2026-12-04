@@ -7,8 +7,9 @@
 > 顶层 `stdlib/dbapi.pyl` / `stdlib/sqlite3.pyl` 为兼容 shim（`import dbapi` / `import sqlite3` 不变）。
 > 实施中的细节偏差在各节内以「实施备注」标出。
 > 前置依赖已落地：插件 ABI v5（[ABI-v5扩展计划.md](ABI-v5扩展计划.md)，2026-12-04）。
-> 适用范围：公共 DB-API 2.0 抽象层 + 首个 SQLite 驱动；MySQL/PostgreSQL/ODBC 只留扩展点。
-> 本轮后端决策：**运行期动态加载系统 SQLite**（Windows `winsqlite3.dll` / `sqlite3.dll`，POSIX `libsqlite3`），不 vendor SQLite 源码。
+> **本文只覆盖公共层 + SQLite 驱动。第二个驱动 MariaDB（对齐 PyPI 包 `mariadb` 的接口）另见
+> [MariaDB驱动设计.md](MariaDB驱动设计.md)**——它只复用 `db.dbapi` 的异常身份，不继承公共基类。
+> 本轮后端决策：**运行期动态加载系统 SQLite**（Windows `winsqlite3.dll` / `sqlite3.dll`，POSIX `libsqlite3.so.0`），不 vendor SQLite 源码。
 > 对齐基线：**CPython 3.15.2**（2026-12-04 由 3.12.8 上调；口径为主要接口兼容、不要求行为逐项一致，差异见[已知问题](已知问题.md) §3.3）。
 
 ---
@@ -29,7 +30,7 @@
 
 - **公共层**：纯 `.pyl`，定义异常、类型对象、`ConnectionBase`、`CursorBase` 与参数风格辅助；
 - **SQLite 驱动**：`_sqlite3.pil` 提供原生连接/语句句柄，`sqlite3.pyl` 提供 DB-API 前端；
-- **不做**：MySQL/PostgreSQL/ODBC 实现、C++ 虚基类对象模型、SQL 方言统一、回调类扩展。
+- **不做**：PostgreSQL/ODBC 实现、C++ 虚基类对象模型、SQL 方言统一、回调类扩展（MariaDB 驱动已另行落地，见 [MariaDB驱动设计.md](MariaDB驱动设计.md)）。
 
 ---
 
@@ -72,7 +73,16 @@ _sqlite3.pil                    外置原生低层（不 embed）
 - `tools/embed_stdlib.py` 的 `PACKAGES` 支持包目录内嵌（`db`、`debugger`），不再要求顶层单文件；
   `_sqlite3.pil` 仍外置，这是既有 `.pil` 分发约束。
 
-未来驱动放在 `db/drivers/<name>.pyl`，`from db import dbapi` 复用公共基类；需要 CPython/生态名时再加顶层 shim。
+后续驱动的两种落法（实施备注，2026-12-04）：
+
+- 接口语义与公共基类一致的驱动，放 `db/drivers/<name>.pyl`，`from db import dbapi` 复用
+  `ConnectionBase`/`CursorBase`（SQLite 如此）；
+- 需要对齐某个既有 CPython 驱动接口的，自带类、只复用 `db.dbapi` 的异常身份——公共基类的
+  `execute()` 返回 self、`__exit__` 正常时提交，而 MariaDB Connector/Python 是 `execute()`
+  返回 None、`with connect()` 退出即关闭，硬套会带来错误的默认行为（见
+  [MariaDB驱动设计.md](MariaDB驱动设计.md) §1）。
+
+需要 CPython/生态模块名时再加顶层 shim。
 
 ---
 

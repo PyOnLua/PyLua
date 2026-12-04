@@ -206,8 +206,21 @@ PEP 249 公共层 `stdlib/db/dbapi/__init__.pyl`（异常层级/类型对象/`Co
 `Row` 与 `Connection.transaction()`。设计见 [DB-API设计](DB-API设计.md)；偏差见[已知问题](已知问题.md) §3.3。
 顶层 `stdlib/dbapi.pyl` / `stdlib/sqlite3.pyl` 为兼容 shim（`import dbapi/sqlite3` 不变）。
 语义基线上调 CPython 3.15.2（2026-12-04）：口径为主要接口兼容，未对齐的接口缺口与行为差异见[已知问题](已知问题.md) §3.3。
-后续：可插的 vendored SQLite 后端、MySQL/PostgreSQL 驱动（复用 `db.dbapi` 公共层）、类型转换器与
+后续：可插的 vendored SQLite 后端、PostgreSQL 等其它驱动（接口语义与公共基类一致的复用
+`db.dbapi` 基类；需对齐既有 CPython 驱动接口的自带类、只复用异常身份）、类型转换器与
 `backup`/`blobopen`/`serialize` 等 P2 面。
+
+### Phase G — MariaDB 驱动（原生层与脚本层已落地 2026-12-04，离线用例 596；联机用例待测试库）
+
+对齐 PyPI 包 `mariadb`（MariaDB Connector/Python 1.1 同步接口 + 2.0 的 URI 连接串、`asyncConnect`、
+`create_pool`/`create_async_pool`）。脚本层 `stdlib/db/drivers/mariadb/`（`connect`/`Connection`/
+`Cursor`/`ConnectionPool`、`constants`、`dbapi20`、`fieldinfo`，qmark 与 `%s`/`%(name)s` 占位符、
+XA 两阶段提交；2.0 的异步接口为可等待门面）+ 外置原生低层 `_mariadb.pil`
+（`src/ext/mariadb/`，**运行期动态加载 MariaDB Connector/C 3.4**，手写最小 ABI 并有开发机校验程序）。
+设计见 [MariaDB驱动设计.md](MariaDB驱动设计.md)；差异见[已知问题](已知问题.md) §3.3。
+顶层 `stdlib/mariadb.pyl` 为兼容 shim。
+待办：在真实服务器上执行 `tests/db/597–601` 并录制基线（需 `PYLUA_TEST_MARIADB`）；真正的
+异步 I/O 卸载、批量协议 `executemany` 另行立项。
 
 ---
 
