@@ -99,7 +99,8 @@ static int desc_int(const pyl_ApiV1* api, pyl_vm* vm, pyl_value d, int idx, int 
     pg_raise_builtin(api, vm, "TypeError", "descriptions[%d][%d] is missing", idx, k);
   x = api->as_int(vm, v, &ok);
   if (!ok)
-    pg_raise_builtin(api, vm, "TypeError", "descriptions[%d][%d] must be an integer", idx, k);
+    pg_raise_builtin(api, vm, "TypeError", "descriptions[%d][%d] must be an integer, got %s", idx,
+                     k, pg_type_name(api, vm, v));
   return (int)x;
 }
 

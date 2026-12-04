@@ -417,22 +417,39 @@ pyl_value pg_arg_or_kw(const pyl_ApiV1* api, pyl_vm* vm, int i, const char* name
 
 int pg_is_absent(pyl_value v) { return v == PYL_UNDEF || v == PYL_NONE; }
 
+// 值的类型名（v6 type_name：不分配、不执行用户代码；指针只到下次 api 调用）。只用于报错文案
+const char* pg_type_name(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v) {
+  const char* tn = api->type_name ? api->type_name(vm, v) : NULL;
+  return tn ? tn : "?";
+}
+
 const void* pg_buffer_ptr(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, const char* argname,
                           size_t* out_len) {
   size_t n = 0;
-  const void* p;
-  int err = 0, t;
-  if (v == PYL_UNDEF || v == PYL_NONE)
-    pg_raise_builtin(api, vm, "TypeError", "%s must be bytes", argname);
+  const void* p = NULL;
+  int bad = 0, err = 0, t;
+  if (v == PYL_UNDEF)
+    pg_raise_builtin(api, vm, "TypeError", "missing required argument '%s'", argname);
   t = api->type(vm, v);
-  p = (t == PYL_T_STR) ? api->str_data(vm, v, &n) : api->bytes_data(vm, v, &n);
-  if (!p) {
-    // 空缓冲的指针可为 NULL：用 len() 区分"空"与"不是缓冲"
-    int64_t len = api->len(vm, v, &err);
-    if (err || len != 0) pg_raise_builtin(api, vm, "TypeError", "%s must be bytes", argname);
-    n = 0;
-  }
-  *out_len = n;
+  // bytes/bytearray 走 PYL_T_BYTES；memoryview 与其它句柄类走 PYL_T_OTHER，由 bytes_data
+  // 探测是否真是缓冲。其余类型直接拒绝——否则空容器（如 []）会被当成"空缓冲"放过
+  if (t == PYL_T_STR)
+    p = api->str_data(vm, v, &n);
+  else if (t == PYL_T_BYTES)
+    p = api->bytes_data(vm, v, &n);
+  else if (t == PYL_T_OTHER) {
+    p = api->bytes_data(vm, v, &n);
+    if (!p) {
+      // 空缓冲的指针可为 NULL：用 len() 区分"空"与"不是缓冲"
+      int64_t len = api->len(vm, v, &err);
+      bad = (err || len != 0);
+    }
+  } else
+    bad = 1;
+  if (bad)
+    pg_raise_builtin(api, vm, "TypeError", "%s must be bytes, got %s", argname,
+                     pg_type_name(api, vm, v));
+  *out_len = p ? n : 0;
   return p;
 }
 
@@ -442,7 +459,9 @@ int64_t pg_arg_int(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, const char* ar
   int64_t x;
   if (pg_is_absent(v)) return dflt;
   x = api->as_int(vm, v, &ok);
-  if (!ok) pg_raise_builtin(api, vm, "TypeError", "%s must be an integer", argname);
+  if (!ok)
+    pg_raise_builtin(api, vm, "TypeError", "%s must be an integer, got %s", argname,
+                     pg_type_name(api, vm, v));
   return x;
 }
 
@@ -470,8 +489,8 @@ static void oid_at(const pyl_ApiV1* api, pyl_vm* vm, pyl_value seq, int64_t i, c
   if (pg_is_absent(v)) return;
   x = api->as_int(vm, v, &ok);
   if (!ok || x < 0 || x > 0xFFFFFFFFLL)
-    pg_raise_builtin(api, vm, "TypeError", "%s[%lld] must be an integer or None", what,
-                     (long long)i);
+    pg_raise_builtin(api, vm, "TypeError", "%s[%lld] must be an integer or None, got %s", what,
+                     (long long)i, pg_type_name(api, vm, v));
   *out = (lpq_oid)(uint32_t)x;
 }
 
@@ -486,7 +505,8 @@ void pg_params_fill(const pyl_ApiV1* api, pyl_vm* vm, pyl_value values_v, pyl_va
   if (!pg_is_absent(values_v)) {
     t = api->type(vm, values_v);
     if (t != PYL_T_LIST && t != PYL_T_TUPLE)
-      pg_raise_builtin(api, vm, "TypeError", "param_values must be a list or tuple");
+      pg_raise_builtin(api, vm, "TypeError", "param_values must be a list or tuple, got %s",
+                       pg_type_name(api, vm, values_v));
     n = api->len(vm, values_v, &err);
     if (err || n < 0 || n > 65535)  // libpq 的 PQ_QUERY_PARAM_MAX_LIMIT
       pg_raise_builtin(api, vm, "ValueError", "invalid number of parameters");
@@ -494,11 +514,13 @@ void pg_params_fill(const pyl_ApiV1* api, pyl_vm* vm, pyl_value values_v, pyl_va
   // 第一遍：元素类型与总长（元素指针到下次 api 调用即失效，只取长度）
   for (i = 0; i < n; i++) {
     pyl_value v = api->getitem(vm, values_v, api->new_int(vm, i), &err);
+    char nm[40];
     size_t ln = 0;
     if (err || v == PYL_UNDEF)
       pg_raise_builtin(api, vm, "TypeError", "param_values[%lld] is missing", (long long)i);
     if (api->type(vm, v) == PYL_T_NONE) continue;
-    pg_buffer_ptr(api, vm, v, "param_values[i]", &ln);
+    snprintf(nm, sizeof nm, "param_values[%lld]", (long long)i);
+    pg_buffer_ptr(api, vm, v, nm, &ln);
     total += ln;
   }
   p->n = (int)n;
@@ -513,12 +535,14 @@ void pg_params_fill(const pyl_ApiV1* api, pyl_vm* vm, pyl_value values_v, pyl_va
   w = (char*)p->arena;
   for (i = 0; i < n; i++) {
     pyl_value v = api->getitem(vm, values_v, api->new_int(vm, i), &err);
+    char nm[40];
     const void* src;
     size_t ln = 0;
     if (err || v == PYL_UNDEF)
       pg_raise_builtin(api, vm, "TypeError", "param_values[%lld] is missing", (long long)i);
     if (api->type(vm, v) == PYL_T_NONE) continue;
-    src = pg_buffer_ptr(api, vm, v, "param_values[i]", &ln);
+    snprintf(nm, sizeof nm, "param_values[%lld]", (long long)i);
+    src = pg_buffer_ptr(api, vm, v, nm, &ln);
     if (ln) memcpy(w, src, ln);
     w[ln] = 0;
     p->values[i] = w;
@@ -532,19 +556,21 @@ void pg_params_fill(const pyl_ApiV1* api, pyl_vm* vm, pyl_value values_v, pyl_va
       pg_raise_builtin(api, vm, "TypeError", "param_types must be a list or tuple or None");
     tn = api->len(vm, types_v, &err);
     if (err || tn != n)
-      pg_raise_builtin(api, vm, "ValueError",
-                       "param_types and param_values must be the same length");
+      pg_raise_builtin(api, vm, "ValueError", "got %lld param_values but %lld param_types",
+                       (long long)n, (long long)tn);
     for (i = 0; i < n; i++) oid_at(api, vm, types_v, i, "param_types", &p->types[i]);
   }
   if (!pg_is_absent(formats_v)) {
     int64_t fn_;
     t = api->type(vm, formats_v);
     if (t != PYL_T_LIST && t != PYL_T_TUPLE)
-      pg_raise_builtin(api, vm, "TypeError", "param_formats must be a list or tuple or None");
+      pg_raise_builtin(api, vm, "TypeError",
+                       "param_formats must be a list or tuple or None, got %s",
+                       pg_type_name(api, vm, formats_v));
     fn_ = api->len(vm, formats_v, &err);
     if (err || fn_ != n)
-      pg_raise_builtin(api, vm, "ValueError",
-                       "param_formats and param_values must be the same length");
+      pg_raise_builtin(api, vm, "ValueError", "got %lld param_values but %lld param_formats",
+                       (long long)n, (long long)fn_);
     for (i = 0; i < n; i++) {
       lpq_oid f;
       oid_at(api, vm, formats_v, i, "param_formats", &f);
@@ -570,7 +596,8 @@ void pg_types_fill(const pyl_ApiV1* api, pyl_vm* vm, pyl_value types_v, lpq_oid*
   if (pg_is_absent(types_v)) return;
   t = api->type(vm, types_v);
   if (t != PYL_T_LIST && t != PYL_T_TUPLE)
-    pg_raise_builtin(api, vm, "TypeError", "param_types must be a list or tuple or None");
+    pg_raise_builtin(api, vm, "TypeError", "param_types must be a list or tuple or None, got %s",
+                     pg_type_name(api, vm, types_v));
   n = api->len(vm, types_v, &err);
   if (err || n < 0 || n > 65535)
     pg_raise_builtin(api, vm, "ValueError", "invalid number of parameter types");

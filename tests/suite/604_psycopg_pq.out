@@ -7,10 +7,12 @@ defaults True b'PGHOST' b'PGPORT' b'PGUSER' b'PGDATABASE' 7
 escape b"x''y" b'a\\\\001b' b'\\\\000' b'A\x00' True
 escape-buf b"q''z" b"m''v" b'' b'' b'A\x00'
 escape-errors OperationalError OperationalError TypeError TypeError
+escape-type-errors TypeError TypeError True True True
 bad-conn 1 4 True OperationalError: the connection is lost 0 0 None None None 0
 bad-exec OperationalError OperationalError OperationalError
 bad-ops ['OperationalError', 'OperationalError', 'OperationalError', 'OperationalError', 'OperationalError', 'OperationalError', 'OperationalError', 'OperationalError', 'OperationalError', 'OperationalError', 'OperationalError', 'OperationalError', 'OperationalError', 'OperationalError']
 bad-ops-arg-errors ['TypeError', 'ValueError', 'ValueError', 'TypeError', 'TypeError', 'TypeError', 'ValueError', 'TypeError', 'OperationalError']
+bad-ops-arg-messages True True True True True
 bad-ops-17 True
 pipeline True
 bad-escape b"'it''s'" b'"a b"' b"x''y" b'a\\\\000b' b'A\x00'
