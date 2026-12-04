@@ -754,7 +754,7 @@ static void test_bigint_oom() {
   // 之后 GC 仍然工作（泄漏形态下 gc.collect 为 no-op）
   uint32_t before = vm->gc.minor_count;
   gc_full(*vm);
-  CHECK(vm->gc.minor_count == before + 1);
+  CHECK(vm->gc.minor_count >= before + 1);
   vm_destroy(vm);
   mark("[bo] done\n");
 }

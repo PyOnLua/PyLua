@@ -29,12 +29,15 @@ inline VM& as_vm(pyl_vm* v) { return *(VM*)(void*)v; }
 Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Native* n = (Native*)v_ptr(vm.co->stack[args_base - 1]);  // 被调槽（调用约定）
   ExtFn* e = (ExtFn*)n->user;
-  uint32_t save_base = vm.ext_args_base;
-  int32_t  save_n = vm.ext_nargs;
-  Dict*    save_kw = vm.ext_kw;
+  uint32_t volatile save_base = vm.ext_args_base;
+  int32_t  volatile save_n = vm.ext_nargs;
+  Dict*    volatile save_kw = vm.ext_kw;
+  PluginObj* volatile save_self = vm.ext_self;
   vm.ext_args_base = args_base;
   vm.ext_nargs = nargs;
   vm.ext_kw = kw;
+  if (v_is_ptr(n->owner) && v_ptr(n->owner)->tt == T_PLUGIN)
+    vm.ext_self = (PluginObj*)v_ptr(n->owner);
   jmp_buf jb;
   jmp_buf* volatile saved = vm.recover;
   Coroutine* volatile co0 = vm.co;
@@ -44,6 +47,7 @@ Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
   if (setjmp(jb)) {
     pyl_land_recover(vm, &jb, saved, co0, ci0, top0, hc0, pause_d0);
+    vm.ext_self = save_self;
     vm.ext_args_base = save_base;
     vm.ext_nargs = save_n;
     vm.ext_kw = save_kw;
@@ -53,6 +57,7 @@ Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Value r = ((pyl_cfun_t)e->fn)(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm,
                                 args_base, nargs, (pyl_kw*)kw, e->user);
   vm.recover = saved;
+  vm.ext_self = save_self;
   vm.ext_args_base = save_base;
   vm.ext_nargs = save_n;
   vm.ext_kw = save_kw;
@@ -73,6 +78,7 @@ Native* make_ext_native(VM& vm, void* fn, void* user, const char* name) {
   // 先清字段（gc_alloc 不清零）；到入表之间只有分配——不是 GC 点，无需挂根
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
   n->name = nullptr;
+  n->owner = VAL_NONE;
   n->name = pyl_str_c(vm, name ? name : "extfn");
   n->fn = ext_trampoline;
   n->user = e;
@@ -117,6 +123,7 @@ static Native* make_thunk(VM& vm, NativeFn fn) {
   // B 级：构造窗挂根 + 先清字段（prot_call 注释已知情，thunk 自身补齐）
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
   n->name = nullptr;
+  n->owner = VAL_NONE;
   n->name = pyl_str_c(vm, "__ext_thunk__");
   n->fn = fn;
   n->user = nullptr;
@@ -256,7 +263,13 @@ static pyl_value x_new_module(pyl_vm* v, const char* name) {
   return v_ptrv(m);
 }
 static pyl_value x_new_function(pyl_vm* v, pyl_cfun_t fn, void* user) {
-  return v_ptrv(make_ext_native(as_vm(v), (void*)fn, user, nullptr));
+  VM& vm = as_vm(v);
+  Native* n = make_ext_native(vm, (void*)fn, user, nullptr);
+  if (vm.ext_self && user && vm.ext_self->self == user) {
+    n->owner = v_ptrv(vm.ext_self);
+    gc_barrier(vm, (GCObject*)n, n->owner);
+  }
+  return v_ptrv(n);
 }
 static pyl_value x_new_object(pyl_vm* v, const pyl_obj_hooks* hooks, void* self) {
   VM& vm = as_vm(v);
@@ -385,7 +398,9 @@ static int x_aio_watch(pyl_vm* v, void* owner, int fd, uint32_t mask, int64_t to
 }
 static int x_aio_watch_cb(pyl_vm* v, void* owner, int fd, uint32_t mask, int64_t token,
                           uint32_t flags, pyl_cfun_t fn, void* user) {
-  return pyl_aio_watch_cb(as_vm(v), owner, fd, mask, token, flags, fn, user);
+  VM& vm = as_vm(v);
+  PluginObj* owner_obj = (vm.ext_self && owner && vm.ext_self->self == owner) ? vm.ext_self : nullptr;
+  return pyl_aio_watch_cb(vm, owner, fd, mask, token, flags, fn, user, owner_obj);
 }
 static int x_aio_unwatch(pyl_vm* v, void* owner, int fd, uint32_t mask, int64_t token) {
   return pyl_aio_unwatch(as_vm(v), owner, fd, mask, token);
@@ -751,12 +766,14 @@ void pyl_vm_state_destroy(VM& vm) {
 // api->arg/nargs/kwarg 读取；钩子内抛错（longjmp）经本地落点恢复上下文后重抛。
 Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, Dict* kw) {
   const pyl_obj_hooks* hk = po->hooks;
-  uint32_t save_base = vm.ext_args_base;
-  int32_t  save_n = vm.ext_nargs;
-  Dict*    save_kw = vm.ext_kw;
+  uint32_t volatile save_base = vm.ext_args_base;
+  int32_t  volatile save_n = vm.ext_nargs;
+  Dict*    volatile save_kw = vm.ext_kw;
+  PluginObj* volatile save_self = vm.ext_self;
   vm.ext_args_base = args_base;
   vm.ext_nargs = nargs;
   vm.ext_kw = kw;
+  vm.ext_self = po;
   jmp_buf jb;
   jmp_buf* volatile saved = vm.recover;
   Coroutine* volatile co0 = vm.co;
@@ -766,14 +783,13 @@ Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, 
   uint32_t volatile pause_d0 = vm.pause_n;
   if (setjmp(jb)) {
     pyl_land_recover(vm, &jb, saved, co0, ci0, top0, hc0, pause_d0);
+    vm.ext_self = save_self;
     vm.ext_args_base = save_base;
     vm.ext_nargs = save_n;
     vm.ext_kw = save_kw;
     pyl_throw(vm, vm.err);
   }
   vm.recover = &jb;
-  PluginObj* save_self = vm.ext_self;
-  vm.ext_self = po;
   Value r = hk->call(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, args_base, nargs,
                      (pyl_kw*)kw, po->self);
   vm.ext_self = save_self;

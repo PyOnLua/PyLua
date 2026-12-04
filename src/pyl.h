@@ -243,7 +243,7 @@ struct Function { GCObject h; Proto* p; Upvalue** upvals; uint8_t nupvals; List*
                   List* kw_defaults; Dict* attrs; Dict* slots; };  // kw_defaults：仅关键字形参默认值（VAL_NONE=必填）
 using NativeFn = Value (*)(VM& vm, uint32_t args_base, int nargs, Dict* kw);  // 索引式栈参数 + 关键字参数
 // user：宿主绑定层桥接载荷；user_free 非空表示 user 归本对象所有（GC 回收时调用，loadlib 的 ExtFn 用）
-struct Native   { GCObject h; Str* name; NativeFn fn; void* user; void (*user_free)(void*); };
+struct Native   { GCObject h; Str* name; NativeFn fn; void* user; void (*user_free)(void*); Value owner; };
 struct Bound    { GCObject h; Value self; Value func; };
 enum WrapKind : uint8_t { W_PROPERTY, W_CLASSMETHOD, W_STATICMETHOD };
 // property/classmethod/staticmethod 包装（真类型化轮扩槽）：property a=fget b=fset c=fdel d=doc；
@@ -1244,7 +1244,7 @@ void   pyl_aio_destroy(VM& vm);
 // ---- v6：asyncio 事件桥 ----
 int  pyl_aio_watch(VM& vm, void* owner, int fd, uint32_t mask, int64_t token, uint32_t flags);
 int  pyl_aio_watch_cb(VM& vm, void* owner, int fd, uint32_t mask, int64_t token,
-                      uint32_t flags, pyl_cfun_t fn, void* user);
+                      uint32_t flags, pyl_cfun_t fn, void* user, PluginObj* owner_obj = nullptr);
 int  pyl_aio_unwatch(VM& vm, void* owner, int fd, uint32_t mask, int64_t token);
 int  pyl_aio_post(void* wake_handle, void* owner, pyl_cfun_t fn, void* user,
                   pyl_value payload, uint32_t flags);
@@ -1294,7 +1294,7 @@ bool mon_c_events_active(VM& vm);             // C_RETURN/C_RAISE 活跃（IC �
 Value mon_native_call(VM& vm, NativeFn fn, uint32_t args_base, int nargs, Dict* kw,
                       Value callable, Proto* p, uint32_t off);
 void mon_frame_pop(VM& vm, CallInfo* ci);     // 正常弹帧：移出帧缓存并失效
-Value mon_frame_for(VM& vm, CallInfo* ci);
+Value mon_frame_for(VM& vm, CallInfo* ci, Coroutine* owner = nullptr);
 Value mon_frame_at_depth(VM& vm, int64_t depth);
 Value mon_code_for(VM& vm, Proto* p);
 bool mon_frame_getattr(VM& vm, FrameObj* f, Str* name, Value* out);

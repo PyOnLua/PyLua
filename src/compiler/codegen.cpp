@@ -3960,6 +3960,7 @@ bool pyl_repl_is_expr(VM& vm, const char* src, uint32_t len, const char* chunkna
   uint32_t pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
   if (setjmp(dz_jb)) {
     pyl_gc_pause_land(vm, pause_d0);  // 落点恢复：本层之下被抛弃的 GcPause 一并作废（统一规则，这里不跑脚本）
+    pyl_sb_cleanup(vm, &dz_jb);
     pyl_cxx_cleanup(vm, &dz_jb);
     vm.recover = dz_saved;
     vm.gc.freeze--;
@@ -3995,6 +3996,7 @@ bool pyl_check_syntax(VM& vm, const char* src, uint32_t len, const char* chunkna
   uint32_t pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
   if (setjmp(dz_jb)) {
     pyl_gc_pause_land(vm, pause_d0);  // 落点恢复：本层之下被抛弃的 GcPause 一并作废（统一规则，这里不跑脚本）
+    pyl_sb_cleanup(vm, &dz_jb);
     pyl_cxx_cleanup(vm, &dz_jb);
     vm.recover = dz_saved;
     vm.gc.freeze--;
@@ -4055,6 +4057,7 @@ Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname,
   uint32_t pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
   if (setjmp(dz_jb)) {
     pyl_gc_pause_land(vm, pause_d0);  // 落点恢复：本层之下被抛弃的 GcPause 一并作废（统一规则，这里不跑脚本）
+    pyl_sb_cleanup(vm, &dz_jb);
     pyl_cxx_cleanup(vm, &dz_jb);
     vm.recover = dz_saved;
     vm.gc.freeze--;

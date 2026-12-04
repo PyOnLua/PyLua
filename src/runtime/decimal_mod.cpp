@@ -1183,6 +1183,7 @@ void rt_register_decimal_core(VM& vm) {
   {
     Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
     n->name = nullptr;
+    n->owner = VAL_NONE;
     n->name = pyl_str_c(vm, "from_float");
     n->fn = dm_from_float;
     n->user = nullptr;

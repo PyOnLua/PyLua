@@ -3863,6 +3863,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
       auto hang = [&](Type* t, const char* name, NativeFn fn) {
         Native* n = (Native*)gc_alloc(*vm, T_NATIVE, sizeof(Native));
         n->name = nullptr;
+        n->owner = VAL_NONE;
         n->name = pyl_str_c(*vm, name);
         n->fn = fn;
         n->user = nullptr;
@@ -3891,6 +3892,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
       on->fn = nullptr;
       on->user = nullptr;
       on->user_free = nullptr;
+      on->owner = VAL_NONE;
       on->name = pyl_str_c(*vm, "__new__");
       on->fn = n_object_new;
       dict_set_str(*vm, obj->dict, on->name, v_ptrv(on));
@@ -3907,6 +3909,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
         on->fn = nullptr;
         on->user = nullptr;
         on->user_free = nullptr;
+        on->owner = VAL_NONE;
         on->name = pyl_str_c(*vm, e.name);
         on->fn = e.fn;
         dict_set_str(*vm, obj->dict, on->name, v_ptrv(on));
@@ -3924,6 +3927,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
         tn->fn = nullptr;
         tn->user = nullptr;
         tn->user_free = nullptr;
+        tn->owner = VAL_NONE;
         tn->name = pyl_str_c(*vm, e.name);
         tn->fn = e.fn;
         dict_set_str(*vm, tp->dict, tn->name, v_ptrv(tn));
@@ -3939,6 +3943,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
         n->fn = nullptr;
         n->user = nullptr;
         n->user_free = nullptr;
+        n->owner = VAL_NONE;
         n->name = pyl_str_c(*vm, nm);
         n->fn = fn;
         n->user = user;
