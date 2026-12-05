@@ -67,6 +67,9 @@ typedef pyl_value (*pyl_cfun_t)(const pyl_ApiV1* api, pyl_vm* vm,
 // 禁止分配 / 调用 VM API。写入既有脚本值后调用 api->barrier(v)（增量 major 写屏障）；
 // 分代 minor 由宿主对带 mark 的 OLD 插件强制重扫兜底。
 typedef void (*pyl_mark_fn)(void* ud, pyl_value v);
+// 可写槽枚举：cb 收到字段地址，GC 搬迁时就地改写。新插件应优先实现 mark_slots；
+// 只有旧 mark（按值枚举）的插件会使该 VM 退回非移动 GC（无法改写 C 侧裸值）。
+typedef void (*pyl_mark_slots_fn)(void* ud, pyl_value* slot);
 
 typedef struct pyl_obj_hooks {
   uint32_t struct_size;   // 前向兼容探测：恒填 sizeof(pyl_obj_hooks)
@@ -103,6 +106,9 @@ typedef struct pyl_obj_hooks {
                     pyl_kw* kw, void* self);
   // repr(self)：返回 str；*err=1 或返回非 str → 回落通用 <plugin object ...>
   pyl_value (*repr)(const pyl_ApiV1* api, pyl_vm* vm, void* self, int* err);
+  // ---- v7 表尾追加：可写槽枚举（搬迁 GC 必需；struct_size 探测，无需升 ABI 版本） ----
+  // self 中每个脚本值字段的地址交给 cb；cb 只在 STW 遍历期调用，禁分配/禁 VM api。
+  void (*mark_slots)(pyl_vm* vm, void* self, pyl_mark_slots_fn cb, void* ud);
 } pyl_obj_hooks;
 
 // 显式启用宿主托管的脚本属性字典（未置位 = 旧 v4 只读语义）

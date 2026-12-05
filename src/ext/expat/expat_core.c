@@ -503,7 +503,32 @@ static void h_free(void* self) {
   free(po);
 }
 
-static const pyl_obj_hooks HOOKS = {sizeof(pyl_obj_hooks), "pyexpat.parser", h_getattr, NULL, h_free};
+// 搬迁 GC：回调期间 handlers 必须始终是当前地址（解析器回调可触发 GC）。
+static void h_mark_slots(pyl_vm* vm, void* self, pyl_mark_slots_fn cb, void* ud) {
+  ParserObj* po = (ParserObj*)self;
+  (void)vm;
+  if (!po) return;
+  cb(ud, &po->ctx.handlers);
+}
+
+static const pyl_obj_hooks HOOKS = {
+    sizeof(pyl_obj_hooks),
+    "pyexpat.parser",
+    h_getattr,
+    NULL,
+    h_free,
+    0,
+    0,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    h_mark_slots,
+};
 
 // new_object 受保护：建盒本身走 gc_alloc，OOM 会 longjmp；失败先释放刚建的解析器/对象再重抛
 typedef struct {

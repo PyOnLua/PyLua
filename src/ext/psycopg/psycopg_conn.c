@@ -134,6 +134,15 @@ static void conn_mark(pyl_vm* vm, void* self, pyl_mark_fn cb, void* ud) {
     cb(ud, c->notify_handler);
 }
 
+// 搬迁 GC：暴露字段地址，GC 可就地改写（优先于只读 mark）
+static void conn_mark_slots(pyl_vm* vm, void* self, pyl_mark_slots_fn cb, void* ud) {
+  PgConn* c = (PgConn*)self;
+  (void)vm;
+  if (!c) return;
+  cb(ud, &c->notice_handler);
+  cb(ud, &c->notify_handler);
+}
+
 // ---------------------------------------------------------------- 取值辅助
 
 // 已 finish → OperationalError
@@ -967,4 +976,5 @@ const pyl_obj_hooks PG_CONN_HOOKS = {sizeof(pyl_obj_hooks),
                                      NULL,
                                      NULL,
                                      NULL,
-                                     conn_repr};
+                                     conn_repr,
+                                     conn_mark_slots};
