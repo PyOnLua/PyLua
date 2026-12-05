@@ -39,6 +39,18 @@ static bool stdlib_is_plz(const std::string& r) {
   return fs::is_regular_file(fs_path_of(r), ec);
 }
 
+// stdlib/prelude 只从可信绝对根装载：cwd 下同名 _prelude.pyl/os.pyl 不得劫持。
+static bool trusted_stdlib_root(const std::string& r) {
+  if (r.empty()) return false;
+#ifdef _WIN32
+  if (r.size() >= 2 && r[1] == ':') return true;                  // C:\...
+  if (r.size() >= 2 && r[0] == '\\' && r[1] == '\\') return true;  // UNC
+  return r[0] == '/' || r[0] == '\\';
+#else
+  return r[0] == '/';
+#endif
+}
+
 static void stdlib_roots(VM& vm, std::vector<std::string>& roots) {
   Value sv;
   if (dict_get_str(vm, vm.modules, pyl_str_c(vm, "sys"), &sv) &&
@@ -50,15 +62,16 @@ static void stdlib_roots(VM& vm, std::vector<std::string>& roots) {
       List* path = (List*)v_ptr(pv);
       for (uint32_t i = 0; i < path->size; i++) {
         Value e = path->items[i];
-        if (v_is_ptr(e) && v_ptr(e)->tt == T_STR && ((Str*)v_ptr(e))->len)
-          roots.push_back(std::string(((Str*)v_ptr(e))->data, ((Str*)v_ptr(e))->len));
+        if (v_is_ptr(e) && v_ptr(e)->tt == T_STR && ((Str*)v_ptr(e))->len) {
+          std::string r(((Str*)v_ptr(e))->data, ((Str*)v_ptr(e))->len);
+          if (trusted_stdlib_root(r)) roots.push_back(r);
+        }
       }
     }
   }
-  if (roots.empty()) {  // 兜底（sys.path 异常缺失——bootstrap 保证不发生）
-    if (vm.script_dir && *vm.script_dir) roots.push_back(vm.script_dir);
-    roots.push_back(".");
-    roots.push_back("Lib");
+  if (roots.empty() && vm.script_dir && *vm.script_dir) {  // 兜底也必须是绝对路径
+    std::string r(vm.script_dir);
+    if (trusted_stdlib_root(r)) roots.push_back(r);
   }
 }
 

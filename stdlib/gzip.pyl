@@ -101,7 +101,12 @@ class GzipFile(_GzReadMixin):
         self.myfileobj = None
         self._own = None
         if fileobj is None:
-            self._own = _bopen(filename, 'rb' if 'r' in mode else 'wb')
+            if 'a' in mode:
+                self._own = _bopen(filename, 'ab')  # 追加成员，不能按 'wb' 截断
+            elif 'r' in mode:
+                self._own = _bopen(filename, 'rb')
+            else:
+                self._own = _bopen(filename, 'wb')
             self.fileobj = self._own
             self.name = filename
         else:

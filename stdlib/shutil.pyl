@@ -39,7 +39,17 @@ def copyfileobj(fsrc, fdst, length=0):
 
 
 def _samefile(src, dst):
-    return os.path.abspath(src) == os.path.abspath(dst)
+    # 优先同设备/同 inode（硬链接、符号链接都能识别）；Windows 大小写不敏感路径靠
+    # normcase+realpath 兜底——只比 abspath 会让 Foo.txt/foo.txt 走到 open(dst,'wb')
+    # 把同一个文件截断。
+    try:
+        return os.path.samefile(src, dst)
+    except (AttributeError, OSError):
+        pass
+    try:
+        return os.path.normcase(os.path.realpath(src)) == os.path.normcase(os.path.realpath(dst))
+    except AttributeError:
+        return os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(dst))
 
 
 def copyfile(src, dst, *, follow_symlinks=True):

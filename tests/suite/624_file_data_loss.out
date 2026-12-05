@@ -1,0 +1,3 @@
+case SameFileError 5
+link skip
+gzip b'oldnew'

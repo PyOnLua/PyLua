@@ -1,0 +1,45 @@
+# 624_file_data_loss — 同文件拷贝不得截断源；gzip 'ab' 必须追加成员。
+import gzip
+import os
+import shutil
+
+d = 'build/tmp/624'
+try:
+    os.mkdir(d)
+except OSError:
+    pass
+src = os.path.join(d, 'Foo.txt')
+with open(src, 'wb') as f:
+    f.write(b'hello')
+
+# Windows 大小写不敏感：Foo.txt / foo.txt 是同一文件
+dst = os.path.join(d, 'foo.txt')
+if os.name == 'nt':
+    try:
+        shutil.copyfile(src, dst)
+        print('case no-error', os.path.getsize(src))
+    except shutil.SameFileError:
+        print('case SameFileError', os.path.getsize(src))
+else:
+    print('case skip')
+
+# 硬链接：POSIX/Windows 都能识别为同一文件
+link = os.path.join(d, 'link.txt')
+try:
+    os.link(src, link)
+    try:
+        shutil.copyfile(src, link)
+        print('link no-error')
+    except shutil.SameFileError:
+        print('link SameFileError')
+except (AttributeError, OSError, NotImplementedError):
+    print('link skip')
+
+# gzip 追加：读侧支持多成员，结果必须是 old+new
+gz = os.path.join(d, 'a.gz')
+with open(gz, 'wb') as f:
+    f.write(gzip.compress(b'old'))
+f = gzip.GzipFile(gz, 'ab')
+f.write(b'new')
+f.close()
+print('gzip', gzip.open(gz, 'rb').read())

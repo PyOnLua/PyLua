@@ -1,0 +1,39 @@
+# 625_attrs_reentry — generic attrs 的 __eq__ 在 setattr 探测期间替换 __dict__。
+# 修复前会用旧条目下标写新字典（空字典 entries==nullptr），空指针/越界写。
+class K:
+    def __init__(self, o):
+        self.o = o
+        self.armed = False
+        self.h = 0
+
+    def __hash__(self):
+        return self.h
+
+    def __eq__(self, other):
+        if self.armed and isinstance(other, str):
+            self.o.__dict__ = {}
+        return False
+
+
+class C:
+    pass
+
+
+obj = C()
+k = None
+for mask in (7, 15, 31):
+    t = hash('x') & mask
+    for i in range(2000):
+        kk = K(obj)
+        kk.h = i
+        if (hash(kk) & mask) == t:
+            k = kk
+            break
+    if k is not None:
+        break
+print('probe', k is not None, mask)
+obj.__dict__[k] = 1
+obj.__dict__['x'] = 1
+k.armed = True
+obj.x = 5
+print('ok', obj.x, obj.__dict__['x'])
