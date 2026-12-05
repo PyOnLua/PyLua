@@ -1,0 +1,90 @@
+# 655_reserved_stack — 协程栈虚拟地址预留（item 6）：增长不搬移、深递归、海量挂起生成器
+# 栈基址稳定是非搬移设立的可见面：闭包捕获的局部变量（upvalue）在深递归扩栈后仍指向原槽。
+
+# ---------- A. 深递归（触发多轮 stack_grow） ----------
+def rec(n):
+    if n == 0:
+        return 0
+    return 1 + rec(n - 1)
+
+print("A", rec(400), rec(900))
+
+# ---------- B. 扩栈后闭包仍读写正确的槽（非搬移关键语义） ----------
+def make_pair(n):
+    x = n
+    def get():
+        return x + 1
+    def bump():
+        nonlocal x
+        x += 10
+        return x
+    # 在返回闭包前先深递归一次：若搬栈，闭包 upvalue 槽会指向旧栈
+    rec(600)
+    return get, bump
+
+def run_b():
+    g, b = make_pair(5)
+    r1 = g()
+    r2 = b()
+    r3 = g()
+    return (r1, r2, r3)
+
+print("B", run_b())
+
+# ---------- C. 海量挂起生成器（每个协程独立预留地址段） ----------
+def gen(n):
+    for i in range(n):
+        yield i
+
+def run_c():
+    gs = [gen(3) for _ in range(3000)]
+    total = 0
+    for g in gs:
+        for v in g:
+            total += v
+    return (len(gs), total)
+
+print("C", run_c())
+
+# ---------- D. 生成器嵌套/委托 + 扩栈 ----------
+def inner(n):
+    for i in range(n):
+        yield i * 2
+
+def outer(n):
+    for v in inner(n):
+        rec(50)
+        yield v + 1
+
+def run_d():
+    return sum(outer(200))
+
+print("D", run_d())
+
+# ---------- E. 递归爆栈 → 运行时错误（不崩溃；本引擎用 RuntimeError 而非 RecursionError） ----------
+def inf(n):
+    return 1 + inf(n + 1)   # 非尾调用：必须真实压帧直到栈上限
+
+def run_e():
+    try:
+        inf(0)
+        return "no-exc"
+    except RuntimeError:
+        return "RuntimeError"
+
+print("E", run_e())
+
+# ---------- F. 异常穿越深栈后 VM 仍可用 ----------
+def deep_raise(n):
+    if n == 0:
+        raise ValueError("deep")
+    return deep_raise(n - 1)
+
+def run_f():
+    try:
+        deep_raise(700)
+    except ValueError as e:
+        pass
+    return rec(300)
+
+print("F", run_f())

@@ -1325,7 +1325,8 @@ static void gc_free_coroutine(VM& vm, GCObject* o) {
         }
       }
     }
-  gc_pf_free(vm, co->stack, o);
+  if (co->stack_os) stack_release(vm, co->stack, co->stacksize, 1);
+  else gc_pf_free(vm, co->stack, o);
   gc_pf_free(vm, co->roots, o);
   CallInfo* ci = co->base_ci.next;
   while (ci) { CallInfo* n = ci->next; ci->next = vm.free_cis; vm.free_cis = ci; ci = n; }
