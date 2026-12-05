@@ -975,12 +975,12 @@ static void invoke_ext_cb(VM& vm, pyl_cfun_t fn, void* user, pyl_value payload,
   Coroutine* volatile co0 = vm.co;
   CallInfo* volatile ci0 = vm.co->ci;
   uint32_t volatile top0 = ab + 1;
-  uint32_t volatile hc0 = vm.host_calls;
+  uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile pause_d0 = vm.pause_n;
   vm.recover = &jb;
   if (setjmp(jb)) {
     pyl_gc_pause_land(vm, pause_d0);  // 落点第一句：作废被抛弃帧里的 GcPause 登记
-    pyl_land_recover(vm, &jb, saved, co0, ci0, top0, hc0, pause_d0);
+    pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0);
     vm.ext_self = save_self;
     vm.ext_args_base = save_base;
     vm.ext_nargs = save_n;
@@ -1003,7 +1003,6 @@ void pyl_aio_poll_take(VM& vm, int timeout_ms, List* out) {
   aio_poll(st, timeout_ms);
   // v6：先执行就绪回调（aio_watch_cb）——回调里可能继续 aio_post/调脚本回调
   while (!st.fires.empty()) {
-    KeepRelease kr(vm);
     WatchFire f = st.fires.front();
     st.fires.pop_front();
     if (f.owner_obj) {
@@ -1217,7 +1216,6 @@ int pyl_aio_drain_posts(VM& vm) {
       p = w->posts.front();
       w->posts.pop_front();
     }
-    KeepRelease kr(vm);  // 本轮回调可重入分配/回收：水位在取值之前
     invoke_ext_cb(vm, p.fn, p.user, p.payload);
     n++;
   }

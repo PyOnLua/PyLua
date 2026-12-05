@@ -201,11 +201,10 @@ static Value mm_factorial(VM& vm, uint32_t args_base, int nargs, Dict*) {
     Value b = v_ptrv(bi_from_i64(vm, 1));
     PinGuard pb(vm, b);
     for (int64_t i = 2; i <= v; i++) {
-      KeepRelease kr(vm);  // 每轮释放临时根（gc_check 安全点前）
       Value nb = big_arith(vm, OP_MUL, bi_of_value(vm, b), bi_from_i64(vm, i));
       pb.rebind(nb);
       b = nb;
-      if ((i & 127) == 0) gc_check(vm);
+      if ((i & 127) == 0) pyl_gc_poll(vm);
     }
     return b;
   }
@@ -394,7 +393,6 @@ static Value mm_dist(VM& vm, uint32_t args_base, int nargs, Dict*) {
   RootScope::Slot s2 = scope.slot(VAL_NONE);
   double acc = 0.0;
   while (true) {
-    KeepRelease kr(vm);
     Value v1, v2;
     bool a = pyl_iternext(vm, it1, &v1);
     if (a) scope.set(s1, v1);
@@ -419,7 +417,6 @@ static Value mm_fsum(VM& vm, uint32_t args_base, int nargs, Dict*) {
   bool pos_inf = false, neg_inf = false, has_nan = false;
   Value v;
   while (true) {
-    KeepRelease kr(vm);
     if (!pyl_iternext(vm, it, &v)) break;
     double x;
     if (!v_as_double_chk(vm, v, &x))
@@ -454,7 +451,6 @@ static Value mm_prod(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Value acc = start;
   Value v;
   while (true) {
-    KeepRelease kr(vm);
     if (!pyl_iternext(vm, it, &v)) break;
     acc = pyl_arith(vm, OP_MUL, acc, v);
     scope.set(sacc, acc);
@@ -474,7 +470,6 @@ static Value mm_sumprod(VM& vm, uint32_t args_base, int nargs, Dict*) {
   RootScope::Slot sa = scope.slot(pyl_int(vm, 0));
   Value acc = pyl_int(vm, 0);
   while (true) {
-    KeepRelease kr(vm);
     Value v1, v2;
     bool a = pyl_iternext(vm, it1, &v1);
     if (a) scope.set(s1, v1);
@@ -620,7 +615,6 @@ static Value rd_choice(VM& vm, uint32_t args_base, int nargs, Dict*) {
   IterGuard ig(vm, ARG(0));
   Value out;
   while (true) {
-    KeepRelease kr(vm);
     if (!ig.next(&out)) break;
     list_push(vm, l, out);
   }
@@ -691,7 +685,6 @@ static Value rd_sample(VM& vm, uint32_t args_base, int nargs, Dict*) {
   IterGuard ig(vm, ARG(0));
   Value out;
   while (true) {
-    KeepRelease kr(vm);
     if (!ig.next(&out)) break;
     list_push(vm, l, out);
   }
@@ -1588,14 +1581,12 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
       // UAF 修复：list 的 items/size 不得缓存跨轮
       if (o->tt == T_LIST) {
         for (uint32_t k = 0; k < ((List*)o)->size; k++) {
-          KeepRelease kr(vm);
           Value e = ((List*)o)->items[k];
           yyjson_mut_arr_add_val(out, json_to_yy(vm, doc, e, depth + 1, ctx));
         }
       } else {
         Tuple* tp = (Tuple*)o;
         for (uint32_t k = 0; k < tp->len; k++) {
-          KeepRelease kr(vm);  // 保活表释放点：一个元素一轮
           yyjson_mut_arr_add_val(out, json_to_yy(vm, doc, tp->items[k], depth + 1, ctx));
         }
       }
@@ -1610,7 +1601,6 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
       out = yyjson_mut_obj(doc);
       if (!ctx.sort_keys) {
         for (uint32_t k = 0; k < d->esize; k++) {
-          KeepRelease kr(vm);  // 保活表释放点：一个条目一轮
           Value kv0 = d->entries[k].k;  // 位级先拷贝：strvalue 重入（用户 __str__）可
           if (kv0 == VAL_UNDEF) continue;  // rehash/增删——重入后 entries 下标 k 不可信
           PinGuard kpin(vm, kv0);
@@ -1629,7 +1619,6 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
         CxxGuard<std::vector<KV>> gkvs(vm, &kvs);  // 值递归/strvalue 重入可 longjmp
         kvs.reserve(d->elive);
         for (uint32_t k = 0; k < d->esize; k++) {
-          KeepRelease kr(vm);  // 保活表释放点：一个条目一轮（键与键串已由 scope 显式挂根）
           Value kv0 = d->entries[k].k;  // 位级先拷贝（同上：重入后下标失效）
           if (kv0 == VAL_UNDEF) continue;
           if (v_is_ptr(kv0)) scope.keep(kv0);  // 原键先钉（重入可删键+GC）
@@ -1643,7 +1632,6 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
           return c != 0 ? c < 0 : a.k->len < b.k->len;
         });
         for (auto& e2 : kvs) {
-          KeepRelease kr(vm);  // 保活表释放点：一个条目一轮
           Value cur;
           if (!dict_get(vm, d, e2.key, &cur)) continue;  // 键被重入删除 → 跳过
           yyjson_mut_val* key = yyjson_mut_strncpy(doc, e2.k->data, e2.k->len);
@@ -1764,12 +1752,12 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Coroutine* volatile dp_co = vm.co;
   CallInfo* volatile dp_ci = vm.co->ci;
   uint32_t volatile dp_top = vm.co->stack_top;
-  uint32_t volatile dp_hc = vm.host_calls;
+  uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
   yyjson_mut_doc* volatile dp_doc = doc;
   char* volatile dp_txt = nullptr;
   if (setjmp(dp_jb)) {
-    pyl_land_recover(vm, &dp_jb, dp_saved, dp_co, dp_ci, dp_top, dp_hc, pause_d0);
+    pyl_land_recover(vm, &dp_jb, dp_saved, dp_co, dp_ci, dp_top, entry_roots_n, pause_d0);
     if (dp_doc) yyjson_mut_doc_free(dp_doc);
     if (dp_txt) alc.free(alc.ctx, dp_txt);
     std::unordered_set<GCObject*>().swap(ctx.active);
@@ -1866,10 +1854,10 @@ static Value js_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Coroutine* volatile ld_co = vm.co;
   CallInfo* volatile ld_ci = vm.co->ci;
   uint32_t volatile ld_top = vm.co->stack_top;
-  uint32_t volatile ld_hc = vm.host_calls;
+  uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
   if (setjmp(ld_jb)) {
-    pyl_land_recover(vm, &ld_jb, ld_saved, ld_co, ld_ci, ld_top, ld_hc, pause_d0);
+    pyl_land_recover(vm, &ld_jb, ld_saved, ld_co, ld_ci, ld_top, entry_roots_n, pause_d0);
     yyjson_doc_free(doc);
     pyl_throw(vm, vm.err);
   }
@@ -1897,7 +1885,7 @@ static Value gc_stats(VM& vm, uint32_t args_base, int nargs, Dict*) {
   dict_set_str(vm, d, pyl_str_c(vm, "phase"),
            pyl_int(vm, vm.gc.phase));
   dict_set_str(vm, d, pyl_str_c(vm, "gray"), pyl_int(vm, vm.gc.gray_n));
-  dict_set_str(vm, d, pyl_str_c(vm, "keep"), pyl_int(vm, vm.keep_n));
+  dict_set_str(vm, d, pyl_str_c(vm, "roots"), pyl_int(vm, vm.co->roots_n));
   return v_ptrv(d);
 }
 static Value gc_stress_on(VM& vm, uint32_t args_base, int nargs, Dict*) {

@@ -97,8 +97,7 @@ struct LruSlotRollback {
 Value lru_call(VM& vm, uint32_t func_idx, int nargs, Dict* kw) {
   LruCache* c = (LruCache*)v_ptr(vm.co->stack[func_idx]);
   Value key = lru_make_key(vm, func_idx + 1, nargs, kw, c->typed != 0);
-  gc_keep_push(vm, v_ptr(key));  // 键元组跨 map 插入分配窗（实例键 __hash__ 可重入）
-  KeepRelease kr(vm);            // 本调用收尾放掉键（wrapper 自身经栈根）
+  PinGuard pkey(vm, key);        // 键元组跨 map 插入分配窗（实例键 __hash__ 可重入）
   Value out;
   if (dict_get(vm, c->map, key, &out)) {
     int64_t slot;
@@ -114,7 +113,7 @@ Value lru_call(VM& vm, uint32_t func_idx, int nargs, Dict* kw) {
   if (c->maxsize == 0)  // maxsize=0：CPython 不缓存任何结果（旧版总会留下 1 项）
     return pyl_call_kw(vm, c->fn, vm.co->stack + func_idx + 1, (uint32_t)nargs, kw);
   Value r = pyl_call_kw(vm, c->fn, vm.co->stack + func_idx + 1, (uint32_t)nargs, kw);
-  if (v_is_ptr(r)) gc_keep_push(vm, v_ptr(r));  // 结果跨下方 map 插入窗
+  PinGuard pr(vm, r);  // 结果跨下方 map 插入窗
   {
     // 递归重入同键：内层调用已把同键槽位写入 map；外层再插会覆盖槽下标，
     // 旧槽滞留链表（count 失真、淘汰链损坏）。检测到即直接返回外层结果。
@@ -125,7 +124,7 @@ Value lru_call(VM& vm, uint32_t func_idx, int nargs, Dict* kw) {
   if (c->maxsize >= 0 && c->count >= (uint64_t)c->maxsize && c->head >= 0) {
     int32_t victim = c->head;
     Value vkey = c->slots[victim].key;
-    if (v_is_ptr(vkey)) gc_keep_push(vm, v_ptr(vkey));
+    PinGuard pvkey(vm, vkey);
     lru_unlink(c, victim);
     c->slots[victim].key = c->slots[victim].val = VAL_UNDEF;
     c->slots[victim].prev = -1;

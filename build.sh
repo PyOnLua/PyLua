@@ -38,6 +38,10 @@ if [ "$MODE" = "trace" ]; then OPT="-O1 -g -DPYLUA_APICHECK -DPYL_VM_TRACE"; fi 
 if [ "$MODE" = "check" ]; then  # 静态检查档（2026-11-23 计划 L4）：只跑 trav_check 不编译
   python tools/trav_check.py || exit 1
   echo "== check: trav_check PASS =="
+  # safepoint 白名单（newvm 精确根轮）：gc_check 只许在 gc.cpp；gc_safepoint 只许
+  # 在 gc.cpp / vm.cpp（OP_SAFEPOINT、调用点、回边 poll）；native 长循环用 pyl_gc_poll。
+  python -X utf8 tools/safepoint_check.py || exit 1
+  echo "== check: safepoint_check PASS =="
   # 指针卫生门禁（2026-11-23 审计修复轮）：P1 释放后未置空仍引用 / P3 alloc_fn
   # 覆写旧指针 → FAIL；P2 成员无 NSDMI 仅提示（GC 结构体走构造点人工审计约定）
   python tools/check_ptr_hygiene.py || exit 1

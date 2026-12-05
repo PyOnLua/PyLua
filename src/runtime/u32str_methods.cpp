@@ -305,7 +305,6 @@ static Value m_u32_join(VM& vm, uint32_t args_base, int nargs, Dict*) {
   bool first = true;
   Value item;
   while (true) {
-    KeepRelease kr(vm);
     if (!ig.next(&item)) break;
     Value piece;
     if (v_is_u32str(item)) {

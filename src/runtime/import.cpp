@@ -476,10 +476,10 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
   Coroutine* volatile entry_co = vm.co;
   CallInfo* volatile entry_ci = vm.co->ci;
   uint32_t volatile entry_top = vm.co->stack_top;
-  uint32_t volatile host_calls0 = vm.host_calls;
+  uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位
   if (setjmp(jb)) {
-    pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, host_calls0, pause_d0);
+    pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0);
     Value cur;
     // 仅当缓存里仍是本模块时才摘（模块体里可能已被替换或删除）
     if (dict_get_str(vm, vm.modules, name, &cur) && v_is_ptr(cur) && v_ptr(cur) == (GCObject*)m)

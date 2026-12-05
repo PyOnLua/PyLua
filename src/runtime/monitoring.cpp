@@ -390,7 +390,6 @@ static bool mon_dispatch(VM& vm, MonEvent ev, Proto* p, CallInfo* ci,
   Value codev = VAL_NONE;
   bool code_ready = false;
   for (int t = 0; t < MON_TOOL_COUNT; t++) {
-    KeepRelease kr(vm);  // 每轮回调后本层临时根可放（codev 已入 code_cache）
     if (!tool_enabled(vm, m, t, (int)ev, p, off)) continue;
     if (m->in_cb_mask & (1u << t)) continue;
     bool is_trace = (t == 3), is_prof = (t == 4);

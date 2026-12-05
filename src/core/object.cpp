@@ -116,9 +116,8 @@ List* pyl_new_list_tmp(VM& vm) {
   return l;
 }
 List* pyl_new_list(VM& vm) {
-  List* l = pyl_new_list_tmp(vm);
-  gc_keep_push(vm, (GCObject*)l);
-  return l;
+  // 精确根：返回未根对象；调用方写入扫描区/HandleScope 后才能跨 safepoint。
+  return pyl_new_list_tmp(vm);
 }
 void list_push(VM& vm, List* l, Value v) {
   if (l->size == l->cap) {
@@ -177,9 +176,8 @@ Dict* pyl_new_dict_tmp(VM& vm) {
   return d;
 }
 Dict* pyl_new_dict(VM& vm) {
-  Dict* d = pyl_new_dict_tmp(vm);
-  gc_keep_push(vm, (GCObject*)d);
-  return d;
+  // 精确根：返回未根对象（见 pyl_new_list）。
+  return pyl_new_dict_tmp(vm);
 }
 Range* pyl_new_range(VM& vm, int64_t a, int64_t b, int64_t step) {
   if (step == 0) pyl_error(vm, EXC_VALUE, "range() arg 3 must not be zero");
@@ -214,9 +212,8 @@ Set* pyl_new_set_tmp(VM& vm, bool frozen) {
   return s;
 }
 Set* pyl_new_set(VM& vm, bool frozen) {
-  Set* s = pyl_new_set_tmp(vm, frozen);
-  gc_keep_push(vm, (GCObject*)s);
-  return s;
+  // 精确根：返回未根对象（见 pyl_new_list）。
+  return pyl_new_set_tmp(vm, frozen);
 }
 bool set_add(VM& vm, Set* s, Value v) {
   if (s->frozen)
@@ -4201,7 +4198,6 @@ static void list_assign_slice(VM& vm, List* l, Slice* sl, Value val) {
     IterGuard ig(vm, val);
     Value out;
     while (true) {
-      KeepRelease kr(vm);
       if (!ig.next(&out)) break;
       list_push(vm, vals, out);
     }
@@ -4286,7 +4282,6 @@ static void bytearray_assign_slice(VM& vm, ByteArray* b, Slice* sl, Value val) {
       IterGuard ig(vm, val);
       Value out;
       while (true) {
-        KeepRelease kr(vm);
         if (!ig.next(&out)) break;
         int64_t bv;
         if (!v_as_int64(vm, out, &bv) || bv < 0 || bv > 255)
@@ -4616,7 +4611,6 @@ static void arr_assign_slice_impl(VM& vm, Array* a, Slice* sl, Value val) {
     IterGuard ig(vm, val);
     Value out;
     while (true) {
-      KeepRelease kr(vm);
       if (!ig.next(&out)) break;
       list_push(vm, src, out);
     }
@@ -5244,7 +5238,6 @@ bool pyl_contains(VM& vm, Value item, Value container) {
       case T_ARRAY: {
         Array* a = (Array*)o;
         for (uint32_t i = 0; i < a->size; i++) {
-          KeepRelease kr(vm);  // R19：元素装箱/pyl_eq 可重入分配（水位在本轮取值之前）
           if (arr_elem_eq(vm, a, i, item)) return true;
         }
         return false;
@@ -5295,7 +5288,6 @@ bool pyl_contains(VM& vm, Value item, Value container) {
   IterGuard ig(vm, container);
   Value out;
   while (true) {
-    KeepRelease kr(vm);
     if (!ig.next(&out)) break;
     if (pyl_eq(vm, out, item)) return true;
   }
