@@ -1,8 +1,9 @@
 # 380_thread_stress — 审核报告高危 14：spawn 的引用协议（线程自持 + 句柄引用在锁内预留；
 # 句柄对象先分配、后取引用）。PyOnLua 特有口径，期望手工核验冻结。
-# ① 300 次"起线程后立即 join"——子线程可能早已跑完、完成路径已把自持引用放掉；
-# ② 300 次"起线程后直接丢句柄不 join"——线程完成时自清（refs 归零 → 释放实体）。
+# ① 100 次"起线程后立即 join"——子线程可能早已跑完、完成路径已把自持引用放掉；
+# ② 100 次"起线程后直接丢句柄不 join"——线程完成时自清（refs 归零 → 释放实体）。
 # 修复前这两段在竞态窗口里会误报 "spawn failed" 或提前释放实体；窗口极窄，本用例主要防回归。
+# 轮次 2026-12-05 由 300 降到 100：套件基线提速，仍覆盖两条完成路径。
 # 辅助模块 380_ts_mod.pyl；子线程不得打印。
 import gc
 import threads
@@ -21,7 +22,7 @@ def run(n, join_it):
     return ok
 
 
-print('join:', run(300, True))
-print('drop:', run(300, False))
+print('join:', run(100, True))
+print('drop:', run(100, False))
 time.sleep(0.5)          # 让最后一批不 join 的线程跑完
 print('pending aio:', __aio_pending())

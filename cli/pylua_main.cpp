@@ -5,6 +5,7 @@
 #include "core/fs_path.h"
 #include <cstring>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -87,8 +88,30 @@ static int run_suite(const char* dir) {
     return 2;
   }
   std::sort(files.begin(), files.end());
+  // 分片并行（2026-12-05）：PYLUA_SUITE_SHARD=i/n 只跑 file_index % n == i 的用例。
+  // 每个 shard 是独立进程，VM/线程/环境互不影响；用例数按文件下标均衡。
+  int shard = 0, shards = 1;
+  if (const char* sh = getenv("PYLUA_SUITE_SHARD")) {
+    int si = 0, sn = 0;
+    if (sscanf(sh, "%d/%d", &si, &sn) == 2 && sn > 0 && si >= 0 && si < sn) {
+      shard = si;
+      shards = sn;
+    }
+  }
+  std::error_code cwd_ec;
+  fs::path cwd0 = fs::current_path(cwd_ec);  // 每个用例结束恢复 CWD（chdir 用例不得污染后续）
+  const char* only_env = getenv("PYLUA_SUITE_ONLY");   // 只跑文件名含该子串的用例（调试/并行分流）
+  const char* skip_env = getenv("PYLUA_SUITE_SKIP");   // 跳过文件名含该子串的用例
   int pass = 0, fail = 0, helpers = 0;
-  for (auto& f : files) {
+  for (size_t fi = 0; fi < files.size(); fi++) {
+    if (shards > 1 && (int)(fi % (size_t)shards) != shard) continue;
+    auto& f = files[fi];
+    {
+      size_t sl = f.find_last_of("/\\");
+      const char* base = sl == std::string::npos ? f.c_str() : f.c_str() + sl + 1;
+      if (only_env && *only_env && !strstr(base, only_env)) continue;
+      if (skip_env && *skip_env && strstr(base, skip_env)) continue;
+    }
     std::string outpath = f.substr(0, f.size() - 4) + ".out";
     if (!fs::is_regular_file(outpath, ec)) {  // 辅助模块
       helpers++;
@@ -136,8 +159,16 @@ static int run_suite(const char* dir) {
     free(expect);
     vm_destroy(vm);
     pyl_threads_shutdown(true);  // threads（v0.10）：join 未收尾线程，防输出串扰后续用例
+    if (!cwd_ec) {  // 恢复用例前的 CWD（476 等 chdir 用例）
+      std::error_code rec;
+      fs::current_path(cwd0, rec);
+    }
   }
-  printf("== suite: %d passed, %d failed, %d helper modules skipped ==\n", pass, fail, helpers);
+  if (shards > 1)
+    printf("== suite[%d/%d]: %d passed, %d failed, %d helper modules skipped ==\n", shard, shards,
+           pass, fail, helpers);
+  else
+    printf("== suite: %d passed, %d failed, %d helper modules skipped ==\n", pass, fail, helpers);
   return fail ? 1 : 0;
 }
 

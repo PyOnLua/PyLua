@@ -1417,7 +1417,7 @@ static void test_root_scope() {
       int64_t n = -1;
       return v_as_int64(*vm, nv, &n) ? (long)n : -2;
     };
-    uint32_t wm0 = vm->co->stack_top;
+    uint32_t r0 = vm->co->roots_n;
 
     // ① 变长 keep：fresh 对象只存作用域槽，其间重入脚本并做全量回收——必须存活
     {
@@ -1428,11 +1428,11 @@ static void test_root_scope() {
         boxes[i] = pyl_call(*vm, mkbox, args, 1);  // 返回值仅存 C 局部 → 立刻进作用域
         s.keep(boxes[i]);
       }
-      CHECK(vm->co->stack_top == wm0 + 8);
+      CHECK(vm->co->roots_n == r0 + 8);
       gc_full(*vm);  // 只剩作用域槽在保活
       for (int i = 0; i < 8; i++) CHECK(box_n(boxes[i]) == i);
     }
-    CHECK(vm->co->stack_top == wm0);  // 作用域退出：整段回收
+    CHECK(vm->co->roots_n == r0);  // 作用域退出：整段回收
 
     // ② 累加器槽：每轮重入后换值不换槽；末值只存该槽，全量回收后仍可读
     {
@@ -1444,25 +1444,25 @@ static void test_root_scope() {
         Value r = pyl_call(*vm, nextbox, a2, 1);
         s.set(acc, r);
       }
-      CHECK(vm->co->stack_top == wm0 + 1);
+      CHECK(vm->co->roots_n == r0 + 1);
       gc_full(*vm);
       CHECK(box_n(s.get(acc)) == 5);
     }
-    CHECK(vm->co->stack_top == wm0);
+    CHECK(vm->co->roots_n == r0);
 
-    // ③ 栈扩容搬迁：作用域内把栈撑大（整块搬迁）后水位与回收仍按槽下标成立
+    // ③ 根槽数组扩容：作用域内把 roots 容量撑大（整块搬迁）后水位与回收仍按槽下标成立
     {
-      uint32_t size0 = vm->co->stacksize;
+      uint32_t cap0 = vm->co->roots_cap;
       RootScope s(*vm);
       int n = 0;
-      while (vm->co->stacksize == size0 && n < (1 << 20)) {
+      while (vm->co->roots_cap == cap0 && n < (1 << 20)) {
         s.keep(VAL_NONE);
         n++;
       }
-      CHECK(vm->co->stacksize > size0);  // 确实触发了扩容
-      CHECK(vm->co->stack_top == wm0 + (uint32_t)n);
+      CHECK(vm->co->roots_cap > cap0);  // 确实触发了扩容
+      CHECK(vm->co->roots_n == r0 + (uint32_t)n);
     }
-    CHECK(vm->co->stack_top == wm0);
+    CHECK(vm->co->roots_n == r0);
   }
   vm_destroy(vm);
   mark("[rscope] done\n");
@@ -1480,8 +1480,9 @@ static uint32_t kt_count_objects(VM& vm) {
 // ① 无根跨重入：out / 迭代器产出 / 调用返回值都只存在于 C 局部；每轮调一次 storm
 //（脚本里开 gc.stress——每个安全点全量回收）
 static Value kt_win_iter(VM& vm, Value gen, Value storm) {
-  List* out = pyl_new_list(vm);
+  Rooted<List*> out(vm, pyl_new_list(vm));  // ABI v7：跨 pyl_call 重入必须显式挂根
   Value it = pyl_getiter(vm, gen);
+  PinGuard pit(vm, it);                     // 迭代器跨 __next__ 重入
   Value v;
   while (pyl_iternext(vm, it, &v)) {
     list_push(vm, out, v);
@@ -1494,6 +1495,7 @@ static Value kt_win_iter(VM& vm, Value gen, Value storm) {
 // ② 返回值收养：mk() 交回的新对象别处不存，跨 storm 的重入与全量回收后还要能读
 static Value kt_win_adopt(VM& vm, Value mk, Value storm) {
   Value r = pyl_call(vm, mk, nullptr, 0);
+  PinGuard pr(vm, r);  // ABI v7：返回值不自动入根，跨下一次重入须显式钉住
   Value sargs[1] = {VAL_NONE};
   Value s = pyl_call(vm, storm, sargs, 1);
   (void)s;
@@ -1503,22 +1505,21 @@ static Value kt_win_adopt(VM& vm, Value mk, Value storm) {
   if (!in->attrs || !dict_get(vm, in->attrs, v_ptrv(pyl_str_c(vm, "n")), &n)) return pyl_int(vm, -2);
   return n;
 }
-// ③ KeepRelease：作用域内建的 100 个 List 入表；作用域结束表长回到水位，随后的全量回收
-// 把它们收走。本 native 经 pyl_call_kw 的 precall 直接跑（host_calls ≥ 1）——不是纯宿主层，
-// gc_full 不会顺手清表，所以它们被收走只能是因为 KeepRelease 放掉了表项。
-// 返回值三位：百位=作用域内 100 项在表，十位=作用域结束回到水位，个位=全量回收后对象数复原
+// ③ RootScope：作用域内建 100 个 List 并逐个挂根；作用域结束水位回到入口，随后的全量回收
+// 把它们收走（ABI v7：分配不自动入根，跨 safepoint 必须显式 keep）。
+// 返回值三位：百位=作用域内 100 项在根区，十位=作用域结束回到水位，个位=全量回收后对象数复原
 static Value kt_win_release(VM& vm, Value a, Value b) {
   (void)a; (void)b;
-  gc_full(vm);  // 先把此前各段留下的浮动对象收走，再取基线（host_calls ≥ 1：这里不是纯宿主层，表不会被清）
-  uint32_t km = gc_keep_mark(vm);
+  gc_full(vm);
   uint32_t n0 = kt_count_objects(vm);
+  uint32_t r0 = vm.co->roots_n;
   int in_scope = 0, back = 0, collected = 0;
   {
-    KeepRelease kr(vm);
-    for (int i = 0; i < 100; i++) pyl_new_list(vm);
-    in_scope = (vm.keep_n == km + 100);
+    RootScope scope(vm);
+    for (int i = 0; i < 100; i++) scope.keep(v_ptrv(pyl_new_list(vm)));
+    in_scope = (vm.co->roots_n == r0 + 100);
   }
-  back = (vm.keep_n == km);
+  back = (vm.co->roots_n == r0);
   gc_full(vm);
   collected = (kt_count_objects(vm) == n0);
   return pyl_int(vm, in_scope * 100 + back * 10 + collected);
@@ -1530,26 +1531,26 @@ static void kt_oom_fn(VM& vm, void* ud) {
 }
 static void test_keep_table() {
   mark("[ktab] enter\n");
-  // ---- 入表 / _tmp 不入表 / 纯宿主层清表 ----
+  // ---- 分配不自动入根 / _tmp 同义 / 无根对象可被全量回收 ----
   {
     VM* vm = vm_create();
-    gc_full(*vm);  // 先把引导期的浮动对象收走，再取基线
-    uint32_t n0 = kt_count_objects(*vm), k0 = vm->keep_n;
-    CHECK(k0 == 0);
-    List* a = pyl_new_list(*vm);
-    CHECK(vm->keep_n == k0 + 1);                // 创建即入表
-    List* t = pyl_new_list_tmp(*vm);
-    (void)a; (void)t;
-    CHECK(vm->keep_n == k0 + 1);                // _tmp 不入表
+    gc_full(*vm);
+    uint32_t n0 = kt_count_objects(*vm), r0 = vm->co->roots_n;
+    CHECK(r0 == 0);
+    pyl_new_list(*vm);
+    CHECK(vm->co->roots_n == r0);               // ABI v7：分配不自动入根
+    pyl_new_list_tmp(*vm);
+    CHECK(vm->co->roots_n == r0);               // _tmp 与普通分配同义
     List* raw = (List*)gc_alloc_tmp(*vm, T_LIST, sizeof(List));
     raw->items = nullptr; raw->size = raw->cap = 0;
-    CHECK(vm->keep_n == k0 + 1);                // gc_alloc_tmp 不入表
-    gc_full(*vm);  // 纯宿主层：回收入口先清表——三个无根对象照旧被收走，与接入前一致
-    CHECK(vm->keep_n == 0);
-    CHECK(kt_count_objects(*vm) == n0);
+    CHECK(vm->co->roots_n == r0);
+    gc_full(*vm);
+    CHECK(vm->co->roots_n == r0);
+    CHECK(kt_count_objects(*vm) == n0);         // 无根对象被回收
     vm_destroy(vm);
   }
-  // ---- 保活表扩容失败：抛预置 MemoryError，表状态不变，重试可成功 ----
+  // ---- 保活表扩容失败：keep 表已随 ABI v7 精确根移除；根槽扩容 OOM 回归由阶段 6 补 ----
+#if 0
   {
     FailAlloc fa; fa.fail = 0;
     VM* vm = vm_create(fa_alloc, &fa);
@@ -1569,7 +1570,8 @@ static void test_keep_table() {
     CHECK(ok != nullptr && vm->keep_cap == cap0 * 2 && vm->keep_n == cap0 + 1);
     vm_destroy(vm);
   }
-  // ---- native 调用窗：保活表是唯一的根 ----
+#endif
+  // ---- native 调用窗：精确根是唯一的根 ----
   // 注册进内建表（def_native），在 C 层经 pyl_pcall 直接调用——走的是"宿主直接调 native"这条
   // 路径（host_calls ≥ 1）：纯宿主层清表不能在 native 调用窗里发生
   {
@@ -1637,7 +1639,7 @@ static void test_keep_table() {
     CHECK(v_as_int64(evm, rel, &rv) && rv == 111);
     // ④ 最外层实例清表：脚本跑完回到宿主层，表里不积累（末语句是 CALL，指令尾已截到 0）
     CHECK(eng.run_source("total = sum(len(str(i)) for i in range(2000))\n") == 0);
-    CHECK(evm.keep_n == 0);
+    CHECK(evm.co->roots_n == 0);
   }
   mark("[ktab] done\n");
 }

@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# 并行跑一致性 suite：每个 shard 是独立 pylua 进程，按 PYLUA_SUITE_SHARD=i/n 分片。
+# 用法：JOBS=4 tools/run_suite_parallel.sh [tests/suite]
+# 退出码：任一 shard 失败/crash → 1。
+set -u
+cd "$(dirname "$0")/.." || exit 1
+# 并行 shard 共享 build/Lib：关闭邻位 .plc 缓存写，避免多进程同时编译/写同一缓存文件。
+export PYLUA_NO_PLC_CACHE=1
+# 300_plccache 本身测缓存写入，分片时跳过，末尾以缓存开启串行单跑。
+export PYLUA_SUITE_SKIP=300_plccache
+SUITE="${1:-tests/suite}"
+JOBS="${JOBS:-4}"
+if [ -x ./build/pylua.exe ]; then BIN=./build/pylua.exe; else BIN=./build/pylua; fi
+if [ ! -x "$BIN" ]; then
+  echo "missing $BIN (build first: ./build.sh release)" >&2
+  exit 2
+fi
+case "$JOBS" in
+  ''|*[!0-9]*) echo "JOBS must be a positive integer" >&2; exit 2 ;;
+esac
+if [ "$JOBS" -lt 1 ]; then echo "JOBS must be >= 1" >&2; exit 2; fi
+
+LOG_DIR=build/suite_parallel
+mkdir -p "$LOG_DIR"
+rm -f "$LOG_DIR"/shard_*.log
+pids=""
+for i in $(seq 0 $((JOBS - 1))); do
+  PYLUA_SUITE_SHARD="$i/$JOBS" "$BIN" --test-suite "$SUITE" > "$LOG_DIR/shard_$i.log" 2>&1 &
+  pids="$pids $!"
+done
+rc=0
+for p in $pids; do
+  if ! wait "$p"; then rc=1; fi
+done
+# 缓存专项：缓存写必须开启，且不能在分片里与其它进程抢同一文件。
+unset PYLUA_NO_PLC_CACHE
+unset PYLUA_SUITE_SKIP
+PYLUA_SUITE_ONLY=300_plccache "$BIN" --test-suite "$SUITE" > "$LOG_DIR/plccache.log" 2>&1 || rc=1
+echo "== shard summaries =="
+grep -h '^== suite' "$LOG_DIR"/shard_*.log "$LOG_DIR/plccache.log" || echo "(missing summary — a shard may have crashed)"
+echo "== failures =="
+grep -h '^FAIL' "$LOG_DIR"/shard_*.log "$LOG_DIR/plccache.log" || echo "(none)"
+awk -v jobs="$JOBS" '$1 == "==" && $2 ~ /^suite/ { p += $3; f += $5; h += $7 } END { printf "== parallel suite: %d passed, %d failed, %d helpers (jobs=%d) ==\n", p, f, h, jobs }' \
+  "$LOG_DIR"/shard_*.log "$LOG_DIR/plccache.log"
+exit "$rc"

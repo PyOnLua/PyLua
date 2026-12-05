@@ -74,7 +74,7 @@ print(attempt(lambda: sum(outer(3))))
 print(sum(gen(100)), len(list(map(lambda x: x + 1, gen(100)))))
 if stress:
     gc.stats()
-k = gc.stats()['keep'] if stress else 0
+k = gc.stats()['roots'] if stress else 0
 print(k <= 2)
 if stress:
     gc.stress_off()
