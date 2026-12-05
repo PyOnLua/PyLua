@@ -194,7 +194,7 @@ class HTTPSServer(HTTPServer):
 
     def _create_context(self):
         """Create a secure SSL context."""
-        context = self.ssl.create_default_context(self.ssl.Purpose.CLIENT_AUTH)
+        context = self.ssl.SSLContext(self.ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(self.certfile, self.keyfile, self.password)
         context.set_alpn_protocols(self.alpn_protocols)
         return context

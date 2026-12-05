@@ -1,0 +1,6 @@
+wiring 2 True 1
+purpose <Purpose.SERVER_AUTH> <Purpose.CLIENT_AUTH>
+good b'echo:x'
+untrusted SSLError
+badhost SSLError
+done

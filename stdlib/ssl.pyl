@@ -85,6 +85,19 @@ class VerifyMode:
     CERT_REQUIRED = 2
 
 
+class _Purpose:
+    def __init__(self, name):
+        self.name = name
+
+    def __repr__(self):
+        return '<Purpose.%s>' % self.name
+
+
+class Purpose:
+    SERVER_AUTH = _Purpose('SERVER_AUTH')
+    CLIENT_AUTH = _Purpose('CLIENT_AUTH')
+
+
 class SSLError(OSError):
     pass
 
@@ -133,15 +146,73 @@ class SSLContext:
     def __init__(self, protocol=PROTOCOL_TLS):
         self.protocol = protocol
         self._server_side = protocol == PROTOCOL_TLS_SERVER
+        # CPython：TLS_CLIENT 默认 CERT_REQUIRED + check_hostname；其它协议默认 NONE。
+        self._verify_mode = CERT_REQUIRED if protocol == PROTOCOL_TLS_CLIENT else CERT_NONE
+        self._check_hostname = protocol == PROTOCOL_TLS_CLIENT
+        self._min_version = TLSVersion.MINIMUM_SUPPORTED
+        self._max_version = TLSVersion.MAXIMUM_SUPPORTED
         self._ctx = _ssl.ctx_new(1 if self._server_side else 0)
-        self.verify_mode = CERT_NONE
-        self.check_hostname = False
-        self.minimum_version = TLSVersion.MINIMUM_SUPPORTED
-        self.maximum_version = TLSVersion.MAXIMUM_SUPPORTED
+        self._apply_verify()
         self.options = 0
         self.hostname_checks_common_name = True
         self.post_handshake_auth = None
         self._alpn = None
+
+    def _apply_verify(self):
+        """Python CERT_* → OpenSSL SSL_VERIFY_*（两者数值不同）。"""
+        if self._ctx is None:
+            return
+        if self._verify_mode == CERT_NONE:
+            mode = 0
+        else:
+            mode = 1  # SSL_VERIFY_PEER
+            if self._server_side and self._verify_mode == CERT_REQUIRED:
+                mode |= 2  # SSL_VERIFY_FAIL_IF_NO_PEER_CERT
+        self._ctx.set_verify(mode)
+
+    @property
+    def verify_mode(self):
+        return self._verify_mode
+
+    @verify_mode.setter
+    def verify_mode(self, mode):
+        if mode not in (CERT_NONE, CERT_OPTIONAL, CERT_REQUIRED):
+            raise ValueError('invalid verify_mode')
+        if mode == CERT_NONE and self._check_hostname:
+            raise ValueError('Cannot set verify_mode to CERT_NONE when check_hostname is enabled.')
+        self._verify_mode = mode
+        self._apply_verify()
+
+    @property
+    def check_hostname(self):
+        return self._check_hostname
+
+    @check_hostname.setter
+    def check_hostname(self, value):
+        value = bool(value)
+        if value and self._verify_mode == CERT_NONE:
+            raise ValueError('Cannot set check_hostname to True when verify_mode is CERT_NONE')
+        self._check_hostname = value
+
+    @property
+    def minimum_version(self):
+        return self._min_version
+
+    @minimum_version.setter
+    def minimum_version(self, value):
+        self._min_version = value
+        if self._ctx is not None:
+            self._ctx.set_min_version(0 if value == TLSVersion.MINIMUM_SUPPORTED else value)
+
+    @property
+    def maximum_version(self):
+        return self._max_version
+
+    @maximum_version.setter
+    def maximum_version(self, value):
+        self._max_version = value
+        if self._ctx is not None:
+            self._ctx.set_max_version(0 if value == TLSVersion.MAXIMUM_SUPPORTED else value)
 
     def load_cert_chain(self, certfile, keyfile=None, password=None):
         r = self._ctx.load_cert_chain(certfile, keyfile if keyfile is not None else certfile, password)
@@ -377,10 +448,16 @@ class SSLSocket(_socket.socket):
         return False
 
 
-def create_default_context(purpose=None, cafile=None, capath=None, cadata=None):
-    ctx = SSLContext(PROTOCOL_TLS_CLIENT)
-    ctx.verify_mode = CERT_REQUIRED
-    ctx.check_hostname = True
+def create_default_context(purpose=Purpose.SERVER_AUTH, *, cafile=None, capath=None, cadata=None):
+    if purpose is Purpose.SERVER_AUTH:
+        ctx = SSLContext(PROTOCOL_TLS_CLIENT)
+        ctx.verify_mode = CERT_REQUIRED
+        ctx.check_hostname = True
+    elif purpose is Purpose.CLIENT_AUTH:
+        ctx = SSLContext(PROTOCOL_TLS_SERVER)
+        ctx.verify_mode = CERT_REQUIRED
+    else:
+        raise ValueError('invalid purpose')
     if cafile or capath or cadata:
         ctx.load_verify_locations(cafile, capath, cadata)
     else:
