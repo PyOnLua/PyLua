@@ -601,6 +601,11 @@ struct GC {
   uint8_t nrs_promote_all;       // 本轮 young 收集：所有可达对象直接晋升
   uint8_t copy_promote;          // 正在扫描晋升对象：子对象跟随晋升
   uint8_t copy_need_rem;         // 晋升对象仍持幼年子引用：需登记记忆集
+  uint8_t copy_allowed;          // 本次 minor 允许搬迁（exec_depth<=1 且无 native 帧）
+  uint16_t exec_depth;           // pylV_execute 嵌套深度（顶层脚本=1；用户回调=2）
+  uint16_t native_block;         // 正在执行 native 函数/插件回调：禁止搬迁
+  uint16_t move_freeze;          // C++ 引导/宿主临界段：只收集不搬迁
+  uint8_t force_move;            // full GC 显式强制搬迁（STW；调用方须遵守精确根契约）
   uint32_t nrs_moved;            // 累计复制到 to-space 次数
   uint32_t nrs_promoted;         // 累计晋升次数
   GCObject** gray; uint32_t gray_n, gray_cap;
@@ -806,6 +811,14 @@ struct VM {
 };
 
 // ---- 核心 API（对象构造 / 值语义） ----
+// native 函数/插件回调执行期禁止搬迁（长跳转跳过析构时计数泄漏只会更保守，安全）。
+struct GcNativeBlock {
+  GC* g;
+  explicit GcNativeBlock(VM& vm) : g(&vm.gc) { g->native_block++; }
+  ~GcNativeBlock() { if (g->native_block) g->native_block--; }
+  GcNativeBlock(const GcNativeBlock&) = delete;
+  GcNativeBlock& operator=(const GcNativeBlock&) = delete;
+};
 VM*   vm_create(void* (*alloc_fn)(void*, void*, size_t, size_t) = nullptr, void* alloc_ud = nullptr);
 void  vm_destroy(VM* vm);
 // NotImplemented 判定：dunder 返回值是否为 NotImplemented 单例（prelude 未跑恒假）
@@ -813,6 +826,7 @@ inline bool v_is_notimpl(VM& vm, Value v) { return v_is_ptr(vm.not_impl) && v ==
 void  vm_bootstrap(VM& vm);                    // 方法表 + 标准库 + prelude（runtime.cpp）
 void* gc_alloc(VM& vm, TypeTag tt, size_t size);        // 未根分配：产物必须写入栈槽/HandleScope
 void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size);    // 同 gc_alloc；_tmp 仅表达“立即写回”意图
+void* gc_alloc_old(VM& vm, TypeTag tt, size_t size);    // 非移动老年代出生（长期裸指针缓存对象）
 void  gc_barrier_slow(VM& vm, GCObject* holder, GCObject* child);  // 写屏障慢路径
 inline void gc_barrier(VM& vm, GCObject* holder, Value v) {        // 容器写入屏障（内联快判）
   if (!v_is_ptr(v)) return;
@@ -1003,6 +1017,7 @@ void    list_extend_bulk(VM& vm, List* l, Value src);   // 原位批量追加（
 Tuple*  pyl_new_tuple(VM& vm, const Value* items, uint32_t n);
 Dict*   pyl_new_dict(VM& vm);
 Dict*   pyl_new_dict_tmp(VM& vm);
+Dict*   pyl_new_dict_old(VM& vm);  // 直接落老年代（非移动）：宿主/引擎长期裸 Dict* 缓存
 bool    dict_get(VM& vm, Dict* d, Value k, Value* out);
 int32_t dict_find_index(VM& vm, Dict* d, Value k);
 void    dict_set(VM& vm, Dict* d, Value k, Value v);   // 覆盖或插入（保序）

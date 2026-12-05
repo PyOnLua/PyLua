@@ -192,6 +192,18 @@ Dict* pyl_new_dict(VM& vm) {
   // 精确根：返回未根对象（见 pyl_new_list）。
   return pyl_new_dict_tmp(vm);
 }
+// 非移动老年代 dict：宿主/引擎长期裸 Dict* 缓存（Engine::env_/roots_ 等）。
+Dict* pyl_new_dict_old(VM& vm) {
+  Dict* d = (Dict*)gc_alloc_old(vm, T_DICT, sizeof(Dict));
+  d->entries = nullptr; d->index = nullptr;
+  d->ecap = d->esize = d->elive = d->icap = d->dead = 0;
+  d->head = 0;
+  d->gen = 0;
+  d->version = 0;
+  d->generic = 0;
+  d->key_bloom = 0;
+  return d;
+}
 Range* pyl_new_range(VM& vm, int64_t a, int64_t b, int64_t step) {
   if (step == 0) pyl_error(vm, EXC_VALUE, "range() arg 3 must not be zero");
   Range* r = (Range*)gc_alloc(vm, T_RANGE, sizeof(Range));

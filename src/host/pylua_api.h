@@ -635,7 +635,7 @@ class Engine {
   Dict* env() {
     if (!env_) {
       // 构造到入 env_ 之间只有分配——不是 GC 点，无需挂根
-      Dict* d = pyl_new_dict(*vm_);
+      Dict* d = pyl_new_dict_old(*vm_);  // 非移动：Engine 长期缓存裸 Dict*
       dict_set_str(*vm_, d, pyl_str_c(*vm_, "__name__"),
                v_ptrv(pyl_str_c(*vm_, "__main__")));
       Module* m = (Module*)gc_alloc(*vm_, T_MODULE, sizeof(Module));
@@ -1011,7 +1011,7 @@ class Engine {
       m->name = nullptr;
       m->globals = nullptr;
       m->name = pyl_str_c(*vm_, "__embed_roots__");
-      m->globals = pyl_new_dict(*vm_);
+      m->globals = pyl_new_dict_old(*vm_);  // 非移动：Engine 长期缓存裸 Dict*
       dict_set_str(*vm_, m->globals, m->name, v_ptrv(m->name));
       dict_set_str(*vm_, vm_->modules, m->name, v_ptrv(m));
       roots_ = m->globals;  // 全部可抛点之后才缓存（同 env()）

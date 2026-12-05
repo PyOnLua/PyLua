@@ -163,6 +163,8 @@ static GCObject* gc_copy_nursery(VM& vm, GCObject* o) {
 }
 
 static void gc_mark_value(VM& vm, Value* slot);
+static void gc_minor_impl(VM& vm, bool full);
+static void gc_reset_colors_for_major(VM& vm);
 static void traverse_obj(VM& vm, GCObject* o, bool minor_skip_old);
 static void gc_guard_snapshot(VM& vm);
 static void gc_pf_free(VM& vm, void* p, GCObject* owner);
@@ -185,6 +187,10 @@ static void gc_mark_value(VM& vm, Value* slot) {
   GCObject* o = v_ptr(v);
   if (vm.gc.in_minor) {
     if (gc_in_nursery_from(vm, o)) {
+      if (!vm.gc.copy_allowed) {  // 禁搬周期：只标记，原址保留
+        mark_obj_gray(vm, o);
+        return;
+      }
       GCObject* nw = gc_copy_nursery(vm, o);
       *slot = v_ptrv(nw);
       if (vm.gc.copy_promote && !gc_is_old(nw)) vm.gc.copy_need_rem = 1;
@@ -209,6 +215,10 @@ static inline void gc_mark_obj(VM& vm, T** slot) {
   GCObject* o = (GCObject*)p;
   if (vm.gc.in_minor) {
     if (gc_in_nursery_from(vm, o)) {
+      if (!vm.gc.copy_allowed) {
+        mark_obj_gray(vm, o);
+        return;
+      }
       GCObject* nw = gc_copy_nursery(vm, o);
       *slot = (T*)nw;
       if (vm.gc.copy_promote && !gc_is_old(nw)) vm.gc.copy_need_rem = 1;
@@ -674,8 +684,42 @@ __attribute__((noinline)) static void gc_gray_rescan(VM& vm) {
   }
 }
 
-static bool rem_grow(VM& vm, GCObject*** arr, uint32_t* cap);
-static bool rem_push(VM& vm, GCObject*** arr, uint32_t* n, uint32_t* cap, GCObject* o);
+// APICHECK：propagate 后不得残留 GRAY（未遍历却按“非死白”存活 → 子对象被误收）。
+static void gc_check_gray_clean(VM& vm, const char* where) {
+#ifdef PYLUA_APICHECK
+  if (vm.gc.gray_n) {
+    fprintf(stderr, "[apicheck] %s: gray stack non-empty (%u)\n", where, vm.gc.gray_n);
+    abort();
+  }
+  for (GCObject* o = vm.gc.objects; o; o = o->next)
+    if ((o->marked & 0x3) == GC_GRAY) {
+      fprintf(stderr, "[apicheck] %s: leftover GRAY tt=%u o=%p\n",
+              where, (unsigned)o->tt, (void*)o);
+      abort();
+    }
+  if (vm.gc.nrs[0]) {
+    for (int s = 0; s < 2; s++) {
+      uint8_t* p = vm.gc.nrs[s];
+      uint8_t* end = p + vm.gc.nrs_used[s];
+      while (p < end) {
+        GCObject* o = (GCObject*)p;
+        uint32_t sz = o->size;
+        if (sz < sizeof(GCObject)) break;
+        p += ((size_t)sz + 15u) & ~(size_t)15u;
+        if ((o->marked & 0x3) == GC_GRAY) {
+          fprintf(stderr, "[apicheck] %s: leftover nursery GRAY tt=%u o=%p\n",
+                  where, (unsigned)o->tt, (void*)o);
+          abort();
+        }
+      }
+    }
+  }
+#else
+  (void)vm; (void)where;
+#endif
+}
+
+static bool rem_grow(VM& vm, GCObject*** arr, uint32_t* cap);static bool rem_push(VM& vm, GCObject*** arr, uint32_t* n, uint32_t* cap, GCObject* o);
 // 晋升对象仍持幼年引用：加入记忆集（TOUCHED 双缓冲与 sweep_young 同型）。
 static void gc_register_old_young(VM& vm, GCObject* holder) {
   if (!gc_is_old(holder)) return;
@@ -996,6 +1040,14 @@ static void major_finish(VM& vm);
 // 先把可达者标黑，再翻白把未着色的旧白统一判死，垃圾当轮收掉。
 static bool major_start(VM& vm) {
   GC& g = vm.gc;
+  // 增量 major 期间不再分配 nursery（见 gc_alloc），入口先把现存 nursery 晋升干净，
+  // 否则 major 的 sweep_full 会把幼年 holder 提为 OLD 而留下未登记的 OLD→nursery 边。
+  if (g.nrs[0] && g.nrs_used[g.nrs_active]) {
+    g.force_move++;
+    gc_minor_impl(vm, true);
+    g.force_move--;
+    gc_reset_colors_for_major(vm);
+  }
   if (!gc_gray_ready(vm)) return false;
   g.gray_n = 0;
   gc_mark_roots(vm, false);
@@ -1010,6 +1062,7 @@ static void major_atomic(VM& vm) {
   for (Upvalue* u = vm.open_upvals; u; u = u->next_open)
     if (u->slot) gc_mark_value(vm, u->slot);
   propagate_all(vm, false);
+  gc_check_gray_clean(vm, "major_atomic");
   // 可达子图已全部标黑后翻白：此后 g_other 才是本轮死色。sweep_full 依赖该顺序，
   // gc_clear_weakrefs / gc_prepare_finalizers 也必须在翻白之后才能正确判死。
   vm.gc.current_white ^= 1;
@@ -1108,6 +1161,22 @@ static void gc_nursery_finish(VM& vm) {
   g.nrs_bytes = have;
 }
 
+// 非搬迁周期：nursery 原址保留，只把标记色复位供下轮使用（死亡对象留在原地）。
+static void gc_nursery_reset_colors(VM& vm) {
+  GC& g = vm.gc;
+  if (!g.nrs[0]) return;
+  uint8_t* p = g.nrs[g.nrs_active];
+  uint8_t* end = p + g.nrs_used[g.nrs_active];
+  while (p < end) {
+    GCObject* o = (GCObject*)p;
+    uint32_t sz = o->size;
+    if (sz < sizeof(GCObject)) break;
+    p += ((size_t)sz + 15u) & ~(size_t)15u;
+    o->marked = (uint16_t)((o->marked &
+        ~(uint16_t)(0x3u | GC_COPY_PROMOTE | GC_REM_T1 | GC_FORWARDED)) | g_white(vm));
+  }
+}
+
 // vm_destroy 全清：先断开所有 MemView.owner（避免跨片释放顺序），再释放 payload 与两片内存。
 static void gc_nursery_destroy(VM& vm) {
   GC& g = vm.gc;
@@ -1169,6 +1238,31 @@ static void gc_bump_move_epoch(VM& vm) {
   vm.type_dict_epoch = te;
 }
 
+// full GC 的 minor 前置阶段会按“minor 规则”跳 OLD 子对象；若把它的 BLACK/GRAY 颜色带入
+// major，major 会跳过已黑 holder，导致这些 OLD 子对象未被标记而被 sweep。这里把全堆颜色
+// 复位为当前白，让 major 从根完整重标（age/其它位保持）。
+static void gc_reset_colors_for_major(VM& vm) {
+  GC& g = vm.gc;
+  uint16_t w = g_white(vm);
+  for (GCObject* o = g.objects; o; o = o->next)
+    o->marked = (uint16_t)((o->marked & ~(uint16_t)(0x3u | GC_COPY_PROMOTE)) | w);
+  if (g.nrs[0]) {
+    for (int s = 0; s < 2; s++) {
+      uint8_t* p = g.nrs[s];
+      uint8_t* end = p + g.nrs_used[s];
+      while (p < end) {
+        GCObject* o = (GCObject*)p;
+        uint32_t sz = o->size;
+        if (sz < sizeof(GCObject)) break;
+        p += ((size_t)sz + 15u) & ~(size_t)15u;
+        o->marked = (uint16_t)((o->marked & ~(uint16_t)(0x3u | GC_COPY_PROMOTE)) | w);
+      }
+    }
+  }
+  g.gray_n = 0;
+  g.arr_flags &= (uint8_t)~GC_F_GRAY_OVERFLOW;
+}
+
 // 完整 major 周期（一步到位）：stress / gc.collect 语义
 void gc_full(VM& vm) {
   GC& g = vm.gc;
@@ -1193,7 +1287,12 @@ void gc_full(VM& vm) {
     major_atomic(vm);
   }
   // 整程前清空 nursery：所有可达年轻对象晋升，避免 major 清扫只认 objects 链而漏掉 nursery 垃圾。
-  if (g.nrs[0] && g.nrs_used[g.nrs_active]) gc_minor_impl(vm, true);
+  if (g.nrs[0] && g.nrs_used[g.nrs_active]) {
+    g.force_move++;
+    gc_minor_impl(vm, true);
+    g.force_move--;
+    gc_reset_colors_for_major(vm);  // minor 的 BLACK/GRAY 不得带入 major
+  }
   major_start(vm);
   propagate_all(vm, false);
   major_atomic(vm);  // 根重扫 + 掏灰 + 整程清扫 + 收尾（一步到位）
@@ -1233,6 +1332,10 @@ static void gc_minor_impl(VM& vm, bool full) {
   g.nrs_promote_all = full ? 1 : 0;
   g.copy_promote = 0;
   g.copy_need_rem = 0;
+  // 只有顶层脚本执行（exec_depth<=1）且不在 native 帧内才允许搬迁；
+  // 用户回调（exec_depth>=2）/native/插件执行期一律原址标记（GC 仍运行，只延后回收）。
+  g.copy_allowed = ((!g.no_move || g.force_move) && g.move_freeze == 0 &&
+                    (g.force_move || (g.exec_depth <= 1 && g.native_block == 0))) ? 1 : 0;
   gc_mark_roots(vm, true);
   gc_rescan_coroutines(vm, false);  // 弱枚举：全量 traverse 保栈上幼年值，不标本体（防致盲 atomic 过滤）
   // v5/v7：带 mark/mark_slots 的 OLD 插件强制重扫——插件 C 侧写入不经写屏障，可能持幼年值。
@@ -1265,16 +1368,40 @@ static void gc_minor_impl(VM& vm, bool full) {
   }
   g.rem_n = 0;
   propagate_all(vm, false);  // 灰集里可能含 promoted old / to-space 新对象：不按 old 跳过
+  gc_check_gray_clean(vm, "gc_minor");
+  if (full) {
+    // 整程：只做 nursery 收口，不在这里 sweep 幼年。幼年对象交随后 major 的全量标记/清扫，
+    // 避免“minor 依赖记忆集”在全量入口误收未登记的 OLD→幼年边。
+    if (g.copy_allowed) {
+      gc_detach_dead_memviews(vm);
+      gc_nursery_finish(vm);
+    } else {
+      gc_nursery_reset_colors(vm);
+    }
+    if (g.copy_allowed && g.nrs_moved + g.nrs_promoted != moved0) gc_bump_move_epoch(vm);
+    g.in_minor = 0;
+    g.copy_allowed = 0;
+    g.nrs_promote_all = 0;
+    g.copy_promote = 0;
+    g.copy_need_rem = 0;
+    return;
+  }
   gc_clear_dead_stack_slices(vm);  // Lua ② atomic 死区清写（与 major_atomic 同位）
   gc_clear_weakrefs(vm, true);
   gc_prepare_finalizers(vm, true);
-  gc_detach_dead_memviews(vm);  // sweep 前断开死亡视图的导出依赖
-  sweep_young(vm);
-  gc_nursery_finish(vm);        // 释放死 nursery payload、交换 semispace
+  if (g.copy_allowed) {
+    gc_detach_dead_memviews(vm);  // sweep 前断开死亡视图的导出依赖
+    sweep_young(vm);
+    gc_nursery_finish(vm);        // 释放死 nursery payload、交换 semispace
+  } else {
+    sweep_young(vm);              // 非移动幼年仍可正常 mark-sweep
+    gc_nursery_reset_colors(vm);  // nursery 原址保留，仅复位标记色
+  }
   g.total_bytes += g.nrs_bytes;
   g.young_bytes += g.nrs_bytes;
-  if (g.nrs_moved + g.nrs_promoted != moved0) gc_bump_move_epoch(vm);
+  if (g.copy_allowed && g.nrs_moved + g.nrs_promoted != moved0) gc_bump_move_epoch(vm);
   g.in_minor = 0;
+  g.copy_allowed = 0;
   g.nrs_promote_all = 0;
   g.copy_promote = 0;
   g.copy_need_rem = 0;
@@ -1310,8 +1437,11 @@ void gc_check(VM& vm) {
   gc_drain_weak_callbacks(vm);
   prof_sample(vm);
   // 旧只读 mark 插件触发 no_move：先清空已有 nursery（此时插件尚未保存值），之后不再分配。
-  if (g.no_move && g.phase == GCS_PAUSE && g.nrs[0] && g.nrs_used[g.nrs_active])
+  if (g.no_move && g.phase == GCS_PAUSE && g.nrs[0] && g.nrs_used[g.nrs_active]) {
+    g.force_move++;
     gc_minor_impl(vm, true);
+    g.force_move--;
+  }
   if (g.stress) {
     gc_full(vm);  // 压测：安全点做完整回收
     return;
@@ -1439,6 +1569,21 @@ void gc_pool_destroy(VM& vm) {
     pc.free_head = nullptr;
   }
 }
+// 非移动老年代出生：宿主/引擎长期缓存裸 Dict* 等对象用（不参与 semispace）。
+void* gc_alloc_old(VM& vm, TypeTag tt, size_t size) {
+  gc_ensure_registry();
+  GCObject* o = gc_alloc_old_nothrow(vm, tt, size);
+  if (!o) {
+    vm.gc.oom_pending = 1;
+    pyl_throw_oom(vm, size);
+  }
+  o->marked = (uint16_t)(g_white(vm) | AGE_OLD);
+  gc_link_old(vm, o);
+  vm.gc.old_bytes += size;
+  vm.gc.total_bytes += size;
+  return o;
+}
+
 // 精确根契约：分配默认【不入根】。产物必须立即写回扫描区（解释器寄存器/栈槽）或显式
 // HandleScope 根槽，否则下一个 safepoint 就可能回收它。gc_alloc 与 gc_alloc_tmp 等价——
 // 保留两个名字只为表达调用点意图（_tmp = 明确立即写回），不再有 keep 表。
@@ -1473,6 +1618,12 @@ void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size) {
   // gc_safepoint / pyl_gc_poll 在显式安全点执行。
   gc_ensure_registry();
   GC& g = vm.gc;
+  // 增量 major 期间禁止新建 nursery 对象：否则 atomic sweep_full 会把幼年 holder 提为 OLD，
+  // 留下未登记的 OLD→nursery 边。可搬类型直接在老年代出生。
+  if (g.phase != GCS_PAUSE && g_gc_movable[tt] && !g.no_move &&
+      size <= GC_NRS_OBJ_MAX) {
+    return gc_alloc_old(vm, tt, size);
+  }
   // 搬迁白名单 + 小对象：semispace bump 分配（不链入 objects；minor 时复制/晋升）
   if (g_gc_movable[tt] && !g.no_move && !g.nrs_off && size <= GC_NRS_OBJ_MAX) {
     gc_ensure_nursery(vm);
@@ -2069,10 +2220,9 @@ static void gc_register_builtins() {
   gc_register_type(T_SHAPE, "shape", gc_trav_shape, gc_free_shape);  // 对象布局 shape（item 2）
 
   // ---- semispace 搬迁白名单 ----
-  // 只启用“任何操作都不回调脚本代码”的类型。list/dict/set/tuple 的 hash/eq/sort/contains、
-  // bytearray/array 的 extend(iterable)、range/memview 的 __index__ 取下标，都会在持有裸
-  // 对象指针的 VM 帧里回调用户代码；搬迁会令该裸指针悬垂。须先逐点加 GcPause 或改为
-  // “从根槽重新取址”，再逐步放开（见 docs/移动式分代GC_2026-12-06.md §13）。
+  // 搬迁只在 exec_depth<=1 且无 native 帧的 OP_SAFEPOINT 发生。list/dict/set/tuple 的
+  // hash/eq/sort/contains、threads 的跨 VM 状态、stdlib 的长期裸缓存仍有未审计窗口，
+  // 尚不能安全入列；当前仅启用不回调用户代码且无外部持有者的 BigInt/int64 作为端到端验证。
   gc_set_movable(T_BIGINT, true);
   gc_set_movable(T_INT64, true);
 }
