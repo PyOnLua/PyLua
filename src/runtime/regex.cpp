@@ -488,18 +488,50 @@ struct RParser {
         if (in_class) { out.k = RNode::CHAR; out.a = '\b'; return true; }
         out.k = RNode::WB;
         return true;
-      case 'B': out.k = RNode::NWB; return true;
-      case 'A': out.k = RNode::BOI; return true;
-      case 'Z': out.k = RNode::EOI; return true;
+      case 'B':
+        if (in_class) return fail("bad escape \\B");
+        out.k = RNode::NWB;
+        return true;
+      case 'A':
+        if (in_class) return fail("bad escape \\A");
+        out.k = RNode::BOI;
+        return true;
+      case 'Z':
+        if (in_class) return fail("bad escape \\Z");
+        out.k = RNode::EOI;
+        return true;
       case 'n': out.k = RNode::CHAR; out.a = '\n'; return true;
       case 't': out.k = RNode::CHAR; out.a = '\t'; return true;
       case 'r': out.k = RNode::CHAR; out.a = '\r'; return true;
       case 'f': out.k = RNode::CHAR; out.a = '\f'; return true;
       case 'v': out.k = RNode::CHAR; out.a = '\v'; return true;
-      case '0': out.k = RNode::CHAR; out.a = 0; return true;
+      case '0': {  // 八进制（最多 3 位，含前导 0）
+        uint32_t val = 0, cnt = 0;
+        while (cnt < 3) {
+          int oc = peekc();
+          if (oc < '0' || oc > '7') break;
+          val = val * 8 + (uint32_t)(oc - '0');
+          pos++; cnt++;
+        }
+        out.k = RNode::CHAR;
+        out.a = val;
+        return true;
+      }
       case '1': case '2': case '3': case '4':
       case '5': case '6': case '7': case '8': case '9': {
-        if (in_class) return fail("backreference not allowed in character set");
+        if (in_class) {  // 类内是八进制转义（\8/\9 非法）
+          if (e > '7') return fail(std::string("bad escape \\") + (char)e);
+          uint32_t val = (uint32_t)(e - '0'), cnt = 1;
+          while (cnt < 3) {
+            int oc = peekc();
+            if (oc < '0' || oc > '7') break;
+            val = val * 8 + (uint32_t)(oc - '0');
+            pos++; cnt++;
+          }
+          out.k = RNode::CHAR;
+          out.a = val;
+          return true;
+        }
         uint32_t g = (uint32_t)(e - '0');
         if (g > ngroups) return fail("invalid group reference");  // 仅可引用已定义组（CPython 同）
         out.k = RNode::BACKREF;
@@ -1671,20 +1703,72 @@ static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
                   rs.is_b ? "bytes-like object" : "str");
       sb.put(vm, rs.p, rs.n);
     } else {
-      for (uint32_t i = 0; i < rv.n; i++) {
+      uint32_t i = 0;
+      while (i < rv.n) {
         char ch = rv.p[i];
-        if (ch == '\\' && i + 1 < rv.n) {
-          char nx = rv.p[i + 1];
-          if (nx >= '0' && nx <= '9') {
-            i++;
-            uint32_t g = (uint32_t)(nx - '0');
-            if (g <= ng && caps[2 * g] >= 0)
-              sb.put(vm, sv.p + caps[2 * g], (uint32_t)(caps[2 * g + 1] - caps[2 * g]));
-            continue;
+        if (ch != '\\') { sb.putc1(vm, ch); i++; continue; }
+        if (i + 1 >= rv.n) { sb.putc1(vm, '\\'); i++; continue; }
+        char nx = rv.p[i + 1];
+        if (nx == '\\') { sb.putc1(vm, '\\'); i += 2; continue; }
+        if (nx == 'g' && i + 2 < rv.n && rv.p[i + 2] == '<') {
+          uint32_t j = i + 3, g = 0;
+          bool anyd = false, digits = true;
+          while (j < rv.n && rv.p[j] != '>') {
+            char d = rv.p[j];
+            if (d < '0' || d > '9') { digits = false; break; }
+            g = g * 10 + (uint32_t)(d - '0');
+            anyd = true;
+            j++;
           }
-          if (nx == '\\') { i++; sb.putc1(vm, '\\'); continue; }
+          if (j >= rv.n || rv.p[j] != '>')
+            pyl_throw_module_exc(vm, "_re", "error", "%s", "missing '>' in group name");
+          if (!digits || !anyd)
+            pyl_throw_module_exc(vm, "_re", "error", "%s",
+                                 "unknown group name in replacement template");
+          if (g > ng) {
+            char eb[64];
+            snprintf(eb, sizeof eb, "invalid group reference %u", g);
+            pyl_throw_module_exc(vm, "_re", "error", "%s", eb);
+          }
+          if (caps[2 * g] >= 0)
+            sb.put(vm, sv.p + caps[2 * g], (uint32_t)(caps[2 * g + 1] - caps[2 * g]));
+          i = j + 1;
+          continue;
         }
-        sb.putc1(vm, ch);
+        if (nx >= '0' && nx <= '9') {  // 组引用（0=整匹配；1–2 位；\12 引用第 12 组）
+          uint32_t g = (uint32_t)(nx - '0'), k = i + 2;
+          if (k < rv.n && rv.p[k] >= '0' && rv.p[k] <= '9') {
+            g = g * 10 + (uint32_t)(rv.p[k] - '0');
+            k++;
+          }
+          if (g > ng) {
+            char eb[64];
+            snprintf(eb, sizeof eb, "invalid group reference %u", g);
+            pyl_throw_module_exc(vm, "_re", "error", "%s", eb);
+          }
+          if (caps[2 * g] >= 0)
+            sb.put(vm, sv.p + caps[2 * g], (uint32_t)(caps[2 * g + 1] - caps[2 * g]));
+          i = k;
+          continue;
+        }
+        switch (nx) {
+          case 'n': sb.putc1(vm, '\n'); break;
+          case 'r': sb.putc1(vm, '\r'); break;
+          case 't': sb.putc1(vm, '\t'); break;
+          case 'f': sb.putc1(vm, '\f'); break;
+          case 'v': sb.putc1(vm, '\v'); break;
+          case 'a': sb.putc1(vm, '\a'); break;
+          case 'b': sb.putc1(vm, '\b'); break;
+          default:
+            if ((nx >= 'A' && nx <= 'Z') || (nx >= 'a' && nx <= 'z')) {
+              char eb[32];
+              snprintf(eb, sizeof eb, "bad escape \\%c", nx);
+              pyl_throw_module_exc(vm, "_re", "error", "%s", eb);
+            }
+            sb.putc1(vm, nx);
+            break;
+        }
+        i += 2;
       }
     }
     done++;

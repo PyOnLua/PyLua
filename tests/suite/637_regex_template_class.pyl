@@ -1,0 +1,20 @@
+# 637_regex_template_class — 替换模板 \g<n>/\0/\n/多位组号；字符类内 \A/\B/\Z 拒绝、\1 八进制。
+import re
+
+print(re.sub('(a)', r'\g<1>x', 'a'))
+print(repr(re.sub('a', r'\0', 'a')))
+print(repr(re.sub('a', r'\g<0>', 'a')))
+print(repr(re.sub('a', r'\n', 'a')))
+for p in (r'[\A]', r'[\B]', r'[\Z]'):
+    try:
+        re.compile(p)
+        print('bad no-error')
+    except Exception as e:
+        print('bad', type(e).__name__)
+print(re.match(r'[\1]', '\x01') is not None)
+print(re.match(r'[\12]', '\n') is not None)
+try:
+    re.sub('(a)', r'\12', 'a')
+    print('ref no-error')
+except Exception as e:
+    print('ref', type(e).__name__)
