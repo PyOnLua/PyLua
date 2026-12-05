@@ -3675,15 +3675,21 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->recursion_limit = 1000;              // CPython 默认值
   vm->last_exc = VAL_NONE;                 // 最近捕获异常（VM 由 calloc 清零，VAL_NONE 须显式）
   vm->gc.freeze = 0;
+  // size-class 池默认开启；自定义 alloc_fn（宿主内存契约/测试失败注入）与故障注入 VM
+  // 关闭池，保持"每次对象分配都经过 alloc_fn"的可观察语义（见 gc_alloc_tmp）。
+  vm->gc.pool_off = alloc_fn_param != nullptr ? 1 : 0;
+  if (getenv("PYLUA_NO_POOL")) vm->gc.pool_off = 1;  // 诊断/回退开关：禁用 size-class 池
   {
     // NTH 注入 per-VM 初始化（先于本函数首次 alloc_fn 调用——初栈分配）
     const char* hard = getenv("PYLUA_ALLOC_FAIL_HARD");
     if (hard && atol(hard) > 0) {  // 持续失败：第 N 次起恒 NULL（优先于 FAIL_NTH）
       vm->gc.alloc_fail_nth = atol(hard);
       vm->gc.alloc_fail_hard = 2;  // 2=武装；命中后转 1（持续）
+      vm->gc.pool_off = 1;
     } else {
       const char* nth = getenv("PYLUA_ALLOC_FAIL_NTH");
       vm->gc.alloc_fail_nth = (nth && atol(nth) > 0) ? atol(nth) : -1;
+      if (vm->gc.alloc_fail_nth > 0) vm->gc.pool_off = 1;
     }
   }
   const char* stress = getenv("PYLUA_GC_STRESS");
@@ -4020,6 +4026,8 @@ void vm_destroy(VM* vm) {
   mon_destroy(*vm);  // 监控状态：先摘 vm.mon（对象本身随 gc_free_all 回收）
   // 释放所有 GC 对象（含子结构）——统一走 gc_free_all
   gc_free_all(*vm);
+  // size-class slab 池：对象本体已归还池链，这里统一把 slab 还给 alloc_fn
+  gc_pool_destroy(*vm);
   // 插件私有状态在 GC 全清之后释放：T_PLUGIN 的 free 钩子（ctypes 闭包归还空闲槽等）需要状态仍有效
   pyl_vm_state_destroy(*vm);
   // v5：插件类型缓存节点（Type 本体已随 gc_free_all 回收——节点只 free，不解引用）

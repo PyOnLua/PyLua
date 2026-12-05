@@ -182,7 +182,8 @@ struct Str       { GCObject h; uint32_t hash; uint32_t len; char data[]; };
 struct Bytes     { GCObject h; uint32_t hash; uint32_t len; char data[]; };
 struct Int64     { GCObject h; int64_t v; };
 struct BigInt    { GCObject h; uint32_t len; uint8_t neg; uint32_t limbs[]; };
-struct List      { GCObject h; Value* items; uint32_t size; uint32_t cap; };
+struct List      { GCObject h; Value* items; uint32_t size; uint32_t cap;
+                   Value inline_items[4]; };  // 小列表内联存储（cap<=4 时 items 指向这里）
 struct Entry     { Value k; Value v; };
 // generic：1=条目块在 ecap 个条目之后再接 ecap 个 uint64 的哈希备注区（与条目按下标平行），记"备注键"入表时算好的哈希。
 struct Dict      { GCObject h; Entry* entries; uint32_t ecap; uint32_t esize; uint32_t elive;
@@ -526,6 +527,17 @@ enum : uint8_t {
   GC_SEEN = 1 << 6,       // 调试/压测用
   GC_FINALIZED = 1 << 7,  // P4 __del__：已分离入队（无复活语义——再死不二次终结）
 };
+
+// ---- 非移动 size-class 分配池（架构优化 §二.3）----
+// size<=GC_POOL_MAX 的 GCObject 从 64KB slab 里 bump 分配；释放回 per-class 空闲链。
+// 对象永不搬移 —— CallInfo/Upvalue/栈槽里的裸指针恒有效（这是与 moving GC 的关键分界）。
+// 大对象仍直接走 alloc_fn；slab 本身也只经 alloc_fn 申请/释放。
+constexpr uint32_t GC_POOL_MAX = 512;
+constexpr uint32_t GC_POOL_ALIGN = 16;
+constexpr uint32_t GC_POOL_CLASSES = GC_POOL_MAX / GC_POOL_ALIGN;  // 32（16..512，步长 16）
+constexpr uint32_t GC_POOL_SLAB_BYTES = 64 * 1024;
+struct GcPoolSlab { GcPoolSlab* next; void* mem; uint32_t bytes; uint32_t pad_; };
+struct GcPoolClass { uint8_t* bump; uint8_t* bump_end; void* free_head; GcPoolSlab* slabs; };
 // 记忆集第一轮在列标志：为 1 ⟺ 这个对象此刻在 gc.remembered[0, rem_n) 里（本轮 minor 还没扫到它）。写屏障据此不去重登记——同一个老容器在两次 minor 之间收一万个新对象，只登记一次。龄位的 TOUCHED 同时表示"在第一轮"和"在第二轮缓冲里"，分不开：2026-11-23 为了让"第二轮待消费的容器又收到新对象"能重新进第一轮，把按 TOUCHED 的去重整个撤了，代价是记忆集里全是重复项、每次 minor 把同一个容器整遍历几万遍（往列表里追加 20 万个字符串要 43 秒）。不变式由三处共同维持：登记成功才置位；minor 的第一轮循环消费时清位；major 的整程清扫给每个幸存对象清位（major 收尾会把两个缓冲整体丢弃，条目对象届时可能已释放，不能回去挨个清）。见 docs/内存管理.md §3.6
 constexpr uint16_t GC_REM_T1 = (uint16_t)1 << 8;
 constexpr uint16_t GC_HASH_OK = (uint16_t)1 << 9;
@@ -554,6 +566,7 @@ struct GC {
   uint8_t user_pause;
   uint8_t arr_flags;
   uint8_t alloc_fail_hard;       // PYLUA_ALLOC_FAIL_HARD 故障注入：置位后 default_alloc 的一切分配恒返 NULL（FAIL_NTH 命中后转持续失败；0=一次性）
+  uint8_t pool_off;              // 1 = 关闭 size-class 池（自定义 alloc_fn / 故障注入 VM：保持"每次对象分配都调 alloc_fn"的旧契约）
   long alloc_fail_nth;
   GCObject** co_roots; uint32_t co_roots_n, co_roots_cap;
   uint32_t minor_frac_pct;
@@ -571,6 +584,7 @@ struct GC {
   GCObject** sweep_link;         // 游标前驱链指针（摘链）
   size_t step_debt;              // 分配债：步进预算来源（分配字节×步率）
   size_t young_seen;             // 上次 gc_check 的 young 快照（债增量）
+  GcPoolClass pool[GC_POOL_CLASSES];  // size-class 分配池（calloc 零初始化=空池）
 };
 
 // ---- VM ----
@@ -756,6 +770,7 @@ void  gc_full(VM& vm);                         // 完整 STW 回收（显式 gc.
 void  gc_minor(VM& vm);
 void  gc_free_payload(VM& vm, GCObject* o);    // 释放子结构
 void  gc_free_all(VM& vm);                     // 全清（vm_destroy；内联第三循环已并入）
+void  gc_pool_destroy(VM& vm);                 // vm_destroy：归还全部 size-class slab（先 gc_free_all）
 // weakref：清除/回调 drain——gc.cpp 内部供 gc_minor/major_atomic/gc_check/gc_full
 void  gc_clear_weakrefs(VM& vm, bool minor);   // propagate 后 sweep 前：死 referent 清空+复活
 void  gc_drain_weak_callbacks(VM& vm);         // gc_check/gc_full 入口：cb(referent)（freeze 守卫）
