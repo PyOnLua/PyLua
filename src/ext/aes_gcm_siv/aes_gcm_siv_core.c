@@ -236,8 +236,6 @@ pyl_value pyl_module__aes_gcm_siv(const pyl_ApiV1* api, pyl_vm* vm,
   (void)kw;
   (void)user;
   pyl_value m = api->new_module(vm, "_aes_gcm_siv");
-  int h = api->pin(vm, m);
   api->module_set(vm, m, "new", api->new_function(vm, f_new, NULL));
-  api->unpin(vm, h);
   return m;
 }

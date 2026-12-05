@@ -12,7 +12,10 @@
 // + 通用 8 槽（self_value/find_global/pcall_kw/kwargs/repr_value/isinstance/plugin_self/type_name）；
 // 同版本表尾再追加 1 槽 aio_watch_cb（就绪回调，无需脚本侧消费者）。
 // pyl_obj_hooks 不变。v1–v5 布局与旧插件行为零变更。
-// v7：表尾追加 gc_poll；同版本表尾再追加 roots_mark/roots_release（RootFrame 作用域）。
+// v7：表尾追加 gc_poll；同版本表尾再追加 roots_mark/roots_push/roots_release（根作用域）。
+// v7 布局（最终版，无兼容层）：删除 v1 的 pin/unpin 两槽；v2–v6 全部槽前移 2 位；
+// 表尾 = gc_poll + roots_mark/roots_push/roots_release（函数槽 62 个）。本版本只内部使用，
+// 旧 .pil 必须按本头重编。
 // C++ 插件可选薄封装（PinGuard/RootScope/RootFrame/IterGuard/RawBufOwner/CxxGuard）见同目录 pylua_ext.hpp。
 #define PYL_ABI_VERSION 7
 
@@ -117,8 +120,10 @@ typedef struct pyl_obj_hooks {
 // 可用 raise_value 重新抛出，或在 C 回调边界吞掉（ctypes 语义）。
 typedef int (*pyl_pcall_native_fn)(pyl_vm*, void* ud);
 
-// ---- API 表（v1 = 30；v2 追加 3 = 33；v3 追加 1 = 34；v4 追加 2 = 36；v5 追加 5 + 2 = 43；
-//      v6 追加 8 + 8 + 1 = 60（末槽 aio_watch_cb 为同版本尾加）。布局冻结，只能尾加） ----
+// ---- API 表（v7 最终布局，函数槽 62 个）----
+// v1 28（不含已删除的 pin/unpin）+ v2 3 + v3 1 + v4 2 + v5 5 + 2 + v6 8 + 8 + 1
+// + v7 gc_poll 1 + roots_mark/roots_push/roots_release 3。
+// 版本号仍为 7；布局与旧 v7 不兼容，旧 .pil 必须重编。后续版本只能尾加。
 struct pyl_ApiV1 {
   int abi_version;  // 恒 = PYL_ABI_VERSION
 
@@ -162,12 +167,12 @@ struct pyl_ApiV1 {
   pyl_value (*pcall)(pyl_vm*, pyl_value fn, const pyl_value* args, int n, int* err);
   void (*raise)(pyl_vm*, const char* fmt, ...) PYL_API_NORETURN;  // 主动抛 RuntimeError（noreturn）
 
-  // ---- 生命周期（跨重入调用持值时的临时根） ----
-  // 持久根：句柄跨 native 返回仍有效（与 RootScope 的栈式临时根分离），必须显式 unpin。
-  int  (*pin)(pyl_vm*, pyl_value);    // → 句柄（VM 级持久表；0/负 = 失败）
-  void (*unpin)(pyl_vm*, int handle);
+// ---- 生命周期（跨重入调用持值时的临时根） ----
+// v7：临时根只走协程根栈（roots_mark/roots_push/roots_release，见表尾）；
+// 跨 native 返回的长期值必须放进 GC 可见容器（插件对象 mark 钩子 / 模块容器）。
+// 不再有 VM 级持久 pin 表。
 
-  // ---- v2 表尾追加 ----
+// ---- v2 表尾追加 ----
   void (*raise_value)(pyl_vm*, pyl_value exc) PYL_API_NORETURN;
   pyl_value (*new_int_u64)(pyl_vm*, uint64_t);    // u64 全正域：≤INT64_MAX 同 new_int
   uint64_t (*as_int_u64)(pyl_vm*, pyl_value, int* ok);  // int48/bool/Int64 直取
@@ -203,7 +208,7 @@ struct pyl_ApiV1 {
   // 与 getitem/len 同型：不把"不可迭代"当错误抛出，便于插件探测；需要异常语义时用 raise_value。
   pyl_value (*getiter)(pyl_vm*, pyl_value v, int* err);
   // 迭代一步：1 = 产出且 *out 有效；0 = 耗尽（*out=PYL_NONE）；-1 = 出错（*err=1，*out 为异常对象）。
-  // 迭代器/当前元素在插件 C 局部的存活性由插件用 pin 守护（见 pylua_ext.hpp 的 IterGuard）。
+  // 迭代器/当前元素在插件 C 局部的存活性由插件用根作用域守护（见 pylua_ext.hpp 的 IterGuard）。
   int (*iternext)(pyl_vm*, pyl_value it, pyl_value* out, int* err);
 
   // ---- v6 表尾追加：asyncio 事件桥 8 槽 ----
@@ -222,8 +227,10 @@ struct pyl_ApiV1 {
   int (*aio_wake)(void* handle);
   void (*aio_wake_ref)(void* handle);
   void (*aio_wake_unref)(void* handle);
-  // 任意线程：把回调排入事件循环线程。payload 须由调用方事先 pin（pin 只能在 owner 线程）；
-  // 回调里 api->arg(vm, 0) 取得 payload，用完 unpin。owner 用于对象回收时丢弃排队回调（可 NULL）。
+  // 任意线程：把回调排入事件循环线程。payload 由宿主 aio 队列自持有根（GC 标记期枚举）；
+  // 调用方在 owner 线程 post 前用 roots_push 保活、post 后即可 roots_release（队列接管到 drain）。
+  // 跨线程只允许 PYL_NONE / int token；真实脚本值请放 owner 对象的 mark 槽传递。
+  // 回调里 api->arg(vm, 0) 取得 payload。owner 用于对象回收时丢弃排队回调（可 NULL）。
   // 返回 1 = 已入队 / 0 = 句柄无效或已关闭。
   int (*aio_post)(void* handle, void* owner, pyl_cfun_t fn, void* user,
                   pyl_value payload, uint32_t flags);
@@ -232,7 +239,7 @@ struct pyl_ApiV1 {
 
   // ---- v6 表尾追加：通用 8 槽 ----
   // 当前正在分发的插件对象（钩子/插件函数调用期）；其余时刻 PYL_NONE。
-  // 分发期间对象必活；可取到后 pin 长期持有（补掉 hooks 只有 void* self、无法 pin 自身的洞）。
+  // 分发期间对象必活；需要跨调用长期持有请在对象 mark 钩子中挂根（或存进模块容器）。
   pyl_value (*self_value)(pyl_vm*);
   // 按 模块.名字 取任意对象（类/常量/函数）。module 为 NULL/""/"builtins" → 内建，否则 sys.modules[module]。
   // 缺失 → *err=1 + PYL_NONE。不触发 import。
@@ -264,17 +271,17 @@ struct pyl_ApiV1 {
   // ---- v7：精确根 safepoint 轮询 ----
   // 插件长循环每 N 次迭代调用；语义等同解释器 OP_SAFEPOINT。
   // 注意：api->new_* / pcall / getitem 等返回值不自动入根；跨 API 调用继续持有的值
-  // 必须显式 api->pin，用完 api->unpin。
+  // 必须用 roots_mark/roots_push 保活，作用域结束 roots_release。
   void (*gc_poll)(pyl_vm*);
 
-  // ---- v7 同版本表尾追加：pin 作用域（C99 的“守卫”替代） ----
-  // mark 开始一个 pin 作用域；release 把作用域内 api->pin 的句柄批量 unpin（不影响
-  // 作用域外/已显式 unpin 的持久 pin）。成对使用；longjmp 穿透时 VM 落点不会自动清作用域，
-  // 插件自己的 setjmp 落点需手动 release。
-  // C++ 封装 RootFrame 已改为 pin/unpin 句柄列表，不依赖本对槽。
-  // 旧 v7 插件只用到本表旧尾部（gc_poll），追加在尾部不改变其字段偏移。
+  // ---- v7 表尾：根作用域（单线程 VM：每个 VM 一根栈，仅 owner 线程读写，无同步） ----
+  // roots_mark：返回当前协程根栈水位（必须在任何 roots_push 之前调用）。
+  // roots_push：压入一个临时根（PYL_UNDEF 忽略）。OOM 走宿主落点 longjmp，不返回半截状态。
+  // roots_release：截回 mark（夹紧到 [ext_roots_floor, 当前水位]）；不逐槽析构。
+  // 必须后进先出配对；跨 native 返回的长期值请放进 GC 可见容器（mark 钩子）。
   uint32_t (*roots_mark)(pyl_vm*);
-  void (*roots_release)(pyl_vm*, uint32_t mark);
+  void     (*roots_push)(pyl_vm*, pyl_value);
+  void     (*roots_release)(pyl_vm*, uint32_t mark);
 };
 
 #ifdef __cplusplus

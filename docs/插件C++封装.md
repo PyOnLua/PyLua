@@ -1,9 +1,9 @@
 # 插件 C++ 薄封装使用说明（`src/host/pylua_ext.hpp`）
 
-`pylua_ext.hpp` 是 `.pil` 插件的**可选** C++ 辅助头：只包含公共 C ABI（`pylua_ext.h`），不依赖 `pyl.h`、不链接宿主符号。它把宿主内部常用的几件"持值/收资源"工具做成对应物，避免插件作者手写 pin/unpin 配对与临时缓冲释放。
+`pylua_ext.hpp` 是 `.pil` 插件的**可选** C++ 辅助头：只包含公共 C ABI（`pylua_ext.h`），不依赖 `pyl.h`、不链接宿主符号。它把宿主内部常用的几件"持值/收资源"工具做成对应物，避免插件作者手写根作用域配对与临时缓冲释放。
 
 - 纯头文件，C++11 起可用；建议与宿主同一纪律编译：`-fno-exceptions -fno-rtti`。
-- 全部实现只走公共 ABI：`pin/unpin/getiter/iternext/raise_value`。
+- 全部实现只走公共 ABI：`roots_mark/roots_push/roots_release/getiter/iternext/raise_value`。
 - **不接入宿主的 longjmp 清理链**——异常路径的纪律见 §5。
 
 ---
@@ -23,9 +23,7 @@ extern "C" pyl_value pyl_module_mylib(const pyl_ApiV1* api, pyl_vm* vm,
                                       void* user) {
   (void)args_base; (void)nargs; (void)kw; (void)user;
   pyl_value m = api->new_module(vm, "mylib");
-  int h = api->pin(vm, m);
   api->module_set(vm, m, "join", api->new_function(vm, f_join, nullptr));
-  api->unpin(vm, h);
   return m;
 }
 ```
@@ -39,10 +37,10 @@ extern "C" pyl_value pyl_module_mylib(const pyl_ApiV1* api, pyl_vm* vm,
 ## 2. PinGuard — 单值临时根
 
 ```cpp
-pylua::PinGuard pg(api, vm, value);      // 构造即 api->pin
+pylua::PinGuard pg(api, vm, value);      // 构造即 roots_mark + roots_push
 // …中间调用可能跑脚本的 API（pcall/getattr/getitem/iternext/dict_set 实例键）…
-// 出作用域自动 unpin
-pg.rebind(new_value);                     // 换值（unpin + pin；仅本身是最新 pin 时槽不变）
+// 出作用域自动 roots_release(mark)
+pg.rebind(new_value);                    // release 到本守卫 mark 再 push（LIFO：须为最新根）
 ```
 
 对应宿主 `pyl.h` 的 `PinGuard`。适用场景：一个值要跨"可能执行用户代码"的调用继续使用。
@@ -51,22 +49,22 @@ pg.rebind(new_value);                     // 换值（unpin + pin；仅本身是
 
 ```cpp
 pylua::RootScope roots(api, vm);
-pyl_value a = roots.keep(api->new_list(vm));   // 钉住并原样返回，可内联
+pyl_value a = roots.keep(api->new_list(vm));   // 压根并原样返回，可内联
 pyl_value b = roots.keep(api->new_dict(vm));
 for (...) api->list_push(vm, a, api->new_int(vm, i));   // a/b 全程保活
-roots.release_all();                           // 提前放掉（析构时也会放）
+roots.release_all();                           // 提前截断（析构时也会截断）
 ```
 
-对应宿主 `RootScope::keep`。内部登记表扩容失败时该值退化为**不钉**（返回值仍可用，但不再被保活）；插件不应依赖它兜底 OOM。
+对应宿主 `RootScope::keep`。`keep` 只是 `roots_push`：不会失败返回，OOM 走宿主 longjmp（落点回退水位）。
 
 ## 3.1 RootFrame — 批量根帧（ABI v7 表尾）
 
 ```cpp
-pylua::RootFrame rf(api, vm);              // api->roots_mark
+pylua::RootFrame rf(api, vm);              // = RootScope：构造 roots_mark
 pyl_value out = rf.keep(api->new_list(vm));// 顶层结果挂根
 for (...) api->list_push(vm, out, api->new_int(vm, i));
-// 子对象入 out 后由 out 可达，无需逐项 pin
-// 析构 api->roots_release；O(1) 回收整段
+// 子对象入 out 后由 out 可达，无需逐项挂根
+// 析构 roots_release；O(1) 回收整段
 ```
 
 适合“建若干临时值 → 反覆调用 API → 一起放掉”的批量形态。作用域不得跨插件调用边界；longjmp 穿透时析构被跳过，VM 落点会恢复 `roots_n`，插件自己的 `setjmp` 落点需手动 `release()`。
@@ -90,7 +88,7 @@ while (ig.next(&v)) {           // 触发脚本 __next__；迭代器与当前元
 | `int iternext(vm, it, Value* out, int* err)` | `1` = 产出；`0` = 耗尽；`-1` = 出错（`*err=1`，`*out` 为异常对象） |
 
 - 需要"不抛、按错误返回"时直接调槽（保护式）；需要迭代错误穿透到脚本时用 `IterGuard`（它会 `raise_value`）。
-- 迭代器与当前元素是插件 C 局部的值，存活靠插件 pin；手写循环可参考 `PinGuard` + `iternext`（见 `tests/ext/testcxx.cpp` 的 `rebind_scan`）。
+- 迭代器与当前元素是插件 C 局部的值，存活靠根作用域（`IterGuard` 内部即 mark/push/release 两段作用域）；手写循环可参考 `PinGuard` + `iternext`（见 `tests/ext/testcxx.cpp` 的 `rebind_scan`）。
 
 ## 5. RawBufOwner — malloc 缓冲属主
 
@@ -123,10 +121,10 @@ pylua::CxxGuard<State> guard(st);   // 出作用域调用 st->~State()
 
 ## 7. 长期纪律（必读）
 
-1. **longjmp 会跳过所有守卫析构**。`api->raise` / `raise_value` / `raise_exception` 以及宿主在钩子内报错（TypeError/KeyError/AttributeError）都是 longjmp；本头件的 pin 槽由外层调度循环的落点恢复统一回收，但 `free`/`~T()` 不会执行。
+1. **longjmp 会跳过所有守卫析构**。`api->raise` / `raise_value` / `raise_exception` 以及宿主在钩子内报错（TypeError/KeyError/AttributeError）都是 longjmp；本头件的根栈由外层调度循环的落点按水位恢复统一回收，但 `free`/`~T()` 不会执行。
 2. 需要在抛错路径释放 `malloc`/句柄/锁时，把整段包进 `api->pcall_native`：其落点内做清理，再 `raise_value` 重抛。
-3. 守卫不是宿主清理链的替代：它们只解决"正常作用域退出"与"pin 配对"。
-4. 插件编译建议 `-fno-exceptions -fno-rtti`（与宿主边界一致）。`-fno-exceptions` 下标准库容器 OOM 的行为是 abort，不是 `MemoryError`；本头件刻意不用容器（`RootScope` 用 `malloc` 登记表）。
+3. 守卫不是宿主清理链的替代：它们只解决"正常作用域退出"与"根水位配对"。
+4. 插件编译建议 `-fno-exceptions -fno-rtti`（与宿主边界一致）。`-fno-exceptions` 下标准库容器 OOM 的行为是 abort，不是 `MemoryError`；本头件不用容器（根作用域走宿主根栈）。
 5. 插件对象 `self` 若要持脚本值，必须同时提供 `pyl_obj_hooks.mark` 并在写入后 `api->barrier(v)`；守卫不替代 mark。
 
 ---
@@ -135,8 +133,8 @@ pylua::CxxGuard<State> guard(st);   // 出作用域调用 st->~State()
 
 | 本头件 | 宿主内部（`src/pyl.h`） | 差异 |
 |---|---|---|
-| `pylua::PinGuard` | `PinGuard` | 构造参数改为 `(api, vm, v)`；`rebind` 用 unpin+pin 实现 |
-| `pylua::RootScope::keep` | `RootScope::keep` | 同样"钉住并返回"；无 `slot/set/get` |
+| `pylua::PinGuard` | `PinGuard` | 构造参数改为 `(api, vm, v)`；`rebind` 用 release+push 实现（LIFO） |
+| `pylua::RootScope::keep` | `RootScope::keep` | 同样"挂根并返回"；无 `slot/set/get` |
 | `pylua::IterGuard` | `IterGuard` | 用 v5 `getiter/iternext` 槽；`ok()` 暴露"不可迭代" |
 | `pylua::RawBufOwner` | `RawBufOwner` | 直接 `std::free`（无需 VM 分配器） |
 | `pylua::CxxGuard<T>` | `CxxGuard<T>` | 只在作用域出口调析构；不注册宿主 longjmp 清理链 |

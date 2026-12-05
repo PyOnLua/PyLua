@@ -1077,6 +1077,7 @@ class Engine {
     PinGuard rpin(vm, r);  // 转换期间钉住返回值 / 异常对象（__str__ 重入可触发 GC）
     if (setjmp(jb)) {
       pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0);
+      rpin.dismiss();  // 落点已把 rpin 槽随水位作废：析构不得再 unpin 陈旧槽（APICHECK 会 abort）
       vm.err_pending = 0;  // 须先清再取消息：pyl_strvalue=str 会重入 execute
       // 预置 OOM 单例：字面量直取——pyl_strvalue 会执行异常类 __str__（脚本，需分配），硬 OOM 下再抛即无 recover 可落
       if (format_err) {

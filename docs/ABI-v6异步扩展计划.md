@@ -118,7 +118,7 @@ int (*aio_watch_cb)(pyl_vm*, void* owner, int fd, uint32_t mask, int64_t token,
 - 同一 `fd` 可登记多个 `(mask, token)`；同一 token 在一次 poll 内至多产生一个事件/回调。
 - Windows：`fd` 必须是 socket（`WSAPoll` 语义）。非 socket 在 `aio_watch` 处直接返回 -1（**注册期失败**，不像现在静默到空转点）。
 - `aio_warm` 在 owner 线程调用一次并保存句柄；`aio_wake_ref` 在把句柄交给线程前加引用，线程退出/对象 `vm_state` 释放时 `aio_wake_unref`。
-- `aio_post` 任意线程可调；`payload` **必须由调用方事先 `pin`**（`pin` 只能在 owner 线程用），回调里 `api->arg(vm, 0)` 取得，用完 `unpin`。宿主不代 pin（跨线程无法安全 pin）。
+- `aio_post` 任意线程可调；`payload` 由宿主 aio 队列自持有根（GC 标记期枚举，v7 起）。回调里 `api->arg(vm, 0)` 取得。owner 线程 post 前用 `roots_push` 保活、post 后即可 `roots_release`；跨线程只允许 `PYL_NONE` / int token，真实脚本值放 owner 对象的 `mark` 槽。
 - `aio_post` 的 `owner` 用于对象回收时丢弃排队回调；`owner=NULL` 表示"不绑定对象"，回收期不再保证（由插件自行保证句柄有效）。
 - 禁止从线程里调用其它任何 ABI 槽（与 `docs/插件开发.md:107,206` 既有契约一致）；`aio_post/aio_wake` 是唯一豁免通道。
 
@@ -126,7 +126,7 @@ int (*aio_watch_cb)(pyl_vm*, void* owner, int fd, uint32_t mask, int64_t token,
 
 | 槽 | 契约 | 实现锚点 |
 |---|---|---|
-| `self_value` | 返回当前正在分发的插件对象的 `pyl_value`（`getattr/setattr/call/iter/next/len/getitem/contains/repr` 期间）；其余时刻 `PYL_NONE`。分发期间对象必活，可取到后 `pin` 长期持有——补掉 hooks 只有 `void* self`、插件无法 pin 自身的洞 | 新增 `VM.ext_self`（`PluginObj*`），在各 hooks 分发点进出置位/恢复：`src/core/object.cpp:2553/3520/4531/5509` 及同文件 iter/len/contains/setattr 分发、`src/core/repr.cpp:368`、`src/runtime/loadlib.cpp:615` |
+| `self_value` | 返回当前正在分发的插件对象的 `pyl_value`（`getattr/setattr/call/iter/next/len/getitem/contains/repr` 期间）；其余时刻 `PYL_NONE`。分发期间对象必活；需要长期持有自身时在对象 `mark` 钩子中登记——补掉 hooks 只有 `void* self` 的洞 | 新增 `VM.ext_self`（`PluginObj*`），在各 hooks 分发点进出置位/恢复：`src/core/object.cpp:2553/3520/4531/5509` 及同文件 iter/len/contains/setattr 分发、`src/core/repr.cpp:368`、`src/runtime/loadlib.cpp:615` |
 | `find_global` | 按 `模块.名字` 取任意对象（类/常量/函数）。`module` 为 `NULL`/`""`/`"builtins"` → 内建；否则查 `sys.modules[module]`。缺失或取不到 → `*err=1` + `PYL_NONE`。**不触发 import** | 复用 `x_new_exception`（`src/runtime/loadlib.cpp:324`）已有的模块/属性查找；去掉"必须是异常类"的校验 |
 | `pcall_kw` | 保护式关键字调用，等价脚本 `fn(*args, **kw)`；`kwdict` 为 `dict` 或 `PYL_NONE`。成功返回结果；失败 `*err=1`、返回异常值 | 内部 `pyl_call_kw`（`src/pyl.h:1112`）+ 本地 `setjmp`/`pyl_land_recover` 帧（照 `src/runtime/loadlib.cpp:29-60`） |
 | `kwargs` | 当前插件函数/钩子调用收到的全部关键字实参 → **新 dict**（拷贝）；无关键字 → `PYL_NONE`。没有它插件无法实现 `**kwargs` 透传 | 拷贝 `vm.ext_kw`（该字段由 `ext_trampoline`/`pyl_ext_plugin_call` 维护：`src/runtime/loadlib.cpp:32-58、617-645`） |
@@ -253,7 +253,7 @@ vm_destroy:      ts_note_vm_destroy → pyl_aio_destroy(清 ready/posts, wake.cl
 1. **Windows 混合模式**（IOCP 在途 + 就绪登记并存）仍是短轮询；只在同时用 `__net_*` 与插件就绪时出现，记入已知问题。二期可加 poller 线程把就绪 post 进 IOCP。
 2. **WSAPoll 的 `POLLNVAL`**（socket 已被对方关闭）→ 摘除该登记并发 `status=2` 错误事件，避免循环里空转报错。
 3. **电平触发的事件量**：单次 poll 内去重是必须的，否则可读 fd 每轮生成事件、`_ready` 无界增长。
-4. **跨线程契约**：`aio_post` 的 payload 必须事先 pin；对象释放后才到达的 post/事件属插件契约违约（与 threads 模块同口径，文档写明）。
+4. **跨线程契约**：`aio_post` 的 payload 由宿主队列自持有根；跨线程只传 `PYL_NONE`/int token；对象释放后才到达的 post/事件属插件契约违约（与 threads 模块同口径，文档写明）。
 5. **SOCKET 宽度**：`fd` 沿用 `int`（与 `__net_*` 一致）；64 位 `SOCKET` 超 `INT_MAX` 的场景不做承诺。
 6. **POSIX `select` 后备后端**（`AIO_BACKEND_SELECT`）：就绪表也受 `FD_SETSIZE` 限制；该后端本就只作兜底。
 

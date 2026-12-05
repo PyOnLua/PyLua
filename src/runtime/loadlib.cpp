@@ -44,9 +44,11 @@ Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   CallInfo* volatile ci0 = vm.co->ci;
   uint32_t volatile top0 = vm.co->stack_top;
   uint32_t volatile entry_roots_n = vm.co->roots_n;
+  uint32_t volatile save_floor = vm.ext_roots_floor;
   uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
   if (setjmp(jb)) {
     pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0);
+    vm.ext_roots_floor = save_floor;
     vm.ext_self = save_self;
     vm.ext_args_base = save_base;
     vm.ext_nargs = save_n;
@@ -54,9 +56,11 @@ Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     pyl_throw(vm, vm.err);
   }
   vm.recover = &jb;
+  vm.ext_roots_floor = entry_roots_n;  // 插件根作用域下限：不得释放宿主入口以下的根
   Value r = ((pyl_cfun_t)e->fn)(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm,
                                 args_base, nargs, (pyl_kw*)kw, e->user);
   vm.recover = saved;
+  vm.ext_roots_floor = save_floor;
   vm.ext_self = save_self;
   vm.ext_args_base = save_base;
   vm.ext_nargs = save_n;
@@ -287,15 +291,15 @@ static pyl_value x_new_object(pyl_vm* v, const pyl_obj_hooks* hooks, void* self)
   po->type = nullptr;
   po->attrs = nullptr;
   po->gc_mark_next = nullptr;
-  // 类型身份懒建可能分配：po 在返回给插件前先临时挂根；插件收到后自行 api->pin。
-  uint32_t hp = gc_pin(vm, v_ptrv(po));
+  // 类型身份懒建可能分配：po 在返回给插件前放进根作用域；插件收到后自行用 roots_push 保活。
+  RootScope rs(vm);
+  rs.keep(v_ptrv(po));
   po->type = pyl_plugin_type(vm, hooks);
   // v5：带 mark 钩子的对象入 per-VM 强制重扫链（暂不计代；minor 若已 OLD 则遍历）
   if (PYL_OBJ_HAS(hooks, mark) && hooks->mark) {
     po->gc_mark_next = vm.plugin_mark_head;
     vm.plugin_mark_head = po;
   }
-  gc_unpin(vm, hp);
   return v_ptrv(po);
 }
 
@@ -310,7 +314,8 @@ static pyl_value x_new_set(pyl_vm* v, const pyl_value* items, uint32_t n, int fr
   VM& vm = as_vm(v);
   if (n && !items) pyl_error(vm, EXC_VALUE, "new_set: null items");
   Set* s = pyl_new_set(vm, frozen != 0);
-  uint32_t hp = gc_pin(vm, v_ptrv(s));  // 元素入表可跑 __hash__/__eq__（重入分配 + GC）
+  RootScope rs(vm);
+  rs.keep(v_ptrv(s));  // 元素入表可跑 __hash__/__eq__（重入分配 + GC）
   if (n) {
     // staging list：元素入表可跑 __hash__/__eq__，元素只存插件 C 局部——
     // 先全部收进已挂根的 list，再逐条入键表保活（契约见计划 §3.1）
@@ -321,7 +326,6 @@ static pyl_value x_new_set(pyl_vm* v, const pyl_value* items, uint32_t n, int fr
       dict_set(vm, s->items, stage->items[i], VAL_NONE);
     }
   }
-  gc_unpin(vm, hp);
   return v_ptrv(s);
 }
 // 按 模块/类名 查异常类：module 为 NULL/""/"builtins" 走内建，否则 sys.modules[module]
@@ -719,68 +723,22 @@ static void x_raise_value(pyl_vm* v, pyl_value exc) {
   pyl_throw(as_vm(v), exc);  // v2：抛既有异常对象（noreturn——同 x_raise 调用点纪律）
 }
 
-// —— 生命周期：ABI pin 是 VM 级持久根（跨 native 返回有效），与协程 HandleScope 的栈式根分离
-static void pin_grow_values(VM& vm) {
-  uint32_t nc = vm.pins_cap ? vm.pins_cap * 2 : 64;
-  vm.pins = (Value*)pyl_realloc_checked(vm, vm.pins, (size_t)vm.pins_cap * sizeof(Value),
-                                        (size_t)nc * sizeof(Value));
-  for (uint32_t i = vm.pins_cap; i < nc; i++) vm.pins[i] = VAL_UNDEF;
-  vm.pins_cap = nc;
-}
-static void pin_grow_free(VM& vm) {
-  uint32_t nc = vm.pin_free_cap ? vm.pin_free_cap * 2 : 64;
-  vm.pin_free = (uint32_t*)pyl_realloc_checked(vm, vm.pin_free,
-                                               (size_t)vm.pin_free_cap * sizeof(uint32_t),
-                                               (size_t)nc * sizeof(uint32_t));
-  vm.pin_free_cap = nc;
-}
-static void pin_scope_push(VM& vm, uint32_t handle) {
-  if (vm.pin_scope_n == vm.pin_scope_cap) {
-    uint32_t nc = vm.pin_scope_cap ? vm.pin_scope_cap * 2 : 64;
-    vm.pin_scope = (uint32_t*)pyl_realloc_checked(vm, vm.pin_scope,
-                                                  (size_t)vm.pin_scope_cap * sizeof(uint32_t),
-                                                  (size_t)nc * sizeof(uint32_t));
-    vm.pin_scope_cap = nc;
-  }
-  vm.pin_scope[vm.pin_scope_n++] = handle;
-}
-static int x_pin(pyl_vm* v, pyl_value val) {
-  VM& vm = as_vm(v);
-  if (val == PYL_UNDEF) return -1;  // 哨兵不可 pin
-  uint32_t idx;
-  if (vm.pin_free_n) {
-    idx = vm.pin_free[--vm.pin_free_n];
-  } else {
-    if (vm.pins_n == vm.pins_cap) pin_grow_values(vm);
-    idx = vm.pins_n++;
-  }
-  vm.pins[idx] = (Value)val;
-  int handle = (int)(idx + 1);
-  if (vm.pin_scope_depth) pin_scope_push(vm, (uint32_t)handle);
-  return handle;
-}
-static void x_unpin(pyl_vm* v, int handle) {
-  VM& vm = as_vm(v);
-  if (handle <= 0) return;
-  uint32_t idx = (uint32_t)handle - 1;
-  if (idx >= vm.pins_n || vm.pins[idx] == VAL_UNDEF) return;  // 陈旧/重复 unpin：忽略
-  vm.pins[idx] = VAL_UNDEF;
-  if (vm.pin_free_n == vm.pin_free_cap) pin_grow_free(vm);
-  vm.pin_free[vm.pin_free_n++] = idx;
-}
-// v7 表尾追加：pin 作用域。mark 记下当前作用域句柄水位；release 批量 unpin 作用域内的
-// api->pin（不影响作用域外/已显式 unpin 的持久 pin）。
+// —— 生命周期：v7 根作用域。临时根只走协程根栈（单线程 VM，无锁）；
+// 跨 native 返回的长期值必须放进 GC 可见容器（插件对象 mark 钩子 / 模块容器）。
+// mark = 当前水位；push = gc_pin（OOM 由宿主落点 longjmp 收口）；release = 截回水位。
+// mark 必须早于任何 push；release 夹紧到 ext_roots_floor（插件分发入口水位）。
 static uint32_t x_roots_mark(pyl_vm* v) {
-  VM& vm = as_vm(v);
-  uint32_t mark = vm.pin_scope_n;
-  vm.pin_scope_depth++;
-  return mark;
+  return as_vm(v).co->roots_n;
+}
+static void x_roots_push(pyl_vm* v, pyl_value val) {
+  if (val == PYL_UNDEF) return;
+  gc_pin(as_vm(v), (Value)val);
 }
 static void x_roots_release(pyl_vm* v, uint32_t mark) {
   VM& vm = as_vm(v);
-  if (mark > vm.pin_scope_n) mark = vm.pin_scope_n;  // 防御：不越过当前水位
-  while (vm.pin_scope_n > mark) x_unpin(v, (int)vm.pin_scope[--vm.pin_scope_n]);
-  if (vm.pin_scope_depth) vm.pin_scope_depth--;
+  if (mark < vm.ext_roots_floor) mark = vm.ext_roots_floor;  // 防插件越权释放宿主根
+  if (mark > vm.co->roots_n) mark = vm.co->roots_n;          // 防御：不抬水位
+  vm.co->roots_n = mark;
 }
 
 // —— v4：per-VM 插件私有状态
@@ -845,9 +803,11 @@ Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, 
   CallInfo* volatile ci0 = vm.co->ci;
   uint32_t volatile top0 = vm.co->stack_top;
   uint32_t volatile entry_roots_n = vm.co->roots_n;
+  uint32_t volatile save_floor = vm.ext_roots_floor;
   uint32_t volatile pause_d0 = vm.pause_n;
   if (setjmp(jb)) {
     pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0);
+    vm.ext_roots_floor = save_floor;
     vm.ext_self = save_self;
     vm.ext_args_base = save_base;
     vm.ext_nargs = save_n;
@@ -855,10 +815,12 @@ Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, 
     pyl_throw(vm, vm.err);
   }
   vm.recover = &jb;
+  vm.ext_roots_floor = entry_roots_n;
   Value r = hk->call(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, args_base, nargs,
                      (pyl_kw*)kw, po->self);
   vm.ext_self = save_self;
   vm.recover = saved;
+  vm.ext_roots_floor = save_floor;
   vm.ext_args_base = save_base;
   vm.ext_nargs = save_n;
   vm.ext_kw = save_kw;
@@ -875,7 +837,6 @@ const pyl_ApiV1 pyl_ext_api_v1 = {
     x_list_push, x_dict_set, x_module_set, x_setattr, x_setitem,
     x_str_data, x_bytes_data, x_as_int, x_as_float, x_len, x_getitem, x_getattr,
     x_pcall, x_raise,
-    x_pin, x_unpin,
     x_raise_value, x_new_int_u64, x_as_int_u64,
     x_pcall_native,
     x_vm_state_get, x_vm_state_set,
@@ -891,8 +852,8 @@ const pyl_ApiV1 pyl_ext_api_v1 = {
     x_aio_watch_cb,
     // v7：精确根 safepoint 轮询
     x_gc_poll,
-    // v7 同版本表尾追加：RootFrame 作用域
-    x_roots_mark, x_roots_release,
+    // v7 表尾：根作用域（mark/push/release）
+    x_roots_mark, x_roots_push, x_roots_release,
 };
 
 // ---- loadlib(path, symbol) 内建 ----

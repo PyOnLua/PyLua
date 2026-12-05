@@ -702,14 +702,11 @@ struct VM {
   // ---- ABI v5（2026-12-04）：插件对象类型身份与 GC mark ----
   PluginTypeNode* plugin_types;   // per-VM 插件类型缓存链（runtime.cpp 建；gc_mark_roots 挂根；vm_destroy 释放节点）
   PluginObj* plugin_mark_head;    // 带 mark 钩子的 T_PLUGIN 链（minor 强制重扫；free 时摘除）
-  // ---- ABI v7 持久 pin（api->pin/unpin）----
-  // 与 Coroutine::roots 的 HandleScope 水位分离：native 返回不截断；句柄显式 unpin 才释放。
-  // 句柄 = 下标+1；VAL_UNDEF 表示空槽。GC 全相位扫描 pins[0, pins_n)。
-  Value* pins; uint32_t pins_n, pins_cap;
-  uint32_t* pin_free; uint32_t pin_free_n, pin_free_cap;
-  // roots_mark/roots_release 的 pin 作用域：作用域内 api->pin 的句柄登记于此，
-  // release 批量 unpin（不影响作用域外/已显式 unpin 的持久 pin）。
-  uint32_t* pin_scope; uint32_t pin_scope_n, pin_scope_cap, pin_scope_depth;
+  // ---- ABI v7 插件根作用域（roots_mark/push/release）----
+  // 插件分发入口（ext_trampoline / pyl_ext_plugin_call / invoke_ext_cb）把 ext_roots_floor
+  // 设为入口时的 roots_n；roots_release 把 mark 夹紧到该下限，防止插件越权释放宿主根。
+  // 单线程 VM：根栈仅 owner 线程读写，无锁、无原子。
+  uint32_t ext_roots_floor;
 };
 
 // ---- 核心 API（对象构造 / 值语义） ----
@@ -1265,6 +1262,8 @@ int  pyl_aio_unwatch(VM& vm, void* owner, int fd, uint32_t mask, int64_t token);
 int  pyl_aio_post(void* wake_handle, void* owner, pyl_cfun_t fn, void* user,
                   pyl_value payload, uint32_t flags);
 int  pyl_aio_drain_posts(VM& vm);              // 返回本次执行的回调数
+// GC 标记期枚举 aio_post 队列的 payload（回调只准置灰，禁分配/禁 VM api；持 w->m 锁）
+void pyl_aio_mark_posts(VM& vm, void (*cb)(void* ud, Value v), void* ud);
 void pyl_aio_release_owner(VM& vm, void* owner);  // GC 回收插件对象：摘登记 + 丢排队回调
 int  pyl_aio_running(VM& vm);                  // 1 = 事件循环运行中
 
@@ -1479,11 +1478,14 @@ inline void gc_unpin(VM& vm, uint32_t slot) {
 // 使用域限定：仅 native 层与宿主嵌入层（含 precall/prim_type_call 等被调度循环调用的独立函数）。
 struct PinGuard {
   VM& vm; uint32_t slot;
+  static constexpr uint32_t kNoSlot = 0xFFFFFFFFu;
   PinGuard(VM& vm_, Value v) : vm(vm_), slot(gc_pin(vm_, v)) {}
-  ~PinGuard() { gc_unpin(vm, slot); }
+  ~PinGuard() { if (slot != kNoSlot) gc_unpin(vm, slot); }
   PinGuard(const PinGuard&) = delete;
   PinGuard& operator=(const PinGuard&) = delete;
-  void rebind(Value v) { vm.co->roots[slot] = v; }  // 换值不换槽（元素刷新形态）
+  void rebind(Value v) { if (slot != kNoSlot) vm.co->roots[slot] = v; }  // 换值不换槽（元素刷新形态）
+  // 放弃本根：longjmp 落点已按水位把槽批量作废时，析构不得再对陈旧槽 unpin
+  void dismiss() { slot = kNoSlot; }
 };
 // fresh 容器/对象临时根：T 为 GCObject 派生类型指针（List*/Dict*/Set*/…）
 template <typename T>

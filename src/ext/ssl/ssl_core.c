@@ -893,14 +893,11 @@ int pyl_abi_version(void) { return PYL_ABI_VERSION; }
 pyl_value pyl_module__ssl(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                           pyl_kw* kw, void* user) {
   pyl_value m = api->new_module(vm, "_ssl");
-  int h;
   (void)ab; (void)nargs; (void)kw; (void)user;
   api_init();
-  h = api->pin(vm, m);
   api->module_set(vm, m, "available", api->new_function(vm, f_available, NULL));
   api->module_set(vm, m, "error", api->new_function(vm, f_error, NULL));
   api->module_set(vm, m, "ctx_new", api->new_function(vm, f_ctx_new, NULL));
   api->module_set(vm, m, "rand_bytes", api->new_function(vm, f_rand_bytes, NULL));
-  api->unpin(vm, h);
   return m;
 }

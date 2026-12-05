@@ -1,7 +1,7 @@
 # ABI v7：移除 pin/unpin 清理方案
 
 - 日期：2026-12-05
-- 状态：**仅方案，未实施**
+- 状态：**已实施**（2026-12-05；布局按 §2.1，不引入 `abi_layout`，见 §2.2）
 - 约束：`PYL_ABI_VERSION` 保持 **7**；直接删除 `pin/unpin` 两槽；不保留旧布局、不做任何兼容；只采用最干净的根模型。
 
 ---
@@ -31,7 +31,6 @@
 `pyl_ApiV1`：
 
 - 删除 `pin`/`unpin` 两个函数槽。
-- 表首在 `int abi_version` 之后增加 `uint32_t abi_layout`（自描述布局）。
 - v2–v6 的所有槽整体前移 2 位。
 - v7 表尾的根 API 组调整为：
 
@@ -45,7 +44,7 @@ void     (*gc_poll)(pyl_vm*);                 // 保持不变
 
 最终布局（函数槽 62 个；原 63 − 2 + 1）：
 
-- 表首：`int abi_version`、`uint32_t abi_layout`。
+- 表首：`int abi_version`。
 - v1：`arg` … `raise`（28 个函数槽，不含 pin/unpin）。
 - v2–v6：原顺序整体前移 2。
 - v7 尾：`gc_poll`、`roots_mark`、`roots_push`、`roots_release`。
@@ -398,3 +397,16 @@ void     (*gc_poll)(pyl_vm*);                 // 保持不变
 - `roots_push` 的 OOM 仍是 longjmp 问题，单线程不能消除；靠“入口预扩容 + `pcall_native`”解决，不靠锁。
 
 一句话：按“VM 内单线程、跨线程只传 token/唤醒”重构，aio 队列锁和 roots 同步基本可以删掉；但线程边界不能假装不存在，必须把它压缩成无脚本值的原子邮箱。
+
+---
+
+## 11. 实施记录（2026-12-05）
+
+按 §2–§6 落地；§10.5 的“aio 双队列/去锁”属后续独立重构（本轮 `aio_post` 仍按 §5 保留 `pyl_value` + `AioWake::m` 锁，GC 标记期锁内纯枚举）。
+
+- 宿主：`pyl_ApiV1` 62 槽；`VM::ext_roots_floor` 在 `ext_trampoline` / `pyl_ext_plugin_call` / `invoke_ext_cb` 进入插件前保存并置为入口 `roots_n`，正常返回与 longjmp 落点都恢复；`roots_release` 双向夹紧（floor ≤ mark ≤ roots_n）。
+- 删除：`VM::pins/pins_n/pins_cap/pin_free/pin_scope/*`、`pin_grow_values/pin_grow_free/pin_scope_push/x_pin/x_unpin`、`gc_mark_roots` 的 pins 扫描、`vm_destroy` 的三块释放。
+- aio：新增 `pyl_aio_mark_posts(VM&, cb, ud)`；`gc_mark_roots` 以只置灰回调枚举队列 payload。
+- 插件：A 类直接删（各模块入口、socket/expat/sqlite 无 safepoint 构造）；B 类改 mark 钩子/容器（testext PostProbe、mariadb 模块值、ctypes 闭包仍走 `_clo_roots`）；C 类改 mark/push/release（ctypes 批量、socket gai/select、mariadb 行/异常、psycopg 描述项/入口）。
+- 新增用例：`649_ext_roots`、`650_abi_layout_gate`（`tests/ext/badlayout.c`）；611/615 增加 `gc.collect()` 后送达验证。
+- 验证：`./build.sh release` OK；`build/tests` 34013/0；`JOBS=4 tools/run_suite_parallel.sh` 447/0；`tests/ext` gate OK；28 个 ext 相关用例 `PYLUA_GC_STRESS=1 PYLUA_GC_POISON=1` 0 失败；R16 归零（R19/R20 为 keep 表时代的过期规则，另行退役）。

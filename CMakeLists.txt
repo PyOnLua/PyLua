@@ -151,6 +151,13 @@ set_target_properties(testcxx PROPERTIES PREFIX "" SUFFIX ".pil"
   LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
   RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 
+# ABI 版本门禁负例（pyl_abi_version = 999 → loadlib 必须拒绝）
+add_library(badlayout MODULE tests/ext/badlayout.c)
+target_include_directories(badlayout PRIVATE src)
+set_target_properties(badlayout PROPERTIES PREFIX "" SUFFIX ".pil"
+  LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
+  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+
 # ---- 同步 socket 原生核插件（2026-12-03 网络标准库轮）：_socket.pil ----
 # stdlib/socket.pyl 前端；IPv4/IPv6、TCP/UDP、select 原语，仅依赖系统 socket 库。
 add_library(_socket MODULE src/ext/socket/socket_core.c)

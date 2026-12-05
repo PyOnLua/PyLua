@@ -727,15 +727,14 @@ def check_pins():
             for s in sites if s["kind"] == "redundant"]
 
 
-# ---- R16（2026-11-25 去句柄化轮）：裸 pin/unpin 例外清单 ----
-# 「要留的放进作用域」落地后，src/ 内只许三处保持手工 pin：插件 C ABI（x_pin/x_unpin——
-# 句柄是对外契约）、m_list_sort（本地 setjmp 且落点后继续执行，禁 RAII）、调度循环
-# pylV_execute 的 NEWDICT（OP 体禁 RAII）。pyl.h 里"GC pin"段起的定义与守卫类成员不受限。
+# ---- R16（2026-11-25 去句柄化轮 / v7 根作用域轮）：裸 pin/unpin 例外清单 ----
+# 「要留的放进作用域」落地后，src/ 内只许少数几处保持手工 pin：插件 C ABI 的
+# roots_push（唯一对外的临时根入口）、m_list_sort（本地 setjmp 且落点后继续执行，禁 RAII）、
+# 调度循环 pylV_execute 的 NEWDICT（OP 体禁 RAII）。pyl.h 里"GC pin"段起的定义与守卫类成员不受限。
 # fail-closed：清单里的函数若已不含裸 pin 同样报——清单须与代码同步，防它腐烂成摆设。
 RAW_PIN_RE = re.compile(r"\bgc_(?:un)?pin(?:_frame)?\s*\(")
 RAW_PIN_ALLOW = {
-    ("loadlib.cpp", "x_pin"): "插件 C ABI：句柄是对外契约（pylua_ext.h 的 abi->pin/unpin）",
-    ("loadlib.cpp", "x_unpin"): "插件 C ABI：同上",
+    ("loadlib.cpp", "x_roots_push"): "插件 C ABI：根作用域唯一对外入口（pylua_ext.h roots_push）",
     ("methods.cpp", "m_list_sort"): "本地 setjmp 且落点后继续执行——禁 RAII，手工水位",
     ("vm.cpp", "pylV_execute"): "调度循环 OP 体禁 RAII（NEWDICT 的 crafted .plc 分支）",
 }

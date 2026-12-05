@@ -404,11 +404,13 @@ static void raise_sqlite(const pyl_ApiV1* api, pyl_vm* vm, Conn* c, int rc) {
     pyl_value exc = api->new_exception(vm, mod, cls, msg, &err);
     if (!err) {
       const char* name = errorname_of(ext);
-      int h = api->pin(vm, exc);
+      // setattr 走通用属性写（异常实例）；保守挂根到作用域结束
+      uint32_t rf = api->roots_mark(vm);
+      api->roots_push(vm, exc);
       int e2 = 0;
       api->setattr(vm, exc, "sqlite_errorcode", api->new_int(vm, ext), &e2);
       api->setattr(vm, exc, "sqlite_errorname", api->new_str(vm, name, strlen(name)), &e2);
-      api->unpin(vm, h);
+      api->roots_release(vm, rf);
       api->raise_value(vm, exc);
     }
     api->raise_exception(vm, mod, cls, msg);
@@ -536,7 +538,7 @@ static void bind_named(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value para
     const char* key;
     size_t klen;
     pyl_value kv, val;
-    int err = 0, h;
+    int err = 0;
     if (!pname) {
       bind_abort(cu);
       raise_fmt(api, vm, "ProgrammingError",
@@ -545,11 +547,12 @@ static void bind_named(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value para
     key = pname;
     if (*key == ':' || *key == '@' || *key == '$') key++;
     klen = strlen(key);
-    if ((i & 1023) == 0) api->gc_poll(vm);  // params 在实参区有根；kv 稍后单独 pin
+    if ((i & 1023) == 0) api->gc_poll(vm);  // params 在实参区有根；kv 跨 getitem 单独挂根
     kv = api->new_str(vm, key, klen);
-    h = api->pin(vm, kv);
+    uint32_t rk = api->roots_mark(vm);
+    api->roots_push(vm, kv);
     val = api->getitem(vm, params, kv, &err);
-    api->unpin(vm, h);
+    api->roots_release(vm, rk);
     if (err) {
       bind_abort(cu);
       raise_fmt(api, vm, "ProgrammingError",
@@ -718,7 +721,7 @@ static pyl_value make_row(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu) {
   int i;
   pyl_value row = api->new_list(vm);
   // 精确根：new_str/new_bytes 只分配、list_push 只扩容，均不产 safepoint；
-  // 列值一建出即入 row，row 无需逐列 pin。
+  // 列值一建出即入 row，row 无需逐列挂根。
   for (i = 0; i < n; i++) {
     pyl_value v;
     switch (g.column_type(cu->st, i)) {
@@ -752,8 +755,8 @@ static pyl_value make_row(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu) {
 }
 
 // 取一行：1 = 有行，0 = 耗尽，-1 = step 失败（*err_rc 为 SQLite 返回码）。
-// 失败不在此抛错：调用方可能持有 pin（fetch 循环），须先 unpin 再 raise_sqlite
-// （errmsg 在 unpin 前后一致——中间不调 SQLite）。
+// 失败不在此抛错：调用方可能持有根作用域，须先 roots_release 再 raise_sqlite
+// （errmsg 在释放前后一致——中间不调 SQLite）。
 static int step_into_row(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value* out,
                          int* err_rc) {
   int rc;
@@ -975,28 +978,23 @@ static pyl_value cur_fetchmany(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, in
   Cur* cu = (Cur*)user;
   int64_t n = 1, i;
   pyl_value rows;
-  int h, ok = 0;
+  int ok = 0;
   (void)ab;
   (void)kw;
   if (!cur_check_open(api, vm, cu)) return PYL_NONE;
   if (nargs >= 1) n = api->as_int(vm, api->arg(vm, 0), &ok);
   if (!ok || n < 0) n = 1;
   rows = api->new_list(vm);
-  h = api->pin(vm, rows);
   if (cu->st) {
     for (i = 0; i < n; i++) {
       pyl_value row = PYL_NONE;
       int err_rc = 0;
       int r = step_into_row(api, vm, cu, &row, &err_rc);
-      if (r < 0) {
-        api->unpin(vm, h);
-        raise_sqlite(api, vm, cu->conn, err_rc);
-      }
+      if (r < 0) raise_sqlite(api, vm, cu->conn, err_rc);
       if (r == 0) break;
       api->list_push(vm, rows, row);
     }
   }
-  api->unpin(vm, h);
   return rows;
 }
 
@@ -1004,25 +1002,19 @@ static pyl_value cur_fetchall(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
                               pyl_kw* kw, void* user) {
   Cur* cu = (Cur*)user;
   pyl_value rows;
-  int h;
   (void)ab;
   (void)nargs;
   (void)kw;
   if (!cur_check_open(api, vm, cu)) return PYL_NONE;
   rows = api->new_list(vm);
-  h = api->pin(vm, rows);
   while (cu->st) {
     pyl_value row = PYL_NONE;
     int err_rc = 0;
     int r = step_into_row(api, vm, cu, &row, &err_rc);
-    if (r < 0) {
-      api->unpin(vm, h);
-      raise_sqlite(api, vm, cu->conn, err_rc);
-    }
+    if (r < 0) raise_sqlite(api, vm, cu->conn, err_rc);
     if (r == 0) break;
     api->list_push(vm, rows, row);
   }
-  api->unpin(vm, h);
   return rows;
 }
 
@@ -1030,18 +1022,16 @@ static pyl_value cur_description(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
                                  pyl_kw* kw, void* user) {
   Cur* cu = (Cur*)user;
   pyl_value names;
-  int h, i;
+  int i;
   (void)ab;
   (void)nargs;
   (void)kw;
   names = api->new_list(vm);
   if (!cu->st) return names;
-  h = api->pin(vm, names);
   for (i = 0; i < cu->ncols; i++) {
     const char* n = g.column_name(cu->st, i);
     api->list_push(vm, names, api->new_str(vm, n ? n : "", n ? strlen(n) : 0));
   }
-  api->unpin(vm, h);
   return names;
 }
 
@@ -1375,17 +1365,14 @@ int pyl_abi_version(void) { return PYL_ABI_VERSION; }
 pyl_value pyl_module__sqlite3(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                               pyl_kw* kw, void* user) {
   pyl_value m = api->new_module(vm, "_sqlite3");
-  int h;
   (void)ab;
   (void)nargs;
   (void)kw;
   (void)user;
   api_init();
-  h = api->pin(vm, m);
   api->module_set(vm, m, "available", api->new_function(vm, f_available, NULL));
   api->module_set(vm, m, "libversion", api->new_function(vm, f_libversion, NULL));
   api->module_set(vm, m, "load_error", api->new_function(vm, f_load_error, NULL));
   api->module_set(vm, m, "connect", api->new_function(vm, f_connect, NULL));
-  api->unpin(vm, h);
   return m;
 }

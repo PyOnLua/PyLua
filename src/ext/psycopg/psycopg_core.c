@@ -922,10 +922,11 @@ static pyl_value type_of(const pyl_ApiV1* api, pyl_vm* vm, const pyl_obj_hooks* 
 pyl_value pyl_module__psycopg(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                               pyl_kw* kw, void* user) {
   pyl_value m = api->new_module(vm, "_psycopg");
-  int h;
   PG_UNUSED(ab, nargs, kw);
   (void)user;
-  h = api->pin(vm, m);
+  // type_of 走 getattr（可执行脚本）→ 模块值必须挂在根作用域上直到入口返回
+  uint32_t rf = api->roots_mark(vm);
+  api->roots_push(vm, m);
   pg_api_init();
   api->module_set(vm, m, "available", api->new_function(vm, f_available, NULL));
   api->module_set(vm, m, "libversion", api->new_function(vm, f_libversion, NULL));
@@ -944,6 +945,6 @@ pyl_value pyl_module__psycopg(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
   api->module_set(vm, m, "PGresult", type_of(api, vm, &PG_RES_HOOKS));
   api->module_set(vm, m, "PGcancel", type_of(api, vm, &PG_CANCEL_HOOKS));
   api->module_set(vm, m, "PGcancelConn", type_of(api, vm, &PG_CANCEL_CONN_HOOKS));
-  api->unpin(vm, h);
+  api->roots_release(vm, rf);
   return m;
 }

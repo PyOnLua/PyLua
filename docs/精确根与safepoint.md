@@ -75,8 +75,8 @@ using HandleScope = RootScope;   // roots_n 水位 + LIFO 收口
 ### 3.3 native / 宿主
 
 - `pyl_gc_poll(VM&)`：native/宿主长循环每 N 次迭代调用一次。
-- `.pil` ABI v7 新增 `api->gc_poll(pyl_vm*)`；同版本表尾再追加 `api->roots_mark(vm)` / `api->roots_release(vm, mark)`（RootFrame 作用域，C99 的批量根回收），旧 v7 插件字段偏移不变。
-- `src/host/pylua_ext.hpp` 提供 C++ `RootFrame`（基于 roots_mark/release）以及 `PinGuard`/`RootScope`/`IterGuard`；都不接入宿主 longjmp 清理链。
+- `.pil` ABI v7 新增 `api->gc_poll(pyl_vm*)`；表尾为 `api->roots_mark(vm)` / `api->roots_push(vm, v)` / `api->roots_release(vm, mark)`（栈式根作用域；v7 最终布局已删除旧 pin/unpin 两槽，全部槽前移 2 位，旧 .pil 须重编）。
+- `src/host/pylua_ext.hpp` 提供 C++ `RootFrame`（= `RootScope`，基于 roots_mark/push/release）以及 `PinGuard`/`RootScope`/`IterGuard`；都不接入宿主 longjmp 清理链。
 - `Engine::gc_poll()` 作为宿主便捷入口。
 
 ### 3.4 静态门禁
@@ -129,12 +129,13 @@ using HandleScope = RootScope;   // roots_n 水位 + LIFO 收口
 已按新契约迁移：
 
 - `src/core/`、`src/runtime/`、`src/vm/`、`src/compiler/`、`src/host/`；
-- `src/ext/` 全部外置插件已按 v7 契约迁移/复核（ctypes、socket、expat、mariadb、psycopg、sqlite3、ssl、complex、hashlib、aes_gcm_siv）。
-  - ctypes/socket：显式 pin + `RootFrame`，socket 批量路径只 pin 顶层容器并每 256 条 `gc_poll`；
-  - expat：`get_handler` 查找键、`call_handler` 回调实参跨 `getitem/pcall` 挂根；
-  - mariadb：行组装的逐列值用 `roots_mark/release` 批量收口（去掉句柄数组），描述/元数据/行字典的无重入构造去掉多余 pin，参数循环每 1024 条 `gc_poll`；
-  - psycopg：参数/类型/格式/描述转换循环每 1024（描述每 256）条 `gc_poll`，活值均有实参根或显式 pin；
-  - sqlite3：绑定/executemany 循环每 1024 条 `gc_poll`，行构造无 safepoint 窗口，去掉逐行 pin；
+- `src/ext/` 全部外置插件已按 v7 最终契约迁移/复核（ctypes、socket、expat、mariadb、psycopg、sqlite3、ssl、complex、hashlib、aes_gcm_siv）。
+  - 模块入口的 `pin(module)` 全部删除（入口只做 `new_*`/`module_set`，无 safepoint）；
+  - ctypes/socket：临时值一律 `roots_mark/roots_push/roots_release`，socket 批量路径只挂顶层容器并每 256 条 `gc_poll`；
+  - expat：`get_handler` 的查找键与 `call_handler` 的实参无需挂根（dict 查找无用户代码；`pcall` 入口把实参压栈成根）；
+  - mariadb：行组装的逐列值用 `roots_push` 后一次 `roots_release` 收口；模块值不再缓存裸 `pyl_value`（改按 `sys.modules`/`find_global` 现查）；
+  - psycopg：`finish_query`/`conn_get_result` 重排为“先 deliver_notices 再包盒”，删除盒的临时 pin；描述项用单项根作用域；
+  - sqlite3：绑定循环里 `kv` 跨 `getitem`（脚本侧可重载）挂根，行构造无 safepoint 窗口，去掉逐行 pin；
   - ssl/complex/hashlib/aes_gcm_siv：审计确认无活值跨 safepoint（构造期只调 `new_*`，或输出立即返回），无需额外根。
 
 本轮补的根安全点：
@@ -145,7 +146,7 @@ using HandleScope = RootScope;   // roots_n 水位 + LIFO 收口
 - `type_setattr_default`：`name` 跨 `type_slot_write`（property setter）。
 - `n_generic_base` / `n_class_getitem` / `n_type_or` / `n_type_ror` / `sy_breakpointhook`：导入名 `Str*` 跨 `pyl_import_module`。
 - `m_str_splitlines` / `m_bl_splitlines` / `m_u32_splitlines` / `m_arr_tolist` / `mm_group` / `json_from_yy(ARR)`：结果容器改 `Rooted`。
-- 插件 API `api->new_*` / `pcall` / `getattr` / `getitem` / `getiter` / `iternext` / `kwargs` / `repr` 的返回值**不自动入根**；插件跨 API 调用继续使用某个值时，必须显式 `api->pin`，用完 `api->unpin`。全部外置插件已按此复核：批量根用 `roots_mark/release` 收口，长循环调用 `api->gc_poll`（间隔 256/1024）。
+- 插件 API `api->new_*` / `pcall` / `getattr` / `getitem` / `getiter` / `iternext` / `kwargs` / `repr` 的返回值**不自动入根**；插件跨 API 调用继续使用某个值时，必须显式 `roots_push`，作用域末 `roots_release`。跨 native 返回的长期值放 GC 可见容器（插件对象 `mark` 钩子 / 模块容器）。全部外置插件已按此复核：批量根用 `roots_mark/push/release` 收口，长循环调用 `api->gc_poll`（间隔 256/1024）。
 - 旧 `nokeep` 注释统一改为 `nogc` / “不产根”，不再引用保活表。
 
 审计口径：函数内“分配 + 可重入入口”同时出现时，活值必须显式根化或证明到使用点之间无 safepoint；已逐项核对，剩余脚本报出的项均为“无活值跨 safepoint”的误报（如只把新值作为 `pyl_call` 实参、命中后立即返回、或纯注册/构造窗）。

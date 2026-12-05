@@ -52,8 +52,6 @@ pyl_value pyl_module_counter(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                              int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)nargs; (void)kw; (void)user;
   pyl_value m = api->new_module(vm, "counter");
-  int h = api->pin(vm, m);
   api->module_set(vm, m, "make", api->new_function(vm, f_make, NULL));
-  api->unpin(vm, h);
   return m;
 }

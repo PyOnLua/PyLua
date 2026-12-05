@@ -112,16 +112,11 @@ typedef struct {
   int n;
   lpq_res_att_desc* atts;
   char** names;
-  int pin;  // 当前描述项的 pin；-1 = 无
 } SetAttrsCtx;
 
 static void setattrs_cleanup(void* ud) {
   SetAttrsCtx* x = (SetAttrsCtx*)ud;
   int i;
-  if (x->pin >= 0) {
-    x->api->unpin(x->vm, x->pin);
-    x->pin = -1;
-  }
   if (x->names)
     for (i = 0; i < x->n; i++) free(x->names[i]);
   free(x->names);
@@ -138,9 +133,10 @@ static int setattrs_fill_cb(pyl_vm* vm, void* ud) {
     pyl_value d;
     int64_t len;
     int err = 0;
-    if ((i & 255) == 0) api->gc_poll(vm);  // x->descs 在实参区有根；当前项稍后单独 pin
+    if ((i & 255) == 0) api->gc_poll(vm);  // x->descs 在实参区有根；当前项挂到本项作用域
+    uint32_t rd = api->roots_mark(vm);
     d = api->getitem(vm, x->descs, api->new_int(vm, i), NULL);
-    if (d != PYL_UNDEF) x->pin = api->pin(vm, d);
+    api->roots_push(vm, d);
     len = api->len(vm, d, &err);
     if (d == PYL_UNDEF || err || len != 7)
       pg_raise_builtin(api, vm, "TypeError", "descriptions[%d] must be a sequence of 7 items", i);
@@ -153,8 +149,7 @@ static int setattrs_fill_cb(pyl_vm* vm, void* ud) {
     x->atts[i].typid = (lpq_oid)desc_int(api, vm, d, i, 4);
     x->atts[i].typlen = desc_int(api, vm, d, i, 5);
     x->atts[i].atttypmod = desc_int(api, vm, d, i, 6);
-    api->unpin(vm, x->pin);
-    x->pin = -1;
+    api->roots_release(vm, rd);
   }
   return 0;
 }
@@ -222,7 +217,6 @@ static pyl_value res_set_attributes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t a
   x.vm = vm;
   x.descs = descs;
   x.n = (int)n;
-  x.pin = -1;
   if (n > 0) {
     x.atts = (lpq_res_att_desc*)calloc((size_t)n, sizeof(lpq_res_att_desc));
     x.names = (char**)calloc((size_t)n, sizeof(char*));
