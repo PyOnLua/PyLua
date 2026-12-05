@@ -545,10 +545,11 @@ int dec_cmp_values(VM& vm, Value a, Value b) {
   if (mpd_isnan(A) || mpd_isnan(B)) {
     // 任何 NaN 的有序比较信号 InvalidOperation（默认陷阱 → raise；未陷阱 → 无序）
     uint32_t st = MPD_Invalid_operation;
+    // 先取/当前上下文：dec_ctx_current 可能 GC 分配并 OOM longjmp，早于 tmp 分配即可免泄漏
+    mpd_context_t mc = dec_mpdctx(dec_ctx_current(vm));
     mpd_t* tmp = mpd_qnew();
     if (tmp) {
       uint32_t s2 = 0;
-      mpd_context_t mc = dec_mpdctx(dec_ctx_current(vm));
       mpd_qcheck_nans(tmp, A, B, &mc, &s2);
       mpd_del(tmp);
       st |= s2;

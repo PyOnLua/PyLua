@@ -31,7 +31,9 @@ using Value = pyl_value;
 class PinGuard {
  public:
   PinGuard(const pyl_ApiV1* api, pyl_vm* vm, Value v)
-      : api_(api), vm_(vm), slot_(api->pin(vm, v)) {}
+      : api_(api), vm_(vm), slot_(api->pin(vm, v)) {
+    if (slot_ < 0) slot_ = -1;  // 防御：负句柄视为未钉住（当前 ABI 恒非负）
+  }
   ~PinGuard() { if (slot_ >= 0) api_->unpin(vm_, slot_); }
 
   PinGuard(const PinGuard&) = delete;
@@ -41,6 +43,7 @@ class PinGuard {
   void rebind(Value v) {
     if (slot_ >= 0) api_->unpin(vm_, slot_);
     slot_ = api_->pin(vm_, v);
+    if (slot_ < 0) slot_ = -1;
   }
 
  private:
@@ -69,6 +72,7 @@ class RootScope {
   // 钉住并原样返回。内部登记表扩容失败时退化为不钉（返回值仍可用，但不再被保活）。
   Value keep(Value v) {
     int h = api_->pin(vm_, v);
+    if (h < 0) return v;  // 防御：负句柄视为未钉住（当前 ABI 恒非负）
     if (!track(h)) {
       api_->unpin(vm_, h);
       return v;
@@ -113,6 +117,11 @@ class IterGuard {
     it_ = api->getiter(vm, src, &err);
     if (!err) {
       itslot_ = api->pin(vm, it_);
+      if (itslot_ < 0) {  // 防御：负句柄视为不可用（当前 ABI 恒非负）
+        itslot_ = -1;
+        it_ = PYL_NONE;
+        return;
+      }
       elemslot_ = api->pin(vm, PYL_NONE);
     }
   }
@@ -135,8 +144,9 @@ class IterGuard {
     if (r < 0) api_->raise_value(vm_, *out);  // noreturn
     if (r == 0) return false;
     // 元素槽换值：unpin + pin 复用栈顶（本轮产物由此保活到下一轮覆盖）
-    api_->unpin(vm_, elemslot_);
+    if (elemslot_ >= 0) api_->unpin(vm_, elemslot_);
     elemslot_ = api_->pin(vm_, *out);
+    if (elemslot_ < 0) elemslot_ = -1;  // 防御：负句柄视为未钉住
     return true;
   }
 
