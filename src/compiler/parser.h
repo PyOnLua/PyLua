@@ -543,7 +543,7 @@ struct Parser {
     if (!n->a) return nullptr;
     if (!at_kw(KW_IN)) { err = {cur().line, "expected 'in'"}; return nullptr; }
     advance();
-    n->b = parse_expr();
+    n->b = parse_exprlist();
     if (!n->b) return nullptr;
     Node* blk = parse_block();
     if (!blk) return nullptr;

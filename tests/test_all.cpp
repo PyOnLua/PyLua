@@ -4196,6 +4196,18 @@ static void test_sys_exit() {
   mark("[sysexit] done\n");
 }
 
+// 编译器语法拒绝专项：f-string 尾部残留 token / 模块级 yield（629 的正向用例在 suite）
+static void test_compiler_rejects() {
+  mark("[crej] enter\n");
+  VM* vm = vm_create();
+  const char* s1 = "z = f\"{1, 2}\"";
+  CHECK(pyl_compile(*vm, s1, (uint32_t)strlen(s1), "<crej>", "__main__") == nullptr);
+  const char* s2 = "z = yield 1";
+  CHECK(pyl_compile(*vm, s2, (uint32_t)strlen(s2), "<crej>", "__main__") == nullptr);
+  vm_destroy(vm);
+  mark("[crej] done\n");
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
@@ -4240,6 +4252,7 @@ int main(int argc, char** argv) {
     {"dict_memo_str", test_dict_memo_str},
     {"root_scope", test_root_scope},
     {"keep_table", test_keep_table},
+    {"compiler_rejects", test_compiler_rejects},
     {"gc_pause", test_gc_pause},
     {"parked_return", test_parked_return},
     {"rem_dedup", test_rem_dedup},
