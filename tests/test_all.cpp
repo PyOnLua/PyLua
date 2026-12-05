@@ -4290,6 +4290,76 @@ static void test_jump_threading() {
   mark("[jthread] done\n");
 }
 
+// .plc verifier fuzz（item 8）：plain 序列化产物做确定性字节突变/截断——解码器必须接受或
+// 拒绝，绝不能崩溃（锁寄存器域/跳转目标/后继指令校验；面向不可信 .plc 的安全边界）。
+static void test_plc_fuzz() {
+  mark("[plcfuzz] enter\n");
+  VM* vm = vm_create();
+  const char* src =
+      "class K:\n"
+      "    def __init__(self, v):\n"
+      "        self.v = v\n"
+      "def f(n):\n"
+      "    s = 0\n"
+      "    for i in range(n):\n"
+      "        if i % 3 == 0:\n"
+      "            s += i\n"
+      "        elif i > 40:\n"
+      "            break\n"
+      "    try:\n"
+      "        s += K(2).v\n"
+      "    except Exception:\n"
+      "        s -= 1\n"
+      "    while s > 100:\n"
+      "        s //= 2\n"
+      "    return s\n";
+  Proto* p = pyl_compile(*vm, src, (uint32_t)strlen(src), "<plcfuzz>", "__main__");
+  CHECK(p != nullptr);
+  if (!p) { vm_destroy(vm); return; }
+  const char* path = "build/tmp/plcfuzz.plc";
+  CHECK(pyl_serialize(*vm, p, path, true, false));
+  uint32_t len = 0;
+  char* base = pyl_read_file(path, &len);
+  remove(path);
+  CHECK(base != nullptr && len > 20);
+  if (!base || len <= 20) { if (base) free(base); vm_destroy(vm); return; }
+  struct FuzzArg { const uint8_t* data; size_t len; Proto* out; };
+  auto run = [](VM& v, void* ud) {
+    FuzzArg* a = (FuzzArg*)ud;
+    a->out = pyl_deserialize_buf(v, a->data, a->len, "<fuzz>");
+  };
+  uint64_t rng = 0x9E3779B97F4A7C15ull;
+  auto next = [&]() { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; };
+  std::vector<uint8_t> buf(len);
+  int accepted = 0, rejected = 0;
+  const int ITERS = 1200;
+  FILE* quiet = tmpfile();          // CRC/校验诊断转临时文件：失败体多数是预期拒绝
+  FILE* err0 = vm->errout;
+  if (quiet) vm->errout = quiet;
+  for (int it = 0; it < ITERS; it++) {
+    memcpy(buf.data(), base, len);
+    int nmut = 1 + (int)(next() % 4);
+    for (int m = 0; m < nmut; m++) {
+      size_t pos = 16 + (size_t)(next() % (len - 16));  // 跳过魔数/版本头
+      buf[pos] ^= (uint8_t)(1u << (next() & 7));
+    }
+    size_t use = len;
+    if ((it % 7) == 0) use = 16 + (size_t)(next() % (len - 16));
+    FuzzArg a{buf.data(), use, nullptr};
+    Value out = VAL_NONE;
+    int rc = pyl_pcall_native(*vm, run, &a, &out);
+    if (rc == 0 && a.out) accepted++;
+    else rejected++;
+    if ((it % 64) == 0) gc_full(*vm);  // 回收未根的已接受 Proto
+  }
+  free(base);
+  if (quiet) { vm->errout = err0; fclose(quiet); }
+  CHECK(accepted + rejected == ITERS);
+  CHECK(rejected > 0);  // 突变体大多应被校验拒绝
+  vm_destroy(vm);
+  mark("[plcfuzz] done\n");
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
@@ -4337,6 +4407,7 @@ int main(int argc, char** argv) {
     {"compiler_rejects", test_compiler_rejects},
     {"proto_depth_roundtrip", test_proto_depth_roundtrip},
     {"jump_threading", test_jump_threading},
+    {"plc_fuzz", test_plc_fuzz},
     {"gc_pause", test_gc_pause},
     {"parked_return", test_parked_return},
     {"rem_dedup", test_rem_dedup},

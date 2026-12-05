@@ -564,6 +564,9 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
   for (uint32_t i = 0; i < ncode; i++) {
     Instruction inst = code[i];
     if (i_op(inst) >= OP_COUNT) return nullptr;
+    // 寄存器域：任何指令触及的最高寄存器必须落在帧内（畸形 .plc 的 A/B/C 可指向帧外，
+    // VM 不做逐指令寄存器校验——越界写会污染相邻帧）。
+    if (pyl_inst_reg_hi(inst) > (int)maxstack) return nullptr;
     switch ((Op)i_op(inst)) {
       case OP_LOADK: case OP_GETGLOBAL: case OP_SETGLOBAL:
         if (i_bx(inst) >= nk) return nullptr;
@@ -592,9 +595,13 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
         break;
       }
       case OP_FORITER: case OP_FORLOOP:
+        if (i + 2 >= ncode) return nullptr;  // skip-next 后继 JMP 须在指令区内
+        if (i_op(code[i + 1]) != OP_JMP) return nullptr;  // 协议：循环边后继恒为 JMP exit
+        break;
       case OP_FCMPLT: case OP_FCMPLE: case OP_FCMPGT: case OP_FCMPGE:
       case OP_FCMPEQ: case OP_FCMPNE:
-        if (i + 2 >= ncode) return nullptr;  // skip-next 后继 JMP 须在指令区内
+        if (i + 2 >= ncode) return nullptr;
+        if (i_op(code[i + 1]) != OP_JMPF && i_op(code[i + 1]) != OP_JMPT) return nullptr;
         break;
       default: break;
     }
@@ -703,7 +710,8 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
     uint32_t keytag = crc32_buf((const uint8_t*)k, sizeof(k));
     if ((crc ^ keytag) != tag_stored) {
       free(plain);
-      fprintf(stderr, "pylua: %s: bytecode integrity check failed (corrupted or tampered)\n", origin);
+      fprintf(vm.errout ? vm.errout : stderr,
+              "pylua: %s: bytecode integrity check failed (corrupted or tampered)\n", origin);
       return nullptr;
     }
     body.assign(plain, plain + plain_len);
@@ -712,7 +720,8 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
     uint32_t crc_stored = 0;
     memcpy(&crc_stored, buf + sz - 4, 4);
     if (crc_stored != crc32_buf(buf + 8, (size_t)sz - 12)) {
-      fprintf(stderr, "pylua: %s: bytecode CRC mismatch (corrupted or tampered)\n", origin);
+      fprintf(vm.errout ? vm.errout : stderr,
+              "pylua: %s: bytecode CRC mismatch (corrupted or tampered)\n", origin);
       return nullptr;
     }
     body.assign(buf + 8, buf + sz - 4);
