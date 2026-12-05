@@ -2398,6 +2398,8 @@ static Value super_getattr(VM& vm, Super* sp, Str* name) {
                           ? v_ptrv(((Instance*)v_ptr(self_v))->type) : self_v;
         return bind_method(vm, cls_v, w->a);
       }
+      if (w->a == VAL_NONE)  // 只写 property：super 取读侧同 pyl_getattr 报不可读
+        pyl_error(vm, EXC_ATTRIBUTE, "unreadable attribute '%s'", name->data);
       Value args[1] = {self_v};  // property：以 self 调 getter
       return pyl_call(vm, w->a, args, 1);
     }
@@ -2613,8 +2615,8 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
             if (w->kind == W_PROPERTY) {  // 元类上的 property：C.x 调 fget(C)，不是绑定成方法
               if (w->a == VAL_NONE) return false;
               Value args[1] = {obj};
-              *out = pyl_call(vm, w->a, args, 1);
-              return true;
+              // trygetattr：fget 抛 AttributeError 视同未命中（与实例/插件路径同律）
+              return try_call_swallows(vm, w->a, args, 1, 1, ATTR, out);
             }
             *out = bind_method(vm, v_ptrv(t->meta), w->a);
             return true;
@@ -3410,7 +3412,7 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
           if (j >= 32 || !((kwmask >> j) & 1u)) continue;
           Value dv = dpos < f->kw_defaults->size ? f->kw_defaults->items[dpos] : VAL_NONE;
           dpos++;
-          if (dv == VAL_NONE) continue;
+          // 默认值为 None 也必须出现在 __kwdefaults__（掩码位才是"是否有默认"的唯一判据）
           dict_set_str(vm, kd, f->p->kwonly_names[j], dv);
           any = true;
         }

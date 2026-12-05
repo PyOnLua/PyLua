@@ -165,6 +165,13 @@ std::vector<Token> Lexer::run() {
         raw = lo == 'r' || lo1 == 'r';
         fstr = lo == 'f' || lo1 == 'f';
         byts = lo == 'b' || lo1 == 'b';
+        // 双字符前缀只允许 r 与 b/f 组合（rb/br/rf/fr）：rr""、ff""、bb"" 等非法
+        bool ok2 = (lo == 'r' && (lo1 == 'b' || lo1 == 'f')) ||
+                   (lo1 == 'r' && (lo == 'b' || lo == 'f'));
+        if (!ok2) {
+          err = {line, "invalid string prefix"};
+          return {};
+        }
         pos += 2;
       }
       if (fstr && byts) {
@@ -506,7 +513,16 @@ bool Lexer::lex_fstring_inner(std::vector<FStrPart>& parts, char quote, bool tri
         }
         if (e == '\'' || e == '"') { instr = (char)e; esc = false; expr.push_back((char)e); pos++; continue; }
         if (e == '(' || e == '[' || e == '{') { depth++; expr.push_back((char)e); pos++; continue; }
-        if (e == ')' || e == ']') { depth--; expr.push_back((char)e); pos++; continue; }
+        if (e == ')' || e == ']') {
+          if (depth == 0) {  // 表达式内无对应开括号：按语法错误报（此前会损害后续深度判定）
+            err = {line, e == ')' ? "f-string: unmatched ')'" : "f-string: unmatched ']'"};
+            return false;
+          }
+          depth--;
+          expr.push_back((char)e);
+          pos++;
+          continue;
+        }
         if (e == '}') {
           if (depth == 0) break;
           depth--;
@@ -583,6 +599,7 @@ bool Lexer::lex_fstring_inner(std::vector<FStrPart>& parts, char quote, bool tri
       continue;
     }
     if (c == '}' && peekc(1) == '}') { lit.push_back('}'); pos += 2; continue; }  // }} 转义：入一个 }
+    if (c == '}') { err = {line, "f-string: single '}' is not allowed"}; return false; }  // 孤立 }（CPython 同）
     if (c == '\\') {
       if (raw) {
         int n = peekc(1);

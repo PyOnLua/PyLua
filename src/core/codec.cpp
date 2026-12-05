@@ -86,6 +86,13 @@ static ErrMode parse_errors(VM& vm, Str* e) {
   pyl_error(vm, EXC_VALUE, "bad errors value '%.*s'", (int)e->len, e->data);
 }
 
+// xmlcharrefreplace：不可编码的码点转成十进制字符引用 "&#NNN;"（CPython 同）
+static void put_charref(StrBuf& sb, VM& vm, uint32_t cp) {
+  char buf[16];
+  int n = snprintf(buf, sizeof buf, "&#%u;", (unsigned)cp);
+  if (n > 0) sb.put(vm, buf, (uint32_t)n);
+}
+
 // 归一名 → 查别名表
 static bool enc_lookup(Str* raw, EncSpec* out) {
   char buf[32];
@@ -298,6 +305,7 @@ static Bytes* tbl_encode(VM& vm, Str* s, EncKind k, Str* encName, ErrMode em) {
     if (!ok) {
       if (em == ERR_STRICT) { sb.free_buf(vm); codec_err(vm, EXC_UNICODE_ENC, encName, "encode character", i); }
       if (em == ERR_REPLACE) { out[0] = '?'; outlen = 1; ok = true; }
+      else if (em == ERR_XMLCHARREF) put_charref(sb, vm, cp);  // 不再静默丢字
       // ignore：跳过该字符
     }
     if (ok) sb.put(vm, (const char*)out, outlen);
@@ -505,6 +513,12 @@ static Bytes* win_encode(VM& vm, Str* s, uint32_t cp, Str* encName, ErrMode em) 
     free(one);
     return ok;
   };
+  auto put_cp_ref = [&](int i) {  // 不可映射码点 → "&#NNN;"（代理对先合并）
+    uint32_t cpv = (uint32_t)w[i];
+    if (unit_len(i) == 2)
+      cpv = 0x10000u + (((uint32_t)w[i] - 0xD800u) << 10) + ((uint32_t)w[i + 1] - 0xDC00u);
+    put_charref(sb, vm, cpv);
+  };
   // 带状态代码页分支的临时缓冲（函数作用域统一登记：两个清理出口一并释放）
   char* whole = nullptr;    // 整段转换的结果
   wchar_t* w2 = nullptr;    // ignore：紧凑后的可映射码点
@@ -592,7 +606,8 @@ static Bytes* win_encode(VM& vm, Str* s, uint32_t cp, Str* encName, ErrMode em) 
         int i = 0;
         while (i < wn) {
           if (!mappable_at(i)) {
-            sb.putc1(vm, '?');
+            if (em == ERR_XMLCHARREF) put_cp_ref(i);
+            else sb.putc1(vm, '?');
             i += unit_len(i);
             continue;
           }
@@ -623,7 +638,14 @@ static Bytes* win_encode(VM& vm, Str* s, uint32_t cp, Str* encName, ErrMode em) 
       if (m <= 0 || usedDef) {  // 不可映射（W2MB 失败或落入默认替换字符）
         if (em == ERR_STRICT) fail_enc(i);
         if (em == ERR_REPLACE) { mb[0] = '?'; m = 1; }
-        else { i += ulen; continue; }  // ignore
+        else if (em == ERR_XMLCHARREF) {
+          uint32_t cpv = (uint32_t)w[i];
+          if (ulen == 2)
+            cpv = 0x10000u + (((uint32_t)w[i] - 0xD800u) << 10) + ((uint32_t)w[i + 1] - 0xDC00u);
+          put_charref(sb, vm, cpv);
+          i += ulen;
+          continue;
+        } else { i += ulen; continue; }  // ignore
       }
       sb.put(vm, mb, (uint32_t)m);
       i += ulen;
@@ -915,12 +937,20 @@ static Bytes* iconv_encode(VM& vm, Str* s, const char* enc, Str* encName, ErrMod
       else if (lead >= 0xE0 && lead < 0xF0) skip = 3;
       else if (lead >= 0xF0 && lead < 0xF8) skip = 4;
       if (skip > inleft) skip = inleft;
-      if (em == ERR_REPLACE) {
+      if (em == ERR_REPLACE || em == ERR_XMLCHARREF) {
+        // 先冲刷状态转换器的 shift 序列（'?' / 字符引用均为 ASCII，但仍保持转换器状态干净）
         char* ro = out;
         size_t rl = sizeof out;
         if (iconv(cd, nullptr, nullptr, &ro, &rl) != (size_t)-1)
           sb.put(vm, out, sizeof out - rl);
-        sb.putc1(vm, '?');
+        if (em == ERR_REPLACE) {
+          sb.putc1(vm, '?');
+        } else {
+          uint32_t cadv = 0;
+          uint32_t cbad = utf8_get((const uint8_t*)in, (uint32_t)inleft, &cadv);
+          if (cadv > 0 && cadv <= inleft) skip = cadv;
+          put_charref(sb, vm, cbad ? cbad : 0xFFFDu);
+        }
       }
       in += skip;
       inleft -= skip;

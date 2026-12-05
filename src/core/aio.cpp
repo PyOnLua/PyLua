@@ -721,6 +721,15 @@ void aio_close_fd(AioState& st, int fd) {
       CancelIoEx((HANDLE)(intptr_t)fd, &w->ov);
     }
   }
+  // 就绪登记与已排队的就绪回调一并摘除：否则 WSAPoll 仍轮询旧句柄（可能已被复用的
+  // 同值 socket 会串号），排队回调还会在已关闭的 fd 上执行
+  {
+    auto it = st.ready.find(fd);
+    if (it != st.ready.end()) st.ready.erase(it);
+  }
+  st.fires.erase(std::remove_if(st.fires.begin(), st.fires.end(),
+                                [&](const WatchFire& f) { return f.fd == fd; }),
+                 st.fires.end());
   closesocket((SOCKET)fd);  // 挂起 op 以 ABORTED 完成 → dispatch 静默丢弃
 #else
   auto it = st.fds.find(fd);
@@ -788,12 +797,9 @@ void aio_poll(AioState& st, int timeout_ms) {
   if (!st.events.empty()) timeout_ms = 0;  // 已有同步完成事件待取：禁止阻塞 poll
 #ifdef AIO_BACKEND_IOCP
   // v6：就绪登记（WSAPoll）与 IOCP 完成不能同时阻塞——
-  //   纯就绪：WSAPoll(timeout) 真阻塞；混合：先零超时探测就绪，IOCP 等待上限 2ms（已知限制）。
+  //   两者都存在时先用零超时探测就绪，IOCP 等待上限 2ms；纯就绪也不能无限阻塞在
+  //   WSAPoll（它看不见 PQCS 唤醒/aio_post），同样按 2ms 分片，保证跨线程唤醒及时返回。
   if (!st.ready.empty()) {
-    if (st.pending.empty()) {
-      win_poll_ready(st, timeout_ms);
-      return;
-    }
     if (win_poll_ready(st, 0)) timeout_ms = 0;
     else if (timeout_ms < 0 || timeout_ms > 2) timeout_ms = 2;
   }

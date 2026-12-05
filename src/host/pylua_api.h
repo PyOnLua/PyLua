@@ -36,7 +36,11 @@ template <> struct Conv<int64_t> {
 };
 template <> struct Conv<int> {
   static Value to(VM& vm, int v) { return pyl_int(vm, v); }
-  static int from(VM& vm, Value v) { return (int)Conv<int64_t>::from(vm, v); }
+  static int from(VM& vm, Value v) {
+    int64_t i = Conv<int64_t>::from(vm, v);
+    if (i < INT32_MIN || i > INT32_MAX) pyl_error(vm, EXC_OVERFLOW, "int out of range for C int");
+    return (int)i;
+  }
 };
 template <> struct Conv<double> {
   static Value to(VM&, double v) { return v_dblv(v); }
@@ -74,6 +78,8 @@ template <typename T>
 struct Conv<std::vector<T>> {
   static Value to(VM& vm, const std::vector<T>& v) {
     Rooted<List*> l(vm, pyl_new_list(vm));  // 容器跨填装保活
+    if (v.size() > 0x3FFFFFFFu)  // cap/size 为 uint32：静默截断会把元素丢出活区
+      pyl_error(vm, EXC_OVERFLOW, "vector too large for list");
     if (!v.empty()) {
       // 免倍增 realloc 的对数轮次与累计 ~2n 槽搬运——数值元素（Conv 无分配）时循环退化为纯直写
       l->items = (Value*)pyl_realloc_checked(vm, l->items, 0,
@@ -652,25 +658,29 @@ class Engine {
 
   // ---------------- 脚本执行 ----
   int run_file(const char* path) {
-    FILE* f = fopen(path, "rb");
-    if (!f) {
-      fprintf(stderr, "pylua: cannot open %s\n", path);
-      return 2;
+    std::string src;
+    {
+      FILE* f = fopen(path, "rb");
+      if (!f) {
+        fprintf(stderr, "pylua: cannot open %s\n", path);
+        return 2;
+      }
+      struct FileCloser {  // 源缓冲分配可抛 bad_alloc：FILE* 由栈上守卫关闭（此段无 VM 调用/长跳）
+        FILE* fp = nullptr;
+        ~FileCloser() { if (fp) fclose(fp); }
+      } fc{f};
+      fseek(f, 0, SEEK_END);
+      long sz = ftell(f);
+      fseek(f, 0, SEEK_SET);
+      if (sz < 0 || sz > 64 * 1024 * 1024) {
+        fprintf(stderr, "pylua: cannot read %s\n", path);
+        return 2;
+      }
+      src.resize((size_t)sz);
+      size_t rd = fread(src.data(), 1, (size_t)sz, f);
+      src.resize(rd);
     }
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (sz < 0 || sz > 64 * 1024 * 1024) {
-      fclose(f);
-      fprintf(stderr, "pylua: cannot read %s\n", path);
-      return 2;
-    }
-    std::string src((size_t)sz, 0);
     CxxGuard<std::string> gsrc(*vm_, &src);  // 编译/执行 OOM longjmp 时释放源缓冲
-    size_t rd = fread(src.data(), 1, (size_t)sz, f);
-    fclose(f);
-    f = nullptr;  // R12：规范 §8 释放后置空
-    src.resize(rd);
     // __file__ = 脚本文件绝对路径（run_source 则不定义——与 CLI / CPython 同）
     return pyl_run_source_env(*vm_, src.data(), (uint32_t)src.size(), path, env(), path);
   }
@@ -701,6 +711,7 @@ class Engine {
   Ret call_of(const char* module, const char* fn, Args... args) {
     Value f = global_of(module, fn);
     if (f == VAL_NONE) pyl_error(*vm_, EXC_NAME, "function '%s.%s' not found", module, fn);
+    PinGuard fpin(*vm_, f);  // 实参封送会分配；可重入脚本不得让 callable 从保活层脱落
     PinnedCallArgs<Args...> pa(*vm_, args...);
     Value r = pyl_call(*vm_, f, pa.vals, (uint32_t)sizeof...(Args));
     // 转换期间钉住返回值：pyl_call 只把它收养进保活表
@@ -754,6 +765,7 @@ class Engine {
         last_error_ = "function not found: " + std::string(module) + "." + fn;
         break;
       }
+      PinGuard fpin(*vm_, f);
       PinnedCallArgs<Args...> pa(*vm_, args...);
       Value r;
       if (pyl_pcall(*vm_, f, pa.vals, (uint32_t)sizeof...(Args), &r) != 0) {
@@ -783,6 +795,7 @@ class Engine {
     Value f = global_of(module, fn);
     if (f == VAL_NONE)
       pyl_error(*vm_, EXC_NAME, "function '%s.%s' not found", module, fn);
+    PinGuard fpin(*vm_, f);  // 同 call_of：封送/绑定期间保活 callable
     PinnedCallArgs<Args...> pa(*vm_, args...);
     Value coro = pyl_call(*vm_, f, pa.vals, (uint32_t)sizeof...(Args));
     if (!v_is_ptr(coro) || v_ptr(coro)->tt != T_COROUTINE)
@@ -830,6 +843,7 @@ class Engine {
         last_error_ = "function not found: " + std::string(module) + "." + fn;
         break;
       }
+      PinGuard fpin(*vm_, f);
       PinnedCallArgs<Args...> pa(*vm_, args...);
       Value coro;
       if (pyl_pcall(*vm_, f, pa.vals, (uint32_t)sizeof...(Args), &coro) != 0) {
@@ -924,6 +938,7 @@ class Engine {
           return VAL_NONE;
         });
       };
+      eng_.reserve_keep_raw(1);  // 先预留：后续 push_back 不再分配
       void* box = new CtorBox{&eng_, type()};
       eng_.keep_member_box(box);
       eng_.reg_on(cls_dict_, "__init__", thunk, box);
@@ -932,6 +947,7 @@ class Engine {
 
     template <typename Ret, typename... Args>
     ClassBinder& def(const char* mname, Ret (T::*fn)(Args...)) {
+      eng_.reserve_keep_raw(1);
       void* box = member_box(fn, type());
       eng_.keep_member_box(box);  // 先登记属主：reg_on 内部有分配，OOM 长跳时晚登记即永久泄漏
       eng_.reg_on(cls_dict_, mname, MemberThunk<T, Ret, Args...>::call, box);
@@ -939,6 +955,7 @@ class Engine {
     }
     template <typename Ret, typename... Args>
     ClassBinder& def(const char* mname, Ret (T::*fn)(Args...) const) {
+      eng_.reserve_keep_raw(1);
       void* box = member_box(fn, type());
       eng_.keep_member_box(box);
       eng_.reg_on(cls_dict_, mname, MemberThunkC<T, Ret, Args...>::call, box);
@@ -948,6 +965,7 @@ class Engine {
     template <typename F>
     ClassBinder& def_readonly(const char* fname, F T::*field) {
       // property 语义：fget native（调用约定：pyl_call(fget, [obj])，thunk 内 self_ptr 读 stack[ab]）
+      eng_.reserve_keep_raw(1);
       auto* box = member_box(field, type());
       eng_.keep_member_box(box);
       // 到入 cls_dict_ 之间只有分配（驻留/dict_set_str）——不是 GC 点，无需挂根；字段先清（gc_alloc 不清零）
@@ -1030,6 +1048,8 @@ class Engine {
   }
   // 成员盒（平凡析构）登记：Engine 析构统一 operator delete
   void keep_member_box(void* p) { keep_raw_.push_back(p); }
+  // 先预留登记槽：bad_alloc 只可能发生在盒子分配之前，避免"盒子已建、push_back 抛"的泄漏
+  void reserve_keep_raw(size_t n) { keep_raw_.reserve(keep_raw_.size() + n); }
 
  private:
   VM* vm_;

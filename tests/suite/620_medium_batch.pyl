@@ -1,0 +1,157 @@
+# 620_medium_batch — Medium 批次回归
+#  1) __kwdefaults__ 保留默认值 None
+#  2) 元类 property 经 trygetattr（hasattr）吞 AttributeError
+#  3) super 取只写 property → AttributeError（非 NoneType 调用）
+#  4) codec xmlcharrefreplace 在代码页路径不再静默丢字
+#  5) f-string !a 走 ascii()（非 ASCII 转义）
+#  6) lexer：非法双字母前缀 / 孤立 } / 括号失衡仍是 SyntaxError
+#  7) array.remove 的 __eq__ 重入建立导出 → BufferError
+#  8) sys.monitoring free_tool_id 清理 DISABLE 位图（同 tool/同一 code 复用）
+#  9) f_locals 快照 / 未初始化局部 / 尾调用帧身份 sanity
+import sys
+
+# 0) lexer（编译诊断立即输出；对应 print 统一延后，保证两种捕获方式顺序一致）
+lex_res = []
+for src in ('f"}"', 'x = rr"a"', 'x = ff"a"', 'x = bb"a"', 'f"{a)}"', 'f"{a]}"', 'f"{(a}}"'):
+    try:
+        compile(src, '<l620>', 'exec')
+        lex_res.append((src, False))
+    except SyntaxError:
+        lex_res.append((src, True))
+for src, bad in lex_res:
+    print('lexer_bad', 'ok' if bad else 'none', src)
+print('lexer_valid', compile('x = rb"a"\ny = fr"{x}"', '<l620>', 'exec') is not None)
+
+# 1) __kwdefaults__
+def kf(*, a=1, b=None, c=3):
+    pass
+
+print('kwdefaults', kf.__kwdefaults__)
+
+# 2) 元类 property + trygetattr
+class Meta(type):
+    @property
+    def boom(cls):
+        raise AttributeError('nope')
+
+class C(metaclass=Meta):
+    pass
+
+print('hasattr_meta', hasattr(C, 'boom'))
+
+# 3) super 只写 property
+class A:
+    def _setw(self, v):
+        pass
+    w = property(None, _setw)
+
+class B(A):
+    def t(self):
+        return super().w
+
+try:
+    B().t()
+    print('super_wo none')
+except AttributeError:
+    print('super_wo ok')
+
+# 4) codec xmlcharrefreplace
+print('xmlref_gbk', '\U0001F600'.encode('gbk', 'xmlcharrefreplace'))
+print('xmlref_gbk_cn', '\u4e2d'.encode('gbk', 'xmlcharrefreplace'))
+print('xmlref_latin', '\u4e2d'.encode('latin-1', 'xmlcharrefreplace'))
+print('xmlref_utf8', '\U0001F600'.encode('utf-8', 'xmlcharrefreplace'))
+
+# 5) f-string !a
+s = '\u4e2d'
+print('fstr_ascii', f'{s!a}')
+print('fstr_str', f'{s!s}')
+
+# 6) lexer 校验已前置到脚本最前（诊断输出顺序）
+
+# 7) array.remove：__eq__ 重入建立导出
+import array
+
+class Trap:
+    def __init__(self, a):
+        self.a = a
+        self.mv = None
+        self.done = False
+    def __eq__(self, other):
+        if not self.done:  # 只导出一次：第二次 remove 用于验证释放后可正常缩容
+            self.mv = memoryview(self.a)
+            self.done = True
+        return True
+
+a = array.array('i', [7, 8])
+t = Trap(a)
+try:
+    a.remove(t)
+    print('arr_remove none', len(a))
+except BufferError:
+    print('arr_remove ok', len(a))
+t.mv = None  # 释放导出（视图析构在 GC 时生效）
+import gc
+gc.collect()
+a.remove(t)
+print('arr_remove_after', len(a))
+
+# 8) monitoring：free_tool_id 后同一 tool/同一 code 的 DISABLE 位不复用
+mon = sys.monitoring
+ev = mon.events
+
+def g():
+    aa = 1
+    bb = 2
+    return aa + bb
+
+hits = []
+def cb(c, off):
+    hits.append(off)
+    return mon.DISABLE
+
+mon.use_tool_id(0, 't620')
+mon.register_callback(0, ev.LINE, cb)
+mon.set_local_events(0, g.__code__, ev.LINE)
+print('mon_call1', g())
+n1 = len(hits)
+mon.free_tool_id(0)
+hits2 = []
+def cb2(c, off):
+    hits2.append(off)
+mon.use_tool_id(0, 't620b')
+mon.register_callback(0, ev.LINE, cb2)
+mon.set_local_events(0, g.__code__, ev.LINE)
+print('mon_call2', g())
+print('mon_local_clear', n1, len(hits2))
+mon.free_tool_id(0)
+
+# 9) sanity：f_locals 快照 / 未初始化局部 / 尾调用帧身份
+def f_locals():
+    x = 1
+    fr = sys._getframe(0)
+    y = 2
+    return fr.f_locals
+
+d = f_locals()
+print('f_locals', d['x'], d['y'])
+
+def f_unbound_container():
+    if False:
+        x = 1
+    return [x]
+
+for fn in (f_unbound_container,):
+    try:
+        fn()
+        print('unbound none')
+    except NameError:
+        print('unbound ok')
+
+def tail():
+    fr = sys._getframe(0)
+    def inner(x=sys._getframe(1)):
+        return x.f_code.co_name  # 取活帧的 code 名（死帧访问 f_code 会按设计报错）
+    return inner()
+
+print('tail_frame', tail())
+print('620 ok')

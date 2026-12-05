@@ -1,0 +1,54 @@
+  File "<l620>", line 1, col 3
+    f"}"
+      ^
+    SyntaxError: f-string: single '}' is not allowed
+  File "<l620>", line 1, col 5
+    x = rr"a"
+        ^
+    SyntaxError: invalid string prefix
+  File "<l620>", line 1, col 5
+    x = ff"a"
+        ^
+    SyntaxError: invalid string prefix
+  File "<l620>", line 1, col 5
+    x = bb"a"
+        ^
+    SyntaxError: invalid string prefix
+  File "<l620>", line 1, col 5
+    f"{a)}"
+        ^
+    SyntaxError: f-string: unmatched ')'
+  File "<l620>", line 1, col 5
+    f"{a]}"
+        ^
+    SyntaxError: f-string: unmatched ']'
+  File "<l620>", line 1
+    f"{(a}}"
+    ^
+    SyntaxError: invalid f-string expression: expected ')'
+lexer_bad ok f"}"
+lexer_bad ok x = rr"a"
+lexer_bad ok x = ff"a"
+lexer_bad ok x = bb"a"
+lexer_bad ok f"{a)}"
+lexer_bad ok f"{a]}"
+lexer_bad ok f"{(a}}"
+lexer_valid True
+kwdefaults {'a': 1, 'b': None, 'c': 3}
+hasattr_meta False
+super_wo ok
+xmlref_gbk b'&#128512;'
+xmlref_gbk_cn b'\xd6\xd0'
+xmlref_latin b'&#20013;'
+xmlref_utf8 b'\xf0\x9f\x98\x80'
+fstr_ascii '\u4e2d'
+fstr_str 中
+arr_remove ok 2
+arr_remove_after 1
+mon_call1 3
+mon_call2 3
+mon_local_clear 3 3
+f_locals 1 2
+unbound ok
+tail_frame inner
+620 ok
