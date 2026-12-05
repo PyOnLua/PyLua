@@ -1,5 +1,7 @@
 # ABI v5 扩展计划（面向 DB-API 2.0）
 
+> **布局提示（2026-12-05）**：ABI v7 最终布局已删除 `pin/unpin`、把 v2–v6 全部槽前移 2 位（版本号仍 7），本文中的槽数与偏移是当时状态；当前表结构见 [插件开发](插件开发.md) §2 / [pylua_ext.h](../src/host/pylua_ext.h)。
+
 > 状态：**已执行（2026-12-04）**。ABI v5 + 文档 + 回归已落地；`dbapi.pyl` / `sqlite3.pyl` / `_sqlite3.pil` 仍未实现。
 > 关联：[DB-API设计.md](DB-API设计.md)。DB-API 设计稿 §2.1 已按 v5 能力更新。
 > 执行偏差（相对原稿）：① 测试编号 575–577 已被调试体系用例占用，本轮用例改为 **584–586**；② 插件类型 `tp_flags` 实取 **22044**（脚本 heap 类的位集：含 BASETYPE/HEAPTYPE、无 IMMUTABLETYPE），原稿 20738 缺 BASETYPE/HEAPTYPE 且含 IMMUTABLETYPE，与"允许继承与类属性写入"目标冲突。

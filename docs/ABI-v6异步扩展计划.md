@@ -1,5 +1,7 @@
 # ABI v6 实施计划：asyncio L1 事件桥 + 8 个通用槽
 
+> **布局提示（2026-12-05）**：ABI v7 最终布局已删除 `pin/unpin`、把 v2–v6 全部槽前移 2 位（版本号仍 7，62 函数槽），并新增 `roots_mark/roots_push/roots_release`；本文中的“60 槽/17 槽”、`api->pin` 契约与 `v6_slots` 计数是当时状态。当前表结构与 aio 根契约见 [插件开发](插件开发.md) §2/§2.5、[精确根与safepoint](精确根与safepoint.md) §3.3。
+
 > 状态：**已实施（2026-12-05）**，未提交。门禁：`build.sh release` OK；`--test-suite tests/suite` **414 通过 / 0 失败**（默认与 `MIMALLOC=1` 两档）；`build/tests` **34001 通过 / 0 失败**（`MIMALLOC=1` 档 34009/0）；`build.sh check` PASS；`tests/ext` 门禁 OK。
 > 关联：[ABI-v5扩展计划.md](ABI-v5扩展计划.md)（表尾追加 / `struct_size` 探测范式）、[DB-API设计.md](DB-API设计.md)、[插件开发.md](插件开发.md)、[已知问题.md](已知问题.md)、psycopg 驱动轮（`.zcode/plans/plan-sess_0496fc63-*.md`）。
 >

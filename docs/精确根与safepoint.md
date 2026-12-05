@@ -76,6 +76,8 @@ using HandleScope = RootScope;   // roots_n 水位 + LIFO 收口
 
 - `pyl_gc_poll(VM&)`：native/宿主长循环每 N 次迭代调用一次。
 - `.pil` ABI v7 新增 `api->gc_poll(pyl_vm*)`；表尾为 `api->roots_mark(vm)` / `api->roots_push(vm, v)` / `api->roots_release(vm, mark)`（栈式根作用域；v7 最终布局已删除旧 pin/unpin 两槽，全部槽前移 2 位，旧 .pil 须重编）。
+- 插件分发入口（`ext_trampoline` / `pyl_ext_plugin_call` / `invoke_ext_cb`）在进入前把 `VM::ext_roots_floor` 置为当前 `roots_n`，正常与 longjmp 落点恢复；`roots_release` 把 mark 双向夹紧到 `[ext_roots_floor, roots_n]`，插件无法释放宿主入口以下的根。
+- `aio_post` 队列 payload 由 `pyl_aio_mark_posts` 在 GC 标记期枚举（持 `AioWake::m`，回调只 `gc_mark_value`，禁分配/禁 VM API）；drain 弹出时 `invoke_ext_cb` 先把 payload 压栈成根。
 - `src/host/pylua_ext.hpp` 提供 C++ `RootFrame`（= `RootScope`，基于 roots_mark/push/release）以及 `PinGuard`/`RootScope`/`IterGuard`；都不接入宿主 longjmp 清理链。
 - `Engine::gc_poll()` 作为宿主便捷入口。
 
@@ -94,7 +96,7 @@ using HandleScope = RootScope;   // roots_n 水位 + LIFO 收口
 
 1. **写回规则**：解释器每条指令的结果必须在到达下一个 safepoint 前写回 `base[...]`。
 2. **handle 规则**：native 代码跨 `pyl_call`/`pyl_hash`/`pyl_eq`/`pyl_strvalue`/`dict_set` 等可能重入的点，必须用 `Handle`/`PinGuard`/`Rooted`/`RootScope`；裸 `GCObject*` 只允许在“确定无 safepoint”的窗口内使用。
-3. **重入原语自保**：`dict_set`/`pyl_hash`/`pyl_eq` 等内部按需 pin 参数；调用方不为“传进去的参数”额外挂根。
+3. **重入原语自保**：`dict_set`/`pyl_hash`/`pyl_eq` 等内部按需挂根参数；调用方不为“传进去的参数”额外挂根。
 4. **构造器**：`gc_alloc` 不清零；构造期间不得出现 safepoint（不得调用用户代码），或由构造器自行保证 GC 可见字段已初始化。
 5. **协程**：handle 属于创建它的协程；`RootScope` 析构断言 `vm.co == co`；跨协程持久值走 `hold`。
 6. **longjmp**：`pylV_execute`/`pyl_pcall`/`pyl_pcall_native`/`mon_py_resume_guarded`/宿主保护帧在 `setjmp` 前保存 `roots_n`，落点恢复；被抛弃帧的 `HandleScope` 不析构也不会泄漏。
@@ -108,7 +110,7 @@ using HandleScope = RootScope;   // roots_n 水位 + LIFO 收口
 | `VM::keep` / `keep_n` / `keep_cap` / `keep_mark` | 删除 |
 | `gc_keep_push` / `gc_keep_mark` / `gc_keep_release` / `gc_keep_host_flush` | 删除 |
 | `keep_trim` / `gc_check_tail` | 删除 |
-| `KeepRelease` | 删除（长循环改用显式 pin + `pyl_gc_poll`） |
+| `KeepRelease` | 删除（长循环改用显式 `roots_push`/`gc_pin` + `pyl_gc_poll`） |
 | `VM::exec_depth` / `host_calls` | 删除 |
 | `gc_alloc` 自动入根 | 改为未根分配 |
 | `pyl_new_list`/`pyl_new_dict`/`pyl_new_set` 自动保活 | 改为未根返回 |
@@ -120,7 +122,7 @@ using HandleScope = RootScope;   // roots_n 水位 + LIFO 收口
 - `gc_alloc`/`pyl_new_*` 返回后，若在下一个 safepoint 前没有写入 `stack`/`roots`，对象可能被回收。
 - 长循环 native 代码必须显式 `pyl_gc_poll`；否则内存只增不减（不再有 keep 表的隐式回收窗口）。
 - 旧 `.plc`（指令 0–83）仍可加载，但调用/批量分配前没有 `OP_SAFEPOINT`，只依赖解释器兜底检查；按新契约应重新编译以携带显式 safepoint（本分支无兼容负担）。
-- 旧 `.pil`（ABI v6）不再兼容；插件需按 v7 重新编译，长循环调用 `api->gc_poll`。
+- 旧 `.pil`（ABI v6 以及 ABI v7 删除 pin/unpin 之前的布局）不再兼容；插件需按当前 v7 头重新编译，长循环调用 `api->gc_poll`。加载期只按 `pyl_abi_version`（`> 宿主版本` 拒绝）把关，不引入布局签名。
 
 ---
 

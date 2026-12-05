@@ -13,7 +13,7 @@
 - 标准库为三层架构（详见[标准库说明](标准库说明.md)）：
   - **原生层**：C++ 直实现，`vm_bootstrap` 注册（`math/time/sys/json/gc/serialize/weakref/zlib/array` + 10 个单下划线内核）。
   - **脚本层**：`stdlib/` 顶层模块 + 包目录（`email/html/http/urllib/xml` 镜像 CPython；`db`、`debugger` 为项目扩展，顶层留兼容 shim）。
-  - **外置 `.pil` 层**：二进制插件（v5 C ABI，41 槽；旧 v1–v4 插件按 `struct_size` 兼容）+ 脚本前端，先例为 `_ctypes.pil`。
+  - **外置 `.pil` 层**：二进制插件（v7 C ABI，62 槽；v7 最终布局删除了 `pin/unpin`）+ 脚本前端，先例为 `_ctypes.pil`。
 - 不支持 CPython `.pyd`/`.so` C 扩展 ABI；`import` 探测链为源码/`.py`/`.plc`/`.pil`。
 - 兼容口径是**接口级**：模块可导入、常用 API 存在、常见路径行为正确；边界与偏差逐条写入[已知问题](已知问题.md) §3.3。
 
@@ -98,9 +98,9 @@
 ### 5.3 `.pil` 的固有限制（写入文档，实施时必须遵守）
 
 - 单文件 `embed` 构建**不内嵌 `.pil`**（`build.sh` 只内嵌脚本标准库；`_ctypes.pil` 同款限制）。
-- 每平台单独构建/签名；插件 ABI 当前为 v6（`pyl_ApiV1` 60 槽；v5 追加 `new_tuple/new_set/new_exception/raise_exception/barrier` 与迭代槽 `getiter/iternext`；v6 追加 asyncio 事件桥 9 槽与通用 8 槽），扩展只能向后兼容尾加。C++ 插件可选薄封装 `src/host/pylua_ext.hpp`（见 `插件C++封装.md`）。
+- 每平台单独构建/签名；插件 ABI 当前为 v7（`pyl_ApiV1` 62 槽；v5 追加 `new_tuple/new_set/new_exception/raise_exception/barrier` 与迭代槽 `getiter/iternext`；v6 追加 asyncio 事件桥 9 槽与通用 8 槽；v7 删除 `pin/unpin`、新增 `gc_poll` 与 `roots_mark/roots_push/roots_release`）。C++ 插件可选薄封装 `src/host/pylua_ext.hpp`（见 `插件C++封装.md`）。
 - 插件对象（v5）：每个 `pyl_obj_hooks` 对应真类型（`type`/`isinstance`/类属性），支持 `getattr/setattr/free` 与 `mark/iter/next/len/getitem/contains/call/repr` 钩子、`PYL_OBJ_ALLOW_ATTRS` 脚本属性字典；**仍不支持** `setitem`/`delitem`/`hash`/`eq`/比较、原生句柄代理子类与从 C 造类（见 `已知问题.md` §3.4）。
-- v1–v4 插件继续按 `struct_size` 兼容加载；旧 `[value, error]` 列表错误约定冻结，v5 新代码统一抛真实异常。
+- v1–v4 插件继续按 `struct_size` 兼容加载（v7 最终布局因删除 `pin/unpin` 导致函数槽偏移变化，旧 `.pil` 需重编；`pyl_obj_hooks` 的 `struct_size` 兼容规则不变）；旧 `[value, error]` 列表错误约定冻结，v5 新代码统一抛真实异常。
 - 宿主分配的指针不能交给插件 `free`（反之亦然）；`.pil` DLL 有自己的 CRT。
 - 7 步导入链中 `.pil` 是最后一步；入口符号为 `pyl_module_<name>`（`.` 换 `_`）。
 

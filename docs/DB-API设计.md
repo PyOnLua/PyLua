@@ -38,7 +38,7 @@
 
 ### 2.1 `.pil` ABI 约束
 
-插件 ABI 已升级为 **v5 / 41 槽**（`src/host/pylua_ext.h`；2026-12-04 落地，见 [ABI-v5扩展计划.md](ABI-v5扩展计划.md)）：
+插件 ABI 当前为 **v7 / 62 槽**（`src/host/pylua_ext.h`；v5 能力于 2026-12-04 落地，v7 最终布局删除了 `pin/unpin` 并新增 `roots_mark/roots_push/roots_release`，见 [插件开发.md](插件开发.md) §2）：
 
 - 能构造 `int/float/str/bytes/list/dict/tuple/set/frozenset/module/function/T_PLUGIN`；
 - 能按 `module.cls` 实例化并抛出已存在的脚本异常类（`new_exception` / `raise_exception`），失败按类型化异常传播；
@@ -519,6 +519,6 @@ pyl_value pyl_module__sqlite3(const pyl_ApiV1* api, pyl_vm* vm, ...);
 
 - `winsqlite3.dll` 是 Windows 系统组件，版本/编译选项随 OS 变化；本轮不保证与 CPython 自带 SQLite 完全同版。后续可在不改 DB-API 层的前提下增加 vendored SQLite 后端。
 - `db`、`debugger` 包已登记 `tools/embed_stdlib.py` 的 `PACKAGES`，可随内嵌构建装载；`_sqlite3.pil` 仍必须外置（单文件 embed 不含 `.pil`）。`email`/`html`/`http`/`urllib`/`xml` 暂不入内嵌表。
-- 不实现回调类扩展（UDF/trace/authorizer），避免 VM 重入与 pin 复杂度。
+- 不实现回调类扩展（UDF/trace/authorizer），避免 VM 重入与根管理复杂度。
 - 不承诺跨数据库的 SQL 方言、事务隔离级别、自增/upsert/JSON/RETURNING 行为一致。
 - 当前工作区有父任务未提交的 `logging.pyl`/`unittest.pyl` 与 573/574 测试；DB 实施与提交必须与它们隔离。
