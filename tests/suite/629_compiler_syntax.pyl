@@ -1,0 +1,5 @@
+# 629_compiler_syntax — 合法 f-string 与 for 迭代器 exprlist（拒绝路径见 tests/test_all.cpp 的 compiler_rejects）。
+x = f"{1 + 2}"
+print('fstr', x)
+for v in 1, 2:
+    print('for', v)

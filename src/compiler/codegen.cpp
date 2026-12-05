@@ -1489,6 +1489,10 @@ struct Codegen {
       err = {line, "invalid f-string expression: " + ps.err.msg};
       return nullptr;
     }
+    if (ps.cur().kind != TK_EOF && ps.cur().kind != TK_NEWLINE) {  // 合法表达式后还有残留 token
+      err = {line, "invalid f-string expression: unexpected token"};
+      return nullptr;
+    }
     if (n) {
       bool has_yield = false;
       scan_yield(n, has_yield, true);
@@ -3962,6 +3966,10 @@ struct Codegen {
     std::vector<Str*> no_kwonly;
     Proto* p = finish_proto(&fs, "<module>", 0, nullptr, nullptr, no_params, no_kwonly);
     if (!p) return nullptr;
+    if (p->flags & PF_GENERATOR) {  // 模块级 yield/await：整脚本会被当生成器静默不执行
+      err = {fs.cur_line, "yield/await outside function"};
+      return nullptr;
+    }
     p->module_name = pyl_str_c(vm, modname);
     return p;
   }
