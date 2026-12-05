@@ -89,6 +89,7 @@ Str* pyl_str_new(VM& vm, const char* p, uint32_t n, bool intern) {
     Str* s = (Str*)gc_alloc(vm, T_STR, sizeof(Str) + n + 1);
     s->hash = hash;
     s->h.marked |= GC_HASH_OK;  // 建时已算哈希：免首次 pyl_hash 重算
+    if (str_bytes_are_ascii(p, n)) s->h.marked |= GC_ASCII;
     s->len = n;
     if (n) memcpy(s->data, p, n);
     s->data[n] = 0;
@@ -102,6 +103,7 @@ Str* pyl_str_new(VM& vm, const char* p, uint32_t n, bool intern) {
   Str* s = (Str*)gc_alloc(vm, T_STR, sizeof(Str) + n + 1);
   s->hash = hash;
   s->h.marked |= GC_HASH_OK;
+  if (str_bytes_are_ascii(p, n)) s->h.marked |= GC_ASCII;
   s->len = n;
   if (n) memcpy(s->data, p, n);
   s->data[n] = 0;
@@ -113,8 +115,9 @@ Str* pyl_str_new(VM& vm, const char* p, uint32_t n, bool intern) {
 uint32_t pyl_str_cplen(Str* s) {
   uint32_t n = s->len;
   const uint8_t* p = (const uint8_t*)s->data;
+  if (s->h.marked & GC_ASCII) return n;  // 建串时已判：全 ASCII → 字节数==码点数
   uint32_t i = 0;
-  // ASCII 快路径：无高位字节时字节数即码点数（常见热点）
+  // ASCII 快路径：无高位字节时字节数即码点数（对未标位的串/半建窗仍正确）
   while (i < n && p[i] < 0x80) i++;
   if (i == n) return n;
   uint32_t cnt = i;
@@ -129,6 +132,7 @@ uint32_t pyl_str_cplen(Str* s) {
 
 uint32_t pyl_str_cp_to_byte(Str* s, uint32_t cps) {
   uint32_t n = s->len;
+  if (s->h.marked & GC_ASCII) return cps < n ? cps : n;  // 全 ASCII：码点下标==字节偏移
   const uint8_t* p = (const uint8_t*)s->data;
   uint32_t bo = 0;
   while (cps > 0 && bo < n) {
@@ -148,6 +152,7 @@ Str* pyl_str_raw(VM& vm, const char* p, uint32_t n) {
   Str* s = (Str*)gc_alloc(vm, T_STR, sizeof(Str) + n + 1);
   s->hash = 0;
   s->len = n;
+  if (str_bytes_are_ascii(p, n)) s->h.marked |= GC_ASCII;
   if (n) memcpy(s->data, p, n);
   s->data[n] = 0;
   return s;

@@ -58,8 +58,10 @@ U32Str* pyl_u32str_from_str(VM& vm, Str* s) {
 
 Str* pyl_u32str_to_str(VM& vm, U32Str* u) {
   uint32_t bytes = 0;
+  bool ascii = true;
   for (uint32_t i = 0; i < u->len; i++) {
     uint32_t cp = u->data[i];
+    if (cp >= 0x80) ascii = false;
     bytes += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
   }
   // 直建非驻留 Str（pyl_str_raw 同型；NUL 终止——插件 ABI 依赖）。
@@ -67,6 +69,7 @@ Str* pyl_u32str_to_str(VM& vm, U32Str* u) {
   s->len = bytes;
   s->hash = u->hash;
   s->h.marked |= GC_HASH_OK;
+  if (ascii) s->h.marked |= GC_ASCII;
   uint32_t w = 0;
   for (uint32_t i = 0; i < u->len; i++)
     w += pyl_utf8_enc(s->data + w, u->data[i]);
