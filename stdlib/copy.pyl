@@ -39,14 +39,47 @@ def _new_instance(cls):
         return object.__new__(cls)
 
 
+def _copy_attrs(x, y):
+    d = getattr(x, '__dict__', None)
+    if d is None:
+        return
+    yd = getattr(y, '__dict__', None)
+    if yd is None:
+        return
+    for k in d:
+        yd[k] = d[k]
+
+
+# list/dict/set/bytearray/tuple 子类：不能走 _copy_instance（会丢元素），
+# 也不能直接 cls(x)（自定义 __init__ 可能不接受 iterable）。按 CPython reduce
+# 口径用 __new__ 建壳后逐元素填充，再复制实例 __dict__。
+def _copy_container_sub(x, cls):
+    if isinstance(x, list):
+        y = cls.__new__(cls)
+        y.extend(x)
+    elif isinstance(x, dict):
+        y = cls.__new__(cls)
+        y.update(x)
+    elif isinstance(x, set):
+        y = cls.__new__(cls)
+        for a in x:
+            y.add(a)
+    elif isinstance(x, tuple):
+        try:
+            y = tuple.__new__(cls, x)
+        except Exception:
+            y = cls(x)
+    else:  # bytearray 子类
+        y = cls.__new__(cls)
+        y.extend(x)
+    _copy_attrs(x, y)
+    return y
+
+
 def _copy_instance(x):
     cls = type(x)
     y = _new_instance(cls)
-    d = getattr(x, '__dict__', None)
-    if d is not None:
-        yd = y.__dict__
-        for k in d:
-            yd[k] = d[k]
+    _copy_attrs(x, y)
     return y
 
 
@@ -63,6 +96,9 @@ def copy(x):
     if reductor is not None:
         rv = reductor(x)
         return rv[0](*rv[1])
+    if (isinstance(x, list) or isinstance(x, dict) or isinstance(x, set) or
+            isinstance(x, tuple) or isinstance(x, bytearray)):
+        return _copy_container_sub(x, cls)
     return _copy_instance(x)
 
 
@@ -127,6 +163,49 @@ def _deep_instance(x, memo):
     return y
 
 
+def _deep_attrs(x, y, memo):
+    d = getattr(x, '__dict__', None)
+    if d is None:
+        return
+    yd = getattr(y, '__dict__', None)
+    if yd is None:
+        return
+    for k in d:
+        yd[k] = deepcopy(d[k], memo)
+
+
+def _deep_container_sub(x, memo):
+    cls = type(x)
+    if isinstance(x, list):
+        y = cls.__new__(cls)
+        memo[id(x)] = y
+        for a in x:
+            y.append(deepcopy(a, memo))
+    elif isinstance(x, dict):
+        y = cls.__new__(cls)
+        memo[id(x)] = y
+        for k in x:
+            y[deepcopy(k, memo)] = deepcopy(x[k], memo)
+    elif isinstance(x, set):
+        y = cls.__new__(cls)
+        memo[id(x)] = y
+        for a in x:
+            y.add(deepcopy(a, memo))
+    elif isinstance(x, tuple):
+        items = [deepcopy(a, memo) for a in x]
+        try:
+            y = tuple.__new__(cls, items)
+        except Exception:
+            y = cls(items)
+        memo[id(x)] = y
+    else:  # bytearray 子类
+        y = cls.__new__(cls)
+        memo[id(x)] = y
+        y.extend(x)
+    _deep_attrs(x, y, memo)
+    return y
+
+
 def deepcopy(x, memo=None):
     if _deep_atomic(x):
         return x
@@ -167,4 +246,7 @@ def deepcopy(x, memo=None):
             for k in state:
                 y.__dict__[k] = deepcopy(state[k], memo)
         return y
+    if (isinstance(x, list) or isinstance(x, dict) or isinstance(x, set) or
+            isinstance(x, tuple) or isinstance(x, bytearray)):
+        return _deep_container_sub(x, memo)
     return _deep_instance(x, memo)

@@ -151,10 +151,19 @@ class TestCase:
     def addCleanup(self, function, *args, **kwargs):
         self._cleanups.append((function, args, kwargs))
 
-    def doCleanups(self):
+    def _run_cleanups(self, result):
+        # CPython doCleanups：倒序执行全部 cleanup；单个失败不中断后续，
+        # 运行期记入 result.addError，手动调用（result=None）静默吞掉。
         while self._cleanups:
             fn, args, kwargs = self._cleanups.pop()
-            fn(*args, **kwargs)
+            try:
+                fn(*args, **kwargs)
+            except Exception:
+                if result is not None:
+                    result.addError(self, sys.exc_info())
+
+    def doCleanups(self):
+        self._run_cleanups(None)
 
     def skipTest(self, reason):
         raise SkipTest(reason)
@@ -186,8 +195,10 @@ class TestCase:
         expecting_failure = bool(
             getattr(raw, '__unittest_expecting_failure__', False) or
             getattr(method, '__unittest_expecting_failure__', False))
+        setup_ok = False
         try:
             self.setUp()
+            setup_ok = True
             method()
         except SkipTest as e:
             result.addSkip(self, str(e))
@@ -202,11 +213,12 @@ class TestCase:
             if expecting_failure:
                 result.addUnexpectedSuccess(self)
         finally:
-            try:
-                self.tearDown()
-            except Exception:
-                result.addError(self, sys.exc_info())
-            self.doCleanups()
+            if setup_ok:  # CPython：setUp 失败/跳过时不调 tearDown，但 cleanup 照跑
+                try:
+                    self.tearDown()
+                except Exception:
+                    result.addError(self, sys.exc_info())
+            self._run_cleanups(result)
             result.stopTest(self)
         return result
 
@@ -447,6 +459,11 @@ class TestLoader:
                 obj = importlib.import_module('.'.join(parts[:i + 1]))
             i += 1
         if isinstance(obj, type) and issubclass(obj, TestCase):
+            if i < len(parts):  # 'module.Class.test_method'：只装载指定方法
+                meth = getattr(obj, parts[i], None)
+                if not callable(meth):
+                    raise TypeError('cannot load %r' % (name,))
+                return self.suiteClass([obj(parts[i])])
             return self.loadTestsFromTestCase(obj)
         if callable(obj):
             return self.suiteClass([obj])
