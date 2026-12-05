@@ -318,6 +318,11 @@ class Cursor(dbapi.CursorBase):
 
     def _close(self):
         self._cur.close()
+        # 从连接的游标表摘除（避免长连接累积已关游标；identity 语义）
+        try:
+            self.connection._cursors.remove(self)
+        except (AttributeError, ValueError):
+            pass
 
     # ---- 只读状态 ----
     @property
@@ -346,6 +351,7 @@ class Connection(dbapi.ConnectionBase):
         self._autocommit = autocommit
         self._isolation_level = _normalize_isolation(isolation_level)
         self._closed = False
+        self._cursors = []  # 连接持有的游标（close 时统一收，见 Connection.close）
         self.detect_types = detect_types
         self.row_factory = None
         self.text_factory = str
@@ -392,6 +398,15 @@ class Connection(dbapi.ConnectionBase):
     def close(self):
         if self._closed:
             return
+        # CPython 语义：连接关闭时一并收掉其全部游标（底层 sqlite3_close_v2 是延迟关闭——
+        # 语句不 finalize 则文件句柄/锁要到游标被 GC 才释放；不能依赖 GC 时机）。
+        for c in self._cursors[:]:  # 副本：c.close() 会从 _cursors 摘除自身
+            try:
+                if not getattr(c, '_closed', True):
+                    c.close()
+            except Exception:
+                pass
+        self._cursors = []
         self._db.close()
         self._closed = True
 
@@ -402,7 +417,9 @@ class Connection(dbapi.ConnectionBase):
             cls = Cursor
         else:
             cls = factory(Cursor)
-        return cls(self)
+        cur = cls(self)
+        self._cursors.append(cur)
+        return cur
 
     def executescript(self, sql):
         self._check_open()

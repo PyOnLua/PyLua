@@ -116,7 +116,7 @@ static inline bool list_items_inline(const List* l) {
 // 扩容统一入口：内联缓冲不能 realloc——新块 + 拷贝；否则常规 realloc。
 static void list_grow(VM& vm, List* l, uint32_t nc) {
   if (nc <= l->cap) return;
-  Value* nb;
+  Value* nb = nullptr;
   if (list_items_inline(l)) {
     nb = (Value*)pyl_realloc_checked(vm, nullptr, 0, (size_t)nc * sizeof(Value));
     if (l->size) memcpy(nb, l->inline_items, (size_t)l->size * sizeof(Value));
@@ -2405,6 +2405,23 @@ static Value builtin_clsdict_resolve(VM& vm, PrimKind k, Value obj, Value cv) {
   return cv;
 }
 
+// 实例属性读取的唯一咽喉点：字典模式走 attrs；shape 快速模式走槽数组。
+static bool inst_attr_get(VM& vm, Instance* in, Str* name, Value* out) {
+  if (in->attrs) return dict_get_str(vm, in->attrs, name, out);
+  if (!in->shape) return false;
+  int32_t sl = shape_find_slot(in->shape, name);
+  if (sl < 0) return false;
+  Value v = (in->slots && (uint32_t)sl < in->slot_cap) ? in->slots[sl] : VAL_UNDEF;
+  if (v == VAL_UNDEF) return false;
+  *out = v;
+  return true;
+}
+// 宿主/VM 内部读实例自身属性（不经描述符/__getattr__）：字典模式或 shape 槽。
+bool pyl_inst_attr_get(VM& vm, Value obj, Str* name, Value* out) {
+  if (!v_is_ptr(obj) || v_ptr(obj)->tt != T_INSTANCE) return false;
+  return inst_attr_get(vm, (Instance*)v_ptr(obj), name, out);
+}
+
 int pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw) {
   if (v_is_ptr(obj)) {
     GCObject* o = v_ptr(obj);
@@ -2421,12 +2438,10 @@ int pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw) {
       if (cv != VAL_UNDEF) {
         if (pyl_is_descr_obj(vm, cv)) return 3;  // property/class/static（含三类型子类实例）：慢路径
                                                  // 分派——kind2 值缓存按 tt<<8 键会跨实例串值
-        if (in->attrs) {
-          Value out;
-          if (dict_get_str(vm, in->attrs, name, &out)) {
-            *raw = out;
-            return 2;
-          }
+        Value out;
+        if (inst_attr_get(vm, in, name, &out)) {
+          *raw = out;
+          return 2;
         }
         if (v_is_ptr(cv) && (v_ptr(cv)->tt == T_FUNCTION || v_ptr(cv)->tt == T_NATIVE ||
                              v_ptr(cv)->tt == T_LRU)) {
@@ -2436,12 +2451,10 @@ int pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw) {
         *raw = cv;
         return 2;
       }
-      if (in->attrs) {
-        Value out;
-        if (dict_get_str(vm, in->attrs, name, &out)) {
-          *raw = out;
-          return 2;
-        }
+      Value out;
+      if (inst_attr_get(vm, in, name, &out)) {
+        *raw = out;
+        return 2;
       }
       return 3;  // __getattr__ / AttributeError 慢路径
     }
@@ -2575,10 +2588,7 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
       Instance* in = (Instance*)o;
       if (dunder_name(name, 9) && str_eq(name, pyl_rstr(vm, RID_CLASS))) { *out = v_ptrv(in->type); return true; }
       if (dunder_name(name, 8) && str_eq(name, pyl_rstr(vm, RID_DICT))) {  // 实例属性字典（同 pyl_getattr）
-        if (!in->attrs) {
-          in->attrs = pyl_new_dict(vm);
-          gc_barrier(vm, o, v_ptrv(in->attrs));
-        }
+        pyl_inst_materialize(vm, obj);  // shape 快速模式 → 字典模式（幂等）
         *out = v_ptrv(in->attrs);
         return true;
       }
@@ -2586,6 +2596,7 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
         Value fv;
         if (descr_field_read(vm, obj, name, &fv)) { *out = fv; return true; }
       }
+      Value av;
       Value cv = type_find_attr(vm, in->type, name);
       if (cv != VAL_UNDEF) {
         Value wv = descr_as_wrapper(vm, cv);
@@ -2597,18 +2608,12 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
             return try_call_swallows(vm, w->a, gargs, 1, 1, ATTR, out);
           }
           // 非数据描述符（classmethod/staticmethod/普通函数）优先级低于实例字典（CPython 同）
-          if (in->attrs) {
-            Value av;
-            if (dict_get_str(vm, in->attrs, name, &av)) { *out = av; return true; }
-          }
+          if (inst_attr_get(vm, in, name, &av)) { *out = av; return true; }
           if (w->kind == W_CLASSMETHOD) { *out = bind_method(vm, v_ptrv(in->type), w->a); return true; }
           *out = w->a;  // staticmethod
           return true;
         }
-        if (in->attrs) {
-          Value av;
-          if (dict_get_str(vm, in->attrs, name, &av)) { *out = av; return true; }
-        }
+        if (inst_attr_get(vm, in, name, &av)) { *out = av; return true; }
         if (v_is_ptr(cv) && (v_ptr(cv)->tt == T_FUNCTION || v_ptr(cv)->tt == T_NATIVE)) {
           *out = bind_method(vm, obj, cv);
           return true;
@@ -2616,10 +2621,7 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
         *out = cv;
         return true;
       }
-      if (in->attrs) {
-        Value av;
-        if (dict_get_str(vm, in->attrs, name, &av)) { *out = av; return true; }
-      }
+      if (inst_attr_get(vm, in, name, &av)) { *out = av; return true; }
       Value ga = type_find_attr(vm, in->type, pyl_rstr(vm, RID_GETATTR));
       if (ga != VAL_UNDEF) {
         Value gargs[2] = {obj, v_ptrv(name)};  // 未绑定函数：显式传 self
@@ -3390,16 +3392,14 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       if (dunder_name(name, 9) && str_eq(name, pyl_rstr(vm, RID_CLASS))) return v_ptrv(in->type);
       // __dict__：实例属性字典（CPython 同：恒直返 attrs 字典，不经 __getattr__——typing 的_BaseGenericAlias.__getattr__ 用 `'__origin__' in self.__dict__`，落到 __getattr__ 即无限递归）
       if (dunder_name(name, 8) && str_eq(name, pyl_rstr(vm, RID_DICT))) {
-        if (!in->attrs) {
-          in->attrs = pyl_new_dict(vm);
-          gc_barrier(vm, o, v_ptrv(in->attrs));  // 首建边屏障（同函数 attrs 的 B2）
-        }
+        pyl_inst_materialize(vm, obj);  // shape 快速模式 → 字典模式（幂等）
         return v_ptrv(in->attrs);
       }
       {  // 描述符三类型实例：getset 字段（数据描述符——先于实例字典；descr_field_read 自查载荷种类）
         Value fv;
         if (descr_field_read(vm, obj, name, &fv)) return fv;
       }
+      Value out;
       Value cv = type_find_attr(vm, in->type, name);
       if (cv != VAL_UNDEF) {
         Value wv = descr_as_wrapper(vm, cv);
@@ -3411,26 +3411,17 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
             return pyl_call(vm, w->a, args, 1);
           }
           // 实例 attrs 先于类上非数据描述符（classmethod/staticmethod；CPython 同）
-          if (in->attrs) {
-            Value out;
-            if (dict_get_str(vm, in->attrs, name, &out)) return out;
-          }
+          if (inst_attr_get(vm, in, name, &out)) return out;
           if (w->kind == W_CLASSMETHOD) return bind_method(vm, v_ptrv(in->type), w->a);
           return w->a;  // staticmethod
         }
         // 实例 attrs 先于类方法 bind
-        if (in->attrs) {
-          Value out;
-          if (dict_get_str(vm, in->attrs, name, &out)) return out;
-        }
+        if (inst_attr_get(vm, in, name, &out)) return out;
         if (v_is_ptr(cv) && (v_ptr(cv)->tt == T_FUNCTION || v_ptr(cv)->tt == T_NATIVE))
           return bind_method(vm, obj, cv);
         return cv;
       }
-      if (in->attrs) {
-        Value out;
-        if (dict_get_str(vm, in->attrs, name, &out)) return out;
-      }
+      if (inst_attr_get(vm, in, name, &out)) return out;
       Value ga = type_find_attr(vm, in->type, pyl_rstr(vm, RID_GETATTR));
       if (ga != VAL_UNDEF) {
         Value gargs[2] = {obj, v_ptrv(name)};  // 未绑定函数：显式传 self
@@ -3875,10 +3866,48 @@ void pyl_inst_setattr_generic(VM& vm, Value obj, Str* name, Value v) {
   if (dunder_name(name, 8) && str_eq(name, pyl_rstr(vm, RID_DICT))) {
     if (!(v_is_ptr(v) && v_ptr(v)->tt == T_DICT))
       pyl_error(vm, EXC_TYPE, "__dict__ must be set to a dictionary, not a '%s'", pyl_type_name(vm, v));
+    // shape 快速模式：丢弃槽布局，整体换成给定字典（CPython：旧字典独立存活）
+    if (in->slots) vm.alloc_fn(vm.alloc_ud, in->slots, (size_t)in->slot_cap * sizeof(Value), 0);
+    in->slots = nullptr;
+    in->slot_cap = 0;
+    in->shape = nullptr;
     in->attrs = (Dict*)v_ptr(v);
     gc_barrier(vm, (GCObject*)in, v);
     in->attrs_version++;  // 形状变化：迭代器/IC 失效
     return;
+  }
+  // shape 快速模式（item 2）：已在布局中 → 直写槽；新键 → 转移 + 扩容。
+  // 超限（shape.cpp 的槽/边上限）则物化回字典模式，继续走下方既有路径。
+  if (!in->attrs && !vm.gc.shape_off) {
+    Shape* base = in->shape ? in->shape : shape_root_for(vm, in->type);
+    int32_t sl = shape_find_slot(base, name);
+    if (sl < 0) {
+      uint32_t nslot = 0;
+      Shape* child = shape_child(vm, base, name, &nslot);
+      if (!child) {
+        pyl_inst_materialize(vm, obj);  // 超限：物化（幂等），随后走字典路径
+      } else {
+        if (child->nslots > in->slot_cap) {
+          uint32_t ncap = in->slot_cap ? in->slot_cap * 2 : 4;
+          while (ncap < child->nslots) ncap *= 2;
+          Value* ns = (Value*)pyl_realloc_checked(vm, in->slots,
+              (size_t)in->slot_cap * sizeof(Value), (size_t)ncap * sizeof(Value));
+          for (uint32_t i = in->slot_cap; i < ncap; i++) ns[i] = VAL_UNDEF;
+          in->slots = ns;
+          in->slot_cap = ncap;
+        }
+        in->shape = child;  // 扩容成功后才提交布局（OOM 时实例保持原状）
+        gc_barrier(vm, (GCObject*)in, v_ptrv(child));  // 🔴 OLD 实例 → 幼年 shape：minor 记忆集
+        sl = (int32_t)nslot;
+        in->attrs_version++;
+      }
+    }
+    if (!in->attrs) {  // 仍是快速模式
+      in->slots[sl] = v;
+      in->attrs_version++;  // 内容/形状变化：kind2 值缓存失效（与 dict->version 同义）
+      gc_barrier(vm, (GCObject*)in, v);
+      return;
+    }
   }
   // attrs 是裸 Dict*：dict_find_index_str 在 generic 字典上会跑用户 __eq__，期间脚本可
   // 把 __dict__ 整体替换。旧实现拿旧下标直接写 in->attrs，新字典可能 entries==nullptr。
@@ -4042,6 +4071,10 @@ void pyl_inst_delattr_generic(VM& vm, Value obj, Str* name) {
               name->data, in->type->name ? in->type->name->data : "?");
   // __dict__：换新空属性字典（旧字典独立存活——CPython 同）
   if (dunder_name(name, 8) && str_eq(name, pyl_rstr(vm, RID_DICT))) {
+    if (in->slots) vm.alloc_fn(vm.alloc_ud, in->slots, (size_t)in->slot_cap * sizeof(Value), 0);
+    in->slots = nullptr;
+    in->slot_cap = 0;
+    in->shape = nullptr;
     in->attrs = pyl_new_dict(vm);
     gc_barrier(vm, (GCObject*)in, v_ptrv(in->attrs));
     in->attrs_version++;  // 形状变化：IC/迭代器失效
@@ -4064,6 +4097,8 @@ void pyl_inst_delattr_generic(VM& vm, Value obj, Str* name) {
     }
   }
   // 同 setattr：generic attrs 的 __eq__ 可替换 __dict__；pin 住探测字典并复核。
+  // shape 快速模式的删除一律先物化（删除是冷路径；复用字典删除的完整语义）。
+  if (!in->attrs && in->shape) pyl_inst_materialize(vm, obj);
   for (uint32_t tries = 0; tries < 64; tries++) {
     if (!in->attrs) break;
     Dict* d0 = in->attrs;

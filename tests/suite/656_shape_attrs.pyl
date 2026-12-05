@@ -1,0 +1,152 @@
+# 656_shape_attrs — 对象布局 shape 快速模式与 __dict__ 物化语义（item 2 Stage 2）
+# 覆盖：插入序、__dict__ 身份/写透/整体替换、del/再挂、类属性遮蔽与回退、
+#       后挂 property、自定义 __setattr__/__delattr__、继承、异常 args/traceback、
+#       40 属性超限物化回字典、copy、GC churn。
+
+def t(name, f):
+    try:
+        print(name, "->", f())
+    except Exception as e:
+        print(name, "EXC", type(e).__name__, e)
+
+class A:
+    pass
+
+def run_a():
+    a = A()
+    a.b = 1
+    a.a = 2
+    r1 = list(a.__dict__.keys())
+    r2 = a.__dict__ is a.__dict__
+    a.__dict__["c"] = 3          # 物化后的字典直写
+    return (r1, r2, a.c, a.b, a.a)
+
+t("A order/identity/writethrough", run_a)
+
+def run_b():
+    a = A()
+    a.x = 5
+    r1 = vars(a)
+    del a.x
+    r2 = hasattr(a, "x")
+    a.x = 6
+    r3 = a.x
+    d = {"p": 7, "q": 8}
+    a.__dict__ = d               # 整体替换
+    r4 = (a.p, a.q, a.__dict__ is d)
+    return (list(r1.keys()), r2, r3, r4)
+
+t("B del/readd/replace dict", run_b)
+
+class B:
+    x = 1
+
+def run_c():
+    b = B()
+    b.x = 2
+    r1 = b.x
+    del b.x                      # 删实例属性 → 回落类属性
+    r2 = b.x
+    b.y = 3
+    return (r1, r2, b.y, B.x)
+
+t("C class attr shadow/fallback", run_c)
+
+class C:
+    pass
+
+def run_d():
+    c = C()
+    c.y = 1
+    r1 = c.y
+    C.y = property(lambda self: 99)   # 后挂数据描述符：优先于实例槽
+    r2 = c.y
+    return (r1, r2, c.__dict__)
+
+t("D late property", run_d)
+
+class D:
+    def __setattr__(self, name, value):
+        object.__setattr__(self, name, value * 10)
+    def __delattr__(self, name):
+        object.__delattr__(self, name)
+
+def run_e():
+    d = D()
+    d.v = 3
+    r1 = d.v
+    del d.v
+    r2 = hasattr(d, "v")
+    return (r1, r2)
+
+t("E custom hooks", run_e)
+
+class Base:
+    def __init__(self):
+        self.base = 1
+    def get(self):
+        return self.base + self.sub
+
+class Sub(Base):
+    def __init__(self):
+        Base.__init__(self)
+        self.sub = 2
+
+def run_f():
+    s = Sub()
+    return (s.get(), list(s.__dict__.keys()))
+
+t("F inheritance slots", run_f)
+
+def run_g():
+    try:
+        raise ValueError("boom")
+    except ValueError as e:
+        r1 = e.args
+        r2 = str(e)
+        r3 = hasattr(e, "__traceback__") and isinstance(e.__traceback__, str)
+    return (r1, r2, r3)
+
+t("G exception args/traceback", run_g)
+
+def run_h():
+    o = A()
+    for i in range(40):          # 超 32 槽上限 → 自动物化回字典
+        setattr(o, "k" + str(i), i)
+    s = 0
+    for i in range(40):
+        s += getattr(o, "k" + str(i))
+    return (len(vars(o)), s)
+
+t("H 40 attrs fallback", run_h)
+
+def run_i():
+    import copy
+    a = A()
+    a.m = [1, 2]
+    c = copy.copy(a)
+    d = copy.deepcopy(a)
+    c.m.append(3)
+    return (a.m, c.m, d.m, c is a)
+
+t("I copy/deepcopy", run_i)
+
+def run_j():
+    import gc
+    n = 0
+    for i in range(20000):
+        o = A()
+        o.v = i
+        o.w = i + 1
+        n += o.v + o.w
+    gc.collect()
+    return n
+
+t("J churn", run_j)
+
+def run_k():
+    a = A()
+    object.__setattr__(a, "z", 5)   # 直接走通用 setter
+    return (a.z, a.__dict__)
+
+t("K object.__setattr__", run_k)

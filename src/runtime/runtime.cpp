@@ -3061,11 +3061,7 @@ static Value n_vars(VM& vm, uint32_t args_base, int nargs, Dict*) {
     GCObject* o = v_ptr(v);
     if (o->tt == T_INSTANCE) {
       Instance* in = (Instance*)o;
-      if (!in->attrs) {  // 惰性 attrs：物化空 dict（与首次 setattr 同效）
-        in->attrs = pyl_new_dict(vm);
-        gc_barrier(vm, o, v_ptrv(in->attrs));  // 首建边屏障（同 pyl_setattr B2）
-        in->attrs_version++;
-      }
+      pyl_inst_materialize(vm, v);  // vars() 返回真字典：shape 快速模式先物化
       return v_ptrv(in->attrs);
     }
     if (o->tt == T_MODULE) return v_ptrv(((Module*)o)->globals);
@@ -3109,6 +3105,7 @@ static Value n_dir(VM& vm, uint32_t args_base, int nargs, Dict*) {
     GCObject* o = v_ptr(v);
     if (o->tt == T_INSTANCE) {
       Instance* in = (Instance*)o;
+      pyl_inst_materialize(vm, v);  // dir() 需要合并实例属性：先物化（幂等）
       dir_collect(ks, in->attrs);
       for (uint32_t i = 0; i < in->type->nmro; i++) dir_collect(ks, in->type->mro[i]->dict);
     } else if (o->tt == T_TYPE) {
@@ -3679,6 +3676,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   // 关闭池，保持"每次对象分配都经过 alloc_fn"的可观察语义（见 gc_alloc_tmp）。
   vm->gc.pool_off = alloc_fn_param != nullptr ? 1 : 0;
   if (getenv("PYLUA_NO_POOL")) vm->gc.pool_off = 1;  // 诊断/回退开关：禁用 size-class 池
+  vm->gc.shape_off = getenv("PYLUA_NO_SHAPE") ? 1 : 0;  // 回退开关：实例属性全走字典
   {
     // NTH 注入 per-VM 初始化（先于本函数首次 alloc_fn 调用——初栈分配）
     const char* hard = getenv("PYLUA_ALLOC_FAIL_HARD");

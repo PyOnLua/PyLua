@@ -32,6 +32,7 @@ struct JmpCleanup {
 using Value = uint64_t;
 struct GCObject;
 struct Type;
+struct Shape;
 
 namespace box {
 constexpr Value PAYLOAD = 0x0000FFFFFFFFFFFFull;
@@ -172,6 +173,7 @@ enum TypeTag : uint8_t {
   T_LRU,
   T_FRAME,    // 调试帧对象（调试体系轮，尾部追加；runtime/monitoring.cpp）
   T_MONITOR,  // sys.monitoring 状态（调试体系轮，尾部追加；懒建于 vm.mon）
+  T_SHAPE,    // 对象布局 shape/hidden class（item 2，尾部追加）：不可变、可共享、GC 对象
   T_COUNT
 };
 
@@ -268,7 +270,9 @@ struct Type     { GCObject h; Str* name; Dict* dict; Type** mro; Type* meta; Typ
                   uint16_t nmro; uint8_t prim_kind; uint8_t payload_kind; uint32_t tp_flags; uint32_t vm_flags; uint32_t nbases;
                   uint32_t mro_stamp; uint32_t mro_epoch; uint32_t hook_epoch;
                   List* subclasses_wrefs;
-                  TypeAttrCacheEntry attr_cache[TYPE_ATTR_CACHE_SLOTS]; };
+                  TypeAttrCacheEntry attr_cache[TYPE_ATTR_CACHE_SLOTS];
+                  Shape* shape_root;  // 空布局根 shape（惰性建；属性名→槽位布局的转移起点）
+};
 // 构造点手清（gc_alloc 目前不保证清零；item 3 落地后仍是幂等保险）
 inline void type_attr_cache_init(Type* t) {
   for (int i = 0; i < TYPE_ATTR_CACHE_SLOTS; i++) {
@@ -278,6 +282,7 @@ inline void type_attr_cache_init(Type* t) {
     t->attr_cache[i].epoch = 0;
     t->attr_cache[i].pad_ = 0;
   }
+  t->shape_root = nullptr;
 }
 // CPython Py_TPFLAGS 位值（Include/object.h 3.15.2 逐条对抄；仅取有观察面/判定面的）
 enum PyTypeFlagsC : uint32_t {
@@ -291,7 +296,23 @@ enum VMTypeFlags : uint32_t {
   TF_CUSTOM_SETATTR = 2,  // MRO 里有 object 之外的 __setattr__（按 hook_epoch 缓存）
   TF_CUSTOM_DELATTR = 4,  // MRO 里有 object 之外的 __delattr__（按 hook_epoch 缓存）
 };
-struct Instance { GCObject h; Type* type; Dict* attrs; uint32_t attrs_version; Value payload; void* host; Type* host_type; };
+struct Instance { GCObject h; Type* type; Dict* attrs; uint32_t attrs_version; Value payload; void* host; Type* host_type;
+                  // ---- 对象布局 shape（item 2）----
+                  // 快速模式：attrs==nullptr、shape!=nullptr、值在 slots[0..shape->nslots)；
+                  // 字典模式：attrs!=nullptr、shape==nullptr、slots==nullptr（物化后单向不回退）。
+                  Shape* shape; Value* slots; uint32_t slot_cap; uint32_t shape_pad_; };
+// 对象布局 shape（hidden class）：不可变、按 (parent,name) 结构共享、GC 对象。
+// 实例 chain 从类根 shape 起，每次新增属性名产生一个子 shape（slot = 父 nslots）。
+// shape 指针本身即布局版本：实例增删属性 ⇒ in->shape 变化 ⇒ PC 侧 IC 自然失效。
+struct ShapeEdge { Str* key; Shape* child; ShapeEdge* next; };
+struct Shape {
+  GCObject h;
+  Shape* parent;    // 空布局根为 nullptr
+  Str* key;         // 本 shape 引入的键（根为 nullptr）
+  uint32_t slot;    // 键的槽下标
+  uint32_t nslots;  // 布局槽数（链上键数）
+  ShapeEdge* edges; // 子 shape 链（转移缓存；线性扫描，上限见 shape.cpp）
+};
 struct Module   { GCObject h; Str* name; Dict* globals; };
 struct Iter     { GCObject h; Value src; int64_t pos; uint64_t gen; };
 struct NatIter  { GCObject h; uint8_t kind;   // 1=map 2=filter 3=zip 4=callable 5=enumerate 6=reversed
@@ -584,6 +605,7 @@ struct GC {
   uint8_t arr_flags;
   uint8_t alloc_fail_hard;       // PYLUA_ALLOC_FAIL_HARD 故障注入：置位后 default_alloc 的一切分配恒返 NULL（FAIL_NTH 命中后转持续失败；0=一次性）
   uint8_t pool_off;              // 1 = 关闭 size-class 池（自定义 alloc_fn / 故障注入 VM：保持"每次对象分配都调 alloc_fn"的旧契约）
+  uint8_t shape_off;             // 1 = 关闭实例 shape 快速模式（PYLUA_NO_SHAPE=1：全走 attrs 字典，语义回退开关）
   long alloc_fail_nth;
   GCObject** co_roots; uint32_t co_roots_n, co_roots_cap;
   uint32_t minor_frac_pct;
@@ -1118,6 +1140,12 @@ PrimKind pyl_prim_kind(VM& vm, Value v);
 // 元类判定：类的 MRO 里含 type（type 自身除外——它由内建构造入口接住；object 的 MRO 不含 type）。
 bool type_is_meta(VM& vm, Type* t);
 Value    type_find_attr(VM& vm, Type* t, Str* name);   // mro 顺序类属性查找，未命中 VAL_UNDEF
+// ---- 对象布局 shape（item 2）----
+Shape*   shape_root_for(VM& vm, Type* t);              // 类空布局根（惰性建）
+Shape*   shape_child(VM& vm, Shape* base, Str* key, uint32_t* slot_out);  // 转移/共享；nullptr=超限（调用方物化）
+int32_t  shape_find_slot(Shape* s, Str* name);         // 沿父链查键 → 槽下标；-1=无
+void     pyl_inst_materialize(VM& vm, Value obj);      // 快速模式 → 字典模式（幂等；含 barrier）
+bool     pyl_inst_attr_get(VM& vm, Value obj, Str* name, Value* out);  // 实例自有属性（attrs 或 shape 槽）
 // type.__getattribute__ / __setattr__ 对类对象的默认实现（typing 轮 3c-4）
 Value    type_getattr_default(VM& vm, Value cls, Str* name);
 void     type_setattr_default(VM& vm, Value cls, Str* name, Value v);
