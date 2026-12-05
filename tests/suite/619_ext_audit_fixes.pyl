@@ -1,0 +1,82 @@
+# 619_ext_audit_fixes — ext/ Critical+High 修复回归
+#  1) _socket.inet_ntop：打包长度/地址族校验（修复前长度不足会越界读堆）
+#  2) _socket.select：fd 数量/FD_SETSIZE 上限校验（修复前 FD_SET 越界写栈；POSIX nfds 恒 0）
+#  3) pyexpat：可变 bytearray 输入在回调内被清空仍能安全解析（修复前 XML_Parse 按原指针读）
+#  4) pyexpat：回调抛脚本异常走 failed 路径（不 longjmp 穿越 libexpat 帧）
+import gc
+import sys
+import _socket
+import pyexpat
+
+# 1. inet_ntop（原生返回 [值, errno]）
+print('ntop_ok', _socket.inet_ntop(_socket.AF_INET, b'\x7f\x00\x00\x01')[0] == '127.0.0.1')
+for bad in (b'\x7f', b'\x7f\x00\x00\x01\x02'):
+    try:
+        _socket.inet_ntop(_socket.AF_INET, bad)
+        print('ntop_bad none')
+    except ValueError:
+        print('ntop_bad ok')
+try:
+    _socket.inet_ntop(_socket.AF_INET6, b'\x00' * 4)
+    print('ntop6_bad none')
+except ValueError:
+    print('ntop6_bad ok')
+try:
+    _socket.inet_ntop(12345, b'\x00' * 4)
+    print('ntop_fam none')
+except ValueError:
+    print('ntop_fam ok')
+
+# 2. select 上限（Windows：fd_set 条目数 64；POSIX：fd 值 < FD_SETSIZE 且 nfds=max+1）
+if sys.platform == 'win32':
+    try:
+        _socket.select([1] * 65, [], [], 0)
+        raise AssertionError('select fd count limit not enforced')
+    except ValueError:
+        pass
+else:
+    try:
+        _socket.select([1 << 20], [], [], 0)
+        raise AssertionError('select fd range limit not enforced')
+    except ValueError:
+        pass
+print('select_limit ok')
+
+# 3. expat：回调清空可变输入缓冲 + GC
+p = pyexpat.new_parser()
+ba = bytearray(b'<r><a x="1"/></r>')
+seen = []
+
+
+def start(name, attrs):
+    seen.append(name)
+    del ba[:]  # 清空可变输入缓冲（可能释放/重分配底层 data）
+    gc.collect()
+
+
+r = p.parse(ba, 1, {'StartElement': start}, 0, 0)
+print('expat_mut', r[0], seen)
+# 同一原生解析器的分块解析：每轮重设 userData/ctx（不残留上一轮的 handlers）
+p3 = pyexpat.new_parser()
+chunks = []
+
+
+def collect(name, attrs):
+    chunks.append(name)
+
+
+a1 = p3.parse(b'<r>', 0, {}, 0, 0)
+a2 = p3.parse(b'<a/></r>', 1, {'StartElement': collect}, 0, 0)
+print('expat_chunk', a1[0], a2[0], chunks)
+
+# 4. expat：回调抛脚本异常（pcall 收口 → failed 路径，不穿越 libexpat 栈帧）
+p2 = pyexpat.new_parser()
+
+
+def boom(name, attrs):
+    raise RuntimeError('handler-boom')
+
+
+r = p2.parse(b'<r/>', 1, {'StartElement': boom}, 0, 0)
+print('expat_cb_raise', r[0], r[1], r[5])
+print('619 ok')

@@ -1087,7 +1087,37 @@ static void cur_free(void* self) {
 static const pyl_obj_hooks CUR_HOOKS = {sizeof(pyl_obj_hooks), "sqlite3.Cursor", cur_getattr,
                                         NULL, cur_free};
 
+// new_object 受保护：建盒本身走 gc_alloc，OOM 会 longjmp；失败先跑 on_fail 再原位重抛
+typedef struct {
+  const pyl_ApiV1* api;
+  const pyl_obj_hooks* hooks;
+  void* self;
+  pyl_value box;
+} NewObjReq;
+static int new_obj_cb(pyl_vm* vm, void* ud) {
+  NewObjReq* r = (NewObjReq*)ud;
+  r->box = r->api->new_object(vm, r->hooks, r->self);
+  return 0;
+}
+static pyl_value new_object_protected(const pyl_ApiV1* api, pyl_vm* vm, const pyl_obj_hooks* hooks,
+                                      void* self, void (*on_fail)(void*)) {
+  NewObjReq r = {api, hooks, self, PYL_NONE};
+  pyl_value e = PYL_NONE;
+  if (api->pcall_native(vm, new_obj_cb, &r, &e)) {
+    if (on_fail) on_fail(self);
+    api->raise_value(vm, e);
+  }
+  return r.box;
+}
+
 // ---------------------------------------------------------------- 连接方法
+
+// 建盒失败：回滚本次 cursor 对连接的引用增量并释放半成品
+static void cur_new_fail(void* self) {
+  Cur* cu = (Cur*)self;
+  if (cu->conn && cu->conn->refs > 0) cu->conn->refs--;
+  free(cu);
+}
 
 static pyl_value conn_cursor(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                              pyl_kw* kw, void* user) {
@@ -1101,7 +1131,7 @@ static pyl_value conn_cursor(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
   if (!cu) raise_builtin(api, vm, "MemoryError", "out of memory");
   cu->conn = c;
   c->refs++;
-  return api->new_object(vm, &CUR_HOOKS, cu);
+  return new_object_protected(api, vm, &CUR_HOOKS, cu, cur_new_fail);
 }
 
 static pyl_value conn_close(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
@@ -1236,6 +1266,14 @@ static pyl_value f_load_error(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
   return api->new_str(vm, e, strlen(e));
 }
 
+// 建盒失败：关闭刚打开的句柄并释放半成品（OOM 落点）
+static void conn_new_fail(void* self) {
+  Conn* c = (Conn*)self;
+  if (c->db && g.close_v2) g.close_v2(c->db);
+  c->db = NULL;
+  free(c);
+}
+
 static pyl_value f_connect(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                            pyl_kw* kw, void* user) {
   const char* path;
@@ -1283,7 +1321,7 @@ static pyl_value f_connect(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
   }
   c->db = db;
   c->refs = 1;
-  return api->new_object(vm, &CONN_HOOKS, c);
+  return new_object_protected(api, vm, &CONN_HOOKS, c, conn_new_fail);
 }
 
 int pyl_abi_version(void) { return PYL_ABI_VERSION; }

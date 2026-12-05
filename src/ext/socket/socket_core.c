@@ -171,6 +171,30 @@ static pyl_value pair2(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, int err) {
   return l;
 }
 
+// new_bytes 受保护：gc_alloc 的 OOM 是 longjmp，直接调用会让调用方刚 malloc 的 C 缓冲
+// 永久泄漏。失败时先跑 on_fail（释放缓冲）再原样重抛。
+typedef struct {
+  const pyl_ApiV1* api;
+  const void* p;
+  size_t n;
+  pyl_value out;
+} BytesReq;
+static int bytes_req_cb(pyl_vm* vm, void* ud) {
+  BytesReq* r = (BytesReq*)ud;
+  r->out = r->api->new_bytes(vm, r->p, r->n);
+  return 0;
+}
+static pyl_value new_bytes_protected(const pyl_ApiV1* api, pyl_vm* vm, const void* p, size_t n,
+                                     void (*on_fail)(void*), void* fail_ud) {
+  BytesReq r = {api, p, n, PYL_NONE};
+  pyl_value e = PYL_NONE;
+  if (api->pcall_native(vm, bytes_req_cb, &r, &e)) {
+    if (on_fail) on_fail(fail_ud);
+    api->raise_value(vm, e);
+  }
+  return r.out;
+}
+
 static pyl_value ok_none(const pyl_ApiV1* api, pyl_vm* vm) {
   return pair2(api, vm, PYL_NONE, 0);
 }
@@ -376,7 +400,7 @@ static pyl_value f_recv(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs
     return pair2(api, vm, PYL_NONE, e);
   }
   {
-    pyl_value b = api->new_bytes(vm, buf, (size_t)got);
+    pyl_value b = new_bytes_protected(api, vm, buf, (size_t)got, free, buf);
     free(buf);
     return pair2(api, vm, b, 0);
   }
@@ -433,10 +457,15 @@ static pyl_value f_recvfrom(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int n
     free(buf);
     return pair2(api, vm, PYL_NONE, e);
   }
-  format_addr((struct sockaddr*)&ss, sl, host, sizeof host, &port);
+  host[0] = '\0';  // getnameinfo 失败时 host 仍未写：先置空，防 strlen 读未初始化栈
+  port = 0;
+  (void)format_addr((struct sockaddr*)&ss, sl, host, sizeof host, &port);
   l = api->new_list(vm);
-  api->list_push(vm, l, api->new_bytes(vm, buf, (size_t)got));
-  free(buf);
+  {
+    pyl_value b = new_bytes_protected(api, vm, buf, (size_t)got, free, buf);
+    free(buf);
+    api->list_push(vm, l, b);
+  }
   api->list_push(vm, l, api->new_str(vm, host, strlen(host)));
   api->list_push(vm, l, api->new_int(vm, port));
   api->list_push(vm, l, api->new_int(vm, 0));
@@ -553,31 +582,18 @@ static pyl_value f_getpeername(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, in
   return name_of(api, vm, as_sock(req_int(api, vm, 0)), 1);
 }
 
-static pyl_value f_getaddrinfo(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
-                               pyl_kw* kw, void* user) {
-  char host[256], port[32];
-  int64_t family, type, proto, flags;
-  struct addrinfo hints, *res = NULL, *p;
+// addrinfo 链表 → 脚本列表：建表期间分配失败会 longjmp，链表须在落点释放
+typedef struct {
+  const pyl_ApiV1* api;
+  struct addrinfo* res;
   pyl_value out;
-  (void)ab; (void)kw; (void)user;
-  if (nargs < 6) api->raise(vm, "_socket.getaddrinfo expects 6 args");
-  if (copy_text(api, vm, 0, host, sizeof host) < 0) api->raise(vm, "_socket: bad host");
-  if (copy_text(api, vm, 1, port, sizeof port) < 0) api->raise(vm, "_socket: bad port");
-  family = req_int(api, vm, 2);
-  type = req_int(api, vm, 3);
-  proto = req_int(api, vm, 4);
-  flags = req_int(api, vm, 5);
-  memset(&hints, 0, sizeof hints);
-  hints.ai_family = (int)family;
-  hints.ai_socktype = (int)type;
-  hints.ai_protocol = (int)proto;
-  hints.ai_flags = (int)flags;
-  {
-    int rc = getaddrinfo(host[0] ? host : NULL, port[0] ? port : NULL, &hints, &res);
-    if (rc != 0 || !res) return pair2(api, vm, PYL_NONE, rc ? rc : EINVAL);
-  }
-  out = api->new_list(vm);
-  for (p = res; p; p = p->ai_next) {
+} GaiReq;
+static int gai_build_cb(pyl_vm* vm, void* ud) {
+  GaiReq* r = (GaiReq*)ud;
+  const pyl_ApiV1* api = r->api;
+  struct addrinfo* p;
+  pyl_value out = api->new_list(vm);
+  for (p = r->res; p; p = p->ai_next) {
     char h[256], svc[32];
     int prt = 0;
     pyl_value e = api->new_list(vm);
@@ -597,8 +613,45 @@ static pyl_value f_getaddrinfo(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, in
     api->list_push(vm, e, api->new_int(vm, prt));
     api->list_push(vm, out, e);
   }
-  freeaddrinfo(res);
-  return pair2(api, vm, out, 0);
+  r->out = out;
+  return 0;
+}
+
+static pyl_value f_getaddrinfo(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                               pyl_kw* kw, void* user) {
+  char host[256], port[32];
+  int64_t family, type, proto, flags;
+  struct addrinfo hints, *res = NULL;
+  (void)ab; (void)kw; (void)user;
+  if (nargs < 6) api->raise(vm, "_socket.getaddrinfo expects 6 args");
+  if (copy_text(api, vm, 0, host, sizeof host) < 0) api->raise(vm, "_socket: bad host");
+  if (copy_text(api, vm, 1, port, sizeof port) < 0) api->raise(vm, "_socket: bad port");
+  family = req_int(api, vm, 2);
+  type = req_int(api, vm, 3);
+  proto = req_int(api, vm, 4);
+  flags = req_int(api, vm, 5);
+  memset(&hints, 0, sizeof hints);
+  hints.ai_family = (int)family;
+  hints.ai_socktype = (int)type;
+  hints.ai_protocol = (int)proto;
+  hints.ai_flags = (int)flags;
+  {
+    int rc = getaddrinfo(host[0] ? host : NULL, port[0] ? port : NULL, &hints, &res);
+    if (rc != 0 || !res) return pair2(api, vm, PYL_NONE, rc ? rc : EINVAL);
+  }
+  {
+    GaiReq r;
+    pyl_value e = PYL_NONE;
+    r.api = api;
+    r.res = res;
+    r.out = PYL_NONE;
+    if (api->pcall_native(vm, gai_build_cb, &r, &e)) {
+      freeaddrinfo(res);
+      api->raise_value(vm, e);
+    }
+    freeaddrinfo(res);
+    return pair2(api, vm, r.out, 0);
+  }
 }
 
 static pyl_value f_gethostname(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
@@ -695,19 +748,73 @@ static pyl_value f_inet_ntop(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
   family = req_int(api, vm, 0);
   p = api->bytes_data(vm, api->arg(vm, 1), &n);
   if (!p) api->raise(vm, "_socket.inet_ntop expects bytes");
+  // inet_ntop 按地址族固定读 4/16 字节：长度不足会越界读堆
+  if (family == AF_INET) {
+    if (n != 4)
+      api->raise_exception(vm, "builtins", "ValueError",
+                           "invalid length of packed IP address string");
+  } else if (family == AF_INET6) {
+    if (n != 16)
+      api->raise_exception(vm, "builtins", "ValueError",
+                           "invalid length of packed IP address string");
+  } else {
+    api->raise_exception(vm, "builtins", "ValueError", "unknown address family");
+  }
   if (!inet_ntop((int)family, p, text, (socklen_t)sizeof text))
     return pair2(api, vm, PYL_NONE, last_err());
   return pair2(api, vm, api->new_str(vm, text, strlen(text)), 0);
+}
+
+// select 的 fd_set 容量：Windows 存 SOCKET 句柄（值不受 FD_SETSIZE 限制，条目数受限），
+// POSIX 的 fd 值必须 < FD_SETSIZE 且首个参数须为 maxfd+1。
+#ifdef _WIN32
+#define SEL_SET(fd, s) FD_SET((SOCKET)(fd), (s))
+#define SEL_ISSET(fd, s) FD_ISSET((SOCKET)(fd), (s))
+#else
+#define SEL_SET(fd, s) FD_SET((int)(fd), (s))
+#define SEL_ISSET(fd, s) FD_ISSET((int)(fd), (s))
+#endif
+
+// 第一遍：校验每个 fd 并填 fd_set（跨平台取值规则见上）
+static void sel_fill(const pyl_ApiV1* api, pyl_vm* vm, pyl_value seq, int64_t n, fd_set* set,
+                     int64_t* maxfd) {
+  int64_t i;
+  for (i = 0; i < n; i++) {
+    int ok = 0;
+    int64_t fd = api->as_int(vm, api->getitem(vm, seq, api->new_int(vm, i), NULL), &ok);
+    if (!ok)
+      api->raise_exception(vm, "builtins", "TypeError",
+                           "select() file descriptor must be an integer");
+    if (fd < 0)
+      api->raise_exception(vm, "builtins", "ValueError",
+                           "negative file descriptor in select()");
+#ifndef _WIN32
+    if (fd >= FD_SETSIZE)
+      api->raise_exception(vm, "builtins", "ValueError",
+                           "filedescriptor out of range in select()");
+#endif
+    SEL_SET(fd, set);
+    if (fd > *maxfd) *maxfd = fd;
+  }
+}
+
+// 第二遍（select 之后）：按输入顺序收集就绪 fd（与 CPython 同形：重复项各出一份）
+static void sel_collect(const pyl_ApiV1* api, pyl_vm* vm, pyl_value seq, int64_t n,
+                        fd_set* set, pyl_value out) {
+  int64_t i;
+  for (i = 0; i < n; i++) {
+    int ok = 0;
+    int64_t fd = api->as_int(vm, api->getitem(vm, seq, api->new_int(vm, i), NULL), &ok);
+    if (ok && SEL_ISSET(fd, set)) api->list_push(vm, out, api->new_int(vm, fd));
+  }
 }
 
 static pyl_value f_select(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                           pyl_kw* kw, void* user) {
   pyl_value rv = api->arg(vm, 0), wv = api->arg(vm, 1), xv = api->arg(vm, 2);
   pyl_value tv = api->arg(vm, 3);
-  int64_t nr, nw, nx, i;
-  int64_t* rfds = NULL;
-  int64_t* wfds = NULL;
-  int64_t* xfds = NULL;
+  int64_t nr, nw, nx;
+  int64_t maxfd = -1;
   fd_set rs, ws, xs;
   struct timeval tval, *tp = NULL;
   int rc;
@@ -717,80 +824,34 @@ static pyl_value f_select(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nar
   nr = is_type(api, vm, rv, PYL_T_LIST) ? api->len(vm, rv, NULL) : 0;
   nw = is_type(api, vm, wv, PYL_T_LIST) ? api->len(vm, wv, NULL) : 0;
   nx = is_type(api, vm, xv, PYL_T_LIST) ? api->len(vm, xv, NULL) : 0;
+  // fd_set 条目上限（CPython 同文案；POSIX 的 fd 值校验在 sel_fill 里逐项做）
+  if (nr > FD_SETSIZE || nw > FD_SETSIZE || nx > FD_SETSIZE)
+    api->raise_exception(vm, "builtins", "ValueError",
+                         "too many file descriptors in select()");
   FD_ZERO(&rs); FD_ZERO(&ws); FD_ZERO(&xs);
-  rfds = nr ? (int64_t*)malloc(sizeof(int64_t) * (size_t)nr) : NULL;
-  wfds = nw ? (int64_t*)malloc(sizeof(int64_t) * (size_t)nw) : NULL;
-  xfds = nx ? (int64_t*)malloc(sizeof(int64_t) * (size_t)nx) : NULL;
-  if ((nr && !rfds) || (nw && !wfds) || (nx && !xfds)) {
-    free(rfds); free(wfds); free(xfds);
-    api->raise(vm, "_socket.select: out of memory");
-  }
-  for (i = 0; i < nr; i++) {
-    int ok = 0;
-    rfds[i] = api->as_int(vm, api->getitem(vm, rv, api->new_int(vm, i), NULL), &ok);
-    if (!ok || rfds[i] < 0) { free(rfds); free(wfds); free(xfds); api->raise(vm, "_socket.select: bad fd"); }
-#ifdef _WIN32
-    FD_SET((SOCKET)rfds[i], &rs);
-#else
-    FD_SET((int)rfds[i], &rs);
-#endif
-  }
-  for (i = 0; i < nw; i++) {
-    int ok = 0;
-    wfds[i] = api->as_int(vm, api->getitem(vm, wv, api->new_int(vm, i), NULL), &ok);
-    if (!ok || wfds[i] < 0) { free(rfds); free(wfds); free(xfds); api->raise(vm, "_socket.select: bad fd"); }
-#ifdef _WIN32
-    FD_SET((SOCKET)wfds[i], &ws);
-#else
-    FD_SET((int)wfds[i], &ws);
-#endif
-  }
-  for (i = 0; i < nx; i++) {
-    int ok = 0;
-    xfds[i] = api->as_int(vm, api->getitem(vm, xv, api->new_int(vm, i), NULL), &ok);
-    if (!ok || xfds[i] < 0) { free(rfds); free(wfds); free(xfds); api->raise(vm, "_socket.select: bad fd"); }
-#ifdef _WIN32
-    FD_SET((SOCKET)xfds[i], &xs);
-#else
-    FD_SET((int)xfds[i], &xs);
-#endif
-  }
+  sel_fill(api, vm, rv, nr, &rs, &maxfd);
+  sel_fill(api, vm, wv, nw, &ws, &maxfd);
+  sel_fill(api, vm, xv, nx, &xs, &maxfd);
   if (api->type(vm, tv) != PYL_T_NONE) {
     int ok = 0;
     double sec = api->as_float(vm, tv, &ok);
-    if (!ok || sec < 0) { free(rfds); free(wfds); free(xfds); api->raise(vm, "_socket.select: bad timeout"); }
+    if (!ok || sec < 0) api->raise(vm, "_socket.select: bad timeout");
     tval.tv_sec = (long)sec;
     tval.tv_usec = (long)((sec - (double)tval.tv_sec) * 1000000.0);
     tp = &tval;
   }
-  rc = select(0, &rs, &ws, &xs, tp);
-  if (rc < 0) {
-    int e = last_err();
-    free(rfds); free(wfds); free(xfds);
-    return pair2(api, vm, PYL_NONE, e);
-  }
+#ifdef _WIN32
+  rc = select(0, &rs, &ws, &xs, tp);  // Windows 忽略 nfds（fd_set 自带句柄数组）
+#else
+  rc = select((int)(maxfd + 1), &rs, &ws, &xs, tp);
+#endif
+  if (rc < 0) return pair2(api, vm, PYL_NONE, last_err());
   rl = api->new_list(vm);
   wl = api->new_list(vm);
   xl = api->new_list(vm);
-  for (i = 0; i < nr; i++)
-#ifdef _WIN32
-    if (FD_ISSET((SOCKET)rfds[i], &rs)) api->list_push(vm, rl, api->new_int(vm, rfds[i]));
-#else
-    if (FD_ISSET((int)rfds[i], &rs)) api->list_push(vm, rl, api->new_int(vm, rfds[i]));
-#endif
-  for (i = 0; i < nw; i++)
-#ifdef _WIN32
-    if (FD_ISSET((SOCKET)wfds[i], &ws)) api->list_push(vm, wl, api->new_int(vm, wfds[i]));
-#else
-    if (FD_ISSET((int)wfds[i], &ws)) api->list_push(vm, wl, api->new_int(vm, wfds[i]));
-#endif
-  for (i = 0; i < nx; i++)
-#ifdef _WIN32
-    if (FD_ISSET((SOCKET)xfds[i], &xs)) api->list_push(vm, xl, api->new_int(vm, xfds[i]));
-#else
-    if (FD_ISSET((int)xfds[i], &xs)) api->list_push(vm, xl, api->new_int(vm, xfds[i]));
-#endif
-  free(rfds); free(wfds); free(xfds);
+  sel_collect(api, vm, rv, nr, &rs, rl);
+  sel_collect(api, vm, wv, nw, &ws, wl);
+  sel_collect(api, vm, xv, nx, &xs, xl);
   out = api->new_list(vm);
   api->list_push(vm, out, rl);
   api->list_push(vm, out, wl);

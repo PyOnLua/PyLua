@@ -207,6 +207,29 @@ static pyl_value ct_new_obj_protected(const pyl_ApiV1* api, pyl_vm* vm,
   return x.box;
 }
 
+// new_str 受保护：转码缓冲跨 new_str 的 OOM longjmp 时先释放再重抛
+typedef struct {
+  const pyl_ApiV1* api;
+  const char* p;
+  size_t n;
+  pyl_value out;
+} CtStrReq;
+static int ct_str_cb(pyl_vm* vm, void* ud) {
+  CtStrReq* r = (CtStrReq*)ud;
+  r->out = r->api->new_str(vm, r->p, r->n);
+  return 0;
+}
+static pyl_value ct_new_str_protected(const pyl_ApiV1* api, pyl_vm* vm, const char* p, size_t n,
+                                      void (*on_fail)(void*), void* fail_ud) {
+  CtStrReq r = {api, p, n, PYL_NONE};
+  pyl_value e = PYL_NONE;
+  if (api->pcall_native(vm, ct_str_cb, &r, &e)) {
+    if (on_fail) on_fail(fail_ud);
+    api->raise_value(vm, e);
+  }
+  return r.out;
+}
+
 // ArgumentError 抛出（脚本层在模块上回挂 ArgumentError 类后生效；缺失回落 RuntimeError）
 static void ct_raise_arg(const pyl_ApiV1* api, pyl_vm* vm, const char* fmt, ...) {
   char msg[256];
@@ -504,9 +527,11 @@ static pyl_value f_getfield(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
       size_t un = 0;
       char* u = ct_wchar_to_utf8(w, ct_wstrlen(w, 1 << 20), &un);
       if (!u) api->raise(vm, "getfield: out of memory");
-      pyl_value out = api->new_str(vm, u, un);
-      free(u);
-      return out;
+      {
+        pyl_value out = ct_new_str_protected(api, vm, u, un, free, u);
+        free(u);
+        return out;
+      }
     }
     default: api->raise(vm, "getfield: bad kind %lld", (long long)kind);
   }
@@ -1051,7 +1076,7 @@ static void ct_clo_run(CtClo* c, void* ret, void** args) {
         size_t un = 0;
         char* u = ct_wchar_to_utf8(w, ct_wstrlen(w, 1 << 20), &un);
         if (u) {
-          v = api->new_str(vm, u, un);
+          v = ct_new_str_protected(api, vm, u, un, free, u);
           free(u);
         } else {
           v = PYL_NONE;
@@ -1152,6 +1177,48 @@ static void ct_clo_run(CtClo* c, void* ret, void** args) {
   }
 }
 
+// 闭包根表登记：new_int/new_list/list_push/setitem 的 OOM longjmp 会漏掉刚建的
+// CtClo+ffi_closure，放进受保护调用，失败先 ct_clo_free 再重抛。
+typedef struct {
+  CtClo* c;
+  pyl_value callable;
+  pyl_value wrapper;
+} CloRootReq;
+static int clo_root_cb(pyl_vm* vm, void* ud) {
+  CloRootReq* r = (CloRootReq*)ud;
+  CtClo* c = r->c;
+  const pyl_ApiV1* api = c->api;
+  CtState* st = c->st;
+  pyl_value clo_roots = st ? st->clo_roots : PYL_NONE;
+  uint32_t reuse_slot = 0;
+  int has_reuse;
+  if (clo_roots == PYL_NONE) return 0;
+  // 清理该 VM 之前 GC 回收留下的空闲槽位并复用其中之一
+  has_reuse = ct_clo_free_pop(st, &reuse_slot);
+  if (has_reuse) {
+    uint32_t extra = 0;
+    while (ct_clo_free_pop(st, &extra)) {
+      int e2 = 0;
+      api->setitem(vm, clo_roots, api->new_int(vm, (int64_t)extra), PYL_NONE, &e2);
+    }
+  }
+  pyl_value pair = api->new_list(vm);
+  int hp0 = api->pin(vm, pair);
+  api->list_push(vm, pair, r->callable);
+  api->list_push(vm, pair, r->wrapper);
+  if (has_reuse) {
+    int e2 = 0;
+    api->setitem(vm, clo_roots, api->new_int(vm, (int64_t)reuse_slot), pair, &e2);
+    c->root_slot = (int32_t)reuse_slot;
+  } else {
+    int64_t sz = api->len(vm, clo_roots, NULL);
+    api->list_push(vm, clo_roots, pair);
+    c->root_slot = (int32_t)sz;
+  }
+  api->unpin(vm, hp0);
+  return 0;
+}
+
 // make_closure(rspec:int, argtypes:list, callable, wrapper) → [box, code_addr]
 static pyl_value f_make_closure(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                                 int nargs, pyl_kw* kw, void* user) {
@@ -1218,32 +1285,16 @@ static pyl_value f_make_closure(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     free(c);
     api->raise(vm, "make_closure: ffi_prep_closure_loc failed");
   }
-  pyl_value clo_roots = st ? st->clo_roots : PYL_NONE;
-  if (clo_roots != PYL_NONE) {
-    // 清理该 VM 之前 GC 回收留下的空闲槽位并复用其中之一
-    uint32_t reuse_slot = 0;
-    int has_reuse = ct_clo_free_pop(st, &reuse_slot);
-    if (has_reuse) {
-      uint32_t extra = 0;
-      while (ct_clo_free_pop(st, &extra)) {
-        int e2 = 0;
-        api->setitem(vm, clo_roots, api->new_int(vm, (int64_t)extra), PYL_NONE, &e2);
-      }
+  {
+    CloRootReq r;
+    pyl_value e = PYL_NONE;
+    r.c = c;
+    r.callable = callable;
+    r.wrapper = wrapper;
+    if (api->pcall_native(vm, clo_root_cb, &r, &e)) {
+      ct_clo_free(c);
+      api->raise_value(vm, e);
     }
-    pyl_value pair = api->new_list(vm);
-    int hp0 = api->pin(vm, pair);
-    api->list_push(vm, pair, callable);
-    api->list_push(vm, pair, wrapper);
-    if (has_reuse) {
-      int e2 = 0;
-      api->setitem(vm, clo_roots, api->new_int(vm, (int64_t)reuse_slot), pair, &e2);
-      c->root_slot = (int32_t)reuse_slot;
-    } else {
-      int64_t sz = api->len(vm, clo_roots, NULL);
-      api->list_push(vm, clo_roots, pair);
-      c->root_slot = (int32_t)sz;
-    }
-    api->unpin(vm, hp0);
   }
   pyl_value box = ct_new_obj_protected(api, vm, &g_clo_hooks, c, ct_clo_free, c);
   c->box = box;  // 建盒之后、任何回调之前写入（此间无 GC 点可触发回调）
@@ -1400,9 +1451,11 @@ static pyl_value f_read_wstr(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   size_t un = 0;
   char* u = ct_wchar_to_utf8(w, len, &un);
   if (!u) api->raise(vm, "read_wstr: out of memory");
-  pyl_value out = api->new_str(vm, u, un);
-  free(u);
-  return out;
+  {
+    pyl_value out = ct_new_str_protected(api, vm, u, un, free, u);
+    free(u);
+    return out;
+  }
 }
 
 // ---------------- 模块入口 ----

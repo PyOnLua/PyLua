@@ -2,7 +2,8 @@
 //
 // 设计（pylua_ext.h v4）：
 //   * 插件对象只持 C 指针（XML_Parser），不持 pyl_value；脚本回调表由 .pyl 侧
-//     每次 Parse 以 dict 传入，本文件把它放在栈上的 ParseCtx 里交给 expat userData。
+//     每次 Parse 以 dict 传入，本文件把它放在插件对象自带的 ParseCtx 里交给 expat userData
+//     （堆上，回调内 longjmp 越出 XML_Parse 后也不会留下悬空栈指针）。
 //   * 错误以 [ok, code, line, col, byteindex, message] 列表返回；脚本 shim 抛 ExpatError。
 //   * 回调里脚本抛异常：pcall 返回 err（不 longjmp），置 failed + XML_StopParser，
 //     Parse 返回后由脚本侧按 code=-2 报错。
@@ -17,11 +18,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct ParserObj {
-  XML_Parser p;
-  char* base;
-} ParserObj;
-
 typedef struct ParseCtx {
   const pyl_ApiV1* api;
   pyl_vm* vm;
@@ -31,6 +27,15 @@ typedef struct ParseCtx {
   int specified;
   int failed;
 } ParseCtx;
+
+// 解析上下文嵌在插件对象上（堆上）而非 f_parse 的栈帧：回调内 OOM 的 longjmp 会越过
+// libexpat 的 C 栈帧，若 userData 指向已返回的栈帧，下次使用解析器即 UAF。
+typedef struct ParserObj {
+  XML_Parser p;
+  char* base;
+  ParseCtx ctx;
+  int poisoned;  // 回调内 longjmp 越出 XML_Parse 后置位：解析器内部状态不可信，不可再用
+} ParserObj;
 
 static ParseCtx* ctx_of(void* ud) { return (ParseCtx*)ud; }
 
@@ -276,21 +281,50 @@ static pyl_value err_result(const pyl_ApiV1* api, pyl_vm* vm, int code, int line
   return l;
 }
 
+// 解析器可用性：回调内 longjmp 越出 XML_Parse 后解析器内部状态不可信（见 f_parse 落点）
+static XML_Parser parser_live(const pyl_ApiV1* api, pyl_vm* vm, ParserObj* po) {
+  if (po->poisoned || !po->p)
+    api->raise(vm, "pyexpat: parser is no longer usable after an aborted parse");
+  return po->p;
+}
+
+// XML_Parse 的受保护执行体：回调内的 longjmp（OOM）在本层 pcall_native 落点收口，
+// 不再越过 libexpat 的 C 栈帧；落点里清理 userData/输入副本并把解析器置毒。
+typedef struct {
+  XML_Parser parser;
+  const char* data;
+  int len;
+  int isfinal;
+  int rc;
+} ParseWork;
+static int parse_work_cb(pyl_vm* vm, void* ud) {
+  ParseWork* w = (ParseWork*)ud;
+  (void)vm;
+  w->rc = XML_Parse(w->parser, w->data, w->len, w->isfinal);
+  return 0;
+}
+
 static pyl_value f_parse(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                          pyl_kw* kw, void* user) {
   ParserObj* po = (ParserObj*)user;
-  ParseCtx c;
+  ParseCtx* c;
   const char* data = NULL;
+  char* copy = NULL;
   size_t len = 0;
   int t;
   int isfinal, ordered, specified;
   int rc;
   (void)ab; (void)kw;
   if (nargs < 5) api->raise(vm, "pyexpat: parse expects (data, isfinal, handlers, ordered, specified)");
+  parser_live(api, vm, po);
   t = api->type(vm, api->arg(vm, 0));
   if (t == PYL_T_STR) data = api->str_data(vm, api->arg(vm, 0), &len);
   else if (t == PYL_T_BYTES) data = (const char*)api->bytes_data(vm, api->arg(vm, 0), &len);
   else api->raise(vm, "pyexpat: Parse() argument must be str or bytes");
+  if (!data) {
+    if (len != 0) api->raise(vm, "pyexpat: bad input buffer");
+    data = "";  // 空 bytearray 可能 data==NULL
+  }
   if (api->type(vm, api->arg(vm, 2)) != PYL_T_DICT)
     api->raise(vm, "pyexpat: handlers must be a dict");
   {
@@ -304,17 +338,50 @@ static pyl_value f_parse(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int narg
     specified = (int)api->as_int(vm, api->arg(vm, 4), &ok);
     if (!ok) specified = 0;
   }
-  c.api = api;
-  c.vm = vm;
-  c.handlers = api->arg(vm, 2);
-  c.parser = po->p;
-  c.ordered = ordered;
-  c.specified = specified;
-  c.failed = 0;
-  XML_SetUserData(po->p, &c);
-  rc = XML_Parse(po->p, data, (int)len, isfinal);
-  XML_SetUserData(po->p, NULL);
-  if (c.failed) {
+  if (len > 0x7FFFFFFFu) api->raise(vm, "pyexpat: input too large");
+  // PYL_T_BYTES 同时覆盖 bytes 与可变 bytearray：回调里脚本可清空/扩容后者，而 XML_Parse
+  // 仍按原指针读。统一拷贝一份（len==0 不分配），解析期间缓冲不被脚本改动。
+  if (len) {
+    copy = (char*)malloc(len);
+    if (!copy) api->raise(vm, "pyexpat: out of memory");
+    memcpy(copy, data, len);
+    data = copy;
+  } else if (!data) {
+    data = "";
+  }
+  c = &po->ctx;
+  c->api = api;
+  c->vm = vm;
+  c->handlers = api->arg(vm, 2);
+  c->parser = po->p;
+  c->ordered = ordered;
+  c->specified = specified;
+  c->failed = 0;
+  XML_SetUserData(po->p, c);
+  {
+    ParseWork w;
+    pyl_value e = PYL_NONE;
+    int aborted;
+    w.parser = po->p;
+    w.data = data;
+    w.len = (int)len;
+    w.isfinal = isfinal;
+    w.rc = 0;
+    aborted = api->pcall_native(vm, parse_work_cb, &w, &e);
+    XML_SetUserData(po->p, NULL);  // 落点与正常路径都必须摘掉悬空引用
+    c->handlers = PYL_NONE;        // 不在插件对象里留脚本值（hooks 无 mark 钩子）
+    free(copy);
+    if (aborted) {
+      // 回调内 longjmp 已越过 libexpat：解析器状态不可信，废弃（handler 深度未复位时
+      // XML_ParserFree 自身 no-op，仅泄漏）并置毒；再原样重抛 OOM/异常。
+      XML_ParserFree(po->p);
+      po->p = NULL;
+      po->poisoned = 1;
+      api->raise_value(vm, e);
+    }
+    rc = w.rc;
+  }
+  if (c->failed) {
     return err_result(api, vm, -2, (int)XML_GetCurrentLineNumber(po->p),
                       (int)XML_GetCurrentColumnNumber(po->p),
                       (int64_t)XML_GetCurrentByteIndex(po->p),
@@ -344,6 +411,7 @@ static pyl_value f_set_base(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int n
   size_t n = 0;
   const char* s;
   (void)ab; (void)kw;
+  parser_live(api, vm, po);
   if (nargs < 1) api->raise(vm, "pyexpat: set_base expects str");
   s = api->str_data(vm, api->arg(vm, 0), &n);
   if (!s) api->raise(vm, "pyexpat: set_base expects str");
@@ -361,6 +429,7 @@ static pyl_value f_get_base(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int n
   ParserObj* po = (ParserObj*)user;
   const XML_Char* b;
   (void)ab; (void)nargs; (void)kw;
+  parser_live(api, vm, po);
   b = XML_GetBase(po->p);
   return b ? api->new_str(vm, b, strlen(b)) : PYL_NONE;
 }
@@ -370,6 +439,7 @@ static pyl_value f_set_param(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
   ParserObj* po = (ParserObj*)user;
   int ok = 0, v;
   (void)ab; (void)kw;
+  parser_live(api, vm, po);
   if (nargs < 1) api->raise(vm, "pyexpat: set_param_entity_parsing expects int");
   v = (int)api->as_int(vm, api->arg(vm, 0), &ok);
   if (!ok) api->raise(vm, "pyexpat: set_param_entity_parsing expects int");
@@ -380,17 +450,17 @@ static pyl_value f_set_param(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
 static pyl_value f_cur_line(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                             pyl_kw* kw, void* user) {
   (void)ab; (void)nargs; (void)kw;
-  return api->new_int(vm, (int64_t)XML_GetCurrentLineNumber(((ParserObj*)user)->p));
+  return api->new_int(vm, (int64_t)XML_GetCurrentLineNumber(parser_live(api, vm, (ParserObj*)user)));
 }
 static pyl_value f_cur_col(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                            pyl_kw* kw, void* user) {
   (void)ab; (void)nargs; (void)kw;
-  return api->new_int(vm, (int64_t)XML_GetCurrentColumnNumber(((ParserObj*)user)->p));
+  return api->new_int(vm, (int64_t)XML_GetCurrentColumnNumber(parser_live(api, vm, (ParserObj*)user)));
 }
 static pyl_value f_cur_byte(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                             pyl_kw* kw, void* user) {
   (void)ab; (void)nargs; (void)kw;
-  return api->new_int(vm, (int64_t)XML_GetCurrentByteIndex(((ParserObj*)user)->p));
+  return api->new_int(vm, (int64_t)XML_GetCurrentByteIndex(parser_live(api, vm, (ParserObj*)user)));
 }
 
 static pyl_value h_getattr(const pyl_ApiV1* api, pyl_vm* vm, void* self, const char* name,
@@ -415,6 +485,29 @@ static void h_free(void* self) {
 }
 
 static const pyl_obj_hooks HOOKS = {sizeof(pyl_obj_hooks), "pyexpat.parser", h_getattr, NULL, h_free};
+
+// new_object 受保护：建盒本身走 gc_alloc，OOM 会 longjmp；失败先释放刚建的解析器/对象再重抛
+typedef struct {
+  const pyl_ApiV1* api;
+  const pyl_obj_hooks* hooks;
+  void* self;
+  pyl_value box;
+} NewObjReq;
+static int new_obj_cb(pyl_vm* vm, void* ud) {
+  NewObjReq* r = (NewObjReq*)ud;
+  r->box = r->api->new_object(vm, r->hooks, r->self);
+  return 0;
+}
+static pyl_value new_object_protected(const pyl_ApiV1* api, pyl_vm* vm, const pyl_obj_hooks* hooks,
+                                      void* self, void (*on_fail)(void*)) {
+  NewObjReq r = {api, hooks, self, PYL_NONE};
+  pyl_value e = PYL_NONE;
+  if (api->pcall_native(vm, new_obj_cb, &r, &e)) {
+    if (on_fail) on_fail(self);
+    api->raise_value(vm, e);
+  }
+  return r.box;
+}
 
 static pyl_value f_new_parser(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                               pyl_kw* kw, void* user) {
@@ -473,8 +566,10 @@ static pyl_value f_new_parser(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
     api->raise(vm, "pyexpat: out of memory");
   }
   po->p = p;
+  po->ctx.handlers = PYL_NONE;  // calloc 的 0 不是合法 Value：建盒前先定型
+  po->poisoned = 0;
   (void)kw;
-  return api->new_object(vm, &HOOKS, po);
+  return new_object_protected(api, vm, &HOOKS, po, h_free);
 }
 
 int pyl_abi_version(void) { return PYL_ABI_VERSION; }

@@ -243,7 +243,12 @@ static pyl_value finish_query(const pyl_ApiV1* api, pyl_vm* vm, PgConn* c, lpq_r
     pg_raise_conn_error(api, vm, c->conn, what);
   }
   if (!send) box = pg_result_wrap(api, vm, r);
-  deliver_notices(api, vm, c);
+  {
+    // deliver_notices 会跑脚本 notice 回调（可 GC）：刚包的 PGresult 盒尚未挂根，先 pin
+    int hb = api->pin(vm, box);
+    deliver_notices(api, vm, c);
+    api->unpin(vm, hb);
+  }
   return box;
 }
 
@@ -393,10 +398,10 @@ static pyl_value conn_parameter_status(const pyl_ApiV1* api, pyl_vm* vm, uint32_
                                        pyl_kw* kw, void* user) {
   PgConn* c = conn_live(api, vm, user);
   char* name = arg_cstr(api, vm, 0, "name");
-  pyl_value r = pg_cstr_bytes(api, vm, g_pg.parameter_status(c->conn, name));
-  free(name);
+  const char* v = g_pg.parameter_status(c->conn, name);
+  free(name);  // pg_cstr_bytes 会分配（可能 longjmp）：先释放 C 副本
   PG_UNUSED(ab, nargs, kw);
-  return r;
+  return pg_cstr_bytes(api, vm, v);
 }
 
 // ---------------------------------------------------------------- 方法：查询
@@ -492,7 +497,9 @@ static pyl_value conn_get_result(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
   }
   {
     pyl_value box = pg_result_wrap(api, vm, r);
+    int hb = api->pin(vm, box);  // 同 finish_query：notice 回调可 GC 回收未挂根的盒
     deliver_notices(api, vm, c);
+    api->unpin(vm, hb);
     return box;
   }
 }
