@@ -541,6 +541,22 @@ struct GcPoolClass { uint8_t* bump; uint8_t* bump_end; void* free_head; GcPoolSl
 // 记忆集第一轮在列标志：为 1 ⟺ 这个对象此刻在 gc.remembered[0, rem_n) 里（本轮 minor 还没扫到它）。写屏障据此不去重登记——同一个老容器在两次 minor 之间收一万个新对象，只登记一次。龄位的 TOUCHED 同时表示"在第一轮"和"在第二轮缓冲里"，分不开：2026-11-23 为了让"第二轮待消费的容器又收到新对象"能重新进第一轮，把按 TOUCHED 的去重整个撤了，代价是记忆集里全是重复项、每次 minor 把同一个容器整遍历几万遍（往列表里追加 20 万个字符串要 43 秒）。不变式由三处共同维持：登记成功才置位；minor 的第一轮循环消费时清位；major 的整程清扫给每个幸存对象清位（major 收尾会把两个缓冲整体丢弃，条目对象届时可能已释放，不能回去挨个清）。见 docs/内存管理.md §3.6
 constexpr uint16_t GC_REM_T1 = (uint16_t)1 << 8;
 constexpr uint16_t GC_HASH_OK = (uint16_t)1 << 9;
+// str 表示位（item 5 自适应表示第一步）：全 ASCII 时字节数==码点数，len/s[i] 走 O(1)；
+// 非 ASCII 保持 UTF-8 线性扫描（u32str 仍是显式 O(1) 码点通道）。
+constexpr uint16_t GC_ASCII = (uint16_t)1 << 10;
+inline bool str_is_ascii(const Str* s) { return (s->h.marked & GC_ASCII) != 0; }
+// 8 字节块快扫：任一字节高位即非 ASCII。
+inline bool str_bytes_are_ascii(const char* p, uint32_t n) {
+  uint32_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    uint64_t w;
+    memcpy(&w, p + i, 8);
+    if (w & 0x8080808080808080ull) return false;
+  }
+  for (; i < n; i++)
+    if ((uint8_t)p[i] & 0x80) return false;
+  return true;
+}
 inline bool gc_is_old(GCObject* o) { return (o->marked & GC_AGE_MASK) >= AGE_OLD; }
 
 enum GCPhase : uint8_t { GCS_PAUSE = 0, GCS_PROPAGATE, GCS_ATOMIC, GCS_SWEEP };

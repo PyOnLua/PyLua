@@ -1,0 +1,70 @@
+# 654_str_ascii_repr — str ASCII 表示位（item 5 自适应表示第一步）
+# 全 ASCII 串的 len/按码点索引 O(1)；非 ASCII 串行为不变；格式宽度/填充按码点计。
+
+# ---------- A. ASCII 串码点下标 == 字节下标 ----------
+def run_a():
+    s = "abcdef"
+    r = [s[i] for i in range(len(s))]
+    r2 = [s[-i] for i in range(1, len(s) + 1)]
+    return ("".join(r), "".join(r2), len(s))
+
+print("A", run_a())
+
+# ---------- B. 非 ASCII 串（中文/emoji）按码点索引 ----------
+def run_b():
+    s = "中文abc"
+    idx = [s[i] for i in range(len(s))]
+    neg = [s[-i] for i in range(1, len(s) + 1)]
+    e = "a😀b"
+    return (idx, neg, len(s), len(e), e[1], e[-1])
+
+print("B", run_b())
+
+# ---------- C. 切片按码点 ----------
+def run_c():
+    s = "零一二三四五abc"
+    return (s[2:5], s[::2], s[::-1], s[:-2], len(s[1:]))
+
+print("C", run_c())
+
+# ---------- D. 格式宽度/填充按码点数 ----------
+def run_d():
+    return ("中文".zfill(6), "中文".ljust(5, "-"), "中文".rjust(5, "-"),
+            "中文".center(6, "*"), f"{'中文':>5}|", "%5s|" % "中文")
+
+print("D", run_d())
+
+# ---------- E. str.strip / startswith / find 的码点坐标 ----------
+def run_e():
+    s = " 中文abc "
+    t = s.strip()
+    return (t, len(t), t.find("abc"), s.find("中文"), "中文abc".startswith("中"))
+
+print("E", run_e())
+
+# ---------- F. 长 ASCII（>40：非驻留路径）与长非 ASCII ----------
+def run_f():
+    la = "x" * 1000
+    lu = "汉" * 300
+    return (len(la), la[999], la.count("x"), len(lu), lu[299], lu[150:153])
+
+print("F", run_f())
+
+# ---------- G. u32str 互转后的 ASCII 位 ----------
+def run_g():
+    u = u32str("ascii")
+    v = str(u)
+    w = u32str("汉字")
+    x = str(w)
+    return (v, v[2], len(w), x, x[1], u32str("中")[0])
+
+print("G", run_g())
+
+# ---------- H. 拼接/乘法产物 ----------
+def run_h():
+    a = "ab" * 3
+    b = "中" * 3
+    c = "ab" + "中"
+    return (a, len(a), b, len(b), c, len(c), c[1], c[2])
+
+print("H", run_h())
