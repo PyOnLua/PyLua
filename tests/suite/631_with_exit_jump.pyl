@@ -1,0 +1,25 @@
+# 631_with_exit_jump — return 路径的 __exit__ 只调用一次；它抛出的异常必须逃出本 with。
+out = []
+
+
+class C:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, t, v, tb):
+        out.append(('exit', None if t is None else t.__name__))
+        if len([x for x in out if x[0] == 'exit']) == 1:
+            raise RuntimeError('boom')
+        return True
+
+
+def f():
+    with C():
+        return 1
+
+
+try:
+    print('ret', f())
+except RuntimeError as e:
+    print('rte', str(e))
+print('out', out)
