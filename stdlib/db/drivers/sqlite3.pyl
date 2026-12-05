@@ -291,11 +291,13 @@ class Cursor(dbapi.CursorBase):
         self._check_open()
         if not isinstance(sql, str):
             raise TypeError('executescript() argument 1 must be str, not ' + type(sql).__name__)
-        self._reset_state()
         if self.connection.in_transaction:
             self.connection.commit()
+        # 旧结果集必须失效：native execute('') 会 finalize 上一条语句（CPython 此时
+        # description 保留、fetchone 返回 None；旧实现只清 Python 侧 description，
+        # 底层语句仍可继续 fetch 出旧行）。
+        self._cur.execute('')
         self.connection._db.exec(sql)
-        self.description = None
         self.rowcount = -1
         return self
 

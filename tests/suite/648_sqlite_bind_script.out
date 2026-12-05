@@ -1,0 +1,8 @@
+(1,) True
+after-script True -1 None
+[(1,), (2,), (3,)]
+dict ProgrammingError
+after-fail-fetch None
+obj ProgrammingError
+after-partial None
+again (42,)

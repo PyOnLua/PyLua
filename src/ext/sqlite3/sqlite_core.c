@@ -452,6 +452,16 @@ static const char* value_type_name(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v
   }
 }
 
+// 绑定失败收口：raise_* 会 longjmp，语句必须先收掉——否则 cu->st 带着部分绑定
+// 留在游标上，后续 fetch 会以 NULL 参数真正执行（CPython 绑定失败不留可执行语句）。
+static void bind_abort(Cur* cu) {
+  if (cu->st) {
+    g.finalize(cu->st);
+    cu->st = NULL;
+  }
+  cu->done = 1;
+}
+
 // 绑定值：None/bool/int/float/str/bytes（脚本已把 bytearray/memoryview 归一到 bytes）
 static void bind_value(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, int idx, pyl_value v) {
   int t = api->type(vm, v);
@@ -469,37 +479,53 @@ static void bind_value(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, int idx, pyl_v
     case PYL_T_INT: {
       int ok = 0;
       int64_t x = api->as_int(vm, v, &ok);
-      if (!ok) raise_builtin(api, vm, "OverflowError", "Python int too large to convert to SQLite INTEGER");
+      if (!ok) {
+        bind_abort(cu);
+        raise_builtin(api, vm, "OverflowError", "Python int too large to convert to SQLite INTEGER");
+      }
       rc = g.bind_int64(cu->st, idx, (long long)x);
       break;
     }
     case PYL_T_FLOAT: {
       int ok = 0;
       double d = api->as_float(vm, v, &ok);
-      if (!ok) raise_cls(api, vm, "DataError", "could not convert parameter to float");
+      if (!ok) {
+        bind_abort(cu);
+        raise_cls(api, vm, "DataError", "could not convert parameter to float");
+      }
       rc = g.bind_double(cu->st, idx, d);
       break;
     }
     case PYL_T_STR: {
       size_t n = 0;
       const char* s = api->str_data(vm, v, &n);
-      if (n > (size_t)INT_MAX) raise_cls(api, vm, "DataError", "string larger than 2GB");
+      if (n > (size_t)INT_MAX) {
+        bind_abort(cu);
+        raise_cls(api, vm, "DataError", "string larger than 2GB");
+      }
       rc = g.bind_text(cu->st, idx, s ? s : "", (int)n, SQL_TRANSIENT);
       break;
     }
     case PYL_T_BYTES: {
       size_t n = 0;
       const void* p = api->bytes_data(vm, v, &n);
-      if (n > (size_t)INT_MAX) raise_cls(api, vm, "DataError", "blob larger than 2GB");
+      if (n > (size_t)INT_MAX) {
+        bind_abort(cu);
+        raise_cls(api, vm, "DataError", "blob larger than 2GB");
+      }
       rc = g.bind_blob(cu->st, idx, p, (int)n, SQL_TRANSIENT);
       break;
     }
     default:
+      bind_abort(cu);
       raise_fmt(api, vm, "ProgrammingError",
                 "Error binding parameter %d: type '%s' is not supported", idx,
                 value_type_name(api, vm, v));
   }
-  if (rc != SQL_OK) raise_sqlite(api, vm, cu->conn, rc);
+  if (rc != SQL_OK) {
+    bind_abort(cu);
+    raise_sqlite(api, vm, cu->conn, rc);
+  }
 }
 
 // dict 参数：按绑定参数名查找（仅去 : @ $ 前缀；?NNN 保留 ? 前缀，CPython 同）
@@ -511,9 +537,11 @@ static void bind_named(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value para
     size_t klen;
     pyl_value kv, val;
     int err = 0, h;
-    if (!pname)
+    if (!pname) {
+      bind_abort(cu);
       raise_fmt(api, vm, "ProgrammingError",
                 "Binding %d has no name, but you supplied a dictionary (which has only names).", i);
+    }
     key = pname;
     if (*key == ':' || *key == '@' || *key == '$') key++;
     klen = strlen(key);
@@ -522,9 +550,11 @@ static void bind_named(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value para
     h = api->pin(vm, kv);
     val = api->getitem(vm, params, kv, &err);
     api->unpin(vm, h);
-    if (err)
+    if (err) {
+      bind_abort(cu);
       raise_fmt(api, vm, "ProgrammingError",
                 "You did not supply a value for binding parameter %s.", pname);
+    }
     bind_value(api, vm, cu, i, val);
   }
 }
@@ -533,18 +563,26 @@ static void bind_positional(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value
   int err = 0;
   int64_t n = api->len(vm, params, &err);
   int i;
-  if (err) raise_prog(api, vm, "parameters are of unsupported type");
-  if (n != nbind)
+  if (err) {
+    bind_abort(cu);
+    raise_prog(api, vm, "parameters are of unsupported type");
+  }
+  if (n != nbind) {
+    bind_abort(cu);
     raise_fmt(api, vm, "ProgrammingError",
               "Incorrect number of bindings supplied. The current statement uses %d, "
               "and there are %lld supplied.",
               nbind, (long long)n);
+  }
   for (i = 0; i < nbind; i++) {
     pyl_value key = api->new_int(vm, i);
     pyl_value v;
     if ((i & 1023) == 0) api->gc_poll(vm);  // getitem 造保护 thunk；params 在实参区有根
     v = api->getitem(vm, params, key, &err);
-    if (err) raise_prog(api, vm, "parameters are of unsupported type");
+    if (err) {
+      bind_abort(cu);
+      raise_prog(api, vm, "parameters are of unsupported type");
+    }
     bind_value(api, vm, cu, i + 1, v);
   }
 }
@@ -554,7 +592,10 @@ static void bind_all(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value params
   int nbind = g.bind_parameter_count(cu->st);
   int t = params == PYL_UNDEF ? PYL_T_NONE : api->type(vm, params);
   if (t == PYL_T_NONE) {
-    if (nbind > 0) raise_prog(api, vm, "parameters are of unsupported type");
+    if (nbind > 0) {
+      bind_abort(cu);
+      raise_prog(api, vm, "parameters are of unsupported type");
+    }
     return;
   }
   if (t == PYL_T_DICT) {
@@ -565,6 +606,7 @@ static void bind_all(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value params
     bind_positional(api, vm, cu, params, nbind);
     return;
   }
+  bind_abort(cu);
   raise_prog(api, vm, "parameters are of unsupported type");
 }
 
