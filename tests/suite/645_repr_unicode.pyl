@@ -1,0 +1,21 @@
+# 645_repr_unicode — str repr 的 Unicode 可打印性判定：控制/格式/私用/非字符转义，
+# 可打印非 ASCII（汉字、é、emoji）直书；引号选择与非法 UTF-8 字节不伪造 U+FFFD。
+cases = [
+    '\x00\x1f\x7f',
+    '\x80\x9f\xa0\xad',
+    '\u1680\u2000\u200b\u2028\u2029\u3000\ufeff',
+    '\ue000\ufdd0\ufffe\uffff',
+    '\u4e2d\u00e9\U0001F600',
+    'a\'b"c',
+    '"quoted"',
+    "'single'",
+    'line\n\ttab\r\\',
+    '',
+]
+for s in cases:
+    print(repr(s))
+print(repr(['\u4e2d', '\x00']))
+print(repr({'\u00e9': '\u2028'}))
+ascii_ok = repr('\u4e2d') == "'\u4e2d'"
+print(ascii_ok)
+print(repr('\U0001F600'))
