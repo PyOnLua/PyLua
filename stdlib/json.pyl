@@ -21,10 +21,13 @@ def dumps(obj, *, skipkeys=False, ensure_ascii=True, check_circular=True,
           allow_nan=True, cls=None, indent=None, separators=None,
           default=None, sort_keys=False, **kw):
     if cls is not None:
-        return cls(**kw).encode(obj)
+        return cls(skipkeys=skipkeys, ensure_ascii=ensure_ascii,
+                   check_circular=check_circular, allow_nan=allow_nan,
+                   sort_keys=sort_keys, indent=indent, separators=separators,
+                   default=default, **kw).encode(obj)
     return _dumps(obj, default=default, indent=indent,
                   ensure_ascii=ensure_ascii, sort_keys=sort_keys,
-                  separators=separators)
+                  separators=separators, allow_nan=allow_nan)
 
 
 def _walk_hook(obj, object_hook, object_pairs_hook):
@@ -249,16 +252,17 @@ class JSONEncoder:
         self.sort_keys = sort_keys
         self.indent = indent
         self.separators = separators
-        self.default = default
+        self._default = default
 
     def default(self, o):
         raise TypeError('Object of type %s is not JSON serializable'
                         % (type(o).__name__,))
 
     def encode(self, o):
-        return _dumps(o, default=self.default if self.default is not None else None,
+        return _dumps(o, default=self._default if self._default is not None else self.default,
                       indent=self.indent, ensure_ascii=self.ensure_ascii,
-                      sort_keys=self.sort_keys, separators=self.separators)
+                      sort_keys=self.sort_keys, separators=self.separators,
+                      allow_nan=self.allow_nan)
 
     def iterencode(self, o, _one_shot=False):
         yield self.encode(o)

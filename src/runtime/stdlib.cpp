@@ -1539,6 +1539,7 @@ struct JCtx {
   Value deflt = VAL_NONE;             // default= 钩子（T_FUNCTION/T_NATIVE）
   bool has_default = false;
   bool sort_keys = false;
+  bool allow_nan = true;              // CPython：默认输出 NaN/Infinity；False 则 ValueError
   std::unordered_set<GCObject*> active;  // 递归在栈容器（循环检测）
 };
 static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int depth, JCtx& ctx) {
@@ -1548,7 +1549,12 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
   if (v == VAL_FALSE) return yyjson_mut_false(doc);
   if (v_is_double(v)) {
     double d = v_dbl(v);
-    if (d != d || d == HUGE_VAL || d == -HUGE_VAL) return yyjson_mut_null(doc);
+    if (d != d || d == HUGE_VAL || d == -HUGE_VAL) {
+      if (!ctx.allow_nan)
+        pyl_error(vm, EXC_VALUE, "Out of range float values are not JSON compliant");
+      const char* lit = (d != d) ? "NaN" : (d == HUGE_VAL ? "Infinity" : "-Infinity");
+      return yyjson_mut_rawncpy(doc, lit, strlen(lit));
+    }
     Str* r = dbl_repr(vm, d);  // 沿用既有浮点口径（非 yyjson dtoa）
     yyjson_mut_val* out = yyjson_mut_rawncpy(doc, r->data, r->len);
     return out;
@@ -1740,6 +1746,8 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     }
     if (dict_get_str(vm, kw, pyl_str_c(vm, "sort_keys"), &v) && v_truthy_raw(v))
       ctx.sort_keys = true;
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "allow_nan"), &v) && !v_truthy_raw(v))
+      ctx.allow_nan = false;
   } else {
     wflg |= YYJSON_WRITE_ESCAPE_UNICODE;
   }
