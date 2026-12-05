@@ -1,0 +1,7 @@
+A (5000, 'int')
+B 4.0 xy 2199023255552 int 2
+C (True, True, 'int')
+D (-3000, 1, 1.0, 6.0, {2}, 'abab')
+E (42, 2.5, 'custom-iadd')
+F 3000.0
+G TypeError

@@ -1,0 +1,84 @@
+# 652_adaptive_spec — 自适应字节码特化（OP_ADD_II/SUB_II/MUL_II）正确性与去特化
+# 覆盖：int48 快路径特化、float/str/bigint 去特化、Int64 越界回落、
+#       k 位（+= 原位语义）、__iadd__、同 PC 类型抖动（特化/去特化来回切换）。
+
+def add(a, b):
+    return a + b
+
+def sub(a, b):
+    return a - b
+
+def mul(a, b):
+    return a * b
+
+def inc(x):
+    x += 1          # k=1：原位语义
+    return x
+
+# ---------- A. int 快路径（先热起来：触发特化改写） ----------
+def run_a():
+    s = 0
+    for i in range(5000):
+        s = add(s, 1)
+    return (s, type(s).__name__)
+
+print("A", run_a())
+
+# ---------- B. 同一 Proto 的类型去特化 ----------
+print("B", add(1.5, 2.5), add("x", "y"), add(2**40, 2**40),
+      type(add(2**40, 2**40)).__name__, add(True, True))
+
+# ---------- C. int48 越界 → 去特化后走 Int64/BigInt ----------
+def run_c():
+    x = 2 ** 47 - 1
+    y = x + x            # 2^48-2 越 int48 域（装箱）
+    z = y - 1
+    return (y == 2 ** 48 - 2, z == 2 ** 48 - 3, type(y).__name__)
+
+print("C", run_c())
+
+# ---------- D. sub/mul 特化与去特化 ----------
+def run_d():
+    s = 0
+    m = 1
+    for i in range(3000):
+        s = sub(s, 1)
+        m = mul(m, 1)
+    return (s, m, sub(1.5, 0.5), mul(2.0, 3.0), sub({1, 2}, {1}), mul("ab", 2))
+
+print("D", run_d())
+
+# ---------- E. k 位：int 特化 + __iadd__ 去特化 ----------
+class C:
+    def __iadd__(self, other):
+        return "custom-iadd"
+
+def run_e():
+    r1 = inc(41)         # int → 特化（k 位保留）
+    r2 = inc(1.5)        # float → 去特化，k 路径
+    r3 = inc(C())        # 实例 __iadd__ → 去特化，k 路径
+    return (r1, r2, r3)
+
+print("E", run_e())
+
+# ---------- F. 同 PC 类型抖动 ----------
+def run_f():
+    acc = 0
+    for i in range(4000):
+        if i & 1:
+            acc = add(acc, 1)
+        else:
+            acc = add(acc, 0.5)
+    return acc
+
+print("F", run_f())
+
+# ---------- G. 错误传播：特化路径不得吞 TypeError ----------
+def run_g():
+    try:
+        add(1, "a")
+        return "no-exc"
+    except TypeError:
+        return "TypeError"
+
+print("G", run_g())

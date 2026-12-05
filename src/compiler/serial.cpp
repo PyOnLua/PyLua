@@ -136,7 +136,16 @@ static void ser_proto(Writer& w, Proto* p, bool strip) {
     else w.wstr(p->module_name->data, p->module_name->len);
   } else w.w8(0);
   w.w32(p->ncode);
-  for (uint32_t i = 0; i < p->ncode; i++) w.w32(p->code[i]);
+  for (uint32_t i = 0; i < p->ncode; i++) {
+    // 自适应特化是运行时 quickening 产物：落盘前还原泛型操作码（编码同型，只换 op 域），
+    // 保证 .plc 对新旧 VM 都是纯泛型字节码（特化变体不进序列化格式/不牵版本号）。
+    Instruction ci = p->code[i];
+    Op cop = (Op)i_op(ci);
+    if (cop == OP_ADD_II) ci = (Instruction)((ci & ~0x7Fu) | OP_ADD);
+    else if (cop == OP_SUB_II) ci = (Instruction)((ci & ~0x7Fu) | OP_SUB);
+    else if (cop == OP_MUL_II) ci = (Instruction)((ci & ~0x7Fu) | OP_MUL);
+    w.w32(ci);
+  }
   for (uint32_t i = 0; i < p->ncode; i++) w.w32(strip ? 0 : p->lines[i]);
   // 常量池（int48/double/str；不支持其他类型——编译产物只含这三类）
   w.w32(p->nk);
