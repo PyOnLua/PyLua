@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(pylua CXX C)
+project(pylua CXX C ASM)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -84,6 +84,7 @@ endif()
 add_library(pylua_core STATIC ${PYL_SRC})
 target_include_directories(pylua_core PUBLIC src)
 target_link_libraries(pylua_core PUBLIC yyjson miniz libmpdec)
+set_target_properties(pylua_core PROPERTIES OUTPUT_NAME pylua)  # 与 build.sh 的 libpylua.a 对齐
 if(WIN32)
   # aio.cpp 直接用 WSAStartup/WSAPoll/closesocket，静态库须向所有消费者传播
   target_link_libraries(pylua_core PUBLIC ws2_32)
@@ -126,7 +127,7 @@ else()
 endif()
 
 # 嵌入示例（v0.13 门禁；build.sh 亦编译运行）
-foreach(demo embed_demo trycall_demo asyncio_embed_demo asyncio_host_demo apiguard_demo)
+foreach(demo embed_demo stlconv_demo trycall_demo asyncio_embed_demo asyncio_host_demo vmcycle_demo apiguard_demo)
   add_executable(${demo} examples/${demo}.cpp)
   target_link_libraries(${demo} PRIVATE pylua_core)
   if(PYL_USE_MIMALLOC)
@@ -161,6 +162,44 @@ set_target_properties(_socket PROPERTIES PREFIX "" SUFFIX ".pil"
   LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib
   RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib)
 add_dependencies(_socket stdlib_lib)
+
+# ---- ctypes 二进制底座插件（2026-11-23 轮）：_ctypes.pil ----
+# vendored libffi 3.4.8 剪枝集（与 build.sh 同口径）：Win x64 = ffiw64.c+win64.S；
+# POSIX x64 = ffi64.c+unix64.S。dlmalloc.c 不单独编译（closures.c 头文件式消费）。
+if(NOT MSVC)
+  if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    message(FATAL_ERROR "vendored third_party/libffi only includes x86_64 backend")
+  endif()
+  set(FFI_DIR ${CMAKE_SOURCE_DIR}/third_party/libffi)
+  set(FFI_SRC
+    ${FFI_DIR}/src/prep_cif.c
+    ${FFI_DIR}/src/types.c
+    ${FFI_DIR}/src/closures.c
+    ${FFI_DIR}/src/tramp.c)
+  if(WIN32)
+    list(APPEND FFI_SRC ${FFI_DIR}/src/x86/ffiw64.c ${FFI_DIR}/src/x86/win64.S)
+  else()
+    list(APPEND FFI_SRC ${FFI_DIR}/src/x86/ffi64.c ${FFI_DIR}/src/x86/unix64.S)
+  endif()
+  add_library(_ctypes MODULE src/ext/ctypes/ctypes_core.c ${FFI_SRC})
+  target_include_directories(_ctypes PRIVATE
+    src ${FFI_DIR}/include ${FFI_DIR}/src ${FFI_DIR}/src/x86)
+  set_target_properties(_ctypes PROPERTIES PREFIX "" SUFFIX ".pil"
+    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib)
+  add_dependencies(_ctypes stdlib_lib)
+endif()
+
+# ---- complex 原生核插件（2026-12-03）：_complex.pil（stdlib/complex.pyl、cmath.pyl 底座）----
+add_library(_complex MODULE src/ext/complex/complex_core.c)
+target_include_directories(_complex PRIVATE src)
+if(NOT WIN32)
+  target_link_libraries(_complex PRIVATE m)
+endif()
+set_target_properties(_complex PROPERTIES PREFIX "" SUFFIX ".pil"
+  LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib
+  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib)
+add_dependencies(_complex stdlib_lib)
 
 # ---- SSL 原生核插件（2026-12-03）：_ssl.pil（运行期动态加载 OpenSSL 3.x）----
 add_library(_ssl MODULE src/ext/ssl/ssl_core.c)
@@ -341,3 +380,42 @@ set_target_properties(_aes_gcm_siv PROPERTIES PREFIX "" SUFFIX ".pil"
   LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib
   RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib)
 add_dependencies(_aes_gcm_siv stdlib_lib)
+
+# ---- embed-kit 分发包（与 build.sh 同布局）：头件相对布局 + 双库 + stdlib/ ----
+set(KIT ${CMAKE_BINARY_DIR}/embed-kit)
+file(WRITE ${CMAKE_BINARY_DIR}/embed-kit-README.md
+"# PyLua embed-kit\n\n"
+"第三方 C++ 宿主嵌入包（CMake 构建）。静态库已链 yyjson/miniz/libmpdec。\n\n"
+"## 静态链接\n\n"
+"    g++ -std=c++20 my_app.cpp -Iinclude lib/libpylua.a -lws2_32 -static-libgcc -static-libstdc++\n\n"
+"（POSIX 去 -lws2_32/-static-*）\n\n"
+"## 动态链接（MinGW）\n\n"
+"    g++ -std=c++20 my_app.cpp -Iinclude -Llib -lpylua\n\n"
+"本包 stdlib/ 为脚本标准库（.pyl）；_ctypes.pil 为 ctypes 二进制底座（外置文件）。\n")
+set(KIT_CTYPES_CMD)
+if(TARGET _ctypes)
+  set(KIT_CTYPES_CMD ${CMAKE_COMMAND} -E copy_if_different
+    ${CMAKE_BINARY_DIR}/Lib/_ctypes.pil ${KIT}/stdlib/)
+endif()
+set(KIT_IMPLIB_CMD)
+if(WIN32)
+  set(KIT_IMPLIB_CMD ${CMAKE_COMMAND} -E copy_if_different
+    $<TARGET_LINKER_FILE:pylua_shared> ${KIT}/lib/)
+endif()
+add_custom_target(embed_kit ALL
+  COMMAND ${CMAKE_COMMAND} -E rm -rf ${KIT}
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${KIT}/include/host ${KIT}/lib ${KIT}/stdlib
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_SOURCE_DIR}/src/pyl.h ${KIT}/include/pyl.h
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    ${CMAKE_SOURCE_DIR}/src/host/pylua_api.h ${CMAKE_SOURCE_DIR}/src/host/pylua_ext.h ${KIT}/include/host/
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:pylua_core> ${KIT}/lib/
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:pylua_shared> ${KIT}/lib/
+  COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/stdlib ${KIT}/stdlib
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_BINARY_DIR}/embed-kit-README.md ${KIT}/README.md
+  ${KIT_CTYPES_CMD}
+  ${KIT_IMPLIB_CMD}
+  DEPENDS pylua_core pylua_shared
+  COMMENT "embed-kit")
+if(TARGET _ctypes)
+  add_dependencies(embed_kit _ctypes)
+endif()
