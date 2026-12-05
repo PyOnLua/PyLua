@@ -532,6 +532,27 @@ static void test_embed_roots() {
   CHECK(!eng.release(h));  // 二次 release：无此句柄
 }
 
+// 宿主 C++ API 的 T_NATIVE 构造点必须初始化 owner（gc_alloc 不清零；gc_trav_native 无条件读）
+// 覆盖 reg_on（Engine::def）与 def_readonly（ClassBinder）两条宿主构造路径
+static void test_host_native_owner_init() {
+  struct Probe { int v; int get() const { return v; } };
+  pylua::Engine eng;
+  eng.def("host_probe_fn", +[](int a) { return a + 1; });
+  eng.def_class<Probe>("HostOwnerProbe").ctor<int>().def("get", &Probe::get).def_readonly("v", &Probe::v);
+  VM& vm = eng.raw();
+  int natives = 0, bad = 0;
+  for (GCObject* o = vm.gc.objects; o; o = o->next) {
+    if (o->tt != T_NATIVE) continue;
+    natives++;
+    Value own = ((Native*)o)->owner;
+    if (own == VAL_NONE) continue;  // 普通内建函数：无属主
+    if (v_is_ptr(own) && v_ptr(own) && v_ptr(own)->tt == T_PLUGIN) continue;  // 插件方法属主
+    bad++;
+  }
+  CHECK(natives > 0);
+  CHECK(bad == 0);
+}
+
 // pyl_add_path（v0.14）：宿主注入库路径——追加 sys.path 尾 + 字面查重 + import 命中
 static void test_add_path() {
   pylua::Engine eng;
@@ -4196,6 +4217,7 @@ int main(int argc, char** argv) {
     {"gc_registry", test_gc_registry},
     {"u32str", test_u32str},
     {"embed_roots", test_embed_roots},
+    {"host_native_owner_init", test_host_native_owner_init},
     {"add_path", test_add_path},
     {"oom_singleton", test_oom_singleton},
     {"oom_caught", test_oom_caught},
