@@ -1,0 +1,95 @@
+# 653_pool_inline_list — size-class 分配池 / 小列表内联 / 分配零初始化 行为回归
+# 池与内联属内存布局优化，脚本可观察面是"小列表增长、切片、别名与 GC 回收后语义不变"。
+# 单独的 300 项大规模 list 用例之外，这里锁定 4 槽内联边界与扩容路径（历史缺陷：
+# 绕过统一扩容入口直接 realloc items 会破坏内联块 → 堆损坏，且延迟数十个 VM 才爆）。
+
+# ---------- A. 内联容量边界 0..4..8 ----------
+def run_a():
+    l = []
+    l.append(0)
+    l.append(1)
+    l.append(2)
+    l.append(3)          # size=cap=4（仍在内联缓冲）
+    r1 = (list(l), len(l))
+    l.append(4)          # 4→8：内联 → 堆块
+    r2 = (list(l), len(l))
+    l.insert(0, -1)      # insert 走 list_make_room（曾直 realloc 内联指针）
+    r3 = (list(l), len(l))
+    l.extend([5, 6, 7, 8, 9])
+    r4 = (len(l), l[0], l[-1], l[5])
+    return (r1, r2, r3, r4)
+
+print("A", run_a())
+
+# ---------- B. 切片赋值/删除跨内联→堆边界 ----------
+def run_b():
+    a = [0, 1, 2, 3]
+    a[1:3] = [10, 11, 12]      # 长度变化：需要扩容
+    r1 = list(a)
+    del a[0:2]
+    r2 = list(a)
+    a[1:1] = [7, 8]             # 空区间插入
+    r3 = list(a)
+    b = a[:]                    # 拷贝（新列表，内联路径）
+    r4 = (list(b), b is a)
+    return (r1, r2, r3, r4)
+
+print("B", run_b())
+
+# ---------- C. 别名与自扩展 ----------
+def run_c():
+    a = [1, 2]
+    b = a
+    a.append(3)
+    r1 = list(b)
+    a.extend(a)                 # 自扩展（bulk memcpy 源=自身）
+    r2 = list(a)
+    a += [4]                    # 原位 +=
+    r3 = list(a)
+    return (r1, r2, r3)
+
+print("C", run_c())
+
+# ---------- D. 大量小对象 churn（池空闲链复用 + GC 回收） ----------
+def run_d():
+    import gc
+    n = 0
+    for i in range(20000):
+        t = [i, i + 1]
+        t.append(i + 2)
+        d = {"k": i}
+        s = {i}
+        n += len(t) + len(d) + len(s)
+    gc.collect()
+    return n
+
+print("D", run_d())
+
+# ---------- E. 大列表（池外块）与排序 ----------
+def run_e():
+    big = list(range(1000))
+    big.reverse()
+    big.sort()
+    return (len(big), big[0], big[-1], sum(big[:10]))
+
+print("E", run_e())
+
+# ---------- F. 实例/字典/异常对象 churn（小对象池） ----------
+class Pt:
+    __slots__ = ("x",)
+
+def run_f():
+    import gc
+    acc = 0
+    for i in range(10000):
+        p = Pt()
+        p.x = i
+        acc += p.x
+        try:
+            raise ValueError(i)
+        except ValueError as e:
+            acc += 1
+    gc.collect()
+    return acc
+
+print("F", run_f())

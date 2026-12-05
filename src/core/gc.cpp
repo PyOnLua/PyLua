@@ -601,6 +601,11 @@ static void gc_prepare_finalizers(VM& vm, bool minor) {
 }
 
 // 释放核（strtab 摘除 / open upvalue 摘链 / co_roots 摘除 / payload / 投毒 / 归还）
+static void gc_pool_free(VM& vm, GCObject* o);  // 小对象回 size-class 池（定义见「分配」段）
+static inline void gc_object_free(VM& vm, GCObject* o) {
+  if (!vm.gc.pool_off && o->size <= GC_POOL_MAX) gc_pool_free(vm, o);
+  else vm.alloc_fn(vm.alloc_ud, o, o->size, 0);
+}
 static void sweep_release(VM& vm, GCObject* o) {
 #ifdef PYL_VM_TRACE
       {
@@ -682,7 +687,7 @@ static void sweep_release(VM& vm, GCObject* o) {
 #endif
   gc_free_payload(vm, o);
   if (vm.gc.poison) o->tt = 0xFF;  // 法证投毒（PYLUA_GC_POISON=1）：滞后标记必响
-  vm.alloc_fn(vm.alloc_ud, o, o->size, 0);
+  gc_object_free(vm, o);
 }
 
 // major 幸存者收尾：统一升 OLD（整程幸存即老年代——Lua fullgc 后同型；此后新分配才是 NEW）、色重置当前白、old_bytes 记账
@@ -1029,17 +1034,81 @@ void gc_barrier_value(VM& vm, Value v) {
 // 精确根契约：分配默认【不入根】。产物必须立即写回扫描区（解释器寄存器/栈槽）或显式
 // HandleScope 根槽，否则下一个 safepoint 就可能回收它。gc_alloc 与 gc_alloc_tmp 等价——
 // 保留两个名字只为表达调用点意图（_tmp = 明确立即写回），不再有 keep 表。
+// ---------------- 分配 ----------------
+// size-class slab 池：小对象 bump 分配 + 空闲链复用（非移动；指针恒有效）。
+static inline uint32_t gc_pool_class_of(size_t size) {
+  uint32_t n = (uint32_t)((size + GC_POOL_ALIGN - 1) / GC_POOL_ALIGN);
+  return n ? n - 1 : 0;  // size==0 防御（正常对象恒 >= sizeof(GCObject)）
+}
+static void* gc_pool_alloc(VM& vm, size_t size) {
+  GcPoolClass& pc = vm.gc.pool[gc_pool_class_of(size)];
+  uint32_t need = (gc_pool_class_of(size) + 1) * GC_POOL_ALIGN;
+  void* p = pc.free_head;
+  if (p) { pc.free_head = *(void**)p; return p; }
+  if (pc.bump && (size_t)(pc.bump_end - pc.bump) >= need) {
+    p = pc.bump;
+    pc.bump += need;
+    return p;
+  }
+  GcPoolSlab* sn = (GcPoolSlab*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, sizeof(GcPoolSlab));
+  if (!sn) return nullptr;
+  uint8_t* mem = (uint8_t*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, GC_POOL_SLAB_BYTES);
+  if (!mem) {
+    vm.alloc_fn(vm.alloc_ud, sn, sizeof(GcPoolSlab), 0);
+    return nullptr;
+  }
+  sn->mem = mem;
+  sn->bytes = GC_POOL_SLAB_BYTES;
+  sn->next = pc.slabs;
+  pc.slabs = sn;
+  pc.bump = mem;
+  pc.bump_end = mem + GC_POOL_SLAB_BYTES;
+  p = pc.bump;
+  pc.bump += need;
+  return p;
+}
+// 释放回池（调用方已跑 gc_free_payload）。块首 8 字节复用为空闲链 next（块 >= 16 字节）。
+static void gc_pool_free(VM& vm, GCObject* o) {
+  GcPoolClass& pc = vm.gc.pool[gc_pool_class_of(o->size)];
+  *(void**)o = pc.free_head;
+  pc.free_head = o;
+}
+void gc_pool_destroy(VM& vm) {
+  for (uint32_t ci = 0; ci < GC_POOL_CLASSES; ci++) {
+    GcPoolClass& pc = vm.gc.pool[ci];
+    GcPoolSlab* s = pc.slabs;
+    while (s) {
+      GcPoolSlab* n = s->next;
+      vm.alloc_fn(vm.alloc_ud, s->mem, s->bytes, 0);
+      vm.alloc_fn(vm.alloc_ud, s, sizeof(GcPoolSlab), 0);
+      s = n;
+    }
+    pc.slabs = nullptr;
+    pc.bump = nullptr;
+    pc.bump_end = nullptr;
+    pc.free_head = nullptr;
+  }
+}
+// 精确根契约：分配默认【不入根】。产物必须立即写回扫描区（解释器寄存器/栈槽）或显式
+// HandleScope 根槽，否则下一个 safepoint 就可能回收它。gc_alloc 与 gc_alloc_tmp 等价——
+// 保留两个名字只为表达调用点意图（_tmp = 明确立即写回），不再有 keep 表。
 void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size) {
   // 注意：stress 回收不在此处触发——分配处于"对象构造中"的不一致窗口，回收一律经
   // gc_safepoint / pyl_gc_poll 在显式安全点执行。
   gc_ensure_registry();
   GC& g = vm.gc;
-  GCObject* o = (GCObject*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, size);
-  if (!o) {
+  void* p = (size <= GC_POOL_MAX && !g.pool_off)
+                ? gc_pool_alloc(vm, size)
+                : vm.alloc_fn(vm.alloc_ud, nullptr, 0, size);
+  if (!p) {
     // 分配失败直抛预置 MemoryError 单例（pyl_throw_oom，零分配）。
     g.oom_pending = 1;
     pyl_throw_oom(vm, size);
   }
+  GCObject* o = (GCObject*)p;
+  // 默认零初始化：消灭"对象已上链但字段是垃圾"的半建窗 UAF 类缺陷（typed constructor
+  // 不再必须手工逐字段清空；法证投毒档同样先零化）。
+  memset(o, 0, size);
 #ifdef PYL_VM_TRACE
   {
     extern thread_local uintptr_t pyl_dbg_dead_ptrs[512];
@@ -1129,7 +1198,7 @@ void gc_free_all(VM& vm) {
     vm.gc.objects = n;  // 先摘头再回收
     gc_free_payload(vm, o);
     if (vm.gc.poison) o->tt = 0xFF;  // 法证投毒（同 sweep_one）
-    vm.alloc_fn(vm.alloc_ud, o, o->size, 0);
+    gc_object_free(vm, o);
     o = n;
   }
   vm.gc.objects = nullptr;
@@ -1204,7 +1273,10 @@ static inline void gc_pf_free(VM& vm, void* p, GCObject* owner) {
 
 // ---- free_payload 小函数（自 switch case 体逐字抽取；free1 lambda → gc_pf_free 直调） ----
 static void gc_free_none(VM&, GCObject*) {}
-static void gc_free_list(VM& vm, GCObject* o) { gc_pf_free(vm, ((List*)o)->items, o); }
+static void gc_free_list(VM& vm, GCObject* o) {
+  List* l = (List*)o;
+  if (l->items && l->items != l->inline_items) gc_pf_free(vm, l->items, o);
+}
 static void gc_free_dict(VM& vm, GCObject* o) {
   Dict* d = (Dict*)o; gc_pf_free(vm, d->entries, o); gc_pf_free(vm, d->index, o);
 }

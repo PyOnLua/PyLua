@@ -1034,9 +1034,8 @@ static Value m_list_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static void list_make_room(VM& vm, List* l) {
   if (l->size == l->cap) {
     uint32_t nc = l->cap ? l->cap * 2 : 8;
-    // 纪律修复：裸 realloc 失败即覆写旧 items（泄漏不可恢复）+ cap 已抬升 → 后续 nullptr 偏移写。
-    l->items = (Value*)pyl_realloc_checked(vm, l->items, l->cap * sizeof(Value), nc * sizeof(Value));
-    l->cap = nc;
+    // 统一走 list_reserve：小列表的 items 可能指向 List 内联缓冲（不能 realloc）。
+    list_reserve(vm, l, nc);
   }
 }
 static Value m_list_insert(VM& vm, uint32_t args_base, int nargs, Dict*) {

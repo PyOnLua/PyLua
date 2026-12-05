@@ -110,9 +110,26 @@ slow:
 }
 
 // ---------------- 容器构造 ----
+static inline bool list_items_inline(const List* l) {
+  return l->items == (const Value*)l->inline_items;
+}
+// 扩容统一入口：内联缓冲不能 realloc——新块 + 拷贝；否则常规 realloc。
+static void list_grow(VM& vm, List* l, uint32_t nc) {
+  if (nc <= l->cap) return;
+  Value* nb;
+  if (list_items_inline(l)) {
+    nb = (Value*)pyl_realloc_checked(vm, nullptr, 0, (size_t)nc * sizeof(Value));
+    if (l->size) memcpy(nb, l->inline_items, (size_t)l->size * sizeof(Value));
+  } else {
+    nb = (Value*)pyl_realloc_checked(vm, l->items, (size_t)l->cap * sizeof(Value),
+                                     (size_t)nc * sizeof(Value));
+  }
+  l->items = nb;
+  l->cap = nc;
+}
 List* pyl_new_list_tmp(VM& vm) {
   List* l = (List*)gc_alloc_tmp(vm, T_LIST, sizeof(List));
-  l->items = nullptr; l->size = l->cap = 0;
+  l->items = l->inline_items; l->size = 0; l->cap = 4;
   return l;
 }
 List* pyl_new_list(VM& vm) {
@@ -123,17 +140,13 @@ void list_push(VM& vm, List* l, Value v) {
   if (l->size == l->cap) {
     if (l->cap >= 0x40000000u) pyl_error(vm, EXC_OVERFLOW, "list capacity overflow");
     uint32_t nc = l->cap ? l->cap * 2 : 8;
-    l->items = (Value*)pyl_realloc_checked(vm, l->items, l->cap * sizeof(Value), nc * sizeof(Value));
-    l->cap = nc;
+    list_grow(vm, l, nc);
   }
   l->items[l->size++] = v;
   gc_barrier(vm, (GCObject*)l, v);
 }
 void list_reserve(VM& vm, List* l, uint32_t need) {
-  if (need <= l->cap) return;
-  l->items = (Value*)pyl_realloc_checked(vm, l->items, (size_t)l->cap * sizeof(Value),
-                                         (size_t)need * sizeof(Value));
-  l->cap = need;
+  list_grow(vm, l, need);
 }
 // 原位批量追加（l += list/tuple、extend(list/tuple)、[*y]）
 void list_extend_bulk(VM& vm, List* l, Value src) {
@@ -4332,8 +4345,7 @@ static void list_assign_slice(VM& vm, List* l, Slice* sl, Value val) {
     if (need > l->cap) {  // 扩容（与 list_push 同倍增策略）
       uint32_t nc = l->cap ? l->cap : 8;
       while (nc < need) nc *= 2;
-      l->items = (Value*)pyl_realloc_checked(vm, l->items, l->cap * sizeof(Value), nc * sizeof(Value));
-      l->cap = nc;
+      list_grow(vm, l, nc);
     }
     if (keep_tail)  // 尾段左/右移到新位置
       memmove(l->items + lo + vals->size, l->items + hi, keep_tail * sizeof(Value));
