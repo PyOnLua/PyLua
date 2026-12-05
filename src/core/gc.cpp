@@ -240,6 +240,7 @@ static void gc_trav_type(VM& vm, GCObject* o) {
     if (t->bases[i]) gc_mark_value(vm, v_ptrv(t->bases[i]));
   // M-4：子类弱引用表——强标 List 与 WeakRef 对象本身（WeakRef.trav 不追 referent，弱语义保持：死子类可回收）
   if (t->subclasses_wrefs) gc_mark_value(vm, v_ptrv(t->subclasses_wrefs));
+  if (t->shape_root) gc_mark_value(vm, v_ptrv(t->shape_root));  // 布局根（item 2）
   // per-Type 属性缓存：name/value/owner 都是 GC 引用（负缓存 value VAL_UNDEF 非指针；槽本身按值内联）
   for (int i = 0; i < TYPE_ATTR_CACHE_SLOTS; i++) {
     TypeAttrCacheEntry& ce = t->attr_cache[i];
@@ -254,6 +255,23 @@ static void gc_trav_instance(VM& vm, GCObject* o) {
   if (in->attrs) gc_mark_value(vm, v_ptrv(in->attrs));
   if (v_is_ptr(in->payload)) gc_mark_value(vm, in->payload);  // VAL_UNDEF/立即数载荷非指针
   if (in->host_type) gc_mark_value(vm, v_ptrv(in->host_type));
+  // shape 布局：shape 是 GC 对象（带 parent/edges/key）；slots 是实例自有 Value 数组
+  if (in->shape) gc_mark_value(vm, v_ptrv(in->shape));
+  if (in->slots) {
+    uint32_t n = in->shape ? in->shape->nslots : 0;
+    if (n > in->slot_cap) n = in->slot_cap;
+    for (uint32_t i = 0; i < n; i++)
+      if (v_is_ptr(in->slots[i])) gc_mark_value(vm, in->slots[i]);
+  }
+}
+static void gc_trav_shape(VM& vm, GCObject* o) {
+  Shape* s = (Shape*)o;
+  if (s->parent) gc_mark_value(vm, v_ptrv(s->parent));
+  if (s->key) gc_mark_value(vm, v_ptrv(s->key));
+  for (ShapeEdge* e = s->edges; e; e = e->next) {
+    if (e->key) gc_mark_value(vm, v_ptrv(e->key));
+    if (e->child) gc_mark_value(vm, v_ptrv(e->child));
+  }
 }
 static void gc_trav_module(VM& vm, GCObject* o) {
   Module* m = (Module*)o;
@@ -1331,8 +1349,25 @@ static void gc_free_coroutine(VM& vm, GCObject* o) {
   CallInfo* ci = co->base_ci.next;
   while (ci) { CallInfo* n = ci->next; ci->next = vm.free_cis; vm.free_cis = ci; ci = n; }
 }
+static void gc_free_instance(VM& vm, GCObject* o) {
+  Instance* in = (Instance*)o;
+  if (in->slots) gc_pf_free(vm, in->slots, o);
+  in->slots = nullptr;
+  in->slot_cap = 0;
+  in->shape = nullptr;
+}
+static void gc_free_shape(VM& vm, GCObject* o) {
+  Shape* s = (Shape*)o;
+  ShapeEdge* e = s->edges;
+  while (e) {
+    ShapeEdge* n = e->next;
+    vm.alloc_fn(vm.alloc_ud, e, sizeof(ShapeEdge), 0);
+    e = n;
+  }
+  s->edges = nullptr;
+}
+// 文件对象回收兜底：未显式 close 则关闭（防句柄泄漏）v0.12：sys.stdout/stderr（std=1/2）fp 恒 nullptr，实流归进程所有——不在此关
 static void gc_free_file(VM&, GCObject* o) {
-  // 文件对象回收兜底：未显式 close 则关闭（防句柄泄漏）v0.12：sys.stdout/stderr（std=1/2）fp 恒 nullptr，实流归进程所有——不在此关
   File* f = (File*)o;
   if (f->fp && !f->closed) {
     fclose(f->fp);
@@ -1575,7 +1610,7 @@ static void gc_register_builtins() {
   gc_register_type(T_WRAPPER,   "wrapper",   gc_trav_wrapper, gc_free_none);
   gc_register_type(T_UPVAL,     "upvalue",   gc_trav_upval, gc_free_none);
   gc_register_type(T_TYPE,      "type",      gc_trav_type, gc_free_none);  // mro 数组内联于对象尾部
-  gc_register_type(T_INSTANCE,  "instance",  gc_trav_instance, gc_free_none);
+  gc_register_type(T_INSTANCE,  "instance",  gc_trav_instance, gc_free_instance);  // slots 数组（shape 快速模式）
   gc_register_type(T_MODULE,    "module",    gc_trav_module, gc_free_none);
   gc_register_type(T_COROUTINE, "coroutine", gc_trav_coroutine, gc_free_coroutine);
   gc_register_type(T_ITER,      "iter",      gc_trav_iter, gc_free_none);
@@ -1605,6 +1640,7 @@ static void gc_register_builtins() {
   gc_register_type(T_MEMVIEW, "memview", gc_trav_memview, gc_free_memview);  // 本次轮：owner 挂根 + 导出计数归还
   gc_register_type(T_FRAME, "frame", gc_trav_frame, gc_free_none);   // 调试帧对象（调试体系轮）
   gc_register_type(T_MONITOR, "monitoring", gc_trav_monitor, gc_free_monitor);  // sys.monitoring 状态
+  gc_register_type(T_SHAPE, "shape", gc_trav_shape, gc_free_shape);  // 对象布局 shape（item 2）
 }
 
 static void gc_ensure_registry() {

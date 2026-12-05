@@ -1,0 +1,11 @@
+A order/identity/writethrough -> (['b', 'a'], True, 3, 1, 2)
+B del/readd/replace dict -> (['x'], False, 6, (7, 8, True))
+C class attr shadow/fallback -> (2, 1, 3, 1)
+D late property -> (1, 99, {'y': 1})
+E custom hooks -> (30, False)
+F inheritance slots -> (3, ['base', 'sub'])
+G exception args/traceback -> (('boom',), 'boom', True)
+H 40 attrs fallback -> (40, 780)
+I copy/deepcopy -> ([1, 2, 3], [1, 2, 3], [1, 2], False)
+J churn -> 400000000
+K object.__setattr__ -> (5, {'z': 5})

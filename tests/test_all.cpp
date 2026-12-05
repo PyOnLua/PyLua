@@ -1411,9 +1411,8 @@ static void test_root_scope() {
     CHECK(dict_get(*vm, env, v_ptrv(pyl_str_c(*vm, "nextbox")), &nextbox));
     auto box_n = [&](Value b) -> long {  // 读 Box.n（实例属性字典）；非 Box / 缺属性 = 负值
       if (!v_is_ptr(b) || v_ptr(b)->tt != T_INSTANCE) return -1;
-      Instance* in = (Instance*)v_ptr(b);
       Value nv;
-      if (!in->attrs || !dict_get(*vm, in->attrs, v_ptrv(pyl_str_c(*vm, "n")), &nv)) return -1;
+      if (!pyl_inst_attr_get(*vm, b, pyl_str_c(*vm, "n"), &nv)) return -1;
       int64_t n = -1;
       return v_as_int64(*vm, nv, &n) ? (long)n : -2;
     };
@@ -1502,7 +1501,8 @@ static Value kt_win_adopt(VM& vm, Value mk, Value storm) {
   if (!v_is_ptr(r) || v_ptr(r)->tt != T_INSTANCE) return pyl_int(vm, -1);
   Instance* in = (Instance*)v_ptr(r);
   Value n;
-  if (!in->attrs || !dict_get(vm, in->attrs, v_ptrv(pyl_str_c(vm, "n")), &n)) return pyl_int(vm, -2);
+  (void)in;
+  if (!pyl_inst_attr_get(vm, r, pyl_str_c(vm, "n"), &n)) return pyl_int(vm, -2);
   return n;
 }
 // ③ RootScope：作用域内建 100 个 List 并逐个挂根；作用域结束水位回到入口，随后的全量回收

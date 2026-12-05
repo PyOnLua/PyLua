@@ -165,20 +165,17 @@ static Value find_active_exc(VM& vm) {
   }
   return VAL_NONE;
 }
-// 异常属性挂接（attrs 惰性建；仅异常路径执行，窗口无安全点——同 pyl_make_exc 形态）
+// 异常属性挂接（仅异常路径执行，窗口无安全点——同 pyl_make_exc 形态）
 static void exc_link(VM& vm, Value exc, const char* key, Value val) {
   Instance* in = (Instance*)v_ptr(exc);
-  if (!in->attrs) {
-    in->attrs = pyl_new_dict(vm);
-    gc_barrier(vm, (GCObject*)in, v_ptrv(in->attrs));  // 首建边屏障（同 pyl_setattr B2）：被重复 raise 的老实例
-  }
+  // shape 快速模式：先物化（args 等槽值并入字典），再挂属性；不可只建空 attrs
+  pyl_inst_materialize(vm, exc);
   // 键是驻留串：走字符串键变体（不跑用户代码）。原"参数位窗口"的 pin 随 emergency回收移除而失去理由——分配点不是 GC 点
   dict_set_str(vm, in->attrs, pyl_str_c(vm, key), val);
 }
 static bool exc_linked(VM& vm, Value exc, const char* key) {
-  Instance* in = (Instance*)v_ptr(exc);
   Value d;
-  return in->attrs && dict_get_str(vm, in->attrs, pyl_str_c(vm, key), &d);
+  return pyl_inst_attr_get(vm, exc, pyl_str_c(vm, key), &d);
 }
 // PEP 479：StopIteration 逃出生成器/协程帧 → RuntimeError（原异常挂 __cause__/__context__）。
 // 旧版内联 resume 直接原样上抛，而 list() 走 pyl_resume 时又被 pyl_iternext 当耗尽吞掉——两条消费路径行为不一致。
@@ -2379,10 +2376,9 @@ static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** ba
             Instance* ein = (Instance*)v_ptr(vm.err);
             uint32_t tl = vm.tb.len;
             vm.tb.putc1(vm, '\0');
-            if (!ein->attrs) {
-              ein->attrs = pyl_new_dict(vm);
-              gc_barrier(vm, (GCObject*)ein, v_ptrv(ein->attrs));  // 首建边屏障（同 pyl_setattr B2）
-            }
+            // shape 快速模式：__traceback__ 是普通实例属性——物化后再挂（不可只建空 attrs，
+            // 否则 attrs 与 shape/slots 双存，args 等槽值会不可见）
+            pyl_inst_materialize(vm, vm.err);
             // 参数位窗口：嵌套构造的先求值产物无根（strtab 非根）——先建值串并钉住，key 串到 dict_set 入口间零分配
             Value tv = v_ptrv(pyl_str_new(vm, vm.tb.p, tl, false));
             dict_set_str(vm, ein->attrs, pyl_str_c(vm, "__traceback__"), tv);
@@ -2471,7 +2467,9 @@ static inline uint32_t type_mro_stamp(VM& vm, Type* t) {
 
 static inline bool inst_attrs_miss_str(VM& vm, Value obj, Str* name) {
   if (!v_is_ptr(obj) || v_ptr(obj)->tt != T_INSTANCE) return true;
-  Dict* ad = ((Instance*)v_ptr(obj))->attrs;
+  Instance* in = (Instance*)v_ptr(obj);
+  if (in->shape && !in->attrs) return shape_find_slot(in->shape, name) < 0;  // shape 快速模式
+  Dict* ad = in->attrs;
   if (!ad || ad->elive == 0) return true;
   uint64_t km = dict_key_bloom_bit(str_hash_lazy(name));
   if ((ad->key_bloom & km) != km) {
@@ -2816,6 +2814,30 @@ enter_loop:;
         fp_m = fp_v = (((uintptr_t)vtag(obj) + 1) << 40) | 2;
       }
       ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
+      // kind6/7：shape 布局缓存（item 2 Stage 3）。shape 指针即布局版本：
+      //   6 = 该 shape 含此名（val=槽下标，直读 slots）；7 = 不含（val=类属性值，ver2 bit0=方法需绑定）。
+      // ver1=mro_stamp：类字典变化（后挂 property/改方法）即失效；实例增删属性 ⇒ shape 指针变 ⇒ 失效。
+      if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && ic->valid &&
+          ic->key2 == (uintptr_t)name && ic->ver1 == ver_type &&
+          (ic->kind == 6 || ic->kind == 7)) {
+        Instance* in0 = (Instance*)v_ptr(obj);
+        if (!in0->attrs && ic->key1 == (uintptr_t)in0->shape) {
+          if (ic->kind == 6) {
+            uint32_t sl = (uint32_t)ic->val;
+            Value sv = (in0->slots && sl < in0->slot_cap) ? in0->slots[sl] : VAL_UNDEF;
+            if (sv != VAL_UNDEF) { R(i_a(inst)) = sv; VM_BREAK(); }
+          } else if (ic->ver2 & 1) {
+            Bound* b = (Bound*)gc_alloc_tmp(vm, T_BOUND, sizeof(Bound));
+            b->self = obj;
+            b->func = ic->val;
+            vm.co->ci->base[i_a(inst)] = v_ptrv(b);
+            VM_BREAK();
+          } else {
+            R(i_a(inst)) = ic->val;
+            VM_BREAK();
+          }
+        }
+      }
       if (ic->valid && ic->kind == 1 && ic->key1 == fp_m &&
           ic->key2 == (uintptr_t)name && ic->ver1 == ver_type &&
           ic->ver2 == ver_attrs &&
@@ -2858,9 +2880,39 @@ enter_loop:;
         ic->key1 = fp_m; ic->key2 = (uintptr_t)name; ic->ver1 = ver_type;
         ic->ver2 = ver_attrs;  // 陈旧性修复配套：实例形状代一并入键（命中侧校验）
         ic->val = raw; ic->kind = 1; ic->valid = 1;
+        if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && !vm.gc.shape_off) {
+          // shape 快速模式：方法命中且实例布局不含该名 ⇒ kind7（ver2 bit0=绑定）
+          Instance* in = (Instance*)v_ptr(obj);
+          if (!in->attrs) {
+            ic->key1 = (uintptr_t)in->shape;
+            ic->ver2 = 1;
+            ic->kind = 7;
+          }
+        }
         gc_barrier(vm, (GCObject*)proto, raw);
       } else if (kind == 2) {
         vm.co->ci->base[i_a(inst)] = raw;
+        // shape 快速模式：实例布局含该名 → kind6 槽直读；不含 → kind7 类属性值。
+        if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && !vm.gc.shape_off) {
+          Instance* in = (Instance*)v_ptr(obj);
+          if (!in->attrs) {
+            int32_t sl = in->shape ? shape_find_slot(in->shape, name) : -1;
+            ic->key1 = (uintptr_t)in->shape;
+            ic->key2 = (uintptr_t)name;
+            ic->ver1 = ver_type;
+            ic->ver2 = 0;
+            if (sl >= 0) {
+              ic->val = (Value)(uint32_t)sl;
+              ic->kind = 6;
+            } else {
+              ic->val = raw;
+              ic->kind = 7;
+              gc_barrier(vm, (GCObject*)proto, raw);
+            }
+            ic->valid = 1;
+            VM_BREAK();
+          }
+        }
         // 实例 attrs 命中 → kind4（下标缓存；>65535 键或类属性命中落 kind2）
         if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && ((Instance*)v_ptr(obj))->attrs) {
           if (((Instance*)v_ptr(obj))->attrs->esize > 0xFFFF) {
@@ -3068,6 +3120,18 @@ enter_loop:;
         uint64_t ver_type = type_mro_stamp(vm, t);
         ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
         uint64_t ver_gen = ((uint64_t)in->attrs_version << 32) | (uint64_t)(in->attrs ? in->attrs->gen : 0);
+        // kind6：shape 槽直写（item 2 Stage 3）。shape 指针+类字典代校验；
+        // 自定义 __setattr__/property setter 的排除由回填门槛保证，类上后挂则 mro_stamp 失效。
+        if (ic->valid && ic->kind == 6 && ic->key1 == (uintptr_t)in->shape &&
+            ic->key2 == (uintptr_t)name && ic->ver1 == ver_type) {
+          uint32_t sl = (uint32_t)ic->val;
+          if (!in->attrs && in->slots && sl < in->slot_cap) {
+            in->slots[sl] = val;
+            in->attrs_version++;
+            gc_barrier(vm, (GCObject*)in, val);
+            VM_BREAK();
+          }
+        }
         if (ic->valid && ic->kind == 4 &&
             (ic->key1 & 0x0000FFFFFFFFFFFFull) == (uintptr_t)in &&
             ic->key2 == (uintptr_t)name && ic->ver1 == ver_type && ic->ver2 == ver_gen) {
@@ -3088,6 +3152,25 @@ enter_loop:;
         // 下方 IC 回填还要解引用裸 in —— 钉住接收者与值直到本指令结束。
         PinGuard po(vm, obj), pv(vm, val);
         pyl_setattr(vm, obj, name, val);  // 慢路径（__setattr__ 钩子 / property setter / 新键插入）
+        if (!in->attrs && !vm.gc.shape_off) {
+          // shape 快速模式回填：当前布局含该名且无数据描述符/自定义钩子 → kind6 槽直写
+          Value ta = type_find_attr(vm, in->type, name);
+          if (!str_eq(name, pyl_rstr(vm, RID_DICT)) &&
+              !str_eq(name, pyl_rstr(vm, RID_CLASS)) &&
+              !pyl_is_descr_obj(vm, ta) &&
+              !pyl_type_has_custom_setattr(vm, in->type)) {
+            int32_t sl = in->shape ? shape_find_slot(in->shape, name) : -1;
+            if (sl >= 0) {
+              ic->key1 = (uintptr_t)in->shape;
+              ic->key2 = (uintptr_t)name;
+              ic->ver1 = type_mro_stamp(vm, in->type);
+              ic->ver2 = 0;
+              ic->val = (Value)(uint32_t)sl;
+              ic->kind = 6;
+              ic->valid = 1;
+            }
+          }
+        }
         if (in->attrs && in->attrs->esize <= 0xFFFF) {
           Value ta = type_find_attr(vm, in->type, name);
           if (!str_eq(name, pyl_rstr(vm, RID_DICT)) &&
@@ -3173,6 +3256,28 @@ enter_loop:;
         fp_m = (((uintptr_t)vtag(obj) + 1) << 40) | 2;
       }
       ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
+      // kind6/7：shape 布局缓存（SELF 版）。6=实例槽值（无绑定，self 槽=NOSELF）；
+      // 7=类方法（ver2 bit0=1，self=obj）或类值（bit0=0，NOSELF）。
+      if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && ic->valid &&
+          ic->key2 == (uintptr_t)name && ic->ver1 == ver_type &&
+          (ic->kind == 6 || ic->kind == 7)) {
+        Instance* in0 = (Instance*)v_ptr(obj);
+        if (!in0->attrs && ic->key1 == (uintptr_t)in0->shape) {
+          if (ic->kind == 6) {
+            uint32_t sl = (uint32_t)ic->val;
+            Value sv = (in0->slots && sl < in0->slot_cap) ? in0->slots[sl] : VAL_UNDEF;
+            if (sv != VAL_UNDEF) {
+              R(i_a(inst)) = sv;
+              R(i_a(inst) + 1) = VAL_NOSELF;
+              VM_BREAK();
+            }
+          } else {
+            R(i_a(inst)) = ic->val;
+            R(i_a(inst) + 1) = (ic->ver2 & 1) ? obj : VAL_NOSELF;
+            VM_BREAK();
+          }
+        }
+      }
       if (ic->valid && ic->kind == 1 && ic->key1 == fp_m &&
           ic->key2 == (uintptr_t)name && ic->ver1 == ver_type &&
           ic->ver2 == ver_attrs &&
@@ -3190,10 +3295,37 @@ enter_loop:;
         ic->key1 = fp_m; ic->key2 = (uintptr_t)name;
         ic->ver1 = ver_type; ic->ver2 = ver_attrs;
         ic->val = raw; ic->kind = 1; ic->valid = 1;
+        if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && !vm.gc.shape_off) {
+          Instance* in = (Instance*)v_ptr(obj);
+          if (!in->attrs) {
+            ic->key1 = (uintptr_t)in->shape;
+            ic->ver2 = 1;
+            ic->kind = 7;
+          }
+        }
         gc_barrier(vm, (GCObject*)proto, raw);
       } else if (kind == 2) {  // 实例值/类值：无绑定（CPython：值调用不传 self）
         vm.co->ci->base[i_a(inst)] = raw;
         vm.co->ci->base[i_a(inst) + 1] = VAL_NOSELF;
+        if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && !vm.gc.shape_off) {
+          Instance* in = (Instance*)v_ptr(obj);
+          if (!in->attrs) {
+            int32_t sl = in->shape ? shape_find_slot(in->shape, name) : -1;
+            ic->key1 = (uintptr_t)in->shape;
+            ic->key2 = (uintptr_t)name;
+            ic->ver1 = ver_type;
+            ic->ver2 = 0;
+            if (sl >= 0) {
+              ic->val = (Value)(uint32_t)sl;
+              ic->kind = 6;
+            } else {
+              ic->val = raw;
+              ic->kind = 7;
+              gc_barrier(vm, (GCObject*)proto, raw);
+            }
+            ic->valid = 1;
+          }
+        }
       } else {  // property/classmethod/staticmethod/__getattr__ 等慢路径：全语义取值后无绑定
         pyl_getattr(vm, obj, name, i_a(inst));  // B 轨 dst 写回（含异常）
         vm.co->ci->base[i_a(inst) + 1] = VAL_NOSELF;
@@ -4740,9 +4872,8 @@ static void print_exit_code_guarded(VM& vm, void* ud) {
 static int system_exit_status(VM& vm, Value exc) {
   Value args_v = VAL_UNDEF;
   if (v_is_ptr(exc) && v_ptr(exc)->tt == T_INSTANCE) {
-    Instance* in = (Instance*)v_ptr(exc);
-    if (in->attrs)
-      dict_get_str(vm, in->attrs, pyl_str_c(vm, "args"), &args_v);
+    // 实例自有属性读取：兼容 shape 快速模式（attrs 为 null 时 args 在槽里）
+    pyl_inst_attr_get(vm, exc, pyl_str_c(vm, "args"), &args_v);
   }
   if (args_v == VAL_UNDEF || !v_is_ptr(args_v) || v_ptr(args_v)->tt != T_TUPLE)
     return 0;
