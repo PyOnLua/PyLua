@@ -2708,7 +2708,7 @@ enter_loop:;
       Dict* env = (Dict*)v_ptr(*fn->upvals[0]->slot);
       Str* name = kname(vm, proto, i_bx(inst));
       ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
-      if (env && ic->valid && ic->kind == 5 && ic->ver1 == env->gen &&
+      if (env && ic->valid == vm.ic_epoch && ic->kind == 5 && ic->ver1 == env->gen &&
           ic->key2 == (uintptr_t)name) {
         uint32_t ei = (uint32_t)(ic->key1 >> 48);
         if (ei < env->esize && env->entries[ei].k == v_ptrv(name)) {
@@ -2717,7 +2717,7 @@ enter_loop:;
         }
       }
       // IC：env+name+双版本 命中直取（kind3 值缓存——builtins 回退命中的驻留形态）
-      if (env && ic->valid && ic->kind == 3 && ic->key1 == (uintptr_t)env &&
+      if (env && ic->valid == vm.ic_epoch && ic->kind == 3 && ic->key1 == (uintptr_t)env &&
           ic->key2 == (uintptr_t)name && ic->ver1 == env->version &&
           ic->ver2 == vm.builtins->version) {
         R(i_a(inst)) = ic->val;
@@ -2733,7 +2733,7 @@ enter_loop:;
           ic->ver1 = env->gen;
           ic->val = VAL_NONE;  // 从 kind=3 切换时不滞留旧 GC 引用
           ic->kind = 5;
-          ic->valid = 1;
+          ic->valid = vm.ic_epoch;
         } else {
           ic->key1 = (uintptr_t)env;
           ic->key2 = (uintptr_t)name;
@@ -2741,7 +2741,7 @@ enter_loop:;
           ic->ver2 = vm.builtins->version;
           ic->val = out;
           ic->kind = 3;
-          ic->valid = 1;
+          ic->valid = vm.ic_epoch;
           gc_barrier(vm, (GCObject*)proto, out);
         }
         R(i_a(inst)) = out;
@@ -2752,7 +2752,7 @@ enter_loop:;
         ic->ver2 = vm.builtins->version;
         ic->val = out;
         ic->kind = 3;
-        ic->valid = 1;
+        ic->valid = vm.ic_epoch;
         gc_barrier(vm, (GCObject*)proto, out);
         R(i_a(inst)) = out;
       } else {
@@ -2817,7 +2817,7 @@ enter_loop:;
       // kind6/7：shape 布局缓存（item 2 Stage 3）。shape 指针即布局版本：
       //   6 = 该 shape 含此名（val=槽下标，直读 slots）；7 = 不含（val=类属性值，ver2 bit0=方法需绑定）。
       // ver1=mro_stamp：类字典变化（后挂 property/改方法）即失效；实例增删属性 ⇒ shape 指针变 ⇒ 失效。
-      if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && ic->valid &&
+      if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && ic->valid == vm.ic_epoch &&
           ic->key2 == (uintptr_t)name && ic->ver1 == ver_type &&
           (ic->kind == 6 || ic->kind == 7)) {
         Instance* in0 = (Instance*)v_ptr(obj);
@@ -2838,7 +2838,7 @@ enter_loop:;
           }
         }
       }
-      if (ic->valid && ic->kind == 1 && ic->key1 == fp_m &&
+      if (ic->valid == vm.ic_epoch && ic->kind == 1 && ic->key1 == fp_m &&
           ic->key2 == (uintptr_t)name && ic->ver1 == ver_type &&
           ic->ver2 == ver_attrs &&
           inst_attrs_miss_str(vm, obj, name)) {
@@ -2850,7 +2850,7 @@ enter_loop:;
         VM_BREAK();
       }
       // kind4：entry-index——直访 entries[下标]，天然反映覆写
-      if (ic->valid && ic->kind == 4 && (ic->key1 & 0x0000FFFFFFFFFFFFull) == fp_v &&
+      if (ic->valid == vm.ic_epoch && ic->kind == 4 && (ic->key1 & 0x0000FFFFFFFFFFFFull) == fp_v &&
           ic->key2 == (uintptr_t)name && ic->ver1 == ver_type && ic->ver2 == ver_attrs) {
         Instance* in = (Instance*)v_ptr(obj);
         uint32_t ei = (uint32_t)(ic->key1 >> 48);
@@ -2862,7 +2862,7 @@ enter_loop:;
           }
         }
       }
-      if (ic->valid && ic->kind == 2 && ic->key1 == fp_v &&
+      if (ic->valid == vm.ic_epoch && ic->kind == 2 && ic->key1 == fp_v &&
           ic->key2 == (uintptr_t)name && ic->ver1 == ver_type && ic->ver2 == ver_attrs) {
         if (inst_attrs_miss_str(vm, obj, name)) {
           R(i_a(inst)) = ic->val;
@@ -2879,7 +2879,7 @@ enter_loop:;
         vm.co->ci->base[i_a(inst)] = v_ptrv(b);
         ic->key1 = fp_m; ic->key2 = (uintptr_t)name; ic->ver1 = ver_type;
         ic->ver2 = ver_attrs;  // 陈旧性修复配套：实例形状代一并入键（命中侧校验）
-        ic->val = raw; ic->kind = 1; ic->valid = 1;
+        ic->val = raw; ic->kind = 1; ic->valid = vm.ic_epoch;
         if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && !vm.gc.shape_off) {
           // shape 快速模式：方法命中且实例布局不含该名 ⇒ kind7（ver2 bit0=绑定）
           Instance* in = (Instance*)v_ptr(obj);
@@ -2909,7 +2909,7 @@ enter_loop:;
               ic->kind = 7;
               gc_barrier(vm, (GCObject*)proto, raw);
             }
-            ic->valid = 1;
+            ic->valid = vm.ic_epoch;
             VM_BREAK();
           }
         }
@@ -2927,14 +2927,14 @@ enter_loop:;
             ic->ver2 = ver_attrs;
             ic->val = VAL_NONE;  // kind4 不持 GC 引用
             ic->kind = 4;
-            ic->valid = 1;
+            ic->valid = vm.ic_epoch;
 
             VM_BREAK();
           }
         }
         ic->key1 = fp_v; ic->key2 = (uintptr_t)name;
         ic->ver1 = ver_type; ic->ver2 = ver_attrs;
-        ic->val = raw; ic->kind = 2; ic->valid = 1;
+        ic->val = raw; ic->kind = 2; ic->valid = vm.ic_epoch;
         gc_barrier(vm, (GCObject*)proto, raw);
       } else {
         pyl_getattr(vm, obj, name, i_a(inst));  // 慢路径（含异常），不缓存——B 轨 dst 写回
@@ -3122,7 +3122,7 @@ enter_loop:;
         uint64_t ver_gen = ((uint64_t)in->attrs_version << 32) | (uint64_t)(in->attrs ? in->attrs->gen : 0);
         // kind6：shape 槽直写（item 2 Stage 3）。shape 指针+类字典代校验；
         // 自定义 __setattr__/property setter 的排除由回填门槛保证，类上后挂则 mro_stamp 失效。
-        if (ic->valid && ic->kind == 6 && ic->key1 == (uintptr_t)in->shape &&
+        if (ic->valid == vm.ic_epoch && ic->kind == 6 && ic->key1 == (uintptr_t)in->shape &&
             ic->key2 == (uintptr_t)name && ic->ver1 == ver_type) {
           uint32_t sl = (uint32_t)ic->val;
           if (!in->attrs && in->slots && sl < in->slot_cap) {
@@ -3132,7 +3132,7 @@ enter_loop:;
             VM_BREAK();
           }
         }
-        if (ic->valid && ic->kind == 4 &&
+        if (ic->valid == vm.ic_epoch && ic->kind == 4 &&
             (ic->key1 & 0x0000FFFFFFFFFFFFull) == (uintptr_t)in &&
             ic->key2 == (uintptr_t)name && ic->ver1 == ver_type && ic->ver2 == ver_gen) {
           uint32_t ei = (uint32_t)(ic->key1 >> 48);
@@ -3167,7 +3167,7 @@ enter_loop:;
               ic->ver2 = 0;
               ic->val = (Value)(uint32_t)sl;
               ic->kind = 6;
-              ic->valid = 1;
+              ic->valid = vm.ic_epoch;
             }
           }
         }
@@ -3185,7 +3185,7 @@ enter_loop:;
               ic->ver2 = ((uint64_t)in->attrs_version << 32) | (uint64_t)in->attrs->gen;
               ic->val = VAL_NONE;
               ic->kind = 4;
-              ic->valid = 1;
+              ic->valid = vm.ic_epoch;
             }
           }
         }
@@ -3258,7 +3258,7 @@ enter_loop:;
       ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
       // kind6/7：shape 布局缓存（SELF 版）。6=实例槽值（无绑定，self 槽=NOSELF）；
       // 7=类方法（ver2 bit0=1，self=obj）或类值（bit0=0，NOSELF）。
-      if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && ic->valid &&
+      if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && ic->valid == vm.ic_epoch &&
           ic->key2 == (uintptr_t)name && ic->ver1 == ver_type &&
           (ic->kind == 6 || ic->kind == 7)) {
         Instance* in0 = (Instance*)v_ptr(obj);
@@ -3278,7 +3278,7 @@ enter_loop:;
           }
         }
       }
-      if (ic->valid && ic->kind == 1 && ic->key1 == fp_m &&
+      if (ic->valid == vm.ic_epoch && ic->kind == 1 && ic->key1 == fp_m &&
           ic->key2 == (uintptr_t)name && ic->ver1 == ver_type &&
           ic->ver2 == ver_attrs &&
           inst_attrs_miss_str(vm, obj, name)) {
@@ -3294,7 +3294,7 @@ enter_loop:;
         vm.co->ci->base[i_a(inst) + 1] = obj;
         ic->key1 = fp_m; ic->key2 = (uintptr_t)name;
         ic->ver1 = ver_type; ic->ver2 = ver_attrs;
-        ic->val = raw; ic->kind = 1; ic->valid = 1;
+        ic->val = raw; ic->kind = 1; ic->valid = vm.ic_epoch;
         if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && !vm.gc.shape_off) {
           Instance* in = (Instance*)v_ptr(obj);
           if (!in->attrs) {
@@ -3323,7 +3323,7 @@ enter_loop:;
               ic->kind = 7;
               gc_barrier(vm, (GCObject*)proto, raw);
             }
-            ic->valid = 1;
+            ic->valid = vm.ic_epoch;
           }
         }
       } else {  // property/classmethod/staticmethod/__getattr__ 等慢路径：全语义取值后无绑定
@@ -3488,7 +3488,7 @@ enter_loop:;
       chk_def(vm, callee);
       // CALL 点单态 IC（kind=4）：key1=被调者（BOUND 记内层函数）指针，key2=形状。
       ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
-      if (ic->valid && ic->kind == 4 && v_is_ptr(callee) && !mon_c_events_active(vm)) {
+      if (ic->valid == vm.ic_epoch && ic->kind == 4 && v_is_ptr(callee) && !mon_c_events_active(vm)) {
         GCObject* co_ = v_ptr(callee);
         if (ic->key2 == 1 && co_->tt == T_FUNCTION) {
           Function* fn = (Function*)co_;
@@ -3553,15 +3553,15 @@ enter_loop:;
       if (v_is_ptr(callee)) {
         GCObject* co_ = v_ptr(callee);
         if (co_->tt == T_FUNCTION && !(((Function*)co_)->p->flags & PF_GENERATOR)) {
-          ic_key1 = (uintptr_t)co_; ic_key2 = 1; ic_valid = 1;
+          ic_key1 = (uintptr_t)co_; ic_key2 = 1; ic_valid = vm.ic_epoch;
         } else if (co_->tt == T_NATIVE) {
-          ic_key1 = (uintptr_t)co_; ic_key2 = 2; ic_valid = 1;
+          ic_key1 = (uintptr_t)co_; ic_key2 = 2; ic_valid = vm.ic_epoch;
         } else if (co_->tt == T_BOUND && v_is_ptr(((Bound*)co_)->func)) {
           GCObject* f2 = v_ptr(((Bound*)co_)->func);
           if (f2->tt == T_FUNCTION && !(((Function*)f2)->p->flags & PF_GENERATOR)) {
-            ic_key1 = (uintptr_t)f2; ic_key2 = 3; ic_valid = 1;
+            ic_key1 = (uintptr_t)f2; ic_key2 = 3; ic_valid = vm.ic_epoch;
           } else if (f2->tt == T_NATIVE) {
-            ic_key1 = (uintptr_t)f2; ic_key2 = 4; ic_valid = 1;
+            ic_key1 = (uintptr_t)f2; ic_key2 = 4; ic_valid = vm.ic_epoch;
           }
         }
       }

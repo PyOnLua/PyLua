@@ -1889,7 +1889,24 @@ static Value gc_stats(VM& vm, uint32_t args_base, int nargs, Dict*) {
   dict_set_str(vm, d, pyl_str_c(vm, "objects_bytes"), pyl_int(vm, (int64_t)vm.gc.total_bytes));
   uint32_t cnt = 0;
   for (GCObject* o = vm.gc.objects; o; o = o->next) cnt++;
-  dict_set_str(vm, d, pyl_str_c(vm, "objects"), pyl_int(vm, cnt));
+  uint32_t nrs_cnt = 0;
+  if (vm.gc.nrs[0]) {
+    for (int s = 0; s < 2; s++) {
+      uint8_t* p = vm.gc.nrs[s];
+      uint8_t* end = p + vm.gc.nrs_used[s];
+      while (p < end) {
+        GCObject* o = (GCObject*)p;
+        uint32_t sz = o->size;
+        if (sz < sizeof(GCObject)) break;
+        p += ((size_t)sz + 15u) & ~(size_t)15u;
+        nrs_cnt++;
+      }
+    }
+  }
+  dict_set_str(vm, d, pyl_str_c(vm, "objects"), pyl_int(vm, cnt + nrs_cnt));
+  dict_set_str(vm, d, pyl_str_c(vm, "nursery_bytes"), pyl_int(vm, (int64_t)vm.gc.nrs_bytes));
+  dict_set_str(vm, d, pyl_str_c(vm, "nursery_size"), pyl_int(vm, (int64_t)vm.gc.nrs_cap));
+  dict_set_str(vm, d, pyl_str_c(vm, "nursery_objects"), pyl_int(vm, nrs_cnt));
   dict_set_str(vm, d, pyl_str_c(vm, "phase"),
            pyl_int(vm, vm.gc.phase));
   dict_set_str(vm, d, pyl_str_c(vm, "gray"), pyl_int(vm, vm.gc.gray_n));

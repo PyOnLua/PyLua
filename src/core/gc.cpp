@@ -68,6 +68,100 @@ static bool gc_gray_ready(VM& vm) {
   return false;
 }
 
+// ---------------- semispace 年轻代（搬迁阶段） ----------------
+static void* gc_pool_alloc(VM& vm, size_t size);  // 定义见「分配」段
+
+static inline bool gc_in_nursery_from(VM& vm, GCObject* o) {
+  GC& g = vm.gc;
+  if (!g.nrs[0]) return false;
+  uint8_t* p = (uint8_t*)o;
+  uint8_t* b = g.nrs[g.nrs_active];
+  return p >= b && p < b + g.nrs_used[g.nrs_active];
+}
+static inline bool gc_in_nursery_to(VM& vm, GCObject* o) {
+  GC& g = vm.gc;
+  if (!g.nrs[0]) return false;
+  uint8_t t = g.nrs_active ^ 1;
+  uint8_t* p = (uint8_t*)o;
+  return p >= g.nrs[t] && p < g.nrs[t] + g.nrs_used[t];
+}
+// 老年代边界插入：保持 objects = 幼年前缀 + 老年代后缀
+static inline void gc_link_old(VM& vm, GCObject* o) {
+  GC& g = vm.gc;
+  GCObject** link = g.young_last ? &g.young_last->next : &g.objects;
+  o->next = *link;
+  *link = o;
+  g.old_head = o;
+}
+static GCObject* gc_alloc_old_nothrow(VM& vm, TypeTag tt, size_t size) {
+  GC& g = vm.gc;
+  void* p = (size <= GC_POOL_MAX && !g.pool_off)
+                ? gc_pool_alloc(vm, size)
+                : vm.alloc_fn(vm.alloc_ud, nullptr, 0, size);
+  if (!p) return nullptr;
+  GCObject* o = (GCObject*)p;
+  if ((uintptr_t)o >= (1ull << 48)) {
+    fprintf(stderr, "pylua: allocator returned >48-bit address, NaN-Boxing invariant broken\n");
+    abort();
+  }
+  memset(o, 0, size);
+  o->size = (uint32_t)size;
+  o->tt = (uint8_t)tt;
+  o->marked = (uint16_t)(g_white(vm) | AGE_OLD);
+  return o;
+}
+// 复制 from-space 对象：AGE_SURVIVAL 或晋升上下文 → 老年代；否则 → to-space。
+static GCObject* gc_copy_nursery(VM& vm, GCObject* o) {
+  GC& g = vm.gc;
+  if (o->marked & GC_FORWARDED) return (GCObject*)o->next;
+  bool promote = g.nrs_promote_all || g.copy_promote ||
+                 ((o->marked & GC_AGE_MASK) == AGE_SURVIVAL);
+  GCObject* nw = nullptr;
+  if (promote) {
+    nw = gc_alloc_old_nothrow(vm, (TypeTag)o->tt, o->size);
+    if (!nw) promote = false;
+  }
+  if (!nw) {
+    size_t need = ((size_t)o->size + 15u) & ~(size_t)15u;
+    uint8_t to = g.nrs_active ^ 1;
+    if (!g.nrs[to] || g.nrs_used[to] + need > g.nrs_cap) {
+      promote = true;  // to-space 放不下：退回晋升（不丢对象）
+      nw = gc_alloc_old_nothrow(vm, (TypeTag)o->tt, o->size);
+      if (!nw) {
+        fprintf(stderr, "pylua: fatal: out of memory during nursery collection\n");
+        abort();
+      }
+    } else {
+      nw = (GCObject*)(g.nrs[to] + g.nrs_used[to]);
+      g.nrs_used[to] += need;
+    }
+  }
+  memcpy(nw, o, o->size);
+  nw->next = nullptr;
+  nw->size = o->size;
+  nw->tt = o->tt;
+  uint16_t keep = (uint16_t)(o->marked &
+      ~(uint16_t)(0x3u | GC_AGE_MASK | GC_FORWARDED | GC_REM_T1 | GC_COPY_PROMOTE));
+  nw->marked = (uint16_t)(keep | (promote ? AGE_OLD : AGE_SURVIVAL) | GC_GRAY |
+                          (promote ? GC_COPY_PROMOTE : 0));
+  if (promote) {
+    gc_link_old(vm, nw);
+    g.old_bytes += nw->size;
+    g.nrs_promoted++;
+  } else {
+    g.nrs_moved++;
+  }
+  if (o->tt == T_LIST) {  // 内联 items 指针指向旧对象内部：按偏移重算
+    List* l = (List*)nw;
+    if (l->items == (Value*)((char*)o + offsetof(List, inline_items)))
+      l->items = (Value*)((char*)nw + offsetof(List, inline_items));
+  }
+  o->marked = (uint16_t)(o->marked | GC_FORWARDED);
+  o->next = nw;
+  gray_push(vm, nw);  // 溢出由 gc_gray_rescan 的 nursery/objects 扫描兜底
+  return nw;
+}
+
 static void gc_mark_value(VM& vm, Value* slot);
 static void traverse_obj(VM& vm, GCObject* o, bool minor_skip_old);
 static void gc_guard_snapshot(VM& vm);
@@ -84,23 +178,64 @@ static void mark_obj_gray(VM& vm, GCObject* o) {
   o->marked = (o->marked & ~(uint16_t)0x3u) | GC_GRAY;
   gray_push(vm, o);
 }
-// 可写槽协议：GC 只接收字段地址，搬迁阶段可就地写回转发/新地址。
+// 可写槽协议：GC 只接收字段地址，搬迁阶段就地写回转发/新地址。
 static void gc_mark_value(VM& vm, Value* slot) {
   Value v = *slot;
-  if (v_is_ptr(v)) mark_obj_gray(vm, v_ptr(v));
+  if (!v_is_ptr(v)) return;
+  GCObject* o = v_ptr(v);
+  if (vm.gc.in_minor) {
+    if (gc_in_nursery_from(vm, o)) {
+      GCObject* nw = gc_copy_nursery(vm, o);
+      *slot = v_ptrv(nw);
+      if (vm.gc.copy_promote && !gc_is_old(nw)) vm.gc.copy_need_rem = 1;
+      return;
+    }
+    if (gc_in_nursery_to(vm, o)) {
+      if (vm.gc.copy_promote) vm.gc.copy_need_rem = 1;
+      return;
+    }
+    if (gc_is_old(o)) return;
+    mark_obj_gray(vm, o);
+    if (vm.gc.copy_promote) vm.gc.copy_need_rem = 1;  // 老→幼（不可搬幼年）
+    return;
+  }
+  mark_obj_gray(vm, o);
 }
-// 裸对象指针字段（Str*/Proto*/Type*/Dict* ...）：当前阶段只标记；搬移阶段按槽写回。
+// 裸对象指针字段（Str*/Proto*/Type*/Dict* ...）：搬迁阶段同样就地写回。
 template <class T>
 static inline void gc_mark_obj(VM& vm, T** slot) {
-  T* o = *slot;
-  if (o) mark_obj_gray(vm, (GCObject*)o);
+  T* p = *slot;
+  if (!p) return;
+  GCObject* o = (GCObject*)p;
+  if (vm.gc.in_minor) {
+    if (gc_in_nursery_from(vm, o)) {
+      GCObject* nw = gc_copy_nursery(vm, o);
+      *slot = (T*)nw;
+      if (vm.gc.copy_promote && !gc_is_old(nw)) vm.gc.copy_need_rem = 1;
+      return;
+    }
+    if (gc_in_nursery_to(vm, o)) {
+      if (vm.gc.copy_promote) vm.gc.copy_need_rem = 1;
+      return;
+    }
+    if (gc_is_old(o)) return;
+    mark_obj_gray(vm, o);
+    if (vm.gc.copy_promote) vm.gc.copy_need_rem = 1;
+    return;
+  }
+  mark_obj_gray(vm, o);
 }
 
 // ---------------- TypeTag 注册表 ----
 // traverse/free_payload 按类型注册表分派
 static GcTraverseFn g_gc_trav[T_COUNT];
 static GcFreeFn     g_gc_free[T_COUNT];
+static bool         g_gc_movable[T_COUNT];  // nursery 复制式年轻代白名单
 const char*        g_gc_names[T_COUNT];  // 外部链接（gc_internal.h；法证输出用）
+
+static inline void gc_set_movable(TypeTag tt, bool v) {
+  if ((unsigned)tt < (unsigned)T_COUNT) g_gc_movable[tt] = v;
+}
 
 void gc_register_type(TypeTag tt, const char* name, GcTraverseFn trav, GcFreeFn fre) {
   if ((unsigned)tt >= (unsigned)T_COUNT) {
@@ -170,9 +305,9 @@ static void gc_trav_proto(VM& vm, GCObject* o) {
   if (p->varnames)
     for (uint32_t i = 0; i < p->nvarnames; i++)
       gc_mark_obj(vm, &p->varnames[i]);
-  if (p->ics)  // 内联缓存槽的 val 是 GC 引用
+  if (p->ics)  // 内联缓存槽的 val 是 GC 引用（仅当前代际；过期槽不再当根）
     for (uint32_t i = 0; i < p->ncode; i++)
-      if (p->ics[i].valid) gc_mark_value(vm, &p->ics[i].val);
+      if (p->ics[i].valid == vm.ic_epoch) gc_mark_value(vm, &p->ics[i].val);
 }
 // 帧对象：func/code/globals/trace 是脚本引用；ci/co/proto 为裸指针（生命周期由 cache 失效规则保证）
 static void gc_trav_frame(VM& vm, GCObject* o) {
@@ -252,7 +387,8 @@ static void gc_trav_type(VM& vm, GCObject* o) {
   for (int i = 0; i < TYPE_ATTR_CACHE_SLOTS; i++) {
     TypeAttrCacheEntry& ce = t->attr_cache[i];
     gc_mark_obj(vm, &ce.name);
-    gc_mark_value(vm, &ce.value);
+    // 值可能指向已搬迁对象：只有当前代际的缓存项才是有效 GC 引用。
+    if (ce.epoch == vm.type_dict_epoch) gc_mark_value(vm, &ce.value);
     gc_mark_obj(vm, &ce.owner);
   }
 }
@@ -521,6 +657,33 @@ static void gc_mark_roots(VM& vm, bool minor) {
 __attribute__((noinline)) static void gc_gray_rescan(VM& vm) {
   for (GCObject* o = vm.gc.objects; o; o = o->next)
     if ((o->marked & 0x3) == GC_GRAY && !gray_push(vm, o)) return;
+  GC& g = vm.gc;
+  if (!g.nrs[0]) return;
+  // 复制的目标是 to-space（不在 objects 链上）；major 期间 active 里的幼年对象也可能置灰。
+  for (int s = 0; s < 2; s++) {
+    uint8_t* p = g.nrs[s];
+    uint8_t* end = p + g.nrs_used[s];
+    while (p < end) {
+      GCObject* o = (GCObject*)p;
+      uint32_t sz = o->size;
+      if (sz < sizeof(GCObject)) return;  // 链损坏：交给法证，避免死循环
+      p += ((size_t)sz + 15u) & ~(size_t)15u;
+      if (o->marked & GC_FORWARDED) continue;
+      if ((o->marked & 0x3) == GC_GRAY && !gray_push(vm, o)) return;
+    }
+  }
+}
+
+static bool rem_grow(VM& vm, GCObject*** arr, uint32_t* cap);
+static bool rem_push(VM& vm, GCObject*** arr, uint32_t* n, uint32_t* cap, GCObject* o);
+// 晋升对象仍持幼年引用：加入记忆集（TOUCHED 双缓冲与 sweep_young 同型）。
+static void gc_register_old_young(VM& vm, GCObject* holder) {
+  if (!gc_is_old(holder)) return;
+  GC& g = vm.gc;
+  if (holder->marked & GC_REM_T1) return;
+  holder->marked = (uint16_t)((holder->marked & ~GC_AGE_MASK) | AGE_TOUCHED);
+  if (!rem_push(vm, &g.remembered, &g.rem_n, &g.rem_cap, holder)) return;
+  holder->marked |= GC_REM_T1;
 }
 
 // 排空灰栈。溢出过（gray_overflow）：排空后扫堆把残留捞回来再来一轮，直到扫不出残留——sweep 只认黑，进入 sweep 前这里必须收敛。
@@ -530,7 +693,14 @@ static void propagate_all(VM& vm, bool minor) {
     while (g.gray_n > 0) {
       GCObject* o = g.gray[--g.gray_n];
       o->marked = (o->marked & ~(uint16_t)0x3u) | GC_BLACK;
+      bool pc = vm.gc.in_minor && (o->marked & GC_COPY_PROMOTE);
+      bool saved = g.copy_promote;
+      g.copy_promote = pc ? 1 : 0;
+      g.copy_need_rem = 0;
       traverse_obj(vm, o, minor);
+      if (pc && g.copy_need_rem) gc_register_old_young(vm, o);
+      g.copy_promote = saved;
+      o->marked &= (uint16_t)~GC_COPY_PROMOTE;
     }
     if (!(g.arr_flags & GC_F_GRAY_OVERFLOW)) return;
     g.arr_flags &= (uint8_t)~GC_F_GRAY_OVERFLOW;
@@ -776,6 +946,7 @@ static void sweep_young(VM& vm) {
   GCObject* yh = nullptr, **yt = &yh;  // 幸存·幼年（NEW→SURVIVAL）
   GCObject* oh = nullptr, **ot = &oh;  // 幸存·晋升（→OLD）
   GCObject* ylast = nullptr;           // 幼年前缀尾（扫描重建边界）
+  size_t young_sum = 0;                // 仍为幼年的存活字节（不含晋升）
   g.total_bytes = g.old_bytes;
   GCObject* o = g.objects;
   while (o && !gc_is_old(o)) {
@@ -789,6 +960,7 @@ static void sweep_young(VM& vm) {
     if (age == AGE_NEW) {
       o->marked = (o->marked & ~GC_AGE_MASK) | AGE_SURVIVAL;
       *yt = o; yt = &o->next; ylast = o;
+      young_sum += o->size;
     } else {
       o->marked = (o->marked & ~GC_AGE_MASK) | AGE_OLD;
       // 🔴 晋升窗口补登记：容器在 SURVIVAL 期收的幼年子对象（插入时容器未老——分代屏障 no-op）随容器晋升失去下轮 minor 的遍历（OLD 跳过）→ 子对象以 SURVIVAL 龄被扫（模块 globals dict 的 def 值悬垂；apicheck validate 实证 tt=0xFF 投毒位 + 死龄 SURVIVAL）。Lua 5.4 G_OLD0 过渡龄+grayagain 同型：晋升容器补扫至子对象齐龄。trav_none（str/int/range/slice 标量）无引用免登记；协程登记冗余但无害（roots 本就永续重扫）
@@ -810,6 +982,7 @@ static void sweep_young(VM& vm) {
   g.objects = yh ? yh : (oh ? oh : b);
   g.young_last = ylast;
   g.old_head = oh ? oh : b;
+  g.young_bytes = young_sum;
 }
 
 // ---------------- 增量 major 状态机 ----
@@ -854,7 +1027,8 @@ static void major_finish(VM& vm) {
   g.rem2_n = 0;
   // 登记失败遗留的 OLD→幼年边已被本轮全量标记覆盖，溢出标志一并作废
   g.arr_flags &= (uint8_t)~GC_F_REM_OVERFLOW;
-  g.young_bytes = 0;
+  g.total_bytes += g.nrs_bytes;  // OOM 残留的 nursery 未入 objects 链
+  g.young_bytes = g.nrs_bytes;
   g.young_seen = 0;
   g.step_debt = 0;
   g.minor_count++;
@@ -871,6 +1045,128 @@ static void major_step(VM& vm, size_t budget) {
     traverse_obj(vm, o, false);
   }
   if (!g.gray_n) major_atomic(vm);  // 灰空 → 原子收尾（含整程清扫）
+}
+
+// 死 MemView 的 owner 清理：必须在 sweep_young / nursery 重置前做，避免按释放顺序读到已释放的
+// ByteArray/Array（nursery 的 bump 顺序是“先 owner 后 view”，与 objects 链的头插顺序相反）。
+static void gc_detach_dead_memviews(VM& vm) {
+  GC& g = vm.gc;
+  if (!g.nrs[0]) return;
+  auto fix = [&](MemView* m) {
+    if (m->released || !v_is_ptr(m->owner)) return;
+    GCObject* ow = v_ptr(m->owner);
+    if (gc_in_nursery_from(vm, ow)) {
+      if (ow->marked & GC_FORWARDED) m->owner = v_ptrv((GCObject*)ow->next);
+      else m->owner = VAL_NONE;  // 同轮死亡的 owner：不再归还导出计数
+      return;
+    }
+    if (gc_in_nursery_to(vm, ow)) return;
+    if (!gc_is_old(ow) && ((ow->marked & 0x3) != GC_BLACK)) m->owner = VAL_NONE;
+  };
+  uint8_t* p = g.nrs[g.nrs_active];
+  uint8_t* end = p + g.nrs_used[g.nrs_active];
+  while (p < end) {
+    GCObject* o = (GCObject*)p;
+    uint32_t sz = o->size;
+    if (sz < sizeof(GCObject)) break;
+    p += ((size_t)sz + 15u) & ~(size_t)15u;
+    if (!(o->marked & GC_FORWARDED) && o->tt == T_MEMVIEW) fix((MemView*)o);
+  }
+  for (GCObject* o = g.objects; o && !gc_is_old(o); o = o->next)
+    if (o->tt == T_MEMVIEW) fix((MemView*)o);
+}
+
+// from-space 收尾：释放未转发对象的 payload，交换 semispace，重置 to-space 幸存者头。
+static void gc_nursery_finish(VM& vm) {
+  GC& g = vm.gc;
+  if (!g.nrs[0]) { g.nrs_bytes = 0; return; }
+  uint8_t from = g.nrs_active, to = from ^ 1;
+  size_t have = 0;
+  uint8_t* p = g.nrs[from];
+  uint8_t* end = p + g.nrs_used[from];
+  while (p < end) {
+    GCObject* o = (GCObject*)p;
+    uint32_t sz = o->size;
+    if (sz < sizeof(GCObject)) break;
+    p += ((size_t)sz + 15u) & ~(size_t)15u;
+    if (!(o->marked & GC_FORWARDED)) gc_free_payload(vm, o);  // 已转发：payload 归副本
+  }
+  p = g.nrs[to];
+  end = p + g.nrs_used[to];
+  while (p < end) {
+    GCObject* o = (GCObject*)p;
+    uint32_t sz = o->size;
+    if (sz < sizeof(GCObject)) break;
+    p += ((size_t)sz + 15u) & ~(size_t)15u;
+    have += sz;
+    o->marked = (uint16_t)((o->marked &
+        ~(uint16_t)(0x3u | GC_AGE_MASK | GC_REM_T1 | GC_COPY_PROMOTE | GC_FORWARDED)) |
+        AGE_SURVIVAL | g_white(vm));
+  }
+  g.nrs_active = to;
+  g.nrs_used[from] = 0;
+  g.nrs_bytes = have;
+}
+
+// vm_destroy 全清：先断开所有 MemView.owner（避免跨片释放顺序），再释放 payload 与两片内存。
+static void gc_nursery_destroy(VM& vm) {
+  GC& g = vm.gc;
+  if (!g.nrs[0]) return;
+  // objects 链上的 view 也可能以 nursery 对象为 owner：全清前统一断开，避免释放顺序 UAF。
+  for (GCObject* o = g.objects; o; o = o->next)
+    if (o->tt == T_MEMVIEW && !((MemView*)o)->released)
+      ((MemView*)o)->owner = VAL_NONE;
+  for (int s = 0; s < 2; s++) {
+    uint8_t* p = g.nrs[s];
+    uint8_t* end = p + g.nrs_used[s];
+    while (p < end) {
+      GCObject* o = (GCObject*)p;
+      uint32_t sz = o->size;
+      if (sz < sizeof(GCObject)) break;
+      p += ((size_t)sz + 15u) & ~(size_t)15u;
+      if (o->tt == T_MEMVIEW && !((MemView*)o)->released) ((MemView*)o)->owner = VAL_NONE;
+    }
+  }
+  for (int s = 0; s < 2; s++) {
+    uint8_t* p = g.nrs[s];
+    uint8_t* end = p + g.nrs_used[s];
+    while (p < end) {
+      GCObject* o = (GCObject*)p;
+      uint32_t sz = o->size;
+      if (sz < sizeof(GCObject)) break;
+      p += ((size_t)sz + 15u) & ~(size_t)15u;
+      if (!(o->marked & GC_FORWARDED)) gc_free_payload(vm, o);
+    }
+    vm.alloc_fn(vm.alloc_ud, g.nrs[s], g.nrs_cap, 0);
+    g.nrs[s] = nullptr;
+    g.nrs_used[s] = 0;
+  }
+  g.nrs_cap = 0;
+  g.nrs_active = 0;
+  g.nrs_bytes = 0;
+}
+
+static void gc_minor_impl(VM& vm, bool full);
+
+// 搬迁后失效地址键缓存：IC 槽 valid 存代际；attr_cache 走 type_dict_epoch。
+static void gc_clear_all_ics(VM& vm) {
+  for (GCObject* o = vm.gc.objects; o; o = o->next)
+    if (o->tt == T_PROTO) {
+      Proto* p = (Proto*)o;
+      if (p->ics)
+        for (uint32_t i = 0; i < p->ncode; i++) p->ics[i].valid = 0;
+    }
+}
+static void gc_bump_move_epoch(VM& vm) {
+  uint8_t ne = (uint8_t)(vm.ic_epoch + 1);
+  if (!ne) {  // 255 回绕：清空全部 IC 槽，避免旧代际假命中
+    gc_clear_all_ics(vm);
+    ne = 1;
+  }
+  vm.ic_epoch = ne;
+  uint32_t te = vm.type_dict_epoch + 1;
+  if (!te) te = 1;
+  vm.type_dict_epoch = te;
 }
 
 // 完整 major 周期（一步到位）：stress / gc.collect 语义
@@ -896,6 +1192,8 @@ void gc_full(VM& vm) {
     propagate_all(vm, false);
     major_atomic(vm);
   }
+  // 整程前清空 nursery：所有可达年轻对象晋升，避免 major 清扫只认 objects 链而漏掉 nursery 垃圾。
+  if (g.nrs[0] && g.nrs_used[g.nrs_active]) gc_minor_impl(vm, true);
   major_start(vm);
   propagate_all(vm, false);
   major_atomic(vm);  // 根重扫 + 掏灰 + 整程清扫 + 收尾（一步到位）
@@ -909,36 +1207,41 @@ void gc_full(VM& vm) {
 #endif
 }
 
-// 分代 minor（STW）：只回收幼年代。
-void gc_minor(VM& vm) {
+// 分代 minor（STW）：复制式 nursery + 非移动幼年 mark-sweep。
+// full=true：gc_full 的整程前置收集——允许 user_pause、忽略 rem_overflow、全部可达 nursery 晋升。
+static void gc_minor_impl(VM& vm, bool full) {
   GC& g = vm.gc;
-  if (g.freeze || g.user_pause) return;  // 冻结/关键区禁用：自动回收不运行
-  // 增量 major 进行中：自动回收只在 PAUSE 调本入口（gc_check 的相位分流），但宿主/白盒代码
-  // 可直调。此时下面的 gray_n = 0 会丢弃灰栈——已置灰未遍历的对象不再被遍历，其子对象永远
-  // 不标：幼年灰对象本轮按"非黑即死"被扫，OLD 灰对象的新白子对象交 atomic 整程清扫——
-  // 确定性误收（UAF）。交 gc_full 收口：它入口先把这一轮走完再重起（见其入口注释）。
+  if (g.freeze) return;                    // 冻结：编译期不回收
+  if (!full && g.user_pause) return;       // 关键区：自动回收不运行（显式 full 不受影响）
+  // 增量 major 进行中：自动 minor 交 gc_full 收口；full 调用方应已收口。
   if (g.phase != GCS_PAUSE) {
-    gc_full(vm);
+    if (!full) gc_full(vm);
     return;
   }
   gc_ensure_del_str(vm);
   vm.reentry_seq++;                      // 传不钉契约：回收入口即重入点（APICHECK 断言用）
-  // 记忆集登记失败遗留过 OLD→幼年边
-  if (g.arr_flags & GC_F_REM_OVERFLOW) {
+  // 记忆集登记失败遗留过 OLD→幼年边（full 由后续整程标记覆盖）
+  if (!full && (g.arr_flags & GC_F_REM_OVERFLOW)) {
     gc_full(vm);
     return;
   }
   // 灰栈拿不到最小容量：本次跳过（young_bytes 不清 → 阈值仍超 → 下个安全点重试）
   if (!gc_gray_ready(vm)) return;
-  // 【2026-11-22 结构化退役】原 APICHECK"off-chain 协程不得 OLD"断言块删除
+  uint32_t moved0 = g.nrs_moved + g.nrs_promoted;
   g.in_minor = 1;
   g.gray_n = 0;
+  g.nrs_promote_all = full ? 1 : 0;
+  g.copy_promote = 0;
+  g.copy_need_rem = 0;
   gc_mark_roots(vm, true);
   gc_rescan_coroutines(vm, false);  // 弱枚举：全量 traverse 保栈上幼年值，不标本体（防致盲 atomic 过滤）
-  // v5：带 mark 钩子的 OLD 插件强制重扫——插件 C 侧写入不经写屏障，老插件可能持幼年值。
-  // 遍历只标其子（幼年子被置灰随 propagate 追）；OLD 插件本体不被回收，遍历无副作用。
+  // v5/v7：带 mark/mark_slots 的 OLD 插件强制重扫——插件 C 侧写入不经写屏障，可能持幼年值。
   for (PluginObj* po = vm.plugin_mark_head; po; po = po->gc_mark_next)
     if (gc_is_old((GCObject*)po)) traverse_obj(vm, (GCObject*)po, false);
+  // 监控缓存与开放 upvalue 可能以 OLD 形态持有可搬值：每轮强制重扫其槽（不保活，只更新地址）。
+  if (vm.mon) traverse_obj(vm, (GCObject*)vm.mon, false);
+  for (Upvalue* u = vm.open_upvals; u; u = u->next_open)
+    traverse_obj(vm, (GCObject*)u, false);
   // TOUCHED 双缓冲：t1=本轮新触碰、t2=上轮触碰。
   for (uint32_t i = 0; i < g.rem2_n; i++) {  // t2：第二轮重扫 → 回归 OLD
     GCObject* h = g.remembered2[i];
@@ -961,21 +1264,35 @@ void gc_minor(VM& vm) {
     if (t2_open) t2_open = rem_push(vm, &g.remembered2, &g.rem2_n, &g.rem2_cap, h);
   }
   g.rem_n = 0;
-  propagate_all(vm, true);
+  propagate_all(vm, false);  // 灰集里可能含 promoted old / to-space 新对象：不按 old 跳过
   gc_clear_dead_stack_slices(vm);  // Lua ② atomic 死区清写（与 major_atomic 同位）
   gc_clear_weakrefs(vm, true);
   gc_prepare_finalizers(vm, true);
+  gc_detach_dead_memviews(vm);  // sweep 前断开死亡视图的导出依赖
   sweep_young(vm);
+  gc_nursery_finish(vm);        // 释放死 nursery payload、交换 semispace
+  g.total_bytes += g.nrs_bytes;
+  g.young_bytes += g.nrs_bytes;
+  if (g.nrs_moved + g.nrs_promoted != moved0) gc_bump_move_epoch(vm);
   g.in_minor = 0;
+  g.nrs_promote_all = 0;
+  g.copy_promote = 0;
+  g.copy_need_rem = 0;
 #if defined(PYL_VM_TRACE) || defined(PYLUA_APICHECK)
   gc_debug_validate(vm);
 #endif
-  g.young_bytes = 0;
   g.young_seen = 0;
-  g.minor_count++;
-  g.minor_since_major++;
+  if (!full) {
+    g.minor_count++;
+    g.minor_since_major++;
+  }
   gc_drain_finalizers(vm);
   gc_drain_weak_callbacks(vm);
+}
+
+// 分代 minor（STW）：只回收幼年代。
+void gc_minor(VM& vm) {
+  gc_minor_impl(vm, false);
 }
 
 // OOM 后的内存补救：分配失败不再就地回收，推迟到下一个安全点做一次全量回收——脚本捕获 MemoryError 后重试可成功。
@@ -992,6 +1309,9 @@ void gc_check(VM& vm) {
   gc_drain_finalizers(vm);
   gc_drain_weak_callbacks(vm);
   prof_sample(vm);
+  // 旧只读 mark 插件触发 no_move：先清空已有 nursery（此时插件尚未保存值），之后不再分配。
+  if (g.no_move && g.phase == GCS_PAUSE && g.nrs[0] && g.nrs_used[g.nrs_active])
+    gc_minor_impl(vm, true);
   if (g.stress) {
     gc_full(vm);  // 压测：安全点做完整回收
     return;
@@ -1122,11 +1442,62 @@ void gc_pool_destroy(VM& vm) {
 // 精确根契约：分配默认【不入根】。产物必须立即写回扫描区（解释器寄存器/栈槽）或显式
 // HandleScope 根槽，否则下一个 safepoint 就可能回收它。gc_alloc 与 gc_alloc_tmp 等价——
 // 保留两个名字只为表达调用点意图（_tmp = 明确立即写回），不再有 keep 表。
+constexpr size_t GC_NRS_OBJ_MAX = 16 * 1024;  // 超过此大小直接走非移动年轻代（避免整块复制）
+
+static void gc_ensure_nursery(VM& vm) {
+  GC& g = vm.gc;
+  if (g.nrs[0] || g.nrs_off || g.no_move) return;
+  size_t cap = g.nrs_target ? g.nrs_target : (256 * 1024);
+  if (cap < 64 * 1024) cap = 64 * 1024;
+  if (cap > 64ull * 1024 * 1024) cap = 64ull * 1024 * 1024;
+  cap = (cap + 65535u) & ~(size_t)65535u;
+  uint8_t* a = (uint8_t*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, cap);
+  uint8_t* b = a ? (uint8_t*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, cap) : nullptr;
+  if (!a || !b) {
+    if (a) vm.alloc_fn(vm.alloc_ud, a, cap, 0);
+    if (b) vm.alloc_fn(vm.alloc_ud, b, cap, 0);
+    g.nrs_off = 1;  // 分配失败：保持非移动路径，不再重试
+    return;
+  }
+  g.nrs[0] = a;
+  g.nrs[1] = b;
+  g.nrs_cap = cap;
+  g.nrs_active = 0;
+  g.nrs_used[0] = 0;
+  g.nrs_used[1] = 0;
+  g.nrs_bytes = 0;
+}
+
 void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size) {
   // 注意：stress 回收不在此处触发——分配处于"对象构造中"的不一致窗口，回收一律经
   // gc_safepoint / pyl_gc_poll 在显式安全点执行。
   gc_ensure_registry();
   GC& g = vm.gc;
+  // 搬迁白名单 + 小对象：semispace bump 分配（不链入 objects；minor 时复制/晋升）
+  if (g_gc_movable[tt] && !g.no_move && !g.nrs_off && size <= GC_NRS_OBJ_MAX) {
+    gc_ensure_nursery(vm);
+    if (g.nrs[0]) {
+      size_t need = (size + 15u) & ~(size_t)15u;
+      uint8_t a = g.nrs_active;
+      if (g.nrs_used[a] + need <= g.nrs_cap) {
+        GCObject* o = (GCObject*)(g.nrs[a] + g.nrs_used[a]);
+        g.nrs_used[a] += need;
+        memset(o, 0, size);
+        if ((uintptr_t)o >= (1ull << 48)) {
+          fprintf(stderr, "pylua: nursery address >48-bit, NaN-Boxing invariant broken\n");
+          abort();
+        }
+        o->next = nullptr;
+        o->size = (uint32_t)size;
+        o->tt = (uint8_t)tt;
+        o->marked = (uint16_t)(g_white(vm) | AGE_NEW);
+        g.total_bytes += size;
+        g.young_bytes += size;
+        g.nrs_bytes += size;
+        return o;
+      }
+    }
+  }
   void* p = (size <= GC_POOL_MAX && !g.pool_off)
                 ? gc_pool_alloc(vm, size)
                 : vm.alloc_fn(vm.alloc_ud, nullptr, 0, size);
@@ -1223,6 +1594,7 @@ void gc_free_all(VM& vm) {
   vm.gc.guard_snap_n = 0;
   vm.open_upvals = nullptr;  // 全部 Upvalue 与 Coroutine 一同销毁，避免 gc_free_coroutine 读已释放 Upvalue
   vm.weak_head = nullptr;    // 全清路径不逐个摘 WeakRef 链
+  gc_nursery_destroy(vm);    // nursery 对象不在 objects 链上：先断视图依赖再释放 payload/两片内存
   GCObject* o = vm.gc.objects;
   while (o) {
     GCObject* n = o->next;
@@ -1247,6 +1619,19 @@ static void gc_guard_snapshot(VM& vm) {
   // 计数→容量→填充→排序（裸数组，alloc_fn 托管；手写排序/二分——内核风格，亦规避标准库模板在此环境的内联疑点）
   uint32_t n = 0;
   for (GCObject* o = vm.gc.objects; o; o = o->next) n++;
+  if (vm.gc.nrs[0]) {
+    for (int s = 0; s < 2; s++) {
+      uint8_t* p = vm.gc.nrs[s];
+      uint8_t* end = p + vm.gc.nrs_used[s];
+      while (p < end) {
+        GCObject* o = (GCObject*)p;
+        uint32_t sz = o->size;
+        if (sz < sizeof(GCObject)) break;
+        p += ((size_t)sz + 15u) & ~(size_t)15u;
+        n++;
+      }
+    }
+  }
   if (n > vm.gc.guard_snap_cap) {
     if (vm.gc.guard_snap) {
       vm.alloc_fn(vm.alloc_ud, (void*)vm.gc.guard_snap, 0, 0);
@@ -1266,6 +1651,19 @@ static void gc_guard_snapshot(VM& vm) {
   }
   uint32_t i = 0;
   for (GCObject* o = vm.gc.objects; o; o = o->next) vm.gc.guard_snap[i++] = o;
+  if (vm.gc.nrs[0]) {
+    for (int s = 0; s < 2; s++) {
+      uint8_t* p = vm.gc.nrs[s];
+      uint8_t* end = p + vm.gc.nrs_used[s];
+      while (p < end) {
+        GCObject* o = (GCObject*)p;
+        uint32_t sz = o->size;
+        if (sz < sizeof(GCObject)) break;
+        p += ((size_t)sz + 15u) & ~(size_t)15u;
+        vm.gc.guard_snap[i++] = o;
+      }
+    }
+  }
   vm.gc.guard_snap_n = n;
   for (uint32_t a = 1; a < n; a++) {  // 插入排序（链表本近有序，实际 O(n) 摊销）
     const GCObject* k = vm.gc.guard_snap[a];
@@ -1669,6 +2067,14 @@ static void gc_register_builtins() {
   gc_register_type(T_FRAME, "frame", gc_trav_frame, gc_free_none);   // 调试帧对象（调试体系轮）
   gc_register_type(T_MONITOR, "monitoring", gc_trav_monitor, gc_free_monitor);  // sys.monitoring 状态
   gc_register_type(T_SHAPE, "shape", gc_trav_shape, gc_free_shape);  // 对象布局 shape（item 2）
+
+  // ---- semispace 搬迁白名单 ----
+  // 只启用“任何操作都不回调脚本代码”的类型。list/dict/set/tuple 的 hash/eq/sort/contains、
+  // bytearray/array 的 extend(iterable)、range/memview 的 __index__ 取下标，都会在持有裸
+  // 对象指针的 VM 帧里回调用户代码；搬迁会令该裸指针悬垂。须先逐点加 GcPause 或改为
+  // “从根槽重新取址”，再逐步放开（见 docs/移动式分代GC_2026-12-06.md §13）。
+  gc_set_movable(T_BIGINT, true);
+  gc_set_movable(T_INT64, true);
 }
 
 static void gc_ensure_registry() {

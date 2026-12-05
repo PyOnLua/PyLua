@@ -176,15 +176,42 @@ void report_still_referenced(VM& vm, GCObject* victim) {
 }
 
 void gc_debug_validate(VM& vm) {
+  GC& g = vm.gc;
   uint32_t n = 0;
-  for (GCObject* o = vm.gc.objects; o; o = o->next) n++;
+  for (GCObject* o = g.objects; o; o = o->next) n++;
+  if (g.nrs[0]) {
+    for (int s = 0; s < 2; s++) {
+      uint8_t* p = g.nrs[s];
+      uint8_t* end = p + g.nrs_used[s];
+      while (p < end) {
+        GCObject* o = (GCObject*)p;
+        uint32_t sz = o->size;
+        if (sz < sizeof(GCObject)) break;
+        p += ((size_t)sz + 15u) & ~(size_t)15u;
+        n++;
+      }
+    }
+  }
   if (!n) return;
   // 地址有序快照（局部暂存，alloc_fn 托管；链表本近有序→插入排序摊销 O(n)）
   const GCObject** snap = (const GCObject**)vm.alloc_fn(vm.alloc_ud, nullptr, 0,
                                                         (size_t)n * sizeof(void*));
   if (!snap) return;  // 调试档容忍：分配失败跳过本轮校验
   uint32_t si = 0;
-  for (GCObject* o = vm.gc.objects; o; o = o->next) snap[si++] = o;
+  for (GCObject* o = g.objects; o; o = o->next) snap[si++] = o;
+  if (g.nrs[0]) {
+    for (int s = 0; s < 2; s++) {
+      uint8_t* p = g.nrs[s];
+      uint8_t* end = p + g.nrs_used[s];
+      while (p < end) {
+        GCObject* o = (GCObject*)p;
+        uint32_t sz = o->size;
+        if (sz < sizeof(GCObject)) break;
+        p += ((size_t)sz + 15u) & ~(size_t)15u;
+        snap[si++] = o;
+      }
+    }
+  }
   for (uint32_t a = 1; a < n; a++) {
     const GCObject* k = snap[a];
     uint32_t b = a;
