@@ -150,7 +150,7 @@ static bool forensic_each_ref(GCObject* h, F&& f) {
     case T_SUPER: { Super* sp = (Super*)h; if (f("cls", (GCObject*)sp->cls)) return true; if (v_is_ptr(sp->obj) && f("obj", v_ptr(sp->obj))) return true; if (v_is_ptr(sp->bind) && f("bind", v_ptr(sp->bind))) return true; break; }
     case T_REGEX: if (v_is_ptr(((Regex*)h)->pattern) && f("pattern", v_ptr(((Regex*)h)->pattern))) return true; break;
     case T_REMATCH: { ReMatch* rm = (ReMatch*)h; if (v_is_ptr(rm->subject) && f("subject", v_ptr(rm->subject))) return true; if (f("re", (GCObject*)rm->re)) return true; break; }
-    case T_NATIVE: if (f("name", (GCObject*)((Native*)h)->name)) return true; break;
+    case T_NATIVE: { Native* n = (Native*)h; if (f("name", (GCObject*)n->name)) return true; if (v_is_ptr(n->owner) && f("owner", v_ptr(n->owner))) return true; break; }
     default: break;
   }
   return false;
