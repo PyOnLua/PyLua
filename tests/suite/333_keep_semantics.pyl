@@ -100,6 +100,6 @@ gc.collect()
 
 if stress:
     gc.stats()
-print(gc.stats()['keep'] <= 2 if stress else True)
+print(gc.stats()['roots'] <= 2 if stress else True)
 if stress:
     gc.stress_off()

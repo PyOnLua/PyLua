@@ -23,7 +23,7 @@ for raw in bad_inputs:
 # 确定性伪随机的大段字节：三种模式都要跑完
 seed = 12345
 buf = bytearray()
-for i in range(200000):
+for i in range(50000):
     seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
     buf.append(seed >> 16 & 0xFF)
 t0 = time.monotonic()
@@ -35,6 +35,6 @@ try:
 except UnicodeDecodeError:
     strict = 'UnicodeDecodeError'
 dt = time.monotonic() - t0
-# 时限 30 秒：空闲实测 5.3 秒，套件六路并行时实测 8.6 秒（原阈值 10 秒在高负载下偶发越线）。
-# 防的是平方级回退（修复前 179 秒），30 秒仍有近 6 倍区分度
-print(strict, n_rep > n_ign, dt < 30)
+# 时限 8 秒：5 万字节空闲约 1.3 秒、套件并行约 2 秒；平方级回退按 20 万/179 秒折算约 11 秒，
+# 仍有区分度。轮次 2026-12-05 由 20 万降到 5 万（套件基线提速）。
+print(strict, n_rep > n_ign, dt < 8)

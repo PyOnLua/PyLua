@@ -71,7 +71,7 @@ print(len(d), d[K(60)], K(119) in d, K(500) in d)
 joined = '-'.join(str(i) for i in range(2000))
 if stress:
     gc.stats()  # 驻留 stats 的键名，第二次调用不再因建串入表
-k = gc.stats()['keep'] if stress else 0
+k = gc.stats()['roots'] if stress else 0
 print(k <= 2, len(joined))
 
 # 循环体里没有安全点指令的脚本循环（2026-11-25 性能比对抓到的回退）：运算符重载、生成器逐个
@@ -84,6 +84,6 @@ for i in range(3000):
 tail = None
 for x in gen(3000):
     tail = x
-print(gc.stats()['keep'] <= 20 if stress else True, tail)
+print(gc.stats()['roots'] <= 20 if stress else True, tail)
 if stress:
     gc.stress_off()
