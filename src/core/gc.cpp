@@ -470,6 +470,9 @@ static void gc_mark_roots(VM& vm, bool minor) {
   // 精确根：main 协程的 HandleScope 根槽。keep 表已删除——分配默认不入根。
   for (uint32_t i = 0; i < vm.main_co.roots_n && i < vm.main_co.roots_cap; i++)
     gc_mark_value(vm, vm.main_co.roots[i]);
+  // ABI 持久 pin：插件跨 native 调用持有的值（api->pin/unpin）
+  for (uint32_t i = 0; i < vm.pins_n; i++)
+    if (vm.pins[i] != VAL_UNDEF) gc_mark_value(vm, vm.pins[i]);
 #ifdef PYL_VM_TRACE
   {
     char tb[200];

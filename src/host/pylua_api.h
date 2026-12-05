@@ -114,6 +114,7 @@ static Value map_conv_to(VM& vm, const M& m) {
     Value kvv = Conv<typename M::key_type>::to(vm, kv.first);
     PinGuard kpin(vm, kvv);  // 键的短根：键转完到 dict_set 之间隔着值的转换（可跑脚本）
     Value vv = Conv<typename M::mapped_type>::to(vm, kv.second);
+    PinGuard vpin(vm, vv);   // dict_set 内先跑键的 __hash__（可触发 GC），值此时还不是任何容器的元素
     dict_set(vm, d, kvv, vv);
   }
   return v_ptrv(d);
@@ -1069,11 +1070,11 @@ class Engine {
     jmp_buf jb;
     jmp_buf* volatile saved = vm.recover;
     uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位
-    PinGuard rpin(vm, r);  // 转换期间钉住返回值 / 异常对象（__str__ 重入可触发 GC）
     Coroutine* volatile entry_co = vm.co;
     CallInfo* volatile entry_ci = vm.co->ci;
     uint32_t volatile entry_top = vm.co->stack_top;
-    uint32_t volatile entry_roots_n = vm.co->roots_n;
+    uint32_t volatile entry_roots_n = vm.co->roots_n;  // 先取水位：不含下方 rpin
+    PinGuard rpin(vm, r);  // 转换期间钉住返回值 / 异常对象（__str__ 重入可触发 GC）
     if (setjmp(jb)) {
       pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0);
       vm.err_pending = 0;  // 须先清再取消息：pyl_strvalue=str 会重入 execute

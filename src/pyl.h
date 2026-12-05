@@ -702,6 +702,11 @@ struct VM {
   // ---- ABI v5（2026-12-04）：插件对象类型身份与 GC mark ----
   PluginTypeNode* plugin_types;   // per-VM 插件类型缓存链（runtime.cpp 建；gc_mark_roots 挂根；vm_destroy 释放节点）
   PluginObj* plugin_mark_head;    // 带 mark 钩子的 T_PLUGIN 链（minor 强制重扫；free 时摘除）
+  // ---- ABI v7 持久 pin（api->pin/unpin）----
+  // 与 Coroutine::roots 的 HandleScope 水位分离：native 返回不截断；句柄显式 unpin 才释放。
+  // 句柄 = 下标+1；VAL_UNDEF 表示空槽。GC 全相位扫描 pins[0, pins_n)。
+  Value* pins; uint32_t pins_n, pins_cap;
+  uint32_t* pin_free; uint32_t pin_free_n, pin_free_cap;
 };
 
 // ---- 核心 API（对象构造 / 值语义） ----
