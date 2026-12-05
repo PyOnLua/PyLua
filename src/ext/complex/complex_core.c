@@ -312,13 +312,11 @@ pyl_value pyl_module__complex(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   (void)kw;
   (void)user;
   pyl_value m = api->new_module(vm, "_complex");
-  int h = api->pin(vm, m);
   api->module_set(vm, m, "abs", api->new_function(vm, f_abs, NULL));
   api->module_set(vm, m, "phase", api->new_function(vm, f_phase, NULL));
   api->module_set(vm, m, "exp", api->new_function(vm, f_exp, NULL));
   api->module_set(vm, m, "log", api->new_function(vm, f_log, NULL));
   api->module_set(vm, m, "sqrt", api->new_function(vm, f_sqrt, NULL));
   api->module_set(vm, m, "pow", api->new_function(vm, f_pow, NULL));
-  api->unpin(vm, h);
   return m;
 }

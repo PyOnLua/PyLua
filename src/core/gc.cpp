@@ -401,6 +401,8 @@ static void traverse_obj(VM& vm, GCObject* o, bool minor_skip_old) {
 }
 
 // ---------------- 根枚举 ----
+// aio_post 队列的 mark 回调（只置灰；禁分配、禁 VM api——GC 标记期持队列锁）
+static void gc_mark_posts_cb(void* ud, Value v) { gc_mark_value(*(VM*)ud, v); }
 static void gc_mark_roots(VM& vm, bool minor) {
 #ifdef PYL_VM_TRACE
   {
@@ -470,9 +472,8 @@ static void gc_mark_roots(VM& vm, bool minor) {
   // 精确根：main 协程的 HandleScope 根槽。keep 表已删除——分配默认不入根。
   for (uint32_t i = 0; i < vm.main_co.roots_n && i < vm.main_co.roots_cap; i++)
     gc_mark_value(vm, vm.main_co.roots[i]);
-  // ABI 持久 pin：插件跨 native 调用持有的值（api->pin/unpin）
-  for (uint32_t i = 0; i < vm.pins_n; i++)
-    if (vm.pins[i] != VAL_UNDEF) gc_mark_value(vm, vm.pins[i]);
+  // aio_post 跨线程队列：payload 由宿主队列自持有根（锁内纯枚举，回调只置灰）
+  pyl_aio_mark_posts(vm, gc_mark_posts_cb, &vm);
 #ifdef PYL_VM_TRACE
   {
     char tb[200];

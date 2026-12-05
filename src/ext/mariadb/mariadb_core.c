@@ -252,11 +252,11 @@ int madb_api_init(void) {
 const char* madb_lib_dir(void) { return g_libdir[0] ? g_libdir : NULL; }
 
 // ---------------------------------------------------------------- per-VM 状态
-// 持本插件模块值（import .pil 必注册 sys.modules → 模块值恒有根）。脚本前端把
-// date/datetime/timedelta/Decimal 四个构造类挂到模块属性上，取值时经 pcall 构造。
+// 持本插件模块的初始化状态。v7 不再缓存裸模块值（sys.modules 可能被脚本移除，
+// 裸 pyl_value 会悬垂）：取值一律按 sys.modules["_mariadb"] 现查。
 // 状态只由所属 VM 线程访问，无需锁；析构在 VM 的 GC 对象全清之后。
 typedef struct {
-  pyl_value mod;
+  int inited;
 } MadbState;
 
 static const char madb_state_key;  // 状态槽 key（地址身份）
@@ -267,17 +267,19 @@ static MadbState* madb_state(const pyl_ApiV1* api, pyl_vm* vm) {
 
 static void madb_state_free(void* p) { free(p); }
 
+// 现查本插件模块值：sys.modules["_mariadb"]（模块值由 sys.modules 保根）
 pyl_value madb_module(const pyl_ApiV1* api, pyl_vm* vm) {
-  MadbState* st = madb_state(api, vm);
-  return st ? st->mod : PYL_NONE;
+  int err = 0;
+  pyl_value mods = api->find_global(vm, "sys", "modules", &err);
+  if (err) return PYL_NONE;
+  pyl_value key = api->new_str(vm, "_mariadb", 8);
+  pyl_value m = api->getitem(vm, mods, key, &err);
+  return err ? PYL_NONE : m;
 }
 
 pyl_value madb_type_cls(const pyl_ApiV1* api, pyl_vm* vm, const char* attr) {
-  MadbState* st = madb_state(api, vm);
   int err = 0;
-  pyl_value v;
-  if (!st || st->mod == PYL_NONE) return PYL_NONE;
-  v = api->getattr(vm, st->mod, attr, &err);
+  pyl_value v = api->find_global(vm, "_mariadb", attr, &err);
   return err ? PYL_NONE : v;
 }
 
@@ -339,29 +341,26 @@ void madb_raise_errno(const pyl_ApiV1* api, pyl_vm* vm, unsigned int e, const ch
   pyl_value exc = api->new_exception(vm, MADB_EXC_MODULE, cls, msg, &err);
   if (!err) {
     int e2 = 0;
+    // 异常实例与属性值在 setattr 序列期间只存在于 C 局部：整组挂根，末尾一次截断
+    uint32_t rf = api->roots_mark(vm);
     pyl_value ve = api->new_int(vm, (int64_t)e);
-    int h = api->pin(vm, exc);
-    int h1 = api->pin(vm, ve);
+    api->roots_push(vm, exc);
+    api->roots_push(vm, ve);
     pyl_value vmsg = api->new_str(vm, msg, strlen(msg));
-    int h2 = api->pin(vm, vmsg);
+    api->roots_push(vm, vmsg);
     pyl_value vss = api->new_str(vm, ss, strlen(ss));
-    int h3 = api->pin(vm, vss);
+    api->roots_push(vm, vss);
     pyl_value items[2];
     pyl_value vargs;
-    int h4;
     items[0] = ve;
     items[1] = vmsg;
     vargs = api->new_tuple(vm, items, 2);
-    h4 = api->pin(vm, vargs);
+    api->roots_push(vm, vargs);
     api->setattr(vm, exc, "errno", ve, &e2);
     api->setattr(vm, exc, "sqlstate", vss, &e2);
     api->setattr(vm, exc, "msg", vmsg, &e2);
     api->setattr(vm, exc, "args", vargs, &e2);
-    api->unpin(vm, h4);
-    api->unpin(vm, h3);
-    api->unpin(vm, h2);
-    api->unpin(vm, h1);
-    api->unpin(vm, h);
+    api->roots_release(vm, rf);
     api->raise_value(vm, exc);
   }
   api->raise_exception(vm, MADB_EXC_MODULE, cls, msg);
@@ -893,14 +892,12 @@ int pyl_abi_version(void) { return PYL_ABI_VERSION; }
 pyl_value pyl_module__mariadb(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                               pyl_kw* kw, void* user) {
   pyl_value m = api->new_module(vm, "_mariadb");
-  int h;
   MadbState* st;
   (void)ab;
   (void)nargs;
   (void)kw;
   (void)user;
   madb_api_init();
-  h = api->pin(vm, m);
   // per-VM 状态：首次导入创建并登记析构；重复导入复用同一状态（同 ctypes）
   st = madb_state(api, vm);
   if (!st) {
@@ -911,12 +908,11 @@ pyl_value pyl_module__mariadb(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
       api->raise(vm, "_mariadb: cannot register VM state");
     }
   }
-  st->mod = m;
+  st->inited = 1;
   api->module_set(vm, m, "available", api->new_function(vm, f_available, NULL));
   api->module_set(vm, m, "libversion", api->new_function(vm, f_libversion, NULL));
   api->module_set(vm, m, "load_error", api->new_function(vm, f_load_error, NULL));
   api->module_set(vm, m, "set_types", api->new_function(vm, f_set_types, NULL));
   api->module_set(vm, m, "connect", api->new_function(vm, f_connect, NULL));
-  api->unpin(vm, h);
   return m;
 }

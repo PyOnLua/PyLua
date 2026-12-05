@@ -84,15 +84,14 @@ static void deliver_notices(const pyl_ApiV1* api, pyl_vm* vm, PgConn* c) {
   while (c->notice_head && c->notice_handler != PYL_NONE && c->notice_handler != PYL_UNDEF) {
     PgNotice* n = c->notice_head;  // 脱钩：此后 n 归本次投递所有
     pyl_value args[1];
-    int err = 0, h;
+    int err = 0;
     c->notice_head = n->next;
     n->next = NULL;
     c->notice_count--;
     if (!c->notice_head) c->notice_tail = NULL;
     args[0] = pg_notice_wrap(api, vm, n);  // 失败时 n 已释放并抛 MemoryError
-    h = api->pin(vm, args[0]);             // 处理器执行期间保活（队列已不持有它）
+    // pcall 入口把 args 压栈成根——处理器执行期间无需额外 pin
     api->pcall(vm, c->notice_handler, args, 1, &err);  // 处理器异常吞掉（同上游）
-    api->unpin(vm, h);
   }
 }
 
@@ -237,19 +236,13 @@ static lpq_result* call_simple(PgConn* c, const char* cmd, int send, int* ok) {
 
 static pyl_value finish_query(const pyl_ApiV1* api, pyl_vm* vm, PgConn* c, lpq_result* r, int ok,
                               int send, const char* what) {
-  pyl_value box = PYL_NONE;
   if (!ok || (!send && !r)) {
     deliver_notices(api, vm, c);
     pg_raise_conn_error(api, vm, c->conn, what);
   }
-  if (!send) box = pg_result_wrap(api, vm, r);
-  {
-    // deliver_notices 会跑脚本 notice 回调（可 GC）：刚包的 PGresult 盒尚未挂根，先 pin
-    int hb = api->pin(vm, box);
-    deliver_notices(api, vm, c);
-    api->unpin(vm, hb);
-  }
-  return box;
+  // 先投递通知（可跑脚本、可 GC），再包 PGresult 盒：盒从创建到返回之间无 GC 点
+  deliver_notices(api, vm, c);
+  return send ? PYL_NONE : pg_result_wrap(api, vm, r);
 }
 
 // exec_(command) / send_query(command)
@@ -496,11 +489,9 @@ static pyl_value conn_get_result(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
     return PYL_NONE;
   }
   {
-    pyl_value box = pg_result_wrap(api, vm, r);
-    int hb = api->pin(vm, box);  // 同 finish_query：notice 回调可 GC 回收未挂根的盒
+    // 同 finish_query：先投递通知（可 GC），再包盒
     deliver_notices(api, vm, c);
-    api->unpin(vm, hb);
-    return box;
+    return pg_result_wrap(api, vm, r);
   }
 }
 

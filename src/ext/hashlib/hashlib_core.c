@@ -201,9 +201,7 @@ pyl_value pyl_module__hashlib(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   (void)kw;
   (void)user;
   pyl_value m = api->new_module(vm, "_hashlib");
-  int h = api->pin(vm, m);
   api->module_set(vm, m, "new", api->new_function(vm, f_new, NULL));
   api->module_set(vm, m, "algorithms", api->new_function(vm, f_algorithms, NULL));
-  api->unpin(vm, h);
   return m;
 }

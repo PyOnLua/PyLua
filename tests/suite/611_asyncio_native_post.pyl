@@ -13,6 +13,10 @@ async def main():
     probe = testext.v6_probe()
     fut = loop.create_future()
     probe.set_cb(fut.set_result)
+    # v7：长期回调根走对象 mark 钩子——回收一轮后仍可 post 送达
+    import gc
+    gc.collect()
+    gc.collect()
     probe.post_after(20)
     t0 = time.monotonic()
     got = await asyncio.wait_for(fut, 2.0)

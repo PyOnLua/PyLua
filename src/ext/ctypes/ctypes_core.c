@@ -1,5 +1,5 @@
 // ctypes_core.c — _ctypes.pil：ctypes 二进制接口底座
-// 分层契约（裁定：外置 .pil + 脚本前端 stdlib/ctypes.pyl）：- 脚本层承载全部形状层（c_* 类族/CDLL/Structure/property 注入/懒布局/ CFUNCTYPE 工厂）——本插件不出建类；- 数据面全走整数地址（addr/kind/offset）：盒（缓冲盒/类型盒）只作 GC keepalive 锚（hooks 仅挂 free），脚本层在实例属性上持盒保活；- 类型规约 "spec"：0..12 = 原始 kind 码；≥0x10000 = CtType 地址（用户态地址恒 ≥64KB，判据无歧义）。嵌套 struct 字段在 kinds 列表里同此表示；- GC 契约（ABI v7 精确根）：盒 self 禁持 pyl_value——keepalive 一律脚本侧属性持有；插件内跨 API 调用的临时值用 api->pin/unpin 显式挂根，长循环每 N 次调 api->gc_poll；- 回调仅 VM 线程内。kind 码（脚本层 ctypes.pyl 共享同值常量）：K_VOID=0 K_I8=1 K_U8=2 K_I16=3 K_U16=4 K_I32=5 K_U32=6 K_I64=7 K_U64=8 K_F32=9 K_F64=10 K_PTR=11 K_CP=12（c_char_p）底座：libffi 3.4.8 vendored（third_party/libffi；构建接线见 build.sh）。🔴 两条实证纪律：小返回类型 rvalue 一律 8 字节暂存后窄化；dlmalloc 不独立编译。
+// 分层契约（裁定：外置 .pil + 脚本前端 stdlib/ctypes.pyl）：- 脚本层承载全部形状层（c_* 类族/CDLL/Structure/property 注入/懒布局/ CFUNCTYPE 工厂）——本插件不出建类；- 数据面全走整数地址（addr/kind/offset）：盒（缓冲盒/类型盒）只作 GC keepalive 锚（hooks 仅挂 free），脚本层在实例属性上持盒保活；- 类型规约 "spec"：0..12 = 原始 kind 码；≥0x10000 = CtType 地址（用户态地址恒 ≥64KB，判据无歧义）。嵌套 struct 字段在 kinds 列表里同此表示；- GC 契约（ABI v7 精确根）：盒 self 禁持 pyl_value——keepalive 一律脚本侧属性持有；插件内跨 API 调用的临时值用 api->roots_mark/roots_push/roots_release 显式挂根，长循环每 N 次调 api->gc_poll；- 回调仅 VM 线程内。kind 码（脚本层 ctypes.pyl 共享同值常量）：K_VOID=0 K_I8=1 K_U8=2 K_I16=3 K_U16=4 K_I32=5 K_U32=6 K_I64=7 K_U64=8 K_F32=9 K_F64=10 K_PTR=11 K_CP=12（c_char_p）底座：libffi 3.4.8 vendored（third_party/libffi；构建接线见 build.sh）。🔴 两条实证纪律：小返回类型 rvalue 一律 8 字节暂存后窄化；dlmalloc 不独立编译。
 #include "host/pylua_ext.h"
 
 #include <ffi.h>
@@ -91,7 +91,6 @@ static ffi_type* ct_spec_ffi(int64_t spec) {
 // 状态只由所属 VM 线程访问，无需锁；状态析构在 VM 的 GC 对象全清之后（free 钩子仍可用本状态）。
 #define CT_MAX_LIBS 256
 typedef struct {
-  pyl_value mod;
   pyl_value clo_roots;
   uint32_t* clo_free;
   uint32_t clo_free_n;
@@ -240,10 +239,10 @@ static void ct_raise_arg(const pyl_ApiV1* api, pyl_vm* vm, const char* fmt, ...)
   vsnprintf(msg, sizeof msg, fmt, ap);
   va_end(ap);
   CtState* st = ct_state(api, vm);
-  pyl_value m = st ? st->mod : PYL_NONE;
-  if (m != PYL_NONE) {
+  (void)st;
+  if (st) {  // 模块值不缓存（sys.modules 可能被移除）：按限定名现查回挂的 ArgumentError
     int err = 0;
-    pyl_value cls = api->getattr(vm, m, "ArgumentError", &err);
+    pyl_value cls = api->find_global(vm, "_ctypes", "ArgumentError", &err);
     if (!err && api->type(vm, cls) == PYL_T_TYPE) {
       pyl_value sarg = api->new_str(vm, msg, strlen(msg));
       pyl_value cargs[1] = {sarg};
@@ -462,18 +461,17 @@ static pyl_value f_make_struct(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   }
   // 先把 offsets 脚本列表建好并释放 C 侧 offs：此后 new_object/new_list 的任何 OOM 长跳
   // 都不再持有 malloc（t/elements 由建盒失败的 ct_type_free 钩子释放）。
-  uint32_t rf = api->roots_mark ? api->roots_mark(vm) : 0;
+  uint32_t rf = api->roots_mark(vm);
   pyl_value ol = api->new_list(vm);
-  int hol = api->pin(vm, ol);
+  api->roots_push(vm, ol);
   for (int64_t i = 0; i < n; i++) {
     if ((i & 1023) == 0) api->gc_poll(vm);
     pyl_value ov = api->getitem(vm, api->arg(vm, 1), api->new_int(vm, i), &err);
-    if (err) { api->unpin(vm, hol); ct_free_type(t, offs); api->raise(vm, "make_struct: offsets read failed"); }
+    if (err) { ct_free_type(t, offs); api->raise(vm, "make_struct: offsets read failed"); }
     int ook = 0;
     int64_t want = api->as_int(vm, ov, &ook);
     if (!ook || (int64_t)offs[i] != want) {
       size_t got = offs[i];  // 先取出报错要用的值再释放
-      api->unpin(vm, hol);
       ct_free_type(t, offs);
       ct_raise_arg(api, vm, "make_struct: field %lld offset %zu != expected %lld",
                    (long long)i, got, (long long)want);
@@ -488,9 +486,8 @@ static pyl_value f_make_struct(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   api->list_push(vm, out, api->new_int_u64(vm, (uint64_t)(uintptr_t)t));
   api->list_push(vm, out, api->new_int(vm, (int64_t)t->ft.size));
   api->list_push(vm, out, api->new_int(vm, (int64_t)t->ft.alignment));
-  api->list_push(vm, out, ol);  // ol 经 out 持根
-  if (api->roots_release) api->roots_release(vm, rf);
-  else api->unpin(vm, hol);
+  api->list_push(vm, out, ol);  // ol 经 out 持根；作用域随后截断
+  api->roots_release(vm, rf);
   return out;
 }
 
@@ -624,9 +621,9 @@ static pyl_value f_getfields_many(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   if (stride <= 0) api->raise(vm, "getfields_many: bad stride");
   if (n < 0 || n > (1 << 20)) api->raise(vm, "getfields_many: bad n");
   unsigned char* base = (unsigned char*)(uintptr_t)addr;
-  uint32_t rf = api->roots_mark ? api->roots_mark(vm) : 0;
+  uint32_t rf = api->roots_mark(vm);
   pyl_value out = api->new_list(vm);
-  int hp = api->pin(vm, out);  // 批量读跨 gc_poll
+  api->roots_push(vm, out);  // 批量读跨 gc_poll
   for (int64_t i = 0; i < n; i++) {
     if ((i & 1023) == 0) api->gc_poll(vm);
     unsigned char* p = base + i * stride;
@@ -648,8 +645,7 @@ static pyl_value f_getfields_many(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
       default: api->raise(vm, "getfields_many: bad kind %lld", (long long)kind);
     }
   }
-  if (api->roots_release) api->roots_release(vm, rf);
-  else api->unpin(vm, hp);
+  api->roots_release(vm, rf);
   return out;
 }
 
@@ -721,7 +717,7 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                              (long long)na, (long long)nt);
   if (nt > 64) api->raise(vm, "call_function: too many arguments (max 64)");
   uint32_t n = (uint32_t)nt;
-  uint32_t rf = api->roots_mark ? api->roots_mark(vm) : 0;
+  uint32_t rf = api->roots_mark(vm);
 
   ffi_type* at[65];
   void* av[65];
@@ -730,7 +726,7 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   unsigned char scratch[64][16];        // 每参编组暂存（16B 足容纳最大标量）
   unsigned char* cp_copies[64];         // char_p 实参的 C 拷贝（调用后释放）
   int ncp = 0;
-#define CT_CALL_UNPIN() do { if (api->roots_release) api->roots_release(vm, rf); } while (0)
+#define CT_CALL_UNPIN() do { api->roots_release(vm, rf); } while (0)
 #define CT_CALL_FAIL(...) do { CT_CALL_UNPIN(); for (int j = 0; j < ncp; j++) free(cp_copies[j]); \
                                api->raise(vm, __VA_ARGS__); } while (0)
 #define CT_CALL_ARG_FAIL(...) do { CT_CALL_UNPIN(); for (int j = 0; j < ncp; j++) free(cp_copies[j]); \
@@ -751,7 +747,7 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     av[i] = NULL;
     argvs[i] = api->getitem(vm, args_list, api->new_int(vm, (int64_t)i), &err);
     if (err) CT_CALL_FAIL("call_function: args read failed");
-    api->pin(vm, argvs[i]);  // 后续 __getitem__ 分配可触发 GC；整组由 rf 一次释放
+    api->roots_push(vm, argvs[i]);  // 后续 __getitem__ 分配可触发 GC；整组由 rf 一次释放
   }
 
   // 两趟编组：第一趟只做标量实参（转换助手 ct_arg_float / ct_store_int 自己会抛错——此时还没有任何拷贝可漏）
@@ -1008,12 +1004,12 @@ typedef struct {
 static int ct_clo_run_protected(pyl_vm* vm, void* ud) {
   CtCloRunCtx* x = (CtCloRunCtx*)ud;
   const pyl_ApiV1* api = x->c->api;
-  uint32_t rf = api->roots_mark ? api->roots_mark(vm) : 0;
-  api->pin(vm, x->c->box);       // 本盒在回调期间不可回收
-  api->pin(vm, x->c->callable);
-  api->pin(vm, x->c->wrapper);
+  uint32_t rf = api->roots_mark(vm);
+  api->roots_push(vm, x->c->box);       // 本盒在回调期间不可回收
+  api->roots_push(vm, x->c->callable);
+  api->roots_push(vm, x->c->wrapper);
   ct_clo_run(x->c, x->ret, x->args);
-  if (api->roots_release) api->roots_release(vm, rf);
+  api->roots_release(vm, rf);
   return 0;
 }
 
@@ -1041,11 +1037,10 @@ static void ct_clo_bind(ffi_cif* cif, void* ret, void** args, void* ud) {
 static void ct_clo_run(CtClo* c, void* ret, void** args) {
   const pyl_ApiV1* api = c->api;
   pyl_vm* vm = c->vm;
-  uint32_t rf = api->roots_mark ? api->roots_mark(vm) : 0;
+  uint32_t rf = api->roots_mark(vm);
   pyl_value raw = api->new_list(vm);
-  int hp = api->pin(vm, raw);
-#define CT_CLO_RELEASE() do { if (api->roots_release) api->roots_release(vm, rf); \
-                               else api->unpin(vm, hp); } while (0)
+  api->roots_push(vm, raw);
+#define CT_CLO_RELEASE() do { api->roots_release(vm, rf); } while (0)
   for (int32_t i = 0; i < c->nfixed_specs; i++) {
     int64_t k = c->aspecs[i];
     void* p = args[i];
@@ -1129,7 +1124,8 @@ static void ct_clo_run(CtClo* c, void* ret, void** args) {
   if (c->rspec >= CT_TYPE_ADDR_MIN) {
     CtType* t = (CtType*)(uintptr_t)c->rspec;
     CT_CLO_RELEASE();
-    int ho = api->pin(vm, out);  // 返回列表跨 getitem 分配窗（GC 可收走）
+    uint32_t rfo = api->roots_mark(vm);
+    api->roots_push(vm, out);  // 返回列表跨 getitem 分配窗（GC 可收走）
     if (api->type(vm, out) == PYL_T_LIST) {  // [box, addr]
       int e2 = 0;
       pyl_value av2 = api->getitem(vm, out, api->new_int(vm, 1), &e2);
@@ -1143,7 +1139,7 @@ static void ct_clo_run(CtClo* c, void* ret, void** args) {
         }
       }
     }
-    api->unpin(vm, ho);
+    api->roots_release(vm, rfo);
     return;
   }
   CT_CLO_RELEASE();
@@ -1469,9 +1465,7 @@ pyl_value pyl_module__ctypes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                              int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)nargs; (void)kw; (void)user;
   pyl_value m = api->new_module(vm, "_ctypes");
-  int h = api->pin(vm, m);
   pyl_value clo_roots = api->new_list(vm);
-  int hcr = api->pin(vm, clo_roots);
   // per-VM 状态：首次导入创建并登记析构；重复导入复用同一状态（旧模块的闭包根表被新表替换）
   CtState* st = ct_state(api, vm);
   if (!st) {
@@ -1482,11 +1476,9 @@ pyl_value pyl_module__ctypes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
       api->raise(vm, "_ctypes: cannot register VM state");
     }
   }
-  st->mod = m;
   st->clo_roots = clo_roots;
   st->clo_free_n = 0;
   api->module_set(vm, m, "_clo_roots", clo_roots);
-  api->unpin(vm, hcr);
   api->module_set(vm, m, "ffi_version", api->new_function(vm, f_ffi_version, NULL));
   api->module_set(vm, m, "load_library", api->new_function(vm, f_load_library, NULL));
   api->module_set(vm, m, "find_symbol", api->new_function(vm, f_find_symbol, NULL));
@@ -1508,6 +1500,5 @@ pyl_value pyl_module__ctypes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   api->module_set(vm, m, "wchar_size", api->new_function(vm, f_wchar_size, NULL));
   api->module_set(vm, m, "make_wstr_box", api->new_function(vm, f_make_wstr_box, NULL));
   api->module_set(vm, m, "read_wstr", api->new_function(vm, f_read_wstr, NULL));
-  api->unpin(vm, h);
   return m;
 }

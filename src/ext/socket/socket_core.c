@@ -4,8 +4,8 @@
 //   * 插件不能建 tuple / 类 / 自定义异常；所有可失败原语统一返回 [值, errno] 列表，
 //     由 stdlib/socket.pyl 转成 OSError / tuple。
 //   * 字符串/字节指针仅在下次 API 调用前有效：本文件先复制到栈缓冲再用。
-//   * API 返回值不自动入根：跨 API 调用的列表/值显式 api->pin，作用域末
-//     api->roots_mark/roots_release 批量回退。
+//   * API 返回值不自动入根：跨 API 调用的列表/值用 api->roots_push 显式挂根，
+//     作用域末 api->roots_release 一次截断。
 //   * 句柄（fd）以 int64 传递；Windows SOCKET 亦按现有网络层的 int 约定处理。
 //
 // 导出符号：pyl_module__socket（注意模块名 _socket → 双下划线）。
@@ -462,9 +462,7 @@ static pyl_value f_recvfrom(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int n
   host[0] = '\0';  // getnameinfo 失败时 host 仍未写：先置空，防 strlen 读未初始化栈
   port = 0;
   (void)format_addr((struct sockaddr*)&ss, sl, host, sizeof host, &port);
-  uint32_t rf = api->roots_mark ? api->roots_mark(vm) : 0;
   l = api->new_list(vm);
-  int hl = api->pin(vm, l);  // l 跨 new_bytes_protected（pcall_native 窗）
   {
     pyl_value b = new_bytes_protected(api, vm, buf, (size_t)got, free, buf);
     free(buf);
@@ -473,8 +471,6 @@ static pyl_value f_recvfrom(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int n
   api->list_push(vm, l, api->new_str(vm, host, strlen(host)));
   api->list_push(vm, l, api->new_int(vm, port));
   api->list_push(vm, l, api->new_int(vm, 0));
-  api->unpin(vm, hl);
-  if (api->roots_release) api->roots_release(vm, rf);
   return l;
 }
 
@@ -567,14 +563,10 @@ static pyl_value name_of(const pyl_ApiV1* api, pyl_vm* vm, sock_t s, int peer) {
     return pair2(api, vm, PYL_NONE, last_err());
   if (!format_addr((struct sockaddr*)&ss, sl, host, sizeof host, &port))
     return pair2(api, vm, PYL_NONE, last_err());
-  uint32_t rf = api->roots_mark ? api->roots_mark(vm) : 0;
   l = api->new_list(vm);
-  int hl = api->pin(vm, l);
   api->list_push(vm, l, api->new_str(vm, host, strlen(host)));
   api->list_push(vm, l, api->new_int(vm, port));
   api->list_push(vm, l, api->new_int(vm, 0));
-  api->unpin(vm, hl);
-  if (api->roots_release) api->roots_release(vm, rf);
   return l;
 }
 
@@ -602,9 +594,9 @@ static int gai_build_cb(pyl_vm* vm, void* ud) {
   GaiReq* r = (GaiReq*)ud;
   const pyl_ApiV1* api = r->api;
   struct addrinfo* p;
-  uint32_t rf = api->roots_mark ? api->roots_mark(vm) : 0;
+  uint32_t rf = api->roots_mark(vm);
   pyl_value out = api->new_list(vm);
-  int ho = api->pin(vm, out);
+  api->roots_push(vm, out);
   uint32_t ni = 0;
   for (p = r->res; p; p = p->ai_next) {
     if ((ni++ & 255) == 0) api->gc_poll(vm);  // out 已挂根；大 addrinfo 链表周期性回收
@@ -625,10 +617,9 @@ static int gai_build_cb(pyl_vm* vm, void* ud) {
       api->list_push(vm, e, api->new_str(vm, "", 0));
     api->list_push(vm, e, api->new_str(vm, h, strlen(h)));
     api->list_push(vm, e, api->new_int(vm, prt));
-    api->list_push(vm, out, e);  // e 立即入 out：out 已挂根，无需逐项 pin
+    api->list_push(vm, out, e);  // e 立即入 out：out 已挂根，无需逐项保活
   }
-  api->unpin(vm, ho);
-  if (api->roots_release) api->roots_release(vm, rf);
+  api->roots_release(vm, rf);
   r->out = out;
   return 0;
 }
@@ -726,9 +717,7 @@ static pyl_value f_gethostbyaddr(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
     return pair2(api, vm, PYL_NONE, e);
   }
   freeaddrinfo(res);
-  uint32_t rf = api->roots_mark ? api->roots_mark(vm) : 0;
   l = api->new_list(vm);
-  int hl = api->pin(vm, l);
   api->list_push(vm, l, api->new_str(vm, name, strlen(name)));
   api->list_push(vm, l, api->new_list(vm));
   {
@@ -736,10 +725,7 @@ static pyl_value f_gethostbyaddr(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
     api->list_push(vm, al, api->new_str(vm, addr, strlen(addr)));
     api->list_push(vm, l, al);  // al 立即入 l：l 已挂根
   }
-  pyl_value out = pair2(api, vm, l, 0);
-  api->unpin(vm, hl);
-  if (api->roots_release) api->roots_release(vm, rf);
-  return out;
+  return pair2(api, vm, l, 0);
 }
 
 static pyl_value f_inet_pton(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
@@ -840,7 +826,7 @@ static pyl_value f_select(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nar
   struct timeval tval, *tp = NULL;
   int rc;
   pyl_value rl, wl, xl, out;
-  uint32_t rf = api->roots_mark ? api->roots_mark(vm) : 0;
+  uint32_t rf = api->roots_mark(vm);
   (void)ab; (void)kw; (void)user;
   if (nargs < 4) api->raise(vm, "_socket.select expects (r, w, x, timeout)");
   nr = is_type(api, vm, rv, PYL_T_LIST) ? api->len(vm, rv, NULL) : 0;
@@ -869,7 +855,7 @@ static pyl_value f_select(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nar
 #endif
   if (rc < 0) return pair2(api, vm, PYL_NONE, last_err());
   out = api->new_list(vm);
-  int ho = api->pin(vm, out);  // 顶层结果容器：子列表先入 out 再填充，无需逐个 pin
+  api->roots_push(vm, out);  // 顶层结果容器：子列表先入 out 再填充，无需逐个保活
   rl = api->new_list(vm);
   api->list_push(vm, out, rl);
   wl = api->new_list(vm);
@@ -880,8 +866,7 @@ static pyl_value f_select(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nar
   sel_collect(api, vm, wv, nw, &ws, wl);
   sel_collect(api, vm, xv, nx, &xs, xl);
   api->list_push(vm, out, api->new_int(vm, 0));
-  api->unpin(vm, ho);
-  if (api->roots_release) api->roots_release(vm, rf);
+  api->roots_release(vm, rf);
   return out;
 }
 
@@ -922,7 +907,6 @@ pyl_value pyl_module__socket(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
   (void)ab; (void)nargs; (void)kw; (void)user;
   if (!ensure_init()) api->raise(vm, "_socket: WSAStartup failed");
   pyl_value m = api->new_module(vm, "_socket");
-  int h = api->pin(vm, m);
 
   def_int(api, vm, m, "AF_INET", AF_INET);
   def_int(api, vm, m, "AF_INET6", AF_INET6);
@@ -1010,6 +994,5 @@ pyl_value pyl_module__socket(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
   def_fn(api, vm, m, "select", f_select);
   def_fn(api, vm, m, "error_string", f_error_string);
 
-  api->unpin(vm, h);
   return m;
 }

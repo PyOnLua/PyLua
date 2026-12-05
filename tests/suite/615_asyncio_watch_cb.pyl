@@ -32,6 +32,10 @@ async def main():
             fut.set_result((tok, data))
 
     probe.set_cb(on_ready)
+    # v7：回调经对象 mark 钩子保根（无 pin）——先回收再等事件
+    import gc
+    gc.collect()
+    gc.collect()
     print('arm', probe.arm(a.fileno(), 7101))
     b.sendall(b'hi')
     tok, data = await asyncio.wait_for(fut, 2.0)

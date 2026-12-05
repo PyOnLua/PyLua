@@ -143,7 +143,6 @@ extern "C" pyl_value pyl_module_testcxx(const pyl_ApiV1* api, pyl_vm* vm, uint32
                                         int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)nargs; (void)kw; (void)user;
   pyl_value m = api->new_module(vm, "testcxx");
-  int h = api->pin(vm, m);  // 建模块期间保活；成员创建后立即交付
   api->module_set(vm, m, "abi_version", api->new_function(vm, f_abi, nullptr));
   api->module_set(vm, m, "sum_iter", api->new_function(vm, f_sum_iter, nullptr));
   api->module_set(vm, m, "first", api->new_function(vm, f_first, nullptr));
@@ -151,6 +150,5 @@ extern "C" pyl_value pyl_module_testcxx(const pyl_ApiV1* api, pyl_vm* vm, uint32
   api->module_set(vm, m, "buf_reverse", api->new_function(vm, f_buf_reverse, nullptr));
   api->module_set(vm, m, "rebind_scan", api->new_function(vm, f_rebind_scan, nullptr));
   api->module_set(vm, m, "guard_probe", api->new_function(vm, f_guard_probe, nullptr));
-  api->unpin(vm, h);
   return m;
 }

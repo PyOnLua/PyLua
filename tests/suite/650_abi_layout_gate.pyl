@@ -1,0 +1,8 @@
+# 650_abi_layout_gate — ABI 版本门禁负例：插件声称 v999 > 宿主 7，loadlib 拒绝。
+# v7 布局无签名（§2.2 裁定不引入）；版本号是唯一的加载期防线。
+try:
+    f = loadlib("build/badlayout.pil", "pyl_module_badlayout")
+    print('loaded-unexpected', type(f).__name__)
+except ImportError as e:
+    print('rejected', 'ABI version mismatch' in str(e))
+print('done')

@@ -152,12 +152,12 @@ pyl_value madb_value_decimal(const pyl_ApiV1* api, pyl_vm* vm, const char* s, un
 enum { MADB_ROW_TUPLE = 0, MADB_ROW_DICT = 1, MADB_ROW_NAMED = 2 };
 // 实参 i 是行形状（MADB_ROW_*）；缺省或非整数 → 元组
 int madb_rowtype_arg(const pyl_ApiV1* api, pyl_vm* vm, int nargs, int i);
-// 由 C 数组的列值组行。items 内各值须已 pin（由调用方 unpin）；named_cls 仅命名元组形状用。
-// 不抛错：命名元组构造失败时返回 PYL_UNDEF、*perr 为异常对象，由调用方 unpin 后再抛
+// 由 C 数组的列值组行。items 内各值须已挂根（由调用方释放）；named_cls 仅命名元组形状用。
+// 不抛错：命名元组构造失败时返回 PYL_UNDEF、*perr 为异常对象，由调用方释放根后再抛
 pyl_value madb_assemble_row(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* fields,
                             unsigned int n, const pyl_value* items, int rowtype,
                             pyl_value named_cls, pyl_value* perr);
-// 逐列取值并组行（内部逐列 pin）：fn 取第 i 列的值，NULL 列由 fn 返回 None
+// 逐列取值并组行（内部逐列 roots_push）：fn 取第 i 列的值，NULL 列由 fn 返回 None
 typedef pyl_value (*madb_col_fn)(const pyl_ApiV1*, pyl_vm*, const MadbField*, unsigned int i,
                                  void* ud);
 pyl_value madb_build_row(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* fields,

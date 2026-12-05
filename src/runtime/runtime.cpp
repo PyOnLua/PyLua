@@ -4038,12 +4038,6 @@ void vm_destroy(VM* vm) {
   vm->gc.finals = nullptr;
   vm->alloc_fn(vm->alloc_ud, vm->pauses, 0, 0);
   vm->pauses = nullptr;
-  vm->alloc_fn(vm->alloc_ud, vm->pins, 0, 0);  // ABI 持久 pin 表
-  vm->pins = nullptr;
-  vm->alloc_fn(vm->alloc_ud, vm->pin_free, 0, 0);
-  vm->pin_free = nullptr;
-  vm->alloc_fn(vm->alloc_ud, vm->pin_scope, 0, 0);
-  vm->pin_scope = nullptr;
   if (vm->gc.guard_snap) {
     vm->alloc_fn(vm->alloc_ud, (void*)vm->gc.guard_snap, 0, 0);
     vm->gc.guard_snap = nullptr;

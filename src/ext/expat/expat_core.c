@@ -44,11 +44,9 @@ static int get_handler(ParseCtx* c, const char* name, pyl_value* out) {
   int err = 0;
   const pyl_ApiV1* api = c->api;
   pyl_vm* vm = c->vm;
-  uint32_t rf = api->roots_mark ? api->roots_mark(vm) : 0;
+  // dict 查找（str 键）无用户代码 / 无 GC 安全点：key 与结果都不需挂根
   pyl_value key = api->new_str(vm, name, strlen(name));
-  api->pin(vm, key);  // key 跨 getitem（dict 查找无用户代码，但按精确根契约挂根）
   pyl_value v = api->getitem(vm, c->handlers, key, &err);
-  if (api->roots_release) api->roots_release(vm, rf);
   if (err) return 0;
   if (v == PYL_NONE || v == PYL_UNDEF) return 0;
   *out = v;
@@ -61,11 +59,9 @@ static int call_handler(ParseCtx* c, const char* name, const pyl_value* args, in
   if (c->failed) return 0;
   const pyl_ApiV1* api = c->api;
   pyl_vm* vm = c->vm;
-  uint32_t rf = api->roots_mark ? api->roots_mark(vm) : 0;
-  for (int i = 0; i < n; i++) api->pin(vm, args[i]);  // 实参跨 get_handler/pcall
+  // pcall 入口把 fn/实参压栈成根，无需逐个挂根
   int found = get_handler(c, name, &fn);
   if (found) api->pcall(vm, fn, args, n, &err);
-  if (api->roots_release) api->roots_release(vm, rf);
   if (!found) return 0;
   if (err) {
     c->failed = 1;
@@ -600,7 +596,6 @@ int pyl_abi_version(void) { return PYL_ABI_VERSION; }
 pyl_value pyl_module_pyexpat(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                              pyl_kw* kw, void* user) {
   pyl_value m = api->new_module(vm, "pyexpat");
-  int h = api->pin(vm, m);
   (void)ab; (void)nargs; (void)kw; (void)user;
   api->module_set(vm, m, "new_parser", api->new_function(vm, f_new_parser, NULL));
   api->module_set(vm, m, "XML_PARAM_ENTITY_PARSING_NEVER", api->new_int(vm, XML_PARAM_ENTITY_PARSING_NEVER));
@@ -608,6 +603,5 @@ pyl_value pyl_module_pyexpat(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
                   api->new_int(vm, XML_PARAM_ENTITY_PARSING_UNLESS_STANDALONE));
   api->module_set(vm, m, "XML_PARAM_ENTITY_PARSING_ALWAYS",
                   api->new_int(vm, XML_PARAM_ENTITY_PARSING_ALWAYS));
-  api->unpin(vm, h);
   return m;
 }

@@ -976,11 +976,13 @@ static void invoke_ext_cb(VM& vm, pyl_cfun_t fn, void* user, pyl_value payload,
   CallInfo* volatile ci0 = vm.co->ci;
   uint32_t volatile top0 = ab + 1;
   uint32_t volatile entry_roots_n = vm.co->roots_n;
+  uint32_t volatile save_floor = vm.ext_roots_floor;
   uint32_t volatile pause_d0 = vm.pause_n;
   vm.recover = &jb;
   if (setjmp(jb)) {
     pyl_gc_pause_land(vm, pause_d0);  // 落点第一句：作废被抛弃帧里的 GcPause 登记
     pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0);
+    vm.ext_roots_floor = save_floor;
     vm.ext_self = save_self;
     vm.ext_args_base = save_base;
     vm.ext_nargs = save_n;
@@ -988,8 +990,10 @@ static void invoke_ext_cb(VM& vm, pyl_cfun_t fn, void* user, pyl_value payload,
     stack_shrink_top(vm.co, ab);
     pyl_throw(vm, vm.err);
   }
+  vm.ext_roots_floor = entry_roots_n;
   fn(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, ab, 1, nullptr, user);
   vm.recover = saved;
+  vm.ext_roots_floor = save_floor;
   vm.ext_self = save_self;
   vm.ext_args_base = save_base;
   vm.ext_nargs = save_n;
@@ -1203,6 +1207,19 @@ int pyl_aio_running(VM& vm) { return vm.aio_loop_running ? 1 : 0; }
 
 // v6：在事件循环线程执行 aio_post 排队的回调（_run_once 每轮顶部调用）。
 // 逐条从队列弹出执行（不建本地容器——回调抛错时不会跳过容器析构）。
+// GC 标记期枚举 aio_post 队列（owner 线程 STW）。回调只准 gc_mark_value，禁分配/禁 VM api；
+// 与 pyl_aio_post / drain / release_owner 共用 w->m，锁内只做纯枚举。
+void pyl_aio_mark_posts(VM& vm, void (*cb)(void* ud, Value v), void* ud) {
+  if (!cb) return;
+  AioState* sp = (AioState*)vm.aio_state;
+  if (!sp || !sp->wake) return;
+  AioWake* w = sp->wake;
+  std::lock_guard<std::mutex> g(w->m);
+  if (w->closed) return;
+  for (const AioPost& p : w->posts)
+    if (p.payload != PYL_UNDEF) cb(ud, (Value)p.payload);
+}
+
 int pyl_aio_drain_posts(VM& vm) {
   AioState* sp = (AioState*)vm.aio_state;
   if (!sp || !sp->wake) return 0;
