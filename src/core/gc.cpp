@@ -240,6 +240,13 @@ static void gc_trav_type(VM& vm, GCObject* o) {
     if (t->bases[i]) gc_mark_value(vm, v_ptrv(t->bases[i]));
   // M-4：子类弱引用表——强标 List 与 WeakRef 对象本身（WeakRef.trav 不追 referent，弱语义保持：死子类可回收）
   if (t->subclasses_wrefs) gc_mark_value(vm, v_ptrv(t->subclasses_wrefs));
+  // per-Type 属性缓存：name/value/owner 都是 GC 引用（负缓存 value VAL_UNDEF 非指针；槽本身按值内联）
+  for (int i = 0; i < TYPE_ATTR_CACHE_SLOTS; i++) {
+    TypeAttrCacheEntry& ce = t->attr_cache[i];
+    if (ce.name) gc_mark_value(vm, v_ptrv(ce.name));
+    if (v_is_ptr(ce.value)) gc_mark_value(vm, ce.value);
+    if (ce.owner) gc_mark_value(vm, v_ptrv(ce.owner));
+  }
 }
 static void gc_trav_instance(VM& vm, GCObject* o) {
   Instance* in = (Instance*)o;

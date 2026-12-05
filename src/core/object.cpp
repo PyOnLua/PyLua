@@ -2242,26 +2242,47 @@ const char* pyl_type_name(VM& vm, Value v) {
 }
 
 // ---------------- 类属性查找 ----
-Value type_find_attr(VM& vm, Type* t, Str* name) {
+// per-Type 直接映射缓存（pyl.h TypeAttrCacheEntry）：name 指针 + type_dict_epoch 双校验。
+// 命中/负缓存都省掉 MRO 逐类 dict_get_str；epoch 由 type_setattr_default/type_delattr_default/
+// __annotations__ 缓存点全局递增，任何类字典变动都会让全部槽自然作废（无需逐 Type 清理）。
+// 注意：str_hash_lazy 只算字符串哈希，不跑用户代码——缓存填充无重入风险。
+static inline TypeAttrCacheEntry* type_attr_slot(Type* t, Str* name) {
+  return &t->attr_cache[str_hash_lazy(name) & (TYPE_ATTR_CACHE_SLOTS - 1)];
+}
+
+static Value type_find_attr_cached(VM& vm, Type* t, Str* name, Type** owner_out) {
+  uint32_t ep = vm.type_dict_epoch;
+  TypeAttrCacheEntry* ce = type_attr_slot(t, name);
+  if (ep && ce->name == name && ce->epoch == ep) {  // 命中（含负缓存 value==VAL_UNDEF）
+    if (owner_out) *owner_out = ce->owner;
+    return ce->value;
+  }
+  Value out = VAL_UNDEF;
+  Type* owner = nullptr;
   for (uint32_t i = 0; i < t->nmro; i++) {
     Dict* d = t->mro[i]->dict;
     if (!d) continue;
-    Value out;
-    if (dict_get_str(vm, d, name, &out)) return out;
+    if (dict_get_str(vm, d, name, &out)) { owner = t->mro[i]; break; }
   }
-  return VAL_UNDEF;
+  if (ep) {  // epoch 0 = 启动窗（类型字典还在直写）：不落缓存，防无 bump 的陈旧项
+    ce->name = name;
+    ce->value = out;
+    ce->owner = owner;
+    ce->epoch = ep;
+    gc_barrier(vm, (GCObject*)t, out);  // 缓存持有 GC 引用（值本已在类字典里可达，纯防御）
+  }
+  if (owner_out) *owner_out = owner;
+  return out;
+}
+
+Value type_find_attr(VM& vm, Type* t, Str* name) {
+  return type_find_attr_cached(vm, t, name, nullptr);
 }
 
 // 带"定义者类"的 MRO 属性查找：owner 收命中类——实例级 __setattr__/__delattr__ 分派以
 // "owner == object_type" 判定自带原生（通用语义）与用户自定义的边界（见 pyl_type_custom_hook）
 static Value type_find_attr_owner(VM& vm, Type* t, Str* name, Type** owner) {
-  for (uint32_t i = 0; i < t->nmro; i++) {
-    Dict* d = t->mro[i]->dict;
-    if (!d) continue;
-    Value out;
-    if (dict_get_str(vm, d, name, &out)) { *owner = t->mro[i]; return out; }
-  }
-  return VAL_UNDEF;
+  return type_find_attr_cached(vm, t, name, owner);
 }
 
 // 类型 MRO 上是否自定义了具名实例钩子（__setattr__/__delattr__）：
