@@ -1,0 +1,14 @@
+# 641_generator_roots — 生成器内联 resume 中 try 捕获异常后，被抛弃路径的 pin 不得累积。
+import gc
+
+
+def gen():
+    for i in range(2000):
+        try:
+            _ = {} + []
+        except TypeError:
+            pass
+    yield gc.stats()['roots']
+
+
+print(next(gen()))
