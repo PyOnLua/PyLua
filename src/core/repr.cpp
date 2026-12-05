@@ -6,6 +6,27 @@ namespace pyl {
 
 static Str* repr_impl(VM& vm, Value v, int depth);
 
+// Unicode 可打印性近似（CPython str_repr 的 Py_UNICODE_ISPRINTABLE）：
+// 只转义 Cc/Cf/Cs/Co/Cn/Zl/Zp/Zs（空格例外）。本仓无完整 Unicode 类别表，
+// 这里覆盖控制字符、格式字符、代理、私用区、非字符与常见空白分隔符；
+// 其余非 ASCII（字母/汉字/emoji）按可打印直书。
+static bool uni_printable(uint32_t cp) {
+  if (cp < 0x7F) return cp >= 0x20;
+  if (cp <= 0x9F) return false;                  // C1 控制
+  if (cp == 0xA0 || cp == 0xAD) return false;    // NBSP / soft hyphen（Zs/Cf）
+  if (cp == 0x1680) return false;
+  if (cp >= 0x2000 && cp <= 0x200F) return false;  // 各类空格 + ZW 系列
+  if (cp >= 0x2028 && cp <= 0x202F) return false;  // Zl/Zp/空格/双向控制
+  if (cp >= 0x205F && cp <= 0x2064) return false;
+  if (cp >= 0x2066 && cp <= 0x206F) return false;
+  if (cp == 0x3000 || cp == 0xFEFF) return false;
+  if (cp >= 0xD800 && cp <= 0xDFFF) return false;  // 代理
+  if (cp >= 0xE000 && cp <= 0xF8FF) return false;  // 私用区
+  if (cp >= 0xFDD0 && cp <= 0xFDEF) return false;  // 非字符
+  if ((cp & 0xFFFE) == 0xFFFE) return false;       // 每平面末两位非字符
+  return true;
+}
+
 static Str* str_escape(VM& vm, Str* s) {
   char q = '\'';
   bool has_sq = false, has_dq = false;
@@ -18,17 +39,37 @@ static Str* str_escape(VM& vm, Str* s) {
   sb.init();
   SbGuard sbg(vm, sb);
   sb.putc1(vm, q);
-  for (uint32_t i = 0; i < s->len; i++) {
+  for (uint32_t i = 0; i < s->len;) {
     unsigned char c = (unsigned char)s->data[i];
-    switch (c) {
-      case '\n': sb.put(vm, "\\n", 2); break;
-      case '\t': sb.put(vm, "\\t", 2); break;
-      case '\r': sb.put(vm, "\\r", 2); break;
-      case '\\': sb.put(vm, "\\\\", 2); break;
-      default:
-        if (c == (unsigned char)q) { sb.putc1(vm, '\\'); sb.putc1(vm, (char)c); }
-        else if (c < 0x20 || c == 0x7F) sb.printfmt(vm, "\\x%02x", c);
-        else sb.putc1(vm, (char)c);
+    if (c < 0x80) {
+      i++;
+      switch (c) {
+        case '\n': sb.put(vm, "\\n", 2); break;
+        case '\t': sb.put(vm, "\\t", 2); break;
+        case '\r': sb.put(vm, "\\r", 2); break;
+        case '\\': sb.put(vm, "\\\\", 2); break;
+        default:
+          if (c == (unsigned char)q) { sb.putc1(vm, '\\'); sb.putc1(vm, (char)c); }
+          else if (c < 0x20 || c == 0x7F) sb.printfmt(vm, "\\x%02x", c);
+          else sb.putc1(vm, (char)c);
+      }
+      continue;
+    }
+    uint32_t adv = 1, cp = pyl_utf8_get((const uint8_t*)s->data + i, s->len - i, &adv);
+    if (cp == 0xFFFD && adv == 1) {  // 非法 UTF-8（str 不变量破口）：按原字节转义，不伪造成 U+FFFD
+      sb.printfmt(vm, "\\x%02x", c);
+      i++;
+      continue;
+    }
+    i += adv;
+    if (uni_printable(cp)) {
+      sb.put(vm, s->data + (i - adv), adv);
+    } else if (cp <= 0xFF) {
+      sb.printfmt(vm, "\\x%02x", cp);
+    } else if (cp <= 0xFFFF) {
+      sb.printfmt(vm, "\\u%04x", cp);
+    } else {
+      sb.printfmt(vm, "\\U%08x", cp);
     }
   }
   sb.putc1(vm, q);

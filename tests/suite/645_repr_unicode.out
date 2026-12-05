@@ -1,0 +1,14 @@
+'\x00\x1f\x7f'
+'\x80\x9f\xa0\xad'
+'\u1680\u2000\u200b\u2028\u2029\u3000\ufeff'
+'\ue000\ufdd0\ufffe\uffff'
+'中é😀'
+'a\'b"c'
+'"quoted"'
+"'single'"
+'line\n\ttab\r\\'
+''
+['中', '\x00']
+{'é': '\u2028'}
+True
+'😀'
