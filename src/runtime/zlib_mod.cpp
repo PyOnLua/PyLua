@@ -214,7 +214,7 @@ static Value zn_compress(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     mz_ulong ol = cap;
     int rc = mz_compress2(buf, &ol, d, dn, lvl);
     if (rc != MZ_OK) zthrow(vm, "compress failed (rc=%d)", rc);  // rb 负责 free
-    if ((uint64_t)ol > 0xFFFFFFFFull) zthrow(vm, "compressed output too large");
+    if ((uint32_t)ol != ol) zthrow(vm, "compressed output too large");  // mz_ulong 宽度随平台
     Value v = v_ptrv(pyl_new_bytes(vm, buf, (uint32_t)ol));
     free(buf);
     buf = nullptr;
