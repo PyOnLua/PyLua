@@ -185,7 +185,7 @@ struct RParser {
     if (peekc() != '|') { out_seq = std::move(first); return true; }
     RNode alt_n(RNode::ALT);
     alt_n.kids.push_back(std::move(first));
-    while (eat('|')) {  // nokeep: 正则编译器不跑用户代码（分类器保守判重入）
+    while (eat('|')) {  // nogc: 正则编译器不跑用户代码（分类器保守判重入）
       RNode b(RNode::SEQ);
       if (!seq(b)) return false;
       alt_n.kids.push_back(std::move(b));
@@ -195,7 +195,7 @@ struct RParser {
   }
 
   bool seq(RNode& out_seq) {
-    while (ok) {  // nokeep: 正则编译器不跑用户代码（分类器保守判重入）
+    while (ok) {  // nogc: 正则编译器不跑用户代码（分类器保守判重入）
       int c = peekc();
       if (c == -1 || c == '|' || c == ')') return true;
       if (!repeat(out_seq)) return false;
@@ -826,12 +826,12 @@ struct REmitter {
       case RNode::WB: emit(R_WB); return;
       case RNode::NWB: emit(R_NWB); return;
       case RNode::SEQ:
-        // nokeep: 正则编译器不跑用户代码（分类器保守判重入）
+        // nogc: 正则编译器不跑用户代码（分类器保守判重入）
         for (auto& k : nd.kids) node(k);
         return;
       case RNode::ALT: {  // 链式：b1 / SPLIT(b2,next) / b2 …
         size_t wm = pending_jmps.size();
-        for (size_t i = 0; i + 1 < nd.kids.size(); i++) {  // nokeep: 正则编译器不跑用户代码（分类器保守判重入）
+        for (size_t i = 0; i + 1 < nd.kids.size(); i++) {  // nogc: 正则编译器不跑用户代码（分类器保守判重入）
           uint32_t sp = emit(R_SPLIT);
           if (!ok) return;
           uint32_t b1 = (uint32_t)prog.code_op.size();
@@ -884,7 +884,7 @@ struct REmitter {
       }
       case RNode::REPEAT: {
         const RNode& child = nd.kids[0];
-        for (uint32_t i = 0; i < nd.mn; i++) node(child);  // nokeep: 同上，正则编译器不跑用户代码
+        for (uint32_t i = 0; i < nd.mn; i++) node(child);  // nogc: 同上，正则编译器不跑用户代码
         if (nd.mx == 0xFFFFFFFFu) {  // 星形循环
           if (is_single_atom(child)) { emit_rep_star(child, nd.lazy, 0, false); return; }
           // (a)+ / (a)*：量词作用于"组内只有一个单字符原子"的捕获组——每轮迭代组重新执行、记最后一次迭代。
@@ -912,7 +912,7 @@ struct REmitter {
           if (nd.lazy) { prog.code_x[sp] = outp; prog.code_y[sp] = body; }
           else { prog.code_x[sp] = body; prog.code_y[sp] = outp; }
         } else {  // 可选份链
-          for (uint32_t i = nd.mn; i < nd.mx; i++) {  // nokeep: 正则编译器不跑用户代码（分类器保守判重入）
+          for (uint32_t i = nd.mn; i < nd.mx; i++) {  // nogc: 正则编译器不跑用户代码（分类器保守判重入）
             uint32_t sp = emit(R_SPLIT);
             if (!ok) return;
             uint32_t body = (uint32_t)prog.code_op.size();
@@ -1139,7 +1139,7 @@ static bool rex_look(RexCtx& c, uint32_t pc, uint32_t sp) {
         st_end = 0;  // 空区间：不可能匹配
       }
     }
-    for (uint32_t st = st_begin; st <= st_end && !m; st++) {  // nokeep: 执行器不分配 GC 对象（caps 为 C 数组）
+    for (uint32_t st = st_begin; st <= st_end && !m; st++) {  // nogc: 执行器不分配 GC 对象（caps 为 C 数组）
       int32_t snap2_inl[512];
       LookSnap snap2(*c.vm, ncap, snap2_inl);
       for (uint32_t i = 0; i < ncap; i++) snap2.p[i] = c.caps[i];
@@ -1170,7 +1170,7 @@ static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {
               "regex backtrack/depth limit exceeded (pathological pattern?)");
   }
   const RegexProg& prog = *c.prog;
-  while (true) {  // nokeep: 执行器不分配 GC 对象（caps 为 C 数组）
+  while (true) {  // nogc: 执行器不分配 GC 对象（caps 为 C 数组）
     const uint8_t op = prog.code_op[pc];
     switch (op) {
       case R_CHAR:
@@ -1289,7 +1289,7 @@ static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {
         // 外层捕获组（0 = 无）。
         const uint32_t g = y & 0xFFFFu;
         const int32_t old0 = g ? c.caps[2 * g] : 0, old1 = g ? c.caps[2 * g + 1] : 0;
-        for (uint32_t t = 0; t <= kmax; t++) {  // nokeep: 执行器不分配 GC 对象（caps 为 C 数组）
+        for (uint32_t t = 0; t <= kmax; t++) {  // nogc: 执行器不分配 GC 对象（caps 为 C 数组）
           const uint32_t k = (y & (1u << 16)) ? t : kmax - t;  // 惰性：短优先；贪婪：长优先
           if (g) {
             if (k > 0) {
@@ -1357,7 +1357,7 @@ static bool re_search_from(VM& vm, const RegexProg& prog, const SubjV& s, uint32
   if (!prog.per_start_reset)
     ctx.step_total = RE_STEP_LIMIT + RE_STEP_PER_POS * (uint64_t)(limit - start + 1);
   uint32_t pos = start;
-  while (pos <= limit) {  // nokeep: 执行器不分配 GC 对象（caps 为 C 数组）
+  while (pos <= limit) {  // nogc: 执行器不分配 GC 对象（caps 为 C 数组）
     if (!anchored) {
       if (plen) {
         int64_t r = strfind::fastsearch(s.p + pos, (int64_t)(s.n - pos), (const char*)prog.prefix.data(),
@@ -1476,7 +1476,7 @@ static void re_iter_all(VM& vm, Regex* re, const SubjV& sv, const F& fn) {
   CxxGuard<std::vector<int32_t>> gcaps(vm, &caps);
   uint32_t pos = 0;
   while (pos <= sv.n) {
-    // 保活表释放点：一个匹配一轮——回调里建的 Match 对象与回调产物在轮末放掉
+    // 一个匹配一轮——回调里建的 Match 对象与回调产物由调用方 RootScope 槽在轮末覆盖/释放
     if (!re_search_from(vm, *prog, sv, pos, caps.data())) break;
     uint32_t m0 = (uint32_t)caps[0];
     uint32_t m1 = caps[1] >= (int32_t)m0 ? (uint32_t)caps[1] : m0;
@@ -1854,7 +1854,7 @@ static Value mm_group(VM& vm, uint32_t args_base, int nargs, Dict*) {
     return gv == VAL_UNDEF ? VAL_NONE : gv;
   }
   // 多索引 → tuple
-  List* t = pyl_new_list(vm);
+  Rooted<List*> t(vm, pyl_new_list(vm));
   for (int i = 1; i < nargs; i++) {
     uint32_t gi;
     if (!match_group_index(vm, m, ARG(i), &gi)) return VAL_NONE;

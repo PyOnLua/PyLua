@@ -892,7 +892,7 @@ void   dec_ctx_setattr(VM& vm, DecCtx* c, Str* name, Value v);
 Value  dec_ctx_construct(VM& vm, uint32_t args_base, int nargs, Dict* kw);
 Value  dec_round_builtin(VM& vm, Value d, int64_t nd, bool has_nd);
 
-// _tmp 构造函数：同名函数创建即入保活表，_tmp 版本不入表。
+// 容器构造：全部返回【未根】对象；调用方必须立即写回栈槽/容器，或显式 Rooted/PinGuard 后再跨 safepoint。
 List*   pyl_new_list(VM& vm);
 List*   pyl_new_list_tmp(VM& vm);
 void    list_push(VM& vm, List* l, Value v);

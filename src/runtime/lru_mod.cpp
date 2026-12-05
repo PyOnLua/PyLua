@@ -38,7 +38,7 @@ void lru_link_tail(LruCache* c, int32_t s) {
   c->tail = s;
 }
 
-// 键构造（调用方已确保 key 元组入保活表——跨 map 插入的分配窗）
+// 键构造（调用方用 PinGuard 挂根——跨 map 插入的分配窗）
 Value lru_make_key(VM& vm, uint32_t args_base, int nargs, Dict* kw, bool typed) {
   uint32_t nkw = (kw && kw->elive) ? kw->elive : 0;
   uint32_t extra = typed ? (uint32_t)nargs + nkw : 0;  // CPython：args 与 kw 值的类型都入键

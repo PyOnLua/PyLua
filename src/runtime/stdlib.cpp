@@ -1507,10 +1507,10 @@ static Value json_from_yy(VM& vm, yyjson_val* node, int depth) {
     case YYJSON_TYPE_STR:
       return v_ptrv(pyl_str_new(vm, yyjson_get_str(node), yyjson_get_len(node), false));
     case YYJSON_TYPE_ARR: {
-      List* l = pyl_new_list(vm);
+      Rooted<List*> l(vm, pyl_new_list(vm));
       size_t n = yyjson_arr_size(node);
       yyjson_val* it = yyjson_arr_get_first(node);
-      for (size_t k = 0; k < n && it; k++) {  // nokeep: 不跑用户代码；产物即结果，随父容器可达
+      for (size_t k = 0; k < n && it; k++) {  // nogc: 不跑用户代码；产物即结果，随父容器可达
         list_push(vm, l, json_from_yy(vm, it, depth + 1));
         it = unsafe_yyjson_get_next(it);
       }
@@ -1521,7 +1521,7 @@ static Value json_from_yy(VM& vm, yyjson_val* node, int depth) {
       yyjson_obj_iter it;
       yyjson_obj_iter_init(node, &it);
       yyjson_val* key = nullptr;  // R12：规范 §8 创建即 nullptr
-      while ((key = yyjson_obj_iter_next(&it))) {  // nokeep: 不跑用户代码；产物即结果，随父容器可达
+      while ((key = yyjson_obj_iter_next(&it))) {  // nogc: 不跑用户代码；产物即结果，随父容器可达
         // 键串跨递归 json_from_yy 保活（守卫形态；原"钉后从槽读回"改为直接持有）
         Rooted<Str*> rk(vm, pyl_str_new(vm, yyjson_get_str(key), yyjson_get_len(key), false));
         Value v = json_from_yy(vm, yyjson_obj_iter_get_val(key), depth + 1);
@@ -2110,7 +2110,7 @@ static Value os_listdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Rooted<List*> l(vm, pyl_new_list(vm));
   std::vector<std::string> names;  // 目录句柄存活期间不产生 GC 对象 → 先收集再入表
   CxxGuard<std::vector<std::string>> gnames(vm, &names);  // 入表分配可 longjmp（名单可达 MB 级）
-  for (fs::directory_iterator it(fp, ec), end; !ec && it != end; it.increment(ec)) {  // nokeep: 只做路径转码并建串，建出的串随即入列表
+  for (fs::directory_iterator it(fp, ec), end; !ec && it != end; it.increment(ec)) {  // nogc: 只做路径转码并建串，建出的串随即入列表
 #ifdef _WIN32
     names.push_back(wide_result_u8(it->path().filename().wstring()));
 #else
@@ -2958,7 +2958,7 @@ void rt_register_stdlib(VM& vm) {
 #else
   dict_set_str(vm, sys->globals, pyl_str_c(vm, "platform"), v_ptrv(pyl_str_c(vm, "linux")));
 #endif
-  // maxsize 超 int48 走堆 Int64（pyl_int 分配）——到入表之间只有分配，不是 GC 点
+  // maxsize 超 int48 走堆 Int64（pyl_int 分配）——到挂根之间只有分配，不是 GC 点
   dict_set_str(vm, sys->globals, pyl_str_c(vm, "maxsize"),
                pyl_int(vm, (int64_t)9223372036854775807LL));
   {
@@ -3053,7 +3053,7 @@ void rt_register_stdlib(VM& vm) {
         "_thread", "concurrent", "multiprocessing", "ipaddress", "socketserver", "sqlite3",
         "dbm", "shelve", "bz2", "lzma", "tarfile", "ssl", "urllib", "http", "email", "xml",
         "tkinter", "turtle", "curses", "venv", "pip", "ensurepip"};
-    Set* rs = pyl_new_set(vm, false);  // nokeep: gc_alloc 入保活表；set_add_str 循环内不被截断
+    Set* rs = pyl_new_set(vm, false);  // nogc: rs 未根，但 set_add_str 不重入、循环内无 safepoint
     for (const char* nm : NAMES) set_add_str(vm, rs, pyl_str_c(vm, nm));
     Set* sset = rs;
     sset->frozen = 1;  // 填充后冻结（set_add_str 拒绝写入冻结表）

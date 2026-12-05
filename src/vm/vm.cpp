@@ -910,13 +910,13 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
     Value vo;
     switch (op) {
       case OP_BOR:
-        for (uint32_t i = 0; i < x->items->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
+        for (uint32_t i = 0; i < x->items->esize; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
           Value k = x->items->entries[i].k;
           if (k == VAL_UNDEF) continue;
           PinGuard pk(vm, k);
           dict_set(vm, out->items, k, VAL_NONE);
         }
-        for (uint32_t i = 0; i < y->items->esize; i++) {  // nokeep: 同上
+        for (uint32_t i = 0; i < y->items->esize; i++) {  // nogc: 同上
           Value k = y->items->entries[i].k;
           if (k == VAL_UNDEF) continue;
           PinGuard pk(vm, k);
@@ -924,7 +924,7 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
         }
         break;
       case OP_BAND:
-        for (uint32_t i = 0; i < x->items->esize; i++) {  // nokeep: 每轮只调 dict_get，本轮不产出对象
+        for (uint32_t i = 0; i < x->items->esize; i++) {  // nogc: 每轮只调 dict_get，本轮不产出对象
           Value k = x->items->entries[i].k;
           if (k == VAL_UNDEF) continue;
           PinGuard pk(vm, k);
@@ -932,7 +932,7 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
         }
         break;
       case OP_SUB:
-        for (uint32_t i = 0; i < x->items->esize; i++) {  // nokeep: 每轮只调 dict_get，本轮不产出对象
+        for (uint32_t i = 0; i < x->items->esize; i++) {  // nogc: 每轮只调 dict_get，本轮不产出对象
           Value k = x->items->entries[i].k;
           if (k == VAL_UNDEF) continue;
           PinGuard pk(vm, k);
@@ -940,13 +940,13 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
         }
         break;
       case OP_BXOR:
-        for (uint32_t i = 0; i < x->items->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
+        for (uint32_t i = 0; i < x->items->esize; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
           Value k = x->items->entries[i].k;
           if (k == VAL_UNDEF) continue;
           PinGuard pk(vm, k);
           if (!dict_get(vm, y->items, k, &vo)) dict_set(vm, out->items, k, VAL_NONE);
         }
-        for (uint32_t i = 0; i < y->items->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
+        for (uint32_t i = 0; i < y->items->esize; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
           Value k = y->items->entries[i].k;
           if (k == VAL_UNDEF) continue;
           PinGuard pk(vm, k);
@@ -964,14 +964,14 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
     PinGuard pa(vm, a);
     PinGuard pb(vm, b);
     Rooted<Dict*> out(vm, pyl_new_dict(vm));
-    for (uint32_t i = 0; i < x->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
+    for (uint32_t i = 0; i < x->esize; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
       if (x->entries[i].k == VAL_UNDEF) continue;
       Value k = x->entries[i].k, v = x->entries[i].v;  // 键、值钉住再进 dict_set（同上）
       PinGuard pk(vm, k);
       PinGuard pv(vm, v);
       dict_set(vm, out, k, v);
     }
-    for (uint32_t i = 0; i < y->esize; i++) {  // nokeep: 同上
+    for (uint32_t i = 0; i < y->esize; i++) {  // nogc: 同上
       if (y->entries[i].k == VAL_UNDEF) continue;
       Value k = y->entries[i].k, v = y->entries[i].v;
       PinGuard pk(vm, k);
@@ -1318,7 +1318,7 @@ static Upvalue* find_open_upval(VM& vm, uint32_t slot_idx) {
   Upvalue** link = &vm.open_upvals;
   while (*link && (*link)->slot > slot) link = &(*link)->next_open;
   if (*link && (*link)->slot == slot) return *link;
-  // 开放 upvalue 随即挂进 open_upvals 链（链是根），其间没有 GC 点——不入保活表
+  // 开放 upvalue 随即挂进 open_upvals 链（链是根），其间没有 GC 点——不入根
   Upvalue* u = (Upvalue*)gc_alloc_tmp(vm, T_UPVAL, sizeof(Upvalue));
   u->closed = VAL_NONE;
   slot = vm.co->stack + slot_idx;  // 分配后重取（稳健写法，见函数头注）
@@ -1443,7 +1443,7 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
                   p->qualname ? p->qualname->data : (p->name ? p->name->data : "<function>"), joined);
       }
     }
-    for (uint32_t i = 0; i < kw->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
+    for (uint32_t i = 0; i < kw->esize; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
       if (kw->entries[i].k == VAL_UNDEF) continue;
       Value kk = kw->entries[i].k, vv = kw->entries[i].v;
       if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
@@ -1483,7 +1483,7 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
   }
   // 默认值求值放在 kw 绑定之后：关键字实参覆盖的参数不再多跑默认 thunk，且晚绑定默认可引用按关键字传入的前置形参
   if (ndef > 0) {
-    for (uint32_t i = np; i < params; i++) {  // nokeep: 每轮至多一个缺省值（形参个数为界），求出的值随即写入栈槽
+    for (uint32_t i = np; i < params; i++) {  // nogc: 每轮至多一个缺省值（形参个数为界），求出的值随即写入栈槽
       if (co->stack[fb + i] != VAL_UNDEF) continue;
       if (i >= params - ndef) {
         Value dv = fn->defaults->items[i - (params - ndef)];
@@ -1498,7 +1498,7 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
     int64_t m;
     if (v_as_int64(vm, fn->kw_defaults->items[0], &m)) kwmask = (uint32_t)m;
     uint32_t dpos = 1;
-    for (uint32_t j = 0; j < nkw; j++) {  // nokeep: 每轮至多一个缺省值（形参个数为界），求出的值随即写入栈槽
+    for (uint32_t j = 0; j < nkw; j++) {  // nogc: 每轮至多一个缺省值（形参个数为界），求出的值随即写入栈槽
       if (j < 32 && ((kwmask >> j) & 1u)) {
         if (co->stack[fb + firstfree + j] == VAL_UNDEF) {
           Value dv = dpos < fn->kw_defaults->size ? fn->kw_defaults->items[dpos] : VAL_NONE;
@@ -1865,7 +1865,7 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
         if (v_is_ptr(a0) && v_ptr(a0)->tt == T_DICT) {
           Dict* src = (Dict*)v_ptr(a0);
           PinGuard ps(vm, a0);  // 键可能是实例：dict_set 跑 __hash__ / __eq__，期间源字典须保活
-          for (uint32_t i = 0; i < src->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
+          for (uint32_t i = 0; i < src->esize; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
             if (src->entries[i].k == VAL_UNDEF) continue;
             // 键、值先按位拷出并钉住（dict_set 可重入：用户 __hash__ 可能改写源字典）
             Value k = src->entries[i].k, v = src->entries[i].v;
@@ -1892,7 +1892,7 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
         }
       }
       if (kw) {
-        for (uint32_t i = 0; i < kw->esize; i++) {  // nokeep: 每轮只调 dict_set（键为 str，不重入）
+        for (uint32_t i = 0; i < kw->esize; i++) {  // nogc: 每轮只调 dict_set（键为 str，不重入）
           if (kw->entries[i].k == VAL_UNDEF) continue;
           Value kk = kw->entries[i].k, vv = kw->entries[i].v;
           if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
@@ -2033,7 +2033,7 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw, uint32_t
     case T_FUNCTION: {
       Function* fn = (Function*)o;
       if (fn->p->flags & PF_GENERATOR) {  // 生成器：创建即挂起，不执行
-        // 以下 la / g 建出即写回栈槽（g 引用 la），其间只有分配——不入保活表（_tmp）
+        // 以下 la / g 建出即写回栈槽（g 引用 la），其间只有分配——不入根（_tmp）
         List* la = pyl_new_list_tmp(vm);
         // la 到被 g->gen_args 接住之前只有 push/pyl_new_coroutine 的分配——不是 GC 点
         for (uint32_t i = 0; i < nargs; i++) list_push(vm, la, co->stack[func_idx + 1 + i]);
@@ -2191,7 +2191,7 @@ static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** ba
                         Proto** proto_io, Instruction** pc_io) {
   // 【隐式不变量声明】下方沿途使用/尾端写出的 ci->base 派生裸指针（base）跨 vm.tb.printfmt / dict_set(__traceback__) 等调用后仍有效，依赖两条全局事实：(a) stack_shrink_memory 未启用（GC 期间栈只涨不缩——gc.cpp 挂起注释）；(b) 窗口内无用户代码可跑。任一事实被未来变更打破时，此处须改为恒稳 ci 重取。
   bool tb_echoed = false;  // 仅最内帧回显源码行（错误点）
-  // nokeep: 本循环只做异常表查找/诊断文件读取/字典写入，不执行脚本代码
+  // nogc: 本循环只做异常表查找/诊断文件读取/字典写入，不执行脚本代码
   for (;;) {
     CallInfo* ci = vm.co->ci;
     if (ci == entry_ci) return false;  // 本层 execute 责任边界
@@ -2261,7 +2261,7 @@ static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** ba
           }
           vm.err_pending = 0;
           vm.tb.len = 0;  // 被捕获：丢弃已收集回溯
-          mon_exception_handled(vm, ci, tb->handler);  // nokeep: 紧随 return true，无下一轮迭代
+          mon_exception_handled(vm, ci, tb->handler);  // nogc: 紧随 return true，无下一轮迭代
           *ci_io = ci; *base_io = ci->base; *proto_io = p; *pc_io = p->code + tb->handler;
           return true;
         }
@@ -2690,7 +2690,7 @@ enter_loop:;
           ic->key2 == (uintptr_t)name && ic->ver1 == ver_type &&
           ic->ver2 == ver_attrs &&
           inst_attrs_miss_str(vm, obj, name)) {
-        // 绑定方法建出即写回寄存器，其间没有 GC 点——不入保活表（指令体产物一律 _tmp）
+        // 绑定方法建出即写回寄存器，其间没有 GC 点——不入根（指令体产物一律 _tmp）
         Bound* b = (Bound*)gc_alloc_tmp(vm, T_BOUND, sizeof(Bound));
         b->self = obj;
         b->func = ic->val;
@@ -2721,7 +2721,7 @@ enter_loop:;
       int kind = pyl_lookup_attr(vm, obj, name, &raw);
       // B 轨：后置域改经恒稳 ci 下标写
       if (kind == 1) {
-        Bound* b = (Bound*)gc_alloc_tmp(vm, T_BOUND, sizeof(Bound));  // 建出即写回，不入表
+        Bound* b = (Bound*)gc_alloc_tmp(vm, T_BOUND, sizeof(Bound));  // 建出即写回，不入根
         b->self = obj;
         b->func = raw;
         vm.co->ci->base[i_a(inst)] = v_ptrv(b);
@@ -2912,7 +2912,6 @@ enter_loop:;
       else s = pyl_strvalue(vm, v);  // 可重入（实例 __str__）——B 轨 dst
       // pyl_strvalue 后 base 可能陈旧：恒稳写（与 GETFIELD kind3 同型）
       vm.co->ci->base[i_a(inst)] = v_ptrv(s);
-        // 指令边界：截断保活表
       VM_BREAK();
     }
     VM_CASE(TOREPR) {
@@ -2977,12 +2976,10 @@ enter_loop:;
             }
           }
         }
-          // 指令边界：须在 pyl_rstr / pyl_type_has_custom_setattr 之后截断保活表
         VM_BREAK();
       }
       PinGuard po(vm, obj), pv(vm, val);  // 同上：慢路径可重入，寄存器槽不可作根
       pyl_setattr(vm, obj, name, val);
-        // 指令边界：截断保活表
       VM_BREAK();
     }
     VM_CASE(GETTABLE) {
@@ -3895,7 +3892,6 @@ enter_loop:;
         }
         pc += i_sbx(inst);
       }
-        // 指令边界：截断保活表
       VM_BREAK();
     }
     VM_CASE(JMPT) {
@@ -3907,7 +3903,6 @@ enter_loop:;
         }
         pc += i_sbx(inst);
       }
-        // 指令边界：截断保活表
       VM_BREAK();
     }
 
@@ -3936,7 +3931,6 @@ enter_loop:;
               } else {
                 // 罕见越界：pyl_int 分配可搬栈——恒稳写（R(_b)=pyl_int(...) 在 C++17右先左后序下 lhs 经陈旧 base，REBASE 审计同型陷阱）
                 vm.co->ci->base[_b] = pyl_int(vm, iv);
-                // pyl_int 入了保活表：值已在栈寄存器（栈即根），边界前截断——与下方通用出口同律。
 
               }
               it->pos += 1;
@@ -4015,7 +4009,7 @@ enter_loop:;
           // cur/step 均在 int48 域（|v| < 2^47）——int64 直加恒不溢出，免 __int128
           int64_t niv = cur + step;
           if (i_fits48(niv)) R(_a) = v_int48(niv);  // 快路径无 GC 点（纯 R 写）——keep_trim 免（FORITER 快路径同律）
-          else { vm.co->ci->base[_a] = pyl_int(vm, niv);  }  // 升箱恒稳写并截断保活表
+          else { vm.co->ci->base[_a] = pyl_int(vm, niv);  }
           if (__builtin_expect(vm.mon_active != 0, 0))  // 循环体方向分支
             mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
                              (uint32_t)(pc + 1 - proto->code), false);
@@ -4240,7 +4234,7 @@ __attribute__((noinline)) void pyl_land_recover(VM& vm, jmp_buf* jb, jmp_buf* sa
     co->roots_n = entry_roots_n;  // 精确根：被抛弃帧里的 HandleScope 全部作废
     while (co->ci != entry_ci && co->ci != &co->base_ci) {  // 弹全部半压帧（unwind 同型）
       CallInfo* bad = co->ci;
-      if (vm.mon_frames) mon_frame_pop(vm, bad);  // nokeep: 仅 dict 查找/删除，不执行脚本、不入表
+      if (vm.mon_frames) mon_frame_pop(vm, bad);  // nogc: 仅 dict 查找/删除，不执行脚本、不入根
       close_upvals_from(vm, bad->base);
       co->ci = bad->prev;
       co->ci->next = nullptr;
@@ -4452,7 +4446,7 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
       vm.ext_self = nullptr;        // v6：同 pyl_land_recover 的上下文清理
       while (co->ci != &co->base_ci) {  // 半压帧全量弹出（unwind 同型：upval 关闭+水位收缩+回收）
         CallInfo* bad = co->ci;
-        if (vm.mon_frames) mon_frame_pop(vm, bad);  // nokeep: 仅 dict 查找/删除，不执行脚本、不入表
+        if (vm.mon_frames) mon_frame_pop(vm, bad);  // nogc: 仅 dict 查找/删除，不执行脚本、不入根
         close_upvals_from(vm, bad->base);
         co->ci = bad->prev;
         co->ci->next = nullptr;
@@ -4675,7 +4669,7 @@ Value pyl_call_string(VM& vm, const char* src, uint32_t len, const char* chunkna
 // 脚本文件入口的 __file__ 注入：file 非空 → 绝对路径写入 env（每次调用按 file 覆写；file 为空不设）
 static void set_main_file(VM& vm, Dict* env, const char* file) {
   if (!file || !*file) return;
-  Str* f = pyl_str_abs_path(vm, file);  // nopin: 在保活表，且到写入之间无 GC 点（dict_set_str 不重入）
+  Str* f = pyl_str_abs_path(vm, file);  // nopin: 到写入之间无 GC 点（dict_set_str 不重入）
   dict_set_str(vm, env, pyl_str_c(vm, "__file__"), v_ptrv(f));
 }
 

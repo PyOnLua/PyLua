@@ -289,7 +289,7 @@ static Module* import_pil_module(VM& vm, Str* name, const std::string& path) {
     // __file__ = 插件库路径（CPython 扩展模块同型；.plz 内条目为解包缓存的真实路径）；入口自设的不覆盖
     Value have;
     if (!dict_get_str(vm, m->globals, pyl_str_c(vm, "__file__"), &have)) {
-      Str* pf = pyl_str_abs_path(vm, path.c_str());  // nopin: 在保活表，且到写入之间无 GC 点（dict_set_str 不重入）
+      Str* pf = pyl_str_abs_path(vm, path.c_str());  // nopin: 到写入之间无 GC 点（dict_set_str 不重入）
       if (!pf) pf = pyl_str_c(vm, path.c_str());
       dict_set_str(vm, m->globals, pyl_str_c(vm, "__file__"), v_ptrv(pf));
     }
@@ -335,9 +335,9 @@ static bool module_locatable(VM& vm, const std::vector<std::string>& roots, cons
   std::vector<std::string> cands = { rel + ".pyl", rel + ".py", rel + ".plc", rel + ".pil",
                                    rel + "/__init__.pyl", rel + "/__init__.py", rel + "/__init__.plc" };
   CxxGuard<std::vector<std::string>> gcands(vm, &cands);
-  for (auto& r : roots) {  // nokeep: zip 查找 / 读取不跑用户代码（分类器保守判重入）
+  for (auto& r : roots) {  // nogc: zip 查找 / 读取不跑用户代码（分类器保守判重入）
     bool z = is_plz_root(r);
-    for (const auto& c : cands) {  // nokeep: zip 查找不跑用户代码（分类器保守判重入）
+    for (const auto& c : cands) {  // nogc: zip 查找不跑用户代码（分类器保守判重入）
       if (z) {
         if (pyl_zip_locate(vm, r.c_str(), c.c_str())) return true;
         continue;
@@ -594,11 +594,11 @@ Module* pyl_import_module(VM& vm, Str* name) {
   CxxGuard<std::string> gfound(vm, &found);
   bool is_pkg = false;
   bool from_archive = false;
-  for (const char* ext : SRC_EXTS) {  // ①-④ 源码：两后缀 × 两形态 // nokeep: zip 查找 / 读取不跑用户代码（分类器保守判重入）
-    for (int form = 0; form < 2 && !src; form++) {  // 0=目录包（包优先） 1=模块文件 // nokeep: zip 查找 / 读取不跑用户代码（分类器保守判重入）
+  for (const char* ext : SRC_EXTS) {  // ①-④ 源码：两后缀 × 两形态 // nogc: zip 查找 / 读取不跑用户代码（分类器保守判重入）
+    for (int form = 0; form < 2 && !src; form++) {  // 0=目录包（包优先） 1=模块文件 // nogc: zip 查找 / 读取不跑用户代码（分类器保守判重入）
       std::string ent = form == 0 ? rel + "/__init__" + ext : rel + ext;
       CxxGuard<std::string> gent(vm, &ent);  // zip 读取/解包失败可抛
-      for (auto& r : roots) {  // nokeep: zip 查找 / 读取不跑用户代码（分类器保守判重入）
+      for (auto& r : roots) {  // nogc: zip 查找 / 读取不跑用户代码（分类器保守判重入）
         from_archive = is_plz_root(r);
         src = from_archive
                   ? pyl_zip_read_entry(vm, r.c_str(), ent.c_str(), &len)
@@ -679,11 +679,11 @@ Module* pyl_import_module(VM& vm, Str* name) {
   }
   {
     const char* suffixes[2] = { "/__init__.plc", ".plc" };  // ⑤⑥ 字节码两形态
-    for (int f = 0; f < 2; f++) {  // nokeep: zip 查找 / 读取不跑用户代码（分类器保守判重入）
+    for (int f = 0; f < 2; f++) {  // nogc: zip 查找 / 读取不跑用户代码（分类器保守判重入）
       bool pkg = f == 0;
       std::string ent = rel + suffixes[f];
       CxxGuard<std::string> gent(vm, &ent);
-      for (auto& r : roots) {  // nokeep: zip 查找 / 读取不跑用户代码（分类器保守判重入）
+      for (auto& r : roots) {  // nogc: zip 查找 / 读取不跑用户代码（分类器保守判重入）
         std::string cand = r + "/" + ent;
         CxxGuard<std::string> gcand(vm, &cand);
         uint32_t blen = 0;
@@ -714,7 +714,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
       }
     }
   }
-  for (auto& r : roots) {  // ⑦ 二进制扩展 // nokeep: zip 查找 / 读取不跑用户代码（分类器保守判重入）
+  for (auto& r : roots) {  // ⑦ 二进制扩展 // nogc: zip 查找 / 读取不跑用户代码（分类器保守判重入）
     std::string cand = r + "/" + rel + ".pil";
     CxxGuard<std::string> gcand2(vm, &cand);
     if (is_plz_root(r)) {

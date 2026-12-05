@@ -261,7 +261,7 @@ static Value n_print(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       fwrite(s->data, 1, s->len, out);
     }
   };
-  for (int i = 0; i < nargs; i++) {  // nokeep: 每轮一个实参（个数为界），strvalue 产物随即写入缓冲
+  for (int i = 0; i < nargs; i++) {  // nogc: 每轮一个实参（个数为界），strvalue 产物随即写入缓冲
     if (i) put(sep);
     Str* s = pyl_strvalue(vm, ARG(i));
     put(s);
@@ -404,9 +404,9 @@ static bool cls_check_rec(VM& vm, Value x, Value cls, bool sub_mode, int depth) 
     PinGuard pg(vm, cls);
     Tuple* tp = (Tuple*)v_ptr(cls);
     for (uint32_t i = 0; i < tp->len; i++)
-      // nokeep: 实参间接成根——x 源自 n_isinstance/n_issubclass 的实参槽（恒在 [0,top)），
+      // nogc: 实参间接成根——x 源自 n_isinstance/n_issubclass 的实参槽（恒在 [0,top)），
       // 元素项经被钉容器遍历标记；成员项钩子在更深层的 pyl_call 里自管
-      if (cls_check_rec(vm, x, tp->items[i], sub_mode, depth + 1))  // nokeep: x 在调用帧实参槽（[0,top) 恒根）、元素项经被钉容器遍历标记
+      if (cls_check_rec(vm, x, tp->items[i], sub_mode, depth + 1))  // nogc: x 在调用帧实参槽（[0,top) 恒根）、元素项经被钉容器遍历标记
         return true;
     return false;
   }
@@ -418,7 +418,7 @@ static bool cls_check_rec(VM& vm, Value x, Value cls, bool sub_mode, int depth) 
       PinGuard pa(vm, av);
       Tuple* tp = (Tuple*)v_ptr(av);
       for (uint32_t i = 0; i < tp->len; i++)
-        if (cls_check_rec(vm, x, tp->items[i], sub_mode, depth + 1))  // nokeep: x 在调用帧实参槽（[0,top) 恒根）、元素项经被钉容器遍历标记
+        if (cls_check_rec(vm, x, tp->items[i], sub_mode, depth + 1))  // nogc: x 在调用帧实参槽（[0,top) 恒根）、元素项经被钉容器遍历标记
           return true;
     }
     return false;
@@ -732,13 +732,13 @@ static Value mn_match_rest(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Dict* d = (Dict*)v_ptr(dv);
   List* ex = (List*)v_ptr(ARG(1));
   Rooted<Dict*> out(vm, pyl_new_dict(vm));  // 构造窗：pyl_eq 实例键重入
-  for (uint32_t i = 0; i < d->esize; i++) {  // nokeep: 逐元素比较，只取布尔结果
+  for (uint32_t i = 0; i < d->esize; i++) {  // nogc: 逐元素比较，只取布尔结果
     if (d->entries[i].k == VAL_UNDEF) continue;
     Value k = d->entries[i].k, v = d->entries[i].v;
     PinGuard pk(vm, k);
     PinGuard pv(vm, v);
     bool skip = false;
-    for (uint32_t j = 0; j < ex->size; j++)  // nokeep: 逐元素比较，只取布尔结果
+    for (uint32_t j = 0; j < ex->size; j++)  // nogc: 逐元素比较，只取布尔结果
       if (pyl_eq(vm, k, ex->items[j])) { skip = true; break; }
     if (!skip) dict_set(vm, out, k, v);
   }
@@ -1187,7 +1187,7 @@ static Value n_map(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Value* iters = (Value*)isc.get(vm, (size_t)nits * sizeof(Value));
   RootScope s(vm);  // 迭代器（变长）由作用域回收；构造 NatIter 前最后一个分配是 gc_alloc
   // 逐个入作用域：getiter 可跑用户 __iter__——后位迭代器创建窗会收走前位 fresh 迭代器
-  for (int i = 0; i < nits; i++) {  // nokeep: 每轮一个迭代器（个数为界），已由 s.keep 显式挂根
+  for (int i = 0; i < nits; i++) {  // nogc: 每轮一个迭代器（个数为界），已由 s.keep 显式挂根
     iters[i] = pyl_getiter(vm, ARG(i + 1));
     s.keep(iters[i]);
   }
@@ -1239,7 +1239,7 @@ static Value n_pow(VM& vm, uint32_t args_base, int nargs, Dict*) {
   BigInt* r = bi_from_i64(vm, 1);
   BigInt* bv = bi_of_value(vm, ARG(0));
   // 循环体内只有 big_arith/bi_of_value（不重入）——没有 GC 点，中间值无需 pin
-  while (yb > 0) {  // nokeep: 纯 BigInt 算术无重入 GC 点
+  while (yb > 0) {  // nogc: 纯 BigInt 算术无重入 GC 点
     if (yb & 1) {
       BigInt* prod = bi_of_value(vm, big_arith(vm, OP_MUL, r, bv));
       r = bi_of_value(vm, big_arith(vm, OP_MOD, prod, mod));
@@ -1364,7 +1364,7 @@ bool natiter_next(VM& vm, Value self, Value* out) {
       }
       ScratchMem sc;
       Value* args = (Value*)sc.get(vm, (size_t)it->n * sizeof(Value));
-      for (int32_t i = 0; i < it->n; i++) {  // nokeep: 取出值逐个 s.keep 挂根（RootScope s 本函数级回收）
+      for (int32_t i = 0; i < it->n; i++) {  // nogc: 取出值逐个 s.keep 挂根（RootScope s 本函数级回收）
         if (!pyl_iternext(vm, its[i], &args[i])) { sc.release(vm); return false; }
         s.keep(args[i]);  // 先保活再拉下一个（拉取可跑用户 __next__）
       }
@@ -1407,7 +1407,7 @@ bool natiter_next(VM& vm, Value self, Value* out) {
       Value d0 = VAL_NONE;  // n==0（zip）的占位——空元组构造不读内容
       Value* args = it->n ? (Value*)sc.get(vm, (size_t)it->n * sizeof(Value)) : &d0;
       int32_t failed = -1;
-      for (int32_t i = 0; i < it->n; i++) {  // nokeep: 取出值逐个 s.keep 挂根（RootScope s 本函数级回收）
+      for (int32_t i = 0; i < it->n; i++) {  // nogc: 取出值逐个 s.keep 挂根（RootScope s 本函数级回收）
         if (!pyl_iternext(vm, its[i], &args[i])) { failed = i; break; }
         s.keep(args[i]);
       }
@@ -1421,7 +1421,7 @@ bool natiter_next(VM& vm, Value self, Value* out) {
         }
         for (int32_t j = 1; j < it->n; j++) {  // 长侧：按序扫，首个仍产出者即报
           Value extra;
-          // nokeep: extra 只判"是否仍有产出"即弃（布尔用途，产出值不入任何容器）
+          // nogc: extra 只判"是否仍有产出"即弃（布尔用途，产出值不入任何容器）
           if (pyl_iternext(vm, its[j], &extra)) {
             if (j == 1)
               pyl_error(vm, EXC_VALUE, "zip() argument %d is longer than argument %d", j + 1, j);
@@ -1538,7 +1538,7 @@ static void descr_fill(VM& vm, Wrapper* w, uint32_t args_base, int nargs, Dict* 
       // 🔴不得 static：KS 的 slot 指针按本次 w 初始化（static 会在首调捕获陈旧地址）
       const struct { const char* name; Value* slot; int pos; } KS[] = {
           {"fget", &w->a, 0}, {"fset", &w->b, 1}, {"fdel", &w->c, 2}, {"doc", &w->d, 3}};
-      for (uint32_t i = 0; i < kw->esize; i++) {  // nokeep: 只写本地 Wrapper 槽，本轮不产出对象
+      for (uint32_t i = 0; i < kw->esize; i++) {  // nogc: 只写本地 Wrapper 槽，本轮不产出对象
         if (kw->entries[i].k == VAL_UNDEF) continue;
         Value k = kw->entries[i].k, v = kw->entries[i].v;
         if (!(v_is_ptr(k) && v_ptr(k)->tt == T_STR))
@@ -2208,7 +2208,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
     if (has_meta_kw) {
       Dict* copy = pyl_new_dict(vm);
       scope.keep(v_ptrv(copy));
-      for (uint32_t i = 0; i < kwds0->esize; i++) {  // nokeep: 类关键字参数有界；元素直写已挂根的 copy
+      for (uint32_t i = 0; i < kwds0->esize; i++) {  // nogc: 类关键字参数有界；元素直写已挂根的 copy
         // 经 __create_class__ 第 5 参传入的字典可带自定义键
         if (!kwds0->entries) break;
         if (kwds0->entries[i].k == VAL_UNDEF) continue;
@@ -2441,7 +2441,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       if (dict_get_str(vm, kwds, pyl_str_c(vm, "metaclass"), &mk)) {
         Dict* copy = pyl_new_dict(vm);
         scope.keep(v_ptrv(copy));
-        for (uint32_t i = 0; i < kwds->esize; i++) {  // nokeep: 类关键字参数有界；元素直写已挂根的 copy，不产生临时根
+        for (uint32_t i = 0; i < kwds->esize; i++) {  // nogc: 类关键字参数有界；元素直写已挂根的 copy，不产生临时根
           // 同 hook_kwds 拷贝：自定义键的 __hash__/__eq__ 可清空/改写源字典——复查 + 钉住
           if (!kwds->entries) break;
           if (kwds->entries[i].k == VAL_UNDEF) continue;
@@ -2513,7 +2513,7 @@ static Value n_merge(VM& vm, uint32_t args_base, int nargs, Dict*) {
       !(v_is_ptr(src_v) && v_ptr(src_v)->tt == T_DICT))
     pyl_error(vm, EXC_TYPE, "__merge expects dicts");
   Dict* dst = (Dict*)v_ptr(ARG(0)), * src = (Dict*)v_ptr(src_v);
-  for (uint32_t i = 0; i < src->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
+  for (uint32_t i = 0; i < src->esize; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
     if (src->entries[i].k == VAL_UNDEF) continue;
     // 键、值先按位拷出并钉住：dict_set 跑键的 __hash__ / __eq__ 期间，源字典里的这个条目可能被用户代码删掉（同 m_dict_update）
     Value k = src->entries[i].k, v = src->entries[i].v;
@@ -2606,7 +2606,7 @@ static Value n_import_star(VM& vm, uint32_t args_base, int nargs, Dict*) {
     }
     return VAL_NONE;
   }
-  for (uint32_t i = 0; i < src->esize; i++) {  // nokeep: 每轮只调 dict_set（键恒为 str，不跑用户代码），本轮不产出对象
+  for (uint32_t i = 0; i < src->esize; i++) {  // nogc: 每轮只调 dict_set（键恒为 str，不跑用户代码），本轮不产出对象
     Value kv = src->entries[i].k, vv = src->entries[i].v;  // 先按位拷出，再判型
     if (kv == VAL_UNDEF) continue;
     // 键必须是字符串：模块字典可被 vars(m)[1] = 2 改出非 str 键，此前直接强转 Str* 再读 k->len——把 int 1 的位型当指针解引用，段错误。
@@ -2821,7 +2821,7 @@ static Value minmax_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, bool i
     scope.set(pin_v, v);
     kv = has_key ? pyl_call(vm, keyf, &v, 1) : v;
     scope.set(pin_kv, kv);
-    int c = pyl_cmp(vm, kv, scope.get(pin_kbest));  // nokeep: 每轮只产出比较结果，跨轮值在槽里
+    int c = pyl_cmp(vm, kv, scope.get(pin_kbest));  // nogc: 每轮只产出比较结果，跨轮值在槽里
     if (is_max ? c == 1 : c == -1) {
       scope.set(pin_best, v);
       scope.set(pin_kbest, kv);
@@ -2918,7 +2918,7 @@ static Value n_all(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value n_zip(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   bool strict = false;
   if (kw && kw->esize) {
-    for (uint32_t i = 0; i < kw->esize; i++) {  // nokeep: 键/值只读名与真值，不入新容器
+    for (uint32_t i = 0; i < kw->esize; i++) {  // nogc: 键/值只读名与真值，不入新容器
       if (kw->entries[i].k == VAL_UNDEF) continue;
       Value k = kw->entries[i].k, kv = kw->entries[i].v;
       if (v_is_ptr(k) && v_ptr(k)->tt == T_STR && str_eq((Str*)v_ptr(k), pyl_str_c(vm, "strict"))) {
@@ -2934,7 +2934,7 @@ static Value n_zip(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   ScratchMem isc;
   Value* iters = nargs ? (Value*)isc.get(vm, (size_t)nargs * sizeof(Value)) : nullptr;
   RootScope s(vm);
-  for (int i = 0; i < nargs; i++) {  // nokeep: 每轮一个迭代器（个数为界），已由 s.keep 显式挂根
+  for (int i = 0; i < nargs; i++) {  // nogc: 每轮一个迭代器（个数为界），已由 s.keep 显式挂根
     iters[i] = pyl_getiter(vm, ARG(i));
     s.keep(iters[i]);
   }
@@ -3289,7 +3289,10 @@ static Value n_breakpoint(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Value* args = nargs > 0 ? &vm.co->stack[args_base] : nullptr;
   return pyl_call_kw(vm, hook, args, (uint32_t)nargs, kw);
 }
-Value sy_breakpointhook(VM& vm, uint32_t, int, Dict*) {  Module* m = pyl_import_module(vm, pyl_str_c(vm, "pdb"));
+Value sy_breakpointhook(VM& vm, uint32_t, int, Dict*) {
+  Str* modname = pyl_str_c(vm, "pdb");
+  PinGuard pmod(vm, v_ptrv(modname));  // import 全程可能跑脚本/GC
+  Module* m = pyl_import_module(vm, modname);
   Value f;
   if (!m || !dict_get_str(vm, m->globals, pyl_str_c(vm, "set_trace"), &f)) return VAL_NONE;
   return pyl_call(vm, f, nullptr, 0);
@@ -3472,7 +3475,9 @@ static Value n_object_init_subclass(VM& vm, uint32_t args_base, int nargs, Dict*
 
 // __generic_base__：typing.Generic——带类型参数的类（class C[T]:，PEP 695）的隐式基类，代码生成在基类表末尾调它。
 static Value n_generic_base(VM& vm, uint32_t, int, Dict*) {
-  Module* m = pyl_import_module(vm, pyl_str_c(vm, "typing"));
+  Str* modname = pyl_str_c(vm, "typing");
+  PinGuard pmod(vm, v_ptrv(modname));
+  Module* m = pyl_import_module(vm, modname);
   Value g = VAL_UNDEF;
   if (!m || !pyl_trygetattr(vm, v_ptrv(m), pyl_str_c(vm, "Generic"), &g))
     pyl_error(vm, EXC_IMPORT, "generic classes need typing.Generic (cannot import typing)");
@@ -3483,7 +3488,9 @@ static Value n_generic_base(VM& vm, uint32_t, int, Dict*) {
 static Value n_class_getitem(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs < 2) pyl_error(vm, EXC_TYPE, "__class_getitem__() requires 2 arguments");
   Value cls = ARG(0), key = ARG(1);
-  Module* tm = pyl_import_module(vm, pyl_str_c(vm, "types"));
+  Str* modname = pyl_str_c(vm, "types");
+  PinGuard pmod(vm, v_ptrv(modname));
+  Module* tm = pyl_import_module(vm, modname);
   Value GA = VAL_UNDEF;
   if (!tm || !pyl_trygetattr(vm, v_ptrv(tm), pyl_str_c(vm, "GenericAlias"), &GA))
     pyl_error(vm, EXC_IMPORT, "generic aliases need types.GenericAlias (cannot import types)");
@@ -3494,7 +3501,9 @@ static Value n_class_getitem(VM& vm, uint32_t args_base, int nargs, Dict*) {
 // 类的 __or__ / __ror__：int | str → types.UnionType（经 types._make_union 折叠）。
 static Value n_type_or(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs < 2) pyl_error(vm, EXC_TYPE, "__or__() requires 2 arguments");
-  Module* tm = pyl_import_module(vm, pyl_str_c(vm, "types"));
+  Str* modname = pyl_str_c(vm, "types");
+  PinGuard pmod(vm, v_ptrv(modname));
+  Module* tm = pyl_import_module(vm, modname);
   Value mk = VAL_UNDEF;
   if (!tm || !pyl_trygetattr(vm, v_ptrv(tm), pyl_str_c(vm, "_make_union"), &mk))
     pyl_error(vm, EXC_IMPORT, "unions need types._make_union (cannot import types)");
@@ -3503,7 +3512,9 @@ static Value n_type_or(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 static Value n_type_ror(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs < 2) pyl_error(vm, EXC_TYPE, "__ror__() requires 2 arguments");
-  Module* tm = pyl_import_module(vm, pyl_str_c(vm, "types"));
+  Str* modname = pyl_str_c(vm, "types");
+  PinGuard pmod(vm, v_ptrv(modname));
+  Module* tm = pyl_import_module(vm, modname);
   Value mk = VAL_UNDEF;
   if (!tm || !pyl_trygetattr(vm, v_ptrv(tm), pyl_str_c(vm, "_make_union"), &mk))
     pyl_error(vm, EXC_IMPORT, "unions need types._make_union (cannot import types)");
@@ -3990,7 +4001,7 @@ void vm_destroy(VM* vm) {
   if (vm->gc.freeze) {
     vm->gc.finals_n = 0;
   } else {
-    while (vm->gc.finals_n) gc_drain_finalizers(*vm);  // nokeep: 关停路径，对象即将全部释放
+    while (vm->gc.finals_n) gc_drain_finalizers(*vm);  // nogc: 关停路径，对象即将全部释放
   }
   pyl_threads_note_vm_destroy(*vm);  // threads：清除指向本 VM 的等待登记（先于 aio 释放）
   pyl_aio_destroy(*vm);  // aio 底座（per-VM；登记过跨线程唤醒的保留句柄）

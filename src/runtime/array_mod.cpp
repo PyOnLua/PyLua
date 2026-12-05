@@ -256,7 +256,7 @@ static Value m_arr_fromlist(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 static Value m_arr_tolist(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Array* a = (Array*)v_ptr(MSELF);
-  List* l = pyl_new_list(vm);  // gc_alloc 即入保活表（R14：Rooted 冗余）
+  Rooted<List*> l(vm, pyl_new_list(vm));  // 精确根：结果列表跨逐元素装箱存活
   for (uint32_t i = 0; i < a->size; i++) {
     list_push(vm, l, arr_get_elem(vm, a, i));
   }

@@ -713,10 +713,10 @@ class Engine {
   Ret call_of(const char* module, const char* fn, Args... args) {
     Value f = global_of(module, fn);
     if (f == VAL_NONE) pyl_error(*vm_, EXC_NAME, "function '%s.%s' not found", module, fn);
-    PinGuard fpin(*vm_, f);  // 实参封送会分配；可重入脚本不得让 callable 从保活层脱落
+    PinGuard fpin(*vm_, f);  // 实参封送会分配；可重入脚本不得让 callable 从根区脱落
     PinnedCallArgs<Args...> pa(*vm_, args...);
     Value r = pyl_call(*vm_, f, pa.vals, (uint32_t)sizeof...(Args));
-    // 转换期间钉住返回值：pyl_call 只把它收养进保活表
+    // 转换期间钉住返回值：pyl_call 返回后不再自动保活
     PinGuard rpin(*vm_, r);
     return Conv<Ret>::from(*vm_, r);
   }
@@ -1069,7 +1069,7 @@ class Engine {
     jmp_buf jb;
     jmp_buf* volatile saved = vm.recover;
     uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位
-    PinGuard rpin(vm, r);  // 转换期间钉住返回值 / 异常对象（__str__ 重入会截保活表）
+    PinGuard rpin(vm, r);  // 转换期间钉住返回值 / 异常对象（__str__ 重入可触发 GC）
     Coroutine* volatile entry_co = vm.co;
     CallInfo* volatile entry_ci = vm.co->ci;
     uint32_t volatile entry_top = vm.co->stack_top;

@@ -71,10 +71,10 @@ static Proto* probe_stdlib_file(VM& vm, const char* stem, const char* chunk, con
   RawBufOwner bo;
   CxxGuard<RawBufOwner> gbo(vm, &bo);  // 编译/反序列化 OOM longjmp 时释放探测缓冲
   const char* exts[2] = {".pyl", ".plc"};
-  for (const char* ext : exts) {  // nokeep: zip 查找 / 读取不跑用户代码（分类器保守判重入）
+  for (const char* ext : exts) {  // nogc: zip 查找 / 读取不跑用户代码（分类器保守判重入）
     std::string ent = std::string(stem) + ext;
     CxxGuard<std::string> gent(vm, &ent);
-    for (auto& r : roots) {  // nokeep: zip 查找 / 读取不跑用户代码（分类器保守判重入）
+    for (auto& r : roots) {  // nogc: zip 查找 / 读取不跑用户代码（分类器保守判重入）
       bool z = stdlib_is_plz(r);
       uint32_t len = 0;
       char* buf = z ? pyl_zip_read_entry(vm, r.c_str(), ent.c_str(), &len)
