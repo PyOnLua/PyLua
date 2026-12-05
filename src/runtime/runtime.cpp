@@ -3704,15 +3704,14 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->gc.stress = 1;
 #endif
   vm->main_co.stacksize = 4096;
-  vm->main_co.stack = (Value*)vm->alloc_fn(vm->alloc_ud, nullptr, 0, 4096 * sizeof(Value));
+  vm->main_co.stack = stack_reserve(*vm, 4096, &vm->main_co.stacksize, &vm->main_co.stack_os);
   if (!vm->main_co.stack) {
     fprintf(stderr, "pylua: fatal: out of memory (%u bytes, initial stack)\n",
             4096u * (unsigned)sizeof(Value));
     abort();
   }
-  for (uint32_t i = 0; i < 4096; i++) vm->main_co.stack[i] = VAL_NONE;  // 初栈 nil 填充（与 pyl_new_coroutine/stack_grow 同纪律；清水位前提）
   vm->main_co.stack_top = 0;
-  vm->main_co.dead_wm = 4096;  // 初栈全 NONE——清水位满格
+  vm->main_co.dead_wm = vm->main_co.stacksize;  // 初栈全 NONE——清水位满格
   vm->main_co.base_ci = CallInfo{};
   vm->main_co.ci = &vm->main_co.base_ci;
   vm->main_co.status = CO_RUNNING;
@@ -4033,7 +4032,7 @@ void vm_destroy(VM* vm) {
   // v5：插件类型缓存节点（Type 本体已随 gc_free_all 回收——节点只 free，不解引用）
   pyl_plugin_types_destroy(*vm);
   vm->plugin_mark_head = nullptr;
-  vm->alloc_fn(vm->alloc_ud, vm->main_co.stack, vm->main_co.stacksize * sizeof(Value), 0);
+  stack_release(*vm, vm->main_co.stack, vm->main_co.stacksize, vm->main_co.stack_os);
   if (vm->main_co.roots)
     vm->alloc_fn(vm->alloc_ud, vm->main_co.roots, vm->main_co.roots_cap * sizeof(Value), 0);
   vm->main_co.roots = nullptr;

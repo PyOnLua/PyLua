@@ -4,8 +4,16 @@
 #include <errno.h>
 #include <string.h>  // strerror
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>      // VirtualAlloc（预留虚拟地址栈，item 6）
 #include <io.h>           // _write（traceback / 调试输出）
 #else
+#include <sys/mman.h>     // mmap/mprotect（预留虚拟地址栈，item 6）
 #include <unistd.h>
 #define _write write
 #endif
@@ -1218,6 +1226,72 @@ Value pyl_unary(VM& vm, Op op, Value a, uint32_t dst) {
 // ---- 栈与调用帧 ----
 #define PYL_MAX_STACK (1024u * 1024u)
 
+// ---- 预留虚拟地址栈（item 6）----
+// 每个协程 reserve 8MB 地址空间、按需 commit；栈基址永不变化，grow 不再搬移/translate。
+// commit 粒度按 4KB 页（512 Values）对齐。reserve 失败回退旧的 alloc_fn+搬移路径。
+static constexpr uint32_t STACK_COMMIT_GRAIN = 512;
+static inline uint32_t stack_page_round(uint32_t n) {
+  return ((n + STACK_COMMIT_GRAIN - 1) / STACK_COMMIT_GRAIN) * STACK_COMMIT_GRAIN;
+}
+static bool stack_os_commit(Value* base, uint32_t oldsz, uint32_t newsz) {
+  uint32_t from = stack_page_round(oldsz), to = stack_page_round(newsz);
+  if (to <= from) return true;
+#ifdef _WIN32
+  return VirtualAlloc((char*)base + (size_t)from * sizeof(Value),
+                      (size_t)(to - from) * sizeof(Value), MEM_COMMIT, PAGE_READWRITE) != nullptr;
+#else
+  return mprotect((char*)base + (size_t)from * sizeof(Value),
+                  (size_t)(to - from) * sizeof(Value), PROT_READ | PROT_WRITE) == 0;
+#endif
+}
+static void stack_os_decommit(Value* base, uint32_t oldsz, uint32_t newsz) {
+  uint32_t from = stack_page_round(newsz), to = stack_page_round(oldsz);
+  if (to <= from) return;
+#ifdef _WIN32
+  VirtualFree((char*)base + (size_t)from * sizeof(Value),
+              (size_t)(to - from) * sizeof(Value), MEM_DECOMMIT);
+#else
+  mprotect((char*)base + (size_t)from * sizeof(Value),
+           (size_t)(to - from) * sizeof(Value), PROT_NONE);
+#endif
+}
+Value* stack_reserve(VM& vm, uint32_t want, uint32_t* size_out, uint8_t* os_out) {
+  uint32_t sz = stack_page_round(want);
+  if (sz > PYL_MAX_STACK) sz = PYL_MAX_STACK;
+  const size_t resv = (size_t)PYL_MAX_STACK * sizeof(Value);
+#ifdef _WIN32
+  void* p = VirtualAlloc(nullptr, resv, MEM_RESERVE, PAGE_NOACCESS);
+  if (p && VirtualAlloc(p, (size_t)sz * sizeof(Value), MEM_COMMIT, PAGE_READWRITE)) {
+    Value* q = (Value*)p;
+    for (uint32_t i = 0; i < sz; i++) q[i] = VAL_NONE;  // OS 零页 != VAL_NONE：初栈契约全 NONE
+    *size_out = sz; *os_out = 1; return q;
+  }
+  if (p) VirtualFree(p, 0, MEM_RELEASE);
+#else
+  void* p = mmap(nullptr, resv, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (p != MAP_FAILED && mprotect(p, (size_t)sz * sizeof(Value), PROT_READ | PROT_WRITE) == 0) {
+    Value* q = (Value*)p;
+    for (uint32_t i = 0; i < sz; i++) q[i] = VAL_NONE;
+    *size_out = sz; *os_out = 1; return q;
+  }
+  if (p != MAP_FAILED) munmap(p, resv);
+#endif
+  Value* q = (Value*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (size_t)sz * sizeof(Value));
+  if (!q) return nullptr;
+  for (uint32_t i = 0; i < sz; i++) q[i] = VAL_NONE;
+  *size_out = sz; *os_out = 0;
+  return q;
+}
+void stack_release(VM& vm, Value* p, uint32_t size, uint8_t os) {
+  if (!p) return;
+#ifdef _WIN32
+  if (os) { VirtualFree(p, 0, MEM_RELEASE); return; }
+#else
+  if (os) { munmap(p, (size_t)PYL_MAX_STACK * sizeof(Value)); return; }
+#endif
+  vm.alloc_fn(vm.alloc_ud, p, (size_t)size * sizeof(Value), 0);
+}
+
 // 栈块搬迁公共平移段（grow/shrink 共用，Lua correctstack 同型 + 🔴1 修复）
 static void stack_translate(VM& vm, Coroutine* co, Value* ns, uint32_t nsz) {
   // Lua luaD_reallocstack 同型
@@ -1264,6 +1338,14 @@ static void stack_grow(VM& vm, Coroutine* co, uint32_t need) {
   uint32_t nsz = co->stacksize;
   while (nsz < need) nsz *= 2;
   if (nsz > PYL_MAX_STACK) nsz = PYL_MAX_STACK;
+  if (co->stack_os) {
+    // 预留段内只 commit：base 不变，CallInfo/Upvalue/裸指针全部保持有效
+    if (!stack_os_commit(co->stack, co->stacksize, nsz))
+      pyl_throw_oom(vm, (size_t)nsz * sizeof(Value));
+    for (uint32_t i = co->stacksize; i < nsz; i++) co->stack[i] = VAL_NONE;
+    co->stacksize = nsz;
+    return;  // 清水位 dead_wm 不变：[dead_wm, 旧 stacksize) 本就 VAL_NONE
+  }
   Value* ns = (Value*)pyl_realloc_checked(vm, nullptr, 0, nsz * sizeof(Value));
 #ifdef PYL_VM_TRACE
   fprintf(stderr, "[stk] GROW co=%p %u->%u top=%u\n", (void*)co, co->stacksize, nsz, co->stack_top);
@@ -1286,6 +1368,14 @@ void stack_shrink_memory(VM& vm, Coroutine* co) {
   if (co->stacksize <= 64 || co->stacksize <= inuse * 3) return;
   uint32_t nsz = inuse * 2;
   if (nsz < 64) nsz = 64;
+  if (co->stack_os) {
+    nsz = stack_page_round(nsz);
+    if (nsz >= co->stacksize) return;
+    stack_os_decommit(co->stack, co->stacksize, nsz);  // base 不变：只退提交，不搬移
+    co->stacksize = nsz;
+    if (co->dead_wm > nsz) co->dead_wm = nsz;
+    return;
+  }
   Value* ns = (Value*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, nsz * sizeof(Value));
   if (!ns) return;  // 缩容失败无碍（原栈继续用）
 #ifdef PYL_VM_TRACE
@@ -4390,11 +4480,10 @@ Coroutine* pyl_new_coroutine_tmp(VM& vm, Value func, List* args) {
   // 半建窗防御：gc_alloc 不清零——下方初栈分配失败即 longjmp 抛出，对象已在 GC 链上而 base_ci 链指针/值字段全是垃圾
   memset((char*)co + sizeof(GCObject), 0, sizeof(Coroutine) - sizeof(GCObject));
   co->stacksize = 64;
-  co->stack = (Value*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, 64 * sizeof(Value));
-  if (!co->stack) pyl_throw_oom(vm, 64 * sizeof(Value));
-  for (uint32_t i = 0; i < 64; i++) co->stack[i] = VAL_NONE;
+  co->stack = stack_reserve(vm, 64, &co->stacksize, &co->stack_os);
+  if (!co->stack) pyl_throw_oom(vm, (size_t)stack_page_round(64) * sizeof(Value));
   co->stack_top = 0;
-  co->dead_wm = 64;  // 初栈全 NONE——清水位满格（[wm, stacksize) 恒 VAL_NONE）
+  co->dead_wm = co->stacksize;  // 全 NONE——清水位满格（reserve 的 commit 段/回退块均已清零）
   co->base_ci = CallInfo{};
   co->ci = &co->base_ci;
   co->pc = nullptr;

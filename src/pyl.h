@@ -468,6 +468,7 @@ struct Coroutine {
   Coroutine* prev;                    // 恢复者
   // 生成器懒启动
   Value gen_func; List* gen_args;
+  uint8_t stack_os;   // 1 = 栈为 OS 预留虚拟地址段（永不搬移；增长=commit，不 translate）
 };
 
 // ---- 调试体系：监控事件 / 帧对象 ----
@@ -1437,6 +1438,9 @@ int pyl_run_suite(VM& vm, const char* dir, bool stress);
 // native（构造器/内置函数）在 C 局部新建容器后
 void stack_ensure(VM& vm, Coroutine* co, uint32_t need);
 void stack_shrink_memory(VM& vm, Coroutine* co);
+// 预留虚拟地址栈（item 6）：os_out=1 时栈永不搬移（grow=commit）；失败返回 nullptr 由调用方回退 alloc_fn。
+Value* stack_reserve(VM& vm, uint32_t want, uint32_t* size_out, uint8_t* os_out);
+void   stack_release(VM& vm, Value* p, uint32_t size, uint8_t os);
 // P1-2：活动 StrBuf 登记/摘除/longjmp 出口清理（vm.cpp 实现；owner=登记时vm.recover，清理只认本层——内层 execute 吞错不误清外层半成品）
 void pyl_sb_register(VM& vm, StrBuf* sb);
 void pyl_sb_unregister(VM& vm, StrBuf* sb);
