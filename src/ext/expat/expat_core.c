@@ -41,8 +41,13 @@ static ParseCtx* ctx_of(void* ud) { return (ParseCtx*)ud; }
 
 static int get_handler(ParseCtx* c, const char* name, pyl_value* out) {
   int err = 0;
-  pyl_value key = c->api->new_str(c->vm, name, strlen(name));
-  pyl_value v = c->api->getitem(c->vm, c->handlers, key, &err);
+  const pyl_ApiV1* api = c->api;
+  pyl_vm* vm = c->vm;
+  uint32_t rf = api->roots_mark ? api->roots_mark(vm) : 0;
+  pyl_value key = api->new_str(vm, name, strlen(name));
+  api->pin(vm, key);  // key 跨 getitem（dict 查找无用户代码，但按精确根契约挂根）
+  pyl_value v = api->getitem(vm, c->handlers, key, &err);
+  if (api->roots_release) api->roots_release(vm, rf);
   if (err) return 0;
   if (v == PYL_NONE || v == PYL_UNDEF) return 0;
   *out = v;
@@ -53,8 +58,14 @@ static int call_handler(ParseCtx* c, const char* name, const pyl_value* args, in
   pyl_value fn;
   int err = 0;
   if (c->failed) return 0;
-  if (!get_handler(c, name, &fn)) return 0;
-  c->api->pcall(c->vm, fn, args, n, &err);
+  const pyl_ApiV1* api = c->api;
+  pyl_vm* vm = c->vm;
+  uint32_t rf = api->roots_mark ? api->roots_mark(vm) : 0;
+  for (int i = 0; i < n; i++) api->pin(vm, args[i]);  // 实参跨 get_handler/pcall
+  int found = get_handler(c, name, &fn);
+  if (found) api->pcall(vm, fn, args, n, &err);
+  if (api->roots_release) api->roots_release(vm, rf);
+  if (!found) return 0;
   if (err) {
     c->failed = 1;
     XML_StopParser(c->parser, XML_FALSE);
