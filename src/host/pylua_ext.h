@@ -267,11 +267,11 @@ struct pyl_ApiV1 {
   // 必须显式 api->pin，用完 api->unpin。
   void (*gc_poll)(pyl_vm*);
 
-  // ---- v7 同版本表尾追加：RootFrame 作用域（C99 的“守卫”替代） ----
-  // mark 返回当前协程 roots_n；release 把协程栈式根一次性截回 mark（O(1)）。
-  // 注意：这两槽只管 RootScope 的栈式根；api->pin 是 VM 级持久根，必须逐句柄 unpin。
-  // C++ 封装 RootFrame 已改为 pin/unpin 句柄列表，不再依赖本对槽。
-  // longjmp 穿透时 VM 落点会恢复 roots_n；插件自己的 setjmp 落点需手动 release。
+  // ---- v7 同版本表尾追加：pin 作用域（C99 的“守卫”替代） ----
+  // mark 开始一个 pin 作用域；release 把作用域内 api->pin 的句柄批量 unpin（不影响
+  // 作用域外/已显式 unpin 的持久 pin）。成对使用；longjmp 穿透时 VM 落点不会自动清作用域，
+  // 插件自己的 setjmp 落点需手动 release。
+  // C++ 封装 RootFrame 已改为 pin/unpin 句柄列表，不依赖本对槽。
   // 旧 v7 插件只用到本表旧尾部（gc_poll），追加在尾部不改变其字段偏移。
   uint32_t (*roots_mark)(pyl_vm*);
   void (*roots_release)(pyl_vm*, uint32_t mark);

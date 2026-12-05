@@ -4042,6 +4042,8 @@ void vm_destroy(VM* vm) {
   vm->pins = nullptr;
   vm->alloc_fn(vm->alloc_ud, vm->pin_free, 0, 0);
   vm->pin_free = nullptr;
+  vm->alloc_fn(vm->alloc_ud, vm->pin_scope, 0, 0);
+  vm->pin_scope = nullptr;
   if (vm->gc.guard_snap) {
     vm->alloc_fn(vm->alloc_ud, (void*)vm->gc.guard_snap, 0, 0);
     vm->gc.guard_snap = nullptr;

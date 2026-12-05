@@ -734,6 +734,16 @@ static void pin_grow_free(VM& vm) {
                                                (size_t)nc * sizeof(uint32_t));
   vm.pin_free_cap = nc;
 }
+static void pin_scope_push(VM& vm, uint32_t handle) {
+  if (vm.pin_scope_n == vm.pin_scope_cap) {
+    uint32_t nc = vm.pin_scope_cap ? vm.pin_scope_cap * 2 : 64;
+    vm.pin_scope = (uint32_t*)pyl_realloc_checked(vm, vm.pin_scope,
+                                                  (size_t)vm.pin_scope_cap * sizeof(uint32_t),
+                                                  (size_t)nc * sizeof(uint32_t));
+    vm.pin_scope_cap = nc;
+  }
+  vm.pin_scope[vm.pin_scope_n++] = handle;
+}
 static int x_pin(pyl_vm* v, pyl_value val) {
   VM& vm = as_vm(v);
   if (val == PYL_UNDEF) return -1;  // 哨兵不可 pin
@@ -745,7 +755,9 @@ static int x_pin(pyl_vm* v, pyl_value val) {
     idx = vm.pins_n++;
   }
   vm.pins[idx] = (Value)val;
-  return (int)(idx + 1);
+  int handle = (int)(idx + 1);
+  if (vm.pin_scope_depth) pin_scope_push(vm, (uint32_t)handle);
+  return handle;
 }
 static void x_unpin(pyl_vm* v, int handle) {
   VM& vm = as_vm(v);
@@ -756,19 +768,19 @@ static void x_unpin(pyl_vm* v, int handle) {
   if (vm.pin_free_n == vm.pin_free_cap) pin_grow_free(vm);
   vm.pin_free[vm.pin_free_n++] = idx;
 }
-// v7 表尾追加：RootFrame 作用域。release 只回退到 mark（不允许越过当前 roots_n）。
+// v7 表尾追加：pin 作用域。mark 记下当前作用域句柄水位；release 批量 unpin 作用域内的
+// api->pin（不影响作用域外/已显式 unpin 的持久 pin）。
 static uint32_t x_roots_mark(pyl_vm* v) {
-  return as_vm(v).co->roots_n;
+  VM& vm = as_vm(v);
+  uint32_t mark = vm.pin_scope_n;
+  vm.pin_scope_depth++;
+  return mark;
 }
 static void x_roots_release(pyl_vm* v, uint32_t mark) {
-  Coroutine* co = as_vm(v).co;
-#ifdef PYLUA_APICHECK
-  if (mark > co->roots_n) {
-    fprintf(stderr, "[apicheck] roots_release: mark %u > roots_n %u\n", mark, co->roots_n);
-    abort();
-  }
-#endif
-  if (mark <= co->roots_n) co->roots_n = mark;
+  VM& vm = as_vm(v);
+  if (mark > vm.pin_scope_n) mark = vm.pin_scope_n;  // 防御：不越过当前水位
+  while (vm.pin_scope_n > mark) x_unpin(v, (int)vm.pin_scope[--vm.pin_scope_n]);
+  if (vm.pin_scope_depth) vm.pin_scope_depth--;
 }
 
 // —— v4：per-VM 插件私有状态
