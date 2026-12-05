@@ -78,6 +78,14 @@ EXPORT int32_t fold(const int32_t* arr, int32_t n, binop_t f) {
   return acc;
 }
 
+// 回调按值返回结构体：声明 64B、实际返回 4B 时脚本层必须拒绝（628 回归）
+typedef struct { int32_t a[16]; } bigret_t;
+typedef bigret_t (*bigret_fn)(void);
+EXPORT int32_t call_big_ret(bigret_fn f, int32_t idx) {
+  bigret_t v = f();
+  return v.a[idx];
+}
+
 // ---------------- 变参 ----------------
 EXPORT int32_t sum_var(int32_t n, ...) {
   va_list ap;

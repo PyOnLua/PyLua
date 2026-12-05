@@ -1030,6 +1030,7 @@ class _FuncPtr(object):
         for i, a in enumerate(args):
             if i < len(ats):
                 spec = specs[i]
+                a = _check_arg_type(ats[i], a)
             else:
                 spec, a = _auto_arg(a)  # 变参：按值自判型
                 specs.append(spec)
@@ -1078,6 +1079,22 @@ def _scalar_raw(inst):
     if k == _K_CP or k == _K_WCP:
         k = _K_PTR  # 指针族实例取存址（非取串）
     return _ctypes.getfield(inst._addr, 0, k)
+
+
+def _check_arg_type(t, a):
+    """按值复合实参：要求实际实例布局与 argtypes 声明一致（CPython 同型 TypeError）。"""
+    lay = getattr(t, "_layout_", None)
+    if lay is None:
+        return a
+    obj = a._obj if isinstance(a, _ByRef) else a
+    if not isinstance(obj, _CData):
+        raise TypeError("expected %s instance, got %s" % (getattr(t, "__name__", t),
+                                                          type(a).__name__))
+    alay = getattr(type(obj), "_layout_", None)
+    if alay is None or alay.get("taddr") != lay.get("taddr"):
+        raise TypeError("expected %s instance, got %s" % (getattr(t, "__name__", t),
+                                                          type(obj).__name__))
+    return a
 
 
 def _norm_arg(spec, a):
@@ -1195,8 +1212,15 @@ def _to_raw_ret(rt, res):
         return None
     if isinstance(res, _CData):
         lay = getattr(type(res), "_layout_", None)
+        rlay = getattr(rt, "_layout_", None)
         if lay is not None:
+            if rlay is None or lay.get("taddr") != rlay.get("taddr"):
+                raise TypeError("callback declared to return %s, got %s" %
+                                (getattr(rt, "__name__", rt), type(res).__name__))
             return [res._box, res._addr]
+        if rlay is not None:
+            raise TypeError("callback declared to return %s, got %s" %
+                            (getattr(rt, "__name__", rt), type(res).__name__))
         return _scalar_raw(res)
     if (isinstance(res, str) and isinstance(rt, type)
             and getattr(rt, "_kind_", None) == _K_WCHAR):

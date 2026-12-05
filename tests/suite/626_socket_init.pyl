@@ -1,0 +1,8 @@
+# 626_socket_init — Windows 首次网络调用必须已在模块入口完成 WSAStartup。
+import socket
+
+try:
+    infos = socket.getaddrinfo('localhost', 80)
+    print('init', len(infos) > 0)
+except Exception as e:
+    print('fail', type(e).__name__)

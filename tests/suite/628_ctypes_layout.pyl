@@ -1,0 +1,37 @@
+# 628_ctypes_layout — 按值复合实参 / 回调返回结构体必须校验布局（CPython 同型 TypeError）。
+import ctypes
+from ctypes import *
+
+
+class Big(Structure):
+    _fields_ = [('a', c_int * 16)]
+
+
+class Small(Structure):
+    _fields_ = [('x', c_int)]
+
+
+try:
+    ctypes._to_raw_ret(Big, Small())
+    print('raw no-error')
+except TypeError:
+    print('raw TypeError')
+
+DEMO = CDLL('build/Lib/ctypes_demo.dll')
+
+
+class S16(Structure):
+    _fields_ = [('a', c_int64), ('b', c_int64)]
+
+
+class Not16(Structure):
+    _fields_ = [('x', c_int)]
+
+
+g = DEMO.s16_sum
+g.argtypes = [S16]
+g.restype = c_int64
+try:
+    print('arg', g(Not16()))
+except TypeError:
+    print('arg TypeError')
