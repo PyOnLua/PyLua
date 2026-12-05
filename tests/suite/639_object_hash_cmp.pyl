@@ -1,0 +1,26 @@
+# 639_object_hash_cmp — list/dict/视图不可哈希；实例富比较尊重“dunder 返回 False”。
+class A:
+    def __lt__(self, o):
+        return False
+
+
+print(A() < A())
+
+
+class B:
+    def __lt__(self, o):
+        return True
+
+    def __le__(self, o):
+        return False
+
+
+print(B() <= B())
+
+for obj, label in (([], 'list'), ({}, 'dict'), ({}.keys(), 'keys'),
+                   ({}.values(), 'values'), ({}.items(), 'items')):
+    try:
+        hash(obj)
+        print(label, 'no-error')
+    except TypeError:
+        print(label, 'TypeError')

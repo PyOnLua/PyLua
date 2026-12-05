@@ -1,0 +1,9 @@
+# 640_bytearray_splitlines — __bool__ 重入 extend 后，splitlines 不得用旧缓冲指针。
+class T:
+    def __bool__(self):
+        ba.extend(b'x' * 300000)
+        return False
+
+
+ba = bytearray(b'a\n' + b'z' * 100000)
+print(ba.splitlines(T())[0])
