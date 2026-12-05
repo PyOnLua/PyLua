@@ -2545,21 +2545,17 @@ struct Codegen {
       }
     }
     std::set<Str*> bound_so_far;
+    std::set<Str*> unbound(all_targets.begin(), all_targets.end());
     for (size_t ci = 0; ci < e->kids.size(); ci++) {
       Node* cl = e->kids[ci];
       if (cl->kind == NK_CompFor) {
         if (ci > 0) {
-          std::set<Str*> unbound;
-          for (Str* s : all_targets)
-            if (!bound_so_far.count(s)) unbound.insert(s);
           if (!unbound.empty() && expr_uses_any_of(cl->b, unbound)) return true;
         }
         tmp_ord.clear();
         bind_name_into(cl->a, bound_so_far, tmp_ord);
+        for (Str* s : tmp_ord) unbound.erase(s);  // 增量维护未绑定集：O(n log n)
       } else if (cl->kind == NK_CompIf) {
-        std::set<Str*> unbound;
-        for (Str* s : all_targets)
-          if (!bound_so_far.count(s)) unbound.insert(s);
         if (!unbound.empty() && expr_uses_any_of(cl->a, unbound)) return true;
       }
     }

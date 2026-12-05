@@ -4196,7 +4196,7 @@ static void test_sys_exit() {
   mark("[sysexit] done\n");
 }
 
-// 编译器语法拒绝专项：f-string 尾部残留 token / 模块级 yield（629 的正向用例在 suite）
+// 编译器语法拒绝专项：f-string 尾部残留 token / 模块级 yield / 数字下划线（629 的正向用例在 suite）
 static void test_compiler_rejects() {
   mark("[crej] enter\n");
   VM* vm = vm_create();
@@ -4204,8 +4204,32 @@ static void test_compiler_rejects() {
   CHECK(pyl_compile(*vm, s1, (uint32_t)strlen(s1), "<crej>", "__main__") == nullptr);
   const char* s2 = "z = yield 1";
   CHECK(pyl_compile(*vm, s2, (uint32_t)strlen(s2), "<crej>", "__main__") == nullptr);
+  const char* bad[] = {"x = 1__2", "x = 1_", "x = 0x__1", "x = 1_.0", "x = 1._0", "x = 1e1_"};
+  for (const char* s : bad) CHECK(pyl_compile(*vm, s, (uint32_t)strlen(s), "<crej>", "__main__") == nullptr);
+  const char* good[] = {"x = 0x_FF", "x = 1_000", "x = 1_0.0_1", "x = 1e1_0", "x = .5"};
+  for (const char* s : good) CHECK(pyl_compile(*vm, s, (uint32_t)strlen(s), "<crej>", "__main__") != nullptr);
   vm_destroy(vm);
   mark("[crej] done\n");
+}
+
+// 嵌套 Proto 深度：编译器允许的 ≤ MAX_NEST 必须能被 .plc 序列化/反序列化（200/250 对齐回归）
+static void test_proto_depth_roundtrip() {
+  mark("[pdepth] enter\n");
+  VM* vm = vm_create();
+  std::string src;
+  for (int i = 0; i < 205; i++) src += std::string((size_t)i * 4, ' ') + "def f" + std::to_string(i) + "():\n";
+  src += std::string((size_t)205 * 4, ' ') + "pass\n";
+  Proto* p = pyl_compile(*vm, src.data(), (uint32_t)src.size(), "<pdepth>", "__main__");
+  CHECK(p != nullptr);
+  if (p) {
+    const char* path = "build/tmp/pdepth.plc";
+    CHECK(pyl_serialize(*vm, p, path, true, false));
+    Proto* q = pyl_deserialize(*vm, path);
+    CHECK(q != nullptr);
+    remove(path);
+  }
+  vm_destroy(vm);
+  mark("[pdepth] done\n");
 }
 
 int main(int argc, char** argv) {
@@ -4253,6 +4277,7 @@ int main(int argc, char** argv) {
     {"root_scope", test_root_scope},
     {"keep_table", test_keep_table},
     {"compiler_rejects", test_compiler_rejects},
+    {"proto_depth_roundtrip", test_proto_depth_roundtrip},
     {"gc_pause", test_gc_pause},
     {"parked_return", test_parked_return},
     {"rem_dedup", test_rem_dedup},
