@@ -261,7 +261,8 @@ struct pyl_ApiV1 {
 
   // ---- v7：精确根 safepoint 轮询 ----
   // 插件长循环每 N 次迭代调用；语义等同解释器 OP_SAFEPOINT。
-  // 调用者必须保证所有活值在脚本栈/协程 roots（api 创建的 pyl_value 在插件调用窗内由宿主保活）。
+  // 注意：api->new_* / pcall / getitem 等返回值不自动入根；跨 API 调用继续持有的值
+  // 必须显式 api->pin，用完 api->unpin。
   void (*gc_poll)(pyl_vm*);
 };
 

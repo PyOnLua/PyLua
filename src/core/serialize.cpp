@@ -177,14 +177,14 @@ struct SerEnc {
         memo_put();  // 先注册后编子元素（循环引用闭合，脚本版同序）
         List* l = (List*)o;
         sb.putc1(vm, 'l');
-        for (uint32_t i = 0; i < l->size; i++) enc(l->items[i]);  // nokeep: 入口已 gc.freeze，窗内不发生回收
+        for (uint32_t i = 0; i < l->size; i++) enc(l->items[i]);  // nogc: 入口已 gc.freeze，窗内不发生回收
         sb.putc1(vm, 'e');
         break;
       }
       case T_TUPLE: {  // 不作 memo 根（不可变）
         Tuple* t = (Tuple*)o;
         sb.putc1(vm, 'u');
-        for (uint32_t i = 0; i < t->len; i++) enc(t->items[i]);  // nokeep: 同上
+        for (uint32_t i = 0; i < t->len; i++) enc(t->items[i]);  // nogc: 同上
         sb.putc1(vm, 'e');
         break;
       }
@@ -193,7 +193,7 @@ struct SerEnc {
         memo_put();
         Dict* d = (Dict*)o;
         sb.putc1(vm, 'd');
-        for (uint32_t i = 0; i < d->esize; i++) {  // nokeep: 入口已 gc.freeze，窗内不发生回收
+        for (uint32_t i = 0; i < d->esize; i++) {  // nogc: 入口已 gc.freeze，窗内不发生回收
           if (d->entries[i].k == VAL_UNDEF) continue;
           Value ek = d->entries[i].k, ev = d->entries[i].v;
           enc(ek);
@@ -209,7 +209,7 @@ struct SerEnc {
           memo_put();
         }
         sb.putc1(vm, s->frozen ? 'Z' : 'S');
-        for (uint32_t i = 0; i < s->items->esize; i++) {  // nokeep: 入口已 gc.freeze，窗内不发生回收
+        for (uint32_t i = 0; i < s->items->esize; i++) {  // nogc: 入口已 gc.freeze，窗内不发生回收
           if (s->items->entries[i].k == VAL_UNDEF) continue;
           enc(s->items->entries[i].k);
         }
@@ -569,7 +569,7 @@ struct SerDec {
         List* l = pyl_new_list(vm);
         [[maybe_unused]] PinGuard p(vm, v_ptrv(l));  // L3 守卫化：子元素递归期间保活
         refs.push_back(v_ptrv(l));  // 无再入改写——原防御性回写删除
-        while (peek() != 'e') {  // nokeep: 入口已 gc.freeze，窗内不发生回收
+        while (peek() != 'e') {  // nogc: 入口已 gc.freeze，窗内不发生回收
           Value x = dec(classes);
           list_push(vm, l, x);
         }
@@ -590,7 +590,7 @@ struct SerDec {
         Dict* d = pyl_new_dict(vm);
         [[maybe_unused]] PinGuard p(vm, v_ptrv(d));  // L3 守卫化：同 'l'
         refs.push_back(v_ptrv(d));
-        while (peek() != 'e') {  // nokeep: 入口已 gc.freeze，窗内不发生回收
+        while (peek() != 'e') {  // nogc: 入口已 gc.freeze，窗内不发生回收
           Value k = dec(classes);
           Value v = dec(classes);
           dict_set(vm, d, k, v);
@@ -604,7 +604,7 @@ struct SerDec {
         Set* st = pyl_new_set(vm, c == 'Z');  // Z = frozenset
         [[maybe_unused]] PinGuard p(vm, v_ptrv(st));  // L3 守卫化：同 'l'
         if (c == 'S') refs.push_back(v_ptrv(st));  // frozenset 不作根
-        while (peek() != 'e') {  // nokeep: 入口已 gc.freeze，窗内不发生回收
+        while (peek() != 'e') {  // nogc: 入口已 gc.freeze，窗内不发生回收
           Value x = dec(classes);
           dict_set(vm, st->items, x, VAL_NONE);
         }

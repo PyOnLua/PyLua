@@ -177,7 +177,7 @@ static Value csv_make_dialect(VM& vm, Value base, Dict* kw) {
                                   "quotechar", "quoting", "skipinitialspace", "strict"};
   bool from_kw[8] = {false, false, false, false, false, false, false, false};
   auto keep = [&](int i) { if (v_is_ptr(v[i])) scope.keep(v[i]); };  // 立即量/None/未给不占槽
-  for (int i = 0; i < 8; i++) {  // nokeep: 至多 8 轮（参数个数，表增长以 8 为界）；取到的值已由 scope.keep 显式挂根，轮末无需清表
+  for (int i = 0; i < 8; i++) {  // nogc: 至多 8 轮（参数个数，表增长以 8 为界）；取到的值已由 scope.keep 显式挂根，轮末无需清表
     if (csv_kw_get(vm, kw, kNames[i], &v[i]) && v[i] != VAL_UNDEF) from_kw[i] = true;
     if (!from_kw[i] && base != VAL_UNDEF) {
       Value tmp = VAL_NONE;
@@ -433,7 +433,7 @@ static void csv_join_field(VM& vm, CsvDialect* d, CsvJoin* j, Str* field,
   if (field) {
     const uint8_t* p = (const uint8_t*)field->data;
     uint32_t n = field->len;
-    while (n) {  // nokeep: 环内不产 GC 对象，csv_throw 只在出错路径
+    while (n) {  // nogc: 环内不产 GC 对象，csv_throw 只在出错路径
       uint32_t adv = 0;
       uint32_t c = pyl_utf8_get(p, n, &adv);
       bool special = c == d->delimiter || c == d->escapechar || c == d->quotechar ||
@@ -527,7 +527,7 @@ static Value csv_writerow_val(VM& vm, Value wself, Value seq) {
     IterGuard ig(vm, it);  // 迭代器+当前元素双根（元素槽兼承 strvalue 产物）
     Value fv = VAL_NONE;
     while (true) {
-      // 保活表释放点：水位在本轮取值之前。
+      // 迭代器/当前元素由 IterGuard 挂根；本轮取值前完成。
       if (!ig.next(&fv)) break;
       bool quoted = false;
       null_field = v_is_none(fv);
@@ -795,7 +795,7 @@ bool csv_reader_next(VM& vm, Value reader, Value* out) {
     r->line_num++;
     const uint8_t* p = (const uint8_t*)s->data;
     const uint8_t* e = p + s->len;
-    // nokeep: 逐字符解析不跑用户代码，字段串随 reader 可达——逐字符设释放点只是开销
+    // nogc: 逐字符解析不跑用户代码，字段串随 reader 可达——逐字符设释放点只是开销
     while (p < e) {
       uint32_t adv = 0;
       uint32_t c = pyl_utf8_get(p, (uint32_t)(e - p), &adv);

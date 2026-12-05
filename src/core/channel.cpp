@@ -87,7 +87,7 @@ static void wake_add(std::vector<void*>& v, void* h) {
   v.push_back(h);
 }
 static void wake_take(std::vector<void*>& v, std::vector<void*>& out) {
-  for (void* h : v) {  // nokeep: 纯原子引用计数，不涉 VM/GC
+  for (void* h : v) {  // nogc: 纯原子引用计数，不涉 VM/GC
     pyl_aio_wake_ref(h);
     out.push_back(h);
   }
@@ -224,7 +224,7 @@ static void thread_body(std::string mod, std::string qual, std::string args_ser,
       ti->done = true;
       wake_take(ti->wait_wakes, wakes);
       // 写端生命周期解绑：曾绑定且归零 → 排空存量后读者得 EOF
-      for (int cid : cids) {  // nokeep: 锁内纯 C++ 向量操作与原子引用计数，无 VM/GC
+      for (int cid : cids) {  // nogc: 锁内纯 C++ 向量操作与原子引用计数，无 VM/GC
         if (ChanImpl* c = chan_find(cid)) {
           if (c->writers > 0) c->writers--;
           if (c->writers == 0 && c->ever_bound && c->q.empty())
@@ -249,7 +249,7 @@ static void thread_body(std::string mod, std::string qual, std::string args_ser,
   }
   g_thread_cv.notify_all();
   g_chan_cv.notify_all();  // 同步 recv 等待者（EOF 可取）
-  for (void* wk : wakes) { pyl_aio_wake(wk); pyl_aio_wake_unref(wk); }  // nokeep: 纯 OS 唤醒与原子释放，无 VM/GC
+  for (void* wk : wakes) { pyl_aio_wake(wk); pyl_aio_wake_unref(wk); }  // nogc: 纯 OS 唤醒与原子释放，无 VM/GC
 }
 
 // 原生线程创建：返回错误码而非 std::thread 的异常终止；失败路径可回滚 writers/refs
@@ -377,7 +377,7 @@ static Value n_send(VM& vm, uint32_t ab, int nargs, Dict*) {
   }
   if (rc == 0) {
     g_chan_cv.notify_all();  // 唤醒（有界）发送方与接收方
-    for (void* w : wakes) { pyl_aio_wake(w); pyl_aio_wake_unref(w); }  // nokeep: 纯 OS 唤醒与原子释放，无 VM/GC  // nokeep: 纯 OS 唤醒与原子释放，无 VM/GC
+    for (void* w : wakes) { pyl_aio_wake(w); pyl_aio_wake_unref(w); }  // nogc: 纯 OS 唤醒与原子释放，无 VM/GC  // nogc: 纯 OS 唤醒与原子释放，无 VM/GC
     return VAL_TRUE;
   }
   if (rc == 2) {
@@ -443,7 +443,7 @@ static Value n_close(VM& vm, uint32_t ab, int nargs, Dict*) {
       wake_take(c->wait_wakes, wakes);
     } }
   g_chan_cv.notify_all();
-  for (void* w : wakes) { pyl_aio_wake(w); pyl_aio_wake_unref(w); }  // nokeep: 纯 OS 唤醒与原子释放，无 VM/GC
+  for (void* w : wakes) { pyl_aio_wake(w); pyl_aio_wake_unref(w); }  // nogc: 纯 OS 唤醒与原子释放，无 VM/GC
   return VAL_NONE;
 }
 
@@ -641,7 +641,7 @@ static Value n_mod_classes(VM& vm, uint32_t ab, int nargs, Dict*) {
   Module* m = (Module*)v_ptr(mv);
   Rooted<Dict*> out(vm, pyl_new_dict(vm));  // 构造窗：dict_set 实例键重入
   if (m->globals) {
-    for (uint32_t i = 0; i < m->globals->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
+    for (uint32_t i = 0; i < m->globals->esize; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
       Entry& e = m->globals->entries[i];
       if (e.k == VAL_UNDEF || e.v == VAL_UNDEF) continue;
       if (v_is_ptr(e.v) && v_ptr(e.v)->tt == T_TYPE)
@@ -659,7 +659,7 @@ static Value n_wrap_list(VM& vm, uint32_t ab, int nargs, Dict*) {
     pyl_error(vm, EXC_TYPE, "__th_wrap_list expects a list");
   List* src = (List*)v_ptr(lv);
   Rooted<List*> out(vm, pyl_new_list(vm));
-  for (uint32_t i = 0; i < src->size; i++) {  // nokeep: 每轮建出的句柄随即 list_push 进结果，个数等于列表长度
+  for (uint32_t i = 0; i < src->size; i++) {  // nogc: 每轮建出的句柄随即 list_push 进结果，个数等于列表长度
     int64_t cid;
     if (!v_as_int64(vm, src->items[i], &cid))
       pyl_error(vm, EXC_TYPE, "__th_wrap_list expects ints");
@@ -734,8 +734,8 @@ void pyl_threads_shutdown(bool join_all) {
   g_thread_cv.notify_all();
   for (ThreadImpl* t : ts) {
     if (thread_joinable_impl(t)) {
-      if (join_all && !t->daemon) thread_join_impl(t);  // nokeep: 原生线程 join，不执行脚本/GC
-      else thread_detach_impl(t);                       // nokeep: 原生线程 detach
+      if (join_all && !t->daemon) thread_join_impl(t);  // nogc: 原生线程 join，不执行脚本/GC
+      else thread_detach_impl(t);                       // nogc: 原生线程 detach
     }
     // ThreadImpl 不释放：daemon 完成路径可能仍在读（seized 已挡住状态写，但指针本身需存活至线程退出）——shutdown 后一次性泄漏（进程退出场景，量级=线程数）
   }

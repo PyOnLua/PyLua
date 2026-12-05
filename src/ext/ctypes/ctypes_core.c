@@ -1,5 +1,5 @@
 // ctypes_core.c — _ctypes.pil：ctypes 二进制接口底座
-// 分层契约（裁定：外置 .pil + 脚本前端 stdlib/ctypes.pyl）：- 脚本层承载全部形状层（c_* 类族/CDLL/Structure/property 注入/懒布局/ CFUNCTYPE 工厂）——本插件不出建类；- 数据面全走整数地址（addr/kind/offset）：盒（缓冲盒/类型盒）只作 GC keepalive 锚（hooks 仅挂 free），脚本层在实例属性上持盒保活；- 类型规约 "spec"：0..12 = 原始 kind 码；≥0x10000 = CtType 地址（用户态地址恒 ≥64KB，判据无歧义）。嵌套 struct 字段在 kinds 列表里同此表示；- GC 契约：盒 self 禁持 pyl_value——keepalive 一律脚本侧属性持有；- 回调仅 VM 线程内。kind 码（脚本层 ctypes.pyl 共享同值常量）：K_VOID=0 K_I8=1 K_U8=2 K_I16=3 K_U16=4 K_I32=5 K_U32=6 K_I64=7 K_U64=8 K_F32=9 K_F64=10 K_PTR=11 K_CP=12（c_char_p）底座：libffi 3.4.8 vendored（third_party/libffi；构建接线见 build.sh）。🔴 两条实证纪律：小返回类型 rvalue 一律 8 字节暂存后窄化；dlmalloc 不独立编译。
+// 分层契约（裁定：外置 .pil + 脚本前端 stdlib/ctypes.pyl）：- 脚本层承载全部形状层（c_* 类族/CDLL/Structure/property 注入/懒布局/ CFUNCTYPE 工厂）——本插件不出建类；- 数据面全走整数地址（addr/kind/offset）：盒（缓冲盒/类型盒）只作 GC keepalive 锚（hooks 仅挂 free），脚本层在实例属性上持盒保活；- 类型规约 "spec"：0..12 = 原始 kind 码；≥0x10000 = CtType 地址（用户态地址恒 ≥64KB，判据无歧义）。嵌套 struct 字段在 kinds 列表里同此表示；- GC 契约（ABI v7 精确根）：盒 self 禁持 pyl_value——keepalive 一律脚本侧属性持有；插件内跨 API 调用的临时值用 api->pin/unpin 显式挂根，长循环每 N 次调 api->gc_poll；- 回调仅 VM 线程内。kind 码（脚本层 ctypes.pyl 共享同值常量）：K_VOID=0 K_I8=1 K_U8=2 K_I16=3 K_U16=4 K_I32=5 K_U32=6 K_I64=7 K_U64=8 K_F32=9 K_F64=10 K_PTR=11 K_CP=12（c_char_p）底座：libffi 3.4.8 vendored（third_party/libffi；构建接线见 build.sh）。🔴 两条实证纪律：小返回类型 rvalue 一律 8 字节暂存后窄化；dlmalloc 不独立编译。
 #include "host/pylua_ext.h"
 
 #include <ffi.h>
@@ -60,6 +60,7 @@ static void ct_buf_free(void* self) {
 
 static const pyl_obj_hooks g_buf_hooks = {
     sizeof(g_buf_hooks), "ctypes.buffer", NULL, NULL, ct_buf_free,
+    0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
 };
 
 // 类型盒：ffi_type + 自有 elements 数组（struct/union 复合类型）。
@@ -76,6 +77,7 @@ static void ct_type_free(void* self) {
 
 static const pyl_obj_hooks g_type_hooks = {
     sizeof(g_type_hooks), "ctypes.ctype", NULL, NULL, ct_type_free,
+    0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
 };
 
 // spec → ffi_type（原始 kind 或 CtType 地址）
@@ -400,11 +402,13 @@ static pyl_value f_make_buffer(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   if (!b->data) { free(b); api->raise(vm, "make_buffer: out of memory"); }
   b->size = (uint32_t)sz;
   pyl_value box = ct_new_obj_protected(api, vm, &g_buf_hooks, b, ct_buf_free, b);
+  int hb = api->pin(vm, box);  // 盒跨 new_list/返回值列表构造
   pyl_value out = api->new_list(vm);  // 零间隙交付（规则 a）
   int hp = api->pin(vm, out);
   api->list_push(vm, out, box);
   api->list_push(vm, out, api->new_int_u64(vm, (uint64_t)(uintptr_t)b->data));
   api->unpin(vm, hp);
+  api->unpin(vm, hb);
   return out;
 }
 
@@ -464,6 +468,7 @@ static pyl_value f_make_struct(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   pyl_value ol = api->new_list(vm);
   int hol = api->pin(vm, ol);
   for (int64_t i = 0; i < n; i++) {
+    if ((i & 1023) == 0) api->gc_poll(vm);
     pyl_value ov = api->getitem(vm, api->arg(vm, 1), api->new_int(vm, i), &err);
     if (err) { api->unpin(vm, hol); ct_free_type(t, offs); api->raise(vm, "make_struct: offsets read failed"); }
     int ook = 0;
@@ -479,6 +484,7 @@ static pyl_value f_make_struct(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   }
   free(offs);
   pyl_value box = ct_new_obj_protected(api, vm, &g_type_hooks, t, ct_type_free, t);  // 此后 t 归盒子（free 钩子释放）
+  int hb = api->pin(vm, box);
   pyl_value out = api->new_list(vm);
   int hp = api->pin(vm, out);
   api->list_push(vm, out, box);
@@ -487,6 +493,7 @@ static pyl_value f_make_struct(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   api->list_push(vm, out, api->new_int(vm, (int64_t)t->ft.alignment));
   api->list_push(vm, out, ol);  // ol 经 out（pinned）持根；push 间规则 a 兜底
   api->unpin(vm, hp);
+  api->unpin(vm, hb);
   api->unpin(vm, hol);
   return out;
 }
@@ -588,6 +595,7 @@ static pyl_value f_setfields_many(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   if (n > (1 << 20)) api->raise(vm, "setfields_many: too many values");
   unsigned char* base = (unsigned char*)(uintptr_t)addr;
   for (int64_t i = 0; i < n; i++) {
+    if ((i & 1023) == 0) api->gc_poll(vm);
     pyl_value v = api->getitem(vm, vals, api->new_int(vm, i), &err);
     if (err) api->raise(vm, "setfields_many: values read failed at %lld", (long long)i);
     unsigned char* p = base + i * stride;
@@ -621,7 +629,9 @@ static pyl_value f_getfields_many(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   if (n < 0 || n > (1 << 20)) api->raise(vm, "getfields_many: bad n");
   unsigned char* base = (unsigned char*)(uintptr_t)addr;
   pyl_value out = api->new_list(vm);
+  int hp = api->pin(vm, out);  // 批量读跨 gc_poll
   for (int64_t i = 0; i < n; i++) {
+    if ((i & 1023) == 0) api->gc_poll(vm);
     unsigned char* p = base + i * stride;
     switch (kind) {
       case K_I8: api->list_push(vm, out, api->new_int(vm, *(int8_t*)p)); break;
@@ -641,6 +651,7 @@ static pyl_value f_getfields_many(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
       default: api->raise(vm, "getfields_many: bad kind %lld", (long long)kind);
     }
   }
+  api->unpin(vm, hp);
   return out;
 }
 
@@ -859,11 +870,13 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     ffi_call(&cif, (void (*)(void))(uintptr_t)faddr, b->data, av);
     for (int j = 0; j < ncp; j++) free(cp_copies[j]);
     pyl_value box = ct_new_obj_protected(api, vm, &g_buf_hooks, b, ct_buf_free, b);
+    int hb = api->pin(vm, box);
     out = api->new_list(vm);
     int hp = api->pin(vm, out);
     api->list_push(vm, out, box);
     api->list_push(vm, out, api->new_int_u64(vm, (uint64_t)(uintptr_t)b->data));
     api->unpin(vm, hp);
+    api->unpin(vm, hb);
     return out;
   }
 
@@ -926,11 +939,13 @@ static pyl_value f_make_bytes_box(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   b->data[n] = 0;
   b->size = (uint32_t)n;
   pyl_value box = ct_new_obj_protected(api, vm, &g_buf_hooks, b, ct_buf_free, b);
+  int hb = api->pin(vm, box);
   pyl_value out = api->new_list(vm);
   int hp = api->pin(vm, out);
   api->list_push(vm, out, box);
   api->list_push(vm, out, api->new_int_u64(vm, (uint64_t)(uintptr_t)b->data));
   api->unpin(vm, hp);
+  api->unpin(vm, hb);
   return out;
 }
 
@@ -976,6 +991,7 @@ static void ct_clo_free(void* self) {
 
 static const pyl_obj_hooks g_clo_hooks = {
     sizeof(g_clo_hooks), "ctypes.closure", NULL, NULL, ct_clo_free,
+    0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
 };
 
 // 按 rspec 精确清零（struct = 调用方缓冲，勿越界；标量 8B——闭包 asm 整读 8 字节）
@@ -1037,7 +1053,7 @@ static void ct_clo_run(CtClo* c, void* ret, void** args) {
   pyl_vm* vm = c->vm;
   pyl_value raw = api->new_list(vm);
   int hp = api->pin(vm, raw);
-  for (uint32_t i = 0; i < c->nfixed_specs; i++) {
+  for (int32_t i = 0; i < c->nfixed_specs; i++) {
     int64_t k = c->aspecs[i];
     void* p = args[i];
     pyl_value v = PYL_NONE;
@@ -1053,11 +1069,13 @@ static void ct_clo_run(CtClo* c, void* ret, void** args) {
           memset(b->data + sz, 0, 8);
           b->size = (uint32_t)sz;
           pyl_value box = ct_new_obj_protected(api, vm, &g_buf_hooks, b, ct_buf_free, b);
+          int hb = api->pin(vm, box);
           pyl_value pair = api->new_list(vm);
           int pp = api->pin(vm, pair);
           api->list_push(vm, pair, box);
           api->list_push(vm, pair, api->new_int_u64(vm, (uint64_t)(uintptr_t)b->data));
           api->unpin(vm, pp);
+          api->unpin(vm, hb);
           v = pair;
         } else {
           free(b);
@@ -1298,11 +1316,13 @@ static pyl_value f_make_closure(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   }
   pyl_value box = ct_new_obj_protected(api, vm, &g_clo_hooks, c, ct_clo_free, c);
   c->box = box;  // 建盒之后、任何回调之前写入（此间无 GC 点可触发回调）
+  int hb = api->pin(vm, box);
   pyl_value out = api->new_list(vm);
   int hp = api->pin(vm, out);
   api->list_push(vm, out, box);
   api->list_push(vm, out, api->new_int_u64(vm, (uint64_t)(uintptr_t)code));
   api->unpin(vm, hp);
+  api->unpin(vm, hb);
   return out;
 }
 
@@ -1430,11 +1450,13 @@ static pyl_value f_make_wstr_box(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   b->data = (unsigned char*)w;
   b->size = (uint32_t)(((size_t)need + 1) * sizeof(wchar_t));
   pyl_value box = ct_new_obj_protected(api, vm, &g_buf_hooks, b, ct_buf_free, b);
+  int hb = api->pin(vm, box);
   pyl_value out = api->new_list(vm);
   int hp = api->pin(vm, out);
   api->list_push(vm, out, box);
   api->list_push(vm, out, api->new_int_u64(vm, (uint64_t)(uintptr_t)w));
   api->unpin(vm, hp);
+  api->unpin(vm, hb);
   return out;
 }
 

@@ -235,7 +235,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       PinGuard ps(vm, v);   // 用户 __repr__ 期间 slice 自身保活
       sb.put(vm, "slice(", 6);
       Value cs[3] = {s->start, s->stop, s->step};
-      for (int i = 0; i < 3; i++) {  // nokeep: slice 已 pin（三分量可达）；每轮 repr_impl 产物直接入 sb，无 fresh 悬挂
+      for (int i = 0; i < 3; i++) {  // nogc: slice 已 pin（三分量可达）；每轮 repr_impl 产物直接入 sb，无 fresh 悬挂
         if (i) sb.put(vm, ", ", 2);
         Str* part = repr_impl(vm, cs[i], depth + 1);
         sb.put(vm, part->data, part->len);

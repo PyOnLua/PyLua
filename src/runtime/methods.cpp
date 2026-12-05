@@ -379,7 +379,7 @@ static Value m_str_join(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* s = as_str(vm, MSELF, "splitlines");
   bool keep = MNARG(1) && pyl_truthy(vm, MARG(1));
-  List* out = pyl_new_list(vm);
+  Rooted<List*> out(vm, pyl_new_list(vm));
   uint32_t start = 0, i = 0;
   while (i < s->len) {
     char c = s->data[i];
@@ -905,7 +905,7 @@ static Str* str_format_core(VM& vm, Str* s, uint32_t args_base, int nargs, Dict*
     if (s->data[i] == '{') {
       if (i + 1 < s->len && s->data[i + 1] == '{') { sb.putc1(vm, '{'); i += 2; continue; }
       if (depth >= 2) pyl_error(vm, EXC_VALUE, "Max string recursion exceeded");
-      // 保活表释放点：一个占位符一轮——format_value（可经 __format__ 跑用户代码）的说明串与产物在分支结束时放掉
+      // 一个占位符一轮——format_value（可经 __format__ 跑用户代码）的说明串与产物在分支结束时放掉
       uint32_t j = i + 1;
       std::string key, spec;
       CxxGuard<std::string> gkey(vm, &key), gspec(vm, &spec);  // longjmp 时析构（H14）
@@ -959,15 +959,18 @@ static Str* str_format_core(VM& vm, Str* s, uint32_t args_base, int nargs, Dict*
         }
       }
         // 转换符先于说明串应用（CPython：format(repr(v), spec)——!r 后接对齐说明串作用于repr 串）。
+        PinGuard pv(vm, v);  // v 可能是 repr/str 产物，跨 format_value(__format__ 可重入)
         if (conv) {
           if (conv == 'r') {
             v = v_ptrv(pyl_repr(vm, v));
+            pv.rebind(v);
           } else {
             Value cfn;
             if (!dict_get_str(vm, vm.builtins, pyl_str_c(vm, conv == 's' ? "str" : "ascii"), &cfn))
               pyl_error(vm, EXC_NAME, "name '%s' is not defined", conv == 's' ? "str" : "ascii");
             Value cargs[1] = {v};
             v = pyl_call(vm, cfn, cargs, 1);
+            pv.rebind(v);
           }
         }
         // 说明串与格式化产物都要跨 format_value（可经 __format__ 钩子跑用户代码——GC点）保活
@@ -1077,7 +1080,7 @@ static Value m_list_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
     if (en > (int64_t)l->size) en = l->size;
   }
   PinGuard pe(vm, VAL_NONE);
-  for (int64_t i = st; i < en; i++) {  // nokeep: 每轮只产出布尔（pyl_eq），本轮不入表
+  for (int64_t i = st; i < en; i++) {  // nogc: 每轮只产出布尔（pyl_eq），本轮不产根
     if ((uint32_t)i >= l->size) break;
     Value elem = l->items[i];
     pe.rebind(elem);
@@ -1091,7 +1094,7 @@ static Value m_list_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
   List* l = as_list(vm, MSELF, "count");
   PinGuard pe(vm, VAL_NONE);
   int64_t c = 0;
-  for (uint32_t i = 0; i < l->size; i++) {  // nokeep: 每轮只产出布尔（pyl_eq），本轮不入表
+  for (uint32_t i = 0; i < l->size; i++) {  // nogc: 每轮只产出布尔（pyl_eq），本轮不产根
     Value elem = l->items[i];
     pe.rebind(elem);
     if (pyl_eq(vm, elem, MARG(1))) c++;
@@ -1103,7 +1106,7 @@ static Value m_list_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   List* l = as_list(vm, MSELF, "remove");
   PinGuard pe(vm, VAL_NONE);
-  for (uint32_t i = 0; i < l->size; i++) {  // nokeep: 逐元素比较，只取布尔结果
+  for (uint32_t i = 0; i < l->size; i++) {  // nogc: 逐元素比较，只取布尔结果
     Value elem = l->items[i];
     pe.rebind(elem);
     if (pyl_eq(vm, elem, MARG(1))) {
@@ -1177,7 +1180,7 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     pending_exc = vm.err;  // volatile 语义经结构成员/参数规避：此值仅在 longjmp 后写一次
   } else {
     vm.recover = &sort_jb;
-    // nokeep: 本函数带本地 setjmp（禁 RAII）。key 直接写进缓冲 List：keys_l 可能在回调触发的
+    // nogc: 本函数带本地 setjmp（禁 RAII）。key 直接写进缓冲 List：keys_l 可能在回调触发的
     // minor 中晋升为老年代，写入后补写屏障（下方 gc_barrier）。
     for (uint32_t i = 0; i < sz; i++) {
       keys[i] = keyf == VAL_NONE ? items[i] : pyl_call(vm, keyf, &items[i], 1);
@@ -1194,10 +1197,10 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     };
     // 二分插入：[lo,mid) 已序，扩展到 hi（等值插在其后——首个 d(keys[m],vk)>0 位）
     auto binsort_range = [&](uint32_t lo, uint32_t mid, uint32_t hi) {
-      for (uint32_t i3 = mid; i3 < hi; i3++) {  // nokeep: 本地 setjmp 禁 RAII；比较只产出布尔
+      for (uint32_t i3 = mid; i3 < hi; i3++) {  // nogc: 本地 setjmp 禁 RAII；比较只产出布尔
         Value vi = items[i3], vk = keys[i3];
         uint32_t a = lo, b = i3;
-        while (a < b) {  // nokeep: 同上
+        while (a < b) {  // nogc: 同上
           uint32_t m = a + (b - a) / 2;
           if (dcmp(keys[m], vk) > 0) b = m; else a = m + 1;
         }
@@ -1225,7 +1228,7 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
           gc_barrier(vm, (GCObject*)tk, tkey[m3]);
         }
         uint32_t a = 0, b = mi, k = lo;
-        while (a < lenA && b < hi) {  // nokeep: 本地 setjmp 禁 RAII；比较只产出布尔
+        while (a < lenA && b < hi) {  // nogc: 本地 setjmp 禁 RAII；比较只产出布尔
           if (dcmp(tkey[a], keys[b]) <= 0) { items[k] = titem[a]; keys[k] = tkey[a]; a++; }
           else { items[k] = items[b]; keys[k] = keys[b]; b++; }
           k++;
@@ -1240,7 +1243,7 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
           gc_barrier(vm, (GCObject*)tk, tkey[m3]);
         }
         uint32_t a = mi, b = lenB, k = hi;
-        while (a > lo && b > 0) {  // nokeep: 同上
+        while (a > lo && b > 0) {  // nogc: 同上
           if (dcmp(keys[a - 1], tkey[b - 1]) > 0) { k--; a--; items[k] = items[a]; keys[k] = keys[a]; }
           else { k--; b--; items[k] = titem[b]; keys[k] = tkey[b]; }  // 等值取 B：A 留前
         }
@@ -1266,16 +1269,16 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       minrun = n2 + r;
     }
     uint32_t pos = 0;
-    while (pos < sz) {  // nokeep: 本地 setjmp 禁 RAII；比较只产出布尔
+    while (pos < sz) {  // nogc: 本地 setjmp 禁 RAII；比较只产出布尔
       if (pos + 1 == sz) { run_start[nruns] = pos; run_len[nruns] = 1; nruns++; pos++; }
       else {
         int d0 = dcmp(keys[pos], keys[pos + 1]);
         uint32_t endp = pos + 1;
         if (d0 <= 0) {  // 非严格升（相等续跑——稳定）
-          while (endp + 1 < sz && dcmp(keys[endp], keys[endp + 1]) <= 0) endp++;  // nokeep: 同上
+          while (endp + 1 < sz && dcmp(keys[endp], keys[endp + 1]) <= 0) endp++;  // nogc: 同上
           endp++;
         } else {  // 严格降 → 原地反转（相等不得入反转段——否则破坏稳定）
-          while (endp + 1 < sz && dcmp(keys[endp], keys[endp + 1]) > 0) endp++;  // nokeep: 同上
+          while (endp + 1 < sz && dcmp(keys[endp], keys[endp + 1]) > 0) endp++;  // nogc: 同上
           endp++;
           for (uint32_t x = pos, y = endp - 1; x < y; x++, y--) {
             Value wi = items[x], wk = keys[x];
@@ -1446,7 +1449,7 @@ static Value m_dict_pop(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value m_dict_popitem(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Dict* d = as_dict(vm, MSELF, "popitem");
-  for (int64_t i = (int64_t)d->esize - 1; i >= 0; i--) {  // nokeep: 按下标删 + 建元组，全程不跑用户代码
+  for (int64_t i = (int64_t)d->esize - 1; i >= 0; i--) {  // nogc: 按下标删 + 建元组，全程不跑用户代码
     if (d->entries[i].k == VAL_UNDEF) continue;
     Value kv[2] = {d->entries[i].k, d->entries[i].v};
     // 按下标删，不再跑键的 __hash__（同 m_dict_pop）
@@ -1465,7 +1468,7 @@ static Value m_dict_copy(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Dict* d = as_dict(vm, MSELF, "copy");
   Rooted<Dict*> out(vm, pyl_new_dict(vm));  // L3：构造窗挂根（实例键 __hash__/__eq__ 重入）
-  for (uint32_t i = 0; i < d->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
+  for (uint32_t i = 0; i < d->esize; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
     if (d->entries[i].k == VAL_UNDEF) continue;
     // 键、值先按位拷出并钉住：dict_set 跑键的 __hash__ / __eq__ 期间，源字典里的这个条目可能被用户代码删掉（同 m_dict_update）
     Value k = d->entries[i].k, v = d->entries[i].v;
@@ -1886,7 +1889,7 @@ static Value m_tuple_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
     if (en < 0) en = 0;
     if (en > (int64_t)t->len) en = t->len;
   }
-  for (int64_t i = st; i < en; i++)  // nokeep: 每轮只产出布尔（pyl_eq），本轮不入表
+  for (int64_t i = st; i < en; i++)  // nogc: 每轮只产出布尔（pyl_eq），本轮不产根
     if (pyl_eq(vm, t->items[i], MARG(1))) return pyl_int(vm, i);
   pyl_error(vm, EXC_VALUE, "tuple.index(x): x not in tuple");
 }
@@ -1895,7 +1898,7 @@ static Value m_tuple_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Tuple* t = (Tuple*)v_ptr(MSELF);
   int64_t c = 0;
-  for (uint32_t i = 0; i < t->len; i++)  // nokeep: 每轮只产出布尔（pyl_eq），本轮不入表
+  for (uint32_t i = 0; i < t->len; i++)  // nogc: 每轮只产出布尔（pyl_eq），本轮不产根
     if (pyl_eq(vm, t->items[i], MARG(1))) c++;
   return pyl_int(vm, c);
 }
@@ -2059,7 +2062,7 @@ static Value m_set_pop(VM& vm, uint32_t args_base, int nargs, Dict*) {
   set_check_mutable(vm, s, "pop");
   // 自 head 游标起扫：不变式"其下全死、head<esize ⇒ entries[head] 存活"（pyl.h Dict 注）⇒ 首轮即命中，均摊 O(1)。
   Dict* it = s->items;
-  for (uint32_t i = it->head; i < it->esize; i++) {  // nokeep: 按下标删，全程不跑用户代码
+  for (uint32_t i = it->head; i < it->esize; i++) {  // nogc: 按下标删，全程不跑用户代码
     Value k = it->entries[i].k;
     if (k == VAL_UNDEF) continue;
     // 按下标删，不重入（同 m_dict_pop）
@@ -2101,7 +2104,7 @@ static Value coerce_setarg(VM& vm, Value v) {
 static Value m_set_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* s = as_set(vm, MSELF, "update");
   set_check_mutable(vm, s, "update");
-  for (int i = 1; i < nargs; i++) set_absorb(vm, s, ARG(i));  // nokeep: 每轮一个实参；释放点在 set_absorb 的循环里
+  for (int i = 1; i < nargs; i++) set_absorb(vm, s, ARG(i));  // nogc: 每轮一个实参；释放点在 set_absorb 的循环里
   return VAL_NONE;
 }
 // update 族的"按谓词删元素"公共体：drop_if_in_o=true 差集（在 o 中→删）、false 交集补（不在 o 中→删）。
@@ -2125,14 +2128,14 @@ static void set_drop_update(VM& vm, Set* s, Value arg, bool drop_if_in_o) {
 static Value m_set_intersection_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* s = as_set(vm, MSELF, "intersection_update");
   set_check_mutable(vm, s, "intersection_update");
-  // nokeep: 释放点在 set_drop_update 入口（本轮 o/drop 取值之前）
+  // nogc: 释放点在 set_drop_update 入口（本轮 o/drop 取值之前）
   for (int a = 1; a < nargs; a++) set_drop_update(vm, s, ARG(a), false);
   return VAL_NONE;
 }
 static Value m_set_difference_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* s = as_set(vm, MSELF, "difference_update");
   set_check_mutable(vm, s, "difference_update");
-  // nokeep: 释放点在 set_drop_update 入口（本轮 o/drop 取值之前）
+  // nogc: 释放点在 set_drop_update 入口（本轮 o/drop 取值之前）
   for (int a = 1; a < nargs; a++) set_drop_update(vm, s, ARG(a), true);
   return VAL_NONE;
 }
@@ -2148,13 +2151,13 @@ static Value m_set_symdiff_update(VM& vm, uint32_t args_base, int nargs, Dict*) 
   List* add = pyl_new_list(vm);    // o 中不在 s → 加
   scope.keep(v_ptrv(add));
   Value vo;
-  for (uint32_t i = 0; i < s->items->esize; i++) {  // nokeep: 每轮只调 dict_get，本轮不产出对象
+  for (uint32_t i = 0; i < s->items->esize; i++) {  // nogc: 每轮只调 dict_get，本轮不产出对象
     Value k = s->items->entries[i].k;
     if (k == VAL_UNDEF) continue;
     PinGuard pk(vm, k);  // 钉住 k 再查 o（同 intersection_update）
     if (dict_get(vm, o->items, k, &vo)) list_push(vm, drop, k);
   }
-  for (uint32_t i = 0; i < o->items->esize; i++) {  // nokeep: 每轮只调 dict_get，本轮不产出对象
+  for (uint32_t i = 0; i < o->items->esize; i++) {  // nogc: 每轮只调 dict_get，本轮不产出对象
     Value k = o->items->entries[i].k;
     if (k == VAL_UNDEF) continue;
     PinGuard pk(vm, k);
@@ -2171,7 +2174,7 @@ static Value m_set_symdiff_update(VM& vm, uint32_t args_base, int nargs, Dict*) 
 // 产新集合族（frozen 随 receiver）
 static Set* set_copy_of(VM& vm, Set* s) {
   Rooted<Set*> out(vm, pyl_new_set(vm, s->frozen != 0));  // L3：构造窗挂根
-  for (uint32_t i = 0; i < s->items->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
+  for (uint32_t i = 0; i < s->items->esize; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
     Value k = s->items->entries[i].k;
     if (k == VAL_UNDEF) continue;
     PinGuard pk(vm, k);  // 同 m_set_copy
@@ -2182,20 +2185,20 @@ static Set* set_copy_of(VM& vm, Set* s) {
 static Value m_set_union(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* s = as_set(vm, MSELF, "union");
   Set* acc = set_copy_of(vm, s);
-  for (int a = 1; a < nargs; a++) set_absorb(vm, acc, ARG(a));  // nokeep: 每轮一个实参；释放点在 set_absorb 的循环里
+  for (int a = 1; a < nargs; a++) set_absorb(vm, acc, ARG(a));  // nogc: 每轮一个实参；释放点在 set_absorb 的循环里
   return v_ptrv(acc);
 }
 static Value m_set_intersection(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* s = as_set(vm, MSELF, "intersection");
   Set* acc = set_copy_of(vm, s);
   Rooted<Set*> racc(vm, acc);  // L3：acc 跨轮持续挂根（rebind 换持旧值交 GC）
-  for (int a = 1; a < nargs; a++) {  // nokeep: 每轮一个实参（个数为界）；释放点在 set_absorb 的循环里
+  for (int a = 1; a < nargs; a++) {  // nogc: 每轮一个实参（个数为界）；释放点在 set_absorb 的循环里
     RootScope scope(vm);  // 本轮 o/na 挂根，循环体末统一回收
     Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, ARG(a))));
     Set* na = pyl_new_set(vm, s->frozen != 0);
     scope.keep(v_ptrv(na));
     Value vo;
-    for (uint32_t i = 0; i < acc->items->esize; i++) {  // nokeep: 每轮只调 dict_get，本轮不产出对象
+    for (uint32_t i = 0; i < acc->items->esize; i++) {  // nogc: 每轮只调 dict_get，本轮不产出对象
       Value k = acc->items->entries[i].k;
       if (k == VAL_UNDEF) continue;
       PinGuard pk(vm, k);  // 钉住 k 跨 dict_get + dict_set（两者的 __hash__ / __eq__ 都可能改 acc）
@@ -2209,10 +2212,10 @@ static Value m_set_intersection(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value m_set_difference(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* s = as_set(vm, MSELF, "difference");
   Rooted<Set*> drops(vm, pyl_new_set(vm, false));  // L3：构造窗挂根
-  for (int a = 1; a < nargs; a++) {  // nokeep: 每轮一个实参（个数为界）；释放点在 set_absorb 的循环里
+  for (int a = 1; a < nargs; a++) {  // nogc: 每轮一个实参（个数为界）；释放点在 set_absorb 的循环里
     RootScope scope(vm);  // 本轮 o 挂根，循环体末统一回收
     Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, ARG(a))));
-    for (uint32_t i = 0; i < o->items->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
+    for (uint32_t i = 0; i < o->items->esize; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
       Value k = o->items->entries[i].k;
       if (k == VAL_UNDEF) continue;
       PinGuard pk(vm, k);  // 同 m_set_copy
@@ -2221,7 +2224,7 @@ static Value m_set_difference(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   Value vo;
   Rooted<Set*> out(vm, pyl_new_set(vm, s->frozen != 0));  // L3：构造窗挂根
-  for (uint32_t i = 0; i < s->items->esize; i++) {  // nokeep: 每轮只调 dict_get，本轮不产出对象
+  for (uint32_t i = 0; i < s->items->esize; i++) {  // nogc: 每轮只调 dict_get，本轮不产出对象
     Value k = s->items->entries[i].k;
     if (k == VAL_UNDEF) continue;
     PinGuard pk(vm, k);  // 钉住 k 跨 dict_get + dict_set
@@ -2242,7 +2245,7 @@ static bool set_all_in(VM& vm, Set* a, Set* b, bool want_in) {
   RootScope scope(vm);
   RootScope::Slot pk = scope.slot(VAL_NONE);
   Value vo;
-  for (uint32_t i = 0; i < a->items->esize; i++) {  // nokeep: 每轮只调 dict_get，本轮不产出对象
+  for (uint32_t i = 0; i < a->items->esize; i++) {  // nogc: 每轮只调 dict_get，本轮不产出对象
     if (!a->items->entries) break;
     Value k = a->items->entries[i].k;
     if (k == VAL_UNDEF) continue;
@@ -2833,7 +2836,7 @@ static Value m_bl_splitlines(VM& vm, uint32_t args_base, int nargs, Dict*) {
   const uint8_t* d = v_bl_data(self);
   uint32_t len = v_bl_len(self);
   bool keep = MNARG(1) && pyl_truthy(vm, MARG(1));
-  List* out = pyl_new_list(vm);
+  Rooted<List*> out(vm, pyl_new_list(vm));
   uint32_t start = 0, i = 0;
   while (i < len) {
     uint8_t c = d[i];
@@ -2969,7 +2972,7 @@ static Value m_bytes_fromhex(VM& vm, uint32_t args_base, int nargs, Dict*) {
   uint32_t n = 0;
   Value keep = VAL_NONE;
   fromhex_arg(vm, ARG(0), &p, &n, &keep);
-  // nokeep: keep（memview 扁平化产物）与 b 均由 gc_alloc 入保活表，native 窗内不被截断
+  // nogc: keep（memview 扁平化产物）与 b 未根，但到使用/返回之间无 safepoint
   ByteArray* b = pyl_new_bytearray(vm, nullptr, 0);
   parse_hex_into(vm, p, n, b);
   return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
@@ -2981,7 +2984,7 @@ static Value m_bytearray_fromhex(VM& vm, uint32_t args_base, int nargs, Dict*) {
   uint32_t n = 0;
   Value keep = VAL_NONE;
   fromhex_arg(vm, ARG(0), &p, &n, &keep);
-  // nokeep: keep（memview 扁平化产物）与 b 均由 gc_alloc 入保活表，native 窗内不被截断
+  // nogc: keep（memview 扁平化产物）与 b 未根，但到使用/返回之间无 safepoint
   ByteArray* b = pyl_new_bytearray(vm, nullptr, 0);
   parse_hex_into(vm, p, n, b);
   return v_ptrv(b);
@@ -3010,7 +3013,7 @@ static Value m_int_bit_length(VM& vm, uint32_t args_base, int nargs, Dict*) {
   BigInt* b = bi_of_value(vm, self);
   if (b->len == 0) return pyl_int(vm, 0);
   Bytes* mag = bi_mag_bytes(vm, b);
-  // nokeep: mag 由 gc_alloc 入保活表，native 窗内跨 pyl_int 不被截断
+  // nogc: mag 未根，但到 pyl_int 之间无 safepoint
   int64_t bits = (int64_t)mag->len * 8;
   uint8_t top = mag->data[0];
   while (!(top & 0x80)) { bits--; top = (uint8_t)(top << 1); }
@@ -3294,7 +3297,7 @@ static Value payload_init_fill(VM& vm, const SlotDesc* sd, uint32_t args_base, i
   pt.rebind(tmp);
   if (sd->kind == PK_DICT) {
     Dict* d = (Dict*)v_ptr(p), * src = (Dict*)v_ptr(tmp);
-    for (uint32_t i = 0; i < src->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
+    for (uint32_t i = 0; i < src->esize; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
       if (src->entries[i].k == VAL_UNDEF) continue;
       Value k = src->entries[i].k, v = src->entries[i].v;
       PinGuard pk(vm, k);
@@ -3306,7 +3309,7 @@ static Value payload_init_fill(VM& vm, const SlotDesc* sd, uint32_t args_base, i
     for (uint32_t i = 0; i < src->size; i++) list_push(vm, l, src->items[i]);  // 不重入：无需逐个钉
   } else {
     Set* s = (Set*)v_ptr(p), * src = (Set*)v_ptr(tmp);
-    for (uint32_t i = 0; i < src->items->esize; i++) {  // nokeep: 每轮只调 set_add，本轮不产出对象
+    for (uint32_t i = 0; i < src->items->esize; i++) {  // nogc: 每轮只调 set_add，本轮不产出对象
       if (src->items->entries[i].k == VAL_UNDEF) continue;
       PinGuard pk(vm, src->items->entries[i].k);
       set_add(vm, s, src->items->entries[i].k);

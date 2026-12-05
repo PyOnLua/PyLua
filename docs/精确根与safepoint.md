@@ -123,7 +123,29 @@ using HandleScope = RootScope;   // roots_n 水位 + LIFO 收口
 
 ---
 
-## 7. 验证建议
+## 7. 迁移记录（2026-12-05，`src/` 除 `src/ext/`）
+
+已按新契约迁移：
+
+- `src/core/`、`src/runtime/`、`src/vm/`、`src/compiler/`、`src/host/`；
+- `src/ext/ctypes/` 已迁移（2026-12-05）；`src/ext/` 其余插件（complex/hashlib/socket/ssl/sqlite3/mariadb/psycopg/expat/aes_gcm_siv 等）下一步。
+
+本轮补的根安全点：
+
+- `str_format_core`：`!r/!s` 转换产物 `v` 用 `PinGuard` 跨 `format_value(__format__)`。
+- `pyl_getattr` / `pyl_setattr` 插件分支：`name` 用 `PinGuard` 跨插件 hook（hook 可经 API 分配/GC）。
+- `pyl_getattr` 函数 `__code__` 分支：`name` 跨 `pyl_code_from_proto`。
+- `type_setattr_default`：`name` 跨 `type_slot_write`（property setter）。
+- `n_generic_base` / `n_class_getitem` / `n_type_or` / `n_type_ror` / `sy_breakpointhook`：导入名 `Str*` 跨 `pyl_import_module`。
+- `m_str_splitlines` / `m_bl_splitlines` / `m_u32_splitlines` / `m_arr_tolist` / `mm_group` / `json_from_yy(ARR)`：结果容器改 `Rooted`。
+- 插件 API `api->new_*` / `pcall` / `getattr` / `getitem` / `getiter` / `iternext` / `kwargs` / `repr` 的返回值**不自动入根**；插件跨 API 调用继续使用某个值时，必须显式 `api->pin`，用完 `api->unpin`。`src/ext/ctypes/ctypes_core.c` 已按此迁移（盒/列表/批量读结果显式挂根，长循环每 1024 次 `api->gc_poll`）。
+- 旧 `nokeep` 注释统一改为 `nogc` / “不产根”，不再引用保活表。
+
+审计口径：函数内“分配 + 可重入入口”同时出现时，活值必须显式根化或证明到使用点之间无 safepoint；已逐项核对，剩余脚本报出的项均为“无活值跨 safepoint”的误报（如只把新值作为 `pyl_call` 实参、命中后立即返回、或纯注册/构造窗）。
+
+---
+
+## 8. 验证建议
 
 1. `python -X utf8 tools/safepoint_check.py`
 2. `./build.sh apicheck`：根水位/LIFO/死区断言。

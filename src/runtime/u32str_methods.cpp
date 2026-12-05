@@ -275,7 +275,7 @@ static Value m_u32_rsplit(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value m_u32_splitlines(VM& vm, uint32_t args_base, int nargs, Dict*) {
   U32Str* u = as_u32(vm, MSELF, "splitlines");
   bool keep = MNARG(1) && pyl_truthy(vm, MARG(1));
-  List* out = pyl_new_list(vm);
+  Rooted<List*> out(vm, pyl_new_list(vm));
   uint32_t n = u->len, start = 0;
   bool any = false;  // 当前行缓冲非空（str 版判 sb.len——末尾无内容不产空行）
   for (uint32_t i = 0; i < n; i++) {
@@ -489,7 +489,7 @@ static Value m_u32_startswith(VM& vm, uint32_t args_base, int nargs, Dict*) {
   find_window_args(vm, args_base, nargs, (int64_t)u->len, "startswith", &st, &en);
   if (v_is_ptr(a) && v_ptr(a)->tt == T_TUPLE) {
     Tuple* tp = (Tuple*)v_ptr(a);
-    for (uint32_t i = 0; i < tp->len; i++)  // nokeep: u32_prefix_match 不跑用户代码；元组元素个数有限
+    for (uint32_t i = 0; i < tp->len; i++)  // nogc: u32_prefix_match 不跑用户代码；元组元素个数有限
       if (u32_prefix_match(vm, u, tp->items[i], true, st, en)) return VAL_TRUE;
     return VAL_FALSE;
   }
@@ -504,7 +504,7 @@ static Value m_u32_endswith(VM& vm, uint32_t args_base, int nargs, Dict*) {
   find_window_args(vm, args_base, nargs, (int64_t)u->len, "endswith", &st, &en);
   if (v_is_ptr(a) && v_ptr(a)->tt == T_TUPLE) {
     Tuple* tp = (Tuple*)v_ptr(a);
-    for (uint32_t i = 0; i < tp->len; i++)  // nokeep: 同 startswith
+    for (uint32_t i = 0; i < tp->len; i++)  // nogc: 同 startswith
       if (u32_prefix_match(vm, u, tp->items[i], false, st, en)) return VAL_TRUE;
     return VAL_FALSE;
   }

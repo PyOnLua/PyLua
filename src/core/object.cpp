@@ -208,7 +208,7 @@ Set* pyl_new_set_tmp(VM& vm, bool frozen) {
   Set* s = (Set*)gc_alloc_tmp(vm, T_SET, sizeof(Set));
   s->items = nullptr;
   s->frozen = frozen ? 1 : 0;
-  s->items = pyl_new_dict_tmp(vm);  // 内部条目块经 s 可达，不单独入表
+  s->items = pyl_new_dict_tmp(vm);  // 内部条目块经 s 可达，不单独入根
   return s;
 }
 Set* pyl_new_set(VM& vm, bool frozen) {
@@ -653,7 +653,7 @@ static bool mv_eq_impl(VM& vm, MemView* x, MemView* y) {
   bool fast = x->fmt == y->fmt && x->itemsize == y->itemsize && x->fmt != '?' &&
               x->fmt != 'f' && x->fmt != 'd' && x->fmt != 'e' && (x->contig & 1) && (y->contig & 1);
   if (fast) return memcmp(x->data, y->data, (size_t)x->len * x->itemsize) == 0;
-  for (uint32_t i = 0; i < x->len; i++) {  // nokeep: 逐元素比较只产出布尔；unpack 产纯值
+  for (uint32_t i = 0; i < x->len; i++) {  // nogc: 逐元素比较只产出布尔；unpack 产纯值
                                             // （int/bytes/float/bool），pyl_eq 不重入用户代码
     Value ea = mv_unpack_one(vm, mv_flat_addr(x, (int64_t)i), x->fmt, x->itemsize);
     Value eb = mv_unpack_one(vm, mv_flat_addr(y, (int64_t)i), y->fmt, y->itemsize);
@@ -668,7 +668,7 @@ static bool mv_eq_buffer(VM& vm, MemView* x, Value other) {
     return false;
   if (x->len == 0) return true;
   if (x->contig & 1) return memcmp(x->data, v_bl_data(other), n) == 0;
-  for (uint32_t i = 0; i < x->len; i++) {  // nokeep: 逐元素比较只产出布尔（同 mv_eq_impl）
+  for (uint32_t i = 0; i < x->len; i++) {  // nogc: 逐元素比较只产出布尔（同 mv_eq_impl）
     Value ea = mv_unpack_one(vm, mv_elem1(x, (int64_t)i), x->fmt, x->itemsize);
     if (!pyl_eq(vm, ea, pyl_int(vm, v_bl_data(other)[i]))) return false;
   }
@@ -1092,7 +1092,7 @@ restart:
   if (d->elive == 0) return false;  // 键的 __hash__ / 探测中的 __eq__ 把表清空了（dict_clear 释放索引表）
   const uint64_t gen0 = d->gen;  // 探测期间结构是否被 __eq__ 改动（64 位不截断）
   uint32_t j = (uint32_t)h & (d->icap - 1);
-  while (d->index[j]) {  // nokeep: 探测环每轮只调 pyl_eq 取布尔，本轮不产出对象
+  while (d->index[j]) {  // nogc: 探测环每轮只调 pyl_eq 取布尔，本轮不产出对象
     if (d->index[j] != DICT_TOMB) {
       uint32_t ei = d->index[j] - 1;
       Value ek = d->entries[ei].k;
@@ -1125,7 +1125,7 @@ restart:
   dict_guard_tombs(vm, d);  // 非空槽将达半表先压缩（墓碑不变式的插入半边）
   const uint64_t gen0 = d->gen;  // 探测期间结构是否被 __eq__ 改动（64 位不截断）
   uint32_t j = (uint32_t)h & (d->icap - 1);
-  while (d->index[j]) {  // nokeep: 探测环每轮只调 pyl_eq 取布尔，本轮不产出对象
+  while (d->index[j]) {  // nogc: 探测环每轮只调 pyl_eq 取布尔，本轮不产出对象
     if (d->index[j] != DICT_TOMB) {
       uint32_t ei = d->index[j] - 1;
       Value ek = d->entries[ei].k;
@@ -1169,7 +1169,7 @@ restart:
   dict_guard_tombs(vm, d);  // 非空槽将达半表先压缩（墓碑不变式的插入半边，见其头注）
   const uint64_t gen0 = d->gen;  // 探测期间结构是否被 __eq__ 改动（64 位不截断）
   uint32_t j = (uint32_t)h & (d->icap - 1);
-  while (d->index[j]) {  // nokeep: 探测环每轮只调 pyl_eq 取布尔，本轮不产出对象
+  while (d->index[j]) {  // nogc: 探测环每轮只调 pyl_eq 取布尔，本轮不产出对象
     if (d->index[j] != DICT_TOMB) {
       uint32_t ei = d->index[j] - 1;
       Value ek = d->entries[ei].k;
@@ -1216,7 +1216,7 @@ restart:
   if (d->elive == 0) return -1;  // 键的 __hash__ / 探测中的 __eq__ 把表清空了
   const uint64_t gen0 = d->gen;  // 探测期间结构是否被 __eq__ 改动（64 位不截断）
   uint32_t j = (uint32_t)h & (d->icap - 1);
-  while (d->index[j]) {  // nokeep: 探测环每轮只调 pyl_eq 取布尔，本轮不产出对象
+  while (d->index[j]) {  // nogc: 探测环每轮只调 pyl_eq 取布尔，本轮不产出对象
     if (d->index[j] != DICT_TOMB) {
       uint32_t ei = d->index[j] - 1;
       Value ek = d->entries[ei].k;
@@ -1243,7 +1243,7 @@ restart:
   if (d->elive == 0) return false;  // 键的 __hash__ / 探测中的 __eq__ 把表清空了
   const uint64_t gen0 = d->gen;  // 探测期间结构是否被 __eq__ 改动（64 位不截断）
   uint32_t j = (uint32_t)h & (d->icap - 1);
-  while (d->index[j]) {  // nokeep: 探测环每轮只调 pyl_eq 取布尔，本轮不产出对象
+  while (d->index[j]) {  // nogc: 探测环每轮只调 pyl_eq 取布尔，本轮不产出对象
     if (d->index[j] != DICT_TOMB) {
       uint32_t ei = d->index[j] - 1;
       Value ek = d->entries[ei].k;
@@ -1385,7 +1385,7 @@ uint64_t pyl_hash(VM& vm, Value v) {
         CxxGuard<CmpDepthGuard> gdg(vm, &dg);
         PinGuard pt(vm, v);  // 嵌套元组元素 __hash__ 可能清空外层容器并 GC
         uint64_t h = 1469598103934665603ull;
-        for (uint32_t i = 0; i < t->len; i++) {  // nokeep: 逐元素递归求哈希，只产出整数
+        for (uint32_t i = 0; i < t->len; i++) {  // nogc: 逐元素递归求哈希，只产出整数
           h ^= pyl_hash(vm, t->items[i]);
           h *= 1099511628211ull;
         }
@@ -1426,7 +1426,7 @@ uint64_t pyl_hash(VM& vm, Value v) {
       CxxGuard<CmpDepthGuard> gdg(vm, &dg);
       PinGuard ps(vm, v);  // 嵌套 frozenset 元素 __hash__ 可能清空外层容器并 GC
       uint64_t h = 0;
-      for (uint32_t i = 0; i < s->items->esize; i++) {  // nokeep: 逐元素递归求哈希，只产出整数
+      for (uint32_t i = 0; i < s->items->esize; i++) {  // nogc: 逐元素递归求哈希，只产出整数
         if (s->items->entries[i].k == VAL_UNDEF) continue;
         h += pyl_hash(vm, s->items->entries[i].k);  // 加法交换群：与迭代次序无关
       }
@@ -1457,7 +1457,7 @@ uint64_t pyl_hash(VM& vm, Value v) {
       PinGuard ps(vm, v);  // 分量 __hash__ 可能清空持有容器并 GC
       uint64_t h = 1469598103934665603ull;
       Value cs[3] = {s->start, s->stop, s->step};
-      for (int i = 0; i < 3; i++) {  // nokeep: 逐分量递归求哈希，只产出整数（tuple 同型 FNV）
+      for (int i = 0; i < 3; i++) {  // nogc: 逐分量递归求哈希，只产出整数（tuple 同型 FNV）
         h ^= pyl_hash(vm, cs[i]);
         h *= 1099511628211ull;
       }
@@ -1482,7 +1482,7 @@ static int cmp_i64_dbl(int64_t i, double d) {
 Set* pyl_dictview_as_set(VM& vm, DictView* v) {
   Rooted<Set*> s(vm, pyl_new_set(vm, false));
   PinGuard eg(vm, VAL_NONE);  // 元组建中临时根（items 路径）
-  for (uint32_t i = 0; i < v->d->esize; i++) {  // nokeep: 每轮只调 dict_set，本轮不产出对象
+  for (uint32_t i = 0; i < v->d->esize; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
     if (v->d->entries[i].k == VAL_UNDEF) continue;
     Value elem;
     if (v->kind == 0) {
@@ -1503,13 +1503,13 @@ Set* pyl_dictview_as_set(VM& vm, DictView* v) {
 // __ne__ 优先（CPython 语义：!= 先查 __ne__，未定义回落 !__eq__；左实例先、右实例反射）
 bool pyl_ne(VM& vm, Value a, Value b) {
   Value pair[2][2] = {{a, b}, {b, a}};
-  for (int i = 0; i < 2; i++) {  // nokeep: 至多 2 轮（两侧操作数），只取布尔结果
+  for (int i = 0; i < 2; i++) {  // nogc: 至多 2 轮（两侧操作数），只取布尔结果
     Value lhs = pair[i][0];
     if (v_is_ptr(lhs) && v_ptr(lhs)->tt == T_INSTANCE) {
       Value f = type_find_attr(vm, ((Instance*)v_ptr(lhs))->type, pyl_rstr(vm, RID_NE));
       if (f != VAL_UNDEF) {
         Value args[2] = {lhs, pair[i][1]};
-        // a/b 跨这次调用后仍供对侧/回落比较使用：由调用方栈或保活表保活（本函数无释放点）
+        // a/b 跨这次调用后仍供对侧/回落比较使用：由调用方栈根保活（本函数不再自动入根）
         Value r = pyl_call(vm, f, args, 2);
         // NotImplemented：本侧未实现——试对侧 __ne__，再回落 !__eq__（CPython 同）
         if (!v_is_notimpl(vm, r)) return v_truthy_raw(r);
@@ -1706,7 +1706,7 @@ bool pyl_eq(VM& vm, Value a, Value b) {
       CxxGuard<CmpDepthGuard> gdg(vm, &dg);
       PinGuard pa(vm, a), pb(vm, b);
       PinGuard pea(vm, VAL_NONE), peb(vm, VAL_NONE);
-      for (uint32_t i = 0; i < la->size; i++) {  // nokeep: 每轮只产出布尔（pyl_eq），本轮不入表
+      for (uint32_t i = 0; i < la->size; i++) {  // nogc: 每轮只产出布尔（pyl_eq），本轮不产根
         // 元素先按位拷出并钉住；每轮复核右表长度——pyl_eq 里用户 __eq__ 可能清空外层或本表并 GC
         if (i >= lb->size) return false;
         Value ea = la->items[i], eb = lb->items[i];
@@ -1722,7 +1722,7 @@ bool pyl_eq(VM& vm, Value a, Value b) {
       CmpDepthGuard dg = cmp_depth_enter(vm);
       CxxGuard<CmpDepthGuard> gdg(vm, &dg);
       PinGuard pa(vm, a), pb(vm, b);
-      for (uint32_t i = 0; i < ta->len; i++)  // nokeep: 同上
+      for (uint32_t i = 0; i < ta->len; i++)  // nogc: 同上
         if (!pyl_eq(vm, ta->items[i], tb->items[i])) return false;
       return true;
     }
@@ -1733,7 +1733,7 @@ bool pyl_eq(VM& vm, Value a, Value b) {
       CxxGuard<CmpDepthGuard> gdg(vm, &dg);
       PinGuard pa(vm, a), pb(vm, b);
       PinGuard pk(vm, VAL_NONE), pv(vm, VAL_NONE), po(vm, VAL_NONE);
-      for (uint32_t i = 0; i < da->esize; i++) {  // nokeep: 逐元素比较，只取布尔结果
+      for (uint32_t i = 0; i < da->esize; i++) {  // nogc: 逐元素比较，只取布尔结果
         if (!da->entries || da->entries[i].k == VAL_UNDEF) continue;
         // 先拷出 k/v 并钉住再调 dict_get：__hash__/__eq__ 可能 clear da 使 da->entries 置空并 GC
         Value k = da->entries[i].k;
@@ -1770,7 +1770,7 @@ bool pyl_eq(VM& vm, Value a, Value b) {
       PinGuard pa(vm, a), pb(vm, b);
       PinGuard pk(vm, VAL_NONE);
       Value out;
-      for (uint32_t i = 0; i < sa->items->esize; i++) {  // nokeep: 逐元素比较，只取布尔结果
+      for (uint32_t i = 0; i < sa->items->esize; i++) {  // nogc: 逐元素比较，只取布尔结果
         if (!sa->items->entries) break;
         Value k = sa->items->entries[i].k;
         if (k == VAL_UNDEF) continue;
@@ -1835,7 +1835,7 @@ bool pyl_set_subset(VM& vm, Value a, Value b) {
   CxxGuard<CmpDepthGuard> gdg(vm, &dg);
   PinGuard pa(vm, a), pb(vm, b), pk(vm, VAL_NONE);
   Value vo;
-  for (uint32_t i = 0; i < sa->items->esize; i++) {  // nokeep: 每轮只调 dict_get，本轮不产出对象
+  for (uint32_t i = 0; i < sa->items->esize; i++) {  // nogc: 每轮只调 dict_get，本轮不产出对象
     Value k = sa->items->entries[i].k;
     if (k == VAL_UNDEF) continue;
     pk.rebind(k);
@@ -1967,7 +1967,7 @@ int pyl_cmp(VM& vm, Value a, Value b, uint8_t cmpop) {
         PinGuard pea(vm, VAL_NONE), peb(vm, VAL_NONE);
         uint32_t na = len_of(a), nb = len_of(b);
         uint32_t mn = na < nb ? na : nb;
-        for (uint32_t i = 0; i < mn; i++) {  // nokeep: 逐元素比较，只取布尔结果
+        for (uint32_t i = 0; i < mn; i++) {  // nogc: 逐元素比较，只取布尔结果
           if (i >= len_of(a) || i >= len_of(b)) break;  // 比较期间被缩短：按当前长度分出结果
           Value ea = item_of(a, i), eb = item_of(b, i);  // 先按位拷出并钉住，再跨 pyl_eq/pyl_cmp 使用
           pea.rebind(ea);
@@ -1986,7 +1986,7 @@ int pyl_cmp(VM& vm, Value a, Value b, uint8_t cmpop) {
         PinGuard pa(vm, a), pb(vm, b);
         PinGuard pea(vm, VAL_NONE), peb(vm, VAL_NONE);
         Value ca1[3] = {sa->start, sa->stop, sa->step}, cb1[3] = {sb->start, sb->stop, sb->step};
-        for (int i = 0; i < 3; i++) {  // nokeep: 逐分量比较，只取结果
+        for (int i = 0; i < 3; i++) {  // nogc: 逐分量比较，只取结果
           pea.rebind(ca1[i]);
           peb.rebind(cb1[i]);
           if (!pyl_eq(vm, ca1[i], cb1[i])) return pyl_cmp(vm, ca1[i], cb1[i]);
@@ -2259,7 +2259,7 @@ static bool descr_field_read(VM& vm, Value obj, Str* name, Value* out) {
   }
   if (str_eq(name, pyl_str_c(vm, "__isabstractmethod__"))) {
     int ncheck = w->kind == W_PROPERTY ? 3 : 1;
-    for (int i = 0; i < ncheck; i++) {  // nokeep: 只产出布尔，本轮不入表
+    for (int i = 0; i < ncheck; i++) {  // nogc: 只产出布尔，本轮不产根
       Value f = i == 0 ? w->a : i == 1 ? w->b : w->c;
       if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION && ((Function*)v_ptr(f))->attrs) {
         Value av;
@@ -2383,7 +2383,7 @@ static Value super_getattr(VM& vm, Super* sp, Str* name) {
     if (t->mro[i] == sp->cls) { from = i + 1; break; }
   // 取到的方法绑定到谁：常规是 obj；元类方法里的 super.__call__ 绑定到首参 cls
   Value self_v = v_is_ptr(sp->bind) ? sp->bind : sp->obj;
-  for (uint32_t j = from; j < t->nmro; j++) {  // nokeep: 命中即返回，至多产出一个绑定方法
+  for (uint32_t j = from; j < t->nmro; j++) {  // nogc: 命中即返回，至多产出一个绑定方法
     Dict* d = t->mro[j]->dict;
     if (!(d && dict_get_str(vm, d, name, &out))) continue;
     Value wv = descr_as_wrapper(vm, out);
@@ -3099,6 +3099,7 @@ void type_delattr_default(VM& vm, Value obj, Str* name) {
 void type_setattr_default(VM& vm, Value obj, Str* name, Value v) {
   vm.type_dict_epoch++;
   Type* t = (Type*)v_ptr(obj);
+  PinGuard pname(vm, v_ptrv(name));  // type_slot_write 可跑描述符/property setter；名字跨调用
   // IMMUTABLETYPE（类型标志轮）
   if ((t->tp_flags & TFC_IMMUTABLETYPE) && !(t->tp_flags & TFC_HEAPTYPE))
     pyl_error(vm, EXC_TYPE, "cannot set '%s' attribute of immutable type '%s'",
@@ -3359,6 +3360,7 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       }
       if (dunder_name(name, 7) && str_eq(name, pyl_str_c(vm, "__code__"))) {
         PinGuard pf(vm, v_ptrv(f));  // 构造 code 对象的 pyl_call 可重入 → f->slots 重取前须保活
+        PinGuard pname(vm, v_ptrv(name));  // code 构造可跑 prelude 脚本/GC：名字跨调用
         if (!f->slots) {
           f->slots = pyl_new_dict(vm);
           gc_barrier(vm, o, v_ptrv(f->slots));  // 首建边屏障（同实例 attrs 的 B2）
@@ -3502,6 +3504,7 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
     if (o->tt == T_PLUGIN) {
       PluginObj* po = (PluginObj*)o;
       const pyl_obj_hooks* hk = po->hooks;
+      PinGuard pname(vm, v_ptrv(name));  // getattr 钩子可经 api 分配/GC；名字跨钩子
       const char* tn = hk && hk->type_name ? hk->type_name
                         : (po->type && po->type->name ? po->type->name->data : "plugin");
       // __class__ / __dict__（v5；__dict__ 仅 ALLOW_ATTRS 时可用）
@@ -3868,6 +3871,7 @@ void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
     if (o->tt == T_PLUGIN) {
       PluginObj* po = (PluginObj*)o;
       const pyl_obj_hooks* hk = po->hooks;
+      PinGuard pname(vm, v_ptrv(name));  // setattr 钩子可经 api 分配/GC；名字跨钩子
       const char* tn = hk && hk->type_name ? hk->type_name
                         : (po->type && po->type->name ? po->type->name->data : "plugin");
       bool attrs_ok = plugin_allows_attrs(hk);
@@ -5147,7 +5151,7 @@ bool pyl_contains(VM& vm, Value item, Value container) {
           // pyl_eq 可跑用户 __eq__（可能 del 该键并触发 GC）：条目值先拷出钉住再比较——
           // 否则元素失去全部引用被回收，pyl_eq 的实例反射路径随后解引用陈旧 Value
           PinGuard pe(vm, VAL_NONE);
-          for (uint32_t i = 0; i < v->d->esize; i++) {  // nokeep: 每轮只产出布尔（pyl_eq），本轮不入表
+          for (uint32_t i = 0; i < v->d->esize; i++) {  // nogc: 每轮只产出布尔（pyl_eq），本轮不产根
             if (v->d->entries[i].k == VAL_UNDEF) continue;
             Value ev = v->d->entries[i].v;
             pe.rebind(ev);
@@ -5168,7 +5172,7 @@ bool pyl_contains(VM& vm, Value item, Value container) {
         List* l = (List*)o;
         // pyl_eq 可跑用户 __eq__（可能 clear 本表并触发 GC）：元素先拷出钉住再比较
         PinGuard pe(vm, VAL_NONE);
-        for (uint32_t i = 0; i < l->size; i++) {  // nokeep: 每轮只产出布尔（pyl_eq），本轮不入表
+        for (uint32_t i = 0; i < l->size; i++) {  // nogc: 每轮只产出布尔（pyl_eq），本轮不产根
           Value e = l->items[i];
           pe.rebind(e);
           if (pyl_eq(vm, e, item)) return true;
@@ -5177,7 +5181,7 @@ bool pyl_contains(VM& vm, Value item, Value container) {
       }
       case T_TUPLE: {
         Tuple* t = (Tuple*)o;
-        for (uint32_t i = 0; i < t->len; i++)  // nokeep: 同上
+        for (uint32_t i = 0; i < t->len; i++)  // nogc: 同上
           if (pyl_eq(vm, t->items[i], item)) return true;
         return false;
       }

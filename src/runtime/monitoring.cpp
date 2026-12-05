@@ -210,7 +210,7 @@ static void mon_prune_dead_frames(VM& vm, MonitorState* m) {
     }
     if (dead) keys[n++] = k;
   }
-  for (int i = 0; i < n; i++) dict_del(vm, d, keys[i]);  // nokeep: 整数键、无用户代码、无分配
+  for (int i = 0; i < n; i++) dict_del(vm, d, keys[i]);  // nogc: 整数键、无用户代码、无分配
   if (n) {
     vm.mon_frames = d->elive ? 1 : 0;
     vm.mon_any = (vm.mon_active || vm.mon_frames) ? 1 : 0;
@@ -286,7 +286,7 @@ static Value frame_locals(VM& vm, FrameObj* f) {
       v_ptr(f->globals)->tt == T_DICT)
     return f->globals;
   Dict* d = pyl_new_dict(vm);
-  // nokeep: d 由 gc_alloc 入保活表（非 _tmp），本函数只在 dict_set（无用户代码）间持有它
+  // nogc: d 未被根化，但本函数只在 dict_set（无用户代码、无 safepoint）间持有它
   if (!p->varnames || !p->localvars) {  // 旧 .plc / --strip：退化为仅形参
     for (uint32_t i = 0; i < p->nparam_names && i < p->maxstack; i++) {
       Value v = f->ci->base[i];
@@ -944,7 +944,7 @@ static Value sy_getframe(VM& vm, uint32_t ab, int nargs, Dict*) {
 }
 static Value sy_current_frames(VM& vm, uint32_t, int, Dict*) {
   Value fv = mon_frame_at_depth(vm, 0);
-  Dict* d = pyl_new_dict(vm);  // nokeep: 入保活表；dict_set 无用户代码
+  Dict* d = pyl_new_dict(vm);  // nogc: dict_set 无用户代码/safepoint
   dict_set(vm, d, pyl_int(vm, 0), fv);
   return v_ptrv(d);
 }
