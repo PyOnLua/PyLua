@@ -1,0 +1,16 @@
+# 632_stdlib_semantics — int 空白、format fill+align、split 尾空白、join 类型、sort reverse 真值。
+print(int(' 42 '), int('\t-7\n'))
+print(format(42, '>>10'))
+print(format(42, '=^10'))
+print(repr('a b   '.split(None, 1)))
+print(repr('a b   '.split(None, 0)))
+print(repr(b'a b   '.split(None, 1)))
+try:
+    ','.join([1, 2])
+    print('join no-error')
+except TypeError:
+    print('join TypeError')
+l = [2, 1]
+l.sort(reverse=[])
+print(l)
+print(sorted([2, 1], reverse={}))

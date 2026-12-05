@@ -151,6 +151,12 @@ bool num_underscores_ok(const char* s, uint32_t n, int base) {
 }
 
 bool str_to_int64(const char* s, uint32_t n, int64_t* out) {
+  // CPython int() 接受前后空白；str_to_double 已同口径（原先 int(' 42 ') 直接失败）
+  auto is_ws = [](char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+  };
+  while (n && is_ws(s[0])) { s++; n--; }
+  while (n && is_ws(s[n - 1])) n--;
   if (n == 0) return false;
   if (!num_underscores_ok(s, n, 10)) return false;
   uint32_t i = 0;
@@ -296,15 +302,21 @@ Str* format_value(VM& vm, Value v, Str* spec) {
   char type = 0;
   const char* sp = spec->data;
   uint32_t n = spec->len, i = 0;
-  if (n >= 1 && (sp[0] == '<' || sp[0] == '>' || sp[0] == '^' || sp[0] == '=')) {
-    align = sp[0]; i = 1;
-  } else if (n >= 2) {
+  // CPython：第二码点是 align 时，首码点是 fill；否则首码点本身是 align。
+  // 先判 fill+align（'>>10' = fill '>' + align '>'），再退回单字符 align。
+  bool align_set = false;
+  if (n >= 2) {
     uint32_t fadv;
     pyl_utf8_get((const uint8_t*)sp, n, &fadv);  // 首码点字节数（容错：非法→1）
     if (fadv < n && (sp[fadv] == '<' || sp[fadv] == '>' || sp[fadv] == '^' || sp[fadv] == '=')) {
       memcpy(fillbuf, sp, fadv);
       fillp = fillbuf; filln = fadv; align = sp[fadv]; i = fadv + 1;
+      align_set = true;
     }
+  }
+  if (!align_set && n >= 1 &&
+      (sp[0] == '<' || sp[0] == '>' || sp[0] == '^' || sp[0] == '=')) {
+    align = sp[0]; i = 1;
   }
   if (i < n && (sp[i] == '+' || sp[i] == '-' || sp[i] == ' ')) { sign = sp[i]; i++; }
   if (i < n && sp[i] == 'z') { zflag = true; i++; }  // 3.12+：-0.0 归一为 0.0（仅 float 值）

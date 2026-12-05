@@ -256,11 +256,9 @@ static void split_ws(VM& vm, List* out, Str* s, int64_t maxsplit) {
     if (i >= s->len) break;
     uint32_t st = i;
     if (maxsplit >= 0 && cuts >= maxsplit) {
-      // 已达切分上限：余段整体入列（内部空白保留，去尾空白）
-      uint32_t end = s->len;
-      while (end > st && isws(s->data[end - 1])) end--;
-      if (end > st)
-        list_push(vm, out, v_ptrv(pyl_str_new(vm, s->data + st, end - st, false)));
+      // CPython：余段只去前导空白，尾部空白保留（'a b   '.split(None,1) → ['a','b   ']）
+      if (st < s->len)
+        list_push(vm, out, v_ptrv(pyl_str_new(vm, s->data + st, s->len - st, false)));
       return;
     }
     while (i < s->len && !isws(s->data[i])) i++;
@@ -358,6 +356,13 @@ static Value m_str_join(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Value out;
   while (true) {
     if (!ig.next(&out)) break;
+    bool is_str = v_is_ptr(out) &&
+                  (v_ptr(out)->tt == T_STR ||
+                   (v_ptr(out)->tt == T_INSTANCE &&
+                    ((Instance*)v_ptr(out))->type->payload_kind == PK_STR));
+    if (!is_str)
+      pyl_error(vm, EXC_TYPE, "sequence item %u: expected str instance, %s found",
+                parts->size, pyl_type_name(vm, out));
     Str* piece = pyl_strvalue(vm, out);
     list_push(vm, parts, v_ptrv(piece));
     if (!first && s->len) total += s->len;
@@ -1137,7 +1142,7 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Value keyf = VAL_NONE;
   if (kw) {
     Value v;
-    if (dict_get_str(vm, kw, pyl_str_c(vm, "reverse"), &v)) reverse = v_truthy_raw(v);
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "reverse"), &v)) reverse = pyl_truthy(vm, v);
     if (dict_get_str(vm, kw, pyl_str_c(vm, "key"), &v)) keyf = v;
   }
   uint32_t sz = l->size;
@@ -2876,10 +2881,8 @@ static Value m_bl_split(VM& vm, uint32_t args_base, int nargs, Dict*) {
       while (i < sl && isws(sd[i])) i++;
       if (i >= sl) break;
       uint32_t st = i;
-      if (maxsplit >= 0 && cuts >= maxsplit) {  // 上限：余段整体入列（去尾空白）
-        uint32_t end = sl;
-        while (end > st && isws(sd[end - 1])) end--;
-        if (end > st) list_push(vm, out, bl_ret(vm, self, sd + st, end - st));
+      if (maxsplit >= 0 && cuts >= maxsplit) {  // 上限：余段保留尾部空白
+        if (st < sl) list_push(vm, out, bl_ret(vm, self, sd + st, sl - st));
         return v_ptrv(out);
       }
       while (i < sl && !isws(sd[i])) i++;
