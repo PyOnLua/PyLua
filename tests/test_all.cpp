@@ -4232,6 +4232,64 @@ static void test_proto_depth_roundtrip() {
   mark("[pdepth] done\n");
 }
 
+// 跳转线程化（item 7）：编译产物的任何跳转目标不得再是"非自环 JMP"。
+static bool no_jmp_to_jmp(Proto* p) {
+  for (uint32_t i = 0; i < p->ncode; i++) {
+    Instruction in = p->code[i];
+    Op op = (Op)i_op(in);
+    int64_t off;
+    if (op == OP_JMP) off = i_sj(in);
+    else if (op == OP_JMPF || op == OP_JMPT || op == OP_FORPREP || op == OP_FORLOOP)
+      off = i_sbx(in);
+    else continue;
+    int64_t t = (int64_t)i + 1 + off;
+    if (t >= 0 && t < (int64_t)p->ncode && i_op(p->code[t]) == OP_JMP) {
+      int64_t tt = t + 1 + i_sj(p->code[t]);
+      if (tt != t) return false;  // 链未收直（自环豁免：thread_jumps 不动它）
+    }
+  }
+  for (uint16_t j = 0; j < p->nprotos; j++)
+    if (!no_jmp_to_jmp(p->protos[j])) return false;
+  return true;
+}
+
+static void test_jump_threading() {
+  mark("[jthread] enter\n");
+  VM* vm = vm_create();
+  const char* src =
+      "import sys\n"
+      "def f(n):\n"
+      "    s = 0\n"
+      "    for i in range(n):\n"
+      "        if i % 2:\n"
+      "            continue\n"
+      "        elif i > 10:\n"
+      "            break\n"
+      "        s += i\n"
+      "    return s\n"
+      "x = 0\n"
+      "while x < 3:\n"
+      "    x += 1\n"
+      "try:\n"
+      "    if x == 3:\n"
+      "        raise ValueError('v')\n"
+      "except ValueError:\n"
+      "    x += 10\n"
+      "finally:\n"
+      "    x += 100\n"
+      "print(f(20), x)\n";
+  Proto* p = pyl_compile(*vm, src, (uint32_t)strlen(src), "<jthread>", "__main__");
+  CHECK(p != nullptr);
+  if (p) {
+    CHECK(no_jmp_to_jmp(p));
+    // 语义回归：编译产物照常执行（threading 只改跳转目标，不改结果）
+    Dict* env = pyl_new_dict(*vm);
+    CHECK(pyl_run_proto(*vm, p, env) == 0);
+  }
+  vm_destroy(vm);
+  mark("[jthread] done\n");
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
@@ -4278,6 +4336,7 @@ int main(int argc, char** argv) {
     {"keep_table", test_keep_table},
     {"compiler_rejects", test_compiler_rejects},
     {"proto_depth_roundtrip", test_proto_depth_roundtrip},
+    {"jump_threading", test_jump_threading},
     {"gc_pause", test_gc_pause},
     {"parked_return", test_parked_return},
     {"rem_dedup", test_rem_dedup},
