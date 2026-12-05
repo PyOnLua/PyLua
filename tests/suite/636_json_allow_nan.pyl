@@ -1,0 +1,11 @@
+# 636_json_allow_nan — allow_nan=True 输出 NaN/Infinity；False 抛 ValueError。
+import json
+
+print(json.dumps(float('nan')))
+print(json.dumps(float('inf')))
+print(json.dumps(float('-inf')))
+try:
+    json.dumps(float('nan'), allow_nan=False)
+    print('no-error')
+except ValueError:
+    print('ValueError')

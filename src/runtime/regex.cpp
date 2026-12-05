@@ -30,7 +30,7 @@ static bool bm_has(const Bitmap& b, uint8_t c) { return (b[c >> 3] >> (c & 7)) &
 
 // ---------------- AST ----
 struct RNode {
-  enum K : uint8_t { CHAR, CLASS, ANY, SEQ, ALT, GROUP, REPEAT, BOL, EOL, BOI, EOI, WB, NWB,
+  enum K : uint8_t { CHAR, CLASS, ANY, SEQ, ALT, GROUP, REPEAT, BOL, EOL, BOI, EOI, EOI_NL, WB, NWB,
                      BACKREF, LOOK, COND } k;
   uint32_t a = 0;                       // CHAR: 字节；GROUP/BACKREF/COND: 组号；LOOK: 种类位（1负向 2后顾）
   Bitmap bm{};                          // CLASS
@@ -62,7 +62,7 @@ struct RegexProg {
 
 enum ROp : uint8_t {
   R_CHAR, R_CLASS, R_ANY, R_SPLIT, R_JMP, R_SAVE,
-  R_BOL, R_EOL, R_BOI, R_EOI, R_WB, R_NWB,
+  R_BOL, R_EOL, R_BOI, R_EOI, R_EOI_NL, R_WB, R_NWB,
   R_BACKREF, R_LOOK, R_ANYALL, R_MATCH, R_COND,
   R_REP,
   R_MARK, R_PROGRESS,  // 体可能为空的星形循环：记入口位置 / 出口位置没动即判失败（空迭代即停）
@@ -389,7 +389,7 @@ struct RParser {
       return true;
     }
     if (c == '^') { pos++; out.k = (cur_flags & RE_M) ? RNode::BOL : RNode::BOI; return true; }
-    if (c == '$') { pos++; out.k = (cur_flags & RE_M) ? RNode::EOL : RNode::EOI; return true; }
+    if (c == '$') { pos++; out.k = (cur_flags & RE_M) ? RNode::EOL : RNode::EOI_NL; return true; }
     if (c == '\\') {
       pos++;
       if (!parse_escape(out, false)) return false;
@@ -823,6 +823,7 @@ struct REmitter {
       case RNode::EOL: emit(R_EOL); return;
       case RNode::BOI: emit(R_BOI); return;
       case RNode::EOI: emit(R_EOI); return;
+      case RNode::EOI_NL: emit(R_EOI_NL); return;
       case RNode::WB: emit(R_WB); return;
       case RNode::NWB: emit(R_NWB); return;
       case RNode::SEQ:
@@ -961,7 +962,8 @@ static uint64_t node_min_len(const RNode& n, bool* has_zero_width) {
     case RNode::BACKREF: case RNode::COND: case RNode::LOOK:
       *has_zero_width = true;
       return 0;
-    case RNode::BOL: case RNode::EOL: case RNode::BOI: case RNode::EOI: case RNode::WB: case RNode::NWB:
+    case RNode::BOL: case RNode::EOL: case RNode::BOI: case RNode::EOI: case RNode::EOI_NL:
+    case RNode::WB: case RNode::NWB:
       *has_zero_width = true;
       return 0;
     default: return 0;
@@ -1080,6 +1082,7 @@ struct RexCtx {
   uint64_t step_base = 0;
   uint64_t step_total = UINT64_MAX;
   bool per_start_reset = true;  // 由 search 驱动按 prog->per_start_reset 设置
+  bool in_behind = false;       // 变宽后顾子程序：消费字符计入步数（主模式线性扫描不计）
 };
 
 static bool rex_word(uint8_t c) {
@@ -1144,6 +1147,7 @@ static bool rex_look(RexCtx& c, uint32_t pc, uint32_t sp) {
       LookSnap snap2(*c.vm, ncap, snap2_inl);
       for (uint32_t i = 0; i < ncap; i++) snap2.p[i] = c.caps[i];
       sc.steps = c.steps; sc.depth = c.depth;
+      sc.in_behind = true;
       // 步数预算每次尝试后无条件写回
       bool hit = rex_exec(sc, 0, st);
       c.steps = sc.steps;
@@ -1261,6 +1265,9 @@ static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {
       case R_EOI:
         if (sp != c.n) { c.depth--; return false; }
         pc++; continue;
+      case R_EOI_NL:  // 非 M 的 '$'：串尾或最后一个换行之前（CPython AT_END）
+        if (!(sp == c.n || (sp + 1 == c.n && c.s[sp] == '\n'))) { c.depth--; return false; }
+        pc++; continue;
       case R_WB: {
         bool before = sp > 0 && rex_word(c.s[sp - 1]);
         bool after = sp < c.n && rex_word(c.s[sp]);
@@ -1283,9 +1290,10 @@ static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {
           uint8_t ch = c.s[sp + kmax];
           if (kind == 0) { if (!bm_has(prog.classes[x >> 2], ch)) break; }
           else if (kind == 1 && ch == '\n') break;  // 任意非换行（S 由解析期分流）
-          kmax++;
-        }
-        c.steps += kmax;  // 吃掉的每个字符计入步数预算（病态模式仍受 RE_STEP_LIMIT 约束）
+        kmax++;
+      }
+      if (c.in_behind) c.steps += kmax;  // 变宽后顾的消费字符计入预算（主模式线性扫描不计）
+      // 主模式的普通 1MB 线性匹配不能因消费字符撞上 RE_STEP_LIMIT。
         // 外层捕获组（0 = 无）。
         const uint32_t g = y & 0xFFFFu;
         const int32_t old0 = g ? c.caps[2 * g] : 0, old1 = g ? c.caps[2 * g + 1] : 0;
