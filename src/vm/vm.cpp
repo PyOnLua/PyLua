@@ -2781,6 +2781,7 @@ enter_loop:;
       bool t;
       if (v_is_int(av) && v_is_int(bv2)) t = v_int(av) < v_int(bv2);
       else {
+        chk_def(vm, av); chk_def(vm, bv2);  // 慢路径不得把未初始化寄存器当值比较
         pyl_cmp(vm, av, bv2, i_c(inst), 0);  // B 轨 dst（ISLT 同款 cmpop=0）
         base = vm.co->ci->base;  // 重取（用户 __lt__ 可搬栈）
         t = base[i_c(inst)] == VAL_TRUE;
@@ -2802,6 +2803,7 @@ enter_loop:;
       bool t;
       if (v_is_int(av) && v_is_int(bv2)) t = v_int(av) <= v_int(bv2);
       else {
+        chk_def(vm, av); chk_def(vm, bv2);
         pyl_cmp(vm, av, bv2, i_c(inst), 1);
         base = vm.co->ci->base;
         t = base[i_c(inst)] == VAL_TRUE;
@@ -2823,6 +2825,7 @@ enter_loop:;
       bool t;
       if (v_is_int(av) && v_is_int(bv2)) t = v_int(av) > v_int(bv2);
       else {
+        chk_def(vm, av); chk_def(vm, bv2);
         pyl_cmp(vm, av, bv2, i_c(inst), 2);
         base = vm.co->ci->base;
         t = base[i_c(inst)] == VAL_TRUE;
@@ -2844,6 +2847,7 @@ enter_loop:;
       bool t;
       if (v_is_int(av) && v_is_int(bv2)) t = v_int(av) >= v_int(bv2);
       else {
+        chk_def(vm, av); chk_def(vm, bv2);
         pyl_cmp(vm, av, bv2, i_c(inst), 3);
         base = vm.co->ci->base;
         t = base[i_c(inst)] == VAL_TRUE;
@@ -2865,6 +2869,7 @@ enter_loop:;
       bool t;
       if (v_is_int(av) && v_is_int(bv2)) t = v_int(av) == v_int(bv2);
       else {
+        chk_def(vm, av); chk_def(vm, bv2);
         pyl_eq(vm, av, bv2, i_c(inst));  // B 轨 dst（ISEQ 同款）
         base = vm.co->ci->base;
         t = base[i_c(inst)] == VAL_TRUE;
@@ -2886,6 +2891,7 @@ enter_loop:;
       bool t;
       if (v_is_int(av) && v_is_int(bv2)) t = v_int(av) != v_int(bv2);
       else {
+        chk_def(vm, av); chk_def(vm, bv2);
         pyl_ne(vm, av, bv2, i_c(inst));  // B 轨 dst（ISNE 同款）
         base = vm.co->ci->base;
         t = base[i_c(inst)] == VAL_TRUE;
@@ -2965,6 +2971,7 @@ enter_loop:;
         if (in->attrs && in->attrs->esize <= 0xFFFF) {
           Value ta = type_find_attr(vm, in->type, name);
           if (!str_eq(name, pyl_rstr(vm, RID_DICT)) &&
+              !str_eq(name, pyl_rstr(vm, RID_CLASS)) &&  // __class__ 赋值走 pyl_setattr 的换类型语义
               !pyl_is_descr_obj(vm, ta) &&
               !pyl_type_has_custom_setattr(vm, in->type)) {
             int32_t ei = dict_find_index_str(vm, in->attrs, name);
@@ -3081,6 +3088,8 @@ enter_loop:;
       List* l = pyl_new_list_tmp(vm);
       uint32_t n = i_b(inst);
       if (n) {
+        // 源寄存器可能在构造期未赋值（crafted .plc / 半压帧残留）：不得把 VAL_UNDEF 收进容器
+        for (uint32_t i = 0; i < n; i++) chk_def(vm, vm.co->ci->base[i_a(inst) + 1 + i]);
         list_reserve(vm, l, n);
         memcpy(l->items, vm.co->ci->base + i_a(inst) + 1, n * sizeof(Value));
         l->size = n;
@@ -3102,7 +3111,10 @@ enter_loop:;
       // 分配不搬栈；源与写回经恒稳 vm.co->ci 取（B 轨同型，CLOSURE 先例）
       Tuple* t = (Tuple*)gc_alloc_tmp(vm, T_TUPLE, sizeof(Tuple) + n * sizeof(Value));
       t->len = n; t->hash_ok = 0; t->hash = 0;
-      if (n) memcpy(t->items, vm.co->ci->base + i_a(inst) + 1, n * sizeof(Value));
+      if (n) {
+        for (uint32_t i = 0; i < n; i++) chk_def(vm, vm.co->ci->base[i_a(inst) + 1 + i]);
+        memcpy(t->items, vm.co->ci->base + i_a(inst) + 1, n * sizeof(Value));
+      }
       vm.co->ci->base[i_a(inst)] = v_ptrv(t);
       gc_check_tail(vm);
       VM_BREAK();
@@ -3438,7 +3450,13 @@ enter_loop:;
         }
         Function* fn = (Function*)fo;
         Proto* p = fn->p;
-        if (__builtin_expect(vm.mon_any != 0, 0)) mon_frame_pop(vm, ci);  // 帧复用：旧函数帧失效
+        if (__builtin_expect(vm.mon_any != 0, 0)) {
+          mon_frame_pop(vm, ci);  // 帧复用：旧函数帧失效
+          // last_line+mon_id 相邻，一次 8 字节清零；🔴须先于 bind_args：默认参数 thunk 调
+          // sys._getframe(1) 时不得命中上一函数的 FrameObj（否则产生孤立帧）
+          uint64_t dbg0 = 0;
+          memcpy(&ci->last_line, &dbg0, sizeof dbg0);
+        }
         close_upvals_from(vm, base);  // 旧帧开放 upvalue 关闭（RETURN 同款）
         {
           uint32_t base_off = (uint32_t)(base - co->stack);
@@ -3465,10 +3483,6 @@ enter_loop:;
         }
         stack_raise_top(co, ci->frame_top, fi + 1 + nargs);  // P0 抬升契约清窗
         bind_args(vm, fi, fn, nargs, kw);
-        if (__builtin_expect(vm.mon_any != 0, 0)) {  // 帧复用：旧函数帧失效 + 新帧按未启动处理
-          uint64_t dbg0 = 0;
-          memcpy(&ci->last_line, &dbg0, sizeof dbg0);
-        }
         proto = p;
         base = ci->base;
         pc = p->code;
@@ -3501,19 +3515,20 @@ enter_loop:;
       }
     }
     VM_CASE(RETURN) {
+      Value result = R(i_a(inst));
+      chk_def(vm, result);  // 监控事件也不得收到未初始化寄存器
       if (__builtin_expect(vm.mon_any != 0, 0)) {
         ci = vm.co->ci;
         if (vm.mon_active) {
           uint32_t off0 = (uint32_t)(pc - 1 - proto->code);
-          mon_return_event(vm, proto, off0, R(i_a(inst)));
+          mon_return_event(vm, proto, off0, result);
           ci = vm.co->ci;  // 回调可能搬栈/改栈顶：重载后重读返回值
           base = ci->base;
           proto = ci->proto;
+          result = R(i_a(inst));
         }
         if (vm.mon_frames) mon_frame_pop(vm, ci);
       }
-      Value result = R(i_a(inst));
-      chk_def(vm, result);
       close_upvals_from(vm, base);
       CallInfo* done = ci;
       Coroutine* co = vm.co;
@@ -3759,7 +3774,13 @@ enter_loop:;
       keep_trim(vm);
       } VM_BREAK();
     VM_CASE(BNOT) { pyl_unary(vm, OP_BNOT, base[i_b(inst)], i_a(inst)); keep_trim(vm); } VM_BREAK();  // B 轨 dst
-    VM_CASE(NOT) { pyl_truthy(vm, base[i_b(inst)], i_a(inst), true); keep_trim(vm); } VM_BREAK();  // B 轨 dst（invert=true 写反转布尔）
+    VM_CASE(NOT) {
+      Value bv = R(i_b(inst));
+      chk_def(vm, bv);
+      pyl_truthy(vm, bv, i_a(inst), true);  // B 轨 dst（invert=true 写反转布尔）
+      keep_trim(vm);
+      VM_BREAK();
+    }
     VM_CASE(ISNONE) {
       Value bv = R(i_b(inst));
       chk_def(vm, bv);
@@ -3771,6 +3792,7 @@ enter_loop:;
       Str* name = kname(vm, proto, kx);
       Value out;
       uint32_t _a = i_a(inst);
+      chk_def(vm, base[i_b(inst)]);
       pyl_trygetattr(vm, base[i_b(inst)], name, &out, _a);  // B 轨 dst（ok?out:None）
       keep_trim(vm);
       VM_BREAK();
@@ -3778,6 +3800,8 @@ enter_loop:;
     VM_CASE(TRYGETTABLE) {  // ??. 全吞取下标：缺键/越界/不可下标 → None
       Value out;
       uint32_t _a = i_a(inst);
+      chk_def(vm, base[i_b(inst)]);
+      chk_def(vm, base[i_c(inst)]);
       pyl_trygetitem(vm, base[i_b(inst)], base[i_c(inst)], &out, _a);  // B 轨 dst
       keep_trim(vm);
       VM_BREAK();
@@ -4093,8 +4117,10 @@ enter_loop:;
       pyl_error(vm, EXC_TYPE, "exceptions must derive from BaseException");
     }
     VM_CASE(RERAISE) {
+      Value ev = R(i_a(inst));
+      chk_def(vm, ev);  // 裸 raise 的异常寄存器可能未初始化
       vm.mon_reraise = 1;  // 调试：落点按 RERAISE 事件分发（而非 RAISE）
-      pyl_throw(vm, R(i_a(inst)));
+      pyl_throw(vm, ev);
     }
 
     VM_CASE(YIELD) {

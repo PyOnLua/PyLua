@@ -352,6 +352,8 @@ static Value m_arr_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
     KeepRelease kr(vm);  // R19：元素装箱/pyl_eq 可重入分配
     if (arr_elem_eq(vm, a, i, MARG(1))) {
       if (i >= a->size) break;  // __eq__ 重入缩容：目标元素已被移走
+      // __eq__ 可重入建 memoryview(a) 导出缓冲：缩容前复核（与入口检查同律）
+      if (a->exports) pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
       uint8_t isz = arr_itemsize(a);
       memmove(a->data + (size_t)i * isz, a->data + (size_t)(i + 1) * isz,
               (size_t)(a->size - i - 1) * isz);

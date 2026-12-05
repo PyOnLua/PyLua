@@ -1204,7 +1204,12 @@ static void gc_free_proto(VM& vm, GCObject* o) {  Proto* p = (Proto*)o;
   gc_pf_free(vm, p->param_names, o); gc_pf_free(vm, p->kwonly_names, o);
   gc_pf_free(vm, p->tryb, o); gc_pf_free(vm, p->ics, o);
   gc_pf_free(vm, p->varnames, o); gc_pf_free(vm, p->localvars, o);
-  if (p->mon_data) { vm.alloc_fn(vm.alloc_ud, p->mon_data, 0, 0); p->mon_data = nullptr; }
+  if (p->mon_data) {
+    ProtoMon* pm = (ProtoMon*)p->mon_data;
+    if (pm->dis) vm.alloc_fn(vm.alloc_ud, pm->dis, 0, 0);  // DISABLE 位图（懒分配的独立块）
+    vm.alloc_fn(vm.alloc_ud, p->mon_data, 0, 0);
+    p->mon_data = nullptr;
+  }
 }
 // 监控状态回收：清 vm.mon（vm_destroy 路径；子缓存 Dict 由通用回收负责）
 static void gc_free_monitor(VM& vm, GCObject* o) {

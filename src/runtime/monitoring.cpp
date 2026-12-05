@@ -335,7 +335,11 @@ bool mon_frame_getattr(VM& vm, FrameObj* f, Str* name, Value* out) {
   if (str_is(name, "f_code")) { *out = f->code; return true; }
   if (str_is(name, "f_globals")) { *out = f->globals; return true; }
   if (str_is(name, "f_builtins")) { *out = v_ptrv(vm.builtins); return true; }
-  if (str_is(name, "f_locals")) { *out = frame_locals(vm, f); return true; }
+  if (str_is(name, "f_locals")) {  // 快照按当前偏移重建：先同步 lasti
+    if (!f->dead) frame_sync(vm, f);
+    *out = frame_locals(vm, f);
+    return true;
+  }
   if (str_is(name, "f_back")) {
     Coroutine* co = (Coroutine*)f->co;
     CallInfo* prev = f->ci ? f->ci->prev : nullptr;
@@ -739,6 +743,13 @@ static void mon_clear_tool_local(VM& vm, int t) {
     if (!pm) continue;
     pm->local[t] = 0;
     pm->dis_code[t] = 0;
+    // 位图里该 tool 的切片也要清零：tool id 复用后旧 DISABLE 位不得影响新工具
+    if (pm->dis) {
+      uint32_t bits = (pm->ncode + 7u) / 8u;
+      size_t base = (size_t)t * MON_EV_COUNT * bits;
+      size_t len = (size_t)MON_EV_COUNT * bits;
+      if (base + len <= pm_bytes(pm->ncode)) memset(pm->dis + base, 0, len);
+    }
   }
 }
 
