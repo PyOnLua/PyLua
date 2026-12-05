@@ -197,9 +197,14 @@ static Value zn_read(VM& vm, uint32_t args_base, int nargs, Dict*) {
               e->data, p->data, (unsigned long long)st.m_uncomp_size,
               (unsigned long long)ZIP_ENTRY_MAX);
   uint32_t len = (uint32_t)st.m_uncomp_size;
+  // 非空条目必须有压缩数据：miniz 对 comp_size==0 直接返回成功且不写缓冲，
+  // gc_alloc 不清零——否则会把未初始化堆内存当内容交给脚本。
+  if (st.m_comp_size == 0 && st.m_uncomp_size > 0)
+    pyl_error(vm, EXC_VALUE, "zip: entry '%s' in '%s' has no compressed data", e->data, p->data);
   Bytes* b = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + len);
   b->len = len;
   b->hash = 0;  // 先清字段（gc_alloc 不清零）
+  if (len) memset(b->data, 0, len);  // 纵深防御：不把未初始化字节交给脚本
   if (!mz_zip_reader_extract_to_mem(arc, (mz_uint)idx, b->data, st.m_uncomp_size, 0))
     pyl_error(vm, EXC_VALUE, "zip: extract failed for '%s' in '%s' (%s)", e->data, p->data,
               mz_zip_get_error_string(mz_zip_get_last_error(arc)));

@@ -3772,23 +3772,33 @@ void pyl_inst_setattr_generic(VM& vm, Value obj, Str* name, Value v) {
     in->attrs_version++;  // 形状变化：迭代器/IC 失效
     return;
   }
-  if (in->attrs) {
-    int32_t ei = dict_find_index_str(vm, in->attrs, name);
-    if (ei >= 0) {
-      in->attrs->entries[ei].v = v;
-      in->attrs->version++;
+  // attrs 是裸 Dict*：dict_find_index_str 在 generic 字典上会跑用户 __eq__，期间脚本可
+  // 把 __dict__ 整体替换。旧实现拿旧下标直接写 in->attrs，新字典可能 entries==nullptr。
+  // 这里 pin 住探测时的字典，探测后复核仍是同一字典/同一条目；变化则重试或走原子 set。
+  for (uint32_t tries = 0; tries < 64; tries++) {
+    if (!in->attrs) {
+      in->attrs = pyl_new_dict(vm);
+      // 首建边无屏障——OLD 实例惰性建表（如 self.cache={}）时新生 dict下轮 minor 无人标记即被回收
+      gc_barrier(vm, (GCObject*)in, v_ptrv(in->attrs));
+    }
+    Dict* d0 = in->attrs;
+    PinGuard pd(vm, v_ptrv(d0));
+    int32_t ei = dict_find_index_str(vm, d0, name);
+    if (in->attrs != d0) continue;  // __eq__ 期间 __dict__ 被替换：以新字典重试
+    if (ei >= 0 && (uint32_t)ei < d0->esize && d0->entries[ei].k == v_ptrv(name)) {
+      d0->entries[ei].v = v;
+      d0->version++;
       // 🔴holder 须为直接容器 attrs dict：记忆集重扫traverse_obj(holder)
-      gc_barrier(vm, (GCObject*)in->attrs, v);
+      gc_barrier(vm, (GCObject*)d0, v);
+      return;
+    }
+    dict_set_str(vm, d0, name, v);
+    if (in->attrs == d0) {
+      in->attrs_version++;  // 形状变化（新键插入）：IC/迭代器失效
       return;
     }
   }
-  if (!in->attrs) {
-    in->attrs = pyl_new_dict(vm);
-    // 首建边无屏障——OLD 实例惰性建表（如 self.cache={}）时新生 dict下轮 minor 无人标记即被回收
-    gc_barrier(vm, (GCObject*)in, v_ptrv(in->attrs));
-  }
-  dict_set_str(vm, in->attrs, name, v);
-  in->attrs_version++;  // 形状变化（新键插入）：IC/迭代器失效
+  pyl_error(vm, EXC_RUNTIME, "instance attributes mutated during setattr");
 }
 
 // 实例 setattro 钩子的绑定规约（CPython slot_tp_setattro：查到的特殊方法先过描述符
@@ -3945,9 +3955,18 @@ void pyl_inst_delattr_generic(VM& vm, Value obj, Str* name) {
       return;
     }
   }
-  if (in->attrs && dict_del_str(vm, in->attrs, name)) {
-    in->attrs_version++;  // 形状变化（删除）：IC/迭代器失效
-    return;
+  // 同 setattr：generic attrs 的 __eq__ 可替换 __dict__；pin 住探测字典并复核。
+  for (uint32_t tries = 0; tries < 64; tries++) {
+    if (!in->attrs) break;
+    Dict* d0 = in->attrs;
+    PinGuard pd(vm, v_ptrv(d0));
+    bool deleted = dict_del_str(vm, d0, name);
+    if (in->attrs != d0) continue;
+    if (deleted) {
+      in->attrs_version++;  // 形状变化（删除）：IC/迭代器失效
+      return;
+    }
+    break;
   }
   pyl_error(vm, EXC_ATTRIBUTE, "'%s' object has no attribute '%s'",
             pyl_type_name(vm, obj), name->data);
