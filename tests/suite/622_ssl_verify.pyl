@@ -1,0 +1,62 @@
+# 622_ssl_verify — verify_mode/check_hostname 必须真正下发到 OpenSSL。
+# 1) 合法 CA + 正确主机名：握手成功；2) 非受信 CA：SSLError；
+# 3) 正确 CA 但主机名不匹配：SSLError。证书复用 tests/data/ssl。
+import os
+import socket
+import ssl
+import threads
+
+BASE = os.path.join(os.path.dirname(__file__), '..', 'data', 'ssl')
+CA = os.path.join(BASE, 'ca.pem')
+
+
+def start():
+    ch = threads.channel(4)
+    t = threads.spawn('pyl_557_ssl_srv.serve_thread', channels=[ch])
+    return t, threads.recv(ch)
+
+
+def join_quiet(t):
+    try:
+        threads.join(t)
+    except Exception:
+        pass  # 客户端拒绝握手的场景，服务端线程也会失败
+
+
+def good(port, ctx, host):
+    raw = socket.create_connection(('127.0.0.1', port), timeout=3)
+    s = ctx.wrap_socket(raw, server_hostname=host)
+    s.sendall(b'x')
+    data = s.recv(16)
+    s.close()
+    return data
+
+
+def expect_ssl_fail(port, ctx, host):
+    try:
+        raw = socket.create_connection(('127.0.0.1', port), timeout=3)
+        s = ctx.wrap_socket(raw, server_hostname=host)
+        s.close()
+        return 'NO-ERROR'
+    except ssl.SSLError as e:
+        return type(e).__name__
+    except Exception as e:
+        return 'NON-SSL:' + type(e).__name__
+
+
+c = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+print('wiring', c.verify_mode, c.check_hostname, c._ctx.verify_mode)
+print('purpose', repr(ssl.Purpose.SERVER_AUTH), repr(ssl.Purpose.CLIENT_AUTH))
+
+t, port = start()
+print('good', good(port, ssl.create_default_context(cafile=CA), '127.0.0.1'))
+join_quiet(t)
+
+t, port = start()
+print('untrusted', expect_ssl_fail(port, ssl.create_default_context(), '127.0.0.1'))
+join_quiet(t)
+
+t, port = start()
+print('badhost', expect_ssl_fail(port, ssl.create_default_context(cafile=CA), 'wrong.example'))
+join_quiet(t)
+print('done')

@@ -272,7 +272,7 @@ static void api_init(void) {
 
 // ---------------------------------------------------------------- 对象
 
-typedef struct CtxObj { SSL_CTX* ctx; } CtxObj;
+typedef struct CtxObj { SSL_CTX* ctx; int verify_mode; } CtxObj;
 typedef struct SslObj { SSL* ssl; int fd; int server_side; } SslObj;
 
 static pyl_value pair(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, int status) {
@@ -691,7 +691,9 @@ static pyl_value ctx_set_verify(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, i
   int64_t mode = 0;
   (void)ab; (void)kw;
   if (nargs < 1 || !int_arg(api, vm, 0, &mode)) api->raise(vm, "_ssl: set_verify(mode)");
-  if (g.ok) g.SSL_CTX_set_verify(((CtxObj*)user)->ctx, (int)mode, NULL);
+  CtxObj* co = (CtxObj*)user;
+  co->verify_mode = (int)mode;
+  if (g.ok) g.SSL_CTX_set_verify(co->ctx, (int)mode, NULL);
   return PYL_NONE;
 }
 
@@ -818,7 +820,7 @@ static pyl_value ctx_getattr(const pyl_ApiV1* api, pyl_vm* vm, void* self, const
   if (!strcmp(name, "set_alpn_protocols")) return api->new_function(vm, ctx_set_alpn, self);
   if (!strcmp(name, "check_private_key")) return api->new_function(vm, ctx_check_key, self);
   if (!strcmp(name, "wrap_socket")) return api->new_function(vm, ctx_wrap_socket, self);
-  if (!strcmp(name, "verify_mode")) return api->new_int(vm, 0);
+  if (!strcmp(name, "verify_mode")) return api->new_int(vm, ((CtxObj*)self)->verify_mode);
   *err = 1;
   return PYL_NONE;
 }
