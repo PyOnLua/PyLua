@@ -1,0 +1,41 @@
+# 621_low_batch — Low 批次回归
+#  PY_YIELD 事件偏移须与 YIELD 指令的 INSTRUCTION 事件偏移一致（此前多 +1）
+import sys
+
+mon = sys.monitoring
+ev = mon.events
+last = [-1]
+pairs = []
+
+
+def on_instr(code, off):
+    if code.co_name == 'gen':
+        last[0] = off
+
+
+def on_yield(code, off, value):
+    pairs.append((off, last[0]))
+
+
+mon.use_tool_id(0, 't621')
+mon.register_callback(0, ev.INSTRUCTION, on_instr)
+mon.register_callback(0, ev.PY_YIELD, on_yield)
+mon.set_events(0, ev.INSTRUCTION | ev.PY_YIELD)
+
+
+def gen():
+    yield 1
+    return 2
+
+
+g = gen()
+print('gen_first', next(g))
+try:
+    next(g)
+except StopIteration:
+    pass
+mon.set_events(0, 0)
+mon.free_tool_id(0)
+print('yield_pairs', pairs)
+print('yield_off', len(pairs) == 1 and pairs[0][0] == pairs[0][1])
+print('621 ok')
