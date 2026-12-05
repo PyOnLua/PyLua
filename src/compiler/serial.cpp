@@ -352,7 +352,8 @@ static void rstr_opt_std(Reader& r, bool* has, std::string* out) {
 static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6body, bool v8body,
                           bool v18body, int depth) {
   // 嵌套 Proto 深度上限——crafted 深链可在递归 deser 中打爆 C 栈（仅结构/范围校验，不逐指令校验 op/寄存器/跳转——已知问题记档：畸形 .plc 未定义行为）
-  static constexpr int MAX_PROTO_DEPTH = 200;
+  // 与 parser.h MAX_NEST 对齐：编译器允许的嵌套深度必须能被序列化/反序列化。
+  static constexpr int MAX_PROTO_DEPTH = 250;
   if (depth > MAX_PROTO_DEPTH) return nullptr;
   Str* name = rstr_opt(vm, r);
   Str* source = rstr_opt(vm, r);

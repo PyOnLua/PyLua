@@ -263,11 +263,22 @@ bool Lexer::lex_number(Token& t) {
     int base = peekc(1) == 'x' || peekc(1) == 'X' ? 16 : (peekc(1) == 'o' || peekc(1) == 'O' ? 8 : 2);
     pos += 2;
     uint64_t v = 0;
-    bool any = false, over = false;
+    bool any = false, over = false, prev_digit = false, lead_us = false;
     std::string digits;
     while (true) {
       int c = peekc();
-      if (c == '_') { pos++; continue; }
+      if (c == '_') {
+        // PEP 515：前缀后允许一个下划线；其余下划线必须夹在数字之间。
+        int nd = pyl_hexval(peekc(1));
+        if (!((prev_digit || (!any && !lead_us)) && nd >= 0 && nd < base)) {
+          err = {line, "invalid number literal"};
+          return false;
+        }
+        lead_us = !prev_digit;
+        prev_digit = false;
+        pos++;
+        continue;
+      }
       int d = pyl_hexval(c);
       if (d < 0 || d >= base) break;
       digits.push_back((char)c);
@@ -276,9 +287,10 @@ bool Lexer::lex_number(Token& t) {
         else v = v * (uint64_t)base + (uint64_t)d;
       }
       any = true;
+      prev_digit = true;
       pos++;
     }
-    if (!any) {
+    if (!any || !prev_digit) {
       err = {line, "invalid number literal"};
       return false;
     }
@@ -294,17 +306,45 @@ bool Lexer::lex_number(Token& t) {
     t.str = pyl_str_new(vm, digits.data(), (uint32_t)digits.size(), false);
     return true;
   }
-  while (true) {
-    int c = peekc();
-    if ((c >= '0' && c <= '9') || c == '_') { pos++; continue; }
-    break;
+  bool prev_digit = false;
+  if (peekc() != '.') {  // 前导点小数（.5）没有整数部分
+    while (true) {
+      int c = peekc();
+      if (c >= '0' && c <= '9') { prev_digit = true; pos++; continue; }
+      if (c == '_') {
+        int nx = peekc(1);
+        if (!prev_digit || nx < '0' || nx > '9') {
+          err = {line, "invalid number literal"};
+          return false;
+        }
+        prev_digit = false;
+        pos++;
+        continue;
+      }
+      break;
+    }
+    if (!prev_digit) {
+      err = {line, "invalid number literal"};
+      return false;
+    }
   }
   if (peekc() == '.' && peekc(1) != '.') {  // 排除 "1.."
     is_float = true;
     pos++;
+    bool frac_digit = false;
     while (true) {
       int c = peekc();
-      if ((c >= '0' && c <= '9') || c == '_') { pos++; continue; }
+      if (c >= '0' && c <= '9') { frac_digit = true; pos++; continue; }
+      if (c == '_') {
+        int nx = peekc(1);
+        if (!frac_digit || nx < '0' || nx > '9') {
+          err = {line, "invalid number literal"};
+          return false;
+        }
+        frac_digit = false;
+        pos++;
+        continue;
+      }
       break;
     }
   }
@@ -314,7 +354,22 @@ bool Lexer::lex_number(Token& t) {
     if (peekc(off) >= '0' && peekc(off) <= '9') {
       is_float = true;
       pos += off;
-      while ((peekc() >= '0' && peekc() <= '9') || peekc() == '_') pos++;
+      bool exp_digit = false;
+      while (true) {
+        int c = peekc();
+        if (c >= '0' && c <= '9') { exp_digit = true; pos++; continue; }
+        if (c == '_') {
+          int nx = peekc(1);
+          if (!exp_digit || nx < '0' || nx > '9') {
+            err = {line, "invalid number literal"};
+            return false;
+          }
+          exp_digit = false;
+          pos++;
+          continue;
+        }
+        break;
+      }
     }
   }
   std::string s(src + start, pos - start);
