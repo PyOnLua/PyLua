@@ -307,15 +307,13 @@ pyl_value madb_assemble_row(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* f
   pyl_value row;
   unsigned int i;
   if (rowtype == MADB_ROW_DICT) {
-    row = api->new_dict(vm);  // 分配点
-    int h = api->pin(vm, row);
+    // 本支无重入：new_dict/new_str 不触发 safepoint，dict_set 内部自行 pin d/k/val；
+    // 键值都由实参 items 或新建字典可达，无需额外 pin。
+    row = api->new_dict(vm);
     for (i = 0; i < n; i++) {
-      pyl_value k = api->new_str(vm, fields[i].name, strlen(fields[i].name));  // 分配点
-      int hk = api->pin(vm, k);
+      pyl_value k = api->new_str(vm, fields[i].name, strlen(fields[i].name));
       api->dict_set(vm, row, k, items[i]);
-      api->unpin(vm, hk);
     }
-    api->unpin(vm, h);
     return row;
   }
   if (rowtype == MADB_ROW_NAMED) {
@@ -332,13 +330,6 @@ pyl_value madb_assemble_row(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* f
 
 // ---------------------------------------------------------------- description / metadata
 
-// pin 把值压在当前协程栈顶、unpin 只在句柄为栈顶时弹回，所以须按入栈的逆序解除
-// （hs[0..n) 按下标递增入栈）
-static void unpin_all(const pyl_ApiV1* api, pyl_vm* vm, int* hs, int n) {
-  int i;
-  for (i = n - 1; i >= 0; i--) api->unpin(vm, hs[i]);
-}
-
 // 一列的 description（上游 1.1 的 11 元组，换算规则同上游 MrdbCursor_description）：
 // (name, type, display_size, internal_size, precision, scale, null_ok, flags, table,
 //  org_name, org_table)
@@ -351,7 +342,6 @@ static void unpin_all(const pyl_ApiV1* api, pyl_vm* vm, int* hs, int n) {
 static pyl_value desc_col(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* f,
                           unsigned int mbmaxlen) {
   pyl_value it[11];
-  int hs[4];
   pyl_value col;
   unsigned long display = f->max_length > f->length ? f->max_length : f->length;
   unsigned long precision = 0, decimals = 0;
@@ -391,7 +381,6 @@ static pyl_value desc_col(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* f,
     display = precision + 1;
   }
   it[0] = api->new_str(vm, f->name, strlen(f->name));
-  hs[0] = api->pin(vm, it[0]);
   it[1] = api->new_int(vm, f->type);
   it[2] = api->new_int(vm, (int64_t)display);
   it[3] = api->new_int(vm, packed >= 0 ? packed : -1);
@@ -400,13 +389,9 @@ static pyl_value desc_col(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* f,
   it[6] = (f->flags & MADB_NOT_NULL_FLAG) ? PYL_FALSE : PYL_TRUE;
   it[7] = api->new_int(vm, (int64_t)f->flags);
   it[8] = api->new_str(vm, f->table, strlen(f->table));
-  hs[1] = api->pin(vm, it[8]);
   it[9] = api->new_str(vm, f->org_name, strlen(f->org_name));
-  hs[2] = api->pin(vm, it[9]);
   it[10] = api->new_str(vm, f->org_table, strlen(f->org_table));
-  hs[3] = api->pin(vm, it[10]);
-  col = api->new_tuple(vm, it, 11);  // 构造期无 GC 点
-  unpin_all(api, vm, hs, 4);
+  col = api->new_tuple(vm, it, 11);
   return col;
 }
 
@@ -425,42 +410,32 @@ typedef struct {
   unsigned int n;
   unsigned int mbmaxlen;
   pyl_value* cols;
-  int* chs;
   pyl_value out;
 } DescReq;
 static int desc_build_cb(pyl_vm* vm, void* ud) {
   DescReq* d = (DescReq*)ud;
   const pyl_ApiV1* api = d->api;
   unsigned int i;
-  for (i = 0; i < d->n; i++) {
+  // desc_col 只做 new_*，无 pcall/getitem/gc_poll，构造期没有 GC 点；列元组由 d->cols
+  // 暂存到外层 new_tuple 消费，不需要逐列挂根。
+  for (i = 0; i < d->n; i++)
     d->cols[i] = desc_col(api, vm, &d->fields[i], d->mbmaxlen);
-    d->chs[i] = api->pin(vm, d->cols[i]);
-  }
   d->out = api->new_tuple(vm, d->cols, d->n);
-  unpin_all(api, vm, d->chs, (int)d->n);
   return 0;
 }
 
 pyl_value madb_description(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* fields,
                            unsigned int n, unsigned int mbmaxlen) {
-  // 每列先组 11 元组并 pin（跨后续列的字符串分配），最后组成外层元组再统一 unpin。
-  // 列数 ≤ 64 用栈上句柄区，更多则堆分配。
+  // 每列先组 11 元组（desc_col 内无重入），最后组成外层元组；列数 ≤ 64 用栈区。
   pyl_value cols_stack[64];
-  int chs_stack[64];
   pyl_value* cols = cols_stack;
-  int* chs = chs_stack;
   int heap = 0;
   DescReq d;
   pyl_value e = PYL_NONE;
   if (!n || !fields) return PYL_NONE;
   if (n > 64) {
     cols = (pyl_value*)malloc((size_t)n * sizeof(pyl_value));
-    chs = (int*)malloc((size_t)n * sizeof(int));
-    if (!cols || !chs) {
-      free(cols);
-      free(chs);
-      return PYL_NONE;
-    }
+    if (!cols) return PYL_NONE;
     heap = 1;
   }
   d.api = api;
@@ -468,19 +443,12 @@ pyl_value madb_description(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* fi
   d.n = n;
   d.mbmaxlen = mbmaxlen;
   d.cols = cols;
-  d.chs = chs;
   d.out = PYL_NONE;
   if (api->pcall_native(vm, desc_build_cb, &d, &e)) {
-    if (heap) {
-      free(cols);
-      free(chs);
-    }
+    if (heap) free(cols);
     api->raise_value(vm, e);
   }
-  if (heap) {
-    free(cols);
-    free(chs);
-  }
+  if (heap) free(cols);
   return d.out;
 }
 
@@ -520,41 +488,31 @@ typedef struct {
   int which;
   int is_str;
   pyl_value* v;
-  int* h;
   pyl_value out;
 } ColReq;
 static int col_build_cb(pyl_vm* vm, void* ud) {
   ColReq* r = (ColReq*)ud;
   const pyl_ApiV1* api = r->api;
   unsigned int i;
-  for (i = 0; i < r->n; i++) {
+  // new_str/new_int 无重入，new_tuple 一次消费全部暂存值——无需挂根。
+  for (i = 0; i < r->n; i++)
     r->v[i] = r->is_str ? api->new_str(vm, field_str(&r->fields[i], r->which),
                                        strlen(field_str(&r->fields[i], r->which)))
                         : api->new_int(vm, field_int(&r->fields[i], r->which));
-    r->h[i] = api->pin(vm, r->v[i]);
-  }
   r->out = api->new_tuple(vm, r->v, r->n);
-  unpin_all(api, vm, r->h, (int)r->n);
   return 0;
 }
 
 static pyl_value col_tuple(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* fields,
                            unsigned int n, int which, int is_str) {
   pyl_value v_stack[64];
-  int h_stack[64];
   pyl_value* v = v_stack;
-  int* h = h_stack;
   int heap = 0;
   ColReq r;
   pyl_value e = PYL_NONE;
   if (n > 64) {
     v = (pyl_value*)malloc((size_t)n * sizeof(pyl_value));
-    h = (int*)malloc((size_t)n * sizeof(int));
-    if (!v || !h) {
-      free(v);
-      free(h);
-      return PYL_NONE;
-    }
+    if (!v) return PYL_NONE;
     heap = 1;
   }
   r.api = api;
@@ -563,19 +521,12 @@ static pyl_value col_tuple(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* fi
   r.which = which;
   r.is_str = is_str;
   r.v = v;
-  r.h = h;
   r.out = PYL_NONE;
   if (api->pcall_native(vm, col_build_cb, &r, &e)) {
-    if (heap) {
-      free(v);
-      free(h);
-    }
+    if (heap) free(v);
     api->raise_value(vm, e);
   }
-  if (heap) {
-    free(v);
-    free(h);
-  }
+  if (heap) free(v);
   return r.out;
 }
 
@@ -591,15 +542,12 @@ pyl_value madb_metadata(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* field
   int h, i;
   if (!n || !fields) return PYL_NONE;
   d = api->new_dict(vm);
-  h = api->pin(vm, d);
+  h = api->pin(vm, d);  // col_tuple 走 pcall_native；d 跨整轮键构造保活
   for (i = 0; i < 13; i++) {
     pyl_value t = col_tuple(api, vm, fields, n, i, i < 6);  // 前 6 项是字符串
-    int ht = api->pin(vm, t);
     pyl_value k = api->new_str(vm, keys[i], strlen(keys[i]));
-    int hk = api->pin(vm, k);
+    // t/k 由 x_dict_set 在其执行期间自行 pin；入 d 后经字典可达。
     api->dict_set(vm, d, k, t);
-    api->unpin(vm, hk);
-    api->unpin(vm, ht);
   }
   api->unpin(vm, h);
   return d;
@@ -620,7 +568,8 @@ int madb_rowtype_arg(const pyl_ApiV1* api, pyl_vm* vm, int nargs, int i) {
 typedef pyl_value (*madb_col_fn)(const pyl_ApiV1*, pyl_vm*, const MadbField*, unsigned int i,
                                  void* ud);
 
-// 一行的列值在组行前只存在于 C 局部：逐列 pin，组完行逆序解除。列数 ≤ 64 用栈区。
+// 一行的列值在组行前只存在于 C 局部：逐列 pin，组完行用 roots_mark/release 一次收口
+// （ABI v7；不再维护句柄数组，列数 > 64 时也省掉一份 int 堆数组）。列数 ≤ 64 用栈区。
 typedef struct {
   const pyl_ApiV1* api;
   const MadbField* fields;
@@ -631,19 +580,20 @@ typedef struct {
   pyl_value named_cls;
   pyl_value* perr;
   pyl_value* v;
-  int* h;
   pyl_value out;
 } RowReq;
 static int row_build_cb(pyl_vm* vm, void* ud) {
   RowReq* r = (RowReq*)ud;
+  const pyl_ApiV1* api = r->api;
   unsigned int i;
+  uint32_t rf = api->roots_mark ? api->roots_mark(vm) : 0;
   for (i = 0; i < r->n; i++) {
     r->v[i] = r->fn(r->api, vm, &r->fields[i], i, r->fn_ud);
-    r->h[i] = r->api->pin(vm, r->v[i]);
+    api->pin(vm, r->v[i]);  // 逐列值可能跨后续列构造的 pcall（Decimal/日期类）
   }
   r->out = madb_assemble_row(r->api, vm, r->fields, r->n, r->v, r->rowtype, r->named_cls,
                              r->perr);
-  unpin_all(r->api, vm, r->h, (int)r->n);
+  if (api->roots_release) api->roots_release(vm, rf);
   return 0;
 }
 
@@ -651,20 +601,13 @@ pyl_value madb_build_row(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* fiel
                          unsigned int n, madb_col_fn fn, void* ud, int rowtype,
                          pyl_value named_cls, pyl_value* perr) {
   pyl_value v_stack[64];
-  int h_stack[64];
   pyl_value* v = v_stack;
-  int* h = h_stack;
   int heap = 0;
   RowReq r;
   pyl_value e = PYL_NONE;
   if (n > 64) {
     v = (pyl_value*)malloc((size_t)n * sizeof(pyl_value));
-    h = (int*)malloc((size_t)n * sizeof(int));
-    if (!v || !h) {
-      free(v);
-      free(h);
-      madb_raise_builtin(api, vm, "MemoryError", "out of memory");
-    }
+    if (!v) madb_raise_builtin(api, vm, "MemoryError", "out of memory");
     heap = 1;
   }
   r.api = api;
@@ -676,18 +619,11 @@ pyl_value madb_build_row(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* fiel
   r.named_cls = named_cls;
   r.perr = perr;
   r.v = v;
-  r.h = h;
   r.out = PYL_NONE;
   if (api->pcall_native(vm, row_build_cb, &r, &e)) {
-    if (heap) {
-      free(v);
-      free(h);
-    }
+    if (heap) free(v);
     api->raise_value(vm, e);
   }
-  if (heap) {
-    free(v);
-    free(h);
-  }
+  if (heap) free(v);
   return r.out;
 }

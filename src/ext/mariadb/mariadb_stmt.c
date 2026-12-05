@@ -339,7 +339,9 @@ static pyl_value stmt_execute(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
                     "Incorrect number of parameters: expected %u, got %lld", s->nparams,
                     err ? -1LL : (long long)n);
     for (i = 0; i < n; i++) {
-      pyl_value v = api->getitem(vm, params, api->new_int(vm, i), &err);
+      pyl_value v;
+      if ((i & 1023) == 0) api->gc_poll(vm);  // getitem 造保护 thunk；params 在实参区有根
+      v = api->getitem(vm, params, api->new_int(vm, i), &err);
       if (err) madb_raise_builtin(api, vm, "TypeError", "mariadb: cannot read parameter %d", i);
       bind_param(api, vm, s, (unsigned int)i, v);
     }
@@ -491,15 +493,13 @@ static pyl_value stmt_fetch_rows(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
   h = api->pin(vm, list);
   while (n < 0 || n > 0) {
     pyl_value row = stmt_fetch_one(api, vm, s, rowtype, named_cls, &err);
-    int h2;
     if (row == PYL_NONE) break;
     if (row == PYL_UNDEF) {
       api->unpin(vm, h);
       api->raise_value(vm, err);
     }
-    h2 = api->pin(vm, row);  // list_push 的扩容是潜在 GC 点
+    // list_push 只扩容不产 safepoint；row 从返回到入表之间没有 GC 点，无需逐行 pin。
     api->list_push(vm, list, row);
-    api->unpin(vm, h2);
     if (n > 0) n--;
   }
   api->unpin(vm, h);

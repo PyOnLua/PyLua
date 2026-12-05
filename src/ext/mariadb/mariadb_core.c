@@ -693,6 +693,7 @@ static const ConnOpt kConnOpts[] = {
 
 // 不抛错的取值：连接循环里任何抛错（longjmp）都会跳过 mysql_close，
 // 所以循环内一律用返回值报错、出循环后统一释放再抛。
+// 精确根：返回值是 opts/pair 的子值，随实参区可达；连接选项只允许 list，无脚本重入。
 static pyl_value list_at(const pyl_ApiV1* api, pyl_vm* vm, pyl_value list, int64_t i) {
   int err = 0;
   pyl_value v;

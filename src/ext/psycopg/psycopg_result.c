@@ -135,9 +135,11 @@ static int setattrs_fill_cb(pyl_vm* vm, void* ud) {
   const pyl_ApiV1* api = x->api;
   int i;
   for (i = 0; i < x->n; i++) {
-    pyl_value d = api->getitem(vm, x->descs, api->new_int(vm, i), NULL);
+    pyl_value d;
     int64_t len;
     int err = 0;
+    if ((i & 255) == 0) api->gc_poll(vm);  // x->descs 在实参区有根；当前项稍后单独 pin
+    d = api->getitem(vm, x->descs, api->new_int(vm, i), NULL);
     if (d != PYL_UNDEF) x->pin = api->pin(vm, d);
     len = api->len(vm, d, &err);
     if (d == PYL_UNDEF || err || len != 7)
