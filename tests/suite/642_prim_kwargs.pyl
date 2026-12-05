@@ -1,0 +1,15 @@
+# 642_prim_kwargs — int(base=) 与 range(start/stop/step=) 关键字。
+print(int('ff', base=16))
+print(range(stop=3)[-1])
+print(range(1, 5, step=2)[-1])
+print(list(range(start=1, stop=4)))
+try:
+    int('10', 2, base=10)
+    print('dup no-error')
+except TypeError:
+    print('dup TypeError')
+try:
+    range()
+    print('range no-error')
+except TypeError:
+    print('range TypeError')

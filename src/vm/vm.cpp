@@ -1712,26 +1712,63 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
   switch (t->prim_kind) {
     case PK_RANGE: {
       // 承接——原 reg_native("range") 后注册覆盖 prim_type，致 isinstance(x, range)不可用
-      int64_t a[3] = {0, 0, 1};
-      if (nargs > 3) pyl_error(vm, EXC_TYPE, "range() takes at most 3 arguments");
-      for (int i = 0; i < nargs; i++) {
-        if (!v_as_int64(vm, vm.co->stack[args_base + i], &a[i]))
-          pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer",
-                    pyl_type_name(vm, vm.co->stack[args_base + i]));
+      Value ks = VAL_UNDEF, kst = VAL_UNDEF, kp = VAL_UNDEF;
+      if (kw) {
+        dict_get_str(vm, kw, pyl_str_c(vm, "start"), &ks);
+        dict_get_str(vm, kw, pyl_str_c(vm, "stop"), &kst);
+        dict_get_str(vm, kw, pyl_str_c(vm, "step"), &kp);
       }
-      if (nargs == 1) return v_ptrv(pyl_new_range(vm, 0, a[0], 1));
-      return v_ptrv(pyl_new_range(vm, a[0], a[1], nargs >= 3 ? a[2] : 1));
+      if (nargs > 3) pyl_error(vm, EXC_TYPE, "range() takes at most 3 arguments");
+      Value start = VAL_UNDEF, stop = VAL_UNDEF, step = VAL_UNDEF;
+      if (nargs == 1) stop = vm.co->stack[args_base];
+      else if (nargs == 2) {
+        start = vm.co->stack[args_base];
+        stop = vm.co->stack[args_base + 1];
+      } else if (nargs == 3) {
+        start = vm.co->stack[args_base];
+        stop = vm.co->stack[args_base + 1];
+        step = vm.co->stack[args_base + 2];
+      }
+      if (ks != VAL_UNDEF) {
+        if (start != VAL_UNDEF) pyl_error(vm, EXC_TYPE, "range() got multiple values for 'start'");
+        start = ks;
+      }
+      if (kst != VAL_UNDEF) {
+        if (stop != VAL_UNDEF) pyl_error(vm, EXC_TYPE, "range() got multiple values for 'stop'");
+        stop = kst;
+      }
+      if (kp != VAL_UNDEF) {
+        if (step != VAL_UNDEF) pyl_error(vm, EXC_TYPE, "range() got multiple values for 'step'");
+        step = kp;
+      }
+      if (stop == VAL_UNDEF) pyl_error(vm, EXC_TYPE, "range expected at least 1 argument, got 0");
+      int64_t a[3] = {0, 0, 1};
+      if (start != VAL_UNDEF && !v_as_int64(vm, start, &a[0]))
+        pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer",
+                  pyl_type_name(vm, start));
+      if (!v_as_int64(vm, stop, &a[1]))
+        pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer",
+                  pyl_type_name(vm, stop));
+      if (step != VAL_UNDEF && !v_as_int64(vm, step, &a[2]))
+        pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer",
+                  pyl_type_name(vm, step));
+      return v_ptrv(pyl_new_range(vm, a[0], a[1], a[2]));
     }
     case PK_INT: {
-      if (nargs == 0) return pyl_int(vm, 0);
-      if (nargs >= 2) {  // int(str, base)：旧版完全忽略 base，非十进制字面量一律按 base 10 报错
-        if (nargs > 2) pyl_error(vm, EXC_TYPE, "int() takes at most 2 arguments");
+      Value base_kw = VAL_UNDEF;
+      if (kw) dict_get_str(vm, kw, pyl_str_c(vm, "base"), &base_kw);
+      if (nargs == 0 && base_kw == VAL_UNDEF) return pyl_int(vm, 0);
+      if (nargs >= 2 || base_kw != VAL_UNDEF) {  // int(str, base=)
+        if (nargs > 2 || (nargs >= 2 && base_kw != VAL_UNDEF))
+          pyl_error(vm, EXC_TYPE, "int() got multiple values for argument 'base'");
+        if (nargs < 1) pyl_error(vm, EXC_TYPE, "int() missing string argument");
         if (!(v_is_ptr(a0) && v_ptr(a0)->tt == T_STR))
           pyl_error(vm, EXC_TYPE, "int() can't convert non-string with explicit base");
+        Value bv = base_kw != VAL_UNDEF ? base_kw : vm.co->stack[args_base + 1];
         int64_t base = 0;
-        if (!v_as_int64(vm, vm.co->stack[args_base + 1], &base))
+        if (!v_as_int64(vm, bv, &base))
           pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer",
-                    pyl_type_name(vm, vm.co->stack[args_base + 1]));
+                    pyl_type_name(vm, bv));
         if (base != 0 && (base < 2 || base > 36))
           pyl_error(vm, EXC_VALUE, "int() base must be >= 2 and <= 36, or 0");
         Str* s = (Str*)v_ptr(a0);
@@ -2434,6 +2471,8 @@ static Value pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
     pyl_cxx_cleanup(vm, &rec);  // H14：本层 C++ 容器/句柄
     mon_raise_landing(vm);      // 调试：RAISE/RERAISE（统一落点）
     if (vm.co == entry_co) vm.co->roots_n = roots_n0;  // 丢弃被抛弃帧里的 HandleScope
+    else if (vm.inl_top && vm.inl_top->gen == vm.co)
+      vm.co->roots_n = vm.inl_top->gen_roots_n0;  // 生成器内联 resume：用生成器入口水位收口
     // 🔴内联 resume 边界不能在此无条件弹掉
     if (unwind_find(vm, entry_ci, &ci, &base, &proto, &pc)) { goto enter_loop; }
     vm.inl_n = inl_n0;  // 本层整体退出：池水位与伪 resume_top 一并复原
