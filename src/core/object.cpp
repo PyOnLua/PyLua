@@ -1438,6 +1438,17 @@ uint64_t pyl_hash(VM& vm, Value v) {
       pyl_error(vm, EXC_TYPE, "unhashable type: 'bytearray'");  // 可变容器（同 list/set）
     case T_ARRAY:
       pyl_error(vm, EXC_TYPE, "unhashable type: 'array'");
+    case T_LIST:
+      pyl_error(vm, EXC_TYPE, "unhashable type: 'list'");
+    case T_DICT:
+      pyl_error(vm, EXC_TYPE, "unhashable type: 'dict'");
+    case T_DICTVIEW: {
+      DictView* dv = (DictView*)o;
+      const char* n = dv->kind == 0 ? "dict_keys" : (dv->kind == 1 ? "dict_values" : "dict_items");
+      pyl_error(vm, EXC_TYPE, "unhashable type: '%s'", n);
+    }
+    case T_MAPPINGPROXY:
+      pyl_error(vm, EXC_TYPE, "unhashable type: 'mappingproxy'");
     case T_MEMVIEW: {  // memoryview（本次轮）：CPython memory_hash 同款
       MemView* m = (MemView*)o;
       if (m->hash_ok) return m->hash;
@@ -1861,20 +1872,83 @@ static int instance_cmp_chain(VM& vm, Value a, Value b, uint8_t cmpop, bool* han
     }
     return false;
   };
-  Value r, e;
-  if (try_dunder(a, b, RID_LT, &r) && v_truthy_raw(r)) return -1;
-  if (try_dunder(a, b, RID_GT, &r) && v_truthy_raw(r)) return 1;
-  if (try_dunder(b, a, RID_LT, &r) && v_truthy_raw(r)) return 1;   // 反射：a>b ⇔ b<a
-  if (try_dunder(b, a, RID_GT, &r) && v_truthy_raw(r)) return -1;  // 反射：a<b ⇔ b>a
-  if (try_dunder(a, b, RID_LE, &r)) {
-    if (!v_truthy_raw(r)) return 1;  // a<=b 假 ⇒ a>b
-    bool he = try_dunder(a, b, RID_EQ, &e);
-    return (he && v_truthy_raw(e)) ? 0 : -1;
-  }
-  if (try_dunder(a, b, RID_GE, &r)) {
-    if (!v_truthy_raw(r)) return -1;  // a>=b 假 ⇒ a<b
-    bool he = try_dunder(a, b, RID_EQ, &e);
-    return (he && v_truthy_raw(e)) ? 0 : 1;
+  Value r;
+  auto op = [&](Value self, Value other, Rid rid) -> int {  // 1=真, 0=假, -1=未处理
+    if (!try_dunder(self, other, rid, &r)) return -1;
+    return v_truthy_raw(r) ? 1 : 0;
+  };
+  // 仅有 __lt__ 的类也可算 <=/>/>=（本仓既有扩展）：op 专用 dunder 未定义时回落到三值链。
+  auto three_way = [&]() -> int {
+    Value rr;
+    auto t3 = [&](Value x, Value y, Rid rid) -> int {
+      if (!try_dunder(x, y, rid, &rr)) return -1;
+      return v_truthy_raw(rr) ? 1 : 0;
+    };
+    bool any_ltgt = false;
+    int t = t3(a, b, RID_LT);
+    if (t >= 0) any_ltgt = true;
+    if (t == 1) return -1;
+    t = t3(a, b, RID_GT);
+    if (t >= 0) any_ltgt = true;
+    if (t == 1) return 1;
+    t = t3(b, a, RID_LT);
+    if (t >= 0) any_ltgt = true;
+    if (t == 1) return 1;
+    t = t3(b, a, RID_GT);
+    if (t >= 0) any_ltgt = true;
+    if (t == 1) return -1;
+    // 两个方向都“不小于”且至少一个 < / > 钩子有定义 ⇒ 视作相等（排序稳定）。
+    if (any_ltgt) return 0;
+    t = t3(a, b, RID_LE);
+    if (t >= 0) {
+      if (!t) return 1;
+      Value ee;
+      bool he = try_dunder(a, b, RID_EQ, &ee);
+      return (he && v_truthy_raw(ee)) ? 0 : -1;
+    }
+    t = t3(a, b, RID_GE);
+    if (t >= 0) {
+      if (!t) return -1;
+      Value ee;
+      bool he = try_dunder(a, b, RID_EQ, &ee);
+      return (he && v_truthy_raw(ee)) ? 0 : 1;
+    }
+    return -1000000;  // 无任何比较钩子
+  };
+  switch (cmpop) {
+    case 0: {  // <：排序入口，false 时仍须用反射 < 得到方向
+      int t = op(a, b, RID_LT);
+      if (t == 1) return -1;
+      t = op(b, a, RID_GT);  // 反射：a<b ⇔ b>a
+      if (t == 1) return -1;
+      t = three_way();
+      if (t != -1000000) return t;
+      break;
+    }
+    case 1: {  // <=
+      int t = op(a, b, RID_LE);
+      if (t < 0) t = op(b, a, RID_GE);  // 反射：a<=b ⇔ b>=a
+      if (t >= 0) return t ? 0 : 1;
+      t = three_way();
+      if (t != -1000000) return t;
+      break;
+    }
+    case 2: {  // >
+      int t = op(a, b, RID_GT);
+      if (t < 0) t = op(b, a, RID_LT);  // 反射：a>b ⇔ b<a
+      if (t >= 0) return t ? 1 : 2;
+      t = three_way();
+      if (t != -1000000) return t;
+      break;
+    }
+    case 3: {  // >=
+      int t = op(a, b, RID_GE);
+      if (t < 0) t = op(b, a, RID_LE);  // 反射：a>=b ⇔ b<=a
+      if (t >= 0) return t ? 0 : -1;
+      t = three_way();
+      if (t != -1000000) return t;
+      break;
+    }
   }
   static const char* CMP_OPS[] = {"<", "<=", ">", ">="};
   pyl_error(vm, EXC_TYPE, "'%s' not supported between instances of '%s' and '%s'",

@@ -568,7 +568,7 @@ static Value aio_poll_take(VM& vm, uint32_t ab, int nargs, Dict*) {
   NARGC(nargs, 1);
   int64_t t;
   if (!v_as_int64(vm, vm.co->stack[ab], &t)) pyl_error(vm, EXC_TYPE, "timeout must be int");
-  List* out = pyl_new_list(vm);
+  Rooted<List*> out(vm, pyl_new_list(vm));  // 先跑就绪回调（可重入 GC），容器须挂根
   pyl_aio_poll_take(vm, (int)t, out);
   return v_ptrv(out);
 }
