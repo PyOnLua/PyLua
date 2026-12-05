@@ -1207,17 +1207,17 @@ int pyl_aio_running(VM& vm) { return vm.aio_loop_running ? 1 : 0; }
 
 // v6：在事件循环线程执行 aio_post 排队的回调（_run_once 每轮顶部调用）。
 // 逐条从队列弹出执行（不建本地容器——回调抛错时不会跳过容器析构）。
-// GC 标记期枚举 aio_post 队列（owner 线程 STW）。回调只准 gc_mark_value，禁分配/禁 VM api；
-// 与 pyl_aio_post / drain / release_owner 共用 w->m，锁内只做纯枚举。
-void pyl_aio_mark_posts(VM& vm, void (*cb)(void* ud, Value v), void* ud) {
+// GC 标记期枚举 aio_post 队列（owner 线程 STW）。回调只准 gc_mark_value/改写槽，禁分配/禁 VM api；
+// 与 pyl_aio_post / drain / release_owner 共用 w->m，锁内只做纯枚举/槽写回。
+void pyl_aio_mark_posts(VM& vm, void (*cb)(void* ud, Value* slot), void* ud) {
   if (!cb) return;
   AioState* sp = (AioState*)vm.aio_state;
   if (!sp || !sp->wake) return;
   AioWake* w = sp->wake;
   std::lock_guard<std::mutex> g(w->m);
   if (w->closed) return;
-  for (const AioPost& p : w->posts)
-    if (p.payload != PYL_UNDEF) cb(ud, (Value)p.payload);
+  for (AioPost& p : w->posts)
+    if (p.payload != PYL_UNDEF) cb(ud, (Value*)&p.payload);
 }
 
 int pyl_aio_drain_posts(VM& vm) {

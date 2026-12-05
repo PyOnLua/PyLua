@@ -584,7 +584,9 @@ inline bool gc_is_old(GCObject* o) { return (o->marked & GC_AGE_MASK) >= AGE_OLD
 enum GCPhase : uint8_t { GCS_PAUSE = 0, GCS_PROPAGATE, GCS_ATOMIC, GCS_SWEEP };
 
 struct GC {
-  GCObject* objects;             // 全部对象链
+  GCObject* objects;             // 全部对象链：幼年前缀 + 老年代后缀
+  GCObject* young_last;          // 幼年前缀的最后一个对象；无幼年 = nullptr
+  GCObject* old_head;            // 老年代段首；无老年代 = nullptr（幼年前缀的 next 指向它）
   GCObject** gray; uint32_t gray_n, gray_cap;
   GCObject** remembered; uint32_t rem_n, rem_cap;   // TOUCHED t1（本轮新触碰）
   GCObject** remembered2; uint32_t rem2_n, rem2_cap;  // TOUCHED t2
@@ -605,6 +607,7 @@ struct GC {
   uint8_t arr_flags;
   uint8_t alloc_fail_hard;       // PYLUA_ALLOC_FAIL_HARD 故障注入：置位后 default_alloc 的一切分配恒返 NULL（FAIL_NTH 命中后转持续失败；0=一次性）
   uint8_t pool_off;              // 1 = 关闭 size-class 池（自定义 alloc_fn / 故障注入 VM：保持"每次对象分配都调 alloc_fn"的旧契约）
+  uint8_t no_move;               // 1 = 退回非移动 GC（旧只读 mark 插件降级；搬迁阶段生效）
   uint8_t shape_off;             // 1 = 关闭实例 shape 快速模式（PYLUA_NO_SHAPE=1：全走 attrs 字典，语义回退开关）
   long alloc_fail_nth;
   GCObject** co_roots; uint32_t co_roots_n, co_roots_cap;
@@ -1345,8 +1348,8 @@ int  pyl_aio_unwatch(VM& vm, void* owner, int fd, uint32_t mask, int64_t token);
 int  pyl_aio_post(void* wake_handle, void* owner, pyl_cfun_t fn, void* user,
                   pyl_value payload, uint32_t flags);
 int  pyl_aio_drain_posts(VM& vm);              // 返回本次执行的回调数
-// GC 标记期枚举 aio_post 队列的 payload（回调只准置灰，禁分配/禁 VM api；持 w->m 锁）
-void pyl_aio_mark_posts(VM& vm, void (*cb)(void* ud, Value v), void* ud);
+// GC 标记期枚举 aio_post 队列的 payload（回调只准置灰/改写槽，禁分配/禁 VM api；持 w->m 锁）
+void pyl_aio_mark_posts(VM& vm, void (*cb)(void* ud, Value* slot), void* ud);
 void pyl_aio_release_owner(VM& vm, void* owner);  // GC 回收插件对象：摘登记 + 丢排队回调
 int  pyl_aio_running(VM& vm);                  // 1 = 事件循环运行中
 

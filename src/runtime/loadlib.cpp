@@ -296,10 +296,14 @@ static pyl_value x_new_object(pyl_vm* v, const pyl_obj_hooks* hooks, void* self)
   rs.keep(v_ptrv(po));
   po->type = pyl_plugin_type(vm, hooks);
   // v5：带 mark 钩子的对象入 per-VM 强制重扫链（暂不计代；minor 若已 OLD 则遍历）
-  if (PYL_OBJ_HAS(hooks, mark) && hooks->mark) {
+  // v7 尾加 mark_slots：可写槽可配合搬迁 GC；只有旧只读 mark 的插件必须降级非移动。
+  bool has_slots = PYL_OBJ_HAS(hooks, mark_slots) && hooks->mark_slots;
+  bool has_mark = PYL_OBJ_HAS(hooks, mark) && hooks->mark;
+  if (has_mark || has_slots) {
     po->gc_mark_next = vm.plugin_mark_head;
     vm.plugin_mark_head = po;
   }
+  if (has_mark && !has_slots) vm.gc.no_move = 1;
   return v_ptrv(po);
 }
 

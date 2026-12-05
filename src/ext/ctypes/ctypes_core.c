@@ -975,9 +975,20 @@ static void ct_clo_free(void* self) {
   free(c);
 }
 
+// 搬迁 GC：CtClo 的三个脚本值同时由 _clo_roots 列表保活；这里暴露字段地址供 GC 就地对齐新址。
+static void ct_clo_mark_slots(pyl_vm* vm, void* self, pyl_mark_slots_fn cb, void* ud) {
+  CtClo* c = (CtClo*)self;
+  (void)vm;
+  if (!c) return;
+  cb(ud, &c->callable);
+  cb(ud, &c->wrapper);
+  cb(ud, &c->box);
+}
+
 static const pyl_obj_hooks g_clo_hooks = {
     sizeof(g_clo_hooks), "ctypes.closure", NULL, NULL, ct_clo_free,
     0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+    ct_clo_mark_slots,
 };
 
 // 按 rspec 精确清零（struct = 调用方缓冲，勿越界；标量 8B——闭包 asm 整读 8 字节）
