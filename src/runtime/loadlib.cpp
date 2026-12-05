@@ -43,10 +43,10 @@ Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Coroutine* volatile co0 = vm.co;
   CallInfo* volatile ci0 = vm.co->ci;
   uint32_t volatile top0 = vm.co->stack_top;
-  uint32_t volatile hc0 = vm.host_calls;
+  uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
   if (setjmp(jb)) {
-    pyl_land_recover(vm, &jb, saved, co0, ci0, top0, hc0, pause_d0);
+    pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0);
     vm.ext_self = save_self;
     vm.ext_args_base = save_base;
     vm.ext_nargs = save_n;
@@ -237,26 +237,30 @@ static uint64_t x_as_int_u64(pyl_vm* v, pyl_value val, int* ok) {  // v2：u64 �
   return 0;
 }
 static pyl_value x_new_float(double d) { return v_dblv(d); }  // 无分配（NaN 归一化）
+// 插件边界根：api->new_* 的产物在本次插件调用窗内挂到 Coroutine::roots；
+// 外层 precall T_NATIVE/T_PLUGIN 的 roots 水位在返回时统一收口。
+static pyl_value plug_root(VM& vm, Value v) { gc_pin(vm, v); return v; }
 static pyl_value x_new_str(pyl_vm* v, const char* s, size_t n) {
   VM& vm = as_vm(v);
   if (!s) { s = ""; n = 0; }
   if (n > 0xFFFFFFFFull) pyl_error(vm, EXC_VALUE, "new_str: too long");
-  return v_ptrv(pyl_str_new(vm, s, (uint32_t)n, false));
+  return plug_root(vm, v_ptrv(pyl_str_new(vm, s, (uint32_t)n, false)));
 }
 static pyl_value x_new_bytes(pyl_vm* v, const void* p, size_t n) {
   VM& vm = as_vm(v);
   if (!p) { p = ""; n = 0; }
   if (n > 0xFFFFFFFFull) pyl_error(vm, EXC_VALUE, "new_bytes: too long");
-  return v_ptrv(pyl_new_bytes(vm, p, (uint32_t)n));
+  return plug_root(vm, v_ptrv(pyl_new_bytes(vm, p, (uint32_t)n)));
 }
-static pyl_value x_new_list(pyl_vm* v) { return v_ptrv(pyl_new_list(as_vm(v))); }
-static pyl_value x_new_dict(pyl_vm* v) { return v_ptrv(pyl_new_dict(as_vm(v))); }
+static pyl_value x_new_list(pyl_vm* v) { VM& vm = as_vm(v); return plug_root(vm, v_ptrv(pyl_new_list(vm))); }
+static pyl_value x_new_dict(pyl_vm* v) { VM& vm = as_vm(v); return plug_root(vm, v_ptrv(pyl_new_dict(vm))); }
 static pyl_value x_new_module(pyl_vm* v, const char* name) {
   VM& vm = as_vm(v);
   // 先清字段（gc_alloc 不清零）；到返回之间只有分配——不是 GC 点，无需挂根
   Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
   m->name = nullptr;
   m->globals = nullptr;
+  plug_root(vm, v_ptrv(m));
   m->name = pyl_str_c(vm, name ? name : "plugin");
   m->globals = pyl_new_dict(vm);
   dict_set_str(vm, m->globals, pyl_str_c(vm, "__name__"), v_ptrv(m->name));
@@ -265,6 +269,7 @@ static pyl_value x_new_module(pyl_vm* v, const char* name) {
 static pyl_value x_new_function(pyl_vm* v, pyl_cfun_t fn, void* user) {
   VM& vm = as_vm(v);
   Native* n = make_ext_native(vm, (void*)fn, user, nullptr);
+  plug_root(vm, v_ptrv(n));
   if (vm.ext_self && user && vm.ext_self->self == user) {
     n->owner = v_ptrv(vm.ext_self);
     gc_barrier(vm, (GCObject*)n, n->owner);
@@ -281,7 +286,8 @@ static pyl_value x_new_object(pyl_vm* v, const pyl_obj_hooks* hooks, void* self)
   po->type = nullptr;
   po->attrs = nullptr;
   po->gc_mark_next = nullptr;
-  // v5：类型身份懒建（同一 hooks 在 VM 内共享一个 Type）。po 已入保活表，分配窗安全
+  plug_root(vm, v_ptrv(po));
+  // v5：类型身份懒建（同一 hooks 在 VM 内共享一个 Type）。po 已挂插件边界根，分配窗安全
   po->type = pyl_plugin_type(vm, hooks);
   // v5：带 mark 钩子的对象入 per-VM 强制重扫链（暂不计代；minor 若已 OLD 则遍历）
   if (PYL_OBJ_HAS(hooks, mark) && hooks->mark) {
@@ -296,13 +302,13 @@ static pyl_value x_new_tuple(pyl_vm* v, const pyl_value* items, uint32_t n) {
   VM& vm = as_vm(v);
   if (n && !items) pyl_error(vm, EXC_VALUE, "new_tuple: null items");
   // 构造期无用户代码 / GC 点：items 可仅存插件 C 局部
-  return v_ptrv(pyl_new_tuple(vm, (const Value*)items, n));
+  return plug_root(vm, v_ptrv(pyl_new_tuple(vm, (const Value*)items, n)));
 }
 static pyl_value x_new_set(pyl_vm* v, const pyl_value* items, uint32_t n, int frozen) {
   VM& vm = as_vm(v);
   if (n && !items) pyl_error(vm, EXC_VALUE, "new_set: null items");
   Set* s = pyl_new_set(vm, frozen != 0);
-  PinGuard ps(vm, v_ptrv(s));
+  plug_root(vm, v_ptrv(s));
   if (n) {
     // staging list：元素入表可跑 __hash__/__eq__（重入分配 + GC），元素只存插件 C 局部——
     // 先全部收进已挂根的 list，再逐条入键表保活（契约见计划 §3.1）
@@ -310,7 +316,6 @@ static pyl_value x_new_set(pyl_vm* v, const pyl_value* items, uint32_t n, int fr
     PinGuard pstage(vm, v_ptrv(stage));
     for (uint32_t i = 0; i < n; i++) list_push(vm, stage, (Value)items[i]);
     for (uint32_t i = 0; i < stage->size; i++) {
-      KeepRelease kr(vm);  // 水位在本轮取值之前：dict_set 可跑 __hash__ 并重入分配
       dict_set(vm, s->items, stage->items[i], VAL_NONE);
     }
   }
@@ -345,7 +350,7 @@ static pyl_value x_new_exception(pyl_vm* v, const char* module, const char* cls,
   }
   if (!msg) msg = "";
   Value args[1] = {v_ptrv(pyl_str_new(vm, msg, (uint32_t)strlen(msg), false))};
-  return pyl_call(vm, c, args, 1);  // 异常类 __init__ 的错误直接上抛（构造失败不返回元组）
+  return plug_root(vm, pyl_call(vm, c, args, 1));  // 异常类 __init__ 的错误直接上抛（构造失败不返回元组）
 }
 static void x_raise_exception(pyl_vm* v, const char* module, const char* cls,
                               const char* msg) {
@@ -370,7 +375,7 @@ static pyl_value x_getiter(pyl_vm* v, pyl_value val, int* err) {
     if (err) *err = 1;  // 不可迭代 / __iter__ 抛错：统一按探测失败（同 trygetitem 全吞语义）
     return PYL_NONE;
   }
-  return out;
+  return plug_root(vm, out);
 }
 static int x_iternext(pyl_vm* v, pyl_value it, pyl_value* out, int* err) {
   VM& vm = as_vm(v);
@@ -379,7 +384,7 @@ static int x_iternext(pyl_vm* v, pyl_value it, pyl_value* out, int* err) {
   int rc;
   Value r = prot_call(vm, t_iternext, &it, 1, &rc);
   if (rc) {
-    *out = r;  // 异常对象
+    *out = plug_root(vm, r);  // 异常对象
     if (err) *err = 1;
     return -1;
   }
@@ -387,7 +392,7 @@ static int x_iternext(pyl_vm* v, pyl_value it, pyl_value* out, int* err) {
     *out = PYL_NONE;
     return 0;
   }
-  *out = r;
+  *out = plug_root(vm, r);
   return 1;
 }
 
@@ -414,6 +419,8 @@ static int x_aio_post(void* h, void* owner, pyl_cfun_t fn, void* user, pyl_value
   return pyl_aio_post(h, owner, fn, user, payload, flags);
 }
 static int x_aio_running(pyl_vm* v) { return pyl_aio_running(as_vm(v)); }
+// v7：插件长循环显式 safepoint 轮询
+static void x_gc_poll(pyl_vm* v) { pyl_gc_poll(as_vm(v)); }
 
 // ---- v6：通用 8 槽 ----
 static pyl_value x_self_value(pyl_vm* v) {
@@ -439,7 +446,7 @@ static pyl_value x_find_global(pyl_vm* v, const char* module, const char* name, 
     if (err) *err = 1;
     return PYL_NONE;
   }
-  return out;
+  return plug_root(vm, out);
 }
 static pyl_value x_pcall_kw(pyl_vm* v, pyl_value fn, const pyl_value* args, int n,
                             pyl_value kwdict, int* err) {
@@ -457,11 +464,11 @@ static pyl_value x_pcall_kw(pyl_vm* v, pyl_value fn, const pyl_value* args, int 
   Coroutine* volatile co0 = vm.co;
   CallInfo* volatile ci0 = vm.co->ci;
   uint32_t volatile top0 = vm.co->stack_top;
-  uint32_t volatile hc0 = vm.host_calls;
+  uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile pause_d0 = vm.pause_n;
   vm.recover = &jb;
   if (setjmp(jb)) {
-    pyl_land_recover(vm, &jb, saved, co0, ci0, top0, hc0, pause_d0);
+    pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0);
     Value e = vm.err;
     vm.err_pending = 0;
     if (err) *err = 1;
@@ -469,7 +476,7 @@ static pyl_value x_pcall_kw(pyl_vm* v, pyl_value fn, const pyl_value* args, int 
   }
   Value out = pyl_call_kw(vm, (Value)fn, (Value*)args, (uint32_t)n, kw);
   vm.recover = saved;
-  return out;
+  return plug_root(vm, out);
 }
 static pyl_value x_kwargs(pyl_vm* v) {
   VM& vm = as_vm(v);
@@ -481,11 +488,10 @@ static pyl_value x_kwargs(pyl_vm* v) {
   PinGuard pit(vm, it);
   Value k;
   while (pyl_iternext(vm, it, &k)) {
-    KeepRelease kr(vm);  // 本轮 dict_set 可触发 __hash__/重入分配
     Value val = pyl_getitem(vm, dictv, k);
     dict_set(vm, out, k, val);
   }
-  return v_ptrv(out);
+  return plug_root(vm, v_ptrv(out));
 }
 // repr 走保护式（可执行用户代码）
 static Value t_repr(VM& vm, uint32_t ab, int, Dict*) {
@@ -497,7 +503,7 @@ static pyl_value x_repr_value(pyl_vm* v, pyl_value val, int* err) {
   int rc;
   Value out = prot_call(vm, t_repr, &val, 1, &rc);
   if (rc) { if (err) *err = 1; return PYL_NONE; }
-  return out;
+  return plug_root(vm, out);
 }
 static int x_isinstance(pyl_vm* v, pyl_value val, pyl_value cls, int* err) {
   VM& vm = as_vm(v);
@@ -651,7 +657,7 @@ static pyl_value x_getattr(pyl_vm* v, pyl_value obj, const char* name, int* err)
   int rc;
   Value out = prot_call(vm, t_getattr, a, 2, &rc);
   if (rc && err) *err = 1;
-  return out;
+  return plug_root(vm, out);
 }
 static pyl_value x_getitem(pyl_vm* v, pyl_value obj, pyl_value key, int* err) {
   VM& vm = as_vm(v);
@@ -660,7 +666,7 @@ static pyl_value x_getitem(pyl_vm* v, pyl_value obj, pyl_value key, int* err) {
   int rc;
   pyl_value out = prot_call(vm, t_getitem, a, 2, &rc);
   if (rc && err) *err = 1;
-  return out;
+  return plug_root(vm, out);
 }
 
 // —— 调用与抛错
@@ -672,7 +678,7 @@ static pyl_value x_pcall(pyl_vm* v, pyl_value fn, const pyl_value* args, int n,
   Value out;
   int rc = pyl_pcall(vm, fn, (Value*)args, (uint32_t)n, &out);
   if (err) *err = rc;
-  return out;
+  return plug_root(vm, out);
 }
 // v3：受保护原生调用。fn 是插件侧 C 回调，整段运行在 pyl_pcall_native 的 setjmp 落点内，
 // 使 new_*/list_push/getitem 等可能 OOM longjmp 的调用不会穿透外部 C/libffi 栈帧。
@@ -779,10 +785,10 @@ Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, 
   Coroutine* volatile co0 = vm.co;
   CallInfo* volatile ci0 = vm.co->ci;
   uint32_t volatile top0 = vm.co->stack_top;
-  uint32_t volatile hc0 = vm.host_calls;
+  uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile pause_d0 = vm.pause_n;
   if (setjmp(jb)) {
-    pyl_land_recover(vm, &jb, saved, co0, ci0, top0, hc0, pause_d0);
+    pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0);
     vm.ext_self = save_self;
     vm.ext_args_base = save_base;
     vm.ext_nargs = save_n;
@@ -824,6 +830,8 @@ const pyl_ApiV1 pyl_ext_api_v1 = {
     x_isinstance, x_plugin_self, x_type_name,
     // v6 同版本表尾追加：就绪回调
     x_aio_watch_cb,
+    // v7：精确根 safepoint 轮询
+    x_gc_poll,
 };
 
 // ---- loadlib(path, symbol) 内建 ----

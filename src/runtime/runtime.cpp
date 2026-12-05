@@ -1382,7 +1382,6 @@ bool natiter_next(VM& vm, Value self, Value* out) {
       auto sa = s.slot(VAL_NONE);
       auto sr = s.slot(VAL_NONE);
       while (true) {
-        KeepRelease kr(vm);  // 释放本轮 vm.keep_n，同时用固定槽 sa/sr 避免每轮新增 gc_pin 压爆 VM 栈
         Value a;
         if (!pyl_iternext(vm, its[0], &a)) return false;
         s.set(sa, a);
@@ -2088,7 +2087,6 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
     Value bv = ARG(1);
     bool needed = false;
     for (uint32_t i = 0; i < bases->len && !needed; i++) {
-      KeepRelease kr(vm);  // 每轮一次属性查找（可重入）：本轮产生的临时根出轮即放
       needed = base_mro_entries(vm, bases->items[i]) != VAL_UNDEF;
     }
     if (needed) {
@@ -2097,7 +2095,6 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       Value* reps = (Value*)repsm.get(vm, (size_t)bases->len * sizeof(Value));
       for (uint32_t i = 0; i < bases->len; i++) {
         reps[i] = VAL_UNDEF;
-        KeepRelease kr(vm);  // 每轮一次属性查找 + 一次钩子调用（均可重入）：本轮临时根出轮即放
         Value me = base_mro_entries(vm, bases->items[i]);
         if (me == VAL_UNDEF) continue;
         Value r = pyl_call(vm, me, &bv, 1);
@@ -2500,7 +2497,6 @@ static Value n_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
   IterGuard ig(vm, ARG(1));
   Value out;
   while (true) {
-    KeepRelease kr(vm);
     if (!ig.next(&out)) break;
     list_push(vm, l, out);
   }
@@ -2536,7 +2532,6 @@ static Value n_unpack(VM& vm, uint32_t args_base, int nargs, Dict*) {
   IterGuard ig(vm, ARG(0));
   Value out;
   while (true) {
-    KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
     if (!ig.next(&out) || l->size > (uint32_t)n + 1) break;
     list_push(vm, l, out);
   }
@@ -2559,7 +2554,6 @@ static Value n_unpack_ex(VM& vm, uint32_t args_base, int nargs, Dict*) {
   IterGuard ig(vm, ARG(0));
   Value out;
   while (true) {
-    KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
     if (!ig.next(&out)) break;
     list_push(vm, l, out);
   }
@@ -2601,7 +2595,6 @@ static Value n_import_star(VM& vm, uint32_t args_base, int nargs, Dict*) {
     IterGuard ig(vm, allv);
     Value item;
     while (true) {
-      KeepRelease kr(vm);
       if (!ig.next(&item)) break;
       if (!(v_is_ptr(item) && v_ptr(item)->tt == T_STR))
         pyl_error(vm, EXC_TYPE, "Item in %s.__all__ must be str, not %s",
@@ -2639,7 +2632,6 @@ Value n_reduce(VM& vm, uint32_t args_base, int nargs, Dict*) {
   scope.keep(it);
   RootScope::Slot pin_acc = scope.slot(VAL_NONE);  // 累加器槽：换值不换槽
   while (true) {
-    KeepRelease kr(vm);
     if (!pyl_iternext(vm, it, &v)) break;
     if (!has_acc) { acc = v; has_acc = true; scope.set(pin_acc, acc); continue; }
     Value args2[2] = {acc, v};
@@ -2683,7 +2675,6 @@ static Value n_sorted(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   IterGuard ig(vm, ARG(0));
   Value out;
   while (true) {
-    KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
     if (!ig.next(&out)) break;
     list_push(vm, l, out);
   }
@@ -2705,7 +2696,6 @@ Value n_count_elements(VM& vm, uint32_t args_base, int nargs, Dict*) {  // 非 s
   IterGuard ig(vm, ARG(1));            // 迭代器 + 当前元素双根（元素 __hash__ 可分配）
   Value k;
   while (true) {
-    KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
     if (!ig.next(&k)) break;
     Value cur;
     if (dict_get(vm, pm, k, &cur)) {   // 1 次哈希探询
@@ -2754,7 +2744,6 @@ static Value n_reversed(VM& vm, uint32_t args_base, int nargs, Dict*) {
   IterGuard ig(vm, src);  // 同 n_sorted：迭代器+当前元素双根
   Value out;
   while (true) {
-    KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
     if (!ig.next(&out)) break;
     list_push(vm, l, out);
   }
@@ -2809,7 +2798,6 @@ static Value minmax_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, bool i
     scope.set(pin_best, best);
     scope.set(pin_kbest, has_key ? pyl_call(vm, keyf, &best, 1) : best);
     while (true) {
-      KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前（best / 键在槽里，不受释放影响）
       if (!pyl_iternext(vm, it, &v)) break;
       scope.set(pin_v, v);
       kv = has_key ? pyl_call(vm, keyf, &v, 1) : v;
@@ -2859,7 +2847,6 @@ static Value n_sum(VM& vm, uint32_t args_base, int nargs, Dict*) {
   __int128 is = mode == 1 ? v_int(acc) : 0;
   double hi = mode == 2 ? v_dbl(acc) : 0.0, lo = 0.0;  // CompensatedSum：hi 累加值、lo 丢失低位补偿
   while (true) {
-    KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
     if (!pyl_iternext(vm, it, &v)) break;
     bool from_int = false;  // 本轮由整数快路径回落（CPython：其后结果若已是 float，接续浮点补偿路径）
     if (mode == 1) {
@@ -2912,7 +2899,6 @@ static Value n_any(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Value it = pyl_getiter(vm, ARG(0)), v;
   scope.keep(it);
   while (true) {
-    KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
     if (!pyl_iternext(vm, it, &v)) break;
     if (pyl_truthy(vm, v)) return VAL_TRUE;
   }
@@ -2924,7 +2910,6 @@ static Value n_all(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Value it = pyl_getiter(vm, ARG(0)), v;
   scope.keep(it);
   while (true) {
-    KeepRelease kr(vm);  // 保活表释放点：水位在本轮取值之前
     if (!pyl_iternext(vm, it, &v)) break;
     if (!pyl_truthy(vm, v)) return VAL_FALSE;
   }
@@ -4018,7 +4003,6 @@ void vm_destroy(VM* vm) {
   pyl_zip_destroy(*vm);
   mon_destroy(*vm);  // 监控状态：先摘 vm.mon（对象本身随 gc_free_all 回收）
   // 释放所有 GC 对象（含子结构）——统一走 gc_free_all
-  vm->keep_n = 0;  // 保活表项指向的对象即将全部释放——先清表，不让它留悬挂项
   gc_free_all(*vm);
   // 插件私有状态在 GC 全清之后释放：T_PLUGIN 的 free 钩子（ctypes 闭包归还空闲槽等）需要状态仍有效
   pyl_vm_state_destroy(*vm);
@@ -4026,6 +4010,9 @@ void vm_destroy(VM* vm) {
   pyl_plugin_types_destroy(*vm);
   vm->plugin_mark_head = nullptr;
   vm->alloc_fn(vm->alloc_ud, vm->main_co.stack, vm->main_co.stacksize * sizeof(Value), 0);
+  if (vm->main_co.roots)
+    vm->alloc_fn(vm->alloc_ud, vm->main_co.roots, vm->main_co.roots_cap * sizeof(Value), 0);
+  vm->main_co.roots = nullptr;
   vm->alloc_fn(vm->alloc_ud, vm->strtab, 0, 0);
   vm->strtab = nullptr;
   vm->alloc_fn(vm->alloc_ud, vm->gc.gray, 0, 0);
@@ -4038,8 +4025,6 @@ void vm_destroy(VM* vm) {
   vm->gc.co_roots = nullptr;
   vm->alloc_fn(vm->alloc_ud, vm->gc.finals, 0, 0);
   vm->gc.finals = nullptr;
-  vm->alloc_fn(vm->alloc_ud, vm->keep, 0, 0);
-  vm->keep = nullptr;
   vm->alloc_fn(vm->alloc_ud, vm->pauses, 0, 0);
   vm->pauses = nullptr;
   if (vm->gc.guard_snap) {

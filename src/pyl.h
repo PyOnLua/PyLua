@@ -111,6 +111,7 @@ enum Op : uint8_t {
   // 原位变体（iAsBx 无 k 位，需独立操作码）
   OP_IADDI, OP_ISUBI, OP_IMULI,
   OP_FORPREP, OP_FORLOOP,
+  OP_SAFEPOINT,   // 显式 GC 安全点：唯一允许 gc_check 的字节码指令（codegen 在调用点/批量分配前发）
   OP_COUNT
 };
 
@@ -430,6 +431,9 @@ struct Coroutine {
   uint32_t stack_top;                 // 已用 Values 数（GC 根扫描边界）
   // 死区清水位（Lua ②增量清写）
   uint32_t dead_wm;
+  // 精确根：native/host 的显式根槽。roots[0, roots_n) 是当前存活 HandleScope 的根；
+  // Handle 是槽下标（不随扩容失效）。GC 只扫描这段与 stack[0, stack_top)。
+  Value* roots; uint32_t roots_n, roots_cap;
   CallInfo base_ci; CallInfo* ci;
   Instruction* pc;                    // 挂起时恢复点
   CoStatus status;
@@ -567,17 +571,18 @@ struct StrBuf {
 struct ResumeFrame {
   jmp_buf jb; ResumeFrame* prev; uint32_t native_depth;
   Coroutine* co; Coroutine* caller;   // setjmp 语义要求：跨 longjmp 读取的局部放内存
-  // 保活表层水位：恢复者的 keep_mark / exec_depth，在 setjmp之前写入。
-  uint32_t keep_mark0, exec_depth0;
+  // 精确根水位：恢复者协程的 roots_n，在 setjmp 之前写入；longjmp 落点恢复。
+  uint32_t roots_n0;
 };
 
 // 内联 resume 边界：for/FORITER 消费**已启动**的纯脚本生成器时
 struct InlineResume {
   InlineResume* prev;      // 外层内联（嵌套 for 消费生成器 LIFO）
-  ResumeFrame rf;          // 伪 ResumeFrame：jb 不用，仅 native_depth/co/caller/keep 语义
+  ResumeFrame rf;          // 伪 ResumeFrame：jb 不用，仅 native_depth/co/caller/roots 语义
   Coroutine* gen;          // 被内联的生成器
   Instruction* caller_pc;  // 调用方 FORITER/FORLOOP 执行时的 pc（已指向紧随的 JMP exit）
   uint8_t reg;             // 调用方接收槽（命中写 R[reg]）
+  uint32_t gen_roots_n0;   // 生成器进入内联时的 roots_n：yield/耗尽时收口
 };
 
 // 禁 GC 守卫的登记项：记"入栈时的计数"与登记时的恢复点（只用于诊断）。
@@ -673,11 +678,9 @@ struct VM {
   Value mem_err; size_t oom_size;
   // 重入序号：进入脚本执行（pylV_execute）与各回收入口（gc_check/gc_minor/gc_full）时自增。
   uint32_t reentry_seq;
-  // 保活表：keep[0, keep_n) 是"创建即入表"的对象，回收时作根集。入表＝gc_alloc（gc_alloc_tmp 与 *_tmp 构造函数不入表）；截断＝调度循环的指令边界（keep_trim / gc_check_tail）把表截回 keep_mark；keep_mark 是当前调度循环层的入口水位，由pyl_call_kw / pyl_resume 在进入 pylV_execute 前后保存、恢复。数组走 vm.alloc_fn（vm_destroy 释放）。机制与规则见 docs/内存管理.md §5.7两层计数界定"纯宿主层"（保活表不为宿主层服务，宿主层行为与接入前一致）：exec_depth＝活动中调度循环实例的层数；host_calls＝第 0 层经 pyl_call_kw 的 precall 直接跑 native 的调用数（native 函数指针只在调度循环之内、或经这一处被调用）。两者都是 0 就是纯宿主层：① 新进入的调度循环实例水位取 0，宿主层入表的项在进入时就地放掉（它们本来就只保活到第一条会截断的指令；否则宿主"建对象 → 调脚本"的循环会让表无限增长，而且"每条指令开始与结束时表长等于本层水位"的不变式从第一条指令起就得成立）；② gc_full / gc_minor / gc_check 入口先把表清空（gc_keep_host_flush）——只建对象不跑脚本的宿主同样不会积累，C 层直接调 gc_full 的白盒代码看到的回收语义也与接入前相同。放 VM 尾部：GC 嵌于 VM 头部，往里加字段会后移热点字段
-  GCObject** keep; uint32_t keep_n, keep_cap;
-  uint32_t keep_mark;
-  uint32_t exec_depth;
-  uint32_t host_calls;
+  // 精确根：keep 表已删除。分配默认不入根；跨 safepoint 的活值必须落在
+  // Coroutine::stack[0, stack_top)（解释器寄存器/实参）或 Coroutine::roots[0, roots_n)
+  // （native HandleScope）。GC 只在显式 safepoint 触发（见 gc_safepoint/pyl_gc_poll）。
   // 元类 __call__ 默认实现的一次性跳过标记（typing 轮 3c）
   Value meta_call_skip;        // VAL_UNDEF = 无
   // 禁 GC 守卫的登记栈：pauses[0, pause_n)，栈顶是最近进入的守卫。按需分配（第一次 GcPause 才分配），走 vm.alloc_fn（vm_destroy 释放）。放 VM 尾部，理由同上
@@ -707,18 +710,21 @@ void  vm_destroy(VM* vm);
 // NotImplemented 判定：dunder 返回值是否为 NotImplemented 单例（prelude 未跑恒假）
 inline bool v_is_notimpl(VM& vm, Value v) { return v_is_ptr(vm.not_impl) && v == vm.not_impl; }
 void  vm_bootstrap(VM& vm);                    // 方法表 + 标准库 + prelude（runtime.cpp）
-void* gc_alloc(VM& vm, TypeTag tt, size_t size);        // 创建即入保活表（内存管理 §5.7）
-void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size);    // 不入表：产物立即写回栈 / 容器，其间没有 GC 点
-void  gc_keep_push(VM& vm, GCObject* o);                // 入表（容量不足先留位，失败抛预置 MemoryError）
+void* gc_alloc(VM& vm, TypeTag tt, size_t size);        // 未根分配：产物必须写入栈槽/HandleScope
+void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size);    // 同 gc_alloc；_tmp 仅表达“立即写回”意图
 void  gc_barrier_slow(VM& vm, GCObject* holder, GCObject* child);  // 写屏障慢路径
 inline void gc_barrier(VM& vm, GCObject* holder, Value v) {        // 容器写入屏障（内联快判）
   if (!v_is_ptr(v)) return;
   if (vm.gc.phase != GCS_PROPAGATE && !gc_is_old(holder)) return;
   gc_barrier_slow(vm, holder, v_ptr(v));
 }
-void  gc_check(VM& vm);                        // 分配点后触发（压测/分代/步进）
-void  gc_check_tail(VM& vm);                   // 调度循环指令尾专用：先把保活表截到当前层水位，再 gc_check
-void  gc_full(VM& vm);                         // 完整 STW 回收
+// 内部回收检查：只允许 gc_safepoint / pyl_gc_poll 调用（tools/safepoint_check.py 执法）。
+void  gc_check(VM& vm);
+// 显式 safepoint：字节码 OP_SAFEPOINT 与 native 长循环共用的唯一 GC 入口。
+void  gc_safepoint(VM& vm);
+// native/宿主长循环轮询：每 N 次迭代调用一次；语义等同 gc_safepoint。
+void  pyl_gc_poll(VM& vm);
+void  gc_full(VM& vm);                         // 完整 STW 回收（显式 gc.collect 仍可直接调用）
 void  gc_minor(VM& vm);
 void  gc_free_payload(VM& vm, GCObject* o);    // 释放子结构
 void  gc_free_all(VM& vm);                     // 全清（vm_destroy；内联第三循环已并入）
@@ -1073,9 +1079,11 @@ int      pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw);  // IC 消�
 int      pyl_pcall(VM& vm, Value f, Value* args, uint32_t nargs, Value* out);  // 0 ok / 1 err(out=exc)
 // 原生保护调用：pyl_pcall 同款落点下运行 fn(vm, ud)——fn 内抛错（分配失败/脚本异常上抛）被本层接住，*out=异常值、返回 1
 int      pyl_pcall_native(VM& vm, void (*fn)(VM&, void*), void* ud, Value* out);
-// 落点收口：供宿主侧"带本地 setjmp、落点后继续执行"的保护帧复用 pcall 的全套恢复动作（GcPause 作废 / StrBuf 清理 / recover·host_calls 复原 / 弹半压帧 / 收缩栈顶）。不消费 vm.err。快照在 setjmp 之前取（volatile），longjmp 到 setjmp 之后调用
+// 落点收口：供宿主侧"带本地 setjmp、落点后继续执行"的保护帧复用 pcall 的全套恢复动作
+// （GcPause 作废 / StrBuf 清理 / recover 复原 / roots_n 收口 / 弹半压帧 / 收缩栈顶）。
+// 不消费 vm.err。快照在 setjmp 之前取（volatile），longjmp 到 setjmp 之后调用。
 void     pyl_land_recover(VM& vm, jmp_buf* jb, jmp_buf* saved, Coroutine* entry_co,
-                          CallInfo* entry_ci, uint32_t entry_top, uint32_t host_calls0,
+                          CallInfo* entry_ci, uint32_t entry_top, uint32_t entry_roots_n,
                           uint32_t pause_depth0);
 bool     exc_is(VM& vm, Value exc, ExcKind kind);       // 异常实例是否属于该内建类别
 bool     pyl_contains(VM& vm, Value item, Value container);  // item in container
@@ -1434,23 +1442,27 @@ inline void stack_raise_top(Coroutine* co, uint32_t new_top, uint32_t cleared_fr
 }
 inline uint32_t gc_pin(VM& vm, Value v) {
   Coroutine* co = vm.co;
-  if (co->stack_top >= co->stacksize) stack_ensure(vm, co, co->stack_top + 1);
-  uint32_t slot = co->stack_top++;
-  co->stack[slot] = v;
-  co->dead_wm = co->stack_top;  // pin 槽已写=可能脏（清水位记账）
+  if (co->roots_n == co->roots_cap) {
+    uint32_t nc = co->roots_cap ? co->roots_cap * 2 : 64;
+    co->roots = (Value*)pyl_realloc_checked(vm, co->roots,
+        (size_t)co->roots_cap * sizeof(Value), (size_t)nc * sizeof(Value));
+    co->roots_cap = nc;
+  }
+  uint32_t slot = co->roots_n++;
+  co->roots[slot] = v;
   return slot;
 }
 inline void gc_unpin(VM& vm, uint32_t slot) {
   Coroutine* co = vm.co;
 #ifdef PYLUA_APICHECK
-  if (slot >= co->stack_top || slot >= co->stacksize) {  // 陈旧 / 越界句柄：错 unpin 致命
-    fprintf(stderr, "[apicheck] gc_unpin: 句柄越界或陈旧 slot=%u top=%u size=%u\n",
-            slot, co->stack_top, co->stacksize);
+  if (slot >= co->roots_n) {  // 陈旧 / 越界句柄：错 unpin 致命
+    fprintf(stderr, "[apicheck] gc_unpin: 句柄越界或陈旧 slot=%u n=%u\n",
+            slot, co->roots_n);
     abort();
   }
 #endif
-  co->stack[slot] = VAL_NONE;
-  if (co->stack_top == slot + 1) co->stack_top = slot;
+  co->roots[slot] = VAL_NONE;
+  if (co->roots_n == slot + 1) co->roots_n = slot;
 }
 
 // ============ 构造窗守卫============
@@ -1463,7 +1475,7 @@ struct PinGuard {
   ~PinGuard() { gc_unpin(vm, slot); }
   PinGuard(const PinGuard&) = delete;
   PinGuard& operator=(const PinGuard&) = delete;
-  void rebind(Value v) { vm.co->stack[slot] = v; }  // 换值不换槽（元素刷新形态）
+  void rebind(Value v) { vm.co->roots[slot] = v; }  // 换值不换槽（元素刷新形态）
 };
 // fresh 容器/对象临时根：T 为 GCObject 派生类型指针（List*/Dict*/Set*/…）
 template <typename T>
@@ -1475,7 +1487,7 @@ struct Rooted {
   Rooted& operator=(const Rooted&) = delete;
   operator T() const { return obj; }
   T operator->() const { return obj; }
-  void rebind(T o2) { obj = o2; vm.co->stack[slot] = v_ptrv(o2); }  // 换持（旧值交 GC）
+  void rebind(T o2) { obj = o2; vm.co->roots[slot] = v_ptrv(o2); }  // 换持（旧值交 GC）
 };
 // 迭代器+当前元素双根（元素 pin 咽喉点化后保留为纵深防御）：next 命中即刷新元素槽
 struct IterGuard {
@@ -1488,10 +1500,10 @@ struct IterGuard {
   IterGuard& operator=(const IterGuard&) = delete;
   bool next(Value* out) {
     if (!pyl_iternext(vm, it, out)) return false;
-    vm.co->stack[pelem] = *out;
+    vm.co->roots[pelem] = *out;
     return true;
   }
-  void rebind(Value v) { vm.co->stack[pelem] = v; }
+  void rebind(Value v) { vm.co->roots[pelem] = v; }
 };
 // StrBuf 登记守卫：根治"多路径出口漏摘登记"（死栈帧滞留活动链 → 后续cleanup 对其 free_buf = SEGV）。
 struct SbGuard {
@@ -1501,68 +1513,45 @@ struct SbGuard {
   SbGuard(const SbGuard&) = delete;
   SbGuard& operator=(const SbGuard&) = delete;
 };
-// pin 帧水位（零新机制——pin 即栈槽，水位即 stack_top）：批量 pin 一次性回收，LIFO 配对
-inline uint32_t gc_pin_frame(VM& vm) { return vm.co->stack_top; }
-inline void gc_unpin_frame(VM& vm, uint32_t frame) { stack_shrink_top(vm.co, frame); }
+// HandleScope 水位：roots 数组的精确上界。批量 pin 一次性回收，LIFO 配对。
+inline uint32_t gc_pin_frame(VM& vm) { return vm.co->roots_n; }
+inline void gc_unpin_frame(VM& vm, uint32_t frame) { vm.co->roots_n = frame; }
 
-// ============ 作用域根============
-// 两句话模型：①传出去的不归你管（见上"传不钉"）
+// ============ 作用域根（精确根）============
+// native/host 的唯一临时根机制：所有跨 safepoint 的活值必须进入 roots[0, roots_n)。
 struct RootScope {
   // 可变槽句柄：只在所属作用域内有效（出作用域即失效；无代际校验——它不跨函数传递）。
   struct Slot { uint32_t idx; };
   VM& vm; Coroutine* co; uint32_t wm;
-  explicit RootScope(VM& vm_) : vm(vm_), co(vm_.co), wm(co->stack_top) {}
+  explicit RootScope(VM& vm_) : vm(vm_), co(vm_.co), wm(co->roots_n) {}
   ~RootScope() {
 #ifdef PYLUA_APICHECK
-    if (vm.co != co || co->stack_top < wm) {  // 协程被切换 / 水位被压到作用域入口之下
-      fprintf(stderr, "[apicheck] RootScope 析构: vm.co 变更或水位倒挂 (top %u < wm %u)\n",
-              co->stack_top, wm);
+    if (vm.co != co || co->roots_n < wm) {  // 协程被切换 / 水位被压到作用域入口之下
+      fprintf(stderr, "[apicheck] RootScope 析构: vm.co 变更或水位倒挂 (roots %u < %u)\n",
+              co->roots_n, wm);
       abort();
     }
 #endif
-    stack_shrink_top(co, wm);
+    co->roots_n = wm;
   }
   RootScope(const RootScope&) = delete;
   RootScope& operator=(const RootScope&) = delete;
   // 两个入口的分工：keep＝钉住不再变，返回原值（可内联取指针）；slot＝开一个会换值的槽，返回槽句柄（配 set/get）
   Value keep(Value v) { gc_pin(vm, v); return v; }
   Slot slot(Value v) { return Slot{gc_pin(vm, v)}; }      // 可变槽（累加器 / 当前元素）
-  void set(Slot s, Value v) { co->stack[s.idx] = v; }     // 换值不换槽
-  Value get(Slot s) const { return co->stack[s.idx]; }
+  void set(Slot s, Value v) { co->roots[s.idx] = v; }     // 换值不换槽
+  Value get(Slot s) const { return co->roots[s.idx]; }
 };
 
-// ============ 保活表释放点============
-// 机制：对象分配即进 VM 级的保活表（gc_alloc）
-inline uint32_t gc_keep_mark(VM& vm) { return vm.keep_n; }
-inline void gc_keep_release(VM& vm, uint32_t km) {
-#ifdef PYLUA_APICHECK
-  if (km < vm.keep_mark) {  // 越过外层：会放掉别的调用上下文的根
-    fprintf(stderr, "[apicheck] gc_keep_release: 水位 %u 越过当前层水位 %u\n", km, vm.keep_mark);
-    abort();
-  }
-#endif
-  if (vm.keep_n > km) vm.keep_n = km;
-}
-inline void keep_trim(VM& vm) {
-  if (vm.keep_n != vm.keep_mark) vm.keep_n = vm.keep_mark;
-}
-// 指令尾安全点：调度循环 15 处指令体尾部专用（NEWLIST / NEWTUPLE / NEWDICT / NEWSET / CLOSURE、CALL ×5、CALL_LIST、TAILCALL ×3、CONCAT）——先把保活表截到当前层水位，再 gc_check。🔴只能用在"指令体产物已写回栈槽、循环不再持裸值"的位置：precall 里那两处 gc_check 可能处在 native 调用窗内（native 经 pyl_call_kw 进来），在那里截断会放掉 native 还在用的根。调用它的指令体自己的创建一律走 _tmp（产物立即写回，入表只是开销）
-inline void gc_check_tail(VM& vm) {
-  keep_trim(vm);  // 本指令的垃圾立刻可收
-  gc_check(vm);
-  keep_trim(vm);  // 回收回调（__del__ / weakref）可能又往表里放了东西——指令边界上恢复不变式
-}
-// 指令尾截断（不回收）：调度循环里"会重入或会分配"的指令体（算术 / 比较 / 属性 / 下标 /迭代 / 真值 / 长度 / 成员……）在写回寄存器之后、VM_BREAK 之前调用——把保活表截回当前层水位。🔴不能只靠 gc_check_tail：脚本循环的循环体里未必有安全点指令（CALL / NEW* / CONCAT）。`for x in gen: acc = acc + x`、`for x in gen: last = x` 这种写法，每轮经 pyl_call / pyl_resume收养进表的值没人放，表随迭代线性增长，每次回收都要遍历整张表。不放在调度循环顶部：那会给每条指令添两次读存，而只有这类指令需要（trav_check R20 执法：每个指令体要么有截断，要么在"不重入也不分配"的例外清单里）。纯宿主层清表（gc_full / gc_minor / gc_check 入口调用，判据见 VM::keep 注释）：没有调度循环、也没有 native 调用在跑时，表里只可能是宿主层自己建的对象——宿主层不享受保活
-inline void gc_keep_host_flush(VM& vm) {
-  if (vm.exec_depth == 0 && vm.host_calls == 0) vm.keep_n = 0;
-}
-struct KeepRelease {
-  VM& vm; uint32_t km;
-  explicit KeepRelease(VM& vm_) : vm(vm_), km(gc_keep_mark(vm_)) {}
-  ~KeepRelease() { gc_keep_release(vm, km); }
-  KeepRelease(const KeepRelease&) = delete;
-  KeepRelease& operator=(const KeepRelease&) = delete;
+// Handle：roots 槽的稳定索引。数组扩容不影响索引；GC 扫描 roots[0, roots_n) 即得到全部显式根。
+struct Handle {
+  uint32_t idx;
+  Value get(const VM& vm) const { return vm.co->roots[idx]; }
+  void set(VM& vm, Value v) const { vm.co->roots[idx] = v; }
 };
+// HandleScope / RootFrame 是 RootScope 的显式命名别名（同一套 roots 水位）。
+using HandleScope = RootScope;
+using RootFrame = RootScope;
 
 // ============ 禁 GC 守卫============
 // 构造把禁 GC 计数加一并登记，析构出栈并把计数恢复成构造时的值。

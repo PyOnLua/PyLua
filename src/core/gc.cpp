@@ -257,6 +257,9 @@ static void gc_trav_coroutine(VM& vm, GCObject* o) {
   Coroutine* co = (Coroutine*)o;
   for (uint32_t i = 0; i < co->stack_top && i < co->stacksize; i++)
     gc_mark_value(vm, co->stack[i]);
+  // 精确根：该协程当前所有活动 HandleScope 的根槽（索引稳定，GC 只扫 [0, roots_n)）。
+  for (uint32_t i = 0; i < co->roots_n && i < co->roots_cap; i++)
+    gc_mark_value(vm, co->roots[i]);
   if (co->gen_func) gc_mark_value(vm, co->gen_func);
   if (co->gen_args) gc_mark_value(vm, v_ptrv(co->gen_args));
   gc_mark_value(vm, co->resume_arg);
@@ -464,9 +467,9 @@ static void gc_mark_roots(VM& vm, bool minor) {
     gc_mark_value(vm, vm.weak_pending[i]);
   for (uint32_t i = 0; i < vm.gc.finals_n; i++)
     gc_mark_value(vm, vm.gc.finals[i]);
-  // 保活表：创建即入表、还没被指令尾截断的对象——与栈槽同等的根。
-  for (uint32_t i = 0; i < vm.keep_n; i++)
-    gc_mark_value(vm, v_ptrv(vm.keep[i]));
+  // 精确根：main 协程的 HandleScope 根槽。keep 表已删除——分配默认不入根。
+  for (uint32_t i = 0; i < vm.main_co.roots_n && i < vm.main_co.roots_cap; i++)
+    gc_mark_value(vm, vm.main_co.roots[i]);
 #ifdef PYL_VM_TRACE
   {
     char tb[200];
@@ -828,7 +831,6 @@ static void major_step(VM& vm, size_t budget) {
 void gc_full(VM& vm) {
   GC& g = vm.gc;
   if (g.freeze) return;
-  gc_keep_host_flush(vm);         // 纯宿主层：保活表里只可能是宿主层自己建的对象，先清（内存管理 §5.7）
   vm.reentry_seq++;              // 传不钉契约：回收入口即重入点（APICHECK 断言用）
   gc_ensure_del_str(vm);
   gc_drain_finalizers(vm);
@@ -865,7 +867,6 @@ void gc_full(VM& vm) {
 void gc_minor(VM& vm) {
   GC& g = vm.gc;
   if (g.freeze || g.user_pause) return;  // 冻结/关键区禁用：自动回收不运行
-  gc_keep_host_flush(vm);                  // 纯宿主层先清保活表（同 gc_full）
   // 增量 major 进行中：自动回收只在 PAUSE 调本入口（gc_check 的相位分流），但宿主/白盒代码
   // 可直调。此时下面的 gray_n = 0 会丢弃灰栈——已置灰未遍历的对象不再被遍历，其子对象永远
   // 不标：幼年灰对象本轮按"非黑即死"被扫，OLD 灰对象的新白子对象交 atomic 整程清扫——
@@ -939,7 +940,6 @@ __attribute__((noinline)) static void gc_oom_recover(VM& vm) {
 void gc_check(VM& vm) {
   GC& g = vm.gc;
   if (g.freeze || g.user_pause) return;  // 冻结/关键区禁用：自动回收不运行（显式 gc_full 不受 user_pause 影响）
-  gc_keep_host_flush(vm);                  // 纯宿主层先清保活表（同 gc_full）
   vm.reentry_seq++;                      // 传不钉契约：安全点即重入点（drain 回调可跑脚本）
   if (g.oom_pending) gc_oom_recover(vm);
   gc_ensure_del_str(vm);
@@ -976,6 +976,17 @@ void gc_check(VM& vm) {
   }
 }
 
+// 显式 safepoint：OP_SAFEPOINT 与 native 长循环的唯一 GC 入口。
+// 契约：调用者必须保证此刻所有活值都在 Coroutine::stack[0, stack_top) 或 roots[0, roots_n)。
+void gc_safepoint(VM& vm) {
+  gc_check(vm);
+}
+
+// native/宿主长循环轮询：每 N 次迭代调用一次（N 由调用方按分配速率选择）。
+void pyl_gc_poll(VM& vm) {
+  gc_safepoint(vm);
+}
+
 void gc_barrier_slow(VM& vm, GCObject* holder, GCObject* child) {
   GC& g = vm.gc;
   if (g.phase == GCS_PROPAGATE && (holder->marked & 0x3) == GC_BLACK &&
@@ -1004,9 +1015,12 @@ void gc_barrier_value(VM& vm, Value v) {
 }
 
 // ---------------- 分配 ----
-// 不入保活表的分配：产物立即写回栈槽 / 容器、其间没有 GC 点的位置用它（调度循环的指令体与直调 helper，各 *_tmp 构造函数）。
+// 精确根契约：分配默认【不入根】。产物必须立即写回扫描区（解释器寄存器/栈槽）或显式
+// HandleScope 根槽，否则下一个 safepoint 就可能回收它。gc_alloc 与 gc_alloc_tmp 等价——
+// 保留两个名字只为表达调用点意图（_tmp = 明确立即写回），不再有 keep 表。
 void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size) {
-  // 注意：stress 回收不在此处触发——gc_alloc 处于"对象构造中"的不一致窗口，回收一律经 gc_check 在指令安全点执行（Lua luaC_checkGC 同型）。
+  // 注意：stress 回收不在此处触发——分配处于"对象构造中"的不一致窗口，回收一律经
+  // gc_safepoint / pyl_gc_poll 在显式安全点执行。
   gc_ensure_registry();
   GC& g = vm.gc;
   GCObject* o = (GCObject*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, size);
@@ -1038,24 +1052,9 @@ void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size) {
   return o;
 }
 
-// 保活表留位（内存管理 §5.7）：容量不足则倍增，起步 64。
-static void gc_keep_reserve(VM& vm) {
-  if (vm.keep_n < vm.keep_cap) return;
-  uint32_t ncap = vm.keep_cap ? vm.keep_cap * 2 : 64;
-  vm.keep = (GCObject**)pyl_realloc_checked(vm, vm.keep,
-      (size_t)vm.keep_cap * sizeof(GCObject*), (size_t)ncap * sizeof(GCObject*));
-  vm.keep_cap = ncap;
-}
-// 入表（*_tmp 构造函数的原名包装、pyl_call_kw / pyl_resume 的返回值收养也走这里）
-void gc_keep_push(VM& vm, GCObject* o) {
-  gc_keep_reserve(vm);
-  vm.keep[vm.keep_n++] = o;
-}
+// 分配默认不入根：与 gc_alloc_tmp 同一语义。调用方负责把产物写入扫描区或 HandleScope。
 void* gc_alloc(VM& vm, TypeTag tt, size_t size) {
-  gc_keep_reserve(vm);                      // 先留位（见上）
-  GCObject* o = (GCObject*)gc_alloc_tmp(vm, tt, size);
-  vm.keep[vm.keep_n++] = o;                 // 创建即入保活表
-  return o;
+  return gc_alloc_tmp(vm, tt, size);
 }
 
 void* pyl_realloc_checked(VM& vm, void* p, size_t oldsz, size_t newsz) {
@@ -1244,6 +1243,7 @@ static void gc_free_coroutine(VM& vm, GCObject* o) {
       }
     }
   gc_pf_free(vm, co->stack, o);
+  gc_pf_free(vm, co->roots, o);
   CallInfo* ci = co->base_ci.next;
   while (ci) { CallInfo* n = ci->next; ci->next = vm.free_cis; vm.free_cis = ci; ci = n; }
 }

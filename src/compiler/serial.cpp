@@ -747,10 +747,10 @@ Proto* pyl_deserialize(VM& vm, const char* path) {
   Coroutine* volatile entry_co = vm.co;
   CallInfo* volatile entry_ci = vm.co->ci;
   uint32_t volatile entry_top = vm.co->stack_top;
-  uint32_t volatile host_calls0 = vm.host_calls;
+  uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位
   if (setjmp(jb)) {
-    pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, host_calls0, pause_d0);
+    pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0);
     free(buf);
     buf = nullptr;  // R12：规范 §8 释放后置空
     pyl_throw(vm, vm.err);

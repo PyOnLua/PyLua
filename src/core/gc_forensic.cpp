@@ -382,16 +382,7 @@ void gc_debug_validate(VM& vm) {
       return;
     }
   }
-  // 保活表：表里的每一项都必须还活在堆链上。某条回收路径漏标保活表时，被收走的对象会留在表里，下一次标记就是释放后使用——在这里拦下并指认
-  for (uint32_t i = 0; i < vm.keep_n; i++) {
-    if (in_list(vm.keep[i])) continue;
-    char kb[160];
-    int tn = snprintf(kb, sizeof(kb),
-        "[gc] VALIDATE FAIL: keep[%u]=%p 已不在堆链上（保活表项悬挂：回收路径漏标？）\n",
-        i, (void*)vm.keep[i]);
-    if (tn > 0) _write(2, kb, (unsigned)tn);
-    break;
-  }
+  // 精确根：keep 表已删除；根槽由 Coroutine::stack/roots 扫描，法证检查只保留堆链快照校验。
   vm.alloc_fn(vm.alloc_ud, (void*)snap, 0, 0);
 }
 

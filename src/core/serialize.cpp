@@ -581,7 +581,6 @@ struct SerDec {
         i++;
         // 用 GC 容器收集（旧 std::vector 在 dec 抛错 longjmp 时析构被跳过 → 泄漏）
         List* l = pyl_new_list(vm);
-        while (peek() != 'e') { KeepRelease kr(vm); list_push(vm, l, dec(classes)); }
         i++;
         r = v_ptrv(pyl_new_tuple(vm, l->items, l->size));
         break;
@@ -645,10 +644,10 @@ Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Coroutine* volatile dz_co = vm.co;
   CallInfo* volatile dz_ci = vm.co->ci;
   uint32_t volatile dz_top = vm.co->stack_top;
-  uint32_t volatile dz_hc = vm.host_calls;
+  uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
   if (setjmp(dz_jb)) {
-    pyl_land_recover(vm, &dz_jb, dz_saved, dz_co, dz_ci, dz_top, dz_hc, pause_d0);
+    pyl_land_recover(vm, &dz_jb, dz_saved, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0);
     vm.gc.freeze--;
     std::unordered_map<GCObject*, uint32_t>().swap(e.memo);
     pyl_throw(vm, vm.err);
@@ -730,10 +729,10 @@ Value pyl_ser_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Coroutine* volatile dz_co = vm.co;
   CallInfo* volatile dz_ci = vm.co->ci;
   uint32_t volatile dz_top = vm.co->stack_top;
-  uint32_t volatile dz_hc = vm.host_calls;
+  uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
   if (setjmp(dz_jb)) {
-    pyl_land_recover(vm, &dz_jb, dz_saved, dz_co, dz_ci, dz_top, dz_hc, pause_d0);
+    pyl_land_recover(vm, &dz_jb, dz_saved, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0);
     vm.gc.freeze--;
     std::vector<Value>().swap(d.refs);
     pyl_throw(vm, vm.err);

@@ -13,7 +13,7 @@
 // 同版本表尾再追加 1 槽 aio_watch_cb（就绪回调，无需脚本侧消费者）。
 // pyl_obj_hooks 不变。v1–v5 布局与旧插件行为零变更。
 // C++ 插件可选薄封装（PinGuard/RootScope/IterGuard/RawBufOwner/CxxGuard）见同目录 pylua_ext.hpp。
-#define PYL_ABI_VERSION 6
+#define PYL_ABI_VERSION 7
 
 // 就绪位（aio_watch / aio_watch_cb 的 mask）
 #define PYL_AIO_READ     1u
@@ -258,6 +258,11 @@ struct pyl_ApiV1 {
   // 返回 0 = 成功，-1 = 失败。
   int (*aio_watch_cb)(pyl_vm*, void* owner, int fd, uint32_t mask, int64_t token,
                       uint32_t flags, pyl_cfun_t fn, void* user);
+
+  // ---- v7：精确根 safepoint 轮询 ----
+  // 插件长循环每 N 次迭代调用；语义等同解释器 OP_SAFEPOINT。
+  // 调用者必须保证所有活值在脚本栈/协程 roots（api 创建的 pyl_value 在插件调用窗内由宿主保活）。
+  void (*gc_poll)(pyl_vm*);
 };
 
 #ifdef __cplusplus

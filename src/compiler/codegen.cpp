@@ -20,7 +20,7 @@ int pyl_inst_reg_hi(Instruction inst) {
   int a = i_a(inst), b = i_b(inst), c = i_c(inst);
   auto mx = [](int x, int y) { return x > y ? x : y; };
   switch ((Op)i_op(inst)) {
-    case OP_JMP: case OP_EXTEND:  // OP_EXTEND 的 C 为常量池高位字节，不触及寄存器
+    case OP_JMP: case OP_EXTEND: case OP_SAFEPOINT:  // 无寄存器操作数
       return 0;
     case OP_LOADK: case OP_LOADI: case OP_LOADNIL: case OP_LOADTRUE: case OP_LOADFALSE:
     case OP_GETGLOBAL: case OP_SETGLOBAL: case OP_GETUPVAL: case OP_SETUPVAL:
@@ -161,10 +161,29 @@ struct FnState {
 
   FnState(VM& v) : vm(v) {}
 
-  uint32_t emit(Instruction i) {
+  // 显式 safepoint 契约：调用点/批量分配点由 codegen 自动插入 OP_SAFEPOINT。
+  // 回边（后退 JMP / FORLOOP）不插入指令，由解释器按 opcode 属性 poll（见 vm.cpp）。
+  static bool needs_safepoint(Op op) {
+    switch (op) {
+      case OP_CALL: case OP_CALL_LIST: case OP_TAILCALL:
+      case OP_NEWLIST: case OP_NEWTUPLE: case OP_NEWDICT: case OP_NEWSET:
+      case OP_LIST_APPEND: case OP_DICT_INSERT: case OP_SET_INSERT: case OP_SETKWDEF:
+      case OP_CLOSURE: case OP_CONCAT:
+        return true;
+      default:
+        return false;
+    }
+  }
+  void raw_emit(Instruction i) {
     code.push_back(i);
     lines.push_back(cur_line);
     cols.push_back(cur_col);
+  }
+  uint32_t emit(Instruction i) {
+    Op op = (Op)(i & 0x7F);
+    if (op != OP_SAFEPOINT && needs_safepoint(op))
+      raw_emit(mk_iABC(OP_SAFEPOINT, 0, 0, 0));
+    raw_emit(i);
     return (uint32_t)code.size() - 1;
   }
   uint32_t here() const { return (uint32_t)code.size(); }

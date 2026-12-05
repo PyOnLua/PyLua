@@ -500,10 +500,10 @@ static Value csv_writerow_val(VM& vm, Value wself, Value seq) {
     Coroutine* volatile entry_co = vm.co;
     CallInfo* volatile entry_ci = vm.co->ci;
     uint32_t volatile entry_top = vm.co->stack_top;
-    uint32_t volatile host_calls0 = vm.host_calls;
+    uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
     if (setjmp(jb)) {
-      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, host_calls0, pause_d0);
+      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0);
       if (exc_is(vm, vm.err, EXC_TYPE)) {
         // 清挂起态再转换：csv_throw 经 pyl_call 跑脚本 __init__ 建类实例——旧 err_pending 若残留会泄漏进嵌套执行（旧错误顶替新异常上抛）
         vm.err = VAL_NONE;
@@ -528,7 +528,6 @@ static Value csv_writerow_val(VM& vm, Value wself, Value seq) {
     Value fv = VAL_NONE;
     while (true) {
       // 保活表释放点：水位在本轮取值之前。
-      KeepRelease kr(vm);
       if (!ig.next(&fv)) break;
       bool quoted = false;
       null_field = v_is_none(fv);
@@ -712,7 +711,6 @@ static Value csv_w_writerows(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   IterGuard ig(vm, ARG(1));  // 外层行迭代（行元素槽跨 writerow 重入钉住）
   Value row = VAL_NONE;
   while (true) {
-    KeepRelease kr(vm);
     if (!ig.next(&row)) break;
     csv_writerow_val(vm, ARG(0), row);
   }
@@ -777,7 +775,6 @@ bool csv_reader_next(VM& vm, Value reader, Value* out) {
   Value itv = r->input_iter;    // Value 拷贝（rooted 经 reader）
   Value lineobj = VAL_NONE;
   while (true) {
-    KeepRelease kr(vm);
     bool got = pyl_iternext(vm, itv, &lineobj);
     if (r->fields != my_fields || !(v_is_ptr(r->fields) && v_ptr(r->fields)->tt == T_LIST))
       csv_throw(vm, "reentrant call inside csv.reader.__next__");

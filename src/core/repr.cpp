@@ -115,7 +115,6 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       SbGuard sbg(vm, sb);
       sb.putc1(vm, '[');
       for (uint32_t i = 0; i < l->size; i++) {
-        KeepRelease kr(vm);
         if (i) sb.put(vm, ", ", 2);
         Value elem = l->items[i];
         pe.rebind(elem);
@@ -133,7 +132,6 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       SbGuard sbg(vm, sb);
       sb.putc1(vm, '(');
       for (uint32_t i = 0; i < t->len; i++) {
-        KeepRelease kr(vm);  // 保活表释放点：一个元素一轮
         if (i) sb.put(vm, ", ", 2);
         Str* s = repr_impl(vm, t->items[i], depth + 1);
         sb.put(vm, s->data, s->len);
@@ -151,7 +149,6 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       sb.putc1(vm, '{');
       bool first = true;
       for (uint32_t i = 0; i < d->esize; i++) {
-        KeepRelease kr(vm);  // 保活表释放点：一个条目一轮（k、v 另有 PinGuard，不受释放影响）
         if (!d->entries || d->entries[i].k == VAL_UNDEF) continue;
         if (!first) sb.put(vm, ", ", 2);
         first = false;
@@ -200,7 +197,6 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       sb.put(vm, head, (uint32_t)strlen(head));
       bool first = true;
       for (uint32_t i = 0; i < d->esize; i++) {
-        KeepRelease kr(vm);  // 保活表释放点：一个条目一轮
         if (!d->entries || d->entries[i].k == VAL_UNDEF) continue;
         if (!first) sb.put(vm, ", ", 2);
         first = false;
@@ -406,7 +402,6 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       sb.putc1(vm, '{');
       bool first = true;
       for (uint32_t i = 0; i < s->items->esize; i++) {
-        KeepRelease kr(vm);  // 保活表释放点：一个元素一轮
         if (!s->items->entries || s->items->entries[i].k == VAL_UNDEF) continue;
         if (!first) sb.put(vm, ", ", 2);
         first = false;

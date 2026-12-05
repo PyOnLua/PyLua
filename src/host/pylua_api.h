@@ -653,6 +653,8 @@ class Engine {
   void gc_disable() { pyl_gc_disable(*vm_); }
   void gc_enable() { pyl_gc_enable(*vm_); }
   bool gc_enabled() { return !pyl_gc_is_disabled(*vm_); }
+  // 宿主 native 长循环的显式 safepoint 轮询（每 N 次调用一次）。
+  void gc_poll() { pyl_gc_poll(*vm_); }
   // 宿主注入库路径：追加 sys.path 尾（字面查重；可多次调用）。
   void add_path(const char* dir) { pyl_add_path(*vm_, dir); }
 
@@ -746,11 +748,11 @@ class Engine {
     Coroutine* volatile entry_co = vm.co;
     CallInfo* volatile entry_ci = vm.co->ci;
     uint32_t volatile entry_top = vm.co->stack_top;
-    uint32_t volatile host_calls0 = vm.host_calls;
+    uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t pause_d0 = vm.pause_n;
     if (setjmp(jb)) {
       pyl_gc_pause_land(vm, pause_d0);  // 落点第一句：先恢复禁 GC 计数
-      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, host_calls0, pause_d0);
+      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0);
       Value errv = vm.err;
       PinGuard perr(vm, errv);
       vm.err_pending = 0;
@@ -818,11 +820,11 @@ class Engine {
     Coroutine* volatile entry_co = vm.co;
     CallInfo* volatile entry_ci = vm.co->ci;
     uint32_t volatile entry_top = vm.co->stack_top;
-    uint32_t volatile host_calls0 = vm.host_calls;
+    uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t pause_d0 = vm.pause_n;
     if (setjmp(jb)) {
       pyl_gc_pause_land(vm, pause_d0);  // 落点第一句：先恢复禁 GC 计数
-      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, host_calls0, pause_d0);
+      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0);
       Value errv = vm.err;
       PinGuard perr(vm, errv);
       vm.err_pending = 0;
@@ -1071,9 +1073,9 @@ class Engine {
     Coroutine* volatile entry_co = vm.co;
     CallInfo* volatile entry_ci = vm.co->ci;
     uint32_t volatile entry_top = vm.co->stack_top;
-    uint32_t volatile host_calls0 = vm.host_calls;
+    uint32_t volatile entry_roots_n = vm.co->roots_n;
     if (setjmp(jb)) {
-      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, host_calls0, pause_d0);
+      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0);
       vm.err_pending = 0;  // 须先清再取消息：pyl_strvalue=str 会重入 execute
       // 预置 OOM 单例：字面量直取——pyl_strvalue 会执行异常类 __str__（脚本，需分配），硬 OOM 下再抛即无 recover 可落
       if (format_err) {

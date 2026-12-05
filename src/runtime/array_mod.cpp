@@ -164,7 +164,6 @@ bool arr_eq(VM& vm, Array* a, Array* b) {
   if (a->size != b->size) return false;
   for (uint32_t i = 0; i < a->size; i++) {
     if (i >= a->size || i >= b->size) return false;  // pyl_eq 可跑用户 __eq__ 并缩容任一表
-    KeepRelease kr(vm);  // R19：元素装箱/pyl_eq __eq__ 可重入分配（水位在本轮取值之前）
     if (!pyl_eq(vm, arr_get_elem(vm, a, i), arr_get_elem(vm, b, i))) return false;
   }
   return true;
@@ -209,7 +208,6 @@ static Value m_arr_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
   IterGuard ig(vm, src);  // 任意可迭代：逐元素 append（__iter__ 可重入——守卫化）
   Value out;
   while (true) {
-    KeepRelease kr(vm);
     if (!ig.next(&out)) break;
     arr_reserve(vm, a, a->size + 1);
     arr_set_elem(vm, a, a->size, out);
@@ -248,7 +246,6 @@ static Value m_arr_fromlist(VM& vm, uint32_t args_base, int nargs, Dict*) {
   IterGuard ig(vm, MARG(1));
   Value out;
   while (true) {
-    KeepRelease kr(vm);
     if (!ig.next(&out)) break;
     arr_reserve(vm, a, a->size + 1);
     arr_set_elem(vm, a, a->size, out);
@@ -261,7 +258,6 @@ static Value m_arr_tolist(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Array* a = (Array*)v_ptr(MSELF);
   List* l = pyl_new_list(vm);  // gc_alloc 即入保活表（R14：Rooted 冗余）
   for (uint32_t i = 0; i < a->size; i++) {
-    KeepRelease kr(vm);  // R19：arr_get_elem 装箱可分配（水位在本轮取值之前）
     list_push(vm, l, arr_get_elem(vm, a, i));
   }
   return v_ptrv(l);
@@ -272,7 +268,6 @@ static Value m_arr_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Array* a = (Array*)v_ptr(MSELF);
   uint32_t c = 0;
   for (uint32_t i = 0; i < a->size; i++) {
-    KeepRelease kr(vm);  // R19：元素装箱/pyl_eq 可重入分配
     if (arr_elem_eq(vm, a, i, MARG(1))) c++;
   }
   return pyl_int(vm, (int64_t)c);
@@ -298,7 +293,6 @@ static Value m_arr_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   for (int64_t i = st; i < en; i++) {
     if (i < 0 || (uint32_t)i >= a->size) break;  // __eq__ 重入缩容：边界已失效
-    KeepRelease kr(vm);  // R19：元素装箱/pyl_eq 可重入分配
     if (arr_elem_eq(vm, a, (uint32_t)i, MARG(1))) return pyl_int(vm, i);
   }
   pyl_error(vm, EXC_VALUE, "array.index(x): x not in array");
@@ -349,7 +343,6 @@ static Value m_arr_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Array* a = (Array*)v_ptr(MSELF);
   if (a->exports) pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
   for (uint32_t i = 0; i < a->size; i++) {
-    KeepRelease kr(vm);  // R19：元素装箱/pyl_eq 可重入分配
     if (arr_elem_eq(vm, a, i, MARG(1))) {
       if (i >= a->size) break;  // __eq__ 重入缩容：目标元素已被移走
       // __eq__ 可重入建 memoryview(a) 导出缓冲：缩容前复核（与入口检查同律）
@@ -408,7 +401,6 @@ Str* arr_repr(VM& vm, Array* a) {
   }
   s += "', [";
   for (uint32_t i = 0; i < a->size; i++) {
-    KeepRelease kr(vm);  // R19：装箱/pyl_repr 可重入分配（水位在本轮取值之前）
     if (i) s += ", ";
     Str* r = pyl_repr(vm, arr_get_elem(vm, a, i));
     s.append(r->data, r->len);
@@ -491,7 +483,6 @@ Value array_ctor(VM& vm, uint32_t args_base, int nargs, Dict*) {
       IterGuard ig(vm, init);  // 任意可迭代（list/generator/range 等：逐元素）
       Value out;
       while (true) {
-        KeepRelease kr(vm);
         if (!ig.next(&out)) break;
         arr_reserve(vm, a, a->size + 1);
         arr_set_elem(vm, a, a->size, out);
