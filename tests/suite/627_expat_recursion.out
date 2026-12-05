@@ -1,0 +1,3 @@
+inner ValueError
+outer ok
+dtd ExpatError

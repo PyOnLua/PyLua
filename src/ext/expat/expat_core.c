@@ -35,6 +35,7 @@ typedef struct ParserObj {
   char* base;
   ParseCtx ctx;
   int poisoned;  // 回调内 longjmp 越出 XML_Parse 后置位：解析器内部状态不可信，不可再用
+  int in_parse;  // 1 = 正在 XML_Parse 内（回调里递归 Parse 会破坏 userData/解析器状态）
 } ParserObj;
 
 static ParseCtx* ctx_of(void* ud) { return (ParseCtx*)ud; }
@@ -79,9 +80,16 @@ static pyl_value str_or_none(ParseCtx* c, const XML_Char* s) {
   return c->api->new_str(c->vm, s, strlen(s));
 }
 
-static pyl_value content_value(ParseCtx* c, const XML_Content* m) {
+static pyl_value content_value(ParseCtx* c, const XML_Content* m, int depth) {
   const pyl_ApiV1* api = c->api;
   pyl_vm* vm = c->vm;
+  // DTD 内容模型可被深层嵌套的 <!ELEMENT (…(a)…)> 打爆 C 栈；expat 自身已改迭代，
+  // 回调层不能重新引入递归。超限即停解析，由 f_parse 按失败返回。
+  if (depth > 256) {
+    c->failed = 1;
+    XML_StopParser(c->parser, XML_FALSE);
+    return PYL_NONE;
+  }
   pyl_value l = api->new_list(vm);
   unsigned int i;
   pyl_value kids;
@@ -90,7 +98,7 @@ static pyl_value content_value(ParseCtx* c, const XML_Content* m) {
   api->list_push(vm, l, m->name ? api->new_str(vm, m->name, strlen(m->name)) : PYL_NONE);
   kids = api->new_list(vm);
   for (i = 0; i < m->numchildren; i++)
-    api->list_push(vm, kids, content_value(c, &m->children[i]));
+    api->list_push(vm, kids, content_value(c, &m->children[i], depth + 1));
   api->list_push(vm, l, kids);
   return l;
 }
@@ -226,7 +234,7 @@ static void XMLCALL cb_element_decl(void* ud, const XML_Char* name, XML_Content*
   ParseCtx* c = ctx_of(ud);
   pyl_value a[2];
   a[0] = str_or_none(c, name);
-  a[1] = content_value(c, model);
+  a[1] = content_value(c, model, 0);
   call_handler(c, "ElementDecl", a, 2);
 }
 
@@ -328,6 +336,8 @@ static pyl_value f_parse(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int narg
   (void)ab; (void)kw;
   if (nargs < 5) api->raise(vm, "pyexpat: parse expects (data, isfinal, handlers, ordered, specified)");
   parser_live(api, vm, po);
+  if (po->in_parse)
+    api->raise_exception(vm, NULL, "ValueError", "cannot parse recursively");
   t = api->type(vm, api->arg(vm, 0));
   if (t == PYL_T_STR) data = api->str_data(vm, api->arg(vm, 0), &len);
   else if (t == PYL_T_BYTES) data = (const char*)api->bytes_data(vm, api->arg(vm, 0), &len);
@@ -368,6 +378,7 @@ static pyl_value f_parse(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int narg
   c->ordered = ordered;
   c->specified = specified;
   c->failed = 0;
+  po->in_parse = 1;
   XML_SetUserData(po->p, c);
   {
     ParseWork w;
@@ -380,6 +391,7 @@ static pyl_value f_parse(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int narg
     w.rc = 0;
     aborted = api->pcall_native(vm, parse_work_cb, &w, &e);
     XML_SetUserData(po->p, NULL);  // 落点与正常路径都必须摘掉悬空引用
+    po->in_parse = 0;
     c->handlers = PYL_NONE;        // 不在插件对象里留脚本值（hooks 无 mark 钩子）
     free(copy);
     if (aborted) {

@@ -1,0 +1,29 @@
+# 627_expat_recursion — 回调里递归 Parse 必须报 ValueError，不得清空外层 userData。
+# 另验 DTD 内容模型深度上限不会打爆 C 栈。
+import xml.parsers.expat as E
+
+p = E.ParserCreate()
+
+
+def start(name, attrs):
+    try:
+        p.Parse(b'<b/>', True)
+        print('inner no-error')
+    except Exception as e:
+        print('inner', type(e).__name__)
+
+
+p.StartElementHandler = start
+try:
+    p.Parse(b'<a/>', True)
+    print('outer ok')
+except Exception as e:
+    print('outer', type(e).__name__)
+
+p2 = E.ParserCreate()
+p2.ElementDeclHandler = lambda name, model: None
+try:
+    p2.Parse(b'<!DOCTYPE r [' + b'(' * 2000 + b'a' + b')' * 2000 + b']><r/>', True)
+    print('dtd no-error')
+except Exception as e:
+    print('dtd', type(e).__name__)

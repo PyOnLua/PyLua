@@ -919,9 +919,10 @@ int pyl_abi_version(void) { return PYL_ABI_VERSION; }
 
 pyl_value pyl_module__socket(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                              pyl_kw* kw, void* user) {
+  (void)ab; (void)nargs; (void)kw; (void)user;
+  if (!ensure_init()) api->raise(vm, "_socket: WSAStartup failed");
   pyl_value m = api->new_module(vm, "_socket");
   int h = api->pin(vm, m);
-  (void)ab; (void)nargs; (void)kw; (void)user;
 
   def_int(api, vm, m, "AF_INET", AF_INET);
   def_int(api, vm, m, "AF_INET6", AF_INET6);
