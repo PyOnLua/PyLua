@@ -6,7 +6,7 @@
 > （产物 `build/Lib/_sqlite3.pil`），用例 588–592 + 593（包布局）+ 594/595（扩展接口）。
 > 顶层 `stdlib/dbapi.pyl` / `stdlib/sqlite3.pyl` 为兼容 shim（`import dbapi` / `import sqlite3` 不变）。
 > 实施中的细节偏差在各节内以「实施备注」标出。
-> 前置依赖已落地：插件 ABI v5（[ABI-v5扩展计划.md](ABI-v5扩展计划.md)，2026-12-04）。
+> 前置依赖已落地：插件 ABI v5 能力（2026-12-04），当前 ABI 为 v7 最终布局（[插件开发](插件开发.md) §2）。
 > **本文只覆盖公共层 + SQLite 驱动。第二个驱动 MariaDB（对齐 PyPI 包 `mariadb` 的接口）另见
 > [MariaDB驱动设计.md](MariaDB驱动设计.md)**——它只复用 `db.dbapi` 的异常身份，不继承公共基类。
 > 本轮后端决策：**运行期动态加载系统 SQLite**（Windows `winsqlite3.dll` / `sqlite3.dll`，POSIX `libsqlite3.so.0`），不 vendor SQLite 源码。
@@ -505,8 +505,8 @@ pyl_value pyl_module__sqlite3(const pyl_ApiV1* api, pyl_vm* vm, ...);
 
 - 构建：`C:\Tools\Git\bin\bash.exe -lc "./build.sh release"`（2026-12-04 通过，产物
   `build/Lib/_sqlite3.pil` + Windows `build/Lib/sqlite3.dll`）；
-- suite：`build/pylua.exe --test-suite tests/suite`（403 passed / 0 failed，含 588–593）；
-- C++：`build/tests.exe`（34001 passed / 0 failed）；
+- suite：`build/pylua.exe --test-suite tests/suite`（2026-12-04 基线 403 passed / 0 failed，含 588–593；当前总数见最新门禁记录）；
+- C++：`build/tests.exe`（2026-12-04 基线 34001 passed / 0 failed）；
 - `build.sh check`：trav_check / 指针卫生 / R16-R17 对照全过；
 - 动态库回退：移走 `sqlite3.dll` 后从 `System32\winsqlite3.dll` 加载成功；
 - 生命周期压力：1500 轮连接/游标 churn、200 游标挂同一连接、500 次约束错误、
@@ -521,4 +521,4 @@ pyl_value pyl_module__sqlite3(const pyl_ApiV1* api, pyl_vm* vm, ...);
 - `db`、`debugger` 包已登记 `tools/embed_stdlib.py` 的 `PACKAGES`，可随内嵌构建装载；`_sqlite3.pil` 仍必须外置（单文件 embed 不含 `.pil`）。`email`/`html`/`http`/`urllib`/`xml` 暂不入内嵌表。
 - 不实现回调类扩展（UDF/trace/authorizer），避免 VM 重入与根管理复杂度。
 - 不承诺跨数据库的 SQL 方言、事务隔离级别、自增/upsert/JSON/RETURNING 行为一致。
-- 当前工作区有父任务未提交的 `logging.pyl`/`unittest.pyl` 与 573/574 测试；DB 实施与提交必须与它们隔离。
+- 实施当时工作区有父任务未提交的 `logging.pyl`/`unittest.pyl` 与 573/574 测试，DB 实施与提交已按隔离原则处理（历史备注）。

@@ -2,7 +2,7 @@
 
 > **布局提示（2026-12-05）**：ABI v7 最终布局已删除 `pin/unpin`、把 v2–v6 全部槽前移 2 位（版本号仍 7），本文中的槽数与偏移是当时状态；当前表结构见 [插件开发](插件开发.md) §2 / [pylua_ext.h](../src/host/pylua_ext.h)。
 
-> 状态：**已执行（2026-12-04）**。ABI v5 + 文档 + 回归已落地；`dbapi.pyl` / `sqlite3.pyl` / `_sqlite3.pil` 仍未实现。
+> 状态：**已执行（2026-12-04）**。ABI v5 + 文档 + 回归已落地；当时未实现的 `dbapi.pyl` / `sqlite3.pyl` / `_sqlite3.pil` 已在 2026-12-04 的 DB-API 轮实现（见 [DB-API设计](DB-API设计.md)）。
 > 关联：[DB-API设计.md](DB-API设计.md)。DB-API 设计稿 §2.1 已按 v5 能力更新。
 > 执行偏差（相对原稿）：① 测试编号 575–577 已被调试体系用例占用，本轮用例改为 **584–586**；② 插件类型 `tp_flags` 实取 **22044**（脚本 heap 类的位集：含 BASETYPE/HEAPTYPE、无 IMMUTABLETYPE），原稿 20738 缺 BASETYPE/HEAPTYPE 且含 IMMUTABLETYPE，与"允许继承与类属性写入"目标冲突。
 
@@ -306,7 +306,7 @@ typedef void (*pyl_mark_fn)(void* ud, pyl_value v);
 - **类型缓存生命周期**：per-VM 链表，根标记，vm_destroy 释放节点；避免进程级按 `pyl_vm*` 索引。
 - **longjmp 纪律**：异常优先后，插件抛错路径上的 C 资源必须已释放，或整段用 `pcall_native`。
 - **旧协议冻结**：任何“统一列表形状”的顺手改动都算越界；旧模块逐字节回归。
-- **工作区既有未提交调试改动**：只叠加 ABI 相关文件，不回退 `codegen/serial/monitoring` 等改动。
+- **工作区既有未提交调试改动（当时）**：只叠加 ABI 相关文件，不回退 `codegen/serial/monitoring` 等改动。
 - **测试编号**：584–586 本轮占用；DB-API 计划的 575–578 顺延为 588–591（584–586 为本轮 ABI 用例、587 为迭代/C++ 封装用例），已同步设计稿。
 
 ---

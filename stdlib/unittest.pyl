@@ -2,11 +2,12 @@
 # ============================================================================
 # 覆盖：TestCase（setUp/tearDown、setUpClass/tearDownClass、addCleanup、常用
 # assert*、assertRaises/assertRegex、skip/expectedFailure）、TestResult、
-# TestSuite、TestLoader（case/module/name，无 discover）、TextTestRunner/
-# TextTestResult、FunctionTestCase、main(argv, exit)。
+# TestSuite、TestLoader（case/module/name/discover）、TextTestRunner/
+# TextTestResult、FunctionTestCase、main(argv, exit)，以及 unittest.mock
+# （Mock/MagicMock/patch/mock_open；见文件尾部）。
 #
-# 偏差（docs/已知问题.md）：无 mock / subTest / IsolatedAsyncioTestCase /
-# signal 超时 / discover；TestResult 的 (test, exc_info) 中 exc_info 是
+# 偏差（docs/已知问题.md）：无 subTest / IsolatedAsyncioTestCase /
+# signal 超时；TestResult 的 (test, exc_info) 中 exc_info 是
 # sys.exc_info() 文本快照；`main()` 的 exit=True 抛 SystemExit（未捕获时顶层按 code 退出）。
 # ============================================================================
 import difflib

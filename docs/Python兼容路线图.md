@@ -1,6 +1,6 @@
 # Python 3.15 兼容路线图（接口级）
 
-> 状态：**已定稿，待决定是否实施**（2026-12-01）；`complex`/`cmath` 与 `hashlib` 已于 2026-12-03 按 §4.2/§6.1/§6.2 的实际形态实施。
+> 状态：**已定稿（2026-12-01）；主体已分轮实施**（2026-12-03/04/05：stdlib 各阶段、网络/TLS、调试体系、DB-API/SQLite、MariaDB、psycopg 原生层等）。本文保留为路线图与决策记录；未对齐的接口/行为边界以[已知问题](已知问题.md)为准。
 > 本文是路线图与决策记录，不是实施承诺；每期启动前需按当时代码基线重新评审。
 
 目标：让 Python 3.15 的 `.py` 代码以**接口级兼容**运行——`import` 成功、常用 API/签名/返回形状存在、常见路径行为对齐。**不追求 CPython 全量兼容**，不做全盘复刻。
@@ -206,9 +206,7 @@ PEP 249 公共层 `stdlib/db/dbapi/__init__.pyl`（异常层级/类型对象/`Co
 `Row` 与 `Connection.transaction()`。设计见 [DB-API设计](DB-API设计.md)；偏差见[已知问题](已知问题.md) §3.3。
 顶层 `stdlib/dbapi.pyl` / `stdlib/sqlite3.pyl` 为兼容 shim（`import dbapi/sqlite3` 不变）。
 语义基线上调 CPython 3.15.2（2026-12-04）：口径为主要接口兼容，未对齐的接口缺口与行为差异见[已知问题](已知问题.md) §3.3。
-后续：可插的 vendored SQLite 后端、PostgreSQL 等其它驱动（接口语义与公共基类一致的复用
-`db.dbapi` 基类；需对齐既有 CPython 驱动接口的自带类、只复用异常身份）、类型转换器与
-`backup`/`blobopen`/`serialize` 等 P2 面。
+后续：可插的 vendored SQLite 后端、类型转换器与 `backup`/`blobopen`/`serialize` 等 P2 面。PostgreSQL 已落地**原生低层** `_psycopg.pil`（`src/ext/psycopg/`，对齐上游 `psycopg.pq` 层，离线用例 604）；更高层 DB-API 脚本前端尚未实现。
 
 ### Phase G — MariaDB 驱动（原生层与脚本层已落地 2026-12-04，离线用例 596；联机用例待测试库）
 

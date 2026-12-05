@@ -137,9 +137,9 @@ DLL 查找顺序：
 
 ## 3. 实施顺序与提交批次
 
-按依赖序，每批完成后 `build.sh release` + suite + tests.exe 全绿再提交：
+按依赖序，每批完成后 `build.sh release` + suite + tests.exe 全绿再提交（下文的用例编号是计划时的占位，实际落地编号见 `tests/suite/`：socket=549、xml=552/553、ssl=557/558 等）：
 
-1. `_socket.pil` + `socket/select/selectors` + 用例 542（含 `542_sock_srv.pyl` 辅助模块、改写 258 用例）；同步修 `build.sh` 包目录拷贝。
+1. `_socket.pil` + `socket/select/selectors` + 用例 549（含 `549_sock_srv.pyl` 辅助模块、改写 258 用例）；同步修 `build.sh` 包目录拷贝。
 2. `ipaddress` + 543。
 3. `quopri` + `email` + 544/545。
 4. `third_party/expat` + `pyexpat.pil` + `xml.etree/xml.dom` + 546/547。
