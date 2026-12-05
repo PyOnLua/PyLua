@@ -4132,7 +4132,7 @@ enter_loop:;
       Value yv = R(i_a(inst));
       chk_def(vm, yv);
       if (__builtin_expect(vm.mon_any != 0, 0)) {
-        mon_yield_event(vm, proto, (uint32_t)(pc - proto->code), yv);
+        mon_yield_event(vm, proto, (uint32_t)(pc - 1 - proto->code), yv);  // 指令偏移（pc 已指向下一条）
         ci = vm.co->ci;
         base = ci->base;
         proto = ci->proto;

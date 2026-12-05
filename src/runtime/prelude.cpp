@@ -271,9 +271,11 @@ static Module* exec_std_module(VM& vm, const char* name, Proto* p, const char* f
     // 内嵌包无磁盘目录：__path__ 只作“包识别”标记（n_import_from/frame_module/pkgutil），
     // 子模块仍经内嵌表按点分名装载，不做目录枚举。
     std::string rel(name);
+    CxxGuard<std::string> grel(vm, &rel);  // 后续 pyl_str_c/setg 可 OOM 长跳：超 SSO 缓冲须释放
     for (char& c : rel)
       if (c == '.') c = '/';
     std::string pdir = "<embedded>/" + rel;
+    CxxGuard<std::string> gpdir(vm, &pdir);
     Str* pd = pyl_str_c(vm, pdir.c_str());
     if (pd) {
       scope.keep(v_ptrv(pd));
@@ -291,10 +293,13 @@ static Module* exec_std_module(VM& vm, const char* name, Proto* p, const char* f
   CxxGuard<StdModRollback> gmod(vm, &mod_rb);
   {  // 父包挂接：a.b 加载后包 a 获得属性 b（与 import.cpp exec_module_proto 同型）
     std::string full(name);
+    CxxGuard<std::string> gfull(vm, &full);
     size_t dot = full.rfind('.');
     if (dot != std::string::npos && dot > 0) {
       std::string parent = full.substr(0, dot);
+      CxxGuard<std::string> gparent(vm, &parent);
       std::string seg = full.substr(dot + 1);
+      CxxGuard<std::string> gseg(vm, &seg);
       Value pv;
       if (dict_get_str(vm, vm.modules, pyl_str_c(vm, parent.c_str()), &pv) &&
           v_is_ptr(pv) && v_ptr(pv)->tt == T_MODULE) {
