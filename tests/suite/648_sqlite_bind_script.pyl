@@ -1,0 +1,24 @@
+# 648_sqlite_bind_script — 绑定失败不得留下半绑定可执行语句；executescript 失效旧结果集
+# （description 保留、fetchone 返回 None），与 CPython 3.15 逐行对拍。
+import sqlite3
+
+c = sqlite3.connect(':memory:')
+cur = c.cursor()
+cur.execute('create table t(a)')
+cur.execute('insert into t values (1)')
+cur.execute('select * from t')
+print(cur.fetchone(), cur.description is not None)
+cur.executescript('insert into t values (2); insert into t values (3);')
+print('after-script', cur.description is not None, cur.rowcount, cur.fetchone())
+print(c.execute('select * from t').fetchall())
+try:
+    cur.execute('select ? as x', ({},))
+except Exception as e:
+    print('dict', type(e).__name__)
+print('after-fail-fetch', cur.fetchone())
+try:
+    cur.execute('select ? as a, ? as b', (1, object()))
+except Exception as e:
+    print('obj', type(e).__name__)
+print('after-partial', cur.fetchone())
+print('again', cur.execute('select 42').fetchone())
