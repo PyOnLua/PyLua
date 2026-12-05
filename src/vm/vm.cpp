@@ -39,6 +39,7 @@ static const char* opnames[OP_COUNT] = {
   "ADDI", "SUBI", "MULI", "IADDI", "ISUBI", "IMULI",
   "FORPREP", "FORLOOP",
   "SAFEPOINT",
+  "ADD_II", "SUB_II", "MUL_II",
 };
 const char* op_name(Op op) { return op < OP_COUNT ? opnames[op] : "?"; }
 
@@ -2507,7 +2508,7 @@ enter_loop:;
 #endif
 
 #ifdef PYL_COMPUTED_GOTO
-  static_assert(OP_COUNT == 85, "sync disp[] and 128-slot padding");
+  static_assert(OP_COUNT == 88, "sync disp[] and 128-slot padding");
 #define BAD8 &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode
   static void* disp[128] = {
     &&L_MOVE, &&L_LOADK, &&L_LOADI, &&L_LOADNIL, &&L_LOADTRUE, &&L_LOADFALSE,
@@ -2536,8 +2537,8 @@ enter_loop:;
     &&L_IADDI, &&L_ISUBI, &&L_IMULI,
     &&L_FORPREP, &&L_FORLOOP,
     &&L_SAFEPOINT,
+    &&L_ADD_II, &&L_SUB_II, &&L_MUL_II,
     BAD8, BAD8, BAD8, BAD8, BAD8,
-    &&bad_opcode, &&bad_opcode, &&bad_opcode,
   };
 #undef BAD8
 #endif
@@ -3722,9 +3723,10 @@ enter_loop:;
     }
     VM_CASE(ADD) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
       Value bv = base[i_b(inst)], cv = base[i_c(inst)];
-      if (v_is_int(bv) && v_is_int(cv) && i_fits48(v_int(bv) + v_int(cv)))
-        R(_a) = v_int48(v_int(bv) + v_int(cv));  // 两 int48 之和恒在 i64 域
-      else if (v_is_double(bv) && v_is_double(cv))
+      if (v_is_int(bv) && v_is_int(cv) && i_fits48(v_int(bv) + v_int(cv))) {
+        R(_a) = v_int48(v_int(bv) + v_int(cv));
+        *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_ADD_II);  // 自适应特化（int48 快路径）
+      } else if (v_is_double(bv) && v_is_double(cv))
         R(_a) = v_dblv(v_dbl(bv) + v_dbl(cv));
       else if (i_k(inst)) pyl_arith_inplace(vm, OP_ADD, bv, cv, _a);
       else                pyl_arith(vm, OP_ADD, bv, cv, _a);
@@ -3732,9 +3734,10 @@ enter_loop:;
     } VM_BREAK();
     VM_CASE(SUB) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
       Value bv = base[i_b(inst)], cv = base[i_c(inst)];
-      if (v_is_int(bv) && v_is_int(cv) && i_fits48(v_int(bv) - v_int(cv)))
+      if (v_is_int(bv) && v_is_int(cv) && i_fits48(v_int(bv) - v_int(cv))) {
         R(_a) = v_int48(v_int(bv) - v_int(cv));
-      else if (v_is_double(bv) && v_is_double(cv))
+        *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_SUB_II);
+      } else if (v_is_double(bv) && v_is_double(cv))
         R(_a) = v_dblv(v_dbl(bv) - v_dbl(cv));
       else if (i_k(inst)) pyl_arith_inplace(vm, OP_SUB, bv, cv, _a);
       else                pyl_arith(vm, OP_SUB, bv, cv, _a);
@@ -3745,7 +3748,10 @@ enter_loop:;
       bool _fast = false;
       if (v_is_int(bv) && v_is_int(cv)) {
         __int128 r = (__int128)v_int(bv) * v_int(cv);  // 两 int48 积可达 ~2^94：128 位判界，界外回落
-        if (r >= -(__int128)(1ll << 47) && r < (__int128)(1ll << 47)) { R(_a) = v_int48((int64_t)r); _fast = true; }
+        if (r >= -(__int128)(1ll << 47) && r < (__int128)(1ll << 47)) {
+          R(_a) = v_int48((int64_t)r); _fast = true;
+          *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_MUL_II);
+        }
       } else if (v_is_double(bv) && v_is_double(cv)) {
         R(_a) = v_dblv(v_dbl(bv) * v_dbl(cv)); _fast = true;
       }
@@ -3755,6 +3761,45 @@ enter_loop:;
       }
 
     } VM_BREAK();
+    // ---- 自适应特化变体：int48 直算，失配/越界原位去特化回泛型（k 位随指令保留）----
+    VM_CASE(ADD_II) {
+      uint32_t _a = i_a(inst);
+      Value bv = base[i_b(inst)], cv = base[i_c(inst)];
+      if (v_is_int(bv) && v_is_int(cv)) {
+        int64_t r = v_int(bv) + v_int(cv);  // 两 int48 之和恒在 i64 域
+        if (i_fits48(r)) { R(_a) = v_int48(r); VM_BREAK(); }
+      }
+      *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_ADD);
+      if (i_k(inst)) pyl_arith_inplace(vm, OP_ADD, bv, cv, _a);
+      else           pyl_arith(vm, OP_ADD, bv, cv, _a);
+      VM_BREAK();
+    }
+    VM_CASE(SUB_II) {
+      uint32_t _a = i_a(inst);
+      Value bv = base[i_b(inst)], cv = base[i_c(inst)];
+      if (v_is_int(bv) && v_is_int(cv)) {
+        int64_t r = v_int(bv) - v_int(cv);
+        if (i_fits48(r)) { R(_a) = v_int48(r); VM_BREAK(); }
+      }
+      *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_SUB);
+      if (i_k(inst)) pyl_arith_inplace(vm, OP_SUB, bv, cv, _a);
+      else           pyl_arith(vm, OP_SUB, bv, cv, _a);
+      VM_BREAK();
+    }
+    VM_CASE(MUL_II) {
+      uint32_t _a = i_a(inst);
+      Value bv = base[i_b(inst)], cv = base[i_c(inst)];
+      if (v_is_int(bv) && v_is_int(cv)) {
+        __int128 r = (__int128)v_int(bv) * v_int(cv);
+        if (r >= -(__int128)(1ll << 47) && r < (__int128)(1ll << 47)) {
+          R(_a) = v_int48((int64_t)r); VM_BREAK();
+        }
+      }
+      *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_MUL);
+      if (i_k(inst)) pyl_arith_inplace(vm, OP_MUL, bv, cv, _a);
+      else           pyl_arith(vm, OP_MUL, bv, cv, _a);
+      VM_BREAK();
+    }
     VM_CASE(DIV) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
       if (i_k(inst)) pyl_arith_inplace(vm, OP_DIV, base[i_b(inst)], base[i_c(inst)], _a);
       else            pyl_arith(vm, OP_DIV, base[i_b(inst)], base[i_c(inst)], _a);
