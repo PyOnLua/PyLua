@@ -1768,9 +1768,43 @@ struct Codegen {
     return own + (fs->is_class_body ? "." : ".<locals>.");
   }
 
+  // 跳转线程化（item 7）：把"跳到 JMP"的链收直。只改跳转操作数、不删指令——
+  // 行表/列表/异常表/局部变量区间全部保持原下标，无重映射负担。
+  static void thread_jumps(std::vector<Instruction>& code) {
+    const int64_t n = (int64_t)code.size();
+    for (int64_t i = 0; i < n; i++) {
+      Op op = (Op)i_op(code[(size_t)i]);
+      int32_t off;
+      if (op == OP_JMP) off = i_sj(code[(size_t)i]);
+      else if (op == OP_JMPF || op == OP_JMPT || op == OP_FORPREP || op == OP_FORLOOP)
+        off = i_sbx(code[(size_t)i]);
+      else continue;
+      int64_t orig = i + 1 + off;
+      int64_t t = orig;
+      for (int guard = 0; guard < 64; guard++) {  // 连跳收直（自环/环链安全退出）
+        if (t < 0 || t >= n) break;
+        Instruction ti = code[(size_t)t];
+        if (i_op(ti) != OP_JMP) break;
+        int64_t t2 = t + 1 + i_sj(ti);
+        if (t2 == t) break;
+        t = t2;
+      }
+      if (t == orig) continue;
+      int64_t noff = t - i - 1;
+      if (op == OP_JMP) {
+        if (noff < -(1ll << 24) || noff >= (1ll << 24)) continue;
+        code[(size_t)i] = mk_iJ(OP_JMP, (int32_t)noff);
+      } else {
+        if (noff < -(1ll << 16) || noff >= (1ll << 16)) continue;
+        code[(size_t)i] = mk_iAsBx(op, (int)i_a(code[(size_t)i]), (int32_t)noff);
+      }
+    }
+  }
+
   Proto* finish_proto(FnState* fs, const char* name_c, int npos, Node* vararg, Node* kwarg,
                       std::vector<Str*>& param_names, std::vector<Str*>& kwonly_names, int nposonly = 0) {
     // nposonly：param_names 里开头几个是仅位置的（`/` 之前；PEP 570）
+    thread_jumps(fs->code);
     Str* qual = nullptr;
     if (fs->name && fs->prev) qual = pyl_str_c(fs->vm, (fn_qual_prefix(fs->prev) + fs->name->data).c_str());
     // 窄字段上界：原先直接强转截断——子函数 / try 块超过 65535 个只标记前 65535 个（多出来的不被 GC 标记，OP_CLOSURE 仍会访问 ⇒ UAF）
