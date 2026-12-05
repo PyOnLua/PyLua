@@ -103,15 +103,15 @@ class RootScope {
 };
 
 // ============================================================================
-// RootFrame — ABI v7 表尾 roots_mark / roots_release 的 RAII 包装
+// RootFrame — 批量临时根（与 RootScope 等价，保留 v7 名称）
 // ============================================================================
-// 适合“建若干临时值 → 反覆调用可能重入的 API → 一起放掉”的批量形态。
-// 比 RootScope 的逐 pin/unpin 更省：release 一次截回 roots_n（O(1)）。
-// 注意：作用域不得跨越插件调用边界；longjmp 穿透时析构被跳过，VM 落点会恢复 roots_n。
+// ABI v7 的 roots_mark/roots_release 只管理协程 HandleScope 的栈式根；api->pin 是
+// VM 级持久根（跨 native 返回有效），必须逐句柄 unpin。因此这里用句柄列表实现，
+// 不再依赖 roots_release。
 class RootFrame {
  public:
   RootFrame(const pyl_ApiV1* api, pyl_vm* vm)
-      : api_(api), vm_(vm), mark_(api->roots_mark ? api->roots_mark(vm) : 0) {}
+      : api_(api), vm_(vm), slots_(nullptr), n_(0), cap_(0) {}
   ~RootFrame() { release(); }
 
   RootFrame(const RootFrame&) = delete;
@@ -119,17 +119,34 @@ class RootFrame {
 
   // 挂根并原样返回（同 RootScope::keep）
   Value keep(Value v) {
-    api_->pin(vm_, v);
+    int h = api_->pin(vm_, v);
+    if (h < 0) return v;
+    if (!track(h)) {
+      api_->unpin(vm_, h);
+      return v;
+    }
     return v;
   }
   void release() {
-    if (api_->roots_release) api_->roots_release(vm_, mark_);
+    while (n_ > 0) api_->unpin(vm_, slots_[--n_]);
   }
 
  private:
+  bool track(int h) {
+    if (n_ == cap_) {
+      size_t nc = cap_ ? cap_ * 2 : 8;
+      int* p = (int*)std::realloc(slots_, nc * sizeof(int));
+      if (!p) return false;
+      slots_ = p;
+      cap_ = nc;
+    }
+    slots_[n_++] = h;
+    return true;
+  }
   const pyl_ApiV1* api_;
   pyl_vm* vm_;
-  uint32_t mark_;
+  int* slots_;
+  size_t n_, cap_;
 };
 
 // ============================================================================

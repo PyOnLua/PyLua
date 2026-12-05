@@ -457,6 +457,7 @@ static pyl_value x_pcall_kw(pyl_vm* v, pyl_value fn, const pyl_value* args, int 
   if (err) *err = 0;
   if (n < 0 || (n && !args)) { if (err) *err = 1; return PYL_NONE; }
   Dict* kw = nullptr;
+  PinGuard pkw(vm, (Value)kwdict);  // kw 不经 pyl_call_kw 压栈，跨调用须自己挂根
   if (kwdict != PYL_NONE) {
     Value kv = (Value)kwdict;
     if (!v_is_ptr(kv) || v_ptr(kv)->tt != T_DICT) { if (err) *err = 1; return PYL_NONE; }
@@ -718,13 +719,42 @@ static void x_raise_value(pyl_vm* v, pyl_value exc) {
   pyl_throw(as_vm(v), exc);  // v2：抛既有异常对象（noreturn——同 x_raise 调用点纪律）
 }
 
-// —— 生命周期
+// —— 生命周期：ABI pin 是 VM 级持久根（跨 native 返回有效），与协程 HandleScope 的栈式根分离
+static void pin_grow_values(VM& vm) {
+  uint32_t nc = vm.pins_cap ? vm.pins_cap * 2 : 64;
+  vm.pins = (Value*)pyl_realloc_checked(vm, vm.pins, (size_t)vm.pins_cap * sizeof(Value),
+                                        (size_t)nc * sizeof(Value));
+  for (uint32_t i = vm.pins_cap; i < nc; i++) vm.pins[i] = VAL_UNDEF;
+  vm.pins_cap = nc;
+}
+static void pin_grow_free(VM& vm) {
+  uint32_t nc = vm.pin_free_cap ? vm.pin_free_cap * 2 : 64;
+  vm.pin_free = (uint32_t*)pyl_realloc_checked(vm, vm.pin_free,
+                                               (size_t)vm.pin_free_cap * sizeof(uint32_t),
+                                               (size_t)nc * sizeof(uint32_t));
+  vm.pin_free_cap = nc;
+}
 static int x_pin(pyl_vm* v, pyl_value val) {
-  return (int)gc_pin(as_vm(v), val);
+  VM& vm = as_vm(v);
+  if (val == PYL_UNDEF) return -1;  // 哨兵不可 pin
+  uint32_t idx;
+  if (vm.pin_free_n) {
+    idx = vm.pin_free[--vm.pin_free_n];
+  } else {
+    if (vm.pins_n == vm.pins_cap) pin_grow_values(vm);
+    idx = vm.pins_n++;
+  }
+  vm.pins[idx] = (Value)val;
+  return (int)(idx + 1);
 }
 static void x_unpin(pyl_vm* v, int handle) {
-  if (handle < 0) return;
-  gc_unpin(as_vm(v), (uint32_t)handle);
+  VM& vm = as_vm(v);
+  if (handle <= 0) return;
+  uint32_t idx = (uint32_t)handle - 1;
+  if (idx >= vm.pins_n || vm.pins[idx] == VAL_UNDEF) return;  // 陈旧/重复 unpin：忽略
+  vm.pins[idx] = VAL_UNDEF;
+  if (vm.pin_free_n == vm.pin_free_cap) pin_grow_free(vm);
+  vm.pin_free[vm.pin_free_n++] = idx;
 }
 // v7 表尾追加：RootFrame 作用域。release 只回退到 mark（不允许越过当前 roots_n）。
 static uint32_t x_roots_mark(pyl_vm* v) {

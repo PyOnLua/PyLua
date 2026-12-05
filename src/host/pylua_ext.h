@@ -162,8 +162,9 @@ struct pyl_ApiV1 {
   pyl_value (*pcall)(pyl_vm*, pyl_value fn, const pyl_value* args, int n, int* err);
   void (*raise)(pyl_vm*, const char* fmt, ...) PYL_API_NORETURN;  // 主动抛 RuntimeError（noreturn）
 
-  // —— 生命周期（跨重入调用持值时的临时根） ——
-  int  (*pin)(pyl_vm*, pyl_value);    // → 句柄
+  // ---- 生命周期（跨重入调用持值时的临时根） ----
+  // 持久根：句柄跨 native 返回仍有效（与 RootScope 的栈式临时根分离），必须显式 unpin。
+  int  (*pin)(pyl_vm*, pyl_value);    // → 句柄（VM 级持久表；0/负 = 失败）
   void (*unpin)(pyl_vm*, int handle);
 
   // ---- v2 表尾追加 ----
@@ -267,9 +268,10 @@ struct pyl_ApiV1 {
   void (*gc_poll)(pyl_vm*);
 
   // ---- v7 同版本表尾追加：RootFrame 作用域（C99 的“守卫”替代） ----
-  // mark 返回当前协程 roots_n；release 把 roots 一次性截回 mark（O(1)）。
-  // 成对使用、不得跨插件调用边界；作用域内 api->pin 的值全部由 release 批量回收。
-  // longjmp 穿透时 VM 落点会恢复 roots_n，插件自己的 setjmp 落点需手动 release。
+  // mark 返回当前协程 roots_n；release 把协程栈式根一次性截回 mark（O(1)）。
+  // 注意：这两槽只管 RootScope 的栈式根；api->pin 是 VM 级持久根，必须逐句柄 unpin。
+  // C++ 封装 RootFrame 已改为 pin/unpin 句柄列表，不再依赖本对槽。
+  // longjmp 穿透时 VM 落点会恢复 roots_n；插件自己的 setjmp 落点需手动 release。
   // 旧 v7 插件只用到本表旧尾部（gc_poll），追加在尾部不改变其字段偏移。
   uint32_t (*roots_mark)(pyl_vm*);
   void (*roots_release)(pyl_vm*, uint32_t mark);
