@@ -707,6 +707,9 @@ struct VM {
   // 句柄 = 下标+1；VAL_UNDEF 表示空槽。GC 全相位扫描 pins[0, pins_n)。
   Value* pins; uint32_t pins_n, pins_cap;
   uint32_t* pin_free; uint32_t pin_free_n, pin_free_cap;
+  // roots_mark/roots_release 的 pin 作用域：作用域内 api->pin 的句柄登记于此，
+  // release 批量 unpin（不影响作用域外/已显式 unpin 的持久 pin）。
+  uint32_t* pin_scope; uint32_t pin_scope_n, pin_scope_cap, pin_scope_depth;
 };
 
 // ---- 核心 API（对象构造 / 值语义） ----
