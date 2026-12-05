@@ -393,24 +393,24 @@ static pyl_value f_parse(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int narg
     rc = w.rc;
   }
   if (c->failed) {
-    return err_result(api, vm, -2, (int)XML_GetCurrentLineNumber(po->p),
-                      (int)XML_GetCurrentColumnNumber(po->p),
-                      (int64_t)XML_GetCurrentByteIndex(po->p),
+    return err_result(api, vm, -2, (int)XML_GetCurrentLineNumber64(po->p),
+                      (int)XML_GetCurrentColumnNumber64(po->p),
+                      XML_GetCurrentByteIndex64(po->p),
                       "script callback raised an exception");
   }
   if (rc == XML_STATUS_ERROR) {
     enum XML_Error e = XML_GetErrorCode(po->p);
-    return err_result(api, vm, (int)e, (int)XML_GetErrorLineNumber(po->p),
-                      (int)XML_GetErrorColumnNumber(po->p),
-                      (int64_t)XML_GetErrorByteIndex(po->p), XML_ErrorString(e));
+    return err_result(api, vm, (int)e, (int)XML_GetCurrentLineNumber64(po->p),
+                      (int)XML_GetCurrentColumnNumber64(po->p),
+                      XML_GetCurrentByteIndex64(po->p), XML_ErrorString(e));
   }
   {
     pyl_value l = api->new_list(vm);
     api->list_push(vm, l, api->new_int(vm, 1));
     api->list_push(vm, l, api->new_int(vm, 0));
-    api->list_push(vm, l, api->new_int(vm, (int64_t)XML_GetCurrentLineNumber(po->p)));
-    api->list_push(vm, l, api->new_int(vm, (int64_t)XML_GetCurrentColumnNumber(po->p)));
-    api->list_push(vm, l, api->new_int(vm, (int64_t)XML_GetCurrentByteIndex(po->p)));
+    api->list_push(vm, l, api->new_int(vm, (int64_t)XML_GetCurrentLineNumber64(po->p)));
+    api->list_push(vm, l, api->new_int(vm, (int64_t)XML_GetCurrentColumnNumber64(po->p)));
+    api->list_push(vm, l, api->new_int(vm, XML_GetCurrentByteIndex64(po->p)));
     api->list_push(vm, l, api->new_str(vm, "", 0));
     return l;
   }
@@ -461,17 +461,17 @@ static pyl_value f_set_param(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
 static pyl_value f_cur_line(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                             pyl_kw* kw, void* user) {
   (void)ab; (void)nargs; (void)kw;
-  return api->new_int(vm, (int64_t)XML_GetCurrentLineNumber(parser_live(api, vm, (ParserObj*)user)));
+  return api->new_int(vm, (int64_t)XML_GetCurrentLineNumber64(parser_live(api, vm, (ParserObj*)user)));
 }
 static pyl_value f_cur_col(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                            pyl_kw* kw, void* user) {
   (void)ab; (void)nargs; (void)kw;
-  return api->new_int(vm, (int64_t)XML_GetCurrentColumnNumber(parser_live(api, vm, (ParserObj*)user)));
+  return api->new_int(vm, (int64_t)XML_GetCurrentColumnNumber64(parser_live(api, vm, (ParserObj*)user)));
 }
 static pyl_value f_cur_byte(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                             pyl_kw* kw, void* user) {
   (void)ab; (void)nargs; (void)kw;
-  return api->new_int(vm, (int64_t)XML_GetCurrentByteIndex(parser_live(api, vm, (ParserObj*)user)));
+  return api->new_int(vm, XML_GetCurrentByteIndex64(parser_live(api, vm, (ParserObj*)user)));
 }
 
 static pyl_value h_getattr(const pyl_ApiV1* api, pyl_vm* vm, void* self, const char* name,

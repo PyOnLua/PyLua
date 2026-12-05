@@ -2286,7 +2286,7 @@ static bool os_random_fill(uint8_t* p, uint32_t n) {
   typedef BOOLEAN(WINAPI * RtlGenRandomFn)(PVOID, ULONG);
   static RtlGenRandomFn fn = []() -> RtlGenRandomFn {
     HMODULE h = LoadLibraryW(L"advapi32.dll");
-    return h ? (RtlGenRandomFn)GetProcAddress(h, "SystemFunction036") : nullptr;
+    return h ? (RtlGenRandomFn)(void*)GetProcAddress(h, "SystemFunction036") : nullptr;
   }();
   if (!fn) return false;
   while (n) {
