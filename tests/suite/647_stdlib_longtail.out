@@ -1,0 +1,10 @@
+L True x True
+L True x False
+D True
+S True
+T True
+BA b'ab'
+['cleanup'] 1
+loaded 1
+['tail', 'bad', 'good'] 1
+['ValueError']

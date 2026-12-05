@@ -206,6 +206,28 @@ class _EventLoop:
         self._readers = {}            # fd → (callback, args, token)：外来 fd 可读就绪登记（add_reader）
         self._writers = {}            # fd → (callback, args, token)：外来 fd 可写就绪登记（add_writer）
         self._tok_next = 1            # 就绪登记 token 分配（与 aio 操作 token 各自独立命名空间）
+        self._exception_handler = None
+    def set_exception_handler(self, handler):
+        self._exception_handler = handler
+    def get_exception_handler(self):
+        return self._exception_handler
+    def default_exception_handler(self, context):
+        # CPython 同型：默认把回调异常打到 stderr，循环继续跑
+        import sys
+        e = context.get('exception', None)
+        print('Exception in callback', context.get('message', ''), file=sys.stderr)
+        if e is not None:
+            print(type(e).__name__ + ':', e, file=sys.stderr)
+    def call_exception_handler(self, context):
+        h = self._exception_handler
+        if h is None:
+            self.default_exception_handler(context)
+            return
+        try:
+            h(self, context)
+        except Exception as e:
+            self.default_exception_handler({'message': 'Exception in custom exception handler',
+                                            'exception': e})
     def time(self):
         return time.time()
     def create_future(self):
@@ -313,7 +335,12 @@ class _EventLoop:
             raise RuntimeError('Event loop is empty (deadlock: no ready/timer callbacks)')
         h = self._ready[self._ri]
         self._ri = self._ri + 1
-        h._run()
+        try:
+            h._run()
+        except BaseException as e:
+            # 单个回调异常不得终止整个循环（CPython：交给 exception handler 后继续）
+            self.call_exception_handler({'message': 'Exception in callback %r' % (h._callback,),
+                                         'exception': e, 'handle': h})
     def is_running(self):
         return self._running
     def run_forever(self):

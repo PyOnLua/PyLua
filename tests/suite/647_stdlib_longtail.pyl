@@ -1,0 +1,72 @@
+# 647_stdlib_longtail — copy 容器子类/槽位、unittest signal 与 loader 方法名、asyncio 回调异常隔离。
+import copy
+import unittest
+import asyncio
+
+# ---- copy：list/dict/set/tuple/bytearray 子类保留类型与元素；实例 __dict__/槽位随壳复制 ----
+class L(list):
+    pass
+class D(dict):
+    pass
+class S(set):
+    pass
+class T(tuple):
+    pass
+class BA(bytearray):
+    pass
+
+l = L([1, [2]])
+l.tag = 'x'
+c = copy.copy(l)
+d = copy.deepcopy(l)
+print(type(c).__name__, c == l, c.tag, c[1] is l[1])
+print(type(d).__name__, d == l, d.tag, d[1] is l[1])
+print(type(copy.copy(D(a=1))).__name__, copy.deepcopy(D(a=1)) == {'a': 1})
+print(type(copy.copy(S([1, 2]))).__name__, copy.deepcopy(S([1, 2])) == {1, 2})
+print(type(copy.copy(T((1, 2)))).__name__, copy.deepcopy(T((1, 2))) == (1, 2))
+print(type(copy.copy(BA(b'ab'))).__name__, bytes(copy.deepcopy(BA(b'ab'))))
+
+# ---- unittest：setUp 失败不调 tearDown，但已登记 cleanup 仍执行；cleanup 异常不中断后续也不穿出 ----
+log = []
+class U1(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(lambda: log.append('cleanup'))
+        raise ValueError('boom')
+    def tearDown(self):
+        log.append('tearDown')
+    def test_a(self):
+        log.append('test')
+r = unittest.TestResult()
+U1('test_a').run(r)
+print(log, len(r.errors))
+
+log2 = []
+class U2(unittest.TestCase):
+    def test_a(self):
+        def bad():
+            log2.append('bad')
+            raise KeyError('k')
+        self.addCleanup(lambda: log2.append('good'))
+        self.addCleanup(bad)
+        self.addCleanup(lambda: log2.append('tail'))
+    def test_b(self):
+        pass
+r2 = unittest.TestResult()
+unittest.TestLoader().loadTestsFromName('U2.test_b').run(r2)
+print('loaded', r2.testsRun)
+r3 = unittest.TestResult()
+U2('test_a').run(r3)
+print(log2, len(r3.errors))
+
+# ---- asyncio：单个回调异常交给 exception handler，循环继续执行后续回调 ----
+loop = asyncio.get_event_loop()
+seen = []
+def on_exc(loop, ctx):
+    seen.append(type(ctx['exception']).__name__)
+loop.set_exception_handler(on_exc)
+def boom():
+    raise ValueError('cb')
+loop.call_soon(boom)
+loop.call_soon(loop.stop)
+loop.run_forever()
+print(seen)
