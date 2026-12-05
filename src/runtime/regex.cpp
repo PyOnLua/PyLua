@@ -1113,6 +1113,10 @@ struct RexCtx {
   int32_t loop_sp[64] = {};  // R_MARK：每个"体可能为空"的循环本轮迭代的入口位置（按循环号）
   uint64_t step_base = 0;
   uint64_t step_total = UINT64_MAX;
+  uint64_t steps_prior = 0;   // per_start_reset：已结束起点的累计步数（总预算用）
+  uint64_t look_steps = 0;    // 前后顾子程序累计步数（跨候选起点，不随 per_start_reset 清零）
+  uint64_t look_total = UINT64_MAX;
+  bool in_look = false;         // 当前处于前后顾子程序：计入 look_steps 总额
   bool per_start_reset = true;  // 由 search 驱动按 prog->per_start_reset 设置
   bool in_behind = false;       // 变宽后顾子程序：消费字符计入步数（主模式线性扫描不计）
 };
@@ -1156,8 +1160,11 @@ static bool rex_look(RexCtx& c, uint32_t pc, uint32_t sp) {
   bool m = false;
   RexCtx sc = c;  // 共享 caps/subject；步数预算累计
   sc.full_anchor = false;  // fullmatch 的到尾判定只作用于主程序（前瞻子程序独立验收）
-  sc.step_total = UINT64_MAX;
-  sc.prog = &sub;
+  sc.prog = &sub;  // step_total/look_total 随主程序共享：前后顾不得各自开新预算
+  // 仅正向/负向前瞻计入 look_total：变宽后顾本身每起点枚举 O(剩余长度) 个起点，
+  // 单起点预算（392/368 用例冻结的语义）已足够；若把后顾也计入总额，n=400 的
+  // 正常用例会被误报。前瞻套后顾时仍算前瞻子树。
+  sc.in_look = c.in_look || !behind;
   if (!behind) {
     sc.steps = c.steps; sc.depth = c.depth;
     m = rex_exec(sc, 0, sp);
@@ -1178,11 +1185,11 @@ static bool rex_look(RexCtx& c, uint32_t pc, uint32_t sp) {
       int32_t snap2_inl[512];
       LookSnap snap2(*c.vm, ncap, snap2_inl);
       for (uint32_t i = 0; i < ncap; i++) snap2.p[i] = c.caps[i];
-      sc.steps = c.steps; sc.depth = c.depth;
+      sc.steps = c.steps; sc.depth = c.depth; sc.look_steps = c.look_steps;
       sc.in_behind = true;
       // 步数预算每次尝试后无条件写回
       bool hit = rex_exec(sc, 0, st);
-      c.steps = sc.steps;
+      c.steps = sc.steps; c.look_steps = sc.look_steps;
       if (hit && sc.caps[1] == (int32_t)sp) {
         m = true;
       } else {
@@ -1191,6 +1198,7 @@ static bool rex_look(RexCtx& c, uint32_t pc, uint32_t sp) {
       }
     }
   }
+  if (!behind) c.look_steps = sc.look_steps;
   if (!m || neg)
     for (uint32_t i = 0; i < ncap; i++) c.caps[i] = snap.p[i];
   c.look_depth--;
@@ -1198,9 +1206,14 @@ static bool rex_look(RexCtx& c, uint32_t pc, uint32_t sp) {
 }
 
 static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {
-  // 单起点上限（steps 自 step_base 起算）+ 总额预算（per_start_reset 族无总额——见 RexCtx 注）
-  if (++c.steps - c.step_base > RE_STEP_LIMIT || (!c.per_start_reset && c.steps > c.step_total) ||
-      ++c.depth > RE_DEPTH_LIMIT) {
+  // 单起点上限（steps 自 step_base 起算）+ 总预算：
+  // 主模式总预算按 RE_STEP_PER_POS_MAIN 给每个候选起点留出足够回溯（a*b 这类二次回溯
+  // 不被误报）；零宽/可空模式每起点重开单起点预算时用 steps_prior 累计，仍受总额约束。
+  // 前后顾子程序另记 look_steps（更紧的 RE_STEP_PER_POS），防止每起点重开预算放大。
+  if (++c.steps - c.step_base > RE_STEP_LIMIT ||
+      (c.in_look && ++c.look_steps > c.look_total) ||
+      (!c.per_start_reset && c.steps > c.step_total) ||
+      c.steps_prior + (c.steps - c.step_base) > c.step_total || ++c.depth > RE_DEPTH_LIMIT) {
     c.depth--;
     pyl_error(*c.vm, EXC_RUNTIME,
               "regex backtrack/depth limit exceeded (pathological pattern?)");
@@ -1368,8 +1381,11 @@ static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {
 struct SubjV { const char* p; uint32_t n; bool is_b; };
 
 // ---------------- 匹配驱动 ----
-// 整次搜索的总额外步数预算 = RE_STEP_LIMIT + RE_STEP_PER_POS × 候选起点数（见 re_search_from）。
-constexpr uint64_t RE_STEP_PER_POS = 1024;
+// 整次搜索的总预算 = RE_STEP_LIMIT + 每候选起点额度 × 候选起点数（见 re_search_from）。
+// 主模式额度按"单起点可能 legitimately 回溯 O(剩余长度)"给足（a*b 等二次回溯不误报）；
+// 前后顾额度更紧：断言子程序的成本不应随起点线性放大。
+constexpr uint64_t RE_STEP_PER_POS_MAIN = 131'072;
+constexpr uint64_t RE_STEP_PER_POS_LOOK = 4096;
 
 static bool re_search_from(VM& vm, const RegexProg& prog, const SubjV& s, uint32_t start, int32_t* caps) {
   if (start > s.n) start = s.n;
@@ -1394,8 +1410,11 @@ static bool re_search_from(VM& vm, const RegexProg& prog, const SubjV& s, uint32
   ctx.prog = &prog;
   ctx.caps = caps;
   ctx.per_start_reset = prog.per_start_reset;
-  if (!prog.per_start_reset)
-    ctx.step_total = RE_STEP_LIMIT + RE_STEP_PER_POS * (uint64_t)(limit - start + 1);
+  // 主模式总预算对两类都生效：非重置族用累计 steps，直接比较；重置族用 steps_prior 累计。
+  ctx.step_total = RE_STEP_LIMIT + RE_STEP_PER_POS_MAIN * (uint64_t)(limit - start + 1);
+  // 前后顾总额：零宽/可空模式的主循环每起点重置，但 look 子程序的累计步数不重置，
+  // 否则 `(?=...)*n` 之类可在每个起点各自烧掉满额预算（旧版每 look 还独立预算）。
+  ctx.look_total = RE_STEP_LIMIT + RE_STEP_PER_POS_LOOK * (uint64_t)(limit - start + 1);
   uint32_t pos = start;
   while (pos <= limit) {  // nogc: 执行器不分配 GC 对象（caps 为 C 数组）
     if (!anchored) {
@@ -1420,6 +1439,7 @@ static bool re_search_from(VM& vm, const RegexProg& prog, const SubjV& s, uint32
     }
     ctx.depth = 0;
     if (rex_exec(ctx, 0, pos)) return true;
+    if (prog.per_start_reset) ctx.steps_prior += ctx.steps - ctx.step_base;
     if (anchored) return false;
     pos++;
   }

@@ -1,0 +1,13 @@
+# 646_regex_look_budget — 主模式总预算按"每起点可回溯 O(剩余长度)"给足（a+b 不误报）；
+# 前后顾子程序另记跨起点累计步数，避免每个起点重开预算把 O(n²) 断言放大。
+import re
+
+print('backtrack', re.search('a+b', 'a' * 20000) is None)
+print('look-small', re.search('(?=a+b)', 'a' * 5000) is None)
+try:
+    re.search('(?=a+b)', 'a' * 20000)
+    print('look-big', 'no error')
+except RuntimeError as e:
+    print('look-big', 'limit' in str(e))
+print('normal', re.search('(?=a{100})a+', 'a' * 5000).span())
+print('behind', re.search('(?<=ab)c', 'abc').span())
