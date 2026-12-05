@@ -59,6 +59,18 @@ roots.release_all();                           // 提前放掉（析构时也会
 
 对应宿主 `RootScope::keep`。内部登记表扩容失败时该值退化为**不钉**（返回值仍可用，但不再被保活）；插件不应依赖它兜底 OOM。
 
+## 3.1 RootFrame — 批量根帧（ABI v7 表尾）
+
+```cpp
+pylua::RootFrame rf(api, vm);              // api->roots_mark
+pyl_value out = rf.keep(api->new_list(vm));// 顶层结果挂根
+for (...) api->list_push(vm, out, api->new_int(vm, i));
+// 子对象入 out 后由 out 可达，无需逐项 pin
+// 析构 api->roots_release；O(1) 回收整段
+```
+
+适合“建若干临时值 → 反覆调用 API → 一起放掉”的批量形态。作用域不得跨插件调用边界；longjmp 穿透时析构被跳过，VM 落点会恢复 `roots_n`，插件自己的 `setjmp` 落点需手动 `release()`。
+
 ## 4. IterGuard — 迭代协议双根
 
 ```cpp

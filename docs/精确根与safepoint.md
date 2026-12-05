@@ -75,7 +75,8 @@ using HandleScope = RootScope;   // roots_n 水位 + LIFO 收口
 ### 3.3 native / 宿主
 
 - `pyl_gc_poll(VM&)`：native/宿主长循环每 N 次迭代调用一次。
-- `.pil` ABI v7 新增 `api->gc_poll(pyl_vm*)`；v6 插件不再兼容（本分支无兼容负担）。
+- `.pil` ABI v7 新增 `api->gc_poll(pyl_vm*)`；同版本表尾再追加 `api->roots_mark(vm)` / `api->roots_release(vm, mark)`（RootFrame 作用域，C99 的批量根回收），旧 v7 插件字段偏移不变。
+- `src/host/pylua_ext.hpp` 提供 C++ `RootFrame`（基于 roots_mark/release）以及 `PinGuard`/`RootScope`/`IterGuard`；都不接入宿主 longjmp 清理链。
 - `Engine::gc_poll()` 作为宿主便捷入口。
 
 ### 3.4 静态门禁
@@ -128,7 +129,7 @@ using HandleScope = RootScope;   // roots_n 水位 + LIFO 收口
 已按新契约迁移：
 
 - `src/core/`、`src/runtime/`、`src/vm/`、`src/compiler/`、`src/host/`；
-- `src/ext/ctypes/` 已迁移（2026-12-05）；`src/ext/` 其余插件（complex/hashlib/socket/ssl/sqlite3/mariadb/psycopg/expat/aes_gcm_siv 等）下一步。
+- `src/ext/ctypes/`、`src/ext/socket/` 已迁移（2026-12-05）；`src/ext/` 其余插件（complex/hashlib/ssl/sqlite3/mariadb/psycopg/expat/aes_gcm_siv 等）下一步。
 
 本轮补的根安全点：
 

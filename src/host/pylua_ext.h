@@ -12,7 +12,8 @@
 // + 通用 8 槽（self_value/find_global/pcall_kw/kwargs/repr_value/isinstance/plugin_self/type_name）；
 // 同版本表尾再追加 1 槽 aio_watch_cb（就绪回调，无需脚本侧消费者）。
 // pyl_obj_hooks 不变。v1–v5 布局与旧插件行为零变更。
-// C++ 插件可选薄封装（PinGuard/RootScope/IterGuard/RawBufOwner/CxxGuard）见同目录 pylua_ext.hpp。
+// v7：表尾追加 gc_poll；同版本表尾再追加 roots_mark/roots_release（RootFrame 作用域）。
+// C++ 插件可选薄封装（PinGuard/RootScope/RootFrame/IterGuard/RawBufOwner/CxxGuard）见同目录 pylua_ext.hpp。
 #define PYL_ABI_VERSION 7
 
 // 就绪位（aio_watch / aio_watch_cb 的 mask）
@@ -264,6 +265,14 @@ struct pyl_ApiV1 {
   // 注意：api->new_* / pcall / getitem 等返回值不自动入根；跨 API 调用继续持有的值
   // 必须显式 api->pin，用完 api->unpin。
   void (*gc_poll)(pyl_vm*);
+
+  // ---- v7 同版本表尾追加：RootFrame 作用域（C99 的“守卫”替代） ----
+  // mark 返回当前协程 roots_n；release 把 roots 一次性截回 mark（O(1)）。
+  // 成对使用、不得跨插件调用边界；作用域内 api->pin 的值全部由 release 批量回收。
+  // longjmp 穿透时 VM 落点会恢复 roots_n，插件自己的 setjmp 落点需手动 release。
+  // 旧 v7 插件只用到本表旧尾部（gc_poll），追加在尾部不改变其字段偏移。
+  uint32_t (*roots_mark)(pyl_vm*);
+  void (*roots_release)(pyl_vm*, uint32_t mark);
 };
 
 #ifdef __cplusplus
