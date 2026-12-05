@@ -124,12 +124,18 @@ using HandleScope = RootScope;   // roots_n 水位 + LIFO 收口
 
 ---
 
-## 7. 迁移记录（2026-12-05，`src/` 除 `src/ext/`）
+## 7. 迁移记录（2026-12-05，全仓）
 
 已按新契约迁移：
 
 - `src/core/`、`src/runtime/`、`src/vm/`、`src/compiler/`、`src/host/`；
-- `src/ext/ctypes/`、`src/ext/socket/` 已迁移（2026-12-05）；`src/ext/` 其余插件（complex/hashlib/ssl/sqlite3/mariadb/psycopg/expat/aes_gcm_siv 等）下一步。
+- `src/ext/` 全部外置插件已按 v7 契约迁移/复核（ctypes、socket、expat、mariadb、psycopg、sqlite3、ssl、complex、hashlib、aes_gcm_siv）。
+  - ctypes/socket：显式 pin + `RootFrame`，socket 批量路径只 pin 顶层容器并每 256 条 `gc_poll`；
+  - expat：`get_handler` 查找键、`call_handler` 回调实参跨 `getitem/pcall` 挂根；
+  - mariadb：行组装的逐列值用 `roots_mark/release` 批量收口（去掉句柄数组），描述/元数据/行字典的无重入构造去掉多余 pin，参数循环每 1024 条 `gc_poll`；
+  - psycopg：参数/类型/格式/描述转换循环每 1024（描述每 256）条 `gc_poll`，活值均有实参根或显式 pin；
+  - sqlite3：绑定/executemany 循环每 1024 条 `gc_poll`，行构造无 safepoint 窗口，去掉逐行 pin；
+  - ssl/complex/hashlib/aes_gcm_siv：审计确认无活值跨 safepoint（构造期只调 `new_*`，或输出立即返回），无需额外根。
 
 本轮补的根安全点：
 
@@ -139,7 +145,7 @@ using HandleScope = RootScope;   // roots_n 水位 + LIFO 收口
 - `type_setattr_default`：`name` 跨 `type_slot_write`（property setter）。
 - `n_generic_base` / `n_class_getitem` / `n_type_or` / `n_type_ror` / `sy_breakpointhook`：导入名 `Str*` 跨 `pyl_import_module`。
 - `m_str_splitlines` / `m_bl_splitlines` / `m_u32_splitlines` / `m_arr_tolist` / `mm_group` / `json_from_yy(ARR)`：结果容器改 `Rooted`。
-- 插件 API `api->new_*` / `pcall` / `getattr` / `getitem` / `getiter` / `iternext` / `kwargs` / `repr` 的返回值**不自动入根**；插件跨 API 调用继续使用某个值时，必须显式 `api->pin`，用完 `api->unpin`。`src/ext/ctypes/ctypes_core.c` 已按此迁移（盒/列表/批量读结果显式挂根，长循环每 1024 次 `api->gc_poll`）。
+- 插件 API `api->new_*` / `pcall` / `getattr` / `getitem` / `getiter` / `iternext` / `kwargs` / `repr` 的返回值**不自动入根**；插件跨 API 调用继续使用某个值时，必须显式 `api->pin`，用完 `api->unpin`。全部外置插件已按此复核：批量根用 `roots_mark/release` 收口，长循环调用 `api->gc_poll`（间隔 256/1024）。
 - 旧 `nokeep` 注释统一改为 `nogc` / “不产根”，不再引用保活表。
 
 审计口径：函数内“分配 + 可重入入口”同时出现时，活值必须显式根化或证明到使用点之间无 safepoint；已逐项核对，剩余脚本报出的项均为“无活值跨 safepoint”的误报（如只把新值作为 `pyl_call` 实参、命中后立即返回、或纯注册/构造窗）。

@@ -478,6 +478,7 @@ unsigned char* pg_bytes_dup(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, const
 }
 
 // list/tuple 的第 i 个元素转成 Oid（None → 0）
+// 精确根：v 是 seq 的子值，随实参区可达；调用方已校验 seq 为 list/tuple，无脚本重入。
 static void oid_at(const pyl_ApiV1* api, pyl_vm* vm, pyl_value seq, int64_t i, const char* what,
                    lpq_oid* out) {
   int err = 0, ok = 0;
@@ -513,9 +514,11 @@ void pg_params_fill(const pyl_ApiV1* api, pyl_vm* vm, pyl_value values_v, pyl_va
   }
   // 第一遍：元素类型与总长（元素指针到下次 api 调用即失效，只取长度）
   for (i = 0; i < n; i++) {
-    pyl_value v = api->getitem(vm, values_v, api->new_int(vm, i), &err);
+    pyl_value v;
     char nm[40];
     size_t ln = 0;
+    if ((i & 1023) == 0) api->gc_poll(vm);  // getitem 每次造保护 thunk；values_v 在实参区有根
+    v = api->getitem(vm, values_v, api->new_int(vm, i), &err);
     if (err || v == PYL_UNDEF)
       pg_raise_builtin(api, vm, "TypeError", "param_values[%lld] is missing", (long long)i);
     if (api->type(vm, v) == PYL_T_NONE) continue;
@@ -534,10 +537,12 @@ void pg_params_fill(const pyl_ApiV1* api, pyl_vm* vm, pyl_value values_v, pyl_va
   // 第二遍：拷进 arena（每段带结尾 NUL；长度另给，内嵌 NUL 不丢）
   w = (char*)p->arena;
   for (i = 0; i < n; i++) {
-    pyl_value v = api->getitem(vm, values_v, api->new_int(vm, i), &err);
+    pyl_value v;
     char nm[40];
     const void* src;
     size_t ln = 0;
+    if ((i & 1023) == 0) api->gc_poll(vm);  // values_v 在实参区有根
+    v = api->getitem(vm, values_v, api->new_int(vm, i), &err);
     if (err || v == PYL_UNDEF)
       pg_raise_builtin(api, vm, "TypeError", "param_values[%lld] is missing", (long long)i);
     if (api->type(vm, v) == PYL_T_NONE) continue;
@@ -558,7 +563,10 @@ void pg_params_fill(const pyl_ApiV1* api, pyl_vm* vm, pyl_value values_v, pyl_va
     if (err || tn != n)
       pg_raise_builtin(api, vm, "ValueError", "got %lld param_values but %lld param_types",
                        (long long)n, (long long)tn);
-    for (i = 0; i < n; i++) oid_at(api, vm, types_v, i, "param_types", &p->types[i]);
+    for (i = 0; i < n; i++) {
+      if ((i & 1023) == 0) api->gc_poll(vm);
+      oid_at(api, vm, types_v, i, "param_types", &p->types[i]);
+    }
   }
   if (!pg_is_absent(formats_v)) {
     int64_t fn_;
@@ -573,6 +581,7 @@ void pg_params_fill(const pyl_ApiV1* api, pyl_vm* vm, pyl_value values_v, pyl_va
                        (long long)n, (long long)fn_);
     for (i = 0; i < n; i++) {
       lpq_oid f;
+      if ((i & 1023) == 0) api->gc_poll(vm);
       oid_at(api, vm, formats_v, i, "param_formats", &f);
       p->formats[i] = (int)f;
     }
@@ -605,7 +614,10 @@ void pg_types_fill(const pyl_ApiV1* api, pyl_vm* vm, pyl_value types_v, lpq_oid*
   *out = (lpq_oid*)calloc((size_t)n, sizeof(lpq_oid));
   if (!*out) pg_raise_builtin(api, vm, "MemoryError", "out of memory");
   *out_n = (int)n;
-  for (i = 0; i < n; i++) oid_at(api, vm, types_v, i, "param_types", &(*out)[i]);
+  for (i = 0; i < n; i++) {
+    if ((i & 1023) == 0) api->gc_poll(vm);  // types_v 在实参区有根；*out 为 malloc 区
+    oid_at(api, vm, types_v, i, "param_types", &(*out)[i]);
+  }
 }
 
 // ---------------------------------------------------------------- 缓冲 → bytes

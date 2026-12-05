@@ -516,6 +516,7 @@ static void bind_named(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value para
     key = pname;
     if (*key == ':' || *key == '@' || *key == '$') key++;
     klen = strlen(key);
+    if ((i & 1023) == 0) api->gc_poll(vm);  // params 在实参区有根；kv 稍后单独 pin
     kv = api->new_str(vm, key, klen);
     h = api->pin(vm, kv);
     val = api->getitem(vm, params, kv, &err);
@@ -539,7 +540,9 @@ static void bind_positional(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value
               nbind, (long long)n);
   for (i = 0; i < nbind; i++) {
     pyl_value key = api->new_int(vm, i);
-    pyl_value v = api->getitem(vm, params, key, &err);
+    pyl_value v;
+    if ((i & 1023) == 0) api->gc_poll(vm);  // getitem 造保护 thunk；params 在实参区有根
+    v = api->getitem(vm, params, key, &err);
     if (err) raise_prog(api, vm, "parameters are of unsupported type");
     bind_value(api, vm, cu, i + 1, v);
   }
@@ -671,7 +674,8 @@ static pyl_value make_row(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu) {
   int n = cu->ncols;
   int i;
   pyl_value row = api->new_list(vm);
-  int h = api->pin(vm, row);  // 跨列分配（new_str/new_bytes 可触发 GC）
+  // 精确根：new_str/new_bytes 只分配、list_push 只扩容，均不产 safepoint；
+  // 列值一建出即入 row，row 无需逐列 pin。
   for (i = 0; i < n; i++) {
     pyl_value v;
     switch (g.column_type(cu->st, i)) {
@@ -684,10 +688,8 @@ static pyl_value make_row(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu) {
       case 3: {  // SQLITE_TEXT
         int nb = g.column_bytes(cu->st, i);
         const unsigned char* p = g.column_text(cu->st, i);
-        if (!p && nb > 0) {
-          api->unpin(vm, h);
+        if (!p && nb > 0)
           raise_builtin(api, vm, "MemoryError", "out of memory");
-        }
         v = api->new_str(vm, (const char*)(p ? p : (const unsigned char*)""), (size_t)nb);
         break;
       }
@@ -703,7 +705,6 @@ static pyl_value make_row(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu) {
     }
     api->list_push(vm, row, v);
   }
-  api->unpin(vm, h);
   return row;
 }
 
@@ -884,8 +885,10 @@ static pyl_value cur_executemany(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
 
   for (i = 0; i < count; i++) {
     pyl_value key = api->new_int(vm, i);
-    pyl_value item = api->getitem(vm, seq, key, &err);
+    pyl_value item;
     int rrc;
+    if ((i & 1023) == 0) api->gc_poll(vm);  // seq 在实参区有根；item 是 seq 的子值
+    item = api->getitem(vm, seq, key, &err);
     if (err) raise_prog(api, vm, "executemany() argument 2 must be a sequence");
     rrc = g.reset(cu->st);
     if (rrc != SQL_OK && rrc != SQL_ROW && rrc != SQL_DONE)

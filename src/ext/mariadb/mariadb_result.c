@@ -188,15 +188,13 @@ static pyl_value res_fetch_rows(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, i
   h = api->pin(vm, list);
   while (n < 0 || n > 0) {
     pyl_value row = res_fetch_one(api, vm, r, rowtype, named_cls, &err);
-    int h2;
     if (row == PYL_NONE) break;
     if (row == PYL_UNDEF) {
       api->unpin(vm, h);
       api->raise_value(vm, err);
     }
-    h2 = api->pin(vm, row);  // list_push 的扩容是潜在 GC 点
+    // list_push 只扩容不产 safepoint；row 从返回到入表之间没有 GC 点，无需逐行 pin。
     api->list_push(vm, list, row);
-    api->unpin(vm, h2);
     if (n > 0) n--;
   }
   api->unpin(vm, h);
