@@ -16,17 +16,43 @@ def getLevelName(lv):
     return _LEVEL_NAMES.get(lv, 'Level %d' % lv)
 
 def _fmt_map(s, vals):
+    # 解析 %(key)[flags][width][.precision]type；%% → %。旧实现只认 %(key)s/d，
+    # %(levelname)-8s 这类常用宽度/精度写法会原样输出。
     out = []
     i = 0
     n = len(s)
     while i < n:
-        if s[i:i + 2] == '%(':
+        if s[i] != '%':
+            out.append(s[i])
+            i += 1
+            continue
+        if i + 1 < n and s[i + 1] == '%':
+            out.append('%')
+            i += 2
+            continue
+        if i + 1 < n and s[i + 1] == '(':
             j = s.find(')', i + 2)
-            if j >= 0 and j + 1 < n and s[j + 1] in ('s', 'd'):
-                k = s[i + 2:j]
-                if k in vals:
-                    out.append(str(vals[k]))
-                    i = j + 2
+            if j >= 0:
+                key = s[i + 2:j]
+                k = j + 1
+                start = k
+                while k < n and s[k] in '-+ #0':
+                    k += 1
+                while k < n and s[k].isdigit():
+                    k += 1
+                if k < n and s[k] == '.':
+                    k += 1
+                    while k < n and s[k].isdigit():
+                        k += 1
+                if k < n and s[k] in 'diouxXeEfFgGcrs':
+                    if key in vals:
+                        try:
+                            out.append(('%' + s[start:k + 1]) % vals[key])
+                        except Exception:
+                            out.append(s[i:k + 1])
+                    else:
+                        out.append(s[i:k + 1])
+                    i = k + 1
                     continue
         out.append(s[i])
         i += 1

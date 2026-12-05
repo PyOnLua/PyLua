@@ -15,6 +15,12 @@ _ALIAS = {'year': 'tm_year', 'month': 'tm_mon', 'day': 'tm_mday',
           'wday': 'tm_wday', 'yday': 'tm_yday', 'isdst': 'tm_isdst'}
 
 
+def _days_in_month(y, m):
+    if m == 2:
+        return 29 if (y % 4 == 0 and (y % 100 != 0 or y % 400 == 0)) else 28
+    return 30 if m in (4, 6, 9, 11) else 31
+
+
 class struct_time:
     """时间元组（CPython time.struct_time 同形）：9 字段序列 + 属性访问。"""
     n_fields = 11
@@ -324,7 +330,7 @@ def _strptime_fields(string, format):
             hh = 0
     if yd >= 1 and not has_mon and not has_mday:  # %j 反解月/日（CPython _strptime 同）
         y, mo, d = _civil_from_days(_days_from_civil(y, 1, 1) + yd - 1)
-    if y < 1 or y > 9999 or mo < 1 or mo > 12 or d < 1 or d > 31:
+    if y < 1 or y > 9999 or mo < 1 or mo > 12 or d < 1 or d > _days_in_month(y, mo):
         raise ValueError('time data does not match format')
     if hh < 0 or hh > 23 or mm < 0 or mm > 59 or ss < 0 or ss > 61:
         raise ValueError('time data does not match format')
