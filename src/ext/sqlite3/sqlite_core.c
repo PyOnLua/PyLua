@@ -379,6 +379,7 @@ static void conn_do_close(Conn* c) {
   if (c->db && !c->close_called) {
     c->close_called = 1;
     g.close_v2(c->db);  // deferred：未 finalize 的语句仍有效，最后一条 finalize 后真正释放
+    c->db = NULL;       // close_v2 后连接句柄不可再用（防 total_changes/lastrowid 等 UAF）
   }
 }
 
@@ -1008,7 +1009,7 @@ static pyl_value cur_rowcount(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
   (void)ab;
   (void)nargs;
   (void)kw;
-  if (!cu->st || !cu->is_dml) return api->new_int(vm, -1);
+  if (!cu->conn || !cu->conn->db || !cu->st || !cu->is_dml) return api->new_int(vm, -1);
   return api->new_int(vm, g.changes(cu->conn->db));
 }
 
