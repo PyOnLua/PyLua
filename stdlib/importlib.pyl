@@ -1,11 +1,13 @@
-# importlib —— 导入机制脚本前端（Phase C 最小面）
+# importlib —— 导入机制脚本前端（Phase C 面）
 # ============================================================================
 # 覆盖：import_module / __import__（CPython 形状）/ invalidate_caches / reload /
-# resolve_name。原生导入器（src/runtime/import.cpp）负责 7 步探测与 sys.modules；
-# 本模块只做返回形状与相对名解析。
+# resolve_name / find_spec 与 importlib.machinery（ModuleSpec、PathFinder/
+# FileFinder、SourceFileLoader 等；见文件下半段）。原生导入器
+# （src/runtime/import.cpp）负责 7 步探测与 sys.modules；本模块做返回形状与
+# 相对名解析，并为 importlib.machinery/find_spec 提供接口级形状。
 #
 # 偏差（docs/已知问题.md）：
-#   - 无 importlib.machinery/abc/util/_bootstrap（无 find_spec/ModuleSpec/loader）；
+#   - 无 importlib.abc/util/_bootstrap；
 #   - reload 仅支持 .pyl/.py 源模块（重执行进同一 module.__dict__）；.plc/.pil 报 ImportError；
 #   - 原生 __import__ 单参且返回最深模块，本包装按 CPython 形状返回顶层包。
 # ============================================================================

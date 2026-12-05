@@ -4,7 +4,7 @@
 
 - 纯头文件，C++11 起可用；建议与宿主同一纪律编译：`-fno-exceptions -fno-rtti`。
 - 全部实现只走公共 ABI：`roots_mark/roots_push/roots_release/getiter/iternext/raise_value`。
-- **不接入宿主的 longjmp 清理链**——异常路径的纪律见 §5。
+- **不接入宿主的 longjmp 清理链**——异常路径的纪律见 §7。
 
 ---
 
