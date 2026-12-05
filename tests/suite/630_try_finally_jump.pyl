@@ -1,0 +1,26 @@
+# 630_try_finally_jump — 跳转路径内联 finally 必须在本 try 保护区之外：
+# continue 触发的 finally 抛错不得被同一 try 的 except 捕获，finally 只执行一次。
+out = []
+try:
+    for i in range(2):
+        try:
+            out.append(('body', i))
+            continue
+        except ValueError:
+            out.append(('caught', i))
+        finally:
+            out.append(('fin', i))
+            raise ValueError('from-fin')
+except ValueError as e:
+    out.append(('outer', str(e)))
+print(out)
+
+
+def g():
+    try:
+        return 1
+    finally:
+        print('gfin')
+
+
+print('g', g())
