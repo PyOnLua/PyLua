@@ -48,7 +48,9 @@ class _GeneratorContextManager:
             if e is ev:
                 return False
             raise
-        return True
+        if not __co_alive(self._gen):
+            return True  # 生成器捕获异常后正常返回 → 抑制
+        raise RuntimeError("generator didn't stop after throw()")
 
 def contextmanager(fn):
     def wrapper(*a, **kw):

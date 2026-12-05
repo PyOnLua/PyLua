@@ -15,6 +15,14 @@ TimeoutError = TimeoutError
 import time
 import heapq
 
+
+def _stop_value(e):
+    """StopIteration.value = 协程 return 值（生成器 send/throw 耗尽时携带）。"""
+    try:
+        return e.value
+    except AttributeError:
+        return None
+
 # 外来 fd 就绪等待（_EventLoop.add_reader/add_writer）：v6 起由宿主原生就绪表承接
 # （_aio_watch/_aio_unwatch，POSIX=epoll/kqueue，Windows=WSAPoll），不再用脚本 select 轮询。
 # 单个 token 的登记语义：电平触发、单次 poll 至多一个事件；回调经 call_soon 入队。
@@ -135,6 +143,9 @@ class Task(Future):
                 r = self._coro.throw(CancelledError())   # 就绪期取消：throw 开场
             else:
                 r = self._coro.send(v)
+        except StopIteration as e:  # 协程 return：StopIteration.value 是返回值（CPython Task 同）
+            self.set_result(_stop_value(e))
+            return
         except BaseException as e:   # 协程终结于异常 → _settle 分派（取消位/Task 失败）
             self._settle(e)
             return
@@ -165,6 +176,9 @@ class Task(Future):
         if e is not None:
             try:
                 r = self._coro.throw(e)  # 注入 await 点（异常穿透；含被取消 fut 的 CancelledError）
+            except StopIteration as se:
+                self.set_result(_stop_value(se))
+                return
             except BaseException as e2:
                 self._settle(e2)
                 return

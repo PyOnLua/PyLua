@@ -1,0 +1,77 @@
+# 643_stdlib_semantics2 — enum auto/继承、dataclass hash/可变默认、contextmanager throw、Template.safe_substitute。
+import enum
+
+
+class E(enum.IntEnum):
+    A = 5
+    B = enum.auto()
+
+
+print(E.B.value)
+
+
+class F(enum.Enum):
+    A = 5
+    B = enum.auto()
+
+
+print(F.B.value)
+
+
+class G(enum.IntFlag):
+    A = 8
+    B = enum.auto()
+
+
+print(G.B.value)
+try:
+    class C(enum.IntEnum):
+        R = 1
+    class D(C):
+        pass
+    print('inherit no-error')
+except TypeError:
+    print('inherit TypeError')
+
+from dataclasses import dataclass
+
+
+@dataclass
+class P:
+    x: int
+
+
+try:
+    hash(P(1))
+    print('hash no-error')
+except TypeError:
+    print('hash TypeError')
+try:
+    @dataclass
+    class Q:
+        items: list = []
+    print('mutable no-error')
+except ValueError:
+    print('mutable ValueError')
+
+import contextlib
+
+
+@contextlib.contextmanager
+def cm():
+    try:
+        yield 1
+    except ValueError:
+        yield 2
+
+
+try:
+    with cm():
+        raise ValueError('boom')
+    print('cm no-error')
+except RuntimeError:
+    print('cm RuntimeError')
+
+from string import Template
+
+print(Template('a$1b$c').safe_substitute(c='X'))
