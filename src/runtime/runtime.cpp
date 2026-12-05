@@ -3667,6 +3667,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->not_impl = VAL_NONE;  // NotImplemented 单例同上（prelude 就绪后由 rt_run_prelude 取回）
   vm->meta_call_skip = VAL_UNDEF;  // VM 由 calloc 清零，全零不是 VAL_UNDEF——须显式置"无标记"
   vm->type_dict_epoch = 1;         // 0 保留作 Type::hook_epoch 未初始化哨兵
+  vm->ic_epoch = 1;                // ICSlot.valid：0=无效，其余=代际
   vm->oom_size = 0;
   vm->rng_state = 0x9E3779B97F4A7C15ull;  // random 内核初值（per-VM；与历史 thread_local 初值一致）
   vm->recursion_limit = 1000;              // CPython 默认值
@@ -3676,6 +3677,18 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   // 关闭池，保持"每次对象分配都经过 alloc_fn"的可观察语义（见 gc_alloc_tmp）。
   vm->gc.pool_off = alloc_fn_param != nullptr ? 1 : 0;
   if (getenv("PYLUA_NO_POOL")) vm->gc.pool_off = 1;  // 诊断/回退开关：禁用 size-class 池
+  const char* no_move = getenv("PYLUA_NO_MOVE");
+  if (no_move && no_move[0] == '1') vm->gc.no_move = 1;  // 回退开关：整个 VM 非移动 GC
+  {
+    // semispace 尺寸（KiB；64 KiB–64 MiB 夹紧；0=默认 256 KiB）
+    const char* nk = getenv("PYLUA_GC_NURSERY_KB");
+    if (nk && nk[0]) {
+      long v = atol(nk);
+      if (v > 0 && v < 64) v = 64;
+      if (v > 65536) v = 65536;
+      if (v > 0) vm->gc.nrs_target = (size_t)v * 1024;
+    }
+  }
   vm->gc.shape_off = getenv("PYLUA_NO_SHAPE") ? 1 : 0;  // 回退开关：实例属性全走字典
   {
     // NTH 注入 per-VM 初始化（先于本函数首次 alloc_fn 调用——初栈分配）
@@ -3692,6 +3705,9 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   }
   const char* stress = getenv("PYLUA_GC_STRESS");
   vm->gc.stress = (stress && stress[0] == '1') ? 1 : 0;
+  // 自定义分配器/池关闭/故障注入：保持“每次对象分配都经过 alloc_fn”的旧契约，
+  // semispace 的两块预分配会改变计数与失败点——这些 VM 一律走非移动路径。
+  if (alloc_fn_param || vm->gc.pool_off) vm->gc.nrs_off = 1;
   const char* guard = getenv("PYLUA_GC_GUARD");
   vm->gc.guard = (guard && guard[0] == '1') ? 1 : 0;
   const char* poison = getenv("PYLUA_GC_POISON");

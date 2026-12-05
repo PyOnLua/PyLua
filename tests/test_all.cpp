@@ -2735,6 +2735,35 @@ static void test_gc_minor_midprop() {
   mark("[gmin] done\n");
 }
 
+// semispace 搬迁核验：NEW→to-space→晋升 OLD→不再搬；根槽地址随搬迁更新，值不变。
+static void test_gc_nursery_move() {
+  mark("[nursery] enter\n");
+  VM* vm = vm_create();
+  VM& m = *vm;
+  BigInt* b = bi_from_i64(m, 1234567890123LL);
+  m.main_co.stack[0] = v_ptrv(b);
+  m.main_co.stack_top = 1;
+  GCObject* a0 = (GCObject*)b;
+  CHECK((a0->marked & GC_AGE_MASK) == AGE_NEW);
+  gc_minor(m);
+  CHECK(v_is_ptr(m.main_co.stack[0]));
+  GCObject* a1 = v_ptr(m.main_co.stack[0]);
+  CHECK(a1 != a0);
+  CHECK(a1->tt == T_BIGINT);
+  CHECK(bi_cmp_i64((BigInt*)a1, 1234567890123LL) == 0);
+  CHECK((a1->marked & GC_AGE_MASK) == AGE_SURVIVAL);
+  gc_minor(m);
+  GCObject* a2 = v_ptr(m.main_co.stack[0]);
+  CHECK(a2 != a1);
+  CHECK(gc_is_old(a2));
+  CHECK(bi_cmp_i64((BigInt*)a2, 1234567890123LL) == 0);
+  gc_minor(m);  // OLD 不再搬
+  CHECK(v_ptr(m.main_co.stack[0]) == a2);
+  m.main_co.stack_top = 0;
+  vm_destroy(vm);
+  mark("[nursery] done\n");
+}
+
 // memoryview（本次轮）GC 不变式：①视图死亡归还 bytearray 导出计数（GC 收走未 release 的
 // 视图后 bytearray 恢复可变长）；②trav 挂根 owner——bytearray 仅经视图可达时不被收、
 // 内容完好；③导出期 bytearray 变长被门禁拦住（BufferError）
@@ -4424,6 +4453,7 @@ int main(int argc, char** argv) {
     {"plc_closure_roundtrip", test_plc_closure_roundtrip},
     {"plc_stdlib_roundtrip", test_plc_stdlib_roundtrip},
     {"memview_gc", test_memview_gc},
+    {"gc_nursery_move", test_gc_nursery_move},
     {"str_fastsearch", test_str_fastsearch},
     {"str_slice_bounds", test_str_slice_bounds},
     {"regress_memory", test_regress_memory},

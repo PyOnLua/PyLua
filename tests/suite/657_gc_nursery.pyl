@@ -1,0 +1,17 @@
+# 657_gc_nursery — semispace 搬迁（BigInt/int64 白名单）：复制/晋升后根槽与容器值仍正确
+import gc
+
+x = 2 ** 200
+acc = 0
+for i in range(4000):
+    v = x + i
+    acc += v % 1000
+    if i % 977 == 0:
+        gc.collect()
+print(acc)
+print((x * x) // x == x)
+print(int(x) == 2 ** 200)
+gc.collect()
+st = gc.stats()
+print(st['nursery_size'] >= 65536)
+print(st['nursery_bytes'] >= 0)

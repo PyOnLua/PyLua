@@ -566,6 +566,9 @@ constexpr uint16_t GC_HASH_OK = (uint16_t)1 << 9;
 // str 表示位（item 5 自适应表示第一步）：全 ASCII 时字节数==码点数，len/s[i] 走 O(1)；
 // 非 ASCII 保持 UTF-8 线性扫描（u32str 仍是显式 O(1) 码点通道）。
 constexpr uint16_t GC_ASCII = (uint16_t)1 << 10;
+// 搬迁 GC 瞬时位（仅 nursery 收集期使用；sweep/收尾必须清理）
+constexpr uint16_t GC_FORWARDED = (uint16_t)1 << 11;   // from-space 对象已转发；next 存新址
+constexpr uint16_t GC_COPY_PROMOTE = (uint16_t)1 << 12;  // 晋升对象的子图也晋升（避免老→幼边）
 inline bool str_is_ascii(const Str* s) { return (s->h.marked & GC_ASCII) != 0; }
 // 8 字节块快扫：任一字节高位即非 ASCII。
 inline bool str_bytes_are_ascii(const char* p, uint32_t n) {
@@ -587,6 +590,19 @@ struct GC {
   GCObject* objects;             // 全部对象链：幼年前缀 + 老年代后缀
   GCObject* young_last;          // 幼年前缀的最后一个对象；无幼年 = nullptr
   GCObject* old_head;            // 老年代段首；无老年代 = nullptr（幼年前缀的 next 指向它）
+  // ---- semispace 复制式年轻代（可搬对象专用；不可搬对象仍走 young 前缀 mark-sweep）----
+  uint8_t* nrs[2];               // 两片 semispace（懒分配；alloc_fn 托管）
+  size_t nrs_cap;                // 每片容量（字节）
+  size_t nrs_target;             // 配置目标容量（0=默认 256KiB）
+  size_t nrs_used[2];            // 各片 bump 用量（含对齐填充）
+  size_t nrs_bytes;              // 当前 active 片内对象字节数（统计/阈值）
+  uint8_t nrs_active;            // 当前分配片（0/1）
+  uint8_t nrs_off;               // 1 = nursery 不可用（分配失败/显式关闭）
+  uint8_t nrs_promote_all;       // 本轮 young 收集：所有可达对象直接晋升
+  uint8_t copy_promote;          // 正在扫描晋升对象：子对象跟随晋升
+  uint8_t copy_need_rem;         // 晋升对象仍持幼年子引用：需登记记忆集
+  uint32_t nrs_moved;            // 累计复制到 to-space 次数
+  uint32_t nrs_promoted;         // 累计晋升次数
   GCObject** gray; uint32_t gray_n, gray_cap;
   GCObject** remembered; uint32_t rem_n, rem_cap;   // TOUCHED t1（本轮新触碰）
   GCObject** remembered2; uint32_t rem2_n, rem2_cap;  // TOUCHED t2
@@ -743,6 +759,7 @@ struct VM {
   Str* small_int_strs[8208];
   Str* reserved[RID_COUNT];
   uint32_t type_dict_epoch;
+  uint8_t ic_epoch;              // 内联缓存代际：发生对象搬迁时递增；ICSlot.valid 存代际值
   StrBuf tb;                     // traceback 收集缓冲
   StrBuf* active_sbs;         // P1-2：活动 StrBuf 登记链头（异常出口确定性清理）
   JmpCleanup* cxx_cleanups;   // H14：C++ 容器/句柄 longjmp 确定性清理链
