@@ -290,6 +290,52 @@ static pyl_value pair_msg(const pyl_ApiV1* api, pyl_vm* vm, int ok) {
   return l;
 }
 
+// 受保护构造：new_bytes/new_object 走 gc_alloc，OOM 会 longjmp；失败先释放调用方 C 资源再重抛
+typedef struct {
+  const pyl_ApiV1* api;
+  const void* p;
+  size_t n;
+  pyl_value out;
+} BytesReq;
+static int bytes_req_cb(pyl_vm* vm, void* ud) {
+  BytesReq* r = (BytesReq*)ud;
+  r->out = r->api->new_bytes(vm, r->p, r->n);
+  return 0;
+}
+static pyl_value new_bytes_protected(const pyl_ApiV1* api, pyl_vm* vm, const void* p, size_t n,
+                                     void (*on_fail)(void*), void* fail_ud) {
+  BytesReq r = {api, p, n, PYL_NONE};
+  pyl_value e = PYL_NONE;
+  if (api->pcall_native(vm, bytes_req_cb, &r, &e)) {
+    if (on_fail) on_fail(fail_ud);
+    api->raise_value(vm, e);
+  }
+  return r.out;
+}
+
+typedef struct {
+  const pyl_ApiV1* api;
+  const pyl_obj_hooks* hooks;
+  void* self;
+  pyl_value box;
+} NewObjReq;
+static int new_obj_cb(pyl_vm* vm, void* ud) {
+  NewObjReq* r = (NewObjReq*)ud;
+  r->box = r->api->new_object(vm, r->hooks, r->self);
+  return 0;
+}
+static pyl_value new_object_protected(const pyl_ApiV1* api, pyl_vm* vm,
+                                      const pyl_obj_hooks* hooks, void* self,
+                                      void (*on_fail)(void*)) {
+  NewObjReq r = {api, hooks, self, PYL_NONE};
+  pyl_value e = PYL_NONE;
+  if (api->pcall_native(vm, new_obj_cb, &r, &e)) {
+    if (on_fail) on_fail(self);
+    api->raise_value(vm, e);
+  }
+  return r.box;
+}
+
 static pyl_value io_result(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, int status, int err) {
   pyl_value l = api->new_list(vm);
   char msg[256];
@@ -350,7 +396,7 @@ static pyl_value ssl_read(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nar
   g.ERR_clear_error();
   rc = g.SSL_read(so->ssl, buf, (int)n);
   if (rc > 0) {
-    pyl_value b = api->new_bytes(vm, buf, (size_t)rc);
+    pyl_value b = new_bytes_protected(api, vm, buf, (size_t)rc, free, buf);
     free(buf);
     return io_result(api, vm, b, 0, 0);
   }
@@ -402,6 +448,46 @@ static pyl_value time_str(const pyl_ApiV1* api, pyl_vm* vm, const ASN1_TIME* t) 
   return api->new_str(vm, buf, (size_t)n);
 }
 
+// 证书 → dict：建 dict/str/int 期间分配失败会 longjmp，X509 须在落点释放
+typedef struct {
+  const pyl_ApiV1* api;
+  X509* x;
+  pyl_value out;
+} CertDictReq;
+static int cert_dict_cb(pyl_vm* vm, void* ud) {
+  CertDictReq* r = (CertDictReq*)ud;
+  const pyl_ApiV1* api = r->api;
+  X509* x = r->x;
+  char sbuf[1024], ibuf[1024];
+  pyl_value d = api->new_dict(vm);
+  char* s = g.X509_NAME_oneline(g.X509_get_subject_name(x), sbuf, (int)sizeof sbuf);
+  char* i = g.X509_NAME_oneline(g.X509_get_issuer_name(x), ibuf, (int)sizeof ibuf);
+  api->dict_set(vm, d, api->new_str(vm, "subject", 7), api->new_str(vm, s ? s : "", s ? strlen(s) : 0));
+  api->dict_set(vm, d, api->new_str(vm, "issuer", 6), api->new_str(vm, i ? i : "", i ? strlen(i) : 0));
+  api->dict_set(vm, d, api->new_str(vm, "version", 7),
+                api->new_int(vm, g.X509_get_version(x) + 1));
+  api->dict_set(vm, d, api->new_str(vm, "notBefore", 9),
+                time_str(api, vm, g.X509_get0_notBefore(x)));
+  api->dict_set(vm, d, api->new_str(vm, "notAfter", 8),
+                time_str(api, vm, g.X509_get0_notAfter(x)));
+  r->out = d;
+  return 0;
+}
+
+static void cert_x509_free(void* p) {
+  if (p) g.X509_free((X509*)p);
+}
+
+typedef struct {
+  unsigned char* der;
+  X509* x;
+} CertDerFail;
+static void cert_der_fail(void* p) {
+  CertDerFail* f = (CertDerFail*)p;
+  free(f->der);
+  if (f->x) g.X509_free(f->x);
+}
+
 static pyl_value ssl_get_peer_cert(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                                    pyl_kw* kw, void* user) {
   SslObj* so = (SslObj*)user;
@@ -421,8 +507,12 @@ static pyl_value ssl_get_peer_cert(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab
       unsigned char* der = (unsigned char*)malloc((size_t)len);
       unsigned char* p = der;
       if (der) {
+        CertDerFail f;
+        pyl_value b;
         g.i2d_X509(x, &p);
-        pyl_value b = api->new_bytes(vm, der, (size_t)len);
+        f.der = der;
+        f.x = x;
+        b = new_bytes_protected(api, vm, der, (size_t)len, cert_der_fail, &f);
         free(der);
         g.X509_free(x);
         return pair(api, vm, b, 0);
@@ -431,20 +521,17 @@ static pyl_value ssl_get_peer_cert(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab
     g.X509_free(x);
     return pair(api, vm, PYL_NONE, 1);
   } else {
-    char sbuf[1024], ibuf[1024];
-    pyl_value d = api->new_dict(vm);
-    char* s = g.X509_NAME_oneline(g.X509_get_subject_name(x), sbuf, (int)sizeof sbuf);
-    char* i = g.X509_NAME_oneline(g.X509_get_issuer_name(x), ibuf, (int)sizeof ibuf);
-    api->dict_set(vm, d, api->new_str(vm, "subject", 7), api->new_str(vm, s ? s : "", s ? strlen(s) : 0));
-    api->dict_set(vm, d, api->new_str(vm, "issuer", 6), api->new_str(vm, i ? i : "", i ? strlen(i) : 0));
-    api->dict_set(vm, d, api->new_str(vm, "version", 7),
-                  api->new_int(vm, g.X509_get_version(x) + 1));
-    api->dict_set(vm, d, api->new_str(vm, "notBefore", 9),
-                  time_str(api, vm, g.X509_get0_notBefore(x)));
-    api->dict_set(vm, d, api->new_str(vm, "notAfter", 8),
-                  time_str(api, vm, g.X509_get0_notAfter(x)));
+    CertDictReq r;
+    pyl_value e = PYL_NONE;
+    r.api = api;
+    r.x = x;
+    r.out = PYL_NONE;
+    if (api->pcall_native(vm, cert_dict_cb, &r, &e)) {
+      g.X509_free(x);
+      api->raise_value(vm, e);
+    }
     g.X509_free(x);
-    return pair(api, vm, d, 0);
+    return pair(api, vm, r.out, 0);
   }
 }
 
@@ -711,7 +798,7 @@ static pyl_value ctx_wrap_socket(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
   so->server_side = server_side ? 1 : 0;
   {
     pyl_value l = api->new_list(vm);
-    api->list_push(vm, l, api->new_object(vm, &SSL_HOOKS, so));
+    api->list_push(vm, l, new_object_protected(api, vm, &SSL_HOOKS, so, s_free));
     api->list_push(vm, l, api->new_int(vm, 0));
     api->list_push(vm, l, api->new_str(vm, "", 0));
     return l;
@@ -759,7 +846,7 @@ static pyl_value f_ctx_new(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
   co = (CtxObj*)calloc(1, sizeof *co);
   if (!co) { g.SSL_CTX_free(ctx); api->raise(vm, "_ssl: out of memory"); }
   co->ctx = ctx;
-  return api->new_object(vm, &CTX_HOOKS, co);
+  return new_object_protected(api, vm, &CTX_HOOKS, co, ctx_free);
 }
 
 static pyl_value f_available(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
@@ -790,9 +877,12 @@ static pyl_value f_rand_bytes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
     api->raise(vm, "_ssl: RAND_bytes failed");
   }
   l = api->new_list(vm);
-  api->list_push(vm, l, api->new_bytes(vm, buf, (size_t)n));
+  {
+    pyl_value b = new_bytes_protected(api, vm, buf, (size_t)n, free, buf);
+    free(buf);
+    api->list_push(vm, l, b);
+  }
   api->list_push(vm, l, api->new_int(vm, 1));
-  free(buf);
   return l;
 }
 

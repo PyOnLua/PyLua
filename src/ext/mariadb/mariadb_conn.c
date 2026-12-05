@@ -131,6 +131,7 @@ static pyl_value conn_change_user(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   x.vpass = nargs >= 2 ? api->arg(vm, 1) : PYL_NONE;
   x.vdb = nargs >= 3 ? api->arg(vm, 2) : PYL_NONE;
   madb_guard(api, vm, change_user_cb, &x, change_user_cleanup);
+  change_user_cleanup(&x);  // 成功路径同样释放（guard 只在抛错落点清）
   conn_invalidate_stmts(c);
   return PYL_NONE;
 }
@@ -162,11 +163,25 @@ static pyl_value conn_dump_debug_info(const pyl_ApiV1* api, pyl_vm* vm, uint32_t
   return PYL_NONE;
 }
 
+// 转义结果构造：new_str/new_bytes 的 OOM longjmp 不能漏掉转义缓冲
+typedef struct {
+  const pyl_ApiV1* api;
+  const char* p;
+  size_t n;
+  int as_str;
+  pyl_value out;
+} EscResReq;
+static int esc_res_cb(pyl_vm* vm, void* ud) {
+  EscResReq* r = (EscResReq*)ud;
+  r->out = r->as_str ? r->api->new_str(vm, r->p, r->n) : r->api->new_bytes(vm, r->p, r->n);
+  return 0;
+}
+
 // escape_string(s)：按连接字符集与 sql_mode 转义；str 进 str 出、bytes 进 bytes 出
 static pyl_value conn_escape_string(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                                     pyl_kw* kw, void* user) {
   MadbConn* c = (MadbConn*)user;
-  pyl_value v, out;
+  pyl_value v;
   size_t n = 0;
   const void* p;
   char* buf;
@@ -185,10 +200,21 @@ static pyl_value conn_escape_string(const pyl_ApiV1* api, pyl_vm* vm, uint32_t a
   buf = (char*)malloc(2 * n + 1);  // 库约定：目标缓冲至少 2*length+1
   if (!buf) madb_raise_builtin(api, vm, "MemoryError", "out of memory");
   len = g_ma.real_escape_string(c->db, buf, (const char*)(p ? p : ""), (unsigned long)n);
-  out = t == PYL_T_STR ? api->new_str(vm, buf, (size_t)len)
-                       : api->new_bytes(vm, buf, (size_t)len);
-  free(buf);
-  return out;
+  {
+    EscResReq q;
+    pyl_value e = PYL_NONE;
+    q.api = api;
+    q.p = buf;
+    q.n = (size_t)len;
+    q.as_str = (t == PYL_T_STR);
+    q.out = PYL_NONE;
+    if (api->pcall_native(vm, esc_res_cb, &q, &e)) {
+      free(buf);
+      api->raise_value(vm, e);
+    }
+    free(buf);
+    return q.out;
+  }
 }
 
 // ---- query / prepare ----
@@ -246,6 +272,7 @@ static pyl_value conn_query(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int n
   (void)nargs;
   (void)kw;
   madb_guard(api, vm, sql_cb, &x, sql_cleanup);
+  sql_cleanup(&x);  // 成功路径同样释放（guard 只在抛错落点清）
   return x.out;
 }
 
@@ -256,6 +283,7 @@ static pyl_value conn_prepare(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
   (void)nargs;
   (void)kw;
   madb_guard(api, vm, sql_cb, &x, sql_cleanup);
+  sql_cleanup(&x);  // 成功路径同样释放（guard 只在抛错落点清）
   return x.out;
 }
 

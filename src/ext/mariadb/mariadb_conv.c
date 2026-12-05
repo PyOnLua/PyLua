@@ -418,6 +418,29 @@ unsigned int madb_mbmaxlen(MadbConn* c) {
   return cs.mbmaxlen ? cs.mbmaxlen : 4;
 }
 
+// 列数 > 64 时的堆数组：逐列取值的 API 调用可能 longjmp（OOM），数组须在落点释放
+typedef struct {
+  const pyl_ApiV1* api;
+  const MadbField* fields;
+  unsigned int n;
+  unsigned int mbmaxlen;
+  pyl_value* cols;
+  int* chs;
+  pyl_value out;
+} DescReq;
+static int desc_build_cb(pyl_vm* vm, void* ud) {
+  DescReq* d = (DescReq*)ud;
+  const pyl_ApiV1* api = d->api;
+  unsigned int i;
+  for (i = 0; i < d->n; i++) {
+    d->cols[i] = desc_col(api, vm, &d->fields[i], d->mbmaxlen);
+    d->chs[i] = api->pin(vm, d->cols[i]);
+  }
+  d->out = api->new_tuple(vm, d->cols, d->n);
+  unpin_all(api, vm, d->chs, (int)d->n);
+  return 0;
+}
+
 pyl_value madb_description(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* fields,
                            unsigned int n, unsigned int mbmaxlen) {
   // 每列先组 11 元组并 pin（跨后续列的字符串分配），最后组成外层元组再统一 unpin。
@@ -426,8 +449,9 @@ pyl_value madb_description(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* fi
   int chs_stack[64];
   pyl_value* cols = cols_stack;
   int* chs = chs_stack;
-  pyl_value out;
-  unsigned int i;
+  int heap = 0;
+  DescReq d;
+  pyl_value e = PYL_NONE;
   if (!n || !fields) return PYL_NONE;
   if (n > 64) {
     cols = (pyl_value*)malloc((size_t)n * sizeof(pyl_value));
@@ -437,18 +461,27 @@ pyl_value madb_description(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* fi
       free(chs);
       return PYL_NONE;
     }
+    heap = 1;
   }
-  for (i = 0; i < n; i++) {
-    cols[i] = desc_col(api, vm, &fields[i], mbmaxlen);
-    chs[i] = api->pin(vm, cols[i]);
+  d.api = api;
+  d.fields = fields;
+  d.n = n;
+  d.mbmaxlen = mbmaxlen;
+  d.cols = cols;
+  d.chs = chs;
+  d.out = PYL_NONE;
+  if (api->pcall_native(vm, desc_build_cb, &d, &e)) {
+    if (heap) {
+      free(cols);
+      free(chs);
+    }
+    api->raise_value(vm, e);
   }
-  out = api->new_tuple(vm, cols, n);
-  unpin_all(api, vm, chs, (int)n);
-  if (cols != cols_stack) {
+  if (heap) {
     free(cols);
     free(chs);
   }
-  return out;
+  return d.out;
 }
 
 // ---------------------------------------------------------------- metadata
@@ -480,14 +513,40 @@ static int64_t field_int(const MadbField* f, int which) {
 }
 
 // 某一项在各列上的取值组成的元组（列数 ≤ 64 用栈区）
+typedef struct {
+  const pyl_ApiV1* api;
+  const MadbField* fields;
+  unsigned int n;
+  int which;
+  int is_str;
+  pyl_value* v;
+  int* h;
+  pyl_value out;
+} ColReq;
+static int col_build_cb(pyl_vm* vm, void* ud) {
+  ColReq* r = (ColReq*)ud;
+  const pyl_ApiV1* api = r->api;
+  unsigned int i;
+  for (i = 0; i < r->n; i++) {
+    r->v[i] = r->is_str ? api->new_str(vm, field_str(&r->fields[i], r->which),
+                                       strlen(field_str(&r->fields[i], r->which)))
+                        : api->new_int(vm, field_int(&r->fields[i], r->which));
+    r->h[i] = api->pin(vm, r->v[i]);
+  }
+  r->out = api->new_tuple(vm, r->v, r->n);
+  unpin_all(api, vm, r->h, (int)r->n);
+  return 0;
+}
+
 static pyl_value col_tuple(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* fields,
                            unsigned int n, int which, int is_str) {
   pyl_value v_stack[64];
   int h_stack[64];
   pyl_value* v = v_stack;
   int* h = h_stack;
-  pyl_value out;
-  unsigned int i;
+  int heap = 0;
+  ColReq r;
+  pyl_value e = PYL_NONE;
   if (n > 64) {
     v = (pyl_value*)malloc((size_t)n * sizeof(pyl_value));
     h = (int*)malloc((size_t)n * sizeof(int));
@@ -496,20 +555,28 @@ static pyl_value col_tuple(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* fi
       free(h);
       return PYL_NONE;
     }
+    heap = 1;
   }
-  for (i = 0; i < n; i++) {
-    v[i] = is_str ? api->new_str(vm, field_str(&fields[i], which),
-                                 strlen(field_str(&fields[i], which)))
-                  : api->new_int(vm, field_int(&fields[i], which));
-    h[i] = api->pin(vm, v[i]);
+  r.api = api;
+  r.fields = fields;
+  r.n = n;
+  r.which = which;
+  r.is_str = is_str;
+  r.v = v;
+  r.h = h;
+  r.out = PYL_NONE;
+  if (api->pcall_native(vm, col_build_cb, &r, &e)) {
+    if (heap) {
+      free(v);
+      free(h);
+    }
+    api->raise_value(vm, e);
   }
-  out = api->new_tuple(vm, v, n);
-  unpin_all(api, vm, h, (int)n);
-  if (v != v_stack) {
+  if (heap) {
     free(v);
     free(h);
   }
-  return out;
+  return r.out;
 }
 
 // 上游同形："键 → 各列取值组成的元组" 的字典（13 个键）。length/max_length 按
@@ -554,6 +621,32 @@ typedef pyl_value (*madb_col_fn)(const pyl_ApiV1*, pyl_vm*, const MadbField*, un
                                  void* ud);
 
 // 一行的列值在组行前只存在于 C 局部：逐列 pin，组完行逆序解除。列数 ≤ 64 用栈区。
+typedef struct {
+  const pyl_ApiV1* api;
+  const MadbField* fields;
+  unsigned int n;
+  madb_col_fn fn;
+  void* fn_ud;
+  int rowtype;
+  pyl_value named_cls;
+  pyl_value* perr;
+  pyl_value* v;
+  int* h;
+  pyl_value out;
+} RowReq;
+static int row_build_cb(pyl_vm* vm, void* ud) {
+  RowReq* r = (RowReq*)ud;
+  unsigned int i;
+  for (i = 0; i < r->n; i++) {
+    r->v[i] = r->fn(r->api, vm, &r->fields[i], i, r->fn_ud);
+    r->h[i] = r->api->pin(vm, r->v[i]);
+  }
+  r->out = madb_assemble_row(r->api, vm, r->fields, r->n, r->v, r->rowtype, r->named_cls,
+                             r->perr);
+  unpin_all(r->api, vm, r->h, (int)r->n);
+  return 0;
+}
+
 pyl_value madb_build_row(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* fields,
                          unsigned int n, madb_col_fn fn, void* ud, int rowtype,
                          pyl_value named_cls, pyl_value* perr) {
@@ -562,8 +655,8 @@ pyl_value madb_build_row(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* fiel
   pyl_value* v = v_stack;
   int* h = h_stack;
   int heap = 0;
-  unsigned int i;
-  pyl_value out;
+  RowReq r;
+  pyl_value e = PYL_NONE;
   if (n > 64) {
     v = (pyl_value*)malloc((size_t)n * sizeof(pyl_value));
     h = (int*)malloc((size_t)n * sizeof(int));
@@ -574,15 +667,27 @@ pyl_value madb_build_row(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* fiel
     }
     heap = 1;
   }
-  for (i = 0; i < n; i++) {
-    v[i] = fn(api, vm, &fields[i], i, ud);
-    h[i] = api->pin(vm, v[i]);
+  r.api = api;
+  r.fields = fields;
+  r.n = n;
+  r.fn = fn;
+  r.fn_ud = ud;
+  r.rowtype = rowtype;
+  r.named_cls = named_cls;
+  r.perr = perr;
+  r.v = v;
+  r.h = h;
+  r.out = PYL_NONE;
+  if (api->pcall_native(vm, row_build_cb, &r, &e)) {
+    if (heap) {
+      free(v);
+      free(h);
+    }
+    api->raise_value(vm, e);
   }
-  out = madb_assemble_row(api, vm, fields, n, v, rowtype, named_cls, perr);
-  unpin_all(api, vm, h, (int)n);
   if (heap) {
     free(v);
     free(h);
   }
-  return out;
+  return r.out;
 }
