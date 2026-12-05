@@ -1,0 +1,122 @@
+# 651_type_attr_cache — per-Type 属性缓存（TypeAttrCacheEntry）失效语义
+# 覆盖：正/负缓存、类字典增删（epoch 全局失效）、继承/MRO 优先序、
+#       负缓存后补挂数据描述符、后挂 __setattr__ 钩子（owner 缓存路径）。
+
+def t(name, f):
+    try:
+        print(name, "->", f())
+    except Exception as e:
+        print(name, "EXC", type(e).__name__, e)
+
+# ---------- A. 正缓存 + 负缓存 + 补挂 ----------
+class A:
+    x = 1
+
+class SubA(A):
+    pass
+
+def run_a():
+    r1 = SubA.x          # MRO 命中（缓存填充）
+    r2 = SubA.x          # 缓存命中
+    try:
+        SubA.nosuch      # 负缓存填充
+        r3 = "no-exc"
+    except AttributeError:
+        r3 = "AttributeError"
+    try:
+        SubA.nosuch      # 负缓存命中
+        r4 = "no-exc"
+    except AttributeError:
+        r4 = "AttributeError"
+    SubA.nosuch = 5      # 类字典新增 → epoch++ → 负缓存作废
+    return (r1, r2, r3, r4, SubA.nosuch, A.nosuch if hasattr(A, "nosuch") else "A-miss")
+
+t("A positive/negative cache", run_a)
+
+# ---------- B. 类字典删除与再挂 ----------
+class B:
+    y = 10
+
+def run_b():
+    r1 = B.y
+    r2 = B.y             # 缓存命中
+    del B.y              # epoch++
+    try:
+        B.y
+        r3 = "no-exc"
+    except AttributeError:
+        r3 = "AttributeError"
+    B.y = 20
+    return (r1, r2, r3, B.y)
+
+t("B delete then re-add", run_b)
+
+# ---------- C. 继承覆盖 / MRO 优先序 ----------
+class C1:
+    z = "c1"
+
+class C2(C1):
+    z = "c2"
+
+class C3(C2):
+    pass
+
+def run_c():
+    r1 = C3.z            # C2 覆盖（非 C1）
+    r2 = C3.z
+    C2.z = "c2b"         # 中间类改值
+    r3 = C3.z
+    del C2.z             # 回落 C1
+    r4 = C3.z
+    return (r1, r2, r3, r4)
+
+t("C MRO override", run_c)
+
+# ---------- D. 负缓存后补挂 property（数据描述符优先） ----------
+class D:
+    def __init__(self):
+        self.__dict__["d"] = 7   # 实例字典有 d，但先不挂类级 property
+
+def run_d():
+    o = D()
+    r1 = o.d              # 无类属性 → 实例字典值（type_find_attr 负缓存）
+    r2 = o.d
+    D.d = property(lambda self: 99)   # 类字典补挂 → epoch++
+    r3 = o.d              # property 优先于实例字典
+    return (r1, r2, r3)
+
+t("D late property", run_d)
+
+# ---------- E. 后挂 __setattr__ 钩子（type_find_attr_owner 缓存路径） ----------
+class E:
+    def __init__(self):
+        object.__setattr__(self, "v", 1)
+
+def run_e():
+    o = E()
+    o.v = 2               # 无自定义钩子：通用 setattr
+    r1 = o.v
+    def hook(self, name, value):
+        object.__setattr__(self, name, value * 10)
+    E.__setattr__ = hook  # 后挂 → epoch++（hook_epoch 刷新）
+    o.v = 3
+    return (r1, o.v)
+
+t("E late __setattr__", run_e)
+
+# ---------- F. 负缓存后 __getattr__ 生效 ----------
+class F:
+    pass
+
+def run_f():
+    try:
+        F().missing
+        r1 = "no-exc"
+    except AttributeError:
+        r1 = "AttributeError"
+    def ga(self, name):
+        return "via-getattr:" + name
+    F.__getattr__ = ga
+    return (r1, F().missing)
+
+t("F late __getattr__", run_f)

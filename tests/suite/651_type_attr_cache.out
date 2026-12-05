@@ -1,0 +1,6 @@
+A positive/negative cache -> (1, 1, 'AttributeError', 'AttributeError', 5, 'A-miss')
+B delete then re-add -> (10, 10, 'AttributeError', 20)
+C MRO override -> ('c2', 'c2', 'c2b', 'c1')
+D late property -> (7, 7, 99)
+E late __setattr__ -> (2, 30)
+F late __getattr__ -> ('AttributeError', 'via-getattr:missing')

@@ -31,6 +31,7 @@ struct JmpCleanup {
 // ---- §3 值与内存表示：NaN-Boxing（技术方案 §3.1） ----
 using Value = uint64_t;
 struct GCObject;
+struct Type;
 
 namespace box {
 constexpr Value PAYLOAD = 0x0000FFFFFFFFFFFFull;
@@ -250,11 +251,29 @@ enum WrapKind : uint8_t { W_PROPERTY, W_CLASSMETHOD, W_STATICMETHOD };
 // property/classmethod/staticmethod 包装（真类型化轮扩槽）：property a=fget b=fset c=fdel d=doc；
 // class/static a=fn（c/d 恒 None——构造点必须逐一写全，gc_alloc 不清零）
 struct Wrapper  { GCObject h; uint8_t kind; Value a, b, c, d; };
+// per-Type 属性查找缓存槽（直接映射，name 指针 + epoch 双校验）：
+// name==nullptr=空槽；value==VAL_UNDEF 为负缓存（MRO 全未命中，免逐类 dict_get_str）。
+// 失效：任何类字典写/删都会 ++vm.type_dict_epoch（type_setattr_default/type_delattr_default/
+// __annotations__ 缓存点）——全局代际一到，所有槽自然作废，无需逐 Type 清理。
+// 缓存值是 GC 引用：gc_trav_type 挂根；旧代际的残留值只会延迟一次回收，不会造成 UAF。
+struct TypeAttrCacheEntry { Str* name; Value value; Type* owner; uint32_t epoch; uint32_t pad_; };
+constexpr int TYPE_ATTR_CACHE_SLOTS = 8;
 // meta：元类（vm_create 收尾统一置 type，脚本类建类时按基类推导；nullptr 只出现在 vm_create建立 type 对象之前的窗口）。
 struct Type     { GCObject h; Str* name; Dict* dict; Type** mro; Type* meta; Type** bases; Str* qualname;
                   uint16_t nmro; uint8_t prim_kind; uint8_t payload_kind; uint32_t tp_flags; uint32_t vm_flags; uint32_t nbases;
                   uint32_t mro_stamp; uint32_t mro_epoch; uint32_t hook_epoch;
-                  List* subclasses_wrefs; };
+                  List* subclasses_wrefs;
+                  TypeAttrCacheEntry attr_cache[TYPE_ATTR_CACHE_SLOTS]; };
+// 构造点手清（gc_alloc 目前不保证清零；item 3 落地后仍是幂等保险）
+inline void type_attr_cache_init(Type* t) {
+  for (int i = 0; i < TYPE_ATTR_CACHE_SLOTS; i++) {
+    t->attr_cache[i].name = nullptr;
+    t->attr_cache[i].value = VAL_UNDEF;
+    t->attr_cache[i].owner = nullptr;
+    t->attr_cache[i].epoch = 0;
+    t->attr_cache[i].pad_ = 0;
+  }
+}
 // CPython Py_TPFLAGS 位值（Include/object.h 3.15.2 逐条对抄；仅取有观察面/判定面的）
 enum PyTypeFlagsC : uint32_t {
   TFC_BASETYPE     = 1UL << 10,  // 可被子类化（n_create_class 建类判定；缺位 → "type 'X' is not an acceptable base type"）

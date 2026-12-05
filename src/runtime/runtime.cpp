@@ -75,6 +75,7 @@ static void register_subclass(VM& vm, Type* b, Type* cls) {
 static Type* new_prim_type(VM& vm, const char* name, PrimKind kind) {
   Type* t = (Type*)gc_alloc(vm, T_TYPE, sizeof(Type) + 2 * sizeof(Type*));
   // 先清字段：gc_alloc 不清零且对象已链入 objects——半建对象被回收扫到时不读垃圾字段（trav 判空化为第二道防线）
+  type_attr_cache_init(t);
   t->name = nullptr;
   t->dict = nullptr;
   t->nmro = 0;
@@ -101,6 +102,7 @@ static Type* new_prim_type(VM& vm, const char* name, PrimKind kind) {
 static Type* new_prim_type_with_base(VM& vm, const char* name, PrimKind kind, Type* base) {
   Type* t = (Type*)gc_alloc(vm, T_TYPE, sizeof(Type) + 3 * sizeof(Type*));
   // 先清字段：现仅 vm_create（freeze 窗）调用，防御未来调用点（new_prim_type 同型；trav 判空化的构造点对偶）
+  type_attr_cache_init(t);
   t->name = nullptr;
   t->dict = nullptr;
   t->nmro = 0;
@@ -148,6 +150,7 @@ Type* pyl_plugin_type(VM& vm, const pyl_obj_hooks* hooks) {
   if (!*clsname) clsname = "plugin";
   Type* t = (Type*)gc_alloc(vm, T_TYPE, sizeof(Type) + 3 * sizeof(Type*));
   // 先清字段（gc_alloc 不清零；已链入 objects——半建对象被扫到时不读垃圾）
+  type_attr_cache_init(t);
   t->name = nullptr;
   t->dict = nullptr;
   t->mro = nullptr;
@@ -2324,6 +2327,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   // 直接基类数组（__bases__）内联在 mro 容量之后；零基类的脚本类记注入的 object（CPython 同）
   uint32_t nb = bases->len ? bases->len : (inject_object ? 1u : 0u);
   Type* t = (Type*)gc_alloc(vm, T_TYPE, sizeof(Type) + ((size_t)merged_n + 1 + nb) * sizeof(Type*));
+  type_attr_cache_init(t);
   t->name = name;
   t->dict = dict;
   t->prim_kind = 0xFF;
@@ -3782,6 +3786,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   // object 根类：一切 Type 的公共尾。
   {
     Type* obj = (Type*)gc_alloc(*vm, T_TYPE, sizeof(Type) + sizeof(Type*));
+    type_attr_cache_init(obj);
     obj->name = nullptr;  // 先清（gc_alloc 不清零；下两行是分配点）
     obj->dict = nullptr;
     obj->nmro = 0;
