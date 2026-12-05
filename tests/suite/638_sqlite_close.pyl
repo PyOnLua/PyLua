@@ -1,0 +1,8 @@
+# 638_sqlite_close — close 后连接句柄不得再被 total_changes/lastrowid 解引用。
+import _sqlite3
+
+c = _sqlite3.connect(':memory:')
+cur = c.cursor()
+c.close()
+print(c.total_changes(), c.last_insert_rowid())
+print(cur.lastrowid())

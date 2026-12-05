@@ -183,7 +183,7 @@ static pyl_value res_fetch_rows(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, i
   if (nargs >= 1) n = api->as_int(vm, api->arg(vm, 0), &ok);
   if (!ok) n = -1;
   rowtype = madb_rowtype_arg(api, vm, nargs, 1);
-  named_cls = nargs >= 2 ? api->arg(vm, 1) : PYL_NONE;
+  named_cls = nargs >= 3 ? api->arg(vm, 2) : PYL_NONE;
   list = api->new_list(vm);
   h = api->pin(vm, list);
   while (n < 0 || n > 0) {

@@ -383,8 +383,8 @@ static unsigned int conn_info_uint(MadbConn* c, int what) {
   return v;
 }
 
-static unsigned long conn_info_ulong(MadbConn* c, int what) {
-  unsigned long v = 0;
+static unsigned long long conn_info_u64(MadbConn* c, int what) {
+  unsigned long long v = 0;
   if (c->db) g_ma.get_info(c->db, what, &v);
   return v;
 }
@@ -464,11 +464,11 @@ static pyl_value conn_getattr(const pyl_ApiV1* api, pyl_vm* vm, void* self, cons
   if (!strcmp(name, "server_mariadb"))
     return (db && g_ma.mariadb_connection(db)) ? PYL_TRUE : PYL_FALSE;
   if (!strcmp(name, "client_capabilities"))
-    return api->new_int_u64(vm, (uint64_t)conn_info_ulong(c, MADB_INFO_CLIENT_CAPABILITIES));
+    return api->new_int_u64(vm, (uint64_t)conn_info_u64(c, MADB_INFO_CLIENT_CAPABILITIES));
   if (!strcmp(name, "server_capabilities"))
-    return api->new_int_u64(vm, (uint64_t)conn_info_ulong(c, MADB_INFO_SERVER_CAPABILITIES));
+    return api->new_int_u64(vm, (uint64_t)conn_info_u64(c, MADB_INFO_SERVER_CAPABILITIES));
   if (!strcmp(name, "extended_server_capabilities"))
-    return api->new_int_u64(vm, (uint64_t)conn_info_ulong(c, MADB_INFO_EXTENDED_SERVER_CAPABILITIES));
+    return api->new_int_u64(vm, (uint64_t)conn_info_u64(c, MADB_INFO_EXTENDED_SERVER_CAPABILITIES));
   if (!strcmp(name, "ssl_cipher")) return cstr_value(api, vm, db ? g_ma.get_ssl_cipher(db) : NULL);
   if (!strcmp(name, "tls_version"))
     return cstr_value(api, vm, conn_info_str(c, MADB_INFO_TLS_VERSION));
