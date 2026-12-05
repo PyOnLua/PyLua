@@ -103,6 +103,36 @@ class RootScope {
 };
 
 // ============================================================================
+// RootFrame — ABI v7 表尾 roots_mark / roots_release 的 RAII 包装
+// ============================================================================
+// 适合“建若干临时值 → 反覆调用可能重入的 API → 一起放掉”的批量形态。
+// 比 RootScope 的逐 pin/unpin 更省：release 一次截回 roots_n（O(1)）。
+// 注意：作用域不得跨越插件调用边界；longjmp 穿透时析构被跳过，VM 落点会恢复 roots_n。
+class RootFrame {
+ public:
+  RootFrame(const pyl_ApiV1* api, pyl_vm* vm)
+      : api_(api), vm_(vm), mark_(api->roots_mark ? api->roots_mark(vm) : 0) {}
+  ~RootFrame() { release(); }
+
+  RootFrame(const RootFrame&) = delete;
+  RootFrame& operator=(const RootFrame&) = delete;
+
+  // 挂根并原样返回（同 RootScope::keep）
+  Value keep(Value v) {
+    api_->pin(vm_, v);
+    return v;
+  }
+  void release() {
+    if (api_->roots_release) api_->roots_release(vm_, mark_);
+  }
+
+ private:
+  const pyl_ApiV1* api_;
+  pyl_vm* vm_;
+  uint32_t mark_;
+};
+
+// ============================================================================
 // IterGuard — 迭代协议双根（迭代器 + 当前元素）
 // ============================================================================
 // 基于 ABI v5 的 getiter / iternext 槽。语义对齐宿主 IterGuard：

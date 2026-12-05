@@ -726,6 +726,20 @@ static void x_unpin(pyl_vm* v, int handle) {
   if (handle < 0) return;
   gc_unpin(as_vm(v), (uint32_t)handle);
 }
+// v7 表尾追加：RootFrame 作用域。release 只回退到 mark（不允许越过当前 roots_n）。
+static uint32_t x_roots_mark(pyl_vm* v) {
+  return as_vm(v).co->roots_n;
+}
+static void x_roots_release(pyl_vm* v, uint32_t mark) {
+  Coroutine* co = as_vm(v).co;
+#ifdef PYLUA_APICHECK
+  if (mark > co->roots_n) {
+    fprintf(stderr, "[apicheck] roots_release: mark %u > roots_n %u\n", mark, co->roots_n);
+    abort();
+  }
+#endif
+  if (mark <= co->roots_n) co->roots_n = mark;
+}
 
 // —— v4：per-VM 插件私有状态
 static void* x_vm_state_get(pyl_vm* v, const void* key) {
@@ -835,6 +849,8 @@ const pyl_ApiV1 pyl_ext_api_v1 = {
     x_aio_watch_cb,
     // v7：精确根 safepoint 轮询
     x_gc_poll,
+    // v7 同版本表尾追加：RootFrame 作用域
+    x_roots_mark, x_roots_release,
 };
 
 // ---- loadlib(path, symbol) 内建 ----

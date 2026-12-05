@@ -402,13 +402,10 @@ static pyl_value f_make_buffer(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   if (!b->data) { free(b); api->raise(vm, "make_buffer: out of memory"); }
   b->size = (uint32_t)sz;
   pyl_value box = ct_new_obj_protected(api, vm, &g_buf_hooks, b, ct_buf_free, b);
-  int hb = api->pin(vm, box);  // 盒跨 new_list/返回值列表构造
+  // box → new_list → list_push 之间只有分配、无 GC 安全点：建出即入结果列表
   pyl_value out = api->new_list(vm);  // 零间隙交付（规则 a）
-  int hp = api->pin(vm, out);
   api->list_push(vm, out, box);
   api->list_push(vm, out, api->new_int_u64(vm, (uint64_t)(uintptr_t)b->data));
-  api->unpin(vm, hp);
-  api->unpin(vm, hb);
   return out;
 }
 
@@ -465,6 +462,7 @@ static pyl_value f_make_struct(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   }
   // 先把 offsets 脚本列表建好并释放 C 侧 offs：此后 new_object/new_list 的任何 OOM 长跳
   // 都不再持有 malloc（t/elements 由建盒失败的 ct_type_free 钩子释放）。
+  uint32_t rf = api->roots_mark ? api->roots_mark(vm) : 0;
   pyl_value ol = api->new_list(vm);
   int hol = api->pin(vm, ol);
   for (int64_t i = 0; i < n; i++) {
@@ -484,17 +482,15 @@ static pyl_value f_make_struct(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   }
   free(offs);
   pyl_value box = ct_new_obj_protected(api, vm, &g_type_hooks, t, ct_type_free, t);  // 此后 t 归盒子（free 钩子释放）
-  int hb = api->pin(vm, box);
+  // box → new_list → list_push 之间只有分配、无 GC 安全点：建出即入结果列表
   pyl_value out = api->new_list(vm);
-  int hp = api->pin(vm, out);
   api->list_push(vm, out, box);
   api->list_push(vm, out, api->new_int_u64(vm, (uint64_t)(uintptr_t)t));
   api->list_push(vm, out, api->new_int(vm, (int64_t)t->ft.size));
   api->list_push(vm, out, api->new_int(vm, (int64_t)t->ft.alignment));
-  api->list_push(vm, out, ol);  // ol 经 out（pinned）持根；push 间规则 a 兜底
-  api->unpin(vm, hp);
-  api->unpin(vm, hb);
-  api->unpin(vm, hol);
+  api->list_push(vm, out, ol);  // ol 经 out 持根
+  if (api->roots_release) api->roots_release(vm, rf);
+  else api->unpin(vm, hol);
   return out;
 }
 
@@ -628,6 +624,7 @@ static pyl_value f_getfields_many(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   if (stride <= 0) api->raise(vm, "getfields_many: bad stride");
   if (n < 0 || n > (1 << 20)) api->raise(vm, "getfields_many: bad n");
   unsigned char* base = (unsigned char*)(uintptr_t)addr;
+  uint32_t rf = api->roots_mark ? api->roots_mark(vm) : 0;
   pyl_value out = api->new_list(vm);
   int hp = api->pin(vm, out);  // 批量读跨 gc_poll
   for (int64_t i = 0; i < n; i++) {
@@ -651,7 +648,8 @@ static pyl_value f_getfields_many(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
       default: api->raise(vm, "getfields_many: bad kind %lld", (long long)kind);
     }
   }
-  api->unpin(vm, hp);
+  if (api->roots_release) api->roots_release(vm, rf);
+  else api->unpin(vm, hp);
   return out;
 }
 
@@ -723,18 +721,16 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                              (long long)na, (long long)nt);
   if (nt > 64) api->raise(vm, "call_function: too many arguments (max 64)");
   uint32_t n = (uint32_t)nt;
+  uint32_t rf = api->roots_mark ? api->roots_mark(vm) : 0;
 
   ffi_type* at[65];
   void* av[65];
   int64_t ks[64];
   pyl_value argvs[64];
-  int apins[64];                       // argvs 临时根句柄：自定义序列 __getitem__ 可触发 GC
-  int napins = 0;
   unsigned char scratch[64][16];        // 每参编组暂存（16B 足容纳最大标量）
   unsigned char* cp_copies[64];         // char_p 实参的 C 拷贝（调用后释放）
   int ncp = 0;
-#define CT_CALL_UNPIN() do { for (int j = napins - 1; j >= 0; j--) api->unpin(vm, apins[j]); \
-                             napins = 0; } while (0)
+#define CT_CALL_UNPIN() do { if (api->roots_release) api->roots_release(vm, rf); } while (0)
 #define CT_CALL_FAIL(...) do { CT_CALL_UNPIN(); for (int j = 0; j < ncp; j++) free(cp_copies[j]); \
                                api->raise(vm, __VA_ARGS__); } while (0)
 #define CT_CALL_ARG_FAIL(...) do { CT_CALL_UNPIN(); for (int j = 0; j < ncp; j++) free(cp_copies[j]); \
@@ -755,7 +751,7 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     av[i] = NULL;
     argvs[i] = api->getitem(vm, args_list, api->new_int(vm, (int64_t)i), &err);
     if (err) CT_CALL_FAIL("call_function: args read failed");
-    apins[napins++] = api->pin(vm, argvs[i]);  // 后续 __getitem__ 分配可触发 GC：已取得的实参须挂根
+    api->pin(vm, argvs[i]);  // 后续 __getitem__ 分配可触发 GC；整组由 rf 一次释放
   }
 
   // 两趟编组：第一趟只做标量实参（转换助手 ct_arg_float / ct_store_int 自己会抛错——此时还没有任何拷贝可漏）
@@ -870,13 +866,10 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     ffi_call(&cif, (void (*)(void))(uintptr_t)faddr, b->data, av);
     for (int j = 0; j < ncp; j++) free(cp_copies[j]);
     pyl_value box = ct_new_obj_protected(api, vm, &g_buf_hooks, b, ct_buf_free, b);
-    int hb = api->pin(vm, box);
+    // box → new_list → list_push 之间只有分配、无 GC 安全点
     out = api->new_list(vm);
-    int hp = api->pin(vm, out);
     api->list_push(vm, out, box);
     api->list_push(vm, out, api->new_int_u64(vm, (uint64_t)(uintptr_t)b->data));
-    api->unpin(vm, hp);
-    api->unpin(vm, hb);
     return out;
   }
 
@@ -939,13 +932,10 @@ static pyl_value f_make_bytes_box(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   b->data[n] = 0;
   b->size = (uint32_t)n;
   pyl_value box = ct_new_obj_protected(api, vm, &g_buf_hooks, b, ct_buf_free, b);
-  int hb = api->pin(vm, box);
+  // box → new_list → list_push 之间只有分配、无 GC 安全点
   pyl_value out = api->new_list(vm);
-  int hp = api->pin(vm, out);
   api->list_push(vm, out, box);
   api->list_push(vm, out, api->new_int_u64(vm, (uint64_t)(uintptr_t)b->data));
-  api->unpin(vm, hp);
-  api->unpin(vm, hb);
   return out;
 }
 
@@ -1017,13 +1007,13 @@ typedef struct {
 } CtCloRunCtx;
 static int ct_clo_run_protected(pyl_vm* vm, void* ud) {
   CtCloRunCtx* x = (CtCloRunCtx*)ud;
-  int hb = x->c->api->pin(vm, x->c->box);  // 本盒在回调期间不可回收
-  int hc = x->c->api->pin(vm, x->c->callable);
-  int hw = x->c->api->pin(vm, x->c->wrapper);
+  const pyl_ApiV1* api = x->c->api;
+  uint32_t rf = api->roots_mark ? api->roots_mark(vm) : 0;
+  api->pin(vm, x->c->box);       // 本盒在回调期间不可回收
+  api->pin(vm, x->c->callable);
+  api->pin(vm, x->c->wrapper);
   ct_clo_run(x->c, x->ret, x->args);
-  x->c->api->unpin(vm, hw);
-  x->c->api->unpin(vm, hc);
-  x->c->api->unpin(vm, hb);
+  if (api->roots_release) api->roots_release(vm, rf);
   return 0;
 }
 
@@ -1051,8 +1041,11 @@ static void ct_clo_bind(ffi_cif* cif, void* ret, void** args, void* ud) {
 static void ct_clo_run(CtClo* c, void* ret, void** args) {
   const pyl_ApiV1* api = c->api;
   pyl_vm* vm = c->vm;
+  uint32_t rf = api->roots_mark ? api->roots_mark(vm) : 0;
   pyl_value raw = api->new_list(vm);
   int hp = api->pin(vm, raw);
+#define CT_CLO_RELEASE() do { if (api->roots_release) api->roots_release(vm, rf); \
+                               else api->unpin(vm, hp); } while (0)
   for (int32_t i = 0; i < c->nfixed_specs; i++) {
     int64_t k = c->aspecs[i];
     void* p = args[i];
@@ -1069,13 +1062,10 @@ static void ct_clo_run(CtClo* c, void* ret, void** args) {
           memset(b->data + sz, 0, 8);
           b->size = (uint32_t)sz;
           pyl_value box = ct_new_obj_protected(api, vm, &g_buf_hooks, b, ct_buf_free, b);
-          int hb = api->pin(vm, box);
+          // box → pair → raw 之间只有分配、无 GC 安全点
           pyl_value pair = api->new_list(vm);
-          int pp = api->pin(vm, pair);
           api->list_push(vm, pair, box);
           api->list_push(vm, pair, api->new_int_u64(vm, (uint64_t)(uintptr_t)b->data));
-          api->unpin(vm, pp);
-          api->unpin(vm, hb);
           v = pair;
         } else {
           free(b);
@@ -1127,7 +1117,7 @@ static void ct_clo_run(CtClo* c, void* ret, void** args) {
   int err = 0;
   pyl_value out = api->pcall(vm, c->wrapper, cargs, 2, &err);
   if (err) {
-    api->unpin(vm, hp);
+    CT_CLO_RELEASE();
     // 诊断可开（PYLUA_CTYPES_VERBOSE=1）；缺省静默——suite 比较 2>&1 合流不被污染
     if (getenv("PYLUA_CTYPES_VERBOSE"))
       fprintf(stderr, "ctypes: exception in callback — returning zero\n");
@@ -1135,10 +1125,10 @@ static void ct_clo_run(CtClo* c, void* ret, void** args) {
     return;
   }
   // 返回值按 rspec 写回
-  if (c->rspec == K_VOID) { api->unpin(vm, hp); return; }
+  if (c->rspec == K_VOID) { CT_CLO_RELEASE(); return; }
   if (c->rspec >= CT_TYPE_ADDR_MIN) {
     CtType* t = (CtType*)(uintptr_t)c->rspec;
-    api->unpin(vm, hp);
+    CT_CLO_RELEASE();
     int ho = api->pin(vm, out);  // 返回列表跨 getitem 分配窗（GC 可收走）
     if (api->type(vm, out) == PYL_T_LIST) {  // [box, addr]
       int e2 = 0;
@@ -1156,7 +1146,7 @@ static void ct_clo_run(CtClo* c, void* ret, void** args) {
     api->unpin(vm, ho);
     return;
   }
-  api->unpin(vm, hp);
+  CT_CLO_RELEASE();
   if (c->rspec == K_F32) {
     int ok2 = 0;
     double d = api->as_float(vm, out, &ok2);
@@ -1194,6 +1184,7 @@ static void ct_clo_run(CtClo* c, void* ret, void** args) {
     }
   }
 }
+#undef CT_CLO_RELEASE
 
 // 闭包根表登记：new_int/new_list/list_push/setitem 的 OOM longjmp 会漏掉刚建的
 // CtClo+ffi_closure，放进受保护调用，失败先 ct_clo_free 再重抛。
@@ -1221,9 +1212,9 @@ static int clo_root_cb(pyl_vm* vm, void* ud) {
     }
   }
   pyl_value pair = api->new_list(vm);
-  int hp0 = api->pin(vm, pair);
   api->list_push(vm, pair, r->callable);
   api->list_push(vm, pair, r->wrapper);
+  // pair → setitem/list_push 之间无 GC 安全点；clo_roots 本身是模块根
   if (has_reuse) {
     int e2 = 0;
     api->setitem(vm, clo_roots, api->new_int(vm, (int64_t)reuse_slot), pair, &e2);
@@ -1233,7 +1224,6 @@ static int clo_root_cb(pyl_vm* vm, void* ud) {
     api->list_push(vm, clo_roots, pair);
     c->root_slot = (int32_t)sz;
   }
-  api->unpin(vm, hp0);
   return 0;
 }
 
@@ -1316,13 +1306,10 @@ static pyl_value f_make_closure(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   }
   pyl_value box = ct_new_obj_protected(api, vm, &g_clo_hooks, c, ct_clo_free, c);
   c->box = box;  // 建盒之后、任何回调之前写入（此间无 GC 点可触发回调）
-  int hb = api->pin(vm, box);
+  // box → new_list → list_push 之间只有分配、无 GC 安全点
   pyl_value out = api->new_list(vm);
-  int hp = api->pin(vm, out);
   api->list_push(vm, out, box);
   api->list_push(vm, out, api->new_int_u64(vm, (uint64_t)(uintptr_t)code));
-  api->unpin(vm, hp);
-  api->unpin(vm, hb);
   return out;
 }
 
@@ -1450,13 +1437,10 @@ static pyl_value f_make_wstr_box(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   b->data = (unsigned char*)w;
   b->size = (uint32_t)(((size_t)need + 1) * sizeof(wchar_t));
   pyl_value box = ct_new_obj_protected(api, vm, &g_buf_hooks, b, ct_buf_free, b);
-  int hb = api->pin(vm, box);
+  // box → new_list → list_push 之间只有分配、无 GC 安全点
   pyl_value out = api->new_list(vm);
-  int hp = api->pin(vm, out);
   api->list_push(vm, out, box);
   api->list_push(vm, out, api->new_int_u64(vm, (uint64_t)(uintptr_t)w));
-  api->unpin(vm, hp);
-  api->unpin(vm, hb);
   return out;
 }
 
