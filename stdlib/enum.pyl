@@ -79,7 +79,12 @@ class Enum(metaclass=EnumMeta):
 
     @staticmethod
     def _generate_next_value_(name, start, count, last_values):
-        return count + 1  # auto 起始 1、按已转换成员数递增（CPython 3.12 实测同型）
+        for last in reversed(last_values):  # CPython：最后一个可加一的值 +1，否则 start
+            try:
+                return last + 1
+            except TypeError:
+                pass
+        return start
 
     @classmethod
     def _missing_(cls, value):
@@ -111,10 +116,9 @@ class Enum(metaclass=EnumMeta):
             if type(v).__name__ == 'property' or isinstance(v, type) or callable(v):
                 continue
             names.append(k)
-        if names:
-            for base in cls.__mro__[1:]:
-                if getattr(base, '_member_names_', None):
-                    raise TypeError('Cannot extend enumerations')
+        for base in cls.__mro__[1:]:  # 任何带成员的基类都禁止扩展（与 names 是否为空无关）
+            if getattr(base, '_member_names_', None):
+                raise TypeError('Cannot extend enumerations')
         cls._member_names_ = []
         cls._member_map_ = {}
         cls._value2member_map_ = {}
@@ -147,7 +151,7 @@ class IntEnum(Enum):
     # int 兼容层（非 int 载荷——dunder 补齐；比较/算术转 _value_，与 CPython IntEnum 同结果）
     @staticmethod
     def _generate_next_value_(name, start, count, last_values):
-        return count + 1
+        return Enum._generate_next_value_(name, start, count, last_values)
 
     def __str__(self):
         return str(self._value_)  # CPython 3.12：IntEnum str = int str
@@ -263,7 +267,12 @@ class StrEnum(Enum):
 class Flag(Enum):
     @staticmethod
     def _generate_next_value_(name, start, count, last_values):
-        return 2 ** count  # 位标志 auto = 2 的幂（1,2,4…——CPython 3.11+ 同）
+        last = 0
+        for v in reversed(last_values):
+            if isinstance(v, int):
+                last = v
+                break
+        return 1 << last.bit_length() if last else 1  # 位标志 auto = 2**(最高位+1)
 
     def __bool__(self):
         return bool(self._value_)  # 零值复合假（CPython F(0) 同）

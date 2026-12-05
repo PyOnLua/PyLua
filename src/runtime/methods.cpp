@@ -1949,10 +1949,11 @@ static Value m_dv_isdisjoint(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value m_gen_send(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!(v_is_ptr(MSELF) && v_ptr(MSELF)->tt == T_COROUTINE))
     pyl_error(vm, EXC_TYPE, "send: expected generator");
+  Coroutine* co = (Coroutine*)v_ptr(MSELF);
   bool err;
-  Value r = pyl_resume(vm, (Coroutine*)v_ptr(MSELF), MNARG(1) ? MARG(1) : VAL_NONE, &err);
+  Value r = pyl_resume(vm, co, MNARG(1) ? MARG(1) : VAL_NONE, &err);
   if (err) pyl_throw(vm, r);
-  return r;
+  return r;  // 本仓生成器协议：耗尽时返回 return 值（yield from 代码生成依赖此约定）
 }
 // GC 终结：对挂起生成器执行 close（finally/GeneratorExit）。
 // 由 gc_drain_finalizers 在 freeze 窗内调用；构造/恢复期异常一律吞掉（CPython ignored 口径），
@@ -2021,7 +2022,7 @@ static Value m_gen_throw(VM& vm, uint32_t args_base, int nargs, Dict*) {
   bool errored;
   Value r = pyl_resume(vm, co, VAL_NONE, &errored);
   if (errored) pyl_throw(vm, r);
-  return r;
+  return r;  // 耗尽时返回 return 值；调用方用 __co_alive 判定是否已结束
 }
 
 // ---------------- set ----

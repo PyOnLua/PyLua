@@ -1,0 +1,24 @@
+# 644_generator_throw — throw 后生成器 return 必须抛 StopIteration；再次 yield 则返回产出值。
+def g():
+    try:
+        yield 1
+    except ValueError:
+        return
+
+
+x = g()
+print(next(x))
+x.throw(ValueError('e'))
+print('dead', not __co_alive(x))
+
+
+def h():
+    try:
+        yield 1
+    except ValueError:
+        yield 2
+
+
+y = h()
+next(y)
+print(y.throw(ValueError('e')))

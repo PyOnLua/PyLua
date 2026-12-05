@@ -57,6 +57,12 @@ def dataclass(cls):
     cls.__dataclass_fields__ = fields
     cls.__match_args__ = tuple(fields)   # match 位置模式：字段序即位置序
     _nm = cls.__name__
+    for f in fields:  # CPython：可变类属性默认值在装饰期即拒绝（否则所有实例共享同一对象）
+        if f in cls.__dict__:
+            dv = cls.__dict__[f]
+            if not isinstance(dv, field) and isinstance(dv, (list, dict, set)):
+                raise ValueError(_nm + '.' + f + ': mutable default of type ' +
+                                 type(dv).__name__ + ' is not allowed: use default_factory')
 
     def __init__(self, *args, **kw):
         if len(args) > len(fields):
@@ -114,6 +120,8 @@ def dataclass(cls):
         cls.__repr__ = __repr__
     if '__eq__' not in cls.__dict__:
         cls.__eq__ = __eq__
+        if '__hash__' not in cls.__dict__:
+            cls.__hash__ = None  # eq 但未显式定义 hash：不可哈希（CPython dataclass 同）
     cls.__json__ = __json__
     cls.to_json = to_json
     cls.from_json = classmethod(_cls_from_json)
