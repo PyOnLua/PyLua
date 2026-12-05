@@ -3415,6 +3415,7 @@ static Value method_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) 
     pyl_error(vm, EXC_TYPE, "descriptor '%s' of '%s' object is not bound", nm, payload_owner(vm, kind));
   PinGuard pi(vm, self);
   vm.co->stack[args_base] = p;
+  GcNativeBlock nb(vm);  // native 执行期禁止搬迁
   return ((Native*)v_ptr(mv))->fn(vm, args_base, nargs, kw);
 }
 

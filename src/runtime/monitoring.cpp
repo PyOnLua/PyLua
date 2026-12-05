@@ -676,6 +676,7 @@ struct MonNativeCall {
 };
 static void mon_native_shim(VM& vm, void* ud) {
   MonNativeCall* c = (MonNativeCall*)ud;
+  GcNativeBlock nb(vm);  // native 执行期禁止搬迁
   c->result = c->fn(vm, c->args_base, c->nargs, c->kw);
 }
 Value mon_native_call(VM& vm, NativeFn fn, uint32_t args_base, int nargs, Dict* kw,

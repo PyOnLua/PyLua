@@ -4015,8 +4015,10 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   // 方法表（内容在各 methods/stdlib 文件填充）
   for (int k = 0; k < PK_MAX; k++) vm->method_tables[k] = pyl_new_dict(*vm);
   rt_register_core(*vm);
-  vm->gc.freeze--;
+  // 引导期全程冻结 GC：避免把 Type/Module 等非移动对象提前晋升 OLD，而它们的
+  // dict/globals 仍是 movable nursery 对象（OLD→nursery 边未登记，首次搬迁即悬垂）。
   vm_bootstrap(*vm);  // 方法表 + 标准库 + prelude（异常类层级）
+  vm->gc.freeze--;
   return vm;
 }
 

@@ -991,7 +991,10 @@ static void invoke_ext_cb(VM& vm, pyl_cfun_t fn, void* user, pyl_value payload,
     pyl_throw(vm, vm.err);
   }
   vm.ext_roots_floor = entry_roots_n;
-  fn(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, ab, 1, nullptr, user);
+  {
+    GcNativeBlock nb(vm);  // 插件回调执行期禁止搬迁
+    fn(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, ab, 1, nullptr, user);
+  }
   vm.recover = saved;
   vm.ext_roots_floor = save_floor;
   vm.ext_self = save_self;
