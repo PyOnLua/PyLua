@@ -581,6 +581,11 @@ struct SerDec {
         i++;
         // 用 GC 容器收集（旧 std::vector 在 dec 抛错 longjmp 时析构被跳过 → 泄漏）
         List* l = pyl_new_list(vm);
+        PinGuard p(vm, v_ptrv(l));  // 子元素递归期间保活（ABI v7：分配不自动入根）
+        while (peek() != 'e') {
+          Value x = dec(classes);
+          list_push(vm, l, x);
+        }
         i++;
         r = v_ptrv(pyl_new_tuple(vm, l->items, l->size));
         break;
