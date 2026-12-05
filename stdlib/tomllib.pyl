@@ -154,12 +154,16 @@ class _Parser:
             if v is None:
                 v = {}
                 d[key] = v
+            elif not isinstance(v, dict):
+                self.error('Cannot overwrite a value with a table')
             d = v
         last = keys[-1]
         arr = d.get(last)
         if arr is None:
             arr = []
             d[last] = arr
+        elif not isinstance(arr, list):
+            self.error('Cannot overwrite a value with an array table')
         arr.append({})
         return arr[-1]
 

@@ -349,6 +349,15 @@ class ArgumentParser:
             if not only_pos and tok.startswith('-') and len(tok) > 1 \
                     and not _is_negative_number(tok):
                 if tok not in self._opts_by_name:
+                    # 短选项附加值：-ovalue / -o=value（CPython 支持）
+                    if len(tok) > 2:
+                        a2 = self._opts_by_name.get(tok[:2], None)
+                        if a2 is not None and a2.takes_value():
+                            val = tok[2:]
+                            if val.startswith('='):
+                                val = val[1:]
+                            i = self._handle_option(ns, a2, argv, i, val)
+                            continue
                     # 短串聚类（-vvv/-abc）：全部字符须为已注册的无值短选项
                     clustered = len(tok) > 2
                     if clustered:

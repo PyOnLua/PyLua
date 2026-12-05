@@ -1,0 +1,34 @@
+# 633_stdlib_io_log_argparse — TextIOWrapper.seek、logging 宽度格式、-ovalue、tomllib 类型、strptime 月长。
+import argparse
+import io
+import logging
+import time
+import tomllib
+
+p = 'build/tmp/633_text.txt'
+with open(p, 'w') as f:
+    f.write('a\nb\n')
+f = io.open(p, 'r')
+print(repr(f.read()))
+f.seek(0)
+print(repr(f.read()))
+f.close()
+
+r = logging.LogRecord('n', logging.INFO, 'p.py', 1, 'hi', (), None)
+print(logging.Formatter('%(levelname)-8s %(message)s').format(r))
+
+ap = argparse.ArgumentParser(prog='t')
+ap.add_argument('-o')
+print(ap.parse_args(['-ovalue']).o)
+
+try:
+    tomllib.loads('a = 1\n[[a]]')
+    print('toml no-error')
+except tomllib.TOMLDecodeError:
+    print('toml TOMLDecodeError')
+
+try:
+    time.strptime('2023-02-31', '%Y-%m-%d')
+    print('time no-error')
+except ValueError:
+    print('time ValueError')

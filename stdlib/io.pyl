@@ -479,7 +479,10 @@ class TextIOWrapper(TextIOBase):
 
     def seek(self, pos, whence=0):
         self._chk()
-        return self.buffer.seek(pos, whence)
+        r = self.buffer.seek(pos, whence)
+        self._buf = ''    # 丢弃解码缓冲/EOF：seek(0) 后必须能重新读到内容
+        self._eof = False
+        return r
 
     def tell(self):
         self._chk()
