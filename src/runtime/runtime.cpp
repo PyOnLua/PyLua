@@ -967,7 +967,7 @@ static Value n_divmod(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Value q = pyl_arith(vm, OP_IDIV, ARG(0), ARG(1));
   PinGuard pq(vm, q);
   Value m = pyl_arith(vm, OP_MOD, ARG(0), ARG(1));
-  Value r[2] = {q, m};
+  Value r[2] = {pq.get(), m};  // __mod__ 里的 GC 可能搬迁已算好的商
   return v_ptrv(pyl_new_tuple(vm, r, 2));
 }
 

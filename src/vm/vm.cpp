@@ -2302,7 +2302,6 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw, uint32_t
         in->host = nullptr;
         in->host_type = nullptr;
         instv = v_ptrv(in);
-        instv = v_ptrv(in);
         co->stack[func_idx] = instv;
       }
       Value init = type_find_attr(vm, t, pyl_rstr(vm, RID_INIT));
@@ -3192,6 +3191,7 @@ enter_loop:;
         // 下方 IC 回填还要解引用裸 in —— 钉住接收者与值直到本指令结束。
         PinGuard po(vm, obj), pv(vm, val);
         pyl_setattr(vm, obj, name, val);  // 慢路径（__setattr__ 钩子 / property setter / 新键插入）
+        in = (Instance*)v_ptr(po.get());  // 钩子里的 GC 可能搬迁接收者
         if (!in->attrs && !vm.gc.shape_off) {
           // shape 快速模式回填：当前布局含该名且无数据描述符/自定义钩子 → kind6 槽直写
           Value ta = type_find_attr(vm, in->type, name);
