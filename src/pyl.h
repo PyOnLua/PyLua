@@ -180,7 +180,7 @@ enum TypeTag : uint8_t {
   T_COUNT
 };
 
-struct GCObject { GCObject* next; uint32_t size; uint8_t tt; uint16_t marked; };
+struct GCObject { GCObject* next; uint32_t size; uint8_t tt; uint16_t marked; uint64_t uid; };
 
 struct Str       { GCObject h; uint32_t hash; uint32_t len; char data[]; };
 // 字节串：Str 同型布局（无 NUL 终止）。
@@ -601,6 +601,7 @@ struct GC {
   GCObject* objects;             // 全部对象链：幼年前缀 + 老年代后缀
   GCObject* young_last;          // 幼年前缀的最后一个对象；无幼年 = nullptr
   GCObject* old_head;            // 老年代段首；无老年代 = nullptr（幼年前缀的 next 指向它）
+  uint64_t next_uid;             // 稳定身份号（id()/identity hash）：单调递增，跨搬迁不变
   // ---- semispace 复制式年轻代（可搬对象专用；不可搬对象仍走 young 前缀 mark-sweep）----
   uint8_t* nrs[2];               // 两片 semispace（懒分配；alloc_fn 托管）
   size_t nrs_cap;                // 每片容量（字节）

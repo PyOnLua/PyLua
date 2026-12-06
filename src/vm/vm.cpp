@@ -2302,6 +2302,7 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw, uint32_t
         in->host = nullptr;
         in->host_type = nullptr;
         instv = v_ptrv(in);
+        instv = v_ptrv(in);
         co->stack[func_idx] = instv;
       }
       Value init = type_find_attr(vm, t, pyl_rstr(vm, RID_INIT));

@@ -1,0 +1,23 @@
+# T_INSTANCE 搬迁：实例复制后 shape/槽数组随对象走；id()/identity hash 用稳定身份号，
+# 跨 gc.collect 不变（对象死亡后身份号不复用）。
+import gc
+
+class P:
+    def __init__(self, v):
+        self.v = v
+        self.items = [v, v + 1]
+
+p = P(7)
+i = id(p)
+h = hash(p)
+gc.collect()
+assert id(p) == i
+assert hash(p) == h
+assert p.v == 7 and p.items == [7, 8]
+assert p.__dict__ == {'v': 7, 'items': [7, 8]}
+
+# 同一实例经不同引用（容器别名）在搬迁后仍是同一对象
+box = [p]
+gc.collect()
+assert box[0] is p and box[0].v == 7
+print('instance-move OK')

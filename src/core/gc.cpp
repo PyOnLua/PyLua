@@ -108,6 +108,7 @@ static GCObject* gc_alloc_old_nothrow(VM& vm, TypeTag tt, size_t size) {
   o->size = (uint32_t)size;
   o->tt = (uint8_t)tt;
   o->marked = (uint16_t)(g_white(vm) | AGE_OLD);
+  o->uid = ++g.next_uid;
   return o;
 }
 // 复制 from-space 对象：AGE_SURVIVAL 或晋升上下文 → 老年代；否则 → to-space。
@@ -850,20 +851,80 @@ static void gc_clear_revived_weakrefs(VM& vm, bool minor) {
   }
 }
 
-// __del__ 终结预扫（propagate 后 sweep 前，与 gc_clear_weakrefs 同位）。
-static void gc_prepare_finalizers(VM& vm, bool minor) {
+// 复活一个即将被判死的值（弱引用 referent / 终结器实例）。搬迁式年轻代里"只标灰"
+// 不够：from-space 对象即使变黑也会在 nursery 收口时被释放，必须复制到 to-space/老年代。
+// 返回存活后的新 Value；非指针/非幼年返回原值并标灰。
+static Value gc_resurrect_value(VM& vm, Value v) {
+  if (!v_is_ptr(v)) return v;
+  GCObject* o = v_ptr(v);
+  if (vm.gc.in_minor && gc_in_nursery_from(vm, o) && vm.gc.copy_allowed)
+    return v_ptrv(gc_copy_nursery(vm, o));
+  mark_obj_gray(vm, o);
+  return v;
+}
+
+// 只需在 nursery 收口前抢救"可搬且带 __del__"的实例：非移动幼年/老年代由随后的
+// major 预扫处理（提前加入会改变 __del__/close 的兑现时机，破坏生成器回收语义）。
+static void gc_prepare_finalizers_nursery(VM& vm) {
   GC& g = vm.gc;
+  if (!g.nrs[0]) return;
   bool resurrected = false;
-  for (GCObject* o = g.objects; o && (!minor || !gc_is_old(o)); o = o->next) {
-    if (!gc_is_dying(vm, o, minor)) continue;
+  uint8_t* p = g.nrs[g.nrs_active];
+  uint8_t* end = p + g.nrs_used[g.nrs_active];
+  while (p < end) {
+    GCObject* o = (GCObject*)p;
+    uint32_t sz = o->size;
+    if (sz < sizeof(GCObject)) break;
+    p += ((size_t)sz + 15u) & ~(size_t)15u;
+    if (o->marked & GC_FORWARDED) continue;
+    if (!g_gc_movable[o->tt]) continue;      // 非移动类型交给 major 预扫
+    if (!gc_is_dying(vm, o, true)) continue;
     if (!gc_obj_finalize_candidate(vm, o)) continue;
-    // 入队与 FINALIZED 位配对：入队成功才置位（置了位却没入队=该实例永不终结）。
-    if (finals_push(vm, v_ptrv(o))) o->marked |= GC_FINALIZED;
-    mark_obj_gray(vm, o);
+    bool pushed = finals_push(vm, v_ptrv(o));
+    if (pushed) o->marked |= GC_FINALIZED;
+    Value nv = gc_resurrect_value(vm, v_ptrv(o));
+    if (pushed) g.finals[g.finals_n - 1] = nv;
     resurrected = true;
   }
   if (resurrected) {
-    propagate_all(vm, minor);
+    propagate_all(vm, false);
+    gc_clear_revived_weakrefs(vm, true);
+  }
+}
+
+// __del__ 终结预扫（propagate 后 sweep 前，与 gc_clear_weakrefs 同位）。
+// 注意：可搬幼年对象走 semispace，不在 objects 链上——minor 阶段必须额外扫 from-space，
+// 否则它们的 __del__ 永远发现不了（nursery 收口会直接释放其 payload）。
+static void gc_prepare_finalizers(VM& vm, bool minor) {
+  GC& g = vm.gc;
+  bool resurrected = false;
+  auto consider = [&](GCObject* o) {
+    if (o->marked & GC_FORWARDED) return;  // 已复制：存活
+    if (!gc_is_dying(vm, o, minor)) return;
+    if (!gc_obj_finalize_candidate(vm, o)) return;
+    // 入队与 FINALIZED 位配对：入队成功才置位（置了位却没入队=该实例永不终结）。
+    bool pushed = finals_push(vm, v_ptrv(o));
+    if (pushed) o->marked |= GC_FINALIZED;
+    Value nv = gc_resurrect_value(vm, v_ptrv(o));
+    if (pushed) g.finals[g.finals_n - 1] = nv;  // 队列持有搬迁后的地址
+    resurrected = true;
+  };
+  for (GCObject* o = g.objects; o && (!minor || !gc_is_old(o)); o = o->next) consider(o);
+  if (minor && g.nrs[0]) {  // semispace from-space 驻留者
+    uint8_t* p = g.nrs[g.nrs_active];
+    uint8_t* end = p + g.nrs_used[g.nrs_active];
+    while (p < end) {
+      GCObject* o = (GCObject*)p;
+      uint32_t sz = o->size;
+      if (sz < sizeof(GCObject)) break;
+      p += ((size_t)sz + 15u) & ~(size_t)15u;
+      consider(o);
+    }
+  }
+  if (resurrected) {
+    // 复活对象可能被晋升为 OLD：必须完整遍历其子图（minor_skip_old=false），
+    // 否则 GC_COPY_PROMOTE 的幼年子对象不会复制、from-space 收口后即悬垂。
+    propagate_all(vm, false);
     gc_clear_revived_weakrefs(vm, minor);  // 复活子图里的弱引用：referent 仍将死者清空
   }
 }
@@ -1160,6 +1221,18 @@ static void gc_detach_dead_memviews(VM& vm) {
     if (o->tt == T_MEMVIEW) fix((MemView*)o);
 }
 
+// 弱引用 referent 的搬迁修正：WeakRef.trav 有意不追 referent（弱语义），所以复制后
+// 必须按转发表把指到 from-space 的 referent 改到新地址，否则 r() 会返回悬垂值。
+static void gc_fix_weakref_referents(VM& vm) {
+  if (!vm.gc.nrs[0]) return;
+  for (WeakRef* w = vm.weak_head; w; w = w->next) {
+    if (!v_is_ptr(w->referent)) continue;
+    GCObject* r = v_ptr(w->referent);
+    if (gc_in_nursery_from(vm, r) && (r->marked & GC_FORWARDED))
+      w->referent = v_ptrv((GCObject*)r->next);
+  }
+}
+
 // from-space 收尾：释放未转发对象的 payload，交换 semispace，重置 to-space 幸存者头。
 static void gc_nursery_finish(VM& vm) {
   GC& g = vm.gc;
@@ -1374,6 +1447,10 @@ static void gc_minor_impl(VM& vm, bool full) {
     // 整程：只做 nursery 收口，不在这里 sweep 幼年。幼年对象交随后 major 的全量标记/清扫，
     // 避免“minor 依赖记忆集”在全量入口误收未登记的 OLD→幼年边。
     if (g.copy_allowed) {
+      gc_fix_weakref_referents(vm);
+      // 幼年可搬实例必须在 nursery 收口前复活/入队：收口会释放 from-space 的 payload
+      gc_prepare_finalizers_nursery(vm);
+      gc_clear_weakrefs(vm, true);
       gc_detach_dead_memviews(vm);
       gc_nursery_finish(vm);
     } else {
@@ -1388,6 +1465,7 @@ static void gc_minor_impl(VM& vm, bool full) {
     return;
   }
   gc_clear_dead_stack_slices(vm);  // Lua ② atomic 死区清写（与 major_atomic 同位）
+  gc_fix_weakref_referents(vm);    // 先按转发表修正存活 referent 的地址，再判死/清空
   gc_clear_weakrefs(vm, true);
   gc_prepare_finalizers(vm, true);
   if (g.copy_allowed) {
@@ -1644,6 +1722,7 @@ void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size) {
         o->size = (uint32_t)size;
         o->tt = (uint8_t)tt;
         o->marked = (uint16_t)(g_white(vm) | AGE_NEW);
+        o->uid = ++g.next_uid;
         g.total_bytes += size;
         g.young_bytes += size;
         g.nrs_bytes += size;
@@ -1682,6 +1761,7 @@ void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size) {
   o->size = (uint32_t)size;
   o->tt = (uint8_t)tt;
   o->marked = g_white(vm) | AGE_NEW;
+  o->uid = ++g.next_uid;
   g.total_bytes += size;
   g.young_bytes += size;
   return o;
@@ -2055,19 +2135,20 @@ void gc_clear_weakrefs(VM& vm, bool minor) {
       continue;
     }
     // 带回调：先入队后清——清了却没入队=回调丢失。
+    uint32_t qidx = vm.weak_pending_n * 2 + 1;
     if (!weak_pending_push(vm, w->callback, ref)) {
-      mark_obj_gray(vm, v_ptr(ref));
+      w->referent = gc_resurrect_value(vm, ref);  // 搬迁式年轻代：复活必须复制
       resurrected = true;
       continue;
     }
     w->referent = VAL_NONE;
-    mark_obj_gray(vm, v_ptr(ref));
+    vm.weak_pending[qidx] = gc_resurrect_value(vm, ref);  // 队列持有搬迁后的地址
     if (v_is_ptr(w->callback)) mark_obj_gray(vm, v_ptr(w->callback));  // (b) cb 同轮标活
     w->callback = VAL_NONE;  // 单次语义（CPython 同）
     resurrected = true;
   }
   if (resurrected) {
-    propagate_all(vm, minor);
+    propagate_all(vm, false);  // 同 gc_prepare_finalizers：复活对象可能 OLD，须完整遍历
     gc_clear_revived_weakrefs(vm, minor);  // 排在本条之前、当时还是垃圾的弱引用：补清
   }
 }
@@ -2205,6 +2286,7 @@ static void gc_register_builtins() {
   gc_set_movable(T_TUPLE, true);
   gc_set_movable(T_LIST, true);
   gc_set_movable(T_SET, true);
+  gc_set_movable(T_INSTANCE, true);
 }
 
 static void gc_ensure_registry() {
