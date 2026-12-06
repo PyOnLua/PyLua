@@ -1442,6 +1442,7 @@ static Value m_dict_pop(VM& vm, uint32_t args_base, int nargs, Dict*) {
   // 定位一次、按当时的下标删：原先 dict_get 取出值后 dict_del重新查找
   int32_t ei = dict_find_index(vm, d, MARG(1));  // 本函数唯一一次用户代码
   if (ei >= 0) {
+    d = as_dict(vm, MSELF, "pop");  // v8：__hash__/__eq__ 可能搬走 self
     Value vv = d->entries[ei].v;
     dict_del_at(vm, d, (uint32_t)ei);
     return vv;
