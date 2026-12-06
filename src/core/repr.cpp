@@ -402,10 +402,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       const pyl_obj_hooks* hk = po->hooks;
       if (hk && PYL_OBJ_HAS(hk, repr) && hk->repr) {  // v5：插件 repr 钩子
         int err = 0;
-        PluginObj* save_self = vm.ext_self;
-        vm.ext_self = po;
-        Value r = hk->repr(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self, &err);
-        vm.ext_self = save_self;
+        Value r = pyl_ext_hook_repr(vm, po, &err);
         if (!err && v_is_ptr(r) && v_ptr(r)->tt == T_STR) return (Str*)v_ptr(r);
       }
       const char* tn = hk && hk->type_name ? hk->type_name

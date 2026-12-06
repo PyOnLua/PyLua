@@ -4048,6 +4048,7 @@ void vm_destroy(VM* vm) {
   // v5：插件类型缓存节点（Type 本体已随 gc_free_all 回收——节点只 free，不解引用）
   pyl_plugin_types_destroy(*vm);
   vm->plugin_mark_head = nullptr;
+  abi_handles_destroy(*vm);  // 插件 free 钩子已跑完；此处只归还句柄表内存
   stack_release(*vm, vm->main_co.stack, vm->main_co.stacksize, vm->main_co.stack_os);
   if (vm->main_co.roots)
     vm->alloc_fn(vm->alloc_ud, vm->main_co.roots, vm->main_co.roots_cap * sizeof(Value), 0);

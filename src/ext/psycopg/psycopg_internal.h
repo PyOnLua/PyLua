@@ -143,6 +143,8 @@ typedef struct PgConn {
   // 脚本回调（notice_handler / notify_handler）：由 mark 钩子枚举、写入后调 barrier
   pyl_value notice_handler;
   pyl_value notify_handler;
+  const pyl_ApiV1* api;     // 持久句柄释放用
+  pyl_vm* vm;
   PgNotice *notice_head, *notice_tail;  // 待投递的通知队列（FIFO）
   int notice_count;
 } PgConn;

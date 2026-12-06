@@ -612,17 +612,19 @@ static pyl_value f_v5_attrs(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int n
 }
 
 // --- mark 对象 MarkBox：self 持脚本值（mark 枚举 + barrier 写屏障） ---
-typedef struct { pyl_value held; int has; } MarkBox;
+typedef struct {
+  pyl_value held;
+  int has;
+  const pyl_ApiV1* api;
+  pyl_vm* vm;
+} MarkBox;
 
 static long long g_mark_created = 0, g_mark_freed = 0;
 static void markbox_free(void* self) {
+  MarkBox* m = (MarkBox*)self;
+  if (m->has && m->api) m->api->handle_release(m->vm, m->held);
   g_mark_freed++;
   free(self);
-}
-static void markbox_mark(pyl_vm* vm, void* self, pyl_mark_fn cb, void* ud) {
-  (void)vm;
-  MarkBox* m = (MarkBox*)self;
-  if (m->has) cb(ud, m->held);
 }
 static pyl_value markbox_set(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                              pyl_kw* kw, void* user) {
@@ -631,7 +633,9 @@ static pyl_value markbox_set(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
   if (nargs != 1) api->raise(vm, "markbox.set expects 1 arg");
   m->held = api->arg(vm, 0);
   m->has = 1;
-  api->barrier(vm, m->held);  // 增量 major 写屏障
+  m->api = api;
+  m->vm = vm;
+  api->handle_retain_slot(vm, &m->held);  // 跨调用保存：临时句柄升级为持久句柄
   return PYL_NONE;
 }
 static pyl_value markbox_get(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
@@ -650,7 +654,7 @@ static pyl_value markbox_getattr(const pyl_ApiV1* api, pyl_vm* vm, void* self,
 static const pyl_obj_hooks g_mark_hooks = {
     sizeof(g_mark_hooks), "v5.Mark",
     markbox_getattr, NULL, markbox_free,
-    0, 0, markbox_mark,
+    0, 0, NULL,
     NULL, NULL, NULL, NULL, NULL, NULL, NULL,
 };
 
@@ -661,6 +665,8 @@ static pyl_value f_v5_mark(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
   if (!m) api->raise(vm, "v5_mark: out of memory");
   m->held = PYL_NONE;
   m->has = 0;
+  m->api = NULL;
+  m->vm = NULL;
   g_mark_created++;
   return api->new_object(vm, &g_mark_hooks, m);
 }
@@ -852,9 +858,11 @@ static pyl_value f_v6_type_name(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 //     同对象兼作 aio_watch_cb 的就绪回调载体 ---
 typedef struct {
   pyl_value cb;
-  int has;  // cb 有效（长期根经 mark 钩子）
+  int has;  // cb 有效（持久句柄）
   int posts;
   int fires;
+  const pyl_ApiV1* api;
+  pyl_vm* vm;
 } PostProbe;
 
 // 就绪回调（循环线程）：arg(0) = token
@@ -912,13 +920,10 @@ static void* post_job_main(void* arg) {
 #endif
 }
 
-static void postprobe_free(void* self) { free(self); }  // 排队回调由宿主按 owner 丢弃
-
-// 长期根：cb 存在 self 里，GC 标记期经 mark 钩子枚举（不再用持久 pin）
-static void postprobe_mark(pyl_vm* vm, void* self, pyl_mark_fn cb, void* ud) {
-  (void)vm;
+static void postprobe_free(void* self) {  // 排队回调由宿主按 owner 丢弃
   PostProbe* p = (PostProbe*)self;
-  if (p->has) cb(ud, p->cb);
+  if (p->has && p->api) p->api->handle_release(p->vm, p->cb);
+  free(self);
 }
 
 static pyl_value postprobe_setcb(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
@@ -928,7 +933,9 @@ static pyl_value postprobe_setcb(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   if (nargs != 1) api->raise(vm, "set_cb expects 1 arg");
   p->cb = api->arg(vm, 0);
   p->has = 1;
-  api->barrier(vm, p->cb);  // 回调在循环线程执行；长期根经 mark 钩子
+  p->api = api;
+  p->vm = vm;
+  api->handle_retain_slot(vm, &p->cb);  // 跨线程回调期间保持有效
   return PYL_NONE;
 }
 
@@ -1015,7 +1022,7 @@ static pyl_value postprobe_getattr(const pyl_ApiV1* api, pyl_vm* vm, void* self,
 
 static const pyl_obj_hooks g_probe_hooks = {
     sizeof(g_probe_hooks), "v6.PostProbe", postprobe_getattr, NULL, postprobe_free,
-    0, 0, postprobe_mark, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+    0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
 };
 
 static pyl_value f_v6_probe(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
@@ -1027,6 +1034,8 @@ static pyl_value f_v6_probe(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   p->has = 0;
   p->posts = 0;
   p->fires = 0;
+  p->api = NULL;
+  p->vm = NULL;
   return api->new_object(vm, &g_probe_hooks, p);
 }
 

@@ -582,6 +582,13 @@ static void traverse_obj(VM& vm, GCObject* o, bool minor_skip_old) {
 static void gc_mark_posts_cb(void* ud, Value* slot) {
   gc_mark_value(*(VM*)ud, slot);
 }
+void gc_mark_abi_handles(VM& vm) {
+  for (uint32_t i = 0; i < vm.abi_temp_n; i++)
+    if (vm.abi_temp[i].v != VAL_NONE) gc_mark_value(vm, &vm.abi_temp[i].v);
+  for (uint32_t i = 0; i < vm.abi_perm_n; i++)
+    if (vm.abi_perm[i].v != VAL_NONE) gc_mark_value(vm, &vm.abi_perm[i].v);
+}
+
 static void gc_mark_roots(VM& vm, bool minor) {
 #ifdef PYL_VM_TRACE
   {
@@ -649,6 +656,8 @@ static void gc_mark_roots(VM& vm, bool minor) {
   // 精确根：main 协程的 HandleScope 根槽。keep 表已删除——分配默认不入根。
   for (uint32_t i = 0; i < vm.main_co.roots_n && i < vm.main_co.roots_cap; i++)
     gc_mark_value(vm, &vm.main_co.roots[i]);
+  // ABI v8 句柄表：插件/宿主可见值的根。搬迁时 gc_mark_value 就地写回 AbiHandle::v。
+  gc_mark_abi_handles(vm);
   // aio_post 跨线程队列：payload 由宿主队列自持有根（锁内纯枚举，回调只置灰）
   pyl_aio_mark_posts(vm, gc_mark_posts_cb, &vm);
 #ifdef PYL_VM_TRACE
@@ -1338,9 +1347,6 @@ static void gc_minor_impl(VM& vm, bool full) {
                     (g.force_move || (g.exec_depth <= 1 && g.native_block == 0))) ? 1 : 0;
   gc_mark_roots(vm, true);
   gc_rescan_coroutines(vm, false);  // 弱枚举：全量 traverse 保栈上幼年值，不标本体（防致盲 atomic 过滤）
-  // v5/v7：带 mark/mark_slots 的 OLD 插件强制重扫——插件 C 侧写入不经写屏障，可能持幼年值。
-  for (PluginObj* po = vm.plugin_mark_head; po; po = po->gc_mark_next)
-    if (gc_is_old((GCObject*)po)) traverse_obj(vm, (GCObject*)po, false);
   // 监控缓存与开放 upvalue 可能以 OLD 形态持有可搬值：每轮强制重扫其槽（不保活，只更新地址）。
   if (vm.mon) traverse_obj(vm, (GCObject*)vm.mon, false);
   for (Upvalue* u = vm.open_upvals; u; u = u->next_open)
@@ -1985,40 +1991,15 @@ static void gc_free_thread(VM&, GCObject* o) {
   pyl_thread_unref(((ThreadH*)o)->tid);
 }
 
-// T_PLUGIN（v5）：标记宿主托管的 type/attrs；插件 C 侧脚本值经 mark 钩子枚举。
-// mark 契约：STW 遍历期只准枚举 pyl_value 并 cb(ud, v)——禁分配/VM api（见 host/pylua_ext.h）。
-static void plugin_mark_cb(void* ud, pyl_value v) {
-  Value slot = (Value)v;
-  gc_mark_value(*(VM*)ud, &slot);
-}
-static void plugin_mark_slots_cb(void* ud, pyl_value* slot) {
-  gc_mark_value(*(VM*)ud, (Value*)slot);
-}
+// T_PLUGIN（v8）：只标记宿主托管的 type/attrs。插件 C 侧脚本值全部是句柄，
+// 句柄表本身是根；不再需要在插件对象上枚举 mark/mark_slots。
 static void gc_trav_plugin(VM& vm, GCObject* o) {
   PluginObj* po = (PluginObj*)o;
   gc_mark_obj(vm, &po->type);
   gc_mark_obj(vm, &po->attrs);
-  const pyl_obj_hooks* hk = po->hooks;
-  if (!hk) return;
-  if (PYL_OBJ_HAS(hk, mark_slots) && hk->mark_slots) {
-    hk->mark_slots((pyl_vm*)(void*)&vm, po->self, plugin_mark_slots_cb, &vm);
-  } else if (PYL_OBJ_HAS(hk, mark) && hk->mark) {
-    hk->mark((pyl_vm*)(void*)&vm, po->self, plugin_mark_cb, &vm);
-  }
 }
 static void gc_free_plugin(VM& vm, GCObject* o) {
   PluginObj* po = (PluginObj*)o;
-  // 从 per-VM 强制重扫链摘除（链只在 new_object 时按 mark/mark_slots 钩子登记）
-  bool has_mark = po->hooks &&
-      ((PYL_OBJ_HAS(po->hooks, mark_slots) && po->hooks->mark_slots) ||
-       (PYL_OBJ_HAS(po->hooks, mark) && po->hooks->mark));
-  if (has_mark) {
-    PluginObj** pp = &vm.plugin_mark_head;
-    while (*pp) {
-      if (*pp == po) { *pp = po->gc_mark_next; break; }
-      pp = &(*pp)->gc_mark_next;
-    }
-  }
   // v6：先摘除该对象的 asyncio 登记/排队回调，再跑插件 free（free 内禁用 VM/api）
   pyl_aio_release_owner(vm, po->self);
   if (po->hooks && po->hooks->free) po->hooks->free(po->self);

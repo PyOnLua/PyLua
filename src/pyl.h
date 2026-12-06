@@ -41,6 +41,9 @@ constexpr uint64_t TAG_PTR    = 0x7FFC;  // 堆对象指针(低48位)
 constexpr uint64_t TAG_INT    = 0x7FFD;  // int48
 constexpr uint64_t TAG_SINGLE = 0x7FFE;  // 单例(低16位枚举)
 constexpr uint64_t TAG_MISC   = 0x7FFF;  // 预留
+// ABI v8：插件/宿主可见的 GC 句柄。0x7FF9 在运行时内部未使用；负载 =
+// [47] 持久/临时 | [46:32] 代际(15) | [31:0] 槽号。句柄表是 GC 根，搬迁时就地更新。
+constexpr uint64_t TAG_HANDLE = 0x7FF9;
 }
 
 // 单例
@@ -379,6 +382,12 @@ struct PluginObj {
   Type* type;
   Dict* attrs;
   PluginObj* gc_mark_next;
+};
+// ABI v8 句柄槽：v 为当前对象地址（GC 搬迁时原地更新）；gen 防陈旧句柄；next_free 串持久空闲链。
+struct AbiHandle {
+  Value v;
+  uint32_t gen;
+  uint32_t next_free;
 };
 // 插件类型缓存节点（malloc；per-VM 链，VM 生命周期内常驻；Type 本体随 GC 回收）
 struct PluginTypeNode {
@@ -808,6 +817,15 @@ struct VM {
   // 设为入口时的 roots_n；roots_release 把 mark 夹紧到该下限，防止插件越权释放宿主根。
   // 单线程 VM：根栈仅 owner 线程读写，无锁、无原子。
   uint32_t ext_roots_floor;
+  // ---- ABI v8 句柄表 ----
+  // 临时句柄是 native/插件入口帧内的栈：入口记 abi_temp_n，返回/长跳落点截断。
+  // 持久句柄独立空闲链，跨调用存活，由插件显式 release（或对象 free 释放）。
+  // 两表都是 GC 根；扫描顺序先临时后持久，搬迁就地写回 AbiHandle::v。
+  AbiHandle* abi_temp; uint32_t abi_temp_n, abi_temp_cap;
+  AbiHandle* abi_perm; uint32_t abi_perm_n, abi_perm_cap, abi_perm_free;
+  uint32_t abi_temp_floor;   // 当前恢复边界（pyl_land_recover 把临时表截到这里）
+  uint32_t abi_roots_n;      // v8 roots_* 兼容计数（句柄本身是根；此计数仅维持旧作用域语义）
+  uint32_t abi_roots_floor;
 };
 
 // ---- 核心 API（对象构造 / 值语义） ----
@@ -827,6 +845,24 @@ void  vm_bootstrap(VM& vm);                    // 方法表 + 标准库 + prelud
 void* gc_alloc(VM& vm, TypeTag tt, size_t size);        // 未根分配：产物必须写入栈槽/HandleScope
 void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size);    // 同 gc_alloc；_tmp 仅表达“立即写回”意图
 void* gc_alloc_old(VM& vm, TypeTag tt, size_t size);    // 非移动老年代出生（长期裸指针缓存对象）
+// ---- ABI v8 句柄（src/runtime/handles.cpp） ----
+// 临时句柄：从 v 造一个当前 native/插件帧拥有的句柄；立即数原样返回。
+pyl_value abi_handle_temp(VM& vm, Value v);
+// 持久句柄：跨调用存活，需 abi_handle_release；v 为对象时分配，否则原样返回。
+pyl_value abi_handle_perm(VM& vm, Value v);
+pyl_value abi_handle_retain(VM& vm, pyl_value h);
+// 解码：句柄校验代际/范围；立即数原样返回；陈旧句柄抛 RuntimeError。
+Value     abi_handle_get(VM& vm, pyl_value h);
+// 把槽里的临时句柄升级为持久句柄（不改立即数/已持久）；返回 1 表示发生升级。
+int       abi_handle_retain_slot(VM& vm, pyl_value* slot);
+void      abi_handle_release(VM& vm, pyl_value h);
+int       abi_handle_same(VM& vm, pyl_value a, pyl_value b);
+uint64_t  abi_handle_identity(VM& vm, pyl_value h);
+// 入口帧：返回当前临时表水位；释放到该水位（含代际推进）。
+uint32_t  abi_frame_mark(VM& vm);
+void      abi_frame_release(VM& vm, uint32_t mark);
+void      abi_handles_destroy(VM& vm);
+void      gc_mark_abi_handles(VM& vm);
 void  gc_barrier_slow(VM& vm, GCObject* holder, GCObject* child);  // 写屏障慢路径
 inline void gc_barrier(VM& vm, GCObject* holder, Value v) {        // 容器写入屏障（内联快判）
   if (!v_is_ptr(v)) return;
@@ -1458,6 +1494,15 @@ void  pyl_plugin_types_destroy(VM& vm);                     // vm_destroy：释�
 void  gc_barrier_value(VM& vm, Value v);                    // 插件 barrier 槽：增量 major 把新值置灰
 // 插件 __call__ 钩子分发：设置/恢复 ext 帧上下文，异常经本地 setjmp 恢复后重抛（vm.cpp precall）
 Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, Dict* kw);
+// ABI v8 钩子桥：内部 Value ↔ 句柄转换、临时帧建立/回收、ext_self 设置/恢复。
+Value pyl_ext_hook_getattr(VM& vm, PluginObj* po, Str* name, int* err);
+int   pyl_ext_hook_setattr(VM& vm, PluginObj* po, Str* name, Value v);
+Value pyl_ext_hook_getitem(VM& vm, PluginObj* po, Value key, int* err);
+int   pyl_ext_hook_contains(VM& vm, PluginObj* po, Value item, int* err);
+int   pyl_ext_hook_iter(VM& vm, PluginObj* po, Value* out);
+int   pyl_ext_hook_next(VM& vm, PluginObj* po, Value* out);
+int64_t pyl_ext_hook_len(VM& vm, PluginObj* po, int* err);
+Value pyl_ext_hook_repr(VM& vm, PluginObj* po, int* err);
 char* pyl_zip_read_entry(VM& vm, const char* zip_path, const char* entry, uint32_t* out_len);
 bool  pyl_zip_locate(VM& vm, const char* zip_path, const char* entry);
 char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry);  // 返回真实路径（malloc）
