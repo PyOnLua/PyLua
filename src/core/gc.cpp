@@ -2286,7 +2286,9 @@ static void gc_register_builtins() {
   gc_set_movable(T_TUPLE, true);
   gc_set_movable(T_LIST, true);
   gc_set_movable(T_SET, true);
-  gc_set_movable(T_INSTANCE, true);
+  // T_INSTANCE 暂缓：495_p0_regress 在高堆压下出现异常 attrs 的 __cause__ 指向已回收实例
+  // （OLD 异常图 → 幼年 cause 的边偶发丢失）。先保持非移动，待定位后再开。
+  // gc_set_movable(T_INSTANCE, true);
   gc_set_movable(T_RANGE, true);
   gc_set_movable(T_SLICE, true);
 }
