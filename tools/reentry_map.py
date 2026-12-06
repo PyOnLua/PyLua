@@ -734,7 +734,6 @@ def check_pins():
 # fail-closed：清单里的函数若已不含裸 pin 同样报——清单须与代码同步，防它腐烂成摆设。
 RAW_PIN_RE = re.compile(r"\bgc_(?:un)?pin(?:_frame)?\s*\(")
 RAW_PIN_ALLOW = {
-    ("loadlib.cpp", "x_roots_push"): "插件 C ABI：根作用域唯一对外入口（pylua_ext.h roots_push）",
     ("methods.cpp", "m_list_sort"): "本地 setjmp 且落点后继续执行——禁 RAII，手工水位",
     ("vm.cpp", "pylV_execute"): "调度循环 OP 体禁 RAII（NEWDICT 的 crafted .plc 分支）",
 }
