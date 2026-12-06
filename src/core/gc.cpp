@@ -1341,10 +1341,9 @@ static void gc_minor_impl(VM& vm, bool full) {
   g.nrs_promote_all = full ? 1 : 0;
   g.copy_promote = 0;
   g.copy_need_rem = 0;
-  // 只有顶层脚本执行（exec_depth<=1）且不在 native 帧内才允许搬迁；
-  // 用户回调（exec_depth>=2）/native/插件执行期一律原址标记（GC 仍运行，只延后回收）。
-  g.copy_allowed = ((!g.no_move || g.force_move) && g.move_freeze == 0 &&
-                    (g.force_move || (g.exec_depth <= 1 && g.native_block == 0))) ? 1 : 0;
+  // ABI v8：插件/宿主值全部经句柄表持有，native/插件执行期也允许搬迁。
+  // 仅 move_freeze（C++ 引导/宿主显式临界段）与 no_move 调试开关会阻止复制。
+  g.copy_allowed = ((!g.no_move || g.force_move) && g.move_freeze == 0) ? 1 : 0;
   gc_mark_roots(vm, true);
   gc_rescan_coroutines(vm, false);  // 弱枚举：全量 traverse 保栈上幼年值，不标本体（防致盲 atomic 过滤）
   // 监控缓存与开放 upvalue 可能以 OLD 形态持有可搬值：每轮强制重扫其槽（不保活，只更新地址）。
@@ -2201,9 +2200,8 @@ static void gc_register_builtins() {
   gc_register_type(T_SHAPE, "shape", gc_trav_shape, gc_free_shape);  // 对象布局 shape（item 2）
 
   // ---- semispace 搬迁白名单 ----
-  // 搬迁只在 exec_depth<=1 且无 native 帧的 OP_SAFEPOINT 发生。list/dict/set/tuple 的
-  // hash/eq/sort/contains、threads 的跨 VM 状态、stdlib 的长期裸缓存仍有未审计窗口，
-  // 尚不能安全入列；当前仅启用不回调用户代码且无外部持有者的 BigInt/int64 作为端到端验证。
+  // v8 句柄层已允许 native/插件执行期搬迁；容器/实例/函数/字符串仍受 C++ 裸指针审计约束，
+  // 暂不入列（dict_set 等内核原语已改为根槽重取，但 list/set/attr/threads/stdlib 尚有余量）。
   gc_set_movable(T_BIGINT, true);
   gc_set_movable(T_INT64, true);
 }
