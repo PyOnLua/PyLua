@@ -1027,7 +1027,7 @@ static Value m_list_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Value out;
   while (true) {
     if (!ig.next(&out)) break;
-    list_push(vm, l, out);
+    list_push(vm, as_list(vm, MSELF, "extend"), out);  // __next__ 可能搬迁目标列表
   }
   return VAL_NONE;
 }
@@ -1044,6 +1044,7 @@ static Value m_list_insert(VM& vm, uint32_t args_base, int nargs, Dict*) {
   List* l = as_list(vm, MSELF, "insert");
   int64_t idx;
   if (!v_as_int64(vm, MARG(1), &idx)) pyl_error(vm, EXC_TYPE, "insert index must be int");
+  l = as_list(vm, MSELF, "insert");  // 转换可调 __index__ → 可能搬迁
   if (idx < 0) idx += l->size;
   if (idx < 0) idx = 0;
   if (idx > (int64_t)l->size) idx = l->size;
@@ -1058,6 +1059,7 @@ static Value m_list_pop(VM& vm, uint32_t args_base, int nargs, Dict*) {
   List* l = as_list(vm, MSELF, "pop");
   int64_t idx = l->size - 1;
   if (MNARG(1) && !v_as_int64(vm, MARG(1), &idx)) pyl_error(vm, EXC_TYPE, "pop index must be int");
+  l = as_list(vm, MSELF, "pop");  // 转换可调 __index__ → 可能搬迁
   if (idx < 0) idx += l->size;
   if (idx < 0 || idx >= (int64_t)l->size) pyl_error(vm, EXC_INDEX, "pop index out of range");
   Value r = l->items[idx];
@@ -1072,6 +1074,7 @@ static Value m_list_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (MNARG(2)) {
     if (!v_as_int64(vm, MARG(2), &st))
       pyl_error(vm, EXC_TYPE, "slice indices must be integers or have an __index__ method");
+    l = as_list(vm, MSELF, "index");
     if (st < 0) st += l->size;
     if (st < 0) st = 0;
     if (st > (int64_t)l->size) st = l->size;
@@ -1079,12 +1082,15 @@ static Value m_list_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (MNARG(3)) {
     if (!v_as_int64(vm, MARG(3), &en))
       pyl_error(vm, EXC_TYPE, "slice indices must be integers or have an __index__ method");
+    l = as_list(vm, MSELF, "index");
     if (en < 0) en += l->size;
     if (en < 0) en = 0;
     if (en > (int64_t)l->size) en = l->size;
   }
   PinGuard pe(vm, VAL_NONE);
+  l = as_list(vm, MSELF, "index");  // 索引转换可调 __index__ → 可能搬迁
   for (int64_t i = st; i < en; i++) {  // nogc: 每轮只产出布尔（pyl_eq），本轮不产根
+    l = as_list(vm, MSELF, "index");  // pyl_eq 可能搬迁目标列表
     if ((uint32_t)i >= l->size) break;
     Value elem = l->items[i];
     pe.rebind(elem);
@@ -1098,7 +1104,9 @@ static Value m_list_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
   List* l = as_list(vm, MSELF, "count");
   PinGuard pe(vm, VAL_NONE);
   int64_t c = 0;
-  for (uint32_t i = 0; i < l->size; i++) {  // nogc: 每轮只产出布尔（pyl_eq），本轮不产根
+  for (uint32_t i = 0; ; i++) {  // nogc: 每轮只产出布尔（pyl_eq），本轮不产根
+    l = as_list(vm, MSELF, "count");  // pyl_eq 可能搬迁目标列表
+    if (i >= l->size) break;
     Value elem = l->items[i];
     pe.rebind(elem);
     if (pyl_eq(vm, elem, MARG(1))) c++;
@@ -1110,10 +1118,13 @@ static Value m_list_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   List* l = as_list(vm, MSELF, "remove");
   PinGuard pe(vm, VAL_NONE);
-  for (uint32_t i = 0; i < l->size; i++) {  // nogc: 逐元素比较，只取布尔结果
+  for (uint32_t i = 0; ; i++) {  // nogc: 逐元素比较，只取布尔结果
+    l = as_list(vm, MSELF, "remove");  // pyl_eq 可能搬迁目标列表
+    if (i >= l->size) break;
     Value elem = l->items[i];
     pe.rebind(elem);
     if (pyl_eq(vm, elem, MARG(1))) {
+      l = as_list(vm, MSELF, "remove");
       if (i >= l->size) return VAL_NONE;
       memmove(l->items + i, l->items + i + 1, (l->size - i - 1) * sizeof(Value));
       l->size--;
@@ -1170,6 +1181,9 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   // 建表期间的分配可触发 minor 把 snap 晋升为老年代：快照写入须补写屏障
   for (uint32_t i = 0; i < sz; i++) gc_barrier(vm, (GCObject*)snap, items[i]);
   // key 函数/比较器可能抛异常（longjmp）：缓冲为 GC 托管 List（无需手清），水位在重抛前退回（防过度保活）——setjmp 两路出口统一走下方 unpin_frame
+  // 搬迁：本算法全程持裸 List*/缓冲指针；调用期只收集不搬迁（回调里的 gc.collect 仍回收，
+  // 元素/缓冲全部经 GC 托管 List 可达），两路出口在下方统一撤销。
+  vm.gc.move_freeze++;
   jmp_buf sort_jb;
   jmp_buf* volatile saved_recover = vm.recover;
   Coroutine* volatile entry_co = vm.co;
@@ -1324,6 +1338,7 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     for (uint32_t i = 0; i < sz; i++) gc_barrier(vm, (GCObject*)l, l->items[i]);
     vm.recover = saved_recover;
   }
+  vm.gc.move_freeze--;  // 正常/异常两路统一撤销（见入口）
   gc_unpin_frame(vm, pf);  // 正常/异常两路统一退水位（List 本体交 GC）
   if (pending_exc != VAL_NONE) pyl_throw(vm, pending_exc);
   return VAL_NONE;
@@ -2092,6 +2107,8 @@ static Value m_set_copy(VM& vm, uint32_t args_base, int nargs, Dict*) {
 // update 族：合并 ARG(1..n) 全部 iterable（frozen 结果走 dict_set 绕过写保护）
 static void set_absorb(VM& vm, Set* s, Value itv) {
   // 目标集合可能是 C 局部新建（coerce/union）：Rooted 跨迭代挂根
+  MoveFreeze mf(vm);
+  CxxGuard<MoveFreeze> gmf(vm, &mf);  // 迭代 __next__ 里可 GC：本段只收集不搬迁
   Rooted<Set*> rs(vm, s);
   IterGuard ig(vm, itv);
   Value out;
@@ -2108,6 +2125,8 @@ static Value coerce_setarg(VM& vm, Value v) {
   return v_ptrv(t);
 }
 static Value m_set_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  MoveFreeze mf(vm);
+  CxxGuard<MoveFreeze> gmf(vm, &mf);
   Set* s = as_set(vm, MSELF, "update");
   set_check_mutable(vm, s, "update");
   for (int i = 1; i < nargs; i++) set_absorb(vm, s, ARG(i));  // nogc: 每轮一个实参；释放点在 set_absorb 的循环里
@@ -2115,6 +2134,8 @@ static Value m_set_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 // update 族的"按谓词删元素"公共体：drop_if_in_o=true 差集（在 o 中→删）、false 交集补（不在 o 中→删）。
 static void set_drop_update(VM& vm, Set* s, Value arg, bool drop_if_in_o) {
+  MoveFreeze mf(vm);
+  CxxGuard<MoveFreeze> gmf(vm, &mf);
   RootScope scope(vm);  // 本轮 o/drop 批量挂根，循环体末统一回收
   Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, arg)));
   List* drop = pyl_new_list(vm);
@@ -2132,6 +2153,8 @@ static void set_drop_update(VM& vm, Set* s, Value arg, bool drop_if_in_o) {
   }
 }
 static Value m_set_intersection_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  MoveFreeze mf(vm);
+  CxxGuard<MoveFreeze> gmf(vm, &mf);
   Set* s = as_set(vm, MSELF, "intersection_update");
   set_check_mutable(vm, s, "intersection_update");
   // nogc: 释放点在 set_drop_update 入口（本轮 o/drop 取值之前）
@@ -2139,6 +2162,8 @@ static Value m_set_intersection_update(VM& vm, uint32_t args_base, int nargs, Di
   return VAL_NONE;
 }
 static Value m_set_difference_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  MoveFreeze mf(vm);
+  CxxGuard<MoveFreeze> gmf(vm, &mf);
   Set* s = as_set(vm, MSELF, "difference_update");
   set_check_mutable(vm, s, "difference_update");
   // nogc: 释放点在 set_drop_update 入口（本轮 o/drop 取值之前）
@@ -2147,6 +2172,8 @@ static Value m_set_difference_update(VM& vm, uint32_t args_base, int nargs, Dict
 }
 static Value m_set_symdiff_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "symdiff_update");
+  MoveFreeze mf(vm);
+  CxxGuard<MoveFreeze> gmf(vm, &mf);
   Set* s = as_set(vm, MSELF, "symmetric_difference_update");
   set_check_mutable(vm, s, "symmetric_difference_update");
   RootScope scope(vm);  // o/drop/add 批量挂根，函数末统一回收
@@ -2179,6 +2206,8 @@ static Value m_set_symdiff_update(VM& vm, uint32_t args_base, int nargs, Dict*) 
 }
 // 产新集合族（frozen 随 receiver）
 static Set* set_copy_of(VM& vm, Set* s) {
+  MoveFreeze mf(vm);
+  CxxGuard<MoveFreeze> gmf(vm, &mf);
   Rooted<Set*> out(vm, pyl_new_set(vm, s->frozen != 0));  // L3：构造窗挂根
   for (uint32_t i = 0; i < s->items->esize; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
     Value k = s->items->entries[i].k;
@@ -2189,12 +2218,16 @@ static Set* set_copy_of(VM& vm, Set* s) {
   return out;
 }
 static Value m_set_union(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  MoveFreeze mf(vm);
+  CxxGuard<MoveFreeze> gmf(vm, &mf);
   Set* s = as_set(vm, MSELF, "union");
   Set* acc = set_copy_of(vm, s);
   for (int a = 1; a < nargs; a++) set_absorb(vm, acc, ARG(a));  // nogc: 每轮一个实参；释放点在 set_absorb 的循环里
   return v_ptrv(acc);
 }
 static Value m_set_intersection(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  MoveFreeze mf(vm);
+  CxxGuard<MoveFreeze> gmf(vm, &mf);
   Set* s = as_set(vm, MSELF, "intersection");
   Set* acc = set_copy_of(vm, s);
   Rooted<Set*> racc(vm, acc);  // L3：acc 跨轮持续挂根（rebind 换持旧值交 GC）
@@ -2216,6 +2249,8 @@ static Value m_set_intersection(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(acc);
 }
 static Value m_set_difference(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  MoveFreeze mf(vm);
+  CxxGuard<MoveFreeze> gmf(vm, &mf);
   Set* s = as_set(vm, MSELF, "difference");
   Rooted<Set*> drops(vm, pyl_new_set(vm, false));  // L3：构造窗挂根
   for (int a = 1; a < nargs; a++) {  // nogc: 每轮一个实参（个数为界）；释放点在 set_absorb 的循环里
@@ -2248,6 +2283,8 @@ static Value m_set_symdiff(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 // 谓词公共体：遍历 a 的元素查 b——want_in=true 要求全部在（子集/超集）、false要求全部不在（不相交）
 static bool set_all_in(VM& vm, Set* a, Set* b, bool want_in) {
+  MoveFreeze mf(vm);
+  CxxGuard<MoveFreeze> gmf(vm, &mf);
   RootScope scope(vm);
   RootScope::Slot pk = scope.slot(VAL_NONE);
   Value vo;
@@ -2263,6 +2300,8 @@ static bool set_all_in(VM& vm, Set* a, Set* b, bool want_in) {
 static Value m_set_issubset(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "issubset");
   (void)nargs;
+  MoveFreeze mf(vm);
+  CxxGuard<MoveFreeze> gmf(vm, &mf);
   Set* s = as_set(vm, MSELF, "issubset");
   RootScope scope(vm);
   Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, MARG(1))));
@@ -2271,6 +2310,8 @@ static Value m_set_issubset(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value m_set_issuperset(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "issuperset");
   (void)nargs;
+  MoveFreeze mf(vm);
+  CxxGuard<MoveFreeze> gmf(vm, &mf);
   Set* s = as_set(vm, MSELF, "issuperset");
   RootScope scope(vm);
   Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, MARG(1))));
@@ -2279,6 +2320,8 @@ static Value m_set_issuperset(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value m_set_isdisjoint(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "isdisjoint");
   (void)nargs;
+  MoveFreeze mf(vm);
+  CxxGuard<MoveFreeze> gmf(vm, &mf);
   Set* s = as_set(vm, MSELF, "isdisjoint");
   RootScope scope(vm);
   Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, MARG(1))));

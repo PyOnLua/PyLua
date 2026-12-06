@@ -1478,12 +1478,15 @@ uint64_t pyl_hash(VM& vm, Value v) {
       if (!t->hash_ok) {
         CmpDepthGuard dg = cmp_depth_enter(vm);
         CxxGuard<CmpDepthGuard> gdg(vm, &dg);
-        PinGuard pt(vm, v);  // 嵌套元组元素 __hash__ 可能清空外层容器并 GC
+        PinGuard pt(vm, v);  // 嵌套元组元素 __hash__ 可能清空外层容器并 GC（元组也可能被搬迁）
         uint64_t h = 1469598103934665603ull;
-        for (uint32_t i = 0; i < t->len; i++) {  // nogc: 逐元素递归求哈希，只产出整数
+        for (uint32_t i = 0;; i++) {  // nogc: 逐元素递归求哈希，只产出整数
+          t = (Tuple*)v_ptr(pt.get());
+          if (i >= t->len) break;
           h ^= pyl_hash(vm, t->items[i]);
           h *= 1099511628211ull;
         }
+        t = (Tuple*)v_ptr(pt.get());
         t->hash = (uint32_t)(h ^ (h >> 32));
         t->hash_ok = 1;
       }
@@ -1519,9 +1522,11 @@ uint64_t pyl_hash(VM& vm, Value v) {
         pyl_error(vm, EXC_TYPE, "unhashable type: 'set'");  // frozenset 可哈希（元素无序和）
       CmpDepthGuard dg = cmp_depth_enter(vm);
       CxxGuard<CmpDepthGuard> gdg(vm, &dg);
-      PinGuard ps(vm, v);  // 嵌套 frozenset 元素 __hash__ 可能清空外层容器并 GC
+      PinGuard ps(vm, v);  // 嵌套 frozenset 元素 __hash__ 可能清空外层容器并 GC（集合也可能被搬迁）
       uint64_t h = 0;
-      for (uint32_t i = 0; i < s->items->esize; i++) {  // nogc: 逐元素递归求哈希，只产出整数
+      for (uint32_t i = 0;; i++) {  // nogc: 逐元素递归求哈希，只产出整数
+        s = (Set*)v_ptr(ps.get());
+        if (i >= s->items->esize) break;
         if (s->items->entries[i].k == VAL_UNDEF) continue;
         h += pyl_hash(vm, s->items->entries[i].k);  // 加法交换群：与迭代次序无关
       }
@@ -1812,14 +1817,18 @@ bool pyl_eq(VM& vm, Value a, Value b) {
       CxxGuard<CmpDepthGuard> gdg(vm, &dg);
       PinGuard pa(vm, a), pb(vm, b);
       PinGuard pea(vm, VAL_NONE), peb(vm, VAL_NONE);
-      for (uint32_t i = 0; i < la->size; i++) {  // nogc: 每轮只产出布尔（pyl_eq），本轮不产根
-        // 元素先按位拷出并钉住；每轮复核右表长度——pyl_eq 里用户 __eq__ 可能清空外层或本表并 GC
-        if (i >= lb->size) return false;
+      for (uint32_t i = 0;; i++) {  // nogc: 每轮只产出布尔（pyl_eq），本轮不产根
+        // 元素先按位拷出并钉住；每轮从根槽重取两表——pyl_eq 里用户 __eq__ 可能清空外层或本表并 GC/搬迁
+        la = (List*)v_ptr(pa.get());
+        lb = (List*)v_ptr(pb.get());
+        if (i >= lb->size || i >= la->size) break;
         Value ea = la->items[i], eb = lb->items[i];
         pea.rebind(ea);
         peb.rebind(eb);
         if (!pyl_eq(vm, ea, eb)) return false;
       }
+      la = (List*)v_ptr(pa.get());
+      lb = (List*)v_ptr(pb.get());
       return la->size == lb->size;  // 比较期间长度变了 → 不等
     }
     case T_TUPLE: {
@@ -1828,8 +1837,12 @@ bool pyl_eq(VM& vm, Value a, Value b) {
       CmpDepthGuard dg = cmp_depth_enter(vm);
       CxxGuard<CmpDepthGuard> gdg(vm, &dg);
       PinGuard pa(vm, a), pb(vm, b);
-      for (uint32_t i = 0; i < ta->len; i++)  // nogc: 同上
+      for (uint32_t i = 0;; i++) {  // nogc: 同上
+        ta = (Tuple*)v_ptr(pa.get());
+        tb = (Tuple*)v_ptr(pb.get());
+        if (i >= ta->len) break;
         if (!pyl_eq(vm, ta->items[i], tb->items[i])) return false;
+      }
       return true;
     }
     case T_DICT: {
@@ -1839,8 +1852,11 @@ bool pyl_eq(VM& vm, Value a, Value b) {
       CxxGuard<CmpDepthGuard> gdg(vm, &dg);
       PinGuard pa(vm, a), pb(vm, b);
       PinGuard pk(vm, VAL_NONE), pv(vm, VAL_NONE), po(vm, VAL_NONE);
-      for (uint32_t i = 0; i < da->esize; i++) {  // nogc: 逐元素比较，只取布尔结果
-        if (!da->entries || da->entries[i].k == VAL_UNDEF) continue;
+      for (uint32_t i = 0;; i++) {  // nogc: 逐元素比较，只取布尔结果
+        da = (Dict*)v_ptr(pa.get());  // __hash__/__eq__ 可能 clear 并搬迁两侧
+        db = (Dict*)v_ptr(pb.get());
+        if (!da->entries || i >= da->esize) break;
+        if (da->entries[i].k == VAL_UNDEF) continue;
         // 先拷出 k/v 并钉住再调 dict_get：__hash__/__eq__ 可能 clear da 使 da->entries 置空并 GC
         Value k = da->entries[i].k;
         Value v = da->entries[i].v;
@@ -1849,9 +1865,9 @@ bool pyl_eq(VM& vm, Value a, Value b) {
         Value out;
         if (!dict_get(vm, db, k, &out)) return false;
         po.rebind(out);
-        if (!pyl_eq(vm, v, out)) return false;
+        if (!pyl_eq(vm, pv.get(), po.get())) return false;
       }
-      return da->elive == db->elive;
+      return ((Dict*)v_ptr(pa.get()))->elive == ((Dict*)v_ptr(pb.get()))->elive;
     }
     case T_INSTANCE: {
       PinGuard pa(vm, a), pb(vm, b);  // try_eq_inst(a,b) 返回假时仍需给 try_eq_inst(b,a) 使用
@@ -1876,14 +1892,15 @@ bool pyl_eq(VM& vm, Value a, Value b) {
       PinGuard pa(vm, a), pb(vm, b);
       PinGuard pk(vm, VAL_NONE);
       Value out;
-      for (uint32_t i = 0; i < sa->items->esize; i++) {  // nogc: 逐元素比较，只取布尔结果
-        if (!sa->items->entries) break;
-        Value k = sa->items->entries[i].k;
+      for (uint32_t i = 0;; i++) {  // nogc: 逐元素比较，只取布尔结果
+        Set* sa2 = (Set*)v_ptr(pa.get());  // dict_get 里的 __eq__ 可能搬迁两个集合
+        if (i >= sa2->items->esize || !sa2->items->entries) break;
+        Value k = sa2->items->entries[i].k;
         if (k == VAL_UNDEF) continue;
         pk.rebind(k);
-        if (!dict_get(vm, sb->items, k, &out)) return false;
+        if (!dict_get(vm, ((Set*)v_ptr(pb.get()))->items, k, &out)) return false;
       }
-      return sa->items->elive == sb->items->elive;
+      return ((Set*)v_ptr(pa.get()))->items->elive == ((Set*)v_ptr(pb.get()))->items->elive;
     }
     case T_DICTVIEW: {  // keys/items 与集合类比相等；values 按 CPython 恒等（无 __eq__）
       DictView* va = (DictView*)oa;
@@ -1936,16 +1953,17 @@ static inline Value payload_for_order(VM& vm, Value v, bool sets) {
 
 // a ⊆ b（集合偏序；裸集合与 set 子类共用）。
 bool pyl_set_subset(VM& vm, Value a, Value b) {
-  Set* sa = (Set*)v_ptr(a), * sb = (Set*)v_ptr(b);
   CmpDepthGuard dg = cmp_depth_enter(vm);
   CxxGuard<CmpDepthGuard> gdg(vm, &dg);
   PinGuard pa(vm, a), pb(vm, b), pk(vm, VAL_NONE);
   Value vo;
-  for (uint32_t i = 0; i < sa->items->esize; i++) {  // nogc: 每轮只调 dict_get，本轮不产出对象
+  for (uint32_t i = 0;; i++) {  // nogc: 每轮只调 dict_get，本轮不产出对象
+    Set* sa = (Set*)v_ptr(pa.get());  // dict_get 里的 __eq__ 可能搬迁两个集合
+    if (i >= sa->items->esize || !sa->items->entries) break;
     Value k = sa->items->entries[i].k;
     if (k == VAL_UNDEF) continue;
     pk.rebind(k);
-    if (!dict_get(vm, sb->items, k, &vo)) return false;
+    if (!dict_get(vm, ((Set*)v_ptr(pb.get()))->items, k, &vo)) return false;
   }
   return true;
 }
@@ -2134,17 +2152,17 @@ int pyl_cmp(VM& vm, Value a, Value b, uint8_t cmpop) {
         };
         PinGuard pa(vm, a), pb(vm, b);
         PinGuard pea(vm, VAL_NONE), peb(vm, VAL_NONE);
-        uint32_t na = len_of(a), nb = len_of(b);
+        uint32_t na = len_of(pa.get()), nb = len_of(pb.get());
         uint32_t mn = na < nb ? na : nb;
         for (uint32_t i = 0; i < mn; i++) {  // nogc: 逐元素比较，只取布尔结果
-          if (i >= len_of(a) || i >= len_of(b)) break;  // 比较期间被缩短：按当前长度分出结果
-          Value ea = item_of(a, i), eb = item_of(b, i);  // 先按位拷出并钉住，再跨 pyl_eq/pyl_cmp 使用
+          if (i >= len_of(pa.get()) || i >= len_of(pb.get())) break;  // 比较期间被缩短：按当前长度分出结果
+          Value ea = item_of(pa.get(), i), eb = item_of(pb.get(), i);  // 先按位拷出并钉住，再跨 pyl_eq/pyl_cmp 使用
           pea.rebind(ea);
           peb.rebind(eb);
-          if (!pyl_eq(vm, ea, eb)) return pyl_cmp(vm, ea, eb);
+          if (!pyl_eq(vm, ea, eb)) return pyl_cmp(vm, pea.get(), peb.get());
         }
-        na = len_of(a);
-        nb = len_of(b);
+        na = len_of(pa.get());
+        nb = len_of(pb.get());
         return na < nb ? -1 : na > nb ? 1 : 0;
       }
       case T_SLICE: {  // (start, stop, step) 分量元组字典序（CPython slice_richcompare 打包元组同型；
@@ -2965,16 +2983,20 @@ bool pyl_trygetitem(VM& vm, Value obj, Value key, Value* out) {
     case T_MAPPINGPROXY:  // 只读视图：转发底层字典
       return dict_get(vm, ((MappingProxy*)o)->d, key, out);
     case T_LIST: {
-      List* l = (List*)o;
+      PinGuard po(vm, obj);
+      List* l = (List*)v_ptr(po.get());
       if (!v_as_int64(vm, key, &idx)) return false;
+      l = (List*)v_ptr(po.get());  // __index__ 回调可能搬迁
       if (idx < 0) idx += l->size;
       if (idx < 0 || idx >= (int64_t)l->size) return false;
       *out = l->items[idx];
       return true;
     }
     case T_TUPLE: {
-      Tuple* t = (Tuple*)o;
+      PinGuard po(vm, obj);
+      Tuple* t = (Tuple*)v_ptr(po.get());
       if (!v_as_int64(vm, key, &idx)) return false;
+      t = (Tuple*)v_ptr(po.get());  // __index__ 回调可能搬迁
       if (idx < 0) idx += t->len;
       if (idx < 0 || idx >= (int64_t)t->len) return false;
       *out = t->items[idx];
@@ -4319,6 +4341,9 @@ static void bslab_release(void* q, VM& vm) {
 }
 
 static Value slice_container(VM& vm, Value obj, Slice* sl) {
+  // 切片边界转换会跑 __index__：期间 obj 不得搬迁（items/n 在下面按值使用）
+  MoveFreeze mf(vm);
+  CxxGuard<MoveFreeze> gmf(vm, &mf);
   if (v_is_byteslike(obj)) {  // 字节级切片（无码点表）→ 同型返回；先计数一次分配
     uint32_t n = v_bl_len(obj);
     int64_t lo, hi, st;
@@ -4426,6 +4451,9 @@ static Value slice_container(VM& vm, Value obj, Slice* sl) {
 
 // ---------------- 切片赋值/删除（list） ----
 static void list_assign_slice(VM& vm, List* l, Slice* sl, Value val) {
+  // 跨迭代/切片转换的裸指针窗口：本段只收集不搬迁（值物化与 __index__ 都可能 GC）
+  MoveFreeze mf(vm);
+  CxxGuard<MoveFreeze> gmf(vm, &mf);
   // 值物化为列表（可迭代；跨迭代挂根）
   Rooted<List*> vals(vm, pyl_new_list(vm));
   {
@@ -4472,6 +4500,8 @@ static void list_assign_slice(VM& vm, List* l, Slice* sl, Value val) {
 }
 
 static void list_del_slice(VM& vm, List* l, Slice* sl) {
+  MoveFreeze mf(vm);  // slice_bounds 的 __index__ 可能 GC：本段只收集不搬迁
+  CxxGuard<MoveFreeze> gmf(vm, &mf);
   int64_t lo, hi, st;
   slice_bounds(vm, (int64_t)l->size, sl, &lo, &hi, &st);
   uint32_t n = l->size;
@@ -4594,27 +4624,31 @@ Value pyl_getitem(VM& vm, Value obj, Value key) {
     GCObject* o = v_ptr(obj);
     switch (o->tt) {
       case T_LIST: {
-        List* l = (List*)o;
+        PinGuard po(vm, obj);
+        List* l = (List*)v_ptr(po.get());
         if (v_as_int64(vm, key, &idx)) {
+          l = (List*)v_ptr(po.get());  // __index__ 回调可能搬迁
           if (idx < 0) idx += l->size;
           if (idx < 0 || idx >= (int64_t)l->size)
             pyl_error(vm, EXC_INDEX, "list index out of range");
           return l->items[idx];
         }
         if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE)
-          return slice_container(vm, obj, (Slice*)v_ptr(key));
+          return slice_container(vm, po.get(), (Slice*)v_ptr(key));
         pyl_error(vm, EXC_TYPE, "list indices must be integers or slices, not %s", pyl_type_name(vm, key));
       }
       case T_TUPLE: {
-        Tuple* t = (Tuple*)o;
+        PinGuard po(vm, obj);
+        Tuple* t = (Tuple*)v_ptr(po.get());
         if (v_as_int64(vm, key, &idx)) {
+          t = (Tuple*)v_ptr(po.get());  // __index__ 回调可能搬迁
           if (idx < 0) idx += t->len;
           if (idx < 0 || idx >= (int64_t)t->len)
             pyl_error(vm, EXC_INDEX, "tuple index out of range");
           return t->items[idx];
         }
         if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE)
-          return slice_container(vm, obj, (Slice*)v_ptr(key));
+          return slice_container(vm, po.get(), (Slice*)v_ptr(key));
         pyl_error(vm, EXC_TYPE, "tuple indices must be integers or slices, not %s", pyl_type_name(vm, key));
       }
       case T_DICT: {
@@ -4947,17 +4981,19 @@ void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
     GCObject* o = v_ptr(obj);
     int64_t idx;
     if (o->tt == T_LIST) {
-      List* l = (List*)o;
+      PinGuard po(vm, obj);
+      List* l = (List*)v_ptr(po.get());
       if (v_as_int64(vm, key, &idx)) {
+        l = (List*)v_ptr(po.get());  // __index__ 回调可能搬迁
         if (idx < 0) idx += l->size;
         if (idx < 0 || idx >= (int64_t)l->size)
           pyl_error(vm, EXC_INDEX, "list assignment index out of range");
         l->items[idx] = v;
-        gc_barrier(vm, o, v);
+        gc_barrier(vm, (GCObject*)l, v);
         return;
       }
       if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE) {
-        list_assign_slice(vm, l, (Slice*)v_ptr(key), v);
+        list_assign_slice(vm, (List*)v_ptr(po.get()), (Slice*)v_ptr(key), v);
         return;
       }
       pyl_error(vm, EXC_TYPE, "list indices must be integers, not %s", pyl_type_name(vm, key));
@@ -5136,9 +5172,11 @@ void pyl_delitem(VM& vm, Value obj, Value key) {
   if (v_is_ptr(obj)) {
     GCObject* o = v_ptr(obj);
     if (o->tt == T_LIST) {
-      List* l = (List*)o;
+      PinGuard po(vm, obj);
+      List* l = (List*)v_ptr(po.get());
       int64_t idx;
       if (v_as_int64(vm, key, &idx)) {
+        l = (List*)v_ptr(po.get());  // __index__ 回调可能搬迁
         if (idx < 0) idx += l->size;
         if (idx < 0 || idx >= (int64_t)l->size)
           pyl_error(vm, EXC_INDEX, "list assignment index out of range");
@@ -5147,7 +5185,7 @@ void pyl_delitem(VM& vm, Value obj, Value key) {
         return;
       }
       if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE) {
-        list_del_slice(vm, l, (Slice*)v_ptr(key));
+        list_del_slice(vm, (List*)v_ptr(po.get()), (Slice*)v_ptr(key));
         return;
       }
       pyl_error(vm, EXC_TYPE, "list indices must be integers, not %s", pyl_type_name(vm, key));
@@ -5390,9 +5428,12 @@ bool pyl_contains(VM& vm, Value item, Value container) {
       }
       case T_LIST: {
         List* l = (List*)o;
-        // pyl_eq 可跑用户 __eq__（可能 clear 本表并触发 GC）：元素先拷出钉住再比较
-        PinGuard pe(vm, VAL_NONE);
-        for (uint32_t i = 0; i < l->size; i++) {  // nogc: 每轮只产出布尔（pyl_eq），本轮不产根
+        // pyl_eq 可跑用户 __eq__（可能 clear 本表并触发 GC）：元素先拷出钉住再比较；
+        // 容器本身也可能被搬迁，每轮从根槽重取。
+        PinGuard pc(vm, container), pe(vm, VAL_NONE);
+        for (uint32_t i = 0;; i++) {  // nogc: 每轮只产出布尔（pyl_eq），本轮不产根
+          l = (List*)v_ptr(pc.get());
+          if (i >= l->size) break;
           Value e = l->items[i];
           pe.rebind(e);
           if (pyl_eq(vm, e, item)) return true;
@@ -5400,9 +5441,12 @@ bool pyl_contains(VM& vm, Value item, Value container) {
         return false;
       }
       case T_TUPLE: {
-        Tuple* t = (Tuple*)o;
-        for (uint32_t i = 0; i < t->len; i++)  // nogc: 同上
+        PinGuard pc(vm, container);
+        for (uint32_t i = 0;; i++) {  // nogc: 同上
+          Tuple* t = (Tuple*)v_ptr(pc.get());
+          if (i >= t->len) break;
           if (pyl_eq(vm, t->items[i], item)) return true;
+        }
         return false;
       }
       case T_STR: {

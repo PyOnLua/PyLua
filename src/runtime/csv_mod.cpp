@@ -587,6 +587,7 @@ static Value csv_reader_fn(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   r->state = CSV_START_RECORD;
   r->numeric_field = 0;
   r->line_num = 0;
+  r->iter_seq = 0;
   r->input_iter = it;
   gc_barrier(vm, (GCObject*)r, it);
   r->dialect = dial;
@@ -771,12 +772,14 @@ bool csv_reader_next(VM& vm, Value reader, Value* out) {
   CsvDialect* d = (CsvDialect*)v_ptr(r->dialect);
   int64_t limit = csv_field_limit(vm);
   csv_parse_reset(vm, r);
-  Value my_fields = r->fields;  // 本次迭代专属 List 标识：重入 next(reader) 必经 reset 改写或置 NONE
-  Value itv = r->input_iter;    // Value 拷贝（rooted 经 reader）
+  // 重入检测用序号而不是 fields 的地址：fields 是可搬 List，GC 会改写 reader 里的值，
+  // 地址比较会把正常搬迁误判成重入。
+  uint32_t my_seq = ++r->iter_seq;
   Value lineobj = VAL_NONE;
   while (true) {
-    bool got = pyl_iternext(vm, itv, &lineobj);
-    if (r->fields != my_fields || !(v_is_ptr(r->fields) && v_ptr(r->fields)->tt == T_LIST))
+    // input_iter 从 reader 字段现取：pyl_iternext 期间 GC 可能已把可搬对象改写
+    bool got = pyl_iternext(vm, r->input_iter, &lineobj);
+    if (r->iter_seq != my_seq || !(v_is_ptr(r->fields) && v_ptr(r->fields)->tt == T_LIST))
       csv_throw(vm, "reentrant call inside csv.reader.__next__");
     if (!got) {
       // 输入尽头：未完字段按 strict 抛/宽松收尾（CPython Reader_iternext 同型）

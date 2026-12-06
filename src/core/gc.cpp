@@ -2203,6 +2203,8 @@ static void gc_register_builtins() {
   gc_set_movable(T_INT64, true);
   gc_set_movable(T_DICT, true);
   gc_set_movable(T_TUPLE, true);
+  gc_set_movable(T_LIST, true);
+  gc_set_movable(T_SET, true);
 }
 
 static void gc_ensure_registry() {
