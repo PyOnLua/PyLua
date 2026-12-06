@@ -1,0 +1,23 @@
+# T_RANGE/T_SLICE/T_SUPER 搬迁：字段随对象复制，GC 后取值/代理解析仍正确。
+import gc
+
+r = range(1, 100, 3)
+s = slice(1, 10, 2)
+gc.collect()
+assert r[0] == 1 and r[-1] == 97 and len(r) == 33
+assert s.start == 1 and s.stop == 10 and s.step == 2
+
+class A:
+    def f(self):
+        return 'A'
+
+class B(A):
+    def f(self):
+        return 'B' + super().f()
+
+b = B()
+sp = super(B, b)
+gc.collect()
+assert b.f() == 'BA'
+assert sp.f() == 'A'
+print('range-slice-super-move OK')

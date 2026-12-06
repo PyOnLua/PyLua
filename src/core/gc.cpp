@@ -2287,6 +2287,8 @@ static void gc_register_builtins() {
   gc_set_movable(T_LIST, true);
   gc_set_movable(T_SET, true);
   gc_set_movable(T_INSTANCE, true);
+  gc_set_movable(T_RANGE, true);
+  gc_set_movable(T_SLICE, true);
 }
 
 static void gc_ensure_registry() {
