@@ -20,11 +20,8 @@
 
 namespace pyl {
 
-// 指令体内的直接 safepoint：此刻栈帧可能持有裸对象指针，禁止搬迁（GC 仍运行）。
-static inline void gc_safepoint_blocked(VM& vm) {
-  GcNativeBlock nb(vm);
-  gc_safepoint(vm);
-}
+// 指令体内直接 safepoint：ABI v8 起 native/插件值经句柄或精确根持有，搬迁不再全局禁止。
+static inline void gc_safepoint_blocked(VM& vm) { gc_safepoint(vm); }
 
 // ---- 指令名（反汇编用） ----
 static const char* opnames[OP_COUNT] = {
@@ -5009,8 +5006,12 @@ int pyl_run_proto(VM& vm, Proto* p, Dict* env, const char* file) {
     scope.keep(v_ptrv(env));
     dict_set_str(vm, env, pyl_str_c(vm, "__name__"), v_ptrv(pyl_str_c(vm, "__main__")));
   }
+  // v8：env 可搬迁；每次可能触发 GC 的调用前后从根槽重取。
+  auto es = scope.slot(v_ptrv(env));
+  env = (Dict*)v_ptr(scope.get(es));
   set_main_file(vm, env, file);
   register_main_module(vm, env);
+  env = (Dict*)v_ptr(scope.get(es));
   return pyl_run_function(vm, pyl_make_module_fn(vm, p, env));
 }
 int pyl_run_proto(VM& vm, Proto* p, Dict* env) { return pyl_run_proto(vm, p, env, nullptr); }
@@ -5018,16 +5019,19 @@ int pyl_run_proto(VM& vm, Proto* p, Dict* env) { return pyl_run_proto(vm, p, env
 // 受保护的顶层运行（traceback + 退出码）；env 版供 REPL 持久化全局
 int pyl_run_source_env(VM& vm, const char* src, uint32_t len, const char* chunkname, Dict* env,
                        const char* file) {
+  RootScope scope(vm);  // 先钉 env：编译期也能 GC，env 可被搬走
+  auto es = scope.slot(v_ptrv(env));
   Proto* p = pyl_compile(vm, src, len, chunkname, "__main__");
   if (!p) return 2;
-  RootScope scope(vm);
   scope.keep(v_ptrv(p));
-  scope.keep(v_ptrv(env));
+  env = (Dict*)v_ptr(scope.get(es));
   Value have;
   if (!dict_get_str(vm, env, pyl_str_c(vm, "__name__"), &have))
     dict_set_str(vm, env, pyl_str_c(vm, "__name__"), v_ptrv(pyl_str_c(vm, "__main__")));
+  env = (Dict*)v_ptr(scope.get(es));
   set_main_file(vm, env, file);
   register_main_module(vm, env);
+  env = (Dict*)v_ptr(scope.get(es));
   return pyl_run_function(vm, pyl_make_module_fn(vm, p, env));
 }
 int pyl_run_source_env(VM& vm, const char* src, uint32_t len, const char* chunkname, Dict* env) {

@@ -1108,20 +1108,29 @@ static void dict_make_generic(VM& vm, Dict* d) {
 
 // 【审计 P1 2026-11-22·重入防御】pyl_eq 可跑用户 __eq__
 bool dict_get(VM& vm, Dict* d, Value k, Value* out) {
+  RootScope rs(vm);
+  auto sd = rs.slot(v_ptrv(d));
+  auto sk = rs.slot(k);
+  auto D = [&]() -> Dict* { return (Dict*)v_ptr(rs.get(sd)); };
+  auto K = [&]() { return rs.get(sk); };
+  d = D();
   if (d->elive == 0) return false;
-  uint64_t h = pyl_hash(vm, k);
+  uint64_t h = pyl_hash(vm, K());
   uint32_t tries = 0;
 
 restart:
   if (++tries > 64) pyl_error(vm, EXC_RUNTIME, "dictionary mutated during lookup");
+  d = D();
+  k = K();
   if (d->elive == 0) return false;  // 键的 __hash__ / 探测中的 __eq__ 把表清空了（dict_clear 释放索引表）
   const uint64_t gen0 = d->gen;  // 探测期间结构是否被 __eq__ 改动（64 位不截断）
   uint32_t j = (uint32_t)h & (d->icap - 1);
-  while (d->index[j]) {  // nogc: 探测环每轮只调 pyl_eq 取布尔，本轮不产出对象
+  while (d->index[j]) {  // pyl_eq 可重入并搬迁：每轮后重取 d/k
     if (d->index[j] != DICT_TOMB) {
       uint32_t ei = d->index[j] - 1;
       Value ek = d->entries[ei].k;
-      if (ek != VAL_UNDEF && pyl_eq(vm, ek, k)) {
+      if (ek != VAL_UNDEF && pyl_eq(vm, ek, K())) {
+        d = D();
         // 先校验 d->gen == gen0（与 d->index 非空）：__eq__ 调 d.clear 返回 True 时 index 已置空
         if (d->gen == gen0 && d->index && j < d->icap &&
             d->index[j] == ei + 1 && d->entries[ei].k == ek) {
@@ -1132,6 +1141,8 @@ restart:
       }
     }
     // pyl_eq 返回 false 也可能改了结构（rehash 换了 index 数组 / 容量变了）
+    d = D();
+    k = K();
     if (d->gen != gen0) goto restart;
     j = (j + 1) & (d->icap - 1);
   }
@@ -1139,32 +1150,49 @@ restart:
 }
 // 查找即插入。set.add 原形是 dict_get + dict_set：对同一个键算两遍pyl_hash、探两遍索引表（对象键的 __hash__ 还得现查类型槽）。
 bool dict_add_if_absent(VM& vm, Dict* d, Value k, Value v) {
+  RootScope rs(vm);
+  auto sd = rs.slot(v_ptrv(d));
+  auto sk = rs.slot(k);
+  auto sv = rs.slot(v);
+  auto D = [&]() -> Dict* { return (Dict*)v_ptr(rs.get(sd)); };
+  auto K = [&]() { return rs.get(sk); };
+  auto V = [&]() { return rs.get(sv); };
+  d = D();
   if (d->ecap == 0) dict_rehash(vm, d, 8);
-  uint64_t h = pyl_hash(vm, k);
+  uint64_t h = pyl_hash(vm, K());
   uint32_t tries = 0;
 
 restart:
   // 重探计数（同 dict_set）：__eq__ 每次调用都改表时重探无法收敛——上限处报错
   if (++tries > 64) pyl_error(vm, EXC_RUNTIME, "dictionary mutated during lookup");
+  d = D();
+  k = K();
+  v = V();
   if (d->icap == 0) dict_rehash(vm, d, 8);  // 键的 __hash__ / 探测中的 __eq__ 把表清空了：重建
   dict_guard_tombs(vm, d);  // 非空槽将达半表先压缩（墓碑不变式的插入半边）
   const uint64_t gen0 = d->gen;  // 探测期间结构是否被 __eq__ 改动（64 位不截断）
   uint32_t j = (uint32_t)h & (d->icap - 1);
-  while (d->index[j]) {  // nogc: 探测环每轮只调 pyl_eq 取布尔，本轮不产出对象
+  while (d->index[j]) {  // pyl_eq 可重入并搬迁
     if (d->index[j] != DICT_TOMB) {
       uint32_t ei = d->index[j] - 1;
       Value ek = d->entries[ei].k;
-      if (ek != VAL_UNDEF && pyl_eq(vm, ek, k)) {
+      if (ek != VAL_UNDEF && pyl_eq(vm, ek, K())) {
+        d = D();
         if (d->gen == gen0 && d->index && j < d->icap &&
             d->index[j] == ei + 1 && d->entries[ei].k == ek)
           return false;  // 已存在（值不动）
         goto restart;    // __eq__ 再入改了结构——按现态重探
       }
     }
-    // pyl_eq 返回 false 也可能改了结构（rehash 换了 index 数组）：手里的 j 已不对，重探
+    d = D();
+    k = K();
+    v = V();
     if (d->gen != gen0) goto restart;
     j = (j + 1) & (d->icap - 1);
   }
+  d = D();
+  k = K();
+  v = V();
   if (d->esize == d->ecap) {
     dict_rehash(vm, d, d->ecap * 2);
     j = (uint32_t)h & (d->icap - 1);
@@ -1184,21 +1212,37 @@ restart:
   return true;
 }
 void dict_set(VM& vm, Dict* d, Value k, Value v) {
+  // v8 搬迁：d/k/v 都能在 pyl_hash/pyl_eq 里被搬走。RootScope 槽是唯一真相，
+  // 每次回调后从槽重新取址；本函数返回后调用方也必须重取（见 dict_set 调用点纪律）。
+  RootScope rs(vm);
+  auto sd = rs.slot(v_ptrv(d));
+  auto sk = rs.slot(k);
+  auto sv = rs.slot(v);
+  auto D = [&]() -> Dict* { return (Dict*)v_ptr(rs.get(sd)); };
+  auto K = [&]() { return rs.get(sk); };
+  auto V = [&]() { return rs.get(sv); };
+  d = D();
   if (d->ecap == 0) dict_rehash(vm, d, 8);
-  uint64_t h = pyl_hash(vm, k);
+  uint64_t h = pyl_hash(vm, K());
   uint32_t tries = 0;
 
 restart:
   if (++tries > 64) pyl_error(vm, EXC_RUNTIME, "dictionary mutated during lookup");
+  d = D();
+  k = K();
+  v = V();
   if (d->icap == 0) dict_rehash(vm, d, 8);  // 键的 __hash__ / 探测中的 __eq__ 把表清空了：重建（空的）索引表
   dict_guard_tombs(vm, d);  // 非空槽将达半表先压缩（墓碑不变式的插入半边，见其头注）
   const uint64_t gen0 = d->gen;  // 探测期间结构是否被 __eq__ 改动（64 位不截断）
   uint32_t j = (uint32_t)h & (d->icap - 1);
-  while (d->index[j]) {  // nogc: 探测环每轮只调 pyl_eq 取布尔，本轮不产出对象
+  while (d->index[j]) {  // pyl_eq 可重入并搬迁：每轮后重取 d/k/v
     if (d->index[j] != DICT_TOMB) {
       uint32_t ei = d->index[j] - 1;
       Value ek = d->entries[ei].k;
-      if (ek != VAL_UNDEF && pyl_eq(vm, ek, k)) {
+      if (ek != VAL_UNDEF && pyl_eq(vm, ek, K())) {
+        d = D();
+        k = K();
+        v = V();
         if (d->gen == gen0 && d->index && j < d->icap &&
             d->index[j] == ei + 1 && d->entries[ei].k == ek) {
           d->entries[ei].v = v;
@@ -1210,9 +1254,15 @@ restart:
       }
     }
     // pyl_eq 返回 false 也可能改了结构（rehash 换了 index 数组 / 容量变了）
+    d = D();
+    k = K();
+    v = V();
     if (d->gen != gen0) goto restart;
     j = (j + 1) & (d->icap - 1);
   }
+  d = D();
+  k = K();
+  v = V();
   if (d->esize == d->ecap) {
     dict_rehash(vm, d, d->ecap * 2);
     j = (uint32_t)h & (d->icap - 1);
@@ -1232,26 +1282,36 @@ restart:
 }
 // entries 下标定位。
 int32_t dict_find_index(VM& vm, Dict* d, Value k) {
+  RootScope rs(vm);
+  auto sd = rs.slot(v_ptrv(d));
+  auto sk = rs.slot(k);
+  auto D = [&]() -> Dict* { return (Dict*)v_ptr(rs.get(sd)); };
+  auto K = [&]() { return rs.get(sk); };
+  d = D();
   if (d->elive == 0) return -1;
-  uint64_t h = pyl_hash(vm, k);
+  uint64_t h = pyl_hash(vm, K());
   uint32_t tries = 0;
 
 restart:
   if (++tries > 64) pyl_error(vm, EXC_RUNTIME, "dictionary mutated during lookup");
+  d = D();
+  k = K();
   if (d->elive == 0) return -1;  // 键的 __hash__ / 探测中的 __eq__ 把表清空了
   const uint64_t gen0 = d->gen;  // 探测期间结构是否被 __eq__ 改动（64 位不截断）
   uint32_t j = (uint32_t)h & (d->icap - 1);
-  while (d->index[j]) {  // nogc: 探测环每轮只调 pyl_eq 取布尔，本轮不产出对象
+  while (d->index[j]) {  // pyl_eq 可重入并搬迁
     if (d->index[j] != DICT_TOMB) {
       uint32_t ei = d->index[j] - 1;
       Value ek = d->entries[ei].k;
-      if (ek != VAL_UNDEF && pyl_eq(vm, ek, k)) {
+      if (ek != VAL_UNDEF && pyl_eq(vm, ek, K())) {
+        d = D();
         if (d->gen == gen0 && d->index && j < d->icap &&
             d->index[j] == ei + 1 && d->entries[ei].k == ek) return (int32_t)ei;
         goto restart;
       }
     }
-    // pyl_eq 返回 false 也可能改了结构（rehash 换了 index 数组 / 容量变了）
+    d = D();
+    k = K();
     if (d->gen != gen0) goto restart;
     j = (j + 1) & (d->icap - 1);
   }
@@ -1259,20 +1319,29 @@ restart:
 }
 
 bool dict_del(VM& vm, Dict* d, Value k) {
+  RootScope rs(vm);
+  auto sd = rs.slot(v_ptrv(d));
+  auto sk = rs.slot(k);
+  auto D = [&]() -> Dict* { return (Dict*)v_ptr(rs.get(sd)); };
+  auto K = [&]() { return rs.get(sk); };
+  d = D();
   if (d->elive == 0) return false;
-  uint64_t h = pyl_hash(vm, k);
+  uint64_t h = pyl_hash(vm, K());
   uint32_t tries = 0;
 
 restart:
   if (++tries > 64) pyl_error(vm, EXC_RUNTIME, "dictionary mutated during lookup");
+  d = D();
+  k = K();
   if (d->elive == 0) return false;  // 键的 __hash__ / 探测中的 __eq__ 把表清空了
   const uint64_t gen0 = d->gen;  // 探测期间结构是否被 __eq__ 改动（64 位不截断）
   uint32_t j = (uint32_t)h & (d->icap - 1);
-  while (d->index[j]) {  // nogc: 探测环每轮只调 pyl_eq 取布尔，本轮不产出对象
+  while (d->index[j]) {  // pyl_eq 可重入并搬迁
     if (d->index[j] != DICT_TOMB) {
       uint32_t ei = d->index[j] - 1;
       Value ek = d->entries[ei].k;
-      if (ek != VAL_UNDEF && pyl_eq(vm, ek, k)) {
+      if (ek != VAL_UNDEF && pyl_eq(vm, ek, K())) {
+        d = D();
         if (!(d->gen == gen0 && d->index && j < d->icap &&
               d->index[j] == ei + 1 && d->entries[ei].k == ek)) goto restart;
         d->entries[ei].k = VAL_UNDEF;  // 死槽（迭代时跳过；rehash 时压缩）
@@ -1284,7 +1353,8 @@ restart:
         return true;
       }
     }
-    // pyl_eq 返回 false 也可能改了结构（rehash 换了 index 数组 / 容量变了）
+    d = D();
+    k = K();
     if (d->gen != gen0) goto restart;
     j = (j + 1) & (d->icap - 1);
   }

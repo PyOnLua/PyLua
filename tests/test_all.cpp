@@ -1376,6 +1376,7 @@ static void test_threads_oom() {
   for (long n : {boot + 5, boot + 800, boot + 20000}) {
     snprintf(nbuf, sizeof nbuf, "%ld", n);
     set_env_var("PYLUA_ALLOC_FAIL_HARD", nbuf);
+    env = (Dict*)v_ptr(vm->co->roots[p_env]);  // v8：上一轮可能搬走 env
     CHECK(pyl_run_source_env(*vm, src, (uint32_t)strlen(src), "<thoom>", env) == 0);
   }
   set_env_var("PYLUA_ALLOC_FAIL_HARD", "");
