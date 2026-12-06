@@ -1,0 +1,22 @@
+# T_LIST/T_SET 搬迁：对象复制后内联 items / items 字典随对象走，GC 后内容完整、
+# 容器身份（is）与嵌套引用仍然一致。
+import gc
+
+l = list(range(4096))
+s = set(range(2048))
+nested = [l, {'k': 1}, (1, 2)]
+gc.collect()
+assert len(l) == 4096 and l[0] == 0 and l[4095] == 4095
+assert sum(l) == 4096 * 4095 // 2
+assert len(s) == 2048 and 0 in s and 2047 in s and 2048 not in s
+assert nested[0] is l and nested[1]['k'] == 1 and nested[2] == (1, 2)
+
+# 原位修改跨搬迁：别名看到同一对象
+alias = l
+alias.append(4096)
+gc.collect()
+assert l[-1] == 4096 and len(alias) == 4097
+s.add(99999)
+gc.collect()
+assert 99999 in s and len(s) == 2049
+print('list-set-move OK')

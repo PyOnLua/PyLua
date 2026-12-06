@@ -1989,19 +1989,23 @@ static void test_rem_dedup() {
   {
     List* big = pyl_new_list(*vm);
     uint32_t pb = gc_pin(*vm, v_ptrv(big));
+    auto bigp = [&]() -> List* { return (List*)v_ptr(vm->co->roots[pb]); };  // 可搬：每轮从根槽重取
     gc_minor(*vm);
-    gc_minor(*vm);  // → OLD（晋升补登记）
-    CHECK(gc_is_old((GCObject*)big) && (big->h.marked & GC_REM_T1) != 0);
+    gc_minor(*vm);  // → OLD
+    CHECK(gc_is_old((GCObject*)bigp()));
+    // 搬迁式晋升只在子图含幼年值时才补登记；空列表晋升时不需要登记，第一次写入幼年值才登记
+    list_push(*vm, bigp(), v_ptrv(pyl_new_list(*vm)));
+    CHECK((bigp()->h.marked & GC_REM_T1) != 0);
     uint32_t r0 = vm->gc.rem_n;
-    for (int i = 0; i < 2000; i++) list_push(*vm, big, v_ptrv(pyl_new_list(*vm)));
+    for (int i = 0; i < 1999; i++) list_push(*vm, bigp(), v_ptrv(pyl_new_list(*vm)));
     CHECK(vm->gc.rem_n == r0);  // 同一个持有者只登记一次
     gc_minor(*vm);
     gc_minor(*vm);
     gc_minor(*vm);
-    CHECK(big->size == 2000);
+    CHECK(bigp()->size == 2000);
     bool all_ok = true;
-    for (uint32_t i = 0; i < big->size; i++) {
-      Value v = big->items[i];
+    for (uint32_t i = 0; i < bigp()->size; i++) {
+      Value v = bigp()->items[i];
       all_ok = all_ok && v_is_ptr(v) && v_ptr(v)->tt == T_LIST && ((List*)v_ptr(v))->size == 0;
     }
     CHECK(all_ok);
@@ -2012,20 +2016,21 @@ static void test_rem_dedup() {
   {
     List* h = pyl_new_list(*vm);
     uint32_t ph = gc_pin(*vm, v_ptrv(h));
+    auto hp = [&]() -> List* { return (List*)v_ptr(vm->co->roots[ph]); };
     gc_minor(*vm);
     gc_minor(*vm);
     gc_minor(*vm);  // 晋升补登记的那一轮：转进第二轮
-    list_push(*vm, h, rd_new_marked(*vm, 1));  // h OLD、不在任何缓冲 → 登记
+    list_push(*vm, hp(), rd_new_marked(*vm, 1));  // h OLD、不在任何缓冲 → 登记
     gc_minor(*vm);  // h 转入第二轮
     uint32_t r0 = vm->gc.rem_n;
-    for (int i = 0; i < 500; i++) list_push(*vm, h, rd_new_marked(*vm, i));
+    for (int i = 0; i < 500; i++) list_push(*vm, hp(), rd_new_marked(*vm, i));
     CHECK(vm->gc.rem_n == r0 + 1);  // 只登记一次
     gc_minor(*vm);
     gc_minor(*vm);
     gc_minor(*vm);
-    bool all_ok = h->size == 501;
-    for (uint32_t i = 0; i < h->size && all_ok; i++)
-      all_ok = rd_list_ok(*vm, h->items[i], i == 0 ? 1 : (int)(i - 1));
+    bool all_ok = hp()->size == 501;
+    for (uint32_t i = 0; i < hp()->size && all_ok; i++)
+      all_ok = rd_list_ok(*vm, hp()->items[i], i == 0 ? 1 : (int)(i - 1));
     CHECK(all_ok);
     gc_unpin(*vm, ph);
   }
@@ -2056,6 +2061,7 @@ static void test_major_flip_floating() {
     List* child = mf_tmp_list(*vm);
     uint32_t pc = gc_pin(*vm, v_ptrv(child));
     gc_full(*vm);
+    child = (List*)v_ptr(vm->co->roots[pc]);  // 可搬：晋升后地址以根槽为准
     gc_unpin(*vm, pc);
     CHECK(mf_live(*vm, (GCObject*)child));  // OLD 对象还躺在堆上（未被根引用）
     // 启动增量 major（gc_check 先 minor 再因阈值启动 PROPAGATE）
@@ -2107,8 +2113,14 @@ static void test_inc_barrier() {
     uint32_t p2 = gc_pin(*vm, v_ptrv(P2));
     List* H = pyl_new_list(*vm);
     uint32_t ph = gc_pin(*vm, v_ptrv(H));
+    auto P1p = [&]() -> List* { return (List*)v_ptr(vm->co->roots[p1]); };
+    auto P2p = [&]() -> List* { return (List*)v_ptr(vm->co->roots[p2]); };
+    auto Hp = [&]() -> List* { return (List*)v_ptr(vm->co->roots[ph]); };
     gc_full(*vm);  // 全部晋升 OLD；相位回到 PAUSE
     CHECK(vm->gc.phase == GCS_PAUSE);
+    // 可搬：晋升后地址以根槽为准，抽屉里的值同样从抽屉重取
+    x1 = P1p()->items[0];
+    x2 = P2p()->items[0];
     // 强制启动一轮增量 major：下一次 gc_check 先做一次 minor，再因为"存活量翻倍"启动周期
     vm->gc.live_bytes_last_major = 0;
     vm->gc.young_bytes = vm->gc.total_bytes + (1u << 20);
@@ -2119,14 +2131,14 @@ static void test_inc_barrier() {
     uint16_t old_white = (uint16_t)(vm->gc.current_white & 1);
     CHECK(ib_color((GCObject*)v_ptr(x1)) == old_white);  // C1 未标：本轮死候选
     CHECK(ib_color((GCObject*)v_ptr(x2)) == old_white);
-    CHECK(ib_color((GCObject*)P1) == GC_GRAY);  // 抽屉灰着、待遍历
+    CHECK(ib_color((GCObject*)P1p()) == GC_GRAY);  // 抽屉灰着、待遍历
     // 白盒：H 作为根在标记开始时被压进了灰栈——先把它摘出来，再涂黑。不摘的话，走完这轮时
     // 它照样会被遍历一遍，子对象因此得救：那样测到的是那次遍历，不是写屏障
     {
       uint32_t n = vm->gc.gray_n;
       bool found = false;
       for (uint32_t i = 0; i < n; i++) {
-        if (vm->gc.gray[i] == (GCObject*)H) {
+        if (vm->gc.gray[i] == (GCObject*)Hp()) {
           vm->gc.gray[i] = vm->gc.gray[--n];
           found = true;
           break;
@@ -2135,45 +2147,45 @@ static void test_inc_barrier() {
       CHECK(found);
       vm->gc.gray_n = n;
     }
-    ib_paint((GCObject*)H, GC_BLACK);            // 白盒：持有者涂黑（它的内容为空，不漏标）
+    ib_paint((GCObject*)Hp(), GC_BLACK);         // 白盒：持有者涂黑（它的内容为空，不漏标）
 
     // ① 旧白对象放进黑色容器：子对象被标灰，持有者保持黑色；抽屉里删掉它之后它只经 H 可达
     uint32_t g0 = vm->gc.gray_n;
-    list_push(*vm, H, x1);
+    list_push(*vm, Hp(), x1);
     CHECK(ib_color((GCObject*)v_ptr(x1)) == GC_GRAY);   // 屏障把子对象标灰了
     CHECK(vm->gc.gray_n == g0 + 1);              // 入了一次灰栈
-    CHECK(ib_color((GCObject*)H) == GC_BLACK);   // 持有者没有被重灰
-    P1->items[0] = VAL_NONE;                     // 现在 C1 只经 H 可达
+    CHECK(ib_color((GCObject*)Hp()) == GC_BLACK);   // 持有者没有被重灰
+    P1p()->items[0] = VAL_NONE;                  // 现在 C1 只经 H 可达
     // ② 新建的容器里放着旧白对象，再放进黑色容器
     List* L2 = pyl_new_list(*vm);
     list_push(*vm, L2, x2);  // 写屏障：L2 自己还是白的（本轮新分配）→ 三色屏障不动
     CHECK(ib_color((GCObject*)v_ptr(x2)) == old_white);     // X 仍未着色
-    list_push(*vm, H, v_ptrv(L2));  // 黑容器收下 L2（当前白）→ L2 必须被标灰，否则没人遍历它
+    list_push(*vm, Hp(), v_ptrv(L2));  // 黑容器收下 L2（当前白）→ L2 必须被标灰，否则没人遍历它
     CHECK(ib_color((GCObject*)L2) == GC_GRAY);
-    P2->items[0] = VAL_NONE;                     // 现在 X 只经 L2 → H 可达
+    P2p()->items[0] = VAL_NONE;                  // 现在 X 只经 L2 → H 可达
     // ③ 普通的新对象放进黑色容器
     Value c3 = rd_new_marked(*vm, 333);
-    list_push(*vm, H, c3);
-    CHECK(ib_color((GCObject*)H) == GC_BLACK);
-    CHECK(H->size == 3);
+    list_push(*vm, Hp(), c3);
+    CHECK(ib_color((GCObject*)Hp()) == GC_BLACK);
+    CHECK(Hp()->size == 3);
     // 把这一轮走完：步进到灰栈空 → 原子收尾 → 整程清扫
     int guard = 0;
     while (vm->gc.phase != GCS_PAUSE && guard++ < 100000) gc_check(*vm);
     CHECK(vm->gc.phase == GCS_PAUSE);
-    CHECK(H->size == 3);
-    CHECK(rd_list_ok(*vm, H->items[0], 111));    // ① C1 活着
-    Value v2 = H->items[1];
+    CHECK(Hp()->size == 3);
+    CHECK(rd_list_ok(*vm, Hp()->items[0], 111));    // ① C1 活着
+    Value v2 = Hp()->items[1];
     CHECK(v_is_ptr(v2) && v_ptr(v2)->tt == T_LIST);
     List* l2 = (List*)v_ptr(v2);
     CHECK(l2->size == 1 && rd_list_ok(*vm, l2->items[0], 222));  // ② L2 和里面的 X 都活着
-    CHECK(rd_list_ok(*vm, H->items[2], 333));    // ③ C3 活着
+    CHECK(rd_list_ok(*vm, Hp()->items[2], 333));    // ③ C3 活着
     // 再收两轮，确认它们已经稳定（晋升为老年代、不再依赖任何缓冲）
     gc_minor(*vm);
     gc_minor(*vm);
-    CHECK(rd_list_ok(*vm, H->items[0], 111));
-    l2 = (List*)v_ptr(H->items[1]);
+    CHECK(rd_list_ok(*vm, Hp()->items[0], 111));
+    l2 = (List*)v_ptr(Hp()->items[1]);
     CHECK(l2->size == 1 && rd_list_ok(*vm, l2->items[0], 222));
-    CHECK(rd_list_ok(*vm, H->items[2], 333));
+    CHECK(rd_list_ok(*vm, Hp()->items[2], 333));
     gc_unpin(*vm, ph);
     gc_unpin(*vm, p2);
     gc_unpin(*vm, p1);
@@ -2646,15 +2658,17 @@ static void test_gc_full_midprop() {
     List* B = pyl_new_list(*vm);
     uint32_t pg = gc_pin(*vm, v_ptrv(G));
     uint32_t pb = gc_pin(*vm, v_ptrv(B));
+    auto Gp = [&]() -> List* { return (List*)v_ptr(vm->co->roots[pg]); };
+    auto Bp = [&]() -> List* { return (List*)v_ptr(vm->co->roots[pb]); };
     gc_full(*vm);  // 晋升 OLD；相位 PAUSE
     CHECK(vm->gc.phase == GCS_PAUSE);
     CHECK(gf_enter_propagate(*vm));
-    CHECK(ib_color((GCObject*)G) == GC_GRAY);
+    CHECK(ib_color((GCObject*)Gp()) == GC_GRAY);
     {
       uint32_t n = vm->gc.gray_n;
       bool found = false;
       for (uint32_t i = 0; i < n; i++) {
-        if (vm->gc.gray[i] == (GCObject*)B) {
+        if (vm->gc.gray[i] == (GCObject*)Bp()) {
           vm->gc.gray[i] = vm->gc.gray[--n];
           found = true;
           break;
@@ -2662,40 +2676,47 @@ static void test_gc_full_midprop() {
       }
       CHECK(found);
       vm->gc.gray_n = n;
-      ib_paint((GCObject*)B, GC_BLACK);  // B 的内容为空，涂黑不漏标
+      ib_paint((GCObject*)Bp(), GC_BLACK);  // B 的内容为空，涂黑不漏标
     }
     uint16_t cur_white = (uint16_t)(vm->gc.current_white & 1);
     // ① 新对象 N1 放进灰着的 G：写屏障不动（只管黑的持有者），N1 只经 G 可达
     Value n1 = rd_new_marked(*vm, 11);
-    list_push(*vm, G, n1);
-    CHECK(ib_color((GCObject*)G) == GC_GRAY);
+    list_push(*vm, Gp(), n1);
+    CHECK(ib_color((GCObject*)Gp()) == GC_GRAY);
     CHECK(ib_color(v_ptr(n1)) == cur_white);  // 本轮新分配 = 当前白
     // ② 新列表 N2 里装着新对象 N3，再把 N2 放进黑色的 B：屏障把 N2 标灰；N3 是 N2 还白着时
     // 放进去的，没人标它——N2 若不被遍历，N3 就丢了
     Value n3 = rd_new_marked(*vm, 33);
     List* n2 = pyl_new_list(*vm);
     list_push(*vm, n2, n3);
-    list_push(*vm, B, v_ptrv(n2));
+    list_push(*vm, Bp(), v_ptrv(n2));
     CHECK(ib_color((GCObject*)n2) == GC_GRAY);
-    CHECK(ib_color((GCObject*)B) == GC_BLACK);
+    CHECK(ib_color((GCObject*)Bp()) == GC_BLACK);
     // ③ 本轮新分配的垃圾（谁也不引用）
     Value junk = rd_new_marked(*vm, 44);
     CHECK(gf_on_heap(*vm, v_ptr(junk)));
     // 全量回收撞上进行中的标记
     gc_full(*vm);
     CHECK(vm->gc.phase == GCS_PAUSE);
+    // 可搬：晋升后所有地址以根槽/容器内容为准
+    n1 = Gp()->items[0];
+    n2 = (List*)v_ptr(Bp()->items[0]);
+    n3 = n2->items[0];
     // ①② 三个新对象都活着、内容完好
     CHECK(gf_on_heap(*vm, v_ptr(n1)));
-    CHECK(G->size == 1 && rd_list_ok(*vm, G->items[0], 11));
+    CHECK(Gp()->size == 1 && rd_list_ok(*vm, Gp()->items[0], 11));
     CHECK(gf_on_heap(*vm, (GCObject*)n2) && gf_on_heap(*vm, v_ptr(n3)));
-    CHECK(B->size == 1);
-    List* l2 = (List*)v_ptr(B->items[0]);
+    CHECK(Bp()->size == 1);
+    List* l2 = (List*)v_ptr(Bp()->items[0]);
     CHECK(l2->size == 1 && rd_list_ok(*vm, l2->items[0], 33));
     // ③ 垃圾被收掉：gc.collect() 的语义是"现在就把垃圾收干净"。只走完被打断的周期、不再起
     // 一轮的话它收不掉（那一轮里它是当前白）——所以必须是"先走完、再起一轮"
     CHECK(!gf_on_heap(*vm, v_ptr(junk)));
     // 再收一轮，确认稳定
     gc_full(*vm);
+    n1 = Gp()->items[0];
+    n2 = (List*)v_ptr(Bp()->items[0]);
+    n3 = n2->items[0];
     CHECK(gf_on_heap(*vm, v_ptr(n1)) && gf_on_heap(*vm, (GCObject*)n2) && gf_on_heap(*vm, v_ptr(n3)));
     gc_unpin(*vm, pb);
     gc_unpin(*vm, pg);
@@ -2716,26 +2737,29 @@ static void test_gc_minor_midprop() {
   if (vm->gc.stress == 0) {
     List* G = pyl_new_list(*vm);
     uint32_t pg = gc_pin(*vm, v_ptrv(G));
+    auto Gp = [&]() -> List* { return (List*)v_ptr(vm->co->roots[pg]); };
     gc_full(*vm);  // G 晋升 OLD；相位 PAUSE
     CHECK(vm->gc.phase == GCS_PAUSE);
     CHECK(gf_enter_propagate(*vm));
-    CHECK(ib_color((GCObject*)G) == GC_GRAY);  // 根已入灰栈、未遍历
+    CHECK(ib_color((GCObject*)Gp()) == GC_GRAY);  // 根已入灰栈、未遍历
     Value n = rd_new_marked(*vm, 77);
-    list_push(*vm, G, n);  // 持有者灰着：写屏障不动作，N 只经 G 可达
-    CHECK(ib_color((GCObject*)G) == GC_GRAY);
+    list_push(*vm, Gp(), n);  // 持有者灰着：写屏障不动作，N 只经 G 可达
+    CHECK(ib_color((GCObject*)Gp()) == GC_GRAY);
     CHECK(ib_color(v_ptr(n)) != GC_BLACK);
     // 直调 minor：修复前 gray_n = 0 摘掉灰着的 G，N 非黑 → 本轮幼年清扫放掉
     gc_minor(*vm);
     CHECK(vm->gc.phase == GCS_PAUSE);  // 收口后相位回 PAUSE
-    CHECK(gf_on_heap(*vm, (GCObject*)G));
+    n = Gp()->items[0];  // 可搬：从容器重取
+    CHECK(gf_on_heap(*vm, (GCObject*)Gp()));
     CHECK(gf_on_heap(*vm, v_ptr(n)));
     if (gf_on_heap(*vm, v_ptr(n)))  // 已释放则不再解引用（判死由上一行给出）
-      CHECK(G->size == 1 && rd_list_ok(*vm, G->items[0], 77));
+      CHECK(Gp()->size == 1 && rd_list_ok(*vm, Gp()->items[0], 77));
     // 再收一轮，确认稳定
     gc_full(*vm);
-    CHECK(gf_on_heap(*vm, (GCObject*)G) && gf_on_heap(*vm, v_ptr(n)));
+    n = Gp()->items[0];
+    CHECK(gf_on_heap(*vm, (GCObject*)Gp()) && gf_on_heap(*vm, v_ptr(n)));
     if (gf_on_heap(*vm, v_ptr(n)))
-      CHECK(G->size == 1 && rd_list_ok(*vm, G->items[0], 77));
+      CHECK(Gp()->size == 1 && rd_list_ok(*vm, Gp()->items[0], 77));
     gc_unpin(*vm, pg);
   }
   vm_destroy(vm);

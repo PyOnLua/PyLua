@@ -411,7 +411,7 @@ struct CsvDialect { GCObject h; uint32_t delimiter, quotechar, escapechar;
 // reader：input_iter（pyl_getiter 一次产物）/dialect/fields（当前行字段 list，逐行重建）为脚本引用（trav 挂根）
 struct CsvReader { GCObject h; Value input_iter; Value dialect; Value fields;
                    uint8_t* field; uint32_t field_cap; uint32_t field_len; uint32_t field_blen;
-                   uint8_t state; uint8_t numeric_field; uint32_t line_num; };
+                   uint8_t state; uint8_t numeric_field; uint32_t line_num; uint32_t iter_seq; };
 // writer：write（构造期取到的 fileobj.write 绑定方法）/dialect 脚本引用
 struct CsvWriter { GCObject h; Value write; Value dialect; };
 
@@ -1653,6 +1653,7 @@ struct PinGuard {
   PinGuard(const PinGuard&) = delete;
   PinGuard& operator=(const PinGuard&) = delete;
   void rebind(Value v) { if (slot != kNoSlot) vm.co->roots[slot] = v; }  // 换值不换槽（元素刷新形态）
+  Value get() const { return slot != kNoSlot ? vm.co->roots[slot] : VAL_NONE; }  // 搬迁后的真相
   // 放弃本根：longjmp 落点已按水位把槽批量作废时，析构不得再对陈旧槽 unpin
   void dismiss() { slot = kNoSlot; }
 };
@@ -1680,7 +1681,7 @@ struct IterGuard {
   IterGuard(const IterGuard&) = delete;
   IterGuard& operator=(const IterGuard&) = delete;
   bool next(Value* out) {
-    if (!pyl_iternext(vm, it, out)) return false;
+    if (!pyl_iternext(vm, vm.co->roots[pit], out)) return false;  // 迭代器可能被搬迁：从根槽重取
     vm.co->roots[pelem] = *out;
     return true;
   }
@@ -1742,6 +1743,18 @@ struct GcPause {
   ~GcPause() { pyl_gc_pause_leave(vm, idx); }
   GcPause(const GcPause&) = delete;
   GcPause& operator=(const GcPause&) = delete;
+};
+
+// ============ 搬迁冻结守卫 ============
+// 复杂 native 算法仍持裸对象指针/缓冲时使用：只禁止复制搬迁，GC 照常回收（存活值仍须挂根）。
+// 必须与 CxxGuard 配对使用，保证 longjmp 落点经清理链撤销（单独 RAII 在 longjmp 下不会析构）：
+//   MoveFreeze mf(vm); CxxGuard<MoveFreeze> gmf(vm, &mf);
+struct MoveFreeze {
+  VM& vm;
+  explicit MoveFreeze(VM& vm_) : vm(vm_) { vm.gc.move_freeze++; }
+  ~MoveFreeze() { vm.gc.move_freeze--; }
+  MoveFreeze(const MoveFreeze&) = delete;
+  MoveFreeze& operator=(const MoveFreeze&) = delete;
 };
 
 }  // namespace pyl

@@ -430,10 +430,12 @@ static Value dunder_arith(VM& vm, Op op, Value a, Value b) {
 
 // ================= v0.12 #2：原位增强赋值（k=1 算术指令） =================
 // 内建容器原位族（CPython list/set/dict/bytearray 语义：原位修改、返回 self——id 不变、别名可见）
-static void inplace_list_iadd(VM& vm, List* l, Value b) {
+static void inplace_list_iadd(VM& vm, Value a, Value b) {
+  PinGuard pa(vm, a);
+  auto L = [&]() -> List* { return (List*)v_ptr(pa.get()); };
   // 源是 list/tuple（精确类型，无用户代码）：一次预留 + memcpy（list_extend_bulk 带写屏障）——2026-11-28 批次5A-A10②。
   if (v_is_ptr(b) && (v_ptr(b)->tt == T_LIST || v_ptr(b)->tt == T_TUPLE)) {
-    list_extend_bulk(vm, l, b);
+    list_extend_bulk(vm, L(), b);
     return;
   }
   // 物化吸收（防 l += l 自吸收：直接迭代源会在 push 扩容中悬挂/越读新元素成环）
@@ -442,16 +444,19 @@ static void inplace_list_iadd(VM& vm, List* l, Value b) {
   PinGuard pi(vm, it);
   Value v;
   while (true) {
-    if (!pyl_iternext(vm, it, &v)) break;
+    if (!pyl_iternext(vm, pi.get(), &v)) break;
     list_push(vm, tmp, v);
   }
-  for (uint32_t i = 0; i < tmp->size; i++) list_push(vm, l, tmp->items[i]);
+  for (uint32_t i = 0; i < tmp->size; i++) list_push(vm, L(), tmp->items[i]);  // 迭代期可能搬迁目标
 }
-static void inplace_list_imul(VM& vm, List* l, Value b) {
+static void inplace_list_imul(VM& vm, Value a, Value b) {
+  PinGuard pa(vm, a);
+  auto L = [&]() -> List* { return (List*)v_ptr(pa.get()); };
   int64_t n;
   if (!v_as_int64(vm, b, &n))
     pyl_error(vm, EXC_TYPE, "can't multiply sequence by non-int of type '%s'",
               pyl_type_name(vm, b));
+  List* l = L();  // 转换可调 __index__ → 可能搬迁
   if (n <= 0) { l->size = 0; return; }  // 0/负：清空（原位）
   if (l->size == 0) return;             // 空表乘任意大数仍为空（避免 10**18 空转挂死）
   if ((double)l->size * (double)n > 1.0e8)
@@ -481,106 +486,136 @@ static void inplace_bytearray_iadd(VM& vm, ByteArray* ba, Value b) {
   }
   pyl_error(vm, EXC_TYPE, "can't concat %s to bytearray", pyl_type_name(vm, b));
 }
-static void inplace_set_ior(VM& vm, Set* s, Value b) {
+static void inplace_set_ior(VM& vm, Value a, Value b) {
+  PinGuard pa(vm, a);
   IterGuard ig(vm, b);
   Value v;
   while (true) {
     if (!ig.next(&v)) break;
-    set_add(vm, s, v);
+    set_add(vm, (Set*)v_ptr(pa.get()), v);  // __next__/hash/eq 可能搬迁接收者
   }
 }
-// 交/差/对称差：物化参数为临时 set 再对本集删留（set_add/dict_del 内部无分配点之外的操作——临时 set 与两份名单进作用域保根）
-static void inplace_set_binop(VM& vm, Set* s, Value b, int mode) {  // 0=& 1=- 2=^
+// 交/差/对称差：物化参数为临时 set 再对本集删留。回调（iternext/hash/eq）期间
+// Set/List 都可能被搬迁：本函数所有对象指针一律每次从作用域根槽重取。
+static void inplace_set_binop(VM& vm, Value a, Value b, int mode) {  // 0=& 1=- 2=^
   RootScope scope(vm);
+  RootScope::Slot sr = scope.slot(a);
+  auto S = [&]() -> Set* { return (Set*)v_ptr(scope.get(sr)); };
   Set* o = pyl_new_set(vm, false);
-  scope.keep(v_ptrv(o));
+  RootScope::Slot so = scope.slot(v_ptrv(o));
+  auto O = [&]() -> Set* { return (Set*)v_ptr(scope.get(so)); };
   {
     IterGuard ig(vm, b);
     Value v;
     while (true) {
       if (!ig.next(&v)) break;
-      set_add(vm, o, v);
+      set_add(vm, O(), v);
     }
   }
   if (mode != 2) {
     // 快照遍历后删除——原"边删边迭代"下 dict_del 触发 rehash 压缩（dead>elive&&dead>8）会重排 entries
     List* snap = pyl_new_list(vm);
-    scope.keep(v_ptrv(snap));
-    for (uint32_t i = 0; i < s->items->esize; i++) {
-      Value k = s->items->entries[i].k;
-      if (k != VAL_UNDEF) list_push(vm, snap, k);
+    RootScope::Slot ssnap = scope.slot(v_ptrv(snap));
+    auto SN = [&]() -> List* { return (List*)v_ptr(scope.get(ssnap)); };
+    {
+      Set* s = S();
+      for (uint32_t i = 0; i < s->items->esize; i++) {
+        Value k = s->items->entries[i].k;
+        if (k != VAL_UNDEF) list_push(vm, SN(), k);
+      }
     }
-    for (uint32_t i = 0; i < snap->size; i++) {
-      Value k = snap->items[i];
-      bool in = set_has(vm, o, k);
+    for (uint32_t i = 0; ; i++) {
+      List* sn = SN();
+      if (i >= sn->size) break;
+      Value k = sn->items[i];
+      bool in = set_has(vm, O(), k);  // hash/eq 可能搬迁 s/o
       bool del = (mode == 0 && !in) || (mode == 1 && in);
-      if (del) dict_del(vm, s->items, k);
+      if (del) dict_del(vm, S()->items, k);
     }
     return;
   }
   // ^（对称差）：基于原态两轮收集（s 独有 / o 独有）→ 清空 → 灌回（原"删后补入"会把已删项从 o 拉回——对称差语义错）
   {
     List* keep = pyl_new_list(vm);
-    scope.keep(v_ptrv(keep));
+    RootScope::Slot skeep = scope.slot(v_ptrv(keep));
+    auto KP = [&]() -> List* { return (List*)v_ptr(scope.get(skeep)); };
     List* add = pyl_new_list(vm);
-    scope.keep(v_ptrv(add));
+    RootScope::Slot sadd = scope.slot(v_ptrv(add));
+    auto AD = [&]() -> List* { return (List*)v_ptr(scope.get(sadd)); };
     PinGuard pk(vm, VAL_NONE);
-    for (uint32_t i = 0; i < s->items->esize; i++) {
-      if (!s->items->entries) break;
+    for (uint32_t i = 0; ; i++) {
+      Set* s = S();
+      if (i >= s->items->esize || !s->items->entries) break;
       Value k = s->items->entries[i].k;
       if (k == VAL_UNDEF) continue;
       pk.rebind(k);
-      if (!set_has(vm, o, k)) list_push(vm, keep, k);
+      if (!set_has(vm, O(), k)) list_push(vm, KP(), pk.get());
     }
-    for (uint32_t i = 0; i < o->items->esize; i++) {
-      if (!o->items->entries) break;
-      Value k = o->items->entries[i].k;
-      if (k != VAL_UNDEF) {
-        pk.rebind(k);
-        Value dummy;
-        if (!dict_get(vm, s->items, k, &dummy)) list_push(vm, add, k);
+    for (uint32_t i = 0; ; i++) {
+      Set* oo = O();
+      if (i >= oo->items->esize || !oo->items->entries) break;
+      Value k = oo->items->entries[i].k;
+      if (k == VAL_UNDEF) continue;
+      pk.rebind(k);
+      Value dummy;
+      if (!dict_get(vm, S()->items, k, &dummy)) list_push(vm, AD(), pk.get());
+    }
+    // 清空原集（先快照键）
+    List* snap = pyl_new_list(vm);
+    RootScope::Slot ssnap = scope.slot(v_ptrv(snap));
+    auto SN = [&]() -> List* { return (List*)v_ptr(scope.get(ssnap)); };
+    {
+      Set* s = S();
+      for (uint32_t i = 0; i < s->items->esize; i++) {
+        Value k = s->items->entries[i].k;
+        if (k != VAL_UNDEF) list_push(vm, SN(), k);
       }
     }
-    // 清空原集
-    List* snap = pyl_new_list(vm);
-    scope.keep(v_ptrv(snap));
-    for (uint32_t i = 0; i < s->items->esize; i++) {
-      Value k = s->items->entries[i].k;
-      if (k != VAL_UNDEF) list_push(vm, snap, k);
+    for (uint32_t i = 0; ; i++) {
+      List* sn = SN();
+      if (i >= sn->size) break;
+      dict_del(vm, S()->items, sn->items[i]);
     }
-    for (uint32_t i = 0; i < snap->size; i++) {
-      dict_del(vm, s->items, snap->items[i]);
+    for (uint32_t i = 0; ; i++) {
+      List* kp = KP();
+      if (i >= kp->size) break;
+      set_add(vm, S(), kp->items[i]);
     }
-    for (uint32_t i = 0; i < keep->size; i++) {
-      set_add(vm, s, keep->items[i]);
-    }
-    for (uint32_t i = 0; i < add->size; i++) {
-      set_add(vm, s, add->items[i]);
+    for (uint32_t i = 0; ; i++) {
+      List* ad = AD();
+      if (i >= ad->size) break;
+      set_add(vm, S(), ad->items[i]);
     }
   }
 }
-static void inplace_dict_ior(VM& vm, Dict* d, Value b) {
+static void inplace_dict_ior(VM& vm, Value a, Value b) {
+  RootScope scope(vm);
+  RootScope::Slot sd = scope.slot(a);
+  RootScope::Slot sb = scope.slot(b);
+  auto D = [&]() -> Dict* { return (Dict*)v_ptr(scope.get(sd)); };
+  auto B = [&]() { return scope.get(sb); };
   // mappingproxy（类 __dict__ 视图）是映射：按底层字典（视图留在调用方的操作数槽上保活）
-  if (v_is_ptr(b) && v_ptr(b)->tt == T_MAPPINGPROXY) b = v_ptrv(((MappingProxy*)v_ptr(b))->d);
+  if (v_is_ptr(B()) && v_ptr(B())->tt == T_MAPPINGPROXY)
+    scope.set(sb, v_ptrv(((MappingProxy*)v_ptr(B()))->d));
   // dict 子类实例同上，按载荷（实例留在调用方的操作数槽上保活）
-  if (v_is_ptr(b) && v_ptr(b)->tt == T_INSTANCE) {
-    Instance* ib = (Instance*)v_ptr(b);
-    if (ib->payload != VAL_UNDEF && ib->type->payload_kind == PK_DICT) b = ib->payload;
+  if (v_is_ptr(B()) && v_ptr(B())->tt == T_INSTANCE) {
+    Instance* ib = (Instance*)v_ptr(B());
+    if (ib->payload != VAL_UNDEF && ib->type->payload_kind == PK_DICT) scope.set(sb, ib->payload);
   }
-  if (v_is_ptr(b) && v_ptr(b)->tt == T_DICT) {   // mapping：逐键覆写
-    IterGuard ig(vm, b);
+  if (v_is_ptr(B()) && v_ptr(B())->tt == T_DICT) {   // mapping：逐键覆写
+    IterGuard ig(vm, B());
     PinGuard pv(vm, VAL_NONE);
     Value k;
     while (true) {
       if (!ig.next(&k)) break;
       Value v;
-      if (!dict_get(vm, (Dict*)v_ptr(b), k, &v)) continue;
+      if (!dict_get(vm, (Dict*)v_ptr(B()), k, &v)) continue;  // 键 hash/eq 可能搬迁两端
       pv.rebind(v);
-      dict_set(vm, d, k, v);
+      dict_set(vm, D(), k, pv.get());
     }
     return;
   }
-  IterGuard ig(vm, b);                           // (k, v) 对迭代
+  IterGuard ig(vm, B());                           // (k, v) 对迭代
   Value pair;
   while (true) {
     if (!ig.next(&pair)) break;
@@ -588,7 +623,7 @@ static void inplace_dict_ior(VM& vm, Dict* d, Value b) {
           ((Tuple*)v_ptr(pair))->len == 2))
       pyl_error(vm, EXC_TYPE, "dict update sequence elements must be (key, value) pairs");
     Tuple* t = (Tuple*)v_ptr(pair);
-    dict_set(vm, d, t->items[0], t->items[1]);
+    dict_set(vm, D(), t->items[0], t->items[1]);
   }
 }
 static Rid iop_rid(Op op) {
@@ -611,11 +646,11 @@ Value pyl_arith_inplace(VM& vm, Op op, Value a, Value b) {
     GCObject* o = v_ptr(a);
     switch (op) {
       case OP_ADD:
-        if (o->tt == T_LIST) { inplace_list_iadd(vm, (List*)o, b); return a; }
+        if (o->tt == T_LIST) { inplace_list_iadd(vm, a, b); return pa.get(); }
         if (o->tt == T_BYTEARRAY) { inplace_bytearray_iadd(vm, (ByteArray*)o, b); return a; }
         break;
       case OP_MUL:
-        if (o->tt == T_LIST) { inplace_list_imul(vm, (List*)o, b); return a; }
+        if (o->tt == T_LIST) { inplace_list_imul(vm, a, b); return pa.get(); }
         if (o->tt == T_BYTEARRAY) {
           ByteArray* ba = (ByteArray*)o;
           int64_t n;
@@ -647,18 +682,18 @@ Value pyl_arith_inplace(VM& vm, Op op, Value a, Value b) {
       case OP_BOR:
         if (o->tt == T_SET) {
           if (((Set*)o)->frozen) break;
-          inplace_set_ior(vm, (Set*)o, b); return a;
+          inplace_set_ior(vm, a, b); return pa.get();
         }
-        if (o->tt == T_DICT) { inplace_dict_ior(vm, (Dict*)o, b); return a; }
+        if (o->tt == T_DICT) { inplace_dict_ior(vm, a, b); return pa.get(); }
         break;
       case OP_BAND:
-        if (o->tt == T_SET && !((Set*)o)->frozen) { inplace_set_binop(vm, (Set*)o, b, 0); return a; }
+        if (o->tt == T_SET && !((Set*)o)->frozen) { inplace_set_binop(vm, a, b, 0); return pa.get(); }
         break;
       case OP_SUB:
-        if (o->tt == T_SET && !((Set*)o)->frozen) { inplace_set_binop(vm, (Set*)o, b, 1); return a; }
+        if (o->tt == T_SET && !((Set*)o)->frozen) { inplace_set_binop(vm, a, b, 1); return pa.get(); }
         break;
       case OP_BXOR:
-        if (o->tt == T_SET && !((Set*)o)->frozen) { inplace_set_binop(vm, (Set*)o, b, 2); return a; }
+        if (o->tt == T_SET && !((Set*)o)->frozen) { inplace_set_binop(vm, a, b, 2); return pa.get(); }
         break;
       default: break;
     }
@@ -675,7 +710,7 @@ Value pyl_arith_inplace(VM& vm, Op op, Value a, Value b) {
             if (ib->payload != VAL_UNDEF && ib->type->payload_kind == in->type->payload_kind) bp = ib->payload;
           }
           Value r = pyl_arith_inplace(vm, op, in->payload, bp);
-          return r == in->payload ? a : r;
+          return r == ((Instance*)v_ptr(pa.get()))->payload ? pa.get() : r;
         }
       }
     }
