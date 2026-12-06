@@ -1306,7 +1306,7 @@ static Value n_hash(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 static Value n_id(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
-  if (v_is_ptr(ARG(0))) return pyl_int(vm, (int64_t)(uintptr_t)v_ptr(ARG(0)));
+  if (v_is_ptr(ARG(0))) return pyl_int(vm, (int64_t)v_ptr(ARG(0))->uid);  // 稳定身份号（跨搬迁不变）
   return pyl_int(vm, (int64_t)ARG(0));
 }
 static Value n_format(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -3677,6 +3677,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->meta_call_skip = VAL_UNDEF;  // VM 由 calloc 清零，全零不是 VAL_UNDEF——须显式置"无标记"
   vm->type_dict_epoch = 1;         // 0 保留作 Type::hook_epoch 未初始化哨兵
   vm->ic_epoch = 1;                // ICSlot.valid：0=无效，其余=代际
+  vm->gc.next_uid = 1;             // 稳定身份号从 1 起（0 未使用）
   vm->oom_size = 0;
   vm->rng_state = 0x9E3779B97F4A7C15ull;  // random 内核初值（per-VM；与历史 thread_local 初值一致）
   vm->recursion_limit = 1000;              // CPython 默认值

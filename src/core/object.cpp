@@ -980,7 +980,7 @@ static uint64_t hash_plain(VM& vm, Value v) {
     case T_BYTES: return bytes_hash_lazy((Bytes*)o);
     case T_MEMVIEW: return ((MemView*)o)->hash;
     case T_U32STR: return ((U32Str*)o)->hash;  // 同文本 str 同值（键/元素互通）
-    default: return mix64((uintptr_t)o);  // 函数/原生/模块等：identity
+    default: return mix64(o->uid);  // 函数/原生/模块等：稳定身份号（跨搬迁不变）
   }
 }
 
@@ -1494,6 +1494,7 @@ uint64_t pyl_hash(VM& vm, Value v) {
     }
     case T_INSTANCE: {
       Instance* in = (Instance*)o;
+      uint64_t iuid = o->uid;  // 跨 __hash__ 回调搬迁后仍稳定的身份号
       Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_HASH));
       if (f == VAL_NONE)  // __hash__ = None：类不可哈希（CPython 惯用法；先于载荷判定）
         pyl_error(vm, EXC_TYPE, "unhashable type: '%s'",
@@ -1514,7 +1515,7 @@ uint64_t pyl_hash(VM& vm, Value v) {
         if (v_is_bigint(r)) return mix64(hash_plain(vm, r));
         pyl_error(vm, EXC_TYPE, "__hash__ method should return an integer");
       }
-      return mix64((uintptr_t)o);  // 默认 identity hash
+      return mix64(iuid);  // 默认 identity hash
     }
     case T_SET: {
       Set* s = (Set*)o;
@@ -1974,6 +1975,8 @@ static int instance_cmp_chain(VM& vm, Value a, Value b, uint8_t cmpop, bool* han
              (v_is_ptr(b) && v_ptr(b)->tt == T_INSTANCE);
   if (!*handled) return 0;
   PinGuard pa(vm, a), pb(vm, b);
+  auto A = [&]() { return pa.get(); };  // 钩子回调可能搬迁两侧实例
+  auto B = [&]() { return pb.get(); };
   auto try_dunder = [&](Value self, Value other, Rid rid, Value* rv) -> bool {
     if (!(v_is_ptr(self) && v_ptr(self)->tt == T_INSTANCE)) return false;  // 反射侧可能是裸值
     Instance* i2 = (Instance*)v_ptr(self);
@@ -1998,65 +2001,65 @@ static int instance_cmp_chain(VM& vm, Value a, Value b, uint8_t cmpop, bool* han
       return v_truthy_raw(rr) ? 1 : 0;
     };
     bool any_ltgt = false;
-    int t = t3(a, b, RID_LT);
+    int t = t3(A(), B(), RID_LT);
     if (t >= 0) any_ltgt = true;
     if (t == 1) return -1;
-    t = t3(a, b, RID_GT);
+    t = t3(A(), B(), RID_GT);
     if (t >= 0) any_ltgt = true;
     if (t == 1) return 1;
-    t = t3(b, a, RID_LT);
+    t = t3(B(), A(), RID_LT);
     if (t >= 0) any_ltgt = true;
     if (t == 1) return 1;
-    t = t3(b, a, RID_GT);
+    t = t3(B(), A(), RID_GT);
     if (t >= 0) any_ltgt = true;
     if (t == 1) return -1;
     // 两个方向都“不小于”且至少一个 < / > 钩子有定义 ⇒ 视作相等（排序稳定）。
     if (any_ltgt) return 0;
-    t = t3(a, b, RID_LE);
+    t = t3(A(), B(), RID_LE);
     if (t >= 0) {
       if (!t) return 1;
       Value ee;
-      bool he = try_dunder(a, b, RID_EQ, &ee);
+      bool he = try_dunder(A(), B(), RID_EQ, &ee);
       return (he && v_truthy_raw(ee)) ? 0 : -1;
     }
-    t = t3(a, b, RID_GE);
+    t = t3(A(), B(), RID_GE);
     if (t >= 0) {
       if (!t) return -1;
       Value ee;
-      bool he = try_dunder(a, b, RID_EQ, &ee);
+      bool he = try_dunder(A(), B(), RID_EQ, &ee);
       return (he && v_truthy_raw(ee)) ? 0 : 1;
     }
     return -1000000;  // 无任何比较钩子
   };
   switch (cmpop) {
     case 0: {  // <：排序入口，false 时仍须用反射 < 得到方向
-      int t = op(a, b, RID_LT);
+      int t = op(A(), B(), RID_LT);
       if (t == 1) return -1;
-      t = op(b, a, RID_GT);  // 反射：a<b ⇔ b>a
+      t = op(B(), A(), RID_GT);  // 反射：a<b ⇔ b>a
       if (t == 1) return -1;
       t = three_way();
       if (t != -1000000) return t;
       break;
     }
     case 1: {  // <=
-      int t = op(a, b, RID_LE);
-      if (t < 0) t = op(b, a, RID_GE);  // 反射：a<=b ⇔ b>=a
+      int t = op(A(), B(), RID_LE);
+      if (t < 0) t = op(B(), A(), RID_GE);  // 反射：a<=b ⇔ b>=a
       if (t >= 0) return t ? 0 : 1;
       t = three_way();
       if (t != -1000000) return t;
       break;
     }
     case 2: {  // >
-      int t = op(a, b, RID_GT);
-      if (t < 0) t = op(b, a, RID_LT);  // 反射：a>b ⇔ b<a
+      int t = op(A(), B(), RID_GT);
+      if (t < 0) t = op(B(), A(), RID_LT);  // 反射：a>b ⇔ b<a
       if (t >= 0) return t ? 1 : 2;
       t = three_way();
       if (t != -1000000) return t;
       break;
     }
     case 3: {  // >=
-      int t = op(a, b, RID_GE);
-      if (t < 0) t = op(b, a, RID_LE);  // 反射：a>=b ⇔ b<=a
+      int t = op(A(), B(), RID_GE);
+      if (t < 0) t = op(B(), A(), RID_LE);  // 反射：a>=b ⇔ b<=a
       if (t >= 0) return t ? 0 : -1;
       t = three_way();
       if (t != -1000000) return t;
@@ -2065,7 +2068,7 @@ static int instance_cmp_chain(VM& vm, Value a, Value b, uint8_t cmpop, bool* han
   }
   static const char* CMP_OPS[] = {"<", "<=", ">", ">="};
   pyl_error(vm, EXC_TYPE, "'%s' not supported between instances of '%s' and '%s'",
-            CMP_OPS[cmpop < 4 ? cmpop : 0], pyl_type_name(vm, a), pyl_type_name(vm, b));
+            CMP_OPS[cmpop < 4 ? cmpop : 0], pyl_type_name(vm, A()), pyl_type_name(vm, B()));
 }
 
 int pyl_cmp(VM& vm, Value a, Value b, uint8_t cmpop) {
@@ -3486,16 +3489,19 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
     GCObject* o = v_ptr(obj);
     if (o->tt == T_INSTANCE) {
       Instance* in = (Instance*)o;
+      PinGuard po(vm, obj);  // 实例可搬：每次回调后从根槽重取
+      auto IN = [&]() -> Instance* { return (Instance*)v_ptr(po.get()); };
       // __class__：类型上的 getset 描述符（CPython 里优先于实例字典）——实例的类型。
       if (dunder_name(name, 9) && str_eq(name, pyl_rstr(vm, RID_CLASS))) return v_ptrv(in->type);
       // __dict__：实例属性字典（CPython 同：恒直返 attrs 字典，不经 __getattr__——typing 的_BaseGenericAlias.__getattr__ 用 `'__origin__' in self.__dict__`，落到 __getattr__ 即无限递归）
       if (dunder_name(name, 8) && str_eq(name, pyl_rstr(vm, RID_DICT))) {
-        pyl_inst_materialize(vm, obj);  // shape 快速模式 → 字典模式（幂等）
-        return v_ptrv(in->attrs);
+        pyl_inst_materialize(vm, po.get());  // shape 快速模式 → 字典模式（幂等）
+        return v_ptrv(IN()->attrs);
       }
       {  // 描述符三类型实例：getset 字段（数据描述符——先于实例字典；descr_field_read 自查载荷种类）
         Value fv;
-        if (descr_field_read(vm, obj, name, &fv)) return fv;
+        if (descr_field_read(vm, po.get(), name, &fv)) return fv;
+        in = IN();
       }
       Value out;
       Value cv = type_find_attr(vm, in->type, name);
@@ -3505,27 +3511,29 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
           Wrapper* w = (Wrapper*)v_ptr(wv);
           if (w->kind == W_PROPERTY) {
             if (w->a == VAL_NONE) pyl_error(vm, EXC_ATTRIBUTE, "unreadable attribute '%s'", name->data);
-            Value args[1] = {obj};
+            Value args[1] = {po.get()};
             return pyl_call(vm, w->a, args, 1);
           }
           // 实例 attrs 先于类上非数据描述符（classmethod/staticmethod；CPython 同）
-          if (inst_attr_get(vm, in, name, &out)) return out;
-          if (w->kind == W_CLASSMETHOD) return bind_method(vm, v_ptrv(in->type), w->a);
+          if (inst_attr_get(vm, IN(), name, &out)) return out;
+          if (w->kind == W_CLASSMETHOD) return bind_method(vm, v_ptrv(IN()->type), w->a);
           return w->a;  // staticmethod
         }
         // 实例 attrs 先于类方法 bind
-        if (inst_attr_get(vm, in, name, &out)) return out;
-        if (v_is_ptr(cv) && (v_ptr(cv)->tt == T_FUNCTION || v_ptr(cv)->tt == T_NATIVE))
-          return bind_method(vm, obj, cv);
-        return cv;
+        if (inst_attr_get(vm, IN(), name, &out)) return out;
+        Value cv2 = type_find_attr(vm, IN()->type, name);
+        if (v_is_ptr(cv2) && (v_ptr(cv2)->tt == T_FUNCTION || v_ptr(cv2)->tt == T_NATIVE))
+          return bind_method(vm, po.get(), cv2);
+        return cv2;
       }
-      if (inst_attr_get(vm, in, name, &out)) return out;
-      Value ga = type_find_attr(vm, in->type, pyl_rstr(vm, RID_GETATTR));
+      if (inst_attr_get(vm, IN(), name, &out)) return out;
+      Value ga = type_find_attr(vm, IN()->type, pyl_rstr(vm, RID_GETATTR));
       if (ga != VAL_UNDEF) {
-        Value gargs[2] = {obj, v_ptrv(name)};  // 未绑定函数：显式传 self
+        Value gargs[2] = {po.get(), v_ptrv(name)};  // 未绑定函数：显式传 self
         return pyl_call(vm, ga, gargs, 2);
       }
 #ifdef PYL_VM_TRACE
+      in = IN();
       {
         char tb[160];
         int tn = snprintf(tb, sizeof(tb),
@@ -3941,6 +3949,8 @@ static bool descr_readonly_field(VM& vm, uint8_t pk, Str* name) {
 // PyObject_GenericSetAttr 同序；object.__setattr__ 与无自定义 __setattr__ 时的公共落点。
 void pyl_inst_setattr_generic(VM& vm, Value obj, Str* name, Value v) {
   Instance* in = (Instance*)v_ptr(obj);
+  PinGuard pobj(vm, obj);  // 实例可搬：探测里的 __eq__ 可能触发 GC
+  auto IN = [&]() -> Instance* { return (Instance*)v_ptr(pobj.get()); };
   if (descr_readonly_field(vm, in->type->payload_kind, name))
     pyl_error(vm, EXC_ATTRIBUTE, "attribute '%s' of '%s' objects is not writable",
               name->data, in->type->name ? in->type->name->data : "?");
@@ -4007,6 +4017,7 @@ void pyl_inst_setattr_generic(VM& vm, Value obj, Str* name, Value v) {
   // 把 __dict__ 整体替换。旧实现拿旧下标直接写 in->attrs，新字典可能 entries==nullptr。
   // 这里 pin 住探测时的字典，探测后复核仍是同一字典/同一条目；变化则重试或走原子 set。
   for (uint32_t tries = 0; tries < 64; tries++) {
+    in = IN();
     if (!in->attrs) {
       in->attrs = pyl_new_dict(vm);
       // 首建边无屏障——OLD 实例惰性建表（如 self.cache={}）时新生 dict下轮 minor 无人标记即被回收
@@ -4015,16 +4026,19 @@ void pyl_inst_setattr_generic(VM& vm, Value obj, Str* name, Value v) {
     Dict* d0 = in->attrs;
     PinGuard pd(vm, v_ptrv(d0));
     int32_t ei = dict_find_index_str(vm, d0, name);
-    if (in->attrs != d0) continue;  // __eq__ 期间 __dict__ 被替换：以新字典重试
-    if (ei >= 0 && (uint32_t)ei < d0->esize && d0->entries[ei].k == v_ptrv(name)) {
-      d0->entries[ei].v = v;
-      d0->version++;
+    in = IN();
+    Dict* dnow = (Dict*)v_ptr(pd.get());  // 探测期间 attrs 字典也可能被搬迁
+    if (in->attrs != dnow) continue;  // __eq__ 期间 __dict__ 被替换：以新字典重试
+    if (ei >= 0 && (uint32_t)ei < dnow->esize && dnow->entries[ei].k == v_ptrv(name)) {
+      dnow->entries[ei].v = v;
+      dnow->version++;
       // 🔴holder 须为直接容器 attrs dict：记忆集重扫traverse_obj(holder)
-      gc_barrier(vm, (GCObject*)d0, v);
+      gc_barrier(vm, (GCObject*)dnow, v);
       return;
     }
-    dict_set_str(vm, d0, name, v);
-    if (in->attrs == d0) {
+    dict_set_str(vm, dnow, name, v);
+    in = IN();
+    if (in->attrs == dnow) {
       in->attrs_version++;  // 形状变化（新键插入）：IC/迭代器失效
       return;
     }
