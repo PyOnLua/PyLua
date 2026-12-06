@@ -578,6 +578,8 @@ constexpr uint16_t GC_ASCII = (uint16_t)1 << 10;
 // 搬迁 GC 瞬时位（仅 nursery 收集期使用；sweep/收尾必须清理）
 constexpr uint16_t GC_FORWARDED = (uint16_t)1 << 11;   // from-space 对象已转发；next 存新址
 constexpr uint16_t GC_COPY_PROMOTE = (uint16_t)1 << 12;  // 晋升对象的子图也晋升（避免老→幼边）
+constexpr uint16_t GC_EPOCH_MASK = (uint16_t)3 << 14;    // 标记 epoch（1..3；0=新对象/未标记）
+constexpr uint8_t  GC_EPOCH_SHIFT = 14;
 inline bool str_is_ascii(const Str* s) { return (s->h.marked & GC_ASCII) != 0; }
 // 8 字节块快扫：任一字节高位即非 ASCII。
 inline bool str_bytes_are_ascii(const char* p, uint32_t n) {
@@ -622,6 +624,7 @@ struct GC {
   GCObject** remembered2; uint32_t rem2_n, rem2_cap;  // TOUCHED t2
   // 配套：OLD 容器的新 entry 须重扫至子对象晋升 OLD 为止，单轮会令 SURVIVAL 裸奔
   uint8_t current_white;         // bit0：major 周期开始翻转（白位协议）
+  uint8_t mark_epoch;            // 当前 major 标记 epoch（1..3；0 保留给未标记对象）
   uint8_t in_minor;              // 分代 minor 进行中：mark 层跳过 OLD 对象
   size_t total_bytes;            // 活动字节估算
   size_t live_bytes_last_major;
@@ -1661,8 +1664,10 @@ struct Rooted {
   ~Rooted() { gc_unpin(vm, slot); }
   Rooted(const Rooted&) = delete;
   Rooted& operator=(const Rooted&) = delete;
-  operator T() const { return obj; }
-  T operator->() const { return obj; }
+  // 搬迁 GC：根槽才是真相，obj 只是缓存；每次解引用都从槽重取。
+  T get() const { return (T)v_ptr(vm.co->roots[slot]); }
+  operator T() const { return get(); }
+  T operator->() const { return get(); }
   void rebind(T o2) { obj = o2; vm.co->roots[slot] = v_ptrv(o2); }  // 换持（旧值交 GC）
 };
 // 迭代器+当前元素双根（元素 pin 咽喉点化后保留为纵深防御）：next 命中即刷新元素槽
