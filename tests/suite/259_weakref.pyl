@@ -7,12 +7,17 @@ class Node:
     def __init__(self, v):
         self.v = v
 
+# 弱引用不延长寿命：要断言"活对象可 deref"，referent 必须另有显式根。
+# 不能依赖"函数返回后 GC 尚未运行"——移动式分代 GC 在任一安全点都可能回收。
+keep = []
 def mk_plain():
     n = Node(7)
+    keep.append(n)  # 显式根，跨安全点/搬迁保活
     return weakref.ref(n)
 
 r = mk_plain()
 print('live:', r() is not None, r().v)
+keep.clear()
 gc.collect()
 print('dead:', r() is None)
 

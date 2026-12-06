@@ -631,6 +631,7 @@ static pyl_value markbox_set(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
   (void)ab; (void)kw;
   MarkBox* m = (MarkBox*)user;
   if (nargs != 1) api->raise(vm, "markbox.set expects 1 arg");
+  if (m->has && m->api) m->api->handle_release(m->vm, m->held);  // 覆盖前释放旧持久句柄
   m->held = api->arg(vm, 0);
   m->has = 1;
   m->api = api;

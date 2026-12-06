@@ -1,6 +1,6 @@
 # ABI v8：插件对象字段中的句柄跨 GC 搬迁仍然有效。
-# BigInt 是复制式 nursery 的可搬类型；handle_retain_slot 把它升级为持久句柄，
-# gc.collect 后插件 get 读回同一对象值。
+# 覆盖当前可搬白名单：BigInt/int64、Dict、Tuple；handle_retain_slot 把它们升级为持久句柄，
+# gc.collect 后插件 get 读回同一对象（identity 不变、内容完好）。
 import gc
 
 m = loadlib('build/testext.pil', 'pyl_module_testext')
@@ -11,6 +11,19 @@ big = 2 ** 200
 mk.set(big)
 gc.collect()
 assert mk.get() == big
+
+# 容器：Dict/Tuple 的 payload 随对象复制，句柄槽由 GC 就地写回
+d = {'k': [1, 2, 3], 'n': 0}
+mk.set(d)
+gc.collect()
+assert mk.get() is d
+assert mk.get()['k'] == [1, 2, 3]
+
+t = tuple(range(64))
+mk.set(t)
+gc.collect()
+assert mk.get() is t
+assert len(mk.get()) == 64 and mk.get()[0] == 0 and mk.get()[63] == 63
 
 # 覆盖一次句柄表项复用：旧值释放、新值仍可读。
 mk.set(2 ** 300)

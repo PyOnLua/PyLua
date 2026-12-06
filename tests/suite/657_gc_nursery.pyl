@@ -1,4 +1,4 @@
-# 657_gc_nursery — semispace 搬迁（BigInt/int64 白名单）：复制/晋升后根槽与容器值仍正确
+# 657_gc_nursery — semispace 搬迁（可搬白名单：BigInt/int64/Dict/Tuple）：复制/晋升后根槽与容器值仍正确
 import gc
 
 x = 2 ** 200
