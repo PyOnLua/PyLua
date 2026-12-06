@@ -2681,10 +2681,7 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
       }
       if (hk && hk->getattr) {  // ② 钩子（err=1 视同未命中）
         int err = 0;
-        PluginObj* save_self = vm.ext_self;
-        vm.ext_self = po;
-        Value r = hk->getattr(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self, name->data, &err);
-        vm.ext_self = save_self;
+        Value r = pyl_ext_hook_getattr(vm, po, name, &err);
         if (!err) { *out = r; return true; }
       }
       if (po->attrs) {  // ③ 脚本属性字典
@@ -2971,10 +2968,7 @@ bool pyl_trygetitem(VM& vm, Value obj, Value key, Value* out) {
       const pyl_obj_hooks* hk = po->hooks;
       if (!hk || !PYL_OBJ_HAS(hk, getitem) || !hk->getitem) return false;
       int err = 0;
-      PluginObj* save_self = vm.ext_self;
-      vm.ext_self = po;
-      Value r = hk->getitem(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self, key, &err);
-      vm.ext_self = save_self;
+      Value r = pyl_ext_hook_getitem(vm, po, key, &err);
       if (err) return false;
       *out = r;
       return true;
@@ -3651,11 +3645,7 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       // ② 插件 getattr 钩子
       if (hk && hk->getattr) {
         int err = 0;
-        PluginObj* save_self = vm.ext_self;
-        vm.ext_self = po;
-        Value r = hk->getattr(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self,
-                              name->data, &err);
-        vm.ext_self = save_self;
+        Value r = pyl_ext_hook_getattr(vm, po, name, &err);
         if (!err) return r;  // err=1 统一按"无此属性"（钩子内其它报错亦然——契约）
       }
       // ③ 脚本属性字典（仅 ALLOW_ATTRS 可达）
@@ -4035,11 +4025,7 @@ void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
                         : (po->type && po->type->name ? po->type->name->data : "plugin");
       bool attrs_ok = plugin_allows_attrs(hk);
       if (hk && hk->setattr) {
-        PluginObj* save_self = vm.ext_self;
-        vm.ext_self = po;
-        int rc = hk->setattr(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self,
-                             name->data, v);
-        vm.ext_self = save_self;
+        int rc = pyl_ext_hook_setattr(vm, po, name, v);
         if (rc == 0) return;
         if (!(rc == -1 && attrs_ok))  // -1 = 回落脚本属性字典（仅 ALLOW_ATTRS）
           pyl_error(vm, EXC_ATTRIBUTE, "cannot set attribute '%s' on '%s' object",
@@ -4729,10 +4715,7 @@ Value pyl_getitem(VM& vm, Value obj, Value key) {
         if (!hk || !PYL_OBJ_HAS(hk, getitem) || !hk->getitem)
           pyl_error(vm, EXC_TYPE, "'%s' object is not subscriptable", pyl_type_name(vm, obj));
         int err = 0;
-        PluginObj* save_self = vm.ext_self;
-        vm.ext_self = po;
-        Value r = hk->getitem(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self, key, &err);
-        vm.ext_self = save_self;
+        Value r = pyl_ext_hook_getitem(vm, po, key, &err);
         if (err) {
           Str* kr = pyl_repr(vm, key);
           pyl_error(vm, EXC_KEY, "%s", kr->data);
@@ -5185,10 +5168,7 @@ bool pyl_truthy(VM& vm, Value v) {
       const pyl_obj_hooks* hk = po->hooks;
       if (hk && PYL_OBJ_HAS(hk, len) && hk->len) {
         int err = 0;
-        PluginObj* save_self = vm.ext_self;
-        vm.ext_self = po;
-        int64_t n = hk->len(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self, &err);
-        vm.ext_self = save_self;
+        int64_t n = pyl_ext_hook_len(vm, po, &err);
         if (err) pyl_error(vm, EXC_TYPE, "object of type '%s' has no len()", pyl_type_name(vm, v));
         return n != 0;
       }
@@ -5241,10 +5221,7 @@ uint64_t pyl_len(VM& vm, Value v) {
         const pyl_obj_hooks* hk = po->hooks;
         if (hk && PYL_OBJ_HAS(hk, len) && hk->len) {
           int err = 0;
-          PluginObj* save_self = vm.ext_self;
-          vm.ext_self = po;
-          int64_t n = hk->len(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self, &err);
-          vm.ext_self = save_self;
+          int64_t n = pyl_ext_hook_len(vm, po, &err);
           if (!err) {
             if (n < 0) pyl_error(vm, EXC_VALUE, "__len__() should return >= 0");
             return (uint64_t)n;
@@ -5437,10 +5414,7 @@ bool pyl_contains(VM& vm, Value item, Value container) {
         const pyl_obj_hooks* hk = po->hooks;
         if (hk && PYL_OBJ_HAS(hk, contains) && hk->contains) {
           int err = 0;
-          PluginObj* save_self = vm.ext_self;
-          vm.ext_self = po;
-          int r = hk->contains(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self, item, &err);
-          vm.ext_self = save_self;
+          int r = pyl_ext_hook_contains(vm, po, item, &err);
           if (err)
             pyl_error(vm, EXC_TYPE, "argument of type '%s' is not iterable", pyl_type_name(vm, container));
           return r != 0;
@@ -5545,13 +5519,10 @@ Value pyl_getiter(VM& vm, Value v) {
         PluginObj* po = (PluginObj*)o;
         const pyl_obj_hooks* hk = po->hooks;
         if (!hk || !PYL_OBJ_HAS(hk, iter) || !hk->iter) break;  // → 不可迭代
-        pyl_value itv = PYL_NONE;
-        PluginObj* save_self = vm.ext_self;
-        vm.ext_self = po;
-        int rc = hk->iter(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self, &itv);
-        vm.ext_self = save_self;
-        if (rc == 0 || itv == PYL_UNDEF) return v;
-        return (Value)itv;
+        Value itv = VAL_UNDEF;
+        int rc = pyl_ext_hook_iter(vm, po, &itv);
+        if (rc == 0 || itv == VAL_UNDEF) return v;
+        return itv;
       }
       case T_TYPE: {
         // iter(类) 走 type(类).__iter__ 同型
@@ -5718,13 +5689,10 @@ bool pyl_iternext(VM& vm, Value iter, Value* out) {
     const pyl_obj_hooks* hk = po->hooks;
     if (!hk || !PYL_OBJ_HAS(hk, next) || !hk->next)
       pyl_error(vm, EXC_TYPE, "'%s' object is not an iterator", pyl_type_name(vm, iter));
-    pyl_value outv = PYL_NONE;
-    PluginObj* save_self = vm.ext_self;
-    vm.ext_self = po;
-    int rc = hk->next(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self, &outv);
-    vm.ext_self = save_self;
+    Value outv = VAL_NONE;
+    int rc = pyl_ext_hook_next(vm, po, &outv);
     if (rc == 0) return false;
-    *out = (Value)outv;
+    *out = outv;
     return true;
   }
   if (o->tt == T_INSTANCE) {

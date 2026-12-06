@@ -12,12 +12,13 @@
 // + 通用 8 槽（self_value/find_global/pcall_kw/kwargs/repr_value/isinstance/plugin_self/type_name）；
 // 同版本表尾再追加 1 槽 aio_watch_cb（就绪回调，无需脚本侧消费者）。
 // pyl_obj_hooks 不变。v1–v5 布局与旧插件行为零变更。
-// v7：表尾追加 gc_poll；同版本表尾再追加 roots_mark/roots_push/roots_release（根作用域）。
-// v7 布局（最终版，无兼容层）：删除 v1 的 pin/unpin 两槽；v2–v6 全部槽前移 2 位；
-// 表尾 = gc_poll + roots_mark/roots_push/roots_release（函数槽 62 个）。本版本只内部使用，
-// 旧 .pil 必须按本头重编。
-// C++ 插件可选薄封装（PinGuard/RootScope/RootFrame/IterGuard/RawBufOwner/CxxGuard）见同目录 pylua_ext.hpp。
-#define PYL_ABI_VERSION 7
+// v8：pyl_value 改为“立即数或句柄”，允许 GC 在 native/插件执行期搬迁：
+//   · 对象值一律经 per-VM 句柄表；句柄是 GC 根，搬迁时就地更新，C 局部/结构体里的句柄不会悬垂；
+//   · 临时句柄属于当前 native/插件调用帧，跨调用保存必须 handle_retain_slot 升级为持久句柄；
+//   · 持久句柄用 handle_release 释放（插件对象在 free/清理钩子里释放自己的字段）；
+//   · roots_* 保留为 no-op（句柄本身已是根），旧调用点可继续编译。
+// 布局不再做 struct_size 逐字段探测；旧 .pil 必须按本头重编。
+#define PYL_ABI_VERSION 8
 
 // 就绪位（aio_watch / aio_watch_cb 的 mask）
 #define PYL_AIO_READ     1u
@@ -37,7 +38,9 @@
 extern "C" {
 #endif
 
-// NaN-box 不透明值（64 位）。单例常量为固定位模式，直接 == 比较。
+// ABI v8 不透明值（64 位）：立即数（None/True/False/int48/double）或 GC 句柄。
+// 单例常量为固定位模式，可直接 == 比较；对象值不要自行解址，只经 API 使用。
+// 句柄在所属调用帧内稳定（GC 搬迁会更新表项），跨调用保存先 handle_retain_slot。
 typedef uint64_t pyl_value;
 typedef struct pyl_vm pyl_vm;   // 虚拟机（不透明，api 首参）
 typedef struct pyl_kw  pyl_kw;  // 关键字参数表（不透明，仅经 kwarg 读取）
@@ -287,7 +290,22 @@ struct pyl_ApiV1 {
   // 必须后进先出配对；跨 native 返回的长期值请放进 GC 可见容器（mark 钩子）。
   uint32_t (*roots_mark)(pyl_vm*);
   void     (*roots_push)(pyl_vm*, pyl_value);
-  void     (*roots_release)(pyl_vm*, uint32_t mark);
+  void     (*roots_release)(pyl_vm*, uint32_t);
+
+  // ---- v8：句柄生命周期（roots_* 保留为 no-op；句柄本身即根） ----
+  // 把当前帧的临时句柄升级为持久句柄；立即数/已持久原样返回。持久句柄需 release。
+  pyl_value (*handle_retain)(pyl_vm*, pyl_value);
+  // 就地升级槽：字段赋值后调用；返回 1 = 发生了升级。
+  int       (*handle_retain_slot)(pyl_vm*, pyl_value*);
+  // 释放持久句柄（临时句柄无需释放，帧返回自动作废；release 临时句柄也安全）。
+  void      (*handle_release)(pyl_vm*, pyl_value);
+  // 解码后比较对象身份（跨搬迁有效）；不是句柄位比较。
+  int       (*handle_same)(pyl_vm*, pyl_value, pyl_value);
+  // 稳定身份号：字符串/字节为内容哈希族，容器/实例为身份族（跨搬迁稳定）。
+  uint64_t  (*handle_identity)(pyl_vm*, pyl_value);
+  // 复制借用数据（推荐跨后续 API 调用缓存内容时使用）；cap 不足返回所需长度。
+  size_t    (*str_copy)(pyl_vm*, pyl_value, char* dst, size_t cap);
+  size_t    (*bytes_copy)(pyl_vm*, pyl_value, void* dst, size_t cap);
 };
 
 #ifdef __cplusplus

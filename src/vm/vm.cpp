@@ -4545,6 +4545,10 @@ __attribute__((noinline)) void pyl_land_recover(VM& vm, jmp_buf* jb, jmp_buf* sa
   pyl_gc_pause_land(vm, pause_depth0);
   pyl_sb_cleanup(vm, jb);  // P1-2：本层登记的半成品 StrBuf（native 域 sb 场景）
   pyl_cxx_cleanup(vm, jb);  // H14：本层 C++ 容器/句柄清理
+  // 注意：不能在这里按 abi_temp_floor 截断。pyl_land_recover 的落点可能在外层插件帧内部
+  // （如 f_parse 内的 pcall_native），截断会把外层仍存活的临时句柄作废。各自帧在正常返回
+  // 时释放；longjmp 抛弃的帧由最外层插件入口/宿主 pcall 收口。
+  vm.abi_roots_n = vm.abi_roots_floor;  // v8 roots_* 计数：被抛弃帧的 push 一并作废
   vm.recover = saved;
   vm.ext_self = nullptr;        // v6：被抛弃的插件分发上下文不得残留（self_value 的失效保证）
   if (vm.co == entry_co) {  // 防御：协程切换病理下不动（resume 侧自管）

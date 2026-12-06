@@ -101,6 +101,10 @@ static void deliver_notices(const pyl_ApiV1* api, pyl_vm* vm, PgConn* c) {
 static void conn_free(void* self) {
   PgConn* c = (PgConn*)self;
   if (!c) return;
+  if (c->api) {
+    c->api->handle_release(c->vm, c->notice_handler);
+    c->api->handle_release(c->vm, c->notify_handler);
+  }
   if (c->conn) g_pg.finish(c->conn);  // 引用归零即断开
   c->conn = NULL;
   drop_notices(c);
@@ -119,6 +123,8 @@ pyl_value pg_conn_wrap(const pyl_ApiV1* api, pyl_vm* vm, lpq_conn* conn) {
   // 脚本值槽位须在建盒前置为 None：mark 钩子会枚举它们，calloc 出来的 0 不是合法值
   c->notice_handler = PYL_NONE;
   c->notify_handler = PYL_NONE;
+  c->api = api;
+  c->vm = vm;
   g_pg.set_notice_receiver(conn, notice_receiver, c);
   return pg_new_object(api, vm, &PG_CONN_HOOKS, c, conn_free);
 }
@@ -783,8 +789,9 @@ static int conn_setattr(const pyl_ApiV1* api, pyl_vm* vm, void* self, const char
   if (!c) return 1;
   if (!strcmp(name, "notice_handler") || !strcmp(name, "notify_handler")) {
     pyl_value* slot = strcmp(name, "notice_handler") == 0 ? &c->notice_handler : &c->notify_handler;
+    api->handle_release(vm, *slot);
     *slot = pg_is_absent(v) ? PYL_NONE : v;  // None = 取消处理器
-    api->barrier(vm, *slot);
+    api->handle_retain_slot(vm, slot);
     return 0;
   }
   if (!strcmp(name, "nonblocking")) {

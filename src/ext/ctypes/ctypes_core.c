@@ -970,6 +970,11 @@ typedef struct {
 
 static void ct_clo_free(void* self) {
   CtClo* c = (CtClo*)self;
+  if (c->api) {
+    c->api->handle_release(c->vm, c->callable);
+    c->api->handle_release(c->vm, c->wrapper);
+    c->api->handle_release(c->vm, c->box);
+  }
   if (c->root_slot >= 0) ct_clo_free_push(c->st, (uint32_t)c->root_slot);
   if (c->clo) ffi_closure_free(c->clo);
   free(c);
@@ -1274,6 +1279,8 @@ static pyl_value f_make_closure(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   c->st = st;
   c->callable = callable;
   c->wrapper = wrapper;
+  api->handle_retain_slot(vm, &c->callable);
+  api->handle_retain_slot(vm, &c->wrapper);
   c->root_slot = -1;
   c->rspec = rspec;
   c->nfixed_specs = (int32_t)n;
@@ -1313,6 +1320,7 @@ static pyl_value f_make_closure(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   }
   pyl_value box = ct_new_obj_protected(api, vm, &g_clo_hooks, c, ct_clo_free, c);
   c->box = box;  // 建盒之后、任何回调之前写入（此间无 GC 点可触发回调）
+  api->handle_retain_slot(vm, &c->box);
   // box → new_list → list_push 之间只有分配、无 GC 安全点
   pyl_value out = api->new_list(vm);
   api->list_push(vm, out, box);
@@ -1487,7 +1495,9 @@ pyl_value pyl_module__ctypes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
       api->raise(vm, "_ctypes: cannot register VM state");
     }
   }
+  if (st->clo_roots != clo_roots) api->handle_release(vm, st->clo_roots);
   st->clo_roots = clo_roots;
+  api->handle_retain_slot(vm, &st->clo_roots);
   st->clo_free_n = 0;
   api->module_set(vm, m, "_clo_roots", clo_roots);
   api->module_set(vm, m, "ffi_version", api->new_function(vm, f_ffi_version, NULL));
