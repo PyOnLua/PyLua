@@ -1,0 +1,19 @@
+# ABI v8：插件对象字段中的句柄跨 GC 搬迁仍然有效。
+# BigInt 是复制式 nursery 的可搬类型；handle_retain_slot 把它升级为持久句柄，
+# gc.collect 后插件 get 读回同一对象值。
+import gc
+
+m = loadlib('build/testext.pil', 'pyl_module_testext')
+mod = m()
+mk = mod.v5_mark()
+
+big = 2 ** 200
+mk.set(big)
+gc.collect()
+assert mk.get() == big
+
+# 覆盖一次句柄表项复用：旧值释放、新值仍可读。
+mk.set(2 ** 300)
+gc.collect()
+assert mk.get() == 2 ** 300
+print("handle-move OK")
