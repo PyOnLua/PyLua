@@ -1,0 +1,14 @@
+# 增量 major epoch 回归：上一轮 BLACK 的 live Dict 必须在新 major 重新遍历，
+# 其 OLD 字符串键不得被 sweep_full 按“其它白”回收。
+import gc
+
+d = {}
+for i in range(20000):
+    d['k%d' % i] = i
+assert len(d) == 20000
+assert 'k0' in d
+
+gc.collect()
+assert len(d) == 20000
+assert 'k0' in d and 'k19999' in d
+print('epoch-major OK')

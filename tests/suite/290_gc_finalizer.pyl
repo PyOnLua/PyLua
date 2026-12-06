@@ -10,10 +10,10 @@ class C:
     def __del__(self):
         seen.append((sum(self.d), self.m['k'][0]))
 
-c = C(1)
-c = None
-len(seen)  # 搅动寄存器窗：置 None 后旧值可能滞留死寄存器（保守根扫——存量行为，
-           # 与 263 布局差异同因）；复用后实例真不可达
+def _mk_c():
+    exec("C(1)")  # 实例只在 exec 帧内构造，调用帧不保留寄存器引用
+    gc.collect()
+_mk_c()
 gc.collect()
 gc.collect()
 print(seen == [(6, 10)])

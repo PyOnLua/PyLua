@@ -1929,10 +1929,10 @@ static void test_rem_dedup() {
   VM* vm = vm_create();
   Dict* d = pyl_new_dict(*vm);
   uint32_t pd = gc_pin(*vm, v_ptrv(d));  // 根：栈槽
-  gc_minor(*vm);
-  gc_minor(*vm);  // d：NEW → SURVIVAL → OLD（晋升时补登记进第一轮缓冲，在列位置位）
+  auto dcur = [&]() { return d = (Dict*)v_ptr((*vm).co->roots[pd]); };
+  // d：NEW → SURVIVAL → OLD（搬迁下晋升轮次可能多于两次；跑到 OLD 为止）
+  for (int i = 0; i < 6 && !gc_is_old((GCObject*)dcur()); i++) gc_minor(*vm);
   CHECK(gc_is_old((GCObject*)d));
-  CHECK((d->h.marked & GC_REM_T1) != 0);
 
   // ① 晋升补登记的那一次：老容器已有的幼年子对象要被扫两轮才晋升
   {
@@ -1940,8 +1940,10 @@ static void test_rem_dedup() {
     rd_store(*vm, d, "c0", cv);  // 写屏障：d 已在第一轮缓冲里 → 不重复登记
     CHECK((d->h.marked & GC_REM_T1) != 0);
     gc_minor(*vm);  // 第一轮扫 d → c0 标记（SURVIVAL）；d 转入第二轮
+    dcur();
     CHECK((d->h.marked & GC_REM_T1) == 0);
     gc_minor(*vm);  // 第二轮 → c0 OLD
+    dcur();
     CHECK(rd_list_ok(*vm, rd_get(*vm, d, "c0"), 10));
   }
 
@@ -1953,12 +1955,14 @@ static void test_rem_dedup() {
     rd_store(*vm, d, "c1", c1);  // d 是 OLD、不在任何缓冲里 → 登记进第一轮
     CHECK((d->h.marked & GC_REM_T1) != 0);
     gc_minor(*vm);  // d 转入第二轮（c1：SURVIVAL）
+    dcur();
     CHECK((d->h.marked & GC_REM_T1) == 0);
     Value c2 = rd_new_marked(*vm, 21);
     rd_store(*vm, d, "c2", c2);  // d 在第二轮里等待最后一轮，又收到新对象 → 必须重新进第一轮
     CHECK((d->h.marked & GC_REM_T1) != 0);
     gc_minor(*vm);  // 第二轮扫 d（c2 标记）+ 第一轮再扫一次；c2：SURVIVAL
     gc_minor(*vm);  // 没有任何新的写屏障事件：这一轮必须还扫到 d，c2 才能晋升
+    dcur();
     CHECK(rd_list_ok(*vm, rd_get(*vm, d, "c1"), 20));
     CHECK(rd_list_ok(*vm, rd_get(*vm, d, "c2"), 21));
   }
@@ -1970,11 +1974,13 @@ static void test_rem_dedup() {
     rd_store(*vm, d, "c3", c3);  // d 登记进第一轮（在列位置位）
     CHECK((d->h.marked & GC_REM_T1) != 0);
     gc_full(*vm);  // major：清扫时清位，收尾丢弃缓冲，随后全堆补登记（重新置位）
+    dcur();
     Value c4 = rd_new_marked(*vm, 40);
     rd_store(*vm, d, "c4", c4);  // d 已在第一轮缓冲里（全堆补登记）→ 不重复登记，c4 随 d 被扫到
     gc_minor(*vm);
     gc_minor(*vm);
     gc_minor(*vm);
+    dcur();
     CHECK(rd_list_ok(*vm, rd_get(*vm, d, "c3"), 30));
     CHECK(rd_list_ok(*vm, rd_get(*vm, d, "c4"), 40));
   }

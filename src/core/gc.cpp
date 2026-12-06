@@ -141,7 +141,8 @@ static GCObject* gc_copy_nursery(VM& vm, GCObject* o) {
   nw->size = o->size;
   nw->tt = o->tt;
   uint16_t keep = (uint16_t)(o->marked &
-      ~(uint16_t)(0x3u | GC_AGE_MASK | GC_FORWARDED | GC_REM_T1 | GC_COPY_PROMOTE));
+      ~(uint16_t)(0x3u | GC_AGE_MASK | GC_FORWARDED | GC_REM_T1 | GC_COPY_PROMOTE |
+                  GC_EPOCH_MASK));
   nw->marked = (uint16_t)(keep | (promote ? AGE_OLD : AGE_SURVIVAL) | GC_GRAY |
                           (promote ? GC_COPY_PROMOTE : 0));
   if (promote) {
@@ -164,7 +165,6 @@ static GCObject* gc_copy_nursery(VM& vm, GCObject* o) {
 
 static void gc_mark_value(VM& vm, Value* slot);
 static void gc_minor_impl(VM& vm, bool full);
-static void gc_reset_colors_for_major(VM& vm);
 static void traverse_obj(VM& vm, GCObject* o, bool minor_skip_old);
 static void gc_guard_snapshot(VM& vm);
 static void gc_pf_free(VM& vm, void* p, GCObject* owner);
@@ -175,9 +175,15 @@ static void mark_obj_gray(VM& vm, GCObject* o) {
   gc_trace_mark_dead(vm, o);
 #endif
   if (vm.gc.in_minor && gc_is_old(o)) return;  // 分代 minor：OLD/TOUCHED 子图不追（记忆集另行）
+  bool major = vm.gc.phase != GCS_PAUSE;
+  uint16_t ep = (uint16_t)((vm.gc.mark_epoch & 3u) << GC_EPOCH_SHIFT);
   uint16_t c = o->marked & 0x3;
-  if (c == GC_GRAY || c == GC_BLACK) return;
-  o->marked = (o->marked & ~(uint16_t)0x3u) | GC_GRAY;
+  if (c == GC_GRAY || c == GC_BLACK) {
+    // major 周期：上一 epoch 的灰/黑不算本轮已标记，必须重新入灰。
+    if (!major || (o->marked & GC_EPOCH_MASK) == ep) return;
+  }
+  o->marked = (uint16_t)((o->marked & ~(uint16_t)(0x3u | GC_EPOCH_MASK)) | GC_GRAY |
+                         (major ? ep : (o->marked & GC_EPOCH_MASK)));
   gray_push(vm, o);
 }
 // 可写槽协议：GC 只接收字段地址，搬迁阶段就地写回转发/新地址。
@@ -674,8 +680,12 @@ static void gc_mark_roots(VM& vm, bool minor) {
 
 // 灰栈溢出残留补标（冷路径）。
 __attribute__((noinline)) static void gc_gray_rescan(VM& vm) {
+  uint16_t ep = (uint16_t)((vm.gc.mark_epoch & 3u) << GC_EPOCH_SHIFT);
+  bool major = vm.gc.phase != GCS_PAUSE;
   for (GCObject* o = vm.gc.objects; o; o = o->next)
-    if ((o->marked & 0x3) == GC_GRAY && !gray_push(vm, o)) return;
+    if ((o->marked & 0x3) == GC_GRAY &&
+        (!major || (o->marked & GC_EPOCH_MASK) == ep) && !gray_push(vm, o))
+      return;
   GC& g = vm.gc;
   if (!g.nrs[0]) return;
   // 复制的目标是 to-space（不在 objects 链上）；major 期间 active 里的幼年对象也可能置灰。
@@ -688,7 +698,9 @@ __attribute__((noinline)) static void gc_gray_rescan(VM& vm) {
       if (sz < sizeof(GCObject)) return;  // 链损坏：交给法证，避免死循环
       p += ((size_t)sz + 15u) & ~(size_t)15u;
       if (o->marked & GC_FORWARDED) continue;
-      if ((o->marked & 0x3) == GC_GRAY && !gray_push(vm, o)) return;
+      if ((o->marked & 0x3) == GC_GRAY &&
+          (!major || (o->marked & GC_EPOCH_MASK) == ep) && !gray_push(vm, o))
+        return;
     }
   }
 }
@@ -700,8 +712,11 @@ static void gc_check_gray_clean(VM& vm, const char* where) {
     fprintf(stderr, "[apicheck] %s: gray stack non-empty (%u)\n", where, vm.gc.gray_n);
     abort();
   }
+  uint16_t cep = (uint16_t)((vm.gc.mark_epoch & 3u) << GC_EPOCH_SHIFT);
+  bool cmajor = vm.gc.phase != GCS_PAUSE;
   for (GCObject* o = vm.gc.objects; o; o = o->next)
-    if ((o->marked & 0x3) == GC_GRAY) {
+    if ((o->marked & 0x3) == GC_GRAY &&
+        (!cmajor || (o->marked & GC_EPOCH_MASK) == cep)) {
       fprintf(stderr, "[apicheck] %s: leftover GRAY tt=%u o=%p\n",
               where, (unsigned)o->tt, (void*)o);
       abort();
@@ -715,7 +730,8 @@ static void gc_check_gray_clean(VM& vm, const char* where) {
         uint32_t sz = o->size;
         if (sz < sizeof(GCObject)) break;
         p += ((size_t)sz + 15u) & ~(size_t)15u;
-        if ((o->marked & 0x3) == GC_GRAY) {
+        if ((o->marked & 0x3) == GC_GRAY &&
+            (!cmajor || (o->marked & GC_EPOCH_MASK) == cep)) {
           fprintf(stderr, "[apicheck] %s: leftover nursery GRAY tt=%u o=%p\n",
                   where, (unsigned)o->tt, (void*)o);
           abort();
@@ -767,9 +783,14 @@ static void propagate_all(VM& vm, bool minor) {
 
 // ---------------- 清扫（单对象核；整程与增量分片共用） ----
 static inline bool gc_is_dying(VM& vm, GCObject* o, bool minor) {
-  bool dead = minor ? ((o->marked & 0x3) != GC_BLACK)
-                    : ((o->marked & 0x3) == g_other(vm));
-  if (minor && gc_is_old(o)) dead = false;  // 分代：OLD/TOUCHED 只交 major
+  bool dead;
+  if (minor) {
+    dead = (o->marked & 0x3) != GC_BLACK;
+    if (gc_is_old(o)) dead = false;  // 分代：OLD/TOUCHED 只交 major
+  } else {
+    uint16_t ep = (uint16_t)((vm.gc.mark_epoch & 3u) << GC_EPOCH_SHIFT);
+    dead = !((o->marked & 0x3) == GC_BLACK && (o->marked & GC_EPOCH_MASK) == ep);
+  }
   return dead;
 }
 
@@ -1055,12 +1076,13 @@ static bool major_start(VM& vm) {
     g.force_move++;
     gc_minor_impl(vm, true);
     g.force_move--;
-    gc_reset_colors_for_major(vm);
   }
   if (!gc_gray_ready(vm)) return false;
+  // 新 major 周期：epoch 递增，旧周期的黑/灰一律视为未标记；不需要 O(heap) 颜色复位。
+  g.mark_epoch = (uint8_t)(g.mark_epoch % 3u + 1u);
   g.gray_n = 0;
-  gc_mark_roots(vm, false);
   g.phase = GCS_PROPAGATE;
+  gc_mark_roots(vm, false);
   return true;
 }
 
@@ -1247,31 +1269,6 @@ static void gc_bump_move_epoch(VM& vm) {
   vm.type_dict_epoch = te;
 }
 
-// full GC 的 minor 前置阶段会按“minor 规则”跳 OLD 子对象；若把它的 BLACK/GRAY 颜色带入
-// major，major 会跳过已黑 holder，导致这些 OLD 子对象未被标记而被 sweep。这里把全堆颜色
-// 复位为当前白，让 major 从根完整重标（age/其它位保持）。
-static void gc_reset_colors_for_major(VM& vm) {
-  GC& g = vm.gc;
-  uint16_t w = g_white(vm);
-  for (GCObject* o = g.objects; o; o = o->next)
-    o->marked = (uint16_t)((o->marked & ~(uint16_t)(0x3u | GC_COPY_PROMOTE)) | w);
-  if (g.nrs[0]) {
-    for (int s = 0; s < 2; s++) {
-      uint8_t* p = g.nrs[s];
-      uint8_t* end = p + g.nrs_used[s];
-      while (p < end) {
-        GCObject* o = (GCObject*)p;
-        uint32_t sz = o->size;
-        if (sz < sizeof(GCObject)) break;
-        p += ((size_t)sz + 15u) & ~(size_t)15u;
-        o->marked = (uint16_t)((o->marked & ~(uint16_t)(0x3u | GC_COPY_PROMOTE)) | w);
-      }
-    }
-  }
-  g.gray_n = 0;
-  g.arr_flags &= (uint8_t)~GC_F_GRAY_OVERFLOW;
-}
-
 // 完整 major 周期（一步到位）：stress / gc.collect 语义
 void gc_full(VM& vm) {
   GC& g = vm.gc;
@@ -1300,9 +1297,8 @@ void gc_full(VM& vm) {
     g.force_move++;
     gc_minor_impl(vm, true);
     g.force_move--;
-    gc_reset_colors_for_major(vm);  // minor 的 BLACK/GRAY 不得带入 major
   }
-  major_start(vm);
+  major_start(vm);  // epoch 递增，旧 BLACK/GRAY 自动失效
   propagate_all(vm, false);
   major_atomic(vm);  // 根重扫 + 掏灰 + 整程清扫 + 收尾（一步到位）
   // 全量回收后全堆已是 AGE_OLD，且不存在 OLD→幼年边（幼年对象也已升龄）；
@@ -1490,8 +1486,9 @@ void pyl_gc_poll(VM& vm) {
 
 void gc_barrier_slow(VM& vm, GCObject* holder, GCObject* child) {
   GC& g = vm.gc;
+  uint16_t ep = (uint16_t)((g.mark_epoch & 3u) << GC_EPOCH_SHIFT);
   if (g.phase == GCS_PROPAGATE && (holder->marked & 0x3) == GC_BLACK &&
-      (child->marked & 0x3) <= GC_WHITE1) {
+      (holder->marked & GC_EPOCH_MASK) == ep) {
     mark_obj_gray(vm, child);
   }
   // 分代屏障：老年代（OLD/TOUCHED）持幼年引用 → 触碰入记忆集（TOUCHED 龄即"在列"标记，取代旧 GC_OLD/GC_REMEMBERED 双位）
@@ -2204,6 +2201,7 @@ static void gc_register_builtins() {
   // 暂不入列（dict_set 等内核原语已改为根槽重取，但 list/set/attr/threads/stdlib 尚有余量）。
   gc_set_movable(T_BIGINT, true);
   gc_set_movable(T_INT64, true);
+  gc_set_movable(T_DICT, true);
 }
 
 static void gc_ensure_registry() {
