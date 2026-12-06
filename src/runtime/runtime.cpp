@@ -1367,10 +1367,12 @@ bool natiter_next(VM& vm, Value self, Value* out) {
       }
       ScratchMem sc;
       Value* args = (Value*)sc.get(vm, (size_t)it->n * sizeof(Value));
+      uint32_t rbase = s.co->roots_n;  // s.keep 的顺序即 args 下标
       for (int32_t i = 0; i < it->n; i++) {  // nogc: 取出值逐个 s.keep 挂根（RootScope s 本函数级回收）
         if (!pyl_iternext(vm, its[i], &args[i])) { sc.release(vm); return false; }
         s.keep(args[i]);  // 先保活再拉下一个（拉取可跑用户 __next__）
       }
+      for (int32_t i = 0; i < it->n; i++) args[i] = s.co->roots[rbase + (uint32_t)i];  // 后续拉取可能搬迁前面的值
       Value r;
       int rc = pyl_pcall(vm, it->fn, args, (uint32_t)it->n, &r);
       sc.release(vm);
@@ -1390,18 +1392,19 @@ bool natiter_next(VM& vm, Value self, Value* out) {
         s.set(sa, a);
         bool keep;
         if (it->fn == VAL_NONE) {
-          keep = pyl_truthy(vm, a);  // None = 完整真值过滤（CPython 同）
+          keep = pyl_truthy(vm, s.get(sa));  // None = 完整真值过滤（CPython 同）
         } else {
+          Value av = s.get(sa);
           Value r;
-          int rc = pyl_pcall(vm, it->fn, &a, 1, &r);
+          int rc = pyl_pcall(vm, it->fn, &av, 1, &r);
           if (rc) {
             if (exc_is(vm, r, EXC_STOPITER)) return false;
             pyl_throw(vm, r);
           }
           s.set(sr, r);
-          keep = pyl_truthy(vm, r);
+          keep = pyl_truthy(vm, s.get(sr));
         }
-        if (keep) { *out = a; return true; }
+        if (keep) { *out = s.get(sa); return true; }
       }
     }
     case 3: {  // zip
@@ -1409,11 +1412,14 @@ bool natiter_next(VM& vm, Value self, Value* out) {
       ScratchMem sc;
       Value d0 = VAL_NONE;  // n==0（zip）的占位——空元组构造不读内容
       Value* args = it->n ? (Value*)sc.get(vm, (size_t)it->n * sizeof(Value)) : &d0;
+      uint32_t rbase = s.co->roots_n;  // s.keep 的顺序即 args 下标
       int32_t failed = -1;
       for (int32_t i = 0; i < it->n; i++) {  // nogc: 取出值逐个 s.keep 挂根（RootScope s 本函数级回收）
         if (!pyl_iternext(vm, its[i], &args[i])) { failed = i; break; }
         s.keep(args[i]);
       }
+      if (failed < 0)  // 后续拉取可能搬迁前面的值：建元组前从根槽刷新
+        for (int32_t i = 0; i < it->n; i++) args[i] = s.co->roots[rbase + (uint32_t)i];
       if (failed >= 0) {
         sc.release(vm);
         if (!it->strict) return false;
@@ -2632,18 +2638,20 @@ Value n_reduce(VM& vm, uint32_t args_base, int nargs, Dict*) {
   bool has_acc = false;
   if (nargs >= 3) { acc = ARG(2); has_acc = true; }
   RootScope scope(vm);
-  Value it = pyl_getiter(vm, ARG(1)), v;
-  scope.keep(it);
-  RootScope::Slot pin_acc = scope.slot(VAL_NONE);  // 累加器槽：换值不换槽
+  RootScope::Slot sf = scope.slot(f);  // f 也可搬（函数/可调用对象）；iternext 后从槽重取
+  RootScope::Slot sit = scope.slot(pyl_getiter(vm, ARG(1)));
+  RootScope::Slot pin_acc = scope.slot(has_acc ? acc : VAL_NONE);  // 累加器槽：换值不换槽
   while (true) {
-    if (!pyl_iternext(vm, it, &v)) break;
+    Value v;
+    if (!pyl_iternext(vm, scope.get(sit), &v)) break;
     if (!has_acc) { acc = v; has_acc = true; scope.set(pin_acc, acc); continue; }
-    Value args2[2] = {acc, v};
-    acc = pyl_call(vm, f, args2, 2);
+    Value cur = scope.get(pin_acc);  // iternext 可能搬迁累加器
+    Value args2[2] = {cur, v};
+    acc = pyl_call(vm, scope.get(sf), args2, 2);
     scope.set(pin_acc, acc);
   }
   if (!has_acc) pyl_error(vm, EXC_TYPE, "reduce() of empty iterable with no initial value");
-  return acc;
+  return scope.get(pin_acc);
 }
 
 static Value n_delitem(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -2809,8 +2817,9 @@ static Value minmax_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, bool i
       // 严格比较：pyl_cmp 对 NaN 返回 2（无序）
       int c = pyl_cmp(vm, kv, scope.get(pin_kbest));
       if (is_max ? c == 1 : c == -1) {
-        scope.set(pin_best, v);
-        scope.set(pin_kbest, kv);
+        // pyl_cmp（用户 __lt__）可能触发搬迁：最优元素/键从根槽重取
+        scope.set(pin_best, scope.get(pin_v));
+        scope.set(pin_kbest, scope.get(pin_kv));
       }
     }
     return scope.get(pin_best);
@@ -2827,8 +2836,8 @@ static Value minmax_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, bool i
     scope.set(pin_kv, kv);
     int c = pyl_cmp(vm, kv, scope.get(pin_kbest));  // nogc: 每轮只产出比较结果，跨轮值在槽里
     if (is_max ? c == 1 : c == -1) {
-      scope.set(pin_best, v);
-      scope.set(pin_kbest, kv);
+      scope.set(pin_best, scope.get(pin_v));
+      scope.set(pin_kbest, scope.get(pin_kv));
     }
   }
   return scope.get(pin_best);
@@ -2884,7 +2893,7 @@ static Value n_sum(VM& vm, uint32_t args_base, int nargs, Dict*) {
       acc = v_dblv((lo != 0.0 && std::isfinite(lo)) ? hi + lo : hi);
       scope.set(pin_acc, acc);
     }
-    acc = pyl_arith(vm, OP_ADD, acc, v);
+    acc = pyl_arith(vm, OP_ADD, scope.get(pin_acc), v);  // iternext 可能搬迁累加器
     scope.set(pin_acc, acc);
     // CPython builtin_sum 的两个快路径是顺序的两段
     if (from_int && v_is_double(acc)) {

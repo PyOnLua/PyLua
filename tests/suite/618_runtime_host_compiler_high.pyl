@@ -22,6 +22,11 @@ assert res == '{"x":bbbbbbbbbb99|aaaaaaaaaa"y":bbbbbbbbbb2}', res
 print('json_sep ok')
 
 # 2. math.dist / math.sumprod: it2.__next__ clears it1's backing list + gc.collect()
+# 回调里的 GC 会搬迁可搬值（BigInt 等），native 循环必须从根槽重取第一迭代器的元素；
+# PyLua 下开 gc.stress 让每个安全点都回收，使该窗口确定性地被覆盖。
+_stress = hasattr(gc, 'stress_on')
+if _stress:
+    gc.stress_on()
 p1 = [1.5 + 0.25, 2.5 + 0.5]
 class EvilIter:
     def __init__(self, target, vals):
@@ -48,6 +53,8 @@ p2 = [1 << 100, 1 << 101]
 sp = math.sumprod(p2, EvilIter(p2, [3]))
 assert sp == ((1 << 100) * 3)
 print('math_iter ok')
+if _stress:
+    gc.stress_off()
 
 # 3. Parser malformed constructs raise SyntaxError cleanly (no null deref)
 bad_cases = [

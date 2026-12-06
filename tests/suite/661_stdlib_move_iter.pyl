@@ -1,0 +1,64 @@
+# 661_stdlib_move_iter — native 迭代内建在用户 __next__/key/谓词里发生 GC 时的搬迁安全。
+# 每次产出的可搬值都是新生对象（BigInt 等），下一轮取元素前的完整回收会把它复制到新地址：
+# 内建循环必须把已取出的值放在根槽里、并在每次回调返回后从根槽重取，不能继续用 C 局部副本。
+import functools
+import gc
+import math
+
+B1 = 2 ** 100
+B2 = 2 ** 101
+B3 = 2 ** 102
+
+
+class Evil:
+    """先做一次完整回收（含复制式 minor）再产出新生值；下一次 __next__ 会搬走上一轮的值。"""
+
+    def __init__(self, maker, n):
+        self.maker = maker
+        self.n = n
+        self.i = 0
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        gc.collect()
+        gc.collect()
+        if self.i >= self.n:
+            raise StopIteration
+        v = self.maker(self.i)
+        self.i += 1
+        return v
+
+
+def big(k):
+    return 2 ** (100 + k)
+
+
+# sum：acc 在下一轮 __next__ 的 GC 中被搬迁
+print(sum(Evil(big, 3)) == B1 + B2 + B3)
+
+# reduce：同样的累加器窗口
+print(functools.reduce(lambda a, b: a + b, Evil(big, 3)) == B1 + B2 + B3)
+
+# min/max：key 回调里 GC，更新最优元素不得写回陈旧值
+print(min(Evil(lambda k: 2 ** (102 - k), 3), key=lambda x: (gc.collect(), x)[1]) == B1)
+print(max(Evil(lambda k: 2 ** (100 + k), 3), key=lambda x: (gc.collect(), x)[1]) == B3)
+
+# zip：拉第二个源时的 GC 会搬迁第一个源已取出的值
+print(list(zip(Evil(big, 2), Evil(lambda k: k + 1, 2))) == [(B1, 1), (B2, 2)])
+
+# map（多源）与 zip 同型：逐源取值的暂存数组必须刷新
+print(list(map(lambda a, b: a + b, Evil(big, 2), Evil(lambda k: k + 1, 2))) == [B1 + 1, B2 + 2])
+
+
+# filter：谓词回调里 GC，保留下来的元素必须是搬迁后的值
+def pred(x):
+    gc.collect()
+    return x == B2
+
+
+print(list(filter(pred, Evil(big, 2))) == [B2])
+
+# prod：累加器同样跨 __next__ 存活
+print(math.prod(Evil(lambda k: 2 ** (100 if k == 0 else 1), 2)) == B1 * 2)

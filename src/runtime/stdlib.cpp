@@ -385,24 +385,26 @@ static Value mm_isclose(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 static Value mm_dist(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NA2();
   RootScope scope(vm);
-  Value it1 = pyl_getiter(vm, ARG(0));
-  scope.keep(it1);
-  Value it2 = pyl_getiter(vm, ARG(1));
-  scope.keep(it2);
+  // 迭代器与元素都经根槽持有：pyl_iternext 会跑用户 __next__，可搬类型会被重定位
+  RootScope::Slot si1 = scope.slot(pyl_getiter(vm, ARG(0)));
+  RootScope::Slot si2 = scope.slot(pyl_getiter(vm, ARG(1)));
   RootScope::Slot s1 = scope.slot(VAL_NONE);
   RootScope::Slot s2 = scope.slot(VAL_NONE);
   double acc = 0.0;
   while (true) {
     Value v1, v2;
-    bool a = pyl_iternext(vm, it1, &v1);
+    bool a = pyl_iternext(vm, scope.get(si1), &v1);
     if (a) scope.set(s1, v1);
-    bool b = pyl_iternext(vm, it2, &v2);
+    bool b = pyl_iternext(vm, scope.get(si2), &v2);
     if (a != b)
       pyl_error(vm, EXC_VALUE, "both points must have the same number of dimensions");
     if (!a) break;
+    v1 = scope.get(s1);  // 第二次 iternext 可能搬迁刚刚取出的 v1
     scope.set(s2, v2);
     double d1, d2;
-    if (!v_as_double_chk(vm, v1, &d1) || !v_as_double_chk(vm, v2, &d2))
+    if (!v_as_double_chk(vm, v1, &d1))  // __float__ 回调里也可能搬迁
+      pyl_error(vm, EXC_TYPE, "dist() requires real numbers");
+    if (!v_as_double_chk(vm, scope.get(s2), &d2))
       pyl_error(vm, EXC_TYPE, "dist() requires real numbers");
     acc = std::hypot(acc, d1 - d2);
   }
@@ -445,44 +447,42 @@ static Value mm_prod(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (nargs >= 2) start = ARG(1);
   else mm_kw_value(vm, kw, "start", &start);
   RootScope scope(vm);
-  Value it = pyl_getiter(vm, ARG(0));
-  scope.keep(it);
+  RootScope::Slot sit = scope.slot(pyl_getiter(vm, ARG(0)));
   RootScope::Slot sacc = scope.slot(start);
-  Value acc = start;
   Value v;
   while (true) {
-    if (!pyl_iternext(vm, it, &v)) break;
+    if (!pyl_iternext(vm, scope.get(sit), &v)) break;
+    Value acc = scope.get(sacc);  // iternext 可能搬迁累加器
     acc = pyl_arith(vm, OP_MUL, acc, v);
     scope.set(sacc, acc);
   }
-  return acc;
+  return scope.get(sacc);
 }
 static Value mm_sumprod(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NA2();
   RootScope scope(vm);
-  Value it1 = pyl_getiter(vm, ARG(0));
-  scope.keep(it1);
-  Value it2 = pyl_getiter(vm, ARG(1));
-  scope.keep(it2);
+  RootScope::Slot si1 = scope.slot(pyl_getiter(vm, ARG(0)));
+  RootScope::Slot si2 = scope.slot(pyl_getiter(vm, ARG(1)));
   RootScope::Slot s1 = scope.slot(VAL_NONE);
   RootScope::Slot s2 = scope.slot(VAL_NONE);
   RootScope::Slot sp = scope.slot(VAL_NONE);
   RootScope::Slot sa = scope.slot(pyl_int(vm, 0));
-  Value acc = pyl_int(vm, 0);
   while (true) {
     Value v1, v2;
-    bool a = pyl_iternext(vm, it1, &v1);
+    bool a = pyl_iternext(vm, scope.get(si1), &v1);
     if (a) scope.set(s1, v1);
-    bool b = pyl_iternext(vm, it2, &v2);
+    bool b = pyl_iternext(vm, scope.get(si2), &v2);
     if (a != b) pyl_error(vm, EXC_VALUE, "Inputs are not the same length");
     if (!a) break;
+    v1 = scope.get(s1);  // 第二次 iternext 可能搬迁刚刚取出的 v1
     scope.set(s2, v2);
     Value p = pyl_arith(vm, OP_MUL, v1, v2);
     scope.set(sp, p);
-    acc = pyl_arith(vm, OP_ADD, acc, p);
+    p = scope.get(sp);   // __mul__ 回调里可能发生搬迁
+    Value acc = pyl_arith(vm, OP_ADD, scope.get(sa), p);
     scope.set(sa, acc);
   }
-  return acc;
+  return scope.get(sa);
 }
 static Value mm_comb(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NA2();
