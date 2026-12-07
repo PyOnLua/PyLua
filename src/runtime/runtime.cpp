@@ -2097,58 +2097,74 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   if (!(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_TUPLE)) pyl_error(vm, EXC_TYPE, "bases must be tuple");
   if (!(v_is_ptr(ARG(2)) && v_ptr(ARG(2))->tt == T_DICT)) pyl_error(vm, EXC_TYPE, "class body must be dict");
   Str* name = (Str*)v_ptr(ARG(0));
-  Tuple* bases = (Tuple*)v_ptr(ARG(1));
-  Dict* dict = (Dict*)v_ptr(ARG(2));
   RootScope scope(vm);
+  // 入口四值统一挂 LocalPin：后面的 __mro_entries__/元类钩子/__init_subclass__ 都可重入并搬迁，
+  // 裸指针 bases/dict 与 called_as 不能跨调用沿用；B()/D() 每轮从更新后的 Value 重取。
+  Value name_v = ARG(0);
+  Value bases_v = ARG(1);
+  Value dict_v = ARG(2);
+  LocalPin lp_name(vm, name_v), lp_bases(vm, bases_v), lp_dict(vm, dict_v);
+  LocalPin lp_called(vm, called_as);
+  // 第 3/4 个实参（__qualname__ / 类关键字 dict）也入口捕获：后续钩子可重入，不再读栈槽
+  Value arg3_v = nargs >= 4 ? ARG(3) : VAL_NONE;
+  Value arg4_v = nargs >= 5 ? ARG(4) : VAL_NONE;
+  LocalPin lp_arg3(vm, arg3_v), lp_arg4(vm, arg4_v);
+  auto B = [&]() -> Tuple* { return (Tuple*)v_ptr(bases_v); };
+  auto D = [&]() -> Dict* { return (Dict*)v_ptr(dict_v); };
   Value kw_v = kw ? v_ptrv(kw) : VAL_NONE;  // 入口捕获：后续基类钩子可重入搬迁，kw 裸参不能再用
   LocalPin lpk_kw(vm, kw_v);
   // ① __mro_entries__
-  Tuple* orig_bases = nullptr;
+  Value orig_bases_v = VAL_NONE;
+  LocalPin lp_orig(vm, orig_bases_v);
   {
-    Value bv = ARG(1);
+    Value bv = bases_v;  // 原始 bases 独立根：每次 hook 调用后由 LocalPin 更新
+    LocalPin lpbv(vm, bv);
     bool needed = false;
-    for (uint32_t i = 0; i < bases->len && !needed; i++) {
-      needed = base_mro_entries(vm, bases->items[i]) != VAL_UNDEF;
+    for (uint32_t i = 0; i < B()->len && !needed; i++) {
+      needed = base_mro_entries(vm, B()->items[i]) != VAL_UNDEF;
     }
     if (needed) {
-      // 两趟法：原 std::vector<Value> items 跨钩子调用与 pyl_error——longjmp 越过析构泄漏堆。
+      if (B()->len > (uint32_t)SCRATCH_MAX_N) pyl_error(vm, EXC_TYPE, "too many base classes");
+      // 两趟法：hook 返回的替换元组是 fresh 对象，只存 C 数组会被下一次 hook 搬迁——逐项进根槽。
       ScratchMem repsm;
-      Value* reps = (Value*)repsm.get(vm, (size_t)bases->len * sizeof(Value));
-      for (uint32_t i = 0; i < bases->len; i++) {
-        reps[i] = VAL_UNDEF;
-        Value me = base_mro_entries(vm, bases->items[i]);
+      RootScope::Slot* repslots =
+          (RootScope::Slot*)repsm.get(vm, (size_t)B()->len * sizeof(RootScope::Slot));
+      for (uint32_t i = 0; i < B()->len; i++) repslots[i] = scope.slot(VAL_NONE);
+      for (uint32_t i = 0; i < B()->len; i++) {
+        Value me = base_mro_entries(vm, B()->items[i]);
         if (me == VAL_UNDEF) continue;
         Value r = pyl_call(vm, me, &bv, 1);
-        scope.pin(r);
         if (!(v_is_ptr(r) && v_ptr(r)->tt == T_TUPLE))
           pyl_error(vm, EXC_TYPE, "type() doesn't support MRO entry resolution; use types.new_class()");
-        reps[i] = r;
+        scope.set(repslots[i], r);
       }
       uint64_t total = 0;  // 替换后的基类总数（钩子返回的元组可膨胀）
-      for (uint32_t i = 0; i < bases->len; i++)
-        total += reps[i] == VAL_UNDEF ? 1 : ((Tuple*)v_ptr(reps[i]))->len;
+      for (uint32_t i = 0; i < B()->len; i++) {
+        Value ri = scope.get(repslots[i]);
+        total += !v_is_ptr(ri) ? 1 : ((Tuple*)v_ptr(ri))->len;
+      }
       if (total > (uint64_t)SCRATCH_MAX_N) pyl_error(vm, EXC_TYPE, "too many base classes");
       ScratchMem osm;
       Value* items = (Value*)osm.get(vm, (size_t)total * sizeof(Value));
       uint32_t n = 0;
-      for (uint32_t i = 0; i < bases->len; i++) {
-        if (reps[i] == VAL_UNDEF) items[n++] = bases->items[i];
+      for (uint32_t i = 0; i < B()->len; i++) {
+        Value ri = scope.get(repslots[i]);
+        if (!v_is_ptr(ri)) items[n++] = B()->items[i];
         else {
-          Tuple* nt = (Tuple*)v_ptr(reps[i]);
+          Tuple* nt = (Tuple*)v_ptr(ri);
           for (uint32_t j = 0; j < nt->len; j++) items[n++] = nt->items[j];
         }
       }
-      Tuple* eff = pyl_new_tuple(vm, items, n);
-      scope.pin(v_ptrv(eff));
-      bases = eff;
-      orig_bases = (Tuple*)v_ptr(bv);
+      Tuple* eff = pyl_new_tuple(vm, items, n);  // 填表到此处无 GC 点，items 项仍为当前地址
+      bases_v = v_ptrv(eff);        // lp_bases 跟踪；后续 B() 重取
+      orig_bases_v = bv;            // lp_orig 跟踪；__orig_bases__ 用
     }
   }
   {
     // 类体含注解语句时解析器在类体开头置 __annotate__ = None（PEP 649）
     Value av;
     Str* kann = pyl_str_c(vm, "__annotate__");
-    if (dict_get_str(vm, dict, kann, &av) && av == VAL_NONE) dict_del_str(vm, dict, kann);
+    if (dict_get_str(vm, D(), kann, &av) && av == VAL_NONE) dict_del_str(vm, D(), kann);
   }
   // 基类校验 + 元类推导（CPython _calculate_meta 同型）：· 每个基类贡献一个"元类候选"——类基类取其元类
   Type* meta = nullptr;
@@ -2159,17 +2175,21 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
     return v_is_ptr(hv) ? (Dict*)v_ptr(hv) : nullptr;
   };
   Value meta_factory = VAL_UNDEF;  // 显式 metaclass= 不是类对象（类工厂）：建类 = 调用它
+  LocalPin lp_mf(vm, meta_factory);  // 工厂对象可能只存 C 局部（kwds 被用户键改写后失去引用）
   Value pending_initf = VAL_UNDEF;  // 元类只覆盖 __init__：默认造类路径末尾补调（见分派块）
+  LocalPin lp_pending(vm, pending_initf);
   {
     // 元类候选表：原 std::vector<Value> cands 跨 8 处 pyl_error（class C(1): pass 每次必泄）
     ScratchMem candm;
-    Value* cands = (Value*)candm.get(vm, ((size_t)bases->len + 3) * sizeof(Value));
+    Value* cands = (Value*)candm.get(vm, ((size_t)B()->len + 3) * sizeof(Value));
     uint32_t ncands = 0;
     Value nonclass = VAL_UNDEF;
+    LocalPin lp_nonclass(vm, nonclass);  // 错误文案用；基类检查中的 dict_get_str 可重入
     bool any_conflict = false;
     uint8_t layout = 0xFF;  // 类基类带来的内建布局（已带载荷的脚本类照搬；内建类型取其种类）
-    for (uint32_t i = 0; i < bases->len; i++) {
-      Value bi = bases->items[i];
+    for (uint32_t i = 0; i < B()->len; i++) {
+      Value bi = B()->items[i];
+      LocalPin lp_bi(vm, bi);  // 基类检查里的 dict_get_str 可重入：后续 pyl_type_of/error 用当前地址
       bool is_cls = v_is_ptr(bi) && v_ptr(bi)->tt == T_TYPE;
       if (is_cls) {
         Type* b = (Type*)v_ptr(bi);
@@ -2201,7 +2221,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
             b != vm.prim_types[PK_TYPE] && type_payload_base(vm, b) == 0xFF)
           pyl_error(vm, EXC_TYPE, "cannot inherit from builtin type '%s'",
                     b->name ? b->name->data : "?");
-      } else if (orig_bases) {
+      } else if (v_is_ptr(orig_bases_v)) {
         pyl_error(vm, EXC_TYPE, "type() doesn't support MRO entry resolution; use types.new_class()");
       }
       Value mv = pyl_type_of(vm, bi);  // 候选：类基类的元类 / 非类基类的类型
@@ -2222,9 +2242,10 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       pyl_error(vm, EXC_TYPE, "bases must be types; got '%s'", pyl_type_name(vm, nonclass));
     // 显式 metaclass=：从类关键字参数里读出，作为候选参与判定。它是类对象才进候选表；不是类（可调用对象=类工厂）留给元类调用阶段
     Value kwds0_v = kw_v;
-    if (!v_is_ptr(kwds0_v) && nargs >= 5 && v_is_ptr(ARG(4)) && v_ptr(ARG(4))->tt == T_DICT) kwds0_v = ARG(4);
+    if (!v_is_ptr(kwds0_v) && v_is_ptr(arg4_v) && v_ptr(arg4_v)->tt == T_DICT) kwds0_v = arg4_v;
     LocalPin lpk0(vm, kwds0_v);  // 源字典跨键 __hash__/__eq__ 重入：每轮重取
     Value mk = VAL_UNDEF;
+    LocalPin lp_mk(vm, mk);  // 元类候选跨 kwds 副本的键 __hash__/__eq__ 重入
     bool has_meta_kw = v_is_ptr(kwds0_v) &&
                        dict_get_str(vm, (Dict*)v_ptr(kwds0_v), pyl_str_c(vm, "metaclass"), &mk);
     if (has_meta_kw) {
@@ -2274,7 +2295,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
                                 "(non-strict) subclass of the metaclasses of all its bases");
       // metaclass= 是可调用对象而非类（类工厂）：建类 = 调用 factory(name, bases, ns, **kwds)，返回什么类语句的结果就是什么
       if (dispatch && meta_factory != VAL_UNDEF) {
-        Value fargs[3] = {v_ptrv(name), v_ptrv(bases), v_ptrv(dict)};
+        Value fargs[3] = {v_ptrv(name), bases_v, dict_v};
         return pyl_call_kw(vm, meta_factory, fargs, 3, hook_kwds_now());
       }
       meta = vm.prim_types[PK_TYPE];  // 无候选
@@ -2284,6 +2305,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   if (dispatch && meta && meta != vm.prim_types[PK_TYPE]) {
     Type* tp = vm.prim_types[PK_TYPE];
     Value newf = VAL_UNDEF, initf = VAL_UNDEF;
+    LocalPin lp_newf(vm, newf), lp_initf(vm, initf);  // 首个钩子调用后仍要用/补调
     for (const char* dn : {"__new__", "__init__"}) {
       Str* kd = pyl_str_c(vm, dn);
       for (uint32_t i = 0; i < meta->nmro; i++) {
@@ -2299,11 +2321,12 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
     }
     if (newf != VAL_UNDEF) {
       // 实参 (meta, name, bases, ns) 压在 VM 栈上——跨钩子调用期间栈槽即根
-      Value cargs[4] = {v_ptrv(meta), v_ptrv(name), v_ptrv(bases), v_ptrv(dict)};
+      Value cargs[4] = {v_ptrv(meta), v_ptrv(name), bases_v, dict_v};
       Value cls = pyl_call_kw(vm, newf, cargs, 4, hook_kwds_now());
+      LocalPin lp_cls(vm, cls);  // __init__ 调用后返回值仍要交给调用方
       scope.pin(cls);  // __init__ 调用期间保活
       if (initf != VAL_UNDEF) {
-        Value iargs[4] = {cls, v_ptrv(name), v_ptrv(bases), v_ptrv(dict)};
+        Value iargs[4] = {cls, v_ptrv(name), bases_v, dict_v};
         pyl_call_kw(vm, initf, iargs, 4, hook_kwds_now());
       }
       return cls;
@@ -2312,9 +2335,9 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
     scope.pin(initf);
     pending_initf = initf;
   }
-  uint32_t nmros = bases->len;
+  uint32_t nmros = B()->len;
   // object 根类注入：零基类视作继承 object——自定义类 MRO 尾恒 object（与 prim 类型 mro 尾接配套；显式 class A(object) 走同一通路）
-  bool inject_object = (bases->len == 0) && vm.object_type != nullptr;
+  bool inject_object = (B()->len == 0) && vm.object_type != nullptr;
   if (inject_object) nmros = 1;
   ScratchMem scratch;
   if (nmros > (uint32_t)SCRATCH_MAX_N) pyl_error(vm, EXC_TYPE, "too many base classes");
@@ -2325,8 +2348,8 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   Type** base_arr = nmros ? (Type**)(raw + (size_t)nmros * sizeof(Type**)) : nullptr;
   uint32_t* mro_lens =
       nmros ? (uint32_t*)(raw + (size_t)nmros * 2 * sizeof(Type*)) : nullptr;
-  for (uint32_t i = 0; i < bases->len; i++) {
-    Type* b = (Type*)v_ptr(bases->items[i]);
+  for (uint32_t i = 0; i < B()->len; i++) {
+    Type* b = (Type*)v_ptr(B()->items[i]);
     mros[i] = b->mro;
     mro_lens[i] = b->nmro;
     base_arr[i] = b;  // 基类 Value 需解包后再入 C3
@@ -2353,11 +2376,11 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   uint8_t pk = 0xFF;
   for (uint32_t i = 0; i < merged_n && pk == 0xFF; i++) pk = type_payload_base(vm, merged[i]);
   // 直接基类数组（__bases__）内联在 mro 容量之后；零基类的脚本类记注入的 object（CPython 同）
-  uint32_t nb = bases->len ? bases->len : (inject_object ? 1u : 0u);
+  uint32_t nb = B()->len ? B()->len : (inject_object ? 1u : 0u);
   Type* t = (Type*)gc_alloc(vm, T_TYPE, sizeof(Type) + ((size_t)merged_n + 1 + nb) * sizeof(Type*));
   type_attr_cache_init(t);
   t->name = name;
-  t->dict = dict;
+  t->dict = D();
   t->prim_kind = 0xFF;
   t->meta = meta;  // 元类推导的结果（上面的候选判定）
   t->qualname = nullptr;             // 下方确定后再写
@@ -2381,8 +2404,8 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   merged = nullptr;  // R12：释放后置空（下方还有填充代码，不再是函数尾）
   mb.p = nullptr;    // 清理链属主同步置空，防二次释放
   t->bases = t->mro + (merged_n + 1);
-  for (uint32_t i = 0; i < bases->len; i++) t->bases[i] = (Type*)v_ptr(bases->items[i]);
-  if (bases->len == 0 && inject_object) t->bases[0] = vm.object_type;
+  for (uint32_t i = 0; i < B()->len; i++) t->bases[i] = (Type*)v_ptr(B()->items[i]);
+  if (B()->len == 0 && inject_object) t->bases[0] = vm.object_type;
   t->nbases = nb;
   // 类型标志轮：异常族的用户子类带 BASE_EXC_SUBCLASS 位。
   for (uint32_t i = 0; i < t->nmro; i++) {
@@ -2394,38 +2417,38 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   scope.pin(v_ptrv(t));  // 新类挂根——下方可能跑用户脚本（__init_subclass__、元类钩子）
   {  // 类体带 __annotate__（PEP 649）：所属对象 = 这个类
     Value af;
-    if (dict_get_str(vm, dict, pyl_str_c(vm, "__annotate__"), &af) && v_is_ptr(af) &&
+    if (dict_get_str(vm, D(), pyl_str_c(vm, "__annotate__"), &af) && v_is_ptr(af) &&
         v_ptr(af)->tt == T_FUNCTION)
       pyl_setattr(vm, af, pyl_str_c(vm, "__ann_owner__"), v_ptrv(t));
   }
-  if (orig_bases)  // 替换过基类：原始基类表落类字典（CPython 同；未替换则不设该属性）
-    dict_set_str(vm, dict, pyl_str_c(vm, "__orig_bases__"), v_ptrv(orig_bases));
+  if (v_is_ptr(orig_bases_v))  // 替换过基类：原始基类表落类字典（CPython 同；未替换则不设该属性）
+    dict_set_str(vm, D(), pyl_str_c(vm, "__orig_bases__"), orig_bases_v);
   // __class_getitem__ / __init_subclass__
   for (const char* dn : {"__class_getitem__", "__init_subclass__"}) {
     Str* kd = pyl_str_c(vm, dn);
     Value fv;
-    if (dict_get_str(vm, dict, kd, &fv) && v_is_ptr(fv) && v_ptr(fv)->tt == T_FUNCTION) {
+    if (dict_get_str(vm, D(), kd, &fv) && v_is_ptr(fv) && v_ptr(fv)->tt == T_FUNCTION) {
       Wrapper* w = (Wrapper*)gc_alloc(vm, T_WRAPPER, sizeof(Wrapper));
       w->kind = W_CLASSMETHOD;
       w->a = fv;
       w->b = VAL_NONE;
       w->c = VAL_NONE;  // gc_alloc 不清零：四槽逐一写全（真类型化轮扩槽）
       w->d = VAL_NONE;
-      dict_set_str(vm, dict, kd, v_ptrv(w));  // 新包装对象到手即写入已挂根的字典，其间无 GC 点
+      dict_set_str(vm, D(), kd, v_ptrv(w));  // 新包装对象到手即写入已挂根的字典，其间无 GC 点
     }
   }
   // __new__：类体里按普通函数定义的，CPython 在建类时自动包成 staticmethod（隐式静态方法：以 cls为首参、访问时不绑定）。
   {
     Str* kn = pyl_str_c(vm, "__new__");
     Value fv;
-    if (dict_get_str(vm, dict, kn, &fv) && v_is_ptr(fv) && v_ptr(fv)->tt == T_FUNCTION) {
+    if (dict_get_str(vm, D(), kn, &fv) && v_is_ptr(fv) && v_ptr(fv)->tt == T_FUNCTION) {
       Wrapper* w = (Wrapper*)gc_alloc(vm, T_WRAPPER, sizeof(Wrapper));
       w->kind = W_STATICMETHOD;
       w->a = fv;
       w->b = VAL_NONE;
       w->c = VAL_NONE;  // 同上
       w->d = VAL_NONE;
-      dict_set_str(vm, dict, kn, v_ptrv(w));
+      dict_set_str(vm, D(), kn, v_ptrv(w));
     }
     for (uint32_t i = 0; i < t->nmro; i++) {
       Type* b = t->mro[i];
@@ -2438,24 +2461,25 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   }
   // 限定名槽位（__qualname__）：class 语句经第 4 参传入（编译期算出的 Outer.<locals>.C）
   {
-    Value q = nargs >= 4 ? ARG(3) : VAL_UNDEF;
+    Value q = arg3_v;
+    LocalPin lpq(vm, q);  // __qualname__ 从字典取走后只存 C 局部，跨 dict_del 重入须保活
     if (!(v_is_ptr(q) && v_ptr(q)->tt == T_STR)) {
       q = VAL_UNDEF;
       Value qd;
       Str* kqual = pyl_str_c(vm, "__qualname__");
-      if (dict_get_str(vm, dict, kqual, &qd) && v_is_ptr(qd) && v_ptr(qd)->tt == T_STR) {
+      if (dict_get_str(vm, D(), kqual, &qd) && v_is_ptr(qd) && v_ptr(qd)->tt == T_STR) {
         q = qd;
-        dict_del_str(vm, dict, kqual);  // CPython type.__new__ 同型：取走作槽位，不留在类字典
+        dict_del_str(vm, D(), kqual);  // CPython type.__new__ 同型：取走作槽位，不留在类字典
       }
     }
     t->qualname = (v_is_ptr(q) && v_ptr(q)->tt == T_STR) ? (Str*)v_ptr(q) : name;
     // 类字典缺 __module__ 时补调用方模块名（class 语句的类体首部已带 __module__ = __name__；这里兜住动态建类）。
     Value have;
     Str* kmod = pyl_str_c(vm, "__module__");
-    if (!dict_get_str(vm, dict, kmod, &have)) {
+    if (!dict_get_str(vm, D(), kmod, &have)) {
       Dict* cenv = caller_env(vm);
       Value mn;
-      if (cenv && dict_get_str(vm, cenv, pyl_str_c(vm, "__name__"), &mn)) dict_set_str(vm, dict, kmod, mn);
+      if (cenv && dict_get_str(vm, cenv, pyl_str_c(vm, "__name__"), &mn)) dict_set_str(vm, D(), kmod, mn);
     }
   }
   // ② __init_subclass__：沿新类的 MRO（跳过自身）取第一个自带者——隐式类方法，以 (cls, **kwds)调用
@@ -2463,8 +2487,8 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
     // 类语句经第 5 参传 kwds 字典
     Value kwds_v = kw_v;
     bool from_stmt = false;
-    if (!v_is_ptr(kwds_v) && nargs >= 5 && v_is_ptr(ARG(4)) && v_ptr(ARG(4))->tt == T_DICT) {
-      kwds_v = ARG(4);
+    if (!v_is_ptr(kwds_v) && v_is_ptr(arg4_v) && v_ptr(arg4_v)->tt == T_DICT) {
+      kwds_v = arg4_v;
       from_stmt = true;
     }
     LocalPin lpk(vm, kwds_v);  // 源字典跨键 __hash__/__eq__ 重入：每轮重取
@@ -2505,7 +2529,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
     }
   }
   if (pending_initf != VAL_UNDEF) {
-    Value iargs[4] = {v_ptrv(t), v_ptrv(name), v_ptrv(bases), v_ptrv(dict)};
+    Value iargs[4] = {v_ptrv(t), v_ptrv(name), bases_v, dict_v};
     pyl_call_kw(vm, pending_initf, iargs, 4, hook_kwds_now());
   }
   // 子类登记：钩子全部成功后写入各直接基类的弱引用表——半成品废类（__init_subclass__/元类 __init__ 抛错）不进表
