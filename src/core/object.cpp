@@ -1031,6 +1031,16 @@ static void dict_rehash(VM& vm, Dict* d, uint32_t new_ecap) {
   d->gen++;
 }
 
+// 预置容量（P0-4：dict/set 字面量已知元素数）：一次分配 entries+index，后续插入不再触发 rehash。
+// n 只做上界提示；实际容量按倍增对齐。不跑用户代码（空表/既有条目哈希要么走备注区要么纯哈希）。
+void dict_reserve(VM& vm, Dict* d, uint32_t n) {
+  if (n <= d->ecap) return;
+  uint32_t cap = d->ecap ? d->ecap : 8;
+  while (cap < n && cap < 0x40000000u) cap *= 2;
+  if (cap < n) cap = n;
+  dict_rehash(vm, d, cap);
+}
+
 void dict_clear(VM& vm, Dict* d) {
   if (d->entries) vm.alloc_fn(vm.alloc_ud, d->entries, dict_entries_bytes(d->ecap, d->generic != 0), 0);
   d->entries = nullptr;  // R12：释放后置空

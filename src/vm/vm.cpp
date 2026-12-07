@@ -3444,6 +3444,8 @@ enter_loop:;
     VM_CASE(NEWDICT) {
       Dict* d = pyl_new_dict_tmp(vm);
       uint32_t n = i_b(inst);
+      uint32_t cap = i_c(inst);  // C=预留条目数（codegen 字面量；crafted .plc 恒 0）
+      if (cap) dict_reserve(vm, d, cap);  // 纯 payload 分配：无 GC 点，d 不入根
       if (n) {
         // 本循环形态仅 crafted .plc 可达；dict_set 实例键重入下 d 与操作数均须护
         uint32_t pin = gc_pin(vm, v_ptrv(d));
@@ -3464,6 +3466,7 @@ enter_loop:;
     }
     VM_CASE(NEWSET) {
       Set* s = pyl_new_set_tmp(vm, false);
+      if (i_c(inst)) dict_reserve(vm, s->items, i_c(inst));  // 字面量已知元素数
       R(i_a(inst)) = v_ptrv(s);  // pyl_new_set 内只有分配——不搬栈，缓存 base 有效
       gc_safepoint_blocked(vm);
       VM_BREAK();

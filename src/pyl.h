@@ -1158,6 +1158,7 @@ Dict*   pyl_new_dict(VM& vm);
 Dict*   pyl_new_dict_tmp(VM& vm);
 Dict*   pyl_new_dict_old(VM& vm);  // 直接落老年代（非移动）：宿主/引擎长期裸 Dict* 缓存
 bool    dict_get(VM& vm, Dict* d, Value k, Value* out);
+void    dict_reserve(VM& vm, Dict* d, uint32_t n);  // 预置容量（字面量/kwargs 已知条目数）
 int32_t dict_find_index(VM& vm, Dict* d, Value k);
 void    dict_set(VM& vm, Dict* d, Value k, Value v);   // 覆盖或插入（保序）
 // 查找即插入：单趟探测——未命中插入并返回 true，命中返回 false 且值不动。

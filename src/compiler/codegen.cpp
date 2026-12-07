@@ -833,7 +833,10 @@ struct Codegen {
       case NK_DictE: {
         int dst = fs->reg();
         if (e->kids.size() > 127) { *fs->err = {e->line, "dict literal too long"}; return 0; }
-        fs->emit(mk_iABC(OP_NEWDICT, dst, 0, 0));
+        // C=非星号对子数：VM 一次性预置 entries/index，避免逐条插入触发 log N 次 rehash
+        uint32_t plain = 0;
+        for (Node* pr : e->kids) if (!pr->star) plain++;
+        fs->emit(mk_iABC(OP_NEWDICT, dst, 0, (int)plain));
         for (Node* pr : e->kids) {
           if (pr->star) {
             int f = fs->reg();
@@ -891,7 +894,7 @@ struct Codegen {
           return dst;
         }
         if (e->kids.size() > 250) { *fs->err = {e->line, "set literal too long"}; return 0; }
-        fs->emit(mk_iABC(OP_NEWSET, dst, 0, 0));
+        fs->emit(mk_iABC(OP_NEWSET, dst, 0, (int)e->kids.size()));
         for (Node* el : e->kids) {
           exp_to(fs, el, dst + 1);
           if (err.msg.size()) return 0;
