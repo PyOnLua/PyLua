@@ -406,15 +406,15 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
   // 装载器挂根（作用域统一回收）：name/p 为裸传参，m/fn 在入根之前仅存 C 局部——它们都要跨下面的模块体执行（pyl_call——GC 点）。
   // 守卫先于本地 setjmp 建立，且落点必重抛（帧被抛弃）——不依赖析构；落点 entry_top ≥ wm，收缩由 pyl_land_recover/外层统一收。
   RootScope scope(vm);
-  scope.keep(v_ptrv(name));
-  scope.keep(v_ptrv(p));
+  scope.pin(v_ptrv(name));
+  scope.pin(v_ptrv(p));
   Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
-  scope.keep(v_ptrv(m));
+  scope.pin(v_ptrv(m));
   m->name = nullptr;
   m->globals = nullptr;
   auto setg = [&](const char* kn, Value vv) {  // 临时键进作用域
     Str* k = pyl_str_c(vm, kn);
-    scope.keep(v_ptrv(k));
+    scope.pin(v_ptrv(k));
     dict_set_str(vm, m->globals, k, vv);
   };
   m->name = name;
@@ -424,14 +424,14 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
   if (file) {
     Str* f = pyl_str_abs_path(vm, file);  // __file__：绝对路径（CPython 3.9+ 同语义）
     if (f) {
-      scope.keep(v_ptrv(f));
+      scope.pin(v_ptrv(f));
       setg("__file__", v_ptrv(f));
     }
   }
   if (pkgdir) {
     Str* pd = pyl_str_abs_path(vm, pkgdir);  // __path__：与 __file__ 同为绝对路径（恒有 dirname(__file__) == __path__）
     if (pd) {
-      scope.keep(v_ptrv(pd));
+      scope.pin(v_ptrv(pd));
       setg("__path__", v_ptrv(pd));
     }
   }
@@ -446,14 +446,14 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
       std::string parent = full.substr(0, dot);
       CxxGuard<std::string> gparent3(vm, &parent);
       pseg = pyl_str_c(vm, full.substr(dot + 1).c_str());
-      scope.keep(v_ptrv(pseg));
+      scope.pin(v_ptrv(pseg));
       pm = ensure_package(vm, parent.c_str());
-      scope.keep(v_ptrv(pm));  // 跨模块体执行（可 del sys.modules[parent] + gc.collect）保活
+      scope.pin(v_ptrv(pm));  // 跨模块体执行（可 del sys.modules[parent] + gc.collect）保活
       pyl_setattr(vm, v_ptrv(pm), pseg, v_ptrv(m));
     }
   }
   Function* fn = (Function*)gc_alloc(vm, T_FUNCTION, sizeof(Function) + sizeof(Upvalue*));
-  scope.keep(v_ptrv(fn));
+  scope.pin(v_ptrv(fn));
   fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));  // 数组指针先定（后经它预清）
   fn->p = nullptr;
   fn->nupvals = 0;       // 计数字段先行归零（垃圾上界=trav 越界读；upvals[0] 预空配 trav 判空）
@@ -478,8 +478,10 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
   uint32_t volatile entry_top = vm.co->stack_top;
   uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位
+  uint32_t volatile localpin_n0 = vm.local_pin_n;
   if (setjmp(jb)) {
-    pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0);
+    pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
+                     localpin_n0);
     Value cur;
     // 仅当缓存里仍是本模块时才摘（模块体里可能已被替换或删除）
     if (dict_get_str(vm, vm.modules, name, &cur) && v_is_ptr(cur) && v_ptr(cur) == (GCObject*)m)
@@ -817,14 +819,14 @@ static Value n_import_rel(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* dots = (Str*)v_ptr(vm.co->stack[args_base]);        // "." × level
   Str* item = (Str*)v_ptr(vm.co->stack[args_base + 1]);
   RootScope scope(vm);
-  scope.keep(v_ptrv(item));
+  scope.pin(v_ptrv(item));
   // full = dots + item → 绝对名
   std::string di(dots->data, dots->len);
   CxxGuard<std::string> gdi(vm, &di);
   di.append(item->data, item->len);
   Str* rel = pyl_str_new(vm, di.data(), (uint32_t)di.size(), false);
   Str* full = pyl_resolve_import(vm, rel);
-  scope.keep(v_ptrv(full));
+  scope.pin(v_ptrv(full));
   // 尝试一：full 作模块导入（失败/非模块 → 回落）
   Value fnv;
   if (dict_get_str(vm, vm.builtins, pyl_str_c(vm, "__import__"), &fnv)) {
@@ -840,7 +842,7 @@ static Value n_import_rel(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   // 尝试二：dots → 基包
   Str* base = pyl_resolve_import(vm, pyl_str_new(vm, dots->data, dots->len, false));
-  scope.keep(v_ptrv(base));
+  scope.pin(v_ptrv(base));
   Module* bm = nullptr;
   Value bmv;
   if (dict_get_str(vm, vm.modules, base, &bmv) && v_is_ptr(bmv) && v_ptr(bmv)->tt == T_MODULE) {

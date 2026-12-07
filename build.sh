@@ -38,6 +38,10 @@ if [ "$MODE" = "trace" ]; then OPT="-O1 -g -DPYLUA_APICHECK -DPYL_VM_TRACE"; fi 
 if [ "$MODE" = "check" ]; then  # 静态检查档（2026-11-23 计划 L4）：只跑 trav_check 不编译
   python tools/trav_check.py || exit 1
   echo "== check: trav_check PASS =="
+  # 根槽/局部值纪律（本轮 A/B）：keep 已删除（硬门禁）；PinGuard 源值在重入后
+  # 直接使用只对“本 diff 新增行”门禁，存量由 --strict 单独清零。
+  python -X utf8 tools/pin_check.py --diff || exit 1
+  echo "== check: pin_check PASS =="
   # safepoint 白名单（newvm 精确根轮）：gc_check 只许在 gc.cpp；gc_safepoint 只许
   # 在 gc.cpp / vm.cpp（OP_SAFEPOINT、调用点、回边 poll）；native 长循环用 pyl_gc_poll。
   python -X utf8 tools/safepoint_check.py || exit 1

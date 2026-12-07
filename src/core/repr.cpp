@@ -148,14 +148,17 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       return sb.finish(vm, false);
     }
     case T_LIST: {
-      List* l = (List*)o;
-      PinGuard pself(vm, v);  // 嵌套列表：元素 __repr__ 可能清空外层容器并触发 GC
+      LocalPin pself(vm, v);  // 元素 __repr__ 可能清空外层容器并触发 GC：v 自动更新
       PinGuard pe(vm, VAL_NONE);
       StrBuf sb;
       sb.init();
       SbGuard sbg(vm, sb);
       sb.putc1(vm, '[');
-      for (uint32_t i = 0; i < l->size; i++) {
+      for (uint32_t i = 0;; i++) {
+        GCObject* o2 = v_ptr(v);
+        if (!o2 || o2->tt != T_LIST) break;
+        List* l = (List*)o2;
+        if (i >= l->size) break;
         if (i) sb.put(vm, ", ", 2);
         Value elem = l->items[i];
         pe.rebind(elem);
@@ -166,18 +169,24 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       return sb.finish(vm, false);
     }
     case T_TUPLE: {
-      Tuple* t = (Tuple*)o;
-      PinGuard pself(vm, v);  // 嵌套元组：元素 __repr__ 可能清空外层容器并触发 GC
+      LocalPin pself(vm, v);  // 元素 __repr__ 可重入 GC：v 自动更新
       StrBuf sb;
       sb.init();
       SbGuard sbg(vm, sb);
       sb.putc1(vm, '(');
-      for (uint32_t i = 0; i < t->len; i++) {
+      for (uint32_t i = 0;; i++) {
+        GCObject* o2 = v_ptr(v);
+        if (!o2 || o2->tt != T_TUPLE) break;
+        Tuple* t = (Tuple*)o2;
+        if (i >= t->len) break;
         if (i) sb.put(vm, ", ", 2);
         Str* s = repr_impl(vm, t->items[i], depth + 1);
         sb.put(vm, s->data, s->len);
       }
-      if (t->len == 1) sb.putc1(vm, ',');
+      {
+        GCObject* o2 = v_ptr(v);
+        if (o2 && o2->tt == T_TUPLE && ((Tuple*)o2)->len == 1) sb.putc1(vm, ',');
+      }
       sb.putc1(vm, ')');
       return sb.finish(vm, false);
     }
@@ -427,11 +436,12 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
                          p ? (int)(s1 - s0) : 0, p ? p + s0 : "");
     }
     case T_SET: {
-      Set* s = (Set*)o;
-      bool frozen = s->frozen != 0;
-      if (s->items->elive == 0)
+      GCObject* o0 = v_ptr(v);
+      Set* s0 = (Set*)o0;
+      bool frozen = s0->frozen != 0;
+      if (s0->items && s0->items->elive == 0)
         return pyl_str_new(vm, frozen ? "frozenset()" : "set()", frozen ? 11 : 5, false);
-      PinGuard pself(vm, v);  // 嵌套集合：元素 __repr__ 可能清空外层容器并触发 GC
+      LocalPin pself(vm, v);  // 元素 __repr__ 可能清空外层容器并触发 GC：v 自动更新
       PinGuard pe(vm, VAL_NONE);
       StrBuf sb;
       sb.init();
@@ -439,7 +449,11 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       if (frozen) sb.put(vm, "frozenset(", 10);
       sb.putc1(vm, '{');
       bool first = true;
-      for (uint32_t i = 0; i < s->items->esize; i++) {
+      for (uint32_t i = 0;; i++) {
+        GCObject* o2 = v_ptr(v);
+        if (!o2 || o2->tt != T_SET) break;
+        Set* s = (Set*)o2;
+        if (!s->items || i >= s->items->esize) break;
         if (!s->items->entries || s->items->entries[i].k == VAL_UNDEF) continue;
         if (!first) sb.put(vm, ", ", 2);
         first = false;
@@ -466,9 +480,13 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
   }
 }
 
-Str* pyl_repr(VM& vm, Value v) { return repr_impl(vm, v, 0); }
+Str* pyl_repr(VM& vm, Value v) {
+  PYL_APICHECK_VALUE(vm, v, "pyl_repr");
+  return repr_impl(vm, v, 0);
+}
 
 Str* pyl_strvalue(VM& vm, Value v) {
+  PYL_APICHECK_VALUE(vm, v, "pyl_strvalue");
   if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) return (Str*)v_ptr(v);
   if (v_is_ptr(v) && v_ptr(v)->tt == T_U32STR) {
     return pyl_u32str_to_str(vm, (U32Str*)v_ptr(v));

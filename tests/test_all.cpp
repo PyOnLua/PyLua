@@ -1395,10 +1395,11 @@ static void test_root_scope() {
   VM* vm = vm_create();
   {
     RootScope rs(*vm);
-    Dict* env = pyl_new_dict(*vm);
-    rs.keep(v_ptrv(env));
+    Value envv = v_ptrv(pyl_new_dict(*vm));
+    LocalPin lpenv(*vm, envv);
+    auto env = [&]() -> Dict* { return (Dict*)v_ptr(envv); };
     auto run = [&](const char* s) {
-      return pyl_run_source_env(*vm, s, (uint32_t)strlen(s), "<rscope>", env);
+      return pyl_run_source_env(*vm, s, (uint32_t)strlen(s), "<rscope>", env());
     };
     CHECK(run("class Box:\n"
               "    def __init__(self, n):\n"
@@ -1408,8 +1409,9 @@ static void test_root_scope() {
               "def nextbox(b):\n"
               "    return Box(b.n + 1)\n") == 0);
     Value mkbox, nextbox;
-    CHECK(dict_get(*vm, env, v_ptrv(pyl_str_c(*vm, "mkbox")), &mkbox));
-    CHECK(dict_get(*vm, env, v_ptrv(pyl_str_c(*vm, "nextbox")), &nextbox));
+    CHECK(dict_get(*vm, env(), v_ptrv(pyl_str_c(*vm, "mkbox")), &mkbox));
+    CHECK(dict_get(*vm, env(), v_ptrv(pyl_str_c(*vm, "nextbox")), &nextbox));
+    LocalPin lpmk(*vm, mkbox), lpnext(*vm, nextbox);
     auto box_n = [&](Value b) -> long {  // 读 Box.n（实例属性字典）；非 Box / 缺属性 = 负值
       if (!v_is_ptr(b) || v_ptr(b)->tt != T_INSTANCE) return -1;
       Value nv;
@@ -1422,15 +1424,14 @@ static void test_root_scope() {
     // ① 变长 keep：fresh 对象只存作用域槽，其间重入脚本并做全量回收——必须存活
     {
       RootScope s(*vm);
-      Value boxes[8];
+      RootScope::Slot box_slots[8];
       for (int i = 0; i < 8; i++) {
         Value args[1] = {pyl_int(*vm, i)};
-        boxes[i] = pyl_call(*vm, mkbox, args, 1);  // 返回值仅存 C 局部 → 立刻进作用域
-        s.keep(boxes[i]);
+        box_slots[i] = s.slot(pyl_call(*vm, mkbox, args, 1));  // 返回值仅存槽 → 搬迁自动更新
       }
       CHECK(vm->co->roots_n == r0 + 8);
       gc_full(*vm);  // 只剩作用域槽在保活
-      for (int i = 0; i < 8; i++) CHECK(box_n(boxes[i]) == i);
+      for (int i = 0; i < 8; i++) CHECK(box_n(s.get(box_slots[i])) == i);
     }
     CHECK(vm->co->roots_n == r0);  // 作用域退出：整段回收
 
@@ -1456,7 +1457,7 @@ static void test_root_scope() {
       RootScope s(*vm);
       int n = 0;
       while (vm->co->roots_cap == cap0 && n < (1 << 20)) {
-        s.keep(VAL_NONE);
+        s.pin(VAL_NONE);
         n++;
       }
       CHECK(vm->co->roots_cap > cap0);  // 确实触发了扩容
@@ -1517,7 +1518,7 @@ static Value kt_win_release(VM& vm, Value a, Value b) {
   int in_scope = 0, back = 0, collected = 0;
   {
     RootScope scope(vm);
-    for (int i = 0; i < 100; i++) scope.keep(v_ptrv(pyl_new_list(vm)));
+    for (int i = 0; i < 100; i++) scope.pin(v_ptrv(pyl_new_list(vm)));
     in_scope = (vm.co->roots_n == r0 + 100);
   }
   back = (vm.co->roots_n == r0);

@@ -1192,9 +1192,10 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   uint32_t volatile entry_roots_n = vm.co->roots_n;
   Value pending_exc = VAL_NONE;
   uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
+  uint32_t volatile localpin_n0 = vm.local_pin_n;
   if (setjmp(sort_jb)) {
     pyl_land_recover(vm, &sort_jb, saved_recover, entry_co, entry_ci, entry_top,
-                     entry_roots_n, pause_d0);
+                     entry_roots_n, pause_d0, localpin_n0);
     pending_exc = vm.err;  // volatile 语义经结构成员/参数规避：此值仅在 longjmp 后写一次
   } else {
     vm.recover = &sort_jb;
@@ -1946,9 +1947,9 @@ static Value m_dv_isdisjoint(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (v->kind == 1)
     pyl_error(vm, EXC_ATTRIBUTE, "'dict_values' object has no attribute 'isdisjoint'");
   RootScope scope(vm);
-  scope.keep(v_ptrv(v));
+  scope.pin(v_ptrv(v));
   Set* s = pyl_dictview_as_set(vm, v);   // 物化（返回前挂根，pyl.h 契约）
-  scope.keep(v_ptrv(s));
+  scope.pin(v_ptrv(s));
   Value sv = v_ptrv(s);
   bool dis = true;
   // 迭代器+当前元素双根（原 it / elem 两槽）：iternext 可分配（实例 __iter__/__next__）
@@ -2137,9 +2138,11 @@ static void set_drop_update(VM& vm, Set* s, Value arg, bool drop_if_in_o) {
   MoveFreeze mf(vm);
   CxxGuard<MoveFreeze> gmf(vm, &mf);
   RootScope scope(vm);  // 本轮 o/drop 批量挂根，循环体末统一回收
-  Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, arg)));
+  Value ov = coerce_setarg(vm, arg);
+  LocalPin lpo(vm, ov);
+  Set* o = (Set*)v_ptr(ov);
   List* drop = pyl_new_list(vm);
-  scope.keep(v_ptrv(drop));
+  scope.pin(v_ptrv(drop));
   Value vo;
   for (uint32_t i = 0; i < s->items->esize; i++) {
     Value k = s->items->entries[i].k;
@@ -2177,12 +2180,14 @@ static Value m_set_symdiff_update(VM& vm, uint32_t args_base, int nargs, Dict*) 
   Set* s = as_set(vm, MSELF, "symmetric_difference_update");
   set_check_mutable(vm, s, "symmetric_difference_update");
   RootScope scope(vm);  // o/drop/add 批量挂根，函数末统一回收
-  Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, MARG(1))));
+  Value ov = coerce_setarg(vm, MARG(1));
+  LocalPin lpo(vm, ov);
+  Set* o = (Set*)v_ptr(ov);
   // s Δ o = (s−o) ∪ (o−s)：两份名单都按"原始 s"判定后再执行，否则先删共享元素会导致 o 侧把它们当作"不在 s"而加回
   List* drop = pyl_new_list(vm);   // s 中与 o 共享 → 删
-  scope.keep(v_ptrv(drop));
+  scope.pin(v_ptrv(drop));
   List* add = pyl_new_list(vm);    // o 中不在 s → 加
-  scope.keep(v_ptrv(add));
+  scope.pin(v_ptrv(add));
   Value vo;
   for (uint32_t i = 0; i < s->items->esize; i++) {  // nogc: 每轮只调 dict_get，本轮不产出对象
     Value k = s->items->entries[i].k;
@@ -2233,9 +2238,11 @@ static Value m_set_intersection(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Rooted<Set*> racc(vm, acc);  // L3：acc 跨轮持续挂根（rebind 换持旧值交 GC）
   for (int a = 1; a < nargs; a++) {  // nogc: 每轮一个实参（个数为界）；释放点在 set_absorb 的循环里
     RootScope scope(vm);  // 本轮 o/na 挂根，循环体末统一回收
-    Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, ARG(a))));
+    Value ov = coerce_setarg(vm, ARG(a));
+    LocalPin lpo(vm, ov);
+    Set* o = (Set*)v_ptr(ov);
     Set* na = pyl_new_set(vm, s->frozen != 0);
-    scope.keep(v_ptrv(na));
+    scope.pin(v_ptrv(na));
     Value vo;
     for (uint32_t i = 0; i < acc->items->esize; i++) {  // nogc: 每轮只调 dict_get，本轮不产出对象
       Value k = acc->items->entries[i].k;
@@ -2255,7 +2262,9 @@ static Value m_set_difference(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Rooted<Set*> drops(vm, pyl_new_set(vm, false));  // L3：构造窗挂根
   for (int a = 1; a < nargs; a++) {  // nogc: 每轮一个实参（个数为界）；释放点在 set_absorb 的循环里
     RootScope scope(vm);  // 本轮 o 挂根，循环体末统一回收
-    Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, ARG(a))));
+    Value ov = coerce_setarg(vm, ARG(a));
+    LocalPin lpo(vm, ov);
+    Set* o = (Set*)v_ptr(ov);
     for (uint32_t i = 0; i < o->items->esize; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
       Value k = o->items->entries[i].k;
       if (k == VAL_UNDEF) continue;
@@ -2278,7 +2287,9 @@ static Value m_set_symdiff(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   Set* s = as_set(vm, MSELF, "symmetric_difference");
   RootScope scope(vm);
-  Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, MARG(1))));  // 挂根：pyl_arith 集合环有重入
+  Value ov = coerce_setarg(vm, MARG(1));  // 挂根：pyl_arith 集合环有重入
+  LocalPin lpo(vm, ov);
+  Set* o = (Set*)v_ptr(ov);
   return pyl_arith(vm, OP_BXOR, v_ptrv(s), v_ptrv(o));
 }
 // 谓词公共体：遍历 a 的元素查 b——want_in=true 要求全部在（子集/超集）、false要求全部不在（不相交）
@@ -2304,7 +2315,9 @@ static Value m_set_issubset(VM& vm, uint32_t args_base, int nargs, Dict*) {
   CxxGuard<MoveFreeze> gmf(vm, &mf);
   Set* s = as_set(vm, MSELF, "issubset");
   RootScope scope(vm);
-  Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, MARG(1))));
+  Value ov = coerce_setarg(vm, MARG(1));
+  LocalPin lpo(vm, ov);
+  Set* o = (Set*)v_ptr(ov);
   return set_all_in(vm, s, o, true) ? VAL_TRUE : VAL_FALSE;
 }
 static Value m_set_issuperset(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -2314,7 +2327,9 @@ static Value m_set_issuperset(VM& vm, uint32_t args_base, int nargs, Dict*) {
   CxxGuard<MoveFreeze> gmf(vm, &mf);
   Set* s = as_set(vm, MSELF, "issuperset");
   RootScope scope(vm);
-  Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, MARG(1))));
+  Value ov = coerce_setarg(vm, MARG(1));
+  LocalPin lpo(vm, ov);
+  Set* o = (Set*)v_ptr(ov);
   return set_all_in(vm, o, s, true) ? VAL_TRUE : VAL_FALSE;
 }
 static Value m_set_isdisjoint(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -2324,7 +2339,9 @@ static Value m_set_isdisjoint(VM& vm, uint32_t args_base, int nargs, Dict*) {
   CxxGuard<MoveFreeze> gmf(vm, &mf);
   Set* s = as_set(vm, MSELF, "isdisjoint");
   RootScope scope(vm);
-  Set* o = (Set*)v_ptr(scope.keep(coerce_setarg(vm, MARG(1))));
+  Value ov = coerce_setarg(vm, MARG(1));
+  LocalPin lpo(vm, ov);
+  Set* o = (Set*)v_ptr(ov);
   return set_all_in(vm, s, o, false) ? VAL_TRUE : VAL_FALSE;
 }
 

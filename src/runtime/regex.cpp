@@ -1624,7 +1624,9 @@ static void need_args(VM& vm, int nargs, int n, const char* who) {
 static Value rn_match(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   need_args(vm, nargs, 2, "match");
   RootScope s(vm);
-  Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, kw, 2))));
+  Value rev = re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, kw, 2));
+  LocalPin lpre(vm, rev);
+  Regex* re = (Regex*)v_ptr(rev);
   subj_check_mix(vm, re, ARG(1));
   SubjV sv = subj_view(vm, ARG(1), "subject");
   return re_do_match(vm, re, ARG(1), 0, 0, sv.n);
@@ -1632,12 +1634,14 @@ static Value rn_match(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 static Value rn_findall(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   need_args(vm, nargs, 2, "findall");
   RootScope s(vm);
-  Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, kw, 2))));
+  Value rev = re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, kw, 2));
+  LocalPin lpre(vm, rev);
+  Regex* re = (Regex*)v_ptr(rev);
   subj_check_mix(vm, re, ARG(1));
   Value subj = ARG(1);
   SubjV sv = subj_view(vm, subj, "subject");
   List* out = pyl_new_list(vm);
-  s.keep(v_ptrv(out));
+  s.pin(v_ptrv(out));
   RootScope::Slot pin_it = s.slot(VAL_NONE);
   re_iter_all(vm, re, sv, [&](const int32_t* caps, uint32_t ng) {
     Value item;
@@ -1667,12 +1671,14 @@ static Value rn_findall(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 static Value rn_finditer(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   need_args(vm, nargs, 2, "finditer");
   RootScope s(vm);  // re / out / Match 槽统一由作用域回收
-  Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, kw, 2))));
+  Value rev = re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, kw, 2));
+  LocalPin lpre(vm, rev);
+  Regex* re = (Regex*)v_ptr(rev);
   subj_check_mix(vm, re, ARG(1));
   Value subj = ARG(1);
   SubjV sv = subj_view(vm, subj, "subject");
   List* out = pyl_new_list(vm);
-  s.keep(v_ptrv(out));
+  s.pin(v_ptrv(out));
   RootScope::Slot pin_m = s.slot(VAL_NONE);
   re_iter_all(vm, re, sv, [&](const int32_t* caps, uint32_t) {
     Value m = make_match(vm, re, subj, caps);
@@ -1686,7 +1692,9 @@ static Value rn_finditer(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   need_args(vm, nargs, 3, "sub");
   RootScope s(vm);  // re / subj / Match 槽统一由作用域回收
-  Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, kw, 4))));
+  Value rev = re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, kw, 4));
+  LocalPin lpre(vm, rev);
+  Regex* re = (Regex*)v_ptr(rev);
   Value repl = ARG(1);
   bool fn_repl = !((v_is_ptr(repl) && v_ptr(repl)->tt == T_STR) || v_is_byteslike(repl));
   subj_check_mix(vm, re, ARG(2));
@@ -1696,7 +1704,7 @@ static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   // 主题是 bytearray 且替换是回调
   if (fn_repl && v_is_ptr(subj) && v_ptr(subj)->tt == T_BYTEARRAY) {
     Bytes* snap = pyl_new_bytes(vm, v_bl_data(subj), v_bl_len(subj));
-    s.keep(v_ptrv(snap));
+    s.pin(v_ptrv(snap));
     sv = SubjV{(const char*)snap->data, snap->len, sv.is_b};
   }
   SubjV rv = fn_repl ? SubjV{nullptr, 0, sv.is_b} : subj_view(vm, repl, "repl");
@@ -1706,7 +1714,7 @@ static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   sb.init();
   SbGuard sbg(vm, sb);  // put 的 OOM/用户异常窗——longjmp 出口兜底；多路径出口自动摘登记
   uint32_t last = 0, done = 0;
-  s.keep(subj);
+  s.pin(subj);
   RootScope::Slot pin_m = s.slot(VAL_NONE);
   re_iter_all(vm, re, sv, [&](const int32_t* caps, uint32_t ng) -> bool {
     // 0 = 不限；负数 = 零次（同 rn_split）。已达上限：余下主串由循环后的 tail 拼回——停止扫描
@@ -1806,13 +1814,15 @@ static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 static Value rn_split(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   need_args(vm, nargs, 2, "split");
   RootScope s(vm);  // re / out / 临时项槽统一由作用域回收
-  Regex* re = (Regex*)v_ptr(s.keep(re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, kw, 3))));
+  Value rev = re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, kw, 3));
+  LocalPin lpre(vm, rev);
+  Regex* re = (Regex*)v_ptr(rev);
   subj_check_mix(vm, re, ARG(1));
   Value subj = ARG(1);
   SubjV sv = subj_view(vm, subj, "subject");
   int64_t maxsplit = opt_int(vm, args_base, nargs, kw, 2, "maxsplit");
   List* out = pyl_new_list(vm);
-  s.keep(v_ptrv(out));
+  s.pin(v_ptrv(out));
   RootScope::Slot pin_it = s.slot(VAL_NONE);
   uint32_t last = 0, nsplits = 0;
   re_iter_all(vm, re, sv, [&](const int32_t* caps, uint32_t ng) -> bool {

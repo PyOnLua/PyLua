@@ -651,8 +651,10 @@ Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Dict*) {
   uint32_t volatile dz_top = vm.co->stack_top;
   uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
+  uint32_t volatile localpin_n0 = vm.local_pin_n;
   if (setjmp(dz_jb)) {
-    pyl_land_recover(vm, &dz_jb, dz_saved, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0);
+    pyl_land_recover(vm, &dz_jb, dz_saved, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0,
+                     localpin_n0);
     vm.gc.freeze--;
     std::unordered_map<GCObject*, uint32_t>().swap(e.memo);
     pyl_throw(vm, vm.err);
@@ -736,8 +738,10 @@ Value pyl_ser_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
   uint32_t volatile dz_top = vm.co->stack_top;
   uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
+  uint32_t volatile localpin_n0 = vm.local_pin_n;
   if (setjmp(dz_jb)) {
-    pyl_land_recover(vm, &dz_jb, dz_saved, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0);
+    pyl_land_recover(vm, &dz_jb, dz_saved, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0,
+                     localpin_n0);
     vm.gc.freeze--;
     std::vector<Value>().swap(d.refs);
     pyl_throw(vm, vm.err);

@@ -52,8 +52,9 @@ Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   uint32_t volatile save_abi_roots_floor = vm.abi_roots_floor;
   uint32_t abi_base = abi_frame_mark(vm);
   uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
+  uint32_t volatile localpin_n0 = vm.local_pin_n;
   if (setjmp(jb)) {
-    pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0);
+    pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
     abi_frame_release(vm, abi_base);
     vm.abi_temp_floor = save_abi_floor;
     vm.abi_roots_floor = save_abi_roots_floor;
@@ -315,7 +316,7 @@ static pyl_value x_new_object(pyl_vm* v, const pyl_obj_hooks* hooks, void* self)
   po->gc_mark_next = nullptr;
   // 类型身份懒建可能分配：po 在返回给插件前放进根作用域；插件收到后自行用 roots_push 保活。
   RootScope rs(vm);
-  rs.keep(v_ptrv(po));
+  rs.pin(v_ptrv(po));
   po->type = pyl_plugin_type(vm, hooks);
   // v8：插件对象字段持有的是句柄；句柄表已覆盖根，不再登记 mark 链。
   return api_ret(vm, v_ptrv(po));
@@ -334,7 +335,7 @@ static pyl_value x_new_set(pyl_vm* v, const pyl_value* items, uint32_t n, int fr
   if (n && !items) pyl_error(vm, EXC_VALUE, "new_set: null items");
   Set* s = pyl_new_set(vm, frozen != 0);
   RootScope rs(vm);
-  rs.keep(v_ptrv(s));  // 元素入表可跑 __hash__/__eq__（重入分配 + GC）
+  rs.pin(v_ptrv(s));  // 元素入表可跑 __hash__/__eq__（重入分配 + GC）
   if (n) {
     // staging list：元素入表可跑 __hash__/__eq__，元素只存插件 C 局部——
     // 先全部收进已挂根的 list，再逐条入键表保活（契约见计划 §3.1）
@@ -501,9 +502,10 @@ static pyl_value x_pcall_kw(pyl_vm* v, pyl_value fn, const pyl_value* args, int 
   uint32_t volatile top0 = vm.co->stack_top;
   uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile pause_d0 = vm.pause_n;
+  uint32_t volatile localpin_n0 = vm.local_pin_n;
   vm.recover = &jb;
   if (setjmp(jb)) {
-    pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0);
+    pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
     Value e = vm.err;
     vm.err_pending = 0;
     if (err) *err = 1;
@@ -516,17 +518,19 @@ static pyl_value x_pcall_kw(pyl_vm* v, pyl_value fn, const pyl_value* args, int 
 static pyl_value x_kwargs(pyl_vm* v) {
   VM& vm = as_vm(v);
   if (!vm.ext_kw) return PYL_NONE;
-  Dict* out = pyl_new_dict(vm);
-  PinGuard pout(vm, v_ptrv(out));
+  Value outv = v_ptrv(pyl_new_dict(vm));
+  LocalPin lpout(vm, outv);
   Value dictv = v_ptrv(vm.ext_kw);
+  LocalPin lpdict(vm, dictv);
   Value it = pyl_getiter(vm, dictv);
-  PinGuard pit(vm, it);
+  LocalPin lpit(vm, it);
   Value k;
   while (pyl_iternext(vm, it, &k)) {
+    LocalPin lpk(vm, k);
     Value val = pyl_getitem(vm, dictv, k);
-    dict_set(vm, out, k, val);
+    dict_set(vm, (Dict*)v_ptr(outv), k, val);
   }
-  return api_ret(vm, v_ptrv(out));
+  return api_ret(vm, outv);
 }
 // repr 走保护式（可执行用户代码）
 static Value t_repr(VM& vm, uint32_t ab, int, Dict*) {
@@ -877,8 +881,9 @@ Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, 
   uint32_t volatile save_abi_roots_floor = vm.abi_roots_floor;
   uint32_t abi_base = abi_frame_mark(vm);
   uint32_t volatile pause_d0 = vm.pause_n;
+  uint32_t volatile localpin_n0 = vm.local_pin_n;
   if (setjmp(jb)) {
-    pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0);
+    pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
     abi_frame_release(vm, abi_base);
     vm.abi_temp_floor = save_abi_floor;
     vm.abi_roots_floor = save_abi_roots_floor;

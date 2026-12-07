@@ -85,6 +85,92 @@ static inline bool gc_in_nursery_to(VM& vm, GCObject* o) {
   uint8_t* p = (uint8_t*)o;
   return p >= g.nrs[t] && p < g.nrs[t] + g.nrs_used[t];
 }
+#ifdef PYLUA_APICHECK
+// 死半区判定：落在任一半区块内、但已不在该块当前 used 区间 → 陈旧/未使用地址。
+// 交换后旧 active 块 used 归零但 hwm 保留；此时该块内任何对象地址都是死的。
+static inline bool gc_in_nursery_dead(VM& vm, GCObject* o) {
+  GC& g = vm.gc;
+  if (!g.nrs[0]) return false;
+  uint8_t* p = (uint8_t*)o;
+  for (int s = 0; s < 2; s++) {
+    uint8_t* b = g.nrs[s];
+    if (!b) continue;
+    if (p >= b && p < b + g.nrs_cap) {
+      return p >= b + g.nrs_used[s];  // used 内合法；其余（含 hwm 之后）一律死
+    }
+  }
+  return false;
+}
+void gc_apicheck_value(VM& vm, Value v, const char* where, const void* slot) {
+  if (!vm.gc.move_check) return;
+  if (!v_is_ptr(v)) return;
+  GCObject* o = v_ptr(v);
+  if (!o) {
+    fprintf(stderr, "[apicheck] %s: null pointer Value\n", where);
+    abort();
+  }
+  GC& g = vm.gc;
+  if (g.nrs[0]) {
+    uint8_t* p = (uint8_t*)o;
+    for (int s = 0; s < 2; s++) {
+      uint8_t* b = g.nrs[s];
+      if (!b) continue;
+      if (p >= b && p < b + g.nrs_cap) {
+        if (p >= b + g.nrs_used[s]) {
+          Coroutine* co = vm.co;
+          const Value* vs = (const Value*)slot;
+          if (vs && co) {
+            if (vs >= co->stack && vs < co->stack + co->stacksize) {
+              fprintf(stderr, "[apicheck]   slot is co->stack[%u]\n",
+                      (unsigned)(vs - co->stack));
+              CallInfo* ci = co->ci;
+              if (ci && ci->proto) {
+                uint32_t off = ci->saved_pc && ci->proto->code &&
+                                       ci->saved_pc >= ci->proto->code
+                                   ? (uint32_t)(ci->saved_pc - ci->proto->code)
+                                   : 0;
+                fprintf(stderr, "[apicheck]   frame fn=%s pc=%u base=%u top=%u\n",
+                        ci->proto->name ? ci->proto->name->data : "?",
+                        off,
+                        ci->base ? (unsigned)(ci->base - co->stack) : 0u,
+                        co->stack_top);
+              }
+            }
+            else if (vs >= co->roots && vs < co->roots + co->roots_cap)
+              fprintf(stderr, "[apicheck]   slot is co->roots[%u]\n",
+                      (unsigned)(vs - co->roots));
+            else {
+              bool lp_hit = false;
+              for (LocalPin* lp = vm.local_pins; lp; lp = lp->next)
+                if (lp->p == vs) {
+                  fprintf(stderr, "[apicheck]   slot is LocalPin local %p\n", (void*)vs);
+                  lp_hit = true;
+                  break;
+                }
+              if (!lp_hit) fprintf(stderr, "[apicheck]   slot is object field/local %p\n", slot);
+            }
+          }
+          fprintf(stderr,
+                  "[apicheck] %s: stale nursery ptr %p (block %d used=%llu hwm=%llu "
+                  "active=%u phase=%u minor=%u tt=%u slot=%p)\n",
+                  where, (void*)o, s,
+                  (unsigned long long)g.nrs_used[s],
+                  (unsigned long long)g.nrs_hwm[s],
+                  (unsigned)g.nrs_active, (unsigned)g.phase, g.minor_count,
+                  (unsigned)o->tt, slot);
+          abort();
+        }
+        break;
+      }
+    }
+  }
+  if (o->tt >= T_COUNT || o->tt == 0xFF) {
+    fprintf(stderr, "[apicheck] %s: invalid tt=%u ptr=%p (poison/corrupt)\n",
+            where, (unsigned)o->tt, (void*)o);
+    abort();
+  }
+}
+#endif
 // 老年代边界插入：保持 objects = 幼年前缀 + 老年代后缀
 static inline void gc_link_old(VM& vm, GCObject* o) {
   GC& g = vm.gc;
@@ -135,6 +221,7 @@ static GCObject* gc_copy_nursery(VM& vm, GCObject* o) {
     } else {
       nw = (GCObject*)(g.nrs[to] + g.nrs_used[to]);
       g.nrs_used[to] += need;
+      if (g.nrs_used[to] > g.nrs_hwm[to]) g.nrs_hwm[to] = g.nrs_used[to];
     }
   }
   memcpy(nw, o, o->size);
@@ -189,6 +276,9 @@ static void mark_obj_gray(VM& vm, GCObject* o) {
 }
 // 可写槽协议：GC 只接收字段地址，搬迁阶段就地写回转发/新地址。
 static void gc_mark_value(VM& vm, Value* slot) {
+#ifdef PYLUA_APICHECK
+  gc_apicheck_value(vm, *slot, "gc_mark_value", slot);
+#endif
   Value v = *slot;
   if (!v_is_ptr(v)) return;
   GCObject* o = v_ptr(v);
@@ -223,6 +313,9 @@ template <class T>
 static inline void gc_mark_obj(VM& vm, T** slot) {
   T* p = *slot;
   if (!p) return;
+#ifdef PYLUA_APICHECK
+  gc_apicheck_value(vm, v_ptrv(p), "gc_mark_obj", slot);
+#endif
   GCObject* o = (GCObject*)p;
   if (vm.gc.in_minor) {
     if (gc_in_nursery_from(vm, o)) {
@@ -673,6 +766,10 @@ static void gc_mark_roots(VM& vm, bool minor) {
     gc_mark_value(vm, &vm.main_co.roots[i]);
   // ABI v8 句柄表：插件/宿主可见值的根。搬迁时 gc_mark_value 就地写回 AbiHandle::v。
   gc_mark_abi_handles(vm);
+  // LocalPin：native/host 栈局部 Value 的自动搬迁根。单线程侵入链；gc_mark_value 直接
+  // 写回局部变量，调用方无需 .get()。longjmp 落点已按水位摘除被抛弃帧的节点。
+  for (LocalPin* lp = vm.local_pins; lp; lp = lp->next)
+    if (lp->p) gc_mark_value(vm, lp->p);
   // aio_post 跨线程队列：payload 由宿主队列自持有根（锁内纯枚举，回调只置灰）
   pyl_aio_mark_posts(vm, gc_mark_posts_cb, &vm);
 #ifdef PYL_VM_TRACE
@@ -1173,6 +1270,19 @@ static void major_atomic(VM& vm) {
   major_finish(vm);
 }
 
+// 冻结/禁搬（MoveFreeze、no_move 且未 force_move）下的全量回收收尾：nursery 无法晋升，
+// 此刻仍存在 OLD→幼年边。"major 收尾丢记忆集"的前提（全堆已 AGE_OLD、无 OLD→幼年边）
+// 不成立，整段重新登记（保守：两个缓冲都填，最多两轮 minor 全扫，非常态路径）。
+static void gc_register_all_old(VM& vm) {
+  GC& g = vm.gc;
+  for (GCObject* o = g.objects; o; o = o->next) {
+    if (!gc_is_old(o) || g_gc_trav[o->tt] == gc_trav_none) continue;
+    if (o->marked & GC_REM_T1) continue;
+    o->marked = (uint16_t)((o->marked & ~GC_AGE_MASK) | AGE_TOUCHED);
+    if (rem_push(vm, &g.remembered, &g.rem_n, &g.rem_cap, o)) o->marked |= GC_REM_T1;
+  }
+}
+
 static void major_finish(VM& vm) {
   GC& g = vm.gc;
   g.phase = GCS_PAUSE;
@@ -1182,6 +1292,10 @@ static void major_finish(VM& vm) {
   g.arr_flags &= (uint8_t)~GC_F_REM_OVERFLOW;
   g.total_bytes += g.nrs_bytes;  // OOM 残留的 nursery 未入 objects 链
   g.young_bytes = g.nrs_bytes;
+  // 上面的"全堆已 AGE_OLD / 无 OLD→幼年边"只在 nursery 成功收口时成立。冻结期
+  // （sort/set 等 MoveFreeze 窗口里脚本调 gc.collect()）nursery 原址保留，其对象仍是
+  // 幼年且只可能从老年代 holder 到达——不补登记就再也无人遍历，下一轮复制式 minor 收走子对象。
+  if (g.nrs[0] && g.nrs_used[g.nrs_active]) gc_register_all_old(vm);
   g.young_seen = 0;
   g.step_debt = 0;
   g.minor_count++;
@@ -1269,6 +1383,7 @@ static void gc_nursery_finish(VM& vm) {
         AGE_SURVIVAL | g_white(vm));
   }
   g.nrs_active = to;
+  if (g.nrs_used[from] > g.nrs_hwm[from]) g.nrs_hwm[from] = g.nrs_used[from];
   g.nrs_used[from] = 0;
   g.nrs_bytes = have;
 }
@@ -1321,6 +1436,7 @@ static void gc_nursery_destroy(VM& vm) {
     vm.alloc_fn(vm.alloc_ud, g.nrs[s], g.nrs_cap, 0);
     g.nrs[s] = nullptr;
     g.nrs_used[s] = 0;
+    g.nrs_hwm[s] = 0;
   }
   g.nrs_cap = 0;
   g.nrs_active = 0;
@@ -1460,6 +1576,9 @@ static void gc_minor_impl(VM& vm, bool full) {
   }
   g.rem_n = 0;
   propagate_all(vm, false);  // 灰集里可能含 promoted old / to-space 新对象：不按 old 跳过
+#ifdef PYLUA_APICHECK
+  gc_apicheck_no_fromspace_refs(vm, full ? "minor-full" : "minor");
+#endif
   gc_check_gray_clean(vm, "gc_minor");
   if (full) {
     // 整程：只做 nursery 收口，不在这里 sweep 幼年。幼年对象交随后 major 的全量标记/清扫，
@@ -1480,6 +1599,10 @@ static void gc_minor_impl(VM& vm, bool full) {
     g.nrs_promote_all = 0;
     g.copy_promote = 0;
     g.copy_need_rem = 0;
+#if defined(PYL_VM_TRACE) || defined(PYLUA_APICHECK)
+    // 冻结/禁搬轮 nursery 原址保留：此刻仍有 OLD→幼年边，登记不变式必须在这里也执法
+    gc_debug_validate(vm);
+#endif
     return;
   }
   gc_clear_dead_stack_slices(vm);  // Lua ② atomic 死区清写（与 major_atomic 同位）
@@ -1581,6 +1704,10 @@ void pyl_gc_poll(VM& vm) {
 }
 
 void gc_barrier_slow(VM& vm, GCObject* holder, GCObject* child) {
+#ifdef PYLUA_APICHECK
+  gc_apicheck_value(vm, v_ptrv(holder), "gc_barrier.holder");
+  gc_apicheck_value(vm, v_ptrv(child), "gc_barrier.child");
+#endif
   GC& g = vm.gc;
   uint16_t ep = (uint16_t)((g.mark_epoch & 3u) << GC_EPOCH_SHIFT);
   if (g.phase == GCS_PROPAGATE && (holder->marked & 0x3) == GC_BLACK &&
@@ -1708,6 +1835,8 @@ static void gc_ensure_nursery(VM& vm) {
   g.nrs_active = 0;
   g.nrs_used[0] = 0;
   g.nrs_used[1] = 0;
+  g.nrs_hwm[0] = 0;
+  g.nrs_hwm[1] = 0;
   g.nrs_bytes = 0;
 }
 
@@ -1731,6 +1860,7 @@ void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size) {
       if (g.nrs_used[a] + need <= g.nrs_cap) {
         GCObject* o = (GCObject*)(g.nrs[a] + g.nrs_used[a]);
         g.nrs_used[a] += need;
+        if (g.nrs_used[a] > g.nrs_hwm[a]) g.nrs_hwm[a] = g.nrs_used[a];
         memset(o, 0, size);
         if ((uintptr_t)o >= (1ull << 48)) {
           fprintf(stderr, "pylua: nursery address >48-bit, NaN-Boxing invariant broken\n");
@@ -2307,6 +2437,11 @@ static void gc_register_builtins() {
   gc_set_movable(T_INSTANCE, true);
   gc_set_movable(T_RANGE, true);
   gc_set_movable(T_SLICE, true);
+  gc_set_movable(T_ITER, true);
+  gc_set_movable(T_NATITER, true);
+  gc_set_movable(T_SUPER, true);
+  gc_set_movable(T_DICTVIEW, true);
+  gc_set_movable(T_MAPPINGPROXY, true);
 }
 
 static void gc_ensure_registry() {
