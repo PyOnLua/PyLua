@@ -5,6 +5,7 @@
 set -u
 cd "$(dirname "$0")/.." || exit 1
 # 并行 shard 共享 build/Lib：关闭邻位 .plc 缓存写，避免多进程同时编译/写同一缓存文件。
+# 读缓存不受影响——下面的单进程预编译先把“被 import 的模块”的 .plc 全部落好，shard 只读。
 export PYLUA_NO_PLC_CACHE=1
 # 300_plccache 本身测缓存写入，分片时跳过，末尾以缓存开启串行单跑。
 export PYLUA_SUITE_SKIP=300_plccache
@@ -19,6 +20,16 @@ case "$JOBS" in
   ''|*[!0-9]*) echo "JOBS must be a positive integer" >&2; exit 2 ;;
 esac
 if [ "$JOBS" -lt 1 ]; then echo "JOBS must be >= 1" >&2; exit 2; fi
+
+# ---- 单进程预编译（先于并行）----
+# 只编“被 import 的模块”（无同名 .out 的 .pyl）与 build/Lib 全部模块，落邻位明文 .plc
+# （mtime 新鲜则跳过）。suite 入口文件仍由 runner 每次源码编译——.plc 反序列化会改变
+# 字符串常量身份（313/331/332/333 的 is 断言依赖编译期去重边界）。
+# 之后 shard 读缓存即可；随运行生成的夹具 .plc 由 NO_PLC_CACHE 禁写，不会多进程争写。
+"$BIN" --precompile-imports "$SUITE" || { echo "precompile failed: $SUITE" >&2; exit 2; }
+if [ -d build/Lib ]; then
+  "$BIN" --precompile-imports build/Lib || { echo "precompile failed: build/Lib" >&2; exit 2; }
+fi
 
 LOG_DIR=build/suite_parallel
 mkdir -p "$LOG_DIR"

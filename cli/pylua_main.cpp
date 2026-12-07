@@ -75,6 +75,56 @@ static std::string script_dir_of(const char* script) {
 // ---------------- 一致性测试 runner ----------------
 // 目录下每个带同名 .out 的 .pyl 是一个用例（输出须与 .out 逐字节一致）；没有 .out 的 .pyl 是被
 // 用例 import 的辅助模块，不当用例跑（此前恒判 FAIL，套件基线长期带 8 个假失败）
+
+// 邻位 .plc 预编译：只编“被 import 的模块”（无同名 .out 的 .pyl/.py），
+// suite 入口文件由 runner 每次源码编译（.plc 反序列化会改变字符串常量身份，
+// 313/331/332/333 的 `is` 断言依赖编译期去重边界）。
+static int precompile_imports(const char* dir) {
+  VM* vm = vm_create();
+  uint32_t done = 0, skip = 0, fail = 0;
+  std::error_code ec;
+  for (auto& entry : fs::recursive_directory_iterator(fs_path_of(dir), ec)) {
+    if (!entry.is_regular_file(ec)) continue;
+    auto p = entry.path();
+    auto ext = p.extension();
+    if (ext != ".pyl" && ext != ".py") continue;
+    std::string src = fs_path_u8(p);
+    std::string stem = src.substr(0, src.size() - 4);
+    std::error_code eo;
+    if (fs::is_regular_file(fs_path_of(stem + ".out"), eo)) continue;  // suite 入口
+    std::string plc = stem + ".plc";
+    std::error_code e1, e2;
+    auto ts = fs::last_write_time(fs_path_of(src), e1);
+    auto tp = fs::last_write_time(fs_path_of(plc), e2);
+    if (!e1 && !e2 && tp >= ts) { skip++; continue; }
+    uint32_t len = 0;
+    char* buf = read_file(src.c_str(), &len);
+    if (!buf) {
+      fail++;
+      fprintf(stderr, "precompile: cannot read %s\n", src.c_str());
+      continue;
+    }
+    Proto* proto = pyl_compile(*vm, buf, len, src.c_str(), "__main__");
+    free(buf);
+    bool wrote = proto && pyl_serialize(*vm, proto, plc.c_str(), true, false);
+    if (!wrote) {
+      fail++;
+      remove(plc.c_str());
+      fprintf(stderr, "precompile: FAIL %s\n", src.c_str());
+      continue;
+    }
+    done++;
+    if ((done & 63u) == 0) gc_full(*vm);  // 编译产物不跨文件保留：周期性回收
+  }
+  vm_destroy(vm);
+  if (ec) {
+    fprintf(stderr, "pylua: cannot list %s\n", dir);
+    return 2;
+  }
+  printf("== precompile %s: %u compiled, %u up-to-date, %u failed ==\n", dir, done, skip, fail);
+  return fail ? 1 : 0;
+}
+
 static int run_suite(const char* dir) {
   std::vector<std::string> files;
   std::error_code ec;
@@ -133,6 +183,8 @@ static int run_suite(const char* dir) {
     if (!cap) {  // 判空（2026-11-26，审核报告高危 37）：原先直接当 vm.out / errout 用
       fprintf(stderr, "pylua: cannot create temporary file\n");
       vm_destroy(vm);
+      free(src);
+      free(expect);
       return 2;
     }
     vm->out = cap;
@@ -326,6 +378,7 @@ int main(int argc, char** argv) {
   argv = u8_argv.data();
 #endif
   const char* suite_dir = nullptr;
+  const char* precompile_imports_arg = nullptr;
   const char* inline_code = nullptr;
   const char* script = nullptr;
   const char* src_encoding = nullptr;  // v0.11：非 UTF-8 源文件（如 GBK 保存的中文脚本）
@@ -336,11 +389,13 @@ int main(int argc, char** argv) {
     // 此前 pylua script.pyl -c "…" 会改去执行 -c 的代码、脚本不跑；--test-suite X 被当成测试目录）
     if (script) break;
     if (strcmp(argv[i], "--test-suite") == 0 && i + 1 < argc) suite_dir = argv[++i];
+    else if (strcmp(argv[i], "--precompile-imports") == 0 && i + 1 < argc) precompile_imports_arg = argv[++i];
     else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) { inline_idx = i; inline_code = argv[++i]; break; }  // -c 之后归 sys.argv（第二轮审核 Reg-11）
     else if (strcmp(argv[i], "--source-encoding") == 0 && i + 1 < argc) src_encoding = argv[++i];
     else if (strcmp(argv[i], "--pdb") == 0) use_pdb = true;
     else if (!script && strncmp(argv[i], "-", 1) != 0) { script = argv[i]; script_idx = i; }
   }
+  if (precompile_imports_arg) return precompile_imports(precompile_imports_arg);
   if (suite_dir) return run_suite(suite_dir);
   if (inline_code) {
     VM* vm = vm_create();
