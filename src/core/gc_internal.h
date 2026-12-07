@@ -14,8 +14,9 @@ extern const char* g_gc_names[T_COUNT];
                                              uint8_t tt, const char* why);
 // gc_forensic.cpp 定义：漏标反扫
 void report_still_referenced(VM& vm, GCObject* victim);
-// gc_forensic.cpp 定义：堆引用完整性校验（apicheck 档每 minor 尾执法）
-void gc_debug_validate(VM& vm);
+// gc_forensic.cpp 定义：堆引用完整性校验（apicheck 档每 minor 尾执法）。
+// pre_sweep=true（full minor 收口前）：链上仍有待 sweep 的死对象，只审活口。
+void gc_debug_validate(VM& vm, bool pre_sweep = false);
 #ifdef PYLUA_APICHECK
 // gc_forensic.cpp 定义：分代不变式①——propagate 后活对象不得仍指 from-space（漏登记边）
 void gc_apicheck_no_fromspace_refs(VM& vm, const char* where);

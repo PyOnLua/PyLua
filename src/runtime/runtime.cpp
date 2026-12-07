@@ -2845,6 +2845,7 @@ static Value minmax_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, bool i
   bool has_key = keyf != VAL_NONE;
   RootScope scope(vm);
   LocalPin lpkeyf(vm, keyf);  // key 回调/迭代搬迁后自动更新
+  RootScope::Slot pin_def = scope.slot(has_def ? defv : VAL_NONE);  // default：getiter/iternext 后仍要返回
   RootScope::Slot pin_best = scope.slot(VAL_NONE);  // 当前最优槽：换值不换槽
   RootScope::Slot pin_kbest = scope.slot(VAL_NONE); // 最优的键（无 key 时即 best）
   RootScope::Slot pin_v = scope.slot(VAL_NONE);     // 当前元素槽：跨 pyl_cmp / key 调用重入保活
@@ -2854,7 +2855,7 @@ static Value minmax_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, bool i
     Value it = pyl_getiter(vm, ARG(0));
     LocalPin lpit(vm, it);  // 迭代器跨 __lt__/key 重入自动更新
     if (!pyl_iternext(vm, it, &best)) {
-      if (has_def) return defv;
+      if (has_def) return scope.get(pin_def);  // getiter 可能已搬走 default
       pyl_error(vm, EXC_VALUE, "%s() arg is an empty sequence", fname);
     }
     scope.set(pin_best, best);
@@ -2954,7 +2955,8 @@ static Value n_sum(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   if (mode == 1) return v_int48((int64_t)is);  // 恒在 int48 域内
   if (mode == 2) return v_dblv((lo != 0.0 && std::isfinite(lo)) ? hi + lo : hi);
-  return acc;
+  // 通用路径：收尾那次 pyl_iternext 抛 StopIteration 前会跑 GC，acc 局部可能已陈旧
+  return scope.get(pin_acc);
 }
 static Value n_any(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
