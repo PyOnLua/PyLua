@@ -1127,7 +1127,7 @@ static void dict_make_generic(VM& vm, Dict* d) {
 }
 
 // 【审计 P1 2026-11-22·重入防御】pyl_eq 可跑用户 __eq__
-bool dict_get(VM& vm, Dict* d, Value k, Value* out) {
+bool dict_get_slow(VM& vm, Dict* d, Value k, Value* out) {
   RootScope rs(vm);
   auto sd = rs.slot(v_ptrv(d));
   auto sk = rs.slot(k);
@@ -1169,7 +1169,7 @@ restart:
   return false;
 }
 // 查找即插入。set.add 原形是 dict_get + dict_set：对同一个键算两遍pyl_hash、探两遍索引表（对象键的 __hash__ 还得现查类型槽）。
-bool dict_add_if_absent(VM& vm, Dict* d, Value k, Value v) {
+bool dict_add_if_absent_slow(VM& vm, Dict* d, Value k, Value v) {
   RootScope rs(vm);
   auto sd = rs.slot(v_ptrv(d));
   auto sk = rs.slot(k);
@@ -1231,7 +1231,7 @@ restart:
   gc_barrier(vm, (GCObject*)d, v);
   return true;
 }
-void dict_set(VM& vm, Dict* d, Value k, Value v) {
+void dict_set_slow(VM& vm, Dict* d, Value k, Value v) {
   // v8 搬迁：d/k/v 都能在 pyl_hash/pyl_eq 里被搬走。RootScope 槽是唯一真相，
   // 每次回调后从槽重新取址；本函数返回后调用方也必须重取（见 dict_set 调用点纪律）。
   RootScope rs(vm);
@@ -1301,7 +1301,7 @@ restart:
   gc_barrier(vm, (GCObject*)d, v);
 }
 // entries 下标定位。
-int32_t dict_find_index(VM& vm, Dict* d, Value k) {
+int32_t dict_find_index_slow(VM& vm, Dict* d, Value k) {
   RootScope rs(vm);
   auto sd = rs.slot(v_ptrv(d));
   auto sk = rs.slot(k);
@@ -1338,7 +1338,7 @@ restart:
   return -1;
 }
 
-bool dict_del(VM& vm, Dict* d, Value k) {
+bool dict_del_slow(VM& vm, Dict* d, Value k) {
   RootScope rs(vm);
   auto sd = rs.slot(v_ptrv(d));
   auto sk = rs.slot(k);
@@ -1380,6 +1380,179 @@ restart:
   }
   return false;
 }
+
+// ---- 非重入键快路径（P1-1） ----
+// 适用条件：dict 从未收过备注键（!generic：条目键全是 hash_plain / pyl_eq 不跑用户代码的类型），
+// 且查询键本身也非重入（排除 instance/tuple/set/decimal/slice/plugin）。
+// 无重入门控后探测期间 d 与条目块不可能被搬移/改动：去掉 RootScope/pin/gen/restart 开销。
+static inline bool dict_key_plain(Value k) {
+  if (!v_is_ptr(k)) return true;
+  uint8_t t = v_ptr(k)->tt;
+  return !(t == T_INSTANCE || t == T_TUPLE || t == T_SET || t == T_DECIMAL ||
+           t == T_SLICE || t == T_PLUGIN);
+}
+
+static bool dict_get_plain(VM& vm, Dict* d, Value k, Value* out, bool* applied) {
+  if (d->elive == 0 || d->icap == 0) { *applied = true; return false; }
+  uint64_t h = pyl_hash(vm, k);  // 可抛 TypeError（不可哈希），与慢路径同口径
+  uint32_t mask = d->icap - 1, j = (uint32_t)h & mask;
+  for (uint32_t n = 0; n < d->icap; n++, j = (j + 1) & mask) {
+    uint32_t s = d->index[j];
+    if (!s) { *applied = true; return false; }
+    if (s == DICT_TOMB) continue;
+    uint32_t ei = s - 1;
+    Value ek = d->entries[ei].k;
+    if (ek == VAL_UNDEF) continue;
+    if (!dict_key_plain(ek)) { *applied = false; return false; }
+    if (pyl_eq(vm, ek, k)) { *out = d->entries[ei].v; *applied = true; return true; }
+  }
+  *applied = true;
+  return false;
+}
+
+// 插入或覆盖；overwrite=false 时命中不动值（dict_add_if_absent 语义）。返回 true=新插入。
+static bool dict_upsert_plain(VM& vm, Dict* d, Value k, Value v, bool overwrite, bool* applied) {
+  if (d->ecap == 0) dict_rehash(vm, d, 8);
+  dict_guard_tombs(vm, d);
+  uint64_t h = pyl_hash(vm, k);
+  uint32_t mask = d->icap - 1, j = (uint32_t)h & mask;
+  for (uint32_t n = 0; n < d->icap; n++, j = (j + 1) & mask) {
+    uint32_t s = d->index[j];
+    if (!s) break;
+    if (s == DICT_TOMB) continue;
+    uint32_t ei = s - 1;
+    Value ek = d->entries[ei].k;
+    if (ek == VAL_UNDEF) continue;
+    if (!dict_key_plain(ek)) { *applied = false; return false; }
+    if (pyl_eq(vm, ek, k)) {
+      if (overwrite) {
+        d->entries[ei].v = v;
+        d->version++;
+        gc_barrier(vm, (GCObject*)d, v);
+      }
+      *applied = true;
+      return false;
+    }
+  }
+  if (d->esize == d->ecap) {
+    dict_rehash(vm, d, d->ecap * 2);
+    mask = d->icap - 1;
+    j = (uint32_t)h & mask;
+    while (d->index[j]) j = (j + 1) & mask;
+  }
+  d->entries[d->esize] = {k, v};
+  d->index[j] = d->esize + 1;
+  d->esize++; d->elive++;
+  d->key_bloom |= dict_key_bloom_bit((uint32_t)h);
+  d->gen++;
+  d->version++;
+  gc_barrier(vm, (GCObject*)d, k);
+  gc_barrier(vm, (GCObject*)d, v);
+  *applied = true;
+  return true;
+}
+
+static int32_t dict_find_index_plain(VM& vm, Dict* d, Value k, bool* applied) {
+  if (d->elive == 0 || d->icap == 0) { *applied = true; return -1; }
+  uint64_t h = pyl_hash(vm, k);
+  uint32_t mask = d->icap - 1, j = (uint32_t)h & mask;
+  for (uint32_t n = 0; n < d->icap; n++, j = (j + 1) & mask) {
+    uint32_t s = d->index[j];
+    if (!s) { *applied = true; return -1; }
+    if (s == DICT_TOMB) continue;
+    uint32_t ei = s - 1;
+    Value ek = d->entries[ei].k;
+    if (ek == VAL_UNDEF) continue;
+    if (!dict_key_plain(ek)) { *applied = false; return -1; }
+    if (pyl_eq(vm, ek, k)) { *applied = true; return (int32_t)ei; }
+  }
+  *applied = true;
+  return -1;
+}
+
+static bool dict_del_plain(VM& vm, Dict* d, Value k, bool* applied) {
+  if (d->elive == 0 || d->icap == 0) { *applied = true; return false; }
+  uint64_t h = pyl_hash(vm, k);
+  uint32_t mask = d->icap - 1, j = (uint32_t)h & mask;
+  for (uint32_t n = 0; n < d->icap; n++, j = (j + 1) & mask) {
+    uint32_t s = d->index[j];
+    if (!s) { *applied = true; return false; }
+    if (s == DICT_TOMB) continue;
+    uint32_t ei = s - 1;
+    Value ek = d->entries[ei].k;
+    if (ek == VAL_UNDEF) continue;
+    if (!dict_key_plain(ek)) { *applied = false; return false; }
+    if (pyl_eq(vm, ek, k)) {
+      d->entries[ei].k = VAL_UNDEF;
+      d->index[j] = DICT_TOMB;
+      d->elive--; d->dead++;
+      d->gen++;
+      d->version++;
+      dict_after_delete(vm, d, ei);
+      *applied = true;
+      return true;
+    }
+  }
+  *applied = true;
+  return false;
+}
+
+// 公共入口：非 generic 表 + 非重入键走快路径；字符串键直接走专用变体。
+bool dict_get(VM& vm, Dict* d, Value k, Value* out) {
+  if (!d->generic) {
+    if (v_is_ptr(k) && v_ptr(k)->tt == T_STR)
+      return dict_get_str(vm, d, (Str*)v_ptr(k), out);
+    if (dict_key_plain(k)) {
+      bool applied = false;
+      bool r = dict_get_plain(vm, d, k, out, &applied);
+      if (applied) return r;
+    }
+  }
+  return dict_get_slow(vm, d, k, out);
+}
+bool dict_add_if_absent(VM& vm, Dict* d, Value k, Value v) {
+  if (!d->generic && dict_key_plain(k)) {
+    bool applied = false;
+    bool inserted = dict_upsert_plain(vm, d, k, v, false, &applied);
+    if (applied) return inserted;
+  }
+  return dict_add_if_absent_slow(vm, d, k, v);
+}
+void dict_set(VM& vm, Dict* d, Value k, Value v) {
+  if (!d->generic) {
+    if (v_is_ptr(k) && v_ptr(k)->tt == T_STR) { dict_set_str(vm, d, (Str*)v_ptr(k), v); return; }
+    if (dict_key_plain(k)) {
+      bool applied = false;
+      dict_upsert_plain(vm, d, k, v, true, &applied);
+      if (applied) return;
+    }
+  }
+  dict_set_slow(vm, d, k, v);
+}
+int32_t dict_find_index(VM& vm, Dict* d, Value k) {
+  if (!d->generic) {
+    if (v_is_ptr(k) && v_ptr(k)->tt == T_STR)
+      return dict_find_index_str(vm, d, (Str*)v_ptr(k));
+    if (dict_key_plain(k)) {
+      bool applied = false;
+      int32_t ei = dict_find_index_plain(vm, d, k, &applied);
+      if (applied) return ei;
+    }
+  }
+  return dict_find_index_slow(vm, d, k);
+}
+bool dict_del(VM& vm, Dict* d, Value k) {
+  if (!d->generic) {
+    if (v_is_ptr(k) && v_ptr(k)->tt == T_STR) return dict_del_str(vm, d, (Str*)v_ptr(k));
+    if (dict_key_plain(k)) {
+      bool applied = false;
+      bool r = dict_del_plain(vm, d, k, &applied);
+      if (applied) return r;
+    }
+  }
+  return dict_del_slow(vm, d, k);
+}
+
 Value dict_or_none(VM& vm, Dict* d, Value k) {
   Value out;
   if (dict_get(vm, d, k, &out)) return out;

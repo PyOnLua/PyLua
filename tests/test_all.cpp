@@ -3072,7 +3072,7 @@ static void test_safepoint_gate() {
   pyl_gc_set_minor_pct(m, 50);
   List* keep = pyl_new_list(m);
   m.main_co.stack[0] = v_ptrv(keep);
-  m.main_co.stack_top = 1;
+  stack_raise_top(&m.main_co, 1, 1);
   for (int i = 0; i < 20000; i++) {
     BigInt* b = bi_from_i64(m, 0x100000000ll + i);
     list_push(m, keep, v_ptrv(b));
@@ -3083,7 +3083,7 @@ static void test_safepoint_gate() {
   CHECK(g.minor_threshold == want);
   CHECK(g.minor_threshold > 256 * 1024);
   CHECK(g.nrs[0] && g.nursery_trigger == g.nrs_cap * g.nursery_fill_pct / 100);
-  m.main_co.stack_top = 0;
+  stack_shrink_top(&m.main_co, 0);
   vm_destroy(vm);
   mark("[sp-gate] done\n");
 }
@@ -3095,7 +3095,7 @@ static void test_dict_reserve() {
   VM& m = *vm;
   Dict* d = pyl_new_dict(m);
   m.main_co.stack[0] = v_ptrv(d);
-  m.main_co.stack_top = 1;
+  stack_raise_top(&m.main_co, 1, 1);
   dict_reserve(m, d, 20);
   CHECK(d->ecap >= 20);
   CHECK(d->icap >= d->ecap * 2);
@@ -3110,7 +3110,7 @@ static void test_dict_reserve() {
   // set 内层 dict 同样预留
   Set* s = pyl_new_set(m, false);
   m.main_co.stack[1] = v_ptrv(s);
-  m.main_co.stack_top = 2;
+  stack_raise_top(&m.main_co, 2, 2);
   dict_reserve(m, s->items, 20);
   CHECK(s->items->ecap >= 20);
   uint32_t se0 = s->items->ecap;
@@ -3118,7 +3118,7 @@ static void test_dict_reserve() {
   CHECK(s->items->ecap == se0);
   CHECK(set_has(m, s, pyl_int(m, 7)));
   CHECK(s->items->elive == 20);
-  m.main_co.stack_top = 0;
+  stack_shrink_top(&m.main_co, 0);
   vm_destroy(vm);
   mark("[dict-reserve] done\n");
 }
@@ -3173,7 +3173,7 @@ static void test_payload_accounting() {
   size_t base = m.gc.payload_bytes;
   Dict* d = pyl_new_dict(m);
   m.main_co.stack[0] = v_ptrv(d);
-  m.main_co.stack_top = 1;
+  stack_raise_top(&m.main_co, 1, 1);
   dict_reserve(m, d, 64);
   CHECK(m.gc.payload_bytes >= base + 64 * sizeof(Entry) + 128 * sizeof(uint32_t));
   dict_clear(m, d);  // 释放后扣减
@@ -3184,16 +3184,71 @@ static void test_payload_accounting() {
   CHECK(m.gc.payload_bytes >= base + 128 * sizeof(Value));
   ByteArray* ba = pyl_new_bytearray(m, nullptr, 0);
   m.main_co.stack[1] = v_ptrv(ba);
-  m.main_co.stack_top = 2;
+  stack_raise_top(&m.main_co, 2, 2);
   bytearray_reserve(m, ba, 4096);
   CHECK(m.gc.payload_bytes >= base + 4096);
   CHECK(m.gc.payload_peak >= m.gc.payload_bytes);
   // 全部放手：major 清扫释放 payload，recount 归零（只剩启动期对象自身的 payload）
-  m.main_co.stack_top = 0;
+  stack_shrink_top(&m.main_co, 0);
   gc_full(m);
   CHECK(m.gc.payload_bytes <= base + 8192);
   vm_destroy(vm);
   mark("[payload] done\n");
+}
+
+// P1-1：dict/set 非重入键快路径（immediate/str/bytes；非 generic 表）+ 回退路径正确
+static void test_dict_fast_path() {
+  mark("[dict-fast] enter\n");
+  VM* vm = vm_create();
+  VM& m = *vm;
+  Dict* d = pyl_new_dict(m);
+  m.main_co.stack[0] = v_ptrv(d);
+  stack_raise_top(&m.main_co, 1, 1);
+  Value out;
+  for (int i = 0; i < 1000; i++) dict_set(m, d, pyl_int(m, i), pyl_int(m, i * 2));
+  CHECK(d->generic == 0);
+  CHECK(dict_get(m, d, pyl_int(m, 500), &out) && v_int(out) == 1000);
+  CHECK(!dict_get(m, d, pyl_int(m, 5000), &out));
+  CHECK(dict_find_index(m, d, pyl_int(m, 500)) >= 0);
+  CHECK(dict_del(m, d, pyl_int(m, 500)));
+  CHECK(!dict_del(m, d, pyl_int(m, 500)));
+  CHECK(!dict_get(m, d, pyl_int(m, 500), &out));
+  CHECK(dict_add_if_absent(m, d, pyl_int(m, 2000), pyl_int(m, 7)));
+  CHECK(!dict_add_if_absent(m, d, pyl_int(m, 2000), pyl_int(m, 8)));
+  CHECK(dict_get(m, d, pyl_int(m, 2000), &out) && v_int(out) == 7);
+  // 运行时字符串键（不驻留、指针不同）：内容比较
+  Str* s1 = pyl_str_raw(m, "a b", 3);
+  Str* s2 = pyl_str_raw(m, "a b", 3);
+  CHECK(s1 != s2);
+  dict_set(m, d, v_ptrv(s1), pyl_int(m, 11));
+  CHECK(dict_get(m, d, v_ptrv(s2), &out) && v_int(out) == 11);
+  dict_set(m, d, v_ptrv(s2), pyl_int(m, 12));  // 覆盖同一键
+  CHECK(dict_get(m, d, v_ptrv(s1), &out) && v_int(out) == 12);
+  CHECK(d->elive == 1001 && d->esize == 1002);
+  // 非 plain 键（tuple）→ dict_make_generic；此后 int 键走慢路径仍正确
+  Value items[2] = {pyl_int(m, 1), pyl_int(m, 2)};
+  Tuple* t = pyl_new_tuple(m, items, 2);
+  dict_set(m, d, v_ptrv(t), pyl_int(m, 99));
+  CHECK(d->generic == 1);
+  CHECK(dict_get(m, d, v_ptrv(t), &out) && v_int(out) == 99);
+  CHECK(dict_get(m, d, pyl_int(m, 50), &out) && v_int(out) == 100);
+  CHECK(!dict_get(m, d, pyl_int(m, 7777), &out));
+  // set：内层 dict 同样走快路径
+  Set* st = pyl_new_set(m, false);
+  m.main_co.stack[1] = v_ptrv(st);
+  stack_raise_top(&m.main_co, 2, 2);
+  for (int i = 0; i < 500; i++) set_add(m, st, pyl_int(m, i));
+  CHECK(st->items->generic == 0);
+  CHECK(set_has(m, st, pyl_int(m, 499)));
+  CHECK(!set_has(m, st, pyl_int(m, 500)));
+  Str* q1 = pyl_str_raw(m, "x y", 3);
+  Str* q2 = pyl_str_raw(m, "x y", 3);
+  CHECK(set_add(m, st, v_ptrv(q1)));
+  CHECK(set_has(m, st, v_ptrv(q2)));
+  CHECK(st->items->elive == 501);
+  stack_shrink_top(&m.main_co, 0);
+  vm_destroy(vm);
+  mark("[dict-fast] done\n");
 }
 
 // memoryview（本次轮）GC 不变式：①视图死亡归还 bytearray 导出计数（GC 收走未 release 的
@@ -4901,6 +4956,7 @@ int main(int argc, char** argv) {
     {"gc_micro", test_gc_micro},
     {"str_intern_rule", test_str_intern_rule},
     {"payload_accounting", test_payload_accounting},
+    {"dict_fast_path", test_dict_fast_path},
     {"str_fastsearch", test_str_fastsearch},
     {"str_slice_bounds", test_str_slice_bounds},
     {"regress_memory", test_regress_memory},
