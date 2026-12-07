@@ -224,7 +224,7 @@ void gc_apicheck_no_fromspace_refs(VM& vm, const char* where) {
   }
 }
 
-void gc_debug_validate(VM& vm) {
+void gc_debug_validate(VM& vm, bool pre_sweep) {
   GC& g = vm.gc;
   uint32_t n = 0;
   for (GCObject* o = g.objects; o; o = o->next) n++;
@@ -314,6 +314,9 @@ void gc_debug_validate(VM& vm) {
     }
   }
   for (GCObject* o = vm.gc.objects; o; o = o->next) {
+    // pre_sweep（full minor 收口前）：链上仍有本轮待 sweep 的死对象，它们对已回收/已搬迁
+    // 幼年值的悬垂引用是正常归宿（马上整对象释放），不是漏标——只审活口。
+    if (pre_sweep && !gc_is_old(o) && (o->marked & 0x3) != GC_BLACK) continue;
     bool bad = false;
     const char* why = "";
     if (o->tt == T_FUNCTION) {

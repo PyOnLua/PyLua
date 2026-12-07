@@ -158,6 +158,18 @@ void gc_apicheck_value(VM& vm, Value v, const char* where, const void* slot) {
                   (unsigned long long)g.nrs_hwm[s],
                   (unsigned)g.nrs_active, (unsigned)g.phase, g.minor_count,
                   (unsigned)o->tt, slot);
+          {
+            CallInfo* ci = vm.co ? vm.co->ci : nullptr;
+            Proto* pr = ci ? ci->proto : nullptr;
+            uint32_t off = (pr && pr->code && ci->saved_pc && ci->saved_pc >= pr->code &&
+                            ci->saved_pc < pr->code + pr->ncode)
+                               ? (uint32_t)(ci->saved_pc - pr->code) : 0xFFFFFFFFu;
+            fprintf(stderr, "[apicheck]   frame fn=%s src=%s line=%u pc#%u\n",
+                    pr && pr->name ? pr->name->data : "?",
+                    pr && pr->source ? pr->source->data : "?",
+                    (pr && pr->lines && off < pr->ncode) ? pr->lines[off] : 0u,
+                    (unsigned)off);
+          }
           abort();
         }
         break;
@@ -1601,7 +1613,7 @@ static void gc_minor_impl(VM& vm, bool full) {
     g.copy_need_rem = 0;
 #if defined(PYL_VM_TRACE) || defined(PYLUA_APICHECK)
     // 冻结/禁搬轮 nursery 原址保留：此刻仍有 OLD→幼年边，登记不变式必须在这里也执法
-    gc_debug_validate(vm);
+    gc_debug_validate(vm, true);
 #endif
     return;
   }
