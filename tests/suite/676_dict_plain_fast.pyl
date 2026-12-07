@@ -1,0 +1,18 @@
+# 676_dict_plain_fast — P1-1：int/str/bytes/float 键快路径与 tuple 键回退（generic）语义一致
+d = {}
+for i in range(1000):
+    d[i] = i * 2
+print(len(d), d[500], d[999])
+del d[500]
+print(500 in d, len(d))
+print(len(d) == 999)
+s = set()
+for i in range(500):
+    s.add(i)
+print(len(s), 499 in s, 999 in s)
+d2 = {b"k": 1, 1.5: 2, True: 3, None: 4}
+print(d2[b"k"], d2[1.5], d2[True], d2[None])
+d3 = {(1, 2): "x"}
+print(d3[(1, 2)])
+d3[3] = "y"
+print(d3[3], len(d3))
