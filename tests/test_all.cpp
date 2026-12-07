@@ -3298,6 +3298,28 @@ static void test_pool_payload() {
   mark("[pool] done\n");
 }
 
+// P1-2：搬迁不再 bump type_dict_epoch；attr cache 与 mro/hook 缓存跨 minor 保持有效
+static void test_epoch_attr_cache() {
+  mark("[epoch-cache] enter\n");
+  VM* vm = vm_create();
+  VM& m = *vm;
+  uint32_t e0 = m.type_dict_epoch;
+  Str* name = pyl_rstr(m, RID_INIT);
+  Value first = type_find_attr(m, m.object_type, name);
+  for (int r = 0; r < 3; r++) {
+    List* l = pyl_new_list(m);
+    m.main_co.stack[0] = v_ptrv(l);
+    stack_raise_top(&m.main_co, 1, 1);
+    for (int i = 0; i < 2000; i++) list_push(m, l, v_ptrv(bi_from_i64(m, i + 1)));
+    gc_minor(m);  // 有搬迁的 minor
+    CHECK(m.type_dict_epoch == e0);  // 类字典代际不被搬迁改动
+    CHECK(type_find_attr(m, m.object_type, name) == first);  // 缓存命中仍返回同一结果
+    stack_shrink_top(&m.main_co, 0);
+  }
+  vm_destroy(vm);
+  mark("[epoch-cache] done\n");
+}
+
 // memoryview（本次轮）GC 不变式：①视图死亡归还 bytearray 导出计数（GC 收走未 release 的
 // 视图后 bytearray 恢复可变长）；②trav 挂根 owner——bytearray 仅经视图可达时不被收、
 // 内容完好；③导出期 bytearray 变长被门禁拦住（BufferError）
@@ -5005,6 +5027,7 @@ int main(int argc, char** argv) {
     {"payload_accounting", test_payload_accounting},
     {"dict_fast_path", test_dict_fast_path},
     {"pool_payload", test_pool_payload},
+    {"epoch_attr_cache", test_epoch_attr_cache},
     {"str_fastsearch", test_str_fastsearch},
     {"str_slice_bounds", test_str_slice_bounds},
     {"regress_memory", test_regress_memory},

@@ -1,0 +1,28 @@
+# 678_epoch_attr_cache — P1-2：搬迁不再整体失效类型缓存；方法/hook/__del__ 在频繁 minor 下仍正确
+import gc
+
+class C:
+    def hook(self):
+        return 7
+
+c = C()
+acc = 0
+for i in range(30000):
+    acc += c.hook()
+    if i % 500 == 0:
+        junk = [str(j) + "x" for j in range(200)]
+print(acc == 210000)
+print(C.hook(c) == 7)
+
+class D:
+    def __setattr__(self, n, v):
+        object.__setattr__(self, n, v)
+    def __del__(self):
+        pass
+
+d = D()
+for i in range(2000):
+    d.v = i
+print(d.v == 1999)
+gc.collect()
+print(d.v == 1999)
