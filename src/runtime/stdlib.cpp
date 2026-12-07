@@ -1986,6 +1986,16 @@ static Value gc_stats(VM& vm, uint32_t args_base, int nargs, Dict*) {
   dict_set_str(vm, d, pyl_str_c(vm, "moved"), pyl_int(vm, vm.gc.nrs_moved));
   dict_set_str(vm, d, pyl_str_c(vm, "promoted"), pyl_int(vm, vm.gc.nrs_promoted));
   dict_set_str(vm, d, pyl_str_c(vm, "remembered"), pyl_int(vm, vm.gc.rem_n + vm.gc.rem2_n));
+  {
+    uint32_t pool_out = 0, pool_slabs = 0;
+    for (uint32_t ci = 0; ci < GC_POOL_CLASSES; ci++) {
+      const GcPoolClass& pc = vm.gc.pool[ci];
+      pool_out += pc.outstanding;
+      for (GcPoolSlab* s = pc.slabs; s; s = s->next) pool_slabs++;
+    }
+    dict_set_str(vm, d, pyl_str_c(vm, "pool_outstanding"), pyl_int(vm, pool_out));
+    dict_set_str(vm, d, pyl_str_c(vm, "pool_slabs"), pyl_int(vm, pool_slabs));
+  }
   dict_set_str(vm, d, pyl_str_c(vm, "minor_threshold"),
                pyl_int(vm, (int64_t)vm.gc.minor_threshold));
   dict_set_str(vm, d, pyl_str_c(vm, "nursery_trigger"),

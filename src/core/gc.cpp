@@ -1387,6 +1387,7 @@ static void major_finish(VM& vm) {
   g.live_bytes_last_major = g.total_bytes;
   gc_recount_payload(vm);  // 抹平 payload 记账漂移（O(heap)，与 major 同量级）
   g.live_payload_last_major = g.payload_bytes;
+  gc_pool_sweep(vm);       // 整类空闲的 size-class slab 归还（峰值后内存回落）
   if (g.old_limit_bytes)
     g.old_limit_armed = g.old_bytes <= g.old_limit_bytes - g.old_limit_bytes / 8;
   gc_update_thresholds(vm);
@@ -2224,10 +2225,15 @@ static void* gc_pool_alloc(VM& vm, size_t size) {
   GcPoolClass& pc = vm.gc.pool[cls];
   uint32_t need = (cls + 1) * GC_POOL_ALIGN;
   void* p = pc.free_head;
-  if (p) { pc.free_head = *(void**)p; return p; }
+  if (p) {
+    pc.free_head = *(void**)p;
+    pc.outstanding++;
+    return p;
+  }
   if (pc.bump && (size_t)(pc.bump_end - pc.bump) >= need) {
     p = pc.bump;
     pc.bump += need;
+    pc.outstanding++;
     return p;
   }
   GcPoolSlab* sn = (GcPoolSlab*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, sizeof(GcPoolSlab));
@@ -2245,17 +2251,85 @@ static void* gc_pool_alloc(VM& vm, size_t size) {
   pc.bump_end = mem + GC_POOL_SLAB_BYTES;
   p = pc.bump;
   pc.bump += need;
+  pc.outstanding++;
   return p;
 }
 // 释放回池（调用方已跑 gc_free_payload）。块首 8 字节复用为空闲链 next（块 >= 16 字节）。
-static void gc_pool_free(VM& vm, GCObject* o) {
-  GcPoolClass& pc = vm.gc.pool[gc_pool_class_of(o->size)];
-  *(void**)o = pc.free_head;
-  pc.free_head = o;
+// size 显式传入：对象头与 payload 裸块共用同一套 size-class。
+static void gc_pool_free_block(VM& vm, void* p, size_t size) {
+  GcPoolClass& pc = vm.gc.pool[gc_pool_class_of(size)];
+  *(void**)p = pc.free_head;
+  pc.free_head = p;
+  if (pc.outstanding) pc.outstanding--;
+}
+static void gc_pool_free(VM& vm, GCObject* o) { gc_pool_free_block(vm, o, o->size); }
+
+// ---- payload 裸块分配（P1-5） ----
+static inline bool gc_pool_fits(VM& vm, size_t size) {
+  return size && size <= GC_POOL_MAX && !vm.gc.pool_off;
+}
+void* gc_block_alloc(VM& vm, size_t size) {
+  if (gc_pool_fits(vm, size)) {
+    if (void* p = gc_pool_alloc(vm, size)) return p;
+  }
+  return vm.alloc_fn(vm.alloc_ud, nullptr, 0, size);
+}
+void gc_block_free(VM& vm, void* p, size_t size) {
+  if (!p) return;
+  if (gc_pool_fits(vm, size)) { gc_pool_free_block(vm, p, size); return; }
+  vm.alloc_fn(vm.alloc_ud, p, size, 0);
+}
+// 池内增长用"新块+拷贝+归还旧块"（池无 realloc）；非池块保持 realloc 语义
+//（自定义分配器/故障注入的调用计数与观察面不变）。
+void* gc_block_grow(VM& vm, void* p, size_t oldsz, size_t newsz) {
+  if (!p) return gc_block_alloc(vm, newsz);
+  if (newsz <= oldsz) return p;
+  if (!gc_pool_fits(vm, oldsz)) return vm.alloc_fn(vm.alloc_ud, p, oldsz, newsz);
+  void* q = gc_block_alloc(vm, newsz);
+  if (!q) return nullptr;
+  memcpy(q, p, oldsz);
+  gc_block_free(vm, p, oldsz);
+  return q;
+}
+void* gc_block_alloc_checked(VM& vm, size_t size) {
+  void* p = gc_block_alloc(vm, size);
+  if (!p) {
+    vm.gc.oom_pending = 1;
+    pyl_throw_oom(vm, size);
+  }
+  return p;
+}
+void* gc_block_grow_checked(VM& vm, void* p, size_t oldsz, size_t newsz) {
+  void* q = gc_block_grow(vm, p, oldsz, newsz);
+  if (!q) {
+    vm.gc.oom_pending = 1;
+    pyl_throw_oom(vm, newsz);
+  }
+  return q;
 }
 void gc_pool_destroy(VM& vm) {
   for (uint32_t ci = 0; ci < GC_POOL_CLASSES; ci++) {
     GcPoolClass& pc = vm.gc.pool[ci];
+    GcPoolSlab* s = pc.slabs;
+    while (s) {
+      GcPoolSlab* n = s->next;
+      vm.alloc_fn(vm.alloc_ud, s->mem, s->bytes, 0);
+      vm.alloc_fn(vm.alloc_ud, s, sizeof(GcPoolSlab), 0);
+      s = n;
+    }
+    pc.slabs = nullptr;
+    pc.bump = nullptr;
+    pc.bump_end = nullptr;
+    pc.free_head = nullptr;
+    pc.outstanding = 0;
+  }
+}
+// full GC 收尾：整类空闲（outstanding==0）时归还全部 slab（峰值后内存回落）。
+void gc_pool_sweep(VM& vm) {
+  if (vm.gc.pool_off) return;
+  for (uint32_t ci = 0; ci < GC_POOL_CLASSES; ci++) {
+    GcPoolClass& pc = vm.gc.pool[ci];
+    if (!pc.slabs || pc.outstanding) continue;
     GcPoolSlab* s = pc.slabs;
     while (s) {
       GcPoolSlab* n = s->next;
@@ -2570,7 +2644,7 @@ static void gc_free_list(VM& vm, GCObject* o) {
   List* l = (List*)o;
   if (l->items && l->items != l->inline_items) {
     gc_payload_sub(vm, (size_t)l->cap * sizeof(Value));
-    gc_pf_free(vm, l->items, o);
+    gc_block_free(vm, l->items, (size_t)l->cap * sizeof(Value));
   }
 }
 static void gc_free_dict(VM& vm, GCObject* o) {
@@ -2578,8 +2652,10 @@ static void gc_free_dict(VM& vm, GCObject* o) {
   size_t eb = d->entries
                   ? (size_t)d->ecap * (sizeof(Entry) + (d->generic ? sizeof(uint64_t) : 0))
                   : 0;
-  gc_payload_sub(vm, eb + (size_t)d->icap * sizeof(uint32_t));
-  gc_pf_free(vm, d->entries, o); gc_pf_free(vm, d->index, o);
+  size_t ib = d->index ? (size_t)d->icap * sizeof(uint32_t) : 0;
+  gc_payload_sub(vm, eb + ib);
+  gc_block_free(vm, d->entries, eb);
+  gc_block_free(vm, d->index, ib);
 }
 static void gc_free_proto(VM& vm, GCObject* o) {  Proto* p = (Proto*)o;
   gc_pf_free(vm, p->code, o); gc_pf_free(vm, p->lines, o); gc_pf_free(vm, p->cols, o);
@@ -2636,7 +2712,7 @@ static void gc_free_instance(VM& vm, GCObject* o) {
   Instance* in = (Instance*)o;
   if (in->slots) {
     gc_payload_sub(vm, (size_t)in->slot_cap * sizeof(Value));
-    gc_pf_free(vm, in->slots, o);
+    gc_block_free(vm, in->slots, (size_t)in->slot_cap * sizeof(Value));
   }
   in->slots = nullptr;
   in->slot_cap = 0;
@@ -2648,7 +2724,7 @@ static void gc_free_shape(VM& vm, GCObject* o) {
   size_t n = 0;
   while (e) {
     ShapeEdge* nxt = e->next;
-    vm.alloc_fn(vm.alloc_ud, e, sizeof(ShapeEdge), 0);
+    gc_block_free(vm, e, sizeof(ShapeEdge));
     n++;
     e = nxt;
   }
@@ -2672,12 +2748,13 @@ static void gc_free_decimal(VM&, GCObject* o) {
 static void gc_free_bytearray(VM& vm, GCObject* o) {
   ByteArray* b = (ByteArray*)o;
   gc_payload_sub(vm, b->cap);
-  gc_pf_free(vm, b->data, o);
+  gc_block_free(vm, b->data, b->cap);
 }
 static void gc_free_array(VM& vm, GCObject* o) {
   Array* a = (Array*)o;
-  gc_payload_sub(vm, (size_t)a->cap * arr_itemsize(a));
-  gc_pf_free(vm, a->data, o);
+  size_t bytes = (size_t)a->cap * arr_itemsize(a);
+  gc_payload_sub(vm, bytes);
+  gc_block_free(vm, a->data, bytes);
 }
 // lru_cache 内核：fn/map 挂根 + 槽位数组逐槽 key/val（Dict 条目区同型；free 链槽的 key/val 恒 VAL_UNDEF——归还即清，无死值可扫）
 static void gc_trav_lru(VM& vm, GCObject* o) {
@@ -2694,8 +2771,10 @@ static void gc_trav_lru(VM& vm, GCObject* o) {
 }
 static void gc_free_lru(VM& vm, GCObject* o) {
   LruCache* c = (LruCache*)o;
-  if (c->slots) gc_payload_sub(vm, (size_t)c->cap * sizeof(LruSlot));
-  gc_pf_free(vm, c->slots, o);  // 槽位数组（map 是 GC 对象，sweep 统一回收）
+  if (c->slots) {
+    gc_payload_sub(vm, (size_t)c->cap * sizeof(LruSlot));
+    gc_block_free(vm, c->slots, (size_t)c->cap * sizeof(LruSlot));
+  }
 }
 // memoryview（本次轮）：归还基对象的导出计数。
 static void gc_free_memview(VM& vm, GCObject* o) {

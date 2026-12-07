@@ -572,7 +572,8 @@ constexpr uint32_t GC_POOL_ALIGN = 16;
 constexpr uint32_t GC_POOL_CLASSES = GC_POOL_MAX / GC_POOL_ALIGN;  // 32（16..512，步长 16）
 constexpr uint32_t GC_POOL_SLAB_BYTES = 64 * 1024;
 struct GcPoolSlab { GcPoolSlab* next; void* mem; uint32_t bytes; uint32_t pad_; };
-struct GcPoolClass { uint8_t* bump; uint8_t* bump_end; void* free_head; GcPoolSlab* slabs; };
+struct GcPoolClass { uint8_t* bump; uint8_t* bump_end; void* free_head; GcPoolSlab* slabs;
+                     uint32_t outstanding; };  // 在用的块数（归零时可整类归还 slab）
 // 记忆集第一轮在列标志：为 1 ⟺ 这个对象此刻在 gc.remembered[0, rem_n) 里（本轮 minor 还没扫到它）。写屏障据此不去重登记——同一个老容器在两次 minor 之间收一万个新对象，只登记一次。龄位的 TOUCHED 同时表示"在第一轮"和"在第二轮缓冲里"，分不开：2026-11-23 为了让"第二轮待消费的容器又收到新对象"能重新进第一轮，把按 TOUCHED 的去重整个撤了，代价是记忆集里全是重复项、每次 minor 把同一个容器整遍历几万遍（往列表里追加 20 万个字符串要 43 秒）。不变式由三处共同维持：登记成功才置位；minor 的第一轮循环消费时清位；major 的整程清扫给每个幸存对象清位（major 收尾会把两个缓冲整体丢弃，条目对象届时可能已释放，不能回去挨个清）。见 docs/内存管理.md §3.6
 constexpr uint16_t GC_REM_T1 = (uint16_t)1 << 8;
 constexpr uint16_t GC_HASH_OK = (uint16_t)1 << 9;
@@ -1005,6 +1006,15 @@ const void* gc_apicheck_last_caller();
 void  gc_free_payload(VM& vm, GCObject* o);    // 释放子结构
 void  gc_free_all(VM& vm);                     // 全清（vm_destroy；内联第三循环已并入）
 void  gc_pool_destroy(VM& vm);                 // vm_destroy：归还全部 size-class slab（先 gc_free_all）
+// payload 裸块分配（P1-5）：size<=GC_POOL_MAX 走 size-class 池，否则回退 alloc_fn；
+// checked 版失败置 oom_pending 并抛 MemoryError。grow 在池内用"新块+拷贝+归还旧块"，
+// 非池块保持 realloc 语义（自定义分配器/大块的观察面与计数不变）。
+void* gc_block_alloc(VM& vm, size_t size);
+void  gc_block_free(VM& vm, void* p, size_t size);
+void* gc_block_grow(VM& vm, void* p, size_t oldsz, size_t newsz);
+void* gc_block_alloc_checked(VM& vm, size_t size);
+void* gc_block_grow_checked(VM& vm, void* p, size_t oldsz, size_t newsz);
+void  gc_pool_sweep(VM& vm);                   // full GC 收尾：outstanding==0 的类归还全部 slab
 // weakref：清除/回调 drain——gc.cpp 内部供 gc_minor/major_atomic/gc_check/gc_full
 void  gc_clear_weakrefs(VM& vm, bool minor);   // propagate 后 sweep 前：死 referent 清空+复活
 void  gc_drain_weak_callbacks(VM& vm);         // gc_check/gc_full 入口：cb(referent)（freeze 守卫）

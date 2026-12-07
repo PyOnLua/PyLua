@@ -3251,6 +3251,53 @@ static void test_dict_fast_path() {
   mark("[dict-fast] done\n");
 }
 
+// P1-5：payload 裸块池 + 整类空闲 slab 归还 + pool_off 回退
+static void test_pool_payload() {
+  mark("[pool] enter\n");
+  VM* vm = vm_create();
+  VM& m = *vm;
+  // 裸块分配/归还：class(64B)=3
+  uint32_t o0 = m.gc.pool[3].outstanding;
+  void* p = gc_block_alloc(m, 64);
+  CHECK(p != nullptr);
+  CHECK(m.gc.pool[3].outstanding == o0 + 1);
+  gc_block_free(m, p, 64);
+  CHECK(m.gc.pool[3].outstanding == o0);
+  // 峰谷：大量分配建立 slab，全释放后 gc_pool_sweep 整类归还
+  enum { N = 4096 };
+  static void* blk[N];
+  for (int i = 0; i < N; i++) {
+    blk[i] = gc_block_alloc(m, 64);
+    CHECK(blk[i] != nullptr);
+  }
+  CHECK(m.gc.pool[3].slabs != nullptr);
+  for (int i = 0; i < N; i++) gc_block_free(m, blk[i], 64);
+  CHECK(m.gc.pool[3].outstanding == o0);
+  gc_pool_sweep(m);
+  if (o0 == 0) CHECK(m.gc.pool[3].slabs == nullptr);
+  // 容器 payload 走池：dict_reserve(8) 的 entries=128B → class7
+  Dict* d = pyl_new_dict(m);
+  m.main_co.stack[0] = v_ptrv(d);
+  stack_raise_top(&m.main_co, 1, 1);
+  uint32_t e0 = m.gc.pool[7].outstanding;
+  dict_reserve(m, d, 8);
+  CHECK(m.gc.pool[7].outstanding > e0);
+  dict_clear(m, d);
+  CHECK(m.gc.pool[7].outstanding == e0);
+  // pool_off：回退 alloc_fn，不改变池计数
+  m.gc.pool_off = 1;
+  uint32_t a0 = m.gc.pool[3].outstanding;
+  void* q = gc_block_alloc(m, 64);
+  CHECK(q != nullptr);
+  CHECK(m.gc.pool[3].outstanding == a0);
+  gc_block_free(m, q, 64);
+  CHECK(m.gc.pool[3].outstanding == a0);
+  m.gc.pool_off = 0;
+  stack_shrink_top(&m.main_co, 0);
+  vm_destroy(vm);
+  mark("[pool] done\n");
+}
+
 // memoryview（本次轮）GC 不变式：①视图死亡归还 bytearray 导出计数（GC 收走未 release 的
 // 视图后 bytearray 恢复可变长）；②trav 挂根 owner——bytearray 仅经视图可达时不被收、
 // 内容完好；③导出期 bytearray 变长被门禁拦住（BufferError）
@@ -4957,6 +5004,7 @@ int main(int argc, char** argv) {
     {"str_intern_rule", test_str_intern_rule},
     {"payload_accounting", test_payload_accounting},
     {"dict_fast_path", test_dict_fast_path},
+    {"pool_payload", test_pool_payload},
     {"str_fastsearch", test_str_fastsearch},
     {"str_slice_bounds", test_str_slice_bounds},
     {"regress_memory", test_regress_memory},
