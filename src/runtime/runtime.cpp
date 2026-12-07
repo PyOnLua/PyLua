@@ -2100,6 +2100,8 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   Tuple* bases = (Tuple*)v_ptr(ARG(1));
   Dict* dict = (Dict*)v_ptr(ARG(2));
   RootScope scope(vm);
+  Value kw_v = kw ? v_ptrv(kw) : VAL_NONE;  // 入口捕获：后续基类钩子可重入搬迁，kw 裸参不能再用
+  LocalPin lpk_kw(vm, kw_v);
   // ① __mro_entries__
   Tuple* orig_bases = nullptr;
   {
@@ -2150,7 +2152,12 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   }
   // 基类校验 + 元类推导（CPython _calculate_meta 同型）：· 每个基类贡献一个"元类候选"——类基类取其元类
   Type* meta = nullptr;
-  Dict* hook_kwds = nullptr;        // 转交给元类钩子与 __init_subclass__ 的类关键字参数（去掉 metaclass=）
+  // 转交给元类钩子与 __init_subclass__ 的类关键字参数（去掉 metaclass=）：槽即真相，跨钩子调用重取
+  RootScope::Slot hook_slot = scope.slot(VAL_NONE);
+  auto hook_kwds_now = [&]() -> Dict* {
+    Value hv = scope.get(hook_slot);
+    return v_is_ptr(hv) ? (Dict*)v_ptr(hv) : nullptr;
+  };
   Value meta_factory = VAL_UNDEF;  // 显式 metaclass= 不是类对象（类工厂）：建类 = 调用它
   Value pending_initf = VAL_UNDEF;  // 元类只覆盖 __init__：默认造类路径末尾补调（见分派块）
   {
@@ -2214,32 +2221,37 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
     if (nonclass != VAL_UNDEF)
       pyl_error(vm, EXC_TYPE, "bases must be types; got '%s'", pyl_type_name(vm, nonclass));
     // 显式 metaclass=：从类关键字参数里读出，作为候选参与判定。它是类对象才进候选表；不是类（可调用对象=类工厂）留给元类调用阶段
-    Dict* kwds0 = kw;
-    if (!kwds0 && nargs >= 5 && v_is_ptr(ARG(4)) && v_ptr(ARG(4))->tt == T_DICT) kwds0 = (Dict*)v_ptr(ARG(4));
+    Value kwds0_v = kw_v;
+    if (!v_is_ptr(kwds0_v) && nargs >= 5 && v_is_ptr(ARG(4)) && v_ptr(ARG(4))->tt == T_DICT) kwds0_v = ARG(4);
+    LocalPin lpk0(vm, kwds0_v);  // 源字典跨键 __hash__/__eq__ 重入：每轮重取
     Value mk = VAL_UNDEF;
-    bool has_meta_kw = kwds0 && dict_get_str(vm, kwds0, pyl_str_c(vm, "metaclass"), &mk);
+    bool has_meta_kw = v_is_ptr(kwds0_v) &&
+                       dict_get_str(vm, (Dict*)v_ptr(kwds0_v), pyl_str_c(vm, "metaclass"), &mk);
     if (has_meta_kw) {
       if (v_is_ptr(mk) && v_ptr(mk)->tt == T_TYPE) cands[ncands++] = mk;
       else meta_factory = mk;
     }
-    // hook_kwds：转交给钩子的类关键字参数 = 原字典去掉 metaclass=（CPython：元类的 __new__/__init__与 __init_subclass__ 都收不到 metaclass 本身）。原字典是用户可见的实参对象，不就地改——建副本。副本经 scope 挂根（跨钩子调用存活）；没有 metaclass= 时直接用原字典
-    hook_kwds = kwds0;
+    // hook_kwds：转交给钩子的类关键字参数 = 原字典去掉 metaclass=（CPython：元类的 __new__/__init__与 __init_subclass__ 都收不到 metaclass 本身）。原字典是用户可见的实参对象，不就地改——建副本。副本挂槽（跨钩子调用重取）；没有 metaclass= 时直接用原字典
+    scope.set(hook_slot, kwds0_v);
     if (has_meta_kw) {
-      Dict* copy = pyl_new_dict(vm);
-      scope.pin(v_ptrv(copy));
-      for (uint32_t i = 0; i < kwds0->esize; i++) {  // nogc: 类关键字参数有界；元素直写已挂根的 copy
+      Rooted<Dict*> rcopy(vm, pyl_new_dict(vm));
+      for (uint32_t i = 0; i < ((Dict*)v_ptr(kwds0_v))->esize; i++) {
+        Dict* src = (Dict*)v_ptr(kwds0_v);  // 每轮重取：自定义键的 __hash__/__eq__ 可清空/改写源字典
         // 经 __create_class__ 第 5 参传入的字典可带自定义键
-        if (!kwds0->entries) break;
-        if (kwds0->entries[i].k == VAL_UNDEF) continue;
-        Value k = kwds0->entries[i].k, vv = kwds0->entries[i].v;
+        if (!src->entries) break;
+        if (src->entries[i].k == VAL_UNDEF) continue;
+        Value k = src->entries[i].k, vv = src->entries[i].v;
         PinGuard pk(vm, k);
         PinGuard pv(vm, vv);
-        dict_set(vm, copy, k, vv);
+        dict_set(vm, rcopy.get(), k, vv);
       }
-      dict_del_str(vm, copy, pyl_str_c(vm, "metaclass"));
-      hook_kwds = copy;
+      dict_del_str(vm, rcopy.get(), pyl_str_c(vm, "metaclass"));
+      scope.set(hook_slot, v_ptrv(rcopy.get()));
     }
-    if (hook_kwds && !hook_kwds->elive) hook_kwds = nullptr;  // 空字典视同无关键字参数
+    {
+      Dict* hk = hook_kwds_now();
+      if (hk && !hk->elive) scope.set(hook_slot, VAL_NONE);  // 空字典视同无关键字参数
+    }
     // 被直接调用的元类也是候选（M('C',, {})）：与 metaclass= 同台判定
     if (v_is_ptr(called_as) && v_ptr(called_as)->tt == T_TYPE) cands[ncands++] = called_as;
     // 选元类：是其它所有候选的非严格子类
@@ -2263,7 +2275,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       // metaclass= 是可调用对象而非类（类工厂）：建类 = 调用 factory(name, bases, ns, **kwds)，返回什么类语句的结果就是什么
       if (dispatch && meta_factory != VAL_UNDEF) {
         Value fargs[3] = {v_ptrv(name), v_ptrv(bases), v_ptrv(dict)};
-        return pyl_call_kw(vm, meta_factory, fargs, 3, hook_kwds);
+        return pyl_call_kw(vm, meta_factory, fargs, 3, hook_kwds_now());
       }
       meta = vm.prim_types[PK_TYPE];  // 无候选
     }
@@ -2288,11 +2300,11 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
     if (newf != VAL_UNDEF) {
       // 实参 (meta, name, bases, ns) 压在 VM 栈上——跨钩子调用期间栈槽即根
       Value cargs[4] = {v_ptrv(meta), v_ptrv(name), v_ptrv(bases), v_ptrv(dict)};
-      Value cls = pyl_call_kw(vm, newf, cargs, 4, hook_kwds);
+      Value cls = pyl_call_kw(vm, newf, cargs, 4, hook_kwds_now());
       scope.pin(cls);  // __init__ 调用期间保活
       if (initf != VAL_UNDEF) {
         Value iargs[4] = {cls, v_ptrv(name), v_ptrv(bases), v_ptrv(dict)};
-        pyl_call_kw(vm, initf, iargs, 4, hook_kwds);
+        pyl_call_kw(vm, initf, iargs, 4, hook_kwds_now());
       }
       return cls;
     }
@@ -2449,32 +2461,32 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   // ② __init_subclass__：沿新类的 MRO（跳过自身）取第一个自带者——隐式类方法，以 (cls, **kwds)调用
   {
     // 类语句经第 5 参传 kwds 字典
-    Dict* kwds = kw;
+    Value kwds_v = kw_v;
     bool from_stmt = false;
-    if (!kwds && nargs >= 5 && v_is_ptr(ARG(4)) && v_ptr(ARG(4))->tt == T_DICT) {
-      kwds = (Dict*)v_ptr(ARG(4));
+    if (!v_is_ptr(kwds_v) && nargs >= 5 && v_is_ptr(ARG(4)) && v_ptr(ARG(4))->tt == T_DICT) {
+      kwds_v = ARG(4);
       from_stmt = true;
     }
-    if (kwds && from_stmt) {
+    LocalPin lpk(vm, kwds_v);  // 源字典跨键 __hash__/__eq__ 重入：每轮重取
+    if (v_is_ptr(kwds_v) && from_stmt) {
       // 类语句形态：建一份不含 metaclass 的副本（原字典是用户可见的实参对象，不就地改）
       Value mk;
-      if (dict_get_str(vm, kwds, pyl_str_c(vm, "metaclass"), &mk)) {
-        Dict* copy = pyl_new_dict(vm);
-        scope.pin(v_ptrv(copy));
-        for (uint32_t i = 0; i < kwds->esize; i++) {  // nogc: 类关键字参数有界；元素直写已挂根的 copy，不产生临时根
-          // 同 hook_kwds 拷贝：自定义键的 __hash__/__eq__ 可清空/改写源字典——复查 + 钉住
-          if (!kwds->entries) break;
-          if (kwds->entries[i].k == VAL_UNDEF) continue;
-          Value k = kwds->entries[i].k, vv = kwds->entries[i].v;
+      if (dict_get_str(vm, (Dict*)v_ptr(kwds_v), pyl_str_c(vm, "metaclass"), &mk)) {
+        Rooted<Dict*> rcopy(vm, pyl_new_dict(vm));
+        for (uint32_t i = 0; i < ((Dict*)v_ptr(kwds_v))->esize; i++) {
+          Dict* src = (Dict*)v_ptr(kwds_v);  // 同 hook_kwds 拷贝：自定义键的 __hash__/__eq__ 可清空/改写源字典
+          if (!src->entries) break;
+          if (src->entries[i].k == VAL_UNDEF) continue;
+          Value k = src->entries[i].k, vv = src->entries[i].v;
           PinGuard pk(vm, k);
           PinGuard pv(vm, vv);
-          dict_set(vm, copy, k, vv);
+          dict_set(vm, rcopy.get(), k, vv);
         }
-        dict_del_str(vm, copy, pyl_str_c(vm, "metaclass"));
-        kwds = copy->elive ? copy : nullptr;
+        dict_del_str(vm, rcopy.get(), pyl_str_c(vm, "metaclass"));
+        kwds_v = rcopy->elive ? v_ptrv(rcopy.get()) : VAL_NONE;
       }
     }
-    if (kwds && !kwds->elive) kwds = nullptr;  // 空字典视同无关键字参数
+    if (v_is_ptr(kwds_v) && !((Dict*)v_ptr(kwds_v))->elive) kwds_v = VAL_NONE;  // 空字典视同无关键字参数
     Str* kisc = pyl_str_c(vm, "__init_subclass__");
     Value fn = VAL_UNDEF;
     for (uint32_t i = 1; i < t->nmro && fn == VAL_UNDEF; i++) {
@@ -2483,18 +2495,18 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       if (b->dict && dict_get_str(vm, b->dict, kisc, &v)) fn = v;
     }
     if (fn == VAL_UNDEF) {
-      if (kwds)  // 文案里的类名用限定名（CPython 同）
+      if (v_is_ptr(kwds_v))  // 文案里的类名用限定名（CPython 同）
         pyl_error(vm, EXC_TYPE, "%s.__init_subclass__() takes no keyword arguments",
                   t->qualname ? t->qualname->data : name->data);
     } else {
       if (v_is_ptr(fn) && v_ptr(fn)->tt == T_WRAPPER) fn = ((Wrapper*)v_ptr(fn))->a;  // classmethod：显式传 cls
       Value cv = v_ptrv(t);  // t 已在 scope 里挂根；钩子返回值到手即弃，其间无 GC 点
-      pyl_call_kw(vm, fn, &cv, 1, kwds);
+      pyl_call_kw(vm, fn, &cv, 1, v_is_ptr(kwds_v) ? (Dict*)v_ptr(kwds_v) : nullptr);
     }
   }
   if (pending_initf != VAL_UNDEF) {
     Value iargs[4] = {v_ptrv(t), v_ptrv(name), v_ptrv(bases), v_ptrv(dict)};
-    pyl_call_kw(vm, pending_initf, iargs, 4, hook_kwds);
+    pyl_call_kw(vm, pending_initf, iargs, 4, hook_kwds_now());
   }
   // 子类登记：钩子全部成功后写入各直接基类的弱引用表——半成品废类（__init_subclass__/元类 __init__ 抛错）不进表
   for (uint32_t i = 0; i < t->nbases; i++) register_subclass(vm, t->bases[i], t);
@@ -2525,21 +2537,24 @@ static Value n_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value n_merge(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 2);
   // mappingproxy（类 __dict__ 视图）可作 ** 展开源：按底层字典（CPython 的 ** 收任意映射）
+  Value dst_v = ARG(0);
+  LocalPin lpd(vm, dst_v);  // 目标/源都可能被键 __hash__ 重入搬迁：每轮重取
   Value src_v = ARG(1);
   if (v_is_ptr(src_v) && v_ptr(src_v)->tt == T_MAPPINGPROXY)
     src_v = v_ptrv(((MappingProxy*)v_ptr(src_v))->d);
   src_v = pyl_payload(vm, src_v, PK_DICT);  // dict 子类实例：按载荷（实例留在实参槽上保活）
-  if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_DICT) ||
+  if (!(v_is_ptr(dst_v) && v_ptr(dst_v)->tt == T_DICT) ||
       !(v_is_ptr(src_v) && v_ptr(src_v)->tt == T_DICT))
     pyl_error(vm, EXC_TYPE, "__merge expects dicts");
-  Dict* dst = (Dict*)v_ptr(ARG(0)), * src = (Dict*)v_ptr(src_v);
-  for (uint32_t i = 0; i < src->esize; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
+  LocalPin lps(vm, src_v);
+  for (uint32_t i = 0; i < ((Dict*)v_ptr(src_v))->esize; i++) {
+    Dict* src = (Dict*)v_ptr(src_v);
     if (src->entries[i].k == VAL_UNDEF) continue;
     // 键、值先按位拷出并钉住：dict_set 跑键的 __hash__ / __eq__ 期间，源字典里的这个条目可能被用户代码删掉（同 m_dict_update）
     Value k = src->entries[i].k, v = src->entries[i].v;
     PinGuard pk(vm, k);
     PinGuard pv(vm, v);
-    dict_set(vm, dst, k, v);
+    dict_set(vm, (Dict*)v_ptr(dst_v), k, v);
   }
   return VAL_NONE;
 }
