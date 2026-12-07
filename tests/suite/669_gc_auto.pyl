@@ -1,0 +1,9 @@
+import gc
+
+print(gc.get_nursery_auto())
+gc.set_nursery_auto(True)
+print(gc.get_nursery_auto())
+s = gc.stats()
+print(s['nursery_auto'], 'resize_count' in s, 'last_resize_reason' in s)
+gc.set_nursery_auto(False)
+print(gc.get_nursery_auto())

@@ -180,11 +180,15 @@ void report_still_referenced(VM& vm, GCObject* victim) {
 // 说明 holder 没被遍历（漏登记/出列过早），from-space 收口后即悬垂。
 void gc_apicheck_no_fromspace_refs(VM& vm, const char* where) {
   GC& g = vm.gc;
-  if (!g.nrs[0] || !g.copy_allowed || !g.nrs_used[g.nrs_active]) return;
-  uint8_t* fb = g.nrs[g.nrs_active];
-  uint8_t* fe = fb + g.nrs_used[g.nrs_active];
-  uint8_t* tb2 = g.nrs[g.nrs_active ^ 1];
-  uint8_t* te2 = tb2 + g.nrs_used[g.nrs_active ^ 1];
+  if (!g.nrs[0] && !g.nrs_from) return;
+  if (!g.copy_allowed) return;
+  size_t from_used = g.nrs_from ? g.nrs_from_used : g.nrs_used[g.nrs_active];
+  if (!from_used) return;
+  uint8_t* fb = g.nrs_from ? g.nrs_from : g.nrs[g.nrs_active];
+  uint8_t* fe = fb + from_used;
+  uint8_t* tb2 = g.nrs_to ? g.nrs_to : g.nrs[g.nrs_active ^ 1];
+  size_t to_used = g.nrs_to ? g.nrs_to_used : g.nrs_used[g.nrs_active ^ 1];
+  uint8_t* te2 = tb2 + to_used;
   auto in_from = [&](GCObject* o) {
     uint8_t* p = (uint8_t*)o;
     return p >= fb && p < fe;

@@ -1911,6 +1911,29 @@ static Value gc_collect(VM& vm, uint32_t args_base, int nargs, Dict*) {
   gc_full(vm);
   return VAL_NONE;
 }
+static const char* gc_resize_status_str(uint8_t s) {
+  switch (s) {
+    case GCRS_IDLE: return "idle";
+    case GCRS_PENDING: return "pending";
+    case GCRS_APPLIED: return "applied";
+    case GCRS_DEFERRED: return "deferred";
+    case GCRS_REJECTED: return "rejected";
+    case GCRS_OOM: return "oom";
+    default: return "unknown";
+  }
+}
+static const char* gc_resize_reason_str(uint8_t r) {
+  switch (r) {
+    case GCRR_NONE: return "none";
+    case GCRR_MANUAL: return "manual";
+    case GCRR_GROW: return "grow";
+    case GCRR_SHRINK: return "shrink";
+    case GCRR_OFF: return "off";
+    case GCRR_DEFERRED: return "deferred";
+    case GCRR_OOM: return "oom";
+    default: return "unknown";
+  }
+}
 static Value gc_stats(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)args_base; (void)nargs;
   Dict* d = pyl_new_dict(vm);
@@ -1934,7 +1957,46 @@ static Value gc_stats(VM& vm, uint32_t args_base, int nargs, Dict*) {
   dict_set_str(vm, d, pyl_str_c(vm, "objects"), pyl_int(vm, cnt + nrs_cnt));
   dict_set_str(vm, d, pyl_str_c(vm, "nursery_bytes"), pyl_int(vm, (int64_t)vm.gc.nrs_bytes));
   dict_set_str(vm, d, pyl_str_c(vm, "nursery_size"), pyl_int(vm, (int64_t)vm.gc.nrs_cap));
+  dict_set_str(vm, d, pyl_str_c(vm, "nursery_used"),
+               pyl_int(vm, (int64_t)vm.gc.nrs_used[vm.gc.nrs_active]));
   dict_set_str(vm, d, pyl_str_c(vm, "nursery_objects"), pyl_int(vm, nrs_cnt));
+  dict_set_str(vm, d, pyl_str_c(vm, "nursery_requested"),
+               pyl_int(vm, (int64_t)vm.gc.nrs_requested));
+  dict_set_str(vm, d, pyl_str_c(vm, "nursery_pending_size"),
+               pyl_int(vm, (int64_t)vm.gc.nrs_pending_cap));
+  dict_set_str(vm, d, pyl_str_c(vm, "nursery_peak"), pyl_int(vm, (int64_t)vm.gc.nrs_peak));
+  dict_set_str(vm, d, pyl_str_c(vm, "nursery_auto"), vm.gc.nursery_auto ? VAL_TRUE : VAL_FALSE);
+  dict_set_str(vm, d, pyl_str_c(vm, "resize_status"),
+               v_ptrv(pyl_str_c(vm, gc_resize_status_str(vm.gc.nrs_resize_status))));
+  dict_set_str(vm, d, pyl_str_c(vm, "last_resize_reason"),
+               v_ptrv(pyl_str_c(vm, gc_resize_reason_str(vm.gc.nrs_resize_reason))));
+  dict_set_str(vm, d, pyl_str_c(vm, "resize_count"), pyl_int(vm, vm.gc.resize_count));
+  dict_set_str(vm, d, pyl_str_c(vm, "survivor_bytes"),
+               pyl_int(vm, (int64_t)vm.gc.nrs_survivor_bytes));
+  dict_set_str(vm, d, pyl_str_c(vm, "old_bytes"), pyl_int(vm, (int64_t)vm.gc.old_bytes));
+  dict_set_str(vm, d, pyl_str_c(vm, "old_limit"), pyl_int(vm, (int64_t)vm.gc.old_limit_bytes));
+  dict_set_str(vm, d, pyl_str_c(vm, "old_limit_hits"), pyl_int(vm, vm.gc.old_limit_hits));
+  uint32_t mp = vm.gc.minor_frac_pct ? vm.gc.minor_frac_pct : 25;
+  size_t yth = vm.gc.total_bytes * mp / 100;
+  if (yth < 256 * 1024) yth = 256 * 1024;
+  dict_set_str(vm, d, pyl_str_c(vm, "minor_frac_pct"), pyl_int(vm, mp));
+  dict_set_str(vm, d, pyl_str_c(vm, "stepmul_pct"),
+               pyl_int(vm, vm.gc.stepmul_pct ? vm.gc.stepmul_pct : 50));
+  dict_set_str(vm, d, pyl_str_c(vm, "nursery_fill_pct"),
+               pyl_int(vm, vm.gc.nursery_fill_pct ? vm.gc.nursery_fill_pct : 90));
+  dict_set_str(vm, d, pyl_str_c(vm, "young_threshold"), pyl_int(vm, (int64_t)yth));
+  dict_set_str(vm, d, pyl_str_c(vm, "major_growth_pct"),
+               pyl_int(vm, vm.gc.major_growth_pct ? vm.gc.major_growth_pct : 200));
+  dict_set_str(vm, d, pyl_str_c(vm, "major_min_minors"),
+               pyl_int(vm, vm.gc.major_min_minors ? vm.gc.major_min_minors : 16));
+  dict_set_str(vm, d, pyl_str_c(vm, "major_min_bytes"),
+               pyl_int(vm, (int64_t)(vm.gc.major_min_bytes ? vm.gc.major_min_bytes
+                                                          : (1024 * 1024))));
+  dict_set_str(vm, d, pyl_str_c(vm, "minor_since_major"), pyl_int(vm, vm.gc.minor_since_major));
+  dict_set_str(vm, d, pyl_str_c(vm, "live_bytes_last_major"),
+               pyl_int(vm, (int64_t)vm.gc.live_bytes_last_major));
+  dict_set_str(vm, d, pyl_str_c(vm, "large_obj_max"),
+               pyl_int(vm, (int64_t)(vm.gc.large_obj_max ? vm.gc.large_obj_max : (16 * 1024))));
   dict_set_str(vm, d, pyl_str_c(vm, "phase"),
            pyl_int(vm, vm.gc.phase));
   dict_set_str(vm, d, pyl_str_c(vm, "gray"), pyl_int(vm, vm.gc.gray_n));
@@ -1984,6 +2046,95 @@ static Value gc_set_threshold(VM& vm, uint32_t args_base, int nargs, Dict*) {
     vm.gc.stepmul_pct = (uint32_t)b;
   }
   return VAL_NONE;
+}
+static Value gc_get_threshold(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)args_base; (void)nargs;
+  Value vals[2] = {pyl_int(vm, vm.gc.minor_frac_pct ? vm.gc.minor_frac_pct : 25),
+                   pyl_int(vm, vm.gc.stepmul_pct ? vm.gc.stepmul_pct : 50)};
+  return v_ptrv(pyl_new_tuple(vm, vals, 2));
+}
+static Value gc_set_nursery(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs < 1) pyl_error(vm, EXC_TYPE, "set_nursery() missing required argument");
+  int64_t a = 0;
+  if (!v_as_int64(vm, vm.co->stack[args_base], &a))
+    pyl_error(vm, EXC_TYPE, "set_nursery() argument must be int");
+  if (a < 0) pyl_error(vm, EXC_VALUE, "set_nursery() size must be >= 0");
+  if (vm.gc.no_move || vm.gc.pool_off)
+    pyl_error(vm, EXC_RUNTIME, "nursery is disabled (no_move/custom allocator/PYLUA_NO_POOL)");
+  if (!pyl_gc_set_nursery(vm, (size_t)a)) pyl_throw_oom(vm, (size_t)a);
+  return VAL_NONE;
+}
+static Value gc_get_nursery(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)args_base; (void)nargs;
+  return pyl_int(vm, (int64_t)vm.gc.nrs_cap);
+}
+static Value gc_set_nursery_fill(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs < 1) pyl_error(vm, EXC_TYPE, "set_nursery_fill() missing required argument");
+  int64_t a = 0;
+  if (!v_as_int64(vm, vm.co->stack[args_base], &a))
+    pyl_error(vm, EXC_TYPE, "set_nursery_fill() argument must be int");
+  if (a < 1 || a > 100) pyl_error(vm, EXC_VALUE, "set_nursery_fill() must be 1..100");
+  pyl_gc_set_nursery_fill(vm, (uint32_t)a);
+  return VAL_NONE;
+}
+static Value gc_get_nursery_fill(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)args_base; (void)nargs;
+  return pyl_int(vm, vm.gc.nursery_fill_pct ? vm.gc.nursery_fill_pct : 90);
+}
+static Value gc_set_old_limit(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs < 1) pyl_error(vm, EXC_TYPE, "set_old_limit() missing required argument");
+  int64_t a = 0;
+  if (!v_as_int64(vm, vm.co->stack[args_base], &a))
+    pyl_error(vm, EXC_TYPE, "set_old_limit() argument must be int");
+  if (a < 0) pyl_error(vm, EXC_VALUE, "set_old_limit() size must be >= 0");
+  pyl_gc_set_old_limit(vm, (size_t)a);
+  return VAL_NONE;
+}
+static Value gc_get_old_limit(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)args_base; (void)nargs;
+  return pyl_int(vm, (int64_t)vm.gc.old_limit_bytes);
+}
+static Value gc_set_major_threshold(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs < 1) pyl_error(vm, EXC_TYPE, "set_major_threshold() missing growth percent");
+  int64_t g = 0, mm = 0, mb = 0;
+  if (!v_as_int64(vm, vm.co->stack[args_base], &g))
+    pyl_error(vm, EXC_TYPE, "growth percent must be int");
+  if (g < 1 || g > 100000)
+    pyl_error(vm, EXC_VALUE, "growth percent must be 1..100000");
+  uint32_t cur_mm = vm.gc.major_min_minors ? vm.gc.major_min_minors : 16;
+  size_t cur_mb = vm.gc.major_min_bytes ? vm.gc.major_min_bytes : (1024 * 1024);
+  if (nargs >= 2) {
+    if (!v_as_int64(vm, vm.co->stack[args_base + 1], &mm))
+      pyl_error(vm, EXC_TYPE, "min minors must be int");
+    if (mm < 1 || mm > 1000000)
+      pyl_error(vm, EXC_VALUE, "min minors must be 1..1000000");
+    cur_mm = (uint32_t)mm;
+  }
+  if (nargs >= 3) {
+    if (!v_as_int64(vm, vm.co->stack[args_base + 2], &mb))
+      pyl_error(vm, EXC_TYPE, "min bytes must be int");
+    if (mb < 0) pyl_error(vm, EXC_VALUE, "min bytes must be >= 0");
+    cur_mb = (size_t)mb;
+  }
+  pyl_gc_set_major_policy(vm, (uint32_t)g, cur_mm, cur_mb);
+  return VAL_NONE;
+}
+static Value gc_get_major_threshold(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)args_base; (void)nargs;
+  Value vals[3] = {pyl_int(vm, vm.gc.major_growth_pct ? vm.gc.major_growth_pct : 200),
+                   pyl_int(vm, vm.gc.major_min_minors ? vm.gc.major_min_minors : 16),
+                   pyl_int(vm, (int64_t)(vm.gc.major_min_bytes ? vm.gc.major_min_bytes
+                                                               : (1024 * 1024)))};
+  return v_ptrv(pyl_new_tuple(vm, vals, 3));
+}
+static Value gc_set_nursery_auto(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs < 1) pyl_error(vm, EXC_TYPE, "set_nursery_auto() missing required argument");
+  pyl_gc_set_nursery_auto(vm, pyl_truthy(vm, vm.co->stack[args_base]));
+  return VAL_NONE;
+}
+static Value gc_get_nursery_auto(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)args_base; (void)nargs;
+  return vm.gc.nursery_auto ? VAL_TRUE : VAL_FALSE;
 }
 
 // ============================================================
@@ -3261,6 +3412,17 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, gcm, "stress_on", gc_stress_on);
   mod_fn(vm, gcm, "stress_off", gc_stress_off);
   mod_fn(vm, gcm, "set_threshold", gc_set_threshold);
+  mod_fn(vm, gcm, "get_threshold", gc_get_threshold);
+  mod_fn(vm, gcm, "set_nursery", gc_set_nursery);
+  mod_fn(vm, gcm, "get_nursery", gc_get_nursery);
+  mod_fn(vm, gcm, "set_nursery_fill", gc_set_nursery_fill);
+  mod_fn(vm, gcm, "get_nursery_fill", gc_get_nursery_fill);
+  mod_fn(vm, gcm, "set_old_limit", gc_set_old_limit);
+  mod_fn(vm, gcm, "get_old_limit", gc_get_old_limit);
+  mod_fn(vm, gcm, "set_major_threshold", gc_set_major_threshold);
+  mod_fn(vm, gcm, "get_major_threshold", gc_get_major_threshold);
+  mod_fn(vm, gcm, "set_nursery_auto", gc_set_nursery_auto);
+  mod_fn(vm, gcm, "get_nursery_auto", gc_get_nursery_auto);
   mod_fn(vm, gcm, "disable", gc_disable);              // 关键区禁 GC
   mod_fn(vm, gcm, "enable", gc_enable);
   mod_fn(vm, gcm, "isenabled", gc_isenabled);

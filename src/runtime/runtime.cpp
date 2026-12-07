@@ -3742,15 +3742,31 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   const char* no_move = getenv("PYLUA_NO_MOVE");
   if (no_move && no_move[0] == '1') vm->gc.no_move = 1;  // 回退开关：整个 VM 非移动 GC
   {
-    // semispace 尺寸（KiB；64 KiB–64 MiB 夹紧；0=默认 256 KiB）
+    // semispace 尺寸（KiB；64 KiB–64 MiB 夹紧；0=请求关闭；缺省 256 KiB）
     const char* nk = getenv("PYLUA_GC_NURSERY_KB");
     if (nk && nk[0]) {
       long v = atol(nk);
-      if (v > 0 && v < 64) v = 64;
-      if (v > 65536) v = 65536;
-      if (v > 0) vm->gc.nrs_target = (size_t)v * 1024;
+      if (v == 0) {
+        vm->gc.nrs_off = 1;
+        vm->gc.nrs_requested = 0;
+      } else if (v > 0) {
+        if (v < 64) v = 64;
+        if (v > 65536) v = 65536;
+        vm->gc.nrs_target = (size_t)v * 1024;
+        vm->gc.nrs_requested = vm->gc.nrs_target;
+      }
     }
   }
+  // 可配置 GC 默认值（环境变量在下面覆盖）
+  vm->gc.nursery_fill_pct = 90;
+  vm->gc.minor_frac_pct = 25;
+  vm->gc.stepmul_pct = 50;
+  vm->gc.major_growth_pct = 200;
+  vm->gc.major_min_minors = 16;
+  vm->gc.major_min_bytes = 1024 * 1024;
+  vm->gc.large_obj_max = 16 * 1024;
+  vm->gc.old_limit_bytes = 0;
+  vm->gc.old_limit_armed = 1;
   vm->gc.shape_off = getenv("PYLUA_NO_SHAPE") ? 1 : 0;  // 回退开关：实例属性全走字典
   {
     // NTH 注入 per-VM 初始化（先于本函数首次 alloc_fn 调用——初栈分配）
@@ -3776,8 +3792,47 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->gc.poison = (poison && poison[0] == '1') ? 1 : 0;
   const char* move_check = getenv("PYLUA_GC_MOVE_CHECK");
   vm->gc.move_check = (move_check && move_check[0] == '1') ? 1 : 0;  // APICHECK 陈旧指针诊断（opt-in）
-  vm->gc.minor_frac_pct = 25;
-  vm->gc.stepmul_pct = 50;
+  {
+    const char* v = getenv("PYLUA_GC_FILL_PCT");
+    if (v && v[0]) {
+      long n = atol(v);
+      if (n >= 1 && n <= 100) vm->gc.nursery_fill_pct = (uint32_t)n;
+    }
+    v = getenv("PYLUA_GC_MINOR_PCT");
+    if (v && v[0]) {
+      long n = atol(v);
+      if (n >= 1 && n <= 10000) vm->gc.minor_frac_pct = (uint32_t)n;
+    }
+    v = getenv("PYLUA_GC_STEPMUL_PCT");
+    if (v && v[0]) {
+      long n = atol(v);
+      if (n >= 1 && n <= 100000) vm->gc.stepmul_pct = (uint32_t)n;
+    }
+    v = getenv("PYLUA_GC_OLD_LIMIT_KB");
+    if (v && v[0]) {
+      long n = atol(v);
+      if (n >= 0) vm->gc.old_limit_bytes = (size_t)n * 1024;
+    }
+    v = getenv("PYLUA_GC_MAJOR_GROWTH_PCT");
+    if (v && v[0]) {
+      long n = atol(v);
+      if (n >= 1 && n <= 100000) vm->gc.major_growth_pct = (uint32_t)n;
+    }
+    v = getenv("PYLUA_GC_MAJOR_MIN_MINORS");
+    if (v && v[0]) {
+      long n = atol(v);
+      if (n >= 1 && n <= 1000000) vm->gc.major_min_minors = (uint32_t)n;
+    }
+    v = getenv("PYLUA_GC_MAJOR_MIN_KB");
+    if (v && v[0]) {
+      long n = atol(v);
+      if (n >= 0) vm->gc.major_min_bytes = (size_t)n * 1024;
+    }
+    v = getenv("PYLUA_GC_NURSERY_AUTO");
+    if (v && v[0] == '1') vm->gc.nursery_auto = 1;
+  }
+  if (!vm->gc.nrs_requested && !vm->gc.nrs_off)
+    vm->gc.nrs_requested = vm->gc.nrs_target ? vm->gc.nrs_target : (256 * 1024);
 #ifdef PYL_GC_STRESS_DEFAULT
   vm->gc.stress = 1;
 #endif

@@ -2801,6 +2801,247 @@ static void test_gc_nursery_move() {
   mark("[nursery] done\n");
 }
 
+// ---------------- GC 配置（软设置：请求值 / 生效值） ----------------
+#ifdef _WIN32
+static void gc_env_set(const char* k, const char* v) { _putenv_s(k, v); }
+#else
+static void gc_env_set(const char* k, const char* v) {
+  if (v && *v) setenv(k, v, 1);
+  else unsetenv(k);
+}
+#endif
+
+static void test_gc_tuning_defaults() {
+  mark("[gctune-defaults] enter\n");
+  VM* vm = vm_create();
+  GC& g = vm->gc;
+  CHECK(g.nursery_fill_pct == 90);
+  CHECK(g.minor_frac_pct == 25);
+  CHECK(g.stepmul_pct == 50);
+  CHECK(g.major_growth_pct == 200);
+  CHECK(g.major_min_minors == 16);
+  CHECK(g.major_min_bytes == 1024 * 1024);
+  CHECK(g.old_limit_bytes == 0);
+  CHECK(g.large_obj_max == 16 * 1024);
+  CHECK(!g.nursery_auto);
+  vm_destroy(vm);
+  mark("[gctune-defaults] done\n");
+}
+
+static void test_gc_tuning_api() {
+  mark("[gctune-api] enter\n");
+  VM* vm = vm_create();
+  VM& m = *vm;
+  GC& g = m.gc;
+  pyl_gc_set_nursery_fill(m, 55);
+  CHECK(g.nursery_fill_pct == 55);
+  pyl_gc_set_minor_pct(m, 7);
+  CHECK(g.minor_frac_pct == 7);
+  pyl_gc_set_stepmul_pct(m, 17);
+  CHECK(g.stepmul_pct == 17);
+  pyl_gc_set_old_limit(m, 4096);
+  CHECK(g.old_limit_bytes == 4096);
+  CHECK(g.old_limit_armed == 1);
+  pyl_gc_set_major_policy(m, 150, 5, 2048);
+  uint32_t gp = 0, mm = 0;
+  size_t mb = 0;
+  pyl_gc_get_major_policy(m, &gp, &mm, &mb);
+  CHECK(gp == 150 && mm == 5 && mb == 2048);
+  pyl_gc_set_nursery_auto(m, true);
+  CHECK(g.nursery_auto == 1);
+  pyl_gc_set_nursery_auto(m, false);
+  CHECK(g.nursery_auto == 0);
+  vm_destroy(vm);
+  mark("[gctune-api] done\n");
+}
+
+static void test_gc_tuning_env() {
+  mark("[gctune-env] enter\n");
+  gc_env_set("PYLUA_GC_NURSERY_KB", "128");
+  gc_env_set("PYLUA_GC_FILL_PCT", "70");
+  gc_env_set("PYLUA_GC_MINOR_PCT", "7");
+  gc_env_set("PYLUA_GC_STEPMUL_PCT", "17");
+  gc_env_set("PYLUA_GC_OLD_LIMIT_KB", "16");
+  gc_env_set("PYLUA_GC_MAJOR_GROWTH_PCT", "150");
+  gc_env_set("PYLUA_GC_MAJOR_MIN_MINORS", "5");
+  gc_env_set("PYLUA_GC_MAJOR_MIN_KB", "2");
+  gc_env_set("PYLUA_GC_NURSERY_AUTO", "1");
+  VM* vm = vm_create();
+  GC& g = vm->gc;
+  CHECK(g.nrs_target == 128 * 1024);
+  CHECK(g.nursery_fill_pct == 70);
+  CHECK(g.minor_frac_pct == 7);
+  CHECK(g.stepmul_pct == 17);
+  CHECK(g.old_limit_bytes == 16 * 1024);
+  CHECK(g.major_growth_pct == 150);
+  CHECK(g.major_min_minors == 5);
+  CHECK(g.major_min_bytes == 2 * 1024);
+  CHECK(g.nursery_auto == 1);
+  vm_destroy(vm);
+  gc_env_set("PYLUA_GC_NURSERY_KB", "0");
+  gc_env_set("PYLUA_GC_FILL_PCT", "");
+  gc_env_set("PYLUA_GC_MINOR_PCT", "");
+  gc_env_set("PYLUA_GC_STEPMUL_PCT", "");
+  gc_env_set("PYLUA_GC_OLD_LIMIT_KB", "");
+  gc_env_set("PYLUA_GC_MAJOR_GROWTH_PCT", "");
+  gc_env_set("PYLUA_GC_MAJOR_MIN_MINORS", "");
+  gc_env_set("PYLUA_GC_MAJOR_MIN_KB", "");
+  gc_env_set("PYLUA_GC_NURSERY_AUTO", "");
+  VM* vm2 = vm_create();
+  CHECK(vm2->gc.nrs_off != 0);
+  vm_destroy(vm2);
+  gc_env_set("PYLUA_GC_NURSERY_KB", "");
+  mark("[gctune-env] done\n");
+}
+
+static void test_gc_tuning_resize() {
+  mark("[gctune-resize] enter\n");
+  VM* vm = vm_create();
+  VM& m = *vm;
+  GC& g = m.gc;
+  BigInt* b = bi_from_i64(m, 7);
+  m.main_co.stack[0] = v_ptrv(b);
+  m.main_co.stack_top = 1;
+  size_t oldcap = g.nrs_cap;
+  CHECK(oldcap > 64 * 1024);
+  size_t newcap = oldcap / 2;
+  CHECK(pyl_gc_set_nursery(m, newcap));
+  CHECK(g.nrs_pending_cap == newcap);
+  size_t rc = g.resize_count;
+  gc_minor(m);
+  CHECK(g.nrs_cap == newcap);
+  CHECK(g.resize_count == rc + 1);
+  CHECK(g.nrs_resize_status == GCRS_APPLIED);
+  CHECK((v_ptr(m.main_co.stack[0])->marked & GC_AGE_MASK) == AGE_SURVIVAL);
+  m.main_co.stack_top = 0;
+  vm_destroy(vm);
+  mark("[gctune-resize] done\n");
+}
+
+static void test_gc_tuning_shrink_deferred() {
+  mark("[gctune-shrink] enter\n");
+  VM* vm = vm_create();
+  VM& m = *vm;
+  GC& g = m.gc;
+  size_t oldcap = g.nrs_cap;
+  CHECK(oldcap > 64 * 1024);
+  for (int i = 0; i < 4000; i++) {
+    BigInt* b = bi_from_i64(m, i + 1);
+    m.main_co.stack[0] = v_ptrv(b);
+    m.main_co.stack_top = 1;
+  }
+  CHECK(g.nrs_used[g.nrs_active] > 64 * 1024);
+  CHECK(pyl_gc_set_nursery(m, 64 * 1024));
+  gc_minor(m);  // 已分配对象上界大于 64 KiB：deferred，旧尺寸保留
+  CHECK(g.nrs_cap == oldcap);
+  CHECK(g.nrs_resize_status == GCRS_DEFERRED);
+  gc_minor(m);  // minor 后 used 收缩，pending 应用
+  CHECK(g.nrs_cap == 64 * 1024);
+  m.main_co.stack_top = 0;
+  vm_destroy(vm);
+  mark("[gctune-shrink] done\n");
+}
+
+static void test_gc_tuning_disable_deferred() {
+  mark("[gctune-disable] enter\n");
+  VM* vm = vm_create();
+  VM& m = *vm;
+  GC& g = m.gc;
+  BigInt* b = bi_from_i64(m, 9);
+  m.main_co.stack[0] = v_ptrv(b);
+  m.main_co.stack_top = 1;
+  CHECK(pyl_gc_set_nursery(m, 0));
+  CHECK(g.nrs_pending_disable != 0);
+  CHECK(g.nrs_cap != 0);
+  gc_minor(m);  // 非空：deferred
+  CHECK(g.nrs_cap != 0);
+  gc_full(m);  // 全部晋升后关闭
+  CHECK(g.nrs_cap == 0);
+  CHECK(g.nrs_off != 0);
+  CHECK(g.nrs_pending_disable == 0);
+  m.main_co.stack_top = 0;
+  vm_destroy(vm);
+  mark("[gctune-disable] done\n");
+}
+
+static void test_gc_tuning_fill() {
+  mark("[gctune-fill] enter\n");
+  VM* vm = vm_create();
+  VM& m = *vm;
+  GC& g = m.gc;
+  pyl_gc_set_nursery_fill(m, 1);
+  size_t before = g.minor_count;
+  for (int i = 0; i < 200; i++) {
+    BigInt* b = bi_from_i64(m, i + 1);
+    m.main_co.stack[0] = v_ptrv(b);
+    m.main_co.stack_top = 1;
+  }
+  CHECK(g.nrs_used[g.nrs_active] >= g.nrs_cap / 100);
+  gc_check(m);
+  CHECK(g.minor_count > before);
+  m.main_co.stack_top = 0;
+  vm_destroy(vm);
+  mark("[gctune-fill] done\n");
+}
+
+static void test_gc_tuning_old_limit() {
+  mark("[gctune-old] enter\n");
+  VM* vm = vm_create();
+  VM& m = *vm;
+  GC& g = m.gc;
+  BigInt* b = bi_from_i64(m, 11);
+  m.main_co.stack[0] = v_ptrv(b);
+  m.main_co.stack_top = 1;
+  gc_full(m);
+  pyl_gc_set_old_limit(m, 1);  // 低于当前 old_bytes：软触发
+  size_t hits = g.old_limit_hits;
+  gc_check(m);
+  CHECK(g.old_limit_hits > hits);
+  CHECK(g.phase != GCS_PAUSE);
+  m.main_co.stack_top = 0;
+  vm_destroy(vm);
+  mark("[gctune-old] done\n");
+}
+
+static void test_gc_tuning_major_policy() {
+  mark("[gctune-major] enter\n");
+  VM* vm = vm_create();
+  VM& m = *vm;
+  GC& g = m.gc;
+  pyl_gc_set_nursery_fill(m, 1);
+  pyl_gc_set_major_policy(m, 100, 1, 0);
+  CHECK(g.major_growth_pct == 100);
+  CHECK(g.major_min_minors == 1);
+  CHECK(g.major_min_bytes == 0);
+  for (int i = 0; i < 200; i++) {
+    BigInt* b = bi_from_i64(m, i + 1);
+    m.main_co.stack[0] = v_ptrv(b);
+    m.main_co.stack_top = 1;
+  }
+  gc_check(m);
+  CHECK(g.phase != GCS_PAUSE);
+  m.main_co.stack_top = 0;
+  vm_destroy(vm);
+  mark("[gctune-major] done\n");
+}
+
+static void test_gc_tuning_auto() {
+  mark("[gctune-auto] enter\n");
+  VM* vm = vm_create();
+  VM& m = *vm;
+  GC& g = m.gc;
+  size_t cap = g.nrs_cap;
+  CHECK(cap > 64 * 1024);
+  pyl_gc_set_nursery_auto(m, true);
+  size_t rc = g.resize_count;
+  for (int i = 0; i < 14; i++) gc_minor(m);
+  CHECK(g.nrs_cap < cap);
+  CHECK(g.resize_count > rc);
+  CHECK(g.nrs_requested < cap);
+  vm_destroy(vm);
+  mark("[gctune-auto] done\n");
+}
+
 // memoryview（本次轮）GC 不变式：①视图死亡归还 bytearray 导出计数（GC 收走未 release 的
 // 视图后 bytearray 恢复可变长）；②trav 挂根 owner——bytearray 仅经视图可达时不被收、
 // 内容完好；③导出期 bytearray 变长被门禁拦住（BufferError）
@@ -4491,6 +4732,16 @@ int main(int argc, char** argv) {
     {"plc_stdlib_roundtrip", test_plc_stdlib_roundtrip},
     {"memview_gc", test_memview_gc},
     {"gc_nursery_move", test_gc_nursery_move},
+    {"gc_tuning_defaults", test_gc_tuning_defaults},
+    {"gc_tuning_api", test_gc_tuning_api},
+    {"gc_tuning_env", test_gc_tuning_env},
+    {"gc_tuning_resize", test_gc_tuning_resize},
+    {"gc_tuning_shrink_deferred", test_gc_tuning_shrink_deferred},
+    {"gc_tuning_disable_deferred", test_gc_tuning_disable_deferred},
+    {"gc_tuning_fill", test_gc_tuning_fill},
+    {"gc_tuning_old_limit", test_gc_tuning_old_limit},
+    {"gc_tuning_major_policy", test_gc_tuning_major_policy},
+    {"gc_tuning_auto", test_gc_tuning_auto},
     {"str_fastsearch", test_str_fastsearch},
     {"str_slice_bounds", test_str_slice_bounds},
     {"regress_memory", test_regress_memory},

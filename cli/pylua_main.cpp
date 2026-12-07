@@ -22,6 +22,61 @@ namespace fs = std::filesystem;
 
 using namespace pyl;
 
+// ---- CLI GC 配置（env 在 vm_create 读取；这里在创建后覆盖，后写者胜） ----
+struct GcCliConfig {
+  bool has_nursery = false;
+  size_t nursery = 0;
+  bool has_fill = false;
+  uint32_t fill = 90;
+  bool has_minor = false;
+  uint32_t minor_pct = 25;
+  bool has_stepmul = false;
+  uint32_t stepmul_pct = 50;
+  bool has_old_limit = false;
+  size_t old_limit = 0;
+  bool has_growth = false;
+  uint32_t growth_pct = 200;
+  bool has_minors = false;
+  uint32_t min_minors = 16;
+  bool has_min_kb = false;
+  size_t min_kb = 1024;
+  bool has_auto = false;
+  bool auto_on = false;
+};
+static GcCliConfig g_gc_cli;
+
+static void apply_gc_cli(VM* vm) {
+  if (!vm) return;
+  if (g_gc_cli.has_nursery) pyl_gc_set_nursery(*vm, g_gc_cli.nursery);
+  if (g_gc_cli.has_fill) pyl_gc_set_nursery_fill(*vm, g_gc_cli.fill);
+  if (g_gc_cli.has_minor) pyl_gc_set_minor_pct(*vm, g_gc_cli.minor_pct);
+  if (g_gc_cli.has_stepmul) pyl_gc_set_stepmul_pct(*vm, g_gc_cli.stepmul_pct);
+  if (g_gc_cli.has_old_limit) pyl_gc_set_old_limit(*vm, g_gc_cli.old_limit);
+  if (g_gc_cli.has_growth || g_gc_cli.has_minors || g_gc_cli.has_min_kb) {
+    uint32_t growth = g_gc_cli.growth_pct;
+    uint32_t minors = g_gc_cli.min_minors;
+    size_t min_bytes = g_gc_cli.min_kb * 1024;
+    pyl_gc_get_major_policy(*vm, &growth, &minors, &min_bytes);
+    if (g_gc_cli.has_growth) growth = g_gc_cli.growth_pct;
+    if (g_gc_cli.has_minors) minors = g_gc_cli.min_minors;
+    if (g_gc_cli.has_min_kb) min_bytes = g_gc_cli.min_kb * 1024;
+    pyl_gc_set_major_policy(*vm, growth, minors, min_bytes);
+  }
+  if (g_gc_cli.has_auto) pyl_gc_set_nursery_auto(*vm, g_gc_cli.auto_on);
+}
+
+static VM* cli_vm_create() {
+  VM* vm = ::pyl::vm_create();
+  apply_gc_cli(vm);
+  return vm;
+}
+
+static const char* opt_value(const char* arg, const char* name) {
+  size_t n = strlen(name);
+  if (strncmp(arg, name, n) != 0 || arg[n] != '=') return nullptr;
+  return arg + n + 1;
+}
+
 // 整文件读入唯一实身 = pyl_read_file（import.cpp；判空口径 2026-11-26 高危 37 同款）
 static char* read_file(const char* path, uint32_t* out_len) {
   return pyl_read_file(path, out_len);
@@ -80,7 +135,7 @@ static std::string script_dir_of(const char* script) {
 // suite 入口文件由 runner 每次源码编译（.plc 反序列化会改变字符串常量身份，
 // 313/331/332/333 的 `is` 断言依赖编译期去重边界）。
 static int precompile_imports(const char* dir) {
-  VM* vm = vm_create();
+  VM* vm = cli_vm_create();
   uint32_t done = 0, skip = 0, fail = 0;
   std::error_code ec;
   for (auto& entry : fs::recursive_directory_iterator(fs_path_of(dir), ec)) {
@@ -172,7 +227,7 @@ static int run_suite(const char* dir) {
     if (!src) continue;
     uint32_t outlen = 0;
     char* expect = read_file(outpath.c_str(), &outlen);
-    VM* vm = vm_create();
+    VM* vm = cli_vm_create();
     // 脚本目录入 import 查找序（与 CLI 脚本路径一致；threads spawn 的子 VM 经
     // script_dir 继承找到套件内辅助模块，v0.10）
     {
@@ -226,7 +281,7 @@ static int run_suite(const char* dir) {
 
 // ---------------- REPL ----------------
 static int repl() {
-  VM* vm = vm_create();
+  VM* vm = cli_vm_create();
   // 版本接 PYLUA_VERSION 单一来源（pyl.h）；连字符用 ASCII——em-dash 的 UTF-8 字节
   // 经裸 printf 直出在 GBK 控制台显乱码（鈥?），重定向管道/文件亦保持纯 ASCII
 #ifdef _WIN32
@@ -393,12 +448,62 @@ int main(int argc, char** argv) {
     else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) { inline_idx = i; inline_code = argv[++i]; break; }  // -c 之后归 sys.argv（第二轮审核 Reg-11）
     else if (strcmp(argv[i], "--source-encoding") == 0 && i + 1 < argc) src_encoding = argv[++i];
     else if (strcmp(argv[i], "--pdb") == 0) use_pdb = true;
+    else if (const char* v = opt_value(argv[i], "--gc-nursery")) {
+      long n = atol(v);
+      if (n < 0) { fprintf(stderr, "pylua: invalid --gc-nursery=%s\n", v); return 2; }
+      g_gc_cli.has_nursery = true;
+      g_gc_cli.nursery = (size_t)n * 1024;
+    } else if (const char* v = opt_value(argv[i], "--gc-fill-pct")) {
+      long n = atol(v);
+      if (n < 1 || n > 100) { fprintf(stderr, "pylua: invalid --gc-fill-pct=%s\n", v); return 2; }
+      g_gc_cli.has_fill = true;
+      g_gc_cli.fill = (uint32_t)n;
+    } else if (const char* v = opt_value(argv[i], "--gc-minor-pct")) {
+      long n = atol(v);
+      if (n < 1 || n > 10000) { fprintf(stderr, "pylua: invalid --gc-minor-pct=%s\n", v); return 2; }
+      g_gc_cli.has_minor = true;
+      g_gc_cli.minor_pct = (uint32_t)n;
+    } else if (const char* v = opt_value(argv[i], "--gc-stepmul-pct")) {
+      long n = atol(v);
+      if (n < 1 || n > 100000) { fprintf(stderr, "pylua: invalid --gc-stepmul-pct=%s\n", v); return 2; }
+      g_gc_cli.has_stepmul = true;
+      g_gc_cli.stepmul_pct = (uint32_t)n;
+    } else if (const char* v = opt_value(argv[i], "--gc-old-limit")) {
+      long n = atol(v);
+      if (n < 0) { fprintf(stderr, "pylua: invalid --gc-old-limit=%s\n", v); return 2; }
+      g_gc_cli.has_old_limit = true;
+      g_gc_cli.old_limit = (size_t)n * 1024;
+    } else if (const char* v = opt_value(argv[i], "--gc-major-growth-pct")) {
+      long n = atol(v);
+      if (n < 1 || n > 100000) { fprintf(stderr, "pylua: invalid --gc-major-growth-pct=%s\n", v); return 2; }
+      g_gc_cli.has_growth = true;
+      g_gc_cli.growth_pct = (uint32_t)n;
+    } else if (const char* v = opt_value(argv[i], "--gc-major-minors")) {
+      long n = atol(v);
+      if (n < 1 || n > 1000000) { fprintf(stderr, "pylua: invalid --gc-major-minors=%s\n", v); return 2; }
+      g_gc_cli.has_minors = true;
+      g_gc_cli.min_minors = (uint32_t)n;
+    } else if (const char* v = opt_value(argv[i], "--gc-major-min-kb")) {
+      long n = atol(v);
+      if (n < 0) { fprintf(stderr, "pylua: invalid --gc-major-min-kb=%s\n", v); return 2; }
+      g_gc_cli.has_min_kb = true;
+      g_gc_cli.min_kb = (size_t)n;
+    } else if (strcmp(argv[i], "--gc-nursery-auto") == 0) {
+      g_gc_cli.has_auto = true;
+      g_gc_cli.auto_on = true;
+    } else if (const char* v = opt_value(argv[i], "--gc-nursery-auto")) {
+      g_gc_cli.has_auto = true;
+      g_gc_cli.auto_on = strcmp(v, "0") != 0;
+    } else if (strncmp(argv[i], "--gc-", 5) == 0) {
+      fprintf(stderr, "pylua: unknown GC option %s\n", argv[i]);
+      return 2;
+    }
     else if (!script && strncmp(argv[i], "-", 1) != 0) { script = argv[i]; script_idx = i; }
   }
   if (precompile_imports_arg) return precompile_imports(precompile_imports_arg);
   if (suite_dir) return run_suite(suite_dir);
   if (inline_code) {
-    VM* vm = vm_create();
+    VM* vm = cli_vm_create();
     {  // v0.12：sys.argv = ['-c'] + 代码串之后剩余参数（CPython 语义，含 '-' 开头）
       std::vector<char*> av;
       av.push_back((char*)"-c");
@@ -414,7 +519,7 @@ int main(int argc, char** argv) {
   if (script) {
     size_t nlen = strlen(script);
     bool is_plc = nlen >= 4 && strcmp(script + nlen - 4, ".plc") == 0;
-    VM* vm = vm_create();
+    VM* vm = cli_vm_create();
     // v0.12：sys.argv = 脚本路径 + 其后全部参数（原样透传，脚本自有 -x/--flag 生效）
     pyl_set_argv(*vm, argc - script_idx, argv + script_idx);
     if (use_pdb) cli_enable_pdb(vm);

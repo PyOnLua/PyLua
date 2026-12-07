@@ -669,6 +669,15 @@ class Engine {
   bool gc_enabled() { return !pyl_gc_is_disabled(*vm_); }
   // 宿主 native 长循环的显式 safepoint 轮询（每 N 次调用一次）。
   void gc_poll() { pyl_gc_poll(*vm_); }
+  // GC 配置（软设置：请求值；生效值以运行时安全判定为准）。
+  bool set_gc_nursery(size_t bytes) { return pyl_gc_set_nursery(*vm_, bytes); }
+  size_t get_gc_nursery() const { return pyl_gc_get_nursery(*vm_); }
+  void set_gc_nursery_fill(uint32_t pct) { pyl_gc_set_nursery_fill(*vm_, pct); }
+  void set_gc_old_limit(size_t bytes) { pyl_gc_set_old_limit(*vm_, bytes); }
+  void set_gc_major_policy(uint32_t growth_pct, uint32_t min_minors, size_t min_bytes) {
+    pyl_gc_set_major_policy(*vm_, growth_pct, min_minors, min_bytes);
+  }
+  void set_gc_nursery_auto(bool on) { pyl_gc_set_nursery_auto(*vm_, on); }
   // 宿主注入库路径：追加 sys.path 尾（字面查重；可多次调用）。
   void add_path(const char* dir) { pyl_add_path(*vm_, dir); }
 
