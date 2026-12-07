@@ -960,8 +960,7 @@ static bool gc_obj_finalize_candidate(VM& vm, GCObject* o) {
   if (o->tt != T_INSTANCE) return false;
   Instance* in = (Instance*)o;
   if (!in->type) return false;
-  Value del = type_find_attr(vm, in->type, vm.gc.del_str);  // 预解析（零分配）
-  return del != VAL_UNDEF;
+  return pyl_type_has_finalizer(vm, in->type);  // O(1) 标志（hook_epoch 随类字典变更刷新）
 }
 
 // "__del__" 预解析（gc_check/gc_full 入口——安全点外无回收窗口）。

@@ -2460,6 +2460,23 @@ bool pyl_type_has_custom_delattr(VM& vm, Type* t) {
   type_refresh_hooks(vm, t);
   return (t->vm_flags & TF_CUSTOM_DELATTR) != 0;
 }
+bool pyl_type_has_finalizer(VM& vm, Type* t) {
+  // GC 终结预扫专用：零分配（用 gc.del_str 预解析串），按 del_epoch 随类字典变更刷新。
+  // 必须在 GC 入口 gc_ensure_del_str 之后调用（gc_minor/gc_full/gc_check 均先确保）。
+  uint32_t ep = vm.type_dict_epoch ? vm.type_dict_epoch : 1u;
+  if (t->del_epoch == ep && t->del_epoch != 0)
+    return (t->vm_flags & TF_HAS_DEL) != 0;
+  uint32_t f = t->vm_flags & ~TF_HAS_DEL;
+  Value del = VAL_UNDEF;
+  if (vm.gc.del_str) {
+    Type* owner = nullptr;
+    del = type_find_attr_owner(vm, t, vm.gc.del_str, &owner);
+    if (del != VAL_UNDEF && owner && owner != vm.object_type) f |= TF_HAS_DEL;
+  }
+  t->vm_flags = f;
+  t->del_epoch = ep;
+  return (f & TF_HAS_DEL) != 0;
+}
 
 // ---------------- 属性协议 ----
 static Value bind_method(VM& vm, Value self, Value func) {

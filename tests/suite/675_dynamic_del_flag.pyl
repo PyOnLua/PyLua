@@ -1,0 +1,46 @@
+# 675_dynamic_del_flag — P1-3：__del__ 候选用 per-Type 标志（hook_epoch 刷新）；
+# 动态挂载/删除 __del__ 后语义仍正确，无 __del__ 的类不产生终结任务。
+import gc
+
+seen = []
+
+class A:
+    pass
+
+A.__del__ = lambda self: seen.append(1)
+
+def mk_a():
+    a = A()
+    return None
+
+mk_a()
+gc.collect()
+gc.collect()
+print(len(seen) >= 1)
+
+class B:
+    pass
+
+def mk_b():
+    b = B()
+    return None
+
+mk_b()
+gc.collect()
+gc.collect()
+print(len(seen) == 1)  # B 无 __del__：不追加
+
+class C:
+    def __del__(self):
+        seen.append(2)
+
+del C.__del__
+
+def mk_c():
+    c = C()
+    return None
+
+mk_c()
+gc.collect()
+gc.collect()
+print(2 not in seen)  # 动态删除后不再终结

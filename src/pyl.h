@@ -273,6 +273,7 @@ constexpr int TYPE_ATTR_CACHE_SLOTS = 8;
 struct Type     { GCObject h; Str* name; Dict* dict; Type** mro; Type* meta; Type** bases; Str* qualname;
                   uint16_t nmro; uint8_t prim_kind; uint8_t payload_kind; uint32_t tp_flags; uint32_t vm_flags; uint32_t nbases;
                   uint32_t mro_stamp; uint32_t mro_epoch; uint32_t hook_epoch;
+                  uint32_t del_epoch;  // TF_HAS_DEL 专用代际（GC 预扫零分配刷新）
                   List* subclasses_wrefs;
                   TypeAttrCacheEntry attr_cache[TYPE_ATTR_CACHE_SLOTS];
                   Shape* shape_root;  // 空布局根 shape（惰性建；属性名→槽位布局的转移起点）
@@ -287,6 +288,7 @@ inline void type_attr_cache_init(Type* t) {
     t->attr_cache[i].pad_ = 0;
   }
   t->shape_root = nullptr;
+  t->del_epoch = 0;
 }
 // CPython Py_TPFLAGS 位值（Include/object.h 3.15.2 逐条对抄；仅取有观察面/判定面的）
 enum PyTypeFlagsC : uint32_t {
@@ -299,6 +301,7 @@ enum VMTypeFlags : uint32_t {
   TF_HAS_NEW        = 1,  // MRO 里有 object 之外的 __new__：实例化先调 __new__（建类时算）
   TF_CUSTOM_SETATTR = 2,  // MRO 里有 object 之外的 __setattr__（按 hook_epoch 缓存）
   TF_CUSTOM_DELATTR = 4,  // MRO 里有 object 之外的 __delattr__（按 hook_epoch 缓存）
+  TF_HAS_DEL        = 8,  // MRO 里有 object 之外的 __del__（GC 终结候选快判；按 hook_epoch 缓存）
 };
 struct Instance { GCObject h; Type* type; Dict* attrs; uint32_t attrs_version; Value payload; void* host; Type* host_type;
                   // ---- 对象布局 shape（item 2）----
@@ -1352,6 +1355,7 @@ void     pyl_inst_delattr_generic(VM& vm, Value obj, Str* name);
 bool     pyl_type_custom_hook(VM& vm, Type* t, Str* name);    // MRO 上自定义了具名实例钩子（object 自带原生不算）
 bool     pyl_type_has_custom_setattr(VM& vm, Type* t);
 bool     pyl_type_has_custom_delattr(VM& vm, Type* t);
+bool     pyl_type_has_finalizer(VM& vm, Type* t);  // MRO 上有 __del__（GC 终结预扫快判）
 // property/classmethod/staticmethod 形态判定（真类型化轮）：T_WRAPPER 或三类型的脚本子类
 // 实例（载荷 Wrapper）——类属性分派/属性写 IC 放行按此归一
 bool     pyl_is_descr_obj(VM& vm, Value v);
