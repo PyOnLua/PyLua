@@ -3042,6 +3042,52 @@ static void test_gc_tuning_auto() {
   mark("[gctune-auto] done\n");
 }
 
+// safepoint 门控（P0-1）：阈值缓存、gc_due 快判与配置变更刷新
+static void test_safepoint_gate() {
+  mark("[sp-gate] enter\n");
+  VM* vm = vm_create();
+  VM& m = *vm;
+  GC& g = m.gc;
+  // 空堆：阈值下限 256KiB。注意 vm_create 的 prelude 在 freeze 窗里也走 nursery，
+  // 所以 young_bytes/nursery_trigger 可能非零——门控快判的断言先把 young 归零。
+  CHECK(g.minor_threshold == 256 * 1024);
+  CHECK(g.nursery_trigger == (g.nrs[0] ? g.nrs_cap * g.nursery_fill_pct / 100 : 0));
+  size_t young0 = g.young_bytes;
+  g.young_bytes = 0;
+  CHECK(!gc_due(m));
+  g.young_bytes = g.minor_threshold + 1;
+  CHECK(gc_due(m));
+  g.young_bytes = 0;
+  CHECK(!gc_due(m));
+  g.oom_pending = 1;
+  CHECK(gc_due(m));  // OOM 补救必须进 gc_check
+  g.oom_pending = 0;
+  g.freeze = 1;
+  g.young_bytes = g.minor_threshold + 1;
+  CHECK(!gc_due(m));  // 冻结期跳过（恢复后下个 safepoint 补）
+  g.freeze = 0;
+  g.young_bytes = young0;
+
+  // 阈值公式：minor 收尾重算 total*minor_frac/100（下限 256KiB）；nursery_trigger 跟随 cap/fill
+  pyl_gc_set_minor_pct(m, 50);
+  List* keep = pyl_new_list(m);
+  m.main_co.stack[0] = v_ptrv(keep);
+  m.main_co.stack_top = 1;
+  for (int i = 0; i < 20000; i++) {
+    BigInt* b = bi_from_i64(m, 0x100000000ll + i);
+    list_push(m, keep, v_ptrv(b));
+  }
+  gc_minor(m);
+  size_t want = g.total_bytes * 50 / 100;
+  if (want < 256 * 1024) want = 256 * 1024;
+  CHECK(g.minor_threshold == want);
+  CHECK(g.minor_threshold > 256 * 1024);
+  CHECK(g.nrs[0] && g.nursery_trigger == g.nrs_cap * g.nursery_fill_pct / 100);
+  m.main_co.stack_top = 0;
+  vm_destroy(vm);
+  mark("[sp-gate] done\n");
+}
+
 // memoryview（本次轮）GC 不变式：①视图死亡归还 bytearray 导出计数（GC 收走未 release 的
 // 视图后 bytearray 恢复可变长）；②trav 挂根 owner——bytearray 仅经视图可达时不被收、
 // 内容完好；③导出期 bytearray 变长被门禁拦住（BufferError）
@@ -4742,6 +4788,7 @@ int main(int argc, char** argv) {
     {"gc_tuning_old_limit", test_gc_tuning_old_limit},
     {"gc_tuning_major_policy", test_gc_tuning_major_policy},
     {"gc_tuning_auto", test_gc_tuning_auto},
+    {"safepoint_gate", test_safepoint_gate},
     {"str_fastsearch", test_str_fastsearch},
     {"str_slice_bounds", test_str_slice_bounds},
     {"regress_memory", test_regress_memory},

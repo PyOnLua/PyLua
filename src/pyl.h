@@ -641,6 +641,12 @@ struct GC {
   size_t total_bytes;            // 活动字节估算
   size_t live_bytes_last_major;
   size_t young_bytes;
+  // safepoint 到期阈值（gc_update_thresholds 维护；safepoint 热路径只读）：
+  // minor_threshold = max(total_bytes*minor_frac_pct/100, 256KiB)；
+  // nursery_trigger = nrs_cap*nursery_fill_pct/100（无 nursery 时为 0）。
+  // 总字节在两个 GC 之间只会增长，故阈值滞后只会让回收略微提前（安全侧）。
+  size_t minor_threshold;
+  size_t nursery_trigger;
   uint32_t freeze;               // >0: 冻结（编译期）
   uint8_t stress;                // 每次分配做完整回收（压测）
   uint8_t oom;                   // P1-1：防递归位
@@ -925,8 +931,27 @@ inline void gc_barrier(VM& vm, GCObject* holder, Value v) {        // 容器写�
 }
 // 内部回收检查：只允许 gc_safepoint / pyl_gc_poll 调用（tools/safepoint_check.py 执法）。
 void  gc_check(VM& vm);
+// safepoint 到期快判（内联热路径）：阈值/触发条件由 GC 侧（gc_update_thresholds）维护。
+// 只有"确实可能需要回收"时才跨 TU 调用 gc_check；冻结/关键区直接跳过（恢复后下个 safepoint 补）。
+// 必须保留的条件：minor 阈值/nursery 填充（WIP 的 gc_minor_due 同源）、增量 major 周期、
+// OOM 补救、finalizer/weak 待 drain、profiler 采样、pending nursery 安装/关闭、老年代软上限。
+inline bool gc_due(VM& vm) {
+  GC& g = vm.gc;
+  if (g.freeze || g.user_pause) return false;
+  if (g.young_bytes > g.minor_threshold) return true;
+  if (g.nursery_trigger && g.nrs[0] &&
+      g.nrs_used[g.nrs_active] >= g.nursery_trigger) return true;
+  if (g.phase != GCS_PAUSE || g.stress || g.oom_pending) return true;
+  if (g.finals_n || vm.weak_pending_n || vm.prof) return true;
+  if (g.nrs_pending[0] || g.nrs_pending_disable) return true;
+  if (g.old_limit_bytes && g.old_limit_armed && g.old_bytes >= g.old_limit_bytes)
+    return true;
+  return false;
+}
 // 显式 safepoint：字节码 OP_SAFEPOINT 与 native 长循环共用的唯一 GC 入口。
-void  gc_safepoint(VM& vm);
+inline void gc_safepoint(VM& vm) { if (gc_due(vm)) gc_check(vm); }
+// 阈值重算（配置变更/总字节变化后调用；只读热路径不调用）。
+void  gc_update_thresholds(VM& vm);
 // native/宿主长循环轮询：每 N 次迭代调用一次；语义等同 gc_safepoint。
 void  pyl_gc_poll(VM& vm);
 void  gc_full(VM& vm);                         // 完整 STW 回收（显式 gc.collect 仍可直接调用）

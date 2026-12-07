@@ -1327,6 +1327,7 @@ static void major_finish(VM& vm) {
   g.live_bytes_last_major = g.total_bytes;
   if (g.old_limit_bytes)
     g.old_limit_armed = g.old_bytes <= g.old_limit_bytes - g.old_limit_bytes / 8;
+  gc_update_thresholds(vm);
 }
 
 static void major_step(VM& vm, size_t budget) {
@@ -1423,6 +1424,7 @@ static void gc_install_pending_pair(VM& vm, size_t used0) {
   old1 = nullptr;
   if (g.nrs_used[0] > g.nrs_peak) g.nrs_peak = g.nrs_used[0];
   gc_update_large_obj_max(g);
+  gc_update_thresholds(vm);
 }
 
 // 关闭 nursery：仅在 active 片为空时调用。
@@ -1443,6 +1445,7 @@ static void gc_disable_nursery_now(VM& vm) {
   g.nrs_resize_status = GCRS_APPLIED;
   g.nrs_resize_reason = GCRR_OFF;
   g.resize_count++;
+  gc_update_thresholds(vm);
 }
 
 // from-space 收尾：释放未转发对象的 payload，交换 semispace，重置 to-space 幸存者头。
@@ -1696,12 +1699,14 @@ void pyl_gc_set_nursery_fill(VM& vm, uint32_t pct) {
   if (pct < 1) pct = 1;
   if (pct > 100) pct = 100;
   vm.gc.nursery_fill_pct = pct;
+  gc_update_thresholds(vm);
 }
 uint32_t pyl_gc_get_nursery_fill(const VM& vm) { return vm.gc.nursery_fill_pct; }
 void pyl_gc_set_minor_pct(VM& vm, uint32_t pct) {
   if (pct < 1) pct = 1;
   if (pct > 10000) pct = 10000;
   vm.gc.minor_frac_pct = pct;
+  gc_update_thresholds(vm);
 }
 uint32_t pyl_gc_get_minor_pct(const VM& vm) { return vm.gc.minor_frac_pct; }
 void pyl_gc_set_stepmul_pct(VM& vm, uint32_t pct) {
@@ -1738,16 +1743,23 @@ void pyl_gc_set_nursery_auto(VM& vm, bool on) {
 }
 bool pyl_gc_get_nursery_auto(const VM& vm) { return vm.gc.nursery_auto != 0; }
 
-static bool gc_minor_due(VM& vm) {
+// 阈值重算：minor 触发线（young 字节）与 nursery 填充触发线。热路径（safepoint 门）只读缓存值。
+// 总字节在两次 GC 之间只增不减，阈值滞后只会让回收略提前，安全侧；配置变更点必须显式调用。
+void gc_update_thresholds(VM& vm) {
   GC& g = vm.gc;
   uint32_t pct = g.minor_frac_pct ? g.minor_frac_pct : 25;
   size_t th = g.total_bytes * pct / 100;
   if (th < 256 * 1024) th = 256 * 1024;
-  if (g.young_bytes > th) return true;
-  if (g.nursery_fill_pct && g.nrs[0] && g.nrs_cap) {
-    size_t fill = g.nrs_cap * g.nursery_fill_pct / 100;
-    if (g.nrs_used[g.nrs_active] >= fill) return true;
-  }
+  g.minor_threshold = th;
+  uint32_t fill = g.nursery_fill_pct ? g.nursery_fill_pct : 90;
+  g.nursery_trigger = (g.nrs[0] && g.nrs_cap) ? g.nrs_cap * fill / 100 : 0;
+}
+
+static bool gc_minor_due(VM& vm) {
+  GC& g = vm.gc;
+  if (g.young_bytes > g.minor_threshold) return true;
+  if (g.nursery_trigger && g.nrs[0] &&
+      g.nrs_used[g.nrs_active] >= g.nursery_trigger) return true;
   return false;
 }
 
@@ -1765,7 +1777,9 @@ static bool gc_major_due(VM& vm) {
 void gc_full(VM& vm) {
   GC& g = vm.gc;
   if (g.freeze) return;
+#ifdef PYLUA_APICHECK
   vm.reentry_seq++;              // 传不钉契约：回收入口即重入点（APICHECK 断言用）
+#endif
   gc_ensure_del_str(vm);
   gc_drain_finalizers(vm);
   gc_drain_weak_callbacks(vm);
@@ -1805,6 +1819,7 @@ void gc_full(VM& vm) {
 #if defined(PYL_VM_TRACE) || defined(PYLUA_APICHECK)
   gc_debug_validate(vm);  // full 尾同挂（法证定位：区分回收发生在 minor 还是 full）
 #endif
+  gc_update_thresholds(vm);
 }
 
 // 自动调节：按上一轮复制到 to-space 的存活字节决定扩/缩；默认关闭。
@@ -1861,7 +1876,9 @@ static void gc_minor_impl(VM& vm, bool full) {
     return;
   }
   gc_ensure_del_str(vm);
+#ifdef PYLUA_APICHECK
   vm.reentry_seq++;                      // 传不钉契约：回收入口即重入点（APICHECK 断言用）
+#endif
   // 记忆集登记失败遗留过 OLD→幼年边（full 由后续整程标记覆盖）
   if (!full && (g.arr_flags & GC_F_REM_OVERFLOW)) {
     gc_full(vm);
@@ -1981,6 +1998,7 @@ static void gc_minor_impl(VM& vm, bool full) {
     // 冻结/禁搬轮 nursery 原址保留：此刻仍有 OLD→幼年边，登记不变式必须在这里也执法
     gc_debug_validate(vm, true);
 #endif
+    gc_update_thresholds(vm);
     return;
   }
   gc_clear_dead_stack_slices(vm);  // Lua ② atomic 死区清写（与 major_atomic 同位）
@@ -2024,6 +2042,7 @@ static void gc_minor_impl(VM& vm, bool full) {
   g.nrs_to_is_pending = 0;
   gc_drain_finalizers(vm);
   gc_drain_weak_callbacks(vm);
+  gc_update_thresholds(vm);  // 总字节/young 已重算：刷新 safepoint 门阈值
 }
 
 // 分代 minor（STW）：只回收幼年代。
@@ -2039,7 +2058,9 @@ __attribute__((noinline)) static void gc_oom_recover(VM& vm) {
 void gc_check(VM& vm) {
   GC& g = vm.gc;
   if (g.freeze || g.user_pause) return;  // 冻结/关键区禁用：自动回收不运行（显式 gc_full 不受 user_pause 影响）
-  vm.reentry_seq++;                      // 传不钉契约：安全点即重入点（drain 回调可跑脚本）
+#ifdef PYLUA_APICHECK
+  vm.reentry_seq++;  // 传不钉契约：安全点即重入点（drain 回调可跑脚本）；release 无读者
+#endif
   if (g.oom_pending) gc_oom_recover(vm);
   gc_ensure_del_str(vm);
   gc_drain_finalizers(vm);
@@ -2087,13 +2108,7 @@ void gc_check(VM& vm) {
   }
 }
 
-// 显式 safepoint：OP_SAFEPOINT 与 native 长循环的唯一 GC 入口。
-// 契约：调用者必须保证此刻所有活值都在 Coroutine::stack[0, stack_top) 或 roots[0, roots_n)。
-void gc_safepoint(VM& vm) {
-  gc_check(vm);
-}
-
-// native/宿主长循环轮询：每 N 次迭代调用一次（N 由调用方按分配速率选择）。
+// 显式 safepoint / pyl_gc_poll 的入口在 pyl.h 内联（gc_due 门控）；此处只保留 native 轮询语义。
 void pyl_gc_poll(VM& vm) {
   gc_safepoint(vm);
 }
@@ -2237,6 +2252,7 @@ static void gc_ensure_nursery(VM& vm) {
   g.nrs_bytes = 0;
   if (!g.nrs_requested) g.nrs_requested = cap;
   gc_update_large_obj_max(g);
+  gc_update_thresholds(vm);
 }
 
 void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size) {
