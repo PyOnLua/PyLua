@@ -2454,6 +2454,9 @@ static void gc_register_builtins() {
   gc_set_movable(T_SUPER, true);
   gc_set_movable(T_DICTVIEW, true);
   gc_set_movable(T_MAPPINGPROXY, true);
+  gc_set_movable(T_BYTEARRAY, true);
+  gc_set_movable(T_ARRAY, true);
+  gc_set_movable(T_MEMVIEW, true);
 }
 
 static void gc_ensure_registry() {

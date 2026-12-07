@@ -1777,8 +1777,7 @@ static Value bytes_ctor(VM& vm, bool mut, uint32_t args_base, Value a0, int narg
     return v_ptrv(b);
   }
   // 迭代组装：先入 bytearray（跨迭代挂根），immutable 收尾一次转 Bytes
-  ByteArray* b = pyl_new_bytearray(vm, nullptr, 0);
-  PinGuard pb(vm, v_ptrv(b));  // 跨迭代（iternext 可重入）保活
+  PinGuard pb(vm, v_ptrv(pyl_new_bytearray(vm, nullptr, 0)));  // 跨迭代（iternext 可重入）保活
   {
     IterGuard ig(vm, a0);
     Value out;
@@ -1787,11 +1786,14 @@ static Value bytes_ctor(VM& vm, bool mut, uint32_t args_base, Value a0, int narg
       int64_t bv;
       if (!v_as_int64(vm, out, &bv) || bv < 0 || bv > 255)
         pyl_error(vm, EXC_VALUE, "bytes must be in range(0, 256)");
-      bytearray_push(vm, b, (uint8_t)bv);
-      pb.rebind(v_ptrv(b));
+      // bytearray 可搬：取元素回调里会跑 GC，裸指针每轮从根槽重取
+      bytearray_push(vm, (ByteArray*)v_ptr(pb.get()), (uint8_t)bv);
     }
   }
-  return mut ? v_ptrv(b) : v_ptrv(pyl_new_bytes(vm, b->data, b->size));
+  {
+    ByteArray* b = (ByteArray*)v_ptr(pb.get());
+    return mut ? pb.get() : v_ptrv(pyl_new_bytes(vm, b->data, b->size));
+  }
 }
 
 // memoryview(obj)（本次轮）：bytes|bytearray → 1 维 'B' 视图

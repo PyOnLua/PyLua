@@ -2893,6 +2893,7 @@ static Value m_bl_endswith(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 static Value m_bl_splitlines(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Value self = MSELF;
+  LocalPin lpself(vm, self);  // bytearray 可搬：__bool__ 里可能被搬走（不只是缓冲搬迁）
   // 先求 keep：__bool__ 是脚本，可能 extend/缩容同一 bytearray 使缓冲搬迁；
   // 在它之后再取 data/len，避免用旧指针/旧长度读已释放缓冲。
   bool keep = MNARG(1) && pyl_truthy(vm, MARG(1));
@@ -2924,10 +2925,11 @@ static Value m_bl_splitlines(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 static Value m_bl_split(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Value self = MSELF;
+  LocalPin lpself(vm, self);  // bytearray 可搬：arg_maxsplit 的 __index__ 可搬走接收者
   List* out = pyl_new_list(vm);
-  const uint8_t* sd = v_bl_data(self);  // self 栈根 + 非搬移：跨分配稳定（同 str.split）
-  uint32_t sl = v_bl_len(self);
   int64_t maxsplit = arg_maxsplit(vm, args_base, nargs, 2);
+  const uint8_t* sd = v_bl_data(self);  // 参数求值之后取：__index__ 可能 extend/缩容使缓冲搬迁
+  uint32_t sl = v_bl_len(self);
   bool by_sep = MNARG(1) && MARG(1) != VAL_NONE;
   if (!by_sep) {  // 空白切（ASCII 空白集）
     auto isws = [](uint8_t c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
@@ -3215,11 +3217,11 @@ static Value m_int_from_bytes(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 static Value m_ba_append(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "append");
   (void)nargs;  // 绑定方法：self=ARG(0)、值=ARG(1)（按索引取参，同 zfill 约定）
-  ByteArray* b = (ByteArray*)v_ptr(MSELF);
+  PinGuard pb(vm, MSELF);  // bytearray 可搬：__index__/v_as_int64 可跑用户代码
   int64_t v;
   if (!v_as_int64(vm, ARG(1), &v) || v < 0 || v > 255)
     pyl_error(vm, EXC_VALUE, "byte must be in range(0, 256)");
-  bytearray_push(vm, b, (uint8_t)v);
+  bytearray_push(vm, (ByteArray*)v_ptr(pb.get()), (uint8_t)v);
   return VAL_NONE;
 }
 static Value m_ba_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -3246,8 +3248,8 @@ static Value m_ba_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
     int64_t v;
     if (!v_as_int64(vm, out, &v) || v < 0 || v > 255)
       pyl_error(vm, EXC_VALUE, "byte must be in range(0, 256)");
-    bytearray_push(vm, b, (uint8_t)v);
-    pin.rebind(MSELF);
+    // 接收者可搬：每轮从根槽重取（rebind 只写槽，C 裸指针不会跟着更新）
+    bytearray_push(vm, (ByteArray*)v_ptr(pin.get()), (uint8_t)v);
   }
   return VAL_NONE;
 }

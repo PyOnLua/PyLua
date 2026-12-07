@@ -1,0 +1,20 @@
+True
+True
+True
+True
+True
+True
+True
+buffererror
+True
+True
+True
+b'0AB345'
+b'A35'
+True
+True
+[7, 8, 3]
+[7, 7, 8, 3]
+[5, 7, 7, 8, 3]
+True [5, 7, 7, 8]
+bytearray_array_move_ok

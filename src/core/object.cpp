@@ -4559,15 +4559,17 @@ static void list_del_slice(VM& vm, List* l, Slice* sl) {
 
 // ---------------- bytearray 切片赋值/删除 ----
 // 赋值源：bytes 族整段快路径 / int 迭代（元素 0..255；跨迭代挂根）
-static void bytearray_assign_slice(VM& vm, ByteArray* b, Slice* sl, Value val) {
+static void bytearray_assign_slice(VM& vm, Value selfv, Slice* sl, Value val) {
+  PinGuard pb(vm, selfv);  // bytearray 可搬：迭代/取值回调里会跑 GC
+  auto B = [&]() -> ByteArray* { return (ByteArray*)v_ptr(pb.get()); };
   uint32_t vlen;
   ByteArray* tmp = nullptr;  // 迭代物化（bytes 族路径为 null，直读源）
   PinGuard pin(vm, VAL_NONE);
-  if (v_is_byteslike(val) && !(v_is_ptr(val) && v_ptr(val) == (GCObject*)b)) {
+  if (v_is_byteslike(val) && !(v_is_ptr(val) && v_ptr(val) == (GCObject*)B())) {
     vlen = v_bl_len(val);
   } else {
     if (v_is_byteslike(val)) {
-      tmp = pyl_new_bytearray(vm, b->data, b->size);
+      tmp = pyl_new_bytearray(vm, B()->data, B()->size);
       pin.rebind(v_ptrv(tmp));
     } else {
       tmp = pyl_new_bytearray(vm, nullptr, 0);
@@ -4579,28 +4581,27 @@ static void bytearray_assign_slice(VM& vm, ByteArray* b, Slice* sl, Value val) {
         int64_t bv;
         if (!v_as_int64(vm, out, &bv) || bv < 0 || bv > 255)
           pyl_error(vm, EXC_VALUE, "byte must be in range(0, 256)");
-        bytearray_push(vm, tmp, (uint8_t)bv);
-        pin.rebind(v_ptrv(tmp));
+        bytearray_push(vm, (ByteArray*)v_ptr(pin.get()), (uint8_t)bv);
       }
     }
-    vlen = tmp->size;
+    vlen = ((ByteArray*)v_ptr(pin.get()))->size;
   }
   // 区间在右值物化之后按目标当前长度计算（同 list_assign_slice）：生成器回调里改了目标，不能再按陈旧的 lo/hi 写回
   int64_t lo, hi, st;
-  slice_bounds(vm, (int64_t)b->size, sl, &lo, &hi, &st);
+  slice_bounds(vm, (int64_t)B()->size, sl, &lo, &hi, &st);
   if (st == 1 && hi < lo) hi = lo;  // 同 list_assign_slice：空正向区间按插入处理
   if (st == 1) {  // 连续区间替换：长度可变
-    uint32_t n = b->size;
+    uint32_t n = B()->size;
     uint64_t keep_tail = n > (uint64_t)hi ? n - (uint64_t)hi : 0;
     uint64_t new_size = (uint64_t)lo + vlen + keep_tail;
     if (new_size > 0x3FFFFFFF) pyl_error(vm, EXC_OVERFLOW, "bytearray too large");
     uint32_t need = (uint32_t)new_size;
-    if (need != n) bytearray_check_resize(vm, b);  // 本轮：同长赋值放行（CPython growth==0 同）
-    bytearray_reserve(vm, b, need ? need : 1);
-    if (keep_tail) memmove(b->data + lo + vlen, b->data + hi, (size_t)keep_tail);
-    const uint8_t* src = tmp ? tmp->data : v_bl_data(val);
-    if (vlen) memcpy(b->data + lo, src, vlen);
-    b->size = need;
+    if (need != n) bytearray_check_resize(vm, B());  // 本轮：同长赋值放行（CPython growth==0 同）
+    bytearray_reserve(vm, B(), need ? need : 1);
+    if (keep_tail) memmove(B()->data + lo + vlen, B()->data + hi, (size_t)keep_tail);
+    const uint8_t* src = tmp ? ((ByteArray*)v_ptr(pin.get()))->data : v_bl_data(val);
+    if (vlen) memcpy(B()->data + lo, src, vlen);
+    B()->size = need;
     return;
   }
   // 步长切片：槽数必须与值数一致；空区间槽数为 0（同 list_assign_slice）
@@ -4609,20 +4610,22 @@ static void bytearray_assign_slice(VM& vm, ByteArray* b, Slice* sl, Value val) {
     pyl_error(vm, EXC_VALUE,
               "attempt to assign bytes of size %u to extended slice of size %llu",
               vlen, (unsigned long long)slots);
-  const uint8_t* src = tmp ? tmp->data : v_bl_data(val);
+  const uint8_t* src = tmp ? ((ByteArray*)v_ptr(pin.get()))->data : v_bl_data(val);
   for (uint64_t k = 0; k < slots; k++)
-    b->data[lo + (int64_t)((__int128)k * (__int128)st)] = src[k];
+    B()->data[lo + (int64_t)((__int128)k * (__int128)st)] = src[k];
 }
 
-static void bytearray_del_slice(VM& vm, ByteArray* b, Slice* sl) {
+static void bytearray_del_slice(VM& vm, Value selfv, Slice* sl) {
+  PinGuard pb(vm, selfv);  // bytearray 可搬：slice_bounds 的 __index__ 可搬走接收者
+  auto B = [&]() -> ByteArray* { return (ByteArray*)v_ptr(pb.get()); };
   int64_t lo, hi, st;
-  slice_bounds(vm, (int64_t)b->size, sl, &lo, &hi, &st);
-  uint32_t n = b->size;
+  slice_bounds(vm, (int64_t)B()->size, sl, &lo, &hi, &st);
+  uint32_t n = B()->size;
   if (st == 1) {  // 连续区间删除
     if (lo >= hi) return;
-    bytearray_check_resize(vm, b);  // 本轮：删非空区间=变长（导出期禁）
-    memmove(b->data + lo, b->data + hi, (size_t)(n - (uint32_t)hi));
-    b->size = n - (uint32_t)(hi - lo);
+    bytearray_check_resize(vm, B());  // 本轮：删非空区间=变长（导出期禁）
+    memmove(B()->data + lo, B()->data + hi, (size_t)(n - (uint32_t)hi));
+    B()->size = n - (uint32_t)(hi - lo);
     return;
   }
   // 步长路径：先数在界内将被删的槽数，有删才设门禁（全越界=无变化，放行）
@@ -4632,7 +4635,7 @@ static void bytearray_del_slice(VM& vm, ByteArray* b, Slice* sl) {
     int64_t i = lo + (int64_t)((__int128)k * (__int128)st);
     if (i >= 0 && i < (int64_t)n) hit0++;
   }
-  if (hit0) bytearray_check_resize(vm, b);
+  if (hit0) bytearray_check_resize(vm, B());
   bool* drop = (bool*)pyl_realloc_checked(vm, nullptr, 0, n ? n : 1);
   memset(drop, 0, n ? n : 1);
   uint32_t scnt = slice_count(lo, hi, st);
@@ -4642,8 +4645,8 @@ static void bytearray_del_slice(VM& vm, ByteArray* b, Slice* sl) {
   }
   uint32_t w = 0;
   for (uint32_t i = 0; i < n; i++)
-    if (!drop[i]) b->data[w++] = b->data[i];
-  b->size = w;
+    if (!drop[i]) B()->data[w++] = B()->data[i];
+  B()->size = w;
   vm.alloc_fn(vm.alloc_ud, drop, n ? n : 1, 0);
 }
 
@@ -4898,9 +4901,11 @@ Value pyl_getitem(VM& vm, Value obj, Value key) {
   pyl_error(vm, EXC_TYPE, "'%s' object is not subscriptable", pyl_type_name(vm, obj));
 }
 
-static void arr_assign_slice_impl(VM& vm, Array* a, Slice* sl, Value val) {
-  uint8_t isz = arr_itemsize(a);
-  if (!(v_is_ptr(val) && v_ptr(val)->tt == T_ARRAY && ((Array*)v_ptr(val))->tc == a->tc)) {
+static void arr_assign_slice_impl(VM& vm, Value selfv, Slice* sl, Value val) {
+  PinGuard pa(vm, selfv);  // array 可搬：迭代/编码回调里会跑 GC，裸指针每轮重取
+  auto A = [&]() -> Array* { return (Array*)v_ptr(pa.get()); };
+  uint8_t isz = arr_itemsize(A());
+  if (!(v_is_ptr(val) && v_ptr(val)->tt == T_ARRAY && ((Array*)v_ptr(val))->tc == A()->tc)) {
     // 非 array 源：先物化——迭代器可重入（__iter__/__next__ 清空或改动 a），
     // 边界必须在物化后按当前长度重算，否则 (size - hi) 下溢成巨量 memmove。
     Rooted<List*> src(vm, pyl_new_list(vm));
@@ -4911,21 +4916,21 @@ static void arr_assign_slice_impl(VM& vm, Array* a, Slice* sl, Value val) {
       list_push(vm, src, out);
     }
     int64_t lo, hi, st;
-    slice_bounds(vm, (int64_t)a->size, sl, &lo, &hi, &st);
+    slice_bounds(vm, (int64_t)A()->size, sl, &lo, &hi, &st);
     if (st == 1 && hi < lo) hi = lo;  // 同 list_assign_slice：空正向区间按插入处理
     if (st == 1) {
       int64_t n_old = hi - lo;
-      int64_t need = (int64_t)a->size - n_old + (int64_t)src->size;
+      int64_t need = (int64_t)A()->size - n_old + (int64_t)src->size;
       if (need < 0 || need > 0x7FFFFFFF) pyl_error(vm, EXC_OVERFLOW, "array size overflow");
       // 导出门禁：变长即拒绝（等长替换可过——与 resize 判定同口径）
-      if (a->exports && need != (int64_t)a->size)
+      if (A()->exports && need != (int64_t)A()->size)
         pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
-      arr_reserve(vm, a, (uint32_t)need);
-      memmove(a->data + (size_t)(lo + (int64_t)src->size) * isz, a->data + (size_t)hi * isz,
-              (size_t)((int64_t)a->size - hi) * isz);
-      a->size = (uint32_t)need;
+      arr_reserve(vm, A(), (uint32_t)need);
+      memmove(A()->data + (size_t)(lo + (int64_t)src->size) * isz, A()->data + (size_t)hi * isz,
+              (size_t)((int64_t)A()->size - hi) * isz);
+      A()->size = (uint32_t)need;
       for (uint32_t i = 0; i < src->size; i++)
-        arr_set_elem(vm, a, (uint32_t)lo + i, src->items[i]);
+        arr_set_elem(vm, A(), (uint32_t)lo + i, src->items[i]);
       return;
     }
     // 步长切片：等长替换
@@ -4935,26 +4940,26 @@ static void arr_assign_slice_impl(VM& vm, Array* a, Slice* sl, Value val) {
                 (int)src->size, (int)n);
     for (int64_t k = 0; k < n; k++) {
       int64_t idx = lo + (int64_t)((__int128)k * (__int128)st);
-      arr_set_elem(vm, a, (uint32_t)idx, src->items[k]);
+      arr_set_elem(vm, A(), (uint32_t)idx, src->items[k]);
     }
     return;
   }
   // 同型 array 源：无用户代码，边界可先算
   Array* src = (Array*)v_ptr(val);
   int64_t lo, hi, st;
-  slice_bounds(vm, (int64_t)a->size, sl, &lo, &hi, &st);
+  slice_bounds(vm, (int64_t)A()->size, sl, &lo, &hi, &st);
   if (st == 1 && hi < lo) hi = lo;  // 同 list_assign_slice：空正向区间按插入处理
   if (st == 1) {
     int64_t n_old = hi - lo;
-    int64_t need = (int64_t)a->size - n_old + (int64_t)src->size;
+    int64_t need = (int64_t)A()->size - n_old + (int64_t)src->size;
     if (need < 0 || need > 0x7FFFFFFF) pyl_error(vm, EXC_OVERFLOW, "array size overflow");
-    if (a->exports && need != (int64_t)a->size)
+    if (A()->exports && need != (int64_t)A()->size)
       pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
-    arr_reserve(vm, a, (uint32_t)need);
-    memmove(a->data + (size_t)(lo + (int64_t)src->size) * isz, a->data + (size_t)hi * isz,
-            (size_t)((int64_t)a->size - hi) * isz);
-    memmove(a->data + (size_t)lo * isz, src->data, (size_t)src->size * isz);  // memmove：src==a 自赋值重叠安全
-    a->size = (uint32_t)need;
+    arr_reserve(vm, A(), (uint32_t)need);
+    memmove(A()->data + (size_t)(lo + (int64_t)src->size) * isz, A()->data + (size_t)hi * isz,
+            (size_t)((int64_t)A()->size - hi) * isz);
+    memmove(A()->data + (size_t)lo * isz, src->data, (size_t)src->size * isz);  // memmove：src==a 自赋值重叠安全
+    A()->size = (uint32_t)need;
     return;
   }
   // 步长切片：等长替换（src==a 时先物化，否则边写边读会污染尚未读取的源元素）
@@ -4962,48 +4967,50 @@ static void arr_assign_slice_impl(VM& vm, Array* a, Slice* sl, Value val) {
   if ((int64_t)src->size != n)
     pyl_error(vm, EXC_VALUE, "attempt to assign array of size %d to extended slice of size %d",
               (int)src->size, (int)n);
-  if (src == a) {
+  if (src == A()) {
     // 自赋值物化：本作用域无 GC 安全点（arr_get_elem 只装箱数值、list_push 只扩容），无需挂根
     List* tmp = pyl_new_list(vm);
-    for (uint32_t i = 0; i < src->size; i++) list_push(vm, tmp, arr_get_elem(vm, a, i));
+    for (uint32_t i = 0; i < src->size; i++) list_push(vm, tmp, arr_get_elem(vm, A(), i));
     for (int64_t k = 0; k < n; k++) {
       int64_t idx = lo + (int64_t)((__int128)k * (__int128)st);
-      arr_set_elem(vm, a, (uint32_t)idx, tmp->items[k]);
+      arr_set_elem(vm, A(), (uint32_t)idx, tmp->items[k]);
     }
     return;
   }
   for (int64_t k = 0; k < n; k++) {
     int64_t idx = lo + (int64_t)((__int128)k * (__int128)st);
-    arr_set_elem(vm, a, (uint32_t)idx, arr_get_elem(vm, src, (uint32_t)k));
+    arr_set_elem(vm, A(), (uint32_t)idx, arr_get_elem(vm, src, (uint32_t)k));
   }
 }
 
-static void arr_del_slice_impl(VM& vm, Array* a, Slice* sl) {
+static void arr_del_slice_impl(VM& vm, Value selfv, Slice* sl) {
+  PinGuard pa(vm, selfv);  // array 可搬：slice_bounds 的 __index__ 可搬走接收者
+  auto A = [&]() -> Array* { return (Array*)v_ptr(pa.get()); };
   int64_t lo, hi, st;
-  slice_bounds(vm, (int64_t)a->size, sl, &lo, &hi, &st);
+  slice_bounds(vm, (int64_t)A()->size, sl, &lo, &hi, &st);
   if (st == 1 && hi < lo) hi = lo;  // 空正向区间：无删除（否则 size -= (hi-lo) 反而变大）
-  if (a->exports)
+  if (A()->exports)
     pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
-  uint8_t isz = arr_itemsize(a);
+  uint8_t isz = arr_itemsize(A());
   if (st == 1) {
-    memmove(a->data + (size_t)lo * isz, a->data + (size_t)hi * isz,
-            (size_t)((int64_t)a->size - hi) * isz);
-    a->size = (uint32_t)((int64_t)a->size - (hi - lo));
+    memmove(A()->data + (size_t)lo * isz, A()->data + (size_t)hi * isz,
+            (size_t)((int64_t)A()->size - hi) * isz);
+    A()->size = (uint32_t)((int64_t)A()->size - (hi - lo));
     return;
   }
   // 步长绝对值取无符号域：st == INT64_MIN 时 -st 是有符号溢出 UB；st > 0 时禁止 st + 1 溢出
   uint64_t ast = (st < 0) ? ((uint64_t)(-(st + 1)) + 1) : (uint64_t)st;
   uint32_t w = 0;
-  for (int64_t i = 0; i < (int64_t)a->size; i++) {
+  for (int64_t i = 0; i < (int64_t)A()->size; i++) {
     bool sel = (st > 0) ? (i >= lo && i < hi && (i - lo) % st == 0)
                         : (i > hi && i <= lo && (uint64_t)(lo - i) % ast == 0);
     if (!sel) {
       if (w != (uint32_t)i)
-        memcpy(a->data + (size_t)w * isz, a->data + (size_t)i * isz, isz);
+        memcpy(A()->data + (size_t)w * isz, A()->data + (size_t)i * isz, isz);
       w++;
     }
   }
-  a->size = w;
+  A()->size = w;
 }
 
 void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
@@ -5034,16 +5041,18 @@ void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
       pyl_error(vm, EXC_TYPE, "list indices must be integers, not %s", pyl_type_name(vm, key));
     }
     if (o->tt == T_ARRAY) {
-      Array* a = (Array*)o;
+      PinGuard po(vm, obj);
+      auto A = [&]() -> Array* { return (Array*)v_ptr(po.get()); };
       if (v_as_int64(vm, key, &idx)) {
+        Array* a = A();  // __index__ 回调可能搬迁
         if (idx < 0) idx += a->size;
         if (idx < 0 || idx >= (int64_t)a->size)
           pyl_error(vm, EXC_INDEX, "array assignment index out of range");
-        arr_set_elem(vm, a, (uint32_t)idx, v);
+        arr_set_elem(vm, A(), (uint32_t)idx, v);
         return;
       }
       if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE) {
-        arr_assign_slice_impl(vm, a, (Slice*)v_ptr(key), v);
+        arr_assign_slice_impl(vm, obj, (Slice*)v_ptr(key), v);
         return;
       }
       pyl_error(vm, EXC_TYPE, "array indices must be integers, not %s", pyl_type_name(vm, key));
@@ -5053,19 +5062,20 @@ void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
       return;
     }
     if (o->tt == T_BYTEARRAY) {
-      ByteArray* b = (ByteArray*)o;
+      PinGuard po(vm, obj);
       if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE) {
-        bytearray_assign_slice(vm, b, (Slice*)v_ptr(key), v);
+        bytearray_assign_slice(vm, obj, (Slice*)v_ptr(key), v);
         return;
       }
       int64_t idx, val;  // int 下标写：值须 0..255（CPython 语义）
       if (v_as_int64(vm, key, &idx) && v_as_int64(vm, v, &val)) {
-        if (idx < 0) idx += b->size;
-        if (idx < 0 || idx >= (int64_t)b->size)
+        ByteArray* bn = (ByteArray*)v_ptr(po.get());  // 两次 __index__ 都可能搬迁
+        if (idx < 0) idx += bn->size;
+        if (idx < 0 || idx >= (int64_t)bn->size)
           pyl_error(vm, EXC_INDEX, "bytearray index out of range");
         if (val < 0 || val > 255)
           pyl_error(vm, EXC_VALUE, "byte must be in range(0, 256)");
-        b->data[idx] = (uint8_t)val;
+        bn->data[idx] = (uint8_t)val;
         return;
       }
       pyl_error(vm, EXC_TYPE, "'%s' object does not support item assignment",
@@ -5226,9 +5236,11 @@ void pyl_delitem(VM& vm, Value obj, Value key) {
       pyl_error(vm, EXC_TYPE, "list indices must be integers, not %s", pyl_type_name(vm, key));
     }
     if (o->tt == T_BYTEARRAY) {
-      ByteArray* b = (ByteArray*)o;
+      PinGuard po(vm, obj);  // bytearray 可搬：v_as_int64 可跑 __index__
+      ByteArray* b = (ByteArray*)v_ptr(po.get());
       int64_t idx;
       if (v_as_int64(vm, key, &idx)) {
+        b = (ByteArray*)v_ptr(po.get());  // __index__ 回调可能搬迁
         if (idx < 0) idx += b->size;
         if (idx < 0 || idx >= (int64_t)b->size)
           pyl_error(vm, EXC_INDEX, "bytearray index out of range");
@@ -5238,16 +5250,18 @@ void pyl_delitem(VM& vm, Value obj, Value key) {
         return;
       }
       if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE) {
-        bytearray_del_slice(vm, b, (Slice*)v_ptr(key));
+        bytearray_del_slice(vm, obj, (Slice*)v_ptr(key));
         return;
       }
       pyl_error(vm, EXC_TYPE, "bytearray indices must be integers, not %s",
                 pyl_type_name(vm, key));
     }
     if (o->tt == T_ARRAY) {
-      Array* a = (Array*)o;
+      PinGuard po(vm, obj);  // array 可搬：v_as_int64 可跑 __index__
+      auto A = [&]() -> Array* { return (Array*)v_ptr(po.get()); };
       int64_t idx;
       if (v_as_int64(vm, key, &idx)) {
+        Array* a = A();
         if (idx < 0) idx += a->size;
         if (idx < 0 || idx >= (int64_t)a->size)
           pyl_error(vm, EXC_INDEX, "array index out of range");
@@ -5260,7 +5274,7 @@ void pyl_delitem(VM& vm, Value obj, Value key) {
         return;
       }
       if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE) {
-        arr_del_slice_impl(vm, a, (Slice*)v_ptr(key));
+        arr_del_slice_impl(vm, obj, (Slice*)v_ptr(key));
         return;
       }
       pyl_error(vm, EXC_TYPE, "array indices must be integers, not %s", pyl_type_name(vm, key));
