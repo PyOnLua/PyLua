@@ -50,6 +50,7 @@ Shape* shape_child(VM& vm, Shape* base, Str* key, uint32_t* slot_out) {
   // 先建 GC 对象，再分配边节点（分配不触发 GC；中途 OOM 时未挂边的 shape 可被回收）
   Shape* c = shape_alloc(vm, base, key, base->nslots, base->nslots + 1);
   ShapeEdge* e = (ShapeEdge*)pyl_realloc_checked(vm, nullptr, 0, sizeof(ShapeEdge));
+  gc_payload_add(vm, sizeof(ShapeEdge));
   e->key = key;
   e->child = c;
   e->next = base->edges;
@@ -82,7 +83,10 @@ void pyl_inst_materialize(VM& vm, Value obj) {
       if (v != VAL_UNDEF) dict_set_str(vm, d, s->key, v);  // nokeep: 纯字符串键插入，不跑用户代码、不是 GC 点
     }
   }
-  if (in->slots) vm.alloc_fn(vm.alloc_ud, in->slots, (size_t)in->slot_cap * sizeof(Value), 0);
+  if (in->slots) {
+    gc_payload_sub(vm, (size_t)in->slot_cap * sizeof(Value));
+    vm.alloc_fn(vm.alloc_ud, in->slots, (size_t)in->slot_cap * sizeof(Value), 0);
+  }
   in->slots = nullptr;
   in->slot_cap = 0;
   in->shape = nullptr;

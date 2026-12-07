@@ -3164,6 +3164,38 @@ static void test_str_intern_rule() {
   mark("[str-intern] done\n");
 }
 
+// P0-2：payload 记账——分配/释放成对、major 收尾重算后回落
+static void test_payload_accounting() {
+  mark("[payload] enter\n");
+  VM* vm = vm_create();
+  VM& m = *vm;
+  gc_full(m);
+  size_t base = m.gc.payload_bytes;
+  Dict* d = pyl_new_dict(m);
+  m.main_co.stack[0] = v_ptrv(d);
+  m.main_co.stack_top = 1;
+  dict_reserve(m, d, 64);
+  CHECK(m.gc.payload_bytes >= base + 64 * sizeof(Entry) + 128 * sizeof(uint32_t));
+  dict_clear(m, d);  // 释放后扣减
+  CHECK(m.gc.payload_bytes <= base);
+  List* l = pyl_new_list(m);
+  m.main_co.stack[0] = v_ptrv(l);
+  for (int i = 0; i < 128; i++) list_push(m, l, pyl_int(m, i));
+  CHECK(m.gc.payload_bytes >= base + 128 * sizeof(Value));
+  ByteArray* ba = pyl_new_bytearray(m, nullptr, 0);
+  m.main_co.stack[1] = v_ptrv(ba);
+  m.main_co.stack_top = 2;
+  bytearray_reserve(m, ba, 4096);
+  CHECK(m.gc.payload_bytes >= base + 4096);
+  CHECK(m.gc.payload_peak >= m.gc.payload_bytes);
+  // 全部放手：major 清扫释放 payload，recount 归零（只剩启动期对象自身的 payload）
+  m.main_co.stack_top = 0;
+  gc_full(m);
+  CHECK(m.gc.payload_bytes <= base + 8192);
+  vm_destroy(vm);
+  mark("[payload] done\n");
+}
+
 // memoryview（本次轮）GC 不变式：①视图死亡归还 bytearray 导出计数（GC 收走未 release 的
 // 视图后 bytearray 恢复可变长）；②trav 挂根 owner——bytearray 仅经视图可达时不被收、
 // 内容完好；③导出期 bytearray 变长被门禁拦住（BufferError）
@@ -4868,6 +4900,7 @@ int main(int argc, char** argv) {
     {"dict_reserve", test_dict_reserve},
     {"gc_micro", test_gc_micro},
     {"str_intern_rule", test_str_intern_rule},
+    {"payload_accounting", test_payload_accounting},
     {"str_fastsearch", test_str_fastsearch},
     {"str_slice_bounds", test_str_slice_bounds},
     {"regress_memory", test_regress_memory},

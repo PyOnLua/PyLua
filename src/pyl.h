@@ -647,6 +647,12 @@ struct GC {
   // 总字节在两个 GC 之间只会增长，故阈值滞后只会让回收略微提前（安全侧）。
   size_t minor_threshold;
   size_t nursery_trigger;
+  // payload 记账（P0-2）：容器外置块（list items / dict entries+index / bytearray·array data /
+  // instance slots / shape edges / lru slots）的活字节估算。GC 触发用 total+payload 联合判断；
+  // 由分配/释放点成对维护，major_finish 用存活对象重算兜底漂移。
+  size_t payload_bytes;
+  size_t payload_peak;
+  size_t live_payload_last_major;
   uint32_t freeze;               // >0: 冻结（编译期）
   uint8_t stress;                // 每次分配做完整回收（压测）
   uint8_t oom;                   // P1-1：防递归位
@@ -931,6 +937,16 @@ inline void gc_barrier(VM& vm, GCObject* holder, Value v) {        // 容器写�
   if (!v_is_ptr(v)) return;
   if (vm.gc.phase != GCS_PROPAGATE && !gc_is_old(holder)) return;
   gc_barrier_slow(vm, holder, v_ptr(v));
+}
+// payload 字节记账（P0-2）：分配/释放点成对调用；释放按已知块大小扣减，负值夹到 0（防漂移下溢）。
+inline void gc_payload_add(VM& vm, size_t n) {
+  GC& g = vm.gc;
+  g.payload_bytes += n;
+  if (g.payload_bytes > g.payload_peak) g.payload_peak = g.payload_bytes;
+}
+inline void gc_payload_sub(VM& vm, size_t n) {
+  GC& g = vm.gc;
+  g.payload_bytes = (n <= g.payload_bytes) ? g.payload_bytes - n : 0;
 }
 // 内部回收检查：只允许 gc_safepoint / pyl_gc_poll 调用（tools/safepoint_check.py 执法）。
 void  gc_check(VM& vm);

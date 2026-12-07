@@ -1307,6 +1307,67 @@ static void gc_register_all_old(VM& vm) {
   }
 }
 
+// ---------------- payload 记账（P0-2） ----------------
+// 活着对象的外置块字节数（与 GCObject::size 分开）。只覆盖引擎已知所有权的块；
+// Proto 的编译期数组、协程栈等一次性/特殊内存不计（见审计报告 §2/P0-2 的范围说明）。
+static size_t gc_payload_size_of(GCObject* o) {
+  switch (o->tt) {
+    case T_LIST: {
+      List* l = (List*)o;
+      return (l->items && l->items != l->inline_items)
+                 ? (size_t)l->cap * sizeof(Value) : 0;
+    }
+    case T_DICT: {
+      Dict* d = (Dict*)o;
+      size_t eb = d->entries
+                      ? (size_t)d->ecap * (sizeof(Entry) + (d->generic ? sizeof(uint64_t) : 0))
+                      : 0;
+      return eb + (size_t)d->icap * sizeof(uint32_t);
+    }
+    case T_BYTEARRAY: return ((ByteArray*)o)->cap;
+    case T_ARRAY: {
+      Array* a = (Array*)o;
+      return (size_t)a->cap * arr_itemsize(a);
+    }
+    case T_INSTANCE: {
+      Instance* in = (Instance*)o;
+      return in->slots ? (size_t)in->slot_cap * sizeof(Value) : 0;
+    }
+    case T_SHAPE: {
+      size_t n = 0;
+      for (ShapeEdge* e = ((Shape*)o)->edges; e; e = e->next) n += sizeof(ShapeEdge);
+      return n;
+    }
+    case T_LRU: {
+      LruCache* c = (LruCache*)o;
+      return c->slots ? (size_t)c->cap * sizeof(LruSlot) : 0;
+    }
+    default: return 0;
+  }
+}
+
+// 存活对象重算（major_finish：抹平分配/释放点漏记或双记的漂移）。O(heap)，与 major 同量级。
+static void gc_recount_payload(VM& vm) {
+  GC& g = vm.gc;
+  size_t n = 0;
+  for (GCObject* o = g.objects; o; o = o->next) n += gc_payload_size_of(o);
+  if (g.nrs[0]) {
+    for (int s = 0; s < 2; s++) {
+      uint8_t* p = g.nrs[s];
+      uint8_t* end = p + g.nrs_used[s];
+      while (p < end) {
+        GCObject* o = (GCObject*)p;
+        uint32_t sz = o->size;
+        if (sz < sizeof(GCObject)) break;
+        p += ((size_t)sz + 15u) & ~(size_t)15u;
+        n += gc_payload_size_of(o);
+      }
+    }
+  }
+  g.payload_bytes = n;
+  if (n > g.payload_peak) g.payload_peak = n;
+}
+
 static void major_finish(VM& vm) {
   GC& g = vm.gc;
   g.phase = GCS_PAUSE;
@@ -1325,6 +1386,8 @@ static void major_finish(VM& vm) {
   g.minor_count++;
   g.minor_since_major = 0;  // 阈值只数"上次 major 之后的 minor"：旧版用累计数 → ≥16 后每轮 minor 立即触发 major
   g.live_bytes_last_major = g.total_bytes;
+  gc_recount_payload(vm);  // 抹平 payload 记账漂移（O(heap)，与 major 同量级）
+  g.live_payload_last_major = g.payload_bytes;
   if (g.old_limit_bytes)
     g.old_limit_armed = g.old_bytes <= g.old_limit_bytes - g.old_limit_bytes / 8;
   gc_update_thresholds(vm);
@@ -1766,8 +1829,10 @@ static bool gc_minor_due(VM& vm) {
 static bool gc_major_due(VM& vm) {
   GC& g = vm.gc;
   uint32_t gp = g.major_growth_pct ? g.major_growth_pct : 200;
-  bool grows = (__int128)g.total_bytes * 100 >
-               (__int128)g.live_bytes_last_major * gp;
+  // payload 计入增长判据：少数巨型容器（entries/data 占 GB 级、对象头只有几十字节）
+  // 成为老年代垃圾时也能触发 major，而不是拖到 OOM 补救。
+  bool grows = (__int128)(g.total_bytes + g.payload_bytes) * 100 >
+               (__int128)(g.live_bytes_last_major + g.live_payload_last_major) * gp;
   uint32_t mm = g.major_min_minors ? g.major_min_minors : 16;
   size_t mb = g.major_min_bytes ? g.major_min_bytes : (1024 * 1024);
   return grows || (g.minor_since_major >= mm && g.total_bytes > mb);
@@ -2504,10 +2569,18 @@ static inline void gc_pf_free(VM& vm, void* p, GCObject* owner) {
 static void gc_free_none(VM&, GCObject*) {}
 static void gc_free_list(VM& vm, GCObject* o) {
   List* l = (List*)o;
-  if (l->items && l->items != l->inline_items) gc_pf_free(vm, l->items, o);
+  if (l->items && l->items != l->inline_items) {
+    gc_payload_sub(vm, (size_t)l->cap * sizeof(Value));
+    gc_pf_free(vm, l->items, o);
+  }
 }
 static void gc_free_dict(VM& vm, GCObject* o) {
-  Dict* d = (Dict*)o; gc_pf_free(vm, d->entries, o); gc_pf_free(vm, d->index, o);
+  Dict* d = (Dict*)o;
+  size_t eb = d->entries
+                  ? (size_t)d->ecap * (sizeof(Entry) + (d->generic ? sizeof(uint64_t) : 0))
+                  : 0;
+  gc_payload_sub(vm, eb + (size_t)d->icap * sizeof(uint32_t));
+  gc_pf_free(vm, d->entries, o); gc_pf_free(vm, d->index, o);
 }
 static void gc_free_proto(VM& vm, GCObject* o) {  Proto* p = (Proto*)o;
   gc_pf_free(vm, p->code, o); gc_pf_free(vm, p->lines, o); gc_pf_free(vm, p->cols, o);
@@ -2562,7 +2635,10 @@ static void gc_free_coroutine(VM& vm, GCObject* o) {
 }
 static void gc_free_instance(VM& vm, GCObject* o) {
   Instance* in = (Instance*)o;
-  if (in->slots) gc_pf_free(vm, in->slots, o);
+  if (in->slots) {
+    gc_payload_sub(vm, (size_t)in->slot_cap * sizeof(Value));
+    gc_pf_free(vm, in->slots, o);
+  }
   in->slots = nullptr;
   in->slot_cap = 0;
   in->shape = nullptr;
@@ -2570,11 +2646,14 @@ static void gc_free_instance(VM& vm, GCObject* o) {
 static void gc_free_shape(VM& vm, GCObject* o) {
   Shape* s = (Shape*)o;
   ShapeEdge* e = s->edges;
+  size_t n = 0;
   while (e) {
-    ShapeEdge* n = e->next;
+    ShapeEdge* nxt = e->next;
     vm.alloc_fn(vm.alloc_ud, e, sizeof(ShapeEdge), 0);
-    e = n;
+    n++;
+    e = nxt;
   }
+  gc_payload_sub(vm, n * sizeof(ShapeEdge));
   s->edges = nullptr;
 }
 // 文件对象回收兜底：未显式 close 则关闭（防句柄泄漏）v0.12：sys.stdout/stderr（std=1/2）fp 恒 nullptr，实流归进程所有——不在此关
@@ -2592,10 +2671,14 @@ static void gc_free_decimal(VM&, GCObject* o) {
   dec_free_mpd(((Decimal*)o)->d);  // mpd_t（core/decimal.cpp 导出；mpd_del；禁碰 VM）
 }
 static void gc_free_bytearray(VM& vm, GCObject* o) {
-  gc_pf_free(vm, ((ByteArray*)o)->data, o);
+  ByteArray* b = (ByteArray*)o;
+  gc_payload_sub(vm, b->cap);
+  gc_pf_free(vm, b->data, o);
 }
 static void gc_free_array(VM& vm, GCObject* o) {
-  gc_pf_free(vm, ((Array*)o)->data, o);
+  Array* a = (Array*)o;
+  gc_payload_sub(vm, (size_t)a->cap * arr_itemsize(a));
+  gc_pf_free(vm, a->data, o);
 }
 // lru_cache 内核：fn/map 挂根 + 槽位数组逐槽 key/val（Dict 条目区同型；free 链槽的 key/val 恒 VAL_UNDEF——归还即清，无死值可扫）
 static void gc_trav_lru(VM& vm, GCObject* o) {
@@ -2611,7 +2694,9 @@ static void gc_trav_lru(VM& vm, GCObject* o) {
   }
 }
 static void gc_free_lru(VM& vm, GCObject* o) {
-  gc_pf_free(vm, ((LruCache*)o)->slots, o);  // 槽位数组（map 是 GC 对象，sweep 统一回收）
+  LruCache* c = (LruCache*)o;
+  if (c->slots) gc_payload_sub(vm, (size_t)c->cap * sizeof(LruSlot));
+  gc_pf_free(vm, c->slots, o);  // 槽位数组（map 是 GC 对象，sweep 统一回收）
 }
 // memoryview（本次轮）：归还基对象的导出计数。
 static void gc_free_memview(VM& vm, GCObject* o) {

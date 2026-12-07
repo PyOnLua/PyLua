@@ -12,6 +12,7 @@ void lru_slots_grow(VM& vm, LruCache* c) {
   uint32_t nc = c->cap ? c->cap * 2 : 16;
   LruSlot* ns = (LruSlot*)pyl_realloc_checked(vm, c->slots, (size_t)c->cap * sizeof(LruSlot),
                                               (size_t)nc * sizeof(LruSlot));
+  gc_payload_add(vm, (size_t)(nc - c->cap) * sizeof(LruSlot));
   for (uint32_t i = c->cap; i < nc; i++) {  // 新段串进 free 链（头插；prev/next 是槽下标）
     ns[i].key = ns[i].val = VAL_UNDEF;
     ns[i].prev = -1;

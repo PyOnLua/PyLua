@@ -1938,6 +1938,10 @@ static Value gc_stats(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)args_base; (void)nargs;
   Dict* d = pyl_new_dict(vm);
   dict_set_str(vm, d, pyl_str_c(vm, "objects_bytes"), pyl_int(vm, (int64_t)vm.gc.total_bytes));
+  dict_set_str(vm, d, pyl_str_c(vm, "payload_bytes"),
+               pyl_int(vm, (int64_t)vm.gc.payload_bytes));
+  dict_set_str(vm, d, pyl_str_c(vm, "payload_peak"),
+               pyl_int(vm, (int64_t)vm.gc.payload_peak));
   uint32_t cnt = 0;
   for (GCObject* o = vm.gc.objects; o; o = o->next) cnt++;
   uint32_t nrs_cnt = 0;
