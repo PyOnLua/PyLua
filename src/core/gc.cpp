@@ -925,16 +925,52 @@ static inline bool gc_is_dying(VM& vm, GCObject* o, bool minor) {
 }
 
 // ============ 协程弱枚举重扫============
+// P1-4：挂起协程的跳扫判据。may_young 为 0 表示"上次扫描后栈/roots/gen_* 字段均无幼年引用，
+// 且此后未运行"——挂起期间这些位置不会变化，本轮无需重扫（OLD 协程的 trav 在 minor 被跳过，
+// 正常情况下 rescan 是它唯一的栈扫描；跳扫只省掉"确定无幼年引用"的重复工作）。
+static bool gc_co_has_young(VM& vm, Coroutine* co) {
+  for (uint32_t i = 0; i < co->stack_top && i < co->stacksize; i++) {
+    Value v = co->stack[i];
+    if (v_is_ptr(v) && !gc_is_old(v_ptr(v))) return true;
+  }
+  for (uint32_t i = 0; i < co->roots_n && i < co->roots_cap; i++) {
+    Value v = co->roots[i];
+    if (v_is_ptr(v) && !gc_is_old(v_ptr(v))) return true;
+  }
+  Value fields[5] = {co->gen_func, co->resume_arg, co->yield_value, co->pending_exc, VAL_NONE};
+  for (int i = 0; i < 4; i++)
+    if (v_is_ptr(fields[i]) && !gc_is_old(v_ptr(fields[i]))) return true;
+  if (co->gen_args && !gc_is_old((GCObject*)co->gen_args)) return true;
+  return false;
+}
+
 static void gc_rescan_coroutines(VM& vm, bool atomic) {
-  for (uint32_t i = 0; i < vm.gc.co_roots_n; i++) {
-    Coroutine* co = (Coroutine*)vm.gc.co_roots[i];
+  GC& g = vm.gc;
+  for (uint32_t i = 0; i < g.co_roots_n; i++) {
+    Coroutine* co = (Coroutine*)g.co_roots[i];
     if (co->status == CO_DEAD) continue;
     // 翻白已下移到 atomic 尾部：此处 current_white 仍是本轮旧白，gc_is_dying 会把"未标记的
     // 旧白"（本轮垃圾）误判为活。存活判据改为"已黑/已灰"——mark_roots 之后未着色者即本轮死候选。
     GCObject* oc = (GCObject*)co;
     if (atomic && (oc->marked & 0x3) != GC_BLACK && (oc->marked & 0x3) != GC_GRAY) continue;
-    if (atomic) mark_obj_gray(vm, (GCObject*)co);  // 幂等早退=已安全
-    traverse_obj(vm, (GCObject*)co, false);  // 栈内容：直接重扫（龄/色无关）
+    bool parked = co->status == CO_SUSPENDED || co->status == CO_NEW;
+    if (parked && !co->may_young) { g.co_skipped++; continue; }
+    bool young = gc_co_has_young(vm, co);
+    if (atomic) mark_obj_gray(vm, oc);  // 幂等早退=已安全
+    traverse_obj(vm, oc, false);  // 栈内容：直接重扫（龄/色无关）
+    g.co_scanned++;
+    if (parked) co->may_young = young ? 1 : 0;  // 下次挂起期可跳扫
+  }
+}
+
+// P1-4：挂起协程的栈收缩（Lua luaD_shrinkstack 同型；只动非运行协程）。
+// OS 预留栈只 decommit（base 稳定）；非 OS 栈经 stack_translate 平移（CallInfo/open upvalue 同步修正）。
+static void gc_shrink_suspended_stacks(VM& vm) {
+  for (uint32_t i = 0; i < vm.gc.co_roots_n; i++) {
+    Coroutine* co = (Coroutine*)vm.gc.co_roots[i];
+    if (co == vm.co) continue;
+    if (co->status != CO_SUSPENDED && co->status != CO_NEW) continue;
+    stack_shrink_memory(vm, co);
   }
 }
 
@@ -1883,6 +1919,7 @@ void gc_full(VM& vm) {
 #if defined(PYL_VM_TRACE) || defined(PYLUA_APICHECK)
   gc_debug_validate(vm);  // full 尾同挂（法证定位：区分回收发生在 minor 还是 full）
 #endif
+  gc_shrink_suspended_stacks(vm);
   gc_update_thresholds(vm);
 }
 
@@ -2086,6 +2123,7 @@ static void gc_minor_impl(VM& vm, bool full) {
     gc_apicheck_type_attr_caches(vm);
 #endif
 #endif
+    gc_shrink_suspended_stacks(vm);
     gc_update_thresholds(vm);
     return;
   }
@@ -2133,6 +2171,7 @@ static void gc_minor_impl(VM& vm, bool full) {
   g.nrs_to_is_pending = 0;
   gc_drain_finalizers(vm);
   gc_drain_weak_callbacks(vm);
+  gc_shrink_suspended_stacks(vm);
   gc_update_thresholds(vm);  // 总字节/young 已重算：刷新 safepoint 门阈值
 }
 

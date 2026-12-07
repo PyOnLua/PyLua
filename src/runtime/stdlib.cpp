@@ -1996,6 +1996,16 @@ static Value gc_stats(VM& vm, uint32_t args_base, int nargs, Dict*) {
     dict_set_str(vm, d, pyl_str_c(vm, "pool_outstanding"), pyl_int(vm, pool_out));
     dict_set_str(vm, d, pyl_str_c(vm, "pool_slabs"), pyl_int(vm, pool_slabs));
   }
+  dict_set_str(vm, d, pyl_str_c(vm, "co_scanned"), pyl_int(vm, vm.gc.co_scanned));
+  dict_set_str(vm, d, pyl_str_c(vm, "co_skipped"), pyl_int(vm, vm.gc.co_skipped));
+  {
+    size_t co_bytes = 0;
+    for (uint32_t i = 0; i < vm.gc.co_roots_n; i++) {
+      Coroutine* co = (Coroutine*)vm.gc.co_roots[i];
+      co_bytes += (size_t)co->stacksize * sizeof(Value);
+    }
+    dict_set_str(vm, d, pyl_str_c(vm, "co_stack_bytes"), pyl_int(vm, (int64_t)co_bytes));
+  }
   dict_set_str(vm, d, pyl_str_c(vm, "minor_threshold"),
                pyl_int(vm, (int64_t)vm.gc.minor_threshold));
   dict_set_str(vm, d, pyl_str_c(vm, "nursery_trigger"),

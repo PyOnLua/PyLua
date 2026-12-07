@@ -503,6 +503,9 @@ struct Coroutine {
   // 生成器懒启动
   Value gen_func; List* gen_args;
   uint8_t stack_os;   // 1 = 栈为 OS 预留虚拟地址段（永不搬移；增长=commit，不 translate）
+  // P1-4：上次弱枚举扫描后是否仍可能持有幼年引用（栈/roots/gen_* 字段）。仅对
+  // SUSPENDED/CO_NEW 生效：resume 置 1，minor 扫描后按扫描结果清零；运行中的协程永不跳扫。
+  uint8_t may_young;
 };
 
 // ---- 调试体系：监控事件 / 帧对象 ----
@@ -712,6 +715,8 @@ struct GC {
   const GCObject** guard_snap;   // 护栏周期快照
   uint32_t guard_snap_n, guard_snap_cap;  // 非平凡析构成员；回收入口重建，二分查
   uint32_t minor_count;          // 累计 GC 次数（诊断/trace 用）
+  uint32_t co_scanned;           // P1-4：协程栈重扫次数
+  uint32_t co_skipped;           // P1-4：挂起协程跳扫次数（上次扫描后无幼年引用且未运行）
   uint32_t minor_since_major;    // 上次 major 之后的 minor 次数（自动 major 触发阈值）
   // 增量 major
   uint8_t phase;                 // GCPhase：PAUSE=空闲
